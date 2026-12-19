@@ -37,7 +37,13 @@ import type {
 	ServiceTier,
 	SimpleStreamOptions,
 } from "@oh-my-pi/pi-ai";
-import { completeSimple, isUsageLimitOutcome, resolveModelServiceTier, streamSimple } from "@oh-my-pi/pi-ai";
+import {
+	capTransient429RetryHint,
+	completeSimple,
+	isUsageLimitOutcome,
+	resolveModelServiceTier,
+	streamSimple,
+} from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { extractProviderRetryHint } from "@oh-my-pi/pi-ai/utils/retry-after";
 import { modelsAreEqual } from "@oh-my-pi/pi-catalog/models";
@@ -2295,7 +2301,7 @@ export class SessionAdvisors {
 		error: unknown,
 		failedMessages: readonly AgentMessage[],
 		signal: AbortSignal,
-	): Promise<boolean> {
+	): Promise<boolean | "drop"> {
 		if (error instanceof AdvisorOutputQuarantinedError) return false;
 
 		const failedMessage = failedMessages.findLast(
@@ -2335,10 +2341,14 @@ export class SessionAdvisors {
 			if (rotation.switched && this.#spendCredentialSwitch(advisor, currentModel.provider)) return true;
 		}
 
-		const retryAfterMs = extractProviderRetryHint(currentModel.provider, message, currentModel.baseUrl);
-		const usageLimit =
-			AIError.is(errorId, AIError.Flag.UsageLimit) ||
-			isUsageLimitOutcome(extractHttpStatusFromError(error), message);
+		const errorStatus =
+			assistantFailure?.errorStatus ?? extractHttpStatusFromError(error) ?? AIError.status({ message });
+		const retryAfterMs = capTransient429RetryHint(
+			errorStatus,
+			message,
+			extractProviderRetryHint(currentModel.provider, message, currentModel.baseUrl),
+		);
+		const usageLimit = AIError.is(errorId, AIError.Flag.UsageLimit) || isUsageLimitOutcome(errorStatus, message);
 		let usageRetryAtMs: number | undefined;
 		let usageBlockedUntilMs: number | undefined;
 		let usageRequestedBlockedUntilMs: number | undefined;
@@ -2378,9 +2388,10 @@ export class SessionAdvisors {
 		const retrySettings = cfgRetry.get(this.#host.settings);
 		// A usage-limit or timed rate-limit error with no sibling credential and no
 		// usable model fallback is not automatically fatal: wait out the block and
-		// retry, mirroring the primary turn-recovery. Only a wait past
-		// retry.maxDelayMs / an exhausted budget falls through to the runtime.
-		const waitOrDecline = (): Promise<boolean> =>
+		// retry, mirroring the primary turn-recovery. A usage limit declines to the
+		// runtime's quota pause; a timed rate limit declines to a fail-fast drop so
+		// the runtime never retries past retry.maxDelayMs.
+		const waitOrDecline = (): Promise<boolean | "drop"> =>
 			usageLimit || timedRateLimit
 				? this.#waitOutAdvisorProviderBlock(
 						advisor,
@@ -2553,10 +2564,10 @@ export class SessionAdvisors {
 	/**
 	 * Wait out a transient provider block (usage limit or timed rate limit) and
 	 * signal a retry, or decline. A declined usage limit latches
-	 * {@link AdvisorRuntime}'s quota state; a declined rate limit falls to the
-	 * runtime's generic 3-strike retry, so its spent budget is kept until the
-	 * batch succeeds or is abandoned. See {@link planAdvisorUsageLimitWait} for
-	 * the wait-vs-decline decision; the wait is abortable via `signal`
+	 * {@link AdvisorRuntime}'s quota state; a declined timed rate limit asks the
+	 * runtime to drop the batch immediately instead of retrying past
+	 * retry.maxDelayMs. See {@link planAdvisorUsageLimitWait} for the
+	 * wait-vs-decline decision; the wait is abortable via `signal`
 	 * (reset/dispose/session transition).
 	 */
 	async #waitOutAdvisorProviderBlock(
@@ -2573,7 +2584,7 @@ export class SessionAdvisors {
 			priorBlockedUntilTimed?: boolean;
 		},
 		signal: AbortSignal,
-	): Promise<boolean> {
+	): Promise<boolean | "drop"> {
 		const waitMs = planAdvisorUsageLimitWait({
 			retryAtMs: timing.retryAtMs,
 			blockedUntilMs: timing.blockedUntilMs,
@@ -2587,12 +2598,16 @@ export class SessionAdvisors {
 			nowMs: Date.now(),
 		});
 		if (waitMs === undefined) {
-			// A wait past retry.maxDelayMs or an exhausted budget. A latching usage
-			// limit resets the counter so a fresh episode after a reset starts over.
-			// A rate limit keeps it spent: resetting would grant a new budget on the
-			// runtime's next retry and the batch would never be dropped.
-			if (latchesOnDecline) advisor.providerWaitRetries = 0;
-			return false;
+			if (latchesOnDecline) {
+				// A latching usage limit resets the counter so a fresh episode after a
+				// reset starts over, then falls through to the runtime's quota pause.
+				advisor.providerWaitRetries = 0;
+				return false;
+			}
+			// A timed rate limit's wait exceeds retry.maxDelayMs (or its wait budget
+			// is spent). Fail fast instead of letting the runtime retry with the same
+			// capped hint beyond the configured delay cap.
+			return "drop";
 		}
 		const attempt = advisor.providerWaitRetries + 1;
 		logger.debug("advisor waiting out provider block", {

@@ -418,6 +418,13 @@ describe("AgentSession retry delay cap", () => {
 			lastError: "rate_limit_error",
 		},
 		{
+			name: "a transient 429 whose class-bounded retry still exceeds retry.maxDelayMs",
+			error: () => "429 Rate limit exceeded, too many requests retry-after-ms=18000000",
+			settings: CAP,
+			finalError: ["exceeds retry.maxDelayMs", "Provider requested 30000ms wait"],
+			lastError: "Rate limit exceeded",
+		},
+		{
 			// The default is unchanged: a multi-hour usage-limit wait without the opt-in MUST fail fast.
 			name: "a long usage-limit reset when retry.waitForUsageReset is off",
 			error: () => `429 已达到 5 小时的使用上限。您的限额将在 ${wallStamp(7_200_000, 0)} 重置。`,
@@ -466,7 +473,8 @@ describe("AgentSession retry delay cap", () => {
 		expect(end.success).toBe(false);
 		if (typeof row.finalError === "string") expect(end.finalError).toBe(row.finalError);
 		else for (const part of row.finalError) expect(end.finalError).toContain(part);
-		expect(Math.max(0, ...waits())).toBeLessThanOrEqual(100);
+		// No scheduler wait happened: the cap fired before any backoff.
+		expect(waits()).toEqual([]);
 		// The terminal error stays as the last assistant message so the caller can act on it.
 		const last = lastAssistant(session);
 		expect(last.stopReason).toBe("error");
@@ -550,6 +558,29 @@ describe("AgentSession retry delay cap", () => {
 				"retry.modelFallback": false,
 			},
 			delay: 30_000,
+		},
+		{
+			name: "the 30s rate-limit class bound for a transient 429 despite a window-sized retry hint",
+			error: () => "429 Rate limit exceeded, too many requests retry-after-ms=18000000",
+			settings: {
+				"retry.baseDelayMs": 5,
+				"retry.maxDelayMs": 60_000,
+				"retry.maxRetries": 1,
+				"retry.modelFallback": false,
+			},
+			delay: 30_000,
+		},
+		{
+			name: "the 5s concurrency class bound for a max_parallel_requests 429 despite a window-sized retry hint",
+			error: () =>
+				"429 Rate limit exceeded. Limit type: max_parallel_requests. Current limit: 4, Remaining: 0. retry-after-ms=18000000",
+			settings: {
+				"retry.baseDelayMs": 5,
+				"retry.maxDelayMs": 60_000,
+				"retry.maxRetries": 1,
+				"retry.modelFallback": false,
+			},
+			delay: 5_000,
 		},
 		{
 			name: "the 45-75s backoff for a hintless Google MODEL_CAPACITY_EXHAUSTED 429",

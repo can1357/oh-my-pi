@@ -1,9 +1,10 @@
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, UserContentBlock } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
+import { capTransient429RetryHint } from "@oh-my-pi/pi-ai";
 import { raceWithSignal } from "@oh-my-pi/pi-ai/utils/abort";
 import { dropReasoningDetailsEnvelopes } from "@oh-my-pi/pi-ai/utils/reasoning-source";
-import { extractRetryHint, logger } from "@oh-my-pi/pi-utils";
+import { errorMessage, extractRetryHint, logger } from "@oh-my-pi/pi-utils";
 import { isEvalStateContext } from "../eval/state";
 import {
 	collectNativeReplayRegexSecretValues,
@@ -51,6 +52,9 @@ export interface AdvisorAgent {
 	readonly state: { messages: AgentMessage[]; error?: string };
 }
 
+/** Outcome of {@link AdvisorRuntimeHost.onTurnError}. */
+export type AdvisorTurnErrorOutcome = boolean | "drop" | undefined;
+
 export interface AdvisorRuntimeHost {
 	/** Live primary transcript (use `agent.state.messages`). */
 	snapshotMessages(): AgentMessage[];
@@ -88,15 +92,17 @@ export interface AdvisorRuntimeHost {
 	 * or the dropped-after-3 path. Lets the host apply credential-level remedies
 	 * and configured model fallback that the advisor loop cannot perform itself.
 	 * Return `true` after switching models so the same clean batch is retried
-	 * immediately with a fresh failure budget. `failedMessages` contains the
-	 * failed prompt's appended turns before rollback. Errors thrown here are
-	 * logged and swallowed.
+	 * immediately with a fresh failure budget. Return `"drop"` to fail fast and
+	 * drop the bounded batch without generic retries (for example, a timed
+	 * provider wait past `retry.maxDelayMs`). False/undefined delegates to the
+	 * runtime's normal retry path. `failedMessages` contains the failed prompt's
+	 * appended turns before rollback. Errors thrown here are logged and swallowed.
 	 */
 	onTurnError?(
 		error: unknown,
 		failedMessages: readonly AgentMessage[],
 		signal: AbortSignal,
-	): Promise<boolean | undefined> | boolean | undefined;
+	): Promise<AdvisorTurnErrorOutcome> | AdvisorTurnErrorOutcome;
 	/** Called after a successful advisor turn so the host can finish fallback lifecycle reporting. */
 	onTurnSuccess?(): Promise<void> | void;
 	/** Called when a failed batch is permanently dropped so replay-only state can be discarded. */
@@ -393,12 +399,26 @@ export class AdvisorRuntime {
 	 * (`Retry-After`, `retry-after-ms=…`) carried in the error text. A fixed 1 s retry kept a
 	 * rate-limited router saturated while several sessions retried in lockstep.
 	 */
-	#retryDelayFor(attempt: number, failureText: string): number {
+	/** Drop a failed bounded batch and clear replay-only state so queued deltas re-expand. */
+	#dropFailedBatch(err: unknown): void {
+		this.#notifyFailureOnce(err);
+		this.#notifyTurnAbandoned();
+		this.#consecutiveFailures = 0;
+		this.#clearSeenContext();
+		this.#noteDroppedBacklog(err);
+	}
+
+	#retryDelayFor(attempt: number, failureText: string, errorStatus?: number): number {
 		if (this.retryDelayMs <= 0) return 0;
 		const backoff = Math.min(this.retryDelayMs * 2 ** (attempt - 1), ADVISOR_RETRY_MAX_DELAY_MS);
 		const jittered = backoff * (1 - Math.random() * ADVISOR_RETRY_JITTER_RATIO);
-		const hint = extractRetryHint(undefined, failureText);
-		return hint === undefined ? jittered : Math.max(jittered, Math.min(hint, ADVISOR_RETRY_MAX_DELAY_MS));
+		const rawHint = extractRetryHint(undefined, failureText);
+		if (rawHint === undefined) return jittered;
+		const capped = capTransient429RetryHint(errorStatus, failureText, rawHint);
+		// Class-bounded transient 429s may exceed the advisor's own 30s ceiling
+		// (capacity is 45-75s); other provider hints stay under it.
+		const hint = capped !== undefined && capped < rawHint ? capped : Math.min(rawHint, ADVISOR_RETRY_MAX_DELAY_MS);
+		return Math.max(jittered, hint);
 	}
 
 	get backlog(): number {
@@ -1669,12 +1689,14 @@ export class AdvisorRuntime {
 						continue;
 					}
 					let recovered = false;
+					let failFast = false;
 					try {
-						recovered =
-							(await raceWithSignal(
-								Promise.resolve(this.host.onTurnError?.(err, failedMessages, iterationAbort.signal)),
-								iterationAbort.signal,
-							)) === true;
+						const outcome = await raceWithSignal(
+							Promise.resolve(this.host.onTurnError?.(err, failedMessages, iterationAbort.signal)),
+							iterationAbort.signal,
+						);
+						recovered = outcome === true;
+						failFast = outcome === "drop";
 					} catch (hookErr) {
 						logger.debug("advisor onTurnError hook failed", { err: String(hookErr) });
 					}
@@ -1719,7 +1741,11 @@ export class AdvisorRuntime {
 						});
 						continue;
 					}
-					if (AIError.isUsageLimit(err)) {
+					if (failFast) {
+						logger.warn("advisor host requested fail-fast; dropping bounded batch");
+						this.#dropFailedBatch(err);
+						success = true;
+					} else if (AIError.isUsageLimit(err)) {
 						// Host recovery declined. Keep the failed review queued without
 						// spending more retries until a credential can serve it.
 						logger.warn("advisor quota exhausted", { err: String(err) });
@@ -1748,16 +1774,9 @@ export class AdvisorRuntime {
 							logger.warn("advisor quota notification failed", { err: String(notifyErr) });
 						}
 						break;
-					}
-					if (!terminalFailureRetriable) {
+					} else if (!terminalFailureRetriable) {
 						logger.warn("advisor terminal failure is non-retriable; dropping bounded batch");
-						this.#notifyFailureOnce(err);
-						this.#notifyTurnAbandoned();
-						this.#consecutiveFailures = 0;
-						// The dropped batch may carry primary-context we never delivered; drop
-						// the seen-state too so queued raw deltas re-expand before delivery.
-						this.#clearSeenContext();
-						this.#noteDroppedBacklog(err);
+						this.#dropFailedBatch(err);
 						success = true;
 					} else if (contextOverflow) {
 						this.#consecutiveFailures = 0;
@@ -1791,13 +1810,7 @@ export class AdvisorRuntime {
 						this.#consecutiveFailures++;
 						if (this.#consecutiveFailures >= 3) {
 							logger.warn("advisor failed consecutively 3 times; dropping backlog to prevent stall");
-							this.#notifyFailureOnce(err);
-							this.#notifyTurnAbandoned();
-							this.#consecutiveFailures = 0;
-							// The dropped batch may carry primary-context we never delivered; drop
-							// the seen-state too so queued raw deltas re-expand before delivery.
-							this.#clearSeenContext();
-							this.#noteDroppedBacklog(err);
+							this.#dropFailedBatch(err);
 							success = true;
 						} else {
 							this.#pending.unshift({
@@ -1808,9 +1821,13 @@ export class AdvisorRuntime {
 								wip,
 								overflowRecovery: recoveringOverflow || undefined,
 							});
+							const failureMessage = `${errorMessage(err)} ${terminalFailure?.errorMessage ?? ""}`;
 							const retryDelayMs = this.#retryDelayFor(
 								this.#consecutiveFailures,
-								`${err instanceof Error ? err.message : String(err)} ${terminalFailure?.errorMessage ?? ""}`,
+								failureMessage,
+								terminalFailure?.errorStatus ??
+									AIError.status(err) ??
+									AIError.status({ message: failureMessage }),
 							);
 							if (retryDelayMs <= 0) {
 								await Bun.sleep(0);

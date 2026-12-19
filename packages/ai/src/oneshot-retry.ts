@@ -1,4 +1,5 @@
 import * as AIError from "./error";
+import { capTransient429RetryHint } from "./error/rate-limit";
 import type { AssistantMessage } from "./types";
 import {
 	extractProviderRetryHint,
@@ -196,7 +197,7 @@ export async function retryTransientCompletion(
 					? thrown.message
 					: String(thrown)
 				: ((message as AssistantMessage).errorMessage ?? "unknown error");
-		const errorStatus = thrown !== undefined ? AIError.status(thrown) : (message as AssistantMessage).errorStatus;
+		const errorStatus = thrown !== undefined ? AIError.status(thrown) : AIError.status(message);
 		const lastAttempt = attempt >= maxAttempts;
 		if (lastAttempt || !isRetryableOneshotFailure(errorId, errorStatus, errorMessage)) {
 			if (thrown !== undefined) throw thrown;
@@ -220,10 +221,13 @@ export async function retryTransientCompletion(
 			extractedTextHintMs === undefined && suffixHintMs === undefined
 				? undefined
 				: Math.max(extractedTextHintMs ?? 0, suffixHintMs ?? 0);
-		const hintMs =
+		const hintMs = capTransient429RetryHint(
+			errorStatus,
+			errorMessage,
 			headerHintMs === undefined && textHintMs === undefined
 				? undefined
-				: Math.max(headerHintMs ?? 0, textHintMs ?? 0);
+				: Math.max(headerHintMs ?? 0, textHintMs ?? 0),
+		);
 		// An over-cap hint means "come back much later"; parking a oneshot that
 		// long is worse than surfacing the failure to the caller.
 		if (hintMs !== undefined && hintMs > maxDelayMs) {

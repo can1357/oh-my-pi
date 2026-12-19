@@ -2653,6 +2653,31 @@ describe("advisor", () => {
 			]);
 		});
 
+		it("drops the bounded batch when the host requests fail-fast", async () => {
+			const sleeps: number[] = [];
+			const sleepSpy = vi.spyOn(Bun, "sleep").mockImplementation(async (duration?: number | Date) => {
+				if (typeof duration === "number") sleeps.push(duration);
+			});
+			try {
+				const h = advisorHarness({
+					retryDelayMs: 40,
+					stateful: true,
+					rollback: false,
+					prompt: (_input, h) => {
+						h.agent.state.error = "429 Rate limit exceeded, too many requests retry-after-ms=18000000";
+					},
+					host: { onTurnError: () => "drop" },
+				});
+				h.turn();
+				await settleUntil(() => h.failures.length >= 1 && h.runtime.backlog === 0);
+				expect(h.inputs).toHaveLength(1);
+				expect(sleeps).toEqual([]);
+				h.runtime.dispose();
+			} finally {
+				sleepSpy.mockRestore();
+			}
+		});
+
 		it("backs off between consecutive failures and honors a provider retry hint", async () => {
 			const times: number[] = [];
 			const h = advisorHarness({
@@ -2671,6 +2696,36 @@ describe("advisor", () => {
 			// The second wait is 80 ms doubled, minus at most 25% jitter.
 			expect(times[1] - times[0]).toBeGreaterThanOrEqual(145);
 			expect(times[2] - times[1]).toBeGreaterThanOrEqual(58);
+		});
+
+		it("bounds a window-sized transient 429 hint to the shared class backoff", async () => {
+			const cases: Array<[message: string, expectedWaitMs: number]> = [
+				["429 Rate limit exceeded, too many requests retry-after-ms=18000000", 30_000],
+				["429 Rate limit exceeded. Limit type: max_parallel_requests retry-after-ms=18000000", 5_000],
+				["429 Service overloaded (529) retry-after-ms=18000000", 75_000],
+			];
+			for (const [message, expectedWaitMs] of cases) {
+				const sleeps: number[] = [];
+				const sleepSpy = vi.spyOn(Bun, "sleep").mockImplementation(async (duration?: number | Date) => {
+					if (typeof duration === "number") sleeps.push(duration);
+				});
+				try {
+					const h = advisorHarness({
+						retryDelayMs: 40,
+						stateful: true,
+						rollback: false,
+						prompt: (_input, h) => {
+							h.agent.state.error = message;
+						},
+					});
+					h.turn();
+					await settleUntil(() => h.failures.length >= 1 && h.runtime.backlog === 0);
+					expect(sleeps).toContain(expectedWaitMs);
+					h.runtime.dispose();
+				} finally {
+					sleepSpy.mockRestore();
+				}
+			}
 		});
 
 		it("drops a terminal non-retriable assistant failure without retrying", async () => {

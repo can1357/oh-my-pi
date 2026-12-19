@@ -1,4 +1,4 @@
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, vi } from "bun:test";
 import { retryTransientCompletion } from "@oh-my-pi/pi-ai/oneshot-retry";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai/types";
 
@@ -174,6 +174,37 @@ describe("retryTransientCompletion", () => {
 		else expect(outcome.stopReason).toBe("stop");
 	});
 
+	it("retries a transient 429 with a window-sized hint at the class bound", async () => {
+		vi.useFakeTimers();
+		try {
+			const failure = message({
+				stopReason: "error",
+				errorStatus: 429,
+				errorMessage: "rate_limit_error: too many requests",
+			});
+			let calls = 0;
+			const waits: number[] = [];
+			const outcome = retryTransientCompletion(async () => (++calls === 1 ? failure : message()), {
+				baseDelayMs: 1,
+				maxAttempts: 2,
+				maxDelayMs: 60_000,
+				getResponseHeaders: () => ({ "retry-after": "18000" }),
+				onRetry: info => waits.push(info.delayMs),
+			});
+			const flush = async () => {
+				for (let turn = 0; turn < 20; turn++) await Promise.resolve();
+			};
+			await flush();
+			expect(waits).toEqual([30_000]);
+			vi.advanceTimersByTime(30_000);
+			await flush();
+			expect((await outcome).stopReason).toBe("stop");
+			expect(calls).toBe(2);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
 	it("recovers retry-after from a thrown provider error's own headers", async () => {
 		let calls = 0;
 		const delays: number[] = [];
@@ -195,14 +226,15 @@ describe("retryTransientCompletion", () => {
 	it("applies the provider reset-timezone policy to a naive absolute reset", async () => {
 		// "2099-09-01 06:00:00" with no offset: Z.AI reads it as Beijing time
 		// (2099-08-31T22:00Z, already elapsed → discarded → normal backoff retry),
-		// while a provider with no declared offset reads it as UTC (now+6h, over
-		// the 3h cap → fail fast). Same body; provider policy flips the flow.
+		// while a provider with no declared offset reads it as UTC (now+6h). The
+		// transient hint is capped to the 30s class bound, still over this test's
+		// 1s cap → fail fast. Same body; provider policy flips the flow.
 		const fixedNow = Date.parse("2099-09-01T00:00:00Z");
 		const realNow = Date.now;
 		Date.now = () => fixedNow;
 		try {
 			const errorMessage = "rate_limit_error: too many requests. Your limit will reset at 2099-09-01 06:00:00";
-			const opts = { baseDelayMs: 1, maxAttempts: 2, maxDelayMs: 3 * 60 * 60_000 } as const;
+			const opts = { baseDelayMs: 1, maxAttempts: 2, maxDelayMs: 1_000 } as const;
 
 			let genericCalls = 0;
 			const generic = await retryTransientCompletion(() => {

@@ -182,6 +182,24 @@ describe("parseRateLimitReason", () => {
 		["Too many concurrent invocations", "CONCURRENT_LIMIT"],
 		[VERTEX_CONCURRENT, "CONCURRENT_LIMIT"],
 		[CONCURRENT_REACHED, "CONCURRENT_LIMIT"],
+		[
+			"429 Rate limit exceeded. Limit type: max_parallel_requests. Current limit: 4, Remaining: 0.",
+			"CONCURRENT_LIMIT",
+		],
+		["429 Max parallel request limit reached (rate_limit_type: max_parallel_requests)", "CONCURRENT_LIMIT"],
+		[
+			"429 Rate limit exceeded. Limit type: max_parallel_requests. quota exceeded for this account",
+			"QUOTA_EXHAUSTED",
+		],
+		["429 rate_limit_type: max_parallel_requests usage_limit_reached", "QUOTA_EXHAUSTED"],
+		[
+			"429 Rate limit exceeded (rate_limit_type: max_parallel_requests — concurrency admission limit reached; retry after in-flight requests settle)",
+			"CONCURRENT_LIMIT",
+		],
+		[
+			"429 quota exceeded for this account (rate_limit_type: max_parallel_requests — concurrency admission limit reached; retry after in-flight requests settle)",
+			"QUOTA_EXHAUSTED",
+		],
 		["Service overloaded 529", "MODEL_CAPACITY_EXHAUSTED"],
 		["429 model spending capacity reached, slow down", "MODEL_CAPACITY_EXHAUSTED"],
 		["Internal Server Error (500)", "SERVER_ERROR"],
@@ -225,6 +243,17 @@ describe("parseRateLimitReason", () => {
 		["Google API error (429): Too many requests", "RATE_LIMIT_EXCEEDED"],
 	])("%s → %s", (message, reason) => {
 		expect<string>(parseRateLimitReason(message)).toBe(reason);
+	});
+
+	it("keeps explicit quota wording authoritative over the concurrency marker", () => {
+		const marker = "rate_limit_type: max_parallel_requests";
+		const quota = `429 Rate limit exceeded. ${marker}. quota exceeded for this account`;
+		const usage = `429 ${marker} usage_limit_reached`;
+		expect(isConcurrencyCapExclusion(429, quota)).toBe(false);
+		expect(isUsageLimitOutcome(429, quota)).toBe(true);
+		expect(isUsageLimitOutcome(429, usage)).toBe(true);
+		expect(isConcurrencyCapExclusion(429, `429 ${marker}`)).toBe(true);
+		expect(isUsageLimitOutcome(429, `429 ${marker}`)).toBe(false);
 	});
 
 	it("does not classify bare concurrency feature rejections or usage-credit diagnostics as caps", () => {

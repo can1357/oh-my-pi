@@ -1,6 +1,7 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, setSystemTime, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
+import { scheduler } from "node:timers/promises";
 import { Agent, type AgentMessage, type StreamFn } from "@oh-my-pi/pi-agent-core";
 import * as compactionModule from "@oh-my-pi/pi-agent-core/compaction";
 import { type AssistantMessage, AuthStorage, type Model } from "@oh-my-pi/pi-ai";
@@ -898,6 +899,83 @@ describe("AgentSession advisor toggle", () => {
 		expect(markUsageLimitReached).toHaveBeenCalledTimes(1);
 		expect(prompt).toHaveBeenCalledTimes(2);
 		expect(live.getAdvisorStatusOverview().advisors[0]).toMatchObject({ status: "running", yielded: true });
+	});
+
+	it.each([
+		["429 Rate limit exceeded, too many requests retry-after-ms=18000000", 30_000],
+		["429 Service overloaded (529) retry-after-ms=18000000", 75_000],
+	])("waits out a class-bounded transient 429 in the session-advisor layer (%s)", async (message, expectedWaitMs) => {
+		const { live, advisorAgent, yielded } = quotaSession([{ content: ["primary complete"] }], {
+			"retry.enabled": true,
+			"retry.baseDelayMs": 0,
+			"retry.maxDelayMs": 90_000,
+			"retry.maxRetries": 1,
+			"retry.modelFallback": false,
+		});
+		const waits: number[] = [];
+		const waitSpy = vi.spyOn(scheduler, "wait").mockImplementation(async (delayMs, options) => {
+			waits.push(delayMs);
+			options?.signal?.throwIfAborted();
+		});
+		const prompt = vi
+			.spyOn(advisorAgent, "prompt")
+			.mockRejectedValueOnce(new AIError.ProviderHttpError(message, 429))
+			.mockResolvedValue(undefined);
+
+		await live.prompt("Trigger advisor");
+		await live.waitForIdle();
+		await yielded;
+
+		expect(prompt).toHaveBeenCalledTimes(2);
+		expect(waits).toEqual([expectedWaitMs]);
+		expect(live.getAdvisorStatusOverview().advisors[0]).toMatchObject({ status: "running", yielded: true });
+		waitSpy.mockRestore();
+	});
+
+	it("drops a session-advisor batch when a capped transient 429 wait exceeds retry.maxDelayMs", async () => {
+		const { live, advisorAgent } = quotaSession([{ content: ["first"] }, { content: ["second"] }], {
+			"retry.enabled": true,
+			"retry.baseDelayMs": 0,
+			"retry.maxDelayMs": 100,
+			"retry.maxRetries": 1,
+			"retry.modelFallback": false,
+		});
+		const waitSpy = vi.spyOn(scheduler, "wait").mockResolvedValue(undefined);
+		const sleeps: Array<number | Date | undefined> = [];
+		const sleepSpy = vi.spyOn(Bun, "sleep").mockImplementation(async (duration?: number | Date) => {
+			sleeps.push(duration);
+		});
+		let calls = 0;
+		const prompt = vi.spyOn(advisorAgent, "prompt").mockImplementation(async () => {
+			calls++;
+			if (calls === 2) {
+				throw new AIError.ProviderHttpError(
+					"429 Rate limit exceeded, too many requests retry-after-ms=18000000",
+					429,
+				);
+			}
+		});
+
+		const firstYielded = nextAdvisorYield(live);
+		await live.prompt("First turn");
+		await live.waitForIdle();
+		await firstYielded;
+		const secondYielded = nextAdvisorYield(live);
+		await live.prompt("Second turn");
+		await live.waitForIdle();
+		await secondYielded;
+
+		expect(prompt).toHaveBeenCalledTimes(2);
+		expect(waitSpy).not.toHaveBeenCalled();
+		// Only zero-delay scheduling sleeps from the session are allowed; no retry delay.
+		expect(sleeps.filter(duration => duration !== 0)).toEqual([]);
+		expect(live.getAdvisorStatusOverview().advisors[0]).toMatchObject({
+			status: "error",
+			yielded: true,
+			backlog: 0,
+		});
+		sleepSpy.mockRestore();
+		waitSpy.mockRestore();
 	});
 
 	it("marks structurally classified advisor usage limits", async () => {

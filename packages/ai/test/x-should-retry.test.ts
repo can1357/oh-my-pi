@@ -69,6 +69,18 @@ test.each(["header", "body"] as const)("surfaces a %s-marked concurrency 429 imm
 	expect(error).toHaveProperty("status", 429);
 });
 
+test("defers a generic transient 429 with a window-sized retry hint to recovery", async () => {
+	const { attempts, error } = await post(() =>
+		Response.json(
+			{ error: { message: "Rate limit exceeded, too many requests" } },
+			{ status: 429, headers: { "retry-after": "18000" } },
+		),
+	);
+	expect(attempts).toBe(1);
+	expect(error).toBeInstanceOf(OpenAIHttpError);
+	expect(error).toHaveProperty("status", 429);
+});
+
 test("retries a generic 429 without the admission marker", async () => {
 	const { attempts, handle } = await post(attempt =>
 		attempt === 1
