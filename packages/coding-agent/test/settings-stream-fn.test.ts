@@ -15,6 +15,7 @@ import type { FetchImpl } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
+import { isRecord } from "@oh-my-pi/pi-utils";
 import { bindEffects } from "@oh-my-pi/pi-coding-agent/config/registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import {
@@ -273,17 +274,22 @@ describe("createSettingsAwareStreamFn", () => {
 			],
 		};
 		const wrapped = createSettingsAwareStreamFn(Settings.isolated());
-		const result = await wrapped(model, context, {
+		const stream = await wrapped(model, context, {
 			apiKey: "test-token",
 			fetch: async (_url, init) => {
-				const body: { inferenceConfig: { maxTokens: number } } = await new Response(init?.body).json();
-				expect(realPromptTokens + body.inferenceConfig.maxTokens).toBeLessThan(1_048_576);
+				const body = await new Response(init?.body).json();
+				const config = isRecord(body) ? body.inferenceConfig : undefined;
+				if (!isRecord(config) || typeof config.maxTokens !== "number") {
+					throw new Error("Missing inferenceConfig.maxTokens on the Bedrock request");
+				}
+				expect(realPromptTokens + config.maxTokens).toBeLessThan(1_048_576);
 				return Response.json(
 					{ message: "The model returned the following errors: The provided request is not valid" },
 					{ status: 400 },
 				);
 			},
-		}).result();
+		});
+		const result = await stream.result();
 		expect(result.errorStatus).toBe(400);
 		expect(isContextOverflow(result, model.contextWindow ?? undefined)).toBe(true);
 	});
