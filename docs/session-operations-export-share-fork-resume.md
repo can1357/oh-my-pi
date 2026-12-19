@@ -513,6 +513,21 @@ combined with `--continue`, `--fork`, imports, `--goal` or `--no-session`.
 `/restart` drops a launch `--restore` like the other one-shot selectors and adds
 its own for the current session.
 
+## Terminal recovery (OSC 7577)
+
+By default, omp reports `--restore` to terminals that support program recovery.
+To reopen the conversation without continuing an interrupted turn or restarting
+subagents, set this in `config.yml`:
+
+```yaml
+terminal:
+  programResumeMode: resume
+```
+
+If your terminal's trust rule matches only `--restore`, it won't match the new
+command. Update the rule to trust `--resume` before restarting the terminal.
+This setting does not change `/restart` or an explicit `--restore`.
+
 ## CLI `--continue`
 
 `SessionManager.continueRecent(cwd, sessionDir)`:
