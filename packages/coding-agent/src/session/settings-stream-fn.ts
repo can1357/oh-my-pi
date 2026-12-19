@@ -92,21 +92,6 @@ export interface SettingsStreamSlowModeContext {
 	disableServerSideFallback?: boolean;
 }
 
-/**
- * Build a {@link StreamFn} that reads provider routing/guard settings from
- * `settings` per call and forwards to `base` (defaults to `streamSimple`).
- *
- * Caller-supplied `streamOptions` normally win, including thinking budgets and
- * Kimi API format (`auto` leaves the format unset). Only thinking-budget levels
- * the user has set are added here; an unset level keeps the model's own budget
- * (schema defaults would override it — Gemini 2.5 Pro high is 32,768 in the
- * catalog and 16,384 in settings). Standard Responses WS requires its opt-in
- * setting and honors either explicit false; the output cap is lowered when
- * prompt plus cap would exceed the model's context window (see
- * {@link fitOutputTokensToContextWindow}); every request this session drives,
- * including advisor reviews and side turns like `/btw`, goes through here.
- */
-
 const THINKING_BUDGET_SETTINGS = [
 	["minimal", cfgThinkingBudgetsMinimal],
 	["low", cfgThinkingBudgetsLow],
@@ -131,6 +116,19 @@ function configuredThinkingBudgets(settings: Settings): SimpleStreamOptions["thi
 	return configured ? budgets : undefined;
 }
 
+/**
+ * Build a {@link StreamFn} that reads provider routing/guard settings from
+ * `settings` per call and forwards to `base` (defaults to `streamSimple`).
+ *
+ * Caller-supplied `streamOptions` normally win, including thinking budgets and
+ * Kimi API format (`auto` leaves the format unset). Only thinking-budget levels
+ * the user has set are added here; an unset level keeps the model's own budget.
+ * Standard Responses WS requires its opt-in setting and honors either explicit
+ * false; the output cap is lowered when prompt plus cap would exceed the model's
+ * context window (see {@link fitOutputTokensToContextWindow}); every request this
+ * session drives, including advisor reviews and side turns like `/btw`, goes
+ * through here.
+ */
 export function createSettingsAwareStreamFn(
 	settings: Settings,
 	base: StreamFn = streamSimple,

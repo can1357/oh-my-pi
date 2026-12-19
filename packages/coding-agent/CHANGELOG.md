@@ -43,6 +43,7 @@
 - Python Eval `wait(handles, raise_errors=False)` now keeps a schema parse failure in that handle's result slot instead of aborting the call, so the other handles' results are returned ([#23389](https://github.com/can1357/oh-my-pi/pull/23389) by [@eggpeat](https://github.com/eggpeat))
 - A `/tan` clone's spills now live in the parent session's local folder, so `local://<N>.log` in the clone returns the clone's own output instead of the parent's unrelated file or an error ([#23362](https://github.com/can1357/oh-my-pi/pull/23362) by [@eggpeat](https://github.com/eggpeat))
 - After the daemon reconnects, a service another session replaced is no longer kept alive by a leftover lease or treated as still owned, a service that already finished no longer blocks wait, and a service switched to persistent is no longer pinned by a lease this session retook ([#22845](https://github.com/can1357/oh-my-pi/pull/22845) by [@eggpeat](https://github.com/eggpeat)).
+- Advisor reviews now use the thinking budgets and Kimi API format you set, and still use each model's own budget when you have not set one ([#22842](https://github.com/can1357/oh-my-pi/pull/22842) by [@eggpeat](https://github.com/eggpeat))
 
 ### Removed
 
@@ -109,11 +110,6 @@
 - Fixed malformed `edit` calls from GPT models on OpenAI and Codex. If a header follows `@@:find`, `@@:before`, or `@@:after` without the required content, the call now reports which rows are missing rather than treating the header as edit content.
 - Fixed Spotlight incorrectly hiding files as already seen when the agent read or printed them after writing them.
 - Fixed `completion()` failing on the `smol` or `slow` tier without a `modelRoles` entry when the role's preferred default model is unavailable. It now uses the next available model in the role's default list.
-### Fixed
-
-- `/reload` applies edits to `SYSTEM.md`, `SYSTEM_TEMPLATE.md`, `APPEND_SYSTEM.md`, the files passed to `--system-prompt`, `--system-prompt-template` and `--append-system-prompt`, skills, task agents, custom commands, plugins, and (in the TUI) MCP servers; previously it kept the prompt files read at launch and left the rest to `/reload-plugins`. A malformed discovered `SYSTEM_TEMPLATE.md` now warns and uses the bundled prompt instead of failing startup. A `--system-prompt` or `--append-system-prompt` path omp cannot inspect (for example, permission denied) now fails startup instead of being sent as literal prompt text.
-- `/reload` reloads skills and custom commands in print mode; previously it did nothing there.
-- Advisor reviews now use the thinking budgets and Kimi API format you set, and still use each model's own budget when you have not set one ([#22842](https://github.com/can1357/oh-my-pi/pull/22842) by [@eggpeat](https://github.com/eggpeat))
 
 ## [19.7.1] - 2026-12-17
 
