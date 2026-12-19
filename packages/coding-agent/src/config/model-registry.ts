@@ -99,7 +99,7 @@ import { apiServesKind, modelKind, type ModelKind } from "@oh-my-pi/pi-catalog/t
 import { isOfficialCodexApiUrl } from "@oh-my-pi/pi-catalog/wire/codex";
 import { STENCIL_PROVIDER, stencilCloudOriginOverride } from "@oh-my-pi/pi-catalog/wire/stencil-cloud";
 import { getAgentDir, isBunTestRuntime, logger, wrapFetchForExtraCa } from "@oh-my-pi/pi-utils";
-import { groupModelCandidates, resolveProviderModelReference } from "../config/model-resolver";
+import { groupModelCandidates, providerModelCandidates, resolveProviderModelReference } from "../config/model-resolver";
 import { generateCodexAttestation } from "../live/attestation";
 import type { AuthStorage } from "../session/auth-storage";
 import { redactUrlForLog } from "../utils/redact-url";
@@ -5403,6 +5403,15 @@ export class ModelRegistry {
 		const isProviderAvailable = this.#createProviderAvailabilityCheck();
 		const full = this.#fullSnapshotForRead();
 		if (full) {
+			if (!requested.size) return [];
+			if (requested.size === 1) {
+				// A folded bucket can contain multiple provider spellings with different credentials.
+				const models = providerModelCandidates(full, requested.values().next().value!);
+				if (!models) return [];
+				return models.filter(
+					model => isProviderAvailable(model.provider) && (kind === "all" || modelKind(model) === kind),
+				);
+			}
 			// Both provider checks once per provider, not per model.
 			const listed = new Map<string, boolean>();
 			return full.filter(model => {
@@ -5603,9 +5612,9 @@ export class ModelRegistry {
 	 */
 	getProviderModels(provider: string): Model<Api>[] {
 		const normalizedProvider = provider.trim().toLowerCase();
-		return this.#modelsForProviderLookup(provider).filter(
-			model => model.provider.toLowerCase() === normalizedProvider,
-		);
+		const models = this.#modelsForProviderLookup(provider);
+		if (this.#hasFullSnapshot) return providerModelCandidates(models, normalizedProvider)?.slice() ?? [];
+		return models.filter(model => model.provider.toLowerCase() === normalizedProvider);
 	}
 
 	/**

@@ -310,7 +310,74 @@ describe("ModelRegistry lazy bundled composition", () => {
 		expect(registry.find(provider, "second")).toBe(second);
 	});
 
-	test("policy refresh invalidates scoped catalogs after models config edits", async () => {
+	test("warm provider listings skip unrelated rows and keep credentials and model kinds live", async () => {
+		const { dir, authStorage } = await fixtureDir("full-scope");
+		const settings = Settings.isolated();
+		const registry = new ModelRegistry(authStorage, path.join(dir, "models.yml"), {
+			settings,
+			cacheDbPath: ":memory:",
+		});
+		const provider = "full-scope";
+		const scope = new Set([" Full-Scope ", provider, " "]);
+		const config = { api: "openai-completions", baseUrl: "https://example.invalid/v1", apiKey: "test-key" } as const;
+		registry.registerProvider(provider, {
+			...config,
+			models: [
+				{ ...textModel, id: "tiny", name: "Tiny", kind: "tiny" },
+				{ ...textModel, id: "chat", name: "Chat" },
+			],
+		});
+		registry.registerProvider("unrelated", {
+			...config,
+			models: [{ ...textModel, id: "other", name: "Other" }],
+		});
+		const full = registry.getAll("all");
+		const expected = full.filter(model => model.provider === provider);
+		const unrelated = registry.find("unrelated", "other")!;
+		let reads = 0;
+		Object.defineProperty(unrelated, "provider", {
+			get() {
+				reads++;
+				return "unrelated";
+			},
+		});
+
+		const listed = registry.getProviderModels(" FULL-SCOPE ");
+		expect(listed).toEqual(expected);
+		listed.length = 0;
+		expect(registry.getAvailableForProviders(scope).map(model => model.id)).toEqual(["chat"]);
+		expect(registry.getAvailableForProviders(scope, "tiny").map(model => model.id)).toEqual(["tiny"]);
+		const available = registry.getAvailableForProviders(scope, "all");
+		expect(available).toEqual(expected);
+		available.length = 0;
+		expect(registry.getAvailableForProviders(new Set())).toEqual([]);
+		expect(registry.getAvailableForProviders(new Set(["missing-scope"]))).toEqual([]);
+		expect(registry.getProviderModels("missing-scope")).toEqual([]);
+		expect(reads).toBe(0);
+
+		cfgDisabledProviders.set(settings, [provider]);
+		expect(registry.getAvailableForProviders(scope, "all")).toEqual([]);
+		expect(registry.getProviderModels(provider)).toEqual(expected);
+		cfgDisabledProviders.set(settings, []);
+		authStorage.keys.removeConfig(provider);
+		expect(registry.getAvailableForProviders(scope)).toEqual([]);
+		authStorage.keys.setRuntime(provider, "new-key");
+		expect(registry.getAvailableForProviders(scope)[0]).toBe(registry.find(provider, "chat")!);
+
+		registry.registerProvider(provider, {
+			...config,
+			models: [{ ...textModel, id: "replacement", name: "Replacement" }],
+		});
+		registry.registerProvider("Full-Scope", {
+			...config,
+			models: [{ ...textModel, id: "other-spelling", name: "Other spelling" }],
+		});
+		authStorage.keys.removeConfig("Full-Scope");
+		expect(registry.getProviderModels(provider).map(model => model.id)).toEqual(["replacement", "other-spelling"]);
+		expect(registry.getAvailableForProviders(scope).map(model => model.id)).toEqual(["replacement"]);
+	});
+
+	test.each(["lazy", "full"])("policy refresh invalidates %s catalogs after models config edits", async mode => {
 		const { dir, authStorage } = await fixtureDir("scoped-refresh");
 		const configPath = path.join(dir, "models.json");
 		const writeConfig = (name: string, contextWindow: number) =>
@@ -328,18 +395,26 @@ describe("ModelRegistry lazy bundled composition", () => {
 				}),
 			);
 		await writeConfig("Before", 8192);
-		const registry = new ModelRegistry(authStorage, configPath);
+		const registry = new ModelRegistry(authStorage, configPath, {
+			settings: Settings.isolated(),
+			cacheDbPath: ":memory:",
+		});
 		const providers = new Set(["refresh-fixture"]);
-		const before = registry.getAvailableForProviders(providers)[0];
+		const read = () => {
+			if (mode === "full") registry.getAll("all");
+			return registry.getAvailableForProviders(providers)[0];
+		};
+		const before = read();
 		expect(before.name).toBe("Before");
 		expect(registry.find("refresh-fixture", "FIXTURE")).toBe(before);
 		expect(registry.find("refresh-fixture", "fixture")).toBe(before);
 		await writeConfig("After", 16384);
 		await registry.reapplyModelPolicies();
-		const after = registry.getAvailableForProviders(providers)[0];
+		const after = read();
 		expect(after).toMatchObject({ name: "After", contextWindow: 16384 });
 		expect(after).not.toBe(before);
 		expect(registry.find("refresh-fixture", "fixture")).toBe(after);
+		expect(registry.getProviderModels("refresh-fixture")[0]).toBe(after);
 	});
 
 	test("a scoped listing follows replaced overlays, new providers and newly available credentials", async () => {
