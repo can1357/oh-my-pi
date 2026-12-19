@@ -314,13 +314,14 @@ fn is_bun_build_noise(line: &str, exit_code: i32) -> bool {
 	if exit_code != 0 && is_important(line) {
 		return false;
 	}
-	let lower = line.to_ascii_lowercase();
-	lower.starts_with("bun build ")
-		|| lower.starts_with("bundled ") && lower.contains(" in ")
-		|| lower.starts_with("transpiled ")
-		|| lower.starts_with("resolving ")
-		|| lower.starts_with("installing ")
-		|| lower.starts_with("saved lockfile")
+	use primitives::starts_with_ignore_ascii_case as starts_with;
+	starts_with(line, "bun build ")
+		|| starts_with(line, "bundled ")
+			&& primitives::with_ascii_lowercase(line, |lower| lower.contains(" in "))
+		|| starts_with(line, "transpiled ")
+		|| starts_with(line, "resolving ")
+		|| starts_with(line, "installing ")
+		|| starts_with(line, "saved lockfile")
 }
 
 fn is_important(line: &str) -> bool {
