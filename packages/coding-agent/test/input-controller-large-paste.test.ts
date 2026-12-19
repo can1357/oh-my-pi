@@ -12,7 +12,7 @@ import { getKeybindings, setKeybindings } from "@oh-my-pi/pi-coding-agent/config
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { InputController } from "@oh-my-pi/pi-coding-agent/modes/controllers/input-controller";
 import type { InteractiveModeContext, SubmittedUserInput } from "@oh-my-pi/pi-coding-agent/modes/types";
-import { encodeRawPng } from "@oh-my-pi/pi-coding-agent/utils/png-encode";
+import { encodeRawPng } from "@oh-my-pi/pi-utils/png-encode";
 import { removeWithRetries } from "@oh-my-pi/pi-utils";
 import type { InputEvent } from "@oh-my-pi/pi-tui/driver/index";
 import type { InputHarness } from "./helpers/input-harness";

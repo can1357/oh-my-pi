@@ -283,11 +283,12 @@ interface Placed {
  * an image is still being prepared.
  */
 export function driverImages(
-	images: Pick<TerminalImages, "rows" | "pending">,
+	images: Pick<TerminalImages, "rows" | "pending" | "braille">,
 	capabilities: () => TerminalCapabilities,
 ): PaintImages {
 	return {
 		rows: (source, request) => images.rows(source, request),
+		braille: images.braille,
 		cell: () => {
 			const caps = capabilities();
 			return layoutCell(caps.cell ?? DEFAULT_CELL, caps.cellAspect);

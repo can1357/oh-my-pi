@@ -1,6 +1,7 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
 import { afterEach, expect, it } from "bun:test";
 import { signal } from "@oh-my-pi/pi-tui";
+import { kittyPlaceholderRows } from "@oh-my-pi/pi-tui/driver/images/kitty";
 import type { ScreenMode } from "@oh-my-pi/pi-tui/term/backend";
 import { cellGrid } from "@oh-my-pi/pi-tui/testing/cells";
 import { createTestTerminal, type TestTerminal } from "@oh-my-pi/pi-tui/testing/terminal";
@@ -10,6 +11,25 @@ const searchStatus = (t: TestTerminal) => t.screen().at(-1);
 afterEach(() => {
 	term?.dispose();
 	term = undefined;
+});
+
+it("finds and highlights a tool title after an inline Kitty spinner", () => {
+	const [spinner] = kittyPlaceholderRows({ id: 1, placement: 1, columns: 1, rows: 1 });
+	const t = (term = createTestTerminal(() => ({ main: <rows lines={[`${spinner} Read file`]} /> }), {
+		columns: 30,
+		rows: 5,
+		screen: () => "fullscreen",
+	}));
+	t.backend.openSearch();
+	t.type("Read");
+	expect(searchStatus(t)).toContain("1/1");
+	const cells = cellGrid(t.rows())[0]!;
+	expect(
+		cells
+			.filter(cell => cell.inverse)
+			.map(cell => cell.ch)
+			.join(""),
+	).toBe("Read");
 });
 
 it("finds rendered phrases across rows, cycles and rescans as output arrives, then restores the draft and anchor", () => {

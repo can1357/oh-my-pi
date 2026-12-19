@@ -12,7 +12,7 @@
 import type { UiNode } from "@oh-my-pi/pi-tui";
 import type { Block, PaintContext } from "@oh-my-pi/pi-tui/term/paint";
 import { jsonRows } from "@oh-my-pi/pi-tui/term/painters/json";
-import { spinnerIndex } from "@oh-my-pi/pi-tui/term/painters/spinner";
+import { spinnerFrame } from "@oh-my-pi/pi-tui/term/painters/spinner";
 import { renderMarkdown } from "@oh-my-pi/pi-tui/text/markdown/index";
 import { replaceTabs, truncate, visibleWidth, wrap } from "@oh-my-pi/pi-tui/text/width";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
@@ -165,8 +165,7 @@ function cellOutputRows(
 function runningGlyph(cx: PaintContext): string {
 	const theme = cx.theme;
 	if (cx.spinnerInterval === 0) return theme.fg("accent", theme.symbols.symbol("status.running"));
-	const frames = theme.symbols.spinnerFrames;
-	return theme.fg("accent", frames[spinnerIndex(cx, frames.length)]!);
+	return theme.fg("accent", spinnerFrame(cx));
 }
 
 /** `agent()` progress rows under a cell. */

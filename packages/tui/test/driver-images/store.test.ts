@@ -265,6 +265,22 @@ describe("TerminalImages: kitty", () => {
 });
 
 describe("TerminalImages: budget", () => {
+	it("a temporary UI sprite neither evicts a transcript image nor stays resident when hidden", () => {
+		const { images } = rig({}, { budget: 1, placeholders: () => true, centerBraille: true });
+		const photo = paint(images, image("photo"), { fallback: "photo" });
+		const [photoId] = ids(frame(images, [photo]).sequences, "t");
+		const sprite = createRoot(dispose => ({ glyph: images.braille!(["⠁", "⠂"], 0, "#abcdef")!, dispose }));
+		expect(images.settle()).toBe(false);
+		const sent = take(images, "main", [...photo.block().rows, sprite.glyph]);
+		const [spriteId] = ids(sent, "t");
+		expect(sent).not.toContain(kittyDelete(photoId!));
+		sprite.dispose();
+		expect(frame(images, [photo]).sequences).toBe(kittyDelete(spriteId!));
+		photo.dispose();
+		expect(frame(images, []).sequences).toBe("");
+		expect(images.purge()).toBe(kittyDelete(photoId!));
+	});
+
 	it("demotes the oldest image and re-transmits it when its successor goes away", () => {
 		const { images } = rig({}, { budget: 2 });
 		const draw = (key: string) => paint(images, image(key), { maxRows: 3, fallback: `[${key}]` });

@@ -10,6 +10,7 @@
 import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { UiNode } from "@oh-my-pi/pi-tui";
 import { defineRolePainter, type Hit, type PaintContext } from "@oh-my-pi/pi-tui/term/paint";
+import { spinnerFrame } from "@oh-my-pi/pi-tui/term/painters/spinner";
 import { defineRoleWidget } from "@oh-my-pi/pi-tui/term/widgets";
 import { padTo, truncate, visibleWidth } from "@oh-my-pi/pi-tui/text/width";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
@@ -56,7 +57,8 @@ function hubOf(node: UiNode): ModelHubState {
 }
 
 /** A sidebar entry's icon, annotation and dimming. */
-function sidebarStyle(theme: Theme, hub: ModelHubState, entry: SidebarEntry, index: number, now: number) {
+function sidebarStyle(cx: PaintContext, hub: ModelHubState, entry: SidebarEntry, index: number) {
+	const theme = cx.theme;
 	const symbol = (key: string): string => theme.symbols.symbol(key);
 	const counts = hub.searchCounts;
 	let matches: number | undefined;
@@ -75,9 +77,8 @@ function sidebarStyle(theme: Theme, hub: ModelHubState, entry: SidebarEntry, ind
 				: entry.kind === "all"
 					? symbol("icon.model")
 					: symbol(muted ? "status.shadowed" : "status.enabled");
-	const frames = theme.symbols.spinnerFrames;
 	const annotation = hub.isRefreshing(entry.providerId)
-		? theme.style("warning", frames[Math.floor(now / 80) % frames.length] ?? "")
+		? theme.style("warning", spinnerFrame(cx, "dots", "warning", Math.floor(cx.now() / 80)))
 		: theme.style("dim", matches !== undefined ? String(matches) : (entry.annotation ?? ""));
 	return {
 		icon: theme.style(muted ? "dim" : entry.kind === "provider" ? "success" : "accent", icon),
@@ -466,14 +467,13 @@ function paintHub(node: UiNode, cx: PaintContext) {
 	hub.version();
 	const rows = hub.contentRows();
 	const { sidebar, body } = hubGeometry(width, hub.entries);
-	const now = hub.entries.some(entry => hub.isRefreshing(entry.providerId)) ? cx.now() : 0;
 	const side = hubSidebarRows(
 		theme,
 		hub.entries,
 		sidebar,
 		rows,
 		{ activeId: hub.activeEntryId, focused: hub.focus === "scope", scroll: hub.sidebarScroll() },
-		(entry, index) => sidebarStyle(theme, hub, entry, index, now),
+		(entry, index) => sidebarStyle(cx, hub, entry, index),
 	);
 	const pane = bodyRows(theme, hub, body, rows);
 	const strip = hub.strip;

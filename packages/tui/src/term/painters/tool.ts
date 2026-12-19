@@ -9,7 +9,7 @@ import { truncate } from "../../text/width";
 import { type Block, definePainter, EMPTY_BLOCK, type PaintContext } from "../paint";
 import { bodyRows, borderOf, boxRows, disclosed } from "./card";
 import { styledText } from "./layout";
-import { spinnerIndex } from "./spinner";
+import { spinnerFrame } from "./spinner";
 
 /** The status glyph of a tool head: the spinner while it works (still at a 0 spinner interval). */
 function statusGlyph(cx: PaintContext, status: TspCardStatus, tone: TspTone | undefined): string {
@@ -18,9 +18,9 @@ function statusGlyph(cx: PaintContext, status: TspCardStatus, tone: TspTone | un
 	switch (status) {
 		case "running":
 		case "pending": {
-			const frames = theme.symbols.spinnerFrames;
-			if (cx.spinnerInterval === 0 || frames.length === 0) return symbol("status.pending", "muted");
-			return theme.style("accent", frames[spinnerIndex(cx, frames.length)]!);
+			if (cx.spinnerInterval === 0 || theme.symbols.spinnerFrames.length === 0)
+				return symbol("status.pending", "muted");
+			return theme.style("accent", spinnerFrame(cx));
 		}
 		case "error":
 			return symbol("status.error", "error");
