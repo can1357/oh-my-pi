@@ -1530,6 +1530,13 @@ export class AcpAgent implements Agent {
 			// ACP-declared servers (`session/new` `mcpServers`) live in this
 			// manager, in no writable config file; `/mcp` lookups must consult it.
 			mcpManager: record.mcpManager,
+			// `/plan` switches the same session mode the client's mode selector does.
+			setPlanMode: async enabled => {
+				await this.setSessionMode({
+					sessionId: record.protocolSessionId,
+					modeId: enabled ? ACP_PLAN_MODE_ID : ACP_DEFAULT_MODE_ID,
+				});
+			},
 			keepTurnOpenUntilIdle: async () => {
 				await record.session.waitForIdle();
 				// `AgentSession.#emit()` does not await listeners, so the retried

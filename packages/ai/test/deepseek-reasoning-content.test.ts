@@ -104,6 +104,16 @@ describe("DeepSeek reasoning_content tool-call replay", () => {
 		[flash, ""],
 		[getBundledModel("opencode-zen", "big-pickle") as Model<"openai-completions">, ""],
 		[deepseekModel({ provider: "moonshot", baseUrl: "https://api.moonshot.ai/v1", id: "kimi-k2.5" }), "."],
+		// A models.yml proxy that validates the exact value sets its own placeholder.
+		[
+			deepseekModel({
+				provider: "deepseek-proxy",
+				baseUrl: "https://proxy.example/v1",
+				id: "deepseek-v4-flash",
+				compat: { syntheticReasoningContentFallback: " " },
+			}),
+			" ",
+		],
 	] as const)("supplies $id's required tool-call reasoning placeholder", (model, expected) => {
 		const wire = replay(model, assistantToolCall(model));
 		expect(wire?.reasoning_content).toBe(expected);

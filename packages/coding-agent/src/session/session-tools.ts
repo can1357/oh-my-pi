@@ -1809,7 +1809,12 @@ export class SessionTools {
 	 * Applies an enabled tool set: executable tools follow at once; the head folds only when
 	 * `foldCause` is given or a fold is allowed (see {@link #headFoldAllowed}), else the change is held.
 	 */
-	async #applyActiveToolsByName(toolNames: string[], foldCause?: string, signal?: AbortSignal): Promise<void> {
+	async #applyActiveToolsByName(
+		toolNames: string[],
+		foldCause?: string,
+		signal?: AbortSignal,
+		leavingPlanMode = false,
+	): Promise<void> {
 		const force = foldCause !== undefined;
 		signal?.throwIfAborted();
 		// Special tools are never selected: their presentation follows the command
@@ -1872,7 +1877,8 @@ export class SessionTools {
 			validToolNames.push(name);
 		}
 		if (!commandTransportActive) {
-			const planModeEnabled = this.#host.planModeEnabled();
+			// A restore that leaves plan mode builds the roster plan mode is leaving for, while plan state still guards `write`.
+			const planModeEnabled = !leavingPlanMode && this.#host.planModeEnabled();
 			for (const name of SPECIAL_TOOL_NAMES) {
 				const special = this.#toolRegistry.get(name);
 				if (!special || !specialToolApplies(name, { tools, planModeEnabled })) continue;
@@ -3032,11 +3038,15 @@ export class SessionTools {
 		}, signal);
 	}
 
-	/** Restores a non-MCP presentation snapshot plus the MCP selection and non-built-in tools registered after it. */
+	/**
+	 * Restores a non-MCP presentation snapshot plus the MCP selection and non-built-in tools registered after it.
+	 * `leavingPlanMode` presents the roster without plan-mode special tools while the caller keeps plan state until the restore commits.
+	 */
 	restoreNonMCPToolPresentation(
 		nonMCPToolNames: string[],
 		nonMCPMountedToolNames: string[],
 		registeredToolNames: readonly string[],
+		options?: { leavingPlanMode?: boolean },
 	): Promise<void> {
 		return this.runToolRegistryMutation(async () => {
 			const registered = new Set(registeredToolNames);
@@ -3044,13 +3054,21 @@ export class SessionTools {
 				!isMCPToolName(name) && !this.hasBuiltInTool(name) && !registered.has(name);
 			const currentMCPToolNames = this.getSelectedMCPToolNames();
 			const currentMountedMCPToolNames = this.getMountedToolCommandNames().filter(isMCPToolName);
-			await this.setActiveToolPresentation(
-				[...nonMCPToolNames, ...currentMCPToolNames, ...this.getEnabledToolNames().filter(isLateNonBuiltIn)],
-				[
-					...nonMCPMountedToolNames,
-					...currentMountedMCPToolNames,
-					...this.getMountedToolCommandNames().filter(isLateNonBuiltIn),
-				],
+			await this.#applyToolPresentation(
+				normalizeToolNames([
+					...nonMCPToolNames,
+					...currentMCPToolNames,
+					...this.getEnabledToolNames().filter(isLateNonBuiltIn),
+				]),
+				new Set(
+					normalizeToolNames([
+						...nonMCPMountedToolNames,
+						...currentMountedMCPToolNames,
+						...this.getMountedToolCommandNames().filter(isLateNonBuiltIn),
+					]),
+				),
+				undefined,
+				options?.leavingPlanMode,
 			);
 		});
 	}
@@ -3065,13 +3083,14 @@ export class SessionTools {
 		normalized: string[],
 		mounted: ReadonlySet<string>,
 		signal?: AbortSignal,
+		leavingPlanMode?: boolean,
 	): Promise<void> {
 		const previousRuntimeSelectedToolNames = this.#runtimeSelectedToolNames;
 		this.#runtimeSelectedToolNames = new Set(
 			normalized.filter(name => !mounted.has(name) && !this.#transportDemotedNames.has(name)),
 		);
 		try {
-			await this.#applyActiveToolsByName(normalized, undefined, signal);
+			await this.#applyActiveToolsByName(normalized, undefined, signal, leavingPlanMode);
 		} catch (error) {
 			this.#runtimeSelectedToolNames = previousRuntimeSelectedToolNames;
 			throw error;

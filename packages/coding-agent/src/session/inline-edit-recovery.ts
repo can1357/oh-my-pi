@@ -22,7 +22,8 @@ import { extractInlineSloppyRegions } from "@oh-my-pi/pi-natives";
  * payload must never execute half an edit, and a turn that already carries
  * tool calls handled its own edits (any quoted payload there is commentary).
  * An edit header the model copies from a file or message reached it defused, so
- * the copy is no payload; what it copied into a payload is restored in the call.
+ * the copy is no payload; what it copied into a payload stays defused in the call, where
+ * the edit parser reads a defused header as text.
  */
 export function recoverInlineSloppyEdit(message: AssistantMessage, request: AssistantMessageRequest): number {
 	if (message.stopReason !== "stop") return 0;
@@ -44,7 +45,7 @@ export function recoverInlineSloppyEdit(message: AssistantMessage, request: Assi
 	}
 	if (payloads.length === 0) return 0;
 	message.content = message.content.filter(block => !(block.type === "text" && block.text.trim() === ""));
-	const input = restoreToolMarkup(payloads.join("\n"), request.model, request.dialect);
+	const input = restoreToolMarkup(payloads.join("\n"), request.model, request.dialect, true);
 	message.content.push({
 		type: "toolCall",
 		id: mintToolCallId(),
