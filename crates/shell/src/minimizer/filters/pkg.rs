@@ -142,8 +142,9 @@ fn success_up_to_date_short_circuit(ctx: &MinimizerCtx<'_>, cleaned: &str) -> Op
 		&& matches!(ctx.subcommand, Some("sync" | "add" | "remove"))
 		&& !uv_has_actionable_diagnostic(cleaned)
 		&& cleaned.lines().any(|line| {
-			let lower = line.trim().to_ascii_lowercase();
-			lower.starts_with("audited ") && lower.contains("package")
+			let line = line.trim();
+			primitives::starts_with_ignore_ascii_case(line, "audited ")
+				&& primitives::with_ascii_lowercase(line, |lower| lower.contains("package"))
 		}) {
 		return Some("ok (up to date)");
 	}
