@@ -727,8 +727,11 @@ fn compact_format_output(input: &str) -> String {
 	let mut errors = Vec::new();
 	let mut files = Vec::new();
 	let mut summary = Vec::new();
+	let mut lower = String::new();
 	for line in &lines {
-		let lower = line.to_ascii_lowercase();
+		lower.clear();
+		lower.push_str(line);
+		lower.make_ascii_lowercase();
 		if lower.contains("error") || lower.contains("failed") || lower.contains("oh no") {
 			errors.push(*line);
 		} else if is_format_file_line(line) {
