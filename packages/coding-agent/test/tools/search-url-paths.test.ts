@@ -137,6 +137,14 @@ describe("search tools with external URL paths", () => {
 		expect(resultText(empty)).toContain("No matches found");
 	});
 
+	it("reports the host and port but not user info for a failed scheme-less search", async () => {
+		const { tool } = await toolWith("ast_grep", "https://example.com/empty.ts", "");
+		const path = "www.private-marker@example.com:8080/missing.ts:raw";
+		const error = await rejectionOf(tool.execute("missing", { pat: "needle", path }));
+		expect(String(error)).toContain("example.com:8080/missing.ts:raw");
+		expect(String(error)).not.toContain("private-marker");
+	});
+
 	it("ast_grep materializes URL content with the source extension", async () => {
 		const { tool } = await toolWith(
 			"ast_grep",
