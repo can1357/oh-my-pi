@@ -8,7 +8,7 @@ import type { Api, AssistantMessage, Message, Model, ModelSpec } from "@oh-my-pi
 import { testModel } from "./helpers/uai2";
 import { mockFetch } from "./helpers/fetch-mock";
 import { assistant } from "./helpers/tai7";
-import { deltaChunk, sseResponse } from "./helpers/tai8";
+import { chunk, sseResponse } from "./helpers/tai8";
 import {
 	GetChatMessageRequestSchema,
 	GetChatMessageResponseSchema,
@@ -366,9 +366,15 @@ describe("chat-completions and Devin parsers confirm their reasoning as the trac
 	it("carries a Moonshot reasoning_content turn to OpenRouter", async () => {
 		const fetch = mockFetch(() =>
 			sseResponse([
-				deltaChunk({ role: "assistant", reasoning_content: TRACE }),
-				deltaChunk({ content: "Patched." }),
-				deltaChunk({}, "stop"),
+				// The fixture host echoes the id it was asked for: an echoing host
+				// stays silent under the served-model capture, so the scenario
+				// remains genuinely same-model.
+				chunk({
+					model: "kimi-k3",
+					choices: [{ index: 0, delta: { role: "assistant", reasoning_content: TRACE } }],
+				}),
+				chunk({ model: "kimi-k3", choices: [{ index: 0, delta: { content: "Patched." } }] }),
+				chunk({ model: "kimi-k3", choices: [{ index: 0, delta: {}, finish_reason: "stop" }] }),
 			]),
 		);
 		const prior = await stream(moonshotK3(), { messages: [] }, { apiKey: "test-key", fetch }).result();
