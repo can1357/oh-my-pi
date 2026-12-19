@@ -5,7 +5,11 @@ import * as path from "node:path";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { EditTool } from "@oh-my-pi/pi-coding-agent/edit";
 import { createTools, type ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
-import { ConflictHistory } from "@oh-my-pi/pi-coding-agent/tools/conflict-detect";
+import {
+	ConflictHistory,
+	getConflictHistory,
+	scanConflictLines,
+} from "@oh-my-pi/pi-coding-agent/tools/conflict-detect";
 import { removeWithRetries } from "@oh-my-pi/pi-utils";
 
 function getText(result: { content: Array<{ type: string; text?: string }> }): string {
@@ -31,6 +35,18 @@ const THREE_WAY = lines(
 	"tail",
 );
 
+/** Both sides only added lines over the base, so the block classifies additive. */
+const ADDITIVE = lines(
+	"<<<<<<< HEAD",
+	"import a.Base",
+	"import a.Main",
+	"||||||| merged common ancestors",
+	"import a.Base",
+	"=======",
+	"import a.Base",
+	"import a.Topic",
+	">>>>>>> topic",
+);
 const TWO_BLOCKS = lines(
 	"<<<<<<< A",
 	"a-ours",
@@ -333,6 +349,14 @@ const WRITE_CASES: WriteCase[] = [
 		["Resolved 2 conflicts"],
 	],
 	[
+		"resolves per-id bulk directives with @both",
+		lines("<<<<<<< A", "import a.Main", "=======", "import a.Topic", ">>>>>>> A", "tail"),
+		"conflict://*",
+		"1: @both\n",
+		"import a.Main\nimport a.Topic\ntail\n",
+		["Resolved 1 conflict"],
+	],
+	[
 		"strips copied line numbers that name no conflict",
 		TWO_WAY,
 		"conflict://*",
@@ -610,5 +634,31 @@ describe("write resolves conflicts via conflict://N", () => {
 		await read("bulk.ts:conflicts");
 		await write("conflict://*", "@ours");
 		expect(await file("bulk.ts")).toBe("\uFEFFa-ours\nmiddle\nb-ours\ntail\n");
+	});
+});
+
+describe("conflict classes and index kinds", () => {
+	it("labels an additive diff3 block, a competing block, and no class without a base", async () => {
+		const { read } = await setup({ "additive.ts": ADDITIVE, "competing.ts": THREE_WAY, "baseless.ts": TWO_WAY });
+		expect(await read("additive.ts")).toContain("· additive");
+		expect(await read("additive.ts")).not.toContain("@union");
+		expect(await read("competing.ts")).toContain("· competing");
+		const baseless = await read("baseless.ts");
+		expect(baseless).not.toContain("· additive");
+		expect(baseless).not.toContain("· competing");
+	});
+
+	it("prints the index conflict kind of a registered add-add file", async () => {
+		const { session, read } = await setup({ "both.ts": TWO_WAY });
+		const [block] = scanConflictLines(TWO_WAY.split("\n"), 1);
+		const history = getConflictHistory(session);
+		const registered = history.register({
+			absolutePath: path.join(tempDir, "both.ts"),
+			displayPath: "both.ts",
+			unmerged: "add-add",
+			...block,
+		});
+		expect(registered.unmerged).toBe("add-add");
+		expect(await read("both.ts")).toContain("- kind = both sides added the file");
 	});
 });

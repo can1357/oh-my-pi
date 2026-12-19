@@ -133,26 +133,40 @@ fn finished(prepared: Prepared) -> flume::Receiver<Prepared> {
 	rx
 }
 
+/// The arguments the layers judge: a lossy decoding, never what git runs with.
+fn decode(argv: &[BString]) -> Vec<String> {
+	argv.iter().map(|a| a.to_str_lossy().into_owned()).collect()
+}
+
 /// Run the layers on a worker thread; it wakes `waker` when done.
 fn prepare(call: &ToolCall, config: &ToolConfig, waker: Waker) -> flume::Receiver<Prepared> {
 	let env = &call.env;
 	let layers = GitLayers::from_env(|name| env.get(name.as_bytes()).and_then(|v| v.to_str().ok()));
+	let argv = &call.argv[1..];
+	let mut args = None;
 	if !layers.any() {
-		return finished(Prepared {
-			out:  Vec::new(),
-			next: Next::Git { args: call.argv[1..].to_vec(), to_stderr: false },
-		});
+		// Plain git, unless the call might finish an operation mid-conflict:
+		// a byte test settles nearly every call, git's argument grammar the
+		// rest.
+		let decoded = may_commit_during_merge(argv).then(|| decode(argv));
+		match decoded {
+			Some(decoded) if Review::finishes_operation(&decoded) => args = Some(decoded),
+			_ => {
+				return finished(Prepared {
+					out:  Vec::new(),
+					next: Next::Git { args: argv.to_vec(), to_stderr: false },
+				});
+			},
+		}
 	}
-	let args: Vec<String> = call.argv[1..]
-		.iter()
-		.map(|a| a.to_str_lossy().into_owned())
-		.collect();
+	let argv = argv.to_vec();
+	let args = args.unwrap_or_else(|| decode(&argv));
 	let cwd = call.cwd.to_path_lossy().into_owned();
 	let env = call.env.clone();
 	let config = config.clone();
 	let (tx, rx) = flume::bounded(1);
 	let job = move || {
-		let _ = tx.send(run_layers(layers, &args, &cwd, &env, &config));
+		let _ = tx.send(run_layers(layers, &args, &argv, &cwd, &env, &config));
 		waker.wake();
 	};
 	if let Err(err) = std::thread::Builder::new().name("pi-git".into()).spawn(job) {
@@ -165,9 +179,12 @@ fn prepare(call: &ToolCall, config: &ToolConfig, waker: Waker) -> flume::Receive
 }
 
 /// The guard, then in-process `worktree add`. Blocks on repository I/O.
+/// `args` is the decoding of `argv` the layers judge; git itself runs with
+/// `argv`, as the command line had it.
 fn run_layers(
 	layers: GitLayers,
 	args: &[String],
+	argv: &[BString],
 	cwd: &Path,
 	env: &EnvView,
 	config: &ToolConfig,
@@ -191,7 +208,14 @@ fn run_layers(
 			},
 		}
 	}
-	let plain = |out| Prepared { out, next: Next::Git { args: args_of(args), to_stderr: false } };
+	// An invocation redirected to another index or repository would be judged
+	// against the wrong checkout: scan only when git looks where we look.
+	if !env_redirected(exported.clone())
+		&& let Some(note) = Review::leftover_markers(cwd, args)
+	{
+		out.push((2, format!("omp: {note}\n").into_bytes()));
+	}
+	let plain = |out| Prepared { out, next: Next::Git { args: argv.to_vec(), to_stderr: false } };
 	if !layers.smart_worktree || env_redirected(exported) {
 		return plain(out);
 	}
@@ -219,6 +243,19 @@ fn run_layers(
 
 fn args_of(args: &[String]) -> Vec<BString> {
 	args.iter().map(|a| BString::from(a.as_str())).collect()
+}
+
+/// A cheap byte test for a command that might finish an operation
+/// mid-conflict: some argument is a subcommand that commits. It over-matches
+/// (a file named `merge`); [`Review::finishes_operation`] settles those on the
+/// decoded arguments.
+fn may_commit_during_merge(args: &[BString]) -> bool {
+	args.iter().any(|arg| {
+		matches!(
+			arg.as_slice(),
+			b"commit" | b"merge" | b"rebase" | b"cherry-pick" | b"revert" | b"am"
+		)
+	})
 }
 
 /// The git binary on the command's `PATH` (as an absolute path, so running
@@ -289,5 +326,31 @@ mod tests {
 			Some(temp.path().join("cmd").join("git.exe"))
 		);
 		assert_eq!(find_git(b"missing", temp.path(), &rules), None);
+	}
+
+	/// The layers judge a decoded copy of the arguments, but git runs with the
+	/// caller's bytes: a path that is not valid UTF-8 reaches it unchanged.
+	#[test]
+	fn arguments_that_are_not_utf8_reach_git_unchanged() {
+		let argv: Vec<BString> = [&b"commit"[..], b"-m", b"msg", b"--", b"caf\xE9.txt"]
+			.into_iter()
+			.map(BString::from)
+			.collect();
+		let args = decode(&argv);
+		assert!(args[4].contains('\u{FFFD}'), "the decoding is lossy");
+		let temp = tempfile::tempdir().expect("tempdir");
+		let prepared = run_layers(
+			GitLayers::default(),
+			&args,
+			&argv,
+			temp.path(),
+			&EnvView::default(),
+			&ToolConfig::default(),
+		);
+		let Next::Git { args: run, to_stderr } = prepared.next else {
+			panic!("git must run");
+		};
+		assert_eq!(run, argv);
+		assert!(!to_stderr);
 	}
 }

@@ -369,7 +369,7 @@ describe("worktree isolation helpers", () => {
 				expect(await mergeTaskBranches(repo, [TASK, side])).toEqual({
 					merged: [TASK_BRANCH],
 					failed: [side.branchName],
-					conflict: expect.stringContaining(side.branchName),
+					conflict: expect.stringMatching(/task\/genuine-conflict[\s\S]*merged\.txt/),
 				});
 				expect(await repoState()).toEqual(["", "", "", "task branch change\n"]);
 				await expect(runGit(repo, ["rev-parse", "--verify", "--quiet", "CHERRY_PICK_HEAD"])).rejects.toThrow();
