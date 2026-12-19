@@ -1143,13 +1143,13 @@
    }
   },
   {
-   "name": "blank rows before the next header space operations out",
+   "name": "blank rows ending a replacement past its Find's are spacing",
    "files": {
     "a.rs": "fn a() {}\nfn b() {}\nfn c() {}\n",
     "b.toml": "[old]\nkey = 1\n"
    },
    "args": {
-    "input": "@@:open a.rs\n@@:find\nfn a() {}\n@@:rep\nfn a2() {}\n\n@@:find\nfn c() {}\n@@:rep\nfn c2() {}\n\n\n@@:open b.toml\n@@:find\n[old]\n@@:rep\n[new]\n"
+    "input": "@@:open a.rs\n@@:find\nfn a() {}\n@@:rep\nfn a2() {}\n\n@@:find\nfn c() {}\n@@:rep\nfn c2() {}\n\n\n@@:open b.toml\n@@:find\n[old]\n@@:rep\n[new]\n\n"
    },
    "expect": {
     "files": {
@@ -1159,7 +1159,7 @@
    }
   },
   {
-   "name": "blank rows before the next header stay when they are all a replacement changes or holds",
+   "name": "blank rows ending a replacement stay when they are all it changes or holds",
    "files": {
     "a.rs": "fn a() {}\nfn b() {}\nold();\nfn c() {}\n"
    },

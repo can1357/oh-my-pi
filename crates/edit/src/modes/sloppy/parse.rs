@@ -240,11 +240,15 @@ fn raw_text(rows: &str) -> String {
 impl Body<'_> {
 	fn operation(self) -> Operation {
 		match self {
-			Self::Replace { anchor, added, all } => Operation {
-				pattern_text: raw_text(anchor),
-				rewrite: OperationRewrite::Explicit { text: raw_text(added) },
-				all,
-				delete: added.is_empty(),
+			Self::Replace { anchor, added, all } => {
+				let pattern_text = raw_text(anchor);
+				let added = unspaced(&pattern_text, added);
+				Operation {
+					rewrite: OperationRewrite::Explicit { text: raw_text(added) },
+					pattern_text,
+					all,
+					delete: added.is_empty(),
+				}
 			},
 			Self::Insert { anchor, added, at } => {
 				let mut text = String::with_capacity(added.len() + usize::from(!added.ends_with('\n')));
@@ -281,21 +285,20 @@ fn action_rows<'a>(rows: &mut Cursor<'a>, pass: Pass) -> &'a str {
 	rows.take(|row| header(row).is_none() && !(pass == Pass::Inline && end_patch(row)))
 }
 
-/// `added` less the blank rows ending it beyond those ending `anchor`: the
-/// model's spacing before the next header, not new text. One row stays (a
-/// lone blank row replaces with a blank line), and all of them stay when they
-/// are the replacement's only change from its Find.
-fn unspaced<'a>(anchor: &str, added: &'a str) -> &'a str {
-	let blank_tail = |rows: &str| {
-		rows
-			.lines()
-			.rev()
-			.take_while(|row| row.trim().is_empty())
-			.count()
-	};
+/// Replacement rows `added` less the blank rows ending them beyond those
+/// ending the decoded Find `find`: the model's spacing before the next header
+/// or the end, not new text. One row stays (a lone blank row replaces with a
+/// blank line), and all of them stay when they are the replacement's only
+/// change from its Find.
+fn unspaced<'a>(find: &str, added: &'a str) -> &'a str {
+	let blank = |row: &str| row.trim().is_empty();
 	let rows = added.lines().count();
-	let spacing = blank_tail(added)
-		.saturating_sub(blank_tail(anchor))
+	let spacing = added
+		.lines()
+		.rev()
+		.take_while(|row| blank(row))
+		.count()
+		.saturating_sub(find.rsplit('\n').take_while(|row| blank(row)).count())
 		.min(rows.saturating_sub(1));
 	if spacing == 0 {
 		return added;
@@ -306,11 +309,7 @@ fn unspaced<'a>(anchor: &str, added: &'a str) -> &'a str {
 		.map(str::len)
 		.sum();
 	let kept = &added[..end];
-	if raw_text(kept) == raw_text(anchor) {
-		added
-	} else {
-		kept
-	}
+	if raw_text(kept) == find { added } else { kept }
 }
 
 /// Consume one file's complete operations. Leave the following file header
@@ -357,21 +356,12 @@ fn operations<'a>(
 			return Err(problem("@@:find needs at least one raw anchor row."));
 		}
 		rows.pop();
-		let added_at = *rows;
-		let mut added = action_rows(rows, pass);
+		let added = action_rows(rows, pass);
 		if added.is_empty() && rows.0.is_empty() && pass == Pass::Streaming {
 			break;
 		}
 		if let Some(row) = stray_row(added, open_tail(added, *rows)) {
 			return Err(problem(&stray_message(row)));
-		}
-		// Blank rows before the next header space the payload out; at a
-		// streaming EOF, a header may come next.
-		if matches!(action, Header::Replace { .. })
-			&& (rows.peek().is_some_and(|row| header(row).is_some())
-				|| (pass == Pass::Streaming && rows.0.is_empty()))
-		{
-			added = unspaced(anchor, added);
 		}
 		match action {
 			Header::Replace { all } => visit(Body::Replace { anchor, added, all }),
@@ -381,9 +371,7 @@ fn operations<'a>(
 			},
 			_ => unreachable!(),
 		}
-		// The section ends before spacing its last replacement dropped, so
-		// re-parsing the section alone yields the same operations.
-		complete = Cursor(&added_at.0[added.len()..]);
+		complete = *rows;
 	}
 	Ok(start.to(complete))
 }
