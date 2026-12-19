@@ -21,6 +21,9 @@
 - Turns on Codex models such as GPT-6.3 Astra no longer fail with `undefined is not an object (evaluating 'r.thinking')` when the provider retries a request after an empty reasoning block while secret redaction is active ([#22707](https://github.com/can1357/oh-my-pi/issues/22707))
 - Auto-retry now retries the same model once when a gateway reports `upstream_stream_truncated` after the model streamed reasoning, instead of switching to the fallback chain on the first attempt ([#23487](https://github.com/can1357/oh-my-pi/issues/23487)).
 - `/guided-goal`, `/goal`, a resumed goal and RPC goal mode make the `goal` tool callable right away, even mid-conversation on a model whose prompt cache is warm; before, it was enabled but not declared until the next context refresh, so the interview could not finish with `goal create` ([#23504](https://github.com/can1357/oh-my-pi/issues/23504))
+### Fixed
+
+- Subagents that pause waiting on background work and later `yield` while a background bash job is still running now hand the job off (or surface the pending-job notice) and return immediately instead of blocking the parent until the leftover job exits.
 
 ## [19.8.4] - 2026-12-19
 

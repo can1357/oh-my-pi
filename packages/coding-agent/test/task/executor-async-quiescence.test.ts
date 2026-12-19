@@ -553,4 +553,171 @@ describe("runSubprocess async quiescence fresh-yield contract", () => {
 		await cleanupOutcome;
 		expect(cleanupSettled).toBe(true);
 	}, 15_000);
+
+	it("hands a still-running job to the parent when a wake turn yields during waitForRunEnd", async () => {
+		const waitEntered = Promise.withResolvers<void>();
+		const runEnded = Promise.withResolvers<void>();
+		const harness = createAsyncSession(({ promptIndex, harness: h }) => {
+			if (promptIndex === 1) h.emitAssistant("Waiting for the first job.");
+		});
+		const originalHandOff = harness.session.handOffBashJobs!.bind(harness.session);
+		harness.session.handOffBashJobs = (ownerId: string) => {
+			const jobs = originalHandOff(ownerId);
+			runEnded.resolve();
+			return jobs;
+		};
+		harness.session.waitForRunEnd = async () => {
+			waitEntered.resolve();
+			await runEnded.promise;
+		};
+
+		const run = runChild(harness, "wake-yield-handoff", { parentAgentId: "Main" });
+		await waitEntered.promise;
+		harness.emitTerminalYield({ report: "REPORT: done after wake" });
+
+		const outcome = await Promise.race([
+			run.then(result => ({ settled: true as const, result })),
+			Bun.sleep(200).then(() => ({ settled: false as const })),
+		]);
+		if (!outcome.settled) {
+			harness.cancelJob();
+			runEnded.resolve();
+			await run;
+		}
+
+		expect(outcome.settled).toBe(true);
+		if (!outcome.settled) return;
+		expect(harness.handOffs).toEqual(["Main"]);
+		expect(outcome.result.exitCode).toBe(0);
+		expect(outcome.result.output).toContain("REPORT: done after wake");
+		expect(outcome.result.handedOffJobs).toEqual([{ id: "job-1", label: "background build" }]);
+	});
+
+	it("sends the async-pending notice when a wake turn yields during waitForRunEnd without handoff", async () => {
+		const waitEntered = Promise.withResolvers<void>();
+		const runEnded = Promise.withResolvers<void>();
+		const harness = createAsyncSession(({ promptIndex, harness: h }) => {
+			if (promptIndex === 1) h.emitAssistant("Waiting for the first job.");
+			else {
+				h.cancelJob();
+				runEnded.resolve();
+			}
+		});
+		harness.session.waitForRunEnd = async () => {
+			waitEntered.resolve();
+			await runEnded.promise;
+		};
+
+		const run = runChild(harness, "wake-yield-notice");
+		await waitEntered.promise;
+		harness.emitTerminalYield({ report: "REPORT: yielded before notice" });
+
+		const outcome = await Promise.race([
+			run.then(result => ({ settled: true as const, result })),
+			Bun.sleep(200).then(() => ({ settled: false as const })),
+		]);
+		if (!outcome.settled) {
+			harness.cancelJob();
+			runEnded.resolve();
+			await run;
+		}
+
+		expect(outcome.settled).toBe(true);
+		if (!outcome.settled) return;
+		expect(harness.prompts).toHaveLength(2);
+		expect(harness.prompts[1]).toContain("job-1");
+		expect(outcome.result.exitCode).toBe(0);
+		expect(outcome.result.output).toContain("REPORT: yielded before notice");
+	});
+
+	it("hands a new bash job off when a wake turn re-yields after an earlier parked yield", async () => {
+		const { emit, subscribe } = sessionEvents();
+		const waitEntered = Promise.withResolvers<void>();
+		const runEnded = Promise.withResolvers<void>();
+		let pendingAsync = true;
+		let runningJobs: Array<{ id: string; label?: string }> = [];
+		let childRunning = true;
+		const handOffs: string[] = [];
+		const state = { messages: [] as AssistantMessage[] };
+		let toolCallSeq = 0;
+
+		const session = {
+			...childSessionDefaults(),
+			state,
+			subscribe,
+			prompt: async () => {
+				emit(yieldEnd({ report: "FIRST: waiting on child" }, `yield-${++toolCallSeq}`));
+				return true;
+			},
+			getLastAssistantMessage: () => state.messages[state.messages.length - 1],
+			get isRunActive() {
+				return pendingAsync;
+			},
+			hasQueuedSteering: () => false,
+			get wakeSources() {
+				if (!pendingAsync) return undefined;
+				return {
+					jobs: runningJobs.map(job => job.id),
+					agents: childRunning ? ["Child"] : [],
+					queued: false,
+				};
+			},
+			getAsyncJobSnapshot: () => ({ running: runningJobs, recent: [] }),
+			handOffBashJobs: (ownerId: string) => {
+				handOffs.push(ownerId);
+				const jobs = runningJobs.map(job => ({ id: job.id, label: job.label ?? "" }));
+				runningJobs = [];
+				if (!childRunning) {
+					pendingAsync = false;
+					runEnded.resolve();
+				}
+				return jobs;
+			},
+			waitForRunEnd: async () => {
+				waitEntered.resolve();
+				await runEnded.promise;
+			},
+			abort: async () => {},
+			dispose: async () => {},
+		} as unknown as AgentSession;
+
+		mockCreateAgentSession(session);
+		const run = runSubprocess(
+			executorOptions("parked-yield-rewake-handoff", { outputSchema: {}, parentAgentId: "Main" }),
+		);
+		await waitEntered.promise;
+
+		childRunning = false;
+		runningJobs = [{ id: "job-2", label: "late bash" }];
+		emit({
+			type: "message_start",
+			message: {
+				role: "custom",
+				customType: "async-result",
+				content: "<system-notice>Child completed.</system-notice>",
+				display: true,
+				attribution: "agent",
+				timestamp: Date.now(),
+			},
+		} as AgentSessionEvent);
+		emit(yieldEnd({ report: "SECOND: bash job started" }, `yield-${++toolCallSeq}`));
+
+		const outcome = await Promise.race([
+			run.then(result => ({ settled: true as const, result })),
+			Bun.sleep(200).then(() => ({ settled: false as const })),
+		]);
+		if (!outcome.settled) {
+			pendingAsync = false;
+			runningJobs = [];
+			runEnded.resolve();
+			await run;
+		}
+
+		expect(outcome.settled).toBe(true);
+		if (!outcome.settled) return;
+		expect(handOffs).toContain("Main");
+		expect(outcome.result.exitCode).toBe(0);
+		expect(outcome.result.output).toContain("SECOND: bash job started");
+		expect(outcome.result.handedOffJobs).toEqual([{ id: "job-2", label: "late bash" }]);
+	});
 });

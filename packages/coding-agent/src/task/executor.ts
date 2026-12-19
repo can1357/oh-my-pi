@@ -1616,6 +1616,8 @@ interface RunMonitorArgs {
  * processing, abort/budget machinery, usage accumulation, and output capture
  * for one assignment run.
  */
+type TurnStopKind = "yield" | "budget";
+
 interface SubagentRunMonitor {
 	readonly progress: AgentProgress;
 	/** Fires when the run was asked to stop (caller signal, timeout, budget, terminate). */
@@ -1644,6 +1646,7 @@ interface SubagentRunMonitor {
 	yieldTurnStopRequested(): boolean;
 	/** Resolves when the yield turn-stop session abort has settled (immediately when none fired). */
 	waitForYieldTurnStop(): Promise<void>;
+	onTurnStop(listener: (kind: TurnStopKind) => void): () => void;
 	/**
 	 * While held, a successful terminal `yield` stops the free-running turn
 	 * (like a yield while something can still wake the run) instead of ending the run,
@@ -1791,6 +1794,10 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 	let yieldAcceptedAt: number | undefined;
 	let yieldTurnStopRequested = false;
 	let yieldTurnStopPromise: Promise<void> | null = null;
+	const turnStopListeners = new Set<(kind: TurnStopKind) => void>();
+	const notifyTurnStop = (kind: TurnStopKind) => {
+		for (const listener of turnStopListeners) listener(kind);
+	};
 	/** Later steps remain: see {@link SubagentRunMonitor.holdForSteps}. */
 	let stepsHeld = false;
 	/** The latest yield reported an error (`status: "aborted"`). */
@@ -1920,6 +1927,7 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 					});
 				})
 			: Promise.resolve();
+		notifyTurnStop("budget");
 	};
 
 	const failWithError = (message: string) => {
@@ -1946,6 +1954,7 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 					});
 				})
 			: Promise.resolve();
+		notifyTurnStop("yield");
 	};
 
 	// Handle abort signal
@@ -2941,6 +2950,12 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 				}
 			}
 		},
+		onTurnStop: listener => {
+			turnStopListeners.add(listener);
+			return () => {
+				turnStopListeners.delete(listener);
+			};
+		},
 		holdForSteps: (held: boolean) => {
 			stepsHeld = held;
 		},
@@ -3004,6 +3019,7 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 		scheduleProgress,
 		finish: () => {
 			resolved = true;
+			turnStopListeners.clear();
 			listenerController.abort();
 			if (runtimeTimeoutId !== undefined) {
 				clearTimeout(runtimeTimeoutId);
@@ -3316,6 +3332,23 @@ async function driveSessionToResult(
 				});
 			}
 		};
+		const waitForRunEndOrTurnStop = async (): Promise<void> => {
+			checkAbort();
+			const budgetStopBefore = monitor.budgetStopRequested();
+			if (monitor.yieldTurnStopRequested()) return;
+			const wake = Promise.withResolvers<void>();
+			const unsubscribe = monitor.onTurnStop(kind => {
+				if (kind === "yield" || !budgetStopBefore) wake.resolve();
+			});
+			let runEnd: Promise<void> | undefined;
+			try {
+				runEnd = session.waitForRunEnd();
+				await awaitAbortable(Promise.race([runEnd, wake.promise]));
+			} finally {
+				unsubscribe();
+				void runEnd?.catch(() => {});
+			}
+		};
 		const settle = async (): Promise<void> => {
 			let asyncPendingNoticeSent = false;
 			while (!abortSignal.aborted) {
@@ -3371,7 +3404,7 @@ async function driveSessionToResult(
 					break;
 				}
 				if (!yielded) {
-					await awaitAbortable(session.waitForRunEnd());
+					await waitForRunEndOrTurnStop();
 					continue;
 				}
 				if (!asyncPendingNoticeSent) {
@@ -3393,7 +3426,7 @@ async function driveSessionToResult(
 						continue;
 					}
 				}
-				await awaitAbortable(session.waitForRunEnd());
+				await waitForRunEndOrTurnStop();
 				// Results delivered before the run ended invalidated the
 				// recorded yield: the next iteration's ladder demands a fresh one.
 			}
