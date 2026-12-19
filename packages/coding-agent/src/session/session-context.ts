@@ -22,8 +22,6 @@ import {
 	type ServiceTierByFamily,
 } from "@oh-my-pi/pi-ai";
 import * as snapcompact from "@oh-my-pi/snapcompact";
-import { newSessionThinkingLevel } from "../thinking/levels";
-import type { ConfiguredThinkingLevel } from "../utils/render-utils";
 import { isRecord } from "@oh-my-pi/pi-utils";
 import * as prompt from "@oh-my-pi/pi-utils/prompt";
 import {
@@ -182,6 +180,8 @@ export interface SessionContext {
 	thinkingLevel?: string;
 	/** Configured thinking selector (`"auto"` or a concrete level) from the latest change. */
 	configuredThinkingLevel?: string;
+	/** Whether the path records a thinking choice other than a retry-fallback hop's. */
+	hasSavedThinkingEntry?: boolean;
 	serviceTier?: ServiceTierByFamily;
 	/** Model roles: { default: "provider/modelId", small: "provider/modelId", ... } */
 	models: Record<string, string>;
@@ -441,90 +441,6 @@ export function getReadableCompactionEntry(
 	return null;
 }
 
-interface SavedThinkingLevel {
-	thinkingLevel: string | undefined;
-	configured: string | undefined;
-}
-
-/**
- * Thinking selector resume and revival should keep.
- *
- * A retry-fallback hop is ephemeral: the level it applied (a chain entry's
- * `:level`, written on the following entry) must not outlive the hop. When the
- * path still ends on a hop, restore the level in effect before the first hop.
- * An explicit choice recorded during that fallback (`retryFallback: false`)
- * replaces the snapshot, so a later hop restores the choice. A non-fallback
- * model switch supersedes the snapshot: it keeps the effort then in effect and
- * writes no thinking entry when the effort does not change, so that effort is
- * what a later hop restores. When no thinking entry existed before the first hop
- * and no later switch or explicit choice adopted one, hop entries are ignored
- * and the configured default is used.
- */
-export function resolveSessionThinking(path: readonly SessionEntry[]): {
-	thinkingLevel: string | undefined;
-	configuredThinkingLevel: string | undefined;
-	hasSavedThinkingEntry: boolean;
-} {
-	let thinkingLevel: string | undefined = "off";
-	let configuredThinkingLevel: string | undefined;
-	let saved: SavedThinkingLevel | undefined;
-	let preFallbackThinking: SavedThinkingLevel | undefined;
-	let thinkingFromFallbackHop = false;
-	let previous: SessionEntry | undefined;
-
-	for (const entry of path) {
-		if (entry.type === "thinking_level_change") {
-			thinkingLevel = entry.thinkingLevel ?? "off";
-			configuredThinkingLevel = entry.configured ?? entry.thinkingLevel ?? undefined;
-			thinkingFromFallbackHop =
-				entry.retryFallback ?? (previous?.type === "model_change" && previous.resolvedModelIsFallback === true);
-			if (!thinkingFromFallbackHop) {
-				saved = { thinkingLevel, configured: configuredThinkingLevel };
-				// An explicit choice during a fallback replaces what a later hop restores.
-				// Legacy entries omit the flag and keep the snapshot from the first hop.
-				if (preFallbackThinking && entry.retryFallback === false) preFallbackThinking = saved;
-			}
-		} else if (entry.type === "model_change") {
-			if (entry.resolvedModelIsFallback === true) {
-				if (!preFallbackThinking && saved) preFallbackThinking = saved;
-			} else {
-				// A real saved effort survives this switch even when no new thinking entry is
-				// written. With no saved effort, do not promote a fallback hop's ephemeral one.
-				if (saved) saved = { thinkingLevel, configured: configuredThinkingLevel };
-				preFallbackThinking = undefined;
-			}
-		}
-		previous = entry;
-	}
-
-	if (preFallbackThinking && thinkingFromFallbackHop) {
-		thinkingLevel = preFallbackThinking.thinkingLevel;
-		configuredThinkingLevel = preFallbackThinking.configured;
-	} else if (thinkingFromFallbackHop && !saved) {
-		thinkingLevel = "off";
-		configuredThinkingLevel = undefined;
-	}
-
-	return { thinkingLevel, configuredThinkingLevel, hasSavedThinkingEntry: saved !== undefined };
-}
-
-/**
- * Thinking selector for a resumed session that recorded no saved choice.
- * A suffix on the restored model selector wins; otherwise a new session's
- * policy applies (explicit role suffix or preset effort, then the model's
- * default level, then the configured default). An explicit model override
- * skips a selector it replaces and the default role suffix.
- */
-export function thinkingLevelWithoutSavedChoice(
-	model: Model | undefined,
-	restoredSelectorLevel: ConfiguredThinkingLevel | undefined,
-	roleLevel: ConfiguredThinkingLevel | undefined,
-	configuredDefault: ConfiguredThinkingLevel | undefined,
-): ConfiguredThinkingLevel | undefined {
-	if (restoredSelectorLevel !== undefined) return restoredSelectorLevel;
-	return newSessionThinkingLevel(model, roleLevel, configuredDefault);
-}
-
 export function buildSessionContext(
 	entries: SessionEntry[],
 	leafId?: string | null,
@@ -587,11 +503,9 @@ export function buildBranchContext(
 	path: readonly SessionEntry[],
 	options?: BuildSessionContextOptions,
 ): SessionContext {
-	// Extract settings and find compaction. Thinking is resolved on its own so a
-	// retry-fallback hop cannot outlive resume (see resolveSessionThinking).
-	const resolvedThinking = resolveSessionThinking(path);
-	const thinkingLevel = resolvedThinking.thinkingLevel;
-	const configuredThinkingLevel = resolvedThinking.configuredThinkingLevel;
+	// Extract settings and find compaction
+	let thinkingLevel: string | undefined = "off";
+	let configuredThinkingLevel: string | undefined;
 	let serviceTier: ServiceTierByFamily | undefined;
 	const models: Record<string, string> = {};
 	let compaction: CompactionEntry | null = null;
@@ -606,9 +520,29 @@ export function buildBranchContext(
 	// with the wrong model id, which previously clobbered the user's pick on
 	// resume (issue #849).
 	let hasExplicitDefaultModel = false;
+	// A retry-fallback hop is ephemeral: resume and revival restore the
+	// pre-fallback model, so the thinking level the hop applied (a chain entry's
+	// `:level` suffix) must not outlive it either. Snapshot the level in effect
+	// before the first hop; it wins unless a later change (user pick, restore,
+	// non-fallback model switch) superseded the hop's own entry. Hop entries are
+	// not saved choices: with none other recorded, the configured default applies.
+	let preFallbackThinking: { thinkingLevel: string | undefined; configured: string | undefined } | undefined;
+	let thinkingFromFallbackHop = false;
+	let hasSavedThinkingEntry = false;
+	let previous: SessionEntry | undefined;
 
 	for (const entry of path) {
-		if (entry.type === "model_change") {
+		if (entry.type === "thinking_level_change") {
+			thinkingLevel = entry.thinkingLevel ?? "off";
+			configuredThinkingLevel = entry.configured ?? entry.thinkingLevel ?? undefined;
+			thinkingFromFallbackHop = previous?.type === "model_change" && previous.resolvedModelIsFallback === true;
+			if (!thinkingFromFallbackHop) hasSavedThinkingEntry = true;
+		} else if (entry.type === "model_change") {
+			if (entry.resolvedModelIsFallback !== true) {
+				preFallbackThinking = undefined;
+			} else if (!preFallbackThinking && hasSavedThinkingEntry) {
+				preFallbackThinking = { thinkingLevel, configured: configuredThinkingLevel };
+			}
 			// New format: { model: "provider/id", role?: string }
 			if (entry.model) {
 				const role = entry.role ?? "default";
@@ -641,6 +575,14 @@ export function buildBranchContext(
 			mode = entry.mode === "plan_paused" ? "none" : entry.mode;
 			modeData = entry.data;
 		}
+		previous = entry;
+	}
+	if (preFallbackThinking && thinkingFromFallbackHop) {
+		thinkingLevel = preFallbackThinking.thinkingLevel;
+		configuredThinkingLevel = preFallbackThinking.configured;
+	} else if (!hasSavedThinkingEntry) {
+		thinkingLevel = "off";
+		configuredThinkingLevel = undefined;
 	}
 
 	if (options?.model && !options.transcript) {
@@ -1161,6 +1103,7 @@ export function buildBranchContext(
 		nextCacheMissExplained: options?.transcript ? pendingReset : undefined,
 		thinkingLevel,
 		configuredThinkingLevel,
+		hasSavedThinkingEntry,
 		serviceTier,
 		models,
 		injectedTtsrRules,
