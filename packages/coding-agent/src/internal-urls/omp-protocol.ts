@@ -209,14 +209,26 @@ async function materializeOmpDoc(
 	// A doc already being materialized by an ancestor on this call stack (a
 	// link cycle) has a deterministic target the ancestor is about to write;
 	// link to that path instead of recursing into it again.
-	if (ancestors.has(docPath)) return ancestors.get(docPath)!;
+	const ancestorTarget = ancestors.get(docPath);
+	if (ancestorTarget !== undefined) {
+		// A live ancestor (a link cycle) has passed its own containment check, but
+		// a failed ancestor must never be reused: failures delete their guard
+		// entry below, and this re-check refuses a path swapped outside the root
+		// since that check, instead of returning it unchecked.
+		return (await resolveContainedPathForWrite(realRoot, ancestorTarget)).status === "outside"
+			? null
+			: ancestorTarget;
+	}
 	ancestors.set(docPath, target);
 	// Write-path containment: a missing leaf is only safe when every existing
 	// ancestor resolves inside the cache root, so a symlinked digest dir (or
 	// any symlinked prefix) is refused instead of being followed by mkdir and
 	// the write. `missing` is the ordinary cache miss, which the write fills.
 	const resolution = await resolveContainedPathForWrite(realRoot, target);
-	if (resolution.status === "outside") return null;
+	if (resolution.status === "outside") {
+		ancestors.delete(docPath);
+		return null;
+	}
 
 	// Plan the link rewrites and collect the corpus targets to materialize.
 	// An ancestor target's path is already known; any other target's path is
@@ -267,22 +279,25 @@ async function materializeOmpDoc(
 			},
 		);
 	let rewritten = buildRewritten(new Set());
-	if (resolution.status === "ok") {
-		// The path is content-addressed: a hit is only valid while the bytes
-		// still hash to the rewritten body they were written from. A replaced
-		// file (same path, different body) fails the check and is regenerated
-		// below; its link targets were materialized when it was written.
-		if ((await hashFileDigest(target)) === digestOf(rewritten)) return target;
-	}
-
 	// Materialize each linked doc first so a rewritten destination resolves
-	// to a file that exists. Ancestor targets are written by the ancestor;
-	// a target that refuses (containment) keeps its original destination.
+	// to a file that exists, and so a cache hit below revalidates them: a
+	// nested doc changed or evicted since this file was written (e.g. an
+	// upgrade) must not leave the hit serving stale or dangling links.
+	// Ancestor targets are written by the ancestor; a target that refuses
+	// (containment) keeps its original destination.
 	const failed = new Set<string>();
 	for (const [normalized, targetContent] of pending) {
 		if ((await materializeOmpDoc(normalized, targetContent, ancestors)) === null) failed.add(normalized);
 	}
 	if (failed.size > 0) rewritten = buildRewritten(failed);
+	if (resolution.status === "ok") {
+		// The path is content-addressed: a hit is only valid while the bytes
+		// still hash to the rewritten body they were written from, with the
+		// linked docs revalidated above. A replaced file (same path,
+		// different body), or a linked doc that changed or now refuses,
+		// changes the expected body and is regenerated below.
+		if ((await hashFileDigest(target)) === digestOf(rewritten)) return target;
+	}
 
 	// The random suffix keeps concurrent writers of the same doc from colliding
 	// on one temp path before the atomic rename.
@@ -291,12 +306,16 @@ async function materializeOmpDoc(
 		await fs.mkdir(path.dirname(target), { recursive: true });
 		// Recheck the now-existing parent: a component could have been swapped
 		// for a symlink between the pre-check and the mkdir.
-		if ((await resolveContainedPath(realRoot, path.dirname(target))).status !== "ok") return null;
+		if ((await resolveContainedPath(realRoot, path.dirname(target))).status !== "ok") {
+			ancestors.delete(docPath);
+			return null;
+		}
 		await Bun.write(tempPath, rewritten, { mode: 0o444 });
 		await fs.rename(tempPath, target);
 	} catch (error) {
 		await fs.rm(tempPath, { force: true }).catch(() => undefined);
 		logger.debug("omp:// doc materialization failed", { docPath, error: String(error) });
+		ancestors.delete(docPath);
 		return null;
 	}
 	return target;

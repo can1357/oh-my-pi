@@ -5,7 +5,7 @@ import * as path from "node:path";
 import * as url from "node:url";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { getDocsDiskRoot, getEmbeddedDoc } from "@oh-my-pi/pi-coding-agent/internal-urls/docs-index";
+import { getDocFilenames, getDocsDiskRoot, getEmbeddedDoc } from "@oh-my-pi/pi-coding-agent/internal-urls/docs-index";
 import { resolveMarkdownLinkHrefs } from "@oh-my-pi/pi-coding-agent/internal-urls/hyperlink-targets";
 import type { ResolveContext } from "@oh-my-pi/pi-coding-agent/internal-urls/types";
 import { LocalProtocolHandler } from "@oh-my-pi/pi-coding-agent/internal-urls/local-protocol";
@@ -33,6 +33,56 @@ async function replyLinkTargets(text: string, options?: ResolveContext): Promise
 /** `text` as the assistant message renders it: resolved destinations swapped in. */
 function linked(text: string, targets: ReadonlyMap<string, string>): string {
 	return rewriteLinkDestinations(text, href => targets.get(href));
+}
+
+/**
+ * The cached copy rewrites corpus-relative destinations to their targets'
+ * cached paths, so it equals the embedded body everywhere else: stripping
+ * destinations must leave identical text, non-corpus destinations must be
+ * unchanged, and each rewritten destination must resolve to an existing
+ * cached file inside the cache, anchor preserved.
+ */
+async function expectCachedMatchesEmbedded(docPath: string, cachedPath: string, cacheDir: string): Promise<void> {
+	const cached = await Bun.file(cachedPath).text();
+	const embedded = (await getEmbeddedDoc(docPath))!;
+	const stripDestinations = (text: string) => text.replace(/\]\([^)]*\)/g, "]()");
+	expect(stripDestinations(cached)).toBe(stripDestinations(embedded));
+	const destinations = (text: string) => [...text.matchAll(/\]\(([^)\s]+)\)/g)].map(match => match[1]!);
+	const embeddedDestinations = destinations(embedded);
+	const cachedDestinations = destinations(cached);
+	expect(cachedDestinations.length).toBe(embeddedDestinations.length);
+	const corpus = new Set(getDocFilenames());
+	const realCacheDir = await fs.realpath(cacheDir).catch(() => cacheDir);
+	for (let index = 0; index < embeddedDestinations.length; index++) {
+		const from = embeddedDestinations[index]!;
+		const to = cachedDestinations[index]!;
+		const suffixAt = from.search(/[#?]/);
+		const fromPath = suffixAt === -1 ? from : from.slice(0, suffixAt);
+		const suffix = suffixAt === -1 ? "" : from.slice(suffixAt);
+		let decoded = fromPath;
+		try {
+			decoded = decodeURIComponent(fromPath);
+		} catch {
+			expect(to).toBe(from);
+			continue;
+		}
+		const normalized = path.posix.normalize(path.posix.join(path.posix.dirname(docPath), decoded));
+		if (
+			fromPath.length === 0 ||
+			fromPath.startsWith("/") ||
+			/^[a-z][a-z0-9+.-]*:/i.test(fromPath) ||
+			!corpus.has(normalized)
+		) {
+			expect(to).toBe(from);
+			continue;
+		}
+		expect(to).not.toBe(from);
+		expect(to.endsWith(suffix)).toBe(true);
+		const resolved = path.resolve(path.dirname(cachedPath), to.split(/[#?]/)[0]!);
+		expect(path.relative(realCacheDir, resolved).startsWith("..")).toBe(false);
+		expect(await Bun.file(resolved).exists()).toBe(true);
+		expect(path.basename(resolved)).toBe(path.posix.basename(normalized));
+	}
 }
 
 beforeAll(async () => {
@@ -139,7 +189,7 @@ describe("resource links in assistant replies", () => {
 		expect(path.basename(cachedPath)).toBe("tui.md");
 		const cached = await fs.stat(cachedPath);
 		expect(cached.isFile()).toBe(true);
-		expect(await Bun.file(cachedPath).text()).toBe((await getEmbeddedDoc("tui.md"))!);
+		await expectCachedMatchesEmbedded("tui.md", cachedPath, docsCacheDir);
 		expect(linked(text, targets)).toBe(`[Harness docs](${fileUri})`);
 		const router = InternalUrlRouter.instance();
 		const corpusRoot = getDocsDiskRoot();
@@ -185,7 +235,7 @@ describe("resource links in assistant replies", () => {
 			"tools",
 			"read.md",
 		]);
-		expect(await Bun.file(cachedPath).text()).toBe((await getEmbeddedDoc(docPath))!);
+		await expectCachedMatchesEmbedded(docPath, cachedPath, docsCacheDir);
 		expect(linked(text, targets)).toBe(`[read docs](${fileUri}) and [missing docs](omp://no-such-doc.md)`);
 	});
 

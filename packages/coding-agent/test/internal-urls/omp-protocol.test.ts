@@ -184,4 +184,63 @@ describe("OmpProtocolHandler", () => {
 		// Render paths must survive a model-authored traversal URL.
 		expect(router.locateSync("omp://../AGENTS.md")).toBeUndefined();
 	});
+
+	it("revalidates linked docs on a cache hit", async () => {
+		const router = InternalUrlRouter.instance();
+		const located = await router.locate("omp://tui.md");
+		expect(located).toBeString();
+		const cached = await Bun.file(located!).text();
+		const dest = [...cached.matchAll(/\]\(([^)]*agent-hub\.md[^)]*)\)/g)]
+			.map(match => match[1]!)
+			.find(value => value !== "./agent-hub.md");
+		expect(dest).toBeString();
+		const nested = path.resolve(path.dirname(located!), dest!.split("#")[0]!);
+		expect(await Bun.file(nested).exists()).toBe(true);
+
+		// Evict the nested copy: a cache hit on tui.md must revalidate its
+		// links and rematerialize the target instead of serving a destination
+		// that no longer resolves.
+		await fs.rm(path.dirname(nested), { recursive: true, force: true });
+		expect(await Bun.file(nested).exists()).toBe(false);
+		expect(await router.locate("omp://tui.md")).toBe(located);
+		expect(await Bun.file(nested).exists()).toBe(true);
+	});
+
+	it("does not reuse a failed doc's path for a later sibling link", async () => {
+		const router = InternalUrlRouter.instance();
+		const located = await router.locate("omp://tui.md");
+		expect(located).toBeString();
+		const destOf = (text: string, name: string) =>
+			[...text.matchAll(/\]\(([^)]+)\)/g)].map(match => match[1]!).find(value => value.includes(name));
+		const agentHubDest = destOf(await Bun.file(located!).text(), "agent-hub.md");
+		expect(agentHubDest).toBeString();
+		const agentHubDir = path.dirname(path.resolve(path.dirname(located!), agentHubDest!.split("#")[0]!));
+
+		const outside = path.join(root, "outside-agent-hub");
+		await fs.mkdir(outside, { recursive: true });
+		await Bun.write(path.join(outside, "agent-hub.md"), "outside the cache");
+		await fs.rm(agentHubDir, { recursive: true, force: true });
+		await fs.symlink(outside, agentHubDir);
+
+		// tui.md links agent-hub.md (now refused: its cache dir resolves
+		// outside the root) and extensions.md, and keybindings.md via
+		// extensions.md also links agent-hub.md. The refusal must not leave
+		// agent-hub.md in the recursion guard for keybindings to reuse
+		// unchecked as an outside path.
+		expect(await router.locate("omp://tui.md")).toBe(located);
+		expect(await Bun.file(path.join(outside, "agent-hub.md")).text()).toBe("outside the cache");
+		expect(destOf(await Bun.file(located!).text(), "agent-hub.md")).toBe("./agent-hub.md");
+
+		const extensionsDest = destOf(await Bun.file(located!).text(), "extensions.md");
+		expect(extensionsDest).toBeString();
+		const extensionsPath = path.resolve(path.dirname(located!), extensionsDest!.split("#")[0]!);
+		const keybindingsDest = destOf(await Bun.file(extensionsPath).text(), "keybindings.md");
+		expect(keybindingsDest).toBeString();
+		const keybindingsPath = path.resolve(path.dirname(extensionsPath), keybindingsDest!.split("#")[0]!);
+		const keybindingsAgentHub = destOf(await Bun.file(keybindingsPath).text(), "agent-hub.md");
+		if (keybindingsAgentHub !== undefined) {
+			const resolved = path.resolve(path.dirname(keybindingsPath), keybindingsAgentHub.split("#")[0]!);
+			expect(resolved).not.toBe(path.join(outside, "agent-hub.md"));
+		}
+	});
 });
