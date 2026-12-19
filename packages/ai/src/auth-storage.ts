@@ -324,7 +324,9 @@ class LocalAuthStorageBackend implements AuthStorageBackend {
 		const sources = this.#sources;
 		const store = new SourcedCredentialStore(base, sources);
 		const blockHealth = new BlockStoreHealth(sourceLabel);
-		const strategies = options.rankingStrategyResolver ?? defaultRankingStrategy;
+		const resolveStrategy = options.rankingStrategyResolver ?? defaultRankingStrategy;
+		// A runtime usage provider brings the strategy that reads its own reports.
+		const strategies: typeof resolveStrategy = provider => usage.rankingFor(provider) ?? resolveStrategy(provider);
 		const pool = new CredentialPool(store, {
 			policies,
 			blockHealth,
