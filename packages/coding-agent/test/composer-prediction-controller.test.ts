@@ -19,6 +19,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/session/composer-prediction";
 import type { EphemeralTurnOptions, EphemeralTurnResult } from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { LIVE_DELEGATION_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/transcript/messages";
 import { createRoot, effect } from "@oh-my-pi/pi-tui";
 import { getHistoryDbPath, TempDir } from "@oh-my-pi/pi-utils";
 import { Composer } from "../src/ui/composer/composer";
@@ -357,7 +358,7 @@ describe("ComposerPredictionController", () => {
 	});
 
 	it("keeps the prediction through a turn the user did not start, until they send a message", async () => {
-		const { controller, messages, turns, type } = await offer();
+		const { controller, messages, turns, type, renders } = await offer();
 
 		// A background job reports and the agent answers it: the run starts without the user.
 		messages.push(jobResult(2));
@@ -371,8 +372,38 @@ describe("ComposerPredictionController", () => {
 		expect(turns).toHaveLength(1);
 		expect(controller.choices).toEqual(["now run the tests"]);
 
-		messages.push(userMessage("something else", 3));
+		// Their message retires it as it starts to land, in a repaint: the transcript itself is not reactive.
+		const painted = renders();
+		controller.observe(jobResult(3));
+		expect(renders()).toBe(painted);
+		controller.observe(userMessage("something else", 4));
+		expect(renders()).toBe(painted + 1);
 		expect(controller.choices).toBeUndefined();
+	});
+
+	it("retires the prediction for a prompt the harness sends, a spoken request, and a rewritten transcript", async () => {
+		// A continue the user asked for looks like an automatic one, so neither holds the prediction.
+		const continued = await offer();
+		continued.messages.push({
+			role: "developer",
+			content: "continue",
+			synthetic: true,
+			attribution: "agent",
+			timestamp: 2,
+		} as AgentMessage);
+		expect(continued.controller.choices).toBeUndefined();
+
+		// A voice call delegates what the user said under the agent's attribution.
+		const spoken = await offer();
+		spoken.messages.push({ ...jobResult(2), customType: LIVE_DELEGATION_MESSAGE_TYPE } as AgentMessage);
+		expect(spoken.controller.choices).toBeUndefined();
+
+		// A compaction that drops the turn the prediction answered leaves only the agent's side behind.
+		const rewritten = await offer();
+		rewritten.messages.push(jobResult(2));
+		expect(rewritten.controller.choices).toEqual(["now run the tests"]);
+		rewritten.messages.splice(0, rewritten.messages.length, createAssistantMessage("Summary so far."));
+		expect(rewritten.controller.choices).toBeUndefined();
 	});
 
 	it("hands the standing alternatives to the next request and shows them until its reply replaces them", async () => {

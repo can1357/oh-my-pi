@@ -239,3 +239,23 @@ describe("EventController — ending the wait on a real session", () => {
 		expect(results).toHaveLength(1);
 	});
 });
+
+describe("EventController — prediction held through a run the user did not start", () => {
+	it("retires it when the user queues a message or stops the run, not when the run starts", async () => {
+		const { controller, emit, end } = makeAwaitingContext([]);
+		vi.spyOn(terminalSession, "notifyTerminal").mockImplementation(() => {});
+		const retire = vi.spyOn(controller.composerPrediction, "cancel");
+		controller.subscribeToAgent();
+
+		await emit(AGENT_START);
+		await emit({ type: "queue_update", steering: [], followUp: [], liveSteered: 0 });
+		expect(retire).not.toHaveBeenCalled();
+
+		await emit({ type: "queue_update", steering: ["wait"], followUp: [], liveSteered: 0 });
+		expect(retire).toHaveBeenCalledTimes(1);
+
+		end();
+		await emit(agentEnd([assistantMessage([], { stopReason: "aborted", errorMessage: USER_INTERRUPT_LABEL })]));
+		expect(retire).toHaveBeenCalledTimes(2);
+	});
+});

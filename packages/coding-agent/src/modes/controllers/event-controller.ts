@@ -690,8 +690,10 @@ export class EventController {
 			// Refreshing only at the TUI's own call sites left pills of messages the
 			// agent drained by itself (live steering, a queued batch it delivered)
 			// standing above the prompt after they were sent.
-			queue_update: async () => {
+			queue_update: async event => {
 				this.ctx.updatePendingMessagesDisplay();
+				// The user queued a message behind a run they did not start: the prediction held through it is answered.
+				if (event.steering.length > 0 || event.followUp.length > 0) this.composerPrediction.cancel();
 			},
 		} satisfies AgentSessionEventHandlers;
 	}
@@ -1919,6 +1921,7 @@ export class EventController {
 
 	async #handleMessageStart(event: Extract<AgentSessionEvent, { type: "message_start" }>): Promise<void> {
 		this.#ensureWorkingLoaderWhileStreaming();
+		this.composerPrediction.observe(event.message);
 		if (event.message.role === "hookMessage" || event.message.role === "custom") {
 			if (event.message.role === "custom" && !this.ctx.initialChatRendered && !this.ctx.viewSession.isStreaming) {
 				// Idle custom append while no transcript render has committed (e.g. a startup
@@ -3410,20 +3413,19 @@ export class EventController {
 		// torn-down "Working…" row with the "F5 to Retry" affordance.
 		this.ctx.syncRetryHintRow();
 		if (options?.focusedWorkerEnd) return;
+		const last = event.messages.findLast((message): message is AssistantMessage => message.role === "assistant");
+		const userStopped = options?.interrupted || (last?.stopReason === "aborted" && isUserInterruptAbort(last));
 		// The run yielded: a `/compact` queued behind it runs now. A run the user stopped (Esc, including
 		// the loop-mode pause) did not yield: the request goes back to the editor like other queued input.
 		if (this.ctx.yieldCompaction) {
-			const last = event.messages.findLast((message): message is AssistantMessage => message.role === "assistant");
-			const userStopped = options?.interrupted || (last?.stopReason === "aborted" && isUserInterruptAbort(last));
 			if (userStopped)
 				this.ctx.restoreCompactionQueueToEditor("Run stopped: queued compaction returned to the editor");
 			else this.ctx.runYieldCompaction();
 		}
-		// The user stopped the run themselves: no prediction or toast for it, and none held through it.
-		if (options?.interrupted) {
-			this.composerPrediction.cancel();
-			return;
-		}
+		// A run the user stopped takes the prediction held through it along.
+		if (userStopped) this.composerPrediction.cancel();
+		// The user stopped the run themselves: no prediction or toast for it.
+		if (options?.interrupted) return;
 		if (this.#settledRunStatus(event, this.#retryPending).state === "done") this.composerPrediction.request();
 		this.sendErrorNotification(event);
 		// A voice call's delegated turn settles quietly (`#settledRunStatus`): no "Complete" toast mid-call.

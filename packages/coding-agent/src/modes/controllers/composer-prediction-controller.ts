@@ -14,6 +14,7 @@ import {
 } from "../../session/composer-prediction";
 import { COMPLETION_TEXT_MAX_CHARS, completionRecord } from "../../session/model-usage-journal";
 import { isAdvisorCard } from "../../session/queued-messages";
+import { LIVE_DELEGATION_MESSAGE_TYPE } from "../../session/transcript/messages";
 import { cfgComposerPredictionAlternatives, cfgComposerPredictionTimeoutMs, cfgComposerPredictions } from "../settings";
 import type { InteractiveModeContext } from "../types";
 import {
@@ -46,34 +47,38 @@ function landsSilently(message: AgentMessage): boolean {
 
 /**
  * Whether `message` is the agent's side of the conversation: its own output, or something delivered to it
- * that the person at the composer did not send (a job result, an IRC message, a wakeup).
+ * that the person at the composer did not send (a job result, a launch completion, an IRC message).
+ * A prompt of any kind is not, a continuation the harness sends included: the user may have asked for it.
  */
 function isAgentSide(message: AgentMessage): boolean {
-	switch (message.role) {
-		case "assistant":
-		case "toolResult":
-			return true;
-		case "user":
-		case "developer":
-			return message.synthetic === true || message.attribution === "agent";
-		case "custom":
-			return message.attribution === "agent";
-		default:
-			return false;
-	}
+	if (message.role === "assistant" || message.role === "toolResult") return true;
+	// A voice call delegates what the user said, under the agent's attribution.
+	return (
+		message.role === "custom" &&
+		message.attribution === "agent" &&
+		message.customType !== LIVE_DELEGATION_MESSAGE_TYPE
+	);
 }
 
 /**
- * Whether a prediction made at `anchor` still stands: only the agent's side has landed since. A turn the
- * user did not start leaves their likely next message in place until the prediction after it settles.
+ * Whether a prediction still stands: only the agent's side has landed since its anchor. A turn the user
+ * did not start leaves their likely next message in place until the prediction after it settles.
  */
-function standsSince(messages: readonly AgentMessage[], anchor: AgentMessage | undefined): boolean {
-	for (let i = messages.length - 1; i >= 0; i--) {
+function standsSince(messages: readonly AgentMessage[], source: PredictionSource): boolean {
+	// Rows up to `stood.last` passed an earlier read; a rewritten transcript is read again from its end.
+	const stood = source.stood;
+	const floor = stood && messages[stood.length - 1] === stood.last ? stood.length : 0;
+	let i = messages.length - 1;
+	for (; i >= floor; i--) {
 		const message = messages[i]!;
-		if (message === anchor) return true;
+		if (message === source.lastMessage) break;
 		if (!landsSilently(message) && !isAgentSide(message)) return false;
 	}
-	return anchor === undefined;
+	// Read to the top without meeting the anchor: the transcript the prediction was made for is gone.
+	if (i < 0 && source.lastMessage !== undefined) return false;
+	const last = messages.at(-1);
+	if (last) source.stood = { length: messages.length, last };
+	return true;
 }
 
 /** The conversation point a prediction was made for: a message from the user's side or a new session invalidates it. */
@@ -85,6 +90,8 @@ interface PredictionSource {
 	leafId: string | null;
 	/** `provider/model` serving the request, for metrics. */
 	model: string;
+	/** How far the transcript has been read without finding a message from the user's side after `lastMessage`. */
+	stood?: { length: number; last: AgentMessage };
 }
 
 interface Prediction {
@@ -268,6 +275,11 @@ export class ComposerPredictionController {
 		this.#abort = undefined;
 	}
 
+	/** A message is landing: one from the user's side retires the shown prediction, which the composer then repaints. */
+	observe(message: AgentMessage): void {
+		if (!landsSilently(message) && !isAgentSide(message)) this.cancel();
+	}
+
 	/** Retire the shown prediction, putting `next` in its place in the same repaint. */
 	#retire(next?: Prediction): void {
 		const prediction = this.#prediction.peek();
@@ -414,7 +426,7 @@ export class ComposerPredictionController {
 		if (
 			this.#ctx.viewSession !== session ||
 			session.sessionManager.getSessionId() !== source.sessionId ||
-			!standsSince(session.messages, source.lastMessage)
+			!standsSince(session.messages, source)
 		) {
 			return false;
 		}
