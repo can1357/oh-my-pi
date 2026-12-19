@@ -580,7 +580,7 @@ fn is_test_signal_line(trimmed: &str) -> bool {
 }
 
 fn is_test_summary_line(trimmed: &str) -> bool {
-	let lower = trimmed.to_ascii_lowercase();
+	use primitives::starts_with_ignore_ascii_case as starts_with;
 	trimmed.starts_with("Test Suites:")
 		|| trimmed.starts_with("Test Suites")
 		|| trimmed.starts_with("Tests:")
@@ -596,9 +596,9 @@ fn is_test_summary_line(trimmed: &str) -> bool {
 		|| trimmed.starts_with("Failed Tests")
 		|| trimmed.starts_with("FAILURES")
 		|| trimmed.starts_with("Summary")
-		|| lower.starts_with("build failed")
-		|| lower.starts_with("test run failed")
-		|| lower.starts_with("test result")
+		|| starts_with(trimmed, "build failed")
+		|| starts_with(trimmed, "test run failed")
+		|| starts_with(trimmed, "test result")
 		|| is_count_summary(trimmed)
 }
 
