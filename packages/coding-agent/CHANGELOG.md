@@ -2,18 +2,15 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added the resolved `provider/model[:level]` and a retry-fallback flag to each subagent's `<task-result>` envelope and to a background delivery's `details`, so a parent can verify which model actually ran ([#16135](https://github.com/can1357/oh-my-pi/pull/16135) by [@yuzu-octopus](https://github.com/yuzu-octopus))
+
 ## [19.8.4] - 2026-12-19
 
 ### Changed
 
 - Pastes over the new `paste.autoFileThreshold` setting (2000 lines by default; 0 disables) now save straight to a `local://` file instead of opening the large-paste menu.
-- `/refresh` is now `/reload`; `/refresh` still works as an alias.
-
-### Added
-
-- `/reload tree` also reloads every live subagent below the current session, and `/reload` works in a subagent's view.
-- The `/reload` completion shows whether context changes are held for the warm prompt cache.
-- Added the resolved `provider/model[:level]` and a retry-fallback flag to each subagent's `<task-result>` envelope and to a background delivery's `details`, so a parent can verify which model actually ran ([#16135](https://github.com/can1357/oh-my-pi/pull/16135) by [@yuzu-octopus](https://github.com/yuzu-octopus))
 
 ### Fixed
 
