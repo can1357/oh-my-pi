@@ -5,6 +5,7 @@
 ### Fixed
 
 - Fixed `planProgressiveShake` with `targetTokens` so it now drops thinking content immediately after dead weight, and drops protected-tail thinking before compacting tail tool results, regardless of any relevance score assigned by a ranker.
+- Fixed continuing a run after a `!!` command or other context-excluded message skipping unanswered tool calls ([#23490](https://github.com/can1357/oh-my-pi/pull/23490) by [@eggpeat](https://github.com/eggpeat))
 
 ## [19.8.3] - 2026-12-19
 
