@@ -23,7 +23,7 @@ import { registerOnBoard } from "../../daemon/client";
 import type { ToolSession } from "../../tools";
 import { ToolError } from "../../tools/tool-errors";
 import { safeSend as safeSendIpc } from "../../utils/ipc";
-import { javascriptPreludeSources } from "../preludes";
+import { getEnabledEvalPreludes } from "../preludes";
 import {
 	abortReasonError,
 	attachSessionOwner,
@@ -58,6 +58,7 @@ import type { FileChange } from "../../tools/file-changes";
 // Coding-agent binary/bundle workers route through the CLI entrypoint with a
 // hidden argv mode, so compiled/npm builds only need one JavaScript entry.
 import {
+	type EvalPreludeSource,
 	type JsToolRequest,
 	type RunTouchLog,
 	evalErrorPayload,
@@ -437,6 +438,15 @@ function smokeRun(session: JsSession, run: { runId: string; code: string }): Pro
 		snapshot: { cwd: session.cwd, sessionId: session.sessionId },
 	});
 	return withTimeout(promise, WORKER_INIT_TIMEOUT_MS, new ToolError("JS eval worker smoke cell timed out"));
+}
+
+function javascriptPreludeSources(session: ToolSession): EvalPreludeSource[] {
+	const definitions = getEnabledEvalPreludes(session.getEvalPreludes?.() ?? []);
+	return definitions.flatMap(definition =>
+		definition.javascript.trim().length === 0
+			? []
+			: [{ name: definition.name, exports: [...definition.exports], source: definition.javascript }],
+	);
 }
 
 async function runOnce(

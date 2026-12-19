@@ -646,7 +646,7 @@ export async function killLostRetainedSession<TSession extends RetainedSessionRe
 export function markRetainedSessionAlive(
 	session: RetainedStateSession,
 	toolSession: ToolSession,
-	info: Pick<EvalStateUpdate, "language" | "label" | "cwdIndependent" | "isolateFileless" | "environment"> & {
+	info: Pick<EvalStateUpdate, "language" | "environment"> & {
 		interpreter: string;
 	},
 ): void {
@@ -654,9 +654,6 @@ export function markRetainedSessionAlive(
 	session.stateSessions.add(toolSession);
 	updateEvalState(toolSession, {
 		language: info.language,
-		label: info.label,
-		cwdIndependent: info.cwdIndependent,
-		isolateFileless: info.isolateFileless,
 		kernelId: session.kernelId,
 		alive: true,
 		environment: info.environment,
