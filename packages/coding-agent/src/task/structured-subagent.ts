@@ -17,13 +17,10 @@ import {
 	getModelMatchPreferences,
 	resolveModelOverride,
 } from "../config/model-resolver";
-import { type OAuthAccountPools, validateAgentAccountPools } from "../config/account-pools";
-import { type CacheRetentionSettingValue, validateAgentCacheRetentionOverrides } from "../config/cache-retention";
-import {
-	type CompactionThresholdPair,
-	validateAgentCompactionThresholdOverrides,
-} from "../config/compaction-threshold";
-import { type ServiceTierInheritSettingValue, validateAgentServiceTierOverrides } from "../config/service-tier";
+import type { OAuthAccountPools } from "../config/account-pools";
+import type { CacheRetentionSettingValue } from "../config/cache-retention";
+import type { CompactionThresholdPair } from "../config/compaction-threshold";
+import type { ServiceTierInheritSettingValue } from "../config/service-tier";
 import type { Settings } from "../config/settings";
 import { isProviderEnabled } from "../capability";
 import type { EffectiveExtensionRoots } from "../capability/types";
@@ -81,19 +78,19 @@ import type { WorkPoolYieldItem } from "./workpool-yield";
 import { parseIsolationBackend } from "./worktree";
 
 import {
+	accountPoolsFor,
+	cacheRetentionFor,
 	cfgIsolationBackend,
-	cfgTaskAgentAccountPools,
-	cfgTaskAgentCacheRetentionOverrides,
-	cfgTaskAgentCompactionThresholdOverrides,
 	cfgTaskAgentModelOverrides,
-	cfgTaskAgentServiceTierOverrides,
 	cfgTaskDisabledAgents,
 	cfgTaskIsolationApply,
 	cfgTaskIsolationEnabled,
 	cfgTaskIsolationMerge,
 	cfgTaskPerCallModel,
+	compactionThresholdFor,
 	ovnfsCommand,
 	perCallModelEnabled,
+	serviceTierFor,
 } from "./settings";
 import {
 	assertPerCallModelApproved,
@@ -550,26 +547,11 @@ export async function resolveEffectiveSubagentPolicy(
 		}
 	}
 	const agentModelOverrides = cfgTaskAgentModelOverrides.get(request.session.settings);
-	const agentServiceTierOverrides = validateAgentServiceTierOverrides(
-		cfgTaskAgentServiceTierOverrides.get(request.session.settings),
-	);
-	const serviceTierOverride =
-		agent.serviceTier ??
-		(Object.hasOwn(agentServiceTierOverrides, agentName) ? agentServiceTierOverrides[agentName] : undefined);
-	const compactionThresholdOverrides = validateAgentCompactionThresholdOverrides(
-		cfgTaskAgentCompactionThresholdOverrides.get(request.session.settings),
-	);
-	const compactionThresholdOverride = Object.hasOwn(compactionThresholdOverrides, agentName)
-		? compactionThresholdOverrides[agentName]
-		: undefined;
-	const cacheRetentionOverrides = validateAgentCacheRetentionOverrides(
-		cfgTaskAgentCacheRetentionOverrides.get(request.session.settings),
-	);
-	const cacheRetentionOverride = Object.hasOwn(cacheRetentionOverrides, agentName)
-		? cacheRetentionOverrides[agentName]
-		: undefined;
-	const agentAccountPools = validateAgentAccountPools(cfgTaskAgentAccountPools.get(request.session.settings));
-	const oauthAccountPools = Object.hasOwn(agentAccountPools, agentName) ? agentAccountPools[agentName] : undefined;
+	const configuredTier = serviceTierFor(request.session.settings, agentName);
+	const serviceTierOverride = agent.serviceTier ?? configuredTier;
+	const compactionThresholdOverride = compactionThresholdFor(request.session.settings, agentName);
+	const cacheRetentionOverride = cacheRetentionFor(request.session.settings, agentName);
+	const oauthAccountPools = accountPoolsFor(request.session.settings, agentName);
 	const perCallSelector: unknown = request.perCallModel;
 	const parentActiveModel = request.session.getActiveModel?.();
 	const userTagged = sessionAgents.includes(agent);

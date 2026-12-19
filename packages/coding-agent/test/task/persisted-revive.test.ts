@@ -48,7 +48,7 @@ import * as executorModule from "@oh-my-pi/pi-coding-agent/task/executor";
 import { buildWakeRelayBody } from "@oh-my-pi/pi-coding-agent/task/executor";
 import { PerCallModelError, PerCallModelUnavailableError } from "@oh-my-pi/pi-coding-agent/task/model-approval";
 import { createPersistedSubagentReviverFactory } from "@oh-my-pi/pi-coding-agent/task/persisted-revive";
-import { cfgTaskMaxEffort } from "@oh-my-pi/pi-coding-agent/task/settings";
+import { cfgTaskAgentAccountPools, cfgTaskMaxEffort } from "@oh-my-pi/pi-coding-agent/task/settings";
 import type { SingleResult } from "@oh-my-pi/pi-coding-agent/task/task-details";
 import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
@@ -588,11 +588,25 @@ describe("persisted subagent revival", () => {
 		expect(budget).toBe(100);
 	});
 
-	it("restores the live account pool for the persisted agent name, so a revived agent stays restricted", async () => {
+	it("keeps revived agents restricted without rescanning unrelated pools until owner settings change", async () => {
 		const created = stubCreate();
 		const pools = { scout: { anthropic: ["email:a@example.com|org:org-a"] }, other: { anthropic: [] } };
-		await revivePersisted({ agent: "scout" }, { settings: Settings.isolated({ "task.agentAccountPools": pools }) });
+		const settings = Settings.isolated({ "task.agentAccountPools": pools });
+		const readOther = vi.fn().mockReturnValue(pools.other);
+		Object.defineProperty(cfgTaskAgentAccountPools.get(settings), "other", { enumerable: true, get: readOther });
+
+		await revivePersisted({ agent: "scout" }, { settings });
+		const first = created.options?.oauthAccountPools;
+		expect(first).toEqual(pools.scout);
+		if (!first) throw new Error("Missing account pool");
+		Reflect.deleteProperty(first, "anthropic");
+		await revivePersisted({ agent: "scout" }, { settings });
 		expect(created.options?.oauthAccountPools).toEqual(pools.scout);
+		expect(readOther.mock.calls.length).toBeLessThanOrEqual(1);
+
+		cfgTaskAgentAccountPools.override(settings, { scout: { anthropic: [] } });
+		await revivePersisted({ agent: "scout" }, { settings });
+		expect(created.options?.oauthAccountPools).toEqual({ anthropic: [] });
 	});
 
 	/** A warm registry stub holding exactly `models`. */

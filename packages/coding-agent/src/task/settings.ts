@@ -6,9 +6,10 @@ import { type OAuthAccountPools, validateAgentAccountPools } from "../config/acc
 import { type CacheRetentionSettingValue, validateAgentCacheRetentionOverrides } from "../config/cache-retention";
 import {
 	type AgentCompactionThresholdOverride,
+	type CompactionThresholdPair,
 	validateAgentCompactionThresholdOverrides,
 } from "../config/compaction-threshold";
-import { effect, register } from "../config/registry";
+import { type Derived, effect, register } from "../config/registry";
 import type { Settings } from "../config/settings";
 import { type ServiceTierInheritSettingValue, validateAgentServiceTierOverrides } from "../config/service-tier";
 import { Effort, STANDARD_EFFORTS } from "@oh-my-pi/pi-catalog/effort";
@@ -770,6 +771,19 @@ export const cfgTaskAgentModelOverrides = register({
 	default: DEFAULT_AGENT_MODEL_OVERRIDES,
 });
 
+// Sibling spawns share normalization until the corresponding setting changes.
+function agentOverride<T>(setting: Derived<Record<string, unknown>>, validate: (value: unknown) => Record<string, T>) {
+	const overrides = setting.map(raw => {
+		// The default empty record needs neither a normalized copy nor a lookup per spawn.
+		for (const _ in raw) return validate(raw);
+		return undefined;
+	});
+	return (settings: Settings, name: string) => {
+		const values = overrides.get(settings);
+		return values && Object.hasOwn(values, name) ? values[name] : undefined;
+	};
+}
+
 export const cfgTaskAgentServiceTierOverrides = register({
 	id: "task.agentServiceTierOverrides",
 	protocolDefault: ["rpc", "acp"],
@@ -777,6 +791,7 @@ export const cfgTaskAgentServiceTierOverrides = register({
 	default: EMPTY_AGENT_SERVICE_TIER_OVERRIDES,
 	validate: validateAgentServiceTierOverrides,
 });
+export const serviceTierFor = agentOverride(cfgTaskAgentServiceTierOverrides, validateAgentServiceTierOverrides);
 
 export const cfgTaskAgentCompactionThresholdOverrides = register({
 	id: "task.agentCompactionThresholdOverrides",
@@ -785,6 +800,16 @@ export const cfgTaskAgentCompactionThresholdOverrides = register({
 	default: EMPTY_AGENT_COMPACTION_THRESHOLD_OVERRIDES,
 	validate: validateAgentCompactionThresholdOverrides,
 });
+const agentCompactionThreshold = agentOverride(
+	cfgTaskAgentCompactionThresholdOverrides,
+	validateAgentCompactionThresholdOverrides,
+);
+
+/** Each spawn owns its threshold pair, not the cached record. */
+export function compactionThresholdFor(settings: Settings, name: string): CompactionThresholdPair | undefined {
+	const threshold = agentCompactionThreshold(settings, name);
+	return threshold && { ...threshold };
+}
 
 export const cfgTaskAgentCacheRetentionOverrides = register({
 	id: "task.agentCacheRetentionOverrides",
@@ -793,6 +818,10 @@ export const cfgTaskAgentCacheRetentionOverrides = register({
 	default: EMPTY_AGENT_CACHE_RETENTION_OVERRIDES,
 	validate: validateAgentCacheRetentionOverrides,
 });
+export const cacheRetentionFor = agentOverride(
+	cfgTaskAgentCacheRetentionOverrides,
+	validateAgentCacheRetentionOverrides,
+);
 
 export const cfgTaskAgentAccountPools = register({
 	id: "task.agentAccountPools",
@@ -801,6 +830,13 @@ export const cfgTaskAgentAccountPools = register({
 	default: EMPTY_AGENT_ACCOUNT_POOLS,
 	validate: validateAgentAccountPools,
 });
+const agentAccountPools = agentOverride(cfgTaskAgentAccountPools, validateAgentAccountPools);
+
+/** Each spawn or revival owns its provider map; the identity lists stay read-only. */
+export function accountPoolsFor(settings: Settings, name: string): OAuthAccountPools | undefined {
+	const pools = agentAccountPools(settings, name);
+	return pools && Object.assign(Object.create(null), pools);
+}
 
 export const cfgTaskAgentPrewalk = register({
 	id: "task.agentPrewalk",
