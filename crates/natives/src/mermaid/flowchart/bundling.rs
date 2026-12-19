@@ -342,7 +342,8 @@ mod tests {
 			to,
 			text: String::new(),
 			path: Vec::new(),
-			label_line: Vec::new(),
+			label_segment: None,
+			label_fallback: None,
 			start_dir: Dir::default(),
 			end_dir: Dir::default(),
 			style: EdgeStyle::Solid,
@@ -370,6 +371,7 @@ mod tests {
 			offset_x: 0,
 			offset_y: 0,
 			bundles: Vec::new(),
+			frame_growth: HashMap::new(),
 		}
 	}
 

@@ -9,7 +9,7 @@
 //! heights are computed per grid line, then grid coordinates map to canvas
 //! coordinates for drawing.
 
-use std::collections::HashMap;
+use std::{collections::HashMap, hash::BuildHasher};
 
 use super::{
 	ParseError,
@@ -249,7 +249,11 @@ pub struct AsciiEdge {
 	/// Edge label (empty when none).
 	pub text:             String,
 	pub path:             Vec<GridCoord>,
-	pub label_line:       Vec<GridCoord>,
+	/// Index of the chosen pair of adjacent points in `path`.
+	pub label_segment:    Option<usize>,
+	/// A run that lost only because it needed a node's center widened: the
+	/// drawing tries its unshared stretch before a shared stroke.
+	pub label_fallback:   Option<usize>,
 	pub start_dir:        Dir,
 	pub end_dir:          Dir,
 	pub style:            EdgeStyle,
@@ -343,6 +347,9 @@ pub struct AsciiGraph {
 	pub offset_x:     i32,
 	pub offset_y:     i32,
 	pub bundles:      Vec<EdgeBundle>,
+	/// What the last layout added to gap columns (`true`) and rows to keep
+	/// subgraph frames clear, keyed by (is a column, index).
+	pub frame_growth: HashMap<(bool, i32), i32>,
 }
 
 /// Render a flowchart or state diagram. `direction` overrides the source's
@@ -371,6 +378,16 @@ pub fn render(
 }
 
 impl AsciiGraph {
+	/// Column widths when `columns`, else row heights. The hasher is left open
+	/// so callers keep working whichever one the maps use.
+	pub fn grid_sizes(&mut self, columns: bool) -> &mut HashMap<i32, i32, impl BuildHasher> {
+		if columns {
+			&mut self.column_width
+		} else {
+			&mut self.row_height
+		}
+	}
+
 	/// Sum of all column widths.
 	pub fn total_width(&self) -> i32 {
 		self.column_width.values().sum()

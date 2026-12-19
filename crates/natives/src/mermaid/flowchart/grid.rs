@@ -1,5 +1,7 @@
 //! Logical-grid placement and conversion to character-space coordinates.
 
+use std::collections::HashMap;
+
 use super::{
 	AsciiGraph, GridCoord, LayoutDirection, NodeId, SubgraphId, bundling, draw, layering, routing,
 	shapes::{self, ShapeRenderOptions},
@@ -40,8 +42,8 @@ pub fn reserve_spot_in_grid(
 	let direction = graph.config.direction;
 	while graph.grid.contains_key(&requested) {
 		match direction {
-			LayoutDirection::LR => requested.y += 4,
-			LayoutDirection::TD => requested.x += 4,
+			LayoutDirection::LR => requested.y += routing::RANK_PITCH,
+			LayoutDirection::TD => requested.x += routing::RANK_PITCH,
 		}
 	}
 
@@ -111,16 +113,39 @@ pub fn set_column_width(graph: &mut AsciiGraph, node: NodeId) {
 }
 
 /// Add default dimensions for grid cells introduced only by an edge path.
-pub fn increase_grid_size_for_path(graph: &mut AsciiGraph, path: &[GridCoord]) {
+pub fn increase_grid_size_for_path(graph: &mut AsciiGraph, path: &[GridCoord], start_head: bool) {
+	// A route needs a cell to show in, and half of a padding of 1 is none.
+	let size = |padding: i32| {
+		if padding > 0 {
+			padding.div_euclid(2).max(1)
+		} else {
+			padding.div_euclid(2)
+		}
+	};
+	let (width, height) = (size(graph.config.padding_x), size(graph.config.padding_y));
 	for coordinate in path {
-		graph
-			.column_width
-			.entry(coordinate.x)
-			.or_insert_with(|| graph.config.padding_x.div_euclid(2));
-		graph
-			.row_height
-			.entry(coordinate.y)
-			.or_insert_with(|| graph.config.padding_y.div_euclid(2));
+		graph.column_width.entry(coordinate.x).or_insert(width);
+		graph.row_height.entry(coordinate.y).or_insert(height);
+	}
+	// A start head needs a stem cell before the route's first bend. When that
+	// bend is in the gap beside the box, the gap's center must leave one: two
+	// cells after the box, three before it.
+	let [port, bend, ..] = path else {
+		return;
+	};
+	let step = (bend.x - port.x, bend.y - port.y);
+	let (at, sizes) = if step.1 == 0 {
+		(bend.x, &mut graph.column_width)
+	} else {
+		(bend.y, &mut graph.row_height)
+	};
+	if start_head
+		&& step.0.abs() + step.1.abs() == 1
+		&& at.rem_euclid(routing::RANK_PITCH) == routing::RANK_PITCH - 1
+		&& let Some(size) = sizes.get_mut(&at)
+		&& *size > 0
+	{
+		*size = (*size).max(if step.0 + step.1 > 0 { 2 } else { 3 });
 	}
 }
 
@@ -212,10 +237,8 @@ fn calculate_subgraph_bounding_box(graph: &mut AsciiGraph, subgraph_id: Subgraph
 		calculate_subgraph_bounding_box(graph, *child);
 	}
 
-	let mut min_x = 1_000_000;
-	let mut min_y = 1_000_000;
-	let mut max_x = -1_000_000;
-	let mut max_y = -1_000_000;
+	let (mut min_x, mut min_y) = (i32::MAX, i32::MAX);
+	let (mut max_x, mut max_y) = (i32::MIN, i32::MIN);
 	for child in children {
 		let Some(child) = graph.subgraphs.get(child) else {
 			continue;
@@ -240,6 +263,9 @@ fn calculate_subgraph_bounding_box(graph: &mut AsciiGraph, subgraph_id: Subgraph
 		min_y = min_y.min(coordinate.y);
 		max_x = max_x.max(coordinate.x + drawing.width() - 1);
 		max_y = max_y.max(coordinate.y + drawing.height() - 1);
+	}
+	if min_x > max_x {
+		return;
 	}
 
 	let subgraph_padding = 2;
@@ -286,14 +312,6 @@ fn ensure_subgraph_spacing(graph: &mut AsciiGraph) {
 	}
 }
 
-/// Compute every subgraph's drawing-space bounding box and root spacing.
-pub fn calculate_subgraph_bounding_boxes(graph: &mut AsciiGraph) {
-	for subgraph_id in 0..graph.subgraphs.len() {
-		calculate_subgraph_bounding_box(graph, subgraph_id);
-	}
-	ensure_subgraph_spacing(graph);
-}
-
 /// Shift subgraph and node coordinates so no subgraph border is negative.
 pub fn offset_drawing_for_subgraphs(graph: &mut AsciiGraph) {
 	if graph.subgraphs.is_empty() {
@@ -315,7 +333,13 @@ pub fn offset_drawing_for_subgraphs(graph: &mut AsciiGraph) {
 
 	graph.offset_x = offset_x;
 	graph.offset_y = offset_y;
-	for subgraph in &mut graph.subgraphs {
+	// An empty subgraph's bounds are never laid out; shifting them on every
+	// redraw would push its 1×1 box, and the canvas, further out each time.
+	for subgraph in graph
+		.subgraphs
+		.iter_mut()
+		.filter(|subgraph| !subgraph.nodes.is_empty())
+	{
 		subgraph.min_x += offset_x;
 		subgraph.min_y += offset_y;
 		subgraph.max_x += offset_x;
@@ -354,12 +378,17 @@ pub fn create_mapping(graph: &mut AsciiGraph) {
 	// A rerouted repeat may need to pass outside the first row (LR) or column
 	// (TD) of nodes to reach a free port; leave a corridor there, and drop it
 	// again below when no route uses it.
-	let corridor = if repeats.contains(&true) { 4 } else { 0 };
+	let corridor = if repeats.contains(&true) {
+		routing::RANK_PITCH
+	} else {
+		0
+	};
 	let layering = layering::layer(graph);
 	for row in &layering.order {
 		for &node in row {
+			let pitch = routing::RANK_PITCH;
 			let (level, position) =
-				(layering.rank[node] as i32 * 4, layering.slot[node] as i32 * 4 + corridor);
+				(layering.rank[node] as i32 * pitch, layering.slot[node] as i32 * pitch + corridor);
 			let requested = match direction {
 				LayoutDirection::LR => GridCoord::new(level, position),
 				LayoutDirection::TD => GridCoord::new(position, level),
@@ -401,28 +430,193 @@ pub fn create_mapping(graph: &mut AsciiGraph) {
 			}
 		}
 	}
+	let centers = graph
+		.nodes
+		.iter()
+		.filter_map(|n| n.grid_coord.map(|p| p.x + 1))
+		.collect();
 	// Label placement widens columns, so it keeps declaration order.
 	for edge in 0..graph.edges.len() {
 		let path = graph.edges[edge].path.clone();
-		increase_grid_size_for_path(graph, &path);
-		routing::determine_label_line(graph, edge);
+		increase_grid_size_for_path(graph, &path, graph.edges[edge].has_arrow_start);
+		routing::determine_label_line(graph, edge, &centers);
 	}
 
-	for node in 0..graph.nodes.len() {
-		if let Some(grid_coordinate) = graph.nodes[node].grid_coord {
-			graph.nodes[node].drawing_coord = Some(grid_to_drawing_coord(graph, grid_coordinate));
-		}
+	position_drawings(graph);
+}
+
+/// Layout rounds that may widen gaps for subgraph frames, capped so
+/// degenerate paddings cannot loop.
+const FRAME_ROUNDS: usize = 4;
+
+pub(super) fn position_drawings(graph: &mut AsciiGraph) {
+	// Frame room follows the current sizes, so a rejected label trial leaves
+	// none of it behind.
+	for ((is_column, index), extra) in std::mem::take(&mut graph.frame_growth) {
+		*graph.grid_sizes(is_column).entry(index).or_default() -= extra;
 	}
+	// Widening gaps leaves box sizes alone, so boxes are drawn once.
 	let drawings: Vec<_> = (0..graph.nodes.len())
 		.map(|node| draw::draw_node(graph, node))
 		.collect();
 	for (node, drawing) in graph.nodes.iter_mut().zip(drawings) {
 		node.drawing = Some(drawing);
 	}
-
+	for round in 0.. {
+		for node in 0..graph.nodes.len() {
+			if let Some(grid_coordinate) = graph.nodes[node].grid_coord {
+				graph.nodes[node].drawing_coord = Some(grid_to_drawing_coord(graph, grid_coordinate));
+			}
+		}
+		for subgraph_id in 0..graph.subgraphs.len() {
+			calculate_subgraph_bounding_box(graph, subgraph_id);
+		}
+		if graph.subgraphs.is_empty() || round == FRAME_ROUNDS {
+			break;
+		}
+		let gaps = frame_gaps(graph);
+		if gaps.is_empty() {
+			break;
+		}
+		for (gap, extra) in gaps {
+			*graph.grid_sizes(gap.0).entry(gap.1).or_default() += extra;
+			*graph.frame_growth.entry(gap).or_default() += extra;
+		}
+	}
+	ensure_subgraph_spacing(graph);
 	graph.size_canvases_to_grid();
-	calculate_subgraph_bounding_boxes(graph);
 	offset_drawing_for_subgraphs(graph);
+}
+
+/// Grid cells and drawn rectangle (`[left, top, right, bottom]`) of a box or
+/// of a subgraph frame around its boxes.
+struct Area {
+	columns: (i32, i32),
+	rows:    (i32, i32),
+	rect:    [i32; 4],
+}
+
+/// Gaps to widen, keyed by (is a column, index), so that no subgraph frame
+/// is drawn over or against a box outside it or an unrelated frame. A box
+/// placed between the subgraph's own boxes cannot be cleared by spacing and
+/// is left where it is.
+fn frame_gaps(graph: &AsciiGraph) -> HashMap<(bool, i32), i32> {
+	let boxes: Vec<Option<Area>> = graph
+		.nodes
+		.iter()
+		.map(|node| {
+			let (grid, at, drawing) = (node.grid_coord?, node.drawing_coord?, node.drawing.as_ref()?);
+			Some(Area {
+				columns: (grid.x, grid.x + 2),
+				rows:    (grid.y, grid.y + 2),
+				rect:    [at.x, at.y, at.x + drawing.width() - 1, at.y + drawing.height() - 1],
+			})
+		})
+		.collect();
+	let frames: Vec<Option<Area>> = graph
+		.subgraphs
+		.iter()
+		.map(|subgraph| {
+			let mut members = subgraph
+				.nodes
+				.iter()
+				.filter_map(|&node| boxes[node].as_ref());
+			let first = members.next()?;
+			let (columns, rows) = members.fold((first.columns, first.rows), |(c, r), area| {
+				(
+					(c.0.min(area.columns.0), c.1.max(area.columns.1)),
+					(r.0.min(area.rows.0), r.1.max(area.rows.1)),
+				)
+			});
+			let rect = [subgraph.min_x, subgraph.min_y, subgraph.max_x, subgraph.max_y];
+			Some(Area { columns, rows, rect })
+		})
+		.collect();
+
+	// Growth of a gap so that `high`, past it, ends one blank cell from `low`,
+	// before it. A route through the gap runs along its center, so that cell
+	// must clear both too, or the route runs along a wall.
+	let room = |is_column: bool, gap: i32, low: i32, high: i32| {
+		let base = low + 2 - high;
+		let axis = |at: GridCoord| if is_column { at.x } else { at.y };
+		if !graph
+			.edges
+			.iter()
+			.any(|edge| edge.path.iter().any(|&at| axis(at) == gap))
+		{
+			return base;
+		}
+		let sizes = if is_column {
+			&graph.column_width
+		} else {
+			&graph.row_height
+		};
+		let size = sizes.get(&gap).copied().unwrap_or(0);
+		let at = grid_to_drawing_coord(graph, GridCoord::new(gap, gap));
+		let start = if is_column { at.x } else { at.y } - size.div_euclid(2);
+		// The center, `start + (size + extra) / 2`, lies strictly between
+		// `low` and `high + extra`.
+		base
+			.max(2 * (low + 1 - start) - size)
+			.max(size - 2 * (high - start) + 1)
+	};
+	let mut gaps = HashMap::new();
+	let mut clear = |frame: &Area, other: &Area| {
+		let [left, top, right, bottom] = frame.rect;
+		let [x0, y0, x1, y1] = other.rect;
+		if x0 > right + 1 || x1 < left - 1 || y0 > bottom + 1 || y1 < top - 1 {
+			return;
+		}
+		// Widen the gap just outside the frame's boxes, on the other's side.
+		let (after, before) =
+			((frame.columns.1 + 1, frame.rows.1 + 1), (frame.columns.0 - 1, frame.rows.0 - 1));
+		let options = [
+			(other.columns.0 > frame.columns.1)
+				.then(|| ((true, after.0), room(true, after.0, right, x0))),
+			(other.columns.1 < frame.columns.0)
+				.then(|| ((true, before.0), room(true, before.0, x1, left))),
+			(other.rows.0 > frame.rows.1)
+				.then(|| ((false, after.1), room(false, after.1, bottom, y0))),
+			(other.rows.1 < frame.rows.0).then(|| ((false, before.1), room(false, before.1, y1, top))),
+		];
+		if let Some((gap, extra)) = options
+			.into_iter()
+			.flatten()
+			.min_by_key(|&(_, extra)| extra)
+		{
+			let size = gaps.entry(gap).or_insert(0);
+			*size = extra.max(*size);
+		}
+	};
+	let mut member = vec![false; graph.nodes.len()];
+	for (id, subgraph) in graph.subgraphs.iter().enumerate() {
+		let Some(frame) = &frames[id] else {
+			continue;
+		};
+		member.fill(false);
+		for &node in &subgraph.nodes {
+			member[node] = true;
+		}
+		for (node, area) in boxes.iter().enumerate() {
+			if let Some(area) = area
+				&& !member[node]
+			{
+				clear(frame, area);
+			}
+		}
+		// Frames sharing a box are nested; each other pair is checked once.
+		for (other_id, other) in frames.iter().enumerate().skip(id + 1) {
+			if let Some(other) = other
+				&& !graph.subgraphs[other_id]
+					.nodes
+					.iter()
+					.any(|&node| member[node])
+			{
+				clear(frame, other);
+			}
+		}
+	}
+	gaps
 }
 
 #[cfg(test)]
@@ -468,6 +662,7 @@ mod tests {
 			offset_x:     0,
 			offset_y:     0,
 			bundles:      Vec::new(),
+			frame_growth: HashMap::new(),
 		}
 	}
 

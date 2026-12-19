@@ -272,6 +272,44 @@ mod tests {
 		assert!(art.contains("Clients") && art.contains("Services"), "{art}");
 	}
 
+	/// A label whose route leaves a subgraph right before its target grows the
+	/// gap past the wall instead of covering the wall or leaving its route.
+	#[test]
+	fn labels_grow_past_a_subgraph_wall() {
+		let art = assert_edge_labels_intact("flowchart LR\nsubgraph S0\nN0\nend\nN0 -->|q04| N3");
+		let row = art.lines().find(|line| line.contains("N0")).expect(&art);
+		assert!(
+			matches!(
+				(row.find('┼'), row.find("q04"), row.find('►')),
+				(Some(wall), Some(label), Some(head)) if wall < label && label < head
+			),
+			"{art}"
+		);
+	}
+
+	/// A label never covers a wall its route runs along.
+	#[test]
+	fn labels_keep_off_walls_along_their_route() {
+		let options = RenderOptions {
+			color_mode: Some(ColorMode::None),
+			padding_x: 1,
+			padding_y: 1,
+			..RenderOptions::default()
+		};
+		let art = render(
+			"flowchart LR\nsubgraph S0\nA\nC\nend\nA -->|0| C\nB -->|1| C\nA -->|2| D\nB -->|3| D\nC \
+			 -->|4| A\nD -->|5| B",
+			&options,
+		)
+		.unwrap();
+		let wall = art
+			.lines()
+			.rev()
+			.find(|line| !line.trim().is_empty())
+			.expect(&art);
+		assert!(wall.trim().chars().all(|c| "└┘─┴┬┼".contains(c)), "{art}");
+	}
+
 	/// Its own arrowhead, another edge's, or a tee.
 	#[test]
 	fn labels_keep_off_arrowheads_and_tees() {
@@ -282,6 +320,73 @@ mod tests {
 		assert_eq!(heads, 3, "an arrowhead is hidden\n{art}");
 		let art = render("flowchart TD\nN3 -->|q04| N5\nN3 --> N4\nN1 --> N5", &options).unwrap();
 		assert!(art.contains("q04") && art.contains('┤'), "{art}");
+	}
+
+	/// A label takes the cells drawn between its segment's ends: a back edge's
+	/// short stem into its target holds only the arrowhead, so the label goes
+	/// on the run below the boxes and the target box keeps its width.
+	#[test]
+	fn labels_keep_off_short_stems() {
+		let options = RenderOptions { color_mode: Some(ColorMode::None), ..RenderOptions::default() };
+		let art = render("flowchart LR\nA --> B\nB -->|yes| A", &options).unwrap();
+		assert_eq!(art.matches(['►', '◄', '▲', '▼']).count(), 2, "an arrowhead is hidden\n{art}");
+		assert!(art.contains("─yes─"), "{art}");
+		assert!(art.contains("│ A ├"), "{art}");
+	}
+
+	#[test]
+	fn labels_leave_ports_on_the_box_border() {
+		let art = assert_edge_labels_intact(
+			"flowchart TD\nN1 -->|q00| N2\nN1 --> N2\nN0 --> N2\nN1 --> N2\nN0 --> N2\nN0 --> N2\nN0 \
+			 -->|q08| N2\nN0 -->|q10 some longer text| N2",
+		);
+		// The repeated edge leaves N0 on the row below its label, on the
+		// right wall, not partway across the box interior.
+		let mut rows = art.lines().skip_while(|row| !row.contains("N0"));
+		let node = rows.next().unwrap();
+		let left = node[..node.find("N0").unwrap()].trim_end().chars().count();
+		let right = node.chars().skip(left).position(|c| c == '│').unwrap();
+		let port: String = rows
+			.next()
+			.unwrap()
+			.chars()
+			.skip(left)
+			.take(right + 1)
+			.collect();
+		assert_eq!(port.trim_start(), "├", "{art}");
+	}
+
+	#[test]
+	fn labels_try_another_run_before_covering_an_arrow() {
+		let art = assert_edge_labels_intact(
+			"flowchart TD\nN3 --- N2\nN1 -.-> N2\nN3 --> N3\nN2 --> N3\nN1 <-->|q04 some longer \
+			 text| N3\nN0 --> N2\nN2 -.->|q07 some longer text| N3",
+		);
+		assert_eq!(art.matches(['►', '◄', '▲', '▼']).count(), 5, "{art}");
+	}
+
+	#[test]
+	fn labels_fit_beside_an_obstructed_straight_edge() {
+		let options = RenderOptions { color_mode: Some(ColorMode::None), ..RenderOptions::default() };
+		let art = render(
+			"flowchart LR\nN5 ==>|q00 some longer text| N6\nN6 -->|q03 top<br/>r03 low| N7\nN6 --> \
+			 N5\nN2 --> N6\nN1 --> N3\nN6 --- N6",
+			&options,
+		)
+		.unwrap();
+		assert!(art.contains("q00 some longer text"), "{art}");
+		assert_eq!(art.matches(['►', '◄', '▲', '▼']).count(), 5, "{art}");
+	}
+
+	#[test]
+	fn subgraph_title_keeps_the_incoming_arrow_visible() {
+		let art = assert_edge_labels_intact(
+			"flowchart TD\nsubgraph S0\nN2\nN3\nN4\nend\nsubgraph S1\nN7\nN8\nend\nN0 -->|q00 some \
+			 longer text| N3\nN5 -->|q01 some longer text| N2\nN5 --> N6\nN8 --> N4\nN5 --> N8\nN7 \
+			 --> N5\nN4 -->|q10| N5",
+		);
+		assert!(art.contains("S0"), "{art}");
+		assert_eq!(art.matches(['►', '◄', '▲', '▼']).count(), 7, "{art}");
 	}
 
 	/// A label holding a space with a combining mark takes the one cell it is
@@ -311,17 +416,153 @@ mod tests {
 		);
 	}
 
-	/// A cell of line stays between a moved label and the next, so they read
-	/// apart.
+	/// A run demoted for needing a node widened still beats a stroke another
+	/// route shares.
+	#[test]
+	fn demoted_label_run_still_beats_a_shared_stroke() {
+		let options = RenderOptions {
+			color_mode: Some(ColorMode::None),
+			padding_x: 2,
+			padding_y: 3,
+			..RenderOptions::default()
+		};
+		let art = render("flowchart TD\nA --> A\nD ---|qbx| B\nD --- C", &options).unwrap();
+		let mut rows = art.lines().skip_while(|row| !row.contains("qbx"));
+		let label = rows.next().expect(&art);
+		let col = label[..label.find("qbx").unwrap()].chars().count() + 1;
+		// The label is on the stem into B, not the stroke shared with A's loop.
+		let mut rows = rows.skip_while(|row| row.chars().nth(col) == Some('│'));
+		assert_eq!(rows.next().and_then(|row| row.chars().nth(col)), Some('─'), "{art}");
+		assert_eq!(rows.nth(1).and_then(|row| row.chars().nth(col)), Some('B'), "{art}");
+	}
+
+	#[test]
+	fn moved_label_leaves_the_junction_visible() {
+		let art = assert_edge_labels_intact(
+			"flowchart LR\nB --> E\nA --> B\nC -->|q1 some longer text| D\nB -->|q2| D",
+		);
+		let mut rows = art.lines().skip_while(|r| !r.contains("q2"));
+		assert!(rows.next().unwrap().contains('┴'), "{art}");
+		assert!(rows.next().unwrap().contains("q1 some longer text"), "{art}");
+	}
+
 	#[test]
 	fn moved_labels_keep_a_gap_to_other_labels() {
+		let art = assert_edge_labels_intact(
+			"flowchart LR\nN6 -.->|q00 some longer text| N4\nN5 <--> N6\nN6 <-->|q03| N7\nN3 ==> \
+			 N6\nN5 ---|q08| N7",
+		);
+		let (_, after) = art.split_once("q08").unwrap();
+		let (gap, _) = after.split_once("q03").unwrap();
+		assert!(!gap.is_empty() && gap.chars().all(|c| c == '─'), "{art}");
+	}
+
+	#[test]
+	fn forced_label_keeps_arrowheads_visible() {
+		let art = assert_edge_labels_intact(
+			"flowchart LR\nN2 --> N4\nN0 --> N2\nN3 -->|q02 some longer text| N4\nN5 ==> N3\nN1 <--> \
+			 N3\nN0 -.->|q06 some longer text| N3\nN4 -.-> N3",
+		);
+		assert!(art.contains(" N4 │◄"), "{art}");
+		assert_eq!(art.matches(['►', '◄', '▲', '▼']).count(), 7, "{art}");
+	}
+
+	#[test]
+	fn label_beside_its_route_keeps_other_stems_intact() {
+		let art = assert_edge_labels_intact(
+			"flowchart TD\nN0 --> N3\nN1 --> N3\nN2 -->|q02| N3\nN1 --> N3\nN1 --> N3\nN1 --> N3\nN2 \
+			 -->|q07 some longer text| N3\nN0 --> N1",
+		);
+		let mut rows = art.lines().rev().skip_while(|r| !r.contains("q07"));
+		let text = rows.next().unwrap();
+		let cell = text[..text.find("q07").unwrap()].chars().count();
+		let route = rows.next().unwrap();
+		assert!(matches!(route.chars().nth(cell), Some('─')), "{art}");
+		assert!(route.contains('┴') && text[..text.find("q07").unwrap()].contains('│'), "{art}");
+	}
+
+	#[test]
+	fn multiline_label_only_widens_for_its_longest_row() {
 		let options = RenderOptions { color_mode: Some(ColorMode::None), ..RenderOptions::default() };
-		let art = render(
-			"flowchart LR\nB --> E\nA --> B\nC -->|q1 some longer text| D\nB -->|q2| D",
-			&options,
-		)
-		.unwrap();
-		assert!(art.contains("q1 some longer text─q2"), "{art}");
+		let chart = |label| render(&format!("flowchart LR\nA -->|{label}| B"), &options).unwrap();
+		let width = |s: &str| s.lines().map(|l| l.chars().count()).max().unwrap();
+		let multi = chart("abc<br/>def<br/>ghi");
+		assert_eq!(width(&multi), width(&chart("abc")), "{multi}");
+		let row = |text| multi.lines().position(|l| l.contains(text));
+		let first = row("abc").unwrap();
+		assert_eq!([row("def"), row("ghi")], [Some(first + 1), Some(first + 2)], "{multi}");
+	}
+
+	/// Where other routes run along a label's segment, the label takes the
+	/// stretch only its own route draws.
+	#[test]
+	fn labels_keep_off_shared_route_stretches() {
+		let art = assert_edge_labels_intact(
+			"flowchart LR\nU[User] -->|login| A[Auth]\nA -->|token| G[Gateway]\nG -->|read| \
+			 D[(DB)]\nG -->|publish| Q[[Queue]]\nQ -->|consume| W[Worker]\nW -->|write| D\nW \
+			 -->|notify| U\nA -->|denied| U",
+		);
+		// notify and read share the bottom row between their two junctions.
+		let row = art.lines().find(|r| r.contains("notify")).unwrap();
+		let stretches: Vec<&str> = row.split('┴').collect();
+		assert_eq!(stretches.len(), 3, "{art}");
+		assert!(stretches[1].chars().all(|c| c == '─'), "{art}");
+		// Each label sits mid-way along its own stretch, not at its near end.
+		for (stretch, label) in [(stretches[0], "notify"), (stretches[2], "read")] {
+			let (left, right) = stretch.split_once(label).expect(&art);
+			let before = left.chars().rev().take_while(|&c| c == '─').count();
+			let after = right.chars().take_while(|&c| c == '─').count();
+			assert!(before.abs_diff(after) <= 1, "{label}: {before} and {after}\n{art}");
+		}
+	}
+
+	/// Labels taller than the gaps between ranks: making room for them stays
+	/// bounded, and every row of every label shows.
+	#[test]
+	fn tall_labels_show_every_row() {
+		let edges = [
+			"N1 ---", "N0 -.->", "N0 -->", "N2 -->", "N0 -->", "N2 <-->", "N0 ---", "N1 -->",
+			"N0 ==>", "N3 -->",
+		];
+		let targets = ["N2", "N2", "N1", "N0", "N2", "N3", "N1", "N2", "N1", "N0"];
+		let mut source = String::from("flowchart LR\nsubgraph S0\nN0\nend\nsubgraph S1\nN1\nend\n");
+		source.push_str("subgraph S2\nN2\nend\n");
+		for (i, (edge, to)) in edges.iter().zip(targets).enumerate() {
+			let label = vec![format!("q{i:02} xxxxxx"); 16].join("<br/>");
+			writeln!(source, "{edge}|{label}| {to}").unwrap();
+		}
+		let options = RenderOptions { color_mode: Some(ColorMode::None), ..RenderOptions::default() };
+		let art = render(&source, &options).unwrap();
+		let route = |c: Option<char>| c.is_some_and(|c| "─━┄┌┐└┘├┤┬┴┼".contains(c));
+		let mut on_route = 0;
+		for i in 0..edges.len() {
+			let text = format!("q{i:02} xxxxxx");
+			assert_eq!(art.matches(&text).count(), 16, "q{i:02}\n{art}");
+			// Text set apart from every route reads as no edge's.
+			on_route += usize::from(art.lines().any(|line| {
+				line.match_indices(&text).any(|(at, _)| {
+					route(line[..at].chars().next_back())
+						&& route(line[at + text.len()..].chars().next())
+				})
+			}));
+		}
+		assert!(on_route * 2 > edges.len(), "{on_route} labels on a route\n{art}");
+	}
+
+	/// Redrawing to make room for labels does not push an empty subgraph,
+	/// and the canvas with it, further down each time.
+	#[test]
+	fn empty_subgraph_leaves_no_blank_rows_below() {
+		let mut source =
+			String::from("flowchart TD\nsubgraph S0\nsubgraph S1\nN0\nend\nsubgraph E\nend\nend\n");
+		for i in 0..6 {
+			let there = vec![format!("q{i} xxxxxxxxxx"); 4].join("<br/>");
+			let back = vec![format!("r{i} xxxxxxxxxx"); 4].join("<br/>");
+			writeln!(source, "N0 -->|{there}| N1\nN1 -->|{back}| N0").unwrap();
+		}
+		let options = RenderOptions { color_mode: Some(ColorMode::None), ..RenderOptions::default() };
+		let art = render(&source, &options).unwrap();
+		assert!(art.lines().last().is_some_and(|row| !row.trim().is_empty()), "{art}");
 	}
 
 	/// The earlier edge's label shows, as before labels could move.
@@ -342,16 +583,18 @@ mod tests {
 	}
 
 	/// A label on a run another route shares, in the same or another line
-	/// style, stays at its default spot: the run reads as one line.
+	/// style, moves to the stretch its own route alone draws: below the fork,
+	/// above its arrowhead.
 	#[test]
-	fn labels_stay_on_runs_routes_share() {
+	fn labels_move_off_runs_routes_share() {
 		let options = RenderOptions { color_mode: Some(ColorMode::None), ..RenderOptions::default() };
 		for (arrow, bend) in [("-->", "├───┐"), ("-.->", "└───┐")] {
 			let source = format!("flowchart TD\nC --> A\nB --> A\nB {arrow}|q| C");
 			let art = render(&source, &options).unwrap();
 			let lines: Vec<&str> = art.lines().collect();
-			let q = lines.iter().position(|line| line.trim() == "q").unwrap();
-			assert_eq!(lines[q + 1].trim(), bend, "{art}");
+			let q = lines.iter().position(|line| line.contains('q')).unwrap();
+			let head = lines[q + 1].trim_start().starts_with('▼');
+			assert!(lines[q - 1].trim() == bend && head, "{art}");
 		}
 	}
 
@@ -361,7 +604,10 @@ mod tests {
 	fn labels_keep_other_routes_visible() {
 		let options = RenderOptions { color_mode: Some(ColorMode::None), ..RenderOptions::default() };
 		let art = render("flowchart LR\nD --> D\nD -->|q1<br/>below| B", &options).unwrap();
-		assert!(art.contains("q1") && art.contains("below│"), "{art}");
+		assert!(art.contains("q1") && art.contains("below"), "{art}");
+		let mut stem = art.lines().skip_while(|r| !r.contains(" D "));
+		let junction = stem.next().unwrap().chars().position(|c| c == '┬').unwrap();
+		assert_eq!(stem.next().unwrap().chars().nth(junction), Some('│'), "{art}");
 		let art =
 			render("flowchart TD\nA -->|hello| B\nB --> A\nB --> A\nB --> A", &options).unwrap();
 		let lines: Vec<&str> = art.lines().collect();
@@ -371,9 +617,9 @@ mod tests {
 		assert_eq!(lines[head + 1].chars().nth(column), Some('│'), "{art}");
 	}
 
-	/// Covering a straight stroke beats covering a crossing.
+	/// Both crossings remain visible when another segment can hold the label.
 	#[test]
-	fn labels_cover_strokes_before_crossings() {
+	fn multiline_label_leaves_route_crossings_visible() {
 		let options = RenderOptions { color_mode: Some(ColorMode::None), ..RenderOptions::default() };
 		let art = render(
 			"flowchart TD\nC --> A\nC --> B\nA --> B\nA -->|q<br/>abcdef| C\nB --> A",
@@ -381,11 +627,8 @@ mod tests {
 		)
 		.unwrap();
 		assert!(art.contains("abcdef"), "{art}");
-		assert!(
-			art.lines()
-				.any(|line| line.contains('q') && line.contains('┼')),
-			"{art}"
-		);
+		assert!(art.contains('q'), "{art}");
+		assert_eq!(art.matches('┼').count(), 2, "{art}");
 	}
 
 	const EDGE_GLYPHS: &str = "─│┌┐└┘├┤┬┴┼▲▼◄►┄┆";
@@ -701,7 +944,9 @@ mod tests {
 		// TD moves stems by a row: the dotted edge's tee and arrowhead sit on a
 		// box side wall, not on a corner row.
 		let td = render(&source("TD", &[0, 1, 2, 3, 4, 5, 6]), &options).unwrap();
-		assert!(td.contains("first parallel────────┤"), "{td}");
+		let (_, after) = td.split_once("first parallel").unwrap();
+		let (stem, _) = after.split_once('┤').unwrap();
+		assert!(!stem.is_empty() && stem.chars().all(|c| c == '─'), "{td}");
 		assert!(td.contains("┄┄┄┄┤                 │"), "{td}");
 		assert!(td.contains("│◄┄"), "{td}");
 	}
@@ -796,6 +1041,239 @@ mod tests {
 		);
 		assert!(art.contains("╟▲▲╢"), "{art}");
 		assert_eq!(heads(&art), 7, "{art}");
+	}
+
+	/// At a padding of 1, a route beside the boxes still gets a column, and the
+	/// start head of a stem with no room to draw stays on its port instead of
+	/// inside the box.
+	#[test]
+	fn compact_padding_keeps_routes_and_heads_outside_boxes() {
+		let render_padded = |source: &str, padding_x, padding_y| {
+			let options = RenderOptions {
+				color_mode: Some(ColorMode::None),
+				padding_x,
+				padding_y,
+				..RenderOptions::default()
+			};
+			render(source, &options).unwrap()
+		};
+		let charts = [
+			("flowchart TD\nA <--> B\nA <--> B", ['A', 'B'].as_slice(), 4),
+			("flowchart TD\nA <--> B\nA <--> B\nC --> D", ['A', 'B', 'C', 'D'].as_slice(), 5),
+		];
+		for (padding_x, padding_y) in [(1, 5), (1, 1)] {
+			for (source, names, heads) in charts {
+				let art = render_padded(source, padding_x, padding_y);
+				let grid = cells(&art);
+				assert_eq!(art.matches(['▲', '▼', '◄', '►']).count(), heads, "{art}");
+				// The start head keeps a stem before the bend beside its box.
+				assert!(art.contains("A ◄─") && art.contains("B │◄┘"), "{art}");
+				for &name in names {
+					// A start head may sit on a side border, so take the box from
+					// its top.
+					let (row, col) = grid
+						.iter()
+						.enumerate()
+						.find_map(|(r, line)| Some((r, line.iter().position(|&c| c == name)?)))
+						.expect(&art);
+					let top = (0..row)
+						.rev()
+						.find(|&r| "─┴".contains(grid[r][col]))
+						.expect(&art);
+					let left = (0..col).rev().find(|&c| grid[top][c] == '┌').expect(&art);
+					let right = (col..grid[top].len())
+						.find(|&c| grid[top][c] == '┐')
+						.expect(&art);
+					let bottom = (row..grid.len())
+						.find(|&r| grid[r][left] == '└')
+						.expect(&art);
+					for line in &grid[top + 1..bottom] {
+						assert!(!line[left + 1..right].iter().any(|c| "▲▼◄►".contains(*c)), "{art}");
+					}
+				}
+			}
+		}
+		// A gap above one box and below another holds a stem for each start head.
+		for (padding_x, padding_y) in [(1, 1), (2, 2)] {
+			let art = render_padded(
+				"flowchart LR\nA <--> C\nC --> B\nA <--> B\nD <--> B",
+				padding_x,
+				padding_y,
+			);
+			let grid = cells(&art);
+			let (row, col) = grid
+				.iter()
+				.enumerate()
+				.find_map(|(r, line)| Some((r, line.iter().position(|&c| c == '▼')?)))
+				.expect(&art);
+			assert_eq!(grid[row - 1][col], '│', "{art}");
+		}
+		// With no gap between the boxes, the two heads still take two cells.
+		for (use_ascii, heads) in [(true, "A<>|"), (false, "A◄►│")] {
+			let options = RenderOptions {
+				color_mode: Some(ColorMode::None),
+				use_ascii,
+				padding_x: 0,
+				..RenderOptions::default()
+			};
+			let art = render("flowchart LR\nA <--> B", &options).unwrap();
+			assert!(art.contains(heads), "{art}");
+		}
+	}
+
+	/// A run that would need a node's center column widened ranks below the gap
+	/// run, whose column grows even though the drawing then puts the text on
+	/// D's own stem: that growth keeps two arrowheads off one cell.
+	#[test]
+	fn label_growth_keeps_facing_heads_apart() {
+		let options = RenderOptions {
+			color_mode: Some(ColorMode::None),
+			padding_x: 1,
+			padding_y: 5,
+			..RenderOptions::default()
+		};
+		let art = render(
+			"flowchart LR\nA --- D\nB --> D\nA --> B\nD -->|xxx| C\nD --> B\nA ==> E",
+			&options,
+		)
+		.unwrap();
+		assert_eq!(art.matches(['▲', '▼', '◄', '►']).count(), 5, "{art}");
+		assert!(art.contains("xxx"), "{art}");
+	}
+
+	/// At padding_y 0, a long run that keeps its node's center still gets a row
+	/// for the routes along it.
+	#[test]
+	fn roomy_label_runs_get_a_row() {
+		let options = RenderOptions {
+			color_mode: Some(ColorMode::None),
+			padding_x: 0,
+			padding_y: 0,
+			..RenderOptions::default()
+		};
+		let art = render(
+			"flowchart RL\nC ---|q| A\nD --> A\nB ==>|x| D\nB ---|qjxxxxxx| C\nA ---|z| B",
+			&options,
+		)
+		.unwrap();
+		assert_eq!(art.matches(['▲', '▼', '◄', '►']).count(), 2, "{art}");
+		assert!(art.contains("qjxxxxxx"), "{art}");
+	}
+
+	/// At a padding of 1, a subgraph frame keeps off a box beside it and off
+	/// the frame next to it, and keeps all four corners.
+	#[test]
+	fn compact_padding_keeps_frames_off_boxes_outside_them() {
+		let charts = [
+			"flowchart TD\nsubgraph S0\nA\nend\nA --> C\nB --> C",
+			"flowchart TD\nsubgraph S0\nA\nend\nsubgraph S1\nB\nend\nA --> C\nB --> C",
+			"flowchart LR\nsubgraph S0\nA\nB\nend\nC --> A\nC --> D",
+		];
+		for (padding_x, padding_y) in [(1, 5), (1, 1)] {
+			let options = RenderOptions {
+				color_mode: Some(ColorMode::None),
+				padding_x,
+				padding_y,
+				..RenderOptions::default()
+			};
+			for source in charts {
+				let art = render(source, &options).unwrap();
+				// Box names are the single letters after the header line.
+				let body = source.split_once('\n').unwrap().1;
+				for name in ["A", "B", "C", "D"]
+					.into_iter()
+					.filter(|name| body.contains(name))
+				{
+					assert_clean_box(&art, name, name);
+				}
+				let grid = cells(&art);
+				for title in ["S0", "S1"]
+					.into_iter()
+					.filter(|title| source.contains(title))
+				{
+					let (top, left, bottom, right) =
+						node_box(&grid, title).unwrap_or_else(|| panic!("no frame for {title}:\n{art}"));
+					let corners =
+						[grid[top][left], grid[top][right], grid[bottom][left], grid[bottom][right]];
+					assert_eq!(corners, ['┌', '┐', '└', '┘'], "{title} corners:\n{art}");
+				}
+			}
+		}
+	}
+
+	/// A frame stacked under another keeps the title rows above its box at
+	/// the default padding, as the upper frame does.
+	#[test]
+	fn stacked_frames_keep_their_title_rows() {
+		let options = RenderOptions { color_mode: Some(ColorMode::None), ..RenderOptions::default() };
+		let art =
+			render("flowchart LR\nsubgraph S0\nN2\nend\nsubgraph S1\nN0\nend\nN0 --> N1", &options)
+				.unwrap();
+		let grid = cells(&art);
+		let top = |name: &str| {
+			node_box(&grid, name)
+				.unwrap_or_else(|| panic!("no {name}:\n{art}"))
+				.0
+		};
+		assert_eq!(top("N0") - top("S1"), top("N2") - top("S0"), "{art}");
+	}
+
+	/// At padding 1 a route through the gap a frame needs runs beside the
+	/// frame's wall, not along it.
+	#[test]
+	fn compact_padding_keeps_routes_off_frame_walls() {
+		let options = RenderOptions {
+			padding_x: 1,
+			padding_y: 1,
+			color_mode: Some(ColorMode::None),
+			..RenderOptions::default()
+		};
+		let art =
+			render("flowchart LR\nsubgraph S0\nN3\nend\nN1 --> N0\nN1 --> N2", &options).unwrap();
+		let grid = cells(&art);
+		let (_, left, bottom, right) =
+			node_box(&grid, "S0").unwrap_or_else(|| panic!("no S0:\n{art}"));
+		assert!(grid[bottom][left + 1..right].iter().all(|&c| c == '─'), "{art}");
+	}
+
+	/// A subgraph title slides off an arrowhead in its row, with or without
+	/// edge labels: blanking the titles shows no head they were hiding. A
+	/// title too long for any empty span of its row is cut to the widest one.
+	#[test]
+	fn subgraph_titles_leave_arrowheads_visible() {
+		let source = "flowchart TD\nsubgraph S0\nN0\nN1\nN2\nend\nsubgraph S1\nN3\nN4\nend\nN1 --> \
+		              N4\nN1 --> N4\nN8 --> N7\nN3 --> N6\nN4 --> N6\nN6 --> N7\nN0 --> N3\nN2 --> \
+		              N4\nN7 --> N8\nN1 --> N0\nN0 --> N1\nN4 --> N7\nN7 --> N6\nN3 --> N2";
+		let blank = source
+			.replace("subgraph S0", "subgraph S0 [\" \"]")
+			.replace("subgraph S1", "subgraph S1 [\" \"]");
+		let options = RenderOptions {
+			color_mode: Some(ColorMode::None),
+			padding_x: 1,
+			padding_y: 1,
+			..RenderOptions::default()
+		};
+		let heads = |source: &str| {
+			let art = render(source, &options).unwrap();
+			(art.matches(['▲', '▼', '◄', '►']).count(), art)
+		};
+		let ((titled, art), (blanked, _)) = (heads(source), heads(&blank));
+		assert_eq!(titled, blanked, "{art}");
+		// Too long for the empty span beside the head, or for any: never
+		// inside the box under the title row.
+		for (name, shown) in [("TT", "TT"), ("TTTTT", "TTTT"), ("TTTTTT", "TTTT")] {
+			let (cut, art) = heads(&source.replace("subgraph S1", &format!("subgraph S1 [{name}]")));
+			assert_eq!(cut, blanked, "{art}");
+			assert!(art.contains(shown) && !art.contains(&format!("{shown}T")), "{art}");
+			let grid = cells(&art);
+			let (top, left, bottom, right) = node_box(&grid, "N4").expect(&art);
+			assert!(
+				grid[top..=bottom]
+					.iter()
+					.all(|r| !r[left..=right].contains(&'T')),
+				"{art}"
+			);
+		}
 	}
 
 	/// A long label on a two-column segment into a box fits between the
