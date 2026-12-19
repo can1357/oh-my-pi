@@ -2,11 +2,13 @@ import { afterAll, afterEach, beforeAll, describe, expect, it, spyOn } from "bun
 import * as path from "node:path";
 import { AuthStorage } from "@oh-my-pi/pi-ai";
 import type { Api, ModelSpec } from "@oh-my-pi/pi-ai/types";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { MODEL_KINDS, type ModelKind, modelKind } from "@oh-my-pi/pi-catalog/types";
 import {
 	type ModelsListingSource,
 	type RunModelsListingOptions,
 	renderProviderModels,
+	type RenderProviderModelsOptions,
 	runModelsListing,
 } from "@oh-my-pi/pi-coding-agent/cli/models-cli";
 import Models from "@oh-my-pi/pi-coding-agent/commands/models";
@@ -32,8 +34,12 @@ async function captureStdout(action: () => unknown): Promise<string> {
 
 const proxyModel = (spec: Partial<ModelSpec> & { id: string }) =>
 	testModel<Api>({ provider: "myproxy", input: ["text", "image"], ...spec });
-const render = (source: ModelsListingSource, kind?: ModelKind | "all", json = false) =>
-	captureStdout(() => renderProviderModels(source, "ls", undefined, json, kind));
+const render = (
+	source: ModelsListingSource,
+	kind?: ModelKind | "all",
+	json = false,
+	options?: RenderProviderModelsOptions,
+) => captureStdout(() => renderProviderModels(source, "ls", undefined, json, kind, options));
 
 describe("omp models kind filtering", () => {
 	it("accepts every advertised kind and rejects invalid values", async () => {
@@ -70,6 +76,82 @@ describe("omp models kind filtering", () => {
 			{ id: "image-runner", kind: "image" },
 		]);
 		expect(requested).toEqual(["chat", "image", "all"]);
+	});
+});
+
+describe("omp models enabled annotation", () => {
+	const source = (): ModelsListingSource => ({
+		getAvailable: () => [proxyModel({ id: "allowed-model" }), proxyModel({ id: "other-model" })],
+		getError: () => undefined,
+	});
+	// Consumers of --json (embedders included) must tell allow-listed rows from
+	// excluded ones without losing the full catalog.
+	it("flags rows excluded by the enabledModels allow-list without dropping them", async () => {
+		const models = JSON.parse(await render(source(), undefined, true, { enabledModelPatterns: ["myproxy/allowed-model"] }))
+			.models;
+		expect(models.map((m: { id: string; enabled: boolean }) => [m.id, m.enabled])).toEqual([
+			["allowed-model", true],
+			["other-model", false],
+		]);
+	});
+
+	it("marks every row enabled and keeps the row shape when no allow-list is configured", async () => {
+		const models = JSON.parse(await render(source(), undefined, true)).models;
+		expect(models.map((m: { id: string; enabled: boolean }) => [m.id, m.enabled])).toEqual([
+			["allowed-model", true],
+			["other-model", true],
+		]);
+		expect(Object.keys(models[0]).sort()).toEqual(
+			[
+				"provider",
+				"kind",
+				"id",
+				"selector",
+				"enabled",
+				"name",
+				"contextWindow",
+				"maxTokens",
+				"reasoning",
+				"thinking",
+				"input",
+				"cost",
+				"pricingStatus",
+				"compat",
+			].sort(),
+		);
+	});
+
+	it("emits a pin-only allow-list entry with its routed selector beside the disabled catalog row", async () => {
+		const catalog = getBundledModel("openrouter", "z-ai/glm-4.7");
+		if (!catalog) throw new Error("Expected bundled openrouter/z-ai/glm-4.7");
+		const pinSource: ModelsListingSource = { getAvailable: () => [catalog], getError: () => undefined };
+		const models = JSON.parse(
+			await render(pinSource, undefined, true, {
+				enabledModelPatterns: ["openrouter/z-ai/glm-4.7@cerebras"],
+			}),
+		).models;
+		expect(models.map((m: { selector: string; enabled: boolean }) => [m.selector, m.enabled])).toEqual([
+			["openrouter/z-ai/glm-4.7", false],
+			["openrouter/z-ai/glm-4.7@cerebras", true],
+		]);
+	});
+
+	it("resolves enabled membership against the chat pool when listing all kinds", async () => {
+		const models = [
+			proxyModel({ id: "foo-chat" }),
+			proxyModel({ id: "foo", api: "openai-images", kind: "image" }),
+		];
+		const allSource: ModelsListingSource = {
+			getAvailable(kind: ModelKind | "all" = "chat") {
+				return kind === "all" ? models : models.filter(model => modelKind(model) === kind);
+			},
+			getError: () => undefined,
+		};
+		const rows = JSON.parse(await render(allSource, "all", true, { enabledModelPatterns: ["foo"] })).models;
+		expect(rows.map((m: { id: string; enabled: boolean }) => [m.id, m.enabled])).toEqual([
+			["foo", false],
+			["foo-chat", true],
+		]);
 	});
 });
 

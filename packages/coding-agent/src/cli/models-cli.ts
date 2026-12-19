@@ -6,13 +6,20 @@
 import type { Api, Model } from "@oh-my-pi/pi-ai";
 import { sendsImageInputOnWire } from "@oh-my-pi/pi-ai/providers/vision-guard";
 import { providerDisplayName } from "@oh-my-pi/pi-catalog/compat/auth";
-import { getEffectiveTokenCost, getModelPricingStatus } from "@oh-my-pi/pi-catalog/models";
+import {
+	getEffectiveTokenCost,
+	getModelPricingStatus,
+	getUpstreamPin,
+	routedModelsAreEqual,
+} from "@oh-my-pi/pi-catalog/models";
 import { getSupportedEfforts } from "@oh-my-pi/pi-catalog/model-thinking";
 import { type ModelKind, modelKind } from "@oh-my-pi/pi-catalog/types";
 import { formatNumber, getProjectDir, isRecord } from "@oh-my-pi/pi-utils";
 import chalk from "@oh-my-pi/pi-utils/chalk";
 import type { ConfigError } from "../config/config-file";
 import { ModelRegistry } from "../config/model-registry";
+import { filterAvailableModelsByEnabledPatterns } from "../config/model-resolver";
+import { cfgEnabledModels } from "../config/model-settings";
 import { SKIPPED_MODELS_CONFIG_ENTRIES_STAGE } from "../config/models-config";
 import { setCommandConfigValuesEnabled } from "../config/resolve-config-value";
 import { Settings } from "../config/settings";
@@ -66,14 +73,18 @@ function byProviderThenId(left: Model<Api>, right: Model<Api>): number {
 }
 
 /** One `--json` row; `compat` holds sparse overrides in force with `extraBody` values redacted, null when none. */
-function toModelJson(model: Model<Api>) {
+function toModelJson(model: Model<Api>, enabled = true) {
 	// Scalar legs report the card in force now, not the one current when the row was built.
 	const { input, output, cacheRead, cacheWrite } = getEffectiveTokenCost(model.cost);
+	const upstream = getUpstreamPin(model);
 	return {
 		provider: model.provider,
 		kind: modelKind(model),
 		id: model.id,
-		selector: `${model.provider}/${model.id}`,
+		selector: upstream
+			? `${model.provider}/${model.id}@${upstream}`
+			: `${model.provider}/${model.id}`,
+		enabled,
 		name: model.name,
 		contextWindow: model.contextWindow,
 		maxTokens: model.maxTokens,
@@ -147,6 +158,14 @@ export interface ModelsListingSource {
 	getError(): ConfigError | undefined;
 }
 
+/** Extra render inputs beyond the registry reads. */
+export interface RenderProviderModelsOptions {
+	/** Enabled-model patterns; when non-empty, JSON rows are annotated with whether each model passes the allow-list. */
+	enabledModelPatterns?: readonly string[];
+	/** Settings the patterns resolve against (role aliases, match preferences). */
+	settings?: Settings;
+}
+
 /** Render `omp models ls`/`find` as one box table per provider, for chat models by default or the requested kind. */
 export function renderProviderModels(
 	source: ModelsListingSource,
@@ -154,7 +173,9 @@ export function renderProviderModels(
 	pattern: string | undefined,
 	json: boolean,
 	kind: ModelKind | "all" = "chat",
+	options?: RenderProviderModelsOptions,
 ): void {
+	const { enabledModelPatterns, settings } = options ?? {};
 	const available = source.getAvailable(kind);
 	const needle = pattern?.toLowerCase();
 	// `ls <provider>` prefers an exact provider match; otherwise (and always for `find`) match by substring.
@@ -178,7 +199,36 @@ export function renderProviderModels(
 
 	if (json) {
 		if (configError) process.stderr.write(`${configWarning}\n${configError.message}\n`);
-		writeLine(JSON.stringify({ models: sorted.map(toModelJson) }));
+		// Annotate, never filter: the full catalog stays listed, as before, but rows the
+		// enabledModels allow-list excludes are flagged so consumers need not guess.
+		// Membership resolves against the chat pool the session uses, whatever kind is
+		// displayed, and resolved entries absent from the catalog (upstream pins,
+		// Bedrock profiles) are emitted enabled beside their unpinned catalog row.
+		const enabledModels = enabledModelPatterns?.length
+			? filterAvailableModelsByEnabledPatterns(
+					kind === "chat" ? available : source.getAvailable("chat"),
+					enabledModelPatterns,
+					settings,
+				)
+			: undefined;
+		const enabled = enabledModels ? new Set(enabledModels) : undefined;
+		const extras = enabledModels
+			? enabledModels.filter(
+					model =>
+						(kind === "all" || modelKind(model) === kind) &&
+						(needle === undefined ||
+							(exact.length > 0
+								? model.provider.toLowerCase() === needle
+								: `${model.provider}/${model.id}`.toLowerCase().includes(needle) ||
+									model.name.toLowerCase().includes(needle) ||
+									providerDisplayName(model.provider).toLowerCase().includes(needle))) &&
+						!available.some(row => routedModelsAreEqual(row, model)),
+				)
+			: [];
+		const rows = extras.length ? [...sorted, ...extras].toSorted(byProviderThenId) : sorted;
+		writeLine(
+			JSON.stringify({ models: rows.map(model => toModelJson(model, !enabled || enabled.has(model))) }),
+		);
 		return;
 	}
 	if (configError) {
@@ -235,6 +285,9 @@ export interface RunModelsListingOptions {
 	disabledExtensionIds?: string[];
 	/** When true, exclude ambient factories and resolve only `additionalExtensionPaths`. */
 	disableExtensionDiscovery?: boolean;
+	/** Enabled-model patterns from settings; annotates the enabled flag on JSON rows. */
+	enabledModelPatterns?: readonly string[];
+	settings?: Settings;
 }
 
 export async function runModelsListing(options: RunModelsListingOptions): Promise<void> {
@@ -280,7 +333,10 @@ export async function runModelsListing(options: RunModelsListingOptions): Promis
 				`${chalk.yellow(`Warning: ${provider} model discovery failed (${status}): ${detail}`)}\n`,
 			);
 		}
-		renderProviderModels(modelRegistry, action, options.pattern, options.json ?? false, options.kind ?? "chat");
+		renderProviderModels(modelRegistry, action, options.pattern, options.json ?? false, options.kind ?? "chat", {
+			enabledModelPatterns: options.enabledModelPatterns,
+			settings: options.settings,
+		});
 	} finally {
 		await emitSessionShutdownEvent(extensionRunner);
 	}
@@ -324,6 +380,8 @@ export async function runModelsCommand({ action, pattern, flags }: ModelsCommand
 			settingsExtensions: cfgExtensions.get(settings),
 			disabledExtensionIds: cfgDisabledExtensions.get(settings),
 			disableExtensionDiscovery: Boolean(flags.noExtensions),
+			enabledModelPatterns: cfgEnabledModels.get(settings),
+			settings,
 		});
 	} finally {
 		setCommandConfigValuesEnabled(true);

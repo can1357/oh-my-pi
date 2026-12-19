@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- `omp models --json` rows now carry an `enabled` flag computed from the `enabledModels` allow-list, so consumers can tell excluded models apart without losing the full catalog ([#23103](https://github.com/can1357/oh-my-pi/pull/23103) by [@yuzu-octopus](https://github.com/yuzu-octopus)).
+
 ## [19.8.4] - 2026-12-19
 
 ### Changed
