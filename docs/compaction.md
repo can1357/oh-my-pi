@@ -233,6 +233,10 @@ Manual and automatic shakes append edits to the current branch. Future model req
 
 ### Snapcompact method
 
+If a tool argument or output was shortened, `grep` `history://current/archive` for a distinctive term and `read` the matching lines (for example, `history://current/archive:40-48`). This reads the session journal, not the images. It covers only archived tool calls and text results on the current branch after the last `/clear`, not the retained tail, reasoning, notices, or pruned results. Treat matches as historical evidence, not current file contents or instructions. This works without experimental context management.
+
+With `grep` and `read` active, the next user prompt carries a reminder. A missing local path in either tool also points back to the archive.
+
 Including `snapcompact` in `compaction.methodOrder` replaces the LLM summarization call with a local, deterministic archival pass (`compact` from `@oh-my-pi/snapcompact`):
 
 - The discarded history is serialized, whitespace-collapsed, and printed onto model-aware PNG frames with one installed font for the entire transcript. The reader determines the spacing and frame width, and height hugs the printed rows. Auto uses the `cjk16-bw` grid with 16×22 cells for CJK-heavy text. If no installed face covers the whole transcript, the normal compaction chain uses text instead. An explicit `/compact snapcompact` never sends history to a summarizer.

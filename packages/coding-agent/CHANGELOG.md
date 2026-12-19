@@ -4,6 +4,7 @@
 
 ### Added
 
+- After SnapCompact, `grep` and `read` can recover earlier tool arguments and output from `history://current/archive` on the current branch since the last `/clear`.
 - Added `/login subq` for SubQ API keys; the probe makes one Snap decision because SubQ's model listing is public ([#21959](https://github.com/can1357/oh-my-pi/pull/21959) by [@pbondoer](https://github.com/pbondoer), continued in [#22535](https://github.com/can1357/oh-my-pi/pull/22535) by [@abilliontokens](https://github.com/abilliontokens))
 - Agent Hub's `/` filter also matches each agent's task summary ([#23147](https://github.com/can1357/oh-my-pi/pull/23147) by [@Yahiro025](https://github.com/Yahiro025)).
 - RPC `get_state` reports whether the advisor is on (`advisorEnabled`) and lists each advisor with its status and model (`advisors`), so clients can show an advisor that settings turn on by default; an entry with `model` has a live runtime attached ([#23206](https://github.com/can1357/oh-my-pi/pull/23206) by [@pasquale95](https://github.com/pasquale95))

@@ -26,21 +26,31 @@ interface ContextNotesToolDetails {
 	bytes?: number;
 }
 
-type ExperimentalContextSessionManager = NonNullable<ToolSession["sessionManager"]>;
+type SessionJournal = NonNullable<ToolSession["sessionManager"]>;
+
+/**
+ * The session journal when `session` is its live owner, else why not: the
+ * session is disposed, or the journal is absent or registered to another
+ * session (an advisor borrowing its parent's journal).
+ */
+export function ownedSessionJournal(session: ToolSession): SessionJournal | "disposed" | "foreign" {
+	if (session.isDisposed?.()) return "disposed";
+	const manager = session.sessionManager;
+	const ownerId = session.getSessionId?.();
+	if (!manager || !ownerId || manager.getSessionId?.() !== ownerId) return "foreign";
+	return manager;
+}
 
 /** The session journal when experimental context management may use it, else why not. */
-function resolveExperimentalContextSession(session: ToolSession): ExperimentalContextSessionManager | string {
+function resolveExperimentalContextSession(session: ToolSession): SessionJournal | string {
 	if (cfgCompactionExperimentalContextManagement.get(session.settings) !== true) {
 		return "Experimental context management is disabled.";
 	}
-	if (session.isDisposed?.()) {
+	const manager = ownedSessionJournal(session);
+	if (manager === "disposed") {
 		return "Experimental context management is unavailable because this session is disposed.";
 	}
-	const manager = session.sessionManager;
-	const ownerId = session.getSessionId?.();
-	if (!manager || !ownerId || manager.getSessionId?.() !== ownerId) {
-		return "Experimental context management is unavailable for this session.";
-	}
+	if (manager === "foreign") return "Experimental context management is unavailable for this session.";
 	return manager;
 }
 
@@ -48,7 +58,7 @@ function resolveExperimentalContextSession(session: ToolSession): ExperimentalCo
  * Resolves the live session journal only when experimental context management is enabled and owned
  * by this ToolSession; the identity check keeps advisor tools out of the parent agent's notebook and history.
  */
-export function getExperimentalContextSession(session: ToolSession): ExperimentalContextSessionManager {
+export function getExperimentalContextSession(session: ToolSession): SessionJournal {
 	const manager = resolveExperimentalContextSession(session);
 	if (typeof manager === "string") throw new ToolError(manager);
 	return manager;

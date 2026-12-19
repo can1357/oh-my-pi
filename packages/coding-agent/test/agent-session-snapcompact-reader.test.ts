@@ -11,10 +11,13 @@ import { setRuntimeProviderRule } from "@oh-my-pi/pi-catalog/compat/cascade";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { GrepTool } from "@oh-my-pi/pi-coding-agent/tools/grep";
+import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
 import { getAgentDir, setAgentDir } from "@oh-my-pi/pi-utils";
 import * as snapcompact from "@oh-my-pi/snapcompact";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
 import * as harness from "./helpers/t-agent-session-7";
+import { toolSession } from "./helpers/ucodingagen7";
 
 const REASONING = "PRIVATE-REASONING";
 const NO_REASONING = ["¶think:", REASONING];
@@ -187,6 +190,39 @@ describe("snapcompact archive read by another model", () => {
 		vi.restoreAllMocks();
 		await harness.disposeTestSessions();
 		setAgentDir(originalAgentDir);
+	});
+
+	it("offers archive recovery beside the next request and on missing paths, only while both tools are active", async () => {
+		const manager = SessionManager.inMemory();
+		manager.appendMessage(gptReply([{ type: "toolCall", name: "read", id: "old", arguments: { path: "lost.txt" } }]));
+		await seedArchive(manager);
+		let grepEnabled = false;
+		const tools = toolSession(harness.harnessDir().path(), {
+			sessionManager: manager,
+			getSessionId: () => manager.getSessionId(),
+			isToolActive: name => name === "read" || (name === "grep" && grepEnabled),
+		});
+		const { session, mock } = harness.createTestSession({
+			model: gpt,
+			sessionManager: manager,
+			config: { evalToolSession: tools },
+			mock: { handler: { content: ["ok"] } },
+			agent: { convertToLlm },
+		});
+		const url = "history://current/archive";
+		const read = new ReadTool(tools);
+		await session.prompt("What ran?");
+		expect(JSON.stringify(mock.calls.at(-1)?.context.messages)).not.toContain(url);
+		await expect(read.execute("missing", { path: "lost.txt" })).rejects.not.toThrow(url);
+		grepEnabled = true;
+		await session.prompt("Recover the command.");
+		const sent = mock.calls.at(-1)!.context.messages;
+		expect(JSON.stringify(sent.at(-2))).toContain(url);
+		await expect(read.execute("again", { path: "lost.txt" })).rejects.toThrow(url);
+		await expect(new GrepTool(tools).execute("missing", { path: "lost.txt", pattern: "run" })).rejects.toThrow(url);
+		await session.prompt("Continue.");
+		expect(mock.calls.at(-1)!.context.messages.filter(m => JSON.stringify(m).includes(url))).toHaveLength(1);
+		expect(JSON.stringify(manager.getBranch())).not.toContain(url);
 	});
 
 	it.each([
