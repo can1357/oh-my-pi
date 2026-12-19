@@ -399,22 +399,26 @@ fn is_go_noise(line: &str) -> bool {
 }
 
 fn is_golangci_noise(line: &str) -> bool {
-	let lower = line.to_ascii_lowercase();
+	use primitives::starts_with_ignore_ascii_case as starts_with;
 	// Strip runner-log info/warn chatter (snip strips `^level=` wholesale), but
 	// DELIBERATELY KEEP `level=error` — those lines carry config/typecheck
 	// failures that would otherwise vanish silently.
 	// `level=error` carries config/typecheck failures (incl. the canonical
 	// `level=error msg="[linters_context]…"` typecheck headline) — never strip
 	// it, even when it routes through the linters_context component.
-	if lower.starts_with("level=error") {
+	if starts_with(line, "level=error") {
 		return false;
 	}
-	lower.starts_with("level=info")
-		|| lower.starts_with("level=warning")
-		|| lower.starts_with("level=warn")
-		|| lower.starts_with("level=") && lower.contains("msg=\"[linters_context]")
-		|| lower.starts_with("golangci-lint has version")
-		|| lower.starts_with("running ") && lower.contains("linters")
+	starts_with(line, "level=info")
+		|| starts_with(line, "level=warning")
+		|| starts_with(line, "level=warn")
+		|| starts_with(line, "level=")
+			&& primitives::with_ascii_lowercase(line, |lower| {
+				lower.contains("msg=\"[linters_context]")
+			})
+		|| starts_with(line, "golangci-lint has version")
+		|| starts_with(line, "running ")
+			&& primitives::with_ascii_lowercase(line, |lower| lower.contains("linters"))
 }
 
 #[cfg(test)]
