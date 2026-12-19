@@ -316,6 +316,12 @@ export interface RecoveryCompactionResult {
 
 type RequestBodyReadTimeoutRecovery = "not-applicable" | "handled-retry" | "handled-terminal";
 
+/**
+ * Where streamed text goes: `buffered` until the run settles, `committed` as it streams, or `discardable`: streamed
+ * to a consumer that drops a failed attempt (`--mode json`), so it does not block a replay.
+ */
+export type TextOutputSink = "buffered" | "committed" | "discardable";
+
 /** Capabilities borrowed from the owning AgentSession. */
 export interface TurnRecoveryHost {
 	agent: Agent;
@@ -331,8 +337,7 @@ export interface TurnRecoveryHost {
 	 * `SessionMaintenance.contextFitsModel`.
 	 */
 	contextFitsModel(model: Model, excludedMessage?: AssistantMessage): boolean;
-	/** Whether streamed text has already been committed to the active output sink. */
-	textOutputCommitted(): boolean;
+	textOutput(): TextOutputSink;
 	thinkingLevel(): ThinkingLevel | undefined;
 	configuredThinkingLevel(): ConfiguredThinkingLevel | undefined;
 	setThinkingLevel(level: ConfiguredThinkingLevel | undefined): void;
@@ -966,7 +971,7 @@ export class TurnRecovery {
 			return false;
 		}
 		if (!this.autoRetryEnabled || this.#host.abortInProgress() || this.#host.isDisposed()) return false;
-		if (!this.#host.textOutputCommitted()) return false;
+		if (this.#host.textOutput() === "buffered") return false;
 		let hasText = false;
 		for (const block of message.content) {
 			if (block.type === "toolCall" || block.type === "image" || block.type === "anthropicServerTool") return false;
@@ -2134,7 +2139,7 @@ export class TurnRecovery {
 				continue;
 			}
 			if (block.type === "image" || block.type === "anthropicServerTool") return false;
-			if (block.type === "text" && this.#host.textOutputCommitted() && hasNonWhitespace(block.text)) return false;
+			if (block.type === "text" && this.#textReplayUnsafe(block.text)) return false;
 		}
 		if (emittedToolCallIds.size === 0) return false;
 
@@ -2233,10 +2238,11 @@ export class TurnRecovery {
 	 * Thinking-only partials are safe to discard and replay: reasoning models
 	 * routinely stall after long thinking with no visible output, and duplicated
 	 * thinking display is materially lower harm than duplicated final text.
-	 * Whitespace-only and buffered text are likewise safe since nothing meaningful
-	 * reached the user. Committed text, generated images, server tools, and retained
-	 * tool calls are NOT safe: each has already rendered or may have side effects,
-	 * so replaying the turn can duplicate user-visible output or work.
+	 * Whitespace-only, buffered and discardable text are likewise safe since
+	 * nothing meaningful stays with the user. Committed text, generated images,
+	 * server tools, and retained tool calls are NOT safe: each has already
+	 * rendered or may have side effects, so replaying the turn can duplicate
+	 * user-visible output or work.
 	 */
 	#hasReplayUnsafeOutput(message: AssistantMessage): boolean {
 		return message.content.some(
@@ -2244,8 +2250,13 @@ export class TurnRecovery {
 				block.type === "toolCall" ||
 				block.type === "image" ||
 				block.type === "anthropicServerTool" ||
-				(block.type === "text" && this.#host.textOutputCommitted() && block.text.trim().length > 0),
+				(block.type === "text" && this.#textReplayUnsafe(block.text)),
 		);
+	}
+
+	/** Text the user has already seen and keeps: replaying the turn would duplicate it. */
+	#textReplayUnsafe(text: string): boolean {
+		return this.#host.textOutput() === "committed" && hasNonWhitespace(text);
 	}
 
 	/**

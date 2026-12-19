@@ -21,7 +21,7 @@
  *   switch, `replaceMessages`);
  * - every run-state transition, unconditionally (registry status sync);
  * - every provider request's facts, unconditionally: its begin and milestones
- *   at once, its counters once a second while live, so main's debug tools
+ *   at once, changed counters once a second while live, so main's debug tools
  *   (`/debug request`, report bundles, `omp debug`) see every agent's request
  *   without focusing it;
  * - while main watches it (`watch(true)`): the full event stream, plus the
@@ -60,7 +60,7 @@ import type { OverlayLayers, Settings } from "../config/settings";
 import type { Skill } from "../extensibility/skills";
 import type { AgentSession } from "../session/agent-session";
 import type { AgentSessionEvent } from "../session/agent-session-events";
-import type { AgentViewToolSchema } from "../session/agent-session-handle";
+import type { AgentViewToolSchema, ToolExecutionUpdateEvent } from "../session/agent-session-handle";
 import {
 	isHiddenUserCompanion,
 	isUserAuthoredQueuedMessage,
@@ -70,7 +70,7 @@ import type { RawSseDebugDelta } from "../debug/raw-sse-buffer";
 import type { RequestTrace, RequestTraceState } from "../session/request-trace";
 import type { SessionEntry } from "../session/session-entries";
 import type { TokenRateSnapshot } from "../utils/token-rate";
-import { isRpcProxy, type RpcServe } from "./rpc";
+import { isRpcProxy, notifyWire, type RpcServe } from "./rpc";
 import {
 	type PublishedSessionState,
 	SESSION_STATE_READERS as read,
@@ -83,10 +83,11 @@ import {
 	type SessionSettingsSource,
 	type SessionViewState,
 	diffWireValue,
+	encodeToolUpdate,
 	meteredDelta,
 	type TokenRateUpdate,
 	toWireData,
-	type WireStreamUpdate,
+	type WireSessionEvent,
 } from "./session-mirror";
 
 /** Cadence of the mirrored request's counters; milestones push immediately. */
@@ -157,7 +158,6 @@ function findQueuedMessage(messages: Iterable<AgentMessage>, id: string): AgentM
 }
 
 /** View state without the event-maintained running tool updates, as diffed between flushes. */
-/** View state without the event-maintained running tool updates, as diffed between flushes. */
 type DiffedViewState = Omit<SessionViewState, "activeToolExecutionUpdates">;
 
 /** Live objects behind the wire copies of the heavy view fields; an unchanged source reuses its copy. */
@@ -217,6 +217,7 @@ export class SessionPublisher {
 	#ratePending = 0;
 	/** Streaming assistant message main last received in an event (this watch); updates patch it. */
 	#streamBase: AgentMessage | undefined;
+	readonly #toolBases = new Map<string, ToolExecutionUpdateEvent>();
 	#streamEvents: SessionEventFrame[] | undefined;
 	#streamImmediate: NodeJS.Immediate | undefined;
 	readonly #gate: QueuedMessageGate;
@@ -229,6 +230,8 @@ export class SessionPublisher {
 	#requestTrace: RequestTrace | undefined;
 	#requestUnsubscribe: (() => void) | undefined;
 	#requestTimer: Timer | undefined;
+	#requestFrames = -1;
+	#requestPings = -1;
 
 	constructor(session: AgentSession, bridge: SessionBridgeClient) {
 		this.session = session;
@@ -304,6 +307,7 @@ export class SessionPublisher {
 		this.#view = undefined;
 		this.#viewSources = undefined;
 		this.#streamBase = undefined;
+		this.#toolBases.clear();
 	}
 
 	/**
@@ -342,7 +346,11 @@ export class SessionPublisher {
 		this.#requestTrace = trace;
 		if (trace.endedAt === undefined) {
 			this.#requestUnsubscribe = trace.subscribe(() => this.#publishRequest(trace));
-			this.#requestTimer = setInterval(() => this.#publishRequest(trace), REQUEST_TICK_MS);
+			// Milestones notify directly. Between them only frames and pings
+			// change the trace; the mirror ages silence and rate buckets locally.
+			this.#requestTimer = setInterval(() => {
+				if (trace.frames !== this.#requestFrames || trace.pings !== this.#requestPings) this.#publishRequest(trace);
+			}, REQUEST_TICK_MS);
 			this.#requestTimer.unref?.();
 		}
 		this.#publishRequest(trace);
@@ -353,8 +361,12 @@ export class SessionPublisher {
 		this.#flushStreamEvents();
 		const state: RequestTraceState = trace.capture();
 		try {
-			this.#bridge.remote.notify("request", this.#key, state);
+			notifyWire(this.#bridge.remote, "request", this.#key, state);
+			this.#requestFrames = state.frames;
+			this.#requestPings = state.pings;
 		} catch (error) {
+			this.#requestFrames = -1;
+			this.#requestPings = -1;
 			logger.warn("SessionPublisher failed to forward a request trace", {
 				key: this.#key,
 				error: String(error),
@@ -371,6 +383,8 @@ export class SessionPublisher {
 			this.#requestTimer = undefined;
 		}
 		this.#requestTrace = undefined;
+		this.#requestFrames = -1;
+		this.#requestPings = -1;
 	}
 
 	/** Post `closed` and stop observing the session. Idempotent. */
@@ -385,6 +399,7 @@ export class SessionPublisher {
 		this.#unsubscribeSpeculationState();
 		this.#stopFollowingRequest();
 		this.#unsubscribeRequests();
+		this.#toolBases.clear();
 		this.#bridge.remote.notify("closed", this.#key);
 	}
 
@@ -406,7 +421,7 @@ export class SessionPublisher {
 			return;
 		}
 		if (!tick || this.#scheduled) this.flush();
-		if (event.type === "message_update") {
+		if (tick) {
 			try {
 				const frame: SessionEventFrame = [this.#wireEvent(event), this.#tokenRateUpdate(event)];
 				if (this.#streamEvents) {
@@ -425,7 +440,7 @@ export class SessionPublisher {
 		}
 		this.#flushStreamEvents();
 		try {
-			this.#bridge.remote.notify("event", this.#key, this.#wireEvent(event), this.#tokenRateUpdate(event));
+			notifyWire(this.#bridge.remote, "event", this.#key, this.#wireEvent(event), this.#tokenRateUpdate(event));
 		} catch (error) {
 			this.#eventFailed(event.type, error);
 		}
@@ -438,10 +453,15 @@ export class SessionPublisher {
 		clearImmediate(this.#streamImmediate);
 		this.#streamImmediate = undefined;
 		try {
-			if (events.length === 1) this.#bridge.remote.notify("event", this.#key, ...events[0]!);
-			else this.#bridge.remote.notify("streamEvents", this.#key, events);
+			if (events.length === 1) notifyWire(this.#bridge.remote, "event", this.#key, ...events[0]!);
+			else notifyWire(this.#bridge.remote, "streamEvents", this.#key, events);
+			// Main tracks the assistant cursor as it applies these events. A
+			// later state flush shouldn't send that growing message again.
+			if (this.#streamBase?.role === "assistant" && events.some(([event]) => event.type === "message_update")) {
+				this.#state.streamMessage = this.#streamBase;
+			}
 		} catch (error) {
-			this.#eventFailed("message_update", error);
+			this.#eventFailed(events[0]![0].type, error);
 		}
 	}
 
@@ -449,12 +469,19 @@ export class SessionPublisher {
 		// Main may have missed a tok/s update or a stream patch: send both in full with the next event.
 		this.#rateRevision = -1;
 		this.#streamBase = undefined;
+		this.#toolBases.clear();
 		logger.warn("SessionPublisher failed to forward an event", { key: this.#key, type, error: String(error) });
 	}
 
 	/** `event` as forwarded: a streamed update patches the message main received last. */
-	#wireEvent(event: AgentSessionEvent): AgentSessionEvent | WireStreamUpdate {
+	#wireEvent(event: AgentSessionEvent): WireSessionEvent {
 		switch (event.type) {
+			case "tool_execution_update":
+				return encodeToolUpdate(this.#toolBases, event);
+			case "tool_execution_start":
+			case "tool_execution_end":
+				this.#toolBases.delete(event.toolCallId);
+				break;
 			case "message_start":
 				this.#streamBase = event.message.role === "assistant" ? event.message : undefined;
 				break;
@@ -544,16 +571,19 @@ export class SessionPublisher {
 		if (extends_) {
 			const added = current.slice(published.length);
 			for (const message of added) published.push(message);
-			this.#bridge.remote.notify("messages", this.#key, { kind: "append", messages: toWireData(added) });
+			notifyWire(this.#bridge.remote, "messages", this.#key, { kind: "append", messages: toWireData(added) });
 			return;
 		}
 		this.#published = [...current];
-		this.#bridge.remote.notify("messages", this.#key, { kind: "replace", messages: toWireData(this.#published) });
+		notifyWire(this.#bridge.remote, "messages", this.#key, {
+			kind: "replace",
+			messages: toWireData(this.#published),
+		});
 	}
 
 	#publishEntries(): void {
 		const delta = this.#entriesDelta();
-		if (delta) this.#bridge.remote.notify("entries", this.#key, delta);
+		if (delta) notifyWire(this.#bridge.remote, "entries", this.#key, delta);
 	}
 
 	/**

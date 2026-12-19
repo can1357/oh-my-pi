@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [19.8.0] - 2026-12-17
+
+### Changed
+
+- Browser tabs that omp is working in now keep their original site icons instead of switching to the omp logo.
+
 ## [19.7.1] - 2026-12-17
 
 ### Fixed

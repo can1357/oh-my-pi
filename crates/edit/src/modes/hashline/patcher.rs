@@ -791,6 +791,12 @@ pub(crate) fn apply_with_recovery(
 		return Err(mismatch(section, canonical, normalized, expected, store));
 	}
 	if !has_anchor_scoped_edit(&resolved) {
+		// A head/tail edit applies past drift, but only under a tag this session
+		// issued for this file: one it never issued (made up, or copied from
+		// text the model read) is no evidence the caller ever saw the file.
+		if stored.is_none() {
+			return Err(mismatch(section, canonical, normalized, expected, store));
+		}
 		let mut result = apply_edits(normalized, &resolved, ApplyOptions {
 			clipboard:      Some(clipboard),
 			path:           Some(canonical.display().as_ref()),

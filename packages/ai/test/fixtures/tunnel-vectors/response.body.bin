@@ -1,0 +1,132 @@
+event: message_start
+data: {"type":"message_start","message":{"id":"msg_bDc0uZsFMOGUK9tTorST","role":"assistant","content":[]}}
+
+event: content_block_start
+data: {"type":"content_block_start","index":0,"content_block":{"type":"thinking"}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"text":"anchor kernel offse"}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"text":"t as of by payload with o"}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"text":"r.\nthat an to queue vector"}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"text":" kernel kernel.\nand "}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"text":"delta queue as vecto"}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"text":"r.\nwith on o"}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"text":"ffset of or to or are be v"}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"text":"ector and with mark"}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"text":"er journal in as"}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"text":" that for th"}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"text":"is are journal are are cache"}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"text":" marker "}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"text":"at cache.\nnot for toke"}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"text":"n node for"}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"text":" delta by fr"}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"text":"om.\nf"}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"QzpK12exxthdUeeX3cvSw6S7IHOAK+Qw7UDyrl3GG8+GfpNSSoyy1GezfNdgEA+rrYVpREtIG1GGe/EsdXRbdYjlBqL0HQtvACFrNKtTqHdLnoEkMkfjbtpo6RtoyT/RM+47FRFBjPuAD+JlZe93/r4Jr1aFffk0foMmtETB70MxTwqSqJa0BafsalQ2aOadgXsG/JaMsKXj7r9xDwKBaols8NnE6WMcAnONh36kfnlc5frR5eKfodLExKYGBWgsV2skIAzItusCiveXeRYtEOiNC8c9InIcCQf+BsQuWUkILmItYxYqd9nPKiywNcZGmT4nuf9S7aZvx+QypLW3s2Byb8JTvam+aheFu7COgpWGRVNU1KnplKpNqS4SUjV49skp2Ww3BYRaHZM17VQ1Ug1Y62suUr0O1egq1syP448twLeA99YJP9MjMYOmrgOU4sGS/KznopdZhWuOBQX6xnQ/RnEIhN4KRPRBSERKgqF96icZFc9eQbvOu1wwNf5ycxIBcpiTMg4flIU4k42zlAtb5NzMtS8DXLww9eVNimToaP/D0fRq0gpcAY0k/wzXB5eThZc3g8YNpMAW1pUDeCReiFfiS4A35UUE9cKwwzxzO7vaQYTiLyHGaxXjebHNgWQCeZmnDejymblFY+VkVgp7yLAB942J8g0JdhygGRHSaoYws"}}
+
+event: content_block_stop
+data: {"type":"content_block_stop","index":0}
+
+event: content_block_start
+data: {"type":"content_block_start","index":1,"content_block":{"type":"text"}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":1,"delta":{"text":"on header lane journal offs"}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":1,"delta":{"text":"et index a"}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":1,"delta":{"text":"nd vector are "}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":1,"delta":{"text":"this to "}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":1,"delta":{"text":"for delta on a"}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":1,"delta":{"text":"n or offset ups"}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":1,"delta":{"text":"tream upstre"}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":1,"delta":{"text":"am or offset as upstream fo"}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":1,"delta":{"text":"r or not in for as window ind"}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":1,"delta":{"text":"ex is to"}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":1,"delta":{"text":" request zst"}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":1,"delta":{"text":"d.\nkernel from in "}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":1,"delta":{"text":"lane ar"}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":1,"delta":{"text":"e delta."}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":1,"delta":{"text":"\nrequest of"}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":1,"delta":{"text":"fset of "}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":1,"delta":{"text":"kernel be for.\nwit"}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":1,"delta":{"text":"h t"}}
+
+event: content_block_stop
+data: {"type":"content_block_stop","index":1}
+
+event: content_block_start
+data: {"type":"content_block_start","index":2,"content_block":{"type":"tool_use"}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":2,"delta":{"type":"input_json_delta","partial_json":"{\"path\":\"src/header vecto.ts\"}"}}
+
+event: content_block_stop
+data: {"type":"content_block_stop","index":2}
+
+event: message_stop
+data: {"type":"message_stop"}
+

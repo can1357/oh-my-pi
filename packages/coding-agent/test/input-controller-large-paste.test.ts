@@ -1,8 +1,9 @@
 /**
  * Large-paste menu: once a paste big enough to collapse reaches the configured
  * `paste.largeMenuThreshold` line count, the menu offers to attach the text as an `<attachment>`
- * block, save it to a `local://` file, or paste it inline. Below the threshold (or when disabled)
- * the paste is staged as a text-attachment chip.
+ * block, save it to a `local://` file, or paste it inline. Pastes over 2000 lines skip the menu
+ * and save straight to a `local://` file. Below the threshold (or when disabled) the paste is
+ * staged as a text-attachment chip.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
@@ -19,10 +20,24 @@ import type { InputHarness } from "./helpers/input-harness";
 import { beginSettingsTest, restoreSettingsTestState, type SettingsTestState } from "./helpers/settings-test-state";
 import { createInputContext, fakeNode, nextCall } from "./helpers/tcodingagen16";
 
-function createContext(options: { threshold?: number; choice?: string; artifactsDir?: string; wired?: boolean } = {}) {
+function createContext(
+	options: {
+		threshold?: number;
+		autoFileThreshold?: number;
+		choice?: string;
+		artifactsDir?: string;
+		wired?: boolean;
+	} = {},
+) {
 	const showHookSelector = vi.fn(async (_title: string, _options: unknown, _dialog?: unknown) => options.choice);
 	const t = createInputContext({
-		ctx: { settings: Settings.isolated({ "paste.largeMenuThreshold": options.threshold ?? 100 }), showHookSelector },
+		ctx: {
+			settings: Settings.isolated({
+				"paste.largeMenuThreshold": options.threshold ?? 100,
+				"paste.autoFileThreshold": options.autoFileThreshold ?? 2000,
+			}),
+			showHookSelector,
+		},
 	});
 	Object.assign(t.fn.sessionManager, { getArtifactsDir: () => options.artifactsDir ?? null });
 	const controller = new InputController(t.ctx);
@@ -42,8 +57,9 @@ afterEach(() => {
 describe("InputController.handleLargePaste gate", () => {
 	it.each([
 		[100, 50, false],
-		[0, 5000, false], // disabled, even for a huge paste
+		[0, 1500, false], // menu disabled, under the default auto-file threshold
 		[100, 100, true],
+		[100, 2000, true], // the default auto-file threshold is strictly over 2000
 	])("threshold %p, %p lines: menu=%p, else stages a chip", (threshold, count, menu) => {
 		const t = createContext({ threshold });
 		t.menu.mockResolvedValue();
@@ -51,6 +67,70 @@ describe("InputController.handleLargePaste gate", () => {
 		if (menu) expect(t.menu).toHaveBeenCalledWith("payload", count);
 		else expect(t.menu).not.toHaveBeenCalled();
 		expect(t.insertTextAttachment.mock.calls).toEqual(menu ? [] : [["payload"]]);
+	});
+
+	it.each([0, 100])(
+		"saves a paste over 2000 lines straight to local:// without a menu (threshold %p)",
+		async threshold => {
+			const dir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-paste-test-"));
+			try {
+				const payload = lines(2001);
+				const t = createContext({ threshold, artifactsDir: dir });
+				t.menu.mockResolvedValue();
+				const inserted = nextCall(t.insertText);
+				t.controller.handleLargePaste(payload, 2001);
+				await inserted;
+				expect(t.menu).not.toHaveBeenCalled();
+				expect(t.showHookSelector).not.toHaveBeenCalled();
+				expect(t.insertTextAttachment).not.toHaveBeenCalled();
+				expect(t.insertText).toHaveBeenCalledWith("local://paste-1.md ");
+				expect(await Bun.file(path.join(dir, "local", "paste-1.md")).text()).toBe(payload);
+			} finally {
+				await removeWithRetries(dir);
+			}
+		},
+	);
+
+	it("uses paste.autoFileThreshold for the direct local:// cutoff", async () => {
+		const dir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-paste-test-"));
+		try {
+			const payload = lines(101);
+			const t = createContext({ threshold: 100, autoFileThreshold: 100, artifactsDir: dir });
+			t.menu.mockResolvedValue();
+			const inserted = nextCall(t.insertText);
+			t.controller.handleLargePaste(payload, 101);
+			await inserted;
+			expect(t.menu).not.toHaveBeenCalled();
+			expect(await Bun.file(path.join(dir, "local", "paste-1.md")).text()).toBe(payload);
+		} finally {
+			await removeWithRetries(dir);
+		}
+	});
+
+	it("does not auto-file pastes when paste.autoFileThreshold is 0", () => {
+		const t = createContext({ threshold: 100, autoFileThreshold: 0 });
+		t.menu.mockResolvedValue();
+		t.controller.handleLargePaste("payload", 5000);
+		expect(t.menu).toHaveBeenCalledWith("payload", 5000);
+		expect(t.insertText).not.toHaveBeenCalled();
+	});
+
+	it("saves an in-band paste over 2000 lines to local:// instead of opening its menu", async () => {
+		const dir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-paste-test-"));
+		try {
+			const payload = lines(2001);
+			const t = createContext({ threshold: 100, artifactsDir: dir, wired: true });
+			t.menu.mockResolvedValue();
+			const inserted = nextCall(t.insertText);
+			t.paste(payload);
+			await inserted;
+			expect(t.menu).not.toHaveBeenCalled();
+			expect(t.showHookSelector).not.toHaveBeenCalled();
+			expect(await Bun.file(path.join(dir, "local", "paste-1.md")).text()).toBe(payload);
+			expect(t.editor.text()).toBe("local://paste-1.md ");
+		} finally {
+			await removeWithRetries(dir);
+		}
 	});
 
 	it("routes a threshold-sized paste through the menu once its read is in, leaving a short one to the composer", async () => {
@@ -159,10 +239,15 @@ describe("InputController rich paste over the large-paste threshold", () => {
 	const head = lines(30);
 	const tail = lines(25);
 
-	/** An enhanced (OSC 5522) paste offering HTML next to plain text, then the read of `head`, the picture and `tail`. */
-	function pasteHtml(t: { ctx: InteractiveModeContext; input: InputHarness }): void {
+	/** An enhanced (OSC 5522) paste offering HTML next to plain text, then the read of the text, the picture and the tail. */
+	function pasteHtml(
+		t: { ctx: InteractiveModeContext; input: InputHarness },
+		options: { head?: string; tail?: string } = {},
+	): void {
+		const textHead = options.head ?? head;
+		const textTail = options.tail ?? tail;
 		const html =
-			`<div style="white-space: pre-wrap">${head}\n<img src="data:image/png;base64,${picture}">\n${tail}</div>`.replaceAll(
+			`<div style="white-space: pre-wrap">${textHead}\n<img src="data:image/png;base64,${picture}">\n${textTail}</div>`.replaceAll(
 				"\n",
 				"<br>",
 			);
@@ -204,6 +289,22 @@ describe("InputController rich paste over the large-paste threshold", () => {
 		const [input] = onInputCallback.mock.calls[0]!;
 		expect(input.text).toStartWith("local://paste-1.md ");
 		expect(input.images).toEqual([expect.objectContaining({ data: picture, mimeType: "image/png" })]);
+	});
+
+	it("saves a rich paste over 2000 lines to local:// without a menu, keeping its images", async () => {
+		dir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-rich-paste-test-"));
+		const bigHead = lines(1001);
+		const bigTail = lines(1001);
+		const t = createContext({ threshold: 50, artifactsDir: dir, wired: true });
+		const attached = nextCall(vi.spyOn(t.editor, "attachImage"));
+		pasteHtml(t, { head: bigHead, tail: bigTail });
+		await attached;
+
+		expect(t.showHookSelector).not.toHaveBeenCalled();
+		expect(t.menu).not.toHaveBeenCalled();
+		expect(await Bun.file(path.join(dir, "local", "paste-1.md")).text()).toBe(`${bigHead}\n[image 1]\n${bigTail}`);
+		expect(t.editor.text()).toContain("local://paste-1.md ");
+		expect(t.editor.richText()).toEqual(expect.arrayContaining([expect.objectContaining({ type: "image", n: 1 })]));
 	});
 
 	it("keeps its images with its text in the composer when another dialog takes focus as the menu closes", async () => {
@@ -407,5 +508,131 @@ describe("InputController rich paste over the large-paste threshold", () => {
 		await both.promise;
 		expect(readImage).toHaveBeenCalledTimes(1);
 		expect(draftAtAttach[0]).toBe("first");
+	});
+	it("replays a key held before a queued enhanced paste so a Send click waiting on that paste goes out", async () => {
+		const t = createContext({ wired: true });
+		const onInputCallback = vi.fn((_input: SubmittedUserInput) => {});
+		Object.assign(t.ctx, { onInputCallback });
+		t.controller.setupEditorSubmitHandler();
+		t.fn.shell.paste.mockImplementation(text => t.editor.field.handlers.onPaste?.({ text }) ?? false);
+		const typed: string[] = [];
+		const typedAfterSend = Promise.withResolvers<void>();
+		Object.assign(t.fn.shell, {
+			input: (event: InputEvent) => {
+				if (event.type === "key") {
+					typed.push(event.key.id);
+					t.editor.insertText(event.key.id);
+					if (event.key.id === "y") typedAfterSend.resolve();
+				}
+			},
+		});
+		t.editor.setText("draft ");
+		const submitted = nextCall(onInputCallback);
+		enhancedPaste(t, "text/html", `<p>first</p><img src="data:image/png;base64,${picture}">`);
+		// A key held during the image check, then another paste completing behind it, then Send.
+		t.press("x");
+		enhancedPaste(t, "text/plain", " second");
+		t.editor.submit();
+		// A key typed after Send waits for the submission and starts the next draft.
+		t.press("y");
+		await submitted;
+		await typedAfterSend.promise;
+		const [input] = onInputCallback.mock.calls[0]!;
+		expect(input.text).toMatch(/first[^]*x[^]*second/);
+		expect(input.text).not.toContain("y");
+		expect(typed).toEqual(["x", "y"]);
+		expect(t.editor.text()).toBe("y");
+	});
+
+	it("reads the native clipboard at the paste event, not when its queued placement runs", async () => {
+		const t = createInputContext({ ctx: { settings: Settings.isolated({ "paste.largeMenuThreshold": 100 }) } });
+		let clipboard: { image: string | null; text: string } = { image: picture, text: "" };
+		const readImage = vi.fn(async () =>
+			clipboard.image ? { data: Buffer.from(clipboard.image, "base64"), mimeType: "image/png" } : null,
+		);
+		const readText = vi.fn(async () => clipboard.text);
+		new InputController(t.ctx, { readImage, readText }).setupKeyHandlers();
+		const both = Promise.withResolvers<void>();
+		let attached = 0;
+		const attach = t.editor.attachImage.bind(t.editor);
+		vi.spyOn(t.editor, "attachImage").mockImplementation((...args) => {
+			if (++attached === 2) both.resolve();
+			return attach(...args);
+		});
+		enhancedPaste(t, "text/html", `<p>first</p><img src="data:image/png;base64,${picture}">`);
+		const b64 = (value: string) => Buffer.from(value).toString("base64");
+		for (const packet of [
+			"type=read:status=OK:pw=secret",
+			`type=read:status=DATA:mime=${b64("image/tiff")}`,
+			"type=read:status=DONE",
+		])
+			t.input.dispatch(t.ctx, { type: "osc", raw: `\x1b]5522;${packet}\x1b\\` });
+		// The user copies something else while the HTML paste still checks its images.
+		clipboard = { image: null, text: "copied later" };
+		await both.promise;
+		expect(t.editor.text()).not.toContain("copied later");
+	});
+
+	it("holds a Send click until a queued native paste's image is in the draft", async () => {
+		const t = createInputContext({ ctx: { settings: Settings.isolated({ "paste.largeMenuThreshold": 100 }) } });
+		const native = Promise.withResolvers<{ data: Buffer; mimeType: string } | null>();
+		const controller = new InputController(t.ctx, { readImage: () => native.promise, readText: async () => "" });
+		controller.setupKeyHandlers();
+		const onInputCallback = vi.fn((_input: SubmittedUserInput) => {});
+		Object.assign(t.ctx, { onInputCallback });
+		controller.setupEditorSubmitHandler();
+		const htmlImage = nextCall(vi.spyOn(t.editor, "attachImage"));
+		const submitted = nextCall(onInputCallback);
+		enhancedPaste(t, "text/html", `<p>first</p><img src="data:image/png;base64,${picture}">`);
+		const b64 = (value: string) => Buffer.from(value).toString("base64");
+		for (const packet of [
+			"type=read:status=OK:pw=secret",
+			`type=read:status=DATA:mime=${b64("image/tiff")}`,
+			"type=read:status=DONE",
+		])
+			t.input.dispatch(t.ctx, { type: "osc", raw: `\x1b]5522;${packet}\x1b\\` });
+		t.editor.submit();
+		// The native read is still pending after the HTML paste is in the draft and its work has drained.
+		const htmlSettled = (async () => {
+			await htmlImage;
+			for (let turn = 0; turn < 20; turn++) {
+				const tick = Promise.withResolvers<void>();
+				setImmediate(tick.resolve);
+				await tick.promise;
+			}
+		})();
+		await Promise.race([submitted, htmlSettled]);
+		native.resolve({ data: Buffer.from(picture, "base64"), mimeType: "image/png" });
+		await submitted;
+		const [input] = onInputCallback.mock.calls[0]!;
+		expect(input.images).toHaveLength(2);
+	});
+
+	it("falls back to the image copied with an unreadable file URL, not one copied later", async () => {
+		const t = createInputContext({ ctx: { settings: Settings.isolated({ "paste.largeMenuThreshold": 100 }) } });
+		let copied = picture;
+		const readImage = vi.fn(async () => ({ data: Buffer.from(copied, "base64"), mimeType: "image/png" }));
+		const readMacFileUrls = async () => [`file://${path.join(os.tmpdir(), "omp-missing-screenshot.png")}`];
+		new InputController(t.ctx, { readImage, readText: async () => "", readMacFileUrls }).setupKeyHandlers();
+		const both = Promise.withResolvers<void>();
+		let attached = 0;
+		const attach = t.editor.attachImage.bind(t.editor);
+		vi.spyOn(t.editor, "attachImage").mockImplementation((...args) => {
+			if (++attached === 2) both.resolve();
+			return attach(...args);
+		});
+		enhancedPaste(t, "text/html", `<p>first</p><img src="data:image/png;base64,${picture}">`);
+		const b64 = (value: string) => Buffer.from(value).toString("base64");
+		for (const packet of [
+			"type=read:status=OK:pw=secret",
+			`type=read:status=DATA:mime=${b64("image/tiff")}`,
+			"type=read:status=DONE",
+		])
+			t.input.dispatch(t.ctx, { type: "osc", raw: `\x1b]5522;${packet}\x1b\\` });
+		// The user copies another screenshot while the HTML paste still checks its images.
+		copied = encodeRawPng(new Uint8Array([255, 0, 0, 0, 0, 255]), 2, 1, 3).toString("base64");
+		await both.promise;
+		// Only the read at the paste event: the missing file falls back to its result.
+		expect(readImage).toHaveBeenCalledTimes(1);
 	});
 });

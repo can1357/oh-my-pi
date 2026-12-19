@@ -16,9 +16,6 @@ import type { SpotlightClient } from "./client";
  * against it.
  */
 
-/** The Spotlight model id requested by default. */
-export const DEFAULT_SPOTLIGHT_MODEL = "whiskers-latest";
-
 /**
  * The name of the tool whose result is shaped, as the agent called it. `read`, `bash` and `eval` shape their own
  * results ({@link SELF_SHAPED_TOOLS}); every other tool's result is shaped as command output when its call returns.

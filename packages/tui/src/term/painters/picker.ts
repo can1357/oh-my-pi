@@ -26,7 +26,7 @@ import type {
 	TspSpan,
 	TspText,
 } from "@oh-my-pi/pi-wire";
-import { flattenLine } from "../../text/sanitize";
+import { flattenLine } from "@oh-my-pi/pi-utils";
 import type { UiNode } from "../../node";
 import type { Theme } from "../../theme/contract";
 import { formatKeyCaps, keyHintPlatform, keyStyleOf } from "../../theme/keys";

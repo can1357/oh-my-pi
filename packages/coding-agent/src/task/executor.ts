@@ -14,9 +14,9 @@ import { AgentBusyError, extractIntent, recordHandoff, resolveTelemetry } from "
 import type { Api, AssistantMessageEvent, Model, ServiceTierByFamily, ToolCall, Usage } from "@oh-my-pi/pi-ai";
 import { SERVICE_TIER_FAMILIES } from "@oh-my-pi/pi-ai/types";
 import { isCursorExecResolved } from "@oh-my-pi/pi-ai/utils/block-symbols";
-import { flattenLine } from "@oh-my-pi/pi-tui/text/sanitize";
 import { isShellTrace, type ShellTrace, type TspTapeCommand } from "@oh-my-pi/pi-wire";
 import {
+	flattenLine,
 	isRecord,
 	logger,
 	popLoopPhase,

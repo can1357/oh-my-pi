@@ -1,5 +1,4 @@
 import { describe, expect, it } from "bun:test";
-import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type { ImageContent, UserMessage } from "@oh-my-pi/pi-ai";
@@ -218,9 +217,6 @@ describe("AgentSession branching", () => {
 		expect(sessionManager.getSessionId()).not.toBe(sourceId);
 		expect(session.agent.sessionId).toBe(sessionManager.getSessionId());
 		expect(session.agent.promptCacheKey).toBe(sourceId);
-		// Changing the request shape makes the inherited affinity useless; it falls back to the session id.
-		session.setThinkingLevel(ThinkingLevel.High);
-		expect(session.agent.promptCacheKey).toBeUndefined();
 	});
 
 	it("preserves an explicit title when branching before the first prompt", async () => {

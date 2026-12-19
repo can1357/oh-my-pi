@@ -3,7 +3,6 @@ import { generateImage } from "@oh-my-pi/pi-ai/images";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import type { Api, FetchImpl, Model } from "@oh-my-pi/pi-catalog/types";
 import { toDataUrl } from "../src/images/shared";
-import { factoryModel } from "./helpers/factory-droid";
 import { GW_TOKEN, type GatewayOptions, startGateway } from "./helpers/tai7";
 
 const IMAGE_DATA = Buffer.from("gateway-image").toString("base64");
@@ -37,18 +36,6 @@ function formOf(init: RequestInit | undefined): FormData {
 }
 
 describe("auth gateway images", () => {
-	it("serves Factory Droid image models through the Factory Images route", async () => {
-		await using gw = await imageGateway(factoryModel("gpt-image-2.5-flare"), () =>
-			imageAnswer({ usage: { input_tokens: 3, output_tokens: 4 } }),
-		);
-		const response = await gw.post("/v1/images/generations", {
-			model: "factory-droid/gpt-image-2.5-flare",
-			prompt: "paint a lighthouse",
-		});
-		expect(response.status).toBe(200);
-		expect(gw.calls.map(call => call.url)).toEqual(["https://api.factory.ai/api/llm/o/v1/images/generations"]);
-	});
-
 	it("translates OpenAI generations and returns the OpenAI image wire response", async () => {
 		await using gw = await imageGateway(imageModel("openai", "gpt-image-test"), () =>
 			imageAnswer({ created: 1, usage: { input_tokens: 11, output_tokens: 7, total_tokens: 18 } }),

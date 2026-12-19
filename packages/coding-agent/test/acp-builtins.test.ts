@@ -8,10 +8,12 @@ import { PluginManager } from "@oh-my-pi/pi-coding-agent/extensibility/plugins";
 import { MarketplaceManager } from "@oh-my-pi/pi-coding-agent/extensibility/plugins/marketplace";
 import * as mcpConfigWriter from "@oh-my-pi/pi-coding-agent/mcp/config-writer";
 import { cfgMemoryBackend } from "@oh-my-pi/pi-coding-agent/memory-backend/settings";
+import { cfgPlanEnabled } from "@oh-my-pi/pi-coding-agent/plan-mode/settings";
 import type { AgentSession, AsyncJobSnapshotItem, SessionStats } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { cfgExtendedContext } from "@oh-my-pi/pi-coding-agent/session/context-settings";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { executeAcpBuiltinSlashCommand as run } from "@oh-my-pi/pi-coding-agent/slash-commands/acp-builtins";
+import type { SlashCommandRuntime } from "@oh-my-pi/pi-coding-agent/slash-commands/types";
 import * as sshConfigWriter from "@oh-my-pi/pi-coding-agent/ssh/config-writer";
 import { cfgOvnfsPath, cfgWorktreeCleanSource } from "@oh-my-pi/pi-coding-agent/task/settings";
 import { cfgBrowserEnabled, cfgBrowserHeadless } from "@oh-my-pi/pi-coding-agent/tools/browser/settings";
@@ -288,7 +290,6 @@ describe("ACP builtin slash commands", () => {
 		"/resume",
 		"/tree",
 		"/branch",
-		"/plan",
 		"/loop",
 		"/hotkeys",
 		"/extensions",
@@ -758,6 +759,22 @@ describe("/todo", () => {
 		]);
 		expect(fakeSessionManager._customEntries.map(entry => entry.customType)).toEqual(["user_todo_edit"]);
 	});
+	it.each([
+		{ verb: "done", status: "completed" },
+		{ verb: "drop", status: "abandoned" },
+	])("bare /todo $verb marks every task $status", async ({ verb, status }) => {
+		const { output, session, runtime } = createRuntime();
+		session._todoPhases = [
+			{ name: "Release", tasks: [{ content: "Ship it", status: "pending" }] },
+			{ name: "Docs", tasks: [{ content: "Write the notes", status: "in_progress" }] },
+		];
+		expect(await run(`/todo ${verb}`, runtime)).toEqual(CONSUMED);
+		expect(output[0]).toBe(`Marked all tasks ${status}.`);
+		expect(session._todoPhases).toEqual([
+			{ name: "Release", tasks: [{ content: "Ship it", status }] },
+			{ name: "Docs", tasks: [{ content: "Write the notes", status }] },
+		]);
+	});
 
 	it.each([
 		["the default file under the session cwd", (dir: string) => ({ arg: "", target: path.join(dir, "TODO.md") })],
@@ -1168,5 +1185,81 @@ describe("settings, MCP, SSH, plugins, and context commands", () => {
 		expect(await run("/context", runtime)).toEqual(CONSUMED);
 		expect(output[0]).toContain("tokens");
 		expect(output[0].split("\n").length).toBeGreaterThan(1);
+	});
+});
+
+describe("/plan in text-mode hosts", () => {
+	/** A host runtime whose plan mode records every switch the command asks for. */
+	function planRuntime(
+		options: {
+			goal?: boolean;
+			restrict?: boolean;
+			planYolo?: boolean;
+			disabled?: boolean;
+			noPlanMode?: boolean;
+			planning?: boolean;
+		} = {},
+	) {
+		const { runtime: base, session, output } = createRuntime();
+		if (options.disabled) cfgPlanEnabled.set(base.settings, false);
+		const switches: boolean[] = [];
+		let planning = options.planning === true;
+		Object.assign(session, {
+			restrictToolNames: options.restrict === true,
+			planYoloConfigured: options.planYolo === true,
+			getGoalModeState: () => (options.goal ? { enabled: true } : undefined),
+			getPlanModeState: () => (planning ? { enabled: true, planFilePath: "local://PLAN.md" } : undefined),
+		});
+		const runtime: SlashCommandRuntime = {
+			...base,
+			setPlanMode: options.noPlanMode
+				? undefined
+				: async enabled => {
+						switches.push(enabled);
+						planning = enabled;
+					},
+		};
+		return { runtime, output, switches };
+	}
+
+	it("switches once for repeated on and off requests", async () => {
+		const { runtime, switches } = planRuntime();
+		for (const command of ["/plan on", "/plan on", "/plan off", "/plan off"]) {
+			expect(await run(command, runtime)).toEqual(CONSUMED);
+		}
+		expect(switches).toEqual([true, false]);
+	});
+
+	it("toggles on a bare /plan and plans a task given as arguments", async () => {
+		const { runtime, switches } = planRuntime();
+		expect(await run("/plan", runtime)).toEqual(CONSUMED);
+		expect(await run("/plan", runtime)).toEqual(CONSUMED);
+		expect(await run("/plan add login", runtime)).toEqual({ prompt: "add login" });
+		expect(switches).toEqual([true, false, true]);
+	});
+
+	it.each([
+		["plan.enabled is off", { disabled: true }, "plan.enabled"],
+		["a goal is active", { goal: true }, "goal"],
+		["tools are restricted", { restrict: true }, "--no-tools"],
+		["the session runs --plan-yolo", { planYolo: true }, "--plan-yolo"],
+	])("refuses to enter when %s", async (_case, options, reason) => {
+		const { runtime, output, switches } = planRuntime(options);
+		expect(await run("/plan on", runtime)).toEqual(FAILED);
+		expect(output[0]).toContain(reason);
+		expect(switches).toEqual([]);
+	});
+
+	it("leaves --plan-yolo's plan mode to its own approval", async () => {
+		const { runtime, output, switches } = planRuntime({ planYolo: true, planning: true });
+		expect(await run("/plan off", runtime)).toEqual(FAILED);
+		expect(output[0]).toContain("--plan-yolo");
+		expect(switches).toEqual([]);
+	});
+
+	it("reports plan mode as unavailable where the host has none", async () => {
+		const { runtime, output } = planRuntime({ noPlanMode: true });
+		expect(await run("/plan on", runtime)).toEqual(FAILED);
+		expect(output[0]).toContain("not available");
 	});
 });

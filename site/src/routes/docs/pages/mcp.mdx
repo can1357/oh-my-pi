@@ -187,6 +187,8 @@ An `Authorization` header you set yourself takes precedence over the stored OAut
 
 Server tools appear to the model as `mcp__<server>_<tool>`. You can see them in `/tools`.
 
+A server that publishes more than 12 tools appears as one namespace instead: an `mcp-<server>` command in `bash` and a `<server>` global in `eval`. When the tool names share prefixes such as `auth_` and `cloud_`, omp groups them, so the model runs `mcp-<server> auth get_user …` or `await <server>.auth.get_user({ … })` and reads a group's commands only when it needs them. Set `mcp.namespaceThreshold` to change the limit, or to `0` to keep one command per tool.
+
 ## Share servers across sessions
 
 omp does not start a separate copy of every server for every session. A background service, the omp daemon, hosts your MCP servers, and each session attaches to it. A server starts the first time a session calls it, not when omp starts.
@@ -237,6 +239,7 @@ You can ask omp to connect a server without editing any file: "Mount the MCP ser
 |---|---|---|
 | `mcp.enableProjectConfig` | `true` | Load servers from project-level files. |
 | `mcp.evalNamespaces` | `false` | Give the model each server as a namespace inside the `eval` tool instead of as separate tools. Useful when servers publish many tools. |
+| `mcp.namespaceThreshold` | `12` | Present a server with more than this many tools as one namespace: an `mcp-<server>` bash command and an `eval` global, with tools grouped by shared name prefixes. `0` turns it off. |
 | `mcp.renderMarkdownResults` | `true` | Render text results as Markdown in the transcript. |
 | `mcp.notifications` | `false` | Add resource updates from servers to the conversation. |
 | `mcp.notificationDebounceMs` | `500` | How long omp groups resource updates before it adds them. |

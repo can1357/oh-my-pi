@@ -210,6 +210,11 @@ export class TanCommandController {
 		// large-paste writes and `local://` reads use — notably the Windows
 		// short-root fallback keys `%TEMP%/omp-local/<id>` off this id.
 		const parentLocalSessionId = this.ctx.sessionManager.getSessionId();
+		// The clone writes its spills through the parent's manager, not one of its own:
+		// `localProtocolOptions` below resolves `local://<N>.log` against the parent's
+		// root, so a clone-local manager would mint ids from 0 in `<parent>/<cloneId>/local`
+		// and every spill would read back as the parent's unrelated file or not at all.
+		const parentArtifactManager = this.ctx.sessionManager.getArtifactManager();
 		const localProtocolOptions = {
 			getArtifactsDir: () => parentArtifactsDir,
 			getSessionId: () => parentLocalSessionId,
@@ -256,6 +261,9 @@ export class TanCommandController {
 				// parent's in-flight call as its own pending work (issue #11118).
 				repairInterruptedTail: true,
 			});
+			// Share the parent's spill root and id space, as a subagent does, so the
+			// clone's own spills are the files `local://<N>.log` reads.
+			cloneManager.adoptArtifactManager(parentArtifactManager);
 			cloneManager.appendCustomEntry(TAN_FORK_BOUNDARY_CUSTOM_TYPE, cloneManager.getSessionId());
 
 			jobId = manager.register(

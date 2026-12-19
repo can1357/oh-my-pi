@@ -35,7 +35,7 @@ function harness(options: { reasoning?: boolean; efforts?: readonly Effort[]; ce
 			model: () => model,
 			promptGeneration: () => 0,
 			sessionManager: { appendThinkingLevelChange: () => Promise.resolve() },
-			clearInheritedProviderPromptCacheKey: () => {},
+			notePromptShapeChanging: () => {},
 			clearActiveRetryFallback: () => {},
 			emit: () => {},
 		} as unknown as ModelControlsHost,

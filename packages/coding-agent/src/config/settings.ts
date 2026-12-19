@@ -3762,6 +3762,20 @@ export class Settings {
 		}
 		delete raw["providers.parallelFetch"];
 
+		// `providers.stencilDeltaTunnel` became `providers.deltaTunnel` once auth gateways joined the omp
+		// pass on the tunnel. An explicit new key wins; the old one (nested or quoted-dotted) is dropped.
+		const legacyTunnel = providersObj?.stencilDeltaTunnel ?? raw["providers.stencilDeltaTunnel"];
+		if (providersObj) delete providersObj.stencilDeltaTunnel;
+		delete raw["providers.stencilDeltaTunnel"];
+		if (
+			typeof legacyTunnel === "boolean" &&
+			providersObj?.deltaTunnel === undefined &&
+			raw["providers.deltaTunnel"] === undefined
+		) {
+			if (providersObj) providersObj.deltaTunnel = legacyTunnel;
+			else raw.providers = { deltaTunnel: legacyTunnel };
+		}
+
 		// Retired local title models (replaced by the LFM2.5/Falcon refresh) map to
 		// their closest current equivalents. Without this a pinned retired key
 		// passes through as a stale string and title generation silently skips

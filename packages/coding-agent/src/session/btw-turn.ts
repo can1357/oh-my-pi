@@ -2,11 +2,12 @@
  * Headless `/btw` turn lifecycle shared by the TUI controller and RPC mode:
  * record bookkeeping for a new topic or follow-up, and the ephemeral model turn.
  */
-import type { AssistantMessage, ImageContent, Message } from "@oh-my-pi/pi-ai";
+import type { ImageContent, Message } from "@oh-my-pi/pi-ai";
 import { prompt, Snowflake } from "@oh-my-pi/pi-utils";
 import btwUserPrompt from "../prompts/system/btw-user.md" with { type: "text" };
 import btwSteerPrompt from "../prompts/steering/btw-steer.md" with { type: "text" };
 import type { AgentSession } from "./agent-session";
+import type { EphemeralTurnResult } from "./agent-session-types";
 import { type BtwHistoryRecord, type BtwHistoryTurn, getBtwTurns } from "./btw-history";
 
 export interface BtwTurnStart {
@@ -17,6 +18,9 @@ export interface BtwTurnStart {
 	/** Provider lineage key; successful follow-ups share one, a failed turn starts a fresh one. */
 	conversationKey: string;
 }
+
+/** What a `/btw` turn may look at on its own: read-only tools, as many rounds as it needs (Esc cancels). */
+const BTW_READ_TOOLS = { names: ["read", "grep", "glob"] } as const;
 
 /** The message that steers the main session with a topic's conversation (`formatBtwConversation`'s text). */
 export function renderBtwSteerPrompt(conversation: string): string {
@@ -59,66 +63,100 @@ export function patchLatestBtwTurn(record: BtwHistoryRecord, patch: Partial<BtwH
 	return { ...record, ...patch };
 }
 
+/** How a `/btw` turn's prompt flags render: the same for a question asked now and one replayed. */
+interface BtwPromptFlags {
+	/** Ask for steering prompts in an `<inject>` block (the `btw.inject` setting). */
+	inject?: boolean;
+	/**
+	 * The topic answers messages sent while the main agent works (`steeringTarget: aside`): each answer first
+	 * decides whether the message must reach the agent, in an `<inject>` block that steers it once closed.
+	 */
+	working?: boolean;
+}
+
+/** A `/btw` question as the side turn's prompt message: what a later turn replays ahead of its answer. */
+export function btwPromptMessage(
+	question: string,
+	images: readonly ImageContent[] | undefined,
+	flags: BtwPromptFlags,
+	timestamp: number,
+): Message {
+	return {
+		role: "user",
+		content: [
+			{
+				type: "text",
+				text: prompt.render(btwUserPrompt, { question, inject: flags.inject, working: flags.working }),
+			},
+			...(images ?? []),
+		],
+		attribution: "agent",
+		timestamp,
+	};
+}
+
 /**
  * Run one `/btw` question as an ephemeral turn; earlier turns of its topic are replayed as context.
  * Not `async`: returns the session's own promise so callers settle on the same tick as the turn.
  */
 export function runBtwTurn(
 	session: Pick<AgentSession, "model" | "runEphemeralTurn">,
-	args: {
+	args: BtwPromptFlags & {
 		question: string;
 		/** Images attached to this question; earlier turns replay their own. */
 		images?: ImageContent[];
 		history?: readonly BtwHistoryTurn[];
-		/** Ask for steering prompts in an `<inject>` block (the `btw.inject` setting). */
-		inject?: boolean;
+		/**
+		 * Earlier turns as they ran (prompt, tool rounds, reply; see `btwPromptMessage` and
+		 * `EphemeralTurnResult.messages`): replayed instead of `history`'s saved text when given.
+		 */
+		replay?: readonly Message[];
 		conversationKey: string;
 		onTextDelta: (delta: string) => void;
 		signal: AbortSignal;
 	},
-): Promise<{ replyText: string; assistantMessage: AssistantMessage }> {
+): Promise<EphemeralTurnResult> {
 	const model = session.model;
 	if (!model) throw new Error("No active model available for /btw.");
-	const history: Message[] = [];
-	for (const turn of args.history ?? []) {
-		history.push({
-			role: "user",
-			content: [
-				{ type: "text", text: prompt.render(btwUserPrompt, { question: turn.question, inject: args.inject }) },
-				...(turn.images ?? []),
-			],
-			attribution: "agent",
-			timestamp: turn.createdAt,
-		});
-		if (!turn.answer) continue;
-		// Saved BTW history contains visible text, not provider-native reasoning
-		// or replay signatures. These are context messages, not new billed turns.
-		history.push({
-			role: "assistant",
-			content: [{ type: "text", text: turn.answer }],
-			api: model.api,
-			provider: model.provider,
-			model: model.id,
-			usage: {
-				input: 0,
-				output: 0,
-				cacheRead: 0,
-				cacheWrite: 0,
-				totalTokens: 0,
-				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-			},
-			stopReason: "stop",
-			timestamp: turn.updatedAt,
-		});
+	const history: Message[] = args.replay ? [...args.replay] : [];
+	if (!args.replay) {
+		for (const turn of args.history ?? []) {
+			history.push(btwPromptMessage(turn.question, turn.images, args, turn.createdAt));
+			if (!turn.answer) continue;
+			// Saved BTW history contains visible text, not provider-native reasoning
+			// or replay signatures. These are context messages, not new billed turns.
+			history.push({
+				role: "assistant",
+				content: [{ type: "text", text: turn.answer }],
+				api: model.api,
+				provider: model.provider,
+				model: model.id,
+				usage: {
+					input: 0,
+					output: 0,
+					cacheRead: 0,
+					cacheWrite: 0,
+					totalTokens: 0,
+					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+				},
+				stopReason: "stop",
+				timestamp: turn.updatedAt,
+			});
+		}
 	}
 	return session.runEphemeralTurn({
-		promptText: prompt.render(btwUserPrompt, { question: args.question, inject: args.inject }),
+		promptText: prompt.render(btwUserPrompt, {
+			question: args.question,
+			inject: args.inject,
+			working: args.working,
+		}),
 		promptImages: args.images,
 		history,
 		conversationKey: args.conversationKey,
 		// /btw answers are read in full and saved to history: keep the
 		// repeated-line collapse, but not the 4 KiB cap meant for one-liners.
 		replyMaxBytes: Number.POSITIVE_INFINITY,
+		readTools: BTW_READ_TOOLS,
 		purpose: "btw",
 		onTextDelta: args.onTextDelta,
 		signal: args.signal,

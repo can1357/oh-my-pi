@@ -107,6 +107,14 @@ function resolveStreamUrl(model: Model<Api>): string {
 	return `${model.baseUrl.replace(/\/+$/, "")}/v1/pi/stream`;
 }
 
+/**
+ * The delta tunnel of the gateway a pi-native model streams through (`GET /v1/tunnel`), which carries
+ * its `/v1/pi/stream` turns when the request asks for it; undefined without a `baseUrl`.
+ */
+export function piNativeTunnelUrl(model: Model<Api>): string | undefined {
+	return model.baseUrl ? `${model.baseUrl.replace(/\/+$/, "")}/v1/tunnel` : undefined;
+}
+
 function buildHeaders(model: Model<Api>, apiKey: string | undefined): Record<string, string> {
 	const headers: Record<string, string> = {
 		"Content-Type": "application/json",

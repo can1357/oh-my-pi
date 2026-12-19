@@ -30,7 +30,7 @@ The roster updates from the session's agent registry and progress events. Its re
 - assigned task or current activity;
 - cost, active time or elapsed span, request count, tool-call count, and tokens.
 
-The header aggregates status and usage across measured agents. Press `t` to switch between the operationally ordered flat roster and a parent/child tree. Press `/` to filter agents by id or display name.
+The header aggregates status and usage across measured agents. Press `t` to switch between the operationally ordered flat roster and a parent/child tree. Press `/` to search by agent id, display name, or task summary. For rows without a task, the filter searches the displayed activity instead.
 
 On a wide terminal, the selected agent's inspector appears beside the roster. On a narrow terminal, press `Tab` to replace the roster with it. The inspector adds:
 
@@ -48,7 +48,7 @@ Metrics depend on the progress or persisted usage data available for that agent.
 | `j` / `k`, `↑` / `↓`, wheel | Select an agent.                                                             |
 | `Enter` or click            | Open the selected agent.                                                     |
 | `t`                         | Toggle flat and parent/child views.                                          |
-| `/`                         | Filter agents by id or display name.                                         |
+| `/`                         | Filter agents by id, display name, or task summary.                          |
 | `1` / `2`                   | Switch between Agents and Activity sections.                                 |
 | `Tab`                       | Toggle the inspector on narrow terminals.                                    |
 | `PageUp` / `PageDown`       | Scroll an open inspector.                                                    |

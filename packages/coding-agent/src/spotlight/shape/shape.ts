@@ -60,6 +60,8 @@ import {
 	isDiff,
 	isGrid,
 	keepHeadings,
+	tableOf,
+	tableStructure,
 	type Window,
 	witnessedRuns,
 } from "./window";
@@ -417,15 +419,16 @@ const cutFooter = (url: string) => `[cut: ${url}]`;
  * Lines the call's intent names, which a cut chooses first: those holding a word of the intent that few lines hold
  * (the agent asked for that line now, beside this result) and, for a word too common to name one, its first and last
  * lines. A seen-collapse still hides them: the agent has them in its context already, and re-showing seen lines an
- * intent named cost more than the reads it spared.
+ * intent named cost more than the reads it spared. A table's structure names none: column names say what the rows
+ * hold, and the window shows them with the rows ({@link tableOf}).
  */
-function intentLines(run: Run, lines: readonly string[]): boolean[] {
+function intentLines(run: Run, lines: readonly string[], table: readonly number[]): boolean[] {
 	const named = Array.from<boolean>({ length: lines.length }).fill(false);
 	const asked = words(run.ctx.intent);
 	if (!asked.size) return named;
 	const hits = new Map<string, number[]>();
 	lines.forEach((line, i) => {
-		if (MARKER.test(line)) return;
+		if (MARKER.test(line) || tableStructure(table, i)) return;
 		for (const w of words(line)) {
 			if (!asked.has(w)) continue;
 			const at = hits.get(w);
@@ -600,8 +603,9 @@ async function shapeSubject(
 		const spot = b.view.scores ?? (await scoreLines(run, lines, origin));
 		const { density, order } = rankLines(lines, spot ?? headTail(lines.length));
 		uniform = input.read || source?.length ? undefined : uniformShape(lines, witnessed);
+		const table = tableOf(lines);
 		// The lines the call asks for: those its intent names and command output's last line.
-		const asked = intentLines(run, lines).map((named, i) => named || keep[i]);
+		const asked = intentLines(run, lines, table).map((named, i) => named || keep[i]);
 		const forced = lines.map(
 			(l, i) =>
 				(MARKER.test(l) && l.length < 200) ||
@@ -636,6 +640,7 @@ async function shapeSubject(
 			ctx: uniform ? 0 : 1,
 			head: 3,
 			tail: 4,
+			table,
 			source: !uniform ? source : undefined,
 			passages: peaks?.length
 				? {

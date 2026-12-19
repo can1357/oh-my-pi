@@ -655,8 +655,7 @@ async fn untagged_sections_get_the_current_tag_like_an_unknown_one() {
 
 #[tokio::test]
 async fn untagged_head_and_tail_inserts_do_not_apply() {
-	// An unknown hex tag lets a `PUT >$:` through with a drift warning; a
-	// section with no tag at all never applies.
+	// A section with no tag at all never applies.
 	for header in ["a.txt#AUTO", "a.txt"] {
 		let workspace = common::Workspace::new(EditMode::Hashline);
 		workspace.write("a.txt", UNTAGGED_TEXT);
@@ -671,6 +670,36 @@ async fn untagged_head_and_tail_inserts_do_not_apply() {
 		assert!(error.contains("the header needs this file's current tag"), "{header}: {error}");
 		assert_eq!(workspace.read("a.txt").as_deref(), Some(UNTAGGED_TEXT), "{header}");
 	}
+}
+
+#[tokio::test]
+async fn head_and_tail_inserts_need_a_tag_this_session_issued_for_the_file() {
+	// A tag the session never issued (made up, or a `[path#TAG]` row copied
+	// from text the model read) does not reach a file it never saw.
+	let workspace = common::Workspace::new(EditMode::Hashline);
+	workspace.write("a.txt", UNTAGGED_TEXT);
+	for op in ["PUT >$:", "PUT <1:"] {
+		workspace
+			.apply_json(
+				&json!({ "input": format!("[a.txt#0000]\n{op}\n+pwned\n") }),
+				&common::DiskWriter::default(),
+			)
+			.await
+			.expect_err("an unissued tag must not apply");
+		assert_eq!(workspace.read("a.txt").as_deref(), Some(UNTAGGED_TEXT), "{op}");
+	}
+
+	// A tag it issued for an earlier version still appends past the drift.
+	let stale = workspace.snapshot("a.txt", "alpha\n", None);
+	let outcome = workspace
+		.apply_json(
+			&json!({ "input": format!("[a.txt#{stale}]\nPUT >$:\n+delta\n") }),
+			&common::DiskWriter::default(),
+		)
+		.await
+		.expect("a stale tag from this session applies head/tail edits");
+	assert!(outcome.text.contains("despite a stale snapshot tag"), "{}", outcome.text);
+	assert_eq!(workspace.read("a.txt").as_deref(), Some(&*format!("{UNTAGGED_TEXT}delta\n")));
 }
 
 #[tokio::test]

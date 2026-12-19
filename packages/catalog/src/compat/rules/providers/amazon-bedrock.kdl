@@ -5,12 +5,14 @@ provider "amazon-bedrock" {
 	image-count-budget 90
 
 	on-api "bedrock-converse-stream" {
-		// Converse enforces `maxTokens: 1` as a true total-generation cap (the
-		// warmer zeroes adaptive thinking budgets) and the replay runs to
-		// terminal usage, so a refresh bills one output token. Models that do
-		// not cache never confirm an entry, so the warmer stops on their first
-		// response.
+		// Converse enforces `maxTokens: 1` including adaptive thinking. Models that
+		// do not cache never confirm an entry, so warming stops on their first response.
 		prompt-cache-refresh "replay"
+		// Astra can reject fitted requests just below the advertised window (#23407).
+		// Reserve room for the observed discrepancy and framing; the hard limit is unverified.
+		models "openai.gpt-6.3-astra" "*.openai.gpt-6.3-astra" {
+			output-fit-headway 4096
+		}
 	}
 
 	// The Converse assembler positions content blocks by wire index
