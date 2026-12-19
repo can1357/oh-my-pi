@@ -4,8 +4,8 @@
 
 ### Changed
 
-- The working spinner is a three-dot snake around the full Braille cell (`⠙⠸⢰⣠⣄⡆⠇⠋`), so it sits vertically centered instead of high
-- Annotation review wraps long lines of unstyled ASCII text faster ([#23022](https://github.com/can1357/oh-my-pi/pull/23022) by [@itskaism](https://github.com/itskaism))
+- Updated the working spinner to a three-dot snake around the full Braille cell, so it is vertically centered instead of sitting high.
+- Annotation review wraps long lines of unstyled ASCII text faster ([#23022](https://github.com/can1357/oh-my-pi/pull/23022) by [@itskaism](https://github.com/itskaism)).
 
 ### Fixed
 
