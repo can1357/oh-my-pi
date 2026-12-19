@@ -168,35 +168,36 @@ export class YieldQueue {
 	hold(refusal: number): void {
 		if (refusal === this.#released) return;
 		this.#holding = true;
-		for (const [kind, entries] of this.#entries) {
-			if (this.#dispatchers.get(kind)?.outside) continue;
-			for (const entry of entries) entry.held = true;
-		}
+		this.#holdQueued();
 	}
 
 	/**
 	 * End the hold for explicit input: every held entry becomes deliverable to the next run. `refusal` is the refusal
 	 * in force when the input came, if any; a later {@link hold} for it (its run still unwinding) holds nothing.
-	 * Returns how to hold again exactly the entries it released, for a request that stops before its run starts.
+	 * Returns how to put the hold back, for a request that stops before its run starts: the entries it released and
+	 * those queued since are held again.
 	 */
 	release(refusal: number | undefined): () => void {
 		const holding = this.#holding;
 		const released = this.#released;
-		const unheld: StoredEntry[] = [];
 		this.#holding = false;
 		this.#released = refusal;
 		for (const entries of this.#entries.values()) {
-			for (const entry of entries) {
-				if (!entry.held) continue;
-				entry.held = false;
-				unheld.push(entry);
-			}
+			for (const entry of entries) entry.held = false;
 		}
 		return () => {
 			this.#holding = holding;
 			this.#released = released;
-			for (const entry of unheld) entry.held = true;
+			if (holding) this.#holdQueued();
 		};
+	}
+
+	/** Hold every queued entry of a kind that is not {@link YieldDispatcher.outside}. */
+	#holdQueued(): void {
+		for (const [kind, entries] of this.#entries) {
+			if (this.#dispatchers.get(kind)?.outside) continue;
+			for (const entry of entries) entry.held = true;
+		}
 	}
 
 	/** Arrange an idle flush for entries queued near the end of a streaming run. */

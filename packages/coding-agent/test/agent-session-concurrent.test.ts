@@ -3085,4 +3085,382 @@ describe("AgentSession automatic continuations after an accepted refusal", () =>
 			expect(automatic.some(context => mentions(context.messages, held))).toBe(false);
 		}
 	});
+
+	const HELD_USER_TEXT = "User text an extension sent after the refusal, without authority";
+	const EXPLICIT_FOLLOW_UP = "Follow-up the person typed after the refusal";
+
+	// Failure mode: an explicit follow-up's drain releases what the refusal held as it claims the agent, then a dequeue
+	// hook fails before its run starts; nothing holds the released input again, so the run a peer's IRC message starts
+	// takes the held user text, the agent's notice and the MCP notice. They are held again, and the next explicit
+	// request carries them once.
+	it("holds again what an explicit follow-up released when a dequeue hook fails before its run starts", async () => {
+		const contexts: Context[] = [];
+		const live: { session?: AgentSession } = {};
+		const { agent, calls } = scriptedAgent([
+			(stream, signal, context, options) => {
+				queueAgentNotice(live.session);
+				refusedTurn(stream, signal, context, options);
+			},
+			recorded(contexts, finish()),
+		]);
+		const s = start({ agent });
+		live.session = s;
+		registerYieldKind(s, MCP_KIND);
+		await run(s, "First request");
+		s.yieldQueue.enqueue(MCP_KIND, MCP_MARKER);
+		await s.sendUserMessage(HELD_USER_TEXT);
+		let failing = true;
+		agent.addBeforeQueuedMessageDequeueHook(() => {
+			if (failing) throw new Error("dequeue hook failed");
+		});
+
+		await s.followUp(EXPLICIT_FOLLOW_UP, undefined, PERSON);
+		await s.waitForIdle();
+		failing = false;
+		expect(calls.count).toBe(1);
+		await s.deliverIrcMessage(peerMessage("peer-after-failed-dequeue"));
+		await s.waitForIdle();
+		const automatic = contexts.slice();
+
+		await run(s, "Next request");
+		expect(automatic.some(context => mentions(context.messages, PEER_MESSAGE))).toBe(true);
+		for (const held of [HELD_USER_TEXT, AGENT_NOTICE, MCP_MARKER]) {
+			expect(automatic.some(context => mentions(context.messages, held))).toBe(false);
+		}
+		expect(lastRequestCarries(contexts, [HELD_USER_TEXT, AGENT_NOTICE, MCP_MARKER]).counts).toEqual([1, 1, 1]);
+		expect(lastRequestCarries(contexts, [EXPLICIT_FOLLOW_UP]).counts).toEqual([1]);
+	});
+
+	const LATE_MCP_MARKER = "Marker of an MCP notice queued while the follow-up's drain started";
+
+	// Failure mode: as above, but a dequeue hook withdraws the person's follow-up while the drain starts, so the drain
+	// ends with nothing to deliver and no run; the MCP notice its claim released, and one queued while the drain started,
+	// go out in the run a peer's IRC message starts.
+	it("holds again what an explicit follow-up released when a dequeue hook withdraws it before its run starts", async () => {
+		const contexts: Context[] = [];
+		const { agent, calls } = scriptedAgent([refusedTurn, recorded(contexts, finish())]);
+		const s = start({ agent });
+		registerYieldKind(s, MCP_KIND);
+		await run(s, "First request");
+		s.yieldQueue.enqueue(MCP_KIND, MCP_MARKER);
+		let withdrawing = true;
+		agent.addBeforeQueuedMessageDequeueHook(() => {
+			if (!withdrawing) return;
+			withdrawing = false;
+			s.removeQueuedMessage(EXPLICIT_FOLLOW_UP, "followUp");
+			s.yieldQueue.enqueue(MCP_KIND, LATE_MCP_MARKER);
+		});
+
+		await s.followUp(EXPLICIT_FOLLOW_UP, undefined, PERSON);
+		await s.waitForIdle();
+		expect(withdrawing).toBe(false);
+		expect(calls.count).toBe(1);
+		await s.deliverIrcMessage(peerMessage("peer-after-withdrawn-follow-up"));
+		await s.waitForIdle();
+		const automatic = contexts.slice();
+
+		await run(s, "Next request");
+		expect(automatic.some(context => mentions(context.messages, PEER_MESSAGE))).toBe(true);
+		for (const held of [MCP_MARKER, LATE_MCP_MARKER]) {
+			expect(automatic.some(context => mentions(context.messages, held))).toBe(false);
+		}
+		expect(lastRequestCarries(contexts, [MCP_MARKER, LATE_MCP_MARKER]).counts).toEqual([1, 1]);
+	});
+
+	const OWN_FOLLOW_UP = "Follow-up an extension relayed for an outside caller after the refusal";
+
+	// Failure mode: the person's follow-up arrives while the drain of an own follow-up has claimed the agent but its run
+	// has not started (its dequeue hook still waits); the follow-up releases what the refusal held for that run, the
+	// hook then fails, and nothing holds the released input again, so an automatic run takes the MCP notice.
+	it("holds again what explicit input released for a claim whose run then does not start", async () => {
+		const contexts: Context[] = [];
+		const live: { session?: AgentSession } = {};
+		const { agent, calls } = scriptedAgent([
+			(stream, signal, context, options) => {
+				queueAgentNotice(live.session);
+				refusedTurn(stream, signal, context, options);
+			},
+			recorded(contexts, finish()),
+		]);
+		const s = start({ agent });
+		live.session = s;
+		registerYieldKind(s, MCP_KIND);
+		await run(s, "First request");
+		s.yieldQueue.enqueue(MCP_KIND, MCP_MARKER);
+		await s.sendUserMessage(HELD_USER_TEXT);
+		const entered = Promise.withResolvers<void>();
+		const proceed = Promise.withResolvers<void>();
+		let waiting = true;
+		let failing = true;
+		agent.addBeforeQueuedMessageDequeueHook(async () => {
+			if (!failing) return;
+			if (waiting) {
+				waiting = false;
+				entered.resolve();
+				await proceed.promise;
+			}
+			throw new Error("dequeue hook failed");
+		});
+
+		await s.sendUserMessage(OWN_FOLLOW_UP, { deliverAs: "followUp", origin: "outside" });
+		await entered.promise;
+		await s.followUp(EXPLICIT_FOLLOW_UP, undefined, PERSON);
+		proceed.resolve();
+		await s.waitForIdle();
+		failing = false;
+		expect(calls.count).toBe(1);
+		await s.deliverIrcMessage(peerMessage("peer-after-failed-claim"));
+		await s.waitForIdle();
+		const automatic = contexts.slice();
+
+		await run(s, "Next request");
+		expect(automatic.some(context => mentions(context.messages, PEER_MESSAGE))).toBe(true);
+		for (const held of [HELD_USER_TEXT, AGENT_NOTICE, MCP_MARKER]) {
+			expect(automatic.some(context => mentions(context.messages, held))).toBe(false);
+		}
+		expect(lastRequestCarries(contexts, [HELD_USER_TEXT, AGENT_NOTICE, MCP_MARKER]).counts).toEqual([1, 1, 1]);
+	});
+
+	// Failure mode: an explicit follow-up's drain fails at its claim (a dequeue hook throws) after it released what the
+	// refusal held, and a later drain started by an own follow-up, which no explicit request started, takes the released
+	// input. The failed claim spends its pending release: the held input waits, held, for the next explicit request.
+	it("leaves held input held for the next explicit request after an explicit claim fails, through a later drain", async () => {
+		const contexts: Context[] = [];
+		const live: { session?: AgentSession } = {};
+		const { agent, calls } = scriptedAgent([
+			(stream, signal, context, options) => {
+				queueAgentNotice(live.session);
+				refusedTurn(stream, signal, context, options);
+			},
+			recorded(contexts, finish()),
+		]);
+		const s = start({ agent });
+		live.session = s;
+		registerYieldKind(s, MCP_KIND);
+		await run(s, "First request");
+		s.yieldQueue.enqueue(MCP_KIND, MCP_MARKER);
+		await s.sendUserMessage(HELD_USER_TEXT);
+		let failing = true;
+		agent.addBeforeQueuedMessageDequeueHook(() => {
+			if (failing) throw new Error("dequeue hook failed");
+		});
+
+		await s.followUp(EXPLICIT_FOLLOW_UP, undefined, PERSON);
+		await s.waitForIdle();
+		failing = false;
+		expect(calls.count).toBe(1);
+		await s.sendUserMessage(OWN_FOLLOW_UP, { deliverAs: "followUp", origin: "outside" });
+		await s.waitForIdle();
+		const automatic = contexts.slice();
+
+		await run(s, "Next request");
+		expect(automatic.some(context => mentions(context.messages, OWN_FOLLOW_UP))).toBe(true);
+		for (const held of [HELD_USER_TEXT, AGENT_NOTICE, MCP_MARKER]) {
+			expect(automatic.some(context => mentions(context.messages, held))).toBe(false);
+		}
+		expect(lastRequestCarries(contexts, [HELD_USER_TEXT, AGENT_NOTICE, MCP_MARKER]).counts).toEqual([1, 1, 1]);
+	});
+
+	/**
+	 * After a refused run, the person's follow-up starts a drain whose dequeue hook waits on `proceed` and then throws,
+	 * so the drain's claim of the agent starts no run. Resolves once the hook waits.
+	 */
+	async function claimThatStartsNoRun(s: AgentSession, proceed: Promise<void>): Promise<void> {
+		const entered = Promise.withResolvers<void>();
+		let waiting = true;
+		s.agent.addBeforeQueuedMessageDequeueHook(async () => {
+			if (!waiting) return;
+			waiting = false;
+			entered.resolve();
+			await proceed;
+			throw new Error("dequeue hook failed");
+		});
+		await s.followUp(EXPLICIT_FOLLOW_UP, undefined, PERSON);
+		await entered.promise;
+	}
+
+	// Failure mode: while an explicit drain has claimed the agent but not started its run, the refusal reads as ended,
+	// so an automatic ephemeral turn sends its request; the claim then starts no run, and that model call had no
+	// authority. The refusal stands until a run starts.
+	it("holds an automatic ephemeral turn started while a claim after the refusal has not started its run", async () => {
+		const side = recordedSideStream();
+		const { agent, calls } = scriptedAgent([refusedTurn, finish()]);
+		const s = start({ agent, sideStreamFn: side.sideStreamFn });
+		await run(s, "First request");
+		const proceed = Promise.withResolvers<void>();
+		await claimThatStartsNoRun(s, proceed.promise);
+
+		const result = await s.runEphemeralTurn({ promptText: "automatic during the claim", tools: false }).then(
+			() => undefined,
+			(error: unknown) => error,
+		);
+		proceed.resolve();
+		await s.waitForIdle();
+
+		expect(side.requests).toHaveLength(0);
+		expect(String(result)).toContain("Ephemeral turn waits for an explicit request");
+		expect(calls.count).toBe(1);
+	});
+
+	// Failure mode: as above, for a cache-warming refresh whose timer fires during the claim. Warming is armed here the
+	// way the session's stream function arms it when it sends a request.
+	it("sends no cache-warming refresh whose timer fires while a claim after the refusal has not started its run", async () => {
+		const warmRequests: Context[] = [];
+		const warmer = new CacheWarmer({
+			stream: (_model, context) => {
+				warmRequests.push(context);
+				const stream = new AssistantMessageEventStream();
+				queueMicrotask(() => finish()(stream, undefined, context));
+				return stream;
+			},
+			getPromptTokens: () => 100_000,
+			getMode: () => "streaming",
+		});
+		const refreshTimers = new Map<object, () => void>();
+		const setTimer = globalThis.setTimeout;
+		const clearTimer = globalThis.clearTimeout;
+		vi.spyOn(globalThis, "setTimeout").mockImplementation(((
+			handler: (...args: unknown[]) => void,
+			delay?: number,
+			...args: unknown[]
+		) => {
+			if (typeof handler !== "function" || (delay ?? 0) < 60_000) return setTimer(handler, delay, ...args);
+			const handle = { ref() {}, unref() {}, hasRef: () => false, refresh() {} };
+			refreshTimers.set(handle, () => handler(...args));
+			return handle;
+		}) as unknown as typeof setTimeout);
+		vi.spyOn(globalThis, "clearTimeout").mockImplementation(((handle: Parameters<typeof clearTimeout>[0]) => {
+			if (!(handle && typeof handle === "object" && refreshTimers.delete(handle))) clearTimer(handle);
+		}) as typeof clearTimeout);
+		const sent: { context?: Context; options?: SimpleStreamOptions } = {};
+		const { agent } = scriptedAgent([
+			(stream, signal, context, options) => {
+				sent.context = context;
+				sent.options = options;
+				refusedTurn(stream, signal, context, options);
+			},
+			finish(),
+		]);
+		const s = start({ agent, cacheWarmer: warmer });
+		await run(s, "First request");
+		const proceed = Promise.withResolvers<void>();
+		await claimThatStartsNoRun(s, proceed.promise);
+		if (!sent.context) throw new Error("the refused request was not sent");
+		s.startCacheWarming(MODEL, sent.context, sent.options ?? {});
+		s.markPromptCacheDispatched(sent.context);
+		const armed = [...refreshTimers.values()];
+		expect(armed).toHaveLength(1);
+
+		armed[0]!();
+		for (let tick = 0; tick < 20; tick++) await scheduler.yield();
+		const sentDuringClaim = warmRequests.length;
+		proceed.resolve();
+		await s.waitForIdle();
+
+		expect(sentDuringClaim).toBe(0);
+		expect(s.cacheWarmingStatus).toMatchObject({ state: "inactive", reason: "agent run refused" });
+	});
+
+	const REFUSED_FOLLOW_UP = "Follow-up the person typed whose drain's memory check then refuses it";
+	const LATER_INPUT = "Input the person sent while that memory check waited";
+
+	// Failure mode: the person's next input (a follow-up, or an aside) arrives while the first follow-up's drain has
+	// claimed the agent and its memory check waits; that check then refuses the first one's batch, so the claim starts
+	// no run. The later input and what the refusal held go out in an automatic run. Input that came before the refusal
+	// is spent with the claim it joined: everything waits for the next explicit request, which carries each once. The
+	// held notice is a yield entry, so the drain's first batch is the follow-up whose memory check refuses it.
+	it.each<{ name: string; send: (s: AgentSession) => Promise<unknown> }>([
+		{ name: "a follow-up", send: s => s.followUp(LATER_INPUT, undefined, PERSON) },
+		{ name: "an aside", send: s => s.prompt(LATER_INPUT, { ...PERSON, streamingBehavior: "aside" }) },
+	])(
+		"keeps $name sent during a claim that its own dequeue then refuses for the next explicit request",
+		async ({ send }) => {
+			const contexts: Context[] = [];
+			const { agent, calls } = scriptedAgent([refusedTurn, recorded(contexts, finish())]);
+			const s = start({ agent });
+			registerYieldKind(s, MCP_KIND);
+			await run(s, "First request");
+			s.yieldQueue.enqueue(MCP_KIND, MCP_MARKER);
+			const checking = Promise.withResolvers<void>();
+			const refuse = Promise.withResolvers<void>();
+			vi.spyOn(SessionMemory.prototype, "ensurePublishedMemory").mockImplementationOnce(
+				async (_signal, _prompt, onRefusal) => {
+					checking.resolve();
+					await refuse.promise;
+					onRefusal?.(REFUSAL);
+					throw REFUSAL;
+				},
+			);
+
+			await s.followUp(REFUSED_FOLLOW_UP, undefined, PERSON);
+			await checking.promise;
+			await send(s);
+			refuse.resolve();
+			await s.waitForIdle();
+			expect(calls.count).toBe(1);
+			await s.sendUserMessage(OWN_FOLLOW_UP, { deliverAs: "followUp", origin: "outside" });
+			await s.waitForIdle();
+			const automatic = contexts.slice();
+
+			await run(s, "Next request");
+			expect(automatic.some(context => mentions(context.messages, OWN_FOLLOW_UP))).toBe(true);
+			const held = [REFUSED_FOLLOW_UP, LATER_INPUT, MCP_MARKER];
+			for (const text of held) expect(automatic.some(context => mentions(context.messages, text))).toBe(false);
+			expect(lastRequestCarries(contexts, held).counts).toEqual([1, 1, 1]);
+		},
+	);
+
+	const PROMPT_AFTER_STOPPED_RETRY = "Prompt without authority after the stopped retry";
+
+	// Failure mode: a retry's continuation drops the refused reply as it prepares its run (alone, or with the failed tool
+	// results before it, which a tool replay strips and moves the saved branch off), then an abort stops it before the
+	// run starts; the refusal's record is gone, so a prompt without authority runs. The drop is put back, the refusal
+	// still holds, and the next explicit request carries what it held once.
+	it.each<{ name: string; turns: (contexts: Context[]) => Turn[]; tools: AgentTool[] }>([
+		{ name: "the refused reply", turns: contexts => [refusedTurn, recorded(contexts, finish())], tools: [] },
+		{
+			name: "a failed tool batch and the refused reply after it",
+			turns: contexts => [
+				toolCallTurn([call("call_broken", "broken_tool")]),
+				refusedTurn,
+				recorded(contexts, finish()),
+			],
+			tools: [
+				makeTool("broken_tool", "unused", () => {
+					throw new Error("tool failed");
+				}),
+			],
+		},
+	])("keeps the refusal in force when a retry stops after its preparation dropped $name", async ({ turns, tools }) => {
+		const contexts: Context[] = [];
+		const { agent, calls } = scriptedAgent(turns(contexts), { tools });
+		const s = start({ agent });
+		registerYieldKind(s, MCP_KIND);
+		await run(s, "First request");
+		s.yieldQueue.enqueue(MCP_KIND, MCP_MARKER);
+		const requests = calls.count;
+		const leaf = s.sessionManager.getLeafId();
+		const replaceMessages = Agent.prototype.replaceMessages;
+		let stopping = true;
+		vi.spyOn(Agent.prototype, "replaceMessages").mockImplementation(function (
+			this: Agent,
+			...args: Parameters<Agent["replaceMessages"]>
+		) {
+			replaceMessages.apply(this, args);
+			if (!stopping) return;
+			stopping = false;
+			void s.abort();
+		});
+
+		expect(await s.retry()).toBe(true);
+		await s.waitForIdle();
+		expect(stopping).toBe(false);
+		expect(s.sessionManager.getLeafId()).toBe(leaf);
+		expect(await s.prompt(PROMPT_AFTER_STOPPED_RETRY)).toBe(false);
+		await s.waitForIdle();
+		expect(calls.count).toBe(requests);
+
+		await run(s, "Next request");
+		expect(lastRequestCarries(contexts, [MCP_MARKER, PROMPT_AFTER_STOPPED_RETRY]).counts).toEqual([1, 1]);
+	});
 });

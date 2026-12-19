@@ -345,8 +345,11 @@ export interface TurnRecoveryHost {
 		onError?: (error: unknown) => void;
 		/** An explicit host request, which still runs after an accepted refusal. */
 		explicit?: boolean;
-		/** Runs once the start passed its checks, right before its run claims the agent: a blocked start skips it. */
-		prepareRun?: () => Promise<void>;
+		/**
+		 * Runs once the start passed its checks, before its run claims the agent: a blocked start skips it. It hands each
+		 * change it makes to `record`, which puts that change back if the run then does not start.
+		 */
+		prepareRun?: (record: (restore: () => void) => void) => Promise<void>;
 	}): void;
 	waitForSessionMessagePersistence(message: AssistantMessage): Promise<void>;
 	appendSessionMessage(message: AssistantMessage): void;
@@ -1037,15 +1040,15 @@ export class TurnRecovery {
 
 	/** Prompts after transient overlap with a prior agent run. `onClaimed` fires synchronously
 	 *  right after a successful `agent.prompt` claim (before the run is awaited), letting the
-	 *  caller mark the exact moment its own run went live. `release` runs right before each claim
-	 *  of an idle agent; the hold-again it returns runs when that claim starts no run. */
+	 *  caller mark the exact moment its own run went live. `claim`, when given, makes each claim:
+	 *  it calls the `agent.prompt` call it receives and returns its promise. */
 	promptAgentWithIdleRetry(
 		messages: AgentMessage[],
 		options?: { toolChoice?: ToolChoice },
 		onClaimed?: () => void,
-		release?: () => () => void,
+		claim?: (prompt: () => Promise<void>) => Promise<void>,
 	): Promise<void> {
-		return this.#promptAgentWithIdleRetry(messages, options, onClaimed, release);
+		return this.#promptAgentWithIdleRetry(messages, options, onClaimed, claim);
 	}
 
 	/** Parses provider retry and rate-limit reset hints into a delay. */
@@ -3747,7 +3750,7 @@ export class TurnRecovery {
 		messages: AgentMessage[],
 		options?: { toolChoice?: ToolChoice },
 		onClaimed?: () => void,
-		release?: () => () => void,
+		claim?: (prompt: () => Promise<void>) => Promise<void>,
 	): Promise<void> {
 		const deadline = Date.now() + 30_000;
 		for (;;) {
@@ -3759,19 +3762,17 @@ export class TurnRecovery {
 			// still surfaces at the await below.
 			let claimFailed = false;
 			try {
-				// What the caller releases for its run goes to that run only: a claim that starts no run holds it again.
-				const holdAgain = this.#host.agent.state.isStreaming ? undefined : release?.();
-				const claim = this.#host.agent.prompt(messages, options).then(undefined, error => {
+				const prompt = () => this.#host.agent.prompt(messages, options);
+				const claimed = (claim ? claim(prompt) : prompt()).then(undefined, error => {
 					claimFailed = true;
 					throw error;
 				});
-				if (holdAgain && !this.#host.agent.state.isStreaming) holdAgain();
 				// One microtask turn: an already-rejected promise's reaction
 				// job is queued ahead of this await's continuation, so
 				// `claimFailed` is settled by the time we resume.
 				await Promise.resolve();
 				if (!claimFailed) onClaimed?.();
-				await claim;
+				await claimed;
 				return;
 			} catch (err) {
 				if (!(err instanceof AgentBusyError)) {
@@ -3884,7 +3885,8 @@ export class TurnRecovery {
 		) {
 			return false;
 		}
-		const dropFailedTurn = () => this.#dropFailedTurn(prunedTerminalFailure, replayTools);
+		const dropFailedTurn = (record?: (restore: () => void) => void) =>
+			this.#dropFailedTurn(prunedTerminalFailure, replayTools, record);
 		if (!options?.dropAtRunStart) await dropFailedTurn();
 
 		// Reset retry budget for a fresh attempt
@@ -3901,22 +3903,28 @@ export class TurnRecovery {
 		return true;
 	}
 
-	/** Drops the failed turn a retry re-attempts, or strips only its failed tool results when they can be replayed. */
-	async #dropFailedTurn(prunedTerminalFailure: AssistantMessage | undefined, replayTools: boolean): Promise<void> {
+	/**
+	 * Drops the failed turn a retry re-attempts, or strips only its failed tool results when they can be replayed.
+	 * `record` receives how to put the drop back, for a retry whose run then does not start.
+	 */
+	async #dropFailedTurn(
+		prunedTerminalFailure: AssistantMessage | undefined,
+		replayTools: boolean,
+		record?: (restore: () => void) => void,
+	): Promise<void> {
 		const messages = this.#host.agent.state.messages;
 		const activeTurnEnd = prunedTerminalFailure ? undefined : retryableAssistantTurnEnd(messages);
 		if (activeTurnEnd !== undefined) {
 			const replayStart = replayTools ? toolReplayStart(messages) : undefined;
 			if (replayStart !== undefined) {
-				await this.#stripForToolReplay(messages, replayStart);
+				await this.#stripForToolReplay(messages, replayStart, record);
 			} else {
 				// Remove the failed/aborted assistant message plus its synthetic tool
 				// results (same as auto-retry does before re-attempting), keeping the
 				// trailing context deliveries the continuation is sent with.
-				this.#host.agent.replaceMessages([
-					...messages.slice(0, activeTurnEnd - 1),
-					...messages.slice(conversationEnd(messages)),
-				]);
+				const kept = [...messages.slice(0, activeTurnEnd - 1), ...messages.slice(conversationEnd(messages))];
+				this.#host.agent.replaceMessages(kept);
+				record?.(() => this.#restoreDroppedTurn(messages, kept));
 			}
 		} else if (!prunedTerminalFailure) {
 			// A restored session already dropped the failed assistant turn (and its
@@ -3925,8 +3933,20 @@ export class TurnRecovery {
 			// The boundary is already gone from active context; when the intact
 			// failed batch is still the tail, replay the tools directly.
 			const replayStart = replayTools ? toolReplayStart(messages) : undefined;
-			if (replayStart !== undefined) await this.#stripForToolReplay(messages, replayStart);
+			if (replayStart !== undefined) await this.#stripForToolReplay(messages, replayStart, record);
 		}
+	}
+
+	/**
+	 * Puts back what a retry's drop removed from the active context, in its place: `before` was the context and `kept`
+	 * what the drop left. Once the context no longer starts with `kept`, history was rewritten since, and nothing goes
+	 * back; `branchBack` moves the persisted leaf back first.
+	 */
+	#restoreDroppedTurn(before: readonly AgentMessage[], kept: readonly AgentMessage[], branchBack?: () => void): void {
+		const current = this.#host.agent.state.messages;
+		if (current.length < kept.length || kept.some((message, index) => current[index] !== message)) return;
+		branchBack?.();
+		this.#host.agent.replaceMessages([...before, ...current.slice(kept.length)]);
 	}
 	/**
 	 * Ready a bare resume of the prompt the model still owes a reply — an Esc or
@@ -3955,8 +3975,13 @@ export class TurnRecovery {
 	 * dropped results cannot resurface on reload or pair duplicate toolCallIds
 	 * on replay — then cut the active context to the same point. Trailing eval
 	 * snapshots go too: none may sit between the calls and their re-run results.
+	 * `record` receives how to put the strip back, for a retry whose run then does not start.
 	 */
-	async #stripForToolReplay(messages: readonly AgentMessage[], replayStart: number): Promise<void> {
+	async #stripForToolReplay(
+		messages: readonly AgentMessage[],
+		replayStart: number,
+		record?: (restore: () => void) => void,
+	): Promise<void> {
 		const tail = messages[conversationEnd(messages) - 1];
 		if (tail?.role === "assistant") {
 			try {
@@ -3970,11 +3995,27 @@ export class TurnRecovery {
 		const anchor = messages[replayStart - 1] as AssistantMessage;
 		const branch = this.#host.sessionManager.getBranchView();
 		const anchorEntry = this.#assistantBranchEntry(branch, anchor);
+		const before = this.#host.agent.state.messages;
+		const leaf = this.#host.sessionManager.getLeafId();
 		if (anchorEntry) {
 			this.#host.withBashBranchTransition(() => {
 				this.#host.sessionManager.branch(anchorEntry.id);
 			});
 		}
-		this.#host.agent.replaceMessages(messages.slice(0, replayStart));
+		const kept = messages.slice(0, replayStart);
+		this.#host.agent.replaceMessages(kept);
+		record?.(() => {
+			if (!anchorEntry) {
+				this.#restoreDroppedTurn(before, kept);
+				return;
+			}
+			// The leaf goes back only while nothing was appended under the anchor since the strip.
+			if (leaf === null || this.#host.sessionManager.getLeafId() !== anchorEntry.id) return;
+			this.#restoreDroppedTurn(before, kept, () =>
+				this.#host.withBashBranchTransition(() => {
+					this.#host.sessionManager.branch(leaf);
+				}),
+			);
+		});
 	}
 }

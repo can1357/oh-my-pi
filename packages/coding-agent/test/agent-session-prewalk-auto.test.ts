@@ -573,6 +573,36 @@ describe("AgentSession auto-prewalk", () => {
 			expect(f.requested).toEqual([f.primary.id, f.primary.id, f.primary.id, f.target.id]);
 		});
 
+		// Guard: the refusal stays in force while a drain's claim has not started its run, but that claim's own queued
+		// preparation (its judge here) is the explicit run's start and still runs.
+		it("judges the person's follow-up queued after a refused request as its own task", async () => {
+			const calls = stubJudge([DIRECT, PREWALK]);
+			const refusal = new RangeError("request refused");
+			let refusing = true;
+			const f = createFixture([done("follow-up")], {
+				auto: "suggest",
+				beforeStream: async (_context, options) => {
+					if (!refusing) return;
+					refusing = false;
+					options?.onDispatchRefusal?.(refusal);
+					throw refusal;
+				},
+			});
+			await f.session.prompt("explain the sync engine", { origin: "outside" });
+			await f.session.waitForIdle();
+			expect(f.session.messages.at(-1)).toMatchObject({ role: "assistant", errorDispatchRefused: true });
+
+			await f.session.followUp("fix the cursor next", undefined, { origin: "outside" });
+			await f.session.waitForIdle();
+
+			expect(asked(calls).map(call => call.state.request)).toEqual([
+				"explain the sync engine",
+				"fix the cursor next",
+			]);
+			expect(f.notices).toContain("Auto-prewalk: prewalk 0.90");
+			expect(f.contexts.at(-1)).toContain("fix the cursor next");
+		});
+
 		it.each(refusalRows())(
 			"starts no new judge or request when a live queued preparation refuses with %s while the next task resets",
 			async (_label, refusal) => {
