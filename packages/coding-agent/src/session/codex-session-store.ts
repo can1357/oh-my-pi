@@ -224,7 +224,10 @@ function rolloutId(filePath: string): string {
 }
 
 async function stateDatabasePath(root: string): Promise<string | undefined> {
-	const names = await fs.promises.readdir(root).catch(() => []);
+	const names = await fs.promises.readdir(root).catch(err => {
+		if (!isEnoent(err)) throw err;
+		return [];
+	});
 	return names
 		.map(name => ({ name, version: /^state_(\d+)\.sqlite$/.exec(name) }))
 		.filter(item => item.version !== null)

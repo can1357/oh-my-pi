@@ -20,7 +20,7 @@
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { getAgentDir, getTaskAgentsCachePath, logger } from "@oh-my-pi/pi-utils";
+import { getAgentDir, getTaskAgentsCachePath, isEnoent, logger } from "@oh-my-pi/pi-utils";
 import { isBunTestRuntime } from "@oh-my-pi/pi-utils/env";
 import { isProviderEnabled } from "../capability";
 import type { EffectiveExtensionRoots } from "../capability/types";
@@ -81,7 +81,10 @@ async function loadAgentsFromDir(
 	{ dir, source, pluginRoot, packageRoot }: AgentDirectory,
 	cache: AgentFileCache,
 ): Promise<{ dir: string; agents: AgentDefinition[] }> {
-	const entries = await fs.readdir(dir, { withFileTypes: true }).catch(() => []);
+	const entries = await fs.readdir(dir, { withFileTypes: true }).catch(err => {
+		if (!isEnoent(err)) logger.warn("Failed to read agents directory", { dir, error: err });
+		return [];
+	});
 	const files = entries
 		.filter(entry => (entry.isFile() || entry.isSymbolicLink()) && entry.name.endsWith(".md"))
 		.sort((a, b) => a.name.localeCompare(b.name));

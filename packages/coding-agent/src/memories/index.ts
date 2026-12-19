@@ -1033,7 +1033,10 @@ async function syncPhase2Artifacts(memoryRoot: string, outputs: Stage1OutputRow[
 		await Bun.write(path.join(summariesDir, filename), `${body.trim()}\n`);
 	}
 
-	const currentFiles = await fs.readdir(summariesDir).catch(() => [] as string[]);
+	const currentFiles = await fs.readdir(summariesDir).catch(err => {
+		if (!isEnoent(err)) throw err;
+		return [] as string[];
+	});
 	for (const file of currentFiles) {
 		if (!file.endsWith(".md")) continue;
 		if (keepFiles.has(file)) continue;
@@ -1064,7 +1067,10 @@ function buildRawMemoriesMarkdown(outputs: Stage1OutputRow[]): string {
 
 async function readRolloutSummaries(memoryRoot: string): Promise<string> {
 	const summariesDir = path.join(memoryRoot, "rollout_summaries");
-	const names = await fs.readdir(summariesDir).catch(() => [] as string[]);
+	const names = await fs.readdir(summariesDir).catch(err => {
+		if (!isEnoent(err)) throw err;
+		return [] as string[];
+	});
 	const summaryNames = names.filter(name => name.endsWith(".md")).sort((a, b) => a.localeCompare(b));
 	if (summaryNames.length === 0) return "No rollout summaries yet.";
 
@@ -1199,7 +1205,10 @@ async function applyConsolidation(
 		}
 		await pruneEmptyDirectories(dir);
 	}
-	const dirs = await fs.readdir(skillsDir, { withFileTypes: true }).catch(() => []);
+	const dirs = await fs.readdir(skillsDir, { withFileTypes: true }).catch(err => {
+		if (!isEnoent(err)) throw err;
+		return [];
+	});
 	for (const dirent of dirs) {
 		if (!dirent.isDirectory()) continue;
 		if (keep.has(dirent.name)) continue;
@@ -1208,7 +1217,10 @@ async function applyConsolidation(
 }
 
 async function listRelativeFiles(rootDir: string, prefix = ""): Promise<string[]> {
-	const entries = await fs.readdir(rootDir, { withFileTypes: true }).catch(() => []);
+	const entries = await fs.readdir(rootDir, { withFileTypes: true }).catch(err => {
+		if (!isEnoent(err)) throw err;
+		return [];
+	});
 	const files: string[] = [];
 	for (const entry of entries) {
 		const relative = prefix ? `${prefix}/${entry.name}` : entry.name;
@@ -1222,12 +1234,18 @@ async function listRelativeFiles(rootDir: string, prefix = ""): Promise<string[]
 }
 
 async function pruneEmptyDirectories(rootDir: string): Promise<void> {
-	const entries = await fs.readdir(rootDir, { withFileTypes: true }).catch(() => []);
+	const entries = await fs.readdir(rootDir, { withFileTypes: true }).catch(err => {
+		if (!isEnoent(err)) throw err;
+		return [];
+	});
 	for (const entry of entries) {
 		if (!entry.isDirectory()) continue;
 		const child = path.join(rootDir, entry.name);
 		await pruneEmptyDirectories(child);
-		const childEntries = await fs.readdir(child).catch(() => []);
+		const childEntries = await fs.readdir(child).catch(err => {
+			if (!isEnoent(err)) throw err;
+			return [];
+		});
 		if (childEntries.length === 0) {
 			await fs.rm(child, { recursive: true, force: true });
 		}
