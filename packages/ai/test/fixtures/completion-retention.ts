@@ -80,7 +80,9 @@ await response.drained.promise;
 // WeakRef targets may stay alive through the turn that created them, so collect
 // on a bounded number of separate event-loop turns before reporting a leak.
 for (let turn = 0; turn < 3; turn++) {
-	await new Promise<void>(resolve => setImmediate(resolve));
+	const { promise, resolve } = Promise.withResolvers<void>();
+	setImmediate(resolve);
+	await promise;
 	Bun.gc(true);
 }
 assert.equal(settled, false, "completion settled before the producer sent a terminal event");
