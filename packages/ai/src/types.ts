@@ -672,6 +672,8 @@ export interface StreamOptions {
 	 */
 	frequencyPenalty?: number;
 	maxTokens?: number;
+	/** @internal Estimated occupancy of the input used to fit this request's output cap. */
+	estimatedPromptTokens?: number;
 	signal?: AbortSignal;
 	/**
 	 * OpenAI chat-completions HTTP attempt budget. When set, transient provider

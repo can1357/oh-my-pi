@@ -4,6 +4,7 @@
 
 ### Added
 
+- Added `/login subq` for SubQ API keys; the probe makes one Snap decision because SubQ's model listing is public ([#21959](https://github.com/can1357/oh-my-pi/pull/21959) by [@pbondoer](https://github.com/pbondoer), continued in [#22535](https://github.com/can1357/oh-my-pi/pull/22535) by [@abilliontokens](https://github.com/abilliontokens))
 - Agent Hub's `/` filter also matches each agent's task summary ([#23147](https://github.com/can1357/oh-my-pi/pull/23147) by [@Yahiro025](https://github.com/Yahiro025)).
 - RPC `get_state` reports whether the advisor is on (`advisorEnabled`) and lists each advisor with its status and model (`advisors`), so clients can show an advisor that settings turn on by default; an entry with `model` has a live runtime attached ([#23206](https://github.com/can1357/oh-my-pi/pull/23206) by [@pasquale95](https://github.com/pasquale95))
 - RPC hosts can switch plan mode with `/plan on`, `/plan off` and `/plan <task>`, read it as `planModeEnabled` in `get_state`, and approve plans through an approval select that names the plan file. ACP clients can also switch plan mode with `/plan` ([#23176](https://github.com/can1357/oh-my-pi/pull/23176) by [@pasquale95](https://github.com/pasquale95))
@@ -19,6 +20,9 @@
 
 ### Fixed
 
+- Spotlight cuts of Markdown tables in tool output show the rows the call asked about, each under its table's title and column names, instead of filling the window with repeated column-name rows; that structure now counts against the cut's size.
+- Fixed `--mode json` ending the run on a transient provider error after the reply streamed text; the turn now retries ([#22088](https://github.com/can1357/oh-my-pi/pull/22088) by [@abilliontokens](https://github.com/abilliontokens))
+- Long GPT-6.3 Astra sessions on Amazon Bedrock reserve more output headroom and can auto-compact after a near-window validation failure instead of repeating the same 400 ([#23407](https://github.com/can1357/oh-my-pi/issues/23407)).
 - Edit headers (`@@:open`, `@@:find`, `@@:rep` …) that the model copies from a file, page or message into an edit are written as text instead of opening another file or starting another operation, with every model (reported by [@radkawar](https://github.com/radkawar)).
 - A collab guest no longer runs turns of its own: scheduled prompts in the host's transcript, `/btw` and continue/retry stay with the host, so the guest's credentials never reach the host's model endpoint.
 - Page data shaped like a serialized function (`{__omp_fn: …}`) passed back to a browser or computer helper is treated as data instead of being compiled in omp's process.

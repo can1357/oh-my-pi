@@ -147,6 +147,7 @@ export const AXES: Readonly<Record<string, AxisDef>> = {
 	]),
 	"reasoning-effort-map": wire("reasoningEffortMap", OAI, "object"),
 	"reasoning-opaque-replay": wire("reasoningOpaqueReplay", ["openai"]),
+	"encrypted-reasoning-trace": wire("encryptedReasoningTrace", ["openai"]),
 	"replay-reasoning-content": wire("replayReasoningContent", ["openai"]),
 	"synthetic-reasoning-content-fallback": wire("syntheticReasoningContentFallback", ["openai"]),
 	"requires-assistant-after-tool-result": wire("requiresAssistantAfterToolResult", ["openai"]),
@@ -392,6 +393,8 @@ export const AXES: Readonly<Record<string, AxisDef>> = {
 		shape: "scalar",
 		values: [true, false],
 	},
+	/** Tokens reserved when fitting a request's output cap against the advertised window. */
+	"output-fit-headway": { key: "outputFitHeadway", set: "catalog", shape: "scalar" },
 	/**
 	 * The model's input classifier refuses requests that reproduce assistant
 	 * reasoning as quoted text (`reasoning_extraction`), so reasoning must not
