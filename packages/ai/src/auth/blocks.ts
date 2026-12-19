@@ -443,18 +443,41 @@ export class CredentialBlocks implements BlocksApi {
 		return blocks;
 	}
 
-	/** Explain a restricted pool with an org rejection and no unblocked account. */
+	#isAuthOrPolicyBlocked(
+		credentialId: number,
+		providerKey: string,
+		requestScopes: readonly string[],
+		persistedScopes: PersistedBlockScopes,
+	): boolean {
+		return (
+			this.#exactBlockedUntil(credentialId, providerKey, AUTH_BLOCK_SCOPE, persistedScopes) !== undefined ||
+			this.#exactBlockedUntil(credentialId, providerKey, OAUTH_REFRESH_FAILURE_BLOCK_SCOPE, persistedScopes) !==
+				undefined ||
+			this.#exactBlockedUntil(credentialId, providerKey, ACCOUNT_POLICY_BLOCK_SCOPE, persistedScopes) !==
+				undefined ||
+			requestScopes.some(
+				scope =>
+					scope.startsWith(MODEL_ACCOUNT_POLICY_BLOCK_SCOPE_PREFIX) &&
+					this.#exactBlockedUntil(credentialId, providerKey, scope, persistedScopes) !== undefined,
+			)
+		);
+	}
+
+	/** Explain a blocked pool that includes at least one OAuth organization rejection. */
 	describeOrgPolicyPoolExhaustion(
 		provider: string,
 		sessionId: string | undefined,
 		affinity: SessionAffinity,
 		requestScopes: readonly string[],
+		options?: { includeUnrestricted?: boolean },
 	): string | undefined {
-		if (!affinity.isRestricted(provider, sessionId)) return undefined;
+		const restricted = affinity.isRestricted(provider, sessionId);
+		if (!restricted && !options?.includeUnrestricted) return undefined;
 		const providerKey = providerTypeKey(provider, "oauth");
 		const reasons: string[] = [];
 		let hasOrgRejection = false;
 		for (const { id, credential } of this.#deps.pool.entries(provider)) {
+			if (credential.type !== "oauth") continue;
 			if (!affinity.allows(provider, sessionId, credential)) continue;
 			const scopes = this.#readPersistedCredentialBlockScopes(id, providerKey);
 			const orgRejection = this.#exactBlockedUntil(id, providerKey, OAUTH_ORG_POLICY_BLOCK_SCOPE, scopes);
@@ -463,24 +486,63 @@ export class CredentialBlocks implements BlocksApi {
 			const label = sanitizeText(resolveCredentialIdentityKey(provider, credential) ?? `credential ${id}`);
 			if (orgRejection !== undefined) {
 				hasOrgRejection = true;
-				reasons.push(`${label} rejected by org policy`);
-			} else {
-				const authOrPolicyBlock =
-					this.#exactBlockedUntil(id, providerKey, AUTH_BLOCK_SCOPE, scopes) !== undefined ||
-					this.#exactBlockedUntil(id, providerKey, OAUTH_REFRESH_FAILURE_BLOCK_SCOPE, scopes) !== undefined ||
-					this.#exactBlockedUntil(id, providerKey, ACCOUNT_POLICY_BLOCK_SCOPE, scopes) !== undefined ||
-					requestScopes.some(
-						scope =>
-							scope.startsWith(MODEL_ACCOUNT_POLICY_BLOCK_SCOPE_PREFIX) &&
-							this.#exactBlockedUntil(id, providerKey, scope, scopes) !== undefined,
-					);
-				const reason = authOrPolicyBlock ? "blocked" : "usage-limited";
-				reasons.push(`${label} ${reason} until ${new Date(until).toISOString()}`);
+				reasons.push(
+					restricted
+						? `${label} rejected by org policy`
+						: `${label} rejected by org policy until ${new Date(orgRejection).toISOString()}`,
+				);
+				continue;
 			}
+			const reason = this.#isAuthOrPolicyBlocked(id, providerKey, requestScopes, scopes)
+				? "blocked"
+				: "usage-limited";
+			reasons.push(`${label} ${reason} until ${new Date(until).toISOString()}`);
 		}
-		return hasOrgRejection
+		if (!hasOrgRejection) return undefined;
+		return restricted
 			? `All accounts allowed by the session OAuth account pool for ${provider} are unusable: ${reasons.join("; ")}`
-			: undefined;
+			: `All stored OAuth accounts for ${provider} are unusable: ${reasons.join("; ")}. Re-run /login to retry an org-policy-blocked account.`;
+	}
+
+	/** Explain an explicit session pin rejected by org policy when no unblocked sibling can serve. */
+	describeExplicitPinOrgPolicyExclusion(
+		provider: string,
+		credentialId: number,
+		sessionId: string | undefined,
+		affinity: SessionAffinity,
+		requestScopes: readonly string[],
+	): string | undefined {
+		const providerKey = providerTypeKey(provider, "oauth");
+		const entry = this.#deps.pool
+			.entries(provider)
+			.find(candidate => candidate.id === credentialId && candidate.credential.type === "oauth");
+		if (!entry) return undefined;
+		const pinnedScopes = this.#readPersistedCredentialBlockScopes(entry.id, providerKey);
+		const orgRejection = this.#exactBlockedUntil(entry.id, providerKey, OAUTH_ORG_POLICY_BLOCK_SCOPE, pinnedScopes);
+		if (orgRejection === undefined) return undefined;
+		const pinnedLabel = sanitizeText(
+			resolveCredentialIdentityKey(provider, entry.credential) ?? `credential ${entry.id}`,
+		);
+		const siblingReasons: string[] = [];
+		for (const { id, credential } of this.#deps.pool.entries(provider)) {
+			if (id === entry.id || credential.type !== "oauth") continue;
+			if (!affinity.allows(provider, sessionId, credential)) continue;
+			const scopes = this.#readPersistedCredentialBlockScopes(id, providerKey);
+			const siblingOrgRejection = this.#exactBlockedUntil(id, providerKey, OAUTH_ORG_POLICY_BLOCK_SCOPE, scopes);
+			const until = siblingOrgRejection ?? this.#blockedUntilById(id, providerKey, requestScopes, scopes);
+			if (until === undefined) continue;
+			const label = sanitizeText(resolveCredentialIdentityKey(provider, credential) ?? `credential ${id}`);
+			if (siblingOrgRejection !== undefined) {
+				siblingReasons.push(`${label} rejected by org policy until ${new Date(siblingOrgRejection).toISOString()}`);
+				continue;
+			}
+			const reason = this.#isAuthOrPolicyBlocked(id, providerKey, requestScopes, scopes)
+				? "blocked"
+				: "usage-limited";
+			siblingReasons.push(`${label} ${reason} until ${new Date(until).toISOString()}`);
+		}
+		const siblingSuffix = siblingReasons.length > 0 ? ` Other accounts: ${siblingReasons.join("; ")}.` : "";
+		return `Pinned OAuth account ${pinnedLabel} for ${provider} is rejected by org policy until ${new Date(orgRejection).toISOString()}.${siblingSuffix} Re-run /login to retry it or unpin the session.`;
 	}
 
 	/**
