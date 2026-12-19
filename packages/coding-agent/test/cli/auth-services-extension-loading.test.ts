@@ -1,8 +1,9 @@
 import { afterEach, expect, test } from "bun:test";
-import { AuthStorage, getOAuthProviders } from "@oh-my-pi/pi-ai";
+import { AuthStorage, getOAuthProviders, type OAuthCredential, SqliteAuthCredentialStore } from "@oh-my-pi/pi-ai";
+import { AuthBrokerClient, AuthBrokerRefresher, startAuthBroker } from "@oh-my-pi/pi-ai/auth-broker";
 import { unregisterOAuthProvider } from "@oh-my-pi/pi-ai/oauth";
 import { TempDir } from "@oh-my-pi/pi-utils";
-import { loadBrokerExtensionProviders } from "../../src/cli/auth-broker-cli";
+import { createBrokerAuthStorage, loadBrokerExtensionProviders } from "../../src/cli/auth-broker-cli";
 import {
 	createGatewayModelRegistry,
 	gatewayRoutableModels,
@@ -14,14 +15,18 @@ import { Settings } from "../../src/config/settings";
 
 const PROVIDER = "acme-login";
 const CONFIGURED_PROVIDER = "acme-configured";
+const BEARER = "broker-ext-token";
 
 afterEach(() => {
 	unregisterOAuthProvider(PROVIDER);
 	unregisterOAuthProvider(CONFIGURED_PROVIDER);
 });
 
-/** An extension provider with one chat model and an OAuth login. */
-async function writeProviderExtension(dir: TempDir, provider = PROVIDER): Promise<string> {
+/**
+ * An extension provider with one chat model and an OAuth login, refreshed only behind a request when
+ * `refreshOnUseOnly` is set.
+ */
+async function writeProviderExtension(dir: TempDir, provider = PROVIDER, refreshOnUseOnly = false): Promise<string> {
 	const file = dir.join(`${provider}.ts`);
 	await Bun.write(
 		file,
@@ -39,7 +44,9 @@ async function writeProviderExtension(dir: TempDir, provider = PROVIDER): Promis
 		}],
 		oauth: {
 			name: "Acme",
+			refreshOnUseOnly: ${refreshOnUseOnly},
 			login: async () => { throw new Error("no login in tests"); },
+			refreshToken: async credentials => ({ ...credentials, access: "fresh-access", expires: Date.now() + 3_600_000 }),
 		},
 	});
 }
@@ -47,6 +54,33 @@ async function writeProviderExtension(dir: TempDir, provider = PROVIDER): Promis
 	);
 	return file;
 }
+
+test("the broker sweep skips an extension login that refreshes only on use", async () => {
+	using dir = TempDir.createSync("omp-broker-ext-on-use-");
+	const extension = await writeProviderExtension(dir, PROVIDER, true);
+	const store = await SqliteAuthCredentialStore.open(dir.join("broker.db"));
+	const storage = createBrokerAuthStorage(store);
+	await storage.credentials.reload();
+	await storage.credentials.set(PROVIDER, {
+		type: "oauth",
+		access: "stale-access",
+		refresh: "first-refresh",
+		expires: Date.now() + 60_000,
+	} as OAuthCredential);
+	await loadBrokerExtensionProviders(Settings.isolated(), { extensions: [extension], noExtensions: true }, storage);
+	const handle = startAuthBroker({ storage, bind: "127.0.0.1:0", bearerTokens: [BEARER] });
+	try {
+		await new AuthBrokerRefresher({ storage }).tick();
+		const result = await new AuthBrokerClient({ url: handle.url, token: BEARER }).fetchSnapshot();
+		if (result.status !== 200) throw new Error("expected a snapshot");
+		expect(storage.credentials.get(PROVIDER)).toMatchObject({ access: "stale-access" });
+		expect(result.snapshot.credentials.find(entry => entry.provider === PROVIDER)?.rotatesInMs).toBeNull();
+	} finally {
+		await handle.close();
+		storage.close();
+		store.close();
+	}
+});
 
 test("the gateway serves the models of an extension provider it holds a login for", async () => {
 	using dir = TempDir.createSync("omp-gateway-ext-models-");
