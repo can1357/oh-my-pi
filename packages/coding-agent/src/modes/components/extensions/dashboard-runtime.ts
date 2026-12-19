@@ -72,8 +72,9 @@ export function createExtensionDashboardRuntime(options: {
 		async persistMcpToggle(name, enabled, sourcePath) {
 			await setMcpServerEnabled({
 				userPath: getMCPConfigPath("user", cwd),
-				projectPath: cfgMcpEnableProjectConfig.get(settings) ? getMCPConfigPath("project", cwd) : undefined,
-				sourcePath,
+				projectPath: getMCPConfigPath("project", cwd),
+				enableProjectConfig: cfgMcpEnableProjectConfig.get(settings),
+				sourcePath: sourcePath ?? null,
 				name,
 				enabled,
 			});
