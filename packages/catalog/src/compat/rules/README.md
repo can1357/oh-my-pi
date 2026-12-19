@@ -466,7 +466,7 @@ Provider displays — login success lines, model picker provider scopes, logout 
 
 Login kinds:
 
-- `login "api-key" { auth-url "…"; instructions "…"; prompt "…" placeholder="…"; empty-fallback "…"; normalize "strip-bearer"; validate … }` — `validate "chat-completions" base-url= model= tolerate-model-denied= max-tokens-field= max-tokens=`, `validate "anthropic-messages" base-url= model=`, or `validate "models-endpoint" url= model= base-url-env= base-url-path= base-url-append= headers-hook=` (`model=` requires that id in the response roster, proving plan entitlement; `base-url-path`, default `/models`, is appended to the `base-url-env` value and needs it; `base-url-append` ensures a path segment on that value first, e.g. `/v1` for bases that may be bare origins); all accept `label=` (error-message label, defaults to `name`), `optional=#true` (only auth failures reject), and `trust-forbidden=#true` (requires `optional=#true`; a 403 no longer rejects, so only a 401 does).
+- `login "api-key" { auth-url "…"; instructions "…"; prompt "…" placeholder="…"; empty-fallback "…"; normalize "strip-bearer"; validate … }` — `validate "chat-completions" base-url= model= tolerate-model-denied= max-tokens-field= max-tokens=`, `validate "anthropic-messages" base-url= model=`, `validate "systemone" url= model=`, or `validate "models-endpoint" url= model= base-url-env= base-url-path= base-url-append= headers-hook=` (`model=` requires that id in the response roster, proving plan entitlement; `base-url-path`, default `/models`, is appended to the `base-url-env` value and needs it; `base-url-append` ensures a path segment on that value first, e.g. `/v1` for bases that may be bare origins); all accept `label=` (error-message label, defaults to `name`), `optional=#true` (only auth failures reject), and `trust-forbidden=#true` (requires `optional=#true`; a 403 no longer rejects, so only a 401 does).
 - `login "oauth-code" { … }` as above; `token`/`refresh` `params` string values may use `{code}`, `{state}`, `{redirect_uri}`, `{code_verifier}`, `{client_id}`, `{client_secret}`, `{refresh_token}`, `{scope}`, and a numeric value (`expires_in 31536000`) is sent as a JSON number; the standard grant parameters are sent unless `standard=#false`.
 - `login "device-code" { client-id …; base-url "…"; scopes …; headers-hook "…"; device url="{base}/…" body="form" { params {…} headers {…} }; token url="…" url-hook="…"; response user-code= device-code= verification-uri= verification-uri-complete= interval= expires-in=; instructions "Enter code: {user_code}"; credential {…}; userinfo …; after-exchange hook=… }`.
 - `login "custom" hook="name"` — the whole flow is a named `@oh-my-pi/pi-ai` hook (`src/registry/hooks/custom.ts`).
@@ -485,7 +485,7 @@ provider "sakana" {
         env "SAKANA_BASE_URL"                     // discovery, usages, search); optional override env
     }
     reported-cost "total"                       // usage.cost in USD; "credits" adds upstream BYOK spend
-    dynamic-models-authoritative #true            // discovery replaces bundled rows
+    dynamic-models-authoritative #true            // replaces bundled chat rows; add runners=#true to replace non-chat rows too
     allow-unauthenticated #true                   // runtime manager without a key
     skip-cross-provider-reference-fills #true     // generator never backfills from same-id rows elsewhere
     keep-bundled-names #true                      // discovery never renames a bundled row

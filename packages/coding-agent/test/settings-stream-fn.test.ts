@@ -1,16 +1,28 @@
 import { describe, expect, it } from "bun:test";
 import type { StreamFn } from "@oh-my-pi/pi-agent-core";
-import { type Context, type Model, type SimpleStreamOptions, streamSimple } from "@oh-my-pi/pi-ai";
+import {
+	type AssistantMessage,
+	type Context,
+	type Model,
+	type SimpleStreamOptions,
+	streamSimple,
+} from "@oh-my-pi/pi-ai";
 import { AuthGatewayTunnel, AuthGatewayTunnelSocket } from "@oh-my-pi/pi-ai/auth-gateway";
+import { isContextOverflow } from "@oh-my-pi/pi-ai/error";
 import { TUNNEL_SUBPROTOCOL } from "@oh-my-pi/pi-ai/providers/delta-tunnel-frame";
 import { configureProviderStoreResponses } from "@oh-my-pi/pi-ai/providers/openai-responses-state";
 import type { FetchImpl } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
+import { isRecord } from "@oh-my-pi/pi-utils";
 import { bindEffects } from "@oh-my-pi/pi-coding-agent/config/registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { cfgProvidersMuseCodeStoreResponses } from "@oh-my-pi/pi-coding-agent/session/settings";
+import {
+	cfgProvidersKimiApiFormat,
+	cfgProvidersMuseCodeStoreResponses,
+	cfgThinkingBudgetsLow,
+} from "@oh-my-pi/pi-coding-agent/session/settings";
 import {
 	createSettingsAwareStreamFn,
 	resolveWebsocketPreference,
@@ -99,6 +111,35 @@ function replayedReasoningContext(producer: Model): Context {
 }
 
 describe("createSettingsAwareStreamFn", () => {
+	it("sends configured thinking budgets and Kimi format when the caller omits them", () => {
+		// Advisor reviews use this wrapper. Schema defaults must not ride along: an
+		// unset effort stays absent so the model keeps its own budget (Gemini 2.5 Pro
+		// high is 32,768 in the catalog, 16,384 in the settings default).
+		const settings = Settings.isolated({});
+		const { fn, calls } = captureBase();
+		const wrapped = createSettingsAwareStreamFn(settings, fn);
+
+		wrapped(stubModel, stubContext, { apiKey: "k" });
+		expect(calls[0]?.options?.thinkingBudgets).toBeUndefined();
+		expect(calls[0]?.options?.kimiApiFormat).toBeUndefined();
+
+		cfgThinkingBudgetsLow.set(settings, 777);
+		cfgProvidersKimiApiFormat.set(settings, "openai");
+		wrapped(stubModel, stubContext, undefined);
+		expect(calls[1]?.options?.thinkingBudgets).toEqual({ low: 777 });
+		expect(calls[1]?.options?.kimiApiFormat).toBe("openai");
+
+		// A caller-supplied value replaces the setting, including a zeroed cache-warm budget.
+		wrapped(stubModel, stubContext, { thinkingBudgets: { high: 0 }, kimiApiFormat: "anthropic" });
+		expect(calls[2]?.options?.thinkingBudgets).toEqual({ high: 0 });
+		expect(calls[2]?.options?.kimiApiFormat).toBe("anthropic");
+
+		cfgProvidersKimiApiFormat.set(settings, "auto");
+		wrapped(stubModel, stubContext, { thinkingBudgets: undefined });
+		expect(calls[3]?.options?.thinkingBudgets).toEqual({ low: 777 });
+		expect(calls[3]?.options?.kimiApiFormat).toBeUndefined();
+	});
+
 	it("keeps the WebSocket setting exclusive to Codex", () => {
 		for (const setting of ["auto", "on", "off"] as const) {
 			const settings = Settings.isolated({ "providers.openaiWebsockets": setting });
@@ -203,6 +244,54 @@ describe("createSettingsAwareStreamFn", () => {
 		expect(promptTokens + (fitted ?? Number.POSITIVE_INFINITY)).toBeLessThanOrEqual(1_000_000);
 		// A prompt that leaves room keeps the transport's own default.
 		expect(calls[1]?.options?.maxTokens).toBeUndefined();
+	});
+
+	it("reserves Bedrock Astra framing room and lets an opaque near-window 400 trigger compaction", async () => {
+		const model = getBundledModel("amazon-bedrock", "us.openai.gpt-6.3-astra");
+		const previous: AssistantMessage = {
+			role: "assistant",
+			api: model.api,
+			provider: model.provider,
+			model: model.id,
+			content: [{ type: "text", text: "Done." }],
+			timestamp: 1,
+			stopReason: "stop",
+			usage: {
+				input: 931_829,
+				output: 1_206,
+				totalTokens: 933_035,
+				cacheRead: 0,
+				cacheWrite: 0,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+			},
+		};
+		const realPromptTokens = 937_700;
+		const context: Context = {
+			messages: [
+				{ role: "user", content: "previous turn", timestamp: 0 },
+				previous,
+				{ role: "user", content: "x".repeat(4_500 * 4), timestamp: 2 },
+			],
+		};
+		const wrapped = createSettingsAwareStreamFn(Settings.isolated());
+		const stream = await wrapped(model, context, {
+			apiKey: "test-token",
+			fetch: async (_url, init) => {
+				const body = await new Response(init?.body).json();
+				const config = isRecord(body) ? body.inferenceConfig : undefined;
+				if (!isRecord(config) || typeof config.maxTokens !== "number") {
+					throw new Error("Missing inferenceConfig.maxTokens on the Bedrock request");
+				}
+				expect(realPromptTokens + config.maxTokens).toBeLessThan(1_048_576);
+				return Response.json(
+					{ message: "The model returned the following errors: The provided request is not valid" },
+					{ status: 400 },
+				);
+			},
+		});
+		const result = await stream.result();
+		expect(result.errorStatus).toBe(400);
+		expect(isContextOverflow(result, model.contextWindow ?? undefined)).toBe(true);
 	});
 
 	it("fits the output cap at the called model's prices, not an earlier model's", () => {
