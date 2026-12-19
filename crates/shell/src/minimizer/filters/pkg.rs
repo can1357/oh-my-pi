@@ -657,15 +657,16 @@ fn is_audit_or_security_summary(line: &str) -> bool {
 }
 
 fn is_error_or_summary(line: &str) -> bool {
-	let lower = line.to_ascii_lowercase();
-	lower.contains("error")
-		|| lower.contains("failed")
-		|| lower.contains("warning")
-		|| lower.contains("vulnerab")
-		|| lower.contains("audited")
-		|| lower.contains("found ")
-		|| lower.contains("success")
-		|| lower.contains("complete")
+	primitives::with_ascii_lowercase(line, |lower| {
+		lower.contains("error")
+			|| lower.contains("failed")
+			|| lower.contains("warning")
+			|| lower.contains("vulnerab")
+			|| lower.contains("audited")
+			|| lower.contains("found ")
+			|| lower.contains("success")
+			|| lower.contains("complete")
+	})
 }
 
 #[cfg(test)]
