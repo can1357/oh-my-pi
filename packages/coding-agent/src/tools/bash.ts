@@ -9,7 +9,7 @@ import {
 	formatTimeoutNotice,
 	WALL_TIME_NOTICE_MIN_MS,
 } from "./details/bash";
-import { persistedShellTrace } from "./shell-viz";
+import { persistedShellTrace, ShellTraceWireEmitter } from "./shell-viz";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -1756,11 +1756,15 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		const notices = [...(options.notices ?? [])];
 		const toolCommandRecorder = new ToolCommandRecorder();
 		const access = new BashRunAccess();
-		// The run's live trace; cleared once the result carries the final bounded snapshot.
+		// The run's live trace; the full snapshot stays here for local consumers (`proc://`, job listings)
+		// and is cleared once the result carries the final bounded snapshot. The wire frame takes the
+		// bounded form from the emitter instead, so the RPC frame — not the local view — is capped.
 		let liveTrace: ShellTrace | undefined;
-		// Every frame of a live run carries its latest trace and its tool command dispatches so far.
+		const wireTrace = new ShellTraceWireEmitter();
+		// Every frame of a live run carries its latest bounded trace and its tool command dispatches so far.
 		const withLiveDetails = (details: BashProgressDetails): BashProgressDetails => {
-			const withTrace = liveTrace && details.trace === undefined ? { ...details, trace: liveTrace } : details;
+			const frameTrace = details.trace === undefined ? wireTrace.attach() : undefined;
+			const withTrace = frameTrace ? { ...details, trace: frameTrace } : details;
 			return {
 				...withTrace,
 				...toolCommandRecorder.details(),
@@ -1894,8 +1898,10 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 						},
 						onTrace: cfgDisplayShellVisualization.get(this.session.settings)
 							? trace => {
-									liveTrace = (toolSecrets?.transformResult({ content: [], details: trace }, "bash").details ??
+									const shaped = (toolSecrets?.transformResult({ content: [], details: trace }, "bash").details ??
 										trace) as ShellTrace;
+									liveTrace = shaped;
+									wireTrace.update(shaped);
 									void report(latestText, {
 										output: latestText,
 										async: { state: "running", jobId, type: "bash" },
@@ -2740,17 +2746,20 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		const toolCommandRecorder = new ToolCommandRecorder();
 		const access = new BashRunAccess();
 		let preview = "";
-		let trace: ShellTrace | undefined;
+		// The foreground card's wire trace: bounded and change-gated like the background job's frames.
+		const wireTrace = new ShellTraceWireEmitter();
 		const emitFrame = onUpdate
-			? () =>
-					onUpdate({
+			? () => {
+					const frameTrace = wireTrace.attach();
+					return onUpdate({
 						content: [{ type: "text", text: preview }],
 						details: {
-							...(trace ? { trace } : {}),
+							...(frameTrace ? { trace: frameTrace } : {}),
 							...toolCommandRecorder.details(),
 							...access.access(toolCommandRecorder.list()),
 						},
-					})
+					});
+				}
 			: undefined;
 		const result: BashResult | BashInteractiveResult = interactiveUi
 			? await this.#runOnTerminal(interactiveUi, {
@@ -2822,7 +2831,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 					onTrace:
 						emitFrame && cfgDisplayShellVisualization.get(this.session.settings)
 							? next => {
-									trace = next;
+									wireTrace.update(next);
 									emitFrame();
 								}
 							: undefined,
