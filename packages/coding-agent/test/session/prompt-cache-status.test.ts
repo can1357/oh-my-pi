@@ -1,6 +1,13 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import { ThinkingLevel, wireModelKey } from "@oh-my-pi/pi-agent-core";
-import type { AssistantMessage, Message, Model, StopReason, Usage } from "@oh-my-pi/pi-ai";
+import {
+	type AssistantMessage,
+	createAssistantMessageEventStream,
+	type Message,
+	type Model,
+	type StopReason,
+	type Usage,
+} from "@oh-my-pi/pi-ai";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
@@ -420,6 +427,35 @@ describe("AgentSession prompt-cache status", () => {
 
 			refresh(usage({}), { sentAt: Date.now(), hit: false });
 			expectStatus(Date.now(), { state: "cold", reason: { kind: "refresh-missed" } });
+		});
+
+		it("infers the 1h tier an OAuth seat writes through a custom api that sends Anthropic Messages", () => {
+			harness.registry.registerProvider("acme-relay", {
+				baseUrl: "http://127.0.0.1:9/v1",
+				apiKey: "sk-acme",
+				api: "acme-relay-api",
+				streamSimple: () => createAssistantMessageEventStream(),
+				models: [
+					{
+						id: "claude-relayed",
+						name: "Claude (relayed)",
+						wireApi: "anthropic-messages",
+						// What a relay to Anthropic's one-hour cache declares; the wire's compat record honors it.
+						compat: { supportsLongCacheRetention: true },
+						reasoning: false,
+						input: ["text"],
+						cost: { input: 3, output: 15, cacheRead: 0.3, cacheWrite: 3.75 },
+						contextWindow: 200_000,
+						maxTokens: 8192,
+					},
+				],
+			});
+			const relayed = harness.registry.find("acme-relay", "claude-relayed")!;
+			vi.spyOn(harness.registry, "isUsingOAuth").mockReturnValue(true);
+			createSession(relayed);
+			// No per-TTL split in the reply: the tier is the one the OAuth seat asks for by default.
+			session.sessionManager.appendMessage(reply(relayed, usage({ cacheWrite: 50_000 })));
+			expectStatus(Date.now() + 1, { state: "warm", inferred: true, tier: "long" });
 		});
 	});
 });

@@ -4,7 +4,7 @@
 
 ### Added
 
-- `Model.wireApi` names the built-in api whose request shape a custom-api model's requests take, and `modelWireApi()` resolves it (falling back to `api`) ([#23412](https://github.com/can1357/oh-my-pi/pull/23412) by [@Xytronix](https://github.com/Xytronix)).
+- `Model.wireApi` names the built-in api whose request shape a custom-api model's requests take, its `compat` resolves as that wire's record, and `modelWireApi()` resolves the wire (falling back to `api`) ([#23412](https://github.com/can1357/oh-my-pi/pull/23412) by [@Xytronix](https://github.com/Xytronix)).
 - Added Gemini Helium (`gemini-helium`, temporary alias `gemini-4-helium`) to the Google, Google AI Ultra, and Antigravity CLI rosters, with text and image input, tool support, 1M context, and a `minimal`-to-`xhigh` thinking ladder defaulting to `high`
 - Added an opt-in TypeSafe Jev 1.16 judge (`typesafe/jev-1.16.0`) with native image input, priced at TypeSafe's introductory rate until 2027-01-01; the default judge chain is unchanged ([#23267](https://github.com/can1357/oh-my-pi/pull/23267) by [@xiyihan0](https://github.com/xiyihan0)).
 

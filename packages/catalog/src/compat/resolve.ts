@@ -1519,6 +1519,29 @@ export function resolveModelPolicy(input: ModelSpec<Api>): ResolvedModelPolicy<A
 	const facts = new IdentityFacts(identity);
 	const target = buildResolveTarget(spec, identity);
 	const axes = resolveCascade(target);
+	const compat = resolveCompat(spec, identity, facts, axes);
+	return {
+		identity,
+		compat,
+		thinking: resolveThinkingPolicy(spec, facts, axes, compat),
+		catalog: axes.catalog,
+	};
+}
+
+/**
+ * The compat record a request for `input` is built with. A custom api that sends a built-in wire
+ * ({@link ModelSpec.wireApi}) resolves the wire's record under the wire's rules, as a built-in model on that wire
+ * at the same base URL would, so `compat` overrides authored for it apply.
+ */
+function resolveCompat(
+	input: ModelSpec<Api>,
+	identity: ModelIdentity,
+	facts: IdentityFacts,
+	ownAxes: ResolvedAxes,
+): CompatOf<Api> {
+	const wireApi = input.wireApi !== input.api ? input.wireApi : undefined;
+	const spec: ModelSpec<Api> = wireApi === undefined ? input : { ...input, api: wireApi };
+	const axes = wireApi === undefined ? ownAxes : resolveCascade(buildResolveTarget(spec, identity));
 	let compat: CompatOf<Api>;
 	if (specUsesApi(spec, "openrouter")) {
 		const chat = resolveOpenAICompletionsPolicy(spec, facts, axes);
@@ -1557,12 +1580,7 @@ export function resolveModelPolicy(input: ModelSpec<Api>): ResolvedModelPolicy<A
 	} else {
 		compat = undefined;
 	}
-	return {
-		identity,
-		compat,
-		thinking: resolveThinkingPolicy(spec, facts, axes, compat),
-		catalog: axes.catalog,
-	};
+	return compat;
 }
 
 /**

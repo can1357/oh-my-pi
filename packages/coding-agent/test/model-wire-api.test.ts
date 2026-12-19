@@ -1,10 +1,10 @@
 import { expect, test } from "bun:test";
-import { AuthStorage, createAssistantMessageEventStream, Effort } from "@oh-my-pi/pi-ai";
+import { AuthStorage, createAssistantMessageEventStream, Effort, type ModelSpec } from "@oh-my-pi/pi-ai";
 import { ModelRegistry } from "../src/config/model-registry";
 import { isReplayable, resolvePromptCacheTier } from "../src/session/cache-warmer";
 
 /** An extension transport (custom api) that sends Anthropic Messages requests for its model. */
-async function relayedClaude() {
+async function relayedClaude(compat?: ModelSpec["compat"]) {
 	const storage = await AuthStorage.create(":memory:");
 	const registry = new ModelRegistry(storage);
 	registry.registerProvider("acme-relay", {
@@ -17,6 +17,7 @@ async function relayedClaude() {
 				id: "claude-relayed",
 				name: "Claude (relayed)",
 				wireApi: "anthropic-messages",
+				compat,
 				reasoning: true,
 				thinking: { mode: "budget", efforts: [Effort.Low, Effort.Medium, Effort.High] },
 				input: ["text"],
@@ -34,10 +35,22 @@ test("prompt-cache warming treats a custom-api model as the wire its requests ta
 	const { storage, model } = await relayedClaude();
 	try {
 		expect(model.wireApi).toBe("anthropic-messages");
-		// Anthropic Messages writes a 1h entry only where the model's compat says so; this one does not.
+		// Anthropic Messages writes a 1h entry only where the model's compat says so; a relay host is not
+		// Anthropic's own endpoint, so it does not by default.
 		expect(resolvePromptCacheTier(model, { cacheRetention: "long" })).toBe("short");
 		// Budget reasoning derives its wire budget from max_tokens, so a capped replay would change the cache key.
 		expect(isReplayable(model, { reasoning: Effort.High })).toBe(false);
+	} finally {
+		storage.close();
+	}
+});
+
+test("a custom-api model's compat resolves on the wire its requests take", async () => {
+	const { storage, model } = await relayedClaude({ supportsLongCacheRetention: true });
+	try {
+		// The relay declares Anthropic's one-hour cache: long retention and the OAuth default both use it.
+		expect(resolvePromptCacheTier(model, { cacheRetention: "long" })).toBe("long");
+		expect(resolvePromptCacheTier(model, undefined, true)).toBe("long");
 	} finally {
 		storage.close();
 	}
