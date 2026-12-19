@@ -778,7 +778,6 @@ fn compact_format_output(input: &str) -> String {
 
 fn is_format_file_line(line: &str) -> bool {
 	let trimmed = line.trim();
-	let lower = trimmed.to_ascii_lowercase();
 	let source_extensions = ["rs", "py", "js", "jsx", "ts", "tsx", "json", "css", "md"];
 	let has_source_extension = std::path::Path::new(trimmed)
 		.extension()
@@ -788,7 +787,10 @@ fn is_format_file_line(line: &str) -> bool {
 				.iter()
 				.any(|candidate| ext.eq_ignore_ascii_case(candidate))
 		});
-	has_source_extension || lower.contains("would reformat") || lower.contains("reformatted")
+	has_source_extension
+		|| primitives::with_ascii_lowercase(trimmed, |lower| {
+			lower.contains("would reformat") || lower.contains("reformatted")
+		})
 }
 
 fn compact_pipe_like_output(input: &str, exit_code: i32) -> String {
