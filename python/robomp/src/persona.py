@@ -422,6 +422,16 @@ def finalized_issue_comment() -> str:
     return _load("finalized_issue_comment.md").strip()
 
 
+def stalled_issue_comment() -> str:
+    """Reply for a finalized row whose GitHub issue is still open (e.g. `abandoned`).
+
+    The canned reopen reply would be a dead end here. Reporters cannot restart
+    a finalized issue either — `_directive_kwargs()` only accepts maintainer
+    mentions — so point them at the maintainer path.
+    """
+    return _load("stalled_issue_comment.md").strip()
+
+
 def finalized_pr_comment() -> str:
     return _load("finalized_pr_comment.md").strip()
 
@@ -470,4 +480,5 @@ __all__ = [
     "unable_to_reproduce_comment",
     "bare_mention_reply",
     "question_autoclose_suffix",
+    "stalled_issue_comment",
 ]

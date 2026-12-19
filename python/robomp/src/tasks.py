@@ -715,11 +715,23 @@ async def handle_comment(
                 # reopen; the canned "reopen" reply would contradict it, since a
                 # reporter cannot reopen an issue someone else closed.
                 return
+            # The canned reply promises re-triage on reopen, so it only fits an
+            # issue GitHub shows as closed. A row also finalizes while the issue
+            # stays open (e.g. `abort_task` marks it `abandoned`); telling the
+            # reporter to reopen then is a dead end. The queued payload can be
+            # stale (an issue reopened while the comment waited), so prefer the
+            # live state and fall back to the payload only if the read fails.
+            state = issue.state
+            try:
+                state = (await github.get_issue(repo.full_name, issue.number)).state
+            except GitHubError as exc:
+                log.warning("issue state refetch failed", extra={"key": key, "err": str(exc)})
+            ack = persona.finalized_issue_comment() if state == "closed" else persona.stalled_issue_comment()
             try:
                 await github.post_comment(
                     repo.full_name,
                     issue.number,
-                    persona.finalized_issue_comment(),
+                    ack,
                 )
             except GitHubError as exc:
                 log.warning("ack comment failed", extra={"err": str(exc)})
