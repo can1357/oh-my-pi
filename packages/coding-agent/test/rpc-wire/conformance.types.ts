@@ -51,6 +51,7 @@ import type {
 	RpcOpenSessionResult,
 	RpcPromptError,
 	RpcPromptResultFrame,
+	RpcPromptSource,
 	RpcReadyFrame,
 	RpcResponse,
 	RpcSessionSettledFrame,
@@ -265,6 +266,7 @@ export type State = Assert<
 		todoItem: Outbound<TodoItem, Wire.TodoItem>;
 		todoPhaseInbound: Inbound<Wire.TodoPhase, TodoPhase>;
 		todoItemInbound: Inbound<Wire.TodoItem, TodoItem>;
+		promptSource: Inbound<Wire.PromptSource, RpcPromptSource>;
 		goal: Outbound<Goal, Wire.Goal>;
 		modelPickerRow: Outbound<RpcModelPickerRow, Wire.ModelPickerRow>;
 		modelPickerRole: Outbound<RpcModelPickerRole, Wire.ModelPickerRole>;

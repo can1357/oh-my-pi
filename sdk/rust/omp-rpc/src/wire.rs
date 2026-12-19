@@ -2795,12 +2795,15 @@ impl InterruptMode {
 	}
 }
 
+/// How a `prompt` reaches a busy agent: `steer` interrupts the tool batch, `followUp` waits for the run to finish, `aside` joins at the next step boundary without interrupting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum StreamingBehavior {
 	#[serde(rename = "steer")]
 	Steer,
 	#[serde(rename = "followUp")]
 	FollowUp,
+	#[serde(rename = "aside")]
+	Aside,
 }
 
 impl StreamingBehavior {
@@ -2809,8 +2812,17 @@ impl StreamingBehavior {
 		match self {
 			Self::Steer => "steer",
 			Self::FollowUp => "followUp",
+			Self::Aside => "aside",
 		}
 	}
+}
+
+/// Sender of a `prompt` another agent sent through the host: the model reads it as that agent's message, never the user's, and it never runs as a slash command or skill.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PromptSource {
+	pub kind: LitAgent,
+	/// Stable id of the sending agent, shown to the model as the sender.
+	pub from: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -5645,6 +5657,8 @@ pub struct PromptParams {
 	pub images: Option<Vec<ImageContent>>,
 	#[serde(rename = "streamingBehavior", default, skip_serializing_if = "Option::is_none")]
 	pub streaming_behavior: Option<StreamingBehavior>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub source: Option<PromptSource>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -6394,6 +6408,27 @@ impl AssistantErrorEventReason {
 	}
 }
 
+/// The constant `"agent"`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct LitAgent;
+
+impl Serialize for LitAgent {
+	fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+		serializer.serialize_str("agent")
+	}
+}
+
+impl<'de> Deserialize<'de> for LitAgent {
+	fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+		let value = Value::deserialize(deserializer)?;
+		if value.as_str() == Some("agent") {
+			Ok(Self)
+		} else {
+			Err(D::Error::custom(format!("expected \"agent\", got {value}")))
+		}
+	}
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum GoalModeStateMode {
 	#[serde(rename = "active")]
@@ -6702,6 +6737,8 @@ pub struct PromptCommand {
 	pub images: Option<Vec<ImageContent>>,
 	#[serde(rename = "streamingBehavior", default, skip_serializing_if = "Option::is_none")]
 	pub streaming_behavior: Option<StreamingBehavior>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub source: Option<PromptSource>,
 }
 
 impl Command for PromptCommand {

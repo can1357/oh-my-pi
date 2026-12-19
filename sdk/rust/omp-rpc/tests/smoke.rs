@@ -388,5 +388,6 @@ fn prompt(message: &str) -> PromptCommand {
 		message:            message.to_owned(),
 		images:             None,
 		streaming_behavior: None,
+		source:             None,
 	}
 }

@@ -8,7 +8,12 @@ import {
 	fitAbortAndRestoreQueueResponse,
 	fitRemoveQueuedMessageResponse,
 } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-mode";
-import type { RpcPromptResultFrame, RpcResponse, RpcSessionState } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-types";
+import type {
+	RpcPromptResultFrame,
+	RpcPromptSource,
+	RpcResponse,
+	RpcSessionState,
+} from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-types";
 import { USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { isRecord, readJsonl, removeWithRetries, withTimeout } from "@oh-my-pi/pi-utils";
 import { rejectionOf } from "./helpers/rejection";
@@ -18,7 +23,7 @@ describe("RPC queued-message editing", () => {
 	let directory: string;
 
 	/** Selects the fixture's first model call (QUEUED_RPC_SCRIPT). */
-	type FirstCallScript = "hold" | "until-steer" | "internal-steer" | "live-steer" | "paused-job";
+	type FirstCallScript = "hold" | "until-steer" | "internal-steer" | "live-steer" | "paused-job" | "until-aside";
 	function createClient(script?: FirstCallScript): RpcClient {
 		return new RpcClient({
 			command: [process.execPath, path.join(import.meta.dir, "fixtures", "queued-message-rpc-agent.ts")],
@@ -238,6 +243,75 @@ describe("RPC queued-message editing", () => {
 			unsubscribeResults();
 		}
 	}, 30_000);
+
+	describe("prompt from an agent source", () => {
+		const supervisor: RpcPromptSource = { kind: "agent", from: "supervisor" };
+		const fromSupervisor = (message: string) => ({
+			role: "custom",
+			customType: "irc:incoming",
+			attribution: "agent",
+			details: { from: "supervisor", message },
+		});
+
+		test("an aside joins the running turn at its next step boundary as that agent's message", async () => {
+			// The first model call answers only once an aside is queued: a steer or follow-up never ends it.
+			const firstId = await startStreamingTurn("until-aside");
+			const results: RpcPromptResultFrame[] = [];
+			const bothReported = Promise.withResolvers<void>();
+			const unsubscribe = client.onPromptResult(result => {
+				results.push(result);
+				if (results.length === 2) bothReported.resolve();
+			});
+			try {
+				const asideId = await client.prompt("check the build", undefined, "aside", supervisor);
+				await withTimeout(bothReported.promise, 10_000, "Prompts never reported their results");
+				expect(results.map(result => result.id).sort()).toEqual([firstId, asideId].sort());
+				for (const result of results) expect(result).toMatchObject({ agentInvoked: true, status: "completed" });
+			} finally {
+				unsubscribe();
+			}
+			const messages = await client.getMessages();
+			expect(messages.map(message => message.role)).toEqual(["user", "assistant", "custom", "assistant"]);
+			expect(messages[2]).toMatchObject(fromSupervisor("check the build"));
+		}, 30_000);
+
+		test("on an idle session it starts a turn with that agent's message and never runs it as a command", async () => {
+			await client.start();
+			const reported = Promise.withResolvers<RpcPromptResultFrame>();
+			const unsubscribe = client.onPromptResult(reported.resolve);
+			try {
+				const id = await client.prompt("/skill:reviewer check the build", undefined, "aside", supervisor);
+				expect(await withTimeout(reported.promise, 10_000, "The prompt never reported its result")).toMatchObject({
+					id,
+					agentInvoked: true,
+					status: "completed",
+				});
+			} finally {
+				unsubscribe();
+			}
+			const messages = await client.getMessages();
+			expect(messages.map(message => message.role)).toEqual(["custom", "assistant"]);
+			expect(messages[0]).toMatchObject(fromSupervisor("/skill:reviewer check the build"));
+		}, 30_000);
+
+		test("rejects an unknown streamingBehavior or source and delivers nothing", async () => {
+			await client.start();
+			for (const [streamingBehavior, source] of [
+				["interrupt", undefined],
+				[undefined, { kind: "user", from: "supervisor" }],
+				[undefined, { kind: "agent", from: " " }],
+			]) {
+				const sent = client.prompt(
+					"hello",
+					undefined,
+					streamingBehavior as unknown as "aside",
+					source as unknown as RpcPromptSource,
+				);
+				expect(await rejectionOf(sent)).toMatchObject({ command: "prompt" });
+			}
+			expect(await client.getMessages()).toEqual([]);
+		}, 30_000);
+	});
 
 	describe("abort_and_restore_queue", () => {
 		/** Re-reads session state until `check` holds. The fixture changes these queues inside

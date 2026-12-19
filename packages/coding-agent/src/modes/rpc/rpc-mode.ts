@@ -19,7 +19,7 @@ import { OAuthError } from "@oh-my-pi/pi-ai/error";
 import { getOAuthProviders, isLoginListed } from "@oh-my-pi/pi-ai/oauth";
 import { toolWireSchema } from "@oh-my-pi/pi-ai/utils/schema";
 import { routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
-import { $env, isRecord, logger, Snowflake, stringifyJsonLine, toError } from "@oh-my-pi/pi-utils";
+import { $env, isRecord, logger, prompt, Snowflake, stringifyJsonLine, toError } from "@oh-my-pi/pi-utils";
 import { clearPluginRootsAndCaches, resolveActiveProjectRegistryPath } from "../../discovery/helpers";
 import { COMPUTER_PRELUDE } from "../../eval/mentionable-preludes";
 import {
@@ -60,6 +60,7 @@ import {
 	wordCompletionQuery,
 } from "../view-model/prompt/word-completion";
 import { requestTextPrediction, textPredictionBackend } from "../../predict/client";
+import ircIncomingTemplate from "../../prompts/system/irc-incoming.md" with { type: "text" };
 import { type AgentSession, type NavigateTreeResult, SessionBusyError } from "../../session/agent-session";
 import type { AgentSessionHandle } from "../../session/agent-session-handle";
 import { agentMesh } from "../../irc/mesh";
@@ -69,6 +70,7 @@ import { reconnectMcpManagerServer } from "../../mcp/oauth-reauth";
 import type { RestoredQueuedMessage } from "../../session/agent-session-types";
 import { CACHE_WARMING_MODES } from "../../session/cache-warmer";
 import { cfgExtendedContext } from "../../session/context-settings";
+import { escapeHarnessTags } from "../../session/harness-tags";
 import type { NewSessionOptions } from "../../session/session-entries";
 import {
 	assertSessionIdFormat,
@@ -77,7 +79,7 @@ import {
 	resolveResumeTarget,
 } from "../../session/session-listing";
 import { probeSessionLeases } from "../../session/session-storage";
-import { USER_INTERRUPT_LABEL } from "../../session/messages";
+import { type CustomMessage, USER_INTERRUPT_LABEL } from "../../session/messages";
 import { createSkillPromptMessage } from "../skill-command";
 import { executeAcpBuiltinSlashCommand } from "../../slash-commands/acp-builtins";
 import { buildAvailableSlashCommands } from "../../slash-commands/available-commands";
@@ -136,6 +138,7 @@ import type {
 	RpcHostUriRequest,
 	RpcHostUriResult,
 	RpcOpenSessionResult,
+	RpcPromptSource,
 	RpcRemoveQueuedMessageResult,
 	RpcResponse,
 	RpcSessionState,
@@ -319,7 +322,7 @@ export function resolveRpcSkillInvocation(session: RpcSkillCommandSession, text:
 export async function runRpcSkillCommand(
 	session: RpcSkillCommandSession,
 	invocation: RpcSkillInvocation,
-	streamingBehavior: "steer" | "followUp" = "steer",
+	streamingBehavior: "steer" | "followUp" | "aside" = "steer",
 	prebuilt?: BuiltSkillPromptMessage,
 	onPromptAdmitted?: () => void,
 	images?: ImageContent[],
@@ -351,7 +354,7 @@ export async function dispatchRpcSkillPrompt(input: {
 	ticket: RpcPromptTicket;
 	session: RpcSkillCommandSession;
 	message: string;
-	streamingBehavior: "steer" | "followUp" | undefined;
+	streamingBehavior: "steer" | "followUp" | "aside" | undefined;
 	results: RpcPromptResults;
 	onError: (error: Error) => void;
 	extensionUserMessageTracker: RpcExtensionUserMessageTracker;
@@ -399,6 +402,34 @@ export async function tryRunRpcSkillCommand(
 	if (!invocation) return false;
 	await runRpcSkillCommand(session, invocation, streamingBehavior, undefined, undefined, images);
 	return { agentInvoked: true };
+}
+
+/**
+ * The message a `prompt` with an agent `source` delivers: the `irc:incoming` record a peer agent's
+ * message becomes, so the model reads it as that agent's turn and never as the user's.
+ */
+function rpcAgentPromptMessage(
+	source: RpcPromptSource,
+	text: string,
+	images: ImageContent[] | undefined,
+	interrupting: boolean,
+): Pick<CustomMessage, "customType" | "content" | "display" | "details" | "attribution"> {
+	// Agent-authored text must not close the envelope it is rendered into or open a forged one.
+	const envelope = prompt.render(ircIncomingTemplate, {
+		from: escapeHarnessTags(source.from),
+		message: escapeHarnessTags(text),
+		replyTo: "",
+		interrupting,
+		// The host reads this session's output, so what the turn ends with reaches the sender.
+		relayOnStop: true,
+	});
+	return {
+		customType: "irc:incoming",
+		content: images?.length ? [{ type: "text", text: envelope }, ...images] : envelope,
+		display: true,
+		details: { from: source.from, message: text },
+		attribution: "agent",
+	};
 }
 
 /**
@@ -2272,8 +2303,10 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			if (!(await isCurrent())) return "cancelled";
 			let text = command.message;
 			let images = command.images;
+			// Another agent's prompt is not the client's user attending, and never runs as a command.
+			const fromAgent = command.type === "prompt" && command.source !== undefined;
 			// The client's user is attending: peers this instance is talking to get a fresh wake budget.
-			if (text.trim() || images?.length) agentMesh()?.noteUserInput();
+			if (!fromAgent && (text.trim() || images?.length)) agentMesh()?.noteUserInput();
 			const runner = session.extensionRunner;
 			if (runner?.hasHandlers("input")) {
 				const result = await runner.emitInput(text, images, "rpc");
@@ -2292,7 +2325,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				await session.followUp(text, images);
 				return "admitted";
 			}
-			if (command.type === "prompt") {
+			if (command.type === "prompt" && !fromAgent) {
 				if (!ticket) return "cancelled";
 				const skillResult = await dispatchRpcSkillPrompt({
 					ticket,
@@ -2381,13 +2414,28 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			await watchAndReportPromptResult({
 				ticket,
 				startPrompt: onPromptAdmitted =>
-					session.prompt(text, {
-						images,
-						...(command.type === "prompt" ? { streamingBehavior: command.streamingBehavior } : {}),
-						onPromptAdmitted,
-						onPromptQueued: queued => promptResults.queued(ticket, queued),
-						throwOnDrop: true,
-					}),
+					command.type === "prompt" && command.source
+						? session.promptCustomMessage(
+								rpcAgentPromptMessage(
+									command.source,
+									text,
+									images,
+									session.isStreaming && command.streamingBehavior !== "followUp",
+								),
+								{
+									streamingBehavior: command.streamingBehavior,
+									onPromptAdmitted,
+									onPromptQueued: queued => promptResults.queued(ticket, queued),
+									throwOnDrop: true,
+								},
+							)
+						: session.prompt(text, {
+								images,
+								...(command.type === "prompt" ? { streamingBehavior: command.streamingBehavior } : {}),
+								onPromptAdmitted,
+								onPromptQueued: queued => promptResults.queued(ticket, queued),
+								throwOnDrop: true,
+							}),
 				results: promptResults,
 				onError: onPromptError(command.id, command.type),
 				extensionUserMessageTracker,
@@ -2421,6 +2469,21 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			// =================================================================
 
 			case "prompt": {
+				const { streamingBehavior, source } = command;
+				if (
+					streamingBehavior !== undefined &&
+					streamingBehavior !== "steer" &&
+					streamingBehavior !== "followUp" &&
+					streamingBehavior !== "aside"
+				) {
+					return error(id, "prompt", 'streamingBehavior must be "steer", "followUp" or "aside"');
+				}
+				if (source !== undefined && (!isRecord(source) || source.kind !== "agent")) {
+					return error(id, "prompt", 'source.kind must be "agent"');
+				}
+				if (source !== undefined && (typeof source.from !== "string" || !source.from.trim())) {
+					return error(id, "prompt", "source.from must be a non-empty string");
+				}
 				// Taken before any dispatch so a builtin that schedules a turn (e.g. `/retry`)
 				// cannot start its run ahead of the prompt's event-stream position.
 				const ticket = promptResults.begin(id);

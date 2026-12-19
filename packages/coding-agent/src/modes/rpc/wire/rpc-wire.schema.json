@@ -2367,9 +2367,28 @@
 		"StreamingBehavior": {
 			"enum": [
 				"steer",
-				"followUp"
+				"followUp",
+				"aside"
 			],
-			"type": "string"
+			"type": "string",
+			"description": "How a `prompt` reaches a busy agent: `steer` interrupts the tool batch, `followUp` waits for the run to finish, `aside` joins at the next step boundary without interrupting."
+		},
+		"PromptSource": {
+			"type": "object",
+			"properties": {
+				"kind": {
+					"const": "agent"
+				},
+				"from": {
+					"type": "string",
+					"description": "Stable id of the sending agent, shown to the model as the sender."
+				}
+			},
+			"required": [
+				"kind",
+				"from"
+			],
+			"description": "Sender of a `prompt` another agent sent through the host: the model reads it as that agent's message, never the user's, and it never runs as a slash command or skill."
 		},
 		"QueuedMessageQueue": {
 			"enum": [
@@ -6748,6 +6767,9 @@
 				},
 				"streamingBehavior": {
 					"$ref": "#/$defs/StreamingBehavior"
+				},
+				"source": {
+					"$ref": "#/$defs/PromptSource"
 				}
 			},
 			"required": [

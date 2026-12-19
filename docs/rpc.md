@@ -131,7 +131,7 @@ Important edge behavior from runtime:
 
 ### Prompting
 
-- `{ id?, type: "prompt", message: string, images?: ImageContent[], streamingBehavior?: "steer" | "followUp" }`
+- `{ id?, type: "prompt", message: string, images?: ImageContent[], streamingBehavior?: "steer" | "followUp" | "aside", source?: { kind: "agent", from: string } }`
 - `{ id?, type: "steer", message: string, images?: ImageContent[] }`
 - `{ id?, type: "follow_up", message: string, images?: ImageContent[] }`
 - `{ id?, type: "remove_queued_message", message: string, queue: "steering" | "followUp" }`
@@ -144,6 +144,8 @@ Important edge behavior from runtime:
 - `{ id?, type: "new_session", parentSession?: string, sessionId?: string }` — `sessionId` names the new session in place of a minted ID: a lowercase UUID that no saved or running session carries, else the request fails and the current session stays. Launch with `--session-id <uuid>` to name the first session.
 - `{ id?, type: "clear_context" }` — clears the conversation in place like the TUI's `/clear`: session ID, title, model, settings and transcript file are kept, a reset boundary is appended, and extensions receive `session_clear`. On success, earlier queued input does not run in the cleared conversation and outstanding prompts settle. Returns `{ droppedCount }`; fails with `session_busy` while a response streams or a foreground bash/eval runs.
 - `{ id?, type: "open_session", sessionDir?: string, sessionId?: string, provider?: string, modelId?: string }`
+
+`source` marks a `prompt` that another agent sent through the host, such as a supervisor driving several sessions. The message reaches the model as that agent's message (an `irc:incoming` message from `from`, attributed to the agent), not as a user prompt: its text never runs as a slash command or skill, and while queued it is not listed in `queuedMessages`. The host's own user omits `source`. A `prompt` with an unknown `streamingBehavior`, a `source.kind` other than `"agent"`, or an empty `source.from` fails with an error response.
 
 ### Protocol
 
@@ -1339,6 +1341,7 @@ That means:
 
 - `"steer"` => queued steering message (interrupt path)
 - `"followUp"` => queued follow-up message (post-turn path)
+- `"aside"` => delivered at the next agent step boundary without interrupting the current tool batch or waiting for the run to end; it is not listed in `queuedMessages`. On an idle session it starts a turn, as an omitted `streamingBehavior` does.
 
 If omitted while a turn the agent started on its own streams (an IRC wake, a background-job delivery, a scheduled continuation), the prompt waits for that run to end and takes the next turn. It fails only while another client prompt is in flight.
 

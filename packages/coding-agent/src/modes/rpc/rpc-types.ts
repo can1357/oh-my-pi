@@ -48,12 +48,29 @@ import type { BtwHistoryRecord } from "../../session/btw-history";
  */
 export type RpcMessageUpdates = "full" | "delta";
 
+/**
+ * Sender of a `prompt` that another agent sent through the host. The model reads the message as that
+ * agent's, never the user's, and its text is never run as a slash command or skill.
+ */
+export interface RpcPromptSource {
+	kind: "agent";
+	/** Stable id of the sending agent, shown to the model as the sender. */
+	from: string;
+}
+
 export type RpcCommand =
 	// Protocol
 	| { id?: string; type: "negotiate_protocol"; protocolVersion: number }
 
 	// Prompting
-	| { id?: string; type: "prompt"; message: string; images?: ImageContent[]; streamingBehavior?: "steer" | "followUp" }
+	| {
+			id?: string;
+			type: "prompt";
+			message: string;
+			images?: ImageContent[];
+			streamingBehavior?: "steer" | "followUp" | "aside";
+			source?: RpcPromptSource;
+	  }
 	| { id?: string; type: "steer"; message: string; images?: ImageContent[] }
 	| { id?: string; type: "follow_up"; message: string; images?: ImageContent[] }
 	| { id?: string; type: "remove_queued_message"; message: string; queue: "steering" | "followUp" }

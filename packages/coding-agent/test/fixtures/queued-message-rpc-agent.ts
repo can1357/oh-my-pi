@@ -25,6 +25,8 @@ const held: MockResponse = { content: ["Started"], delayMs: 600_000 };
 // - "internal-steer": queues a non-user (agent-attributed) steer as the call starts, then holds.
 // - "live-steer": the provider claims the first user steer into the streaming response,
 //   as a live-steering provider (Codex `response.steer`) does, then holds.
+// - "until-aside": streams until an aside is queued, then answers, so the run reads the aside at its
+//   stop boundary.
 const firstCall: Record<string, MockHandler> = {
 	hold: held,
 	"until-steer": async (_context, options) => {
@@ -49,6 +51,10 @@ const firstCall: Record<string, MockHandler> = {
 			(await live.claim(signal))?.accept();
 		}
 		return held;
+	},
+	"until-aside": async (_context, options) => {
+		while (!(await agent.hasQueuedAsides?.())) await delay(10, undefined, { signal: options?.signal });
+		return started;
 	},
 };
 const mock = createMockModel({

@@ -72,8 +72,9 @@ _INTERRUPT_MODE_VALUES: Final[frozenset[str]] = frozenset({"immediate", "wait"})
 _decode_interrupt_mode = cast("Decoder[InterruptMode]", literal(_INTERRUPT_MODE_VALUES))
 
 
-StreamingBehavior: TypeAlias = Literal["steer", "followUp"]
-_STREAMING_BEHAVIOR_VALUES: Final[frozenset[str]] = frozenset({"steer", "followUp"})
+StreamingBehavior: TypeAlias = Literal["steer", "followUp", "aside"]
+"""How a `prompt` reaches a busy agent: `steer` interrupts the tool batch, `followUp` waits for the run to finish, `aside` joins at the next step boundary without interrupting."""
+_STREAMING_BEHAVIOR_VALUES: Final[frozenset[str]] = frozenset({"steer", "followUp", "aside"})
 _decode_streaming_behavior = cast("Decoder[StreamingBehavior]", literal(_STREAMING_BEHAVIOR_VALUES))
 
 
@@ -581,6 +582,14 @@ class ModelInfo:
     priority: int | None = None
     thinking: ThinkingConfig | None = None
     compat: JsonObject | None = None
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
+class PromptSource:
+    """Sender of a `prompt` another agent sent through the host: the model reads it as that agent's message, never the user's, and it never runs as a slash command or skill."""
+    kind: Literal["agent"] = "agent"
+    from_: str
+    """Stable id of the sending agent, shown to the model as the sender."""
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
@@ -2167,6 +2176,14 @@ def parse_model_info(value: object, path: str = "ModelInfo") -> ModelInfo:
         priority=optional(payload, "priority", decode_int, path),
         thinking=optional(payload, "thinking", parse_thinking_config, path),
         compat=optional(payload, "compat", decode_json_object, path),
+    )
+
+
+def parse_prompt_source(value: object, path: str = "PromptSource") -> PromptSource:
+    payload = expect_object(value, path)
+    required(payload, "kind", cast('Decoder[Literal["agent"]]', literal(frozenset({"agent"}))), path)
+    return PromptSource(
+        from_=required(payload, "from", decode_str, path),
     )
 
 
@@ -4604,6 +4621,7 @@ __all__ = [
     "PromptAck",
     "PromptError",
     "PromptResultEvent",
+    "PromptSource",
     "PromptStatus",
     "PublishedShellJob",
     "PythonExecutionMessage",
@@ -4804,6 +4822,7 @@ __all__ = [
     "parse_prompt_ack",
     "parse_prompt_error",
     "parse_prompt_result_event",
+    "parse_prompt_source",
     "parse_published_shell_job",
     "parse_python_execution_message",
     "parse_queue_update_event",
