@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- `edit` no longer adds a blank line after a replacement when a blank row separates it from the next `@@:open` or `@@:find` header.
+
 ## [19.8.3] - 2026-12-19
 
 ### Breaking Changes

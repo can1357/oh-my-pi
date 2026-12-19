@@ -281,6 +281,38 @@ fn action_rows<'a>(rows: &mut Cursor<'a>, pass: Pass) -> &'a str {
 	rows.take(|row| header(row).is_none() && !(pass == Pass::Inline && end_patch(row)))
 }
 
+/// `added` less the blank rows ending it beyond those ending `anchor`: the
+/// model's spacing before the next header, not new text. One row stays (a
+/// lone blank row replaces with a blank line), and all of them stay when they
+/// are the replacement's only change from its Find.
+fn unspaced<'a>(anchor: &str, added: &'a str) -> &'a str {
+	let blank_tail = |rows: &str| {
+		rows
+			.lines()
+			.rev()
+			.take_while(|row| row.trim().is_empty())
+			.count()
+	};
+	let rows = added.lines().count();
+	let spacing = blank_tail(added)
+		.saturating_sub(blank_tail(anchor))
+		.min(rows.saturating_sub(1));
+	if spacing == 0 {
+		return added;
+	}
+	let end = added
+		.split_inclusive('\n')
+		.take(rows - spacing)
+		.map(str::len)
+		.sum();
+	let kept = &added[..end];
+	if raw_text(kept) == raw_text(anchor) {
+		added
+	} else {
+		kept
+	}
+}
+
 /// Consume one file's complete operations. Leave the following file header
 /// untouched. At a streaming EOF, exclude an unfinished operation from the
 /// body.
@@ -325,12 +357,21 @@ fn operations<'a>(
 			return Err(problem("@@:find needs at least one raw anchor row."));
 		}
 		rows.pop();
-		let added = action_rows(rows, pass);
+		let added_at = *rows;
+		let mut added = action_rows(rows, pass);
 		if added.is_empty() && rows.0.is_empty() && pass == Pass::Streaming {
 			break;
 		}
 		if let Some(row) = stray_row(added, open_tail(added, *rows)) {
 			return Err(problem(&stray_message(row)));
+		}
+		// Blank rows before the next header space the payload out; at a
+		// streaming EOF, a header may come next.
+		if matches!(action, Header::Replace { .. })
+			&& (rows.peek().is_some_and(|row| header(row).is_some())
+				|| (pass == Pass::Streaming && rows.0.is_empty()))
+		{
+			added = unspaced(anchor, added);
 		}
 		match action {
 			Header::Replace { all } => visit(Body::Replace { anchor, added, all }),
@@ -340,7 +381,9 @@ fn operations<'a>(
 			},
 			_ => unreachable!(),
 		}
-		complete = *rows;
+		// The section ends before spacing its last replacement dropped, so
+		// re-parsing the section alone yields the same operations.
+		complete = Cursor(&added_at.0[added.len()..]);
 	}
 	Ok(start.to(complete))
 }
