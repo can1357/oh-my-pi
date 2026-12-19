@@ -33,6 +33,7 @@ import type {
 	ExtToRelayMessage,
 	HiddenFrame,
 	OverlayAction,
+	OverlayAppearance,
 	OverlayInput,
 	PanelCall,
 	PanelCollabHost,
@@ -121,6 +122,8 @@ class CdpConnection {
 	/** Real child session id → the session it was announced on; its events and detach go there. */
 	readonly childParents = new Map<string, string>();
 	readonly explicitChildren = new Set<string>();
+	/** How the overlay draws this connection's input (`OMP.setCursorAppearance`); unset draws omp's light arrow. */
+	cursor: OverlayAppearance | undefined;
 
 	constructor(
 		readonly id: number,
@@ -463,6 +466,18 @@ function overlayInputOf(method: string, params: Record<string, unknown> | undefi
 	const button = isOverlayButton(params?.button) ? params.button : "none";
 	const clickCount = typeof params?.clickCount === "number" ? params.clickCount : 1;
 	return { kind, x, y, button, clickCount };
+}
+
+const isRgb = (value: unknown): value is number =>
+	typeof value === "number" && Number.isInteger(value) && value >= 0 && value <= 0xffffff;
+
+/** The appearance an `OMP.setCursorAppearance` names, or undefined (omp's light arrow) for none or a malformed one. */
+function overlayAppearanceOf(value: unknown): OverlayAppearance | undefined {
+	if (!isRecord(value) || typeof value.dark !== "boolean") return undefined;
+	const { dark, fill } = value;
+	if (fill === undefined) return { dark };
+	if (!Array.isArray(fill) || fill.length !== 3 || !fill.every(isRgb)) return undefined;
+	return { dark, fill: [fill[0], fill[1], fill[2]] };
 }
 
 /** How long after a tab's document response says PDF Chrome may still turn it into a download by itself. */
@@ -1611,6 +1626,8 @@ export class RelayBridge {
 		if (this.#readFrontApp && canOpenWindow(msg.method, msg.params)) {
 			tab.frontAtInput = Date.now() < this.#keepingFrontUntil ? null : this.#readFrontAtInput(this.#readFrontApp);
 		}
+		// The appearance as the input was sent: a later run of the client must not recolor it once Chrome acknowledges.
+		const appearance = conn.cursor;
 		try {
 			const result = await this.#sendAroundOverlay(conn, msg, tab, inst, realSessionId);
 			const response = (result as Record<string, unknown> | undefined) ?? {};
@@ -1630,7 +1647,7 @@ export class RelayBridge {
 						JSON.stringify({
 							t: "input",
 							tabId: tab.tabId,
-							input,
+							input: appearance ? { ...input, appearance } : input,
 						} satisfies RelayToExtMessage),
 					);
 			}
@@ -2129,6 +2146,12 @@ export class RelayBridge {
 				return;
 			case "OMP.allowDownloads":
 				await this.#allowDownloads(conn, msg);
+				return;
+			// Relay-private, from the omp tab worker as a run starts: how the overlay draws the input this connection
+			// sends from now on. Set before anything yields, so input the worker sends after it is drawn that way.
+			case "OMP.setCursorAppearance":
+				conn.cursor = overlayAppearanceOf(msg.params?.appearance);
+				this.#reply(conn, msg, {});
 				return;
 			case "Browser.setDownloadBehavior":
 				this.#reply(conn, msg, {});

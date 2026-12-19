@@ -388,7 +388,7 @@ export function SettingsSheet(props: {
 					onChange={(enabled) => overlay({ enabled })}
 				/>
 				<ToggleRow
-					label="Arrow and action chip"
+					label="Arrow and input symbols"
 					checked={settings.overlay.arrow}
 					disabled={!settings.overlay.enabled}
 					onChange={(arrow) => overlay({ arrow })}

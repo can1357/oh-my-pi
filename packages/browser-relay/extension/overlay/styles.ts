@@ -11,7 +11,7 @@ export const OVERLAY_CSS = `
 	--font:"Inter var","Inter",ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif;
 	--mono:ui-monospace,"SF Mono","JetBrains Mono","Cascadia Mono",Menlo,Consolas,monospace;
 	--glass:rgba(10,10,11,.92);--line:rgba(255,255,255,.14);
-	--ink:#ededef;--muted:#a0a0a8;--faint:#6c6c74;--cyan:#5ad8e6;--pink:#ed4abf;
+	--ink:#ededef;--muted:#a0a0a8;--faint:#6c6c74;--cyan:#5ad8e6;
 	--float:0 10px 28px rgba(0,0,0,.22),0 2px 6px rgba(0,0,0,.12);
 	--ease:cubic-bezier(.16,1,.3,1);
 	position:fixed;inset:0;pointer-events:none;color-scheme:dark;
@@ -126,36 +126,30 @@ button:hover>.tip,button:focus-visible>.tip{opacity:1;transform:translateX(-50%)
 .pill button:hover{background:rgba(255,255,255,.08);color:var(--ink)}
 .toast{bottom:88px;padding:8px 14px;border-radius:18px;transform:translateY(6px);transition-duration:.2s,.2s,0s;transition-delay:0s,0s,.2s}
 
-/* ---- arrow, chip, ring ---- */
+/* ---- arrow, input symbols, ring ---- */
 .cursors{position:absolute;inset:0;forced-color-adjust:none}
 .cursor{position:absolute;left:0;top:0;width:0;height:0;opacity:0;transition:opacity .2s linear}
 .cursor.on{opacity:1;transition-duration:.12s}
-.lean,.pose{position:absolute;left:0;top:0;width:0;height:0;transform-origin:0 0}
-.pose{transition:transform .2s ease-out}
-.cursor.rest .pose{transform:scale(.8)}
-.arrow{
-	position:absolute;left:-1.154px;top:-1.15px;width:20px;height:23px;overflow:visible;
-	filter:drop-shadow(0 1px 2px rgba(0,0,0,.35));
-}
-.arrow path{
-	fill:var(--pink);stroke:#fff;stroke-width:1.5;stroke-linejoin:round;vector-effect:non-scaling-stroke;
-	transition:fill-opacity .2s ease-out;
-}
-.cursor.rest .arrow path{fill-opacity:.55}
-.chip{
-	position:absolute;left:0;top:0;height:22px;max-width:220px;padding:3px 8px;
-	font:500 12px/16px var(--font);color:#fff;background:#c42596;box-shadow:0 1px 3px rgba(0,0,0,.18);
-	white-space:nowrap;overflow:hidden;text-overflow:ellipsis;border-radius:3px 10px 10px 10px;
-	opacity:0;transition:opacity .2s linear;
-}
-.chip.flip{border-radius:10px 3px 10px 10px}
-.chip.on{opacity:1;transition-duration:.08s}
+.lean{position:absolute;left:0;top:0;width:0;height:0;transform-origin:0 0}
+.arrow,.grip,.comet,.ring{position:absolute;image-rendering:pixelated;object-fit:cover;object-position:0 0}
+.arrow{left:-1px;top:-1px;width:20px;height:24px;transition:opacity .2s ease-out}
+.grip{left:-2px;top:-2px;width:22px;height:26px}
+.comet{left:0;top:0;translate:-50% -50%}
+/* A rim added mid-press inherits the exact pose without reading layout or starting another animation. */
+.lean{object-position:0 0}
+.arrow,.grip{object-position:inherit}
+.lean:has(>.pressed){animation:omp-press .06s steps(4) both}
+.lean:has(>.released){animation:omp-release .14s steps(4) both}
+@keyframes omp-press{to{object-position:0 100%}}
+@keyframes omp-release{from{object-position:0 100%}}
+.cursor.rest .arrow{opacity:.55}
+.signal{position:absolute;left:0;top:0;image-rendering:pixelated;opacity:0;transition:opacity .12s linear}
+.signal.on{opacity:1;transition-duration:.05s}
 .ring{
-	position:absolute;left:0;top:0;width:32px;height:32px;margin:-16px 0 0 -16px;border-radius:50%;
-	border:2.5px solid var(--cyan);background:rgba(90,216,230,.22);
-	animation:omp-ring .6s var(--ease) both;
+	left:-18px;top:-18px;width:36px;height:36px;
+	animation:omp-ring .42s steps(24) both;
 }
-@keyframes omp-ring{from{scale:.2;opacity:.95}to{scale:1;opacity:0}}
+@keyframes omp-ring{to{object-position:0 100%;opacity:0}}
 @keyframes omp-ring-still{from{opacity:.95}to{opacity:0}}
 
 /* ---- pickers ---- */
@@ -196,9 +190,12 @@ kbd{
 }
 @media (prefers-reduced-motion:reduce){
 	.glow.on::before,.on>.dot,.on>.dot::after{animation:none}
-	.ring{animation-name:omp-ring-still}
+	.ring{animation:omp-ring-still .6s var(--ease) both;object-position:0 50%}
+	.lean:has(>.pressed),.lean:has(>.released){animation:none}
+	.lean:has(>.pressed){object-position:0 100%}
+	.comet{display:none}
 	.scrim{animation:none}
-	.tag,.ask,.pill,.toast,.tip,.pose,.outline,.move .icon,.arrow path{transition-duration:0s!important;transition-delay:0s!important}
+	.tag,.ask,.pill,.toast,.tip,.outline,.move .icon,.arrow,.signal{transition-duration:0s!important;transition-delay:0s!important}
 	.tag,.tag[data-edge=bottom],.ask,.ask[data-edge=bottom],.pill,.toast{transform:none}
 	.tip,button:hover>.tip,button:focus-visible>.tip{transform:translateX(-50%)}
 	button:active{transform:none}

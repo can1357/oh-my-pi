@@ -1774,7 +1774,8 @@ public static class Fixture {
 			}
 		};
 		let (main, dialog, other) = (handle(&ready[1]), handle(&ready[2]), handle(&ready[3]));
-		let mut worker = Worker::new(DisplaySelector::Active, Arc::default(), Arc::default(), false);
+		let mut worker =
+			Worker::new(DisplaySelector::Active, Arc::default(), Arc::default(), Default::default());
 		let token = CancellationSource::default().token();
 		// SAFETY: GetForegroundWindow has no preconditions.
 		let foreground = || unsafe { GetForegroundWindow() };
