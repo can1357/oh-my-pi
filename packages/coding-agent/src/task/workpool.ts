@@ -407,10 +407,7 @@ export class WorkPool {
 			batch.id,
 			async ({ signal, reportProgress, markRunning }) => {
 				markRunning();
-				// The first turn launches the worker. An id another agent already holds refuses that launch,
-				// and the holder's registry ref is not this pool's to touch (see #finishTurn).
-				const registry = AgentRegistry.global();
-				const foreignGeneration = agent.turns === 0 ? registry.get(agent.id)?.generation : undefined;
+				let ownWorkerRef = agent.turns > 0;
 				const onProgress = (progress: AgentProgress): void => {
 					if (progress.contextTokens !== undefined) agent.contextTokens = progress.contextTokens;
 					if (progress.contextWindow !== undefined) agent.contextWindow = progress.contextWindow;
@@ -445,6 +442,7 @@ export class WorkPool {
 								onProgress,
 							});
 							result = execution.result;
+							ownWorkerRef = true;
 						} finally {
 							// The registry now holds the id (or the launch failed): the reservation has done its job.
 							inFlightWorkerIds.delete(agent.id);
@@ -470,9 +468,9 @@ export class WorkPool {
 					}
 				} catch (error) {
 					const output = error instanceof Error ? error.message : String(error);
-					return this.#settleTurn(agent, batch, { exitCode: 1, output, error: output }, foreignGeneration);
+					return this.#settleTurn(agent, batch, { exitCode: 1, output, error: output }, ownWorkerRef);
 				}
-				return this.#settleTurn(agent, batch, result, foreignGeneration);
+				return this.#settleTurn(agent, batch, result, ownWorkerRef);
 			},
 			{ id: batch.id, agentId: agent.id, ownerId: this.ownerId },
 		);
@@ -485,23 +483,23 @@ export class WorkPool {
 		agent: WorkPoolAgent,
 		batch: WorkPoolBatch,
 		result: TurnOutcome,
-		foreignGeneration: number | undefined,
+		ownWorkerRef: boolean,
 	): Promise<string> {
-		await this.#finishTurn(agent, batch, result, foreignGeneration);
+		await this.#finishTurn(agent, batch, result, ownWorkerRef);
 		const delivery = this.#renderTurnResult(agent, batch, result);
 		if (batch.status !== "completed") throw new Error(delivery);
 		return delivery;
 	}
 
 	/**
-	 * `foreignGeneration`: registry generation of a ref that already held the worker's id before its first
-	 * launch, which that launch was refused. Such a ref belongs to another pool and is never cleared or released.
+	 * `ownWorkerRef`: false when the first launch threw before succeeding, so any registry ref
+	 * holding `agent.id` (even one registered during preflight) belongs to another caller.
 	 */
 	async #finishTurn(
 		agent: WorkPoolAgent,
 		batch: WorkPoolBatch,
 		result: TurnOutcome,
-		foreignGeneration: number | undefined,
+		ownWorkerRef: boolean,
 	): Promise<void> {
 		batch.status = result.aborted ? "cancelled" : result.exitCode !== 0 || result.error ? "failed" : "completed";
 		batch.output = result.output;
@@ -516,8 +514,7 @@ export class WorkPool {
 			item.status = batch.status === "completed" && failedItems.has(item.id) ? "failed" : batch.status;
 		agent.turns++;
 		agent.jobId = undefined;
-		const held = AgentRegistry.global().get(agent.id);
-		const ref = held && held.generation !== foreignGeneration ? held : undefined;
+		const ref = ownWorkerRef ? AgentRegistry.global().get(agent.id) : undefined;
 		// Retained idle workers can wake through IRC, so clear the runtime schema and cached inline declaration together.
 		// A refresh failure must not strand the pool in #waitForDrain(): items are
 		// already terminal, so keep the turn result, drop the worker instead of
@@ -687,7 +684,7 @@ export class WorkPool {
 			timestamp,
 		};
 		try {
-			AgentRegistry.global().get(this.ownerId)?.session?.emitIrcRelayObservation(record);
+			this.session.getAgentSession?.()?.emitIrcRelayObservation(record);
 		} catch (error) {
 			logger.debug("workpool: card emission failed", {
 				pool: this.name,

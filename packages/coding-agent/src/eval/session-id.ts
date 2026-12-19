@@ -1,12 +1,6 @@
 import type { ToolSession } from "../tools";
 
 export type EvalSessionSource = Pick<ToolSession, "cwd" | "getSessionFile">;
-/** Session accessors used to derive an isolated kernel identity. */
-export type IsolatedKernelIdentitySource = Pick<
-	ToolSession,
-	"getSessionFile" | "getEvalSessionId" | "getSessionId" | "getEvalKernelOwnerId"
->;
-
 const ephemeralSessionIds = new WeakMap<object, string>();
 
 /** Stable per-object random session id for sessions with no persistent identity. */
