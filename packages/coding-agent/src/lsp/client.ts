@@ -1970,9 +1970,12 @@ export async function getOrCreateClient(
 			throw new Error(message, { cause: err });
 		} finally {
 			clearTimeout(startupTimer);
-			if (clientLocks.get(key)?.token === lockToken) clientLocks.delete(key);
 		}
-	})();
+	})().finally(() => {
+		// Cleared on every settlement, including failures before `initialize` (a cancelled
+		// shared-server attach), so a later call starts afresh instead of inheriting this rejection.
+		if (clientLocks.get(key)?.token === lockToken) clientLocks.delete(key);
+	});
 
 	clientLocks.set(key, { promise: clientPromise, cwd, config, token: lockToken });
 	return clientPromise;
