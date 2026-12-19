@@ -504,6 +504,10 @@ function httpError(
 			"Your Google AI Ultra plan is off for this Google account (declined at sign-in or turned off at https://myaccount.google.com/connections). Run /login google-ai-ultra to turn it on.",
 		);
 	}
+	// Google's text carries the verification link, the only action that restores access.
+	if (status === 403 && AIError.isGeminiVerificationRequiredText(detail)) {
+		return fail(`Google requires account verification before Gemini can be used: ${detail}`);
+	}
 	// Every other 403 is the plan-eligibility refusal: no Ultra plan, or it lapsed during the grant.
 	if (status === 403 && !PERMISSION_PROPAGATION_PATTERN.test(detail)) {
 		return fail(
