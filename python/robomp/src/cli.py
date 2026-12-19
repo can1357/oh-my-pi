@@ -190,6 +190,23 @@ def replay(delivery_id: str, wait_timeout: float | None) -> None:
 
 
 @main.command()
+@click.option("--older-than-days", type=click.IntRange(min=1), default=7, show_default=True)
+def compact_payloads(older_than_days: int) -> None:
+    """Maintenance: blank payloads of expired policy-skip deliveries.
+
+    Rate-limited skipped deliveries keep their payload so replay/retry still
+    works. This is the only path that reclaims the space; it never runs
+    automatically at startup. Pages free up for SQLite reuse but the file
+    does not shrink on disk — run VACUUM separately in a maintenance window.
+    """
+    cfg = _settings_or_die()
+    cfg.ensure_paths()
+    db = get_database(cfg.sqlite_path)
+    compacted = db.compact_skipped_payloads(older_than_days=older_than_days)
+    click.echo(json.dumps({"compacted": compacted, "older_than_days": older_than_days}, indent=2))
+
+
+@main.command()
 def status() -> None:
     """Dump issue and release state."""
     cfg = _settings_or_die()

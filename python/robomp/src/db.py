@@ -7,7 +7,7 @@ import sqlite3
 import threading
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Literal
@@ -59,6 +59,16 @@ CREATE INDEX IF NOT EXISTS events_state_received
 
 CREATE INDEX IF NOT EXISTS events_issue_state
   ON events(issue_key, state);
+
+-- Dashboard /api/status polls ORDER BY received_at DESC every few seconds;
+-- without this the query scans the whole events table and sorts it.
+CREATE INDEX IF NOT EXISTS events_received
+  ON events(received_at);
+
+-- Per-issue latest-event lookups (latest_events_for_issues,
+-- latest_issue_event_state_counts) order by issue_key + received_at.
+CREATE INDEX IF NOT EXISTS events_issue_received
+  ON events(issue_key, received_at);
 
 CREATE TABLE IF NOT EXISTS issues (
   key            TEXT PRIMARY KEY,
@@ -206,11 +216,14 @@ class EventRow:
     event_type: str
     repo: str | None
     issue_key: str | None
-    payload: dict[str, Any]
     received_at: str
     state: EventState
     attempts: int
     last_error: str | None
+    # Not every query loads the payload; list_events() and
+    # latest_events_for_issues() skip it so status polling never parses
+    # multi-megabyte payloads it does not return.
+    payload: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass(slots=True, frozen=True)
@@ -258,12 +271,16 @@ class StagedReviewComment:
 
 
 def _event_row_from_db_row(row: sqlite3.Row) -> EventRow:
+    # Queries that don't need the payload omit payload_json from the SELECT;
+    # parsing 2+ GB of accumulated skipped payloads for a dashboard poll is
+    # exactly the starvation this module must avoid.
+    keys = row.keys()
     return EventRow(
         delivery_id=row["delivery_id"],
         event_type=row["event_type"],
         repo=row["repo"],
         issue_key=row["issue_key"],
-        payload=json.loads(row["payload_json"]),
+        payload=json.loads(row["payload_json"]) if "payload_json" in keys else {},
         received_at=row["received_at"],
         state=row["state"],
         attempts=int(row["attempts"]),
@@ -516,7 +533,7 @@ class Database:
         with self._lock:
             rows = self._conn.execute(
                 """
-                SELECT delivery_id, event_type, repo, issue_key, payload_json, received_at,
+                SELECT delivery_id, event_type, repo, issue_key, received_at,
                        state, attempts, last_error
                 FROM events
                 ORDER BY received_at DESC
@@ -524,13 +541,15 @@ class Database:
                 """,
                 (limit,),
             ).fetchall()
+        # payload_json is deliberately not selected: /api/status and /events
+        # never return it, and payload rows can be multi-megabyte (skipped
+        # webhook deliveries keep their full payload until compaction).
         return [
             EventRow(
                 delivery_id=row["delivery_id"],
                 event_type=row["event_type"],
                 repo=row["repo"],
                 issue_key=row["issue_key"],
-                payload=json.loads(row["payload_json"]),
                 received_at=row["received_at"],
                 state=row["state"],
                 attempts=int(row["attempts"]),
@@ -627,7 +646,7 @@ class Database:
                 placeholders = ",".join("?" * len(batch))
                 rows = self._conn.execute(
                     f"""
-                    SELECT delivery_id, event_type, repo, issue_key, payload_json, received_at,
+                    SELECT delivery_id, event_type, repo, issue_key, received_at,
                            state, attempts, last_error
                     FROM events
                     WHERE issue_key IN ({placeholders})
@@ -643,13 +662,72 @@ class Database:
         return out
 
     def event_state_counts(self) -> dict[str, int]:
-        """Return current row counts per event state, including states with zero rows."""
+        """Return current row counts per event state, including states with zero rows.
+
+        Note: `GROUP BY state` counts over the whole `(state, received_at)`
+        index (an index-only scan, but still O(rows)). Exact global counts
+        cannot be bounded by the recent-event indexes; `/api/status` keeps
+        this cheap in practice because the index scan reads no payloads and
+        returns only five numbers.
+        """
         with self._lock:
             rows = self._conn.execute("SELECT state, COUNT(*) AS n FROM events GROUP BY state").fetchall()
         counts: dict[str, int] = dict.fromkeys(("queued", "running", "done", "failed", "skipped"), 0)
         for row in rows:
             counts[row["state"]] = int(row["n"])
         return counts
+
+    def compact_skipped_payloads(self, *, older_than_days: int = 7, batch_size: int = 1000) -> int:
+        """Blank the stored payloads of expired *policy* skips, in bounded batches.
+
+        Replayability contract: every inactive delivery is replayable, so
+        compaction must not strip a payload replay could still dispatch.
+        Rate-limited skipped rows (the `rate limit: ...` reason recorded by the
+        webhook route) are the ones operators actually replay, so they keep
+        their payload. Determinate policy skips (`repo not on allowlist`,
+        `bot/self comment`, `draft PR`, ...) re-skip identically on replay and
+        cannot produce work, so only those payloads expire.
+
+        This is explicit maintenance, never run at database-open time: a read
+        command (`robomp status`) would otherwise rewrite the whole backlog in
+        one BEGIN IMMEDIATE transaction behind a running server. Call it from
+        the `robomp compact-payloads` maintenance command (or a scheduled
+        operator job); each batch commits separately so a long backlog cannot
+        hold the write lock for one giant transaction.
+
+        The blanked pages become free space SQLite reuses for future writes;
+        with the default `auto_vacuum=NONE` the database file does NOT shrink
+        on disk. To return space to the filesystem run `VACUUM` in an operator
+        maintenance window (see `python/robomp/docs/payload-retention.md`).
+
+        Returns the number of rows compacted.
+        """
+        cutoff = iso_seconds_ago(older_than_days * 86400)
+        total = 0
+        while True:
+            with self._txn() as conn:
+                rows = conn.execute(
+                    """
+                    SELECT rowid FROM events
+                    WHERE state = 'skipped'
+                      AND payload_json <> '{}'
+                      AND received_at < ?
+                      AND (last_error IS NULL OR last_error NOT LIKE 'rate limit:%')
+                    LIMIT ?
+                    """,
+                    (cutoff, batch_size),
+                ).fetchall()
+                if not rows:
+                    break
+                marks = ",".join("?" * len(rows))
+                cur = conn.execute(
+                    f"UPDATE events SET payload_json = '{{}}' WHERE rowid IN ({marks})",
+                    [row["rowid"] for row in rows],
+                )
+                total += int(cur.rowcount)
+            if len(rows) < batch_size:
+                break
+        return total
 
     def latest_issue_event_state_counts(self) -> dict[str, int]:
         """Count each issue by its newest non-skipped event state.
@@ -659,22 +737,30 @@ class Database:
         does not make a failed issue look skipped.
         """
         counts: dict[str, int] = dict.fromkeys(("queued", "running", "done", "failed", "skipped"), 0)
-        seen: set[str] = set()
+        # Single aggregate instead of fetching every historical row and
+        # deduplicating in Python while holding the write lock: SQLite's
+        # bare-column MAX() rule returns the state of the winning row, and
+        # the `|rowid` suffix breaks received_at ties deterministically.
+        # The (issue_key, received_at) index orders the GROUP BY, so the
+        # scan is index-ordered and only one row per issue crosses back
+        # into Python.
+        rows = []
         with self._lock:
             rows = self._conn.execute(
                 """
                 SELECT issue_key, state
-                FROM events
-                WHERE issue_key IS NOT NULL
-                  AND state <> 'skipped'
-                ORDER BY issue_key ASC, received_at DESC, rowid DESC
+                FROM (
+                    SELECT issue_key, state,
+                           MAX(received_at || printf('|%012d', rowid)) AS _rank
+                    FROM events
+                    WHERE issue_key IS NOT NULL
+                      AND state <> 'skipped'
+                    GROUP BY issue_key
+                )
+                ORDER BY issue_key ASC
                 """
             ).fetchall()
         for row in rows:
-            key = row["issue_key"]
-            if key in seen:
-                continue
-            seen.add(key)
             counts[row["state"]] += 1
         return counts
 
