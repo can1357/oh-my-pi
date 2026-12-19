@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- `resolveReplayByteLimit()` reports the Antigravity CLI replay limit for built-in and custom providers ([#22615](https://github.com/can1357/oh-my-pi/pull/22615) by [@itskaism](https://github.com/itskaism)).
+
 ### Fixed
 
 - Fixed DeepSeek V4 thinking-level mapping on hosts that use the low/high/max effort scale: Medium now runs at `high` instead of `low`, and XHigh runs at `high`. Hosts that publish their own medium or xhigh levels keep them.

@@ -4,6 +4,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
+import * as AIError from "@oh-my-pi/pi-ai/error";
 import { streamAntigravityCli } from "@oh-my-pi/pi-ai/providers/antigravity-cli";
 import * as agyBinary from "@oh-my-pi/pi-ai/providers/antigravity-cli/binary";
 import { conversationStorePath } from "@oh-my-pi/pi-ai/providers/antigravity-cli/conversation-store";
@@ -18,6 +19,7 @@ import {
 	type AgyTransportOptions,
 } from "@oh-my-pi/pi-ai/providers/antigravity-cli/host";
 import type { McpToolOutput } from "@oh-my-pi/pi-ai/providers/antigravity-cli/mcp-bridge";
+import { ReplayTextLimitError, transcriptDigest } from "@oh-my-pi/pi-ai/providers/antigravity-cli/reconcile";
 import { StepWriter } from "@oh-my-pi/pi-ai/providers/antigravity-cli/step-writer";
 import type {
 	AssistantMessage,
@@ -345,7 +347,11 @@ class Harness {
 	readonly transports: FakeTransport[] = [];
 	readonly loadSessions: string[] = [];
 	readonly sessions: string[] = [];
-	readonly geminiDir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-host-test-"));
+	readonly geminiDir: string;
+
+	constructor(root = os.tmpdir()) {
+		this.geminiDir = fs.mkdtempSync(path.join(root, "agy-host-test-"));
+	}
 
 	schedule = (delayMs: number, callback: () => void): FakeTimer => {
 		const timer: FakeTimer = { delayMs, callback, cancelled: false, cancel: () => (timer.cancelled = true) };
@@ -415,21 +421,107 @@ function readResult(message: AssistantMessage, text: string): ToolResultMessage 
 	return toolResultMessage(call.id, text, { toolName: call.name });
 }
 
-it("rejects an oversized UTF-8 replay before starting a new conversation", async () => {
-	const harness = new Harness();
+it.each([
+	{ oversized: "history", compact: true },
+	{ oversized: "new input", compact: false },
+	{ oversized: "request plus developer guidance and result", compact: false },
+	{ oversized: "tool results plus steering", compact: false },
+])(
+	"rejects oversized UTF-8 $oversized before dispatch and only requests useful compaction",
+	async ({ oversized, compact }) => {
+		const harness = new Harness();
+		const host = new AgyHost({
+			schedule: harness.schedule,
+			startTransport: harness.startTransport,
+		});
+		try {
+			const messages: Message[] = [user("first")];
+			if (oversized === "request plus developer guidance and result") {
+				messages.push(
+					{ role: "developer", content: "é".repeat(25_000), timestamp: 0 },
+					assistantMessage([{ type: "toolCall", id: "a", name: "read", arguments: { path: "a" } }], {
+						stopReason: "stop",
+					}),
+					toolResultMessage("a", "x".repeat(100_000)),
+				);
+			} else if (oversized === "tool results plus steering") {
+				const output = "é".repeat(30_000);
+				messages.push(
+					assistantMessage([
+						{ type: "toolCall", id: "a", name: "read", arguments: { path: "a" } },
+						{ type: "toolCall", id: "b", name: "read", arguments: { path: "b" } },
+					]),
+					toolResultMessage("a", output),
+					toolResultMessage("b", output),
+					user("x".repeat(20_000)),
+					// The combined input fits without the opening checkpoint.
+					{ role: "developer", content: "y".repeat(9_450), timestamp: 0 },
+				);
+			} else {
+				const large = "é".repeat(75_000);
+				messages.push(
+					assistantMessage([{ type: "text", text: compact ? large : "done" }], { stopReason: "stop" }),
+					user(compact ? "latest request" : large),
+				);
+			}
+			const writer = harness.writer();
+			try {
+				await host.step(harness.model, { messages }, { geminiDir: harness.geminiDir }, writer);
+			} catch (error) {
+				writer.fail(await AIError.finalize(error));
+			}
+			expect(writer.output.errorMessage).toMatch(
+				/Antigravity CLI conversation replay.*byte limit.*prompt was not sent/,
+			);
+			expect(AIError.isPayloadRejection(writer.output)).toBe(false);
+			expect(AIError.isContextOverflow(writer.output)).toBe(true);
+			expect(ReplayTextLimitError.isRejection(writer.output)).toBe(true);
+			expect(writer.output.errorClassificationMessage).toBe(
+				compact ? ReplayTextLimitError.classification : ReplayTextLimitError.irreducible,
+			);
+			expect(AIError.retriable(writer.output.errorId!)).toBe(false);
+			expect(writer.output.errorStatus).toBeUndefined();
+			expect(harness.sessions).toEqual([]);
+		} finally {
+			host.close();
+			fs.rmSync(harness.geminiDir, { recursive: true, force: true });
+		}
+	},
+);
+
+it.each(["fresh", "missing checkpoint"])("keeps the live conversation after a local replay refusal: %s", async kind => {
+	// A missing checkpoint searches every sibling account. Keep that search inside the fixture.
+	const root = fs.mkdtempSync(path.join(os.tmpdir(), "agy-accounts-"));
+	const harness = new Harness(root);
 	const host = new AgyHost({
 		schedule: harness.schedule,
 		startTransport: harness.startTransport,
 	});
 	try {
-		const history = assistantMessage([{ type: "text", text: "é".repeat(75_000) }], { stopReason: "stop" });
-		await expect(harness.step([user("earlier request"), history, user("latest request")], host)).rejects.toThrow(
-			/Antigravity CLI conversation replay.*byte limit.*prompt was not sent/,
-		);
-		expect(harness.sessions).toEqual([]);
+		const request = user("first");
+		const first = await harness.step([request], host);
+		const answer = assistantMessage([{ type: "text", text: "done" }], { stopReason: "stop" });
+		const oversized = [user("é".repeat(75_000)), answer];
+		if (kind === "missing checkpoint") {
+			answer.providerPayload = {
+				type: "antigravityCli",
+				conversationId: crypto.randomUUID(),
+				digest: transcriptDigest(oversized),
+				checkpoint: { steps: 1, generations: 1, executions: 1 },
+			};
+		}
+		oversized.push(user("different branch"));
+		await expect(harness.step(oversized, host)).rejects.toThrow(/conversation replay.*byte limit/);
+		expect(harness.transports[0].closed).toBe(false);
+		expect(host.hasPendingTurn).toBe(false);
+		const next = await harness.step([request, first.output, user("continue")], host);
+		expect(next.output.stopReason).toBe("stop");
+		expect(harness.transports).toHaveLength(1);
+		expect(harness.sessions).toHaveLength(1);
+		expect(harness.loadSessions).toEqual([]);
 	} finally {
 		host.close();
-		fs.rmSync(harness.geminiDir, { recursive: true, force: true });
+		fs.rmSync(root, { recursive: true, force: true });
 	}
 });
 
@@ -502,8 +594,8 @@ describe("AgyHost idle stop", () => {
 							sessionId: params.sessionId,
 							update: { sessionUpdate: "tool_call", toolCallId: "t1", title: "mcp_ide-tools_read" },
 						});
-						// Park the host at the unresolved tool call; the result never arrives.
 						await options.onCall("read", { path: "foo" }, params.sessionId);
+						harness.emitText(options, params.sessionId, "finished");
 						return { stopReason: "end_turn" };
 					},
 					cancel: async () => ({}),
@@ -513,10 +605,26 @@ describe("AgyHost idle stop", () => {
 				return Promise.resolve(transport);
 			},
 		});
-		await harness.step([user("read the file")], host, [READ_TOOL]);
-
-		expect(harness.transports[0].closed).toBe(false);
-		expect(harness.armedIdleStop(idleStopMs)).toBeUndefined();
+		try {
+			const request = user("read the file");
+			const parked = await harness.step([request], host, [READ_TOOL]);
+			expect(harness.armedIdleStop(idleStopMs)).toBeUndefined();
+			await expect(harness.step([user("é".repeat(75_000))], host)).rejects.toThrow(/conversation replay/);
+			// Without the parked step's tools, even a matching transcript needs a replay.
+			const moved = [request, parked.output, readResult(parked.output, "é".repeat(75_000))];
+			await expect(harness.step(moved, host)).rejects.toThrow(/conversation replay/);
+			expect(host.exceedsReplayTextLimit(moved, harness.model)).toBe(true);
+			expect(harness.armedIdleStop(idleStopMs)).toBeUndefined();
+			expect(harness.transports[0].closed).toBe(false);
+			const next = await harness.step([request, parked.output, readResult(parked.output, "done")], host, [
+				READ_TOOL,
+			]);
+			expect(next.output.stopReason).toBe("stop");
+			expect(harness.sessions).toHaveLength(1);
+		} finally {
+			host.close();
+			fs.rmSync(harness.geminiDir, { recursive: true, force: true });
+		}
 	});
 });
 

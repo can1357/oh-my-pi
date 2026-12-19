@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- `Agent.projectProviderMessages()` previews the messages a model will receive, including in-band tool calls and results ([#22615](https://github.com/can1357/oh-my-pi/pull/22615) by [@itskaism](https://github.com/itskaism)).
+
 ### Fixed
 
 - Fixed `planProgressiveShake` with `targetTokens` so it now drops thinking content immediately after dead weight, and drops protected-tail thinking before compacting tail tool results, regardless of any relevance score assigned by a ranker.

@@ -177,6 +177,15 @@ export function isConversationalUser(message: ConversationalUserCarrier | null |
 	return message?.[kConversationalUser] === true;
 }
 
+/** In-band dialects send a run of tool results as one user message. Keep its role for replay accounting only. */
+export const kInbandToolResult = Symbol("provider.message.inbandToolResult");
+
+export type InbandToolResultCarrier = object & { [kInbandToolResult]?: true };
+
+export function isInbandToolResult(message: InbandToolResultCarrier | undefined): boolean {
+	return message?.[kInbandToolResult] === true;
+}
+
 /**
  * Marks a `role: "user"` message that `transformMessages` synthesized rather
  * than one the user sent.
