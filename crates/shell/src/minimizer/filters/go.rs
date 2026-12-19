@@ -133,14 +133,14 @@ fn aggregate_go_test_success(input: &str) -> String {
 		}
 
 		let candidate = render_go_test_json_line(trimmed);
-		let line_to_count = candidate.as_deref().unwrap_or(trimmed);
-		let lower = line_to_count.trim().to_ascii_lowercase();
+		let line_to_count = candidate.as_deref().unwrap_or(trimmed).trim();
+		let starts_with = |prefix| primitives::starts_with_ignore_ascii_case(line_to_count, prefix);
 
-		if lower.starts_with("ok\t") || lower.starts_with("ok  ") {
+		if starts_with("ok\t") || starts_with("ok  ") {
 			packages_ok += 1;
-		} else if lower.starts_with("?\t") || lower.starts_with("?   ") {
+		} else if starts_with("?\t") || starts_with("?   ") {
 			no_tests += 1;
-		} else if lower.starts_with("--- skip") {
+		} else if starts_with("--- skip") {
 			tests_skipped += 1;
 		}
 	}
