@@ -10,7 +10,7 @@ function workerThreads(): typeof WorkerThreads {
 	if (!workerThreadsCache) workerThreadsCache = require("node:worker_threads") as typeof WorkerThreads;
 	return workerThreadsCache;
 }
-import { isRecord, logger, Snowflake, workerHostEntry } from "@oh-my-pi/pi-utils";
+import { isRecord, logger, raiseOomScore, Snowflake, workerHostEntry } from "@oh-my-pi/pi-utils";
 import {
 	createWorkerHandle,
 	createWorkerSubprocess,
@@ -69,8 +69,6 @@ export interface VmRunState {
 	parentToolCallId?: string;
 	onText?: (chunk: string) => void;
 	onDisplay?: (output: EvalDisplayOutput) => void;
-	/** Shows the user `out://` replies of the run's bridged tool calls; absent, those calls are refused. */
-	onReply?: (text: string) => void;
 	/** Each file the run's `sh()` and `write()` calls change. */
 	onFileChange?: (change: FileChange) => void;
 	/** Host-side collector, never serialized into the worker. */
@@ -821,7 +819,6 @@ async function handleToolCall(session: JsSession, msg: Extract<WorkerOutbound, {
 			parentToolCallId: pending.runState.parentToolCallId,
 			signal: ctrl.signal,
 			cellTimeoutMs: pending.cellTimeoutMs,
-			onReply: pending.runState.onReply,
 			onText: pending.runState.onText,
 			onFileChange: pending.runState.onFileChange,
 			touchLog: pending.runState.touchLog,
@@ -1056,6 +1053,7 @@ function spawnJsProcess(sessionId?: string): JsEvalWorkerHandle {
 		unref: false,
 	});
 	const pid = spawned.proc.pid;
+	raiseOomScore(pid);
 	const board = registerOnBoard({
 		kind: "external",
 		scope: { kind: "session", id: sessionId || `process-${process.pid}` },

@@ -54,7 +54,6 @@ import type { JobWidgetView } from "../tools/details/job-widget";
 import type { RichText, RichTextPart, ShellTrace } from "@oh-my-pi/pi-wire";
 import type { SystemPromptSources } from "./context-usage";
 import type { ToolSession } from "../tools";
-import type { RenderedToolCatalog } from "../system-prompt";
 import type { ToolCommandState } from "../tools/tool-commands";
 import type { CodexAutoRedeemCoordinator } from "./codex-auto-reset";
 import type { PersistentThinking } from "./persistent-thinking";
@@ -372,7 +371,7 @@ export interface AgentSessionConfig {
 	reconcileSettingsGatedTools?: (isBuiltIn: (name: string) => boolean) => Promise<SettingsGatedToolDelta>;
 	/** Current session pre-LLM message transform pipeline. */
 	transformContext?: (messages: AgentMessage[], signal?: AbortSignal) => AgentMessage[] | Promise<AgentMessage[]>;
-	/** Main-loop controls to replay when native compaction rebuilds a previously sent prefix. */
+	/** Persistent controls: projected onto main turns by `prepareConversationRequest`, replayed by side turns and native compaction. */
 	persistentThinking?: PersistentThinking;
 	/** Provider request transform applied after message conversion. */
 	transformProviderContext?: (context: Context, model: Model, signal?: AbortSignal) => Context | Promise<Context>;
@@ -412,8 +411,6 @@ export interface AgentSessionConfig {
 	rebuildSystemPrompt?: SystemPromptRebuilder;
 	/** Sources of the initial base prompt, as returned by `buildSystemPrompt`. */
 	systemPromptSources?: SystemPromptSources;
-	/** Tool catalog the initial base prompt renders, as returned by `buildSystemPrompt`. */
-	systemPromptToolCatalog?: RenderedToolCatalog;
 	/** Tools mounted as bash commands, for `/tools` display. */
 	getToolCommandEntries?: () => Array<{ name: string; summary: string }>;
 	/** Tool command presentation state backed by the canonical tool map. */
@@ -422,6 +419,8 @@ export interface AgentSessionConfig {
 	presentationPinnedToolNames?: ReadonlySet<string>;
 	/** Whether enabled MCP tools present as eval namespaces (`mcp.evalNamespaces`); read at every apply. */
 	bindsMcpToEval?: () => boolean;
+	/** Live `mcp.namespaceThreshold`: MCP servers with more tools present as one namespace (0 disables). */
+	mcpNamespaceThreshold?: () => number;
 	/** MCP tools of the initial slate presented as eval namespace methods. */
 	evalBoundToolNames?: Iterable<string>;
 	/** Accessor for live MCP server instructions. */
@@ -454,6 +453,13 @@ export interface AgentSessionConfig {
 	providerPromptCacheKeySource?: "explicit" | "fork";
 	/** Builds each advisor's own tool slate against a tool session no other advisor shares. */
 	advisorTools?: AdvisorToolFactory;
+	/**
+	 * Builds the tool slate of a side turn that may read (`EphemeralTurnOptions.readTools`), on its own tool
+	 * session and under its own agent identity, so main's tool state and attribution stay untouched.
+	 */
+	sideTools?: AdvisorToolFactory;
+	/** The execute-time context (approval mode and policies) for side-turn tools; see `advisorGetToolContext`. */
+	sideGetToolContext?: (toolCall?: ToolCallContext) => AgentToolContext | undefined;
 	/**
 	 * The execute-time context for the advisor's loop and bridge tools.
 	 *
@@ -761,8 +767,16 @@ export interface EphemeralTurnOptions {
 	history?: readonly Message[];
 	/** Opaque provider-lineage key for a series of related side turns. Rotate it after cancellation or failure before retrying. */
 	conversationKey?: string;
-	/** Omit tool definitions and request no tool calls. Rejects before inference on transports with mandatory native tools (Cursor). Tool calls are never executed, even when this option is omitted. */
+	/** Omit tool definitions and request no tool calls. Rejects before inference on transports with mandatory native tools (Cursor). Without `readTools`, tool calls are never executed, even when this option is omitted. */
 	tools?: false;
+	/**
+	 * Built-in tools the turn may run, for up to `maxRounds` rounds of calls (absent: until the model stops
+	 * calling them or the turn is aborted); each round sends the context
+	 * again. They run from a fresh tool session (the advisor tool factory), so main's tool state (hashline
+	 * snapshots, read counts) is untouched; a call to any other tool is refused. Absent, or with no factory:
+	 * no tool runs. Not with `tools: false`.
+	 */
+	readTools?: { names: readonly string[]; maxRounds?: number };
 	/** Optional positive safe-integer output-token cap. Transports that omit or overwrite caller output limits reject this option before inference. On budget-thinking models a cap disables optional thinking (models that require it reject the cap). */
 	maxTokens?: number;
 	/** Run at the model's lowest effort where the provider carries the change as a per-message control that keeps the prompt cache (Anthropic per-message effort, OpenAI `configuration_update`) and the session thinks. Elsewhere the session's reasoning applies, since changing request-level reasoning forfeits the cache. */
@@ -793,4 +807,10 @@ export interface EphemeralTurnOptions {
 export interface EphemeralTurnResult {
 	replyText: string;
 	assistantMessage: AssistantMessage;
+	/**
+	 * What the turn added after its prompt, in order: each tool round's call and results (`readTools`), then the
+	 * final reply without tool calls. Replayed as `history` (after the prompt), a later side turn sees what this
+	 * one looked up, not only what it answered.
+	 */
+	messages: Message[];
 }

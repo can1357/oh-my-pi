@@ -1,5 +1,6 @@
 auth "cursor" {
     name "Cursor (Claude, GPT, etc.)"
+    connected-name "Cursor"
     login "custom" hook="cursor"
     refresh hook="cursor"
 }
