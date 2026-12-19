@@ -585,11 +585,6 @@ export function maskAssistantMessage(
 					providerPayload = undefined;
 				}
 				break;
-			case "geminiNativeContent":
-				if (providerPayload.content.parts.some(part => geminiPartHasSecret(part, hasSecret))) {
-					providerPayload = undefined;
-				}
-				break;
 			case "anthropicCompaction":
 				if (hasSecret(providerPayload.content)) providerPayload = undefined;
 				break;
@@ -689,16 +684,5 @@ function cursorRecordHasSecret(record: string, hasSecret: (value: unknown) => bo
 					return false;
 			}
 		})
-	);
-}
-
-function geminiPartHasSecret(part: Record<string, unknown>, hasSecret: (value: unknown) => boolean): boolean {
-	return (
-		hasSecret(part.text) ||
-		(isRecord(part.functionCall) && hasSecret(part.functionCall.args)) ||
-		(isRecord(part.functionResponse) && hasSecret(part.functionResponse.response)) ||
-		(isRecord(part.executableCode) && hasSecret(part.executableCode.code)) ||
-		(isRecord(part.codeExecutionResult) && hasSecret(part.codeExecutionResult.output)) ||
-		(isRecord(part.fileData) && hasSecret(part.fileData.fileUri))
 	);
 }
