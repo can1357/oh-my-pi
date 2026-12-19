@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- Fixed OpenAI Responses replay returning HTTP 400 (`string_above_max_length`) for valid tool calls padded with over 1MiB of insignificant whitespace by compacting whitespace outside JSON strings in the replayed arguments ([#22945](https://github.com/can1357/oh-my-pi/pull/22945) by [@yuzu-octopus](https://github.com/yuzu-octopus))
+
 ## [19.8.3] - 2026-12-19
 
 ### Breaking Changes
