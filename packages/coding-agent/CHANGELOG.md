@@ -4,7 +4,7 @@
 
 ### Added
 
-- `registerProvider` accepts `transcribe`, so an extension provider serves dictation and the `/v1/audio/transcriptions` route of `omp auth-gateway stdio` with its own speech-to-text transport; an extension registering a provider another extension owns now keeps its own `stream`, `generateImage`, `webSearch`, `discoverModels` and `rules` ([#23413](https://github.com/can1357/oh-my-pi/pull/23413) by [@Xytronix](https://github.com/Xytronix)).
+- `registerProvider` accepts `transcribe`, so an extension provider serves dictation and the `/v1/audio/transcriptions` route of `omp auth-gateway stdio` with its own speech-to-text transport ([#23413](https://github.com/can1357/oh-my-pi/pull/23413) by [@Xytronix](https://github.com/Xytronix)).
 - Agent Hub's `/` filter also matches each agent's task summary ([#23147](https://github.com/can1357/oh-my-pi/pull/23147) by [@Yahiro025](https://github.com/Yahiro025)).
 - RPC `get_state` reports whether the advisor is on (`advisorEnabled`) and lists each advisor with its status and model (`advisors`), so clients can show an advisor that settings turn on by default; an entry with `model` has a live runtime attached ([#23206](https://github.com/can1357/oh-my-pi/pull/23206) by [@pasquale95](https://github.com/pasquale95))
 - RPC hosts can switch plan mode with `/plan on`, `/plan off` and `/plan <task>`, read it as `planModeEnabled` in `get_state`, and approve plans through an approval select that names the plan file. ACP clients can also switch plan mode with `/plan` ([#23176](https://github.com/can1357/oh-my-pi/pull/23176) by [@pasquale95](https://github.com/pasquale95))
@@ -20,6 +20,7 @@
 
 ### Fixed
 
+- An extension registering a provider another extension owns keeps its own `stream`, `generateImage`, `webSearch`, `discoverModels` and `rules` instead of losing them ([#23413](https://github.com/can1357/oh-my-pi/pull/23413) by [@Xytronix](https://github.com/Xytronix)).
 - Edit headers (`@@:open`, `@@:find`, `@@:rep` …) that the model copies from a file, page or message into an edit are written as text instead of opening another file or starting another operation, with every model (reported by [@radkawar](https://github.com/radkawar)).
 - A collab guest no longer runs turns of its own: scheduled prompts in the host's transcript, `/btw` and continue/retry stay with the host, so the guest's credentials never reach the host's model endpoint.
 - Page data shaped like a serialized function (`{__omp_fn: …}`) passed back to a browser or computer helper is treated as data instead of being compiled in omp's process.
