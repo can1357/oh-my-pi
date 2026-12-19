@@ -1,5 +1,5 @@
 import { describe, expect, it } from "bun:test";
-import { AgentAwaits } from "@oh-my-pi/pi-coding-agent/registry/agent-awaits";
+import { AgentAwaits, orderedNow } from "@oh-my-pi/pi-coding-agent/registry/agent-awaits";
 
 describe("AgentAwaits", () => {
 	it("names the chain through which an agent waits on another", () => {
@@ -14,7 +14,7 @@ describe("AgentAwaits", () => {
 	it("a message sent after an interruptible block began ends it", () => {
 		const awaits = new AgentAwaits();
 		awaits.hold("B", ["A"], { interruptible: true, message: true });
-		expect(awaits.blocksOn("B", "A", Date.now() + 1)).toBe(false);
+		expect(awaits.blocksOn("B", "A", orderedNow())).toBe(false);
 		expect(awaits.blocksOn("B", "A", 0)).toBe(true);
 	});
 

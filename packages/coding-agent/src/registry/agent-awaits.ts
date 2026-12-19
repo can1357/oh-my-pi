@@ -13,6 +13,22 @@
  */
 export const USER_AWAIT_ID = "@user";
 
+let lastOrderedAt = 0;
+
+/**
+ * `Date.now()`, moved just past the last value it returned when the clock has not advanced, so two events in one
+ * millisecond (a hold and the message that ends it) keep the order they happened in. For order only: a block's
+ * `since`, the bus's `IrcBus.lastMessageAt` and an unanswered send's `sentOrder` compare these.
+ *
+ * The last value is module state and never moves back: a clock set earlier (a mocked `Date.now()`) still yields
+ * increasing values, so events keep their order however the clock is set.
+ */
+export function orderedNow(): number {
+	const now = Date.now();
+	lastOrderedAt = now > lastOrderedAt ? now : lastOrderedAt + 1 / 1024;
+	return lastOrderedAt;
+}
+
 interface AwaitHold {
 	/** The block ends once any one of these finishes (or, for a {@link message} hold, messages the waiter). */
 	awaited: readonly string[];
@@ -81,7 +97,7 @@ export class AgentAwaits implements AgentAwaitsApi {
 		if (awaited.length === 0) return () => {};
 		const hold: AwaitHold = {
 			awaited,
-			since: Date.now(),
+			since: orderedNow(),
 			interruptible: options.interruptible,
 			message: options.message === true,
 		};

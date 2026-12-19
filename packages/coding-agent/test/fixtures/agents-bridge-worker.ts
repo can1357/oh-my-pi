@@ -10,6 +10,7 @@ import type { Effort } from "@oh-my-pi/pi-ai";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "../../src/config/model-registry";
+import { executeSend } from "../../src/irc/messaging";
 import { Settings } from "../../src/config/settings";
 import type { EffectiveExtensionRoots } from "../../src/capability/types";
 import { IrcBus } from "../../src/irc/bus";
@@ -99,6 +100,8 @@ export interface AgentsProbe {
 	releaseTeardown(): Promise<void>;
 	/** Whether the worker's lifecycle proxy manages the worker's registry proxy. */
 	manages(): Promise<boolean>;
+	/** `write agent://<to>?notice` from `senderId` on this worker, as the write tool runs it; the answer's text. */
+	notice(senderId: string, to: string, message: string): Promise<string>;
 	/** Attach a bus receiver for `id` here that records message bodies, refusing `"refuse"`. */
 	receive(id: string): Promise<void>;
 	/** Bodies the receiver of `id` took. */
@@ -323,6 +326,10 @@ const probe: AgentsProbe = {
 		return session.isDisposed;
 	},
 	manages: async () => AgentLifecycleManager.global().manages(AgentRegistry.global()),
+	notice: async (senderId, to, message) => {
+		const result = await executeSend({ registry: AgentRegistry.global(), senderId }, { to, message, notice: true });
+		return result.content.map(block => (block.type === "text" ? block.text : "")).join("");
+	},
 };
 
 function isProbeGlobals(value: unknown): value is AgentsProbeGlobals {

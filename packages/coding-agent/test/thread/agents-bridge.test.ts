@@ -339,6 +339,21 @@ describe("agent bridging across subagent workers", () => {
 		);
 	});
 
+	it("carries a notice written on a worker to main as a notice that answers nothing and owes nothing", async () => {
+		const { probe } = await startWorker();
+		const registry = AgentRegistry.global();
+		registry.register({ id: "Peer", displayName: "Peer", kind: "sub", session: await mainSession("Peer") });
+		const bus = IrcBus.global();
+		bus.park({ from: "Peer", to: "Lead", body: "is the build done?" });
+		const waiting = bus.wait("Peer", { directOnly: true }, 0);
+		expect(await probe.notice("Lead", "Peer", "watcher: build ended")).toContain("Delivered to Peer");
+		expect(await waiting).toMatchObject({ from: "Lead", body: "watcher: build ended", notice: true });
+		// Main's bus filed it as a notice: no reply owed by Peer, Peer's ask still open, and a wait of Peer's ended.
+		expect(bus.unansweredSends("Lead", 0)).toEqual([]);
+		expect(bus.unansweredSends("Peer", 0).map(send => send.to)).toEqual(["Lead"]);
+		expect(bus.lastMessageAt("Lead", "Peer")).toBeNumber();
+	}, 20_000);
+
 	it("routes messages for a session-less agent to a worker's bus receiver, and drops it with the worker", async () => {
 		const { worker, probe } = await startWorker();
 		AgentRegistry.global().register({
