@@ -267,10 +267,15 @@ function mergeDiagnosticsWithWarnings(
 	};
 }
 
+// Hashline can retain a wrapped section name even after resolving the inner URL.
+function unwrapEditTarget(authored: string): string {
+	return unwrapHashlineHeaderPath(authored.trim()).replace(/^@/, "");
+}
+
 function toPerFileResult(
 	file: EditFileOutcome,
-	mode: EditMode | "magic",
-	sandboxRoots: readonly string[],
+	mode: EditMode,
+	inputSandboxRoots: readonly string[] | undefined,
 	checkoutNotice?: string,
 ): EditToolPerFileResult {
 	let diagnostics = parseDiagnostics(file.diagnosticsJson);
@@ -279,16 +284,10 @@ function toPerFileResult(
 	}
 	const resultPath = file.moveTo ?? file.path;
 	const meta = outputMeta().diagnostics(diagnostics?.summary ?? "", diagnostics?.messages ?? []);
-	// Input-based calls lack a path in their arguments. A tag can recover a sandbox file by its disk path.
 	if (
-		mode !== "replace" &&
-		mode !== "patch" &&
-		!extractUriScheme(unwrapHashlineHeaderPath(file.displayPath.trim()).replace(/^@/, "")) &&
-		!(
-			mode === "hashline" &&
-			path.isAbsolute(file.displayPath) &&
-			sandboxRoots.some(root => pathIsWithin(root, file.path))
-		)
+		inputSandboxRoots &&
+		!extractUriScheme(unwrapEditTarget(file.displayPath)) &&
+		!inputSandboxRoots.some(root => pathIsWithin(root, file.path))
 	) {
 		meta.sourcePath(file.displayPath);
 	}
@@ -315,13 +314,13 @@ function mutationKey(sourcePath: string, moveTo?: string): string {
 
 function aggregateDetails(
 	files: readonly EditFileOutcome[],
-	mode: EditMode | "magic",
-	sandboxRoots: readonly string[],
+	mode: EditMode,
+	inputSandboxRoots: readonly string[] | undefined,
 	checkoutNotices: ReadonlyMap<string, string>,
 ): EditToolDetails | undefined {
 	if (files.length === 0) return undefined;
 	const perFileResults = files.map(file =>
-		toPerFileResult(file, mode, sandboxRoots, checkoutNotices.get(mutationKey(file.path, file.moveTo))),
+		toPerFileResult(file, mode, inputSandboxRoots, checkoutNotices.get(mutationKey(file.path, file.moveTo))),
 	);
 	const rejections = files.filter(file => file.rejection);
 	const rejected =
@@ -488,9 +487,7 @@ function deferredPlaceholder(path: string): PerFileDiffPreview {
 
 /** Whether the authored edit target `authored` names the internal URL `url` as the native engine keys it. */
 function namesUrl(authored: string, url: string): boolean {
-	const normalized = InternalUrlRouter.instance().normalize(
-		unwrapHashlineHeaderPath(authored.trim()).replace(/^@/, ""),
-	);
+	const normalized = InternalUrlRouter.instance().normalize(unwrapEditTarget(authored));
 	const authority = (value: string) => value.indexOf("://") + 3;
 	return (
 		normalized.slice(0, authority(normalized)).toLowerCase() === url.slice(0, authority(url)).toLowerCase() &&
@@ -912,12 +909,10 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 			};
 		}
 
-		const details = aggregateDetails(
-			outcome.files,
-			this.#magic ? "magic" : this.mode,
-			current.sandboxRoots,
-			checkoutNotices,
-		);
+		// Direct calls already name their path, which may differ from the display path (`[a.txt]` vs `a.txt`).
+		// Magic's internal replace calls come from a single input-only request.
+		const inputSandboxRoots = "input" in params || this.#magic ? current.sandboxRoots : undefined;
+		const details = aggregateDetails(outcome.files, this.mode, inputSandboxRoots, checkoutNotices);
 		// Rejected operations beside applied ones: the result is an error,
 		// though its diff landed.
 		const result: AgentToolResult<EditToolDetails, TInput> = {

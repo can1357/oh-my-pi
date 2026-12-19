@@ -1,6 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
+import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
+import { extractFileOpsFromMessage } from "@oh-my-pi/pi-agent-core/compaction";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { type EditMode, EditTool, getEditStore } from "@oh-my-pi/pi-coding-agent/edit";
 import { resolveLocalUrlToPath } from "@oh-my-pi/pi-coding-agent/internal-urls";
@@ -8,6 +10,7 @@ import { InternalUrlRouter } from "@oh-my-pi/pi-coding-agent/internal-urls/route
 import type { ProtocolHandler } from "@oh-my-pi/pi-coding-agent/internal-urls/types";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { createFileOps } from "@oh-my-pi/snapcompact";
 
 let tmp: TempDir;
 let tmpDir: string;
@@ -33,6 +36,22 @@ function localFile(url: string): string {
 	return resolveLocalUrlToPath(url, { getArtifactsDir: () => artifactsDir, getSessionId: () => "session-a" });
 }
 
+function editedPaths(result: AgentToolResult<unknown>): string[] {
+	const files = createFileOps();
+	extractFileOpsFromMessage(
+		{
+			...result,
+			role: "toolResult",
+			toolName: "edit",
+			toolCallId: "edit",
+			isError: result.isError ?? false,
+			timestamp: 0,
+		},
+		files,
+	);
+	return [...files.edited];
+}
+
 beforeEach(async () => {
 	resetSettingsForTest();
 	tmp = TempDir.createSync("omp-edit-urls-");
@@ -56,17 +75,20 @@ describe("EditTool internal URL targets", () => {
 			input: `[notes.md#${tag}]\nPUT 1-1:\n+new`,
 		});
 		expect(await Bun.file(target).text()).toBe("new\n");
-		expect(result.details?.meta?.source).toBeUndefined();
+		expect(editedPaths(result)).toEqual([]);
 	});
 
-	it("keeps an @local:/ edit out of the file ledger", async () => {
+	it.each([
+		["an @local:/ alias", () => "@local:/notes.md"],
+		["an absolute sandbox path", () => localFile("local://notes.md")],
+	])("keeps an edit through %s out of the file ledger", async (_label, address) => {
 		const target = localFile("local://notes.md");
 		await Bun.write(target, "old\n");
-		const result = await new EditTool(createSession(), "sloppy").execute("alias", {
-			input: "@@:open @local:/notes.md\n@@:find\nold\n@@:rep\nnew",
+		const result = await new EditTool(createSession(), "sloppy").execute("edit", {
+			input: `@@:open ${address()}\n@@:find\nold\n@@:rep\nnew`,
 		});
 		expect(await Bun.file(target).text()).toBe("new\n");
-		expect(result.details?.meta?.source).toBeUndefined();
+		expect(editedPaths(result)).toEqual([]);
 	});
 
 	it("edits the single-slash local:/ spelling in the sandbox its read-tier approval describes", async () => {
