@@ -2,12 +2,14 @@
  * Child process for the hint single-flight test: creates its ready file, waits
  * for one stdin line (the parent's start barrier), then condenses the same six
  * hints as its sibling under a daemon mutex, appending one line per model
- * request to the calls file. Exits 0 once every hint settled.
+ * request to the calls file. Exits 0 once every hint settled, after it recorded
+ * the daemons it launched for the harness.
  */
 import * as fs from "node:fs";
 import { closeDaemonClient } from "../../src/daemon/client";
 import { daemonMutex } from "../../src/daemon/modules/mutex";
 import { RoutingHintCatalog, SkillDescriptionStore } from "../../src/extensibility/skill-descriptions";
+import { recordLaunchedDaemons } from "./daemon-harness";
 
 const [storePath, callsPath, readyPath] = process.argv.slice(2);
 const store = SkillDescriptionStore.open(storePath);
@@ -39,4 +41,5 @@ catalog.hints(
 await catalog.waitForPending();
 await store.close();
 await closeDaemonClient();
+await recordLaunchedDaemons();
 process.exit(0);
