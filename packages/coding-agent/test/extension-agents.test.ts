@@ -341,6 +341,30 @@ describe("ExtensionContext.startAgent", () => {
 		expect(AgentRegistry.global().get(id)?.history).toMatchObject({ resolvedModel: "remote/served:high", execution });
 	});
 
+	it("applies a reported effort to the model its messages named", async () => {
+		await start();
+		const agent = gated();
+		let runCtx: ExtensionAgentRunContext | undefined;
+		const { id } = await ctx.startAgent!({ name: "Effort" }, async run => {
+			runCtx = run;
+			return agent.run(run);
+		});
+		runCtx!.append(assistant("Working."));
+		runCtx!.setExecution({ effort: "high" });
+		const progress = frames
+			.filter(frame => frame.channel === TASK_SUBAGENT_PROGRESS_CHANNEL)
+			.map(frame => (frame.payload as SubagentProgressPayload).progress)
+			.at(-1)!;
+		expect(progress).toMatchObject({
+			resolvedModel: "remote-model:high",
+			resolvedModelIdentity: "remote-model",
+			resolvedThinkingLevel: "high",
+		});
+		agent.open("done");
+		await untilStatus(id, "parked");
+		expect(AgentRegistry.global().get(id)?.history).toMatchObject({ resolvedModel: "remote-model:high" });
+	});
+
 	it("delivers its result once, writes its output, and parks it when the run resolves", async () => {
 		await start();
 		const settled = deliveries(1);

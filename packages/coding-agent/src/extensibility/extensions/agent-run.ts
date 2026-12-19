@@ -509,7 +509,9 @@ export async function startExtensionAgent(
 					if (turnEnded) return;
 					takeExecution(update);
 					progress.execution = execution;
-					if (model) showModel(model);
+					// The effort applies to the model shown, whether the spec, an update or a message named it.
+					const identity = model ?? progress.resolvedModelIdentity;
+					if (identity) showModel(identity);
 					publishProgress();
 				},
 			};
