@@ -27,6 +27,7 @@
 ### Fixed
 
 - Fixed OpenTelemetry span status messages exposing returned tool error text when message capture was disabled or set to `summary`.
+- Fixed OpenTelemetry span status messages exposing returned tool errors or pre-execution cancellation reasons when message capture was disabled or set to `summary`.
 
 ## [19.7.0] - 2026-12-15
 
