@@ -7,6 +7,7 @@ import type {
 	ToolResultMessage,
 	UserContentBlock,
 } from "@oh-my-pi/pi-ai";
+import { isPromptCacheAnchor } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { prompt } from "@oh-my-pi/pi-utils";
 import { isExcludedFromContext } from "../message-context";
 import type { AgentMessage } from "../types";
@@ -265,15 +266,20 @@ export function convertMessageToLlm(message: AgentMessage): Message | undefined 
 					historyRewriteAt: message.timestamp,
 					timestamp: message.timestamp,
 				};
-			case "compactionSummary":
+			case "compactionSummary": {
+				// A stable-first archive opens the message through its prompt-cache anchor; the
+				// per-compaction parts (summary, retained prompts, the rest) follow it.
+				const blocks = message.blocks ?? [];
+				const stableEnd = blocks.findIndex(block => isPromptCacheAnchor(block)) + 1;
 				return {
 					role: "user",
 					content:
 						message.blocks !== undefined || message.retainedPrompts !== undefined
 							? [
+									...blocks.slice(0, stableEnd),
 									{ type: "text" as const, text: message.summary },
 									...(message.retainedPrompts ?? []),
-									...(message.blocks ?? []),
+									...blocks.slice(stableEnd),
 								]
 							: [
 									{
@@ -290,6 +296,7 @@ export function convertMessageToLlm(message: AgentMessage): Message | undefined 
 					providerPayload: message.providerPayload,
 					timestamp: message.timestamp,
 				};
+			}
 		}
 	}
 

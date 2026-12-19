@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- `markPromptCacheAnchor` marks a content block that ends a prefix shared across requests; Anthropic places a cache breakpoint on it while that costs no breakpoint on later conversation ([#23510](https://github.com/can1357/oh-my-pi/pull/23510) by [@sharifhh](https://github.com/sharifhh))
+
 ### Fixed
 
 - Fixed Google AI Ultra showing an upgrade-your-subscription error when Google requires account verification; the error now keeps Google's verification link ([#23483](https://github.com/can1357/oh-my-pi/issues/23483))

@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- A compaction summary whose archive carries a prompt-cache anchor places the summary and retained prompts after the anchored blocks, so the archive's stable start opens the message ([#23510](https://github.com/can1357/oh-my-pi/pull/23510) by [@sharifhh](https://github.com/sharifhh))
+
 ## [19.8.3] - 2026-12-19
 
 ### Fixed

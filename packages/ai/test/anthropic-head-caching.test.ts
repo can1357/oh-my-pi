@@ -10,7 +10,7 @@ import { streamAnthropic } from "@oh-my-pi/pi-ai/providers/anthropic";
 import type { MessageCreateParams, TextBlockParam } from "@oh-my-pi/pi-ai/providers/anthropic-wire";
 import { claudeBillingHeaderPrefix } from "@oh-my-pi/pi-ai/providers/claude-code-fingerprint";
 import type { AssistantMessage, CacheRetention, Context, Message, Model, ModelSpec, Tool } from "@oh-my-pi/pi-ai/types";
-import { markPerCallContextMessage } from "@oh-my-pi/pi-ai/utils/block-symbols";
+import { markPerCallContextMessage, markPromptCacheAnchor } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { requestBodyText } from "@oh-my-pi/pi-ai/utils/request-body";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { assistantMessage, toolResult } from "./helpers/tai8";
@@ -372,6 +372,64 @@ describe("anthropic head caching (general API-key path)", () => {
 		);
 		expect(cachedSystem(body)).toEqual([textSystem(body).length - 1]);
 		expect(cachedMessages(body)).toEqual([1, 2]);
+	});
+
+	// A compaction summary whose first block ends a prefix the next compaction shares.
+	// With the default head (last system block + last tool) the messages get 2 breakpoints.
+	// A text-only model flattens content to one string, so the anchor needs a vision model.
+	describe("prompt-cache anchor", () => {
+		const vision = buildModel({ ...MODEL_SPEC, input: ["text", "image"] });
+		const summary = (): Message => ({
+			role: "user",
+			content: [
+				markPromptCacheAnchor({ type: "text" as const, text: "HISTORY, opening part" }),
+				{ type: "text" as const, text: "Summary of this compaction" },
+			],
+			timestamp: 0,
+		});
+		const anchorCached = (body: MessageCreateParams) => {
+			const content = body.messages[0]?.content;
+			return Array.isArray(content) ? content.map(hasCache) : [];
+		};
+
+		it("takes the backstop slot while it would land on the summary, right after a compaction", async () => {
+			const body = await capture({ messages: [summary(), user("Reply OK")] }, vision);
+			expect(anchorCached(body)).toEqual([true, false]);
+			expect(cachedMessages(body)).toEqual([0, 1]);
+		});
+
+		it("never displaces a breakpoint on later conversation", async () => {
+			const later = [user("Reply OK"), reply("OK"), user("Next step")];
+			const body = await capture({ messages: [summary(), ...later] }, vision);
+			const unmarked = await capture(
+				{
+					messages: [
+						{
+							role: "user",
+							content: [
+								{ type: "text", text: "HISTORY, opening part" },
+								{ type: "text", text: "Summary of this compaction" },
+							],
+							timestamp: 0,
+						},
+						...later,
+					],
+				},
+				vision,
+			);
+			expect(anchorCached(body)).toEqual([false, false]);
+			expect(cachedMessages(body)).toEqual(cachedMessages(unmarked));
+			expect(cachedMessages(body)).toEqual([2, 3]);
+		});
+
+		it("uses a slot left over after the later breakpoints", async () => {
+			const body = await capture(
+				{ tools: [], messages: [summary(), user("Reply OK"), reply("OK"), user("Next step")] },
+				vision,
+			);
+			expect(anchorCached(body)).toEqual([true, false]);
+			expect(cachedMessages(body)).toEqual([0, 2, 3]);
+		});
 	});
 
 	it("falls back to tail anchoring when every system block is volatile", async () => {

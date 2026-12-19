@@ -1,4 +1,4 @@
-Resume prior conversation. Earlier turns archived under HISTORY below, oldest→newest. Read HISTORY fully; continue the live conversation following it.
+{% if archiveFirst %}Resume prior conversation. Earlier turns archived under HISTORY, oldest→newest. A part labeled as HISTORY's opening part, when present, comes before this note; the rest follows the HISTORY heading below. Read HISTORY fully; continue the live conversation following it.{% else %}Resume prior conversation. Earlier turns archived under HISTORY below, oldest→newest. Read HISTORY fully; continue the live conversation following it.{% endif %}
 
 Archived transcript scopes:
 {% if includeThinking %}- `¶user:`, `¶think:`, `¶ai:`, `¶call:`: user, assistant reasoning, assistant reply, tool call.

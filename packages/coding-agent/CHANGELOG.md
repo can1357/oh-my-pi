@@ -9,6 +9,7 @@
 ### Changed
 
 - The subagent tray and the Tape list running and queued agents newest first; rows still never move as agents work.
+- After a repeat snapcompact compaction, the first Anthropic request reads the unchanged start of the history archive from cache instead of writing it again ([#23510](https://github.com/can1357/oh-my-pi/pull/23510) by [@sharifhh](https://github.com/sharifhh))
 
 ### Fixed
 
