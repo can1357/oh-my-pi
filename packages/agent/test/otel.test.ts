@@ -10,6 +10,7 @@ import {
 	type CostEstimatorContext,
 	classifyGatewayResponseCacheStatus,
 	detectGatewayFromHeaders,
+	finishExecuteToolSpan,
 	type GatewayResponseCacheStatus,
 	GenAIAttr,
 	GenAIOperation,
@@ -326,6 +327,18 @@ describe("agent-loop OTEL instrumentation", () => {
 			});
 		},
 	);
+
+	it("keeps a direct SDK caller's error message out of status without full capture", () => {
+		const telemetry = resolveTelemetry({ captureMessageContent: false }, undefined);
+		const span = trace.getTracer("sdk").startSpan("sdk tool");
+		finishExecuteToolSpan(telemetry, span, {
+			isError: true,
+			errorMessage: "private result",
+			toolCallId: "call-1",
+			toolName: "read",
+		});
+		expect(findSpan("sdk tool")?.status).toEqual({ code: SpanStatusCode.ERROR, message: "tool_error" });
+	});
 
 	it("keeps an abort reason out of the tool span status when capture is off", async () => {
 		const controller = new AbortController();
