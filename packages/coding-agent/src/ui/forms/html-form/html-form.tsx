@@ -6,7 +6,7 @@
  * terminal draws the card from the model (`../../styles/forms/html-form.ts`).
  */
 import { computed, effect, type JSXNode, signal, untrack } from "@oh-my-pi/pi-tui";
-import { flattenLine } from "@oh-my-pi/pi-tui/text/sanitize";
+import { flattenLine } from "@oh-my-pi/pi-utils";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import type { TspSpan } from "@oh-my-pi/pi-wire";
 import { richTextToSpans } from "../../../atoms";
@@ -80,6 +80,9 @@ function chipSpans(document: AtomDocument | undefined, plainStyle?: string, flat
 	return spans;
 }
 
+/** What leads the Other answer, drawn or typed. */
+const OTHER_PROMPT = "Other: ";
+
 function mask(text: string): string {
 	return "•".repeat([...text].length);
 }
@@ -131,7 +134,7 @@ export function Block(props: {
 				</col>
 			);
 		case "pre":
-			return <code key={key} motionKey={key} role="omp.ask.pre" text={block.text.replaceAll("\t", "   ")} />;
+			return <code key={key} motionKey={key} role="omp.ask.pre" text={block.text.replaceAll("\t", "   ")} wrap />;
 		case "mermaid":
 			return <md key={key} motionKey={key} role="omp.ask.figure" text={fenced("mermaid", block.source)} />;
 		case "table": {
@@ -193,7 +196,7 @@ function OpenField(props: {
 		if (field.required) spans.push({ s: "error", t: " *" });
 		children.push(<text role="omp.ask.label" wrap="word" spans={spans} />);
 	}
-	if (field.kind === "choice") children.push(...choiceControls(model, index, field));
+	if (field.kind === "choice") children.push(choiceControls(model, index, field));
 	else if (field.multiline) {
 		children.push(
 			<col role="omp.field">
@@ -232,7 +235,7 @@ function OpenField(props: {
 	);
 }
 
-function choiceControls(model: HtmlFormModel, index: number, field: ChoiceField): JSXNode[] {
+function choiceControls(model: HtmlFormModel, index: number, field: ChoiceField): JSXNode {
 	const answer = model.answer(index);
 	const row = model.row();
 	const dropdown = isDropdown(field);
@@ -285,21 +288,40 @@ function choiceControls(model: HtmlFormModel, index: number, field: ChoiceField)
 		const typed = answer.other.text.trim().replaceAll("\n", " ");
 		// The Other answer counts once it has text.
 		const counts = answer.otherChosen && typed !== "";
+		// Highlighted, the row is the answer's text box: Tern draws it in the label's place.
 		items.push(
 			<item
 				key="other"
 				role={role}
 				label={
 					typed
-						? [{ s: "muted", t: "Other: " }, ...(chipSpans(answer.document, undefined, true) ?? [{ t: typed }])]
+						? [
+								{ s: "muted", t: OTHER_PROMPT },
+								...(chipSpans(answer.document, undefined, true) ?? [{ t: typed }]),
+							]
 						: [{ t: "Other…" }]
 				}
 				{...(counts && field.multi ? { icon: "check" } : {})}
 				{...(counts ? { tone: "accent" } : {})}
-			/>,
+			>
+				{row === OTHER_ROW ? (
+					<editor
+						key="input"
+						prompt={[{ s: "muted", t: OTHER_PROMPT }]}
+						placeholder="type your own"
+						sendable={false}
+						maxLines={4}
+						text={answer.other.text}
+						cursor={answer.other.cursor}
+						decor={editorDecor(answer.document)}
+						onEdit={edit => model.edit({ kind: "other", field: index }, edit)}
+						{...vimProps(model, { kind: "other", field: index }, answer.other.cursor)}
+					/>
+				) : null}
+			</item>,
 		);
 	}
-	const out: JSXNode[] = [
+	return (
 		<list
 			key={`f${index}`}
 			role="omp.ask.options"
@@ -308,21 +330,8 @@ function choiceControls(model: HtmlFormModel, index: number, field: ChoiceField)
 			onActivate={item => model.select(index, item, true)}
 		>
 			{items}
-		</list>,
-	];
-	if (!dropdown && row === OTHER_ROW)
-		out.push(
-			<input
-				sendable={false}
-				placeholder="type your own"
-				text={answer.other.text}
-				cursor={answer.other.cursor}
-				decor={editorDecor(answer.document)}
-				onEdit={edit => model.edit({ kind: "other", field: index }, edit)}
-				{...vimProps(model, { kind: "other", field: index }, answer.other.cursor)}
-			/>,
-		);
-	return out;
+		</list>
+	);
 }
 
 /** A folded field: its mark and question over its answer. */

@@ -301,6 +301,13 @@ export interface ExtensionUIDialogOptions {
 	 * answer, so hosts can render it as one. Forwarded on RPC `select` requests as `approval: true`.
 	 */
 	approval?: boolean;
+	/**
+	 * Approval dialogs: the tool call the prompt gates, so hosts can show it on that call.
+	 * Forwarded on RPC `select` requests.
+	 */
+	toolCallId?: string;
+	/** Approval dialogs: the eval or `bash` call that dispatched the gated call, when there is one. Forwarded on RPC `select` requests. */
+	parentToolCallId?: string;
 }
 
 /** Raw terminal input listener for extensions. */
@@ -992,8 +999,8 @@ export interface ExtensionLiveStartOptions {
 export interface ExtensionLiveSession {
 	/** SDP answer to apply to the extension's peer. */
 	sdpAnswer: string;
-	/** Voice in use. */
-	voice: string;
+	/** Voice requested (`live.voice` or the start option); absent uses the account's selected voice. */
+	voice?: string;
 	/**
 	 * Ends the session; resolves once it has stopped. Safe to call repeatedly. The host has no media
 	 * peer, so it never sees the extension's peer go away: call this when that peer disconnects
@@ -1133,7 +1140,7 @@ export interface ExtensionContext {
 	 */
 	runEphemeralTurn?(options: EphemeralTurnOptions): Promise<EphemeralTurnResult>;
 	/**
-	 * Start a Codex live voice session bound to this session, like `/live`, but with audio on the
+	 * Start a live voice session (`live.provider`) bound to this session, like `/live`, but with audio on the
 	 * extension's own WebRTC peer (for example a browser on another device). Delegated work runs as
 	 * normal turns of this session. Rejects while another live session is active.
 	 * Optional: present only in hosts that run live sessions (currently interactive mode).

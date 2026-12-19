@@ -188,6 +188,8 @@ export interface CompiledDiscovery {
 	wrapperPrefixes: string[];
 	/** Synthetic namespace prefixes (`hf:`) stripped during canonical candidate expansion. */
 	syntheticPrefixes: string[];
+	/** Brand tokens in their canonical spelling; display names rewrite every case variant (`Glm`, `glm` → `GLM`). */
+	displayTokens: string[];
 }
 
 /** Compiled taxonomy: identity classes plus collapse/discovery vocabularies. */
@@ -217,8 +219,6 @@ export interface CompiledRule {
 	providers?: string[];
 	/** Request adapter identifiers matched by an `on-api` selector. */
 	apis?: string[];
-	/** Selected upstream behind a deployment, matched by `on-upstream`. */
-	upstreams?: string[];
 	family?: string;
 	revision?: CompiledRevisionTerm[];
 	models?: CompiledSelector[];
@@ -351,6 +351,8 @@ export interface CompiledBehavior {
 	cursorParameters: CompiledCursorParameter[];
 	quotaTiers: CompiledQuotaRule[];
 	hostedDefaults: CompiledHostedDefault[];
+	/** Bare wire ids for Stencil Cloud's dedicated Spotlight endpoint, default first. */
+	spotlightModels: string[];
 	apiRoutes: CompiledApiRoutes[];
 	modelLimits: CompiledModelLimits[];
 	excludeDiscoveryModes: CompiledExcludeDiscoveryModes[];
@@ -414,6 +416,14 @@ export type CompiledAuthValidation =
 			baseUrlPath?: string;
 			/** Hook returning extra request headers (may throw a configuration error). */
 			headersHook?: string;
+			optional?: boolean;
+			trustForbidden?: boolean;
+	  }
+	| {
+			kind: "systemone";
+			label?: string;
+			url: string;
+			model: string;
 			optional?: boolean;
 			trustForbidden?: boolean;
 	  };
@@ -654,8 +664,8 @@ export interface CompiledAuthProvider {
 	/** Account risk a user must accept (by typing "yes") before a new login starts. */
 	loginWarning?: string;
 	/**
-	 * What every surface calls the provider once an account is linked (such as
-	 * "Acme Pro plan"); `name` stays the pre-sign-in `/login` label.
+	 * Overrides `name` on provider displays (such as "Acme Pro plan");
+	 * sign-in prompts for unlinked accounts still use `name`.
 	 */
 	connectedName?: string;
 	/**
@@ -776,8 +786,12 @@ export interface CompiledProvider {
 	baseUrlEnv?: string;
 	/** The runtime creates a model manager even without a valid API key. */
 	allowUnauthenticated?: boolean;
-	/** Successful runtime discovery replaces bundled provider models instead of merging. */
+	/** OpenAI-compatible usage.cost is the full USD charge, or excludes upstream BYOK spend. */
+	reportedCost?: "total" | "credits";
+	/** Successful runtime discovery replaces bundled chat models instead of merging. */
 	dynamicModelsAuthoritative?: boolean;
+	/** The roster also covers non-chat runners, so unlisted runners are unavailable. */
+	dynamicRunnersAuthoritative?: boolean;
 	/** Generator backfills never copy reasoning/input/limits from same-id rows on other hosts. */
 	skipCrossProviderReferenceFills?: boolean;
 	/** Runtime discovery keeps a bundled row's display name instead of the live one. */
@@ -884,8 +898,6 @@ export interface ResolveTarget {
 	provider: string;
 	/** Request adapter used to serialize the model. */
 	api: string;
-	/** Actual upstream chosen for this request, not the deployment provider. */
-	upstream?: string;
 	/** Centrally classified vendor lineage. */
 	class: string;
 	/** Classified product family within the class, when known. */
@@ -911,33 +923,4 @@ export interface ResolvedAxes {
 	 * wire contracts depending on whether it came from discovery or the bake.
 	 */
 	reasoning: boolean;
-}
-
-/** Selected-route request dialect. Absent fields impose no deployment override. */
-export interface RequestPolicy {
-	completionsReasoningMode?: "none" | "effort" | "opt-in" | "forced-on";
-	completionsReasoningHistory?: "omit" | "preserved" | "interleaved";
-	/** Send `allow_missing_thinking` with the effort so tool-call turns may arrive without reasoning. */
-	completionsAllowMissingThinking?: boolean;
-	anthropicThinking?: "adaptive" | "adaptive-summarized" | "budget-interleaved" | "budget-effort";
-	/** Advertise `fine-grained-tool-streaming-2025-05-14` on requests that carry tools. */
-	anthropicToolStreamingBeta?: boolean;
-	/** `OpenAI-Platform` header value the route sends on OpenAI-family wires. */
-	openaiPlatformHeader?: string;
-	responsesCacheRetention?: boolean;
-	responsesVerbosity?: "low";
-	responsesServiceTier?: "priority" | "ultrafast";
-	responsesParallelToolCalls?: boolean;
-	responsesSafetyIdentifier?: boolean;
-	/** Default `tool_choice` to `auto` when the request carries tools and the caller picks none. */
-	responsesToolChoiceAuto?: boolean;
-	googleThinking?: "level" | "level-medium";
-	/** Send no `temperature`, `topP` or `topK` in `generationConfig`. */
-	googleOmitSampling?: boolean;
-	/** Send `generationConfig.maxOutputTokens` as the model's output maximum. */
-	googlePinMaxOutputTokens?: boolean;
-	/** Replay the model's own turns as the native Gemini content it streamed. */
-	googleNativeReplay?: boolean;
-	/** The route locks its upstream for the session (`x-provider-routing-source: session_lock`). */
-	routingSessionLock?: boolean;
 }

@@ -21,7 +21,7 @@ import {
 import { isInterruptReason, USER_INTERRUPT_LABEL } from "../session/messages";
 import { compactionLabel } from "../session/compaction/labels";
 import { completedCompactionMethod } from "../session/compaction/presentation";
-import { localHandoff } from "../session/compaction/local-handoff";
+import { saveLocalHandoff } from "../session/compaction/local-handoff";
 import type { SessionEntry } from "../session/session-entries";
 import type { SessionManager } from "../session/session-manager";
 import { resolveResumableSession, resolveResumeTarget } from "../session/session-listing";
@@ -37,6 +37,7 @@ import {
 import type { SessionWorktree } from "../worktree/backend";
 import { resolveToCwd } from "../tools/path-utils";
 import { commandConsumed, usage } from "./helpers/parse";
+import { reloadTargetHoldsChange } from "./helpers/reload-state";
 import { clearThen, subcommands, thenClear } from "./helpers/spec-handlers";
 import { handleSshAcp } from "./helpers/ssh";
 import { DEBUG_TOOLS } from "../debug/menu";
@@ -54,23 +55,25 @@ function parseCompactionCommand(command: ParsedSlashCommand): ParsedCompactArgs 
 		: parseCompactArgs(command.args);
 }
 
-async function saveLocalHandoff(
+async function localHandoffNotice(
 	branch: readonly SessionEntry[],
 	cwd: string,
 	manager: SessionManager,
 ): Promise<string> {
-	const brief = localHandoff(branch, cwd);
-	if (!brief) return "No recorded task to hand off.";
-	const id = await manager.saveArtifact(brief);
-	const file = id && (await manager.getArtifactPath(id));
-	if (!file) throw new Error("Could not save the local handoff; the session has not been changed.");
+	const file = await saveLocalHandoff(branch, cwd, manager);
+	if (!file) return "No recorded task to hand off.";
 	return `Local handoff: ${file}\nReview it, then use /new in the same workspace and attach that file. No model was called; the original session is unchanged.`;
+}
+
+/** `/compact`'s ACP input hint naming `modes`; `available-commands.ts` narrows it to the modes a session can run. */
+export function compactInputHint(modes: readonly { name: string }[]): string {
+	return `[${modes.map(mode => mode.name).join("|")}] [focus]`;
 }
 
 async function handleCompact(command: ParsedSlashCommand, runtime: SlashCommandRuntime): Promise<SlashCommandResult> {
 	if (command.name === "handoff" && command.args.trim() === "--local") {
 		await runtime.output(
-			await saveLocalHandoff(runtime.sessionManager.getBranchView(), runtime.cwd, runtime.sessionManager),
+			await localHandoffNotice(runtime.sessionManager.getBranchView(), runtime.cwd, runtime.sessionManager),
 		);
 		return commandConsumed();
 	}
@@ -148,7 +151,7 @@ async function handleCompactTui(command: ParsedSlashCommand, runtime: TuiSlashCo
 	}
 	if (command.name === "handoff" && command.args.trim() === "--local") {
 		const viewed = ctx.viewSession.sessionManager;
-		ctx.showStatus(await saveLocalHandoff(viewed.getBranch(), viewed.getCwd(), ctx.sessionManager));
+		ctx.showStatus(await localHandoffNotice(viewed.getBranch(), viewed.getCwd(), ctx.sessionManager));
 		return;
 	}
 	if (parsed.mode && findCompactMode(parsed.mode)?.background) {
@@ -449,6 +452,50 @@ async function handleMemory(command: ParsedSlashCommand, runtime: SlashCommandRu
 	}
 }
 
+/**
+ * `/reload [tree] [keep]`. A main session first runs the host's plugin reload (plugin roots, task
+ * agents, file commands, TUI MCP servers); a subagent reloads only its own skills and commands. Then
+ * the head folds now, or with `keep` waits for the next allowed fold so the prompt cache survives.
+ * `tree` repeats this on every live subagent below the session.
+ */
+async function handleReload(command: ParsedSlashCommand, runtime: SlashCommandRuntime): Promise<SlashCommandResult> {
+	const words = new Set(command.args.trim().toLowerCase().split(/\s+/).filter(Boolean));
+	const tree = words.delete("tree");
+	const keepCache = words.delete("keep");
+	if (words.size > 0) return usage("Usage: /reload [tree] [keep]", runtime);
+	const { session } = runtime;
+	const main = session.agentKind !== "sub";
+	let changed = false;
+	if (!keepCache) {
+		changed = main ? await session.foldHead(() => runtime.reloadPlugins()) : await session.reloadContext(false);
+	} else if (main) {
+		await runtime.reloadPlugins();
+	} else {
+		await session.reloadContext(true);
+	}
+	const lines = [
+		keepCache
+			? session.headChangeHeld
+				? "Reloaded. Changes are held for the warm prompt cache; `/reload` applies them now."
+				: "Reloaded; the model already has the current context."
+			: changed
+				? "Applied the held context changes. The next request rewrites the cached prompt (one cache break)."
+				: "Nothing to apply; the model already has the current context.",
+		"Extension hooks and tools are unchanged; restart omp to apply their changes.",
+	];
+	if (tree) {
+		const result = await session.reloadSubagents(keepCache);
+		const failed = result.failed.length > 0 ? `; failed: ${result.failed.join(", ")}` : "";
+		const changedNote = keepCache ? "" : ` (${result.changed} changed)`;
+		lines.push(
+			result.reloaded + result.failed.length === 0
+				? "No live subagents to reload."
+				: `Reloaded ${result.reloaded} subagent${result.reloaded === 1 ? "" : "s"}${changedNote}${failed}.`,
+		);
+	}
+	await runtime.output(lines.join("\n"));
+}
+
 /** `/rename [title]` in ACP mode: set the typed title, or generate one (in the background when the host supports it). */
 async function handleRename(command: ParsedSlashCommand, runtime: SlashCommandRuntime): Promise<void> {
 	const { session, sessionManager } = runtime;
@@ -561,7 +608,7 @@ export const BUILTIN_LIFECYCLE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> =
 			description: mode.description,
 			usage: mode.rejectsFocus ? undefined : "[focus]",
 		})),
-		acpInputHint: `[${COMPACT_MODES.map(mode => mode.name).join("|")}] [focus]`,
+		acpInputHint: compactInputHint(COMPACT_MODES),
 		allowArgs: true,
 		getTuiAutocompleteDescription: runtime => {
 			const usage = runtime.ctx.session.getContextUsage();
@@ -571,19 +618,23 @@ export const BUILTIN_LIFECYCLE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> =
 		handleTui: handleCompactTui,
 	},
 	{
-		name: "refresh",
+		name: "reload",
+		aliases: ["refresh"],
 		icon: "restart",
-		description: "Apply held context changes now (tools, MCP, skills, settings); breaks the prompt cache once",
-		acpDescription: "Apply held context changes now",
-		handle: async (_command, runtime) => {
-			if (!(await runtime.session.foldHead())) {
-				await runtime.output("Nothing to apply; the model already has the current context.");
-				return;
-			}
-			await runtime.output(
-				"Applied the held context changes. The next request rewrites the cached prompt (one cache break).",
-			);
-		},
+		description:
+			"Reload everything that reaches the context (prompt files, rules, skills, agents, commands, MCP) and apply it now; breaks the prompt cache once",
+		acpDescription: "Reload context sources and apply them now (`keep` keeps the prompt cache)",
+		subcommands: subcommands({
+			tree: "Also reload every live subagent below this session",
+			keep: "Reload without breaking the prompt cache; changes apply at the next prompt refresh",
+		}),
+		acpInputHint: "[tree] [keep]",
+		allowArgs: true,
+		getTuiAutocompleteDescription: runtime =>
+			reloadTargetHoldsChange(runtime)
+				? "Reload: changes held to fold; /reload applies them now"
+				: "Reload: nothing held to fold; picks up disk edits",
+		handle: handleReload,
 	},
 	{
 		name: "shake",
@@ -789,15 +840,16 @@ export const BUILTIN_LIFECYCLE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> =
 		allowArgs: true,
 		handle: handleRename,
 		handleTui: clearThen(async (ctx, command) => {
-			const { session, sessionManager } = ctx;
+			const session = ctx.commandSession();
+			if (!session) return;
+			const { sessionManager } = session;
 			const sessionId = sessionManager.getSessionId();
 			// `renameTitle` resolves undefined for a generated title an interrupt cancelled.
 			const generation = session.renameTitle(command.args.trim());
 			const titleRevision = sessionManager.titleRevision;
 			const title = await generation;
 			if (
-				ctx.session !== session ||
-				ctx.sessionManager !== sessionManager ||
+				ctx.viewSession !== session ||
 				sessionManager.getSessionId() !== sessionId ||
 				sessionManager.titleRevision !== titleRevision ||
 				title === undefined
