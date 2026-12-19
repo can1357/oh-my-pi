@@ -68,6 +68,10 @@ struct Journal {
 }
 
 impl Journal {
+	fn button_held(&self) -> bool {
+		self.held.iter().any(|r| matches!(r, Resource::Button(_)))
+	}
+
 	fn send(
 		&mut self,
 		edge: Edge,
@@ -331,6 +335,8 @@ impl Worker {
 		};
 		let error = a.armed.lock().failure.clone();
 		if let Some(e) = error {
+			// The monitor released the inputs without another gesture step.
+			self.cursor.button(false);
 			self.gestures.invalidate(e);
 		}
 	}
@@ -546,9 +552,6 @@ impl Worker {
 		hold.check(Instant::now())?;
 		let status = if let Some(edge) = edge {
 			self.cursor.track(at, cursor::Scope::window(&w));
-			if let Edge::Down(Resource::Button(_)) | Edge::Up(Resource::Button(_)) = edge {
-				self.cursor.button(matches!(edge, Edge::Down(_)));
-			}
 			let Hold { journal, physical, grant, hard, idle, .. } = &mut *hold;
 			journal.send(edge, at, || {
 				if !(physical)() {
@@ -563,6 +566,10 @@ impl Worker {
 				token.check()?;
 				control::dispatching()
 			})?;
+			if let Edge::Down(Resource::Button(_)) | Edge::Up(Resource::Button(_)) = edge {
+				// Releasing one button need not end a chorded drag.
+				self.cursor.button(journal.button_held());
+			}
 			// The OS accepting a post is not evidence that the target processed
 			// it. If the boundary changed during delivery, invalidate without
 			// replay (including the remaining releases).

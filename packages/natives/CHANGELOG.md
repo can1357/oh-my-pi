@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- On macOS, Windows and X11, the agent's pixel arrow fills on press and leaves a short trail during drags. Its rim stays lit until release.
+
 ### Fixed
 
 - Fixed the macOS agent cursor appearing over your other windows when the agent works in a window behind them ([#23298](https://github.com/can1357/oh-my-pi/pull/23298) by [@will-bogusz](https://github.com/will-bogusz))
