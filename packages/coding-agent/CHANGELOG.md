@@ -8,6 +8,7 @@
 
 ### Added
 
+- The npm package ships `dist/tool-views.js`, a standalone `<omp-tool-view>` renderer that hosts such as editor extensions can load to draw tool cards the way omp does; the package README explains how to load it ([#23346](https://github.com/can1357/oh-my-pi/pull/23346) by [@pasquale95](https://github.com/pasquale95)).
 - RPC `handoff` takes `local: true` to save the model-free `/handoff --local` brief and return its path as `savedPath`, leaving the session unchanged ([#23369](https://github.com/can1357/oh-my-pi/pull/23369) by [@pasquale95](https://github.com/pasquale95))
 - Added `/login subq` for SubQ API keys; the probe makes one Snap decision because SubQ's model listing is public ([#21959](https://github.com/can1357/oh-my-pi/pull/21959) by [@pbondoer](https://github.com/pbondoer), continued in [#22535](https://github.com/can1357/oh-my-pi/pull/22535) by [@abilliontokens](https://github.com/abilliontokens))
 - Agent Hub's `/` filter also matches each agent's task summary ([#23147](https://github.com/can1357/oh-my-pi/pull/23147) by [@Yahiro025](https://github.com/Yahiro025)).
