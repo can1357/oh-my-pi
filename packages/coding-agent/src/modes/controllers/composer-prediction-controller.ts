@@ -14,6 +14,7 @@ import {
 } from "../../session/composer-prediction";
 import { COMPLETION_TEXT_MAX_CHARS, completionRecord } from "../../session/model-usage-journal";
 import { isAdvisorCard } from "../../session/queued-messages";
+import { LIVE_DELEGATION_MESSAGE_TYPE } from "../../session/transcript/messages";
 import { cfgComposerPredictionAlternatives, cfgComposerPredictionTimeoutMs, cfgComposerPredictions } from "../settings";
 import type { InteractiveModeContext } from "../types";
 import {
@@ -33,13 +34,54 @@ function predictionAnchor(session: AgentViewSession): AgentMessage | undefined {
 	const messages = session.messages;
 	for (let i = messages.length - 1; i >= 0; i--) {
 		const message = messages[i];
-		if (isAdvisorCard(message) || isExcludedFromContext(message) || isEvalStateContext(message)) continue;
+		if (landsSilently(message)) continue;
 		return message;
 	}
 	return undefined;
 }
 
-/** The conversation point a prediction was made for: a new message or session invalidates it. */
+/** Whether `message` is one of the rows {@link predictionAnchor} looks past. */
+function landsSilently(message: AgentMessage): boolean {
+	return isAdvisorCard(message) || isExcludedFromContext(message) || isEvalStateContext(message);
+}
+
+/**
+ * Whether `message` is the agent's side of the conversation: its own output, or something delivered to it
+ * that the person at the composer did not send (a job result, a launch completion, an IRC message).
+ * A prompt of any kind is not, a continuation the harness sends included: the user may have asked for it.
+ */
+function isAgentSide(message: AgentMessage): boolean {
+	if (message.role === "assistant" || message.role === "toolResult") return true;
+	// A voice call delegates what the user said, under the agent's attribution.
+	return (
+		message.role === "custom" &&
+		message.attribution === "agent" &&
+		message.customType !== LIVE_DELEGATION_MESSAGE_TYPE
+	);
+}
+
+/**
+ * Whether a prediction still stands: only the agent's side has landed since its anchor. A turn the user
+ * did not start leaves their likely next message in place until the prediction after it settles.
+ */
+function standsSince(messages: readonly AgentMessage[], source: PredictionSource): boolean {
+	// Rows up to `stood.last` passed an earlier read; a rewritten transcript is read again from its end.
+	const stood = source.stood;
+	const floor = stood && messages[stood.length - 1] === stood.last ? stood.length : 0;
+	let i = messages.length - 1;
+	for (; i >= floor; i--) {
+		const message = messages[i]!;
+		if (message === source.lastMessage) break;
+		if (!landsSilently(message) && !isAgentSide(message)) return false;
+	}
+	// Read to the top without meeting the anchor: the transcript the prediction was made for is gone.
+	if (i < 0 && source.lastMessage !== undefined) return false;
+	const last = messages.at(-1);
+	if (last) source.stood = { length: messages.length, last };
+	return true;
+}
+
+/** The conversation point a prediction was made for: a message from the user's side or a new session invalidates it. */
 interface PredictionSource {
 	session: AgentViewSession;
 	lastMessage: AgentMessage | undefined;
@@ -48,6 +90,8 @@ interface PredictionSource {
 	leafId: string | null;
 	/** `provider/model` serving the request, for metrics. */
 	model: string;
+	/** How far the transcript has been read without finding a message from the user's side after `lastMessage`. */
+	stood?: { length: number; last: AgentMessage };
 }
 
 interface Prediction {
@@ -71,7 +115,9 @@ type PredictionContext = Pick<InteractiveModeContext, "settings" | "viewSession"
  * the session's model and context (the same prompt prefix, so it reads the
  * prompt cache) asking for the user's likely next message, or with
  * `composer.predictionAlternatives` up to four of them, then offer them in the
- * empty composer. Tab or Right inserts one; nothing is sent.
+ * empty composer. Tab or Right inserts one; nothing is sent. Through a turn the
+ * user did not start the offer stays, and the prediction after that turn decides
+ * which of its alternatives still fit.
  */
 export class ComposerPredictionController {
 	readonly #ctx: PredictionContext;
@@ -165,9 +211,12 @@ export class ComposerPredictionController {
 		}
 	}
 
-	/** Predict the next message for the turn that just completed, superseding any earlier prediction. */
+	/** Predict the next message for the turn that just completed; a prediction still standing stays until the reply settles it. */
 	request(): void {
-		this.cancel();
+		this.hold();
+		const shown = this.#prediction.peek();
+		const carried = shown && this.#isCurrent(shown.source) ? shown.choices : undefined;
+		if (!carried) this.#retire();
 		if (!cfgComposerPredictions.get(this.#ctx.settings)) return;
 		// A focused subagent's "user" is the parent agent, not the person at the composer.
 		if (this.#ctx.focusedAgentId !== undefined) return;
@@ -188,7 +237,7 @@ export class ComposerPredictionController {
 			leafId: session.sessionManager.getLeafId(),
 			model: `${model.provider}/${model.id}`,
 		};
-		void this.#run(source, abort, cfgComposerPredictionAlternatives.get(this.#ctx.settings));
+		void this.#run(source, abort, cfgComposerPredictionAlternatives.get(this.#ctx.settings), carried);
 	}
 
 	/** The composer painted the current prediction; its first painted frame counts it as shown. */
@@ -216,11 +265,29 @@ export class ComposerPredictionController {
 
 	/** Abort an in-flight prediction and retire the shown one. */
 	cancel(): void {
+		this.hold();
+		this.#retire();
+	}
+
+	/** Abort an in-flight prediction: a run is starting. The shown one stays until a message from the user's side lands. */
+	hold(): void {
 		this.#abort?.abort();
 		this.#abort = undefined;
+	}
+
+	/** A message is landing: one from the user's side retires the shown prediction, which the composer then repaints. */
+	observe(message: AgentMessage): void {
+		if (!landsSilently(message) && !isAgentSide(message)) this.cancel();
+	}
+
+	/** Retire the shown prediction, putting `next` in its place in the same repaint. */
+	#retire(next?: Prediction): void {
 		const prediction = this.#prediction.peek();
 		this.#restoredBranch = undefined;
-		if (!prediction) return;
+		if (!prediction) {
+			if (next) this.#prediction.set(next);
+			return;
+		}
 		// Resolved on retirement, so an accepted prediction counts the alternative the user kept.
 		const { source, choices, shownAt, rank, acceptDelayMs } = prediction;
 		if (rank === undefined) {
@@ -243,7 +310,7 @@ export class ComposerPredictionController {
 				this.#meterProvider,
 			);
 		}
-		this.#prediction.set(undefined);
+		this.#prediction.set(next);
 	}
 
 	#journalOffers(prediction: Prediction): void {
@@ -253,7 +320,12 @@ export class ComposerPredictionController {
 		}
 	}
 
-	async #run(source: PredictionSource, abort: AbortController, alternatives: boolean): Promise<void> {
+	async #run(
+		source: PredictionSource,
+		abort: AbortController,
+		alternatives: boolean,
+		carried: readonly string[] | undefined,
+	): Promise<void> {
 		const startedAt = performance.now();
 		const deadline = AbortSignal.timeout(this.#deadlineMs ?? cfgComposerPredictionTimeoutMs.get(this.#ctx.settings));
 		let outcome: PredictionOutcome = "error";
@@ -264,15 +336,15 @@ export class ComposerPredictionController {
 		let pendingUsage: AssistantMessage | undefined;
 		try {
 			const { replyText, assistantMessage } = await source.session.runEphemeralTurn({
-				promptText: renderComposerPredictionPrompt(alternatives),
+				promptText: renderComposerPredictionPrompt(alternatives, carried),
 				maxTokens: composerPredictionCapFits(source.session) ? COMPOSER_PREDICTION_MAX_TOKENS : undefined,
 				minimizeEffort: true,
 				signal: AbortSignal.any([abort.signal, deadline]),
 				onUsage: message => {
-					if (pendingUsage) this.#recordUsage(source, pendingUsage);
+					if (pendingUsage) this.#recordUsage(source, pendingUsage, carried);
 					pendingUsage = undefined;
 					if (message.stopReason === "stop") pendingUsage = message;
-					else this.#recordUsage(source, message);
+					else this.#recordUsage(source, message, carried);
 				},
 			});
 			const choices = parseComposerPredictionReply(replyText, alternatives);
@@ -292,29 +364,49 @@ export class ComposerPredictionController {
 			if (outcome === "error") logger.debug("Composer prediction failed", { error: String(error) });
 		} finally {
 			if (this.#abort === abort) this.#abort = undefined;
-			if (pendingUsage) this.#recordUsage(source, pendingUsage, offeredReply);
+			if (pendingUsage) this.#recordUsage(source, pendingUsage, carried, offeredReply);
 		}
 		recordPredictionRequest(outcome, source.model, performance.now() - startedAt, offered, this.#meterProvider);
 	}
 
-	/** Offer settled alternatives as the composer prediction when it is still wanted; returns how it settled. */
+	/**
+	 * Offer settled alternatives as the composer prediction when it is still wanted; returns how it settled.
+	 * A settled reply replaces the prediction that stood until it: a decline retires that one too, while a
+	 * request that never settles (a timeout, an error) leaves it shown. A reply that repeats the standing
+	 * alternatives changes nothing on screen, so that prediction stays as it is, shown and resolved once;
+	 * any other set is a new prediction, and the one it replaces resolves as a run start resolved it before.
+	 */
 	#offer(source: PredictionSource, abort: AbortController, choices: string[] | undefined): PredictionOutcome {
 		if (this.#abort !== abort) return "cancelled";
 		if (!this.#isCurrent(source)) return "stale";
-		if (!choices) return "skipped";
+		const standing = this.#prediction.peek();
+		if (
+			choices &&
+			standing &&
+			standing.choices.length === choices.length &&
+			standing.choices.every((choice, rank) => choice === choices[rank]) &&
+			this.#isCurrent(standing.source)
+		) {
+			return "offered";
+		}
 		// Counted as shown by the composer's first frame that paints it (`shown()`), not here.
-		this.#prediction.set({ choices, source, shownAt: undefined, acceptDelayMs: undefined, rank: undefined });
-		return "offered";
+		this.#retire(choices && { choices, source, shownAt: undefined, acceptDelayMs: undefined, rank: undefined });
+		return choices ? "offered" : "skipped";
 	}
 
 	/**
 	 * Journal one billed attempt. A finished reply records whether it was `offered`, the only kind `restore()` revives;
 	 * an offered one keeps the text that was offered, which a provider's final message can lack.
 	 */
-	#recordUsage(source: PredictionSource, message: AssistantMessage, offeredReply?: string): void {
+	#recordUsage(
+		source: PredictionSource,
+		message: AssistantMessage,
+		carried: readonly string[] | undefined,
+		offeredReply?: string,
+	): void {
 		try {
-			// The prompt is a static template, so only the reply is kept.
-			const completion = completionRecord(undefined, message);
+			// The prompt is a static template but for the alternatives it carried over, one per line.
+			const completion = completionRecord(carried?.join("\n"), message);
 			if (message.stopReason === "stop") {
 				completion.offered = offeredReply !== undefined;
 				if (offeredReply !== undefined && offeredReply.length <= COMPLETION_TEXT_MAX_CHARS) {
@@ -346,7 +438,7 @@ export class ComposerPredictionController {
 		if (
 			this.#ctx.viewSession !== session ||
 			session.sessionManager.getSessionId() !== source.sessionId ||
-			predictionAnchor(session) !== source.lastMessage
+			!standsSince(session.messages, source)
 		) {
 			return false;
 		}
