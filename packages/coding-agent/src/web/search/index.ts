@@ -273,6 +273,11 @@ function isHostedPlaceholder(model: Model<Api>): boolean {
  * session model's cheaper `webSearchModel` swap, then the session model itself.
  * A swap the host does not expose is skipped; a failing swap falls through to
  * the session model. Left unexpanded when neither can search.
+ *
+ * `zai-api` models are never expansion results: the Z.AI Web Search API bills
+ * per call to the account balance, not the Coding Plan the chat credential
+ * draws on, so a GLM session must not reach it automatically. It stays
+ * available when the model is an explicitly configured `web` role candidate.
  */
 function expandHostedCandidate(
 	candidate: RoleChainCandidate,
@@ -282,7 +287,9 @@ function expandHostedCandidate(
 	if (!isHostedPlaceholder(candidate.model) || !sessionModel) return [candidate];
 	const swap = resolveConfiguredModelTarget(sessionModel.webSearchModel, sessionModel, pool);
 	const distinctSwap = swap?.provider === sessionModel.provider && swap.id === sessionModel.id ? undefined : swap;
-	const models = [distinctSwap, sessionModel].filter((model): model is Model<Api> => !!model?.webSearch);
+	const models = [distinctSwap, sessionModel].filter(
+		(model): model is Model<Api> => !!model?.webSearch && model.webSearch !== "zai-api",
+	);
 	if (models.length === 0) return [candidate];
 	return models.map(model => ({ ...candidate, model }));
 }
