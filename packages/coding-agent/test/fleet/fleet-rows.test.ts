@@ -23,5 +23,10 @@ describe("fleet rows", () => {
 			{ display: true, excludeFromContext: true, details: { ref: "UxDialogs", text: "tighten the radius" } },
 		]);
 		expect(prompt).toHaveBeenCalledTimes(1);
+		// A message the person addresses to an agent is their own request.
+		expect(prompt).toHaveBeenCalledWith(
+			"tighten the radius",
+			expect.objectContaining({ streamingBehavior: "steer", origin: "outside" }),
+		);
 	});
 });

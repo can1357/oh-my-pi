@@ -1258,6 +1258,7 @@ export class UiHelpers {
 		if (
 			await invokeSkillCommandFromText(this.ctx, text, message.mode, {
 				propagateErrors: true,
+				origin: "outside",
 				queueOnly: true,
 				images: message.images,
 				richText: message.richText,
@@ -1483,6 +1484,7 @@ export class UiHelpers {
 						streamingBehavior: first.mode === "followUp" ? "followUp" : "steer",
 						images: first.images,
 						richText: first.richText,
+						origin: "outside",
 						onPromptQueued: onFirstQueued,
 						onPromptAdmitted: onFirstAdmitted,
 					})

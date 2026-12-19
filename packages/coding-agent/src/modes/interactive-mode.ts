@@ -1247,7 +1247,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		const text = `Your last run failed${why ? `: ${why}` : ""}. Run your assignment again from the start.`;
 		AgentLifecycleManager.global()
 			.ensureLive(id)
-			.then(handle => handle.prompt(text))
+			.then(handle => handle.prompt(text, { origin: "outside" }))
 			.catch((error: unknown) => this.showError(error instanceof Error ? error.message : String(error)));
 	}
 
@@ -1592,6 +1592,7 @@ export class InteractiveMode implements InteractiveModeContext {
 				streamingBehavior: "steer",
 				...(images?.length ? { images: [...images] } : {}),
 				...(richText ? { richText } : {}),
+				origin: "outside",
 			})
 			.catch((error: unknown) => this.showError(error instanceof Error ? error.message : String(error)));
 	}
@@ -5482,6 +5483,7 @@ export class InteractiveMode implements InteractiveModeContext {
 				images: input?.images,
 				richText: input?.richText,
 				propagateErrors: true,
+				origin: "outside",
 			});
 			return true;
 		}
@@ -5548,6 +5550,7 @@ export class InteractiveMode implements InteractiveModeContext {
 						images: input?.images,
 						richText: input?.richText,
 						propagateErrors: true,
+						origin: "outside",
 					});
 				} finally {
 					this.#vibeSkillInFlight--;

@@ -455,7 +455,7 @@ export class TanCommandController {
 								subagentEventBus,
 								sessionFile: cloneFile,
 							});
-							await clone.prompt(trimmedWork, { attribution: "user", images });
+							await clone.prompt(trimmedWork, { attribution: "user", images, origin: "outside" });
 							await clone.waitForIdle();
 							// Descendant work (jobs, child agents) keeps the run open; the tan answers once it ends.
 							if (clone.isRunActive) await untilAborted(signal, clone.waitForRunEnd());

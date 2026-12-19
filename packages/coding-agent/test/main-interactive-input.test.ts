@@ -221,13 +221,13 @@ describe("submitInteractiveInput", () => {
 			it.each([
 				{ label: "inside plain", kind: "plain", origin: "inside", releases: false },
 				{ label: "outside plain", kind: "plain", origin: "outside", releases: true },
-				{ label: "ordinary person's plain", kind: "plain", origin: undefined, releases: true },
+				{ label: "unflagged plain", kind: "plain", origin: undefined, releases: false },
 				{ label: "inside custom", kind: "custom", origin: "inside", releases: false },
 				{ label: "outside custom", kind: "custom", origin: "outside", releases: true },
 				{ label: "unflagged custom", kind: "custom", origin: undefined, releases: false },
 				{ label: "inside skill", kind: "skill", origin: "inside", releases: false },
 				{ label: "outside skill", kind: "skill", origin: "outside", releases: true },
-				{ label: "ordinary person's skill", kind: "skill", origin: undefined, releases: true },
+				{ label: "unflagged skill", kind: "skill", origin: undefined, releases: false },
 			] as const)(
 				`preserves $label origin through a real pending submission on the ${route} route`,
 				async ({ kind, origin, releases }) => {
@@ -295,7 +295,7 @@ describe("submitInteractiveInput", () => {
 						expect(session.getSessionStatsWithoutAiu().userMessages).toBe(
 							before + (kind === "plain" ? 1 : 0) + (releases ? 1 : 0),
 						);
-						await session.followUp("later explicit request");
+						await session.followUp("later explicit request", undefined, { origin: "outside" });
 						await session.waitForIdle();
 						expect(recordedUserMessages(session.messages, "retained before main dispatch")).toBe(1);
 						expect(session.agent.hasQueuedMessages()).toBe(false);

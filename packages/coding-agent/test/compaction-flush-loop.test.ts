@@ -125,9 +125,14 @@ describe("flushCompactionQueue loop parking", () => {
 	);
 
 	test("drain keeps the loop armed when the body starts a turn", async () => {
-		const { flush, pauseLoop, getLoopPrompt } = makeCtx([{ text: "plain body", mode: "steer" }], "plain body");
+		const { prompt, flush, pauseLoop, getLoopPrompt } = makeCtx(
+			[{ text: "plain body", mode: "steer" }],
+			"plain body",
+		);
 		await flush();
 		await tick();
+		// The draft the person staged during compaction is their own request.
+		expect(prompt).toHaveBeenCalledWith("plain body", expect.objectContaining({ origin: "outside" }));
 		expect(pauseLoop).not.toHaveBeenCalled();
 		expect(getLoopPrompt()).toBe("plain body");
 	});
@@ -169,6 +174,12 @@ describe("flushCompactionQueue after a queued compaction", () => {
 		await flush();
 		expect(restoreCompactionQueueToEditor).toHaveBeenCalledTimes(restored ? 1 : 0);
 		expect(prompt).toHaveBeenCalledTimes(restored ? 0 : 1);
+		if (!restored) {
+			expect(prompt).toHaveBeenCalledWith(
+				"held behind /compact",
+				expect.objectContaining({ streamingBehavior: "followUp", origin: "outside" }),
+			);
+		}
 		expect(ctx.compactionQueueOrigin).toBeUndefined();
 	});
 });

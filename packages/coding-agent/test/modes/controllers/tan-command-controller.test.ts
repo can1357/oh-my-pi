@@ -707,7 +707,11 @@ describe("TanCommandController", () => {
 				},
 			});
 			await tan.run();
-			expect(tan.clone.prompt).toHaveBeenCalledWith("/review-shot", { attribution: "user", images: [screenshot] });
+			expect(tan.clone.prompt).toHaveBeenCalledWith("/review-shot", {
+				attribution: "user",
+				images: [screenshot],
+				origin: "outside",
+			});
 			expect(tan.stub.appendMessage.mock.calls.slice(1).map(([message]) => message)).toEqual([
 				expect.objectContaining({ role: "developer" }),
 				{ ...sourceNotice, timestamp: expect.any(Number) },

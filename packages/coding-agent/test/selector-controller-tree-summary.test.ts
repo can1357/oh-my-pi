@@ -5,6 +5,7 @@ import { createRoot, type JSXNode, type KeyEvent, type UiNode } from "@oh-my-pi/
 import { bubbleKey, pathTo } from "@oh-my-pi/pi-tui/dispatch";
 import { initTheme } from "../src/ui/theme/service";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
+import type { InputOrigin } from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
 import type { SessionTreeNode } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { beginSettingsTest, restoreSettingsTestState, type SettingsTestState } from "./helpers/settings-test-state";
 
@@ -36,6 +37,7 @@ type NavigateTree = (
 		customInstructions: string | undefined;
 		allowAskReopen: boolean;
 		requireIdle: boolean;
+		origin: InputOrigin;
 	},
 ) => Promise<{ cancelled: boolean }>;
 type ShowHookSelector = (title: string, options: string[]) => Promise<string | undefined>;
@@ -156,6 +158,8 @@ describe("SelectorController tree branch summaries", () => {
 			customInstructions: undefined,
 			allowAskReopen: true,
 			requireIdle: true,
+			// The person picked the entry: an explicit request, which may summarize after a refused run.
+			origin: "outside",
 		});
 	});
 });

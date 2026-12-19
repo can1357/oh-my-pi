@@ -569,6 +569,7 @@ describe("interactive native input ingress", () => {
 						streamingBehavior: key === ENTER ? "steer" : "followUp",
 						images: undefined,
 						richText: ["focused chat"],
+						origin: "outside",
 					},
 				],
 			]);

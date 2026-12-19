@@ -17,8 +17,14 @@ const prompt = (text: string, timestamp: number) => ({ role: "user", content: te
 const answer = (timestamp: number) =>
 	({ role: "assistant", content: [{ type: "text", text: "ok" }], timestamp }) as unknown as AgentMessage;
 
-/** In-place navigation a rewind asks for: picker/turn-action defaults, never a summary. */
-const REWIND = { summarize: false, customInstructions: undefined, allowAskReopen: true, requireIdle: true };
+/** In-place navigation a rewind asks for: picker/turn-action defaults, never a summary, as the person's request. */
+const REWIND = {
+	summarize: false,
+	customInstructions: undefined,
+	allowAskReopen: true,
+	requireIdle: true,
+	origin: "outside",
+};
 
 /** u1 (t=10) → a1 (t=11) → u2 (t=20) → a2 (t=21), the leaf at a2. */
 function harness(draft = "") {

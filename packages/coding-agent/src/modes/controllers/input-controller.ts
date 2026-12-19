@@ -2142,7 +2142,7 @@ export class InputController {
 			} else {
 				await this.ctx.withLocalSubmission(
 					text,
-					() => target.prompt(text, { streamingBehavior, images, richText }),
+					() => target.prompt(text, { streamingBehavior, images, richText, origin: "outside" }),
 					{
 						imageCount: images?.length ?? 0,
 						richText,
@@ -2457,6 +2457,7 @@ export class InputController {
 				richText,
 				optimistic: true,
 				propagateErrors: true,
+				origin: "outside",
 			});
 			if (!dispatched) restoreDraft();
 			return dispatched;

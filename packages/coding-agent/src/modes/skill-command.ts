@@ -38,7 +38,7 @@ type SkillPromptOptions = {
 
 interface InvokeSkillCommandOptions {
 	propagateErrors?: boolean;
-	/** Preserve an internal submission's origin; direct person/CLI invocation is outside. */
+	/** Where the invocation came from; a person's (or the CLI's) is `"outside"`, unset is automatic. */
 	origin?: InputOrigin;
 	queueOnly?: boolean;
 	images?: ImageContent[];
@@ -198,7 +198,7 @@ export async function invokeSkillCommandFromText(
 			);
 		}
 		reachedSession = true;
-		await ctx.session.promptCustomMessage(built.message, { ...promptOptions, origin: options?.origin ?? "outside" });
+		await ctx.session.promptCustomMessage(built.message, { ...promptOptions, origin: options?.origin });
 		return true;
 	} catch (err) {
 		if (optimistic) ctx.clearOptimisticSkillMessage();
