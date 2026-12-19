@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added `openrouter/microsoft/mai-transcribe-2.5` as a dictation option ([#22697](https://github.com/can1357/oh-my-pi/pull/22697) by [@camjac251](https://github.com/camjac251)).
+
 ## [19.8.3] - 2026-12-19
 
 ### Breaking Changes
