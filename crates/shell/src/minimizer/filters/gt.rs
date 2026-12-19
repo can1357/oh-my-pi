@@ -220,12 +220,13 @@ fn deleted_branch_name(line: &str) -> Option<String> {
 }
 
 fn is_error_line(line: &str) -> bool {
-	let lower = line.to_ascii_lowercase();
-	lower.starts_with("error")
-		|| lower.starts_with("fatal")
-		|| lower.starts_with("conflict")
-		|| lower.contains("failed to")
-		|| lower.contains("merge conflict")
+	primitives::with_ascii_lowercase(line, |lower| {
+		lower.starts_with("error")
+			|| lower.starts_with("fatal")
+			|| lower.starts_with("conflict")
+			|| lower.contains("failed to")
+			|| lower.contains("merge conflict")
+	})
 }
 
 fn is_graph_node(line: &str) -> bool {
