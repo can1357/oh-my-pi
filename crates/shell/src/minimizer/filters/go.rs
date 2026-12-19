@@ -193,15 +193,15 @@ fn render_go_test_json_line(line: &str) -> Option<String> {
 }
 
 fn should_keep_go_test_line(line: &str, exit_code: i32) -> bool {
+	use primitives::starts_with_ignore_ascii_case as starts_with;
 	let trimmed = line.trim();
-	let lower = trimmed.to_ascii_lowercase();
 
 	if exit_code == 0 {
 		return trimmed.starts_with("--- PASS")
 			|| trimmed.starts_with("--- SKIP")
-			|| lower.starts_with("ok\t")
-			|| lower.starts_with("ok  ")
-			|| lower.starts_with("?\t");
+			|| starts_with(trimmed, "ok\t")
+			|| starts_with(trimmed, "ok  ")
+			|| starts_with(trimmed, "?\t");
 	}
 
 	trimmed.starts_with("FAIL")
@@ -209,18 +209,20 @@ fn should_keep_go_test_line(line: &str, exit_code: i32) -> bool {
 		|| trimmed.starts_with("panic:")
 		|| trimmed.starts_with("# ")
 		|| is_go_location_line(trimmed)
-		|| lower.contains("error:")
-		|| lower.contains("fatal")
-		|| lower.contains("failed")
-		|| lower.contains("expected")
-		|| lower.contains("actual")
-		|| lower.contains("got") && lower.contains("want")
-		|| lower.contains("assert")
-		|| lower.contains("killed with quit")
-		|| lower.starts_with("ok\t")
-		|| lower.starts_with("ok  ")
-		|| lower.starts_with("?\t")
-		|| exit_code != 0 && (lower.contains("timeout") || lower.contains("signal"))
+		|| primitives::with_ascii_lowercase(trimmed, |lower| {
+			lower.contains("error:")
+				|| lower.contains("fatal")
+				|| lower.contains("failed")
+				|| lower.contains("expected")
+				|| lower.contains("actual")
+				|| lower.contains("got") && lower.contains("want")
+				|| lower.contains("assert")
+				|| lower.contains("killed with quit")
+				|| lower.starts_with("ok\t")
+				|| lower.starts_with("ok  ")
+				|| lower.starts_with("?\t")
+				|| exit_code != 0 && (lower.contains("timeout") || lower.contains("signal"))
+		})
 }
 
 fn filter_go_build(input: &str, exit_code: i32) -> String {
