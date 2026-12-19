@@ -400,13 +400,14 @@ fn compact_dependency_output(input: &str) -> String {
 }
 
 fn is_dependency_heading(line: &str) -> bool {
-	let lower = line.to_ascii_lowercase();
-	lower.contains("dependencies")
-		|| lower.contains("packages")
-		|| lower.ends_with("package.json:")
-		|| lower.ends_with("cargo.toml:")
-		|| lower.ends_with("go.mod:")
-		|| lower.ends_with("requirements.txt:")
+	primitives::with_ascii_lowercase(line, |lower| {
+		lower.contains("dependencies")
+			|| lower.contains("packages")
+			|| lower.ends_with("package.json:")
+			|| lower.ends_with("cargo.toml:")
+			|| lower.ends_with("go.mod:")
+			|| lower.ends_with("requirements.txt:")
+	})
 }
 
 fn compact_summary_output(input: &str, exit_code: i32) -> String {
