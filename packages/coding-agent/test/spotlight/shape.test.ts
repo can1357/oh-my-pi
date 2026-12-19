@@ -1251,19 +1251,6 @@ describe("spotlight shaping", () => {
 		expect(shown.filter(line => line.endsWith("aa|bb|cc|"))).toEqual([]);
 	});
 
-	it("keeps wide-character fixed-width cells aligned by display column", async () => {
-		// 26/12/12-display-column fields padded with Bun.stringWidth; row 02's name is 22 columns of CJK text.
-		const pad = (text: string, width: number) => text + " ".repeat(Math.max(0, width - Bun.stringWidth(text)));
-		const row = (name: string) => pad(name, 26) + pad("aa", 12) + pad("bb", 12) + "cc";
-		const table = Array.from({ length: 42 }, (_, i) => row(i === 1 ? "日本語のファイル名です" : `file${i}.txt`));
-		const out = await shape(bash("./report.sh", table.join("\n")));
-		expect(out.steps).toEqual(["dump"]);
-		const shown = out.text.split("\n");
-		expect(shown).toContain("file0.txt|aa|bb|cc");
-		expect(shown).toContain("日本語のファイル名です|aa|bb|cc");
-		expect(shown.filter(line => line.endsWith("aa|bb|cc|"))).toEqual([]);
-	});
-
 	it("does not split a fixed-width column at padding its header and values do not share", async () => {
 		// COUNT is left-aligned in its 24-column field while the values are right-aligned, so the blank runs above
 		// and below the digits are intra-column padding, not column boundaries.
@@ -1282,20 +1269,6 @@ describe("spotlight shaping", () => {
 		expect(shown).not.toContain("01|aa||0|ok");
 	});
 
-	it("measures Indic clusters with the native width engine when finding fixed-width columns", async () => {
-		// 26/24/24-display-column fields: 24 क्ष clusters are 24 cells, not the 48 Bun.stringWidth counts, so the
-		// empty-first row's values start at the shared column edge instead of a column counted twice.
-		const clusters = "क्ष".repeat(24);
-		const row = (name: string) => `${name ? `${name}  ` : " ".repeat(26)}${"aa".padEnd(24)}${"bb".padEnd(24)}cc`;
-		const table = Array.from({ length: 42 }, (_, i) => row(i === 1 ? "" : clusters));
-		const out = await shape(bash("./report.sh", table.join("\n")));
-		expect(out.steps).toEqual(["dump"]);
-		const shown = out.text.split("\n");
-		expect(shown).toContain(`${clusters}|aa|bb|cc`);
-		expect(shown).toContain("|aa|bb|cc");
-		expect(shown).not.toContain("aa|bb|cc|");
-	});
-
 	it("does not read a row's empty first cell as a value in the first column", async () => {
 		// 41 rows start with a 46-character value that overflows its 22-column field, so the shared edges sit past the
 		// empty-first row's columns; that row must keep its empty first cell rather than shift its values left.
@@ -1309,22 +1282,6 @@ describe("spotlight shaping", () => {
 		const shown = out.text.split("\n");
 		expect(shown).toContain("|aa|bb|cc");
 		expect(shown).not.toContain("aa|bb|cc|");
-	});
-
-	it("keeps Unicode whitespace inside a fixed-width cell instead of trimming it away", async () => {
-		// 42 rows of four 24-column fields; row 02's second cell starts with a non-breaking space and its last cell
-		// ends with one. The boundary mask counts U+00A0 as content, so both cells must keep it.
-		const row = (cells: string[]) => cells.map((c, k) => (k < cells.length - 1 ? c.padEnd(24) : c)).join("");
-		const table = Array.from({ length: 42 }, (_, i) => {
-			const id = String(i + 1).padStart(2, "0");
-			return row([id, i === 1 ? "\u00a0aa" : "aa", "bb", i === 1 ? "cc\u00a0" : "cc"]);
-		});
-		const out = await shape(bash("./report.sh", table.join("\n")));
-		expect(out.steps).toEqual(["dump"]);
-		const shown = out.text.split("\n");
-		expect(shown).toContain("01|aa|bb|cc");
-		expect(shown).toContain("02|\u00a0aa|bb|cc\u00a0");
-		expect(shown).not.toContain("02|aa|bb|cc");
 	});
 
 	it("shows a :raw read exactly up to ~12k chars, and a wider multi-line one as its verbatim head with the range that reads on", async () => {

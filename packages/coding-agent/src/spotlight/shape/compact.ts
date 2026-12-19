@@ -4,9 +4,6 @@
  * line up (their padding collapsed otherwise). Every transform applies only where it makes the text shorter.
  */
 
-import { visibleWidth } from "@oh-my-pi/pi-tui/text/width";
-import { segmentGraphemes } from "@oh-my-pi/pi-utils/graphemes";
-
 /** A number whose source spelling `JSON.stringify` would not preserve (`9007199254740993`, `1.0`), kept as-is. */
 interface RawJson {
 	readonly rawJSON: string;
@@ -384,121 +381,39 @@ function alignedBlock(lines: readonly string[]): LineBlock | undefined {
 	return run;
 }
 
-/** Printable ASCII: one UTF-16 code unit per display column. */
+/** Printable ASCII: one character per display column, so string indices are columns. */
 const ASCII_LINE = /^[\x20-\x7e]*$/;
 
-/** How a line maps onto display columns: printable ASCII is one code unit per column. */
-type LineLayout =
-	| { readonly plain: true; readonly width: number }
-	| {
-			readonly plain: false;
-			readonly width: number;
-			readonly length: number;
-			/** Code-unit index of each grapheme start, ending with the line's length. */
-			readonly units: readonly number[];
-			/** Display column of each grapheme start, ending with the line's width. */
-			readonly columns: readonly number[];
-			/** One flag per grapheme: whether it is a single space. */
-			readonly blanks: readonly boolean[];
-	  };
-
-/** `line`'s display-column layout; undefined when a tab or zero-width grapheme makes its columns ambiguous. */
-function lineLayout(line: string): LineLayout | undefined {
-	if (line.includes("\t")) return undefined;
-	if (ASCII_LINE.test(line)) return { plain: true, width: line.length };
-	const units = [0];
-	const columns = [0];
-	const blanks: boolean[] = [];
-	let unit = 0;
-	let column = 0;
-	for (const { segment } of segmentGraphemes(line)) {
-		const width = visibleWidth(segment);
-		if (width < 1) return undefined;
-		blanks.push(segment === " ");
-		unit += segment.length;
-		column += width;
-		units.push(unit);
-		columns.push(column);
-	}
-	return { plain: false, width: column, length: line.length, units, columns, blanks };
-}
-
-/** Code-unit index where display `column` starts; undefined when the column splits a grapheme. */
-function indexAt(layout: LineLayout, column: number): number | undefined {
-	if (layout.plain) return Math.min(column, layout.width);
-	if (column >= layout.width) return layout.length;
-	let lo = 0;
-	let hi = layout.columns.length - 1;
-	while (lo <= hi) {
-		const mid = (lo + hi) >> 1;
-		const at = layout.columns[mid];
-		if (at === column) return layout.units[mid];
-		if (at < column) lo = mid + 1;
-		else hi = mid - 1;
-	}
-	return undefined;
-}
-
-/** Display columns occupied by non-space text on `line` in `blank` (1 = still blank). */
-function markBlank(line: string, layout: LineLayout, blank: Uint8Array): void {
-	if (layout.plain) {
-		for (let i = 0; i < line.length; i++) if (line[i] !== " ") blank[i] = 0;
-		return;
-	}
-	const { units, columns, blanks } = layout;
-	for (let k = 0; k + 1 < units.length; k++) {
-		if (blanks[k]) continue;
-		for (let c = columns[k]; c < columns[k + 1]; c++) blank[c] = 0;
-	}
-}
-
-/** `[start, end)` display columns of `line`'s non-space runs. */
-function tokenRuns(line: string, layout: LineLayout): [number, number][] {
+/** `[start, end)` columns of `line`'s non-space runs. */
+function tokenRuns(line: string): [number, number][] {
 	const runs: [number, number][] = [];
-	if (layout.plain) {
-		for (let i = 0; i < line.length; i++) {
-			if (line[i] === " ") continue;
-			const start = i;
-			while (i < line.length && line[i] !== " ") i++;
-			runs.push([start, i]);
-		}
-		return runs;
-	}
-	const { columns, blanks } = layout;
-	for (let k = 0; k < blanks.length; k++) {
-		if (blanks[k]) continue;
-		const start = columns[k];
-		while (k < blanks.length && !blanks[k]) k++;
-		runs.push([start, columns[k]]);
+	for (let i = 0; i < line.length; i++) {
+		if (line[i] === " ") continue;
+		const start = i;
+		while (i < line.length && line[i] !== " ") i++;
+		runs.push([start, i]);
 	}
 	return runs;
 }
 
-/** Strip only ASCII-space padding from both ends of `text`; other whitespace (e.g. U+00A0) is cell content. */
-function trimAsciiSpaces(text: string): string {
-	return text.replace(/^ +| +$/g, "");
-}
-
 /**
- * The rows of a fixed-width block as `|`-delimited cells, or undefined when its columns cannot be told apart without
- * moving a value out of its column. A boundary is a run of 2+ display columns blank on every row, so each row gets one
- * separator per boundary and an empty cell stays in its column (`02||bb|cc`); padding blank on every row before the
- * first value is every row's empty first cell (`|aa|bb|cc`). A row's first value may start inside its cell, but only
- * when it is left-aligned there or right-aligned against the cell's edge; every later value must start at a cell edge,
- * and one row must fill every cell but a leading empty one: a row that overflows its column, or padding that only some
- * rows share, would otherwise put values in the wrong cells.
+ * The rows of a printable-ASCII fixed-width block as `|`-delimited cells, or undefined when its columns cannot be told
+ * apart without moving a value out of its column (or it holds other characters, whose display width varies). A boundary
+ * is a run of 2+ columns blank on every row, so each row gets one separator per boundary and an empty cell stays in its
+ * column (`02||bb|cc`); padding blank on every row before the first value is every row's empty first cell
+ * (`|aa|bb|cc`). A row's first value may start inside its cell, but only when it is left-aligned there or right-aligned
+ * against the cell's edge; every later value must start at a cell edge, and one row must fill every cell but a leading
+ * empty one: a row that overflows its column, or padding that only some rows share, would otherwise put values in the
+ * wrong cells.
  */
 function alignedCells(block: readonly string[]): string[] | undefined {
-	const layouts: LineLayout[] = [];
 	let width = 0;
 	for (const line of block) {
-		const layout = lineLayout(line);
-		if (!layout) return undefined;
-		layouts.push(layout);
-		width = Math.max(width, layout.width);
+		if (!ASCII_LINE.test(line)) return undefined;
+		width = Math.max(width, line.length);
 	}
 	const blank = new Uint8Array(width).fill(1);
-	for (let i = 0; i < block.length; i++) markBlank(block[i], layouts[i], blank);
+	for (const line of block) for (let i = 0; i < line.length; i++) if (line[i] !== " ") blank[i] = 0;
 	const boundaries: [number, number][] = [];
 	for (let c = 0; c < width; c++) {
 		if (!blank[c]) continue;
@@ -514,7 +429,7 @@ function alignedCells(block: readonly string[]): string[] | undefined {
 	const cellEnds = boundaries.map(([start]) => start);
 	let fullest = 0;
 	for (let i = 0; i < block.length; i++) {
-		const runs = tokenRuns(block[i], layouts[i]);
+		const runs = tokenRuns(block[i]);
 		for (let k = 1; k < runs.length; k++) if (!edges.has(runs[k][0])) return undefined;
 		if (runs.length) {
 			// The first value has no separator before it: anchor it to its cell's left or right edge, so padding that
@@ -527,21 +442,15 @@ function alignedCells(block: readonly string[]): string[] | undefined {
 		fullest = Math.max(fullest, runs.length);
 	}
 	if (fullest !== boundaries.length + (leading ? 0 : 1)) return undefined;
-	const rows: string[] = [];
-	for (let i = 0; i < block.length; i++) {
-		const line = block[i];
+	return block.map(line => {
 		let row = "";
 		let from = 0;
 		for (const [start, end] of boundaries) {
-			const startIndex = indexAt(layouts[i], start);
-			const endIndex = indexAt(layouts[i], end);
-			if (startIndex === undefined || endIndex === undefined) return undefined;
-			row += `${trimAsciiSpaces(line.slice(from, startIndex))}|`;
-			from = endIndex;
+			row += `${line.slice(from, start).trim()}|`;
+			from = end;
 		}
-		rows.push(row + trimAsciiSpaces(line.slice(from)));
-	}
-	return rows;
+		return row + line.slice(from).trim();
+	});
 }
 
 /** numpy array body: ≥ 5 lines of only digits, brackets, dots and padding. */
