@@ -253,6 +253,26 @@ describe("RPC queued-message editing", () => {
 			details: { from: "supervisor", message },
 		});
 
+		/** Sends a prompt and waits for its own `prompt_result`. */
+		async function promptResultOf(send: () => Promise<string>): Promise<RpcPromptResultFrame> {
+			const results: RpcPromptResultFrame[] = [];
+			const reported = Promise.withResolvers<void>();
+			let id: string | undefined;
+			const unsubscribe = client.onPromptResult(result => {
+				results.push(result);
+				if (result.id === id) reported.resolve();
+			});
+			try {
+				id = await send();
+				if (!results.some(result => result.id === id)) {
+					await withTimeout(reported.promise, 10_000, "The prompt never reported its result");
+				}
+				return results.find(result => result.id === id)!;
+			} finally {
+				unsubscribe();
+			}
+		}
+
 		test("an aside joins the running turn at its next step boundary as that agent's message", async () => {
 			// The first model call answers only once an aside is queued: a steer or follow-up never ends it.
 			const firstId = await startStreamingTurn("until-aside");
@@ -277,21 +297,53 @@ describe("RPC queued-message editing", () => {
 
 		test("on an idle session it starts a turn with that agent's message and never runs it as a command", async () => {
 			await client.start();
-			const reported = Promise.withResolvers<RpcPromptResultFrame>();
-			const unsubscribe = client.onPromptResult(reported.resolve);
-			try {
-				const id = await client.prompt("/skill:reviewer check the build", undefined, "aside", supervisor);
-				expect(await withTimeout(reported.promise, 10_000, "The prompt never reported its result")).toMatchObject({
-					id,
-					agentInvoked: true,
-					status: "completed",
-				});
-			} finally {
-				unsubscribe();
-			}
+			const result = await promptResultOf(() =>
+				client.prompt("/skill:reviewer check the build", undefined, "aside", supervisor),
+			);
+			expect(result).toMatchObject({ agentInvoked: true, status: "completed" });
 			const messages = await client.getMessages();
 			expect(messages.map(message => message.role)).toEqual(["custom", "assistant"]);
 			expect(messages[0]).toMatchObject(fromSupervisor("/skill:reviewer check the build"));
+			// The sender is no bus address, so the model is never told to answer over agent://.
+			expect(JSON.stringify(messages[0])).not.toContain("agent://");
+		}, 30_000);
+
+		test("without a streamingBehavior it waits out a run the agent started on its own and takes the next turn", async () => {
+			client = createClient("agent-run");
+			await client.start();
+			await withTimeout(
+				(async () => {
+					while (!(await client.getState()).isStreaming);
+				})(),
+				10_000,
+				"The agent-started run never streamed",
+			);
+			const result = await promptResultOf(() => client.prompt("check the build", undefined, undefined, supervisor));
+			expect(result).toMatchObject({ agentInvoked: true, status: "completed" });
+			const messages = await client.getMessages();
+			expect(messages.map(message => message.role)).toEqual(["user", "assistant", "custom", "assistant"]);
+			expect(messages[2]).toMatchObject(fromSupervisor("check the build"));
+			// It took a turn of its own, so it never tells the model that it cut a wait short.
+			expect(JSON.stringify(messages[2])).not.toContain("interruptible wait");
+		}, 30_000);
+
+		test("a host abort records an undelivered aside without starting a turn for it", async () => {
+			await startStreamingTurn();
+			await client.prompt("check the build", undefined, "aside", supervisor);
+			await client.abort();
+			await client.waitForSettled(10_000);
+			const messages = await client.getMessages();
+			expect(messages.map(message => message.role)).toEqual(["user", "assistant", "custom"]);
+			expect(messages[2]).toMatchObject(fromSupervisor("check the build"));
+		}, 30_000);
+
+		test("reads a null streamingBehavior or source as omitted", async () => {
+			await client.start();
+			const result = await promptResultOf(() =>
+				client.prompt("hello", undefined, null as unknown as undefined, null as unknown as undefined),
+			);
+			expect(result).toMatchObject({ agentInvoked: true, status: "completed" });
+			expect(userTexts(await client.getMessages())).toEqual(turns("hello"));
 		}, 30_000);
 
 		test("rejects an unknown streamingBehavior or source and delivers nothing", async () => {
@@ -300,6 +352,7 @@ describe("RPC queued-message editing", () => {
 				["interrupt", undefined],
 				[undefined, { kind: "user", from: "supervisor" }],
 				[undefined, { kind: "agent", from: " " }],
+				[undefined, { kind: "agent", from: "super`visor" }],
 			]) {
 				const sent = client.prompt(
 					"hello",

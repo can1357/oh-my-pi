@@ -60,7 +60,7 @@ import {
 	wordCompletionQuery,
 } from "../view-model/prompt/word-completion";
 import { requestTextPrediction, textPredictionBackend } from "../../predict/client";
-import ircIncomingTemplate from "../../prompts/system/irc-incoming.md" with { type: "text" };
+import rpcAgentIncomingTemplate from "../../prompts/system/rpc-agent-incoming.md" with { type: "text" };
 import { type AgentSession, type NavigateTreeResult, SessionBusyError } from "../../session/agent-session";
 import type { AgentSessionHandle } from "../../session/agent-session-handle";
 import { agentMesh } from "../../irc/mesh";
@@ -404,9 +404,13 @@ export async function tryRunRpcSkillCommand(
 	return { agentInvoked: true };
 }
 
+/** `source.from` of an agent `prompt`: an agent id, rendered verbatim into the message envelope. */
+const RPC_AGENT_ID = /^[\w.:@/-]{1,128}$/;
+
 /**
- * The message a `prompt` with an agent `source` delivers: the `irc:incoming` record a peer agent's
- * message becomes, so the model reads it as that agent's turn and never as the user's.
+ * The message a `prompt` with an agent `source` delivers: an `irc:incoming` record like a peer
+ * agent's message, so the model reads it as that agent's turn and never as the user's. The sender
+ * is no bus address: the envelope tells the model to answer in its output, which the host relays.
  */
 function rpcAgentPromptMessage(
 	source: RpcPromptSource,
@@ -414,14 +418,11 @@ function rpcAgentPromptMessage(
 	images: ImageContent[] | undefined,
 	interrupting: boolean,
 ): Pick<CustomMessage, "customType" | "content" | "display" | "details" | "attribution"> {
-	// Agent-authored text must not close the envelope it is rendered into or open a forged one.
-	const envelope = prompt.render(ircIncomingTemplate, {
-		from: escapeHarnessTags(source.from),
+	const envelope = prompt.render(rpcAgentIncomingTemplate, {
+		from: source.from,
+		// Agent-authored text must not close the envelope it is rendered into or open a forged one.
 		message: escapeHarnessTags(text),
-		replyTo: "",
 		interrupting,
-		// The host reads this session's output, so what the turn ends with reaches the sender.
-		relayOnStop: true,
 	});
 	return {
 		customType: "irc:incoming",
@@ -2303,12 +2304,13 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			if (!(await isCurrent())) return "cancelled";
 			let text = command.message;
 			let images = command.images;
-			// Another agent's prompt is not the client's user attending, and never runs as a command.
-			const fromAgent = command.type === "prompt" && command.source !== undefined;
+			// Another agent's prompt is not the client's user's input: it skips their input handlers, as
+			// a peer's IRC message does, and never runs as a command. `null` reads as omitted.
+			const source = command.type === "prompt" ? (command.source ?? undefined) : undefined;
 			// The client's user is attending: peers this instance is talking to get a fresh wake budget.
-			if (!fromAgent && (text.trim() || images?.length)) agentMesh()?.noteUserInput();
+			if (!source && (text.trim() || images?.length)) agentMesh()?.noteUserInput();
 			const runner = session.extensionRunner;
-			if (runner?.hasHandlers("input")) {
+			if (!source && runner?.hasHandlers("input")) {
 				const result = await runner.emitInput(text, images, "rpc");
 				if (!(await isCurrent())) return "cancelled";
 				if (result.handled) return "local";
@@ -2325,7 +2327,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				await session.followUp(text, images);
 				return "admitted";
 			}
-			if (command.type === "prompt" && !fromAgent) {
+			if (command.type === "prompt" && !source) {
 				if (!ticket) return "cancelled";
 				const skillResult = await dispatchRpcSkillPrompt({
 					ticket,
@@ -2414,19 +2416,22 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			await watchAndReportPromptResult({
 				ticket,
 				startPrompt: onPromptAdmitted =>
-					command.type === "prompt" && command.source
+					source
 						? session.promptCustomMessage(
 								rpcAgentPromptMessage(
-									command.source,
+									source,
 									text,
 									images,
-									session.isStreaming && command.streamingBehavior !== "followUp",
+									// Steers and asides end an interruptible wait; a follow-up or a prompt taking the next turn does not.
+									session.isStreaming &&
+										(command.streamingBehavior === "steer" || command.streamingBehavior === "aside"),
 								),
 								{
-									streamingBehavior: command.streamingBehavior,
+									streamingBehavior: command.streamingBehavior ?? undefined,
 									onPromptAdmitted,
 									onPromptQueued: queued => promptResults.queued(ticket, queued),
 									throwOnDrop: true,
+									waitOutAgentStartedRuns: true,
 								},
 							)
 						: session.prompt(text, {
@@ -2469,7 +2474,9 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			// =================================================================
 
 			case "prompt": {
-				const { streamingBehavior, source } = command;
+				// `null` reads as omitted, as it did before these fields were checked.
+				const streamingBehavior = command.streamingBehavior ?? undefined;
+				const source = command.source ?? undefined;
 				if (
 					streamingBehavior !== undefined &&
 					streamingBehavior !== "steer" &&
@@ -2481,8 +2488,12 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				if (source !== undefined && (!isRecord(source) || source.kind !== "agent")) {
 					return error(id, "prompt", 'source.kind must be "agent"');
 				}
-				if (source !== undefined && (typeof source.from !== "string" || !source.from.trim())) {
-					return error(id, "prompt", "source.from must be a non-empty string");
+				if (source !== undefined && (typeof source.from !== "string" || !RPC_AGENT_ID.test(source.from))) {
+					return error(
+						id,
+						"prompt",
+						"source.from must be an agent id: 1 to 128 letters, digits, or any of _ . : @ / -",
+					);
 				}
 				// Taken before any dispatch so a builtin that schedules a turn (e.g. `/retry`)
 				// cannot start its run ahead of the prompt's event-stream position.

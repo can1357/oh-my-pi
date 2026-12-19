@@ -39,6 +39,9 @@ export class IrcBridge {
 	 *  they inject at the next step boundary like any record but never cut a `wait` short.
 	 *  A broadcast leg from the recipient's ancestor does interrupt and is not kept here. */
 	readonly #quietRecords = new WeakSet<AgentMessage>();
+	/** Records {@link deliver} built from a bus message, as opposed to agent messages a host queued
+	 *  as asides (an RPC `prompt` with an agent `source`), whose host decides their delivery. */
+	readonly #busMessages = new WeakSet<AgentMessage>();
 
 	readonly #host: IrcBridgeHost;
 	#interrupts: AgentMessage[] = [];
@@ -67,6 +70,11 @@ export class IrcBridge {
 	/** Whether `record` came to a subagent from anyone but its parent, or as a broadcast leg. */
 	isPeerMessage(record: AgentMessage): boolean {
 		return this.#peerMessages.has(record);
+	}
+
+	/** Whether `record` arrived over the IRC bus (see {@link #busMessages}). */
+	isBusMessage(record: AgentMessage): boolean {
+		return this.#busMessages.has(record);
 	}
 
 	/** Whether an incoming message can interrupt a wait: anything queued but a peer
@@ -300,6 +308,7 @@ export class IrcBridge {
 			attribution: "agent",
 			timestamp: msg.ts,
 		};
+		this.#busMessages.add(record);
 		if (peerMessage) this.#peerMessages.add(record);
 		void this.#host.emitSessionEvent({ type: "irc_message", message: record });
 		if (streaming) {

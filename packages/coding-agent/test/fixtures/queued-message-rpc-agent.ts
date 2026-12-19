@@ -27,6 +27,8 @@ const held: MockResponse = { content: ["Started"], delayMs: 600_000 };
 //   as a live-steering provider (Codex `response.steer`) does, then holds.
 // - "until-aside": streams until an aside is queued, then answers, so the run reads the aside at its
 //   stop boundary.
+// - "agent-run": the agent starts a run on its own (no client prompt) at startup; its call
+//   answers once a submission is admitted while it streams.
 const firstCall: Record<string, MockHandler> = {
 	hold: held,
 	"until-steer": async (_context, options) => {
@@ -54,6 +56,10 @@ const firstCall: Record<string, MockHandler> = {
 	},
 	"until-aside": async (_context, options) => {
 		while (!(await agent.hasQueuedAsides?.())) await delay(10, undefined, { signal: options?.signal });
+		return started;
+	},
+	"agent-run": async (_context, options) => {
+		while (!session.hasAdmittedSubmission) await delay(10, undefined, { signal: options?.signal });
 		return started;
 	},
 };
@@ -89,4 +95,5 @@ const session = new AgentSession({
 	skillsSettings: { enableSkillCommands: true },
 });
 jobs?.register("bash", "wake the run", ({ signal }) => delay(600_000, "job finished", { signal }), { ownerId: "Main" });
+if (Bun.env.QUEUED_RPC_SCRIPT === "agent-run") void agent.prompt("agent-started turn");
 await runRpcMode(session);

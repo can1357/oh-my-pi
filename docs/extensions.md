@@ -774,6 +774,9 @@ prompt-template expansion, and queue insertion:
 | Main-session Enter or Ctrl+Enter                                            | `"interactive"` |
 | `prompt`, `steer`, `follow_up`, or `abort_and_prompt` in RPC or RPC UI mode | `"rpc"`         |
 
+An RPC `prompt` with an agent `source` is another agent's message, not the user's
+input, so it does not emit `input`, like a peer agent's IRC message.
+
 Handlers run in extension/registration order. Returned `text` and `images`
 replacements feed subsequent handlers; omitted fields preserve the current value,
 and `images: []` removes attachments. Replacement text is trimmed before dispatch.

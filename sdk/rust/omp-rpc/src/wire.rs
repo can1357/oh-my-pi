@@ -2821,7 +2821,7 @@ impl StreamingBehavior {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PromptSource {
 	pub kind: LitAgent,
-	/// Stable id of the sending agent, shown to the model as the sender.
+	/// Id of the sending agent, shown to the model as the sender: 1 to 128 letters, digits, or any of `_ . : @ / -`.
 	pub from: String,
 }
 

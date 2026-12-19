@@ -1985,9 +1985,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * Parks a prompt that asked for a turn of its own while only agent-started work streams (an
 	 * IRC wake, a background delivery, a continuation), so it takes the next turn instead of
 	 * failing busy. Returns at once while another client prompt is in flight: that stays busy.
+	 * `ownClientPrompts` is how many in-flight client prompts are the caller's own (prompt()
+	 * counts itself; a custom prompt does not).
 	 */
-	async #waitOutAgentStartedRuns(): Promise<void> {
-		while (this.isStreaming && this.#clientPromptInFlightCount <= 1 && !this.#isDisposed) {
+	async #waitOutAgentStartedRuns(ownClientPrompts = 1): Promise<void> {
+		while (this.isStreaming && this.#clientPromptInFlightCount <= ownClientPrompts && !this.#isDisposed) {
 			// Agent activity outside any in-flight bracket has no drain to wake on.
 			if (this.#promptInFlightCount === 0) {
 				await this.agent.waitForIdle();
@@ -2142,12 +2144,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// A user interrupt is still in effect (it reclaimed advisor cards, and an
 			// editor-restoring one recorded the visible agent work it withdrew, to keep the run
 			// the user stopped from auto-resuming). Only a real peer IRC message justifies waking a fresh
-			// turn here; extension/user asides fold into context like the plan-mode branch above,
-			// staying user-driven until the next deliberate prompt.
+			// turn here; extension/user asides, and agent messages the host queued, fold into context like
+			// the plan-mode branch above, staying user-driven until the next deliberate prompt.
 			const wake: AgentMessage[] = [];
 			const fold: AgentMessage[] = [];
 			for (const record of records) {
-				if (record.role === "custom" && record.customType === "irc:incoming") wake.push(record);
+				if (this.#irc.isBusMessage(record)) wake.push(record);
 				else fold.push(record);
 			}
 			this.#recordWithoutTurn(fold);
@@ -11660,6 +11662,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			queueChipText?: string;
 			queueOnly?: boolean;
 			onPromptQueued?: PromptOptions["onPromptQueued"];
+			/** With no `streamingBehavior`, a run the agent started on its own (an IRC wake, a background
+			 *  delivery, a continuation) does not make this prompt busy: it takes the next turn, as prompt() does. */
+			waitOutAgentStartedRuns?: boolean;
 		},
 	): Promise<boolean> {
 		return this.#admitSubmission(() => this.#promptCustomMessage(message, options));
@@ -11674,6 +11679,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			queueChipText?: string;
 			queueOnly?: boolean;
 			onPromptQueued?: PromptOptions["onPromptQueued"];
+			waitOutAgentStartedRuns?: boolean;
 		},
 	): Promise<boolean> {
 		const followUps = this.#createPromptFollowUps(options?.followUps);
@@ -11732,11 +11738,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					queueChipText?: string;
 					queueOnly?: boolean;
 					onPromptQueued?: PromptOptions["onPromptQueued"];
+					waitOutAgentStartedRuns?: boolean;
 			  })
 			| undefined,
 		outcome: PromptDispatchOutcome,
 		followUps: PromptFollowUps | undefined,
 	): Promise<boolean> {
+		if (options?.waitOutAgentStartedRuns && !options.streamingBehavior && !options.queueOnly) {
+			await this.#waitOutAgentStartedRuns(0);
+		}
 		// A prompt that lands on a queue reaches the agent there: its follow-ups queue right behind it.
 		const onPromptQueuedAdmitted = followUps
 			? () => {
