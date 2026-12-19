@@ -23,7 +23,7 @@
 - `/guided-goal`, `/goal`, a resumed goal and RPC goal mode make the `goal` tool callable right away, even mid-conversation on a model whose prompt cache is warm; before, it was enabled but not declared until the next context refresh, so the interview could not finish with `goal create` ([#23504](https://github.com/can1357/oh-my-pi/issues/23504))
 ### Fixed
 
-- Subagents that pause waiting on background work and later `yield` while a background bash job is still running now hand the job off (or surface the pending-job notice) and return immediately instead of blocking the parent until the leftover job exits.
+- Subagents that pause waiting on background work and later `yield` while a background bash job is still running now hand the job off (or surface the pending-job notice) and return immediately instead of blocking the parent until the leftover job exits ([#37](https://github.com/mouriya-s-lab/oh-my-pi/pull/37) by [@RiriAgent](https://github.com/RiriAgent)).
 
 ## [19.8.4] - 2026-12-19
 
