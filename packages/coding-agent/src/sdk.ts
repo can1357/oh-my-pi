@@ -4050,7 +4050,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 								...retryFallback,
 								originalSelector: primarySkip.from,
 								originalThinkingLevel: primarySkip.thinkingLevel ?? retryFallback.originalThinkingLevel,
-								usageHold: { checkAfter: earliestUsageReset(primarySkip.health, Date.now()) },
+								usageResetAt: earliestUsageReset(primarySkip.health, Date.now()) ?? null,
 							}
 						: retryFallback;
 				const usageFallbackReason = primarySkip ?? usageSkips?.values().next().value;
@@ -4067,8 +4067,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					const reason = describeUsageFallback(
 						usageFallbackReason.health,
 						cfgRetryUsageReservePct.get(settings),
-						initialRetryFallback?.usageHold !== undefined &&
-							getRetryFallbackRevertPolicy(settings) === "cooldown-expiry",
+						primarySkip !== undefined && getRetryFallbackRevertPolicy(settings) === "cooldown-expiry",
 					);
 					modelFallbackMessage = `Fallback: ${usageFallbackReason.from} -> ${target}\n${reason}`;
 				}

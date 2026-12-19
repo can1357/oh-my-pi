@@ -15,6 +15,7 @@ import {
 } from "../config/model-resolver";
 import { getRoleInfo, isKindRole } from "../config/model-roles";
 
+import type { InitialRetryFallbackState } from "./agent-session-types";
 import { cfgRetryFallbackChains, cfgRetryFallbackRevertPolicy, type RetrySettings } from "./settings";
 
 /** Configured fallback chains keyed by role or model selector. */
@@ -53,30 +54,15 @@ export interface RetryFallbackResolutionContext {
 }
 
 /** Active retry fallback state retained until the primary can be restored. */
-export interface ActiveRetryFallbackState {
-	/** Chain key that produced this fallback: a model-role name or a model-selector key. */
-	role: string;
-	originalSelector: string;
-	originalThinkingLevel: ConfiguredThinkingLevel | undefined;
+export interface ActiveRetryFallbackState extends InitialRetryFallbackState {
 	lastAppliedFallbackThinkingLevel: ConfiguredThinkingLevel | undefined;
 	pinned: boolean;
-	/** Set when the usage preflight left the original model; restoring it waits for its usage to recover. */
-	usageHold?: UsageHold;
 	/**
 	 * Set once a turn on the fallback target settles successfully. Until then the
 	 * switch is only a routing decision — nothing has been produced by the new
 	 * model, so no observer may report the run as having used it.
 	 */
 	served?: boolean;
-}
-
-/**
- * A fallback the usage preflight chose. The original model comes back at a restore point
- * only once its usage health reads healthy, which is checked no earlier than `checkAfter`.
- */
-export interface UsageHold {
-	/** Earliest reset (epoch ms) the original's accounts reported; unset when none did. */
-	checkAfter: number | undefined;
 }
 
 /** The model a usage fallback stands in for, as the session's status shows it. */
