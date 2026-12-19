@@ -3,6 +3,7 @@
  * branch. `history://current/archive` reads the span; hints check it exists.
  * Finding the bounds reads no message bodies.
  */
+import type { ToolCall, ToolResultMessage } from "@oh-my-pi/pi-ai";
 import * as snapcompact from "@oh-my-pi/snapcompact";
 import { getReadableCompactionEntry } from "../session/session-context";
 import type { CompactionEntry, SessionEntry } from "../session/session-entries";
@@ -41,4 +42,33 @@ export function snapcompactArchiveSpan(session: ToolSession): SnapcompactArchive
 		if (branch[end].id === compaction.firstKeptEntryId) return { branch, start, end, compaction };
 	}
 	return undefined;
+}
+
+/** Recovery hints must not reveal calls that the archive itself hides. */
+export function* snapcompactArchiveItems({
+	branch,
+	start,
+	end,
+}: SnapcompactArchiveSpan): Generator<
+	{ entryId: string; call: ToolCall } | { entryId: string; result: ToolResultMessage }
+> {
+	const hiddenCalls = new Set<string>();
+	for (let i = start; i < end; i++) {
+		const entry = branch[i];
+		if (entry.type === "message" && entry.message.role === "toolResult" && entry.message.collapsedAt !== undefined) {
+			hiddenCalls.add(entry.message.toolCallId);
+		}
+	}
+	for (let i = start; i < end; i++) {
+		const entry = branch[i];
+		if (entry.type !== "message") continue;
+		const message = entry.message;
+		if (message.role === "assistant" && !message.retryRecovery) {
+			for (const block of message.content) {
+				if (block.type === "toolCall" && !hiddenCalls.has(block.id)) yield { entryId: entry.id, call: block };
+			}
+		} else if (message.role === "toolResult" && message.collapsedAt === undefined) {
+			yield { entryId: entry.id, result: message };
+		}
+	}
 }
