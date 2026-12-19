@@ -687,7 +687,7 @@ import {
 import { resolveWebsocketPreference } from "./settings-stream-fn";
 import { ToolChoiceQueue } from "./tool-choice-queue";
 import { planTurnPersistence, sameMessageContent, sessionMessagePersistenceKey } from "./turn-persistence";
-import { TurnRecovery, type TurnRecoveryHost } from "./turn-recovery";
+import { type TextOutputSink, TurnRecovery, type TurnRecoveryHost } from "./turn-recovery";
 import { type IdleDelivery, YieldQueue, yieldQueueStaleMessage } from "./yield-queue";
 
 export * from "./agent-session-events";
@@ -1003,6 +1003,11 @@ interface BranchPromptCacheObservation {
 /** Key of the model a reply or head belongs to, for matching branch observations: provider and model id. */
 function cacheModelKey(provider: string, modelId: string): string {
 	return `${provider}\u0000${modelId}`;
+}
+
+/** Whether requests to `a` and `b` can share provider sessions: same routed model over the same transport. */
+function sameProviderSessionRoute(a: Model, b: Model): boolean {
+	return routedModelsAreEqual(a, b) && a.api === b.api && a.baseUrl === b.baseUrl;
 }
 
 /**
@@ -1502,10 +1507,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	// Retry state
 	readonly #recovery: TurnRecovery;
-	#textOutputCommitted = true;
+	#textOutput: TextOutputSink = "committed";
 	#stopTimeTodoRemindersEnabled = true;
 	#planModeReminderCount = 0;
 	#planModeReminderAwaitingProgress = false;
+	/** A refused plan waits for the user's feedback: no `ask`/`propose` reminder until their next turn. */
+	#planDecisionAwaitsUser = false;
 	readonly #todo: TodoTracker;
 	readonly #scheduledPrompts: PromptScheduler;
 	/** Set while a collab guest mirrors this session ({@link setCollabReplica}). */
@@ -1887,6 +1894,18 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#providerSessionState = new Map<string, ProviderSessionState>();
 	/** Sessions a model switch took out of `#providerSessionState` and has not closed yet, with their keys. */
 	#retiredProviderSessions = new Map<ProviderSessionState, string>();
+	/**
+	 * Retired sessions of switches no model call has followed yet, with the model they served. A switch
+	 * is committed by the next model call: switching back before it puts them back untouched, the call
+	 * closes the rest once its run ends.
+	 */
+	#parkedProviderSessions = new Map<ProviderSessionState, Model>();
+	/**
+	 * Model and thinking selection the inherited prompt-cache key's prefix was last sent with, captured
+	 * when the first change since the last model call lands. The next call drops the key only if it
+	 * goes out with a different shape.
+	 */
+	#inheritedKeyShape: string | undefined;
 	readonly #cacheWarmer: CacheWarmer | undefined;
 	/** Transcript the warmer was last armed for: its confirmed entry describes no other transcript. */
 	#promptCacheArmSessionId: string | undefined;
@@ -2882,8 +2901,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					this.emitNotice("error", `Prewalk: failed to update the todo tool: ${error}`, "prewalk");
 				}
 			},
-			restoreNonMCPToolPresentation: (nonMCPToolNames, nonMCPMountedToolNames, registeredToolNames) =>
-				this.restoreNonMCPToolPresentation(nonMCPToolNames, nonMCPMountedToolNames, registeredToolNames),
+			restoreNonMCPToolPresentation: (nonMCPToolNames, nonMCPMountedToolNames, registeredToolNames, options) =>
+				this.restoreNonMCPToolPresentation(nonMCPToolNames, nonMCPMountedToolNames, registeredToolNames, options),
+			proposeHeadRefresh: () => this.proposeHeadRefresh(),
 			getAllToolNames: () => this.getAllToolNames(),
 			getActiveToolNames: () => this.getActiveToolNames(),
 			getEnabledToolNames: () => this.getEnabledToolNames(),
@@ -2989,7 +3009,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				if (selection === "explicit") this.#recovery.notePickedModel();
 			},
 			clearActiveRetryFallback: () => this.#recovery.clearActiveRetryFallback(),
-			clearInheritedProviderPromptCacheKey: () => this.#clearInheritedProviderPromptCacheKey(),
+			notePromptShapeChanging: () => this.#notePromptShapeChanging(),
 			magicKeywordEnabled: keyword => this.#magicKeywordEnabled(keyword),
 			emit: event => this.#emit(event),
 			emitSessionEvent: event => this.#emitSessionEvent(event),
@@ -3028,7 +3048,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			configWarnings: this.configWarnings,
 			model: () => this.model,
 			contextFitsModel: (model, excludedMessage) => this.#maintenance.contextFitsModel(model, excludedMessage),
-			textOutputCommitted: () => this.#textOutputCommitted,
+			textOutput: () => this.#textOutput,
 			thinkingLevel: () => this.thinkingLevel,
 			configuredThinkingLevel: () => this.configuredThinkingLevel(),
 			setThinkingLevel: level => this.#models.setThinkingLevel(level),
@@ -3521,8 +3541,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// A subagent's streamed text reaches no output sink until the run settles
 		// (the parent sees only the yield), so a failed turn's partial prose is
 		// replay-safe and transient provider errors after it stay retryable —
-		// same buffering contract print mode declares via setTextOutputCommitted.
-		this.#textOutputCommitted = this.#agentKind === "main";
+		// same buffering contract print mode declares via setTextOutput.
+		this.#textOutput = this.#agentKind === "main" ? "committed" : "buffered";
 		this.#scoutAllowedBySpawnPolicy = config.scoutAllowedBySpawnPolicy ?? true;
 		this.#ircAwaitingAssignment = config.awaitingAssignment === true;
 		this.#providerSessionId = config.providerSessionId;
@@ -3875,6 +3895,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		);
 		// Every model call folds held head drift when that has become free (cold cache, forced event, model switch).
 		this.addDisposer(this.agent.addBeforeModelCallHook(() => this.#tools.reconcileHead()));
+		// Model and thinking changes are committed by the call that sends them, not when they are picked.
+		this.addDisposer(this.agent.addBeforeModelCallHook(() => this.#commitRequestShape()));
 		// A session that moves to another file gets a new id for the same list: no list write tells the todo backend.
 		this.addDisposer(this.sessionManager.onPersistenceNotice(() => this.#mirrorTodoPhases()));
 		// A request past the cap mid-run stops the run before it is sent: no turn opens, nothing is billed.
@@ -4330,7 +4352,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/** The handler can ask the user to approve the plan mid-turn (ACP), so it runs as a {@link waitForUser}. */
 	setPlanProposalHandler(handler: PlanProposalHandler | null): void {
-		this.#planProposalHandler = handler ? title => this.waitForUser(() => handler(title)) : undefined;
+		this.#planProposalHandler = handler
+			? (title, signal) => this.waitForUser(() => handler(title, signal))
+			: undefined;
 	}
 
 	#sessionBeforeSwitchReconciler: (() => Promise<void>) | undefined;
@@ -6732,6 +6756,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					return;
 				}
 			}
+			if (!requestBodyTimeoutTerminal && this.#recovery.handleCommittedTextStreamStall(msg)) {
+				// The stream died after text rendered: keep the partial turn and
+				// continue from where it stopped. Replay would duplicate committed text
+				// and a trailing assistant prefill is rejected.
+				maintenanceRoute("committed-text-stream-stall-continued");
+				endLoop({ continuing: true });
+				return;
+			}
 			const resumeResolvedStreamStall = resolvedInterruptedToolTurn === "stream-stall";
 			if (!requestBodyTimeoutTerminal && (resumeResolvedStreamStall || this.#recovery.isRetryableError(msg))) {
 				const didRetry = await this.#recovery.handleRetryableError(
@@ -6747,13 +6779,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				// never executed anything either: keep the turn and continue with a
 				// corrective reminder rather than stopping on a pinned error.
 				maintenanceRoute("malformed-function-call-handled");
-				endLoop({ continuing: true });
-				return;
-			} else if (!requestBodyTimeoutTerminal && this.#recovery.handleCommittedTextStreamStall(msg)) {
-				// The stream died after text rendered: replay would duplicate it and
-				// a trailing assistant prefill is rejected, so keep the partial turn
-				// and continue from where it stopped.
-				maintenanceRoute("committed-text-stream-stall-continued");
 				endLoop({ continuing: true });
 				return;
 			} else if (!requestBodyTimeoutTerminal && this.#recovery.isHardErrorFallbackEligible(msg)) {
@@ -7807,9 +7832,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	getPromptCacheStatus(nowMs = Date.now(), nextTokens?: number): PromptCacheStatus | undefined {
 		const warmer = this.#cacheWarmer;
 		if (!warmer) return undefined;
-		const view =
-			this.#promptCacheArmSessionId === this.sessionManager.getSessionId() ? warmer.confirmedView : undefined;
-		const confirmed = view?.entry;
+		const armed = this.#promptCacheArmSessionId === this.sessionManager.getSessionId();
+		const view = armed ? warmer.confirmedView : undefined;
+		// Back on a model after another one's turns: the entry this model confirmed speaks for its
+		// prefix, not the other model's newer one. It has no warm-up running.
+		const model = this.model;
+		const modelKey = model && wireModelKey(model);
+		const own =
+			armed && view?.entry && modelKey !== undefined && wireModelKey(view.entry.model) !== modelKey
+				? warmer.confirmedEntryFor(modelKey)
+				: undefined;
+		const confirmed = own ?? view?.entry;
 		const change = confirmed?.change;
 		// A replaced transcript (rewind, branch switch, reload, compaction) no longer extends the
 		// armed request; the branch now on screen says what its own replies cached.
@@ -7820,7 +7853,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (!entry) return undefined;
 		return promptCacheStatus(entry, {
 			nowMs,
-			warming: live ? view?.warming : undefined,
+			warming: live && !own ? view?.warming : undefined,
 			nextTokens: nextTokens ?? this.getContextUsage()?.tokens ?? 0,
 		});
 	}
@@ -7929,12 +7962,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// The warmer's live keepalive can outlast what the branch records.
 		const confirmed =
 			this.#promptCacheArmSessionId === this.sessionManager.getSessionId()
-				? this.#cacheWarmer?.confirmedView?.entry
+				? this.#cacheWarmer?.confirmedEntryFor(modelKey)
 				: undefined;
-		if (
-			confirmed &&
-			cacheModelKey(confirmed.model.provider, confirmed.model.id) === cacheModelKey(provider, modelId)
-		) {
+		if (confirmed) {
 			expiresAt = Math.max(expiresAt, confirmed.touchedAt + confirmed.ttlMs, confirmed.keptAliveUntil ?? 0);
 		}
 		return nowMs < expiresAt;
@@ -8462,6 +8492,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#releaseInheritedProviderPromptCacheKey(): string | undefined {
 		const key = this.#inheritedProviderPromptCacheKey;
 		this.#inheritedProviderPromptCacheKey = undefined;
+		this.#inheritedKeyShape = undefined;
 		if (key === undefined || this.agent.promptCacheKey !== key) return undefined;
 		this.agent.promptCacheKey = undefined;
 		return key;
@@ -8481,6 +8512,32 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				error: String(error),
 			});
 		});
+	}
+
+	/** What the inherited prompt-cache key depends on: the routed model and the configured thinking selection. */
+	#requestShape(): string {
+		const model = this.model;
+		const route = model ? `${wireModelKey(model)}\u0000${model.api}\u0000${model.baseUrl ?? ""}` : "";
+		return `${route}\u0000${this.configuredThinkingLevel() ?? ""}`;
+	}
+
+	/** Called before a model or thinking change lands: remembers the shape the inherited key still matches. */
+	#notePromptShapeChanging(): void {
+		if (this.#inheritedProviderPromptCacheKey === undefined) return;
+		this.#inheritedKeyShape ??= this.#requestShape();
+	}
+
+	/**
+	 * Commits the model and thinking changes picked since the last model call: closes the provider sessions
+	 * the switches retired once this run ends, and drops the inherited prompt-cache key if this call goes out
+	 * with another model or thinking selection than the prefix it was inherited with.
+	 */
+	#commitRequestShape(): void {
+		this.#closeParkedProviderSessions();
+		const shape = this.#inheritedKeyShape;
+		if (shape === undefined) return;
+		this.#inheritedKeyShape = undefined;
+		if (shape !== this.#requestShape()) this.#clearInheritedProviderPromptCacheKey();
 	}
 
 	/**
@@ -9534,9 +9591,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.sessionManager.appendSessionInit(cached.init);
 	}
 
-	/** Marks streamed text as committed or buffered for turn-recovery replay decisions. */
-	setTextOutputCommitted(committed: boolean): void {
-		this.#textOutputCommitted = committed;
+	/** Declares where streamed text goes, for turn-recovery replay decisions. */
+	setTextOutput(sink: TextOutputSink): void {
+		this.#textOutput = sink;
 	}
 
 	/** Current retry attempt (0 if not retrying) */
@@ -9752,8 +9809,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		nonMCPToolNames: string[],
 		nonMCPMountedToolNames: string[],
 		registeredToolNames: readonly string[],
+		options?: { leavingPlanMode?: boolean },
 	): Promise<void> {
-		return this.#tools.restoreNonMCPToolPresentation(nonMCPToolNames, nonMCPMountedToolNames, registeredToolNames);
+		return this.#tools.restoreNonMCPToolPresentation(
+			nonMCPToolNames,
+			nonMCPMountedToolNames,
+			registeredToolNames,
+			options,
+		);
 	}
 
 	/** Current enabled eval prelude definitions. */
@@ -10429,9 +10492,22 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#prewalk.state;
 	}
 
+	/** Whether the session was started with `--plan-yolo`, which plans and approves on its own. */
+	get planYoloConfigured(): boolean {
+		return this.#prewalk.planYoloConfigured;
+	}
+
+	/** Lets a plan-mode turn end without `ask` or `propose` until the user's next turn, e.g. after a refused plan. */
+	awaitUserBeforePlanDecision(): void {
+		this.#planDecisionAwaitsUser = true;
+	}
+
 	setPlanModeState(state: PlanModeState | undefined): void {
 		// Plan mode swaps the tool set it runs with: entering or leaving it folds the head.
-		if ((state?.enabled === true) !== (this.#planModeState?.enabled === true)) this.#forceHeadEvent();
+		if ((state?.enabled === true) !== (this.#planModeState?.enabled === true)) {
+			this.#forceHeadEvent();
+			this.#planDecisionAwaitsUser = false;
+		}
 		this.#planModeState = state;
 		if (state?.enabled) {
 			this.#planReferenceSent = false;
@@ -11121,6 +11197,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#advisors.autoResumeSuppressed = false;
 		this.#planModeReminderCount = 0;
 		this.#planModeReminderAwaitingProgress = false;
+		this.#planDecisionAwaitsUser = false;
 		// A user turn owns the next decision; drop a queued forced choice from
 		// a reminder continuation this prompt just preempted.
 		this.#toolChoiceQueue.removeByLabel("plan-mode-decision");
@@ -12946,6 +13023,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		while (this.#projectMoveInput) await this.#projectMoveInput.promise;
 		using _writer = this.#independentMoveWriter.enter();
 		const attribution = options?.attribution ?? "user";
+		// A user's steer or follow-up is the feedback a refused plan waits for.
+		if (attribution === "user" && mode !== "aside") this.#planDecisionAwaitsUser = false;
 		const timestamp = options?.timestamp;
 		const raw = options?.rawText ?? text;
 		const rawText = this.#providerBoundary.obfuscateText(raw) ?? raw;
@@ -15510,6 +15589,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#advisors.reattachRecorderFeeds();
 			advisorRecordersDetached = false;
 			await this.#memory.resetContextForNewTranscript();
+			await this.#reconcileModeAfterTransition();
 
 			this.#recordActivation();
 			// Emit session_switch event with reason "fork" to hooks
@@ -15855,6 +15935,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** Reports whether Fast or Ultrafast service is realized by the active model. */
 	isFastModeActive(): boolean {
 		return this.#models.isFastModeActive();
+	}
+
+	/** Reports whether Fast can be turned on for the active model; turning it off never depends on it. */
+	isFastModeSupported(): boolean {
+		return this.#models.isFastModeSupported();
 	}
 
 	/** Returns the fast tier a fresh session on `model` realizes from configured `tier.*` settings. */
@@ -16357,6 +16442,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (assistantMessage.stopReason === "error" || assistantMessage.stopReason === "aborted") {
 			return false;
 		}
+		if (this.#planDecisionAwaitsUser) {
+			return false;
+		}
 
 		const calledDecisionTool = assistantMessage.content.some(
 			content => content.type === "toolCall" && this.#isPlanDecisionTool(content),
@@ -16451,19 +16539,33 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 	}
 
-	async #setModelWithProviderSessionReset(model: Model, options?: { restoringSession: boolean }): Promise<void> {
+	async #setModelWithProviderSessionReset(
+		model: Model,
+		options?: { restoringSession: boolean; commit?: boolean },
+	): Promise<void> {
 		const currentModel = this.model;
 		const isChanging = !routedModelsAreEqual(currentModel, model);
 		if (currentModel) {
-			// Requests from here on open fresh provider sessions. A response still streaming over the
-			// retired ones keeps them until its run ends — the whole run, tool turns included, so an
-			// idle Codex WebSocket stays connected that long.
-			this.#closeProviderSessionsForModelSwitch(currentModel, model, this.agent.waitForIdle());
+			// Reselecting the same routed model on the same transport keeps its provider sessions: their
+			// `previous_response_id` chain and Codex WebSocket still match the conversation, and retiring
+			// them forces a full-context replay on a fresh connection that misses the prompt cache.
+			// Otherwise requests from here on open fresh provider sessions, while the retired ones stay open
+			// (parked) until the next model call commits the switch: switching back first restores them, and
+			// a response still streaming over them keeps them until its run ends.
+			if (!sameProviderSessionRoute(currentModel, model)) {
+				for (const state of this.#retireProviderSessionsForModelSwitch(currentModel, model)) {
+					this.#parkedProviderSessions.set(state, currentModel);
+				}
+				this.#unparkProviderSessions(model);
+			}
+			// A transcript transition (reload, session switch) commits at once: its new history is
+			// no conversation the parked sessions can continue.
+			if (options?.commit) this.#closeParkedProviderSessions();
 			if (isChanging && !options?.restoringSession) {
 				this.#maintenance.noteModelSwitch(currentModel);
 				// A restore puts back the model the resumed session's prefix was cached under, so the
-				// key it just adopted from that session's header still matches; only a real switch clears it.
-				this.#clearInheritedProviderPromptCacheKey();
+				// key it just adopted from that session's header still matches; only a sent switch drops it.
+				this.#notePromptShapeChanging();
 			}
 		}
 		this.agent.setModel(model);
@@ -16515,6 +16617,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	#closeCodexProviderSessionsForHistoryRewrite(): void {
+		// Parked sessions served the history before the rewrite: switching back must not revive them.
+		this.#closeParkedProviderSessions();
 		const currentModel = this.model;
 		if (currentModel?.api !== "openai-codex-responses") return;
 		this.#closeProviderSessionsForModelSwitch(currentModel, currentModel);
@@ -16549,12 +16653,44 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
-	 * Moves the provider sessions a switch from `currentModel` to `nextModel` invalidates out of
-	 * `#providerSessionState`, so later requests open fresh ones, and closes those sessions once
-	 * `closeAfter` settles (at once without it). Sessions an earlier switch retired keep their own
-	 * deadline; `#closeAllProviderSessions` closes whatever is still retired.
+	 * Closes at once the provider sessions a switch from `currentModel` to `nextModel` would retire
+	 * (see {@link #retireProviderSessionsForModelSwitch}), for resets that invalidate them in place.
 	 */
-	#closeProviderSessionsForModelSwitch(currentModel: Model, nextModel: Model, closeAfter?: Promise<void>): void {
+	#closeProviderSessionsForModelSwitch(currentModel: Model, nextModel: Model): void {
+		this.#closeRetiredProviderSessions(this.#retireProviderSessionsForModelSwitch(currentModel, nextModel));
+	}
+
+	/** Closes the sessions switches parked once the current run ends: nothing can switch back to them any more. */
+	#closeParkedProviderSessions(): void {
+		if (this.#parkedProviderSessions.size === 0) return;
+		const parked = [...this.#parkedProviderSessions.keys()];
+		this.#parkedProviderSessions.clear();
+		void this.agent.waitForIdle().then(() => this.#closeRetiredProviderSessions(parked));
+	}
+
+	/** Puts back the sessions a switch away from `model` parked, where no newer session took their key. */
+	#unparkProviderSessions(model: Model): void {
+		for (const [state, owner] of this.#parkedProviderSessions) {
+			const providerKey = this.#retiredProviderSessions.get(state);
+			if (
+				providerKey === undefined ||
+				!sameProviderSessionRoute(owner, model) ||
+				this.#providerSessionState.has(providerKey)
+			) {
+				continue;
+			}
+			this.#parkedProviderSessions.delete(state);
+			this.#retiredProviderSessions.delete(state);
+			this.#providerSessionState.set(providerKey, state);
+		}
+	}
+
+	/**
+	 * Moves the provider sessions a switch from `currentModel` to `nextModel` invalidates out of
+	 * `#providerSessionState`, so later requests open fresh ones, and returns them for the caller to close.
+	 * `#closeAllProviderSessions` closes whatever is still retired.
+	 */
+	#retireProviderSessionsForModelSwitch(currentModel: Model, nextModel: Model): ProviderSessionState[] {
 		const providerKeys = new Set<string>();
 		if (currentModel.api === "openai-codex-responses" || nextModel.api === "openai-codex-responses") {
 			providerKeys.add("openai-codex-responses");
@@ -16599,9 +16735,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 		}
 
-		if (retired.length === 0) return;
-		if (closeAfter) void closeAfter.then(() => this.#closeRetiredProviderSessions(retired));
-		else this.#closeRetiredProviderSessions(retired);
+		return retired;
 	}
 
 	/** Closes `states` (every retired session by default) that are still open, once each. */
@@ -16612,6 +16746,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			const providerKey = this.#retiredProviderSessions.get(state);
 			if (providerKey === undefined) continue;
 			this.#retiredProviderSessions.delete(state);
+			this.#parkedProviderSessions.delete(state);
 			try {
 				state.close();
 			} catch (error) {
@@ -17782,6 +17917,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				if (shouldResetProviderState) {
 					await this.#setModelWithProviderSessionReset(targetModel, {
 						restoringSession: switchingToDifferentSession,
+						commit: true,
 					});
 				} else {
 					this.agent.setModel(targetModel);
@@ -19953,7 +20089,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * discovery; the bundled base entry still carries the full long-context
 	 * window, so a fresh session runs with the 1.05M window that contradicts the
 	 * 400K catalog value until the user re-selects the same model. Re-look-up the
-	 * active selector post-discovery and, when its window or pass speeds changed, fold
+	 * active selector post-discovery and, when its window, price class or pass speeds changed, fold
 	 * the refreshed spec into the live model. Same selector, so this is a metadata
 	 * refresh with no provider-session reset; reconcile model-dependent tools and
 	 * the head before `model_changed` notifies the status line and RPC
@@ -19985,7 +20121,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			: speedsChanged
 				? { ...current, serviceTiers: [] }
 				: undefined;
-		if (!refreshed || (!speedsChanged && refreshed.contextWindow === current.contextWindow)) return;
+		if (!refreshed) return;
+		if (
+			!speedsChanged &&
+			refreshed.contextWindow === current.contextWindow &&
+			refreshed.pricingStatus === current.pricingStatus
+		) {
+			return;
+		}
 		this.agent.setModel(refreshed);
 		await this.#reconcileModelDependentState();
 		if (this.#isDisposed) return;

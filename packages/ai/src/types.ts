@@ -48,7 +48,6 @@ import type { AzureOpenAIResponsesOptions } from "./providers/azure-openai-respo
 import type { CursorOptions } from "./providers/cursor";
 import type { AppleFoundationModelsOptions } from "./providers/apple-foundation-models";
 import type { DevinOptions } from "./providers/devin";
-import type { FactoryDroidOptions } from "./providers/factory-droid";
 import type { GitLabDuoWorkflowOptions } from "./providers/gitlab-duo-workflow";
 import type { GoogleOptions } from "./providers/google";
 import type { GoogleInteractionsOptions } from "./providers/google-interactions";
@@ -90,7 +89,6 @@ export interface ApiOptionsMap {
 	"kiro-api": KiroOptions;
 	"ollama-chat": OllamaChatOptions;
 	"cursor-agent": CursorOptions;
-	"factory-droid-agent": FactoryDroidOptions;
 	"gitlab-duo-agent": GitLabDuoWorkflowOptions;
 	"devin-agent": DevinOptions;
 	"antigravity-acp": AntigravityCliOptions;
@@ -169,7 +167,41 @@ export type ServiceTierFamily = (typeof SERVICE_TIER_FAMILIES)[number];
 export type ServiceTierByFamily = Partial<Record<ServiceTierFamily, ServiceTier>>;
 
 type ServiceTierModel = Pick<Model, "provider" | "api" | "identity"> &
-	Partial<Pick<Model, "serviceTiers" | "priorityLane">>;
+	Partial<Pick<Model, "serviceTiers" | "priorityLane" | "compat">>;
+
+/** The resolved Anthropic compat facts that decide whether a request sends Fast mode. */
+export interface AnthropicFastModeCompat {
+	fastMode?: boolean;
+	firstPartyProvider?: boolean;
+}
+
+/**
+ * Whether an Anthropic Messages request sends Fast mode (`speed: "fast"`): a
+ * fast-mode SKU always does, and a first-party host does when the request asks
+ * for the `priority` tier. Stencil never does: it carries its speed in its own
+ * header. The encoder and the service-tier checks share it.
+ */
+export function anthropicSendsFastMode(
+	provider: string,
+	compat: AnthropicFastModeCompat,
+	serviceTier: ServiceTier | null | undefined,
+): boolean {
+	return (
+		provider !== "stencil" &&
+		(compat.fastMode === true || (compat.firstPartyProvider === true && serviceTier === "priority"))
+	);
+}
+
+/** Whether `model` sends Fast mode on every request whatever the tier: an Anthropic Messages fast-mode SKU. */
+export function anthropicForcesFastMode(model: ServiceTierModel): boolean {
+	return (
+		model.api === "anthropic-messages" &&
+		model.compat !== undefined &&
+		"firstPartyProvider" in model.compat &&
+		anthropicSendsFastMode(model.provider, model.compat, undefined)
+	);
+}
+
 // The service-tier matrix below intentionally stays in TypeScript rather than
 // the KDL compat tree: `shouldSendServiceTier` accepts bare provider strings
 // (agent telemetry, google-shared header placement) and the stats parser
@@ -347,7 +379,11 @@ export function serviceTierOffersByAccount(
 
 /**
  * True when `priority` will actually be realized on the wire for `model`.
- * Direct Anthropic realizes fast mode; OpenAI/Google/Fireworks emit the
+ * An Anthropic Messages model with resolved compat realizes it when selecting
+ * `priority` changes what {@link anthropicSendsFastMode} sends: a first-party
+ * host does, while a fast-mode SKU sends Fast on every request whatever the
+ * tier. A model without compat (stats rebuilds) falls back to the provider
+ * (direct Anthropic realizes fast mode). OpenAI/Google/Fireworks emit the
  * service-tier field; OpenRouter realizes it only for its OpenAI- and
  * Google-family upstreams; Devin routes to the model's fast lane.
  * Bedrock/Vertex Claude and OpenRouter Anthropic models do not realize
@@ -359,6 +395,9 @@ export function realizesPriorityServiceTier(
 ): boolean {
 	if (serviceTier !== "priority") return false;
 	if (model.provider === "stencil") return shouldSendServiceTier(serviceTier, model);
+	if (model.api === "anthropic-messages" && model.compat && "firstPartyProvider" in model.compat) {
+		return anthropicSendsFastMode(model.provider, model.compat, serviceTier) && !anthropicForcesFastMode(model);
+	}
 	if (model.provider === "anthropic") return true;
 	if (model.api === "devin-agent") return model.priorityLane !== undefined;
 	if (model.provider === "openrouter") {
@@ -633,6 +672,8 @@ export interface StreamOptions {
 	 */
 	frequencyPenalty?: number;
 	maxTokens?: number;
+	/** @internal Estimated occupancy of the input used to fit this request's output cap. */
+	estimatedPromptTokens?: number;
 	signal?: AbortSignal;
 	/**
 	 * OpenAI chat-completions HTTP attempt budget. When set, transient provider
@@ -1056,6 +1097,8 @@ export interface SimpleStreamOptions extends Omit<StreamOptions, "apiKey"> {
 	textVerbosity?: "low" | "medium" | "high";
 	/** Custom token budgets for thinking levels (token-based providers only) */
 	thinkingBudgets?: ThinkingBudgets;
+	/** Use the wire API's minimum output cap for a cache replay, including adaptive thinking. */
+	cacheReplay?: boolean;
 	/** Cursor exec handlers for local tool execution */
 	cursorExecHandlers?: CursorExecHandlers;
 	/**
@@ -1097,7 +1140,8 @@ export interface SimpleStreamOptions extends Omit<StreamOptions, "apiKey"> {
 	/**
 	 * Send the request through the provider's WebSocket delta tunnel, which uploads only what changed
 	 * since the session's previous request. Applies to providers whose catalog rule sets
-	 * `supports-delta-tunnel`; default off.
+	 * `supports-delta-tunnel` and to `transport: "pi-native"` providers (their gateway's
+	 * `/v1/tunnel`); default off.
 	 */
 	deltaTunnel?: boolean;
 	/**
@@ -1123,8 +1167,6 @@ export interface SimpleStreamOptions extends Omit<StreamOptions, "apiKey"> {
 	 * provider. Non-Anthropic providers ignore the field.
 	 */
 	fallbacks?: FallbackParam[];
-	/** Factory Droid only: omit refusal fallbacks and reject responses served by another model. */
-	disableServerSideFallback?: boolean;
 }
 
 // Generic StreamFunction with typed options
@@ -1577,19 +1619,6 @@ export interface CursorHistoryPayload {
 	records: string[];
 }
 
-/**
- * The `candidates[0].content` a Gemini model streamed for one turn, every part
- * (thought text, signatures, call ids) merged in arrival order. Written and read
- * by the Factory Droid Gemini transport, which replays it unchanged to the same
- * model while the turn's content still matches `digest`.
- */
-export interface GeminiNativeContentPayload {
-	type: "geminiNativeContent";
-	/** Digest of the turn's text, thinking and tool calls when recorded; a rewritten turn rebuilds instead. */
-	digest: string;
-	content: { role?: string; parts: Record<string, unknown>[]; [key: string]: unknown };
-}
-
 /** Row counts of an agy conversation store at a turn end; truncating to them rewinds the conversation there. */
 export interface AntigravityCliCheckpoint {
 	steps: number;
@@ -1618,7 +1647,6 @@ export type ProviderPayload =
 	| AnthropicMessagePayload
 	| AnthropicCompactionPayload
 	| CursorHistoryPayload
-	| GeminiNativeContentPayload
 	| AntigravityCliPayload;
 
 /** Provider-reported rewrite applied to request content before inference. */
@@ -2251,6 +2279,16 @@ export interface Tool<TParameters extends TSchema = TSchema> {
 	customWireName?: string;
 	/** Selects a provider-native hosted tool instead of a JSON-schema function tool. */
 	native?: NativeToolMarker;
+	/**
+	 * The tool's string arguments are an edit payload whose parser reads `@@:open`, `@@:find`,
+	 * `@@:rep` … rows as headers (omp's sloppy edit). A request offering such a tool shows every
+	 * model those headers defused, and what the model copies into this tool's arguments stays
+	 * defused: the payload's parser takes a copied header as text, never as another file or
+	 * operation. Other tools get the original bytes. The parser takes one zero-width space out of
+	 * every defused header it reads, so a payload that bypassed the request's defusing (written by
+	 * code, an eval cell's tool call) loses one from a header it holds literally.
+	 */
+	editPayload?: boolean;
 	/**
 	 * Illustrative calls/notes; the AI layer renders them into an `<examples>`
 	 * block in the model's native tool-call syntax and appends to the wire

@@ -464,7 +464,6 @@ import {
 	cfgProvidersCacheWarmingCompactPercent,
 	cfgProvidersCacheWarmingCompactTokens,
 	cfgProvidersCacheWarmingStrategy,
-	cfgProvidersKimiApiFormat,
 	cfgRetryFallbackChains,
 	cfgRetryModelFallback,
 	cfgRetryUsageAwareFallback,
@@ -1795,6 +1794,7 @@ const CAPTURE_ADVERTISED_KEYS = [
 	"customWireName",
 	"native",
 	"examples",
+	"editPayload",
 	"label",
 	"hidden",
 	"loadMode",
@@ -5573,9 +5573,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		let notifyFirstChatDispatch = options.onFirstChatDispatch;
 		// Shared, settings-aware stream wrapper used by the main agent, advisor,
 		// and side-channel requests (`/btw`, `/omfg`, IRC auto-replies, handoff).
-		// Keeps OpenRouter sticky-routing variants, in-flight caps,
-		// , and the loop guard consistent across every provider call
-		// the session drives. Wrapped in a per-provider concurrency limiter so
+		// Keeps configured thinking budgets, Kimi format, OpenRouter sticky-routing
+		// variants, in-flight caps, and the loop guard consistent across every
+		// provider call the session drives. Wrapped in a per-provider concurrency limiter so
 		// each LLM HTTP request — not the whole subagent lifecycle — holds the
 		// slot, preventing the nested-spawn deadlock from issue #3749.
 		// Every attempt this session sends (primary, side-channel, advisor, cache warming,
@@ -5652,23 +5652,21 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					})
 				: scrub(stream);
 		};
-		// Primary-agent (and its auto-learn capture twin) provider options read per
-		// request, so `/settings` changes to budgets, Kimi format, or the Codex
-		// websocket policy reach the next call without a session recreate.
-		const primaryStreamFn: StreamFn = (streamModel, context, streamOptions) => {
-			const kimiApiFormat = cfgProvidersKimiApiFormat.get(settings);
-			return settingsAwareStreamFn(streamModel, context, {
+		// The main turn and the requests that share its prompt cache already sent the
+		// full settings budget table, including levels the user never set. Advisors
+		// call `settingsAwareStreamFn` directly so those unset levels stay off the
+		// request and the model keeps its own budget.
+		const conversationStreamFn: StreamFn = (streamModel, context, streamOptions) =>
+			settingsAwareStreamFn(streamModel, context, {
 				...streamOptions,
 				thinkingBudgets: streamOptions?.thinkingBudgets ?? cfgThinkingBudgets.get(settings),
-				kimiApiFormat: streamOptions?.kimiApiFormat ?? (kimiApiFormat === "auto" ? undefined : kimiApiFormat),
 			});
-		};
 		const persistentThinking = new PersistentThinking({ root: !isSubagentSession, deadline: options.deadline });
 		if (options.persistentThinkingSource)
 			persistentThinking.inherit(options.persistentThinkingSource, providerSessionId);
 		// Prompt-cache warmer for the main agent loop only: refreshes the last
-		// request through the same primary wrapper just before the entry would
-		// expire, so long tool calls and idle gaps do not force a full-prefix
+		// request through the same stream as the main turn just before the entry
+		// would expire, so long tool calls and idle gaps do not force a full-prefix
 		// cache re-write, and bridges a wait that outgrows renting with
 		// compaction. One-shot sessions opt out via `cacheWarming: "off"`.
 		const cacheWarmingCap = options.cacheWarming ?? "idle";
@@ -5676,7 +5674,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			cacheWarmingCap === "off"
 				? undefined
 				: new CacheWarmer({
-						stream: (model, context, streamOptions) => primaryStreamFn(model, context, streamOptions),
+						stream: (model, context, streamOptions) => conversationStreamFn(model, context, streamOptions),
 						getPromptTokens: () => session.lastPromptTokens(),
 						getMode: () => capCacheWarmingMode(cfgProvidersCacheWarming.get(settings), cacheWarmingCap),
 						decide: event => extensionRunner.emitCacheWarmingDecision(event),
@@ -5780,7 +5778,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				mainRequestProvider = streamModel.provider;
 				// The transcript's connection line follows the request from here to its reply's message_end.
 				const request = session.requests.begin(streamModel);
-				const stream = primaryStreamFn(streamModel, requestContext, {
+				const stream = conversationStreamFn(streamModel, requestContext, {
 					...merged,
 					...request.instrument(merged),
 					...(fallbackCreditRedemption !== undefined ? { fallbackCreditRedemption } : {}),
@@ -6246,8 +6244,11 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			imageDescriptions,
 			onPayload,
 			onResponse,
-			// Side requests read the same per-request settings as main turns (thinking budgets, Kimi format).
-			sideStreamFn: primaryStreamFn,
+			// Side requests keep the full budget table the main turn sends, so they still
+			// share its prompt cache. Advisors only receive budgets the user has set;
+			// an unset level keeps the model's own budget. Both get Kimi format from
+			// the shared wrapper.
+			sideStreamFn: conversationStreamFn,
 			advisorStreamFn: settingsAwareStreamFn,
 			convertToLlm: convertToLlmFinal,
 			rebuildSystemPrompt,
@@ -7095,7 +7096,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 							// The capture keeps its own provider state; the primary's effort updates live in the primary's.
 							parentProviderSessionState: session.providerSessionState,
 						});
-						return primaryStreamFn(streamModel, request.context, request.options);
+						return conversationStreamFn(streamModel, request.context, request.options);
 					},
 					transformToolCallArguments,
 					prepareToolExecutionArguments,

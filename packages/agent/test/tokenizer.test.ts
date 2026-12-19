@@ -2,7 +2,6 @@ import { afterEach, describe, expect, test, vi } from "bun:test";
 import * as path from "node:path";
 import type { Api, AssistantMessage, Model, ProviderSessionState } from "@oh-my-pi/pi-ai";
 import { renderDemotedThinking } from "@oh-my-pi/pi-ai/dialect/demotion";
-import { adoptFactoryReplay } from "@oh-my-pi/pi-ai/providers/factory-droid/gemini";
 import { convertCodexResponsesMessages } from "@oh-my-pi/pi-ai/providers/openai-codex-responses";
 import { convertMessages } from "@oh-my-pi/pi-ai/providers/openai-completions";
 import { type OpenAIResponsesOptions, streamOpenAIResponses } from "@oh-my-pi/pi-ai/providers/openai-responses";
@@ -739,33 +738,20 @@ describe("countMessage replayed thinking", () => {
 	});
 
 	// The signature is charged exactly when the request encoder keeps it: what `transformMessages`
-	// (after Factory's Gemini adoption pass) leaves on the turn.
+	// leaves on the turn.
 	function keptSignature(model: Model, turn: AssistantMessage): boolean {
-		const history =
-			model.api === "factory-droid-agent"
-				? [adoptFactoryReplay(turn, model as Model<"factory-droid-agent">)]
-				: [turn];
-		return transformMessages(history, model).some(
+		return transformMessages([turn], model).some(
 			message =>
 				message.role === "assistant" &&
 				message.content.some(block => block.type === "thinking" && block.thinkingSignature === SIGNATURE),
 		);
 	}
 	const gemini = bundled("google", "gemini-3-pro-preview");
-	// Factory serves this id on its Gemini generate wire.
-	const factoryGemini = {
-		...gemini,
-		id: "gemini-3.8-flash",
-		api: "factory-droid-agent",
-		provider: "factory-droid",
-	} as Model;
 	const glm = bundled("zai", "glm-5.3");
 	test.each([
 		["Gemini's own turn to a reader whose catalog prices it", gemini, gemini, true],
 		["a Claude turn to Gemini", gemini, opus, false],
 		["another Gemini model's turn to Gemini", gemini, bundled("google", "gemini-3-flash-preview"), false],
-		["a Claude turn to Factory Gemini", factoryGemini, opus, false],
-		["Factory Gemini's own turn", factoryGemini, { ...factoryGemini, api: "google-generative-ai" }, true],
 		["another GLM's turn to a compatible Anthropic endpoint", glm, bundled("zai", "glm-5.2"), true],
 		["a MiniMax turn to a compatible Anthropic endpoint", glm, bundled("minimax", "MiniMax-M3"), true],
 	] as const)("charges the signature of %s only when the request keeps it", (_case, model, from, kept) => {

@@ -1,8 +1,4 @@
 import { mock } from "bun:test";
-import type { AssistantMessage, Model } from "@oh-my-pi/pi-ai/types";
-import { buildModel } from "@oh-my-pi/pi-catalog/build";
-import { type FactoryDroidRegistryModel, factoryDroidRegistry } from "@oh-my-pi/pi-catalog/compat/factory-droid";
-import { buildFactoryDroidModel } from "@oh-my-pi/pi-catalog/discovery";
 
 /** One captured request: URL, lowercased headers, and the parsed JSON body. */
 export interface CapturedRequest {
@@ -47,15 +43,6 @@ export function captureFetch(captured: CapturedRequest[], chunks: string[], resp
 		});
 	});
 }
-
-/** Fake WorkOS-shaped JWT carrying the given claims (org id by default use case). */
-export function workosJwt(claims: Record<string, string> = {}): string {
-	const b64 = (value: object) => Buffer.from(JSON.stringify(value)).toString("base64url");
-	return `${b64({ alg: "none" })}.${b64(claims)}.sig`;
-}
-
-/** Credential for the `/login factory-droid` store path, with an org claim. */
-export const WORKOS_TOKEN = workosJwt({ external_org_id: "org-1" });
 
 /** Chat-completions SSE chunks: a content delta plus a terminal usage chunk. */
 export function completionsChunks(text: string, model: string): string[] {
@@ -111,60 +98,3 @@ export function anthropicChunks(text: string): string[] {
 		JSON.stringify({ type: "message_stop" }),
 	];
 }
-
-/** Gemini generateContent chunks for a plain text turn. */
-export function geminiChunks(text: string): string[] {
-	return [
-		JSON.stringify({ candidates: [{ content: { role: "model", parts: [{ text }] } }] }),
-		JSON.stringify({
-			candidates: [{ content: { role: "model", parts: [{ text: "" }] }, finishReason: "STOP" }],
-			usageMetadata: { promptTokenCount: 21, candidatesTokenCount: 6 },
-		}),
-	];
-}
-
-/** A single terminal Gemini generateContent chunk with the given finish reason. */
-export function finishChunk(reason: string): string {
-	return JSON.stringify({
-		candidates: [{ content: { role: "model", parts: [{ text: "" }] }, finishReason: reason }],
-		usageMetadata: { promptTokenCount: 5, candidatesTokenCount: 3 },
-	});
-}
-
-/** A registry model from `rules/providers/factory-droid.kdl`. */
-export function factoryRegistryModel(id: string): FactoryDroidRegistryModel {
-	const entry = factoryDroidRegistry().find(model => model.spec.id === id);
-	if (!entry) throw new Error(`Unknown Factory Droid model: ${id}`);
-	return entry;
-}
-
-/** A Factory model built from its native registry row, optionally pinned to a live rotation. */
-export function factoryModel(id: string, rotation?: readonly string[]): Model<"factory-droid-agent"> {
-	return buildModel(buildFactoryDroidModel(factoryRegistryModel(id), { apiProviders: rotation }));
-}
-
-/** A stored Factory completions assistant turn; tool calls make it a `toolUse` stop. */
-export function assistantTurn(content: AssistantMessage["content"], model: string): AssistantMessage {
-	return {
-		role: "assistant",
-		content,
-		api: "openai-completions",
-		provider: "factory-droid",
-		model,
-		usage: {
-			input: 1,
-			output: 1,
-			cacheRead: 0,
-			cacheWrite: 0,
-			totalTokens: 2,
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-		},
-		stopReason: content.some(block => block.type === "toolCall") ? "toolUse" : "stop",
-		timestamp: 2,
-	};
-}
-
-export const kimiK3 = (): Model<"factory-droid-agent"> => factoryModel("kimi-k3");
-export const gptTerra = (): Model<"factory-droid-agent"> => factoryModel("gpt-5.6-terra");
-export const sonnet5 = (): Model<"factory-droid-agent"> => factoryModel("claude-sonnet-5");
-export const gemini = (): Model<"factory-droid-agent"> => factoryModel("gemini-3.1-pro-preview");

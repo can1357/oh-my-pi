@@ -403,6 +403,7 @@ class FakeAgentSession {
 	isUltrafastModeEnabled = (): boolean => false;
 	isSlowModeEnabled = (): boolean => false;
 	getPlanModeState = (): PlanModeState | undefined => this.planModeState;
+	getGoalModeState = (): undefined => undefined;
 	branch = async (_entryId: string) => ({ cancelled: false });
 	navigateTree = async (_targetId: string) => ({ cancelled: false });
 	subscribeCommandMetadataChanged = (_listener: () => void) => () => {};
@@ -954,6 +955,16 @@ describe("ACP agent", () => {
 		await expect(
 			harness.agent.setSessionMode({ sessionId: forked.sessionId, modeId: "default" }),
 		).rejects.toMatchObject({ code: -32002 });
+	});
+
+	it("switches plan mode through /plan like the mode selector", async () => {
+		const { harness, sessionId, session } = await openSession({}, () => cfgPlanEnabled.set(Settings.instance, true));
+		await promptText(harness, sessionId, "/plan on");
+		expect(session.planModeState?.enabled).toBe(true);
+		expect(modeIds(harness).at(-1)).toBe("plan");
+		await promptText(harness, sessionId, "/plan off");
+		expect(session.planModeState).toBeUndefined();
+		expect(modeIds(harness).at(-1)).toBe("default");
 	});
 
 	it("advertises plan mode and emits schema-valid mode updates", async () => {
@@ -2186,8 +2197,8 @@ describe("ACP agent", () => {
 		await promptText(harness, sessionId, "/reload keep");
 
 		const names = advertisedCommands(harness, sessionId).map(command => command.name);
-		expect(names).toEqual(expect.arrayContaining(["fast", "retry", "force", "handoff", "skill:sample"]));
-		const hidden = ["settings", "copy", "plan", "loop", "login", "new", "fork", "btw", "delete", "resume"];
+		expect(names).toEqual(expect.arrayContaining(["fast", "plan", "retry", "force", "handoff", "skill:sample"]));
+		const hidden = ["settings", "copy", "loop", "login", "new", "fork", "btw", "delete", "resume"];
 		hidden.push("agents", "extensions", "hotkeys");
 		expect(names.filter(name => hidden.includes(name))).toEqual([]);
 	});

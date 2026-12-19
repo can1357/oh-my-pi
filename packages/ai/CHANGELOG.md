@@ -2,9 +2,28 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added the `subq-systemone` judgment API for SubQ Snap, encoding images as `{ mediaType, base64 }` objects, and a `systemone` API-key validation probe for providers whose model listing is public ([#21959](https://github.com/can1357/oh-my-pi/pull/21959) by [@pbondoer](https://github.com/pbondoer), continued in [#22535](https://github.com/can1357/oh-my-pi/pull/22535) by [@abilliontokens](https://github.com/abilliontokens))
+- `transport: pi-native` providers send session turns through their gateway's delta tunnel (`GET /v1/tunnel`) when the request sets `deltaTunnel`, uploading only what changed since the previous turn; the `x-omp-*` usage attribution rides the upgrade, and a gateway without the route keeps getting HTTP.
+- `Tool.editPayload` marks a tool whose arguments are a sloppy edit payload: requests offering it show every model that payload's header rows defused, and copies the model makes stay defused in that tool's arguments for its parser ([@radkawar](https://github.com/radkawar) reported the copied-header edit).
+
 ### Fixed
 
+- SubQ Savant's encrypted reasoning traces (`rt1.…`) are no longer shown as thinking text: omp stores them as redacted thinking and replays them on the reasoning field, which SubQ decrypts back into its prompt ([#22535](https://github.com/can1357/oh-my-pi/pull/22535) by [@abilliontokens](https://github.com/abilliontokens))
+- Chat Completions streams that fail mid-turn with an in-band `server_error` (e.g. stencil's "The model returned a malformed answer.") are now retried instead of stopping the session on "Request failed".
+- Requests offering no tool-call markup to defuse are sent untouched, instead of gaining a zero-width space after every character of the system prompt and of replayed edit calls
+- The delta tunnel names a request's route without the path prefix of a server mounted behind a path-routing proxy, instead of every turn being refused and resent over HTTP.
+- The auth-gateway's `/v1/responses` stream no longer repeats a Gemini tool call's thought signature (often tens of KB) in every argument delta; the finished item still carries it for replay.
+- The auth-gateway's `/v1/responses` completed output keeps each streamed tool call's item ID even when the final message adds parts the stream never sent ahead of it.
+- Cache replays now respect the Responses output minimum and keep adaptive thinking within the replay budget ([#23347](https://github.com/can1357/oh-my-pi/pull/23347) by [@ryanskidmore](https://github.com/ryanskidmore)).
 - LiteLLM streams now record the proxy's per-request cost even for routing aliases without a fixed price ([#23254](https://github.com/can1357/oh-my-pi/issues/23254), [#23274](https://github.com/can1357/oh-my-pi/pull/23274) by [@J4ck1e2000](https://github.com/J4ck1e2000)).
+- Fast support for Anthropic-compatible models follows their resolved compat: a first-party alias supports Fast, while an explicit `firstPartyProvider: false` or a model that always sends Fast does not ([#23207](https://github.com/can1357/oh-my-pi/pull/23207) by [@pasquale95](https://github.com/pasquale95))
+- An Antigravity CLI request rejected because another request on the same session was still running no longer arms the idle shutdown that closes the running request's host ([#19391](https://github.com/can1357/oh-my-pi/pull/19391) by [@eggpeat](https://github.com/eggpeat))
+
+### Removed
+
+- Removed the Factory Droid provider (`factory-droid`): its device-code login, `factory-droid-agent` transport and image generation, usage reports, the `normalizeSchemaForFactoryDroid` schema projection, the `geminiNativeContent` provider payload, the `disableServerSideFallback`, `omitClaudeCodeAppHeaders` and `omitStainlessTimeoutHeader` stream options, the `inferenceRegion`/`activeOrganizationId` OAuth credential fields, the unread `orgId`/`region` fields of `OAuthRequestIdentity` and `CompletionProbeCredential` and `region` of `OAuthAccess`, and the `mapStopReasonString`, `FunctionCallOrder`, `GoogleTextBlocks`, `googleStreamChunkError`, `extractGoogleErrorMessage`, `parseImageApiResponse` and `shouldStripThinkingHistory` exports. Factory's usage policy check now rejects requests that declare omp's built-in tool names (`403 content_policy_rejected`) ([#23382](https://github.com/can1357/oh-my-pi/pull/23382) by [@Xytronix](https://github.com/Xytronix))
 
 ## [19.8.2] - 2026-12-18
 

@@ -10,7 +10,7 @@ import type {
 import { type StreamingPartialJsonCarrier, syncToolCallSymbols } from "../utils/block-symbols";
 import { AssistantMessageEventStream } from "../utils/event-stream";
 import { INVALID_ARGUMENTS_RAW_LIMIT, invalidToolCallArguments } from "../utils/tool-call-arguments";
-import { restoreToolMarkup } from "../utils/tool-markup-defuse";
+import { editPayloadTools, restoreToolMarkup } from "../utils/tool-markup-defuse";
 import { buildStringArgsResolver } from "./coercion";
 import { createInbandScanner, getDialectDefinition } from "./factory";
 import type { Dialect, InbandScanEvent, InbandScanner, InbandTool } from "./types";
@@ -157,6 +157,8 @@ class InbandStreamProjector {
 	readonly #responseOverlapLength: number;
 	readonly #dialect: Dialect;
 	readonly #model: Model<Api> | undefined;
+	/** Calls whose arguments keep a copied edit header defused for their payload's parser. */
+	readonly #editTools: ReadonlySet<string>;
 	#partial: AssistantMessage;
 	#text: OpenText;
 	#thinking: OpenThinking;
@@ -184,6 +186,7 @@ class InbandStreamProjector {
 		model?: Model<Api>,
 	) {
 		this.#model = model;
+		this.#editTools = editPayloadTools(tools);
 		this.#out = out;
 		this.#emitEvents = emitEvents;
 		this.#scanner = createInbandScanner(dialect, {
@@ -246,7 +249,12 @@ class InbandStreamProjector {
 	nativeToolEnd(srcIndex: number, toolCall: ToolCall): void {
 		if (this.#stopped) return;
 		// A structured call copies from the same defused prompt as one written in text.
-		toolCall.arguments = restoreToolMarkup(toolCall.arguments, this.#model, this.#dialect);
+		toolCall.arguments = restoreToolMarkup(
+			toolCall.arguments,
+			this.#model,
+			this.#dialect,
+			this.#editTools.has(toolCall.name),
+		);
 		const entry = this.#nativeBlocks.get(srcIndex);
 		if (entry) {
 			syncToolCall(entry.block, toolCall);
@@ -487,7 +495,12 @@ class InbandStreamProjector {
 		if (!entry) return;
 		entry.block.name = event.name;
 		// What the model copied into its arguments reached it defused; give the tool the original bytes.
-		entry.block.arguments = restoreToolMarkup(event.arguments, this.#model, this.#dialect);
+		entry.block.arguments = restoreToolMarkup(
+			event.arguments,
+			this.#model,
+			this.#dialect,
+			this.#editTools.has(event.name),
+		);
 		if (event.rawBlock !== undefined) entry.block.rawBlock = event.rawBlock;
 		if (this.#emitEvents)
 			this.#out.push({
