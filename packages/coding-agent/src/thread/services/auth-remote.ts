@@ -21,6 +21,7 @@ import type {
 	CheckCredentialsOptions,
 	CredentialDisabledEvent,
 	CredentialHealthResult,
+	CredentialRankingStrategy,
 	CredentialsApi,
 	HealthApi,
 	KeysApi,
@@ -451,8 +452,13 @@ export class RemoteUsage
 	): void {
 		if (this.#availability.of(provider).oauth) this.#remote.notify("usage.ingestHeaders", provider, headers, options);
 	}
-	setProvider(provider: Provider, usageProvider: UsageProvider, apiKey?: string): void {
-		assertWorkerUsageProvider(provider, usageProvider);
+	setProvider(
+		provider: Provider,
+		usageProvider: UsageProvider,
+		apiKey?: string,
+		ranking?: CredentialRankingStrategy,
+	): void {
+		assertWorkerUsageProvider(provider, usageProvider, ranking);
 		this.#remote.notify("usage.setProvider", provider, usageProvider, apiKey);
 	}
 	replaceConfiguredProviders(providers: ReadonlyMap<Provider, UsageProvider>): void {
@@ -461,9 +467,13 @@ export class RemoteUsage
 	}
 }
 
-/** The main thread calls these hooks synchronously while ranking and ingesting headers. */
-function assertWorkerUsageProvider(provider: Provider, usageProvider: UsageProvider): void {
-	if (usageProvider.parseRateLimitHeaders || usageProvider.supports) {
+/** The main thread calls these hooks, and the ranking strategy, synchronously while ranking and ingesting headers. */
+function assertWorkerUsageProvider(
+	provider: Provider,
+	usageProvider: UsageProvider,
+	ranking?: CredentialRankingStrategy,
+): void {
+	if (ranking || usageProvider.parseRateLimitHeaders || usageProvider.supports) {
 		throw new Error(
 			`Usage provider ${provider} has synchronous hooks and must be registered on the main thread, not a subagent worker`,
 		);
