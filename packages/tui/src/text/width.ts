@@ -211,6 +211,45 @@ function keepBackground(text: string, cut: string, ellipsis: string): string {
 }
 
 /**
+ * The native engine converts its entire input to UTF-16, even for a tiny cut.
+ * Give it a prefix known to overflow, growing the probe geometrically for
+ * escape-heavy rows and long clusters. A fitting row must still come back whole.
+ */
+function truncationInput(text: string, cells: number): string {
+	for (let limit = (cells + 2) * 4; limit < text.length; limit *= 2) {
+		let prefix = text.slice(0, limit);
+		if (NARROW_TEXT.test(prefix)) return prefix;
+
+		// Leave tab straddles and DCS passthrough (doubled ESCs) to the native parser.
+		if (prefix.includes("\t") || prefix.includes("\x1bP")) return text;
+		let start = 0;
+		for (let i = prefix.indexOf("\x1b"); i !== -1; i = prefix.indexOf("\x1b", start)) {
+			const length = escapeLength(prefix, i);
+			if (!length) {
+				// An unfinished OSC, for example, would count its payload as plain text.
+				prefix = prefix.slice(0, i);
+				start = i;
+				break;
+			}
+			start = i + length;
+		}
+		if (start < prefix.length) {
+			// The last grapheme may still grow. Exclude a dangling high surrogate
+			// first: its completed code point may extend the preceding cluster.
+			const tail = prefix.slice(start);
+			if (NARROW_TEXT.test(tail)) prefix = prefix.slice(0, -1);
+			else {
+				const run = /[\ud800-\udbff]$/.test(tail) ? tail.slice(0, -1) : tail;
+				const last = segmentGraphemes(run).containing(run.length - 1);
+				prefix = prefix.slice(0, start + (last?.index ?? 0));
+			}
+		}
+		if (nativeVisibleWidth(prefix, TAB_WIDTH) > cells) return prefix;
+	}
+	return text;
+}
+
+/**
  * `text` cut to at most `width` cells, ending in `ellipsis` when cut (the
  * ellipsis counts toward the width; `""` omits it). Styles are reset before
  * the ellipsis, the row background is kept. `pad` fills to exactly `width`.
@@ -219,17 +258,17 @@ export function truncate(text: string, width: number, ellipsis = "…", pad = fa
 	const cells = Math.max(0, Math.trunc(width));
 	// No UTF-16 unit is wider than 3 cells; OSC 66 spans are sized by metadata.
 	if (!pad && text.length * 3 <= cells && !text.includes(OSC66)) return text;
-	// Text that fits comes back whole (padded when asked), as the native engine returns it.
-	const narrow = narrowWidth(text);
-	if (narrow !== undefined && narrow <= cells) return pad ? `${text}${spaces(cells - narrow)}` : text;
+	const input = truncationInput(text, cells);
 	const kind = nativeEllipsis(ellipsis);
-	if (kind !== undefined) return keepBackground(text, truncateToWidth(text, cells, kind, pad, TAB_WIDTH), ellipsis);
+	if (input.length === text.length) {
+		const measured = kind === undefined ? visibleWidth(text) : narrowWidth(text);
+		if (measured !== undefined && measured <= cells) return pad ? `${text}${spaces(cells - measured)}` : text;
+	}
+	if (kind !== undefined) return keepBackground(input, truncateToWidth(input, cells, kind, pad, TAB_WIDTH), ellipsis);
 	// A custom ellipsis: cut without one, then append it.
-	const textWidth = visibleWidth(text);
-	if (textWidth <= cells) return pad ? `${text}${spaces(cells - textWidth)}` : text;
 	const ellipsisWidth = visibleWidth(ellipsis);
 	if (ellipsisWidth > cells) return pad ? spaces(cells) : "";
-	const head = truncateToWidth(text, cells - ellipsisWidth, Ellipsis.Omit, false, TAB_WIDTH);
+	const head = truncateToWidth(input, cells - ellipsisWidth, Ellipsis.Omit, false, TAB_WIDTH);
 	const out = `${head}${ellipsis}`;
 	return pad ? `${out}${spaces(cells - visibleWidth(out))}` : out;
 }
