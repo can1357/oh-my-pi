@@ -6,6 +6,7 @@
 
 ### Added
 
+- `bash.patterns` rules accept `matchOn: command` to match only the effective command words of a command line and ignore argument prose.
 - With `task.crossInstance`, typing in a session gives the omp instances it messaged in the last 10 minutes a fresh 20-message budget, so human-in-the-loop exchanges between sessions are no longer refused. RPC-mode sessions (`--mode rpc`) now join cross-instance messaging, and RPC client prompts also refresh the budget ([#21241](https://github.com/can1357/oh-my-pi/issues/21241))
 - Transcript blocks for aborted replies now flag the interruption, including Esc interrupts
 - Signing in with `/login` or the setup wizard re-discovers the provider's models and selects a default model when none is set, so the status line no longer shows `no-model`
@@ -66,6 +67,7 @@
 
 ### Fixed
 
+- Bash approval no longer prompts when `reboot`, `shutdown` or `diskutil` appear only in command arguments (comment text, `-m` messages, quoted or laced with semicolons); wrapped real commands (`sudo reboot`, `timeout 1h shutdown -h now`, `sh -c 'reboot'`) still prompt.
 - `read` directory listings include sockets, FIFOs and device files, and show size, type and age for recently modified entries ([#16014](https://github.com/can1357/oh-my-pi/issues/16014))
 - Resuming a session that continued in another file reliably opens the newer copy
 - `/extensions` selection is no longer slow ([#21289](https://github.com/can1357/oh-my-pi/issues/21289), [#21101](https://github.com/can1357/oh-my-pi/issues/21101))

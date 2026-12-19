@@ -1020,3 +1020,76 @@ describe("canToolAllowAvoidPrompt", () => {
 		expect(canToolAllowAvoidPrompt("bash", "exec", { settings: Settings.isolated(overrides) })).toBe(expected);
 	});
 });
+
+// AID-2868: host-control words (reboot/shutdown family) are gated at command position, never by
+// substring over argument prose — quoted or not, on tool lines or plain commands.
+describe("host-control words match at command position (AID-2868)", () => {
+	// Argument prose that only *mentions* the words: none of it is a host-control command.
+	const PROSE = [
+		"true 'el reboot limpio el estado failed'",
+		"true --title Reboot pendiente",
+		"echo reboot",
+		"echo shutdown cancelado",
+		"git commit -m 'fix reboot flow'",
+		"mcp__linear_save_comment --issueId ADE-1 --body 'el reboot limpio el estado failed'",
+		"mcp__linear_save_issue --id ADE-1 --state Done && mcp__linear_save_comment --issueId ADE-1 --body 'el reboot limpio el estado failed'",
+		"sqlite3 db \"select * from t where a like '%reboot%'\"",
+		"echo 'note; reboot cancelled'",
+		"git commit -m 'param; reboot fallback'",
+		"bash -lc 'echo the reboot is cancelled'",
+	];
+	// Real host-control commands: the words sit at command position, alone or through a launcher,
+	// subcommand leader, xargs target or `sh -c` payload.
+	const COMMANDS = [
+		"reboot",
+		"sudo reboot",
+		"systemctl reboot",
+		"shutdown -h now",
+		"xargs -0 reboot",
+		"sh -c 'reboot'",
+		"bash -lc 'uptime;reboot'",
+		"bash -lc '/sbin/reboot'",
+		"timeout 5 reboot",
+		"timeout 1h shutdown -h now",
+		"init 0",
+	];
+
+	it("does not raise critical host-control prompts on argument prose", () => {
+		for (const command of PROSE) expect(bashApproval(command)).toBe("exec");
+	});
+
+	it("keeps critical host-control prompts on commands in command position", () => {
+		for (const command of COMMANDS) expect(bashApproval(command)).toEqual(CRITICAL);
+	});
+
+	it("matchOn command rules match command words, not argument prose", () => {
+		const overrides = {
+			"bash.patterns": [{ match: "*reboot*", approval: "prompt", matchOn: "command" }],
+		} satisfies Overrides;
+		for (const command of PROSE) expect(bashApproval(command, overrides)).toBe("exec");
+		for (const command of [
+			"reboot",
+			"sudo reboot",
+			"systemctl reboot",
+			"xargs -0 reboot",
+			"sh -c 'reboot'",
+			"bash -lc 'uptime;reboot'",
+			"timeout 5 reboot",
+		]) {
+			expect(bashApproval(command, overrides)).toEqual(prompted("*reboot*"));
+		}
+	});
+
+	it("matchOn command rules keep compound coverage", () => {
+		const overrides = {
+			"bash.patterns": [{ match: "*shutdown*", approval: "deny", matchOn: "command" }],
+		} satisfies Overrides;
+		expect(bashApproval("cd /tmp && shutdown -h now", overrides)).toEqual(denied("*shutdown*"));
+		expect(bashApproval("sleep 1 && echo shutdown cancelado", overrides)).toBe("exec");
+	});
+
+	it("matchOn defaults to text matching over the whole command", () => {
+		const overrides = { "bash.patterns": [{ match: "*reboot*", approval: "prompt" }] } satisfies Overrides;
+		expect(bashApproval("true 'el reboot limpio'", overrides)).toEqual(prompted("*reboot*"));
+	});
+});
