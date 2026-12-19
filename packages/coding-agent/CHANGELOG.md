@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Dependency lifecycle scripts are now blocked by default at install time, so a newly added dependency that needs its postinstall is caught in review instead of breaking at runtime ([#15333](https://github.com/can1357/oh-my-pi/pull/15333) by [@yuzu-octopus](https://github.com/yuzu-octopus))
+
 ## [19.8.4] - 2026-12-19
 
 ### Changed
