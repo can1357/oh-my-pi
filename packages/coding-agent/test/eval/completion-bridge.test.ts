@@ -1037,7 +1037,9 @@ describe("completion() through eval runtimes", () => {
 	});
 });
 
-describe("completion handle session isolation", () => {
+describe("completion handle sessions and delivery", () => {
+	/** Delivered handles kept per session; mirrors `MAX_RETAINED_HANDLES_PER_SESSION` in completion-bridge. */
+	const DELIVERED_CAP = 256;
 	const RESULT: EvalCompletionResult = { text: "done", details: { model: "p/smol", structured: false } };
 	const ref = (id: string) => ({ kind: "completion" as const, id });
 
@@ -1080,5 +1082,58 @@ describe("completion handle session isolation", () => {
 		expect(getCompletionHandle(secondId)).toBeDefined();
 		releaseCompletionHandles("Main");
 		expect(getCompletionHandle(secondId)).toBeUndefined();
+	});
+
+	it("evicts the oldest delivered handles past the per-session cap and keeps undelivered ones", async () => {
+		const session = makeSession();
+		const undelivered = retainSettled(session);
+		const delivered = Array.from({ length: DELIVERED_CAP + 2 }, () => retainSettled(session));
+		await allSettled([undelivered, ...delivered]);
+
+		await runEvalWait({ items: delivered.map(ref) }, { session });
+
+		expect(delivered.map(id => getCompletionHandle(id) !== undefined)).toEqual([
+			false,
+			false,
+			...Array.from({ length: DELIVERED_CAP }, () => true),
+		]);
+		expect(runEvalStatus({ item: ref(undelivered) }, { session }).status).toBe("completed");
+	});
+
+	it("never evicts a failed handle through a settled multi-handle wait over the cap", async () => {
+		const session = makeSession();
+		const failed = retainCompletionHandle("t", { session }, async () => {
+			throw new Error("boom");
+		}).id;
+		const succeeded = Array.from({ length: DELIVERED_CAP + 1 }, () => retainSettled(session));
+		await allSettled([failed, ...succeeded]);
+
+		// The wait settles every handle; the failed one must stay retrievable for its own status/wait call.
+		await runEvalWait({ items: [ref(failed), ...succeeded.map(ref)] }, { session });
+
+		expect(getCompletionHandle(failed)).toBeDefined();
+		expect(runEvalStatus({ item: ref(failed) }, { session }).status).toBe("failed");
+		expect(getCompletionHandle(succeeded[0] ?? "")).toBeUndefined();
+	});
+
+	it("keeps a handle that settled behind a still-running one retrievable after a timed-out wait", async () => {
+		const session = makeSession();
+		const gate = Promise.withResolvers<EvalCompletionResult>();
+		const running = retainCompletionHandle("t", { session }, () => gate.promise).id;
+		const behind = retainSettled(session);
+		await allSettled([behind]);
+
+		const waited = await runEvalWait({ items: [ref(running), ref(behind)], timeoutMs: 0 }, { session });
+		expect(waited.items.map(item => item.status)).toEqual(["running", "completed"]);
+
+		// A session full of delivered handles evicts delivered ones only: `behind` was never handed over.
+		const filler = Array.from({ length: DELIVERED_CAP }, () => retainSettled(session));
+		await allSettled(filler);
+		await runEvalWait({ items: filler.map(ref) }, { session });
+		expect(runEvalStatus({ item: ref(behind) }, { session }).status).toBe("completed");
+
+		gate.resolve(RESULT);
+		const final = await runEvalWait({ items: [ref(running), ref(behind)] }, { session });
+		expect(final.items.map(item => item.status)).toEqual(["completed", "completed"]);
 	});
 });

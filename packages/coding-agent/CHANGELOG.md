@@ -5,6 +5,7 @@
 ### Changed
 
 - Eval completion handles, judgment batches, and workpools are now isolated per session so sessions sharing an agent id cannot see each other's handles, batches, or pools; `WorkPoolRegistry.getForSession` replaces `WorkPoolRegistry.get`.
+- Eval sessions now keep at most 256 delivered completion handles (evicting the oldest delivered first); undelivered and failed handles stay until read or the 30-minute TTL expires.
 
 ### Fixed
 
