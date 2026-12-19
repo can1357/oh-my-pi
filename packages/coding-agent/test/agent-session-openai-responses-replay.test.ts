@@ -326,7 +326,59 @@ describe("AgentSession OpenAI Responses replay boundaries", () => {
 				await run;
 			}
 
+			// The rewrite commits the switch: the session served the old history and closes with the run.
 			expect(retired).toHaveBeenCalledTimes(1);
+		});
+
+		it("puts a switch's sessions back when the model is switched back before the next model call", async () => {
+			const session = await start(tmp(), SessionManager.inMemory());
+			const chained = seedState(session, OPENAI_KEY);
+			const dispatched: Array<ProviderSessionState | undefined> = [];
+			session.agent.streamFn = (model, _context, options) => {
+				dispatched.push(options?.providerSessionState?.get(OPENAI_KEY));
+				const stream = new AssistantMessageEventStream();
+				stream.push({ type: "done", reason: "stop", message: reply(model) });
+				return stream;
+			};
+
+			await session.setModel(alternateOpenaiModel);
+			expect(session.providerSessionState.has(OPENAI_KEY)).toBe(false);
+			await session.setModel(openaiModel);
+			await session.agent.prompt("Request");
+
+			expect(dispatched.map(state => state?.close)).toEqual([chained]);
+			expect(chained).not.toHaveBeenCalled();
+		});
+
+		it("closes a switch's sessions once the model call that commits the switch ends its run", async () => {
+			const session = await start(tmp(), SessionManager.inMemory());
+			const retired = seedState(session, OPENAI_KEY);
+			const dispatched: Array<ProviderSessionState | undefined> = [];
+			session.agent.streamFn = (model, _context, options) => {
+				dispatched.push(options?.providerSessionState?.get(OPENAI_KEY));
+				const stream = new AssistantMessageEventStream();
+				stream.push({ type: "done", reason: "stop", message: reply(model) });
+				return stream;
+			};
+
+			await session.setModel(alternateOpenaiModel);
+			expect(retired).not.toHaveBeenCalled();
+			await session.agent.prompt("Request");
+			await session.agent.waitForIdle();
+
+			expect(dispatched).toEqual([undefined]);
+			expect(retired).toHaveBeenCalledTimes(1);
+		});
+
+		it("keeps provider sessions when the same model is reselected", async () => {
+			const session = await start(tmp(), SessionManager.inMemory());
+			const chained = seedState(session, OPENAI_KEY);
+
+			await session.setModel(openaiModel);
+			await session.agent.waitForIdle();
+
+			expect(chained).not.toHaveBeenCalled();
+			expect(session.providerSessionState.get(OPENAI_KEY)?.close).toBe(chained);
 		});
 
 		it("closes provider sessions a model switch retired when the session is disposed before its run settles", async () => {

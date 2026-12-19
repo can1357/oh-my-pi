@@ -1,4 +1,4 @@
-import { describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
@@ -12,6 +12,11 @@ import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { CURRENT_SESSION_VERSION } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { mockSessionStream } from "./helpers/Ucodingagen10";
+
+afterEach(() => {
+	vi.restoreAllMocks();
+});
 
 const OPENAI_TEST_MODEL = getBundledModel("openai", "gpt-4o-mini");
 const PARENT_ID = "parent-cache-session";
@@ -176,12 +181,16 @@ describe("provider prompt-cache key session affinity", () => {
 		});
 	});
 
-	it("drops the parent prompt-cache key from the header once a model switch diverges the prefix", async () => {
+	it("drops the parent prompt-cache key from the header once a request after a model switch diverges the prefix", async () => {
 		using tempDir = TempDir.createSync("omp-prompt-cache-fork-diverge-");
 		const { cwd, manager } = await forkFixture(tempDir);
+		mockSessionStream("ok");
 		await withSession(tempDir, { cwd, sessionManager: manager }, async session => {
 			expect(manager.getHeader()?.providerPromptCacheKey).toBe(PARENT_ID);
 			await session.setModel(getBundledModel("openai", "gpt-4o"));
+			// The switch is only committed by the next model call; until then it can still be undone.
+			expect(manager.getHeader()?.providerPromptCacheKey).toBe(PARENT_ID);
+			await session.prompt("next");
 			expect(session.agent.promptCacheKey).toBeUndefined();
 			expect(manager.getHeader()?.providerPromptCacheKey).toBeUndefined();
 		});

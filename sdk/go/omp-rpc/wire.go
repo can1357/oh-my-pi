@@ -2688,6 +2688,8 @@ type SessionState struct {
 	ExtendedContextEnabled bool `json:"extendedContextEnabled"`
 	// Computer use is loaded in this session (`/computer`).
 	ComputerActive bool `json:"computerActive"`
+	// `dictation_start` can start: speech-to-text is on (`stt.enabled`) and, in offline mode, a `modelRoles.dictation` model matches the session provider.
+	DictationAvailable bool `json:"dictationAvailable"`
 	// `/slow` applies to the active model.
 	SlowModeSupported bool `json:"slowModeSupported"`
 	// `/slow` is on for the active model; always `false` when `slowModeSupported` is `false`.
@@ -2744,6 +2746,7 @@ func (v *SessionState) decodeFrom(raw map[string]json.RawMessage) error {
 	d.optional("fastModeSupported", &out.FastModeSupported)
 	d.defaulted("extendedContextEnabled", &out.ExtendedContextEnabled, `false`)
 	d.defaulted("computerActive", &out.ComputerActive, `false`)
+	d.defaulted("dictationAvailable", &out.DictationAvailable, `false`)
 	d.defaulted("slowModeSupported", &out.SlowModeSupported, `false`)
 	d.defaulted("slowModeEnabled", &out.SlowModeEnabled, `false`)
 	d.optional("slowModeScope", &out.SlowModeScope)
@@ -9093,9 +9096,10 @@ func (c Commands) SetSessionName(ctx context.Context, p SetSessionNameCommand) e
 // HandoffCommand holds the parameters of "handoff".
 type HandoffCommand struct {
 	CustomInstructions *string `json:"customInstructions,omitempty"`
+	Local              *bool   `json:"local,omitempty"`
 }
 
-// Handoff sends "handoff": Hand the conversation off to a fresh session; null when no handoff was produced.
+// Handoff sends "handoff": Hand the conversation off to a fresh session, or with `local` save a model-free brief and keep the session; null when no handoff was produced.
 func (c Commands) Handoff(ctx context.Context, p HandoffCommand) (*HandoffResult, error) {
 	var out *HandoffResult
 	err := c.call(ctx, "handoff", p, 0, &out)

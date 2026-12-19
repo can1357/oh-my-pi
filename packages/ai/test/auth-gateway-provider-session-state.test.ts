@@ -18,13 +18,7 @@ import { ProviderHttpError } from "@oh-my-pi/pi-ai/error";
 import type { Context, ProviderSessionState } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { withEnv, withOfficialAnthropicEndpoint } from "./helpers";
-import {
-	anthropicChunks,
-	type CapturedRequest,
-	captureFetch,
-	completionsChunks,
-	kimiK3,
-} from "./helpers/factory-droid";
+import { anthropicChunks, type CapturedRequest, captureFetch } from "./helpers/sse-capture";
 import { type Gateway, startGateway, startMockGateway } from "./helpers/tai7";
 
 withOfficialAnthropicEndpoint();
@@ -56,86 +50,6 @@ const piTurn = (gw: Gateway, modelId: string, options: object) =>
 	turn(gw, "/v1/pi/stream", { modelId, context: CONTEXT, options, stream: false });
 const chatTurn = (gw: Gateway, model: string, messages: object[], extra: object = {}) =>
 	turn(gw, "/v1/chat/completions", { model, messages, stream: false, ...extra });
-
-const factoryTurn = (gw: Gateway, route: string, sessionId: string) =>
-	route === "/v1/pi/stream"
-		? piTurn(gw, kimiK3().id, { sessionId })
-		: chatTurn(gw, kimiK3().id, [{ role: "user", content: "Hi" }]);
-
-it.each(["/v1/pi/stream", "/v1/chat/completions"])(
-	"keeps the selected Factory identity after a concurrent token replacement through %s",
-	async route => {
-		const model = kimiK3();
-		const captured: CapturedRequest[] = [];
-		const credential = {
-			type: "oauth" as const,
-			access: "global-token",
-			refresh: "refresh-token",
-			expires: Date.now() + 3_600_000,
-			orgId: "org-global",
-			region: "global" as const,
-			inferenceRegion: "us" as const,
-		};
-		const eu = { ...credential, orgId: "org-eu", region: "eu" as const, inferenceRegion: "global" as const };
-		await using gw = await startGateway({
-			models: [model],
-			fetch: captureFetch(captured, completionsChunks("ok", model.id)),
-		});
-		const { storage } = gw;
-		await storage.credentials.set("factory-droid", credential);
-		const getWithCredential = storage.keys.getWithCredential.bind(storage.keys);
-		let replaceToken = false;
-		const bearerSpy = spyOn(storage.keys, "getWithCredential").mockImplementation(async (...args) => {
-			const selected = await getWithCredential(...args);
-			if (replaceToken) await storage.credentials.set("factory-droid", { ...eu, access: "eu-refreshed-token" });
-			return selected;
-		});
-		try {
-			// Seed the provider's fallback cache with a different account/host.
-			expect(JSON.stringify(await factoryTurn(gw, route, "factory-race"))).toContain("ok");
-			await storage.credentials.set("factory-droid", { ...eu, access: "eu-selected-token" });
-			replaceToken = true;
-			expect(JSON.stringify(await factoryTurn(gw, route, "factory-race"))).toContain("ok");
-			expect(storage.credentials.get("factory-droid")).toMatchObject({ access: "eu-refreshed-token" });
-			expect(
-				captured.map(request => [request.url, request.headers["x-factory-org-id"], request.headers.authorization]),
-			).toEqual([
-				["https://api.factory.ai/api/llm/o/v1/chat/completions", "org-global", "Bearer global-token"],
-				["https://api.eu.factory.ai/api/llm/o/v1/chat/completions", "org-eu", "Bearer eu-selected-token"],
-			]);
-		} finally {
-			bearerSpy.mockRestore();
-		}
-	},
-);
-
-it.each(["/v1/pi/stream", "/v1/chat/completions"])(
-	"does not borrow cached Factory organization or EU routing for an unscoped OAuth row through %s",
-	async route => {
-		const model = kimiK3();
-		model.baseUrl = "https://api.eu.factory.ai/api/llm/o/v1";
-		model.factoryDroidOrgId = "stale-org";
-		const captured: CapturedRequest[] = [];
-		await using gw = await startGateway({
-			models: [model],
-			fetch: captureFetch(captured, completionsChunks("ok", model.id)),
-		});
-		await gw.storage.credentials.set("factory-droid", {
-			type: "oauth",
-			access: "unscoped-token",
-			refresh: "refresh-token",
-			expires: Date.now() + 3_600_000,
-		});
-		expect(JSON.stringify(await factoryTurn(gw, route, "factory-unscoped"))).toContain("ok");
-		expect(captured).toMatchObject([
-			{
-				url: "https://api.factory.ai/api/llm/o/v1/chat/completions",
-				headers: { authorization: "Bearer unscoped-token" },
-			},
-		]);
-		expect(captured[0].headers).not.toHaveProperty("x-factory-org-id");
-	},
-);
 
 /** A Claude-shaped 404 or quota rejection the gateway must route around. */
 const anthropicError = (status: number, type: string, message: string, headers: Record<string, string> = {}) =>

@@ -110,7 +110,7 @@ The stream looks like this. Messages are trimmed to their main fields here, and 
 | `message_start`, `message_end` | A complete user, assistant, or tool-result message. `message_end` on an assistant message carries `usage` and `stopReason`. |
 | `message_update` | A streaming delta only: `text_delta`, `thinking_delta`, or a `toolcall_start` / `toolcall_delta` / `toolcall_end` step. The full message arrives in `message_end`. |
 | `tool_execution_start`, `tool_execution_update`, `tool_execution_end` | A tool call started, reported progress, or finished. The end event has the `result` and `isError`. |
-| `auto_retry_start`, `auto_retry_end` | omp is retrying a failed provider request. |
+| `auto_retry_start`, `auto_retry_end` | omp is retrying a failed provider request. An assistant `message_end` with `stopReason: "error"` and no tool call right before `auto_retry_start` was discarded: drop the deltas you streamed from it. |
 | `auto_compaction_start`, `auto_compaction_end` | omp is shrinking the context to keep going. |
 | `notice` | An informational, warning, or error message with `level` and `message`. |
 
