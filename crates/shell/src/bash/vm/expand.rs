@@ -3231,28 +3231,27 @@ fn replace(
 		}
 		return BString::from(text);
 	}
-	// bash `match_pattern` with `MATCH_ANY`: leftmost-longest matches; an
-	// empty one is skipped by one character.
+	// Bash uses leftmost-longest matches. After replacing an empty match
+	// in global mode, copy one character unchanged to make progress.
 	let mut i = 0;
 	while i < len {
 		let Some(m) = pat.find(text, i) else {
 			break;
 		};
 		out.extend_from_slice(&text[i..m.start]);
-		if m.end > m.start {
-			replacement(rep, &text[m.clone()], &mut out);
-			i = m.end;
-			if mode == ReplaceIr::First {
-				break;
-			}
-		} else {
-			if m.start >= len {
-				i = len;
-				break;
-			}
-			let step = bstr::decode_utf8(&text[m.start..]).1.max(1);
-			out.extend_from_slice(&text[m.start..m.start + step]);
-			i = m.start + step;
+		if m.start == len {
+			i = len;
+			break;
+		}
+		replacement(rep, &text[m.start..m.end], &mut out);
+		i = m.end;
+		if mode == ReplaceIr::First {
+			break;
+		}
+		if m.is_empty() {
+			let step = bstr::decode_utf8(&text[i..]).1.max(1);
+			out.extend_from_slice(&text[i..i + step]);
+			i += step;
 		}
 	}
 	out.extend_from_slice(&text[i..]);
@@ -4302,6 +4301,17 @@ mod tests {
 		// `var=; ${var//*/x}` is `x`.
 		assert_eq!(replace(b"", &pat("*"), false, ReplaceIr::All, Some(b"x")), "x");
 		assert_eq!(replace(b"", &pat("?"), false, ReplaceIr::All, Some(b"x")), "");
+	}
+
+	#[test]
+	fn replace_expands_empty_extglob_matches() {
+		let negated = Pattern::compile(b"!(a)", PatOpts::shell(true, false, true));
+		assert_eq!(replace(b"a", &negated, false, ReplaceIr::First, Some(b"X")), "Xa");
+		let optional = Pattern::compile(b"?(b)", PatOpts::shell(true, false, true));
+		assert_eq!(
+			replace("éa".as_bytes(), &optional, false, ReplaceIr::All, Some(b"[&]")),
+			"[]é[]a"
+		);
 	}
 
 	#[test]
