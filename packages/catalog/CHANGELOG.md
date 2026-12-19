@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- DeepSeek V4 models run a Medium thinking selection at `high` instead of `low`, and XHigh at `high`, on every host whose ladder is the wire-exact low/high/max scale; hosts that publish their own medium or xhigh keep them. The new `thinking-effort-aliases` rule axis expresses such folds without rewriting a host's published efforts.
+
 ## [19.8.3] - 2026-12-19
 
 ### Breaking Changes
