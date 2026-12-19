@@ -823,6 +823,36 @@ describe("SessionManager atomic entry batches", () => {
 		}
 		await expect(manager.close()).rejects.toMatchObject({ message: first.message });
 	});
+
+	it("keeps latched persistence errors bounded after repeated failed repairs", async () => {
+		const { storage, manager } = await batchManager("root");
+		storage.behaviors.push(
+			{ commit: true, error: new Error("batch write failed") },
+			{ commit: false, error: new Error("authoritative repair failed") },
+		);
+
+		const initialFailure = await manager
+			.appendEntriesAtomically(() => manager.appendCustomEntry("unsaved"))
+			.catch(error => error);
+		if (!(initialFailure instanceof SessionPersistenceIndeterminateError)) throw initialFailure;
+		const initialMessage = initialFailure.message;
+		expect(initialFailure.operationError.message).toBe("batch write failed");
+		expect(initialFailure.recoveryErrors.map(error => error.message)).toContain("authoritative repair failed");
+
+		for (let attempt = 0; attempt < 3; attempt++) {
+			const repairError = new Error(`authoritative repair failed again ${attempt}`);
+			storage.behaviors.push({ commit: false, error: repairError });
+			const retryFailure = await manager
+				.appendEntriesAtomically(() => manager.appendCustomEntry("retry"))
+				.catch(error => error);
+			if (!(retryFailure instanceof SessionPersistenceIndeterminateError)) throw retryFailure;
+			expect(retryFailure.message).toBe(initialMessage);
+			expect(retryFailure.operationError.message).toBe("batch write failed");
+			expect(retryFailure.recoveryErrors).toContain(repairError);
+		}
+
+		await manager.close().catch(() => undefined);
+	});
 });
 
 /** Second writeFull commits then throws; readback of that failure waits until the third (newer) write lands. */
