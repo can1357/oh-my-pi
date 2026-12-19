@@ -1996,7 +1996,7 @@ export class WorkerCore {
 	#elementCounter = 0;
 	#active: ActiveRun | null = null;
 	#runtime: JsRuntime | null = null;
-	#unsub: () => void;
+	#unsub: () => void = () => {};
 	#isolated: boolean;
 	#uninstallRejectionGuard: () => void;
 	#mode?: WorkerInitPayload["mode"];
@@ -2154,10 +2154,15 @@ export class WorkerCore {
 	constructor(transport: Transport, isolated: boolean) {
 		this.#transport = transport;
 		this.#isolated = isolated;
-		this.#unsub = this.#transport.onMessage(msg => {
-			void this.#handleMessage(msg as WorkerInbound);
-		});
+		// The CLI host's inbox replays buffered messages synchronously inside `onMessage`, so a replayed close can stop
+		// the core before `onMessage` returns, while the replay goes on to the messages queued behind that close; the
+		// rejection guard must already be installed.
 		this.#uninstallRejectionGuard = this.#installRejectionGuard();
+		const unsub = this.#transport.onMessage(msg => {
+			if (!this.#stopped) void this.#handleMessage(msg as WorkerInbound);
+		});
+		if (this.#stopped) unsub();
+		else this.#unsub = unsub;
 	}
 
 	#installRejectionGuard(): () => void {
@@ -2426,6 +2431,8 @@ export class WorkerCore {
 			if (payload.mode === "attach" && payload.page.kind === "create" && page && !page.isClosed()) {
 				await page.close().catch(() => undefined);
 			}
+			// After a close the supervisor waits only for `closed`; a stopped core sends nothing more.
+			if (this.#stopped) return;
 			this.#transport.send({ type: "init-failed", error: errorPayload(error) });
 		}
 	}
