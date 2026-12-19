@@ -441,7 +441,7 @@ export function AssistantMessageBlock(props: { model: AssistantMessageModel }): 
 		const showImages = flag(model.showImages, true);
 		const native = nativeRendering();
 		// Tern draws a reply's ```svg fences itself, as vectors in its own palette and fonts, streaming or settled.
-		const renderSvg = !native && flag(model.renderSvg, false) && showFigureImages();
+		const renderSvg = !native && flag(model.renderSvg, false) && showImages;
 		const renderEmbeds = flag(model.renderEmbeds, false);
 		const charts = flag(model.tableCharts, false) && showFigureImages();
 		const tail = finalized ? undefined : thinkingTail(answer);
@@ -595,6 +595,8 @@ export function AssistantMessageBlock(props: { model: AssistantMessageModel }): 
 					const picture = native && figure.kind === "embed" && parseEmbed(figure.html)?.kind === "img";
 					if (!picture) pictures = undefined;
 					if (figure.kind === "md") markdown(figure.text, streaming && at === figures.length - 1);
+					else if (figure.kind === "svg" && !showFigureImages())
+						markdown("SVG figure · `/copy` for source", false);
 					else if (picture) {
 						if (pictures) pictures.push(figure.html);
 						else out.set(`embeds:${slot()}`, { kind: "embeds", html: (pictures = [figure.html]) });

@@ -30,6 +30,19 @@ pub(super) const fn available(_: Option<&str>) -> bool {
 	true
 }
 
+/// Whether `hwnd` is a live agent cursor overlay of this process.
+pub(in crate::desktop) fn owns_window(hwnd: HWND) -> bool {
+	let windows = super::WINDOWS.lock();
+	if !windows.contains(&(hwnd.expose_provenance() as u32)) {
+		return false;
+	}
+	let mut pid = 0;
+	// SAFETY: `pid` is writable. Win32 validates the handle while the
+	// registry lock prevents the cursor thread from unregistering it.
+	unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
+	pid == std::process::id()
+}
+
 fn fail(what: &str) -> DesktopError {
 	DesktopError::window_unavailable(format!(
 		"agent cursor cannot {what}: {}",
@@ -236,6 +249,11 @@ impl Surface for Overlay {
 		self.excluded
 	}
 
+	fn window(&self) -> Option<u32> {
+		// Only the low 32 bits of an HWND are significant, even on Win64.
+		Some(self.hwnd.expose_provenance() as u32)
+	}
+
 	fn pump(&mut self) {
 		// SAFETY: Drains only this thread's queue; the window never takes
 		// input, so only paint and system messages arrive.
@@ -261,5 +279,40 @@ impl Drop for Overlay {
 			DeleteDC(self.dc);
 			DestroyWindow(self.hwnd);
 		}
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use std::sync::{Arc, mpsc};
+
+	use super::{
+		super::{AgentCursor, Command, capture_exclusions},
+		*,
+	};
+
+	#[test]
+	fn only_the_registered_cursor_is_exempt_from_cover_checks() {
+		let (opened, id) = mpsc::sync_channel(1);
+		let mut cursor = AgentCursor::with_opener(
+			true,
+			Arc::new(move || {
+				let surface = open()?;
+				opened.send(surface.window().unwrap()).unwrap();
+				Ok(surface)
+			}),
+		);
+		// Wait for registration without showing anything on the desktop.
+		let (reply, ready) = mpsc::sync_channel(1);
+		cursor.send(true, Command::Conceal(reply));
+		ready.recv().unwrap();
+		let id = id.recv().unwrap();
+		let hwnd = |id: u32| std::ptr::with_exposed_provenance_mut(id as usize);
+		assert!(owns_window(hwnd(id)));
+		// Same title, styles and process, but not a session cursor.
+		let other = open().unwrap();
+		assert!(!owns_window(hwnd(other.window().unwrap())));
+		drop(cursor);
+		assert!(!capture_exclusions().contains(&id));
 	}
 }

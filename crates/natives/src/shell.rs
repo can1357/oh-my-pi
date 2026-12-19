@@ -528,6 +528,18 @@ impl RunTrace {
 		self.inner.snapshot_json()
 	}
 
+	/// Incremental JSON relative to a snapshot of this run (`since` is its
+	/// `seq`, or zero for the first poll). `historyStart` is the absolute
+	/// index of the first retained record. Keep `historyKeep` records from
+	/// there, then append `snapshot.history`, replacing any coalesced tail.
+	/// A null `unitIndices` replaces all units and the script; otherwise
+	/// retain the script and replace/append just the indexed `snapshot.units`.
+	/// All remaining `snapshot` fields replace their previous values.
+	#[napi]
+	pub fn snapshot_since(&self, since: f64) -> String {
+		self.inner.snapshot_since_json(since as u64)
+	}
+
 	/// Render directly over the borrowed native state; no snapshot or syntax
 	/// roundtrip.
 	#[napi]
