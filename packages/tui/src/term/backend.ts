@@ -1809,13 +1809,18 @@ export class TermBackend {
 			// A focus-in can arrive over a page or during a live screen-mode switch.
 			this.#pointerFocused = event.focused;
 			if (!event.focused && this.#window) this.clearHover();
-		} else if (
-			event.type === "mouse" &&
-			this.#window &&
-			(!this.#pointerFocused || this.#options.screen?.() !== "fullscreen")
-		)
-			return;
+		} else if (event.type === "mouse" && this.#window && !this.#acceptsMouse(event.mouse)) return;
 		if (!this.#searchInput(event) && !(intercept && this.#options.intercept?.(event))) this.#onInput(event);
+	}
+
+	/**
+	 * Fullscreen takes pointer input only while focused, except the wheel: terminals and multiplexers
+	 * (e.g. Herdr) deliver it to the pane under the pointer regardless of keyboard focus, and it
+	 * carries no gesture state a lost release could strand.
+	 */
+	#acceptsMouse(mouse: MouseEvent): boolean {
+		if (this.#options.screen?.() !== "fullscreen") return false;
+		return this.#pointerFocused || (mouse.action === "press" && mouse.button.startsWith("wheel-"));
 	}
 
 	#onInput(event: InputEvent): void {
@@ -1872,7 +1877,8 @@ export class TermBackend {
 					viewportRow >= rect.top && viewportRow < rect.bottom && mouse.col >= rect.left && mouse.col < rect.right,
 			);
 		const firstHit = cover ? cover.firstHit : 0;
-		this.#trackHover(viewportRow, mouse.col, firstHit);
+		// Unfocused, only wheel reports reach here and no motion follows, so a hover they set would stick.
+		if (this.#pointerFocused || !this.#window) this.#trackHover(viewportRow, mouse.col, firstHit);
 		for (let i = this.#hits.length - 1; i >= firstHit; i--) {
 			const { hit, top, left } = this.#hits[i]!;
 			const row = viewportRow - top - hit.row;
