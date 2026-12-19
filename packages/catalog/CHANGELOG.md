@@ -6,6 +6,10 @@
 
 - Added the `zai-api` web-search grounding to `zai` and `zhipu-coding-plan` models, so a GLM model configured as the `web` role searches through Z.AI's Web Search API on its own key and host. It is never used automatically from a GLM session, since the API bills per call to the account balance rather than the Coding Plan ([#23439](https://github.com/can1357/oh-my-pi/pull/23439) by [@abilliontokens](https://github.com/abilliontokens))
 
+### Fixed
+
+- Fixed DeepSeek V4 thinking-level mapping on hosts that use the low/high/max effort scale: Medium now runs at `high` instead of `low`, and XHigh runs at `high`. Hosts that publish their own medium or xhigh levels keep them.
+
 ## [19.8.3] - 2026-12-19
 
 ### Breaking Changes
