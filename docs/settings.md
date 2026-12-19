@@ -1198,6 +1198,11 @@ then runs before the local rendering. `zai` is Z.AI's Web Reader on the session
 model's own key and host, available only while the session runs a `zai` or
 `zhipu-coding-plan` GLM model and `providers.fetch` names it explicitly; `auto`
 never reaches it.
+The reader posts to the origin of the session model's `baseUrl`, so it assumes a
+stock Z.AI or bigmodel host; a model served through a path-prefixed proxy is
+asked at the proxy's bare origin, where the reader route is usually absent and
+the read falls back to the local rendering. Which balance a read bills follows
+Z.AI's key-type rules ([API key billing](https://docs.z.ai/devpack/notice/api-key-management)).
 
 `providers.openaiResponsesWebsockets` opts standard Responses into WS and defaults
 to `false`; `providers.openaiWebsockets` and `PI_CODEX_WEBSOCKET` govern Codex only.

@@ -195,4 +195,19 @@ describe("read URL: Z.AI Web Reader for GLM sessions", () => {
 		expect(remoteUrls(sent)).toEqual([]);
 		expect(text).toContain("Local article");
 	});
+
+	it("keeps a non-zai preferred reader that is unavailable on the local rendering", async () => {
+		// `firecrawl` is named but has no key; a Parallel key exists and used to be promoted ahead of
+		// local rendering on every page. A page the local reader handles must now stay local.
+		const { method, text, sent } = await read(
+			claude,
+			{ "providers.fetch": "firecrawl" },
+			{ keys: { parallel: ["parallel-key"] } },
+		);
+
+		// No remote reader promoted in the unavailable preferred reader's place.
+		expect(remoteUrls(sent)).toEqual([]);
+		expect(method).not.toBe("parallel");
+		expect(text).toContain("Local article");
+	});
 });

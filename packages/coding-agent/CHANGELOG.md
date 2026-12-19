@@ -4,7 +4,12 @@
 
 ### Added
 
-- Added Z.AI's Web Reader as a URL reader for GLM sessions, on the session model's own key and host when `providers.fetch: zai` names it explicitly (never part of `auto`, since Z.AI bills reads per call); a `providers.fetch` reader the session cannot use now leaves the local rendering first ([#23441](https://github.com/can1357/oh-my-pi/pull/23441) by [@abilliontokens](https://github.com/abilliontokens))
+- Added Z.AI's Web Reader as a URL reader for GLM sessions, on the session model's own key and host when `providers.fetch: zai` names it explicitly (never part of `auto`, since Z.AI bills reads per call) ([#23441](https://github.com/can1357/oh-my-pi/pull/23441) by [@abilliontokens](https://github.com/abilliontokens))
+
+### Changed
+
+- A `providers.fetch` reader the session cannot use (no credential, or `zai` outside a GLM session) now leaves the local rendering first instead of promoting another remote reader ahead of it ([#23441](https://github.com/can1357/oh-my-pi/pull/23441) by [@abilliontokens](https://github.com/abilliontokens))
+
 ## [19.8.4] - 2026-12-19
 
 ### Changed
