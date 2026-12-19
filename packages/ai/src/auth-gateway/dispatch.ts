@@ -19,6 +19,7 @@ import {
 import type { AuthApiKeyOptions, AuthStorage } from "../auth-storage";
 import { classifyGatewayError, type GatewayErrorClassification } from "../error/gateway";
 import { getProviderDefinition } from "../registry";
+import type { TranscriptionHandler } from "../transcription";
 import {
 	type Api,
 	type FetchImpl,
@@ -64,6 +65,11 @@ export interface AuthGatewayRouteOptions {
 	listModels?: () => Iterable<Model<Api>>;
 	/** Providers the host does not serve; `/v1/usage` and `/v1/credentials/check` leave their accounts out. */
 	excludeProviders?: ReadonlySet<string>;
+	/**
+	 * The handler transcribing `provider`'s models in place of their api's transport (an extension
+	 * provider's `transcribe`), if any. Caller supplies this from the ModelRegistry behind `resolveModel`.
+	 */
+	transcriptionHandler?: (provider: string) => TranscriptionHandler | undefined;
 	/** Upstream transport for every provider call; defaults to global `fetch`. Test seam. */
 	fetch?: FetchImpl;
 	/**

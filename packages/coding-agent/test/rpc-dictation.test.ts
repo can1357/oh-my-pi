@@ -80,6 +80,7 @@ function sttHarness(
 		getAvailable: () => [model],
 		getAll: () => [model],
 		resolver: vi.fn(() => vi.fn().mockResolvedValue(apiKey)),
+		getProviderTranscribe: () => undefined,
 	};
 	const session = { settings, modelRegistry: registry, sessionId: "session-1" } as unknown as AgentSession;
 	const controller = new STTController(openMic, { settings, registry, getSessionId: () => session.sessionId });

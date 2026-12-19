@@ -1,7 +1,8 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
+import type { TranscriptionHandler } from "@oh-my-pi/pi-ai/transcription";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import type { Api, Model, ModelSpec } from "@oh-my-pi/pi-catalog/types";
-import { type Gateway, GW_TOKEN, startGateway } from "./helpers/tai7";
+import { type Gateway, type GatewayOptions, GW_TOKEN, startGateway } from "./helpers/tai7";
 
 const AUDIO = new Uint8Array([0x52, 0x49, 0x46, 0x46, 0x01, 0x02, 0x03, 0x04]);
 const UPSTREAM_RESULT = {
@@ -67,7 +68,7 @@ describe("auth-gateway POST /v1/audio/transcriptions", () => {
 		gw = undefined;
 		upstream = [];
 	});
-	const boot = async () => {
+	const boot = async (options: GatewayOptions = {}) => {
 		gw = await startGateway({
 			keys: { openai: "openai-secret", openrouter: "openrouter-secret", xai: "xai-secret" },
 			models: [
@@ -93,6 +94,7 @@ describe("auth-gateway POST /v1/audio/transcriptions", () => {
 				});
 				return Response.json(UPSTREAM_RESULT);
 			},
+			...options,
 		});
 		return gw;
 	};
@@ -199,6 +201,27 @@ describe("auth-gateway POST /v1/audio/transcriptions", () => {
 				...(message && { message: expect.stringContaining(message) }),
 			},
 		});
+		expect(upstream).toHaveLength(0);
+	});
+
+	it("answers through the handler the host supplies for the model's provider instead of upstream", async () => {
+		const handler = vi.fn<TranscriptionHandler>(async () => ({
+			text: "Handled by the extension.",
+			usage: {
+				input: 0,
+				output: 0,
+				cacheRead: 0,
+				cacheWrite: 0,
+				totalTokens: 0,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+			},
+		}));
+		const harness = await boot({ transcriptionHandler: provider => (provider === "openai" ? handler : undefined) });
+		const response = await send(harness, form("openai/whisper-1"));
+
+		expect(response.status).toBe(200);
+		expect(await response.json()).toMatchObject({ text: "Handled by the extension." });
+		expect(handler).toHaveBeenCalledTimes(1);
 		expect(upstream).toHaveLength(0);
 	});
 

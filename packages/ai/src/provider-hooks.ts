@@ -12,8 +12,6 @@
  * setProviderHooks("google-generative-ai", undefined); // back to the built-in adapter
  */
 import type { ImageGenerationOptions, ImageGenerationRequest, ImageGenerationResult } from "./images/types";
-import type { TranscriptionOptions } from "./transcription/openai-transcriptions";
-import type { TranscriptionRequest, TranscriptionResult } from "./transcription/types";
 import type { Api, AssistantMessageEventStream, Context, Model, StreamOptions } from "./types";
 
 /** Adapters replacing a provider's built-in ones; omitted members keep the built-in. */
@@ -31,22 +29,13 @@ export interface ProviderHooks {
 		request: ImageGenerationRequest,
 		options: ImageGenerationOptions,
 	): Promise<ImageGenerationResult>;
-	/**
-	 * Transcribes audio with the provider's speech-to-text models, which keep a transcription api
-	 * (`openai-transcriptions`, `xai-stt`) so dictation and the gateway's transcription route list them.
-	 */
-	transcribe?(
-		model: Model<Api>,
-		request: TranscriptionRequest,
-		options: TranscriptionOptions,
-	): Promise<TranscriptionResult>;
 }
 
 const installed = new Map<string, ProviderHooks>();
 
 /** Installs `provider`'s hooks, replacing earlier ones; `undefined` restores the built-in adapters. */
 export function setProviderHooks(provider: string, hooks: ProviderHooks | undefined): void {
-	if (hooks?.stream || hooks?.generateImage || hooks?.transcribe) installed.set(provider, hooks);
+	if (hooks?.stream || hooks?.generateImage) installed.set(provider, hooks);
 	else installed.delete(provider);
 }
 

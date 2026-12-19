@@ -27,7 +27,7 @@ import type {
 	ImageGenerationRequest,
 	ImageGenerationResult,
 } from "@oh-my-pi/pi-ai/images/types";
-import type { TranscriptionOptions, TranscriptionRequest, TranscriptionResult } from "@oh-my-pi/pi-ai/transcription";
+import type { TranscriptionHandler } from "@oh-my-pi/pi-ai/transcription";
 import type { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { litellmUsageProvider } from "@oh-my-pi/pi-ai/usage/litellm";
 import { buildDiscoveredModel, buildModel, nextBuildPriceChange } from "@oh-my-pi/pi-catalog/build";
@@ -754,6 +754,8 @@ export class ModelRegistry {
 	#lastModelModifierWarnings: Map<string, string> = new Map();
 	/** Extension web searches by provider ({@link ProviderConfigInput.webSearch}). */
 	#runtimeWebSearches = new Map<string, NonNullable<ProviderConfigInput["webSearch"]>>();
+	/** Extension transcription by provider ({@link ProviderConfigInput.transcribe}). */
+	#runtimeTranscribes = new Map<string, TranscriptionHandler>();
 	/** Extension discovery by built-in provider ({@link ProviderConfigInput.discoverModels}). */
 	#runtimeDiscoveries = new Map<string, NonNullable<ProviderConfigInput["discoverModels"]>>();
 	#runtimeProvidersBySource: Map<string, Set<string>> = new Map();
@@ -5784,6 +5786,14 @@ export class ModelRegistry {
 		return this.#runtimeWebSearches.get(provider);
 	}
 
+	/**
+	 * The extension transcription registered for `provider`'s speech-to-text models, which dictation and
+	 * `omp auth-gateway stdio` run in place of their api's transport.
+	 */
+	getProviderTranscribe(provider: string): TranscriptionHandler | undefined {
+		return this.#runtimeTranscribes.get(provider);
+	}
+
 	/** Whether a model uses OAuth credentials. Kept separate from subscription billing for cache-tier decisions. */
 	isUsingOAuth(model: Model<Api>): boolean {
 		return this.authStorage.credentials.hasOAuth(model.provider);
@@ -5824,6 +5834,7 @@ export class ModelRegistry {
 		// Hooks and rules are per-thread module state: a mirror drops its own copies too.
 		setProviderHooks(providerName, undefined);
 		this.#runtimeWebSearches.delete(providerName);
+		this.#runtimeTranscribes.delete(providerName);
 		this.#runtimeDiscoveries.delete(providerName);
 		setRuntimeProviderRule(providerName, undefined);
 		if (this.#owner) return;
@@ -5973,18 +5984,6 @@ export class ModelRegistry {
 			});
 		}
 
-		if (config.stream || config.generateImage || config.transcribe) {
-			const hooks: ProviderHooks = { ...getProviderHooks(providerName) };
-			if (config.stream) hooks.stream = config.stream;
-			if (config.generateImage) hooks.generateImage = config.generateImage;
-			if (config.transcribe) hooks.transcribe = config.transcribe;
-			setProviderHooks(providerName, hooks);
-		}
-		if (config.webSearch) this.#runtimeWebSearches.set(providerName, config.webSearch);
-		if (config.discoverModels) this.#runtimeDiscoveries.set(providerName, config.discoverModels);
-		// Rules change how every model of the provider builds; the rebuild below re-resolves them.
-		if (config.rules) setRuntimeProviderRule(providerName, config.rules);
-
 		let sourceHandoff = false;
 		if (sourceId) {
 			this.#registeredProviderSources.add(sourceId);
@@ -6003,6 +6002,19 @@ export class ModelRegistry {
 			this.#runtimeProvidersBySource.set(sourceId, sourceProviders);
 			this.#runtimeProviderSourceByName.set(providerName, sourceId);
 		}
+
+		// After the handoff: clearing the previous owner's state would remove these too.
+		if (config.stream || config.generateImage) {
+			const hooks: ProviderHooks = { ...getProviderHooks(providerName) };
+			if (config.stream) hooks.stream = config.stream;
+			if (config.generateImage) hooks.generateImage = config.generateImage;
+			setProviderHooks(providerName, hooks);
+		}
+		if (config.webSearch) this.#runtimeWebSearches.set(providerName, config.webSearch);
+		if (config.transcribe) this.#runtimeTranscribes.set(providerName, config.transcribe);
+		if (config.discoverModels) this.#runtimeDiscoveries.set(providerName, config.discoverModels);
+		// Rules change how every model of the provider builds; the rebuild below re-resolves them.
+		if (config.rules) setRuntimeProviderRule(providerName, config.rules);
 		if (sourceHandoff || config.rules) {
 			this.#reloadStaticModels({ force: true, preserveRuntimeDiscovery: true });
 		}
@@ -6571,12 +6583,11 @@ export interface ProviderConfigInput {
 		request: ImageGenerationRequest,
 		options: ImageGenerationOptions,
 	): Promise<ImageGenerationResult>;
-	/** Transcribes audio with this provider's speech-to-text models ({@link ProviderHooks.transcribe}). */
-	transcribe?(
-		model: Model<Api>,
-		request: TranscriptionRequest,
-		options: TranscriptionOptions,
-	): Promise<TranscriptionResult>;
+	/**
+	 * Transcribes audio with this provider's speech-to-text models in place of their api's transport.
+	 * Held by this registry, so only dictation and gateway requests it routes reach it.
+	 */
+	transcribe?: TranscriptionHandler;
 	/**
 	 * Fetches a built-in provider's model roster in place of its own discovery request, for every
 	 * signed-in account (or the configured key as one account). Resolves `null` to keep the cached
