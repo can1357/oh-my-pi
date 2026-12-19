@@ -23,7 +23,14 @@ describe("RPC queued-message editing", () => {
 	let directory: string;
 
 	/** Selects the fixture's first model call (QUEUED_RPC_SCRIPT). */
-	type FirstCallScript = "hold" | "until-steer" | "internal-steer" | "live-steer" | "paused-job" | "until-aside";
+	type FirstCallScript =
+		| "hold"
+		| "until-steer"
+		| "internal-steer"
+		| "live-steer"
+		| "paused-job"
+		| "until-aside"
+		| "agent-run";
 	function createClient(script?: FirstCallScript): RpcClient {
 		return new RpcClient({
 			command: [process.execPath, path.join(import.meta.dir, "fixtures", "queued-message-rpc-agent.ts")],
@@ -306,6 +313,18 @@ describe("RPC queued-message editing", () => {
 			expect(messages[0]).toMatchObject(fromSupervisor("/skill:reviewer check the build"));
 			// The sender is no bus address, so the model is never told to answer over agent://.
 			expect(JSON.stringify(messages[0])).not.toContain("agent://");
+		}, 30_000);
+
+		test("on an idle session it does not read a file the agent's text mentions into context", async () => {
+			await Bun.write(path.join(directory, "notes.txt"), "NOTES_FILE_BODY");
+			await client.start();
+			const result = await promptResultOf(() =>
+				client.prompt("compare with @notes.txt", undefined, undefined, supervisor),
+			);
+			expect(result).toMatchObject({ agentInvoked: true, status: "completed" });
+			const messages = await client.getMessages();
+			expect(messages.map(message => message.role)).toEqual(["custom", "assistant"]);
+			expect(JSON.stringify(messages)).not.toContain("NOTES_FILE_BODY");
 		}, 30_000);
 
 		test("without a streamingBehavior it waits out a run the agent started on its own and takes the next turn", async () => {

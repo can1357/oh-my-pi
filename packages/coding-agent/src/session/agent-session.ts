@@ -11650,8 +11650,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * @returns true when the message is (or will be) picked up by an agent turn
 	 * — queued into a running turn, or a new turn started synchronously. A drop
 	 * rejects with {@link PromptDroppedError} under `throwOnDrop`; without it,
-	 * a drop during image preparation or aside queueing resolves `true`, and a
-	 * drop during turn setup resolves `false`.
+	 * a drop while waiting out an agent-started run, during image preparation or
+	 * aside queueing resolves `true`, and a drop during turn setup resolves `false`.
 	 */
 	async promptCustomMessage<T = unknown>(
 		message: Pick<CustomMessage<T>, "customType" | "content" | "display" | "details" | "attribution">,
@@ -11665,6 +11665,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			/** With no `streamingBehavior`, a run the agent started on its own (an IRC wake, a background
 			 *  delivery, a continuation) does not make this prompt busy: it takes the next turn, as prompt() does. */
 			waitOutAgentStartedRuns?: boolean;
+			/** The text is another agent's, not the user's: `@path` mentions in it are not read into context. */
+			skipFileMentions?: boolean;
 		},
 	): Promise<boolean> {
 		return this.#admitSubmission(() => this.#promptCustomMessage(message, options));
@@ -11680,6 +11682,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			queueOnly?: boolean;
 			onPromptQueued?: PromptOptions["onPromptQueued"];
 			waitOutAgentStartedRuns?: boolean;
+			skipFileMentions?: boolean;
 		},
 	): Promise<boolean> {
 		const followUps = this.#createPromptFollowUps(options?.followUps);
@@ -11739,13 +11742,22 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					queueOnly?: boolean;
 					onPromptQueued?: PromptOptions["onPromptQueued"];
 					waitOutAgentStartedRuns?: boolean;
+					skipFileMentions?: boolean;
 			  })
 			| undefined,
 		outcome: PromptDispatchOutcome,
 		followUps: PromptFollowUps | undefined,
 	): Promise<boolean> {
 		if (options?.waitOutAgentStartedRuns && !options.streamingBehavior && !options.queueOnly) {
+			const parkedGeneration = this.#promptGeneration;
 			await this.#waitOutAgentStartedRuns(0);
+			// Same drop as #dispatchPrompt: abort() while parked must not start a turn afterwards.
+			if (this.#promptGeneration !== parkedGeneration) {
+				outcome.sessionClaimed = false;
+				this.#reportDroppedCustomPrompt(message, options, followUps);
+				if (options.throwOnDrop) throw new PromptDroppedError();
+				return true;
+			}
 		}
 		// A prompt that lands on a queue reaches the agent there: its follow-ups queue right behind it.
 		const onPromptQueuedAdmitted = followUps
@@ -12138,6 +12150,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		> & {
 			prependMessages?: AgentMessage[];
 			skipPostPromptRecoveryWait?: boolean;
+			/** `expandedText` is not the user's: its `@path` mentions are not auto-read. */
+			skipFileMentions?: boolean;
 			acceptTerminalEmptyStop?: boolean;
 			/** Follow-ups held until this run goes live; queued behind it then. */
 			followUpBatch?: PromptFollowUps;
@@ -12272,7 +12286,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#pendingNextTurnMessages = [];
 
 			// Auto-read @filepath mentions
-			const fileMentions = extractFileMentions(expandedText);
+			const fileMentions = options?.skipFileMentions ? [] : extractFileMentions(expandedText);
 			if (fileMentions.length > 0) {
 				const autoResizeImages = !cfgImagesNoAutoResize.get(this.settings);
 				const fileMentionMessages = await generateFileMentionMessages(fileMentions, this.sessionManager.getCwd(), {

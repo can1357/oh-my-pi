@@ -323,6 +323,26 @@ describe("AgentSession aside delivery", () => {
 		expect(sent(mock, 1)).toContain("CLIENT_PROMPT");
 	});
 
+	it("drops a custom prompt waiting out an agent-started run when that run is aborted", async () => {
+		const wakeStarted = Promise.withResolvers<void>();
+		const { session, mock } = createSession({ responses: [stall(wakeStarted)], config: { agentId: "Main" } });
+		await session.deliverIrcMessage(ircMessage("wake-1", "Peer", "Main", "PING_FROM_PEER"));
+		await wakeStarted.promise;
+		const parked = session
+			.promptCustomMessage(extAside("PARKED_PROMPT"), { waitOutAgentStartedRuns: true, throwOnDrop: true })
+			.then(
+				() => "started a turn",
+				(error: unknown) => error,
+			);
+		// The prompt is parked behind the wake run before the abort lands.
+		await setImmediate();
+		await session.abort({ reason: USER_INTERRUPT_LABEL });
+		expect(await parked).toBeInstanceOf(PromptDroppedError);
+		await session.waitForIdle();
+		expect(mock.calls).toHaveLength(1);
+		expect(transcriptCount(session, "PARKED_PROMPT")).toBe(0);
+	});
+
 	it("a user aside stranded past run completion resumes as a wake turn carrying the user text", async () => {
 		const started = Promise.withResolvers<void>();
 		const { session, mock } = createSession({ responses: [stall(started), { content: ["peer reply"] }] });

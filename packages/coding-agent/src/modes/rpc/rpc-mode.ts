@@ -2307,6 +2307,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			// Another agent's prompt is not the client's user's input: it skips their input handlers, as
 			// a peer's IRC message does, and never runs as a command. `null` reads as omitted.
 			const source = command.type === "prompt" ? (command.source ?? undefined) : undefined;
+			const streamingBehavior = command.type === "prompt" ? (command.streamingBehavior ?? undefined) : undefined;
 			// The client's user is attending: peers this instance is talking to get a fresh wake budget.
 			if (!source && (text.trim() || images?.length)) agentMesh()?.noteUserInput();
 			const runner = session.extensionRunner;
@@ -2423,20 +2424,20 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 									text,
 									images,
 									// Steers and asides end an interruptible wait; a follow-up or a prompt taking the next turn does not.
-									session.isStreaming &&
-										(command.streamingBehavior === "steer" || command.streamingBehavior === "aside"),
+									session.isStreaming && (streamingBehavior === "steer" || streamingBehavior === "aside"),
 								),
 								{
-									streamingBehavior: command.streamingBehavior ?? undefined,
+									streamingBehavior,
 									onPromptAdmitted,
 									onPromptQueued: queued => promptResults.queued(ticket, queued),
 									throwOnDrop: true,
 									waitOutAgentStartedRuns: true,
+									skipFileMentions: true,
 								},
 							)
 						: session.prompt(text, {
 								images,
-								...(command.type === "prompt" ? { streamingBehavior: command.streamingBehavior } : {}),
+								streamingBehavior,
 								onPromptAdmitted,
 								onPromptQueued: queued => promptResults.queued(ticket, queued),
 								throwOnDrop: true,
