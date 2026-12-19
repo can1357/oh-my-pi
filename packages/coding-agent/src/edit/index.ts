@@ -25,7 +25,7 @@ import {
 	type EditWriteRequest,
 	type EditWriteResponse,
 } from "@oh-my-pi/pi-natives";
-import { isEnoent, isRecord, logger, prompt } from "@oh-my-pi/pi-utils";
+import { isEnoent, isRecord, logger, pathIsWithinLexical, prompt } from "@oh-my-pi/pi-utils";
 import { type FileSnapshot, readSnapshot } from "../commit/selective/journal";
 import {
 	extractUriScheme,
@@ -267,12 +267,27 @@ function mergeDiagnosticsWithWarnings(
 	};
 }
 
-function toPerFileResult(file: EditFileOutcome, mode: EditMode, checkoutNotice?: string): EditToolPerFileResult {
+function toPerFileResult(
+	file: EditFileOutcome,
+	mode: EditMode | "magic",
+	sandboxRoots: readonly string[],
+	checkoutNotice?: string,
+): EditToolPerFileResult {
 	let diagnostics = parseDiagnostics(file.diagnosticsJson);
 	if (mode === "patch" || mode === "apply_patch") {
 		diagnostics = mergeDiagnosticsWithWarnings(diagnostics, file.warnings);
 	}
 	const resultPath = file.moveTo ?? file.path;
+	const meta = outputMeta().diagnostics(diagnostics?.summary ?? "", diagnostics?.messages ?? []);
+	// Input-based calls lack a path in their arguments. A tag can recover a sandbox file by its disk path.
+	if (
+		mode !== "replace" &&
+		mode !== "patch" &&
+		!extractUriScheme(unwrapHashlineHeaderPath(file.displayPath.trim()).replace(/^@/, "")) &&
+		!sandboxRoots.some(root => pathIsWithinLexical(root, file.path))
+	) {
+		meta.sourcePath(file.displayPath);
+	}
 	return {
 		path: resultPath,
 		checkoutNotice,
@@ -286,9 +301,7 @@ function toPerFileResult(file: EditFileOutcome, mode: EditMode, checkoutNotice?:
 		newText: file.newText,
 		snapshotsPruned: file.snapshotsPruned || undefined,
 		...(file.rejection ? { rejected: file.rejection } : {}),
-		meta: outputMeta()
-			.diagnostics(diagnostics?.summary ?? "", diagnostics?.messages ?? [])
-			.get(),
+		meta: meta.get(),
 	};
 }
 
@@ -298,12 +311,13 @@ function mutationKey(sourcePath: string, moveTo?: string): string {
 
 function aggregateDetails(
 	files: readonly EditFileOutcome[],
-	mode: EditMode,
+	mode: EditMode | "magic",
+	sandboxRoots: readonly string[],
 	checkoutNotices: ReadonlyMap<string, string>,
 ): EditToolDetails | undefined {
 	if (files.length === 0) return undefined;
 	const perFileResults = files.map(file =>
-		toPerFileResult(file, mode, checkoutNotices.get(mutationKey(file.path, file.moveTo))),
+		toPerFileResult(file, mode, sandboxRoots, checkoutNotices.get(mutationKey(file.path, file.moveTo))),
 	);
 	const rejections = files.filter(file => file.rejection);
 	const rejected =
@@ -411,6 +425,7 @@ interface InspectedArgs {
 interface OpenEditSession {
 	native: EditSession;
 	resolveContext: ResolveContext;
+	sandboxRoots: readonly string[];
 	/** The arguments as far as they are known (partial while streaming), as JSON for {@link editInspect}. */
 	argsJson: () => string;
 	/** The authoritative arguments the native session finished with, used to detect pre-execution rewrites. */
@@ -893,7 +908,12 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 			};
 		}
 
-		const details = aggregateDetails(outcome.files, this.mode, checkoutNotices);
+		const details = aggregateDetails(
+			outcome.files,
+			this.#magic ? "magic" : this.mode,
+			current.sandboxRoots,
+			checkoutNotices,
+		);
 		// Rejected operations beside applied ones: the result is an error,
 		// though its diff landed.
 		const result: AgentToolResult<EditToolDetails, TInput> = {
@@ -1006,19 +1026,18 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 		onPreview?: (error: Error | null, batch: EditPreviewBatch) => void,
 	): OpenEditSession {
 		const resolveContext = sessionResolveContext(this.session, { signal });
+		const policy = this.#policy(rawInput, resolveContext);
 		const call: EditCall = {
 			resolveContext,
+			sandboxRoots: policy.planWritableRoots,
 			argsJson: () => "{}",
 			argsVersion: 0,
 			applying: false,
 			fetched: new Map(),
 			deferred: new Set(),
 		};
-		const native = new EditSession(
-			getEditStore(this.session),
-			this.#policy(rawInput, resolveContext),
-			onPreview,
-			(_error, url) => this.#resolveUrl(url, call),
+		const native = new EditSession(getEditStore(this.session), policy, onPreview, (_error, url) =>
+			this.#resolveUrl(url, call),
 		);
 		return Object.assign(call, { native });
 	}

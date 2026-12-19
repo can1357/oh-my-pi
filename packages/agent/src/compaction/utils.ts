@@ -6,7 +6,7 @@ import type { Message, TextContent, ToolCall } from "@oh-my-pi/pi-ai";
 import { type Dialect, getDialectDefinition } from "@oh-my-pi/pi-ai/dialect";
 import { escapeHarmonyControlTokens } from "@oh-my-pi/pi-ai/utils/harmony-leak";
 import { joinTextContent } from "@oh-my-pi/pi-ai/utils/text-content";
-import { prompt, stringifyJson } from "@oh-my-pi/pi-utils";
+import { isRecord, prompt, stringifyJson } from "@oh-my-pi/pi-utils";
 import * as snapcompact from "@oh-my-pi/snapcompact";
 import type { AgentMessage } from "../types";
 import summarizationSystemPrompt from "./prompts/summarization-system.md" with { type: "text" };
@@ -92,10 +92,28 @@ export function isAlternateFormReadSelector(sel: string): boolean {
 	return sel.split(":").some(part => READ_ALTERNATE_FORM_RE.test(part));
 }
 
-/**
- * Extract file operations from tool calls in an assistant message.
- */
+function addEditSource(file: unknown, fileOps: snapcompact.FileOperations): void {
+	if (!isRecord(file) || file.isError || !isRecord(file.meta)) return;
+	// Rejected updates have no diff. Moves, creates and deletions can land without changing any lines.
+	if (!file.diff && !file.move && file.op !== "create" && file.op !== "delete") return;
+	const source = file.meta.source;
+	if (!isRecord(source) || source.type !== "path" || typeof source.value !== "string") return;
+	if (!snapcompact.isUrlSchemePath(source.value)) fileOps.edited.add(source.value);
+}
+
+/** Extract paths from tool calls and applied edits whose calls carry only an input string. */
 export function extractFileOpsFromMessage(message: AgentMessage, fileOps: snapcompact.FileOperations): void {
+	if (message.role === "toolResult" && message.toolName === "edit" && isRecord(message.details)) {
+		// A partial edit reports an error for the call but still returns the diffs that landed.
+		if (message.isError && !message.details.rejected) return;
+		const { perFileResults } = message.details;
+		if (Array.isArray(perFileResults)) {
+			for (const file of perFileResults) addEditSource(file, fileOps);
+		} else {
+			addEditSource(message.details, fileOps);
+		}
+		return;
+	}
 	if (message.role !== "assistant") return;
 	if (!("content" in message) || !Array.isArray(message.content)) return;
 

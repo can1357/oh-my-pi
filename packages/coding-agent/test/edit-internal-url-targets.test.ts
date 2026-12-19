@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { type EditMode, EditTool } from "@oh-my-pi/pi-coding-agent/edit";
+import { type EditMode, EditTool, getEditStore } from "@oh-my-pi/pi-coding-agent/edit";
 import { resolveLocalUrlToPath } from "@oh-my-pi/pi-coding-agent/internal-urls";
 import { InternalUrlRouter } from "@oh-my-pi/pi-coding-agent/internal-urls/router";
 import type { ProtocolHandler } from "@oh-my-pi/pi-coding-agent/internal-urls/types";
@@ -47,6 +47,28 @@ afterEach(async () => {
 });
 
 describe("EditTool internal URL targets", () => {
+	it("keeps a sandbox file recovered by snapshot tag out of the file ledger", async () => {
+		const target = localFile("local://notes.md");
+		await Bun.write(target, "old\n");
+		const session = createSession();
+		const tag = getEditStore(session).recordSnapshot(target, "old\n");
+		const result = await new EditTool(session, "hashline").execute("recover", {
+			input: `[notes.md#${tag}]\nPUT 1-1:\n+new`,
+		});
+		expect(await Bun.file(target).text()).toBe("new\n");
+		expect(result.details?.meta?.source).toBeUndefined();
+	});
+
+	it("keeps an @local:/ edit out of the file ledger", async () => {
+		const target = localFile("local://notes.md");
+		await Bun.write(target, "old\n");
+		const result = await new EditTool(createSession(), "sloppy").execute("alias", {
+			input: "@@:open @local:/notes.md\n@@:find\nold\n@@:rep\nnew",
+		});
+		expect(await Bun.file(target).text()).toBe("new\n");
+		expect(result.details?.meta?.source).toBeUndefined();
+	});
+
 	it("edits the single-slash local:/ spelling in the sandbox its read-tier approval describes", async () => {
 		const target = localFile("local://notes.md");
 		await Bun.write(target, "old\n");
