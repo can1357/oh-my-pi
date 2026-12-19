@@ -60,6 +60,7 @@ import {
 import { customMessageEntryMessage } from "../session/transcript/transcript-entry";
 import { loadSessionTranscriptReadOnly } from "../session/session-loader";
 import type { SessionEntry } from "../session/session-entries";
+import { readColdTransiently } from "../session/cold-store";
 import { escapeHarnessTags } from "../session/harness-tags";
 import type { SessionStorage } from "../session/session-storage";
 import historyPromptDoc from "../prompts/internal-urls/history.md" with { type: "text" };
@@ -732,7 +733,8 @@ export class HistoryProtocolHandler implements ProtocolHandler {
 	#resolveCurrentArchive(url: InternalUrl, context: ResolveContext | undefined): InternalResource {
 		const span = context?.session && snapcompactArchiveSpan(context.session);
 		if (!span) throw new Error("history://current/archive: no SnapCompact archive on the caller's own live session");
-		const content = formatSnapcompactArchive(span);
+		// A search must not bring the entire archived journal back into resident memory.
+		const content = readColdTransiently(() => formatSnapcompactArchive(span));
 		return {
 			url: url.href,
 			content,
