@@ -236,7 +236,7 @@ function estimateBranchSummaryTokens(message: AgentMessage, tokenizer: Tokenizer
  * This ensures we keep the most recent context when the branch is too long.
  *
  * Also collects file operations from:
- * - Tool calls in assistant messages
+ * - Tool calls and edit results
  * - Existing branch_summary entries' details (for cumulative tracking)
  *
  * @param entries - Entries in chronological order
@@ -266,7 +266,6 @@ export function prepareBranchEntries(
 		const message = getMessageFromEntry(entry);
 		if (!message) continue;
 
-		// Extract file ops from assistant messages (tool calls)
 		extractFileOpsFromMessage(message, fileOps);
 
 		const tokens = estimateBranchSummaryTokens(message, tokenizer);
