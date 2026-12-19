@@ -136,22 +136,22 @@ describe("learned-lesson read-back", () => {
 	it("keeps a session's memory prompt stable after a learned lesson is written", async () => {
 		const session = sessionWithFile("session-1.jsonl");
 
-		expect(await prompt(session)).toBeUndefined();
+		expect(await prompt(session.sessionManager)).toBeUndefined();
 		await save("Later session only");
 
-		expect(await prompt(session)).toBeUndefined();
+		expect(await prompt(session.sessionManager)).toBeUndefined();
 		const nextSession = sessionWithFile("session-2.jsonl");
-		const out = await prompt(nextSession);
+		const out = await prompt(nextSession.sessionManager);
 		expect(out).toContain("- Later session only");
 	});
 
 	it("refreshes the frozen memory prompt after explicit memory clear", async () => {
 		const session = sessionWithFile("session-clear.jsonl");
 		await save("Clearable lesson");
-		expect(await prompt(session)).toContain("Clearable lesson");
+		expect(await prompt(session.sessionManager)).toContain("Clearable lesson");
 		await localBackend.clear(agentDir, cwd, session as unknown as AgentSession);
 
-		expect(await prompt(session)).toBeUndefined();
+		expect(await prompt(session.sessionManager)).toBeUndefined();
 	});
 
 	it("uses the pre-session learned snapshot when startup refresh has no session cache yet", async () => {
@@ -167,13 +167,13 @@ describe("learned-lesson read-back", () => {
 		await Bun.write(summaryFile, "Consolidated guidance here.\n");
 
 		await refreshMemoryToolDeveloperInstructionsCacheAfterStartup(session, agentDir, cwd, settings);
-		const out = await prompt(session);
+		const out = await prompt(session.sessionManager);
 		expect(out).toContain("Consolidated guidance here.");
 		expect(out).toContain("Prior-session lesson");
 		expect(out).not.toContain("Active-session lesson");
 
 		const nextSession = sessionWithFile("session-after-consolidate.jsonl");
-		const nextOut = await prompt(nextSession);
+		const nextOut = await prompt(nextSession.sessionManager);
 		expect(nextOut).toContain("Consolidated guidance here.");
 		expect(nextOut).toContain("Active-session lesson");
 	});
@@ -188,17 +188,17 @@ describe("learned-lesson read-back", () => {
 			agent: { state: { messages: [{ role: "user" }] } },
 		};
 		await Bun.write(summaryFile, "Original guidance");
-		const initial = await prompt(session);
+		const initial = await prompt(session.sessionManager);
 		expect(initial ?? "").toContain("Original guidance");
 
 		await Bun.write(summaryFile, "Updated guidance");
 		await refreshMemoryToolDeveloperInstructionsCacheAfterStartup(session, agentDir, cwd, settings);
 
-		const active = await prompt(session);
+		const active = await prompt(session.sessionManager);
 		expect(active ?? "").toContain("Original guidance");
 		expect(active ?? "").not.toContain("Updated guidance");
 		const nextSession = sessionWithFile("session-next-startup.jsonl");
-		const next = await prompt(nextSession);
+		const next = await prompt(nextSession.sessionManager);
 		expect(next ?? "").toContain("Updated guidance");
 	});
 
