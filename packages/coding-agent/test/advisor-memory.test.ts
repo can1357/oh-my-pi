@@ -36,6 +36,7 @@ import * as maintenanceModule from "@oh-my-pi/pi-coding-agent/session/session-ma
 import { sharpshooterMemoryFilePath } from "@oh-my-pi/pi-coding-agent/sharpshooter/paths";
 import { getAgentDir, logger, setAgentDir, TempDir, withTimeout } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
+import { withOfficialAnthropicEndpoint } from "./helpers/anthropic-endpoint";
 import { LEAN_STARTUP } from "./helpers/sdk-lean-session";
 import { asGlobalFetch } from "./helpers/fetch-mock";
 import { useSessionHarness } from "./helpers/agent-session-9";
@@ -43,6 +44,8 @@ import { writeLocalUrl } from "./helpers/agent-session-8";
 import { hold as testHold, recordedUserMessages } from "./helpers/queued-message-fixtures";
 import { createUserMessage, refusalDisplayRows } from "../../agent/test/helpers";
 import { sse as anthropicSse } from "../../ai/test/helpers/tai10-copilot";
+
+withOfficialAnthropicEndpoint();
 
 const authStorage = createInMemoryAuthStorage();
 authStorage.keys.setRuntime("anthropic", "test-key");
