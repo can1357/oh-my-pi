@@ -9,7 +9,6 @@ import { streamSimple } from "@oh-my-pi/pi-ai/stream";
 import { __resetProxyCache } from "@oh-my-pi/pi-ai/utils/proxy";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { resolveMaxContextWindow } from "@oh-my-pi/pi-catalog/compat/context-window";
-import { factoryDroidRegistry, resolveFactoryDroidPolicy } from "@oh-my-pi/pi-catalog/compat/factory-droid";
 import { toPiNativeModelSpec } from "@oh-my-pi/pi-catalog/discovery/pi-native";
 import { getBundledModelReferenceIndex, resolveModelReference } from "@oh-my-pi/pi-catalog/identity";
 import { writeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
@@ -1555,48 +1554,6 @@ describe("ModelRegistry", () => {
 				});
 			} finally {
 				await registry.awaitBackgroundRefresh();
-			}
-		});
-
-		test("Factory Droid uses the selected token's region instead of a sibling account's region", async () => {
-			await authStorage.credentials.set("factory-droid", [
-				oauth("factory-global-token", { region: "global" }),
-				oauth("factory-eu-token", { region: "eu" }),
-			]);
-			authStorage.keys.setRuntime("factory-droid", "factory-eu-token");
-			const eu = "https://api.eu.factory.ai/api";
-			const { fetch, requests, urls } = routes({
-				[`${eu}/feature-flags`]: { flags: {} },
-				[`${eu}/organization/managed-settings`]: { settings: { modelPolicy: { allowAllFactoryModels: true } } },
-			});
-			const registry = create(undefined, { fetch });
-			await registry.refreshProvider("factory-droid", "online");
-
-			expect(urls()).toEqual(expect.arrayContaining([`${eu}/feature-flags`, `${eu}/organization/managed-settings`]));
-			for (const request of requests) expect(request.headers.get("Authorization")).toBe("Bearer factory-eu-token");
-			expect(registry.find("factory-droid", "gpt-5.4")?.baseUrl).toBe(`${eu}/llm/o/v1`);
-			expect(registry.find("factory-droid", "kimi-k3")).toBeUndefined();
-		});
-
-		test("Factory Droid preserves native capacity despite reference-price and direct-host heuristics", async () => {
-			authStorage.keys.setRuntime("factory-droid", "factory-token");
-			const flags = Object.fromEntries(
-				factoryDroidRegistry().flatMap(({ policy }) =>
-					policy.entitlement.featureFlag ? [[policy.entitlement.featureFlag, true]] : [],
-				),
-			);
-			const managed = { settings: { modelPolicy: { allowAllFactoryModels: true } } };
-			const registry = create(undefined, {
-				settings: extendedSettings(false),
-				fetch: async input => Response.json(String(input).endsWith("/api/feature-flags") ? { flags } : managed),
-			});
-			await registry.refreshProvider("factory-droid", "online");
-			// Reference-price tiers cannot shrink subscription capacity, and
-			// direct-host capacity heuristics cannot inflate the native input limit.
-			for (const id of ["gpt-6-astra", "grok-4.7", "gpt-5.4"]) {
-				expect(registry.find("factory-droid", id)?.contextWindow).toBe(
-					resolveFactoryDroidPolicy({ id })?.limits.contextWindow,
-				);
 			}
 		});
 	});

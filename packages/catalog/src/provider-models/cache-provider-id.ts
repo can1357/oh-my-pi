@@ -3,7 +3,6 @@ import { CHARM_HYPER_API_BASE_URL, normalizeCharmHyperBaseUrl } from "../wire/ch
 import { CODEX_BASE_URL, isOfficialCodexApiUrl } from "../wire/codex";
 import { getCodexClientVersion } from "../wire/codex-version";
 import { CURSOR_DEFAULT_BASE_URL } from "../wire/cursor";
-import { type AccountScope, factoryDroidModelCacheProviderId } from "../wire/factory-droid";
 import { PERSONAL_GITHUB_COPILOT_BASE_URL } from "../wire/github-copilot";
 import { decodeKiroCredential, kiroCredentialCacheScope } from "../wire/kiro";
 import { normalizeModalBaseUrl } from "../wire/modal";
@@ -16,7 +15,7 @@ import { OTARI_US_BASE_URL } from "../wire/otari";
 import type { Api } from "../types";
 import { normalizeStencilCloudOrigin } from "../wire/stencil-cloud";
 
-export interface ModelCacheProviderIdOptions extends AccountScope {
+export interface ModelCacheProviderIdOptions {
 	apiKey?: string;
 	baseUrl?: string;
 	baseUrlApis?: readonly Api[];
@@ -29,7 +28,6 @@ const CREDENTIAL_SCOPED_MODEL_CACHE_PROVIDERS: Readonly<Record<string, true>> = 
 	"github-copilot": true,
 	"muse-code": true,
 	cursor: true,
-	"factory-droid": true,
 	// Both SingularityAPI rosters are issued per key, so the namespace must be
 	// resolved with the credential (`hydrateCredentialScopedModelCaches`) rather
 	// than from the synchronous, credential-less startup read.
@@ -346,8 +344,6 @@ export function resolveModelCacheProviderId(providerId: string, options: ModelCa
 			const scope = `${options.apiKey ?? ""}\u0000${baseUrl}`;
 			return `github-copilot:models-v2:${Bun.hash(scope).toString(36)}`;
 		}
-		case "factory-droid":
-			return factoryDroidModelCacheProviderId(options);
 		case "openrouter": {
 			// `pseudo-api` keeps pre-`api: "openrouter"` caches out. A keyed
 			// `/models` is filtered by the workspace guardrails and discovery is

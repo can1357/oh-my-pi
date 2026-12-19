@@ -78,16 +78,6 @@ export interface ModelManagerOptions<TApi extends Api = Api, TModelsDevPayload =
 	 * Set from the provider's `keep-bundled-names` catalog entry.
 	 */
 	keepStaticNames?: boolean;
-	/**
-	 * When true, a fresh cache never satisfies an online-eligible refresh: the
-	 * dynamic fetch always runs (an explicit `"offline"` strategy is still
-	 * honored), and the cache serves only as the fetch-failure fallback. For
-	 * providers whose dynamic result encodes fast-changing live state that a
-	 * TTL cache would replay wrongly — e.g. Factory discovery includes live
-	 * organization model policy and upstream blocks. Cached eligibility is
-	 * an offline snapshot, not current entitlement.
-	 */
-	alwaysRefetchDynamicModels?: boolean;
 	/** Cached model ids whose presence forces refresh when the static or migration-policy fingerprint changes. */
 	dropCachedModelIdsOnStaticMismatch?: readonly string[];
 	/**
@@ -274,9 +264,6 @@ export async function resolveProviderModels<TApi extends Api = Api, TModelsDevPa
 	signal?: AbortSignal,
 ): Promise<ModelResolutionResult<TApi>> {
 	throwIfAborted(signal);
-	if (options.alwaysRefetchDynamicModels && strategy === "online-if-uncached") {
-		strategy = "online";
-	}
 	const cacheProviderId = options.cacheProviderId ?? options.providerId;
 	const now = options.now ?? Date.now;
 	const ttlMs = options.cacheTtlMs ?? DEFAULT_CACHE_TTL_MS;

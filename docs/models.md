@@ -696,9 +696,7 @@ command.
 
 Direct Anthropic keeps its existing 5 min / 1 h lifetimes (`short: 300`, `long: 3600`),
 defaulting to 5 min for API keys and 1 h for OAuth subscriber sessions; API keys can
-explicitly select `long`. Factory Droid's Claude models have the same 5 min / 1 h lifetimes and
-default to 5 min; `long` writes 1 h entries on the Anthropic, Vertex, Bedrock and Azure upstreams
-and stays 5 min elsewhere. Claude on native Amazon Bedrock Converse has a 5 min TTL; 1 h is
+explicitly select `long`. Claude on native Amazon Bedrock Converse has a 5 min TTL; 1 h is
 available only where both catalog metadata and the request wire support it. Claude on
 Bedrock Runtime or Mantle's Anthropic Messages route has a 5 min lifetime under existing
 request support; an explicit `long` request falls back to `short` when unsupported. A tier
@@ -709,7 +707,7 @@ Lifetimes alone do not warm a model: the warmer refreshes an entry only with the
 catalog declares for the provider's endpoint (`prompt-cache-refresh`). First-party Anthropic
 pre-warms with `max_tokens: 0`; Amazon Bedrock Converse replays under a one-token output cap,
 for any model whose responses report cache usage. Everything else — gateways and proxies
-reusing a provider id, Bedrock's Anthropic Messages routes, Factory Droid, OpenRouter (which
+reusing a provider id, Bedrock's Anthropic Messages routes, OpenRouter (which
 bills a cancelled replay in full) — is left to expire. See `providers.cacheWarming` in
 [Settings](./settings.md).
 
