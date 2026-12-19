@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Z.AI sign-in now retains the control-plane tokens the coding-plan reset API needs, and `AuthStorage.resets` lists, claims (`claimOpportunity`), and spends Z.AI reset offers; usage reports carry them as saved-reset credits with their claim-window expiry, and only ask the control plane for them while `usage.setResetInventory(true)` ([#19166](https://github.com/can1357/oh-my-pi/pull/19166) by [@abilliontokens](https://github.com/abilliontokens))
+
 ## [19.8.3] - 2026-12-19
 
 ### Breaking Changes
@@ -12,7 +16,6 @@
 
 ### Added
 
-- Z.AI sign-in now retains the control-plane tokens the coding-plan reset API needs, and `AuthStorage.resets` lists, claims (`claimOpportunity`), and spends Z.AI reset offers; usage reports carry them as saved-reset credits with their claim-window expiry ([#19166](https://github.com/can1357/oh-my-pi/pull/19166) by [@abilliontokens](https://github.com/abilliontokens))
 - Added the `subq-systemone` judgment API for SubQ Snap, with image inputs in `{ mediaType, base64 }` format. A `systemone` probe validates API keys even when the provider’s model list is public ([#21959](https://github.com/can1357/oh-my-pi/pull/21959) by [@pbondoer](https://github.com/pbondoer), [#22535](https://github.com/can1357/oh-my-pi/pull/22535) by [@abilliontokens](https://github.com/abilliontokens)).
 - Pi-native providers can opt into `deltaTunnel` to upload only what changed since the previous session turn. Usage attribution is preserved, and requests fall back to HTTP if the gateway does not support the tunnel.
 - Added `Tool.editPayload` so tools that accept free-form edits can show models examples of edit headers without copied headers being interpreted as edit instructions.
