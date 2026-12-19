@@ -1827,6 +1827,23 @@ export interface BlockRangeOptions {
   line: number
 }
 
+/** Result of a bounded, no-follow file read. */
+export interface BoundedFileReadOutcome {
+  /** Whether the read succeeded or why it was rejected. */
+  status: BoundedFileReadStatus
+  /** File contents; present only when `status` is `ok`. */
+  data?: Buffer
+}
+
+/** Classification of a bounded file read. */
+export declare enum BoundedFileReadStatus {
+  Ok = 'ok',
+  TooLarge = 'too-large',
+  Symlink = 'symlink',
+  Directory = 'directory',
+  NotRegular = 'not-regular',
+}
+
 export interface CaptureCaps {
   maxWidth?: number
   maxHeight?: number
@@ -4239,6 +4256,18 @@ export interface RawExit {
   signal: number | null
 }
 
+/**
+ * Single-pass no-follow open + stat + bounded read.
+ *
+ * Eliminates `lstat` TOCTOU
+ * windows by classifying `symlink`, `directory`, `not-regular`, `too-large`,
+ * or `ok` from the opened descriptor itself. No-follow applies to the final
+ * path component only; parent directories are resolved normally, so callers
+ * must validate or canonicalize them. `maxBytes` must be a non-negative 32-bit
+ * integer, otherwise the call fails.
+ */
+export declare function readBoundedFileChecked(path: string, maxBytes: number): Promise<BoundedFileReadOutcome>
+
 /** An HTTP header. Repeated header names are preserved in the header array. */
 export interface ReaderHeader {
   /** Header name. */
@@ -6203,3 +6232,14 @@ export interface WorkspaceDirectoryError {
  * Returns UTF-16 lines with active SGR codes carried across line boundaries.
  */
 export declare function wrapTextWithAnsi(text: string, width: number, tabWidth: number): Array<string>
+
+/**
+ * Write a regular file without following a final-component symlink.
+ *
+ * Does not follow a symlink/reparse point at the
+ * **final path component**, creating parent directories (`0o700`) and the file
+ * (`0o600`) on Unix. Ancestor directories are not checked: callers must
+ * validate or canonicalize the parent path, since a symlinked ancestor is
+ * followed.
+ */
+export declare function writeLocalFileNoFollow(path: string, data: Uint8Array): Promise<void>

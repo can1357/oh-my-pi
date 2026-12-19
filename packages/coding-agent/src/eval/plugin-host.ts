@@ -1,5 +1,5 @@
 import type { ToolApprovalDecision } from "@oh-my-pi/pi-agent-core";
-import { rasterizeSvg } from "@oh-my-pi/pi-natives";
+import { rasterizeSvg, readBoundedFileChecked, writeLocalFileNoFollow } from "@oh-my-pi/pi-natives";
 import {
 	base64ImageDataFailureReason,
 	isRecord,
@@ -149,6 +149,10 @@ export interface EvalBackendHost {
 		readonly resolveTailSelector: typeof resolveTailSelector;
 		readonly sliceLines: typeof sliceLines;
 	};
+	readonly fs: {
+		readonly readBoundedFileChecked: typeof readBoundedFileChecked;
+		readonly writeLocalFileNoFollow: typeof writeLocalFileNoFollow;
+	};
 	readonly eval: {
 		readonly javascriptOrchestrationPrelude: typeof JAVASCRIPT_ORCHESTRATION_PRELUDE;
 		readonly javascriptOrchestrationExports: readonly (typeof JAVASCRIPT_ORCHESTRATION_EXPORTS)[number][];
@@ -294,6 +298,7 @@ function freezeEvalBackendHost(host: EvalBackendHost): EvalBackendHost {
 	for (const namespace of [
 		host.tools,
 		host.urls,
+		host.fs,
 		host.eval,
 		host.output,
 		host.lifecycle,
@@ -339,6 +344,10 @@ export function getEvalBackendHost(): EvalBackendHost {
 			parseSel,
 			resolveTailSelector,
 			sliceLines,
+		},
+		fs: {
+			readBoundedFileChecked,
+			writeLocalFileNoFollow,
 		},
 		eval: {
 			javascriptOrchestrationPrelude: JAVASCRIPT_ORCHESTRATION_PRELUDE,

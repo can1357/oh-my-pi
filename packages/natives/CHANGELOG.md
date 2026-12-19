@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added `readBoundedFileChecked` (bounded reads that never follow a symlink at the final path component) and `writeLocalFileNoFollow` (writes that never follow a symlink at the final path component) bindings; callers must validate parent directories, and `readBoundedFileChecked` rejects a `maxBytes` that is not a non-negative 32-bit integer
+
 ## [19.6.0] - 2026-12-12
 
 ### Changed

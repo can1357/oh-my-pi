@@ -155,6 +155,7 @@ export const pdfToMarkdown = nativeBindings.pdfToMarkdown ?? missingNativeExport
 export const processInfo = nativeBindings.processInfo ?? missingNativeExport("processInfo");
 export const processOutputFiles = nativeBindings.processOutputFiles ?? missingNativeExport("processOutputFiles");
 export const rasterizeSvg = nativeBindings.rasterizeSvg ?? missingNativeExport("rasterizeSvg");
+export const readBoundedFileChecked = nativeBindings.readBoundedFileChecked ?? missingNativeExport("readBoundedFileChecked");
 export const readImageFromClipboard = nativeBindings.readImageFromClipboard ?? missingNativeExport("readImageFromClipboard");
 export const readTextFromClipboard = nativeBindings.readTextFromClipboard ?? missingNativeExport("readTextFromClipboard");
 export const reapChild = nativeBindings.reapChild ?? missingNativeExport("reapChild");
@@ -200,6 +201,7 @@ export const warmBlockParse = nativeBindings.warmBlockParse ?? missingNativeExpo
 export const warmHighlighter = nativeBindings.warmHighlighter ?? missingNativeExport("warmHighlighter");
 export const wasmGrammarFor = nativeBindings.wasmGrammarFor ?? missingNativeExport("wasmGrammarFor");
 export const wrapTextWithAnsi = nativeBindings.wrapTextWithAnsi ?? missingNativeExport("wrapTextWithAnsi");
+export const writeLocalFileNoFollow = nativeBindings.writeLocalFileNoFollow ?? missingNativeExport("writeLocalFileNoFollow");
 
 // string/numeric enums (napi-rs string_enum produces TS-only const enum)
 export const AstMatchStrictness = {
@@ -209,6 +211,13 @@ export const AstMatchStrictness = {
 	Relaxed: "relaxed",
 	Signature: "signature",
 	Template: "template",
+};
+export const BoundedFileReadStatus = {
+	Ok: "ok",
+	TooLarge: "too-large",
+	Symlink: "symlink",
+	Directory: "directory",
+	NotRegular: "not-regular",
 };
 export const DesktopKeyboardReturn = {
 	HandedBack: "handedBack",

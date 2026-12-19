@@ -28,6 +28,7 @@ pub mod applefm;
 pub mod ast;
 pub mod audio;
 pub mod block;
+pub mod bounded_fs;
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 mod bundled_libc;
 pub mod chromium;
