@@ -649,10 +649,10 @@ fn condense_log(input: &str, head: usize, tail: usize) -> String {
 	primitives::head_tail_lines(&out, head, tail)
 }
 
-struct LogEntry {
+struct LogEntry<'a> {
 	hash:    String,
 	subject: String,
-	body:    Vec<String>,
+	body:    Vec<&'a str>,
 	/// Body lines dropped past the per-commit body cap, surfaced as an explicit
 	/// `[…Nln elided…]` marker instead of being silently lost.
 	elided:  usize,
@@ -663,7 +663,7 @@ struct LogEntry {
 /// dropped-char marker so the elision is visible rather than silent.
 const LOG_LINE_WIDTH: usize = 160;
 
-fn push_log_entry(out: &mut String, entry: &LogEntry) {
+fn push_log_entry(out: &mut String, entry: &LogEntry<'_>) {
 	out.push_str(&entry.hash);
 	if !entry.subject.is_empty() {
 		out.push(' ');
@@ -680,9 +680,9 @@ fn push_log_entry(out: &mut String, entry: &LogEntry) {
 	}
 }
 
-fn parse_log_entries(input: &str) -> Vec<LogEntry> {
+fn parse_log_entries(input: &str) -> Vec<LogEntry<'_>> {
 	let mut entries = Vec::new();
-	let mut current: Option<LogEntry> = None;
+	let mut current: Option<LogEntry<'_>> = None;
 
 	for line in input.lines() {
 		if let Some(rest) = line.strip_prefix("commit ") {
@@ -716,7 +716,7 @@ fn parse_log_entries(input: &str) -> Vec<LogEntry> {
 			// `push_log_entry` can emit an explicit `[…Nln elided…]` marker
 			// rather than dropping them silently.
 			if entry.body.len() < 3 {
-				entry.body.push(trimmed.to_string());
+				entry.body.push(trimmed);
 			} else {
 				entry.elided += 1;
 			}
