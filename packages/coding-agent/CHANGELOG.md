@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- A long Muse Ember 1.1 session no longer switches to the fallback model when the provider rejects the input plus the requested output against the context window; the request retries on the same model with a fitted output cap, and compaction handles it when no cap fits ([#23473](https://github.com/can1357/oh-my-pi/pull/23473) by [@abilliontokens](https://github.com/abilliontokens)).
+
 ## [19.8.4] - 2026-12-19
 
 ### Changed
