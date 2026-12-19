@@ -273,6 +273,21 @@ const ACCOUNT_POLICY_PATTERN = /\bcyber_policy\b|trusted access for cyber/i;
  * so the credential is parked rather than invalidated.
  */
 const GOOGLE_AI_PLAN_REQUIRED_PATTERN = /\brequires an active Google AI\b[^\n]{0,60}\bsubscription\b/i;
+
+/**
+ * Google AI Studio's device-verification gate on a Gemini account: "Your
+ * account must be verified before it can continue using the Gemini API. Verify
+ * your account at https://aistudio.google.com/verify-account." The sign-in is
+ * valid and only the user can clear the gate, so the credential is parked like
+ * a plan refusal rather than invalidated.
+ */
+const GEMINI_VERIFICATION_REQUIRED_PATTERN = /\bmust be verified before it can continue using the Gemini API\b/i;
+
+/** Whether Gemini refused the account until the user completes Google AI Studio verification. */
+export function isGeminiVerificationRequiredText(text: string): boolean {
+	return GEMINI_VERIFICATION_REQUIRED_PATTERN.test(text);
+}
+
 export const ANTHROPIC_ACCOUNT_POLICY_PATTERN =
 	/\b(?:oauth_not_allowed_for_organization|permission_error)\b|\bOAuth authentication is currently not allowed for this organization\b/i;
 
@@ -752,7 +767,8 @@ function classifyText(
 		}
 		if (
 			isAnthropicAccountPolicyText(errorMessage, provider, statusClean) ||
-			GOOGLE_AI_PLAN_REQUIRED_PATTERN.test(errorMessage)
+			GOOGLE_AI_PLAN_REQUIRED_PATTERN.test(errorMessage) ||
+			isGeminiVerificationRequiredText(errorMessage)
 		) {
 			kinds |= Flag.AccountPolicy;
 		}
