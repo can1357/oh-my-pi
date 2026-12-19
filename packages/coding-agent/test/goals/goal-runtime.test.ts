@@ -5,7 +5,12 @@ import {
 	renderGoalPrompt,
 	renderTrustedObjective,
 } from "@oh-my-pi/pi-coding-agent/goals/runtime";
-import type { GoalModeState, GoalRuntimeEvent, GoalTokenUsage } from "@oh-my-pi/pi-coding-agent/goals/state";
+import {
+	type GoalModeState,
+	type GoalRuntimeEvent,
+	type GoalTokenUsage,
+	mergeGoalUsage,
+} from "@oh-my-pi/pi-coding-agent/goals/state";
 import type { Goal } from "@oh-my-pi/pi-coding-agent/tools/details/goal";
 import { escapeXmlText } from "@oh-my-pi/pi-utils";
 
@@ -37,6 +42,7 @@ function createHarness(initial?: GoalModeState) {
 	let now = 0;
 	const events: GoalRuntimeEvent[] = [];
 	const persists: Array<{ mode: "goal" | "goal_paused" | "none"; state?: GoalModeState }> = [];
+	const usagePersists: Goal[] = [];
 	const hiddenMessages: Array<{ customType: string; content: string; deliverAs?: string }> = [];
 	const runtime = new GoalRuntime({
 		getState: () => structuredClone(state),
@@ -50,6 +56,9 @@ function createHarness(initial?: GoalModeState) {
 		persist: (mode, persisted) => {
 			persists.push({ mode, state: structuredClone(persisted) });
 		},
+		persistUsage: goal => {
+			usagePersists.push(structuredClone(goal));
+		},
 		sendHiddenMessage: async message => {
 			hiddenMessages.push({ ...message });
 		},
@@ -59,6 +68,7 @@ function createHarness(initial?: GoalModeState) {
 		runtime,
 		events,
 		persists,
+		usagePersists,
 		hiddenMessages,
 		getState: () => structuredClone(state),
 		setState: (next: GoalModeState | undefined) => {
@@ -71,10 +81,10 @@ function createHarness(initial?: GoalModeState) {
 			now += ms;
 		},
 		flush: () => runtime.flushUsage("suppressed"),
-		expectClock(seconds: number, accountedAt: number, persistCount: number) {
+		expectClock(seconds: number, accountedAt: number, journalCount: number) {
 			expect(structuredClone(state)?.goal.timeUsedSeconds).toBe(seconds);
 			expect(runtime.snapshot.wallClock.lastAccountedAt).toBe(accountedAt);
-			expect(persists).toHaveLength(persistCount);
+			expect(persists.length + usagePersists.length).toBe(journalCount);
 		},
 	};
 }
@@ -107,7 +117,7 @@ describe("goal runtime", () => {
 
 	it.each([
 		// Internal compaction/session-switch aborts keep the goal running but persist wall-clock-only usage.
-		["internal", {}, { enabled: true, goal: { status: "active", tokensUsed: 0, timeUsedSeconds: 2 } }, "goal"],
+		["internal", {}, { enabled: true, goal: { status: "active", tokensUsed: 0, timeUsedSeconds: 2 } }, "usage"],
 		[
 			"interrupted",
 			{ output: 4 },
@@ -124,7 +134,11 @@ describe("goal runtime", () => {
 			await h.runtime.onTaskAborted({ reason });
 
 			expect(h.getState()).toMatchObject(expected);
-			expect(h.persists.at(-1)).toMatchObject({ mode: persistMode, state: { goal: expected.goal } });
+			if (persistMode === "usage") {
+				expect(h.usagePersists.at(-1)).toMatchObject(expected.goal);
+			} else {
+				expect(h.persists.at(-1)).toMatchObject({ mode: persistMode, state: { goal: expected.goal } });
+			}
 		},
 	);
 
@@ -153,6 +167,15 @@ describe("goal runtime", () => {
 		expect(h.hiddenMessages).toEqual([
 			expect.objectContaining({ customType: "goal-budget-limit", deliverAs: "steer" }),
 		]);
+		expect(h.persists).toEqual([
+			expect.objectContaining({
+				mode: "goal",
+				state: expect.objectContaining({
+					goal: expect.objectContaining({ tokensUsed: 10, status: "budget-limited" }),
+				}),
+			}),
+		]);
+		expect(h.usagePersists).toHaveLength(0);
 
 		h.setUsage({ input: 5 });
 		await h.runtime.flushUsage("allowed");
@@ -252,5 +275,59 @@ describe("goal runtime", () => {
 		});
 		expect(next.goal.id).not.toBe("goal-1");
 		expect(h.persists.at(-1)?.state?.goal.objective).toBe("Second");
+	});
+});
+
+describe("goal usage journal replay", () => {
+	it("ignores a stale goal_usage entry whose id does not match the active goal", () => {
+		const modeData = { goal: goalState({ id: "goal-2", objective: "Current", tokensUsed: 5 }).goal };
+		const stale = { goal: goalState({ id: "goal-1", objective: "Dropped", tokensUsed: 999 }).goal };
+
+		expect(
+			mergeGoalUsage(modeData, {
+				id: "goal-1",
+				tokensUsed: 999,
+				timeUsedSeconds: 99,
+				updatedAt: 99,
+			}),
+		).toBe(modeData);
+		expect(mergeGoalUsage(stale, { id: "goal-2", tokensUsed: 3, timeUsedSeconds: 1, updatedAt: 2 })).toBe(stale);
+	});
+
+	it("replays a matching goal_usage entry onto the active goal counters", () => {
+		const modeData = { goal: goalState({ tokensUsed: 5, timeUsedSeconds: 2 }).goal };
+
+		const merged = mergeGoalUsage(modeData, {
+			id: "goal-1",
+			tokensUsed: 15,
+			timeUsedSeconds: 4,
+			updatedAt: 12,
+		});
+
+		expect(merged?.goal).toMatchObject({
+			id: "goal-1",
+			tokensUsed: 15,
+			timeUsedSeconds: 4,
+			updatedAt: 12,
+			objective: "Ship <fast> & safely",
+		});
+	});
+
+	it("keeps mode data unchanged for malformed goal_usage payloads", () => {
+		const modeData = { goal: goalState({ tokensUsed: 5 }).goal };
+		const malformed: unknown[] = [
+			undefined,
+			null,
+			"x",
+			{ id: "goal-1" },
+			{ id: "goal-1", tokensUsed: -1, timeUsedSeconds: 0, updatedAt: 0 },
+			{ id: 42, tokensUsed: 1, timeUsedSeconds: 0, updatedAt: 0 },
+		];
+		for (const data of malformed) {
+			expect(mergeGoalUsage(modeData, data)).toBe(modeData);
+		}
+		expect(mergeGoalUsage(undefined, { id: "goal-1", tokensUsed: 1, timeUsedSeconds: 0, updatedAt: 0 })).toBe(
+			undefined,
+		);
 	});
 });

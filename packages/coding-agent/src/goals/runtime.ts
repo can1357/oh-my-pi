@@ -11,6 +11,8 @@ export interface GoalRuntimeHost {
 	getCurrentUsage(): GoalTokenUsage;
 	emit(event: GoalRuntimeEvent): void | Promise<void>;
 	persist(mode: "goal" | "goal_paused" | "none", state?: GoalModeState): void;
+	/** Journal a counter-only update for the active goal. buildSessionContext replays it. */
+	persistUsage(goal: Goal): void;
 	sendHiddenMessage(message: {
 		customType: string;
 		content: string;
@@ -358,11 +360,14 @@ export class GoalRuntime {
 		if (this.#wallClock.activeGoalId === state.goal.id && wallSeconds > 0) {
 			this.#wallClock.lastAccountedAt += wallSeconds * 1000;
 		}
-		// Persisting wall-clock-only accounting on every tool event bloats /goal sessions with full
-		// objective snapshots. Keep normal tool flushes in memory/UI only, but make wall-clock
-		// usage durable before internal session switches because the active runtime is leaving.
-		const shouldPersistUsage = tokenDelta > 0 || flippedToBudgetLimited || (persistWallClock && wallSeconds > 0);
-		await this.#commitState(state, { persist: shouldPersistUsage ? "goal" : undefined });
+		// Persisting wall-clock-only accounting on every tool event bloats /goal sessions. Keep normal
+		// tool flushes in memory/UI only, but make wall-clock usage durable before internal session
+		// switches because the active runtime is leaving. Counter updates journal compactly. The
+		// budget-limit flip changes status and writes the full goal record.
+		if (!flippedToBudgetLimited && (tokenDelta > 0 || (persistWallClock && wallSeconds > 0))) {
+			this.#host.persistUsage(cloneGoal(state.goal));
+		}
+		await this.#commitState(state, { persist: flippedToBudgetLimited ? "goal" : undefined });
 
 		if (state.goal.status !== "budget-limited") {
 			this.#budgetReportedFor = undefined;

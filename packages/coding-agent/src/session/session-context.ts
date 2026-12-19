@@ -24,6 +24,7 @@ import {
 import * as snapcompact from "@oh-my-pi/snapcompact";
 import { isRecord } from "@oh-my-pi/pi-utils";
 import * as prompt from "@oh-my-pi/pi-utils/prompt";
+import { GOAL_USAGE_ENTRY_TYPE, mergeGoalUsage } from "../goals/state";
 import {
 	createBranchSummaryMessage,
 	createCompactionSummaryMessage,
@@ -574,6 +575,8 @@ export function buildBranchContext(
 			// A recorded plan pause already restored the normal tools and model.
 			mode = entry.mode === "plan_paused" ? "none" : entry.mode;
 			modeData = entry.data;
+		} else if (entry.type === "custom" && entry.customType === GOAL_USAGE_ENTRY_TYPE) {
+			modeData = mergeGoalUsage(modeData, entry.data);
 		}
 		previous = entry;
 	}
