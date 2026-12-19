@@ -746,6 +746,57 @@ describe("serializeConversation", () => {
 		expect(serializeConversation(blank, raw)).toBe('¶call:read(path="a.ts")\n<out>\nbody\n</out>');
 	});
 
+	it("pairs duplicate historical IDs with the next result after each call", () => {
+		const first = call("ollama:0:read", "read", { path: "AGENTS.md" });
+		const second = call("ollama:0:read", "read", { path: "services.ts" });
+		const history = [
+			assistant([first]),
+			toolResult("AGENTS file", { toolCallId: first.id, toolName: first.name }),
+			assistant([second]),
+			toolResult("services file", { toolCallId: second.id, toolName: second.name }),
+		];
+		expect(serializeConversation(history, raw)).toBe(
+			'¶call:read(path="AGENTS.md")\n<out>\nAGENTS file\n</out>\n' +
+				'read(path="services.ts")\n<out>\nservices file\n</out>',
+		);
+	});
+
+	it("pairs repeated assistant message objects by call occurrence", () => {
+		const turn = assistant([call("ollama:0:read", "read", { path: "a.ts" })]);
+		const history = [
+			turn,
+			toolResult("first result", { toolCallId: "ollama:0:read", toolName: "read" }),
+			turn,
+			toolResult("second result", { toolCallId: "ollama:0:read", toolName: "read" }),
+		];
+		expect(serializeConversation(history, raw)).toBe(
+			'¶call:read(path="a.ts")\n<out>\nfirst result\n</out>\n' + 'read(path="a.ts")\n<out>\nsecond result\n</out>',
+		);
+	});
+
+	it("does not attach an earlier orphan to a later call with the same ID", () => {
+		const later = call("ollama:0:read", "read", { path: "current.ts" });
+		const history = [
+			toolResult("old orphan", { toolCallId: later.id, toolName: later.name }),
+			assistant([later]),
+			toolResult("current result", { toolCallId: later.id, toolName: later.name }),
+		];
+		expect(serializeConversation(history, raw)).toBe(
+			'¶call:\n<out>\nold orphan\n</out>\nread(path="current.ts")\n<out>\ncurrent result\n</out>',
+		);
+	});
+
+	it("does not let an unanswered call consume a later same-ID result", () => {
+		const history = [
+			assistant([call("shared", "read", { path: "unanswered.ts" })]),
+			assistant([call("shared", "read", { path: "answered.ts" })]),
+			toolResult("answered result", { toolCallId: "shared", toolName: "read" }),
+		];
+		expect(serializeConversation(history, raw)).toBe(
+			'¶call:read(path="unanswered.ts")\nread(path="answered.ts")\n<out>\nanswered result\n</out>',
+		);
+	});
+
 	it("folds thinking into its own sections, dropped when includeThinking is false", () => {
 		const turn = [assistant([think("weigh options"), say("the answer")])];
 		expect(serializeConversation(turn)).toBe("¶think:weigh options\n\n¶ai:the answer");
@@ -766,6 +817,14 @@ describe("serializeConversation", () => {
 			useless,
 		];
 		expect(serializeConversation(mixed, raw)).toBe('¶call:search(pattern="alpha")\n<out>\nalpha match found\n</out>');
+		expect(serializeConversation([toolResult("no matches", { toolCallId: "c-orphan", useless: true })], raw)).toBe(
+			"",
+		);
+		const emptyPair = [
+			assistant([call("c-empty", "read", { path: "empty.ts" })]),
+			toolResult("", { toolCallId: "c-empty" }),
+		];
+		expect(serializeConversation(emptyPair, raw)).toBe('¶call:read(path="empty.ts")');
 	});
 
 	it("truncates oversized tool results keeping head and tail at configured budgets", () => {

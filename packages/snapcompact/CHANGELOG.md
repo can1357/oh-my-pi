@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Snapcompact now pairs tool calls and results chronologically, so duplicate IDs in older Ollama sessions cannot attach a result to the wrong call or reuse it for multiple calls.
+
 ## [19.5.1] - 2026-12-11
 
 ### Changed
