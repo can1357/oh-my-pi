@@ -10,7 +10,7 @@
 
 ### Fixed
 
-- Correction to 19.6.1: `wait.watchdog` did not ship. Use `wait.idleTimeout` to set how long a wait on a background job or service can go without an update ([#22877](https://github.com/can1357/oh-my-pi/issues/22877)).
+- Correction to 19.6.1: `wait.watchdog` did not ship. Use `wait.idleTimeout` to set how long a wait on a background job or service can go without an update ([#22877](https://github.com/can1357/oh-my-pi/issues/22877), [#22996](https://github.com/can1357/oh-my-pi/pull/22996) by [@PohpeDJH](https://github.com/PohpeDJH)).
 - `@` completion no longer lists a running session twice, once as a peer and once from history
 - Fixed `changes.jsonl` being reported as a subagent by `--restore`, anonymized dumps, and `history://` ([#22953](https://github.com/can1357/oh-my-pi/issues/22953))
 - `edit` no longer adds stray blank lines when blank rows end a replacement, such as a blank row left before the next `@@:open` or `@@:find` header.
