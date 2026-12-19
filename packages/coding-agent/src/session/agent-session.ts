@@ -556,6 +556,7 @@ import {
 	USER_INTERRUPT_LABEL,
 	VIBE_MODE_CONTEXT_MESSAGE_TYPE,
 } from "./messages";
+import { snapcompactRecoveryHint } from "./snapcompact-recovery";
 import { ModelControls, type ModelControlsHost } from "./model-controls";
 import {
 	isPrewalkPlanNudge,
@@ -697,6 +698,7 @@ export type { AdvisorStats, AdvisorStatusOverviewEntry, PerAdvisorStat } from ".
 const SESSION_STOP_CONTINUATION_CAP = 8;
 /** Hidden notice carrying image descriptions that settled after their images were sent. */
 const IMAGE_DESCRIPTION_NOTICE_MESSAGE_TYPE = "image-description-notice";
+const SNAPCOMPACT_RECOVERY_NOTICE = "snapcompact-recovery";
 /** Assistant thinking+reply words a deferred auto-title waits for before retitling from context. */
 const DEFERRED_TITLE_MIN_WORDS = 40;
 /** Cap on the forked title request itself (measured p90 2.3s). */
@@ -5862,6 +5864,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// nudges are consumed once; plan and Vibe context are rebuilt only while active.
 			if (
 				!isPrewalkPlanNudge(message) &&
+				message.customType !== SNAPCOMPACT_RECOVERY_NOTICE &&
 				message.customType !== VIBE_MODE_CONTEXT_MESSAGE_TYPE &&
 				message.customType !== PLAN_MODE_CONTEXT_MESSAGE_TYPE
 			) {
@@ -8060,6 +8063,22 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				? previous === undefined
 				: previous !== undefined && samePromptBlocks(previous, override);
 		if (!same) this.noteExtensionPrefixRewrite("before_agent_start");
+	}
+
+	/** Recheck access after a context rebuild rather than replaying a stale tool or branch hint. */
+	#snapcompactRecoveryNotice(): CustomMessage | undefined {
+		if (this.messages[0]?.role !== "compactionSummary" || !this.#evalToolSession) return;
+		if (this.messages.some(m => m.role === "custom" && m.customType === SNAPCOMPACT_RECOVERY_NOTICE)) return;
+		const content = snapcompactRecoveryHint(this.#evalToolSession).trimStart();
+		if (!content) return;
+		return {
+			role: "custom",
+			customType: SNAPCOMPACT_RECOVERY_NOTICE,
+			content,
+			display: false,
+			attribution: "agent",
+			timestamp: Date.now(),
+		};
 	}
 
 	/**
@@ -12385,6 +12404,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				: undefined;
 			const sessionAgentNotice = isUserQueuedMessage(message) ? this.#tools.takeSessionAgentNotice() : undefined;
 			const skillNotice = isUserQueuedMessage(message) ? this.#tools.takeSkillNotice() : undefined;
+			const recoveryNotice = isUserAuthoredQueuedMessage(message) ? this.#snapcompactRecoveryNotice() : undefined;
 			const imageDescriptionNotice = this.#takeImageDescriptionNotice();
 			if (
 				toolCommandMountNotice ||
@@ -12393,6 +12413,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				mcpInstructionsNotice ||
 				sessionAgentNotice ||
 				skillNotice ||
+				recoveryNotice ||
 				imageDescriptionNotice
 			) {
 				messages.splice(
@@ -12404,6 +12425,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					...(mcpInstructionsNotice ? [mcpInstructionsNotice] : []),
 					...(skillNotice ? [skillNotice] : []),
 					...(imageDescriptionNotice ? [imageDescriptionNotice] : []),
+					...(recoveryNotice ? [recoveryNotice] : []),
 					// Last, adjacent to the prompt's preludes: a session-agent notice is a typed
 					// companion a rewind takes with the prompt, and the cut must not take the
 					// session notices above it along.

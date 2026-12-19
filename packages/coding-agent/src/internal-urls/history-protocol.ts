@@ -20,9 +20,12 @@
  * - history://current/full - Full, caller-bound current branch history (experimental);
  *   bare history://current reads the same unless an agent is named `current`. With
  *   `?detail=`, `?budget=` or `?turns=` either reads as a `history://<id>` transcript.
+ * - history://current/archive - Text of the tool calls and results the caller's
+ *   SnapCompact archive covers: after the latest reset, before the archiving
+ *   compaction's first kept entry. Not gated on experimental context management.
  */
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
-import type { AssistantMessage, Model } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, Model, ToolCall, ToolResultMessage } from "@oh-my-pi/pi-ai";
 import { LRUCache } from "@oh-my-pi/pi-utils/lru";
 import { isRecord } from "@oh-my-pi/pi-utils";
 import { PROVIDER_REFUSAL_CUSTOM_TYPE } from "../session/provider-refusal";
@@ -57,6 +60,8 @@ import {
 import { customMessageEntryMessage } from "../session/transcript/transcript-entry";
 import { loadSessionTranscriptReadOnly } from "../session/session-loader";
 import type { SessionEntry } from "../session/session-entries";
+import { readColdTransiently } from "../session/cold-store";
+import { escapeHarnessTags } from "../session/harness-tags";
 import type { SessionStorage } from "../session/session-storage";
 import historyPromptDoc from "../prompts/internal-urls/history.md" with { type: "text" };
 import {
@@ -66,6 +71,7 @@ import {
 	sessionFilesFromDisk,
 	transcriptFiles,
 } from "./registry-helpers";
+import { type SnapcompactArchiveSpan, snapcompactArchiveItems, snapcompactArchiveSpan } from "./snapcompact-archive";
 import type {
 	InternalResource,
 	InternalUrl,
@@ -203,17 +209,19 @@ interface RefLookup {
 }
 
 /**
- * `full` for `history://current/full`, `bare` for `history://current` (which
- * means the same unless an agent is named `current`), undefined for any other
- * id; throws for any other `current/<path>`.
+ * `full` for `history://current/full`, `archive` for `history://current/archive`,
+ * `bare` for `history://current` (which means the same as `full` unless an agent
+ * is named `current`), undefined for any other id; throws for any other
+ * `current/<path>`.
  */
-function currentRoute(url: InternalUrl): "full" | "bare" | undefined {
+function currentRoute(url: InternalUrl): "full" | "archive" | "bare" | undefined {
 	const agentId = url.rawHost || url.hostname;
 	if (agentId.toLowerCase() !== "current") return undefined;
 	if (!url.pathname || url.pathname === "/") return "bare";
+	if (url.pathname === "/archive" && !url.search && !url.hash) return "archive";
 	if (url.pathname !== "/full" || url.hash) {
 		throw new Error(
-			"Invalid history://current route; use history://current/full, optionally with ?detail=, ?budget= or ?turns= (selectors may follow it)",
+			"Invalid history://current route; use history://current/full, optionally with ?detail=, ?budget= or ?turns=, or history://current/archive (selectors may follow either)",
 		);
 	}
 	return "full";
@@ -240,13 +248,18 @@ interface IndexEntry {
 	lastActivity: string;
 }
 
-function jsonFence(text: string): string {
+/** `text` in a fence longer than any backtick run inside it. */
+function codeFence(text: string, language: "json" | "text"): string {
 	let longestBacktickRun = 0;
 	for (const match of text.matchAll(/`+/g)) {
 		longestBacktickRun = Math.max(longestBacktickRun, match[0].length);
 	}
 	const fence = "`".repeat(Math.max(3, longestBacktickRun + 1));
-	return `${fence}json\n${text}\n${fence}`;
+	return `${fence}${language}\n${text}\n${fence}`;
+}
+
+function jsonFence(text: string): string {
+	return codeFence(text, "json");
 }
 
 function appendTextContent(lines: string[], content: string | readonly { type: string; text?: string }[]): void {
@@ -517,6 +530,76 @@ export function formatCurrentBranchFullHistory(
 }
 
 /**
+ * A call's arguments one per line: a one-line value reads `key: value`, a
+ * multi-line one keeps its own lines in a fence, so line search finds them.
+ */
+function appendArchivedArguments(lines: string[], args: ToolCall["arguments"]): void {
+	const start = lines.length;
+	for (const key in args) {
+		const label = escapeHarnessTags(key);
+		const value = args[key];
+		const text = escapeHarnessTags(
+			typeof value === "string" ? value : (JSON.stringify(value, null, 2) ?? String(value)),
+		);
+		if (text.includes("\n")) lines.push(`${label}:`, codeFence(text, typeof value === "string" ? "text" : "json"));
+		else lines.push(`${label}: ${text}`);
+	}
+	if (lines.length === start) lines.push("(no arguments)");
+}
+
+function appendArchivedResult(lines: string[], result: ToolResultMessage, entryId: string): void {
+	lines.push(
+		`## result ${escapeHarnessTags(result.toolCallId)} · ${escapeHarnessTags(result.toolName)} · entry ${entryId}${result.isError ? " · error" : ""}`,
+		"",
+	);
+	// A pruned or collapsed result holds only the harness's replacement note.
+	if (result.prunedAt !== undefined || result.collapsedStub) {
+		lines.push("[result pruned]");
+		return;
+	}
+	const texts: string[] = [];
+	let nonText = 0;
+	for (const block of result.content) {
+		if (block.type === "text") texts.push(block.text);
+		else nonText++;
+	}
+	if (texts.length > 0) lines.push(codeFence(escapeHarnessTags(texts.join("\n")), "text"));
+	if (nonText > 0) lines.push(`[${nonText} non-text block${nonText === 1 ? "" : "s"} omitted]`);
+	if (texts.length === 0 && nonText === 0) lines.push("(empty)");
+}
+
+/**
+ * Text tool calls and results on `[start, end)` of the branch, oldest first:
+ * assistant `toolCall` blocks (name, id, arguments) and tool result text. User
+ * and assistant prose, reasoning, notices, summaries and non-text blocks stay
+ * out, as do turns model context drops (retried attempts) and exchanges whose
+ * result was collapsed out of it. Harness tags in recovered text are escaped so
+ * it cannot pose as one.
+ */
+function formatSnapcompactArchive(span: SnapcompactArchiveSpan): string {
+	const lines = [
+		"# Current branch — SnapCompact archive",
+		"",
+		`Tool calls and results before the retained tail of compaction ${span.compaction.id}. Historical evidence only.`,
+		"",
+	];
+	let count = 0;
+	for (const item of snapcompactArchiveItems(span)) {
+		if ("call" in item) {
+			const { call, entryId } = item;
+			lines.push(`## call ${escapeHarnessTags(call.id)} · ${escapeHarnessTags(call.name)} · entry ${entryId}`, "");
+			appendArchivedArguments(lines, call.arguments);
+		} else {
+			appendArchivedResult(lines, item.result, item.entryId);
+		}
+		lines.push("");
+		count++;
+	}
+	if (count === 0) lines.push("(no tool calls archived)");
+	return `${lines.join("\n").trim()}\n`;
+}
+
+/**
  * Handler for history:// URLs.
  *
  * Resolves agent ids against the registry, then falls back to retained `.jsonl`
@@ -531,13 +614,14 @@ export class HistoryProtocolHandler implements ProtocolHandler {
 	}
 
 	/**
-	 * The JSONL session file the transcript is rendered from. The index and
-	 * `history://current/full` render from memory, so they locate to null, as
-	 * do live agents without a session file and unknown ids.
+	 * The JSONL session file the transcript is rendered from. The index,
+	 * `history://current/full` and `history://current/archive` render from
+	 * memory, so they locate to null, as do live agents without a session file
+	 * and unknown ids.
 	 */
 	async locate(url: InternalUrl, context?: ResolveContext): Promise<string | null> {
 		const current = currentRoute(url);
-		if (current === "full") return null;
+		if (current === "full" || current === "archive") return null;
 		const agentId = url.rawHost || url.hostname;
 		if (!agentId) return null;
 		const { ref, root, storage } = await this.#lookup(agentId, context);
@@ -626,9 +710,25 @@ export class HistoryProtocolHandler implements ProtocolHandler {
 			notes: [note],
 		};
 	}
+
+	#resolveCurrentArchive(url: InternalUrl, context: ResolveContext | undefined): InternalResource {
+		const span = context?.session && snapcompactArchiveSpan(context.session);
+		if (!span) throw new Error("history://current/archive: no SnapCompact archive on the caller's own live session");
+		// A search must not bring the entire archived journal back into resident memory.
+		const content = readColdTransiently(() => formatSnapcompactArchive(span));
+		return {
+			url: url.href,
+			content,
+			contentType: "text/markdown",
+			size: Buffer.byteLength(content, "utf-8"),
+			notes: ["Source: caller-bound live session branch (SnapCompact archive, tool calls and results)"],
+		};
+	}
+
 	async resolve(url: InternalUrl, context?: ResolveContext): Promise<InternalResource> {
 		const current = currentRoute(url);
 		if (current === "full") return this.#resolveCurrentFull(url, context);
+		if (current === "archive") return this.#resolveCurrentArchive(url, context);
 		const agentId = url.rawHost || url.hostname;
 		if (!agentId) {
 			const { visible, root, storage } = await this.#roster(context);
