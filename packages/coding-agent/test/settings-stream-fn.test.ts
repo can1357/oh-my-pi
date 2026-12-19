@@ -10,7 +10,11 @@ import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { bindEffects } from "@oh-my-pi/pi-coding-agent/config/registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { cfgProvidersMuseCodeStoreResponses } from "@oh-my-pi/pi-coding-agent/session/settings";
+import {
+	cfgProvidersKimiApiFormat,
+	cfgProvidersMuseCodeStoreResponses,
+	cfgThinkingBudgetsLow,
+} from "@oh-my-pi/pi-coding-agent/session/settings";
 import {
 	createSettingsAwareStreamFn,
 	resolveWebsocketPreference,
@@ -99,6 +103,35 @@ function replayedReasoningContext(producer: Model): Context {
 }
 
 describe("createSettingsAwareStreamFn", () => {
+	it("sends configured thinking budgets and Kimi format when the caller omits them", () => {
+		// Advisor reviews use this wrapper. Schema defaults must not ride along: an
+		// unset effort stays absent so the model keeps its own budget (Gemini 2.5 Pro
+		// high is 32,768 in the catalog, 16,384 in the settings default).
+		const settings = Settings.isolated({});
+		const { fn, calls } = captureBase();
+		const wrapped = createSettingsAwareStreamFn(settings, fn);
+
+		wrapped(stubModel, stubContext, { apiKey: "k" });
+		expect(calls[0]?.options?.thinkingBudgets).toBeUndefined();
+		expect(calls[0]?.options?.kimiApiFormat).toBeUndefined();
+
+		cfgThinkingBudgetsLow.set(settings, 777);
+		cfgProvidersKimiApiFormat.set(settings, "openai");
+		wrapped(stubModel, stubContext, undefined);
+		expect(calls[1]?.options?.thinkingBudgets).toEqual({ low: 777 });
+		expect(calls[1]?.options?.kimiApiFormat).toBe("openai");
+
+		// A caller-supplied value replaces the setting, including a zeroed cache-warm budget.
+		wrapped(stubModel, stubContext, { thinkingBudgets: { high: 0 }, kimiApiFormat: "anthropic" });
+		expect(calls[2]?.options?.thinkingBudgets).toEqual({ high: 0 });
+		expect(calls[2]?.options?.kimiApiFormat).toBe("anthropic");
+
+		cfgProvidersKimiApiFormat.set(settings, "auto");
+		wrapped(stubModel, stubContext, { thinkingBudgets: undefined });
+		expect(calls[3]?.options?.thinkingBudgets).toEqual({ low: 777 });
+		expect(calls[3]?.options?.kimiApiFormat).toBeUndefined();
+	});
+
 	it("keeps the WebSocket setting exclusive to Codex", () => {
 		for (const setting of ["auto", "on", "off"] as const) {
 			const settings = Settings.isolated({ "providers.openaiWebsockets": setting });
