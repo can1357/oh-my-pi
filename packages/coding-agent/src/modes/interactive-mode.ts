@@ -280,6 +280,7 @@ import { OAuthManualInputManager } from "./oauth-manual-input";
 import { formatPersistenceNotice } from "./persistence-failure";
 import { hintUsage } from "../utils/usage-counter";
 import {
+	getBackgroundJobs,
 	getInspectableSubagentCount,
 	getRunningSubagentBadgeAgentIds,
 	getRunningSubagentBadgeRegistry,
@@ -1017,13 +1018,11 @@ export class InteractiveMode implements InteractiveModeContext {
 		const pills = this.hud.pills;
 		const showAgents = cfgDisplayPinnedAgents.get(settings) !== "off";
 		pills.showAgents.set(showAgents);
-		pills.agentsRunning.set(showAgents ? this.#runningSubagentCount : 0);
+		pills.agentsRunning.set(showAgents ? this.#runningSubagentIds.size : 0);
 		pills.agentsInSession.set(showAgents ? this.#inspectableSubagentCount : 0);
 		this.#syncJobWidgetsListener();
-		const background = new Set<string>();
-		for (const job of this.session.getAsyncJobSnapshot()?.running ?? []) {
-			if (job.agentId === undefined) background.add(job.id);
-		}
+		const running = this.session.getAsyncJobSnapshot()?.running ?? [];
+		const background = new Set(getBackgroundJobs(running, this.#runningSubagentIds).map(job => job.id));
 		pills.jobsRunning.set(background.size);
 		pills.jobWidgets.set(this.session.getRunningJobWidgets().filter(entry => background.has(entry.id)));
 		this.statusLine.refreshJobs();
@@ -1725,7 +1724,8 @@ export class InteractiveMode implements InteractiveModeContext {
 	#traySyncTimer?: NodeJS.Timeout;
 	/** Active subagent descriptions the todo HUD last rendered with (joined). */
 	#todoHudSubagentKey: string | undefined;
-	#runningSubagentCount = 0;
+	/** The running subagents the badge counts. */
+	#runningSubagentIds: ReadonlySet<string> = new Set();
 	readonly #wordCompletion = new WordCompletionProvider(textPredictionBackend);
 	/** Bumped when state the composer hint reads may have changed. */
 	readonly #composerHintRevision = signal(0);
@@ -4232,10 +4232,10 @@ export class InteractiveMode implements InteractiveModeContext {
 			this.#agentRegistryUnsubscribe = registry.onChange(() => this.#scheduleObserverUiSync());
 		}
 		const agentIds = getRunningSubagentBadgeAgentIds(registry);
-		if (this.#runningSubagentCount !== agentIds.length) {
-			this.#runningSubagentCount = agentIds.length;
+		if (this.#runningSubagentIds.size !== agentIds.length) {
 			this.#composerHintRevision.set(this.#composerHintRevision.peek() + 1);
 		}
+		this.#runningSubagentIds = new Set(agentIds);
 		const inspectable = getInspectableSubagentCount(registry);
 		const inspectableChanged = inspectable !== this.#inspectableSubagentCount;
 		this.#inspectableSubagentCount = inspectable;
@@ -4268,7 +4268,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			return keys === undefined ? ASK_COMPOSER_HINT : [{ t: keys, s: "dim" }];
 		}
 		return resolveComposerHint({
-			runningAgents: this.#runningSubagentCount,
+			runningAgents: this.#runningSubagentIds.size,
 			focusedOnAgent: this.focusedAgentId !== undefined,
 			conversationStarted: this.viewSession.messages.length > 0,
 			keybindings: this.keybindings,

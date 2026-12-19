@@ -134,26 +134,46 @@ describe("InteractiveMode HUD pills", () => {
 
 	// An agent's task job draws a widget too; it belongs to the agents segment, so it neither makes nor grows the jobs segment.
 	it("counts and lists background jobs only, never a job that runs an agent", () => {
-		spyOn(h.session, "getAsyncJobSnapshot").mockReturnValue(
-			snapshot([
-				{ id: "bg_1", type: "bash", status: "running", label: "loadtest", startTime: 1 },
-				{ id: "Scout", type: "task", status: "running", label: "scout", startTime: 2, agentId: "Scout" },
-			]),
-		);
-		spyOn(h.session, "getRunningJobWidgets").mockReturnValue([
-			{ id: "bg_1", type: "bash", view: decode },
-			{ id: "Scout", type: "task", view: evalRun },
-		]);
-		const segment = jobsSegment()!;
-		expect(prop(segment, "title")).toBe("1 job running  /jobs\nbg_1  loadtest · decode — decode 186 tok/s ▲ 15%");
-		const card = prop(segment, "hovercard") as Described;
-		expect(card.c?.[0]?.c).toHaveLength(1);
+		const registry = AgentRegistry.global();
+		try {
+			registry.register({ id: "Scout", displayName: "Scout", kind: "sub", session: null, status: "running" });
+			h.mode.syncRunningSubagentBadge();
+			spyOn(h.session, "getAsyncJobSnapshot").mockReturnValue(
+				snapshot([
+					{ id: "bg_1", type: "bash", status: "running", label: "loadtest", startTime: 1 },
+					{ id: "Scout", type: "task", status: "running", label: "scout", startTime: 2, agentId: "Scout" },
+				]),
+			);
+			spyOn(h.session, "getRunningJobWidgets").mockReturnValue([
+				{ id: "bg_1", type: "bash", view: decode },
+				{ id: "Scout", type: "task", view: evalRun },
+			]);
+			const segment = jobsSegment()!;
+			expect(prop(segment, "title")).toBe("1 job running  /jobs\nbg_1  loadtest · decode — decode 186 tok/s ▲ 15%");
+			const card = prop(segment, "hovercard") as Described;
+			expect(card.c?.[0]?.c).toHaveLength(1);
 
+			spyOn(h.session, "getAsyncJobSnapshot").mockReturnValue(
+				snapshot([
+					{ id: "Scout", type: "task", status: "running", label: "scout", startTime: 2, agentId: "Scout" },
+				]),
+			);
+			spyOn(h.session, "getRunningJobWidgets").mockReturnValue([{ id: "Scout", type: "task", view: evalRun }]);
+			expect(jobsSegment()).toBeUndefined();
+		} finally {
+			registry.unregister("Scout");
+			h.mode.syncRunningSubagentBadge();
+		}
+	});
+
+	// The agents segment shows no running agent for it, so the jobs segment counts it, as the status line does.
+	it("counts a task job queued before its agent runs as a background job", () => {
+		h.mode.syncRunningSubagentBadge();
 		spyOn(h.session, "getAsyncJobSnapshot").mockReturnValue(
 			snapshot([{ id: "Scout", type: "task", status: "running", label: "scout", startTime: 2, agentId: "Scout" }]),
 		);
-		spyOn(h.session, "getRunningJobWidgets").mockReturnValue([{ id: "Scout", type: "task", view: evalRun }]);
-		expect(jobsSegment()).toBeUndefined();
+		spyOn(h.session, "getRunningJobWidgets").mockReturnValue([]);
+		expect(prop(jobsSegment(), "title")).toBe("1 job running  /jobs");
 	});
 
 	it("keeps a clickable idle agents segment after the last subagent finishes, and drops it once none remain", () => {
