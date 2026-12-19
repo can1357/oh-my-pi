@@ -23,4 +23,7 @@ rustc_sdk_env_file(
     }),
 )
 
-exports_files(["extract_pkg.py"])
+exports_files([
+    "availability.c",
+    "extract_pkg.py",
+])

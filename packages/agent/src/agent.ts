@@ -22,13 +22,14 @@ import {
 	type Tool,
 	type ToolChoice,
 	type ToolResultMessage,
+	type UserMessage,
 } from "@oh-my-pi/pi-ai";
 import type { Dialect } from "@oh-my-pi/pi-ai/dialect";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { openAIResponsesReplaysNativeHistory } from "@oh-my-pi/pi-ai/providers/openai-responses-state";
 import type { HarmonyAuditEvent } from "@oh-my-pi/pi-ai/utils/harmony-leak";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
-import { Laps, logger } from "@oh-my-pi/pi-utils";
+import { Laps, logger, prompt } from "@oh-my-pi/pi-utils";
 import {
 	AgentLoopError,
 	abortReasonText,
@@ -44,6 +45,7 @@ import {
 	unpairedToolCallTail,
 } from "./agent-loop";
 import { agentPauseGate } from "./pause";
+import lateToolResultPrompt from "./prompts/late-tool-result.md" with { type: "text" };
 import { filterProviderReplayMessages } from "./replay-policy";
 import { SentToolDefinitions } from "./sent-tool-definitions";
 import { sameToolSchemas, type WireTools, wireModelKey } from "./wire-tools";
@@ -88,6 +90,26 @@ function defaultConvertToLlm(messages: AgentMessage[]): Message[] {
 				m.role === "assistant" || m.role === "user" || m.role === "developer" || m.role === "toolResult",
 		),
 	);
+}
+
+/**
+ * The real result of a call a dispatched request already sent without one, as
+ * a message after the history: the call's slot keeps the placeholder the
+ * encoder synthesized there, so the sent bytes stay a prefix.
+ */
+function createLateToolResultMessage(result: ToolResultMessage): UserMessage {
+	const header = prompt.render(lateToolResultPrompt, {
+		toolName: result.toolName,
+		toolCallId: result.toolCallId,
+		isError: result.isError,
+	});
+	return {
+		role: "user",
+		content: [{ type: "text", text: header }, ...result.content],
+		synthetic: true,
+		attribution: "agent",
+		timestamp: result.timestamp,
+	};
 }
 
 function refreshToolChoiceForActiveTools(
@@ -270,6 +292,8 @@ export interface AgentOptions extends AgentToolCallingOptions {
 	 * Authoritative when set (like {@link serviceTierResolver}): replaces {@link dialect}.
 	 */
 	dialectResolver?: (model: Model) => Dialect | undefined;
+	/** Whether text the model writes may become a tool call: healed text calls and in-band dialects. On unless `false`; not sound. */
+	textToolCalls?: boolean;
 	/**
 	 * When owned tool calling is active and the model fabricates a tool result
 	 * mid-turn: `true` (default) aborts the provider request immediately; `false`
@@ -487,6 +511,8 @@ export class Agent {
 	#wireTools?: WireTools;
 	#dialect?: Dialect;
 	#dialectResolver?: (model: Model) => Dialect | undefined;
+	/** Whether text the model writes may become a tool call (`StreamOptions.textToolCalls`); applies from the next request. */
+	textToolCalls: boolean;
 	#abortOnFabricatedToolResult?: boolean;
 	#getToolChoice?: () => ToolChoiceDirective | undefined;
 	#onToolChoiceUnavailable?: () => void;
@@ -507,6 +533,15 @@ export class Agent {
 	#telemetry?: AgentLoopConfig["telemetry"];
 	#beforeQueuedMessageDequeueHooks = new Set<(signal?: AbortSignal) => Promise<void> | void>();
 	#beforeModelCallHooks = new Set<(signal: AbortSignal | undefined, context: AgentContext) => Promise<void> | void>();
+
+	/**
+	 * Tool calls a dispatched request carried without a result; each encoder
+	 * synthesized a placeholder in the call's slot. A real result arriving later
+	 * is delivered after the history instead ({@link #lateToolResultNotice}).
+	 */
+	#toolCallsSentUnresolved = new Set<string>();
+	/** One notice per late result, so its `message_start` and `message_end` carry the same object. */
+	#lateToolResultNotices = new WeakMap<ToolResultMessage, UserMessage>();
 
 	/** Buffered Cursor tool results with text length at time of call (for correct ordering) */
 	#cursorToolResultBuffer: CursorToolResultEntry[] = [];
@@ -611,6 +646,7 @@ export class Agent {
 		this.#pruneToolDescriptions = opts.pruneToolDescriptions === true;
 		this.#dialect = opts.dialect;
 		this.#dialectResolver = opts.dialectResolver;
+		this.textToolCalls = opts.textToolCalls !== false;
 		this.#abortOnFabricatedToolResult = opts.abortOnFabricatedToolResult;
 		this.#getToolChoice = opts.getToolChoice;
 		this.#onToolChoiceUnavailable = opts.onToolChoiceUnavailable;
@@ -724,7 +760,12 @@ export class Agent {
 		const pinned = this.#wireTools;
 		const model = this.#state.model;
 		if (!model || !pinned || pinned.modelKey !== wireModelKey(model)) return this.commitWireTools();
-		const options = this.#toolOptions(pinned.dialect);
+		// New names take the pinned head's intent mode and description pruning, so they match what it declares.
+		const options: NormalizeToolsOptions = {
+			...this.#toolOptions(pinned.dialect),
+			injectIntent: pinned.intentTracing,
+			pruneDescriptions: pinned.pruned,
+		};
 		const known = new Map<string, Tool>();
 		for (const tool of pinned.standby) known.set(tool.name, tool);
 		for (const tool of pinned.tools) known.set(tool.name, tool);
@@ -988,6 +1029,8 @@ export class Agent {
 	}
 
 	#ownedDialect(model: Model): Dialect | undefined {
+		// An in-band dialect turns the model's text into calls: only with text tool calls allowed.
+		if (!this.textToolCalls) return undefined;
 		return (
 			(this.#dialectResolver ? this.#dialectResolver(model) : this.#dialect) ??
 			resolveOwnedDialectFromEnv(Bun.env.PI_DIALECT)
@@ -1106,13 +1149,14 @@ export class Agent {
 			thinkingBudgets: this.#thinkingBudgets,
 			maxRetryDelayMs: this.#maxRetryDelayMs,
 			kimiApiFormat: this.#kimiApiFormat,
+			textToolCalls: this.textToolCalls,
 		};
 	}
 
 	/**
 	 * Assemble the provider Context for a side-channel (no-loop) request, mirroring
 	 * the main loop's prefix (system + normalized tools) so it shares the prompt
-	 * cache. Never touches the append-only log or the tool-choice queue. Owned/
+	 * cache. Never touches the tool-choice queue. Owned/
 	 * in-band dialect sessions stay tools-less (matching their no-native-tools wire
 	 * shape and avoiding tool-markup leakage). `llmMessages` is already converted
 	 * (and, in production, obfuscated) by the caller.
@@ -1450,6 +1494,10 @@ export class Agent {
 	}
 
 	emitExternalEvent(event: AgentEvent) {
+		if ((event.type === "message_start" || event.type === "message_end") && event.message.role === "toolResult") {
+			const notice = this.#lateToolResultNotice(event.message);
+			if (notice) event = { ...event, message: notice };
+		}
 		switch (event.type) {
 			case "message_start":
 			case "message_update":
@@ -1861,6 +1909,37 @@ export class Agent {
 
 	clearMessages() {
 		this.#state.messages.length = 0;
+		this.#toolCallsSentUnresolved.clear();
+	}
+
+	/** Records the tool calls a dispatched request sent without a result. */
+	#noteDispatchedContext(context: Context): void {
+		let resolved: Set<string> | undefined;
+		for (const message of context.messages) {
+			if (message.role === "toolResult") (resolved ??= new Set()).add(message.toolCallId);
+		}
+		for (const message of context.messages) {
+			if (message.role !== "assistant") continue;
+			for (const block of message.content) {
+				if (block.type === "toolCall" && !resolved?.has(block.id)) this.#toolCallsSentUnresolved.add(block.id);
+			}
+		}
+	}
+
+	/**
+	 * The message delivering `result` when a request already went out without it.
+	 * Appending the result itself would let the encoder pull it into the call's
+	 * slot, rewriting a message that request sent (mid-history when a user or
+	 * steering message followed the call) and breaking the prompt cache.
+	 */
+	#lateToolResultNotice(result: ToolResultMessage): UserMessage | undefined {
+		if (!this.#toolCallsSentUnresolved.has(result.toolCallId)) return undefined;
+		let notice = this.#lateToolResultNotices.get(result);
+		if (!notice) {
+			notice = createLateToolResultMessage(result);
+			this.#lateToolResultNotices.set(result, notice);
+		}
+		return notice;
 	}
 
 	/**
@@ -1910,6 +1989,7 @@ export class Agent {
 			this.#resolveRunningPrompt = undefined;
 		}
 		this.#state.messages.length = 0;
+		this.#toolCallsSentUnresolved.clear();
 		this.#state.isStreaming = false;
 		this.#state.streamMessage = null;
 		this.#state.pendingToolCalls.clear();
@@ -2211,6 +2291,7 @@ export class Agent {
 		let requestWire: { wire: WireTools | undefined } | undefined;
 		let firstRequestEffort = options?.firstRequestEffort;
 		const retryTail = firstRequestEffort ? lastContextMessage(this.#state.messages) : undefined;
+		const agent = this;
 		const config: AgentLoopConfig = {
 			...this.conversationStreamOptions(),
 			model,
@@ -2220,7 +2301,11 @@ export class Agent {
 			detachSignal: detachController.signal,
 			sessionId: this.#sessionId,
 			deadline: this.#deadline,
-			promptCacheKey: this.#promptCacheKey,
+			// Read at each model call: a host that commits a model switch in a before-model-call hook
+			// drops a key the switched request no longer shares before that request goes out.
+			get promptCacheKey() {
+				return agent.#promptCacheKey;
+			},
 			metadata: this.#metadataResolver ? undefined : this.#metadata,
 			metadataResolver: this.#metadataResolver,
 			preferWebsockets: this.#preferWebsockets,
@@ -2275,7 +2360,10 @@ export class Agent {
 			intentDescription: this.#intentDescription,
 			pruneToolDescriptions: this.#pruneToolDescriptions,
 			getPruneToolDescriptions: () => this.#pruneToolDescriptions,
-			onModelCallDispatch: () => this.#onModelCallDispatch?.(),
+			onModelCallDispatch: context => {
+				this.#noteDispatchedContext(context);
+				this.#onModelCallDispatch?.();
+			},
 			getWireTools: requested => {
 				if (!requestWire) return this.#wireToolsFor(requested);
 				const wire = requestWire.wire;
@@ -2283,11 +2371,12 @@ export class Agent {
 			},
 			dialect: this.#dialect,
 			getDialect: this.#dialectResolver,
+			textToolCalls: this.textToolCalls,
 			abortOnFabricatedToolResult: this.#abortOnFabricatedToolResult,
 			beforeToolCall: this.beforeToolCall ? (ctx, signal) => this.beforeToolCall?.(ctx, signal) : undefined,
 			afterToolCall: this.afterToolCall ? (ctx, signal) => this.afterToolCall?.(ctx, signal) : undefined,
 			transformAssistantMessage: this.transformAssistantMessage
-				? (message, signal) => this.transformAssistantMessage?.(message, signal)
+				? (message, signal, request) => this.transformAssistantMessage?.(message, signal, request)
 				: undefined,
 			transformAssistantMessagePreservesToolCalls: this.transformAssistantMessagePreservesToolCalls,
 			onAssistantMessageEvent: this.#onAssistantMessageEvent,
@@ -2370,6 +2459,13 @@ export class Agent {
 				if (event.type === "agent_end") {
 					const messages = event.messages.filter(m => this.#withdrawnMessages.get(m) !== loopAbortController);
 					if (messages.length < event.messages.length) event = { ...event, messages };
+				}
+				if (
+					(event.type === "message_start" || event.type === "message_end") &&
+					event.message.role === "toolResult"
+				) {
+					const notice = this.#lateToolResultNotice(event.message);
+					if (notice) event = { ...event, message: notice };
 				}
 				if (event.type === "turn_start") turnOpen = true;
 				if (event.type === "turn_end") turnOpen = false;

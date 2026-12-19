@@ -4,7 +4,7 @@
  * and host changes (focus, skip notice, the clock).
  */
 import { expect, test, vi } from "bun:test";
-import { nativeShell } from "../../helpers/native-shell";
+import { type NativeNode, nativeShell } from "../../helpers/native-shell";
 import { getBlob } from "@oh-my-pi/pi-tui/native/blobs";
 import type { TspEditorDecoration, TspSpan } from "@oh-my-pi/pi-wire";
 import { formatAtomChip } from "../../../src/atoms";
@@ -47,6 +47,11 @@ const marked = (from: number, count: number, text = "") =>
 const question = (n: number, after = "") =>
 	`<fieldset><legend>Question ${n}</legend>${choice("radio", `q${n}`, "a", `Q${n} first`, true)}${choice("radio", `q${n}`, "b", `Q${n} second`)}${after}</fieldset>`;
 const REGION = `<label>Region <select name="region"><option value="us">US</option><option value="eu">EU</option></select></label>`;
+
+function parentId({ id, parent }: NativeNode): string {
+	if (parent === null) throw new Error(`Expected ${id} to be nested in the native form`);
+	return parent;
+}
 
 interface FormTermOptions {
 	columns?: number;
@@ -194,14 +199,14 @@ test("switching native checkbox notes saves the draft without checking either bo
 	ui.send({ ev: "action", sf: ui.sf, id: leg.id, act: menu[0]! });
 	const note = ui.node("editor", "input");
 	ui.send({ ev: "edit", sf: ui.sf, id: note.id, from: 0, to: 0, len: 0, text: "repair", cursor: 6 });
-	expect(ui.get(list.id).c).toEqual([arm.id, leg.id, note.parent, other.id]);
+	expect(ui.get(list.id).c).toEqual([arm.id, leg.id, parentId(note), other.id]);
 	expect(ui.get(leg.id).p.actions).toBeUndefined();
 	expect(ui.get(arm.id).p.actions).toEqual({ menu: ["note"] });
 
 	// Another note's cue can arrive before the old editor's outside action.
 	ui.send({ ev: "action", sf: ui.sf, id: arm.id, act: "note" });
 	const armNote = ui.node("editor", "input");
-	expect(ui.get(list.id).c).toEqual([arm.id, armNote.parent, leg.id, other.id]);
+	expect(ui.get(list.id).c).toEqual([arm.id, parentId(armNote), leg.id, other.id]);
 	expect(ui.get(leg.id).p.detail).toEqual([{ s: "em", t: "repair" }]);
 	ui.send({ ev: "edit", sf: ui.sf, id: armNote.id, from: 0, to: 0, len: 0, text: "spare", cursor: 5 });
 	model.action("save-note", note.id);
@@ -244,7 +249,11 @@ test.each([
 	const open = (option: number) => {
 		ui.send({ ev: "action", sf: ui.sf, id: before[option]!, act: "note" });
 		const editor = ui.node("editor", "input");
-		expect(ui.get(list.id).c).toEqual([...before.slice(0, option + 1), editor.parent, ...before.slice(option + 1)]);
+		expect(ui.get(list.id).c).toEqual([
+			...before.slice(0, option + 1),
+			parentId(editor),
+			...before.slice(option + 1),
+		]);
 		expect(ui.surface().focus).toBe(editor.id);
 		return editor;
 	};
@@ -351,7 +360,7 @@ test("native Other, saved option notes and their folded previews retain the comp
 	ui.shell.dock.slot("ask").set(() => HtmlFormDialog({ model }));
 	ui.send({ ev: "select", sf: ui.sf, id: ui.node("list", "f0").id, item: ui.node("item", "other").id });
 	model.attachImage(NATIVE_IMAGE, { width: 1, height: 1 });
-	expectNativeImageEditor(ui.node("input").p, "");
+	expectNativeImageEditor(ui.node("editor", "other/input").p, "");
 	expectNativeImageSpans(ui.node("item", "other").p.label);
 
 	const option = ui.node("item", "o0");
@@ -416,6 +425,26 @@ test("terminal: a table wider than the dialog wraps every cell in its column ins
 		"│ decision forms often do                        covers it                     │",
 		"│                                                Second line                   │",
 	]);
+});
+
+test("terminal: a <pre> line wider than the dialog wraps in full instead of ending in …", () => {
+	const draft =
+		"Thanks for the report. The migration rewrites every row of the ledger table and locks writes for about forty minutes, so we will run it during the weekend window instead of tonight.";
+	const painted = rows(
+		`<form><pre>${draft}\n  indented short line</pre>${choice("radio", "a", "x", "OK", true)}</form>`,
+		60,
+	).map(row => stripEscapes(row).replace(/^│|│$/g, "").trimEnd());
+	expect(painted.join("\n")).not.toContain("…");
+	const pre = painted.slice(painted.findIndex(row => row.includes("Thanks")));
+	const end = pre.findIndex(row => row.includes("indented short line"));
+	expect(
+		pre
+			.slice(0, end)
+			.map(row => row.trim())
+			.join(" "),
+	).toBe(draft);
+	// A line that fits keeps its own leading spaces under the block's indent.
+	expect(pre[end]).toBe("     indented short line");
 });
 
 test.each([
