@@ -48,7 +48,7 @@ The tool refuses with a `ToolError` that states the reason when:
 
 An accepted request runs even with Auto-Compact or mid-turn compaction turned off, and when the turn ends in the same batch. A failed run shows a warning notice; a request that finds nothing eligible changes nothing.
 
-Advisors do not get the tool: they borrow the primary's journal, and only the session that owns a journal runs its shakes.
+Advisors do not get the tool: they borrow the primary's journal, and only the session that owns a journal runs its shakes. Eval cells cannot call it either: the session runs a shake from a direct `shake` tool result, which a `tool.shake()` call inside a cell does not produce.
 
 ## Per-agent configuration
 

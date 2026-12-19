@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added an opt-in `shake` tool the agent can call to drop old tool output, thinking or images from its own context: `compaction.shakeTool.enabled` turns it on, `compaction.shakeTool.minContextPercent` and `compaction.shakeTool.cooldownTurns` limit when it is accepted, and `task.agentShakeToolOverrides` sets all three per agent ([#23057](https://github.com/can1357/oh-my-pi/pull/23057) by [@Samyazz](https://github.com/Samyazz)).
+
 ## [19.8.4] - 2026-12-19
 
 ### Changed
@@ -194,9 +198,6 @@
 - Composer predictions, `/btw`, recaps, handoff, and auto-learn now reuse the conversation's prompt cache in Persistent mode without inheriting its deadline, even when extensions rewrite context. Side requests honor the conversation's thinking budgets, Kimi API format, and sampling settings. Handoff keeps the active system prompt and reasoning effort, and auto-learn preserves mid-session reasoning effort changes on GPT-6 Codex. With External Thinking enabled, side requests and native compaction keep native reasoning disabled; native compaction also respects conversation reasoning effort and configured thinking budgets ([#22767](https://github.com/can1357/oh-my-pi/issues/22767)).
 - In Persistent mode, `/fork`, cut forks, and `/tan` clones preserve the conversation's request settings so their first request can reuse its prompt cache.
 - Todo replanning no longer replaces a session title with an example copied from the title-generation prompt.
-### Added
-
-- Added an opt-in `shake` tool the agent can call to drop old tool output, thinking or images from its own context: `compaction.shakeTool.enabled` turns it on, `compaction.shakeTool.minContextPercent` and `compaction.shakeTool.cooldownTurns` limit when it is accepted, and `task.agentShakeToolOverrides` sets all three per agent ([#23057](https://github.com/can1357/oh-my-pi/pull/23057) by [@Samyazz](https://github.com/Samyazz)).
 
 ## [19.7.0] - 2026-12-15
 
