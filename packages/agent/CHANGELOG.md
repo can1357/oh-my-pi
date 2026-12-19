@@ -25,6 +25,9 @@
 - Reduced prompt-cache invalidations when a tool result arrives after a model request has already been sent. Late results are appended to the conversation rather than replacing the placeholder in the cached prefix.
 - Fixed OpenAI remote compaction so it can still trim an oversized tool result when the tool configuration or reasoning effort changes immediately afterward ([#22950](https://github.com/can1357/oh-my-pi/pull/22950) by [@will-bogusz](https://github.com/will-bogusz)).
 
+### Added
+
+- Added optional run-owner tokens to `prompt()` and `continue()` and exposed the active run's token as `AgentState.runOwner`, so hosts can attribute continuations to their originating dispatch ([#19316](https://github.com/can1357/oh-my-pi/pull/19316) by [@eggpeat](https://github.com/eggpeat))
 ## [19.6.1] - 2026-12-14
 
 ### Fixed
