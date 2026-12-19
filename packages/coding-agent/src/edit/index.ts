@@ -287,7 +287,8 @@ function toPerFileResult(
 	if (
 		inputSandboxRoots &&
 		!extractUriScheme(unwrapEditTarget(file.displayPath)) &&
-		!inputSandboxRoots.some(root => pathIsWithin(root, file.path))
+		// A move or deletion has already removed the source; its parent may be a symlink.
+		!inputSandboxRoots.some(root => pathIsWithin(root, file.path, { throughMissing: true }))
 	) {
 		meta.sourcePath(file.displayPath);
 	}
@@ -428,7 +429,6 @@ interface InspectedArgs {
 interface OpenEditSession {
 	native: EditSession;
 	resolveContext: ResolveContext;
-	sandboxRoots: readonly string[];
 	/** The arguments as far as they are known (partial while streaming), as JSON for {@link editInspect}. */
 	argsJson: () => string;
 	/** The authoritative arguments the native session finished with, used to detect pre-execution rewrites. */
@@ -911,7 +911,11 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 
 		// Direct calls already name their path, which may differ from the display path (`[a.txt]` vs `a.txt`).
 		// Magic's internal replace calls come from a single input-only request.
-		const inputSandboxRoots = "input" in params || this.#magic ? current.sandboxRoots : undefined;
+		// The sandbox can move between a streamed preview and execution.
+		const inputSandboxRoots =
+			"input" in params || this.#magic
+				? InternalUrlRouter.instance().sandboxRoots(current.resolveContext)
+				: undefined;
 		const details = aggregateDetails(outcome.files, this.mode, inputSandboxRoots, checkoutNotices);
 		// Rejected operations beside applied ones: the result is an error,
 		// though its diff landed.
@@ -1025,18 +1029,19 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 		onPreview?: (error: Error | null, batch: EditPreviewBatch) => void,
 	): OpenEditSession {
 		const resolveContext = sessionResolveContext(this.session, { signal });
-		const policy = this.#policy(rawInput, resolveContext);
 		const call: EditCall = {
 			resolveContext,
-			sandboxRoots: policy.planWritableRoots,
 			argsJson: () => "{}",
 			argsVersion: 0,
 			applying: false,
 			fetched: new Map(),
 			deferred: new Set(),
 		};
-		const native = new EditSession(getEditStore(this.session), policy, onPreview, (_error, url) =>
-			this.#resolveUrl(url, call),
+		const native = new EditSession(
+			getEditStore(this.session),
+			this.#policy(rawInput, resolveContext),
+			onPreview,
+			(_error, url) => this.#resolveUrl(url, call),
 		);
 		return Object.assign(call, { native });
 	}
