@@ -66,8 +66,12 @@ import { AutoLearnController, buildAutoLearnInstructions } from "./autolearn/con
 import { createAutoresearchExtension } from "./autoresearch";
 import { loadCapability, reset as resetCapabilities } from "./capability";
 import {
+	getActiveRules,
+	getActiveRulesGeneration,
+	getActiveRulesPublisher,
 	MAIN_AGENT_RULE_NAME,
 	type Rule,
+	restoreActiveRules,
 	ruleCapability,
 	setActiveRules,
 	SUB_AGENT_RULE_NAME,
@@ -170,11 +174,15 @@ import {
 } from "./extensibility/skill-descriptions";
 import { resolvePath } from "./extensibility/utils";
 import {
+	getActiveSkills,
+	getActiveSkillsGeneration,
+	getActiveSkillsPublisher,
 	type LoadSkillsOptions,
 	loadSkillPath,
 	loadSkills as loadSkillsInternal,
 	type Skill,
 	type SkillWarning,
+	restoreActiveSkills,
 	setActiveSkills,
 	withExplicitSkills,
 } from "./extensibility/skills";
@@ -2861,6 +2869,46 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 	let session!: AgentSession;
 	let hasSession = false;
 	let hasRegistered = false;
+	/** This session's identity as the publisher of the process-wide skill and rule lists. */
+	const listsPublisher = {};
+	/** The lists, with their publishers, that this session replaced when it published its own; undefined once handed back. */
+	let replacedLists:
+		| {
+				skills: {
+					value: readonly Skill[];
+					publisher: object | undefined;
+					generationBefore: number;
+					generationAfter: number;
+				};
+				rules: {
+					value: readonly Rule[];
+					publisher: object | undefined;
+					generationBefore: number;
+					generationAfter: number;
+				};
+		  }
+		| undefined;
+	/**
+	 * Puts back each list this session replaced, with its publisher, only while the generation assigned to this
+	 * session's first publish of that list is still current, so a hand-back never overwrites a publish another session
+	 * made later. Runs once: when the session ends, or its startup fails after it published its lists.
+	 */
+	const handBackLists = (): void => {
+		if (!replacedLists) return;
+		const { skills, rules } = replacedLists;
+		replacedLists = undefined;
+		// Only an exact undo: a list goes back only while its latest publish is still the session's own (the generation
+		// it was assigned is still current), so a hand-back never overwrites a publish another session made later.
+		if (getActiveSkillsGeneration() === skills.generationAfter) {
+			restoreActiveSkills(skills.value, skills.publisher, skills.generationBefore);
+		}
+		if (getActiveRulesGeneration() === rules.generationAfter) {
+			restoreActiveRules(rules.value, rules.publisher, rules.generationBefore);
+		}
+	};
+	// Startup cleanup shares this count with the dispose wrapper: it must not hand lists back while another call is
+	// still running the session's shutdown hooks.
+	let disposeCallsInFlight = 0;
 	const restrictToolNames = options.restrictToolNames === true;
 	// Unrestricted sessions always admit extension tools; restricted ones only on opt-in.
 	const allowRestrictedExtensionTools = restrictToolNames && options.allowRestrictedExtensionTools === true;
@@ -3293,12 +3341,24 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// parent's ArtifactManager) so one lookup hits everything.
 		const getArtifactsDir = () => sessionManager.getArtifactsDir();
 		if (!options.parentTaskPrefix) {
-			setActiveSkills(skills);
+			// Put back when the session ends or its startup fails (`handBackLists`), but only as an exact undo.
+			const prevSkills = { value: getActiveSkills(), publisher: getActiveSkillsPublisher() };
+			const prevRules = { value: getActiveRules(), publisher: getActiveRulesPublisher() };
+			const skillsGenerationBefore = getActiveSkillsGeneration();
+			const rulesGenerationBefore = getActiveRulesGeneration();
+			const skillsGenerationAfter = setActiveSkills(skills, listsPublisher);
 			// Include TTSR rules so `rule://<name>` can resolve them too. They are
 			// registered with the manager and bucketed out before rulebook/always,
 			// so without this a TTSR-only rule (e.g. a triggered builtin) is not
 			// addressable and `rule://` reports "Available: none".
-			setActiveRules([...rulebookRules, ...alwaysApplyRules, ...ttsrManager.getRules()]);
+			const rulesGenerationAfter = setActiveRules(
+				[...rulebookRules, ...alwaysApplyRules, ...ttsrManager.getRules()],
+				listsPublisher,
+			);
+			replacedLists = {
+				skills: { ...prevSkills, generationBefore: skillsGenerationBefore, generationAfter: skillsGenerationAfter },
+				rules: { ...prevRules, generationBefore: rulesGenerationBefore, generationAfter: rulesGenerationAfter },
+			};
 			if (asyncJobManager && !AsyncJobManager.instance()) AsyncJobManager.setInstance(asyncJobManager);
 		}
 		const localProtocolOptions = options.localProtocolOptions ?? {
@@ -4945,7 +5005,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				toolSession.rules = ruleItems;
 				toolSession.activeRules = nextActiveRules;
 				if (!options.parentTaskPrefix) {
-					setActiveRules(nextActiveRules);
+					setActiveRules(nextActiveRules, listsPublisher);
 				}
 			}
 			const memoryBackend = restrictToolNames ? undefined : await resolveMemoryBackend(settings);
@@ -6194,6 +6254,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			evalToolSession: toolSession,
 			customCommands: customCommandsResult.commands,
 			skills,
+			listsPublisher,
 			initialSkillVisibility: options.initialSkillVisibility,
 			explicitSkills,
 			mcpNamespaces,
@@ -6821,7 +6882,14 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		{
 			const originalDispose = session.dispose.bind(session);
 			let tinyClientReleased = false;
+			// The hand-back belongs to the one dispose call that starts the shared teardown (`originalDispose`): it
+			// runs once that teardown settles, so the session's `session_shutdown` hooks resolve its own lists even
+			// while an overlapping call fails. A call that fails before any teardown started hands back only when no
+			// other call is still on its way to one; calls in flight are counted for that.
+			let teardownStarted = false;
 			session.dispose = async (disposeOptions?: AgentSessionDisposeOptions) => {
+				disposeCallsInFlight++;
+				let startsTeardown = false;
 				try {
 					// Reject new session work (eval starts) the moment disposal
 					// begins — the lifecycle await below opens an async gap before
@@ -6845,8 +6913,18 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 						await vibeRegistry.suspendScope(vibeRegistry.ownerScope(vibeParentSession), scopedAsyncJobManager);
 						await AgentLifecycleManager.global().dispose();
 					}
+					if (!teardownStarted) {
+						teardownStarted = true;
+						startsTeardown = true;
+					}
 					await originalDispose(disposeOptions);
 				} finally {
+					disposeCallsInFlight--;
+					// The call that started the teardown, once it settled; else, with no teardown started or coming, the
+					// last call out once the session is marked disposed. A disposal refused before that keeps the lists.
+					if (startsTeardown || (!teardownStarted && disposeCallsInFlight === 0 && session.isDisposed)) {
+						handBackLists();
+					}
 					// The tiny-model client is a process singleton shared by every session.
 					// Only the session that owns process state drops its connections, once:
 					// that fails every request still in flight, and a repeat dispose must not
@@ -7335,6 +7413,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			logger.warn("Failed to clean up createAgentSession resources after startup error", {
 				error: cleanupError instanceof Error ? cleanupError.message : String(cleanupError),
 			});
+		} finally {
+			// A concurrent dispose owns the hand-back while it is still in flight, including its shutdown hooks.
+			if (disposeCallsInFlight === 0) handBackLists();
 		}
 		throw error;
 	}

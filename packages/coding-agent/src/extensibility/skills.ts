@@ -251,6 +251,14 @@ function resolveCollision(
 }
 
 let activeSkills: readonly Skill[] = [];
+/** Who published {@link activeSkills}: a session's token, or undefined when no session named itself. */
+let activeSkillsPublisher: object | undefined;
+/**
+ * Rises by one at each publisher change to {@link activeSkills}, and falls only when a session's hand-back restores the
+ * generation its publish displaced ({@link restoreActiveSkills}). A hand-back runs only while this still equals the
+ * generation the session's own {@link setActiveSkills} returned, so only the latest publish is ever undone.
+ */
+let activeSkillsGeneration = 0;
 
 /**
  * Process-global snapshot of skills the active session loaded.
@@ -260,14 +268,39 @@ export function getActiveSkills(): readonly Skill[] {
 	return activeSkills;
 }
 
-/** Replace the active skill snapshot. Called once per top-level session. */
-export function setActiveSkills(value: readonly Skill[]): void {
+/** Who published the active skill snapshot ({@link setActiveSkills}); undefined when the publisher named none. */
+export function getActiveSkillsPublisher(): object | undefined {
+	return activeSkillsPublisher;
+}
+
+/** The generation of the active skill snapshot ({@link setActiveSkills}). */
+export function getActiveSkillsGeneration(): number {
+	return activeSkillsGeneration;
+}
+
+/**
+ * Replace the active skill snapshot. `publisher` identifies the session that publishes it, if any; a change of
+ * publisher advances the generation. Returns the generation this publish was assigned.
+ */
+export function setActiveSkills(value: readonly Skill[], publisher?: object): number {
+	if (publisher !== activeSkillsPublisher) activeSkillsGeneration++;
 	activeSkills = value;
+	activeSkillsPublisher = publisher;
+	return activeSkillsGeneration;
+}
+
+/** Restore a skill snapshot a session's hand-back displaced: value, publisher and generation together. */
+export function restoreActiveSkills(value: readonly Skill[], publisher: object | undefined, generation: number): void {
+	activeSkills = value;
+	activeSkillsPublisher = publisher;
+	activeSkillsGeneration = generation;
 }
 
 /** Reset the active skill snapshot. Test-only. */
 export function resetActiveSkillsForTests(): void {
 	activeSkills = [];
+	activeSkillsPublisher = undefined;
+	activeSkillsGeneration = 0;
 }
 
 /**

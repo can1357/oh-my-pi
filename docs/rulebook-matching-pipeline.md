@@ -257,6 +257,8 @@ This is advisory/contextual: prompt text asks the model to read applicable rules
 setActiveRules([...rulebookRules, ...alwaysApplyRules, ...ttsrManager.getRules()]);
 ```
 
+When the session ends, or its startup fails after this install, it puts back each snapshot it replaced, but only while that snapshot's generation (a counter that rises at each change of publisher) is still the one assigned to its own install. A hand-back never overwrites a publish another session made later.
+
 Implications:
 
 - `rule://<name>` resolves against **rulebookRules**, **alwaysApplyRules**, and **registered TTSR rules**.
