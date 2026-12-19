@@ -125,6 +125,7 @@ import type { ConfiguredThinkingLevel } from "../../utils/render-utils";
 import { canonicalizeMessage } from "../../session/transcript/thinking-display";
 import { createAcpClientBridge } from "./acp-client-bridge";
 import {
+	buildUserMessageChunks,
 	extractAssistantMessageText,
 	mapAgentSessionEventToAcpSessionUpdates,
 	normalizeReplayToolArguments,
@@ -3352,12 +3353,7 @@ export class AcpAgent implements Agent {
 			message.role === "user" ||
 			((message.role === "custom" || message.role === "hookMessage") && message.display === true)
 		) {
-			return this.#wrapReplayContent(
-				sessionId,
-				this.#extractReplayContent(message.content, undefined),
-				"user_message_chunk",
-				crypto.randomUUID(),
-			);
+			return buildUserMessageChunks(sessionId, message.content);
 		}
 		if (
 			message.role === "toolResult" &&
@@ -3383,12 +3379,7 @@ export class AcpAgent implements Agent {
 			message.role === "pythonExecution" ||
 			message.role === "compactionSummary"
 		) {
-			return this.#wrapReplayContent(
-				sessionId,
-				this.#extractReplayContent(message.content, undefined),
-				"user_message_chunk",
-				crypto.randomUUID(),
-			);
+			return buildUserMessageChunks(sessionId, message.content);
 		}
 		return [];
 	}
@@ -3537,53 +3528,6 @@ export class AcpAgent implements Agent {
 		}
 		const value = (details as { path?: unknown }).path;
 		return typeof value === "string" && value.length > 0 ? { path: value } : {};
-	}
-
-	#wrapReplayContent(
-		sessionId: string,
-		content: PromptRequest["prompt"],
-		kind: "agent_message_chunk" | "user_message_chunk",
-		messageId: string,
-	): SessionNotification[] {
-		return content.map(block => ({
-			sessionId,
-			update: {
-				sessionUpdate: kind,
-				content: block,
-				messageId,
-			},
-		}));
-	}
-
-	#extractReplayContent(content: unknown, errorMessage: string | undefined): PromptRequest["prompt"] {
-		const replay: PromptRequest["prompt"] = [];
-		// Stored prompts and extension messages may use a plain string instead of blocks.
-		if (typeof content === "string") {
-			if (content.length > 0) replay.push({ type: "text", text: content });
-		} else if (Array.isArray(content)) {
-			for (const item of content) {
-				if (typeof item !== "object" || item === null || !("type" in item)) {
-					continue;
-				}
-				if (item.type === "text" && "text" in item && typeof item.text === "string" && item.text.length > 0) {
-					replay.push({ type: "text", text: item.text });
-					continue;
-				}
-				if (
-					item.type === "image" &&
-					"data" in item &&
-					"mimeType" in item &&
-					typeof item.data === "string" &&
-					typeof item.mimeType === "string"
-				) {
-					replay.push({ type: "image", data: item.data, mimeType: item.mimeType });
-				}
-			}
-		}
-		if (replay.length === 0 && errorMessage) {
-			replay.push({ type: "text", text: errorMessage });
-		}
-		return replay;
 	}
 
 	async #configureExtensions(record: ManagedSessionRecord): Promise<void> {
