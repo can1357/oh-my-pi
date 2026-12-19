@@ -4,9 +4,10 @@
 // its own `<rules>` entry lost omp's system prompt from the second turn on.
 import { describe, expect, it } from "bun:test";
 import { buildGrpcRequest } from "@oh-my-pi/pi-ai/providers/cursor";
+import { NON_AUDIO_PLACEHOLDER, NON_VIDEO_PLACEHOLDER } from "@oh-my-pi/pi-ai/providers/vision-guard";
 import type { AssistantMessage, Context, Message, Model } from "@oh-my-pi/pi-ai/types";
 import * as proto from "@oh-my-pi/pi-catalog/discovery/cursor-proto";
-import { create } from "@oh-my-pi/pi-catalog/discovery/protobuf";
+import { create, fromBinary } from "@oh-my-pi/pi-catalog/discovery/protobuf";
 import { modelFixture } from "./helpers/uai9";
 
 const model: Model<"cursor-agent"> = modelFixture({
@@ -107,5 +108,56 @@ describe("cursor system prompt on history-bearing roots", () => {
 		expect(rebuilt.conversationState.summaryArchive).toBeUndefined();
 		expect(rebuilt.conversationState.summaryArchives).toEqual([]);
 		expect(rebuilt.conversationState.selfSummaryCount).toBe(0);
+	});
+
+	it("routes active video-only and text+audio prompts through userMessageAction with omission placeholders", async () => {
+		const videoOnly = await buildGrpcRequest(
+			model,
+			{
+				messages: [
+					{
+						role: "user",
+						content: [{ type: "video_data", data: "VklERU8=", mimeType: "video/mp4" }],
+						timestamp: 1,
+					},
+				],
+			},
+			undefined,
+			{ conversationId: `video-${crypto.randomUUID()}`, blobStore: new Map() },
+		);
+		const videoRun = fromBinary(proto.AgentClientMessageSchema, videoOnly.requestBytes).message;
+		expect(videoRun.case).toBe("runRequest");
+		if (videoRun.case === "runRequest") {
+			expect(videoRun.value.action?.action.case).toBe("userMessageAction");
+			if (videoRun.value.action?.action.case === "userMessageAction") {
+				expect(videoRun.value.action.action.value.userMessage?.text).toBe(NON_VIDEO_PLACEHOLDER);
+			}
+		}
+
+		const textPlusAudio = await buildGrpcRequest(
+			model,
+			{
+				messages: [
+					{
+						role: "user",
+						content: [
+							{ type: "text", text: "Listen" },
+							{ type: "audio", data: "QVVESU8=", mimeType: "audio/mpeg" },
+						],
+						timestamp: 1,
+					},
+				],
+			},
+			undefined,
+			{ conversationId: `audio-${crypto.randomUUID()}`, blobStore: new Map() },
+		);
+		const audioRun = fromBinary(proto.AgentClientMessageSchema, textPlusAudio.requestBytes).message;
+		expect(audioRun.case).toBe("runRequest");
+		if (audioRun.case === "runRequest") {
+			expect(audioRun.value.action?.action.case).toBe("userMessageAction");
+			if (audioRun.value.action?.action.case === "userMessageAction") {
+				expect(audioRun.value.action.action.value.userMessage?.text).toBe(`Listen\n${NON_AUDIO_PLACEHOLDER}`);
+			}
+		}
 	});
 });

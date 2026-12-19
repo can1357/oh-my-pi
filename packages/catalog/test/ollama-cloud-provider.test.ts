@@ -119,6 +119,13 @@ describe("ollama-cloud provider support", () => {
 			name: "Qwen 3 32B",
 			input: ["text", "image"],
 		});
+		expect(
+			(
+				await discover([{ name: "qwen3-omni:cloud" }], () => ({
+					capabilities: ["completion", "vision", "audio", "video"],
+				}))
+			).models[0]?.input,
+		).toEqual(["text", "image"]);
 	});
 
 	test("applies rule-owned effort ladders to discovered thinking models", async () => {
@@ -180,6 +187,13 @@ describe("ollama-cloud provider support", () => {
 				.map(model => model.id)
 				.sort(),
 		);
+	});
+
+	test("caps cross-provider reference input fallback to text and image on unbundled /api/show 404", async () => {
+		const { models } = await discover(["gemini-3-pro-preview"], () => new Response(null, { status: 404 }));
+		const model = models.find(candidate => candidate.id === "gemini-3-pro-preview");
+		expect(model?.input).toEqual(["text", "image"]);
+		expect(buildModel(model!).input).toEqual(["text", "image"]);
 	});
 
 	test("streams native chat responses with thinking, text, and usage mapping", async () => {

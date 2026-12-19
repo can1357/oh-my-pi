@@ -106,6 +106,7 @@ export function createAnthropicFileClient(
 
 	return {
 		provider: "anthropic",
+		supportedMediaTypes: ["image"],
 		async upload(request: ProviderFileUploadRequest): Promise<ProviderFileHandle> {
 			const headers = requestHeaders(credential);
 			const form = new FormData();

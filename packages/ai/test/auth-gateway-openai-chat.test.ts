@@ -184,6 +184,27 @@ describe("auth-gateway openai-chat: parseRequest", () => {
 		]);
 	});
 
+	it("forwards input_audio parts as audio content instead of dropping the recording", () => {
+		const parsed = parseRequest({
+			model: "gemini",
+			messages: [
+				{
+					role: "user",
+					content: [
+						{ type: "text", text: "transcribe" },
+						{ type: "input_audio", input_audio: { data: "bXAz", format: "mp3" } },
+						{ type: "input_audio", input_audio: { data: "d2F2", format: "wav" } },
+					],
+				},
+			],
+		});
+		expect(parsed.context.messages[0]?.content).toEqual([
+			{ type: "text", text: "transcribe" },
+			{ type: "audio", data: "bXAz", mimeType: "audio/mpeg" },
+			{ type: "audio", data: "d2F2", mimeType: "audio/wav" },
+		]);
+	});
+
 	it("rejects raw explicit prompt-cache controls instead of silently dropping them", () => {
 		for (const body of [
 			{ messages: [{ role: "user", content: "hi" }], prompt_cache_options: { mode: "explicit", ttl: "30m" } },

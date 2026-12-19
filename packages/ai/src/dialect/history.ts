@@ -2,12 +2,13 @@ import type {
 	Api,
 	AssistantMessage,
 	Context,
-	ImageContent,
+	MediaContent,
 	Message,
 	Model,
 	TextContent,
 	ToolCall,
 	ToolResultMessage,
+	UserContentBlock,
 } from "../types";
 import { breakRenderedEncoderTokens, defuseInbandMessages } from "../utils/tool-markup-defuse";
 import { getDialectDefinition } from "./factory";
@@ -65,13 +66,17 @@ function encodeAssistantMessage(
 
 function encodeToolResults(results: readonly ToolResultMessage[], definition: DialectDefinition): Message {
 	const dialectResults: DialectToolResult[] = [];
-	const images: ImageContent[] = [];
+	const media: MediaContent[] = [];
 	for (let index = 0; index < results.length; index++) {
 		const result = results[index]!;
 		let text = "";
 		for (const block of result.content) {
 			if (block.type === "text") text += block.text;
-			else if (block.type === "image") images.push(block);
+			else if (block.type === "image" || block.type === "audio" || block.type === "video_data") media.push(block);
+			else if (block.type === "video") {
+				if (block.preview) media.push(block.preview);
+				else text += `[${block.mimeType} video]`;
+			}
 		}
 		dialectResults.push({
 			id: result.toolCallId,
@@ -81,9 +86,6 @@ function encodeToolResults(results: readonly ToolResultMessage[], definition: Di
 			isError: result.isError,
 		});
 	}
-	const content: (TextContent | ImageContent)[] = [
-		{ type: "text", text: definition.renderToolResults(dialectResults) },
-		...images,
-	];
+	const content: UserContentBlock[] = [{ type: "text", text: definition.renderToolResults(dialectResults) }, ...media];
 	return { role: "user", content, timestamp: results[0]?.timestamp ?? Date.now() };
 }

@@ -492,6 +492,8 @@ function normalizeInputModalities(inputModalities: unknown): ("text" | "image" |
 		return ["text", "image"];
 	}
 
+	// `video` is never mapped: the Codex transport sends no inline video and rejects `video_read`, so
+	// advertising it would let users pick a model whose video only ever arrives as a preview.
 	const canonical: ("text" | "image" | "audio")[] = ["text", "image", "audio"];
 	return canonical.filter(modality => set.has(modality));
 }
