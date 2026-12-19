@@ -5,6 +5,7 @@
 ### Fixed
 
 - Fixed `planProgressiveShake` with `targetTokens` so it now drops thinking content immediately after dead weight, and drops protected-tail thinking before compacting tail tool results, regardless of any relevance score assigned by a ranker.
+- Fixed continuing a run after a `!!` command or other context-excluded message skipping unanswered tool calls ([#23490](https://github.com/can1357/oh-my-pi/pull/23490) by [@eggpeat](https://github.com/eggpeat))
 
 ## [19.8.3] - 2026-12-19
 
@@ -13,9 +14,6 @@
 - Fixed compaction cutting at or counting context-excluded messages, and allowed `$` Python executions to start retained turns ([#23370](https://github.com/can1357/oh-my-pi/pull/23370) by [@eggpeat](https://github.com/eggpeat))
 - Fixed the README quick start and examples so they use the published agent and catalog packages ([#19192](https://github.com/can1357/oh-my-pi/pull/19192) by [@eggpeat](https://github.com/eggpeat))
 - Compaction and handoff summarization now keep the provider's error classification, so a context-overflow error shrinks the summary window instead of aborting the compaction ([#23376](https://github.com/can1357/oh-my-pi/pull/23376) by [@eggpeat](https://github.com/eggpeat))
-### Fixed
-
-- Fixed continuing a run after a `!!` command or other context-excluded message skipping unanswered tool calls ([#23490](https://github.com/can1357/oh-my-pi/pull/23490) by [@eggpeat](https://github.com/eggpeat))
 
 ## [19.7.0] - 2026-12-15
 
