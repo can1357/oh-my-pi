@@ -51,6 +51,7 @@ import {
 import { AUTO_THINKING, shouldDisableReasoning, toReasoningEffort } from "../thinking/levels";
 import { type ConfiguredThinkingLevel } from "../utils/render-utils";
 import type { JsStatusEvent } from "./js/shared/types";
+import { resolveSessionHandleScope } from "./session-id";
 
 import { cfgDisabledProviders } from "../config/model-settings";
 import { journalCompletion } from "../session/model-usage-journal";
@@ -110,6 +111,7 @@ export interface CompletionAttempt {
 /** Process-local state retained for one eval completion handle. */
 export interface CompletionHandleEntry {
 	ownerId: string;
+	sessionScope: string;
 	controller: AbortController;
 	promise: Promise<void>;
 	settled: boolean;
@@ -139,9 +141,10 @@ export function getCompletionHandle(id: string): CompletionHandleEntry | undefin
 }
 
 /** Cancel and remove every completion handle owned by an agent session. */
-export function releaseCompletionHandles(ownerId: string): void {
+export function releaseCompletionHandles(ownerId: string, sessionScope?: string): void {
 	for (const [id, entry] of completionHandles) {
 		if (entry.ownerId !== ownerId) continue;
+		if (sessionScope !== undefined && entry.sessionScope !== sessionScope) continue;
 		entry.controller.abort(new ToolError("Completion handle owner released"));
 		clearTimeout(entry.evictionTimer);
 		completionHandles.delete(id);
@@ -694,10 +697,12 @@ export function retainCompletionHandle(
 ): EvalCompletionHandleResult {
 	const id = `${prefix}-${Snowflake.next()}`;
 	const ownerId = options.session.getAgentId?.() ?? MAIN_AGENT_ID;
+	const sessionScope = resolveSessionHandleScope(options.session);
 	const controller = new AbortController();
 	const signal = options.signal ? AbortSignal.any([options.signal, controller.signal]) : controller.signal;
 	const entry: CompletionHandleEntry = {
 		ownerId,
+		sessionScope,
 		controller,
 		promise: Promise.resolve(),
 		settled: false,

@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Eval completion handles, judgment batches, and workpools are now isolated per session so sessions sharing an agent id cannot see each other's handles, batches, or pools; `WorkPoolRegistry.getForSession` replaces `WorkPoolRegistry.get`.
+
 ### Fixed
 
 - `edit` now refuses an apply_patch `*** Add File:` of a remote URL (such as `ssh://`) when the header is indented, ends in stray whitespace such as `\r`, or the patch is wrapped in a `<<EOF` heredoc

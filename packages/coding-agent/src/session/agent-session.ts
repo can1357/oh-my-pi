@@ -192,6 +192,7 @@ import { type MentionablePrelude, mentionedPrelude, switchPrelude } from "../eva
 import type { EvalPreludeDefinition } from "../eval/preludes";
 import { livePythonKernelsOwnedBy, type PythonResult } from "../eval/py/executor";
 import { PythonMemoryGuard } from "../eval/py/memory-guard";
+import { resolveSessionHandleScope } from "../eval/session-id";
 import { EVAL_STATE_CONTEXT_TYPE, formatEvalStateContext, isEvalStateContext } from "../eval/state";
 import { WorkPoolRegistry } from "../task/workpool";
 import { type BashResult, drainAbortedShells, releaseShellSessions } from "../exec/bash-executor";
@@ -4445,9 +4446,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (this.#runActive) this.#closeRun();
 		this.#asyncJobManager?.tailCursors.forgetReader(this.#agentId ?? "");
 		if (!this.#agentId) return;
-		releaseCompletionHandles(this.#agentId);
-		releaseJudgmentBatches(this.#agentId);
-		WorkPoolRegistry.global().releaseOwner(this.#agentId);
+		// Same scope the bridges registered under (resolveSessionHandleScope(toolSession)); the
+		// kernel owner id is fixed for the session's lifetime, so it does not shift across /new or resume.
+		const handleScope = this.#evalToolSession
+			? resolveSessionHandleScope(this.#evalToolSession)
+			: this.getEvalKernelOwnerId();
+		releaseCompletionHandles(this.#agentId, handleScope);
+		releaseJudgmentBatches(this.#agentId, handleScope);
+		WorkPoolRegistry.global().releaseOwner(this.#agentId, handleScope);
 		const manager = this.#asyncJobManager;
 		manager?.closeOwnerJobs(this.#agentId, this.backgroundLifecycle, reason);
 		manager?.evictCompletedJobs({ ownerId: this.#agentId });

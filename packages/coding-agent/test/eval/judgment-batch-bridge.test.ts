@@ -44,7 +44,9 @@ const REPLY_COST = 0.001;
 
 const managers = new Set<AsyncJobManager>();
 
-function makeSession(opts: { agentId?: string; jobs?: boolean; vision?: boolean; cwd?: string } = {}) {
+function makeSession(
+	opts: { agentId?: string; sessionId?: string; jobs?: boolean; vision?: boolean; cwd?: string } = {},
+) {
 	const settings = Settings.isolated({
 		"task.isolation.enabled": false,
 		modelRoles: { judge: "p/smol" },
@@ -62,7 +64,7 @@ function makeSession(opts: { agentId?: string; jobs?: boolean; vision?: boolean;
 		cwd: opts.cwd ?? process.cwd(),
 		settings,
 		modelRegistry,
-		getSessionId: () => "sess-1",
+		getSessionId: () => opts.sessionId ?? "sess-1",
 		getAgentId: () => opts.agentId ?? "Main",
 		asyncJobManager: manager,
 	} as unknown as ToolSession;
@@ -339,6 +341,20 @@ describe("judge_batch bridge", () => {
 		await expect(attach(makeSession({ agentId: "Other" }).session)).rejects.toThrow(unknown);
 		releaseJudgmentBatches("Main");
 		await expect(attach(session)).rejects.toThrow(unknown);
+	});
+
+	it("isolates batches by session scope and releases one scope at a time", async () => {
+		mockJudge({ "state-a": "tests: yes" });
+		const { session: first } = makeSession({ sessionId: "sess-a" });
+		const { session: second } = makeSession({ sessionId: "sess-b" });
+		const created = await create(first, ["state-a"]);
+		const unknown = `unknown judge_batch "${created.id}"`;
+
+		await expect(status(second, created.id)).rejects.toThrow(unknown);
+		releaseJudgmentBatches("Main", "sess-b");
+		expect(await status(first, created.id)).toMatchObject({ id: created.id, total: 1 });
+		releaseJudgmentBatches("Main", "sess-a");
+		await expect(status(first, created.id)).rejects.toThrow(unknown);
 	});
 });
 

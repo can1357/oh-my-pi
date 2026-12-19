@@ -27,6 +27,7 @@ import { withBridgeTimeoutPause } from "./bridge-timeout";
 import { EVAL_HANDLE_CONCURRENCY, evalRequestSlots } from "./completion-bridge";
 import { JUDGMENT_BATCH_PROGRESS_EVENT_CHANNEL, type JudgmentBatchProgress } from "./judgment-batch-events";
 import type { JsStatusEvent } from "./js/shared/types";
+import { resolveSessionHandleScope } from "./session-id";
 import {
 	type CellAnswer,
 	loadEvalJudgmentImages,
@@ -172,6 +173,7 @@ function ownerOf(session: ToolSession): string {
 export class JudgmentBatch {
 	readonly id: string;
 	readonly ownerId: string;
+	readonly sessionScope: string;
 	readonly intent: string;
 	readonly total: number;
 	readonly #inputs: BatchInput[];
@@ -202,6 +204,7 @@ export class JudgmentBatch {
 	) {
 		this.id = `jdgb-${Snowflake.next()}`;
 		this.ownerId = ownerOf(session);
+		this.sessionScope = resolveSessionHandleScope(session);
 		this.intent = intent;
 		this.total = inputs.length;
 		this.#inputs = inputs;
@@ -504,13 +507,16 @@ const batches = new Map<string, JudgmentBatch>();
 /** Resolve a batch owned by the calling session. */
 export function getJudgmentBatch(id: string, session: ToolSession): JudgmentBatch | undefined {
 	const batch = batches.get(id);
-	return batch && batch.ownerId === ownerOf(session) ? batch : undefined;
+	return batch && batch.ownerId === ownerOf(session) && batch.sessionScope === resolveSessionHandleScope(session)
+		? batch
+		: undefined;
 }
 
 /** Cancel and forget every batch owned by an agent session. */
-export function releaseJudgmentBatches(ownerId: string): void {
+export function releaseJudgmentBatches(ownerId: string, sessionScope?: string): void {
 	for (const [id, batch] of batches) {
 		if (batch.ownerId !== ownerId) continue;
+		if (sessionScope !== undefined && batch.sessionScope !== sessionScope) continue;
 		batch.cancel();
 		batches.delete(id);
 	}

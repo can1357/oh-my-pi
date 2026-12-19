@@ -19,6 +19,7 @@ import {
 	type EvalCompletionResult,
 	getCompletionHandle,
 	releaseCompletionHandles,
+	retainCompletionHandle,
 	runEvalCompletion,
 } from "../../src/eval/completion-bridge";
 import { type EvalHandleSnapshot, runEvalCancel, runEvalStatus, runEvalWait } from "../../src/eval/handle-bridge";
@@ -1033,5 +1034,51 @@ describe("completion() through eval runtimes", () => {
 			structured: { ok: true },
 			attempts: [{ model: "p/smol", effort: null, outcome: "succeeded" }],
 		});
+	});
+});
+
+describe("completion handle session isolation", () => {
+	const RESULT: EvalCompletionResult = { text: "done", details: { model: "p/smol", structured: false } };
+	const ref = (id: string) => ({ kind: "completion" as const, id });
+
+	/** A handle that settles with `RESULT` as soon as it is admitted. */
+	function retainSettled(session: ToolSession): string {
+		return retainCompletionHandle("t", { session }, async () => RESULT).id;
+	}
+
+	async function allSettled(ids: string[]): Promise<void> {
+		await Promise.all(ids.map(id => getCompletionHandle(id)?.promise));
+	}
+
+	it("hides a handle from a session that shares its owner id but not its scope", async () => {
+		const owner = makeSession();
+		const other = makeSession();
+		const id = retainSettled(owner);
+		await allSettled([id]);
+		const unknown = `unknown completion handle ${id}`;
+
+		await expect(runEvalWait({ items: [ref(id)] }, { session: other })).rejects.toThrow(unknown);
+		expect(() => runEvalStatus({ item: ref(id) }, { session: other })).toThrow(unknown);
+		expect(() => runEvalCancel({ item: ref(id) }, { session: other })).toThrow(unknown);
+		expect((await runEvalWait({ items: [ref(id)] }, { session: owner })).items[0]?.status).toBe("completed");
+	});
+
+	it("releases only the handles of the named session scope", async () => {
+		const first = makeSession();
+		const second = makeSession();
+		const firstId = retainSettled(first);
+		const secondId = retainSettled(second);
+		await allSettled([firstId, secondId]);
+		const firstScope = getCompletionHandle(firstId)?.sessionScope;
+		expect(firstScope).toBeDefined();
+		expect(firstScope).not.toBe(getCompletionHandle(secondId)?.sessionScope);
+
+		releaseCompletionHandles("Main", "no-such-scope");
+		expect(getCompletionHandle(firstId)).toBeDefined();
+		releaseCompletionHandles("Main", firstScope);
+		expect(getCompletionHandle(firstId)).toBeUndefined();
+		expect(getCompletionHandle(secondId)).toBeDefined();
+		releaseCompletionHandles("Main");
+		expect(getCompletionHandle(secondId)).toBeUndefined();
 	});
 });
