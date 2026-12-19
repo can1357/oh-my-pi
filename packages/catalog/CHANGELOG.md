@@ -4,6 +4,7 @@
 
 ### Added
 
+- Added Muse Glimmer 1.5 with image input, tools and a 1M-token context window, free with any stencil.so account via `/login stencil`
 - Added the native `subq` provider: Savant chat models on OpenAI Chat Completions, Snap decision models on the new `subq-systemone` judgment wire, key-scoped roster discovery, and `/login subq` API-key validation against the Decisions endpoint ([#21959](https://github.com/can1357/oh-my-pi/pull/21959) by [@pbondoer](https://github.com/pbondoer), continued in [#22535](https://github.com/can1357/oh-my-pi/pull/22535) by [@abilliontokens](https://github.com/abilliontokens))
 - Added Gemini Helium (`gemini-helium`, temporary alias `gemini-4-helium`) to the Google, Google AI Ultra, and Antigravity CLI rosters, with text and image input, tool support, 1M context, and a `minimal`-to-`xhigh` thinking ladder defaulting to `high`
 - Added an opt-in TypeSafe Jev 1.16 judge (`typesafe/jev-1.16.0`) with native image input, priced at TypeSafe's introductory rate until 2027-01-01; the default judge chain is unchanged ([#23267](https://github.com/can1357/oh-my-pi/pull/23267) by [@xiyihan0](https://github.com/xiyihan0)).
