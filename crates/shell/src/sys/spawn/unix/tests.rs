@@ -3056,3 +3056,46 @@ fn parked_externals_are_reaped_after_abandon_and_work_without_a_parker() {
 	let mut p = s.spawn(spec(&a, &env, NEW)).unwrap();
 	assert_eq!(wait(&mut p), ExitStatus::Exited(7));
 }
+
+/// The process's reaper (the thread a launcher hands a child it cannot reap)
+/// blocks the signals a shell catches, as the launcher does between spawns,
+/// so a signal sent to the process goes to the host's own threads. One the
+/// reaper took ran the shell's handler on the reaper's time: the shell could
+/// see the exit of a child that had sent it `kill -INT $PPID` before the
+/// signal, and act on the `INT` as if it had come after its foreground job.
+/// The mask is the one the reaper read as it started
+/// ([`super::vfork::REAPER_MASK`]), natively and under gVisor alike.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_reaper_takes_none_of_the_signals_a_shell_catches() {
+	// A spawn starts the process's first launcher, and the reaper with it.
+	let env = EnvView::default();
+	let s = spawner(Sessions::Inherit, Duration::from_secs(2));
+	let a = sh("exit 0");
+	let mut p = s.spawn(spec(&a, &env, NEW)).unwrap();
+	assert_eq!(wait(&mut p), ExitStatus::Exited(0));
+	until("the reaper read its mask", || super::vfork::REAPER_MASK.get().is_some());
+	let mask = *super::vfork::REAPER_MASK.get().unwrap();
+	let caught = [
+		libc::SIGHUP,
+		libc::SIGINT,
+		libc::SIGQUIT,
+		libc::SIGUSR1,
+		libc::SIGUSR2,
+		libc::SIGPIPE,
+		libc::SIGALRM,
+		libc::SIGTERM,
+		libc::SIGCHLD,
+		libc::SIGCONT,
+		libc::SIGTSTP,
+		libc::SIGTTIN,
+		libc::SIGTTOU,
+		libc::SIGURG,
+		libc::SIGWINCH,
+	];
+	let open: Vec<i32> = caught
+		.into_iter()
+		.filter(|&sig| mask & (1 << (sig - 1)) == 0)
+		.collect();
+	assert!(open.is_empty(), "the reaper takes signals {open:?} (its mask {mask:#x})");
+}
