@@ -425,6 +425,13 @@ const SNAPCOMPACT_ARCHIVE_SHARE = 0.5;
  */
 const SNAPCOMPACT_POST_COMPACTION_TARGET = 0.6;
 
+/**
+ * Most of a snapcompact archive's room under the trigger that the retained user prompts beside it
+ * reserve before its frames are sized; past it the frames keep their share and the prompts get what
+ * the frames leave.
+ */
+const SNAPCOMPACT_RETAINED_PROMPT_SHARE = 0.5;
+
 /** Payload-shaped 413s share text patterns with overflow; trust the payload classification when local
  *  occupancy stays under this ceiling (≥10% headroom) and reported usage stays within the window (#9235). */
 const PAYLOAD_REJECTION_OCCUPANCY_CEILING = 0.9;
@@ -2037,7 +2044,7 @@ export class SessionMaintenance {
 			// this method, allowing the configured preference order to continue.
 			let snapcompactResult: snapcompact.CompactionResult | undefined;
 			if (snapcompactReady) {
-				const maxFrames = this.#computeSnapcompactMaxFrames(preparation, effectiveSettings, 0);
+				const { maxFrames, promptReserve } = this.#computeSnapcompactMaxFrames(preparation, effectiveSettings, 0);
 				if (maxFrames < 1) {
 					logger.warn("Snapcompact skipped: kept history alone exceeds the context budget", {
 						model: this.#model?.id,
@@ -2059,6 +2066,7 @@ export class SessionMaintenance {
 						},
 						effectiveSettings,
 						0,
+						promptReserve,
 					);
 					if (!snapcompactResult) {
 						throw snapcompactFailure("snapcompact produced too much standing image payload for one request");
@@ -5040,6 +5048,9 @@ export class SessionMaintenance {
 	 * {@link #projectSnapcompactContextTokens} succeed by construction. A reader
 	 * of text in place of frames is charged the text each frame holds instead
 	 * ({@link snapcompactFrameCost}), which bounds the archive's kept source.
+	 * The retained user prompts take their {@link #retainedPromptReserve} out of
+	 * that room first; `promptReserve` reports it so
+	 * {@link #renderSnapcompactArchive} fits the frames under the same room.
 	 *
 	 * Skip vs. cap use different reserves on purpose. The **skip** decision
 	 * (return `0`) trips only when kept-recent plus non-message tokens already
@@ -5070,10 +5081,10 @@ export class SessionMaintenance {
 		preparation: CompactionPreparation,
 		settings: EngineCompactionSettings,
 		pendingTokens: number,
-	): number {
+	): { maxFrames: number; promptReserve: number } {
 		const ctxWindow = this.#model?.contextWindow ?? 0;
 		const shape = snapcompact.resolveShape(this.#model, cfgSnapcompactShape.get(this.#host.settings));
-		if (ctxWindow <= 0) return this.#snapcompactFrameHardCap(shape);
+		if (ctxWindow <= 0) return { maxFrames: this.#snapcompactFrameHardCap(shape), promptReserve: 0 };
 		const reserve = effectiveReserveTokens(ctxWindow, settings);
 		const nonMessageTokens = computeNonMessageTokens(
 			this.#host.nonMessageTokenSource(),
@@ -5085,7 +5096,7 @@ export class SessionMaintenance {
 		// Skip iff there is no headroom whatsoever; a text-only archive costs
 		// far less than the cap reserve below, so any positive residual is
 		// worth attempting and the projection guard catches actual overflow.
-		if (baseTokens >= totalBudget) return 0;
+		if (baseTokens >= totalBudget) return { maxFrames: 0, promptReserve: 0 };
 		// Cap reserve mirrors what `countMessage(summaryMessage)` will charge
 		// when frames > 0: `countTokens(summaryTemplate ‖ textHead ‖ textTail)`
 		// plus each frame at the reading model's frame price. Resolve the shape this
@@ -5116,21 +5127,48 @@ export class SessionMaintenance {
 			this.#tokenizer.countMessages(preparation.recentMessages, { excludeEncryptedReasoning: true }) +
 			pendingTokens +
 			capReserve;
-		const roomBudget = Math.min(
+		const archiveRoom = Math.min(
 			SNAPCOMPACT_ARCHIVE_SHARE * (thresholdTokens - fixedTokens),
 			SNAPCOMPACT_POST_COMPACTION_TARGET * thresholdTokens - fixedTokens,
 		);
-		const frameBudget = Math.min(totalBudget - baseTokens - capReserve, roomBudget);
+		const promptReserve = this.#retainedPromptReserve(preparation.firstKeptEntryId, archiveRoom);
+		const roomBudget = archiveRoom - promptReserve;
+		const frameBudget = Math.min(totalBudget - baseTokens - capReserve - promptReserve, roomBudget);
 		const frameCost = snapcompactFrameCost(this.#model, shape);
 		if (roomBudget < frameCost) {
 			logger.warn("Snapcompact archive has no room under the compaction trigger", {
 				model: this.#model?.id,
 				thresholdTokens,
 				fixedTokens,
+				promptReserve,
 			});
 		}
-		if (frameBudget < frameCost) return 1;
-		return Math.min(Math.floor(frameBudget / frameCost), this.#snapcompactFrameHardCap(shape));
+		const maxFrames =
+			frameBudget < frameCost
+				? 1
+				: Math.min(Math.floor(frameBudget / frameCost), this.#snapcompactFrameHardCap(shape));
+		return { maxFrames, promptReserve };
+	}
+
+	/**
+	 * Tokens a snapcompact pass keeping entries from `firstKeptEntryId` reserves out of `archiveRoom` for
+	 * the retained-prompt block ({@link pendingRetainedPromptsBlock}) before it sizes the frames: the
+	 * block at `compaction.v2RetainedMessageBudget`, at most {@link SNAPCOMPACT_RETAINED_PROMPT_SHARE} of
+	 * the room. The prompts are the user's own instructions as plain text and the only record of a
+	 * correction whose page the imaged middle dropped, so the frames must not claim their room first.
+	 */
+	#retainedPromptReserve(firstKeptEntryId: string, archiveRoom: number): number {
+		if (archiveRoom <= 0) return 0;
+		const block = pendingRetainedPromptsBlock(
+			this.#host.sessionManager.getModelBranch(),
+			firstKeptEntryId,
+			cfgCompactionV2RetainedMessageBudget.get(this.#host.settings),
+		);
+		if (!block) return 0;
+		return Math.min(
+			this.#tokenizer.countTokens(block.text),
+			Math.floor(SNAPCOMPACT_RETAINED_PROMPT_SHARE * archiveRoom),
+		);
 	}
 
 	/**
@@ -5190,7 +5228,8 @@ export class SessionMaintenance {
 	 *   estimate, and denser frames (for example, CJK prose) run
 	 *   heavier, so the fit is `frames × budget / payload`;
 	 * - {@link SNAPCOMPACT_POST_COMPACTION_TARGET} of the threshold, counting
-	 *   `pendingTokens` (a pre-prompt pass's prompt, not yet in the session):
+	 *   `pendingTokens` (a pre-prompt pass's prompt, not yet in the session)
+	 *   and the retained prompts' `promptReserve`:
 	 *   the cap reserves text from an estimate that can run short, so the fit
 	 *   drops the measured excess at the archive's mean frame price (for a
 	 *   reader of text in place of frames, the measured text a frame holds:
@@ -5205,6 +5244,7 @@ export class SessionMaintenance {
 		options: snapcompact.Options<AgentMessage>,
 		settings: EngineCompactionSettings,
 		pendingTokens: number,
+		promptReserve: number,
 	): Promise<snapcompact.CompactionResult | undefined> {
 		let result = await snapcompact.compact(preparation, options);
 		let framePayloadBytes = this.#snapcompactFramePayloadBytes(result);
@@ -5215,6 +5255,8 @@ export class SessionMaintenance {
 				? Math.floor(SNAPCOMPACT_POST_COMPACTION_TARGET * resolveThresholdTokens(ctxWindow, settings))
 				: Number.POSITIVE_INFINITY;
 		const readsFrames = !this.#model || !archiveReader(this.#model).withoutFrames;
+		// The frames fit under the target less the retained prompts' reserve, as #computeSnapcompactMaxFrames planned them.
+		const frameTarget = targetTokens - promptReserve;
 		for (let rerender = 0; rerender < 2; rerender++) {
 			const archive = snapcompact.getPreservedArchive(result.preserveData);
 			if (!archive) break;
@@ -5226,11 +5268,10 @@ export class SessionMaintenance {
 			const projected =
 				this.#projectSnapcompactContextTokens(preparation, result, { excludeEncryptedReasoning: true }) +
 				pendingTokens;
-			if (projected > targetTokens && frames > 1) {
+			if (projected > frameTarget && frames > 1) {
 				const fit = readsFrames
-					? frames -
-						Math.ceil((projected - targetTokens) / (this.#snapcompactArchiveFrameTokens(archive) / frames))
-					: this.#textFramesThatFit(archive, projected, targetTokens);
+					? frames - Math.ceil((projected - frameTarget) / (this.#snapcompactArchiveFrameTokens(archive) / frames))
+					: this.#textFramesThatFit(archive, projected, frameTarget);
 				maxFrames = Math.min(maxFrames, Math.max(1, fit));
 			}
 			if (maxFrames < 1 || maxFrames >= frames) break;
@@ -5246,7 +5287,8 @@ export class SessionMaintenance {
 			framePayloadBytes = this.#snapcompactFramePayloadBytes(result);
 		}
 		// The rebuild puts the summarized span's user prompts beside the archive; they
-		// get the room the frames leave under the target. An unknown window leaves the
+		// get the room the frames leave under the target, which holds at least their
+		// reserve unless the render could not shrink. An unknown window leaves the
 		// configured budget.
 		if (Number.isFinite(targetTokens)) {
 			const projected =
@@ -5871,7 +5913,7 @@ export class SessionMaintenance {
 	 * Save on `result` the retained-prompt budget its rebuild may spend: the largest
 	 * budget, at most `compaction.v2RetainedMessageBudget`, whose block (as
 	 * {@link buildSessionContext} renders it beside the archive) fits `roomTokens`.
-	 * The frames are sized first; the prompts get what they leave under the target.
+	 * The frames are sized after {@link #retainedPromptReserve}; the prompts get what they leave under the target.
 	 */
 	#withRetainedPromptBudget(
 		result: snapcompact.CompactionResult,
@@ -7263,7 +7305,11 @@ export class SessionMaintenance {
 						"snapcompact disabled: no installed font covers the whole transcript; trying the next preferred compaction method.";
 				} else {
 					const pendingTokens = options.pendingContextTokens ?? 0;
-					const maxFrames = this.#computeSnapcompactMaxFrames(preparation, effectiveSettings, pendingTokens);
+					const { maxFrames, promptReserve } = this.#computeSnapcompactMaxFrames(
+						preparation,
+						effectiveSettings,
+						pendingTokens,
+					);
 					if (maxFrames < 1) {
 						logger.warn("Snapcompact skipped: kept history alone exceeds the context budget", {
 							model: this.#model?.id,
@@ -7294,6 +7340,7 @@ export class SessionMaintenance {
 							},
 							effectiveSettings,
 							pendingTokens,
+							promptReserve,
 						);
 						if (!snapcompactResult) {
 							snapcompactBlocker =

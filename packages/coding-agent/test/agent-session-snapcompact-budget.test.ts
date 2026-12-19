@@ -9,7 +9,10 @@ import { toModelSpec } from "@oh-my-pi/pi-catalog/provider-models/bundled-refere
 import type { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
 import { encodeRpcFrame, MAX_RPC_FRAME_BYTES } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-frame";
 import type { AgentSession, AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
-import { cfgSnapcompactShape } from "@oh-my-pi/pi-coding-agent/session/context-settings";
+import {
+	cfgCompactionV2RetainedMessageBudget,
+	cfgSnapcompactShape,
+} from "@oh-my-pi/pi-coding-agent/session/context-settings";
 import { computeNonMessageTokens } from "@oh-my-pi/pi-coding-agent/session/context-usage";
 import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -194,6 +197,8 @@ describe("AgentSession snapcompact frame-budget sizing", () => {
 		const model = { ...getBundledModel("openai-codex", "gpt-6.1-sol")!, contextWindow: 400_000, maxTokens: 32_000 };
 		session.agent.setModel(model);
 		cfgSnapcompactShape.set(session.settings, "5x8-bw");
+		// No retained prompts to reserve room for: the frame price alone decides the count.
+		cfgCompactionV2RetainedMessageBudget.set(session.settings, 0);
 		const shape = snapcompact.resolveShape(model, "5x8-bw");
 		expect(shape.frameTokenEstimate).toBe(Math.ceil(81 ** 2 * 1.2));
 		// ~45k kept-recent tokens: the token budget, not the byte or provider caps, decides the count.
