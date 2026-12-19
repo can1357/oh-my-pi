@@ -562,7 +562,7 @@ fn is_err_noise(trimmed: &str) -> bool {
 }
 
 fn is_test_signal_line(trimmed: &str) -> bool {
-	let lower = trimmed.to_ascii_lowercase();
+	use primitives::starts_with_ignore_ascii_case as starts_with;
 	trimmed.starts_with("FAIL ")
 		|| trimmed.starts_with("FAILURES")
 		|| trimmed.starts_with("Failed Tests")
@@ -571,11 +571,11 @@ fn is_test_signal_line(trimmed: &str) -> bool {
 		|| trimmed.starts_with("×")
 		|| trimmed.starts_with("✗")
 		|| trimmed.starts_with("❯")
-		|| lower.starts_with("error:")
-		|| lower.starts_with("assertionerror")
-		|| lower.starts_with("timeouterror")
-		|| lower.starts_with("panic:")
-		|| lower.starts_with("failed ")
+		|| starts_with(trimmed, "error:")
+		|| starts_with(trimmed, "assertionerror")
+		|| starts_with(trimmed, "timeouterror")
+		|| starts_with(trimmed, "panic:")
+		|| starts_with(trimmed, "failed ")
 }
 
 fn is_test_summary_line(trimmed: &str) -> bool {
