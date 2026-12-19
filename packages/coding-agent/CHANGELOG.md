@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Spotlight keeps changes under the right file in shortened Git diffs instead of showing a later file's changes under an earlier file's name ([#23432](https://github.com/can1357/oh-my-pi/pull/23432) by [@will-bogusz](https://github.com/will-bogusz))
+
 ## [19.8.3] - 2026-12-19
 
 ### Breaking Changes
