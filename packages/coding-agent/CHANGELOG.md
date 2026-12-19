@@ -257,6 +257,9 @@
 ### Removed
 
 - Removed redundant status messages for session creation and resume, navigation, retries, queued sends, cancellations, and other actions already visible in the UI. `/loop`, `/vibe`, and `/precise` now simply confirm that the mode is enabled. Provider and model information for stalled requests remains available in expanded details.
+### Fixed
+
+- After the daemon reconnects, a service another session replaced is no longer kept alive by a leftover lease or treated as still owned, a service that already finished no longer blocks wait, and a service switched to persistent is no longer pinned by a lease this session retook ([#22845](https://github.com/can1357/oh-my-pi/pull/22845) by [@eggpeat](https://github.com/eggpeat)).
 
 ## [19.6.1] - 2026-12-14
 
