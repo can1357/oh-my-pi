@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed `lsp` `rename_file` reporting a plain file move as a completed rename when no language server supports `workspace/willRenameFiles`; the result now names the servers that could not update references and states that the imports were not updated, a preview now says the rename would be aborted when a supporting server fails, and a supporting server that finds no references reports `0 reference edits` ([#16411](https://github.com/can1357/oh-my-pi/pull/16411) by [@yuzu-octopus](https://github.com/yuzu-octopus))
+
 ## [19.8.4] - 2026-12-19
 
 ### Changed
