@@ -6,6 +6,10 @@
 
 - Added Tokenlane as a provider with API key sign-in and automatic discovery of chat models that support tools ([#23028](https://github.com/can1357/oh-my-pi/pull/23028) by [@jannikhst](https://github.com/jannikhst))
 
+### Fixed
+
+- Fixed DeepSeek V4 thinking-level mapping on hosts that use the low/high/max effort scale: Medium now runs at `high` instead of `low`, and XHigh runs at `high`. Hosts that publish their own medium or xhigh levels keep them.
+
 ## [19.8.3] - 2026-12-19
 
 ### Breaking Changes
