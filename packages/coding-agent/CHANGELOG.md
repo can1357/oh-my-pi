@@ -128,6 +128,12 @@
 
 ### Added
 
+- New `lsp.minTimeout` setting floors every `lsp` call budget — the agent's per-call `timeout` cannot go below it — and `lsp` timeout errors now name the budget's source ([#19528](https://github.com/can1357/oh-my-pi/issues/19528), [#19568](https://github.com/can1357/oh-my-pi/pull/19568) by [@thekitaev](https://github.com/thekitaev))
+
+- `tts` and cloud speech vocalization accept `xiaomi-tts` models, such as Xiaomi MiMo TTS ([#22940](https://github.com/can1357/oh-my-pi/pull/22940) by [@Golden0Voyager](https://github.com/Golden0Voyager))
+- `/reload tree` also reloads every live subagent below the current session, and `/reload` works in a subagent's view.
+- The `/reload` completion shows whether context changes are held for the warm prompt cache.
+- `providers.antigravity-cli.conversationSweep: false` (config file only) keeps Antigravity CLI conversations that omp otherwise deletes after 14 idle days.
 - Click a Tern composer attachment to edit text in place or open it in an editor, annotate images, or play audio and video.
 - Review your year in omp with omp Wrapped, a card-by-card recap with a soundtrack. omp offers it once at startup during the December 1–January 15 window; `/wrapped [year]` and `omp wrapped [year]` open it anytime.
 - RPC tool approval requests include `toolCallId` and, for calls from Eval or a `bash` tool command, `parentToolCallId`, so hosts can display each approval on the call it controls ([#22870](https://github.com/can1357/oh-my-pi/pull/22870) by [@pasquale95](https://github.com/pasquale95)).
