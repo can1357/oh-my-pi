@@ -130,7 +130,8 @@ export function inlineCodeSpans(value: string): TspSpan[] {
 }
 
 /** A Markdown link `[label](url)` (groups 1, 2) or a bare URL (group 3); trailing sentence punctuation stays text. */
-const INLINE_LINK = /\[([^\]\n]+)\]\(((?:https?|tern):\/\/[^\s)]+)\)|((?:https?|tern):\/\/[^\s<>()[\]]*[^\s<>()[\].,;:!?'"])/g;
+const INLINE_LINK =
+	/\[([^\]\n]+)\]\(((?:https?|tern):\/\/[^\s)]+)\)|((?:https?|tern):\/\/[^\s<>()[\]]*[^\s<>()[\].,;:!?'"])/g;
 
 /** `text` with its links as `link` spans carrying `href`, the rest plain. */
 function linkSpans(text: string): TspSpan[] {

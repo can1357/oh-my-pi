@@ -1161,6 +1161,7 @@ interface RuleThinking {
 	efforts?: readonly Effort[];
 	defaultLevel?: Effort;
 	effortMap?: Partial<Record<Effort, string>>;
+	effortAliases?: Partial<Record<Effort, string>>;
 	effortBudgets?: Partial<Record<Effort, number>>;
 	requiresEffort?: boolean;
 	suppressWhenOff?: boolean;
@@ -1181,6 +1182,8 @@ function readRuleThinking(axes: ResolvedAxes): RuleThinking {
 	if (defaultLevel !== undefined) out.defaultLevel = defaultLevel;
 	const effortMap = effortRecord(raw.effortMap);
 	if (effortMap !== undefined) out.effortMap = effortMap;
+	const effortAliases = effortRecord(raw.effortAliases);
+	if (effortAliases !== undefined) out.effortAliases = effortAliases;
 	const effortBudgets = effortNumberRecord(raw.effortBudgets);
 	if (effortBudgets !== undefined) out.effortBudgets = effortBudgets;
 	if (typeof raw.requiresEffort === "boolean") out.requiresEffort = raw.requiresEffort;
@@ -1273,7 +1276,7 @@ function resolveThinkingPolicy<TApi extends Api>(
 	if (config.efforts.length === 0) {
 		throw new Error(`Model ${spec.provider}/${spec.id} resolved to an empty thinking range`);
 	}
-	const effortMap = mergeEffortMap(spec, rule.effortMap, compat, config.efforts);
+	const effortMap = mergeEffortMap(spec, rule, compat, config.efforts);
 	if (effortMap !== undefined) config.effortMap = effortMap;
 	if (rule.defaultLevel !== undefined) config.defaultLevel = rule.defaultLevel;
 	if (rule.effortBudgets !== undefined) config.effortBudgets = rule.effortBudgets;
@@ -1356,26 +1359,33 @@ function defaultSupportsDisplay<TApi extends Api>(spec: ModelSpec<TApi>, facts: 
 
 function mergeEffortMap(
 	spec: ModelSpec<Api>,
-	ruleMap: Partial<Record<Effort, string>> | undefined,
+	rule: RuleThinking,
 	compat: CompatOf<Api>,
 	efforts: readonly Effort[],
 ): Partial<Record<Effort, string>> | undefined {
+	const { effortMap: ruleMap, effortAliases: ruleAliases } = rule;
 	const detected =
 		(spec.api === "openai-completions" || spec.api === "openrouter") &&
 		modelMatchesHost({ provider: spec.provider, baseUrl: spec.baseUrl ?? "" }, "fireworks")
 			? FIREWORKS_THINKING_EFFORT_MAP
 			: undefined;
 	const configured = readCompatEffortMap(compat);
-	if (detected === undefined && ruleMap === undefined && configured === undefined) return undefined;
+	if (detected === undefined && ruleMap === undefined && ruleAliases === undefined && configured === undefined) {
+		return undefined;
+	}
 	const served = filterEffortMap({ ...detected, ...ruleMap, ...configured }, efforts);
-	const aliases = ruleMap === undefined ? undefined : effortAliases(ruleMap, efforts);
+	const aliases =
+		ruleMap === undefined && ruleAliases === undefined
+			? undefined
+			: effortAliases({ ...ruleAliases, ...ruleMap }, efforts);
 	return aliases === undefined ? served : { ...served, ...aliases };
 }
 
 /**
- * `thinking-effort-map` entries that send an unserved effort to a served tier
- * (`medium "high"` on a low/high/max ladder); `clampThinkingLevelForModel`
- * follows them instead of stepping down. Wire-value maps never alias.
+ * Rule entries (`thinking-effort-aliases`, or `thinking-effort-map`) that send an
+ * unserved effort to a served tier (`medium "high"` on a low/high/max ladder);
+ * `clampThinkingLevelForModel` follows them instead of stepping down. Entries for
+ * served efforts never alias, and wire-value maps never alias.
  */
 function effortAliases(
 	map: Partial<Record<Effort, string>>,
@@ -1405,7 +1415,7 @@ function fillExplicitThinking<TApi extends Api>(
 	rule: RuleThinking,
 ): ThinkingConfig {
 	const effortMap =
-		thinking.effortMap === undefined ? mergeEffortMap(spec, rule.effortMap, compat, thinking.efforts) : undefined;
+		thinking.effortMap === undefined ? mergeEffortMap(spec, rule, compat, thinking.efforts) : undefined;
 	const needsDisplay =
 		thinking.supportsDisplay === undefined && (rule.supportsDisplay ?? defaultSupportsDisplay(spec, facts));
 	const needsRequiresEffort =

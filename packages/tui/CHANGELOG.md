@@ -4,7 +4,11 @@
 
 ### Changed
 
-- The working spinner is a three-dot snake around the full Braille cell (`⠙⠸⢰⣠⣄⡆⠇⠋`), so it sits vertically centered instead of high
+- Updated the working spinner to a three-dot snake around the full Braille cell, so it is vertically centered instead of sitting high.
+
+### Fixed
+
+- Fixed fullscreen wheel scrolling stopping after the terminal pane lost focus in multiplexers that still deliver the wheel to unfocused panes, such as Herdr ([#23494](https://github.com/can1357/oh-my-pi/issues/23494)).
 
 ## [19.8.3] - 2026-12-19
 

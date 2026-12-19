@@ -169,6 +169,14 @@ provider "stencil" {
 		}
 	}
 
+	// GPT reasoning summaries come back sparse under `"auto"` (GPT-6.3 Astra at
+	// max effort: 242 chars over 8.8k reasoning tokens, and often none across a
+	// whole turn's reasoning items); `"detailed"` asks for the fuller summary
+	// (529 chars over 12.8k). Cloud forwards `reasoning.summary` unchanged.
+	on-api "openai-responses" {
+		reasoning-summary-default "detailed"
+	}
+
 	// SGLang serves Glimmer on Chat Completions. The template accepts exactly
 	// these four efforts; omitting effort selects xhigh, not off.
 	// https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B/blob/main/chat_template.jinja

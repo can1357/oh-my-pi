@@ -1386,6 +1386,14 @@ describe("openai-codex streaming", () => {
 			"proxied Python HTTP/1.1 interruption",
 			{ type: "response.failed", response: { error: { type: "api_error", message: INCOMPLETE_CHUNKED_READ } } },
 		],
+		[
+			"gateway upstream truncation",
+			{
+				type: "error",
+				code: "upstream_stream_truncated",
+				message: "upstream stream ended before a completion event; this turn may be incomplete",
+			},
+		],
 	])("completeSimple retries transient %s SSE events before surfacing an error", async (_label, errorEvent) => {
 		vi.spyOn(scheduler, "wait").mockResolvedValue(undefined);
 		const fetchMock = captureFetch((_request, index) =>
@@ -1440,6 +1448,34 @@ describe("openai-codex streaming", () => {
 			expect(eventTypes).toContain(deliveredType);
 			expect(eventTypes.at(-1)).toBe("error");
 			expect(result.errorMessage).toContain("incomplete chunked read");
+		},
+	);
+
+	it.each([
+		["whitespace text", "text_delta", codexResponseEvents({ text: " " }).slice(0, 3)],
+		[
+			"thinking",
+			"thinking_delta",
+			[
+				itemAdded({ type: "reasoning", id: "rs_partial", summary: [] }),
+				{ type: "response.reasoning_summary_text.delta", item_id: "rs_partial", summary_index: 0, delta: "think" },
+			],
+		],
+	] as const)(
+		"hands a gateway truncation after delivered %s to the session retry without replaying it",
+		async (_label, deliveredType, events) => {
+			const { result, emitted, requests } = await runCodexSseEvents([
+				...events,
+				{
+					type: "error",
+					code: "upstream_stream_truncated",
+					message: "upstream stream ended before a completion event",
+				},
+			]);
+			expect(requests).toHaveLength(1);
+			expect(emitted.filter(event => event.type === deliveredType)).toHaveLength(1);
+			expect(result.stopReason).toBe("error");
+			expect(AIError.retriable(result.errorId)).toBe(true);
 		},
 	);
 
