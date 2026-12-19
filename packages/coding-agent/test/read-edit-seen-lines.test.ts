@@ -87,6 +87,27 @@ it("read → edit rejects hunks on lines the read elided and applies ones it dis
 	expect(await Bun.file(file).text()).toBe(source.replace("0.230", "0.240"));
 });
 
+// Regression (#17041): a summary gap row names its elided range; that range's lines were never displayed, so an edit
+// anchored on one of them must still be rejected.
+it("rejects a hunk anchored on the endpoint of a summary gap the read elided", async () => {
+	session.settings = Settings.isolated({
+		"read.summarize.minTotalLines": 0,
+		"read.summarize.unfoldUntil": 0,
+		"read.summarize.unfoldLimit": 0,
+	});
+	const functions = Array.from(
+		{ length: 20 },
+		(_, i) => `def fn_${i}(a):\n${"    v = a\n".repeat(12)}    return v\n\n`,
+	).join("");
+	const source = `import os\n\n${functions}`;
+	const file = await write("many.py", source);
+	const output = await read("many.py");
+	const gap = /^\d+-(\d+):…$/m.exec(output);
+	expect(gap).not.toBeNull();
+	expect(await put(headerOf(output), Number(gap?.[1]), "changed")).toContain(NEVER_DISPLAYED);
+	expect(await Bun.file(file).text()).toBe(source);
+});
+
 // Regression: grep printed a cross-line match as one row numbered by its first line, so the continuation line
 // had no `N:` prefix, the guard rejected edits anchored on it, and a `...` gap split it from its context.
 describe("grep → edit seen-line guard", () => {

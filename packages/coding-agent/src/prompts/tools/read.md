@@ -18,7 +18,7 @@ Path suffixes:
 {% endif %}
 
 Sources:
-- Bare code: declarations only; re-read ONLY footer-named omissions, NEVER guess `..`/`…`.
+- Bare code: declarations only; every gap row `N-M:…` names its elided lines; re-read those ranges (`:raw:N-M` for exact text), NEVER guess a body.
 {% if IS_HL_MODE %}
 - Selected file: `[foo.ts#1A2B]` snapshot+lines. Copy `[FILENAME#TAG]` for anchored edits; NEVER invent tag.
 {% endif %}
