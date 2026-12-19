@@ -137,6 +137,10 @@
 - OpenRouter web searches now respect provider ordering and restrictions (`compat.openRouterRouting`, `@provider` pins, and `compat.extraBody.provider` overrides) and are attributed to omp on OpenRouter ([#23220](https://github.com/can1357/oh-my-pi/pull/23220) by [@stevenwhitlow](https://github.com/stevenwhitlow))
 - Eval `commit()` offers the deletion of files behind a symlinked directory, such as the old side of a `git mv` replaced by a link, and refuses a selection that would put a file and a directory at the same path instead of writing a tree `git fsck` and remotes reject ([#23214](https://github.com/can1357/oh-my-pi/issues/23214))
 
+### Added
+
+- Added `renderChartSvg(spec, { width })`: draws the chart for a viewport of `width` user units (720 by default, at least 320), with the label column, the figure columns and the plot sized to it; a width that is not finite, below the minimum, or too narrow for the chart's fixed parts throws a `RangeError` ([#23169](https://github.com/can1357/oh-my-pi/pull/23169) by [@mttzzz](https://github.com/mttzzz))
+
 ## [19.8.0] - 2026-12-17
 
 ### Added
