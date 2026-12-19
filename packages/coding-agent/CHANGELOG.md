@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Ctrl+O now collapses tool output that has scrolled into terminal history instead of leaving expanded rows behind ([#19631](https://github.com/can1357/oh-my-pi/pull/19631) by [@yuzu-octopus](https://github.com/yuzu-octopus))
+
 ## [19.8.4] - 2026-12-19
 
 ### Changed
