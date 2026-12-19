@@ -7,11 +7,14 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { CustomTool } from "@oh-my-pi/pi-coding-agent/extensibility/custom-tools/types";
 import { MCPManager } from "@oh-my-pi/pi-coding-agent/mcp/manager";
 import type { MCPStdioServerConfig } from "@oh-my-pi/pi-coding-agent/mcp/types";
+import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import * as taskExecutor from "@oh-my-pi/pi-coding-agent/task/executor";
 import { followMCPTools } from "@oh-my-pi/pi-coding-agent/task/executor";
+import { createPersistedSubagentReviverFactory } from "@oh-my-pi/pi-coding-agent/task/persisted-revive";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { manyToolName } from "./fixtures/many-tools-mcp";
 
@@ -206,5 +209,101 @@ describe("subagent session MCP tools follow the shared manager", () => {
 		const restricted = await createParent(true, ["read"]);
 		restricted.setHostMcpManager(manager);
 		await expect(readMcp(restricted)).rejects.toThrow("No MCP manager available");
+	}, 20_000);
+
+	it("keeps mcp:// and skill:// MCP fallback working for persisted-revived subagents", async () => {
+		await reload("alpha");
+		MCPManager.setInstance(manager);
+		const skillUri = "skill://alpha/demo/SKILL.md";
+		const serverResourcesSpy = spyOn(manager, "getServerResources").mockImplementation(name =>
+			name === "alpha" ? { resources: [{ uri: skillUri, name: "demo" }], templates: [] } : undefined,
+		);
+		const readResourceSpy = spyOn(manager, "readServerResource").mockImplementation(async (name, uri) => {
+			if (name === "alpha" && uri === skillUri) {
+				return { contents: [{ uri, text: "revived-skill-body", mimeType: "text/markdown" }] };
+			}
+			throw new Error(`Unexpected resource read: ${name} ${uri}`);
+		});
+		const ensureResourcesSpy = spyOn(manager, "ensureServerResources").mockResolvedValue(undefined);
+		const agentId = "revived-mcp-reader";
+		const sessionManager = SessionManager.create(dir.path(), dir.join("sessions"));
+		const sessionFile = sessionManager.getSessionFile();
+		if (!sessionFile) throw new Error("Expected a persisted session file");
+		sessionManager.appendSessionInit({
+			systemPrompt: ["persisted prompt"],
+			task: "persisted mcp task",
+			tools: ["read", "yield"],
+			resolvedModel: "openai/gpt-4o-mini",
+			mcpServers: ["alpha"],
+		});
+		sessionManager.appendMessage({
+			role: "assistant",
+			content: [{ type: "text", text: "persisted" }],
+			api: "openai-responses",
+			provider: "openai",
+			model: "gpt-4o-mini",
+			usage: {
+				input: 0,
+				output: 0,
+				cacheRead: 0,
+				cacheWrite: 0,
+				totalTokens: 0,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+			},
+			stopReason: "stop",
+			timestamp: Date.now(),
+		});
+		await sessionManager.close();
+
+		const ref = AgentRegistry.global().register({
+			id: agentId,
+			displayName: "Revived MCP Reader",
+			kind: "sub",
+			parentId: "Main",
+			status: "parked",
+			session: null,
+			sessionFile,
+		});
+		const parentStub = {
+			sessionManager: {
+				getCwd: () => dir.path(),
+				getArtifactManager: () => undefined,
+				getSessionId: () => "root-session",
+				getStorage: () => new FileSessionStorage(),
+			},
+			sessionFile: dir.join("parent.jsonl"),
+			effectiveExtensionRoots: { explicit: [], mode: "merge", configured: [], configuredLevel: "user" },
+			allowRestrictedExtensionTools: false,
+			getSessionAgents: () => [],
+		} as unknown as AgentSession;
+		const factory = createPersistedSubagentReviverFactory({
+			session: parentStub,
+			authStorage,
+			modelRegistry: new ModelRegistry(authStorage),
+			settings: Settings.isolated(),
+			enableLsp: false,
+		});
+		try {
+			const reviver = await factory(ref);
+			if (typeof reviver !== "function") throw new Error("Expected a persisted reviver");
+			const revived = await reviver(ref);
+			if (!("getToolByName" in revived)) throw new Error("Expected an in-process revived session");
+			sessions.push(revived);
+			const readTool = revived.getToolByName("read");
+			if (!readTool) throw new Error("read tool missing on revived session");
+			const listResult = await readTool.execute("revived-mcp-list", { path: "mcp://" });
+			const listText = listResult.content.map(part => (part.type === "text" ? part.text : "")).join("");
+			expect(listText).toContain("MCP resources");
+			expect(listText).toContain(skillUri);
+			const skillResult = await readTool.execute("revived-skill-fallback", { path: skillUri });
+			const skillText = skillResult.content.map(part => (part.type === "text" ? part.text : "")).join("");
+			expect(skillText).toContain("revived-skill-body");
+		} finally {
+			serverResourcesSpy.mockRestore();
+			readResourceSpy.mockRestore();
+			ensureResourcesSpy.mockRestore();
+			AgentRegistry.global().unregister(agentId);
+			MCPManager.resetForTests();
+		}
 	}, 20_000);
 });

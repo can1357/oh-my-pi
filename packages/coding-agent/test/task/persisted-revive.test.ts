@@ -532,7 +532,7 @@ describe("persisted subagent revival", () => {
 		const created = stubCreate();
 		await revivePersisted();
 
-		expect(created.options).toMatchObject({ enableLsp: true, mcpManager: hostileMcp });
+		expect(created.options).toMatchObject({ enableLsp: true, enableMCP: true, mcpManager: hostileMcp });
 		expect(created.options?.mcpTools?.map(tool => tool.name)).toEqual(["mcp__server_read"]);
 		expect([created.options?.restrictToolNames, created.options?.customTools]).toEqual([undefined, undefined]);
 	});
@@ -546,6 +546,7 @@ describe("persisted subagent revival", () => {
 		);
 		const scoped = stubCreate();
 		await revivePersisted({ mcpServers: ["alpha"] });
+		expect(scoped.options).toMatchObject({ enableMCP: true, mcpServers: ["alpha"] });
 		expect(scoped.options?.mcpTools?.map(tool => tool.name)).toEqual(["mcp__alpha_read"]);
 	});
 

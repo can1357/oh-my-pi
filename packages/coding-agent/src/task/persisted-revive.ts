@@ -552,8 +552,9 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 						preloadedCustomToolPaths: [],
 					}
 				: {
-						// Own discovery would connect every configured server; a scoped subagent only reuses the process manager.
-						enableMCP: !mcpManager && mcpServers === undefined,
+						// Own discovery only runs when both mcpManager and mcpServers are unset (sdk.ts: ownsMCPDiscovery);
+						// keeping enableMCP enabled lets the session expose the reused process manager to mcp:// and skill://.
+						enableMCP: mcpServers?.length !== 0,
 						mcpManager,
 						mcpServers,
 						mcpTools: mcpProxyTools.length > 0 ? mcpProxyTools : undefined,
