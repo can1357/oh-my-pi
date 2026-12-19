@@ -2860,6 +2860,11 @@
 					"description": "Computer use is loaded in this session (`/computer`).",
 					"default": false
 				},
+				"dictationAvailable": {
+					"type": "boolean",
+					"description": "`dictation_start` can start: speech-to-text is on (`stt.enabled`) and, in offline mode, a `modelRoles.dictation` model matches the session provider.",
+					"default": false
+				},
 				"slowModeSupported": {
 					"type": "boolean",
 					"description": "`/slow` applies to the active model.",
