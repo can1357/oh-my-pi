@@ -5,6 +5,7 @@ import {
 	isRecord,
 	logger,
 	parseImageMetadata,
+	readLines,
 	Snowflake,
 	untilAborted,
 	withTimeout,
@@ -223,6 +224,7 @@ export interface EvalBackendHost {
 		readonly parseImageMetadata: typeof parseImageMetadata;
 	};
 	readonly utils: {
+		readonly readLines: typeof readLines;
 		readonly isRecord: typeof isRecord;
 		readonly Snowflake: typeof Snowflake;
 		readonly untilAborted: typeof untilAborted;
@@ -426,6 +428,7 @@ export function getEvalBackendHost(): EvalBackendHost {
 			parseImageMetadata,
 		},
 		utils: {
+			readLines,
 			isRecord,
 			Snowflake,
 			untilAborted,

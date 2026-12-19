@@ -80,6 +80,50 @@ describe("readLines", () => {
 		expect(seen).toEqual(["alpha"]);
 		expect(cancelled).toBe(true);
 	});
+
+	it("enforces maxLineBytes on terminated and unterminated lines", async () => {
+		const withinLimit = await collect(readLines(streamOf(["ab", "cde\n12345"]), undefined, { maxLineBytes: 5 }));
+		expect(withinLimit.map(line => decoder.decode(line))).toEqual(["abcde", "12345"]);
+
+		await expect(
+			collect(readLines(streamOf(["ok\n", "too-lo", "ng\n"]), undefined, { maxLineBytes: 5 })),
+		).rejects.toThrow("Line exceeded maximum length of 5 bytes");
+
+		await expect(collect(readLines(streamOf(["abc", "def"]), undefined, { maxLineBytes: 5 }))).rejects.toThrow(
+			"Line exceeded maximum length of 5 bytes",
+		);
+	});
+
+	it.each([Number.NaN, Number.POSITIVE_INFINITY, -1, 1.5])("rejects invalid maxLineBytes %p", async maxLineBytes => {
+		await expect(collect(readLines(streamOf(["ab\n"]), undefined, { maxLineBytes }))).rejects.toThrow(
+			"maxLineBytes must be a non-negative integer",
+		);
+	});
+
+	it("validates maxLineBytes before pulling any chunk", async () => {
+		let pullCount = 0;
+		const stream = new ReadableStream<Uint8Array>(
+			{
+				pull(controller) {
+					pullCount++;
+					controller.close();
+				},
+			},
+			{ highWaterMark: 0 },
+		);
+		await expect(collect(readLines(stream, undefined, { maxLineBytes: Number.NaN }))).rejects.toBeInstanceOf(
+			RangeError,
+		);
+		expect(pullCount).toBe(0);
+	});
+
+	it("treats maxLineBytes 0 as valid: empty lines pass, non-empty lines are rejected", async () => {
+		const empty = await collect(readLines(streamOf(["\n\n"]), undefined, { maxLineBytes: 0 }));
+		expect(empty.map(line => line.length)).toEqual([0, 0]);
+		await expect(collect(readLines(streamOf(["a\n"]), undefined, { maxLineBytes: 0 }))).rejects.toThrow(
+			"Line exceeded maximum length of 0 bytes",
+		);
+	});
 });
 
 it.each([
@@ -141,6 +185,34 @@ describe("ConcatSink", () => {
 		sink.append(new Uint8Array(LARGE));
 		sink.reset(new Uint8Array(16));
 		expect(sink.flush()!.buffer.byteLength).toBeLessThan(LARGE);
+	});
+
+	it("rejects lines exceeding maxLineBytes in appendAndFlushLines and clears the sink", () => {
+		const sink = new ConcatSink();
+		expect(Array.from(sink.appendAndFlushLines(bytes("abcde\nf"), 5)).map(line => decoder.decode(line))).toEqual([
+			"abcde",
+		]);
+		expect(() => Array.from(sink.appendAndFlushLines(bytes("ghijk\n"), 5))).toThrow(
+			"Line exceeded maximum length of 5 bytes",
+		);
+		expect(sink.isEmpty).toBe(true);
+	});
+
+	it.each([Number.NaN, Number.POSITIVE_INFINITY, -1, 1.5])(
+		"rejects invalid maxLineBytes %p in appendAndFlushLines before buffering",
+		maxLineBytes => {
+			const sink = new ConcatSink();
+			expect(() => Array.from(sink.appendAndFlushLines(bytes("abc"), maxLineBytes))).toThrow(RangeError);
+			expect(sink.isEmpty).toBe(true);
+		},
+	);
+
+	it("treats maxLineBytes 0 as valid in appendAndFlushLines", () => {
+		const sink = new ConcatSink();
+		expect(Array.from(sink.appendAndFlushLines(bytes("\n"), 0)).map(line => line.length)).toEqual([0]);
+		expect(() => Array.from(sink.appendAndFlushLines(bytes("a\n"), 0))).toThrow(
+			"Line exceeded maximum length of 0 bytes",
+		);
 	});
 });
 

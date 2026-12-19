@@ -12,23 +12,41 @@ const CR = 0x0d;
 // so one oversized frame does not pin its peak buffer for the stream's life.
 const CONCAT_SINK_RETAIN_BYTES = 1024 * 1024;
 
+/** Options for {@link readLines}. */
+export interface ReadLinesOptions {
+	/** Drop an incomplete final line instead of yielding it. */
+	requireTerminator?: boolean;
+	/** Reject any line (excluding LF) larger than this many bytes. */
+	maxLineBytes?: number;
+}
+
+function assertValidMaxLineBytes(maxLineBytes: number): void {
+	if (!Number.isFinite(maxLineBytes) || maxLineBytes < 0 || !Number.isInteger(maxLineBytes)) {
+		throw new RangeError("maxLineBytes must be a non-negative integer");
+	}
+}
+
 /**
  * Split a byte stream on LF boundaries.
  *
  * Every yielded line owns its bytes and remains unchanged after the generator
  * advances or drains. Line terminators are excluded. Set `requireTerminator`
- * for protocols that must not dispatch an incomplete final line.
+ * for protocols that must not dispatch an incomplete final line. Set
+ * `maxLineBytes` (a non-negative integer, else `RangeError`) to reject any line
+ * (excluding LF) larger than that byte limit before buffering it.
  */
 export async function* readLines(
 	stream: ReadableStream<Uint8Array>,
 	signal?: AbortSignal,
-	options?: { requireTerminator?: boolean },
+	options?: ReadLinesOptions,
 ): AsyncGenerator<Uint8Array> {
+	const maxLineBytes = options?.maxLineBytes;
+	if (maxLineBytes !== undefined) assertValidMaxLineBytes(maxLineBytes);
 	const buffer = new ConcatSink();
 	const source = abortableSource(stream, signal);
 	try {
 		for await (const chunk of source) {
-			for (const line of buffer.appendAndFlushLines(chunk)) {
+			for (const line of buffer.appendAndFlushLines(chunk, maxLineBytes)) {
 				yield line;
 			}
 		}
@@ -168,22 +186,28 @@ export class ConcatSink {
 	 * Append a chunk and yield each complete LF-delimited line.
 	 *
 	 * Yielded lines are owned snapshots. Unlike {@link flush}, they remain
-	 * valid after this sink or the input chunk is mutated.
+	 * valid after this sink or the input chunk is mutated. When `maxLineBytes`
+	 * is set and a line would exceed it, the sink is cleared and an error is thrown.
 	 */
-	*appendAndFlushLines(chunk: Uint8Array): Generator<Uint8Array> {
+	*appendAndFlushLines(chunk: Uint8Array, maxLineBytes?: number): Generator<Uint8Array> {
+		if (maxLineBytes !== undefined) assertValidMaxLineBytes(maxLineBytes);
 		let pos = 0;
 		while (pos < chunk.length) {
 			const nl = chunk.indexOf(LF, pos);
+			const part = nl === -1 ? chunk.subarray(pos) : chunk.subarray(pos, nl);
+			if (maxLineBytes !== undefined && this.#length + part.length > maxLineBytes) {
+				this.clear();
+				throw new Error(`Line exceeded maximum length of ${maxLineBytes} bytes`);
+			}
 			if (nl === -1) {
-				this.append(chunk.subarray(pos));
+				this.append(part);
 				return;
 			}
-			const suffix = chunk.subarray(pos, nl);
 			pos = nl + 1;
 			if (this.isEmpty) {
-				yield new Uint8Array(suffix);
+				yield new Uint8Array(part);
 			} else {
-				this.append(suffix);
+				this.append(part);
 				const payload = this.flush();
 				if (payload) {
 					yield new Uint8Array(payload);
