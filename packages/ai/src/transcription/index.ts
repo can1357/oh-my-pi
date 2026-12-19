@@ -1,5 +1,6 @@
 import type { Api, Model } from "@oh-my-pi/pi-catalog/types";
 import * as AIError from "../error";
+import { getProviderHooks } from "../provider-hooks";
 import { transcribeOpenAI, type TranscriptionOptions } from "./openai-transcriptions";
 import type { TranscriptionRequest, TranscriptionResult } from "./types";
 import { transcribeXai } from "./xai-stt";
@@ -17,12 +18,14 @@ export function isTranscriptionApi(api: Api): api is TranscriptionApi {
 	return TRANSCRIPTION_APIS.some(id => id === api);
 }
 
-/** Dispatch an audio transcription through the transport selected by the catalog model. */
+/** Dispatch an audio transcription through the provider's hook, else the transport selected by the catalog model. */
 export function transcribeAudio(
 	model: Model<Api>,
 	request: TranscriptionRequest,
 	options: TranscriptionOptions,
 ): Promise<TranscriptionResult> {
+	const transcribe = getProviderHooks(model.provider)?.transcribe;
+	if (transcribe) return transcribe(model, request, options);
 	switch (model.api) {
 		case "openai-transcriptions":
 			return transcribeOpenAI(model, request, options);

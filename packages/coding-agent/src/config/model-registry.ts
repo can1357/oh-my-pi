@@ -27,6 +27,7 @@ import type {
 	ImageGenerationRequest,
 	ImageGenerationResult,
 } from "@oh-my-pi/pi-ai/images/types";
+import type { TranscriptionOptions, TranscriptionRequest, TranscriptionResult } from "@oh-my-pi/pi-ai/transcription";
 import type { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { litellmUsageProvider } from "@oh-my-pi/pi-ai/usage/litellm";
 import { buildDiscoveredModel, buildModel, nextBuildPriceChange } from "@oh-my-pi/pi-catalog/build";
@@ -5972,10 +5973,11 @@ export class ModelRegistry {
 			});
 		}
 
-		if (config.stream || config.generateImage) {
+		if (config.stream || config.generateImage || config.transcribe) {
 			const hooks: ProviderHooks = { ...getProviderHooks(providerName) };
 			if (config.stream) hooks.stream = config.stream;
 			if (config.generateImage) hooks.generateImage = config.generateImage;
+			if (config.transcribe) hooks.transcribe = config.transcribe;
 			setProviderHooks(providerName, hooks);
 		}
 		if (config.webSearch) this.#runtimeWebSearches.set(providerName, config.webSearch);
@@ -6569,6 +6571,12 @@ export interface ProviderConfigInput {
 		request: ImageGenerationRequest,
 		options: ImageGenerationOptions,
 	): Promise<ImageGenerationResult>;
+	/** Transcribes audio with this provider's speech-to-text models ({@link ProviderHooks.transcribe}). */
+	transcribe?(
+		model: Model<Api>,
+		request: TranscriptionRequest,
+		options: TranscriptionOptions,
+	): Promise<TranscriptionResult>;
 	/**
 	 * Fetches a built-in provider's model roster in place of its own discovery request, for every
 	 * signed-in account (or the configured key as one account). Resolves `null` to keep the cached
