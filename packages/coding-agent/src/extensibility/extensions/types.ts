@@ -109,7 +109,7 @@ import type { LocalProtocolOptions } from "../../internal-urls/local-protocol";
 import type { LoopLimitConfig } from "../../modes/loop-limit";
 import type { MemoryRuntimeContext } from "../../memory-backend";
 import type { AsyncJobManagerApi } from "../../async/job-manager";
-import type { AsyncJobSnapshot, SendUserMessageOptions } from "../../session/agent-session";
+import type { AsyncJobSnapshot, SendUserMessageOptions, SentUserMessage } from "../../session/agent-session";
 import type { ExtensionAgentAccess } from "./agent-run";
 import type { EphemeralTurnOptions, EphemeralTurnResult } from "../../session/agent-session-types";
 import type { CompactMode } from "../../session/compaction";
@@ -2521,8 +2521,22 @@ export interface ExtensionAPI {
 	/** Send a user prompt: idle starts a turn; streaming queues as steer unless deliverAs is set.
 	 *  `deliverAs: "aside"` injects at the next step boundary without interrupting the in-flight tool
 	 *  batch while streaming, except that it ends a running interruptible `wait`; idle still starts a turn.
-	 *  Rejects with `PromptDroppedError` if the message was not admitted (e.g. abort or cost cap). */
-	sendUserMessage(content: string | (TextContent | ImageContent)[], options?: SendUserMessageOptions): Promise<void>;
+	 *  Rejects with `PromptDroppedError` if the session refused the message (e.g. abort or cost cap).
+	 *
+	 *  The returned promise settles when a queued message is queued, and, for a message that starts a
+	 *  turn, when that turn ends. Its `admitted` promise settles as soon as the session admitted the
+	 *  message: the turn it starts began its setup, or it landed on a steer/follow-up/aside queue. It rejects,
+	 *  like the returned promise, when the session refused the message before admission; a refusal
+	 *  after admission (e.g. a cost cap) rejects only the returned promise. An extension that relays
+	 *  messages can await `admitted` to tell its sender the message arrived without waiting for the
+	 *  turn:
+	 *
+	 *  ```ts
+	 *  const sent = pi.sendUserMessage(text, { deliverAs: "steer" });
+	 *  await sent.admitted; // queued, or its turn is running: tell the sender it arrived
+	 *  await sent; // as before: resolves once queued; a message that started a turn waits for it to end
+	 *  ``` */
+	sendUserMessage(content: string | (TextContent | ImageContent)[], options?: SendUserMessageOptions): SentUserMessage;
 
 	/** Append a custom entry to the session for state persistence (not sent to LLM). */
 	appendEntry<T = unknown>(customType: string, data?: T): void;
@@ -2791,11 +2805,14 @@ export type SendMessageHandler = <T = unknown>(
 ) => void;
 
 /** `deliverAs: "aside"` injects at the next step boundary without interrupting the in-flight tool
- *  batch while streaming, except that it ends a running interruptible `wait`; idle still starts a turn. */
+ *  batch while streaming, except that it ends a running interruptible `wait`; idle still starts a turn.
+ *  A host that knows when the session admitted the message returns it as `admitted` (the promise
+ *  `AgentSession.sendUserMessage` returns carries it); for any other, `pi.sendUserMessage` reports the
+ *  message admitted when the returned promise settles. */
 export type SendUserMessageHandler = (
 	content: string | (TextContent | ImageContent)[],
 	options?: SendUserMessageOptions,
-) => Promise<void>;
+) => Promise<void> & Partial<Pick<SentUserMessage, "admitted">>;
 
 export type AppendEntryHandler = <T = unknown>(customType: string, data?: T) => void;
 

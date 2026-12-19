@@ -424,6 +424,7 @@ import type {
 	RoleModelCycle,
 	RoleModelCycleResult,
 	SendUserMessageOptions,
+	SentUserMessage,
 	SessionOAuthAccountList,
 	SessionStats,
 	SteerOptions,
@@ -14005,10 +14006,31 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * Omitted `deliverAs` starts a turn when idle and queues as a steer while streaming.
 	 * Explicit `steer` or `followUp` queues the input; the queue drain can start a turn when
 	 * idle. Idle `aside` starts a turn directly, since there is no live run to inject into.
+	 *
+	 * The returned promise settles when a queued message is queued, and when one that starts a turn
+	 * ends it; its `admitted` promise settles as soon as the session admitted the message: it is queued,
+	 * or the turn it starts began its setup ({@link SentUserMessage}). It rejects with the refusal when the
+	 * session refuses the message before admission; a refusal after admission settles only the returned
+	 * promise.
 	 */
-	async sendUserMessage(
+	sendUserMessage(
 		content: string | (TextContent | ImageContent)[],
 		options?: SendUserMessageOptions,
+	): SentUserMessage {
+		const admission = Promise.withResolvers<void>();
+		// A refusal rejects the returned promise too, which callers already observe: a caller that
+		// never reads `admitted` must not turn it into an unhandled rejection.
+		admission.promise.catch(() => {});
+		const sent = this.#sendUserMessage(content, options, () => admission.resolve());
+		// Earlier admission wins; otherwise the send's own outcome settles `admitted`.
+		void sent.then(admission.resolve, admission.reject);
+		return Object.assign(sent, { admitted: admission.promise });
+	}
+
+	async #sendUserMessage(
+		content: string | (TextContent | ImageContent)[],
+		options: SendUserMessageOptions | undefined,
+		onAdmitted: () => void,
 	): Promise<void> {
 		// Normalize content to text string + optional images
 		let text: string;
@@ -14036,6 +14058,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				!(await this.#queueUserMessage(text, images, queueMode, {
 					attribution: options?.attribution,
 					rawText: text,
+					onPromptAdmitted: onAdmitted,
 				}))
 			) {
 				throw new PromptDroppedError();
@@ -14059,6 +14082,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			images,
 			streamingBehavior: deliveredAsAside ? "aside" : "steer",
 			throwOnDrop: true,
+			onPromptAdmitted: onAdmitted,
 		});
 	}
 

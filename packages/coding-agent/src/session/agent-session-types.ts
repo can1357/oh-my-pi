@@ -647,6 +647,21 @@ export interface SendUserMessageOptions {
 	attribution?: MessageAttribution;
 }
 
+/**
+ * What {@link AgentSession.sendUserMessage} returns: the promise it always returned, which settles once the
+ * message is queued, or for a message that starts a turn when that turn ends, plus the moment of admission.
+ */
+export type SentUserMessage = Promise<void> & {
+	/**
+	 * Settles as soon as the session admitted the message: the turn it starts began its setup, or it landed on a
+	 * steer, follow-up or aside queue. Rejects, with the error the promise itself rejects with, when the session refused
+	 * the message before admission. Admission is not proof a model call occurs: a refusal after admission (a cost
+	 * cap, an abort racing turn setup, a missing model or credential) rejects the promise and leaves `admitted`
+	 * settled. Never an unhandled rejection: a caller that ignores `admitted` still sees the refusal on the promise.
+	 */
+	readonly admitted: Promise<void>;
+};
+
 /** Result from cycleModel(). */
 export interface ModelCycleResult {
 	model: Model;

@@ -137,6 +137,10 @@
 - OpenRouter web searches now respect provider ordering and restrictions (`compat.openRouterRouting`, `@provider` pins, and `compat.extraBody.provider` overrides) and are attributed to omp on OpenRouter ([#23220](https://github.com/can1357/oh-my-pi/pull/23220) by [@stevenwhitlow](https://github.com/stevenwhitlow))
 - Eval `commit()` offers the deletion of files behind a symlinked directory, such as the old side of a `git mv` replaced by a link, and refuses a selection that would put a file and a directory at the same path instead of writing a tree `git fsck` and remotes reject ([#23214](https://github.com/can1357/oh-my-pi/issues/23214))
 
+### Added
+
+- `pi.sendUserMessage` and `AgentSession.sendUserMessage` return a promise with an `admitted` property that settles as soon as the session admitted the message (the turn it starts began its setup, or it landed on a steer, follow-up or aside queue) and rejects with the refusal when the session refused it before admission, so an extension can acknowledge a relayed message without waiting for its turn; the promise itself keeps its meaning ([#23170](https://github.com/can1357/oh-my-pi/pull/23170) by [@mttzzz](https://github.com/mttzzz))
+
 ## [19.8.0] - 2026-12-17
 
 ### Added
