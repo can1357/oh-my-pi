@@ -3,7 +3,7 @@
  * user turn once due (behind a running turn), keeps it across a reopen of the session file, and never
  * sends a cancelled one.
  */
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterAll, afterEach, beforeAll, describe, expect, it } from "bun:test";
 import * as path from "node:path";
 import { scheduler as eventLoop } from "node:timers/promises";
 import type { UsageLimit } from "@oh-my-pi/pi-ai";
@@ -294,6 +294,8 @@ import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { refusalDisplayRows } from ${JSON.stringify(path.join(import.meta.dir, "../../agent/test/helpers.ts"))};
+process.stdout.write("ready\\n");
+await Bun.stdin.text();
 const label = process.argv[1];
 const cwd = process.argv[2];
 const [, failure] = refusalDisplayRows().find(([name]) => name === label);
@@ -329,29 +331,79 @@ auth.close();
 process.stdout.write(JSON.stringify({ dropped, remaining }));
 `;
 
-// Failure mode: an unprintable error-listener failure escapes the delivery catch, so the prompt is neither reported
-// dropped nor retired.
-it.each(refusalDisplayRows().map(([label]) => label))(
-	"reports the scheduled prompt dropped and retires it after a %s outside command failure",
-	async label => {
-		const dir = TempDir.createSync("pi-scheduled-failure-");
-		try {
-			const child = Bun.spawn([process.execPath, "-e", isolatedSchedulerProgram, label, dir.path()], {
-				stdout: "pipe",
-				stderr: "pipe",
-			});
-			const [stdout, stderr, exitCode] = await Promise.all([
-				new Response(child.stdout).text(),
-				new Response(child.stderr).text(),
-				child.exited,
-			]);
+const READY = "ready\n";
+
+interface WarmScheduler {
+	run(): Promise<{ stdout: string; stderr: string; exitCode: number }>;
+	stop(): Promise<void>;
+}
+
+/** Starts a child through its imports; it runs its scheduler once `run()` closes its stdin. */
+async function startWarmScheduler(label: string): Promise<WarmScheduler> {
+	const dir = TempDir.createSync("pi-scheduled-failure-");
+	const child = Bun.spawn([process.execPath, "-e", isolatedSchedulerProgram, label, dir.path()], {
+		stdin: "pipe",
+		stdout: "pipe",
+		stderr: "pipe",
+	});
+	const stderr = new Response(child.stderr as ReadableStream<Uint8Array>).text();
+	const reader = (child.stdout as ReadableStream<Uint8Array>).getReader();
+	const decoder = new TextDecoder();
+	let stdout = "";
+	const readChunk = async (): Promise<boolean> => {
+		const { done, value } = await reader.read();
+		if (!done) stdout += decoder.decode(value, { stream: true });
+		return !done;
+	};
+	while (!stdout.includes(READY)) {
+		if (!(await readChunk())) {
+			const exitCode = await child.exited;
+			dir.removeSync();
+			throw new Error(`The scheduler child exited ${exitCode} before its imports finished: ${await stderr}`);
+		}
+	}
+	stdout = stdout.slice(stdout.indexOf(READY) + READY.length);
+	return {
+		async run() {
+			child.stdin.end();
+			let more = true;
+			while (more) more = await readChunk();
+			return { stdout, stderr: await stderr, exitCode: await child.exited };
+		},
+		async stop() {
+			child.kill();
+			await child.exited;
+			dir.removeSync();
+		},
+	};
+}
+
+// A child's cold start (the spawn and its module imports) is setup under the hook's own bound: on a loaded machine it
+// alone can outlast a case's 5 s clock, which then times only the scheduler's work.
+describe("scheduled prompt after an outside command failure", () => {
+	const labels = refusalDisplayRows().map(([label]) => label);
+	const children = new Map<string, WarmScheduler>();
+	beforeAll(async () => {
+		const started = await Promise.all(labels.map(async label => [label, await startWarmScheduler(label)] as const));
+		for (const [label, warm] of started) children.set(label, warm);
+	}, 60_000);
+	afterAll(async () => {
+		await Promise.all([...children.values()].map(warm => warm.stop()));
+	});
+
+	// Failure mode: an unprintable error-listener failure escapes the delivery catch, so the prompt is neither reported
+	// dropped nor retired.
+	it.each(labels)(
+		"reports the scheduled prompt dropped and retires it after a %s outside command failure",
+		async label => {
+			const warm = children.get(label);
+			if (!warm) throw new Error(`No warmed scheduler child for ${label}`);
+			const { stdout, stderr, exitCode } = await warm.run();
 			expect(exitCode, stderr).toBe(0);
 			expect(JSON.parse(stdout)).toEqual({
 				dropped: [{ text: "/scheduled-broken", reasonIsText: true }],
 				remaining: 0,
 			});
-		} finally {
-			dir.removeSync();
-		}
-	},
-);
+		},
+	);
+});
