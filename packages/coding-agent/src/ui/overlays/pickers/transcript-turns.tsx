@@ -17,13 +17,13 @@ import {
 } from "@oh-my-pi/pi-tui";
 import { legacyTextToRichText } from "../../../atoms";
 import { readArgsCollapseIntoGroup } from "../../../session/transcript/read-tool-group";
-import { imageContent, textContent } from "../../../session/transcript/transcript-entry";
+import { detachColdMessage, imageContent, textContent } from "../../../session/transcript/transcript-entry";
 import "../../tools";
 import { AssistantMessageBlock } from "../../transcript/messages/assistant-message";
 import { UserMessage } from "../../transcript/messages/user-message";
 import { ReadGroup, ReadGroupBlock } from "../../transcript/read-group";
 import { fileChangeCalls } from "../../../session/transcript/file-change-calls";
-import { isColdStowed, readColdTransiently } from "../../../session/cold-store";
+import { readColdTransiently } from "../../../session/cold-store";
 import { jobFrameResult, type JobResultLookup } from "../../../session/transcript/tool-execution";
 import { fileChangeToolCall, ToolBlock, ToolCall } from "../../transcript/tool-block";
 
@@ -96,20 +96,6 @@ function TurnBlocks(props: {
 	}
 	reads?.seal();
 	return blocks;
-}
-
-/** Copy a stowed message into a detached view object so rendering a picker turn never hydrates the journal entry. */
-function detachColdMessage(message: AgentMessage): AgentMessage {
-	if (message.role === "assistant" && isColdStowed(message, "content")) {
-		return { ...message, content: message.content };
-	}
-	if (message.role === "toolResult" && (isColdStowed(message, "content") || isColdStowed(message, "details"))) {
-		return { ...message, content: message.content, details: message.details };
-	}
-	if (message.role === "user" && isColdStowed(message, "content")) {
-		return { ...message, content: message.content };
-	}
-	return message;
 }
 
 /** The nodes a selector's look draws, built on first draw and owned by the creating screen; ^O expands every turn. */
