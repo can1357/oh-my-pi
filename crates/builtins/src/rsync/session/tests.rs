@@ -711,6 +711,48 @@ fn cancelled_run_exits_20() {
 }
 
 #[test]
+fn late_host_cancellation_keeps_completed_copy_success() {
+	use clap::Parser as _;
+
+	use crate::openfile::{OpenFile, Stream};
+
+	struct CancelOnSummary(Arc<AtomicBool>);
+
+	impl Read for CancelOnSummary {
+		fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+			Ok(0)
+		}
+	}
+
+	impl Write for CancelOnSummary {
+		fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+			if buf.windows(b"Number of files:".len()).any(|text| text == b"Number of files:") {
+				self.0.store(true, Ordering::Relaxed);
+			}
+			Ok(buf.len())
+		}
+
+		fn flush(&mut self) -> io::Result<()> {
+			Ok(())
+		}
+	}
+
+	impl Stream for CancelOnSummary {}
+
+	let dir = tempfile::tempdir().unwrap();
+	fs::write(dir.path().join("src"), b"completed").unwrap();
+	let (mut host, cap) = crate::host::Host::for_test_owning("rsync", Vec::new(), dir.path());
+	let cancel = host.cancel_flag_for_test();
+	host.set_test_stdout(OpenFile::stream(Box::new(CancelOnSummary(Arc::clone(&cancel)))));
+	let parsed = Rsync::try_parse_from(["rsync", "--", "--stats", "src", "dst"]).unwrap();
+	let code = crate::host::run_caught::<Rsync>(parsed, &mut host);
+
+	assert!(cancel.load(Ordering::Relaxed), "the summary must trigger cancellation");
+	assert_eq!((code, cap.err().as_str()), (0, ""));
+	assert_eq!(fs::read(dir.path().join("dst")).unwrap(), b"completed");
+}
+
+#[test]
 fn local_archive_copy_then_noop_rerun() {
 	let dir = tempfile::tempdir().unwrap();
 	let src = dir.path().join("src");
