@@ -10,6 +10,7 @@
 - Hosts can use `Agent.queuedMessageReleaseEpoch` to keep delayed queue-hold settlements from overriding a later explicit release ([#22228](https://github.com/can1357/oh-my-pi/pull/22228) by [@sjawhar](https://github.com/sjawhar))
 - Hosts can use `Agent.withholdQueuedMessages()` to keep queued input out of every automatic dequeue, in the same custody as input a refused request touched, until a later explicit request releases it ([#22228](https://github.com/can1357/oh-my-pi/pull/22228) by [@sjawhar](https://github.com/sjawhar))
 - Turn-end hooks can use `AgentTurnEndContext.canStart()` to see a refusal the run accepted while the hook awaits, before they start work for the run ([#22228](https://github.com/can1357/oh-my-pi/pull/22228) by [@sjawhar](https://github.com/sjawhar))
+- Hosts can read `Agent.runRefused` to see that the run in progress has accepted a refusal while it still unwinds, before its end publishes the refusal; it is cleared when the run ends ([#22228](https://github.com/can1357/oh-my-pi/pull/22228) by [@sjawhar](https://github.com/sjawhar))
 
 ### Fixed
 

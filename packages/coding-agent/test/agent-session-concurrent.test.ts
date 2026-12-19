@@ -17,19 +17,26 @@ import {
 	type AgentTool,
 } from "@oh-my-pi/pi-agent-core";
 import { CompactionCancelledError } from "@oh-my-pi/pi-agent-core/compaction";
-import type {
-	AssistantMessage,
-	AssistantMessageEvent,
-	Context,
-	Message,
-	SimpleStreamOptions,
-	ToolCall,
+import {
+	type AssistantMessage,
+	type AssistantMessageEvent,
+	type Context,
+	type Message,
+	type SimpleStreamOptions,
+	streamSimple,
+	type ToolCall,
+	unregisterCustomApis,
 } from "@oh-my-pi/pi-ai";
 import {
 	accumulateToolCallArgumentsDelta,
 	finalizeToolCallArgumentsDone,
 } from "@oh-my-pi/pi-ai/providers/openai-shared";
-import { createMockModel, type MockModel, type MockModelOptions } from "@oh-my-pi/pi-ai/providers/mock";
+import {
+	createMockModel,
+	type MockModel,
+	type MockModelOptions,
+	registerMockApi,
+} from "@oh-my-pi/pi-ai/providers/mock";
 import { kStreamingPartialJson } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
@@ -57,8 +64,10 @@ import {
 import { SessionMaintenance } from "@oh-my-pi/pi-coding-agent/session/session-maintenance";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { SessionMemory } from "@oh-my-pi/pi-coding-agent/session/session-memory";
+import { TurnRecovery } from "@oh-my-pi/pi-coding-agent/session/turn-recovery";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { removeSyncWithRetries, Snowflake } from "@oh-my-pi/pi-utils";
+import { refusingAdmission } from "../../ai/test/helpers/refusing-admission";
 
 const MODEL = getBundledModel("anthropic", "claude-sonnet-4-5")!;
 // A bundled Harmony-mitigation target, so a leak marker takes the abort_retry path.
@@ -2358,5 +2367,122 @@ describe("AgentSession automatic continuations after an accepted refusal", () =>
 
 		await run(s, "Next request");
 		expect(lastRequestCarries(contexts, [STREAMED_MAIN, STREAMED_COMPANION]).counts).toEqual([1, 1]);
+	});
+
+	const UNWIND_PROMPT = "Prompt the person sent while the refused run unwound";
+	const UNWIND_SOURCE = "concurrent-unwinding-refusal";
+
+	/** The notice the agent queues during the run that is then refused: input that refusal holds back. */
+	const queueAgentNotice = (s: AgentSession | undefined) =>
+		s?.agent.followUp({
+			role: "custom",
+			customType: "agent-notice",
+			content: AGENT_NOTICE,
+			display: false,
+			attribution: "agent",
+			timestamp: Date.now(),
+		});
+
+	/**
+	 * Starts the person's first request, whose run accepts a refusal and then waits on `unwind` before it ends; sends
+	 * the person's prompt in that window, then ends the run and waits for the session to settle.
+	 */
+	async function promptWhileRefusedRunUnwinds(
+		s: AgentSession,
+		accepted: Promise<void>,
+		unwind: PromiseWithResolvers<void>,
+	): Promise<void> {
+		const running = s.prompt("First request", PERSON);
+		await accepted;
+		await s.prompt(UNWIND_PROMPT, { ...PERSON, streamingBehavior: "followUp" });
+		unwind.resolve();
+		await running;
+		await s.waitForIdle();
+		expect(s.messages.some(message => message.role === "assistant" && message.errorDispatchRefused)).toBe(true);
+	}
+
+	// Failure mode: the person's prompt arrives after the run accepted its refusal but before the run ends; its release
+	// runs before the refusal is the latest run's, so once the run ends the held input is withheld again and the
+	// person's run goes without it. The refusal here is the transport's: the request's `beforeDispatch` admission
+	// refuses a frame, and the transport records it in the run's record.
+	it("carries the held input with a person's prompt sent while a run its transport admission refused unwinds", async () => {
+		const accepted = Promise.withResolvers<void>();
+		const unwind = Promise.withResolvers<void>();
+		const live: { session?: AgentSession } = {};
+		registerMockApi(UNWIND_SOURCE);
+		try {
+			const provider = createMockModel({
+				responses: [
+					async (_context, options) => {
+						queueAgentNotice(live.session);
+						const admit = options?.beforeDispatch;
+						if (!admit) throw new Error("no admission was offered");
+						try {
+							admit();
+						} catch (error) {
+							accepted.resolve();
+							await unwind.promise;
+							throw error;
+						}
+						throw new Error("the frame was admitted");
+					},
+				],
+				handler: { content: ["answered"] },
+			});
+			// The request is admitted; the frame its response sends is refused.
+			const admission = refusingAdmission(REFUSAL, 2);
+			const agent = makeAgent(
+				(_model, context, options) =>
+					streamSimple(provider, context, { ...options, beforeDispatch: admission.beforeDispatch }),
+				[],
+			);
+			const s = start({ agent });
+			live.session = s;
+
+			await promptWhileRefusedRunUnwinds(s, accepted.promise, unwind);
+
+			expect(provider.calls.length).toBeGreaterThan(1);
+			const contexts = provider.calls.map(entry => entry.context);
+			expect(lastRequestCarries(contexts, [UNWIND_PROMPT, AGENT_NOTICE]).counts).toEqual([1, 1]);
+		} finally {
+			unregisterCustomApis(UNWIND_SOURCE);
+		}
+	});
+
+	// Failure mode: as above, for a refusal the usage preflight before the run's next request records.
+	it("carries the held input with a person's prompt sent while a run its usage preflight refused unwinds", async () => {
+		const contexts: Context[] = [];
+		const accepted = Promise.withResolvers<void>();
+		const unwind = Promise.withResolvers<void>();
+		const live: { session?: AgentSession } = {};
+		let deny = false;
+		vi.spyOn(TurnRecovery.prototype, "maybeApplyUsageAwareFallback").mockImplementation(
+			async (_signal, _confirmer, onDenial) => {
+				if (!deny) return false;
+				deny = false;
+				onDenial?.(REFUSAL);
+				accepted.resolve();
+				await unwind.promise;
+				throw REFUSAL;
+			},
+		);
+		const { agent, calls } = scriptedAgent(
+			[toolCallTurn([call("call_probe", "probe")]), recorded(contexts, finish()), recorded(contexts, finish())],
+			{
+				tools: [
+					makeTool("probe", "probed", () => {
+						queueAgentNotice(live.session);
+						deny = true;
+					}),
+				],
+			},
+		);
+		const s = start({ agent, settings: Settings.isolated({ "retry.usageAwareFallback": true }) });
+		live.session = s;
+
+		await promptWhileRefusedRunUnwinds(s, accepted.promise, unwind);
+
+		expect(calls.count).toBeGreaterThan(1);
+		expect(lastRequestCarries(contexts, [UNWIND_PROMPT, AGENT_NOTICE]).counts).toEqual([1, 1]);
 	});
 });

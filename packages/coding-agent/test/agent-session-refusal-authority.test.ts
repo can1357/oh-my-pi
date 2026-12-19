@@ -815,6 +815,26 @@ const ENTRY_ROWS: EntryRow[] = [
 			}),
 	},
 	{
+		// Written by the person before the refusal; its timer firing is not their answer to it.
+		name: "a /schedule prompt its timer fires",
+		kind: "own",
+		sendsEntry: true,
+		enter: async h => {
+			// The scheduler hands the prompt over once it is admitted; its run starts after setup, so wait for it.
+			const delivered = Promise.withResolvers<void>();
+			const unsubscribe = h.s.subscribe(event => {
+				const message = event.type === "message_end" ? event.message : undefined;
+				if (message?.role === "user" && JSON.stringify(message.content).includes(ENTRY)) {
+					delivered.resolve();
+				}
+			});
+			h.s.scheduledPrompts.add(ENTRY, Date.now() - 1);
+			h.s.scheduledPrompts.start();
+			await delivered.promise;
+			unsubscribe();
+		},
+	},
+	{
 		name: "a peer IRC message",
 		kind: "own",
 		sendsEntry: true,

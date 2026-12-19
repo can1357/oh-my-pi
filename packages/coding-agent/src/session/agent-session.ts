@@ -5014,7 +5014,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const run = this.prompt(scheduled.text, {
 			streamingBehavior: "followUp",
 			userInitiated: true,
-			origin: "outside",
+			// The person wrote it before any refusal, but its timer firing is not their answer to one: after a refused
+			// run it starts a run of its own and leaves the held input for the person's next prompt.
+			hostTurn: true,
 			onPromptAdmitted: () => {
 				taken = true;
 				admitted.resolve();
@@ -8810,11 +8812,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * Explicit input lifts the drain's block and releases the input refused requests withheld, which starts a new
 	 * release epoch ({@link Agent.queuedMessageReleaseEpoch}). Automatic input only lifts the block.
 	 */
-	#releaseQueuedMessagesForExplicitInput(refused = this.#latestRunRefused()): void {
+	#releaseQueuedMessagesForExplicitInput(refused = this.#latestRunRefused() || this.agent.runRefused): void {
 		this.#allowQueuedMessageDrainRetry();
-		// After a refused run the explicit request carries the input that refusal held back once: a later run start's
-		// check leaves it deliverable. A run that starts without a prompt (a drained steer or follow-up, a retry) takes no
-		// pending next-turn message, so those join the follow-up queue; a prompt has already taken them.
+		// After a refused run, or while a run that accepted its refusal still unwinds, the explicit request carries the
+		// input that refusal held back once: a later run start's check leaves it deliverable. A run that starts without
+		// a prompt (a drained steer or follow-up, a retry) takes no pending next-turn message, so those join the
+		// follow-up queue; a prompt has already taken them.
 		if (refused) {
 			for (const message of this.#takePendingNextTurnMessages("explicit")) this.agent.followUp(message);
 			for (const message of [...this.agent.peekSteeringQueue(), ...this.agent.peekFollowUpQueue()]) {

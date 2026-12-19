@@ -245,7 +245,9 @@ describe("AgentSession scheduled prompts", () => {
 	});
 });
 
-it("releases a refused cohort once when the person's scheduled prompt becomes due", async () => {
+// Failure mode: the scheduled prompt's timer firing counts as the person answering the refusal, so its run carries the
+// input the refusal withheld; that input waits for the person's next prompt.
+it("keeps a refused cohort for the person's next prompt when their scheduled prompt fires", async () => {
 	const retained = "scheduled retained request";
 	const scheduled = "scheduled explicit request";
 	const delivered = Promise.withResolvers<void>();
@@ -268,15 +270,11 @@ it("releases a refused cohort once when the person's scheduled prompt becomes du
 	await delivered.promise;
 	await session.waitForIdle();
 
-	expect(recordedUserMessages(session.messages, retained)).toBe(1);
+	expect(recordedUserMessages(session.messages, retained)).toBe(0);
 	expect(recordedUserMessages(session.messages, scheduled)).toBe(1);
-	expect(
-		requestsCarrying(
-			mock.calls.map(call => call.context),
-			scheduled,
-			true,
-		),
-	).toBeGreaterThan(0);
+	const contexts = () => mock.calls.map(call => call.context);
+	expect(requestsCarrying(contexts(), scheduled, true)).toBeGreaterThan(0);
+	expect(requestsCarrying(contexts(), retained, true)).toBe(0);
 	await session.prompt("later scheduled control", { origin: "outside" });
 	await session.waitForIdle();
 	expect(recordedUserMessages(session.messages, retained)).toBe(1);

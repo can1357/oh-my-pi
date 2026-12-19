@@ -544,8 +544,8 @@ export interface PromptOptions {
 	origin?: InputOrigin;
 	/**
 	 * Internal: a turn the host sends on the session's own behalf (the task executor's assignment to its subagent, a
-	 * `/compress` round). After a refused run it starts a fresh run like outside input, with agent and extension input
-	 * withheld first; as inside input it releases nothing a refused request withheld.
+	 * `/compress` round, a `/schedule` prompt its timer fires). After a refused run it starts a fresh run with its own
+	 * input only; it carries and releases nothing a refused request held back.
 	 */
 	hostTurn?: boolean;
 	/** Explicit billing/initiator attribution. */

@@ -485,6 +485,8 @@ export class Agent {
 	#anyWithheld = false;
 	/** How many times a later explicit request released withheld input ({@link releaseWithheldQueuedMessages}). */
 	#withheldReleases = 0;
+	/** Aborted once the run in progress accepts a refusal ({@link runRefused}); unset between runs. */
+	#runRefusalSignal: AbortSignal | undefined;
 	#steeringWaiters = new Set<() => void>();
 	#queuedMessageGrouping?: (previous: AgentMessage, next: AgentMessage) => boolean;
 
@@ -1760,6 +1762,15 @@ export class Agent {
 		return this.#withheldReleases;
 	}
 
+	/**
+	 * Whether the run in progress has accepted a refusal. Read-only state, set only when that run accepts a refusal and
+	 * cleared when the run ends, for input a host takes while the run unwinds, before the run's end publishes the
+	 * refusal (`errorDispatchRefused`).
+	 */
+	get runRefused(): boolean {
+		return this.#runRefusalSignal?.aborted === true;
+	}
+
 	#withhold(messages: Iterable<AgentMessage>): void {
 		for (const message of messages) {
 			this.#withheldMessages.add(message);
@@ -2308,6 +2319,7 @@ export class Agent {
 			refusalCohort = { releases: this.#withheldReleases, messages: this.#refusalCohort() };
 			refusalAbort.abort();
 		});
+		this.#runRefusalSignal = refusalAbort.signal;
 		const runRefusal: AgentRunRefusal = {
 			get refusal() {
 				return record.refusal;
@@ -2714,6 +2726,7 @@ export class Agent {
 			);
 			resolveRun?.();
 			if (this.#detachController === detachController) this.#detachController = undefined;
+			if (this.#runRefusalSignal === refusalAbort.signal) this.#runRefusalSignal = undefined;
 			if (this.#abortController === loopAbortController) {
 				this.#state.isStreaming = false;
 				this.#state.streamMessage = null;
