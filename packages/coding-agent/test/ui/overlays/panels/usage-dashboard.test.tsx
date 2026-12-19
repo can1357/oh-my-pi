@@ -1,6 +1,10 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
+import { expect, it } from "bun:test";
 import type { UsageLimit, UsageReport } from "@oh-my-pi/pi-ai";
-import { CORPUS_NOW } from "@oh-my-pi/pi-tui/testing/corpus";
+import { createRoot, resolveChildren, type UiNode } from "@oh-my-pi/pi-tui";
+import { paintNode } from "@oh-my-pi/pi-tui/term/paint";
+import { CORPUS_NOW, corpusEnvironment, describeTree } from "@oh-my-pi/pi-tui/testing/corpus";
+import { stripEscapes } from "@oh-my-pi/pi-tui/text/ansi";
 import {
 	type DailyActivityPoint,
 	UsageDashboardModel,
@@ -170,4 +174,70 @@ panelSuite({
 		if (!options) throw new Error(`unknown case ${caseName}`);
 		return mountDashboard(options);
 	},
+});
+
+// Two workspaces of one email, one paying with credits and one its spend cap stops, beside an account
+// whose spend cap is no stop while included usage still covers it.
+it("names each credit-funded workspace on the card and in Details", () => {
+	const codex = (email: string, accountId: string, used: number, credits: UsageReport["credits"]) =>
+		report("openai-codex", email, [limit("openai-codex", "7d", "7 days", used, used >= 1 ? "exhausted" : "ok")], {
+			metadata: { email, accountId },
+			credits,
+		});
+	const model = new UsageDashboardModel({
+		reports: [
+			codex("shared@test", "ws-personal", 1, {
+				balance: "20",
+				unit: "credits",
+				hasCredits: true,
+				includedUsageAllowed: false,
+				funding: "credits",
+			}),
+			codex("shared@test", "ws-team", 1, {
+				balance: "40",
+				unit: "credits",
+				hasCredits: true,
+				spendCapReached: true,
+				includedUsageAllowed: false,
+				funding: "blocked",
+			}),
+			codex("covered@test", "ws-covered", 0.4, {
+				balance: "50",
+				unit: "credits",
+				hasCredits: true,
+				spendCapReached: true,
+				includedUsageAllowed: true,
+				funding: "included",
+			}),
+		],
+		renderDetail: () => "",
+		loadActivity: async () => {},
+		onClose: () => {},
+		terminalRows: () => 40,
+		now: () => NOW,
+	});
+	const env = corpusEnvironment("dark");
+	let nodes!: () => readonly UiNode[];
+	let dispose!: () => void;
+	createRoot(done => {
+		dispose = done;
+		nodes = resolveChildren(() => <UsageDashboard model={model} />);
+	});
+	try {
+		const terminal = paintNode(env, nodes()[0]!, 60).rows.map(stripEscapes).join("\n");
+		expect(terminal).toContain("20 credits · paying · shared@test (ws-personal)");
+		expect(terminal).toContain("40 credits · capped · shared@test (ws-team)");
+		expect(terminal).not.toContain("covered@test");
+		const grid = paintNode(env, nodes()[0]!, 180).rows.map(stripEscapes).join("\n");
+		expect(grid).toContain("(ws-personal)");
+		expect(grid).toContain("(ws-team)");
+
+		model.setView("detail");
+		const tern = JSON.stringify(describeTree(nodes()[0]!, env, 120));
+		expect(tern).toContain("Credits · shared@test (ws-personal)");
+		expect(tern).toContain("Credits · shared@test (ws-team)");
+		expect(tern).toContain("40 credits · spend cap reached");
+	} finally {
+		dispose();
+	}
 });

@@ -248,11 +248,19 @@ describe("auth-broker public wire schemas", () => {
 		expect(accept(wireSchemas.usageResponseSchema, response)).toEqual(response);
 		accept(wireSchemas.usageResponseSchema, { ...response, extra: true });
 		const limit = { ...USAGE_REPORT.limits[0], amount: { unit: "seconds" }, status: "critical" };
+		const credits = { balance: "12.50", unit: "credits", funding: "prepaid" };
 		const usage = accept(wireSchemas.usageResponseSchema, {
 			...response,
-			reports: [{ ...USAGE_REPORT, limits: [limit] }],
+			reports: [{ ...USAGE_REPORT, limits: [limit], credits }],
 		});
-		expect(usage).toMatchObject({ reports: [{ limits: [{ amount: { unit: "unknown" }, status: "unknown" }] }] });
+		expect(usage).toMatchObject({
+			reports: [
+				{
+					limits: [{ amount: { unit: "unknown" }, status: "unknown" }],
+					credits: { balance: "12.50", funding: "unknown" },
+				},
+			],
+		});
 		expect(
 			wireSchemas.usageResponseSchema({
 				...response,

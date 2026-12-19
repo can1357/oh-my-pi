@@ -1,5 +1,6 @@
 import {
 	resolveUsedFraction,
+	type UsageCreditFunding,
 	type UsageLimit,
 	type UsageModelShare,
 	type UsageReport,
@@ -159,6 +160,71 @@ export function summarizeUsageResetCredits(
 		soonestExpiry,
 		unavailableReason,
 	};
+}
+
+/** Purchased credits as every usage display words them. */
+export interface UsageCreditsSummary {
+	/** `1,234.5 credits`, `<0.01 credits`, `unlimited credits`, `credits available`, `no credits` or `credit balance unknown`. */
+	balance: string;
+	funding: UsageCreditFunding;
+	/** Line text: the balance plus what it means for the next request. */
+	text: string;
+	/** {@link text} for narrow cards: `paying` or `capped` in place of the explanation. */
+	short: string;
+	/** `warning` while credits pay, `error` when a cap stops them. */
+	tone?: "warning" | "error";
+}
+
+const CREDIT_FORMAT = new Intl.NumberFormat("en-US", { maximumFractionDigits: 2 });
+
+function formatCreditBalance(value: number): string {
+	if (value > 0 && value < 0.01) return "<0.01 credits";
+	if (value < 0 && value > -0.01) return ">-0.01 credits";
+	return `${CREDIT_FORMAT.format(value || 0)} credits`;
+}
+
+/**
+ * Credits worth showing: any the account holds, or the reason they cannot pay
+ * once included usage is spent. An account with none and allowance left shows nothing.
+ */
+export function summarizeUsageCredits(report: Pick<UsageReport, "credits">): UsageCreditsSummary | undefined {
+	const credits = report.credits;
+	if (!credits) return undefined;
+	const funding = credits.funding;
+	const parsed = credits.balance?.trim() ? Number(credits.balance) : Number.NaN;
+	const balanceValue = Number.isFinite(parsed) ? parsed : undefined;
+	const holds =
+		credits.unlimited === true || credits.hasCredits === true || (balanceValue !== undefined && balanceValue > 0);
+	if (!holds && funding !== "credits" && funding !== "blocked") return undefined;
+	const balance =
+		credits.unlimited === true
+			? "unlimited credits"
+			: balanceValue !== undefined
+				? formatCreditBalance(balanceValue)
+				: credits.hasCredits === true
+					? "credits available"
+					: credits.hasCredits === false
+						? "no credits"
+						: "credit balance unknown";
+	const stopped =
+		holds && credits.overageLimitReached === true
+			? "overage cap reached"
+			: holds && credits.spendCapReached === true
+				? "spend cap reached"
+				: undefined;
+	if (funding === "credits") {
+		return {
+			balance,
+			funding,
+			text: `${balance} · paying for requests`,
+			short: `${balance} · paying`,
+			tone: "warning",
+		};
+	}
+	if (!stopped) return { balance, funding, text: balance, short: balance };
+	// A cap only stops requests once the included allowance is gone.
+	const tone = funding === "blocked" ? "error" : undefined;
+	return { balance, funding, text: `${balance} · ${stopped}`, short: `${balance} · capped`, tone };
 }
 
 function isExhaustedLimit(limit: UsageLimit): boolean {
