@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- `planProgressiveShake` with `targetTokens` drops thinking right after dead weight, and protect-tail thinking before compacting tail tool results, whatever relevance score a ranker gave it.
+- Fixed `planProgressiveShake` with `targetTokens` so it now drops thinking content immediately after dead weight, and drops protected-tail thinking before compacting tail tool results, regardless of any relevance score assigned by a ranker.
 
 ## [19.8.3] - 2026-12-19
 
