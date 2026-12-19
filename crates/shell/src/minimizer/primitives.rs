@@ -50,12 +50,11 @@ pub fn with_ascii_lowercase<R>(text: &str, f: impl FnOnce(&str) -> R) -> R {
 		return f(&text.to_ascii_lowercase());
 	}
 	let mut buf = [0u8; STACK_LOWER_BYTES];
-	let lower = &mut buf[..text.len()];
-	lower.copy_from_slice(text.as_bytes());
+	let bytes = &mut buf[..text.len()];
+	bytes.copy_from_slice(text.as_bytes());
+	let lower = std::str::from_utf8_mut(bytes).expect("bytes copied from a &str are valid UTF-8");
 	lower.make_ascii_lowercase();
-	// SAFETY: `lower` copies valid UTF-8 and changes only ASCII bytes, each into
-	// another ASCII byte, so it is still valid UTF-8.
-	f(unsafe { std::str::from_utf8_unchecked(lower) })
+	f(lower)
 }
 
 /// `text.to_ascii_lowercase().starts_with(prefix)` for an ASCII-lowercase
@@ -456,6 +455,17 @@ pub fn filter_lines_regex(
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn with_ascii_lowercase_matches_to_ascii_lowercase_across_stack_limit() {
+		// 7 non-ASCII bytes followed by ASCII filler to an exact byte length.
+		let head = "Ç\u{212A}İ";
+		for len in [head.len(), STACK_LOWER_BYTES - 1, STACK_LOWER_BYTES, STACK_LOWER_BYTES + 1] {
+			let text = format!("{head}{}", "aB".repeat(len).get(..len - head.len()).unwrap());
+			assert_eq!(text.len(), len);
+			assert_eq!(with_ascii_lowercase(&text, str::to_owned), text.to_ascii_lowercase());
+		}
+	}
 
 	#[test]
 	fn strips_ansi_sequences() {
