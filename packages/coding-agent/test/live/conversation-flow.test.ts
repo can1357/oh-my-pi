@@ -3,6 +3,7 @@ import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, Message } from "@oh-my-pi/pi-ai";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { LiveSessionController, type LiveSessionControllerOptions } from "@oh-my-pi/pi-coding-agent/live/controller";
+import { OUTPUT_RELEASE_MS } from "@oh-my-pi/pi-coding-agent/live/output-activity";
 import { cfgLiveIdleStopMinutes } from "@oh-my-pi/pi-coding-agent/live/settings";
 import type { LiveServerEvent } from "@oh-my-pi/pi-coding-agent/live/protocol";
 import * as liveTransport from "@oh-my-pi/pi-coding-agent/live/transport";
@@ -57,7 +58,7 @@ interface SentMessage {
 /** A started call over a stubbed transport and session; `server` and `emit` feed realtime and session events. */
 async function startCall(
 	history: AgentMessage[] = [],
-	options?: { endpoint?: string; settings?: Record<string, unknown> },
+	options?: { endpoint?: string; settings?: Record<string, unknown>; connect?: Promise<void> },
 ) {
 	let onEvent: ((event: LiveServerEvent) => void) | undefined;
 	let emit: ((event: AgentSessionEvent) => void) | undefined;
@@ -65,10 +66,13 @@ async function startCall(
 	const delegated: AgentMessage[] = [];
 	const controlCalls: string[] = [];
 	let busy = false;
+	let runActive = false;
 	const awaitedSends: { count: number; resolve: () => void }[] = [];
 	/** `graceful` of each transport close: a graceful one collects the call's final usage. */
 	const closes: boolean[] = [];
 	const ended = Promise.withResolvers<Error | undefined>();
+	/** Holds `connect()` open until it settles; the stub's own `options` parameter would shadow it. */
+	const connectGate = options?.connect;
 	const transportSpy = vi.spyOn(liveTransport, "LiveTransport") as unknown as {
 		mockImplementation(implementation: (options: LiveTransportOptions) => object): void;
 	};
@@ -77,7 +81,9 @@ async function startCall(
 		transportOptions = options;
 		onEvent = options.callbacks.onEvent;
 		return {
-			connect: async () => {},
+			connect: async () => {
+				await connectGate;
+			},
 			setMuted: async () => {},
 			send: async (message: SentMessage) => {
 				sent.push(message);
@@ -101,6 +107,9 @@ async function startCall(
 		messages: history,
 		get isStreaming() {
 			return busy;
+		},
+		get isRunActive() {
+			return runActive;
 		},
 		sessionManager: { appendCustomEntry: () => "" },
 		subscribe: (listener: (event: AgentSessionEvent) => void) => {
@@ -135,12 +144,15 @@ async function startCall(
 		sdpOffer: "v=0 offer",
 		callbacks: { onPhase: () => {}, onLevels: () => {}, onTranscript: () => {}, onTerminal: ended.resolve },
 	});
-	await controller.start();
+	/** With `connect`, the call is still connecting when this returns; await `started` after releasing it. */
+	const started = controller.start();
+	if (!options?.connect) await started;
 	const server = (event: LiveServerEvent) => onEvent!(event);
 	return {
 		controller,
 		closes,
 		settings,
+		started,
 		/** Resolves with the call's terminal error (undefined for a clean end) once it has stopped. */
 		ended: ended.promise,
 		sent,
@@ -161,6 +173,10 @@ async function startCall(
 		/** Whether the coding agent is mid-run when the next request arrives. */
 		setBusy: (value: boolean) => {
 			busy = value;
+		},
+		/** Whether a run is open, including one paused on background work. */
+		setRunActive: (value: boolean) => {
+			runActive = value;
 		},
 		/** Streams one complete assistant message. */
 		answer: (message: AssistantMessage) => {
@@ -447,7 +463,8 @@ describe("idle stop (live.idleStopMinutes)", () => {
 		const call = await startCall([], { settings: { "live.idleStopMinutes": 1 } });
 		call.setBusy(true);
 
-		vi.advanceTimersByTime(5 * MINUTE);
+		// Mid-period, so the end of the run, not the hold's own re-check, sets the deadline.
+		vi.advanceTimersByTime(5 * MINUTE + 30_000);
 		expect(call.controller.endedIdleAfterMinutes).toBeUndefined();
 		call.setBusy(false);
 		call.emit({ type: "agent_end", messages: [] });
@@ -462,11 +479,68 @@ describe("idle stop (live.idleStopMinutes)", () => {
 		const call = await startCall([], { settings: { "live.idleStopMinutes": 1 } });
 		call.delegate("d1", "Run the full test suite");
 
-		vi.advanceTimersByTime(5 * MINUTE);
+		vi.advanceTimersByTime(5 * MINUTE + 30_000);
 		expect(call.controller.endedIdleAfterMinutes).toBeUndefined();
 		const answer = assistant("All tests pass.");
 		call.answer(answer);
 		call.emit({ type: "agent_end", messages: [answer] });
+		vi.advanceTimersByTime(MINUTE - 1);
+		expect(call.controller.endedIdleAfterMinutes).toBeUndefined();
+		vi.advanceTimersByTime(1);
+		expect(call.controller.endedIdleAfterMinutes).toBe(1);
+	});
+
+	test("a run paused on background work holds the call until the run ends", async () => {
+		vi.useFakeTimers();
+		const call = await startCall([], { settings: { "live.idleStopMinutes": 1 } });
+		call.delegate("d1", "Run the suite in the background");
+		const reply = assistant("The suite is running in the background.");
+		call.answer(reply);
+		// The model has answered and yielded; only the background job keeps the run open.
+		call.setRunActive(true);
+		call.emit({ type: "agent_pause", messages: [reply], yielded: true, awaiting: true });
+
+		vi.advanceTimersByTime(5 * MINUTE + 30_000);
+		expect(call.controller.endedIdleAfterMinutes).toBeUndefined();
+		call.setRunActive(false);
+		call.emit({ type: "agent_end", messages: [reply] });
+		vi.advanceTimersByTime(MINUTE - 1);
+		expect(call.controller.endedIdleAfterMinutes).toBeUndefined();
+		vi.advanceTimersByTime(1);
+		expect(call.controller.endedIdleAfterMinutes).toBe(1);
+	});
+
+	test("assistant audio still playing holds the call, which hangs up one period after playback ends", async () => {
+		vi.useFakeTimers();
+		const call = await startCall([], { settings: { "live.idleStopMinutes": 1 } });
+		const levels = call.transportOptions()!.callbacks.onLevels;
+		let now = 50_000;
+		vi.advanceTimersByTime(now);
+		let lastLoud = now;
+		for (; now < 90_000; now += 100) {
+			levels(0, 0.5);
+			lastLoud = now;
+			vi.advanceTimersByTime(100);
+		}
+		expect(call.controller.endedIdleAfterMinutes).toBeUndefined();
+
+		const deadline = lastLoud + OUTPUT_RELEASE_MS + MINUTE;
+		vi.advanceTimersByTime(deadline - now - 1);
+		expect(call.controller.endedIdleAfterMinutes).toBeUndefined();
+		vi.advanceTimersByTime(1);
+		expect(call.controller.endedIdleAfterMinutes).toBe(1);
+	});
+
+	test("a mute while the call connects does not start the countdown", async () => {
+		vi.useFakeTimers();
+		const connected = Promise.withResolvers<void>();
+		const call = await startCall([], { settings: { "live.idleStopMinutes": 1 }, connect: connected.promise });
+		call.controller.toggleMute();
+		vi.advanceTimersByTime(5 * MINUTE);
+		expect(call.controller.endedIdleAfterMinutes).toBeUndefined();
+
+		connected.resolve();
+		await call.started;
 		vi.advanceTimersByTime(MINUTE - 1);
 		expect(call.controller.endedIdleAfterMinutes).toBeUndefined();
 		vi.advanceTimersByTime(1);
@@ -487,11 +561,14 @@ describe("idle stop (live.idleStopMinutes)", () => {
 		await call.controller.stop();
 	});
 
-	test("a wait longer than setTimeout can hold keeps the call open past that limit", async () => {
+	test("a wait longer than setTimeout can hold ends the call exactly when it runs out", async () => {
 		vi.useFakeTimers();
-		const call = await startCall([], { settings: { "live.idleStopMinutes": 1e9 } });
-		vi.advanceTimersByTime(30 * 24 * 60 * MINUTE);
+		// About 27.8 days, past setTimeout's limit of about 24.9 days.
+		const minutes = 40_000;
+		const call = await startCall([], { settings: { "live.idleStopMinutes": minutes } });
+		vi.advanceTimersByTime(minutes * MINUTE - 1);
 		expect(call.controller.endedIdleAfterMinutes).toBeUndefined();
-		await call.controller.stop();
+		vi.advanceTimersByTime(1);
+		expect(call.controller.endedIdleAfterMinutes).toBe(minutes);
 	});
 });

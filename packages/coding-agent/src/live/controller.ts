@@ -376,10 +376,13 @@ export class LiveSessionController {
 			});
 			if (route) this.#recordRoute(route, "default");
 			this.#refreshAudioPhase();
-			// A changed `live.idleStopMinutes` restarts the countdown with the new value; `0` cancels it.
-			this.#unlistenIdleStop = cfgLiveIdleStopMinutes.listen(this.#session.settings, () =>
-				this.#guardEvent(() => this.#restartIdleTimer()),
-			);
+			// A changed `live.idleStopMinutes` restarts the countdown with the new value; `0` cancels it. A
+			// callback above may already have stopped the call, which then has nothing left to unsubscribe it.
+			if (!this.#stopped) {
+				this.#unlistenIdleStop = cfgLiveIdleStopMinutes.listen(this.#session.settings, () =>
+					this.#guardEvent(() => this.#restartIdleTimer()),
+				);
+			}
 			this.#restartIdleTimer();
 		} catch (cause) {
 			const error = toError(cause);
@@ -670,8 +673,7 @@ export class LiveSessionController {
 		this.#transportAbort.abort();
 
 		const error = this.#failure ?? cleanupError;
-		const endedIdle = this.#endedIdleAfterMinutes !== undefined;
-		const reason = error ? "error" : endedIdle ? "idle" : "ended";
+		const reason = error ? "error" : this.#endedIdleAfterMinutes !== undefined ? "idle" : "ended";
 		logger.info("Live call stopped", { reason, error: error?.message });
 		if (this.#callRecorded) {
 			try {
@@ -681,7 +683,7 @@ export class LiveSessionController {
 					voice: this.#voiceInUse,
 					model: this.#model(),
 					...(error ? { error: error.message } : {}),
-					...(endedIdle ? { reason: "idle" } : {}),
+					...(reason === "idle" ? { reason } : {}),
 				});
 			} catch (cause) {
 				cleanupError ??= toError(cause);
@@ -1217,7 +1219,9 @@ export class LiveSessionController {
 		}
 		if (
 			this.#pendingDelegations.length > 0 ||
+			// `isRunActive` covers a run paused on a background job or subagent, which `isStreaming` does not.
 			this.#session.isStreaming ||
+			this.#session.isRunActive ||
 			this.#outputActivity.active ||
 			this.#switchingRoute
 		) {
