@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Audio attachments now show their duration, codec and sample rate without FFmpeg installed, and recordings over 20 minutes or files without readable audio are refused there too ([#22881](https://github.com/can1357/oh-my-pi/pull/22881) by [@Borewit](https://github.com/Borewit)).
+
 ## [19.8.4] - 2026-12-19
 
 ### Changed
