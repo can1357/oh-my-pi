@@ -720,4 +720,48 @@ describe("runSubprocess async quiescence fresh-yield contract", () => {
 		expect(outcome.result.output).toContain("SECOND: bash job started");
 		expect(outcome.result.handedOffJobs).toEqual([{ id: "job-2", label: "late bash" }]);
 	});
+
+	it("demands the forced final yield when a wake turn hits the budget stop during waitForRunEnd", async () => {
+		const waitEntered = Promise.withResolvers<void>();
+		const runEnded = Promise.withResolvers<void>();
+		const harness = createAsyncSession(({ promptIndex, harness: h }) => {
+			if (promptIndex === 1) h.emitAssistant("Waiting for the first job.");
+			else h.emitTerminalYield({ report: "REPORT: forced by budget" });
+		});
+		const originalHandOff = harness.session.handOffBashJobs!.bind(harness.session);
+		harness.session.handOffBashJobs = (ownerId: string) => {
+			const jobs = originalHandOff(ownerId);
+			runEnded.resolve();
+			return jobs;
+		};
+		harness.session.waitForRunEnd = async () => {
+			waitEntered.resolve();
+			await runEnded.promise;
+		};
+
+		const run = runChild(harness, "wake-budget-stop", {
+			parentAgentId: "Main",
+			settings: Settings.isolated({ "task.softRequestBudget": 1 }),
+		});
+		await waitEntered.promise;
+		harness.emitAssistant("Wake turn keeps working past the budget.");
+
+		const outcome = await Promise.race([
+			run.then(result => ({ settled: true as const, result })),
+			Bun.sleep(200).then(() => ({ settled: false as const })),
+		]);
+		if (!outcome.settled) {
+			harness.cancelJob();
+			runEnded.resolve();
+			await run;
+		}
+
+		expect(outcome.settled).toBe(true);
+		if (!outcome.settled) return;
+		expect(harness.abortCalls()).toBeGreaterThan(0);
+		expect(harness.prompts).toHaveLength(2);
+		expect(harness.handOffs).toEqual(["Main"]);
+		expect(outcome.result.output).toContain("REPORT: forced by budget");
+		expect(outcome.result.handedOffJobs).toEqual([{ id: "job-1", label: "background build" }]);
+	});
 });
