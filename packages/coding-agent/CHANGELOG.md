@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed failed `@@:find` edits suggesting a copy-ready replacement for unrelated text such as a box border or a line of Chinese characters ([#23431](https://github.com/can1357/oh-my-pi/pull/23431) by [@will-bogusz](https://github.com/will-bogusz))
+
 ## [19.8.3] - 2026-12-19
 
 ### Breaking Changes
