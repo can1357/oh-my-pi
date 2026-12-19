@@ -23,6 +23,7 @@ import { AssistantMessageBlock } from "../../transcript/messages/assistant-messa
 import { UserMessage } from "../../transcript/messages/user-message";
 import { ReadGroup, ReadGroupBlock } from "../../transcript/read-group";
 import { fileChangeCalls } from "../../../session/transcript/file-change-calls";
+import { isColdStowed, readColdTransiently } from "../../../session/cold-store";
 import { jobFrameResult, type JobResultLookup } from "../../../session/transcript/tool-execution";
 import { fileChangeToolCall, ToolBlock, ToolCall } from "../../transcript/tool-block";
 
@@ -97,6 +98,20 @@ function TurnBlocks(props: {
 	return blocks;
 }
 
+/** Copy a stowed message into a detached view object so rendering a picker turn never hydrates the journal entry. */
+function detachColdMessage(message: AgentMessage): AgentMessage {
+	if (message.role === "assistant" && isColdStowed(message, "content")) {
+		return { ...message, content: message.content };
+	}
+	if (message.role === "toolResult" && (isColdStowed(message, "content") || isColdStowed(message, "details"))) {
+		return { ...message, content: message.content, details: message.details };
+	}
+	if (message.role === "user" && isColdStowed(message, "content")) {
+		return { ...message, content: message.content };
+	}
+	return message;
+}
+
 /** The nodes a selector's look draws, built on first draw and owned by the creating screen; ^O expands every turn. */
 export class TurnViews {
 	readonly #owner: Owner | null = getOwner();
@@ -112,14 +127,16 @@ export class TurnViews {
 
 	/** The blocks of the turn keyed `key` drawing `messages`. */
 	blocks(key: string, messages: readonly AgentMessage[]): readonly UiNode[] {
-		return this.nodes(key, () => (
-			<TurnBlocks
-				messages={messages}
-				jobResults={this.#jobResults}
-				expanded={this.#expanded}
-				onExpandable={item => this.#expandables.push(item)}
-			/>
-		));
+		return this.nodes(key, () =>
+			readColdTransiently(() => (
+				<TurnBlocks
+					messages={messages.map(detachColdMessage)}
+					jobResults={this.#jobResults}
+					expanded={this.#expanded}
+					onExpandable={item => this.#expandables.push(item)}
+				/>
+			)),
+		);
 	}
 
 	/** The nodes `view` builds, built once per `key`. */
