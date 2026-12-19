@@ -352,6 +352,12 @@ fn process_test_command(prefix: &str) -> (tempfile::TempDir, std::path::PathBuf,
 	(dir, command, name)
 }
 
+/// The test binary as a process named as `command` is, which ends after
+/// `duration` or at the end of its stdin, whichever comes first. Its stdin
+/// is a pipe whose write end only the spawned `Child` holds: the process ends
+/// with the test process, however that ends, as the kernel closes the write
+/// end then. `Child::wait` closes it too: a test that waits for something
+/// else to end the process takes the stdin first and holds it.
 #[cfg(unix)]
 fn process_test_child(command: &std::path::Path, duration: Duration) -> Command {
 	let duration_ms = u64::try_from(duration.as_millis()).expect("test duration fits u64");
@@ -359,6 +365,7 @@ fn process_test_child(command: &std::path::Path, duration: Duration) -> Command 
 	child
 		.args(["--ignored", "--exact", "shell::tests::process_test_sleeper"])
 		.env("PI_SHELL_PROCESS_TEST_SLEEP_MS", duration_ms.to_string())
+		.stdin(std::process::Stdio::piped())
 		.stdout(std::process::Stdio::null())
 		.stderr(std::process::Stdio::null());
 	child
@@ -569,6 +576,8 @@ async fn collect_output(rx: &flume::Receiver<String>) -> String {
 	output
 }
 
+/// [`process_test_child`]'s process: it ends after the time it is given or
+/// at the end of its stdin, whichever comes first.
 #[cfg(unix)]
 #[test]
 #[ignore = "spawned by process-control tests"]
@@ -579,5 +588,10 @@ fn process_test_sleeper() {
 	let duration_ms = duration_ms
 		.parse()
 		.expect("valid process test sleep duration");
-	std::thread::sleep(Duration::from_millis(duration_ms));
+	let (end, ended) = std::sync::mpsc::channel();
+	std::thread::spawn(move || {
+		let _ = std::io::copy(&mut std::io::stdin().lock(), &mut std::io::sink());
+		let _ = end.send(());
+	});
+	let _ = ended.recv_timeout(Duration::from_millis(duration_ms));
 }
