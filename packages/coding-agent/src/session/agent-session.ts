@@ -687,7 +687,7 @@ import {
 import { resolveWebsocketPreference } from "./settings-stream-fn";
 import { ToolChoiceQueue } from "./tool-choice-queue";
 import { planTurnPersistence, sameMessageContent, sessionMessagePersistenceKey } from "./turn-persistence";
-import { TurnRecovery, type TurnRecoveryHost } from "./turn-recovery";
+import { type TextOutputSink, TurnRecovery, type TurnRecoveryHost } from "./turn-recovery";
 import { type IdleDelivery, YieldQueue, yieldQueueStaleMessage } from "./yield-queue";
 
 export * from "./agent-session-events";
@@ -1502,7 +1502,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	// Retry state
 	readonly #recovery: TurnRecovery;
-	#textOutputCommitted = true;
+	#textOutput: TextOutputSink = "committed";
 	#stopTimeTodoRemindersEnabled = true;
 	#planModeReminderCount = 0;
 	#planModeReminderAwaitingProgress = false;
@@ -3031,7 +3031,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			configWarnings: this.configWarnings,
 			model: () => this.model,
 			contextFitsModel: (model, excludedMessage) => this.#maintenance.contextFitsModel(model, excludedMessage),
-			textOutputCommitted: () => this.#textOutputCommitted,
+			textOutput: () => this.#textOutput,
 			thinkingLevel: () => this.thinkingLevel,
 			configuredThinkingLevel: () => this.configuredThinkingLevel(),
 			setThinkingLevel: level => this.#models.setThinkingLevel(level),
@@ -3524,8 +3524,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// A subagent's streamed text reaches no output sink until the run settles
 		// (the parent sees only the yield), so a failed turn's partial prose is
 		// replay-safe and transient provider errors after it stay retryable —
-		// same buffering contract print mode declares via setTextOutputCommitted.
-		this.#textOutputCommitted = this.#agentKind === "main";
+		// same buffering contract print mode declares via setTextOutput.
+		this.#textOutput = this.#agentKind === "main" ? "committed" : "buffered";
 		this.#scoutAllowedBySpawnPolicy = config.scoutAllowedBySpawnPolicy ?? true;
 		this.#ircAwaitingAssignment = config.awaitingAssignment === true;
 		this.#providerSessionId = config.providerSessionId;
@@ -6737,6 +6737,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					return;
 				}
 			}
+			if (!requestBodyTimeoutTerminal && this.#recovery.handleCommittedTextStreamStall(msg)) {
+				// The stream died after text rendered: keep the partial turn and
+				// continue from where it stopped. Replay would duplicate committed text
+				// and a trailing assistant prefill is rejected.
+				maintenanceRoute("committed-text-stream-stall-continued");
+				endLoop({ continuing: true });
+				return;
+			}
 			const resumeResolvedStreamStall = resolvedInterruptedToolTurn === "stream-stall";
 			if (!requestBodyTimeoutTerminal && (resumeResolvedStreamStall || this.#recovery.isRetryableError(msg))) {
 				const didRetry = await this.#recovery.handleRetryableError(
@@ -6752,13 +6760,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				// never executed anything either: keep the turn and continue with a
 				// corrective reminder rather than stopping on a pinned error.
 				maintenanceRoute("malformed-function-call-handled");
-				endLoop({ continuing: true });
-				return;
-			} else if (!requestBodyTimeoutTerminal && this.#recovery.handleCommittedTextStreamStall(msg)) {
-				// The stream died after text rendered: replay would duplicate it and
-				// a trailing assistant prefill is rejected, so keep the partial turn
-				// and continue from where it stopped.
-				maintenanceRoute("committed-text-stream-stall-continued");
 				endLoop({ continuing: true });
 				return;
 			} else if (!requestBodyTimeoutTerminal && this.#recovery.isHardErrorFallbackEligible(msg)) {
@@ -9539,9 +9540,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.sessionManager.appendSessionInit(cached.init);
 	}
 
-	/** Marks streamed text as committed or buffered for turn-recovery replay decisions. */
-	setTextOutputCommitted(committed: boolean): void {
-		this.#textOutputCommitted = committed;
+	/** Declares where streamed text goes, for turn-recovery replay decisions. */
+	setTextOutput(sink: TextOutputSink): void {
+		this.#textOutput = sink;
 	}
 
 	/** Current retry attempt (0 if not retrying) */
@@ -19989,7 +19990,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * discovery; the bundled base entry still carries the full long-context
 	 * window, so a fresh session runs with the 1.05M window that contradicts the
 	 * 400K catalog value until the user re-selects the same model. Re-look-up the
-	 * active selector post-discovery and, when its window or pass speeds changed, fold
+	 * active selector post-discovery and, when its window, price class or pass speeds changed, fold
 	 * the refreshed spec into the live model. Same selector, so this is a metadata
 	 * refresh with no provider-session reset; reconcile model-dependent tools and
 	 * the head before `model_changed` notifies the status line and RPC
@@ -20021,7 +20022,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			: speedsChanged
 				? { ...current, serviceTiers: [] }
 				: undefined;
-		if (!refreshed || (!speedsChanged && refreshed.contextWindow === current.contextWindow)) return;
+		if (!refreshed) return;
+		if (
+			!speedsChanged &&
+			refreshed.contextWindow === current.contextWindow &&
+			refreshed.pricingStatus === current.pricingStatus
+		) {
+			return;
+		}
 		this.agent.setModel(refreshed);
 		await this.#reconcileModelDependentState();
 		if (this.#isDisposed) return;

@@ -103,7 +103,7 @@ export async function handleSpotlight(
 				...(encoding !== null && { "content-encoding": encoding }),
 				"user-agent": USER_AGENT,
 				// Cloud attributes the ranking to the client behind the gateway, else to the gateway itself.
-				[STENCIL_CLIENT_HEADER]: req.headers.get(STENCIL_CLIENT_HEADER) ?? CLIENT_IDENTITY,
+				[STENCIL_CLIENT_HEADER]: req.headers.get(STENCIL_CLIENT_HEADER) || CLIENT_IDENTITY,
 				...(sessionId && { [STENCIL_SESSION_HEADER]: sessionId }),
 			},
 			...(body !== undefined && { body }),
