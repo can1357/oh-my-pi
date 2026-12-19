@@ -102,6 +102,7 @@ import { concreteThinkingLevel, toReasoningEffort } from "../thinking/levels";
 import type { ConfiguredThinkingLevel } from "../utils/render-utils";
 import type { AgentSessionEvent } from "./agent-session-events";
 import type { ContextUsageBreakdown } from "./agent-session-types";
+import { ASYNC_RESULT_MESSAGE_TYPE } from "./async-job-delivery";
 import type { CacheBridgeEstimate, CacheBridgeOutcome } from "./cache-warmer";
 import {
 	canUseRemoteCompaction,
@@ -135,6 +136,7 @@ import {
 	convertToLlm,
 	invalidateConvertToLlmArrayCache,
 	INTERRUPTED_THINKING_MESSAGE_TYPE,
+	isCustomMessageContent,
 	isUserAuthoredMessage,
 	replaceLiveMessages,
 	type CustomMessage,
@@ -162,6 +164,7 @@ import { applyShakeImages, SHAKE_DELTA_TYPE, type ShakeDelta, shakePlanDelta } f
 import { isPersistenceTruncatedString } from "./session-persistence";
 import type { SessionProviderBoundary } from "./session-provider-boundary";
 import { resolveSpeculationLeadTokens, SPECULATION_LEAD_MIN_TOKENS } from "./speculation-lead";
+import { ASYNC_NOTIFY_MESSAGE_TYPE } from "./transcript/messages";
 import experimentalContextNotesReminderPrompt from "../prompts/system/experimental-context-notes-reminder.md" with { type: "text" };
 import experimentalContextRolloverPrompt from "../prompts/system/experimental-context-rollover.md" with { type: "text" };
 import lengthStopRetryTemplate from "../prompts/system/length-stop-retry.md" with { type: "text" };
@@ -217,6 +220,71 @@ const FIXED_CONTEXT_DEAD_END_WARNING =
  * resets the counter, so legitimate multi-step recoveries are never cut short.
  */
 export const INCOMPLETE_RECOVERY_MAX_RETRIES = 3;
+
+/** Archive only delivered text, not the live instruction or private fields in details.
+ * Use the recorded source order to bound splits: job output can itself contain headings. */
+function snapcompactReports(message: CustomMessage): string[] {
+	const { content, details } = message;
+	const text =
+		typeof content === "string" ? content : content.map(block => (block.type === "text" ? block.text : "")).join("");
+	if (!text.startsWith("<system-notice>\n")) return [text];
+	const result = message.customType === ASYNC_RESULT_MESSAGE_TYPE;
+	let body = text.slice("<system-notice>\n".length).replace(/\n<\/system-notice>\s*$/, "");
+	if (result) {
+		body = body
+			.replace(/^\d+ background jobs have completed\. Resume your work using the results below\.\n+/, "")
+			.replace(/^(Background job [\s\S]*? has completed\.)[ \n]Resume your work using the result below\.\n/, "$1\n");
+	}
+	const sources = isRecord(details) ? (result ? details.jobs : details.reports) : undefined;
+	if (!Array.isArray(sources) || sources.length === 0) return [body];
+	const reports: string[] = [];
+	let start = 0;
+	for (const [i, source] of sources.entries()) {
+		const next = sources[i + 1];
+		let end = body.length;
+		if (i + 1 < sources.length) {
+			if (!isRecord(next)) return [body];
+			const id = result ? next.jobId : next.id;
+			if (typeof id !== "string") return [body];
+			const label = result ? "── Job" : next.type === "service" ? "Supervised process" : "Background job";
+			end = body.indexOf(`\n${label} ${id} `, start);
+			if (end < 0) return [body];
+		}
+		let report = body.slice(start, end).trimEnd();
+		if (result && isRecord(source)) {
+			const status = source.status;
+			if (status === "completed" || status === "failed" || status === "cancelled") {
+				const exit = typeof source.exitCode === "number" ? `, exit ${source.exitCode}` : "";
+				report = `[${status}${exit}] ${report}`;
+			}
+		}
+		reports.push(report);
+		start = end + 1;
+	}
+	return reports;
+}
+
+/** Both callers pass a fresh concatenation. Project each report as standalone output
+ * so it gets its own head/tail allowance without changing live developer notices. */
+function convertForSnapcompact(messages: AgentMessage[]): Message[] {
+	for (let i = messages.length - 1; i >= 0; i--) {
+		const m = messages[i];
+		if (m.role !== "custom") continue;
+		if (m.customType !== ASYNC_RESULT_MESSAGE_TYPE && m.customType !== ASYNC_NOTIFY_MESSAGE_TYPE) continue;
+		if (m.excludeFromContext || !isCustomMessageContent(m.content)) continue;
+		const reports = snapcompactReports(m).map((text): Message => ({
+			role: "toolResult",
+			// Never pair a report with (or overwrite) a real call in the same archive.
+			toolCallId: crypto.randomUUID(),
+			toolName: m.customType,
+			content: [{ type: "text", text }],
+			isError: false,
+			timestamp: m.timestamp,
+		}));
+		messages.splice(i, 1, ...reports);
+	}
+	return convertToLlm(messages);
+}
 
 /** Whether a configured preference list contains at least one automatic method. */
 function hasConfiguredCompactionMethod(settings: CompactionSettings): boolean {
@@ -2051,7 +2119,7 @@ export class SessionMaintenance {
 					snapcompactResult = await this.#renderSnapcompactArchive(
 						preparation,
 						{
-							convertToLlm,
+							convertToLlm: convertForSnapcompact,
 							model: this.#model,
 							shape,
 							maxFrames,
@@ -5147,7 +5215,7 @@ export class SessionMaintenance {
 	): Promise<snapcompact.ShapeScan> {
 		const probeText = withLoopPhase("compaction.snapcompact", () => {
 			const text = snapcompact.serializeConversation(
-				convertToLlm(preparation.messagesToSummarize.concat(preparation.turnPrefixMessages)),
+				convertForSnapcompact(preparation.messagesToSummarize.concat(preparation.turnPrefixMessages)),
 				{ includeThinking },
 			);
 			return snapcompact.renderabilityProbeText(
@@ -7286,7 +7354,7 @@ export class SessionMaintenance {
 						snapcompactResult = await this.#renderSnapcompactArchive(
 							preparation,
 							{
-								convertToLlm,
+								convertToLlm: convertForSnapcompact,
 								model: this.#model,
 								shape,
 								maxFrames,
