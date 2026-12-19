@@ -199,25 +199,25 @@ fn filter_prettier(input: &str, exit_code: i32) -> String {
 			continue;
 		}
 		if lower.contains("[error]") || lower.starts_with("error") {
-			errors.push(trimmed.to_string());
+			errors.push(trimmed);
 			continue;
 		}
 		if lower.contains("[warn]") {
 			let cleaned = trimmed.trim_start_matches("[warn]").trim();
 			if looks_like_file(cleaned) {
-				files.push(cleaned.to_string());
+				files.push(cleaned);
 			}
 			continue;
 		}
 		if looks_like_prettier_write_line(trimmed) {
 			saw_write = true;
 			if let Some(file) = trimmed.split_whitespace().next() {
-				files.push(file.to_string());
+				files.push(file);
 			}
 			continue;
 		}
 		if looks_like_file(trimmed) {
-			files.push(trimmed.to_string());
+			files.push(trimmed);
 		}
 	}
 
@@ -402,9 +402,9 @@ fn is_spinner_frame(line: &str) -> bool {
 		.all(|ch| matches!(ch, '⠋' | '⠙' | '⠹' | '⠸' | '⠼' | '⠴' | '⠦' | '⠧' | '⠇' | '⠏' | ' '))
 }
 
-fn push_file_list(out: &mut String, files: &[String], limit: usize) {
+fn push_file_list(out: &mut String, files: &[impl AsRef<str>], limit: usize) {
 	for file in files.iter().take(limit) {
-		primitives::push_line(out, file.trim_end());
+		primitives::push_line(out, file.as_ref().trim_end());
 	}
 	if files.len() > limit {
 		out.push_str("[…");
