@@ -2,6 +2,15 @@
 
 ## [Unreleased]
 
+### Changed
+
+- The subagent tray and the Tape list running and queued agents newest first; rows still never move as agents work.
+
+### Fixed
+
+- In Tern, links in the `ask` card's option labels and descriptions are clickable: bare `http(s)://` and `tern://` URLs as well as Markdown links.
+- In Tern, commenting on a plan under review no longer resets its scroll position when the Contents sidebar hides to make room for comments.
+
 ## [19.8.4] - 2026-12-19
 
 ### Changed
