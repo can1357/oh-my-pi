@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Added `mid-turn-effort-format` (`"none" | "deepseek-system"`) compat axis for `openai-completions`, auto-enabled for DeepSeek-V4.1 Flash on local loopback, `llama.cpp`, and `qwenTemplateReasoningEffort` hosts that emit top-level reasoning effort ([#23358](https://github.com/can1357/oh-my-pi/pull/23358) by [@STRML](https://github.com/STRML)).
+
 ## [19.8.3] - 2026-12-19
 
 ### Breaking Changes
@@ -18,8 +22,6 @@
 ### Changed
 
 - Google AI Ultra now defaults to Gemini Helium instead of Gemini 4 Neon.
-- Added `mid-turn-effort-format` (`"none" | "deepseek-system"`) compat axis for `openai-completions`, auto-enabled for DeepSeek-V4.1 Flash on local loopback, `llama.cpp`, and `qwenTemplateReasoningEffort` hosts that emit top-level reasoning effort ([#23358](https://github.com/can1357/oh-my-pi/pull/23358) by [@STRML](https://github.com/STRML)).
-- Added an opt-in TypeSafe Jev 1.16 judge (`typesafe/jev-1.16.0`) with native image input, priced at TypeSafe's introductory rate until 2027-01-01; the default judge chain is unchanged ([#23267](https://github.com/can1357/oh-my-pi/pull/23267) by [@xiyihan0](https://github.com/xiyihan0)).
 
 ### Fixed
 
