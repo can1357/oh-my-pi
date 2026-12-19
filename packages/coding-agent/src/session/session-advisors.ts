@@ -13,6 +13,7 @@ import {
 } from "@oh-my-pi/pi-agent-core";
 import {
 	canReplayRemoteCompaction,
+	type CompactionRequestUsage,
 	type CompactionResult,
 	compact,
 	compactionContextTokens,
@@ -119,7 +120,6 @@ import {
 	isUserTurnInitiator,
 	replaceLiveMessages,
 } from "./messages";
-import { journalCompletion } from "./model-usage-journal";
 import { isAdvisorCard, isTerminalTextAssistantAnswer } from "./queued-messages";
 import {
 	calculateRetryBackoffDelayMs,
@@ -2159,6 +2159,24 @@ export class SessionAdvisors {
 		}
 	}
 
+	/**
+	 * Add a compaction request the advisor made on its own to its running spend.
+	 *
+	 * The advisor's overflow compaction bypasses the advisor `Agent`, so its
+	 * cost never reaches {@link #recordAdvisorCost}. Without this the advisor
+	 * under-reports what its maintenance calls cost.
+	 * Subscription attribution is captured here too (mirroring
+	 * {@link #recordAdvisorCost}) so compaction-only spend is not counted as paid.
+	 */
+	#recordAdvisorUsageCost(advisor: ActiveAdvisor, usage: CompactionRequestUsage): void {
+		const cost = usage.usage.cost.total;
+		if (!Number.isFinite(cost)) return;
+		this.#advisorCosts.set(advisor.slug, (this.#advisorCosts.get(advisor.slug) ?? 0) + cost);
+		if (cost > 0 && this.#host.modelRegistry.isUsingSubscription(advisor.model)) {
+			this.#advisorSubscriptionSlugs.add(advisor.slug);
+		}
+	}
+
 	/** Subscribe the advisor agent's finalized messages into the transcript recorder.
 	 *  Idempotent-by-replacement: callers detach the prior feed first. Kept separate
 	 *  so the re-prime path can mute the feed across an abort-driven reset. */
@@ -2881,11 +2899,17 @@ export class SessionAdvisors {
 		// Instrument the advisor's overflow-compaction one-shot like the primary
 		// compaction path so the advisor model's maintenance call also emits spans.
 		const telemetry = resolveTelemetry(agent.telemetry, advisorProviderSessionId);
-		// Billed to the primary session; the summary stays in the advisor's own history.
-		const journal = journalCompletion(this.#host.sessionManager, {
-			purpose: "compaction:advisor",
-			usageOnly: true,
-		});
+		// Billed to the advisor's own ledger only (see the `onUsage` handler
+		// below): journaling into the primary transcript as well would count
+		// the same spend in both ledgers.
+		// Capture the session file before the request: an aborted attempt can
+		// still be billed after a session switch, and its spend must journal
+		// into the session that issued it, not the new one.
+		const usageSessionFile = this.#host.sessionManager.getSessionFile();
+		const recordAdvisorCompactionUsage = (usage: CompactionRequestUsage): void => {
+			advisor.recorder.recordUsage(usage, usageSessionFile);
+			this.#recordAdvisorUsageCost(advisor, usage);
+		};
 
 		const codexCompaction = this.#host.createCodexCompactionContext({
 			trigger: "auto",
@@ -2943,13 +2967,14 @@ export class SessionAdvisors {
 						textVerbosity: cfgTextVerbosity.get(this.#host.settings),
 						codexAccessPrograms: cfgProvidersOpenaiCodexDaybreak.get(this.#host.settings),
 						codexCompaction,
-						// The default transport, wrapped so every provider attempt is journaled.
-						completeImpl: async (requestModel, requestContext, requestOptions) => {
-							const message = await completeSimple(requestModel, requestContext, requestOptions);
-							journal?.(message);
-							return message;
-						},
-						onRemoteUsage: journal,
+						completeImpl: (requestModel, requestContext, requestOptions) =>
+							completeSimple(requestModel, requestContext, requestOptions),
+						// The advisor's overflow compaction bypasses the advisor
+						// `Agent`, so its spend reaches neither the advisor cost map
+						// nor the advisor transcript. Report it like any other
+						// advisor call — and only there: the primary transcript
+						// must not journal it too.
+						onUsage: recordAdvisorCompactionUsage,
 					},
 				);
 				break;
