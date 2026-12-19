@@ -759,6 +759,22 @@ describe("/todo", () => {
 		]);
 		expect(fakeSessionManager._customEntries.map(entry => entry.customType)).toEqual(["user_todo_edit"]);
 	});
+	it.each([
+		{ verb: "done", status: "completed" },
+		{ verb: "drop", status: "abandoned" },
+	])("bare /todo $verb marks every task $status", async ({ verb, status }) => {
+		const { output, session, runtime } = createRuntime();
+		session._todoPhases = [
+			{ name: "Release", tasks: [{ content: "Ship it", status: "pending" }] },
+			{ name: "Docs", tasks: [{ content: "Write the notes", status: "in_progress" }] },
+		];
+		expect(await run(`/todo ${verb}`, runtime)).toEqual(CONSUMED);
+		expect(output[0]).toBe(`Marked all tasks ${status}.`);
+		expect(session._todoPhases).toEqual([
+			{ name: "Release", tasks: [{ content: "Ship it", status }] },
+			{ name: "Docs", tasks: [{ content: "Write the notes", status }] },
+		]);
+	});
 
 	it.each([
 		["the default file under the session cwd", (dir: string) => ({ arg: "", target: path.join(dir, "TODO.md") })],
