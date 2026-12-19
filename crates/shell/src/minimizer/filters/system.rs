@@ -6,7 +6,10 @@ use std::{
 };
 
 use super::git;
-use crate::minimizer::{MinimizerCtx, MinimizerOutput, primitives};
+use crate::{
+	ascii::starts_with_ignore_case,
+	minimizer::{MinimizerCtx, MinimizerOutput, primitives},
+};
 
 #[must_use]
 pub fn supports(program: &str) -> bool {
@@ -525,17 +528,16 @@ fn is_err_signal_line(trimmed: &str) -> bool {
 }
 
 fn is_err_summary_line(trimmed: &str) -> bool {
-	use primitives::starts_with_ignore_ascii_case as starts_with;
-	starts_with(trimmed, "build failed")
-		|| starts_with(trimmed, "failures!")
-		|| starts_with(trimmed, "failed")
-		|| starts_with(trimmed, "errors:")
-		|| starts_with(trimmed, "warnings:")
-		|| starts_with(trimmed, "play recap")
-		|| starts_with(trimmed, "summary")
-		|| starts_with(trimmed, "test result")
-		|| starts_with(trimmed, "test files")
-		|| starts_with(trimmed, "tests:")
+	starts_with_ignore_case(trimmed, "build failed")
+		|| starts_with_ignore_case(trimmed, "failures!")
+		|| starts_with_ignore_case(trimmed, "failed")
+		|| starts_with_ignore_case(trimmed, "errors:")
+		|| starts_with_ignore_case(trimmed, "warnings:")
+		|| starts_with_ignore_case(trimmed, "play recap")
+		|| starts_with_ignore_case(trimmed, "summary")
+		|| starts_with_ignore_case(trimmed, "test result")
+		|| starts_with_ignore_case(trimmed, "test files")
+		|| starts_with_ignore_case(trimmed, "tests:")
 		|| is_count_summary(trimmed)
 }
 
@@ -563,7 +565,6 @@ fn is_err_noise(trimmed: &str) -> bool {
 }
 
 fn is_test_signal_line(trimmed: &str) -> bool {
-	use primitives::starts_with_ignore_ascii_case as starts_with;
 	trimmed.starts_with("FAIL ")
 		|| trimmed.starts_with("FAILURES")
 		|| trimmed.starts_with("Failed Tests")
@@ -572,15 +573,14 @@ fn is_test_signal_line(trimmed: &str) -> bool {
 		|| trimmed.starts_with("×")
 		|| trimmed.starts_with("✗")
 		|| trimmed.starts_with("❯")
-		|| starts_with(trimmed, "error:")
-		|| starts_with(trimmed, "assertionerror")
-		|| starts_with(trimmed, "timeouterror")
-		|| starts_with(trimmed, "panic:")
-		|| starts_with(trimmed, "failed ")
+		|| starts_with_ignore_case(trimmed, "error:")
+		|| starts_with_ignore_case(trimmed, "assertionerror")
+		|| starts_with_ignore_case(trimmed, "timeouterror")
+		|| starts_with_ignore_case(trimmed, "panic:")
+		|| starts_with_ignore_case(trimmed, "failed ")
 }
 
 fn is_test_summary_line(trimmed: &str) -> bool {
-	use primitives::starts_with_ignore_ascii_case as starts_with;
 	trimmed.starts_with("Test Suites:")
 		|| trimmed.starts_with("Test Suites")
 		|| trimmed.starts_with("Tests:")
@@ -596,9 +596,9 @@ fn is_test_summary_line(trimmed: &str) -> bool {
 		|| trimmed.starts_with("Failed Tests")
 		|| trimmed.starts_with("FAILURES")
 		|| trimmed.starts_with("Summary")
-		|| starts_with(trimmed, "build failed")
-		|| starts_with(trimmed, "test run failed")
-		|| starts_with(trimmed, "test result")
+		|| starts_with_ignore_case(trimmed, "build failed")
+		|| starts_with_ignore_case(trimmed, "test run failed")
+		|| starts_with_ignore_case(trimmed, "test result")
 		|| is_count_summary(trimmed)
 }
 
@@ -727,11 +727,9 @@ fn compact_format_output(input: &str) -> String {
 	let mut errors = Vec::new();
 	let mut files = Vec::new();
 	let mut summary = Vec::new();
-	let mut lower = String::new();
+	let mut lower_buf = String::new();
 	for line in &lines {
-		lower.clear();
-		lower.push_str(line);
-		lower.make_ascii_lowercase();
+		let lower = primitives::lower_into(&mut lower_buf, line);
 		if lower.contains("error") || lower.contains("failed") || lower.contains("oh no") {
 			errors.push(*line);
 		} else if is_format_file_line(line) {

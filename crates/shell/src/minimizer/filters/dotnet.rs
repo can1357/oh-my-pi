@@ -2,7 +2,10 @@
 
 use std::fmt::NumBuffer;
 
-use crate::minimizer::{MinimizerCtx, MinimizerOutput, primitives};
+use crate::{
+	ascii::{contains_ignore_case, starts_with_ignore_case},
+	minimizer::{MinimizerCtx, MinimizerOutput, primitives},
+};
 
 #[must_use]
 pub fn supports(program: &str, subcommand: Option<&str>) -> bool {
@@ -270,24 +273,22 @@ fn compact_general(input: &str) -> String {
 }
 
 fn is_dotnet_boilerplate(line: &str) -> bool {
-	use primitives::starts_with_ignore_ascii_case as starts_with;
-	starts_with(line, "determining projects to restore")
-		|| starts_with(line, "all projects are up-to-date for restore")
-		|| starts_with(line, "restored ")
+	starts_with_ignore_case(line, "determining projects to restore")
+		|| starts_with_ignore_case(line, "all projects are up-to-date for restore")
+		|| starts_with_ignore_case(line, "restored ")
 			&& !primitives::with_ascii_lowercase(line, contains_diagnostic_signal)
-		|| starts_with(line, "build started")
-		|| starts_with(line, "test run for ")
-		|| starts_with(line, "starting test execution")
-		|| starts_with(line, "a total of ")
-			&& primitives::with_ascii_lowercase(line, |lower| lower.contains("test files matched"))
+		|| starts_with_ignore_case(line, "build started")
+		|| starts_with_ignore_case(line, "test run for ")
+		|| starts_with_ignore_case(line, "starting test execution")
+		|| starts_with_ignore_case(line, "a total of ")
+			&& contains_ignore_case(line, "test files matched")
 }
 
 fn is_dotnet_format_noise(line: &str) -> bool {
-	use primitives::starts_with_ignore_ascii_case as starts_with;
 	is_dotnet_boilerplate(line)
-		|| starts_with(line, "formatting code files")
-		|| starts_with(line, "running formatters")
-		|| starts_with(line, "  formatted ")
+		|| starts_with_ignore_case(line, "formatting code files")
+		|| starts_with_ignore_case(line, "running formatters")
+		|| starts_with_ignore_case(line, "  formatted ")
 			&& !primitives::with_ascii_lowercase(line, contains_diagnostic_signal)
 }
 
@@ -318,12 +319,7 @@ fn looks_like_path(line: &str) -> bool {
 }
 
 fn is_failure_line(line: &str) -> bool {
-	let lower = line.to_ascii_lowercase();
-	contains_diagnostic_signal(&lower)
-		|| lower.starts_with("failed! ")
-		|| lower.starts_with("failed ")
-		|| lower.starts_with("error ")
-		|| lower.starts_with("warning ")
+	primitives::with_ascii_lowercase(line, contains_diagnostic_signal)
 }
 
 fn is_dotnet_summary(line: &str) -> bool {
@@ -340,14 +336,13 @@ fn is_dotnet_summary(line: &str) -> bool {
 }
 
 fn is_test_summary(line: &str) -> bool {
-	let lower = line.to_ascii_lowercase();
-	lower.starts_with("total tests:")
-		|| lower.starts_with("passed:")
-		|| lower.starts_with("failed:")
-		|| lower.starts_with("skipped:")
-		|| lower.starts_with("test run failed")
-		|| lower.starts_with("test run successful")
-		|| lower.contains("failed:") && lower.contains("passed:")
+	starts_with_ignore_case(line, "total tests:")
+		|| starts_with_ignore_case(line, "passed:")
+		|| starts_with_ignore_case(line, "failed:")
+		|| starts_with_ignore_case(line, "skipped:")
+		|| starts_with_ignore_case(line, "test run failed")
+		|| starts_with_ignore_case(line, "test run successful")
+		|| contains_ignore_case(line, "failed:") && contains_ignore_case(line, "passed:")
 }
 
 fn is_failed_test_start(line: &str) -> bool {
@@ -361,12 +356,9 @@ fn is_test_section_boundary(line: &str) -> bool {
 }
 
 fn contains_format_signal(line: &str) -> bool {
-	let lower = line.to_ascii_lowercase();
-	lower.contains("format")
-		|| lower.contains("whitespace")
-		|| lower.contains("diagnostic")
-		|| lower.contains("files formatted")
-		|| lower.contains("files need formatting")
+	primitives::with_ascii_lowercase(line, |lower| {
+		lower.contains("format") || lower.contains("whitespace") || lower.contains("diagnostic")
+	})
 }
 
 fn contains_diagnostic_signal(lower: &str) -> bool {

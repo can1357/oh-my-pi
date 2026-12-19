@@ -49,6 +49,7 @@ use std::{
 use omp_vcs::git::GitRepo;
 
 use super::is_git_repo_location_var;
+use crate::ascii::{starts_with_ignore_case, strip_prefix_ignore_case};
 
 /// Exit status of a refused command; git's own for a refused operation.
 pub const REFUSED_EXIT: u8 = 1;
@@ -952,9 +953,7 @@ impl<'a> Invocation<'a> {
 					at += 1;
 				},
 				"-c" => {
-					if let Some(value) =
-						strip_prefix_ignore_ascii_case(args.get(at)?, "submodule.recurse")
-					{
+					if let Some(value) = strip_prefix_ignore_case(args.get(at)?, "submodule.recurse") {
 						recurse = Some(
 							!["=false", "=no", "=off", "=0"]
 								.iter()
@@ -966,14 +965,12 @@ impl<'a> Invocation<'a> {
 				"--config-env" => {
 					// Its value comes from the environment; assume it turns
 					// recursion on.
-					if strip_prefix_ignore_ascii_case(args.get(at)?, "submodule.recurse=").is_some() {
+					if starts_with_ignore_case(args.get(at)?, "submodule.recurse=") {
 						recurse = Some(true);
 					}
 					at += 1;
 				},
-				arg if strip_prefix_ignore_ascii_case(arg, "--config-env=submodule.recurse=")
-					.is_some() =>
-				{
+				arg if starts_with_ignore_case(arg, "--config-env=submodule.recurse=") => {
 					recurse = Some(true);
 				},
 				"--namespace" | "--super-prefix" | "--attr-source" => at += 1,
@@ -994,13 +991,6 @@ impl<'a> Invocation<'a> {
 		}
 		None
 	}
-}
-
-/// `s` without `prefix`, matched ignoring ASCII case (git config keys are
-/// case-insensitive).
-fn strip_prefix_ignore_ascii_case<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
-	let (head, tail) = s.split_at_checked(prefix.len())?;
-	head.eq_ignore_ascii_case(prefix).then_some(tail)
 }
 
 /// One subcommand argument, read the way git's parse-options reads it.

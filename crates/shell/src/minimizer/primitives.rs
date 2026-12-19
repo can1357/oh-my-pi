@@ -57,19 +57,14 @@ pub fn with_ascii_lowercase<R>(text: &str, f: impl FnOnce(&str) -> R) -> R {
 	f(lower)
 }
 
-/// `text.to_ascii_lowercase().starts_with(prefix)` for an ASCII-lowercase
-/// `prefix`, without lowering `text`.
+/// The ASCII-lowercased `text`, written into `buf` so a loop over lines
+/// reuses one allocation.
 #[inline]
-#[must_use]
-pub fn starts_with_ignore_ascii_case(text: &str, prefix: &str) -> bool {
-	debug_assert!(
-		!prefix.bytes().any(|b| b.is_ascii_uppercase()),
-		"prefix must be ASCII-lowercase: {prefix:?}"
-	);
-	text
-		.as_bytes()
-		.get(..prefix.len())
-		.is_some_and(|head| head.eq_ignore_ascii_case(prefix.as_bytes()))
+pub fn lower_into<'a>(buf: &'a mut String, text: &str) -> &'a str {
+	buf.clear();
+	buf.push_str(text);
+	buf.make_ascii_lowercase();
+	buf
 }
 
 /// Remove ANSI CSI escape sequences while preserving line endings verbatim.

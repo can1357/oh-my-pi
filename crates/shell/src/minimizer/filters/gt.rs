@@ -3,7 +3,10 @@
 use std::fmt::Write as _;
 
 use super::git;
-use crate::minimizer::{MinimizerCtx, MinimizerOutput, primitives};
+use crate::{
+	ascii::starts_with_ignore_case,
+	minimizer::{MinimizerCtx, MinimizerOutput, primitives},
+};
 
 const GT_SUBCOMMANDS: &[&str] = &[
 	"log", "submit", "sync", "restack", "create", "branch", "diff", "show", "add", "push", "pull",
@@ -250,29 +253,27 @@ fn remove_email_fragments(line: &str) -> String {
 }
 
 fn is_progress_noise(line: &str) -> bool {
-	use primitives::starts_with_ignore_ascii_case as starts_with;
-	starts_with(line, "enumerating objects:")
-		|| starts_with(line, "counting objects:")
-		|| starts_with(line, "compressing objects:")
-		|| starts_with(line, "writing objects:")
-		|| starts_with(line, "remote: counting objects:")
-		|| starts_with(line, "remote: compressing objects:")
-		|| starts_with(line, "remote: total")
-		|| starts_with(line, "resolving deltas:")
-		|| starts_with(line, "delta compression")
-		|| starts_with(line, "total ")
+	starts_with_ignore_case(line, "enumerating objects:")
+		|| starts_with_ignore_case(line, "counting objects:")
+		|| starts_with_ignore_case(line, "compressing objects:")
+		|| starts_with_ignore_case(line, "writing objects:")
+		|| starts_with_ignore_case(line, "remote: counting objects:")
+		|| starts_with_ignore_case(line, "remote: compressing objects:")
+		|| starts_with_ignore_case(line, "remote: total")
+		|| starts_with_ignore_case(line, "resolving deltas:")
+		|| starts_with_ignore_case(line, "delta compression")
+		|| starts_with_ignore_case(line, "total ")
 }
 
 fn is_low_value_status(line: &str) -> bool {
-	use primitives::starts_with_ignore_ascii_case as starts_with;
-	starts_with(line, "pushing to remote")
-		|| starts_with(line, "syncing with remote")
-		|| starts_with(line, "creating new branch")
-		|| starts_with(line, "restacking branches")
-		|| starts_with(line, "checking out from ")
-		|| starts_with(line, "tracking branch set up")
-		|| starts_with(line, "creating pull request for ")
-		|| starts_with(line, "updating pull request for ")
+	starts_with_ignore_case(line, "pushing to remote")
+		|| starts_with_ignore_case(line, "syncing with remote")
+		|| starts_with_ignore_case(line, "creating new branch")
+		|| starts_with_ignore_case(line, "restacking branches")
+		|| starts_with_ignore_case(line, "checking out from ")
+		|| starts_with_ignore_case(line, "tracking branch set up")
+		|| starts_with_ignore_case(line, "creating pull request for ")
+		|| starts_with_ignore_case(line, "updating pull request for ")
 }
 
 #[cfg(test)]

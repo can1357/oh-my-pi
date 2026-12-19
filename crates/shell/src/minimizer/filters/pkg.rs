@@ -2,7 +2,10 @@
 
 use std::{collections::HashSet, fmt::Write as _};
 
-use crate::minimizer::{MinimizerCtx, MinimizerOutput, primitives};
+use crate::{
+	ascii::{contains_ignore_case, starts_with_ignore_case},
+	minimizer::{MinimizerCtx, MinimizerOutput, primitives},
+};
 const PACKAGE_TREE_HEAD_LINES: usize = 80;
 
 #[must_use]
@@ -122,7 +125,7 @@ fn success_up_to_date_short_circuit(ctx: &MinimizerCtx<'_>, cleaned: &str) -> Op
 		&& matches!(ctx.subcommand, Some("install" | "lock" | "update"))
 		&& cleaned.lines().any(|line| {
 			let line = line.trim();
-			primitives::starts_with_ignore_ascii_case(line, "no dependencies to install or update")
+			starts_with_ignore_case(line, "no dependencies to install or update")
 				|| line.eq_ignore_ascii_case("no changes.")
 		}) {
 		return Some("ok (up to date)");
@@ -143,8 +146,7 @@ fn success_up_to_date_short_circuit(ctx: &MinimizerCtx<'_>, cleaned: &str) -> Op
 		&& !uv_has_actionable_diagnostic(cleaned)
 		&& cleaned.lines().any(|line| {
 			let line = line.trim();
-			primitives::starts_with_ignore_ascii_case(line, "audited ")
-				&& primitives::with_ascii_lowercase(line, |lower| lower.contains("package"))
+			starts_with_ignore_case(line, "audited ") && contains_ignore_case(line, "package")
 		}) {
 		return Some("ok (up to date)");
 	}
@@ -175,7 +177,7 @@ fn strip_package_noise(ctx: &MinimizerCtx<'_>, input: &str, exit_code: i32) -> S
 	// 'audited N packages' strip cannot eat the combined 'added…audited'
 	// summary.
 	let mut kept_install_summary = false;
-	let mut lower = String::new();
+	let mut lower_buf = String::new();
 	for line in input.lines() {
 		let trimmed = line.trim();
 		if trimmed.is_empty() {
@@ -186,11 +188,9 @@ fn strip_package_noise(ctx: &MinimizerCtx<'_>, input: &str, exit_code: i32) -> S
 			continue;
 		}
 		previous_blank = false;
-		lower.clear();
-		lower.push_str(trimmed);
-		lower.make_ascii_lowercase();
+		let lower = primitives::lower_into(&mut lower_buf, trimmed);
 
-		if is_js_program(ctx.program) && is_js_install_summary(&lower) {
+		if is_js_program(ctx.program) && is_js_install_summary(lower) {
 			if kept_install_summary {
 				continue;
 			}
@@ -200,7 +200,7 @@ fn strip_package_noise(ctx: &MinimizerCtx<'_>, input: &str, exit_code: i32) -> S
 			continue;
 		}
 
-		if is_noise_line(ctx, trimmed, &lower, exit_code) {
+		if is_noise_line(ctx, trimmed, lower, exit_code) {
 			continue;
 		}
 		out.push_str(line.trim_end());
@@ -430,23 +430,21 @@ fn is_noise_line(ctx: &MinimizerCtx<'_>, line: &str, lower: &str, exit_code: i32
 
 fn compact_package_lock_output(ctx: &MinimizerCtx<'_>, input: &str) -> String {
 	let mut out = String::new();
-	let mut lower = String::new();
+	let mut lower_buf = String::new();
 	for line in input.lines() {
 		let trimmed = line.trim();
 		if trimmed.is_empty() {
 			continue;
 		}
-		lower.clear();
-		lower.push_str(trimmed);
-		lower.make_ascii_lowercase();
-		if is_lock_summary_line(&lower) {
+		let lower = primitives::lower_into(&mut lower_buf, trimmed);
+		if is_lock_summary_line(lower) {
 			out.push_str(trimmed);
 			out.push('\n');
 			continue;
 		}
-		if is_generic_progress(trimmed, &lower)
-			|| is_python_package_noise(ctx, trimmed, &lower)
-			|| is_js_package_noise(ctx.program, trimmed, &lower)
+		if is_generic_progress(trimmed, lower)
+			|| is_python_package_noise(ctx, trimmed, lower)
+			|| is_js_package_noise(ctx.program, trimmed, lower)
 		{
 			continue;
 		}

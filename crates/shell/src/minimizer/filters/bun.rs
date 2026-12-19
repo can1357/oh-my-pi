@@ -3,7 +3,10 @@
 use std::fmt::NumBuffer;
 
 use super::{cpp, generic, js_tools, lint, node_tests, pkg};
-use crate::minimizer::{MinimizerCtx, MinimizerOutput, primitives};
+use crate::{
+	ascii::{contains_ignore_case, starts_with_ignore_case},
+	minimizer::{MinimizerCtx, MinimizerOutput, primitives},
+};
 
 const BUN_PACKAGE_SUBCOMMANDS: &[&str] = &[
 	"install", "i", "add", "update", "up", "upgrade", "remove", "rm", "outdated", "pm", "audit",
@@ -169,16 +172,14 @@ fn compact_bun_check_output(ctx: &MinimizerCtx<'_>, input: &str, exit_code: i32)
 	let mut diagnostics: Vec<&str> = Vec::new();
 	let mut nonzero_exits: Vec<&str> = Vec::new();
 	let mut timeout: Option<&str> = None;
-	let mut lower = String::new();
+	let mut lower_buf = String::new();
 
 	for line in input.lines() {
 		let trimmed = line.trim();
 		if trimmed.is_empty() {
 			continue;
 		}
-		lower.clear();
-		lower.push_str(trimmed);
-		lower.make_ascii_lowercase();
+		let lower = primitives::lower_into(&mut lower_buf, trimmed);
 		if lower.contains("timeout") || lower.contains("timed out") {
 			timeout = Some(trimmed);
 			continue;
@@ -202,7 +203,7 @@ fn compact_bun_check_output(ctx: &MinimizerCtx<'_>, input: &str, exit_code: i32)
 			}
 			continue;
 		}
-		if is_bun_check_noise(trimmed, &lower) {
+		if is_bun_check_noise(trimmed, lower) {
 			continue;
 		}
 		if exit_code != 0 && is_important(trimmed) {
@@ -314,14 +315,12 @@ fn is_bun_build_noise(line: &str, exit_code: i32) -> bool {
 	if exit_code != 0 && is_important(line) {
 		return false;
 	}
-	use primitives::starts_with_ignore_ascii_case as starts_with;
-	starts_with(line, "bun build ")
-		|| starts_with(line, "bundled ")
-			&& primitives::with_ascii_lowercase(line, |lower| lower.contains(" in "))
-		|| starts_with(line, "transpiled ")
-		|| starts_with(line, "resolving ")
-		|| starts_with(line, "installing ")
-		|| starts_with(line, "saved lockfile")
+	starts_with_ignore_case(line, "bun build ")
+		|| starts_with_ignore_case(line, "bundled ") && contains_ignore_case(line, " in ")
+		|| starts_with_ignore_case(line, "transpiled ")
+		|| starts_with_ignore_case(line, "resolving ")
+		|| starts_with_ignore_case(line, "installing ")
+		|| starts_with_ignore_case(line, "saved lockfile")
 }
 
 fn is_important(line: &str) -> bool {

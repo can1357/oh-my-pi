@@ -1372,25 +1372,14 @@ fn compact_summary_output(input: &str, program: &str) -> String {
 }
 
 fn is_summary_line(line: &str) -> bool {
-	let trimmed = line.trim().as_bytes();
-	let contains = |needle: &[u8]| {
-		trimmed
-			.windows(needle.len())
-			.any(|window| window.eq_ignore_ascii_case(needle))
-	};
-	trimmed == b"total"
-		|| trimmed
-			.get(..6)
-			.is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"total "))
-		|| trimmed
-			.len()
-			.checked_sub(6)
-			.is_some_and(|start| trimmed[start..].eq_ignore_ascii_case(b" total"))
-		|| trimmed
-			.get(..10)
-			.is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"filesystem"))
-		|| contains(b" mounted on")
-		|| contains(b" files ")
+	use crate::ascii::{contains_ignore_case, ends_with_ignore_case, starts_with_ignore_case};
+	let trimmed = line.trim();
+	trimmed == "total"
+		|| starts_with_ignore_case(trimmed, "total ")
+		|| ends_with_ignore_case(trimmed, " total")
+		|| starts_with_ignore_case(trimmed, "filesystem")
+		|| contains_ignore_case(trimmed, " mounted on")
+		|| contains_ignore_case(trimmed, " files ")
 }
 
 #[cfg(test)]
