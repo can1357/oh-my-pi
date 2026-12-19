@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- `omp auth-broker serve`, `login` and `list` and `omp auth-gateway serve` load the providers of installed extensions, as a session does: the broker refreshes their logins, which used to fail with "Unknown OAuth provider" so that every broker client lost the provider once its access tokens expired, and the gateway lists and routes their models instead of answering "Unknown model". `--no-extensions` skips extension discovery and `-e <path>` loads an extension file, as for `omp usage`; an extension that cannot be read or loaded is skipped with a warning ([#23405](https://github.com/can1357/oh-my-pi/pull/23405) by [@Xytronix](https://github.com/Xytronix)).
+
 ## [19.8.3] - 2026-12-19
 
 ### Breaking Changes

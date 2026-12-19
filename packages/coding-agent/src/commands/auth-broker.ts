@@ -53,12 +53,21 @@ export default class AuthBroker extends Command {
 		"trust-proxy-headers": Flags.boolean({
 			description: "Trust forwarded peer IP headers from a reverse proxy (serve); off by default.",
 		}),
+		extension: Flags.string({
+			char: "e",
+			description: "Load an extension file (serve/login/list; repeatable)",
+			multiple: true,
+		}),
+		"no-extensions": Flags.boolean({
+			description: "Disable extension discovery (serve/login/list); explicit -e paths still load",
+		}),
 	};
 
 	static examples = [
 		"# Boot the broker against the local SQLite store\n  omp auth-broker serve",
 		"# Boot on a non-default port\n  omp auth-broker serve --bind=127.0.0.1:9000",
 		"# Trust client IP headers from a trusted reverse proxy\n  omp auth-broker serve --trust-proxy-headers",
+		"# Serve without loading installed or project extensions\n  omp auth-broker serve --no-extensions",
 		"# Print the bearer token\n  omp auth-broker token",
 		"# Rotate the bearer token\n  omp auth-broker token --regenerate",
 		"# List supported OAuth providers\n  omp auth-broker list",
@@ -97,6 +106,8 @@ export default class AuthBroker extends Command {
 				includeOauth: flags["include-oauth"],
 				dryRun: flags["dry-run"],
 				trustProxyHeaders: flags["trust-proxy-headers"],
+				extensions: flags.extension,
+				noExtensions: flags["no-extensions"],
 			},
 		};
 		initTheme();

@@ -704,12 +704,13 @@ export interface PackageExtensionModule {
  * path entries, in load order. Configured directories expand through their
  * manifest, index, or one-level scan.
  *
- * @throws When a configured path exists but cannot be stat'ed (anything but ENOENT).
+ * @throws When a configured path exists but cannot be stat'ed (anything but ENOENT) or its directory cannot be
+ * resolved, unless `skipUnreadablePaths` is set: then the path is skipped with a warning.
  */
 export async function listPackageExtensionModules(
 	configuredPaths: readonly string[],
 	cwd: string,
-	options: { plugins: boolean; configuredLevel?: "user" | "project" },
+	options: { plugins: boolean; configuredLevel?: "user" | "project"; skipUnreadablePaths?: boolean },
 ): Promise<PackageExtensionModule[]> {
 	const modules: PackageExtensionModule[] = [];
 	if (options.plugins) {
@@ -724,15 +725,17 @@ export async function listPackageExtensionModules(
 	for (const configuredPath of configuredPaths) {
 		const resolved = resolvePath(configuredPath, cwd);
 
-		let stat: fs1.Stats | null = null;
+		let directoryFiles: string[] | null;
 		try {
-			stat = await fs.stat(resolved);
+			directoryFiles = await listConfiguredDirectory(resolved);
 		} catch (err) {
-			if (!isEnoent(err)) throw err;
+			if (!options.skipUnreadablePaths) throw err;
+			logger.warn("Skipping unreadable extension path", { path: resolved, error: String(err) });
+			continue;
 		}
 
-		if (stat?.isDirectory()) {
-			for (const entry of resolveExtensionDirectory(resolved, CONFIGURED_EXTENSION_DIRECTORY_OPTIONS).files) {
+		if (directoryFiles) {
+			for (const entry of directoryFiles) {
 				modules.push({ path: entry, level, toggleable: true });
 			}
 			continue;
@@ -741,6 +744,18 @@ export async function listPackageExtensionModules(
 		modules.push({ path: resolved, level, toggleable: false });
 	}
 	return modules;
+}
+
+/** Entry files of a configured directory; null for a file or a missing path, which load as given. */
+async function listConfiguredDirectory(resolved: string): Promise<string[] | null> {
+	let stat: fs1.Stats;
+	try {
+		stat = await fs.stat(resolved);
+	} catch (err) {
+		if (isEnoent(err)) return null;
+		throw err;
+	}
+	return stat.isDirectory() ? resolveExtensionDirectory(resolved, CONFIGURED_EXTENSION_DIRECTORY_OPTIONS).files : null;
 }
 
 /**
@@ -758,6 +773,8 @@ export interface DiscoverExtensionPathOptions {
 	ambient?: boolean;
 	/** Include ambient hook factories. Disable for read-only catalog commands. */
 	includeAmbientHooks?: boolean;
+	/** Warn and skip a configured path that cannot be read instead of throwing. */
+	skipUnreadablePaths?: boolean;
 }
 
 export async function discoverExtensionPaths(
@@ -830,7 +847,10 @@ export async function discoverExtensionPaths(
 
 	// 3–4. Installed-plugin entries (ambient only), then explicitly configured
 	// paths. Configured file paths bypass the disabled-name filter.
-	for (const module of await listPackageExtensionModules(configuredPaths, cwd, { plugins: ambient })) {
+	for (const module of await listPackageExtensionModules(configuredPaths, cwd, {
+		plugins: ambient,
+		skipUnreadablePaths: options.skipUnreadablePaths,
+	})) {
 		if (module.toggleable && isDisabledName(getExtensionNameFromPath(module.path))) continue;
 		await addPath(module.path);
 	}

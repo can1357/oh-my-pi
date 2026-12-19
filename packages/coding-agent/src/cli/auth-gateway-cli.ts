@@ -39,13 +39,14 @@ import { authPolicyFor } from "@oh-my-pi/pi-catalog/compat/auth";
 import { buildModelProviderPriorityRank } from "@oh-my-pi/pi-catalog/identity";
 import { type GeneratedProvider, getBundledModels, getEffectiveTokenCost } from "@oh-my-pi/pi-catalog/models";
 import { modelKind } from "@oh-my-pi/pi-catalog/types";
-import { getConfigRootDir, logger, VERSION } from "@oh-my-pi/pi-utils";
+import { getConfigRootDir, getProjectDir, logger, VERSION } from "@oh-my-pi/pi-utils";
 import chalk from "@oh-my-pi/pi-utils/chalk";
 import { ModelRegistry } from "../config/model-registry";
 import { cfgDisabledProviders, cfgModelProviderOrder } from "../config/model-settings";
 import { resolveExplicitModelRole, resolveProviderModelReference, resolveRoleChain } from "../config/model-resolver";
 import type { Settings } from "../config/settings";
 import { installDaemonProviderSlotBroker } from "../daemon/modules/provider-slots";
+import { loadCliExtensionProviders } from "../sdk";
 import {
 	type AuthBrokerClientConfig,
 	applyUnpausedProviders,
@@ -54,6 +55,7 @@ import {
 	resolveEffectiveSettings,
 } from "../session/auth-broker-config";
 import { GATEWAY_MODEL_KINDS, runAuthGatewayStdio } from "./auth-gateway-stdio";
+import { type AuthServiceExtensionFlags, authServiceExtensionDiscovery } from "./auth-service-extensions";
 import { untilShutdownSignal } from "./shutdown-signal";
 import { ensureTokenFile, printTokenFile, readTokenFile } from "./token-file";
 
@@ -61,7 +63,8 @@ export type AuthGatewayAction = "serve" | "stdio" | "token" | "status" | "check"
 
 export interface AuthGatewayCommandArgs {
 	action: AuthGatewayAction;
-	flags: {
+	/** `serve` also takes the extension flags. */
+	flags: AuthServiceExtensionFlags & {
 		json?: boolean;
 		bind?: string;
 		regenerate?: boolean;
@@ -184,6 +187,26 @@ export function createAuthGatewayClientsReloader(
 		});
 		return inFlight;
 	};
+}
+
+/**
+ * The registry `serve` routes through. `ignoreLocalModelConfig` keeps the host's `models.yml` out of the
+ * picture: client-side provider overrides (baseUrl/apiKey/headers/transport) and custom models must never
+ * route a broker-backed gateway or shadow broker credentials. Installed extensions' providers (and `--extension`
+ * files') register as in a session: they are the provider itself, not an override, and their logins live in the
+ * broker like any other. The catalog rebuild discovers their models.
+ */
+export async function createGatewayModelRegistry(
+	storage: AuthStorage,
+	settings: Settings,
+	flags: AuthServiceExtensionFlags,
+): Promise<ModelRegistry> {
+	const registry = new ModelRegistry(storage, undefined, { ignoreLocalModelConfig: true, settings });
+	await loadCliExtensionProviders(registry, settings, getProjectDir(), {
+		...authServiceExtensionDiscovery(flags),
+		discoverModels: false,
+	});
+	return registry;
 }
 
 /** Every registry model of a kind the gateway can route, bundled catalog order within each kind. */
@@ -376,14 +399,11 @@ async function runServe(flags: AuthGatewayCommandArgs["flags"]): Promise<void> {
 	// `getAll()` is a superset of the bundled catalog (bundled first, then
 	// cached + broker-discovered), so the discovery-only models omp itself
 	// reaches become routable through the gateway instead of freezing on the
-	// compiled snapshot. `ignoreLocalModelConfig` keeps the host's `models.yml`
-	// out of the picture: client-side provider overrides (baseUrl/apiKey/headers/
-	// transport) and custom models must never route a broker-backed gateway or
-	// shadow broker credentials. Format handlers ask `resolveModel` to translate
+	// compiled snapshot. Format handlers ask `resolveModel` to translate
 	// a client-requested `model` field into a pi-ai `Model<Api>` before dispatch;
 	// `listModels` powers `/v1/models`. `settings` carries `disabledProviders`, so
 	// discovery skips disabled providers too.
-	const registry = new ModelRegistry(storage, undefined, { ignoreLocalModelConfig: true, settings });
+	const registry = await createGatewayModelRegistry(storage, settings, flags);
 	let index = indexModelsByRequestId([], new Set());
 	// Rebuild the served catalog (a `registry.refresh()` pass, then re-index
 	// against the current credential set). Credential-triggered rebuilds force
