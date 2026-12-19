@@ -323,8 +323,8 @@ impl Context {
 			.filter_map(move |(key, value)| Some((key.strip_prefix(prefix)?, value.as_str())))
 	}
 
-	/// The configured remote reader of `kind`, when usable: Jina always,
-	/// Firecrawl and Parallel only with an API key.
+	/// The configured remote reader of `kind`, when usable: Jina always, the
+	/// others only with an API key.
 	pub fn remote(&self, kind: remote::Kind) -> Option<&remote::Backend> {
 		self.remote.iter().find(|backend| {
 			backend.kind == kind
