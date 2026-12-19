@@ -137,6 +137,10 @@
 - OpenRouter web searches now respect provider ordering and restrictions (`compat.openRouterRouting`, `@provider` pins, and `compat.extraBody.provider` overrides) and are attributed to omp on OpenRouter ([#23220](https://github.com/can1357/oh-my-pi/pull/23220) by [@stevenwhitlow](https://github.com/stevenwhitlow))
 - Eval `commit()` offers the deletion of files behind a symlinked directory, such as the old side of a `git mv` replaced by a link, and refuses a selection that would put a file and a directory at the same path instead of writing a tree `git fsck` and remotes reject ([#23214](https://github.com/can1357/oh-my-pi/issues/23214))
 
+### Added
+
+- RPC dictation can transcribe audio the client sends: `dictation_start_client` starts a capture fed by `dictation_audio` (base64 16-bit little-endian PCM at 16 kHz mono, up to 64 KiB per chunk and 10 MiB per capture), so a remote client (a browser on a phone) dictates through omp's own speech engine, `modelRoles.dictation` and `stt.language` ([#23165](https://github.com/can1357/oh-my-pi/pull/23165) by [@mttzzz](https://github.com/mttzzz))
+
 ## [19.8.0] - 2026-12-17
 
 ### Added

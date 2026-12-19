@@ -5,6 +5,7 @@ interface Request {
 	id: string;
 	type: string;
 	captureId?: string;
+	data?: string;
 }
 
 async function startClient() {
@@ -70,6 +71,36 @@ describe("RpcClient dictation deadlines", () => {
 		expect(requests[0].type).toBe(type);
 		reply(requests[0], data);
 		await expect(pending).resolves.toEqual(data);
+	});
+
+	test("client source and PCM frames are sent on the wire", async () => {
+		const { client, requests, reply } = await startClient();
+		using _client = client;
+		const start = client.dictationStartClient("client-cap");
+		expect(requests[0]).toMatchObject({ type: "dictation_start_client", captureId: "client-cap" });
+		reply(requests[0]);
+		await expect(start).resolves.toBeUndefined();
+		const audio = client.dictationAudio("client-cap", Uint8Array.from([0, 128, 255, 0]));
+		expect(requests[1]).toMatchObject({ type: "dictation_audio", captureId: "client-cap", data: "AID/AA==" });
+		reply(requests[1]);
+		await expect(audio).resolves.toBeUndefined();
+	});
+
+	test("client-source start fails closed against a server without the command", async () => {
+		const { client, requests, emit } = await startClient();
+		using _client = client;
+		const start = client.dictationStartClient("old-server");
+		expect(requests).toHaveLength(1);
+		expect(requests[0]).toMatchObject({ type: "dictation_start_client", captureId: "old-server" });
+		emit({
+			type: "response",
+			id: requests[0].id,
+			command: "dictation_start_client",
+			success: false,
+			error: "Unknown command: dictation_start_client",
+		});
+		await expect(start).rejects.toThrow("Unknown command: dictation_start_client");
+		expect(requests.some(request => request.type === "dictation_start")).toBe(false);
 	});
 
 	test("start caller deadline rejects explicitly and can be followed by a stop", async () => {
