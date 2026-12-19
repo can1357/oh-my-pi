@@ -574,6 +574,8 @@ export interface CacheWarmingDecisionEvent {
 	spentCost: number;
 	/** Estimated chance that a real request arrives before the entry expires. */
 	continuationProbability: number;
+	/** Expected cache tokens reused if a real request arrives; present for confirmed free prefixes. */
+	expectedReuseTokens?: number;
 	/** The warmer's own decision. */
 	action: CacheWarmingAction;
 }

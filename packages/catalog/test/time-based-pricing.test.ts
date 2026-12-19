@@ -12,9 +12,46 @@ import {
 	getNextTimeBasedPricingTransition,
 	getTimeBasedPricingPeriod,
 } from "@oh-my-pi/pi-catalog/models";
-import type { ModelCost, ModelSpec, TokenCost, Usage } from "@oh-my-pi/pi-catalog/types";
+import {
+	isUsageUnbilled,
+	type ModelCost,
+	type ModelSpec,
+	type TokenCost,
+	type Usage,
+} from "@oh-my-pi/pi-catalog/types";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { isTimeBasedCost, materializeTimeBasedCost } from "../src/pricing";
+
+describe("isUsageUnbilled", () => {
+	const usage = (overrides: Partial<Usage> = {}): Usage => ({
+		input: 1,
+		output: 0,
+		cacheRead: 1,
+		cacheWrite: 0,
+		totalTokens: 2,
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+		...overrides,
+	});
+
+	it("accepts zero-cost usage with no unknown or non-zero billing dimensions", () => {
+		expect(isUsageUnbilled(usage())).toBe(true);
+	});
+
+	for (const [name, overrides] of [
+		["cost", { cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0.01 } }],
+		["tokensMissing", { tokensMissing: true }],
+		["aiuMissing", { aiuMissing: true }],
+		["aiu nano", { aiu: { nano: 1 } }],
+		["premiumRequests", { premiumRequests: 1 }],
+		["credits cost", { credits: { cost: 1 } }],
+		["credits committedCost", { credits: { committedCost: 1 } }],
+		["credits acuCost", { credits: { acuCost: 1 } }],
+	] as const) {
+		it(`rejects ${name}`, () => {
+			expect(isUsageUnbilled(usage(overrides as Partial<Usage>))).toBe(false);
+		});
+	}
+});
 
 const card = (input: number, output: number, cacheRead: number, cacheWrite = 0): TokenCost => ({
 	input,
