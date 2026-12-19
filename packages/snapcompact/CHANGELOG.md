@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- SnapCompact can keep up to 80 archive pages instead of five on supported omp pass models when the context and image budgets allow it ([#23393](https://github.com/can1357/oh-my-pi/pull/23393) by [@will-bogusz](https://github.com/will-bogusz)).
+
 ## [19.5.1] - 2026-12-11
 
 ### Changed
