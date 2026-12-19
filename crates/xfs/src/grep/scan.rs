@@ -179,6 +179,10 @@ impl<M: Matcher> Blocks<'_, M> {
 			};
 			let (s, e) = (found.start(), found.end());
 			self.from = if s == e { e + 1 } else { e };
+			// An empty match at the pending end can start the next line.
+			if self.pending.is_some_and(|(_, pe)| s < pe && e <= pe) {
+				continue;
+			}
 			let ls = line_start(buf, s);
 			let le = if e > ls && buf[e - 1] == b'\n' {
 				e

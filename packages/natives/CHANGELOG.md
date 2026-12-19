@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Multiline grep searches run faster when many matches fall on the same long line ([#23132](https://github.com/can1357/oh-my-pi/pull/23132) by [@itskaism](https://github.com/itskaism)).
+
 ### Fixed
 
 - Fixed `renderHtml` and `Reader` crashing or dropping text when emphasis tags are nested around a symbol, such as `Core<i><b>™</b></i> i9` ([#23479](https://github.com/can1357/oh-my-pi/issues/23479)).
