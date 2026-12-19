@@ -11,6 +11,10 @@
 - RPC `get_state` reports `fastModeSupported`: whether turning Fast on for the active model changes its requests ([#23207](https://github.com/can1357/oh-my-pi/pull/23207) by [@pasquale95](https://github.com/pasquale95))
 - RPC `get_state` reports whether extended context is on (`extendedContextEnabled`) and whether computer use is loaded (`computerActive`), so clients can show modes that settings turn on by default ([#22892](https://github.com/can1357/oh-my-pi/pull/22892) by [@pasquale95](https://github.com/pasquale95))
 
+- Reselecting the current model, or switching to a model preset that keeps it, no longer drops the OpenAI Responses chain or Codex connection and re-sends the whole conversation.
+- Model and thinking-level changes now take effect when the next message is sent: switching back before then keeps the OpenAI Responses chain, the Codex connection, and a forked session's inherited prompt cache.
+- Switching back to a model whose prompt cache is still warm (A → B → A, by `/model` or by preset) now reports that cache as warm and no longer runs a model-switch compaction that discarded it.
+- Stopping the text prediction unit (`omp ps stop`, or its 15-minute idle stop) now frees its completion engines; previously each restart loaded another engine (about 500 MB for SmolLM) into the background process without releasing the old one.
 ### Changed
 
 - `providers.stencilDeltaTunnel` is now `providers.deltaTunnel` and also covers `omp auth-gateway` providers (`transport: pi-native`), whose session turns now upload only what changed since the previous request; an existing value carries over.
