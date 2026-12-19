@@ -65,6 +65,8 @@ import { AutoLearnController, buildAutoLearnInstructions } from "./autolearn/con
 import { createAutoresearchExtension } from "./autoresearch";
 import { loadCapability, reset as resetCapabilities } from "./capability";
 import {
+	getActiveRules,
+	getActiveRulesPublisher,
 	MAIN_AGENT_RULE_NAME,
 	type Rule,
 	ruleCapability,
@@ -169,6 +171,8 @@ import {
 } from "./extensibility/skill-descriptions";
 import { resolvePath } from "./extensibility/utils";
 import {
+	getActiveSkills,
+	getActiveSkillsPublisher,
 	type LoadSkillsOptions,
 	loadSkillPath,
 	loadSkills as loadSkillsInternal,
@@ -2856,6 +2860,27 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 	let session!: AgentSession;
 	let hasSession = false;
 	let hasRegistered = false;
+	/** This session's identity as the publisher of the process-wide skill and rule lists. */
+	const listsPublisher = {};
+	/** The lists, with their publishers, that this session replaced when it published its own; undefined once handed back. */
+	let replacedLists:
+		| {
+				skills: { value: readonly Skill[]; publisher: object | undefined };
+				rules: { value: readonly Rule[]; publisher: object | undefined };
+		  }
+		| undefined;
+	/**
+	 * Puts back each list this session replaced, with its publisher, while this session is still the list's publisher;
+	 * a list published since by anyone else stays. Runs once: when the session ends, or its startup fails after it
+	 * published its lists.
+	 */
+	const handBackLists = (): void => {
+		if (!replacedLists) return;
+		const { skills, rules } = replacedLists;
+		replacedLists = undefined;
+		if (getActiveSkillsPublisher() === listsPublisher) setActiveSkills(skills.value, skills.publisher);
+		if (getActiveRulesPublisher() === listsPublisher) setActiveRules(rules.value, rules.publisher);
+	};
 	const restrictToolNames = options.restrictToolNames === true;
 	// Unrestricted sessions always admit extension tools; restricted ones only on opt-in.
 	const allowRestrictedExtensionTools = restrictToolNames && options.allowRestrictedExtensionTools === true;
@@ -4930,7 +4955,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				toolSession.rules = ruleItems;
 				toolSession.activeRules = nextActiveRules;
 				if (!options.parentTaskPrefix) {
-					setActiveRules(nextActiveRules);
+					setActiveRules(nextActiveRules, listsPublisher);
 				}
 			}
 			const memoryBackend = restrictToolNames ? undefined : await resolveMemoryBackend(settings);
@@ -5287,14 +5312,19 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		hasRegistered = options.expectedAgentRef === undefined || options.expectedAgentRef === null;
 
 		// Installed only once this session holds its id, so a startup that fails or is refused before here leaves
-		// the current lists in place. Subagents inherit their parent's lists.
+		// the current lists in place; the lists it replaces go back when it ends (`handBackLists`). Subagents inherit
+		// their parent's lists.
 		if (!options.parentTaskPrefix) {
-			setActiveSkills(skills);
+			replacedLists = {
+				skills: { value: getActiveSkills(), publisher: getActiveSkillsPublisher() },
+				rules: { value: getActiveRules(), publisher: getActiveRulesPublisher() },
+			};
+			setActiveSkills(skills, listsPublisher);
 			// Include TTSR rules so `rule://<name>` can resolve them too. They are
 			// registered with the manager and bucketed out before rulebook/always,
 			// so without this a TTSR-only rule (e.g. a triggered builtin) is not
 			// addressable and `rule://` reports "Available: none".
-			setActiveRules([...rulebookRules, ...alwaysApplyRules, ...ttsrManager.getRules()]);
+			setActiveRules([...rulebookRules, ...alwaysApplyRules, ...ttsrManager.getRules()], listsPublisher);
 		}
 
 		// `mcp.evalNamespaces`: with `eval` top-level, MCP tools present only as eval
@@ -6159,6 +6189,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			evalToolSession: toolSession,
 			customCommands: customCommandsResult.commands,
 			skills,
+			listsPublisher,
 			initialSkillVisibility: options.initialSkillVisibility,
 			explicitSkills,
 			mcpNamespaces,
@@ -6799,6 +6830,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					}
 					await originalDispose(disposeOptions);
 				} finally {
+					// After the session's own teardown, or the failure that cut it short, so its `session_shutdown`
+					// hooks still resolve its lists. A disposal refused before the session was marked disposed keeps them.
+					if (session.isDisposed) handBackLists();
 					// The tiny-model client is a process singleton shared by every session.
 					// Only the session that owns process state drops its connections, once:
 					// that fails every request still in flight, and a repeat dispose must not
@@ -7286,6 +7320,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			logger.warn("Failed to clean up createAgentSession resources after startup error", {
 				error: cleanupError instanceof Error ? cleanupError.message : String(cleanupError),
 			});
+		} finally {
+			// After the session's own dispose, so its `session_shutdown` hooks still resolve its lists.
+			handBackLists();
 		}
 		throw error;
 	}

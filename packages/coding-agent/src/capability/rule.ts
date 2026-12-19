@@ -393,6 +393,8 @@ function translateRuleCondition(pattern: string): LinearRegExp {
 }
 
 let activeRules: readonly Rule[] = [];
+/** Who published {@link activeRules}: a session's token, or undefined when no session named itself. */
+let activeRulesPublisher: object | undefined;
 
 /** Observers of {@link setActiveRules} ({@link onActiveRulesChange}). */
 const activeRulesListeners = new Set<() => void>();
@@ -423,15 +425,22 @@ export function getActiveRules(): readonly Rule[] {
 	return activeRules;
 }
 
-/** Replace the active rule snapshot. Called once per top-level session. */
-export function setActiveRules(value: readonly Rule[]): void {
+/** Who published the active rule snapshot ({@link setActiveRules}); undefined when the publisher named none. */
+export function getActiveRulesPublisher(): object | undefined {
+	return activeRulesPublisher;
+}
+
+/** Replace the active rule snapshot. `publisher` identifies the session that publishes it, if any. */
+export function setActiveRules(value: readonly Rule[], publisher?: object): void {
 	activeRules = value;
+	activeRulesPublisher = publisher;
 	notifyActiveRulesListeners();
 }
 
 /** Reset the active rule snapshot. Test-only. */
 export function resetActiveRulesForTests(): void {
 	activeRules = [];
+	activeRulesPublisher = undefined;
 	notifyActiveRulesListeners();
 }
 
