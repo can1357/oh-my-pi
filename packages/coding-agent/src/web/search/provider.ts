@@ -49,6 +49,7 @@ const GROUNDED_PROVIDER_LOADERS: ProviderRegistry<WebSearchGrounding> = {
 	xai: () => import("./providers/xai").then(m => new m.XAIProvider()),
 	openrouter: () => import("./providers/openrouter").then(m => new m.OpenRouterGroundedProvider()),
 	openai: () => import("./providers/openai").then(m => new m.OpenAIProvider()),
+	"zai-api": () => import("./providers/zai").then(m => new m.ZaiGroundedProvider()),
 };
 
 const providerInstances = new Map<string, Promise<SearchProvider>>();
@@ -75,7 +76,7 @@ export function formatSearchProviderFailure(error: unknown, provider: { id: stri
 			return "Anthropic web search returned 404 (model or endpoint not found).";
 		}
 		if (error.status === 401 || error.status === 403) {
-			if (error.provider === "zai") {
+			if (error.provider === "zai" || error.provider === "zai-api") {
 				return error.message;
 			}
 			return `${getSearchProviderLabel(error.provider)} authorization failed (${error.status}). Check API key or base URL.`;

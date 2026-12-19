@@ -4,6 +4,8 @@ provider "zhipu-coding-plan" {
 	default-model "glm-5.1"
 	env "ZHIPU_API_KEY"
 	dynamic-models-authoritative #true
+	// The mainland Web Search API (`/api/paas/v4/web_search` on open.bigmodel.cn) on the same key.
+	web-search "zai-api"
 	discovery label="Zhipu Coding Plan"
 	// The coding-plan upstream snapshot omits FlashX although the served SKU
 	// has the same limits and mandatory-thinking ladder as GLM-5.3-Flash. It

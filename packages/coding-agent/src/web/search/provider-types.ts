@@ -19,6 +19,7 @@ export const SEARCH_PROVIDER_LABELS = {
 	xai: "xAI",
 	openrouter: "OpenRouter",
 	zai: "Z.AI",
+	"zai-api": "Z.AI Web Search",
 	exa: "Exa",
 	tinyfish: "TinyFish",
 	keenable: "Keenable",
