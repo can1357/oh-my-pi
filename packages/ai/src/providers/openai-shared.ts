@@ -25,6 +25,7 @@ import {
 	removeBlankCoreWeaveProjectHeaders,
 } from "@oh-my-pi/pi-catalog/wire/coreweave";
 import { parseGitHubCopilotApiKey, resolveCopilotTokenBilling } from "@oh-my-pi/pi-catalog/wire/github-copilot";
+import { authPolicyFor } from "@oh-my-pi/pi-catalog/compat/auth";
 import { resolveCatalogPolicy } from "@oh-my-pi/pi-catalog/compat/catalog-policy";
 import { resolveOpenAISamplingParameters } from "@oh-my-pi/pi-catalog/compat/resolve";
 import {
@@ -284,6 +285,9 @@ export function resolveOpenAIRequestSetup(
 ): OpenAIRequestSetup {
 	let apiKey = options.apiKey;
 	if (!apiKey) {
+		if (authPolicyFor(model.provider)?.openaiApiKeyFallback === false) {
+			throw new AIError.MissingApiKeyError(model.provider);
+		}
 		if (!$env.OPENAI_API_KEY) {
 			throw new AIError.MissingApiKeyError(
 				undefined,
@@ -353,12 +357,6 @@ export function resolveOpenAIRequestSetup(
 	}
 
 	if (model.provider === "alibaba-token-plan") {
-		// Require an explicitly resolved Token Plan credential. The generic
-		// `$env.OPENAI_API_KEY` fallback above matches the broad `sk-*` token
-		// grammar and would otherwise be sent to QwenCloud as bearer material.
-		if (!options.apiKey) {
-			throw new AIError.MissingApiKeyError("alibaba-token-plan");
-		}
 		const credential = parseAlibabaTokenPlanCredential(rawApiKey);
 		if (!credential) throw new AIError.ConfigurationError("Invalid QwenCloud Token Plan credential");
 		apiKey = credential.token;
