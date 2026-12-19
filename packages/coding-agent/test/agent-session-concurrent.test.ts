@@ -1299,7 +1299,7 @@ describe("AgentSession automatic continuations after an accepted refusal", () =>
 		{ name: "a first run", turns: [abortableUnwrap, finish()] },
 		{ name: "a run after a refused one", turns: [refusedTurn, abortableUnwrap, finish()] },
 	])("continues TTSR's interrupt of $name after discarding the interrupted turn", async ({ turns }) => {
-		const { agent, calls } = scriptedAgent(turns);
+		const { agent, calls } = scriptedAgent([...turns]);
 		const s = start({ agent, ttsrManager: ttsr(testRule) });
 		if (turns.length === 3) await run(s, "First request");
 
