@@ -110,7 +110,15 @@ import {
 } from "./retry-fallback-reason";
 import { demotedReasoningRefusals } from "./provider-refusal";
 import { getLatestCompactionEntry } from "./session-context";
-import { type CustomMessageEntry, EPHEMERAL_MODEL_CHANGE_ROLE, type SessionEntry } from "./session-entries";
+import {
+	type CustomEntry,
+	type CustomMessageEntry,
+	EPHEMERAL_MODEL_CHANGE_ROLE,
+	type ServiceTierChangeEntry,
+	type ThinkingLevelChangeEntry,
+	type SessionEntry,
+} from "./session-entries";
+import { USER_TODO_EDIT_CUSTOM_TYPE } from "../tools/todo";
 import type { SessionManager } from "./session-manager";
 import { isUserQueuedMessage } from "./queued-messages";
 import { sameMessageContent, sessionMessagePersistenceKey } from "./turn-persistence";
@@ -307,6 +315,185 @@ function toolReplayStart(messages: readonly AgentMessage[]): number | undefined 
 	return start;
 }
 
+/**
+ * Newest `service_tier_change` inside the doomed entry's subtree, if any. A user
+ * tier choice (e.g. `/fast` off) landing while a rollback's synchronization
+ * awaited sits inside that subtree and `discardEntryDurably()` only reparents
+ * direct metadata children, so the newest entry must be re-journaled on the
+ * surviving branch or a resume restores the pre-rollback tier.
+ */
+function newestSubtreeServiceTier(sessionManager: SessionManager, entryId: string): ServiceTierChangeEntry | undefined {
+	if (typeof sessionManager.getEntries !== "function" || typeof sessionManager.getEntry !== "function") {
+		return undefined;
+	}
+	const root = sessionManager.getEntry(entryId);
+	if (!root) return undefined;
+	// Descendants of `entryId` via the parent chain, in journal order.
+	const descendantIds = new Set([entryId]);
+	let grew = true;
+	while (grew) {
+		grew = false;
+		for (const entry of sessionManager.getEntries()) {
+			if (!descendantIds.has(entry.id) && entry.parentId != null && descendantIds.has(entry.parentId)) {
+				descendantIds.add(entry.id);
+				grew = true;
+			}
+		}
+	}
+	let newest: ServiceTierChangeEntry | undefined;
+	for (const entry of sessionManager.getEntries()) {
+		if (entry.id !== entryId && descendantIds.has(entry.id) && entry.type === "service_tier_change") {
+			newest = entry;
+		}
+	}
+	return newest;
+}
+
+/**
+ * Re-journal a preserved tier choice on the surviving branch only when no newer
+ * tier entry has already survived there. A user tier selection landing while
+ * `discardEntryDurably()` awaited appends its own entry (or is reparented as a
+ * direct metadata child) onto the surviving branch, so replaying the preserved
+ * snapshot on top of it would journal the older choice last and a resume would
+ * restore it over the user's newer selection. Journal order is the comparison
+ * surface — the append path has no monotonic clock — and the preserved entry is
+ * excluded by object identity because it lived in the discarded subtree.
+ */
+function rejournalledTierIsStale(sessionManager: SessionManager, preserved: ServiceTierChangeEntry): boolean {
+	if (typeof sessionManager.getEntries !== "function") return false;
+	const entries = sessionManager.getEntries();
+	// Journal order is the only comparison surface. Only entries the surviving
+	// branch appended AFTER the preserved one count as a newer surviving choice:
+	// older entries predate the preserved selection, and entries inside the
+	// discarded subtree are still visible in the in-memory journal but will not
+	// survive the discard, so neither may suppress re-journaling.
+	const preservedIndex = entries.indexOf(preserved);
+	const startIndex = preservedIndex === -1 ? 0 : preservedIndex + 1;
+	for (let i = startIndex; i < entries.length; i++) {
+		const entry = entries[i];
+		if (entry !== preserved && entry.type === "service_tier_change") return true;
+	}
+	return false;
+}
+
+/** Type guard for the persisted user todo-edit entries a rollback must preserve. */
+function isUserTodoEditEntry(entry: SessionEntry): entry is CustomEntry {
+	return entry.type === "custom" && entry.customType === USER_TODO_EDIT_CUSTOM_TYPE;
+}
+
+/**
+ * `user_todo_edit` custom entries inside the doomed entry's subtree, in journal
+ * order. An RPC `set_todos` update landing while a rollback's
+ * `syncAfterModelChange()` awaited sits inside that subtree, and
+ * `discardEntryDurably()` reparents only direct metadata children, so the
+ * accepted edits would fall off the active branch and `TodoTracker` would
+ * reload the pre-rollback list, losing the user's changes on resume.
+ */
+function subtreeUserTodoEdits(sessionManager: SessionManager, entryId: string): CustomEntry[] {
+	if (typeof sessionManager.getEntries !== "function" || typeof sessionManager.getEntry !== "function") {
+		return [];
+	}
+	const root = sessionManager.getEntry(entryId);
+	if (!root) return [];
+	// Descendants of `entryId` via the parent chain, in journal order.
+	const descendantIds = new Set([entryId]);
+	let grew = true;
+	while (grew) {
+		grew = false;
+		for (const entry of sessionManager.getEntries()) {
+			if (!descendantIds.has(entry.id) && entry.parentId != null && descendantIds.has(entry.parentId)) {
+				descendantIds.add(entry.id);
+				grew = true;
+			}
+		}
+	}
+	const edits: CustomEntry[] = [];
+	for (const entry of sessionManager.getEntries()) {
+		if (entry.id !== entryId && descendantIds.has(entry.id) && isUserTodoEditEntry(entry)) {
+			edits.push(entry);
+		}
+	}
+	return edits;
+}
+
+/**
+ * Whether any `user_todo_edit` already survived the discard after the newest
+ * preserved one: a user edit landing while `discardEntryDurably()` awaited
+ * appends its own surviving entry, so replaying the preserved snapshot over it
+ * would restore an older list on resume.
+ */
+function preservedTodoEditsAreStale(sessionManager: SessionManager, preserved: CustomEntry[]): boolean {
+	if (preserved.length === 0 || typeof sessionManager.getEntries !== "function") return false;
+	const entries = sessionManager.getEntries();
+	const preservedSet = new Set(preserved.map(entry => entry.id));
+	let newestIndex = -1;
+	for (let i = 0; i < entries.length; i++) {
+		if (preservedSet.has(entries[i].id)) newestIndex = i;
+	}
+	for (let i = newestIndex + 1; i < entries.length; i++) {
+		if (!preservedSet.has(entries[i].id) && isUserTodoEditEntry(entries[i])) return true;
+	}
+	return false;
+}
+
+/**
+ * Newest `thinking_level_change` inside the doomed entry's subtree, in journal
+ * order. A user effort selection landing while a restore's synchronization
+ * awaited sits inside that subtree, and `discardEntryDurably()` reparents only
+ * direct metadata children, so the newer selection must be re-journaled on the
+ * surviving branch or a resume restores the cancelled transaction's saved
+ * level over it.
+ */
+function newestSubtreeThinkingLevel(
+	sessionManager: SessionManager,
+	entryId: string,
+): ThinkingLevelChangeEntry | undefined {
+	if (typeof sessionManager.getEntries !== "function" || typeof sessionManager.getEntry !== "function") {
+		return undefined;
+	}
+	const root = sessionManager.getEntry(entryId);
+	if (!root) return undefined;
+	// Descendants of `entryId` via the parent chain, in journal order.
+	const descendantIds = new Set([entryId]);
+	let grew = true;
+	while (grew) {
+		grew = false;
+		for (const entry of sessionManager.getEntries()) {
+			if (!descendantIds.has(entry.id) && entry.parentId != null && descendantIds.has(entry.parentId)) {
+				descendantIds.add(entry.id);
+				grew = true;
+			}
+		}
+	}
+	let newest: ThinkingLevelChangeEntry | undefined;
+	for (const entry of sessionManager.getEntries()) {
+		if (entry.id !== entryId && descendantIds.has(entry.id) && entry.type === "thinking_level_change") {
+			newest = entry;
+		}
+	}
+	return newest;
+}
+
+/**
+ * Whether any `thinking_level_change` already survived the discard after the
+ * newest preserved one: a user effort selection landing while
+ * `discardEntryDurably()` awaited appends its own surviving entry, so
+ * replaying the preserved level over it would restore an older choice on
+ * resume. Journal order is the comparison surface, and the preserved entry is
+ * excluded by object identity because it lived in the discarded subtree.
+ */
+function rejournalledLevelIsStale(sessionManager: SessionManager, preserved: ThinkingLevelChangeEntry): boolean {
+	if (typeof sessionManager.getEntries !== "function") return false;
+	const entries = sessionManager.getEntries();
+	const preservedIndex = entries.indexOf(preserved);
+	const startIndex = preservedIndex === -1 ? 0 : preservedIndex + 1;
+	for (let i = startIndex; i < entries.length; i++) {
+		const entry = entries[i];
+		if (entry !== preserved && entry.type === "thinking_level_change") return true;
+	}
+	return false;
+}
+
 /** Result shape shared with automatic maintenance recovery. */
 export interface RecoveryCompactionResult {
 	continuationScheduled: boolean;
@@ -499,6 +686,9 @@ export class TurnRecovery {
 	#retryPromise: Promise<void> | undefined;
 	#retryResolve: (() => void) | undefined;
 	#activeRetryFallback: ActiveRetryFallbackState | undefined;
+	#fallbackGeneration = 0;
+	/** Generation epoch produced by the latest effort-only external selection, when still current. */
+	#effortOnlyGeneration: number | undefined;
 	#activeFallbackCreditRedemption?: {
 		targetSelector: string;
 		handle: AnthropicFallbackCreditHandle;
@@ -1037,6 +1227,8 @@ export class TurnRecovery {
 	 * @returns true when the active model was actually switched back to the
 	 * primary, so callers can re-run the pre-send context-fit check against the
 	 * reverted (possibly smaller) window before issuing the next request.
+	 * @param signal cancels the in-flight usage probe; an aborted restore keeps
+	 * the cooldown and leaves the active fallback in place.
 	 */
 	maybeRestoreRetryFallbackPrimary(signal?: AbortSignal): Promise<boolean> {
 		return this.#maybeRestoreRetryFallbackPrimary(signal);
@@ -2392,8 +2584,40 @@ export class TurnRecovery {
 
 	/** Clears fallback ownership after an explicit model change or a restore. */
 	clearActiveRetryFallback(): void {
+		this.#fallbackGeneration += 1;
 		this.#activeRetryFallback = undefined;
 		this.#fallbackRoutedFor = undefined;
+	}
+
+	/**
+	 * Advances the fallback epoch after a manual effort-only selection (`/model`
+	 * effort pickers, `cycleThinkingLevel`). A manual effort change lands without
+	 * a model swap, so `clearActiveRetryFallback`'s model-ownership reset does not
+	 * run; without this epoch advance, cancellation rollback windows that awaited
+	 * across the selection read the same generation, judge themselves still
+	 * owners, and journal the cancelled hop's saved effort over the user's newer
+	 * choice. Advancing the epoch alone keeps the active fallback recorded while
+	 * every stale rollback bails out and preserves the newer selection.
+	 */
+	noteExternalThinkingSelection(): void {
+		this.#fallbackGeneration += 1;
+		// Mark this epoch as effort-only: the generation advanced without a model
+		// change, so a restore guard may finish its transaction instead of treating
+		// the bump as a newer model choice taking over the session.
+		this.#effortOnlyGeneration = this.#fallbackGeneration;
+	}
+
+	/** Checks cooldowns against fresh usage evidence when the failure was quota-related. */
+	async isRetryFallbackSelectorSuppressed(
+		selector: RetryFallbackSelector,
+		signal?: AbortSignal,
+		sessionIdOverride?: string,
+	): Promise<boolean> {
+		return this.#host.modelRegistry.isSelectorSuppressedWithRecovery(selector.raw, {
+			sessionId: sessionIdOverride ?? this.#host.sessionId(),
+			reserveFraction: cfgRetryUsageReservePct.get(this.#host.settings) / 100,
+			signal,
+		});
 	}
 
 	/**
@@ -2410,19 +2634,25 @@ export class TurnRecovery {
 		return selector && this.#host.modelRegistry.find(selector.provider, selector.id);
 	}
 
-	/** Checks whether a fallback selector remains in cooldown. */
-	isRetryFallbackSelectorSuppressed(selector: RetryFallbackSelector): boolean {
-		return this.#host.modelRegistry.isSelectorSuppressed(selector.raw);
-	}
-
 	/** Records the cooldown that should suppress a failing selector. */
-	noteRetryFallbackCooldown(currentSelector: string, retryAfterMs: number | undefined, errorMessage: string): void {
+	noteRetryFallbackCooldown(
+		currentSelector: string,
+		retryAfterMs: number | undefined,
+		errorMessage: string,
+		usageLimitFailureTime?: number,
+		sessionIdOverride?: string,
+	): void {
 		let cooldownMs = retryAfterMs;
 		if (!cooldownMs || cooldownMs <= 0) {
 			const reason = parseRateLimitReason(errorMessage);
 			cooldownMs = reason === "UNKNOWN" ? 5 * 60 * 1000 : calculateRateLimitBackoffMs(reason);
 		}
-		this.#host.modelRegistry.suppressSelector(currentSelector, Date.now() + cooldownMs);
+		this.#host.modelRegistry.suppressSelector(
+			currentSelector,
+			Date.now() + cooldownMs,
+			usageLimitFailureTime,
+			sessionIdOverride ?? this.#host.sessionId(),
+		);
 	}
 
 	/**
@@ -2538,6 +2768,9 @@ export class TurnRecovery {
 			// A healthy sibling does not end the selected account's reserve episode.
 			if (selectedAccount?.state === "healthy") this.#usageReserveApproval = undefined;
 			if (
+				// An explicit pin survives reserve recovery: release only automatic
+				// warm affinities when a sibling is healthy.
+				!this.#host.modelRegistry.authStorage.sessions.isExplicit(currentModel.provider, this.#host.sessionId()) &&
 				selectedAccount &&
 				selectedAccount.state !== "healthy" &&
 				health.accounts.some(account => account.state === "healthy")
@@ -2639,7 +2872,7 @@ export class TurnRecovery {
 		const stale = () => signal.aborted || !routedModelsAreEqual(this.#host.model(), currentModel);
 		for (const role of this.retryFallbackChainKeys(currentSelector, currentModel)) {
 			for (const candidate of this.findRetryFallbackCandidates(role, currentSelector, currentModel)) {
-				if (this.isRetryFallbackSelectorSuppressed(candidate)) continue;
+				if (await this.isRetryFallbackSelectorSuppressed(candidate, signal)) continue;
 				const resolved = resolveModelOverride([candidate.raw], this.#host.modelRegistry, this.#host.settings);
 				const candidateModel = resolved.model ?? this.#host.modelRegistry.find(candidate.provider, candidate.id);
 				if (!candidateModel || !this.#host.modelRegistry.hasConfiguredAuth(candidateModel)) continue;
@@ -2665,6 +2898,12 @@ export class TurnRecovery {
 					if (candidateHealth.state === "healthy") {
 						const selected = candidateHealth.accounts.find(account => account.selected);
 						if (
+							// An explicit pin survives reserve recovery: release only automatic
+							// warm affinities when a sibling is healthy.
+							!this.#host.modelRegistry.authStorage.sessions.isExplicit(
+								candidateModel.provider,
+								this.#host.sessionId(),
+							) &&
 							selected &&
 							selected.state !== "healthy" &&
 							candidateHealth.accounts.some(account => account.state === "healthy")
@@ -2739,6 +2978,7 @@ export class TurnRecovery {
 		currentSelector: string,
 		options: { pinFallback?: boolean; apiKey?: string; signal?: AbortSignal; cause: RetryFallbackCause },
 	): Promise<boolean> {
+		const generation = this.#fallbackGeneration;
 		const resolved = resolveModelOverride([selector.raw], this.#host.modelRegistry, this.#host.settings);
 		const candidate = resolved.model ?? this.#host.modelRegistry.find(selector.provider, selector.id);
 		if (!candidate) {
@@ -2748,10 +2988,10 @@ export class TurnRecovery {
 		const apiKey =
 			options.apiKey ??
 			(await this.#host.modelRegistry.getApiKey(candidate, this.#host.sessionId(), { signal: options.signal }));
+		if (options.signal?.aborted || generation !== this.#fallbackGeneration) return false;
 		if (!apiKey) {
 			throw new Error(`No API key for retry fallback ${selector.raw}`);
 		}
-		if (options.signal?.aborted) return false;
 
 		// Capture the configured selector (auto-aware) so a fallback chain preserves
 		// `auto` instead of collapsing it to the level it resolved to this turn.
@@ -2781,10 +3021,29 @@ export class TurnRecovery {
 		// names the last model that served, which this swap has not changed.
 		const routedBeforeSwap = this.#fallbackRoutedFor;
 		const servedBeforeSwap = this.#activeRetryFallback?.served;
+		const activeFallbackBefore = this.#activeRetryFallback
+			? {
+					lastAppliedFallbackThinkingLevel: this.#activeRetryFallback.lastAppliedFallbackThinkingLevel,
+					pinned: this.#activeRetryFallback.pinned,
+				}
+			: undefined;
 		this.#markFallbackRouted();
 		if (this.#activeRetryFallback) this.#activeRetryFallback.served = false;
 		await this.#host.setModelWithProviderSessionReset(candidate);
-		if (options.signal?.aborted) {
+		// An effort-only epoch bump landing during the swap await advances
+		// `#fallbackGeneration` without replacing the model: the candidate is
+		// installed and this apply still owns the transaction, so continue
+		// instead of abandoning it — but skip the effort write below, since the
+		// user's newer selection must survive. A genuine model replacement also
+		// advances the epoch; the `model() !== candidate` guard below rejects it.
+		// An effort-only epoch bump plus cancellation: the candidate is still
+		// installed and unrecorded, so this continuation must finish the model
+		// transaction (journal, attribution, synchronization) instead of
+		// returning and stranding the session on a model whose cooldown-based
+		// restoration can never fire. A genuine replacement still aborts here.
+		const effortOnlyEpochBump = generation !== this.#fallbackGeneration && this.#host.model() === candidate;
+		if (generation !== this.#fallbackGeneration && options.signal?.aborted && !effortOnlyEpochBump) return false;
+		if (options.signal?.aborted && !effortOnlyEpochBump) {
 			this.#fallbackRoutedFor = routedBeforeSwap;
 			if (this.#activeRetryFallback) this.#activeRetryFallback.served = servedBeforeSwap;
 			if (previousModel && this.#host.model() === candidate) {
@@ -2797,11 +3056,19 @@ export class TurnRecovery {
 			if (this.#activeRetryFallback) this.#activeRetryFallback.served = servedBeforeSwap;
 			return false;
 		}
-		this.#host.sessionManager.appendModelChange(candidateSelector, EPHEMERAL_MODEL_CHANGE_ROLE, {
-			fallback: { from: currentSelector, ...options.cause },
-		});
+		const appendedModelChangeId = this.#host.sessionManager.appendModelChange(
+			candidateSelector,
+			EPHEMERAL_MODEL_CHANGE_ROLE,
+			{
+				fallback: { from: currentSelector, ...options.cause },
+			},
+		);
 		this.#host.settings.getStorage()?.recordModelUsage(candidateSelector);
-		this.#host.setThinkingLevel(nextThinkingLevel);
+		// Only the fallback selector's level is written when this apply still owns
+		// the effort: an effort-only epoch bump already put the user's newer
+		// selection in place, and writing `nextThinkingLevel` over it would
+		// journal an older value and mark it fallback-applied.
+		if (generation === this.#fallbackGeneration) this.#host.setThinkingLevel(nextThinkingLevel);
 		if (!this.#activeRetryFallback) {
 			this.#activeRetryFallback = {
 				role,
@@ -2814,7 +3081,144 @@ export class TurnRecovery {
 			this.#activeRetryFallback.lastAppliedFallbackThinkingLevel = nextThinkingLevel;
 			this.#activeRetryFallback.pinned = this.#activeRetryFallback.pinned || options.pinFallback === true;
 		}
+		// Fold held head drift for the installed candidate: the head machinery re-renders
+		// model-dependent prompt policy per model, so a hop keeps the rendered bytes stable.
 		await this.#host.reconcileHead();
+		if (options.signal?.aborted || generation !== this.#fallbackGeneration) {
+			// Cancellation or an explicit model change landed while the post-swap
+			// synchronization awaited. Roll back only what this apply still owns:
+			// a generation change means a newer explicit selection owns the model,
+			// and reinstating the old fallback there would overwrite the user's
+			// choice, so leave that newer state untouched — except an effort-only
+			// epoch bump: it advances `#fallbackGeneration` without replacing the
+			// model, so the candidate above is still installed but unrecorded (no
+			// `model_change` journal, no `#activeRetryFallback` attribution), and
+			// abandoning it there would strand the session on a model whose
+			// cooldown-based restoration can never fire. The model transaction is
+			// still this continuation's to finish: complete the apply below
+			// without touching the effort the user's newer selection put in place.
+			const effortOnlyBump = generation !== this.#fallbackGeneration && this.#host.model() === candidate;
+			if (effortOnlyBump) {
+				// Journaling, usage recording and attribution above already recorded
+				// this apply with the fallback selector's level
+				// (`lastAppliedFallbackThinkingLevel === nextThinkingLevel`, never the
+				// user's newer selection — cooldown-expiry restore treats
+				// `current === lastApplied` as fallback-owned and would otherwise
+				// overwrite the user's effort with the original level). The user's
+				// newer effort is live; finish by emitting the applied event only.
+				await this.#host.emitSessionEvent({
+					type: "retry_fallback_applied",
+					from: currentSelector,
+					to: selector.raw,
+					role,
+					reason: describeFallbackCause(options.cause),
+				});
+				return true;
+			}
+			if (
+				options.signal?.aborted &&
+				generation === this.#fallbackGeneration &&
+				previousModel !== undefined &&
+				this.#host.model() === candidate
+			) {
+				this.#fallbackRoutedFor = routedBeforeSwap;
+				if (this.#activeRetryFallback) {
+					if (activeFallbackBefore) {
+						this.#activeRetryFallback.served = servedBeforeSwap;
+						this.#activeRetryFallback.lastAppliedFallbackThinkingLevel =
+							activeFallbackBefore.lastAppliedFallbackThinkingLevel;
+						this.#activeRetryFallback.pinned = activeFallbackBefore.pinned;
+					} else {
+						this.#activeRetryFallback = undefined;
+					}
+				}
+				// Restore the model before its thinking level: `setThinkingLevel` clamps
+				// against the active model, so restoring `currentThinkingLevel` while the
+				// candidate is still active silently drops a reasoning-capable primary's
+				// configured effort and the model restore never reapplies it.
+				await this.#host.setModelWithProviderSessionReset(previousModel);
+				// The model restore's reconciliation awaited: this is a fresh ownership
+				// window. An explicit selection landing in that window advances
+				// `#fallbackGeneration` and installs the newer model and its configured
+				// effort; applying the cancelled turn's saved effort on top would journal
+				// an older value over the user's newer choice.
+				if (generation !== this.#fallbackGeneration || this.#host.model() !== previousModel) return false;
+				// Reapply the surviving hop's effort before the durable discard:
+				// `setThinkingLevel` appends its journal entry while the cancelled hop's
+				// `model_change` is still the branch tip, so the durable discard removes
+				// this write along with the doomed branch. Writing it after the discard
+				// left a fresh ordinary `thinking_level_change` on the surviving branch,
+				// which `buildSessionContext()` reads as a non-fallback effort selection
+				// and a later resume would restore the primary at the surviving hop's
+				// effort instead of the session's original one. The level clamps against
+				// the active model, and the previous model is already reinstated here, so
+				// the entry matches what the surviving hop journaled.
+				this.#host.setThinkingLevel(currentThinkingLevel);
+				// A user service-tier choice (e.g. Fast toggled off) landing while the
+				// synchronization awaited lives inside the subtree this discard removes;
+				// `discardEntryDurably()` preserves only direct metadata children, so a
+				// tier entry below the hop's `thinking_level_change` would fall off the
+				// active branch and a resume would restore the pre-rollback tier.
+				const preservedTier = newestSubtreeServiceTier(this.#host.sessionManager, appendedModelChangeId);
+				// Concurrent `set_todos` edits accepted during the rollback's
+				// synchronization are direct children of thinking/metadata entries in
+				// this subtree; capture them so they can be re-journaled after the
+				// discard instead of falling off the active branch.
+				const preservedTodoEdits = subtreeUserTodoEdits(this.#host.sessionManager, appendedModelChangeId);
+				// Durably discard the cancelled fallback `model_change`: moving only the
+				// in-memory leaf is lost on reload, because the loader selects the last
+				// physical journal entry and would resurrect the cancelled selection.
+				await this.#host.sessionManager.discardEntryDurably(appendedModelChangeId);
+				// Re-journal the preserved tier choice on the surviving branch (live
+				// state already holds it; this only keeps replay faithful) — unless a
+				// newer tier entry already survived the discard: the user's selection
+				// landing while the discard awaited owns the journal, and replaying the
+				// preserved snapshot over it would restore the older tier on resume.
+				if (preservedTier && !rejournalledTierIsStale(this.#host.sessionManager, preservedTier)) {
+					this.#host.sessionManager.appendServiceTierChange(preservedTier.serviceTier);
+				}
+				// Re-journal the preserved todo edits on the surviving branch (live
+				// state already holds the user's list; this only keeps replay
+				// faithful) — unless a newer todo edit already survived the discard:
+				// the user's selection landing while the discard awaited owns the
+				// journal, and replaying the preserved snapshot over it would restore
+				// an older list on resume. This preservation is independent of model
+				// ownership: a manual `setModel()` landing during the discard's awaited
+				// rewrite owns the model, but the user's accepted edits are live user
+				// state whose journal must survive the discard regardless.
+				if (
+					preservedTodoEdits.length > 0 &&
+					!preservedTodoEditsAreStale(this.#host.sessionManager, preservedTodoEdits)
+				) {
+					for (const edit of preservedTodoEdits) {
+						this.#host.sessionManager.appendCustomEntry(USER_TODO_EDIT_CUSTOM_TYPE, edit.data);
+					}
+				}
+				// The durable discard awaited: a manual `setModel()` landing in that
+				// window advances `#fallbackGeneration` and installs the user's model.
+				// The ownership check ran before the await, so recheck the generation and
+				// the active model here; a newer explicit selection owns both the model
+				// and its effort, and the cancelled hop's saved level must not overwrite
+				// it.
+				if (generation !== this.#fallbackGeneration || this.#host.model() !== previousModel) return false;
+				// The pre-swap synchronization may already have committed the candidate's
+				// base prompt (edit-mode or inline-descriptor change) before cancellation
+				// landed. The model restore reconciles archive/think-tool state only, so
+				// rebuild here to put the previous model's prompt surface back.
+				// The rebuild awaits: forward a model-specific ownership predicate so a
+				// stale rebuild (a newer selection landing mid-render) is rejected before
+				// it can journal the cancelled hop's prompt surface over newer state.
+				// The model comparison, not `#fallbackGeneration`: an effort-only change
+				// advances the generation without scheduling another synchronization, so
+				// gating on the generation would skip this rebuild and leave the restored
+				// model carrying the cancelled candidate's edit-mode/template prompt.
+				// Reconcile the restored previous model's head: the head machinery owns the
+				// per-model prompt surface, so this puts the previous model's bytes back after
+				// the cancelled candidate's switch.
+				await this.#host.reconcileHead();
+			}
+			return false;
+		}
 		await this.#host.emitSessionEvent({
 			type: "retry_fallback_applied",
 			from: currentSelector,
@@ -2828,6 +3232,7 @@ export class TurnRecovery {
 	async #tryRetryModelFallback(
 		currentSelector: string,
 		failedMessage: AssistantMessage,
+		signal: AbortSignal,
 		options?: {
 			excludeProvider?: string;
 			pinFallback?: boolean;
@@ -2839,6 +3244,8 @@ export class TurnRecovery {
 			sameModelRetryAvailable?: boolean;
 		},
 	): Promise<boolean> {
+		signal.throwIfAborted();
+		const generation = this.#fallbackGeneration;
 		const latestAssistant = options?.preserveFailedTurn
 			? failedMessage
 			: this.#host.agent.state.messages.findLast(
@@ -2869,10 +3276,10 @@ export class TurnRecovery {
 			sourceModel.id === latestAssistant.model;
 		for (const role of this.retryFallbackChainKeys(currentSelector)) {
 			for (const selector of this.findRetryFallbackCandidates(role, currentSelector, undefined, options)) {
-				if (this.isRetryFallbackSelectorSuppressed(selector)) continue;
-				// A refusal walk visits any one model at most once per turn. Without this a
-				// pair of chains naming each other alternates: each hop is a model the walk
-				// has already been refused on, and the budget no longer stops it.
+				const suppressed = await this.isRetryFallbackSelectorSuppressed(selector, signal);
+				signal.throwIfAborted();
+				if (generation !== this.#fallbackGeneration) return false;
+				if (suppressed) continue;
 				if (options?.refusalWalk && this.#refusalWalkTried.has(formatRetryFallbackBaseSelector(selector))) continue;
 				const resolved = resolveModelOverride([selector.raw], this.#host.modelRegistry, this.#host.settings);
 				const candidate = resolved.model ?? this.#host.modelRegistry.find(selector.provider, selector.id);
@@ -2953,7 +3360,9 @@ export class TurnRecovery {
 				// exactly like one without a credential.
 				let apiKey: string | undefined;
 				try {
-					apiKey = await this.#host.modelRegistry.getApiKey(candidate, this.#host.sessionId());
+					apiKey = await this.#host.modelRegistry.getApiKey(candidate, this.#host.sessionId(), { signal });
+					signal.throwIfAborted();
+					if (generation !== this.#fallbackGeneration) return false;
 				} catch (error) {
 					if (!(error instanceof AIError.MissingApiKeyError)) throw error;
 				}
@@ -2964,6 +3373,8 @@ export class TurnRecovery {
 				const previousWireTools = this.#host.agent.wireTools?.tools;
 				const applied = await this.applyRetryFallbackCandidate(role, selector, currentSelector, {
 					...options,
+					apiKey,
+					signal,
 					cause: failedTurnFallbackCause(failedMessage),
 				});
 				// Redemption replays the refused request's frozen `system` and `tools`. If the
@@ -3129,6 +3540,7 @@ export class TurnRecovery {
 	}
 
 	async #maybeRestoreRetryFallbackPrimary(signal?: AbortSignal): Promise<boolean> {
+		if (signal?.aborted) return false;
 		const active = this.#activeRetryFallback;
 		if (!active) return false;
 		if (active.pinned) return false;
@@ -3146,16 +3558,22 @@ export class TurnRecovery {
 			return false;
 		}
 
+		const activeFallback = this.#activeRetryFallback;
 		const currentModel = this.#host.model();
 		if (!currentModel) return false;
 		const currentSelector = formatRetryFallbackSelector(currentModel, this.#host.thinkingLevel());
 		if (currentSelector === originalSelector.raw) {
-			if (!this.isRetryFallbackSelectorSuppressed(originalSelector)) {
+			if (
+				!(await this.isRetryFallbackSelectorSuppressed(originalSelector, signal)) &&
+				this.#activeRetryFallback === activeFallback
+			) {
 				this.clearActiveRetryFallback();
 			}
 			return false;
 		}
-		if (this.isRetryFallbackSelectorSuppressed(originalSelector)) return false;
+		if (await this.isRetryFallbackSelectorSuppressed(originalSelector, signal)) return false;
+		if (this.#activeRetryFallback !== activeFallback || !routedModelsAreEqual(this.#host.model(), currentModel))
+			return false;
 
 		const resolvedPrimary = resolveModelOverride(
 			[originalSelector.raw],
@@ -3175,6 +3593,12 @@ export class TurnRecovery {
 		}
 
 		const currentThinkingLevel = this.#host.configuredThinkingLevel();
+		if (
+			signal?.aborted ||
+			this.#activeRetryFallback !== activeFallback ||
+			!routedModelsAreEqual(this.#host.model(), currentModel)
+		)
+			return false;
 		const thinkingToApply =
 			currentThinkingLevel === lastAppliedFallbackThinkingLevel ? originalThinkingLevel : currentThinkingLevel;
 		const primarySelector = formatModelStringWithRouting(primaryModel);
@@ -3182,13 +3606,155 @@ export class TurnRecovery {
 		// `setThinkingLevel` both notify subscribers, and an observer reading
 		// attribution in that window would see the restored primary still tagged
 		// as fallback-served.
+		const routedBeforeSwap = this.#fallbackRoutedFor;
 		this.clearActiveRetryFallback();
+		const generation = this.#fallbackGeneration;
 		await this.#host.setModelWithProviderSessionReset(primaryModel);
-		this.#host.sessionManager.appendModelChange(primarySelector, EPHEMERAL_MODEL_CHANGE_ROLE);
+		const effortOnlyBump =
+			generation !== this.#fallbackGeneration && this.#effortOnlyGeneration === this.#fallbackGeneration;
+		// A generation bump that is not effort-only is a manual `setModel()` (which
+		// may even re-select the primary): its newer choice owns the session.
+		if ((generation !== this.#fallbackGeneration && !effortOnlyBump) || this.#host.model() !== primaryModel) {
+			return false;
+		}
+		// An effort-only external selection during the swap await advances
+		// `#fallbackGeneration` via `noteExternalThinkingSelection()` without
+		// replacing the just-installed primary. Returning here would leave the
+		// session with fallback ownership cleared, no journaled primary
+		// `model_change`, and the fallback's prompt surface; finish the restore
+		// transaction and keep the newer effort instead of overwriting it.
+		if (signal?.aborted) {
+			this.#activeRetryFallback = activeFallback;
+			this.#fallbackRoutedFor = routedBeforeSwap;
+			await this.#host.setModelWithProviderSessionReset(currentModel);
+			return false;
+		}
+		const primaryChangeEntryId = this.#host.sessionManager.appendModelChange(
+			primarySelector,
+			EPHEMERAL_MODEL_CHANGE_ROLE,
+		);
 		this.#host.settings.getStorage()?.recordModelUsage(primarySelector);
-		this.#host.setThinkingLevel(thinkingToApply);
-		// The primary's head is kept while its cache is warm, so a short episode returns to it unchanged.
+		this.#host.setThinkingLevel(effortOnlyBump ? this.#host.configuredThinkingLevel() : thinkingToApply);
+		// The plain comparison: a hop kept the primary's prompt, so this is a no-op, unless a rebuild
+		// while on the fallback rendered the fallback's policy, which the primary must not keep.
+		// Fold held head drift for the restored primary: the head machinery owns the
+		// per-model prompt surface and keeps a restore to a warm head byte-stable.
 		await this.#host.reconcileHead();
+		if (signal?.aborted) {
+			// The swap landed but the prompt was cancelled while the post-swap
+			// synchronization awaited: restore the fallback selection so a cancelled
+			// prompt never leaves the primary selected and persisted. A manual
+			// `setModel()` completing while the synchronization awaited advances
+			// `#fallbackGeneration` and owns the session, so leave its newer
+			// selection in place instead of rolling it back to the stale fallback.
+			const stillEffortOnly = this.#effortOnlyGeneration === this.#fallbackGeneration;
+			if ((generation !== this.#fallbackGeneration && !stillEffortOnly) || this.#host.model() !== primaryModel) {
+				return false;
+			}
+			this.#activeRetryFallback = activeFallback;
+			this.#fallbackRoutedFor = routedBeforeSwap;
+			await this.#host.setModelWithProviderSessionReset(currentModel);
+			// The model restore's reconciliation awaited: this is a fresh ownership
+			// and liveness check. A manual change landing in that window installs
+			// a different model and owns the session, so leave its newer
+			// selection in place instead of rolling it back to the stale fallback.
+			const discardEffortOnly = this.#effortOnlyGeneration === this.#fallbackGeneration;
+			if ((generation !== this.#fallbackGeneration && !discardEffortOnly) || this.#host.model() !== currentModel) {
+				return false;
+			}
+			// Reapply the fallback's effort before the durable discard: `setThinkingLevel`
+			// appends its journal entry on the primary-restore branch that the discard is
+			// about to remove. Writing it after the discard would leave a fresh ordinary
+			// `thinking_level_change` on the surviving branch, which `buildSessionContext()`
+			// reads as a non-fallback effort selection and a later resume would restore the
+			// primary at the fallback's effort. The level clamps against the active model,
+			// and the fallback model is already reinstated here, so the entry matches what
+			// the fallback hop journaled.
+			// An effort-only user selection landing while the synchronization awaited
+			// journaled its newer level inside the subtree this discard removes; the
+			// stillEffortOnly/discardEffortOnly exceptions above let this rollback
+			// continue precisely so that selection survives, so capture it and
+			// re-journal it after the discard instead of writing this transaction's
+			// saved fallback level over it (live and journaled).
+			const preservedUserLevel = effortOnlyBump
+				? newestSubtreeThinkingLevel(this.#host.sessionManager, primaryChangeEntryId)
+				: undefined;
+			if (!preservedUserLevel) this.#host.setThinkingLevel(currentThinkingLevel);
+			// A user service-tier choice (e.g. Fast toggled off) landing while the
+			// synchronization awaited lives inside the subtree this discard removes;
+			// capture it so it can be re-journaled on the surviving branch after the
+			// discard, keeping replay faithful to the user's newer selection.
+			const preservedTier = newestSubtreeServiceTier(this.#host.sessionManager, primaryChangeEntryId);
+			// Concurrent `set_todos` edits accepted during the rollback's
+			// synchronization live inside this subtree; capture them for
+			// re-journaling on the surviving branch after the discard.
+			const preservedTodoEdits = subtreeUserTodoEdits(this.#host.sessionManager, primaryChangeEntryId);
+			// Durably discard the restore attempt's journal entries (the primary's
+			// ordinary `model_change`, the thinking-level writes under it, and the
+			// them on the branch cleared `preFallbackThinking` in
+			// `buildSessionContext()`, so a session closed and resumed later selected
+			// the primary at the fallback's effort: the trailing ordinary
+			// `thinking_level_change` persisted the fallback's level onto the primary
+			// even though the live-effort rollback succeeded. Discarding restores the
+			// fallback hop's provenance, so resume still restores the primary at its
+			// original effort. Moving only the in-memory leaf is lost on reload,
+			// because the loader selects the last physical journal entry.
+			await this.#host.sessionManager.discardEntryDurably(primaryChangeEntryId);
+			// Re-journal the preserved tier choice on the surviving branch (live
+			// state already holds it; this only keeps replay faithful) — unless a
+			// newer tier entry already survived the discard: the user's selection
+			// landing while the discard awaited owns the journal, and replaying the
+			// preserved snapshot over it would restore the older tier on resume.
+			if (preservedTier && !rejournalledTierIsStale(this.#host.sessionManager, preservedTier)) {
+				this.#host.sessionManager.appendServiceTierChange(preservedTier.serviceTier);
+			}
+			// Re-journal the preserved todo edits on the surviving branch (live
+			// state already holds the user's list; this only keeps replay
+			// faithful) — unless a newer todo edit already survived the discard.
+			// This preservation is independent of model ownership: a manual
+			// `setModel()` landing during the discard's awaited rewrite owns the
+			// model, but the user's accepted edits are live user state whose
+			// journal must survive the discard regardless of which selection won.
+			if (
+				preservedTodoEdits.length > 0 &&
+				!preservedTodoEditsAreStale(this.#host.sessionManager, preservedTodoEdits)
+			) {
+				for (const edit of preservedTodoEdits) {
+					this.#host.sessionManager.appendCustomEntry(USER_TODO_EDIT_CUSTOM_TYPE, edit.data);
+				}
+			}
+			// Re-journal the user's newer effort selection captured before the
+			// discard: its entry lived inside the removed subtree, and the saved
+			// fallback level must not replace it on the surviving branch.
+			if (preservedUserLevel && !rejournalledLevelIsStale(this.#host.sessionManager, preservedUserLevel)) {
+				this.#host.sessionManager.appendThinkingLevelChange(
+					preservedUserLevel.thinkingLevel ?? undefined,
+					preservedUserLevel.configured ?? undefined,
+				);
+			}
+			// The durable discard awaited: a manual `setModel()` landing in that
+			// window installs a different model and owns the session; an effort-only
+			// bump leaves the fallback reinstated, so this continuation still owns
+			// the rollback. A newer explicit selection owns both the model and its
+			// effort, and the fallback's saved level must not overwrite it.
+			if (this.#host.model() !== currentModel) return false;
+			// The pre-cancellation synchronization may already have committed the
+			// primary's base prompt (edit-mode or inline-descriptor change). The
+			// fallback model restore reconciles archive/think-tool state only, so
+			// rebuild here to put the fallback's prompt surface back; otherwise the
+			// next request keeps the primary's editing/tool instructions. The
+			// rebuild awaits: forward a model-specific ownership predicate so a stale
+			// rebuild is rejected before commit. The model comparison, not
+			// `#fallbackGeneration`: an effort-only change advances the generation
+			// without scheduling another synchronization, so gating on the generation
+			// would skip this rebuild and leave the restored fallback carrying the
+			// primary's editing/tool instructions.
+			// Reconcile the reinstated fallback model's head: the head machinery owns the
+			// per-model prompt surface, so this puts the fallback's bytes back after the
+			// cancelled restore's switch.
+			await this.#host.reconcileHead();
+			return false;
+		}
 		return true;
 	}
 
@@ -3280,6 +3846,10 @@ export class TurnRecovery {
 			: retrySettings.maxRetries;
 		const errorMessage = message.errorMessage || "Unknown error";
 		const id = this.#classifyRetryMessage(message);
+		// Capture the quota failure time before any recovery await: a healthy usage
+		// snapshot fetched during the redemption retry loop must still qualify as
+		// evidence newer than the failure when a fallback cooldown is recorded.
+		const quotaFailureAtMs = AIError.is(id, AIError.Flag.UsageLimit) ? Date.now() : undefined;
 		// The transport already spent this model's retry budget on the status:
 		// no same-model replay, but the fallback chain still gets its turn.
 		const transportRetriesExhausted = AIError.is(id, AIError.Flag.RetriesExhausted);
@@ -3666,37 +4236,62 @@ export class TurnRecovery {
 					// to a still-exhausted primary. A switched credential means a
 					// sibling is free now, and that wait covers only the spent one.
 					const usageCooldownMs = recordedUsageLimitOutcome?.switchedCredential ? undefined : usageLimitWaitMs;
-					this.noteRetryFallbackCooldown(currentSelector, usageCooldownMs ?? parsedRetryAfterMs, errorMessage);
+					const quotaFailureTime = quotaFailureAtMs;
+					this.noteRetryFallbackCooldown(
+						currentSelector,
+						usageCooldownMs ?? parsedRetryAfterMs,
+						errorMessage,
+						quotaFailureTime,
+					);
 				}
-				switchedModel = await this.#tryRetryModelFallback(currentSelector, message, {
-					excludeProvider: longUsageLimitFallback ? currentModel.provider : undefined,
-					pinFallback: classifierRefusal,
-					refusalWalk: classifierRefusal,
-					preserveFailedTurn,
-					wrapAround: longUsageLimitFallback,
-					// Deferring a chain candidate only pays when the code below makes
-					// another attempt on this model that can succeed. Each term is a
-					// branch below that, with no switch, ends the turn instead (a spent
-					// budget, a refusal or account-policy denial, a hard-error or
-					// Fast-degrade consult the classifier would not retry, a wait past
-					// the fail-fast cap), or, under `retry.rateLimitWalksChain`, a rate
-					// limit on this model, which the next attempt re-hits.
-					sameModelRetryAvailable:
-						!retryBudgetExhausted &&
-						!sourceRateLimited &&
-						!classifierRefusal &&
-						!accountPolicyDenial &&
-						!(
-							(options?.fireworksFastFallback || options?.hardErrorFallback) &&
-							!this.isRetryableError(message)
-						) &&
-						!billingCap &&
-						!exceedsDelayCap(
-							usageLimitWaitMs === undefined && parsedRetryAfterMs && parsedRetryAfterMs > delayMs
-								? parsedRetryAfterMs
-								: delayMs,
-						),
-				});
+				if (this.#host.abortInProgress() || this.#host.promptGeneration() !== generation) {
+					return this.#endCancelledRetry();
+				}
+				const fallbackAbortController = new AbortController();
+				this.#retryAbortController?.abort();
+				this.#retryAbortController = fallbackAbortController;
+				try {
+					switchedModel = await this.#tryRetryModelFallback(
+						currentSelector,
+						message,
+						fallbackAbortController.signal,
+						{
+							excludeProvider: longUsageLimitFallback ? currentModel.provider : undefined,
+							pinFallback: classifierRefusal,
+							refusalWalk: classifierRefusal,
+							preserveFailedTurn,
+							wrapAround: longUsageLimitFallback,
+							// Deferring a chain candidate only pays when the code below makes
+							// another attempt on this model. Each term is a branch below that,
+							// with no switch, ends the turn instead: a spent budget, a refusal
+							// or account-policy denial, a hard-error or Fast-degrade consult the
+							// classifier would not retry, a wait past the fail-fast cap, or,
+							// under `retry.rateLimitWalksChain`, a rate limit on this model.
+							sameModelRetryAvailable:
+								!retryBudgetExhausted &&
+								!sourceRateLimited &&
+								!classifierRefusal &&
+								!accountPolicyDenial &&
+								!(
+									(options?.fireworksFastFallback || options?.hardErrorFallback) &&
+									!this.isRetryableError(message)
+								) &&
+								!billingCap &&
+								!exceedsDelayCap(
+									usageLimitWaitMs === undefined && parsedRetryAfterMs && parsedRetryAfterMs > delayMs
+										? parsedRetryAfterMs
+										: delayMs,
+								),
+						},
+					);
+					fallbackAbortController.signal.throwIfAborted();
+				} catch (error) {
+					if (!fallbackAbortController.signal.aborted) throw error;
+					if (this.#retryAbortController !== fallbackAbortController) return false;
+					return this.#endCancelledRetry();
+				} finally {
+					if (this.#retryAbortController === fallbackAbortController) this.#retryAbortController = undefined;
+				}
 			}
 			// Auto fallback from a Fireworks Fast variant to its base model. Independent
 			// of the role-fallback setting: it's intrinsic to the Fast contract (speed

@@ -58,6 +58,22 @@ import {
 	usageReportScopeAccountId,
 } from "./usage-report";
 
+/** Reject stale evidence before block reconciliation can remove a cooldown. */
+export function reportPassesUsageCutoff(report: UsageReport, usageAfter: number | undefined): boolean {
+	if (usageAfter === undefined) return true;
+	if (!(Number.isFinite(report.fetchedAt) && report.fetchedAt > usageAfter)) return false;
+	// A merged report can carry limits retained from an older snapshot even though
+	// the report-wide `fetchedAt` reflects only the newest overlay. Require the
+	// retained data itself to be newer than the cutoff before it can heal blocks,
+	// otherwise a stale healthy row can reconcile a block whose quota never reset.
+	for (const limit of report.limits) {
+		if (typeof limit.fetchedAt === "number" && Number.isFinite(limit.fetchedAt) && limit.fetchedAt <= usageAfter) {
+			return false;
+		}
+	}
+	return true;
+}
+
 /** Convert an OAuth usage credential into a refreshable stored shape; used by probes and health. */
 export function buildRefreshableOauthCredential(credential: UsageCredential): OAuthCredential | null {
 	if (!credential.accessToken || !credential.refreshToken || credential.expiresAt === undefined) {
@@ -118,6 +134,8 @@ export interface KnownUsageOptions {
 	baseUrl?: string;
 	signal?: AbortSignal;
 	waitForRefresh?: boolean;
+	/** Only a report fetched strictly after this cutoff may heal stale blocks; stale evidence is still returned. */
+	usageAfter?: number;
 }
 
 /** Dependencies for usage fetching and cache coordination; supplied by AuthStorage. */
@@ -528,7 +546,7 @@ export class UsageService implements UsageApi {
 	/** Cache a credential report with jitter and failure cooldown. */
 	async #fetchUsageCached(
 		request: UsageRequestDescriptor,
-		options: { timeoutMs?: number; background?: boolean } = {},
+		options: { timeoutMs?: number; usageAfter?: number; background?: boolean } = {},
 	): Promise<UsageReport | null> {
 		const timeoutMs = options.timeoutMs;
 		const cacheKey = this.#deps.cache.reportKey(request);
@@ -591,7 +609,9 @@ export class UsageService implements UsageApi {
 			if (result !== null && typeof result !== "number") {
 				const report = result;
 				if (invalidated) return floor > 0 ? null : report;
-				this.#deps.blocks.reconcileRequest(request, report);
+				if (reportPassesUsageCutoff(report, options.usageAfter)) {
+					this.#deps.blocks.reconcileRequest(request, report);
+				}
 				// Success: stagger per-credential cache expiry so all accounts don't
 				// refresh in the same window — Anthropic / OpenAI rate-limit `/usage`
 				// per source IP regardless of account, and synchronized 5-credential
@@ -785,14 +805,25 @@ export class UsageService implements UsageApi {
 			for (const limit of prior.limits) {
 				const replacement = headerLimitsById.get(limit.id);
 				if (replacement) {
-					limits.push(replacement);
+					limits.push({ ...replacement, fetchedAt: now });
 					headerLimitsById.delete(limit.id);
 				} else {
-					limits.push(limit);
+					// Retained from the older full snapshot: keep its own fetch time so
+					// cutoff checks cannot treat it as fresh via the report-wide stamp.
+					// A prior entry that is itself a merge already carries a per-limit
+					// stamp newer than the snapshot time; preserve it instead of
+					// ratcheting the row back on every merge.
+					limits.push({
+						...limit,
+						fetchedAt:
+							typeof limit.fetchedAt === "number" && Number.isFinite(limit.fetchedAt)
+								? limit.fetchedAt
+								: prior.fetchedAt,
+					});
 				}
 			}
 			for (const limit of headerLimitsById.values()) {
-				limits.push(limit);
+				limits.push({ ...limit, fetchedAt: now });
 			}
 			merged = {
 				...prior,
@@ -978,11 +1009,16 @@ export class UsageService implements UsageApi {
 	 * Fetch the best available report for one stored credential, waiting at most
 	 * `timeoutMs` (default {@link requestTimeoutMs}) on the probe or the broker.
 	 * A broker answer past the deadline still lands in the store for later reads.
+	 *
+	 * When `options.usageAfter` is set, only a report with finite `fetchedAt`
+	 * strictly newer than the cutoff may reconcile blocks on this lookup; stale
+	 * evidence is still returned (default report semantics are unchanged) but
+	 * never heals.
 	 */
 	async report(
 		provider: Provider,
 		credential: AuthCredential,
-		options?: { baseUrl?: string; timeoutMs?: number; signal?: AbortSignal },
+		options?: { baseUrl?: string; timeoutMs?: number; signal?: AbortSignal; usageAfter?: number },
 	): Promise<UsageReport | null> {
 		// A paused provider is never probed, not even through the broker's per-credential hook.
 		if (providerPauseReason(provider) !== undefined) return null;
@@ -994,6 +1030,7 @@ export class UsageService implements UsageApi {
 					credential,
 					options?.baseUrl,
 					options?.signal ? AbortSignal.any([options.signal, deadline]) : deadline,
+					options?.usageAfter,
 				);
 			} catch (error) {
 				if (deadline.aborted && !options?.signal?.aborted) return null;
@@ -1028,13 +1065,17 @@ export class UsageService implements UsageApi {
 		let refresh: Promise<UsageReport | null>;
 		if (this.#storeCoversUsage(provider, credential)) {
 			lastKnown = () => this.#deps.store.knownUsageReport?.(provider, credential) ?? null;
-			refresh = this.#storeReport(provider, credential, options?.baseUrl);
+			refresh = this.#storeReport(provider, credential, options?.baseUrl, undefined, options?.usageAfter);
 		} else {
 			const request = await this.#localUsageRequest(provider, credential, options?.baseUrl);
 			if (!request) return null;
 			const cacheKey = this.#deps.cache.reportKey(request);
 			lastKnown = () => this.#deps.cache.lastGood(cacheKey);
-			refresh = this.#fetchUsageCached(request, { timeoutMs: this.requestTimeoutMs, background: true });
+			refresh = this.#fetchUsageCached(request, {
+				timeoutMs: this.requestTimeoutMs,
+				background: true,
+				usageAfter: options?.usageAfter,
+			});
 		}
 		const pending = refresh.catch(error => {
 			logger.debug("Background usage refresh failed", { provider, error: String(error) });
@@ -1075,15 +1116,23 @@ export class UsageService implements UsageApi {
 		);
 	}
 
-	/** The store's report for a credential it covers; a report heals the blocks it proves stale. */
+	/**
+	 * The store's report for a credential it covers; a report heals the blocks it proves stale.
+	 * When `usageAfter` is set, only a report with finite `fetchedAt` strictly newer than the
+	 * cutoff may reconcile blocks: stale evidence is still returned (default report semantics
+	 * are unchanged) but never heals.
+	 */
 	async #storeReport(
 		provider: Provider,
 		credential: OAuthCredential,
 		baseUrl: string | undefined,
 		signal?: AbortSignal,
+		usageAfter?: number,
 	): Promise<UsageReport | null> {
 		const report = (await this.#deps.store.getUsageReport?.(provider, credential, signal)) ?? null;
-		if (report) this.#deps.blocks.reconcileRequest(oauthUsageRequest(provider, credential, baseUrl), report);
+		if (report && reportPassesUsageCutoff(report, usageAfter)) {
+			this.#deps.blocks.reconcileRequest(oauthUsageRequest(provider, credential, baseUrl), report);
+		}
 		return report;
 	}
 
