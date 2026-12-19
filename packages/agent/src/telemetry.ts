@@ -39,7 +39,7 @@ import {
 	type ToolChoice,
 	type Usage,
 } from "@oh-my-pi/pi-ai";
-import { $env, $flag, $otelEnv } from "@oh-my-pi/pi-utils";
+import { $otelEnv } from "@oh-my-pi/pi-utils";
 import type * as OtelApi from "@opentelemetry/api";
 import type {
 	Attributes,
@@ -183,24 +183,13 @@ export const enum OmpGenAIAttr {
 	JudgmentCachedQuestions = "omp.gen_ai.judgment.cached_questions",
 }
 
-/**
- * Judgment Labs ingest keys (`judgment.*`), emitted only when
- * {@link AgentTelemetryConfig.judgmentAttributes} is on. Judgment's built-in
- * GenAI mappers read `gen_ai.usage.input_tokens` as the non-cached count and do
- * not read the dotted cache keys, so these carry the values its cost
- * calculation needs.
- */
-export const enum JudgmentAttr {
-	UsageNonCachedInputTokens = "judgment.usage.non_cached_input_tokens",
-	UsageCacheReadInputTokens = "judgment.usage.cache_read_input_tokens",
-	UsageCacheCreationInputTokens = "judgment.usage.cache_creation_input_tokens",
-	CustomerUserId = "judgment.customer_user_id",
-	SessionId = "judgment.session_id",
-	UsageTotalCostUsd = "judgment.usage.total_cost_usd",
+/** OTel general semconv keys stamped on every span. */
+export const enum SemconvAttr {
+	/** {@link AgentTelemetryConfig.userId}. */
+	UserId = "user.id",
+	/** {@link AgentTelemetry.sessionId}. */
+	SessionId = "session.id",
 }
-
-/** OTel semconv key for {@link AgentTelemetryConfig.userId}. */
-const USER_ID_ATTR = "user.id";
 
 /** GenAI operation names — values for {@link GenAIAttr.OperationName}. */
 export const GenAIOperation = {
@@ -351,6 +340,10 @@ export interface TelemetryAttributeContext {
 	readonly model: Model | undefined;
 	readonly agent: AgentIdentity | undefined;
 	readonly conversationId: string | undefined;
+	/** Trace-wide session ({@link AgentTelemetry.sessionId}). */
+	readonly sessionId?: string;
+	/** {@link AgentTelemetryConfig.userId}. */
+	readonly userId?: string;
 	/** Per-step number on chat spans (0-indexed); undefined on other kinds. */
 	readonly stepNumber?: number;
 	/** Tool call info on execute_tool spans. */
@@ -387,24 +380,13 @@ export interface AgentTelemetryConfig {
 	 * env var (`true`/`1`/`yes` => `"full"`, `"summary"` => `"summary"`).
 	 */
 	readonly captureMessageContent?: TelemetryContentCapture;
-	/**
-	 * Also emit Judgment Labs `judgment.usage.*` token attributes on model-call
-	 * spans, so Judgment prices cached input correctly. Defaults to
-	 * the `OMP_OTEL_JUDGMENT_ATTRIBUTES` env flag.
-	 */
-	readonly judgmentAttributes?: boolean;
-	/**
-	 * Who the spans belong to, stamped on every span as `user.id` (and as
-	 * `judgment.customer_user_id` when {@link judgmentAttributes} is on).
-	 * Defaults to the `OMP_OTEL_USER_ID` env var.
-	 */
+	/** Who the spans belong to, stamped on every span as `user.id`. */
 	readonly userId?: string;
 	/**
-	 * Session the whole trace belongs to, emitted as `judgment.session_id` on
-	 * every span when {@link judgmentAttributes} is on. Hosts set it to the root
-	 * session so subagent and advisor spans, which keep their own
-	 * `gen_ai.conversation.id`, stay in one session. Defaults to the resolved
-	 * conversation id.
+	 * Session the whole trace belongs to, stamped on every span as `session.id`.
+	 * Hosts set it to the root session so subagent and advisor spans, which keep
+	 * their own `gen_ai.conversation.id`, stay in one session. Defaults to the
+	 * resolved conversation id; see {@link telemetrySessionId}.
 	 */
 	readonly sessionId?: string;
 	/** Extra attributes merged onto every emitted span. */
@@ -479,7 +461,6 @@ export interface AgentTelemetry {
 	readonly tracer: Tracer;
 	readonly captureMessageContent: boolean;
 	readonly contentCapture: ResolvedTelemetryContentCapture;
-	readonly judgmentAttributes: boolean;
 	readonly userId: string | undefined;
 	readonly sessionId: string | undefined;
 	readonly conversationId: string | undefined;
@@ -488,10 +469,22 @@ export interface AgentTelemetry {
 	readonly collector: AgentRunCollector;
 }
 
+/**
+ * Trace-wide session for `config`: its explicit `sessionId`, else its
+ * `conversationId`, else `fallback` (the loop's own session id). Hosts deriving
+ * a child config pass the parent's live session as `fallback`.
+ */
+export function telemetrySessionId(
+	config: AgentTelemetryConfig | undefined,
+	fallback: string | undefined,
+): string | undefined {
+	return config?.sessionId ?? config?.conversationId ?? fallback;
+}
+
 /** Lazily resolve the {@link AgentTelemetry} handle. Returns `undefined` when disabled. */
 export function resolveTelemetry(
 	config: AgentTelemetryConfig | undefined,
-	sessionId: string | undefined,
+	loopSessionId: string | undefined,
 ): AgentTelemetry | undefined {
 	if (!config) return undefined;
 	const tracer = config.tracer ?? otelApi().trace.getTracer(config.tracerName ?? DEFAULT_TRACER_NAME);
@@ -501,10 +494,9 @@ export function resolveTelemetry(
 		tracer,
 		captureMessageContent: contentCapture === "full",
 		contentCapture,
-		judgmentAttributes: config.judgmentAttributes ?? $flag("OMP_OTEL_JUDGMENT_ATTRIBUTES"),
-		userId: config.userId ?? ($env.OMP_OTEL_USER_ID || undefined),
-		sessionId: config.sessionId ?? config.conversationId ?? sessionId,
-		conversationId: config.conversationId ?? sessionId,
+		userId: config.userId,
+		sessionId: telemetrySessionId(config, loopSessionId),
+		conversationId: config.conversationId ?? loopSessionId,
 		agent: config.agent,
 		collector: new AgentRunCollector(),
 	};
@@ -598,11 +590,8 @@ function startSpan(
 		attrs[GenAIAttr.ConversationId] = telemetry.conversationId;
 	}
 	if (attrCtx.agent) applyAgentAttributes(attrs, attrCtx.agent);
-	if (telemetry.userId) {
-		attrs[USER_ID_ATTR] = telemetry.userId;
-		if (telemetry.judgmentAttributes) attrs[JudgmentAttr.CustomerUserId] = telemetry.userId;
-	}
-	if (telemetry.judgmentAttributes && telemetry.sessionId) attrs[JudgmentAttr.SessionId] = telemetry.sessionId;
+	if (telemetry.userId) attrs[SemconvAttr.UserId] = telemetry.userId;
+	if (telemetry.sessionId) attrs[SemconvAttr.SessionId] = telemetry.sessionId;
 	if (telemetry.config.attributes) Object.assign(attrs, telemetry.config.attributes);
 	const dynamicAttributes = resolveDynamicAttributes(telemetry, attrCtx);
 	if (dynamicAttributes) Object.assign(attrs, dynamicAttributes);
@@ -633,6 +622,8 @@ function buildTelemetryAttributeContext(
 		model: options.model,
 		agent: normalizedTelemetryAgent(telemetry),
 		conversationId: telemetry.conversationId,
+		sessionId: telemetry.sessionId,
+		userId: telemetry.userId,
 		stepNumber: options.stepNumber,
 		toolCallId: options.toolCallId,
 		toolName: options.toolName,
@@ -1222,7 +1213,7 @@ export async function finishChatSpan(
 ): Promise<void> {
 	if (!span) return;
 	applyChatResponseAttributes(span, message, options.modelId);
-	applyUsageAttributes(telemetry, span, message.usage);
+	applyUsageAttributes(span, message.usage);
 	applyGatewayAttributes(span, options.responseHeaders, options.baseUrl);
 	// A Stencil request opts into a maximum speed; a downgrade or missing echo must not be costed as that speed.
 	const usageTier = message.provider === "stencil" ? message.serviceTier : options.serviceTier;
@@ -1254,6 +1245,8 @@ export async function finishChatSpan(
 		model: undefined,
 		agent: normalizedTelemetryAgent(telemetry),
 		conversationId: telemetry?.conversationId,
+		sessionId: telemetry?.sessionId,
+		userId: telemetry?.userId,
 		stepNumber: options.stepNumber,
 	});
 	applyTerminalStatus(span, message.stopReason, message.errorMessage);
@@ -1308,7 +1301,7 @@ function applyChatResponseAttributes(span: Span, message: AssistantMessage, requ
 	if (finishReason) span.setAttribute(GenAIAttr.ResponseFinishReasons, [finishReason]);
 }
 
-function applyUsageAttributes(telemetry: AgentTelemetry | undefined, span: Span, usage: Usage | undefined): void {
+function applyUsageAttributes(span: Span, usage: Usage | undefined): void {
 	if (!usage) return;
 	const cacheReadTokens = usage.cacheRead ?? 0;
 	const cacheCreationTokens = usage.cacheWrite ?? 0;
@@ -1320,11 +1313,6 @@ function applyUsageAttributes(telemetry: AgentTelemetry | undefined, span: Span,
 	span.setAttribute(OmpGenAIAttr.UsageTotalTokens, total);
 	if (usage.cacheRead != null) span.setAttribute(GenAIAttr.UsageCacheReadInputTokens, usage.cacheRead);
 	if (usage.cacheWrite != null) span.setAttribute(GenAIAttr.UsageCacheCreationInputTokens, usage.cacheWrite);
-	if (telemetry?.judgmentAttributes) {
-		span.setAttribute(JudgmentAttr.UsageNonCachedInputTokens, usage.input ?? 0);
-		span.setAttribute(JudgmentAttr.UsageCacheReadInputTokens, cacheReadTokens);
-		span.setAttribute(JudgmentAttr.UsageCacheCreationInputTokens, cacheCreationTokens);
-	}
 	if (usage.reasoningTokens != null) {
 		span.setAttribute(GenAIAttr.UsageReasoningOutputTokens, usage.reasoningTokens);
 	}
@@ -1528,7 +1516,6 @@ function applyCostEstimateForUsage(
 		return cost;
 	}
 	span.setAttribute(OmpGenAIAttr.CostEstimatedUsd, result.usd);
-	if (telemetry.judgmentAttributes) span.setAttribute(JudgmentAttr.UsageTotalCostUsd, result.usd);
 	if (result.inputUsd != null) span.setAttribute(OmpGenAIAttr.CostInputUsd, result.inputUsd);
 	if (result.outputUsd != null) span.setAttribute(OmpGenAIAttr.CostOutputUsd, result.outputUsd);
 	const cost: AppliedCostEstimate = {
@@ -1709,7 +1696,7 @@ export async function recordManualChatTelemetry(
 	if (options.responseId) span.setAttribute(GenAIAttr.ResponseId, options.responseId);
 	const finishReason = mapStopReason(options.finishReason);
 	if (finishReason) span.setAttribute(GenAIAttr.ResponseFinishReasons, [finishReason]);
-	applyUsageAttributes(telemetry, span, options.usage);
+	applyUsageAttributes(span, options.usage);
 	applyGatewayAttributes(span, options.responseHeaders, options.model.baseUrl);
 	if (telemetry) {
 		const applied = applyCostEstimateForUsage(telemetry, span, {
@@ -1813,10 +1800,9 @@ export async function recordJudgmentTelemetry(
 	span.setAttribute(GenAIAttr.ResponseModel, model);
 	const finishReason = mapStopReason(options.stopReason);
 	if (finishReason) span.setAttribute(GenAIAttr.ResponseFinishReasons, [finishReason]);
-	applyUsageAttributes(telemetry, span, options.usage);
+	applyUsageAttributes(span, options.usage);
 	const { cost } = options.usage;
 	span.setAttribute(OmpGenAIAttr.CostEstimatedUsd, cost.total);
-	if (telemetry.judgmentAttributes) span.setAttribute(JudgmentAttr.UsageTotalCostUsd, cost.total);
 	span.setAttribute(OmpGenAIAttr.CostInputUsd, cost.input);
 	span.setAttribute(OmpGenAIAttr.CostOutputUsd, cost.output);
 	if (options.usage.totalTokens > 0 || cost.total > 0) {
@@ -2069,6 +2055,8 @@ export function finishExecuteToolSpan(
 		model: undefined,
 		agent: normalizedTelemetryAgent(telemetry),
 		conversationId: telemetry?.conversationId,
+		sessionId: telemetry?.sessionId,
+		userId: telemetry?.userId,
 		toolCallId: options.toolCallId,
 		toolName: options.toolName,
 	});
@@ -2167,6 +2155,8 @@ export function finishInvokeAgentSpan(
 		model: undefined,
 		agent: normalizedTelemetryAgent(telemetry),
 		conversationId: telemetry?.conversationId,
+		sessionId: telemetry?.sessionId,
+		userId: telemetry?.userId,
 	});
 	if (telemetry && snapshot && telemetry.collector.markRunEnded()) {
 		fireOnRunEnd(telemetry, snapshot.summary, snapshot.coverage);
@@ -2318,6 +2308,8 @@ export function recordHandoff(
 		model: undefined,
 		agent: toAgent,
 		conversationId: telemetry.conversationId,
+		sessionId: telemetry.sessionId,
+		userId: telemetry.userId,
 	});
 	span.end();
 }

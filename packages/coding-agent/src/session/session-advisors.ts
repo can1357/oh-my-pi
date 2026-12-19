@@ -10,6 +10,7 @@ import {
 	TERMINAL_TOOL_RESULT_ABORT_REASON,
 	ThinkingLevel,
 	type ToolCallContext,
+	telemetrySessionId,
 } from "@oh-my-pi/pi-agent-core";
 import {
 	canReplayRemoteCompaction,
@@ -1140,10 +1141,9 @@ export class SessionAdvisors {
 
 		const telemetry = advisor.agent.telemetry;
 		if (telemetry?.agent) {
-			const primary = this.#host.agent.telemetry;
 			advisor.agent.setTelemetry({
 				...telemetry,
-				sessionId: primary?.sessionId ?? primary?.conversationId ?? primaryProviderSessionId,
+				sessionId: telemetrySessionId(this.#host.agent.telemetry, primaryProviderSessionId),
 				agent: {
 					...telemetry.agent,
 					id: advisor.slug
@@ -1496,10 +1496,7 @@ export class SessionAdvisors {
 							description: formatModelString(advisorModel),
 						},
 						conversationId: undefined,
-						sessionId:
-							this.#host.agent.telemetry.sessionId ??
-							this.#host.agent.telemetry.conversationId ??
-							primaryProviderSessionId,
+						sessionId: telemetrySessionId(this.#host.agent.telemetry, primaryProviderSessionId),
 					}
 				: undefined;
 			// Mirror the SDK's provider-shaping options (streamFn/onPayload/...,

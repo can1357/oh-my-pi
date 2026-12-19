@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- `AgentTelemetryConfig.userId` and `AgentTelemetryConfig.sessionId` stamp every span with the semconv `user.id` and `session.id`; `session.id` defaults to the conversation, so a host can keep subagent and advisor spans in the root session. Attribute resolvers and span hooks receive both, and `telemetrySessionId()` derives a child's session ([#23053](https://github.com/can1357/oh-my-pi/pull/23053) by [@arg3t](https://github.com/arg3t))
+
 ### Fixed
 
 - Fixed `planProgressiveShake` with `targetTokens` so it now drops thinking content immediately after dead weight, and drops protected-tail thinking before compacting tail tool results, regardless of any relevance score assigned by a ranker.
@@ -13,11 +17,6 @@
 - Fixed compaction cutting at or counting context-excluded messages, and allowed `$` Python executions to start retained turns ([#23370](https://github.com/can1357/oh-my-pi/pull/23370) by [@eggpeat](https://github.com/eggpeat))
 - Fixed the README quick start and examples so they use the published agent and catalog packages ([#19192](https://github.com/can1357/oh-my-pi/pull/19192) by [@eggpeat](https://github.com/eggpeat))
 - Compaction and handoff summarization now keep the provider's error classification, so a context-overflow error shrinks the summary window instead of aborting the compaction ([#23376](https://github.com/can1357/oh-my-pi/pull/23376) by [@eggpeat](https://github.com/eggpeat))
-### Added
-
-- `AgentTelemetryConfig.judgmentAttributes` (env `OMP_OTEL_JUDGMENT_ATTRIBUTES`) adds Judgment Labs `judgment.usage.*` token attributes to model-call spans, so traces exported to Judgment are priced with cached input counted separately ([#23053](https://github.com/can1357/oh-my-pi/pull/23053) by [@arg3t](https://github.com/arg3t))
-- `AgentTelemetryConfig.userId` (env `OMP_OTEL_USER_ID`) stamps who a trace belongs to on every span as `user.id`, and as `judgment.customer_user_id` when Judgment attributes are on ([#23053](https://github.com/can1357/oh-my-pi/pull/23053) by [@arg3t](https://github.com/arg3t))
-- With Judgment attributes on, every span also carries `judgment.session_id` (the root session, also for subagent and advisor spans, so one omp run stays one Judgment session) and model-call spans carry omp's estimated cost as `judgment.usage.total_cost_usd`, so models Judgment cannot price still show a cost. `AgentTelemetryConfig.sessionId` sets the session ([#23053](https://github.com/can1357/oh-my-pi/pull/23053) by [@arg3t](https://github.com/arg3t))
 
 ## [19.7.0] - 2026-12-15
 

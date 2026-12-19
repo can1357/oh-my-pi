@@ -13,11 +13,10 @@ import {
 	type GatewayResponseCacheStatus,
 	GenAIAttr,
 	GenAIOperation,
-	JudgmentAttr,
 	OpenAIAttr,
 	OmpGenAIAttr,
+	SemconvAttr,
 	recordHandoff,
-	recordJudgmentTelemetry,
 	recordManualChatTelemetry,
 	resolveTelemetry,
 	type TelemetryHookContext,
@@ -183,86 +182,23 @@ describe("agent-loop OTEL instrumentation", () => {
 		expect(chat?.attributes[GenAIAttr.RequestChoiceCount]).toBeUndefined();
 	});
 
-	it("adds Judgment cost attributes to model-call spans only when judgmentAttributes is on", async () => {
-		const usage = { input: 12, output: 34, cacheRead: 5, cacheWrite: 7, totalTokens: 58 };
-		const { chat } = await run([{ content: ["hello"], usage }], { telemetry: { judgmentAttributes: true } });
-		expect(chat?.attributes).toMatchObject({
-			[JudgmentAttr.UsageNonCachedInputTokens]: 12,
-			[JudgmentAttr.UsageCacheReadInputTokens]: 5,
-			[JudgmentAttr.UsageCacheCreationInputTokens]: 7,
-			// The semconv total stays cache-inclusive for other backends.
-			[GenAIAttr.UsageInputTokens]: 24,
-		});
-		// The invoke_agent rollup must not look like a billable model call.
-		const invoke = spansByName("invoke_agent")[0]!;
-		expect(Object.keys(invoke.attributes).filter(key => key.startsWith("judgment.usage."))).toEqual([]);
-
-		exporter.reset();
-		const off = await run([{ content: ["hello"], usage }], { telemetry: { judgmentAttributes: false } });
-		expect(Object.keys(off.chat!.attributes).filter(key => key.startsWith("judgment.usage."))).toEqual([]);
+	it("stamps the configured user on every span", async () => {
+		const { chat } = await run(toolTurns("echo"), { telemetry: { userId: "u-1" } }, { tools: [tool("echo")] });
+		const others = ["invoke_agent", "execute_tool echo"].map(name => spansByName(name)[0]!);
+		for (const span of [chat!, ...others]) expect(span.attributes[SemconvAttr.UserId], span.name).toBe("u-1");
 	});
 
-	it("adds Judgment cost attributes to judgment and manually recorded chat spans", async () => {
-		const telemetry = resolveTelemetry({ judgmentAttributes: true }, undefined);
-		const usage = fullUsage({ input: 10, output: 5, cacheRead: 2, cacheWrite: 3, totalTokens: 20 });
-		const judgmentCost = {
-			[JudgmentAttr.UsageNonCachedInputTokens]: 10,
-			[JudgmentAttr.UsageCacheReadInputTokens]: 2,
-			[JudgmentAttr.UsageCacheCreationInputTokens]: 3,
-		};
-
-		await recordJudgmentTelemetry(telemetry, {
-			provider: "mock-provider",
-			model: "judge-model",
-			purpose: "test",
-			usage,
-			stopReason: "stop",
-			startTime: Date.now(),
-		});
-		expect(findSpan("judgment judge-model")?.attributes).toMatchObject(judgmentCost);
-
-		const model = createMockModel({ id: "mock-model", provider: "mock-provider" });
-		await recordManualChatTelemetry(telemetry, { model, usage, finishReason: "stop", stepNumber: 0 });
-		expect(findSpan("chat mock-model")?.attributes).toMatchObject(judgmentCost);
-	});
-
-	it("stamps the configured user on every span, as a Judgment end user only with judgmentAttributes", async () => {
-		const telemetry = { userId: "u-1", judgmentAttributes: false };
-		const { chat } = await run(toolTurns("echo"), { telemetry }, { tools: [tool("echo")] });
-		const names = ["invoke_agent", "execute_tool echo"].map(name => spansByName(name)[0]!);
-		for (const span of [chat!, ...names]) {
-			expect(span.attributes["user.id"]).toBe("u-1");
-			expect(span.attributes[JudgmentAttr.CustomerUserId]).toBeUndefined();
-		}
-
-		exporter.reset();
-		await run([{ content: ["ok"] }], { telemetry: { userId: "u-1", judgmentAttributes: true } });
-		expect(spansByName("invoke_agent")[0]!.attributes[JudgmentAttr.CustomerUserId]).toBe("u-1");
-	});
-
-	it("keeps one Judgment session across a trace while each loop keeps its own conversation", async () => {
-		const telemetry = { judgmentAttributes: true, sessionId: "root-session" };
+	it("keeps one session.id across a trace while each loop keeps its own conversation", async () => {
+		const telemetry = { sessionId: "root-session" };
 		await run(toolTurns("echo"), { sessionId: "child-conv", telemetry }, { tools: [tool("echo")] });
 		for (const span of exporter.getFinishedSpans()) {
-			expect(span.attributes[JudgmentAttr.SessionId], span.name).toBe("root-session");
+			expect(span.attributes[SemconvAttr.SessionId], span.name).toBe("root-session");
 		}
 		expect(spansByName("invoke_agent")[0]!.attributes[GenAIAttr.ConversationId]).toBe("child-conv");
 
 		exporter.reset();
-		await run([{ content: ["ok"] }], { sessionId: "solo-conv", telemetry: { judgmentAttributes: true } });
-		expect(spansByName("invoke_agent")[0]!.attributes[JudgmentAttr.SessionId]).toBe("solo-conv");
-	});
-
-	it("reports the estimated cost to Judgment only with judgmentAttributes", async () => {
-		const costEstimator = () => ({ usd: 0.25 });
-		const usage = { input: 1, output: 1, totalTokens: 2 };
-		const on = await run([{ content: ["ok"], usage }], { telemetry: { costEstimator, judgmentAttributes: true } });
-		expect(on.chat?.attributes[JudgmentAttr.UsageTotalCostUsd]).toBe(0.25);
-
-		exporter.reset();
-		const off = await run([{ content: ["ok"], usage }], { telemetry: { costEstimator, judgmentAttributes: false } });
-		expect(off.chat?.attributes[OmpGenAIAttr.CostEstimatedUsd]).toBe(0.25);
-		expect(off.chat?.attributes[JudgmentAttr.UsageTotalCostUsd]).toBeUndefined();
+		await run([{ content: ["ok"] }], { sessionId: "solo-conv", telemetry: {} });
+		expect(spansByName("invoke_agent")[0]!.attributes[SemconvAttr.SessionId]).toBe("solo-conv");
 	});
 
 	it("normalizes provider and service-tier attributes to OTEL keys", async () => {

@@ -21,7 +21,7 @@ import type {
 	CostEstimatorContext,
 	ToolStatus,
 } from "@oh-my-pi/pi-agent-core";
-import { $otelEnv, logger, postmortem, untilAborted, withOmpOtelEnv } from "@oh-my-pi/pi-utils";
+import { $env, $flag, $otelEnv, logger, postmortem, untilAborted, withOmpOtelEnv } from "@oh-my-pi/pi-utils";
 import {
 	type Attributes,
 	type Counter,
@@ -43,6 +43,7 @@ import { BatchLogRecordProcessor, LoggerProvider } from "@opentelemetry/sdk-logs
 import { MeterProvider, PeriodicExportingMetricReader } from "@opentelemetry/sdk-metrics";
 import { BatchSpanProcessor, TracerProvider } from "@opentelemetry/sdk-trace";
 import type { TelemetryModelPricingResolver, TelemetrySignalConfig } from "./telemetry-export";
+import { withJudgmentAttributes } from "./telemetry-judgment";
 
 /**
  * Periodic flush interval. A long-lived `omp` process (the ACP server is
@@ -130,9 +131,11 @@ export function createTelemetryExportConfig(
 		(modelPricingResolver
 			? (context: CostEstimatorContext) => estimateProviderCost(context, modelPricingResolver)
 			: undefined);
-	return {
+	const userId = config?.userId ?? ($env.OMP_OTEL_USER_ID || undefined);
+	const exportConfig: AgentTelemetryConfig = {
 		...config,
 		...(costEstimator ? { costEstimator } : {}),
+		...(userId ? { userId } : {}),
 		onChatUsage: async event => {
 			await config?.onChatUsage?.(event);
 			metricRecorder?.recordChatUsage(event);
@@ -147,6 +150,7 @@ export function createTelemetryExportConfig(
 			emitTelemetryWarningLog(warning);
 		},
 	};
+	return $flag("OMP_OTEL_JUDGMENT_ATTRIBUTES") ? withJudgmentAttributes(exportConfig) : exportConfig;
 }
 
 /**
