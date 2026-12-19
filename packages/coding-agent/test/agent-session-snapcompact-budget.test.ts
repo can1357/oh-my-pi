@@ -9,6 +9,8 @@ import { toModelSpec } from "@oh-my-pi/pi-catalog/provider-models/bundled-refere
 import type { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
 import { encodeRpcFrame, MAX_RPC_FRAME_BYTES } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-frame";
 import type { AgentSession, AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { buildAsyncResultBatchMessage } from "@oh-my-pi/pi-coding-agent/session/async-job-delivery";
+import { buildAsyncNotifyBatchMessage } from "@oh-my-pi/pi-coding-agent/session/async-notify";
 import { cfgSnapcompactShape } from "@oh-my-pi/pi-coding-agent/session/context-settings";
 import { computeNonMessageTokens } from "@oh-my-pi/pi-coding-agent/session/context-usage";
 import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
@@ -116,8 +118,48 @@ describe("AgentSession snapcompact frame-budget sizing", () => {
 	}
 
 	it("archives delivered job reports as bounded output without copying unrelated or excluded notices", async () => {
-		sessionManager.appendCustomMessageEntry("async-result", "lint finished: no errors", true);
-		sessionManager.appendCustomMessageEntry("async-notify", "worker listening on port 8181", true);
+		const results = buildAsyncResultBatchMessage(
+			["compile", "lint", "bundle"].map(jobId => ({
+				jobId,
+				result: jobId === "lint" ? "lint finished: no errors" : "y".repeat(1500),
+				job: undefined,
+				durationMs: 10,
+				epoch: 0,
+			})),
+		)!;
+		const matches = buildAsyncNotifyBatchMessage(
+			["server", "worker", "cache"].map(id => ({
+				id,
+				type: "service" as const,
+				pattern: "listening",
+				running: () => true,
+				lines: [id === "worker" ? "worker listening on port 8181" : "z".repeat(1500)],
+				omitted: 0,
+				stopped: false,
+			})),
+		)!;
+		const build = buildAsyncResultBatchMessage([
+			{
+				jobId: "release",
+				result: `build log: ${"x".repeat(3000)}link failed`,
+				job: {
+					id: "release",
+					type: "bash",
+					generation: 1,
+					label: "build",
+					status: "failed",
+					startTime: 0,
+					abortController: new AbortController(),
+					promise: Promise.resolve(),
+					latestDetails: { exitCode: 17 },
+				},
+				durationMs: 20,
+				epoch: 0,
+			},
+		])!;
+		for (const notice of [results, matches, build]) {
+			sessionManager.appendCustomMessageEntry(notice.customType, notice.content, notice.display, notice.details);
+		}
 		sessionManager.appendCustomMessageEntry(
 			"async-result",
 			"hidden result",
@@ -128,19 +170,18 @@ describe("AgentSession snapcompact frame-budget sizing", () => {
 			true,
 		);
 		sessionManager.appendCustomMessageEntry("session-agent-notice", "transient reminder", true);
-		sessionManager.appendCustomMessageEntry(
-			"async-result",
-			[{ type: "text", text: `build log: ${"x".repeat(3000)}exit code 17` }],
-			true,
-		);
 		userTurn("continue ".repeat(6000));
 		await session.compact(undefined, { mode: "snapcompact" });
 		const archive = snapcompact.getPreservedArchive(compactionEntry().preserveData)!;
 		const text = snapcompact.archiveSourceText(archive)!;
 		expect(text).toContain("lint finished: no errors");
 		expect(text).toContain("worker listening on port 8181");
+		expect(text).toContain("Background job release has completed");
+		expect(text).not.toContain("system-notice");
+		expect(text).not.toContain("Resume your work");
 		expect(text).toContain("build log:");
-		expect(text).toContain("exit code 17");
+		expect(text).toContain("link failed");
+		expect(text).toContain("failed, exit 17");
 		expect(text).not.toContain("x".repeat(2500));
 		expect(text).not.toContain("hidden result");
 		expect(text).not.toContain("transient reminder");
