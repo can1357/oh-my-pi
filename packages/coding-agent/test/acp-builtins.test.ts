@@ -43,9 +43,6 @@ function createRuntime() {
 			fakeSessionManager._customEntries.push({ customType, data });
 			return "fake-entry-id";
 		},
-		appendMessage(_message: unknown): string {
-			return "fake-message-id";
-		},
 		async moveTo(newCwd: string) {
 			fakeSessionManager._cwd = newCwd;
 			fakeSessionManager._movedTo = newCwd;
@@ -105,9 +102,6 @@ function createRuntime() {
 		commitTodoPhases(phases: TodoPhase[]) {
 			session._todoPhases = phases;
 			fakeSessionManager.appendCustomEntry("user_todo_edit", { phases });
-		},
-		agent: {
-			appendMessage(_message: unknown) {},
 		},
 		getAsyncJobTree: () => null,
 		requestJobCaptions: () => {},
@@ -764,6 +758,22 @@ describe("/todo", () => {
 			{ name: "Build", tasks: [expect.objectContaining({ content: "Wire setup" })] },
 		]);
 		expect(fakeSessionManager._customEntries.map(entry => entry.customType)).toEqual(["user_todo_edit"]);
+	});
+	it.each([
+		{ verb: "done", status: "completed" },
+		{ verb: "drop", status: "abandoned" },
+	])("bare /todo $verb marks every task $status", async ({ verb, status }) => {
+		const { output, session, runtime } = createRuntime();
+		session._todoPhases = [
+			{ name: "Release", tasks: [{ content: "Ship it", status: "pending" }] },
+			{ name: "Docs", tasks: [{ content: "Write the notes", status: "in_progress" }] },
+		];
+		expect(await run(`/todo ${verb}`, runtime)).toEqual(CONSUMED);
+		expect(output[0]).toBe(`Marked all tasks ${status}.`);
+		expect(session._todoPhases).toEqual([
+			{ name: "Release", tasks: [{ content: "Ship it", status }] },
+			{ name: "Docs", tasks: [{ content: "Write the notes", status }] },
+		]);
 	});
 
 	it.each([

@@ -21,7 +21,7 @@ import type {
 	HookMessage,
 	PythonExecutionMessage,
 } from "./messages";
-import { PLAN_MODE_CONTEXT_MESSAGE_TYPE, TODO_USER_EDIT_DATA_MESSAGE_TYPE } from "./messages";
+import { PLAN_MODE_CONTEXT_MESSAGE_TYPE } from "./messages";
 import { compactionLabel, compactionSummaryLabel, IDLE_COMPACTION_MARKER_MESSAGE_TYPE } from "./compaction/labels";
 import { compactionMarkerLabel } from "./compaction/transcript-label";
 import { portableCompactionSymbols } from "./compaction/portable-symbols";
@@ -454,7 +454,6 @@ export const PRIMARY_CONTEXT_CUSTOM_TYPES: ReadonlySet<string> = new Set([
 const CONTEXTUAL_NON_PRIMARY_HIDDEN_CUSTOM_TYPES: Record<string, true> = {
 	"image-attachment-description": true,
 	"image-attachment": true,
-	[TODO_USER_EDIT_DATA_MESSAGE_TYPE]: true,
 };
 
 /**
@@ -723,22 +722,10 @@ export function formatSessionHistoryMarkdown(messages: unknown[], opts?: History
 							"",
 						);
 					}
-					lastWatchedLabel = undefined;
-				} else if (custom.customType === TODO_USER_EDIT_DATA_MESSAGE_TYPE) {
-					const raw = contentToText(custom.content).trim();
-					const text = raw && opts?.transformExpandedToolIO ? opts.transformExpandedToolIO(raw) : raw;
-					if (text) {
-						if (opts?.watchedRoles) {
-							pushWatchedRole("**user**:", text);
-						} else {
-							lines.push("## user", "", text, "");
-							lastWatchedLabel = undefined;
-						}
-					}
 				} else {
 					lines.push(line, "");
-					lastWatchedLabel = undefined;
 				}
+				lastWatchedLabel = undefined;
 				break;
 			}
 			case "branchSummary":
