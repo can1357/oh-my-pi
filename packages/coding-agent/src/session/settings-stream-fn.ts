@@ -211,10 +211,16 @@ export function createSettingsAwareStreamFn(
 			tokenizer = new Tokenizer(model, { nativeHistoryReplay });
 			tokenizers.set(tokenizerKey, tokenizer);
 		}
-		const maxTokens = fitOutputTokensToContextWindow(model, context, streamOptions?.maxTokens, tokenizer);
+		const { maxTokens, estimatedPromptTokens } = fitOutputTokensToContextWindow(
+			model,
+			context,
+			streamOptions?.maxTokens,
+			tokenizer,
+		);
 		const merged: SimpleStreamOptions = {
 			...streamOptions,
 			maxTokens,
+			estimatedPromptTokens,
 			preferWebsockets: resolveWebsocketPreference(settings, model, streamOptions?.preferWebsockets),
 			deltaTunnel: streamOptions?.deltaTunnel ?? cfgProvidersDeltaTunnel.get(settings),
 			openrouterVariant: streamOptions?.openrouterVariant ?? openrouterVariant,

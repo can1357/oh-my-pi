@@ -8,6 +8,11 @@ provider "amazon-bedrock" {
 		// Converse enforces `maxTokens: 1` including adaptive thinking. Models that
 		// do not cache never confirm an entry, so warming stops on their first response.
 		prompt-cache-refresh "replay"
+		// Astra can reject fitted requests just below the advertised window (#23407).
+		// Reserve room for the observed discrepancy and framing; the hard limit is unverified.
+		models "openai.gpt-6.3-astra" "*.openai.gpt-6.3-astra" {
+			output-fit-headway 4096
+		}
 	}
 
 	// The Converse assembler positions content blocks by wire index
