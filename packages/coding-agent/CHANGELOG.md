@@ -199,6 +199,7 @@
 - `/guided-goal`, `/goal`, a resumed goal and RPC goal mode now make the `goal` tool callable right away, even mid-conversation on a model whose prompt cache is warm. Before, the interview could not finish with `goal create` until the next context refresh ([#23504](https://github.com/can1357/oh-my-pi/issues/23504)).
 - Cancelling a tool call while a shared language server is still starting no longer breaks that server for the rest of the session. Before, every later LSP call failed with the original "The operation was aborted." and `rename_file` moved files without rewriting their imports ([#23558](https://github.com/can1357/oh-my-pi/issues/23558)).
 - Explicitly free models on supported endpoints can refresh a large cached prefix once per reply, even without dollar savings (by [@anagnorisis2peripeteia](https://github.com/anagnorisis2peripeteia)).
+- Explicitly free models on supported endpoints can refresh a large cached prefix once per reply, even without dollar savings ([#23485](https://github.com/can1357/oh-my-pi/pull/23485) by [@anagnorisis2peripeteia](https://github.com/anagnorisis2peripeteia)).
 
 ## [19.8.4] - 2026-12-19
 
