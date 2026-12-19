@@ -31,6 +31,7 @@ import {
 import { visitEntriesFromFile } from "./session-loader";
 import { computeDefaultSessionDirAsync } from "./session-paths";
 import {
+	customSessionStorage,
 	FileSessionStorage,
 	isSessionLeaseHeld,
 	type SessionStorage,
@@ -822,7 +823,7 @@ async function mapSessionFiles<F, T>(
 }
 
 async function collectSessionsFromFiles(
-	files: string[],
+	files: readonly string[],
 	storage: SessionStorage,
 	withStatus: boolean,
 ): Promise<SessionInfo[]> {
@@ -913,17 +914,45 @@ async function listSessionDirFiles(
 	return [sessionDir, ...siblingDirs].flatMap(dir => storage.listFilesSync(dir, "*.jsonl"));
 }
 
-async function scanSessionDir(
-	sessionDir: string,
-	storage: SessionStorage,
-	withStatus: boolean,
-): Promise<SessionInfo[]> {
+async function listGlobalSessionFiles(sessionsRoot: string, pattern = "*.jsonl"): Promise<string[]> {
+	return dedupeRealPaths(await scanBucketFiles(sessionsRoot, pattern));
+}
+
+async function listTerminalSessions(files: readonly string[], storage: SessionStorage): Promise<SessionInfo[]> {
 	try {
-		const files = await listSessionDirFiles(sessionDir, storage);
-		return await collectSessionsFromFiles(files, storage, withStatus);
+		const sessions = await collectSessionsFromFiles(files, storage, true);
+		return sessions.filter(session => !isForeignSession(session));
 	} catch {
 		return [];
 	}
+}
+
+/** Scan one worker wave at a time, stopping once no older file can outrank the match. */
+async function firstMatchingSession(
+	files: readonly string[],
+	storage: SessionStorage,
+	withStatus: boolean,
+	matches: (session: SessionInfo) => boolean,
+): Promise<SessionInfo | undefined> {
+	const stated = await statSessionFiles(files, customSessionStorage(storage));
+	// Match compareNewestFirst's Date precision. Fractional mtimeMs only matters for cache invalidation.
+	stated.sort((a, b) => b.stat.mtime.getTime() - a.stat.mtime.getTime());
+	const width = getSessionListWorkerCount(stated.length);
+	const scan = ({ file, stat }: StatedSessionFile) => scanSessionFile(file, storage, withStatus, stat);
+	for (let start = 0; start < stated.length;) {
+		let end = Math.min(start + width, stated.length);
+		// Creation time and path can put a later member of the same millisecond first.
+		const cutoff = stated[end - 1].stat.mtime.getTime();
+		while (end < stated.length && stated[end].stat.mtime.getTime() === cutoff) end++;
+		const rows = await mapSessionFiles(stated, scan, start, end);
+		const match = rows
+			.filter(row => row !== undefined)
+			.sort(compareNewestFirst)
+			.find(matches);
+		if (match) return match;
+		start = end;
+	}
+	return undefined;
 }
 
 async function scanSessionDirReadOnly(
@@ -944,7 +973,8 @@ async function scanSessionDirReadOnly(
  * reading each file's lifecycle {@link SessionStatus}; {@link isForeignSession}s are skipped.
  */
 export async function listSessions(sessionDir: string, storage: SessionStorage): Promise<SessionInfo[]> {
-	return (await scanSessionDir(sessionDir, storage, true)).filter(session => !isForeignSession(session));
+	const files = await listSessionDirFiles(sessionDir, storage).catch(() => []);
+	return listTerminalSessions(files, storage);
 }
 
 /**
@@ -959,20 +989,8 @@ export async function listAllSessions(
 	storage: SessionStorage = new FileSessionStorage(),
 	sessionsRoot: string = getSessionsDir(),
 ): Promise<SessionInfo[]> {
-	return (await scanAllSessions(storage, sessionsRoot)).filter(session => !isForeignSession(session));
-}
-
-/** Every session across all project directories (newest first), {@link isForeignSession}s included. */
-async function scanAllSessions(
-	storage: SessionStorage,
-	sessionsRoot: string = getSessionsDir(),
-): Promise<SessionInfo[]> {
-	try {
-		const files = await dedupeRealPaths(await scanBucketFiles(sessionsRoot, "*.jsonl"));
-		return await collectSessionsFromFiles(files, storage, true);
-	} catch {
-		return [];
-	}
+	const files = await listGlobalSessionFiles(sessionsRoot).catch(() => []);
+	return listTerminalSessions(files, storage);
 }
 
 /**
@@ -1185,8 +1203,14 @@ export async function findMostRecentNonEmptySession(
 	// Status on: answered-ness comes from the tail lifecycle, not the 4 KB
 	// prefix, so a transcript whose first assistant record starts past the
 	// prefix is never skipped.
-	const sessions = await scanSessionDir(sessionDir, storage, true);
-	return sessions.find(session => !isForeignSession(session) && !isEmptySession(session))?.path ?? null;
+	const files = await listSessionDirFiles(sessionDir, storage).catch(() => []);
+	const match = await firstMatchingSession(
+		files,
+		storage,
+		true,
+		session => !isForeignSession(session) && !isEmptySession(session),
+	);
+	return match?.path ?? null;
 }
 
 /** Exported for testing */
@@ -1194,8 +1218,9 @@ export async function findMostRecentSession(
 	sessionDir: string,
 	storage: SessionStorage = new FileSessionStorage(),
 ): Promise<string | null> {
-	const sessions = await scanSessionDir(sessionDir, storage, false);
-	return sessions.find(session => !isForeignSession(session))?.path ?? null;
+	const files = await listSessionDirFiles(sessionDir, storage).catch(() => []);
+	const match = await firstMatchingSession(files, storage, false, session => !isForeignSession(session));
+	return match?.path ?? null;
 }
 
 /** Where the conversation of a resumed session file went on (see {@link findSessionContinuation}). */
@@ -1826,14 +1851,28 @@ async function statNewestFirst(
 	storage?: SessionStorage,
 	dedupeAliases = false,
 ): Promise<StatedSessionFile[]> {
-	if (storage && !(storage instanceof FileSessionStorage)) {
+	const stated = await statSessionFiles(
+		files,
+		storage instanceof FileSessionStorage ? undefined : storage,
+		dedupeAliases,
+	);
+	return stated.sort((a, b) => b.stat.mtimeMs - a.stat.mtimeMs);
+}
+
+/** Preserve discovery order until the caller chooses the precision of its mtime ordering. */
+async function statSessionFiles(
+	files: readonly string[],
+	storage?: SessionStorage,
+	dedupeAliases = false,
+): Promise<StatedSessionFile[]> {
+	if (storage) {
 		const stated: StatedSessionFile[] = [];
 		for (const file of dedupeAliases ? await dedupeRealPaths(files) : files) {
 			try {
 				stated.push({ file, stat: storage.statSync(file) });
 			} catch {}
 		}
-		return stated.sort((a, b) => b.stat.mtimeMs - a.stat.mtimeMs);
+		return stated;
 	}
 	const stated = await mapSessionFiles(files, file =>
 		fs.promises.stat(file).then(
@@ -1861,7 +1900,7 @@ async function statNewestFirst(
 			found = found.filter(({ file }) => !candidates.has(file));
 		}
 	}
-	return found.sort((a, b) => b.stat.mtimeMs - a.stat.mtimeMs);
+	return found;
 }
 
 /** Header-level {@link SessionInfo} with status for one session file; undefined when unreadable or not a session. */
@@ -2010,7 +2049,7 @@ export async function listRecentProjects(
  */
 export async function findSessionFiles(idPrefix: string, sessionsRoot: string = getSessionsDir()): Promise<string[]> {
 	if (!/^[\w-]+$/.test(idPrefix)) return [];
-	const files = await dedupeRealPaths(await scanBucketFiles(sessionsRoot, `*_${idPrefix}*.jsonl`));
+	const files = await listGlobalSessionFiles(sessionsRoot, `*_${idPrefix}*.jsonl`);
 	// `*_` can also match an underscore inside an id; keep true id-prefix matches only.
 	return files.filter(file => sessionIdFromSessionPath(file)?.startsWith(idPrefix));
 }
@@ -2062,7 +2101,7 @@ export async function resolveExplicitSessionId(
 /**
  * Get recent sessions for display in the welcome screen.
  *
- * Deliberately avoids {@link scanSessionDir}'s full-directory content scan
+ * Deliberately avoids {@link listSessions}'s full-directory content scan
  * (multi-hundred-ms with thousands of sessions): lists files, sorts by mtime,
  * and resolves names for the newest `limit` files from the history.db title
  * index. Files without an indexed title (legacy sessions, branch/fork copies)
@@ -2141,8 +2180,9 @@ export async function resolveResumableSession(
 	const storage = isSessionStorage(storageOrOptions) ? storageOrOptions : new FileSessionStorage();
 	const resolvedOptions = isSessionStorage(storageOrOptions) ? options : storageOrOptions;
 	const localSessionDir = sessionDir ?? (await computeDefaultSessionDirAsync(cwd, storage));
-	const localSessions = await scanSessionDir(localSessionDir, storage, true);
-	const localMatch = localSessions.find(session => sessionMatchesResumeArg(session, sessionArg));
+	const matches = (session: SessionInfo) => sessionMatchesResumeArg(session, sessionArg);
+	const localFiles = await listSessionDirFiles(localSessionDir, storage).catch(() => []);
+	const localMatch = await firstMatchingSession(localFiles, storage, true, matches);
 	if (localMatch) {
 		return { session: localMatch, scope: "local" };
 	}
@@ -2151,8 +2191,8 @@ export async function resolveResumableSession(
 		return undefined;
 	}
 
-	const globalSessions = await scanAllSessions(storage);
-	const globalMatch = globalSessions.find(session => sessionMatchesResumeArg(session, sessionArg));
+	const globalFiles = await listGlobalSessionFiles(getSessionsDir()).catch(() => []);
+	const globalMatch = await firstMatchingSession(globalFiles, storage, true, matches);
 	if (!globalMatch) {
 		return undefined;
 	}
