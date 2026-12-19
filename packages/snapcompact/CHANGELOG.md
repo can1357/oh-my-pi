@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- Snapcompact now pairs tool calls and results chronologically, so duplicate IDs in older Ollama sessions cannot attach a result to the wrong call or reuse it for multiple calls ([#23520](https://github.com/can1357/oh-my-pi/pull/23520) by [@robbietherobot64](https://github.com/robbietherobot64)).
+- Fixed snapcompact pairing tool calls and results globally by ID, which could attach a result to the wrong call or reuse it for multiple calls when older Ollama sessions contained duplicate IDs. Calls and results now pair chronologically ([#23520](https://github.com/can1357/oh-my-pi/pull/23520) by [@robbietherobot64](https://github.com/robbietherobot64)).
 
 ## [19.5.1] - 2026-12-11
 
