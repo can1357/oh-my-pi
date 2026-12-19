@@ -5,7 +5,7 @@
 ### Fixed
 
 - `edit` no longer adds stray blank lines when blank rows end a replacement, such as a blank row left before the next `@@:open` or `@@:find` header.
-- In Tern, an SVG the agent read as an image no longer turns blurry when zoomed in the lightbox: the read gallery, its hover preview and the lightbox now draw the file itself instead of the model's low-resolution copy.
+- In Tern, images the agent read no longer turn blurry when zoomed in the lightbox: the read gallery, its hover preview and the lightbox now show the file itself, an SVG as a drawing, instead of the model's downscaled copy.
 
 ## [19.8.3] - 2026-12-19
 

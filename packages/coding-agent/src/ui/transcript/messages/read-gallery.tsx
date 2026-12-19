@@ -3,9 +3,9 @@
  * What a turn's `read` calls showed the agent, on a native host: the images as a grid of
  * thumbnails (`omp.reads.images`), each named at its foot, shown larger in its hover card
  * (`omp.reads.peek`) and in the lightbox on a click, stepping through the grid; other files (a
- * PDF, a model) as attachment chips that open them, else previews by path. An image file whose
- * result kept no pixels (a resumed session) shows from the file, and an SVG always does, sharp at
- * any zoom. A file read twice shows once.
+ * PDF, a model) as attachment chips that open them, else previews by path. An image file shows
+ * from the file, sharp at any zoom, whatever the model got: a downscaled copy, an SVG's
+ * rasterization, or nothing at all (a resumed session). A file read twice shows once.
  * The read's own row peeks the same way ({@link readPeek}), so a picture whose gallery folded away
  * with the work around it still previews where it was read.
  * The images a reply itself shows stay whole (`ImageNode`, the reply's `<img>` embeds).
@@ -54,9 +54,9 @@ export function ReadGallery(props: {
 						if (seen.has(mediaPath)) continue;
 						seen.add(mediaPath);
 					}
-					const drawing = mediaPath && isDrawing(mediaPath) ? fromFile(id, mediaPath) : undefined;
-					if (drawing) {
-						pictures.push({ key: `${id}:0`, path: mediaPath, look: drawing });
+					const look = mediaPath ? fromFile(id, mediaPath) : undefined;
+					if (look) {
+						pictures.push({ key: `${id}:0`, path: mediaPath, look });
 						continue;
 					}
 					let n = 0;
@@ -64,10 +64,7 @@ export function ReadGallery(props: {
 						if (!image.data || !image.mimeType) continue;
 						pictures.push({ key: `${id}:${n++}`, path: mediaPath, look: lookOf(image, mediaPath) });
 					}
-					if (n > 0 || !mediaPath) continue;
-					const look = fromFile(id, mediaPath);
-					if (look) pictures.push({ key: `${id}:0`, path: mediaPath, look });
-					else if (showsFiles) files.push({ key: id, path: mediaPath });
+					if (n === 0 && mediaPath && showsFiles) files.push({ key: id, path: mediaPath });
 				}
 				return untrack(() => [
 					pictures.length > 0 ? (
@@ -100,14 +97,6 @@ const IMAGE_TYPES: Readonly<Record<string, string>> = {
 const FILE_IMAGE_LIMIT = 16 * 1024 * 1024;
 /** Tern's SVG mount accepts up to 256 KiB; leave larger drawings openable as files. */
 const FILE_SVG_LIMIT = 256 * 1024;
-
-/**
- * Whether `file` is a drawing, which shows from the file even when the read kept pixels: those
- * are only the model's rasterization of it, blurring as soon as the lightbox zooms in.
- */
-function isDrawing(file: string): boolean {
-	return IMAGE_TYPES[path.extname(file).toLowerCase()] === "image/svg+xml";
-}
 
 /** Image file `file` as a picture; `undefined` for other files, missing or oversized ones. */
 function fileLook(file: string): Look | undefined {
@@ -194,9 +183,9 @@ interface ReadOutcome {
 export function readPeek(result: ReadOutcome): TspPropNode | undefined {
 	if (result[PEEK] === undefined) {
 		const file = readMediaPath(result.details);
-		const image = result.content.find(isPicture);
-		const drawing = file && isDrawing(file) ? fileLook(file) : undefined;
-		const look = drawing ?? (image ? lookOf(image, file) : file ? fileLook(file) : undefined);
+		const fromFile = file ? fileLook(file) : undefined;
+		const image = fromFile ? undefined : result.content.find(isPicture);
+		const look = fromFile ?? (image ? lookOf(image, file) : undefined);
 		result[PEEK] = look ? peek(look, file) : null;
 	}
 	return result[PEEK] ?? undefined;
