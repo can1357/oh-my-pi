@@ -411,6 +411,7 @@ export class RemoteUsage
 			authRejection: "callSync",
 			reportingModelIds: "callSync",
 			setRefreshInterval: "notify",
+			setResetInventory: "notify",
 			removeProvider: "notify",
 		},
 		"usage.",

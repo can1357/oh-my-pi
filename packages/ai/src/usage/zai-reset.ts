@@ -102,6 +102,14 @@ export interface ZaiResetUseOutcome {
 interface ZaiResetOptions {
 	fetchImpl?: FetchImpl;
 	signal?: AbortSignal;
+	/** Request bound; a caller's `signal` only ends a request sooner, never later. */
+	timeoutMs?: number;
+}
+
+/** The caller's signal AND the request bound: passing a signal must not remove the 15 s cap. */
+function boundedSignal(options?: ZaiResetOptions): AbortSignal {
+	const timeout = AbortSignal.timeout(options?.timeoutMs ?? REQUEST_TIMEOUT_MS);
+	return options?.signal ? AbortSignal.any([options.signal, timeout]) : timeout;
 }
 
 function resolveBaseUrl(): string {
@@ -220,7 +228,7 @@ export async function listZaiResetStatus(auth: ZaiResetAuth, options?: ZaiResetO
 	try {
 		const response = await fetchImpl(`${resolveBaseUrl()}${STATUS_PATH}`, {
 			headers: buildHeaders(auth, false),
-			signal: options?.signal ?? AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+			signal: boundedSignal(options),
 		});
 		if (response.status === 401 || response.status === 403) return { ok: false, code: "unauthorized" };
 		if (!response.ok) return { ok: false, code: "failed" };
@@ -253,7 +261,7 @@ export async function requestZaiResetOpportunity(
 			method: "POST",
 			headers: buildHeaders(auth, true),
 			body: JSON.stringify({ idempotency_key: options.idempotencyKey }),
-			signal: options.signal ?? AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+			signal: boundedSignal(options),
 		});
 		reply = await readReply(response);
 	} catch (error) {
@@ -299,7 +307,7 @@ export async function useZaiReset(
 				idempotency_key: options.idempotencyKey,
 				reset_type: options.resetType,
 			}),
-			signal: options.signal ?? AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+			signal: boundedSignal(options),
 		});
 		reply = await readReply(response);
 	} catch (error) {

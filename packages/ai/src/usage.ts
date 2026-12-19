@@ -454,6 +454,12 @@ export interface UsageFetchContext {
 	 * secondary probe) instead of reporting it as absent.
 	 */
 	previousReport?: UsageReport;
+	/**
+	 * Whether a report may also read a provider's saved-reset inventory (Z.AI asks a
+	 * separate control-plane route for it). Off unless the host turned that feature
+	 * on, so an unused feature makes no network calls.
+	 */
+	resetInventory?: boolean;
 }
 
 /** Provider implementation for fetching usage information. */

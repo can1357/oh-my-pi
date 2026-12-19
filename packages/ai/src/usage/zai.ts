@@ -371,9 +371,10 @@ async function fetchZaiUsage(params: UsageFetchParams, ctx: UsageFetchContext): 
 
 	// Coding-plan reset offers come from the zcode control plane, not the MaaS
 	// quota endpoint, and need the login JWTs (a minted API key gets 401).
-	// Started here so it overlaps the model-usage fetch; it must never fail the
-	// report itself.
-	const resetStatus = fetchZaiResetStatus(params, ctx);
+	// Asked for only while the host's reset feature is on, so a session that never
+	// claims or spends makes no zcode call. Started here so it overlaps the
+	// model-usage fetch; it must never fail the report itself.
+	const resetStatus = ctx.resetInventory ? fetchZaiResetStatus(params, ctx) : null;
 
 	const modelUsageUrl = buildModelUsageUrl(baseUrl, new Date());
 	try {

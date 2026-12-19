@@ -589,7 +589,10 @@ describe("zai usage report resetCredits", () => {
 				},
 				signal: undefined,
 			},
-			usageCtx({ available_five_hour_resets: [{ expire_at: expireAt }], available_week_resets: [] }),
+			{
+				...usageCtx({ available_five_hour_resets: [{ expire_at: expireAt }], available_week_resets: [] }),
+				resetInventory: true,
+			},
 		);
 		expect(report?.resetCredits?.availableCount).toBe(1);
 		expect(report?.resetCredits?.nextCreditId).toBe(`five_hour:${expireAt}`);
@@ -603,7 +606,7 @@ describe("zai usage report resetCredits", () => {
 				credential: { type: "oauth", accessToken: "key.secret", zcodeJwt: "zcode-jwt", zaiOauthJwt: "maas-jwt" },
 				signal: undefined,
 			},
-			usageCtx([], 500),
+			{ ...usageCtx([], 500), resetInventory: true },
 		);
 		expect(withJwt?.resetCredits).toBeUndefined();
 		// An unauthorized listing degrades the same way: the report never fails.
@@ -613,7 +616,7 @@ describe("zai usage report resetCredits", () => {
 				credential: { type: "oauth", accessToken: "key.secret", zcodeJwt: "zcode-jwt", zaiOauthJwt: "maas-jwt" },
 				signal: undefined,
 			},
-			usageCtx([], 401),
+			{ ...usageCtx([], 401), resetInventory: true },
 		);
 		expect(unauthorized?.resetCredits).toBeUndefined();
 		const withoutJwt = await zaiUsageProvider.fetchUsage!(
@@ -622,6 +625,46 @@ describe("zai usage report resetCredits", () => {
 		);
 		// Without JWTs the reset route is never asked, so no stale offers appear.
 		expect(withoutJwt?.resetCredits).toBeUndefined();
+	});
+
+	it("makes no zcode call while the reset inventory is off, even when the credential carries the JWTs", async () => {
+		const asked: string[] = [];
+		const ctx = usageCtx([]);
+		const fetch: UsageFetchContext["fetch"] = async (input, init) => {
+			asked.push(String(input));
+			return ctx.fetch(input, init);
+		};
+		const report = await zaiUsageProvider.fetchUsage!(
+			{
+				provider: "zai",
+				credential: { type: "oauth", accessToken: "key.secret", zcodeJwt: "zcode-jwt", zaiOauthJwt: "maas-jwt" },
+				signal: undefined,
+			},
+			{ fetch },
+		);
+
+		// The quota and model-usage routes still answer; the control plane is never asked.
+		expect(asked.some(url => url.includes("/api/v1/coding-plan/reset/"))).toBe(false);
+		expect(asked.length).toBeGreaterThan(0);
+		expect(report?.resetCredits).toBeUndefined();
+	});
+
+	it("keeps the request bound when the caller passes its own signal", async () => {
+		// A signal that never aborts used to remove the 15 s cap entirely; a hung endpoint then stalled the report.
+		const hung: FetchImpl = (_input, init) => {
+			const { promise, reject } = Promise.withResolvers<Response>();
+			init?.signal?.addEventListener("abort", () => reject(init.signal?.reason));
+			return promise;
+		};
+		const started = Date.now();
+		const outcome = await listZaiResetStatus(AUTH, {
+			fetchImpl: hung,
+			signal: new AbortController().signal,
+			timeoutMs: 40,
+		});
+
+		expect(outcome).toEqual({ ok: false, code: "failed" });
+		expect(Date.now() - started).toBeLessThan(5_000);
 	});
 });
 

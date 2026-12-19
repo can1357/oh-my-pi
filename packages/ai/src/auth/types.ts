@@ -1497,6 +1497,12 @@ export interface UsageApi {
 	 * a broker-backed store serves follow the broker's schedule.
 	 */
 	setRefreshInterval(intervalMs: number | null): void;
+	/**
+	 * Whether usage reports also read a provider's saved-reset inventory (off by
+	 * default). Z.AI answers that from a separate control-plane route, so a host
+	 * turns it on only while its reset feature is in use.
+	 */
+	setResetInventory(enabled: boolean): void;
 	/** Remove a runtime usage provider override and restore configured/default resolution. */
 	removeProvider(provider: Provider): void;
 	/**
