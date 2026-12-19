@@ -242,7 +242,6 @@ test("frontierChart colors a model holding a configured role through any route; 
 	// A configured role holder leads in the role group (the chart's first color); the tooltip names its roles.
 	expect(points[0]).toBe(opus);
 	expect(opus.group).toBe("Assigned");
-	expect(opus.title).toContain("/M list (3:1 input/output, excludes plan limits)");
 	expect(opus.title).toContain("role default, slow");
 	expect(opus.title).not.toContain("secret");
 	const cheap = points.find(point => point.id === "anthropic/claude-haiku-4-5")!;

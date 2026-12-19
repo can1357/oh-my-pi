@@ -362,7 +362,7 @@ export function frontierPoints(
 				...(model.tps !== undefined
 					? [`${model.tps >= 10 ? Math.round(model.tps) : model.tps.toFixed(1)} t/s`]
 					: []),
-				`$${formatCostLeg(model.price)}/M list (3:1 input/output, excludes plan limits)`,
+				`$${formatCostLeg(model.price)}/M`,
 				`via ${model.providers.slice(0, TITLE_PROVIDERS).join(", ")}${model.providers.length > TITLE_PROVIDERS ? ` +${model.providers.length - TITLE_PROVIDERS}` : ""}`,
 				...(held && held.assigned.length > 0 ? [`role ${held.assigned.join(", ")}`] : []),
 				...(held && held.auto.length > 0 ? [`auto ${held.auto.join(", ")}`] : []),
