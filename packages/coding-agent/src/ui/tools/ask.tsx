@@ -4,13 +4,12 @@
  * the call shows the form as it streams in, unanswerable; once it runs, the ask
  * panel over the composer owns the questions (the transcript shows nothing);
  * the result lists each question over its answer (passwords masked), the
- * notes on chosen options and cards, and a notice when the deadline answered.
+ * notes on options and cards, and a notice when the deadline answered.
  *
  * Terminal look: `ask` (`src/ui/styles/tools/ask.ts`), fed by {@link AskTerm}.
  */
-import { formatCount, isRecord, sanitizeText } from "@oh-my-pi/pi-utils";
+import { flattenLine, formatCount, isRecord, sanitizeText } from "@oh-my-pi/pi-utils";
 import type { JSXNode } from "@oh-my-pi/pi-tui";
-import { flattenLine } from "@oh-my-pi/pi-tui/text/sanitize";
 import { replaceTabs } from "@oh-my-pi/pi-tui/text/width";
 import {
 	cardQuestion,

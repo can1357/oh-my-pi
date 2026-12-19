@@ -1,4 +1,5 @@
 import { toClinePassWireModelId } from "@oh-my-pi/pi-catalog/cline-pass-model-id";
+import { providerEntry } from "@oh-my-pi/pi-catalog/compat/providers";
 import type { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { toFirepassWireModelId, toFireworksWireModelId } from "@oh-my-pi/pi-catalog/fireworks-model-id";
 import { minimumSupportedEffort } from "@oh-my-pi/pi-catalog/model-thinking";
@@ -114,6 +115,7 @@ import {
 } from "../utils/harmony-leak";
 import type { CapturedHttpErrorResponse } from "../utils/http-inspector";
 import { getOpenRouterHeaders } from "../utils/openrouter-headers";
+import { isReasoningPlaceholder, SYNTHETIC_REASONING_REPLAY_PLACEHOLDER } from "../utils/reasoning-source";
 import { isForcedToolChoice } from "../utils/tool-choice";
 import {
 	buildCopilotDynamicHeaders,
@@ -124,6 +126,7 @@ import {
 } from "./github-copilot-headers";
 import { servedModelFromOpenRouterReasoning } from "./anthropic-signature";
 import { getNativeFinishReasonError } from "./native-finish-reason";
+import { customToolInput } from "./grammar";
 import { isOpenAIRequestValidationError } from "./openai-request-error";
 import type { ChatCompletionCreateParamsStreaming } from "./openai-chat-wire";
 import { type InputItem, sanitizeCodexCallId } from "./openai-codex/request-transformer";
@@ -156,6 +159,7 @@ import {
 	resolveOpenCodeGoCacheAffinity,
 	setHeaderIfAbsent,
 } from "./inference-headers";
+import { applyStencilSpeedHeader, recordStencilServedTier } from "./stencil-speed";
 import { isMalformedToolCallName, isValidToolCallId, transformMessages } from "./transform-messages";
 import { isUnresolvedBlobRef, UNRESOLVED_BLOB_IMAGE_PLACEHOLDER } from "../utils/blob-ref";
 import {
@@ -194,6 +198,7 @@ export interface OpenAIStrictToolsState {
  */
 export interface OpenAIRequestSetupModel extends OpenAIModelIdentity, CatalogPolicyInputs {
 	headers?: Record<string, string>;
+	serviceTiers?: Model["serviceTiers"];
 	premiumMultiplier?: number;
 	compat?: Pick<ResolvedOpenAISharedCompat, "promptCacheSessionHeader" | "sessionHeader">;
 }
@@ -202,13 +207,14 @@ export interface OpenAIRequestSetupModel extends OpenAIModelIdentity, CatalogPol
 export interface OpenAICacheOptions {
 	cacheRetention?: CacheRetention;
 	sessionId?: string;
-	/** Conversation a side request branches from; OpenRouter's `session_id` routes by it. */
+	/** Conversation a side request branches from; routing follows it unless caching is off. */
 	parentSessionId?: string;
 	promptCacheKey?: string;
 }
 
 export interface OpenAIRequestSetupOptions {
 	apiKey?: string;
+	serviceTier?: ServiceTier;
 	extraHeaders?: Record<string, string>;
 	initiatorOverride?: MessageAttribution;
 	messages: Message[];
@@ -221,8 +227,8 @@ export interface OpenAIRequestSetupOptions {
 	};
 	sessionId?: string;
 	promptCacheSessionId?: string;
-	/** Parent conversation of a side request; routes OpenCode's `x-opencode-session` (see `applyInferenceHeaders`). */
-	parentSessionId?: string;
+	/** Session routing headers carry (`resolveCacheAffinitySessionId`; see `applyInferenceHeaders`). */
+	affinitySessionId?: string;
 	/**
 	 * Explicit prompt-cache identity only, never the sessionId fallback:
 	 * callers set it from the already-resolved `promptCacheSessionId` when an
@@ -389,7 +395,8 @@ export function resolveOpenAIRequestSetup(
 		query = { "api-version": options.azureChatCompletions.apiVersion };
 	}
 
-	// The conversation id stays authoritative for every native session header.
+	// The conversation id stays authoritative for identity headers; routing
+	// headers carry the resolved affinity session (a side request's parent).
 	// On Go lanes opted into KDL `shared-prompt-cache`, `x-opencode-session`
 	// carries the explicit shared cache key instead (see
 	// resolveOpenCodeGoCacheAffinity).
@@ -399,14 +406,15 @@ export function resolveOpenAIRequestSetup(
 		providerType: model.providerType,
 		protocol: "openai",
 		sessionId,
+		affinitySessionId: options.affinitySessionId,
 		cacheAffinity: resolveOpenCodeGoCacheAffinity(model, options.promptCacheAffinityKey),
-		parentSessionId: options.parentSessionId,
 		compat: model.compat,
 	});
 	if (options.promptCacheSessionId && model.compat?.promptCacheSessionHeader) {
 		setHeaderIfAbsent(headers, model.compat.promptCacheSessionHeader, options.promptCacheSessionId);
 	}
 	applySessionHeader(headers, model.compat, options.sessionId);
+	if (model.provider === "stencil") applyStencilSpeedHeader(headers, model, options.serviceTier);
 
 	if (options.defaultBaseUrl !== undefined) {
 		baseUrl = baseUrl ?? ($env.OPENAI_BASE_URL?.trim() || options.defaultBaseUrl);
@@ -433,7 +441,7 @@ export function applyOpenAIServiceTier(
 	serviceTier: ServiceTier | null | undefined,
 	model: Pick<Model, "provider" | "api" | "identity">,
 ): void {
-	if (!shouldSendServiceTier(serviceTier, model)) return;
+	if (model.provider === "stencil" || !shouldSendServiceTier(serviceTier, model)) return;
 	params.service_tier = serviceTier;
 }
 
@@ -479,7 +487,8 @@ export function scaleUsageCost(usage: Usage, multiplier: number): void {
  * multipliers. The served tier comes from the response echo, falling back to the
  * resolved request tier. Scoped to `provider: "openai"` (the only standard
  * Responses biller) so an echoed `service_tier` from an Azure/OpenRouter/Copilot
- * proxy can never skew those costs.
+ * proxy can never skew those costs. Stencil records the confirmed speed for
+ * usage statistics but never applies OpenAI pricing or infers a missing echo.
  *
  * Returns the tier the turn ran on for the caller to record on the message, and
  * counts the premium request the tier bills.
@@ -489,7 +498,11 @@ export function applyOpenAIResponsesServiceTierCost(
 	usage: AssistantMessage["usage"],
 	responseServiceTier: unknown,
 	requestServiceTier: ServiceTier | null | undefined,
+	priorResponseServiceTier?: ServiceTier,
 ): ServiceTier | undefined {
+	if (model.provider === "stencil") {
+		return recordStencilServedTier(model, usage, responseServiceTier, priorResponseServiceTier);
+	}
 	if (model.provider !== "openai") return undefined;
 	// The response echo is authoritative when present (OpenAI may downgrade a
 	// requested priority/flex turn to default under load); only fall back to the
@@ -504,18 +517,11 @@ export function applyOpenAIResponsesServiceTierCost(
 
 /**
  * Reconcile token-price estimates with a gateway's authoritative account charge.
- * BYOK turns (`is_byok: true`) price from the provider spend in
- * `cost_details.upstream_inference_cost` plus whatever credits charge
- * OpenRouter reports in `cost` (its BYOK fee is plan-dependent and can be $0),
- * so both are covered.
+ * Only credit-based reports exclude the upstream spend on BYOK turns.
  */
 export function applyProviderReportedCost(model: Pick<Model, "provider">, usage: Usage, rawUsage: unknown): void {
-	if (
-		(model.provider !== "openrouter" && model.provider !== "cline-pass") ||
-		typeof rawUsage !== "object" ||
-		rawUsage === null
-	)
-		return;
+	const mode = providerEntry(model.provider)?.reportedCost;
+	if (!mode || typeof rawUsage !== "object" || rawUsage === null) return;
 	let reportedCost = Reflect.get(rawUsage, "cost");
 	// BYOK turns run on the account's own provider key: `cost` carries only the
 	// credits charge OpenRouter bills the turn (its BYOK fee, plan-dependent and
@@ -523,7 +529,7 @@ export function applyProviderReportedCost(model: Pick<Model, "provider">, usage:
 	// carries the provider spend. Both are real charges, so add them (verified
 	// live 2026-10-02: openrouter/openai/gpt-6.1-sol returned `cost: 0,
 	// is_byok: true, cost_details.upstream_inference_cost: 6.6e-05`).
-	if (Reflect.get(rawUsage, "is_byok") === true) {
+	if (mode === "credits" && Reflect.get(rawUsage, "is_byok") === true) {
 		const details = Reflect.get(rawUsage, "cost_details");
 		const upstreamCost =
 			typeof details === "object" && details !== null ? Reflect.get(details, "upstream_inference_cost") : undefined;
@@ -533,15 +539,19 @@ export function applyProviderReportedCost(model: Pick<Model, "provider">, usage:
 			reportedCost = creditsCharge + upstreamCost;
 		}
 	}
+	applyReportedUsageCost(usage, reportedCost);
+}
+
+/** Replace an estimate with a valid total while keeping the cost components additive. */
+export function applyReportedUsageCost(usage: Usage, reportedCost: unknown): void {
 	if (typeof reportedCost !== "number" || !Number.isFinite(reportedCost) || reportedCost < 0) return;
 
 	const estimatedCost = usage.cost.total;
 	if (Number.isFinite(estimatedCost) && estimatedCost > 0) {
-		const scale = reportedCost / estimatedCost;
-		usage.cost.input *= scale;
-		usage.cost.output *= scale;
-		usage.cost.cacheRead *= scale;
-		usage.cost.cacheWrite *= scale;
+		usage.cost.input = (usage.cost.input / estimatedCost) * reportedCost;
+		usage.cost.output = (usage.cost.output / estimatedCost) * reportedCost;
+		usage.cost.cacheRead = (usage.cost.cacheRead / estimatedCost) * reportedCost;
+		usage.cost.cacheWrite = (usage.cost.cacheWrite / estimatedCost) * reportedCost;
 	} else {
 		// Keep legacy component-only aggregators additive when catalog pricing is unavailable.
 		usage.cost.input = reportedCost;
@@ -746,12 +756,17 @@ export function isStrictToolsDisabledForScope(
 	);
 }
 
+/** Latch strict tools off for `scope`; returns true when this call flipped the session latch. */
 export function disableStrictToolsForScope(
 	state: OpenAIStrictToolsState | undefined,
 	scope: OpenAIStrictToolsScope | undefined,
-): void {
-	if (!scope) return;
-	state?.strictTools.disabledModelScopes.add(`${scope.provider}:${scope.baseUrl ?? ""}:${scope.modelId}`);
+): boolean {
+	if (!scope || !state) return false;
+	const scopes = state.strictTools.disabledModelScopes;
+	const key = `${scope.provider}:${scope.baseUrl ?? ""}:${scope.modelId}`;
+	if (scopes.has(key)) return false;
+	scopes.add(key);
+	return true;
 }
 
 /**
@@ -1077,7 +1092,6 @@ export interface OpenAICompatPolicy {
 		supportsMultipleSystemMessages: boolean;
 	};
 	stream: {
-		stripSpecialTokens: "deepseek" | false;
 		markupHealingPattern?: OpenAIStreamMarkupHealingPattern;
 		reasoningDeltasMayBeCumulative: boolean;
 		emptyLengthFinishIsContextError: boolean;
@@ -1247,7 +1261,6 @@ export function resolveOpenAICompatPolicy<TApi extends Api>(
 			supportsMultipleSystemMessages: compat.supportsMultipleSystemMessages ?? true,
 		},
 		stream: {
-			stripSpecialTokens: compat.stripDeepseekSpecialTokens ? "deepseek" : false,
 			markupHealingPattern: compat.streamMarkupHealingPattern,
 			reasoningDeltasMayBeCumulative: compat.reasoningDeltasMayBeCumulative,
 			emptyLengthFinishIsContextError: compat.emptyLengthFinishIsContextError,
@@ -2357,6 +2370,8 @@ export interface BuildResponsesInputOptions<TApi extends Api> {
 	 * {@link OpenAIResponsesHistoryPayload.encryptedReasoningFloor} lose theirs.
 	 */
 	dropEncryptedReasoning?: boolean;
+	/** Builds the `additional_tools` item a developer message carrying `additionalTools` stands for. */
+	additionalToolsItem?: (tools: Tool[]) => ResponseInput[number];
 }
 
 /** A reasoning item carrying an opaque server-issued `encrypted_content` blob. */
@@ -2655,6 +2670,10 @@ export function buildResponsesInput<TApi extends Api>(options: BuildResponsesInp
 		const msg = transformedMessages[position];
 		if (msg.role !== "toolResult") flushPendingToolResultMedia();
 		const dropEncryptedReasoning = position < encryptedReasoningFloor;
+		if (msg.role === "developer" && msg.additionalTools) {
+			if (options.additionalToolsItem) messages.push(options.additionalToolsItem(msg.additionalTools));
+			continue;
+		}
 		if (msg.role === "user" || msg.role === "developer") {
 			const providerPayload = (msg as { providerPayload?: AssistantMessage["providerPayload"] }).providerPayload;
 			const historyItems = options.nativeHistory
@@ -2887,20 +2906,6 @@ function parseResponseReasoningReplayItem(signature: string | undefined): Respon
 	}
 }
 
-/**
- * Non-empty `reasoning_text` shipped for a synthesized reasoning item when no
- * thinking text survived history reconstruction. DeepSeek-family Responses
- * targets (e.g. opencode-go) reject BOTH a missing reasoning item and one whose
- * `reasoning_text` is empty — "The reasoning_text in the thinking mode must be
- * passed back to the API" (#8248 covered the missing case, #10690 the empty
- * one). The item's presence plus a non-empty payload is what satisfies the
- * contract. Last resort only: these targets read replayed reasoning, so a
- * placeholder repeated across many turns is a few-shot pattern the model copies
- * into its own reasoning. Kept out of `reasoning_content="."`-territory since
- * DeepSeek rejects the bare-dot synthetic placeholder on the chat-completions path.
- */
-export const SYNTHETIC_REASONING_REPLAY_PLACEHOLDER = "reasoning unavailable";
-
 function createSyntheticResponsesReasoningItem(
 	text = SYNTHETIC_REASONING_REPLAY_PLACEHOLDER,
 	id?: string,
@@ -3026,22 +3031,24 @@ export function convertResponsesAssistantMessage<TApi extends Api>(
 		assistantMsg.stopReason !== "error" &&
 		(requiresReasoningReplayForAllTurns ||
 			(requiresReasoningReplayForToolCalls && assistantMsg.content.some(block => block.type === "toolCall")));
-	let reasoningItemEmitted = false;
+	// A demoted block belongs in the required reasoning item OR in the visible
+	// fallback, never both. Native and carried items take precedence.
+	const synthesizeReasoning =
+		requiresReasoningItem && !hasReplayableReasoningItem && !assistantMsg.content.some(isCarriedReasoning);
 	const carriedReasoningTexts: string[] = [];
 	let synthesizedReasoningItemId: string | undefined;
 
 	for (const block of assistantMsg.content) {
 		if (block.type === "thinking" && assistantMsg.stopReason !== "error") {
-			if (requiresReasoningItem) {
+			if (synthesizeReasoning) {
 				if (block.itemId) synthesizedReasoningItemId ??= block.itemId;
-				if (block.thinking.trim().length > 0) carriedReasoningTexts.push(block.thinking);
+				if (!isReasoningPlaceholder(block.thinking)) carriedReasoningTexts.push(block.thinking);
 			}
 			// Reasoning carried from another host of the same model has no stored
 			// item (its id belonged to that host). Its plaintext item references no
 			// server state, so it replays on a cold session too.
 			if (isCarriedReasoning(block)) {
 				outputItems.push(createSyntheticResponsesReasoningItem(block.thinking));
-				reasoningItemEmitted = true;
 				continue;
 			}
 			if (!includeThinkingSignatures) {
@@ -3050,16 +3057,16 @@ export function convertResponsesAssistantMessage<TApi extends Api>(
 			const reasoningItem = parseResponseReasoningReplayItem(block.thinkingSignature);
 			if (reasoningItem) {
 				outputItems.push(requiresReasoningItem ? withRequiredReasoningText(reasoningItem) : reasoningItem);
-				reasoningItemEmitted = true;
 			}
 			continue;
 		}
 
 		if (block.type === "text") {
-			// Another model's thinking, demoted to text by `transformMessages`:
-			// its source text fills the required reasoning item below.
-			const demotedThinking = requiresReasoningItem ? demotedThinkingSource(block) : undefined;
-			if (demotedThinking) carriedReasoningTexts.push(demotedThinking);
+			const demotedThinking = synthesizeReasoning ? demotedThinkingSource(block) : undefined;
+			if (demotedThinking !== undefined) {
+				if (!isReasoningPlaceholder(demotedThinking)) carriedReasoningTexts.push(demotedThinking);
+				continue;
+			}
 			const parsedSignature = parseTextSignature(block.textSignature);
 			let msgId = parsedSignature?.id;
 			if (!msgId) {
@@ -3212,14 +3219,9 @@ export function convertResponsesAssistantMessage<TApi extends Api>(
 		});
 	}
 
-	if (requiresReasoningItem && !reasoningItemEmitted && outputItems.length > 0) {
-		// Replay the demoted reasoning (already present in `content` as visible
-		// text) as a structured reasoning item so the thinking-mode continuation
-		// carries the `reasoning_text` the provider requires. When no thinking
-		// text survived reconstruction (source turn had none, or reasoning was
-		// dropped by compaction/archive budget) the carried text is empty — and
-		// DeepSeek-family targets reject an empty `reasoning_text` exactly like a
-		// missing item (#10690), so substitute a non-empty placeholder. The
+	if (synthesizeReasoning && (outputItems.length > 0 || carriedReasoningTexts.length > 0)) {
+		// When no reasoning survived reconstruction, use a non-empty filler:
+		// DeepSeek rejects empty `reasoning_text` like a missing item (#10690). The
 		// `id` is only set when an upstream item id survived:
 		// providers that validate reasoning ids against their own store (Meta via
 		// OpenRouter) reject a fabricated `rs_…` with "Referenced reasoning item
@@ -3989,22 +3991,38 @@ export function finalizeToolCallArgumentsDone(block: ResponsesToolCallBlock, arg
 	clearStreamingPartialJson(block);
 }
 
+/** The input of a custom tool call as `block`'s tool in `tools` reads it ({@link customToolInput}); raw without a declared format. */
+function customToolBlockInput(
+	tools: readonly Tool[] | undefined,
+	block: ResponsesToolCallBlock,
+	input: string,
+): string {
+	const wireName = block.customWireName ?? block.name;
+	const format = tools?.find(tool => (tool.customWireName ?? tool.name) === wireName)?.customFormat;
+	return format ? customToolInput(format, input) : input;
+}
+
 export function accumulateCustomToolCallInputDelta(
 	block: ResponsesToolCallBlock,
 	delta: string,
 	stream: AssistantMessageEventStream,
 	output: AssistantMessage,
 	contentIndex: number,
+	tools: readonly Tool[] | undefined,
 ): void {
 	delta = optionalResponsesText(delta, "custom tool input delta") ?? "";
 	if (!delta) return;
 	block[kStreamingPartialJson] += delta;
-	block.arguments = { input: block[kStreamingPartialJson] };
+	block.arguments = { input: customToolBlockInput(tools, block, block[kStreamingPartialJson]) };
 	stream.push({ type: "toolcall_delta", contentIndex, delta, partial: output });
 }
 
-export function finalizeCustomToolCallInputDone(block: ResponsesToolCallBlock, input: string): void {
-	block.arguments = { input };
+export function finalizeCustomToolCallInputDone(
+	block: ResponsesToolCallBlock,
+	input: string,
+	tools: readonly Tool[] | undefined,
+): void {
+	block.arguments = { input: customToolBlockInput(tools, block, input) };
 }
 
 /**
@@ -4064,6 +4082,8 @@ export interface ProcessResponsesStreamOptions {
 	 * the map lacks passes through unchanged.
 	 */
 	toolNamesByWire?: ReadonlyMap<string, string>;
+	/** The request's tools: a custom tool call's input is read through its format ({@link customToolInput}). */
+	tools?: readonly Tool[];
 }
 
 export function computerCallMetadata(item: ResponseComputerToolCall): ComputerToolCallMetadata {
@@ -4385,6 +4405,15 @@ export async function processResponsesStream<TApi extends Api>(
 
 	for await (const event of openaiStream) {
 		const terminalEvent = getOpenAIResponsesTerminalEvent(event);
+		// Cloud can forward a tier on the preamble and omit it on the usage-bearing final event.
+		if (model.provider === "stencil" && !terminalEvent && "response" in event && isRecord(event.response)) {
+			output.serviceTier = recordStencilServedTier(
+				model,
+				output.usage,
+				event.response.service_tier,
+				output.serviceTier,
+			);
+		}
 		if (event.type === "response.created") {
 			output.responseId = event.response.id;
 		} else if (event.type === "response.output_item.added") {
@@ -4532,13 +4561,20 @@ export async function processResponsesStream<TApi extends Api>(
 		} else if (event.type === "response.custom_tool_call_input.delta") {
 			const entry = lookupOpenToolCallAlias(event, "custom_tool_call");
 			if (entry?.item.type === "custom_tool_call" && entry.block.type === "toolCall") {
-				accumulateCustomToolCallInputDelta(entry.block, event.delta, stream, output, contentIndexOf(entry.block));
+				accumulateCustomToolCallInputDelta(
+					entry.block,
+					event.delta,
+					stream,
+					output,
+					contentIndexOf(entry.block),
+					options?.tools,
+				);
 			}
 		} else if (event.type === "response.custom_tool_call_input.done") {
 			const entry = lookupOpenToolCallAlias(event, "custom_tool_call");
 			const input = optionalResponsesText(event.input, "custom tool input");
 			if (entry?.item.type === "custom_tool_call" && entry.block.type === "toolCall" && input !== undefined) {
-				finalizeCustomToolCallInputDone(entry.block, input);
+				finalizeCustomToolCallInputDone(entry.block, input, options?.tools);
 				entry.block[kStreamingArgumentsDone] = true;
 			}
 		} else if (event.type === "response.output_item.done") {
@@ -4685,17 +4721,19 @@ export async function processResponsesStream<TApi extends Api>(
 							: streamedInput !== undefined && streamedInput.length > 0
 								? streamedInput
 								: "";
+				const format = options?.tools?.find(tool => (tool.customWireName ?? tool.name) === item.name)?.customFormat;
+				const input = format ? customToolInput(format, rawInput) : rawInput;
 				const toolCall: ToolCall = {
 					type: "toolCall",
 					id: encodeResponsesToolCallId(item.call_id, item.id),
 					name: item.name,
-					arguments: { input: rawInput },
+					arguments: { input },
 					customWireName: item.name,
 					...(item.namespace ? { namespace: item.namespace } : {}),
 				};
 				if (block) {
 					// Persist the final input on the stored block, mirroring the function_call branch above.
-					block.arguments = { input: rawInput };
+					block.arguments = { input };
 					if (item.namespace) block.namespace = item.namespace;
 				}
 				endToolCall(
@@ -4735,11 +4773,13 @@ export async function processResponsesStream<TApi extends Api>(
 			recordResponsesInputTransformations(output, response?.input_transformations);
 			calculateCost(model, output.usage, output.timestamp);
 			applyProviderReportedCost(model, output.usage, response?.usage);
+			const echo = (response as { service_tier?: unknown } | undefined)?.service_tier;
 			output.serviceTier = applyOpenAIResponsesServiceTierCost(
 				model,
 				output.usage,
-				(response as { service_tier?: unknown } | undefined)?.service_tier,
+				echo,
 				options?.requestServiceTier,
+				output.serviceTier,
 			);
 			output.stopReason = mapOpenAIResponsesStopReason(response?.status);
 			const nativeError = getNativeFinishReasonError(

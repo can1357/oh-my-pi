@@ -29,6 +29,7 @@ import {
 import { DEFAULT_WEB_SEARCH_TIMEOUT_SECONDS, MAX_WEB_SEARCH_TIMEOUT_SECONDS } from "../web/search/types";
 import { compileModelPatterns } from "../utils/model-patterns";
 import { DEFAULT_USAGE_RESERVE_PCT } from "@oh-my-pi/pi-ai/auth-storage";
+import { configureAgyConversationSweep } from "@oh-my-pi/pi-ai/providers/antigravity-cli/conversation-store";
 import { configureProviderStoreResponses } from "@oh-my-pi/pi-ai/providers/openai-responses-state";
 import { configureCodexAccessPrograms } from "@oh-my-pi/pi-ai/providers/openai-codex/access-programs";
 import { configureProviderMaxInFlightRequests } from "@oh-my-pi/pi-ai/stream";
@@ -1323,6 +1324,23 @@ export const cfgProvidersOpenaiResponsesWebsockets = register({
 	},
 });
 
+/**
+ * Whether omp pass (`stencil` provider) and auth-gateway (`transport: pi-native`) session turns go
+ * through the WebSocket delta tunnel; a refused upgrade falls back to HTTP.
+ */
+export const cfgProvidersDeltaTunnel = register({
+	id: "providers.deltaTunnel",
+	type: "boolean",
+	default: true,
+	ui: {
+		tab: "providers",
+		group: "Protocol",
+		label: "Delta Tunnel",
+		description:
+			"Send omp pass and auth-gateway requests over one WebSocket per session, uploading only what changed since the previous request; falls back to HTTP when the server refuses it",
+	},
+});
+
 export const cfgProvidersOpenaiLiveSteering = register({
 	id: "providers.openaiLiveSteering",
 	type: "boolean",
@@ -1333,6 +1351,19 @@ export const cfgProvidersOpenaiLiveSteering = register({
 		label: "OpenAI Live Steering",
 		description:
 			"Deliver messages typed while a GPT-6 response streams into that response over the Codex WebSocket, instead of waiting for the next tool boundary",
+	},
+});
+
+export const cfgProvidersGeminiStreamToolArguments = register({
+	id: "providers.geminiStreamToolArguments",
+	type: "boolean",
+	default: false,
+	ui: {
+		tab: "providers",
+		group: "Protocol",
+		label: "Gemini Streamed Tool Arguments",
+		description:
+			"Stream Gemini 3+ tool-call arguments as they are generated (Vertex AI, Google AI Ultra). Long calls show progress instead of a silent stream, but fail as malformed far more often",
 	},
 });
 
@@ -1352,6 +1383,14 @@ export const cfgProvidersMuseCodeStoreResponses = register({
 // Process-wide too, so side requests that call `completeSimple`/`streamSimple`
 // directly (titles, commit messages, memories) follow the setting.
 effect(cfgProvidersMuseCodeStoreResponses, enabled => configureProviderStoreResponses({ "muse-code": enabled }));
+
+/** Config-file only: daily deletion of agy conversations untouched for 14 days. */
+export const cfgProvidersAntigravityCliConversationSweep = register({
+	id: "providers.antigravity-cli.conversationSweep",
+	type: "boolean",
+	default: true,
+});
+effect(cfgProvidersAntigravityCliConversationSweep, enabled => configureAgyConversationSweep(enabled));
 
 export const cfgProvidersOpenaiCodexDaybreak = register({
 	id: "providers.openai-codex.daybreak",
@@ -1413,7 +1452,7 @@ export const cfgProvidersCacheWarming = register({
 		group: "Protocol",
 		label: "Cache Warming",
 		description:
-			"Refresh the last request's prompt-cache entry shortly before it expires (Anthropic max_tokens 0 pre-warm, else a one-token replay)",
+			"Refresh the last request's prompt-cache entry shortly before it expires (Anthropic max_tokens 0 pre-warm, else a capped replay)",
 		options: [
 			{ value: "off", label: "Off", description: "Disable cache warming" },
 			{
@@ -1817,25 +1856,6 @@ export function resetWindowModes(provider: "openai-codex" | "anthropic", scope: 
 	}
 	return modes;
 }
-
-export const cfgProviderAppendOnlyContext = register({
-	id: "provider.appendOnlyContext",
-	type: "enum",
-	values: ["auto", "on", "off"] as const,
-	default: "auto",
-	ui: {
-		tab: "providers",
-		group: "Protocol",
-		label: "Append-Only Context",
-		description:
-			"Cache system prompt + tool specs and keep an append-only message log so provider prefix caches (DeepSeek, Xiaomi/SGLang, Anthropic) hit at maximum rate. Auto enables for known prefix-cache providers.",
-		options: [
-			{ value: "auto", label: "Auto", description: "Enable for known prefix-cache providers (recommended)" },
-			{ value: "on", label: "On", description: "Always enable append-only context" },
-			{ value: "off", label: "Off", description: "Disable append-only context" },
-		],
-	},
-});
 
 export const cfgThinkingBudgetsMinimal = register({ id: "thinkingBudgets.minimal", type: "number", default: 1024 });
 

@@ -15,6 +15,19 @@ import type { OpenAICompat } from "@oh-my-pi/pi-catalog/types";
 import { isRecord, tryParseJson } from "@oh-my-pi/pi-utils";
 import type { AssistantMessage } from "../types";
 
+/** Last-resort text on Responses hosts that reject empty reasoning items (#10690). */
+export const SYNTHETIC_REASONING_REPLAY_PLACEHOLDER = "reasoning unavailable";
+
+/** Dot and ellipsis fillers that some chat templates put in otherwise empty fields. */
+export function isDotPlaceholder(text: string): boolean {
+	return /^[.\s…]*$/u.test(text);
+}
+
+/** A wire filler alone must not claim the thinking channel or make a thinking panel visible. */
+export function isReasoningPlaceholder(text: string): boolean {
+	return isDotPlaceholder(text) || text.trim() === SYNTHETIC_REASONING_REPLAY_PLACEHOLDER;
+}
+
 /** `thinkingSignature` marking thinking decoded from Mistral typed content parts. */
 export const MISTRAL_CONTENT_PARTS_SIGNATURE = "mistral-content-parts";
 
@@ -33,6 +46,30 @@ export interface ReasoningDetailsSignature {
 
 export function isReasoningField(value: unknown): value is ReasoningField {
 	return value === "reasoning_content" || value === "reasoning" || value === "reasoning_text";
+}
+
+/**
+ * Encrypted reasoning traces (`rt1.<version>.<base64>`) are one shape SubQ
+ * Savant returns its chain-of-thought in (other requests return plain text):
+ * the `reasoning` fields then carry only the wrapped trace, and sending it
+ * back on an assistant turn makes SubQ decrypt it into the prompt — verified
+ * live twice over: a valid trace grows prompt tokens by exactly its
+ * reasoning-token count, while corrupted or fabricated same-length traces
+ * add zero. The trace is opaque — it must never render as thinking text. A
+ * trace can split across stream deltas, so the prefix form matches every
+ * string that could still become one; held deltas flush as plain thinking as
+ * soon as they stop matching. Shape follows the Vercel AI SDK SubQ provider
+ * (`@ai-sdk/subquadratic`).
+ */
+const ENCRYPTED_REASONING_TRACE = /^rt1\.\d+\.[A-Za-z0-9+/=]+$/;
+const ENCRYPTED_REASONING_TRACE_PREFIX = /^rt1(?:\.(\d*)(?:\.([A-Za-z0-9+/=]*))?)?$/;
+
+export function isEncryptedReasoningTrace(text: string): boolean {
+	return ENCRYPTED_REASONING_TRACE.test(text);
+}
+
+export function isEncryptedReasoningTracePrefix(text: string): boolean {
+	return text === "" || text === "r" || text === "rt" || ENCRYPTED_REASONING_TRACE_PREFIX.test(text);
 }
 
 /** Whether `signature` names the thinking text's source rather than signing it. */

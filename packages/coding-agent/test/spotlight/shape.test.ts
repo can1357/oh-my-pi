@@ -801,6 +801,59 @@ describe("spotlight shaping", () => {
 		expect(out.text).toContain('"gen:rpc": "bun scripts/gen-rpc/index.ts"');
 	});
 
+	it("cuts per-case tables to the hot rows, each under its title and column names, within the window", async () => {
+		// Every table repeats the same long column names, which hold every word the intent names.
+		const columns =
+			"| framework | fps | CPU / frame (ms) | CPU (% of a core) | X server CPU / frame (ms) | interval p50 (ms) | p95 (ms) | p99 (ms) | max (ms) | GPU busy (%) | > 1.5× p50 (%) | > 25 ms (%) | peak PSS (MiB) | launch → first frame (ms) | processes | threads | valid / runs | noisy |";
+		const rule = `| --- |${" ---: |".repeat(17)}`;
+		const cases = ["list", "list-idiomatic", "text", "grid", "anim"];
+		const tables = cases.map((name, c) => ({
+			name,
+			rows: ["StencilKit", "Electron", "GPUI", "Rune"].map((framework, k) => {
+				const cells = Array.from({ length: 17 }, (_, v) => {
+					const x = ((c * 131 + k * 17 + v * 7) % 900) + 10;
+					return `${x}.${v % 10} [${x - 1}–${x + 1}]`;
+				});
+				return `| ${framework} | ${cells.join(" | ")} |`;
+			}),
+		}));
+		const text = [
+			"# ui-bench 2026-12-19 on xeon.internal (unthrottled)",
+			"",
+			"Median [p25–p75] over the valid measured runs; warmups excluded.",
+			"",
+			...tables.flatMap(t => [`## ${t.name}`, "", columns, rule, ...t.rows, ""]),
+		].join("\n");
+		const hot = tables[3].rows[3];
+
+		const out = await shape(bash("cat results.md", text), {
+			ctx: {
+				intent: "Pull the results and read the per-case tables (fps, CPU/frame, memory, launch, noisy/valid flags)",
+			},
+			rank: item => (item === hot ? 1 : item === columns ? 0.9 : item.startsWith("| ") ? 0.5 : 0.1),
+		});
+
+		const shown = out.text.split("\n");
+		expect(shown).toContain(hot);
+		let titled = 0;
+		for (const t of tables) {
+			const rows = t.rows.map(row => shown.indexOf(row)).filter(at => at >= 0);
+			if (!rows.length) continue;
+			titled++;
+			for (const at of rows) {
+				const title = shown.lastIndexOf(`## ${t.name}`, at);
+				expect(title).toBeGreaterThanOrEqual(0);
+				const above = shown.slice(title + 1, at);
+				expect(above.filter(line => line.startsWith("## "))).toEqual([]);
+				expect(above).toContain(columns);
+				expect(above).toContain(rule);
+			}
+		}
+		// Column names never show on their own, and what they cost stays inside the window.
+		expect(shown.filter(line => line === columns)).toHaveLength(titled);
+		expect(out.text.length).toBeLessThan(3_200);
+	});
+
 	it("counts the lines that differ in uniform output by their own shapes", async () => {
 		const lines = Array.from({ length: 1500 }, (_, k) => {
 			const i = k + 1;
@@ -1159,10 +1212,26 @@ describe("spotlight shaping", () => {
 		}
 	});
 
-	it("shapes wide multi-line local :raw reads via window without capping line width, while narrow retries stay whole", async () => {
+	it("shows a :raw read exactly up to ~12k chars, and a wider multi-line one as its verbatim head with the range that reads on", async () => {
 		const lines = Array.from({ length: 120 }, (_, i) => `const entry_${i} = "${"x".repeat(450)}"; // row ${i}`);
 		const state = newShapeState();
-		const first = await shape(
+		// 20 rows of ~480 chars: past the ~3k a picked range stays whole up to, still exact under `:raw`.
+		const rows = lines.slice(40, 60);
+		const exact = await shape(
+			{
+				tool: "read",
+				path: "src/wide.ts:41-60:raw",
+				raw: true,
+				text: rows.join("\n"),
+				read: { path: "src/wide.ts", lines: rows, shown: rows, firstLine: 41, selected: true },
+				cwd: "/nonexistent",
+			},
+			{ state, rank: 0.1 },
+		);
+		expect(exact.text).toBe(rows.join("\n"));
+		expect(exact.steps).toEqual(["none"]);
+
+		const head = await shape(
 			{
 				tool: "read",
 				path: "src/wide.ts:raw",
@@ -1171,28 +1240,13 @@ describe("spotlight shaping", () => {
 				read: { path: "src/wide.ts", lines, shown: lines, firstLine: 1, selected: false },
 				cwd: "/nonexistent",
 			},
-			{ state, rank: item => (item.includes("row 42") ? 1 : 0.05) },
-		);
-		expect(first.steps).toEqual(["window"]);
-		expect(first.text).toContain(lines[42]);
-		expect(first.text).not.toContain("chars: line");
-		expect(first.text.length).toBeLessThan(lines.join("\n").length / 4);
-
-		// A narrow `:raw` retry bringing back hidden lines (≤12k chars) comes back whole.
-		const retryLines = lines.slice(60, 75);
-		const retry = await shape(
-			{
-				tool: "read",
-				path: "src/wide.ts:61-75:raw",
-				raw: true,
-				text: retryLines.join("\n"),
-				read: { path: "src/wide.ts", lines: retryLines, shown: retryLines, firstLine: 61, selected: true },
-				cwd: "/nonexistent",
-			},
 			{ state, rank: 0.1 },
 		);
-		expect(retry.text).toBe(retryLines.join("\n"));
-		expect(retry.steps).toEqual(["none"]);
+		// 24 rows fit in 12k chars (4,789 for rows 0-9, 481 each after); the next 24 fit again.
+		expect(head.steps).toEqual(["raw-truncated"]);
+		expect(head.text).toBe(
+			`${lines.slice(0, 24).join("\n")}\n[:raw truncated at 12000 chars: lines 1-24 of 1-120 shown verbatim. Read on with src/wide.ts:25-48:raw.]`,
+		);
 	});
 
 	it("keeps skills and instruction docs whole on first load and collapses them as seen when reloaded", async () => {

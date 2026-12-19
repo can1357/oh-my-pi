@@ -4,7 +4,7 @@ import { buildSessionTraceFromSnapshots } from "@oh-my-pi/omp-stats/trace";
 import type { SessionTrace } from "@oh-my-pi/omp-stats/types";
 import type { AgentState } from "@oh-my-pi/pi-agent-core";
 import { APP_NAME, isCompiledBinary, isEnoent, VERSION } from "@oh-my-pi/pi-utils";
-import type { SessionEntry, SessionHeader } from "../../session/session-entries";
+import { COMMITTED_HEAD_CUSTOM_TYPE, type SessionEntry, type SessionHeader } from "../../session/session-entries";
 import { SessionManager } from "../../session/session-manager";
 import type { SessionStorage } from "../../session/session-storage";
 import { collectSubSessions, type SubSession } from "../../session/sub-sessions";
@@ -191,11 +191,27 @@ function sessionHeaderForExport(header: SessionHeader | null): SessionHeader | n
 	return exported;
 }
 
+/**
+ * `entries` without replay-only state: a `committed-head` entry holds a full system prompt (workspace
+ * rules, context files, injected memory) for resuming its transcript, not for a viewer. The entry
+ * itself stays, data cleared, so the tree keeps its parent links.
+ */
+function entriesForExport(entries: SessionEntry[]): SessionEntry[] {
+	let exported: SessionEntry[] | undefined;
+	for (let index = 0; index < entries.length; index++) {
+		const entry = entries[index]!;
+		if (entry.type !== "custom" || entry.customType !== COMMITTED_HEAD_CUSTOM_TYPE) continue;
+		exported ??= entries.slice();
+		exported[index] = { ...entry, data: undefined };
+	}
+	return exported ?? entries;
+}
+
 /** Snapshot the session (plus optional agent state) into the JSON shape the viewer renders. */
 export function buildSessionData(sm: SessionManager, state?: AgentState): SessionData {
 	return {
 		header: sessionHeaderForExport(sm.getHeader()),
-		entries: sm.getEntries(),
+		entries: entriesForExport(sm.getEntries()),
 		leafId: sm.getLeafId(),
 		systemPrompt: state?.systemPrompt.join("\n\n"),
 		tools: state?.tools?.map(t => ({ name: t.name, description: t.description })),
@@ -212,7 +228,10 @@ async function collectExportSubSessions(
 		includeCompressed: true,
 		storage,
 	});
-	for (const sub of Object.values(subSessions)) sub.header = sessionHeaderForExport(sub.header);
+	for (const sub of Object.values(subSessions)) {
+		sub.header = sessionHeaderForExport(sub.header);
+		sub.entries = entriesForExport(sub.entries);
+	}
 	return subSessions;
 }
 
