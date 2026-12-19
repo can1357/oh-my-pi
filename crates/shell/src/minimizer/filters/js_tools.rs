@@ -177,13 +177,16 @@ fn filter_prettier(input: &str, exit_code: i32) -> String {
 	let mut saw_check = false;
 	let mut saw_write = false;
 	let mut all_matched = false;
+	let mut lower = String::new();
 
 	for line in input.lines() {
 		let trimmed = line.trim();
 		if trimmed.is_empty() {
 			continue;
 		}
-		let lower = trimmed.to_ascii_lowercase();
+		lower.clear();
+		lower.push_str(trimmed);
+		lower.make_ascii_lowercase();
 		if lower.contains("checking formatting") {
 			saw_check = true;
 			continue;
