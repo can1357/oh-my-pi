@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added `liquid/d1.3` and `liquid/d1.3-ultra` for judgments and search verification ([#21329](https://github.com/can1357/oh-my-pi/issues/21329), [#22696](https://github.com/can1357/oh-my-pi/pull/22696) by [@camjac251](https://github.com/camjac251))
+
 ## [19.8.3] - 2026-12-19
 
 ### Breaking Changes
