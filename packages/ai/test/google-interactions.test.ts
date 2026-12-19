@@ -501,6 +501,21 @@ describe("Gemini Interactions errors", () => {
 		},
 	);
 
+	it("keeps Google's verification link on an account-verification 403 instead of the upgrade copy", async () => {
+		const text =
+			"Your account must be verified before it can continue using the Gemini API. Verify your account at https://aistudio.google.com/verify-account. Learn more at https://aistudio.google.com/docs/verification#verify-account.";
+		const { fetch, captured } = scripted([() => jsonError(403, text, "PERMISSION_DENIED")]);
+
+		const message = await streamGoogleInteractions(hydrogen, userTurn, { apiKey: "k", fetch, ...noWait }).result();
+
+		expect(message.errorStatus).toBe(403);
+		expect(message.errorMessage).toContain("https://aistudio.google.com/verify-account");
+		expect(message.errorMessage).not.toContain("https://ai.dev/ultra");
+		// Account-scoped: the credential is parked for a sibling, not refreshed or invalidated.
+		expect(AIError.is(message.errorId, AIError.Flag.AccountPolicy)).toBe(true);
+		expect(captured.bodies).toHaveLength(1);
+	});
+
 	it("reads an SSE-framed rejection body and denies only the named model", async () => {
 		const body = `event: error\ndata: ${JSON.stringify({
 			error: {
