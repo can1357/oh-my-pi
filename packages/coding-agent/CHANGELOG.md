@@ -40,6 +40,8 @@
 - `bash` and `eval` now honor `tools.artifactSpillThreshold`, `tools.artifactTailBytes` and `tools.artifactTailLines` for their inline output; previously it stayed near 50 KB regardless ([#23172](https://github.com/can1357/oh-my-pi/issues/23172))
 - Resuming or switching to a session recorded under a symlink spelling of the same directory (e.g. `/tmp/x` vs `/private/tmp/x`) no longer rejects the switch or adopts the recorded spelling, so a second ACP `session/load`/`session/resume` with that cwd keeps working ([#23311](https://github.com/can1357/oh-my-pi/issues/23311), ported from [#23316](https://github.com/can1357/oh-my-pi/pull/23316) by [@koeria](https://github.com/koeria))
 - Fixed `omp auth-broker serve` rejecting every client with 401 when two brokers started for the first time at the same moment; concurrent first runs of the auth broker and auth gateway now share one bearer token ([#23062](https://github.com/can1357/oh-my-pi/pull/23062) by [@pasquale95](https://github.com/pasquale95)).
+- Python Eval `wait(handles, raise_errors=False)` now keeps a schema parse failure in that handle's result slot instead of aborting the call, so the other handles' results are returned ([#23389](https://github.com/can1357/oh-my-pi/pull/23389) by [@eggpeat](https://github.com/eggpeat))
+- A `/tan` clone's spills now live in the parent session's local folder, so `local://<N>.log` in the clone returns the clone's own output instead of the parent's unrelated file or an error ([#23362](https://github.com/can1357/oh-my-pi/pull/23362) by [@eggpeat](https://github.com/eggpeat))
 
 ### Removed
 
@@ -106,9 +108,6 @@
 - Fixed malformed `edit` calls from GPT models on OpenAI and Codex. If a header follows `@@:find`, `@@:before`, or `@@:after` without the required content, the call now reports which rows are missing rather than treating the header as edit content.
 - Fixed Spotlight incorrectly hiding files as already seen when the agent read or printed them after writing them.
 - Fixed `completion()` failing on the `smol` or `slow` tier without a `modelRoles` entry when the role's preferred default model is unavailable. It now uses the next available model in the role's default list.
-### Fixed
-
-- Python Eval `wait(handles, raise_errors=False)` now keeps a schema parse failure in that handle's result slot instead of aborting the call, so the other handles' results are returned ([#23389](https://github.com/can1357/oh-my-pi/pull/23389) by [@eggpeat](https://github.com/eggpeat))
 
 ## [19.7.1] - 2026-12-17
 
@@ -258,8 +257,6 @@
 ### Removed
 
 - Removed redundant status messages for session creation and resume, navigation, retries, queued sends, cancellations, and other actions already visible in the UI. `/loop`, `/vibe`, and `/precise` now simply confirm that the mode is enabled. Provider and model information for stalled requests remains available in expanded details.
-
-- A `/tan` clone's spills now live in the parent session's local folder, so `local://<N>.log` in the clone returns the clone's own output instead of the parent's unrelated file or an error ([#23362](https://github.com/can1357/oh-my-pi/pull/23362) by [@eggpeat](https://github.com/eggpeat))
 
 ## [19.6.1] - 2026-12-14
 
