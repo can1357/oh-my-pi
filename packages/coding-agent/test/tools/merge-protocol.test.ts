@@ -352,6 +352,18 @@ describe("merge:// extensions", () => {
 		);
 	});
 
+	it("refuses to write MERGE_MSG when no operation is in progress, and never names a message tool", async () => {
+		const root = await initRepo();
+		await commitFiles(root, "base", { "a.txt": "a\n" });
+		const { read, writeMerge } = await toolsFor(root);
+		await expect(writeMerge("merge://message", "stray message\n")).rejects.toThrow(
+			"no merge, rebase, cherry-pick, revert or git am is in progress",
+		);
+		expect(await Bun.file(path.join(root, ".git", "MERGE_MSG")).exists()).toBe(false);
+		const empty = await read("merge://message");
+		expect(empty).not.toContain("message tool");
+	});
+
 	it("previews a rebase commit by commit", async () => {
 		const root = await initRepo();
 		await commitFiles(root, "base", { "s.txt": "one\ntwo\n" });

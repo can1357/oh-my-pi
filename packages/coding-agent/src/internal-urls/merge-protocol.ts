@@ -455,18 +455,29 @@ function normalizePreimage(text: string): string {
 	return `<<<<<<<\n${trim(ours)}\n=======\n${trim(theirs)}\n>>>>>>>`;
 }
 
+/** Operations that carry a pending commit message in `MERGE_MSG`. */
+const MESSAGE_OPERATIONS: Record<string, true> = { merge: true, rebase: true, "cherry-pick": true, revert: true, am: true };
+
 /** `merge://message`: the pending commit message, MERGE_MSG. */
 async function messageResource(
 	url: InternalUrl,
 	repo: VcsGitRepo,
 	signal: AbortSignal | undefined,
 ): Promise<InternalResource> {
-	void signal;
-	const text = await fs.readFile(path.join(repo.info().gitDir, "MERGE_MSG"), "utf8").catch(() => "");
+	const state = await repo.mergeState(signal);
+	if (!state.operation || !MESSAGE_OPERATIONS[state.operation]) {
+		return buildResource(
+			url,
+			"No merge, rebase, cherry-pick, revert or git am is in progress in this checkout, so there is no pending commit message. Preview a merge before running it: merge://preview/<branch>.",
+		);
+	}
+	const text = await Bun.file(path.join(repo.info().gitDir, "MERGE_MSG"))
+		.text()
+		.catch(() => "");
 	if (!text.trim()) {
 		return buildResource(
 			url,
-			"No pending commit message (MERGE_MSG is empty or absent). Write one: the message tool writes it before the continue command.",
+			'No pending commit message (MERGE_MSG is empty or absent). Write one with `write({ path: "merge://message", content })` before the continue command.',
 		);
 	}
 	return buildResource(url, text.replace(/\n$/, ""));
@@ -623,8 +634,20 @@ export class MergeProtocolHandler implements ProtocolHandler {
 		if (_url.rawHost || _url.rawPathname?.replace(/^\/+|\/+$/g, "")) {
 			const target = targetOf(_url);
 			if (target === "message") {
-				const { repo } = requireRepo(context);
-				await fs.writeFile(path.join(repo.info().gitDir, "MERGE_MSG"), content);
+				const { repo, cwd } = requireRepo(context);
+				const state = await repo.mergeState(context?.signal);
+				// A stray MERGE_MSG becomes the next commit's template, so only an
+				// operation already in progress may write one.
+				if (!state.operation || !MESSAGE_OPERATIONS[state.operation]) {
+					throw new ToolError(
+						"merge://message: no merge, rebase, cherry-pick, revert or git am is in progress in this checkout — refusing to write MERGE_MSG, which git would reuse as the next commit's template.",
+					);
+				}
+				await withRepoLock(
+					cwd,
+					() => Bun.write(path.join(repo.info().gitDir, "MERGE_MSG"), content),
+					context?.signal,
+				);
 				return {
 					content: [{ type: "text", text: "Wrote the pending commit message (MERGE_MSG)." }],
 					details: {},
