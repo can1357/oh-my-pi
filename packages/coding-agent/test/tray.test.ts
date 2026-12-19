@@ -600,10 +600,10 @@ describe("tray items", () => {
 			item.item === "agent" && item.waiting ? true : undefined,
 		]);
 		expect(faces).toEqual([
-			["Waiter", "running", true],
-			["Worker", "running", undefined],
-			["Between", "running", undefined],
 			["Revived", "running", undefined],
+			["Between", "running", undefined],
+			["Worker", "running", undefined],
+			["Waiter", "running", true],
 		]);
 	});
 
@@ -767,7 +767,7 @@ describe("tray items", () => {
 		it("lets go of the frame it read mid-run once a session switch drops the agent's row, keeping its Tape", async () => {
 			const run = running();
 			try {
-				expect(run.read().cards).toEqual([`agent:${ID}:running`, "agent:Live:running"]);
+				expect(run.read().cards).toEqual(["agent:Live:running", `agent:${ID}:running`]);
 				run.end();
 				// A session switch resets the observer registry, as the mode's `resetObserverRegistry` does; the
 				// tray's memory stays, and the agent goes to the done card.
@@ -785,7 +785,7 @@ describe("tray items", () => {
 		it("lets go of the frame it read mid-run while pinned agents are off, keeping its card and Tape for when they are on", async () => {
 			const run = running();
 			try {
-				expect(run.read().cards).toEqual([`agent:${ID}:running`, "agent:Live:running"]);
+				expect(run.read().cards).toEqual(["agent:Live:running", `agent:${ID}:running`]);
 				run.end();
 				run.f.showAgents = false;
 				expect(run.read().cards).toEqual([]);
@@ -804,7 +804,7 @@ describe("tray items", () => {
 			const tray = feedTray({ ...host(run.f), input: run.input });
 			try {
 				tray.feed.refresh();
-				expect(cardFaces(tray.feed.items)).toEqual([`agent:${ID}:running`, "agent:Live:running"]);
+				expect(cardFaces(tray.feed.items)).toEqual(["agent:Live:running", `agent:${ID}:running`]);
 				// Hidden, then a session switch resets the observer registry mid-run; the run's end makes a new
 				// row without its frames, and nothing builds the tray meanwhile.
 				tray.feed.release();
