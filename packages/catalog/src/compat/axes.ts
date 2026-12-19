@@ -12,7 +12,6 @@
 import { isRecord } from "@oh-my-pi/pi-utils/type-guards";
 import { STANDARD_EFFORTS, type StandardEffort, THINKING_EFFORTS } from "../effort";
 import { MODEL_KINDS, SAMPLING_PARAMETER_NAMES, type ThinkingControlMode } from "../types";
-import { FACTORY_DROID_UPSTREAMS } from "../wire/factory-droid";
 
 /** Value shape a directive accepts (see `rules/README.md`). */
 export type AxisShape = "scalar" | "array" | "object";
@@ -29,7 +28,6 @@ export type CompatRecordName =
 	| "devin"
 	| "google"
 	| "google-interactions"
-	| "request"
 	| "ollama";
 
 /** One axis definition: resolved key, namespace, shape, and applicability. */
@@ -99,38 +97,6 @@ function wire(
  * blocks.
  */
 export const AXES: Readonly<Record<string, AxisDef>> = {
-	// Selected-route request shaping, resolved alongside shared adapter compat.
-	"completions-reasoning-mode": wire("completionsReasoningMode", ["request"], "scalar", [
-		"none",
-		"effort",
-		"opt-in",
-		"forced-on",
-	]),
-	"completions-reasoning-history": wire("completionsReasoningHistory", ["request"], "scalar", [
-		"omit",
-		"preserved",
-		"interleaved",
-	]),
-	"completions-allow-missing-thinking": wire("completionsAllowMissingThinking", ["request"]),
-	"anthropic-thinking": wire("anthropicThinking", ["request"], "scalar", [
-		"adaptive",
-		"adaptive-summarized",
-		"budget-interleaved",
-		"budget-effort",
-	]),
-	"anthropic-tool-streaming-beta": wire("anthropicToolStreamingBeta", ["request"]),
-	"openai-platform-header": wire("openaiPlatformHeader", ["request"]),
-	"responses-cache-retention": wire("responsesCacheRetention", ["request"]),
-	"responses-verbosity": wire("responsesVerbosity", ["request"], "scalar", ["low"]),
-	"responses-service-tier": wire("responsesServiceTier", ["request"], "scalar", ["priority", "ultrafast"]),
-	"responses-parallel-tool-calls": wire("responsesParallelToolCalls", ["request"]),
-	"responses-safety-identifier": wire("responsesSafetyIdentifier", ["request"]),
-	"responses-tool-choice-auto": wire("responsesToolChoiceAuto", ["request"]),
-	"routing-session-lock": wire("routingSessionLock", ["request"]),
-	"google-thinking": wire("googleThinking", ["request"], "scalar", ["level", "level-medium"]),
-	"google-omit-sampling": wire("googleOmitSampling", ["request"]),
-	"google-pin-max-output-tokens": wire("googlePinMaxOutputTokens", ["request"]),
-	"google-native-replay": wire("googleNativeReplay", ["request"]),
 	// ── wire: OpenAI-compatible surfaces (chat completions + Responses) ──
 	"allows-synthetic-reasoning-content-for-tool-calls": wire("allowsSyntheticReasoningContentForToolCalls", OAI),
 	"always-send-max-tokens": wire("alwaysSendMaxTokens", OAI),
@@ -266,16 +232,13 @@ export const AXES: Readonly<Record<string, AxisDef>> = {
 	"allow-anthropic-header-overrides": wire("allowAnthropicHeaderOverrides", ["anthropic"]),
 	"disable-adaptive-thinking": wire("disableAdaptiveThinking", ["anthropic"]),
 	"disable-strict-tools": wire("disableStrictTools", ["anthropic"]),
-	"between-tools-effort": wire("betweenToolsEffort", ["anthropic"], "scalar", ["low", "medium", "high"]),
 	"disabled-thinking": wire("disabledThinking", ["anthropic", "bedrock"], "scalar", [
 		"omit",
 		"disabled",
 		"adaptive",
 		"between-tools",
 	]),
-	"effort-beta": wire("effortBeta", ["anthropic"]),
 	"escape-builtin-tool-names": wire("escapeBuiltinToolNames", ["anthropic"]),
-	"extended-cache-ttl-beta": wire("extendedCacheTtlBeta", ["anthropic"]),
 	"fast-mode": wire("fastMode", ["anthropic"]),
 	"first-party-provider": wire("firstPartyProvider", ["anthropic"]),
 	"honors-claude-code-beta-kill-switch": wire("honorsClaudeCodeBetaKillSwitch", ["anthropic"]),
@@ -769,70 +732,6 @@ export const AXES: Readonly<Record<string, AxisDef>> = {
 	priority: { key: "priority", set: "catalog", shape: "scalar" },
 	"service-tier-cost": { key: "serviceTierCost", set: "catalog", shape: "object" },
 	"time-based-cost": { key: "timeBased", set: "catalog", shape: "object" },
-
-	// ── catalog: routed-subscription registry ──
-	// A gateway whose proxy fans one model out to several upstreams (Factory
-	// Droid). Consumed through `./factory-droid`; `api-routes` picks the wire
-	// and `quota-tiers` the billing pool.
-	/** Ordered upstream rotation; the first entry is the default `x-api-provider`. */
-	"upstream-rotation": { key: "upstreamRotation", set: "catalog", shape: "array", values: FACTORY_DROID_UPSTREAMS },
-	/**
-	 * Upstreams eligible to serve one inference region. The provider-wide rule
-	 * is the upstream serving table; a model rule replaces it (the native
-	 * region override), and a bare directive means the region never serves it.
-	 */
-	"region-upstreams-global": {
-		key: "regionUpstreamsGlobal",
-		set: "catalog",
-		shape: "array",
-		values: FACTORY_DROID_UPSTREAMS,
-		emptyArray: true,
-	},
-	"region-upstreams-us": {
-		key: "regionUpstreamsUs",
-		set: "catalog",
-		shape: "array",
-		values: FACTORY_DROID_UPSTREAMS,
-		emptyArray: true,
-	},
-	"region-upstreams-eu": {
-		key: "regionUpstreamsEu",
-		set: "catalog",
-		shape: "array",
-		values: FACTORY_DROID_UPSTREAMS,
-		emptyArray: true,
-	},
-	/** EU inference limits (`context-window`, `max-tokens`) where the region narrows the default. */
-	"region-limits-eu": { key: "regionLimitsEu", set: "catalog", shape: "object" },
-	/**
-	 * Subscription credit rates: `input` is the per-token credit weight shown
-	 * as the model's multiplier; `output` and `cache-read` multiply it. An
-	 * `effective-rates` block of dated cards overwrites them from each card's
-	 * `effective-from`, as on `cost-patch`.
-	 */
-	"credit-rates": { key: "creditRates", set: "catalog", shape: "object" },
-	/**
-	 * List price borrowed from a bundled catalog row: provider id, then the
-	 * row id when it differs from the model's own. Absent means no list price.
-	 */
-	"list-price-from": { key: "listPriceFrom", set: "catalog", shape: "array" },
-	/** Provider family whose live routing defaults apply to the model. */
-	"routing-family": {
-		key: "routingFamily",
-		set: "catalog",
-		shape: "scalar",
-		values: ["anthropic", "openai", "google", "factory", "xai"],
-	},
-	/** Other ids organization policy may use for the model. */
-	"policy-aliases": { key: "policyAliases", set: "catalog", shape: "array" },
-	/**
-	 * Account gates: `feature-flag` must be on to list the model,
-	 * `deprecation-flag` hides it once on, `requires-explicit-opt-in` hides it
-	 * without an org policy, and `base-variant` marks a fast tier of that model.
-	 */
-	entitlement: { key: "entitlement", set: "catalog", shape: "object" },
-	/** The native default when the caller picks no effort is thinking off. */
-	"default-reasoning-off": { key: "defaultReasoningOff", set: "catalog", shape: "scalar", values: [true, false] },
 };
 
 /** Records applicable to each API family; used by `resolve.ts` when applying wire axes. */
