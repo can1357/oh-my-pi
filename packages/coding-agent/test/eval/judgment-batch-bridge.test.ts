@@ -11,6 +11,7 @@ import { executeJs } from "../../src/eval/js/executor";
 import {
 	type JudgmentBatchItem,
 	type JudgmentBatchStatus,
+	parseJudgmentBatchRetries,
 	releaseJudgmentBatches,
 	runEvalJudgmentBatch,
 } from "../../src/eval/judgment-batch-bridge";
@@ -41,6 +42,8 @@ const YES = { tests: { type: "bool", bool: 1 } } as const;
 const NO = { tests: { type: "bool", bool: 0 } } as const;
 /** Billed amount per mocked judgment attempt; batches sum it into `status().cost`. */
 const REPLY_COST = 0.001;
+/** Batches a session may hold at once; the documented limit in `help://eval/judge`. */
+const SESSION_BATCH_CAP = 32;
 
 const managers = new Set<AsyncJobManager>();
 
@@ -180,6 +183,34 @@ describe("judge_batch bridge", () => {
 		{
 			args: { op: "create", items: [{ key: "a", state: "x" }], images: { unknown: [IMAGE_ONE] } },
 			error: "images must be provided on each item",
+		},
+		{
+			args: { op: "create", items: Array.from({ length: 10_001 }, (_, key) => ({ key, state: "x" })) },
+			error: "items must not exceed 10000",
+		},
+		{
+			args: {
+				op: "create",
+				items: [
+					{ key: 1, state: "x" },
+					{ key: "1", state: "y" },
+				],
+			},
+			error: 'item keys 1 and "1" collide',
+		},
+		{
+			args: {
+				op: "create",
+				items: [
+					{ key: "1", state: "x" },
+					{ key: 1, state: "y" },
+				],
+			},
+			error: 'item keys "1" and 1 collide',
+		},
+		{
+			args: { op: "create", items: [{ key: "a", state: "x" }], retries: 6 },
+			error: "retries must be an integer between 0 and 5",
 		},
 	])("validates before starting: $error", async ({ args, error }) => {
 		const spy = vi.spyOn(ai, "completeSimple");
@@ -356,6 +387,125 @@ describe("judge_batch bridge", () => {
 		releaseJudgmentBatches("Main", "sess-a");
 		await expect(status(first, created.id)).rejects.toThrow(unknown);
 	});
+
+	it.each([0, 1, 5])("accepts retries of %i", count => {
+		expect(parseJudgmentBatchRetries(count)).toBe(count);
+	});
+
+	it.each([-1, 6, 1.5, "2", null, Number.NaN])("rejects retries of %p", value => {
+		expect(() => parseJudgmentBatchRetries(value)).toThrow("retries must be an integer between 0 and 5");
+	});
+
+	it("defaults omitted retries to one retry", () => {
+		expect(parseJudgmentBatchRetries(undefined)).toBe(1);
+	});
+
+	it("frees a slot at the session cap by evicting a finished batch that was read in full", async () => {
+		mockJudge({});
+		const { session } = makeSession({ jobs: false });
+		const ids: string[] = [];
+		for (let index = 0; index < SESSION_BATCH_CAP; index++) {
+			const created = await create(session, ["state-a"], { retries: 0 });
+			ids.push(created.id);
+			// The first drain reads the item; the second waits out the run and marks the batch read.
+			await drain(session, created.id, 5_000);
+			await drain(session, created.id, 5_000);
+		}
+		const extra = await create(session, ["state-a"], { retries: 0 });
+
+		await expect(status(session, ids[0])).rejects.toThrow(`unknown judge_batch "${ids[0]}"`);
+		expect(await status(session, ids[1])).toMatchObject({ id: ids[1] });
+		expect(await status(session, extra.id)).toMatchObject({ id: extra.id });
+	});
+
+	it("keeps a finished mixed batch at the session cap until both results() and failed() were read", async () => {
+		const gate = Promise.withResolvers<string>();
+		mockJudge({ "state-gated": gate.promise, "state-a": "tests: yes", "state-b": "I cannot decide." });
+		const { session, manager } = makeSession();
+		const read = (op: "results" | "failed", id: string) => runEvalJudgmentBatch({ op, id }, { session });
+		try {
+			const mixed = await create(session, ["state-a", "state-b"], { retries: 0 });
+			// Settle the batch without reading it: awaiting the job never marks a batch read.
+			await Promise.allSettled([manager?.getJob(mixed.id)?.promise]);
+			expect(await status(session, mixed.id)).toMatchObject({ done: 2, failed: 1, running: false });
+			for (let index = 1; index < SESSION_BATCH_CAP; index++) {
+				await create(session, ["state-gated"], { retries: 0 });
+			}
+			const full = `Too many judge_batch runs in session (limit ${SESSION_BATCH_CAP})`;
+
+			await expect(create(session, ["state-a"], { retries: 0 })).rejects.toThrow(full);
+			await read("results", mixed.id);
+			// Successes were read, but the failure was not: the batch is still unread and must survive.
+			await expect(create(session, ["state-a"], { retries: 0 })).rejects.toThrow(full);
+			expect(await status(session, mixed.id)).toMatchObject({ id: mixed.id });
+
+			await read("failed", mixed.id);
+			await create(session, ["state-gated"], { retries: 0 });
+			await expect(status(session, mixed.id)).rejects.toThrow(`unknown judge_batch "${mixed.id}"`);
+		} finally {
+			gate.resolve("tests: no");
+		}
+	});
+
+	it("returns a caller key of __proto__ as an own property of results() and failed()", async () => {
+		mockJudge({ "state-a": "tests: yes", "state-b": "I cannot decide." });
+		const { session } = makeSession({ jobs: false });
+		const created = await createItems(
+			session,
+			[
+				{ key: "__proto__", state: "state-a" },
+				{ key: "ok", state: "state-a" },
+			],
+			{ retries: 0 },
+		);
+		const failing = await createItems(session, [{ key: "__proto__", state: "state-b" }], { retries: 0 });
+		await drain(session, created.id, 5_000);
+		await drain(session, failing.id, 5_000);
+
+		const { results } = (await runEvalJudgmentBatch({ op: "results", id: created.id }, { session })) as {
+			results: Record<string, unknown>;
+		};
+		expect(Object.keys(results).sort()).toEqual(["__proto__", "ok"]);
+		expect(Object.getOwnPropertyDescriptor(results, "__proto__")?.value).toEqual(YES);
+		const { failed } = (await runEvalJudgmentBatch({ op: "failed", id: failing.id }, { session })) as {
+			failed: Record<string, string>;
+		};
+		expect(Object.keys(failed)).toEqual(["__proto__"]);
+		expect(Object.getOwnPropertyDescriptor(failed, "__proto__")?.value).toContain('judgment "tests"');
+	});
+
+	it("refuses a create at the session cap while no batch is finished and read; a rejected create evicts nothing", async () => {
+		const gate = Promise.withResolvers<string>();
+		mockJudge({ "state-gated": gate.promise, "state-a": "tests: yes" });
+		const { session } = makeSession({ jobs: false });
+		try {
+			const finished = await create(session, ["state-a"], { retries: 0 });
+			await drain(session, finished.id, 5_000);
+			await drain(session, finished.id, 5_000);
+			const running: string[] = [];
+			for (let index = 1; index < SESSION_BATCH_CAP; index++) {
+				running.push((await create(session, ["state-gated"], { retries: 0 })).id);
+			}
+
+			// Invalid arguments fail before capacity is touched: the finished, fully read batch survives.
+			await expect(create(session, ["state-a"], { retries: 6 })).rejects.toThrow("retries must be an integer");
+			expect(await status(session, finished.id)).toMatchObject({ id: finished.id, running: false });
+
+			// A valid create takes that batch's slot.
+			const replacement = await create(session, ["state-gated"], { retries: 0 });
+			await expect(status(session, finished.id)).rejects.toThrow(`unknown judge_batch "${finished.id}"`);
+
+			// Every slot is now running: nothing may be evicted, so the create is refused.
+			await expect(create(session, ["state-a"], { retries: 0 })).rejects.toThrow(
+				`Too many judge_batch runs in session (limit ${SESSION_BATCH_CAP})`,
+			);
+			for (const id of [...running, replacement.id]) {
+				expect(await status(session, id)).toMatchObject({ id, running: true });
+			}
+		} finally {
+			gate.resolve("tests: no");
+		}
+	});
 });
 
 describe("judgeBatch() JS runtime", () => {
@@ -414,7 +564,8 @@ async function runPythonJudgeBatchInSubprocess(tempDir: TempDir): Promise<Python
 		"second = await b.drain(timeout=30)",
 		"items = sorted(first + second, key=lambda kv: kv[0])",
 		"single = await judge('write tests', Q)",
-		`image_batch = judge_batch({1.0: "image-float-one", "1": "image-string-one", 1.25: "image-fractional", 2.5: "image-invalid"}, Q, images={1.0: [${JSON.stringify(IMAGE_ONE)}], "1": [${JSON.stringify(IMAGE_TWO)}], 1.25: [${JSON.stringify(IMAGE_TWO)}], 2.5: "not an image list"}, retries=0)`,
+		// Keys that differ once stringified: `1.0` and `"1"` collide as `1`, so the numeric-looking string key is `"1.0"`.
+		`image_batch = judge_batch({1.0: "image-float-one", "1.0": "image-string-one", 1.25: "image-fractional", 2.5: "image-invalid"}, Q, images={1.0: [${JSON.stringify(IMAGE_ONE)}], "1.0": [${JSON.stringify(IMAGE_TWO)}], 1.25: [${JSON.stringify(IMAGE_TWO)}], 2.5: "not an image list"}, retries=0)`,
 		"image_items = [entry async for entry in image_batch.drain_iter(timeout=30)]",
 		"image_results = {repr(k): [i.ok, i.answers or i.error] for k, i in image_items}",
 		"image_batch.close()",
@@ -516,7 +667,7 @@ describe("judge_batch() Python prelude", () => {
 			single: YES,
 			image_items: {
 				"1": [true, YES],
-				"'1'": [true, YES],
+				"'1.0'": [true, YES],
 				"1.25": [true, YES],
 				"2.5": [false, 'images for input "2.5" must be an array of paths or image attachments'],
 			},

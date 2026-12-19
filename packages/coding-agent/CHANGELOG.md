@@ -5,9 +5,11 @@
 ### Changed
 
 - Eval completion handles, judgment batches, and workpools are now isolated per session so sessions sharing an agent id cannot see each other's handles, batches, or pools; `WorkPoolRegistry.getForSession` replaces `WorkPoolRegistry.get`.
+- `judge_batch()` now caps `retries` at 0–5, items at 10,000 per batch, and active/unread batches at 32 per session (evicting only finished batches whose results and failures have been read).
 
 ### Fixed
 
+- `judge_batch()` now rejects item keys that collide when converted to strings (such as `1` and `"1"`) and stores `results()`/`failed()` entries on null-prototype objects so `"__proto__"` stays an own property.
 - `edit` now refuses an apply_patch `*** Add File:` of a remote URL (such as `ssh://`) when the header is indented, ends in stray whitespace such as `\r`, or the patch is wrapped in a `<<EOF` heredoc
 - Edit previews now list the files of an apply_patch payload wrapped in `<<EOF` … `EOF` or with an indented first file header, and no longer list a header-shaped context line inside an update as a file ([#22852](https://github.com/can1357/oh-my-pi/pull/22852) by [@pasquale95](https://github.com/pasquale95))
 - Dialogs that give their keys to a list or field inside them no longer stop responding when that part is redrawn, e.g. `/mcp add <name>` after picking a transport, or the Agent Hub transcript viewer after its agent goes away ([#22844](https://github.com/can1357/oh-my-pi/pull/22844) by [@JustasMasiulis](https://github.com/JustasMasiulis))

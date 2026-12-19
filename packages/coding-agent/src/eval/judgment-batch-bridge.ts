@@ -41,7 +41,7 @@ import {
 export const EVAL_JUDGMENT_BATCH_BRIDGE_NAME = "__judge_batch__";
 
 /** Default per-item retry budget; a retry re-walks the whole judge chain. */
-const DEFAULT_RETRIES = 1;
+export const DEFAULT_BATCH_RETRIES = 1;
 /** Progress is reported to the async job at most this often. */
 const PROGRESS_INTERVAL_MS = 1_000;
 /**
@@ -120,14 +120,27 @@ function isBatchKey(value: unknown): value is BatchKey {
 	return (typeof value === "string" && value.length > 0) || (typeof value === "number" && Number.isFinite(value));
 }
 
+const MAX_BATCH_ITEMS = 10_000;
+/** Upper bound on per-item retries for a judgment batch. */
+export const MAX_BATCH_RETRIES = 5;
+const MAX_BATCHES_PER_SESSION = 32;
+
 function parseItems(value: unknown): BatchInput[] {
 	if (!Array.isArray(value)) throw invalid("items must be an array of { key, state }");
 	if (value.length === 0) throw invalid("items must not be empty");
-	const seen = new Set<BatchKey>();
+	if (value.length > MAX_BATCH_ITEMS) throw invalid(`items must not exceed ${MAX_BATCH_ITEMS}`);
+	// Results and failures are keyed by `String(key)`, so `1` and "1" would silently overwrite each other there.
+	const seen = new Map<string, BatchKey>();
 	return value.map((entry, index) => {
 		if (!isRecord(entry) || !isBatchKey(entry.key)) throw invalid(`item ${index} needs a string or number key`);
-		if (seen.has(entry.key)) throw invalid(`duplicate item key ${JSON.stringify(entry.key)}`);
-		seen.add(entry.key);
+		const label = String(entry.key);
+		const previous = seen.get(label);
+		if (previous !== undefined) {
+			if (previous === entry.key) throw invalid(`duplicate item key ${JSON.stringify(entry.key)}`);
+			const pair = `${JSON.stringify(previous)} and ${JSON.stringify(entry.key)}`;
+			throw invalid(`item keys ${pair} collide (keys are compared as strings)`);
+		}
+		seen.set(label, entry.key);
 		const input: BatchInput = { key: entry.key, state: parseState(entry.state) };
 		if (Object.hasOwn(entry, "images")) {
 			if (Array.isArray(entry.images)) {
@@ -148,11 +161,20 @@ function parseCount(value: unknown, name: string, fallback: number, max = Number
 	return Math.min(value, max);
 }
 
+/** Validate and normalize a batch `retries` option. */
+export function parseJudgmentBatchRetries(value: unknown): number {
+	if (value === undefined) return DEFAULT_BATCH_RETRIES;
+	if (typeof value !== "number" || !Number.isInteger(value) || value < 0 || value > MAX_BATCH_RETRIES) {
+		throw invalid(`retries must be an integer between 0 and ${MAX_BATCH_RETRIES}`);
+	}
+	return value;
+}
+
 function parseBatchOptions(args: Record<string, unknown>, total: number): BatchOptions {
 	const concurrency = parseCount(args.concurrency, "concurrency", EVAL_HANDLE_CONCURRENCY, EVAL_HANDLE_CONCURRENCY);
 	return {
 		concurrency: concurrency > 0 ? concurrency : EVAL_HANDLE_CONCURRENCY,
-		retries: parseCount(args.retries, "retries", DEFAULT_RETRIES),
+		retries: parseJudgmentBatchRetries(args.retries),
 		minOk: parseCount(args.minOk, "minOk", 1, total),
 	};
 }
@@ -194,6 +216,8 @@ export class JudgmentBatch {
 	#lastProgressAt = 0;
 	#lastEventAt = 0;
 	#eventTimer: NodeJS.Timeout | undefined;
+	#resultsRead = false;
+	#failuresRead = false;
 
 	constructor(
 		session: ToolSession,
@@ -269,6 +293,17 @@ export class JudgmentBatch {
 	}
 
 	/**
+	 * Whether the batch may be evicted to make room: settled with every
+	 * non-empty bucket (successes, failures) already read by the caller. A
+	 * running batch, or one with unread results or failures, is never drained.
+	 */
+	isDrained(): boolean {
+		if (this.#running) return false;
+		const succeeded = this.#settled.length - this.#failed;
+		return (succeeded === 0 || this.#resultsRead) && (this.#failed === 0 || this.#failuresRead);
+	}
+
+	/**
 	 * Items settled since the previous drain. Waits up to `timeoutMs` for at
 	 * least one new item, then up to {@link DRAIN_COALESCE_MS} more (never past
 	 * `timeoutMs`) so near-simultaneous settles return together; returns `[]` on
@@ -287,21 +322,28 @@ export class JudgmentBatch {
 		if (this.#cursor < this.#settled.length) {
 			const items = this.#settled.slice(this.#cursor);
 			this.#cursor = this.#settled.length;
+			// `items` carries every outcome, so a fully drained, settled batch has been read in full.
+			if (!this.#running && this.#error === undefined) this.#markAllRead();
 			return items;
 		}
-		if (!this.#running && this.#error !== undefined) throw new ToolError(this.#error);
+		if (!this.#running) {
+			this.#markAllRead();
+			if (this.#error !== undefined) throw new ToolError(this.#error);
+		}
 		return [];
 	}
 
 	results(): Record<string, Record<string, CellAnswer>> {
-		const out: Record<string, Record<string, CellAnswer>> = {};
+		const out = Object.create(null) as Record<string, Record<string, CellAnswer>>;
 		for (const item of this.#settled) if (item.answers) out[String(item.key)] = item.answers;
+		if (!this.#running) this.#resultsRead = true;
 		return out;
 	}
 
 	failed(): Record<string, string> {
-		const out: Record<string, string> = {};
+		const out = Object.create(null) as Record<string, string>;
 		for (const item of this.#settled) if (item.error !== undefined) out[String(item.key)] = item.error;
+		if (!this.#running) this.#failuresRead = true;
 		return out;
 	}
 
@@ -311,6 +353,11 @@ export class JudgmentBatch {
 		this.#controller.abort(new ToolError("judge_batch cancelled"));
 		this.#session.asyncJobManager?.cancel(this.id, { ownerId: this.ownerId });
 		return true;
+	}
+
+	#markAllRead(): void {
+		this.#resultsRead = true;
+		this.#failuresRead = true;
 	}
 
 	/**
@@ -539,15 +586,33 @@ export async function runEvalJudgmentBatch(
 	switch (args.op) {
 		case "create": {
 			if (Object.hasOwn(args, "images")) throw invalid("images must be provided on each item");
+			// Validate before touching capacity: a rejected create must never evict an existing batch.
 			const items = parseItems(args.items);
 			const questions = parseQuestions(args.questions);
-			const batch = new JudgmentBatch(
-				session,
-				items,
-				questions,
-				parseBatchOptions(args, items.length),
-				parseIntent(args.intent),
-			);
+			const batchOptions = parseBatchOptions(args, items.length);
+			const intent = parseIntent(args.intent);
+			const owner = ownerOf(session);
+			const scope = resolveSessionHandleScope(session);
+			let sessionBatchCount = 0;
+			let oldestDrainedId: string | undefined;
+			for (const [existingId, existingBatch] of batches) {
+				if (existingBatch.ownerId === owner && existingBatch.sessionScope === scope) {
+					sessionBatchCount += 1;
+					if (existingBatch.isDrained() && oldestDrainedId === undefined) {
+						oldestDrainedId = existingId;
+					}
+				}
+			}
+			if (sessionBatchCount >= MAX_BATCHES_PER_SESSION) {
+				if (oldestDrainedId !== undefined) {
+					batches.delete(oldestDrainedId);
+				} else {
+					throw new ToolError(
+						`Too many judge_batch runs in session (limit ${MAX_BATCHES_PER_SESSION}) and none is finished and fully read; read results()/failed()/drain() or close() a batch to free a slot`,
+					);
+				}
+			}
+			const batch = new JudgmentBatch(session, items, questions, batchOptions, intent);
 			batches.set(batch.id, batch);
 			batch.start();
 			return batch.status();

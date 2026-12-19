@@ -41,7 +41,8 @@ await judgeBatch(states, questions, { intent?, concurrency?, retries?, minOk?, i
     Images accept local paths or embedded `ImageContent`; batch attachments map each state key to its list (array inputs use zero-based index keys).
     Image requests skip candidates without image support, never silently drop images, and fail if no compatible judge remains.
     Same `questions` over every state (`{key: state}` or a list keyed by index), run and owned by the host — it outlives the cell.
-    - `concurrency` is capped at 32.
+    - `concurrency` is capped at 32; `retries` is 0–5; a batch holds at most 10,000 items, with distinct keys (`1` and `"1"` collide).
+    - A session keeps at most 32 batches: a finished batch frees its slot once read in full — `drain()` to the end, `close()`, or `results()` and `failed()` both when it has successes and failures (one alone suffices when all items succeeded or all failed); a new batch fails while all 32 are running or unread.
     - `intent` is an optional nonempty progress/job label (default `"Judging"`).
     Returns at once; pull settled items in bounded slices across cells:
     - `await b.drain(timeout?)` (seconds; omitted waits for the next item) → {% if py %}`[(key, item)]`{% else %}`[[key, item]]`{% endif %} settled since the last drain
