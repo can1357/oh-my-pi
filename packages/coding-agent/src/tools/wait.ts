@@ -331,6 +331,21 @@ function waitedJobs(jobs: readonly AsyncJob[]): AsyncJob[] {
 	return jobs.filter(job => stillRunning(job) || waveHeld(job, now));
 }
 
+/**
+ * The jobs `ownerId` owns that a wait can wait on: all but the one running the call that issued it
+ * (`caller`, the issuing call's `parentToolCallId`: a backgrounded eval cell's bridged `wait`, a command's
+ * `wait` tool command). That job settles only once the wait returns, and watching it would suppress its
+ * delivery, so it would stop holding its owner's run while it still runs.
+ */
+function waitableJobs(
+	manager: AsyncJobManagerApi,
+	ownerId: string | undefined,
+	caller: string | undefined,
+): AsyncJob[] {
+	const jobs = manager.getAllJobs({ ownerId });
+	return caller === undefined ? jobs : jobs.filter(job => job.toolCallId !== caller);
+}
+
 /** One promise per running job; a wave member's settles once it leaves its wave (see {@link leftWave}). */
 function settleLegs(jobs: readonly AsyncJob[]): Promise<void>[] {
 	return jobs.filter(stillRunning).map(job =>
@@ -495,6 +510,7 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 		// was not handed over by this call (#16052).
 		const callStartedAt = Date.now();
 		const manager = this.session.asyncJobManager;
+		const caller = context?.parentToolCallId;
 		const settledAtEntry = manager ? settledJobIds(manager, senderId) : undefined;
 
 		const handOff = messaging && handOffMail(messaging);
@@ -530,7 +546,7 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 			// A result that lands while the daemon is still being reached ends the wait without it (#16303).
 			const reportAbort = new AbortController();
 			const settled = manager
-				? [nextReport(() => manager.getAllJobs({ ownerId: senderId }), reportAbort.signal)]
+				? [nextReport(() => waitableJobs(manager, senderId, caller), reportAbort.signal)]
 				: [];
 			try {
 				await awaitRefresh(Promise.race([refresh, ...settled]));
@@ -544,7 +560,7 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 				return interruptedResult();
 			}
 		}
-		const waited = manager ? waitedJobs(manager.getAllJobs({ ownerId: senderId })) : [];
+		const waited = manager ? waitedJobs(waitableJobs(manager, senderId, caller)) : [];
 		const jobs = waited.filter(stillRunning);
 		// Taken now: in-process rows are live objects, so a job settling mid-wait would read as held by the end.
 		const heldAtEntry = new Set(waited.filter(job => !stillRunning(job)).map(job => job.id));
