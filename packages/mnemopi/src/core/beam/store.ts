@@ -164,14 +164,13 @@ function invalidateCaches(beam: BeamMemoryState): void {
 
 /** The oldest row of this session holding exactly `content`, found through `idx_wm_session_content`. */
 function findDuplicate(beam: BeamMemoryState, content: string): string | null {
-	using statement = beam.db.prepare(`
+	using statement = beam.db.prepare<{ id: string }, [string, string]>(`
 		SELECT id FROM working_memory
 		WHERE session_id = ?1 AND substr(content, 1, 100) = substr(?2, 1, 100) AND content = ?2
 		ORDER BY rowid
 		LIMIT 1
 	`);
-	const row = statement.get(beam.sessionId, content) as { id: string } | null;
-	return row?.id ?? null;
+	return statement.get(beam.sessionId, content)?.id ?? null;
 }
 
 function tableExists(db: BeamMemoryState["db"], table: string): boolean {
@@ -503,14 +502,15 @@ export function reconcileEmbeddingModel(beam: BeamMemoryState): void {
 	// Stop at the first row whose stamped model differs from the active one; NULL/unstamped counts as a mismatch.
 	// `model IS NOT ?` cannot use an index, so it is asked as its three parts: a model sorting before the active
 	// one, one sorting after it, and NULL, each a search of idx_mem_emb_model.
-	const { mismatch } = beam.db
-		.query(`
-			SELECT EXISTS (SELECT 1 FROM memory_embeddings WHERE model < ?1)
-				OR EXISTS (SELECT 1 FROM memory_embeddings WHERE model > ?1)
-				OR EXISTS (SELECT 1 FROM memory_embeddings WHERE model IS NULL) AS mismatch
-		`)
-		.get(active) as { mismatch: number };
-	if (mismatch === 1) {
+	const mismatch =
+		beam.db
+			.query<{ mismatch: number }, [string]>(`
+				SELECT EXISTS (SELECT 1 FROM memory_embeddings WHERE model < ?1)
+					OR EXISTS (SELECT 1 FROM memory_embeddings WHERE model > ?1)
+					OR EXISTS (SELECT 1 FROM memory_embeddings WHERE model IS NULL) AS mismatch
+			`)
+			.get(active)?.mismatch === 1;
+	if (mismatch) {
 		// Replace stored vectors only once the whole corpus embeds under the new model. A missing key,
 		// an unreachable endpoint, or a rejected batch keeps the stale vectors; the next open retries.
 		const migrate = async (): Promise<void> => {

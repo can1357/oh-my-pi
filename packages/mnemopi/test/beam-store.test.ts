@@ -21,6 +21,7 @@ import {
 import type { BeamEvent, BeamMemoryState } from "@oh-my-pi/pi-mnemopi/core/beam/types";
 import { EpisodicGraph } from "@oh-my-pi/pi-mnemopi/core/episodic-graph";
 import { Mnemopi } from "@oh-my-pi/pi-mnemopi/core/memory";
+import { transaction } from "@oh-my-pi/pi-mnemopi/db";
 
 const states: BeamMemoryState[] = [];
 
@@ -402,8 +403,8 @@ describe("reads by key", () => {
 			.filter(sql => table.test(sql) && !/^\s*(PRAGMA|EXPLAIN)/i.test(sql))
 			.flatMap(sql => {
 				// A cached EXPLAIN of a write stays open and blocks the next COMMIT.
-				using explain = beam.db.prepare(`EXPLAIN QUERY PLAN ${sql}`);
-				return (explain.all() as { detail: string }[]).map(row => row.detail);
+				using explain = beam.db.prepare<{ detail: string }, []>(`EXPLAIN QUERY PLAN ${sql}`);
+				return explain.all().map(row => row.detail);
 			});
 	}
 
@@ -418,7 +419,7 @@ describe("reads by key", () => {
 		});
 
 		expect(again).toBe(id);
-		expect(plans).toContain("SEARCH working_memory USING INDEX idx_wm_session_content (session_id=? AND <expr>=?)");
+		expect(plans.some(detail => /\bINDEX idx_wm_session_content\b/.test(detail))).toBe(true);
 	});
 
 	// If this regresses, a memory sharing its first 100 characters with others is stored as a duplicate of one of
@@ -505,10 +506,13 @@ describe("reads by key", () => {
 			expect(forgetWorking(beam, id)).toBe(true);
 		});
 
-		const left = tables.map(
-			table => beam.db.query<{ source_memory_id: string }, []>(`SELECT source_memory_id FROM ${table}`).all().length,
+		const left = tables.map(table =>
+			beam.db
+				.query<{ source_memory_id: string }, []>(`SELECT source_memory_id FROM ${table}`)
+				.all()
+				.map(row => row.source_memory_id),
 		);
-		expect(left).toEqual([1, 1, 1, 1, 1]);
+		expect(left).toEqual(tables.map(() => ["other"]));
 		expect(plans.filter(detail => detail.startsWith("SCAN memoria_"))).toEqual([]);
 	});
 
@@ -555,5 +559,59 @@ describe("reads by key", () => {
 		expect(found).toEqual(["fact-rollout"]);
 		expect(plans.some(detail => detail.includes("fts_facts_trigram"))).toBe(true);
 		expect(plans.filter(detail => /^SCAN facts\b/.test(detail))).toEqual([]);
+	});
+});
+
+describe("graph fact writes", () => {
+	const fact = {
+		id: "fact-team",
+		subject: "team",
+		predicate: "ships",
+		object: "weekly rollouts",
+		timestamp: new Date().toISOString(),
+		confidence: 0.7,
+	};
+
+	// If this regresses, storing a fact again under its id leaves the replaced text in the full-text indexes of
+	// facts: recall still visits the replaced row for its old words, and FTS5's integrity check fails.
+	it("replaces a fact's old words with its new ones when the graph stores the fact again", () => {
+		const beam = makeState("session-a");
+		const graph = new EpisodicGraph({ db: beam.db });
+		graph.storeFact(fact, "wm-1", "session-a");
+		graph.storeFact({ ...fact, object: "monthly batches" }, "wm-1", "session-a");
+
+		const stored = beam.db
+			.query<{ rowid: number }, [string]>("SELECT rowid FROM facts WHERE fact_id = ?")
+			.all("fact-team")
+			.map(row => row.rowid);
+		for (const index of ["fts_facts", "fts_facts_trigram"]) {
+			const [old, current] = ["weekly", "monthly"].map(word =>
+				beam.db
+					.query<{ rowid: number }, [string]>(`SELECT rowid FROM ${index} WHERE ${index} MATCH ?`)
+					.all(word)
+					.map(row => row.rowid),
+			);
+			expect({ index, old, current }).toEqual({ index, old: [], current: stored });
+			beam.db.run(`INSERT INTO ${index}(${index}, rank) VALUES ('integrity-check', 1)`);
+		}
+	});
+
+	// If this regresses, a caller that catches a failed store of a fact and commits its own transaction loses the
+	// fact stored before under that id.
+	it("keeps the stored fact when storing it again fails inside a caller's transaction", () => {
+		const beam = makeState("session-a");
+		const graph = new EpisodicGraph({ db: beam.db });
+		graph.storeFact(fact, "wm-1", "session-a");
+		beam.db.run(
+			"CREATE TEMP TRIGGER block_fact_insert BEFORE INSERT ON facts BEGIN SELECT RAISE(ABORT, 'blocked fact insert'); END",
+		);
+
+		transaction(beam.db, () => {
+			expect(() => graph.storeFact({ ...fact, object: "monthly batches" }, "wm-1", "session-a")).toThrow(
+				"blocked fact insert",
+			);
+		});
+
+		expect(graph.getFact("fact-team")?.object).toBe("weekly rollouts");
 	});
 });

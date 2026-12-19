@@ -106,15 +106,15 @@ describe("reconcileEmbeddingModel on store open", () => {
 		try {
 			using memory = open(db);
 			await memory.flushExtractions();
-			statements = query.mock.calls.map(call => String(call[0]));
+			statements = query.mock.calls.map(call => call[0]);
 		} finally {
 			query.mockRestore();
 		}
 		const plans = statements
 			.filter(sql => /\bFROM memory_embeddings WHERE model\b/.test(sql))
 			.flatMap(sql => {
-				using explain = db.prepare(`EXPLAIN QUERY PLAN ${sql}`);
-				return (explain.all() as { detail: string }[]).map(row => row.detail);
+				using explain = db.prepare<{ detail: string }, []>(`EXPLAIN QUERY PLAN ${sql}`);
+				return explain.all().map(row => row.detail);
 			});
 		expect(storedEmbeddings(db)).toEqual(vectors(NEW_MODEL));
 		expect(plans.some(detail => detail.includes("INDEX idx_mem_emb_model"))).toBe(true);

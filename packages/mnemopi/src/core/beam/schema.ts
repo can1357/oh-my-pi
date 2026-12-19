@@ -460,7 +460,7 @@ function applyBeamSchema(db: Database): void {
 		"CREATE INDEX IF NOT EXISTS idx_facts_subject ON facts(subject)",
 		"CREATE INDEX IF NOT EXISTS idx_facts_source ON facts(source_msg_id)",
 	]);
-	const factColumns = db.query("PRAGMA table_info(facts)").all() as PragmaTableInfoRow[];
+	const factColumns = db.query<PragmaTableInfoRow, []>("PRAGMA table_info(facts)").all();
 	if (factColumns.some(column => column.name === "scope")) {
 		db.run("CREATE INDEX IF NOT EXISTS idx_facts_scope ON facts(scope)");
 	}
