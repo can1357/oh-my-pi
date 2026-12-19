@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Set `memory.backend: cognee` (with `cognee.apiUrl` and optional `cognee.apiKey`) to back long-term memory with a Cognee 1.6.x server for first-turn recall, per-turn session capture and graph improvement, `retain`/`recall`/`reflect`/`learn` tools, and `/memory view|clear|enqueue|diagnose` ([#22743](https://github.com/can1357/oh-my-pi/pull/22743) by [@abilliontokens](https://github.com/abilliontokens))
+
 ## [19.8.4] - 2026-12-19
 
 ### Changed
@@ -26,7 +30,6 @@
 
 ### Added
 
-- Set `memory.backend: cognee` (with `cognee.apiUrl` and optional `cognee.apiKey`) to back long-term memory with a Cognee 1.6.x server for first-turn recall, per-turn session capture and graph improvement, `retain`/`recall`/`reflect`/`learn` tools, and `/memory view|clear|enqueue|diagnose` ([#22743](https://github.com/can1357/oh-my-pi/pull/22743) by [@abilliontokens](https://github.com/abilliontokens))
 - Editor extensions and other hosts can render native-style tool cards with the standalone `<omp-tool-view>` component shipped in `dist/tool-views.js` ([#23346](https://github.com/can1357/oh-my-pi/pull/23346) by [@pasquale95](https://github.com/pasquale95)).
 - RPC clients can pass `local: true` to `handoff` to save a brief without calling a model or changing the session. The response returns its path as `savedPath` ([#23369](https://github.com/can1357/oh-my-pi/pull/23369) by [@pasquale95](https://github.com/pasquale95)).
 - Use `/login subq` to sign in with a SubQ API key ([#21959](https://github.com/can1357/oh-my-pi/pull/21959) by [@pbondoer](https://github.com/pbondoer), [#22535](https://github.com/can1357/oh-my-pi/pull/22535) by [@abilliontokens](https://github.com/abilliontokens)).
