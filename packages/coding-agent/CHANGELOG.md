@@ -2,18 +2,15 @@
 
 ## [Unreleased]
 
+### Changed
+
+- A launch evaluates fewer modules before its first prompt: the `@file` attachment processor, the `--from-claude`/`--from-opencode` resume importer with its two session stores, the python-eval startup probe and the warp-event bridge load on demand instead of during module evaluation ([#15224](https://github.com/can1357/oh-my-pi/pull/15224) by [@yuzu-octopus](https://github.com/yuzu-octopus))
+
 ## [19.8.4] - 2026-12-19
 
 ### Changed
 
 - Pastes over the new `paste.autoFileThreshold` setting (2000 lines by default; 0 disables) now save straight to a `local://` file instead of opening the large-paste menu.
-- `/refresh` is now `/reload`; `/refresh` still works as an alias.
-- A launch evaluates fewer modules before its first prompt: the `@file` attachment processor, the `--from-claude`/`--from-opencode` resume importer with its two session stores, the python-eval startup probe and the warp-event bridge load on demand instead of during module evaluation ([#15224](https://github.com/can1357/oh-my-pi/pull/15224) by [@yuzu-octopus](https://github.com/yuzu-octopus))
-
-### Added
-
-- `/reload tree` also reloads every live subagent below the current session, and `/reload` works in a subagent's view.
-- The `/reload` completion shows whether context changes are held for the warm prompt cache.
 
 ### Fixed
 
