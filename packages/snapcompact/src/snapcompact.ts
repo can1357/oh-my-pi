@@ -57,6 +57,7 @@
 import { type } from "@oh-my-pi/omptype";
 import type { Api, ImageContent, Message, Model, TextContent, UserContentBlock } from "@oh-my-pi/pi-ai";
 import { getProviderHooks } from "@oh-my-pi/pi-ai/provider-hooks";
+import { markPromptCacheAnchor } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { reachesBudgetedHost } from "@oh-my-pi/pi-ai/providers/anthropic-state";
 import { isCatalogEndpointUrl } from "@oh-my-pi/pi-catalog/compat/catalog-endpoint";
 import { resolveCatalogPolicy } from "@oh-my-pi/pi-catalog/compat/catalog-policy";
@@ -641,6 +642,11 @@ export interface Archive {
 	textHead?: string;
 	/** Newest text region kept verbatim around the imaged middle. */
 	textTail?: string;
+	/** Leading frames the next compaction keeps byte-identical. When set, the
+	 *  archive is laid out stable-first ({@link historyBlocks}): its head text and
+	 *  these frames open the summary message ahead of every per-compaction part,
+	 *  and the last of them carries a prompt-cache anchor. */
+	stableFrames?: number;
 	/** The same history re-rendered for a reader that excludes assistant
 	 *  reasoning ({@link SerializeOptions.includeThinking} `false`), when this
 	 *  archive carries it. Read through {@link viewWithoutThinking}. */
@@ -1838,6 +1844,15 @@ function validateArchive(candidate: unknown): Archive | undefined {
 	// A text-only archive (everything fit in the plain-text regions) is valid;
 	// only an archive carrying neither frames nor text is empty.
 	if (frames.length === 0 && text === undefined && textHead === undefined && textTail === undefined) return undefined;
+	// Layout metadata counts frames; a dropped frame voids it (the archive reads in the legacy order).
+	const intact = frames.length > 0 && Array.isArray(archive.frames) && frames.length === archive.frames.length;
+	const stableFrames =
+		intact &&
+		Number.isInteger(archive.stableFrames) &&
+		archive.stableFrames! >= 0 &&
+		archive.stableFrames! <= frames.length
+			? archive.stableFrames
+			: undefined;
 	return {
 		frames,
 		totalChars: typeof archive.totalChars === "number" ? archive.totalChars : 0,
@@ -1845,6 +1860,7 @@ function validateArchive(candidate: unknown): Archive | undefined {
 		...(text !== undefined ? { text } : {}),
 		...(textHead !== undefined ? { textHead } : {}),
 		...(textTail !== undefined ? { textTail } : {}),
+		...(stableFrames !== undefined ? { stableFrames } : {}),
 	};
 }
 
@@ -2067,20 +2083,36 @@ export function images(archive: Archive): ImageContent[] {
 		...(frame.detail ? { detail: frame.detail } : {}),
 	}));
 }
+/** Opens a stable-first archive, ahead of the summary that explains it. Byte-stable: never vary it per compaction. */
+const STABLE_ARCHIVE_LEAD =
+	"HISTORY, opening part (archived earlier turns, oldest→newest). The reading notes and the rest of HISTORY follow it.\n\n";
+
 /** Ordered archive blocks for a compaction summary message, oldest to newest:
  *  the oldest text region, the imaged middle, then the newest text region.
+ *  A stable-first archive ({@link Archive.stableFrames}) opens with a fixed lead
+ *  and marks the block ending its stable part (head text and stable frames) as
+ *  the prompt-cache anchor; the message places the summary after that block.
  *  Runtime-only; reconstructed from {@link Archive} on each context rebuild
  *  instead of persisted on the session entry. */
 export function historyBlocks(archive: Archive, options: HistoryBlockOptions = {}): (TextContent | ImageContent)[] {
 	const blocks: (TextContent | ImageContent)[] = [];
-	const middle = frameBlocks(imagesWithinBudget(archive, options));
+	const slots = imagesWithinBudget(archive, options);
+	const stable = archive.stableFrames;
+	const stableMiddle = stable === undefined ? [] : frameBlocks(slots.slice(0, stable));
+	const middle = stable === undefined ? frameBlocks(slots) : [...stableMiddle, ...frameBlocks(slots.slice(stable))];
 	const hasImages = middle.some(block => block.type === "image");
 	const hasOmittedImages = middle.some(block => block.type === "text");
-	if (archive.textHead) {
+	if (stable !== undefined) {
+		const head = archive.textHead ? elideDataUrls(toPlainText(archive.textHead), "archive") : "";
+		const suffix = hasImages ? "\n-------------- imaged middle below\n" : "";
+		blocks.push({ type: "text", text: STABLE_ARCHIVE_LEAD + head + suffix });
+	} else if (archive.textHead) {
 		const suffix = hasImages ? "\n-------------- imaged middle below\n" : "";
 		blocks.push({ type: "text", text: elideDataUrls(toPlainText(archive.textHead), "archive") + suffix });
 	}
-	blocks.push(...middle);
+	blocks.push(...stableMiddle);
+	if (stable !== undefined) markPromptCacheAnchor(blocks[blocks.length - 1]!);
+	blocks.push(...middle.slice(stableMiddle.length));
 	if (archive.textTail) {
 		const prefix = hasImages
 			? "-------------- imaged middle above\n"
@@ -2089,7 +2121,8 @@ export function historyBlocks(archive: Archive, options: HistoryBlockOptions = {
 				: "";
 		const tail = prefix + elideDataUrls(toPlainText(archive.textTail), "archive");
 		const lastBlock = blocks[blocks.length - 1];
-		if (lastBlock?.type === "text") {
+		// A stable-first tail is its own block: the summary goes between it and the anchor.
+		if (lastBlock?.type === "text" && stable === undefined) {
 			lastBlock.text += tail;
 		} else {
 			blocks.push({ type: "text", text: tail });
@@ -2223,6 +2256,8 @@ interface ArchiveLayout {
 	textTail: string;
 	keptText: string;
 	truncatedChars: number;
+	/** Leading frames a later render of the same source extended at its end keeps byte-identical. */
+	stableFrames: number;
 }
 
 /** Wrap each page string as a planned frame at one shape (tier). */
@@ -2247,7 +2282,7 @@ function planArchive(text: string, high: Shape, low: Shape, maxFrames: number): 
 	const capHi = geometry(high).capacity;
 	const edgeCap = TEXT_EDGE_PAGES * capHi;
 	if (text.length <= 2 * edgeCap) {
-		return { frames: [], textHead: text, textTail: "", keptText: text, truncatedChars: 0 };
+		return { frames: [], textHead: text, textTail: "", keptText: text, truncatedChars: 0, stableFrames: 0 };
 	}
 	if (maxFrames < 1) {
 		const textHead = text.slice(0, scalarBoundary(text, edgeCap));
@@ -2258,6 +2293,7 @@ function planArchive(text: string, high: Shape, low: Shape, maxFrames: number): 
 			textTail,
 			keptText: textHead + textTail,
 			truncatedChars: text.length - textHead.length - textTail.length,
+			stableFrames: 0,
 		};
 	}
 
@@ -2267,7 +2303,7 @@ function planArchive(text: string, high: Shape, low: Shape, maxFrames: number): 
 	const textTail = text.slice(tailStart);
 	const imageText = text.slice(headEnd, tailStart);
 	if (imageText.length === 0) {
-		return { frames: [], textHead: text, textTail: "", keptText: text, truncatedChars: 0 };
+		return { frames: [], textHead: text, textTail: "", keptText: text, truncatedChars: 0, stableFrames: 0 };
 	}
 
 	// Doc layouts wrap (no char-slicing) and don't foveate: one tier, keep the
@@ -2288,12 +2324,17 @@ function planArchive(text: string, high: Shape, low: Shape, maxFrames: number): 
 			textTail,
 			keptText: textHead + flat + textTail,
 			truncatedChars,
+			// The pinned first page; later pages shift as the newest pages advance.
+			stableFrames: kept.length > 1 ? 1 : 0,
 		};
 	}
 
 	// Grid: paginate the imaged region into HQ frames (cell-aware, so wide CJK
 	// glyphs spanning two cells never overflow a frame's capacity).
 	const hiPages = paginateCells(imageText, capHi, geometry(high).cols, usesWideCells(high));
+	// The oldest HQ pages are full, contiguous slices from the head edge: a later
+	// render of a longer source repaginates them identically, foveated or not.
+	const imageEdgeFrames = Math.min(HQ_EDGE_FRAMES, Math.floor((maxFrames - 1) / 2));
 	if (hiPages.length <= maxFrames) {
 		return {
 			frames: planFrames(hiPages, high),
@@ -2301,11 +2342,11 @@ function planArchive(text: string, high: Shape, low: Shape, maxFrames: number): 
 			textTail,
 			keptText: textHead + imageText + textTail,
 			truncatedChars: 0,
+			stableFrames: Math.min(imageEdgeFrames, hiPages.length - 1),
 		};
 	}
 
 	// Foveate the imaged middle: HQ edges, dense center, drop the oldest dense slice.
-	const imageEdgeFrames = Math.min(HQ_EDGE_FRAMES, Math.floor((maxFrames - 1) / 2));
 	const headPages = hiPages.slice(0, imageEdgeFrames);
 	const tailPages = imageEdgeFrames > 0 ? hiPages.slice(hiPages.length - imageEdgeFrames) : [];
 	const imageHead = headPages.join("");
@@ -2330,6 +2371,7 @@ function planArchive(text: string, high: Shape, low: Shape, maxFrames: number): 
 		textTail,
 		keptText: textHead + imageHead + middleText + imageTail + textTail,
 		truncatedChars,
+		stableFrames: imageEdgeFrames,
 	};
 }
 
@@ -2693,6 +2735,7 @@ export async function compact<TMessage = Message>(
 					textTail: "",
 					keptText: archiveText,
 					truncatedChars: 0,
+					stableFrames: 0,
 				};
 				return { layout, newFrames, dimOpen: false };
 			}
@@ -2748,6 +2791,8 @@ export async function compact<TMessage = Message>(
 	} else {
 		summary = prompt.render(snapcompactSummaryPrompt, {
 			frameCount: frames.length,
+			// An imaged archive is laid out stable-first (see historyBlocks).
+			archiveFirst: frames.length > 0,
 			docColumns: high.columns === 2,
 			grids,
 			sentenceInk: high.variant === "sent",
@@ -2775,6 +2820,7 @@ export async function compact<TMessage = Message>(
 		...(persistedText.length > 0 ? { text: persistedText } : {}),
 		...(textHead ? { textHead } : {}),
 		...(textTail ? { textTail } : {}),
+		...(frames.length > 0 ? { stableFrames: layout.stableFrames } : {}),
 	};
 
 	const textNote = textChars > 0 ? ` (+${textChars.toLocaleString()} chars as text)` : "";

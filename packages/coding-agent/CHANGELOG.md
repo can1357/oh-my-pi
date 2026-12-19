@@ -9,6 +9,7 @@
 ### Changed
 
 - The subagent tray and the Tape list running and queued agents newest first; rows still never move as agents work.
+- Snapcompact keeps the start of its history archive identical from one compaction to the next and marks it for Anthropic prompt caching, so the first request after a repeat compaction reads that part from cache instead of writing it again: in one measured session this cut cache writes on that request from 84K to 58K tokens and its cost by 30%.
 
 ### Fixed
 

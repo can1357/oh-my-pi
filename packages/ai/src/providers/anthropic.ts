@@ -92,11 +92,13 @@ import {
 	isConversationalUser,
 	isDemotedThinking,
 	isPerCallContextMessage,
+	isPromptCacheAnchor,
 	isSyntheticUser,
 	kConversationalUser,
 	kStreamingBlockIndex,
 	kStreamingLastParseLen,
 	kStreamingPartialJson,
+	markPromptCacheAnchor,
 } from "../utils/block-symbols";
 import { withReplaySafeStreamRetry } from "../utils/empty-completion-retry";
 import { AssistantMessageEventStream } from "../utils/event-stream";
@@ -593,7 +595,10 @@ function convertContentBlocks(
 			const text = block.text.toWellFormed();
 			if (text.trim().length === 0) continue;
 			sawText = true;
-			blocks.push({ type: "text", text });
+			const wire: AnthropicTextOrImageBlock = { type: "text", text };
+			// The prompt-cache anchor rides to the wire block for applyPromptCaching.
+			if (isPromptCacheAnchor(block)) markPromptCacheAnchor(wire);
+			blocks.push(wire);
 			continue;
 		}
 		if (!supportsImages) {
@@ -619,7 +624,9 @@ function convertContentBlocks(
 			source = { type: "base64", media_type: mediaType, data: block.data };
 		}
 		sawImage = true;
-		blocks.push({ type: "image", source });
+		const wire: AnthropicTextOrImageBlock = { type: "image", source };
+		if (isPromptCacheAnchor(block)) markPromptCacheAnchor(wire);
+		blocks.push(wire);
 	}
 	if (!supportsImages) {
 		return blocks
@@ -3592,6 +3599,21 @@ function applyPromptCaching(params: MessageCreateParamsStreaming, cacheControl?:
 		}
 	};
 	if (trailingCandidates.length > 0) decorate(trailingCandidates[0]);
+	// A marked stable prefix (a snapcompact archive's byte-stable blocks) outranks the
+	// older checkpoints: the next compaction's request shares it and diverges right after.
+	anchor: for (const message of params.messages) {
+		if (appliedCount >= messageBudget) break;
+		if (!Array.isArray(message.content)) continue;
+		for (let index = 0; index < message.content.length; index++) {
+			const block = message.content[index];
+			if (!isPromptCacheAnchor(block) || (block.type !== "text" && block.type !== "image")) continue;
+			if (block.cache_control == null) {
+				message.content[index] = { ...block, cache_control: { ...cacheControl } };
+				appliedCount++;
+			}
+			break anchor;
+		}
+	}
 	// Checkpoints are generated newest-first on demand; re-decorating a message is a no-op.
 	if (stableUserTurns >= ANTHROPIC_DECIMATION_INTERVAL) {
 		let turnsSinceCheckpoint = stableUserTurns % ANTHROPIC_DECIMATION_INTERVAL;

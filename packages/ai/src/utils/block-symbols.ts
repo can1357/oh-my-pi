@@ -232,6 +232,29 @@ export function isPerCallContextMessage(message: PerCallContextMessageCarrier | 
 }
 
 /**
+ * Marks a content block that ends a prefix stable across requests (the
+ * byte-stable part of a snapcompact archive). Providers with explicit cache
+ * breakpoints place one on it, so a later request that shares the prefix but
+ * differs after it still reads that prefix from cache.
+ * Symbol-keyed so the marker never persists or reaches the provider wire.
+ */
+export const kPromptCacheAnchor = Symbol("provider.block.promptCacheAnchor");
+
+/** Carries the prompt-cache anchor marker without exposing a string-keyed property. */
+export type PromptCacheAnchorCarrier = object & { [kPromptCacheAnchor]?: true };
+
+/** Marks `block` as the end of a cache-stable prefix. */
+export function markPromptCacheAnchor<T extends PromptCacheAnchorCarrier>(block: T): T {
+	block[kPromptCacheAnchor] = true;
+	return block;
+}
+
+/** True when `block` ends a cache-stable prefix. */
+export function isPromptCacheAnchor(block: PromptCacheAnchorCarrier | null | undefined): boolean {
+	return block?.[kPromptCacheAnchor] === true;
+}
+
+/**
  * Marks the first message a side request adds after the conversation history it
  * replays (a `/btw` reminder, a handoff prompt, an auto-learn nudge). Request
  * shaping replays the conversation's turn-local controls up to this message.
