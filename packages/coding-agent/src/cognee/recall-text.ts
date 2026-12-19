@@ -88,8 +88,11 @@ export function fitRecallContext(text: string, maxChars: number): string {
 	// No whole passage fits: keep a clipped prefix of the last one rather than return a block
 	// with no passage at all, which the caller would discard as empty.
 	if (passages.length === 0 && everyPassage.length > 0) {
-		const rest = renderContextSections(preamble, [], otherSections);
-		const room = maxChars - rest.length - `${PASSAGES_HEADING}\n\n`.length;
+		// Measure the overhead with the renderer itself (one placeholder char for the clipped
+		// passage), so the "\n\n" separators around the passages section — present whenever a
+		// preamble or another section exists — cannot be under-counted by a hand-counted constant.
+		const overhead = renderContextSections(preamble, ["x"], otherSections).length - 1;
+		const room = maxChars - overhead;
 		if (room > 0)
 			rendered = renderContextSections(
 				preamble,

@@ -522,6 +522,26 @@ describe("cogneeBackend", () => {
 		expect(server.requests.filter(req => req.path === "/api/v1/recall").length).toBe(recallCalls);
 	});
 
+	it("does not hand an alias its parent's recall when autoRecall is off", async () => {
+		const cwd = "/work/project-alpha";
+		const settings = cogneeSettings({ "cognee.autoRecall": false });
+		const parentSession = await startSession(settings, { sessionId: "parent", cwd });
+		getCogneeSessionState(parentSession as never)!.lastRecallSnippet = "INHERITED PARENT RECALL";
+		const parentMemory = getCogneeSessionState(parentSession as never)!.toParentMemory();
+
+		const childSession = await startSession(
+			settings,
+			{ sessionId: "child", cwd },
+			{ parentCogneeMemory: parentMemory },
+		);
+		const childState = getCogneeSessionState(childSession as never)!;
+		expect(childState.isAlias).toBe(true);
+		// Opted out of automatic recall: nothing inherited reaches the child's first prompt.
+		expect(await childState.beforeAgentStartPrompt("Subagent prompt")).toBeUndefined();
+		expect(childState.lastRecallSnippet).toBeUndefined();
+		expect(server.requests.filter(req => req.path === "/api/v1/recall")).toHaveLength(0);
+	});
+
 	it("enforces global scope in retain and serves recall and reflect tools with a pinned completion search_type", async () => {
 		server.respond("POST /api/v1/recall", req => {
 			const body = req.json as { only_context?: boolean; search_type?: string };

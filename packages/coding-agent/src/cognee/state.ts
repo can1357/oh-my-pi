@@ -457,7 +457,7 @@ export class CogneeSessionState {
 		// A subagent's first prompt renders before this backend starts, so the inherited block is
 		// handed over through the same one-time preparation a first-turn recall uses, not stored
 		// and dropped. No server call: the block is the parent's.
-		if (this.#inheritedRecallPending) {
+		if (this.config.autoRecall && this.#inheritedRecallPending) {
 			this.#inheritedRecallPending = false;
 			const inherited = this.lastRecallSnippet;
 			if (!inherited) return undefined;

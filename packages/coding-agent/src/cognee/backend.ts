@@ -71,7 +71,9 @@ export const cogneeBackend: MemoryBackend = {
 					config: parent.config,
 					scope: parent.scope,
 					client: createCogneeClient(parent.config),
-					alias: { lastRecallSnippet: parent.lastRecallSnippet },
+					// An alias inherits through the preparation seam, which bypasses the first-turn
+					// autoRecall gate — so honour cognee.autoRecall here, where the snippet is published.
+					alias: { lastRecallSnippet: parent.config.autoRecall ? parent.lastRecallSnippet : undefined },
 				}),
 			);
 			previous?.dispose();

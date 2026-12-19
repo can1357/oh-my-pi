@@ -76,6 +76,20 @@ describe("fitRecallContext", () => {
 		expect(fitted).toContain("Only passage zzz");
 		expect(fitted.endsWith("…")).toBe(true);
 	});
+
+	it("keeps a clipped passage within budget when a preamble and facts section surround it", () => {
+		const preamble = "Preamble line";
+		const passage = `Only passage ${"z".repeat(400)}`;
+		const facts = "## Related facts\n- service -- uses -- postgres";
+		const full = `${preamble}\n\n## Relevant passages\n${passage}\n\n${facts}`;
+
+		const fitted = fitRecallContext(full, 120);
+		expect(fitted.length).toBeLessThanOrEqual(120);
+		expect(fitted).toContain(preamble);
+		expect(fitted).toContain("Only passage zzz");
+		// The facts section the fit exists to preserve must survive intact, not lose its last character.
+		expect(fitted.endsWith(facts)).toBe(true);
+	});
 });
 
 describe("dataset naming and scoping", () => {
