@@ -255,12 +255,14 @@ it("paints the arrow and each ring in the appearance of the input that drew them
 		expect(pointer.layer.querySelector(".comet")).toBeNull();
 		expect(painted(arrow).count).toBe(2);
 
-		// Main takes over a held drag. The old agent's rim must not follow the new arrow.
-		pointer.input({ kind: "move", x: 60, y: 10, buttons: 1 });
+		// A key can switch agents without moving the held pointer. Keep the rim in the new colors.
+		pointer.input({ kind: "key" });
 		const rim = painted(pointer.layer.querySelector<HTMLCanvasElement>(".grip")!).colors;
 		expect(rim).toContain("#ffb46e");
 		expect(rim).not.toContain("#6972ff");
-		pointer.input({ kind: "release", x: 60, y: 10 });
+		pointer.input({ kind: "move", x: 60, y: 10, buttons: 1, appearance: blue });
+		expect(painted(pointer.layer.querySelector<HTMLCanvasElement>(".grip")!).colors).toContain("#6972ff");
+		pointer.input({ kind: "release", x: 60, y: 10, appearance: blue });
 		expect(pointer.layer.querySelector(".grip")).toBeNull();
 
 		// Main presses while the blue ring still fades: the new ring is omp's, the blue one keeps its colors.

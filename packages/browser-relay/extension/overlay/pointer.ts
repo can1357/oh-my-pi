@@ -123,12 +123,14 @@ export class Pointer {
 			paintArrow(this.#arrow, input.appearance);
 		}
 		const gesture = nextGesture(this.#gesture, input);
+		const target = input.kind === "key" ? this.#lastAim : { x: input.x, y: input.y };
 		this.#lastInputAt = performance.now();
 		// Never carry a dropped trail into a glide, bridge two presses, or recolor another agent's path.
 		const dropping = input.kind === "release" && this.#gesture.dragging;
 		if (this.#drag && (changed || (!gesture.dragging && !dropping && input.kind !== "key"))) this.#stopDrag();
-		if (gesture.dragging && gesture.pressedAt && input.kind === "move" && !this.#drag) {
-			const from = changed || this.#gesture.dragging ? input : gesture.pressedAt;
+		if (gesture.dragging && gesture.pressedAt && target && !this.#drag) {
+			// A handoff can be a key or wheel event. Keep the rim, but start a fresh path here.
+			const from = changed || this.#gesture.dragging ? target : gesture.pressedAt;
 			this.#drag = new Drag(this.#lean, from, this.#lastInputAt, input.appearance?.fill);
 		}
 		if (this.#drag && input.kind !== "key") this.#drag.move(input, this.#lastInputAt);
@@ -145,7 +147,6 @@ export class Pointer {
 		this.#gesture = gesture;
 		this.#appear();
 
-		const target = input.kind === "key" ? this.#lastAim : { x: input.x, y: input.y };
 		if (target) {
 			this.#lastAim = target;
 			this.#cursor.classList.remove("rest");

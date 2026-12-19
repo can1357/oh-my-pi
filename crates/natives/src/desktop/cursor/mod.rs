@@ -715,16 +715,20 @@ mod tests {
 	fn switching_windows_neither_glides_across_the_desktop_nor_replays_the_click() {
 		let log = Arc::new(Log::default());
 		let mut c = cursor(&log, true, false);
-		let (_source, token) = token();
 		let window = |id, x| Scope::Window { id, pid: 42, origin: (x, 0) };
-		c.lead((10.0, 10.0), window(1, 0), &token);
-		c.lead((610.0, 10.0), window(1, 0), &token);
-		c.lead((730.0, 10.0), window(1, 50), &token);
+		// A busy renderer can skip intermediate frames. Check the glide decision.
+		let mut lead = |x, scope| {
+			let (reply, wait) = mpsc::sync_channel(1);
+			c.send(true, Command::Lead((x, 10.0), scope, reply));
+			wait.recv().unwrap()
+		};
+		let reveal = lead(10.0, window(1, 0));
+		assert_eq!(lead(610.0, window(1, 0)), motion::glide_duration(600.0, MAX_LEAD));
+		assert_eq!(lead(730.0, window(1, 50)), reveal, "the window moved");
 		c.click(1);
 		c.track((900.0, 10.0), window(2, 50));
 		drop(c);
 		let frames = shown(&log);
-		assert!(frames.iter().any(|f| f.x > 10.0 && f.x < 610.0), "glide within a window");
 		assert!(
 			frames
 				.iter()
