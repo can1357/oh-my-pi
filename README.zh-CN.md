@@ -70,11 +70,13 @@ nix profile add https://github.com/can1357/oh-my-pi/releases/latest/download/omp
 nix run github:can1357/oh-my-pi/main
 ```
 
-Flake 使用者可以使用 `packages.<system>.omp`、`overlays.default`、`nixosModules.default` 或 `homeManagerModules.default`。Home Manager 配置可以安装 OMP 并以声明式方式管理其设置：
+在 flake 配置中，请将 `inputs.omp.url` 固定到包含 `omp-nix.tar.gz` 的[发行版](https://github.com/can1357/oh-my-pi/releases)，将下方的 `vX.Y.Z` 替换为对应的标签。这里不要用 `latest`，否则新版本发布后，新机器下载的文件将与 `flake.lock` 中的哈希值不符。升级时，修改标签并运行 `nix flake update omp`。
+
+预编译版和源码版 flake 都提供 `packages.<system>.omp`、`overlays.default`、`nixosModules.default` 和 `homeManagerModules.default`。以 Home Manager 为例：
 
 ```nix
 {
-  inputs.omp.url = "https://github.com/can1357/oh-my-pi/releases/latest/download/omp-nix.tar.gz";
+  inputs.omp.url = "https://github.com/can1357/oh-my-pi/releases/download/vX.Y.Z/omp-nix.tar.gz";
   # 如需从源码编译，将 URL 改为 "github:can1357/oh-my-pi/main"。
 
   # In your Home Manager module:

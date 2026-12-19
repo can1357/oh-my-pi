@@ -73,11 +73,13 @@ nix profile add https://github.com/can1357/oh-my-pi/releases/latest/download/omp
 nix run github:can1357/oh-my-pi/main
 ```
 
-Flake consumers can use `packages.<system>.omp`, `overlays.default`, `nixosModules.default`, or `homeManagerModules.default`. A Home Manager configuration can install OMP and own its settings declaratively:
+For a flake input, pin `inputs.omp.url` to a [release](https://github.com/can1357/oh-my-pi/releases) that includes `omp-nix.tar.gz`. Replace `vX.Y.Z` below with its tag. Avoid `latest` here: after the next release, a fresh machine would fetch a different archive than `flake.lock` expects. To upgrade, change the tag and run `nix flake update omp`.
+
+Both the release and source flakes expose `packages.<system>.omp`, `overlays.default`, `nixosModules.default`, and `homeManagerModules.default`. For example, with Home Manager:
 
 ```nix
 {
-  inputs.omp.url = "https://github.com/can1357/oh-my-pi/releases/latest/download/omp-nix.tar.gz";
+  inputs.omp.url = "https://github.com/can1357/oh-my-pi/releases/download/vX.Y.Z/omp-nix.tar.gz";
   # To compile from source instead, set the URL to "github:can1357/oh-my-pi/main".
 
   # In your Home Manager module:

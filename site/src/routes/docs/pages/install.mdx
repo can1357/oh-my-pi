@@ -85,6 +85,14 @@ nix profile add https://github.com/can1357/oh-my-pi/releases/latest/download/omp
 nix run github:can1357/oh-my-pi/main
 ```
 
+For reproducible rebuilds, pin the flake input to a [release](https://github.com/can1357/oh-my-pi/releases) that includes `omp-nix.tar.gz`. Replace `vX.Y.Z` with its tag:
+
+```nix
+inputs.omp.url = "https://github.com/can1357/oh-my-pi/releases/download/vX.Y.Z/omp-nix.tar.gz";
+```
+
+Don't use `latest` as a flake input. After the next release, a fresh machine would download an archive that doesn't match `flake.lock`. To upgrade, change the tag and run `nix flake update omp`.
+
 Flake consumers can also use `packages.<system>.omp`, `overlays.default`, `nixosModules.default`, or `homeManagerModules.default` (which exposes `programs.omp.enable` and `programs.omp.settings`).
 
 **mise (pinned versions):**
