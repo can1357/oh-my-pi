@@ -18,7 +18,8 @@ export interface FixtureRelayExtension {
 
 /** A real unpacked extension and stdio host, paired only with one another. `root` belongs to the test. */
 export async function prepareRelayExtension(root: string, port: number): Promise<FixtureRelayExtension> {
-	const dir = path.join(root, "extension");
+	// The relay discovers a default install beside its registry (<root>/omp/installs.json).
+	const dir = path.join(root, "omp", "extension");
 	await writeRelayExtension(dir, VERSION);
 	const id = await unpackedExtensionId(dir);
 	if (!id) throw new Error("Missing relay extension directory");
