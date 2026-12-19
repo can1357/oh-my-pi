@@ -238,6 +238,8 @@ export interface EffectiveSubagentPolicy {
 	enableIrc: boolean;
 	/** Caller `effort` hint to apply; dropped when the agent's level comes from the user's `^model:level` tag. */
 	effort?: TaskEffort;
+	/** The agent's level comes from the user's `^model:level` tag, which neither an `effort` hint nor the parent's effort lowers. */
+	userTaggedEffort?: boolean;
 }
 
 /** Settled child execution plus data needed by the frontends' own rendering. */
@@ -641,6 +643,7 @@ export async function resolveEffectiveSubagentPolicy(
 			!planMode &&
 			(request.enableIrc ?? (request.session.enableIrc !== false && isSessionIrcEnabled(request.session))),
 		effort: userTaggedEffort ? undefined : request.effort,
+		userTaggedEffort,
 	};
 }
 
@@ -838,7 +841,7 @@ function buildExecutorOptions(
 			policy.modelOverride?.length === 1 &&
 			policy.modelOverride[0] === policy.taggedModel,
 		thinkingLevel: policy.effectiveAgent.thinkingLevel,
-		parentThinkingLevel: session.getThinkingLevel?.(),
+		parentThinkingLevel: policy.userTaggedEffort ? undefined : session.getThinkingLevel?.(),
 		effort: policy.effort,
 		solutionSpace: request.solutionSpace?.trim() || undefined,
 		...(policy.schema.source === "none"

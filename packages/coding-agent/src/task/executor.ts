@@ -574,7 +574,7 @@ export interface ExecutorOptions {
 	/**
 	 * The spawning session's effective thinking level (its resolved level under `auto`). The child never thinks
 	 * harder: an effort caps every level it resolves to, and `off` spawns it with thinking off. Unset (a parent
-	 * model without an effort surface) leaves the child uncapped.
+	 * model without an effort surface, or a user's `^model:level` tag) leaves the child uncapped.
 	 */
 	parentThinkingLevel?: ThinkingLevel;
 	/** Caller-requested coarse effort (`lo`/`med`/`hi`); maps onto the resolved model's supported thinking range and wins over {@link thinkingLevel}. */
