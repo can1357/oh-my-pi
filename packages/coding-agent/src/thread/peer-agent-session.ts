@@ -167,6 +167,16 @@ export class PeerAgentSession implements AgentSessionHandle {
 		return this.#field("sessionAgents");
 	}
 
+	/** A peer holds no tool adapters: only the session on its home thread can lend one. */
+	getRpcHostTool(_name: string): undefined {
+		return undefined;
+	}
+
+	/** Active tools are the home thread's live state, which a mirrored view does not carry. */
+	isToolActive(_name: string): boolean {
+		return false;
+	}
+
 	hasQueuedIrcFrom(from: string): boolean {
 		return mainBridge().remote.callSync("hasQueuedIrcFrom", this, from);
 	}

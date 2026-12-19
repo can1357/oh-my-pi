@@ -54,6 +54,7 @@ import {
 } from "./executor";
 import { isCompletionProbeEnabled } from "./completion-probe";
 import { discoverAgents, getAgent } from "./discovery";
+import { hostToolSource, listedHostTools } from "./host-tools";
 import {
 	assertPerCallModelApproved,
 	parentModelGrantPattern,
@@ -592,6 +593,11 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 		}
 	}
 	mcpFollower?.bind(session);
+	// A revived child keeps each listed host tool its parent still has active, called through the
+	// parent's adapter; one the parent dropped is silently gone (see `listedHostTools`).
+	const hostSource = hostToolSource(parentSession);
+	const hostTools = hostSource ? listedHostTools(hostSource, init.tools) : [];
+	if (hostTools.length > 0) await session.refreshRpcHostTools(hostTools);
 	// Clamp the active set to the persisted list: createAgentSession's
 	// `alwaysInclude` can re-add non-defaultInactive extension/custom tools
 	// the original run didn't carry. Unknown/missing names are ignored.

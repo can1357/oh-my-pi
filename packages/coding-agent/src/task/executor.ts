@@ -9,7 +9,7 @@
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import path from "node:path";
-import type { AgentEvent, AgentIdentity, AgentMessage, AgentTelemetryConfig } from "@oh-my-pi/pi-agent-core";
+import type { AgentEvent, AgentIdentity, AgentMessage, AgentTelemetryConfig, AgentTool } from "@oh-my-pi/pi-agent-core";
 import { AgentBusyError, extractIntent, recordHandoff, resolveTelemetry } from "@oh-my-pi/pi-agent-core";
 import type { Api, AssistantMessageEvent, Model, ServiceTierByFamily, ToolCall, Usage } from "@oh-my-pi/pi-ai";
 import { SERVICE_TIER_FAMILIES } from "@oh-my-pi/pi-ai/types";
@@ -144,6 +144,7 @@ import { runFollowUpTurnOnHome, runSubprocessPlaced } from "../thread/executor-r
 import { existingSubagentWorkerPool, subagentWorkerPool } from "../thread/subagent-worker";
 import type { WorkspaceTree } from "../workspace-tree";
 import { isCompletionProbeEnabled, startCompletionProbe } from "./completion-probe";
+import { listedHostTools } from "./host-tools";
 import { appendToolResult, createTaskWidgetInputs, TOOLS_SOURCE_LABEL } from "./widget-inputs";
 import { TextTap } from "../job-widgets/text-tap";
 import { TOOLS_SOURCE_ID } from "../job-widgets/types";
@@ -608,6 +609,11 @@ export interface ExecutorOptions {
 	enableMCP?: boolean;
 	/** Kernel-defined tools explicitly exposed by the parent eval session. */
 	customTools?: CustomTool[];
+	/**
+	 * The parent's own `set_host_tools` adapters for tools the agent names in `tools`, registered
+	 * on the child so those calls run with the parent's authority (see `listedHostTools`).
+	 */
+	hostTools?: AgentTool[];
 	/** Workpool items accepted by the child yield tool during this turn. */
 	workPoolYieldItems?: WorkPoolYieldItem[];
 	/**
@@ -4976,6 +4982,8 @@ interface SubagentSessionSpec {
 		| "onFirstChatDispatch"
 	>;
 	prompt: SubagentPromptInputs;
+	/** Names of the host tools the spawn forwarded; a rebuild re-filters them against the parent. */
+	hostToolNames?: string[];
 }
 
 /** Launch-only session inputs: a revived session restores these from its transcript or goes without. */
@@ -5358,6 +5366,15 @@ function createWarmSubagentReviver(capture: WarmReviveCapture): AgentReviver {
 				throw error;
 			}
 			mcpFollower?.bind(revived);
+			// Same rule as a cold revive: the rebuilt child keeps each listed host tool its parent
+			// still has active, through the parent's current adapter. The adapter is re-read rather
+			// than reused, so a host `set_host_tools` since the spawn is honored on both paths.
+			const hostToolNames = capture.spec.hostToolNames;
+			if (hostToolNames?.length) {
+				const parent = AgentRegistry.global().get(capture.spec.options.parentAgentId ?? MAIN_AGENT_ID)?.session;
+				const hostTools = parent ? listedHostTools(parent, hostToolNames) : [];
+				if (hostTools.length > 0) await revived.refreshRpcHostTools(hostTools);
+			}
 			trackSubagentSettings(revived, capture);
 			trackSubagentPendingCandidate(revived, capture);
 			trackSubagentIrcRoster(revived, capture.spec.prompt);
@@ -6157,6 +6174,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 					ircRenders: new Map(),
 					reviving: false,
 				},
+				...(options.hostTools?.length ? { hostToolNames: options.hostTools.map(tool => tool.name) } : {}),
 			};
 
 			const sessionManager = await awaitAbortable(sessionManagerPromise);
@@ -6219,6 +6237,11 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 				throw err;
 			}
 			mcpFollower?.bind(session);
+			// A host tool the agent lists is registered after creation, so it joins the active set
+			// before the first prompt folds the child's tool surface (see `listedHostTools`).
+			if (options.hostTools?.length) {
+				await awaitAbortable(session.refreshRpcHostTools(options.hostTools));
+			}
 			// The SDK records a new session's initial model as the default role.
 			// Pin the child's own chain so a parent default sharing that model
 			// cannot steal its fallback routing. Resumed history keeps its role.

@@ -777,6 +777,14 @@ export class RemoteAgentSession implements AgentViewSession {
 		return this.#toolNames.has(name) ? this.#mainAncestor()?.getToolByName(name) : undefined;
 	}
 
+	getRpcHostTool(name: string): AgentTool | undefined {
+		return this.#toolNames.has(name) ? this.#mainAncestor()?.getRpcHostTool(name) : undefined;
+	}
+
+	isToolActive(name: string): boolean {
+		return this.#toolNames.has(name);
+	}
+
 	hasBuiltInTool(name: string): boolean {
 		return this.#builtInTools.has(name);
 	}

@@ -675,6 +675,8 @@ export class SessionTools {
 	#builtInToolNames: Set<string>;
 	#hasNativeTool: SessionToolsOptions["hasNativeTool"];
 	#rpcHostToolNames = new Set<string>();
+	/** The adapters behind {@link #rpcHostToolNames}, before this session wrapped them for its own registry. */
+	#rpcHostTools = new Map<string, AgentTool>();
 	#mcpManagerToolNames = new Set<string>();
 	#extensionMcpTools = new Map<string, AgentTool>();
 	#toolCommands: ToolCommandState | undefined;
@@ -1344,6 +1346,11 @@ export class SessionTools {
 	/** Whether the live registry entry is owned by the RPC host. */
 	hasRpcHostTool(name: string): boolean {
 		return this.#rpcHostToolNames.has(name);
+	}
+
+	/** The RPC host's own adapter for `name`, before this session's registry wrapped it. */
+	getRpcHostTool(name: string): AgentTool | undefined {
+		return this.#rpcHostTools.get(name);
 	}
 
 	/** Whether the current MCP entry came from the manager snapshot. */
@@ -3552,6 +3559,7 @@ export class SessionTools {
 		}
 
 		const previousRpcHostToolNames = new Set(this.#rpcHostToolNames);
+		const previousAdapters = new Map(this.#rpcHostTools);
 		const previousActiveToolNames = this.getEnabledToolNames();
 		const previousRpcHostTools = new Map(
 			[...previousRpcHostToolNames].flatMap(name => {
@@ -3563,6 +3571,7 @@ export class SessionTools {
 			this.#toolRegistry.delete(name);
 		}
 		this.#rpcHostToolNames.clear();
+		this.#rpcHostTools.clear();
 
 		const extensionRunner = this.#host.extensionRunner();
 		for (const tool of rpcTools) {
@@ -3572,6 +3581,7 @@ export class SessionTools {
 			) as AgentTool;
 			this.#toolRegistry.set(finalTool.name, finalTool);
 			this.#rpcHostToolNames.add(finalTool.name);
+			this.#rpcHostTools.set(finalTool.name, tool);
 		}
 
 		const activeNonRpcToolNames = previousActiveToolNames.filter(name => !previousRpcHostToolNames.has(name));
@@ -3588,6 +3598,7 @@ export class SessionTools {
 		} catch (error) {
 			for (const name of this.#rpcHostToolNames) this.#toolRegistry.delete(name);
 			this.#rpcHostToolNames = previousRpcHostToolNames;
+			this.#rpcHostTools = previousAdapters;
 			for (const [name, tool] of previousRpcHostTools) this.#toolRegistry.set(name, tool);
 			throw error;
 		}

@@ -46,6 +46,7 @@ import { isSessionIrcEnabled } from "../irc/messaging";
 import { buildOutputValidator } from "../tools/output-schema-validator";
 import { trackLateCleanup } from "../utils/late-cleanup";
 import { type DiscoveryResult, discoverAgents, getAgent } from "./discovery";
+import { hostToolSource, listedHostTools } from "./host-tools";
 import { renderStepPrompts } from "./steps";
 import {
 	type ExecutorOptions,
@@ -795,6 +796,8 @@ function buildExecutorOptions(
 	const localProtocolOptions = sessionLocalProtocolOptions(session);
 	const restrictToolNames = policy.planMode || session.restrictToolNames === true;
 	const enableMCP = !restrictToolNames && (session.enableMCP ?? true);
+	const hostSource = hostToolSource(session);
+	const hostTools = hostSource ? listedHostTools(hostSource, policy.effectiveAgent.tools) : [];
 	return {
 		cwd: session.cwd,
 		costGate: session.costGate,
@@ -880,6 +883,7 @@ function buildExecutorOptions(
 		mcpServers: session.mcpServers,
 		enableMCP,
 		customTools: request.customTools,
+		hostTools: hostTools.length > 0 ? hostTools : undefined,
 		workPoolYieldItems: request.workPoolYieldItems,
 		contextFiles: session.contextFiles,
 		noContextFiles: session.noContextFiles,

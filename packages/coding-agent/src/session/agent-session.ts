@@ -9633,6 +9633,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#tools.getToolByName(name);
 	}
 
+	/** Whether `name` is in this session's active set, so a spawn from it may forward the tool. */
+	isToolActive(name: string): boolean {
+		return this.getActiveToolNames().includes(name);
+	}
+
 	/** Looks up an enabled eval-bridge tool with the session's permission gate applied. */
 	getToolForEvalBridge(name: string): AgentTool | undefined {
 		return this.#tools.getToolForEvalBridge(name);
@@ -9682,6 +9687,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** Whether the live registry entry is owned by the RPC host. */
 	hasRpcHostTool(name: string): boolean {
 		return this.#tools.hasRpcHostTool(name);
+	}
+
+	/** The RPC host's own adapter for `name`, before this session's registry wrapped it. */
+	getRpcHostTool(name: string): AgentTool | undefined {
+		return this.#tools.getRpcHostTool(name);
 	}
 
 	/** Whether the current MCP entry came from the manager snapshot. */
