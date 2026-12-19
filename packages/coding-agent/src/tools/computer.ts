@@ -11,7 +11,13 @@ import computerUsePrompt from "../prompts/system/computer-use.md" with { type: "
 import { enforceInlineByteCap, saveOutputArtifact } from "./streaming-output";
 import { assertActEnabled, describeActDecision, describeExpectVerdict, isActEnabled } from "./act/decide";
 import { actInWindow, type ComputerCaller, expectInWindow, type WindowActOptions } from "./computer/act";
-import { type ComputerCallStep, isReadOnlyComputerCall, renderComputerCall } from "./computer/call";
+import {
+	COMPUTER_CALLBACK_MARKER_ERROR,
+	type ComputerCallStep,
+	chainContainsFnMarker,
+	isReadOnlyComputerCall,
+	renderComputerCall,
+} from "./computer/call";
 import {
 	type ComputerScreenshot,
 	type ComputerSessionSnapshot,
@@ -168,6 +174,10 @@ export function computerApproval(args: unknown): ToolApprovalDecision {
 	if (args === null || typeof args !== "object" || Array.isArray(args) || !("action" in args)) return "exec";
 	if (args.action === "capabilities") return "read";
 	if (args.action === "call") {
+		// Reject callback markers before prompting: approval cannot make them valid.
+		if ("chain" in args && Array.isArray(args.chain) && chainContainsFnMarker(args.chain)) {
+			return { tier: "exec", policy: "deny", override: true, reason: COMPUTER_CALLBACK_MARKER_ERROR };
+		}
 		// Malformed chains fall to exec here and fail schema validation at invoke time.
 		try {
 			return "chain" in args && Array.isArray(args.chain) && isReadOnlyComputerCall(args.chain) ? "read" : "exec";

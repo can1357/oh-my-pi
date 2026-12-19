@@ -5,7 +5,11 @@ import * as path from "node:path";
 import { inspect } from "node:util";
 import { createContext, runInContext } from "node:vm";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import type { EvalPreludeDefinition, HostEvalPreludeDefinition } from "@oh-my-pi/pi-coding-agent/eval/preludes";
+import {
+	type EvalPreludeDefinition,
+	type HostEvalPreludeDefinition,
+	invokeEvalPrelude,
+} from "@oh-my-pi/pi-coding-agent/eval/preludes";
 import { executeJs } from "@oh-my-pi/pi-coding-agent/eval/js/executor";
 import { disposeAllKernelSessions, executePython } from "@oh-my-pi/pi-coding-agent/eval/py/executor";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
@@ -753,10 +757,13 @@ describe("computer prelude", () => {
 		for (const [parameters, approval] of [
 			[{ action: "run", code: "1", read_only: true }, "exec"],
 			[call(["windows"]), "read"],
-			[{ action: "call", chain: [{ method: "windows", args: [{ __omp_fn: "() => 1" }] }] }, "exec"],
+			[
+				{ action: "call", chain: [{ method: "windows", args: [{ __omp_fn: "() => 1" }] }] },
+				{ tier: "exec", policy: "deny", override: true, reason: expect.stringContaining("computer.run(fn)") },
+			],
 			[
 				{ action: "call", chain: [{ method: "windows", args: [{ filter: { cb: { __omp_fn: "() => 1" } } }] }] },
-				"exec",
+				{ tier: "exec", policy: "deny", override: true, reason: expect.stringContaining("computer.run(fn)") },
 			],
 			[call(["window", "42"], ["ax"]), "read"],
 			[call(["ref", "e1"], ["press"]), "exec"],
@@ -766,8 +773,8 @@ describe("computer prelude", () => {
 			[{ action: "capabilities" }, "read"],
 			[{ action: "close" }, "exec"],
 			["garbage", "exec"],
-		] as Array<[unknown, "read" | "exec"]>) {
-			expect(computerApproval(parameters)).toBe(approval);
+		] as Array<[unknown, unknown]>) {
+			expect(computerApproval(parameters)).toEqual(approval);
 		}
 		await expect(
 			prelude.invoke(
@@ -782,6 +789,43 @@ describe("computer prelude", () => {
 			message: expect.stringContaining("plain data arguments only"),
 		});
 		await prelude.invoke({ action: "close" }, context);
+	});
+
+	it("enforces approval at invokeEvalPrelude in headless write mode", async () => {
+		const runSpy = vi.spyOn(IDLE_CONTROLLER, "run");
+		const settings = Settings.isolated({ "computer.enabled": true, "tools.approvalMode": "write" });
+		const session = { ...toolSession(), settings } as unknown as ToolSession;
+		const prelude = createComputerPrelude(session, () => IDLE_CONTROLLER);
+		const gateSession = {
+			...session,
+			getEvalPreludes: () => [prelude],
+		} as unknown as ToolSession;
+		const context = {
+			session: gateSession,
+			toolCallId: "computer-approval-gate",
+			context: { settings, hasUI: false } as unknown as AgentToolContext,
+		};
+
+		// Ordinary read-only inspection passes without prompting.
+		const inspected = await invokeEvalPrelude("computer", call(["windows"]), context);
+		expect(inspected).toBeDefined();
+		expect(runSpy).toHaveBeenCalledTimes(1);
+
+		// read_only: true does not lower computer.run below exec, so headless write rejects without calling controller.
+		await expect(
+			invokeEvalPrelude("computer", { action: "run", code: "1", read_only: true }, context),
+		).rejects.toThrow("requires approval");
+		expect(runSpy).toHaveBeenCalledTimes(1);
+
+		// Callback markers deny immediately with computer.run(fn) guidance instead of prompting.
+		await expect(
+			invokeEvalPrelude(
+				"computer",
+				{ action: "call", chain: [{ method: "windows", args: [{ cb: { __omp_fn: "() => 1" } }] }] },
+				context,
+			),
+		).rejects.toThrow("computer.run(fn)");
+		expect(runSpy).toHaveBeenCalledTimes(1);
 	});
 
 	it("keeps text it types, sets or copies out of status lines", () => {

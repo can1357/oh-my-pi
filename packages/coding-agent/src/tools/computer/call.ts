@@ -104,6 +104,20 @@ function describe(methods: MethodPolicies): string {
 	return Object.keys(methods).join(", ");
 }
 
+/** Error message for direct computer helper calls containing callback markers. */
+export const COMPUTER_CALLBACK_MARKER_ERROR =
+	"Computer direct helper calls accept plain data arguments only; use computer.run(fn) for callbacks.";
+
+/** Whether any step in a raw computer call chain contains a callback marker. */
+export function chainContainsFnMarker(chain: readonly unknown[]): boolean {
+	for (const step of chain) {
+		if (step && typeof step === "object" && "args" in step && Array.isArray(step.args) && containsFnMarker(step.args)) {
+			return true;
+		}
+	}
+	return false;
+}
+
 function validateChain(chain: readonly ComputerCallStep[]): void {
 	if (chain.length === 0) {
 		throw new ToolError("Action 'call' requires a non-empty 'chain'.");
@@ -111,12 +125,8 @@ function validateChain(chain: readonly ComputerCallStep[]): void {
 	if (chain.length > 2) {
 		throw new ToolError("Call chains support one handle hop at most; use computer.run(fn) for longer sequences.");
 	}
-	for (const step of chain) {
-		if (containsFnMarker(step.args)) {
-			throw new ToolError(
-				"Computer direct helper calls accept plain data arguments only; use computer.run(fn) for callbacks.",
-			);
-		}
+	if (chainContainsFnMarker(chain)) {
+		throw new ToolError(COMPUTER_CALLBACK_MARKER_ERROR);
 	}
 	const root = chain[0]!;
 	if (!Object.hasOwn(DESKTOP_METHODS, root.method)) {
