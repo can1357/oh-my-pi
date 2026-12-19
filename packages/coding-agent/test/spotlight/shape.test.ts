@@ -972,7 +972,8 @@ describe("spotlight shaping", () => {
 				"index 1234567..abcdef0 100644",
 				`--- a/${old}.ts`,
 				`+++ b/${name}.ts`,
-				"@@ -1,0 +2,90 @@",
+				"@@ -1 +1,91 @@",
+				"", // Blank context with diff.suppressBlankEmpty.
 				...changes.map(row => `+${name} ${row}`),
 			];
 		});
@@ -990,6 +991,18 @@ describe("spotlight shaping", () => {
 			const row = /^\+(\w+) row /.exec(line);
 			if (row) expect(file).toEndWith(` b/${row[1]}.ts`);
 		}
+	});
+
+	it("keeps ordinary index rows after a mode change out of the Git header", async () => {
+		const lines = [
+			"diff --git a/run b/run",
+			"old mode 100644",
+			"new mode 100755",
+			...rows(300).map(row => `index ${row}`),
+		];
+		const out = await shape(bash("git diff; cat report", lines.join("\n")), { rank: 0.1 });
+		expect(out.text).toContain("new mode 100755");
+		expect(out.text).toContain(lines.at(-1)!);
 	});
 
 	it("shows a selected rename with both paths even in a patch without hunks", async () => {
