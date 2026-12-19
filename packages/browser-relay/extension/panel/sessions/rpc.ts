@@ -200,6 +200,8 @@ function entryId(value: unknown): string | undefined {
 	return typeof id === "string" ? id : undefined;
 }
 
+class OverlayStopDeclined extends Error {}
+
 /** {@link PanelSession} over one rpc session the worker owns. */
 export class RpcPanelSession implements PanelSession {
 	readonly kind = "rpc";
@@ -313,19 +315,22 @@ export class RpcPanelSession implements PanelSession {
 		});
 	}
 
-	async abort(): Promise<readonly QueuedDraft[]> {
+	async abort(overlayStopToken?: string): Promise<readonly QueuedDraft[]> {
 		if (this.#phase === "ended") throw new Error(this.#endedReason ?? "the session has ended");
 		this.#aborting = true;
 		this.#rebuildState();
 		this.#commit();
 		try {
-			const response = await this.#call({ type: "abort_and_restore_queue" });
+			const response = await this.#call({ type: "abort_and_restore_queue" }, overlayStopToken);
 			if (response.command !== "abort_and_restore_queue")
 				throw new Error("unexpected response to abort_and_restore_queue");
 			const { steering, followUp, imagesDropped, truncated } = response.data;
 			if (truncated) this.#pushNotice("warning", "some queued messages were too large to hand back");
 			else if (imagesDropped) this.#pushNotice("warning", "queued images were too large to hand back");
 			return [...steering, ...followUp].map(message => ({ text: message.text, images: message.images ?? [] }));
+		} catch (error) {
+			if (error instanceof OverlayStopDeclined) return [];
+			throw error;
 		} finally {
 			this.#aborting = false;
 			this.#rebuildState();
@@ -432,13 +437,25 @@ export class RpcPanelSession implements PanelSession {
 	}
 
 	/** Sends `command` and resolves with its successful response; rejects on failure or when the session ends. */
-	#call(command: RpcCommand): Promise<RpcOk> {
+	#call(command: RpcCommand, overlayStopToken?: string): Promise<RpcOk> {
 		if (this.#phase === "ended") return Promise.reject(new Error(this.#endedReason ?? "the session has ended"));
 		if (this.#detached) return Promise.reject(new Error("the panel left this session"));
 		const id = `${this.#idPrefix}${++this.#seq}`;
 		const { promise, resolve, reject } = Promise.withResolvers<RpcOk>();
 		this.#pending.set(id, { resolve, reject });
-		this.#sendLine(JSON.stringify({ id, ...command })).catch(error => {
+		const send =
+			overlayStopToken === undefined
+				? this.#sendLine(JSON.stringify({ id, ...command }))
+				: this.#worker
+						.request("acceptOverlayStop", {
+							token: overlayStopToken,
+							sessionKey: this.#info.sessionKey,
+							commandId: id,
+						})
+						.then(accepted => {
+							if (!accepted) throw new OverlayStopDeclined();
+						});
+		send.catch(error => {
 			this.#pending.delete(id);
 			reject(error instanceof Error ? error : new Error(String(error)));
 		});

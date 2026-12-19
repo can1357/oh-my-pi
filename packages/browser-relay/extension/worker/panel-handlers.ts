@@ -83,5 +83,6 @@ export function installPanelHandlers(ctx: WorkerContext, rpcSessions: RpcSession
 	ctx.handle("rpcOpen", ({ cwd, title, tabIds, resume }) => rpcSessions.open({ cwd, title, tabIds, resume }));
 	ctx.handle("rpcSend", async ({ sessionKey, line }) => rpcSessions.send(sessionKey, line));
 	ctx.handle("rpcClose", ({ sessionKey }) => rpcSessions.close(sessionKey));
+	ctx.handle("rpcClaimTabs", ({ sessionKey, tabIds }) => rpcSessions.claimTabs(sessionKey, tabIds));
 	ctx.handle("rpcSessions", () => rpcSessions.list());
 }

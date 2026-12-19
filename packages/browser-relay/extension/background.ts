@@ -24,7 +24,7 @@ import { PanelHub } from "./worker/panel-hub";
 import { connectRelay, relayStatus, setBusy, setRelayHandlers } from "./worker/relay";
 import { installRelayEvents, setDownloadNaming } from "./worker/relay-events";
 import { runRelayRpc } from "./worker/relay-rpc";
-import { RPC_ABORT_LINE, RpcSessions } from "./worker/rpc-sessions";
+import { RpcSessions } from "./worker/rpc-sessions";
 import { installSchedules } from "./worker/schedules";
 import { installSidePanel } from "./worker/side-panel";
 import { tabContext } from "./worker/tabs";
@@ -71,16 +71,12 @@ setRelayHandlers({
 });
 installRelayEvents();
 installPanelHandlers(ctx, rpcSessions);
-installOverlayEvents({
+const overlayEvents = installOverlayEvents(rpcSessions, {
 	emit: event => hub.emit(event),
-	panelConnected: () => hub.connected,
-	abortTab: async tabId => {
-		const session = await rpcSessions.forTab(tabId);
-		if (!session) return false;
-		rpcSessions.send(session.sessionKey, RPC_ABORT_LINE);
-		return true;
-	},
+	panelConnected: windowId => hub.hasPanel(windowId),
 });
+hub.handle("takeOverlayOpen", ({ windowId }) => overlayEvents.takeOpen(windowId));
+hub.handle("acceptOverlayStop", request => overlayEvents.acceptStop(request));
 installSidePanel(windowId => hub.hasPanel(windowId));
 installSchedules(ctx);
 installTeach(ctx);
