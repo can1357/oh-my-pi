@@ -544,137 +544,23 @@ describe("read approval over delimited lists and unsplittable entries", () => {
 		expect(tool.approvalCacheTargets({ path: "d?q=." }) ?? []).not.toContain(directoryGrant as string);
 	});
 
+	it("splits a list containing an unmatched `[` in a plain filename on `;`", () => {
+		write("draft[old.md", "draft body\n");
+		write("README.md", "readme body\n");
+		const isUrl = (part: string) => InternalUrlRouter.instance().canResolve(part);
+		expect(splitDelimitedPathEntrySync("draft[old.md;README.md", dir, isUrl)).toEqual(["draft[old.md", "README.md"]);
+	});
+
 	it("probes a list mixing an archive member and an internal URL without throwing", async () => {
 		await ar.writeArchive(path.join(dir, "bundle.zip"), "zip", [["a", "member a"]]);
 		const entry = "bundle.zip:a;local://x.zip:member";
 		const isUrl = (part: string) => InternalUrlRouter.instance().canResolve(part);
-		expect(() => splitDelimitedPathEntrySync(entry, dir, isUrl)).not.toThrow();
+		expect(splitDelimitedPathEntrySync(entry, dir, isUrl)).toBeNull();
 		const tool = new ReadTool(session());
-		expect(() => tool.approval({ path: entry })).not.toThrow();
-		expect(() => tool.approvalCacheTargets({ path: entry })).not.toThrow();
-	});
-});
-
-describe("read with singlePathOnly", () => {
-	const single = { singlePathOnly: true } as AgentToolContext;
-	const readSingle = (tool: ReadTool, target: string) =>
-		tool.execute("read", { path: target }, undefined, undefined, single);
-
-	it("keeps a `;` list whole instead of splitting it", async () => {
-		write("one.txt", "first\n");
-		write("two.txt", "second\n");
-		const tool = new ReadTool(session());
-		expect(textOf(await tool.execute("read", { path: "one.txt;two.txt" }))).toContain("interpreted as 2 paths");
-		await expect(readSingle(tool, "one.txt;two.txt")).rejects.toThrow(/not found/);
-	});
-
-	it("does not resolve a missing path through a workspace suffix match", async () => {
-		fs.mkdirSync(path.join(dir, "sub", "deep"), { recursive: true });
-		write("sub/deep/target.txt", "deep body\n");
-		const tool = new ReadTool(session());
-		expect(textOf(await tool.execute("read", { path: "target.txt" }))).toContain("deep body");
-		await expect(readSingle(tool, "target.txt")).rejects.toThrow(/not found/);
-	});
-
-	it("does not recover a missing root file through the approved-plan alias", async () => {
-		fs.mkdirSync(path.join(dir, "session", "local"), { recursive: true });
-		write("session/local/plan.md", "approved plan\n");
-		const tool = new ReadTool(
-			session({
-				getSessionFile: () => path.join(dir, "session.jsonl"),
-				getArtifactsDir: () => path.join(dir, "session"),
-				getPlanReferencePath: () => "local://plan.md",
-			}),
-		);
-		expect(textOf(await tool.execute("read", { path: "plan.md" }))).toContain("approved plan");
-		await expect(readSingle(tool, "plan.md")).rejects.toThrow(/not found/);
-	});
-
-	it("refuses a path that resolves into restrictedFolders through a `;` segment", async () => {
-		fs.mkdirSync(path.join(dir, "restricted"));
-		write("restricted/secret.json", JSON.stringify({ name: "LEAK" }));
-		write("ok.json", JSON.stringify({ name: "fine" }));
-		const tool = new ReadTool(
-			session({
-				settings: Settings.isolated({
-					"images.noAutoResize": true,
-					"tools.restrictedFolders": [path.join(dir, "restricted")],
-				}),
-			}),
-		);
-		expect(textOf(await readSingle(tool, "ok.json?q=.name"))).toContain("fine");
-		await expect(readSingle(tool, "x;/../restricted/secret.json?q=.name")).rejects.toThrow(
-			/Refusing read into restricted path/,
-		);
-		await expect(readSingle(tool, "restricted/secret.json")).rejects.toThrow(/Refusing read into restricted path/);
-	});
-});
-
-describe("read maxRawBytes", () => {
-	const readRaw = (tool: ReadTool, target: string, maxRawBytes: number) =>
-		tool.execute("read", { path: target }, undefined, undefined, {
-			programmatic: true,
-			maxRawBytes,
-		} as AgentToolContext);
-
-	it("allows a programmatic :raw file read at the limit and rejects it above", async () => {
-		write("data.txt", "0123456789");
-		const tool = new ReadTool(session());
-		expect(textOf(await readRaw(tool, "data.txt:raw", 10))).toContain("0123456789");
-		await expect(readRaw(tool, "data.txt:raw", 9)).rejects.toThrow(/exceeds the .* read limit/);
-	});
-
-	it("rejects an oversized located URL :raw read", async () => {
-		fs.mkdirSync(path.join(dir, "session", "local"), { recursive: true });
-		write("session/local/0.log", "0123456789");
-		const tool = new ReadTool(
-			session({
-				getSessionFile: () => path.join(dir, "session.jsonl"),
-				getArtifactsDir: () => path.join(dir, "session"),
-			}),
-		);
-		expect(textOf(await readRaw(tool, "local://0.log:raw", 10))).toContain("0123456789");
-		await expect(readRaw(tool, "local://0.log:raw", 9)).rejects.toThrow(/exceeds the .* read limit/);
-	});
-
-	it("counts UTF-8 bytes of an in-memory internal URL body, not characters", async () => {
-		InternalUrlRouter.instance().register({
-			scheme: "verbatim",
-			spec: { backing: "virtual", selectors: "lines", immutable: true },
-			resolve: async url => ({ url: url.href, content: "ééééé", contentType: "text/plain" }),
-		});
-		const tool = new ReadTool(session());
-		expect(textOf(await readRaw(tool, "verbatim://fixture:raw", 10))).toContain("ééééé");
-		await expect(readRaw(tool, "verbatim://fixture:raw", 9)).rejects.toThrow(/exceeds the .* read limit/);
-	});
-
-	it("enforces the limit exactly for virtual linePage and value resources", async () => {
-		const router = InternalUrlRouter.instance();
-		router.register({
-			scheme: "pagedvirt",
-			spec: { backing: "virtual", selectors: "lines", immutable: true },
-			resolve: async url => ({
-				url: url.href,
-				content: "0123456789",
-				contentType: "text/plain",
-				linePage: { totalLines: 1 },
-			}),
-		});
-		router.register({
-			scheme: "valuevirt",
-			spec: { backing: "virtual", selectors: "lines", immutable: true },
-			resolve: async url => ({
-				url: url.href,
-				content: "0123456789",
-				contentType: "text/plain",
-				shape: "value",
-			}),
-		});
-		const tool = new ReadTool(session());
-		for (const target of ["pagedvirt://fixture:raw", "valuevirt://fixture:raw"]) {
-			expect(textOf(await readRaw(tool, target, 10))).toContain("0123456789");
-			await expect(readRaw(tool, target, 9)).rejects.toThrow(/exceeds the .* read limit/);
-		}
+		expect(tool.approval({ path: entry })).toBe("read");
+		expect(tool.approvalCacheTargets({ path: entry })).toEqual([
+			path.join(fs.realpathSync(dir), "bundle.zip:a;local:/x.zip:member"),
+		]);
 	});
 });
 

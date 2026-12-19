@@ -828,16 +828,29 @@ export async function splitDelimitedPathEntry(
 }
 
 /**
- * Split `text` on top-level `;`, respecting `"..."` quotes, `\`, and `()`/`[]`/`{}` nesting
- * so `;` inside `?q=...` jq expressions (like `[limit(1; .name)]` or `"a;b"`) stays intact.
+ * Split `text` on top-level `;`. Nesting (`()`/`[]`/`{}`) and `"..."` quotes are only
+ * tracked after a `?` in the current segment so `;` inside `?q=...` jq expressions
+ * stays intact without hiding `;` after a plain filename containing `[` (e.g. `draft[old.md;README.md`).
  */
 function splitTopLevelSemicolons(text: string): string[] {
 	const parts: string[] = [];
+	let inQuery = false;
 	let depth = 0;
 	let quoted = false;
 	let start = 0;
 	for (let i = 0; i < text.length; i++) {
 		const ch = text[i];
+		if (!inQuery) {
+			if (ch === "\\") {
+				i++;
+			} else if (ch === "?") {
+				inQuery = true;
+			} else if (ch === ";") {
+				parts.push(text.slice(start, i));
+				start = i + 1;
+			}
+			continue;
+		}
 		if (quoted) {
 			if (ch === "\\") i++;
 			else if (ch === '"') quoted = false;
@@ -852,6 +865,7 @@ function splitTopLevelSemicolons(text: string): string[] {
 		} else if (ch === ";" && depth === 0) {
 			parts.push(text.slice(start, i));
 			start = i + 1;
+			inQuery = false;
 		}
 	}
 	parts.push(text.slice(start));
@@ -873,7 +887,10 @@ function pathExistsSync(
 		fs.statSync(resolveToCwd(candidate, cwd));
 		return "exists";
 	} catch (err) {
-		return MISSING_OR_INVALID_PATH_CODES.has((err as NodeJS.ErrnoException).code ?? "") ? "missing" : "unknown";
+		for (const code of MISSING_OR_INVALID_PATH_CODES) {
+			if (hasFsCode(err, code)) return "missing";
+		}
+		return "unknown";
 	}
 }
 
