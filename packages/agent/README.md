@@ -350,7 +350,7 @@ const agent = new Agent({
 For direct control without the Agent class:
 
 ```typescript
-import { agentLoop, agentLoopContinue, AgentContext, AgentLoopConfig } from "@oh-my-pi/pi-agent-core";
+import { agentLoop, agentLoopContinue, type AgentContext, type AgentLoopConfig } from "@oh-my-pi/pi-agent-core";
 
 const context: AgentContext = {
 	systemPrompt: ["You are helpful."],
