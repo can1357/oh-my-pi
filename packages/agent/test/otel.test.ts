@@ -80,6 +80,7 @@ const toolTurns = (name: string): MockResponse[] => [
 ];
 
 interface RunOptions {
+	signal?: AbortSignal;
 	model?: MockModelOptions;
 	systemPrompt?: string[];
 	tools?: AgentTool[];
@@ -93,7 +94,7 @@ async function run(responses: MockResponse[], config: Partial<AgentLoopConfig> =
 		[createUserMessage("hi")],
 		{ systemPrompt: options.systemPrompt ?? [], messages: [], tools: options.tools ?? [] },
 		{ model: mock.model, convertToLlm, telemetry: {}, ...config },
-		undefined,
+		options.signal,
 		options.stream?.(mock) ?? mock.stream,
 	);
 	for await (const _ of loop);
@@ -305,6 +306,23 @@ describe("agent-loop OTEL instrumentation", () => {
 			});
 		},
 	);
+
+	it("keeps an abort reason out of the tool span status when capture is off", async () => {
+		const controller = new AbortController();
+		await run(
+			toolTurns("echo"),
+			{
+				telemetry: {
+					captureMessageContent: false,
+					onSpanStart: ctx => {
+						if (ctx.kind === "execute_tool") controller.abort("private cancellation reason");
+					},
+				},
+			},
+			{ tools: [tool("echo")], signal: controller.signal },
+		);
+		expect(findSpan("execute_tool echo")?.status).toEqual({ code: SpanStatusCode.ERROR, message: "tool_aborted" });
+	});
 
 	it("records ERROR status + exception when a tool throws", async () => {
 		const fail = tool("fail", async () => {
