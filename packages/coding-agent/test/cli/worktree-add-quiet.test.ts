@@ -1,83 +1,88 @@
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { addWorktree } from "@oh-my-pi/pi-coding-agent/cli/worktree-cli";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { stripGitRepoLocationEnv } from "@oh-my-pi/pi-utils";
 import { $ } from "bun";
 
-const cli = path.resolve(import.meta.dir, "../../src/cli.ts");
 const cloneWarning = "warning: worktree clone fell back to plain checkout:";
 const trackedContent = "tracked file\n";
+
+function renderConsoleCalls(calls: readonly unknown[][]): string {
+	return calls.map(args => args.map(String).join(" ")).join("\n");
+}
 
 describe("worktree add clone warnings", () => {
 	let root: string;
 	let repo: string;
-	let env: Record<string, string>;
+	let gitEnv: Record<string, string>;
+	let settingsSpy: { mockRestore(): void };
+	let logSpy: { mock: { calls: unknown[][] }; mockRestore(): void };
+	let errorSpy: { mock: { calls: unknown[][] }; mockRestore(): void };
 
 	beforeEach(async () => {
 		root = await fs.mkdtemp(path.join(os.tmpdir(), "omp-wt-quiet-"));
 		repo = path.join(root, "repo");
-		const home = path.join(root, "home");
-		await fs.mkdir(home);
-		env = {};
+		gitEnv = {};
 		for (const [key, value] of Object.entries(process.env)) {
-			if (value !== undefined) env[key] = value;
+			if (value !== undefined) gitEnv[key] = value;
 		}
-		stripGitRepoLocationEnv(env);
-		Object.assign(env, {
-			HOME: home,
-			USERPROFILE: home,
-			PI_CODING_AGENT_DIR: path.join(home, "agent"),
-			PI_CONFIG_DIR: ".omp",
-			OMP_PROFILE: "",
-			PI_PROFILE: "",
-			XDG_CONFIG_HOME: path.join(home, "config"),
+		stripGitRepoLocationEnv(gitEnv);
+		Object.assign(gitEnv, {
 			GIT_CONFIG_NOSYSTEM: "1",
-			GIT_CONFIG_GLOBAL: path.join(home, ".gitconfig"),
+			GIT_CONFIG_GLOBAL: path.join(root, ".gitconfig"),
 		});
-		await $`git init -q --template= ${repo}`.env(env).quiet();
-		await $`git -C ${repo} config core.autocrlf false`.env(env).quiet();
+		await $`git init -q --template= ${repo}`.env(gitEnv).quiet();
+		await $`git -C ${repo} config core.autocrlf false`.env(gitEnv).quiet();
 		await Bun.write(path.join(repo, "tracked.txt"), trackedContent);
-		await $`git -C ${repo} add tracked.txt`.env(env).quiet();
+		await $`git -C ${repo} add tracked.txt`.env(gitEnv).quiet();
 		await $`git -C ${repo} -c user.name=Probe -c user.email=probe@example.invalid -c commit.gpgsign=false commit -qm probe`
-			.env(env)
+			.env(gitEnv)
 			.quiet();
+
+		settingsSpy = spyOn(Settings, "init").mockResolvedValue(Settings.isolated());
+		logSpy = spyOn(console, "log").mockImplementation(() => {});
+		errorSpy = spyOn(console, "error").mockImplementation(() => {});
 	});
 
 	afterEach(async () => {
+		settingsSpy.mockRestore();
+		logSpy.mockRestore();
+		errorSpy.mockRestore();
+		process.exitCode = 0;
 		await fs.rm(root, { recursive: true, force: true });
 	});
 
-	async function add(quiet: boolean) {
+	async function add(quiet: boolean): Promise<{ stdout: string; stderr: string }> {
 		const worktree = path.join(root, "linked");
-		const flags = quiet ? ["-q", "--detach"] : ["--detach"];
-		const result = await $`${process.execPath} ${cli} worktree add ${flags} ${worktree} HEAD`
-			.cwd(repo)
-			.env(env)
-			.quiet()
-			.nothrow();
+		await addWorktree({ cwd: repo, path: worktree, commit: "HEAD", detach: true, quiet });
 
-		expect(result.exitCode, result.stderr.toString()).toBe(0);
+		expect(process.exitCode ?? 0).toBe(0);
 		expect(await Bun.file(path.join(worktree, "tracked.txt")).text()).toBe(trackedContent);
-		return result;
+		return {
+			stdout: renderConsoleCalls(logSpy.mock.calls),
+			stderr: renderConsoleCalls(errorSpy.mock.calls),
+		};
 	}
 
 	it.each([false, true])("honors quiet mode after a sparse-checkout clone failure (quiet=%p)", async quiet => {
-		await $`git -C ${repo} config core.sparseCheckout true`.env(env).quiet();
-		const result = await add(quiet);
+		await $`git -C ${repo} config core.sparseCheckout true`.env(gitEnv).quiet();
+		const { stdout, stderr } = await add(quiet);
 
 		if (quiet) {
-			expect(result.text()).toBe("");
-			expect(result.stderr.toString()).not.toContain(cloneWarning);
+			expect(stdout).toBe("");
+			expect(stderr).not.toContain(cloneWarning);
 		} else {
-			expect(result.stderr.toString()).toContain(cloneWarning);
+			expect(stderr).toContain(cloneWarning);
 		}
 	});
 
 	it.each([false, true])("adds a default worktree without a clone fallback warning (quiet=%p)", async quiet => {
-		const result = await add(quiet);
+		const { stdout, stderr } = await add(quiet);
 
-		expect(result.stderr.toString()).not.toContain(cloneWarning);
-		if (quiet) expect(result.text()).toBe("");
+		expect(stderr).not.toContain(cloneWarning);
+		if (quiet) expect(stdout).toBe("");
 	});
 });

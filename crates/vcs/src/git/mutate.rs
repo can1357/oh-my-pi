@@ -4458,6 +4458,7 @@ mod tests {
 			assert_eq!(fs::read_to_string(linked.join("build/out.txt")).unwrap(), "ignored\n");
 		} else {
 			assert!(!linked.join("build/out.txt").exists());
+			assert!(result.clone_error.is_none(), "{:?}", result.clone_error);
 		}
 		let _ = repo.worktree_remove(&linked, true);
 	}
