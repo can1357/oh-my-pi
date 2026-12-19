@@ -20,12 +20,17 @@ mod imp {
 	use std::{
 		fs::{self, File, FileTimes, FileType, OpenOptions},
 		io,
-		os::windows::fs::{FileTimesExt, OpenOptionsExt},
-		path::Path,
+		os::windows::{
+			fs::{FileTimesExt, OpenOptionsExt},
+			io::AsRawHandle as _,
+		},
+		path::{self, Path},
+		ptr,
 	};
 
 	use windows_sys::Win32::Storage::FileSystem::{
 		FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_WRITE_ATTRIBUTES,
+		GetVolumeInformationByHandleW,
 	};
 
 	use crate::{
@@ -33,12 +38,16 @@ mod imp {
 		tree::{self, TreeCopy},
 	};
 
+	// winnt.h
+	const FILE_SUPPORTS_BLOCK_REFCOUNTING: u32 = 0x0800_0000;
+
 	pub fn start(lower: &Path, merged: &Path) -> IsoResult<()> {
 		clone_tree(lower, merged, &[])
 	}
 
 	pub fn clone_tree(lower: &Path, merged: &Path, skip: &[&std::ffi::OsStr]) -> IsoResult<()> {
 		let lower = tree::canonical_existing_dir(lower, "block-clone source", IsoError::other)?;
+		ensure_block_clone_supported(&lower, merged)?;
 		tree::prepare_destination(merged, "block clone", remove_path)?;
 		let result = (|| {
 			fs::create_dir_all(merged)
@@ -50,6 +59,66 @@ mod imp {
 			let _ = remove_path(merged);
 		}
 		result
+	}
+
+	fn ensure_block_clone_supported(lower: &Path, merged: &Path) -> IsoResult<()> {
+		let source = volume_info(lower);
+		if source.is_some_and(|(_, flags)| flags & FILE_SUPPORTS_BLOCK_REFCOUNTING == 0) {
+			return Err(IsoError::unavailable(format!(
+				"Windows block clone unsupported on the source volume for {}",
+				lower.display()
+			)));
+		}
+
+		let destination = path::absolute(merged).unwrap_or_else(|_| merged.to_path_buf());
+		let target = destination
+			.ancestors()
+			.find(|dir| fs::metadata(dir).is_ok_and(|meta| meta.is_dir()))
+			.and_then(volume_info);
+		if target.is_some_and(|(_, flags)| flags & FILE_SUPPORTS_BLOCK_REFCOUNTING == 0) {
+			return Err(IsoError::unavailable(format!(
+				"Windows block clone unsupported on the destination volume for {}",
+				merged.display()
+			)));
+		}
+		if let (Some((src_serial, _)), Some((dst_serial, _))) = (source, target)
+			&& src_serial != dst_serial
+		{
+			return Err(IsoError::unavailable(format!(
+				"Windows block clone requires the same volume for {} and {}",
+				lower.display(),
+				merged.display()
+			)));
+		}
+		Ok(())
+	}
+
+	/// Reads the volume serial number and filesystem flags. If either lookup
+	/// fails, the caller can still try the per-file clone.
+	fn volume_info(dir: &Path) -> Option<(u32, u32)> {
+		// Follow junctions so a mounted volume is queried via its own handle.
+		let directory = OpenOptions::new()
+			.access_mode(0)
+			.custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+			.open(dir)
+			.ok()?;
+		let mut serial = 0;
+		let mut flags = 0;
+		// SAFETY: `directory` owns the handle, the requested outputs are live
+		// writable u32 values, and unused outputs are optional.
+		let ok = unsafe {
+			GetVolumeInformationByHandleW(
+				directory.as_raw_handle(),
+				ptr::null_mut(),
+				0,
+				&raw mut serial,
+				ptr::null_mut(),
+				&raw mut flags,
+				ptr::null_mut(),
+				0,
+			)
+		};
+		(ok != 0).then_some((serial, flags))
 	}
 
 	pub fn stop(merged: &Path) -> IsoResult<()> {
@@ -180,6 +249,52 @@ mod imp {
 		let _ = dst.set_times(times);
 		if !meta.file_type().is_symlink() {
 			let _ = dst.set_permissions(meta.permissions());
+		}
+	}
+
+	#[cfg(all(test, windows))]
+	mod tests {
+		use std::{
+			path::PathBuf,
+			time::{SystemTime, UNIX_EPOCH},
+		};
+
+		use super::{super::backend, FILE_SUPPORTS_BLOCK_REFCOUNTING, fs, volume_info};
+
+		struct TempDir(PathBuf);
+
+		impl Drop for TempDir {
+			fn drop(&mut self) {
+				let _ = fs::remove_dir_all(&self.0);
+			}
+		}
+
+		#[test]
+		fn block_clone_checks_volume_support_before_creating_destination_parents() {
+			let nanos = SystemTime::now()
+				.duration_since(UNIX_EPOCH)
+				.unwrap()
+				.as_nanos();
+			let root = std::env::temp_dir()
+				.join(format!("omp-block-clone-test-{}-{nanos}", std::process::id()));
+			fs::create_dir(&root).unwrap();
+			let root = TempDir(root);
+			let src = root.0.join("src");
+			fs::create_dir(&src).unwrap();
+			fs::write(src.join("tracked.txt"), b"block clone test").unwrap();
+			let (_, flags) = volume_info(&src).expect("query the test volume");
+
+			let nested_missing_parent = root.0.join("missing").join("nested");
+			let dst = nested_missing_parent.join("dst");
+			let result = backend().clone_tree(&src, &dst, &[]);
+			if flags & FILE_SUPPORTS_BLOCK_REFCOUNTING == 0 {
+				let err = result.expect_err("the volume does not support block cloning");
+				assert!(err.is_unavailable(), "{err}");
+				assert!(!nested_missing_parent.exists());
+			} else {
+				result.expect("clone on a volume that supports block cloning");
+				assert_eq!(fs::read(dst.join("tracked.txt")).unwrap(), b"block clone test");
+			}
 		}
 	}
 }
