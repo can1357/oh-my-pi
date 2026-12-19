@@ -1,18 +1,18 @@
 /**
- * The agent arrow with its press ring and action chip. It draws only what the relay reports as acknowledged input,
- * so a ring always means “omp pressed here”, and it never waits on or delays that input.
+ * The agent arrow with its press ring, drag trail and input symbols. It draws only acknowledged input,
+ * so a ring always means “omp pressed here”, and it never waits on or delays that input. Each input carries the
+ * appearance of the agent that sent it; one without draws omp's own light arrow.
  */
-import type { OverlayInput } from "../messages";
-import { type Gesture, NO_GESTURE, nameInput, placeChip, type Verb } from "./chip";
-import { el, skipMotion, svg } from "./dom";
+import type { OverlayAppearance, OverlayInput } from "../messages";
+import { el, skipMotion } from "./dom";
+import { Drag } from "./drag";
 import { type Point, planTrip, TRIP, type Trip, tripPointAt } from "./motion";
+import { paintArrow, paintRing, signalPainter } from "./raster";
 
-/** The notched omp pointer in a 26×30 box; its tip, the hotspot, is at (1.5, 1.5). */
-const ARROW_PATH = "M1.5 1.5 L7 28 L12.5 19.5 L20.5 27.5 L24 24 L16 16 L25 13.5 Z";
-
-/** The chip stays this long after the last input, then fades. */
-const CHIP_HOLD_MS = 1000;
-/** The arrow parks in its rest pose this long after the last input (once the chip has faded). */
+/** A key or wheel symbol settles after the strike, then fades after the last input in a burst. */
+const STRIKE_MS = 90;
+const SIGNAL_MS = 700;
+/** The arrow parks in its rest pose this long after the last input. */
 const REST_AFTER_MS = 1500;
 /** A held button stops postponing the rest pose after this long without input: its release was lost. */
 const HELD_LIMIT_MS = 10_000;
@@ -22,18 +22,52 @@ const EXPIRE_AFTER_MS = 30_000;
 const FADE_OUT_MS = 200;
 /** A multi-click press this soon after a press at the same point belongs to the click that already rang. */
 const MULTI_CLICK_MS = 600;
+/** A quick click still shows the full downstroke, even if press and release arrive in the same frame. */
+const MIN_PRESS_MS = 70;
 
 function translate(point: Point): string {
 	return `translate(${point.x.toFixed(2)}px, ${point.y.toFixed(2)}px)`;
 }
 
-/** The arrow, its chip and its rings, in one decorative layer. */
+interface Gesture {
+	pressedAt: Point | null;
+	dragging: boolean;
+}
+
+const NO_GESTURE: Gesture = { pressedAt: null, dragging: false };
+const DRAG_SLOP = 3;
+
+function nextGesture(gesture: Gesture, input: OverlayInput): Gesture {
+	switch (input.kind) {
+		case "press":
+			return { pressedAt: { x: input.x, y: input.y }, dragging: false };
+		case "release":
+			return NO_GESTURE;
+		case "move": {
+			// The button mask recovers a press or release that went undrawn.
+			if (input.buttons === 0) return NO_GESTURE;
+			const { pressedAt, dragging } = gesture;
+			if (!pressedAt) {
+				if (input.buttons === undefined) return gesture;
+				return { pressedAt: { x: input.x, y: input.y }, dragging: true };
+			}
+			if (dragging || Math.hypot(input.x - pressedAt.x, input.y - pressedAt.y) <= DRAG_SLOP) return gesture;
+			return { pressedAt, dragging: true };
+		}
+		case "wheel":
+		case "key":
+			return gesture;
+	}
+}
+
+/** The arrow, its symbols and its rings, in one decorative layer. */
 export class Pointer {
 	/** The layer to place in the overlay stage. */
 	readonly layer = el("div", "cursors");
 	readonly #cursor = el("div", "cursor");
 	readonly #lean = el("div", "lean");
-	readonly #chip = el("div", "chip");
+	readonly #arrow = el("canvas", "arrow");
+	readonly #signal = el("canvas", "signal");
 	readonly #onAim: (point: Point | null) => void;
 
 	/** Faded in, or still fading out. */
@@ -47,11 +81,19 @@ export class Pointer {
 	#lastInputAt = 0;
 	#lastPress: (Point & { at: number }) | null = null;
 	#gesture: Gesture = NO_GESTURE;
+	#drag: Drag | null = null;
 	/** The trip being played, with the animation playing it. */
 	#trip: { plan: Trip; run: Animation } | null = null;
 	#leaning: Animation | null = null;
-	#chipWidths = new Map<Verb, number>();
-	#chipTimer: number | undefined;
+	#paintSignal?: (canvas: HTMLCanvasElement, kind: "wheel" | "key", strike: number | null) => void;
+	#strikes = 0;
+	#signalFrame: number | undefined;
+	#strikeTimer: number | undefined;
+	#signalTimer: number | undefined;
+	/** What the arrow is painted in now: its face, then its agent's fill stops (none for omp's own). */
+	#look = "light ";
+	#spareRing: HTMLCanvasElement | undefined;
+	#releaseTimer: number | undefined;
 	#restTimer: number | undefined;
 	#expireTimer: number | undefined;
 	#clearTimer: number | undefined;
@@ -60,9 +102,9 @@ export class Pointer {
 	constructor(onAim: (point: Point | null) => void) {
 		this.#onAim = onAim;
 		this.layer.setAttribute("aria-hidden", "true");
-		const arrow = svg("svg", { class: "arrow", viewBox: "0 0 26 30" }, svg("path", { d: ARROW_PATH }));
-		this.#lean.append(el("div", "pose", arrow));
-		this.#cursor.append(this.#lean, this.#chip);
+		paintArrow(this.#arrow);
+		this.#lean.append(this.#arrow);
+		this.#cursor.append(this.#signal, this.#lean);
 		this.layer.append(this.#cursor);
 	}
 
@@ -73,9 +115,34 @@ export class Pointer {
 
 	/** Draw one acknowledged input. */
 	input(input: OverlayInput): void {
-		const { gesture, verb } = nameInput(this.#gesture, input);
-		this.#gesture = gesture;
+		const look = `${input.appearance?.dark === true ? "dark" : "light"} ${input.appearance?.fill?.join() ?? ""}`;
+		const changed = look !== this.#look;
+		if (changed) {
+			this.#look = look;
+			this.#paintSignal = undefined;
+			paintArrow(this.#arrow, input.appearance);
+		}
+		const gesture = nextGesture(this.#gesture, input);
 		this.#lastInputAt = performance.now();
+		// Never carry a dropped trail into a glide, bridge two presses, or recolor another agent's path.
+		const dropping = input.kind === "release" && this.#gesture.dragging;
+		if (this.#drag && (changed || (!gesture.dragging && !dropping && input.kind !== "key"))) this.#stopDrag();
+		if (gesture.dragging && gesture.pressedAt && input.kind === "move" && !this.#drag) {
+			const from = changed || this.#gesture.dragging ? input : gesture.pressedAt;
+			this.#drag = new Drag(this.#lean, from, this.#lastInputAt, input.appearance?.fill);
+		}
+		if (this.#drag && input.kind !== "key") this.#drag.move(input, this.#lastInputAt);
+		if (gesture.pressedAt && !this.#gesture.pressedAt) {
+			clearTimeout(this.#releaseTimer);
+			this.#arrow.classList.remove("released");
+			this.#arrow.classList.add("pressed");
+		} else if (!gesture.pressedAt && this.#gesture.pressedAt) {
+			const held = this.#lastPress ? this.#lastInputAt - this.#lastPress.at : MIN_PRESS_MS;
+			if (held < MIN_PRESS_MS && !skipMotion()) {
+				this.#releaseTimer = window.setTimeout(() => this.#release(), MIN_PRESS_MS - held);
+			} else this.#release();
+		}
+		this.#gesture = gesture;
 		this.#appear();
 
 		const target = input.kind === "key" ? this.#lastAim : { x: input.x, y: input.y };
@@ -94,31 +161,32 @@ export class Pointer {
 				this.#lastInputAt - last.at < MULTI_CLICK_MS &&
 				Math.hypot(input.x - last.x, input.y - last.y) < 2;
 			this.#lastPress = { x: input.x, y: input.y, at: this.#lastInputAt };
-			if (!repeat) this.#ring(input);
+			if (!repeat) this.#ring(input, input.appearance);
 		}
-		this.#label(verb);
+		if (input.kind === "key" || input.kind === "wheel") this.#showSignal(input.kind, input.appearance);
+		else this.#hideSignal();
 		this.#onAim(target);
 
-		clearTimeout(this.#chipTimer);
 		clearTimeout(this.#restTimer);
 		clearTimeout(this.#expireTimer);
-		this.#chipTimer = window.setTimeout(() => this.#chip.classList.remove("on"), CHIP_HOLD_MS);
 		this.#restTimer = window.setTimeout(() => this.#rest(), REST_AFTER_MS);
 		this.#expireTimer = window.setTimeout(() => {
 			if (!this.#persistent) this.clear();
 		}, EXPIRE_AFTER_MS);
 	}
 
-	/** Fade the arrow and chip out and forget the gesture. */
+	/** Fade the arrow out and forget the gesture. */
 	clear(): void {
-		clearTimeout(this.#chipTimer);
+		this.#hideSignal();
 		clearTimeout(this.#restTimer);
 		clearTimeout(this.#expireTimer);
 		clearTimeout(this.#clearTimer);
+		clearTimeout(this.#releaseTimer);
+		this.#arrow.classList.remove("pressed", "released");
+		this.#stopDrag();
 		this.#gesture = NO_GESTURE;
 		this.#lastAim = null;
 		this.#lastPress = null;
-		this.#chip.classList.remove("on");
 		this.#cursor.classList.remove("on");
 		this.#onAim(null);
 		if (!this.#shown) return;
@@ -129,11 +197,18 @@ export class Pointer {
 		}, FADE_OUT_MS);
 	}
 
-	/** The viewport changed size: a parked arrow follows its corner, and chips are measured afresh. */
+	/** The layer is leaving the document; don't let a release, flight or fade outlive it. */
+	dispose(): void {
+		this.#shown = false;
+		this.clear();
+		this.#land();
+	}
+
+	/** The viewport changed size: follow the rest corner and keep a visible symbol in bounds. */
 	relayout(): void {
-		this.#chipWidths.clear();
-		if (!this.#shown || !this.#cursor.classList.contains("rest")) return;
-		this.#place(this.#restPoint());
+		if (!this.#shown) return;
+		if (this.#cursor.classList.contains("rest")) this.#place(this.#restPoint());
+		if (this.#signalTimer !== undefined) this.#positionSignal();
 	}
 
 	#restPoint(): Point {
@@ -150,14 +225,15 @@ export class Pointer {
 		this.#cursor.classList.add("on");
 	}
 
-	/** Park between actions: bottom-left, smaller and dimmed. */
+	/** Dim the parked arrow without shrinking away its one-pixel outline. */
 	#rest(): void {
 		if (this.#gesture.pressedAt && performance.now() - this.#lastInputAt < HELD_LIMIT_MS) {
 			this.#restTimer = window.setTimeout(() => this.#rest(), REST_AFTER_MS);
 			return;
 		}
+		this.#stopDrag();
 		this.#gesture = NO_GESTURE;
-		this.#chip.classList.remove("on");
+		this.#arrow.classList.remove("pressed", "released");
 		this.#cursor.classList.add("rest");
 		this.#travel(this.#restPoint());
 		this.#onAim(null);
@@ -206,28 +282,81 @@ export class Pointer {
 		this.#leaning = null;
 	}
 
-	#ring(point: Point): void {
-		const ring = el("div", "ring");
-		// `translate`, not `transform`: the ring's `scale` animation must grow it in place, not scale its offset.
-		ring.style.setProperty("translate", `${point.x.toFixed(2)}px ${point.y.toFixed(2)}px`);
-		const remove = () => ring.remove();
-		ring.addEventListener("animationend", remove);
-		ring.addEventListener("animationcancel", remove);
-		this.layer.append(ring);
+	#stopDrag(): void {
+		this.#drag?.stop();
+		this.#drag = null;
 	}
 
-	/** Show `verb` beside the tip's destination and keep it inside the viewport. */
-	#label(verb: Verb): void {
-		const chip = this.#chip;
-		if (chip.textContent !== verb) chip.textContent = verb;
-		let width = this.#chipWidths.get(verb);
-		if (width === undefined) {
-			width = chip.offsetWidth;
-			if (width > 0) this.#chipWidths.set(verb, width);
+	#release(): void {
+		this.#arrow.classList.remove("pressed");
+		this.#arrow.classList.add("released");
+		this.#drag?.release();
+	}
+
+	/** Ring the press at `point` in the colors of the agent that pressed; rings still fading keep theirs. */
+	#ring(point: Point, appearance: OverlayAppearance | undefined): void {
+		const ring = this.#spareRing ?? this.#makeRing();
+		this.#spareRing = undefined;
+		const colors = appearance?.fill?.join() ?? "";
+		if (ring.dataset.colors !== colors) {
+			ring.dataset.colors = colors;
+			paintRing(ring, appearance?.fill);
 		}
-		const placement = placeChip(this.#at, width, { width: window.innerWidth, height: window.innerHeight });
-		chip.style.setProperty("transform", `translate(${placement.dx}px, ${placement.dy}px)`);
-		chip.classList.toggle("flip", placement.flipped);
-		chip.classList.add("on");
+		ring.style.setProperty("translate", `${point.x.toFixed(2)}px ${point.y.toFixed(2)}px`);
+		this.layer.prepend(ring);
+	}
+
+	#makeRing(): HTMLCanvasElement {
+		const ring = el("canvas", "ring");
+		const remove = () => {
+			ring.remove();
+			this.#spareRing = ring;
+		};
+		ring.addEventListener("animationend", remove);
+		ring.addEventListener("animationcancel", remove);
+		return ring;
+	}
+
+	#showSignal(kind: "key" | "wheel", appearance: OverlayAppearance | undefined): void {
+		clearTimeout(this.#strikeTimer);
+		clearTimeout(this.#signalTimer);
+		const paint = (this.#paintSignal ??= signalPainter(appearance));
+		const strike = (Math.imul(++this.#strikes ^ 0x9e3779b9, 0x85ebca6b) >>> 13) % 3;
+		paint(this.#signal, kind, strike);
+		this.#positionSignal();
+		this.#signal.classList.add("on");
+		if (!skipMotion()) this.#strikeTimer = window.setTimeout(() => paint(this.#signal, kind, null), STRIKE_MS);
+		this.#signalTimer = window.setTimeout(() => this.#hideSignal(), SIGNAL_MS);
+	}
+
+	#hideSignal(): void {
+		if (this.#signalTimer === undefined) return;
+		clearTimeout(this.#signalTimer);
+		clearTimeout(this.#strikeTimer);
+		this.#signalTimer = undefined;
+		if (this.#signalFrame !== undefined) cancelAnimationFrame(this.#signalFrame);
+		this.#signalFrame = undefined;
+		this.#signal.classList.remove("on");
+	}
+
+	/** Tuck beside the stem, switching sides as the tip approaches a viewport edge, even mid-glide. */
+	#positionSignal(): void {
+		const tip = this.#tip();
+		const { width, height } = this.#signal;
+		const gap = 3;
+		const right = window.innerWidth - gap - width - tip.x;
+		const bottom = window.innerHeight - gap - height - tip.y;
+		const low = bottom < 16;
+		const side = low ? 22 : 16;
+		const flip = right < side;
+		const x = Math.max(gap - tip.x, Math.min(right, flip ? -4 - width : side));
+		const y = Math.max(gap - tip.y, Math.min(bottom, low ? 0 : flip ? 9 : 16));
+		this.#signal.style.setProperty("transform", `translate(${x}px, ${y}px)`);
+		if (this.#trip && this.#signalFrame === undefined) {
+			this.#signalFrame = requestAnimationFrame(() => {
+				this.#signalFrame = undefined;
+				this.#positionSignal();
+			});
+		}
 	}
 }
