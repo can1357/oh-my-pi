@@ -395,7 +395,7 @@ fn compact_aws_logs_events(rows: Vec<&Map<String, Value>>) -> String {
 				vec![
 					string_field_map(event, &["timestamp", "eventTimestamp"]),
 					infer_level(&msg).to_string(),
-					primitives::truncate_line(&msg, MAX_LINE_CHARS),
+					primitives::truncate_line(&msg, MAX_LINE_CHARS).into_owned(),
 				]
 			})
 			.collect::<Vec<_>>(),
