@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- A provider's `syntheticReasoningContentFallback` now also sets the filler of a tool-call turn where the chat encoder uses one (the `openai`, `openrouter` and `zai` thinking formats), so Kimi at a gateway under `moonshot` or `deepseek` gets an empty filler. After a switch to a reasoning Kimi model there, the earlier model's tool-turn thinking goes out in `reasoning_content` instead of visible text ([#22834](https://github.com/can1357/oh-my-pi/pull/22834) by [@sjawhar](https://github.com/sjawhar))
+
 ## [19.8.3] - 2026-12-19
 
 ### Breaking Changes

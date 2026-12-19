@@ -5,6 +5,8 @@ provider "novita" {
 	env "NOVITA_API_KEY"
 	dynamic-models-authoritative #true
 	discovery label="Novita" allow-unauthenticated=#true
+	// Own host, listed so Kimi keeps its tool-turn placeholders here (README: endpoint-hosts).
+	endpoint-hosts "api.novita.ai"
 
 	thinking-mode "effort"
 	class "glm" {

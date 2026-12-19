@@ -4,4 +4,6 @@ provider "siliconflow-cn" {
 	default-model "deepseek-ai/DeepSeek-V4-Pro"
 	env "SILICONFLOW_CN_API_KEY"
 	dynamic-models-authoritative #true
+	// Own host, listed so Kimi keeps its tool-turn placeholders here (README: endpoint-hosts).
+	endpoint-hosts "api.siliconflow.cn"
 }

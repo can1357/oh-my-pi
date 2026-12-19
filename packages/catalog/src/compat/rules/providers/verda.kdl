@@ -5,6 +5,8 @@ provider "verda" {
 	dynamic-models-authoritative #true
 	skip-cross-provider-reference-fills #true
 	discovery label="Verda"
+	// Own host, listed so Kimi keeps its tool-turn placeholders here (README: endpoint-hosts).
+	endpoint-hosts "inference.verda.com"
 
 	seed api="openai-completions" base-url="https://inference.verda.com/v1" bundle="always" precedence="seed" {
 		model "kimi-k3-1-pro" name="Kimi K3.1 Pro" {

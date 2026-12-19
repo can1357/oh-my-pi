@@ -6,6 +6,8 @@ provider "cline-pass" {
 	reported-cost "credits"
 	dynamic-models-authoritative #true
 	discovery label="ClinePass" allow-unauthenticated=#true
+	// Own host, listed so Kimi keeps its tool-turn placeholders here (README: endpoint-hosts).
+	endpoint-hosts "api.cline.bot"
 
 	// Replaces the Cline Pass wire-model-id dispatch branch.
 	wire-model-id-mode "cline-pass"

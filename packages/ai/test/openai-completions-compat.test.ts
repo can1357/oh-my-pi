@@ -811,6 +811,60 @@ describe("kimi model detection via detectCompat", () => {
 				reasoning_text: undefined,
 			},
 		},
+		// After a switch to Kimi at a gateway, the earlier model's tool-turn thinking fills the required
+		// reasoning field, as at Fireworks, and does not become visible text Kimi could copy into its reply.
+		{
+			name: "Kimi at a gateway after a switch from Claude",
+			model: fromGpt4oMini({
+				provider: "moonshot",
+				baseUrl: "https://gw.example/v1",
+				id: "kimi-k3.1-pro",
+				reasoning: true,
+			}),
+			content: [thinking("Check README.", "sig_from_anthropic")],
+			identity: { api: "anthropic-messages", provider: "anthropic", model: "claude-opus-4-8" },
+			options: { reasoning: "high" },
+			assistant: { reasoning_content: "Check README.", content: "", reasoning: undefined },
+		},
+		{
+			name: "Kimi at a gateway under the deepseek provider after a switch from Claude",
+			model: fromGpt4oMini({
+				provider: "deepseek",
+				baseUrl: "https://gw.example/v1",
+				id: "kimi-k3.1-pro",
+				reasoning: true,
+			}),
+			content: [thinking("Check README.", "sig_from_anthropic")],
+			identity: { api: "anthropic-messages", provider: "anthropic", model: "claude-opus-4-8" },
+			options: { reasoning: "high" },
+			assistant: { reasoning_content: "Check README.", content: "", reasoning: undefined },
+		},
+		{
+			name: "Kimi at an Azure resource named dashscope-team after a switch from Claude",
+			model: fromGpt4oMini({
+				provider: "foundry",
+				baseUrl: "https://dashscope-team.services.ai.azure.com/openai/v1",
+				id: "kimi-k3.1-pro",
+				reasoning: true,
+			}),
+			content: [thinking("Check README.", "sig_from_anthropic")],
+			identity: { api: "anthropic-messages", provider: "anthropic", model: "claude-opus-4-8" },
+			options: { reasoning: "high" },
+			assistant: { reasoning_content: "Check README.", content: "", reasoning: undefined },
+		},
+		{
+			name: "Kimi at Fireworks after a switch from Claude",
+			model: fromGpt4oMini({
+				provider: "fireworks",
+				baseUrl: "https://api.fireworks.ai/inference/v1",
+				id: "kimi-k2.6",
+				reasoning: true,
+			}),
+			content: [thinking("Check README.", "sig_from_anthropic")],
+			identity: { api: "anthropic-messages", provider: "anthropic", model: "claude-opus-4-8" },
+			options: { reasoning: "high" },
+			assistant: { reasoning_content: "Check README.", content: ".", reasoning: undefined },
+		},
 		// #1071 guard: thinking off keeps the override off.
 		{
 			name: "kimi with thinking off",
@@ -903,7 +957,7 @@ describe("kimi model detection via detectCompat", () => {
 		});
 	});
 
-	// `requiresAssistantContentForToolCalls` keys directly off the provider-agnostic id match.
+	// Kimi ids match on every provider; Moonshot's own host keeps the "." content placeholder.
 	it.each([moonshot("kimi-k2.5"), moonshot("kimi-k1.5"), moonshot("kimi-k2-5"), openrouter("moonshotai/kimi-k2-5")])(
 		"matches kimi model id %#",
 		model => {
@@ -911,6 +965,236 @@ describe("kimi model detection via detectCompat", () => {
 			if (model.provider === "moonshot") expect(model.compat.requiresAssistantContentForToolCalls).toBe(true);
 		},
 	);
+
+	// A tool-call turn with no text and no reasoning keeps its "." placeholders at the Kimi hosts omp
+	// knows: a known host's URL other than Azure OpenAI's, or a host the provider lists in
+	// `endpoint-hosts`, bundled rows or not. At any other address (a gateway, any Azure address) it goes
+	// out empty: Kimi on Foundry accepts that and copies a "." it is given into its next reply. OpenCode
+	// takes no client reasoning_content (#1071).
+	it.each([
+		[
+			"a gateway, as moonshot",
+			fromGpt4oMini({
+				provider: "moonshot",
+				baseUrl: "https://gw.example/v1",
+				id: "kimi-k3.1-pro",
+				reasoning: true,
+			}),
+			"",
+			"",
+		],
+		[
+			"Azure AI Foundry",
+			fromGpt4oMini({
+				provider: "foundry",
+				baseUrl: "https://example.services.ai.azure.com/models",
+				id: "kimi-k3.1-pro",
+				reasoning: true,
+			}),
+			"",
+			"",
+		],
+		[
+			"Azure AI Foundry's OpenAI v1 route",
+			fromGpt4oMini({
+				provider: "foundry",
+				baseUrl: "https://example.services.ai.azure.com/openai/v1",
+				id: "kimi-k3.1-pro",
+				reasoning: true,
+			}),
+			"",
+			"",
+		],
+		[
+			"an Azure OpenAI resource's OpenAI v1 route",
+			fromGpt4oMini({
+				provider: "foundry",
+				baseUrl: "https://example.openai.azure.com/openai/v1",
+				id: "kimi-k3.1-pro",
+				reasoning: true,
+			}),
+			"",
+			"",
+		],
+		// An Azure resource name can carry another host class's marker (Copilot's `copilot-api.`).
+		[
+			"an Azure OpenAI resource named copilot-api",
+			fromGpt4oMini({
+				provider: "foundry",
+				baseUrl: "https://copilot-api.openai.azure.com/openai/v1",
+				id: "kimi-k3.1-pro",
+				reasoning: true,
+			}),
+			"",
+			"",
+		],
+		[
+			"an Azure AI Foundry resource named copilot-api",
+			fromGpt4oMini({
+				provider: "foundry",
+				baseUrl: "https://copilot-api.services.ai.azure.com/models",
+				id: "kimi-k3.1-pro",
+				reasoning: true,
+			}),
+			"",
+			"",
+		],
+		[
+			"an Azure OpenAI resource named copilot-api, with a trailing root dot",
+			fromGpt4oMini({
+				provider: "foundry",
+				baseUrl: "https://copilot-api.openai.azure.com./openai/v1",
+				id: "kimi-k3.1-pro",
+				reasoning: true,
+			}),
+			"",
+			"",
+		],
+		[
+			"an Azure AI Foundry resource named copilot-api, with a trailing root dot",
+			fromGpt4oMini({
+				provider: "foundry",
+				baseUrl: "https://copilot-api.services.ai.azure.com./models",
+				id: "kimi-k3.1-pro",
+				reasoning: true,
+			}),
+			"",
+			"",
+		],
+		[
+			"an Azure AI Foundry resource named dashscope-team",
+			fromGpt4oMini({
+				provider: "foundry",
+				baseUrl: "https://dashscope-team.services.ai.azure.com/openai/v1",
+				id: "kimi-k3.1-pro",
+				reasoning: true,
+			}),
+			"",
+			"",
+		],
+		[
+			"a proxy whose path names Fireworks",
+			fromGpt4oMini({
+				provider: "my-kimi",
+				baseUrl: "https://gw.example/api.fireworks.ai/inference/v1",
+				id: "kimi-k2.6",
+				reasoning: true,
+			}),
+			".",
+			".",
+		],
+		["Moonshot", moonshot("kimi-k3.1-pro"), ".", "."],
+		["OpenRouter", openrouter("moonshotai/kimi-k2.6"), ".", "."],
+		["OpenCode Go", opencodeGo("kimi-k2.6"), ".", undefined],
+		[
+			"Fireworks",
+			fromGpt4oMini({
+				provider: "fireworks",
+				baseUrl: "https://api.fireworks.ai/inference/v1",
+				id: "kimi-k2.6",
+				reasoning: true,
+			}),
+			".",
+			".",
+		],
+		[
+			"a gateway, as deepseek",
+			fromGpt4oMini({
+				provider: "deepseek",
+				baseUrl: "https://gw.example/v1",
+				id: "kimi-k3.1-pro",
+				reasoning: true,
+			}),
+			"",
+			"",
+		],
+		[
+			"Moonshot's URL under a custom provider",
+			fromGpt4oMini({
+				provider: "my-kimi",
+				baseUrl: "https://api.moonshot.ai/v1",
+				id: "kimi-k3.1-pro",
+				reasoning: true,
+			}),
+			".",
+			".",
+		],
+		[
+			"Moonshot China, an endpoint-hosts host",
+			fromGpt4oMini({
+				provider: "moonshot",
+				baseUrl: "https://api.moonshot.cn/v1",
+				id: "kimi-k3.1-pro",
+				reasoning: true,
+			}),
+			".",
+			".",
+		],
+		[
+			"Novita, a catalog host with no URL marker",
+			fromGpt4oMini({
+				provider: "novita",
+				baseUrl: "https://api.novita.ai/openai/v1",
+				id: "kimi-k2.6",
+				reasoning: true,
+			}),
+			".",
+			".",
+		],
+		[
+			"Novita, with a leading space in the base URL",
+			fromGpt4oMini({
+				provider: "novita",
+				baseUrl: " https://api.novita.ai/openai/v1",
+				id: "kimi-k2.6",
+				reasoning: true,
+			}),
+			".",
+			".",
+		],
+		[
+			"SiliconFlow, an endpoint-hosts host with no bundled rows",
+			fromGpt4oMini({
+				provider: "siliconflow",
+				baseUrl: "https://api.siliconflow.com/v1",
+				id: "moonshotai/Kimi-K2.6",
+				reasoning: true,
+			}),
+			".",
+			".",
+		],
+	])("sends a bare Kimi tool-call turn at %s with its placeholders", (_name, model, content, reasoning) => {
+		const turn = assistantMessage([readCall], { provider: model.provider, model: model.id });
+		const assistant = wireAssistant(convertMessages(model, { messages: [turn] }, model.compat));
+		expect(assistant.content).toBe(content);
+		expect(assistant.reasoning_content).toBe(reasoning);
+	});
+
+	// Kimi under the `deepseek` provider id sends a text-only turn as Kimi at any gateway does, and its
+	// flags say so: no reasoning field is required on turns without tool calls.
+	it("treats Kimi under the deepseek provider at a gateway as Kimi on a text-only turn", () => {
+		const asDeepseek = fromGpt4oMini({
+			provider: "deepseek",
+			baseUrl: "https://gw.example/v1",
+			id: "kimi-k3.1-pro",
+			reasoning: true,
+		});
+		const asMoonshot = fromGpt4oMini({
+			provider: "moonshot",
+			baseUrl: "https://gw.example/v1",
+			id: "kimi-k3.1-pro",
+			reasoning: true,
+		});
+		const send = (model: Model<"openai-completions">) => {
+			const turn = assistantMessage([{ type: "text", text: "Done." }], {
+				provider: model.provider,
+				model: model.id,
+			});
+			return wireAssistant(convertMessages(model, { messages: [turn] }, model.compat));
+		};
+		expect(asDeepseek.compat.requiresReasoningContentForAllAssistantTurns).toBe(false);
+		expect(send(asDeepseek)).toEqual(send(asMoonshot));
+	});
 
 	// Moonshot K2.6 `thinking.keep: "all"` preserves historical reasoning across tool calls.
 	// It is K2.6-only (older models reject unknown fields) and Moonshot-host-only; forced

@@ -425,7 +425,8 @@ export interface OpenAICompat {
 	/**
 	 * Value emitted for the reasoning field on tool-call turns when the provider
 	 * requires it (`requiresReasoningContentForToolCalls`) but no reasoning was
-	 * captured. Default: "". For upstreams that validate the exact value.
+	 * captured. Default: "" where the provider rejects synthetic placeholders,
+	 * "." where it accepts them. For upstreams that validate the exact value.
 	 */
 	syntheticReasoningContentFallback?: string;
 	/**
