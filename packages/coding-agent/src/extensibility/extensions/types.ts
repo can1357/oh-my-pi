@@ -744,9 +744,12 @@ export interface ExtensionAgentSpec {
 	/** Model it runs on, for display. */
 	model?: string;
 	/**
-	 * Deliver this agent's results with the other jobs and agents this extension started in the same group: each
-	 * settled member's result waits until the last one settles (or the group's hold window ends), then all
-	 * arrive together, like a `task` wave. Groups are this session agent's own and never join a `task` wave.
+	 * Deliver this agent's results with the other jobs and agents started in the same group: each settled member's
+	 * result waits until the last one settles (or the group's hold window ends), then all arrive together, like a
+	 * `task` wave. A member is held only while another member is registered and running, and this agent's job is
+	 * registered once `startAgent` resolves: await it before starting a member that can settle at once. Keys are
+	 * shared by every extension of this session agent (prefix them with the extension's name) and never join a
+	 * `task` wave.
 	 */
 	deliveryGroup?: string;
 	/**
