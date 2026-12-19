@@ -10,6 +10,8 @@ import { type InbandTool, renderToolInventory } from "@oh-my-pi/pi-ai/dialect";
 import type { DelegationBias } from "@oh-my-pi/pi-catalog/compat/delegation";
 import {
 	$env,
+	type CgroupLimits,
+	formatBytes,
 	getAgentDir,
 	getProjectDir,
 	hasFsCode,
@@ -17,6 +19,7 @@ import {
 	isInteractiveHost,
 	logger,
 	prompt,
+	readCgroupLimits,
 } from "@oh-my-pi/pi-utils";
 import { contextFileCapability } from "./capability/context-file";
 import { systemPromptCapability } from "./capability/system-prompt";
@@ -173,12 +176,46 @@ function renderActiveRepoContextPrompt(activeRepoContext: ActiveRepoContext | nu
 }
 
 const SYSTEM_PROMPT_PREP_TIMEOUT_MS = 5000;
-/** Workstation facts the model needs to pick commands and paths: platform/release and CPU architecture. */
+/**
+ * Workstation facts the model needs to pick commands, paths and problem sizes: platform/release, CPU
+ * architecture, and (Linux) the cgroup limits a container enforces below the host's resources.
+ */
 function getEnvironmentInfo(): Array<{ label: string; value: string }> {
 	return [
 		{ label: "OS", value: `${os.platform()} ${os.release()}` },
 		{ label: "Arch", value: os.arch() },
+		...describeResourceLimits(
+			os.platform() === "linux" ? readCgroupLimits() : {},
+			os.totalmem(),
+			os.availableParallelism(),
+		),
 	];
+}
+
+/**
+ * Workstation entries for the cgroup `limits` below the host's memory and CPU count: inside a container
+ * `free` and `nproc` show the host's, so a model sizing a computation by them runs out of memory or crawls.
+ */
+export function describeResourceLimits(
+	limits: CgroupLimits,
+	hostMemoryBytes: number,
+	hostCpus: number,
+): Array<{ label: string; value: string }> {
+	const entries: Array<{ label: string; value: string }> = [];
+	if (limits.memoryBytes !== undefined && limits.memoryBytes < hostMemoryBytes) {
+		entries.push({
+			label: "Memory limit",
+			value: `${formatBytes(limits.memoryBytes)} (cgroup; free/meminfo show the host's ${formatBytes(hostMemoryBytes)})`,
+		});
+	}
+	if (limits.cpuCores !== undefined && limits.cpuCores < hostCpus) {
+		const cores = Number(limits.cpuCores.toFixed(2));
+		entries.push({
+			label: "CPU limit",
+			value: `${cores} ${cores === 1 ? "core" : "cores"} (cgroup quota; nproc shows ${hostCpus})`,
+		});
+	}
+	return entries;
 }
 
 /**

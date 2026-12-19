@@ -3869,6 +3869,45 @@ describe("AgentSession retry fallback", () => {
 		expect(session.getContextUsage()?.contextWindow).toBe(400_000);
 	});
 
+	it("stops counting pass list prices when the active Stencil model moves to the free pool", async () => {
+		const spec = {
+			provider: "stencil",
+			api: "openai-completions",
+			id: "vendor/chat",
+			baseUrl: "https://pass.example.test/v1",
+			contextWindow: 128_000,
+		} as const;
+		const model = catalogModel({ ...spec, cost: { input: 1, output: 4, cacheRead: 0, cacheWrite: 0 } });
+		vi.spyOn(h.registry, "find").mockReturnValue(catalogModel({ ...spec, pricingStatus: "free" }));
+		const { session } = h.fallback({ model });
+		await session.refreshScopedModels();
+		expect(session.model).toMatchObject({ pricingStatus: "free", cost: { input: 0, output: 0 } });
+	});
+
+	it("revokes a pass speed on discovery even when the selected model and window stay the same", async () => {
+		const model = catalogModel({
+			provider: "stencil",
+			api: "openai-responses",
+			id: "openai/gpt-6.2-sol",
+			baseUrl: "https://pass.example.test/v1",
+			contextWindow: 128_000,
+			serviceTiers: ["priority", "ultrafast"],
+		});
+		const { promise: discovered, resolve: settleDiscovery } = Promise.withResolvers<void>();
+		vi.spyOn(h.registry, "awaitInitialBackgroundRefresh").mockReturnValue(discovered);
+		vi.spyOn(h.registry, "find").mockReturnValue({ ...model, serviceTiers: ["priority"] });
+		const { session } = h.fallback({
+			model,
+			session: { rebindModelAfterDiscovery: true, serviceTierByFamily: { openai: "ultrafast" } },
+		});
+		expect(session.isFastModeActive()).toBe(true);
+		const changed = nextSessionEvent(session, "model_changed");
+		settleDiscovery();
+		await changed;
+		expect(session.isFastModeActive()).toBe(false);
+		expect(session.model && session.effectiveServiceTier(session.model)).toBeUndefined();
+	});
+
 	it("keeps an upstream pin when the post-discovery rebind refreshes the window", async () => {
 		const routedModel = (contextWindow: number, upstream?: string) =>
 			catalogModel({
