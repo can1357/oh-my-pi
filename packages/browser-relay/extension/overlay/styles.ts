@@ -11,7 +11,7 @@ export const OVERLAY_CSS = `
 	--font:"Inter var","Inter",ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif;
 	--mono:ui-monospace,"SF Mono","JetBrains Mono","Cascadia Mono",Menlo,Consolas,monospace;
 	--glass:rgba(10,10,11,.92);--line:rgba(255,255,255,.14);
-	--ink:#ededef;--muted:#a0a0a8;--faint:#6c6c74;--cyan:#5ad8e6;--pink:#ed4abf;
+	--ink:#ededef;--muted:#a0a0a8;--faint:#6c6c74;--cyan:#5ad8e6;
 	--float:0 10px 28px rgba(0,0,0,.22),0 2px 6px rgba(0,0,0,.12);
 	--ease:cubic-bezier(.16,1,.3,1);
 	position:fixed;inset:0;pointer-events:none;color-scheme:dark;
