@@ -4,7 +4,7 @@
 
 ### Changed
 
-- The Chrome relay now shows a pixel arrow that fills on press and leaves a fading trail during drags. Keycaps and scroll arrows replace the text labels.
+- The Chrome relay now shows a pixel arrow that fills on press and leaves a fading trail during drags. Keycaps and scroll arrows replace the text labels ([#23503](https://github.com/can1357/oh-my-pi/pull/23503) by [@will-bogusz](https://github.com/will-bogusz))
 
 ## [19.8.0] - 2026-12-17
 
