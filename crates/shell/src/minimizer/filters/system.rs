@@ -603,17 +603,18 @@ fn is_test_summary_line(trimmed: &str) -> bool {
 }
 
 fn is_test_noise(trimmed: &str) -> bool {
-	let lower = trimmed.to_ascii_lowercase();
-	lower.starts_with("pass ")
-		|| trimmed.starts_with("✓")
-		|| trimmed.starts_with("✔")
-		|| trimmed.starts_with("√")
-		|| trimmed.starts_with("○")
-		|| lower.starts_with("running ")
-		|| lower.starts_with("run ")
-		|| lower.starts_with("dev ")
-		|| lower.starts_with("ok ")
-		|| lower.contains(" ... ok")
+	primitives::with_ascii_lowercase(trimmed, |lower| {
+		lower.starts_with("pass ")
+			|| trimmed.starts_with("✓")
+			|| trimmed.starts_with("✔")
+			|| trimmed.starts_with("√")
+			|| trimmed.starts_with("○")
+			|| lower.starts_with("running ")
+			|| lower.starts_with("run ")
+			|| lower.starts_with("dev ")
+			|| lower.starts_with("ok ")
+			|| lower.contains(" ... ok")
+	})
 }
 
 fn is_err_relevant_line(trimmed: &str) -> bool {
