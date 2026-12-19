@@ -744,6 +744,12 @@ export interface ExtensionAgentSpec {
 	/** Model it runs on, for display. */
 	model?: string;
 	/**
+	 * Deliver this agent's results with the other jobs and agents this extension started in the same group: each
+	 * settled member's result waits until the last one settles (or the group's hold window ends), then all
+	 * arrive together, like a `task` wave. Groups are this session agent's own and never join a `task` wave.
+	 */
+	deliveryGroup?: string;
+	/**
 	 * Take a message sent while a turn runs: from another agent (`agent://<id>` writes, peer messaging, a main-agent
 	 * broadcast) or the operator (Agent Hub chat, the tray, collab chat, RPC `steer_subagent`). Throwing fails that send
 	 * and the sender sees the error. Without it the agent refuses direct messages mid-turn; a broadcast it cannot take
@@ -1152,12 +1158,14 @@ export interface ExtensionContext {
 	 * resolves to is delivered to the agent as the job's result, and a rejection fails the job with its message.
 	 * A result or message above `tools.artifactSpillThreshold` keeps its head and tail and links the full text
 	 * saved as a session artifact. `label` and `options.intent` are cut to one escape-free line of 120 characters.
+	 * Jobs sharing `options.deliveryGroup` deliver their results together once the last settles (see
+	 * {@link ExtensionAgentSpec.deliveryGroup}).
 	 * Throws at the session's running-job limit. Optional: absent when the session has no job manager.
 	 */
 	startAsyncJob?(
 		label: string,
 		run: (job: ExtensionAsyncJobRunContext) => Promise<string>,
-		options?: { intent?: string },
+		options?: { intent?: string; deliveryGroup?: string },
 	): string;
 	/**
 	 * Show an agent the extension runs elsewhere (a remote host, a job queue) as a subagent of this session's agent:
