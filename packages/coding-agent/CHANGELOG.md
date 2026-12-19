@@ -5,7 +5,7 @@
 ### Fixed
 
 - `edit` now refuses an apply_patch `*** Add File:` of a remote URL (such as `ssh://`) when the header is indented, ends in stray whitespace such as `\r`, or the patch is wrapped in a `<<EOF` heredoc
-- Writing to `local://` no longer fails with a containment error when a session's temp directory is reached through a symlink (e.g. macOS `/var`) and two writers start at once.
+- Writing to `local://` no longer fails with a containment error when a session's temp directory is reached through a symlink (e.g. macOS `/var`) and two writers start at once ([#23450](https://github.com/can1357/oh-my-pi/pull/23450) by [@asuffield](https://github.com/asuffield)).
 - Edit previews now list the files of an apply_patch payload wrapped in `<<EOF` … `EOF` or with an indented first file header, and no longer list a header-shaped context line inside an update as a file ([#22852](https://github.com/can1357/oh-my-pi/pull/22852) by [@pasquale95](https://github.com/pasquale95))
 - Dialogs that give their keys to a list or field inside them no longer stop responding when that part is redrawn, e.g. `/mcp add <name>` after picking a transport, or the Agent Hub transcript viewer after its agent goes away ([#22844](https://github.com/can1357/oh-my-pi/pull/22844) by [@JustasMasiulis](https://github.com/JustasMasiulis))
 - Repeating a prompt now repairs a damaged history index that could prevent the prompt from being saved ([#22818](https://github.com/can1357/oh-my-pi/pull/22818) by [@metaphoric-dev](https://github.com/metaphoric-dev)).

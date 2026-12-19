@@ -409,9 +409,11 @@ async function locateLocalTarget(
 	} catch (error) {
 		if (!isEnoent(error)) throw error;
 		if (!create) return null;
-		// Missing root: resolve the deepest existing ancestor's realpath so a symlinked temp
-		// prefix (e.g. /var -> /private/var on macOS) cannot race with a concurrent mkdir(localRoot).
-		const canonicalRoot = await resolveCanonicalMissingPath(localRoot, "local", url.href);
+		// Missing root: canonicalize the parent prefix only and re-append the `local` leaf
+		// without following it, so a symlinked temp prefix (e.g. /var -> /private/var on macOS)
+		// cannot race with a concurrent mkdir(localRoot) while a symlink at the leaf stays rejected.
+		const canonicalParent = await resolveCanonicalMissingPath(path.dirname(localRoot), "local", url.href);
+		const canonicalRoot = path.join(canonicalParent, path.basename(localRoot));
 		const canonicalTarget = relativePath ? path.resolve(canonicalRoot, relativePath) : canonicalRoot;
 		await ensureCreatableWithinRoot(canonicalTarget, canonicalRoot, "local", url.href);
 		return targetPath;

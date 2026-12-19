@@ -231,22 +231,18 @@ describe("LocalProtocolHandler", () => {
 		const target = path.join(localRoot, "notes", "x.md");
 
 		// The root appears right after `locate` found it missing, as when two writers start a session together.
-		const realRealpath = fs.realpath.bind(fs);
+		const enoent = await fs.realpath(localRoot).then(
+			() => {
+				throw new Error("expected missing localRoot");
+			},
+			(error: unknown) => error,
+		);
 		let created = false;
-		const realpath = spyOn(fs, "realpath").mockImplementation((async (
-			probe: Parameters<typeof fs.realpath>[0],
-			encoding?: Parameters<typeof fs.realpath>[1],
-		) => {
-			try {
-				return await realRealpath(probe, encoding);
-			} catch (error) {
-				if (!created && isEnoent(error) && String(probe) === localRoot) {
-					created = true;
-					await fs.mkdir(localRoot, { recursive: true });
-				}
-				throw error;
-			}
-		}) as typeof fs.realpath);
+		const realpath = spyOn(fs, "realpath").mockImplementationOnce(async () => {
+			created = true;
+			await fs.mkdir(localRoot, { recursive: true });
+			throw enoent;
+		});
 		const located = await router
 			.locate("local://notes/x.md", context(artifactsDir), { create: true })
 			.finally(() => realpath.mockRestore());
