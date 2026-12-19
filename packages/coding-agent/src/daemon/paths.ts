@@ -10,6 +10,20 @@ export function daemonDir(): string {
 	return process.env[DAEMON_DIR_ENV] || getDaemonDir();
 }
 
+/**
+ * Whether `OMP_DAEMON_DIR` points this daemon at a non-default runtime dir (tests, smoke):
+ * such a daemon serves pinged directories only and leaves the user's own dirs alone. The
+ * client spawns every daemon with the env set to its resolved dir, so mere presence is not
+ * isolation — a daemon at the default dir still runs startup maintenance.
+ */
+export function isIsolatedDaemonDir(): boolean {
+	const dir = process.env[DAEMON_DIR_ENV];
+	if (!dir) return false;
+	const resolved = path.resolve(dir);
+	const standard = path.resolve(getDaemonDir());
+	return process.platform === "win32" ? resolved.toLowerCase() !== standard.toLowerCase() : resolved !== standard;
+}
+
 /** Unix socket or Windows named pipe the daemon listens on. */
 export function daemonEndpoint(): string {
 	return ipcEndpoint(daemonDir(), "daemon");

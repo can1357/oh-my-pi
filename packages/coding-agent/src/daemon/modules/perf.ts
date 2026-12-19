@@ -14,7 +14,7 @@ import { getPerfDir, logger } from "@oh-my-pi/pi-utils";
 import { aggregatePerfDir } from "../../perf/aggregate";
 import { daemonClient } from "../client";
 import type { DaemonModule } from "../module";
-import { DAEMON_DIR_ENV } from "../protocol";
+import { isIsolatedDaemonDir } from "../paths";
 
 /** Module kind and `caps` key. */
 export const PERF_KIND = "perf";
@@ -60,7 +60,7 @@ export const perfModule: DaemonModule = {
 	open: noUnits,
 	init() {
 		// An isolated daemon (tests, smoke) leaves the user's agent dir alone: it serves pinged directories only.
-		if (process.env[DAEMON_DIR_ENV]) return;
+		if (isIsolatedDaemonDir()) return;
 		perfDirs.add(getPerfDir());
 		aggregate();
 	},

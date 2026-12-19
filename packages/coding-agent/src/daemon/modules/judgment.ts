@@ -13,7 +13,7 @@ import { getJudgmentCacheDbPath, logger } from "@oh-my-pi/pi-utils";
 import { runJudgmentMigrationWorker } from "../../judgment/cache-worker-client";
 import { daemonClient } from "../client";
 import type { DaemonModule } from "../module";
-import { DAEMON_DIR_ENV } from "../protocol";
+import { isIsolatedDaemonDir } from "../paths";
 
 const KIND = "judgment";
 const VERSION = 1;
@@ -64,7 +64,7 @@ export const judgmentModule: DaemonModule = {
 	policy: noUnits,
 	open: noUnits,
 	init() {
-		if (!process.env[DAEMON_DIR_ENV]) schedule(getJudgmentCacheDbPath());
+		if (!isIsolatedDaemonDir()) schedule(getJudgmentCacheDbPath());
 	},
 	async call(_context, method, params) {
 		if (method !== "ping") throw new Error(`unknown judgment method: ${method}`);
