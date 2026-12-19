@@ -136,6 +136,12 @@
 - `commit.draft()` now selects files that `lsp.formatOnWrite` formatted when several `edit`/`write` calls in one message were batched, instead of holding them for review as rewritten by an unrecorded change ([#23250](https://github.com/can1357/oh-my-pi/issues/23250)).
 - OpenRouter web searches now respect provider ordering and restrictions (`compat.openRouterRouting`, `@provider` pins, and `compat.extraBody.provider` overrides) and are attributed to omp on OpenRouter ([#23220](https://github.com/can1357/oh-my-pi/pull/23220) by [@stevenwhitlow](https://github.com/stevenwhitlow))
 - Eval `commit()` offers the deletion of files behind a symlinked directory, such as the old side of a `git mv` replaced by a link, and refuses a selection that would put a file and a directory at the same path instead of writing a tree `git fsck` and remotes reject ([#23214](https://github.com/can1357/oh-my-pi/issues/23214))
+- `queue_update` now announces a queue change made while the session was detached from its agent, such as a queued prompt taken back during a foreground compaction or a queue dropped by `/new`, once the session reconnects; before, RPC clients and collab guests kept showing the old queue until the next change ([#22993](https://github.com/can1357/oh-my-pi/pull/22993) by [@mttzzz](https://github.com/mttzzz))
+- `queue_update` now announces a queue change made while the session was detached from its agent, such as a queued prompt taken back during a foreground compaction or a queue dropped by `/new`, once the session reconnects, and re-announces the settled queue at that reconnect if it was read meanwhile, so a guest welcomed mid-compaction cannot keep an intermediate list; before, RPC clients and collab guests kept showing the old queue until the next change ([#22993](https://github.com/can1357/oh-my-pi/pull/22993) by [@mttzzz](https://github.com/mttzzz))
+
+### Added
+
+- The collab `state` frame, which the welcome carries too, lists the host's queued steering and follow-up messages as `queuedMessages` (each text clipped to 4096 UTF-16 code units, the lists cut to 32 KiB of JSON), so a client can show the queue the host's terminal shows instead of only `queuedMessageCount` (view-only guests included) ([#22993](https://github.com/can1357/oh-my-pi/pull/22993) by [@mttzzz](https://github.com/mttzzz))
 
 ## [19.8.0] - 2026-12-17
 

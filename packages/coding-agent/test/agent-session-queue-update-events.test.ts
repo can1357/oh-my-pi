@@ -7,7 +7,7 @@ import type { Context, SimpleStreamOptions } from "@oh-my-pi/pi-ai";
 import type { MockHandler, MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
-import { createTestSession, disposeTestSessions } from "./helpers/t-agent-session-7";
+import { createParkedCompactionSession, createTestSession, disposeTestSessions } from "./helpers/t-agent-session-7";
 
 interface QueueSnapshot {
 	steering: readonly string[];
@@ -19,14 +19,31 @@ const EMPTY: QueueSnapshot = { steering: [], followUp: [], liveSteered: 0 };
 
 afterEach(disposeTestSessions);
 
-function create(responses: MockHandler[], followUpMode: "all" | "one-at-a-time" = "one-at-a-time") {
-	const { session } = createTestSession({ responses, agent: { convertToLlm, followUpMode } });
+/** Every `queue_update` snapshot `session` emits from now on. */
+function recordUpdates(session: AgentSession): QueueSnapshot[] {
 	const updates: QueueSnapshot[] = [];
 	session.subscribe(event => {
 		if (event.type !== "queue_update") return;
 		updates.push({ steering: [...event.steering], followUp: [...event.followUp], liveSteered: event.liveSteered });
 	});
-	return { target: session, updates };
+	return updates;
+}
+
+/** A session over an agent that already holds `text` in `queue`, as an embedder passing `AgentSessionConfig.agent` builds one. */
+function sessionOverQueuedAgent(queue: "steering" | "followUp", text: string) {
+	const { session } = createTestSession({
+		prepareAgent: agent => {
+			const message = { role: "user" as const, content: text, timestamp: Date.now() };
+			if (queue === "steering") agent.steer(message);
+			else agent.followUp(message);
+		},
+	});
+	return { session, updates: recordUpdates(session) };
+}
+
+function create(responses: MockHandler[], followUpMode: "all" | "one-at-a-time" = "one-at-a-time") {
+	const { session } = createTestSession({ responses, agent: { convertToLlm, followUpMode } });
+	return { target: session, updates: recordUpdates(session) };
 }
 
 /** One-shot gate: `wait()` (or the mock `response`) signals `reached`, then blocks until `release()`. */
@@ -139,6 +156,19 @@ describe("AgentSession queue_update events", () => {
 		await running;
 	});
 
+	it("lists the texts of getQueuedMessages without the rich text behind them", async () => {
+		const { target, running } = await claimLiveSteer(false);
+		await target.followUp("then ship it");
+
+		const { richText, ...texts } = target.getQueuedMessages();
+		expect(richText).toBeDefined();
+		expect(texts).toEqual({ steering: ["use tabs"], followUp: ["then ship it"], liveSteered: 1 });
+		expect(target.getQueuedMessageTexts()).toStrictEqual(texts);
+
+		await target.abort();
+		await running;
+	});
+
 	it("keeps a live-steered message listed until the run restores it", async () => {
 		const { target, updates, running } = await claimLiveSteer(true);
 		await running;
@@ -222,5 +252,94 @@ describe("AgentSession queue_update events", () => {
 		await running;
 		expect(target.getQueuedMessages()).toMatchObject(EMPTY);
 		expect(recordedWhenUnlisted).toEqual([true]);
+	});
+
+	it("announces a queue change made while a foreground compaction had the session detached from its agent", async () => {
+		const { session, parked, release } = await createParkedCompactionSession();
+		const updates = recordUpdates(session);
+		session.agent.followUp({ role: "user", content: "take me back", timestamp: Date.now() });
+		expect(updates).toEqual([{ steering: [], followUp: ["take me back"], liveSteered: 0 }]);
+
+		const compacting = session.compact();
+		await parked;
+		// Taken back the way the dequeue key does it, while the compaction has the session's queue listener off.
+		expect(session.popLastQueuedMessage()).toMatchObject({ text: "take me back", queue: "followUp" });
+		release();
+		await compacting;
+
+		expect(updates).toEqual([{ steering: [], followUp: ["take me back"], liveSteered: 0 }, EMPTY]);
+	});
+
+	it("announces the queue a new session dropped", async () => {
+		const { target, updates } = create([]);
+		target.agent.followUp({ role: "user", content: "left behind", timestamp: Date.now() });
+		await target.newSession();
+
+		expect(updates).toEqual([{ steering: [], followUp: ["left behind"], liveSteered: 0 }, EMPTY]);
+	});
+
+	it("announces nothing when a foreground compaction leaves the queue as it was", async () => {
+		const { session, parked, release } = await createParkedCompactionSession();
+		const updates = recordUpdates(session);
+		const compacting = session.compact();
+		await parked;
+		release();
+		await compacting;
+
+		expect(updates).toEqual([]);
+	});
+
+	it("re-announces the queue at reconnect when a consumer read it while the session was detached, though it nets out unchanged", async () => {
+		const { session, parked, release } = await createParkedCompactionSession();
+		const updates = recordUpdates(session);
+		const compacting = session.compact();
+		await parked;
+		session.agent.followUp({ role: "user", content: "comes and goes", timestamp: Date.now() });
+		// What a collab host does when a guest joins mid-compaction: reads a queue the session never announced,
+		// so a net-zero reconnect must still tell that reader what the queue settled on.
+		expect(session.getQueuedMessageTexts().followUp).toEqual(["comes and goes"]);
+		expect(session.popLastQueuedMessage()).toMatchObject({ text: "comes and goes", queue: "followUp" });
+		release();
+		await compacting;
+
+		expect(updates).toEqual([EMPTY]);
+	});
+
+	it("announces nothing when a queue change during a foreground compaction nets out unchanged and nobody read it", async () => {
+		const { session, parked, release } = await createParkedCompactionSession();
+		const updates = recordUpdates(session);
+		// A read while connected must not count: only one taken while detached can hold an unannounced queue.
+		expect(session.getQueuedMessageTexts().followUp).toEqual([]);
+		expect(session.getQueuedMessages().followUp).toEqual([]);
+		const compacting = session.compact();
+		await parked;
+		session.agent.followUp({ role: "user", content: "comes and goes", timestamp: Date.now() });
+		expect(session.popLastQueuedMessage()).toMatchObject({ text: "comes and goes", queue: "followUp" });
+		release();
+		await compacting;
+
+		expect(updates).toEqual([]);
+	});
+
+	it.each(["steering", "followUp"] as const)(
+		"announces the withdrawal of the last message of a %s queue the session was handed with its agent",
+		async queue => {
+			const { session, updates } = sessionOverQueuedAgent(queue, "queued before the session");
+			// What an RPC client's get_state lists before the withdrawal.
+			expect(session.getQueuedMessages()[queue]).toEqual(["queued before the session"]);
+
+			expect(session.popLastQueuedMessage()).toMatchObject({ text: "queued before the session", queue });
+
+			expect(updates).toEqual([EMPTY]);
+		},
+	);
+
+	it("announces nothing for a change that leaves the queue the session was handed with its agent as it was", async () => {
+		const { session, updates } = sessionOverQueuedAgent("followUp", "queued before the session");
+		// Tells the session's queue listener something changed, without changing what the queue lists.
+		session.agent.clearSteeringQueue();
+
+		expect(updates).toEqual([]);
+		expect(session.getQueuedMessages().followUp).toEqual(["queued before the session"]);
 	});
 });

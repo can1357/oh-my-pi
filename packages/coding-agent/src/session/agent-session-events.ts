@@ -121,6 +121,10 @@ export type AgentSessionEvent =
 	// whenever it differs from the last `queue_update` (enqueue, remove,
 	// clear/restore, the transcript recording delivered input, live-steering
 	// adoption/withdrawal, or session switch), never on a no-op mutation.
+	// One exception: when the session reconnects to its agent after being
+	// detached (a foreground compaction), the queue is re-announced even
+	// unchanged if it was read meanwhile, since that reader can hold an
+	// intermediate snapshot the session never emitted.
 	// Mirrors `AgentSession.getQueuedMessages()`: input the agent already took
 	// leads its list until the transcript records it; `liveSteered` counts the
 	// leading `steering` entries among it, which `remove_queued_message` cannot
