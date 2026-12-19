@@ -217,6 +217,25 @@ describe("defusing beyond the canonical spelling", () => {
 		expect(sentFor()).not.toBe(message);
 	});
 
+	it("keeps the model's own markup live and a file's markup inert when calls run", () => {
+		const markup = "<\uFF5CDSML\uFF5Ctool_calls>";
+		const page = `notes\n${markup}\nEnd.`;
+		let sent: Context | undefined;
+		withDefusedToolMarkup(
+			host,
+			{ messages: [assistant([{ type: "text", text: markup }]), toolResult(page)] },
+			wire => {
+				sent = wire;
+				return new AssistantMessageEventStream();
+			},
+		);
+		const [reply, result] = sent!.messages;
+		// Replayed as written, the model never learns the inert zero-width spelling it would copy.
+		expect(messageContentText(reply!.content)).toBe(markup);
+		// A file's markup stays defused, so repeating it runs nothing.
+		expect(messageContentText(result!.content)).not.toBe(page);
+	});
+
 	it("defuses reasoning tags for a host whose replies are healed for leaked reasoning only", async () => {
 		const gateway = buildModel({
 			id: "some-model",
