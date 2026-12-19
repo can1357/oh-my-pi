@@ -47,6 +47,7 @@ import { type CallCuts, noteCall, noteShown, type ShapeState } from "./state";
 import { shapeTestRun } from "./test-runs";
 import { fileSpans, runSpan, type SourcePeak, type Span, type View } from "./view";
 import {
+	diffHeaders,
 	fillSmallGaps,
 	foldDividers,
 	keepCommitHeaders,
@@ -544,6 +545,11 @@ async function shapeSubject(
 	const keep = seenKeeps(run, lines);
 	const witnessed = payingRuns(run, view, short ? SHORT_SEEN_RUN : SEEN_RUN, keep);
 	if (short && !witnessed.includes(true)) return { view, steps };
+	// Count a previously seen file header with the new changes that still need it, before testing the exemption.
+	const raw = input.read?.lines ?? lines;
+	const diff = isDiff(raw);
+	// Renames, mode changes and binary diffs can name files without any unified hunks.
+	const headers = diffHeaders(b.steps.length ? lines : raw, witnessed);
 	const capLines = !short;
 	const width = lines.map(l => (capLines && l.length > MAX_LINE ? LINE_KEEP + 36 : l.length));
 	let shown = 0;
@@ -573,7 +579,6 @@ async function shapeSubject(
 	// A diff is reviewed whole: each cut one a review needed its hidden lines (4 of 4). Searches and filtered commands
 	// get no such pass: cut, 2% of `grep` results and 11% of filtered commands were read back, costing a fraction of
 	// what showing them whole up to 12k added.
-	const diff = isDiff(input.read?.lines ?? lines);
 	const search =
 		!input.read &&
 		!program &&
@@ -641,6 +646,7 @@ async function shapeSubject(
 			head: 3,
 			tail: 4,
 			table,
+			diff: headers,
 			source: !uniform ? source : undefined,
 			passages: peaks?.length
 				? {
