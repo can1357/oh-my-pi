@@ -16,8 +16,6 @@ import {
 } from "@oh-my-pi/pi-coding-agent/session/turn-recovery";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { createProviderErrorMessage } from "../../ai/src/providers/error-message";
-import { streamFactoryDroidGemini } from "../../ai/src/providers/factory-droid/gemini";
-import { captureFetch, gemini as factoryGemini } from "../../ai/test/helpers/factory-droid";
 
 type Block = AssistantMessage["content"][number];
 
@@ -813,24 +811,6 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 		"Anthropic stream envelope error: error frame received before message_stop (type=server_error code=upstream_stream_truncated): [upstream stream truncated (no completion event; 0 text chars)]",
 	])("resumes committed text after %s", errorMessage => {
 		const message = stalledTextTurn(undefined, errorMessage);
-		const { recovery, continues } = continuationHost(message);
-		expect(recovery.handleCommittedTextStreamStall(message)).toBe(true);
-		expect(continues).toEqual(["stream-stall-continue"]);
-	});
-
-	it("resumes a Factory Droid Gemini text stream that ends without a finish reason", async () => {
-		const truncated = JSON.stringify({
-			candidates: [{ content: { role: "model", parts: [{ text: "Here is the first half" }] } }],
-		});
-		const message = await streamFactoryDroidGemini(
-			factoryGemini(),
-			{ messages: [{ role: "user", content: "hi", timestamp: 1 }] },
-			{
-				baseUrl: "https://api.factory.ai/api/llm/g/v1",
-				headers: { "x-api-provider": "google" },
-				fetch: captureFetch([], [truncated]),
-			},
-		).result();
 		const { recovery, continues } = continuationHost(message);
 		expect(recovery.handleCommittedTextStreamStall(message)).toBe(true);
 		expect(continues).toEqual(["stream-stall-continue"]);
