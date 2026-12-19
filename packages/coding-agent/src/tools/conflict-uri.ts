@@ -230,7 +230,10 @@ export async function stageResolvedFiles(
 	// Each file is staged in the repository that owns its path — in a child
 	// checkout the session cwd's repository is a different one, and staging
 	// there would miss (or worse, misname) the resolved path.
-	const groups = new Map<string, { repo: VcsGitRepo; root: string; files: Array<{ absolutePath: string; text: string }> }>();
+	const groups = new Map<
+		string,
+		{ repo: VcsGitRepo; root: string; files: Array<{ absolutePath: string; text: string }> }
+	>();
 	for (const file of files) {
 		const repo = vcs.git(path.dirname(file.absolutePath));
 		if (!repo) continue;
@@ -252,7 +255,9 @@ export async function stageResolvedFiles(
 			const blocks = scanConflictLines(file.text.split("\n"), 1).length;
 			if (blocks > 0) {
 				const display = formatPathRelativeToCwd(file.absolutePath, session.cwd);
-				lines.push(`Left unstaged: ${blocks} conflict block(s) remain in ${display} — read \`${display}:conflicts\``);
+				lines.push(
+					`Left unstaged: ${blocks} conflict block(s) remain in ${display} — read \`${display}:conflicts\``,
+				);
 				continue;
 			}
 			stageable.push({ repoPath, absolutePath: file.absolutePath });

@@ -416,7 +416,7 @@ async function rererePreimages(cache: string): Promise<Map<string, string>> {
 		index = new Map();
 		rererePreimageIndex.set(cache, index);
 	}
-	for (const name of [...index.keys()]) {
+	for (const name of index.keys()) {
 		if (!names.includes(name)) index.delete(name);
 	}
 	await Promise.all(
@@ -491,7 +491,13 @@ function normalizePreimage(text: string): string {
 }
 
 /** Operations that carry a pending commit message in `MERGE_MSG`. */
-const MESSAGE_OPERATIONS: Record<string, true> = { merge: true, rebase: true, "cherry-pick": true, revert: true, am: true };
+const MESSAGE_OPERATIONS: Record<string, true> = {
+	merge: true,
+	rebase: true,
+	"cherry-pick": true,
+	revert: true,
+	am: true,
+};
 
 /** `merge://message`: the pending commit message, MERGE_MSG. */
 async function messageResource(
