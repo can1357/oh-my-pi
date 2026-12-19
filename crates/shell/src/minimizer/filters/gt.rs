@@ -264,15 +264,15 @@ fn is_progress_noise(line: &str) -> bool {
 }
 
 fn is_low_value_status(line: &str) -> bool {
-	let lower = line.to_ascii_lowercase();
-	lower.starts_with("pushing to remote")
-		|| lower.starts_with("syncing with remote")
-		|| lower.starts_with("creating new branch")
-		|| lower.starts_with("restacking branches")
-		|| lower.starts_with("checking out from ")
-		|| lower.starts_with("tracking branch set up")
-		|| lower.starts_with("creating pull request for ")
-		|| lower.starts_with("updating pull request for ")
+	use primitives::starts_with_ignore_ascii_case as starts_with;
+	starts_with(line, "pushing to remote")
+		|| starts_with(line, "syncing with remote")
+		|| starts_with(line, "creating new branch")
+		|| starts_with(line, "restacking branches")
+		|| starts_with(line, "checking out from ")
+		|| starts_with(line, "tracking branch set up")
+		|| starts_with(line, "creating pull request for ")
+		|| starts_with(line, "updating pull request for ")
 }
 
 #[cfg(test)]
