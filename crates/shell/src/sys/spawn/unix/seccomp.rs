@@ -147,10 +147,20 @@ const fn ioc(dir: u32, ty: u8, nr: u8, size: usize) -> u32 {
 const NOTIF_RECV: u32 = ioc(3, b'!', 0, size_of::<SeccompNotif>());
 /// `_IOWR('!', 1, struct seccomp_notif_resp)`.
 const NOTIF_SEND: u32 = ioc(3, b'!', 1, size_of::<SeccompNotifResp>());
-const _: () = assert!(NOTIF_RECV == 0xc050_2100 && NOTIF_SEND == 0xc018_2101);
+/// `_IOW('!', 4, __u64)`.
+const NOTIF_SET_FLAGS: u32 = ioc(1, b'!', 4, size_of::<u64>());
+const _: () = assert!(
+	NOTIF_RECV == 0xc050_2100 && NOTIF_SEND == 0xc018_2101 && NOTIF_SET_FLAGS == 0x4008_2104
+);
 // `libc::Ioctl`: `c_ulong` on glibc, `c_int` on musl.
 const SECCOMP_IOCTL_NOTIF_RECV: libc::Ioctl = NOTIF_RECV as libc::Ioctl;
 const SECCOMP_IOCTL_NOTIF_SEND: libc::Ioctl = NOTIF_SEND as libc::Ioctl;
+const SECCOMP_IOCTL_NOTIF_SET_FLAGS: libc::Ioctl = NOTIF_SET_FLAGS as libc::Ioctl;
+/// Linux 6.6: asks the kernel to wake the supervisor, when a call stops,
+/// and the call, when answered, on the waking CPU. A scheduling hint, not
+/// an immediate run: the kernel takes that CPU only where the woken task's
+/// affinity allows it, and spares the cross-CPU wake-up of each stop then.
+const SECCOMP_USER_NOTIF_FD_SYNC_WAKE_UP: u64 = 1;
 
 /// A path a traced call changes: the argument holding the directory
 /// descriptor it is relative to (`None`: the working directory), and the
@@ -455,15 +465,38 @@ impl ParentChannel {
 	/// `collector`; it ends once the socket has ended (every child's end and
 	/// the parent's [`ChildSetup`] closed) and every listener has hung up.
 	/// Never blocks: a child may still be on its way to its exec (an open of
-	/// a FIFO).
-	pub(super) fn start_supervisor(self, collector: ChangeCollector) {
+	/// a FIFO). The thread yields the flags its listeners took
+	/// ([`supervisor_loop`]); `None`: no thread.
+	pub(super) fn start_supervisor(
+		self,
+		collector: ChangeCollector,
+	) -> Option<thread::JoinHandle<u64>> {
+		self.supervise(collector, SECCOMP_USER_NOTIF_FD_SYNC_WAKE_UP)
+	}
+
+	/// [`Self::start_supervisor`] asking each listener for `flags`
+	/// ([`set_notify_flags`]).
+	fn supervise(self, collector: ChangeCollector, flags: u64) -> Option<thread::JoinHandle<u64>> {
 		let sock = self.sock;
 		// Without the thread the socket closes, and with it any listener in
 		// flight: the calls the filter traps then fail with `ENOSYS`.
-		let _ = thread::Builder::new()
+		thread::Builder::new()
 			.name("omp-seccomp".to_owned())
 			.stack_size(128 << 10)
-			.spawn(move || supervisor_loop(sock, collector));
+			.spawn(move || supervisor_loop(sock, collector, flags))
+			.ok()
+	}
+}
+
+/// Sets `flags` on `listener` (`SECCOMP_IOCTL_NOTIF_SET_FLAGS`). Kernels
+/// before 6.6 refuse it with `EINVAL`, as every kernel refuses an unknown
+/// flag; the listener then works as it did.
+fn set_notify_flags(listener: RawFd, flags: u64) -> io::Result<()> {
+	// SAFETY: the request takes its argument by value; no memory is shared.
+	if unsafe { libc::ioctl(listener, SECCOMP_IOCTL_NOTIF_SET_FLAGS, flags) } == 0 {
+		Ok(())
+	} else {
+		Err(io::Error::last_os_error())
 	}
 }
 
@@ -569,8 +602,10 @@ fn recv_fd(sock: RawFd) -> Received {
 }
 
 /// Serves the listeners arriving on `sock` until the socket has ended and
-/// every listener has hung up.
-fn supervisor_loop(sock: OwnedFd, collector: ChangeCollector) {
+/// every listener has hung up, asking each for `flags` first. Returns the
+/// flags every listener took: `flags`, or 0 once one refused them.
+fn supervisor_loop(sock: OwnedFd, collector: ChangeCollector, flags: u64) -> u64 {
+	let mut taken = flags;
 	let mut sock = Some(sock);
 	let mut listeners: Vec<OwnedFd> = Vec::with_capacity(1);
 	let mut polled: Vec<libc::pollfd> = Vec::with_capacity(2);
@@ -604,12 +639,20 @@ fn supervisor_loop(sock: OwnedFd, collector: ChangeCollector) {
 			&& let Some(socket) = &sock
 		{
 			match recv_fd(socket.as_raw_fd()) {
-				Received::Listener(listener) => listeners.push(listener),
+				Received::Listener(listener) => {
+					// A stop costs two wake-ups; the flag asks for each on the
+					// waking CPU (a hint). Refused: the listener works as before.
+					if set_notify_flags(listener.as_raw_fd(), flags).is_err() {
+						taken = 0;
+					}
+					listeners.push(listener);
+				},
 				Received::Nothing => {},
 				Received::End => sock = None,
 			}
 		}
 	}
+	taken
 }
 
 /// Answers one notification on `listener`: remembers the paths the call is
@@ -764,17 +807,26 @@ fn normalize(path: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
 	use std::{
-		os::unix::process::CommandExt as _,
+		io,
+		os::{fd::AsRawFd as _, unix::process::CommandExt as _},
 		path::{Path, PathBuf},
-		process::{Command, ExitStatus, Stdio},
+		process::{Child, Command, ExitStatus, Stdio},
 		sync::{Arc, Mutex},
+		thread::JoinHandle,
 		time::{Duration, Instant},
 	};
 
 	use omp_vfs::{ChangeCollector, ChangeSink, Fs};
 	use tempfile::TempDir;
 
-	use super::{ChildSetup, supported};
+	use super::{
+		ChildSetup, ParentChannel, Received, SECCOMP_USER_NOTIF_FD_SYNC_WAKE_UP, recv_fd,
+		set_notify_flags, supported,
+	};
+
+	/// A flag no kernel knows: refused everywhere, as kernels before 6.6
+	/// refuse the synchronous wake-up.
+	const UNKNOWN_FLAG: u64 = 1 << 63;
 
 	/// A reported change: the file's name below the root, and its text before
 	/// and after (`None`: no file).
@@ -848,27 +900,22 @@ mod tests {
 		/// Runs `program` with `args` in the directory under the filter, until
 		/// it exits.
 		fn run(&self, program: &str, args: &[&str]) -> ExitStatus {
-			let (setup, channel) = ChildSetup::new().unwrap();
-			let mut command = Command::new(program);
-			command
-				.args(args)
-				.current_dir(&self.log.root)
-				.stdin(Stdio::null())
-				.stdout(Stdio::null())
-				.stderr(Stdio::null());
-			let install = move || {
-				// SAFETY: runs in the forked child, last before its exec.
-				unsafe { setup.install_in_child() };
-				Ok(())
-			};
-			// SAFETY: the hook is async-signal-safe.
-			unsafe { command.pre_exec(install) };
-			let mut child = command.spawn().unwrap();
-			// The hook goes with the command, and our end of the child's
-			// socket with it.
-			drop(command);
-			channel.start_supervisor(self.collector.clone());
-			child.wait().unwrap()
+			self
+				.run_supervised(program, args, ParentChannel::start_supervisor)
+				.0
+		}
+
+		/// [`Self::run`] with the supervisor `start` starts, returned beside
+		/// the program's status.
+		fn run_supervised(
+			&self,
+			program: &str,
+			args: &[&str],
+			start: impl FnOnce(ParentChannel, ChangeCollector) -> Option<JoinHandle<u64>>,
+		) -> (ExitStatus, JoinHandle<u64>) {
+			let (mut child, channel) = spawn_filtered(program, args, &self.log.root);
+			let supervisor = start(channel, self.collector.clone()).expect("no supervisor thread");
+			(child.wait().unwrap(), supervisor)
 		}
 
 		/// The changes reported once the collector flushed, sorted.
@@ -939,5 +986,98 @@ mod tests {
 		assert!(status.success());
 		assert!(elapsed < Duration::from_secs(2), "flushed after {elapsed:?}");
 		assert_eq!(changes, [change("a.txt", None, Some("ok\n"))]);
+	}
+
+	/// Starts `program` with `args` in `dir` under the filter; its listener
+	/// waits on the returned channel.
+	fn spawn_filtered(program: &str, args: &[&str], dir: &Path) -> (Child, ParentChannel) {
+		let (setup, channel) = ChildSetup::new().unwrap();
+		let mut command = Command::new(program);
+		command
+			.args(args)
+			.current_dir(dir)
+			.stdin(Stdio::null())
+			.stdout(Stdio::null())
+			.stderr(Stdio::null());
+		let install = move || {
+			// SAFETY: runs in the forked child, last before its exec.
+			unsafe { setup.install_in_child() };
+			Ok(())
+		};
+		// SAFETY: the hook is async-signal-safe.
+		unsafe { command.pre_exec(install) };
+		let child = command.spawn().unwrap();
+		// The hook goes with the command, and our end of the child's socket
+		// with it.
+		drop(command);
+		(child, channel)
+	}
+
+	/// Whether this process may set `flags` on a listener, asked of the
+	/// listener of a `/bin/true` directly. The kernel's version does not
+	/// tell: a backport takes the flag earlier, an ioctl allowlist refuses
+	/// it later. The listener is closed before the child is reaped: a call
+	/// the child stops on then fails with `ENOSYS` instead of waiting for an
+	/// answer nobody gives.
+	fn listener_takes(flags: u64) -> io::Result<()> {
+		let (mut child, channel) = spawn_filtered("/bin/true", &[], Path::new("/"));
+		let Received::Listener(listener) = recv_fd(channel.sock.as_raw_fd()) else {
+			panic!("the child sent no listener");
+		};
+		let taken = set_notify_flags(listener.as_raw_fd(), flags);
+		drop(listener);
+		child.wait().unwrap();
+		taken
+	}
+
+	/// Every stop of a busy tree is recorded, the same with the synchronous
+	/// wake-up as with a listener that refused its flag (a kernel before 6.6).
+	#[test]
+	fn records_every_stop_with_or_without_the_synchronous_wake_up() {
+		let script =
+			"i=0; while [ $i -lt 100 ]; do echo $i > f$i; i=$((i+1)); done; mv f1 moved; rm f2";
+		let mut expected: Vec<_> = (0..100)
+			.filter(|i| ![1, 2].contains(i))
+			.map(|i| change(&format!("f{i}"), None, Some(&format!("{i}\n"))))
+			.collect();
+		expected.push(change("moved", None, Some("1\n")));
+		expected.sort();
+		let Some(synced) = Tracked::new(&[]) else {
+			return;
+		};
+		assert!(synced.run("/bin/sh", &["-c", script]).success());
+		assert_eq!(synced.changes(), expected);
+		let refused = Tracked::new(&[]).unwrap();
+		let (status, supervisor) =
+			refused.run_supervised("/bin/sh", &["-c", script], |channel, collector| {
+				channel.supervise(collector, UNKNOWN_FLAG)
+			});
+		assert!(status.success());
+		assert_eq!(supervisor.join().unwrap(), 0);
+		assert_eq!(refused.changes(), expected);
+	}
+
+	/// The production supervisor asks its listener for the synchronous
+	/// wake-up, and has it wherever a listener of this process takes it.
+	#[test]
+	fn supervisor_takes_the_synchronous_wake_up_where_listeners_can() {
+		let Some(tracked) = Tracked::new(&[]) else {
+			return;
+		};
+		let expected = match listener_takes(SECCOMP_USER_NOTIF_FD_SYNC_WAKE_UP) {
+			Ok(()) => SECCOMP_USER_NOTIF_FD_SYNC_WAKE_UP,
+			Err(refused) => {
+				eprintln!("the synchronous wake-up is refused here ({refused}): fallback only");
+				0
+			},
+		};
+		let (status, supervisor) = tracked.run_supervised(
+			"/bin/sh",
+			&["-c", "echo x > a.txt"],
+			ParentChannel::start_supervisor,
+		);
+		assert!(status.success());
+		assert_eq!(supervisor.join().unwrap(), expected);
+		assert_eq!(tracked.changes(), [change("a.txt", None, Some("x\n"))]);
 	}
 }

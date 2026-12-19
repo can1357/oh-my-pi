@@ -8,6 +8,10 @@
 
 ## [19.8.3] - 2026-12-19
 
+### Changed
+
+- Programs run through the bash tool on Linux 6.6 or newer can wait less on file-change tracking when they create, rename or delete files ([#22220](https://github.com/can1357/oh-my-pi/pull/22220) by [@itskaism](https://github.com/itskaism)).
+
 ### Fixed
 
 - Fixed repeated macOS alerts about the native module failing to open when the Chrome extension was the first to launch `omp` after an update ([#22863](https://github.com/can1357/oh-my-pi/issues/22863), [#23228](https://github.com/can1357/oh-my-pi/pull/23228) by [@koeria](https://github.com/koeria)).
