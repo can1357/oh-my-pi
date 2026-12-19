@@ -80,6 +80,7 @@ Hard failures are thrown for:
 - missing/non-array `cells`
 - invalid cell objects or cell types
 - invalid editable representation (for example, text before the first cell marker)
+- converting a Markdown or raw cell with attachments to code; an empty attachment map does not block conversion
 
 These surface through notebook-aware callers such as `read` and the edit pipeline as normal tool errors. The standalone `write` path does not parse notebook JSON.
 
