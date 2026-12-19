@@ -4,7 +4,30 @@
 
 ### Changed
 
-- Annotation review wraps long lines of unstyled ASCII text faster ([#23022](https://github.com/can1357/oh-my-pi/pull/23022) by [@itskaism](https://github.com/itskaism)).
+- The working spinner is a three-dot snake around the full Braille cell (`⠙⠸⢰⣠⣄⡆⠇⠋`), so it sits vertically centered instead of high
+- Annotation review wraps long lines of unstyled ASCII text faster ([#23022](https://github.com/can1357/oh-my-pi/pull/23022) by [@itskaism](https://github.com/itskaism))
+
+### Fixed
+
+- Fixed fullscreen wheel scrolling stopping after the terminal pane lost focus in multiplexers that still deliver the wheel to unfocused panes, such as Herdr ([#23494](https://github.com/can1357/oh-my-pi/issues/23494)).
+
+## [19.8.3] - 2026-12-19
+
+### Breaking Changes
+
+- `flattenLine` is no longer exported from `@oh-my-pi/pi-tui/text/sanitize`. Import it from `@oh-my-pi/pi-utils` or `@oh-my-pi/pi-utils/format` instead ([#23299](https://github.com/can1357/oh-my-pi/pull/23299) by [@pasquale95](https://github.com/pasquale95)).
+
+### Fixed
+
+- Rendered code no longer sends escape sequences or control characters from the source text to the terminal.
+- Fixed long Tern sessions flooding slow terminals with transcript redraws, and late Tern replies leaking into the shell after exit ([#22763](https://github.com/can1357/oh-my-pi/pull/22763) by [@eggpeat](https://github.com/eggpeat)).
+
+## [19.7.1] - 2026-12-17
+
+### Added
+
+- Overlays can anchor directly to a node, even in another region, using `anchor={{ node, side }}`. In Tern, an overlay child keyed `end` appears at the end of the title row.
+- Editors and inputs now emit a `hold` UI event and call `onHold` when TSP reports a held key listed in the component’s `hold` prop.
 
 ## [19.7.0] - 2026-12-15
 

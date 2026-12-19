@@ -1,6 +1,7 @@
 import { expect, it } from "bun:test";
-import { retriable } from "@oh-my-pi/pi-ai/error";
+import { isContextOverflow, retriable } from "@oh-my-pi/pi-ai/error";
 import { bedrockStreamExceptionStatus, streamBedrock } from "@oh-my-pi/pi-ai/providers/amazon-bedrock";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import {
 	bedrockStreamExceptionFrame,
 	bedrockTestModel,
@@ -59,4 +60,28 @@ it.each([
 		throw new Error("Expected a stream error event");
 	},
 	10_000,
+);
+
+it.each([
+	["fitted Astra request", "us.openai.gpt-6.3-astra", 937_700, 108_204, true],
+	["short Astra request", "us.openai.gpt-6.3-astra", 10_000, 128_000, false],
+	["Astra request with a small explicit output cap", "us.openai.gpt-6.3-astra", 937_700, 1_024, false],
+	["other Bedrock model near its window", "us.openai.gpt-6.2-astra", 937_700, 108_204, false],
+] as const)(
+	"only sends near-window Astra validation failures to compaction: %s",
+	async (_name, id, prompt, maxTokens, overflow) => {
+		const model = getBundledModel<"bedrock-converse-stream">("amazon-bedrock", id);
+		const frame = bedrockStreamExceptionFrame(
+			"validationException",
+			"The model returned the following errors: The provided request is not valid",
+		);
+		const result = await streamBedrock(model, BEDROCK_TEST_CONTEXT, {
+			bearerToken: "test-token",
+			estimatedPromptTokens: prompt,
+			maxTokens,
+			fetch: async () => new Response(frame, { headers: { "content-type": "application/vnd.amazon.eventstream" } }),
+		}).result();
+		expect(result.errorStatus).toBe(400);
+		expect(isContextOverflow(result, model.contextWindow ?? undefined)).toBe(overflow);
+	},
 );

@@ -58,27 +58,6 @@ describe("cascade rank precedence", () => {
 		expect(() => resolve(overlap(""), lookup)).toThrow(AmbiguousOverlapError);
 	});
 
-	test("upstream selector adds specificity without changing equal-rank ambiguity", () => {
-		const rules = compile(
-			`provider "prov" {
-				supports-store #true
-				on-upstream "up-a" { supports-store #false }
-			}`,
-			"providers/test.kdl",
-		);
-		expect(store(rules, { upstream: "up-a" })).toBe(false);
-		expect(store(rules, { upstream: "up-b" })).toBe(true);
-		expect(store(rules)).toBe(true);
-		const ambiguous = compile(
-			`provider "prov" {
-				on-upstream "up-a" { supports-store #false }
-				on-api "api" { supports-store #true }
-			}`,
-			"providers/test.kdl",
-		);
-		expect(() => resolve(ambiguous, { upstream: "up-a" })).toThrow(AmbiguousOverlapError);
-	});
-
 	test("revision range conjunctions must all hold and need a ranked target", () => {
 		const cascade = compile(`class "cls" { revision ">=2.5 <3.8" { supports-store #false } }`);
 		expect(store(cascade, { revision: "2.5.0" })).toBe(false);

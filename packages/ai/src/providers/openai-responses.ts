@@ -5,6 +5,7 @@ import { minimumSupportedEffort } from "@oh-my-pi/pi-catalog/model-thinking";
 import { $flag, cloneJsonTree, isUnexpectedSocketCloseMessage, logger, structuredCloneJSON } from "@oh-my-pi/pi-utils";
 import * as AIError from "../error";
 import { getEnvApiKey } from "../env-api-key";
+import { stripStencilBodySpeed } from "./stencil-speed";
 import type {
 	AssistantMessage,
 	CacheRetention,
@@ -38,6 +39,8 @@ import {
 	iterateWithIdleTimeout,
 } from "../utils/idle-iterator";
 import { wrapLeakedThinkingStream } from "../utils/leaked-thinking-stream";
+import { replyCallGrammar } from "../utils/stream-markup-healing";
+import { withDefusedToolMarkup } from "../utils/tool-markup-defuse";
 import { OpenAIHttpError, postOpenAIStream } from "../utils/openai-http";
 import { notifyProviderResponse } from "../utils/provider-response";
 import { getProxyForUrl } from "../utils/proxy";
@@ -223,11 +226,6 @@ export interface OpenAIResponsesOptions extends StreamOptions {
 	extraBody?: Record<string, unknown>;
 	/** Prompt-cache policy. Explicit caching is opt-in. */
 	promptCache?: OpenAIPromptCacheOptions;
-	/**
-	 * Send no `X-Stainless-Timeout` for the first-event budget. For adapter
-	 * wrappers whose native client strips the SDK telemetry headers.
-	 */
-	omitStainlessTimeoutHeader?: boolean;
 }
 
 const OPENAI_RESPONSES_FIRST_EVENT_TIMEOUT_MESSAGE =
@@ -812,6 +810,7 @@ const streamOpenAIResponsesOnce = (
 			const { headers, copilotPremiumRequests, baseUrl, copilotCacheKey, copilotCacheSnapshot } =
 				resolveOpenAIRequestSetup(model, {
 					apiKey,
+					serviceTier: options?.serviceTier,
 					extraHeaders: options?.headers,
 					initiatorOverride: options?.initiatorOverride,
 					messages: context.messages,
@@ -830,9 +829,12 @@ const streamOpenAIResponsesOnce = (
 			const resolvedBaseUrl = (baseUrl ?? "https://api.openai.com/v1").replace(/\/+$/, "");
 			const requestUrl = `${resolvedBaseUrl}/responses`;
 			let transportSessions = providerSessionState?.transports;
-			attemptContext.mode ??= resolveResponsesWebSocketPreference(model, options?.preferWebsockets)
-				? "websocket"
-				: "sse";
+			// A Stencil speed belongs to one generation, not a Responses WebSocket handshake.
+			// Its own delta tunnel carries this HTTP header separately on every turn.
+			attemptContext.mode ??=
+				model.provider !== "stencil" && resolveResponsesWebSocketPreference(model, options?.preferWebsockets)
+					? "websocket"
+					: "sse";
 			const idleTimeoutMs =
 				options?.streamIdleTimeoutMs ?? getOpenAIStreamIdleTimeoutMs(model.compat.streamIdleTimeoutMs);
 			const firstEventTimeoutMs =
@@ -903,6 +905,7 @@ const streamOpenAIResponsesOnce = (
 				const payload =
 					replacementPayload !== undefined ? (replacementPayload as OpenAIResponsesSamplingParams) : requestParams;
 				applyReasoningEffortFallbackForRequest(payload);
+				if (model.provider === "stencil") stripStencilBodySpeed(payload);
 				return payload;
 			};
 			// Rebuilt with each request so the table reflects the tools that
@@ -1040,10 +1043,7 @@ const streamOpenAIResponsesOnce = (
 							},
 						});
 					}
-					const headersWithTimeout = withStainlessTimeout(
-						headers,
-						options?.omitStainlessTimeoutHeader ? undefined : requestTimeoutMs,
-					);
+					const headersWithTimeout = withStainlessTimeout(headers, requestTimeoutMs);
 					const { events, response, requestId } = await postOpenAIStream<ResponseStreamEvent>({
 						url: requestUrl,
 						headers: headersWithTimeout,
@@ -1243,8 +1243,11 @@ const streamOpenAIResponsesOnce = (
 								error instanceof Error &&
 								/previous[ _]?response/i.test(error.message) &&
 								/zero[ _-]?data[ _-]?retention/i.test(error.message);
+							// A poisoned chain answers a bare `invalid_prompt`; a usage-policy verdict
+							// judges the prompt, so replaying the full transcript is refused too.
 							const isPromptBlocked =
 								error instanceof Error &&
+								!AIError.isPromptPolicyRefusal(error.message) &&
 								((error as { code?: string }).code === "invalid_prompt" ||
 									/invalid_prompt|Request blocked/i.test(error.message));
 							if (!zdrRejection && !isPromptBlocked && !isOpenAIResponsesStalePreviousResponseError(error)) {
@@ -1454,6 +1457,7 @@ const streamOpenAIResponsesOnce = (
 							const deadContent = [...output.content];
 							const deadResponseId = output.responseId;
 							const deadUsage = structuredCloneJSON(output.usage);
+							const deadServiceTier = output.serviceTier;
 							const deadUpstreamModel = output.upstreamModel;
 							const deadUpstreamProvider = output.upstreamProvider;
 							const deadStopDetails = output.stopDetails;
@@ -1500,6 +1504,7 @@ const streamOpenAIResponsesOnce = (
 								output.content.push(...deadContent);
 								output.responseId = deadResponseId;
 								output.usage = deadUsage;
+								output.serviceTier = deadServiceTier;
 								output.upstreamModel = deadUpstreamModel;
 								output.upstreamProvider = deadUpstreamProvider;
 								output.stopDetails = deadStopDetails;
@@ -1538,6 +1543,7 @@ const streamOpenAIResponsesOnce = (
 					const retryOutput = createInitialAssistantMessage(model.api, model.provider, model.id);
 					output.content.length = 0;
 					output.responseId = undefined;
+					output.serviceTier = undefined;
 					output.upstreamProvider = undefined;
 					output.errorMessage = undefined;
 					output.errorStatus = undefined;
@@ -1692,20 +1698,23 @@ const streamOpenAIResponsesOnce = (
  */
 export const streamOpenAIResponses: StreamFunction<"openai-responses"> = (model, context, options) => {
 	const attemptContext: ResponsesAttemptContext = { mode: undefined, dropEncryptedReasoning: false };
-	const stream = withReplaySafeStreamRetry(
-		model,
-		context,
-		options,
-		(attemptModel, attemptContextMessages, attemptOptions) =>
-			streamOpenAIResponsesOnce(attemptModel, attemptContextMessages, attemptOptions, attemptContext),
-		{ retryEmptyCompletion: () => attemptContext.mode === "sse" },
-	);
-	// Kimi, DeepSeek and Qwen write tool calls as text on Responses hosts too
-	// (OpenRouter); heal them live like the chat-completions route does.
-	const toolCallPattern = model.compat.streamMarkupHealingPattern;
-	return toolCallPattern && toolCallPattern !== "thinking"
-		? wrapLeakedThinkingStream(stream, { toolCallPattern })
-		: stream;
+	// A host given a tool-call grammar writes calls as text on Responses too.
+	// Its request is defused and its reply healed here together, like the
+	// chat-completions route: no caller gets one without the other.
+	return withDefusedToolMarkup(model, context, wire => {
+		const stream = withReplaySafeStreamRetry(
+			model,
+			wire,
+			options,
+			(attemptModel, attemptContextMessages, attemptOptions) =>
+				streamOpenAIResponsesOnce(attemptModel, attemptContextMessages, attemptOptions, attemptContext),
+			{ retryEmptyCompletion: () => attemptContext.mode === "sse" },
+		);
+		const grammar = replyCallGrammar(model, options?.textToolCalls);
+		return grammar
+			? wrapLeakedThinkingStream(stream, { toolCallPattern: grammar.pattern, callsRun: grammar.runs, context: wire })
+			: stream;
+	});
 };
 
 function isResponsesPromptCacheableContentBlock(block: unknown): block is ResponseInputContent {
