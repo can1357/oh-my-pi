@@ -1,6 +1,5 @@
 import type { ModelIdentity } from "./compat/types";
 import type { Effort } from "./effort";
-import type { DatedCostCard } from "./pricing";
 
 // Re-exported from @oh-my-pi/pi-utils so the whole workspace shares one
 // `fetch`-compatible signature (tls-fetch's wrappers produce/accept it).
@@ -20,7 +19,6 @@ export type KnownApi =
 	| "kiro-api"
 	| "ollama-chat"
 	| "cursor-agent"
-	| "factory-droid-agent"
 	| "gitlab-duo-agent"
 	| "devin-agent"
 	| "antigravity-acp"
@@ -111,7 +109,6 @@ export const IMAGE_GENERATION_APIS = [
 	"google-generative-ai",
 	"openai-responses",
 	"openai-codex-responses",
-	"factory-droid-agent",
 	"antigravity-acp",
 ] as const;
 export type ImageGenerationApi = (typeof IMAGE_GENERATION_APIS)[number];
@@ -122,7 +119,7 @@ const IMAGE_CHAT_TRANSPORT_KINDS: readonly ModelKind[] = ["chat", "tiny", "image
 /**
  * Kinds a model on `api` may declare: a runner api serves its own kind; a chat
  * transport serves `chat` and `tiny`, plus `image` when `generate_image` runs it
- * (hosted Responses image tool, Gemini and Factory Droid image models). `undefined` for
+ * (hosted Responses image tool and Gemini image models). `undefined` for
  * `local-inference`, which hosts several kinds chosen by the model itself.
  */
 export function servedKinds(api: Api): readonly ModelKind[] | undefined {
@@ -426,8 +423,7 @@ export interface OpenAICompat {
 	/**
 	 * Value emitted for the reasoning field on tool-call turns when the provider
 	 * requires it (`requiresReasoningContentForToolCalls`) but no reasoning was
-	 * captured. Default: "". Some upstreams validate the exact value — the droid
-	 * proxy's DeepSeek family requires a single space.
+	 * captured. Default: "". For upstreams that validate the exact value.
 	 */
 	syntheticReasoningContentFallback?: string;
 	/**
@@ -771,8 +767,6 @@ export interface AnthropicCompat {
 	supportsEagerToolInputStreaming?: boolean;
 	/** Whether long prompt-cache retention (`ttl: "1h"`) is supported. Default: true for canonical Anthropic API. */
 	supportsLongCacheRetention?: boolean;
-	/** Whether a `ttl: "1h"` breakpoint on API-key requests adds the `extended-cache-ttl-2025-04-11` beta. Unset: true (Vertex rawPredict URLs never send it). */
-	extendedCacheTtlBeta?: boolean;
 	/**
 	 * Whether mid-conversation `role: "system"` messages are accepted in the
 	 * `messages` array. When unset, auto-detected from model and deployment policy.
@@ -920,21 +914,11 @@ export interface AnthropicCompat {
 	 */
 	stripThinkingHistory?: boolean;
 	/**
-	 * Send the `effort-2025-11-24` beta exactly when `output_config.effort`
-	 * rides the request. Unset keeps the transport's legacy heuristic.
-	 */
-	effortBeta?: boolean;
-	/**
 	 * Wire form of a disabled-thinking turn: omit the field, send
 	 * `{ type: "disabled" }`, keep adaptive thinking, or send
 	 * `{ type: "between_tools" }`. Unset keeps the direct-provider behavior.
 	 */
 	disabledThinking?: "omit" | "disabled" | "adaptive" | "between-tools";
-	/**
-	 * `output_config.effort` pinned on a `between_tools` turn. Unset leaves
-	 * the turn's effort untouched.
-	 */
-	betweenToolsEffort?: "low" | "medium" | "high";
 	/** The model is a fast-mode SKU: send `speed: "fast"` with the fast-mode beta. Default: false. */
 	fastMode?: boolean;
 	/**
@@ -1374,10 +1358,7 @@ export type ResolvedAnthropicCompat = Required<
 		AnthropicCompat,
 		| "streamIdleTimeoutMs"
 		| "bedrockMessagesApi"
-		| "effortBeta"
-		| "extendedCacheTtlBeta"
 		| "disabledThinking"
-		| "betweenToolsEffort"
 		| "stripThinkingHistory"
 		| "fastMode"
 		| "additiveSessionHeader"
@@ -1386,14 +1367,8 @@ export type ResolvedAnthropicCompat = Required<
 		| "supportsNoneToolChoice"
 	>
 > & {
-	/** Effort-beta override; undefined keeps the transport's legacy heuristic. */
-	effortBeta?: AnthropicCompat["effortBeta"];
-	/** Extended-cache-ttl beta opt-out; undefined sends it where a 1h breakpoint needs it. */
-	extendedCacheTtlBeta?: AnthropicCompat["extendedCacheTtlBeta"];
 	/** Disabled-thinking wire form; undefined keeps the direct-provider behavior. */
 	disabledThinking?: AnthropicCompat["disabledThinking"];
-	/** Effort pinned on `between_tools` turns; undefined leaves effort untouched. */
-	betweenToolsEffort?: AnthropicCompat["betweenToolsEffort"];
 	/** Strip thinking history on non-thinking-led and disabled-thinking turns; undefined behaves as false. */
 	stripThinkingHistory?: AnthropicCompat["stripThinkingHistory"];
 	/** Fast-mode SKU; undefined behaves as false. */
@@ -1928,18 +1903,6 @@ export interface Model<TApi extends Api = Api> {
 	cursorSupportsAgent?: boolean;
 	/** Cursor explicitly reports support for sandboxed execution. */
 	cursorSupportsSandboxing?: boolean;
-	/** Factory Droid: account-resolved upstream rotation (first entry is the default `x-api-provider`). */
-	factoryDroidApiProviders?: string[];
-	/** Factory Droid: `configured_order` when live routing chose the rotation; absent means registry order. */
-	factoryDroidRoutingSource?: "configured_order";
-	/** Factory Droid: server-side refusal fallbacks the account can run; absent when none are named. */
-	factoryDroidRefusalFallbacks?: string[];
-	/** Factory Droid Standard Credits base rate (relative per-token weight, not dollars). */
-	factoryDroidCredits?: number;
-	/** Factory Droid dated `credit-rates` cards, ascending; `getFactoryDroidCreditRate` picks the one due now. */
-	factoryDroidCreditCards?: readonly DatedCostCard[];
-	/** Canonical organization resolved during Factory discovery. */
-	factoryDroidOrgId?: string;
 	cost: ModelCost;
 	/**
 	 * Prompt-cache entry lifetime per retention tier, in seconds. Populated only

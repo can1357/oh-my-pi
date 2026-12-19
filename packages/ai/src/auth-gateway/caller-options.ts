@@ -111,7 +111,6 @@ const OPTION_TIERS = {
 	fallbackCreditRedemption: "server",
 	anthropicSlowMode: "server",
 	fallbacks: "server",
-	disableServerSideFallback: "server",
 	textVerbosity: "server",
 	// Writes request bodies to the gateway host's disk.
 	dumpRefusals: "server",

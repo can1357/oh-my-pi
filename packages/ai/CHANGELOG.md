@@ -17,6 +17,11 @@
 - OpenAI-compatible requests to Qianfan Personal Token Plan and QwenCloud Token Plan require their own credentials and never fall back to `OPENAI_API_KEY` ([#23107](https://github.com/can1357/oh-my-pi/pull/23107) by [@sincerefly](https://github.com/sincerefly))
 - LiteLLM streams now record the proxy's per-request cost even for routing aliases without a fixed price ([#23254](https://github.com/can1357/oh-my-pi/issues/23254), [#23274](https://github.com/can1357/oh-my-pi/pull/23274) by [@J4ck1e2000](https://github.com/J4ck1e2000)).
 - Fast support for Anthropic-compatible models follows their resolved compat: a first-party alias supports Fast, while an explicit `firstPartyProvider: false` or a model that always sends Fast does not ([#23207](https://github.com/can1357/oh-my-pi/pull/23207) by [@pasquale95](https://github.com/pasquale95))
+- An Antigravity CLI request rejected because another request on the same session was still running no longer arms the idle shutdown that closes the running request's host ([#19391](https://github.com/can1357/oh-my-pi/pull/19391) by [@eggpeat](https://github.com/eggpeat))
+
+### Removed
+
+- Removed the Factory Droid provider (`factory-droid`): its device-code login, `factory-droid-agent` transport and image generation, usage reports, the `normalizeSchemaForFactoryDroid` schema projection, the `geminiNativeContent` provider payload, the `disableServerSideFallback`, `omitClaudeCodeAppHeaders` and `omitStainlessTimeoutHeader` stream options, the `inferenceRegion`/`activeOrganizationId` OAuth credential fields, the unread `orgId`/`region` fields of `OAuthRequestIdentity` and `CompletionProbeCredential` and `region` of `OAuthAccess`, and the `mapStopReasonString`, `FunctionCallOrder`, `GoogleTextBlocks`, `googleStreamChunkError`, `extractGoogleErrorMessage`, `parseImageApiResponse` and `shouldStripThinkingHistory` exports. Factory's usage policy check now rejects requests that declare omp's built-in tool names (`403 content_policy_rejected`) ([#23382](https://github.com/can1357/oh-my-pi/pull/23382) by [@Xytronix](https://github.com/Xytronix))
 
 ## [19.8.2] - 2026-12-18
 
