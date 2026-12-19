@@ -1,6 +1,6 @@
 import { afterEach, expect, test } from "bun:test";
 import { AuthStorage, getOAuthProviders, type OAuthCredential, SqliteAuthCredentialStore } from "@oh-my-pi/pi-ai";
-import { AuthBrokerClient, startAuthBroker } from "@oh-my-pi/pi-ai/auth-broker";
+import { AuthBrokerClient, AuthBrokerRefresher, startAuthBroker } from "@oh-my-pi/pi-ai/auth-broker";
 import { unregisterOAuthProvider } from "@oh-my-pi/pi-ai/oauth";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { createBrokerAuthStorage, loadBrokerExtensionProviders } from "../../src/cli/auth-broker-cli";
@@ -22,8 +22,16 @@ afterEach(() => {
 	unregisterOAuthProvider(CONFIGURED_PROVIDER);
 });
 
-/** An extension provider with one chat model and an OAuth login whose refresh posts the refresh token to `tokenUrl`. */
-async function writeProviderExtension(dir: TempDir, tokenUrl: string, provider = PROVIDER): Promise<string> {
+/**
+ * An extension provider with one chat model and an OAuth login whose refresh posts the refresh token to `tokenUrl`,
+ * refreshed only behind a request when `refreshOnUseOnly` is set.
+ */
+async function writeProviderExtension(
+	dir: TempDir,
+	tokenUrl: string,
+	provider = PROVIDER,
+	refreshOnUseOnly = false,
+): Promise<string> {
 	const file = dir.join(`${provider}.ts`);
 	await Bun.write(
 		file,
@@ -41,6 +49,7 @@ async function writeProviderExtension(dir: TempDir, tokenUrl: string, provider =
 		}],
 		oauth: {
 			name: "Acme",
+			refreshOnUseOnly: ${refreshOnUseOnly},
 			login: async () => { throw new Error("no login in tests"); },
 			refreshToken: async credentials => {
 				const response = await fetch(${JSON.stringify(tokenUrl)}, { method: "POST", body: credentials.refresh });
@@ -82,6 +91,41 @@ test("the broker refreshes the login of an extension provider", async () => {
 		await new AuthBrokerClient({ url: handle.url, token: BEARER }).refreshCredential(id);
 		expect(refreshTokens).toEqual(["first-refresh"]);
 		expect(storage.credentials.get(PROVIDER)).toMatchObject({ access: "fresh-access-1", refresh: "rotated-refresh" });
+	} finally {
+		await handle.close();
+		storage.close();
+		store.close();
+	}
+});
+
+test("the broker sweep skips an extension login that refreshes only on use", async () => {
+	using dir = TempDir.createSync("omp-broker-ext-on-use-");
+	const refreshTokens: string[] = [];
+	using tokenServer = Bun.serve({
+		port: 0,
+		async fetch(req) {
+			refreshTokens.push(await req.text());
+			return Response.json({ access: "fresh-access", refresh: "rotated-refresh" });
+		},
+	});
+	const extension = await writeProviderExtension(dir, `http://127.0.0.1:${tokenServer.port}/token`, PROVIDER, true);
+	const store = await SqliteAuthCredentialStore.open(dir.join("broker.db"));
+	const storage = createBrokerAuthStorage(store);
+	await storage.credentials.reload();
+	await storage.credentials.set(PROVIDER, {
+		type: "oauth",
+		access: "stale-access",
+		refresh: "first-refresh",
+		expires: Date.now() + 60_000,
+	} as OAuthCredential);
+	await loadBrokerExtensionProviders(Settings.isolated(), { extensions: [extension], noExtensions: true }, storage);
+	const handle = startAuthBroker({ storage, bind: "127.0.0.1:0", bearerTokens: [BEARER] });
+	try {
+		await new AuthBrokerRefresher({ storage }).tick();
+		const result = await new AuthBrokerClient({ url: handle.url, token: BEARER }).fetchSnapshot();
+		if (result.status !== 200) throw new Error("expected a snapshot");
+		expect(refreshTokens).toEqual([]);
+		expect(result.snapshot.credentials.find(entry => entry.provider === PROVIDER)?.rotatesInMs).toBeNull();
 	} finally {
 		await handle.close();
 		storage.close();
