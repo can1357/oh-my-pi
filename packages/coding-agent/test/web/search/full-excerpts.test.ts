@@ -6,8 +6,7 @@ import type { AgentToolContext } from "@oh-my-pi/pi-agent-core";
 import type { AuthStorage } from "@oh-my-pi/pi-ai";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { LocalProtocolHandler } from "@oh-my-pi/pi-coding-agent/internal-urls";
-import { ArtifactManager, type ArtifactManagerApi } from "@oh-my-pi/pi-coding-agent/session/artifacts";
+import { ArtifactManager } from "@oh-my-pi/pi-coding-agent/session/artifacts";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
 import { WebSearchTool } from "@oh-my-pi/pi-coding-agent/web/search";
@@ -22,9 +21,10 @@ const MULTILINE = `# How credit-based pricing works\n\n${"Usage is measured per 
 describe("web_search full excerpts", () => {
 	let tmpDir: string;
 	let localRoot: string;
+	let readDir: string;
 	let settings: Settings;
 	let authStorage: AuthStorage;
-	let artifacts: ArtifactManagerApi;
+	let artifacts: ArtifactManager;
 	let sources: SearchSource[];
 	let searches: number;
 
@@ -32,6 +32,8 @@ describe("web_search full excerpts", () => {
 		({
 			cwd: tmpDir,
 			getSessionFile: () => null,
+			localProtocolOptions: { getArtifactsDir: () => readDir, getSessionId: () => "session" },
+			getArtifactManager: () => artifacts,
 			settings,
 			authStorage,
 			modelRegistry: new ModelRegistry(authStorage, undefined, { settings }),
@@ -49,7 +51,7 @@ describe("web_search full excerpts", () => {
 		tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "web-search-excerpts-"));
 		localRoot = path.join(tmpDir, "local");
 		artifacts = new ArtifactManager(localRoot, tmpDir);
-		LocalProtocolHandler.setOverride({ getArtifactsDir: () => tmpDir, getSessionId: () => "session" });
+		readDir = tmpDir;
 		settings = Settings.isolated({ modelRoles: { web: "web/brave" } });
 		authStorage = createInMemoryAuthStorage();
 		searches = 0;
@@ -65,7 +67,6 @@ describe("web_search full excerpts", () => {
 
 	afterEach(async () => {
 		vi.restoreAllMocks();
-		LocalProtocolHandler.resetOverrideForTests();
 		authStorage.close();
 		await removeWithRetries(tmpDir);
 	});
@@ -88,17 +89,20 @@ describe("web_search full excerpts", () => {
 		expect(await spillText()).not.toMatch(/OFF-SCOPE|elsewhere/);
 	});
 
-	it("saves nothing and leaves the text alone when every excerpt is shown whole", async () => {
+	it("saves nothing when no excerpt was cut or read resolves local:// to another root", async () => {
 		sources = [{ title: "Short", url: "https://example.com/a", snippet: "Fits under the cap." }];
-
 		expect(await search("short")).not.toContain("local://");
+
+		readDir = path.join(tmpDir, "host");
+		sources = [{ title: "Codex rate card", url: "https://help.openai.com/rate-card", snippet: RATE_CARD }];
+		expect(await search("codex rate card")).not.toContain("local://");
 		expect(await spills()).toEqual([]);
 	});
 
 	it("returns the search result unchanged when the spill cannot be saved", async () => {
 		sources = [{ title: "Codex rate card", url: "https://help.openai.com/rate-card", snippet: RATE_CARD }];
 		const before = await search("codex rate card");
-		artifacts = { ...artifacts, save: () => Promise.reject(new Error("ENOSPC")) } as ArtifactManagerApi;
+		vi.spyOn(artifacts, "save").mockRejectedValue(new Error("ENOSPC"));
 
 		expect(await search("codex rate card")).toBe(before.slice(0, before.lastIndexOf("\n\n")));
 		expect(searches).toBe(2);

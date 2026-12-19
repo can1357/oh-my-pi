@@ -5,35 +5,49 @@
  * text ends with a `local://` line range per shortened source, as URL reads and the
  * `github` tool point at their full text.
  */
+import * as path from "node:path";
 import { flattenLine, logger, spillUrl } from "@oh-my-pi/pi-utils";
-import type { SearchResultDetails } from "./types";
+import { sessionLocalProtocolOptions } from "../../internal-urls/context";
+import { resolveLocalRoot } from "../../internal-urls/local-root";
+import type { ToolSession } from "../../tools";
+import { SNIPPET_CHARS, type SearchResultDetails } from "./types";
 
 type SearchToolResult = { content: Array<{ type: "text"; text: string }>; details: SearchResultDetails };
 
-/** Saves text as a new session spill and returns its id; undefined without a session store. */
+/** Saves text as a new session spill and returns its id; undefined once the session is released. */
 export type SaveSpill = (text: string) => Promise<string | undefined>;
 
-/** Longest source excerpt the result text shows whole; `formatForLLM` cuts longer ones. */
-const MAX_SOURCE_EXCERPT_CHARS = 240;
+/**
+ * Saves into the session's spill store when `read` resolves `local://` to that same root, else
+ * undefined: an SDK host can pin `localProtocolOptions` to another root, where the spill's id would
+ * name a missing or unrelated file.
+ */
+export function sessionSpillSaver(session: ToolSession): SaveSpill | undefined {
+	const spillDir = session.getArtifactManager?.()?.dir;
+	const readRoot = resolveLocalRoot(sessionLocalProtocolOptions(session));
+	const saveArtifact = session.sessionManager?.saveArtifact;
+	if (!spillDir || !saveArtifact || path.resolve(spillDir) !== path.resolve(readRoot)) return undefined;
+	return text => saveArtifact.call(session.sessionManager, text);
+}
 
 /**
  * `result` with a raw read range per source whose excerpt the result text shortened,
  * each reopening exactly the excerpt the provider returned. Unchanged when no excerpt
- * was shortened, the search failed, or the spill could not be saved: a pointer is only
- * emitted to a file that holds the excerpt. `sanitize` redacts each saved piece before
- * the ranges are counted, so a redaction that changes line breaks still lines up.
+ * was shortened, the search failed, `save` is undefined, or the save failed: a pointer
+ * is only emitted to a file that holds the excerpt. `sanitize` redacts each saved piece
+ * before the ranges are counted, so a redaction that changes line breaks still lines up.
  */
 export async function linkFullExcerpts(
 	result: SearchToolResult,
-	save: SaveSpill,
+	save: SaveSpill | undefined,
 	sanitize: (text: string) => string = text => text,
 ): Promise<SearchToolResult> {
-	if (result.details.error) return result;
+	if (!save || result.details.error) return result;
 	let spill = "";
 	let line = 1;
 	const ranges: Array<{ index: number; from: number; to: number }> = [];
 	for (const [i, { title, url, snippet }] of result.details.response.sources.entries()) {
-		if (!snippet || snippet.length <= MAX_SOURCE_EXCERPT_CHARS) continue;
+		if (!snippet || snippet.length <= SNIPPET_CHARS) continue;
 		if (spill) {
 			spill += "\n";
 			line++;
