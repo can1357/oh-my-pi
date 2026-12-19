@@ -12,7 +12,7 @@ import {
 	normalizeCustomMessagePayload,
 } from "./messages";
 import { titleTextFromSkillPrompt } from "./skill-title-input";
-import { readColdTransiently } from "../cold-store";
+import { isColdStowed, readColdTransiently } from "../cold-store";
 
 /** Persisted message fields consumed by transcript rendering. */
 export interface SessionMessageEntryLike {
@@ -154,6 +154,28 @@ export function userTurnDraft(entry: TranscriptEntryLike): string | undefined {
 	if (message.role === "user") return textContent(message.content);
 	if (message.role !== "custom" || !isUserTurnInitiator(message)) return undefined;
 	return titleTextFromSkillPrompt(message) ?? textContent(message.content);
+}
+
+/**
+ * Copy a stowed message into a detached view object so rendering a picker or transcript replica
+ * never hydrates the journal entry and never retains a stowed assistant `providerPayload`.
+ */
+export function detachColdMessage(message: AgentMessage): AgentMessage {
+	if (message.role === "assistant" && (isColdStowed(message, "content") || isColdStowed(message, "providerPayload"))) {
+		const clone: Record<string, unknown> = {};
+		for (const key of Object.keys(message)) {
+			if (key === "providerPayload" && isColdStowed(message, "providerPayload")) continue;
+			clone[key] = (message as unknown as Record<string, unknown>)[key];
+		}
+		return clone as unknown as AgentMessage;
+	}
+	if (message.role === "toolResult" && (isColdStowed(message, "content") || isColdStowed(message, "details"))) {
+		return { ...message, content: message.content, details: message.details };
+	}
+	if (message.role === "user" && isColdStowed(message, "content")) {
+		return { ...message, content: message.content };
+	}
+	return message;
 }
 
 /** Extract text blocks verbatim, optionally separating block boundaries. */

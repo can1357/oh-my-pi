@@ -447,7 +447,7 @@ export function TreeSelector(props: TreeSelectorProps): JSXNode {
 		const message = messageOf(entry);
 		if (message?.role === "assistant" && entry.id !== leafId) {
 			const stopped = message.stopReason && message.stopReason !== "stop" && message.stopReason !== "toolUse";
-			if (!joinTextContent(message.content).trim() && !stopped) return false;
+			if (!stopped && readColdTransiently(() => !joinTextContent(message.content).trim())) return false;
 		}
 		const settings = SETTINGS_ENTRIES[entry.type] === true && !shakeDeltaMarker(entry);
 		switch (filter()) {
@@ -972,7 +972,7 @@ export function TreeSelector(props: TreeSelectorProps): JSXNode {
 				isUserTurn: isUserRequestEntry(entry),
 				entries: [entry as TranscriptEntryLike],
 			};
-			const copy = targetCopy(target, collectBlocks(target));
+			const copy = readColdTransiently(() => targetCopy(target, collectBlocks(target)));
 			out.push(
 				<text
 					text={rowText(action ?? `${copy.label[0]!.toUpperCase()}${copy.label.slice(1)}`)}

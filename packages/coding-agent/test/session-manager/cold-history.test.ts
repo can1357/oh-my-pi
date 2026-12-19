@@ -13,7 +13,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/internal-urls/history-protocol";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { SecretObfuscator } from "@oh-my-pi/pi-coding-agent/secrets/obfuscator";
-import { applyShakeImages, SHAKE_DELTA_TYPE } from "@oh-my-pi/pi-coding-agent/session/shake-delta";
+import { applyShakeImages, SHAKE_DELTA_TYPE, shakePlanDelta } from "@oh-my-pi/pi-coding-agent/session/shake-delta";
 import {
 	collectToolCalls,
 	entrySearchText,
@@ -23,8 +23,12 @@ import { SessionSecrets } from "@oh-my-pi/pi-coding-agent/secrets/session-secret
 import { SelectorController } from "@oh-my-pi/pi-coding-agent/modes/controllers/selector-controller";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { isColdStowed, readColdTransiently } from "@oh-my-pi/pi-coding-agent/session/cold-store";
-import { createRoot } from "@oh-my-pi/pi-tui";
+import { createRoot, resolveChildren } from "@oh-my-pi/pi-tui";
+import { detachColdMessage } from "@oh-my-pi/pi-coding-agent/session/transcript/transcript-entry";
 import type { JobResultLookup } from "@oh-my-pi/pi-coding-agent/session/transcript/tool-execution";
+import { TreeSelector } from "../../src/ui/overlays/pickers/tree-selector";
+import { RewindSelector } from "../../src/ui/overlays/pickers/rewind-selector";
+import { TranscriptReplica, type ReplicaHost } from "@oh-my-pi/pi-coding-agent/modes/interactive/transcript-replica";
 import { toolExecutionStartTimes } from "@oh-my-pi/pi-coding-agent/session/exit-diagnostics";
 import { convertToLlm, SKILL_PROMPT_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/messages";
 import {
@@ -1073,6 +1077,10 @@ it("keeps stowed pre-tail entries unread and tail entries cold when opening /cop
 		// Entries before the 600-entry tail must never be read when opening either picker.
 		expect(farOldAssistantReads).toBe(0);
 
+		// Loading older history via startAt outside the tail exercises loadFull() while keeping stowed entries cold.
+		await controller.showUserMessageSelector({ startAt: farOldAssistantId });
+		expect(disposers.length).toBe(3);
+
 		readSpy.mockClear();
 		const lookup: JobResultLookup = lazyJobResults(manager.getEntries());
 		expect(lookup.get("live-call")?.result.content).toEqual([{ type: "text", text: "live-done" }]);
@@ -1085,14 +1093,123 @@ it("keeps stowed pre-tail entries unread and tail entries cold when opening /cop
 		readSpy.mockRestore();
 	}
 
-	// Both pre-tail and in-tail cold messages stay stowed after opening /copy and /rewind.
+	// Both pre-tail and in-tail cold messages stay stowed after opening /copy, /rewind, and loadFull().
 	if (farOldAssistant?.type === "message") expect(isColdStowed(farOldAssistant.message, "content")).toBe(true);
 	if (tailColdUser?.type === "message") expect(isColdStowed(tailColdUser.message, "content")).toBe(true);
 	if (tailColdAssistant?.type === "message") expect(isColdStowed(tailColdAssistant.message, "content")).toBe(true);
 	expect(isColdStowed(farOldJob!, "data")).toBe(true);
 });
 
-it("keeps pre-compaction assistant payloads stowed and unread during planProgressiveShake", () => {
+it("keeps stowed entries cold across TreeSelector render, native RewindSelector replica, and detachColdMessage", () => {
+	using dir = TempDir.createSync("omp-cold-history-");
+	const manager = SessionManager.create(dir.path(), dir.path());
+	managers.push(manager);
+
+	const oldUserId = manager.appendMessage({ role: "user", content: "u".repeat(20_000), timestamp: 1 });
+	const oldAssistantId = manager.appendMessage({
+		...makeAssistantMessage(),
+		content: [{ type: "text", text: "a".repeat(20_000) }],
+		providerPayload: { type: "openaiResponsesHistory", payload: "p".repeat(10_000) } as never,
+	});
+	const keptId = manager.appendMessage({ role: "user", content: "active", timestamp: 2 });
+	manager.appendMessage(makeAssistantMessage());
+	manager.appendCompaction("summary", undefined, keptId, 1000);
+
+	const oldUser = manager.getEntry(oldUserId);
+	const oldAssistant = manager.getEntry(oldAssistantId);
+	expect(oldUser?.type).toBe("message");
+	expect(oldAssistant?.type).toBe("message");
+	if (oldUser?.type === "message") expect(isColdStowed(oldUser.message, "content")).toBe(true);
+	if (oldAssistant?.type === "message") {
+		expect(isColdStowed(oldAssistant.message, "content")).toBe(true);
+		expect(isColdStowed(oldAssistant.message, "providerPayload")).toBe(true);
+
+		// detachColdMessage must skip stowed providerPayload without invoking its getter.
+		let payloadReads = 0;
+		const payloadDesc = Object.getOwnPropertyDescriptor(oldAssistant.message, "providerPayload")!;
+		Object.defineProperty(oldAssistant.message, "providerPayload", {
+			...payloadDesc,
+			get() {
+				payloadReads++;
+				return payloadDesc.get!.call(this);
+			},
+		});
+		const detached = readColdTransiently(() => detachColdMessage(oldAssistant.message));
+		expect(payloadReads).toBe(0);
+		expect("providerPayload" in detached).toBe(false);
+		expect(isColdStowed(oldAssistant.message, "content")).toBe(true);
+		expect(isColdStowed(oldAssistant.message, "providerPayload")).toBe(true);
+	}
+
+	// Rendering TreeSelector evaluates passes() and preview() without hydrating stowed assistant content.
+	const disposeTree = createRoot(dispose => {
+		resolveChildren(() =>
+			TreeSelector({
+				roots: manager.getTree(),
+				currentLeafId: manager.getLeafId(),
+				terminalHeight: 30,
+				onSelect: () => {},
+				onCancel: () => {},
+			}),
+		);
+		return dispose;
+	});
+	disposeTree();
+	if (oldAssistant?.type === "message") expect(isColdStowed(oldAssistant.message, "content")).toBe(true);
+
+	// Native Tern RewindSelector replica replays entries and computes pageItems without hydrating stowed messages.
+	const branchEntries = manager
+		.getBranch()
+		.filter(
+			(entry): entry is Extract<typeof entry, { type: "message" | "custom_message" }> =>
+				entry.type === "message" || entry.type === "custom_message",
+		);
+	const replicaHost: ReplicaHost = {
+		mode: {} as ReplicaHost["mode"],
+		shell: {
+			size: () => ({ rows: 40, cols: 120 }),
+		} as unknown as ReplicaHost["shell"],
+		display: {
+			expanded: false,
+			showThinking: false,
+			showUsage: false,
+		} as unknown as ReplicaHost["display"],
+		messages: {} as ReplicaHost["messages"],
+		replaySteps: (target, context) =>
+			(function* () {
+				for (const msg of context.messages) {
+					if (msg.role === "assistant") {
+						void msg.content.length;
+					} else if (msg.role === "user") {
+						void msg.content.length;
+					}
+					target.present(
+						() => ({ kind: "text", props: () => ({}), children: () => [], key: () => undefined }) as never,
+					);
+					yield;
+				}
+			})(),
+	};
+	const disposeRewind = createRoot(dispose => {
+		resolveChildren(() =>
+			RewindSelector({
+				entries: branchEntries,
+				replica: (entries, clipped) => new TranscriptReplica(replicaHost, entries, clipped),
+				onSelect: () => {},
+				onCancel: () => {},
+			}),
+		);
+		return dispose;
+	});
+	disposeRewind();
+	if (oldUser?.type === "message") expect(isColdStowed(oldUser.message, "content")).toBe(true);
+	if (oldAssistant?.type === "message") {
+		expect(isColdStowed(oldAssistant.message, "content")).toBe(true);
+		expect(isColdStowed(oldAssistant.message, "providerPayload")).toBe(true);
+	}
+});
+
+it("keeps pre-compaction payloads cold during planProgressiveShake, shakePlanDelta fallback, and aborted thinking shake", async () => {
 	using dir = TempDir.createSync("omp-cold-history-");
 	const manager = SessionManager.create(dir.path(), dir.path());
 	managers.push(manager);
@@ -1100,23 +1217,36 @@ it("keeps pre-compaction assistant payloads stowed and unread during planProgres
 	manager.appendMessage({ role: "user", content: "old prompt", timestamp: 1 });
 	const oldAssistantId = manager.appendMessage({
 		...makeAssistantMessage(),
+		stopReason: "aborted",
 		content: [
+			{ type: "thinking", thinking: "t".repeat(12_000) },
 			{ type: "text", text: "a".repeat(20_000) },
-			{ type: "toolCall", id: "old-call", name: "read", arguments: { path: "old.ts" } },
+			{ type: "toolCall", id: "old-call", name: "bash", arguments: { command: "echo hi" } },
 		],
 	});
-	manager.appendMessage(toolResult("old-call", "o".repeat(10_000)));
+	const oldToolResultId = manager.appendMessage(toolResult("old-call", "o".repeat(20_000)));
 	const keptId = manager.appendMessage({ role: "user", content: "active prompt", timestamp: 2 });
 	manager.appendMessage({
 		...makeAssistantMessage(),
-		content: [{ type: "toolCall", id: "live-call", name: "bash", arguments: { command: "echo hi" } }],
+		content: [{ type: "toolCall", id: "live-call", name: "bash", arguments: { command: "echo live" } }],
 	});
 	manager.appendMessage(toolResult("live-call", "r".repeat(10_000)));
-	manager.appendCompaction("summary", undefined, keptId, 1000);
+	manager.appendCompaction("summary", undefined, keptId, 1000, {
+		preserveData: {
+			openaiRemoteCompaction: {
+				provider: "openai",
+				replacementHistory: [{ type: "compaction", encrypted_content: "enc-payload" }],
+				compactionItem: { type: "compaction", encrypted_content: "enc-payload" },
+			},
+		},
+	});
 
 	const oldAssistant = manager.getEntry(oldAssistantId);
+	const oldToolResult = manager.getEntry(oldToolResultId);
 	expect(oldAssistant?.type).toBe("message");
+	expect(oldToolResult?.type).toBe("message");
 	if (oldAssistant?.type === "message") expect(isColdStowed(oldAssistant.message, "content")).toBe(true);
+	if (oldToolResult?.type === "message") expect(isColdStowed(oldToolResult.message, "content")).toBe(true);
 
 	const tokenizer = new Tokenizer();
 	const readSpy = spyOn(fs, "readSync");
@@ -1130,30 +1260,55 @@ it("keeps pre-compaction assistant payloads stowed and unread during planProgres
 	} finally {
 		readSpy.mockRestore();
 	}
+
+	// Fallback shake without a readable boundary plans edits over stowed entries; shakePlanDelta must keep them cold.
+	const fallbackPlan = readColdTransiently(() =>
+		planProgressiveShake(manager.getModelBranch(), tokenizer, {
+			...AGGRESSIVE_SHAKE_CONFIG,
+			protectTokens: 0,
+			keepBoundaryId: undefined,
+		}),
+	);
+	expect(fallbackPlan.items.length).toBeGreaterThan(0);
+	const delta = shakePlanDelta(fallbackPlan.items);
+	expect(delta.ops.length).toBeGreaterThan(0);
 	if (oldAssistant?.type === "message") expect(isColdStowed(oldAssistant.message, "content")).toBe(true);
+	if (oldToolResult?.type === "message") expect(isColdStowed(oldToolResult.message, "content")).toBe(true);
+
+	// Aborted pre-compaction assistant stays stowed across AgentSession.shake("thinking") and shake("elide").
+	const { session } = createTestSession({ sessionManager: manager });
+	await session.shake("thinking");
+	await session.shake("elide");
+	if (oldAssistant?.type === "message") expect(isColdStowed(oldAssistant.message, "content")).toBe(true);
+	if (oldToolResult?.type === "message") expect(isColdStowed(oldToolResult.message, "content")).toBe(true);
 });
 
-it("hydrates pre-context latest mode_change and custom entries when branching to an internal node", async () => {
+it("hydrates pre-context latest mode_change and custom entries when branching to a compacted internal node", () => {
 	using dir = TempDir.createSync("omp-cold-history-");
 	const manager = SessionManager.create(dir.path(), dir.path());
 	managers.push(manager);
 
 	const mode1Id = manager.appendModeChange("plan", { planFilePath: "/p1.md", pad: "m".repeat(5_000) });
 	const custom1Id = manager.appendCustomEntry("plugin_state", { state: "v1", pad: "c".repeat(5_000) });
-	const branchPointId = manager.appendMessage({ role: "user", content: "branch point", timestamp: 1 });
-	const keptId = manager.appendMessage({ role: "user", content: "after branch point", timestamp: 2 });
+	const kept1Id = manager.appendMessage({ role: "user", content: "kept on internal branch", timestamp: 1 });
+	// Place a compaction BEFORE the internal branch point so mode1/custom1 sit before contextStart on its branch.
+	const branchPointId = manager.appendCompaction("compaction-1", undefined, kept1Id, 500);
+	const kept2Id = manager.appendMessage({ role: "user", content: "after branch point", timestamp: 2 });
 	manager.appendMessage(makeAssistantMessage());
 	// Supersede mode1 and custom1 on the sole leaf, then compact so mode1 and custom1 are both stowed.
 	manager.appendModeChange("plan", { planFilePath: "/p2.md", pad: "n".repeat(5_000) });
 	manager.appendCustomEntry("plugin_state", { state: "v2", pad: "d".repeat(5_000) });
-	manager.appendCompaction("summary", undefined, keptId, 1000);
+	manager.appendCompaction("compaction-2", undefined, kept2Id, 1000);
 
 	expect(isColdStowed(manager.getEntry(mode1Id)!, "data")).toBe(true);
 	expect(isColdStowed(manager.getEntry(custom1Id)!, "data")).toBe(true);
 
-	// Branching back to an internal node whose latest mode_change and custom entry sit before the branch point hydrates them.
+	// Branching back to branchPointId has contextStart > 0 (past compaction-1's kept1Id), exercising the backward loop.
 	manager.branch(branchPointId);
 	expect(isColdStowed(manager.getEntry(mode1Id)!, "data")).toBe(false);
 	expect(isColdStowed(manager.getEntry(custom1Id)!, "data")).toBe(false);
-	expect(manager.buildSessionContext().modeData).toEqual({ planFilePath: "/p1.md", pad: "m".repeat(5_000) });
+	const firstContext = manager.buildSessionContext();
+	const secondContext = manager.buildSessionContext();
+	expect(firstContext.modeData).toEqual({ planFilePath: "/p1.md", pad: "m".repeat(5_000) });
+	expect(secondContext.modeData).toBe(firstContext.modeData);
 });

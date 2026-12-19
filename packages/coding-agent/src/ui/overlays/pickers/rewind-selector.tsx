@@ -268,6 +268,10 @@ function meaningfulPart(part: Extract<AgentMessage, { role: "assistant" }>["cont
 
 /** The items of `replica`'s turns as its blocks draw them, in transcript order. */
 function pageItems(replica: TranscriptReplica): PageItems {
+	return readColdTransiently(() => pageItemsImpl(replica));
+}
+
+function pageItemsImpl(replica: TranscriptReplica): PageItems {
 	const items: PageItem[] = [];
 	const owners = new Map<UiNode, number>();
 	const parts = new Set<UiNode>();
@@ -434,7 +438,7 @@ export function RewindSelector(props: RewindSelectorProps): JSXNode {
 	const views = new TurnViews(props.jobResults);
 	const laneOf = (entries: readonly TranscriptEntryLike[], clipped: boolean): TurnLane => {
 		if (!replay) return termLane(rewindTargets(entries), views);
-		const replica = keep(() => replay(entries, clipped));
+		const replica = keep(() => readColdTransiently(() => replay(entries, clipped)));
 		replica.expanded.set(expanded);
 		replicas.add(replica);
 		return pageLane(replica);

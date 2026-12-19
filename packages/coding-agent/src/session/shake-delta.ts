@@ -102,55 +102,58 @@ function resultDigest(content: readonly { type: string; text?: string }[], persi
 
 /** Persist the planner's replacements, not its source entries or artifact originals. */
 export function shakePlanDelta(items: readonly ProgressiveShakeItem[]): ShakeDelta {
-	const ops = items.map(({ region, level, replacement, replacementTokens }): ShakeEdit => {
-		const entryId = region.entry.id;
-		if (region.kind === "thinking") return { kind: "thinking", entryId };
-		const base = { entryId, level, replacement, replacementTokens };
-		switch (region.kind) {
-			case "block":
-			case "prose": {
-				const { kind, blockIndex, start, end, tokens } = region;
-				const source = textSource(region);
-				let persisted: PersistedSpan | undefined;
-				if (source) {
-					const cutoff = source.key[projectedCutoff] ?? persistedPrefixLength(source.text);
-					if (start < cutoff && end > cutoff) {
-						// Only consume the truncation notice when this splice consumes the entire missing suffix.
-						const tail = end === source.text.length ? TRUNCATION_NOTICE : "";
-						persisted = { end: cutoff + tail.length, digest: digest(source.text.slice(start, cutoff) + tail) };
+	return readColdTransiently(() => {
+		const ops = items.map(({ region, level, replacement, replacementTokens }): ShakeEdit => {
+			const entryId = region.entry.id;
+			if (region.kind === "thinking") return { kind: "thinking", entryId };
+			const base = { entryId, level, replacement, replacementTokens };
+			switch (region.kind) {
+				case "block":
+				case "prose": {
+					const { kind, blockIndex, start, end, tokens } = region;
+					const source = textSource(region);
+					let persisted: PersistedSpan | undefined;
+					if (source) {
+						const cutoff = source.key[projectedCutoff] ?? persistedPrefixLength(source.text);
+						if (start < cutoff && end > cutoff) {
+							// Only consume the truncation notice when this splice consumes the entire missing suffix.
+							const tail = end === source.text.length ? TRUNCATION_NOTICE : "";
+							persisted = { end: cutoff + tail.length, digest: digest(source.text.slice(start, cutoff) + tail) };
+						}
 					}
+					return {
+						...base,
+						kind,
+						blockIndex,
+						start,
+						end,
+						tokens,
+						digest: digest(region.originalText),
+						...(persisted && { persisted }),
+					};
 				}
-				return {
-					...base,
-					kind,
-					blockIndex,
-					start,
-					end,
-					tokens,
-					digest: digest(region.originalText),
-					...(persisted && { persisted }),
-				};
+				case "toolResult": {
+					const message = region.entry.message;
+					if (message.role !== "toolResult") throw new Error("Shake result targets a non-result message");
+					const content = message.content;
+					return {
+						...base,
+						kind: region.kind,
+						toolCallId: region.toolCallId,
+						digest: resultDigest(content),
+						...(content.some(block => block.type === "text" && block.text.length > MAX_PERSIST_CHARS) && {
+							persistedDigest: resultDigest(content, true),
+						}),
+					};
+				}
+				case "toolExchange": {
+					const { kind, toolCallId, toolName, callTokens } = region;
+					return { ...base, kind, toolCallId, toolName, callTokens, assistantId: region.assistantEntry.id };
+				}
 			}
-			case "toolResult": {
-				const message = region.entry.message;
-				if (message.role !== "toolResult") throw new Error("Shake result targets a non-result message");
-				return {
-					...base,
-					kind: region.kind,
-					toolCallId: region.toolCallId,
-					digest: resultDigest(message.content),
-					...(message.content.some(block => block.type === "text" && block.text.length > MAX_PERSIST_CHARS) && {
-						persistedDigest: resultDigest(message.content, true),
-					}),
-				};
-			}
-			case "toolExchange": {
-				const { kind, toolCallId, toolName, callTokens } = region;
-				return { ...base, kind, toolCallId, toolName, callTokens, assistantId: region.assistantEntry.id };
-			}
-		}
+		});
+		return { at: Date.now(), ops };
 	});
-	return { at: Date.now(), ops };
 }
 
 /** Copy-on-write image removal used for both planning token savings and replay. */
