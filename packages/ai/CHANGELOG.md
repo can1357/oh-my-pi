@@ -65,6 +65,9 @@
 - Fixed `/login otari` opening a stale API keys page and suggesting the old `tk_` key prefix; it now opens `app.otari.ai/keys` and shows `otk_v1_...` ([#23306](https://github.com/can1357/oh-my-pi/pull/23306) by [@koeria](https://github.com/koeria))
 - Codex streaming quota errors now preserve the reset time so `retry.waitForUsageReset` can resume an interrupted turn even when cached usage still shows quota remaining ([#23252](https://github.com/can1357/oh-my-pi/pull/23252) by [@SAKANA-MOONLIGHT](https://github.com/SAKANA-MOONLIGHT)).
 - LiteLLM chat streams now record the gateway's reported cost for dynamically routed models, including free requests ([#23254](https://github.com/can1357/oh-my-pi/issues/23254), [#23279](https://github.com/can1357/oh-my-pi/pull/23279) by [@callmejie6](https://github.com/callmejie6)).
+### Added
+
+- Disabled credential tombstones returned by `AuthStorage.credentials.listDisabled()` now include the credential's token-free `identityKey` and honor the broker client's account-pool visibility ([#23164](https://github.com/can1357/oh-my-pi/pull/23164) by [@mttzzz](https://github.com/mttzzz))
 
 ## [19.8.0] - 2026-12-17
 

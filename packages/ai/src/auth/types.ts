@@ -123,6 +123,8 @@ export interface DisabledCredentialSummary {
 	id: number;
 	provider: string;
 	type: AuthCredential["type"];
+	/** Token-free identity key (same as snapshot entries); `null` for API keys and identity-less OAuth logins. Absent from brokers predating the field. */
+	identityKey?: string | null;
 	email?: string;
 	accountId?: string;
 	/** Organization/workspace the credential was scoped to (Anthropic/ChatGPT multi-subscription). */
