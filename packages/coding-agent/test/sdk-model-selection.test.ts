@@ -823,6 +823,36 @@ describe("createAgentSession deferred model pattern resolution", () => {
 		expect(session.preferredModel).toEqual({ selector: RUNTIME, returns: true, checkAfter: undefined });
 	});
 
+	test("holds a skipped role primary until its own reset after an earlier selector also ran out", async () => {
+		const reset = Date.now() + 60_000;
+		mockUsage("depleted").mockImplementation(async (_provider, options) => {
+			if (options.modelId === "runtime-fallback-model") return usage("healthy");
+			const depleted = usage("depleted");
+			const resetsAt = options.modelId === "runtime-model" ? reset : reset + 60_000;
+			return { ...depleted, accounts: depleted.accounts.map(account => ({ ...account, resetsAt })) };
+		});
+		const settings = withRoles(
+			{ task: RUNTIME },
+			{ "retry.usageAwareFallback": true, "retry.fallbackChains": { task: [RUNTIME_FALLBACK] } },
+		);
+		const earlier: ExtensionFactory = pi => {
+			pi.registerProvider("earlier", {
+				baseUrl: "https://earlier.example.com/v1",
+				apiKey: "RUNTIME_KEY",
+				api: "openai-completions",
+				models: [inlineModel("first")],
+			});
+		};
+		const { session, modelFallbackMessage } = await deferred("earlier/first,task", {
+			settings,
+			hasUI: false,
+			extensions: [providerExtension, earlier],
+		});
+		expect(modelKey(session.model)).toBe(RUNTIME_FALLBACK);
+		expect(session.preferredModel).toEqual({ selector: RUNTIME, returns: true, checkAfter: reset });
+		expect(modelFallbackMessage).toContain(`Fallback: ${RUNTIME} ->`);
+	});
+
 	test("rejects a depleted terminal fallback after startup skips the primary", async () => {
 		const usageHealth = mockUsage("depleted", "depleted");
 		const { session, modelFallbackMessage } = await deferred("task", {
