@@ -1,0 +1,173 @@
+/** @jsxImportSource @oh-my-pi/pi-tui */
+import { afterEach, expect, it } from "bun:test";
+import { signal } from "@oh-my-pi/pi-tui";
+import type { MouseEvent } from "@oh-my-pi/pi-tui/driver/contract";
+import type { ScreenMode } from "@oh-my-pi/pi-tui/term/backend";
+import { createTestTerminal, type TestTerminal } from "@oh-my-pi/pi-tui/testing/terminal";
+
+let term: TestTerminal;
+
+afterEach(() => term?.dispose());
+
+function mouse(
+	row: number,
+	col: number,
+	button: MouseEvent["button"] = "left",
+	action: MouseEvent["action"] = "press",
+	mods: MouseEvent["mods"] = [],
+): void {
+	term.mouse({ row, col, button, action, mods });
+}
+
+it("reserves exact sidebar cells for the whole session, reflows at the 60-column boundary and never prefixes history", () => {
+	const width = signal(6);
+	const screen = signal<ScreenMode>("fullscreen");
+	const full = signal(false);
+	term = createTestTerminal(
+		() => ({
+			main: <canvas paint={cols => [`main ${cols}`, "second", "third"]} />,
+			dock: <canvas paint={cols => [`dock ${cols}`]} />,
+			layer: () =>
+				full() ? (
+					<overlay size="full">
+						<rows lines={["sheet"]} />
+					</overlay>
+				) : undefined,
+		}),
+		{
+			columns: 66,
+			rows: 4,
+			screen,
+			sidebar: () => ({
+				width: width(),
+				render: (cols, rows) => [`${cols}x${rows}`, "\x1b[32m界abcdef"],
+			}),
+		},
+	);
+	expect(term.screen()).toEqual(["6x4   main 59", "界abcdsecond", "      third", "      dock 60"]);
+	expect(term.rows()[1]).toContain("\x1b[0msecond");
+	term.resize(65, 5);
+	expect(term.screen()).toEqual(["main 64", "second", "third", "", "dock 65"]);
+	width.set(5);
+	term.backend.presentPending();
+	expect(term.screen()[0]).toBe("5x5  main 59");
+	expect(term.screen().at(-1)).toBe("     dock 60");
+	full.set(true);
+	term.render();
+	expect(term.screen()[1]).toContain("sheet");
+	expect(Bun.stringWidth(term.screen()[0]!)).toBe(65);
+	expect(term.screen().join("\n")).not.toContain("5x5");
+	full.set(false);
+	screen.set("inline");
+	term.render();
+	expect(term.screen()).toEqual(["main 65", "second", "third", "dock 65"]);
+	screen.set("fullscreen");
+	term.render();
+	term.backend.flush();
+	expect(term.history()).toEqual(["main 65", "second", "third"]);
+});
+
+it("routes only sidebar presses to its cells and keeps transcript scrolling, capture and clipboard in document coordinates", () => {
+	const events: string[] = [];
+	const copied: string[] = [];
+	const lines = Array.from({ length: 20 }, (_, i) => `line ${i}`);
+	term = createTestTerminal(() => ({ main: <rows lines={lines} />, dock: <rows lines={["draft"]} /> }), {
+		columns: 80,
+		rows: 6,
+		screen: () => "fullscreen",
+		sidebar: () => ({
+			width: 12,
+			render: () => ["agents"],
+			onMouse: ({ row, col, kind }) => events.push(`${kind}:${row}:${col}`),
+		}),
+		wheelLines: () => 2,
+		copySelection: text => copied.push(text),
+	});
+	mouse(5, 11);
+	mouse(5, 11, "left", "release");
+	mouse(1, 5, "left", "press", ["ctrl"]);
+	mouse(1, 5, "right");
+	mouse(0, 0, "wheel-up");
+	expect(term.backend.following).toBe(true);
+	mouse(5, 12, "wheel-up");
+	mouse(1, 11, "wheel-down");
+	expect(term.screen()[0]).toStartWith("agents      line 13 ");
+	mouse(0, 79);
+	expect(term.screen()[0]).toStartWith("agents      line 0 ");
+	mouse(0, 79, "left", "release");
+	mouse(0, 13);
+	mouse(1, 15, "left", "drag");
+	mouse(1, 15, "left", "release");
+	mouse(0, 17);
+	mouse(0, 2, "left", "drag");
+	mouse(0, 2, "left", "release");
+	expect(copied).toEqual(["ine 0\nline", "line 0"]);
+	expect(events).toEqual(["click:5:11", "up:0:0", "down:1:11"]);
+});
+
+it("offsets transcript and dock hits but blocks sidebar and underlying widgets before and during a modal", () => {
+	const modal = signal(false);
+	const hits: string[] = [];
+	const hit = (where: string) => (event: MouseEvent) => {
+		hits.push(`${where}:${event.col}`);
+		return true;
+	};
+	term = createTestTerminal(
+		() => ({
+			main: <canvas paint={() => ["top"]} onMouse={hit("main")} />,
+			dock: <canvas paint={() => ["bottom"]} onMouse={hit("dock")} />,
+			layer: () =>
+				modal() ? (
+					<overlay modal>
+						<rows lines={["dialog"]} />
+					</overlay>
+				) : undefined,
+		}),
+		{
+			columns: 80,
+			rows: 7,
+			screen: () => "fullscreen",
+			sidebar: () => ({ width: 10, render: () => ["left"], onMouse: () => hits.push("sidebar") }),
+		},
+	);
+	mouse(0, 10);
+	mouse(6, 79);
+	mouse(0, 9);
+	modal.set(true);
+	mouse(0, 9); // queued against the previous frame
+	mouse(0, 9);
+	mouse(6, 0, "wheel-down");
+	mouse(0, 10);
+	modal.set(false);
+	term.render();
+	mouse(6, 10);
+	expect(hits).toEqual(["main:0", "dock:69", "sidebar", "dock:0"]);
+});
+
+it("shifts the composer and search caret once and hits search controls at the physical right edge", () => {
+	const visible = signal(false);
+	term = createTestTerminal(
+		() => ({ main: <rows lines={["one", "another one"]} />, dock: <input text="draft" cursor={3} /> }),
+		{
+			columns: 80,
+			rows: 5,
+			screen: () => "fullscreen",
+			sidebar: () => (visible() ? { width: 12, render: () => ["one"] } : undefined),
+		},
+	);
+	term.focus(term.surface.dock()[0]!);
+	const caret = term.cursor()!;
+	visible.set(true);
+	term.render();
+	expect(term.cursor()).toEqual({ row: 4, col: caret.col + 12 });
+	term.backend.openSearch();
+	term.type("one");
+	expect(term.screen()[4]).toContain("1/2");
+	expect(term.cursor()?.col).toBe(term.screen()[4]!.indexOf("one") + 3);
+	mouse(4, 79);
+	expect(term.screen()[4]).toContain("2/2");
+	term.press("escape");
+	visible.set(false);
+	term.render();
+	expect(term.cursor()).toEqual(caret);
+});

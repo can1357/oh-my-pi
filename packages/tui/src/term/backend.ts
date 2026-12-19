@@ -54,6 +54,7 @@ import {
 } from "../reactive";
 import { isSettled, type Surface } from "../surface";
 import type { Theme } from "../theme/contract";
+import { singleLine } from "../text/sanitize";
 import { padTo, sliceColumns, truncate, visibleWidth } from "../text/width";
 import {
 	type Block,
@@ -110,6 +111,15 @@ interface ScrollAnchor {
 	readonly basis?: { readonly row: number; readonly rows: readonly string[] };
 }
 
+/** A left strip of the fullscreen session. Width includes any separator; mouse cells are zero-based. */
+export interface TermSidebar {
+	readonly width: number;
+	render(width: number, height: number): readonly string[];
+	onMouse?(event: { row: number; col: number; kind: "click" | "up" | "down" }): void;
+}
+
+const MIN_SESSION_COLUMNS = 60;
+
 /** The fullscreen transcript window as the last frame drew it. */
 interface SessionWindow {
 	/** Its first row (the tail-following window's too, so scrolling starts from what is on screen). */
@@ -119,6 +129,8 @@ interface SessionWindow {
 	readonly width: number;
 	/** The wheel scrolls it: no modal sheet owns the pointer. */
 	readonly wheel: boolean;
+	/** The strip actually painted, not a request waiting for the next frame. */
+	readonly sidebar: TermSidebar | undefined;
 }
 
 /** Options for replaying terminal scrollback from the current transcript. */
@@ -174,6 +186,8 @@ export interface TermBackendOptions {
 	readonly images?: PaintImages;
 	/** Where the session draws (may change at runtime: frames follow it). Default `inline`. */
 	readonly screen?: Accessor<ScreenMode>;
+	/** Draw beside the transcript and dock when at least 60 columns remain for the session. */
+	readonly sidebar?: Accessor<TermSidebar | undefined>;
 	/** Copy plain transcript text through the host's clipboard service. */
 	readonly copySelection?: (text: string) => void;
 	/** Copy non-empty fullscreen selections on release (default true). */
@@ -789,6 +803,12 @@ export class TermBackend {
 			this.requestRender();
 			return false;
 		}
+		const sidebar = this.#window?.sidebar;
+		if (event.type === "mouse" && sidebar) {
+			const col = event.mouse.col - sidebar.width;
+			if (col < 0) return true;
+			event = { type: "mouse", mouse: { ...event.mouse, col } };
+		}
 		if (
 			event.type === "mouse" &&
 			event.mouse.action === "press" &&
@@ -1096,7 +1116,7 @@ export class TermBackend {
 	}
 
 	#compose(): FramePlan {
-		const width = Math.max(1, this.#driver.columns);
+		const columns = Math.max(1, this.#driver.columns);
 		const height = Math.max(1, this.#driver.rows);
 		const flush = this.#flushing;
 		const hits: { hit: Hit; top: number; left: number }[] = [];
@@ -1104,6 +1124,18 @@ export class TermBackend {
 
 		// The shutdown flush writes the transcript inline: transient layers are no part of it.
 		const layer = flush ? [] : this.#surface.layer();
+		const fullscreenAt = layer.findLastIndex(isFullscreen);
+		const screen = this.#options.screen?.() ?? "inline";
+		const requested = !flush && fullscreenAt < 0 && screen === "fullscreen" ? this.#options.sidebar?.() : undefined;
+		const sidebar =
+			requested &&
+			Number.isInteger(requested.width) &&
+			requested.width > 0 &&
+			columns - requested.width >= MIN_SESSION_COLUMNS
+				? requested
+				: undefined;
+		// Session layers, hits and selection all use the same local columns until final composition.
+		const width = columns - (sidebar?.width ?? 0);
 		if (this.#hitLayer !== layer) this.#pointer?.blur();
 		this.#pointerCovers.length = 0;
 		this.#hitLayer = layer;
@@ -1140,8 +1172,6 @@ export class TermBackend {
 			if (block.cursor) cursor = { row: top + block.cursor.row, col: left + block.cursor.col };
 			for (const hit of block.hits ?? []) hits.push({ hit, top, left });
 		};
-		const fullscreenAt = layer.findLastIndex(isFullscreen);
-		const screen = this.#options.screen?.() ?? "inline";
 		if (this.#search && (flush || !this.#searchable())) this.#closeSearch();
 		if (fullscreenAt !== -1) {
 			this.#leavePointerWindow();
@@ -1162,9 +1192,17 @@ export class TermBackend {
 				node => node.kind === "overlay" && (node.props() as { modal?: boolean }).modal === true,
 			);
 			if (modal) this.#pointer?.blur();
-			const session = this.#composeSession(width, height, hits, !modal);
+			const session = this.#composeSession(width, height, hits, !modal, sidebar);
 			cursor = session.cursor;
 			for (const node of layer) place(session.rows, node);
+			if (sidebar) {
+				const strip = sidebar.render(sidebar.width, height);
+				for (let row = 0; row < session.rows.length; row++) {
+					const prefix = padTo(singleLine(strip[row] ?? ""), sidebar.width);
+					session.rows[row] = `${prefix}\x1b[0m${session.rows[row]}`;
+				}
+				if (cursor) cursor = { row: cursor.row, col: cursor.col + sidebar.width };
+			}
 			this.#hits = hits;
 			// The normal screen stays as it was under the alternate one.
 			this.#nextPin = this.#pin;
@@ -1657,6 +1695,7 @@ export class TermBackend {
 		height: number,
 		hits: { hit: Hit; top: number; left: number }[],
 		wheel: boolean,
+		sidebar: TermSidebar | undefined,
 	): { rows: string[]; cursor: Cell | null } {
 		let cursor: Cell | null = null;
 		const search = this.#search;
@@ -1745,6 +1784,7 @@ export class TermBackend {
 			rows: room,
 			width,
 			wheel,
+			sidebar,
 		};
 
 		this.#sessionPointer().update(
@@ -1761,7 +1801,7 @@ export class TermBackend {
 		);
 		const rows = window;
 		if (search) {
-			const bar = search.bar(this.#driver.columns, room);
+			const bar = search.bar(screenWidth, room);
 			rows.push(bar.text);
 			return { rows, cursor: { row: room, col: bar.col } };
 		}
@@ -1849,19 +1889,31 @@ export class TermBackend {
 		this.#options.onKey?.(key);
 	}
 
-	#onMouse(mouse: MouseEvent): void {
+	#onMouse(report: MouseEvent): void {
 		if (this.#surface.layer() !== this.#hitLayer) {
 			this.clearHover();
 			return;
 		}
-		const viewportRow = this.#driver.viewportRow ? this.#driver.viewportRow(mouse.row) : mouse.row;
+		const viewportRow = this.#driver.viewportRow ? this.#driver.viewportRow(report.row) : report.row;
 		if (viewportRow === null) {
 			this.clearHover();
 			return;
 		}
 		const pointer =
 			this.#window?.wheel && (!this.#hitLayer?.length || this.#searchable()) ? this.#pointer : undefined;
+		const sidebar = this.#window?.sidebar;
+		const mouse = sidebar ? { ...report, col: report.col - sidebar.width } : report;
+		// A selection or thumb drag started in the session owns its release even over the strip.
 		if (pointer?.capture(mouse, viewportRow)) return;
+		if (sidebar && mouse.col < 0) {
+			this.#hover.set(null);
+			if (!pointer || report.action !== "press" || !sidebar.onMouse) return;
+			const { button, col, mods } = report;
+			if (button === "left" && !mods.length) sidebar.onMouse({ row: viewportRow, col, kind: "click" });
+			else if (button === "wheel-up" || button === "wheel-down")
+				sidebar.onMouse({ row: viewportRow, col, kind: button === "wheel-up" ? "up" : "down" });
+			return;
+		}
 		const cover =
 			pointer &&
 			this.#pointerCovers.findLast(
@@ -1878,7 +1930,7 @@ export class TermBackend {
 			const path = pathTo(this.#regions(), hit.node);
 			if (path.length === 0) continue;
 			const widget = widgetFor(hit.node);
-			if (widget?.mouse?.(hit.node, mouse, { row, col }, this.#widgetContext(path), hit)) {
+			if (widget?.mouse?.(hit.node, report, { row, col }, this.#widgetContext(path), hit)) {
 				if (mouse.action === "press" && mouse.button === "left") pointer?.reset();
 				return;
 			}

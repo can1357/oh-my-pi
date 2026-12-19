@@ -1178,6 +1178,21 @@ to remove a widget; setting a key again replaces it in place. Widgets and
 `onTerminalInput` listeners belong to the conversation: `/new`, `/resume` and
 `ctx.newSession`/`ctx.switchSession` remove them, so register them again in a
 `session_switch` handler. Forks and branches keep them.
+
+`ctx.ui.setSidebar?.(key, factory, { width: 32 })` reserves a left column beside
+the transcript and composer in fullscreen terminals. It hides in inline mode
+and when fewer than 60 columns would remain. There is one slot: replacing it
+calls the old view's `dispose()`. Pass `undefined` as the factory to remove
+your key. Like widgets, register it again after a session switch.
+
+The factory receives `(ui, theme)` and returns `render(width, height)` rows,
+optionally `onMouse({ row, col, kind })` and `dispose()`. Call `ui.requestRender()`
+when data changes. Coordinates are zero-based within the sidebar; `kind` is
+`"click"` (left press), `"up"` or `"down"` (wheel). The composer keeps keyboard
+focus. `await ctx.ui.focusAgent?.(id)` opens a local subagent as the Agent Hub
+does; omit `id` to return to the main conversation. Track the selection with
+`agent_view_changed`. This does not resume a different saved session.
+
 `custom(factory, options)` shows the factory's view with keyboard focus until it
 calls `done`: one root node (it takes focus, so handle keys with its `onKey`) or a
 rows object (keys and pastes arrive at its `handleInput` as raw input).

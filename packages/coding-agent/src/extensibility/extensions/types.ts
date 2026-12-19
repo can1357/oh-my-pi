@@ -8,6 +8,7 @@
  * - Interact with the user via UI primitives
  */
 
+import type { TermSidebar } from "@oh-my-pi/pi-tui/term/backend";
 import type {
 	AssistantTextRenderer,
 	AssistantThinkingRenderer,
@@ -319,6 +320,11 @@ export interface ExtensionWidgetOptions {
 	placement?: WidgetPlacement;
 }
 
+/** A non-modal left column in the fullscreen terminal. Coordinates are zero-based cells within the column. */
+export interface ExtensionSidebar extends Omit<TermSidebar, "width"> {
+	dispose?(): void;
+}
+
 /** An open `ExtensionUIContext.custom()` overlay. */
 export interface ExtensionOverlayHandle {
 	readonly closed: boolean;
@@ -545,6 +551,16 @@ export interface ExtensionUIContext {
 	 * a rows object. Setting a key again replaces that widget; `undefined` removes it.
 	 */
 	setWidget(key: string, content: ExtensionWidgetContent, options?: ExtensionWidgetOptions): void;
+
+	/** Replace the single sidebar, or remove it by key. Hidden when fewer than 60 columns would remain. */
+	setSidebar?(
+		key: string,
+		factory: ((ui: ExtensionUiHost, theme: ExtensionTheme) => ExtensionSidebar) | undefined,
+		options?: { width?: number },
+	): void;
+
+	/** View a local subagent in the current conversation, or return to main without an id. */
+	focusAgent?(id?: string): Promise<void>;
 
 	/** Set a custom footer (pi-tui nodes or rows), or undefined to restore the built-in footer. */
 	setFooter(factory: ExtensionUiFactory | undefined): void;

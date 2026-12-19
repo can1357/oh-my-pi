@@ -326,6 +326,78 @@ describe("ExtensionUiController image paste into prompts", () => {
 	});
 });
 
+describe("extension sidebar", () => {
+	it("routes only current clicks and retires each view exactly once", async () => {
+		const h = makeHarness();
+		const ui = await h.init();
+		const clicks: number[] = [];
+		const retired: string[] = [];
+		ui.setSidebar!(
+			"first",
+			() => ({
+				render: (width, height) => [`${width}x${height}`],
+				onMouse: ({ row }) => clicks.push(row),
+				dispose: () => retired.push("first"),
+			}),
+			{ width: 24 },
+		);
+		const first = h.ctx.shell.sidebar()!;
+		expect(first.render(first.width, 9)).toEqual(["24x9"]);
+		first.onMouse?.({ kind: "click", row: 3, col: 0 });
+		ui.setSidebar!("second", () => ({ render: () => ["next"], dispose: () => retired.push("second") }));
+		ui.setSidebar!("first", undefined);
+		first.onMouse?.({ kind: "click", row: 4, col: 0 });
+		expect(clicks).toEqual([3]);
+		expect(h.ctx.shell.sidebar()?.render(32, 9)).toEqual(["next"]);
+		h.controller.clearHookWidgets();
+		expect(h.ctx.shell.sidebar()).toBeUndefined();
+		expect(retired).toEqual(["first", "second"]);
+	});
+
+	it("restores the old view on a cancelled switch and retires it on commit", async () => {
+		const h = makeHarness();
+		let stage!: Parameters<typeof h.ctx.session.onBeforeSessionSwitchHooks>[0];
+		h.ctx.session.onBeforeSessionSwitchHooks = fn => {
+			stage = fn;
+			return () => {};
+		};
+		const ui = await h.init();
+		const retired: string[] = [];
+		const show = (id: string) =>
+			ui.setSidebar!("agents", () => ({
+				render: () => [id],
+				dispose: () => retired.push(id),
+			}));
+		show("original");
+		const first = stage();
+		expect(h.ctx.shell.sidebar()).toBeUndefined();
+		show("cancelled");
+		first.rollback();
+		expect(h.ctx.shell.sidebar()?.render(32, 9)).toEqual(["original"]);
+		const second = stage();
+		show("next");
+		second.commit();
+		expect(retired).toEqual(["cancelled", "original"]);
+		expect(h.ctx.shell.sidebar()?.render(32, 9)).toEqual(["next"]);
+	});
+
+	it("a failed paint cannot remove a newer sidebar or change the draft", async () => {
+		const h = makeHarness();
+		const ui = await h.init();
+		ui.setEditorText("unfinished");
+		ui.setSidebar!("test", () => ({
+			render() {
+				throw new Error("broken");
+			},
+		}));
+		expect(h.ctx.shell.sidebar()?.render(32, 9)).toEqual([]);
+		ui.setSidebar!("test", () => ({ render: () => ["replacement"] }));
+		await flushMicrotasks();
+		expect(h.ctx.shell.sidebar()?.render(32, 9)).toEqual(["replacement"]);
+		expect(ui.getEditorText()).toBe("unfinished");
+	});
+});
+
 describe("ExtensionUiController editor UI", () => {
 	it("hands the terminal to the external editor from an editor dialog and takes its text back", async () => {
 		const h = makeHarness();
