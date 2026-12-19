@@ -374,8 +374,9 @@ fn should_keep_prisma_line(line: &str, exit_code: i32) -> bool {
 }
 
 fn is_prisma_schema_change_header(line: &str) -> bool {
-	let lower = line.to_ascii_lowercase();
-	lower.contains("the following changes") || lower.contains("changes to your database")
+	primitives::with_ascii_lowercase(line, |lower| {
+		lower.contains("the following changes") || lower.contains("changes to your database")
+	})
 }
 
 fn is_prisma_change_line(line: &str) -> bool {
