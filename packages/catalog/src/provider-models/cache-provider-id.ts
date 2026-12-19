@@ -12,13 +12,11 @@ import {
 	normalizeSingularityApiBaseUrl,
 } from "../wire/singularityapi";
 import { OTARI_US_BASE_URL } from "../wire/otari";
-import type { Api } from "../types";
 import { normalizeStencilCloudOrigin } from "../wire/stencil-cloud";
 
 export interface ModelCacheProviderIdOptions {
 	apiKey?: string;
 	baseUrl?: string;
-	baseUrlApis?: readonly Api[];
 }
 
 const CREDENTIAL_SCOPED_MODEL_CACHE_PROVIDERS: Readonly<Record<string, true>> = {
@@ -249,15 +247,7 @@ export function resolveModelCacheProviderId(providerId: string, options: ModelCa
 		// Refuseless: one account's private models and rates) behind a
 		// configurable endpoint: scope by both so switching either re-runs
 		// discovery.
-		case "subq": {
-			// Scoped overrides route per API: the namespace must follow which
-			// APIs the endpoint covers, or a warm cache written under a wider
-			// override keeps excluded-API rows pointed at the old proxy.
-			const baseUrl = options.baseUrl ?? getDefaultModelDiscoveryBaseUrl(providerId)!;
-			const apis = options.baseUrlApis ? [...options.baseUrlApis].sort().join("\u0000") : "";
-			const scope = `${options.apiKey ?? ""}\u0000${baseUrl}\u0000${apis}`;
-			return `${providerId}:models-v1:${Bun.hash(scope).toString(36)}`;
-		}
+		case "subq":
 		case "muse-code":
 		case "otari":
 		case "arkanecloud":

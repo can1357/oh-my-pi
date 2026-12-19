@@ -6,7 +6,8 @@ import { type CodexModelDiscoveryResult, fetchCodexModels } from "../discovery/c
 import type { DevinModelDiscoveryOptions } from "../discovery/devin";
 import { fetchKiroModels } from "../discovery/kiro";
 import { fetchPiNativeModels, type PiNativeModelDiscoveryOptions } from "../discovery/pi-native";
-import { fetchSubqModels, normalizeSubqBaseUrl, normalizeSubqSystemOneBaseUrl } from "../discovery/subq";
+import { fetchSubqModels } from "../discovery/subq";
+import { normalizeSubqBaseUrl, subqSystemOneBaseUrl } from "../wire/subq";
 import { decodeKiroCredential } from "../wire/kiro";
 import { fetchTypeSafeModels, TYPESAFE_DEFAULT_BASE_URL } from "../discovery/typesafe";
 import { buildGitLabDuoWorkflowFallbackModel, fetchGitLabDuoWorkflowModels } from "../discovery/gitlab-duo-workflow";
@@ -445,42 +446,23 @@ export function naceModelManagerOptions(): ModelManagerOptions<"nace-systemone">
  * SubQ serves both chat Savant rows and judge Snap rows. `api-routes` selects
  * the wire; the authored rows keep the picker populated before a key resolves
  * and after `/v1/models` is unreachable. A configured base URL moves the rows
- * and the discovery probe to the proxy — except on APIs a scoped override
- * excludes, whose rows keep their authored endpoint.
+ * and the discovery probe to the proxy.
  */
 export function subqModelManagerOptions(config: ModelManagerConfig = {}): ModelManagerOptions<Api> {
 	const { apiKey, fetch } = config;
 	const baseUrl = normalizeSubqBaseUrl(config.baseUrl);
-	const systemOneBaseUrl = normalizeSubqSystemOneBaseUrl(baseUrl);
-	const chatCovered = config.baseUrlApis === undefined || config.baseUrlApis.includes("openai-completions");
-	const snapCovered = config.baseUrlApis === undefined || config.baseUrlApis.includes("subq-systemone");
-	const staticModels = seedModels<Api>("subq").map(model => ({
-		...model,
-		baseUrl:
-			model.api === "subq-systemone"
-				? snapCovered
-					? systemOneBaseUrl
-					: model.baseUrl
-				: chatCovered
-					? baseUrl
-					: model.baseUrl,
-	}));
+	const systemOneBaseUrl = subqSystemOneBaseUrl(baseUrl);
 	return {
 		providerId: "subq",
-		cacheProviderId: resolveModelCacheProviderId("subq", { apiKey, baseUrl, baseUrlApis: config.baseUrlApis }),
-		staticModels,
+		cacheProviderId: resolveModelCacheProviderId("subq", { apiKey, baseUrl }),
+		staticModels: seedModels<Api>("subq").map(model => ({
+			...model,
+			baseUrl: model.api === "subq-systemone" ? systemOneBaseUrl : baseUrl,
+		})),
 		...(apiKey
 			? {
 					dynamicModelsAuthoritative: true,
-					fetchDynamicModels: signal =>
-						fetchSubqModels({
-							apiKey,
-							baseUrl: chatCovered ? baseUrl : undefined,
-							baseUrlApis: config.baseUrlApis,
-							systemOneBaseUrl: snapCovered ? systemOneBaseUrl : undefined,
-							signal,
-							fetch,
-						}),
+					fetchDynamicModels: signal => fetchSubqModels({ apiKey, baseUrl, signal, fetch }),
 				}
 			: undefined),
 	};

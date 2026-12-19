@@ -35,6 +35,7 @@
  */
 import { parseCloudflareCredential } from "@oh-my-pi/pi-catalog/wire/cloudflare";
 import { normalizeStencilCloudOrigin } from "@oh-my-pi/pi-catalog/wire/stencil-cloud";
+import { subqSystemOneBaseUrl } from "@oh-my-pi/pi-catalog/wire/subq";
 import { $env, isRecord } from "@oh-my-pi/pi-utils";
 import * as AIError from "../error";
 import { embeddedImageDataUrl } from "../images/shared";
@@ -131,9 +132,9 @@ function wireQuestions(questions: Questions): Record<string, WireQuestion> {
 }
 
 /** A System One dialect posting the verbatim request to `path` under the base URL with the key as bearer. */
-function systemOneWire(path: string, normalizeBaseUrl: (baseUrl: string) => string = baseUrl => baseUrl): JudgmentWire {
+function systemOneWire(path: string): JudgmentWire {
 	return {
-		target: (baseUrl, _model, key) => ({ url: `${normalizeBaseUrl(baseUrl)}${path}`, token: key }),
+		target: (baseUrl, _model, key) => ({ url: `${baseUrl}${path}`, token: key }),
 		encode: (request, model) => ({ state: request.state, model, questions: wireQuestions(request.questions) }),
 		decode: decodeSystemOne,
 	};
@@ -309,13 +310,10 @@ export const naceWire: JudgmentWire = {
  * https://docs.subq.ai/endpoints/decisions-api
  */
 export const subqWire: JudgmentWire = {
-	...systemOneWire("/v1/systemone", baseUrl => {
-		// The provider-wide base URL override names the chat endpoint. A merged
-		// Snap row inherits that value, so post beside its `/v1` rather than
-		// nesting another `/v1/systemone` under it.
-		const normalized = baseUrl.replace(/\/+$/, "");
-		return normalized.endsWith("/v1") ? normalized.slice(0, -3) : normalized;
-	}),
+	// A provider base URL override names the chat endpoint, which Snap rows
+	// inherit: post beside its `/v1`, not under it.
+	target: (baseUrl, _model, key) => ({ url: `${subqSystemOneBaseUrl(baseUrl)}/v1/systemone`, token: key }),
+	decode: decodeSystemOne,
 	images: {
 		mimeTypes: ["image/png", "image/jpeg", "image/webp"],
 		maxCount: 16,
@@ -333,7 +331,7 @@ export const subqWire: JudgmentWire = {
 				? {
 						images: images.map(image => ({
 							mediaType: image.mimeType.toLowerCase(),
-							base64: Buffer.from(image.data, "base64").toString("base64"),
+							base64: image.data,
 						})),
 					}
 				: {}),

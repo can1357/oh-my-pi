@@ -2636,7 +2636,7 @@ Provider-specific overrides in `packages/catalog/src/compat/rules/providers/zhip
 
 - **Provider entry (`subq`)**: `packages/catalog/src/compat/rules/providers/subq.kdl` declares default model `subq-savant-1.4`. Environment keys: `SUBQ_API_KEY`.
 - **Authored seeds**: `subq-savant-1.4`, `subq-savant-latest`, `subq-snap-1.3`, `subq-snap-latest`; bundle policy `always`. Snap rows carry no output budget because decisions return typed answers, not completion tokens.
-- **Discovery**: `GET /v1/models` lists the key-scoped roster. `api-routes provider="subq"` in `runtime/behavior.kdl` sends `subq-snap-*` to `subq-systemone`; a successful keyed fetch is authoritative for the APIs it covers. A configured `providers.subq.baseUrl` with no provider-level `api` is provider-wide: it moves discovery and every row, with Snap rooted beside the chat endpoint's `/v1`. A provider-level `api: openai-completions` scopes the override to chat only — discovery and Savant rows move to the proxy, while Snap rows keep the native endpoint and stay in the roster even when the proxy lists only chat models (and the reverse for `api: subq-systemone`).
+- **Discovery**: `GET /v1/models` lists the key-scoped roster. `api-routes provider="subq"` in `runtime/behavior.kdl` sends `subq-snap-*` to `subq-systemone`; a successful keyed fetch is authoritative for the APIs it covers. A configured `providers.subq.baseUrl` moves discovery and every row, with Snap rooted beside the chat endpoint's `/v1`.
 - Runtime manager: `subqModelManagerOptions` in `packages/catalog/src/provider-models/special.ts`.
 
 ## TypeSafe (`typesafe`)

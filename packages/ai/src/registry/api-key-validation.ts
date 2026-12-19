@@ -175,9 +175,8 @@ export async function validateAnthropicCompatibleApiKey(options: AnthropicCompat
 /**
  * Validate an API key against a System One decisions endpoint.
  *
- * Model catalogs are often public, so a key check must exercise inference.
- * The probe is one noul question; successful typed answers are billed as
- * input tokens only by every System One host that serves them.
+ * Model catalogs are often public, so a key check must exercise inference:
+ * one yes/no question.
  */
 export async function validateSystemOneApiKey(options: SystemOneValidationOptions): Promise<void> {
 	const timeoutSignal = AbortSignal.timeout(VALIDATION_TIMEOUT_MS);

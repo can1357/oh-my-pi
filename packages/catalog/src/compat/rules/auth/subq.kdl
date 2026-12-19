@@ -1,6 +1,6 @@
 // SubQ's GET /v1/models is public, so a models-endpoint probe would accept any
 // string. Validate against the Decisions endpoint instead: Snap is available
-// to every account and its output is free.
+// to every account.
 auth "subq" {
 	name "SubQ"
 	env "SUBQ_API_KEY"
