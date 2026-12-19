@@ -11,6 +11,7 @@
 
 ### Fixed
 
+- Importing `@oh-my-pi/pi-coding-agent` no longer overwrites `Buffer.prototype.toBase64`, so programs that embed it build with Bun 1.5's `bun compile` ([#23507](https://github.com/can1357/oh-my-pi/issues/23507))
 - `omp browser-relay chill` now always restarts the browser: one that does not quit within 15s is force-quit and its tabs restored, instead of failing with "did not quit within 20s".
 - In Tern, links in the `ask` card's option labels and descriptions are clickable: bare `http(s)://` and `tern://` URLs as well as Markdown links.
 - In Tern, commenting on a plan under review no longer resets its scroll position when the Contents sidebar hides to make room for comments.
