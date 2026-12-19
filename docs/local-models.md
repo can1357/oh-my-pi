@@ -209,9 +209,9 @@ The `speech` role accepts TTS catalog models and the `dictation` role accepts ST
 
 ### Text to speech
 
-| Selector       | Repository                            | Precision | Download | Notes                                   |
-| -------------- | ------------------------------------- | --------- | -------- | --------------------------------------- |
-| `local/phonon-31m` | `gradium/phonon-31m-en` (pinned revision) | GGUF q8 | ~68 MB (64.5 MB weights + 12 voice embeddings) | 24 kHz Phonon 31M, English only, native omp-natives TTS |
+| Selector           | Repository                                | Precision | Download                                       | Notes                                                   |
+| ------------------ | ----------------------------------------- | --------- | ---------------------------------------------- | ------------------------------------------------------- |
+| `local/phonon-31m` | `gradium/phonon-31m-en` (pinned revision) | GGUF q8   | ~68 MB (64.5 MB weights + 12 voice embeddings) | 24 kHz Phonon 31M, English only, native omp-natives TTS |
 
 Phonon voice selection remains independent of the model role. Set `tts.localVoice` for the `tts` tool and `speech.voice` for assistant-output vocalization. Available local voice ids are `harper` (default), `hadley`, `delia`, `everly` (American female), `easton`, `preston`, `miles`, `trevor` (American male), `maeve`, `bryony` (British female), `edwin`, and `hugh` (British male). Changing voices does not download another model. Speaking rate is likewise split: `tts.localSpeed` for the `tts` tool and `omp say`, `speech.speed` for vocalization (both default `1`, clamped to `0.8`–`1.3`). Legacy Kokoro voice settings migrate automatically (`af_*`→`harper`, `am_*`→`easton`, `bf_*`→`maeve`, `bm_*`→`edwin`).
 
@@ -219,21 +219,23 @@ Phonon voice selection remains independent of the model role. Set `tts.localVoic
 
 Use these canonical catalog model ids:
 
-| Selector                           | Repository                                                                        | Runtime / precision | Download | Notes                                      |
-| ---------------------------------- | --------------------------------------------------------------------------------- | ------------------- | -------- | ------------------------------------------ |
-| `local/whisper-base`               | `onnx-community/whisper-base`                                                     | transformers.js q8  | ~60 MB   | Smallest multilingual Whisper option       |
-| `local/whisper-small`              | `onnx-community/whisper-small`                                                    | transformers.js q8  | ~190 MB  | Balanced multilingual Whisper option       |
-| `local/whisper-large-v3-turbo`     | `onnx-community/whisper-large-v3-turbo`                                           | transformers.js q4  | ~600 MB  | Whisper large-v3-turbo, 99 languages       |
-| `local/fluid-speech-pro`           | `FluidVoice-Labs/fluid-speech-pro-onnx`                                           | sherpa-onnx int8    | ~800 MB  | Default; 25 European languages             |
-| `local/parakeet-tdt-0.6b-v2`       | `csukuangfj/sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8`                           | sherpa-onnx int8    | ~650 MB  | Most accurate English option               |
-| `local/gigaam-multilingual-v2`     | `mercxry/sherpa-onnx-gigaam-multilingual-v2-e2e-int8` (pinned revision)           | sherpa-onnx int8    | ~800 MB  | 21 languages incl. Russian, Kazakh, Tatar  |
-| `local/nemotron-streaming-en-0.6b` | `csukuangfj2/sherpa-onnx-nemotron-speech-streaming-en-0.6b-160ms-int8-2026-04-25` | sherpa-onnx int8    | ~630 MB  | Native streaming; English only             |
+| Selector                           | Repository                                                                        | Runtime / precision | Download | Notes                                     |
+| ---------------------------------- | --------------------------------------------------------------------------------- | ------------------- | -------- | ----------------------------------------- |
+| `local/whisper-base`               | `onnx-community/whisper-base`                                                     | transformers.js q8  | ~60 MB   | Smallest multilingual Whisper option      |
+| `local/whisper-small`              | `onnx-community/whisper-small`                                                    | transformers.js q8  | ~190 MB  | Balanced multilingual Whisper option      |
+| `local/whisper-large-v3-turbo`     | `onnx-community/whisper-large-v3-turbo`                                           | transformers.js q4  | ~600 MB  | Whisper large-v3-turbo, 99 languages      |
+| `local/fluid-speech-pro`           | `FluidVoice-Labs/fluid-speech-pro-onnx`                                           | sherpa-onnx int8    | ~800 MB  | Default; 25 European languages            |
+| `local/parakeet-tdt-0.6b-v2`       | `csukuangfj/sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8`                           | sherpa-onnx int8    | ~650 MB  | Most accurate English option              |
+| `local/gigaam-multilingual-v2`     | `mercxry/sherpa-onnx-gigaam-multilingual-v2-e2e-int8` (pinned revision)           | sherpa-onnx int8    | ~800 MB  | 21 languages incl. Russian, Kazakh, Tatar |
+| `local/nemotron-streaming-en-0.6b` | `csukuangfj2/sherpa-onnx-nemotron-speech-streaming-en-0.6b-160ms-int8-2026-04-25` | sherpa-onnx int8    | ~630 MB  | Native streaming; English only            |
 
 The transformers.js Whisper models read `providers.tinyModelDevice` / `PI_TINY_DEVICE` and `providers.tinyModelDtype` / `PI_TINY_DTYPE`; the default precision comes from each speech model's spec, not the text models' q4 default. Phonon runs on CPU through omp-natives and ignores these settings. MLX is a text-model backend, so selecting it leaves speech inference on CPU. Fluid Speech Pro, Parakeet, GigaAM, and Nemotron use their shipped sherpa-onnx int8 files on CPU. Keep `stt.language`, `stt.submitTrigger`, `tts.localVoice`, and the other speech/live settings for behavior; only model selection moved into roles.
 
 GigaAM Multilingual v2 always detects the language itself: `stt.language` has no effect on it. It accepts at most 30 s of audio per pass, so longer utterances and recordings are decoded in consecutive windows of up to 30 s, each cut at the quietest moment in its last 5 s.
 
 Every model except Nemotron decodes whole utterances. During live dictation, Silero VAD (`istupakov/silero-vad-onnx`, ~2 MB, fetched with the model) splits the recording at pauses of 0.5 s or more. Each utterance is padded with 240 ms before and 120 ms after, decoded once, and committed; the utterance in progress is re-decoded for the live preview. The detector force-splits an utterance that runs past 20 s. Silero does not count singing as speech, so if it detects no speech in the whole recording, the recording is transcribed in one pass when you stop, in 20 s windows. Windows quieter than about −50 dBFS are skipped.
+
+The dictation model lives in a worker process of the omp daemon that every omp session shares. The worker starts with the first dictation and stops after 15 minutes without any session using it, so the first dictation after a pause loads the model again (about a second for a local model). `stt.keepLoaded` keeps the worker, with its model, until you stop it (`omp ps`) or the machine restarts; a daemon restart stops it too, and a session with `stt.enabled` loads the dictation model when it starts and again when its daemon connection returns, so the first dictation after a reboot is warm. Only a model whose files and engine runtime are already installed is loaded: nothing is downloaded or installed in the background. The kept model costs its resident memory for as long as the worker lives, about 0.8 GB for GigaAM Multilingual v2. The worker keeps the model in use and any model used within the last 15 minutes, and frees a model that nothing used for 15 minutes once another one is asked for, so changing `modelRoles.dictation` does not leave the old model in memory. Sessions that disagree about `stt.keepLoaded` share one worker, which follows the session that connected to it last.
 
 Choose Nemotron for live English dictation. It processes new audio in 160 ms chunks and updates the draft while recording, without repeatedly decoding the whole phrase. The chunk size is not a guarantee of word-display latency. The first recording waits for the recognizer to load; later recordings reuse it. Audio stays on your machine. The multilingual default remains Fluid Speech Pro.
 
@@ -249,23 +251,23 @@ Test set: LibriSpeech dev-clean utterances concatenated into 24 clips of about 2
 
 All runs used an M4 Max CPU with 4 threads and int8 weights. The first table decodes each clip whole:
 
-| Model | clean WER | mic WER | music WER | Speed (× real time) |
-| --- | --: | --: | --: | --: |
-| Parakeet TDT 0.6B v3 (former default) | 4.6% | 7.3% | 35.7% | 48× |
-| Fluid Speech Pro | 4.1% | 5.0% | 8.7% | 37× |
-| Parakeet TDT 0.6B v2 (English) | 3.2% | 3.8% | 9.7% | 49× |
-| Nemotron streaming EN 0.6B | 10.2% | 14.8% | 31.0% | 6× (fed in 100 ms chunks) |
+| Model                                 | clean WER | mic WER | music WER |       Speed (× real time) |
+| ------------------------------------- | --------: | ------: | --------: | ------------------------: |
+| Parakeet TDT 0.6B v3 (former default) |      4.6% |    7.3% |     35.7% |                       48× |
+| Fluid Speech Pro                      |      4.1% |    5.0% |      8.7% |                       37× |
+| Parakeet TDT 0.6B v2 (English)        |      3.2% |    3.8% |      9.7% |                       49× |
+| Nemotron streaming EN 0.6B            |     10.2% |   14.8% |     31.0% | 6× (fed in 100 ms chunks) |
 
 These scores count "Mr." as an error against the references' spelled-out "mister". That costs the models that print "Mr." a few tenths of a point.
 
 Live dictation decodes per utterance. On 6 clips, with "Mr." normalised to "mister", splitting with Silero VAD instead of the former loudness gate:
 
-| Model | Condition | Loudness gate | Silero VAD |
-| --- | --- | --: | --: |
-| Parakeet v3 | mic | 20.9% (48 pieces) | 6.9% (12 pieces) |
-| Parakeet v3 | music | 87.4% (65 pieces) | 30.1% (10 pieces) |
-| Fluid Speech Pro | mic | 17.7% | 4.6% |
-| Fluid Speech Pro | music | 79.3% | 7.1% |
+| Model            | Condition |     Loudness gate |        Silero VAD |
+| ---------------- | --------- | ----------------: | ----------------: |
+| Parakeet v3      | mic       | 20.9% (48 pieces) |  6.9% (12 pieces) |
+| Parakeet v3      | music     | 87.4% (65 pieces) | 30.1% (10 pieces) |
+| Fluid Speech Pro | mic       |             17.7% |              4.6% |
+| Fluid Speech Pro | music     |             79.3% |              7.1% |
 
 The loudness gate measured volume, not speech. A quiet microphone or music in the room broke utterances into sub-second pieces that decoded as stray words.
 

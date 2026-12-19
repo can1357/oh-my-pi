@@ -3,6 +3,7 @@ import * as path from "node:path";
 import {
 	ensureRuntimeInstalled,
 	getTinyModelsCacheDir,
+	isRuntimeInstalled,
 	resolveRuntimeModule,
 	type RuntimeInstallPhase,
 } from "@oh-my-pi/pi-utils";
@@ -104,18 +105,44 @@ export interface SherpaRuntime {
 	Vad: new (config: SherpaVadConfig, bufferSizeInSeconds: number) => SpeechDetector;
 }
 
+/** Directory of the pinned native runtime in the shared version-keyed cache. */
+function sherpaRuntimeDir(): string {
+	return path.join(path.dirname(getTinyModelsCacheDir()), "stt-runtime", `sherpa-${SHERPA_VERSION}`);
+}
+
+/**
+ * Whether the pinned native runtime is already installed: the same probe manifests `ensureRuntimeInstalled` checks,
+ * without installing anything. A background warm-up asks this first so it never reaches the network to install.
+ */
+export async function isSherpaRuntimeInstalled(): Promise<boolean> {
+	return isRuntimeInstalled(sherpaRuntimeDir(), sherpaProbePackages());
+}
+
 /**
  * Install the pinned native runtime on first use in both source/npm and compiled
  * builds. Reuse the shared version-keyed cache; native libraries resolve relative
  * to the installed wrapper without a module-resolver patch.
  */
-export async function loadSherpaRuntime(onPhase?: (phase: RuntimeInstallPhase) => void): Promise<SherpaRuntime> {
-	const runtimeDir = await ensureRuntimeInstalled({
-		runtimeDir: path.join(path.dirname(getTinyModelsCacheDir()), "stt-runtime", `sherpa-${SHERPA_VERSION}`),
-		install: { dependencies: { [SHERPA_PACKAGE]: SHERPA_VERSION } },
-		probePackage: sherpaProbePackages(),
-		onPhase,
-	});
+export async function loadSherpaRuntime(
+	onPhase?: (phase: RuntimeInstallPhase) => void,
+	options: { cacheOnly?: boolean } = {},
+): Promise<SherpaRuntime> {
+	let runtimeDir: string;
+	if (options.cacheOnly) {
+		runtimeDir = sherpaRuntimeDir();
+		if (!(await isRuntimeInstalled(runtimeDir, sherpaProbePackages()))) {
+			throw new Error(
+				`Unable to load ${SHERPA_PACKAGE}@${SHERPA_VERSION}: runtime is not installed at ${runtimeDir}`,
+			);
+		}
+	} else {
+		runtimeDir = await ensureRuntimeInstalled({
+			runtimeDir: sherpaRuntimeDir(),
+			install: { dependencies: { [SHERPA_PACKAGE]: SHERPA_VERSION } },
+			probePackage: sherpaProbePackages(),
+			onPhase,
+		});
+	}
 	const nodeModules = path.join(runtimeDir, "node_modules");
 	const entry = resolveRuntimeModule(nodeModules, SHERPA_PACKAGE);
 	if (!entry) throw new Error(`Unable to resolve ${SHERPA_PACKAGE} in runtime at ${nodeModules}`);

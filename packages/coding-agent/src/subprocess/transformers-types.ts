@@ -20,6 +20,8 @@ export interface AutomaticSpeechRecognitionOutput {
 /** Audio-only Whisper pipeline surface used by the speech worker. */
 export interface AutomaticSpeechRecognitionPipeline {
 	(audio: Float32Array, options: Record<string, unknown>): Promise<AutomaticSpeechRecognitionOutput>;
+	/** Release the ONNX sessions the pipeline holds; it is unusable afterwards. */
+	dispose(): Promise<void>;
 }
 
 /** Token decoding and chat-template rendering used by tiny text generation. */

@@ -84,6 +84,9 @@
 ### Removed
 
 - Removed the Factory Droid provider (`factory-droid`), its `/login factory-droid` sign-in, and its credit-rate badges from the model picker ([#23382](https://github.com/can1357/oh-my-pi/pull/23382) by [@Xytronix](https://github.com/Xytronix)).
+- Added `stt.keepLoaded` (off by default): keeps the local dictation model loaded in the shared speech worker instead of stopping it 15 minutes after the last dictation, so the first dictation after a pause starts at once; with `stt.enabled`, a session loads the dictation model as it starts and again when its daemon connection returns (a newer build replaces an idle kept worker), only when its files and engine runtime are already installed (never a background download or install), and the worker frees a model that nothing used for 15 minutes once another model is in use ([#23166](https://github.com/can1357/oh-my-pi/pull/23166) by [@mttzzz](https://github.com/mttzzz))
+- A fresh TUI session with `stt.keepLoaded` now warms its configured `modelRoles.dictation` once startup background discovery lists it, instead of loading the default `fluid-speech-pro` because the catalog did not list the configured model yet ([#23166](https://github.com/can1357/oh-my-pi/pull/23166) by [@mttzzz](https://github.com/mttzzz))
+- Added `stt.keepLoaded` (off by default), which keeps the local dictation model loaded between dictations and warms the configured local model when a session starts, so the first dictation after a pause is ready at once ([#23166](https://github.com/can1357/oh-my-pi/pull/23166) by [@mttzzz](https://github.com/mttzzz))
 
 ## [19.8.2] - 2026-12-18
 

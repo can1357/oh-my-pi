@@ -24,6 +24,9 @@ export type SttWorkerInbound =
 	| { type: "ping"; id: string }
 	| { type: "transcribe"; id: string; modelKey: SttModelKey; audio: Float32Array; language?: string }
 	| { type: "download"; id: string; modelKey: SttModelKey }
+	// Load the model ahead of its first use, only when all its files are already on disk: it never
+	// fetches anything. Answered with `warmed`; a model already loaded answers at once.
+	| { type: "warm"; id: string; modelKey: SttModelKey }
 	// ── Live streaming session ──
 	// `stream_start` warms the model and opens a session; `stream_audio` feeds
 	// 16 kHz mono float frames as they arrive from the recorder; `stream_stop`
@@ -38,6 +41,8 @@ export type SttWorkerOutbound =
 	| { type: "pong"; id: string }
 	| { type: "transcription"; id: string; text: string }
 	| { type: "downloaded"; id: string }
+	// `loaded` is false when the model's files are not all on disk (nothing was loaded or fetched).
+	| { type: "warmed"; id: string; loaded: boolean }
 	| { type: "error"; id: string; error: string }
 	| { type: "progress"; id: string; event: SttProgressEvent }
 	// The accelerated device failed to load the model (e.g. out of VRAM) and the

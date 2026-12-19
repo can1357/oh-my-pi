@@ -6,28 +6,40 @@
  * request and stream ids per tunnel, routes replies and audio back to the
  * originating tunnel, and cancels a tunnel's streams when it closes.
  */
-import { logger } from "@oh-my-pi/pi-utils";
+import { isRecord, logger } from "@oh-my-pi/pi-utils";
 import type { DaemonModule, ManagedChild, ModuleTunnel, ModuleUnit } from "../module";
 import type { UnitPolicy } from "../protocol";
 import {
 	encodeFrame,
 	FrameDecoder,
 	FrameWriter,
+	SPEECH_INFO_METHOD,
+	SPEECH_KEEP_METHOD,
 	SPEECH_MODULE_KIND,
+	SPEECH_MODULE_VERSION,
 	type SpeechFrame,
 	type SpeechUnitParams,
 } from "./speech-frames";
 
-const SPEECH_POLICY: UnitPolicy = {
-	hold: "leases",
-	idleMs: 15 * 60_000,
-	onIdle: "stop",
-	restart: "no",
-	survive: "none",
-};
+/**
+ * What `SpeechUnitParams.keepLoaded` decides, the only part of the policy that follows it. A worker nobody keeps
+ * stops 15 minutes after the last client lets go of it. A kept worker lives until stopped, with its model loaded;
+ * a daemon restart stops it like any other (the next session warms a fresh worker of its own build).
+ */
+function keepPolicy(keepLoaded: boolean): Pick<UnitPolicy, "hold" | "survive"> {
+	return { hold: keepLoaded ? "persist" : "leases", survive: "none" };
+}
+
+const SPEECH_POLICY: UnitPolicy = { ...keepPolicy(false), idleMs: 15 * 60_000, onIdle: "stop", restart: "no" };
 
 /** Client messages that open a correlated request. */
-const REQUEST_TYPES: Record<string, true> = { ping: true, transcribe: true, download: true, synthesize: true };
+const REQUEST_TYPES: Record<string, true> = {
+	ping: true,
+	transcribe: true,
+	download: true,
+	warm: true,
+	synthesize: true,
+};
 /** Client messages that open a streaming session. */
 const STREAM_START_TYPES: Record<string, true> = { stream_start: true, "stream-start": true };
 /** Client messages that tear a session down; the worker answers nothing afterwards. */
@@ -36,6 +48,7 @@ const STREAM_CANCEL_TYPES: Record<string, true> = { stream_cancel: true, "stream
 const TERMINAL_TYPES: Record<string, true> = {
 	transcription: true,
 	downloaded: true,
+	warmed: true,
 	error: true,
 	pong: true,
 	stream_done: true,
@@ -74,9 +87,11 @@ function parseParams(params: unknown): SpeechUnitParams {
 		value.command.length === 0 ||
 		!value.command.every(part => typeof part === "string") ||
 		typeof value.cwd !== "string" ||
-		!isStringRecord(value.env)
+		!isStringRecord(value.env) ||
+		(value.keepLoaded !== undefined && typeof value.keepLoaded !== "boolean") ||
+		(value.build !== undefined && typeof value.build !== "string")
 	) {
-		throw new Error("speech: open requires { command, cwd, env } params");
+		throw new Error("speech: open requires { command, cwd, env, keepLoaded?, build? } params");
 	}
 	return value as SpeechUnitParams;
 }
@@ -85,6 +100,7 @@ class SpeechUnit implements ModuleUnit {
 	readonly label: string;
 	readonly ready = Promise.resolve();
 	readonly exited: Promise<{ exitCode?: number; reason?: string }>;
+	readonly spawnBuild: string | undefined;
 	#key: string;
 	#child: ManagedChild;
 	#childWriter: FrameWriter;
@@ -95,9 +111,10 @@ class SpeechUnit implements ModuleUnit {
 	#stopReason: string | undefined;
 	#gone = false;
 
-	constructor(child: ManagedChild, key: string) {
+	constructor(child: ManagedChild, key: string, spawnBuild: string | undefined) {
 		this.#key = key;
 		this.#child = child;
+		this.spawnBuild = spawnBuild;
 		this.label = `speech ${key}`;
 		this.#cancelType = key.startsWith("tts:") ? "stream-cancel" : "stream_cancel";
 		this.#childWriter = new FrameWriter({ send: data => child.write(data), drained: () => child.drained() });
@@ -255,15 +272,45 @@ class SpeechUnit implements ModuleUnit {
 	}
 }
 
-/** Warm STT/TTS workers shared across sessions. */
+/**
+ * Warm STT/TTS workers shared across sessions.
+ *
+ * Whether a worker is kept loaded is the choice of the client that connected to it last, not part of the unit's
+ * identity (a second key would start a second worker, and its memory): `open` carries `keepLoaded` for a unit it
+ * creates, and a client that finds a unit in the other state sets it with the `keep` call. Clients that agree
+ * (every session reading the same configuration) never change anything.
+ */
 export const speechModule: DaemonModule = {
 	kind: SPEECH_MODULE_KIND,
-	version: 1,
-	policy: () => ({ ...SPEECH_POLICY }),
+	version: SPEECH_MODULE_VERSION,
+	policy(params) {
+		return { ...SPEECH_POLICY, ...keepPolicy(isRecord(params) && params.keepLoaded === true) };
+	},
 	open(context, request) {
 		const params = parseParams(request.params);
 		const [application, ...args] = params.command;
 		const child = context.spawn({ application: application!, args, env: params.env, cwd: params.cwd });
-		return new SpeechUnit(child, request.key);
+		return new SpeechUnit(child, request.key, params.build);
+	},
+	async call(context, method, params, _client, unit) {
+		if (method === SPEECH_INFO_METHOD) {
+			if (!unit) throw new Error("speech info names the unit it describes");
+			const build = unit.unit instanceof SpeechUnit ? unit.unit.spawnBuild : undefined;
+			return { build };
+		}
+		if (method !== SPEECH_KEEP_METHOD) throw new Error(`unknown speech method: ${method}`);
+		const record = isRecord(params) ? params : undefined;
+		const keepLoaded = record?.keepLoaded;
+		if (typeof keepLoaded !== "boolean") throw new Error("speech keep requires { keepLoaded: boolean } params");
+		const maxLeases = record?.maxLeases;
+		if (maxLeases !== undefined && (typeof maxLeases !== "number" || !Number.isInteger(maxLeases) || maxLeases < 0)) {
+			throw new Error("speech keep requires maxLeases to be a non-negative integer");
+		}
+		if (!unit) throw new Error("speech keep names the unit it applies to");
+		// Checked synchronously against the live unit before setPolicy, so a lease taken since the caller's last
+		// inspection cannot have its worker unpinned underneath it.
+		if (maxLeases !== undefined && unit.snapshot.leases > maxLeases) return { applied: false };
+		context.setPolicy(unit.snapshot.id, keepPolicy(keepLoaded));
+		return { applied: true };
 	},
 };
