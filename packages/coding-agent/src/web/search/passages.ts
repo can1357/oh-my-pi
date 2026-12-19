@@ -149,7 +149,13 @@ export async function rankSnippets(
 	const items = passages.flat();
 	const ranked = passages.filter(list => list.length > 0).length;
 	if (ranked === 0 || items.reduce((sum, item) => sum + item.length, 0) > RANK_INPUT_CHARS) return undefined;
-	const plain = format();
+	// A snippet redaction shortened to the head's size is shown whole, so no head cuts a secret short of its redaction.
+	const masked = snippets.map((redacted, i) =>
+		redacted && redacted.length <= SNIPPET_CHARS && (sources[i].snippet?.length ?? 0) > SNIPPET_CHARS
+			? redacted
+			: undefined,
+	);
+	const plain = format(masked);
 	if (plain.length > SHORT_CHARS || !experiment.claimCall(toolCallId)) return undefined;
 	// Drawn only for calls with a snippet to rank, so held-out and score-free calls are random shares of those.
 	const coins = experiment.drawCoins();
@@ -174,8 +180,8 @@ export async function rankSnippets(
 		// Each source's share of the room under the short size; one passage never grows past its head.
 		const cap = Math.min(EXCERPT_CHARS, SNIPPET_CHARS + Math.floor((SHORT_CHARS - plain.length) / ranked));
 		let at = 0;
-		const excerpts = passages.map(list => {
-			if (list.length === 0) return undefined;
+		const excerpts = passages.map((list, i) => {
+			if (list.length === 0) return masked[i];
 			at += list.length;
 			return excerpt(list, scores.slice(at - list.length, at), cap);
 		});
@@ -196,15 +202,18 @@ export async function rankSnippets(
 			...coinFields,
 		};
 		try {
-			const shownLines = new Set(shown.split("\n"));
-			const lines = whole.split("\n");
+			// The sink saves text as given: titles, URLs, the answer and citations pass the redaction the wrapper
+			// gives the result.
+			const redact = (text: string) => (secrets ? secrets.sanitizeText(text) : text);
+			const shownLines = new Set(redact(shown).split("\n"));
+			const lines = redact(whole).split("\n");
 			spotlight.original = {
-				url: await experiment.sink.save(whole, tool.name),
+				url: await experiment.sink.save(lines.join("\n"), tool.name),
 				lines: lines.length,
 				start: 1,
 				heat: "",
 				kept: keptRanges(lines.map(line => shownLines.has(line))),
-				...(coins.holdout ? { shapedUrl: await experiment.sink.save(shown, tool.name) } : {}),
+				...(coins.holdout ? { shapedUrl: await experiment.sink.save(redact(shown), tool.name) } : {}),
 			};
 		} catch (caught) {
 			logger.debug("spotlight: original not saved", { tool: tool.name, error: String(caught) });

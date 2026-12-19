@@ -229,8 +229,11 @@ describe("web_search Spotlight passages", () => {
 		expect(journal()).toEqual([]);
 	});
 
-	it("shows the head for a held-out call and traces the would-be passages", async () => {
+	it("shows the head for a held-out call and traces the would-be passages, all redacted", async () => {
 		const { call, journal, manager } = setup({ holdout: 1 });
+		/** A secret in a title and URL, and a snippet redaction shortens to the head's size. */
+		const keyed = { title: `Key ${SECRET}`, url: `https://example.com/${SECRET}`, snippet: SECRET.repeat(15) };
+		response = { ...RESPONSE, sources: [...RESPONSE.sources, keyed] };
 
 		const { text, result } = await call("s3");
 
@@ -238,7 +241,14 @@ describe("web_search Spotlight passages", () => {
 		expect(text).not.toContain("10 credits");
 		expect(journal()).toEqual([expect.objectContaining({ holdout: true, steps: ["passages"] })]);
 		expect(result.details?.spotlight?.holdout).toBe(true);
-		expect(await readArtifactText(manager, result.details!.spotlight!.original!.shapedUrl!)).toContain(PASSAGES);
+		expect(text).toContain(`${SECRET}\n    ${"#SECRET#".repeat(15)}`);
+		const original = result.details!.spotlight!.original!;
+		const wouldBe = await readArtifactText(manager, original.shapedUrl!);
+		expect(wouldBe).toContain(PASSAGES);
+		for (const saved of [wouldBe, await readArtifactText(manager, original.url)]) {
+			expect(saved).toContain("Key #SECRET#");
+			expect(saved).not.toMatch(/sk-live|0123456789/);
+		}
 		expect(ranked).toHaveLength(1);
 	});
 
