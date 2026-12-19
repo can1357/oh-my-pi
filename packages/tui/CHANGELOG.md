@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- The working spinner is a three-dot snake around the full Braille cell (`⠙⠸⢰⣠⣄⡆⠇⠋`), so it sits vertically centered instead of high
+
 ## [19.8.3] - 2026-12-19
 
 ### Breaking Changes
