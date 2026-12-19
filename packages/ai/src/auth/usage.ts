@@ -77,8 +77,6 @@ export function buildRefreshableOauthCredential(credential: UsageCredential): OA
 		apiEndpoint: credential.apiEndpoint,
 		kiroProfileArn: credential.kiroProfileArn,
 		region: credential.region,
-		inferenceRegion: credential.inferenceRegion,
-		activeOrganizationId: credential.activeOrganizationId,
 	};
 }
 
@@ -301,8 +299,6 @@ export class UsageService implements UsageApi {
 			orgId: next.orgId,
 			orgName: next.orgName,
 			region: next.region,
-			inferenceRegion: next.inferenceRegion,
-			activeOrganizationId: next.activeOrganizationId,
 		});
 	}
 
