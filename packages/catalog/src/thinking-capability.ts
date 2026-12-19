@@ -1,6 +1,6 @@
 import { buildModel } from "./build";
 import { resolveReasoningDisableMode } from "./compat/resolve";
-import { type Effort, STANDARD_EFFORTS, type StandardEffort } from "./effort";
+import { Effort, STANDARD_EFFORTS, type StandardEffort } from "./effort";
 import {
 	readCachedThinkingCapability,
 	type ThinkingCapabilityCacheKey,
@@ -407,7 +407,11 @@ function acceptedLadder(
 	compat: OpenAICompat | AnthropicCompat | undefined,
 ): ThinkingConfig {
 	if (compat && "omitReasoningEffort" in compat && compat.omitReasoningEffort) return thinking;
-	const efforts = thinking.efforts.filter(effort => enable.efforts.includes(effort));
+	// `persistent` is an opt-in mode, not a probed depth: the standard-tier probe never
+	// tests it, so advertised evidence for it survives narrowing to accepted tiers.
+	const efforts = thinking.efforts.filter(
+		effort => effort === Effort.Persistent || enable.efforts.includes(effort),
+	);
 	return efforts.length === 0 || efforts.length === thinking.efforts.length ? thinking : { ...thinking, efforts };
 }
 

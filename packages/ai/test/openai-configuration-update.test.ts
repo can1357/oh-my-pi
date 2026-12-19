@@ -404,6 +404,39 @@ describe("openai-responses configuration_update", () => {
 		expectUpdate(next, "high");
 	});
 
+	it("sends an advertised persistent effort verbatim instead of pinning it as a stable depth", async () => {
+		const persistentModel = buildModel({
+			...model,
+			supportsPersistentThinking: true,
+			thinking: {
+				mode: "effort",
+				efforts: [Effort.Low, Effort.Medium, Effort.High, Effort.Persistent],
+				defaultLevel: Effort.Medium,
+				effortMap: {},
+			},
+			compat: { supportsConfigurationUpdate: true },
+		} as ModelSpec<"openai-responses">);
+		expect(persistentModel.thinking?.efforts).toContain(Effort.Persistent);
+		const providerSessionState = new Map<string, ProviderSessionState>();
+		const bodies: RequestBody[] = [];
+		const fetch: FetchImpl = async (_input, init) => {
+			bodies.push(JSON.parse(String(init?.body)) as RequestBody);
+			return sse(`resp_persistent_${bodies.length}`);
+		};
+		const run = (messages: Context["messages"], reasoning: Effort) =>
+			streamOpenAIResponses(
+				persistentModel,
+				{ systemPrompt: ["stable system"], messages },
+				{ apiKey: "test-key", fetch, providerSessionState, sessionId: "astra-responses-session", reasoning },
+			).result();
+		const firstUser = { role: "user" as const, content: "first", timestamp: 1 };
+		const first = await run([firstUser], Effort.Medium);
+		await run([firstUser, first, { role: "user", content: "second", timestamp: 2 }], Effort.Persistent);
+		expect(bodies).toHaveLength(2);
+		expect(requestEffort(bodies[1])).toBe("persistent");
+		expect(inputItems(bodies[1]).some(item => item.type === "configuration_update")).toBe(false);
+	});
+
 	const proxy = { provider: "astra-proxy", baseUrl: "https://proxy.example.com/v1" };
 	it.each([
 		["disabled", { supportsConfigurationUpdate: false }, false, false],

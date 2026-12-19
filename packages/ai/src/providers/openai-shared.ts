@@ -1,6 +1,6 @@
 import { toClinePassWireModelId } from "@oh-my-pi/pi-catalog/cline-pass-model-id";
 import { providerEntry } from "@oh-my-pi/pi-catalog/compat/providers";
-import type { Effort } from "@oh-my-pi/pi-catalog/effort";
+import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { toFirepassWireModelId, toFireworksWireModelId } from "@oh-my-pi/pi-catalog/fireworks-model-id";
 import { minimumSupportedEffort } from "@oh-my-pi/pi-catalog/model-thinking";
 import { calculateCost } from "@oh-my-pi/pi-catalog/models";
@@ -1150,7 +1150,7 @@ export function resolveOpenAICompatPolicy<TApi extends Api>(
 ): OpenAICompatPolicy {
 	const baseCompat = (options.compat ?? model.compat) as OpenAICompatPolicyCompat;
 	const requestedEffort = options.reasoning;
-	if (requestedEffort === "persistent") {
+	if (requestedEffort === "persistent" && !model.thinking?.efforts.includes(Effort.Persistent)) {
 		throw new Error(`Thinking effort persistent is not supported by ${model.provider}/${model.id}`);
 	}
 	const modelSupported = Boolean(model.reasoning);

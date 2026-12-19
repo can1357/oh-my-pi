@@ -1,5 +1,5 @@
 import { resolveModelPolicy } from "../compat/resolve";
-import type { Effort } from "../effort";
+import { Effort } from "../effort";
 import type { Api, ModelSpec, OpenAICompat, ThinkingConfig } from "../types";
 
 /** What a discovery endpoint says about one row's own reasoning surface. */
@@ -54,31 +54,38 @@ export function withAdvertisedEfforts(
 	// model at its lowest effort and reset it on each model switch. Keep a
 	// default the ladder actually contains — the row's own, else whatever the
 	// catalog rule resolved — and only fall back when it falls outside the ladder.
-	// `resolveModelPolicy` already folds the catalog rule's default in, so an
 	// absent `advertised.defaultLevel` can still honor a rule default — but only
-	// when the ladder contains it. The value is always set, because an absent one
-	// would let `fillExplicitThinking` backfill the very level the ladder excludes.
+	// when the ladder contains it.
 	const inheritedDefault = resolveModelPolicy(spec).thinking?.defaultLevel;
 	const preferredDefault = advertised.defaultLevel ?? inheritedDefault;
+	// `persistent` is an opt-in mode, never the inferred default depth: a ladder
+	// advertising only `persistent` gets no default rather than defaulting to it.
 	const defaultLevel =
-		preferredDefault !== undefined && advertised.efforts.includes(preferredDefault)
+		preferredDefault !== undefined &&
+		preferredDefault !== Effort.Persistent &&
+		advertised.efforts.includes(preferredDefault)
 			? preferredDefault
-			: advertised.efforts[0];
+			: advertised.efforts.find(effort => effort !== Effort.Persistent);
 	// The alias map and the thinking-off lock are wire facts of this row too.
 	const thinking: ThinkingConfig = {
 		mode: "effort",
 		efforts: advertised.efforts,
-		defaultLevel,
+		...(defaultLevel !== undefined ? { defaultLevel } : {}),
 		...(advertised.effortMap !== undefined ? { effortMap: advertised.effortMap } : {}),
 		...(advertised.requiresEffort !== undefined ? { requiresEffort: advertised.requiresEffort } : {}),
 	};
 	if (isAnthropic) {
 		const mode = resolveModelPolicy({ ...spec, reasoning: true }).thinking?.mode ?? "budget";
-		return { ...spec, reasoning: true, thinking: { ...thinking, mode } };
+		const efforts = advertised.efforts.filter(effort => effort !== Effort.Persistent);
+		if (efforts.length === 0) return { ...spec, reasoning: true };
+		return { ...spec, reasoning: true, thinking: { ...thinking, mode, efforts } };
 	}
 	return {
 		...spec,
 		reasoning: true,
+		// An endpoint that lists `persistent` in its own ladder has a wire
+		// contract for it (mirrors Codex discovery's `supportsPersistentThinking`).
+		...(advertised.efforts.includes(Effort.Persistent) ? { supportsPersistentThinking: true } : {}),
 		thinking,
 		compat: {
 			...stripBorrowedEffortCompat(spec),

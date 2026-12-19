@@ -1285,12 +1285,20 @@ function resolveThinkingPolicy<TApi extends Api>(
  * Codex lists may add or withdraw persistent without changing the generation's
  * ordinary depths. Never carry the opt-in mode across a copied model reference
  * to a transport without a matching wire contract.
+ * Explicit discovery evidence (`supportsPersistentThinking` set because an
+ * OpenAI-compatible row advertised `persistent` in its own ladder) is a
+ * matching wire contract for that endpoint: the tier stays.
  */
 function resolvePersistentThinking(
 	spec: ModelSpec<Api>,
 	rule: RuleThinking,
-	thinking: ThinkingConfig,
+	input: ThinkingConfig,
 ): ThinkingConfig | undefined {
+	// `persistent` is an opt-in mode, never the inferred default depth.
+	const thinking =
+		input.defaultLevel === Effort.Persistent
+			? { ...input, defaultLevel: input.efforts.find(effort => effort !== Effort.Persistent) }
+			: input;
 	const offered = thinking.efforts.includes(Effort.Persistent);
 	if (!offered && !spec.supportsPersistentThinking) return thinking;
 	const wire = spec.api === "openai-codex-responses" ? rule.effortMap?.[Effort.Persistent] : undefined;
@@ -1303,6 +1311,7 @@ function resolvePersistentThinking(
 		};
 	}
 	if (!offered) return thinking;
+	if (spec.supportsPersistentThinking === true) return thinking;
 	const efforts = thinking.efforts.filter(effort => effort !== Effort.Persistent);
 	if (efforts.length === 0) return undefined;
 	const { effortMap, ...rest } = thinking;

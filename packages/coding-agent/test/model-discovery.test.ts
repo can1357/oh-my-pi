@@ -2274,14 +2274,55 @@ describe("ModelRegistry runtime discovery", () => {
 			contextWindow: 272_000,
 			input: ["text", "image"],
 			reasoning: true,
+			supportsPersistentThinking: true,
 			thinking: {
 				mode: "effort",
-				efforts: [Effort.Low, Effort.Medium, Effort.High, Effort.XHigh, Effort.Max],
+				efforts: [Effort.Low, Effort.Medium, Effort.High, Effort.XHigh, Effort.Max, Effort.Persistent],
 				defaultLevel: Effort.Medium,
 			},
 			compat: { supportsReasoningEffort: true },
 		});
 		expect(await sentReasoningEffort(advertised!, { reasoning: Effort.High })).toBe("high");
+	});
+
+	test("openai-models-list discovery keeps an explicitly advertised persistent effort (string and object forms)", async () => {
+		const models = await discoverRows([
+			{ id: "acme-string-persistent", supported_reasoning_levels: ["low", "high", "persistent"] },
+			{
+				id: "acme-object-persistent",
+				supported_reasoning_levels: [{ effort: "low" }, { effort: "persistent" }],
+			},
+			{ id: "acme-only-persistent", supported_reasoning_levels: ["persistent"] },
+			{ id: "acme-no-persistent", supported_reasoning_levels: ["low", "high"] },
+		]);
+		const find = (id: string) => models.find(model => model.id === id);
+
+		for (const [id, efforts] of [
+			["acme-string-persistent", [Effort.Low, Effort.High, Effort.Persistent]],
+			["acme-object-persistent", [Effort.Low, Effort.Persistent]],
+		] as const) {
+			expect(find(id)).toMatchObject({
+				supportsPersistentThinking: true,
+				thinking: { mode: "effort", efforts, defaultLevel: Effort.Low },
+			});
+		}
+		// The advertised tier is sent verbatim through the generic stream path.
+		for (const id of ["acme-string-persistent", "acme-object-persistent"]) {
+			expect(await sentReasoningEffort(find(id)!, { reasoning: Effort.Persistent }, true)).toBe("persistent");
+		}
+		// A ladder advertising only `persistent` has no default depth: the opt-in
+		// mode is selectable but never inferred.
+		const only = find("acme-only-persistent");
+		expect(only).toMatchObject({
+			supportsPersistentThinking: true,
+			thinking: { mode: "effort", efforts: [Effort.Persistent] },
+		});
+		expect(only?.thinking?.defaultLevel).toBeUndefined();
+
+		// A row that does not advertise `persistent` is unchanged: no flag, no tier.
+		const plain = find("acme-no-persistent");
+		expectFields(plain, { supportsPersistentThinking: undefined });
+		expect(plain?.thinking?.efforts).toEqual([Effort.Low, Effort.High]);
 	});
 
 	test("openai-models-list discovery reads advertised reasoning ladders from the reasoning object shape", async () => {

@@ -170,3 +170,24 @@ test("keeps the last good ladder when the catalog refresh fails", async () => {
 	expect((await discover())?.[0]?.thinking).toEqual(ladder(lowHigh));
 	expect(catalogRequests).toEqual([catalogUrl, catalogUrl]);
 });
+
+test("explicit persistent support keeps the tier; without it the tier is stripped", () => {
+	const spec = (supportsPersistentThinking?: boolean) =>
+		fixtureModel("acme-persistent-model", "openai-completions", "acme", {
+			thinking: {
+				mode: "effort",
+				efforts: [Effort.Low, Effort.High, Effort.Persistent],
+				defaultLevel: Effort.Persistent,
+			},
+			...(supportsPersistentThinking !== undefined ? { supportsPersistentThinking } : {}),
+		});
+	const kept = resolveModelPolicy(spec(true)).thinking;
+	expect(kept?.efforts).toEqual([Effort.Low, Effort.High, Effort.Persistent]);
+	// `persistent` is an opt-in mode, never the inferred default depth.
+	expect(kept?.defaultLevel).toBe(Effort.Low);
+	for (const flag of [false, undefined] as const) {
+		const stripped = resolveModelPolicy(spec(flag)).thinking;
+		expect(stripped?.efforts).toEqual([Effort.Low, Effort.High]);
+		expect(stripped?.defaultLevel).toBe(Effort.Low);
+	}
+});

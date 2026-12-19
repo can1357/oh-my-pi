@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- OpenAI-compatible discovery now keeps an explicitly advertised `persistent` reasoning effort instead of dropping it, so `/effort persistent` is available on endpoints that list it ([#22849](https://github.com/can1357/oh-my-pi/pull/22849) by [@yuzu-octopus](https://github.com/yuzu-octopus)).
+
 ## [19.8.4] - 2026-12-19
 
 ### Changed
