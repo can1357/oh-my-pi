@@ -4,6 +4,7 @@ import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { tokenlaneModelManagerOptions } from "@oh-my-pi/pi-catalog/provider-models/openai-compat";
 import { resolveProviderModels } from "@oh-my-pi/pi-catalog/model-manager";
+import { clampThinkingLevelForModel } from "@oh-my-pi/pi-catalog/model-thinking";
 import { seedModels } from "../src/compat/providers";
 import { listFetch, withTempDir } from "./helpers/ucatalog2";
 
@@ -130,7 +131,10 @@ test("Tokenlane keeps live effort names and disabled defaults without losing man
 			const kimi = get("moonshotai/kimi-k3");
 			expect(kimi?.compat.reasoningEffortMap?.medium).toBe("medium");
 			expect(kimi?.thinking?.requiresEffort).toBe(false);
-			for (const model of [kimi, get("deepseek/deepseek-v4.1-flash-1017")]) {
+			const deepseek = get("deepseek/deepseek-v4.1-flash-1017");
+			// A saved Medium setting must follow the model's alias instead of dropping to Low.
+			expect(clampThinkingLevelForModel(deepseek, Effort.Medium)).toBe(Effort.High);
+			for (const model of [kimi, deepseek]) {
 				expect(model?.reasoning).toBe(true);
 				expect(model?.thinking?.defaultLevel).toBeUndefined();
 			}

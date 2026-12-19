@@ -69,15 +69,11 @@ export function withAdvertisedEfforts(
 			? preferredDefault
 			: advertised.efforts[0];
 	// The alias map and the thinking-off lock are wire facts of this row too.
-	const effortMap =
-		advertised.wireLevels === "identity"
-			? Object.fromEntries(advertised.efforts.map(level => [level, level]))
-			: advertised.effortMap;
 	const thinking: ThinkingConfig = {
 		mode: "effort",
 		efforts: advertised.efforts,
 		...(advertised.defaultOff && !advertised.requiresEffort ? { defaultOff: true } : { defaultLevel }),
-		...(effortMap !== undefined ? { effortMap } : {}),
+		...(advertised.effortMap !== undefined ? { effortMap: advertised.effortMap } : {}),
 		...(advertised.requiresEffort !== undefined ? { requiresEffort: advertised.requiresEffort } : {}),
 	};
 	if (isAnthropic) {
@@ -89,7 +85,8 @@ export function withAdvertisedEfforts(
 			? { ...spec.compat }
 			: { ...stripBorrowedEffortCompat(spec), supportsReasoningEffort: true };
 	if (advertised.wireLevels === "identity") {
-		compat.reasoningEffortMap = effortMap;
+		// Pin served wire values here so the resolver can still alias unserved levels.
+		compat.reasoningEffortMap = Object.fromEntries(advertised.efforts.map(level => [level, level]));
 		compat.omitReasoningEffort = false;
 	}
 	if (advertised.acceptsNone) compat.reasoningDisableMode = "none-effort";
