@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- `web_search` results whose source excerpts were cut at 240 characters end with a `local://` read path per shortened source, which returns the provider's full excerpt without fetching the page ([#23426](https://github.com/can1357/oh-my-pi/pull/23426) by [@will-bogusz](https://github.com/will-bogusz)).
+
 ## [19.8.3] - 2026-12-19
 
 ### Breaking Changes
@@ -16,7 +20,6 @@
 - Agent Hub’s `/` filter now searches agent task summaries ([#23147](https://github.com/can1357/oh-my-pi/pull/23147) by [@Yahiro025](https://github.com/Yahiro025)).
 - RPC `get_state` now exposes advisor settings and status (`advisorEnabled`, `advisors`), dictation availability (`dictationAvailable`), extended context (`extendedContextEnabled`), and whether computer use is loaded (`computerActive`). Advisor entries include a model when the advisor has an active runtime ([#23206](https://github.com/can1357/oh-my-pi/pull/23206) by [@pasquale95](https://github.com/pasquale95), [#23372](https://github.com/can1357/oh-my-pi/pull/23372) by [@pasquale95](https://github.com/pasquale95), [#22892](https://github.com/can1357/oh-my-pi/pull/22892) by [@pasquale95](https://github.com/pasquale95)).
 - RPC hosts can control plan mode with `/plan on`, `/plan off`, or `/plan <task>`, read `planModeEnabled` from `get_state`, and approve plans through a prompt that names the plan file. ACP clients can also switch plan mode with `/plan` ([#23176](https://github.com/can1357/oh-my-pi/pull/23176) by [@pasquale95](https://github.com/pasquale95)).
-- `web_search` results whose source excerpts were cut at 240 characters end with a `local://` read path per shortened source, which returns the provider's full excerpt without fetching the page ([#23426](https://github.com/can1357/oh-my-pi/pull/23426) by [@will-bogusz](https://github.com/will-bogusz))
 
 ### Changed
 

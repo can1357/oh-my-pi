@@ -7,7 +7,7 @@
  */
 import * as path from "node:path";
 import { flattenLine, logger, spillUrl } from "@oh-my-pi/pi-utils";
-import { sessionLocalProtocolOptions } from "../../internal-urls/context";
+import { contextLocalProtocolOptions } from "../../internal-urls/context";
 import { resolveLocalRoot } from "../../internal-urls/local-root";
 import type { ToolSession } from "../../tools";
 import { SNIPPET_CHARS, type SearchResultDetails } from "./types";
@@ -24,9 +24,11 @@ export type SaveSpill = (text: string) => Promise<string | undefined>;
  */
 export function sessionSpillSaver(session: ToolSession): SaveSpill | undefined {
 	const spillDir = session.getArtifactManager?.()?.dir;
-	const readRoot = resolveLocalRoot(sessionLocalProtocolOptions(session));
 	const saveArtifact = session.sessionManager?.saveArtifact;
-	if (!spillDir || !saveArtifact || path.resolve(spillDir) !== path.resolve(readRoot)) return undefined;
+	if (!spillDir || !saveArtifact) return undefined;
+	// Without a caller mapping, read can fall back to a different session's process-wide root.
+	const options = contextLocalProtocolOptions(session);
+	if (!options || path.resolve(spillDir) !== path.resolve(resolveLocalRoot(options))) return undefined;
 	return text => saveArtifact.call(session.sessionManager, text);
 }
 

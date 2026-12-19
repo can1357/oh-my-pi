@@ -99,7 +99,7 @@ Each provider search transport receives a hard timeout from `providers.webSearch
 
 ## Flow
 
-1. `WebSearchTool.execute()` in `packages/coding-agent/src/web/search/index.ts` delegates to `executeSearch()`, then passes its result through `linkFullExcerpts()` (see *Full excerpts* under Outputs).
+1. `WebSearchTool.execute()` in `packages/coding-agent/src/web/search/index.ts` delegates to `executeSearch()`, then passes its result through `linkFullExcerpts()` (see _Full excerpts_ under Outputs).
 2. `executeSearch()` builds the candidate pool with `roleCandidatePool("web", …)`: available models the `web` role accepts, i.e. `web/*` search-engine catalog models (kind `search`) and chat models that declare a `webSearch` grounding. It then orders candidates:
    - if the CLI selector is set (`omp q --model <selector>`, passed to `executeSearch()` apart from the tool arguments), that selector resolves to at most one candidate, marked explicit;
    - otherwise `resolveRoleChain("web", …)` (`packages/coding-agent/src/config/model-resolver.ts`) yields the `web` role chain described under [Provider selection](#modes--variants). With `providers.webSearchProviderChoice` on, a `provider` other than `auto` keeps only that family's entries; a family absent from the chain is refused before any query.
