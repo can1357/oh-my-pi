@@ -113,7 +113,6 @@ import {
 	takeStartupComposerLease,
 } from "./modes/startup-frame";
 import type { SubmittedUserInput } from "./modes/types";
-import { createWarpEventBridgeExtension } from "./modes/warp-events";
 import { AgentLifecycleManager, type PersistedSubagentReviverFactory } from "./registry/agent-lifecycle";
 import type { CreateAgentSessionOptions, CreateAgentSessionResult, createAgentSession } from "./sdk";
 import type { AgentSession } from "./session/agent-session";
@@ -154,7 +153,6 @@ import { automaticThinkingLevel, concreteThinkingLevel, parseConfiguredThinkingL
 import type { LspStartupServerInfo } from "./tools";
 import { getChangelogPath, readLastChangelogVersion, resolveStartupChangelogForDisplay } from "./utils/changelog";
 import { EventBus } from "./utils/event-bus";
-import { resolveFirstLaunchPythonEvalWarning } from "./eval/startup-warning";
 import {
 	OUTPUT_SCHEMA_MODE_REQUIRES_SCHEMA,
 	OUTPUT_SCHEMA_NO_RESULT_EXIT_CODE,
@@ -2335,6 +2333,8 @@ export async function runRootCommand(
 		// `@file` classification is extension-aware; the result is reused via `preloadedExtensions`.
 		if (isInteractive && !parsedArgs.trustedExtensions?.length) {
 			// Top-level only: subagents, `/tan` forks, and worker threads never inherit the bridge.
+			// First-use boundary: loaded lazily so boot does not pay for the launch graph.
+			const { createWarpEventBridgeExtension } = await import("./modes/warp-events");
 			startupTopLevelExtensions = sessionOptions.topLevelExtensions = [
 				...(sessionOptions.topLevelExtensions ?? []),
 				createWarpEventBridgeExtension(),
@@ -2445,7 +2445,12 @@ export async function runRootCommand(
 				() => pythonEvalProbeAbort.abort(),
 				{ exitOnly: true },
 			);
-			pythonEvalWarningPromise = resolveFirstLaunchPythonEvalWarning({
+			// First-use boundary: the probe (changelog marker + interpreter spawn)
+			// only runs for interactive launches, so the eval settings/kernel graph
+			// stays off text, print, RPC, ACP and JSON launches.
+			const { resolveFirstLaunchPythonEvalWarning: resolvePythonEvalWarning } =
+				await import("./eval/startup-warning");
+			pythonEvalWarningPromise = resolvePythonEvalWarning({
 				args: parsedArgs,
 				lastChangelogVersion,
 				cwd: sessionOptions.cwd ?? getProjectDir(),
