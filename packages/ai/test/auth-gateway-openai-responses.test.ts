@@ -8,12 +8,29 @@ import { buildParams } from "@oh-my-pi/pi-ai/providers/openai-responses";
 import { encodeResponse, encodeStream, parseRequest } from "@oh-my-pi/pi-ai/providers/openai-responses-server";
 import { buildResponsesInput } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import type { ResponseInput } from "@oh-my-pi/pi-ai/providers/openai-responses-wire";
-import type { AssistantMessage, AssistantMessageEvent, Context, ModelSpec, ToolCall } from "@oh-my-pi/pi-ai/types";
+import type {
+	AssistantMessage,
+	AssistantMessageEvent,
+	Context,
+	Model,
+	ModelSpec,
+	ToolCall,
+} from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import capturedCodex0154Tools from "./fixtures/codex-0154-additional-tools.json" with { type: "json" };
 import { createCodexModel } from "./helpers";
-import { assistant, eventsFor, readSse, type SseFrame, startMockGateway, streamOf, usage } from "./helpers/tai7";
+import {
+	assistant,
+	eventsFor,
+	readSse,
+	type SseFrame,
+	startGateway,
+	startMockGateway,
+	streamOf,
+	usage,
+} from "./helpers/tai7";
 
 const responsesModel = (id: string, spec: Partial<ModelSpec<"openai-responses">> = {}) =>
 	buildModel({
@@ -1115,5 +1132,175 @@ describe("auth-gateway OpenAI Responses route", () => {
 			{ name: "computer", description: "", parameters: {}, native: { type: "computer" } },
 		]);
 		expect(gw.mock.calls[0]!.options).toMatchObject({ toolChoice: { type: "computer" }, include });
+	});
+});
+
+describe("auth-gateway OpenAI Responses replay of a signed Gemini tool call", () => {
+	// The gateway names a Gemini call by its stored signature envelope, and a Responses client replays the call with
+	// that item id. The gateway parses the replayed turn under its own label (`openai` / `openai-responses`), so unless
+	// it adopts the turn as the resolved model's own, transformMessages drops the signature as another model's, and
+	// Gemini answers 400 "Function call is missing a thought_signature". A turn whose calls carry any other item id
+	// (`fc_…`, a client's own id) keeps the gateway's label, so each provider handles its reasoning as another model's.
+	// Each test serves the turn with the real provider against a local server that records the request.
+	const geminiCompatible = buildModel({
+		api: "openai-completions",
+		name: "Gemini 2.5 Pro (compatible)",
+		id: "google/gemini-2.5-pro",
+		provider: "gemini-compat",
+		baseUrl: "https://gemini.example/v1",
+		contextWindow: 1_048_576,
+		maxTokens: 8192,
+		input: ["text"],
+		reasoning: true,
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+	});
+	const bundled = (provider: Parameters<typeof getBundledModel>[0], id: string): Model => {
+		const model = getBundledModel(provider, id);
+		if (!model) throw new Error(`expected bundled model ${provider}/${id}`);
+		return model;
+	};
+	const envelope = (signature: string) => JSON.stringify({ perCall: { google: { thought_signature: signature } } });
+
+	/** The request the provider sent for a replayed turn with one call per item id, after a reasoning item if asked. */
+	async function recordReplay(
+		model: Model,
+		itemIds: string[],
+		{ requested = model.id, reasoning = false } = {},
+	): Promise<Record<string, unknown>> {
+		const recorded: Array<Record<string, unknown>> = [];
+		const upstream = Bun.serve({
+			port: 0,
+			hostname: "127.0.0.1",
+			fetch: async request => {
+				recorded.push((await request.json()) as Record<string, unknown>);
+				return Response.json({ error: { message: "recorded", type: "invalid_request_error" } }, { status: 400 });
+			},
+		});
+		const basePath = new URL(model.baseUrl).pathname.replace(/\/$/, "");
+		const served = { ...model, baseUrl: `http://127.0.0.1:${upstream.port}${basePath}` };
+		try {
+			await using gw = await startGateway({
+				keys: { [model.provider]: "upstream-key" },
+				resolveModel: () => served,
+			});
+			const response = await gw.post("/v1/responses", {
+				model: requested,
+				input: [
+					{ role: "user", content: "look it up" },
+					...(reasoning
+						? [
+								{
+									type: "reasoning",
+									id: "rs_1",
+									summary: [{ type: "summary_text", text: "I should look it up." }],
+								},
+							]
+						: []),
+					...itemIds.map((id, index) => ({
+						type: "function_call",
+						id,
+						call_id: `call_${index + 1}`,
+						name: "lookup",
+						arguments: "{}",
+						status: "completed",
+					})),
+					...itemIds.map((_, index) => ({
+						type: "function_call_output",
+						call_id: `call_${index + 1}`,
+						output: "ok",
+					})),
+				],
+				tools: [{ type: "function", name: "lookup", parameters: { type: "object", properties: {} } }],
+			});
+			await response.text();
+		} finally {
+			upstream.stop(true);
+		}
+		const [body] = recorded;
+		if (!body) throw new Error("the provider sent no request");
+		return body;
+	}
+	const modelParts = (body: Record<string, unknown>) =>
+		(body.contents as Array<{ role: string; parts: Array<Record<string, unknown>> }>).find(
+			content => content.role === "model",
+		)?.parts;
+
+	it.each([
+		{
+			form: "per-call",
+			itemId: envelope("sig-123"),
+			sent: { tool_calls: [{ id: "call_1", extra_content: { google: { thought_signature: "sig-123" } } }] },
+		},
+		{
+			form: "function-level",
+			itemId: JSON.stringify({ function: "sig-fn" }),
+			sent: { tool_calls: [{ id: "call_1", function: { name: "lookup", thought_signature: "sig-fn" } }] },
+		},
+		{
+			form: "message-level",
+			itemId: JSON.stringify({ message: { thought_signature: "msg-sig" } }),
+			sent: { thought_signature: "msg-sig" },
+		},
+	])(
+		"sends a replayed call's $form Gemini signature back to an openai-completions provider",
+		async ({ itemId, sent }) => {
+			const body = await recordReplay(geminiCompatible, [itemId]);
+			const messages = body.messages as Array<Record<string, unknown>>;
+			expect(messages.find(message => message.role === "assistant")).toMatchObject(sent);
+		},
+	);
+
+	it("sends native Gemini the raw signature of an envelope-signed call and none for another call in its turn", async () => {
+		const body = await recordReplay(bundled("google", "gemini-2.5-pro"), [envelope("c2lnLTEyMw=="), "abcd1234"]);
+		expect(modelParts(body)?.filter(part => "functionCall" in part)).toEqual([
+			{ functionCall: { name: "lookup", args: {} }, thoughtSignature: "c2lnLTEyMw==" },
+			{ functionCall: { name: "lookup", args: {} } },
+		]);
+	});
+
+	it("sends Anthropic a turn whose call has no envelope without a thinking block", async () => {
+		// An adopted turn would send the reasoning item's JSON as the thinking block's signature, which Anthropic rejects.
+		const model = bundled("anthropic", "claude-sonnet-4-5");
+		const body = await recordReplay(model, ["fc_123"], { reasoning: true });
+		const messages = body.messages as Array<{ role: string; content: Array<{ type: string }> }>;
+		const types = messages.find(message => message.role === "assistant")?.content.map(part => part.type);
+		expect(types).toContain("tool_use");
+		expect(types).not.toContain("thinking");
+		expect(types).not.toContain("redacted_thinking");
+	});
+
+	it("sends DeepSeek the reasoning of a turn whose call has no envelope as think text", async () => {
+		const body = await recordReplay(bundled("deepseek", "deepseek-v4-pro"), ["fc_123"], { reasoning: true });
+		const messages = body.messages as Array<Record<string, unknown>>;
+		expect(messages.find(message => message.role === "assistant")).toMatchObject({
+			content: "<think>\nI should look it up.\n</think>",
+			reasoning_content: "",
+		});
+	});
+
+	it("sends OpenAI under another model id the reasoning of a turn whose call has no envelope as a message", async () => {
+		const body = await recordReplay(bundled("openai", "gpt-5"), ["fc_123"], {
+			requested: "gpt-5-alias",
+			reasoning: true,
+		});
+		const input = body.input as Array<Record<string, unknown>>;
+		expect(input.map(item => item.type ?? item.role)).toEqual([
+			"user",
+			"message",
+			"function_call",
+			"function_call_output",
+		]);
+		expect(input[1]).toMatchObject({
+			role: "assistant",
+			content: [{ type: "output_text", text: "<think>\nI should look it up.\n</think>" }],
+		});
+	});
+
+	it("sends native Gemini a call whose item id is not an envelope without a thought signature", async () => {
+		const body = await recordReplay(bundled("google", "gemini-2.5-pro"), ["abcd1234"], { reasoning: true });
+		expect(modelParts(body)).toEqual([
+			{ text: "```thinking\nI should look it up.\n```" },
+			{ functionCall: { name: "lookup", args: {} } },
+		]);
 	});
 });

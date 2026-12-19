@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- The auth gateway's `/v1/responses` route now sends a replayed Gemini tool call's thought signature back to the provider, as `/v1/chat/completions` does, when the client replays the call with the item id the gateway gave it; before, the signature was dropped and Gemini answered 400 ("Function call is missing a thought_signature") ([#23475](https://github.com/can1357/oh-my-pi/pull/23475) by [@sjawhar](https://github.com/sjawhar))
+
 ## [19.8.3] - 2026-12-19
 
 ### Breaking Changes

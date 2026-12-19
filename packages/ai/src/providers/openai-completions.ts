@@ -412,6 +412,20 @@ export function rawGeminiToolCallSignature(thoughtSignature: string | undefined)
 }
 
 /**
+ * Whether a tool call's `thoughtSignature` is the Gemini signature envelope this provider stores: a per-call
+ * `extra_content` (`google` or `vertex`), a `function.thought_signature`, or a message-level signature. A bare
+ * string, such as a client's item id or a raw signature, is not one.
+ */
+export function isStoredGeminiSignature(thoughtSignature: string | undefined): boolean {
+	const stored = normalizeStoredGeminiSignature(parseStoredThoughtSignature(thoughtSignature));
+	return (
+		getGeminiThoughtSignatureExtraContent(stored?.perCall) !== undefined ||
+		stored?.function !== undefined ||
+		stored?.message !== undefined
+	);
+}
+
+/**
  * LiteLLM's wire shape for Anthropic thinking: streamed as
  * `delta.thinking_blocks` (mirrored under
  * `delta.provider_specific_fields.thinking_blocks`) and required back verbatim,
