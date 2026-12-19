@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Background job completion and cancellation notices no longer include redirected file contents; read them explicitly via their stream URI ([#23104](https://github.com/can1357/oh-my-pi/pull/23104) by [@yuzu-octopus](https://github.com/yuzu-octopus)).
+
 ## [19.8.4] - 2026-12-19
 
 ### Changed

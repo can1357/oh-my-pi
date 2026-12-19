@@ -1,7 +1,13 @@
 import { describe, expect, it } from "bun:test";
 import type { PipeStreamInfo, PipeStreams } from "@oh-my-pi/pi-natives";
 import type { AsyncJob } from "../src/async/job-manager";
-import { jobOutputSources, LineJournal, runJobOutputs, type JobOutputSet } from "../src/async/job-output";
+import {
+	jobOutputSources,
+	LineJournal,
+	primaryOutputSource,
+	runJobOutputs,
+	type JobOutputSet,
+} from "../src/async/job-output";
 import { collectElapsedTails, TailCursorStore, TAIL_LIMITS } from "../src/async/wait-output";
 import { replaceTabs } from "../src/utils/text-width";
 
@@ -60,7 +66,7 @@ describe("absolute job output", () => {
 		});
 	});
 
-	it("prefers redirected output to an interior pipe, names both, and reads only the prefix not yet committed by this reader", async () => {
+	it("surfaces a pipe tail instead of redirected output, names the file by URI and count only, and reads only the prefix not yet committed by this reader", async () => {
 		const lines = ["\x1b[32mold\rnew\x1b[0m", "second", "third"];
 		const file: PipeStreamInfo = {
 			id: 2,
@@ -100,16 +106,61 @@ describe("absolute job output", () => {
 		const store = new TailCursorStore();
 		const first = await collectElapsedTails(store, "child", [job], 100);
 		expect(first.jobs[0]).toMatchObject({
-			block: '<tail src="proc://run/streams/2" offset=1>\nnew\nsecond\nthird\n</tail>',
-			alsoNew: "also new: proc://run/streams/1 (+1 lines)",
+			block: '<tail src="proc://run/streams/1" offset=1>\npipe data\n</tail>',
+			alsoNew: "also new: proc://run/streams/2 (+3 lines)",
 		});
 		first.session.commit(first.picks);
 		const childAgain = await collectElapsedTails(store, "child", [job], 200);
-		expect(childAgain.jobs[0]?.block).toContain('src="proc://run/streams/1"');
+		expect(childAgain.jobs[0]?.block).toBeUndefined();
+		expect(childAgain.jobs[0]?.alsoNew).toBe("also new: proc://run/streams/2 (+3 lines)");
 		childAgain.session.release();
 		const parent = await collectElapsedTails(store, "parent", [job], 200);
 		expect(parent.jobs[0]?.block).toBe(first.jobs[0]?.block);
 		parent.session.release();
+	});
+
+	it("does not pick a redirected file as the primary source when it is the only stream with new lines", async () => {
+		const file: PipeStreamInfo = {
+			id: 2,
+			kind: "file",
+			producer: "build",
+			consumer: "/tmp/full.log",
+			lines: 3,
+			partial: false,
+			firstKeptLine: 1,
+			total: 20,
+			binary: false,
+			open: true,
+			modified: 100,
+		};
+		const native: PipeStreams = {
+			list: () => [file],
+			scan: async () => [file],
+			read: () => null,
+			async readLines(id, { from, max }) {
+				return {
+					id,
+					from,
+					lines: ["redirected secret", "second", "third"].slice(from - 1, from - 1 + max),
+					clipped: [],
+					total: 3,
+					firstKeptLine: 1,
+					partial: false,
+					binary: false,
+					open: true,
+				};
+			},
+		};
+		const job = row(runJobOutputs(new LineJournal(), native));
+		const sources = await jobOutputSources(job);
+		expect(sources.map(source => source.kind)).toEqual(["output", "file"]);
+		expect(primaryOutputSource(sources, () => 0)).toBeUndefined();
+		const result = await collectElapsedTails(new TailCursorStore(), "child", [job], 100);
+		expect(result.picks).toEqual([]);
+		expect(result.jobs[0]?.block).toBeUndefined();
+		expect(result.jobs[0]?.quietText).toStartWith("no new complete lines");
+		expect(result.jobs[0]?.alsoNew).toBe("also new: proc://run/streams/2 (+3 lines)");
+		result.session.release();
 	});
 
 	it("serializes concurrent reads, then treats a recycled job ID as a different source", async () => {
@@ -137,6 +188,49 @@ describe("absolute job output", () => {
 		const result = await collectElapsedTails(new TailCursorStore(), "reader", [job], Date.now());
 		expect(result.jobs[0]?.quietText).toBe("binary output omitted; read proc://run/streams/0");
 		expect(result.picks).toEqual([]);
+		result.session.release();
+	});
+
+	it("keeps redirected file URIs in alsoNew when binary stdout is the only other output", async () => {
+		const journal = new LineJournal();
+		journal.push("binary\0data\n");
+		const file: PipeStreamInfo = {
+			id: 2,
+			kind: "file",
+			producer: "build",
+			consumer: "/tmp/full.log",
+			lines: 3,
+			partial: false,
+			firstKeptLine: 1,
+			total: 20,
+			binary: false,
+			open: true,
+			modified: 100,
+		};
+		const native: PipeStreams = {
+			list: () => [file],
+			scan: async () => [file],
+			read: () => null,
+			async readLines(id, { from, max }) {
+				return {
+					id,
+					from,
+					lines: ["redirected secret", "second", "third"].slice(from - 1, from - 1 + max),
+					clipped: [],
+					total: 3,
+					firstKeptLine: 1,
+					partial: false,
+					binary: false,
+					open: true,
+				};
+			},
+		};
+		const job = row(runJobOutputs(journal, native));
+		const result = await collectElapsedTails(new TailCursorStore(), "reader", [job], 100);
+		expect(result.picks).toEqual([]);
+		expect(result.jobs[0]?.block).toBeUndefined();
+		expect(result.jobs[0]?.quietText).toBe("binary output omitted; read proc://run/streams/0");
+		expect(result.jobs[0]?.alsoNew).toBe("also new: proc://run/streams/2 (+3 lines)");
 		result.session.release();
 	});
 
