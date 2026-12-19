@@ -73,7 +73,6 @@
 	align-self: stretch;
 }
 
-
 .tr-row--custom .tr-body {
 	color: var(--fg-muted);
 }
@@ -232,6 +231,11 @@
 .tr-earlier:hover {
 	color: var(--fg-muted);
 	border-color: var(--border-strong);
+}
+
+.tr-earlier:disabled {
+	opacity: 0.6;
+	cursor: default;
 }
 
 .tr-shimmer {

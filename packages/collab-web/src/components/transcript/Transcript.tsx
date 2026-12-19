@@ -22,6 +22,12 @@ export interface TranscriptProps {
 	host?: ToolRenderHost;
 	/** Main connection phase; absent for the agent drawer's compact transcript. */
 	phase?: ConnectionPhase;
+	/** True when older entries can be fetched from the host. */
+	hasEarlier?: boolean;
+	/** True while an older history page is in flight. */
+	loadingEarlier?: boolean;
+	/** Fetch the next older page from the host. */
+	onLoadEarlier?: () => void;
 }
 
 interface ScrollGeometry {
@@ -270,8 +276,31 @@ const WINDOW = 100;
 /** Distance from the top (px) at which scrolling up mounts the previous window. */
 const EARLIER_TRIGGER_PX = 200;
 
+function capturePrependAnchor(el: HTMLDivElement): { anchor: Element; offset: number } | null {
+	const top = el.getBoundingClientRect().top;
+	for (const row of el.children) {
+		if (row.classList.contains("tr-earlier")) continue;
+		const rect = row.getBoundingClientRect();
+		if (rect.bottom <= top) continue;
+		return { anchor: row, offset: rect.top - top };
+	}
+	return null;
+}
+
 export function Transcript(props: TranscriptProps): ReactNode {
-	const { entries, stream, streamDone, activeTools, working, compact, host, phase } = props;
+	const {
+		entries,
+		stream,
+		streamDone,
+		activeTools,
+		working,
+		compact,
+		host,
+		phase,
+		hasEarlier = false,
+		loadingEarlier = false,
+		onLoadEarlier,
+	} = props;
 
 	// null follows the tail. A number pins the first mounted entry while the
 	// reader is scrolled away from the bottom, so appended entries never
@@ -300,6 +329,8 @@ export function Transcript(props: TranscriptProps): ReactNode {
 	 * delta, stays exact when the same commit also appends live entries.
 	 */
 	const prependRef = useRef<{ anchor: Element; offset: number } | null>(null);
+	/** Anchor captured when a host history request starts, restored once prepended entries arrive. */
+	const historyAnchorRef = useRef<{ anchor: Element; offset: number; firstId: string | undefined } | null>(null);
 
 	// Follow the tail while bottom-locked; releasing/re-arming happens in onScroll.
 	useEffect(() => {
@@ -329,16 +360,40 @@ export function Transcript(props: TranscriptProps): ReactNode {
 	const showEarlier = (): void => {
 		const el = rootRef.current;
 		if (el === null || start === 0 || prependRef.current !== null) return;
-		const top = el.getBoundingClientRect().top;
-		for (const row of el.children) {
-			if (row.classList.contains("tr-earlier")) continue;
-			const rect = row.getBoundingClientRect();
-			if (rect.bottom <= top) continue;
-			prependRef.current = { anchor: row, offset: rect.top - top };
-			break;
-		}
+		prependRef.current = capturePrependAnchor(el);
 		setPinnedStart(Math.max(0, start - WINDOW));
 	};
+
+	const loadEarlierFromHost = (): void => {
+		const el = rootRef.current;
+		if (
+			el === null ||
+			start > 0 ||
+			!hasEarlier ||
+			loadingEarlier ||
+			onLoadEarlier === undefined ||
+			historyAnchorRef.current !== null
+		) {
+			return;
+		}
+		const anchor = capturePrependAnchor(el);
+		if (anchor === null) return;
+		historyAnchorRef.current = { ...anchor, firstId: entries[0]?.id };
+		// Stay pinned to the start so the prepended page mounts in place.
+		if (pinnedStart === null) setPinnedStart(start);
+		onLoadEarlier();
+	};
+
+	// Restore the reader's place when host history arrives above the current rows.
+	useLayoutEffect(() => {
+		const el = rootRef.current;
+		const before = historyAnchorRef.current;
+		if (el === null || before === null) return;
+		if (loadingEarlier && entries[0]?.id === before.firstId) return;
+		historyAnchorRef.current = null;
+		if (!before.anchor.isConnected) return;
+		el.scrollTop += before.anchor.getBoundingClientRect().top - el.getBoundingClientRect().top - before.offset;
+	}, [entries, loadingEarlier]);
 
 	// Tool calls committed anywhere in the session: rescanned when entries change,
 	// not per streaming token or tool output update.
@@ -381,17 +436,24 @@ export function Transcript(props: TranscriptProps): ReactNode {
 				} else if (pinnedStart === null) {
 					setPinnedStart(start);
 				}
-				if (el.scrollTop <= EARLIER_TRIGGER_PX) showEarlier();
+				if (el.scrollTop <= EARLIER_TRIGGER_PX) {
+					if (start > 0) showEarlier();
+					else loadEarlierFromHost();
+				}
 			}}
 		>
 			{settled && entries.length === 0 && stream === null && !working && (
 				<div className="tr-empty">no activity yet</div>
 			)}
-			{start > 0 && (
+			{start > 0 ? (
 				<button type="button" className="tr-earlier" onClick={showEarlier}>
 					show {start.toLocaleString("en-US")} earlier
 				</button>
-			)}
+			) : hasEarlier ? (
+				<button type="button" className="tr-earlier" disabled={loadingEarlier} onClick={loadEarlierFromHost}>
+					{loadingEarlier ? "loading earlier…" : "load earlier history"}
+				</button>
+			) : null}
 			{visible.map(entry => (
 				<EntryRow key={entry.id} entry={entry} results={results} active={activeTools} host={host} />
 			))}

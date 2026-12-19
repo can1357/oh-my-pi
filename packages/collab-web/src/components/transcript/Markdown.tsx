@@ -2,9 +2,9 @@ import type { Token } from "@oh-my-pi/pi-utils/marked";
 import { Marked } from "@oh-my-pi/pi-utils/marked";
 import { listMayContinueAt } from "@oh-my-pi/pi-utils/marked-list";
 import type { ReactNode } from "react";
-import { memo, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { memo, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { escapeHtml } from "../../lib/format";
-import { mathExtension } from "./math";
+import { getMathRevision, mathExtension, subscribeMath } from "./math";
 
 function unescapeHtml(raw: string): string {
 	const parseCodePoint = (value: number): string => {
@@ -87,7 +87,8 @@ function renderMarkdown(text: string): string {
 }
 
 export const Markdown = memo(function Markdown({ text }: { text: string }): ReactNode {
-	const html = useMemo(() => renderMarkdown(text), [text]);
+	const mathRevision = useSyncExternalStore(subscribeMath, getMathRevision, getMathRevision);
+	const html = useMemo(() => renderMarkdown(text), [text, mathRevision]);
 	return <div className="tr-md" dangerouslySetInnerHTML={{ __html: html }} />;
 });
 
@@ -204,6 +205,8 @@ interface AppliedFrozen {
  * the blocks as direct children, exactly as {@link Markdown} does.
  */
 export const StreamingMarkdown = memo(function StreamingMarkdown({ text }: { text: string }): ReactNode {
+	const mathRevision = useSyncExternalStore(subscribeMath, getMathRevision, getMathRevision);
+	const mathRevisionRef = useRef(mathRevision);
 	const prefixRef = useRef(NO_PREFIX);
 	const rootRef = useRef<HTMLDivElement>(null);
 	// Unknown after the initial markup; the first update rebuilds.
@@ -218,7 +221,17 @@ export const StreamingMarkdown = memo(function StreamingMarkdown({ text }: { tex
 	const shownTextRef = useRef(text);
 	useLayoutEffect(() => {
 		const root = rootRef.current;
-		if (root === null || text === shownTextRef.current) return;
+		if (root === null) return;
+		if (mathRevisionRef.current !== mathRevision) {
+			mathRevisionRef.current = mathRevision;
+			shownTextRef.current = text;
+			const rendered = renderStreamingMarkdown(text, NO_PREFIX);
+			prefixRef.current = rendered.prefix;
+			root.innerHTML = rendered.html;
+			appliedRef.current = null;
+			return;
+		}
+		if (text === shownTextRef.current) return;
 		shownTextRef.current = text;
 		const rendered = renderStreamingMarkdown(text, prefixRef.current);
 		const prefix = rendered.prefix;
@@ -236,6 +249,6 @@ export const StreamingMarkdown = memo(function StreamingMarkdown({ text }: { tex
 		}
 		// `rendered.html` always starts with the frozen prefix's markup.
 		root.insertAdjacentHTML("beforeend", rendered.html.slice(prefix.html.length));
-	}, [text]);
+	}, [text, mathRevision]);
 	return <div ref={rootRef} className="tr-md" dangerouslySetInnerHTML={initialHtml} />;
 });

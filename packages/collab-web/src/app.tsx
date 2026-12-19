@@ -180,6 +180,11 @@ function Session({ client, onLeave, onRejoin }: SessionProps): ReactNode {
 							working={snap.working}
 							host={toolHost}
 							phase={snap.phase}
+							hasEarlier={snap.hasEarlier}
+							loadingEarlier={snap.loadingEarlier}
+							onLoadEarlier={() => {
+								void client.loadEarlier();
+							}}
 						/>
 					</div>
 					<Composer

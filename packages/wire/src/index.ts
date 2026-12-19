@@ -408,7 +408,21 @@ export type GuestFrame =
 			 * read-only and rejects their mutating frames.
 			 */
 			writeToken?: string;
+			/**
+			 * Ask the host for a bounded recent tail of the session instead of
+			 * the full transcript. The web client uses this so large sessions
+			 * open quickly on mobile; TUI guests omit it and keep the full
+			 * replica snapshot. The host clamps both limits.
+			 */
+			snapshot?: { mode: "tail"; limit?: number; maxBytes?: number };
 	  }
+	/**
+	 * Fetch the page of wire entries immediately before `before` (an entry id the
+	 * guest already holds). The host clamps the page limits and answers with a
+	 * targeted `history-page`; the web client calls this as the reader scrolls
+	 * back, so initial joins never serialize or transfer old history.
+	 */
+	| { t: "history"; reqId: number; before: string; limit?: number; maxBytes?: number }
 	/** `followUp`: wait for the running turn to finish instead of steering it (the TUI's Ctrl+Enter). */
 	| { t: "prompt"; text: string; images?: ImageContent[]; followUp?: true }
 	| { t: "ui-response"; reqId: number; value?: CollabUiResponseValue }
@@ -452,6 +466,8 @@ export type HostFrame =
 			entryCount: number;
 			/** True when this peer joined through a read-only (view) link. */
 			readOnly?: boolean;
+			/** True when the welcome snapshot was a tail and older entries remain on the host. */
+			hasEarlier?: boolean;
 	  }
 	/**
 	 * Targeted snapshot fragment delivered after `welcome`. Hosts split the
@@ -460,6 +476,8 @@ export type HostFrame =
 	 * carries `final: true`; guests finalize the replica on that frame.
 	 */
 	| { t: "snapshot-chunk"; entries: SessionEntry[]; final: boolean }
+	/** Targeted reply to `history`: one older page in chronological order. */
+	| { t: "history-page"; reqId: number; entries: SessionEntry[]; hasMore: boolean; error?: string }
 	| { t: "entry"; entry: SessionEntry }
 	| { t: "event"; event: AgentEvent }
 	| { t: "state"; state: SessionState }

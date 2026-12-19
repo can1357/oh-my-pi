@@ -197,6 +197,23 @@ const TRANSCRIPT_ENTRY_TOO_LARGE_ERROR = `transcript entry exceeds transcript fe
  * and the seal step care about — not UTF-16 code units (#11433).
  */
 const SNAPSHOT_CHUNK_BYTES = 512 * 1024;
+/** Default tail requested by the web client when it does not specify limits. */
+const SNAPSHOT_TAIL_DEFAULT_ENTRIES = 200;
+const SNAPSHOT_TAIL_DEFAULT_BYTES = 128 * 1024;
+/** Hard bounds so a guest cannot ask the host to serialize an unbounded tail. */
+const SNAPSHOT_TAIL_MAX_ENTRIES = 1000;
+const SNAPSHOT_TAIL_MAX_BYTES = 8 * 1024 * 1024;
+/** Defaults and bounds for on-demand scrollback history pages. */
+const HISTORY_DEFAULT_ENTRIES = 100;
+const HISTORY_DEFAULT_BYTES = 128 * 1024;
+const HISTORY_MAX_ENTRIES = 500;
+const HISTORY_MAX_BYTES = 2 * 1024 * 1024;
+
+function positiveLimit(value: number | undefined, fallback: number, max: number): number {
+	return typeof value === "number" && Number.isFinite(value) && value > 0
+		? Math.max(1, Math.min(Math.floor(value), max))
+		: fallback;
+}
 const MAX_PENDING_UI_REQUESTS = 64;
 const RESYNC_MESSAGE = "the host discarded your backlog; rejoin to resync";
 /**
@@ -936,7 +953,7 @@ export class CollabHost {
 		if (!this.#guestTrafficAllowed()) return;
 		switch (frame.t) {
 			case "hello":
-				this.#handleHello(frame.name, frame.proto, frame.writeToken, fromPeer);
+				this.#handleHello(frame.name, frame.proto, frame.writeToken, frame.snapshot, fromPeer);
 				break;
 			case "prompt":
 				if (this.#rejectWhileStarting("prompting", fromPeer)) break;
@@ -967,6 +984,9 @@ export class CollabHost {
 					frame.file,
 					fromPeer,
 				);
+				break;
+			case "history":
+				this.#handleHistory(frame.reqId, frame.before, frame.limit, frame.maxBytes, fromPeer);
 				break;
 			default:
 				logger.debug("collab host ignoring unexpected frame", { type: frame.t, fromPeer });
@@ -1000,7 +1020,13 @@ export class CollabHost {
 		return true;
 	}
 
-	#handleHello(name: string, proto: number, writeToken: string | undefined, fromPeer: number): void {
+	#handleHello(
+		name: string,
+		proto: number,
+		writeToken: string | undefined,
+		snapshotRequest: Extract<CollabFrame, { t: "hello" }>["snapshot"],
+		fromPeer: number,
+	): void {
 		if (this.#ctx.session.isSessionTransitioning) {
 			this.#send({ t: "error", message: "Session transition in progress; join again when it completes" }, fromPeer);
 			return;
@@ -1026,11 +1052,14 @@ export class CollabHost {
 		// copy. Chunk frames are assembled from these strings only as the
 		// transport drains.
 		const snapshot = this.#ctx.sessionManager.snapshotForReplication();
-		const snapshotEntries = this.#serializeSnapshotEntries(
-			snapshot.entries
-				.filter(isWireSessionEntry)
-				.map(entry => linkToWireAncestors(entry, id => this.#ctx.sessionManager.getEntry(id))),
-		);
+		const wireEntries = snapshot.entries.filter(isWireSessionEntry);
+		const tailSnapshot =
+			snapshotRequest?.mode === "tail" ? this.#serializeSnapshotTail(wireEntries, snapshotRequest) : undefined;
+		const snapshotEntries =
+			tailSnapshot ??
+			this.#serializeSnapshotEntries(
+				wireEntries.map(entry => linkToWireAncestors(entry, id => this.#ctx.sessionManager.getEntry(id))),
+			);
 		const state = this.#buildState();
 		const welcome = encodeFrame({
 			t: "welcome",
@@ -1040,6 +1069,7 @@ export class CollabHost {
 			agents: this.#snapshotAgents(),
 			entryCount: snapshotEntries.json.length,
 			readOnly: canWrite ? undefined : true,
+			...(tailSnapshot?.hasMore ? { hasEarlier: true } : {}),
 		});
 		// Welcome, chunks and replayed asks are one queue entry: up to
 		// MAX_PENDING_UI_REQUESTS asks would exceed the peer's share on their own.
@@ -1072,6 +1102,140 @@ export class CollabHost {
 		);
 		this.#updateStatusSegment();
 		this.#scheduleStateBroadcast();
+	}
+
+	/**
+	 * Serialize only the recent tail of a session for web guests. Entries are
+	 * walked newest-first and serialized as we go, so a giant session never
+	 * pays to serialize its omitted history; the byte budget stops the walk
+	 * before the tail grows past the mobile-readable budget. The newest entry
+	 * is always kept, even when one entry alone exceeds the byte budget.
+	 * Parent and active-leaf links are rewritten to the nearest kept ancestor
+	 * (or null), keeping the trimmed replica chain connected.
+	 */
+	#serializeSnapshotTail(
+		entries: readonly ReplicatedEntry[],
+		request: { limit?: number; maxBytes?: number },
+	): { json: string[]; bytes: number[]; hasMore: boolean } {
+		if (entries.length === 0) return { json: [], bytes: [], hasMore: false };
+		const limit = positiveLimit(request.limit, SNAPSHOT_TAIL_DEFAULT_ENTRIES, SNAPSHOT_TAIL_MAX_ENTRIES);
+		const maxBytes = positiveLimit(request.maxBytes, SNAPSHOT_TAIL_DEFAULT_BYTES, SNAPSHOT_TAIL_MAX_BYTES);
+		const getEntry = (id: string) => this.#ctx.sessionManager.getEntry(id);
+		const kept: { entry: ReplicatedEntry; json: string; bytes: number; index: number }[] = [];
+		let totalBytes = 0;
+		for (let i = entries.length - 1; i >= 0 && kept.length < limit; i--) {
+			const linked = linkToWireAncestors(entries[i]!, getEntry);
+			const serialized = serializeReplicatedEntry(linked);
+			const bytes = Buffer.byteLength(serialized.json, "utf8");
+			if (kept.length > 0 && totalBytes + bytes > maxBytes) break;
+			kept.push({ entry: serialized.value, json: serialized.json, bytes, index: i });
+			totalBytes += bytes;
+		}
+		kept.reverse();
+		// Never open the tail on a tool result whose assistant tool call fell
+		// before the cut; the web transcript would skip it as an orphan row.
+		const toolCallIds = new Set<string>();
+		for (const { entry } of kept) {
+			if (entry.type !== "message" || entry.message.role !== "assistant") continue;
+			for (const block of entry.message.content) {
+				if (block.type === "toolCall") toolCallIds.add(block.id);
+			}
+		}
+		// Keep the newest entry as a history cursor even if it is an orphaned
+		// result; otherwise the guest would have no id to page back from.
+		while (kept.length > 1) {
+			const first = kept[0]!;
+			if (
+				first.entry.type === "message" &&
+				first.entry.message.role === "toolResult" &&
+				!toolCallIds.has(first.entry.message.toolCallId)
+			) {
+				kept.shift();
+			} else {
+				break;
+			}
+		}
+		if (kept.length === 0) return { json: [], bytes: [], hasMore: false };
+		const keptIds = new Set(kept.map(item => item.entry.id));
+		const retainedAncestor = (id: string | null): string | null => {
+			let current = id;
+			let seen: Set<string> | undefined;
+			while (current !== null) {
+				if (keptIds.has(current)) return current;
+				const entry = getEntry(current);
+				if (!entry || entry.type === "reset_boundary") return null;
+				seen ??= new Set();
+				if (seen.has(current)) return null;
+				seen.add(current);
+				current = entry.parentId;
+			}
+			return null;
+		};
+		const json: string[] = [];
+		const bytes: number[] = [];
+		for (const item of kept) {
+			const entry = item.entry;
+			const parentId = retainedAncestor(entry.parentId);
+			const activeLeafId =
+				typeof entry.activeLeafId === "string" ? retainedAncestor(entry.activeLeafId) : entry.activeLeafId;
+			if (parentId !== entry.parentId || activeLeafId !== entry.activeLeafId) {
+				const copy = { ...entry, parentId, ...(activeLeafId === undefined ? {} : { activeLeafId }) };
+				item.json = JSON.stringify(copy);
+				item.bytes = Buffer.byteLength(item.json, "utf8");
+			}
+			json.push(item.json);
+			bytes.push(item.bytes);
+		}
+		return { json, bytes, hasMore: kept[0]!.index > 0 };
+	}
+
+	/**
+	 * Serve one page of entries immediately before `before` for web scrollback.
+	 * The slice is walked newest-first from the cursor so a page never
+	 * serializes history outside its byte budget; `hasMore` lets the client
+	 * continue until the session root. Pagination is lazy: a guest that never
+	 * scrolls back never pays for these entries.
+	 */
+	#handleHistory(
+		reqId: number,
+		before: string,
+		limit: number | undefined,
+		maxBytes: number | undefined,
+		fromPeer: number,
+	): void {
+		const snapshot = this.#ctx.sessionManager.snapshotForReplication();
+		const wireEntries = snapshot.entries.filter(isWireSessionEntry);
+		let beforeIndex = -1;
+		for (let i = wireEntries.length - 1; i >= 0; i--) {
+			if (wireEntries[i]!.id === before) {
+				beforeIndex = i;
+				break;
+			}
+		}
+		if (beforeIndex < 0) {
+			this.#send(
+				{ t: "history-page", reqId, entries: [], hasMore: false, error: "history cursor not found" },
+				fromPeer,
+			);
+			return;
+		}
+		const entryLimit = positiveLimit(limit, HISTORY_DEFAULT_ENTRIES, HISTORY_MAX_ENTRIES);
+		const byteBudget = positiveLimit(maxBytes, HISTORY_DEFAULT_BYTES, HISTORY_MAX_BYTES);
+		const getEntry = (id: string) => this.#ctx.sessionManager.getEntry(id);
+		const kept: { entry: ReplicatedEntry; bytes: number }[] = [];
+		let totalBytes = 0;
+		let i = beforeIndex - 1;
+		while (i >= 0 && kept.length < entryLimit) {
+			const linked = linkToWireAncestors(wireEntries[i]!, getEntry);
+			const serialized = serializeReplicatedEntry(linked);
+			const bytes = Buffer.byteLength(serialized.json, "utf8");
+			if (kept.length > 0 && totalBytes + bytes > byteBudget) break;
+			kept.push({ entry: serialized.value, bytes });
+			totalBytes += bytes;
+			i--;
+		}
+		kept.reverse();
+		this.#send({ t: "history-page", reqId, entries: kept.map(item => item.entry), hasMore: i >= 0 }, fromPeer);
 	}
 
 	/**
