@@ -1,7 +1,8 @@
 import { describe, expect, it } from "bun:test";
-import type { StreamFn } from "@oh-my-pi/pi-agent-core";
+import { OUTPUT_FIT_HEADWAY_TOKENS, type StreamFn } from "@oh-my-pi/pi-agent-core";
 import {
 	type AssistantMessage,
+	type AssistantMessageEvent,
 	type Context,
 	type Model,
 	type SimpleStreamOptions,
@@ -13,6 +14,7 @@ import { TUNNEL_SUBPROTOCOL } from "@oh-my-pi/pi-ai/providers/delta-tunnel-frame
 import { configureProviderStoreResponses } from "@oh-my-pi/pi-ai/providers/openai-responses-state";
 import type { FetchImpl } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import { outputFitHeadway } from "@oh-my-pi/pi-catalog/compat/output-limits";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { isRecord } from "@oh-my-pi/pi-utils";
@@ -648,5 +650,197 @@ describe("providers.deltaTunnel", () => {
 		} finally {
 			await cloud.stop();
 		}
+	});
+});
+
+describe("output reservation overflow retry", () => {
+	const windowTokens = 1_048_576;
+	const providerInputTokens = 598_135;
+	const providerRequestedTokens = 524_288;
+	const metaOverflow =
+		"400 The input (598135 tokens) plus the requested output (524288 tokens) exceeds the model's context window of 1048576 tokens. Reduce the input or the maximum output tokens.";
+	const model: Model = {
+		...getBundledModel("deepseek", "deepseek-v4-pro"),
+		contextWindow: windowTokens,
+		maxTokens: providerRequestedTokens,
+	};
+	// Test-env counts are bytes/4, so this reads locally as 500k tokens while
+	// the provider in the error above counted 598,135.
+	const bigContext = {
+		messages: [{ role: "user", content: "x".repeat(500_000 * 4), timestamp: 0 }],
+	} as unknown as Context;
+	const headway = outputFitHeadway(model) ?? OUTPUT_FIT_HEADWAY_TOKENS;
+
+	function message(stopReason: AssistantMessage["stopReason"], errorMessage?: string): AssistantMessage {
+		return {
+			role: "assistant",
+			api: model.api,
+			provider: model.provider,
+			model: model.id,
+			content: [{ type: "text", text: "Done." }],
+			timestamp: 1,
+			stopReason,
+			usage: {
+				input: 0,
+				output: 0,
+				cacheRead: 0,
+				cacheWrite: 0,
+				totalTokens: 0,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+			},
+			...(errorMessage !== undefined ? { errorMessage } : {}),
+		};
+	}
+
+	/** The real transport opens every stream with `start`; a rejection then arrives as `error`. */
+	function errorStream(errorMessage: string): AssistantMessageEventStream {
+		const stream = new AssistantMessageEventStream();
+		stream.push({ type: "start", partial: message("stop") });
+		stream.push({ type: "error", reason: "error", error: message("error", errorMessage) });
+		return stream;
+	}
+
+	function doneStream(): AssistantMessageEventStream {
+		const stream = new AssistantMessageEventStream();
+		stream.push({ type: "start", partial: message("stop") });
+		stream.push({ type: "done", reason: "stop", message: message("stop") });
+		return stream;
+	}
+
+	/** First call errors with `firstError`; every later call succeeds. */
+	function errorThenDone(firstError: string) {
+		const calls: Array<{ options?: SimpleStreamOptions }> = [];
+		const fn: StreamFn = (_model, _context, options) => {
+			calls.push({ options });
+			return calls.length === 1 ? errorStream(firstError) : doneStream();
+		};
+		return { fn, calls };
+	}
+
+	function alwaysError(errorMessage: string) {
+		const calls: Array<{ options?: SimpleStreamOptions }> = [];
+		const fn: StreamFn = (_model, _context, options) => {
+			calls.push({ options });
+			return errorStream(errorMessage);
+		};
+		return { fn, calls };
+	}
+
+	async function collect(stream: AssistantMessageEventStream): Promise<AssistantMessageEvent[]> {
+		const events: AssistantMessageEvent[] = [];
+		for await (const event of stream) events.push(event);
+		return events;
+	}
+
+	it("retries a first-event reservation overflow once with the exact fitted cap", async () => {
+		const { fn: base, calls } = errorThenDone(metaOverflow);
+		const wrapped = createSettingsAwareStreamFn(Settings.isolated({}), base);
+		const retries: Array<{ reason?: string }> = [];
+		const streamOrPromise = wrapped(model, bigContext, {
+			apiKey: "k",
+			onProviderRetry: retry => retries.push(retry),
+		});
+		// The first provider call happens synchronously, as existing callers expect.
+		expect(calls).toHaveLength(1);
+		const stream = await streamOrPromise;
+		const events = await collect(stream);
+		expect(calls).toHaveLength(2);
+		expect(events.map(event => event.type)).toEqual(["start", "done"]);
+		const fitted = windowTokens - providerInputTokens - headway;
+		expect(calls[1]?.options?.maxTokens).toBe(fitted);
+		expect(providerInputTokens + (calls[1]?.options?.maxTokens ?? Number.POSITIVE_INFINITY)).toBeLessThanOrEqual(
+			windowTokens,
+		);
+		expect((await stream.result()).stopReason).toBe("stop");
+		// The retry is a provider attempt like any other: request traces must see it.
+		expect(retries).toHaveLength(1);
+		expect(retries[0]?.reason).toContain("598135");
+	});
+
+	it("forwards a reservation overflow untouched when the exact fit leaves no room", async () => {
+		const noRoomOverflow =
+			"400 The input (1048000 tokens) plus the requested output (524288 tokens) exceeds the model's context window of 1048576 tokens.";
+		const { fn: base, calls } = alwaysError(noRoomOverflow);
+		const wrapped = createSettingsAwareStreamFn(Settings.isolated({}), base);
+		const stream = await wrapped(model, bigContext, { apiKey: "k" });
+		const events = await collect(stream);
+		expect(calls).toHaveLength(1);
+		expect(events.map(event => event.type)).toEqual(["start", "error"]);
+		expect((await stream.result()).errorMessage).toContain("1048000");
+	});
+
+	it("forwards an unrelated first-event error untouched", async () => {
+		const { fn: base, calls } = alwaysError("provider exploded");
+		const wrapped = createSettingsAwareStreamFn(Settings.isolated({}), base);
+		const stream = await wrapped(model, bigContext, { apiKey: "k" });
+		const events = await collect(stream);
+		expect(calls).toHaveLength(1);
+		expect(events.map(event => event.type)).toEqual(["start", "error"]);
+		expect((await stream.result()).errorMessage).toBe("provider exploded");
+	});
+
+	it("does not retry a reservation overflow on an aborted request", async () => {
+		const controller = new AbortController();
+		controller.abort();
+		const { fn: base, calls } = alwaysError(metaOverflow);
+		const wrapped = createSettingsAwareStreamFn(Settings.isolated({}), base);
+		const stream = await wrapped(model, bigContext, { apiKey: "k", signal: controller.signal });
+		const events = await collect(stream);
+		expect(calls).toHaveLength(1);
+		expect(events.map(event => event.type)).toEqual(["start", "error"]);
+	});
+
+	it("does not retry a reservation overflow that arrives after content", async () => {
+		const calls: Array<{ options?: SimpleStreamOptions }> = [];
+		const base: StreamFn = (_model, _context, options) => {
+			calls.push({ options });
+			const stream = new AssistantMessageEventStream();
+			stream.push({ type: "start", partial: message("stop") });
+			stream.push({ type: "text_start", contentIndex: 0, partial: message("stop") });
+			stream.push({ type: "error", reason: "error", error: message("error", metaOverflow) });
+			return stream;
+		};
+		const wrapped = createSettingsAwareStreamFn(Settings.isolated({}), base);
+		const events = await collect(await wrapped(model, bigContext, { apiKey: "k" }));
+		// Replaying after text reached the consumer would duplicate it: the error is final.
+		expect(calls).toHaveLength(1);
+		expect(events.map(event => event.type)).toEqual(["start", "text_start", "error"]);
+	});
+
+	it("hands over the provider's own result when its stream ends without a terminal event", async () => {
+		const base: StreamFn = () => {
+			const stream = new AssistantMessageEventStream();
+			stream.push({ type: "start", partial: message("stop") });
+			stream.end(message("stop"));
+			return stream;
+		};
+		const wrapped = createSettingsAwareStreamFn(Settings.isolated({}), base);
+		const stream = await wrapped(model, bigContext, { apiKey: "k" });
+		expect((await collect(stream)).map(event => event.type)).toEqual(["start"]);
+		expect((await stream.result()).stopReason).toBe("stop");
+	});
+
+	it("passes a provider's own repeated start events through untouched", async () => {
+		// A server-side fallback re-opens the message with a second `start`; only a retry's duplicate
+		// of the `start` already delivered may be dropped.
+		const base: StreamFn = () => {
+			const stream = new AssistantMessageEventStream();
+			stream.push({ type: "start", partial: message("stop") });
+			stream.push({ type: "start", partial: message("stop") });
+			stream.push({ type: "done", reason: "stop", message: message("stop") });
+			return stream;
+		};
+		const wrapped = createSettingsAwareStreamFn(Settings.isolated({}), base);
+		const events = await collect(await wrapped(model, bigContext, { apiKey: "k" }));
+		expect(events.map(event => event.type)).toEqual(["start", "start", "done"]);
+	});
+
+	it("pays no retry machinery when the fit never ran (model declares no window)", async () => {
+		const { fn: base, calls } = alwaysError(metaOverflow);
+		const wrapped = createSettingsAwareStreamFn(Settings.isolated({}), base);
+		const stream = await wrapped({ ...model, contextWindow: 0 }, bigContext, { apiKey: "k" });
+		const events = await collect(stream);
+		expect(calls).toHaveLength(1);
+		expect(events.map(event => event.type)).toEqual(["start", "error"]);
 	});
 });

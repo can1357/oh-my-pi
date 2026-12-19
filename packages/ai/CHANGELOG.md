@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added `AIError.parseOutputReservationOverflow`, which reads the provider-reported input, requested output and context window from an input-plus-output rejection ([#23473](https://github.com/can1357/oh-my-pi/pull/23473) by [@abilliontokens](https://github.com/abilliontokens)).
+
 ## [19.8.3] - 2026-12-19
 
 ### Breaking Changes

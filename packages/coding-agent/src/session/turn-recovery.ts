@@ -3076,10 +3076,18 @@ export class TurnRecovery {
 	 * model's usable window. The provider rejected the request for another
 	 * reason (e.g. a local server's memory guard saying "prompt too large"), so
 	 * compaction cannot help but a different model can.
+	 *
+	 * The fit check measures the input alone (`contextWindow - reserve`), so it
+	 * cannot see an output cap the provider counted against the same window.
+	 * When the provider reports an input-plus-output reservation overflow —
+	 * with its own exact counts — a fitting input therefore does not
+	 * contradict the rejection: the input plus the requested output cap is
+	 * what exceeded the window. Keep compaction's veto in that case.
 	 */
 	#overflowTextContradictedByFit(message: AssistantMessage, model: Model, contextWindow: number): boolean {
 		if (contextWindow <= 0) return false;
 		if (AIError.isUsageBackedContextOverflow(message, contextWindow)) return false;
+		if (AIError.parseOutputReservationOverflow(message.errorMessage) !== undefined) return false;
 		// Judge the text alone: a provider that attached the overflow flag itself keeps compaction.
 		const textEvidence = {
 			stopReason: message.stopReason,

@@ -353,6 +353,22 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 			false,
 		],
 		["overflow wording contradicting a fitting context", OMLX, {}, {}, model, true],
+		[
+			"input plus requested-output reservation overflow with a fitting input",
+			"400 The input (598135 tokens) plus the requested output (524288 tokens) exceeds the model's context window of 1048576 tokens. Reduce the input or the maximum output tokens. (type=invalid_request_error param=max_output_tokens code=context_length_exceeded)",
+			{},
+			{},
+			model,
+			false,
+		],
+		[
+			"prompt plus max-tokens reservation overflow with a fitting prompt",
+			"400 prompt (105522 tokens) + max tokens (25571) exceeds the context (131072)",
+			{},
+			{},
+			model,
+			false,
+		],
 		["overflow wording with an unknown window", OMLX, {}, {}, { ...model, contextWindow: 0 }, false],
 		[
 			"provider-flagged overflow without overflow wording",
