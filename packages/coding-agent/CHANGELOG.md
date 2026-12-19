@@ -124,6 +124,9 @@
 ### Changed
 
 - Model pickers show the list price of models a plan includes (the omp pass) struck through, marked "(included)"
+### Fixed
+
+- An offline session lease stays enrollable after the daemon connection drops. A daemon re-exec no longer fences the profile and stops every session in it from saving ([#23052](https://github.com/can1357/oh-my-pi/pull/23052) by [@nick-maderight](https://github.com/nick-maderight))
 
 ### Fixed
 
