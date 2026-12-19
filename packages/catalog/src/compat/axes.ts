@@ -393,6 +393,8 @@ export const AXES: Readonly<Record<string, AxisDef>> = {
 		shape: "scalar",
 		values: [true, false],
 	},
+	/** Tokens reserved when fitting a request's output cap against the advertised window. */
+	"output-fit-headway": { key: "outputFitHeadway", set: "catalog", shape: "scalar" },
 	/**
 	 * The model's input classifier refuses requests that reproduce assistant
 	 * reasoning as quoted text (`reasoning_extraction`), so reasoning must not

@@ -1,7 +1,14 @@
 import { describe, expect, it } from "bun:test";
 import type { StreamFn } from "@oh-my-pi/pi-agent-core";
-import { type Context, type Model, type SimpleStreamOptions, streamSimple } from "@oh-my-pi/pi-ai";
+import {
+	type AssistantMessage,
+	type Context,
+	type Model,
+	type SimpleStreamOptions,
+	streamSimple,
+} from "@oh-my-pi/pi-ai";
 import { AuthGatewayTunnel, AuthGatewayTunnelSocket } from "@oh-my-pi/pi-ai/auth-gateway";
+import { isContextOverflow } from "@oh-my-pi/pi-ai/error";
 import { TUNNEL_SUBPROTOCOL } from "@oh-my-pi/pi-ai/providers/delta-tunnel-frame";
 import { configureProviderStoreResponses } from "@oh-my-pi/pi-ai/providers/openai-responses-state";
 import type { FetchImpl } from "@oh-my-pi/pi-ai/types";
@@ -236,6 +243,49 @@ describe("createSettingsAwareStreamFn", () => {
 		expect(promptTokens + (fitted ?? Number.POSITIVE_INFINITY)).toBeLessThanOrEqual(1_000_000);
 		// A prompt that leaves room keeps the transport's own default.
 		expect(calls[1]?.options?.maxTokens).toBeUndefined();
+	});
+
+	it("reserves Bedrock Astra framing room and lets an opaque near-window 400 trigger compaction", async () => {
+		const model = getBundledModel("amazon-bedrock", "us.openai.gpt-6.3-astra");
+		const previous: AssistantMessage = {
+			role: "assistant",
+			api: model.api,
+			provider: model.provider,
+			model: model.id,
+			content: [{ type: "text", text: "Done." }],
+			timestamp: 1,
+			stopReason: "stop",
+			usage: {
+				input: 931_829,
+				output: 1_206,
+				totalTokens: 933_035,
+				cacheRead: 0,
+				cacheWrite: 0,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+			},
+		};
+		const realPromptTokens = 937_700;
+		const context: Context = {
+			messages: [
+				{ role: "user", content: "previous turn", timestamp: 0 },
+				previous,
+				{ role: "user", content: "x".repeat(4_500 * 4), timestamp: 2 },
+			],
+		};
+		const wrapped = createSettingsAwareStreamFn(Settings.isolated());
+		const result = await wrapped(model, context, {
+			apiKey: "test-token",
+			fetch: async (_url, init) => {
+				const body: { inferenceConfig: { maxTokens: number } } = await new Response(init?.body).json();
+				expect(realPromptTokens + body.inferenceConfig.maxTokens).toBeLessThan(1_048_576);
+				return Response.json(
+					{ message: "The model returned the following errors: The provided request is not valid" },
+					{ status: 400 },
+				);
+			},
+		}).result();
+		expect(result.errorStatus).toBe(400);
+		expect(isContextOverflow(result, model.contextWindow)).toBe(true);
 	});
 
 	it("fits the output cap at the called model's prices, not an earlier model's", () => {
