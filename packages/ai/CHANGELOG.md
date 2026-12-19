@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Clearing a provider's cached sticky sessions or usage reports no longer reads the whole cache, and clears every entry of a provider id that holds a character beyond U+FFFF (such as an emoji) ([#23366](https://github.com/can1357/oh-my-pi/pull/23366) by [@sjawhar](https://github.com/sjawhar))
+
 ## [19.8.3] - 2026-12-19
 
 ### Breaking Changes
