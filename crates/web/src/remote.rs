@@ -1,5 +1,5 @@
-//! Remote reader backends (Jina Reader, Firecrawl, Parallel): services that
-//! fetch a URL from their own servers.
+//! Remote reader backends (Jina Reader, Firecrawl, Parallel, Z.AI Web
+//! Reader): services that fetch a URL from their own servers.
 //!
 //! A wall refusing this host may let them in. This module builds their requests
 //! and parses their replies; the reader decides when to use them.
@@ -16,6 +16,10 @@ use crate::{
 const JINA_DEFAULT_BASE: &str = "https://r.jina.ai";
 const FIRECRAWL_DEFAULT_BASE: &str = "https://api.firecrawl.dev/v2";
 const PARALLEL_DEFAULT_BASE: &str = "https://api.parallel.ai";
+const ZAI_DEFAULT_BASE: &str = "https://api.z.ai";
+/// Web Reader path on a Z.AI host (`api.z.ai`, mainland `open.bigmodel.cn`):
+/// <https://docs.z.ai/api-reference/tools/web-reader>.
+const ZAI_READER_PATH: &str = "/api/paas/v4/reader";
 /// Jina answers this much at most; a larger reply is cut and rejected.
 const JINA_MAX_BYTES: usize = 2 * 1024 * 1024;
 /// API replies carrying a whole page as JSON.
@@ -34,15 +38,19 @@ pub enum Kind {
 	Firecrawl,
 	/// Parallel `/v1/extract`; needs a key.
 	Parallel,
+	/// Z.AI Web Reader (`/api/paas/v4/reader`) on a GLM model's key and host;
+	/// needs a key.
+	Zai,
 }
 
 impl Kind {
-	/// Parse a backend name (`jina`, `firecrawl`, `parallel`).
+	/// Parse a backend name (`jina`, `firecrawl`, `parallel`, `zai`).
 	pub fn parse(name: &str) -> Option<Self> {
 		match name {
 			"jina" => Some(Self::Jina),
 			"firecrawl" => Some(Self::Firecrawl),
 			"parallel" => Some(Self::Parallel),
+			"zai" => Some(Self::Zai),
 			_ => None,
 		}
 	}
@@ -53,6 +61,7 @@ impl Kind {
 			Self::Jina => "jina",
 			Self::Firecrawl => "firecrawl",
 			Self::Parallel => "parallel",
+			Self::Zai => "zai",
 		}
 	}
 }
@@ -62,10 +71,12 @@ impl Kind {
 pub struct Backend {
 	/// Which service.
 	pub kind:     Kind,
-	/// API key; Firecrawl and Parallel are skipped without one.
+	/// API key; Firecrawl, Parallel and Z.AI are skipped without one.
 	pub api_key:  Option<String>,
 	/// Self-hosted or proxy base URL replacing the service default.
 	pub base_url: Option<String>,
+	/// Extra request headers; a header the request sets itself keeps its value.
+	pub headers:  Vec<(String, String)>,
 }
 
 fn base<'a>(backend: &'a Backend, default: &'a str) -> &'a str {
@@ -150,7 +161,7 @@ fn key(backend: &Backend) -> Option<&str> {
 /// The request asking `backend` to read `target`, or `None` when the backend
 /// lacks a key it needs or the target is not a plain http(s) URL.
 pub fn request(backend: &Backend, target: &Url) -> Option<Request> {
-	match backend.kind {
+	let mut request = match backend.kind {
 		Kind::Jina if plain_target(target) => {
 			let mut headers = vec![
 				("Accept".to_owned(), "text/markdown".to_owned()),
@@ -159,7 +170,7 @@ pub fn request(backend: &Backend, target: &Url) -> Option<Request> {
 			if let Some(key) = key(backend) {
 				headers.push(("Authorization".to_owned(), format!("Bearer {key}")));
 			}
-			Some(Request {
+			Request {
 				url: format!("{}/{target}", base(backend, JINA_DEFAULT_BASE)),
 				method: "GET".to_owned(),
 				headers,
@@ -167,19 +178,34 @@ pub fn request(backend: &Backend, target: &Url) -> Option<Request> {
 				max_bytes: JINA_MAX_BYTES,
 				purpose: Purpose::Remote,
 				retry: Retry::None,
-			})
+			}
 		},
-		Kind::Firecrawl if plain_target(target) => Some(json_request(
+		Kind::Firecrawl if plain_target(target) => json_request(
 			firecrawl_endpoint(backend)?,
 			vec![("Authorization".to_owned(), format!("Bearer {}", key(backend)?))],
 			&json!({ "url": target.as_str(), "formats": ["markdown"] }),
 			// Firecrawl marks 408, 429 and 5xx retryable; one quick retry before
 			// the next reader.
 			Retry::Transient,
-		)),
-		Kind::Parallel => parallel_request(backend, target, "Extract the main content"),
-		_ => None,
+		),
+		Kind::Parallel => parallel_request(backend, target, "Extract the main content")?,
+		Kind::Zai if plain_target(target) => json_request(
+			format!("{}{ZAI_READER_PATH}", base(backend, ZAI_DEFAULT_BASE)),
+			vec![("Authorization".to_owned(), format!("Bearer {}", key(backend)?))],
+			// Fresh, like Jina's `X-No-Cache`.
+			&json!({ "url": target.as_str(), "return_format": "markdown", "no_cache": true }),
+			// A refusal (429 for an exhausted balance or plan) goes to the next
+			// reader instead of being repeated.
+			Retry::None,
+		),
+		_ => return None,
+	};
+	for (name, value) in &backend.headers {
+		if header(&request.headers, name).is_none() {
+			request.headers.push((name.clone(), value.clone()));
+		}
 	}
+	Some(request)
 }
 
 /// Ask Parallel for excerpts matching a site-specific extraction objective.
@@ -221,6 +247,7 @@ pub fn parse(kind: Kind, response: &Response) -> Option<String> {
 		Kind::Jina => jina(&text)?,
 		Kind::Firecrawl => firecrawl(&serde_json::from_str(&text).ok()?)?,
 		Kind::Parallel => parallel(&serde_json::from_str(&text).ok()?)?,
+		Kind::Zai => zai(&serde_json::from_str(&text).ok()?)?,
 	};
 	let content = content.trim();
 	if !strategy::longer_than(content, MIN_CONTENT_CHARS) || wall::is_block_page(content) {
@@ -290,12 +317,25 @@ fn parallel(payload: &Value) -> Option<String> {
 		.map(str::to_owned)
 }
 
+/// Z.AI's `reader_result.content`; an error envelope carries none.
+fn zai(payload: &Value) -> Option<String> {
+	payload
+		.pointer("/reader_result/content")
+		.and_then(Value::as_str)
+		.map(str::to_owned)
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;
 
 	fn backend(kind: Kind, key: Option<&str>, base: Option<&str>) -> Backend {
-		Backend { kind, api_key: key.map(str::to_owned), base_url: base.map(str::to_owned) }
+		Backend {
+			kind,
+			api_key: key.map(str::to_owned),
+			base_url: base.map(str::to_owned),
+			headers: Vec::new(),
+		}
 	}
 
 	fn reply(body: &str) -> Response {
@@ -365,5 +405,61 @@ mod tests {
 
 		let extract = json!({ "results": [{ "url": "https://x.test/post", "excerpts": ["", PROSE], "full_content": "x" }] });
 		assert_eq!(parse(Kind::Parallel, &reply(&extract.to_string())).as_deref(), Some(PROSE));
+	}
+
+	#[test]
+	fn zai_reads_on_the_given_host_with_its_key() {
+		let target = Url::parse("https://x.test/post").unwrap();
+		assert!(request(&backend(Kind::Zai, None, None), &target).is_none());
+		let international = request(&backend(Kind::Zai, Some("k"), None), &target).unwrap();
+		assert_eq!(international.url, "https://api.z.ai/api/paas/v4/reader");
+		assert_eq!(header(&international.headers, "authorization"), Some("Bearer k"));
+		let body: Value = serde_json::from_slice(international.body.as_deref().unwrap()).unwrap();
+		assert_eq!(
+			body,
+			json!({ "url": "https://x.test/post", "return_format": "markdown", "no_cache": true })
+		);
+		let mainland =
+			request(&backend(Kind::Zai, Some("k"), Some("https://open.bigmodel.cn/")), &target)
+				.unwrap();
+		assert_eq!(mainland.url, "https://open.bigmodel.cn/api/paas/v4/reader");
+	}
+
+	#[test]
+	fn extra_headers_never_replace_the_request_s_own() {
+		let mut zai = backend(Kind::Zai, Some("k"), None);
+		zai.headers = vec![
+			("X-Proxy-Token".to_owned(), "proxy".to_owned()),
+			("authorization".to_owned(), "Bearer configured".to_owned()),
+		];
+		let request = request(&zai, &Url::parse("https://x.test/post").unwrap()).unwrap();
+		assert_eq!(header(&request.headers, "x-proxy-token"), Some("proxy"));
+		let authorizations: Vec<&str> = request
+			.headers
+			.iter()
+			.filter(|(name, _)| name.eq_ignore_ascii_case("authorization"))
+			.map(|(_, value)| value.as_str())
+			.collect();
+		assert_eq!(authorizations, ["Bearer k"]);
+	}
+
+	#[test]
+	fn zai_replies() {
+		// `ReaderResponse` shape from https://docs.z.ai/api-reference/tools/web-reader.
+		let read = json!({
+			"id": "20251215101559c2a7c3c0a0b54c3b",
+			"created": 1765764959,
+			"request_id": "20251215101559c2a7c3c0a0b54c3b",
+			"reader_result": {
+				"title": "Post",
+				"description": "A post",
+				"url": "https://x.test/post",
+				"content": PROSE,
+				"metadata": { "keywords": "post" },
+			},
+		});
+		assert_eq!(parse(Kind::Zai, &reply(&read.to_string())).as_deref(), Some(PROSE));
+		let refused = json!({ "error": { "code": "1113", "message": "Insufficient balance or no resource package. Please recharge." } });
+		assert_eq!(parse(Kind::Zai, &reply(&refused.to_string())), None);
 	}
 }

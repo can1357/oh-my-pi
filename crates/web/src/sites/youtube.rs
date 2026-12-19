@@ -311,6 +311,7 @@ mod tests {
 			kind:     remote::Kind::Parallel,
 			api_key:  Some("parallel-token".into()),
 			base_url: Some("https://parallel.test".into()),
+			headers:  Vec::new(),
 		});
 		setup
 			.settings

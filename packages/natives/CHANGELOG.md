@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added the `zai` remote reader kind (Z.AI Web Reader) and per-backend `headers` to `ReaderRemoteBackend` ([#22134](https://github.com/can1357/oh-my-pi/pull/22134) by [@abilliontokens](https://github.com/abilliontokens))
+
 ### Fixed
 
 - Fixed `renderHtml` and `Reader` crashing or dropping text on nested emphasis around a symbol, such as Telegram's `Core<i><b>™</b></i> i9` ([#23479](https://github.com/can1357/oh-my-pi/issues/23479)).

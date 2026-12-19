@@ -14,6 +14,8 @@ describe("hosted web search follows model lineage and transport", () => {
 		["gpt-5.6-sol", "openai-completions", undefined],
 		["gpt-4o", "openai-responses", undefined],
 		["claude-3-5-haiku", "anthropic-messages", undefined],
+		// Z.AI search follows the provider: a GLM model behind another host keeps its key off Z.AI.
+		["glm-5.3", "openai-completions", undefined],
 	])("%s on a custom %s proxy grants %p", (id, api, grounding) => {
 		expect(proxy(id, api).webSearch).toBe(grounding);
 	});
