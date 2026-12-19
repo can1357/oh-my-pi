@@ -175,6 +175,7 @@ fn strip_package_noise(ctx: &MinimizerCtx<'_>, input: &str, exit_code: i32) -> S
 	// 'audited N packages' strip cannot eat the combined 'added…audited'
 	// summary.
 	let mut kept_install_summary = false;
+	let mut lower = String::new();
 	for line in input.lines() {
 		let trimmed = line.trim();
 		if trimmed.is_empty() {
@@ -185,8 +186,11 @@ fn strip_package_noise(ctx: &MinimizerCtx<'_>, input: &str, exit_code: i32) -> S
 			continue;
 		}
 		previous_blank = false;
+		lower.clear();
+		lower.push_str(trimmed);
+		lower.make_ascii_lowercase();
 
-		if is_js_program(ctx.program) && is_js_install_summary(&trimmed.to_ascii_lowercase()) {
+		if is_js_program(ctx.program) && is_js_install_summary(&lower) {
 			if kept_install_summary {
 				continue;
 			}
@@ -196,7 +200,7 @@ fn strip_package_noise(ctx: &MinimizerCtx<'_>, input: &str, exit_code: i32) -> S
 			continue;
 		}
 
-		if is_noise_line(ctx, trimmed, exit_code) {
+		if is_noise_line(ctx, trimmed, &lower, exit_code) {
 			continue;
 		}
 		out.push_str(line.trim_end());
@@ -388,9 +392,8 @@ fn push_unique_row(rows: &mut Vec<String>, seen: &mut HashSet<String>, row: Stri
 	}
 }
 
-fn is_noise_line(ctx: &MinimizerCtx<'_>, line: &str, exit_code: i32) -> bool {
-	let lower = line.to_ascii_lowercase();
-
+/// `lower` is `line` ASCII-lowercased.
+fn is_noise_line(ctx: &MinimizerCtx<'_>, line: &str, lower: &str, exit_code: i32) -> bool {
 	// Strip: "found 0 vulnerabilities" (non-actionable success noise)
 	if lower.contains("found 0 vulnerabilities") {
 		return true;
@@ -416,13 +419,13 @@ fn is_noise_line(ctx: &MinimizerCtx<'_>, line: &str, exit_code: i32) -> bool {
 		return false;
 	}
 
-	if is_package_lock_command(ctx) && is_lock_summary_line(&lower) {
+	if is_package_lock_command(ctx) && is_lock_summary_line(lower) {
 		return false;
 	}
-	is_generic_progress(line, &lower)
-		|| is_js_package_noise(ctx.program, line, &lower)
-		|| is_python_package_noise(ctx, line, &lower)
-		|| is_ruby_php_brew_noise(ctx.program, line, &lower)
+	is_generic_progress(line, lower)
+		|| is_js_package_noise(ctx.program, line, lower)
+		|| is_python_package_noise(ctx, line, lower)
+		|| is_ruby_php_brew_noise(ctx.program, line, lower)
 }
 
 fn compact_package_lock_output(ctx: &MinimizerCtx<'_>, input: &str) -> String {
