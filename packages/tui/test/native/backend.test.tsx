@@ -18,7 +18,7 @@ import {
 } from "@oh-my-pi/pi-tui";
 import { CONPTY_CHUNK_BYTES } from "@oh-my-pi/pi-tui/driver/output/sink";
 import { parseTspApc } from "@oh-my-pi/pi-tui/native/apc";
-import { NativeBackend, RESYNC_INTERVAL_MS } from "@oh-my-pi/pi-tui/native/backend";
+import { NativeBackend, RESYNC_INTERVAL_MS, STALLED_ACK_MS } from "@oh-my-pi/pi-tui/native/backend";
 import { registerBlob } from "@oh-my-pi/pi-tui/native/blobs";
 import { installNativeStylesheet } from "@oh-my-pi/pi-tui/native/stylesheets";
 import { BLOB_REPLY_MS, TspConnection } from "@oh-my-pi/pi-tui/native/connection";
@@ -1143,7 +1143,7 @@ describe("native pacing and transport", () => {
 
 	it("echoes a key typed while a split redraw is in flight once the split is out", async () => {
 		const replace = signal(false);
-		const block = "界".repeat(3 * 1024 * 1024);
+		const block = "界".repeat(72 * 1024);
 		const big = ["a", "b", "c"].map(key => <text key={key}>{block}</text>);
 		const { h } = await stalled(() => (replace() ? big : []));
 		const sent = h.frames();
@@ -1158,6 +1158,56 @@ describe("native pacing and transport", () => {
 		h.settle();
 		expect(h.frames()).toBe(sent + 3);
 		expect(h.doc().shape("dock")).toEqual([{ k: "editor", p: { text: "h" } }]);
+	});
+
+	it("holds an ordinary update behind stalled output even when the outstanding ack times out", async () => {
+		const text = signal("before");
+		const h = await mount(() => ({ main: <text>{text}</text> }), { credits: 1, autoAck: false });
+		h.tern.ackAll();
+		h.run(() => text.set("unacknowledged"));
+		const sent = h.frames();
+		h.run(() => text.set("held"));
+		expect(h.frames()).toBe(sent);
+		const resumes: (() => void)[] = [];
+		h.connection.driver.deferOutput = resume => {
+			resumes.push(resume);
+			return true;
+		};
+		h.clock.advance(STALLED_ACK_MS);
+		h.run(() => text.set("latest"));
+		expect(h.frames()).toBe(sent);
+		expect(resumes).toHaveLength(1);
+		delete h.connection.driver.deferOutput;
+		resumes[0]!();
+		h.settle();
+		expect(h.frames()).toBe(sent + 1);
+		expect(h.doc().tree("main/0").p).toEqual({ text: "latest" });
+	});
+
+	it("coalesces lost chunks and new transcript updates behind a slow output queue", async () => {
+		const text = signal("before");
+		const h = await mount(() => ({ main: <text>{text}</text> }), { credits: 1 });
+		const sent = h.frames();
+		const resumes: (() => void)[] = [];
+		h.connection.driver.deferOutput = resume => {
+			resumes.push(resume);
+			return true;
+		};
+		const lost = { ev: "error", msg: "chunked f message dropped: timed out" } as const;
+		h.fire(lost);
+		h.run(() => text.set("during"));
+		h.clock.advance(6000);
+		h.fire(lost);
+		h.run(() => text.set("latest"));
+		expect(h.frames()).toBe(sent);
+		expect(resumes).toHaveLength(1);
+		delete h.connection.driver.deferOutput;
+		resumes[0]!();
+		h.settle();
+		h.clock.advance(RESYNC_INTERVAL_MS);
+		h.settle();
+		expect(h.frames()).toBe(sent + 1);
+		expect(h.doc().shape("main")).toEqual([{ k: "text", p: { text: "latest" } }]);
 	});
 
 	it("describes the surface again in place when the terminal loses a frame, at most once an interval", async () => {
@@ -1224,7 +1274,7 @@ describe("native pacing and transport", () => {
 
 	it("redraws a large replacement transcript in UTF-8-bounded frames", async () => {
 		const replace = signal(false);
-		const block = "界".repeat(3 * 1024 * 1024);
+		const block = "界".repeat(72 * 1024);
 		const old = (
 			<card key="old" ref={settle}>
 				<text>Old chat</text>
@@ -1249,7 +1299,7 @@ describe("native pacing and transport", () => {
 		h.tern.ackAll();
 		h.run(() => replace.set(true));
 		expect(frameSizes()).toHaveLength(1);
-		expect(Math.max(...frameSizes())).toBeLessThanOrEqual(24 * 1024 * 1024);
+		expect(Math.max(...frameSizes())).toBeLessThanOrEqual(512 * 1024);
 
 		// Retention can remove both a queued insertion anchor and a row about to be deleted.
 		const doc = h.doc();
@@ -1263,7 +1313,7 @@ describe("native pacing and transport", () => {
 		h.tern.ackAll();
 		h.settle();
 		expect(frameSizes()).toHaveLength(2);
-		expect(Math.max(...frameSizes())).toBeLessThanOrEqual(24 * 1024 * 1024);
+		expect(Math.max(...frameSizes())).toBeLessThanOrEqual(512 * 1024);
 		expect(doc.tree("main").c?.map(node => node.id)).toEqual(["main/a", "main/b", "main/c"]);
 	});
 
