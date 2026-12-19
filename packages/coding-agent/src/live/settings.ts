@@ -175,6 +175,33 @@ export const cfgLiveSleepPrevention = register({
 	},
 });
 
+export const cfgLiveIdleStopMinutes = register({
+	id: "live.idleStopMinutes",
+	type: "number",
+	default: 10,
+	validate: raw => {
+		if (typeof raw === "number" && raw < 0) {
+			throw new Error(`Invalid live.idleStopMinutes: expected 0 or more minutes, got ${raw}.`);
+		}
+	},
+	ui: {
+		tab: "providers",
+		group: "Services",
+		label: "Live Idle Stop",
+		description:
+			"End a live call whose audio runs on this machine or a Tern viewer after this many minutes without speech or agent work (a muted call still bills by the minute); 0 keeps calls open until you end them",
+		options: [
+			{ value: "0", label: "Never" },
+			{ value: "2", label: "2 minutes" },
+			{ value: "5", label: "5 minutes" },
+			{ value: "10", label: "10 minutes" },
+			{ value: "15", label: "15 minutes" },
+			{ value: "30", label: "30 minutes" },
+			{ value: "60", label: "1 hour" },
+		],
+	},
+});
+
 /** The host devices the live settings name; unset fields are the system defaults. */
 export function liveHostDeviceChoice(scope: ScopeLike): HostDeviceChoice {
 	const inputDevice = cfgLiveInputDevice.get(scope)?.trim();

@@ -240,11 +240,15 @@ fn raw_text(rows: &str) -> String {
 impl Body<'_> {
 	fn operation(self) -> Operation {
 		match self {
-			Self::Replace { anchor, added, all } => Operation {
-				pattern_text: raw_text(anchor),
-				rewrite: OperationRewrite::Explicit { text: raw_text(added) },
-				all,
-				delete: added.is_empty(),
+			Self::Replace { anchor, added, all } => {
+				let pattern_text = raw_text(anchor);
+				let added = unspaced(&pattern_text, added);
+				Operation {
+					rewrite: OperationRewrite::Explicit { text: raw_text(added) },
+					pattern_text,
+					all,
+					delete: added.is_empty(),
+				}
 			},
 			Self::Insert { anchor, added, at } => {
 				let mut text = String::with_capacity(added.len() + usize::from(!added.ends_with('\n')));
@@ -279,6 +283,33 @@ enum Pass {
 /// them too.
 fn action_rows<'a>(rows: &mut Cursor<'a>, pass: Pass) -> &'a str {
 	rows.take(|row| header(row).is_none() && !(pass == Pass::Inline && end_patch(row)))
+}
+
+/// Replacement rows `added` less the blank rows ending them beyond those
+/// ending the decoded Find `find`: the model's spacing before the next header
+/// or the end, not new text. One row stays (a lone blank row replaces with a
+/// blank line), and all of them stay when they are the replacement's only
+/// change from its Find.
+fn unspaced<'a>(find: &str, added: &'a str) -> &'a str {
+	let blank = |row: &str| row.trim().is_empty();
+	let rows = added.lines().count();
+	let spacing = added
+		.lines()
+		.rev()
+		.take_while(|row| blank(row))
+		.count()
+		.saturating_sub(find.rsplit('\n').take_while(|row| blank(row)).count())
+		.min(rows.saturating_sub(1));
+	if spacing == 0 {
+		return added;
+	}
+	let end = added
+		.split_inclusive('\n')
+		.take(rows - spacing)
+		.map(str::len)
+		.sum();
+	let kept = &added[..end];
+	if raw_text(kept) == find { added } else { kept }
 }
 
 /// Consume one file's complete operations. Leave the following file header
