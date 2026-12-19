@@ -75,6 +75,42 @@ def _open_tmp_path_for_slot_traversal(tmp_path: Path) -> None:
         cursor = cursor.parent
 
 
+# The local upstreams that tests make in `tmp_path`; robomp's own remotes are on GitHub.
+_TEST_UPSTREAMS = ("upstream.git", "partial-upstream.git", "origin.git", "release-origin.git")
+
+
+@pytest.fixture(autouse=True)
+def _git_trusts_the_pool_git_users_repositories(
+    _open_tmp_path_for_slot_traversal: None,
+    tmp_path: Path,
+    tmp_path_factory: pytest.TempPathFactory,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """As root on Linux, robomp runs its git in a pool as uid 1999, which then
+    owns the pool (`robomp.git_ops.pool_git_identity`), and git reads a
+    repository that another user owns only where it is told to trust it:
+
+    - That user reads the tests' local upstreams, which are root's: the
+      system config, which its git reads, names them in `safe.directory`, and
+      nothing else.
+    - Root's git reads that user's pools and the checkouts registered in them:
+      the tests read them with root's git, and run robomp without a slot,
+      which robomp as root never does (`robomp.queue`). Git run as root
+      trusts what the `SUDO_UID` user owns, as under `sudo`.
+    """
+    from robomp.git_ops import POOL_GIT_UID, pool_git_identity
+
+    if not pool_git_identity():
+        return
+    config = tmp_path_factory.mktemp("pool-git-system-config") / "gitconfig"
+    config.parent.chmod(0o755)
+    entries = "".join(f'\tdirectory = "{tmp_path / name}"\n' for name in _TEST_UPSTREAMS)
+    config.write_text(f"[safe]\n{entries}", encoding="utf-8")
+    config.chmod(0o644)
+    monkeypatch.setenv("GIT_CONFIG_SYSTEM", str(config))
+    monkeypatch.setenv("SUDO_UID", str(POOL_GIT_UID))
+
+
 def _baseline_env(tmp_path: Path) -> dict[str, str]:
     return {
         # Orchestrator-mode: no PAT in this container; talk to gh-proxy instead.

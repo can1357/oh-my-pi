@@ -9,6 +9,7 @@ import stat
 import subprocess
 import tempfile
 import threading
+from collections.abc import Iterator
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -40,6 +41,7 @@ from robomp.sandbox import (
     _slot_pids,
     _slot_subprocess_kwargs,
     _sweep_slot_tmp,
+    _unregister_worktree,
     make_branch,
     rename_workspace_branch,
     workspace_key,
@@ -337,14 +339,16 @@ def test_rename_workspace_branch_surfaces_git_failure(tmp_path: Path) -> None:
 def test_delete_bad_refs_removes_worktree_holding_the_ref(tmp_path: Path) -> None:
     """When a bad-object ref is still checked out by a worktree, the worktree's
     stale ``HEAD`` keeps fetch failing even after ``update-ref -d`` succeeds.
-    The repair MUST also tear down that worktree before deleting the ref."""
+    The repair MUST also tear down that worktree before deleting the ref. The
+    pool and the checkout are where robomp puts them: as root, the pool-git
+    user cannot delete the checkout (its slot's, root's here), so robomp does."""
     from robomp.git_ops import _delete_bad_refs
 
-    pool = tmp_path / "pool"
+    pool = tmp_path / "workspaces" / "_pool" / "octo__widget"
     _init_worktree_repo(pool, "main")
 
     # Create a worktree on `farm/badhex/bad-branch`.
-    work_dir = tmp_path / "worktree"
+    work_dir = tmp_path / "workspaces" / "octo__widget__1" / "repo"
     subprocess.run(
         ["git", "worktree", "add", "-b", "farm/badhex/bad-branch", str(work_dir), "main"],
         cwd=str(pool),
@@ -410,6 +414,92 @@ def test_ensure_workspace_creates_worktree(tmp_path: Path, upstream_repo: Path) 
     assert ws.context_dir.is_dir()
     assert ws.repro_dir.is_dir()
     assert ws.artifacts_dir.is_dir()
+
+
+def _upstream(repo_dir: Path) -> str:
+    """The checked-out branch's upstream, as the slot's git reads it from the pool's config."""
+    return subprocess.run(
+        ["git", "-C", str(repo_dir), "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}"],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip()
+
+
+def test_new_workspace_branch_tracks_the_branch_it_starts_from(tmp_path: Path, upstream_repo: Path) -> None:
+    """On `main`, `git worktree add -b <branch> <dir> origin/main` set that
+    upstream. Robomp's own config turns it off for its pool git, so the slot
+    sets it in the pool's config; the resumed workspace keeps it."""
+    mgr = SandboxManager(tmp_path / "workspaces")
+    issue = {
+        "repo": "octo/widget",
+        "number": 42,
+        "title": "t",
+        "clone_url": str(upstream_repo),
+        "default_branch": "main",
+        "author_name": "robomp-bot",
+        "author_email": "robomp-bot@example.invalid",
+    }
+
+    ws = mgr.ensure_workspace(**issue)
+    assert _upstream(ws.repo_dir) == "origin/main"
+
+    resumed = mgr.ensure_workspace(**issue)
+    assert _upstream(resumed.repo_dir) == "origin/main"
+
+
+def test_release_workspace_branch_tracks_the_remote_default_branch(tmp_path: Path, upstream_repo: Path) -> None:
+    """The pool git's `git worktree add -B main <dir> origin/main` sets no
+    upstream; the slot's `git checkout -B main origin/main` does."""
+    mgr = SandboxManager(tmp_path / "workspaces")
+    workspace = mgr.ensure_release_workspace(
+        repo="octo/widget",
+        clone_url=str(upstream_repo),
+        default_branch="main",
+        tag="v1.2.3",
+        author_name="robomp-bot",
+        author_email="robomp-bot@example.invalid",
+    )
+
+    assert _upstream(workspace.repo_dir) == "origin/main"
+
+
+def test_sandbox_manager_refuses_a_root_others_can_write_when_it_starts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Running as root, robomp checks its root once when it starts, so a bad
+    root fails at boot, not at each git robomp runs there."""
+    root = tmp_path / "workspaces"
+    root.mkdir()
+    root.chmod(0o757)
+    monkeypatch.setattr(os, "geteuid", lambda: 0)
+
+    with pytest.raises(RuntimeError, match="must not be writable by others"):
+        SandboxManager(root)
+
+
+def test_unregister_worktree_reads_git_stderr_in_the_c_locale(
+    tmp_path: Path, upstream_repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`is not a working tree` is git's English message: a translated git
+    under the deployment's locale must not turn "nothing to drop" into an
+    error."""
+    mgr = SandboxManager(tmp_path / "workspaces")
+    pool = mgr.ensure_clone(repo="octo/widget", clone_url=str(upstream_repo), default_branch="main")
+    checkout = mgr.workspace_root("octo/widget", 1) / "repo"
+    monkeypatch.setenv("LC_ALL", "de_DE.UTF-8")
+    locales: list[str | None] = []
+
+    def git_in_its_locale(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        locale = kwargs["env"].get("LC_ALL")  # type: ignore[attr-defined]
+        locales.append(locale)
+        stderr = f"fatal: '{checkout}' is not a working tree\n" if locale == "C" else "fatal: kein Arbeitsverzeichnis\n"
+        return subprocess.CompletedProcess(cmd, 128, "", stderr)
+
+    monkeypatch.setattr("robomp.sandbox._safe_run", git_in_its_locale)
+
+    assert _unregister_worktree(pool, checkout).returncode == 0
+    assert locales == ["C"]
 
 
 def test_release_workspace_resets_to_remote_main_and_uses_tag_session(
@@ -1199,6 +1289,8 @@ def test_ensure_workspace_existing_branch_starts_from_remote_head(tmp_path: Path
 
     assert ws.branch == branch
     assert (ws.repo_dir / "README.md").read_text(encoding="utf-8") == "from pr branch\n"
+    # As `main`'s `git worktree add -b <branch> <dir> origin/<branch>` set it.
+    assert _upstream(ws.repo_dir) == f"origin/{branch}"
 
 
 def test_remove_workspace(tmp_path: Path, upstream_repo: Path) -> None:
@@ -1218,7 +1310,7 @@ def test_remove_workspace(tmp_path: Path, upstream_repo: Path) -> None:
     assert not ws.root.exists()
 
 
-def test_remove_workspace_prunes_pool_after_failed_worktree_remove(
+def test_remove_workspace_unregisters_after_failed_worktree_remove(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     mgr = SandboxManager(tmp_path)
@@ -1229,14 +1321,15 @@ def test_remove_workspace_prunes_pool_after_failed_worktree_remove(
     pool = mgr.pool_path("o/r")
     pool.mkdir(parents=True, exist_ok=True)
     (pool / ".git").mkdir(exist_ok=True)  # mark as a real git pool for the cleanup gate
+    unregister = ["git", "worktree", "remove", "--force", "--force", str(repo_dir)]
 
     calls: list[tuple[list[str], object]] = []
 
     def fake_safe_run(cmd, **k):
         calls.append((list(cmd), k.get("cwd")))
         # The `worktree remove` "times out" (124) and does NOT delete repo_dir,
-        # so the code must fall back to rmtree + prune. `prune` succeeds (0).
-        if cmd[:3] == ["git", "worktree", "remove"]:
+        # so the code must fall back to rmtree + dropping the registration (0).
+        if cmd[:3] == ["git", "worktree", "remove"] and cmd != unregister:
             return subprocess.CompletedProcess(cmd, 124, "", "timed out")
         return subprocess.CompletedProcess(cmd, 0, "", "")
 
@@ -1245,26 +1338,24 @@ def test_remove_workspace_prunes_pool_after_failed_worktree_remove(
     mgr.remove_workspace(repo="o/r", number=7)
 
     cmds = [c for c, _ in calls]
-    # The dangling registration must have been pruned, in the correct pool.
-    assert ["git", "worktree", "prune"] in cmds, (
-        "remove_workspace did not prune pool metadata after a failed worktree remove"
-    )
-    prune_idx = next(i for i, (c, _) in enumerate(calls) if c == ["git", "worktree", "prune"])
-    assert calls[prune_idx][1] == pool, "prune did not run in the repo's pool dir"
-    # And the remove was attempted first (ordering: remove before prune).
+    # The dangling registration must have been dropped, in the correct pool.
+    assert unregister in cmds, "remove_workspace did not drop the pool's registration after a failed worktree remove"
+    unregister_idx = cmds.index(unregister)
+    assert calls[unregister_idx][1] == pool, "the registration was not dropped in the repo's pool dir"
+    # And the remove was attempted first (ordering: remove before dropping it).
     remove_idx = next(i for i, (c, _) in enumerate(calls) if c[:3] == ["git", "worktree", "remove"])
-    assert remove_idx < prune_idx
+    assert remove_idx < unregister_idx
     # The real checkout dir was cleaned up.
     assert not repo_dir.exists()
 
 
-def test_remove_workspace_prunes_when_failed_remove_already_deleted_checkout(
+def test_remove_workspace_unregisters_when_failed_remove_already_deleted_checkout(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # The reviewer's case: `git worktree remove` deletes the checkout dir but is
     # killed (124) before clearing the pool's worktree registration. `repo_dir`
     # is gone by the time we check, so a guard on `repo_dir.exists()` would skip
-    # the prune and leave dangling metadata; guarding on the return code must not.
+    # dropping it and leave dangling metadata; guarding on the return code must not.
     mgr = SandboxManager(tmp_path)
     ws_root = mgr.workspace_root("o/r", 9)
     repo_dir = ws_root / "repo"
@@ -1272,12 +1363,13 @@ def test_remove_workspace_prunes_when_failed_remove_already_deleted_checkout(
     pool = mgr.pool_path("o/r")
     pool.mkdir(parents=True, exist_ok=True)
     (pool / ".git").mkdir(exist_ok=True)  # mark as a real git pool for the cleanup gate
+    unregister = ["git", "worktree", "remove", "--force", "--force", str(repo_dir)]
 
     calls: list[tuple[list[str], object]] = []
 
     def fake_safe_run(cmd, **k):
         calls.append((list(cmd), k.get("cwd")))
-        if cmd[:3] == ["git", "worktree", "remove"]:
+        if cmd[:3] == ["git", "worktree", "remove"] and cmd != unregister:
             # Simulate git deleting the checkout, then dying before it could
             # unregister the worktree from the pool.
             repo_dir.rmdir()
@@ -1289,11 +1381,8 @@ def test_remove_workspace_prunes_when_failed_remove_already_deleted_checkout(
     mgr.remove_workspace(repo="o/r", number=9)
 
     cmds = [c for c, _ in calls]
-    assert ["git", "worktree", "prune"] in cmds, (
-        "prune was skipped after a failed remove that had already deleted the checkout"
-    )
-    prune_idx = next(i for i, (c, _) in enumerate(calls) if c == ["git", "worktree", "prune"])
-    assert calls[prune_idx][1] == pool, "prune did not run in the repo's pool dir"
+    assert unregister in cmds, "the registration was kept after a failed remove that had already deleted the checkout"
+    assert calls[cmds.index(unregister)][1] == pool, "the registration was not dropped in the repo's pool dir"
 
 
 def test_redact_credentials_strips_userinfo() -> None:
@@ -1646,7 +1735,7 @@ def test_fetch_ref_backfills_missing_blobs_into_partial_clone(tmp_path: Path) ->
     proxy transport — has no PAT and dies. ``fetch_ref`` MUST materialize
     every reachable blob so the checkout never hits the lazy path."""
     upstream = _partial_clone_upstream(tmp_path)
-    pool = tmp_path / "pool"
+    pool = tmp_path / "workspaces" / "_pool" / "octo__widget"  # where robomp keeps its pools
     _git(
         [
             "clone",
@@ -1715,7 +1804,7 @@ def test_fetch_pr_head_backfills_missing_blobs_into_partial_clone(tmp_path: Path
     path: ``fetch_pr_head`` precedes ``git worktree add --detach FETCH_HEAD``
     and so MUST eagerly fetch blobs reachable from the PR head."""
     upstream = _partial_clone_upstream(tmp_path)
-    pool = tmp_path / "pool"
+    pool = tmp_path / "workspaces" / "_pool" / "octo__widget"  # where robomp keeps its pools
     _git(
         [
             "clone",
@@ -2149,27 +2238,32 @@ def test_ensure_workspace_raises_when_symbolic_ref_probe_times_out(
         )
 
 
-def test_remove_workspace_real_prune_clears_dangling_registration(
+def test_remove_workspace_real_unregister_clears_dangling_registration(
     tmp_path: Path, upstream_repo: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # Integration guard: the other prune tests fully mock `_safe_run`, so the
-    # REAL `git worktree prune` never runs and the stale-metadata risk this
-    # patch targets is not actually exercised. Here we build a real workspace
-    # (real pool clone + real worktree registration), fake ONLY the
-    # `git worktree remove` to "time out" (124), and let the real rmtree+prune
-    # run. The dangling registration must actually be gone afterward, and a
-    # fresh add at the same path must succeed — the real integration risk.
+    # Integration guard: the other unregister tests fully mock `_safe_run`, so
+    # the REAL `git worktree remove` of a deleted checkout never runs and the
+    # stale-metadata risk this patch targets is not actually exercised. Here we
+    # build a real workspace (real pool clone + real worktree registration),
+    # fake ONLY the first `git worktree remove` to "time out" (124), and let the
+    # real rmtree + unregister run. The dangling registration must actually be
+    # gone afterward, and a fresh add at the same path must succeed — the real
+    # integration risk. Another workspace's registration stays: as root, the
+    # pool-git user cannot see that checkout, and a prune would drop it.
     import robomp.sandbox as s
 
     mgr = SandboxManager(tmp_path / "workspaces")
-    ws = mgr.ensure_workspace(
-        repo="octo/widget",
-        number=21,
-        title="t",
-        clone_url=str(upstream_repo),
-        default_branch="main",
-        author_name="robomp-bot",
-        author_email="robomp-bot@example.invalid",
+    ws, other = (
+        mgr.ensure_workspace(
+            repo="octo/widget",
+            number=number,
+            title="t",
+            clone_url=str(upstream_repo),
+            default_branch="main",
+            author_name="robomp-bot",
+            author_email="robomp-bot@example.invalid",
+        )
+        for number in (21, 22)
     )
     pool = mgr.pool_path("octo/widget")
     repo_dir = ws.repo_dir
@@ -2185,9 +2279,9 @@ def test_remove_workspace_real_prune_clears_dangling_registration(
     real_safe_run = s._safe_run
 
     def fake_safe_run(cmd: list[str], **k: object) -> subprocess.CompletedProcess[str]:
-        if cmd[:3] == ["git", "worktree", "remove"]:
+        if cmd == ["git", "worktree", "remove", "--force", str(repo_dir)]:
             # A remove that "times out" without unregistering — the source must
-            # then rmtree the checkout and run the REAL prune to clear metadata.
+            # then rmtree the checkout and REALLY drop its registration.
             return subprocess.CompletedProcess(cmd, 124, "", "timed out")
         return real_safe_run(cmd, **k)  # type: ignore[arg-type]
 
@@ -2202,6 +2296,7 @@ def test_remove_workspace_real_prune_clears_dangling_registration(
         check=True,
     ).stdout
     assert str(repo_dir) not in listed_after, listed_after
+    assert str(other.repo_dir) in listed_after, listed_after
     # The path is genuinely reusable again — the actual failure the fix prevents.
     subprocess.run(
         ["git", "-C", str(pool), "worktree", "add", "--detach", str(repo_dir), "HEAD"],
@@ -2227,10 +2322,10 @@ def test_worktree_add_cleans_partial_state_on_failure(tmp_path: Path, monkeypatc
     def boom_run(cmd: list[str], **k: object) -> subprocess.CompletedProcess[str]:
         raise s.GitCommandError(cmd, 124, "", "timed out")
 
-    pruned: list[list[str]] = []
+    calls: list[list[str]] = []
 
     def fake_safe_run(cmd: list[str], **k: object) -> subprocess.CompletedProcess[str]:
-        pruned.append(list(cmd))
+        calls.append(list(cmd))
         return subprocess.CompletedProcess(cmd, 0, "", "")
 
     monkeypatch.setattr("robomp.sandbox._run", boom_run)
@@ -2241,15 +2336,15 @@ def test_worktree_add_cleans_partial_state_on_failure(tmp_path: Path, monkeypatc
 
     assert exc.value.returncode == 124  # the original add failure is surfaced
     assert not repo_dir.exists()  # partial checkout removed
-    assert ["git", "worktree", "prune"] in pruned  # pool pruned
+    assert ["git", "worktree", "remove", "--force", "--force", str(repo_dir)] in calls  # registration dropped
 
 
-def test_worktree_add_raises_prune_failure_chained_from_add_error(
+def test_worktree_add_raises_unregister_failure_chained_from_add_error(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # If the cleanup prune ALSO fails, that failure must be raised (a dangling
-    # registration left behind is what poisons the retry) — chained from the
-    # original add error so the root cause is not lost.
+    # If dropping the registration ALSO fails, that failure must be raised (a
+    # dangling registration left behind is what poisons the retry) — chained
+    # from the original add error so the root cause is not lost.
     import robomp.sandbox as s
 
     pool = tmp_path / "pool"
@@ -2263,7 +2358,7 @@ def test_worktree_add_raises_prune_failure_chained_from_add_error(
         raise add_err
 
     def fake_safe_run(cmd: list[str], **k: object) -> subprocess.CompletedProcess[str]:
-        return subprocess.CompletedProcess(cmd, 124, "", "prune timed out")
+        return subprocess.CompletedProcess(cmd, 124, "", "remove timed out")
 
     monkeypatch.setattr("robomp.sandbox._run", boom_run)
     monkeypatch.setattr("robomp.sandbox._safe_run", fake_safe_run)
@@ -2271,7 +2366,7 @@ def test_worktree_add_raises_prune_failure_chained_from_add_error(
     with pytest.raises(GitCommandError) as exc:
         s._worktree_add(["git", "worktree", "add", str(repo_dir), "main"], pool=pool, repo_dir=repo_dir)
 
-    assert exc.value.returncode == 124  # the PRUNE failure (124), not the add (1)
+    assert exc.value.returncode == 124  # the UNREGISTER failure (124), not the add (1)
     assert exc.value.__cause__ is add_err  # chained from the add error
 
 
@@ -2307,11 +2402,11 @@ def test_ensure_clone_fails_before_fetch_when_origin_probe_times_out(
     )
 
 
-def test_remove_workspace_raises_when_prune_times_out(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    # After a failed `git worktree remove`, `git worktree prune` is the step that
-    # clears the dangling registration. If prune ITSELF fails (incl. a 124
-    # timeout), remove_workspace must raise so the cleanup event retries — not
-    # record success while stale metadata still blocks the next add.
+def test_remove_workspace_raises_when_unregister_times_out(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # After a failed `git worktree remove`, dropping the registration of the
+    # deleted checkout is the step that clears it. If that ITSELF fails (incl.
+    # a 124 timeout), remove_workspace must raise so the cleanup event retries —
+    # not record success while stale metadata still blocks the next add.
     mgr = SandboxManager(tmp_path)
     ws_root = mgr.workspace_root("o/r", 31)
     repo_dir = ws_root / "repo"
@@ -2319,35 +2414,36 @@ def test_remove_workspace_raises_when_prune_times_out(tmp_path: Path, monkeypatc
     pool = mgr.pool_path("o/r")
     pool.mkdir(parents=True, exist_ok=True)
     (pool / ".git").mkdir(exist_ok=True)  # mark as a real git pool for the cleanup gate
+    unregister = ["git", "worktree", "remove", "--force", "--force", str(repo_dir)]
 
     calls: list[list[str]] = []
 
     def fake_safe_run(cmd: list[str], **k: object) -> subprocess.CompletedProcess[str]:
         calls.append(list(cmd))
+        if cmd == unregister:
+            return subprocess.CompletedProcess(cmd, 124, "", "remove timed out")
         if cmd[:3] == ["git", "worktree", "remove"]:
             # Distinct code (1, NOT 124) so the assertion below proves the raised
-            # error came from PRUNE, not from the remove failure.
+            # error came from dropping the registration, not from the remove.
             return subprocess.CompletedProcess(cmd, 1, "", "remove failed")
-        if cmd[:3] == ["git", "worktree", "prune"]:
-            return subprocess.CompletedProcess(cmd, 124, "", "prune timed out")
         return subprocess.CompletedProcess(cmd, 0, "", "")
 
     monkeypatch.setattr("robomp.sandbox._safe_run", fake_safe_run)
 
     with pytest.raises(GitCommandError) as exc:
         mgr.remove_workspace(repo="o/r", number=31)
-    # Prune actually ran, and the surfaced error is prune's (124) — not remove's (1).
-    assert ["git", "worktree", "prune"] in calls, "prune did not run after a failed remove"
+    # It actually ran, and the surfaced error is its own (124) — not remove's (1).
+    assert unregister in calls, "the registration was not dropped after a failed remove"
     assert exc.value.returncode == 124
 
 
-def test_remove_workspace_prunes_when_checkout_already_gone_on_entry(
+def test_remove_workspace_unregisters_when_checkout_already_gone_on_entry(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # A prior remove/worktree-add killed mid-flight can leave the checkout gone
     # but the pool's worktree registration dangling. On the NEXT remove_workspace
     # the checkout is already missing on entry, yet the stale registration must
-    # still be pruned — the old `if repo_dir.exists()` guard skipped it entirely.
+    # still be dropped — the old `if repo_dir.exists()` guard skipped it entirely.
     mgr = SandboxManager(tmp_path)
     ws_root = mgr.workspace_root("o/r", 33)
     repo_dir = ws_root / "repo"
@@ -2367,12 +2463,10 @@ def test_remove_workspace_prunes_when_checkout_already_gone_on_entry(
 
     mgr.remove_workspace(repo="o/r", number=33)
 
-    # No `git worktree remove` (nothing to remove), but prune MUST run to clear
-    # any dangling registration for the missing path.
-    assert ["git", "worktree", "prune"] in calls, (
-        "prune was skipped for a checkout already gone on entry — dangling registration would persist"
+    # Nothing to remove but the registration for the missing path, if any.
+    assert calls == [["git", "worktree", "remove", "--force", "--force", str(repo_dir)]], (
+        "the registration of a checkout already gone on entry was kept — it would persist"
     )
-    assert not any(c[:3] == ["git", "worktree", "remove"] for c in calls)
     assert not ws_root.exists()  # ws_root still cleaned up
 
 
@@ -2381,7 +2475,7 @@ def test_remove_workspace_no_git_ops_when_pool_is_not_a_real_clone(
 ) -> None:
     # `ensure_clone` mkdir's the pool dir BEFORE cloning, so a failed first clone
     # can leave a non-git dir at pool_path. A later remove_workspace (e.g. on
-    # reopen) must NOT run `git worktree prune` there — it would error on a
+    # reopen) must NOT run git there — it would error on a
     # non-git dir and raise. It must be a clean no-op that still clears ws_root.
     mgr = SandboxManager(tmp_path)
     ws_root = mgr.workspace_root("o/r", 41)
@@ -2404,12 +2498,12 @@ def test_remove_workspace_no_git_ops_when_pool_is_not_a_real_clone(
     assert not ws_root.exists()  # ws_root still cleaned up
 
 
-def test_remove_workspace_skips_prune_on_repeat_close_after_full_cleanup(
+def test_remove_workspace_runs_no_git_on_repeat_close_after_full_cleanup(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # A fully-cleaned workspace has no ws_root. A duplicate/repeat close (GitHub
-    # can redeliver a close webhook) must NOT run a speculative `git worktree
-    # prune` on the shared pool every time — there is no dangling registration
+    # can redeliver a close webhook) must NOT run a speculative `git worktree`
+    # on the shared pool every time — there is no dangling registration
     # once the first cleanup succeeded. Guarded by `ws_root.exists()`.
     mgr = SandboxManager(tmp_path)
     ws_root = mgr.workspace_root("o/r", 43)
@@ -2429,7 +2523,7 @@ def test_remove_workspace_skips_prune_on_repeat_close_after_full_cleanup(
 
     mgr.remove_workspace(repo="o/r", number=43)
 
-    assert calls == [], "repeat close ran a spurious git worktree prune on an already-clean workspace"
+    assert calls == [], "repeat close ran a spurious git worktree on an already-clean workspace"
 
 
 def _seed_reclaimable_workspace(mgr: SandboxManager, repo: str, number: int) -> Path:
@@ -2505,3 +2599,898 @@ def test_reclaim_all_caches_sweeps_workspaces_not_pool(tmp_path: Path) -> None:
         assert not list(ws_root.glob(".trash-*"))
     assert pool_marker.exists(), "sweep must never touch the shared clone pool"
     assert mgr.reclaim_all_caches() == 0
+
+
+# ---------------------------------------------------------------------------
+# Robomp's own git never runs what a slot configured in the shared pool
+# ---------------------------------------------------------------------------
+
+_TOKEN_FETCH_URL = "https://127.0.0.1:9/octo/widget.git"
+
+
+def _pool_with_workspace(tmp_path: Path, clone_url: str) -> tuple[SandboxManager, Path, Workspace]:
+    mgr = SandboxManager(tmp_path / "workspaces")
+    ws = mgr.ensure_workspace(
+        repo="octo/widget",
+        number=1,
+        title="t",
+        clone_url=clone_url,
+        default_branch="main",
+        author_name="robomp-bot",
+        author_email="robomp-bot@example.invalid",
+    )
+    return mgr, mgr.pool_path("octo/widget"), ws
+
+
+def _share_as_a_slot(top: Path) -> None:
+    """As root, give ``top`` and everything below it to a slot that shares it
+    with the `omp` group, as the slots share the pool: robomp's pool git, in
+    that group, can then write through a slot's link there."""
+    from robomp.git_ops import pool_git_identity
+
+    if not pool_git_identity():
+        return
+    for path in (top, *top.rglob("*")):
+        os.lchown(path, _SLOT_UID, 2000)
+        if not path.is_symlink():
+            path.chmod(stat.S_IMODE(path.stat().st_mode) | stat.S_IRWXG)
+
+
+def _plant_slot_programs(pool: Path, marks: Path) -> None:
+    """Set programs in the pool's shared config, as a slot can.
+
+    Each one that git runs leaves ``<dir git ran it in>-<name>`` in ``marks``,
+    whichever user git runs as.
+    """
+    marks.mkdir()
+    marks.chmod(0o777)
+    hooks = marks.parent / "slot-hooks"
+    hooks.mkdir()
+    for name in ("post-checkout", "reference-transaction"):
+        hook = hooks / name
+        hook.write_text(f'#!/bin/sh\ntouch "{marks}/$(basename "$(pwd)")-{name}"\n', encoding="utf-8")
+        hook.chmod(0o755)
+    config = pool / ".git" / "config"
+    _git(["config", "--file", str(config), "core.hooksPath", str(hooks)], cwd=pool)
+    fsmonitor = f'touch "{marks}/$(basename "$(pwd)")-fsmonitor"; false'
+    _git(["config", "--file", str(config), "core.fsmonitor", fsmonitor], cwd=pool)
+
+
+def _fetch_pool(mgr: SandboxManager, pool: Path, ws: Workspace, clone_url: str) -> None:
+    mgr.transport.fetch_pool(repo="octo/widget", pool_dir=pool)
+
+
+def _fetch_prune_with_token(mgr: SandboxManager, pool: Path, ws: Workspace, clone_url: str) -> None:
+    # The gh-proxy's PAT-bearing fetch: nothing listens on the URL, so the
+    # fetch fails, but only after git started.
+    with pytest.raises(GitCommandError):
+        git_fetch_prune(pool, token="ghp_test", remote_url=_TOKEN_FETCH_URL, auth_url=_TOKEN_FETCH_URL)
+
+
+def _fetch_prune_from_url(mgr: SandboxManager, pool: Path, ws: Workspace, clone_url: str) -> None:
+    # The gh-proxy's fetch, which names the origin by its URL.
+    git_fetch_prune(pool, token=None, remote_url=clone_url)
+
+
+def _fetch_base_ref(mgr: SandboxManager, pool: Path, ws: Workspace, clone_url: str) -> None:
+    mgr.transport.fetch_base_ref(repo="octo/widget", pool_dir=pool, ref="main")
+
+
+def _fetch_pr_head(mgr: SandboxManager, pool: Path, ws: Workspace, clone_url: str) -> None:
+    with pytest.raises(GitCommandError):
+        mgr.transport.fetch_pr_head(repo="octo/widget", pool_dir=pool, pr_number=7)
+
+
+def _repair_bad_ref(mgr: SandboxManager, pool: Path, ws: Workspace, clone_url: str) -> None:
+    from robomp.git_ops import _delete_bad_refs
+
+    assert _delete_bad_refs(pool, f"fatal: bad object refs/heads/{ws.branch}\n")
+
+
+def _add_workspace(mgr: SandboxManager, pool: Path, ws: Workspace, clone_url: str) -> None:
+    mgr.ensure_workspace(
+        repo="octo/widget",
+        number=2,
+        title="t",
+        clone_url=clone_url,
+        default_branch="main",
+        author_name="robomp-bot",
+        author_email="robomp-bot@example.invalid",
+    )
+
+
+def _add_release_workspace(mgr: SandboxManager, pool: Path, ws: Workspace, clone_url: str) -> None:
+    mgr.ensure_release_workspace(
+        repo="octo/widget",
+        clone_url=clone_url,
+        default_branch="main",
+        tag="v1.0.0",
+        author_name="robomp-bot",
+        author_email="robomp-bot@example.invalid",
+    )
+
+
+# (robomp code path, whether only markers left in the pool count). The
+# release checkout's own `git checkout`/`reset` run as its slot, and in this
+# unprivileged test the slot is the same user, so for that row only what ran
+# in the pool clone is robomp's.
+_POOL_GIT_PATHS = {
+    "fetch_pool": (_fetch_pool, False),
+    "fetch_prune_with_token": (_fetch_prune_with_token, False),
+    "fetch_base_ref": (_fetch_base_ref, False),
+    "fetch_pr_head": (_fetch_pr_head, False),
+    "repair_bad_ref": (_repair_bad_ref, False),
+    "ensure_workspace": (_add_workspace, False),
+    "ensure_release_workspace": (_add_release_workspace, True),
+}
+
+
+@pytest.mark.parametrize("path", list(_POOL_GIT_PATHS))
+def test_pool_git_runs_nothing_a_slot_configured(tmp_path: Path, upstream_repo: Path, path: str) -> None:
+    mgr, pool, ws = _pool_with_workspace(tmp_path, str(upstream_repo))
+    marks = tmp_path / "marks"
+    _plant_slot_programs(pool, marks)
+    run, pool_only = _POOL_GIT_PATHS[path]
+
+    run(mgr, pool, ws, str(upstream_repo))
+
+    ran = sorted(p.name for p in marks.iterdir())
+    if pool_only:
+        ran = [name for name in ran if name.startswith(f"{pool.name}-")]
+    assert ran == []
+
+
+def test_natives_key_runs_nothing_a_slot_configured(tmp_path: Path) -> None:
+    """`compute_key` runs git as robomp in the slot's checkout; a blob missing
+    from the blob:none pool makes that git lazy-fetch."""
+    from robomp.natives_cache import compute_key
+
+    upstream = _partial_clone_upstream(tmp_path)
+    old = _commit_new_blob_upstream(upstream, tmp_path, path="Cargo.toml", content='[package]\nname = "a"\n')
+    _commit_new_blob_upstream(upstream, tmp_path, path="Cargo.toml", content='[package]\nname = "b"\n')
+    _, pool, ws = _pool_with_workspace(tmp_path, f"file://{upstream}")
+    assert _missing_object_oids(pool, old), "precondition: the older Cargo.toml blob is not in the pool"
+    # The slot points its checkout at the older commit.
+    _git(["-C", str(ws.repo_dir), "update-ref", "--no-deref", "HEAD", old], cwd=tmp_path)
+    marks = tmp_path / "marks"
+    _plant_slot_programs(pool, marks)
+    # The lazy fetch runs the upload-pack command the pool's config names.
+    uploadpack = f'touch "{marks}/uploadpack"; git-upload-pack'
+    _git(["config", "--file", str(pool / ".git" / "config"), "remote.origin.uploadpack", uploadpack], cwd=pool)
+
+    compute_key(ws.repo_dir)
+
+    assert sorted(p.name for p in marks.iterdir()) == []
+
+
+def test_proxy_reads_robomp_origin_not_the_slots(tmp_path: Path, upstream_repo: Path) -> None:
+    from robomp.proxy import server as proxy_server
+
+    _, pool, _ = _pool_with_workspace(tmp_path, str(upstream_repo))
+    elsewhere = tmp_path / "slot-elsewhere.git"
+    _git(["config", "--file", str(pool / ".git" / "config"), "remote.origin.url", str(elsewhere)], cwd=pool)
+
+    assert proxy_server._read_remote_urls(pool) == [str(upstream_repo)]
+
+
+def test_pool_git_ignores_pool_entries_a_slot_replaced_with_links(tmp_path: Path, upstream_repo: Path) -> None:
+    """The slot builds its own git dir, points the pool's git dir at it with a
+    `commondir` file, and swaps the pool's hooks, info and logs for links into
+    it. Robomp's git reads none of its config, hooks or attributes."""
+    mgr, pool, ws = _pool_with_workspace(tmp_path, str(upstream_repo))
+    git_dir = pool / ".git"
+    marks = tmp_path / "marks"
+    marks.mkdir()
+    marks.chmod(0o777)  # whichever user git runs a program as leaves its mark
+    slot = tmp_path / "slot-git"
+    (slot / "hooks").mkdir(parents=True)
+    for name in ("post-checkout", "reference-transaction"):
+        hook = slot / "hooks" / name
+        hook.write_text(f'#!/bin/sh\ntouch "{marks}/{name}"\n', encoding="utf-8")
+        hook.chmod(0o755)
+    (slot / "info").mkdir()
+    (slot / "info" / "attributes").write_text("* filter=slot\n", encoding="utf-8")
+    shutil.copy(git_dir / "config", slot / "config")
+    for key, value in (
+        ("core.fsmonitor", f'touch "{marks}/fsmonitor"; false'),
+        ("filter.slot.smudge", f'touch "{marks}/smudge"; cat'),
+    ):
+        _git(["config", "--file", str(slot / "config"), key, value], cwd=tmp_path)
+    # The registration `git worktree add` makes names the pool's git dir in its
+    # `commondir`, so the slot defines the driver in the pool's config too.
+    _git(["config", "--file", str(git_dir / "config"), "filter.slot.smudge", f'touch "{marks}/smudge"; cat'], cwd=pool)
+    for name in ("objects", "refs", "packed-refs", "worktrees"):
+        (slot / name).symlink_to(git_dir / name)
+    shutil.copytree(git_dir / "logs", slot / "logs")
+    (git_dir / "commondir").write_text(f"{slot}\n", encoding="utf-8")
+    for name in ("hooks", "info", "logs"):
+        shutil.rmtree(git_dir / name, ignore_errors=True)
+        (git_dir / name).symlink_to(slot / name)
+    _share_as_a_slot(slot)
+
+    _add_workspace(mgr, pool, ws, str(upstream_repo))
+
+    assert sorted(p.name for p in marks.iterdir()) == []
+
+
+def test_new_checkout_names_the_pool_git_dir_not_robomps_own(tmp_path: Path, upstream_repo: Path) -> None:
+    """The slot's checkout must use the pool's git dir, which it can write, not robomp's own."""
+    from robomp.git_ops import robomp_git_dir
+
+    _, pool, ws = _pool_with_workspace(tmp_path, str(upstream_repo))
+
+    gitfile = (ws.repo_dir / ".git").read_text(encoding="utf-8")
+    assert gitfile == f"gitdir: {pool / '.git' / 'worktrees' / 'repo'}\n"
+    assert str(robomp_git_dir(pool)) not in gitfile
+
+
+# ---------------------------------------------------------------------------
+# Robomp's own pool git writes only what the slots could write anyway
+# ---------------------------------------------------------------------------
+
+# The identity robomp's pool git runs as when robomp runs as root.
+_POOL_GIT_UID = 1999
+_POOL_GIT_GID = 1999
+# A slot uid, as robomp running as root gives its tasks (`robomp.queue`).
+_SLOT_UID = 2001
+
+
+@pytest.fixture
+def pool_git_runs(monkeypatch: pytest.MonkeyPatch) -> list[tuple[list[str], object, dict[str, str], object]]:
+    """Record every git robomp runs, with the uid it asks for.
+
+    This test does not run as root, so robomp is told it does (only for the
+    identity it picks), each git then runs as the test user, and handing a
+    directory to the pool-git uid or gid (`os.chown`, `os.fchown`) is skipped.
+    """
+    identity = {"user": _POOL_GIT_UID, "group": _POOL_GIT_GID, "extra_groups": [2000], "umask": 0o002}
+    for module in ("robomp.git_ops", "robomp.sandbox", "robomp.natives_cache", "robomp.proxy.server"):
+        monkeypatch.setattr(f"{module}.pool_git_identity", lambda: dict(identity), raising=False)
+    runs: list[tuple[list[str], object, dict[str, str], object]] = []
+    real_run = subprocess.run
+
+    def run(cmd: list[str], *args: object, **kwargs: object) -> subprocess.CompletedProcess[str]:
+        if cmd and cmd[0] == "git":
+            env = kwargs.get("env")
+            runs.append((list(cmd), kwargs.get("cwd"), dict(env) if isinstance(env, dict) else {}, kwargs.get("user")))
+        for key in ("user", "group", "extra_groups", "umask"):
+            kwargs.pop(key, None)
+        return real_run(cmd, *args, **kwargs)  # type: ignore[call-overload]
+
+    monkeypatch.setattr(subprocess, "run", run)
+    monkeypatch.setattr(os, "chown", lambda *args, **kwargs: None)
+    monkeypatch.setattr(os, "fchown", lambda *args, **kwargs: None)
+    return runs
+
+
+def _pool_git_not_as_pool_user(
+    runs: list[tuple[list[str], object, dict[str, str], object]], pool: Path
+) -> list[list[str]]:
+    """Robomp's own git in the pool (cwd is the pool, or robomp's own git dir is set) not run as the pool-git uid."""
+    ours = [
+        (cmd, user)
+        for cmd, cwd, env, user in runs
+        if str(cwd) == str(pool) or "GIT_COMMON_DIR" in env or cmd[1:2] == ["clone"]
+    ]
+    return [cmd for cmd, user in ours if user != _POOL_GIT_UID]
+
+
+def _push_upstream(upstream: Path, tmp_path: Path, *, content: str) -> None:
+    seed = tmp_path / "seed"
+    (seed / "README.md").write_text(content, encoding="utf-8")
+    _git(["-C", str(seed), "add", "README.md"], cwd=tmp_path)
+    subprocess.run(
+        ["git", "-C", str(seed), "commit", "-m", content.strip()],
+        check=True,
+        capture_output=True,
+        text=True,
+        env=os.environ
+        | {"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t", "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t"},
+    )
+    _git(["-C", str(seed), "push", "origin", "main"], cwd=tmp_path)
+
+
+def _link_refs(pool: Path, out: Path, upstream: Path, tmp_path: Path) -> object:
+    origin = pool / ".git" / "refs" / "remotes" / "origin"
+    shutil.rmtree(origin)
+    origin.symlink_to(out)
+    _push_upstream(upstream, tmp_path, content="two\n")
+    return lambda: (out / "main").is_file()
+
+
+def _link_logs(pool: Path, out: Path, upstream: Path, tmp_path: Path) -> object:
+    victim = out / "victim"
+    victim.write_text("victim\n", encoding="utf-8")
+    reflog = pool / ".git" / "logs" / "refs" / "remotes" / "origin" / "main"
+    reflog.parent.mkdir(parents=True, exist_ok=True)
+    reflog.unlink(missing_ok=True)
+    reflog.symlink_to(victim)
+    _push_upstream(upstream, tmp_path, content="two\n")
+    return lambda: victim.read_text(encoding="utf-8") != "victim\n"
+
+
+def _link_packed_refs(pool: Path, out: Path, upstream: Path, tmp_path: Path) -> object:
+    victim = out / "victim"
+    packed = pool / ".git" / "packed-refs"
+    shutil.copy(packed, victim)
+    inode = victim.stat().st_ino
+    packed.unlink()
+    packed.symlink_to(victim)
+    # Pruning a packed ref rewrites packed-refs.
+    _git(["--git-dir", str(upstream), "branch", "-D", "gone"], cwd=tmp_path)
+    return lambda: victim.stat().st_ino != inode
+
+
+def _link_worktrees(pool: Path, out: Path, upstream: Path, tmp_path: Path) -> object:
+    git_dir = pool / ".git"
+    fake = out / "fake"  # the slot's own git dir view, so git keeps what it writes there
+    fake.mkdir()
+    for name in ("objects", "refs"):
+        (fake / name).symlink_to(git_dir / name)
+    (fake / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+    shutil.move(git_dir / "worktrees", fake / "worktrees")
+    (git_dir / "worktrees").symlink_to(fake / "worktrees")
+    return lambda: sorted(p.name for p in (fake / "worktrees").iterdir()) != ["repo"]
+
+
+def _link_objects(pool: Path, out: Path, upstream: Path, tmp_path: Path) -> object:
+    pack = pool / ".git" / "objects" / "pack"
+    shutil.move(pack, out / "pack")
+    pack.symlink_to(out / "pack")
+    before = set(os.listdir(out / "pack"))
+    _push_upstream(upstream, tmp_path, content="two\n")
+    return lambda: set(os.listdir(out / "pack")) != before
+
+
+def _link_fetch_head(pool: Path, out: Path, upstream: Path, tmp_path: Path) -> object:
+    victim = out / "victim"
+    victim.write_text("victim\n", encoding="utf-8")
+    fetch_head = pool / ".git" / "FETCH_HEAD"
+    fetch_head.unlink(missing_ok=True)
+    fetch_head.symlink_to(victim)
+    return lambda: victim.read_text(encoding="utf-8") != "victim\n"
+
+
+def _link_index(pool: Path, out: Path, upstream: Path, tmp_path: Path) -> object:
+    victim = out / "victim"
+    index = pool / ".git" / "index"
+    shutil.copy(index, victim)
+    inode = victim.stat().st_ino
+    index.unlink()
+    index.symlink_to(victim)
+    os.utime(pool / "README.md")  # a stale stat makes the checkout rewrite the index
+    return lambda: victim.stat().st_ino != inode
+
+
+# entry -> (plant the slot's link and return "did root write through it?", robomp path)
+_LINKED_POOL_ENTRIES = {
+    "refs-via-fetch_prune": (_link_refs, _fetch_pool),
+    "refs-via-fetch_ref": (_link_refs, _fetch_base_ref),
+    "logs": (_link_logs, _fetch_pool),
+    "packed-refs": (_link_packed_refs, _fetch_pool),
+    "worktrees": (_link_worktrees, _add_workspace),
+    "objects": (_link_objects, _fetch_pool),
+    "FETCH_HEAD": (_link_fetch_head, _fetch_pool),
+    "index": (_link_index, _add_release_workspace),
+}
+
+
+@pytest.mark.parametrize("entry", list(_LINKED_POOL_ENTRIES))
+def test_pool_git_follows_a_slot_link_only_as_the_pool_git_user(
+    tmp_path: Path, upstream_repo: Path, pool_git_runs: list, entry: str
+) -> None:
+    """A slot replaces a pool entry (or a directory in it) with a link to a
+    file or directory outside the pool. Robomp's pool git writes through it,
+    so that git must run as the pool-git uid, which can write only what the
+    slots can write anyway, never as root."""
+    _git(["-C", str(tmp_path / "seed"), "push", "origin", "main:gone"], cwd=tmp_path)
+    mgr, pool, ws = _pool_with_workspace(tmp_path, str(upstream_repo))
+    out = tmp_path / "outside"
+    out.mkdir()
+    plant, run = _LINKED_POOL_ENTRIES[entry]
+    wrote = plant(pool, out, upstream_repo, tmp_path)  # type: ignore[operator]
+    pool_git_runs.clear()
+
+    run(mgr, pool, ws, str(upstream_repo))
+
+    assert wrote(), "precondition: the pool git wrote through the slot's link"  # type: ignore[operator]
+    assert _pool_git_not_as_pool_user(pool_git_runs, pool) == []
+
+
+def test_new_checkout_is_fenced_from_slots_while_the_pool_git_user_owns_it(
+    tmp_path: Path, upstream_repo: Path, pool_git_runs: list, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The pool-git user owns a new checkout until robomp hands the workspace
+    to its slot; no other slot may reach it meanwhile."""
+    import robomp.sandbox as s
+
+    chowns: list[tuple[object, ...]] = []
+    monkeypatch.setattr(os, "chown", lambda path, uid, gid, **kwargs: chowns.append((path, uid, gid)))
+    monkeypatch.setattr(os, "fchown", lambda fd, uid, gid: chowns.append(("<fd>", uid, gid)))
+    mgr, pool, ws = _pool_with_workspace(tmp_path, str(upstream_repo))
+    chowns.clear()
+    ws_root = mgr.workspace_root("octo/widget", 2)
+    modes: list[int] = []
+    real_run = s._run
+
+    def run(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        # As root, robomp hands the workspace to the slot afterwards (`_chown_workspace`).
+        if cmd[1:3] == ["worktree", "add"]:
+            modes.append(stat.S_IMODE(ws_root.stat().st_mode))
+        return real_run(cmd, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(s, "_run", run)
+
+    _add_workspace(mgr, pool, ws, str(upstream_repo))
+
+    assert modes == [0o750]
+    assert ("<fd>", os.geteuid(), _POOL_GIT_GID) in chowns
+    assert ("repo", _POOL_GIT_UID, _POOL_GIT_GID) in chowns
+
+
+def test_alternates_pruning_does_not_follow_a_slot_link(tmp_path: Path, upstream_repo: Path) -> None:
+    """Robomp itself rewrites `objects/info/alternates` when an entry is gone."""
+    _, pool, _ = _pool_with_workspace(tmp_path, str(upstream_repo))
+    victim = tmp_path / "victim"
+    victim.write_text(f"{tmp_path / 'missing-objects'}\n{pool / '.git' / 'objects'}\n", encoding="utf-8")
+    alternates = pool / ".git" / "objects" / "info" / "alternates"
+    alternates.parent.mkdir(exist_ok=True)
+    alternates.symlink_to(victim)
+
+    git_fetch_prune(pool, token=None)
+
+    assert victim.read_text(encoding="utf-8") == f"{tmp_path / 'missing-objects'}\n{pool / '.git' / 'objects'}\n"
+
+
+def test_pool_git_never_writes_robomps_own_git_dir(
+    tmp_path: Path, upstream_repo: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The pool-git user cannot write robomp's own git dir, so no robomp path
+    (gc included) may make git write there. Here the test user owns that dir,
+    so it is made read-only to stand in for that user."""
+    from robomp.git_ops import _POOL_HANDED_OVER, pool_git_identity, robomp_git_dir
+
+    mgr, pool, ws = _pool_with_workspace(tmp_path, str(upstream_repo))
+    own = robomp_git_dir(pool)
+    monkeypatch.setattr("robomp.git_ops._POOL_GC_CONFIG", _LOW_GC_CONFIG, raising=False)
+    own.chmod(0o555)
+    (own / "config").chmod(0o444)
+    try:
+        for run in (
+            _fetch_pool,
+            _fetch_prune_from_url,
+            _fetch_base_ref,
+            _fetch_pr_head,
+            _add_workspace,
+            _add_release_workspace,
+        ):
+            run(mgr, pool, ws, str(upstream_repo))
+        mgr.remove_workspace(repo="octo/widget", number=2)
+        _repair_bad_ref(mgr, pool, ws, str(upstream_repo))
+    finally:
+        own.chmod(0o755)
+    assert "pool gc failed" not in caplog.text
+    # As root, robomp marks there that the pool is the pool-git user's.
+    handed_over = [_POOL_HANDED_OVER] if pool_git_identity() else []
+    assert sorted(p.name for p in own.iterdir()) == sorted(
+        [
+            "config",
+            "gc.log",
+            "gc.pid",
+            "logs",
+            "objects",
+            "packed-refs",
+            "refs",
+            "shallow",
+            "worktrees",
+            *handed_over,
+        ]
+    )
+
+
+# Thresholds a test pool is past at once; `gc.autoDetach=false` so gc is done
+# when `fetch_prune` returns.
+_LOW_GC_CONFIG = ("gc.auto=1", "gc.autoPackLimit=1", "gc.autoDetach=false", "repack.updateServerInfo=false")
+
+
+def _packs(pool: Path) -> list[Path]:
+    return sorted((pool / ".git" / "objects" / "pack").glob("*.pack"))
+
+
+def _loose_objects(pool: Path) -> list[Path]:
+    return [p for p in (pool / ".git" / "objects").glob("??/*") if p.parent.name != "pack"]
+
+
+def _grow_packs(mgr: SandboxManager, pool: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, count: int) -> None:
+    """Fetch ``count`` new upstream commits one by one, each into its own pack, with gc off."""
+    monkeypatch.setattr("robomp.git_ops._POOL_GC_CONFIG", ("gc.auto=0",), raising=False)
+    for i in range(count):
+        _push_upstream(tmp_path / "upstream.git", tmp_path, content=f"pack {i}\n")
+        _fetch_pool(mgr, pool, None, "")  # type: ignore[arg-type]
+
+
+def test_fetch_prune_collects_a_pool_past_the_auto_gc_threshold(
+    tmp_path: Path, upstream_repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Robomp's own git no longer gcs on its own; `fetch_prune` runs `git gc --auto`."""
+    mgr, pool, _ = _pool_with_workspace(tmp_path, str(upstream_repo))
+    _grow_packs(mgr, pool, tmp_path, monkeypatch, 3)
+    before = _packs(pool)
+    assert len(before) > 1, "precondition: the pool has more packs than gc.autoPackLimit"
+    assert _loose_objects(pool), "precondition: the pool has loose objects"
+    monkeypatch.setattr("robomp.git_ops._POOL_GC_CONFIG", _LOW_GC_CONFIG, raising=False)
+
+    _push_upstream(upstream_repo, tmp_path, content="one more\n")
+    _fetch_pool(mgr, pool, None, "")  # type: ignore[arg-type]
+
+    # A full repack: every earlier pack and every loose object is gone.
+    after = _packs(pool)
+    assert after and not set(before) & set(after), (before, after)
+    assert _loose_objects(pool) == []
+
+
+# ---------------------------------------------------------------------------
+# As root: the pool-git user cannot write a root file through a slot's link
+# ---------------------------------------------------------------------------
+
+
+def _pool_git_user_works() -> bool:
+    """Whether this run is root on Linux and a child can switch to uid/gid 1999 in group 2000."""
+    if platform.system() != "Linux" or os.geteuid() != 0:
+        return False
+    try:
+        proc = subprocess.run(["true"], user=_POOL_GIT_UID, group=_POOL_GIT_GID, extra_groups=[2000], check=False)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return proc.returncode == 0
+
+
+_needs_pool_git_user = pytest.mark.skipif(
+    not _pool_git_user_works(),
+    reason="needs root on Linux and a child that can switch to uid/gid 1999 with group 2000",
+)
+
+
+@pytest.fixture
+def root_base(monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
+    """A directory the pool-git user can reach, with root's ``upstream.git``
+    (branches ``main``, ``gone`` and ``victim``, pushed from ``seed``), which
+    that user may read, and ``root-only/victim``: root's file, mode 0644, in a
+    directory only root can write."""
+    base = Path(tempfile.mkdtemp(prefix="robomp-pool-git-", dir="/tmp"))
+    try:
+        base.chmod(0o755)
+        upstream, seed = base / "upstream.git", base / "seed"
+        _git(["init", "--initial-branch=main", "--bare", str(upstream)], cwd=base)
+        _git(["init", "--initial-branch=main", str(seed)], cwd=base)
+        _git(["-C", str(seed), "remote", "add", "origin", str(upstream)], cwd=base)
+        _push_upstream(upstream, base, content="hello\n")
+        for branch in ("gone", "victim"):
+            _git(["-C", str(seed), "push", "origin", f"main:{branch}"], cwd=base)
+        # The pool-git user reads root's upstream.
+        system_config = base / "git-system.conf"
+        _git(["config", "--file", str(system_config), "safe.directory", str(upstream)], cwd=base)
+        system_config.chmod(0o644)
+        monkeypatch.setenv("GIT_CONFIG_SYSTEM", str(system_config))
+        # Reflog entries then need no passwd entry for uid 1999.
+        monkeypatch.setenv("GIT_COMMITTER_NAME", "robomp-test")
+        monkeypatch.setenv("GIT_COMMITTER_EMAIL", "robomp-test@example.invalid")
+        victim_dir = base / "root-only"
+        victim_dir.mkdir(mode=0o755)
+        victim = victim_dir / "victim"
+        victim.write_text("victim\n", encoding="utf-8")
+        victim.chmod(0o644)
+        yield base
+    finally:
+        shutil.rmtree(base, ignore_errors=True)
+
+
+@pytest.fixture
+def root_pool(root_base: Path) -> tuple[SandboxManager, Path, Path]:
+    """A pool robomp cloned as root in `root_base`. Returns (manager, pool, victim)."""
+    mgr, pool, _ = _pool_with_workspace(root_base, str(root_base / "upstream.git"))
+    return mgr, pool, root_base / "root-only" / "victim"
+
+
+def _root_link_refs(pool: Path, victim: Path) -> None:
+    # Upstream branch `victim` lands at `refs/remotes/origin/victim`, which the
+    # link puts on the victim file. The victim holds that ref's current value,
+    # so git takes it for the ref and replaces it with the new one.
+    origin = pool / ".git" / "refs" / "remotes" / "origin"
+    sha = subprocess.run(
+        ["git", "--git-dir", str(pool / ".git"), "rev-parse", "refs/remotes/origin/victim"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout
+    victim.write_text(sha, encoding="utf-8")
+    shutil.rmtree(origin)
+    origin.symlink_to(victim.parent)
+    base = victim.parent.parent
+    _push_upstream(base / "upstream.git", base, content="two\n")
+    _git(["-C", str(base / "seed"), "push", "origin", "main:victim"], cwd=base)
+
+
+def _root_link_packed_refs(pool: Path, victim: Path) -> None:
+    packed = pool / ".git" / "packed-refs"
+    victim.write_bytes(packed.read_bytes())
+    packed.unlink()
+    packed.symlink_to(victim)
+    base = victim.parent.parent
+    _git(["--git-dir", str(base / "upstream.git"), "branch", "-D", "gone"], cwd=base)
+
+
+def _root_link_fetch_head(pool: Path, victim: Path) -> None:
+    fetch_head = pool / ".git" / "FETCH_HEAD"
+    fetch_head.unlink(missing_ok=True)
+    fetch_head.symlink_to(victim)
+
+
+def _root_link_logs(pool: Path, victim: Path) -> None:
+    reflog = pool / ".git" / "logs" / "refs" / "remotes" / "origin" / "main"
+    reflog.parent.mkdir(parents=True, exist_ok=True)
+    reflog.unlink(missing_ok=True)
+    reflog.symlink_to(victim)
+    base = victim.parent.parent
+    _push_upstream(base / "upstream.git", base, content="two\n")
+
+
+_ROOT_LINKS = {
+    "refs": _root_link_refs,
+    "packed-refs": _root_link_packed_refs,
+    "FETCH_HEAD": _root_link_fetch_head,
+    "logs": _root_link_logs,
+}
+
+
+@_needs_pool_git_user
+@pytest.mark.parametrize("as_pool_git_user", [True, False], ids=["pool-git-user", "root-control"])
+@pytest.mark.parametrize("entry", list(_ROOT_LINKS))
+def test_root_fetch_cannot_write_a_root_file_through_a_slot_link(
+    root_pool: tuple[SandboxManager, Path, Path], monkeypatch: pytest.MonkeyPatch, entry: str, as_pool_git_user: bool
+) -> None:
+    """Robomp, as root, refreshes the pool (`fetch_prune`, its pool git as uid
+    1999) after a slot put a link to a root file in place of a pool entry. The
+    root-control row runs the same fetch with robomp's pool git as root, as
+    `ec1c7ff5` did, and shows that the link does lead to the victim."""
+    mgr, pool, victim = root_pool
+    _ROOT_LINKS[entry](pool, victim)
+    before = (victim.read_bytes(), victim.stat().st_ino)
+    if not as_pool_git_user:
+        for module in ("robomp.git_ops", "robomp.sandbox", "robomp.natives_cache", "robomp.proxy.server"):
+            monkeypatch.setattr(f"{module}.pool_git_identity", dict)
+
+    try:
+        mgr.transport.fetch_pool(repo="octo/widget", pool_dir=pool)
+    except GitCommandError:
+        pass  # the pool-git user's fetch fails where the link leads it
+
+    after = (victim.read_bytes(), victim.stat().st_ino)
+    assert (after == before) is as_pool_git_user, (before, after)
+
+
+@_needs_pool_git_user
+def test_root_pool_gc_runs_as_the_pool_git_user(
+    root_pool: tuple[SandboxManager, Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Robomp, as root, gcs the pool only as uid 1999. The precondition also
+    shows that uid 1999's fetches work: each one adds a pack."""
+    mgr, pool, victim = root_pool
+    base = victim.parent.parent
+    _grow_packs(mgr, pool, base, monkeypatch, 3)
+    before = _packs(pool)
+    assert len(before) > 1, "precondition: the pool has more packs than gc.autoPackLimit"
+    monkeypatch.setattr("robomp.git_ops._POOL_GC_CONFIG", _LOW_GC_CONFIG)
+
+    _push_upstream(base / "upstream.git", base, content="one more\n")
+    _fetch_pool(mgr, pool, None, "")  # type: ignore[arg-type]
+
+    after = _packs(pool)
+    assert after and not set(before) & set(after), (before, after)
+    assert [p.stat().st_uid for p in after] == [_POOL_GIT_UID] * len(after)
+    assert (pool / ".git" / "gc.pid").stat().st_uid == _POOL_GIT_UID
+
+
+# ---------------------------------------------------------------------------
+# As root: robomp gives a pool that git made as root to the pool-git user
+# ---------------------------------------------------------------------------
+
+
+def _rev_parse(git_dir: Path, ref: str) -> str:
+    proc = subprocess.run(
+        ["git", "--git-dir", str(git_dir), "rev-parse", ref], check=True, capture_output=True, text=True
+    )
+    return proc.stdout.strip()
+
+
+def _worktree_paths(pool: Path) -> list[str]:
+    proc = subprocess.run(
+        ["git", "--git-dir", str(pool / ".git"), "worktree", "list", "--porcelain"],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    return [line.removeprefix("worktree ") for line in proc.stdout.splitlines() if line.startswith("worktree ")]
+
+
+def _uids_under(top: Path) -> dict[Path, int]:
+    """The owner of ``top`` and of each entry below it: of each link itself, not of what it names."""
+    uids = {top: os.lstat(top).st_uid}
+    for dirpath, dirnames, filenames in os.walk(top):
+        for name in (*dirnames, *filenames):
+            path = Path(dirpath, name)
+            uids[path] = os.lstat(path).st_uid
+    return uids
+
+
+@pytest.fixture
+def root_made_pool(root_base: Path) -> tuple[SandboxManager, Path]:
+    """A pool in `root_base` that git made as root, as robomp did before it ran
+    its pool git as uid 1999: a clone, a fetch and a checkout. Returns
+    (manager, pool)."""
+    root = root_base / "workspaces"
+    pool = root / "_pool" / "octo__widget"
+    pool.parent.mkdir(parents=True)
+    # Over a transport, as from GitHub: a local clone hard-links the upstream's objects.
+    upstream = f"file://{root_base / 'upstream.git'}"
+    _git(["clone", "--filter=blob:none", "--no-tags", "--branch", "main", upstream, str(pool)], cwd=root_base)
+    _git(["-C", str(pool), "fetch", "origin"], cwd=root_base)
+    checkout = root / "octo__widget__1" / "repo"
+    _git(["-C", str(pool), "worktree", "add", "-b", "farm/before/t", str(checkout), "origin/main"], cwd=root_base)
+    return SandboxManager(root), pool
+
+
+@_needs_pool_git_user
+def test_root_fetch_hands_a_pool_root_made_to_the_pool_git_user(
+    root_base: Path, root_made_pool: tuple[SandboxManager, Path]
+) -> None:
+    """Robomp, as root, refreshes a pool that git made as root. The pool-git
+    user's fetch works there once robomp has given it the pool, and then every
+    entry in the pool is that user's."""
+    mgr, pool = root_made_pool
+    _push_upstream(root_base / "upstream.git", root_base, content="two\n")
+
+    mgr.transport.fetch_pool(repo="octo/widget", pool_dir=pool)
+
+    upstream_main = _rev_parse(root_base / "upstream.git", "refs/heads/main")
+    assert _rev_parse(pool / ".git", "refs/remotes/origin/main") == upstream_main
+    assert {path: uid for path, uid in _uids_under(pool).items() if uid != _POOL_GIT_UID} == {}
+
+
+@_needs_pool_git_user
+def test_root_fetch_handover_leaves_a_root_link_and_what_it_names_as_they_were(
+    root_base: Path, root_made_pool: tuple[SandboxManager, Path]
+) -> None:
+    """In the pool are links root made, to a root file and a root directory
+    outside the pool. Robomp gives the rest of the pool to the pool-git user
+    and leaves each link, and what it names, as they were: that user replaces
+    a link through its directory, and robomp changes nothing by name."""
+    mgr, pool = root_made_pool
+    victims = root_base / "root-only"
+    (victims / "dir").mkdir(mode=0o755)
+    (victims / "dir" / "file").write_text("victim\n", encoding="utf-8")
+    links = {pool / ".git" / "file-link": victims / "victim", pool / ".git" / "dir-link": victims / "dir"}
+    for link, target in links.items():
+        link.symlink_to(target)
+
+    mgr.transport.fetch_pool(repo="octo/widget", pool_dir=pool)
+
+    assert {path.name: uid for path, uid in _uids_under(victims).items() if uid != 0} == {}
+    assert {path: uid for path, uid in _uids_under(pool).items() if uid != _POOL_GIT_UID} == dict.fromkeys(links, 0)
+
+
+@_needs_pool_git_user
+def test_root_fetch_handover_leaves_a_hardlinked_root_file_as_it_was(
+    root_base: Path, root_made_pool: tuple[SandboxManager, Path], caplog: pytest.LogCaptureFixture
+) -> None:
+    """A slot linked a root file into the pool with a hard link. Robomp leaves
+    that file as it was and logs it, and gives the pool's other files to the
+    pool-git user."""
+    mgr, pool = root_made_pool
+    victim = root_base / "root-only" / "victim"
+    os.link(victim, pool / ".git" / "slot-hardlink")
+    before = os.stat(victim)
+
+    mgr.transport.fetch_pool(repo="octo/widget", pool_dir=pool)
+
+    after = os.stat(victim)
+    assert (after.st_uid, after.st_gid, after.st_mode) == (before.st_uid, before.st_gid, before.st_mode)
+    assert "more than one link" in caplog.text
+    assert os.lstat(pool / ".git" / "FETCH_HEAD").st_uid == _POOL_GIT_UID
+
+
+@_needs_pool_git_user
+def test_root_fetch_repair_deletes_a_slot_checkout_and_the_workspace_comes_back(root_base: Path) -> None:
+    """The branch a slot's checkout has out points to a missing object, so the
+    pool's fetch fails until the repair deletes that checkout. The slot owns
+    it and its workspace root, which the pool-git user can neither delete nor
+    reach: robomp deletes the checkout itself, drops only its registration,
+    and takes the workspace root back to check the workspace out again."""
+    upstream = root_base / "upstream.git"
+    mgr = SandboxManager(root_base / "workspaces")
+
+    def workspace(number: int) -> Workspace:
+        return mgr.ensure_workspace(
+            repo="octo/widget",
+            number=number,
+            title="t",
+            clone_url=str(upstream),
+            default_branch="main",
+            author_name="robomp-bot",
+            author_email="robomp-bot@example.invalid",
+            slot_uid=_SLOT_UID,
+        )
+
+    ws, other = workspace(1), workspace(2)
+    pool = mgr.pool_path("octo/widget")
+    assert os.lstat(ws.root).st_uid == _SLOT_UID, "precondition: the slot owns its workspace"
+    (pool / ".git" / "refs" / "heads" / ws.branch).write_text("0123456789012345678901234567890123456789\n")
+    _push_upstream(upstream, root_base, content="two\n")
+
+    mgr.transport.fetch_pool(repo="octo/widget", pool_dir=pool)
+
+    assert not ws.repo_dir.exists()
+    assert _worktree_paths(pool) == [str(pool), str(other.repo_dir)]
+    again = workspace(1)
+    assert os.lstat(again.repo_dir).st_uid == _SLOT_UID
+    assert (again.repo_dir / "README.md").read_text(encoding="utf-8") == "two\n"
+
+
+@_needs_pool_git_user
+def test_root_pool_gc_keeps_a_slot_workspace_the_pool_git_user_cannot_see(
+    root_base: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Robomp's gc runs as uid 1999, which cannot see a checkout that its slot
+    owns. Git's gc drops the registration of each checkout it cannot see once
+    the registration's index is older than 3 months; robomp's gc keeps it, and
+    the checkout with it."""
+    from robomp import git_ops
+
+    pool_gc = git_ops._POOL_GC_CONFIG
+    mgr = SandboxManager(root_base / "workspaces")
+    ws = mgr.ensure_workspace(
+        repo="octo/widget",
+        number=1,
+        title="t",
+        clone_url=str(root_base / "upstream.git"),
+        default_branch="main",
+        author_name="robomp-bot",
+        author_email="robomp-bot@example.invalid",
+        slot_uid=_SLOT_UID,
+    )
+    pool = mgr.pool_path("octo/widget")
+    index = pool / ".git" / "worktrees" / "repo" / "index"  # git's prune goes by its mtime
+    old = os.stat(index).st_mtime - 200 * 24 * 3600
+    os.utime(index, (old, old))
+    _grow_packs(mgr, pool, root_base, monkeypatch, 2)
+    before = _packs(pool)
+    assert len(before) > 1, "precondition: the pool has more packs than gc.autoPackLimit"
+    # Robomp's own gc settings, past its thresholds at once.
+    monkeypatch.setattr("robomp.git_ops._POOL_GC_CONFIG", (*pool_gc, *_LOW_GC_CONFIG))
+
+    _push_upstream(root_base / "upstream.git", root_base, content="one more\n")
+    _fetch_pool(mgr, pool, None, "")  # type: ignore[arg-type]
+
+    assert not set(before) & set(_packs(pool)), "precondition: gc ran"
+    assert _worktree_paths(pool) == [str(pool), str(ws.repo_dir)]
+    assert (ws.repo_dir / ".git").is_file()
+
+
+@_needs_pool_git_user
+@pytest.mark.parametrize(("gid", "refused"), [(0, False), (2000, True)], ids=["gid-0", "omp"])
+def test_root_fetch_takes_a_group_writable_robomp_root_only_from_gid_0(
+    root_pool: tuple[SandboxManager, Path, Path], gid: int, refused: bool
+) -> None:
+    """Robomp's image makes its root `0775 root:root` (umask 0002). Robomp, as
+    root, fetches there: only root is in gid 0. It refuses a root that `omp`,
+    the slots' and the pool-git user's group, can write."""
+    mgr, pool, _ = root_pool
+    root = pool.parent.parent
+    os.chown(root, 0, gid)
+    root.chmod(0o775)
+
+    if refused:
+        with pytest.raises(RuntimeError, match="nor by a group other than gid 0"):
+            mgr.transport.fetch_pool(repo="octo/widget", pool_dir=pool)
+    else:
+        mgr.transport.fetch_pool(repo="octo/widget", pool_dir=pool)

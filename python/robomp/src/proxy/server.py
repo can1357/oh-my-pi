@@ -30,6 +30,8 @@ from robomp.config import Settings
 from robomp.git_ops import (
     GitCommandError,
     HeadDriftError,
+    pool_git_identity,
+    robomp_git_env,
     validate_fetch_ref,
 )
 from robomp.git_ops import (
@@ -264,9 +266,19 @@ def _git_probe_env(repo_dir: Path) -> dict[str, str]:
 
 
 def _read_remote_urls(repo_dir: Path, slot_uid: int | None = None, *, push: bool = False) -> list[str]:
-    """Read every configured fetch URL or push URL for `origin` without contacting it."""
+    """Read every configured fetch URL or push URL for `origin` without contacting it.
+
+    Fetch URLs are read from the pool clone (the fetch endpoints), whose
+    config the slots can write, so that git runs with `robomp_git_env` and
+    reads robomp's own config for the pool, as the pool-git user
+    (`pool_git_identity`). Push URLs are read from the workspace checkout, as
+    its slot when slots are in use.
+    """
     env = _git_probe_env(repo_dir)
-    slot_kwargs = _slot_subprocess_kwargs(slot_uid)
+    run_as = _slot_subprocess_kwargs(slot_uid)
+    if not push and not run_as:
+        env.update(robomp_git_env(repo_dir))
+        run_as = pool_git_identity()
     selector = ["--push", "--all"] if push else ["--all"]
     try:
         proc = subprocess.run(
@@ -276,7 +288,7 @@ def _read_remote_urls(repo_dir: Path, slot_uid: int | None = None, *, push: bool
             check=False,
             timeout=_ORIGIN_READ_TIMEOUT_SECONDS,
             env=env,
-            **slot_kwargs,
+            **run_as,
         )
     except subprocess.TimeoutExpired as exc:
         raise HTTPException(504, "timeout reading origin url") from exc
