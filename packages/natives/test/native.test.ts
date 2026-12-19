@@ -825,7 +825,7 @@ console.log("ok");
 
 		it.skipIf(process.platform !== "linux" || !Bun.which("systemd-inhibit"))(
 			"registers a login1 inhibitor for the handle's lifetime",
-			() => {
+			async () => {
 				const reason = `omp-natives ${crypto.randomUUID()}`;
 				const held = () =>
 					Bun.spawnSync(["systemd-inhibit", "--list", "--no-pager"]).stdout.toString().includes(reason);
@@ -833,13 +833,16 @@ console.log("ok");
 				try {
 					assertion = PowerAssertion.start({ reason, idle: true });
 				} catch {
-					return; // No system bus here; the failure vocabulary is covered above.
+					return; // The system bus is absent here. The failure vocabulary is covered above.
 				}
 				try {
 					expect(held()).toBe(true);
 				} finally {
 					assertion.stop();
 				}
+				// logind releases the inhibitor in another process. No in-process signal reports the release.
+				// Poll until the listing catches up.
+				for (let attempt = 0; attempt < 50 && held(); attempt++) await Bun.sleep(100);
 				expect(held()).toBe(false);
 			},
 		);

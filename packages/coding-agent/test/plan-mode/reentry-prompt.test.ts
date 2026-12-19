@@ -11,6 +11,7 @@ const BASE = {
 	iterative: false,
 	askAvailable: true,
 	taskAvailable: true,
+	waitAvailable: true,
 	scoutAvailable: true,
 	reentry: false,
 	planExists: true,
@@ -56,5 +57,10 @@ describe("plan-mode-active tool availability", () => {
 
 		const withTask = render({ taskAvailable: true, scoutAvailable: true });
 		expect(withTask).toContain("(via `task`)");
+	});
+
+	it("names the wait tool only when it is available", () => {
+		expect(render({ waitAvailable: false })).not.toContain("`wait`");
+		expect(render({ waitAvailable: true })).toContain("`wait`");
 	});
 });
