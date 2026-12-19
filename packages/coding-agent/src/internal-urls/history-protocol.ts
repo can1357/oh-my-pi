@@ -596,9 +596,8 @@ function formatSnapcompactArchive({ branch, start, end, compaction }: Snapcompac
 		if (entry.type !== "message") continue;
 		const message = entry.message;
 		if (message.role === "assistant") {
-			const assistantMessage = message as AssistantMessage;
-			if (assistantMessage.retryRecovery) continue;
-			for (const block of assistantMessage.content) {
+			if (message.retryRecovery) continue;
+			for (const block of message.content) {
 				if (block.type !== "toolCall" || hiddenCalls.has(block.id)) continue;
 				lines.push(
 					`## call ${escapeHarnessTags(block.id)} · ${escapeHarnessTags(block.name)} · entry ${entry.id}`,

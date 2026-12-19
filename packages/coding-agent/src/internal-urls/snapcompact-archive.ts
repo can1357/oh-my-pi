@@ -1,11 +1,10 @@
 /**
  * Where the SnapCompact archive in a session's model context sits on its live
  * branch. `history://current/archive` reads the span; hints check it exists.
- * The walk stops at the latest reset and reads only entry types, ids and the
- * active compaction's preserved data, never message bodies.
+ * Finding the bounds reads no message bodies.
  */
-import { canReplayRemoteCompaction } from "@oh-my-pi/pi-agent-core/compaction";
 import * as snapcompact from "@oh-my-pi/snapcompact";
+import { getReadableCompactionEntry } from "../session/session-context";
 import type { CompactionEntry, SessionEntry } from "../session/session-entries";
 import type { ToolSession } from "../tools";
 import { ownedSessionJournal } from "../tools/context-notes";
@@ -32,24 +31,14 @@ export function snapcompactArchiveSpan(session: ToolSession): SnapcompactArchive
 	const manager = ownedSessionJournal(session);
 	if (typeof manager === "string") return undefined;
 	const branch = manager.getBranchView?.() ?? manager.getBranch();
-	const model = session.getActiveModel?.();
-	let compaction: CompactionEntry | undefined;
-	let firstKept = -1;
-	let start = 0;
-	for (let i = branch.length - 1; i >= 0; i--) {
-		const entry = branch[i];
-		if (entry.type === "reset_boundary") {
-			start = i + 1;
-			break;
-		}
-		if (compaction) {
-			if (entry.id === compaction.firstKeptEntryId) firstKept = i;
-		} else if (entry.type === "compaction" && (!model || canReplayRemoteCompaction(entry.preserveData, model))) {
-			if (!snapcompact.getPreservedArchive(entry.preserveData)) return undefined;
-			compaction = entry;
-		}
+	const compaction = getReadableCompactionEntry(branch, session.getActiveModel?.());
+	if (!compaction || !snapcompact.getPreservedArchive(compaction.preserveData)) return undefined;
+	const start = branch.findLastIndex(entry => entry.type === "reset_boundary") + 1;
+	const index = branch.lastIndexOf(compaction);
+	if (index <= start) return undefined;
+	// A kept entry outside this stretch belongs to another window or branch.
+	for (let end = index - 1; end >= start; end--) {
+		if (branch[end].id === compaction.firstKeptEntryId) return { branch, start, end, compaction };
 	}
-	// SnapCompact always records a kept entry; one missing from this stretch is a foreign boundary.
-	if (!compaction || firstKept < 0) return undefined;
-	return { branch, start, end: firstKept, compaction };
+	return undefined;
 }
