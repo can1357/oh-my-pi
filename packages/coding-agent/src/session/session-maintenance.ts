@@ -3647,6 +3647,7 @@ export class SessionMaintenance {
 	): IdleCompactionGateDecision {
 		const storedTokens = this.#estimateStoredContextTokens();
 		const contextTokens = Math.max(storedTokens, this.#host.getContextUsage({ contextWindow })?.tokens ?? 0);
+		const lastAssistant = this.#host.findLastAssistantMessage();
 		return evaluateIdleCompactionGate({
 			mode: "cold-resume",
 			model,
@@ -3663,7 +3664,9 @@ export class SessionMaintenance {
 				? { compactionTriggerTokens: resolveThresholdTokens(contextWindow, settings) }
 				: {}),
 			promptCacheStatus: this.#host.getPromptCacheStatus(),
-			lastAssistantTimestamp: this.#host.findLastAssistantMessage()?.timestamp,
+			// The idle-timeout fallback counts from the reply's settle, not its request
+			// start: a long turn otherwise reads as idle seconds after its reply lands (#23263).
+			lastAssistantTimestamp: lastAssistant?.completedAt ?? lastAssistant?.timestamp,
 		});
 	}
 
