@@ -4,7 +4,7 @@
 
 ### Added
 
-- Explicitly free models on supported endpoints can refresh a large cached prefix once per reply, even without dollar savings (by [@anagnorisis2peripeteia](https://github.com/anagnorisis2peripeteia)).
+- Explicitly free models on supported endpoints can refresh a large cached prefix once per reply, even without dollar savings ([#23485](https://github.com/can1357/oh-my-pi/pull/23485) by [@anagnorisis2peripeteia](https://github.com/anagnorisis2peripeteia)).
 
 ## [19.8.4] - 2026-12-19
 
