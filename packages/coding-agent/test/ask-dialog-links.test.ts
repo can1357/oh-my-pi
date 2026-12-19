@@ -1,5 +1,5 @@
 import { describe, expect, it } from "bun:test";
-import { inlineCodeSpans } from "@oh-my-pi/pi-coding-agent/ui/overlays/panels/ask-dialog";
+import { inlineCodeSpans } from "../src/ui/overlays/panels/ask-dialog";
 
 describe("ask option spans", () => {
 	it("links bare URLs and Markdown links, leaving trailing punctuation and inline code as they were", () => {
