@@ -488,8 +488,12 @@ export function createReadToolDefinition(cwd: string, options?: ReadToolOptions)
 		label: "Read",
 		description: tool.description,
 		parameters: legacyReadSchema,
-		approval: "read",
+		approval: (params, context, query) =>
+			typeof tool.approval === "function"
+				? tool.approval({ path: stringField(params, "path") ?? "" }, context, query)
+				: (tool.approval ?? "read"),
 		approvalCacheTargets: params => tool.approvalCacheTargets?.({ path: stringField(params, "path") ?? "" }),
+		approvalRestrictionPaths: params => tool.approvalRestrictionPaths?.({ path: stringField(params, "path") ?? "" }),
 		renderCall: (params, options, themeArg) => {
 			const theme = renderTheme(options, themeArg);
 			const readPath = stringField(params, "path") ?? "";

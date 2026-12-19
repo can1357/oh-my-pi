@@ -1,14 +1,7 @@
 import type { AgentToolContext, AgentToolResult, AgentToolUpdateCallback, ToolApproval } from "@oh-my-pi/pi-agent-core";
-import { untilAborted } from "@oh-my-pi/pi-utils";
 import type { ToolSession } from "../tools";
-import {
-	approvalRestrictions,
-	denyError,
-	extensionAnswerable,
-	requestApproval,
-	resolveApproval,
-	resolveApprovalFromContext,
-} from "../tools/approval";
+import { type ApprovalSubject, authorizeDirectSubject } from "../tools/approval";
+import type { EvalPreludeSource } from "./js/worker-protocol";
 
 /** Host context supplied when an eval prelude calls back out of its language VM. */
 export interface EvalPreludeContext {
@@ -95,6 +88,12 @@ export interface EvalPreludeDefinition {
 	guidance?: string;
 	/** Approval tier or argument-dependent approval decision for host calls. */
 	approval?: ToolApproval;
+	/** Target paths keyed under `always-ask-cached` and checked against `tools.restrictedFolders`. */
+	approvalCacheTargets?: ApprovalSubject["approvalCacheTargets"];
+	/** Additional filesystem paths checked against `tools.restrictedFolders`, in addition to any `approvalCacheTargets`. */
+	approvalRestrictionPaths?: ApprovalSubject["approvalRestrictionPaths"];
+	/** Whether this prelude touches the host filesystem (defaults to true for `restrictedFolders`). */
+	approvalTouchesFilesystem?: ApprovalSubject["approvalTouchesFilesystem"];
 	/** Live availability predicate. Omission means enabled. */
 	enabled?: () => boolean;
 	/**
@@ -132,6 +131,16 @@ export function getEnabledEvalPreludes(definitions: readonly EvalPreludeDefiniti
 		if (definition.enabled?.() !== false) enabledByName.set(definition.name, definition);
 	}
 	return Array.from(enabledByName.values());
+}
+
+/** Project enabled session preludes with non-empty JavaScript source into worker payloads. */
+export function javascriptPreludeSources(session: ToolSession): EvalPreludeSource[] {
+	const definitions = getEnabledEvalPreludes(session.getEvalPreludes?.() ?? []);
+	return definitions.flatMap(definition =>
+		definition.javascript.trim().length === 0
+			? []
+			: [{ name: definition.name, exports: [...definition.exports], source: definition.javascript }],
+	);
 }
 
 /**
@@ -187,63 +196,22 @@ async function approvePreludeInvocation(
 	parameters: unknown,
 	context: EvalPreludeContext,
 ): Promise<void> {
-	context.signal?.throwIfAborted();
 	// Fourth execute-time site: same helper as wrapper/cursor/mcp so a missing
 	// context cannot silently yolo. Empty `context.context` fail-closes;
 	// omitting it inherits the live session settings (schema default yolo).
-	const settings = context.context?.settings ?? context.session.settings;
-	const { approvalMode: mode, userPolicies: policies } = resolveApprovalFromContext(
-		context.context ?? (settings ? { settings } : undefined),
-	);
-	const subject: { name: string; approval?: ToolApproval } = { name: definition.name };
-	if (definition.approval !== undefined) subject.approval = definition.approval;
-	// A prelude names no path of its own, so a restricted folder matches it by the session's directory.
-	const resolved = resolveApproval(
-		subject,
-		parameters,
-		mode,
-		policies,
-		undefined,
-		approvalRestrictions(settings, context.session.cwd),
-	);
-	if (resolved.policy === "deny") throw denyError(resolved, definition.name);
-	if (resolved.policy !== "prompt") return;
-
-	const ui = context.context?.hasUI === false ? undefined : context.context?.ui;
 	// Through the session's broker the approval is reported like a tool's (events and journal) and an extension
 	// may answer it; a context without one (no extension runner) shows the dialog alone.
-	const broker = context.context?.approvalBroker;
-	const { answer, by } = await untilAborted(context.signal, () =>
-		requestApproval(ui, subject, parameters, {
-			reason: resolved.reason,
-			signal: context.signal,
-			broker: broker
-				? {
-						broker,
-						subject: {
-							sessionId: context.session.getSessionId?.() ?? "",
-							approvalId: crypto.randomUUID(),
-							toolCallId: context.toolCallId,
-							...(context.parentToolCallId !== undefined && { parentToolCallId: context.parentToolCallId }),
-							toolName: definition.name,
-							...(resolved.reason ? { reason: resolved.reason } : {}),
-							approvalMode: mode,
-							safetyChecks: false,
-						},
-						answerable: extensionAnswerable(resolved, { hasUI: ui !== undefined, safetyChecks: false }),
-					}
-				: null,
-		}),
-	);
-	if (!ui) {
-		throw new Error(
-			`Eval prelude "${definition.name}" requires approval but no interactive UI is available.\n` +
-				`Set tools.approval.${definition.name}: allow or use an interactive UI to approve the call.`,
-		);
-	}
-	if (answer === "deny") {
-		throw new Error(`Eval prelude call denied by ${by === "extension" ? "extension" : "user"}: ${definition.name}`);
-	}
+	await authorizeDirectSubject(definition, parameters, {
+		cwd: context.session.cwd,
+		settings: context.session.settings,
+		sessionId: context.session.getSessionId?.() ?? undefined,
+		context: context.context,
+		signal: context.signal,
+		label: `Eval prelude "${definition.name}"`,
+		denyMessage: by => `Eval prelude call denied by ${by === "extension" ? "extension" : "user"}: ${definition.name}`,
+		toolCallId: context.toolCallId,
+		parentToolCallId: context.parentToolCallId,
+	});
 }
 
 /**

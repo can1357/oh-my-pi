@@ -1,3 +1,4 @@
+import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
 import type { AgentToolResult, ToolApprovalDecision } from "@oh-my-pi/pi-agent-core";
 import type { ModelCost } from "@oh-my-pi/pi-catalog/types";
@@ -8,6 +9,7 @@ import type { EvalPreludeContext, HostEvalPreludeDefinition } from "../eval/prel
 import { cfgRatchetEnabled } from "../tools/settings";
 import ratchetDocumentation from "../prompts/tools/ratchet.md" with { type: "text" };
 import type { ToolSession } from "../tools";
+import { approvalDirectoryKey } from "../tools/approval-cache";
 // @ts-expect-error Bun imports this JavaScript source as text instead of evaluating its module shape.
 import ratchetJavascript from "./prelude.js" with { type: "text" };
 import ratchetPython from "./prelude.py" with { type: "text" };
@@ -15,6 +17,7 @@ import {
 	applyPlan,
 	approvalStatus,
 	checkVariant,
+	flowDir,
 	gateVariant,
 	initFlow,
 	type PriceLookup,
@@ -285,6 +288,23 @@ export function createRatchetPrelude(session: ToolSession): HostEvalPreludeDefin
 		python: ratchetPython,
 		exports: ["ratchet"],
 		approval: ratchetApproval,
+		// Every action names its flow, so a grant covers that flow's directory alone; an invalid call has no target.
+		approvalCacheTargets: parameters => {
+			const parsed = paramsSchema(parameters);
+			if (parsed instanceof type.errors) return undefined;
+			try {
+				return [approvalDirectoryKey(flowDir(session.cwd, parsed.flow))];
+			} catch (err) {
+				if (err instanceof RatchetError) return undefined;
+				throw err;
+			}
+		},
+		// `init` reads the case and harness files it names.
+		approvalRestrictionPaths: parameters => {
+			const parsed = paramsSchema(parameters);
+			if (parsed instanceof type.errors || parsed.action !== "init") return undefined;
+			return [...parsed.cases, ...parsed.harness].map(p => path.resolve(session.cwd, p));
+		},
 		enabled: () => cfgRatchetEnabled.get(session.settings) === true,
 		invoke: async (parameters, context) => {
 			const parsed = paramsSchema(parameters);

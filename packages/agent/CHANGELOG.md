@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- `AgentTool.approvalTouchesFilesystem` lets a tool opt out of the implicit `cwd` restricted-folder check; `approvalRestrictionPaths` now applies alongside `approvalCacheTargets`
+
 ## [19.6.1] - 2026-12-14
 
 ### Fixed

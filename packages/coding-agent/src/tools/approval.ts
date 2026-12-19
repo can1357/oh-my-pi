@@ -39,6 +39,7 @@ import {
 	type ApprovalGrants,
 	approvalCacheKeyForPath,
 	approvalGrantKey,
+	getApprovalGrants,
 } from "./approval-cache";
 import { cfgToolsApproval, cfgToolsApprovalMode, cfgToolsRestrictedFolders } from "./settings";
 import {
@@ -68,9 +69,15 @@ export interface ResolvedExecuteTimeApproval {
 	userPolicies: Record<string, unknown>;
 }
 
-type ApprovalSubject = Pick<
+/** Minimal tool or prelude surface evaluated by approval resolution, grant caching, and restricted-folder checks. */
+export type ApprovalSubject = Pick<
 	AgentTool,
-	"name" | "approval" | "formatApprovalDetails" | "approvalCacheTargets" | "approvalRestrictionPaths"
+	| "name"
+	| "approval"
+	| "formatApprovalDetails"
+	| "approvalCacheTargets"
+	| "approvalRestrictionPaths"
+	| "approvalTouchesFilesystem"
 > & {
 	/**
 	 * Previous public name of this tool, when a rename changed how it mints.
@@ -215,6 +222,11 @@ function approvalCacheTargets(tool: ApprovalSubject, args: unknown): string[] {
 	return (tool.approvalCacheTargets?.(args) ?? []).filter(target => typeof target === "string" && target.length > 0);
 }
 
+/** Whether the tool reports at least one cache target for this call, so a grant can remember it. */
+export function hasApprovalCacheTargets(tool: ApprovalSubject, args: unknown): boolean {
+	return approvalCacheTargets(tool, args).length > 0;
+}
+
 /**
  * The folder key whose one-level grant covers `target`: a directory key is its own folder, an
  * absolute file key its parent's. `undefined` for anything else (internal or web URLs, tree keys).
@@ -288,7 +300,7 @@ export function approvalFolderCandidate(
 /**
  * Record the grant an approved `always-ask-cached` prompt answered, keyed by the capability the
  * call resolved to: the folder for a directory answer, else every exact target. A tree target (a
- * recursive search) also records the folder grant it includes.
+ * recursive search) at the read tier also records the folder grant it includes.
  */
 export function recordApprovalGrant(
 	tool: ApprovalSubject,
@@ -306,7 +318,9 @@ export function recordApprovalGrant(
 	for (const target of approvalCacheTargets(tool, args)) {
 		grants.record(approvalGrantKey(capability, target), tool.name, tier);
 		const folderKey = approvalTreeSearchFolderKey(target);
-		if (folderKey !== undefined) grants.record(approvalGrantKey(capability, folderKey), tool.name, tier);
+		if (folderKey !== undefined && capability === "read") {
+			grants.record(approvalGrantKey(capability, folderKey), tool.name, tier);
+		}
 	}
 }
 
@@ -323,7 +337,10 @@ function isToolTier(value: unknown): value is ToolTier {
 	return typeof value === "string" && TIER_VALUES.has(value as ToolTier);
 }
 
-function normalizeDecision(value: unknown): Omit<ResolvedApproval, "policy"> & { policy?: ApprovalPolicy } {
+/** Normalize a tool's raw approval tier or decision object into a structured decision, defaulting unknown values to `"exec"`. */
+export function normalizeApprovalDecision(
+	value: unknown,
+): Omit<ResolvedApproval, "policy"> & { policy?: ApprovalPolicy } {
 	if (isToolTier(value)) {
 		return { tier: value, override: false };
 	}
@@ -356,7 +373,7 @@ function getToolDecision(
 	const approval = tool.approval;
 	const decision: ToolApprovalDecision | undefined =
 		typeof approval === "function" ? approval(args, context, query) : approval;
-	return normalizeDecision(decision);
+	return normalizeApprovalDecision(decision);
 }
 
 /**
@@ -559,14 +576,18 @@ function isWithinFolder(root: string, candidate: string): boolean {
  * Absolute filesystem paths a call touches, keyed like grants (symlinks resolved, case-folded on
  * Windows); `recursive` marks a search that reads the whole tree below its path. A call whose tool
  * reports no targets is matched by the directory it runs in — its own `cwd` argument when it names
- * one, else the session's — plus any `approvalRestrictionPaths`. Non-filesystem targets (internal
- * and web URLs) touch no folder.
+ * one, else the session's; that `cwd` fallback is skipped when `approvalTouchesFilesystem` returns
+ * `false`. Any `approvalRestrictionPaths` are checked in addition to the `approvalCacheTargets`.
+ * Non-filesystem targets (internal and web URLs) touch no folder.
  */
 function restrictionSubjects(
 	tool: ApprovalSubject,
 	args: unknown,
 	cwd: string | undefined,
 ): { path: string; recursive: boolean }[] {
+	const extraRestrictionSubjects = (tool.approvalRestrictionPaths?.(args) ?? [])
+		.filter(target => path.isAbsolute(target))
+		.map(target => ({ path: approvalCacheKeyForPath(target), recursive: false }));
 	const targets = approvalCacheTargets(tool, args);
 	if (targets.length > 0) {
 		const subjects: { path: string; recursive: boolean }[] = [];
@@ -578,11 +599,11 @@ function restrictionSubjects(
 				subjects.push({ path: approvalCacheKeyForPath(subject), recursive: treeFolder !== undefined });
 			}
 		}
+		subjects.push(...extraRestrictionSubjects);
 		return subjects;
 	}
-	const subjects = (tool.approvalRestrictionPaths?.(args) ?? [])
-		.filter(target => path.isAbsolute(target))
-		.map(target => ({ path: approvalCacheKeyForPath(target), recursive: false }));
+	const subjects = extraRestrictionSubjects;
+	if (tool.approvalTouchesFilesystem?.(args) === false) return subjects;
 	if (cwd === undefined) return subjects;
 	let workingDirectory = cwd;
 	const requested = isRecord(args) ? args.cwd : undefined;
@@ -595,6 +616,21 @@ function restrictionSubjects(
 	}
 	subjects.push({ path: approvalCacheKeyForPath(workingDirectory), recursive: false });
 	return subjects;
+}
+
+/** Configured restricted folders as absolute paths: blanks dropped, `~` expanded, relatives resolved against `base`. */
+function normalizeRestrictedFolders(restrictedFolders: readonly unknown[], base: string): string[] {
+	const folders: string[] = [];
+	for (const entry of restrictedFolders) {
+		if (typeof entry !== "string" || entry.trim().length === 0) continue;
+		folders.push(path.resolve(base, expandTilde(entry.trim())));
+	}
+	return folders;
+}
+
+/** `tools.restrictedFolders` of `settings` as absolute paths for calls running in `cwd`. */
+export function resolveRestrictedFolderPaths(settings: Settings | undefined, cwd: string): string[] {
+	return settings ? normalizeRestrictedFolders(cfgToolsRestrictedFolders.get(settings), cwd) : [];
 }
 
 /**
@@ -610,14 +646,10 @@ export function restrictedFolderReason(
 	restrictions: ApprovalRestrictions | undefined,
 ): string | undefined {
 	if (!restrictions || restrictions.restrictedFolders.length === 0) return undefined;
-	const base = restrictions.cwd ?? process.cwd();
 	// Compared by key, shown as configured: a Windows key is case-folded.
-	const folders: { key: string; label: string }[] = [];
-	for (const entry of restrictions.restrictedFolders) {
-		if (typeof entry !== "string" || entry.trim().length === 0) continue;
-		const label = path.resolve(base, expandTilde(entry.trim()));
-		folders.push({ key: approvalCacheKeyForPath(label), label });
-	}
+	const folders = normalizeRestrictedFolders(restrictions.restrictedFolders, restrictions.cwd ?? process.cwd()).map(
+		label => ({ key: approvalCacheKeyForPath(label), label }),
+	);
 	if (folders.length === 0) return undefined;
 	for (const subject of restrictionSubjects(tool, args, restrictions.cwd)) {
 		for (const { key, label } of folders) {
@@ -899,7 +931,8 @@ function approvalGrantChoices(
 	}
 	const targets = approvalCacheTargets(tool, args);
 	if (targets.some(target => target !== folder?.key)) {
-		const files = targets.every(approvalTargetNamesFile);
+		// Opaque keys (`archive:all`, `dsm:id:…`) name no file: only absolute paths can.
+		const files = targets.every(target => path.isAbsolute(target) && approvalTargetNamesFile(target));
 		grants.push({
 			scope: "target",
 			label: files ? "Approve File" : "Approve",
@@ -1273,4 +1306,117 @@ export function approvalAnswerForChoice(
 		if (choice === grant.alwaysLabel) return { grant: grant.scope, always: true };
 	}
 	return "deny";
+}
+
+/**
+ * Resolve and interactively prompt approval for a non-wrapped bridge subject
+ * (eval preludes and unwrapped subagent fallback). Shared across bridge sites
+ * so missing-UI fail-closed behavior and `context` forwarding cannot drift.
+ * When the context carries an `approvalBroker`, the broker reports and journals the approval like
+ * a tool's and lets extensions answer it while a UI is present; without a UI the call always
+ * fails closed.
+ */
+export async function authorizeDirectSubject(
+	subject: ApprovalSubject,
+	args: unknown,
+	options: {
+		cwd: string;
+		settings?: Settings;
+		sessionId?: string;
+		context?: AgentToolContext;
+		signal?: AbortSignal;
+		label: string;
+		/** The calling tool call's id; with `context.approvalBroker` it reports the approval through the broker. */
+		toolCallId: string;
+		/** Parent tool call id; defaults to `context.parentToolCallId`. */
+		parentToolCallId?: string;
+		/** Error message for a denial; defaults to `<label> denied by user|extension.` */
+		denyMessage?: (by: ApprovalAnswerer) => string;
+	},
+): Promise<void> {
+	options.signal?.throwIfAborted();
+	const settings = options.context?.settings ?? options.settings;
+	const { approvalMode: mode, userPolicies: policies } = resolveApprovalFromContext(
+		options.context ?? (settings ? { settings } : undefined),
+	);
+	const sessionId = options.sessionId || options.context?.sessionManager?.getSessionId?.() || undefined;
+	const grants =
+		mode === "always-ask-cached" && sessionId ? getApprovalGrants(settings?.getAgentDir(), sessionId) : undefined;
+	// Named secrets never reach the prompt, an extension or the journal, and a call carrying one never
+	// consumes or creates a cached grant: the same handling as `ExtensionToolWrapper`.
+	const secrets = options.context?.toolSecrets;
+	const scrub = (text: string): string => secrets?.sanitizeText(text) ?? text;
+	// Target resolution and the broker can echo raw argument values in their errors: scrub them on the way out.
+	try {
+		const observableArgs =
+			secrets && typeof args === "object" && args !== null
+				? secrets.sanitizeArguments(args as Record<string, unknown>, subject.name)
+				: args;
+		const privateApproval = observableArgs !== args;
+		const resolved = resolveApproval(
+			subject,
+			args,
+			mode,
+			policies,
+			privateApproval ? undefined : grants,
+			approvalRestrictions(settings, options.cwd),
+			options.context,
+		);
+		if (resolved.policy === "deny") throw new Error(scrub(denyError(resolved, subject.name).message));
+		if (resolved.policy !== "prompt") return;
+		const reason = resolved.reason === undefined ? undefined : scrub(resolved.reason);
+
+		const ui = options.context?.hasUI === false ? undefined : options.context?.ui;
+		const noUiMessage = scrub(
+			resolved.source === "restriction"
+				? `${options.label} requires approval but no interactive UI is available.\n` +
+						`Reason: ${resolved.reason}\n` +
+						`A restricted folder (tools.restrictedFolders) asks in every approval mode.`
+				: `${options.label} requires approval but no interactive UI is available.\n` +
+						`Set tools.approval.${subject.name}: allow or use an interactive UI to approve the call.`,
+		);
+		const grantable =
+			!privateApproval &&
+			grants !== undefined &&
+			resolved.source === "mode" &&
+			hasApprovalCacheTargets(subject, args);
+		const broker = options.context?.approvalBroker;
+		if (!ui && !broker) throw new Error(noUiMessage);
+		const parentToolCallId = options.parentToolCallId ?? options.context?.parentToolCallId;
+		const { answer, by } = await untilAborted(options.signal, () =>
+			requestApproval(ui, subject, privateApproval ? observableArgs : args, {
+				reason,
+				grants: grantable,
+				signal: options.signal,
+				sanitizeText: secrets?.sanitizeText,
+				broker: broker
+					? {
+							broker,
+							subject: {
+								sessionId: sessionId ?? "",
+								approvalId: crypto.randomUUID(),
+								toolCallId: options.toolCallId,
+								...(parentToolCallId !== undefined && { parentToolCallId }),
+								toolName: subject.name,
+								...(reason ? { reason } : {}),
+								approvalMode: mode,
+								safetyChecks: false,
+							},
+							answerable: extensionAnswerable(resolved, { hasUI: ui !== undefined, safetyChecks: false }),
+						}
+					: null,
+			}),
+		);
+		if (!ui) throw new Error(noUiMessage);
+		if (answer === "deny") {
+			const denier = by === "extension" ? "extension" : "user";
+			throw new Error(scrub(options.denyMessage?.(by) ?? `${options.label} denied by ${denier}.`));
+		}
+		if (grantable && typeof answer === "object" && grants) {
+			recordApprovalGrant(subject, args, grants, resolved.tier, answer);
+		}
+	} catch (err) {
+		if (secrets && err instanceof Error) err.message = scrub(err.message);
+		throw err;
+	}
 }

@@ -1,4 +1,5 @@
 import * as fs from "node:fs/promises";
+import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
 import { ToolError } from "../tools/tool-errors";
 import { logger, untilAborted } from "@oh-my-pi/pi-utils";
@@ -6,6 +7,7 @@ import type { HostEvalPreludeDefinition } from "../eval/preludes";
 import dsmDocumentation from "../prompts/tools/dsm.md" with { type: "text" };
 import dsmGuidance from "../prompts/tools/dsm-guidance.md" with { type: "text" };
 import type { ToolSession } from "../tools";
+import { approvalTargetKey } from "../tools/approval-targets";
 import { resolveToCwd } from "../tools/path-utils";
 import { parseBinaryView } from "../tools/read-binary";
 import { cfgToolsMaxTimeout } from "../tools/settings";
@@ -277,6 +279,45 @@ export function createDsmPrelude(session: ToolSession): HostEvalPreludeDefinitio
 				return null;
 		}
 	};
+	/** Ref of the first connected database this session holds under the active backend that `match` accepts. */
+	const findOwnedRef = (match: (db: DisasmDatabase) => boolean): string | undefined => {
+		const backend = cfgDisasmBackend.get(session.settings);
+		for (const entry of owner.references.values()) {
+			if (entry.backend === backend && entry.db.connected && match(entry.db)) return entry.db.ref;
+		}
+		return undefined;
+	};
+	/** Ref of the only distinct connected database this session holds, or undefined when none or several. */
+	const soleOwnedRef = (): string | undefined => {
+		const backend = cfgDisasmBackend.get(session.settings);
+		let sole: DisasmDatabase | undefined;
+		for (const entry of owner.references.values()) {
+			if (entry.backend !== backend || !entry.db.connected) continue;
+			if (!sole) sole = entry.db;
+			else if (sole.handle !== entry.db.handle) return undefined;
+		}
+		return sole?.ref;
+	};
+	const resolveDsmTargetRef = (parameters: unknown): string | undefined => {
+		const parsed = paramsSchema(parameters);
+		if (parsed instanceof type.errors) return undefined;
+		if (parsed.action === "open") {
+			const handle = parseDatabaseHandle(parsed.path);
+			return handle ? findOwnedRef(db => db.handle === parsed.path || db.id === handle.id) : parsed.path;
+		}
+		if (parsed.action === "get") {
+			if (parsed.ref) {
+				const ref = parsed.ref;
+				return findOwnedRef(db => db.id === ref || db.name === ref || db.ref === ref) ?? ref;
+			}
+			return soleOwnedRef();
+		}
+		if (!("lease" in parsed)) return undefined;
+		const entry = owner.references.get(parsed.lease);
+		return entry && entry.backend === cfgDisasmBackend.get(session.settings) && entry.db.connected
+			? entry.db.ref
+			: undefined;
+	};
 	return {
 		name: "dsm",
 		documentation: dsmDocumentation,
@@ -289,6 +330,33 @@ export function createDsmPrelude(session: ToolSession): HostEvalPreludeDefinitio
 			const parsed = paramsSchema(parameters);
 			if (parsed instanceof type.errors || parsed.action === "exec") return "exec";
 			return parsed.action === "list" || parsed.action === "get" || parsed.action === "view" ? "read" : "write";
+		},
+		approvalCacheTargets: parameters => {
+			const ref = resolveDsmTargetRef(parameters);
+			if (!ref) return undefined;
+			// An unowned bare id is an opaque database name, not a path: never offer the cwd as a folder grant for it.
+			// `open` names a file path, so it keeps path semantics.
+			const parsed = paramsSchema(parameters);
+			const bareId =
+				!(parsed instanceof type.errors) &&
+				parsed.action !== "open" &&
+				!findOwnedRef(db => db.ref === ref) &&
+				!path.isAbsolute(ref) &&
+				!ref.includes("/") &&
+				!ref.startsWith(".") &&
+				!ref.startsWith("~");
+			if (bareId) return [`dsm:id:${ref}`];
+			const key = approvalTargetKey(session.cwd, splitSliceRef(ref).path);
+			return key ? [key] : undefined;
+		},
+		// An unowned bare ref is cached under an opaque `dsm:id:` key, but `get` may still open it as a file below the cwd.
+		approvalRestrictionPaths: parameters => {
+			const ref = resolveDsmTargetRef(parameters);
+			const parsed = paramsSchema(parameters);
+			if (!ref || parsed instanceof type.errors || parsed.action !== "get" || findOwnedRef(db => db.ref === ref)) {
+				return undefined;
+			}
+			return [resolveToCwd(splitSliceRef(ref).path, session.cwd)];
 		},
 		invoke: async (parameters, context) => {
 			const parsed = paramsSchema(parameters);

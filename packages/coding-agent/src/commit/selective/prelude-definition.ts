@@ -1,4 +1,6 @@
+import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
+import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import { sessionShellEnv } from "../../exec/bash-executor";
 import { ToolError } from "../../tools/tool-errors";
 import type { EvalPreludeContext, HostEvalPreludeDefinition } from "../../eval/preludes";
@@ -6,6 +8,8 @@ import commitDocumentation from "../../prompts/tools/commit.md" with { type: "te
 import commitGuidance from "../../prompts/tools/commit-guidance.md" with { type: "text" };
 import { AgentRegistry, MAIN_AGENT_ID } from "../../registry/agent-registry";
 import type { ToolSession } from "../../tools";
+import { approvalDirectoryKey } from "../../tools/approval-cache";
+import { approvalTreeSearchKey } from "../../tools/approval-targets";
 import { resolveOutputMaxColumns } from "../../tools/output-meta";
 import { resolveToCwd } from "../../tools/path-utils";
 import { owningSessionId } from "../../tools/session-id";
@@ -191,6 +195,19 @@ export function createCommitPrelude(session: ToolSession): HostEvalPreludeDefini
 		}
 	};
 
+	/** The repository root enclosing `startDir`; `undefined` outside a repository. */
+	const resolveEnclosingRepoRoot = (startDir: string): string | undefined =>
+		vcs.gitInfo(path.resolve(startDir))?.repoRoot;
+	/** The repository a call acts on; `undefined` for invalid arguments or an unknown draft, so no grant covers it. */
+	const resolveCommitTargetRoot = (parameters: unknown): string | undefined => {
+		const parsed = paramsSchema(parameters);
+		if (parsed instanceof type.errors) return undefined;
+		if (parsed.action === "draft") {
+			const base = parsed.repo === undefined ? session.cwd : resolveToCwd(parsed.repo, session.cwd);
+			return resolveEnclosingRepoRoot(base);
+		}
+		return drafts.get(parsed.draft)?.draft.root;
+	};
 	return {
 		name: "commit",
 		documentation: commitDocumentation,
@@ -202,6 +219,10 @@ export function createCommitPrelude(session: ToolSession): HostEvalPreludeDefini
 		approval: parameters => {
 			const parsed = paramsSchema(parameters);
 			return parsed instanceof type.errors || parsed.action === "commit" ? "exec" : "read";
+		},
+		approvalCacheTargets: parameters => {
+			const root = resolveCommitTargetRoot(parameters);
+			return root ? [approvalTreeSearchKey(approvalDirectoryKey(root))] : undefined;
 		},
 		invoke: async (parameters, invocation) => {
 			const parsed = paramsSchema(parameters);

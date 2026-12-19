@@ -1529,6 +1529,20 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 		const target = splitPathAndSel(readPath);
 		return target.sel === undefined && splitPdfImageReadPath(readPath) ? "exec" : "read";
 	}
+	#hasMixedApprovalTiers(parts: readonly string[]): boolean {
+		if (parts.length < 2) return false;
+		const first = this.#singleApprovalTier(parts[0]);
+		return parts.some(part => this.#singleApprovalTier(part) !== first);
+	}
+	#approvalKeysOfParts(parts: readonly string[]): string[] {
+		const keys: string[] = [];
+		for (const part of parts) {
+			for (const key of this.#singleApprovalCacheTargets(part)) {
+				if (!keys.includes(key)) keys.push(key);
+			}
+		}
+		return keys;
+	}
 	#singleApprovalCacheTargets(rawPath: string): string[] {
 		if (rawPath.length === 0) return [];
 		const router = InternalUrlRouter.instance();
@@ -1650,13 +1664,31 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 	readonly approvalCacheTargets = (args: unknown): readonly string[] | undefined => {
 		const rawPath = args && typeof args === "object" && "path" in args ? String(args.path ?? "") : "";
 		if (rawPath.length === 0) return undefined;
-		const targets: string[] = [];
-		for (const part of this.#approvalParts(rawPath)) {
-			for (const key of this.#singleApprovalCacheTargets(part)) {
-				if (!targets.includes(key)) targets.push(key);
-			}
-		}
+		const parts = this.#approvalParts(rawPath);
+		// A grant recorded for mixed tiers would stamp the highest tier on the lower-tier parts too.
+		if (this.#hasMixedApprovalTiers(parts)) return undefined;
+		const targets = this.#approvalKeysOfParts(parts);
 		return targets.length > 0 ? targets : undefined;
+	};
+	/**
+	 * Absolute paths of every part of a mixed-tier `;` read. Such a call reports no cache targets, so
+	 * `tools.restrictedFolders` is checked through these instead.
+	 */
+	readonly approvalRestrictionPaths = (args: unknown): readonly string[] | undefined => {
+		const rawPath = args && typeof args === "object" && "path" in args ? String(args.path ?? "") : "";
+		if (rawPath.length === 0) return undefined;
+		const parts = this.#approvalParts(rawPath);
+		if (!this.#hasMixedApprovalTiers(parts)) return undefined;
+		const keys = this.#approvalKeysOfParts(parts);
+		// A PDF image member reads its backing PDF, so that file (possibly a symlink into a restricted folder) is checked too.
+		for (const part of parts) {
+			const readPath = splitImageQuestionTarget(part).path;
+			const pdfImageRead = splitPathAndSel(readPath).sel === undefined ? splitPdfImageReadPath(readPath) : null;
+			if (!pdfImageRead) continue;
+			const key = approvalTargetKey(this.session.cwd, pdfImageRead.pdfPath);
+			if (key !== undefined && !keys.includes(key)) keys.push(key);
+		}
+		return keys.filter(key => path.isAbsolute(key));
 	};
 	readonly formatApprovalDetails = (args: unknown): string[] => {
 		const rawPath = args && typeof args === "object" && "path" in args ? String(args.path ?? "") : "";

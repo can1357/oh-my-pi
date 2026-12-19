@@ -1263,11 +1263,18 @@ export interface AgentTool<
 	bindApprovalTargets?: (args: unknown) => void;
 
 	/**
-	 * Query paths a call reads beyond its working directory, matched against restricted folders when
-	 * it reports no `approvalCacheTargets`. Never capture bindings here: this also runs before preflight.
+	 * Query paths a call reads beyond its working directory, matched against restricted folders in
+	 * addition to any `approvalCacheTargets`. Never capture bindings here: this also runs before preflight.
 	 * Unlike cache targets these paths never key a remembered grant.
 	 */
 	approvalRestrictionPaths?: (args: unknown) => readonly string[] | undefined;
+
+	/**
+	 * Whether this invocation can touch host filesystem paths (including `session.cwd`).
+	 * When `false`, restricted-folder checks skip the implicit `cwd` fallback while still
+	 * running on any inner tool calls this tool delegates to.
+	 */
+	approvalTouchesFilesystem?: (args: unknown) => boolean;
 
 	/** The main execution callback for this tool. */
 	execute: AgentToolExecFn<TParameters, TDetails, TTheme>;

@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Added
+
+- In `always-ask-cached` mode, the `archive`, `commit`, `dsm`, and `ratchet` eval preludes now record approvals per target (for example one project's sessions, one session file, or one flow) instead of per tool. Targeted read-tier `archive` calls, `commit` `draft`, and `dsm` calls now prompt until you grant them.
+- `tools.restrictedFolders` now applies to the files and folders the `archive`, `commit`, `dsm`, `ratchet`, and `browser` eval preludes touch.
+
 ### Fixed
 
 - `edit` now refuses an apply_patch `*** Add File:` of a remote URL (such as `ssh://`) when the header is indented, ends in stray whitespace such as `\r`, or the patch is wrapped in a `<<EOF` heredoc

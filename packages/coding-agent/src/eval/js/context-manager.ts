@@ -25,7 +25,7 @@ import { ToolAbortError } from "../../tools/tool-errors";
 import { ToolError } from "../../tools/tool-errors";
 import { safeSend as safeSendIpc } from "../../utils/ipc";
 import { EVAL_TIMEOUT_PAUSE_OP, EVAL_TIMEOUT_RESUME_OP } from "../bridge-timeout";
-import { getEnabledEvalPreludes } from "../preludes";
+import { javascriptPreludeSources } from "../preludes";
 import {
 	abortReasonError,
 	attachSessionOwner,
@@ -50,7 +50,6 @@ import type { FileChange } from "../../tools/file-changes";
 // Coding-agent binary/bundle workers route through the CLI entrypoint with a
 // hidden argv mode, so compiled/npm builds only need one JavaScript entry.
 import {
-	type EvalPreludeSource,
 	errorFromRunPayload,
 	type JsToolRequest,
 	type RunErrorPayload,
@@ -487,15 +486,6 @@ function smokeRun(session: JsSession, run: { runId: string; code: string }): Pro
 		snapshot: { cwd: session.cwd, sessionId: session.sessionId },
 	});
 	return raceWithTimeout(promise, WORKER_INIT_TIMEOUT_MS, "JS eval worker smoke cell timed out");
-}
-
-function javascriptPreludeSources(session: ToolSession): EvalPreludeSource[] {
-	const definitions = getEnabledEvalPreludes(session.getEvalPreludes?.() ?? []);
-	return definitions.flatMap(definition =>
-		definition.javascript.trim().length === 0
-			? []
-			: [{ name: definition.name, exports: [...definition.exports], source: definition.javascript }],
-	);
 }
 
 async function runOnce(

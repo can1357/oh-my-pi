@@ -1,6 +1,11 @@
+import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
 import { readerIncludesThinking } from "@oh-my-pi/snapcompact";
 import { PUBLIC_TRANSCRIPT_KINDS, withoutThinkingDetail } from "../session/transcript-view";
+import { getHistoryDbPath, getSessionsDir } from "@oh-my-pi/pi-utils/dirs";
+import { resolveRestrictedFolderPaths } from "../tools/approval";
+import { sessionDirForCwd } from "../session/session-paths";
+import { approvalDirectoryKey } from "../tools/approval-cache";
 import { shortenPath } from "../utils/render-utils";
 import { ToolError } from "../tools/tool-errors";
 import type { HostEvalPreludeDefinition } from "../eval/preludes";
@@ -8,8 +13,9 @@ import archiveDocumentation from "../prompts/tools/archive.md" with { type: "tex
 import type { TimeWindow } from "../session/time-window";
 import type { ToolSession } from "../tools";
 import { resolveToCwd } from "../tools/path-utils";
-import { cfgArchiveEnabled } from "../tools/settings";
 import type { TranscriptRegexFlags } from "@oh-my-pi/pi-natives";
+import { approvalTargetKey } from "../tools/approval-targets";
+import { cfgArchiveEnabled } from "../tools/settings";
 import { type ActivityScope, archiveCalls, archiveGrep, archiveMessages, archiveStats } from "./activity";
 import {
 	type ArchiveView,
@@ -25,6 +31,8 @@ import { archiveTranscript } from "./transcript";
 import archiveJavascript from "./prelude.js" with { type: "text" };
 import archivePython from "./prelude.py" with { type: "text" };
 
+/** Grant key for archive calls that read across every project's sessions. */
+const ARCHIVE_ALL_TARGET = "archive:all";
 /** Listing size when a call omits `limit`. */
 const DEFAULT_LIMIT = 20;
 /** Characters of a transcript rendering when a call omits `budget`: about a thousand tokens. */
@@ -99,6 +107,15 @@ const paramsSchema = type({ action: "'projects'", "limit?": limit, ...windowed }
 	});
 
 type ArchiveParams = typeof paramsSchema.infer;
+
+/**
+ * Whether a session `id` names a transcript file, as `archiveView` and `resolveSessionFile` read it: a
+ * `.jsonl` path (resolved against the cwd) or an absolute path. Any other id is a prefix searched under the
+ * sessions directory.
+ */
+function isSessionFileId(id: string): boolean {
+	return id.endsWith(".jsonl") || path.isAbsolute(id);
+}
 
 /**
  * Unix milliseconds of a `since`/`until` argument: an age before now (`90m`, `36h`, `8d`, `2w`), an ISO date (local
@@ -246,6 +263,39 @@ export function createArchivePrelude(session: ToolSession): HostEvalPreludeDefin
 		python: archivePython,
 		exports: ["archive"],
 		approval: "read",
+		// One target per call, the narrowest the call reads: a single project's folder or a session file never
+		// satisfies a call across the whole sessions directory.
+		approvalCacheTargets: parameters => {
+			const parsed = paramsSchema(parameters);
+			if (parsed instanceof type.errors) return undefined;
+			if (parsed.action === "projects") return [ARCHIVE_ALL_TARGET];
+			if ("id" in parsed) {
+				if (!isSessionFileId(parsed.id)) return [ARCHIVE_ALL_TARGET];
+				const key = approvalTargetKey(session.cwd, parsed.id);
+				return key ? [key] : undefined;
+			}
+			const project = "project" in parsed ? parsed.project : undefined;
+			if (project === "*") return [ARCHIVE_ALL_TARGET];
+			const projectPath = project === undefined ? session.cwd : resolveToCwd(project, session.cwd);
+			return [approvalDirectoryKey(sessionDirForCwd(projectPath))];
+		},
+		approvalRestrictionPaths: parameters => {
+			const parsed = paramsSchema(parameters);
+			if (parsed instanceof type.errors) return undefined;
+			const paths = [getSessionsDir()];
+			const project = "project" in parsed ? parsed.project : undefined;
+			if (project !== "*" && !("id" in parsed) && parsed.action !== "projects") {
+				const projectPath = project === undefined ? session.cwd : resolveToCwd(project, session.cwd);
+				paths.push(projectPath, sessionDirForCwd(projectPath));
+			}
+			if (parsed.action === "recaps") {
+				paths.push(session.sessionManager?.getRecapJournalPath?.() ?? getHistoryDbPath());
+			}
+			const acrossProjects =
+				parsed.action === "projects" || ("id" in parsed && !isSessionFileId(parsed.id)) || project === "*";
+			if (acrossProjects) paths.push(...resolveRestrictedFolderPaths(session.settings, session.cwd));
+			return paths;
+		},
 		enabled: () => cfgArchiveEnabled.get(session.settings) === true,
 		invoke: async (parameters, context) => {
 			const parsed = paramsSchema(parameters);

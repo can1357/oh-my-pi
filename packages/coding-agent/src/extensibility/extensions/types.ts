@@ -1310,6 +1310,8 @@ export interface ToolDefinition<TParams extends TSchema = TSchema, TDetails = un
 	/** Exact targets an approval mode may remember for this call (`always-ask-cached`), one key per
 	 *  target, derived from the call's args. Omit it and approvals are never remembered per target. */
 	approvalCacheTargets?: (args: unknown) => readonly string[] | undefined;
+	/** Additional filesystem paths checked against `tools.restrictedFolders` alongside any `approvalCacheTargets`. */
+	approvalRestrictionPaths?: (args: unknown) => readonly string[] | undefined;
 	/** Structured-output strict grammar opt-in/out. `false` is meaningful: OpenAI-family
 	 *  serializers preserve an explicit `strict: false` on the wire (#4336/#4340). */
 	strict?: boolean;
