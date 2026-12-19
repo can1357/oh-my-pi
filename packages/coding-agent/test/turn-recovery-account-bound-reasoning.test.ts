@@ -65,7 +65,7 @@ function createHost(model: Model, modelRegistry: ModelRegistry, messages: AgentM
 		configWarnings: [],
 		model: () => model,
 		contextFitsModel: () => true,
-		textOutputCommitted: () => true,
+		textOutput: () => "committed",
 		thinkingLevel: () => undefined,
 		configuredThinkingLevel: () => undefined,
 		setThinkingLevel: () => {},
