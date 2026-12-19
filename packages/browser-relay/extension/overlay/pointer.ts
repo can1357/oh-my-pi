@@ -64,7 +64,7 @@ export class Pointer {
 		this.#onAim = onAim;
 		this.layer.setAttribute("aria-hidden", "true");
 		paintArrow(this.#arrow);
-		this.#lean.append(el("div", "pose", this.#arrow));
+		this.#lean.append(this.#arrow);
 		this.#cursor.append(this.#lean, this.#chip);
 		this.layer.append(this.#cursor);
 	}
@@ -165,7 +165,7 @@ export class Pointer {
 		this.#cursor.classList.add("on");
 	}
 
-	/** Park between actions: bottom-left, smaller and dimmed. */
+	/** Dim the parked arrow without shrinking away its one-pixel outline. */
 	#rest(): void {
 		if (this.#gesture.pressedAt && performance.now() - this.#lastInputAt < HELD_LIMIT_MS) {
 			this.#restTimer = window.setTimeout(() => this.#rest(), REST_AFTER_MS);

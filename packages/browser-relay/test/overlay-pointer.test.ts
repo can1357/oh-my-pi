@@ -47,13 +47,18 @@ it("interrupts a glide at press and follows the held pointer through release bef
 		expect(playing.size).toBe(0);
 		expect(cursor.style.getPropertyValue("transform")).toBe("translate(500.00px, 240.00px)");
 		pointer.input({ kind: "release", x: 700, y: 270 });
+		// A release in the same frame lets the full downstroke play without delaying the next move.
+		expect(arrow.classList.contains("pressed")).toBe(true);
 		expect(playing.size).toBe(0);
 		expect(cursor.style.getPropertyValue("transform")).toBe("translate(700.00px, 270.00px)");
 		pointer.input({ kind: "move", x: 100, y: 110 });
 		expect(playing.has(cursor)).toBe(true);
 		expect(pointer.layer.querySelectorAll(".ring")).toHaveLength(1);
-		vi.advanceTimersByTime(80);
+		vi.advanceTimersByTime(69);
+		expect(arrow.classList.contains("pressed")).toBe(true);
+		vi.advanceTimersByTime(1);
 		expect(arrow.classList.contains("pressed")).toBe(false);
+		expect(arrow.classList.contains("released")).toBe(true);
 		// A press whose release was sent off-page and never drawn: a move with no button down ends it, so that move
 		// and a later one with no mask glide and read as moves.
 		pointer.input({ kind: "press", x: 100, y: 110, button: "left", clickCount: 1 });

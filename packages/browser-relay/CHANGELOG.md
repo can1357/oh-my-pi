@@ -4,7 +4,7 @@
 
 ### Changed
 
-- The Chrome relay cursor now fills toward its tip on press and stays pressed through a drag. A warm ring marks where the click started.
+- The Chrome relay now shows a pixel arrow that fills toward its tip on press and stays pressed through a drag. A warm ring marks the press point.
 
 ## [19.8.0] - 2026-12-17
 
