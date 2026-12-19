@@ -27,6 +27,7 @@ import { SPOTLIGHT_ENTRY } from "@oh-my-pi/pi-coding-agent/spotlight/types";
 import { StencilCredential } from "@oh-my-pi/pi-coding-agent/stencil/credential";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { BashTool } from "@oh-my-pi/pi-coding-agent/tools/bash";
+import { EvalTool } from "@oh-my-pi/pi-coding-agent/tools/eval";
 import { wrapToolWithMetaNotice } from "@oh-my-pi/pi-coding-agent/tools/output-meta";
 import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
 import { reasonShows, type SpotlightReason, spotlightDetails } from "@oh-my-pi/pi-coding-agent/tools/details/spotlight";
@@ -939,6 +940,100 @@ describe("spotlight raw reads and path lists", () => {
 		const text = resultText(await new ReadTool(shaped.session).execute("list", { path: "raw.py;raw.py" }));
 
 		expect(text).not.toContain("↺ :");
+	});
+});
+
+describe("spotlight programmatic calls", () => {
+	/** Lines past the 400-character cap a cut applies; the text is past the raw read's whole limit. */
+	const WIDE = Array.from({ length: 50 }, (_, i) => `const row${i} = "${String(i).repeat(600)}";`).join("\n");
+	/** A file past the plain read page, which shaping gathers whole and outlines. */
+	const BIG = Array.from({ length: 900 }, (_, i) => `const value${i} = ${i};`).join("\n");
+	const programmatic = { programmatic: true } as AgentToolContext;
+
+	it("returns a programmatic :raw read whole, with no shaping and no journal entry", async () => {
+		const { session, manager } = await experimentSession(undefined, {}, { scoreFree: 1 });
+		const plain = await plainSession();
+		for (const target of [session, plain.session]) {
+			await Bun.write(path.join(target.cwd, "wide.ts"), WIDE);
+		}
+
+		const result = await new ReadTool(session).execute(
+			"r1",
+			{ path: "wide.ts:raw" },
+			undefined,
+			undefined,
+			programmatic,
+		);
+		const plainResult = await new ReadTool(plain.session).execute(
+			"p1",
+			{ path: "wide.ts:raw" },
+			undefined,
+			undefined,
+			programmatic,
+		);
+
+		expect(resultText(result)).toBe(WIDE);
+		expect(resultText(result)).toBe(resultText(plainResult));
+		expect(spotlightDetails(result.details)).toBeUndefined();
+		expect(entries(manager, SPOTLIGHT_ENTRY.shape)).toEqual([]);
+	});
+
+	it("pages a programmatic whole-file read like a plain read, not the window shaping gathers", async () => {
+		const { session, manager } = await experimentSession();
+		const plain = await plainSession();
+		for (const target of [session, plain.session]) {
+			await Bun.write(path.join(target.cwd, "big.ts"), BIG);
+		}
+
+		const result = await new ReadTool(session).execute("r1", { path: "big.ts" }, undefined, undefined, programmatic);
+		const plainResult = await new ReadTool(plain.session).execute(
+			"p1",
+			{ path: "big.ts" },
+			undefined,
+			undefined,
+			programmatic,
+		);
+
+		expect(resultText(result)).toBe(resultText(plainResult));
+		expect(resultText(result)).not.toContain("const value899 = 899;");
+		expect(spotlightDetails(result.details)).toBeUndefined();
+		expect(entries(manager, SPOTLIGHT_ENTRY.shape)).toEqual([]);
+	});
+
+	it("does not count programmatic reads as repeats of the agent's own read", async () => {
+		const { session, manager } = await experimentSession();
+		await Bun.write(path.join(session.cwd, "small.ts"), "export const alpha = 1;\n");
+		const tool = new ReadTool(session);
+		for (const id of ["p1", "p2"]) {
+			await tool.execute(id, { path: "small.ts" }, undefined, undefined, programmatic);
+		}
+
+		const agent = await tool.execute("r1", { path: "small.ts" });
+
+		expect(resultText(agent)).not.toContain("You have received this identical output");
+		expect(entries(manager, SPOTLIGHT_ENTRY.shape).map(entry => entry.toolCallId)).toEqual(["r1"]);
+	});
+
+	it("returns programmatic bash and eval output whole, with no shaping or journal entry", async () => {
+		const { session, manager } = await experimentSession(matchClient("ERROR", 0.1));
+		vi.spyOn(bashExecutor, "executeBash").mockResolvedValue(bashOutput(LONG_LOG));
+
+		const bash = await new BashTool(session).execute(
+			"b1",
+			{ command: "./ingest.sh" },
+			undefined,
+			undefined,
+			programmatic,
+		);
+		const cell = await new EvalTool(session, {
+			proxyExecutor: async () => ({ content: [{ type: "text", text: LONG_LOG }] }),
+		}).execute("e1", { code: "print(1)", language: "js" }, undefined, undefined, programmatic);
+
+		expect(resultText(bash)).toBe(LONG_LOG);
+		expect(spotlightDetails(bash.details)).toBeUndefined();
+		expect(resultText(cell)).toBe(LONG_LOG);
+		expect(spotlightDetails(cell.details)).toBeUndefined();
+		expect(entries(manager, SPOTLIGHT_ENTRY.shape)).toEqual([]);
 	});
 });
 
