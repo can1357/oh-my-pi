@@ -747,6 +747,29 @@ describe("AgentSession auto-compaction progress guard", () => {
 		await reloaded.close();
 	});
 
+	// Failure mode: a cache-warmer bridge decision taken while the run streamed arrives once the run settled refused,
+	// and its bridge compaction starts a handoff model call for the run the refusal ended.
+	it("starts no bridge compaction after a refused run", async () => {
+		cfgCompactionMethodOrder.set(session.settings, ["handoff"]);
+		cfgCompactionAsyncEnabled.set(session.settings, true);
+		cfgCompactionKeepRecentTokens.set(session.settings, 1);
+		cfgContextPromotionEnabled.set(session.settings, false);
+		compactHookEnabled = false;
+		const handoff = vi.spyOn(compactionModule, "generateHandoffFromContext").mockResolvedValue(HANDOFF_DOC);
+		emitTurn(
+			assistant({
+				content: [],
+				stopReason: "error",
+				errorMessage: "memory withdrawn before the request",
+				errorDispatchRefused: true,
+			}),
+		);
+		await session.waitForIdle();
+
+		expect(await session.startBridgeCompaction()).toBe("failed-unaccepted");
+		expect(handoff).not.toHaveBeenCalled();
+	});
+
 	describe("length stop overlapping a speculative handoff", () => {
 		/** Start an async speculative handoff from a sub-threshold turn and leave it running. */
 		async function startSpeculativeHandoff(generate: () => Promise<string>) {

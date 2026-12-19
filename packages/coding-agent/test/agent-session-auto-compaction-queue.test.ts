@@ -1,6 +1,7 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "bun:test";
 import { scheduler } from "node:timers/promises";
 import { Agent, AgentBusyError, type AgentMessage } from "@oh-my-pi/pi-agent-core";
+import * as compactionModule from "@oh-my-pi/pi-agent-core/compaction";
 import { CompactionCancelledError } from "@oh-my-pi/pi-agent-core/compaction";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
@@ -9,6 +10,7 @@ import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { ExtensionRuntime, loadExtensionFromFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
 import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
+import type { LoadedCustomCommand } from "@oh-my-pi/pi-coding-agent/extensibility/custom-commands/types";
 import type { ExtensionContext } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import { initializeExtensions } from "@oh-my-pi/pi-coding-agent/modes/runtime-init";
 import { cfgRecapEnabled, cfgRecapIdleSeconds } from "@oh-my-pi/pi-coding-agent/modes/settings";
@@ -63,6 +65,10 @@ interface FixtureHooks {
 	parkAction?: () => void;
 	/** Runs in the fixture's `agent_end` listener with that listener's context. */
 	onAgentEnd?: (ctx: ExtensionContext) => void;
+	/** The entry the `/tree-*` commands navigate to, with a branch summary. */
+	treeTarget?: string;
+	/** Settles with what the navigation `/tree-later` left behind returned. */
+	treeLater?: PromiseWithResolvers<unknown>;
 }
 let hooks: FixtureHooks = { signals: [] };
 
@@ -148,6 +154,20 @@ const queueLaunchCompletion = (session: AgentSession): Promise<void> => {
 			supervised: true,
 		},
 	});
+};
+
+/** A custom slash command that compacts through the context it runs with (`compact` is on it at run time). */
+const compactCustomCommand: LoadedCustomCommand = {
+	path: "compact-custom",
+	resolvedPath: "compact-custom",
+	source: "bundled",
+	command: {
+		name: "compact-custom",
+		description: "Compact through the command context",
+		execute: async (_args, ctx) => {
+			if ("compact" in ctx && typeof ctx.compact === "function") await ctx.compact();
+		},
+	},
 };
 
 async function waitForSignal(signal: string): Promise<void> {
@@ -244,6 +264,22 @@ describe("AgentSession auto-compaction queue resume", () => {
 						await ctx.compact();
 					},
 				});
+				pi.registerCommand("tree-now", {
+					handler: async (_args, ctx) => {
+						await ctx.navigateTree(hooks.treeTarget ?? "", { summarize: true });
+					},
+				});
+				pi.registerCommand("tree-later", {
+					handler: async (_args, ctx) => {
+						// A real timer, as an extension leaves one behind: it keeps the handler's async context.
+						setTimeout(() => {
+							ctx.navigateTree(hooks.treeTarget ?? "", { summarize: true }).then(
+								result => hooks.treeLater?.resolve(result),
+								(error: unknown) => hooks.treeLater?.resolve(error),
+							);
+						}, 0);
+					},
+				});
 			},
 			tempDir.path(),
 			new EventBus(),
@@ -273,6 +309,7 @@ describe("AgentSession auto-compaction queue resume", () => {
 			}),
 			modelRegistry,
 			extensionRunner,
+			customCommands: [compactCustomCommand],
 		});
 	});
 
@@ -1064,6 +1101,46 @@ describe("AgentSession auto-compaction queue resume", () => {
 		await session.waitForIdle();
 		await session.compact();
 		expect(hooks.signals).toContain("before_compact:enter");
+	});
+
+	// Failure mode: holding extension compactions after a refusal also holds one a custom slash command the user ran
+	// asks for while it runs.
+	it("runs a compaction a user-run custom slash command asks for after a refused run", async () => {
+		seedCompactableBranch();
+		await initializeExtensions(session, { reportSendError: () => {}, reportRuntimeError: () => {} });
+		emitRefusedRun();
+		await session.waitForIdle();
+		await session.prompt("/compact-custom");
+		expect(hooks.signals).toContain("before_compact:enter");
+	});
+
+	/** A refused run on a seeded branch, with a branch summarizer spy and `/tree-*` aimed at the branch's first entry. */
+	async function refusedRunBeforeTreeNavigation() {
+		vi.useRealTimers();
+		seedCompactableBranch();
+		await initializeExtensions(session, { reportSendError: () => {}, reportRuntimeError: () => {} });
+		const summary = vi.spyOn(compactionModule, "generateBranchSummary").mockResolvedValue({ summary: "branch" });
+		emitRefusedRun();
+		await session.waitForIdle();
+		hooks.treeTarget = sessionManager.getBranch()[0]?.id;
+		return summary;
+	}
+
+	// Failure mode: a command context an extension keeps calls `navigateTree` with a summary after the handler returned
+	// and the run was refused: the branch summarizer is a model call the extension starts on its own.
+	it("starts no branch summary a command's leftover timer asks for after a refused run", async () => {
+		const summary = await refusedRunBeforeTreeNavigation();
+		hooks.treeLater = Promise.withResolvers<unknown>();
+		await session.prompt("/tree-later");
+		expect(await hooks.treeLater.promise).toEqual({ cancelled: true });
+		expect(summary).not.toHaveBeenCalled();
+	});
+
+	// Failure mode: holding extension branch summaries after a refusal also holds one a command the user ran asks for.
+	it("runs a branch summary a user-invoked command asks for after a refused run", async () => {
+		const summary = await refusedRunBeforeTreeNavigation();
+		await session.prompt("/tree-now");
+		expect(summary).toHaveBeenCalled();
 	});
 
 	it("runs active-goal threshold compaction after yield followed by a trailing empty stop", async () => {

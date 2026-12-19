@@ -2189,7 +2189,7 @@ export class ExtensionRunner {
 			mode: this.#mode,
 			getContextUsage: () => this.#getContextUsageFn(),
 			getContextBreakdown: () => this.#getContextBreakdownFn(),
-			compact: instructionsOrOptions => this.#compactFn(markExtensionCompaction(instructionsOrOptions)),
+			compact: instructionsOrOptions => this.#compactFn(instructionsOrOptions),
 			getAsyncJobSnapshot: () => this.#asyncJobs?.getSnapshot() ?? null,
 			cancelAsyncJob: id => this.#asyncJobs?.cancel(id) ?? false,
 			hasUI: this.hasUI(),
@@ -2353,7 +2353,7 @@ export class ExtensionRunner {
 			navigateTree: (targetId, options) => this.#navigateTreeHandler(targetId, options),
 			switchSession: sessionPath => this.#switchSessionHandler(sessionPath),
 			reload: () => this.#reloadHandler(),
-			compact: instructionsOrOptions => this.#compactFn(markExtensionCompaction(instructionsOrOptions)),
+			compact: instructionsOrOptions => this.#compactFn(instructionsOrOptions),
 		};
 	}
 
@@ -3205,11 +3205,4 @@ export class ExtensionRunner {
 
 		return chosen;
 	}
-}
-
-/** An extension's compaction request, marked for the session's refusal hold ({@link CompactOptions.extensionRequest}). */
-function markExtensionCompaction(instructionsOrOptions: string | CompactOptions | undefined): CompactOptions {
-	return typeof instructionsOrOptions === "string"
-		? { extensionRequest: { instructions: instructionsOrOptions } }
-		: { ...instructionsOrOptions, extensionRequest: {} };
 }

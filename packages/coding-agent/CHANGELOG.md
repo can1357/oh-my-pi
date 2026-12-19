@@ -9,7 +9,7 @@
 
 ### Added
 
-- SDK: `InputOrigin` and the `origin` option, including `SteerOptions.origin`, distinguish outside person/harness requests from automatic session input without changing message attribution or turn accounting; automatic input does not release queued input a refused request retained, and the exported task executor's assignments are inside input ([#22228](https://github.com/can1357/oh-my-pi/pull/22228) by [@sjawhar](https://github.com/sjawhar))
+- SDK: `InputOrigin` and the `origin` option, including `SteerOptions.origin`, distinguish outside person/harness requests from automatic session input without changing message attribution or turn accounting; automatic input does not release queued input a refused request retained, and after a refused run it waits for the next explicit request. The exported task executor's assignments are inside input that still starts a fresh run after a refused run; its reminders and notices wait ([#22228](https://github.com/can1357/oh-my-pi/pull/22228) by [@sjawhar](https://github.com/sjawhar))
 - Tern can move the session from the folder in its composer bar: the directory picked there runs through `/move`
 
 ### Changed

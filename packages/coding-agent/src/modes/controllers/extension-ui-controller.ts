@@ -42,6 +42,7 @@ import type {
 	SendUserMessageHandler,
 	TerminalInputHandler,
 } from "../../extensibility/extensions";
+import { extensionCompactOptions, runExtensionCompact } from "../../extensibility/extensions/compact-handler";
 import { getSessionSlashCommands } from "../../extensibility/extensions/get-commands-handler";
 import { extensionLinkClicksAvailable } from "../../extensibility/extensions/link-clicks";
 import type { ExtensionHostUIContext } from "../../extensibility/extensions/runner";
@@ -465,6 +466,7 @@ export class ExtensionUiController {
 			navigateTree: async (targetId, options) => {
 				const result = await session.navigateTree(targetId, {
 					summarize: options?.summarize,
+					extensionRequest: true,
 				});
 				if (result.cancelled) return { cancelled: true };
 				await this.#reloadTranscript();
@@ -475,7 +477,7 @@ export class ExtensionUiController {
 				return { cancelled: false };
 			},
 			compact: async instructionsOrOptions => {
-				await this.ctx.executeCompaction(instructionsOrOptions, false);
+				await this.ctx.executeCompaction(extensionCompactOptions(instructionsOrOptions), false);
 			},
 			switchSession: async sessionPath => {
 				await this.ctx.prepareSessionSwitch();
@@ -1807,11 +1809,8 @@ export class ExtensionUiController {
 		this.ctx.showError(`Extension "${extensionPath}": ${error}`);
 	}
 
-	async #compactSession(instructionsOrOptions: string | CompactOptions | undefined): Promise<void> {
-		const instructions = typeof instructionsOrOptions === "string" ? instructionsOrOptions : undefined;
-		const options =
-			instructionsOrOptions && typeof instructionsOrOptions === "object" ? instructionsOrOptions : undefined;
-		await this.ctx.session.compact(instructions, options);
+	#compactSession(instructionsOrOptions: string | CompactOptions | undefined): Promise<void> {
+		return runExtensionCompact(this.ctx.session, instructionsOrOptions);
 	}
 
 	/**

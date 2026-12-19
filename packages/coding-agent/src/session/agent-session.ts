@@ -208,6 +208,7 @@ import type {
 	TreePreparation,
 } from "../extensibility/extensions";
 import { emitSessionShutdownEvent, TOP_LEVEL_AGENT, UNAVAILABLE_ANNOTATIONS } from "../extensibility/extensions";
+import { runExtensionCompact } from "../extensibility/extensions/compact-handler";
 import { extensionEventFromSessionEvent } from "../extensibility/extensions/lifecycle-mirror";
 import { ManagedTimers } from "../extensibility/extensions/managed-timers";
 import { createExtensionModelQuery } from "../extensibility/extensions/model-api";
@@ -7714,6 +7715,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * turn end; resolves once the compaction settles.
 	 */
 	startBridgeCompaction(): Promise<CacheBridgeOutcome> {
+		// A warmer decision taken while the run streamed can arrive once it settled refused: no compaction starts then.
+		if (this.#latestRunRefused()) return Promise.resolve("failed-unaccepted");
 		return this.#maintenance.startBridgeCompaction();
 	}
 
@@ -10452,7 +10455,50 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * rejection.
 	 */
 	async prompt(text: string, options?: PromptOptions): Promise<boolean> {
+		if (options?.hostTurn) this.#refusalHolds("outside");
+		else if (this.#refusalKeepsInput(this.#isExplicitInput(options))) {
+			this.#rejectQueuedExtensionCommands(options?.followUps);
+			const attribution = options?.attribution ?? (options?.synthetic ? "agent" : "user");
+			await this.#keepForExplicitRequest(text, options?.images, attribution);
+			await this.#keepFollowUpsForExplicitRequest(options?.followUps);
+			return false;
+		}
 		return this.#admitSubmission(() => this.#prompt(text, options));
+	}
+
+	/**
+	 * Whether input waits for the next explicit request: after a refused run, input that is not explicit keeps no model
+	 * call of its own, unless a command the user ran sends it while its handler runs. Scheduled continuations, IRC wakes
+	 * and job results decide at the meeting point and never come through here. Read it before any await.
+	 */
+	#refusalKeepsInput(explicit: boolean): boolean {
+		return !explicit && !this.#userCommandRunning() && this.#latestRunRefused();
+	}
+
+	/** Keep text as a follow-up, withheld until an explicit request releases it and its run delivers it. */
+	async #keepForExplicitRequest(
+		text: string,
+		images: ImageContent[] | undefined,
+		attribution: MessageAttribution | undefined,
+		richText?: readonly RichTextPart[],
+	): Promise<void> {
+		const kept = await this.#queueUserMessage(text, images, "followUp", {
+			attribution,
+			rawText: text,
+			richText,
+			explicitRequest: false,
+			skipIdleDrain: true,
+			onPromptQueued: queued => this.agent.withholdQueuedMessages(queued),
+		});
+		if (!kept) throw new PromptDroppedError();
+	}
+
+	/** Keep a held prompt's {@link PromptOptions.followUps} behind it, in order, for the same explicit request. */
+	async #keepFollowUpsForExplicitRequest(followUps: readonly PromptFollowUp[] | undefined): Promise<void> {
+		for (const followUp of followUps ?? []) {
+			if (typeof followUp === "string") await this.#keepForExplicitRequest(followUp, undefined, "user");
+			else await this.#keepForExplicitRequest(followUp.text, followUp.images, "user", followUp.richText);
+		}
 	}
 
 	/**
@@ -10732,7 +10778,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				}
 
 				// Try custom commands (TypeScript slash commands)
-				const customResult = await this.#tryExecuteCustomCommand(text);
+				const customResult = await this.#tryExecuteCustomCommand(text, this.#isExplicitInput(options));
 				if (customResult !== null) {
 					if (customResult === "") {
 						followUps?.release();
@@ -11003,6 +11049,26 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			onPromptQueued?: PromptOptions["onPromptQueued"];
 		},
 	): Promise<boolean> {
+		// Custom input is automatic unless its caller relays an outside request; after a refused run it waits as a
+		// next-turn message for the next explicit prompt.
+		if (this.#refusalKeepsInput(options?.origin === "outside")) {
+			this.#rejectQueuedExtensionCommands(options?.followUps);
+			const payload = normalizeCustomMessagePayload<T>(message);
+			this.#queueHiddenNextTurnMessage(
+				{
+					role: "custom",
+					customType: payload.customType,
+					content: payload.content,
+					display: payload.display,
+					details: payload.details,
+					attribution: payload.attribution,
+					timestamp: Date.now(),
+				},
+				false,
+			);
+			await this.#keepFollowUpsForExplicitRequest(options?.followUps);
+			return false;
+		}
 		return this.#admitSubmission(() => this.#promptCustomMessage(message, options));
 	}
 
@@ -11961,15 +12027,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				return { cancelled: result.cancelled };
 			},
 			navigateTree: async (targetId, options) => {
-				const result = await this.navigateTree(targetId, { summarize: options?.summarize });
+				const result = await this.navigateTree(targetId, { summarize: options?.summarize, extensionRequest: true });
 				return { cancelled: result.cancelled };
 			},
-			compact: async instructionsOrOptions => {
-				const instructions = typeof instructionsOrOptions === "string" ? instructionsOrOptions : undefined;
-				const options =
-					instructionsOrOptions && typeof instructionsOrOptions === "object" ? instructionsOrOptions : undefined;
-				await this.compact(instructions, options);
-			},
+			compact: instructionsOrOptions => runExtensionCompact(this, instructionsOrOptions),
 			switchSession: async sessionPath => {
 				const success = await this.switchSession(sessionPath);
 				return { cancelled: !success };
@@ -12004,8 +12065,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/**
 	 * Try to execute a custom command. Returns the prompt string if found, null otherwise.
 	 * If the command returns void, returns empty string to indicate it was handled.
+	 * A `userInvoked` command runs in {@link userCommandScope}, as a user-invoked extension command does.
 	 */
-	async #tryExecuteCustomCommand(text: string): Promise<string | null> {
+	async #tryExecuteCustomCommand(text: string, userInvoked: boolean): Promise<string | null> {
 		if (this.#customCommands.length === 0 && this.#mcpPromptCommands.length === 0) return null;
 
 		// Parse command name and args
@@ -12029,11 +12091,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			signal: controller.signal,
 		} as unknown as CustomCommandContext;
 
+		const scope = userInvoked ? { session: this, running: true } : undefined;
 		try {
 			const args = parseCommandArgs(argsString);
 			// Commands that consult findScopedSettings, including /review, must see this
 			// session's cache kill switch instead of the default enabled cache.
-			const result = await withActiveSettings(this.settings, () => loaded.command.execute(args, ctx, argsString));
+			const execute = () => loaded.command.execute(args, ctx, argsString);
+			const result = await withActiveSettings(this.settings, () =>
+				scope ? userCommandScope.run(scope, execute) : execute(),
+			);
 			// If result is a string, it's a prompt to send to LLM
 			// If void/undefined, command handled everything
 			return result ?? "";
@@ -12056,6 +12122,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			return ""; // Command was handled (with error)
 		} finally {
 			this.#commandAbortControllers.delete(controller);
+			if (scope) scope.running = false;
 		}
 	}
 
@@ -13424,6 +13491,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 		// This extension/bridge API is internal input unless it explicitly relays an outside request.
 		const origin = options?.origin ?? "inside";
+		// After a refused run, text an extension sends to the idle session on its own waits for the next explicit prompt,
+		// in every delivery mode.
+		if (this.#refusalKeepsInput(origin === "outside")) {
+			await this.#keepForExplicitRequest(text, images, options?.attribution);
+			return;
+		}
 		const queueMode = options?.deliverAs;
 		if (queueMode === "followUp" || queueMode === "steer" || (queueMode === "aside" && this.isStreaming)) {
 			if (
@@ -17555,8 +17628,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			 * or the branch summary were awaited, before any tree change is made.
 			 */
 			requireIdle?: boolean;
+			/**
+			 * Internal: set by every host binding of an extension's `navigateTree`. After a refused run such a request
+			 * with `summarize` is cancelled unless a command the user ran asks for it while its handler runs.
+			 */
+			extensionRequest?: boolean;
 		} = {},
 	): Promise<NavigateTreeResult> {
+		// The branch summary is a model call: after a refused run an extension's own request waits for an explicit one.
+		if (options.extensionRequest && options.summarize && this.#refusalKeepsInput(false)) return { cancelled: true };
 		const queued = this.#enterSessionTransition(() => this.navigateTree(targetId, options));
 		if (queued) return queued;
 		using _transition = this.#beginSessionTransition();

@@ -630,9 +630,9 @@ export interface CompactOptions {
 	 */
 	readerModel?: Model;
 	/**
-	 * Internal: the extension runner sets it on every `ctx.compact()` call, carrying the instructions a string call gave.
-	 * After a refused run the session skips a compaction marked this way unless a command the user ran asks for it while
-	 * its handler runs. Explicit callers (`/compact`, RPC) leave it unset.
+	 * Internal: every host binding of an extension's `ctx.compact()` sets it (`extensionCompactOptions`), carrying the
+	 * instructions a string call gave. After a refused run the session skips a compaction marked this way unless a command
+	 * the user ran asks for it while its handler runs. Explicit callers (`/compact`, RPC) leave it unset.
 	 */
 	extensionRequest?: { instructions?: string };
 }

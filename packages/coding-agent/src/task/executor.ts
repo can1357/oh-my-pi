@@ -3206,7 +3206,7 @@ async function driveSessionToResult(
 			if (forceFinalYield) session.forcedFinalYield = true;
 			try {
 				await awaitAbortable(
-					session.prompt(text, { ...promptOptions, origin: "inside", runCommands: false, throwOnDrop: true }),
+					session.prompt(text, { origin: "inside", ...promptOptions, runCommands: false, throwOnDrop: true }),
 				);
 				return;
 			} catch (err) {
@@ -3264,7 +3264,8 @@ async function driveSessionToResult(
 			for (;;) {
 				try {
 					if (restore) await awaitAbortable(session.restoreInterruptedTurn(continuing));
-					else await dispatchPrompt(task, { attribution: "agent", solutionSpace }, "initial prompt");
+					else
+						await dispatchPrompt(task, { attribution: "agent", solutionSpace, hostTurn: true }, "initial prompt");
 					return;
 				} catch (error) {
 					promptAttempts++;
@@ -3497,7 +3498,11 @@ async function driveSessionToResult(
 			recordStepsSent(session.sessionManager, next + 1);
 			const stepPrompt = steps.prompts[next];
 			await runTurn(() =>
-				dispatchPrompt(stepPrompt, { attribution: "agent", solutionSpace }, `step prompt ${next + 1}`),
+				dispatchPrompt(
+					stepPrompt,
+					{ attribution: "agent", solutionSpace, hostTurn: true },
+					`step prompt ${next + 1}`,
+				),
 			);
 			await settle();
 		}

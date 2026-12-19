@@ -235,7 +235,8 @@ async function compressFile(input: {
 
 /** Send one prompt and wait for the agent to settle. */
 async function turn(session: AgentSession, text: string): Promise<void> {
-	await session.prompt(text, { expandPromptTemplates: false, synthetic: true, userInitiated: false });
+	// The `/compress` command drives this session's rounds: they run after a refusal, without the withheld input.
+	await session.prompt(text, { expandPromptTemplates: false, synthetic: true, userInitiated: false, hostTurn: true });
 	await session.waitForIdle();
 }
 

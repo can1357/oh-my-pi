@@ -12,14 +12,22 @@ interface CompactableSession {
 	compact(instructions?: string, options?: CompactOptions): Promise<unknown>;
 }
 
+/**
+ * The options a host passes on for an extension's `compact` call: marked as an extension request
+ * ({@link CompactOptions.extensionRequest}), with a string call's instructions carried in the marker. Every host binding
+ * of the action goes through it, so the session can hold the compaction after a refused run.
+ */
+export function extensionCompactOptions(instructionsOrOptions: string | CompactOptions | undefined): CompactOptions {
+	return typeof instructionsOrOptions === "string"
+		? { extensionRequest: { instructions: instructionsOrOptions } }
+		: { ...instructionsOrOptions, extensionRequest: {} };
+}
+
 export async function runExtensionCompact(
 	session: CompactableSession,
 	instructionsOrOptions: string | CompactOptions | undefined,
 ): Promise<void> {
-	const instructions = typeof instructionsOrOptions === "string" ? instructionsOrOptions : undefined;
-	const options =
-		instructionsOrOptions && typeof instructionsOrOptions === "object" ? instructionsOrOptions : undefined;
-	await session.compact(instructions, options);
+	await session.compact(undefined, extensionCompactOptions(instructionsOrOptions));
 }
 
 interface SetModelCapableSession {

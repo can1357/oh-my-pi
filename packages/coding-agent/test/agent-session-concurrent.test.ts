@@ -16,6 +16,7 @@ import {
 	type AgentState,
 	type AgentTool,
 } from "@oh-my-pi/pi-agent-core";
+import { CompactionCancelledError } from "@oh-my-pi/pi-agent-core/compaction";
 import type {
 	AssistantMessage,
 	AssistantMessageEvent,
@@ -34,6 +35,7 @@ import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream"
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async";
 import type { Rule } from "@oh-my-pi/pi-coding-agent/capability/rule";
+import type { LoadedCustomCommand } from "@oh-my-pi/pi-coding-agent/extensibility/custom-commands/types";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { TtsrManager } from "@oh-my-pi/pi-coding-agent/export/ttsr";
@@ -52,6 +54,7 @@ import {
 	isUserInterruptAbort,
 	shouldRenderAbortReason,
 } from "@oh-my-pi/pi-coding-agent/session/messages";
+import { SessionMaintenance } from "@oh-my-pi/pi-coding-agent/session/session-maintenance";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { removeSyncWithRetries, Snowflake } from "@oh-my-pi/pi-utils";
@@ -1497,6 +1500,262 @@ describe("AgentSession automatic continuations after an accepted refusal", () =>
 		await run(s, "Next request");
 		expect(calls.count).toBe(2);
 		expect(mentions(contexts[0]?.messages, EXTENSION_TURN)).toBe(true);
+	});
+
+	const EXTENSION_PROMPT = "User text an extension sent";
+
+	// Failure mode: an extension's `agent_end` listener sends user text after the refused run, and the idle session
+	// starts that model call; it must wait for the next explicit request, which delivers it.
+	it("keeps user text an agent_end listener sends after the refusal for the next explicit request", async () => {
+		const contexts: Context[] = [];
+		let sent = false;
+		const { s, calls, settle } = await startWithExtension([refusedTurn, recorded(contexts, finish())], pi => {
+			pi.on("agent_end", () => {
+				if (sent) return;
+				sent = true;
+				void pi.sendUserMessage(EXTENSION_PROMPT);
+			});
+		});
+
+		await run(s, "First request");
+		await settle();
+		expect(sent).toBe(true);
+		expect(calls.count).toBe(1);
+
+		await run(s, "Next request");
+		expect(contexts.some(context => mentions(context.messages, EXTENSION_PROMPT))).toBe(true);
+	});
+
+	// Failure mode: holding extension user text after a refusal also holds what a command the user ran sends.
+	it("starts a run for user text a user-invoked command sends after the refusal", async () => {
+		const contexts: Context[] = [];
+		const { s, calls, settle } = await startWithExtension([refusedTurn, recorded(contexts, finish())], pi => {
+			pi.registerCommand("say", {
+				handler: async () => {
+					void pi.sendUserMessage(EXTENSION_PROMPT);
+				},
+			});
+		});
+
+		await run(s, "First request");
+		await s.prompt("/say");
+		await settle();
+
+		expect(calls.count).toBe(2);
+		expect(mentions(contexts[0]?.messages, EXTENSION_PROMPT)).toBe(true);
+	});
+
+	const GOAL_CONTINUATION = "Continue toward the goal.";
+
+	// Failure mode: a goal continuation (the RPC and interactive goal modes send it as an inside custom prompt) starts a
+	// model call after the refused run; it must wait for the next explicit request, which takes it along.
+	it("holds a goal continuation after the refusal until the next explicit request", async () => {
+		const contexts: Context[] = [];
+		const { agent, calls } = scriptedAgent([refusedTurn, recorded(contexts, finish())]);
+		const s = start({ agent });
+
+		await run(s, "First request");
+		expect(
+			await s.promptCustomMessage({ customType: "goal-continuation", content: GOAL_CONTINUATION, display: false }),
+		).toBe(false);
+		await s.waitForIdle();
+		expect(calls.count).toBe(1);
+
+		await run(s, "Next request");
+		expect(calls.count).toBe(2);
+		expect(mentions(contexts[0]?.messages, GOAL_CONTINUATION)).toBe(true);
+	});
+
+	const AGENT_NOTE = "Notice the agent queued after the refusal";
+
+	// Failure mode: the prompt-path hold also stops a turn the host sends on the session's behalf, a `/compress` round
+	// (compress/index.ts `turn`) or a subagent assignment (task executor `dispatchPrompt`), or that turn releases and
+	// carries the input the refusal withheld.
+	it.each([
+		{
+			name: "a /compress round",
+			options: { expandPromptTemplates: false, synthetic: true, userInitiated: false, hostTurn: true } as const,
+		},
+		{
+			name: "a subagent assignment",
+			options: {
+				attribution: "agent",
+				origin: "inside",
+				hostTurn: true,
+				runCommands: false,
+				throwOnDrop: true,
+			} as const,
+		},
+	])("starts a fresh run for $name after the refusal without the withheld input", async ({ options }) => {
+		const contexts: Context[] = [];
+		const { agent, calls } = scriptedAgent([refusedTurn, recorded(contexts, finish())]);
+		const s = start({ agent });
+
+		await run(s, "First request");
+		agent.followUp({
+			role: "custom",
+			customType: "agent-note",
+			content: AGENT_NOTE,
+			display: false,
+			attribution: "agent",
+			timestamp: Date.now(),
+		});
+		expect(await s.prompt("Host work after the refusal", options)).toBe(true);
+		await s.waitForIdle();
+
+		expect(calls.count).toBe(2);
+		expect(contexts.some(context => mentions(context.messages, AGENT_NOTE))).toBe(false);
+		expect(agent.hasDeliverableQueuedMessages()).toBe(false);
+	});
+
+	const INSIDE_WORK = "Inside work sent after the refusal";
+
+	// Failure mode: an abort after the refused run (the interactive plan review aborts before it opens) ends the hold,
+	// so inside input sent after it starts a model call of its own instead of waiting for the next explicit request.
+	it("keeps inside input sent after an abort that follows the refusal for the next explicit request", async () => {
+		const contexts: Context[] = [];
+		const { agent, calls } = scriptedAgent([refusedTurn, recorded(contexts, finish())]);
+		const s = start({ agent });
+
+		await run(s, "First request");
+		await s.abort();
+		expect(await s.prompt(INSIDE_WORK, { origin: "inside" })).toBe(false);
+		await s.waitForIdle();
+		expect(calls.count).toBe(1);
+
+		await run(s, "Next request");
+		expect(contexts.some(context => mentions(context.messages, INSIDE_WORK))).toBe(true);
+		const afterExplicit = calls.count;
+		expect(await s.prompt("More inside work", { origin: "inside" })).toBe(true);
+		await s.waitForIdle();
+		expect(calls.count).toBe(afterExplicit + 1);
+	});
+
+	// Failure mode: the hold outlives the transcript that holds the refused turn, so a new session still keeps inside
+	// input from running.
+	it("starts a run for inside input once a new session replaces the refused transcript", async () => {
+		const { agent, calls } = scriptedAgent([refusedTurn, finish()]);
+		const s = start({ agent });
+
+		await run(s, "First request");
+		await s.abort();
+		await s.newSession();
+		expect(await s.prompt(INSIDE_WORK, { origin: "inside" })).toBe(true);
+		await s.waitForIdle();
+
+		expect(calls.count).toBe(2);
+	});
+
+	const HELD_WORK = "Held inside work";
+	const FIRST_FOLLOW_UP = "First follow-up of the held work";
+	const SECOND_FOLLOW_UP = "Second follow-up of the held work";
+
+	/** How often each text occurs in the last request, and whether they occur in the order given. */
+	function lastRequestCarries(contexts: Context[], texts: string[]): { counts: number[]; ordered: boolean } {
+		const sent = JSON.stringify(contexts.at(-1)?.messages ?? []);
+		const positions = texts.map(text => sent.indexOf(text));
+		return {
+			counts: texts.map(text => sent.split(text).length - 1),
+			ordered: positions.every((position, index) => index === 0 || position > positions[index - 1]!),
+		};
+	}
+
+	// Failure mode: a held prompt keeps its own text but drops the follow-ups it carries, or they go out without it.
+	it("keeps a held prompt's follow-ups behind it for the next explicit request", async () => {
+		const contexts: Context[] = [];
+		const { agent, calls } = scriptedAgent([refusedTurn, recorded(contexts, finish())]);
+		const s = start({ agent });
+
+		await run(s, "First request");
+		expect(await s.prompt(HELD_WORK, { origin: "inside", followUps: [FIRST_FOLLOW_UP, SECOND_FOLLOW_UP] })).toBe(
+			false,
+		);
+		await s.waitForIdle();
+		expect(calls.count).toBe(1);
+
+		await run(s, "Next request");
+		expect(lastRequestCarries(contexts, [HELD_WORK, FIRST_FOLLOW_UP, SECOND_FOLLOW_UP])).toEqual({
+			counts: [1, 1, 1],
+			ordered: true,
+		});
+	});
+
+	// Failure mode: a held custom prompt (a goal continuation) keeps its message but drops the follow-ups it carries.
+	it("keeps a held custom prompt's follow-ups behind it for the next explicit request", async () => {
+		const contexts: Context[] = [];
+		const { agent, calls } = scriptedAgent([refusedTurn, recorded(contexts, finish())]);
+		const s = start({ agent });
+
+		await run(s, "First request");
+		expect(
+			await s.promptCustomMessage(
+				{ customType: "goal-continuation", content: GOAL_CONTINUATION, display: false },
+				{ followUps: [FIRST_FOLLOW_UP] },
+			),
+		).toBe(false);
+		await s.waitForIdle();
+		expect(calls.count).toBe(1);
+
+		await run(s, "Next request");
+		expect(lastRequestCarries(contexts, [GOAL_CONTINUATION, FIRST_FOLLOW_UP])).toEqual({
+			counts: [1, 1],
+			ordered: true,
+		});
+	});
+
+	/** A custom command that compacts through its context while it runs, or from a timer it leaves behind. */
+	function compactingCommand(name: string, later?: PromiseWithResolvers<unknown>): LoadedCustomCommand {
+		return {
+			path: name,
+			resolvedPath: name,
+			source: "bundled",
+			command: {
+				name,
+				description: name,
+				execute: async (_args, ctx) => {
+					if (!("compact" in ctx) || typeof ctx.compact !== "function") throw new Error("compact is missing");
+					const compact = ctx.compact;
+					if (!later) {
+						await compact();
+						return;
+					}
+					// A real timer, as a command leaves one behind: it keeps the handler's async context.
+					setTimeout(() => {
+						Promise.resolve(compact()).then(
+							result => later.resolve(result),
+							(error: unknown) => later.resolve(error),
+						);
+					}, 0);
+				},
+			},
+		};
+	}
+
+	// Failure mode: a session without an extension runner binds its command context's `compact` itself, unmarked, so a
+	// timer a user-run custom command left behind compacts after the refusal, a model call nobody asked for.
+	it("holds a compaction a runner-less custom command's leftover timer asks for after the refusal", async () => {
+		const compact = vi.spyOn(SessionMaintenance.prototype, "compact").mockResolvedValue({} as never);
+		const later = Promise.withResolvers<unknown>();
+		const { agent } = scriptedAgent([refusedTurn, finish()]);
+		const s = start({ agent, customCommands: [compactingCommand("compact-later", later)] });
+
+		await run(s, "First request");
+		await s.prompt("/compact-later");
+
+		expect(await later.promise).toBeInstanceOf(CompactionCancelledError);
+		expect(compact).not.toHaveBeenCalled();
+	});
+
+	// Failure mode: holding that compaction also holds the one the custom command asks for while it runs.
+	it("runs a compaction a runner-less custom command asks for while it runs after the refusal", async () => {
+		const compact = vi.spyOn(SessionMaintenance.prototype, "compact").mockResolvedValue({} as never);
+		const { agent } = scriptedAgent([refusedTurn, finish()]);
+		const s = start({ agent, customCommands: [compactingCommand("compact-now")] });
+
+		await run(s, "First request");
+		await s.prompt("/compact-now");
+
+		expect(compact).toHaveBeenCalledTimes(1);
 	});
 
 	// Failure mode: with queue drains paused when the run is refused (a mode exit's teardown), nothing withholds TTSR's

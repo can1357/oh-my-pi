@@ -539,6 +539,12 @@ export interface PromptOptions {
 	userInitiated?: boolean;
 	/** Where this input came from; unflagged synthetic input is automatic. See {@link InputOrigin}. */
 	origin?: InputOrigin;
+	/**
+	 * Internal: a turn the host sends on the session's own behalf (the task executor's assignment to its subagent, a
+	 * `/compress` round). After a refused run it starts a fresh run like outside input, with agent and extension input
+	 * withheld first; as inside input it releases nothing a refused request withheld.
+	 */
+	hostTurn?: boolean;
 	/** Explicit billing/initiator attribution. */
 	attribution?: MessageAttribution;
 	/** Skip pre-send compaction checks for this prompt. */

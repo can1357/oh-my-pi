@@ -1052,7 +1052,17 @@ describe("advisor memory context", () => {
 			expect(requests).toHaveLength(0);
 			expectMemoryRefusal(outcome, advised);
 			repair.failing = false;
-			await consume();
+			if (lane === "wake") {
+				// The wake is the agent's own turn after its refused run: it waits for the next explicit request.
+				expect(await consume()).toBe(false);
+				expect(requests).toHaveLength(0);
+				const recorded = JSON.stringify(advised.agent.state.messages).split("Wake after clear.").length;
+				await advised.prompt("Next request.");
+				// The refused wake stays in the transcript; the held one rides the next request, once.
+				expect(requests.at(-1)?.split("Wake after clear.")).toHaveLength(recorded + 1);
+			} else {
+				await consume();
+			}
 			expect(requests.length).toBeGreaterThan(0);
 			for (const request of requests) expect(request).not.toContain("CLEARED-CONSUMER-MEMORY");
 		},

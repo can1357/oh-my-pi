@@ -727,6 +727,46 @@ describe("InteractiveMode plan review rendering", () => {
 		expect(second.events.map(event => event.type)).toEqual(["plan_review_requested", "plan_review_resolved"]);
 	});
 
+	// Failure mode: an extension's refine pick on the review after a refused run (the review aborts the turn before it
+	// opens) sends the refinement as a model call of its own; it must wait for the next explicit request.
+	it("keeps an extension's refine pick after a refused run for the next explicit request", async () => {
+		await planReady();
+		const mock = createMockModel({ handler: { content: ["ok"] } });
+		session.agent.streamFn = mock.stream;
+		const refused: AssistantMessage = {
+			role: "assistant",
+			content: [{ type: "text", text: "" }],
+			api: "anthropic-messages",
+			provider: "anthropic",
+			model: SONNET_ID,
+			usage: {
+				input: 0,
+				output: 0,
+				cacheRead: 0,
+				cacheWrite: 0,
+				totalTokens: 0,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+			},
+			stopReason: "error",
+			errorMessage: "memory withdrawn before the request",
+			errorDispatchRefused: true,
+			timestamp: Date.now(),
+		};
+		session.agent.emitExternalEvent({ type: "message_end", message: refused });
+		session.agent.emitExternalEvent({ type: "agent_end", messages: [refused] });
+		await session.waitForIdle();
+		const refiner = planReviewRecorder("refiner", (event, ctx) => {
+			ctx.resolvePlanReview(event.reviewId, "refine", { feedback: "split step 2" });
+		});
+		await loadExtensions(refiner.extension);
+
+		await approve();
+
+		expect(await refiner.resolved).toMatchObject({ choice: "refine", by: "extension" });
+		await session.waitForIdle();
+		expect(mock.calls).toHaveLength(0);
+	});
+
 	it("reports a remote compact approval closed only once its overlay hides", async () => {
 		await planReady();
 		stubPrompt();
