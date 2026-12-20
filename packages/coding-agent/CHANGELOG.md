@@ -27,6 +27,12 @@
 - Fixed `omp auth-broker serve` rejecting every client with 401 when two brokers started for the first time at the same moment; concurrent first runs of the auth broker and auth gateway now share one bearer token ([#23062](https://github.com/can1357/oh-my-pi/pull/23062) by [@pasquale95](https://github.com/pasquale95)).
 - A Python eval cell that times out or is cancelled while another cell blocks the kernel now settles at once instead of shutting down the retained kernel and losing its state ([#23587](https://github.com/can1357/oh-my-pi/pull/23587) by [@eggpeat](https://github.com/eggpeat))
 - Cancelling a Python eval cell and then cancelling a retry that reuses its id no longer runs the retry and overwrites values the session already saved ([#23587](https://github.com/can1357/oh-my-pi/pull/23587) by [@eggpeat](https://github.com/eggpeat))
+## [19.8.6] - 2026-12-20
+
+### Fixed
+
+- Images dropped to fit a provider's image count or size limit stay dropped for the rest of the session while that model's prompt cache stays warm, so pruning a result or removing an attachment no longer brings an old image back and rewrites the whole cached prompt.
+- Snapcompact no longer switches an already-sent tool result between frames and text when an earlier image is pruned or a new one arrives, so the provider prompt cache stays warm until the session rewrites its prefix anyway
 
 ## [19.8.5] - 2026-12-20
 
