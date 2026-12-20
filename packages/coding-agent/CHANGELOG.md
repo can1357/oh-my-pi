@@ -2,28 +2,50 @@
 
 ## [Unreleased]
 
+## [19.8.6] - 2026-12-20
+
+### Fixed
+
+- Images dropped to fit a provider's image count or size limit stay dropped for the rest of the session while that model's prompt cache stays warm, so pruning a result or removing an attachment no longer brings an old image back and rewrites the whole cached prompt.
+- Snapcompact no longer switches an already-sent tool result between frames and text when an earlier image is pruned or a new one arrives, so the provider prompt cache stays warm until the session rewrites its prefix anyway
+
+## [19.8.5] - 2026-12-20
+
 ### Added
 
+- With `task.promptCacheFanout` on (off by default), subagents started together on OpenAI GPT-5.6+ write their shared system prompt to the prompt cache once and read it from there, instead of each paying to write it.
 - `/live` calls now end after 10 minutes without speech or agent work, so a forgotten or muted call stops billing by the minute. Set `live.idleStopMinutes` to change the wait, or `0` to keep calls open ([#23409](https://github.com/can1357/oh-my-pi/pull/23409) by [@camjac251](https://github.com/camjac251)).
+- `/live` calls end after 10 minutes without speech or agent work, so a forgotten or muted call stops billing by the minute; set `live.idleStopMinutes` to change the wait or `0` to keep calls open ([#23409](https://github.com/can1357/oh-my-pi/pull/23409) by [@camjac251](https://github.com/camjac251))
+- `OMP_OTEL_JUDGMENT_ATTRIBUTES=1` makes exported traces readable by Judgment Labs: model calls carry cached and non-cached input separately plus omp's cost when it knows one, and every span carries the root session and user, so a run with subagents stays one Judgment session ([#23053](https://github.com/can1357/oh-my-pi/pull/23053) by [@arg3t](https://github.com/arg3t))
+- `OMP_OTEL_USER_ID` stamps exported spans with who they belong to (`user.id`), so several people can share one tracing project ([#23053](https://github.com/can1357/oh-my-pi/pull/23053) by [@arg3t](https://github.com/arg3t))
+- `modelOverrides` keys accept `*` wildcards (e.g. `codex/gpt-6*`), so one entry can cover a family of models; matching entries layer in file order under the model's exact key, merging nested settings field by field
 
 ### Changed
 
+- The line that explains a stalled reply's request (waiting for a response, retrying, no data) now waits a minute instead of twenty seconds before it shows. Set `display.requestStatusDelaySeconds` to change the wait.
 - The subagent tray and the Tape now list running and queued agents newest first. Rows still never move as agents work.
 - Subagents never think harder than the agent that spawned them. The parent's current thinking level (its resolved level under `auto`) caps the child's `auto` turns, agent-definition and `:level` selections, `effort` hints and later effort changes, including after a revive. A parent thinking `off` spawns subagents with thinking off. A subagent model whose lowest effort is above the parent's runs at that lowest effort. A model you tag with a level (`^model:level`) keeps that level.
 
 ### Fixed
 
+- Passing a URL from `browser.targets()` back as `target` now adopts that tab, not an earlier-listed tab whose longer URL contains it (e.g. `/docs/1` picked `/docs/10`) ([#23563](https://github.com/can1357/oh-my-pi/issues/23563)).
+- Bash and other streamed tool output no longer reorders text when a multi-byte character lands on the edge of the retained head window ([#23559](https://github.com/can1357/oh-my-pi/issues/23559))
+- `read` on a SQLite database now shows INTEGER values beyond 2^53 (e.g. 64-bit IDs) exactly instead of rounding adjacent IDs to the same number ([#23556](https://github.com/can1357/oh-my-pi/issues/23556))
+- `lsp rename` no longer writes the new name onto stale lines of a file the language server had not opened when that file was edited outside OMP just before the rename ([#23553](https://github.com/can1357/oh-my-pi/issues/23553))
+- `OTEL_SPAN_ATTRIBUTE_VALUE_LENGTH_LIMIT` (and its `OTEL_ATTRIBUTE_VALUE_LENGTH_LIMIT` fallback) now truncates exported span attribute values; it was ignored before, so captured prompts and tool results could exceed a backend's span size limit ([#23053](https://github.com/can1357/oh-my-pi/pull/23053) by [@arg3t](https://github.com/arg3t))
 - After you switch to a model with a different tokenizer (e.g. GPT to Claude), the context meter now shows the history as the new model counts it, instead of the previous model's count until the next reply. A switch that pushes the session past its compaction point no longer looks half-full right before compacting.
 - Spotlight compaction now drops old thinking blocks before it compacts or elides any file reads. Before, it could keep reasoning that Spotlight ranked as relevant while dropping the files that reasoning led to.
 - Importing `@oh-my-pi/pi-coding-agent` no longer overwrites `Buffer.prototype.toBase64` or fails the type-check with TS2345 in `session-move-notice.ts`, so programs that embed it build with Bun 1.5's `bun compile` ([#23507](https://github.com/can1357/oh-my-pi/issues/23507), [#23512](https://github.com/can1357/oh-my-pi/issues/23512)).
 - `omp browser-relay chill` now always restarts the browser. A browser that does not quit within 15s is force-quit and its tabs are restored, instead of the command failing with "did not quit within 20s".
 - In Tern, links in the `ask` card's option labels and descriptions are now clickable, both bare `http(s)://` and `tern://` URLs and Markdown links.
+- In Tern, an SVG image in an `ask` form the model is still writing now draws on shape by shape as it grows, instead of blanking and redrawing from scratch on every update.
 - In Tern, commenting on a plan under review no longer resets its scroll position when the Contents sidebar hides to make room for comments.
 - `/restart`, and Tern restoring a session, no longer rerun the last turn with "Previous OMP process exited before completing the turn." when your last action was a `!` or `$` command such as `!omp update`.
 - `-p --wait-async` no longer ends the run and cancels a backgrounded eval cell that is waiting with `wait()` on a subagent it started. A `wait` called from inside an eval cell or bash command no longer waits on that cell or command itself.
 - Turns on Codex models such as GPT-6.3 Astra no longer fail with `undefined is not an object (evaluating 'r.thinking')` when the provider retries a request after an empty reasoning block while secret redaction is active ([#22707](https://github.com/can1357/oh-my-pi/issues/22707)).
 - Auto-retry now retries the same model once when a gateway reports `upstream_stream_truncated` after the model streamed reasoning, instead of switching to the fallback chain on the first attempt ([#23487](https://github.com/can1357/oh-my-pi/issues/23487)).
 - `/guided-goal`, `/goal`, a resumed goal and RPC goal mode now make the `goal` tool callable right away, even mid-conversation on a model whose prompt cache is warm. Before, the interview could not finish with `goal create` until the next context refresh ([#23504](https://github.com/can1357/oh-my-pi/issues/23504)).
+- Cancelling a tool call while a shared language server is still starting no longer breaks that server for the rest of the session. Before, every later LSP call failed with the original "The operation was aborted." and `rename_file` moved files without rewriting their imports ([#23558](https://github.com/can1357/oh-my-pi/issues/23558)).
 
 ## [19.8.4] - 2026-12-19
 

@@ -472,8 +472,16 @@ impl SupportLang {
 	}
 
 	pub fn from_alias(value: &str) -> Option<Self> {
-		let lowered = value.trim().to_ascii_lowercase();
-		LANG_ALIASES.get(lowered.as_str()).copied()
+		// Aliases are short ASCII keys: a longer value matches none of them.
+		let value = value.trim();
+		let mut buf = [0u8; MAX_ALIAS_BYTES];
+		let lowered = buf.get_mut(..value.len())?;
+		lowered.copy_from_slice(value.as_bytes());
+		lowered.make_ascii_lowercase();
+		// Cannot fail: ASCII-lowercasing a copy of a `&str` keeps it UTF-8.
+		LANG_ALIASES
+			.get(std::str::from_utf8(lowered).ok()?)
+			.copied()
 	}
 
 	pub fn from_path(path: &Path) -> Option<Self> {
@@ -776,6 +784,10 @@ fn from_extension(path: &Path) -> Option<SupportLang> {
 	})
 }
 
+/// Longest [`LANG_ALIASES`] key, in bytes, that [`SupportLang::from_alias`]
+/// can match.
+const MAX_ALIAS_BYTES: usize = 32;
+
 static LANG_ALIASES: phf::Map<&'static str, SupportLang> = phf_map! {
 "astro"          => SupportLang::Astro,
 "bash"           => SupportLang::Bash,
@@ -940,6 +952,17 @@ static LANG_ALIASES: phf::Map<&'static str, SupportLang> = phf_map! {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn every_alias_fits_the_from_alias_buffer() {
+		for alias in LANG_ALIASES.keys() {
+			assert!(alias.len() <= MAX_ALIAS_BYTES, "{alias} exceeds MAX_ALIAS_BYTES");
+			assert_eq!(
+				SupportLang::from_alias(&alias.to_ascii_uppercase()),
+				LANG_ALIASES.get(alias).copied()
+			);
+		}
+	}
 
 	#[test]
 	fn infers_cuda_sources_and_headers_as_cpp() {

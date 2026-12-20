@@ -83,6 +83,8 @@ providers:
       modelOverrides:
          some-model-id:
             name: Renamed model
+         "gpt-6*": # wildcard key, see below
+            maxTokens: 32000
       models:
          - id: some-model-id
            name: Some Model
@@ -114,7 +116,10 @@ providers:
                  controller: mlx
 ```
 
+A `modelOverrides` key may contain `*`, which matches any run of characters (including `/`): `gpt-6*` or `*/gpt-6*`. Every matching key applies: wildcard keys layer in file order, then the model's exact key on top. `compat`, `headers`, `cost`, `promptCache`, and `remoteCompaction` merge field by field; every other field, including `thinking`, replaces as a whole.
+
 `maxContextWindow` is available on both `models` entries and `modelOverrides`.
+
 Set `contextWindow` to the normal prompt window and `maxContextWindow` to the
 larger prompt window accepted by the provider. `/extended-context on` selects
 the larger window; `off` restores the normal one. An override specifying only
