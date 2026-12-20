@@ -15,6 +15,7 @@ import {
 	resolveTelemetry,
 	type StreamFn,
 	type ThinkingLevel,
+	telemetrySessionId,
 	wireModelKey,
 } from "@oh-my-pi/pi-agent-core";
 import type {
@@ -276,6 +277,7 @@ import {
 	clampProviderContextImageBytes,
 	clampProviderContextImages,
 	dropUnreadableContextImages,
+	ImageEvictionMemory,
 } from "./session/provider-image-budget";
 import {
 	expandDefaultRetryFallbackChains,
@@ -341,6 +343,7 @@ import type { AgentDefinition } from "./task/types";
 import { refreshAgentDiscovery } from "./task";
 import { modelGrantAdvertisementNeedsCatalog } from "./task/model-approval";
 import { AgentOutputManager } from "./task/output-manager";
+import { PromptCacheFanout, type PromptCacheFanoutMember, sendWithPromptCacheHead } from "./task/prompt-cache-fanout";
 import { wrapStreamFnWithProviderConcurrency } from "./task/provider-concurrency";
 import { sessionDelegationBias } from "./task/prompt-policy";
 import { spawnRootSessionId } from "./task/root-session";
@@ -464,7 +467,6 @@ import {
 	cfgProvidersCacheWarmingCompactPercent,
 	cfgProvidersCacheWarmingCompactTokens,
 	cfgProvidersCacheWarmingStrategy,
-	cfgProvidersKimiApiFormat,
 	cfgRetryFallbackChains,
 	cfgRetryModelFallback,
 	cfgRetryUsageAwareFallback,
@@ -474,6 +476,7 @@ import {
 	cfgSkillful,
 	cfgThinkingBudgets,
 	cfgTiers,
+	configuredCacheRetention,
 	systemPromptTemplatePatterns,
 } from "./session/settings";
 import { cfgInterruptMode } from "./modes/settings";
@@ -541,6 +544,7 @@ import {
 	cfgTaskDisabledAgents,
 	cfgTaskEager,
 	cfgTaskPendingJobs,
+	cfgTaskPromptCacheFanout,
 	ovnfsCommand,
 } from "./task/settings";
 
@@ -835,6 +839,10 @@ export interface CreateAgentSessionOptions {
 	scopedModels?: Array<{ model: Model; thinkingLevel?: ThinkingLevel }>;
 	/** The cycling scope was derived from enabledModels rather than an explicit override. */
 	scopedModelsFromSettings?: boolean;
+	/** @internal The CLI seeded `model` from the startup scope or `default` role, not `--model`. */
+	modelFromSettings?: boolean;
+	/** @internal The CLI seeded `thinkingLevel` from the startup scope or `default` role, not `--thinking`. */
+	thinkingLevelFromSettings?: boolean;
 	/** Prewalk from the starting model to a fast/cheap target at the first edit/write once the todo list exists. */
 	prewalk?: Prewalk;
 	/** CLI prewalk selector awaiting extension provider registration; patterns retain role fallback order. */
@@ -1267,6 +1275,13 @@ export interface CreateAgentSessionOptions {
 	 * requests, follows it), which is the right granularity for launch timing.
 	 */
 	onFirstChatDispatch?: () => void;
+
+	/**
+	 * This subagent's place among the subagents its parent starts together: its
+	 * first request writes their shared prompt-cache head, or waits for the
+	 * sibling writing it (see `task/prompt-cache-fanout.ts`).
+	 */
+	promptCacheMember?: PromptCacheFanoutMember;
 
 	/** Whether to auto-approve all tool calls (--auto-approve CLI flag). Default: false */
 	autoApprove?: boolean;
@@ -2580,7 +2595,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		sessionModelPreset = startupSessionModelPreset(settings, recordedModelPreset, options.modelPreset);
 		settings.setSessionModelPreset(sessionModelPreset);
 	}
-	const hasThinkingEntry = existingBranch.some(entry => entry.type === "thinking_level_change");
+	const hasThinkingEntry = existingSession.hasSavedThinkingEntry;
 	const hasServiceTierEntry = existingBranch.some(entry => entry.type === "service_tier_change");
 
 	// Saved model selectors use exact provider lookup, unlike configured model
@@ -3089,6 +3104,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			getMnemopiSessionState: () => session?.getMnemopiSessionState(),
 			getAgentId: () => resolvedAgentId,
 			getAgentSession: () => session,
+			promptCacheFanout: cfgTaskPromptCacheFanout.get(settings) ? new PromptCacheFanout() : undefined,
 			getPromptCacheKey: () => {
 				if (!session) return undefined;
 				const model = session.agent.state.model;
@@ -3115,6 +3131,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			getModelString: () => (hasExplicitModel && model ? formatModelStringWithRouting(model) : undefined),
 			getActiveModelString,
 			getActiveModel: () => agent?.state.model ?? model,
+			getThinkingLevel: () => session?.thinkingLevel,
 			getServiceTierByFamily: () => session?.serviceTierByFamily,
 			getImageAttachments: () => session?.getImageAttachments() ?? [],
 			resolveVideoAttachment: videoId => session?.resolveVideoAttachment(videoId),
@@ -3210,7 +3227,13 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			settings,
 			authStorage,
 			modelRegistry,
-			getTelemetry: () => agent?.telemetry,
+			// Children (subagents) inherit this; `sessionId` is the live effective session,
+			// which `/fresh` and `/new` rotate, so their spans stay in the parent's session.
+			getTelemetry: () =>
+				agent?.telemetry && {
+					...agent.telemetry,
+					sessionId: telemetrySessionId(agent.telemetry, agent.sessionId),
+				},
 			// Late-bound: the session is constructed after this object; completion()
 			// and other oneshots record here so their frames surface in `/debug`.
 			get rawSseDebugBuffer() {
@@ -5460,7 +5483,12 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			// With a serving blob broker, frames become lazy URLs: rasterized
 			// only when a provider fetches them, never held as pixels here.
 			blobBroker,
+			// A tool result keeps the form (frames or text) it was sent in until the model's prefix moves.
+			model => session?.sentFormEpochFor(model) ?? 0,
 		);
+		// Images the clamps evicted stay evicted until the model's prefix moves: a request with fewer images
+		// would otherwise bring one back and rewrite the cached prompt from it.
+		const imageEvictions = new ImageEvictionMemory();
 		// Shared by every conversation, so an image is described once for the session.
 		const imageDescriptions = new ImageDescriptions(() => ({
 			sentFormEpoch: model => session?.sentFormEpochFor(model) ?? 0,
@@ -5484,7 +5512,13 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				// The archive was sized for the model active at the last context build; a model switch may have lowered the budget.
 				transformed = capArchiveFrameBytes(transformed, transformModel);
 				transformed = await snapcompactInline.transform(transformed, transformModel);
-				transformed = clampProviderContextImages(transformed, transformModel, cfgImagesEvictionStep.get(settings));
+				const evictedImages = imageEvictions.for(transformModel, session?.sentFormEpochFor(transformModel) ?? 0);
+				transformed = clampProviderContextImages(
+					transformed,
+					transformModel,
+					cfgImagesEvictionStep.get(settings),
+					evictedImages,
+				);
 				transformed = await normalizeProviderContextImagesForModel(
 					transformed,
 					transformModel,
@@ -5509,6 +5543,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					transformed,
 					transformModel,
 					cfgImagesEvictionStep.get(settings),
+					evictedImages,
 				);
 				// Keep per-request volatility out of the system prompt: the date/cwd
 				// reminder rides on the first user turn so open-weight providers keep
@@ -5572,11 +5607,13 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// One-shot launch-latency marker: fired the first time the loop dispatches
 		// a chat request to the provider transport. See onFirstChatDispatch.
 		let notifyFirstChatDispatch = options.onFirstChatDispatch;
+		// Consumed by the first main-loop request, the only one that can share a head still being written.
+		let promptCacheMember = options.promptCacheMember;
 		// Shared, settings-aware stream wrapper used by the main agent, advisor,
 		// and side-channel requests (`/btw`, `/omfg`, IRC auto-replies, handoff).
-		// Keeps OpenRouter sticky-routing variants, in-flight caps,
-		// , and the loop guard consistent across every provider call
-		// the session drives. Wrapped in a per-provider concurrency limiter so
+		// Keeps configured thinking budgets, Kimi format, OpenRouter sticky-routing
+		// variants, in-flight caps, and the loop guard consistent across every
+		// provider call the session drives. Wrapped in a per-provider concurrency limiter so
 		// each LLM HTTP request — not the whole subagent lifecycle — holds the
 		// slot, preventing the nested-spawn deadlock from issue #3749.
 		// Every attempt this session sends (primary, side-channel, advisor, cache warming,
@@ -5653,23 +5690,21 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					})
 				: scrub(stream);
 		};
-		// Primary-agent (and its auto-learn capture twin) provider options read per
-		// request, so `/settings` changes to budgets, Kimi format, or the Codex
-		// websocket policy reach the next call without a session recreate.
-		const primaryStreamFn: StreamFn = (streamModel, context, streamOptions) => {
-			const kimiApiFormat = cfgProvidersKimiApiFormat.get(settings);
-			return settingsAwareStreamFn(streamModel, context, {
+		// The main turn and the requests that share its prompt cache already sent the
+		// full settings budget table, including levels the user never set. Advisors
+		// call `settingsAwareStreamFn` directly so those unset levels stay off the
+		// request and the model keeps its own budget.
+		const conversationStreamFn: StreamFn = (streamModel, context, streamOptions) =>
+			settingsAwareStreamFn(streamModel, context, {
 				...streamOptions,
 				thinkingBudgets: streamOptions?.thinkingBudgets ?? cfgThinkingBudgets.get(settings),
-				kimiApiFormat: streamOptions?.kimiApiFormat ?? (kimiApiFormat === "auto" ? undefined : kimiApiFormat),
 			});
-		};
 		const persistentThinking = new PersistentThinking({ root: !isSubagentSession, deadline: options.deadline });
 		if (options.persistentThinkingSource)
 			persistentThinking.inherit(options.persistentThinkingSource, providerSessionId);
 		// Prompt-cache warmer for the main agent loop only: refreshes the last
-		// request through the same primary wrapper just before the entry would
-		// expire, so long tool calls and idle gaps do not force a full-prefix
+		// request through the same stream as the main turn just before the entry
+		// would expire, so long tool calls and idle gaps do not force a full-prefix
 		// cache re-write, and bridges a wait that outgrows renting with
 		// compaction. One-shot sessions opt out via `cacheWarming: "off"`.
 		const cacheWarmingCap = options.cacheWarming ?? "idle";
@@ -5677,7 +5712,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			cacheWarmingCap === "off"
 				? undefined
 				: new CacheWarmer({
-						stream: (model, context, streamOptions) => primaryStreamFn(model, context, streamOptions),
+						stream: (model, context, streamOptions) => conversationStreamFn(model, context, streamOptions),
 						getPromptTokens: () => session.lastPromptTokens(),
 						getMode: () => capCacheWarmingMode(cfgProvidersCacheWarming.get(settings), cacheWarmingCap),
 						decide: event => extensionRunner.emitCacheWarmingDecision(event),
@@ -5781,15 +5816,30 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				mainRequestProvider = streamModel.provider;
 				// The transcript's connection line follows the request from here to its reply's message_end.
 				const request = session.requests.begin(streamModel);
-				const stream = primaryStreamFn(streamModel, requestContext, {
-					...merged,
-					...request.instrument(merged),
-					...(fallbackCreditRedemption !== undefined ? { fallbackCreditRedemption } : {}),
-					onPayload: (payload, payloadModel, signal) => {
-						session.markPromptCacheDispatched(requestContext);
-						return onPayload?.(payload, payloadModel, signal);
-					},
-				});
+				const send = () =>
+					conversationStreamFn(streamModel, requestContext, {
+						...merged,
+						...request.instrument(merged),
+						...(fallbackCreditRedemption !== undefined ? { fallbackCreditRedemption } : {}),
+						onPayload: (payload, payloadModel, signal) => {
+							session.markPromptCacheDispatched(requestContext);
+							return onPayload?.(payload, payloadModel, signal);
+						},
+					});
+				const member = promptCacheMember;
+				promptCacheMember = undefined;
+				const stream = member
+					? sendWithPromptCacheHead(
+							member,
+							{
+								model: streamModel,
+								context: requestContext,
+								options: merged,
+								cacheRetention: merged.cacheRetention ?? configuredCacheRetention(settings),
+							},
+							send,
+						)
+					: send();
 				// A request that waited for a provider slot is checked again when it goes out.
 				if (stream instanceof Promise) {
 					stream.catch(error => {
@@ -6163,6 +6213,12 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			advisorConfigDir: agentDir,
 			agent,
 			thinkingLevel: autoThinking ? AUTO_THINKING : effectiveThinkingLevel,
+			// A seed from settings is re-derived for each fresh transcript, never pinned as a launch choice;
+			// neither is a `--models` scope (a pattern list), whose first entry a fresh transcript takes again.
+			launchModel:
+				hasExplicitModel && !options.modelFromSettings && !Array.isArray(options.modelPattern) ? model : undefined,
+			launchModelPreset: options.modelPreset,
+			launchThinkingLevel: options.thinkingLevelFromSettings ? undefined : options.thinkingLevel,
 			thinkingLevelCeiling: options.thinkingLevelCeiling,
 			assertDispatchModel: options.assertDispatchModel,
 			disableModelFallback: options.disableModelFallback,
@@ -6247,8 +6303,11 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			imageDescriptions,
 			onPayload,
 			onResponse,
-			// Side requests read the same per-request settings as main turns (thinking budgets, Kimi format).
-			sideStreamFn: primaryStreamFn,
+			// Side requests keep the full budget table the main turn sends, so they still
+			// share its prompt cache. Advisors only receive budgets the user has set;
+			// an unset level keeps the model's own budget. Both get Kimi format from
+			// the shared wrapper.
+			sideStreamFn: conversationStreamFn,
 			advisorStreamFn: settingsAwareStreamFn,
 			convertToLlm: convertToLlmFinal,
 			rebuildSystemPrompt,
@@ -7096,7 +7155,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 							// The capture keeps its own provider state; the primary's effort updates live in the primary's.
 							parentProviderSessionState: session.providerSessionState,
 						});
-						return primaryStreamFn(streamModel, request.context, request.options);
+						return conversationStreamFn(streamModel, request.context, request.options);
 					},
 					transformToolCallArguments,
 					prepareToolExecutionArguments,

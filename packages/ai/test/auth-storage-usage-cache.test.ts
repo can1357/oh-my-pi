@@ -1040,22 +1040,18 @@ describe("AuthStorage usage cache: cache identity", () => {
 		expect(reportKeys()).toEqual(keysBefore);
 	});
 
-	it("isolates usage caches across organizations, WorkOS selections and residency", () => {
+	it("isolates usage caches across organizations and residency", () => {
 		const credential = {
 			type: "oauth" as const,
 			accessToken: "token",
 			accountId: "user",
 			orgId: "org-a",
-			activeOrganizationId: "workos-a",
 			region: "global",
-			inferenceRegion: "us" as const,
 		};
 		const key = usageCacheIdentity(credential);
 		expect(key).toBe(usageCacheIdentity({ ...credential, accessToken: "refreshed" }));
 		expect(key).not.toBe(usageCacheIdentity({ ...credential, orgId: "org-b" }));
-		expect(key).not.toBe(usageCacheIdentity({ ...credential, activeOrganizationId: "workos-b" }));
 		expect(key).not.toBe(usageCacheIdentity({ ...credential, region: "eu" }));
-		expect(key).not.toBe(usageCacheIdentity({ ...credential, inferenceRegion: "global" }));
 	});
 });
 

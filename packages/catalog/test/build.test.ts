@@ -345,7 +345,7 @@ describe("resolved compat detection", () => {
 	const thinkingHealer = { streamMarkupHealingPattern: "thinking" };
 	const clamp = { clampOutputToModelMax: true };
 	const noClamp = { clampOutputToModelMax: false };
-	const localStreams = { ...clamp, streamFirstEventTimeoutMs: 0, streamIdleTimeoutMs: 300_000 };
+	const localStreams = { ...clamp, streamFirstEventTimeoutMs: undefined, streamIdleTimeoutMs: 300_000 };
 	const localQwen = { replayReasoningContent: true, qwenPreserveThinking: true, toolSchemaFlavor: "grammar" };
 	const qwenTemplate = {
 		id: "qwen3.8-27b",
@@ -700,6 +700,7 @@ describe("OpenRouter model discovery", () => {
 		expect(model("deepseek/deepseek-v4-flash-0731").thinking).toEqual({
 			mode: "effort",
 			efforts: [Effort.Low, Effort.High, Effort.Max],
+			effortMap: { [Effort.Medium]: Effort.High, [Effort.XHigh]: Effort.High },
 			defaultLevel: Effort.High,
 			requiresEffort: true,
 		});

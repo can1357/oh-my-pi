@@ -424,8 +424,6 @@ export interface UsageCredential {
 	enterpriseUrl?: string;
 	/** Account residency used for region-aware provider routing. */
 	region?: string;
-	inferenceRegion?: "global" | "eu" | "us";
-	activeOrganizationId?: string;
 	metadata?: Record<string, unknown>;
 	apiEndpoint?: string;
 	/** Kiro profile ARN the login routes by (see OAuthCredentials.kiroProfileArn). */
