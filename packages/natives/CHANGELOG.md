@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added Android ARM64 (Termux / Bionic) native addon support and non-`pidfd` fallbacks for pre-5.3 Android kernels ([#23577](https://github.com/can1357/oh-my-pi/pull/23577) by [@nickarcade](https://github.com/nickarcade)).
+
 ## [19.8.5] - 2026-12-20
 
 ### Fixed

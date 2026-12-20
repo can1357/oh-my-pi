@@ -29,11 +29,12 @@ mod platform {
 
 	use super::ProcessStatus;
 
-	/// Stable Linux process reference backed by a pidfd.
+	/// Stable Linux/Android process reference backed by a pidfd when supported,
+	/// falling back to `(pid, start_time)` validation on pre-5.3 kernels (`ENOSYS`).
 	#[derive(Clone)]
 	pub struct Process {
 		pid:        i32,
-		pidfd:      Arc<OwnedFd>,
+		pidfd:      Option<Arc<OwnedFd>>,
 		start_time: u64,
 	}
 
@@ -42,7 +43,7 @@ mod platform {
 			if pid <= 0 {
 				return None;
 			}
-			let pidfd = Arc::new(sys::open_pidfd(pid)?);
+			let pidfd = sys::try_open_pidfd(pid).ok()?.map(Arc::new);
 			let start_time = sys::start_time(pid)?;
 			Some(Self { pid, pidfd, start_time })
 		}
@@ -194,7 +195,16 @@ mod platform {
 		}
 
 		pub fn kill(&self, signal: i32) -> bool {
-			sys::pidfd_send_signal(self.pidfd.as_fd(), signal)
+			match &self.pidfd {
+				Some(pidfd) => sys::pidfd_send_signal(pidfd.as_fd(), signal),
+				None => {
+					if !self.live_identity() {
+						return false;
+					}
+					// SAFETY: plain syscall without pointer arguments.
+					unsafe { libc::kill(self.pid, signal) == 0 }
+				},
+			}
 		}
 
 		pub fn group_id(&self) -> Option<i32> {
@@ -210,9 +220,24 @@ mod platform {
 		}
 
 		pub fn status(&self) -> ProcessStatus {
+			let Some(pidfd) = &self.pidfd else {
+				let Ok(stat) = fs::read_to_string(format!("/proc/{}/stat", self.pid)) else {
+					return ProcessStatus::Exited;
+				};
+				let Some(mut fields) = sys::stat_fields(&stat) else {
+					return ProcessStatus::Exited;
+				};
+				let state = fields.next().and_then(|s| s.chars().next());
+				let start_time = fields.nth(18).and_then(|s| s.parse::<u64>().ok());
+				return if start_time == Some(self.start_time) && state != Some('Z') {
+					ProcessStatus::Running
+				} else {
+					ProcessStatus::Exited
+				};
+			};
 			loop {
 				let mut pollfd =
-					libc::pollfd { fd: self.pidfd.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+					libc::pollfd { fd: pidfd.as_raw_fd(), events: libc::POLLIN, revents: 0 };
 				// SAFETY: `pollfd` points to one initialized `pollfd` element, and
 				// the pidfd remains open for the duration of the call. Timeout
 				// zero makes this a non-blocking readiness probe.
@@ -240,13 +265,20 @@ mod platform {
 			}
 		}
 
-		/// Resolves once the process exits: its pidfd becomes readable then.
+		/// Resolves once the process exits: its pidfd becomes readable then, or
+		/// polls `/proc/<pid>/stat` when `pidfd_open` is unavailable (`ENOSYS`).
 		pub async fn exited(&self) -> std::io::Result<()> {
+			let Some(pidfd) = &self.pidfd else {
+				while self.status() == ProcessStatus::Running {
+					tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+				}
+				return Ok(());
+			};
 			// SAFETY: the cloned `OwnedFd` keeps its descriptor open and
 			// unchanged for the `AsyncFd`'s lifetime.
 			let pidfd = unsafe {
 				tokio::io::unix::AsyncFd::register_with_interest(
-					self.pidfd.try_clone()?,
+					pidfd.try_clone()?,
 					tokio::io::Interest::READABLE,
 				)
 			}?;
@@ -1638,6 +1670,33 @@ mod tests {
 	/// of the process's children then, so a kill left them running. Here
 	/// the root's thread list gives that answer while the root runs: the
 	/// walk finds the root's child by its parent, so `kill_tree` kills both.
+	#[cfg(any(target_os = "linux", target_os = "android"))]
+	#[test]
+	fn from_pid_and_kill_fall_back_without_pidfd() {
+		use omp_builtins::proc_sys as sys;
+
+		struct NoPidfdGuard;
+		impl Drop for NoPidfdGuard {
+			fn drop(&mut self) {
+				sys::FORCE_NO_PIDFD.set(false);
+			}
+		}
+		sys::FORCE_NO_PIDFD.set(true);
+		let _guard = NoPidfdGuard;
+
+		let mut child = std::process::Command::new("sleep")
+			.arg("30")
+			.spawn()
+			.expect("spawn sleep");
+		let pid = i32::try_from(child.id()).expect("pid fits in i32");
+		let proc_handle = Process::from_pid(pid).expect("pin live child without pidfd");
+		assert_eq!(proc_handle.status(), ProcessStatus::Running);
+		assert!(proc_handle.kill(KILL_SIGNAL), "kill live child without pidfd");
+		let status = child.wait().expect("wait for killed child");
+		assert_eq!(std::os::unix::process::ExitStatusExt::signal(&status), Some(KILL_SIGNAL));
+		assert_eq!(proc_handle.status(), ProcessStatus::Exited);
+	}
+
 	#[cfg(any(target_os = "linux", target_os = "android"))]
 	#[test]
 	fn a_thread_list_gone_from_proc_finds_the_children_by_their_parent() {

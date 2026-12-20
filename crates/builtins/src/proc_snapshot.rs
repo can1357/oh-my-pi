@@ -189,15 +189,38 @@ pub mod sys {
 			.filter_map(|entry| entry.file_name().to_str()?.parse().ok())
 	}
 
+	#[cfg(test)]
+	thread_local! {
+		/// When true on the current thread, [`try_open_pidfd`] behaves as if the
+		/// kernel returned `ENOSYS` (pre-5.3 Android kernels without `pidfd_open`).
+		pub static FORCE_NO_PIDFD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+	}
+
+	/// Opens a pidfd on whichever process holds `pid` now; callers pin identity
+	/// by re-checking [`start_time`] after the open. Returns `Ok(None)` when the
+	/// kernel does not support `pidfd_open` (`ENOSYS`, e.g. pre-5.3 Android kernels).
+	pub fn try_open_pidfd(pid: i32) -> std::io::Result<Option<OwnedFd>> {
+		#[cfg(test)]
+		if FORCE_NO_PIDFD.with(std::cell::Cell::get) {
+			return Ok(None);
+		}
+		// SAFETY: pidfd_open takes scalar arguments and returns a new owned fd.
+		let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
+		if fd >= 0 {
+			// SAFETY: a successful pidfd_open returned a uniquely owned descriptor.
+			return Ok(Some(unsafe { OwnedFd::from_raw_fd(fd as i32) }));
+		}
+		let err = std::io::Error::last_os_error();
+		if err.raw_os_error() == Some(libc::ENOSYS) {
+			return Ok(None);
+		}
+		Err(err)
+	}
+
 	/// Opens a pidfd on whichever process holds `pid` now; callers pin identity
 	/// by re-checking [`start_time`] after the open.
 	pub fn open_pidfd(pid: i32) -> Option<OwnedFd> {
-		// SAFETY: pidfd_open takes scalar arguments and returns a new owned fd.
-		let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
-		(fd >= 0).then(|| {
-			// SAFETY: a successful pidfd_open returned a uniquely owned descriptor.
-			unsafe { OwnedFd::from_raw_fd(fd as i32) }
-		})
+		try_open_pidfd(pid).ok().flatten()
 	}
 
 	/// Sends `signal` through `pidfd`, which can never reach a recycled pid.
@@ -459,7 +482,7 @@ mod proc_snapshot {
 			if signal == 0 {
 				return alive();
 			}
-			let Some(pidfd) = sys::open_pidfd(self.pid) else {
+			let Ok(pidfd) = sys::try_open_pidfd(self.pid) else {
 				return false;
 			};
 			if !alive() {
@@ -474,7 +497,12 @@ mod proc_snapshot {
 					return libc::sigqueue(self.pid, signal, value_arg) == 0;
 				}
 			}
-			sys::pidfd_send_signal(pidfd.as_fd(), signal)
+			match pidfd {
+				Some(pidfd) => sys::pidfd_send_signal(pidfd.as_fd(), signal),
+				// Kernels without pidfd_open (ENOSYS): start_time was re-checked above.
+				// SAFETY: plain syscall without pointer arguments.
+				None => unsafe { libc::kill(self.pid, signal) == 0 },
+			}
 		}
 
 		pub fn cpu_times(&self) -> Option<CpuTimes> {
@@ -2615,5 +2643,48 @@ mod tests {
 			host.pids.len(),
 			host.pgids.len()
 		);
+	}
+
+	/// On pre-5.3 Android kernels without `pidfd_open` (`ENOSYS`), `ProcInfo::signal`
+	/// must still signal a matching live child and refuse a mismatched `start_time`.
+	#[cfg(any(target_os = "linux", target_os = "android"))]
+	#[test]
+	fn signal_falls_back_without_pidfd_and_checks_start_time() {
+		use std::process::{Command, Stdio};
+
+		use super::sys;
+
+		struct NoPidfdGuard;
+		impl Drop for NoPidfdGuard {
+			fn drop(&mut self) {
+				sys::FORCE_NO_PIDFD.set(false);
+			}
+		}
+		sys::FORCE_NO_PIDFD.set(true);
+		let _guard = NoPidfdGuard;
+
+		let mut child = Reap(
+			Command::new("sleep")
+				.arg("30")
+				.stdin(Stdio::null())
+				.stdout(Stdio::null())
+				.stderr(Stdio::null())
+				.spawn()
+				.expect("spawn sleep"),
+		);
+		let pid = i32::try_from(child.0.id()).expect("pid fits in i32");
+		let proc_info = ProcInfo::all()
+			.into_iter()
+			.find(|process| process.pid() == pid)
+			.expect("snapshot contains live child");
+
+		let mut stale = proc_info.clone();
+		stale.stat.start_time = stale.stat.start_time.wrapping_add(1);
+		assert!(!stale.signal(libc::SIGTERM, None), "mismatched start_time must not be signaled");
+		assert!(child.0.try_wait().unwrap().is_none(), "child must still be alive");
+
+		assert!(proc_info.signal(libc::SIGTERM, None), "live child must be signaled without pidfd");
+		let status = child.0.wait().expect("wait for terminated child");
+		assert_eq!(std::os::unix::process::ExitStatusExt::signal(&status), Some(libc::SIGTERM));
 	}
 }

@@ -69,7 +69,7 @@ impl PartialEq for AxHandle {
 			#[cfg(target_os = "linux")]
 			(Self::AtSpi(a), Self::AtSpi(b)) => a == b,
 			#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux", test)))]
-			(Self::Unsupported, Self::Unsupported) => false,
+			(Self::Unsupported, Self::Unsupported) => true,
 			#[cfg(test)]
 			(Self::Test(a), Self::Test(b)) => a == b,
 			#[cfg(test)]

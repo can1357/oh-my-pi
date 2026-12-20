@@ -10,7 +10,7 @@ import * as natives from "@oh-my-pi/pi-natives/clipboard";
 import type { Subprocess } from "bun";
 import { fakeProcess, type SpawnCall, spySpawn, usePlatformEnv } from "../helpers/ucodingagen14";
 
-const setPlatform = usePlatformEnv();
+const setPlatform = usePlatformEnv(["TERMUX_VERSION"]);
 
 /** Darwin with a stubbed native write; `pbcopy` children come from `onPbcopy`. */
 function darwin(onPbcopy: (call: SpawnCall) => Subprocess = () => fakeProcess()) {
@@ -88,5 +88,20 @@ describe("copyToClipboard local backend order", () => {
 		await copyToClipboard("fallback probe");
 		expect(spawn.cmds()).toEqual([["pbcopy"]]);
 		expect(nativeCopy).toHaveBeenCalledWith("fallback probe");
+	});
+
+	it("returns control without falling through to native when termux-clipboard-set fails or times out", async () => {
+		setPlatform("linux");
+		process.env.TERMUX_VERSION = "0.118";
+		const nativeCopy = vi.spyOn(natives, "copyToClipboard").mockImplementation(() => {
+			throw new Error("native clipboard must not be called on Termux");
+		});
+		const spawn = spySpawn(call => {
+			if (call.cmd[0] === "termux-clipboard-set") return fakeProcess("", 1, "timed out");
+			throw new Error(`unexpected spawn: ${call.cmd.join(" ")}`);
+		});
+		await expect(copyToClipboard("termux timeout probe")).resolves.toBeUndefined();
+		expect(spawn.cmds()).toEqual([["termux-clipboard-set"]]);
+		expect(nativeCopy).not.toHaveBeenCalled();
 	});
 });
