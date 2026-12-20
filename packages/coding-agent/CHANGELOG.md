@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Managed IDA, Ghidra, and Binary Ninja databases now honor XDG data storage ([#23615](https://github.com/can1357/oh-my-pi/pull/23615) by [@Parsifa1](https://github.com/Parsifa1)).
+
 ## [19.8.6] - 2026-12-20
 
 ### Fixed

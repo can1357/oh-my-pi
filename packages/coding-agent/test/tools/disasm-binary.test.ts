@@ -6,11 +6,70 @@ import { cfgBinjaInstall } from "@oh-my-pi/pi-coding-agent/binja/install";
 import { cfgBinjaInstallDir } from "@oh-my-pi/pi-coding-agent/binja/settings";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { cfgDisasmBackend } from "@oh-my-pi/pi-coding-agent/disasm/active";
-import { cfgDisassembler } from "@oh-my-pi/pi-coding-agent/disasm/settings";
+import { DISASM_BACKENDS } from "@oh-my-pi/pi-coding-agent/disasm/backend";
 import { formatDatabaseHandle, parseDatabaseHandle } from "@oh-my-pi/pi-coding-agent/disasm/protocol";
+import { cfgDisassembler } from "@oh-my-pi/pi-coding-agent/disasm/settings";
+import {
+	isExecutableHeader,
+	locateDatabase,
+	parseFatSlices,
+	prepareStoreDir,
+	selectSlice,
+	splitSliceRef,
+} from "@oh-my-pi/pi-coding-agent/disasm/store";
 import { ghidraHostSupported } from "@oh-my-pi/pi-coding-agent/ghidra/platform";
-import { isExecutableHeader, parseFatSlices, selectSlice, splitSliceRef } from "@oh-my-pi/pi-coding-agent/disasm/store";
 import { type BinaryView, parseBinaryView } from "@oh-my-pi/pi-coding-agent/tools/read-binary";
+import { __resetDirsFromEnvForTests, __saveDirsForTests, setAgentDir } from "@oh-my-pi/pi-utils/dirs";
+import { restoreEnvValue } from "../helpers/settings-test-state";
+
+it.skipIf(process.platform !== "linux" && process.platform !== "darwin")(
+	"stages each backend under XDG data and locks direct opens of managed databases",
+	async () => {
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "omp-disasm-xdg-"));
+		const savedDataHome = process.env.XDG_DATA_HOME;
+		const restoreDirs = __saveDirsForTests();
+		try {
+			const app = path.join(root, "omp");
+			await fs.mkdir(app);
+			process.env.XDG_DATA_HOME = root;
+			delete process.env.PI_CODING_AGENT_DIR;
+			delete process.env.OMP_PROFILE;
+			delete process.env.PI_PROFILE;
+			__resetDirsFromEnvForTests();
+
+			const source = path.join(root, "sample");
+			await Bun.write(source, new Uint8Array([0x7f, 0x45, 0x4c, 0x46]));
+			const cases = [
+				{ backend: DISASM_BACKENDS.ida, subdir: "idbs", database: "sample.i64" },
+				{ backend: DISASM_BACKENDS.ghidra, subdir: "ghidra-projects" },
+				{ backend: DISASM_BACKENDS.binja, subdir: "bndbs", database: "sample.bndb" },
+			];
+			for (const { backend, subdir, database } of cases) {
+				const managed = await locateDatabase(backend, source);
+				expect(path.dirname(managed.dir)).toBe(path.join(app, subdir));
+				await prepareStoreDir(backend, managed);
+				expect(await Bun.file(path.join(app, subdir, managed.id, "sample")).exists()).toBe(true);
+				if (database) {
+					const managedDb = path.join(managed.dir, database);
+					await Bun.write(managedDb, "database fixture");
+					const direct = await locateDatabase(backend, managedDb);
+					expect(direct.lockTarget).toBe(managed.lockTarget);
+				}
+			}
+
+			const customAgentDir = path.join(root, "custom-agent");
+			setAgentDir(customAgentDir);
+			for (const { backend, subdir } of cases) {
+				const managed = await locateDatabase(backend, source);
+				expect(path.dirname(managed.dir)).toBe(path.join(customAgentDir, subdir));
+			}
+		} finally {
+			restoreEnvValue("XDG_DATA_HOME", savedDataHome);
+			restoreDirs();
+			await fs.rm(root, { recursive: true, force: true });
+		}
+	},
+);
 
 describe("isExecutableHeader", () => {
 	const machO = (magic: number[]) => [...magic, 0, 0, 0, 0];
