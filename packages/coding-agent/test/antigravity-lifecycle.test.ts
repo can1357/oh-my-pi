@@ -131,6 +131,30 @@ test.each(["default", "resume"] as const)("cold UI %s selects native chat before
 	expect(discover).toHaveBeenCalledTimes(1);
 });
 
+test.each(["earlier", "later", "restored", "explicit"] as const)(
+	"cold UI respects %s native default precedence",
+	async mode => {
+		await using tree = await sessionTree();
+		const fallback = getTestModel("anthropic");
+		const saved = `${fallback.provider}/${fallback.id}`;
+		const preferred = "antigravity/gemini-4-carbon";
+		const role = mode === "later" ? `${saved}, ${preferred}` : `${preferred}, ${saved}`;
+		const settings = Settings.isolated({ modelRoles: { default: role } });
+		const sessionManager = SessionManager.inMemory();
+		if (mode === "restored") sessionManager.appendModelChange(saved);
+		tree.registry.authStorage.keys.setRuntime(fallback.provider, "test-key");
+		tree.registry.authStorage.keys.setRuntime(native.provider, "test-key");
+		const discover = vi
+			.spyOn(catalog, "fetchDynamicModels")
+			.mockResolvedValue(catalog.parseAgyModelList("gemini-4-carbon\tCarbon"));
+		const session = await tree.open({ settings, sessionManager, model: mode === "explicit" ? fallback : undefined });
+		const expected = mode === "earlier" ? preferred : saved;
+		expect(`${session.model?.provider}/${session.model?.id}`).toBe(expected);
+		expect(session.model?.api).toBe(mode === "earlier" ? api : fallback.api);
+		expect(discover).toHaveBeenCalledTimes(mode === "earlier" ? 1 : 0);
+	},
+);
+
 test("a preselected Antigravity chat seed cannot dispatch to the legacy transport", async () => {
 	await using tree = await sessionTree();
 	const seed = { ...other, provider: native.provider, baseUrl: "local://agy-cli" };

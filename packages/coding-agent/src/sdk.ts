@@ -156,11 +156,12 @@ import {
 	wrapRegisteredTools,
 } from "./extensibility/extensions";
 import {
+	bindBuiltinChatModel,
 	builtinProviderSource,
 	createBuiltinHookLoader,
+	pendingBuiltinDefault,
 	registerCliProviders,
 	registerSessionBuiltinProviders,
-	resolveBuiltinStartupModel,
 } from "./extensibility/extensions/builtin";
 import type { UserWaitTracker } from "./extensibility/extensions/user-wait";
 import { formatExtensionLoadNotifications } from "./extensibility/extensions/load-errors";
@@ -3711,19 +3712,6 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// cache that `omp models find` uses before the online refresh continues in
 		// the background.
 		await modelRegistry.refreshRuntimeProviders("offline");
-		if (!hasExplicitModel || model) {
-			const initial = await resolveBuiltinStartupModel(
-				modelRegistry,
-				model,
-				!model && !sessionModelStrings.length
-					? (defaultSelector ?? getStartupModelRoleSelector(defaultRoleValue, settings))?.provider
-					: undefined,
-			);
-			if (initial && initial !== model) {
-				model = initial;
-				adoptThinkingForModel(initial);
-			}
-		}
 		// Online runtime discovery must not steal the event loop from the first UI
 		// frame. Explicit deferred model selectors still start it immediately
 		// because they await it below; normal UI startup receives a one-shot
@@ -4126,6 +4114,15 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			}
 		}
 
+		if (!hasExplicitModel && restoredSessionModelIndex < 0 && defaultRoleValue) {
+			const pending = pendingBuiltinDefault(modelRegistry, settings, defaultRoleSpec.matchedPatternIndex);
+			if (pending) {
+				await pending;
+				// Re-run the normal ordered, scope-aware resolver even if a later pattern matched early.
+				model = undefined;
+			}
+		}
+
 		// Fall back to first available model with a valid API key, honoring the
 		// path-scoped `enabledModels` allow-list when configured. Skip when the
 		// user explicitly requested a model via --model that wasn't found.
@@ -4327,11 +4324,11 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		}
 
 		if (model) {
-			const selectedModel = model;
+			const selectedModel = bindBuiltinChatModel(modelRegistry, model);
 			const refreshedModel = await logger.time("refreshInitialModelMetadata", () =>
 				modelRegistry.refreshSelectedModelMetadata(selectedModel),
 			);
-			if (refreshedModel !== selectedModel) {
+			if (refreshedModel !== model) {
 				model = refreshedModel;
 				adoptThinkingForModel(refreshedModel);
 			}

@@ -79,24 +79,33 @@ export function registerSessionBuiltinProviders(
 	}
 }
 
-/** A cold UI defers general discovery until after the first frame. */
-export async function resolveBuiltinStartupModel(
-	registry: ModelRegistry,
-	selected: Model | undefined,
-	defaultProvider: string | undefined,
-): Promise<Model | undefined> {
-	if ((selected?.provider ?? defaultProvider) !== provider || !registry.getDiscoveryProviderId(provider)) {
+/** Only a skipped, higher-priority default can justify discovery before the first UI frame. */
+export function pendingBuiltinDefault(registry: ModelRegistry, settings: Settings, matchedIndex: number | undefined) {
+	if (
+		matchedIndex === 0 ||
+		!registry.getDiscoveryProviderId(provider) ||
+		cfgDisabledProviders.get(settings).includes(provider)
+	)
+		return;
+	const patterns = resolveConfiguredModelPatterns(settings.getModelRole("default"), settings);
+	for (let i = 0; i < (matchedIndex ?? patterns.length); i++) {
+		if (modelSelectorProviderHint(patterns[i]!) === provider)
+			return registry.refreshDiscoverableProviders([provider], "online-if-uncached");
+	}
+}
+
+/** A previously bundled chat row can still carry the image runner's API. */
+export function bindBuiltinChatModel(registry: ModelRegistry, selected: Model): Model {
+	if (
+		selected.provider !== provider ||
+		selected.api !== "antigravity-acp" ||
+		selected.kind === "image" ||
+		selected.baseUrl !== "local://agy-cli" ||
+		!registry.getDiscoveryProviderId(provider)
+	)
 		return selected;
-	}
-	if (selected) {
-		// A previous catalog can still supply a chat row carrying the image runner's API.
-		if (selected.api !== "antigravity-acp" || selected.kind === "image" || selected.baseUrl !== "local://agy-cli")
-			return selected;
-		const current = registry.find(provider, selected.id);
-		return current?.api === api ? current : { ...selected, api };
-	}
-	await registry.refreshDiscoverableProviders([provider], "online-if-uncached");
-	return undefined;
+	const current = registry.find(provider, selected.id);
+	return current?.api === api ? current : { ...selected, api };
 }
 
 /** A model switch or side request can be the first use, after the runner was initialized. */
