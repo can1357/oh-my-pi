@@ -28,6 +28,13 @@
 - `/precise` now checks for changes to running sessions, services, user data or version history before acting on a predicted follow-up.
 - Viewing a `/tan` tangent no longer shows its own card at the end of its transcript
 - Extensions can open a selector that fetches options as the user types, with paging, via `ctx.ui.searchSelect` (through the `searchSelect` helper, which falls back to dialogs on RPC and ACP).
+## [19.8.6] - 2026-12-20
+
+### Fixed
+
+- Images dropped to fit a provider's image count or size limit stay dropped for the rest of the session while that model's prompt cache stays warm, so pruning a result or removing an attachment no longer brings an old image back and rewrites the whole cached prompt.
+- Snapcompact no longer switches an already-sent tool result between frames and text when an earlier image is pruned or a new one arrives, so the provider prompt cache stays warm until the session rewrites its prefix anyway
+
 ## [19.8.5] - 2026-12-20
 
 ### Added

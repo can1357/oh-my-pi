@@ -2038,6 +2038,7 @@ const streamAnthropicOnce = (
 			stream.push({ type: "start", partial: output });
 			// Provider transport/rate-limit failures retry only before any content
 			// starts; malformed envelopes only before replay-unsafe content is visible.
+			const maxAttempts = options?.maxHttpAttempts ?? PROVIDER_MAX_RETRIES + 1;
 			let providerRetryAttempt = 0;
 			const firstEventTimeoutAbortError = new AIError.StreamTimeoutError(
 				"Anthropic stream timed out while waiting for the first event",
@@ -2997,7 +2998,7 @@ const streamAnthropicOnce = (
 					const canRetry =
 						(isTransientEnvelopeFailure && !streamedReplayUnsafeContent) ||
 						(!isLocalIdleTimeout && beforeContent && AIError.isProviderRetryableError(streamFailure));
-					if (activeAbortTracker.wasCallerAbort() || providerRetryAttempt >= PROVIDER_MAX_RETRIES || !canRetry) {
+					if (activeAbortTracker.wasCallerAbort() || providerRetryAttempt + 1 >= maxAttempts || !canRetry) {
 						throw streamFailure;
 					}
 					providerRetryAttempt++;
@@ -3012,7 +3013,7 @@ const streamAnthropicOnce = (
 					const delayMs = headerDelayMs !== undefined ? Math.max(headerDelayMs, backoffDelayMs) : backoffDelayMs;
 					notifyProviderRetry(options, model, {
 						attempt: providerRetryAttempt,
-						maxAttempts: PROVIDER_MAX_RETRIES + 1,
+						maxAttempts,
 						status: AIError.status(streamFailure),
 						reason: streamFailureMessage,
 						delayMs,

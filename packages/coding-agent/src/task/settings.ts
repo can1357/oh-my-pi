@@ -800,7 +800,7 @@ export const cfgTaskPromptCacheFanout = register({
 	default: false,
 	ui: {
 		tab: "tasks",
-		group: "Delegation",
+		group: "Subagents",
 		label: "Share Subagent Prompt Cache Head",
 		description:
 			"Subagents started together on OpenAI GPT-5.6+ let the first one write their shared system prompt to the prompt cache; the others wait for its first output, then read it",

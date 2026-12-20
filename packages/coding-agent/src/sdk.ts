@@ -277,6 +277,7 @@ import {
 	clampProviderContextImageBytes,
 	clampProviderContextImages,
 	dropUnreadableContextImages,
+	ImageEvictionMemory,
 } from "./session/provider-image-budget";
 import {
 	expandDefaultRetryFallbackChains,
@@ -5478,7 +5479,12 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			// With a serving blob broker, frames become lazy URLs: rasterized
 			// only when a provider fetches them, never held as pixels here.
 			blobBroker,
+			// A tool result keeps the form (frames or text) it was sent in until the model's prefix moves.
+			model => session?.sentFormEpochFor(model) ?? 0,
 		);
+		// Images the clamps evicted stay evicted until the model's prefix moves: a request with fewer images
+		// would otherwise bring one back and rewrite the cached prompt from it.
+		const imageEvictions = new ImageEvictionMemory();
 		// Shared by every conversation, so an image is described once for the session.
 		const imageDescriptions = new ImageDescriptions(() => ({
 			sentFormEpoch: model => session?.sentFormEpochFor(model) ?? 0,
@@ -5502,7 +5508,13 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				// The archive was sized for the model active at the last context build; a model switch may have lowered the budget.
 				transformed = capArchiveFrameBytes(transformed, transformModel);
 				transformed = await snapcompactInline.transform(transformed, transformModel);
-				transformed = clampProviderContextImages(transformed, transformModel, cfgImagesEvictionStep.get(settings));
+				const evictedImages = imageEvictions.for(transformModel, session?.sentFormEpochFor(transformModel) ?? 0);
+				transformed = clampProviderContextImages(
+					transformed,
+					transformModel,
+					cfgImagesEvictionStep.get(settings),
+					evictedImages,
+				);
 				transformed = await normalizeProviderContextImagesForModel(
 					transformed,
 					transformModel,
@@ -5527,6 +5539,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					transformed,
 					transformModel,
 					cfgImagesEvictionStep.get(settings),
+					evictedImages,
 				);
 				// Keep per-request volatility out of the system prompt: the date/cwd
 				// reminder rides on the first user turn so open-weight providers keep
