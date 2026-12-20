@@ -18,7 +18,9 @@ import {
 import {
 	CompactionCancelledError,
 	generateHandoffFromContext,
+	type NumberCheckReport,
 	renderHandoffPrompt,
+	SummaryNumberCheck,
 } from "@oh-my-pi/pi-agent-core/compaction";
 import type { AssistantMessage, Context, Message, Model, SimpleStreamOptions } from "@oh-my-pi/pi-ai";
 import { markSideRequestStart } from "@oh-my-pi/pi-ai/utils/block-symbols";
@@ -28,7 +30,11 @@ import type { ModelRegistry } from "../../config/model-registry";
 import type { Settings } from "../../config/settings";
 import { obfuscateProviderContext } from "../../secrets/message-transform";
 import type { SecretObfuscator } from "../../secrets/obfuscator";
-import { cfgCompactionHandoffSaveToDisk, cfgCompactionHandoffTimeoutSeconds } from "../context-settings";
+import {
+	cfgCompactionHandoffSaveToDisk,
+	cfgCompactionHandoffTimeoutSeconds,
+	cfgCompactionNumberCheck,
+} from "../context-settings";
 import { journalCompletion } from "../model-usage-journal";
 import type { SessionManager } from "../session-manager";
 
@@ -56,6 +62,13 @@ export interface HandoffGenerationOptions {
 	autoTriggered?: boolean;
 	/** Sees every provider attempt's response, billed or failed, beside the spend journal. */
 	onAttempt?: (message: AssistantMessage) => void;
+}
+
+/** A generated handoff document, with the number check's findings when it ran and found any. */
+export interface HandoffDocument {
+	text: string;
+	/** Numbers the document gave that its input never showed, when `compaction.numberCheck` found any. */
+	numberCheck?: NumberCheckReport;
 }
 
 /** Capabilities borrowed from the owning AgentSession. */
@@ -103,7 +116,7 @@ export class SessionHandoff {
 	async generateDocument(
 		customInstructions: string | undefined,
 		{ model, signal: cancelSignal, messages, autoTriggered, onAttempt }: HandoffGenerationOptions,
-	): Promise<string | undefined> {
+	): Promise<HandoffDocument | undefined> {
 		const timeoutSeconds = cfgCompactionHandoffTimeoutSeconds.get(this.#host.settings);
 		const deadline = timeoutSeconds > 0 ? AbortSignal.timeout(timeoutSeconds * 1000) : undefined;
 		const signal = ptree.combineSignals(cancelSignal, deadline) ?? cancelSignal;
@@ -140,6 +153,9 @@ export class SessionHandoff {
 				}),
 			);
 			throwIfHandoffAborted(cancelSignal);
+			// Checked in the provider's (obfuscated) text space, where both the
+			// document and its input live.
+			const numberCheck = cfgCompactionNumberCheck.get(this.#host.settings) ? new SummaryNumberCheck() : undefined;
 			let handoffText: string;
 			try {
 				handoffText = await generateHandoffFromContext(
@@ -158,6 +174,7 @@ export class SessionHandoff {
 						thinkingLevel: this.#host.thinkingLevel(),
 						// One more turn over the live conversation: keep its reasoning.
 						conversationShaped: modelsAreEqual(model, this.#host.agent.state.model),
+						numberCheck,
 					},
 				);
 			} finally {
@@ -200,7 +217,7 @@ export class SessionHandoff {
 			}
 
 			throwIfHandoffAborted(cancelSignal);
-			return handoffText;
+			return { text: handoffText, ...(numberCheck?.report ? { numberCheck: numberCheck.report } : {}) };
 		} catch (error) {
 			throwIfHandoffAborted(cancelSignal);
 			throwIfHandoffTimedOut(deadline, timeoutSeconds);

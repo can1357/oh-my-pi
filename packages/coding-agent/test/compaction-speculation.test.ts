@@ -10,6 +10,7 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { type CompactionMethod, resolveSpeculationMethod } from "@oh-my-pi/pi-coding-agent/session/compaction";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
+import type { HandoffDocument } from "@oh-my-pi/pi-coding-agent/session/compaction/handoff";
 import { SessionMaintenance, type SessionMaintenanceHost } from "@oh-my-pi/pi-coding-agent/session/session-maintenance";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { cfgMemoryBackend } from "@oh-my-pi/pi-coding-agent/memory-backend/settings";
@@ -613,7 +614,7 @@ describe("async speculative compaction", () => {
 			persistTurnMessagesForMidRunCompaction: async () => true,
 			generateHandoffDocument: async (_instructions, options) => {
 				handoffMessages = options.messages;
-				return "## Goal\nFinish once the tool returns.\n";
+				return { text: "## Goal\nFinish once the tool returns.\n" };
 			},
 		});
 		// The live loop holds the call while its tool runs.
@@ -864,7 +865,7 @@ describe("async speculative compaction", () => {
 
 	/** Remote endpoint answers `status`; returns the endpoint request count and the handoff spy. */
 	function useRejectingRemoteEndpoint(status: number) {
-		const generateHandoffDocument = vi.fn(async () => "## Goal\nContinue from the handoff.\n");
+		const generateHandoffDocument = vi.fn(async () => ({ text: "## Goal\nContinue from the handoff.\n" }));
 		maintenance = createMaintenance({ methodOrder: ["remote", "handoff"], generateHandoffDocument });
 		cfgCompactionRemoteEndpoint.override(maintenanceSettings, REMOTE_ENDPOINT);
 		// End on a turn start: a split turn summarizes its prefix through the side stream, which this host rejects.
@@ -915,11 +916,11 @@ describe("async speculative compaction", () => {
 	});
 
 	describe("handoff speculation", () => {
-		let generateHandoffDocument: Mock<() => Promise<string>>;
+		let generateHandoffDocument: Mock<() => Promise<HandoffDocument>>;
 
 		beforeEach(() => {
 			let call = 0;
-			generateHandoffDocument = vi.fn(async () => `handoff plan ${++call}`);
+			generateHandoffDocument = vi.fn(async () => ({ text: `handoff plan ${++call}` }));
 			maintenance = createMaintenance({ methodOrder: ["handoff"], generateHandoffDocument });
 		});
 

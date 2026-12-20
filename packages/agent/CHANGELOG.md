@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added an opt-in numeric faithfulness check for compaction summaries and handoff documents (`CompactionSettings.numberCheck`): numbers the summarizer was never shown go back to it once for a line-level fix, any left are replaced with `?`, and the findings are recorded in `details.numberCheck` ([#19905](https://github.com/can1357/oh-my-pi/pull/19905) by [@Xytronix](https://github.com/Xytronix))
+
 ### Breaking Changes
 
 - `AgentState.model` is now typed `Model | undefined` (an agent can start or be put on no model), `Agent.setModel` accepts `undefined`, and `Agent.requireModel()` returns the model or throws `No model configured` ([#23675](https://github.com/can1357/oh-my-pi/pull/23675) by [@brymko](https://github.com/brymko))
