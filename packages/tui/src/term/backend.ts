@@ -1885,8 +1885,18 @@ export class TermBackend {
 			// A focus-in can arrive over a page or during a live screen-mode switch.
 			this.#pointerFocused = event.focused;
 			if (!event.focused && this.#window) this.clearHover();
-		} else if (event.type === "mouse" && this.#window && !this.#acceptsMouse(event.mouse)) return;
-		if (!this.#searchInput(event) && !(intercept && this.#options.intercept?.(event))) this.#onInput(event);
+		} else if (event.type === "mouse" && this.#window && !this.#acceptsMouse(event.mouse)) {
+			this.#sidebarDrag = undefined;
+			return;
+		}
+		if (this.#searchInput(event) || (intercept && this.#options.intercept?.(event))) {
+			if (event.type === "mouse") {
+				this.#sidebarDrag = undefined;
+				this.#setDividerRow(undefined);
+			}
+			return;
+		}
+		this.#onInput(event);
 	}
 
 	/**
@@ -1997,7 +2007,9 @@ export class TermBackend {
 		const mouse = sidebar ? { ...report, col: report.col - sidebar.width } : report;
 		// A selection or thumb drag started in the session owns its release even over the strip.
 		if (pointer?.capture(mouse, viewportRow)) return;
-		this.#setDividerRow(pointer && sidebar?.onResize && mouse.col === -1 ? viewportRow : undefined);
+		this.#setDividerRow(
+			this.#pointerFocused && pointer && sidebar?.onResize && mouse.col === -1 ? viewportRow : undefined,
+		);
 		if (sidebar && mouse.col < 0) {
 			this.#hover.set(null);
 			if (!pointer || report.action !== "press") return;

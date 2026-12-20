@@ -178,6 +178,52 @@ it("shows a fallback grip until motion arrives, then follows only divider hovers
 	expect(term.screen()[6]).toBe("left │");
 });
 
+it("scrolls the unfocused pane under the wheel without reactivating the divider or a lost drag", () => {
+	const events: string[] = [];
+	const widths: number[] = [];
+	const lines = Array.from({ length: 20 }, (_, i) => `line ${i}`);
+	term = createTestTerminal(() => ({ main: <rows lines={lines} /> }), {
+		columns: 80,
+		rows: 6,
+		screen: () => "fullscreen",
+		sidebar: () => ({
+			width: 10,
+			render: () => [],
+			onMouse: event => events.push(event.kind),
+			onResize: width => widths.push(width),
+		}),
+	});
+	mouse(1, 9, "none", "move");
+	mouse(1, 9);
+	term.backend.dispatch({ type: "focus", focused: false });
+	mouse(1, 9, "wheel-up");
+	mouse(1, 3);
+	expect(events).toEqual(["up"]);
+	expect(term.screen().join("")).not.toContain("↔");
+	expect(term.backend.following).toBe(true);
+	mouse(1, 10, "wheel-up");
+	expect(term.backend.following).toBe(false);
+	term.backend.dispatch({ type: "focus", focused: true });
+	mouse(1, 13, "left", "drag");
+	expect(widths).toEqual([]);
+});
+
+it("cancels divider capture when another handler takes the release", () => {
+	const widths: number[] = [];
+	term = createTestTerminal(() => ({ main: <rows lines={["hello"]} /> }), {
+		columns: 80,
+		rows: 4,
+		screen: () => "fullscreen",
+		sidebar: () => ({ width: 10, render: () => [], onResize: width => widths.push(width) }),
+		intercept: event => event.type === "mouse" && event.mouse.action === "release",
+	});
+	mouse(0, 9);
+	mouse(0, 12, "left", "drag");
+	mouse(0, 12, "left", "release");
+	mouse(0, 15, "left", "drag");
+	expect(widths).toEqual([13]);
+});
+
 it("uses the iTerm2 resize pointer and restores the default when focus leaves", async () => {
 	const width = signal(10);
 	await using s = await memoryHost(() => ({ main: <rows lines={["text"]} /> }), {
