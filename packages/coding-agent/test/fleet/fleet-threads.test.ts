@@ -15,7 +15,8 @@ import {
 	type UiNode,
 } from "@oh-my-pi/pi-tui";
 import type { TspTrayStatus } from "@oh-my-pi/pi-wire";
-import type { AsyncJob, AsyncJobManagerApi } from "../../src/async/job-manager";
+import type { PipeStreams } from "@oh-my-pi/pi-natives";
+import type { AsyncJob, AsyncJobManagerApi, AsyncJobProcess } from "../../src/async/job-manager";
 import { InputController } from "../../src/modes/controllers/input-controller";
 import { type FleetRow, FleetThreads, type FleetThreadsHost, fleetMentions } from "../../src/modes/fleet-threads";
 import type { InteractiveModeContext } from "../../src/modes/types";
@@ -329,6 +330,85 @@ describe("wait cards", () => {
 				"worker ready",
 				"Compiling 9/9",
 			]);
+			dispose();
+		});
+	});
+
+	/** A bash job's process redirecting into `/tmp/ship.log`, which holds `run.log`; `run.wrote` is its own last write. */
+	function shipProcess(run: { log: string; open: boolean; wrote?: number }): AsyncJobProcess {
+		const streams = {
+			list: () => [
+				{
+					id: 1,
+					kind: "file",
+					producer: "ship.py >/tmp/ship.log",
+					consumer: "/tmp/ship.log",
+					total: run.log.length,
+					open: run.open,
+					modified: 9_000,
+				},
+			],
+			read: () => ({ start: 0, end: run.log.length, data: Buffer.from(run.log), open: run.open }),
+		} as unknown as PipeStreams;
+		return {
+			command: "ship.py >/tmp/ship.log",
+			cwd: "/work",
+			pids: () => [],
+			streams,
+			outputModified: () => run.wrote,
+		};
+	}
+
+	/** What a single-job wait card's console shows: the source it names and its output. */
+	function consoleOf(card: ToolCall) {
+		const body = card.view()?.body;
+		return {
+			source: byRole(body, "omp.wait.source").map(node => (propsOf(node).spans as readonly { t: string }[])[0]?.t),
+			output: byRole(body, "omp.wait.output").map(node => propsOf(node).text),
+		};
+	}
+
+	it("shows the log a running job redirects into, read again on a poll, until its own output flows", () => {
+		vi.useFakeTimers();
+		const run: { log: string; open: boolean; wrote?: number } = { log: "tofu: plan 1 to add\n", open: true };
+		const process = shipProcess(run);
+		const jobs = jobManager([job("ship-prod", "running", { progressText: "", process })]);
+		const { threads } = fleet({ jobs: () => jobs.manager });
+		const card = waitCall([snapshot("ship-prod", "bash", "running", { step: "ship.py" })], []);
+		card.setRenderContext({ fleet: threads satisfies FleetView });
+		try {
+			createRoot(dispose => {
+				expect(consoleOf(card)).toEqual({ source: ["/tmp/ship.log"], output: ["tofu: plan 1 to add"] });
+				// Writes to the file raise no job event: the poll reads them.
+				run.log += "tofu: rollout verified\n";
+				vi.advanceTimersByTime(500);
+				expect(consoleOf(card).output).toEqual(["tofu: plan 1 to add\ntofu: rollout verified"]);
+				run.wrote = 9_900;
+				jobs.set([job("ship-prod", "running", { progressText: "retrying push", process })]);
+				expect(consoleOf(card)).toEqual({ source: [], output: ["retrying push"] });
+				dispose();
+			});
+		} finally {
+			threads.dispose();
+			vi.useRealTimers();
+		}
+	});
+
+	it("shows a settled job's log over its no-output notice, but its result when it wrote output itself", () => {
+		const settled = (resultText: string, wrote?: number) =>
+			job("ship-prod", "completed", {
+				resultText,
+				endTime: 6_000,
+				process: shipProcess({ log: "tofu: rollout verified\n", open: false, wrote }),
+			});
+		const jobs = jobManager([settled("(no output, exit code 0)")]);
+		const { threads } = fleet({ jobs: () => jobs.manager });
+		const card = waitCall([snapshot("ship-prod", "bash", "completed")], []);
+		card.setRenderContext({ fleet: threads satisfies FleetView });
+		createRoot(dispose => {
+			expect(consoleOf(card)).toEqual({ source: ["/tmp/ship.log"], output: ["tofu: rollout verified"] });
+			jobs.set([settled("deployed", 5_000)]);
+			expect(consoleOf(card)).toEqual({ source: [], output: ["deployed"] });
 			dispose();
 		});
 	});
