@@ -63,7 +63,10 @@ import {
 } from "./helpers";
 
 /** The loop's internal key for a run's refusal authority, the one `Agent` sets. */
-const RUN_REFUSAL = Symbol.for("@oh-my-pi/pi-agent-core/loop-run-refusal");
+const RUN_REFUSAL: unique symbol = Symbol.for("@oh-my-pi/pi-agent-core/loop-run-refusal");
+
+/** A loop config carrying a run's refusal authority under the loop's internal key, as `Agent` builds it. */
+type RefusalLoopConfig = AgentLoopConfig & { readonly [RUN_REFUSAL]?: AgentRunRefusal };
 
 declare module "@oh-my-pi/pi-agent-core/types" {
 	interface CustomAgentMessages {
@@ -152,7 +155,7 @@ function call(name: string, args: Record<string, unknown> = {}, id?: string) {
 
 const DONE: MockResponse = { content: ["done"] };
 
-interface LoopSetup extends Partial<AgentLoopConfig> {
+interface LoopSetup extends Partial<RefusalLoopConfig> {
 	/** Scripted provider; defaults to a mock over `responses`. */
 	mock?: MockModel;
 	responses?: MockResponseSource;
@@ -4065,19 +4068,20 @@ describe("tool starts owned by a refused run", () => {
 		const mock = createMockModel({ responses: [DONE] });
 		// This synchronous host callback owns the run's public refusal channel. No promise can settle between the
 		// completed preparation and this callback; its own accepted decision must survive its cleanup failure.
+		const config: RefusalLoopConfig = {
+			model: mock.model,
+			convertToLlm: identityConverter,
+			[RUN_REFUSAL]: runRefusal,
+			beforeModelCall: () => ({ stop: true }),
+			onToolChoiceRejected: () => {
+				runRefusal.refuse(refusal);
+				controller.abort(new Error("external cancellation after refusal"));
+				throw cleanupError;
+			},
+		};
 		const stream = agentLoopContinue(
 			{ systemPrompt: [""], messages: [createUserMessage("continue")] },
-			{
-				model: mock.model,
-				convertToLlm: identityConverter,
-				[RUN_REFUSAL]: runRefusal,
-				beforeModelCall: () => ({ stop: true }),
-				onToolChoiceRejected: () => {
-					runRefusal.refuse(refusal);
-					controller.abort(new Error("external cancellation after refusal"));
-					throw cleanupError;
-				},
-			},
+			config,
 			controller.signal,
 			mock.stream,
 		);
@@ -4105,19 +4109,15 @@ describe("tool starts owned by a refused run", () => {
 		};
 		const mock = createMockModel({ responses: [DONE] });
 		agentPauseGate.pause();
-		const stream = agentLoopContinue(
-			context,
-			{
-				model: mock.model,
-				convertToLlm: identityConverter,
-				[RUN_REFUSAL]: runRefusal,
-				onPauseChange: paused => {
-					if (paused) parked.resolve();
-				},
+		const config: RefusalLoopConfig = {
+			model: mock.model,
+			convertToLlm: identityConverter,
+			[RUN_REFUSAL]: runRefusal,
+			onPauseChange: paused => {
+				if (paused) parked.resolve();
 			},
-			undefined,
-			mock.stream,
-		);
+		};
+		const stream = agentLoopContinue(context, config, undefined, mock.stream);
 		const events: AgentEvent[] = [];
 		const outcome = (async () => {
 			try {
@@ -4196,7 +4196,7 @@ describe("tool starts owned by a refused run", () => {
 					};
 					const mock = createMockModel({ responses: [DONE] });
 					const context: AgentContext = { systemPrompt: [""], messages: [], tools: [] };
-					const config: AgentLoopConfig = {
+					const config: RefusalLoopConfig = {
 						model: mock.model,
 						convertToLlm: identityConverter,
 						[RUN_REFUSAL]: runRefusal,
@@ -4286,7 +4286,7 @@ describe("tool starts owned by a refused run", () => {
 				const parked = Promise.withResolvers<void>();
 				const mock = createMockModel({ responses: [DONE] });
 				let preparations = 0;
-				const config: AgentLoopConfig = {
+				const config: RefusalLoopConfig = {
 					model: mock.model,
 					convertToLlm: identityConverter,
 					[RUN_REFUSAL]: runRefusal,
@@ -4569,7 +4569,7 @@ describe("tool starts owned by a refused run", () => {
 				});
 				const prompt = createUserMessage("start");
 				const context: AgentContext = { systemPrompt: [""], messages: [], tools: [echoTool()] };
-				const config: AgentLoopConfig = {
+				const config: RefusalLoopConfig = {
 					model: mock.model,
 					convertToLlm: identityConverter,
 					[RUN_REFUSAL]: runRefusal,

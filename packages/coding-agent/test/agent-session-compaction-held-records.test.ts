@@ -15,6 +15,7 @@ import {
 	GrepTool,
 	NewContextTool,
 	ReadTool,
+	type Tool,
 	type ToolSession,
 } from "@oh-my-pi/pi-coding-agent/tools";
 import { withTimeout } from "@oh-my-pi/pi-utils";
@@ -128,7 +129,7 @@ async function createHarness(boundary: Boundary, experimental = false): Promise<
 		getSessionFile: () => sessionManager.getSessionFile() ?? null,
 		getSessionSpawns: () => null,
 	};
-	const tools = experimental
+	const tools: Tool[] = experimental
 		? [
 				new ReadTool(toolSession),
 				new GrepTool(toolSession),

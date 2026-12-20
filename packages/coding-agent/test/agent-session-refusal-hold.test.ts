@@ -1070,7 +1070,7 @@ describe("folds without a turn", () => {
 		await h.s.waitForIdle();
 
 		expect(h.provider.requests).toHaveLength(1);
-		h.s.setPlanModeState({ enabled: false });
+		h.s.setPlanModeState(undefined);
 		expectCarriesNone(await peerRun(h, "peer-after-plan-fold"), [HELD_USER_TEXT, MCP_MARKER]);
 		await explicit(h.s, NEXT);
 		expect(behind(h.provider.requests.at(-1), NEXT, [HELD_USER_TEXT, MCP_MARKER]).counts).toEqual([1, 1, 1]);
@@ -1093,7 +1093,7 @@ describe("folds without a turn", () => {
 		await h.s.waitForIdle();
 
 		expectOutOfTranscript(h.s, [HELD_USER_TEXT, MCP_MARKER, HELD_ASIDE]);
-		h.s.setPlanModeState({ enabled: false });
+		h.s.setPlanModeState(undefined);
 		await explicit(h.s, NEXT);
 		expect(behind(h.provider.requests.at(-1), NEXT, [HELD_USER_TEXT, MCP_MARKER, HELD_ASIDE]).counts).toEqual([
 			1, 1, 1, 1,
@@ -1140,7 +1140,7 @@ describe("folds without a turn", () => {
 			{ ...PERSON, streamingBehavior: "aside", queueOnly: true },
 		);
 		await h.s.waitForIdle();
-		h.s.setPlanModeState({ enabled: false });
+		h.s.setPlanModeState(undefined);
 		await peerRun(h, "peer-after-paused-fold");
 		jobEnd.resolve("job done");
 		await jobs.waitForAll();
@@ -3289,12 +3289,13 @@ describe("pending notices", () => {
 	/** An MCP tool `mcp__docs_<tool>`, which a tool-command session mounts as a command route. */
 	function mcpTool(tool: string): CustomTool {
 		return {
-			...probeTool,
 			name: `mcp__docs_${tool}`,
 			label: `docs/${tool}`,
 			description: `${tool} docs`,
+			parameters: type({}),
 			mcpServerName: "docs",
 			mcpToolName: tool,
+			execute: async () => ({ content: [{ type: "text", text: "probed" }] }),
 		} as CustomTool;
 	}
 
