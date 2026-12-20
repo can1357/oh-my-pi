@@ -26,7 +26,7 @@ import {
 	type RemoteOAuthCredential,
 	type SnapshotCredential,
 } from "../auth-storage";
-import { usageStatusSchema, usageUnitSchema } from "../usage";
+import { usageModelSharesSchema, usageStatusSchema, usageUnitSchema } from "../usage";
 import type {
 	ClientUsageReportRequest,
 	ClientUsageReportResponse,
@@ -76,8 +76,6 @@ export const oauthCredentialSchema: FluentType<OAuthCredential> = type({
 	"orgId?": "string",
 	"orgName?": "string",
 	"region?": "string",
-	"inferenceRegion?": "'global' | 'eu' | 'us'",
-	"activeOrganizationId?": "string",
 	"authorizedAt?": "number",
 	"refreshExpires?": "number",
 	"scope?": "string",
@@ -104,8 +102,6 @@ export const remoteOauthCredentialSchema: FluentType<RemoteOAuthCredential> = ty
 	"orgId?": "string",
 	"orgName?": "string",
 	"region?": "string",
-	"inferenceRegion?": "'global' | 'eu' | 'us'",
-	"activeOrganizationId?": "string",
 	"authorizedAt?": "number",
 	"refreshExpires?": "number",
 	"scope?": "string",
@@ -262,6 +258,7 @@ const usageLimitSchema = type({
 	"window?": usageWindowSchema,
 	amount: usageAmountSchema,
 	"status?": readEnumOrUnknown(usageStatusSchema),
+	"modelUsages?": usageModelSharesSchema,
 	"notes?": "string[]",
 });
 

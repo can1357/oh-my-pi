@@ -231,6 +231,39 @@ describe("planProgressiveShake", () => {
 		expect(plan.tokensAfter).toBeLessThanOrEqual(targetTokens);
 	});
 
+	test.each([
+		["outside", 0],
+		["inside", 1_000_000],
+	] as const)("sheds thinking %s the protect tail before touching files ranked below it", (_where, protectTokens) => {
+		const reasoning = "weighing the stale plan again ".repeat(300);
+		const thinkingTokens = tokenizer.countTokens(reasoning);
+		const entries = [
+			createAssistantMessage([
+				{ type: "thinking", thinking: reasoning },
+				{ type: "toolCall", id: "r1", name: "read", arguments: { path: "src/a.ts" } },
+			]),
+			toolResult("read", multilineOutput("a-ts"), { toolCallId: "r1" }),
+			createAssistantMessage([{ type: "toolCall", id: "r2", name: "read", arguments: { path: "src/b.ts" } }]),
+			toolResult("read", multilineOutput("b-ts"), { toolCallId: "r2" }),
+			assistantText("done"),
+		].map(messageEntry);
+		const total = entries.reduce((sum, entry) => sum + tokenizer.countMessage(entry.message), 0);
+		const targetTokens = total - Math.floor(thinkingTokens / 2);
+		const config = cfg({ protectTokens, targetTokens, thinkingSavings: () => thinkingTokens });
+		// A contextual ranker that prizes the stale reasoning above the files it led to.
+		const scores = new Map(
+			collectAllShakeRegions(entries, tokenizer, config).map(r => [
+				shakeRegionKey(r),
+				r.kind === "thinking" ? 0.99 : 0.9,
+			]),
+		);
+
+		const plan = planProgressiveShake(entries, tokenizer, config, { scores, artifactId: "art-think" });
+
+		expect(plan.items.map(item => [item.region.kind, item.level])).toEqual([["thinking", "elide"]]);
+		expect(plan.tokensAfter).toBeLessThanOrEqual(targetTokens);
+	});
+
 	test("uses Stage 2 structural compaction before Stage 3 elision and preserves high-ranked regions verbatim", () => {
 		const r1 = toolResult("bash", multilineOutput("turn1", 90, "ERROR: connection refused on port 5432"));
 		const r2 = toolResult("bash", multilineOutput("turn2", 90, "export function keepMeRelevant(): void"));
@@ -308,24 +341,39 @@ describe("planProgressiveShake", () => {
 		expect(matchesShakenText(original, rewritten.replace("intro line", "tampered line"))).toBe(false);
 	});
 
-	test("trims oversized toolCall arguments while preserving path metadata and pairing", () => {
-		const bigFile = multilineOutput("generated-source", 120);
+	test("collapses an oversized tool input with its exchange and never rewrites call arguments", () => {
 		const writeCall = createAssistantMessage([
-			{ type: "toolCall", id: "w1", name: "write", arguments: { path: "src/gen.ts", content: bigFile } },
+			{
+				type: "toolCall",
+				id: "w1",
+				name: "write",
+				arguments: { path: "src/gen.ts", content: multilineOutput("generated-source", 120) },
+			},
 		]);
 		const writeRes = toolResult("write", "Wrote src/gen.ts", { toolCallId: "w1" });
-		const entries = [writeCall, writeRes].map(messageEntry);
+		const bashCall = createAssistantMessage([
+			{ type: "toolCall", id: "b1", name: "bash", arguments: { command: "bun test" } },
+		]);
+		const bashRes = toolResult("bash", multilineOutput("test-log", 80), { toolCallId: "b1" });
+		const entries = [writeCall, writeRes, bashCall, bashRes].map(messageEntry);
 
-		const plan = planProgressiveShake(entries, tokenizer, cfg({ targetTokens: 200 }), { artifactId: "7" });
-		expect(plan.items.some(i => i.region.kind === "toolCallArg")).toBe(true);
+		const plan = planProgressiveShake(entries, tokenizer, cfg(), { artifactId: "7" });
+		expect(plan.items.map(item => [item.region.kind, item.level])).toEqual([
+			["toolExchange", "collapse"],
+			["toolResult", "elide"],
+		]);
 		applyShakeRegions(plan.items);
 
-		const tc = (entries[0].message as AssistantMessage).content[0];
-		expect(tc.type).toBe("toolCall");
-		if (tc.type !== "toolCall") throw new Error("expected toolCall");
-		// Path stays readable; oversized content was shrunk with a recovery link.
-		expect((tc.arguments as Record<string, unknown>).path).toBe("src/gen.ts");
-		expect(String((tc.arguments as Record<string, unknown>).content)).toContain("local://7.log");
+		// The model copies its own past calls, so the write keeps no placeholder to imitate:
+		// an emptied call, with the harness note in its result.
+		const write = writeCall.content[0];
+		expect(write.type === "toolCall" && write.arguments).toEqual({});
+		expect(writeRes.content).toEqual([
+			{ type: "text", text: "[collapsed 1 tool call (write) — recover: local://7.log]" },
+		]);
+		// A small input stays verbatim even when its output is elided.
+		const bash = bashCall.content[0];
+		expect(bash.type === "toolCall" && bash.arguments).toEqual({ command: "bun test" });
 	});
 
 	test("collapses low-relevance paired (toolCall, toolResult) exchanges atomically to protect high-relevance turns", () => {

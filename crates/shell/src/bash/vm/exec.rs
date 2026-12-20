@@ -73,6 +73,14 @@ pub fn run_slice(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, slice: u32, op
 	let mut held: Option<Arc<Unit>> = None;
 	// Time passed since the last turn (`Kernel::clock`).
 	k.clock_stale();
+	// An ended vproc gets turns only to settle its queued output: no new
+	// trap or job suspension may run after its last frame is gone.
+	if !vp.has_code() {
+		if !k.root.has_fault() {
+			settle_out(k, cx, vp);
+		}
+		return;
+	}
 	// A process of the shell's foreground job stopped while it waited for
 	// something else: the job is suspended before anything else runs.
 	if k.jobctl.has_fg_stop() {
@@ -82,12 +90,8 @@ pub fn run_slice(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, slice: u32, op
 		if k.root.has_fault() {
 			return;
 		}
-		if !vp.out.is_empty() {
-			let at = k.ctl.wakes();
-			match flush_out(k, vp) {
-				Some(fd) => return park(k, cx, vp, WaitKey::Write { fd }, at),
-				None => unblock(k, cx, vp),
-			}
+		if !vp.out.is_empty() && settle_out(k, cx, vp) {
+			return;
 		}
 		if vp.pending_traps != crate::bash::signal::SigSet::EMPTY && !vp.waiting_foreground() {
 			let pending = vp.pending_traps.iter().find(|sig| {
@@ -825,6 +829,7 @@ fn end_run(k: &mut Kernel, vp: &Vproc, cx: &mut Cx<'_>, run: &super::proc::Run) 
 		k.run_usage.insert(run.id, *usage);
 	}
 	k.done.push_back((run.id, status));
+	k.release_run(cx.host, run.id);
 }
 
 /// Park `vp` on `key` (emitting `Blocked` when the key changes).
@@ -849,6 +854,18 @@ fn unblock(k: &mut Kernel, cx: &mut Cx<'_>, vp: &mut Vproc) {
 fn unpark(k: &mut Kernel, cx: &mut Cx<'_>, vp: &mut Vproc) {
 	if let Some(b) = vp.blocked.take() {
 		k.emit(cx, (vp.vpid, vp.mode), vp.runs.front(), EventData::Unblocked { key: &b.key });
+	}
+}
+
+/// Flush queued output; return whether `vp` parked on a blocked write.
+fn settle_out(k: &mut Kernel, cx: &mut Cx<'_>, vp: &mut Vproc) -> bool {
+	let at = k.ctl.wakes();
+	if let Some(fd) = flush_out(k, vp) {
+		park(k, cx, vp, WaitKey::Write { fd }, at);
+		true
+	} else {
+		unblock(k, cx, vp);
+		false
 	}
 }
 
@@ -2039,15 +2056,15 @@ fn break_loops(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, n: u32, cont: bo
 	let mut remaining = n.max(1);
 	loop {
 		let f = top_frame(vp);
-		if let Some(rec) = f.loops.last().cloned() {
+		if let Some(&LoopRec { depth, exit, cont: next, .. }) = f.loops.last() {
 			// More levels than loops: the outermost loop ends.
 			if remaining > 1 && f.loops.len() > 1 {
 				f.loops.pop();
-				truncate(vp, rec.depth);
+				truncate(vp, depth);
 				remaining -= 1;
 				continue;
 			}
-			truncate(vp, rec.depth);
+			truncate(vp, depth);
 			// The status is the builtin's: 0, or 1 for `break 0` (which
 			// leaves every loop).
 			let status = vp.status;
@@ -2057,7 +2074,7 @@ fn break_loops(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, n: u32, cont: bo
 			if let Some(r) = f.loops.last_mut() {
 				r.status = status;
 			}
-			f.pc = if cont { rec.cont } else { rec.exit };
+			f.pc = if cont { next } else { exit };
 			return;
 		}
 		let crossable = matches!(
@@ -5469,30 +5486,35 @@ fn zsh_break(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, n: u32, cont: bool
 	let mut remaining = n.min(zsh_loop_count(vp)).max(1);
 	loop {
 		let f = top_frame(vp);
-		if let Some(rec) = f.loops.last().cloned() {
-			match rec.kind {
-				LoopKind::Try { always: false, .. } => {
+		if let Some(rec) = f.loops.last() {
+			let (depth, exit, next) = (rec.depth, rec.exit, rec.cont);
+			let try_always = match rec.kind {
+				LoopKind::Try { always, .. } => Some(always),
+				_ => None,
+			};
+			match try_always {
+				Some(false) => {
 					if let Some(LoopRec { kind: LoopKind::Try { pending, .. }, .. }) = f.loops.last_mut()
 					{
 						*pending = Some(TryEnd::Break { n: remaining, cont });
 					}
-					truncate(vp, rec.depth);
-					top_frame(vp).pc = rec.exit;
+					truncate(vp, depth);
+					top_frame(vp).pc = exit;
 					return;
 				},
-				LoopKind::Try { always: true, .. } => {
+				Some(true) => {
 					f.loops.pop();
-					truncate(vp, rec.depth);
+					truncate(vp, depth);
 					continue;
 				},
-				_ if remaining > 1 => {
+				None if remaining > 1 => {
 					f.loops.pop();
-					truncate(vp, rec.depth);
+					truncate(vp, depth);
 					remaining -= 1;
 					continue;
 				},
-				_ => {
-					truncate(vp, rec.depth);
+				None => {
+					truncate(vp, depth);
 					let status = vp.status;
 					let f = top_frame(vp);
 					// `continue` ends the body with its status too: the loop's
@@ -5500,7 +5522,7 @@ fn zsh_break(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, n: u32, cont: bool
 					if let Some(r) = f.loops.last_mut() {
 						r.status = status;
 					}
-					f.pc = if cont { rec.cont } else { rec.exit };
+					f.pc = if cont { next } else { exit };
 					return;
 				},
 			}

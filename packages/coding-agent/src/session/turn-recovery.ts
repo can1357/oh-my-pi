@@ -44,6 +44,7 @@ import type { RetryErrorUpdate } from "../extensibility/shared-events";
 import { isEvalStateContext } from "../eval/state";
 import emptyStopRetryTemplate from "../prompts/system/empty-stop-retry.md" with { type: "text" };
 import malformedFunctionCallRetryTemplate from "../prompts/system/malformed-function-call-retry.md" with { type: "text" };
+import preciseModeContinueTemplate from "../prompts/system/precise-mode-continue.md" with { type: "text" };
 import streamStallContinueTemplate from "../prompts/system/stream-stall-continue.md" with { type: "text" };
 import unexpectedStopRetryTemplate from "../prompts/system/unexpected-stop-retry.md" with { type: "text" };
 import {
@@ -57,10 +58,25 @@ import type { EditModeSetting } from "../edit/settings";
 import type { AgentSessionEvent } from "./agent-session-events";
 import type { ResetRecoveryResult } from "./codex-auto-reset";
 import type {
+	EphemeralTurnOptions,
+	EphemeralTurnResult,
 	InitialRetryFallbackState,
 	UsageFallbackConfirmation,
 	UsageFallbackConfirmer,
 } from "./agent-session-types";
+import {
+	COMPOSER_PREDICTION_MAX_TOKENS,
+	composerPredictionCapFits,
+	parseComposerPrediction,
+	renderComposerPredictionPrompt,
+} from "./composer-prediction";
+import { COMPLETION_TEXT_MAX_CHARS, completionRecord } from "./model-usage-journal";
+import {
+	classifyPreciseStop,
+	extractPreciseTurnFacts,
+	PRECISE_MAX_CORRECTIONS,
+	type PreciseStopVerdict,
+} from "./precise-stop-classifier";
 import {
 	assistantTurnProducedOutput,
 	isEmptyAssistantStop,
@@ -93,7 +109,6 @@ import {
 	type RetryFallbackCause,
 } from "./retry-fallback-reason";
 import { demotedReasoningRefusals } from "./provider-refusal";
-import { getLatestCompactionEntry } from "./session-context";
 import { type CustomMessageEntry, EPHEMERAL_MODEL_CHANGE_ROLE, type SessionEntry } from "./session-entries";
 import type { SessionManager } from "./session-manager";
 import { isUserQueuedMessage } from "./queued-messages";
@@ -137,6 +152,10 @@ const HTTP2_STREAM_RESET_ERROR_RE =
 // eligible for preserved-turn continuation on resolved tool turns.
 const PREMATURE_STREAM_CLOSE_ERROR_RE =
 	/(?:stream closed before a (?:finish_reason|terminal response event)|Codex stream ended before terminal completion event|Cursor stream ended before turnEnded)/i;
+// A gateway's in-band error frame standing in for a cut upstream stream
+// (`code=upstream_stream_truncated`, as Codex and Anthropic diagnostics render
+// it): the transport, not the model, ended the turn.
+const GATEWAY_STREAM_TRUNCATION_ERROR_RE = /\bcode=upstream_stream_truncated\b/;
 
 /**
  * Bare abort sentinels with no provider reason: our own `"Request was aborted"`
@@ -300,6 +319,12 @@ export interface RecoveryCompactionResult {
 
 type RequestBodyReadTimeoutRecovery = "not-applicable" | "handled-retry" | "handled-terminal";
 
+/**
+ * Where streamed text goes: `buffered` until the run settles, `committed` as it streams, or `discardable`: streamed
+ * to a consumer that drops a failed attempt (`--mode json`), so it does not block a replay.
+ */
+export type TextOutputSink = "buffered" | "committed" | "discardable";
+
 /** Capabilities borrowed from the owning AgentSession. */
 export interface TurnRecoveryHost {
 	agent: Agent;
@@ -315,8 +340,7 @@ export interface TurnRecoveryHost {
 	 * `SessionMaintenance.contextFitsModel`.
 	 */
 	contextFitsModel(model: Model, excludedMessage?: AssistantMessage): boolean;
-	/** Whether streamed text has already been committed to the active output sink. */
-	textOutputCommitted(): boolean;
+	textOutput(): TextOutputSink;
 	thinkingLevel(): ThinkingLevel | undefined;
 	configuredThinkingLevel(): ConfiguredThinkingLevel | undefined;
 	setThinkingLevel(level: ConfiguredThinkingLevel | undefined): void;
@@ -360,10 +384,12 @@ export interface TurnRecoveryHost {
 	/** Edit mode resolved for the active model and settings, captured before a fallback swap. */
 	resolveActiveEditMode(): EditModeSetting;
 	/**
-	 * Rebuilds the model-dependent base system prompt after a swap. Retry fallback passes
-	 * `retryFallback`, which rebuilds only for an edit-mode change so the cached prompt survives.
+	 * Makes the new model's request head current after a swap: its kept head while its cache is
+	 * warm (a return from a fallback hop), else a fold for it.
 	 */
-	syncAfterModelChange(previousEditMode: EditModeSetting, options?: { retryFallback?: boolean }): Promise<void>;
+	reconcileHead(): Promise<void>;
+	/** A forced head-fold event (account failover): held head changes fold at the next request. */
+	forceHeadFold(): Promise<void>;
 	resetCurrentResponsesProviderSession(reason: string): void;
 	/**
 	 * Spend an eligible saved reset for the blocked provider pool.
@@ -387,7 +413,14 @@ export interface TurnRecoveryHost {
 		},
 	): Promise<RecoveryCompactionResult>;
 	shakeForRequestBodyReadTimeout(generation: number): Promise<boolean>;
-	withBashBranchTransition<T>(operation: () => T): T;
+	/** Run a persisted leaf move, carrying the bash state and the live model preset to where the branch continues. */
+	withBranchTransition<T>(operation: () => T): T;
+	preciseModeEnabled?(): boolean;
+	agentKind?(): "main" | "sub";
+	hasQueuedMessages?(): boolean;
+	runEphemeralTurn?(args: EphemeralTurnOptions): Promise<EphemeralTurnResult>;
+	ephemeralMaxTokensPreservesRequest?(): boolean;
+	emitNotice?(level: "info" | "warning" | "error", message: string, source?: string): void;
 }
 
 /** Construction-time retry state restored from model selection. */
@@ -480,6 +513,8 @@ export class TurnRecovery {
 	#usageLimitResetAt = new Map<string, number>();
 	#emptyStopRetryCount = 0;
 	#unexpectedStopRetryCount = 0;
+	#preciseCorrectionCount = 0;
+	#lastPrecisePrediction: string | undefined;
 	#malformedFunctionCallRetryCount = 0;
 	#streamStallContinueCount = 0;
 	#acceptTerminalEmptyStopForPrompt = false;
@@ -490,13 +525,20 @@ export class TurnRecovery {
 	// to served does not by itself move attribution — only a settled turn does.
 	/**
 	 * Attribution of the newest turn that produced output, tagged with the
-	 * session it belongs to. Anchoring rather than resetting follows
-	 * `#ensurePersistedMessageKeys`: every real switch mints a new session id, so
-	 * stale attribution drops itself and no mutation call site has to remember to
-	 * clear it. The id — not the file — is the anchor because an unpersisted
-	 * session has no file, and comparing two `undefined`s would never invalidate.
+	 * session it belongs to. A switch changes the session id even when both
+	 * sessions are unsaved and their file paths are `undefined`.
 	 */
 	#lastServed: { attribution: ServingModel; sessionId: string } | undefined;
+	/**
+	 * Identity of the model an explicit pick moved the session to, until a turn
+	 * settles; anchored like {@link #lastServed}. It never moves attribution:
+	 * {@link servingModel} adds it as `picked` while the session still runs it.
+	 */
+	#picked: { identity: string; sessionId: string } | undefined;
+	/** Memoized {@link servingModel} answer carrying {@link #picked}. */
+	#pickedCache:
+		| { base: ServingModel; model: Model; level: ThinkingLevel | undefined; value: ServingModel }
+		| undefined;
 	/**
 	 * Session whose current model was reached by fallback routing rather than by
 	 * the configured primary, or `undefined` when it was not. Tracked separately
@@ -593,7 +635,9 @@ export class TurnRecovery {
 	 */
 	get servingModel(): ServingModel | undefined {
 		const served = this.#lastServed;
-		if (served && served.sessionId === this.#host.sessionManager.getSessionId()) return served.attribution;
+		if (served && served.sessionId === this.#host.sessionManager.getSessionId()) {
+			return this.#withPick(served.attribution);
+		}
 		const model = this.#host.model();
 		if (!model) return undefined;
 		// Polled per streaming event and per render, so the pre-first-turn window
@@ -615,6 +659,49 @@ export class TurnRecovery {
 	}
 
 	/**
+	 * An explicit selection (model selector, `/switch`, `agent://<id>/model`) landed on the
+	 * current model. Until it answers, {@link servingModel} still names the model that served
+	 * and carries the pick as `picked`.
+	 */
+	notePickedModel(): void {
+		const model = this.#host.model();
+		this.#picked = model && {
+			identity: formatModelStringWithRouting(model),
+			sessionId: this.#host.sessionManager.getSessionId(),
+		};
+		this.#pickedCache = undefined;
+	}
+
+	/**
+	 * `base` with the pending pick, while the session still runs the picked model and it is
+	 * not the one that served. A fallback or automatic swap since the pick moved the session
+	 * off it, so nothing picked is pending then.
+	 */
+	#withPick(base: ServingModel): ServingModel {
+		const picked = this.#picked;
+		const model = this.#host.model();
+		if (!picked || !model || picked.sessionId !== this.#host.sessionManager.getSessionId()) return base;
+		// Polled per streaming event and per render: format only when an input changed.
+		const level = this.#host.thinkingLevel();
+		const cached = this.#pickedCache;
+		if (cached && cached.base === base && cached.model === model && cached.level === level) return cached.value;
+		const identity = formatModelStringWithRouting(model);
+		const value: ServingModel =
+			identity !== picked.identity || identity === base.modelIdentity
+				? base
+				: {
+						...base,
+						picked: {
+							selector: formatRetryFallbackSelector(model, level),
+							modelIdentity: identity,
+							thinkingLevel: level,
+						},
+					};
+		this.#pickedCache = { base, model, level, value };
+		return value;
+	}
+
+	/**
 	 * Carries attribution onto a new session id that continues this conversation.
 	 *
 	 * The session-id anchor assumes a new id means an unrelated transcript, which
@@ -632,6 +719,9 @@ export class TurnRecovery {
 		if (this.#lastServed?.sessionId === previousSessionId) {
 			this.#lastServed = { ...this.#lastServed, sessionId };
 		}
+		if (this.#picked?.sessionId === previousSessionId) {
+			this.#picked = { ...this.#picked, sessionId };
+		}
 		if (this.#fallbackRoutedFor === previousSessionId) {
 			this.#fallbackRoutedFor = sessionId;
 		}
@@ -644,10 +734,18 @@ export class TurnRecovery {
 	resetForNewPrompt(): void {
 		this.#emptyStopRetryCount = 0;
 		this.#unexpectedStopRetryCount = 0;
+		this.#preciseCorrectionCount = 0;
+		this.#lastPrecisePrediction = undefined;
 		this.#malformedFunctionCallRetryCount = 0;
 		this.#streamStallContinueCount = 0;
 		this.#acceptTerminalEmptyStopForPrompt = false;
 		this.#activeFallbackCreditRedemption = undefined;
+	}
+
+	/** Resets precise-mode auto-correction tracking (on abort or mode exit). */
+	resetPreciseCorrectionCount(): void {
+		this.#preciseCorrectionCount = 0;
+		this.#lastPrecisePrediction = undefined;
 	}
 
 	/** Sets whether one terminal empty stop is accepted for the current prompt. */
@@ -725,6 +823,9 @@ export class TurnRecovery {
 				},
 				sessionId: this.#host.sessionManager.getSessionId(),
 			};
+			// The pick answered, or a later swap served instead: attribution is current again.
+			this.#picked = undefined;
+			this.#pickedCache = undefined;
 		}
 		// Independent of the retry saga below: a usage-aware fallback is applied
 		// before a request without ever incrementing `#retryAttempt`, and it still
@@ -775,6 +876,15 @@ export class TurnRecovery {
 	/** Classifies suspicious terminal stops and schedules bounded recovery. */
 	handleUnexpectedAssistantStop(message: AssistantMessage): Promise<boolean> {
 		return this.#handleUnexpectedAssistantStop(message);
+	}
+
+	/**
+	 * In `/precise` mode, predict the likely user follow-up and ask Jev whether
+	 * the turn cut corners; schedules bounded auto-continuation before the run
+	 * settles and marks the session done.
+	 */
+	handlePreciseModeStop(message: AssistantMessage): Promise<boolean> {
+		return this.#handlePreciseModeStop(message);
 	}
 
 	/**
@@ -861,7 +971,7 @@ export class TurnRecovery {
 			return false;
 		}
 		if (!this.autoRetryEnabled || this.#host.abortInProgress() || this.#host.isDisposed()) return false;
-		if (!this.#host.textOutputCommitted()) return false;
+		if (this.#host.textOutput() === "buffered") return false;
 		let hasText = false;
 		for (const block of message.content) {
 			if (block.type === "toolCall" || block.type === "image" || block.type === "anthropicServerTool") return false;
@@ -1472,6 +1582,179 @@ export class TurnRecovery {
 		});
 	}
 
+	async #handlePreciseModeStop(assistantMessage: AssistantMessage): Promise<boolean> {
+		if (!this.#host.preciseModeEnabled?.()) return false;
+		if (this.#host.agentKind?.() === "sub") return false;
+		if (assistantMessage.stopReason !== "stop") return false;
+		if (assistantMessage.content.some(block => block.type === "toolCall")) return false;
+		if (this.#host.hasQueuedMessages?.() || this.#host.abortInProgress() || this.#host.isDisposed()) {
+			return false;
+		}
+		if (this.#preciseCorrectionCount >= PRECISE_MAX_CORRECTIONS) {
+			logger.info("Precise mode reached correction cap; letting turn settle", {
+				corrections: this.#preciseCorrectionCount,
+				maxCorrections: PRECISE_MAX_CORRECTIONS,
+			});
+			this.resetPreciseCorrectionCount();
+			return false;
+		}
+		const model = this.#host.model();
+		const runEphemeralTurn = this.#host.runEphemeralTurn;
+		if (!model || !runEphemeralTurn) return false;
+
+		const extracted = extractPreciseTurnFacts(this.#host.agent.state.messages, assistantMessage);
+		if (!extracted) {
+			this.resetPreciseCorrectionCount();
+			return false;
+		}
+
+		const generation = this.#host.promptGeneration();
+		const sessionSignal = this.#host.unexpectedStopAbortSignal?.();
+		const isSuperseded = (): boolean =>
+			sessionSignal?.aborted === true ||
+			this.#host.abortInProgress() ||
+			this.#host.isDisposed() ||
+			this.#host.promptGeneration() !== generation ||
+			!this.#host.preciseModeEnabled?.() ||
+			this.#host.hasQueuedMessages?.() === true;
+
+		const leafId = this.#host.sessionManager.getLeafId();
+		const sessionId = this.#host.sessionManager.getSessionId();
+		const predictionController = new AbortController();
+		const predictionTimeout = setTimeout(() => predictionController.abort(), this.#unexpectedStopJudgeTimeoutMs);
+		const onPredictionAbort = (): void => predictionController.abort();
+		sessionSignal?.addEventListener("abort", onPredictionAbort, { once: true });
+
+		let prediction: string | undefined;
+		try {
+			const capFits = composerPredictionCapFits({
+				model,
+				thinkingLevel: this.#host.thinkingLevel(),
+				ephemeralMaxTokensPreservesRequest: () => this.#host.ephemeralMaxTokensPreservesRequest?.() === true,
+			});
+			const { replyText } = await runEphemeralTurn({
+				promptText: renderComposerPredictionPrompt(false),
+				maxTokens: capFits ? COMPOSER_PREDICTION_MAX_TOKENS : undefined,
+				minimizeEffort: true,
+				signal: predictionController.signal,
+				onUsage: usageMessage => {
+					try {
+						const completion = completionRecord(undefined, usageMessage);
+						if (usageMessage.stopReason === "stop" && usageMessage.content.length > 0) {
+							const text = usageMessage.content
+								.filter((block): block is TextContent => block.type === "text")
+								.map(block => block.text)
+								.join("\n");
+							if (text.length <= COMPLETION_TEXT_MAX_CHARS) completion.reply = text;
+						}
+						this.#host.sessionManager.appendModelUsage(
+							{
+								purpose: "precise-prediction",
+								api: usageMessage.api,
+								provider: usageMessage.provider,
+								model: usageMessage.model,
+								usage: usageMessage.usage,
+								stopReason: usageMessage.stopReason,
+								errorMessage: usageMessage.errorMessage,
+								duration: usageMessage.duration,
+								ttft: usageMessage.ttft,
+								completion,
+							},
+							{ sessionId, parentId: leafId },
+						);
+					} catch (error) {
+						logger.debug("precise-mode: failed to persist prediction usage", { error: String(error) });
+					}
+				},
+			});
+			prediction = parseComposerPrediction(replyText);
+		} catch (error) {
+			if (!predictionController.signal.aborted) {
+				logger.debug("precise-mode: prediction turn failed", {
+					error: error instanceof Error ? error.message : String(error),
+				});
+			}
+			return false;
+		} finally {
+			clearTimeout(predictionTimeout);
+			sessionSignal?.removeEventListener("abort", onPredictionAbort);
+		}
+
+		if (isSuperseded()) {
+			this.resetPreciseCorrectionCount();
+			return false;
+		}
+		if (!prediction) {
+			this.resetPreciseCorrectionCount();
+			return false;
+		}
+		const normalizedPrediction = prediction.toLowerCase();
+		if (normalizedPrediction === this.#lastPrecisePrediction) {
+			logger.debug("precise-mode: identical prediction repeated; stopping to avoid loop", { prediction });
+			this.resetPreciseCorrectionCount();
+			return false;
+		}
+
+		const judgeController = new AbortController();
+		const judgeTimeout = setTimeout(() => judgeController.abort(), this.#unexpectedStopJudgeTimeoutMs);
+		const onJudgeAbort = (): void => judgeController.abort();
+		sessionSignal?.addEventListener("abort", onJudgeAbort, { once: true });
+
+		let verdict: PreciseStopVerdict | undefined;
+		try {
+			verdict = await classifyPreciseStop(
+				{
+					userRequest: extracted.userRequest,
+					assistantReply: extracted.assistantReply,
+					turnFacts: extracted.turnFacts,
+					prediction,
+				},
+				{
+					settings: this.#host.settings,
+					registry: this.#host.modelRegistry,
+					sessionId: this.#host.sessionId(),
+					model,
+					metadataResolver: (provider: string) => this.#host.agent.metadataForProvider(provider),
+					onUsage: journalJudgmentUsage(this.#host.sessionManager),
+					telemetry: this.#host.agent.telemetry,
+					signal: judgeController.signal,
+				},
+			);
+		} finally {
+			clearTimeout(judgeTimeout);
+			sessionSignal?.removeEventListener("abort", onJudgeAbort);
+		}
+
+		if (isSuperseded() || !verdict?.shouldContinue) {
+			this.resetPreciseCorrectionCount();
+			return false;
+		}
+
+		this.#preciseCorrectionCount++;
+		this.#lastPrecisePrediction = normalizedPrediction;
+		const reminder = prompt.render(preciseModeContinueTemplate, {
+			prediction,
+			attempt: this.#preciseCorrectionCount,
+			maxAttempts: PRECISE_MAX_CORRECTIONS,
+		});
+		this.#host.agent.appendMessage({
+			role: "developer",
+			content: [{ type: "text", text: reminder }],
+			attribution: "agent",
+			timestamp: Date.now(),
+		});
+		this.#host.emitNotice?.(
+			"info",
+			`Precise mode (${this.#preciseCorrectionCount}/${PRECISE_MAX_CORRECTIONS}): ${prediction}`,
+			"precise",
+		);
+		this.#host.scheduleAgentContinue({
+			source: "precise-mode",
+			generation,
+		});
+		return true;
+	}
+
 	removeAssistantMessageFromActiveContext(
 		assistantMessage: AssistantMessage,
 		reason = "assistant-context-cleanup",
@@ -1545,7 +1828,7 @@ export class TurnRecovery {
 		assistantMessage: AssistantMessage,
 		options: { autoContinue: boolean; triggerContextTokens?: number; excludeMediaMethods?: boolean },
 	): Promise<RecoveryCompactionResult> {
-		const compactionEntryBefore = getLatestCompactionEntry(this.#host.sessionManager.getBranch());
+		const compactionEntryBefore = this.#host.sessionManager.getLatestCompaction();
 		await this.dropPersistedAssistantTurn(assistantMessage);
 		const result = await this.#host.runAutoCompaction(reason, true, {
 			autoContinue: options.autoContinue,
@@ -1553,7 +1836,7 @@ export class TurnRecovery {
 			phase: "mid_turn",
 			excludeMediaMethods: options.excludeMediaMethods,
 		});
-		const compactionEntryAfter = getLatestCompactionEntry(this.#host.sessionManager.getBranch());
+		const compactionEntryAfter = this.#host.sessionManager.getLatestCompaction();
 		if (result.historyRewritten !== true && compactionEntryAfter === compactionEntryBefore) {
 			this.#restoreFailedAssistantTurn(assistantMessage);
 		}
@@ -1611,7 +1894,7 @@ export class TurnRecovery {
 				(entry): entry is CustomMessageEntry =>
 					entry.type === "custom_message" && entry.excludeFromContext === true,
 			);
-		this.#host.withBashBranchTransition(() => {
+		this.#host.withBranchTransition(() => {
 			if (parentId === null) {
 				this.#host.sessionManager.resetLeaf();
 			} else {
@@ -1856,7 +2139,7 @@ export class TurnRecovery {
 				continue;
 			}
 			if (block.type === "image" || block.type === "anthropicServerTool") return false;
-			if (block.type === "text" && this.#host.textOutputCommitted() && hasNonWhitespace(block.text)) return false;
+			if (block.type === "text" && this.#textReplayUnsafe(block.text)) return false;
 		}
 		if (emittedToolCallIds.size === 0) return false;
 
@@ -1955,10 +2238,11 @@ export class TurnRecovery {
 	 * Thinking-only partials are safe to discard and replay: reasoning models
 	 * routinely stall after long thinking with no visible output, and duplicated
 	 * thinking display is materially lower harm than duplicated final text.
-	 * Whitespace-only and buffered text are likewise safe since nothing meaningful
-	 * reached the user. Committed text, generated images, server tools, and retained
-	 * tool calls are NOT safe: each has already rendered or may have side effects,
-	 * so replaying the turn can duplicate user-visible output or work.
+	 * Whitespace-only, buffered and discardable text are likewise safe since
+	 * nothing meaningful stays with the user. Committed text, generated images,
+	 * server tools, and retained tool calls are NOT safe: each has already
+	 * rendered or may have side effects, so replaying the turn can duplicate
+	 * user-visible output or work.
 	 */
 	#hasReplayUnsafeOutput(message: AssistantMessage): boolean {
 		return message.content.some(
@@ -1966,8 +2250,13 @@ export class TurnRecovery {
 				block.type === "toolCall" ||
 				block.type === "image" ||
 				block.type === "anthropicServerTool" ||
-				(block.type === "text" && this.#host.textOutputCommitted() && block.text.trim().length > 0),
+				(block.type === "text" && this.#textReplayUnsafe(block.text)),
 		);
+	}
+
+	/** Text the user has already seen and keeps: replaying the turn would duplicate it. */
+	#textReplayUnsafe(text: string): boolean {
+		return this.#host.textOutput() === "committed" && hasNonWhitespace(text);
 	}
 
 	/**
@@ -1990,21 +2279,29 @@ export class TurnRecovery {
 		);
 	}
 	/**
-	 * First-attempt mid-stream socket drop with streamed progress: the transport
-	 * died after the model had already emitted reasoning or tool calls, so the
-	 * failure says nothing about model health — retry the same model once before
-	 * consulting the fallback chain. A drop with no streamed content keeps the
-	 * immediate fallback (a different route may genuinely help), as do later
-	 * attempts. Never applies once the retry budget is spent (e.g.
-	 * `retry.maxRetries: 0`): there is no same-model retry left, so the
-	 * fallback-chain consult is the only recovery. Mirrors the stall handler's
-	 * socket check, extended to turns with tool calls.
+	 * First-attempt mid-stream transport drop with streamed progress: the socket
+	 * died, or a gateway reported the upstream stream truncated, after the model
+	 * had already emitted reasoning or tool calls, so the failure says nothing
+	 * about model health — retry the same model once before consulting the
+	 * fallback chain. A drop with no streamed content keeps the immediate
+	 * fallback (a different route may genuinely help), as do later attempts.
+	 * Never applies once the retry budget is spent (e.g. `retry.maxRetries: 0`):
+	 * there is no same-model retry left, so the fallback-chain consult is the
+	 * only recovery. Mirrors the stall handler's socket check, extended to turns
+	 * with tool calls.
 	 */
-	#isFirstAttemptMidStreamSocketDrop(message: AssistantMessage, id: number, retryBudgetExhausted: boolean): boolean {
+	#isFirstAttemptMidStreamTransportDrop(
+		message: AssistantMessage,
+		id: number,
+		retryBudgetExhausted: boolean,
+	): boolean {
 		if (this.#retryAttempt !== 1 || retryBudgetExhausted) return false;
 		if (message.stopReason !== "error" || !AIError.retriable(id)) return false;
 		if (this.#host.streamingEditAbortTriggered()) return false;
-		if (!isUnexpectedSocketCloseMessage(message.errorMessage ?? "")) return false;
+		const errorMessage = message.errorMessage ?? "";
+		if (!isUnexpectedSocketCloseMessage(errorMessage) && !GATEWAY_STREAM_TRUNCATION_ERROR_RE.test(errorMessage)) {
+			return false;
+		}
 		return message.content.some(
 			block =>
 				(block.type === "thinking" && block.thinking.trim().length > 0) ||
@@ -2485,7 +2782,6 @@ export class TurnRecovery {
 		// can be re-synced once the swap commits — `edit.modelVariants` and other
 		// model-dependent prompt policy would otherwise stay pinned to the
 		// chain-head model after an auto-fallback (issue #11983).
-		const previousEditMode = this.#host.resolveActiveEditMode();
 		// Mark routing BEFORE the swap: `setModelWithProviderSessionReset` moves the
 		// model and fans `model_changed` out to subscribers synchronously, and a
 		// listener reading attribution in that window must already see the incoming
@@ -2526,7 +2822,7 @@ export class TurnRecovery {
 			this.#activeRetryFallback.lastAppliedFallbackThinkingLevel = nextThinkingLevel;
 			this.#activeRetryFallback.pinned = this.#activeRetryFallback.pinned || options.pinFallback === true;
 		}
-		await this.#host.syncAfterModelChange(previousEditMode, { retryFallback: true });
+		await this.#host.reconcileHead();
 		await this.#host.emitSessionEvent({
 			type: "retry_fallback_applied",
 			from: currentSelector,
@@ -2673,6 +2969,7 @@ export class TurnRecovery {
 				const previousEditMode = this.#host.resolveActiveEditMode();
 				const previousSystemPrompt = [...this.#host.agent.state.systemPrompt];
 				const previousTools = [...this.#host.agent.state.tools];
+				const previousWireTools = this.#host.agent.wireTools?.tools;
 				const applied = await this.applyRetryFallbackCandidate(role, selector, currentSelector, {
 					...options,
 					cause: failedTurnFallbackCause(failedMessage),
@@ -2685,7 +2982,8 @@ export class TurnRecovery {
 					this.#host.resolveActiveEditMode() === previousEditMode &&
 					Bun.deepEquals(systemPrompt, previousSystemPrompt) &&
 					tools.length === previousTools.length &&
-					tools.every((tool, index) => tool === previousTools[index]);
+					tools.every((tool, index) => tool === previousTools[index]) &&
+					Bun.deepEquals(this.#host.agent.wireTools?.tools, previousWireTools);
 				if (
 					applied &&
 					options?.pinFallback === true &&
@@ -2814,7 +3112,6 @@ export class TurnRecovery {
 		const apiKey = await this.#host.modelRegistry.getApiKey(baseModel, this.#host.sessionId());
 		if (!apiKey) return false;
 		const baseSelector = formatModelStringWithRouting(baseModel);
-		const previousEditMode = this.#host.resolveActiveEditMode();
 		// A capability degrade is fallback routing too, even though it arms no
 		// chain: the base model must not be reported as the configured primary.
 		this.#markFallbackRouted();
@@ -2824,7 +3121,7 @@ export class TurnRecovery {
 			fallback: { from: currentSelector, ...cause },
 		});
 		this.#host.settings.getStorage()?.recordModelUsage(baseSelector);
-		await this.#host.syncAfterModelChange(previousEditMode, { retryFallback: true });
+		await this.#host.reconcileHead();
 		await this.#host.emitSessionEvent({
 			type: "retry_fallback_applied",
 			from: currentSelector,
@@ -2889,7 +3186,6 @@ export class TurnRecovery {
 		const thinkingToApply =
 			currentThinkingLevel === lastAppliedFallbackThinkingLevel ? originalThinkingLevel : currentThinkingLevel;
 		const primarySelector = formatModelStringWithRouting(primaryModel);
-		const previousEditMode = this.#host.resolveActiveEditMode();
 		// Clear before the swap: `setModelWithProviderSessionReset` and
 		// `setThinkingLevel` both notify subscribers, and an observer reading
 		// attribution in that window would see the restored primary still tagged
@@ -2899,9 +3195,8 @@ export class TurnRecovery {
 		this.#host.sessionManager.appendModelChange(primarySelector, EPHEMERAL_MODEL_CHANGE_ROLE);
 		this.#host.settings.getStorage()?.recordModelUsage(primarySelector);
 		this.#host.setThinkingLevel(thinkingToApply);
-		// The plain comparison: a hop kept the primary's prompt, so this is a no-op, unless a rebuild
-		// while on the fallback rendered the fallback's policy, which the primary must not keep.
-		await this.#host.syncAfterModelChange(previousEditMode);
+		// The primary's head is kept while its cache is warm, so a short episode returns to it unchanged.
+		await this.#host.reconcileHead();
 		return true;
 	}
 
@@ -2988,11 +3283,19 @@ export class TurnRecovery {
 		// (every rotation sets switchedCredential and skips it), so without
 		// this last resort a provider-wide usage cap never fails over to the
 		// configured chain.
-		const maxRetries = this.#isBoundedThinkingStreamClose(message)
-			? Math.min(retrySettings.maxRetries, 1)
-			: retrySettings.maxRetries;
 		const errorMessage = message.errorMessage || "Unknown error";
 		const id = this.#classifyRetryMessage(message);
+		// Stencil has already tried the upstream chain. Allow one fresh generation, not ten
+		// repeats of a multi-minute wait. Rate limits keep their own reset and rotation policy.
+		const stencilFailure =
+			message.provider === "stencil" &&
+			message.errorStatus !== 429 &&
+			!AIError.is(id, AIError.Flag.UsageLimit) &&
+			(AIError.is(id, AIError.Flag.Transient) || AIError.is(id, AIError.Flag.Timeout));
+		const maxRetries =
+			stencilFailure || this.#isBoundedThinkingStreamClose(message)
+				? Math.min(retrySettings.maxRetries, 1)
+				: retrySettings.maxRetries;
 		// The transport already spent this model's retry budget on the status:
 		// no same-model replay, but the fallback chain still gets its turn.
 		const transportRetriesExhausted = AIError.is(id, AIError.Flag.RetriesExhausted);
@@ -3222,6 +3525,8 @@ export class TurnRecovery {
 			}
 			if (switchedCredential) delayMs = 0;
 		}
+		// Another account's prompt cache starts cold: the retry may fold held head changes for free.
+		if (switchedCredential) await this.#host.forceHeadFold();
 		// A thinking-loop failure is not a provider failure: the model looped even
 		// after pi-ai's loop guard cut it and continued. Walking `fallbackChains`
 		// (or parking the selector on a cooldown) would swap a healthy planning
@@ -3366,7 +3671,7 @@ export class TurnRecovery {
 				!sameModelSteerReplay &&
 				(!waitForSiblingCredential || billingCap) &&
 				!refusalWalkRepeats &&
-				!this.#isFirstAttemptMidStreamSocketDrop(message, id, retryBudgetExhausted)
+				!this.#isFirstAttemptMidStreamTransportDrop(message, id, retryBudgetExhausted)
 			) {
 				if (classifierRefusal) {
 					this.#refusalWalkTried.add(refusalWalkKey);
@@ -3856,7 +4161,13 @@ export class TurnRecovery {
 		// A restored session omits the failed turn (and its synthetic results)
 		// from provider context, so — mirroring retry() — the persisted display
 		// transcript decides whether a retryable tool-call tail exists.
-		return abortedToolCallTail(this.#host.sessionManager.buildSessionContext({ transcript: true }).messages);
+		return abortedToolCallTail(this.#retryTranscript());
+	}
+
+	/** A failed turn may be absent from provider context, but one before /clear is not retryable. */
+	#retryTranscript(): AgentMessage[] {
+		return this.#host.sessionManager.buildSessionContext({ transcript: true, collapseCompactedHistory: true })
+			.messages;
 	}
 	/**
 	 * Manually retry the last failed assistant turn.
@@ -3912,8 +4223,7 @@ export class TurnRecovery {
 			// A restored session already dropped the failed assistant turn (and its
 			// paired synthetic tool results) from provider context, so the persisted
 			// display transcript is the source of truth for a retryable failed tail.
-			const transcriptMessages = this.#host.sessionManager.buildSessionContext({ transcript: true }).messages;
-			if (retryableAssistantTurnEnd(transcriptMessages) === undefined) return false;
+			if (retryableAssistantTurnEnd(this.#retryTranscript()) === undefined) return false;
 			// The boundary is already gone from active context; when the intact
 			// failed batch is still the tail, replay the tools directly.
 			const replayStart = replayTools ? toolReplayStart(messages) : undefined;
@@ -3971,7 +4281,7 @@ export class TurnRecovery {
 		const branch = this.#host.sessionManager.getBranchView();
 		const anchorEntry = this.#assistantBranchEntry(branch, anchor);
 		if (anchorEntry) {
-			this.#host.withBashBranchTransition(() => {
+			this.#host.withBranchTransition(() => {
 				this.#host.sessionManager.branch(anchorEntry.id);
 			});
 		}

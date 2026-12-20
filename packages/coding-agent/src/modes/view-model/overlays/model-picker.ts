@@ -2,6 +2,7 @@ import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { Model } from "@oh-my-pi/pi-ai";
 import { clampThinkingLevelForModel, getSupportedEfforts } from "@oh-my-pi/pi-catalog/model-thinking";
 import { type KeyId } from "../../../config/keybindings/key-id";
+import type { ModelSpeed } from "../../../config/service-tier";
 import { AUTO_THINKING } from "../../../thinking/levels";
 import { type ConfiguredThinkingLevel } from "../../../utils/render-utils";
 import type { ScopedModelItem } from "./model-hub";
@@ -17,14 +18,12 @@ export interface ResolvedRoleModel {
 export interface ModelPickerCallbacks {
 	/**
 	 * A model was chosen for a session-only switch. `selector` is `provider/id`.
-	 * `overContext` is true when the session transcript exceeds the model's
-	 * context window — the host must compact before switching. `thinkingLevel`
-	 * is the slider's level clamped to `model`, absent when it was not moved.
+	 * Meta carries the typed modifiers or, without a typed effort, the slider's pending level.
 	 */
 	onPick: (
 		model: Model,
 		selector: string,
-		meta: { overContext: boolean; thinkingLevel?: ConfiguredThinkingLevel },
+		meta: { thinkingLevel?: ConfiguredThinkingLevel; speed?: ModelSpeed },
 	) => void;
 	/** A configured ctrl+p quick role was chosen. */
 	onPickRole?: (entry: ResolvedRoleModel) => void;
@@ -48,6 +47,8 @@ export interface ModelPickerCallbacks {
 }
 
 export interface ModelPickerOptions {
+	/** When switching explicit agents, support model-mention modifiers in the search field. */
+	agentTargets?: number;
 	/** Session token count; models with smaller context windows are grayed and compact-first on pick. */
 	currentContextTokens?: number;
 	/** `provider/id` of the session's active model; highlighted and preselected. */

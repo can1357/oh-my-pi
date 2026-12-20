@@ -45,7 +45,6 @@ import {
 	approvalFolderListing,
 	type ApprovalFolderListing,
 	approvalTargetNamesFile,
-	approvalRevPathKey,
 	approvalTreeSearchFolderKey,
 } from "./approval-targets";
 import { expandTilde, resolveToCwd } from "./path-utils";
@@ -560,8 +559,8 @@ function isWithinFolder(root: string, candidate: string): boolean {
  * Absolute filesystem paths a call touches, keyed like grants (symlinks resolved, case-folded on
  * Windows); `recursive` marks a search that reads the whole tree below its path. A call whose tool
  * reports no targets is matched by the directory it runs in — its own `cwd` argument when it names
- * one, else the session's — plus any `approvalRestrictionPaths`. A read at a git revision is matched
- * by the working-tree path it names. Non-filesystem targets (internal and web URLs) touch no folder.
+ * one, else the session's — plus any `approvalRestrictionPaths`. Non-filesystem targets (internal
+ * and web URLs) touch no folder.
  */
 function restrictionSubjects(
 	tool: ApprovalSubject,
@@ -573,7 +572,7 @@ function restrictionSubjects(
 		const subjects: { path: string; recursive: boolean }[] = [];
 		for (const target of targets) {
 			const treeFolder = approvalTreeSearchFolderKey(target);
-			const subject = treeFolder ?? approvalRevPathKey(target) ?? target;
+			const subject = treeFolder ?? target;
 			// Re-keyed: the path resolves symlinks and drops a directory key's trailing separator.
 			if (path.isAbsolute(subject)) {
 				subjects.push({ path: approvalCacheKeyForPath(subject), recursive: treeFolder !== undefined });
@@ -947,9 +946,12 @@ export async function buildApprovalPrompt(
 		...(compactBlock ? [compactBlock] : []),
 		...appendix,
 	].join("\n");
+	// A shell call's command whole, so a host can draw it as the transcript draws the call.
+	const command = tool.name === "bash" && isRecord(args) ? args.command : undefined;
 	return {
 		full: sanitizeText(full),
 		compact: sanitizeText(compact),
+		...(typeof command === "string" && command !== "" ? { shellCommand: sanitizeText(command) } : {}),
 		...(session ? { session } : {}),
 		...(grants.length > 0 ? { grants } : {}),
 	};
@@ -957,15 +959,20 @@ export async function buildApprovalPrompt(
 
 /**
  * Show `prompt` to the user: the host's approval dialog when it has one, else a select with the full
- * prompt (RPC, ACP, extension hosts). `signal` closes the prompt. Anything but an explicit approval
- * the prompt offers is `deny`.
+ * prompt (RPC, ACP, extension hosts). `signal` closes the prompt; `call` names the gated tool call for
+ * hosts that show the prompt on it. Anything but an explicit approval the prompt offers is `deny`.
  */
 export async function presentApproval(
 	ui: Pick<ExtensionUIContext, "select" | "approve">,
 	prompt: ExtensionApprovalPrompt,
 	signal?: AbortSignal,
+	call?: Pick<ApprovalRequestSubject, "toolCallId" | "parentToolCallId">,
 ): Promise<ExtensionApprovalAnswer> {
-	const dialogOptions = signal ? { signal } : undefined;
+	const dialogOptions = {
+		...(signal && { signal }),
+		...(call && { toolCallId: call.toolCallId }),
+		...(call?.parentToolCallId !== undefined && { parentToolCallId: call.parentToolCallId }),
+	};
 	if (ui.approve) return acceptedApprovalAnswer(prompt, await ui.approve(prompt, dialogOptions)) ?? "deny";
 	return approvalAnswerForChoice(
 		prompt,
@@ -1170,7 +1177,7 @@ export class ApprovalBroker {
 			if (!ui) return finish({ answer: "deny", by: "local" });
 			options.onDialog?.();
 			// After an extension's answer or an abort the dialog closes and returns too; that settles nothing.
-			finish({ answer: await presentApproval(ui, prompt, dialog.signal), by: "local" });
+			finish({ answer: await presentApproval(ui, prompt, dialog.signal, subject), by: "local" });
 		})().catch(error => finish(toError(error)));
 		const outcome = await promise;
 		if (signal?.aborted) throw new AbortError(signal);

@@ -36,7 +36,9 @@ definePainter("md", (node, cx) => {
 	const text = props.text ?? "";
 	if (!text.trim()) return EMPTY_BLOCK;
 	const stream = props.stream === true;
-	const schemes = linkSchemes();
+	// A node naming its own schemes (a thought's `links: []`) narrows them, as Tern's view does.
+	const routed = linkSchemes();
+	const schemes = routed.length > 0 ? (props.links ?? routed) : routed;
 	const frame = renderMarkdownFrame(text, cx.width, {
 		theme: cx.theme,
 		stream,

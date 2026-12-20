@@ -48,7 +48,7 @@ export interface WorkPoolBatch {
 	id: string;
 	agentId: string;
 	items: WorkPoolItem[];
-	jobId: string;
+	jobId?: string;
 	startedAt: number;
 	status: "running" | "completed" | "failed" | "cancelled";
 	output?: string;
@@ -167,6 +167,7 @@ export class WorkPool {
 			this.items.push(item);
 			queued.push(item);
 		}
+		// The aggregate run checks for queued items as soon as registration starts.
 		try {
 			this.#ensurePoolJob();
 		} catch (error) {
@@ -189,13 +190,15 @@ export class WorkPool {
 			async ({ signal }) => {
 				const onAbort = (): void => {
 					this.close();
-					for (const batch of this.batches) manager.cancel(batch.jobId, { ownerId: this.ownerId });
+					for (const batch of this.batches) {
+						if (batch.jobId !== undefined) manager.cancel(batch.jobId, { ownerId: this.ownerId });
+					}
 				};
 				if (signal.aborted) onAbort();
 				else signal.addEventListener("abort", onAbort, { once: true });
 				try {
 					await this.#waitForDrain();
-					const batchIds = this.batches.map(batch => batch.jobId);
+					const batchIds = this.batches.flatMap(batch => (batch.jobId === undefined ? [] : [batch.jobId]));
 					await Promise.allSettled(
 						batchIds.flatMap(batchId => {
 							const job = manager.getJob(batchId);
@@ -339,7 +342,6 @@ export class WorkPool {
 			id,
 			agentId: agent.id,
 			items,
-			jobId: id,
 			startedAt: Date.now(),
 			status: "running",
 		};
@@ -349,18 +351,20 @@ export class WorkPool {
 			item.batchId = batch.id;
 		}
 		agent.state = "running";
-		agent.jobId = batch.jobId;
 		this.batches.push(batch);
-		const message = this.#batchMessage(batch);
-		if (agent.turns > 0) this.#card("batch", agent.id, message);
 		try {
-			this.#startTurn(agent, batch, message);
+			const message = this.#batchMessage(batch);
+			if (agent.turns > 0) this.#card("batch", agent.id, message);
+			batch.jobId = this.#startTurn(agent, batch, message);
 		} catch (error) {
-			// Registration can reject before a job exists. Settle the whole batch
-			// through the ordinary worker cleanup and queue handoff path.
+			// There is no worker job to deliver the rejection. The aggregate reports it.
 			const output = error instanceof Error ? error.message : String(error);
+			logger.warn("workpool: batch admission failed", { pool: this.name, batch: batch.id, error: output });
 			await this.#finishTurn(agent, batch, { exitCode: 1, output, error: output });
+			return;
 		}
+		agent.jobId = batch.jobId;
+		this.session.asyncJobManager?.watchJobs([batch.jobId]);
 	}
 
 	#batchMessage(batch: WorkPoolBatch): string {
@@ -371,7 +375,7 @@ export class WorkPool {
 		});
 	}
 
-	#startTurn(agent: WorkPoolAgent, batch: WorkPoolBatch, message: string): void {
+	#startTurn(agent: WorkPoolAgent, batch: WorkPoolBatch, message: string): string {
 		const manager = this.session.asyncJobManager;
 		if (!manager) throw new ToolError("workpool() needs the session's async job manager; unavailable here");
 		const workPoolYieldItems: WorkPoolYieldItem[] = batch.items.map((item, index) => ({
@@ -379,7 +383,7 @@ export class WorkPool {
 			index: index + 1,
 		}));
 		const outputSchema = buildWorkPoolOutputSchema(workPoolYieldItems);
-		const jobId = manager.register(
+		return manager.register(
 			"task",
 			batch.id,
 			async ({ signal, reportProgress, markRunning }) => {
@@ -444,9 +448,6 @@ export class WorkPool {
 			},
 			{ id: batch.id, agentId: agent.id, ownerId: this.ownerId },
 		);
-		batch.jobId = jobId;
-		agent.jobId = jobId;
-		manager.watchJobs([jobId]);
 	}
 
 	async #settleTurn(agent: WorkPoolAgent, batch: WorkPoolBatch, result: TurnOutcome): Promise<string> {
@@ -469,7 +470,6 @@ export class WorkPool {
 		for (const item of batch.items)
 			item.status = batch.status === "completed" && failedItems.has(item.id) ? "failed" : batch.status;
 		agent.turns++;
-		agent.jobId = undefined;
 		const ref = AgentRegistry.global().get(agent.id);
 		// Retained idle workers can wake through IRC, so clear the runtime schema and cached inline declaration together.
 		// A refresh failure must not strand the pool in #waitForDrain(): items are
@@ -507,6 +507,19 @@ export class WorkPool {
 				}
 			}
 		}
+		const reusable = yieldCleared && (ref?.status === "idle" || ref?.status === "parked");
+		const job = batch.jobId === undefined ? undefined : this.session.asyncJobManager?.getJob(batch.jobId);
+		if (job) {
+			// The job manager holds the predecessor's slot until its run callback returns.
+			const handoff = () => this.#advanceWorker(agent, reusable);
+			void job.promise.then(handoff, handoff);
+		} else {
+			await this.#advanceWorker(agent, reusable);
+		}
+	}
+
+	async #advanceWorker(agent: WorkPoolAgent, reusable: boolean): Promise<void> {
+		agent.jobId = undefined;
 		if (this.freshAgents) {
 			agent.state = "dead";
 			const index = this.agents.indexOf(agent);
@@ -516,7 +529,7 @@ export class WorkPool {
 			this.#notifyDrained();
 			return;
 		}
-		if (yieldCleared && ref && (ref.status === "idle" || ref.status === "parked")) {
+		if (reusable) {
 			await this.#drain(agent);
 		} else {
 			agent.state = "dead";

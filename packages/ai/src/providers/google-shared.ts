@@ -27,6 +27,7 @@ import type {
 import { shouldSendServiceTier } from "../types";
 import { normalizeSystemPrompts, normalizeToolCallId } from "../utils";
 import { transportExhaustedMessages, withReplaySafeStreamRetry } from "../utils/empty-completion-retry";
+import { appendStreamingArguments, clearStreamingPartialJson, getStreamingPartialJson } from "../utils/block-symbols";
 import { AssistantMessageEventStream } from "../utils/event-stream";
 import { rawSseEvent } from "../utils/sse-debug";
 import type { RawHttpRequestDump } from "../utils/http-inspector";
@@ -35,10 +36,14 @@ import { notifyProviderResponse } from "../utils/provider-response";
 import { getShouldRetryFromHeaders } from "../utils/retry-after";
 import { normalizeSchemaForGoogle, toolWireSchema } from "../utils/schema";
 import { notifyProviderRetry } from "../utils/retry-wait";
+import { parseToolCallArguments } from "../utils/tool-call-arguments";
+import { PartialArgsJson } from "./google-partial-args";
 import type {
 	Content,
 	FinishReason,
+	FunctionCallingConfig,
 	FunctionCallingConfigMode,
+	FunctionCallPart,
 	GenerateContentConfig,
 	GenerateContentParameters,
 	GenerateContentResponse,
@@ -48,7 +53,7 @@ import type {
 	UsageMetadata,
 } from "./google-types";
 import { transformMessages } from "./transform-messages";
-import { NON_VISION_IMAGE_PLACEHOLDER } from "./vision-guard";
+import { flattenFallbackMediaBlocks, NON_VISION_IMAGE_PLACEHOLDER } from "./vision-guard";
 import { assertStreamSucceeded, failStream, finishStream } from "./assistant-stream";
 
 export type {
@@ -185,7 +190,7 @@ function sortKnownInPlace<T>(items: T[], keyOf: (item: T) => number | undefined)
  * record each call as it is emitted and each response with its call, then {@link apply} sorts
  * every turn's matched responses back into call order within the slots they already occupy.
  */
-export class FunctionCallOrder {
+class FunctionCallOrder {
 	#ordinals = new Map<string, number>();
 	#responses = new Map<Part, number>();
 	#next = 0;
@@ -247,7 +252,7 @@ export function convertMessages<T extends GoogleApiType>(model: Model<T>, contex
 				const supportsImages = model.input.includes("image");
 				const parts: Part[] = [];
 				let omittedImages = false;
-				for (const item of msg.content) {
+				for (const item of flattenFallbackMediaBlocks(msg.content)) {
 					if (item.type === "text") {
 						const text = item.text.toWellFormed();
 						if (text.trim().length === 0) continue;
@@ -468,21 +473,6 @@ export function mapStopReason(reason: FinishReason): StopReason {
 		default: {
 			throw new AIError.ConfigurationError(`Unhandled stop reason: ${reason satisfies never}`);
 		}
-	}
-}
-
-/**
- * Map string finish reason to our StopReason (for raw API responses).
- */
-export function mapStopReasonString(reason: string): StopReason {
-	switch (reason) {
-		case "STOP":
-			return "stop";
-		case "MAX_TOKENS":
-		case "CONTINUATION":
-			return "length";
-		default:
-			return "error";
 	}
 }
 
@@ -715,7 +705,7 @@ export type GoogleThoughtText = "healed" | "verbatim";
  * {@link push} folds whole parts, so block and signature placement live only
  * here.
  */
-export class GoogleTextBlocks {
+class GoogleTextBlocks {
 	readonly #output: AssistantMessage;
 	readonly #stream: AssistantMessageEventStream;
 	readonly #thoughtText: GoogleThoughtText;
@@ -866,13 +856,116 @@ export function startTextOrThinkingBlock(
 	return block;
 }
 
+/** A tool call whose arguments Vertex is still streaming. */
+interface StreamingToolCall {
+	block: ToolCall;
+	contentIndex: number;
+	json: PartialArgsJson;
+}
+
+/**
+ * Folds generateContent `functionCall` parts into tool-call blocks. A complete call
+ * (`args`) emits its start/delta/end events at once. A call Vertex streams
+ * (`streamFunctionCallArguments`) opens its block on the first part, appends each
+ * part's `partialArgs` as `toolcall_delta` JSON, and ends on the part without
+ * `willContinue`, so a large call keeps the stream moving while it generates.
+ */
+class GoogleFunctionCalls {
+	readonly #output: AssistantMessage;
+	readonly #stream: AssistantMessageEventStream;
+	readonly #provider: string;
+	#open: StreamingToolCall | undefined;
+
+	constructor(output: AssistantMessage, stream: AssistantMessageEventStream, provider: string) {
+		this.#output = output;
+		this.#stream = stream;
+		this.#provider = provider;
+	}
+
+	/**
+	 * Folds one `functionCall` part.
+	 *
+	 * @throws {AIError.ProviderResponseError} A streamed argument does not continue the call in order.
+	 */
+	push(part: Part, call: FunctionCallPart): void {
+		// A part continues the open call unless it is a complete call of its own.
+		const streamed =
+			call.partialArgs !== undefined ||
+			call.willContinue !== undefined ||
+			(this.#open !== undefined && call.args === undefined);
+		if (!streamed) {
+			this.close();
+			const toolCall: ToolCall = {
+				type: "toolCall",
+				id: this.#id(call),
+				name: call.name || "",
+				arguments: call.args ?? {},
+				...(part.thoughtSignature && { thoughtSignature: part.thoughtSignature }),
+			};
+			this.#output.content.push(toolCall);
+			pushToolCallEvents(toolCall, this.#output.content.length - 1, this.#output, this.#stream);
+			return;
+		}
+		// A differently named call starts after the open one, even when its end part never came.
+		if (call.name && this.#open && call.name !== this.#open.block.name) this.close();
+		const open = this.#open ?? this.#start(part, call);
+		if (part.thoughtSignature) open.block.thoughtSignature ??= part.thoughtSignature;
+		for (const arg of call.partialArgs ?? []) this.#append(open, open.json.push(arg));
+		if (!call.willContinue) this.close();
+	}
+
+	/** Ends the streamed call still open, if any. */
+	close(): void {
+		const open = this.#open;
+		if (!open) return;
+		this.#open = undefined;
+		this.#append(open, open.json.finish());
+		open.block.arguments = parseToolCallArguments(getStreamingPartialJson(open.block));
+		clearStreamingPartialJson(open.block);
+		this.#stream.push({
+			type: "toolcall_end",
+			contentIndex: open.contentIndex,
+			toolCall: open.block,
+			partial: this.#output,
+		});
+	}
+
+	#start(part: Part, call: FunctionCallPart): StreamingToolCall {
+		const block: ToolCall = {
+			type: "toolCall",
+			id: this.#id(call),
+			name: call.name || "",
+			arguments: {},
+			...(part.thoughtSignature && { thoughtSignature: part.thoughtSignature }),
+		};
+		this.#output.content.push(block);
+		const open = { block, contentIndex: this.#output.content.length - 1, json: new PartialArgsJson(this.#provider) };
+		this.#stream.push({ type: "toolcall_start", contentIndex: open.contentIndex, partial: this.#output });
+		this.#open = open;
+		return open;
+	}
+
+	#append(open: StreamingToolCall, delta: string): void {
+		if (!delta) return;
+		appendStreamingArguments(open.block, delta);
+		this.#stream.push({ type: "toolcall_delta", contentIndex: open.contentIndex, delta, partial: this.#output });
+	}
+
+	/** The call's own id, or a fresh one when it is missing or already taken in this message. */
+	#id(call: FunctionCallPart): string {
+		const id = call.id;
+		if (id && !this.#output.content.some(block => block.type === "toolCall" && block.id === id)) return id;
+		return nextToolCallId(call.name || "tool");
+	}
+}
+
 /**
  * Error for an in-band `error` frame in a 200 generateContent stream. Keeps the
  * RPC status alongside the message: an in-band quota failure is classified
  * from this text, and `RESOURCE_EXHAUSTED` is the only account-exhaustion
  * signal some of these chunks carry (#13090).
  */
-export function googleStreamChunkError(error: NonNullable<GenerateContentResponse["error"]>, provider: string): Error {
+function googleStreamChunkError(error: NonNullable<GenerateContentResponse["error"]>, provider: string): Error {
 	const detail =
 		error.message && error.status
 			? `${error.message} (${error.status})`
@@ -896,7 +989,8 @@ export function googleStreamChunkError(error: NonNullable<GenerateContentRespons
  * pushing `start`/`done`/`error` events, and the surrounding try/catch that translates
  * thrown errors into `output.stopReason`/`errorMessage`.
  *
- * This helper handles: the chunk loop, text/thinking blocks ({@link GoogleTextBlocks}), usage metadata
+ * This helper handles: the chunk loop, text/thinking blocks ({@link GoogleTextBlocks}), tool calls
+ * ({@link GoogleFunctionCalls}, streamed arguments included), usage metadata
  * decoding (`calculateCost` included), tool-call id collision avoidance, finish-reason
  * mapping, and the abort/stop-reason post-checks that re-throw to bubble into the
  * caller's catch.
@@ -910,9 +1004,8 @@ export async function consumeGoogleStream<T extends GoogleApiType>(args: {
 	onFirstToken?: () => void;
 }): Promise<void> {
 	const { googleStream, output, stream, model, options, onFirstToken } = args;
-	const blocks = output.content;
-	const blockIndex = () => blocks.length - 1;
 	const textBlocks = new GoogleTextBlocks(output, stream, "healed");
+	const functionCalls = new GoogleFunctionCalls(output, stream, model.provider);
 	let firstTokenSeen = false;
 	let sawFinishReason = false;
 
@@ -936,22 +1029,7 @@ export async function consumeGoogleStream<T extends GoogleApiType>(args: {
 
 				if (part.functionCall) {
 					textBlocks.close();
-
-					// Generate unique ID if not provided or if it's a duplicate
-					const providedId = part.functionCall.id;
-					const needsNewId = !providedId || output.content.some(b => b.type === "toolCall" && b.id === providedId);
-					const toolCallId = needsNewId ? nextToolCallId(part.functionCall.name || "tool") : providedId;
-
-					const toolCall: ToolCall = {
-						type: "toolCall",
-						id: toolCallId,
-						name: part.functionCall.name || "",
-						arguments: (part.functionCall.args ?? {}) as Record<string, any>,
-						...(part.thoughtSignature && { thoughtSignature: part.thoughtSignature }),
-					};
-
-					output.content.push(toolCall);
-					pushToolCallEvents(toolCall, blockIndex(), output, stream);
+					functionCalls.push(part, part.functionCall);
 				}
 			}
 		}
@@ -978,6 +1056,7 @@ export async function consumeGoogleStream<T extends GoogleApiType>(args: {
 	}
 
 	textBlocks.close();
+	functionCalls.close();
 
 	if (options?.signal?.aborted) {
 		throw new AIError.AbortError();
@@ -1038,27 +1117,22 @@ export function buildGoogleGenerateContentParams<T extends "google-generative-ai
 		config.serviceTier = serviceTier;
 	}
 
-	if (context.tools && context.tools.length > 0 && options.toolChoice) {
+	if (context.tools && context.tools.length > 0) {
 		const choice = options.toolChoice;
+		const calling: FunctionCallingConfig = {};
 		if (typeof choice === "string") {
 			const mode = mapToolChoice(choice);
-			if (mode !== "AUTO") {
-				config.toolConfig = {
-					functionCallingConfig: { mode },
-				};
-			}
-		} else {
+			if (mode !== "AUTO") calling.mode = mode;
+		} else if (choice) {
 			// Named-tool routing — `mode: "ANY"` plus an explicit allow-list. The
 			// caller is responsible for ensuring the names exist in `context.tools`.
-			config.toolConfig = {
-				functionCallingConfig: {
-					mode: "ANY",
-					allowedFunctionNames: [...choice.allowedFunctionNames],
-				},
-			};
+			calling.mode = "ANY";
+			calling.allowedFunctionNames = [...choice.allowedFunctionNames];
 		}
-	} else {
-		config.toolConfig = undefined;
+		if (options.streamFunctionCallArguments && model.compat.streamFunctionCallArguments && calling.mode !== "NONE") {
+			calling.streamFunctionCallArguments = true;
+		}
+		if (calling.mode || calling.streamFunctionCallArguments) config.toolConfig = { functionCallingConfig: calling };
 	}
 
 	const thinking = options.thinking;
@@ -1424,7 +1498,7 @@ function paramsToWireBody(params: GenerateContentParameters): Record<string, unk
  * a per-minute throttle (retryable), and reducing the body to `error.message`
  * hid both, so every billing 429 replayed as a transient rate limit (#13090).
  */
-export function extractGoogleErrorMessage(errorText: string, status: number, contentType?: string | null): string {
+function extractGoogleErrorMessage(errorText: string, status: number, contentType?: string | null): string {
 	if (!errorText) return "Unknown error";
 	try {
 		const parsed = JSON.parse(errorText) as {
