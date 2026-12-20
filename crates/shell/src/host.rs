@@ -374,7 +374,7 @@ impl Drop for UnitDrain {
 	}
 }
 
-/// A request to the pump of a unit pipe that forwards to a run's stream:
+/// A request to the pump forwarding to a run or an enclosing unit:
 /// forward the bytes already in the pipe, then answer `ack`; with `stop`,
 /// forward nothing after them.
 struct Boundary {
@@ -390,8 +390,8 @@ struct RunBinding {
 	commands:   Option<SessionCommands>,
 }
 
-/// The pumps forwarding one unit's output to the running command's stream,
-/// and the flush a reap of the unit awaits ([`PiHost::poll_unit_output`]).
+/// The pumps draining one unit's output and the flush a reap of the
+/// unit awaits ([`PiHost::poll_unit_output`]).
 #[derive(Default)]
 struct UnitForward {
 	pumps:   Vec<Cut>,
@@ -401,7 +401,7 @@ struct UnitForward {
 async fn drain_unit(
 	mut reader: crate::sys::OsPipe,
 	drain: Arc<UnitDrain>,
-	mut forward: Option<Box<dyn File>>,
+	mut forward: Option<FdRef>,
 	mut requests: Option<tokio::sync::mpsc::UnboundedReceiver<Boundary>>,
 ) {
 	use std::future::poll_fn;
@@ -413,8 +413,9 @@ async fn drain_unit(
 			&& let Some(Boundary { ack, stop }) = boundary.take()
 		{
 			if stop {
+				// The job still owns its stream. A later reap must flush it
+				// before reporting the job as settled.
 				forward = None;
-				requests = None;
 			}
 			let _ = ack.send(());
 		}
@@ -455,7 +456,7 @@ async fn drain_unit(
 		if let Some(m) = drain.0.upgrade() {
 			m.write(&buf[..n]);
 		}
-		if let Some(sink) = &mut forward {
+		if let Some(sink) = &forward {
 			let mut off = 0;
 			while off < n {
 				match poll_fn(|cx| sink.poll_write(cx, &buf[off..n])).await {
@@ -478,8 +479,9 @@ pub struct PiHost {
 	fs:                   Box<dyn Fs + Send>,
 	pub(crate) units:     Units,
 	pub(crate) observing: Option<Admission>,
-	capture_cuts:         Vec<Cut>,
-	/// Units whose output the running command's stream receives.
+	/// Forwarding ends with the destination: the run (`None`) or a
+	/// published parent job. Each pump also drains its own job's stream.
+	capture_cuts:         HashMap<Option<JobToken>, Vec<Cut>>,
 	forwards:             HashMap<JobToken, UnitForward>,
 	/// What each live run serves ([`PiHost::bind_run`]).
 	runs:                 HashMap<RunId, RunBinding>,
@@ -696,7 +698,7 @@ impl PiHost {
 			vfs: None,
 			units: Units::default(),
 			observing: None,
-			capture_cuts: Vec::new(),
+			capture_cuts: HashMap::new(),
 			forwards: HashMap::new(),
 			runs: HashMap::new(),
 			entered: None,
@@ -709,10 +711,11 @@ impl PiHost {
 	/// Stop forwarding to the old run once bytes already in each unit pipe
 	/// reach its sink. Do not wait for outstanding writers to exit.
 	pub(crate) async fn finish_unit_capture(&mut self) {
-		// Reaps no longer wait on a stream that is going away.
-		self.forwards.clear();
+		let Some(cuts) = self.capture_cuts.remove(&None) else {
+			return;
+		};
 		let mut pending = Vec::new();
-		for cut in self.capture_cuts.drain(..) {
+		for cut in cuts {
 			let (ack, done) = tokio::sync::oneshot::channel();
 			if cut.send(Boundary { ack, stop: true }).is_ok() {
 				pending.push(done);
@@ -1044,20 +1047,23 @@ impl crate::bash::Host for PiHost {
 		let output = streams.open_output();
 		let drain = Arc::new(UnitDrain(Arc::downgrade(&output)));
 		let mut forward = UnitForward::default();
-		let mut make = |fd| -> io::Result<UnitFile> {
+		let mut make = |fd, inherited: &FdRef| -> io::Result<UnitFile> {
 			let (reader, writer) = crate::sys::pump_pipe(false)?;
-			let sink = self
-				.observing
-				.filter(|a| a.run == origin.run)
-				.map(|_| self.streams().file(fd, self.events.clone(), self.start));
+			// Preserve the inherited route through the parent pipe, including
+			// when the foreground run has already returned.
+			let parent = unit.parent.filter(|_| inherited.unit_output().is_some());
+			let sink = (parent.is_some() || self.observing.is_some_and(|a| a.run == origin.run))
+				.then(|| inherited.dup())
+				.transpose()?;
 			let file = StdFile::new(writer);
 			let key = Arc::as_ptr(&drain).addr();
 			let requests = sink.as_ref().map(|_| {
 				let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-				if self.capture_cuts.len() == self.capture_cuts.capacity() {
-					self.capture_cuts.retain(|tx| !tx.is_closed());
+				let cuts = self.capture_cuts.entry(parent).or_default();
+				if cuts.len() == cuts.capacity() {
+					cuts.retain(|tx| !tx.is_closed());
 				}
-				self.capture_cuts.push(tx.clone());
+				cuts.push(tx.clone());
 				forward.pumps.push(tx);
 				rx
 			});
@@ -1072,8 +1078,8 @@ impl crate::bash::Host for PiHost {
 			})
 		};
 		let captured = (|| -> io::Result<UnitIo> {
-			let stdout = unit.std_out.then(|| make(StdFd::Stdout)).transpose()?;
-			let stderr = if unit.std_err
+			let stdout = unit.std_out.map(|f| make(StdFd::Stdout, f)).transpose()?;
+			let stderr = if unit.std_err.is_some()
 				&& origin.text
 				&& let Some(out) = &stdout
 			{
@@ -1084,7 +1090,7 @@ impl crate::bash::Host for PiHost {
 					key:    out.key,
 				})
 			} else {
-				unit.std_err.then(|| make(StdFd::Stderr)).transpose()?
+				unit.std_err.map(|f| make(StdFd::Stderr, f)).transpose()?
 			};
 			Ok(UnitIo {
 				stdout: stdout.map(|f| Box::new(f) as Box<dyn File>),
@@ -1144,7 +1150,17 @@ impl crate::bash::Host for PiHost {
 
 	fn unit_ended(&mut self, token: JobToken, status: i32) {
 		self.forwards.remove(&token);
-		self.units.ended(token, status);
+		let published = self.units.ended(token, status);
+		// An unpublished group's pipe can still carry a live descendant's
+		// output to the enclosing job. Only cut at a public job boundary.
+		if let Some(cuts) = self.capture_cuts.remove(&Some(token))
+			&& published
+		{
+			for cut in cuts {
+				let (ack, _) = tokio::sync::oneshot::channel();
+				let _ = cut.send(Boundary { ack, stop: true });
+			}
+		}
 	}
 
 	fn enter_run(&mut self, run: RunId) {

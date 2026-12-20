@@ -2006,15 +2006,15 @@ impl Shell {
 	/// the root vproc's in-place fields).
 	pub fn step(&mut self, cx: &mut Cx<'_>, budget: Budget) -> Step {
 		self.see_epoch(cx);
-		// Subshells a host submitted since the last step.
-		self.adopt(cx);
-		self.settle_callouts();
 		let step = self.step_inner(cx, budget);
 		self.k.sync_root(cx.store, &self.procs[0]);
 		step
 	}
 
 	fn step_inner(&mut self, cx: &mut Cx<'_>, budget: Budget) -> Step {
+		// Subshells a host submitted since the last step.
+		let mut flushing = self.adopt(cx);
+		self.settle_callouts();
 		let start = cx.host.now_ns();
 		let mut ops = 0u32;
 		loop {
@@ -2040,7 +2040,9 @@ impl Shell {
 				self.k.ctl.park(self.k.ctl.wakes());
 				return Step::Paused;
 			}
-			if !self.procs.iter().any(|p| p.has_work()) {
+			// The last job can be out of code but still awaiting its pump.
+			// Idle hosts do not listen for the engine waker.
+			if flushing.is_none() && !self.procs.iter().any(|p| p.has_work()) {
 				return Step::Idle;
 			}
 			let wakes = self.k.ctl.wakes();
@@ -2050,7 +2052,7 @@ impl Shell {
 			});
 			let Some((i, left)) = cont.or_else(|| self.pick(wakes).map(|i| (i, SLICE))) else {
 				self.slice = None;
-				self.k.ctl.park(wakes);
+				self.k.ctl.park(flushing.unwrap_or(wakes));
 				return Step::Blocked;
 			};
 			// `Yield` means runnable work is left: checked after `pick`.
@@ -2075,15 +2077,16 @@ impl Shell {
 			let ran = p.vpid;
 			self.slice = (used < left && p.has_work() && p.blocked.is_none() && !p.stopped)
 				.then_some((ran, left - used));
-			self.adopt(cx);
+			flushing = self.adopt(cx);
 			self.end_orphans(cx, Some(ran));
 			self.job_events(cx);
 		}
 	}
 
 	/// Move children created during the turn into the scheduler and reap
-	/// subshell vprocs that finished.
-	fn adopt(&mut self, cx: &mut Cx<'_>) {
+	/// subshell vprocs that finished. Return the wake count before the first
+	/// pending flush so a completion racing the next park is not lost.
+	fn adopt(&mut self, cx: &mut Cx<'_>) -> Option<u64> {
 		for (vpid, edits) in std::mem::take(&mut self.k.pending_forks) {
 			let base = state::fork_image(&self.k.root, cx.store, &self.procs[0]);
 			let Some(vp) = self.k.spawned.iter_mut().find(|p| p.vpid == vpid) else {
@@ -2114,17 +2117,22 @@ impl Shell {
 		}
 		self.procs.append(&mut self.k.spawned);
 		self.apply_settled(cx.host);
+		let mut flushing = None;
 		let mut i = 0;
 		while i < self.procs.len() {
 			let p = &self.procs[i];
 			// A subshell exits only once its code and queued output are done,
 			// and a job's once the host forwarded what it wrote.
-			if p.transient
-				&& !p.has_work()
-				&& self.k.units.get(&p.vpid).is_none_or(|unit| {
+			if p.transient && !p.has_work() {
+				if let Some(unit) = self.k.units.get(&p.vpid) {
+					let wakes = self.k.ctl.wakes();
 					let mut tcx = std::task::Context::from_waker(&self.k.waker);
-					cx.host.poll_unit_output(unit.token, &mut tcx).is_ready()
-				}) {
+					if cx.host.poll_unit_output(unit.token, &mut tcx).is_pending() {
+						flushing.get_or_insert(wakes);
+						i += 1;
+						continue;
+					}
+				}
 				let p = self.procs.remove(i);
 				self.k.trace_sources.remove(&p.vpid);
 				self.k.trace_unit_origins.remove(&p.vpid);
@@ -2142,6 +2150,7 @@ impl Shell {
 				i += 1;
 			}
 		}
+		flushing
 	}
 
 	/// Write the OS pids jobs settled on during the turn

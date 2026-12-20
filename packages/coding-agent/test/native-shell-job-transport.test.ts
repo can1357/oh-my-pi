@@ -102,6 +102,38 @@ it.skipIf(process.platform === "win32")(
 	15_000,
 );
 
+it("keeps waited children's output in the settled background group's stream", async () => {
+	using dir = TempDir.createSync("omp-nested-job-");
+	const shell = new Shell();
+	const settled = Promise.withResolvers<ShellJobEvent>();
+	shell.onJobEvent((error, event) => {
+		if (error) settled.reject(error);
+		else if (event.kind === "settled") settled.resolve(event);
+	});
+	try {
+		// Hold the first child across the run boundary; start the second after it.
+		const { jobs } = await shell.run({
+			cwd: dir.path(),
+			observeJobs: true,
+			command: `(
+				(until test -e go; do sleep 0.01; done; echo first) &
+				wait
+				(echo second >&2 & wait) &
+				wait
+				echo done
+			) &`,
+		});
+		await Bun.write(dir.join("go"), "");
+		expect(jobs).toHaveLength(1);
+		const { token } = jobs[0];
+		expect(await settled.promise).toMatchObject({ token, exit: { status: 0 }, children: [] });
+		expect(shell.jobStreams(token)?.read(0)?.data.toString()).toBe("first\nsecond\ndone\n");
+		shell.releaseJob(token);
+	} finally {
+		shell.onJobEvent(null);
+	}
+});
+
 it("does not publish an in-command wait as a new shell job", async () => {
 	const shell = new Shell();
 	const result = await shell.run({ command: "(exit 8) & wait $!", observeJobs: true, jobLimit: 1 });

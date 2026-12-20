@@ -552,8 +552,10 @@ pub struct UnitStart<'a> {
 	pub job:      JobId,
 	pub text:     &'a BStr,
 	pub detached: bool,
-	pub std_out:  bool,
-	pub std_err:  bool,
+	/// Inherited output descriptors a capture would replace. These may
+	/// already lead to the enclosing background job's capture.
+	pub std_out:  Option<&'a FdRef>,
+	pub std_err:  Option<&'a FdRef>,
 }
 
 /// Replacements for inherited output descriptors.
