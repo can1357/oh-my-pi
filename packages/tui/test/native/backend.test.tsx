@@ -4,7 +4,6 @@ import {
 	createSurface,
 	For,
 	type JSXNode,
-	type KeyEvent,
 	type Reveal,
 	type ScrollRequest,
 	Show,
@@ -18,7 +17,12 @@ import {
 } from "@oh-my-pi/pi-tui";
 import { CONPTY_CHUNK_BYTES } from "@oh-my-pi/pi-tui/driver/output/sink";
 import { parseTspApc } from "@oh-my-pi/pi-tui/native/apc";
-import { NativeBackend, RESYNC_INTERVAL_MS, STALLED_ACK_MS } from "@oh-my-pi/pi-tui/native/backend";
+import {
+	NativeBackend,
+	type NativeBackendOptions,
+	RESYNC_INTERVAL_MS,
+	STALLED_ACK_MS,
+} from "@oh-my-pi/pi-tui/native/backend";
 import { registerBlob } from "@oh-my-pi/pi-tui/native/blobs";
 import { installNativeStylesheet } from "@oh-my-pi/pi-tui/native/stylesheets";
 import { BLOB_REPLY_MS, TspConnection } from "@oh-my-pi/pi-tui/native/connection";
@@ -62,7 +66,7 @@ afterEach(() => {
 async function mount(
 	template: () => SurfaceTemplate,
 	options: FakeTernOptions = {},
-	onKey?: (key: KeyEvent) => boolean,
+	backendOptions: Partial<NativeBackendOptions> = {},
 ): Promise<Harness> {
 	const tern = new FakeTern(options);
 	const clock = new ManualClock();
@@ -70,7 +74,7 @@ async function mount(
 	tern.pump();
 	const connection = (await pending)!;
 	const surface = createSurface(template);
-	const backend = new NativeBackend({ surface, id: "s:t", onKey });
+	const backend = new NativeBackend({ surface, id: "s:t", ...backendOptions });
 	let seen = 0;
 	const h: Harness = {
 		tern,
@@ -1243,6 +1247,18 @@ describe("native pacing and transport", () => {
 		expect(h.doc().shape("main")).toEqual([{ k: "text", p: { text: "latest" } }]);
 	});
 
+	it("opens a held surface at once but sends its document only once released, whole", async () => {
+		const text = signal("welcome");
+		const h = await mount(() => ({ main: <text>{text}</text> }), {}, { held: true });
+		h.run(() => text.set("resumed transcript"));
+		expect(h.tern.sent("o")).toEqual([{ id: "s:t", mode: "inline" }]);
+		expect(h.frames()).toBe(0);
+		h.backend.release();
+		h.settle();
+		expect(h.frames()).toBe(1);
+		expect(h.doc().shape("main")).toEqual([{ k: "text", p: { text: "resumed transcript" } }]);
+	});
+
 	it("describes the surface again in place when the terminal loses a frame, at most once an interval", async () => {
 		const text = signal("streamed");
 		const h = await mount(() => ({ main: <text>{text}</text> }));
@@ -1723,7 +1739,7 @@ describe("native events", () => {
 				),
 			}),
 			{},
-			key => (global.push(key.id), true),
+			{ onKey: key => (global.push(key.id), true) },
 		);
 		h.tern.event({ ev: "focus", sf: "s:t", id: "dock/0/0" });
 		h.tern.pump();

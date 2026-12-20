@@ -830,9 +830,14 @@ async function runInteractiveMode(
 		if (setupWizard && setupScenes.length > 0) await setupWizard.runSetupWizard(mode, setupScenes);
 
 		const checkedVersionPromise = versionCheckPromise.catch(() => undefined);
-		await logger.time("InteractiveMode.renderInitialMessages", () =>
-			mode.renderInitialMessages({ preserveExistingChat: true }),
-		);
+		try {
+			await logger.time("InteractiveMode.renderInitialMessages", () =>
+				mode.renderInitialMessages({ preserveExistingChat: true }),
+			);
+		} finally {
+			// The resumed transcript is drawn: a pane Tern woke from hibernation shows it in place of the frozen one.
+			mode.shell.host?.releaseFirstFrame();
+		}
 		const notifyNewVersion = (newVersion: string): void => {
 			if (cfgStartupCheckUpdate.get(settings)) mode.showNewVersionNotification(newVersion);
 		};
