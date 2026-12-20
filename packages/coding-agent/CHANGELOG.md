@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added `task.capEffortAtParent` (default on): turn it off to let subagents think at their own configured level, above the agent that spawned them, so a lead at `medium` can run a worker whose role is set to `:xhigh` ([#23614](https://github.com/can1357/oh-my-pi/pull/23614) by [@turgaybulut](https://github.com/turgaybulut)).
+
 ### Fixed
 
 - `--model <role>`, where every model of the role is on a provider in `disabledProviders`, now starts on the first usable entry of the role's own `retry.fallbackChains` chain (`default`'s for a role with none), with a notice that names the disabled provider and the model started. Before, the launch exited for a provider listed in models.yml; for a provider an extension registers, the session started on another provider's model whose id contains the role's name (`review` in a `…-preview-…` id), or with no model when no id did. Entries on a disabled provider are skipped, and the role's effort carries over. With no chain, an empty one or no usable entry, the role is still refused, and the launch's exit or the session's notice names the provider. A bare role name whose models are all disabled is no longer matched to another model whose id contains it: `--models review` and a warm task revive now refuse it instead. `--models` and task spawns do not start on the role's chain. The startup notice for a selector whose models are all on a disabled provider (`--models @review`, a subagent's model, an SDK caller's `modelPattern`) now names the provider instead of `Model … not found` ([#23635](https://github.com/can1357/oh-my-pi/pull/23635) by [@sjawhar](https://github.com/sjawhar)).

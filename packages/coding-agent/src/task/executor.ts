@@ -202,6 +202,7 @@ import {
 	cfgTaskMaxRecursionDepth,
 	cfgTaskAgentAdvisor,
 	cfgTaskAgentAccountPools,
+	cfgTaskCapEffortAtParent,
 	cfgTaskEnableLsp,
 	cfgTaskPendingJobs,
 	type TaskPendingJobs,
@@ -5886,7 +5887,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 			// parent's effort runs at its floor instead of failing the spawn (see capEffortCeilingAtParent).
 			const taskCeiling =
 				options.effort !== undefined || options.perCallModelGrants ? taskEffortCeiling(settings) : undefined;
-			const parentThinking = options.parentThinkingLevel;
+			const parentThinking = cfgTaskCapEffortAtParent.get(settings) ? options.parentThinkingLevel : undefined;
 			const parentEffort =
 				parentThinking === ThinkingLevel.Off || parentThinking === ThinkingLevel.Inherit
 					? undefined
