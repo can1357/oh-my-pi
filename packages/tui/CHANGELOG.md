@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added the `dark-ink`, `dark-moss`, `dark-moonstone` and `dark-vellum` themes ([#23605](https://github.com/can1357/oh-my-pi/pull/23605) by [@Xytronix](https://github.com/Xytronix)).
+
 ## [19.8.5] - 2026-12-20
 
 ### Changed
