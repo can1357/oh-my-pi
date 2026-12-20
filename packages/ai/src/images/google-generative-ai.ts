@@ -12,51 +12,9 @@ interface GeminiPart {
 	inlineData?: { data?: string; mimeType?: string };
 }
 
-/** One `generateContent` response, or one chunk of its SSE stream. */
-export interface GeminiImageResponse {
-	candidates?: Array<{ content?: { parts?: GeminiPart[] }; finishReason?: string }>;
+interface GeminiResponse {
+	candidates?: Array<{ content?: { parts?: GeminiPart[] } }>;
 	usageMetadata?: UsageMetadata;
-}
-
-/** The user turn of a Gemini image request: reference images first, then the prompt. */
-export function geminiImageContents(request: ImageGenerationRequest): Array<{ role: "user"; parts: GeminiPart[] }> {
-	const inputImages = request.inputImages ?? [];
-	for (const image of inputImages) validateImageInput(image);
-	const parts: GeminiPart[] = inputImages.map(image => ({ inlineData: image }));
-	parts.push({ text: request.prompt });
-	return [{ role: "user", parts }];
-}
-
-/**
- * Collect images, text and usage from a response or its stream chunks: parts
- * within a response are separate paragraphs, chunks continue the same text,
- * and the last usage report stands.
- */
-export function geminiImageResult(responses: Iterable<GeminiImageResponse>): ImageGenerationResult {
-	const images: GeneratedImage[] = [];
-	let text = "";
-	let wireUsage: GeminiImageResponse["usageMetadata"];
-	for (const response of responses) {
-		const textParts: string[] = [];
-		for (const part of response.candidates?.flatMap(candidate => candidate.content?.parts ?? []) ?? []) {
-			if (part.text) textParts.push(part.text);
-			if (part.inlineData?.data && part.inlineData.mimeType) {
-				images.push({ data: part.inlineData.data, mimeType: part.inlineData.mimeType });
-			}
-		}
-		text += textParts.join("\n");
-		wireUsage = response.usageMetadata ?? wireUsage;
-	}
-	text = text.trim();
-	const usage = wireUsage ? mapGoogleUsage(wireUsage) : emptyUsage();
-	// `totalTokenCount` is optional on the wire, and mapGoogleUsage reports 0 without it.
-	if (wireUsage && !wireUsage.totalTokenCount) {
-		usage.totalTokens =
-			(wireUsage.promptTokenCount ?? 0) +
-			(wireUsage.candidatesTokenCount ?? 0) +
-			(wireUsage.thoughtsTokenCount ?? 0);
-	}
-	return { images, ...(text ? { text } : {}), usage };
 }
 
 export async function generateGoogleImage(
@@ -76,8 +34,12 @@ export async function generateGoogleImage(
 			? mapEffortToGoogleThinkingLevel(request.reasoning, model)
 			: undefined;
 	const fetchImpl = options.fetch ?? fetch;
+	const inputImages = request.inputImages ?? [];
+	for (const image of inputImages) validateImageInput(image);
+	const parts: GeminiPart[] = inputImages.map(image => ({ inlineData: image }));
+	parts.push({ text: request.prompt });
 	const body = {
-		contents: geminiImageContents(request),
+		contents: [{ role: "user", parts }],
 		generationConfig: {
 			responseModalities: ["IMAGE"],
 			...(imageConfig ? { imageConfig } : {}),
@@ -110,7 +72,7 @@ export async function generateGoogleImage(
 				);
 			}
 			try {
-				return JSON.parse(text) as GeminiImageResponse;
+				return JSON.parse(text) as GeminiResponse;
 			} catch (cause) {
 				throw new AIError.ProviderResponseError("Gemini image API returned malformed JSON", {
 					provider: model.provider,
@@ -121,5 +83,24 @@ export async function generateGoogleImage(
 		},
 		{ signal: options.signal },
 	);
-	return geminiImageResult([response]);
+	const responseParts = response.candidates?.flatMap(candidate => candidate.content?.parts ?? []) ?? [];
+	const images: GeneratedImage[] = [];
+	const textParts: string[] = [];
+	for (const part of responseParts) {
+		if (part.text) textParts.push(part.text);
+		if (part.inlineData?.data && part.inlineData.mimeType) {
+			images.push({ data: part.inlineData.data, mimeType: part.inlineData.mimeType });
+		}
+	}
+	const text = textParts.join("\n").trim();
+	const wireUsage = response.usageMetadata;
+	const usage = wireUsage ? mapGoogleUsage(wireUsage) : emptyUsage();
+	// `totalTokenCount` is optional on the wire, and mapGoogleUsage reports 0 without it.
+	if (wireUsage && !wireUsage.totalTokenCount) {
+		usage.totalTokens =
+			(wireUsage.promptTokenCount ?? 0) +
+			(wireUsage.candidatesTokenCount ?? 0) +
+			(wireUsage.thoughtsTokenCount ?? 0);
+	}
+	return { images, ...(text ? { text } : {}), usage };
 }
