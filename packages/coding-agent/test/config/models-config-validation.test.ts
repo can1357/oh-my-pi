@@ -71,6 +71,14 @@ describe("ModelsConfigSchema compat overrides", () => {
 });
 
 describe("ModelsConfigSchema model fields", () => {
+	test("accepts the native SubQ judgment API", () => {
+		const config = providerWith({
+			api: "subq-systemone",
+			models: [{ id: "subq-snap-latest", kind: "judge" }],
+		});
+		expect(ModelsConfigSchema(config)).not.toBeInstanceOf(OmpErrors);
+	});
+
 	test("accepts the cl100k tokenizer and rejects an unknown one", () => {
 		const config = (tokenizer: string) =>
 			providerWith({ models: [{ id: "legacy-gpt-4", api: "openai-completions", tokenizer }] });
@@ -146,6 +154,17 @@ describe("model kind must match its api", () => {
 			/modelOverrides\.x: kind "tts" does not match api "openai-images"/,
 		);
 		validate({ ...provider, modelOverrides: { "gpt-image-2": { kind: "image", api: "openai-images" } } })();
+		// An exact key's kind is checked against the api a matching wildcard key layers under it.
+		validate({
+			...provider,
+			modelOverrides: { "gpt-image-*": { api: "openai-speech" }, "gpt-image-2": { kind: "tts" } },
+		})();
+		expect(
+			validate({
+				...provider,
+				modelOverrides: { "gpt-image-*": { api: "openai-speech" }, "gpt-image-2": { kind: "embedding" } },
+			}),
+		).toThrow(/modelOverrides\.gpt-image-2: kind "embedding" does not match api "openai-speech"/);
 		// A built-in provider names no api in the file.
 		validateProviderConfiguration(
 			"openrouter",

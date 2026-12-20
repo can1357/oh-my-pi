@@ -454,7 +454,7 @@ export class ModelHubState {
 	#refreshingProviders = new Set<string>();
 	#scheduledRefreshes = new Map<string, Timer>();
 	#pendingCredentialRefreshes = new Set<string>();
-	#currentSelector: string | undefined;
+	readonly #currentSelector: ModelHubOptions["currentSelector"];
 	/** The opening freshness check is in flight (an empty scope shows as loading). */
 	#catalogRefreshing = false;
 	/** The open Ctrl+R / Ctrl+N form; it replaces the body until saved or cancelled. */
@@ -608,7 +608,7 @@ export class ModelHubState {
 	}
 
 	get currentSelector(): string | undefined {
-		return this.#currentSelector;
+		return this.#currentSelector?.();
 	}
 
 	get catalogRefreshing(): boolean {
@@ -746,7 +746,7 @@ export class ModelHubState {
 		return [ThinkingLevel.Inherit, ThinkingLevel.Off, AUTO_THINKING, ...getSupportedEfforts(model)];
 	}
 
-	/** What `t` on a role row edits: the role's model in its persisted scope; undefined when inert. */
+	/** `t` edits the effective model, except in project mode where it targets the persisted scope. */
 	roleThinkingTarget(role: string): { item: ModelBrowserItem; scope?: ModelRoleSelectionScope } | undefined {
 		const assignment = this.#roles[role];
 		if (!assignment) return undefined;
@@ -1449,7 +1449,7 @@ export class ModelHubState {
 		);
 	}
 
-	/** Persist `role → item` (keeping a still-supported thinking level), then offer its thinking levels. */
+	/** Assign `role → item` (keeping a still-supported thinking level), then offer its thinking levels. */
 	#assignRole(item: ModelBrowserItem, role: string, returnToRoles: boolean, scope?: ModelRoleSelectionScope): void {
 		if (!this.#allowJudgeModel(item.model, role)) return;
 		if (this.source.modelRoleStorage === "project" && scope === undefined) {
@@ -1500,22 +1500,24 @@ export class ModelHubState {
 	/** The roles `item` can fill (in each storage scope), then its fallback chains. */
 	#openRoleStrip(item: ModelBrowserItem): void {
 		const chips: StripChip[] = [];
-		const scopedStorage = this.source.modelRoleStorage === "project";
-		const scopes: readonly ModelRoleSelectionScope[] = scopedStorage ? ["project", "global"] : ["global"];
+		const storage = this.source.modelRoleStorage;
+		const scopes: readonly (ModelRoleSelectionScope | undefined)[] =
+			storage === "project" ? ["project", "global"] : [storage === "global" ? "global" : undefined];
 		for (const role of this.visibleRoleIds()) {
 			const info = this.source.getRoleInfo(role);
 			if (!info.accepts(item.model)) continue;
 			const assignment = this.#roles[role];
+			const roleLabel = (info.tag ?? info.name ?? role).toLowerCase();
 			for (const scope of scopes) {
-				const model = scopedStorage
-					? this.#roleForScope(role, scope).model
-					: assignment && !assignment.autoSelected
-						? assignment.model
-						: undefined;
+				const model =
+					storage === "project" && scope
+						? this.#roleForScope(role, scope).model
+						: assignment && !assignment.autoSelected
+							? assignment.model
+							: undefined;
 				const here = !!model && model.provider === item.model.provider && model.id === item.model.id;
-				const roleLabel = (info.tag ?? info.name ?? role).toLowerCase();
 				chips.push({
-					label: scopedStorage ? `${scope} ${roleLabel}` : roleLabel,
+					label: storage === "global" ? roleLabel : `${scope ?? "session"} ${roleLabel}`,
 					role,
 					scope,
 					action: here ? "unassign" : "assign",

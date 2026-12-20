@@ -114,9 +114,9 @@ impl Interp<'_> {
 			if direct { continue; }
 			let directory = self.stringify(&value)?;
 			let directory = directory.to_string_lossy();
-			let display = if directory.is_empty() { name.to_owned() } else if directory.ends_with('/') {
-				format!("{directory}{name}")
-			} else { format!("{directory}/{name}") };
+			let display: std::borrow::Cow<str> = if directory.is_empty() { name.into() } else if directory.ends_with('/') {
+				format!("{directory}{name}").into()
+			} else { format!("{directory}/{name}").into() };
 			if let Some(src) = open(self, &display) { return Ok(Some(src)); }
 		}
 		Ok(None)

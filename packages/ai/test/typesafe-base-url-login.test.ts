@@ -2,7 +2,7 @@ import { expect, it } from "bun:test";
 import { withEnv } from "./helpers";
 import { expectBearerProbe, loginAttempt } from "./helpers/uai9";
 
-const endpoint = "https://cloud.stencil.so";
+const endpoint = "https://typesafe.example.test";
 
 it.each([
 	[`${endpoint}/`, endpoint],

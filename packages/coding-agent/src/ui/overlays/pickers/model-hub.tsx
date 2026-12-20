@@ -592,9 +592,10 @@ function hubProps(hub: ModelHubState): TspPickerProps {
 					: assigning.index === null
 						? "Adding fallback for"
 						: "Replacing fallback of";
+			const scope = assigning.kind === "role" && hub.source.modelRoleStorage === "session" ? " (this session)" : "";
 			return [
 				{ t: `${verb} ` },
-				{ s: "strong", t: info.tag ?? info.name ?? assigning.role },
+				{ s: "strong", t: `${info.tag ?? info.name ?? assigning.role}${scope}` },
 				...(judge ? [{ s: "muted", t: ` · ${judge.text}` }] : []),
 			];
 		}
@@ -610,16 +611,21 @@ function hubProps(hub: ModelHubState): TspPickerProps {
 				{ s: "muted", t: `F6 manages access at ${manageUrl}` },
 			];
 		}
-		const presets = rolesView ? hub.presets() : undefined;
-		if (presets && presets.names.length > 0)
+		if (!rolesView) return hub.scoped ? "--models scope" : undefined;
+		const roleHint =
+			hub.source.modelRoleStorage === "session"
+				? `Role edits: this session${hub.scoped ? " · --models scope" : ""}`
+				: hub.scoped
+					? "--models scope"
+					: "Cleared roles fall back to auto-selection";
+		const presets = hub.presets();
+		if (presets.names.length > 0)
 			return [
 				{ s: "muted", t: "Preset " },
 				presets.active ? { s: "strong", t: presets.active } : { s: "muted", t: "custom" },
-				{ s: "muted", t: hub.scoped ? " · --models scope" : " · Cleared roles fall back to auto-selection" },
+				{ s: "muted", t: ` · ${roleHint}` },
 			];
-		if (hub.scoped) return "--models scope";
-		if (rolesView) return "Cleared roles fall back to auto-selection";
-		return undefined;
+		return roleHint;
 	};
 	const base: TspPickerProps = {
 		title: "Models",

@@ -17,6 +17,7 @@ import { getProviderDefinition } from "@oh-my-pi/pi-ai/registry";
 import { getEnvApiKey } from "@oh-my-pi/pi-ai/env-api-key";
 import { OAuthRefreshUnavailableError } from "@oh-my-pi/pi-ai/error";
 import { serviceTierOffersByAccount } from "@oh-my-pi/pi-ai/types";
+import { wrapFetchForProxy } from "@oh-my-pi/pi-ai/utils/proxy";
 import type {
 	Api,
 	Context,
@@ -102,6 +103,7 @@ import { toModelSpec } from "@oh-my-pi/pi-catalog/provider-models/bundled-refere
 import { withThinkingCapability } from "@oh-my-pi/pi-catalog/thinking-capability";
 import { apiServesKind, modelKind, type ModelKind } from "@oh-my-pi/pi-catalog/types";
 import { isOfficialCodexApiUrl } from "@oh-my-pi/pi-catalog/wire/codex";
+import { STENCIL_PROVIDER, stencilCloudOriginOverride } from "@oh-my-pi/pi-catalog/wire/stencil-cloud";
 import { getAgentDir, isBunTestRuntime, logger, wrapFetchForExtraCa } from "@oh-my-pi/pi-utils";
 import { groupModelCandidates, resolveProviderModelReference } from "../config/model-resolver";
 import { generateCodexAttestation } from "../live/attestation";
@@ -1294,7 +1296,7 @@ export class ModelRegistry {
 			const headers: Record<string, string> = { ...(await resolveConfigHeaders(target.headers)) };
 			const apiKey = await this.getApiKeyForProvider(provider);
 			if (isDiscoveryBearerApiKey(apiKey)) headers.Authorization = `Bearer ${apiKey}`;
-			const detection = await probeEndpointType(this.#fetch, target.baseUrl, headers);
+			const detection = await probeEndpointType(this.#discoveryFetch(provider), target.baseUrl, headers);
 			if (!detection) return false;
 			writeEndpointTypeDetection(provider, target.baseUrl, detection, this.#cacheDbPath);
 			if (detection.type === undefined) return false;
@@ -1508,8 +1510,9 @@ export class ModelRegistry {
 			if (
 				disabledProviders.has(providerId) ||
 				configuredDiscoveryProviders.has(providerId) ||
-				(this.#runtimeProviderOverrides.get(providerId)?.transport ??
-					this.#providerOverrides.get(providerId)?.transport) === "pi-native"
+				(providerId !== STENCIL_PROVIDER &&
+					(this.#runtimeProviderOverrides.get(providerId)?.transport ??
+						this.#providerOverrides.get(providerId)?.transport) === "pi-native")
 			) {
 				launch?.hits.delete(providerId);
 				continue;
@@ -1861,12 +1864,12 @@ export class ModelRegistry {
 			discoveryConfig.discovery.type === "lm-studio"
 				? await discoverLmStudioModelRuntimeMetadata(
 						requestModel,
-						this.#nonResolvingDiscoveryContext(),
+						this.#nonResolvingDiscoveryContext(model.provider),
 						discoveryConfig.discovery.timeoutMs,
 					)
 				: await discoverLlamaCppModelRuntimeMetadata(
 						requestModel,
-						this.#nonResolvingDiscoveryContext(),
+						this.#nonResolvingDiscoveryContext(model.provider),
 						discoveryConfig.discovery.timeoutMs,
 					);
 		if (runtimeMetadata === undefined) {
@@ -2112,6 +2115,12 @@ export class ModelRegistry {
 		this.#keylessProviders = keylessProviders;
 		this.#discoverableProviders = discoverableProviders;
 		this.#customModelOverlays = customModels;
+		// Cold startup can select bundled rows before Stencil discovery runs.
+		const stencilOrigin = stencilCloudOriginOverride();
+		const stencilOverride = overrides.get(STENCIL_PROVIDER);
+		if (stencilOrigin && !stencilOverride?.baseUrl) {
+			overrides.set(STENCIL_PROVIDER, { ...stencilOverride, baseUrl: stencilOrigin, baseUrlApis: undefined });
+		}
 		this.#providerOverrides = this.#internProviderOverrides(overrides);
 		this.#modelOverrides = modelOverrides;
 
@@ -2323,7 +2332,7 @@ export class ModelRegistry {
 		const cachedStandardModels = this.#getCachedStandardModels(providerFilter);
 		let bundled = this.#applyHardcodedModelPolicies(this.#loadBuiltInModels(this.#providerOverrides, providerFilter));
 		if (this.#cachedAuthoritativeProviders.size > 0) {
-			bundled = dropProviderModels(bundled, this.#cachedAuthoritativeProviders, { kind: "chat" });
+			bundled = dropProviderModels(bundled, this.#cachedAuthoritativeProviders, "roster");
 		}
 		return this.#mergeResolvedModels(bundled, cachedStandardModels);
 	}
@@ -2512,7 +2521,7 @@ export class ModelRegistry {
 			? this.#mergeResolvedModels(prewarmedStandard, this.#cachedDiscoverableModels)
 			: this.#composeCachedBaseModels(providerFilter);
 		if (this.#runtimeAuthoritativeProviders.size > 0) {
-			resolvedDefaults = dropProviderModels(resolvedDefaults, this.#runtimeAuthoritativeProviders, { kind: "chat" });
+			resolvedDefaults = dropProviderModels(resolvedDefaults, this.#runtimeAuthoritativeProviders, "roster");
 		}
 		return this.#mergeResolvedModels(
 			resolvedDefaults,
@@ -3731,7 +3740,7 @@ export class ModelRegistry {
 			);
 		}
 		if (authoritativeProviders.size > 0) {
-			baseModels = dropProviderModels(baseModels, authoritativeProviders, { kind: "chat" });
+			baseModels = dropProviderModels(baseModels, authoritativeProviders, "roster");
 		}
 		this.#baseModels = this.#mergeResolvedModels(baseModels, discoveredModels);
 		this.#unprojectedModels = this.#projectBaseModels(this.#baseModels);
@@ -3993,7 +4002,7 @@ export class ModelRegistry {
 				const requestConfig = { ...providerConfig, headers: resolvedHeaders };
 				const models = this.#applyProviderModelOverrides(
 					providerId,
-					await discoverModelsByProviderType(requestConfig, this.#discoveryContext()),
+					await discoverModelsByProviderType(requestConfig, this.#discoveryContext(providerId)),
 				);
 				this.#lastDiscoveryWarnings.delete(providerId);
 				return models.map(toModelSpec);
@@ -4072,9 +4081,17 @@ export class ModelRegistry {
 		};
 	}
 
-	#discoveryContext(): DiscoveryContext {
+	/**
+	 * Fetch for one provider's discovery requests: honors `PI_PROXY_<PROVIDER>` (then
+	 * `PI_PROXY`) the same way the provider's inference transport does.
+	 */
+	#discoveryFetch(provider: string): FetchImpl {
+		return wrapFetchForProxy(this.#fetch, provider);
+	}
+
+	#discoveryContext(provider: string): DiscoveryContext {
 		return {
-			fetch: this.#fetch,
+			fetch: this.#discoveryFetch(provider),
 			getBearerApiKeyResolver: async provider => {
 				const apiKey = await this.getApiKeyForProvider(provider);
 				if (!isDiscoveryBearerApiKey(apiKey)) {
@@ -4085,9 +4102,9 @@ export class ModelRegistry {
 		};
 	}
 
-	#nonResolvingDiscoveryContext(): DiscoveryContext {
+	#nonResolvingDiscoveryContext(provider: string): DiscoveryContext {
 		return {
-			fetch: this.#fetch,
+			fetch: this.#discoveryFetch(provider),
 			getBearerApiKeyResolver: async () => undefined,
 		};
 	}
@@ -4131,8 +4148,20 @@ export class ModelRegistry {
 			configuredDiscoveryProviders,
 			credentialScoped,
 		);
+		const replaceRuntimeProviders = new Set<string>();
+		// With the last pass credential gone, there is no manager to return a
+		// replacement roster. Drop the old workspace's layer rather than keeping Max.
+		if (
+			(!providerFilter || providerFilter.has(STENCIL_PROVIDER)) &&
+			!configuredDiscoveryProviders.has(STENCIL_PROVIDER) &&
+			this.#providerDiscoveryStates.has(STENCIL_PROVIDER) &&
+			!managerOptions.some(options => options.providerId === STENCIL_PROVIDER)
+		) {
+			this.#providerDiscoveryStates.delete(STENCIL_PROVIDER);
+			replaceRuntimeProviders.add(STENCIL_PROVIDER);
+		}
 		if (managerOptions.length === 0) {
-			return { models: [], authoritativeProviders: new Set(), replaceRuntimeProviders: new Set() };
+			return { models: [], authoritativeProviders: new Set(), replaceRuntimeProviders };
 		}
 		const writesBefore = getModelCacheWriteStats();
 		// A provider with multiple managers (e.g. special discovery plus an
@@ -4189,7 +4218,6 @@ export class ModelRegistry {
 			});
 		}
 		const authoritativeProviders = new Set<string>();
-		const replaceRuntimeProviders = new Set<string>();
 		const models: Model<Api>[] = [];
 		for (const discovery of discoveries) {
 			models.push(...discovery.models);
@@ -4282,18 +4310,12 @@ export class ModelRegistry {
 		descriptor: ProviderDescriptor,
 		apiKey: string | undefined,
 	): ModelManagerOptions<Api> {
-		// Residency belongs to the token selected for discovery, not another
-		// stored account that happens to appear first in the pool.
-		const identity = getOAuthCredentialsForProvider(this.authStorage, descriptor.providerId).find(
-			credential => credential.access === apiKey,
-		);
 		const discoveryConfig = {
 			apiKey: isDiscoveryBearerApiKey(apiKey) ? apiKey : undefined,
 			baseUrl: this.#descriptorBaseUrl(descriptor.providerId),
-			fetch: this.#fetch,
-			region: identity?.region,
-			inferenceRegion: identity?.inferenceRegion,
-			orgId: identity?.orgId,
+			fetch: this.#discoveryFetch(descriptor.providerId),
+			// The models.dev catalog is shared across providers: one provider's proxy must not carry it.
+			catalogFetch: this.#fetch,
 		};
 		const preparedConfig =
 			getProviderDefinition(descriptor.providerId)?.prepareModelDiscovery?.(discoveryConfig) ?? discoveryConfig;
@@ -4330,7 +4352,7 @@ export class ModelRegistry {
 								})) ?? null
 							);
 						},
-						fetch: this.#fetch,
+						fetch: this.#discoveryFetch("kiro"),
 					}),
 			},
 			{
@@ -4354,13 +4376,13 @@ export class ModelRegistry {
 							baseUrl: officialCredential ? undefined : configuredBaseUrl,
 							resolveAccounts: () =>
 								resolveOAuthDiscoveryAccounts(this.authStorage, "openai-codex", accessToken),
-							fetch: this.#fetch,
+							fetch: this.#discoveryFetch("openai-codex"),
 						});
 					}
 					return openaiCodexModelManagerOptions({
 						baseUrl: configuredBaseUrl,
 						resolveAccounts: async () => [{ accessToken }],
-						fetch: this.#fetch,
+						fetch: this.#discoveryFetch("openai-codex"),
 					});
 				},
 			},
@@ -4429,16 +4451,20 @@ export class ModelRegistry {
 			if (!gateway || disabledProviders.has(providerId) || configuredDiscoveryProviders.has(providerId)) continue;
 			if ((providerFilter && !providerFilter.has(providerId)) || this.#runtimeModelManagers.has(providerId))
 				continue;
-			const cacheProviderId = resolvePiNativeModelCacheProviderId(providerId, gateway);
-			// The same bearer the provider's pi-native streams carry.
-			const apiKey = await this.#resolveBuiltInDiscoveryApiKey(providerId, strategy, cacheProviderId, true);
+			const configuredScope =
+				providerId === STENCIL_PROVIDER ? undefined : resolvePiNativeModelCacheProviderId(providerId, gateway);
+			// Stencil's gateway roster includes workspace entitlements. Resolve the
+			// bearer before naming its cache, just like direct pass discovery.
+			const apiKey = await this.#resolveBuiltInDiscoveryApiKey(providerId, strategy, configuredScope, true);
 			options.push(
 				piNativeModelManagerOptions({
 					providerId,
 					baseUrl: gateway.baseUrl,
 					apiKey: isAuthenticated(apiKey) ? apiKey : undefined,
-					cacheProviderId,
-					fetch: this.#fetch,
+					cacheProviderId:
+						configuredScope ??
+						resolvePiNativeModelCacheProviderId(providerId, { baseUrl: gateway.baseUrl, apiKey }),
+					fetch: this.#discoveryFetch(providerId),
 				}),
 			);
 		}
@@ -4492,7 +4518,7 @@ export class ModelRegistry {
 				const models = await discover({
 					accounts,
 					baseUrl: this.#descriptorBaseUrl(providerId),
-					fetch: this.#fetch,
+					fetch: this.#discoveryFetch(providerId),
 				});
 				return models && [...models];
 			},
@@ -4675,7 +4701,7 @@ export class ModelRegistry {
 					override.apiKey,
 				)
 			: entry.resolveHeaders;
-		entry.baseUrl = resolveProviderBaseUrl(entry.api, entry.baseUrl, override);
+		entry.baseUrl = resolveProviderBaseUrl(entry, entry.baseUrl, override);
 		entry.headers = changesHeaders || entry.resolveHeaders ? undefined : entry.headers;
 		entry.resolveHeaders = resolveHeaders;
 		if (override.transport !== undefined) entry.transport = override.transport;

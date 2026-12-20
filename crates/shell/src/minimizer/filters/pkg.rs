@@ -2,7 +2,10 @@
 
 use std::{collections::HashSet, fmt::Write as _};
 
-use crate::minimizer::{MinimizerCtx, MinimizerOutput, primitives};
+use crate::{
+	ascii::{contains_ignore_case, starts_with_ignore_case},
+	minimizer::{MinimizerCtx, MinimizerOutput, primitives},
+};
 const PACKAGE_TREE_HEAD_LINES: usize = 80;
 
 #[must_use]
@@ -121,8 +124,9 @@ fn success_up_to_date_short_circuit(ctx: &MinimizerCtx<'_>, cleaned: &str) -> Op
 	if ctx.program == "poetry"
 		&& matches!(ctx.subcommand, Some("install" | "lock" | "update"))
 		&& cleaned.lines().any(|line| {
-			let lower = line.trim().to_ascii_lowercase();
-			lower.starts_with("no dependencies to install or update") || lower == "no changes."
+			let line = line.trim();
+			starts_with_ignore_case(line, "no dependencies to install or update")
+				|| line.eq_ignore_ascii_case("no changes.")
 		}) {
 		return Some("ok (up to date)");
 	}
@@ -141,8 +145,8 @@ fn success_up_to_date_short_circuit(ctx: &MinimizerCtx<'_>, cleaned: &str) -> Op
 		&& matches!(ctx.subcommand, Some("sync" | "add" | "remove"))
 		&& !uv_has_actionable_diagnostic(cleaned)
 		&& cleaned.lines().any(|line| {
-			let lower = line.trim().to_ascii_lowercase();
-			lower.starts_with("audited ") && lower.contains("package")
+			let line = line.trim();
+			starts_with_ignore_case(line, "audited ") && contains_ignore_case(line, "package")
 		}) {
 		return Some("ok (up to date)");
 	}
@@ -157,8 +161,9 @@ fn success_up_to_date_short_circuit(ctx: &MinimizerCtx<'_>, cleaned: &str) -> Op
 /// 'success'/'complete', which would suppress the short-circuit on every no-op.
 fn uv_has_actionable_diagnostic(cleaned: &str) -> bool {
 	cleaned.lines().any(|line| {
-		let lower = line.to_ascii_lowercase();
-		lower.contains("warning") || lower.contains("error") || lower.contains("failed")
+		primitives::with_ascii_lowercase(line, |lower| {
+			lower.contains("warning") || lower.contains("error") || lower.contains("failed")
+		})
 	})
 }
 
@@ -172,6 +177,7 @@ fn strip_package_noise(ctx: &MinimizerCtx<'_>, input: &str, exit_code: i32) -> S
 	// 'audited N packages' strip cannot eat the combined 'added…audited'
 	// summary.
 	let mut kept_install_summary = false;
+	let mut lower_buf = String::new();
 	for line in input.lines() {
 		let trimmed = line.trim();
 		if trimmed.is_empty() {
@@ -182,8 +188,9 @@ fn strip_package_noise(ctx: &MinimizerCtx<'_>, input: &str, exit_code: i32) -> S
 			continue;
 		}
 		previous_blank = false;
+		let lower = primitives::lower_into(&mut lower_buf, trimmed);
 
-		if is_js_program(ctx.program) && is_js_install_summary(&trimmed.to_ascii_lowercase()) {
+		if is_js_program(ctx.program) && is_js_install_summary(lower) {
 			if kept_install_summary {
 				continue;
 			}
@@ -193,7 +200,7 @@ fn strip_package_noise(ctx: &MinimizerCtx<'_>, input: &str, exit_code: i32) -> S
 			continue;
 		}
 
-		if is_noise_line(ctx, trimmed, exit_code) {
+		if is_noise_line(ctx, trimmed, lower, exit_code) {
 			continue;
 		}
 		out.push_str(line.trim_end());
@@ -385,9 +392,8 @@ fn push_unique_row(rows: &mut Vec<String>, seen: &mut HashSet<String>, row: Stri
 	}
 }
 
-fn is_noise_line(ctx: &MinimizerCtx<'_>, line: &str, exit_code: i32) -> bool {
-	let lower = line.to_ascii_lowercase();
-
+/// `lower` is `line` ASCII-lowercased.
+fn is_noise_line(ctx: &MinimizerCtx<'_>, line: &str, lower: &str, exit_code: i32) -> bool {
 	// Strip: "found 0 vulnerabilities" (non-actionable success noise)
 	if lower.contains("found 0 vulnerabilities") {
 		return true;
@@ -413,31 +419,32 @@ fn is_noise_line(ctx: &MinimizerCtx<'_>, line: &str, exit_code: i32) -> bool {
 		return false;
 	}
 
-	if is_package_lock_command(ctx) && is_lock_summary_line(&lower) {
+	if is_package_lock_command(ctx) && is_lock_summary_line(lower) {
 		return false;
 	}
-	is_generic_progress(line, &lower)
-		|| is_js_package_noise(ctx.program, line, &lower)
-		|| is_python_package_noise(ctx, line, &lower)
-		|| is_ruby_php_brew_noise(ctx.program, line, &lower)
+	is_generic_progress(line, lower)
+		|| is_js_package_noise(ctx.program, line, lower)
+		|| is_python_package_noise(ctx, line, lower)
+		|| is_ruby_php_brew_noise(ctx.program, line, lower)
 }
 
 fn compact_package_lock_output(ctx: &MinimizerCtx<'_>, input: &str) -> String {
 	let mut out = String::new();
+	let mut lower_buf = String::new();
 	for line in input.lines() {
 		let trimmed = line.trim();
 		if trimmed.is_empty() {
 			continue;
 		}
-		let lower = trimmed.to_ascii_lowercase();
-		if is_lock_summary_line(&lower) {
+		let lower = primitives::lower_into(&mut lower_buf, trimmed);
+		if is_lock_summary_line(lower) {
 			out.push_str(trimmed);
 			out.push('\n');
 			continue;
 		}
-		if is_generic_progress(trimmed, &lower)
-			|| is_python_package_noise(ctx, trimmed, &lower)
-			|| is_js_package_noise(ctx.program, trimmed, &lower)
+		if is_generic_progress(trimmed, lower)
+			|| is_python_package_noise(ctx, trimmed, lower)
+			|| is_js_package_noise(ctx.program, trimmed, lower)
 		{
 			continue;
 		}
@@ -636,26 +643,28 @@ fn contains_audit_or_security_summary(input: &str) -> bool {
 }
 
 fn is_audit_or_security_summary(line: &str) -> bool {
-	let lower = line.to_ascii_lowercase();
 	// 'funding' deliberately excluded: funding nags are stripped as noise and
 	// must NOT bypass head_tail_cap. Real audit findings ('audit'/'vulnerab'/
 	// 'security') still trip the bypass.
-	lower.contains("audit")
-		|| lower.contains("audited")
-		|| lower.contains("vulnerab")
-		|| lower.contains("security")
+	primitives::with_ascii_lowercase(line, |lower| {
+		lower.contains("audit")
+			|| lower.contains("audited")
+			|| lower.contains("vulnerab")
+			|| lower.contains("security")
+	})
 }
 
 fn is_error_or_summary(line: &str) -> bool {
-	let lower = line.to_ascii_lowercase();
-	lower.contains("error")
-		|| lower.contains("failed")
-		|| lower.contains("warning")
-		|| lower.contains("vulnerab")
-		|| lower.contains("audited")
-		|| lower.contains("found ")
-		|| lower.contains("success")
-		|| lower.contains("complete")
+	primitives::with_ascii_lowercase(line, |lower| {
+		lower.contains("error")
+			|| lower.contains("failed")
+			|| lower.contains("warning")
+			|| lower.contains("vulnerab")
+			|| lower.contains("audited")
+			|| lower.contains("found ")
+			|| lower.contains("success")
+			|| lower.contains("complete")
+	})
 }
 
 #[cfg(test)]
