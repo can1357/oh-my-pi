@@ -95,6 +95,12 @@ for await (const _ of console) {}`,
 	return child;
 }
 
+async function killDaemonAndWaitForLeaseDisconnection(id: string): Promise<void> {
+	process.kill((await daemonClient()).welcome.daemon.pid, "SIGKILL");
+	await closeDaemonClient();
+	await waitForLeaseDisconnection(id);
+}
+
 async function waitForLeaseDisconnection(id: string): Promise<void> {
 	await waitFor(async () => {
 		{
@@ -340,9 +346,7 @@ describe("session lease bridge", () => {
 		expect(second).not.toBeNull();
 		let peerClaimed = false;
 		try {
-			process.kill((await daemonClient()).welcome.daemon.pid, "SIGKILL");
-			await closeDaemonClient();
-			await waitForLeaseDisconnection(id);
+			await killDaemonAndWaitForLeaseDisconnection(id);
 			const peer = await daemonClient();
 			daemon.track(peer.welcome.daemon.pid);
 			peerClaimed = await peer.call<boolean>(SESSION_LEASES_KIND, "claim", {
@@ -376,9 +380,7 @@ describe("session lease bridge", () => {
 		const release = storage.claimSession(id, dir.join("replica.jsonl"));
 		expect(release).not.toBeNull();
 		try {
-			process.kill((await daemonClient()).welcome.daemon.pid, "SIGKILL");
-			await closeDaemonClient();
-			await waitForLeaseDisconnection(id);
+			await killDaemonAndWaitForLeaseDisconnection(id);
 			const peer = await daemonClient();
 			daemon.track(peer.welcome.daemon.pid);
 			const params = { profile: getSessionsDir(), ids: [id] };
@@ -400,9 +402,7 @@ describe("session lease bridge", () => {
 		expect(managed).not.toBeNull();
 		let raw: (() => void) | null | undefined;
 		try {
-			process.kill((await daemonClient()).welcome.daemon.pid, "SIGKILL");
-			await closeDaemonClient();
-			await waitForLeaseDisconnection(id);
+			await killDaemonAndWaitForLeaseDisconnection(id);
 			raw = storage.claimSession(id, dir.join("managed.jsonl"));
 			expect(raw).not.toBeNull();
 			const peer = await daemonClient();
@@ -431,9 +431,7 @@ describe("session lease bridge", () => {
 				manager.appendMessage({ role: "user", content: "before", timestamp: 1 });
 				await manager.flush();
 				const originalBytes = fs.readFileSync(original);
-				process.kill((await daemonClient()).welcome.daemon.pid, "SIGKILL");
-				await closeDaemonClient();
-				await waitForLeaseDisconnection(id);
+				await killDaemonAndWaitForLeaseDisconnection(id);
 				const peer = await daemonClient();
 				daemon.track(peer.welcome.daemon.pid);
 				expect(
@@ -512,9 +510,7 @@ describe("session lease bridge", () => {
 			using staging = pauseFirstStaging(dir);
 			const rewrite = manager.rewriteEntries();
 			await staging.ready;
-			process.kill((await daemonClient()).welcome.daemon.pid, "SIGKILL");
-			await closeDaemonClient();
-			await waitForLeaseDisconnection(id);
+			await killDaemonAndWaitForLeaseDisconnection(id);
 			const peer = await daemonClient();
 			daemon.track(peer.welcome.daemon.pid);
 			expect(
@@ -590,9 +586,7 @@ describe("session lease bridge", () => {
 				(error: unknown) => error,
 			);
 			await waitFor(() => fs.existsSync(targetSessions), "relocation target creation");
-			process.kill((await daemonClient()).welcome.daemon.pid, "SIGKILL");
-			await closeDaemonClient();
-			await waitForLeaseDisconnection(id);
+			await killDaemonAndWaitForLeaseDisconnection(id);
 			const peer = await daemonClient();
 			daemon.track(peer.welcome.daemon.pid);
 			expect(
@@ -645,9 +639,7 @@ describe("session lease bridge", () => {
 				(error: unknown) => error,
 			);
 			await readStarted.promise;
-			process.kill((await daemonClient()).welcome.daemon.pid, "SIGKILL");
-			await closeDaemonClient();
-			await waitForLeaseDisconnection(id);
+			await killDaemonAndWaitForLeaseDisconnection(id);
 			const peer = await daemonClient();
 			daemon.track(peer.welcome.daemon.pid);
 			expect(
@@ -737,9 +729,7 @@ describe("session lease bridge", () => {
 				(error: unknown) => error,
 			);
 			await artifactStarted.promise;
-			process.kill((await daemonClient()).welcome.daemon.pid, "SIGKILL");
-			await closeDaemonClient();
-			await waitForLeaseDisconnection(id);
+			await killDaemonAndWaitForLeaseDisconnection(id);
 			const peer = await daemonClient();
 			daemon.track(peer.welcome.daemon.pid);
 			expect(
@@ -783,9 +773,7 @@ describe("session lease bridge", () => {
 			await staging.ready;
 			const move = manager.moveTo(dir.join("first-publish-cwd"), dir.join("first-publish-sessions"));
 			await waitFor(() => fs.existsSync(dir.join("first-publish-sessions")), "relocation target creation");
-			process.kill((await daemonClient()).welcome.daemon.pid, "SIGKILL");
-			await closeDaemonClient();
-			await waitForLeaseDisconnection(id);
+			await killDaemonAndWaitForLeaseDisconnection(id);
 			const peer = await daemonClient();
 			daemon.track(peer.welcome.daemon.pid);
 			expect(
@@ -1013,9 +1001,7 @@ describe("session lease bridge", () => {
 			} finally {
 				await foreign.close();
 			}
-			process.kill((await daemonClient()).welcome.daemon.pid, "SIGKILL");
-			await closeDaemonClient();
-			await waitForLeaseDisconnection(id);
+			await killDaemonAndWaitForLeaseDisconnection(id);
 			fs.writeFileSync(secondFile, foreignBytes);
 			daemon.track((await daemonClient()).welcome.daemon.pid);
 			await waitFor(() => {
@@ -1096,9 +1082,7 @@ describe("session lease bridge", () => {
 			} finally {
 				await foreign.close();
 			}
-			process.kill((await daemonClient()).welcome.daemon.pid, "SIGKILL");
-			await closeDaemonClient();
-			await waitForLeaseDisconnection(id);
+			await killDaemonAndWaitForLeaseDisconnection(id);
 			fs.writeFileSync(moved, foreignBytes);
 			daemon.track((await daemonClient()).welcome.daemon.pid);
 			await waitFor(() => {
@@ -1217,9 +1201,7 @@ describe("session lease bridge", () => {
 			);
 			await artifactStarted.promise;
 			expect(fs.existsSync(moved)).toBe(true);
-			process.kill((await daemonClient()).welcome.daemon.pid, "SIGKILL");
-			await closeDaemonClient();
-			await waitForLeaseDisconnection(id);
+			await killDaemonAndWaitForLeaseDisconnection(id);
 			const peer = await daemonClient();
 			daemon.track(peer.welcome.daemon.pid);
 			expect(
@@ -1251,9 +1233,7 @@ describe("session lease bridge", () => {
 			manager.appendMessage({ role: "user", content: "before", timestamp: 1 });
 			await manager.flush();
 			const originalBytes = fs.readFileSync(original);
-			process.kill((await daemonClient()).welcome.daemon.pid, "SIGKILL");
-			await closeDaemonClient();
-			await waitForLeaseDisconnection(id);
+			await killDaemonAndWaitForLeaseDisconnection(id);
 			const peer = await daemonClient();
 			daemon.track(peer.welcome.daemon.pid);
 			expect(
@@ -1288,9 +1268,7 @@ describe("session lease bridge", () => {
 			const id = manager.getSessionId();
 			manager.appendMessage({ role: "user", content: "before", timestamp: 1 });
 			await manager.flush();
-			process.kill((await daemonClient()).welcome.daemon.pid, "SIGKILL");
-			await closeDaemonClient();
-			await waitForLeaseDisconnection(id);
+			await killDaemonAndWaitForLeaseDisconnection(id);
 			manager.appendMessage({ role: "user", content: "after", timestamp: 2 });
 			await manager.flush();
 			expect(manager.getSessionFile()).toBe(original);
@@ -1346,9 +1324,7 @@ describe("session lease bridge", () => {
 			const id = victim.getSessionId();
 			victim.appendMessage({ role: "user", content: "before", timestamp: 1 });
 			await victim.flush();
-			process.kill((await daemonClient()).welcome.daemon.pid, "SIGKILL");
-			await closeDaemonClient();
-			await waitForLeaseDisconnection(id);
+			await killDaemonAndWaitForLeaseDisconnection(id);
 			fs.copyFileSync(otherFile, original);
 			const peer = await daemonClient();
 			daemon.track(peer.welcome.daemon.pid);

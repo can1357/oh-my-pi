@@ -2132,8 +2132,8 @@ export class SessionManager {
 				throw this.#latchIndeterminate(operationError, recoveryErrors);
 			}
 		}
-		if (publicationBlocked) {
-			const relocating = this.#sessionFileRelocating;
+		const relocating = this.#sessionFileRelocating;
+		if (publicationBlocked || (ownershipBlocked && relocating)) {
 			if (relocating) {
 				this.#fileIsCurrent = false;
 				this.#rewriteRequired = true;
@@ -2145,16 +2145,6 @@ export class SessionManager {
 			return this.#publishAuthoritativeBody(current, operationError, commitGuard, recoveries);
 		}
 		if (ownershipBlocked) {
-			const relocating = this.#sessionFileRelocating;
-			if (relocating) {
-				this.#fileIsCurrent = false;
-				this.#rewriteRequired = true;
-				await relocating.completion;
-				const current = this.#sessionFile;
-				if (!current)
-					throw this.#latchIndeterminate(operationError, [new Error("Session file disappeared during repair.")]);
-				return this.#publishAuthoritativeBody(current, operationError, commitGuard, recoveries);
-			}
 			const lostContinuation = this.#ownershipLossReason();
 			if (lostContinuation === undefined)
 				throw this.#latchIndeterminate(operationError, [

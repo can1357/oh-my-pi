@@ -799,9 +799,10 @@ export class FileSessionStorage implements SessionStorage {
 			this.#discardTemp(tempPath, target);
 			throw toError(err);
 		}
-		// The freshness check through the final rename runs under the
-		// cross-process publish lock: no cooperating writer can slip an
-		// append between the size check and the rename.
+		this.#commitStaged(tempPath, target, options);
+	}
+
+	#commitStaged(tempPath: string, target: string, options: SessionStorageWriteOptions | undefined): void {
 		try {
 			this.#withPublishLock(target, () => {
 				if (options?.commitGuard && !options.commitGuard()) return;
@@ -947,26 +948,7 @@ export class FileSessionStorage implements SessionStorage {
 			this.#discardTemp(tempPath, target);
 			return;
 		}
-		try {
-			// The publish lock spans the freshness check through the rename (and
-			// its EPERM fallback): a cooperating appender or rewrite cannot
-			// interleave, and appenders re-open a replaced path before writing.
-			this.#withPublishLock(target, () => {
-				if (options?.commitGuard && !options.commitGuard()) return;
-				this.#assertExpectedSize(target, options?.expectedSize);
-				try {
-					this.renameSync(tempPath, target);
-					return;
-				} catch (err) {
-					if (!hasFsCode(err, "EPERM")) throw toError(err);
-					this.#replaceSessionFileAfterEpermSync(tempPath, target, err, options?.commitGuard);
-				}
-			});
-		} catch (err) {
-			this.#discardTemp(tempPath, target);
-			throw toError(err);
-		}
-		this.#discardTemp(tempPath, target);
+		this.#commitStaged(tempPath, target, options);
 	}
 
 	/**

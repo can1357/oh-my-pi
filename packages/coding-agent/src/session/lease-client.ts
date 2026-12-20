@@ -109,19 +109,12 @@ class LeaseBridge {
 	 * One synchronous request. A daemon that does not answer in time stalls the endpoint (see
 	 * {@link stalled}): the bridge closes, a probe throws, and anything else gets the offline answer.
 	 */
-	request(request: LeaseRequest): boolean | boolean[] | null | undefined {
-		return this.#exchange({ type: "request", ...request }, request.method);
-	}
-
-	enroll(request: LeaseRequest): boolean | boolean[] | null | undefined {
-		return this.#exchange({ type: "enroll", ...request }, request.method);
-	}
-
-	#exchange(message: LeaseWorkerInput, method: LeaseRequest["method"]): boolean | boolean[] | null | undefined {
+	request(request: LeaseRequest, type: "request" | "enroll" = "request"): boolean | boolean[] | null | undefined {
+		const { method } = request;
 		if (this.lost) throw new Error("Session lease daemon connection was lost");
 		const seen = Atomics.load(this.#state, 0);
 		Atomics.store(this.#state, 2, 0);
-		this.#worker.postMessage(message);
+		this.#worker.postMessage({ type, ...request } satisfies LeaseWorkerInput);
 		if (Atomics.wait(this.#state, 0, seen, 10_000) === "timed-out") {
 			const handoff = Atomics.load(this.#state, 2);
 			if (!handoff || Atomics.wait(this.#state, 0, seen, handoff) === "timed-out") {
@@ -224,12 +217,15 @@ function enrollOffline(client: LeaseBridge): void {
 	}
 }
 
-function enrollLease(client: LeaseBridge, lease: HeldLease, method: "request" | "enroll"): boolean {
+function enrollLease(client: LeaseBridge, lease: HeldLease, type: "request" | "enroll"): boolean {
 	try {
-		const granted = client[method]({
-			method: "claim",
-			params: { profile: lease.profile, key: lease.key, session: lease.session },
-		});
+		const granted = client.request(
+			{
+				method: "claim",
+				params: { profile: lease.profile, key: lease.key, session: lease.session },
+			},
+			type,
+		);
 		if (granted === null) return false;
 		if (!granted) {
 			lease.contested = true;
