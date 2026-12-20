@@ -70,6 +70,7 @@ import {
 	type ApprovalMode,
 	approvalRestrictions,
 	denyError,
+	type ResolvedApproval,
 	resolveApproval,
 	resolveApprovalFromContext,
 	restrictedFolderReason,
@@ -1684,7 +1685,7 @@ export class SessionTools {
 									toolCallId,
 									target.name,
 									mode,
-									acpResolved.reason,
+									acpResolved,
 									permissionIntent.title,
 									ctx,
 								);
@@ -1737,14 +1738,16 @@ export class SessionTools {
 		toolCallId: string,
 		toolName: string,
 		approvalMode: ApprovalMode,
-		reason: string | undefined,
+		{ reason, source, tier }: ResolvedApproval,
 		title: string,
 		ctx: AgentToolContext | undefined,
 	): Promise<(approved: boolean, reason?: string) => Promise<void>> {
 		const records = this.#host.sessionManager;
 		const secrets = ctx?.toolSecrets;
 		const requestedReason = reason === undefined ? undefined : (secrets?.sanitizeText(reason) ?? reason);
+		const approvalId = crypto.randomUUID();
 		await recordToolApprovalRequested(records, {
+			approvalId,
 			toolCallId,
 			...(ctx?.parentToolCallId !== undefined && { parentToolCallId: ctx.parentToolCallId }),
 			toolName,
@@ -1755,6 +1758,7 @@ export class SessionTools {
 			const journalReason =
 				resolvedReason === undefined ? undefined : (secrets?.sanitizeText(resolvedReason) ?? resolvedReason);
 			await recordToolApprovalResolved(records, {
+				approvalId,
 				toolCallId,
 				toolName,
 				approved,
@@ -1767,7 +1771,6 @@ export class SessionTools {
 			return recordResolved;
 		}
 		const sessionId = this.#host.sessionManager.getSessionId();
-		const approvalId = crypto.randomUUID();
 		const report = (event: ToolApprovalRequestedEvent | ToolApprovalResolvedEvent): void => {
 			runner.emit(event).catch(error => {
 				logger.warn("Failed to emit ACP approval event", { type: event.type, toolCallId, error: String(error) });
@@ -1781,6 +1784,8 @@ export class SessionTools {
 			toolName,
 			...(reason ? { reason } : {}),
 			approvalMode,
+			...(source && { source }),
+			tier,
 			prompt: { full: title, compact: title },
 			safetyChecks: false,
 			answerable: false,

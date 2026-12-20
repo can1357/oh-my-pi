@@ -27,6 +27,7 @@ import {
 	truncateForPrompt,
 } from "../../tools/approval";
 import { getApprovalGrants } from "../../tools/approval-cache";
+import { reviewRefusal } from "../../tools/approval-review";
 import { withToolApprovalScope } from "../../tools/approval-scope";
 import { defaultLoadModeForToolName } from "../../tools/essential-tools";
 import { withFileMutationSession } from "../../tools/file-write-fallback";
@@ -562,8 +563,9 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 					: undefined;
 			const hasUI = this.runner.hasUI() || acpApprovals !== undefined;
 			// The broker reports the approval to handlers and the journal and settles it; this applies the answer.
-			// Named secrets never reach the prompt, an extension or the journal: the prompt renders the observable
-			// arguments and is redacted, `approvalCheck.reason` already is, and so is any resolution reason.
+			// Named secrets never reach the prompt, an extension, the reviewer or the journal: the prompt renders
+			// the observable arguments and is redacted, `approvalCheck.reason` already is, and so is any
+			// resolution reason.
 			let outcome: ApprovalOutcome;
 			let releaseApprovalWait: (() => void) | undefined;
 			try {
@@ -595,6 +597,8 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 								safetyChecks,
 							},
 							answerable: extensionAnswerable(resolved, { hasUI, safetyChecks }),
+							resolved,
+							call: { args: observableArgs, cwd: this.runner.cwd, masked: privateApproval },
 							...(brokerSignal ? { signal: brokerSignal } : {}),
 							...(secrets && { sanitizeText: secrets.sanitizeText }),
 							onDialog: () => {
@@ -628,9 +632,14 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 				releaseApprovalWait?.();
 			}
 
+			const refusal = reviewRefusal(this.tool.name, outcome, hasUI);
+			if (refusal !== undefined) {
+				cancelPreflight();
+				throw new Error(refusal);
+			}
 			// Provider safety checks fail closed without an interactive prompt. Unlike
 			// ordinary tier approval, no setting, yolo mode or extension may bypass this gate.
-			if (!hasUI) {
+			if (!hasUI && outcome.by !== "reviewer") {
 				cancelPreflight();
 				if (safetyChecks) {
 					throw new Error(

@@ -44,6 +44,7 @@ import { MAIN_AGENT_ID } from "../../registry/agent-registry";
 import type { SessionManager } from "../../session/session-manager";
 import type { ApprovalRecordSink } from "../../session/tool-approval-records";
 import { ApprovalBroker } from "../../tools/approval";
+import type { ApprovalReviewer } from "../../tools/approval-review";
 import { addFileDeleteFallback, addFileWriteFallback } from "../../tools/file-write-fallback";
 import type { BranchHandler, NavigateTreeHandler, NewSessionHandler } from "../session-handler-types";
 import {
@@ -655,11 +656,13 @@ export class ExtensionRunner {
 	#sessionApprovals = new Set<string>();
 	/** Set by the owning session while its ACP client can answer permission requests. */
 	acpToolApprovals: AcpToolApprovals | undefined;
-	/** Tool approvals open right now, answered by the host's dialog or by an extension, reported to handlers and the journal. */
+	approvalReviewer: ApprovalReviewer | undefined;
+	/** Tool approvals open right now, answered by the host's dialog, an extension or the session's reviewer, reported to handlers and the journal. */
 	readonly approvalBroker = new ApprovalBroker({
 		hasHandlers: type => this.hasHandlers(type),
 		emit: event => this.emit(event),
 		records: () => this.approvalRecords,
+		reviewer: () => this.approvalReviewer,
 	});
 	#trackUserWait?: UserWaitTracker;
 	#errorListeners: Set<ExtensionErrorListener> = new Set();

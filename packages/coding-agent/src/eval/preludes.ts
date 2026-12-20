@@ -9,6 +9,7 @@ import {
 	resolveApproval,
 	resolveApprovalFromContext,
 } from "../tools/approval";
+import { reviewRefusal } from "../tools/approval-review";
 
 /** Host context supplied when an eval prelude calls back out of its language VM. */
 export interface EvalPreludeContext {
@@ -215,7 +216,7 @@ async function approvePreludeInvocation(
 	// Through the session's broker the approval is reported like a tool's (events and journal) and an extension
 	// may answer it; a context without one (no extension runner) shows the dialog alone.
 	const broker = context.context?.approvalBroker;
-	const { answer, by } = await untilAborted(context.signal, () =>
+	const outcome = await untilAborted(context.signal, () =>
 		requestApproval(ui, subject, parameters, {
 			reason: resolved.reason,
 			signal: context.signal,
@@ -233,11 +234,16 @@ async function approvePreludeInvocation(
 							safetyChecks: false,
 						},
 						answerable: extensionAnswerable(resolved, { hasUI: ui !== undefined, safetyChecks: false }),
+						resolved,
+						call: { args: parameters, cwd: context.session.cwd, masked: false },
 					}
 				: null,
 		}),
 	);
-	if (!ui) {
+	const refusal = reviewRefusal(definition.name, outcome, ui !== undefined);
+	if (refusal !== undefined) throw new Error(refusal);
+	const { answer, by } = outcome;
+	if (!ui && by !== "reviewer") {
 		throw new Error(
 			`Eval prelude "${definition.name}" requires approval but no interactive UI is available.\n` +
 				`Set tools.approval.${definition.name}: allow or use an interactive UI to approve the call.`,

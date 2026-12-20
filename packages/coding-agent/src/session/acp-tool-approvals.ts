@@ -1,6 +1,7 @@
 import type { AgentTool, AgentToolContext } from "@oh-my-pi/pi-agent-core";
 import { logger } from "@oh-my-pi/pi-utils";
 import type { ApprovalOutcome, ApprovalUI } from "../tools/approval";
+import { approvalPromptText } from "../tools/approval-review";
 import { ToolAbortError } from "../tools/tool-errors";
 import { extractPermissionLocations, PERMISSION_OPTIONS } from "./acp-permission-gate";
 import { type PermissionHost, requestPermissionWithSteering } from "./acp-permission-steering";
@@ -95,12 +96,9 @@ export function createAcpToolApprovals(
 						toolCallId,
 						status: "pending",
 						rawInput: call.args,
-						...(ownCard
-							? {
-									title: call.sanitizeText?.(label) ?? label,
-									kind: "other",
-									content: [{ type: "content", content: { type: "text", text: prompt.full } }],
-								}
+						...(ownCard ? { title: call.sanitizeText?.(label) ?? label, kind: "other" } : {}),
+						...(ownCard || prompt.review !== undefined
+							? { content: [{ type: "content", content: { type: "text", text: approvalPromptText(prompt) } }] }
 							: {}),
 						...(locations ? { locations } : {}),
 					},
