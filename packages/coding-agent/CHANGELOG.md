@@ -4,29 +4,8 @@
 
 ### Fixed
 
-- Edit headers (`@@:open`, `@@:find`, `@@:rep` …) that the model copies from a file, page or message into an edit are written as text instead of opening another file or starting another operation, with every model (reported by [@radkawar](https://github.com/radkawar)).
-- A collab guest no longer runs turns of its own: scheduled prompts in the host's transcript, `/btw` and continue/retry stay with the host, so the guest's credentials never reach the host's model endpoint.
-- Page data shaped like a serialized function (`{__omp_fn: …}`) passed back to a browser or computer helper is treated as data instead of being compiled in omp's process.
-- Read previews no longer pass a file's terminal escape sequences (clipboard writes, hyperlinks, cursor moves) to the terminal.
-- Opening a URL on Windows no longer lets typographic quotes (‘ ’ ‚ ‛) break out of the PowerShell command.
-- MCP OAuth logins refuse authorization URLs that are not http or https instead of handing them to the OS.
-- The browser relay accepts extension connections only from omp's registered extension installs.
-- `ask` forms now wrap `<pre>` lines wider than the dialog instead of cutting them with `…` ([#23339](https://github.com/can1357/oh-my-pi/issues/23339))
-- The todo tool now accepts an operation whose JSON was encoded into its `op` argument instead of rejecting it as an invalid op value ([#23332](https://github.com/can1357/oh-my-pi/pull/23332) by [@Jayvinz](https://github.com/Jayvinz))
-- `provider/*` model globs now match every model of that provider, including model IDs that contain slashes ([#23334](https://github.com/can1357/oh-my-pi/pull/23334) by [@justdoGIT](https://github.com/justdoGIT)).
-- Model discovery (`/models` listings, endpoint type probes, local runtime metadata) now honors `PI_PROXY_<PROVIDER>` the same way inference does. Previously only inference used the per-provider proxy, so with only `PI_PROXY_<PROVIDER>` set, discovery went out directly and failed where the provider is reachable only through the proxy. The shared models.dev catalog stays on the direct connection ([#23150](https://github.com/can1357/oh-my-pi/pull/23150) by [@Xytronix](https://github.com/Xytronix))
-- Reading a gitlab.com URL uses your GitLab login (a `GITLAB_TOKEN`-style variable or glab's own, renewed through glab once it has expired), so private projects, merge requests and issues read through the API, including projects in nested groups and their READMEs; before, these reads went out unauthenticated and used up gitlab.com's per-IP limit (HTTP 429). A slow or failing glab lookup no longer holds up the read ([#23281](https://github.com/can1357/oh-my-pi/pull/23281) by [@connect-kai](https://github.com/connect-kai))
-- Fixed completion menu navigation keys in Vim Normal mode after reopening autocomplete with Tab ([#23141](https://github.com/can1357/oh-my-pi/pull/23141) by [@Yahiro025](https://github.com/Yahiro025)).
-- The prompt no longer opens `PR #1` / `Issue #1` (or other) suggestions for the number in an image, paste, or audio chip's own label when the caret reaches the chip ([#23155](https://github.com/can1357/oh-my-pi/issues/23155))
-- Collapsed inline SVG source to a short `/copy` hint on text-only terminals when SVG rendering is enabled ([#23146](https://github.com/can1357/oh-my-pi/pull/23146) by [@Yahiro025](https://github.com/Yahiro025)).
-- MCP tool calls that pass an optional empty-string argument now keep it only when the server's schema explicitly accepts `""` (enum, const, or a matching pattern); empty strings that the schema rejects — including a non-string property or a broken server-supplied pattern — are still dropped as placeholders and can no longer abort the call ([#23198](https://github.com/can1357/oh-my-pi/pull/23198) by [@koeria](https://github.com/koeria)).
-- Repeated empty `wait` calls now trip the tool-call loop guard despite the wait exemption, so an agent stuck in a wait loop is redirected instead of looping indefinitely ([#23194](https://github.com/can1357/oh-my-pi/pull/23194) by [@daemonsysph](https://github.com/daemonsysph))
-- Fixed rejected Responses cache refreshes and excess output during adaptive Claude replays ([#23347](https://github.com/can1357/oh-my-pi/pull/23347) by [@ryanskidmore](https://github.com/ryanskidmore)).
-- `bash` and `eval` now honor `tools.artifactSpillThreshold`, `tools.artifactTailBytes` and `tools.artifactTailLines` for their inline output; previously it stayed near 50 KB regardless ([#23172](https://github.com/can1357/oh-my-pi/issues/23172))
-- Resuming or switching to a session recorded under a symlink spelling of the same directory (e.g. `/tmp/x` vs `/private/tmp/x`) no longer rejects the switch or adopts the recorded spelling, so a second ACP `session/load`/`session/resume` with that cwd keeps working ([#23311](https://github.com/can1357/oh-my-pi/issues/23311), ported from [#23316](https://github.com/can1357/oh-my-pi/pull/23316) by [@koeria](https://github.com/koeria))
-- Fixed `omp auth-broker serve` rejecting every client with 401 when two brokers started for the first time at the same moment; concurrent first runs of the auth broker and auth gateway now share one bearer token ([#23062](https://github.com/can1357/oh-my-pi/pull/23062) by [@pasquale95](https://github.com/pasquale95)).
 - A Python eval cell that times out or is cancelled while another cell blocks the kernel now settles at once instead of shutting down the retained kernel and losing its state ([#23587](https://github.com/can1357/oh-my-pi/pull/23587) by [@eggpeat](https://github.com/eggpeat))
-- Cancelling a Python eval cell and then cancelling a retry that reuses its id no longer runs the retry and overwrites values the session already saved ([#23587](https://github.com/can1357/oh-my-pi/pull/23587) by [@eggpeat](https://github.com/eggpeat))
+
 ## [19.8.6] - 2026-12-20
 
 ### Fixed

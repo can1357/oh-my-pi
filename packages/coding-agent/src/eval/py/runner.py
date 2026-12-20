@@ -115,10 +115,9 @@ def _json_default(o: Any) -> Any:
 
 def _emit(frame: dict) -> None:
     """Serialize a frame and write it to the host as a single NDJSON line."""
-    line = json.dumps(frame, ensure_ascii=False, default=_json_default)
+    line = f"{json.dumps(frame, ensure_ascii=False, default=_json_default)}\n"
     with _OUT_LOCK:
         _RAW_STDOUT.write(line)
-        _RAW_STDOUT.write("\n")
         _RAW_STDOUT.flush()
 
 
@@ -2396,7 +2395,7 @@ def _drop_execution_slot(rid: str, req: dict, task: asyncio.Task | None) -> None
     with _STATE.exec_lock:
         current = _STATE.executing_tasks.get(rid, _SLOT_MISSING)
         owns_running = task is not None and current is task
-        owns_queued = task is None and current is None and _STATE.queued_requests.get(rid) is req
+        owns_queued = current is None and _STATE.queued_requests.get(rid) is req
         if not (owns_running or owns_queued):
             return
         _STATE.executing_tasks.pop(rid, None)
@@ -2419,8 +2418,8 @@ def _request_interrupt(loop: asyncio.AbstractEventLoop, rid: str) -> None:
             return
         task = _STATE.executing_tasks.get(rid)
         if task is None:
-            # Still queued on the control channel: the dispatcher never saw it,
-            # so settle this request now and mark it for the dispatcher to skip.
+            # Still queued (not yet claimed by ``_handle_request_async``): settle
+            # this request now and mark it so dispatch skips it.
             queued = _STATE.queued_requests.pop(rid, None)
             _STATE.executing_tasks.pop(rid, None)
             if queued is not None:
@@ -2926,121 +2925,132 @@ async def _handle_request_async(req: dict) -> None:
     if _request_was_cancelled(req):
         # An interrupt settled this request while queued; its frames are already out.
         return
+    task = asyncio.current_task()
     token = _CURRENT_RID.set(rid)
-    task: asyncio.Task | None = None
     displayed_matplotlib_token = _CURRENT_DISPLAYED_MATPLOTLIB_FIGURE_IDS.set(set())
     view_sites_token = _CURRENT_VIEW_SITES.set({})
     echo_skips_token = _CURRENT_ECHO_SKIPS.set([])
-    _STATE.capture_rid = rid
-    _STATE.user_ns["__omp_run_id__"] = rid
-    _STATE.cancel_requested = False
-    _STATE.execution_count += 1
+    claimed = False
+    started_user_code = False
     execution_count = _STATE.execution_count
-    _emit({"type": "started", "id": rid})
-
     status: str = "ok"
     cancelled = False
+    filename: str | None = None
+    caught: tuple[BaseException, str | None] | None = None
+    sigint_active = False
+
+    def _release_execution() -> bool:
+        nonlocal sigint_active
+        interrupted_during_release = False
+        while True:
+            try:
+                _drop_execution_slot(rid, req, task)
+                if task in _STATE.interrupted_tasks:
+                    _STATE.interrupted_tasks.discard(task)
+                    # On Windows cells run on the long-lived serve task; clear the
+                    # cancel requests it absorbed (Python 3.11+).
+                    uncancel = getattr(task, "uncancel", None)
+                    if uncancel is not None:
+                        while uncancel():
+                            pass
+                if sigint_active:
+                    sigint_active = False
+                    _end_exec_sigint()
+                return interrupted_during_release
+            except KeyboardInterrupt:
+                interrupted_during_release = True
 
     try:
-        try:
-            _apply_request_runtime(req, rid)
-            source = req.get("code", "")
-            requested_filename = req.get("filename")
-            filename = (
-                requested_filename
-                if isinstance(requested_filename, str) and requested_filename
-                else f"<cell-{execution_count}>"
-            )
-            transformed = transform_cell(source)
-        except SyntaxError as exc:
-            if _request_was_cancelled(req):
-                return
-            _emit_error(rid, exc, source_filename=filename)
-            _emit(
-                {
-                    "type": "done",
-                    "id": rid,
-                    "status": "error",
-                    "executionCount": execution_count,
-                    "cancelled": False,
-                }
-            )
-            return
-        except BaseException as exc:  # noqa: BLE001 - runtime setup errors must settle the request
-            if _request_was_cancelled(req):
-                return
-            _emit_error(rid, exc)
-            _emit(
-                {
-                    "type": "done",
-                    "id": rid,
-                    "status": "error",
-                    "executionCount": execution_count,
-                    "cancelled": False,
-                }
-            )
-            return
-
+        # Arm SIGINT and claim the execution slot before emitting ``started`` or
+        # mutating kernel runtime state: queued cancellation stops here with no
+        # side effects, while setup and execution share one owner and remain
+        # interruptible.
         _begin_exec_sigint()
-        task = asyncio.current_task()
-        started = False
+        sigint_active = True
         try:
-            with _STATE.exec_lock:
-                if _CANCELLED_BEFORE_START in req:
-                    # The interrupt settled this request between dispatch and here.
-                    return
-                queued = _STATE.queued_requests.get(rid)
-                if queued is not None and queued is not req:
-                    # A later request reused this id and owns the queued slot.
-                    interrupt_pending = False
-                else:
-                    _STATE.executing_tasks[rid] = task
-                    if queued is req:
-                        del _STATE.queued_requests[rid]
+            try:
+                with _STATE.exec_lock:
+                    if _CANCELLED_BEFORE_START in req:
+                        return
                     interrupt_pending = rid in _STATE.interrupt_ids
                     if interrupt_pending:
                         _STATE.interrupt_ids.discard(rid)
-            started = True
-            if interrupt_pending:
-                raise KeyboardInterrupt
-            await _exec_source_async(
-                transformed,
-                _STATE.user_ns,
-                filename=filename,
-                linecache_source=source,
-            )
+                    queued = _STATE.queued_requests.get(rid)
+                    if queued is not None and queued is not req:
+                        # A later request reused this id and owns the queued slot.
+                        interrupt_pending = False
+                    else:
+                        if queued is req:
+                            del _STATE.queued_requests[rid]
+                        _STATE.executing_tasks[rid] = task
+                    claimed = True
+
+                if interrupt_pending:
+                    raise KeyboardInterrupt
+
+                _STATE.capture_rid = rid
+                _STATE.user_ns["__omp_run_id__"] = rid
+                _STATE.cancel_requested = False
+                _STATE.execution_count += 1
+                execution_count = _STATE.execution_count
+                _emit({"type": "started", "id": rid})
+
+                _apply_request_runtime(req, rid)
+                source = req.get("code", "")
+                requested_filename = req.get("filename")
+                filename = (
+                    requested_filename
+                    if isinstance(requested_filename, str) and requested_filename
+                    else f"<cell-{execution_count}>"
+                )
+                transformed = transform_cell(source)
+                started_user_code = True
+                await _exec_source_async(
+                    transformed,
+                    _STATE.user_ns,
+                    filename=filename,
+                    linecache_source=source,
+                )
+            except KeyboardInterrupt:
+                cancelled = True
+                status = "error"
+                caught = (KeyboardInterrupt("Execution interrupted"), None)
+            except asyncio.CancelledError as exc:
+                status = "error"
+                cancelled = task in _STATE.interrupted_tasks
+                caught = (KeyboardInterrupt("Execution interrupted") if cancelled else exc, None)
+            except SyntaxError as exc:
+                status = "error"
+                caught = (exc, filename)
+            except SystemExit as exc:
+                status = "error"
+                caught = (exc, None)
+            except BaseException as exc:  # noqa: BLE001 - runtime setup and user errors must settle the request
+                status = "error"
+                caught = (exc, filename if started_user_code else None)
+            finally:
+                if _release_execution() and not cancelled:
+                    cancelled = True
+                    status = "error"
+                    caught = (KeyboardInterrupt("Execution interrupted"), None)
         except KeyboardInterrupt:
             cancelled = True
             status = "error"
-            _emit_error(rid, KeyboardInterrupt("Execution interrupted"))
-        except asyncio.CancelledError as exc:
-            status = "error"
-            cancelled = task in _STATE.interrupted_tasks
-            _emit_error(rid, KeyboardInterrupt("Execution interrupted") if cancelled else exc)
-        except SystemExit as exc:
-            status = "error"
-            _emit_error(rid, exc)
-        except BaseException as exc:  # noqa: BLE001 - we want to surface every user error
-            status = "error"
-            _emit_error(rid, exc, source_filename=filename)
-        finally:
-            _drop_execution_slot(rid, req, task)
-            if task in _STATE.interrupted_tasks:
-                _STATE.interrupted_tasks.discard(task)
-                # On Windows cells run on the long-lived serve task; clear the
-                # cancel requests it absorbed (Python 3.11+).
-                uncancel = getattr(task, "uncancel", None)
-                if uncancel is not None:
-                    while uncancel():
-                        pass
-            _end_exec_sigint()
-            if started:
-                # A request skipped as already settled never ran user code, so it
-                # must not flush (and close) another cell's matplotlib figures.
-                try:
-                    _flush_matplotlib_figures()
-                except Exception:
-                    pass
+            caught = (KeyboardInterrupt("Execution interrupted"), None)
+            _release_execution()
+
+        if not claimed:
+            return
+
+        if caught is not None:
+            _emit_error(rid, caught[0], source_filename=caught[1])
+        if started_user_code:
+            # A request that stopped before running user code must not flush
+            # (and close) another cell's matplotlib figures.
+            try:
+                _flush_matplotlib_figures()
+            except Exception:
+                pass
 
         _flush_stream_proxies(rid)
         _emit(
@@ -3053,10 +3063,11 @@ async def _handle_request_async(req: dict) -> None:
             }
         )
     finally:
-        _drop_execution_slot(rid, req, task)
-        if _STATE.capture_rid == rid:
+        _release_execution()
+        if claimed and _STATE.capture_rid == rid:
             _STATE.capture_rid = None
-        _flush_stream_proxies(rid)
+        if claimed:
+            _flush_stream_proxies(rid)
         _CURRENT_RID.reset(token)
         _CURRENT_DISPLAYED_MATPLOTLIB_FIGURE_IDS.reset(displayed_matplotlib_token)
         _CURRENT_VIEW_SITES.reset(view_sites_token)

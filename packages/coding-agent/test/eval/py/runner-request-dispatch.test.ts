@@ -1,4 +1,5 @@
 import { describe, expect, it } from "bun:test";
+import * as path from "node:path";
 import { type PyRunner, pythonPath, type RunnerFrame, spawnRunner, stdoutOf } from "../../helpers/codingagen-18";
 
 // The Windows native-import regression below needs a real native extension to trigger the
@@ -23,6 +24,15 @@ async function doneOrder(runner: PyRunner, ids: string[]): Promise<RunnerFrame[]
 			dones.set(frame.id, frame);
 	}
 	return [...dones.values()];
+}
+
+function withDeadline<T>(promise: Promise<T>, ms: number, message: string): Promise<T> {
+	return Promise.race([
+		promise,
+		Bun.sleep(ms).then(() => {
+			throw new Error(message);
+		}),
+	]);
 }
 
 // Auto-backgrounded cells, user Python shortcuts, and kernel-defined tool calls from subagents can all
@@ -128,9 +138,12 @@ describe("Python runner request dispatch", () => {
 
 	it.skipIf(!posix)("settles a queued cell on interrupt while a sibling holds the main thread", async () => {
 		await using runner = spawnRunner();
+		const cancelledCwd = import.meta.dir;
 		const setupCode = [
-			"import threading",
+			"import os, sys, threading",
 			"from types import SimpleNamespace",
+			"orig_cwd = os.getcwd()",
+			"os.environ['PI_SESSION_FILE'] = '/tmp/omp-orig-session.jsonl'",
 			"kept = 1",
 			"gate = threading.Event()",
 			"__omp_tools__ = {'release': SimpleNamespace(fn=lambda: gate.set())}",
@@ -143,28 +156,40 @@ describe("Python runner request dispatch", () => {
 			const frame = await runner.nextFrame();
 			if (frame.type === "stdout" && frame.id === "block" && frame.data?.includes("blocking")) break;
 		}
-		runner.send({ id: "queued", code: "kept = 99\nprint('ran-queued')" });
+		runner.send({
+			id: "queued",
+			code: "kept = 99\nprint('ran-queued')",
+			cwd: cancelledCwd,
+			env: { PI_SESSION_FILE: "/tmp/omp-cancelled-queued.jsonl" },
+		});
 		runner.send({ id: "queued", type: "interrupt" });
+
+		// Observe `queued`'s done frame before opening `gate`: the cell must settle while the main thread
+		// is still blocked, without starting or applying its cwd/env to the retained kernel.
+		const queuedFrames = await withDeadline(
+			runner.framesOf("queued"),
+			2_000,
+			"queued cell did not settle while sibling held the main thread",
+		);
+		expect(queuedFrames.some(frame => frame.type === "started")).toBe(false);
+		expect(queuedFrames.find(frame => frame.type === "error")).toMatchObject({
+			ename: "KeyboardInterrupt",
+			evalue: "Execution interrupted",
+		});
+		expect(queuedFrames.at(-1)).toMatchObject({ status: "error", cancelled: true });
+
 		runner.send({ id: "release", type: "tool", op: "call", name: "release", args: {} });
+		const dones = await doneOrder(runner, ["block", "release"]);
+		expect(dones.find(frame => frame.id === "block")).toMatchObject({ status: "ok", cancelled: false });
 
-		// The release settles `block`; a queued cell must settle before that, not when the freed loop finally
-		// dispatches it. Hosts escalate an unanswered interrupt to a shutdown that loses the kernel's state.
-		const settled: string[] = [];
-		const dones = new Map<string, RunnerFrame>();
-		while (!(dones.has("block") && dones.has("release"))) {
-			const frame = await runner.nextFrame();
-			if (frame.type === "done" && frame.id) {
-				dones.set(frame.id, frame);
-				settled.push(frame.id);
-			}
-		}
-		expect(dones.has("queued")).toBe(true);
-		expect(settled.indexOf("queued")).toBeLessThan(settled.indexOf("release"));
-		expect(dones.get("queued")).toMatchObject({ status: "error", cancelled: true });
-		expect(dones.get("block")).toMatchObject({ status: "ok", cancelled: false });
-
-		// The kernel survived, kept the sibling's state, and never ran the cancelled cell.
-		expect((await runner.cell("verify", "assert kept == 2")).at(-1)?.status).toBe("ok");
+		// The kernel survived, kept the sibling's state and runtime environment, and never ran `queued`.
+		const verifyCode = [
+			"assert kept == 2",
+			"assert os.getcwd() == orig_cwd",
+			`assert ${JSON.stringify(cancelledCwd)} not in sys.path`,
+			"assert os.environ.get('PI_SESSION_FILE') == '/tmp/omp-orig-session.jsonl'",
+		].join("\n");
+		expect((await runner.cell("verify", verifyCode)).at(-1)?.status).toBe("ok");
 	});
 
 	it.skipIf(!posix)("does not run a cancelled retry that reuses the queued cell's id", async () => {
@@ -184,26 +209,149 @@ describe("Python runner request dispatch", () => {
 			const frame = await runner.nextFrame();
 			if (frame.type === "stdout" && frame.id === "block" && frame.data?.includes("blocking")) break;
 		}
-		// Cancel id "b", then cancel a retry that reuses "b", both while `block` is stuck. One shared mark
-		// would be used up by the first skip, and the retry would assign `kept = 99` once the loop runs.
+		// Cancel id "b", then cancel a retry that reuses "b", observing each done frame while `block` is
+		// still stuck. One shared mark would be consumed by the first skip and let the retry run.
 		runner.send({ id: "b", code: "kept = 0" });
 		runner.send({ id: "b", type: "interrupt" });
+		const firstAttempt = await withDeadline(
+			runner.framesOf("b"),
+			2_000,
+			"first queued attempt did not settle while sibling held the main thread",
+		);
 		runner.send({ id: "b", code: "kept = 99" });
 		runner.send({ id: "b", type: "interrupt" });
-		runner.send({ id: "release", type: "tool", op: "call", name: "release", args: {} });
+		const secondAttempt = await withDeadline(
+			runner.framesOf("b"),
+			2_000,
+			"retried queued attempt did not settle while sibling held the main thread",
+		);
+		expect(firstAttempt.at(-1)).toMatchObject({ status: "error", cancelled: true });
+		expect(secondAttempt.at(-1)).toMatchObject({ status: "error", cancelled: true });
 
-		const cancelled: RunnerFrame[] = [];
-		let blockDone: RunnerFrame | undefined;
-		while (!blockDone) {
-			const frame = await runner.nextFrame();
-			if (frame.type === "done" && frame.id === "b") cancelled.push(frame);
-			if (frame.type === "done" && frame.id === "block") blockDone = frame;
-		}
-		expect(cancelled).toHaveLength(2);
-		expect(cancelled.every(frame => frame.status === "error" && frame.cancelled === true)).toBe(true);
-		expect(blockDone).toMatchObject({ status: "ok", cancelled: false });
+		runner.send({ id: "release", type: "tool", op: "call", name: "release", args: {} });
+		const dones = await doneOrder(runner, ["block", "release"]);
+		expect(dones.find(frame => frame.id === "block")).toMatchObject({ status: "ok", cancelled: false });
 		// Neither cancelled attempt ran, so the blocked cell's assignment is what remains.
 		expect((await runner.cell("verify", "assert kept == 2")).at(-1)?.status).toBe("ok");
+	});
+
+	it.skipIf(!posix)(
+		"interrupts a cell blocked in runtime setup without settling early or leaking runtime changes",
+		async () => {
+			await using runner = spawnRunner();
+			const blockedCwd = path.join(import.meta.dir, "omp-blocked-setup");
+			const setupCode = [
+				"import os, sys, threading",
+				"orig_cwd = os.getcwd()",
+				"os.environ['PI_SESSION_FILE'] = '/tmp/omp-orig-session.jsonl'",
+				"hook_gate = threading.Event()",
+				"hook_state = {'fired': False, 'interrupted': False, 'unwound': False}",
+				"def hook(event, args):",
+				"    if event == 'os.chdir' and not hook_state['fired'] and args and str(args[0]).endswith('omp-blocked-setup'):",
+				"        hook_state['fired'] = True",
+				"        print('in-setup', flush=True)",
+				"        try:",
+				"            hook_gate.wait(3)",
+				"        except KeyboardInterrupt:",
+				"            hook_state['interrupted'] = True",
+				"            raise",
+				"        finally:",
+				"            hook_state['unwound'] = True",
+				"sys.addaudithook(hook)",
+			].join("\n");
+			expect((await runner.cell("setup", setupCode)).at(-1)?.status).toBe("ok");
+
+			runner.send({
+				id: "blocked-setup",
+				code: "ran = True",
+				cwd: blockedCwd,
+				env: { PI_SESSION_FILE: "/tmp/omp-cancelled-setup.jsonl" },
+			});
+			while (true) {
+				const frame = await runner.nextFrame();
+				if (frame.type === "stdout" && frame.id === "blocked-setup" && frame.data?.includes("in-setup")) break;
+			}
+			// Once setup has started on the main thread, cancelling must interrupt it via SIGINT rather than
+			// reporting done from the reader thread while setup stays wedged and applies cwd/env afterwards.
+			runner.interrupt("blocked-setup");
+			const frames = await withDeadline(
+				runner.framesOf("blocked-setup"),
+				1_500,
+				"dispatched setup did not unwind on interrupt",
+			);
+			expect(frames.at(-1)).toMatchObject({ status: "error", cancelled: true });
+
+			const verifyCode = [
+				"assert hook_state == {'fired': True, 'interrupted': True, 'unwound': True}",
+				"assert 'ran' not in globals()",
+				"assert os.getcwd() == orig_cwd",
+				`assert ${JSON.stringify(blockedCwd)} not in sys.path`,
+				"assert os.environ.get('PI_SESSION_FILE') == '/tmp/omp-orig-session.jsonl'",
+			].join("\n");
+			const verify = await withDeadline(
+				runner.cell("verify", verifyCode),
+				1_500,
+				"kernel stayed wedged after interrupting runtime setup",
+			);
+			expect(verify.at(-1)?.status).toBe("ok");
+		},
+	);
+
+	it.skipIf(!posix)("emits a single terminal response when cancellation overlaps a setup failure", async () => {
+		await using runner = spawnRunner();
+		const failingCwd = path.join(import.meta.dir, "omp-failing-setup");
+		const setupCode = [
+			"import sys, threading",
+			"from types import SimpleNamespace",
+			"gate = threading.Event()",
+			"fired = False",
+			"class SlowSetupError(RuntimeError):",
+			"    def __str__(self):",
+			"        if not gate.is_set():",
+			"            print('formatting-setup-error', flush=True)",
+			"            gate.wait(3)",
+			"        return 'setup boom'",
+			"def hook(event, args):",
+			"    global fired",
+			"    if event == 'os.chdir' and not fired and args and str(args[0]).endswith('omp-failing-setup'):",
+			"        fired = True",
+			"        raise SlowSetupError()",
+			"sys.addaudithook(hook)",
+			"__omp_tools__ = {'release': SimpleNamespace(fn=lambda: gate.set())}",
+		].join("\n");
+		expect((await runner.cell("setup", setupCode)).at(-1)?.status).toBe("ok");
+
+		runner.send({ id: "setup-race", code: "ran = True", cwd: failingCwd });
+		while (true) {
+			const frame = await runner.nextFrame();
+			if (frame.type === "stdout" && frame.id === "setup-race" && frame.data?.includes("formatting-setup-error"))
+				break;
+		}
+		// The reader thread processes `interrupt` before `release`, while the setup-error handler is mid-emit.
+		runner.interrupt("setup-race");
+		runner.send({ id: "release", type: "tool", op: "call", name: "release", args: {} });
+		runner.send({ id: "after", code: "ok = True" });
+
+		const setupErrors: RunnerFrame[] = [];
+		const setupDones: RunnerFrame[] = [];
+		const settled = new Set<string>();
+		while (!(settled.has("release") && settled.has("after"))) {
+			const frame = await withDeadline(runner.nextFrame(), 2_000, "setup failure settlement stalled");
+			if (frame.id === "setup-race" && frame.type === "error") setupErrors.push(frame);
+			if (frame.id === "setup-race" && frame.type === "done") setupDones.push(frame);
+			if (frame.type === "done" && frame.id) settled.add(frame.id);
+		}
+		expect(setupErrors).toEqual([
+			expect.objectContaining({ type: "error", id: "setup-race", ename: "SlowSetupError", evalue: "setup boom" }),
+		]);
+		expect(setupDones).toEqual([
+			expect.objectContaining({ type: "done", id: "setup-race", status: "error", cancelled: false }),
+		]);
+		// No stale interrupt mark may remain for the id after the overlapping cancel.
+		expect((await runner.cell("setup-race", "assert ok is True and 'ran' not in globals()")).at(-1)).toMatchObject({
+			status: "ok",
+			cancelled: false,
+		});
 	});
 
 	it("runs a cell whose session cwd no longer exists, with a warning", async () => {
