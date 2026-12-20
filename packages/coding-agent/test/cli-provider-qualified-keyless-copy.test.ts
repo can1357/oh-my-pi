@@ -393,9 +393,8 @@ describe("--model provider/id whose only match is a keyless aggregator's flat id
 
 	// A comma list of selectors resolves as it did before this change: the first selector that names a model the
 	// session may start on wins, so a later selector the user listed serves where an earlier one matches only a
-	// keyless copy. In each of these four chain setups the list starts on the listed `openai/gpt-4o`. With no chain
-	// at all there is nothing to stand in for the refused selector, so for these `--model` rows that one is the
-	// control: it holds on both sides.
+	// keyless copy. In each of these four chain setups the list starts on the listed `openai/gpt-4o`, before this
+	// change and with it.
 	const listChains = [
 		{ name: "no chain", config: {} as Record<string, unknown> },
 		{
@@ -808,6 +807,20 @@ describe("--model provider/id whose only match is a keyless aggregator's flat id
 			exitCode: 0,
 			output: "done",
 			started: [{ start: gpt4o, notice: undefined }],
+		});
+	});
+
+	// A subagent's model list that names a role reads the role's chain under its pattern as configured, as before this
+	// change: with `review: OpenAI/<id>`, `["@review", "openai/gpt-audio"]` starts on the `OpenAI/*` chain's entry.
+	test("a task spawn with a list naming @review typed OpenAI/<id> reads its chain as configured, as before", async () => {
+		const config = {
+			modelRoles: { review: "OpenAI/gpt-4o-search-preview" },
+			"retry.fallbackChains": { "OpenAI/*": ["openai/gpt-5"] },
+		};
+		expect(await spawn(["@review", "openai/gpt-audio"], config)).toEqual({
+			exitCode: 0,
+			output: "done",
+			started: [{ start: "openai/gpt-5", notice: undefined }],
 		});
 	});
 
