@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added `sections` to `editInspect()` results: each touched file's part of a multi-file edit payload, so pre-execution rules can judge one file at a time ([#19893](https://github.com/can1357/oh-my-pi/pull/19893) by [@Xytronix](https://github.com/Xytronix)).
+
 ## [19.7.0] - 2026-12-15
 
 ### Breaking Changes
