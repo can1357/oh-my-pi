@@ -616,8 +616,20 @@ describe("TermBackend main surface", () => {
 
 	it("paints a fittable dock block in the rows the rest of the dock leaves it", () => {
 		const { driver, show } = covered({ fit: true, block: "fittable" });
-		expect(show(lines("c", 8))).toEqual([...lines("c", 5), ">"]);
+		// Six rows: the composer's one, then the cover's two under the three the live transcript keeps.
+		expect(show(lines("c", 8))).toEqual(["a2", "b0", "b1", "c0", "c1", ">"]);
 		// It takes room from the transcript: the settled rows it pushes off go into history.
+		expect(driver.history).toEqual(lines("a", 2));
+	});
+
+	it("keeps the live transcript on screen when a fittable dock block would take every row", () => {
+		const { driver, show } = covered({
+			fit: true,
+			block: "fittable",
+			main: () => [<rows key="a" lines={lines("a", 3)} />, <rows key="b" lines={lines("b", 6)} />],
+		});
+		// The cover gets what the composer and the three transcript rows leave; the newest rows show.
+		expect(show(lines("c", 8))).toEqual(["b3", "b4", "b5", "c0", "c1", ">"]);
 		expect(driver.history).toEqual(lines("a", 3));
 	});
 
@@ -631,7 +643,7 @@ describe("TermBackend main surface", () => {
 	it("gives a block that is no longer fittable its natural height back", () => {
 		const kind = signal<"fittable" | "plain">("fittable");
 		const { backend, show, screen, paints } = covered({ fit: true, block: kind });
-		expect(show(lines("c", 8))).toEqual([...lines("c", 5), ">"]);
+		expect(show(lines("c", 8))).toEqual(["a2", "b0", "b1", "c0", "c1", ">"]);
 		kind.set("plain");
 		backend.renderNow();
 		expect(screen()).toEqual([...lines("c", 8).slice(3), ">"]);

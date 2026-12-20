@@ -4,6 +4,7 @@
  */
 import { type Block, defineRolePainter, EMPTY_BLOCK } from "@oh-my-pi/pi-tui/term/paint";
 import { visibleWidth } from "@oh-my-pi/pi-tui/text/width";
+import { fitDockBlock } from "../dock/fit";
 
 defineRolePainter("col", "omp.btw.aside", (node, cx): Block => {
 	const theme = cx.theme;
@@ -16,5 +17,5 @@ defineRolePainter("col", "omp.btw.aside", (node, cx): Block => {
 	for (const child of node.children()) {
 		for (const row of cx.paint(child, inner).rows) rows.push(`${rail}${row}`);
 	}
-	return rows.length > 0 ? { rows } : EMPTY_BLOCK;
+	return fitDockBlock(rows.length > 0 ? { rows } : EMPTY_BLOCK, cx.height);
 });
