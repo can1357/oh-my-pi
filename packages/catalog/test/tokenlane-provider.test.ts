@@ -55,6 +55,7 @@ test("Tokenlane keeps missing capabilities but respects explicit restrictions", 
 		{
 			...chat,
 			id: "org/chat",
+			architecture: { input_modalities: ["text", "audio"] },
 			reasoning: { mandatory: false, default_effort: "none", supported_efforts: ["low", "high"] },
 		},
 	]);
@@ -69,6 +70,8 @@ test("Tokenlane keeps missing capabilities but respects explicit restrictions", 
 			const kimi = byId.get("moonshotai/kimi-k3.1-pro");
 			expect(kimi?.input).toEqual(["text"]);
 			expect(kimi?.thinking).toMatchObject({ requiresEffort: true, efforts: ["high"], defaultLevel: "high" });
+			// Without audio in the resolved catalog, Chat Completions substitutes a placeholder for the clip.
+			expect(byId.get("org/chat")?.input).toEqual(["text", "audio"]);
 			expect(byId.get("org/chat")?.compat.reasoningDisableMode).toBe("none-effort");
 			expect(byId.get("org/chat")?.pricingStatus).toBe("unknown");
 			expect(byId.get("org/chat")?.thinking?.defaultLevel).toBeUndefined();

@@ -134,8 +134,13 @@ function toModelName(value: unknown, fallback: string): string {
 	return typeof value === "string" && value.trim() ? value.trim() : fallback;
 }
 
-function toInputCapabilities(value: unknown): ("text" | "image")[] {
-	return Array.isArray(value) && value.includes("image") ? ["text", "image"] : ["text"];
+function toInputCapabilities(value: unknown, options?: { includeAudio: boolean }): ModelSpec<Api>["input"] {
+	const input: ModelSpec<Api>["input"] = ["text"];
+	if (!Array.isArray(value)) return input;
+	if (value.includes("image")) input.push("image");
+	// Reference catalogs can list audio even when the target transport cannot send it.
+	if (options?.includeAudio && value.includes("audio")) input.push("audio");
+	return input;
 }
 
 /**
@@ -2436,7 +2441,7 @@ export function fetchOpenRouterChatModels(
 				: [];
 			const thinking = mapOpenRouterThinking(entry, baseModel);
 			const architecture = isRecord(entry.architecture) ? entry.architecture : undefined;
-			const input: ("text" | "image")[] = Array.isArray(architecture?.input_modalities)
+			const input: ModelSpec<"openrouter">["input"] = Array.isArray(architecture?.input_modalities)
 				? toInputCapabilities(architecture.input_modalities)
 				: String(architecture?.modality ?? "").includes("image")
 					? ["text", "image"]
@@ -5840,7 +5845,7 @@ export function tokenlaneModelManagerOptions(config?: SimpleProviderConfig): Mod
 			const inputs = isRecord(entry.architecture) ? entry.architecture.input_modalities : undefined;
 			return {
 				...(withAdvertisedEfforts(spec, advertised, false) as ModelSpec<"openai-completions">),
-				input: Array.isArray(inputs) ? toInputCapabilities(inputs) : model.input,
+				input: Array.isArray(inputs) ? toInputCapabilities(inputs, { includeAudio: true }) : model.input,
 				maxTokens: toPositiveNumber(openRouterMaxCompletionTokens(entry), model.maxTokens),
 			};
 		},
