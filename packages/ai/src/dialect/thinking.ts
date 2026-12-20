@@ -1,4 +1,5 @@
 import { FencedThinkingScanner } from "./fenced-thinking";
+import { literalOpeners } from "./markup";
 import type { InbandScanEvent, InbandScanner } from "./types";
 
 type Tag = {
@@ -35,6 +36,8 @@ const TAGS: readonly Tag[] = [
 const OPENS = TAGS.map(tag => tag.open);
 const IMPLIED_OPEN_TAGS = TAGS.filter(tag => tag.impliedOpen);
 const IMPLIED_OPEN_DELIMITERS = [...OPENS, ...IMPLIED_OPEN_TAGS.map(tag => tag.close)];
+/** Every tag that starts healing: each reasoning open, and the closes healed without one. */
+export const THINKING_MARKUP = literalOpeners(IMPLIED_OPEN_DELIMITERS);
 /** A hold needs the buffer tail to be a proper prefix of some delimiter, so it must be shorter than this. */
 const MAX_DELIMITER_LENGTH = Math.max(...IMPLIED_OPEN_DELIMITERS.map(delimiter => delimiter.length));
 const BACKTICK = 0x60;

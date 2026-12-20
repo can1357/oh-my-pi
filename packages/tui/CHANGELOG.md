@@ -2,21 +2,70 @@
 
 ## [Unreleased]
 
-### Fixed
-
-- Fixed forking or rebuilding a long session in Tern resending the whole transcript; blocks that did not change are no longer sent again.
-- Fixed resuming a session in Tern uploading images Tern already holds.
-- Fixed terminals started from a Tern shell, such as an editor's xterm.js terminal, printing Tern's protocol messages as text at startup and showing attached images as rows of boxes.
-### Added
-
-- Markdown replies now render rich blocks: `:::note`/`:::tip`/`:::warning` and other callouts (also written as GitHub `> [!WARNING] Title` alerts), `:::details` and `<details>` folds shown expanded, `:::tabs` shown as labelled panels in order, `:::columns` side by side when the terminal is wide enough, and `[INFERENCE]` drawn as a badge.
-- Markdown replies render `:::steps` as a numbered checklist with ✓/✗/○ status, `:::stats` as a row of before → after tiles with the percent change, `:::tree` with box connectors, and `:::cards` as boxes two per row on wide terminals.
-- File locations such as `src/foo.ts:42` in replies are drawn as file chips and link to the file when it exists.
-- ```` ```diff ```` blocks color added, removed and hunk lines and show the changed file's path in the code frame.
+## [19.8.5] - 2026-12-20
 
 ### Changed
 
-- Markdown headings from level 3 to 6 no longer show `###` marks; each level gets its own style instead.
+- Updated the working spinner to a three-dot snake around the full Braille cell, so it is vertically centered instead of sitting high.
+
+### Fixed
+
+- Fixed fullscreen wheel scrolling stopping after the terminal pane lost focus in multiplexers that still deliver the wheel to unfocused panes, such as Herdr ([#23494](https://github.com/can1357/oh-my-pi/issues/23494)).
+
+## [19.8.3] - 2026-12-19
+
+### Breaking Changes
+
+- `flattenLine` is no longer exported from `@oh-my-pi/pi-tui/text/sanitize`. Import it from `@oh-my-pi/pi-utils` or `@oh-my-pi/pi-utils/format` instead ([#23299](https://github.com/can1357/oh-my-pi/pull/23299) by [@pasquale95](https://github.com/pasquale95)).
+
+### Fixed
+
+- Rendered code no longer sends escape sequences or control characters from the source text to the terminal.
+- Fixed long Tern sessions flooding slow terminals with transcript redraws, and late Tern replies leaking into the shell after exit ([#22763](https://github.com/can1357/oh-my-pi/pull/22763) by [@eggpeat](https://github.com/eggpeat)).
+
+## [19.7.1] - 2026-12-17
+
+### Added
+
+- Overlays can anchor directly to a node, even in another region, using `anchor={{ node, side }}`. In Tern, an overlay child keyed `end` appears at the end of the title row.
+- Editors and inputs now emit a `hold` UI event and call `onHold` when TSP reports a held key listed in the component’s `hold` prop.
+
+## [19.7.0] - 2026-12-15
+
+### Added
+
+- `nativeTspConnection()` now lets native hosts advertise custom features during the handshake, access the terminal’s `audio-endpoints`, and receive other replies through `onReply`.
+- A `change` `UiEvent` can now carry a string `value` containing the text returned by Tern’s editor after a pasted-text chip is edited.
+- Commit hashes in Markdown code spans now appear as chips with the `icon.commit` glyph and a link-colored hash.
+- Set `SurfaceTemplate.holdDock` to `false` to let the inline dock follow shrinking content instead of staying at the bottom of the screen below blank rows.
+- Kitty-compatible terminals that support file transfers can now load inline images from file paths instead of receiving base64 data. Enable this with `BlobFiles` and `setBlobFiles` from `@oh-my-pi/pi-tui/native/blobs`; set `PI_NO_KITTY_FILES=1` to disable it.
+
+### Changed
+
+- The ASCII symbol set now displays the tool icon (`icon.extensionTool`) as `#` instead of `TL`.
+
+### Fixed
+
+- Markdown file references now show language icons for recognized file types and retain the generic file icon for unknown types.
+- Resizing now avoids stalls from off-screen Kitty images and flashing in long transcripts. The visible screen redraws immediately, and scrollback rebuilds in the background without blocking subsequent resizes.
+- Fixed the terminal cursor disappearing when a focused dialog forwards edits to an editor. Use `EditorTerm.caretFocus` to specify which other node can keep the editor’s caret visible while focused ([#22064](https://github.com/can1357/oh-my-pi/issues/22064), [#22115](https://github.com/can1357/oh-my-pi/pull/22115) by [@J4ck1e2000](https://github.com/J4ck1e2000)).
+
+## [19.6.1] - 2026-12-14
+
+### Added
+
+- Markdown replies now render callouts (including GitHub-style alerts), expanded details, tab panels, columns, numbered steps with status indicators, before-and-after stats, trees, cards, and an inference badge. Columns and cards appear side by side when the terminal is wide enough.
+- File references such as `src/foo.ts:42` appear as compact labels and link to the file when it exists.
+- Diff blocks highlight additions, deletions, and hunk headers and show the changed file’s path.
+
+### Changed
+
+- Markdown headings at levels 3–6 now use distinct styles instead of displaying hash marks.
+
+### Fixed
+
+- Tern no longer resends unchanged transcript content when forking or rebuilding long sessions, or reuploads images it already has when resuming a session.
+- Fixed stray text at startup and images appearing as rows of boxes in terminals launched from a Tern shell, including editor terminals that use xterm.js.
 
 ## [19.6.0] - 2026-12-12
 

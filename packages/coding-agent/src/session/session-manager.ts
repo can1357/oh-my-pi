@@ -25,6 +25,7 @@ import {
 	isFsError,
 	isRecord,
 	logger,
+	normalizePathForComparison,
 	pathIsWithin,
 	spillIdOfFileName,
 	stringifyJson,
@@ -44,6 +45,7 @@ import { ArtifactManager, type ArtifactManagerApi } from "./artifacts";
 import { type ProjectPathMove, remapMovePath } from "./move-control";
 import { ProjectMoveWriter } from "./project-move-writer";
 import { type BlobPutOptions, type BlobPutResult, BlobStore, lazyImageDataSync } from "./blob-store";
+import { invalidateMessageCache } from "@oh-my-pi/pi-agent-core/compaction";
 import { ColdStore, readColdTransiently } from "./cold-store";
 import type { CompactionMethod } from "./compaction";
 import {
@@ -1223,12 +1225,18 @@ export class SessionPersistenceIndeterminateError extends AggregateError {
 	readonly recoveryErrors: readonly Error[];
 
 	constructor(operationError: Error, recoveryErrors: readonly Error[]) {
+		// A failed repair of an already indeterminate session names the failure that started it, not the
+		// latched report, which would nest one level deeper on every retry.
+		const cause =
+			operationError instanceof SessionPersistenceIndeterminateError
+				? operationError.operationError
+				: operationError;
 		super(
-			[operationError, ...recoveryErrors],
-			`Session persistence is indeterminate after "${operationError.message}" and authoritative repair failed.`,
+			[cause, ...recoveryErrors],
+			`Session persistence is indeterminate after "${cause.message}" and authoritative repair failed.`,
 		);
 		this.name = "SessionPersistenceIndeterminateError";
-		this.operationError = operationError;
+		this.operationError = cause;
 		this.recoveryErrors = [...recoveryErrors];
 	}
 }
@@ -3268,12 +3276,16 @@ export class SessionManager {
 		// cannot enter. Keep the current cwd so the session stays where the
 		// user already is.
 		const headerCwd = header.cwd ? path.resolve(header.cwd) : undefined;
-		if (headerCwd && headerCwd !== path.resolve(this.#cwd) && (await directoryIsEnterable(headerCwd))) {
+		// A symlink spelling of the runtime cwd (`/tmp/x` vs `/private/tmp/x`) is the same
+		// directory: keep the runtime spelling so later cwd checks still match it (#23311).
+		const movesCwd =
+			headerCwd !== undefined && normalizePathForComparison(headerCwd) !== normalizePathForComparison(this.#cwd);
+		if (headerCwd && movesCwd && (await directoryIsEnterable(headerCwd))) {
 			this.#cwd = headerCwd;
 			this.#sessionDir = path.dirname(resolvedSessionFile);
 			this.#fallbackRuntimeOnly = false;
 			this.#rememberBreadcrumb(this.#cwd, resolvedSessionFile);
-		} else if (headerCwd && headerCwd !== path.resolve(this.#cwd)) {
+		} else if (movesCwd) {
 			// Header cwd not enterable: keep runtime cwd but mark fallback
 			// so workspace changes stay runtime-only until the transcript
 			// is relocated.
@@ -4961,20 +4973,24 @@ export class SessionManager {
 			this.#cold ??= ColdStore.open(path.dirname(sessionFile)) ?? null;
 			if (!this.#cold) return;
 			const message = entry.message;
+			let stowed = false;
 			switch (message.role) {
 				case "assistant":
-					this.#cold.stow(message, "content");
-					this.#cold.stow(message, "providerPayload");
+					stowed = this.#cold.stow(message, "content");
+					stowed = this.#cold.stow(message, "providerPayload") || stowed;
 					break;
 				case "toolResult":
-					this.#cold.stow(message, "content");
+					stowed = this.#cold.stow(message, "content");
 					// Task results stay: the usage index reads their details on every rebuild.
-					if (message.toolName !== "task") this.#cold.stow(message, "details");
+					if (message.toolName !== "task") stowed = this.#cold.stow(message, "details") || stowed;
 					break;
 				case "user":
-					this.#cold.stow(message, "content");
+					stowed = this.#cold.stow(message, "content");
 					break;
 			}
+			// The journal keeps the message alive as a cache key, and its cached model conversion still
+			// references the payload just moved to disk.
+			if (stowed) invalidateMessageCache(message);
 		}
 	}
 
@@ -5245,6 +5261,16 @@ export class SessionManager {
 		using _writer = this.#moveWriter.enter();
 		if (this.#header.taskPromptCacheKey === key && this.#header.providerPromptCacheKey === undefined) return;
 		this.#header.taskPromptCacheKey = key;
+		this.#header.providerPromptCacheKey = undefined;
+		if (!this.#persist || !this.#sessionFile || !this.#shouldHaveSessionFile()) return;
+		this.#rewriteRequired = true;
+		await this.#rewriteAtomically();
+	}
+
+	/** Forget an inherited `providerPromptCacheKey` the live session stopped sending; a different key is kept. */
+	async dropProviderPromptCacheKey(key: string): Promise<void> {
+		using _writer = this.#moveWriter.enter();
+		if (this.#header.providerPromptCacheKey !== key) return;
 		this.#header.providerPromptCacheKey = undefined;
 		if (!this.#persist || !this.#sessionFile || !this.#shouldHaveSessionFile()) return;
 		this.#rewriteRequired = true;
@@ -6138,6 +6164,7 @@ export function extractSessionInit(entries: readonly FileEntry[]): PersistedSess
 			perCallModelIdentity: entry.perCallModelIdentity,
 			perCallThinkingLevel: entry.perCallThinkingLevel,
 			...(entry.taskEffortCeiling ? { taskEffortCeiling: true } : undefined),
+			parentEffortCeiling: entry.parentEffortCeiling,
 			retryFallback: entry.retryFallback,
 			readOnly: entry.readOnly,
 			outputSchema: entry.outputSchema,
