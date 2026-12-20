@@ -404,6 +404,14 @@ export interface MCPManagerGlobal {
  */
 export class MCPManager implements MCPManagerApi {
 	static #instance: MCPManager | undefined;
+	/** Who installed the instance: a session's token, or undefined when the installer named none. */
+	static #instanceInstaller: object | undefined;
+	/**
+	 * Rises by one at each installer change of the instance, and falls only when a session's hand-back restores the
+	 * generation its install displaced ({@link restoreInstance}). A hand-back runs only while this still equals the
+	 * generation the session's own {@link setInstance} returned, so only the latest install is ever undone.
+	 */
+	static #instanceGeneration = 0;
 	static #deferred: (() => Promise<MCPManager>) | undefined;
 	static #deferredLoad: Promise<MCPManager> | undefined;
 	static #global: MCPManagerGlobal | undefined;
@@ -422,9 +430,37 @@ export class MCPManager implements MCPManagerApi {
 		return MCPManager.#instance;
 	}
 
-	/** Install or clear the process-global instance. */
-	static setInstance(value: MCPManager | undefined): void {
+	/**
+	 * Install or clear the process-global instance. `installer` identifies the session that installs it, if any; a
+	 * change of installer advances the generation. Returns the generation this install was assigned.
+	 */
+	static setInstance(value: MCPManager | undefined, installer?: object): number {
+		if (installer !== MCPManager.#instanceInstaller) MCPManager.#instanceGeneration++;
 		MCPManager.#instance = value;
+		MCPManager.#instanceInstaller = installer;
+		return MCPManager.#instanceGeneration;
+	}
+
+	/** The instance {@link setInstance} installed, never another thread's ({@link installGlobal}). */
+	static getInstalledInstance(): MCPManager | undefined {
+		return MCPManager.#instance;
+	}
+
+	/** Who installed the instance ({@link setInstance}); undefined when the installer named none. */
+	static getInstanceInstaller(): object | undefined {
+		return MCPManager.#instanceInstaller;
+	}
+
+	/** The generation of the instance ({@link setInstance}). */
+	static getInstanceGeneration(): number {
+		return MCPManager.#instanceGeneration;
+	}
+
+	/** Restore an instance a session's hand-back displaced: value, installer and generation together. */
+	static restoreInstance(value: MCPManager | undefined, installer: object | undefined, generation: number): void {
+		MCPManager.#instance = value;
+		MCPManager.#instanceInstaller = installer;
+		MCPManager.#instanceGeneration = generation;
 	}
 
 	/**
@@ -450,7 +486,7 @@ export class MCPManager implements MCPManagerApi {
 		if (!MCPManager.#deferredLoad) {
 			const pending = MCPManager.#deferred().then(manager => {
 				// A loader cleared or replaced mid-load must not install its manager.
-				if (MCPManager.#deferredLoad === pending) MCPManager.#instance = manager;
+				if (MCPManager.#deferredLoad === pending) MCPManager.setInstance(manager);
 				return manager;
 			});
 			MCPManager.#deferredLoad = pending;
@@ -458,9 +494,14 @@ export class MCPManager implements MCPManagerApi {
 		return MCPManager.#deferredLoad;
 	}
 
-	/** Reset the process-global instance and any deferred loader. Test-only. */
+	/**
+	 * Reset the process-global instance and any deferred loader. Test-only. Advances the generation, so no earlier
+	 * install is handed back.
+	 */
 	static resetForTests(): void {
 		MCPManager.#instance = undefined;
+		MCPManager.#instanceInstaller = undefined;
+		MCPManager.#instanceGeneration++;
 		MCPManager.setDeferredInstance(undefined);
 	}
 

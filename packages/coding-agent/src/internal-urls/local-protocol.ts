@@ -444,20 +444,61 @@ export class LocalProtocolHandler implements ProtocolHandler {
 	};
 
 	static #override: LocalProtocolOptions | undefined;
+	/** Who installed the override: a session's token, or undefined when the installer named none. */
+	static #overrideInstaller: object | undefined;
+	/**
+	 * Rises by one at each installer change of the override, and falls only when a session's hand-back restores the
+	 * generation its install displaced ({@link restoreOverride}). A hand-back runs only while this still equals the
+	 * generation the session's own {@link setOverride} returned, so only the latest install is ever undone.
+	 */
+	static #overrideGeneration = 0;
 
 	/**
 	 * Install a process-global override that wins over the AgentRegistry-based
 	 * derivation. Used by top-level SDK consumers that wire
 	 * `localProtocolOptions` on `createAgentSession`; subagents keep their
-	 * inherited mapping session-bound.
+	 * inherited mapping session-bound. `installer` identifies the session that
+	 * installs it, if any; a change of installer advances the generation.
+	 * Returns the generation this install was assigned.
 	 */
-	static setOverride(value: LocalProtocolOptions | undefined): void {
+	static setOverride(value: LocalProtocolOptions | undefined, installer?: object): number {
+		if (installer !== LocalProtocolHandler.#overrideInstaller) LocalProtocolHandler.#overrideGeneration++;
 		LocalProtocolHandler.#override = value;
+		LocalProtocolHandler.#overrideInstaller = installer;
+		return LocalProtocolHandler.#overrideGeneration;
 	}
 
-	/** Reset the process-global override. Test-only. */
+	/** The process-global override ({@link setOverride}), if one is installed. */
+	static getOverride(): LocalProtocolOptions | undefined {
+		return LocalProtocolHandler.#override;
+	}
+
+	/** Who installed the override ({@link setOverride}); undefined when the installer named none. */
+	static getOverrideInstaller(): object | undefined {
+		return LocalProtocolHandler.#overrideInstaller;
+	}
+
+	/** The generation of the override ({@link setOverride}). */
+	static getOverrideGeneration(): number {
+		return LocalProtocolHandler.#overrideGeneration;
+	}
+
+	/** Restore an override a session's hand-back displaced: value, installer and generation together. */
+	static restoreOverride(
+		value: LocalProtocolOptions | undefined,
+		installer: object | undefined,
+		generation: number,
+	): void {
+		LocalProtocolHandler.#override = value;
+		LocalProtocolHandler.#overrideInstaller = installer;
+		LocalProtocolHandler.#overrideGeneration = generation;
+	}
+
+	/** Reset the process-global override. Test-only. Advances the generation, so no earlier install is handed back. */
 	static resetOverrideForTests(): void {
 		LocalProtocolHandler.#override = undefined;
+		LocalProtocolHandler.#overrideInstaller = undefined;
+		LocalProtocolHandler.#overrideGeneration++;
 	}
 
 	/**
