@@ -2455,14 +2455,16 @@ export interface ExtensionAPI {
 	 * from the block and the extension's own state only, keyed by block id rather than by run. A
 	 * block the user expanded is always drawn in full, and `display.toolActivity: hidden` still hides
 	 * tool activity; a tool call no presenter answers for draws as `display.toolActivity` says (one
-	 * activity row under `concise`). A focused subagent, a collab guest and the transcript overlays draw stock
-	 * cards. Display only: the session, exports and model context are unchanged. Returns a
+	 * activity row under `concise`). Set `focusedSubagents` to also present focused subagents.
+	 * The second argument then identifies the child session; it is undefined on main.
+	 * Collab guests and transcript overlays draw stock cards. Display only: the session,
+	 * exports and model context are unchanged. Returns a
 	 * disposer that removes the presenter. Presenters run synchronously while the transcript draws,
 	 * so keep them cheap. Interactive mode only, and only while the
 	 * `extensionRenderers.transcriptPresenters` setting is on; elsewhere the presenter is registered
 	 * but never asked.
 	 */
-	registerTranscriptPresenter(presenter: TranscriptPresenter): () => void;
+	registerTranscriptPresenter(presenter: TranscriptPresenter, options?: { focusedSubagents?: boolean }): () => void;
 
 	/**
 	 * Claim a link scheme (e.g. `"cc-stretch"` for `cc-stretch:…` links). In a plain terminal,
@@ -2908,7 +2910,7 @@ export interface Extension {
 	assistantThinkingRenderers: AssistantThinkingRenderer[];
 	assistantTextRenderers: AssistantTextRenderer[];
 	/** Presenters registered with `registerTranscriptPresenter`, in registration order. */
-	transcriptPresenters: TranscriptPresenter[];
+	transcriptPresenters: Array<{ present: TranscriptPresenter; focusedSubagents: boolean }>;
 	/** Link schemes claimed with `registerLinkScheme`, lowercase. */
 	linkSchemes: string[];
 	fileWriteFallbackHandlers: FileWriteFallbackHandler[];

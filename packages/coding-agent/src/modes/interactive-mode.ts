@@ -4134,10 +4134,12 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#linkBrowser?.replies.set(this.#linkReplies());
 	}
 
-	/** Install the main session's transcript presenters (subagent views and collab guests draw stock cards); true when changed. */
+	/** Only the main runner owns the UI, including when presenting a focused child. */
 	#applyTranscriptPresenters(): boolean {
-		const runner = this.viewSession === this.session && !this.collabGuest ? this.session.extensionRunner : undefined;
-		return this.#presenter.setPresenters(runner?.getTranscriptPresenters() ?? []);
+		const runner = this.collabGuest ? undefined : this.session.extensionRunner;
+		const view = this.viewSession;
+		const child = view === this.session ? undefined : view.sessionManager.getSessionId();
+		return this.#presenter.setPresenters(runner?.getTranscriptPresenters(child !== undefined) ?? [], child);
 	}
 
 	#syncTranscriptPresenters(): void {

@@ -199,6 +199,7 @@ interface PromptReaction {
 
 /** A deferred run and the block that shows it until the turn ends. */
 interface PendingRun {
+	readonly scope: PresentationScope;
 	readonly run: ExecRun;
 	readonly message: Signal<BashExecutionMessage | PythonExecutionMessage>;
 	/** Present for live runs only. A record replaces this provisional message. */
@@ -207,16 +208,36 @@ interface PendingRun {
 	readonly restoredFrom?: BashExecutionMessage | PythonExecutionMessage;
 }
 
+/** Mounted blocks retain their own scope while a different transcript is being built or shown. */
+class PresentationScope {
+	readonly presenters = signal<readonly PresenterFn[]>([]);
+	readonly revision = signal(0);
+	readonly idRevisions = new Map<string, Signal<number>>();
+
+	constructor(readonly subagentSessionId?: string) {}
+
+	watch(id: string): void {
+		this.revision();
+		let revision = this.idRevisions.get(id);
+		if (!revision) {
+			revision = signal(0);
+			this.idRevisions.set(id, revision);
+		}
+		revision();
+	}
+}
+
 /** See the module docs. */
 export class TranscriptPresenter {
 	readonly #host: PresenterHost;
-	readonly #presenters = signal<readonly PresenterFn[]>([]);
-	/** Bumped to ask the presenters again. */
-	readonly #presentationRevision = signal(0);
+	// Main can be parked and restored. Child scopes live only as long as their blocks.
+	readonly #mainScope = new PresentationScope();
+	#scope = this.#mainScope;
+	// Extension refreshes don't identify a session. Defer matching main invalidations
+	// until return: the parked blocks can be reused without another presentation pass.
+	readonly #pendingMainRefresh = new Set<Signal<number>>();
 	/** Bumped when the extensions' assistant renderers change. */
 	readonly #rendererRevision = signal(0);
-	/** Per presented id: bumped when a refresh names it (see {@link refreshPresentation}). */
-	readonly #idRevisions = new Map<string, Signal<number>>();
 	/** A history replay asked for and not yet drawn (one per frame however many retired blocks changed). */
 	#replayOwed = false;
 	/** The host whose frames clear {@link #replayOwed}, and how to stop watching them. */
@@ -267,13 +288,25 @@ export class TranscriptPresenter {
 		return isLocalAgentSession(session) ? session.obfuscator : undefined;
 	};
 
-	/** Install the extension transcript presenters; true when the set changed. */
-	setPresenters(presenters: readonly PresenterFn[]): boolean {
-		const current = this.#presenters.peek();
-		if (current.length === presenters.length && current.every((presenter, i) => presenter === presenters[i]))
-			return false;
-		this.#presenters.set(presenters);
-		return true;
+	/** Select the scope for new blocks and catch up parked main cards before they become visible. */
+	setPresenters(presenters: readonly PresenterFn[], subagentSessionId?: string): boolean {
+		if (this.#scope.subagentSessionId !== subagentSessionId) {
+			this.#scope = subagentSessionId === undefined ? this.#mainScope : new PresentationScope(subagentSessionId);
+		}
+		const current = this.#scope.presenters.peek();
+		const changed =
+			current.length !== presenters.length || current.some((presenter, i) => presenter !== presenters[i]);
+		if (this.#scope === this.#mainScope && this.#pendingMainRefresh.size) {
+			// Replacing the presenter list already invalidates every mounted card.
+			if (!changed) {
+				batch(() => {
+					for (const revision of this.#pendingMainRefresh) revision.update(n => n + 1);
+				});
+			}
+			this.#pendingMainRefresh.clear();
+		}
+		if (changed) this.#scope.presenters.set(presenters);
+		return changed;
 	}
 
 	/**
@@ -289,25 +322,26 @@ export class TranscriptPresenter {
 	 * on screen repaints; one with rows in scrollback replays history (once per frame).
 	 */
 	refreshPresentation(ids?: Iterable<string>): void {
+		const { revision, idRevisions } = this.#scope;
+		const parked = this.#scope !== this.#mainScope;
 		if (!ids) {
-			this.#presentationRevision.set(this.#presentationRevision.peek() + 1);
+			if (parked) {
+				this.#pendingMainRefresh.clear();
+				this.#pendingMainRefresh.add(this.#mainScope.revision);
+			}
+			revision.update(n => n + 1);
 			return;
 		}
+		const defer = parked && !this.#pendingMainRefresh.has(this.#mainScope.revision);
 		batch(() => {
 			for (const id of ids) {
-				const revision = this.#idRevisions.get(id);
-				revision?.set(revision.peek() + 1);
+				if (defer) {
+					const main = this.#mainScope.idRevisions.get(id);
+					if (main) this.#pendingMainRefresh.add(main);
+				}
+				idRevisions.get(id)?.update(n => n + 1);
 			}
 		});
-	}
-
-	#revisionOf(id: string): number {
-		let revision = this.#idRevisions.get(id);
-		if (!revision) {
-			revision = signal(0);
-			this.#idRevisions.set(id, revision);
-		}
-		return revision();
 	}
 
 	/**
@@ -344,14 +378,13 @@ export class TranscriptPresenter {
 		host.replayHistory();
 	}
 
-	/** The presenters' answer for `block` (the first other than `undefined`); `undefined` draws it in full. */
-	presentationOf(block: Parameters<PresenterFn>[0]): TranscriptPresentation {
-		this.#presentationRevision();
-		this.#revisionOf(block.id);
-		for (const presenter of this.#presenters()) {
+	/** Ask the presenters belonging to the block, not the view currently taking focus. */
+	presentationOf(block: PresentedTranscriptBlock, scope: PresentationScope): TranscriptPresentation {
+		scope.watch(block.id);
+		for (const presenter of scope.presenters()) {
 			let answer: TranscriptPresentation | null;
 			try {
-				answer = readTranscriptPresentation(presenter(block));
+				answer = readTranscriptPresentation(presenter(block, scope.subagentSessionId));
 			} catch {
 				continue;
 			}
@@ -623,11 +656,12 @@ export class TranscriptPresenter {
 		if (!face) return undefined;
 		const { display } = this.#host;
 		const presented = face.presented;
+		const scope = this.#scope;
 		const packed = signal(false);
 		const factory = presented
 			? () => {
 					const fold = cardExpansion(display.toolOutputExpanded);
-					const presentation = computed(() => this.presentationOf(messageBlock(presented)));
+					const presentation = computed(() => this.presentationOf(messageBlock(presented), scope));
 					this.#watchPresentation(() => block, presentation);
 					return (
 						<PresentedBlockNode
@@ -670,11 +704,12 @@ export class TranscriptPresenter {
 	presentEvent(event: Accessor<TranscriptEvent>): TranscriptBlock {
 		const { display } = this.#host;
 		const id = `${untrack(event).type}:${++nextEventId}`;
+		const scope = this.#scope;
 		const presented = computed((): PresentedTranscriptBlock => ({ type: "event", id, event: event() }));
 		const packed = signal(false);
 		const factory = () => {
 			const fold = cardExpansion(display.toolOutputExpanded);
-			const presentation = computed(() => this.presentationOf(presented()));
+			const presentation = computed(() => this.presentationOf(presented(), scope));
 			this.#watchPresentation(() => block, presentation);
 			const visible = () => display.toolActivity() !== "hidden";
 			return (
@@ -840,6 +875,7 @@ export class TranscriptPresenter {
 		// draws its look (not with tool activity hidden or a compact presentation). A replayed one
 		// (its result dated by history) does not hold (a rebuild would pin the transcript behind it).
 		const striking = spec.name === "todo" ? signal(false) : undefined;
+		const scope = this.#scope;
 		let strikeEnd: Timer | undefined;
 		const factory = () => {
 			// The call is made outside the block's scope: it goes when the block does.
@@ -863,17 +899,20 @@ export class TranscriptPresenter {
 			});
 			const answer = computed(() => {
 				const result = call.facts.result();
-				return this.presentationOf({
-					type: "toolCall",
-					id: call.id,
-					toolName: call.name,
-					args: call.facts.args(),
-					...(result ? { result } : {}),
-					isError: result?.isError === true,
-					// What omp's own card draws: a viewport-only Bash card shows its job frames as static
-					// results, so a presenter sees no partial-to-final flip when its rows reach scrollback.
-					isPartial: result === undefined || call.facts.partial(),
-				});
+				return this.presentationOf(
+					{
+						type: "toolCall",
+						id: call.id,
+						toolName: call.name,
+						args: call.facts.args(),
+						...(result ? { result } : {}),
+						isError: result?.isError === true,
+						// What omp's own card draws: a viewport-only Bash card shows its job frames as static
+						// results, so a presenter sees no partial-to-final flip when its rows reach scrollback.
+						isPartial: result === undefined || call.facts.partial(),
+					},
+					scope,
+				);
 			});
 			effect(() => {
 				const presentation = toolPresentation(answer(), display.toolActivity());
@@ -1012,6 +1051,7 @@ export class TranscriptPresenter {
 		}
 
 		const group = new ReadGroup({ showContentPreview: display.readPreview.peek(), obfuscator: this.#obfuscator });
+		const presentationScope = this.#scope;
 		const factory = () => {
 			// A mixed group's rows can change independently. Keep each extension answer subscribed
 			// to its own inputs and presentation revisions, not to the whole group's membership.
@@ -1021,13 +1061,13 @@ export class TranscriptPresenter {
 			group.setPresenter(read => {
 				let memo = answers.get(read.id);
 				if (!memo) {
-					if (!this.#presenters().length) return toolPresentation(undefined, display.toolActivity());
+					if (!presentationScope.presenters().length) return toolPresentation(undefined, display.toolActivity());
 					const input = signal(read);
 					const scope = new Owner(owner);
 					let last: string | undefined;
 					const answer = runWithOwner(scope, () =>
 						computed(() => {
-							const value = this.presentationOf(input());
+							const value = this.presentationOf(input(), presentationScope);
 							const key = JSON.stringify(value ?? null);
 							if (last !== undefined && key !== last && untrack(() => transcript.retired(block)))
 								this.#oweReplay();
@@ -1070,8 +1110,8 @@ export class TranscriptPresenter {
 				untrack(() => group.setActivityVisible(value));
 			});
 			effect(() => {
-				this.#presentationRevision();
-				this.#presenters();
+				presentationScope.revision();
+				presentationScope.presenters();
 				untrack(() => group.refreshPresentation());
 			});
 			const notices = (): JSXNode[] => {
@@ -1154,6 +1194,7 @@ export class TranscriptPresenter {
 		const first = recorded ?? provisionalMessage(run);
 		const message = signal(first);
 		const pending: PendingRun = {
+			scope: this.#scope,
 			run,
 			message,
 			provisional: recorded ? undefined : first,
@@ -1163,10 +1204,7 @@ export class TranscriptPresenter {
 		if (options?.deferred) {
 			this.#pendingRuns.push(pending);
 			this.#host.pendingShellRuns.push(
-				mountNode(
-					() => <col role="omp.pending-run">{this.#runFace(run, message, () => undefined)}</col>,
-					"A shell run",
-				),
+				mountNode(() => <col role="omp.pending-run">{this.#runFace(pending, () => undefined)}</col>, "A shell run"),
 			);
 		} else {
 			block = this.#mountRun(pending);
@@ -1195,7 +1233,7 @@ export class TranscriptPresenter {
 			effect(() => {
 				if (run.status() !== "running") this.#settleSoon(() => block);
 			});
-			return this.#runFace(run, message, () => block, packed);
+			return this.#runFace(pending, () => block, packed);
 		};
 		const block = this.#mount(factory, { compact: packed });
 		this.register(block, { kind: "exec", run });
@@ -1211,8 +1249,7 @@ export class TranscriptPresenter {
 	 * `packed` follows whether presenters draw it compact or hidden.
 	 */
 	#runFace(
-		run: ExecRun,
-		message: Signal<BashExecutionMessage | PythonExecutionMessage>,
+		{ run, message, scope }: PendingRun,
 		block: () => TranscriptBlock | undefined,
 		packed?: Signal<boolean>,
 	): JSXNode {
@@ -1222,7 +1259,7 @@ export class TranscriptPresenter {
 			untrack(() => run.setExpanded(value));
 		});
 		const presented = computed(() => messageBlock(message()));
-		const presentation = computed(() => this.presentationOf(presented()));
+		const presentation = computed(() => this.presentationOf(presented(), scope));
 		this.#watchPresentation(block, presentation);
 		return (
 			<PresentedBlockNode

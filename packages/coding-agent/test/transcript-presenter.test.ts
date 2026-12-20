@@ -20,6 +20,7 @@ import { ExtensionRuntime, loadExtensionFromFactory } from "@oh-my-pi/pi-coding-
 import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
 import { cfgExtensionTranscriptPresenters } from "@oh-my-pi/pi-coding-agent/extensibility/settings";
 import { InteractiveMode } from "@oh-my-pi/pi-coding-agent/modes/interactive-mode";
+import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -533,37 +534,145 @@ describe("extension transcript presenters", () => {
 		}
 	});
 
-	it("draws a focused subagent's transcript with stock cards, and the main presenters again on return", async () => {
-		// Regression guard: presenters (the main session's or the subagent's own) drawing a focused
-		// subagent's transcript, whose runs the main session's settle never sees.
-		await installExtensions(toolRows());
-		appendToolCall("main1", 10);
-		await startRendered();
-		expect(chat()).toContain("ROW-main1");
-		const childDir = path.join(tempDir.path(), "child");
+	function spawnPresenterChild(id: string): AgentSession {
+		const dir = path.join(tempDir.path(), id);
 		const child = new AgentSession({
-			agent: new Agent({ initialState: { model: session.model!, systemPrompt: ["Test"], tools: [], messages: [] } }),
-			sessionManager: SessionManager.create(childDir, childDir),
+			agent: new Agent({
+				initialState: { model: session.model!, systemPrompt: ["Test"], tools: [], messages: [] },
+			}),
+			sessionManager: SessionManager.create(dir, dir),
 			settings: Settings.isolated(),
 			modelRegistry,
 		});
+		AgentRegistry.global().register({
+			id,
+			displayName: id,
+			kind: "sub",
+			parentId: "Main",
+			session: child,
+			status: "running",
+		});
+		return child;
+	}
+
+	it.each(["targeted", "full"])("applies a %s refresh to retained main cards on return", async kind => {
+		let state = "pending";
+		const asked: string[] = [];
+		const { runner } = await installExtensions(
+			presenter(block => {
+				if (block.type !== "toolCall") return;
+				asked.push(block.id);
+				return { compact: { label: `${block.id}-${state}` } };
+			}),
+		);
+		appendToolCall("shared", 10);
+		appendToolCall("other", 20);
+		await startRendered();
+		expectText(chat(), ["shared-pending", "other-pending"]);
+		const retained = toolCards()[0]!;
+		const child = spawnPresenterChild("PresenterRefresh");
+		try {
+			appendToolCall("shared", 10, child);
+			await mode.focusAgentSession("PresenterRefresh");
+			asked.length = 0;
+			state = "done";
+			const ui = runner.getUIContext();
+			ui.refreshTranscript(["shared", "unknown"]);
+			if (kind === "full") mode.refreshTranscriptPresentation();
+			ui.refreshTranscript(["shared"]);
+			expectText(chat(), ["OUTPUT-shared"], ["shared-done"]);
+			expect(asked).toEqual([]);
+
+			await mode.unfocusSession();
+			expect(toolCards()[0]).toBe(retained);
+			expectText(chat(), ["shared-done", kind === "full" ? "other-done" : "other-pending"], ["shared-pending"]);
+			expect(asked.sort()).toEqual(kind === "full" ? ["other", "shared"] : ["shared"]);
+
+			// A second visit with no new refresh should not replay previously queued work.
+			asked.length = 0;
+			await mode.focusAgentSession("PresenterRefresh");
+			await mode.unfocusSession();
+			expect(chat()).toContain("shared-done");
+			expect(asked).toEqual([]);
+		} finally {
+			AgentRegistry.global().unregister("PresenterRefresh");
+			await child.dispose();
+		}
+	});
+
+	it("keeps each block's presenter scope across real focus switches and unrelated registrations", async () => {
+		const seen: Array<[string, string | undefined]> = [];
+		let readLabel = "Focused read";
+		let register!: (focusedSubagents: boolean) => () => void;
+		const { runner } = await installExtensions(pi => {
+			pi.registerTranscriptPresenter(
+				(block, sessionId) => {
+					if (block.type !== "toolCall") return;
+					seen.push([block.id, sessionId]);
+					if (block.id === "kid2") return { compact: { label: "Focused command" } };
+					if (block.id === "sibling") return { compact: { label: readLabel } };
+				},
+				{ focusedSubagents: true },
+			);
+			register = focusedSubagents => pi.registerTranscriptPresenter(() => "hidden", { focusedSubagents });
+		}, toolRows());
+		appendToolCall("main1", 10);
+		await startRendered();
+		expect(chat()).toContain("ROW-main1");
+
+		const registry = AgentRegistry.global();
+		const first = spawnPresenterChild("PresenterFirst");
+		const second = spawnPresenterChild("PresenterSecond");
 		try {
 			await installExtensionsOn(
-				child,
+				first,
 				presenter(() => "hidden"),
 			);
-			appendToolCall("kid1", 10, child);
-			// The view switches to the subagent, as focusing it does, and replays its transcript.
-			Object.defineProperty(mode, "viewSession", { configurable: true, get: () => child });
-			await mode.renderInitialMessages();
-			expectText(chat(), ["OUTPUT-kid1"], ["ROW-kid1"]);
+			appendToolCall("kid1", 10, first);
+			appendToolCall("kid2", 20, first);
+			appendCall("read", "sibling", { path: "sample.ts" }, "OUTPUT", 30, second);
+			await mode.focusAgentSession("PresenterFirst");
+			expectText(chat(), ["OUTPUT-kid1", "Focused command"], ["ROW-kid1", "OUTPUT-kid2", "ROW-kid2"]);
 
-			// Focus returns to the main session.
-			Reflect.deleteProperty(mode, "viewSession");
-			await mode.renderInitialMessages();
+			const before = seen.length;
+			const dispose = register(false);
+			dispose();
+			await installExtensionsOn(
+				second,
+				presenter(() => "hidden"),
+			);
+			expect(seen).toHaveLength(before);
+
+			// A genuinely applicable change must still redraw the focused child.
+			const unhide = register(true);
+			expect(chat()).not.toContain("OUTPUT-kid1");
+			unhide();
+			expect(chat()).toContain("OUTPUT-kid1");
+
+			await mode.focusAgentSession("PresenterSecond");
+			expect(chat()).toContain("Focused read");
+			const atRefresh = seen.length;
+			readLabel = "Updated read";
+			runner.getUIContext().refreshTranscript(["main1", "kid2", "sibling"]);
+			expect(chat()).toContain("Updated read");
+			expect(seen.slice(atRefresh)).toEqual([["sibling", second.sessionManager.getSessionId()]]);
+			await mode.unfocusSession();
 			expect(chat()).toContain("ROW-main1");
+
+			// Include callbacks from outgoing and parked cards, not just the last draw.
+			const owners: Record<string, string | undefined> = {
+				main1: undefined,
+				kid1: first.sessionManager.getSessionId(),
+				kid2: first.sessionManager.getSessionId(),
+				sibling: second.sessionManager.getSessionId(),
+			};
+			expect(new Set(seen.map(([id]) => id))).toEqual(new Set(Object.keys(owners)));
+			expect(seen.filter(([id, sessionId]) => owners[id] !== sessionId)).toEqual([]);
 		} finally {
-			await child.dispose();
+			registry.unregister("PresenterFirst");
+			registry.unregister("PresenterSecond");
+			await first.dispose();
+			await second.dispose();
 		}
 	});
 
