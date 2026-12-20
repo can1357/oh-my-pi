@@ -5,6 +5,7 @@
 ### Fixed
 
 - `edit` patch mode: an update entry carrying `rename` but no `diff` — a common placeholder shape from weak callers — now fails with an error naming the entry, the rename value, and the remedy, checked before rename resolution so it is no longer masked by a destination-exists error; the `diff`/`rename` schema descriptions and the patch prompt likewise state that `rename` is only valid together with `diff` in the same entry. No file is changed.
+
 ## [19.8.5] - 2026-12-20
 
 ### Added
