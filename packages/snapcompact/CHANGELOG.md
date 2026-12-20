@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [19.8.6] - 2026-12-20
+
 ### Changed
 
 - `providerFrameBudget()` now caps a compaction archive at half the provider's image budget (at least one frame), leaving the other half for live images, so new screenshots no longer push archive frames out one at a time and re-cache the conversation.

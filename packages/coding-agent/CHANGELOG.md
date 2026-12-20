@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [19.8.6] - 2026-12-20
+
 ### Fixed
 
 - Images dropped to fit a provider's image count or size limit stay dropped for the rest of the session while that model's prompt cache stays warm, so pruning a result or removing an attachment no longer brings an old image back and rewrites the whole cached prompt.
