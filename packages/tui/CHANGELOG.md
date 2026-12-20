@@ -4,7 +4,7 @@
 
 ### Added
 
-- Added the `dark-ink`, `dark-moss`, `dark-moonstone` and `dark-vellum` built-in themes: white ink on a black canvas, pale mint on deep evergreen, cool white on blue-black slate, and warm ivory on a near-black page. Each keeps color for status, diffs and syntax and draws everything else in neutral or tinted inks.
+- Added the `dark-ink`, `dark-moss`, `dark-moonstone` and `dark-vellum` themes ([#23605](https://github.com/can1357/oh-my-pi/pull/23605) by [@Xytronix](https://github.com/Xytronix)).
 
 ## [19.8.5] - 2026-12-20
 
