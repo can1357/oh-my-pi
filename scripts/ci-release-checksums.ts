@@ -16,8 +16,8 @@
  * repeated builds into the same output directory.
  */
 
-import * as fs from "node:fs/promises";
 import * as path from "node:path";
+import { writeFileAtomically } from "../packages/coding-agent/src/utils/atomic-file.ts";
 
 export interface ChecksumEntry {
 	name: string;
@@ -42,20 +42,11 @@ export async function hashAsset(assetPath: string): Promise<ChecksumEntry> {
 	return { name: path.basename(assetPath), sha256: hasher.digest("hex") };
 }
 
-async function writeAtomic(outFile: string, content: string): Promise<void> {
-	const tmpFile = `${outFile}.tmp.${process.pid}.${Date.now()}`;
-	try {
-		await Bun.write(tmpFile, content);
-		await fs.rename(tmpFile, outFile);
-	} catch (err) {
-		await fs.rm(tmpFile, { force: true }).catch(() => {});
-		throw err;
-	}
-}
+const CHECKSUM_FILE_MODE = 0o644;
 
 export async function writeReleaseChecksums(outFile: string, assetPaths: readonly string[]): Promise<ChecksumEntry[]> {
 	const entries = await Promise.all(assetPaths.map(hashAsset));
-	await writeAtomic(outFile, formatChecksums(entries));
+	await writeFileAtomically(outFile, formatChecksums(entries), CHECKSUM_FILE_MODE);
 	return entries;
 }
 
@@ -92,7 +83,7 @@ export async function updateReleaseChecksums(
 	}
 
 	const finalEntries = [...merged.values()];
-	await writeAtomic(outFile, formatChecksums(finalEntries));
+	await writeFileAtomically(outFile, formatChecksums(finalEntries), CHECKSUM_FILE_MODE);
 	return finalEntries;
 }
 

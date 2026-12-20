@@ -312,6 +312,7 @@ cat > "$STAGE_OMP" << EOF
 set -e
 OMP_LAUNCH_CWD="\$PWD"
 export OMP_LAUNCH_CWD
+export OMP_RESTART_LAUNCHER="\${HOME}/.local/bin/omp"
 export PI_NATIVES_DIR="\${HOME}/.omp/natives"
 LAUNCH_DIR="\${OMP_DEV_LAUNCH_DIR:-\${HOME}/.omp/.dev-cwd}"
 [ -d "\$LAUNCH_DIR" ] || mkdir -p "\$LAUNCH_DIR"

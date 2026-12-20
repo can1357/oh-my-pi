@@ -1,5 +1,7 @@
 import * as fs from "node:fs";
-import { hasFsCode, isEexist, isEnoent, logger, toError } from "@oh-my-pi/pi-utils";
+import { hasFsCode, isEexist, isEnoent } from "@oh-my-pi/pi-utils/fs-error";
+import * as logger from "@oh-my-pi/pi-utils/logger";
+import { toError } from "@oh-my-pi/pi-utils/type-guards";
 
 const RENAME_RETRY_BUDGET_MS = 2_000;
 const RENAME_RETRY_INITIAL_MS = 5;

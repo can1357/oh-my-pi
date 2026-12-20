@@ -8,15 +8,12 @@
  */
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
+import { isRecord } from "@oh-my-pi/pi-utils/type-guards";
 import { embeddedRelayExtensionFiles } from "../../packages/coding-agent/scripts/embed-relay-extension.ts";
 import { buildDocsIndexPayload } from "../../packages/coding-agent/scripts/generate-docs-index.ts";
 import { createJsonParsePlugin } from "../../packages/coding-agent/scripts/json-parse-plugin.ts";
 import { createLegacyPiVirtualModulePlugin } from "../../packages/coding-agent/scripts/legacy-pi-virtual-module.ts";
 import { updateReleaseChecksums } from "../ci-release-checksums.ts";
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-	return typeof value === "object" && value !== null;
-}
 
 function parsePackageVersion(value: unknown, filePath: string): string {
 	if (!isRecord(value) || typeof value.version !== "string" || value.version.trim().length === 0) {
@@ -67,7 +64,7 @@ await fs.mkdir(outDir, { recursive: true });
 
 console.log(`=== Building oh-my-pi v${version} JS/TS bundle ===`);
 await runCommand(["bun", "run", "gen:stats"], statsDir);
-let output: Awaited<ReturnType<typeof Bun.build>>;
+let output: Bun.BuildOutput;
 try {
 	const docsPayload = await buildDocsIndexPayload();
 	output = await Bun.build({

@@ -45,7 +45,7 @@ import { isNativeShell, runNativeShell } from "./cli/native-shell";
 import { isSessionPathArg } from "./cli/flag-tables";
 import { extractProfileFlags } from "./cli/profile-bootstrap";
 import { scanPrepaintArgv } from "./cli/prepaint";
-import { attachRestartSupervisor, superviseRestarts } from "./cli/restart-supervisor";
+import { attachRestartSupervisor, captureRestartLauncher, superviseRestarts } from "./cli/restart-supervisor";
 import {
 	AUTO_UPDATE_WORKER_ARG,
 	COMPUTER_WORKER_ARG,
@@ -95,6 +95,7 @@ if (process.platform !== "win32") {
 // CLI builds are unaffected. A compiled binary's entry module is by definition
 // the process entry, so the define-folded PI_COMPILED marker stands in.
 const isProcessEntry = import.meta.main || process.env.PI_COMPILED === "true";
+if (isProcessEntry && Bun.isMainThread) captureRestartLauncher();
 const supervised = isProcessEntry && Bun.isMainThread && attachRestartSupervisor();
 
 /**
