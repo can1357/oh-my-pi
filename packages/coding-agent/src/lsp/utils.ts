@@ -10,11 +10,14 @@ import {
 	type DiagnosticSeverity,
 	type DocumentSymbol,
 	type Location,
+	type Position,
+	type Range,
 	type SymbolInformation,
 	type SymbolKind,
 	type WorkspaceEdit,
 } from "./types";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
+import { comparePosition, isEmptyRange, positionsEqual } from "./edits";
 import { uriToFile } from "./uri";
 
 export { detectLanguageId } from "../utils/lang-from-path";
@@ -83,25 +86,18 @@ function diagnosticFingerprint(d: Diagnostic): string {
 /**
  * True when `position` falls inside `range`. Ranges end just before their `end`
  * position, so a nonempty diagnostic ending where the position begins does not cover
- * it; an empty range marks a point and covers exactly that position.
+ * it; an empty range marks a point and covers exactly that position. Deliberately
+ * stricter than VS Code's intersection test, which keeps a diagnostic that only
+ * touches the position on its boundary: here a touching diagnostic's fix belongs to
+ * the neighbouring text, not to the symbol being requested.
  */
-function positionInRange(position: Diagnostic["range"]["start"], range: Diagnostic["range"]): boolean {
-	const startsBefore =
-		range.start.line < position.line ||
-		(range.start.line === position.line && range.start.character <= position.character);
-	const endsAfter =
-		position.line < range.end.line || (position.line === range.end.line && position.character < range.end.character);
-	if (startsBefore && endsAfter) return true;
-	return (
-		range.start.line === range.end.line &&
-		range.start.character === range.end.character &&
-		range.start.line === position.line &&
-		range.start.character === position.character
-	);
+function positionInRange(position: Position, range: Range): boolean {
+	if (comparePosition(range.start, position) <= 0 && comparePosition(position, range.end) < 0) return true;
+	return isEmptyRange(range) && positionsEqual(range.start, position);
 }
 
 /** True when `range` has content on `line`; a range ending at column zero stops before it. */
-function rangeTouchesLine(range: Diagnostic["range"], line: number): boolean {
+function rangeTouchesLine(range: Range, line: number): boolean {
 	if (range.start.line > line || range.end.line < line) return false;
 	// Ending at column zero means the range only holds the previous line's newline,
 	// unless the range also starts on the requested line (an empty diagnostic there).
@@ -109,20 +105,24 @@ function rangeTouchesLine(range: Diagnostic["range"], line: number): boolean {
 }
 
 /**
- * Diagnostics a `code_actions` request at `position` should put in its
- * `CodeActionContext`. Servers synthesize quick fixes for every diagnostic in the
- * context, so the whole file's diagnostics make a same-titled fix on an earlier
- * line win the caller's title query. When a symbol pins the requested column, only
- * diagnostics covering that position apply; a line-only request has no column to
- * narrow it, so every diagnostic with content on the requested line applies.
+ * Diagnostics a `code_actions` request should put in its `CodeActionContext`.
+ * Servers synthesize quick fixes for every diagnostic in the context, so the whole
+ * file's diagnostics make a same-titled fix on an earlier line win the caller's
+ * title query. A request naming neither a line nor a symbol has no target to
+ * narrow by, so it keeps the whole file's diagnostics, as before; a symbol pins
+ * the requested column, so only diagnostics covering that position apply; a
+ * line-only request has no column to narrow it, so every diagnostic with content
+ * on the requested line applies.
  */
 export function codeActionDiagnostics(
 	diagnostics: readonly Diagnostic[],
-	position: Diagnostic["range"]["start"],
-	columnPinned: boolean,
+	target: { line: number; character?: number } | undefined,
 ): Diagnostic[] {
+	if (!target) return [...diagnostics];
 	return diagnostics.filter(diagnostic =>
-		columnPinned ? positionInRange(position, diagnostic.range) : rangeTouchesLine(diagnostic.range, position.line),
+		target.character === undefined
+			? rangeTouchesLine(diagnostic.range, target.line)
+			: positionInRange({ line: target.line, character: target.character }, diagnostic.range),
 	);
 }
 

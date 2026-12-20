@@ -1797,7 +1797,10 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 							diagnostics = client.diagnostics.get(uri)?.diagnostics ?? [];
 						}
 					}
-					const contextDiagnostics = codeActionDiagnostics(diagnostics, position, Boolean(symbol));
+					const contextDiagnostics = codeActionDiagnostics(
+						diagnostics,
+						line === undefined && !symbol ? undefined : symbol ? position : { line: position.line },
+					);
 					const requestActions = async (only: string[] | undefined) => {
 						const context: CodeActionContext = { diagnostics: contextDiagnostics, only, triggerKind: 1 };
 						return (await sendRequest(
