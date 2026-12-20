@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed built-in `mkdir` giving new directories setgid and sticky bits (e.g. `3777`) under a parent with a default ACL, and dropping the setgid bit a setgid parent passes on; modes now match `/usr/bin/mkdir` ([#23589](https://github.com/can1357/oh-my-pi/issues/23589)).
+
 ## [19.8.5] - 2026-12-20
 
 ### Fixed

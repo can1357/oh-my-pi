@@ -623,10 +623,9 @@ async fn native_read_async(scope: &Scope, path: &Path) -> io::Result<Vec<u8>> {
 	offload(move || native_read(&scope, &path)).await
 }
 
-/// Creates a host directory under the facade's creation mask: each directory
-/// it creates gets exactly its requested mode (`0o777` by default) less the
-/// mask, set again after creation as in [`native_open`]. Existing ones keep
-/// their modes.
+/// Creates a host directory under the facade's creation mask, as `mkdir(2)`
+/// does under a process umask of the mask (see [`create_dir_exact`]).
+/// Existing directories keep their modes.
 fn native_create_dir(
 	scope: &Scope,
 	path: &Path,
@@ -636,39 +635,69 @@ fn native_create_dir(
 	let Some(mask) = host_mask(scope) else {
 		return native::create_dir(path, mode, recursive);
 	};
-	let mode = mode.unwrap_or(0o777) & !mask;
+	let mode = mode.unwrap_or(0o777);
 	if recursive {
-		create_dir_all_exact(path, mode)
+		create_dir_all_exact(path, mode, mask)
 	} else {
-		create_dir_exact(path, mode)
+		create_dir_exact(path, mode, mask)
 	}
 }
 
-/// Creates one directory with exactly `mode`.
-fn create_dir_exact(path: &Path, mode: u32) -> io::Result<()> {
+/// Creates one directory with `mode` less `mask`, as `mkdir(2)` would were
+/// `mask` the process umask: under a parent's default ACL the mode comes from
+/// the ACL and the mask is ignored, as the kernel ignores the umask there.
+/// The kernel still applies the process umask and drops setuid/setgid from
+/// `mode`, so those are set again after creation, keeping the setgid bit the
+/// kernel inherits from a setgid parent.
+fn create_dir_exact(path: &Path, mode: u32, mask: u32) -> io::Result<()> {
+	let acl = inherits_default_acl(path);
+	let mode = if acl { mode } else { mode & !mask };
 	native::create_dir(path, Some(mode), false)?;
 	// Best effort, as for files.
-	let _ = native::set_permissions(path, Permissions::from_mode(mode));
+	if let Ok(metadata) = native::symlink_metadata(path) {
+		let current = metadata.mode() & 0o7777;
+		let perm = if acl { current } else { mode } & 0o777;
+		let wanted = perm | ((current | mode) & 0o7000);
+		if wanted != current {
+			let _ = native::set_permissions(path, Permissions::from_mode(wanted));
+		}
+	}
 	Ok(())
+}
+
+/// Whether a directory created at `path` takes its mode from its parent's
+/// default POSIX ACL rather than from the umask.
+#[cfg(target_os = "linux")]
+fn inherits_default_acl(path: &Path) -> bool {
+	let parent = match path.parent() {
+		Some(parent) if !parent.is_empty() => parent,
+		_ => Path::new("."),
+	};
+	matches!(native::get_xattr(parent, OsStr::new("system.posix_acl_default"), true), Ok(Some(_)))
+}
+
+#[cfg(not(target_os = "linux"))]
+const fn inherits_default_acl(_path: &Path) -> bool {
+	false
 }
 
 /// [`create_dir_exact`] for each missing directory up to `path`, walked as
 /// `std::fs::create_dir_all` walks them.
-fn create_dir_all_exact(path: &Path, mode: u32) -> io::Result<()> {
+fn create_dir_all_exact(path: &Path, mode: u32, mask: u32) -> io::Result<()> {
 	if path.is_empty() {
 		return Ok(());
 	}
-	match create_dir_exact(path, mode) {
+	match create_dir_exact(path, mode, mask) {
 		Ok(()) => return Ok(()),
 		Err(err) if err.kind() == io::ErrorKind::NotFound => {},
 		Err(_) if path.is_dir() => return Ok(()),
 		Err(err) => return Err(err),
 	}
 	match path.parent() {
-		Some(parent) => create_dir_all_exact(parent, mode)?,
+		Some(parent) => create_dir_all_exact(parent, mode, mask)?,
 		None => return Err(io::Error::other("failed to create whole tree")),
 	}
-	match create_dir_exact(path, mode) {
+	match create_dir_exact(path, mode, mask) {
 		Ok(()) => Ok(()),
 		Err(_) if path.is_dir() => Ok(()),
 		Err(err) => Err(err),
@@ -875,8 +904,9 @@ impl Fs {
 	/// their requested mode less `mask`, as if `mask` were the process umask,
 	/// so a shell can scope its `umask` to itself; `None` leaves creations to
 	/// the process umask. The kernel still applies the process umask, so each
-	/// new entry's mode is set again after it is created. Unix only; providers
-	/// and other platforms ignore it.
+	/// new entry's mode is set again after it is created; a directory under a
+	/// parent's default ACL takes its mode from the ACL instead, as `mkdir(2)`
+	/// does. Unix only; providers and other platforms ignore it.
 	pub fn with_creation_mask(&self, mask: Option<u32>) -> Self {
 		let mut fs = self.clone();
 		fs.scope.creation_mask = mask;
@@ -1691,6 +1721,11 @@ impl BlockingFs {
 	/// See [`Fs::with_cancellation`].
 	pub fn with_cancellation(&self, token: CancellationToken) -> Self {
 		Self { fs: self.fs.with_cancellation(token), runtime: self.runtime.clone() }
+	}
+
+	/// See [`Fs::with_creation_mask`].
+	pub fn with_creation_mask(&self, mask: Option<u32>) -> Self {
+		Self { fs: self.fs.with_creation_mask(mask), runtime: self.runtime.clone() }
 	}
 
 	/// See [`Fs::creation_mask`].
