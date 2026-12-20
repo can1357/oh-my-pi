@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed `omp usage` occasionally showing one OAuth credential's rate-limit windows under another credential (e.g. two Anthropic orgs on one account) when a response landed after the session switched credentials ([#23636](https://github.com/can1357/oh-my-pi/issues/23636)).
+
 ## [19.8.5] - 2026-12-20
 
 ### Changed
