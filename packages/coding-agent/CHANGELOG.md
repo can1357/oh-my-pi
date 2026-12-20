@@ -31,6 +31,14 @@
 - RPC clients can use `/goal <objective>` to create a goal and start its first turn, manage it with `set`, `show`, `pause`, `resume`, `drop`, and `budget`, or start an interview with `/guided-goal` ([#23618](https://github.com/can1357/oh-my-pi/pull/23618) by [@pasquale95](https://github.com/pasquale95)).
 - Collab guests now see the same model fallback warning as the host when a retry switches models ([#22984](https://github.com/can1357/oh-my-pi/pull/22984) by [@mttzzz](https://github.com/mttzzz)).
 - ACP clients now receive tool approval requests as permission cards attached to the relevant tool call ([#21473](https://github.com/can1357/oh-my-pi/pull/21473) by [@Phoenix-](https://github.com/Phoenix-)).
+- Use `/panel` to compare read-only responses from different model families or named personas ([#7750](https://github.com/can1357/oh-my-pi/pull/7750) by [@mvid](https://github.com/mvid)).
+- Panel members can list fallback candidates in preference order ([#7750](https://github.com/can1357/oh-my-pi/pull/7750) by [@mvid](https://github.com/mvid)).
+- Set `minFamilies` to stop a panel from running with too few model families ([#7750](https://github.com/can1357/oh-my-pi/pull/7750) by [@mvid](https://github.com/mvid)).
+- Outside the TUI, review the lineup and pass its `lineupHash` to `/panel --confirm` before dispatch ([#7750](https://github.com/can1357/oh-my-pi/pull/7750) by [@mvid](https://github.com/mvid)).
+- In Tern, Switch model on an agent card accepts suffixes such as `:high:fast`. Select several running or queued agents to steer, stop, kill, or switch their models together.
+- Added `task.capEffortAtParent` (default on): turn it off to let subagents think at their own configured level, above the agent that spawned them, so a lead at `medium` can run a worker whose role is set to `:xhigh` ([#23614](https://github.com/can1357/oh-my-pi/pull/23614) by [@turgaybulut](https://github.com/turgaybulut)).
+- Set `modelRoleStorage: session` to keep `/models` role edits and preset switches local to the current session (resuming it brings them back) without changing config or what new sessions start on ([#23675](https://github.com/can1357/oh-my-pi/pull/23675) by [@brymko](https://github.com/brymko)).
+- Extension link schemes (`pi.registerLinkScheme`) now work in Tern's native view: when Tern lists its `links` feature, clicking a claimed link raises `link_activate` as in a plain terminal ([#23683](https://github.com/can1357/oh-my-pi/pull/23683) by [@materemias](https://github.com/materemias))
 
 ### Changed
 
@@ -464,26 +472,6 @@
 - Click a pasted-text label in a sent Tern message to open the full text in the editor.
 - Enable `wait.watchdog: true` to interrupt long waits when a background job or subagent goes quiet, no update reaches you, or completed results are waiting to be processed.
 - Extensions can use `ctx.ui.searchSelect` to fetch options as users type and page through results. The `searchSelect` helper falls back to dialogs on RPC and ACP.
-- Tern can move the session from the folder in its composer bar: the directory picked there runs through `/move`
-### Breaking Changes
-
-- System prompt overrides and command templates now use Jinja-style syntax. Plain `{{ variable }}` placeholders and `$1` arguments still work; migrate Handlebars blocks and helpers using the system prompt customization guide.
-
-### Added
-
-- `omp debug profile|report|memory <pid>` runs a debug action on a running omp session from another terminal, without the TUI: `profile` captures the main thread and every subagent worker over the same window (`--seconds`, default 10) into one folder with a `.cpuprofile`, folded stacks, and a `summary.md`; `report` and `memory` write the same bundles as `/debug`. Results land in `~/.omp/reports`. The target answers only once its main event loop runs again.
-- `o2ctl services` now shows service status and recent logs, restarts services with saved launch commands, and unregisters adopted services without stopping their processes.
-- Python `eval` kernels now reclaim memory after five unused turns when usage exceeds 2 GB and prompt the agent to reset the kernel at 4 GB. On macOS, kernels return freed memory to the system by default unless `MallocLargeCache` is already set.
-- `OMP_JITDUMP=1` starts the dev launcher with a JavaScriptCore jitdump in `~/.omp/jitdump`, so native profilers such as `sample` can name JIT frames. Processes omp spawns do not dump, and dumps of exited processes are deleted at startup.
-- Browser tabs have `tab.act(intent)` and `tab.expect(condition)`, and computer-use windows `win.act(intent)` and `win.expect(condition)`: the judge model picks and clicks, fills, presses or types into the element an intent describes, or checks a condition against a screenshot, so the agent can run tedious multi-step navigation (chains of links, menus, settings panes) in one loop instead of a turn per step. `act` acts only when confident and the intent tells the element apart from look-alikes; otherwise it throws with the candidates. `act.enabled` (`auto` by default) turns them on only while the judge role resolves to a native judge, like `find`.
-- Eval `judge()` takes `box` questions: where a target is in an attached image, as edge fractions (TypeSafe Jev 1.14+).
-- `ask` can put rapid-fire yes/no questions as a `<booldeck>` deck of `<card>`s with pictures, SVG or Mermaid diagrams: swipe right for yes, left for no, up to skip, with undo. Tern lets you throw cards with the pointer; the terminal draws them as 3D ASCII cards that tilt, fly off and settle, decided with ←/→/↑. Answers arrive as `true`/`false` per card.
-- `ask` forms draw `<pre class="mermaid">` diagrams, and the terminal now draws `<img>` pictures instead of naming them.
-- `tui.codeFrame` (Appearance → Display → Frame Code Blocks, off by default) draws code blocks between dashed hairlines, the top one carrying the language, instead of ``` rows; terminal only ([#20913](https://github.com/can1357/oh-my-pi/pull/20913) by [@wapenshaw](https://github.com/wapenshaw))
-- Added saved `/panel` roles with independent family-diverse or named-persona lineups for isolated read-only participants ([#7750](https://github.com/can1357/oh-my-pi/pull/7750) by [@mvid](https://github.com/mvid)).
-- Panel members accept a ranked candidate list, so a seat falls through to the next model when its primary is unavailable and records which candidate served ([#7750](https://github.com/can1357/oh-my-pi/pull/7750) by [@mvid](https://github.com/mvid)).
-- Panel roles accept a `minFamilies` floor on distinct resolved model families, so a lineup that collapses onto fewer lineages than required never dispatches ([#7750](https://github.com/can1357/oh-my-pi/pull/7750) by [@mvid](https://github.com/mvid)).
-- Panel runs now carry a `lineupHash` naming the served routes and the policy that admitted them, and extension packages can resolve rosters through `resolvePanelLineup` ([#7750](https://github.com/can1357/oh-my-pi/pull/7750) by [@mvid](https://github.com/mvid)).
 
 ### Changed
 
