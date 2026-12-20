@@ -63,6 +63,7 @@ import {
 	formatModelStringWithRouting,
 	getModelMatchPreferences,
 	modelSelectorProviderHint,
+	normalizeModelPatternList,
 	resolveCliModel,
 	resolveConfiguredModelPatterns,
 	resolveModelRoleValue,
@@ -1630,7 +1631,8 @@ export async function buildSessionOptions(
 				modelRegistry,
 				settings: activeSettings,
 				preferences: modelMatchPreferences,
-				refuseKeylessCopies: true,
+				// The refusal applies to one selector or one role; a list resolves as it did before this change.
+				refuseKeylessCopies: normalizeModelPatternList(selector).length === 1,
 			});
 		if (resolved.warning) warn(resolved.warning);
 		// Deferring a disabled pin to post-extension resolution would let it through (#13079).

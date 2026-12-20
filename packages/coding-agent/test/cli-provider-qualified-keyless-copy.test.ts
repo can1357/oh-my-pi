@@ -20,9 +20,12 @@ import { mockSchedulerWaitWithClock } from "./helpers/mock-scheduler-clock";
 import { executorOptions } from "./helpers/ucodingagen9";
 
 /**
- * Every environment variable omp reads a provider credential from, by its own tables: each catalog provider's `env`
- * (and its discovery's), each auth policy's `env` and its OAuth bearer variables, and the single variable behind each
- * env-key fallback. A name-suffix filter would miss `AWS_BEARER_TOKEN_BEDROCK`.
+ * Every environment variable that omp's provider and auth tables name a credential under: each catalog provider's
+ * `env` (and its discovery's), each auth policy's `env` variables and its OAuth bearer variables, and the single
+ * variable behind each env-key fallback. A name-suffix filter would miss `AWS_BEARER_TOKEN_BEDROCK`. The auth env hooks
+ * (`anthropic-foundry`, `aws-bedrock`, `google-vertex-adc`) compute a credential in code, from variables no table names
+ * and from files such as `~/.aws/credentials`, so no list of names can hide them. No case here depends on those
+ * providers' ambient credentials: the one case that uses Anthropic plants its own key.
  */
 const providerCredentialEnv = new Set<string>([
 	...Object.values(providerEntries()).flatMap(entry => [
@@ -35,6 +38,18 @@ const providerCredentialEnv = new Set<string>([
 	]),
 	...listProvidersWithEnvKey().flatMap(provider => getEnvApiKeyName(provider) ?? []),
 ]);
+
+/**
+ * Planted at module load and removed after the file, so the fixture check below fails wherever the fixture stops
+ * hiding a table-named variable, whether or not the environment holds one. An ambient value is left as it is.
+ */
+const plantedCredentialEnv = "KILO_API_KEY";
+if (!providerCredentialEnv.has(plantedCredentialEnv)) throw new Error(`${plantedCredentialEnv} is not table-named`);
+const plantsCredential = process.env[plantedCredentialEnv] === undefined && Bun.env[plantedCredentialEnv] === undefined;
+if (plantsCredential) {
+	process.env[plantedCredentialEnv] = "planted-fixture-value";
+	Bun.env[plantedCredentialEnv] = "planted-fixture-value";
+}
 
 // `openai/gpt-4o-search-preview` names openai, whose catalog lacks that id, while keyless aggregators (kilo, nanogpt)
 // list a flat id spelled exactly that. With openai keyed, the session must not start on an aggregator's copy it has no
@@ -63,6 +78,10 @@ describe("--model provider/id whose only match is a keyless aggregator's flat id
 		for (const [name, value] of hiddenEnv) {
 			process.env[name] = value;
 			Bun.env[name] = value;
+		}
+		if (plantsCredential) {
+			delete process.env[plantedCredentialEnv];
+			delete Bun.env[plantedCredentialEnv];
 		}
 		tempDir.removeSync();
 	});
@@ -427,11 +446,10 @@ describe("--model provider/id whose only match is a keyless aggregator's flat id
 		});
 	});
 
-	// A deliberate difference from main: a list naming `@review`, whose model is refused, beside a selector on a
-	// provider whose catalog has not loaded yet. Main resolves `@review` to Kilo's copy at once, so it never loads
-	// that catalog, and the prompt fails on Kilo's missing key. Here the refusal leaves nothing resolved, so the
-	// session loads that catalog and starts on the user's own second selector, which works.
-	test("@review beside a selector of a provider not loaded yet starts on that selector", async () => {
+	// A list that names a role resolves as before this change too: the refusal applies to one selector or one role.
+	// Beside a selector on a provider whose catalog has not loaded yet, `@review` resolves at launch to Kilo's copy,
+	// the session does not load that catalog, and the prompt fails on Kilo's missing key, as before.
+	test("a list naming @review beside a provider not loaded yet starts on the role's copy, as before", async () => {
 		const coldYml = [
 			"providers:",
 			"  review-cold:",
@@ -446,9 +464,40 @@ describe("--model provider/id whose only match is a keyless aggregator's flat id
 		const listing = { baseUrl: "https://review-cold.invalid/", ids: ["review-cold-model"] };
 		const config = { modelRoles: { review: requested } };
 		expect(await launch(`@review,${cold}`, config, { modelsYml: coldYml, listing })).toEqual({
-			start: cold,
-			requests: [cold],
+			start: copySelector,
+			requests: [],
+			error: `No API key found for ${copy.provider}.`,
 		});
+	});
+
+	// `--model "@review,openai/gpt-audio"`, with `review` assigned the refused selector, resolves at launch to Kilo's
+	// copy, as before this change: no refusal, no notice and no role chain at startup. With a `default` chain the
+	// missing-key walk at the first prompt answers; otherwise the prompt fails on Kilo's missing key.
+	test.each([
+		{ name: "a default chain", chains: { default: ["openai/gpt-5"] } as Record<string, string[]>, answers: true },
+		{ name: "the role selector's own chain", chains: { [requested]: ["openai/gpt-5"] }, answers: false },
+		{ name: "an openai/* chain", chains: { "openai/*": [gpt4oMini] }, answers: false },
+	])(
+		"a list naming @review whose model is refused starts on the role's copy, as before: $name",
+		async ({ chains, answers }) => {
+			const config = { modelRoles: { review: requested }, "retry.fallbackChains": chains };
+			expect(await launch("@review,openai/gpt-audio", config)).toEqual({
+				start: copySelector,
+				requests: answers ? ["openai/gpt-5"] : [],
+				...(answers ? {} : { error: `No API key found for ${copy.provider}.` }),
+			});
+		},
+	);
+
+	// Inside a list, a role's chain is read under its pattern as configured, as before this change: with
+	// `review: OpenAI/<id>`, `--models @review,openai/gpt-audio` reads `OpenAI/*`, not `openai/*`.
+	test("a list naming @review whose pattern is OpenAI/<id> reads its chain as configured, as before", async () => {
+		const config = {
+			modelRoles: { review: "OpenAI/gpt-4o-search-preview" },
+			"retry.fallbackChains": { "OpenAI/*": ["openai/gpt-5"], "openai/*": [gpt4oMini] },
+		};
+		const listed = await launch(undefined, config, { args: ["--models", "@review,openai/gpt-audio"], scoped: true });
+		expect(listed).toEqual({ start: "openai/gpt-5", requests: ["openai/gpt-5"] });
 	});
 
 	// An entry of a chain is not the selector the user typed: a keyless-copy entry in the chain of a role that was
@@ -762,9 +811,10 @@ describe("--model provider/id whose only match is a keyless aggregator's flat id
 		});
 	});
 
-	// The fixture hides every provider credential variable omp reads, by omp's own tables, so no ambient key decides a
-	// case. A name-suffix filter leaves `AWS_BEARER_TOKEN_BEDROCK`, which keys Amazon Bedrock.
-	test("the fixture hides every provider credential variable omp reads", () => {
+	// The fixture hides every provider credential variable that omp's tables name, so no ambient key decides a case.
+	// A name-suffix filter leaves `AWS_BEARER_TOKEN_BEDROCK`, which keys Amazon Bedrock. `KILO_API_KEY` is planted at
+	// module load, so this fails wherever the fixture stops hiding the table's names.
+	test("the fixture hides every provider credential variable that omp's tables name", () => {
 		const visible = [...providerCredentialEnv].filter(
 			name => process.env[name] !== undefined || Bun.env[name] !== undefined,
 		);

@@ -86,6 +86,7 @@ import {
 	getModelMatchPreferences,
 	getStartupModelRoleSelector,
 	modelSelectorProviderHint,
+	normalizeModelPatternList,
 	parseModelPattern,
 	pickDefaultAvailableModel,
 	providerModelHint,
@@ -3789,6 +3790,12 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			await logger.time("resolveModelDiscoveryDeferredRetry", startRuntimeDiscovery);
 			const matchPreferences = getModelMatchPreferences(settings);
 			const disabledProviders = new Set(cfgDisabledProviders.get(settings));
+			// The refusal of another provider's keyless copy, and the chain that stands in for a refused selector, apply
+			// only where the deferred patterns name one selector or one role, whose own patterns may be a list. A list of
+			// selectors, roles inside it included, resolves as it did before this change, whether it arrives as one comma
+			// value (`--model a,b`) or as several entries (`--models a,b`, which the flag parser splits, or a subagent's
+			// model list).
+			const listed = normalizeModelPatternList(deferredModelPatterns).length > 1;
 			const runtimeResolved = deferredModelPatterns.some(pattern =>
 				pattern.split(",").some(selector => {
 					const trimmedSelector = selector.trim();
@@ -3798,7 +3805,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 						modelRegistry,
 						settings,
 						preferences: matchPreferences,
-						refuseKeylessCopies: true,
+						refuseKeylessCopies: !listed,
 					});
 					// Only a concretely resolved model counts as a runtime match. A role
 					// alias that expanded to `configuredPatterns` but resolved no model
@@ -3837,8 +3844,6 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				refusedOrigin?: RefusedCopy;
 				/** The candidate is the model of the role whose chain serves, ahead of that chain's entries. */
 				chainPrimary?: boolean;
-				/** The selector came from a comma list of selectors, which resolves as it did before this change. */
-				listed?: boolean;
 			};
 			/** The first refused copy, for the not-found notice. */
 			let refusedCopy: RefusedCopy | undefined;
@@ -3884,14 +3889,6 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					chainPrimary: primary !== undefined && candidate.raw === primary,
 				}));
 			};
-			// A list of selectors resolves as it did before this change: the loop takes the first selector that names a
-			// model it may start on, so a later selector the user listed serves where an earlier one matches only a
-			// keyless copy. A list arrives as one comma value (`--model a,b`) or as several entries (`--models a,b`,
-			// which the flag parser splits, and a subagent's model list), so it is counted over every entry. The
-			// refusal, and the chain that stands in for a refused selector, apply to a single selector and to a role,
-			// whose own patterns may be a list.
-			const listed =
-				deferredModelPatterns.flatMap(pattern => pattern.split(",")).filter(selector => selector.trim()).length > 1;
 			const expandedModelPatterns = deferredModelPatterns.flatMap<DeferredPattern>(pattern =>
 				pattern.split(",").flatMap<DeferredPattern>(selector => {
 					const trimmedSelector = selector.trim();
@@ -3913,12 +3910,10 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 						const primaryPatterns: DeferredPattern[] = configuredPatterns.map(pattern => ({
 							pattern,
 							retryFallback: undefined,
-							listed,
 						}));
 						// A later pattern of the role refused as another provider's keyless copy serves its own chain, as
 						// that selector typed alone would, after the role's patterns and ahead of the role's chain. The
-						// first pattern's chain is the role's, below. A role named inside a comma list keeps the list's
-						// resolution, as before this change.
+						// first pattern's chain is the role's, below.
 						const refusedLaterPatterns = listed
 							? []
 							: configuredPatterns.slice(1).flatMap(pattern => {
@@ -3940,8 +3935,10 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 							modelLookup: modelRegistry,
 						};
 						// The role's first pattern, with its provider as the registry spells it (`OpenAI/x` reads
-						// `openai/*`), as for a refused selector above.
-						const originalSelector = canonicalSelectorProvider(configuredPatterns[0], keylessCopy.providerId);
+						// `openai/*`), as for a refused selector above. A list keeps the spelling as configured.
+						const originalSelector = listed
+							? configuredPatterns[0]
+							: canonicalSelectorProvider(configuredPatterns[0], keylessCopy.providerId);
 						const availableOriginal = parseModelPattern(originalSelector, availableModels, matchPreferences);
 						const matchedOriginal =
 							availableOriginal.model ??
@@ -3988,14 +3985,12 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 									resolved.thinkingLevel,
 								),
 								retryFallback: undefined,
-								listed,
 							},
 						];
 					}
 					return resolveConfiguredModelPatterns([trimmedSelector], settings).map(pattern => ({
 						pattern,
 						retryFallback: undefined,
-						listed,
 					}));
 				}),
 			);
@@ -4007,12 +4002,12 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			let usageFallbackTriggered = false;
 			let usageFallbackReason: { from: string; reason: string } | undefined;
 			for (let patternIndex = 0; patternIndex < expandedModelPatterns.length; patternIndex += 1) {
-				const { pattern, retryFallback, refusedOrigin, chainPrimary, listed } = expandedModelPatterns[patternIndex];
+				const { pattern, retryFallback, refusedOrigin, chainPrimary } = expandedModelPatterns[patternIndex];
 				const primary = parseModelPattern(pattern, resolutionModels, matchPreferences);
 				// A role's pattern, or a raw selector, refused the same way: the patterns after it, and the role's
 				// chain, serve in its place. One that matches nothing usable is still named where it names a copy. An
 				// entry of a chain is never the refused selector (the selector it stands in for is `refusedOrigin`),
-				// and a selector of a comma list resolves as it did before this change.
+				// and a list of selectors resolves as it did before this change.
 				const refusable = retryFallback === undefined && !listed;
 				const refusePattern = (model: Model) => {
 					const refused = { selector: pattern, model };
@@ -4148,7 +4143,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 						const fallback = parseModelPattern(fallbackEntry.pattern, resolutionModels, matchPreferences);
 						if (
 							!fallback.model ||
-							swapsToUncredentialedProvider(fallbackEntry.pattern, fallback.model, keylessCopy)
+							(!listed && swapsToUncredentialedProvider(fallbackEntry.pattern, fallback.model, keylessCopy))
 						) {
 							continue;
 						}
