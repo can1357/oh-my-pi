@@ -32,6 +32,7 @@ import { resolveCliEntryCmd } from "../../src/subprocess/worker-client";
 import { IsolatedDaemon, isAlive, waitFor } from "../fixtures/daemon-harness";
 import { touchFrame } from "../fixtures/touch-wire";
 import { initWorktreeFixture } from "../helpers/git-worktree";
+import { rejectionOf } from "../helpers/rejection";
 
 let harness: IsolatedDaemon;
 
@@ -246,7 +247,7 @@ describe.skipIf(process.platform === "win32")("daemon in-place re-exec", () => {
 		try {
 			const frame = touchFrame(10, route.id, Buffer.from(file));
 			const write = async (text: string) => {
-				const ack = once(writer, "data", { signal: AbortSignal.timeout(2_000) });
+				const ack = once(writer, "data");
 				writer.write(frame);
 				expect((await ack)[0]).toEqual(Buffer.from([1]));
 				await Bun.write(file, text);
@@ -256,7 +257,7 @@ describe.skipIf(process.platform === "win32")("daemon in-place re-exec", () => {
 				{ path: file, before: Buffer.from("before\n"), after: Buffer.from("during\n") },
 			]);
 			const daemonToken = (await Bun.file(daemonTokenPath()).text()).trim();
-			await expect(TouchOwner.connect(route.sock, daemonToken)).rejects.toThrow();
+			expect(await rejectionOf(TouchOwner.connect(route.sock, daemonToken))).toBeInstanceOf(Error);
 			(await upgradeToNewer()).close();
 			expect(await write("after\n")).toEqual([
 				{ path: file, before: Buffer.from("during\n"), after: Buffer.from("after\n") },

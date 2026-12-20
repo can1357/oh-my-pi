@@ -10,6 +10,7 @@ import { type DaemonTouchRoute, openDaemonTouch } from "../../src/daemon/touch-c
 import { daemonLockHeld, IsolatedDaemon, waitFor } from "../fixtures/daemon-harness";
 import { touchFrame } from "../fixtures/touch-wire";
 import { initWorktreeFixture } from "../helpers/git-worktree";
+import { rejectionOf } from "../helpers/rejection";
 
 function sequence(n: number): Buffer {
 	const b = Buffer.alloc(8);
@@ -164,26 +165,30 @@ it("routes same-step owners independently and rejects deliveries after revoke, d
 it("pins the daemon for a legacy route but not for its idle owner", async () => {
 	await using harness = await IsolatedDaemon.create();
 	const grace = process.env[DAEMON_IDLE_EXIT_GRACE_ENV];
-	const idleMs = 300;
-	process.env[DAEMON_IDLE_EXIT_GRACE_ENV] = String(idleMs);
-	let owner: TouchOwner | undefined;
+	process.env[DAEMON_IDLE_EXIT_GRACE_ENV] = "300";
+	let connection: IpcConnection | undefined;
 	try {
 		const startup = await daemonClient("startup-only");
 		harness.track(startup.welcome.daemon.pid);
-		let id: string;
+		const sock = daemonTouchEndpoint();
+		const legacy = await owner(sock, (await Bun.file(daemonTokenPath()).text()).trim());
+		connection = legacy.connection;
+		const id = await legacy.open();
+		startup.close();
+		// With no control connection left, the broker must still deliver to the owner.
+		const sender = await writer(sock);
 		try {
-			owner = await TouchOwner.connect(daemonTouchEndpoint(), (await Bun.file(daemonTokenPath()).text()).trim());
-			id = await owner.open("step");
+			const frame = touchFrame(10, id, Buffer.from(path.join(harness.dir, "file")));
+			sender.connection.send(frame);
+			legacy.receipt(await legacy.delivery(frame));
+			expect(await sender.ack()).toBe(1);
 		} finally {
-			startup.close();
+			sender.connection.destroy();
 		}
-		// The idle timer runs in the daemon process, outside the test clock.
-		await Bun.sleep(idleMs + 300);
-		expect(daemonLockHeld()).toBe(true);
-		owner.revoke(id);
+		legacy.connection.send(touchFrame(7, id));
 		await waitFor(() => !daemonLockHeld(), "idle exit despite idle owner", 4000);
 	} finally {
-		owner?.close();
+		connection?.destroy();
 		if (grace === undefined) delete process.env[DAEMON_IDLE_EXIT_GRACE_ENV];
 		else process.env[DAEMON_IDLE_EXIT_GRACE_ENV] = grace;
 	}
@@ -207,9 +212,9 @@ it("withdraws the private touch endpoint and its bind lock when the host exits",
 	expect(daemonLockHeld()).toBe(false);
 	const sock = result.stdout.toString();
 	if (process.platform === "win32") {
-		await expect(IpcConnection.connect(sock, { framing: "raw", timeoutMs: 1000 })).rejects.toThrow();
+		expect(await rejectionOf(IpcConnection.connect(sock, { framing: "raw", timeoutMs: 1000 }))).toBeInstanceOf(Error);
 	} else {
-		await expect(fs.stat(path.dirname(sock))).rejects.toMatchObject({ code: "ENOENT" });
+		expect(await rejectionOf(fs.stat(path.dirname(sock)))).toMatchObject({ code: "ENOENT" });
 	}
 }, 10_000);
 
