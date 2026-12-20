@@ -131,7 +131,6 @@ describe("InputController skill queue chip metadata", () => {
 					});
 					await wake.reached;
 				}
-				const before = session.getSessionStatsWithoutAiu().userMessages;
 				const update = vi.spyOn(mode, "updatePendingMessagesDisplay");
 				const controller = new InputController(mode);
 				controller.setupEditorSubmitHandler();
@@ -158,7 +157,7 @@ describe("InputController skill queue chip metadata", () => {
 				expect(persisted[0]).toMatchObject({ attribution: "user" });
 				expect(mock.calls.some(call => JSON.stringify(call.context.messages).includes("Do the thing."))).toBe(true);
 				expect(recordedUserMessages(session.messages, retained)).toBe(1);
-				expect(session.getSessionStatsWithoutAiu().userMessages).toBe(before + 1);
+				expect(session.getSessionStatsWithoutAiu().userMessages).toBe(2);
 			} finally {
 				wake.release();
 				await running;

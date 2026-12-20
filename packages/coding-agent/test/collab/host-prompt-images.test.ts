@@ -73,6 +73,7 @@ it.each([{ route: "idle" }, { route: "streaming" }])(
 			refuseFirstPreparation(session.agent, new RangeError("queued task refused"));
 			await session.followUp(retained);
 			await session.waitForIdle();
+			const before = session.getSessionStatsWithoutAiu().userMessages;
 			const host = await startRealHost(mode);
 			const guest = await joinWelcomed(host.link);
 			if (route === "streaming") {
@@ -85,7 +86,6 @@ it.each([{ route: "idle" }, { route: "streaming" }])(
 				});
 				await wake.reached;
 			}
-			const before = session.getSessionStatsWithoutAiu().userMessages;
 			const image: ImageContent = {
 				type: "image",
 				data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jD3sAAAAASUVORK5CYII=",
