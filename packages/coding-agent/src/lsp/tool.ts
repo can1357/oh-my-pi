@@ -1726,7 +1726,7 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 					);
 					output = result.output;
 					answer = result.locations;
-					useless = result.locations.length === 0;
+					useless = !result.truncated && result.locations.length === 0;
 					break;
 				}
 

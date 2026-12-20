@@ -6,11 +6,13 @@ import { formatLocation } from "./utils";
 const MAX_EXPANSIONS = 50;
 const MAX_CALLS = 100;
 
+/** Server capability and preparation request shared by both call hierarchy directions. */
 export const CALL_HIERARCHY_PROVIDER = {
 	capability: "callHierarchyProvider",
 	method: "textDocument/prepareCallHierarchy",
 };
 
+/** Follow-up request for each direction, sent to the server that prepared the item. */
 export const CALL_METHODS = {
 	callers: "callHierarchy/incomingCalls",
 	callees: "callHierarchy/outgoingCalls",
@@ -30,19 +32,20 @@ export async function expandCallHierarchy(
 	depth: number,
 	cwd: string,
 	signal: AbortSignal,
-): Promise<{ output: string; locations: CallHierarchyItem[] }> {
+): Promise<{ output: string; locations: CallHierarchyItem[]; truncated: boolean }> {
 	const queue: { item: CallHierarchyItem; level: number }[] = [];
 	const seen = new Set<string>();
 	const locations: CallHierarchyItem[] = [];
 	const lines: string[] = [];
-	let truncated = false;
+	let expansionsTruncated = false;
+	let callsTruncated = false;
 
 	function enqueue(item: CallHierarchyItem, level: number): void {
 		const { start, end } = item.selectionRange;
 		const key = `${uriToFile(item.uri)}:${start.line}:${start.character}-${end.line}:${end.character}:${item.name}`;
 		if (seen.has(key)) return;
 		if (queue.length === MAX_EXPANSIONS) {
-			truncated = true;
+			expansionsTruncated = true;
 			return;
 		}
 		seen.add(key);
@@ -50,20 +53,20 @@ export async function expandCallHierarchy(
 	}
 	for (const root of roots) {
 		enqueue(root, 1);
-		if (truncated) break;
+		if (expansionsTruncated) break;
 	}
 
 	const heading = action === "callers" ? "Callers of" : "Callees of";
 	for (const { item, level } of queue) {
 		if (locations.length === MAX_CALLS) {
-			truncated = true;
+			callsTruncated = true;
 			break;
 		}
 		// The server owns the entire item, including opaque data and any extension fields.
 		const calls = (await sendRequest(client, CALL_METHODS[action], { item }, signal)) as Call[] | null;
 		if (!calls?.length) continue;
 		const count = Math.min(calls.length, MAX_CALLS - locations.length);
-		if (count < calls.length) truncated = true;
+		if (count < calls.length) callsTruncated = true;
 		lines.push(`${heading} ${describe(item, cwd)}:`);
 		for (let index = 0; index < count; index++) {
 			const call = calls[index];
@@ -78,7 +81,10 @@ export async function expandCallHierarchy(
 			if (level < depth) enqueue(target, level + 1);
 		}
 	}
-	if (truncated)
-		lines.push(`Call hierarchy truncated after ${locations.length} calls; narrow the query or reduce depth.`);
-	return { output: lines.join("\n") || `No ${action} found`, locations };
+	const truncated = callsTruncated || expansionsTruncated;
+	if (truncated) {
+		const limit = callsTruncated ? `${MAX_CALLS}-call limit` : `${MAX_EXPANSIONS}-expansion limit`;
+		lines.push(`Call hierarchy truncated at the ${limit}; narrow the query or reduce depth.`);
+	}
+	return { output: lines.join("\n") || `No ${action} found`, locations, truncated };
 }

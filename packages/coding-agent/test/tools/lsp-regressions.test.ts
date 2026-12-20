@@ -3381,6 +3381,7 @@ describe("lsp regressions", () => {
 			});
 			const text = await runLsp({ ...query, action: "callees" });
 			expect(text).toContain("truncated");
+			expect(text).toContain("100-call limit");
 			expect(text).toContain("fn99 (");
 			expect(text).not.toContain("fn100 (");
 		});
@@ -3413,9 +3414,12 @@ describe("lsp regressions", () => {
 				if (message.method === prepare) srv.reply(message, roots);
 				if (message.method === incoming) srv.reply(message, []);
 			});
-			const result = await runLsp({ ...query, action: "callers" });
-			expect(result).toContain("truncated");
-			expect(result).not.toContain("No callers");
+			const tool = new LspTool(makeLspSession(cwd));
+			const result = await tool.execute("lsp", { ...query, action: "callers" });
+			expect(result.useless).not.toBe(true);
+			expect(textResult(result)).toContain("truncated");
+			expect(textResult(result)).toContain("50-expansion limit");
+			expect(textResult(result)).not.toContain("No callers");
 			expect(server.messages(incoming)).toHaveLength(50);
 		});
 
