@@ -125,6 +125,63 @@ function jpegStreamIsComplete(bytes: Uint8Array): boolean {
 	return false;
 }
 
+/** The `length` ASCII characters of `bytes` at `offset`: a format's magic or a chunk's type. */
+function fourcc(bytes: Uint8Array, offset: number, length = 4): string {
+	return String.fromCharCode(...bytes.subarray(offset, offset + length));
+}
+
+/** The little-endian uint32 at `offset`. */
+function readUint32LE(bytes: Uint8Array, offset: number): number {
+	return (bytes[offset] | (bytes[offset + 1] << 8) | (bytes[offset + 2] << 16) | (bytes[offset + 3] << 24)) >>> 0;
+}
+
+/**
+ * First frame of an animated (`VP8X` + `ANMF`) WebP as a standalone still image, or `undefined` when the bytes are not
+ * an animated WebP with a parseable first frame.
+ *
+ * The probe decoder ({@link imageDecodeFailureReason}) reads only the first frame of an animation, but strict provider
+ * decoders accept the whole file, so the probe decodes the frame it can see: the RIFF walk pulls the first `ANMF`
+ * payload's bitstream chunk (`VP8 `/`VP8L`, after its optional `ALPH`) and rewraps it as a simple still WebP, whose
+ * bitstream carries its own dimensions.
+ */
+export function animatedWebpFirstFrame(bytes: Uint8Array): Uint8Array | undefined {
+	if (bytes.length < 16 || fourcc(bytes, 0) !== "RIFF" || fourcc(bytes, 8) !== "WEBP") return undefined;
+	let offset = 12;
+	while (offset + 8 <= bytes.length) {
+		const type = fourcc(bytes, offset);
+		const size = readUint32LE(bytes, offset + 4);
+		const payload = offset + 8;
+		if (payload + size > bytes.length) return undefined;
+		if (type === "ANMF") {
+			// Frame header: X, Y, width-1, height-1, duration (uint24 each) and a flags byte.
+			let inner = payload + 16;
+			const frameEnd = payload + size;
+			while (inner + 8 <= frameEnd) {
+				const innerType = fourcc(bytes, inner);
+				const innerSize = readUint32LE(bytes, inner + 4);
+				const chunkEnd = inner + 8 + innerSize;
+				if (chunkEnd > frameEnd) return undefined;
+				if (innerType === "VP8 " || innerType === "VP8L") {
+					const padded = innerSize + (innerSize & 1);
+					const out = new Uint8Array(12 + 8 + padded);
+					out.set(Buffer.from("RIFF"));
+					out[4] = (4 + 8 + padded) & 0xff;
+					out[5] = ((4 + 8 + padded) >>> 8) & 0xff;
+					out[6] = ((4 + 8 + padded) >>> 16) & 0xff;
+					out[7] = ((4 + 8 + padded) >>> 24) & 0xff;
+					out.set(Buffer.from("WEBP"), 8);
+					out.set(bytes.subarray(inner, chunkEnd), 12);
+					return out;
+				}
+				inner = chunkEnd + (innerSize & 1);
+			}
+			return undefined;
+		}
+		offset = payload + size + (size & 1);
+	}
+	return undefined;
+}
+
 /**
  * Why an image cannot be decoded, or `null` when it decodes.
  *
@@ -153,7 +210,22 @@ export async function imageDecodeFailureReason(image: ImageContent): Promise<str
 		await new Bun.Image(bytes).resize(DECODE_PROBE_EDGE_PX, DECODE_PROBE_EDGE_PX).png().bytes();
 		return null;
 	} catch (error) {
-		return error instanceof Error ? error.message : String(error);
+		const raw = error instanceof Error ? error.message : String(error);
+		// The probe decoder reads only the first frame of an animation, so a well-formed animated WebP fails it while
+		// the strict decoders behind vision providers accept the whole file. Decode the first frame instead before
+		// calling the file corrupt.
+		if (image.mimeType.toLowerCase() === "image/webp") {
+			const frame = animatedWebpFirstFrame(bytes);
+			if (frame !== undefined) {
+				try {
+					await new Bun.Image(frame).resize(DECODE_PROBE_EDGE_PX, DECODE_PROBE_EDGE_PX).png().bytes();
+					return null;
+				} catch {
+					return raw;
+				}
+			}
+		}
+		return raw;
 	}
 }
 
