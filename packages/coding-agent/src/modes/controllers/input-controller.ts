@@ -57,7 +57,7 @@ import { vocalizer } from "../../tts/vocalizer";
 import { type AttachmentLoad, collapsesPaste } from "../../ui/composer/attachments";
 import { enabledMagicKeywords, magicKeywordDecorator } from "../../ui/composer/magic-keywords";
 import { attachQueueShorthand } from "../../ui/composer/queue-shorthand";
-import { draftAddress } from "../../ui/composer/address";
+import { addressPrefix, draftAddress, stripAddress } from "../../ui/composer/address";
 import { CANCEL_COMPACTION_ACTION, FOCUS_ACTION } from "../../ui/composer/composer";
 import { getSkillSlashCommandName } from "../../extensibility/skills";
 import { attachSpelling } from "../../ui/composer/spelling";
@@ -73,7 +73,7 @@ import {
 } from "../../utils/clipboard";
 import { EnhancedPasteController } from "../../utils/enhanced-paste";
 import { getEditorCommand, openInEditor } from "../../utils/external-editor";
-import { htmlToPaste } from "../../utils/html-paste";
+import { htmlToPaste, withoutBlankImages } from "../../utils/html-paste";
 import { blobExtensionForImageMimeType } from "../../utils/image-format";
 import { ensureSupportedImageInput, ImageInputTooLargeError } from "../../utils/image-input";
 import { loadImageInput } from "../../utils/image-loading";
@@ -102,9 +102,11 @@ import {
 	cfgEmojiAutocomplete,
 	cfgImagesNoAutoResize,
 	cfgMotionResolved,
+	cfgPasteAutoFileThreshold,
 	cfgPasteLargeMenuThreshold,
 	cfgSpellingAutocorrect,
 	cfgSpellingTypoDetection,
+	cfgSteeringTarget,
 	isContinueShortcut,
 	TOOL_ACTIVITY_MODES,
 } from "../settings";
@@ -328,17 +330,20 @@ function containsNode(root: UiNode, node: UiNode): boolean {
 	return false;
 }
 
+/** Clipboard reads an {@link InputController} pastes from. */
+interface ClipboardReads {
+	readImage: typeof readImageFromClipboard;
+	readText: typeof readTextFromClipboard;
+	readMacFileUrls?: typeof readMacFileUrlsFromClipboard;
+	/** False when the readable clipboard is not the terminal's (SSH); omitted means local. */
+	isTerminalLocal?: typeof isClipboardTerminalLocal;
+}
+
 export class InputController {
 	constructor(
 		private ctx: InteractiveModeContext,
 		/** Injectable clipboard reads so tests can drive paste flows without a real clipboard. */
-		private clipboard: {
-			readImage: typeof readImageFromClipboard;
-			readText: typeof readTextFromClipboard;
-			readMacFileUrls?: typeof readMacFileUrlsFromClipboard;
-			/** False when the readable clipboard is not the terminal's (SSH); omitted means local. */
-			isTerminalLocal?: typeof isClipboardTerminalLocal;
-		} = {
+		private clipboard: ClipboardReads = {
 			readImage: readImageFromClipboard,
 			readText: readTextFromClipboard,
 			readMacFileUrls: readMacFileUrlsFromClipboard,
@@ -410,9 +415,12 @@ export class InputController {
 	#invalidateSecretsAutocomplete: (() => void) | undefined;
 	/**
 	 * Keys and pastes that arrived while an image paste was not yet in the draft, or while a
-	 * submission waits for the draft's attachments, replayed in order once they are.
+	 * submission waits for the draft's attachments, replayed in order once they are. A completed
+	 * enhanced (OSC 5522) paste waits here as its handover, in arrival order with the keys.
 	 */
-	readonly #heldInput: InputEvent[] = [];
+	readonly #heldInput: (InputEvent | (() => void))[] = [];
+	/** Queued enhanced-paste handovers holding the composer's submissions until they run ({@link #afterHeldInput}). */
+	readonly #handoverReservations = new Map<() => void, () => void>();
 	/**
 	 * A large paste whose menu waits for the rest of its stdin read: a submit key sent with the
 	 * paste stages it instead (nobody could answer the menu before that submit).
@@ -501,8 +509,7 @@ export class InputController {
 				if (this.ctx.session.sessionId !== sessionId) return;
 				if (collapsesPaste(text)) {
 					const lineCount = text.split("\n").length;
-					if (this.#largePasteOpensMenu(lineCount)) await this.presentLargePasteMenu(rich, lineCount);
-					else this.ctx.composer.insertTextAttachment(rich);
+					await this.#resolveLargePaste(rich, lineCount);
 				} else {
 					this.ctx.composer.insertRichText(rich);
 				}
@@ -515,13 +522,13 @@ export class InputController {
 			this.handleLargePaste(text, lineCount);
 			return true;
 		}
-		if (!this.#largePasteOpensMenu(lineCount)) return false;
+		if (!this.#savesLargePasteToFile(text, lineCount) && !this.#largePasteOpensMenu(lineCount)) return false;
 		const pending = { text, lineCount };
 		this.#pendingLargePaste = pending;
 		queueMicrotask(() => {
 			if (this.#pendingLargePaste !== pending) return;
 			this.#pendingLargePaste = undefined;
-			void this.presentLargePasteMenu(text, lineCount);
+			void this.#resolveLargePaste(text, lineCount);
 		});
 		return true;
 	}
@@ -1070,11 +1077,41 @@ export class InputController {
 		if (this.#imagePasteAborts.size > 0 && event.type === "key" && event.key.kind === "press") {
 			const id = event.key.id;
 			if (id === "escape" || id === "ctrl+c") {
-				// Cancels the pastes that hold input: unloaded paths land as text, and held input resumes.
+				// Cancels the pastes that hold input: unloaded paths land as text, and held input
+				// (keys, bracketed and enhanced pastes alike) resumes.
 				for (const abort of this.#imagePasteAborts) abort.abort();
 				return true;
 			}
 		}
+		return this.#holdIfHeld(event);
+	};
+
+	/**
+	 * Hand a completed enhanced paste over now, or after the input held before it: it lands in
+	 * arrival order with keys, and reaches a protected paste's own dialog at once, as keys do. A
+	 * queued handover holds the composer's submissions, so a Send click waits until it is placed.
+	 */
+	#afterHeldInput(paste: () => void): void {
+		const handover = (): void => {
+			const reserved = this.#handoverReservations.get(handover);
+			this.#handoverReservations.delete(handover);
+			try {
+				paste();
+			} finally {
+				reserved?.();
+			}
+		};
+		// Queued ahead of any submission still waiting: a Send click after it waits until it is placed.
+		const reserves = !this.ctx.composer.waitingForAttachments();
+		if (!this.#holdIfHeld(handover)) {
+			paste();
+			return;
+		}
+		if (reserves) this.#handoverReservations.set(handover, this.ctx.composer.reserveAttachments());
+	}
+
+	/** Queue `entry` behind the held input when input is held (see {@link #holdInput}). */
+	#holdIfHeld(entry: InputEvent | (() => void)): boolean {
 		const composer = this.ctx.composer;
 		if (this.#secretPastes > 0 && this.#hookDialogFocused()) return false;
 		if (
@@ -1084,12 +1121,12 @@ export class InputController {
 			this.#heldInput.length === 0
 		)
 			return false;
-		this.#heldInput.push(event);
+		this.#heldInput.push(entry);
 		if (this.#secretPastes === 0 && this.#imagePastes === 0 && this.#heldInput.length === 1) {
 			void composer.whenAttached().then(() => this.#replayHeldInput());
 		}
 		return true;
-	};
+	}
 
 	/**
 	 * Track an image paste: keys and pastes arriving before it settles, or before it releases its
@@ -1125,11 +1162,22 @@ export class InputController {
 	#replayHeldInput(): void {
 		const composer = this.ctx.composer;
 		while (this.#secretPastes === 0 && this.#imagePastes === 0 && this.#heldInput.length > 0) {
-			if (composer.waitingForAttachments()) {
+			// A handover that holds the submission was queued before it, and so was everything ahead of it: that
+			// prefix goes first, as the submission waits for the handover. Later input waits for the submission.
+			const aheadOfSubmit = this.#handoverReservations.size > 0;
+			if (!aheadOfSubmit && composer.waitingForAttachments()) {
 				void composer.whenAttached().then(() => this.#replayHeldInput());
 				return;
 			}
-			this.ctx.shell.input(this.#heldInput.shift()!, { after: this.#holdInput });
+			const held = this.#heldInput.shift()!;
+			if (typeof held === "function") {
+				held();
+				// A large paste opens its menu in a microtask: the input after it goes to that menu.
+				if (this.#pendingLargePaste) {
+					queueMicrotask(() => this.#replayHeldInput());
+					return;
+				}
+			} else this.ctx.shell.input(held, { after: this.#holdInput });
 		}
 	}
 
@@ -1448,24 +1496,41 @@ export class InputController {
 
 	#setupEnhancedPaste(): void {
 		if (!this.#enhancedPaste) {
+			// A completed paste is handed over in arrival order with held keys (see {@link #afterHeldInput}).
 			this.#enhancedPaste = new EnhancedPasteController({
 				write: data => this.ctx.shell.host?.driver.writeRaw(data),
-				pasteText: text => this.#pasteTextIntoFocus(text),
+				pasteText: text => this.#afterHeldInput(() => this.#pasteTextIntoFocus(text)),
 				pasteImage: (image, mimeType) =>
-					this.#pasteImageIntoFocus(sink => sink.attach(image, `Unsupported pasted image format: ${mimeType}`)),
+					this.#afterHeldInput(
+						() =>
+							void this.#pasteImageIntoFocus(sink =>
+								sink.attach(image, `Unsupported pasted image format: ${mimeType}`),
+							),
+					),
 				// Styled text goes where images do: the composer, or a prompt that takes them.
 				acceptsHtml: () => this.#composerTakesPaste() || this.#focusedPromptPasteTarget() !== undefined,
-				pasteHtml: html => this.#pasteHtml(html),
+				pasteHtml: html => this.#afterHeldInput(() => void this.#pasteHtml(html)),
 				acceptsRichText: () => this.#composerTakesPaste(),
-				pasteRichText: json => {
-					if (!this.#composerTakesPaste()) return;
-					const rich = decodeRichTextJson(json);
-					if (rich !== undefined) return this.#pasteClipboardDocument(rich);
-				},
+				pasteRichText: json =>
+					this.#afterHeldInput(() => {
+						if (!this.#composerTakesPaste()) return;
+						const rich = decodeRichTextJson(json);
+						if (rich !== undefined) void this.#pasteClipboardDocument(rich);
+					}),
 				showStatus: message => this.ctx.showStatus(message),
 				pasteNative: () => {
 					if (!this.#clipboardIsTerminalLocal()) return false;
-					void this.handleImagePaste();
+					// Read the clipboard now: a copy made before the queued placement runs must not replace it.
+					const clipboard = this.#snapshotClipboard();
+					// A Send click waits until the read content is placed, not only until the handover runs.
+					const composer = this.ctx.composer;
+					const reserved =
+						this.#composerTakesPaste() && !composer.waitingForAttachments()
+							? composer.reserveAttachments()
+							: undefined;
+					this.#afterHeldInput(
+						() => void this.#trackImagePaste(hold => this.#pasteClipboard(hold, clipboard)).finally(reserved),
+					);
 					return true;
 				},
 			});
@@ -1597,6 +1662,46 @@ export class InputController {
 			const btwQuestion = parseBtwShortcutInput(text);
 			if (btwQuestion) text = `/btw ${btwQuestion}`;
 
+			// An explicit address takes precedence over the viewed chat, note or tangent.
+			const address = draftAddress(text);
+			if (
+				address &&
+				!this.ctx.approvalOwnsComposer &&
+				(address.ids.length > 1 || this.ctx.isAddressable(address.ids[0]!))
+			) {
+				const body = text.slice(address.bodyFrom).trim();
+				if (!body && !hasPendingImages) {
+					this.ctx.composer.addressTo(address.ids);
+					return;
+				}
+				this.#clearDraft(text, richText);
+				const bodyRichText = richText && stripAddress(richText, address.bodyFrom);
+				const deliveries = await Promise.allSettled(
+					address.ids.map(async id => {
+						if (!this.ctx.isAddressable(id)) throw new Error("Agent is no longer available");
+						await this.ctx.sendToAgent(id, body, inputImages, bodyRichText);
+					}),
+				);
+				const failed: string[] = [];
+				const errors: string[] = [];
+				for (const [index, result] of deliveries.entries()) {
+					if (result.status !== "rejected") continue;
+					const id = address.ids[index]!;
+					failed.push(id);
+					errors.push(`${id}: ${result.reason instanceof Error ? result.reason.message : String(result.reason)}`);
+				}
+				if (failed.length) {
+					restoreDetachedDraft(
+						this.ctx.composer,
+						[addressPrefix(failed), bodyRichText ?? body],
+						inputImages,
+						inputImageLinks,
+					);
+					this.ctx.showError(errors.join("\n"));
+				}
+				return;
+			}
+
 			// A `/btw` note the composer talks to takes plain drafts as its follow-ups (an empty
 			// Enter does nothing); commands and shell drafts run as usual.
 			if (this.ctx.isBtwFocused && !text.startsWith("/") && !isCommandDraft(text, richText)) {
@@ -1617,31 +1722,6 @@ export class InputController {
 				this.#clearDraft(text, richText);
 				try {
 					await this.ctx.submitTangentMessage(text, inputImages, richText);
-				} catch (error) {
-					restoreDetachedDraft(this.ctx.composer, richText ?? text, inputImages, inputImageLinks);
-					this.ctx.showError(error instanceof Error ? error.message : String(error));
-				}
-				return;
-			}
-
-			// A draft that starts with an agent's mention goes to that agent as the user's message,
-			// without moving the view (a parked agent revives).
-			const address = draftAddress(text);
-			if (address && !this.ctx.approvalOwnsComposer && this.ctx.isAddressable(address.id)) {
-				const body = text.slice(address.bodyFrom).trim();
-				// A bare address sends nothing: keep it for the message to come.
-				if (!body && !hasPendingImages) {
-					this.ctx.composer.addressTo(address.id);
-					return;
-				}
-				this.#clearDraft(text, richText);
-				try {
-					const first = richText?.[0];
-					const bodyRichText =
-						typeof first === "string"
-							? stripDraftPrefix(richText, address.bodyFrom)
-							: richText && flattenRichText(richText.slice(1));
-					await this.ctx.sendToAgent(address.id, body, inputImages, bodyRichText);
 				} catch (error) {
 					restoreDetachedDraft(this.ctx.composer, richText ?? text, inputImages, inputImageLinks);
 					this.ctx.showError(error instanceof Error ? error.message : String(error));
@@ -1920,6 +2000,23 @@ export class InputController {
 				// Enter already cleared the editor synchronously. A later clear here
 				// can erase the tail of an unbracketed paste arriving after Enter.
 				const images = inputImages && inputImages.length > 0 ? [...inputImages] : undefined;
+				// `steeringTarget: aside`: a plain message goes to the run's /btw side conversation, which
+				// answers without interrupting and steers the agent only with what it must act on.
+				// Commands, `/loop` bodies, audio (a side turn cannot hear it), and a message no side
+				// turn took steer as usual.
+				if (
+					cfgSteeringTarget.get(this.ctx.settings) === "aside" &&
+					submittedMode !== "loop" &&
+					!inputAudios?.length &&
+					!text.startsWith("/") &&
+					!isCommandDraft(text, richText) &&
+					(await this.ctx.askBtwWhileWorking({
+						question: richTextToLlmText(richText ?? text, { obfuscator: this.ctx.session.obfuscator }),
+						images,
+						draft: { text, richText, imageLinks: inputImageLinks },
+					}))
+				)
+					return;
 				// Record the signature so the queued message's eventual delivery
 				// (a user-role `message_start` event) leaves any draft the user has
 				// typed since queuing intact. Same protection as #783, applied to
@@ -3359,30 +3456,107 @@ export class InputController {
 
 	/**
 	 * Paste clipboard HTML as Markdown: text alone as a text paste, else its text and images
-	 * in order through the focused image destination, each image attached where it stood.
+	 * in order through the focused image destination, each image attached where it stood. A
+	 * page's blank placeholder images are left out, and text that reaches the large-paste menu
+	 * gets one decision for the whole paste.
 	 */
 	async #pasteHtml(html: string): Promise<void> {
-		const parts = htmlToPaste(html);
-		if (parts?.richText !== undefined && this.#composerTakesPaste()) {
-			await this.#pasteClipboardDocument(parts.richText, parts.images);
+		const parsed = htmlToPaste(html);
+		if (parsed?.richText !== undefined && this.#composerTakesPaste()) {
+			await this.#pasteClipboardDocument(parsed.richText, parsed.images);
 			return;
 		}
-		if (!parts) {
+		if (!parsed) {
 			this.ctx.showStatus("Clipboard paste was empty");
 			return;
 		}
-		if (parts.every(part => typeof part === "string")) {
-			this.#pasteTextIntoFocus(parts.join(""));
+		if (parsed.every(part => typeof part === "string")) {
+			this.#pasteTextIntoFocus(parsed.join(""));
 			return;
 		}
-		await this.#pasteImageIntoFocus(sink => {
-			// Every part takes its place at once (an image as its loading chip), in order.
-			const attached: Promise<boolean>[] = [];
-			for (const part of parts) {
-				if (typeof part === "string") sink.pasteText(part);
-				else attached.push(sink.attach(part, `Unsupported pasted image format: ${part.mimeType}`));
+		// The paste lands where it started, even if a dialog takes focus while its images are checked.
+		const destination = this.#composerTakesPaste() ? "composer" : this.#focusedPromptPasteTarget();
+		// A Send click (which no input hold sees) waits for the paste's parts, as for its loading chips.
+		const reserved = destination === "composer" ? this.ctx.composer.reserveAttachments() : undefined;
+		// Later input waits while the images are checked, as it does for their loading chips.
+		await this.#trackImagePaste(async hold => {
+			// Only a page's own HTML holds placeholders; an omp or Tern copy's images are attachments.
+			const { parts, blank } =
+				parsed.richText === undefined ? await withoutBlankImages(parsed) : { parts: parsed, blank: 0 };
+			// Esc or Ctrl+C while the images were checked cancels the paste before any of it lands.
+			if (hold.signal.aborted) {
+				this.ctx.showStatus("Paste cancelled");
+				return;
 			}
-			return Promise.all(attached);
+			if (blank > 0) this.ctx.showStatus(`Left out ${blank} blank placeholder image${blank === 1 ? "" : "s"}`);
+			const images = parts.filter((part): part is ImageContent => typeof part !== "string");
+			if (images.length === 0) {
+				const text = parts.join("");
+				if (!text.trim()) return;
+				if (destination === "composer") {
+					if (this.#composerTakesPaste()) this.#pasteTextIntoFocus(text);
+					else this.#pasteIntoComposer(text);
+				} else if (destination) {
+					// The prompt it started in, and only while that prompt still holds focus, as an image paste's text.
+					if (this.#focusedPromptPasteTarget() === destination) this.#pasteTextIntoFocus(text);
+				} else this.#pasteTextIntoFocus(text);
+				return;
+			}
+			if (destination === "composer") {
+				// Numbered as the composer will number their chips, after the draft's own images.
+				let n = this.ctx.composer.pendingImages.length;
+				const text = parts.map(part => (typeof part === "string" ? part : `[image ${++n}]`)).join("");
+				const lineCount = text.split("\n").length;
+				if (
+					collapsesPaste(text) &&
+					(this.#savesLargePasteToFile(text, lineCount) || this.#largePasteOpensMenu(lineCount))
+				) {
+					await this.#pasteLargeRichText(text, lineCount, images, hold);
+					return;
+				}
+			}
+			await this.#routeImagePaste(
+				sink => {
+					// Every part takes its place at once (an image as its loading chip), in order.
+					const attached: Promise<boolean>[] = [];
+					for (const part of parts) {
+						if (typeof part === "string") sink.pasteText(part);
+						else attached.push(sink.attach(part, `Unsupported pasted image format: ${part.mimeType}`));
+					}
+					return Promise.all(attached);
+				},
+				hold,
+				destination,
+			);
+		}).finally(reserved);
+	}
+
+	/**
+	 * A rich paste whose text reaches the large-paste menu: one decision covers all of it, each
+	 * image marked `[image N]` where it stood (a saved file keeps the order), and the images follow
+	 * in the composer as chips, in that order. Composer input waits until they are in the draft, as
+	 * for a protected paste, while the menu (after a pasted secret's prompt) takes keys.
+	 */
+	async #pasteLargeRichText(
+		text: string,
+		lineCount: number,
+		images: readonly ImageContent[],
+		hold: PasteHold,
+	): Promise<void> {
+		await this.#duringProtectedPaste(async () => {
+			hold.release();
+			const sessionId = this.ctx.session.sessionId;
+			const spans = isSecretsPasteEnabled(cfgSecretsEnabled.get(this.ctx.settings)) ? detectPastedSecrets(text) : [];
+			const content = spans.length > 0 ? await this.#namePastedSecrets(text, spans) : text;
+			if (this.ctx.session.sessionId !== sessionId) return;
+			await this.#resolveLargePaste(content, lineCount);
+			// The composer that took the text, not whatever holds focus once the menu closes.
+			await this.#trackImagePaste(chips => {
+				const sink = this.#editorImageSink(chips);
+				return Promise.all(
+					images.map(image => sink.attach(image, `Unsupported pasted image format: ${image.mimeType}`)),
+				);
+			});
 		});
 	}
 
@@ -3406,20 +3580,30 @@ export class InputController {
 		paste: (sink: ImagePasteSink) => Promise<unknown>,
 		{ holdUntilSettled: untilSettled = false } = {},
 	): Promise<void> {
-		return this.#trackImagePaste(hold => this.#routeImagePaste(paste, untilSettled ? holdUntilSettled(hold) : hold));
+		return this.#trackImagePaste(hold =>
+			this.#routeImagePaste(
+				paste,
+				untilSettled ? holdUntilSettled(hold) : hold,
+				this.#composerTakesPaste() ? "composer" : this.#focusedPromptPasteTarget(),
+			),
+		);
 	}
 
-	async #routeImagePaste(paste: (sink: ImagePasteSink) => Promise<unknown>, hold?: PasteHold): Promise<void> {
-		if (this.#composerTakesPaste()) {
+	/** Paste into `destination`, chosen when the paste began: the composer or an image-accepting prompt. */
+	async #routeImagePaste(
+		paste: (sink: ImagePasteSink) => Promise<unknown>,
+		hold: PasteHold,
+		destination: "composer" | PromptPasteTarget | undefined,
+	): Promise<void> {
+		if (destination === "composer") {
 			await paste(this.#editorImageSink(hold));
 			return;
 		}
-		const target = this.#focusedPromptPasteTarget();
-		if (!target) {
+		if (!destination) {
 			this.ctx.showStatus("Image paste is not supported in this prompt");
 			return;
 		}
-		const promptPaste = this.#beginPromptImagePaste(target);
+		const promptPaste = this.#beginPromptImagePaste(destination);
 		try {
 			await paste(promptPaste.sink);
 		} finally {
@@ -3462,10 +3646,10 @@ export class InputController {
 		return this.clipboard.isTerminalLocal?.() ?? true;
 	}
 
-	async #tryPasteClipboardImage(sink: ImagePasteSink): Promise<boolean> {
+	async #tryPasteClipboardImage(sink: ImagePasteSink, clipboard: ClipboardReads = this.clipboard): Promise<boolean> {
 		if (!this.#clipboardIsTerminalLocal()) return false;
 		try {
-			const image = await this.clipboard.readImage();
+			const image = await clipboard.readImage();
 			if (!image) return false;
 			await sink.attach(
 				{ type: "image", data: image.data.toBase64(), mimeType: image.mimeType },
@@ -3481,7 +3665,11 @@ export class InputController {
 		return this.#pasteImageIntoFocus(sink => this.#pasteImagePath(path, sink));
 	}
 
-	async #pasteImagePaths(paths: readonly string[], sink: ImagePasteSink): Promise<void> {
+	async #pasteImagePaths(
+		paths: readonly string[],
+		sink: ImagePasteSink,
+		clipboard: ClipboardReads = this.clipboard,
+	): Promise<void> {
 		// The fallback for one path (a clipboard image or literal text) must land before the next path.
 		for (const [index, path] of paths.entries()) {
 			if (sink.signal?.aborted) {
@@ -3489,11 +3677,16 @@ export class InputController {
 				sink.pasteText(paths.slice(index).join(" "));
 				return;
 			}
-			await this.#pasteImagePath(path, sink);
+			await this.#pasteImagePath(path, sink, clipboard);
 		}
 	}
 
-	async #pasteImagePath(path: string, sink: ImagePasteSink): Promise<void> {
+	/** `clipboard`: where an unreadable path falls back to the copied image ({@link #snapshotClipboard}). */
+	async #pasteImagePath(
+		path: string,
+		sink: ImagePasteSink,
+		clipboard: ClipboardReads = this.clipboard,
+	): Promise<void> {
 		try {
 			if (isAudioPath(path)) {
 				if (sink.attachAudio) {
@@ -3518,7 +3711,7 @@ export class InputController {
 			if (!image) {
 				// Path resolved but is not a readable image (e.g. a zero-byte or
 				// locked transient screenshot file). Prefer the clipboard bytes.
-				if (await this.#tryPasteClipboardImage(sink)) return;
+				if (await this.#tryPasteClipboardImage(sink, clipboard)) return;
 				sink.pasteText(path);
 				this.ctx.showStatus("Pasted path is not a supported image");
 				return;
@@ -3538,7 +3731,7 @@ export class InputController {
 				// #2375: the bracketed paste forwarded by a local terminal carries a
 				// path on the *local* filesystem. The bytes may still be on the
 				// clipboard (Win+Shift+S), so try those before giving up.
-				if (await this.#tryPasteClipboardImage(sink)) return;
+				if (await this.#tryPasteClipboardImage(sink, clipboard)) return;
 				// Over SSH the clipboard lives on the remote host, so the path is
 				// genuinely unreachable; pasting it as text would look like the
 				// image was attached when nothing was sent. Surface an SSH-aware
@@ -3562,7 +3755,7 @@ export class InputController {
 				);
 				return;
 			}
-			if (await this.#tryPasteClipboardImage(sink)) return;
+			if (await this.#tryPasteClipboardImage(sink, clipboard)) return;
 			sink.pasteText(path);
 			this.ctx.showStatus("Failed to read pasted image path");
 		}
@@ -3576,7 +3769,22 @@ export class InputController {
 		return this.#trackImagePaste(hold => this.#pasteClipboard(hold));
 	}
 
-	async #pasteClipboard(hold: PasteHold): Promise<boolean> {
+	/** The clipboard's contents read now, for a paste placed later ({@link #pasteClipboard}). */
+	#snapshotClipboard(): ClipboardReads {
+		const image = this.clipboard.readImage();
+		const text = this.clipboard.readText();
+		const fileUrls = this.clipboard.readMacFileUrls?.();
+		// The paste may skip a read (a text-only prompt skips the image): none surfaces as an unhandled rejection.
+		for (const read of [image, text, fileUrls]) read?.catch(() => {});
+		return {
+			readImage: () => image,
+			readText: () => text,
+			readMacFileUrls: fileUrls && (() => fileUrls),
+			isTerminalLocal: this.clipboard.isTerminalLocal,
+		};
+	}
+
+	async #pasteClipboard(hold: PasteHold, clipboard: ClipboardReads = this.clipboard): Promise<boolean> {
 		if (!this.#clipboardIsTerminalLocal()) {
 			this.ctx.showStatus(REMOTE_CLIPBOARD_STATUS);
 			return false;
@@ -3614,14 +3822,14 @@ export class InputController {
 			// runs first.
 			const paths: string[] = [];
 			if (!textOnlyFocus) {
-				for (const url of (await this.clipboard.readMacFileUrls?.()) ?? []) {
+				for (const url of (await clipboard.readMacFileUrls?.()) ?? []) {
 					const candidate = extractImagePathFromText(url);
 					if (candidate) paths.push(candidate);
 				}
 			}
 			const sink = promptPaste?.sink ?? this.#editorImageSink(paths.length > 1 ? holdUntilSettled(hold) : hold);
 			if (paths.length > 0) {
-				await this.#pasteImagePaths(paths, sink);
+				await this.#pasteImagePaths(paths, sink, clipboard);
 				return true;
 			}
 			// No usable image-file URL (pure bitmap pasteboard: screenshots,
@@ -3631,7 +3839,7 @@ export class InputController {
 			// so serial awaits stall an empty clipboard by their sum before
 			// "Clipboard is empty" can surface. Image precedence is preserved —
 			// a resolved text payload is discarded unused when an image is present.
-			const textPromise = this.clipboard.readText();
+			const textPromise = clipboard.readText();
 			// Settle-mark the shared promise so a later image throw (which skips
 			// the text await below) can never surface as an unhandled rejection.
 			textPromise.then(
@@ -3646,7 +3854,7 @@ export class InputController {
 					return true;
 				}
 			}
-			const image = await this.clipboard.readImage();
+			const image = await clipboard.readImage();
 			if (image) {
 				if (textOnlyFocus) {
 					this.ctx.showStatus("Image paste is not supported in this prompt");
@@ -3675,7 +3883,7 @@ export class InputController {
 			// terminals do this for image clipboards).
 			const imagePath = textOnlyFocus ? null : extractImagePathFromText(text);
 			if (imagePath) {
-				await this.#pasteImagePath(imagePath, sink);
+				await this.#pasteImagePath(imagePath, sink, clipboard);
 				return true;
 			}
 			// Keep the initiating prompt as the only possible modal destination.
@@ -3709,12 +3917,14 @@ export class InputController {
 	}
 
 	/**
-	 * A paste big enough to collapse, read from the clipboard into the composer: at the configured
-	 * `paste.largeMenuThreshold` line count the large-paste menu decides what it becomes (fired and
-	 * forgotten); below it, or with the menu off, it is staged as a text chip.
+	 * A paste big enough to collapse, read from the clipboard into the composer: pastes over
+	 * `paste.autoFileThreshold` lines save straight to a `local://` file, pastes reaching
+	 * `paste.largeMenuThreshold` open the large-paste menu (fired and forgotten), and the rest
+	 * collapse to a text chip.
 	 */
 	handleLargePaste(text: string, lineCount: number): void {
-		if (this.#largePasteOpensMenu(lineCount)) void this.presentLargePasteMenu(text, lineCount);
+		if (this.#savesLargePasteToFile(text, lineCount) || this.#largePasteOpensMenu(lineCount))
+			void this.#resolveLargePaste(text, lineCount);
 		else this.ctx.composer.insertTextAttachment(text);
 	}
 
@@ -3722,6 +3932,30 @@ export class InputController {
 	#largePasteOpensMenu(lineCount: number): boolean {
 		const threshold = cfgPasteLargeMenuThreshold.get(this.ctx.settings);
 		return threshold > 0 && lineCount >= threshold;
+	}
+
+	/**
+	 * Whether a paste skips the large-paste menu and saves straight to a `local://` file
+	 * (`paste.autoFileThreshold`; 0 disables auto-saving).
+	 */
+	#savesLargePasteToFile(content: RichText, lineCount: number): content is string {
+		const threshold = cfgPasteAutoFileThreshold.get(this.ctx.settings);
+		return threshold > 0 && lineCount > threshold && typeof content === "string";
+	}
+
+	/**
+	 * Apply the large-paste decision: over `paste.autoFileThreshold` lines save straight to
+	 * `local://`, at the menu threshold present the menu, otherwise collapse to a text chip. Saves
+	 * hold later input until the file and its reference are in the draft.
+	 */
+	async #resolveLargePaste(content: RichText, lineCount: number): Promise<void> {
+		if (this.#savesLargePasteToFile(content, lineCount)) {
+			await this.#duringProtectedPaste(() => this.#attachPasteAsFile(content, lineCount));
+		} else if (this.#largePasteOpensMenu(lineCount)) {
+			await this.presentLargePasteMenu(content, lineCount);
+		} else {
+			this.ctx.composer.insertTextAttachment(content);
+		}
 	}
 
 	/**

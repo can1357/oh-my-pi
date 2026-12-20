@@ -106,8 +106,13 @@ class "kimi" {
 		}
 	}
 	// K2 chat templates can leak native section/tool-call tokens on hosted and
-	// local OpenAI-compatible transports.
+	// local OpenAI-compatible transports (see the DSML rule in deepseek.kdl).
 	models "*kimi*k2*" {
+		stream-markup-healing-pattern "kimi"
+	}
+	// Ollama's own API serves that template for every Kimi model. The priority
+	// breaks the tie with the rule above.
+	on-api "ollama-chat" priority=10 {
 		stream-markup-healing-pattern "kimi"
 	}
 	on "kimi-code" "kimi-code-global" "moonshot" {
@@ -125,9 +130,9 @@ class "kimi" {
 	}
 	// K3 reasoning reaches omp as its plaintext trace on every host, and K3 was
 	// trained to read all of its earlier reasoning back (preserved thinking).
-	// A recall probe showed the reasoning slot of moonshot, factory-droid,
-	// openrouter and devin reaches the model, so K3 reasoning moves between
-	// those hosts natively instead of as visible `<think>` text.
+	// A recall probe showed the reasoning slot of moonshot, openrouter and devin
+	// reaches the model, so K3 reasoning moves between those hosts natively
+	// instead of as visible `<think>` text.
 	family "k3" {
 		portable-reasoning #true
 	}
