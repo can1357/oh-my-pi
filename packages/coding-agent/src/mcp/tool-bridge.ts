@@ -19,6 +19,7 @@ import { formatApprovalArguments } from "../tools/approval";
 import { ToolAbortError, throwIfAborted } from "../tools/tool-errors";
 import { MCP_MEDIA_DIR } from "../session/artifacts-dir-entries";
 import { schemaDeclaresIntentField } from "../utils/tool-schema";
+import type { ToolNameMatch } from "../utils/tool-wire-name";
 import { callTool } from "./client";
 import { elicitHandler } from "./elicitation";
 import { formatMCPToolFailure, MCPTransportError } from "./errors";
@@ -801,12 +802,20 @@ export function resolveMCPToolAlias<T extends { readonly name: string }>(
 	name: string,
 	lookup: (candidate: string) => T | undefined,
 ): T | undefined {
+	return matchMCPToolAlias(name, lookup).tool;
+}
+
+/** {@link resolveMCPToolAlias}, reporting an alias that several tools answer as `ambiguous`. */
+export function matchMCPToolAlias<T extends { readonly name: string }>(
+	name: string,
+	lookup: (candidate: string) => T | undefined,
+): ToolNameMatch<T> {
 	const matches: T[] = [];
 	for (const candidate of canonicalMCPToolNameCandidates(name)) {
 		const match = lookup(candidate);
 		if (match !== undefined && !matches.some(seen => seen.name === match.name)) matches.push(match);
 	}
-	return matches.length === 1 ? matches[0] : undefined;
+	return matches.length > 1 ? { ambiguous: true } : { tool: matches[0], ambiguous: false };
 }
 
 export interface MCPToolOriginSource {

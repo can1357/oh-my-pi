@@ -406,6 +406,8 @@ export interface ToolSession {
 	getToolByName?: (name: string) => AgentTool | undefined;
 	/** Look up an enabled/activatable tool through the eval bridge's normal permission pipeline. */
 	getToolForEvalBridge?: (name: string) => AgentTool | undefined;
+	/** Whether a name the eval bridge refused names a registered tool in a spelling the bridge accepts. */
+	isEvalBridgeToolRegistered?: (name: string) => boolean;
 	/** Current session context for eval-bridged tool execution. */
 	getToolContext?: () => AgentToolContext | undefined;
 	/** Tool names the eval description advertises; frozen with the cached prompt prefix, not an exhaustive invocation allowlist. */

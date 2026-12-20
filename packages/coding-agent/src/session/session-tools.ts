@@ -51,7 +51,7 @@ import {
 } from "../extensibility/skills";
 import { isEvalNamespaceTool } from "../mcp/eval-namespaces";
 import { namespacedMCPToolNames } from "../mcp/namespaces";
-import { deduplicateMCPToolsByName, resolveMCPToolAlias } from "../mcp/tool-bridge";
+import { deduplicateMCPToolsByName, matchMCPToolAlias, resolveMCPToolAlias } from "../mcp/tool-bridge";
 import { resolveMemoryBackend } from "../memory-backend/resolve";
 import { MEMORY_BACKEND_TOOL_NAMES } from "../memory-backend/tool-names";
 import { invalidateToolSchemaMetadata, type SystemPromptSources } from "./context-usage";
@@ -104,7 +104,7 @@ import {
 import type { ClientBridge } from "./client-bridge";
 import { requestPermissionWithSteering } from "./acp-permission-steering";
 import { recordToolApprovalRequested, recordToolApprovalResolved } from "./tool-approval-records";
-import { resolveToolWireName } from "../utils/tool-wire-name";
+import { matchToolWireName, resolveToolWireName } from "../utils/tool-wire-name";
 import type { CustomMessage } from "./messages";
 import { SESSION_AGENT_NOTICE_TYPE } from "./queued-messages";
 import type { SessionManager } from "./session-manager";
@@ -1277,7 +1277,7 @@ export class SessionTools {
 	}
 
 	/**
-	 * Looks up a registered tool by canonical name or wire name.
+	 * Looks up a registered tool by its canonical name.
 	 *
 	 * An unmatched `mcp__` name is retried under its canonical registry keys: the
 	 * identity prompt primes the Claude Code spelling `mcp__<server>__<tool>`
@@ -1289,7 +1289,7 @@ export class SessionTools {
 	 * shortcut could render or return the wrong tool.
 	 */
 	getToolByName(name: string): AgentTool | undefined {
-		const direct = resolveToolWireName(this.#toolRegistry, name);
+		const direct = this.#toolRegistry.get(name);
 		if (direct) return direct;
 		return resolveMCPToolAlias(name, candidate => this.#toolRegistry.get(candidate));
 	}
@@ -1305,26 +1305,29 @@ export class SessionTools {
 	 * This lookup does not activate or mount anything, so calling from a cell does
 	 * not change the model-visible tool list, descriptions, or prompt cache prefix.
 	 * The shared bridge policy separately refuses checkpoint/rewind.
+	 *
+	 * Exact names and wire names resolve over the whole registry, as at dispatch.
+	 * A Claude Code MCP alias resolves over the tools this bridge would call, so a
+	 * refused tool claiming the same alias never makes it ambiguous.
 	 */
 	getToolForEvalBridge(name: string): AgentTool | undefined {
-		const named = resolveToolWireName(this.#toolRegistry, name);
+		const named = matchToolWireName(this.#toolRegistry, name);
+		if (named.ambiguous) throw new ToolError(`Ambiguous tool alias ${name}; use an exact session tool name.`);
 		// Exact names shadow aliases even when the exact tool is disabled.
-		if (named) return this.#isEvalBridgeToolAvailable(named) ? this.#wrapToolForAcpPermission(named) : undefined;
-		// The shared resolver reports an ambiguous wire alias as a miss; name the conflict instead.
-		let wireClaimants = 0;
-		for (const tool of this.#toolRegistry.values()) {
-			if (tool.customWireName === name && ++wireClaimants > 1) {
-				throw new ToolError(`Ambiguous tool alias ${name}; use an exact session tool name.`);
-			}
+		if (named.tool) {
+			return this.#isEvalBridgeToolAvailable(named.tool) ? this.#wrapToolForAcpPermission(named.tool) : undefined;
 		}
-		let matches = 0;
-		const alias = resolveMCPToolAlias(name, candidate => {
+		const alias = matchMCPToolAlias(name, candidate => {
 			const tool = this.#toolRegistry.get(candidate);
-			if (tool) matches++;
-			return tool;
+			return tool && this.#isEvalBridgeToolAvailable(tool) ? tool : undefined;
 		});
-		if (matches > 1) throw new ToolError(`Ambiguous tool alias ${name}; use an exact session tool name.`);
-		return alias && this.#isEvalBridgeToolAvailable(alias) ? this.#wrapToolForAcpPermission(alias) : undefined;
+		if (alias.ambiguous) throw new ToolError(`Ambiguous tool alias ${name}; use an exact session tool name.`);
+		return alias.tool && this.#wrapToolForAcpPermission(alias.tool);
+	}
+
+	/** Whether `name` names a registered tool in any spelling the eval bridge accepts, available or not. */
+	isEvalBridgeToolRegistered(name: string): boolean {
+		return matchToolWireName(this.#toolRegistry, name).tool !== undefined || this.getToolByName(name) !== undefined;
 	}
 
 	#isEvalBridgeToolAvailable(tool: AgentTool & Pick<ToolDefinition, "defaultInactive">): boolean {

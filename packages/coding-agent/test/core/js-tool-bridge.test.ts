@@ -34,6 +34,7 @@ function createSession(tools: AgentTool[]): ToolSession {
 		getSessionSpawns: () => null,
 		settings: Settings.isolated(),
 		getToolByName: name => registry.get(name),
+		isEvalBridgeToolRegistered: name => registry.has(name),
 	};
 }
 

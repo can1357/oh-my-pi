@@ -109,6 +109,7 @@ function makeToolSession(bridge: ClientBridge): ToolSession {
 function evalToolSession(bridge: ClientBridge = makeBridge({ outcome: "cancelled" })): ToolSession {
 	const toolSession = makeToolSession(bridge);
 	toolSession.getToolForEvalBridge = name => session!.getToolForEvalBridge(name);
+	toolSession.isEvalBridgeToolRegistered = name => session!.isEvalBridgeToolRegistered(name);
 	return toolSession;
 }
 
@@ -1156,7 +1157,6 @@ it("eval resolves nothing for disabled, ambiguous, or direct-result-only tools",
 	]);
 	await session!.setActiveToolsByName(["read", "first", "second", "checkpoint", "rewind"]);
 	const toolSession = evalToolSession();
-	toolSession.getToolByName = name => session!.getToolByName(name);
 	const call = (name: string) => callSessionTool(name, {}, { session: toolSession });
 
 	for (const name of ["edit", "apply_patch"]) {
@@ -1206,7 +1206,6 @@ it.each(["js", "py"] as const)(
 		);
 		await createSession([read], { toolCommands });
 		const toolSession = evalToolSession();
-		toolSession.getToolByName = name => session!.getToolByName(name);
 		toolSession.getAdvertisedEvalToolNames = () => session!.getAdvertisedEvalToolNames();
 		const evalTool = new EvalTool(toolSession);
 		const description = evalTool.description;
@@ -1241,7 +1240,6 @@ it("eval resolves canonical and Claude Code MCP spellings over enabled and activ
 	await createSession(tools.slice(0, 2), { toolCommands });
 	toolCommands.mountedNames.add("lsp");
 	const toolSession = evalToolSession();
-	toolSession.getToolByName = name => session!.getToolByName(name);
 	toolSession.getAdvertisedEvalToolNames = () => session!.getAdvertisedEvalToolNames();
 	const call = (name: string) => callSessionTool(name, {}, { session: toolSession });
 
@@ -1256,7 +1254,7 @@ it("eval resolves canonical and Claude Code MCP spellings over enabled and activ
 	expect(tools[0]!.executeCalls).toBe(1);
 });
 
-it("eval rejects ambiguous MCP aliases even when only one matching tool is enabled", async () => {
+it("eval rejects ambiguous MCP aliases while both matching tools are callable", async () => {
 	const emitted = "mcp__foo__bar__foo_bar_baz";
 	const active = makeFakeTool(createMCPToolName("foo__bar", "foo_bar_baz"));
 	const mounted = makeFakeTool(createMCPToolName("foo", "bar__foo_bar_baz"));
@@ -1267,9 +1265,35 @@ it("eval rejects ambiguous MCP aliases even when only one matching tool is enabl
 
 	expect(() => session!.getToolForEvalBridge(emitted)).toThrow("Ambiguous tool alias");
 	toolCommands.mountedNames.delete(mounted.name);
-	expect(() => session!.getToolForEvalBridge(emitted)).toThrow("Ambiguous tool alias");
+	expect(session!.getToolForEvalBridge(emitted)?.name).toBe(active.name);
 	expect(session!.getToolForEvalBridge(active.name)?.name).toBe(active.name);
 	expect([active.executeCalls, mounted.executeCalls]).toEqual([0, 0]);
+});
+
+it.each(["hidden", "removed"] as const)(
+	"eval resolves an MCP alias past a colliding %s tool the bridge would refuse",
+	async restriction => {
+		const emitted = "mcp__foo__bar__foo_bar_baz";
+		const active = makeFakeTool(createMCPToolName("foo__bar", "foo_bar_baz"));
+		const other = makeFakeTool(createMCPToolName("foo", "bar__foo_bar_baz"));
+		if (restriction === "hidden") Object.assign(other, { hidden: true });
+		await createSession(restriction === "hidden" ? [active] : [active, other], {
+			toolRegistry: new Map([active, other].map(tool => [tool.name, tool])),
+		});
+		if (restriction === "removed") await session!.setActiveToolsByName([active.name]);
+
+		await session!.getToolForEvalBridge(emitted)!.execute("alias", {});
+		expect([active.executeCalls, other.executeCalls]).toEqual([1, 0]);
+	},
+);
+
+it("eval resolves a wire alias without changing the session-wide tool lookup", async () => {
+	const edit = { ...makeFakeTool("edit"), customWireName: "apply_patch" };
+	await createSession([edit]);
+
+	expect(session!.getToolForEvalBridge("apply_patch")?.name).toBe("edit");
+	expect(session!.getToolByName("apply_patch")).toBeUndefined();
+	expect(session!.getToolByName("edit")).toBe(edit);
 });
 
 it("eval keeps explicit removals disabled until the tool is re-enabled", async () => {
@@ -1278,7 +1302,6 @@ it("eval keeps explicit removals disabled until the tool is re-enabled", async (
 	const command = Object.assign(makeFakeTool("ast_grep"), { loadMode: "discoverable" as const });
 	await createSession([read, mcp, command]);
 	const toolSession = evalToolSession();
-	toolSession.getToolByName = name => session!.getToolByName(name);
 	await session!.setActiveToolsByName(["read"]);
 	for (const name of [mcp.name, "mcp__srv__disabled", "ast_grep"]) {
 		await expect(callSessionTool(name, {}, { session: toolSession })).rejects.toThrow("disabled or excluded");
@@ -1343,7 +1366,6 @@ it.each([
 		mcpManagerToolNames: [],
 	});
 	const toolSession = evalToolSession();
-	toolSession.getToolByName = name => session!.getToolByName(name);
 	await expect(callSessionTool(inactive.name, {}, { session: toolSession })).rejects.toThrow("disabled or excluded");
 	expect(inactive.executeCalls).toBe(0);
 	await session!.setActiveToolsByName(["read", inactive.name]);

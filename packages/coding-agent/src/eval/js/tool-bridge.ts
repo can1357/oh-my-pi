@@ -93,7 +93,7 @@ function getTool(session: ToolSession, name: string): AgentTool {
 	const tool = session.getToolForEvalBridge ? session.getToolForEvalBridge(name) : session.getToolByName?.(name);
 	if (tool) return tool;
 	// A registry hit means the tool exists, but the session does not expose it here.
-	if (session.getToolForEvalBridge && session.getToolByName?.(name)) {
+	if (session.getToolForEvalBridge && session.isEvalBridgeToolRegistered?.(name)) {
 		throw new ToolError(`Tool is registered but not available in this session: ${name} (disabled or excluded)`);
 	}
 	// Suggestions are advisory only: never resolve or execute a fuzzy match.

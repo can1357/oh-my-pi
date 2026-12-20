@@ -9643,6 +9643,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#tools.getToolForEvalBridge(name);
 	}
 
+	/** Whether `name` names a registered tool in a spelling the eval bridge accepts, available or not. */
+	isEvalBridgeToolRegistered(name: string): boolean {
+		return this.#tools.isEvalBridgeToolRegistered(name);
+	}
+
 	/** Enabled tool-name examples advertised by eval, not an exhaustive invocation allowlist. */
 	getEvalBridgeToolNames(): string[] {
 		return this.#tools.getEvalBridgeToolNames();
