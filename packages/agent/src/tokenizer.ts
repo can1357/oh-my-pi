@@ -1,6 +1,5 @@
 import type { Api, AssistantMessage, ImageContent, Model } from "@oh-my-pi/pi-ai";
 import { renderDemotedThinking } from "@oh-my-pi/pi-ai/dialect/demotion";
-import { isFactoryDroidGeminiWire, keepsFactoryGeminiReasoning } from "@oh-my-pi/pi-ai/providers/factory-droid/gemini";
 import { ollamaChatDropsOwnThinking } from "@oh-my-pi/pi-ai/providers/ollama";
 import {
 	completionsDropsOwnThinking,
@@ -26,6 +25,7 @@ import { LRUCache } from "@oh-my-pi/pi-utils/lru";
 import * as snapcompact from "@oh-my-pi/snapcompact";
 import { isEstimateCacheable, messageEstimateVersion } from "./compaction/message-cache";
 import { base64ImageSize, estimateImageTokens, type ImageDetail, type ImageSize } from "./image-tokens";
+import { isExcludedFromContext } from "./message-context";
 import type { AgentMessage } from "./types";
 
 const testEnv = Bun.env.NODE_ENV === "test";
@@ -380,8 +380,6 @@ export class Tokenizer {
 	readonly #opaqueReplayPolicy: "none" | "optional" | "always";
 	/** Claude's own API and prefix-bound hosts keep another model's signature from their deployment. */
 	readonly #readsDeploymentSignatures: boolean;
-	/** Factory's Gemini generate wire, whose replay pass keeps only Google-origin reasoning. */
-	readonly #factoryGeminiWire: boolean;
 	readonly reasoningReplayKey: string;
 	/** How the reader bills replayed signed thinking (catalog `thinking-replay-tokens`). */
 	readonly thinkingReplayTokens: ThinkingReplayTokens;
@@ -431,10 +429,6 @@ export class Tokenizer {
 			model?.api === "anthropic-messages" &&
 			((compat !== undefined && "officialEndpoint" in compat && compat.officialEndpoint) ||
 				model.thinking?.prefixBinding === true);
-		this.#factoryGeminiWire =
-			model?.api === "factory-droid-agent" &&
-			model.id !== undefined &&
-			isFactoryDroidGeminiWire({ id: model.id, requestModelId: model.requestModelId });
 		this.reasoningReplayKey = reasoningReplayKey(model);
 		this.thinkingReplayTokens = resolveThinkingReplayTokens(model ?? {});
 		this.nativeHistoryReplay = options?.nativeHistoryReplay ?? true;
@@ -549,15 +543,13 @@ export class Tokenizer {
 	/**
 	 * Whether `message`'s opaque reasoning payload (thinking signatures, redacted
 	 * thinking) may reach this reader: everything except what `transformMessages`
-	 * certainly strips from another model's turn, or what Factory's Gemini wire
-	 * drops from a turn not of Google origin. Without a replay reader (no
+	 * certainly strips from another model's turn. Without a replay reader (no
 	 * model, or a `filterReasoningHistory` target) every payload is charged,
 	 * which overcounts a filtering reader's foreign turns.
 	 */
 	#receivesReasoningPayload(message: AssistantMessage): boolean {
 		const reader = this.#reasoningReader;
 		if (reader === undefined) return true;
-		if (this.#factoryGeminiWire) return keepsFactoryGeminiReasoning(message);
 		return !dropsForeignReasoningPayload(message, reader);
 	}
 
@@ -587,6 +579,10 @@ export class Tokenizer {
 		payload = reasoningPayload(message),
 	): number {
 		if (message.role === "toolResult" && message.collapsedAt !== undefined) return 0;
+		// A row kept out of context (a `!!` run, an excluded custom message) is in no
+		// request, so it costs nothing however large it is; the native counter's own
+		// execution guard covers `!!`/`$$` only.
+		if (isExcludedFromContext(message)) return 0;
 		if (message.role !== "assistant") return this.#counter.count(message);
 		const plan = this.#replayPlan(message, excludeEncryptedReasoning, latestTurn);
 		if (payload !== "opaque") return this.#counter.count(message, plan);

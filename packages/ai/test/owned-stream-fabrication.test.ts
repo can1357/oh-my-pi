@@ -61,3 +61,19 @@ describe("wrapInbandToolStream fabrication handling", () => {
 		).not.toContain("FAKE RESULT");
 	});
 });
+
+describe("wrapInbandToolStream reasoning", () => {
+	it("turns the dialect's reasoning tags in the reply text into a thinking block", async () => {
+		const reply = "<think>\nCheck the config first.\n</think>\nDone.";
+		const inner = new AssistantMessageEventStream();
+		const seed = assistant([]);
+		inner.push({ type: "start", partial: seed });
+		inner.push({ type: "text_delta", contentIndex: 0, delta: reply, partial: seed });
+		const full = assistant([{ type: "text", text: reply }]);
+		inner.push({ type: "done", reason: "stop", message: full });
+		inner.end(full);
+		const { content } = await wrapInbandToolStream(inner, TOOLS, "glm").result();
+		expect(content.map(block => block.type)).toEqual(["thinking", "text"]);
+		expect(content[0]).toMatchObject({ thinking: expect.stringContaining("Check the config first.") });
+	});
+});
