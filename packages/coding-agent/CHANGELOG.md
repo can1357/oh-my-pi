@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added `task.capEffortAtParent` (default on): turn it off to let subagents think at their own configured level, above the agent that spawned them, so a lead at `medium` can run a worker whose role is set to `:xhigh` ([#23614](https://github.com/can1357/oh-my-pi/pull/23614) by [@turgaybulut](https://github.com/turgaybulut)).
+
 ### Fixed
 
 - `--model openai/<id>` or `--models openai/<id>`, when your keyed `openai` does not list that id, no longer starts the session on a keyless aggregator's copy spelled the same way (such as Kilo's flat `openai/<id>`) and fails with "No API key found". The session now uses that selector's `retry.fallbackChains` entry, found as a runtime failure of it would be: the selector's own key, then a provider wildcard such as `openai/*`, then the chain of a role assigned that selector (`default`'s, when `default` is one of those roles), then `default`. The notice says that `openai` does not list the id and which entry stands in; with no usable entry the session starts without a model and says the same about the copy it refused. This applies when `--model` or `--models` names one selector or one role, such as `@review`, and when a subagent's model names one selector once its roles are expanded. A list of selectors (`--model a,b`, `--models a,b`, or a subagent's models that still name two or more once its roles are expanded), roles in it included, resolves as before, with no refusal notice. A keyed aggregator still serves its copy, and `kilo/openai/<id>` still selects it ([#23590](https://github.com/can1357/oh-my-pi/pull/23590) by [@sjawhar](https://github.com/sjawhar)).
