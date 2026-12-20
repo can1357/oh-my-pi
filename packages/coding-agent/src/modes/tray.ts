@@ -1590,6 +1590,10 @@ export class TrayFeed {
 		this.#clearPeekTimer();
 		this.#memory.release();
 		this.#input = undefined;
+		// The native dock stays mounted. Withdraw its faces, keeping the peek's ref for the next build.
+		if (this.items.length) this.#model.items.set([]);
+		this.#model.peekDetail.set(undefined);
+		this.#indexItems();
 	}
 
 	/** Whether the Tape is open. */
@@ -1656,7 +1660,7 @@ export class TrayFeed {
 				if (item?.item === "agent" && isActive(item.status)) this.#host.steer(ref);
 				return;
 			case "tray.peek":
-				if (item && !item.look) return;
+				if (!this.items.length || (item && !item.look)) return;
 				this.#model.peek.set(item?.ref);
 				this.refresh();
 				return;
