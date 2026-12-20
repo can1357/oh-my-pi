@@ -176,6 +176,7 @@ function usageProviderView(provider: UsageProvider): UsageProvider {
 function providerAvailability(storage: AuthStorage, provider: string): ProviderAuthAvailability {
 	return {
 		source: storage.keys.source(provider),
+		currentSourceKind: storage.keys.currentSource(provider)?.kind,
 		keyless: storage.keys.keyless(provider),
 		oauth: storage.credentials.hasOAuth(provider),
 	};

@@ -761,7 +761,8 @@ describe("ModelRegistry runtime discovery", () => {
 			expect(offered(registry, "anthropic")).toEqual(["claude-sonnet-4-5"]);
 
 			// A restart while the list is still down offers the same roster from the cache,
-			// before and after its own failed refresh.
+			// before and after its own failed refresh. The row still filters: only a list fetched
+			// under the configured key is written to it, never one fetched under a runtime key.
 			const restarted = newRegistry(gateway);
 			expect(offered(restarted, "anthropic")).toEqual(["claude-sonnet-4-5"]);
 			await restarted.refreshProvider("anthropic", "online");

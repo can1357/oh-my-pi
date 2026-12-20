@@ -1109,6 +1109,13 @@ export interface KeysApi {
 	/** Resolve the first active auth source by precedence without refreshing credentials. */
 	source(provider: string, options?: AuthSourceOptions): AuthSource | undefined;
 	/**
+	 * The source a request made now would take: {@link KeysApi.source}, except that an empty
+	 * runtime override is no runtime key, the test {@link KeysApi.peek} and the fallback apply
+	 * before they select one. A caller that must know which credential a key came from reads this,
+	 * not `source`, whose meaning is unchanged.
+	 */
+	currentSource(provider: string, options?: AuthSourceOptions): AuthSource | undefined;
+	/**
 	 * True when the provider has stored credentials but none of them carries
 	 * auth — i.e. its only credential is the KDL `empty-fallback` keyless-mode
 	 * marker (an empty paste at an optional-key login prompt). Such a provider

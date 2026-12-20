@@ -64,7 +64,7 @@ function responseStream(): Response {
 
 function rowId(baseUrl: string, key: string, gateway: boolean): string {
 	const namespace = resolveModelCacheProviderId("openai", { baseUrl });
-	const tag = gateway ? "gateway-litellm-v1" : "endpoint-v2";
+	const tag = gateway ? "gateway-litellm-v1" : "endpoint-v3";
 	return `${namespace}:${tag}:${Bun.hash(`${key}\u0000${baseUrl.trim().replace(/\/+$/, "")}`).toString(36)}`;
 }
 

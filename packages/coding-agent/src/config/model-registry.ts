@@ -444,6 +444,16 @@ interface DiscoveryOwner {
 	atGateway: boolean;
 }
 
+/** The key built-in discovery lists with (`ModelRegistry#resolveBuiltInDiscoveryApiKey`). */
+interface BuiltInDiscoveryKey {
+	key: string | undefined;
+	/**
+	 * Whether `key` is a runtime key (`keys.setRuntime`, `--api-key`), read as it was selected:
+	 * its list is never stored, never filters what the provider offers and is no roster.
+	 */
+	runtime: boolean;
+}
+
 /** The manager namespace covers the credential and route; no fetch closure or bearer is retained. */
 function startupModelCacheInput(options: ModelManagerOptions<Api>): string {
 	return JSON.stringify([
@@ -3018,11 +3028,13 @@ export class ModelRegistry {
 	 * discovery is authoritative, so a fresh roster answers for the whole cache
 	 * lifetime without a new request; the namespace therefore follows the
 	 * endpoint and its configured key and never answers for the vendor or for
-	 * another endpoint. `v2`: a stored list holds only what the endpoint listed,
-	 * of every kind.
+	 * another endpoint. `v3`: a stored list holds only what the endpoint listed
+	 * to the configured key, of every kind. A list a runtime key fetched is never
+	 * stored (`#createDescriptorModelManagerOptions`), and a `v2` row, which an
+	 * earlier build could write with one, is never read.
 	 */
 	#endpointRosterCacheProviderId(providerId: string, namespace: string): string {
-		return resolveEndpointModelCacheProviderId(namespace, "endpoint-v2", {
+		return resolveEndpointModelCacheProviderId(namespace, "endpoint-v3", {
 			baseUrl:
 				this.#runtimeProviderOverrides.get(providerId)?.baseUrl ??
 				this.#providerOverrides.get(providerId)?.baseUrl ??
@@ -3033,7 +3045,7 @@ export class ModelRegistry {
 
 	/**
 	 * Cache namespace of a provider at a LiteLLM gateway (`#atGateway`): the gateway's own
-	 * chat list for the configured key, a row apart from the endpoint's (`endpoint-v2`), so
+	 * chat list for the configured key, a row apart from the endpoint's (`endpoint-v3`), so
 	 * neither path ever reads what the other wrote.
 	 */
 	#gatewayRosterCacheProviderId(providerId: string, namespace: string): string {
@@ -3073,8 +3085,8 @@ export class ModelRegistry {
 	 * Ids offered by a provider that takes its roster from its endpoint, of every
 	 * kind: the ids its endpoint listed in the discovery pass or fresh cache that
 	 * made it authoritative, plus every model that models config or an extension
-	 * declares for it. Undefined while no such answer stands, so the catalog is
-	 * offered.
+	 * declares for it. Undefined while no such answer stands, or while a runtime
+	 * key is in use away from a gateway, so the catalog is offered.
 	 */
 	#endpointRoster(providerId: string): ReadonlySet<string> | undefined {
 		const listed = this.#runtimeAuthoritativeProviders.has(providerId)
@@ -3083,11 +3095,24 @@ export class ModelRegistry {
 				? this.#cachedStandardModelsByProvider.get(providerId)
 				: undefined;
 		if (!listed || !this.#takesRosterFromEndpoint(providerId)) return undefined;
+		// The roster is the configured key's list, which says nothing of what a runtime key (`--api-key`)
+		// reaches, and a runtime key's own list is never a roster (`#createDescriptorModelManagerOptions`).
+		// A gateway's list always asks with the configured key.
+		if (!this.#atGateway(providerId) && this.#runtimeKeyInUse(providerId)) return undefined;
 		const ids = new Set<string>();
 		for (const rows of [listed, this.#customModelOverlays, this.#runtimeModelOverlays]) {
 			for (const row of rows) if (row.provider === providerId) ids.add(row.id);
 		}
 		return ids;
+	}
+
+	/**
+	 * Whether a key selected for `providerId` now is a runtime key (`keys.setRuntime`, `--api-key`).
+	 * An empty override is none: `currentSource`, unlike `source`, counts only an override that a
+	 * selection takes. A worker reads the owner's answer.
+	 */
+	#runtimeKeyInUse(providerId: string): boolean {
+		return this.authStorage.keys.currentSource(providerId)?.kind === "runtime";
 	}
 
 	/**
@@ -4585,7 +4610,13 @@ export class ModelRegistry {
 				this.#configuredApiKey(providerId) === startKey,
 			route: new AbortController(),
 		};
-		const discoveryContext = this.#discoveryContext(providerId);
+		// Whether the list asked with a runtime key (`--api-key`) at any attempt, the first or a retry. It is
+		// read where each attempt selects its bearer (`#discoveryContext`), not at the preflight above: the
+		// list resolves its own key after that, and again on a retry.
+		let runtimeKeyList = false;
+		const discoveryContext = this.#discoveryContext(providerId, () => {
+			runtimeKeyList = true;
+		});
 		const sendOnRoute = this.#sendForOwner(discoveryContext.fetch, pass.route.signal);
 		const fetchDynamicModels = async (): Promise<readonly ModelSpec<Api>[] | null> => {
 			try {
@@ -4634,9 +4665,7 @@ export class ModelRegistry {
 			fetchDynamicModels,
 			// An inferred entry's row is named by its address and configured key: a list fetched with a
 			// runtime key (`--api-key`) is that key's and is never stored there.
-			shouldWriteCache: () =>
-				pass.onRoute() &&
-				!(providerConfig.vendorProtocol && this.authStorage.keys.source(providerId)?.kind === "runtime"),
+			shouldWriteCache: () => pass.onRoute() && !(providerConfig.vendorProtocol && runtimeKeyList),
 		});
 		this.#configuredPasses.add(pass);
 		let result: ModelResolutionResult<Api>;
@@ -4700,7 +4729,12 @@ export class ModelRegistry {
 		return wrapFetchForProxy(this.#fetch, provider);
 	}
 
-	#discoveryContext(provider: string): DiscoveryContext {
+	/**
+	 * `onRuntimeKey` runs when a list attempt, the first or a retry, selects a runtime key
+	 * (`keys.setRuntime`, `--api-key`) as its bearer. It is read as that attempt's key is selected,
+	 * so a key set or removed at another moment does not change the answer.
+	 */
+	#discoveryContext(provider: string, onRuntimeKey: () => void): DiscoveryContext {
 		return {
 			fetch: this.#discoveryFetch(provider),
 			getBearerApiKeyResolver: async provider => {
@@ -4708,7 +4742,16 @@ export class ModelRegistry {
 				if (!isDiscoveryBearerApiKey(apiKey)) {
 					return undefined;
 				}
-				return this.resolver(provider);
+				return createApiKeyResolver(
+					{
+						authStorage: this.authStorage,
+						getApiKeyWithCredentialForProvider: (provider, sessionId, options) => {
+							if (this.#runtimeKeyInUse(provider)) onRuntimeKey();
+							return this.getApiKeyWithCredentialForProvider(provider, sessionId, options);
+						},
+					},
+					provider,
+				);
 			},
 		};
 	}
@@ -4846,31 +4889,37 @@ export class ModelRegistry {
 	}
 
 	/**
-	 * Resolve the key built-in discovery uses for `providerId`. `cacheProviderId`
-	 * is the namespace probed to skip an OAuth refresh while its cache is fresh;
-	 * `undefined` for a credential-scoped catalog, whose namespace only the
-	 * account's credential determines (the write side hashes it in).
+	 * Resolve the key built-in discovery uses for `providerId`, and whether it is a
+	 * runtime key. `cacheProviderId` is the namespace probed to skip an OAuth refresh
+	 * while its cache is fresh; `undefined` for a credential-scoped catalog, whose
+	 * namespace only the account's credential determines (the write side hashes it in).
 	 */
 	async #resolveBuiltInDiscoveryApiKey(
 		providerId: string,
 		strategy: ModelRefreshStrategy,
 		cacheProviderId: string | undefined,
 		authoritative: boolean,
-	): Promise<string | undefined> {
+	): Promise<BuiltInDiscoveryKey> {
+		// Each `runtime` is read immediately before the call that selects its key, so both see one
+		// runtime override: one set or removed while a peek or refresh waits does not relabel the key.
+		const peekedRuntime = this.#runtimeKeyInUse(providerId);
 		const peekedKey = await this.#peekApiKeyForProvider(providerId);
+		const peeked: BuiltInDiscoveryKey = { key: peekedKey, runtime: peekedRuntime };
 		if (isAuthenticated(peekedKey)) {
-			return peekedKey;
+			return peeked;
 		}
 		if (strategy === "offline") {
 			// Offline discovery only reads the cache. An expired access token still
 			// names its account (Cursor scopes rows on the JWT subject), so it keys
 			// the same row the last online pass wrote with the then-live token.
-			if (cacheProviderId !== undefined) return peekedKey;
-			return (await this.#peekApiKeyForProvider(providerId, { includeExpired: true })) ?? peekedKey;
+			if (cacheProviderId !== undefined) return peeked;
+			const expiredRuntime = this.#runtimeKeyInUse(providerId);
+			const expiredKey = await this.#peekApiKeyForProvider(providerId, { includeExpired: true });
+			return expiredKey === undefined ? peeked : { key: expiredKey, runtime: expiredRuntime };
 		}
 		const oauthCredentials = getOAuthCredentialsForProvider(this.authStorage, providerId);
 		if (oauthCredentials.length === 0) {
-			return peekedKey;
+			return peeked;
 		}
 		// Authoritative providers prune bundled models only when their manager is
 		// actually constructed, which needs an authenticated key. A fresh cache does
@@ -4885,17 +4934,18 @@ export class ModelRegistry {
 			const cache = readModelCache<Api>(cacheProviderId, DEFAULT_CACHE_TTL_MS, Date.now, this.#cacheDbPath);
 			const cacheAgeMs = cache ? Date.now() - cache.updatedAt : Number.POSITIVE_INFINITY;
 			if (!shouldFetchRemoteSources(strategy, cache?.fresh === true, cache?.authoritative === true, cacheAgeMs)) {
-				return peekedKey;
+				return peeked;
 			}
 		}
 		try {
-			return await this.getApiKeyForProvider(providerId);
+			const runtime = this.#runtimeKeyInUse(providerId);
+			return { key: await this.getApiKeyForProvider(providerId), runtime };
 		} catch (error) {
 			logger.debug("OAuth refresh failed during model discovery preflight", {
 				provider: providerId,
 				error: error instanceof Error ? error.message : String(error),
 			});
-			return peekedKey;
+			return peeked;
 		}
 	}
 
@@ -4923,11 +4973,13 @@ export class ModelRegistry {
 	/**
 	 * `generation`: the discovery generation of the pass these options serve
 	 * (`#endpointGenerations`); the current one when no pass will run them.
+	 * `runtime`: `apiKey` is a runtime key (`#resolveBuiltInDiscoveryApiKey`).
 	 */
 	#createDescriptorModelManagerOptions(
 		descriptor: ProviderDescriptor,
 		apiKey: string | undefined,
 		generation = this.#endpointGenerations.get(descriptor.providerId) ?? 0,
+		runtime = false,
 	): ModelManagerOptions<Api> {
 		const providerBaseUrl = this.#descriptorBaseUrl(descriptor.providerId);
 		const redirected = this.#takesRosterFromEndpoint(descriptor.providerId);
@@ -5027,10 +5079,10 @@ export class ModelRegistry {
 			: modelsDevCatalogFallback(descriptor.providerId, this.#fetch);
 		const shouldWriteCache = managerOptions.shouldWriteCache;
 		// A redirected roster's row is named by the configured key; a list fetched with a runtime key
-		// (`--api-key`) is that key's, so it is used for the session and never stored under the configured
-		// key's row. A gateway's list always asks with the configured key.
-		const runtimeKeyList = () =>
-			redirected && !atGateway && this.authStorage.keys.source(descriptor.providerId)?.kind === "runtime";
+		// (`--api-key`) is that key's, so it is used for the session, never stored under the configured
+		// key's row and never the roster. `runtime` was read as the key was selected: a key set or removed
+		// while the list is in flight does not change it. A gateway's list always asks with the configured key.
+		const runtimeKeyList = redirected && !atGateway && runtime;
 		const withModelsDev: ModelManagerOptions<Api> = {
 			...managerOptions,
 			...(modelsDev && { modelsDev }),
@@ -5038,7 +5090,7 @@ export class ModelRegistry {
 			shouldWriteCache: () =>
 				!owner.aborted &&
 				(this.#endpointGenerations.get(descriptor.providerId) ?? 0) === generation &&
-				!runtimeKeyList() &&
+				!runtimeKeyList &&
 				(shouldWriteCache?.() ?? true),
 		};
 		if (!redirected) return withModelsDev;
@@ -5048,17 +5100,19 @@ export class ModelRegistry {
 		// catalog's. Every built-in manager that lists models records each row's
 		// description there (`"described"`), so a field the endpoint omits keeps the
 		// catalog's value, the shared catalog's included; the rows of any other
-		// manager replace the catalog's outright.
+		// manager replace the catalog's outright. A runtime key's list prunes nothing
+		// and sets no roster: its rows land beside the catalog's.
 		return {
 			...withModelsDev,
 			cacheProviderId: this.#resolveStartupModelCacheProviderId(descriptor.providerId),
 			dynamicModelsAuthoritative:
-				withModelsDev.dynamicModelsAuthoritative || withModelsDev.fetchDynamicModels !== undefined,
+				!runtimeKeyList &&
+				(withModelsDev.dynamicModelsAuthoritative || withModelsDev.fetchDynamicModels !== undefined),
 			dynamicInputAuthoritative: withModelsDev.dynamicInputAuthoritative === "described" ? "described" : true,
 			dynamicReasoningAuthoritative:
 				withModelsDev.dynamicReasoningAuthoritative === "described" ? "described" : true,
 			retainedRowsAuthoritative: true,
-			dynamicKindsAuthoritative: true,
+			dynamicKindsAuthoritative: !runtimeKeyList,
 			cacheTtlMs: ENDPOINT_ROSTER_CACHE_TTL_MS,
 		};
 	}
@@ -5257,23 +5311,27 @@ export class ModelRegistry {
 		const options: ModelManagerOptions<Api>[] = [];
 		for (let i = 0; i < standardProviderDescriptors.length; i++) {
 			const descriptor = standardProviderDescriptors[i];
-			const apiKey = standardProviderKeys[i];
+			const resolved = standardProviderKeys[i];
+			const apiKey = resolved?.key;
 			const generation = generations.get(descriptor.providerId) ?? 0;
 			// A pass an owner change superseded while it waited (another endpoint, key or gateway) asks
 			// nothing: its list would be the old owner's, sent with the old owner's key.
 			if ((this.#endpointGenerations.get(descriptor.providerId) ?? 0) > generation) continue;
 			if (isAuthenticated(apiKey) || this.#canUseDescriptorWithoutAuth(descriptor)) {
-				options.push(this.#createDescriptorModelManagerOptions(descriptor, apiKey, generation));
+				options.push(
+					this.#createDescriptorModelManagerOptions(descriptor, apiKey, generation, resolved?.runtime === true),
+				);
 			}
 		}
 
 		for (let i = 0; i < enabledSpecialProviderDescriptors.length; i++) {
 			const descriptor = enabledSpecialProviderDescriptors[i];
-			const key = descriptor.resolveKey(specialKeys[i]);
+			const raw = specialKeys[i]?.key;
+			const key = descriptor.resolveKey(raw);
 			if (!isAuthenticated(key)) {
 				continue;
 			}
-			options.push(this.#withRuntimeDiscovery(descriptor.createOptions(key, specialKeys[i]), key));
+			options.push(this.#withRuntimeDiscovery(descriptor.createOptions(key, raw), key));
 		}
 
 		// A pi-native provider's roster is its gateway's: the gateway lists what it
@@ -5287,7 +5345,7 @@ export class ModelRegistry {
 				providerId === STENCIL_PROVIDER ? undefined : resolvePiNativeModelCacheProviderId(providerId, gateway);
 			// Stencil's gateway roster includes workspace entitlements. Resolve the
 			// bearer before naming its cache, just like direct pass discovery.
-			const apiKey = await this.#resolveBuiltInDiscoveryApiKey(providerId, strategy, configuredScope, true);
+			const apiKey = (await this.#resolveBuiltInDiscoveryApiKey(providerId, strategy, configuredScope, true)).key;
 			options.push(
 				piNativeModelManagerOptions({
 					providerId,

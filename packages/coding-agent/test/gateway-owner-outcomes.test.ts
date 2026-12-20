@@ -68,7 +68,7 @@ const unavailable = () => new Response("unavailable", { status: 503 });
 // The production cache namespace contract, applied to fixture-only addresses and keys.
 function cacheId(provider: string, baseUrl: string, key: string, gateway: boolean): string {
 	const namespace = resolveModelCacheProviderId(provider, { baseUrl });
-	return `${namespace}:${gateway ? "gateway-litellm-v1" : "endpoint-v2"}:${Bun.hash(`${key}\u0000${baseUrl}`).toString(36)}`;
+	return `${namespace}:${gateway ? "gateway-litellm-v1" : "endpoint-v3"}:${Bun.hash(`${key}\u0000${baseUrl}`).toString(36)}`;
 }
 
 describe("gateway owner changes and discovery outcomes", () => {

@@ -335,7 +335,7 @@ describe("gateway runtime discovery owners", () => {
 		await Promise.resolve();
 		const cold = workerOf(owner);
 		warm.flush();
-		// The hook is installed and has not answered: the owner reads endpoint-v2, and both workers
+		// The hook is installed and has not answered: the owner reads the endpoint row, and both workers
 		// must agree with it, whatever eligibility they would compute alone.
 		expect(offered(owner, "openai")).toEqual(["gpt-review-base-only"]);
 		expect(offered(cold.worker, "openai")).toEqual(["gpt-review-base-only"]);
@@ -381,8 +381,8 @@ describe("gateway runtime discovery owners", () => {
 		await owner.refreshProvider("openai", "online");
 		expect(keys).toEqual([`Bearer ${EXTENSION_KEY}`]);
 		expect(offered(owner, "openai")).toEqual(["gpt-live-1.1"]);
-		expect(hasRow("endpoint-v2")).toBe(true);
-		expect(cachedIds("endpoint-v2")).toContain("gpt-live-1.1");
+		expect(hasRow("endpoint-v3")).toBe(true);
+		expect(cachedIds("endpoint-v3")).toContain("gpt-live-1.1");
 		expect(hasRow("gateway-litellm-v1")).toBe(false);
 		owner.unregisterProvider("openai");
 		await owner.refreshProvider("openai", "online");
@@ -436,8 +436,8 @@ describe("gateway runtime discovery owners", () => {
 		owner.registerProvider("openai", { discoverModels: async () => [hookModel] }, "ext://hook");
 		await owner.refreshProvider("openai", "online");
 		expect(offered(owner, "openai")).toEqual(["gpt-review-hook-only"]);
-		expect(hasRow("endpoint-v2")).toBe(true);
-		expect(cachedIds("endpoint-v2")).toContain("gpt-review-hook-only");
+		expect(hasRow("endpoint-v3")).toBe(true);
+		expect(cachedIds("endpoint-v3")).toContain("gpt-review-hook-only");
 		expect(hasRow("gateway-litellm-v1")).toBe(false);
 	});
 

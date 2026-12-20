@@ -117,10 +117,16 @@ export type InheritTable = Record<string, readonly [boolean, boolean]>;
 
 /**
  * One provider's answers to `keys.source` with the default `env` mode (absent = no auth),
- * `keys.keyless` and `credentials.hasOAuth`.
+ * `keys.currentSource`'s kind, `keys.keyless` and `credentials.hasOAuth`.
  */
 export interface ProviderAuthAvailability {
 	readonly source?: AuthSource;
+	/**
+	 * The kind `keys.currentSource` gives on the owner (absent = no auth). It differs from
+	 * `source` for an empty runtime override, which is no runtime key, so a worker that must know
+	 * which credential a request takes reads this and never classifies `source` itself.
+	 */
+	readonly currentSourceKind?: AuthSource["kind"];
 	readonly keyless: boolean;
 	/** Without a stored OAuth credential no session has an OAuth account (`oauth.identity`, `usage.ingestHeaders`). */
 	readonly oauth: boolean;
