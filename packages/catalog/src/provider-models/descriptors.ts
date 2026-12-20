@@ -203,6 +203,26 @@ const MODEL_MANAGER_FACTORIES: Readonly<Partial<Record<string, ModelManagerFacto
 	"zhipu-coding-plan": config => zhipuCodingPlanModelManagerOptions(config),
 };
 
+/** Providers whose keyed manager makes discovery authoritative though their catalog entry does not. */
+const KEYED_DISCOVERY_AUTHORITATIVE: Readonly<Record<string, true>> = {
+	cursor: true,
+	litellm: true,
+	"ollama-cloud": true,
+	typesafe: true,
+};
+
+/** Providers whose manager, given a key and a base URL, never lists models (`ProviderDescriptor.listsEndpointModels`). */
+const NO_ENDPOINT_MODEL_LIST: Readonly<Record<string, true>> = {
+	"amazon-bedrock": true,
+	"cloudflare-workers-ai": true,
+	firepass: true,
+	"google-vertex": true,
+	liquid: true,
+	local: true,
+	nace: true,
+	web: true,
+};
+
 /**
  * Runtime model-discovery descriptors: every catalog provider with a
  * model-manager factory, paired with its compiled KDL entry.
@@ -219,6 +239,8 @@ export const PROVIDER_DESCRIPTORS: readonly ProviderDescriptor[] = Object.values
 			allowUnauthenticated: entry.allowUnauthenticated,
 			dynamicModelsAuthoritative: entry.dynamicModelsAuthoritative,
 			skipCrossProviderReferenceFills: entry.skipCrossProviderReferenceFills,
+			...(KEYED_DISCOVERY_AUTHORITATIVE[entry.id] === true && { keyedDiscoveryAuthoritative: true }),
+			...(NO_ENDPOINT_MODEL_LIST[entry.id] === true && { listsEndpointModels: false }),
 			catalogDiscovery: discovery ? { ...discovery, envVars: discovery.envVars ?? entry.envVars ?? [] } : undefined,
 		},
 	];

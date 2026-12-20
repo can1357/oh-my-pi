@@ -4,6 +4,7 @@ import type { ApiKey } from "../auth-retry";
 import { withAuth } from "../auth-retry";
 import * as AIError from "../error";
 import type { ImageContent } from "../types";
+import { requestBaseUrl } from "../utils/request-base-url";
 import type { GeneratedImage, ImageInput } from "./types";
 
 export class ImageApiError extends AIError.ProviderHttpError {
@@ -32,9 +33,9 @@ export function usageFromWire(value: unknown): Usage {
 	);
 }
 
+/** The root an image request appends its path to; refuses a model with none (`requestBaseUrl`). */
 export function imageBaseUrl(model: Model): string {
-	if (!model.baseUrl) throw new AIError.ValidationError(`Image model ${model.provider}/${model.id} has no base URL`);
-	return model.baseUrl.replace(/\/+$/, "");
+	return requestBaseUrl(model);
 }
 
 export async function modelHeaders(model: Model, signal?: AbortSignal): Promise<Record<string, string>> {

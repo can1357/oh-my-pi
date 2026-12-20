@@ -41,7 +41,7 @@ export async function transcribeXai(
 
 	// xAI ignores option fields that follow `file`, so `file` goes last.
 	const form = new FormData();
-	form.append("model", model.id);
+	form.append("model", model.requestModelId ?? model.id);
 	if (request.language !== undefined) form.append("language", request.language);
 	const fileName = request.fileName?.trim() || "audio";
 	form.append("file", new File([request.audio], fileName, { type: request.mimeType }));

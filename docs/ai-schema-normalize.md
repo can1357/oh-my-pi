@@ -167,9 +167,13 @@ table (current cache schema version 13).
   the current static catalog slice (`Bun.hash(JSON.stringify(models))` in
   base36) on every call. It prefixes the merge format, package version, and
   authoritative mode; it does not tag or memoize caller-owned arrays.
-  Endpoint-migration drop IDs are also folded into cache identity.
+  Endpoint-migration drop IDs are also folded into cache identity. At an
+  endpoint redirected away from the provider's own, a listing tag at the end
+  records which seed models that endpoint's listing gated; the static match
+  ignores it.
 - When network fetching is skipped, the cache is fresh and authoritative,
-  restored headers are complete, and the static fingerprint matches,
+  restored headers are complete, the static fingerprint matches, and no seed's
+  endpoint differs from the one its listing tag records,
   `resolveProviderModels` can reuse the restored merge. Additive static
   catalogs still remove same-id cached contributions and merge their metrics;
   returned models also pass through variant collapsing.

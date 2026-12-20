@@ -13,6 +13,7 @@
  * are selectable without being bundled in the client.
  */
 import { toModelSpec } from "../provider-models/bundled-references";
+import { listRequestCredentials } from "../provider-models/list-credentials";
 import type { Api, FetchImpl, Model, ModelSpec } from "../types";
 import { discoveryFetch, isRecord } from "../utils";
 
@@ -110,7 +111,7 @@ export async function fetchPiNativeModels(options: PiNativeModelDiscoveryOptions
 	const baseUrl = options.baseUrl.replace(/\/+$/, "");
 	const url = `${baseUrl}/v1/pi/models`;
 	const response = await discoveryFetch(options.fetch)(url, {
-		headers: options.apiKey ? { Authorization: `Bearer ${options.apiKey}` } : {},
+		headers: listRequestCredentials("bearer", options.apiKey).headers,
 	});
 	if (response.status === 404) return null;
 	if (!response.ok) throw new Error(`auth-gateway answered ${response.status} for ${url}`);

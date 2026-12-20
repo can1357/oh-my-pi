@@ -349,7 +349,7 @@ function createChatBody(model: Model<"ollama-chat">, context: Context, options: 
 		}
 	}
 	return {
-		model: model.id,
+		model: model.requestModelId ?? model.id,
 		messages: convertMessages(model, context),
 		...(tools ? { tools } : {}),
 		...(think !== undefined ? { think } : {}),

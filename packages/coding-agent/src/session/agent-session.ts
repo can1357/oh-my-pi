@@ -1157,6 +1157,24 @@ export function powerAssertionOptions(mode: "off" | "idle" | "display" | "system
 }
 
 /**
+ * Whether `refreshed` describes the same selector differently: limits, input,
+ * reasoning, thinking controls, the wire controls its compat resolves
+ * (whether thinking-off sends `reasoning_effort: "none"`, …), or the id its
+ * requests send (an endpoint that now lists it under another spelling).
+ */
+function describesDifferently(current: Model, refreshed: Model): boolean {
+	return (
+		refreshed.contextWindow !== current.contextWindow ||
+		refreshed.maxTokens !== current.maxTokens ||
+		refreshed.reasoning !== current.reasoning ||
+		refreshed.input.join() !== current.input.join() ||
+		(refreshed.requestModelId ?? refreshed.id) !== (current.requestModelId ?? current.id) ||
+		!Bun.deepEquals(refreshed.thinking, current.thinking) ||
+		!Bun.deepEquals(refreshed.compat, current.compat)
+	);
+}
+
+/**
  * Snapshot a live subagent for `/dump all`: registry status/heartbeat, the
  * partial assistant message still streaming (never persisted until
  * `message_end`), and tool calls dispatched but not finished.
@@ -3994,7 +4012,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// once discovery settles.
 		void this.#retryInactiveAdvisorAfterModelDiscovery();
 		void this.#revalidateFallbackChainsAfterModelDiscovery();
-		if (config.rebindModelAfterDiscovery) void this.#rebindActiveModelAfterModelDiscovery();
+		if (config.rebindModelAfterDiscovery) {
+			void this.#rebindActiveModelAfterModelDiscovery();
+			// Each later landing (an endpoint roster's periodic refresh) may re-describe the active model.
+			this.addDisposer(this.#modelRegistry.onDiscoveryLanded(() => void this.#refreshActiveModelDescription()));
+		}
 		void this.#surfaceModelRegistryWarningsAfterDiscovery();
 		this.#watchWorkspaceAndPowerSettings();
 		this.#watchSessionSettings();
@@ -20108,13 +20130,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * tiered base selector (e.g. `github-copilot/gpt-5.6-sol`) to its default-tier
 	 * context window and synthesizes a separate `-1m` sibling only during live
 	 * discovery; the bundled base entry still carries the full long-context
-	 * window, so a fresh session runs with the 1.05M window that contradicts the
-	 * 400K catalog value until the user re-selects the same model. Re-look-up the
-	 * active selector post-discovery and, when its window, price class or pass speeds changed, fold
-	 * the refreshed spec into the live model. Same selector, so this is a metadata
-	 * refresh with no provider-session reset; reconcile model-dependent tools and
-	 * the head before `model_changed` notifies the status line and RPC
-	 * subscribers. Issue #10488.
+	 * window, so a fresh session runs with a window the provider does not grant
+	 * that selector until the user re-selects the same model. Re-look-up the
+	 * active selector post-discovery and, when its description, price class or
+	 * pass speeds changed, fold the refreshed spec into the live model. Same
+	 * selector, so this is a metadata refresh with no provider-session reset;
+	 * reconcile model-dependent tools and the head before `model_changed`
+	 * notifies the status line and RPC subscribers. Issue #10488. Each later
+	 * discovery landing does the same ({@link #refreshActiveModelDescription}).
 	 */
 	async #rebindActiveModelAfterModelDiscovery(): Promise<void> {
 		const boundAtStartup = this.model;
@@ -20136,24 +20159,63 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			(["priority", "ultrafast"] as const).some(
 				tier => !!current.serviceTiers?.includes(tier) !== !!found?.serviceTiers?.includes(tier),
 			);
+		// A provider configured at another address (a reload or a registration) whose new route does not
+		// list the selector yet: the selector follows the provider's address, so the key the provider now
+		// resolves is never sent to the address it left.
+		const providerBaseUrl = found ? undefined : this.#modelRegistry.getConfiguredProviderBaseUrl(current.provider);
+		const movedAway =
+			providerBaseUrl !== undefined && current.baseUrl !== undefined && providerBaseUrl !== current.baseUrl;
 		// If discovery delisted the bound row, it no longer offers any pass speeds.
 		const refreshed = found
 			? this.#modelRegistry.fitContextWindow(withUpstreamPinOf(found, current), this.settings)
-			: speedsChanged
-				? { ...current, serviceTiers: [] }
+			: movedAway || speedsChanged
+				? {
+						...current,
+						...(movedAway && { baseUrl: providerBaseUrl }),
+						...(speedsChanged && { serviceTiers: [] }),
+					}
 				: undefined;
 		if (!refreshed) return;
+		const routeChanged = !sameProviderSessionRoute(current, refreshed);
 		if (
 			!speedsChanged &&
-			refreshed.contextWindow === current.contextWindow &&
+			!routeChanged &&
+			!describesDifferently(current, refreshed) &&
 			refreshed.pricingStatus === current.pricingStatus
 		) {
 			return;
 		}
+		// Another address or transport: requests from here on open fresh provider sessions, as a model
+		// switch does; the old route's stay parked until the switch commits (`#setModelWithProviderSessionReset`).
+		if (routeChanged) {
+			for (const state of this.#retireProviderSessionsForModelSwitch(current, refreshed)) {
+				this.#parkedProviderSessions.set(state, current);
+			}
+			this.#unparkProviderSessions(refreshed);
+		}
 		this.agent.setModel(refreshed);
+		if (refreshed.reasoning !== current.reasoning || !Bun.deepEquals(refreshed.thinking, current.thinking)) {
+			this.#models.reapplyThinkingLevel();
+		}
 		await this.#reconcileModelDependentState();
 		if (this.#isDisposed) return;
 		this.#emit({ type: "model_changed" });
+	}
+
+	/**
+	 * Fold the registry's current description of the active selector into the
+	 * live model when a later discovery landing, a reload or a registration
+	 * changed it (context window, output cap, input, reasoning, effort ladder,
+	 * wire controls, address). The same address keeps its provider sessions;
+	 * another one parks them, as a model switch does. A changed ladder
+	 * re-clamps the thinking selection to it. The model is read once per
+	 * provider call, so a stream in flight keeps the description it started
+	 * with and the next call takes this one.
+	 */
+	async #refreshActiveModelDescription(): Promise<void> {
+		const current = this.model;
+		if (this.#isDisposed || !current) return;
+		await this.#rebindDiscoveredModel(current);
 	}
 
 	/**

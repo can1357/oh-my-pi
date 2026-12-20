@@ -2,6 +2,29 @@
 
 ## [Unreleased]
 
+### Added
+
+- A built-in `anthropic`, `openai` or `google` provider can set `gateway: litellm` to offer the chat models its LiteLLM gateway lists for it, cached per address and key (docs/models.md) ([#22819](https://github.com/can1357/oh-my-pi/pull/22819) by [@sjawhar](https://github.com/sjawhar)).
+
+### Changed
+
+- A built-in provider whose `baseUrl` points at another endpoint (a gateway, proxy or mirror) now offers the models that endpoint lists, with the limits and reasoning it states, instead of the vendor's whole catalog; unlisted catalog models still resolve by exact selector (docs/models.md) ([#22819](https://github.com/can1357/oh-my-pi/pull/22819) by [@sjawhar](https://github.com/sjawhar)).
+- A models.yml entry with a vendor `api` and a `baseUrl` but no `models` or `discovery` now lists its endpoint's models the same way ([#22819](https://github.com/can1357/oh-my-pi/pull/22819) by [@sjawhar](https://github.com/sjawhar)).
+
+### Fixed
+
+- CoreWeave and GMI Cloud offer only the models their endpoint lists ([#22819](https://github.com/can1357/oh-my-pi/pull/22819) by [@sjawhar](https://github.com/sjawhar)).
+- A models.yml Bedrock provider's discovered models keep the catalog's thinking mode, so Claude sends its thinking budget ([#22819](https://github.com/can1357/oh-my-pi/pull/22819) by [@sjawhar](https://github.com/sjawhar)).
+- A models.yml Gemini API or Vertex provider sends the catalog's Gemini 2.5 thinking budgets, and no `MINIMAL` level to models that reject it ([#22819](https://github.com/can1357/oh-my-pi/pull/22819) by [@sjawhar](https://github.com/sjawhar)).
+- A configured `reasoning` or `thinking` override can enable reasoning on a listed model whose effort variants the endpoint omits ([#22819](https://github.com/can1357/oh-my-pi/pull/22819) by [@sjawhar](https://github.com/sjawhar)).
+- An empty or whitespace `baseUrl`, in models.yml or a runtime registration, counts as unset, and surrounding whitespace is trimmed ([#22819](https://github.com/can1357/oh-my-pi/pull/22819) by [@sjawhar](https://github.com/sjawhar)).
+- A row an extension's `fetchDynamicModels` returns without a `baseUrl` takes the provider's URL for its API ([#22819](https://github.com/can1357/oh-my-pi/pull/22819) by [@sjawhar](https://github.com/sjawhar)).
+- A model's output cap no longer exceeds a shortened context window, and widening the window gives it back; a configured `maxTokens` is sent as written ([#22819](https://github.com/can1357/oh-my-pi/pull/22819) by [@sjawhar](https://github.com/sjawhar)).
+- An OpenAI Pro alias that does not reason no longer sends `reasoning.mode: "pro"` ([#22819](https://github.com/can1357/oh-my-pi/pull/22819) by [@sjawhar](https://github.com/sjawhar)).
+- Removing a `modelOverrides` entry from a provider that discovers its models gives back the endpoint's values at the next start ([#22819](https://github.com/can1357/oh-my-pi/pull/22819) by [@sjawhar](https://github.com/sjawhar)).
+- `modelOverrides` limits and `input` survive `registerProvider`, `modifyModels` and Bedrock guardrail settings ([#22819](https://github.com/can1357/oh-my-pi/pull/22819) by [@sjawhar](https://github.com/sjawhar)).
+- An Ollama entry with a key, or logged in with `/login ollama`, sends the key with its model list requests ([#22819](https://github.com/can1357/oh-my-pi/pull/22819) by [@sjawhar](https://github.com/sjawhar)).
+
 ## [19.8.6] - 2026-12-20
 
 ### Fixed

@@ -152,6 +152,14 @@ export function isExcludedDiscoveryMode(provider: string, mode: string): boolean
 }
 
 /**
+ * Whether `id`, listed by a LiteLLM gateway with `mode: chat`, is one `provider` serves on its own
+ * chat API at the gateway (`gateway-chat-ids`): an exact, case-sensitive match.
+ */
+export function isGatewayChatId(provider: string, id: string): boolean {
+	return behavior.gatewayChatIds.some(rule => rule.provider === provider && rule.ids.includes(id));
+}
+
+/**
  * Whether a provider is retired: its entire roster is excluded from the
  * generated bundle and must never be resurrected from the previous snapshot.
  */

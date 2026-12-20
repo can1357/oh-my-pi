@@ -18,7 +18,7 @@ import type { Api, FetchImpl, Model, ModelSpec } from "../types";
 import { DEVIN_DEFAULT_BASE_URL } from "../wire/devin";
 import { unionAccountCatalogs } from "./account-access";
 import { toModelSpec } from "./bundled-references";
-import { resolveModelCacheProviderId } from "./cache-provider-id";
+import { configuredBaseUrl, resolveModelCacheProviderId } from "./cache-provider-id";
 
 // ---------------------------------------------------------------------------
 // OpenAI Codex
@@ -142,6 +142,9 @@ export function piNativeModelManagerOptions(config: PiNativeModelManagerConfig):
 		providerId: config.providerId,
 		cacheProviderId,
 		dynamicModelsAuthoritative: true,
+		// The listing names every kind the gateway routes, so a bundled runner it leaves out
+		// (a judge, an image model) is one the gateway will not route.
+		dynamicKindsAuthoritative: true,
 		fetchDynamicModels: () => fetchPiNativeModels(discovery),
 	};
 }
@@ -157,7 +160,8 @@ export interface CursorModelManagerConfig {
 }
 
 export function cursorModelManagerOptions(config: CursorModelManagerConfig = {}): ModelManagerOptions<"cursor-agent"> {
-	const { apiKey, baseUrl, clientVersion } = config;
+	const { apiKey, clientVersion } = config;
+	const baseUrl = configuredBaseUrl(config.baseUrl);
 	return {
 		providerId: "cursor",
 		dynamicModelsAuthoritative: true,
@@ -357,7 +361,7 @@ function gitLabDuoWorkflowModelCacheProviderId(apiKey: string, config: GitLabDuo
 	const namespaceId = config.namespaceId ?? Bun.env.GITLAB_DUO_NAMESPACE_ID ?? "";
 	const projectId = config.projectId ?? Bun.env.GITLAB_DUO_PROJECT_ID ?? Bun.env.GITLAB_DUO_PROJECT_PATH ?? "";
 	const cwd = config.cwd ?? process.cwd();
-	const scope = [config.baseUrl ?? "", namespaceId, projectId, cwd].join("\u0000");
+	const scope = [configuredBaseUrl(config.baseUrl) ?? "", namespaceId, projectId, cwd].join("\u0000");
 	return `gitlab-duo-agent:${Bun.hash(`${apiKey}\u0000${scope}`).toString(36)}`;
 }
 
@@ -371,7 +375,8 @@ export interface DevinModelManagerConfig {
 }
 
 export function devinModelManagerOptions(config: DevinModelManagerConfig = {}): ModelManagerOptions<"devin-agent"> {
-	const { apiKey, baseUrl, fetch } = config;
+	const { apiKey, fetch } = config;
+	const baseUrl = configuredBaseUrl(config.baseUrl);
 	const staticModels = seedModels<"devin-agent">("devin");
 	return {
 		providerId: "devin",
@@ -483,12 +488,14 @@ export interface TypeSafeModelManagerConfig {
  */
 export function typesafeModelManagerOptions(config: TypeSafeModelManagerConfig = {}): ModelManagerOptions<"typesafe"> {
 	const { apiKey } = config;
+	const configured = configuredBaseUrl(config.baseUrl);
 	const envBaseUrl = Bun.env.TYPESAFE_BASE_URL?.trim();
-	const baseUrl = (config.baseUrl ?? (envBaseUrl || TYPESAFE_DEFAULT_BASE_URL)).replace(/\/+$/, "");
+	const baseUrl = (configured ?? (envBaseUrl || TYPESAFE_DEFAULT_BASE_URL)).replace(/\/+$/, "");
 	const staticModels = seedModels<"typesafe">("typesafe").map(model => ({ ...model, baseUrl }));
 	return {
 		providerId: "typesafe",
-		cacheProviderId: resolveModelCacheProviderId("typesafe"),
+		// Match the startup read's namespace for the configured endpoint.
+		cacheProviderId: resolveModelCacheProviderId("typesafe", { baseUrl: configured }),
 		staticModels,
 		...(apiKey ? { dynamicModelsAuthoritative: true } : undefined),
 		...(apiKey

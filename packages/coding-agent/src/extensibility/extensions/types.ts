@@ -2654,7 +2654,7 @@ export interface ProviderConfig extends Pick<
 	ProviderConfigInput,
 	"stream" | "generateImage" | "webSearch" | "discoverModels" | "rules" | "credentials"
 > {
-	/** Base URL for the API endpoint. Required when defining models. */
+	/** Base URL for the API endpoint. Required when defining models. Surrounding whitespace is trimmed, and a blank value counts as unset. */
 	baseUrl?: string;
 	/**
 	 * API key or environment variable name. Required when defining models unless oauth is provided.
@@ -2695,7 +2695,13 @@ export interface ProviderConfig extends Pick<
 	 * provider name): a successful roster is reused for two hours, a failed or partial
 	 * one is retried after five minutes. Receives the resolved API key (undefined
 	 * when unauthenticated). When combined with `models`, the static models remain as fallbacks
-	 * alongside the live catalog.
+	 * alongside the live catalog. A returned row keeps its own `baseUrl`, unless this
+	 * registration's `baseUrl` or a models.yml `baseUrl` covers its API; a row without one takes
+	 * the provider's effective URL where its scope covers the row's API (this registration's, else
+	 * a models.yml `baseUrl`). A cache this release writes keeps only the row's own root, so the
+	 * URL in force at each read applies; a cache written by an earlier build keeps the root it
+	 * stored until it is refreshed. A row with neither is offered with no root: its transport then
+	 * resolves its own endpoint, or refuses the request.
 	 */
 	fetchDynamicModels?: (apiKey: string | undefined) => Promise<readonly ProviderModelConfig[]>;
 }

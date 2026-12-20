@@ -1755,6 +1755,17 @@ export interface CursorModelRoute {
 	maxMode?: boolean;
 }
 
+/** What one model's endpoint said of it in its model list; see `Model.endpointDescription`. */
+export interface EndpointDescription {
+	contextWindow?: number;
+	maxTokens?: number;
+	input?: ("text" | "image" | "audio")[];
+	/** The endpoint states the model does not reason. */
+	reasoning?: false;
+	/** The task the row's only declared output names, which the row's api runs: outranks a catalog `kind` rule. */
+	kind?: ModelKind;
+}
+
 // Model interface for the unified model system
 export interface Model<TApi extends Api = Api> {
 	id: string;
@@ -1821,7 +1832,8 @@ export interface Model<TApi extends Api = Api> {
 	 * `reasoning.mode` to send on OpenAI Responses-family requests. Set on
 	 * generated pro aliases (`gpt-5.6-*-pro` on `openai`/`openai-codex`) that
 	 * pair a base wire id (`requestModelId`) with OpenAI's pro reasoning
-	 * serving path. Absent everywhere else; providers omit the wire field.
+	 * serving path. Absent everywhere else; providers omit the wire field, and
+	 * also omit it for a row whose `reasoning` is false.
 	 */
 	reasoningMode?: "pro";
 	name: string;
@@ -1930,6 +1942,13 @@ export interface Model<TApi extends Api = Api> {
 	pricingStatus?: Exclude<ModelPricingStatus, "fixed">;
 	/** Premium Copilot requests charged per user-initiated request (defaults to 1). */
 	premiumMultiplier?: number;
+	/**
+	 * The fields the model's own endpoint gave for this row (a gateway's model
+	 * list). `buildModel` applies them over catalog corrections on every
+	 * rebuild: a correction fills what a vendor's list omits, and this endpoint
+	 * said it.
+	 */
+	endpointDescription?: EndpointDescription;
 	/** Speech runners: voice sent when the caller names none (gateways may reject a voiceless request). */
 	voice?: string;
 	/** Speech runners: the only output formats the endpoint returns; absent means any {@link SpeechFormat}. */
@@ -2024,6 +2043,14 @@ export interface Model<TApi extends Api = Api> {
 	isRecommended?: boolean;
 	/** Canonical thinking capability metadata for this model. */
 	thinking?: ThinkingConfig;
+	/**
+	 * Discovery's verdict that the endpoint lists none of the ids this row routes its efforts
+	 * to, so the row offers no reasoning: neither the compat engine nor the model manager
+	 * restores a dial for it. A configured `reasoning: true` or `thinking` patch replaces
+	 * this verdict. It is separate from `compat.trustExplicitThinkingOnly`, which a provider
+	 * or the catalog sets and which such a patch keeps.
+	 */
+	effortsUnlisted?: boolean;
 	/** Intelligence score delivered by the model catalog. */
 	int?: number | null;
 	/** Catalog-estimated output speed in tokens per second. */
@@ -2100,6 +2127,14 @@ export interface ModelSpec<TApi extends Api = Api> extends Omit<
 	reasoning?: boolean;
 	/** Sparse compatibility overrides; resolved into `Model.compat` by `buildModel`. */
 	compat?: CompatConfigOf<TApi>;
+	/**
+	 * Discovery's record that the endpoint listed this row under its provider's own prefix and
+	 * that neither the listing nor the mapper named it, so it carries the listed id as its name.
+	 * The model manager reads it before it builds the row and lets a catalog or models.dev
+	 * row's name replace that one; a built-in provider at another endpoint drops it, so the
+	 * listed id stands. `buildModel` never carries it into a `Model`.
+	 */
+	unnamedListing?: boolean;
 }
 
 /**

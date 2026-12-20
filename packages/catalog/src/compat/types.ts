@@ -320,6 +320,15 @@ export interface CompiledExcludeDiscoveryModes {
 	modes: string[];
 }
 
+/**
+ * Exact ids a LiteLLM gateway lists with `mode: chat` that one provider serves on its own
+ * chat API at that gateway (`gateway: litellm`), where its id rule would not admit them.
+ */
+export interface CompiledGatewayChatIds {
+	provider: string;
+	ids: string[];
+}
+
 /** Provider plan-requirement tiers keyed by matcher token lists. */
 export interface CompiledPlanRequirement {
 	provider: string;
@@ -356,6 +365,7 @@ export interface CompiledBehavior {
 	apiRoutes: CompiledApiRoutes[];
 	modelLimits: CompiledModelLimits[];
 	excludeDiscoveryModes: CompiledExcludeDiscoveryModes[];
+	gatewayChatIds: CompiledGatewayChatIds[];
 	excludeModels: CompiledExcludeModels[];
 	planRequirements: CompiledPlanRequirement[];
 	pricingPeers: CompiledPricingPeer[];

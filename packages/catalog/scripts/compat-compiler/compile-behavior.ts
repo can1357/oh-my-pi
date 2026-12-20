@@ -12,6 +12,7 @@ import type {
 	CompiledApiRoutes,
 	CompiledBehavior,
 	CompiledExcludeDiscoveryModes,
+	CompiledGatewayChatIds,
 	CompiledExcludeModels,
 	CompiledMatchList,
 	CompiledModelLimits,
@@ -260,6 +261,15 @@ function parseExcludeDiscoveryModes(node: KdlNodeView): CompiledExcludeDiscovery
 	return { provider, modes };
 }
 
+function parseGatewayChatIds(node: KdlNodeView): CompiledGatewayChatIds {
+	ensureLeaf(node, ["provider"]);
+	if (node.props.filter(prop => prop.name === "provider").length !== 1) malformed(node);
+	const provider = requiredProp(node, "provider");
+	const ids = positionalStrings(node);
+	if (!provider || ids.length === 0 || new Set(ids).size !== ids.length) malformed(node);
+	return { provider, ids };
+}
+
 function parsePlanRequirement(node: KdlNodeView): CompiledPlanRequirement {
 	const children = ensureContainer(node, ["provider"]);
 	const provider = requiredProp(node, "provider");
@@ -325,6 +335,7 @@ export function compileBehavior(source: { file: string; text: string } | undefin
 		apiRoutes: [],
 		modelLimits: [],
 		excludeDiscoveryModes: [],
+		gatewayChatIds: [],
 		excludeModels: [],
 		retiredProviders: [],
 		referenceIsolatedProviders: [],
@@ -416,6 +427,9 @@ export function compileBehavior(source: { file: string; text: string } | undefin
 				break;
 			case "exclude-discovery-modes":
 				behavior.excludeDiscoveryModes.push(parseExcludeDiscoveryModes(node));
+				break;
+			case "gateway-chat-ids":
+				behavior.gatewayChatIds.push(parseGatewayChatIds(node));
 				break;
 			case "exclude-models":
 				behavior.excludeModels.push(parseExcludeModels(node));
