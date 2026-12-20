@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Frontier chart price axes are labeled "List $/M (3:1 blend)" so the blended list price is no longer mistaken for the subscription cost ([#22685](https://github.com/can1357/oh-my-pi/issues/22685), [#23124](https://github.com/can1357/oh-my-pi/pull/23124) by [@PohpeDJH](https://github.com/PohpeDJH)).
+
 ## [19.8.5] - 2026-12-20
 
 ### Added
@@ -15,7 +19,6 @@
 
 ### Changed
 
-- Frontier chart price axes are labeled "List $/M (3:1 blend)" so the blended list price is no longer mistaken for the subscription cost ([#22685](https://github.com/can1357/oh-my-pi/issues/22685), [#23124](https://github.com/can1357/oh-my-pi/pull/23124) by [@PohpeDJH](https://github.com/PohpeDJH)).
 - The line that explains a stalled reply's request (waiting for a response, retrying, no data) now waits a minute instead of twenty seconds before it shows. Set `display.requestStatusDelaySeconds` to change the wait.
 - The subagent tray and the Tape now list running and queued agents newest first. Rows still never move as agents work.
 - Subagents never think harder than the agent that spawned them. The parent's current thinking level (its resolved level under `auto`) caps the child's `auto` turns, agent-definition and `:level` selections, `effort` hints and later effort changes, including after a revive. A parent thinking `off` spawns subagents with thinking off. A subagent model whose lowest effort is above the parent's runs at that lowest effort. A model you tag with a level (`^model:level`) keeps that level.
