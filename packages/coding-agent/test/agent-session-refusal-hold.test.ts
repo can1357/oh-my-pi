@@ -1302,6 +1302,47 @@ describe("transcript resets", () => {
 		expect(occurrences(h.provider.requests.at(-1), FIRST)).toBe(1);
 	});
 
+	// Failure mode: a session's withheld records stay parked after its history is gone, so a new session that takes its
+	// id gets them back withheld; no request there can carry them, so the hold never ends.
+	it.each<{ name: string; options: TestSessionOptions; leave: (s: AgentSession) => Promise<unknown> }>([
+		{ name: "an in-memory session a new session left", options: {}, leave: s => s.newSession() },
+		{
+			name: "a session /delete removed",
+			options: { sessionManager: "persisted" },
+			leave: s => s.newSession({ drop: true }),
+		},
+		{
+			name: "a session deleted after a new session left it",
+			options: { sessionManager: "persisted" },
+			leave: async s => {
+				const file = s.sessionFile;
+				if (!file) throw new Error("Expected a persisted session");
+				await s.newSession();
+				await s.sessionManager.dropSession(file);
+			},
+		},
+	])("drops the held input parked with $name, so a new session taking its id ends the hold", async row => {
+		const h = startSession([answer, refuse, answer], row.options);
+		await explicit(h.s, EARLIER);
+		await refusedRun(h);
+		const sessionId = h.s.sessionManager.getSessionId();
+		await row.leave(h.s);
+		expect(await h.s.newSession({ sessionId })).toBe(true);
+		const from = h.provider.requests.length;
+
+		expect(await h.s.prompt(AUTOMATIC)).toBe(false);
+		await h.s.waitForIdle();
+		expect(h.provider.requests).toHaveLength(from);
+		await explicit(h.s, NEXT);
+		const next = h.provider.requests.at(-1);
+		expect(behind(next, NEXT, [AUTOMATIC])).toEqual({ counts: [1, 1], behind: true });
+		expect(occurrences(next, FIRST)).toBe(0);
+
+		expect(await h.s.prompt(AUTOMATIC_AGAIN)).toBe(true);
+		await h.s.waitForIdle();
+		expect(newInput(h.provider.requests.at(-1)!)).toContain(AUTOMATIC_AGAIN);
+	});
+
 	const BRANCH_A = "Prompt the person typed on the branch they return to";
 	const BRANCH_B = "Prompt the person typed on the branch they leave";
 

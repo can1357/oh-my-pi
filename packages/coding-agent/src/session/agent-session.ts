@@ -1635,10 +1635,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** The released records the run's latest model request contained ({@link #syncHeldRecords}). */
 	readonly #releasedInRequest = new Set<HeldRecordKey>();
 	/**
-	 * Withheld records of sessions this one left by a new session or a committed switch, by session id: no request in
-	 * another transcript can carry them, so they wait here until a switch returns to their session.
+	 * Withheld records of sessions this one left by a new session or a committed switch, by session id, with the file
+	 * that holds the session: no request in another transcript can carry them, so they wait here until a switch returns
+	 * to their session, and go once that file is gone ({@link #exchangeHeldRecords}) or this session is disposed.
 	 */
-	readonly #parkedHeldRecords = new Map<string, Map<HeldRecordKey, number>>();
+	readonly #parkedHeldRecords = new Map<string, { sessionFile: string; records: Map<HeldRecordKey, number> }>();
 	/**
 	 * The open run's input recorded without an accepted request yet (its direct prompt input, a wake's records and
 	 * deliveries, yield deliveries taken as asides): a refusal ending the run withholds it.
@@ -4169,7 +4170,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			scheduleCompactionContinuation: options => this.#scheduleCompactionContinuation(options),
 			persistTurnMessagesForMidRunCompaction: context => this.#persistTurnMessagesForMidRunCompaction(context),
 			findLastAssistantMessage: () => this.#findLastAssistantMessage(),
-			abortDisconnected: options => this.#abortDisconnected(options),
+			abortDisconnected: async options => {
+				await this.#abortDisconnected(options);
+			},
 			reconnectToAgent: () => this.#reconnectToAgent(),
 			drainStrandedQueuedMessages: () => this.#drainStrandedQueuedMessages(),
 			buildDisplaySessionContext: model => this.buildDisplaySessionContext(model),
@@ -9750,6 +9753,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// flight records nothing.
 		(this.editStore ??= new EditStore()).close();
 		for (const release of this.#retainedMemoryReleases) release();
+		this.#parkedHeldRecords.clear();
 	}
 
 	/** Releases deferred TTSR deliveries discarded by a session reset. */
@@ -10087,21 +10091,29 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
-	 * A committed new session or switch left session `outgoingSessionId`: its withheld and released records have no
-	 * place in the new transcript, so they leave what the next explicit request must carry, parked with that session,
-	 * and the records parked with the session now current come back, withheld, to be carried there.
+	 * A committed new session or switch left session `left`: its withheld and released records have no place in the new
+	 * transcript, so they leave what the next explicit request must carry, parked with that session, and the records
+	 * parked with the session now current come back, withheld, to be carried there. A switch returns only to a session
+	 * file, so a set whose file is gone (an in-memory or never-written session, a deleted one) can never be carried and
+	 * goes; a new session that takes a deleted session's id thus starts without its records.
 	 */
-	#exchangeHeldRecords(outgoingSessionId: string): void {
+	#exchangeHeldRecords(left: { sessionId: string; sessionFile: string | undefined }): void {
 		const outgoing = new Map([...this.#withheldRecords, ...this.#releasedRecords]);
 		this.#withheldRecords.clear();
 		this.#releasedRecords.clear();
 		this.#releasedInRequest.clear();
-		if (outgoing.size > 0) this.#parkedHeldRecords.set(outgoingSessionId, outgoing);
+		if (outgoing.size > 0 && left.sessionFile) {
+			this.#parkedHeldRecords.set(left.sessionId, { sessionFile: left.sessionFile, records: outgoing });
+		}
+		const storage = this.sessionManager.getStorage();
+		for (const [sessionId, parked] of this.#parkedHeldRecords) {
+			if (!storage.existsSync(parked.sessionFile)) this.#parkedHeldRecords.delete(sessionId);
+		}
 		const currentSessionId = this.sessionManager.getSessionId();
 		const returning = this.#parkedHeldRecords.get(currentSessionId);
 		if (!returning) return;
 		this.#parkedHeldRecords.delete(currentSessionId);
-		for (const [key, heldUnder] of returning) this.#withheldRecords.set(key, heldUnder);
+		for (const [key, heldUnder] of returning.records) this.#withheldRecords.set(key, heldUnder);
 	}
 
 	/** Whether session entry `entryId` is a withheld or released record, which compaction must keep unsummarized. */
@@ -17104,7 +17116,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 
 		const disconnectGeneration = await this.#abortDisconnected();
-		const previousSessionId = this.sessionManager.getSessionId();
+		const previousSession = { sessionId: this.sessionManager.getSessionId(), sessionFile: this.sessionFile };
 		let advisorRecordersDetached = false;
 		this.#cancelOwnAsyncJobs();
 		this.#maintenance.cancelSpeculation();
@@ -17174,7 +17186,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				logger.warn("Failed to reset the memory context for the new session", { error });
 			}
 			this.#dropPendingNextTurnMessages();
-			this.#exchangeHeldRecords(previousSessionId);
+			this.#exchangeHeldRecords(previousSession);
 			this.#pendingExcludedRows = [];
 			// The abort above may have skipped the loop's final aside poll (issue: stranded
 			// asides survive an aborted turn by design so a resumed session can still see
@@ -19808,7 +19820,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#releaseTtsrReservations(previousSteeringMessages);
 			this.#releaseTtsrReservations(previousFollowUpMessages);
 			this.#releaseHeldQueuedMessages([...previousSteeringMessages, ...previousFollowUpMessages]);
-			this.#exchangeHeldRecords(previousSessionState.sessionId);
+			this.#exchangeHeldRecords(previousSessionState);
 			if (previousSessionState.sessionId !== this.sessionManager.getSessionId()) {
 				this.#notifySessionChangeCallbacks();
 			}
