@@ -1079,6 +1079,8 @@ describe("resolveCliModel", () => {
 			});
 			expect(result).toMatchObject({ model: undefined, disabledProvider: "openai-codex" });
 			expect(result.configuredPatterns).toBeUndefined();
+			// The role and its patterns, apart from `configuredPatterns`, so a caller may serve the role's chain.
+			expect(result.disabledRole).toEqual({ role: "task", patterns: ["openai-codex/gpt-5.5"] });
 		});
 	});
 });

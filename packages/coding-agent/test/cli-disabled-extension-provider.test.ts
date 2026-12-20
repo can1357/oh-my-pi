@@ -1,5 +1,9 @@
-import { afterAll, afterEach, describe, expect, test, vi } from "bun:test";
+import { afterAll, afterEach, beforeAll, describe, expect, test, vi } from "bun:test";
 import * as fs from "node:fs/promises";
+import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
+import { authProviders } from "@oh-my-pi/pi-catalog/compat/auth";
+import { providerEntries } from "@oh-my-pi/pi-catalog/compat/providers";
+import { getEnvApiKeyName, listProvidersWithEnvKey } from "@oh-my-pi/pi-ai/env-api-key";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { parseArgs } from "@oh-my-pi/pi-coding-agent/cli/args";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
@@ -11,12 +15,31 @@ import { Snowflake, TempDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 import { mockSchedulerWaitWithClock } from "./helpers/mock-scheduler-clock";
 
-// `--model review`, where `review` names a model of a provider that `disabledProviders` turns off, fails clearly and
-// names that provider, whether the provider comes from models.yml (known at launch, so the launch exits) or from an
-// extension (registered only while the session is created, so the launch defers and the session starts with no model
-// and that diagnostic). It never starts on another provider's model.
+/**
+ * Every environment variable that omp's provider and auth tables name a credential under, hidden while the file runs
+ * so that only the keys a case plants exist: an ambient `OPENAI_API_KEY` would give the keyless chain entry below the
+ * credentials these cases skip it for.
+ */
+const providerCredentialEnv = new Set<string>([
+	...Object.values(providerEntries()).flatMap(entry => [
+		...(entry.envVars ?? []),
+		...(entry.discovery?.envVars ?? []),
+	]),
+	...authProviders().flatMap(policy => [
+		...(policy.env && "vars" in policy.env ? policy.env.vars : []),
+		...(policy.oauthTokenEnv ?? []),
+	]),
+	...listProvidersWithEnvKey().flatMap(provider => getEnvApiKeyName(provider) ?? []),
+]);
+
+// `--model review`, where every model of `review` is on a provider that `disabledProviders` turns off, never starts on
+// another provider's model, and never sends a request to the disabled provider. The provider comes from models.yml
+// (known at launch) or from an extension (registered only while the session is created, so the launch defers). With a
+// `retry.fallbackChains` entry for the role, the session starts on the first enabled entry with credentials and says
+// so; with no chain, an empty one or no usable entry, it is refused and the refusal names the provider.
 describe("--model naming a role whose provider is disabled", () => {
 	const sonnet = "anthropic/claude-sonnet-4-5";
+	const gpt4o = "openai/gpt-4o";
 	const LITPROV_KEY = "LIT_KEY";
 	const provider = {
 		baseUrl: "https://invalid.example/v1",
@@ -36,8 +59,23 @@ describe("--model naming a role whose provider is disabled", () => {
 	};
 	const litExtension: ExtensionFactory = pi => pi.registerProvider("litprov", provider);
 	const tempDir = TempDir.createSync("pi-cli-disabled-provider-");
+	const hiddenEnv = new Map<string, string>();
+
+	beforeAll(() => {
+		for (const name of providerCredentialEnv) {
+			const value = process.env[name] ?? Bun.env[name];
+			if (value === undefined) continue;
+			hiddenEnv.set(name, value);
+			delete process.env[name];
+			delete Bun.env[name];
+		}
+	});
 
 	afterAll(() => {
+		for (const [name, value] of hiddenEnv) {
+			process.env[name] = value;
+			Bun.env[name] = value;
+		}
 		tempDir.removeSync();
 	});
 
@@ -46,12 +84,22 @@ describe("--model naming a role whose provider is disabled", () => {
 	});
 
 	/**
-	 * `--model review` with `review = <review>`, the `review` and `default` chains `[sonnet]`, anthropic keyed: `litprov`
-	 * from models.yml or from an extension, turned off where `disabled`; with `spawn`, a task spawn of that model, whose
-	 * parent runs on Sonnet, instead of the launch. The launch's exit and its stderr, or the session's model, its notice,
-	 * and each request of one prompt whose `litprov` model answers 429.
+	 * `--model <model>` (`review` unless given) with `review = <review>`, `chains` as `retry.fallbackChains` (the
+	 * `review` and `default` chains `[sonnet]` unless given), anthropic keyed and openai not: `litprov` from models.yml or
+	 * from an extension, turned off where `disabled`; with `spawn`, a task spawn of that model, whose parent runs on
+	 * Sonnet, instead of the launch. The launch's exit and its stderr, or whether the launch deferred, the session's
+	 * model (with `level`, its thinking level), its notice, and each request of one prompt whose `litprov` model answers
+	 * 429.
 	 */
-	async function launch(setup: { source: "yml" | "ext"; disabled: boolean; review: string; spawn?: string }) {
+	async function launch(setup: {
+		source: "yml" | "ext";
+		disabled: boolean;
+		review: string;
+		model?: string;
+		chains?: Record<string, string[]>;
+		level?: boolean;
+		spawn?: string;
+	}) {
 		const auth = createInMemoryAuthStorage();
 		auth.keys.setRuntime("anthropic", "test-key");
 		const name = `launch-${Snowflake.next()}`;
@@ -62,7 +110,7 @@ describe("--model naming a role whose provider is disabled", () => {
 		const registry = new ModelRegistry(auth, modelsPath, { fetch: async () => new Response("", { status: 404 }) });
 		const settings = Settings.isolated({
 			modelRoles: { review: setup.review },
-			"retry.fallbackChains": { review: [sonnet], default: [sonnet] },
+			"retry.fallbackChains": setup.chains ?? { review: [sonnet], default: [sonnet] },
 			"retry.enabled": true,
 			"retry.maxRetries": 1,
 			"retry.baseDelayMs": 1,
@@ -86,7 +134,7 @@ describe("--model naming a role whose provider is disabled", () => {
 						},
 					}
 				: await buildSessionOptions(
-						parseArgs(["--model", "review"]),
+						parseArgs(["--model", setup.model ?? "review"]),
 						[],
 						SessionManager.inMemory(),
 						registry,
@@ -113,6 +161,7 @@ describe("--model naming a role whose provider is disabled", () => {
 			});
 			try {
 				const startModel = session.model ? `${session.model.provider}/${session.model.id}` : null;
+				const startLevel = session.thinkingLevel;
 				mockSchedulerWaitWithClock();
 				const requests: string[] = [];
 				const mock = createMockModel();
@@ -135,6 +184,7 @@ describe("--model naming a role whose provider is disabled", () => {
 				return {
 					deferred: launched.options.model === undefined,
 					startModel,
+					...(setup.level ? { startLevel } : {}),
 					...(notice === undefined ? {} : { notice }),
 					requests,
 					...(error === undefined ? {} : { error }),
@@ -149,30 +199,121 @@ describe("--model naming a role whose provider is disabled", () => {
 	}
 
 	const refusal = (selector: string) =>
-		`Provider "litprov" is disabled. Remove "litprov" from disabledProviders to use "${selector}"`;
+		`Provider "litprov" is disabled. Remove "litprov" from disabledProviders to use "${selector}".`;
+	const served = (entry: string, chainKey: string, selector = "review") =>
+		`${refusal(selector)} Using its fallback "${entry}" from retry.fallbackChains["${chainKey}"].`;
+	const refused = {
+		deferred: true,
+		startModel: null,
+		notice: refusal("review"),
+		requests: [],
+		error: "No model selected.",
+	};
 
-	// The extension registers `litprov` only while the session is created, so the launch defers `review`. The session
-	// then finds the role's only model on a disabled provider: it starts with no model and that diagnostic, so its
-	// prompt runs nowhere, though the role and `default` chains name Sonnet. It read `review` as a model pattern instead,
-	// which matched an unrelated model of another provider, and failed on that provider's missing key.
-	test.each(["lit-router", "litprov/lit-router"])(
-		"an extension's provider, disabled, review = %s: no model, and a notice naming the provider",
-		async review => {
-			expect(await launch({ source: "ext", disabled: true, review })).toEqual({
+	// The role's chain serves in place of its disabled model, as it serves a role whose model is unavailable: the session
+	// starts on Sonnet and says the provider is disabled and which entry stands in. Before, an extension's provider let the
+	// session read `review` as a model pattern, which matched an unrelated model of another provider, and a models.yml
+	// provider made the launch exit, though the role's chain names Sonnet.
+	test.each([
+		{ source: "ext" as const, review: "lit-router" },
+		{ source: "ext" as const, review: "litprov/lit-router" },
+		{ source: "yml" as const, review: "lit-router" },
+		{ source: "yml" as const, review: "litprov/lit-router" },
+	])(
+		"$source, disabled, review = $review, with a chain: starts on the chain's entry, with the notice",
+		async ({ source, review }) => {
+			expect(await launch({ source, disabled: true, review })).toEqual({
 				deferred: true,
-				startModel: null,
-				notice: `${refusal("review")}.`,
-				requests: [],
-				error: "No model selected.",
+				startModel: sonnet,
+				notice: served(sonnet, "review"),
+				requests: [sonnet],
 			});
 		},
 	);
 
-	// Control: models.yml lists `litprov` at launch, so the launch exits with the same diagnostic.
-	test("models.yml's provider, disabled: the launch exits, naming the provider (control)", async () => {
-		expect(await launch({ source: "yml", disabled: true, review: "lit-router" })).toEqual({
-			exit: "buildSessionOptions exited with 1",
-			stderr: expect.stringContaining(`${refusal("review")}.`),
+	// The first entry on an enabled provider with credentials starts: the disabled provider's own entry is skipped, and
+	// so is openai, which has no key.
+	test.each(["ext", "yml"] as const)("%s: the first enabled entry with credentials starts", async source => {
+		const chains = { review: ["litprov/lit-router", gpt4o, sonnet] };
+		expect(await launch({ source, disabled: true, review: "lit-router", chains })).toEqual({
+			deferred: true,
+			startModel: sonnet,
+			notice: served(sonnet, "review"),
+			requests: [sonnet],
+		});
+	});
+
+	// A role with no chain of its own takes `default`'s, and the notice names the key it is written under.
+	test.each(["ext", "yml"] as const)("%s, review has no chain of its own: default's chain serves", async source => {
+		expect(await launch({ source, disabled: true, review: "lit-router", chains: { default: [sonnet] } })).toEqual({
+			deferred: true,
+			startModel: sonnet,
+			notice: served(sonnet, "default"),
+			requests: [sonnet],
+		});
+	});
+
+	// The entry inherits the thinking level the role's selector carries, as a chain entry does for a role whose model is
+	// unavailable.
+	test.each(["ext", "yml"] as const)("%s, `--model review:high`: the chain's entry starts at high", async source => {
+		expect(
+			await launch({
+				source,
+				disabled: true,
+				review: "litprov/lit-router",
+				model: "review:high",
+				chains: { review: [sonnet] },
+				level: true,
+			}),
+		).toEqual({
+			deferred: true,
+			startModel: sonnet,
+			startLevel: ThinkingLevel.High,
+			notice: served(sonnet, "review", "review:high"),
+			requests: [sonnet],
+		});
+	});
+
+	// With no chain, the role is refused: the extension's case starts with no model and the refusal, and the models.yml
+	// case exits at launch with it, as before.
+	test.each<{ name: string; chains: Record<string, string[]> }>([
+		{ name: "no chain", chains: {} },
+		{ name: "review: [] beside default's chain", chains: { review: [], default: [sonnet] } },
+		{ name: "a chain of the disabled provider's model only", chains: { review: ["litprov/lit-router"] } },
+	])("refused with $name", async ({ chains }) => {
+		expect({
+			ext: await launch({ source: "ext", disabled: true, review: "lit-router", chains }),
+			yml: await launch({ source: "yml", disabled: true, review: "lit-router", chains }),
+		}).toEqual({
+			ext: refused,
+			yml: { exit: "buildSessionOptions exited with 1", stderr: expect.stringContaining(refusal("review")) },
+		});
+	});
+
+	// A chain whose only enabled entry has no credentials is exhausted: the launch defers the role, as the entry might
+	// still serve, and the session is refused with no model.
+	test.each(["ext", "yml"] as const)("%s, a chain whose enabled entry has no key: refused", async source => {
+		expect(
+			await launch({
+				source,
+				disabled: true,
+				review: "lit-router",
+				chains: { review: ["litprov/lit-router", gpt4o] },
+			}),
+		).toEqual(refused);
+	});
+
+	// Control: a direct pin of the disabled model is refused whatever its chain says, as before: the models.yml case
+	// exits at launch, and the extension's case starts with no model and the refusal.
+	test("`--model litprov/lit-router`, with a chain under its own key: refused (control)", async () => {
+		const pin = "litprov/lit-router";
+		const chains = { [pin]: [sonnet], default: [sonnet] };
+		expect({
+			ext: await launch({ source: "ext", disabled: true, review: "lit-router", model: pin, chains }),
+			yml: await launch({ source: "yml", disabled: true, review: "lit-router", model: pin, chains }),
+		}).toEqual({
+			ext: { ...refused, notice: refusal(pin) },
+			yml: { exit: "buildSessionOptions exited with 1", stderr: expect.stringContaining(refusal(pin)) },
 		});
 	});
 
@@ -186,22 +327,27 @@ describe("--model naming a role whose provider is disabled", () => {
 		});
 	});
 
-	// Control: a role that also names an enabled model starts on that one when its other provider is disabled.
-	test("an extension's provider, disabled, beside an enabled model in the role: the session starts on that model (control)", async () => {
-		expect(await launch({ source: "ext", disabled: true, review: "lit-router,claude-sonnet-4-5" })).toEqual({
-			deferred: true,
-			startModel: sonnet,
-			requests: [sonnet],
-		});
-	});
+	// Control: a role that also names an enabled model starts on that one when its other provider is disabled, with no
+	// notice. The launch defers it either way: the extension's model is not registered yet, and models.yml's enabled
+	// model is the role's second pattern, which an extension could still precede.
+	test.each(["ext", "yml"] as const)(
+		"%s, disabled, beside an enabled model in the role: the session starts on that model (control)",
+		async source => {
+			expect(await launch({ source, disabled: true, review: "lit-router,claude-sonnet-4-5" })).toEqual({
+				deferred: true,
+				startModel: sonnet,
+				requests: [sonnet],
+			});
+		},
+	);
 
-	// A task spawn of the disabled provider's model reaches the same selection with no launch to refuse it: it still runs
-	// on its parent's model, and its notice names the provider.
+	// A task spawn of the disabled provider's model names no role, so no role chain serves it: it runs on its parent's
+	// model, and its notice names the provider.
 	test("a task spawn of the extension's disabled model: its parent's model, with a notice naming the provider", async () => {
 		expect(await launch({ source: "ext", disabled: true, review: "lit-router", spawn: "lit-router" })).toEqual({
 			deferred: true,
 			startModel: sonnet,
-			notice: `${refusal("lit-router")}. Using parent model ${sonnet}`,
+			notice: `${refusal("lit-router").replace(/\.$/, "")}. Using parent model ${sonnet}`,
 			requests: [sonnet],
 		});
 	});

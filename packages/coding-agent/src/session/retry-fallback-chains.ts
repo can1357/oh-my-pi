@@ -15,7 +15,13 @@ import {
 } from "../config/model-resolver";
 import { getRoleInfo, isKindRole } from "../config/model-roles";
 
-import { cfgRetryFallbackChains, cfgRetryFallbackRevertPolicy, type RetrySettings } from "./settings";
+import type { InitialRetryFallbackState } from "./agent-session-types";
+import {
+	cfgRetryFallbackChains,
+	cfgRetryFallbackRevertPolicy,
+	cfgRetryModelFallback,
+	type RetrySettings,
+} from "./settings";
 
 /** Configured fallback chains keyed by role or model selector. */
 export type RetryFallbackChains = Record<string, string[]>;
@@ -700,4 +706,41 @@ export function findRetryFallbackCandidates(
 		return options?.wrapAround ? [...candidatesAfter, ...chain.slice(0, baseIndex)] : candidatesAfter;
 	}
 	return chain;
+}
+
+/**
+ * The fallback chain that serves a role at startup in place of its first pattern: the key a runtime failure of that
+ * pattern reads (`resolveRetryFallbackChainKey`, the role as hint, roles without a chain of their own taking
+ * `default`'s), the entries to try, and the state each entry carries when it starts. `undefined` when
+ * `retry.modelFallback` is off or no chain applies.
+ */
+export function resolveRoleStartupFallback(
+	settings: Settings,
+	modelLookup: RetryFallbackModelLookup,
+	role: string,
+	originalSelector: string,
+	originalModel?: Model,
+): { retryFallback: InitialRetryFallbackState; candidates: RetryFallbackSelector[] } | undefined {
+	if (!cfgRetryModelFallback.get(settings)) return undefined;
+	const context: RetryFallbackResolutionContext = {
+		chains: expandDefaultRetryFallbackChains(cfgRetryFallbackChains.get(settings), [
+			...Object.keys(settings.getModelRoles()),
+			role,
+		]),
+		getModelRole: name => settings.getModelRole(name),
+		modelLookup,
+	};
+	const chainKey = resolveRetryFallbackChainKey(context, originalSelector, originalModel, role);
+	if (!chainKey) return undefined;
+	const parsedOriginal = parseModelString(originalSelector, {
+		allowMaxSuffix: true,
+		allowAutoAlias: true,
+		isLiteralModelId: (provider, id) => modelLookup.find(provider, id) !== undefined,
+	});
+	return {
+		retryFallback: { role: chainKey, originalSelector, originalThinkingLevel: parsedOriginal?.thinkingLevel },
+		candidates: findRetryFallbackCandidates(context, chainKey, originalSelector, originalModel, {
+			allowMissingPrimary: true,
+		}),
+	};
 }

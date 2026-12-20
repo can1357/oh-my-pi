@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- `--model <role>`, where every model of the role is on a provider in `disabledProviders` that an extension registers, no longer starts the session on an unrelated model from another provider. The session now starts with no model and says the provider is disabled, as the launch already does for a models.yml provider. A subagent spawned on such a model runs on its parent's model with the same notice ([#NNNN](https://github.com/can1357/oh-my-pi/pull/NNNN) by [@sjawhar](https://github.com/sjawhar)).
+- `--model <role>`, where every model of the role is on a provider in `disabledProviders`, now starts on the role's `retry.fallbackChains` entry: the first one on an enabled provider with credentials, with a notice that names the disabled provider and the entry. Before, the launch exited for a provider listed in models.yml, and for a provider an extension registers the session started on an unrelated model from another provider. Nothing is sent to the disabled provider. With no chain, an empty one or no usable entry, the role is still refused, and the launch's exit or the session's notice names the provider. A subagent spawned on a model of a disabled provider runs on its parent's model with the same notice ([#NNNN](https://github.com/can1357/oh-my-pi/pull/NNNN) by [@sjawhar](https://github.com/sjawhar)).
 
 ## [19.8.6] - 2026-12-20
 

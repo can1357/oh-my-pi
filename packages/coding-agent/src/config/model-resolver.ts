@@ -2449,6 +2449,13 @@ export interface ResolveCliModelResult {
 	 * instead of deferring it to a later resolution pass.
 	 */
 	disabledProvider?: string;
+	/**
+	 * With `disabledProvider`, when the selector is a role: the role and its
+	 * patterns, so a caller may serve the role's fallback chain in place of its
+	 * disabled models. Kept apart from `configuredPatterns`, which callers read
+	 * as a reason to defer the selector.
+	 */
+	disabledRole?: { role: string; patterns: string[] };
 }
 
 /** Inputs accepted by {@link resolveCliModel}. */
@@ -2536,9 +2543,10 @@ export function resolveCliModel(options: CliModelOptions): ResolveCliModelResult
 	// Nothing enabled matched. An explicit `--provider` names its target
 	// directly; otherwise re-resolve unfiltered to see what the selector was
 	// aiming at, so the refusal names the provider instead of reading as a typo.
+	const unfiltered = cliProvider ? undefined : resolveCliModelInScope(scoped, scope);
 	const blocked = cliProvider
 		? scope.all.find(model => model.provider.toLowerCase() === cliProvider.toLowerCase())?.provider
-		: resolveCliModelInScope(scoped, scope).model?.provider;
+		: unfiltered?.model?.provider;
 	if (blocked === undefined || !disabled.has(blocked)) return enabled;
 	return {
 		model: undefined,
@@ -2547,6 +2555,9 @@ export function resolveCliModel(options: CliModelOptions): ResolveCliModelResult
 		warning: enabled.warning,
 		error: `Provider "${blocked}" is disabled. Remove "${blocked}" from disabledProviders to use "${cliModel.trim()}".`,
 		disabledProvider: blocked,
+		...(unfiltered?.configuredRole && unfiltered.configuredPatterns?.length
+			? { disabledRole: { role: unfiltered.configuredRole, patterns: unfiltered.configuredPatterns } }
+			: {}),
 	};
 }
 

@@ -117,6 +117,7 @@ import { createWarpEventBridgeExtension } from "./modes/warp-events";
 import { AgentLifecycleManager, type PersistedSubagentReviverFactory } from "./registry/agent-lifecycle";
 import type { CreateAgentSessionOptions, CreateAgentSessionResult, createAgentSession } from "./sdk";
 import type { AgentSession } from "./session/agent-session";
+import { resolveRoleStartupFallback } from "./session/retry-fallback-chains";
 import {
 	createAuthStorageSettingsSync,
 	describeAuthBrokerStartupError,
@@ -1632,11 +1633,20 @@ export async function buildSessionOptions(
 				preferences: modelMatchPreferences,
 			});
 		if (resolved.warning) warn(resolved.warning);
-		// Deferring a disabled pin to post-extension resolution would let it through (#13079).
+		// Deferring a disabled pin to post-extension resolution would let it through (#13079). A role whose every model
+		// is on a disabled provider is deferred only when its fallback chain has an entry on an enabled provider: the
+		// session's deferred selection starts on the first one with credentials and names the disabled provider, or
+		// starts with no model and the refusal. Nothing is sent to the disabled provider.
 		if (resolved.disabledProvider !== undefined) {
-			exitWithError(resolved.error ?? `Provider "${resolved.disabledProvider}" is disabled.`);
-		}
-		if ((resolved.configuredPatternIndex ?? 0) > 0) {
+			const role = resolved.disabledRole;
+			const fallback = role
+				? resolveRoleStartupFallback(activeSettings, modelRegistry, role.role, role.patterns[0])
+				: undefined;
+			if (!fallback?.candidates.some(candidate => !disabledProviders.has(candidate.provider))) {
+				exitWithError(resolved.error ?? `Provider "${resolved.disabledProvider}" is disabled.`);
+			}
+			options.modelPattern = selector;
+		} else if ((resolved.configuredPatternIndex ?? 0) > 0) {
 			// Extensions may register an earlier configured role candidate.
 			options.modelPattern = selector;
 		} else if (resolved.error) {
