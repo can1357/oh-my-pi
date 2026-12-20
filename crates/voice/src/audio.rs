@@ -14,14 +14,17 @@
 //!   and accept PCM through [`PlaybackWriter`]; [`PlaybackOptions`] picks the
 //!   device, the jitter reserve, and taps of the rendered output (dumps, the
 //!   echo canceller's reference).
+//! - [`open_capture`] starts a [`CaptureStream`] on the process-wide opener
+//!   thread, for callers that must not block on the OS.
 
 use std::sync::{
-	Arc,
+	Arc, LazyLock,
 	atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering},
+	mpsc,
 };
 
 use flume::TryRecvError;
-use tokio::sync::Notify;
+use tokio::sync::{Notify, oneshot};
 
 use crate::{
 	VoiceResult,
@@ -790,6 +793,85 @@ impl Drop for CaptureStream {
 	}
 }
 
+type OpenJob = Box<dyn FnOnce() + Send>;
+
+/// Result of [`open_capture`]: the stream plus the value `prepare` built.
+pub type CaptureOpened<T> = VoiceResult<(CaptureStream, T)>;
+
+/// One thread opens every microphone in the process, in turn. The OS can hold
+/// a capture start indefinitely (macOS does while a microphone permission
+/// prompt is unanswered); such an open holds this thread alone, later opens
+/// queue behind it, and queued opens whose caller gave up are skipped.
+///
+/// macOS also serializes every `AudioQueue` call in the process through one
+/// dispatch queue, which a held start keeps busy. Cancelling a held open does
+/// not release it: the start returns only once the prompt is answered, and
+/// until then any other audio start or stop in the process blocks.
+static CAPTURE_OPENER: LazyLock<VoiceResult<mpsc::Sender<OpenJob>>> = LazyLock::new(|| {
+	let (jobs, queue) = mpsc::channel::<OpenJob>();
+	std::thread::Builder::new()
+		.name("omp-audio-open".to_owned())
+		.stack_size(256 * 1024)
+		.spawn(move || queue.into_iter().for_each(|job| job()))
+		.map(|_| jobs)
+		.map_err(|error| format!("Failed to start the microphone opener: {error}"))
+});
+
+/// Open a microphone on the shared opener thread; see [`CAPTURE_OPENER`].
+///
+/// `prepare` runs there just before the device starts, and only while the
+/// receiver is alive: it builds the realtime callback for
+/// [`CaptureStream::start`] plus a value delivered with the stream, so opens
+/// cancelled while queued allocate nothing. Returning `None` skips the open.
+///
+/// Drop the receiver to cancel; a stream that opens after that is stopped at
+/// once.
+pub fn open_capture<C, T>(
+	sample_rate: u32,
+	options: CaptureOptions,
+	prepare: impl FnOnce() -> Option<(C, T)> + Send + 'static,
+) -> oneshot::Receiver<CaptureOpened<T>>
+where
+	C: FnMut(&[f32]) + Send + 'static,
+	T: Send + 'static,
+{
+	let (done, opened) = oneshot::channel();
+	let job: OpenJob = Box::new(move || {
+		run_capture_open(done, prepare, |on_audio| {
+			CaptureStream::start(sample_rate, options, on_audio)
+		});
+	});
+	let queued = match &*CAPTURE_OPENER {
+		Ok(jobs) => jobs
+			.send(job)
+			.map_err(|_| "The microphone opener stopped".to_owned()),
+		Err(error) => Err(error.clone()),
+	};
+	if let Err(error) = queued {
+		let (failed_tx, failed_rx) = oneshot::channel();
+		let _ = failed_tx.send(Err(error));
+		return failed_rx;
+	}
+	opened
+}
+
+fn run_capture_open<C, T>(
+	done: oneshot::Sender<CaptureOpened<T>>,
+	prepare: impl FnOnce() -> Option<(C, T)>,
+	start: impl FnOnce(C) -> VoiceResult<CaptureStream>,
+) {
+	if done.is_closed() {
+		return;
+	}
+	let Some((on_audio, value)) = prepare() else {
+		return;
+	};
+	let opened = start(on_audio).map(|stream| (stream, value));
+	if let Err(Ok((mut stream, _))) = done.send(opened) {
+		let _ = stream.stop();
+	}
+}
+
 #[cfg(test)]
 mod tests {
 	use std::{
@@ -801,6 +883,28 @@ mod tests {
 	};
 
 	use super::*;
+
+	/// A queued open whose caller already gave up must neither build its
+	/// callback state nor touch the audio backend.
+	#[test]
+	fn capture_open_skips_cancelled_request() {
+		let (done, opened) = oneshot::channel::<CaptureOpened<()>>();
+		drop(opened);
+		let mut prepared = false;
+		let mut started = false;
+		run_capture_open(
+			done,
+			|| {
+				prepared = true;
+				Some((|_: &[f32]| {}, ()))
+			},
+			|_| {
+				started = true;
+				Err("unexpected open".to_owned())
+			},
+		);
+		assert!(!prepared && !started, "cancelled open must be skipped");
+	}
 
 	// Base three-period assumption (`PULSE_BACKLOG_PERIODS` on Linux; fixed
 	// for other backends) plus the one callback of teardown-race margin

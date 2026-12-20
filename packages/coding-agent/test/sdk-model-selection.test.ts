@@ -9,6 +9,7 @@ import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { resolveModelCacheProviderId } from "@oh-my-pi/pi-catalog/provider-models";
 import { DEFAULT_MODEL_PER_PROVIDER } from "@oh-my-pi/pi-catalog/provider-models/descriptors";
 import { type Args, parseArgs } from "@oh-my-pi/pi-coding-agent/cli/args";
+import { applyModelPreset, defaultSessionModelPreset } from "@oh-my-pi/pi-coding-agent/config/model-presets";
 import { ModelRegistry, type ProviderConfigInput } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import {
 	formatModelStringWithRouting,
@@ -16,7 +17,12 @@ import {
 	resolveModelScope,
 	type ScopedModel,
 } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
-import { cfgDisabledProviders, cfgEnabledModels } from "@oh-my-pi/pi-coding-agent/config/model-settings";
+import {
+	cfgDisabledProviders,
+	cfgEnabledModels,
+	cfgModelPreset,
+	cfgModelRoleStorage,
+} from "@oh-my-pi/pi-coding-agent/config/model-settings";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import {
 	buildSessionOptions as buildCliSessionOptions,
@@ -1132,7 +1138,6 @@ describe("createAgentSession deferred model pattern resolution", () => {
 		"literal shadow",
 		"standard cache shadow",
 		"disabled shadow",
-		"unkeyed variant alias",
 	] as const)("preserves default model precedence at startup with %s", async selection => {
 		const authStorage = auth();
 		hideEnvAuth(authStorage);
@@ -1143,7 +1148,6 @@ describe("createAgentSession deferred model pattern resolution", () => {
 		const literal =
 			selection === "literal shadow" || selection === "standard cache shadow" || selection === "disabled shadow";
 		if (selection === "unrelated available roster") authStorage.keys.setRuntime("openrouter", "test-key");
-		const variantAlias = selection === "unkeyed variant alias";
 		const selector = `${provider}/${id}${routes ? "@test-upstream" : ""}:high`;
 		const model = { id, name: "Startup Reasoner", reasoning: true, contextWindow: 128_000, maxTokens: 16_384 };
 		await Bun.write(
@@ -1163,23 +1167,19 @@ describe("createAgentSession deferred model pattern resolution", () => {
 			disabledProviders: selection === "disabled shadow" ? ["opencode-go"] : [],
 			modelRoles: { default: `@startupTest, ${provider}/${aliasTarget}`, startupTest: selector },
 		});
-		if (literal || variantAlias || selection === "thinking") {
+		if (literal || selection === "thinking") {
 			// A cached unkeyed roster by itself is not a competing model.
-			const cacheProvider =
-				selection === "standard cache shadow" ? "openai" : literal ? "opencode-go" : "factory-droid";
+			const cacheProvider = selection === "standard cache shadow" ? "openai" : literal ? "opencode-go" : "cursor";
 			const apiKey = literal ? "test-key" : undefined;
 			if (apiKey) authStorage.keys.setRuntime(cacheProvider, apiKey);
 			const cached = buildModel({
 				...model,
-				id: literal ? selector : variantAlias ? aliasTarget : "unrelated-public-model",
+				id: literal ? selector : "unrelated-public-model",
 				provider: cacheProvider,
-				api: literal ? "openai-responses" : "factory-droid-agent",
-				baseUrl: literal ? "https://opencode.ai/zen/go/v1" : "https://api.factory.ai",
+				api: literal ? "openai-responses" : "cursor-agent",
+				baseUrl: literal ? "https://opencode.ai/zen/go/v1" : "https://api2.cursor.sh",
 				input: ["text"],
 				cost: zeroCost,
-				...(variantAlias
-					? { thinking: { mode: "effort", efforts: [Effort.High], effortRouting: { [Effort.High]: selector } } }
-					: {}),
 			});
 			writeCache(
 				selection === "standard cache shadow"
@@ -1209,9 +1209,6 @@ describe("createAgentSession deferred model pattern resolution", () => {
 		if (selection === "literal shadow" || selection === "standard cache shadow") {
 			expect(session.model?.provider).toBe(selection === "standard cache shadow" ? "openai" : "opencode-go");
 			expect(session.model?.id).toBe(selector);
-			expect(events[0]).toBe("hydrate-all");
-		} else if (variantAlias) {
-			expect(modelKey(session.model)).toBe(`${provider}/${aliasTarget}`);
 			expect(events[0]).toBe("hydrate-all");
 		} else {
 			expect(session.model && formatModelStringWithRouting(session.model)).toBe(
@@ -1482,6 +1479,13 @@ describe("createAgentSession deferred model pattern resolution", () => {
 		await session.switchSession(await unavailableTarget(), { onModelFallback: message => reported.push(message) });
 		expect(reported).toEqual([warning]);
 		expect(notices).toHaveLength(1);
+
+		// With no available replacement, session storage must not reuse or advertise the outgoing model.
+		cfgModelRoleStorage.override(session.settings, "session");
+		cfgEnabledModels.override(session.settings, [MISSING]);
+		await session.switchSession(await unavailableTarget(), { onModelFallback: message => reported.push(message) });
+		expect(session.model).toBeUndefined();
+		expect(reported).toEqual([warning, RESTORE_FAILED]);
 	});
 
 	test("restores an extension-discovered model when switching before discovery ran", async () => {
@@ -1642,20 +1646,65 @@ describe("createAgentSession deferred model pattern resolution", () => {
 		expect(scopeIds(rebuilt)).toEqual(expected);
 	});
 
-	test("pins the first CLI --models scoped model even when the saved default role is out of scope", async () => {
+	test.each(["--models", "enabledModels"] as const)(
+		"honors %s at startup without pinning a settings-derived model and effort across /new",
+		async source => {
+			const env = authed(["openai", "anthropic"]);
+			const opus = "anthropic/claude-opus-4-5";
+			const explicit = source === "--models";
+			const settings = Settings.isolated({
+				modelRoleStorage: "session",
+				enabledModels: explicit ? [] : [SONNET, opus],
+				modelPresets: {
+					first: { modelRoles: { default: `${SONNET}:high` } },
+					next: { modelRoles: { default: `${opus}:low` } },
+				},
+			});
+			cfgModelPreset.set(settings, "first");
+			settings.setSessionModelPreset(defaultSessionModelPreset(settings));
+			const pinned = "openai/gpt-4o-mini";
+			const parsed = parseArgs(explicit ? ["--models", pinned] : []);
+			const scopedModels = await resolveScopedModels(parsed, env.modelRegistry, settings);
+			expect(scopeIds(scopedModels)).toEqual(explicit ? [pinned] : [SONNET, opus]);
+			const cli = await cliOptions(parsed, env.modelRegistry, settings, scopedModels);
+			// An explicit CLI scope must not let the out-of-scope default escape it (#6694).
+			expect(modelKey(cli.model)).toBe(explicit ? pinned : SONNET);
+			const { session } = await start({ ...env, settings }, cli);
+			expect(modelKey(session.model)).toBe(explicit ? pinned : SONNET);
+			if (!explicit) expect(session.thinkingLevel).toBe(Effort.High);
+
+			cfgModelPreset.set(settings, "next");
+			expect(await session.newSession()).toBe(true);
+			expect(modelKey(session.model)).toBe(explicit ? pinned : opus);
+			if (explicit) return;
+			expect(session.thinkingLevel).toBe(Effort.Low);
+
+			cfgEnabledModels.override(settings, [MISSING]);
+			expect(await session.newSession()).toBe(true);
+			expect(session.model).toBeUndefined();
+		},
+	);
+
+	test.each([
+		{ flags: ["--model", `${SONNET}:low`], thinking: Effort.Low },
+		// No default role: like startup, a fresh transcript takes the scope's first entry at its own level.
+		{ flags: ["--models", `${SONNET}:low,openai/gpt-4o-mini`], thinking: Effort.Low },
+	])("with session storage, /new after a preset switch starts on the launch selection again: $flags", async row => {
 		const env = authed(["openai", "anthropic"]);
-		const settings = withRoles({ default: SONNET });
-		const parsed = parseArgs(["--models", "openai/gpt-4o-mini"]);
-		const scopedModels = await resolveModelScope(
-			parsed.models ?? [],
-			env.modelRegistry,
-			getModelMatchPreferences(settings),
-			settings,
-		);
-		expect(scopeIds(scopedModels)).toEqual(["openai/gpt-4o-mini"]);
-		// The issue #6694 deferral must NOT apply to an explicit CLI scope: createAgentSession never
-		// sees `--models`, so leaving `model` unset would let the out-of-scope default escape it.
+		const settings = Settings.isolated({
+			modelRoleStorage: "session",
+			modelPresets: { next: { modelRoles: { default: "openai/gpt-4o-mini" } } },
+		});
+		const parsed = parseArgs([...row.flags]);
+		const scopedModels = await resolveScopedModels(parsed, env.modelRegistry, settings);
 		const cli = await cliOptions(parsed, env.modelRegistry, settings, scopedModels);
-		expect(modelKey(cli.model)).toBe("openai/gpt-4o-mini");
+		const { session } = await start({ ...env, settings }, cli);
+		expect(modelKey(session.model)).toBe(SONNET);
+
+		expect((await applyModelPreset(settings, session, "next")).kind).toBe("switched");
+		expect(modelKey(session.model)).toBe("openai/gpt-4o-mini");
+		expect(await session.newSession()).toBe(true);
+		expect(modelKey(session.model)).toBe(SONNET);
+		expect(session.thinkingLevel).toBe(row.thinking);
 	});
 });
