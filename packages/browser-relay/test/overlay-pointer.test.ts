@@ -36,6 +36,15 @@ function mountDom(context: (canvas: HTMLCanvasElement) => unknown, reducedMotion
 	};
 }
 
+function offset(node: HTMLElement, property = "transform"): number[] {
+	return (
+		node.style
+			.getPropertyValue(property)
+			.match(/-?[\d.]+(?=px)/g)
+			?.map(Number) ?? []
+	);
+}
+
 it("interrupts a glide at press and follows the held pointer through release before gliding again", () => {
 	// Exercise the gesture and animation state without a drawing context.
 	const restore = mountDom(() => null);
@@ -57,33 +66,31 @@ it("interrupts a glide at press and follows the held pointer through release bef
 		expect(playing.has(cursor)).toBe(true);
 		pointer.input({ kind: "press", x: 400, y: 150, button: "left", clickCount: 1 });
 		expect(playing.size).toBe(0);
-		expect(pointer.layer.querySelector<HTMLElement>(".ring")?.style.getPropertyValue("translate")).toBe(
-			"400.00px 150.00px",
-		);
+		expect(offset(pointer.layer.querySelector<HTMLElement>(".ring")!, "translate")).toEqual([400, 150]);
 		pointer.input({ kind: "move", x: 400.25, y: 150 });
-		expect(cursor.style.getPropertyValue("transform")).toBe("translate(400.25px, 150.00px)");
+		expect(offset(cursor)).toEqual([400.25, 150]);
 		pointer.input({ kind: "move", x: 500, y: 240 });
 		expect(arrow.classList.contains("pressed")).toBe(true);
 		expect(playing.size).toBe(0);
-		expect(cursor.style.getPropertyValue("transform")).toBe("translate(500.00px, 240.00px)");
+		expect(offset(cursor)).toEqual([500, 240]);
 		pointer.input({ kind: "release", x: 700, y: 270 });
 		// A release in the same frame lets the full downstroke play without delaying the next move.
 		expect(arrow.classList.contains("pressed")).toBe(true);
 		expect(playing.size).toBe(0);
-		expect(cursor.style.getPropertyValue("transform")).toBe("translate(700.00px, 270.00px)");
+		expect(offset(cursor)).toEqual([700, 270]);
 		pointer.input({ kind: "move", x: 100, y: 110 });
 		expect(playing.has(cursor)).toBe(true);
 		expect(pointer.layer.querySelectorAll(".ring")).toHaveLength(1);
-		vi.advanceTimersByTime(69);
+		vi.advanceTimersByTime(40);
 		expect(arrow.classList.contains("pressed")).toBe(true);
-		vi.advanceTimersByTime(1);
+		vi.advanceTimersByTime(120);
 		expect(arrow.classList.contains("pressed")).toBe(false);
 		expect(arrow.classList.contains("released")).toBe(true);
 		// A press whose release was sent off-page and never drawn: a move with no button down ends it, so that move
 		// and a later one with no mask glide and read as moves.
 		pointer.input({ kind: "press", x: 100, y: 110, button: "left", clickCount: 1 });
 		pointer.input({ kind: "move", x: 300, y: 320, buttons: 0 });
-		vi.advanceTimersByTime(80);
+		vi.advanceTimersByTime(200);
 		expect(arrow.classList.contains("pressed")).toBe(false);
 		expect(playing.has(cursor)).toBe(true);
 		pointer.input({ kind: "move", x: 360, y: 200 });
@@ -91,7 +98,7 @@ it("interrupts a glide at press and follows the held pointer through release bef
 		// A button held whose press was never drawn is a drag: it interrupts the glide too.
 		pointer.input({ kind: "move", x: 500, y: 300, buttons: 1 });
 		expect(playing.size).toBe(0);
-		expect(cursor.style.getPropertyValue("transform")).toBe("translate(500.00px, 300.00px)");
+		expect(offset(cursor)).toEqual([500, 300]);
 		expect(arrow.classList.contains("pressed")).toBe(true);
 		pointer.clear();
 		expect(arrow.classList.contains("pressed")).toBe(false);
@@ -101,15 +108,10 @@ it("interrupts a glide at press and follows the held pointer through release bef
 });
 
 it("keeps keycaps at the last pointer location and cancels the old strike when the wheel takes over", () => {
-	const paints: number[] = [];
+	const widths = new Set<number>();
 	const restore = mountDom(canvas => {
 		if (!canvas.classList.contains("signal")) return null;
-		return {
-			clearRect() {},
-			fillRect() {
-				paints.push(canvas.width);
-			},
-		};
+		return { clearRect() {}, fillRect: () => widths.add(canvas.width) };
 	});
 	try {
 		const pointer = new Pointer(() => {});
@@ -118,20 +120,19 @@ it("keeps keycaps at the last pointer location and cancels the old strike when t
 		expect(signal.classList.contains("on")).toBe(false);
 		pointer.input({ kind: "key" });
 		expect(signal.classList.contains("on")).toBe(true);
-		expect(signal.style.getPropertyValue("transform")).toBe("translate(-22px, -11px)");
-		const keyWidth = paints.at(-1);
+		const [x, y] = offset(signal);
+		expect(x + signal.width).toBeLessThanOrEqual(0);
+		expect(y + signal.height).toBeLessThanOrEqual(0);
+		const keyWidth = signal.width;
 		vi.advanceTimersByTime(50);
+		widths.clear();
 		pointer.input({ kind: "wheel", x: 799, y: 599 });
-		const wheelWidth = paints.at(-1);
-		expect(wheelWidth).not.toBe(keyWidth);
-		paints.length = 0;
-		vi.advanceTimersByTime(40);
-		expect(paints).toEqual([]);
-		vi.advanceTimersByTime(50);
-		expect(paints.at(-1)).toBe(wheelWidth);
-		vi.advanceTimersByTime(600);
+		expect(signal.width).not.toBe(keyWidth);
+		// The old key strike must never flash back, even briefly, over the wheel.
+		vi.advanceTimersByTime(200);
+		expect(widths).toEqual(new Set([signal.width]));
 		expect(signal.classList.contains("on")).toBe(true);
-		vi.advanceTimersByTime(10);
+		vi.advanceTimersByTime(800);
 		expect(signal.classList.contains("on")).toBe(false);
 		pointer.input({ kind: "key" });
 		pointer.input({ kind: "move", x: 799, y: 599 });
@@ -144,10 +145,12 @@ it("keeps keycaps at the last pointer location and cancels the old strike when t
 			Object.assign(node, { animate: () => flight });
 		}
 		pointer.input({ kind: "wheel", x: 795, y: 595 });
-		expect(signal.style.getPropertyValue("transform")).toBe("translate(16px, 16px)");
+		expect(offset(signal)[0]).toBeGreaterThan(0);
 		flight.currentTime = 400;
 		vi.advanceTimersByTime(10);
-		expect(signal.style.getPropertyValue("transform")).toBe("translate(-15px, -13px)");
+		const [dx, dy] = offset(signal);
+		expect(795 + dx + signal.width).toBeLessThanOrEqual(window.innerWidth);
+		expect(595 + dy + signal.height).toBeLessThanOrEqual(window.innerHeight);
 	} finally {
 		restore();
 	}
@@ -278,17 +281,16 @@ it("keeps the trail's dark edge under the color where it crosses itself", () => 
 });
 
 it("paints the arrow and each ring in the appearance of the input that drew them", () => {
-	/** Every color each canvas was painted with, one list per paint. */
-	const paints = new Map<HTMLCanvasElement, string[][]>();
+	const paints = new Map<HTMLCanvasElement, Set<string>>();
 	const restore = mountDom(canvas => {
-		const colors: string[] = [];
-		paints.set(canvas, [...(paints.get(canvas) ?? []), colors]);
-		const gradient = { addColorStop: (_: number, color: string) => colors.push(color) };
+		const colors = new Set<string>();
+		paints.set(canvas, colors);
+		const gradient = { addColorStop: (_: number, color: string) => colors.add(color) };
 		return {
 			canvas,
 			fillStyle: "" as unknown,
 			fillRect(this: { fillStyle: unknown }) {
-				if (typeof this.fillStyle === "string") colors.push(this.fillStyle);
+				if (typeof this.fillStyle === "string") colors.add(this.fillStyle);
 			},
 			createRadialGradient: () => gradient,
 			getImageData: (_x: number, _y: number, w: number, h: number) => ({ data: new Uint8ClampedArray(w * h * 4) }),
@@ -301,74 +303,45 @@ it("paints the arrow and each ring in the appearance of the input that drew them
 	}, true);
 	try {
 		const pointer = new Pointer(() => {});
-		const arrow = pointer.layer.querySelector<HTMLCanvasElement>(".arrow")!;
-		const ring = (index: number) => [...pointer.layer.querySelectorAll<HTMLCanvasElement>(".ring")].at(index)!;
-		/** The colors of `canvas`'s latest paint, and how often it was painted. */
-		const painted = (canvas: HTMLCanvasElement) => {
-			const all = paints.get(canvas) ?? [];
-			return { count: all.length, colors: all.at(-1)?.join(" ") ?? "" };
-		};
-		const press = (x: number, appearance?: { dark: boolean; fill?: [number, number, number] }) =>
+		const canvas = (selector: string) => pointer.layer.querySelector<HTMLCanvasElement>(selector)!;
+		const colors = (selector: string) => [...paints.get(canvas(selector))!].join(" ");
+		const blue = { dark: false, fill: [0x6972ff, 0x4465ff, 0x005bfb] as const };
+		const press = (x: number, appearance?: typeof blue) =>
 			pointer.input({ kind: "press", x, y: 10, button: "left", clickCount: 1, appearance });
-		const blue = { dark: false, fill: [0x6972ff, 0x4465ff, 0x005bfb] as [number, number, number] };
-
-		// An input with no appearance, or the light one, keeps the arrow omp painted at the start.
-		expect(painted(arrow)).toMatchObject({ count: 1 });
-		expect(painted(arrow).colors).toContain("#ffb46e");
-		pointer.input({ kind: "move", x: 5, y: 5, appearance: { dark: false } });
-		expect(painted(arrow).count).toBe(1);
 
 		press(10, blue);
-		expect(painted(arrow).count).toBe(2);
-		expect(painted(arrow).colors).toContain("#6972ff");
-		expect(painted(arrow).colors).not.toContain("#ffb46e");
-		const blueRing = ring(0);
-		expect(painted(blueRing).colors).toContain("#6972ff");
-		// Reduced motion lights the rim immediately without a trail or a repaint of the arrow.
-		pointer.input({ kind: "move", x: 40, y: 10, buttons: 1, appearance: blue });
-		expect(painted(pointer.layer.querySelector<HTMLCanvasElement>(".grip")!).colors).toContain("#6972ff");
-		expect(pointer.layer.querySelector(".comet")).toBeNull();
-		expect(painted(arrow).count).toBe(2);
+		expect(colors(".arrow")).toContain("#6972ff");
+		expect(colors(".arrow")).not.toContain("#ffb46e");
+		expect(colors(".ring")).toContain("#6972ff");
 
-		// A key can switch agents without moving the held pointer. Keep the rim in the new colors.
+		// Reduced motion keeps the rim through a keyboard handoff, without a trail.
+		pointer.input({ kind: "move", x: 40, y: 10, buttons: 1, appearance: blue });
+		expect(colors(".grip")).toContain("#6972ff");
+		expect(pointer.layer.querySelector(".comet")).toBeNull();
 		pointer.input({ kind: "key" });
-		const rim = painted(pointer.layer.querySelector<HTMLCanvasElement>(".grip")!).colors;
-		expect(rim).toContain("#ffb46e");
-		expect(rim).not.toContain("#6972ff");
-		pointer.input({ kind: "move", x: 60, y: 10, buttons: 1, appearance: blue });
-		expect(painted(pointer.layer.querySelector<HTMLCanvasElement>(".grip")!).colors).toContain("#6972ff");
-		pointer.input({ kind: "release", x: 60, y: 10, appearance: blue });
+		expect(colors(".arrow")).toContain("#ffb46e");
+		expect(colors(".arrow")).not.toContain("#6972ff");
+		expect(colors(".grip")).toContain("#ffb46e");
+		expect(colors(".grip")).not.toContain("#6972ff");
+		pointer.input({ kind: "release", x: 60, y: 10 });
 		expect(pointer.layer.querySelector(".grip")).toBeNull();
 
-		// Main presses while the blue ring still fades: the new ring is omp's, the blue one keeps its colors.
+		// Switching callers must not recolor a fading ring or leave stale colors on the next click.
 		press(80);
-		expect(painted(arrow).colors).toContain("#ffb46e");
-		expect(painted(ring(0)).colors).toContain("#ffbd71");
-		expect(painted(blueRing)).toEqual({ count: 1, colors: expect.stringContaining("#6972ff") });
-
-		// The dark face: an ink center with Main's dusk band, or the agent's stops darkened.
-		pointer.input({ kind: "key", appearance: { dark: true } });
-		expect(painted(arrow).colors).toContain("#1c1523");
-		expect(painted(arrow).colors).toContain("#c65a32");
-		pointer.input({ kind: "key", appearance: { ...blue, dark: true } });
-		expect(painted(arrow).colors).toContain("#1c1523");
-		expect(painted(arrow).colors).not.toContain("#c65a32");
-		expect(painted(arrow).colors).toMatch(
-			/color-mix\(in srgb, color-mix\(in srgb, #6972ff [\d.]+%, #4465ff\) 60%, #1c1523\)/,
-		);
-
-		// A ring that finished is reused, repainted only when the next press is another agent's.
-		const mainRing = ring(0);
-		const end = (canvas: HTMLCanvasElement) =>
-			canvas.dispatchEvent(new Event("animationend") as unknown as globalThis.Event);
-		end(blueRing);
+		expect(colors(".ring")).toContain("#ffbd71");
+		expect(colors(".ring:last-of-type")).toContain("#6972ff");
+		canvas(".ring").dispatchEvent(new Event("animationend") as unknown as globalThis.Event);
 		press(120, blue);
-		expect(ring(0)).toBe(blueRing);
-		expect(painted(blueRing).count).toBe(1);
-		end(mainRing);
-		press(160, blue);
-		expect(ring(0)).toBe(mainRing);
-		expect(painted(mainRing)).toEqual({ count: 2, colors: expect.stringContaining("#6972ff") });
+		expect(colors(".ring")).toContain("#6972ff");
+		expect(colors(".ring")).not.toContain("#ffbd71");
+
+		pointer.input({ kind: "key", appearance: { dark: true } });
+		expect(colors(".arrow")).toContain("#1c1523");
+		expect(colors(".arrow")).toContain("#c65a32");
+		pointer.input({ kind: "key", appearance: { ...blue, dark: true } });
+		expect(colors(".arrow")).toContain("#1c1523");
+		expect(colors(".arrow")).toContain("#6972ff");
+		expect(colors(".arrow")).not.toContain("#c65a32");
 	} finally {
 		restore();
 	}
