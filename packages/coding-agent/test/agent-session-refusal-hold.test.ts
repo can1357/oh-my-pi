@@ -910,6 +910,41 @@ describe("request-bound carry of held input", () => {
 		expect(behind(last, NEXT, [...peer, ...nextTurn])).toEqual({ counts: [1, 1, 1, 1, 1, 1, 1], behind: true });
 		expect({ peer: carriedOrder(last, peer), nextTurn: carriedOrder(last, nextTurn) }).toEqual({ peer, nextTurn });
 	});
+
+	const PARKED_NEXT_TURN = "Next-turn context an extension sent while the request ending the hold waited";
+	const PARKED_NOTICE = "Notice an MCP server queued while the request ending the hold waited";
+	const LATER = "Later request the person typed";
+
+	// Failure mode: input a refusal holds while the person's request that ends the hold waits for its provider, after
+	// that request took what it carries, stays held once the hold ended, and no later request of the person carries it.
+	it.each<{ name: string; value: string; park: (s: AgentSession) => void }>([
+		{
+			name: "next-turn context",
+			value: PARKED_NEXT_TURN,
+			park: s =>
+				void s.promptCustomMessage({ customType: "held-next-turn", content: PARKED_NEXT_TURN, display: false }),
+		},
+		{ name: "a background notice", value: PARKED_NOTICE, park: s => s.yieldQueue.enqueue(MCP_KIND, PARKED_NOTICE) },
+	])("carries $name held past the hold's end once, behind the person's next request", async row => {
+		const h: Harness = startSession([
+			refuse,
+			(stream, call) => {
+				row.park(h.s);
+				answer(stream, call);
+			},
+			answer,
+		]);
+		await refusedRun(h);
+		await explicit(h.s, EXPLICIT);
+		expectCarriesNone(h.provider.requests, [row.value]);
+
+		await explicit(h.s, NEXT);
+		expect(behind(h.provider.requests.at(-1), NEXT, [row.value])).toEqual({ counts: [1, 1], behind: true });
+		// Carried once, it no longer waits: a later request has it only as recorded history.
+		await explicit(h.s, LATER);
+		expect(newInput(h.provider.requests.at(-1)!).includes(row.value)).toBe(false);
+		expect(JSON.stringify(h.s.messages).split(row.value).length - 1).toBe(1);
+	});
 });
 
 describe("textless controls", () => {

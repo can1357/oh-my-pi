@@ -7468,15 +7468,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
-	 * Whether input a refusal held back is still held, for the held additions explicit input carries: the refusal is in
-	 * force ({@link #refusalInForce}), or background deliveries it held still wait (a new transcript ended the refusal,
-	 * not their hold).
-	 */
-	#holdsBackInput(): boolean {
-		return this.#refusalInForce() || this.yieldQueue.holding;
-	}
-
-	/**
 	 * The check a run start makes before its setup, and a post-prompt task before it runs: whether an accepted refusal
 	 * ({@link #refusalInForce}) holds it back. Without authority it does not start. Queued input without authority is
 	 * withheld first, so a run that starts takes it along only when the run is explicit and releases it.
@@ -10132,13 +10123,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
-	 * Take the held next-turn messages and background deliveries refusals up to `generation` hold, as held additions to
-	 * the request about to carry the explicit item stamped at `generation`: its batch's or its prompt's own messages, after
-	 * that item. The transcript records them only if the request is accepted; otherwise {@link #holdCarryAgain} puts each
-	 * back where it was held, as it was.
+	 * Take the held next-turn messages, background deliveries and IRC records refusals up to `generation` hold, as held
+	 * additions to the request about to carry the explicit item stamped at `generation`: its batch's or its prompt's own
+	 * messages, after that item. Input can stay held after the hold ended (held while the request that ended it waited
+	 * for its provider), so this takes whether or not a refusal is still in force. The transcript records them only if
+	 * the request is accepted; otherwise {@link #holdCarryAgain} puts each back where it was held, as it was.
 	 */
 	#takeHeldAdditions(generation: number): AgentMessage[] {
-		if (!this.#holdsBackInput()) return [];
 		const additions: AgentMessage[] = [];
 		const before = this.#pendingNextTurnMessages;
 		for (const [message, heldUnder] of this.#heldNextTurnMarks()) {

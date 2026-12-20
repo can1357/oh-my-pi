@@ -109,27 +109,6 @@ export class YieldQueue {
 		this.#options = options;
 	}
 
-	/**
-	 * Whether a refusal holds entries: one is held, or a refusal's hold stands for entries queued from now, until an
-	 * explicit request after that refusal ends it.
-	 * @internal Only AgentSession reads it.
-	 */
-	get holding(): boolean {
-		return this.#standingHold() !== undefined || this.holdsEntries;
-	}
-
-	/**
-	 * @internal Whether a refusal holds a queued entry; such notices outlive a transcript discard and keep its hold
-	 * standing.
-	 */
-	get holdsEntries(): boolean {
-		this.#syncHold();
-		for (const entries of this.#entries.values()) {
-			if (entries.some(entry => entry.heldUnder !== undefined)) return true;
-		}
-		return false;
-	}
-
 	register<P>(kind: string, dispatcher: YieldDispatcher<P>): () => void {
 		const stored: StoredDispatcher = {
 			...(dispatcher.isStale ? { isStale: entry => dispatcher.isStale?.(entry as P) ?? false } : {}),
