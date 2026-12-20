@@ -155,8 +155,6 @@ describe("update-cli install target detection", () => {
 	const localBin = "/home/u/.local/bin";
 	const bunBin = "/Users/test/.bun/bin";
 	const winBunBin = "C:/Users/test/.bun/bin";
-	const miseDir = "/Users/test/.local/share/mise";
-	const miseBin = `${miseDir}/installs/github-can1357-oh-my-pi/latest/bin`;
 
 	it.each<[string, string, string | undefined, updateCli.UpdateMethodResolutionOptions, NodeJS.Platform?]>([
 		["nix", "/nix/store/0123456789-omp-17.2.15/bin/omp", "/nix/store/9876543210-bun-1.3.14/bin", {}],
@@ -174,8 +172,6 @@ describe("update-cli install target detection", () => {
 		["binary", `${winBunBin}/omp.exe`, winBunBin, { ompIsRegularFile: true }, "win32"],
 		["binary", "/Users/test/.local/bin/omp", bunBin, {}],
 		["binary", "/Users/test/.local/bin/omp", undefined, {}],
-		["mise", `${miseBin}/omp`, undefined, { miseBinDirs: [miseBin] }],
-		["mise", `${miseDir}/shims/omp`, undefined, { miseDataDir: miseDir }],
 	])("resolves %s for %s (bun bin %s, %j, %s)", async (expected, ompPath, bunBinDir, options, platform) => {
 		const method = await withPlatform(platform ?? process.platform, () =>
 			updateCli.resolveUpdateMethodForTest(ompPath, bunBinDir, options),

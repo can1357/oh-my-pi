@@ -160,6 +160,43 @@ describe("runUpdateCommand version source", () => {
 			expect(run.logs.some(line => line.includes("Not downgrading to 0.0.1"))).toBe(true);
 		},
 	);
+
+	it.skipIf(process.platform === "win32").each([
+		["installs/oh-my-pi/latest", "oh-my-pi"],
+		["installs/github-can1357-oh-my-pi/latest", "github:can1357/oh-my-pi"],
+		["shims", "oh-my-pi"],
+	])("updates %s/omp through mise using %s", async (dir, tool) => {
+		const root = await isolatePath();
+		const bin = path.join(root, dir);
+		const omp = path.join(bin, "omp");
+		const mise = path.join(root, "mise");
+		await Bun.write(omp, "#!/bin/sh\necho omp/1.0.0\n");
+		await fs.chmod(omp, 0o755);
+		await Bun.write(
+			mise,
+			`#!/bin/sh
+case "$*" in
+	"bin-paths oh-my-pi") echo "${root}/installs/oh-my-pi/latest" ;;
+	"bin-paths github:can1357/oh-my-pi") echo "${root}/installs/github-can1357-oh-my-pi/latest" ;;
+	"which omp --plugin") echo oh-my-pi ;;
+	"upgrade --help") echo --before ;;
+	"upgrade ${tool} --bump --before 0s") ;;
+	"install --force ${tool}@999.0.0") printf '#!/bin/sh\\necho omp/999.0.0\\n' > "${omp}" ;;
+	*) exit 1 ;;
+esac
+`,
+		);
+		await fs.chmod(mise, 0o755);
+		process.env.MISE_DATA_DIR = root;
+		process.env.PATH = `${bin}${path.delimiter}${root}`;
+		quiet();
+		const requests = stubFetch(() => Response.json({ version: "999.0.0" }));
+
+		const outcome = await runUpdateCommand({ force: true, check: false });
+
+		expect(outcome).toEqual({ kind: "installed", version: "999.0.0" });
+		expect(requests.some(request => request.url.startsWith("https://build.test/"))).toBe(false);
+	});
 });
 
 describe("getLatestRelease on the public registry", () => {
