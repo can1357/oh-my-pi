@@ -3321,7 +3321,8 @@ describe("lsp regressions", () => {
 
 		it("resolves the selected UTF-16 occurrence and returns direct callers with their call sites in read-only sessions", async () => {
 			const root = item("target", 1);
-			const from = item("entry", 4, "lib/a #1.ts");
+			const from = item("entry", 4, "../home/lib/a #1.ts");
+			from.uri = fileToUri(path.join(os.homedir(), "lib", "a #1.ts"));
 			const server = fakeServer({ callHierarchyProvider: {} }, (message, srv) => {
 				if (message.method === prepare) srv.reply(message, [root]);
 				if (message.method === incoming)
@@ -3337,7 +3338,7 @@ describe("lsp regressions", () => {
 				position: { line: 1, character: source.lastIndexOf("target") },
 			});
 			expect(server.messages(incoming).map(m => m.params)).toEqual([{ item: root }]);
-			expect(textResult(result)).toContain("entry (lib/a #1.ts:5:4) at lib/a #1.ts:8:4");
+			expect(textResult(result)).toContain("entry (~/lib/a #1.ts:5:4) at ~/lib/a #1.ts:8:4");
 			expect(textResult(result)).not.toContain("opaque");
 		});
 

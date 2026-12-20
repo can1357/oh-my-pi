@@ -1,7 +1,9 @@
+import * as path from "node:path";
+import { formatPathRelativeToCwd } from "../tools/path-utils";
+import { shortenPath } from "../utils/render-utils";
 import { sendRequest } from "./client";
 import type { CallHierarchyItem, LspClient, Range } from "./types";
 import { uriToFile } from "./uri";
-import { formatLocation } from "./utils";
 
 const MAX_EXPANSIONS = 50;
 const MAX_CALLS = 100;
@@ -20,8 +22,16 @@ export const CALL_METHODS = {
 
 type Call = ({ from: CallHierarchyItem } | { to: CallHierarchyItem }) & { fromRanges: Range[] };
 
+function formatSite(uri: string, range: Range, cwd: string): string {
+	const file = uriToFile(uri);
+	const relative = formatPathRelativeToCwd(file, cwd);
+	// Keep the native path for home matching, as rename output does.
+	const display = path.isAbsolute(relative) ? shortenPath(file) : relative;
+	return `${display}:${range.start.line + 1}:${range.start.character + 1}`;
+}
+
 function describe(item: CallHierarchyItem, cwd: string): string {
-	return `${item.name} (${formatLocation({ uri: item.uri, range: item.selectionRange }, cwd)})`;
+	return `${item.name} (${formatSite(item.uri, item.selectionRange, cwd)})`;
 }
 
 /** Expand each declaration at its shortest distance, but keep edges back to visited declarations. */
@@ -74,7 +84,7 @@ export async function expandCallHierarchy(
 			// Both directions report ranges in the caller's document, not the callee's.
 			const caller = "from" in call ? call.from : item;
 			const [range] = call.fromRanges;
-			const site = range ? ` at ${formatLocation({ uri: caller.uri, range }, cwd)}` : "";
+			const site = range ? ` at ${formatSite(caller.uri, range, cwd)}` : "";
 			const extra = call.fromRanges.length > 1 ? ` (+${call.fromRanges.length - 1} more)` : "";
 			lines.push(`  ${describe(target, cwd)}${site}${extra}`);
 			locations.push(target);
