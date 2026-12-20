@@ -65,19 +65,28 @@ pub(crate) fn push_section(sections: &mut Vec<(String, String)>, path: &str, tex
 	}
 }
 
-/// Gives each move destination its source's section.
+/// A file section's payload text: the span from its header to the next
+/// header (or the envelope end) without the delimiting line breaks. Trailing
+/// spaces belong to the last row (a removed Markdown hard break, say) and stay.
+pub(crate) fn section_text(span: &str) -> &str {
+	span.trim_start().trim_end_matches(['\n', '\r'])
+}
+
+/// Gives each move destination its source's merged per-path value (section
+/// text or added-line digest). Only for payloads that merge every section of
+/// a path before the move applies, so the destination receives all of them.
 pub(crate) fn pair_move_destinations(
-	sections: &mut Vec<(String, String)>,
+	values: &mut Vec<(String, String)>,
 	file_ops: &[FileOpIntent],
 ) {
 	for op in file_ops {
 		if let FileOpIntent::Move { from, to } = op
-			&& let Some(text) = sections
+			&& let Some(text) = values
 				.iter()
 				.find(|(path, _)| path == from)
 				.map(|(_, text)| text.clone())
 		{
-			push_section(sections, to, &text);
+			push_section(values, to, &text);
 		}
 	}
 }

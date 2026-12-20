@@ -99,16 +99,10 @@ fn inspect_input(input: &str) -> Inspection {
 		let body_end = headers
 			.get(index + 1)
 			.map_or(patch_end, |(_, start, _)| *start);
-		super::push_section(&mut sections, path, input[*start..body_end].trim());
+		super::push_section(&mut sections, path, super::section_text(&input[*start..body_end]));
 		let digest = super::added_lines(input[*body_start..body_end].lines()).unwrap_or_default();
-		if digest.is_empty() {
-			continue;
-		}
-		if let Some((_, existing)) = entries.iter_mut().find(|(candidate, _)| candidate == path) {
-			existing.push('\n');
-			existing.push_str(&digest);
-		} else {
-			entries.push((path.clone(), digest));
+		if !digest.is_empty() {
+			super::push_section(&mut entries, path, &digest);
 		}
 	}
 	let mut file_ops = Vec::new();
@@ -123,7 +117,10 @@ fn inspect_input(input: &str) -> Inspection {
 			}
 		}
 	}
+	// Same-path sections merge before they apply, so a `MV` carries every
+	// section of its source path: the destination judges all of them.
 	super::pair_move_destinations(&mut sections, &file_ops);
+	super::pair_move_destinations(&mut entries, &file_ops);
 	Inspection { paths, entries, file_ops, sections }
 }
 
@@ -150,5 +147,34 @@ mod tests {
 		assert_eq!(inspected.paths, ["settings.toml"]);
 		assert_eq!(inspected.entries, [("settings.toml".into(), "[server]\ntoken = \"x\"".into())]);
 		assert_eq!(inspected.sections, [("settings.toml".into(), input.into())]);
+	}
+
+	#[test]
+	fn a_move_destination_gets_the_moved_sections_added_lines() {
+		let inspected = inspect_input("[a.txt#ABCD]\nPUT 1.=1:\n+new\nMV b.txt");
+		assert_eq!(inspected.entries, [
+			("a.txt".into(), "new".into()),
+			("b.txt".into(), "new".into()),
+		]);
+	}
+
+	#[test]
+	fn a_later_section_of_a_moved_path_edits_the_moved_file() {
+		// Same-path sections merge before parsing, so the move carries every
+		// `[a.txt]` section to `b.txt`; the destination judges all of them.
+		let first = "[a.txt#ABCD]\nMV b.txt";
+		let second = "[a.txt#ABCD]\nPUT <1:\n+fresh";
+		let inspected = inspect_input(&format!("{first}\n{second}"));
+		let merged = format!("{first}\n{second}");
+		assert_eq!(inspected.sections, [("a.txt".into(), merged.clone()), ("b.txt".into(), merged)]);
+	}
+
+	#[test]
+	fn a_sections_last_row_keeps_its_trailing_spaces() {
+		let inspected = inspect_input("[notes.md#ABCD]\nPUT 2.=2:\n+line  \n[b.md]\nCUT 1.=1\n");
+		assert_eq!(inspected.sections, [
+			("notes.md".into(), "[notes.md#ABCD]\nPUT 2.=2:\n+line  ".into()),
+			("b.md".into(), "[b.md]\nCUT 1.=1".into()),
+		]);
 	}
 }

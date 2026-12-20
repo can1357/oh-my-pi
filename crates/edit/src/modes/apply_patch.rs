@@ -558,7 +558,13 @@ fn natural_order_previews(input: &str) -> Vec<PreviewFile> {
 fn envelope_body_end(input: &str) -> usize {
 	let mut text = input.trim_end();
 	let last_line = |text: &str| text.rfind('\n').map_or(0, |at| at + 1);
-	if matches!(js_trim(input).split('\n').next(), Some("<<EOF" | "<<'EOF'" | "<<\"EOF\""))
+	// The parser reads the opener after CRLF normalization, so a `\r` before
+	// the first line break is not part of it.
+	let opener = js_trim(input)
+		.split('\n')
+		.next()
+		.map(|row| row.strip_suffix('\r').unwrap_or(row));
+	if matches!(opener, Some("<<EOF" | "<<'EOF'" | "<<\"EOF\""))
 		&& js_trim(&text[last_line(text)..]) == "EOF"
 	{
 		text = text[..last_line(text)].trim_end();
@@ -624,35 +630,49 @@ fn section_headers(input: &str, body_end: usize) -> Vec<(String, usize)> {
 	headers
 }
 
+/// Destination of a `*** Move to:` row directly under an update header, the
+/// way `parse_with_options` reads it from the CRLF-normalized rows.
+fn section_move_destination(section: &str) -> Option<&str> {
+	let mut rows = section.split('\n');
+	js_trim(rows.next()?).strip_prefix(UPDATE_FILE_MARKER)?;
+	let row = rows.next()?;
+	row.strip_suffix('\r')
+		.unwrap_or(row)
+		.strip_prefix(MOVE_TO_MARKER)
+}
+
 fn inspect_entries(input: &str) -> Inspection {
 	let paths = envelope_paths(input).map(str::to_owned).collect::<Vec<_>>();
 	let body_end = envelope_body_end(input);
 	let headers = section_headers(input, body_end);
 	let mut sections = Vec::new();
+	let mut moved_sections = Vec::new();
 	for (index, (path, start)) in headers.iter().enumerate() {
 		let end = headers.get(index + 1).map_or(body_end, |(_, next)| *next);
-		super::push_section(&mut sections, path, input[*start..end].trim());
+		let text = super::section_text(&input[*start..end]);
+		super::push_section(&mut sections, path, text);
+		// A move destination judges only its own operation's rows, not later
+		// operations that reuse the source path (e.g. recreating it).
+		if let Some(destination) = section_move_destination(text) {
+			moved_sections.push((destination, text));
+		}
+	}
+	for (destination, text) in moved_sections {
+		super::push_section(&mut sections, destination, text);
 	}
 	let entries = parse_apply_patch(input)
 		.or_else(|_| parse_apply_patch_streaming(input))
 		.unwrap_or_default();
-	let mut order = Vec::new();
-	let mut digests = HashMap::<String, String>::new();
+	let mut digests = Vec::<(String, String)>::new();
 	let mut file_ops = Vec::new();
 	for entry in entries {
 		if let Some(diff) = &entry.diff {
 			let added = super::added_lines(diff.split('\n')).unwrap_or_default();
 			if !added.is_empty() {
-				if !digests.contains_key(&entry.path) {
-					order.push(entry.path.clone());
+				super::push_section(&mut digests, &entry.path, &added);
+				if let Some(rename) = &entry.rename {
+					super::push_section(&mut digests, rename, &added);
 				}
-				digests
-					.entry(entry.path.clone())
-					.and_modify(|current| {
-						current.push('\n');
-						current.push_str(&added);
-					})
-					.or_insert(added);
 			}
 		}
 		if entry.op == Operation::Delete {
@@ -662,12 +682,7 @@ fn inspect_entries(input: &str) -> Inspection {
 			file_ops.push(FileOpIntent::Move { from: entry.path, to: rename });
 		}
 	}
-	let entries = order
-		.into_iter()
-		.map(|path| (path.clone(), digests.remove(&path).unwrap()))
-		.collect();
-	super::pair_move_destinations(&mut sections, &file_ops);
-	Inspection { paths, entries, file_ops, sections }
+	Inspection { paths, entries: digests, file_ops, sections }
 }
 
 /// Codex envelope mode engine.

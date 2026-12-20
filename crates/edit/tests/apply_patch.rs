@@ -164,7 +164,7 @@ fn matcher_paths_entries_and_file_ops_follow_the_envelope() {
 	};
 	let inspection = engine.inspect(&args);
 	assert_eq!(inspection.paths, ["a.txt", "c.txt"]);
-	assert_eq!(inspection.entries, [("a.txt".into(), "new".into())]);
+	assert_eq!(inspection.entries, [("a.txt".into(), "new".into()), ("b.txt".into(), "new".into())]);
 	assert_eq!(inspection.file_ops.len(), 2);
 	let moved = "*** Update File: a.txt\n*** Move to: b.txt\n@@\n-old\n+new";
 	assert_eq!(inspection.sections, [
@@ -208,6 +208,74 @@ fn indented_header_text_inside_an_update_hunk_stays_in_its_section() {
 	};
 	let inspection = engine.inspect(&args);
 	assert_eq!(inspection.sections, [("secrets.env".into(), body.into())]);
+}
+
+#[test]
+fn a_path_recreated_after_its_move_keeps_its_create_out_of_the_destination() {
+	let engine = ApplyPatchEngine { allow_fuzzy: true, fuzzy_threshold: 0.95 };
+	let moved = "*** Update File: a.txt\n*** Move to: b.txt\n@@\n-old\n+new";
+	let created = "*** Add File: a.txt\n+fresh";
+	let args = omp_edit::stream_json::ArgSnapshot {
+		input: Some(format!("*** Begin Patch\n{moved}\n{created}\n*** End Patch")),
+		complete: true,
+		..Default::default()
+	};
+	let inspection = engine.inspect(&args);
+	assert_eq!(inspection.sections, [
+		("a.txt".into(), format!("{moved}\n{created}")),
+		("b.txt".into(), moved.into()),
+	]);
+}
+
+#[test]
+fn a_move_destination_gets_the_added_lines_of_its_own_hunk() {
+	let engine = ApplyPatchEngine { allow_fuzzy: true, fuzzy_threshold: 0.95 };
+	let args = omp_edit::stream_json::ArgSnapshot {
+		input: Some(
+			"*** Begin Patch\n*** Update File: a.txt\n*** Move to: b.txt\n@@\n-old\n+new\n*** Add \
+			 File: a.txt\n+fresh\n*** End Patch"
+				.into(),
+		),
+		complete: true,
+		..Default::default()
+	};
+	let inspection = engine.inspect(&args);
+	assert_eq!(inspection.entries, [("a.txt".into(), "new".into()), ("b.txt".into(), "new".into())]);
+}
+
+#[test]
+fn a_crlf_heredoc_keeps_its_envelope_markers_out_of_the_last_section() {
+	let engine = ApplyPatchEngine { allow_fuzzy: true, fuzzy_threshold: 0.95 };
+	let input =
+		"<<EOF\r\n*** Begin Patch\r\n*** Add File: a.txt\r\n+hello\r\n*** End Patch\r\nEOF\r\n";
+	assert_eq!(parse_apply_patch(input).unwrap()[0].path, "a.txt");
+	let args = omp_edit::stream_json::ArgSnapshot {
+		input: Some(input.into()),
+		complete: true,
+		..Default::default()
+	};
+	let inspection = engine.inspect(&args);
+	assert_eq!(inspection.sections, [("a.txt".into(), "*** Add File: a.txt\r\n+hello".into())]);
+}
+
+#[test]
+fn a_sections_last_row_keeps_its_trailing_spaces() {
+	let engine = ApplyPatchEngine { allow_fuzzy: true, fuzzy_threshold: 0.95 };
+	let notes = "*** Update File: notes.md\n@@\n first\n-line  ";
+	let readme = "*** Update File: README.md\n@@\n-hard break  ";
+	let input = format!("*** Begin Patch\n{notes}\n{readme}\n*** End Patch");
+	let parsed = parse_apply_patch(&input).unwrap();
+	assert_eq!(parsed[1].diff.as_deref(), Some("@@\n-hard break  "));
+	let args = omp_edit::stream_json::ArgSnapshot {
+		input: Some(input),
+		complete: true,
+		..Default::default()
+	};
+	let inspection = engine.inspect(&args);
+	assert_eq!(inspection.sections, [
+		("notes.md".into(), notes.into()),
+		("README.md".into(), readme.into()),
+	]);
 }
 
 #[tokio::test]
