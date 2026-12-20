@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [19.8.5] - 2026-12-20
+
 ### Fixed
 
 - Fixed Google AI Ultra showing an upgrade-your-subscription error when Google requires account verification; the error now keeps Google's verification link ([#23483](https://github.com/can1357/oh-my-pi/issues/23483)).
