@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### Breaking Changes
+
+- `createApiKeyResolver` (`@oh-my-pi/pi-coding-agent/config/api-key-resolver`) needs a registry that also has `getRequestRoute`; `ModelRegistry` provides it ([#23633](https://github.com/can1357/oh-my-pi/pull/23633) by [@sjawhar](https://github.com/sjawhar)).
+
+### Fixed
+
+- A request whose key was rejected no longer retries with another endpoint's key when its provider is moved to that endpoint while the request runs; it ends with the rejection instead ([#23633](https://github.com/can1357/oh-my-pi/pull/23633) by [@sjawhar](https://github.com/sjawhar)).
+
 ## [19.8.6] - 2026-12-20
 
 ### Fixed

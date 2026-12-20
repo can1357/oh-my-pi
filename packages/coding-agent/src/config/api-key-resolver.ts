@@ -41,7 +41,8 @@ export interface ApiKeyResolverRegistry {
 	 *
 	 * Two call forms: `resolver(provider, options?)` for provider-scoped keys,
 	 * and `resolver(model, sessionId?)` which derives `baseUrl`/`modelId` from
-	 * the model. The resolver is stateless (safe to reuse across requests).
+	 * the model. A resolver binds where its requests go at its first use and
+	 * refuses retries once that changes, so create one per request.
 	 * Callers that need the initial key for a guard can call
 	 * `resolveApiKeyOnce(resolver)`.
 	 */
@@ -49,12 +50,35 @@ export interface ApiKeyResolverRegistry {
 	resolver(model: ApiKeyResolverModel, sessionId?: string): ApiKeyResolver;
 }
 
+/** Registry slice {@link createApiKeyResolver} resolves and retries through. */
+export interface ApiKeyResolverSource extends Pick<
+	ApiKeyResolverRegistry,
+	"getApiKeyWithCredentialForProvider" | "authStorage"
+> {
+	/**
+	 * Where a request for `modelId` (or, without one, for the provider) goes now, as a value to
+	 * compare. The provider's configured credential belongs to that place. Reads no catalog for a
+	 * provider-wide request.
+	 */
+	getRequestRoute(provider: string, modelId?: string): string;
+}
+
 /**
  * Default implementation of {@link ApiKeyResolverRegistry.resolver}.
  * Also usable standalone for structural registries that don't carry the method.
+ *
+ * The resolver binds where its requests go when it is first used. A retry
+ * returns no key, so the request ends with its error, once the provider no
+ * longer sends that request's model there: the credential it would resolve
+ * then belongs to the new address. A retry checks before it refreshes or
+ * rotates, and around its key lookup. A runtime or models.yml key is read
+ * when that lookup starts, so a move away and back during the lookup cannot
+ * hand it another address's key. A fallback key (a provider with both OAuth
+ * and an apiKey; `KeyCascade` reads it after awaits) and a worker's remote
+ * lookup are read later, and are not covered by this address check.
  */
 export function createApiKeyResolver(
-	registry: Pick<ApiKeyResolverRegistry, "getApiKeyWithCredentialForProvider" | "authStorage">,
+	registry: ApiKeyResolverSource,
 	provider: string,
 	options: ApiKeyResolverOptions = {},
 ): ApiKeyResolver {
@@ -62,20 +86,25 @@ export function createApiKeyResolver(
 	// One resolver serves many requests, and they fail out of order, so the
 	// token a 401 rejected is looked up from the bearer that request sent.
 	const provenance = createOAuthProvenance();
-	const resolveKey = async (request: AuthApiKeyOptions): Promise<ApiKeyResolution> => {
+	let boundRoute: string | undefined;
+	const moved = () => registry.getRequestRoute(provider, modelId) !== boundRoute;
+	const resolveKey = async (request: AuthApiKeyOptions, retry = false): Promise<ApiKeyResolution> => {
+		if (retry && moved()) return undefined;
 		const resolved = await registry.getApiKeyWithCredentialForProvider(provider, sessionId, {
 			baseUrl,
 			modelId,
 			...request,
 		});
 		provenance.record(resolved);
-		return resolved;
+		return retry && moved() ? undefined : resolved;
 	};
 	return async ({ lastChance, error, signal, previousKey, serviceTier }) => {
 		const rejectedAccessToken = provenance.accessFor(previousKey);
+		boundRoute ??= registry.getRequestRoute(provider, modelId);
 		if (error === undefined) {
 			return resolveKey({ serviceTier });
 		}
+		if (moved()) return undefined;
 		if (lastChance) {
 			// Account constraint (401 / usage / account-rate-limit): rotate to a
 			// sibling credential. We do NOT honor the failed account's retry-after
@@ -90,14 +119,17 @@ export function createApiKeyResolver(
 				signal,
 				apiKey: previousKey,
 			});
-			return resolveAfterRotation(rotation, error, () => resolveKey({ serviceTier }));
+			return resolveAfterRotation(rotation, error, () => resolveKey({ serviceTier }, true));
 		}
-		return resolveKey({
-			forceRefresh: true,
-			signal,
-			refreshReason: refreshReasonFor(error),
-			rejectedAccessToken,
-			serviceTier,
-		});
+		return resolveKey(
+			{
+				forceRefresh: true,
+				signal,
+				refreshReason: refreshReasonFor(error),
+				rejectedAccessToken,
+				serviceTier,
+			},
+			true,
+		);
 	};
 }

@@ -62,6 +62,7 @@ describe("AuthStorage account rotation", () => {
 					return apiKey === undefined ? undefined : { apiKey };
 				},
 				authStorage,
+				getRequestRoute: () => "",
 			},
 			"openai-codex",
 			sessionId ? { sessionId } : undefined,

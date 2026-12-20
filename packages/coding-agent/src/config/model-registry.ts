@@ -5636,6 +5636,19 @@ export class ModelRegistry {
 		}
 		return fallback;
 	}
+
+	/**
+	 * Where a request for `modelId` goes now, as a value to compare: the
+	 * provider-level base URL override with that model's own base URL. It changes
+	 * when the provider moves, and when that model moves or is removed. Without a
+	 * model id it is the override alone, so it reads no catalog.
+	 */
+	getRequestRoute(provider: string, modelId?: string): string {
+		const override =
+			this.#runtimeProviderOverrides.get(provider)?.baseUrl ?? this.#providerOverrides.get(provider)?.baseUrl;
+		const address = modelId === undefined ? undefined : this.find(provider, modelId)?.baseUrl;
+		return `${override ?? ""}\u0000${address ?? ""}`;
+	}
 	/**
 	 * Materialize provider-level config headers for one outbound request.
 	 * Catalog inspection never executes command-backed values.

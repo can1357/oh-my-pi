@@ -155,7 +155,11 @@ export class SessionAccountPoolScope {
 					typeof optionsOrSessionId === "string" ? { sessionId: optionsOrSessionId } : (optionsOrSessionId ?? {});
 				const provider = typeof resolverTarget === "string" ? resolverTarget : resolverTarget.provider;
 				return createApiKeyResolver(
-					{ getApiKeyWithCredentialForProvider, authStorage: target.authStorage },
+					{
+						getApiKeyWithCredentialForProvider,
+						authStorage: target.authStorage,
+						getRequestRoute: (providerId, modelId) => target.getRequestRoute(providerId, modelId),
+					},
 					provider,
 					{
 						...options,
