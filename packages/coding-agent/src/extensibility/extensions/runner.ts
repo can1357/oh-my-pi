@@ -1756,11 +1756,12 @@ export class ExtensionRunner {
 	 * (see `readTranscriptPresentation`), or `"full"` when it throws or answers something else,
 	 * reporting its first such failure through {@link emitError}.
 	 */
-	getTranscriptPresenters(): TranscriptPresenter[] {
+	getTranscriptPresenters(subagentSessionId?: string): TranscriptPresenter[] {
 		if (!this.settings || !cfgExtensionTranscriptPresenters.get(this.settings)) return [];
 		const presenters: TranscriptPresenter[] = [];
 		for (const ext of this.#drawingExtensions()) {
-			for (const presenter of ext.transcriptPresenters) {
+			for (const { present: presenter, focusedSubagents } of ext.transcriptPresenters) {
+				if (subagentSessionId !== undefined && !focusedSubagents) continue;
 				let guarded = this.#guardedPresenters.get(presenter);
 				if (!guarded) {
 					let reported = false;
@@ -1768,9 +1769,9 @@ export class ExtensionRunner {
 						reported = true;
 						this.emitError({ extensionPath: ext.path, event: "transcript_presenter", ...failure });
 					};
-					guarded = block => {
+					guarded = (block, sessionId) => {
 						try {
-							const answer: unknown = presenter(block);
+							const answer: unknown = sessionId === undefined ? presenter(block) : presenter(block, sessionId);
 							const presentation = readTranscriptPresentation(answer);
 							if (presentation !== null) return presentation;
 							// An async presenter: nothing awaits its Promise, so a rejection must not go unhandled.
@@ -1790,7 +1791,8 @@ export class ExtensionRunner {
 					};
 					this.#guardedPresenters.set(presenter, guarded);
 				}
-				presenters.push(guarded);
+				const draw = guarded;
+				presenters.push(subagentSessionId === undefined ? draw : block => draw(block, subagentSessionId));
 			}
 		}
 		return presenters;

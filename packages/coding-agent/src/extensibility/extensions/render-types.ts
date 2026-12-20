@@ -191,7 +191,7 @@ export type TranscriptPresentation =
  * load order; the first answer other than `undefined` wins. A block the user expanded is always
  * drawn in full.
  */
-export type TranscriptPresenter = (block: TranscriptBlock) => TranscriptPresentation;
+export type TranscriptPresenter = (block: TranscriptBlock, subagentSessionId?: string) => TranscriptPresentation;
 
 export interface HookMessageRenderOptions {
 	/** Whether the view is expanded */

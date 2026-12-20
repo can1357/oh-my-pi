@@ -533,10 +533,18 @@ describe("extension transcript presenters", () => {
 		}
 	});
 
-	it("draws a focused subagent's transcript with stock cards, and the main presenters again on return", async () => {
-		// Regression guard: presenters (the main session's or the subagent's own) drawing a focused
-		// subagent's transcript, whose runs the main session's settle never sees.
-		await installExtensions(toolRows());
+	it("only runs opted-in main presenters on a focused child and restores main on return", async () => {
+		let focused: string | undefined;
+		await installExtensions(toolRows(), pi => {
+			pi.registerTranscriptPresenter(
+				(block, sessionId) => {
+					if (block.type !== "toolCall" || block.id !== "kid2") return;
+					focused = sessionId;
+					return { compact: { label: "Focused command" } };
+				},
+				{ focusedSubagents: true },
+			);
+		});
 		appendToolCall("main1", 10);
 		await startRendered();
 		expect(chat()).toContain("ROW-main1");
@@ -553,10 +561,12 @@ describe("extension transcript presenters", () => {
 				presenter(() => "hidden"),
 			);
 			appendToolCall("kid1", 10, child);
+			appendToolCall("kid2", 20, child);
 			// The view switches to the subagent, as focusing it does, and replays its transcript.
 			Object.defineProperty(mode, "viewSession", { configurable: true, get: () => child });
 			await mode.renderInitialMessages();
-			expectText(chat(), ["OUTPUT-kid1"], ["ROW-kid1"]);
+			expectText(chat(), ["OUTPUT-kid1", "Focused command"], ["ROW-kid1", "OUTPUT-kid2", "ROW-kid2"]);
+			expect(focused).toBe(child.sessionManager.getSessionId());
 
 			// Focus returns to the main session.
 			Reflect.deleteProperty(mode, "viewSession");

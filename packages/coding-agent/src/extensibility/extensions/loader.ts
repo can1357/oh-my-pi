@@ -322,20 +322,21 @@ class ConcreteExtensionAPI implements ExtensionAPI, IExtensionRuntime {
 		this.extension.assistantTextRenderers.push(renderer);
 	}
 
-	registerTranscriptPresenter(presenter: TranscriptPresenter): () => void {
+	registerTranscriptPresenter(presenter: TranscriptPresenter, options?: { focusedSubagents?: boolean }): () => void {
 		if (typeof presenter !== "function") {
 			throw new TypeError(
 				`registerTranscriptPresenter expects a function, got ${typeof presenter} (extension ${this.extension.path})`,
 			);
 		}
 		const presenters = this.extension.transcriptPresenters;
-		presenters.push(presenter);
+		const registration = { present: presenter, focusedSubagents: options?.focusedSubagents === true };
+		presenters.push(registration);
 		notifyTranscriptPresentersChanged();
 		let registered = true;
 		return () => {
 			if (!registered) return;
 			registered = false;
-			const index = presenters.indexOf(presenter);
+			const index = presenters.indexOf(registration);
 			if (index >= 0) presenters.splice(index, 1);
 			notifyTranscriptPresentersChanged();
 		};

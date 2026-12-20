@@ -245,7 +245,7 @@ pi.registerTranscriptPresenter(block => {
 ```
 
 - omp asks again when a block's data changes and whenever it rebuilds the transcript; call `ctx.ui.refreshTranscript(ids)` after your own state changes. Answer from the block and state keyed by its `id`, never per-run state. Presenters run while the transcript draws: keep them cheap.
-- Focused subagents, collab guests and transcript overlays (link browser, rewind, `/copy`) draw stock cards.
+- To include focused subagents pass `{ focusedSubagents: true }` to `registerTranscriptPresenter` and scope state by the callback's second argument (child session ID, undefined on main). Collab guests and transcript overlays draw stock cards.
 - Expanded blocks (`Ctrl+O`, Tern's toggle) always draw in full; display only, the session and model context are untouched. `block.args` and `block.result` are omp's live objects: read them, never mutate them.
 - Changing a block that already scrolled into terminal scrollback replays the whole scrollback once; avoid changing old blocks often.
 
