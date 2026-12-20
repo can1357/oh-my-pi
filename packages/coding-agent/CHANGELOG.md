@@ -18,6 +18,7 @@
 
 ### Fixed
 
+- A snapcompact archive redrawn for the model reading it (after a switch to a model that reads another frame shape, or to Claude reading a GPT archive without its reasoning) now sends every frame that model's request budget allows, instead of dropping frames past 3 MB: a 26-frame GPT-6.3 Astra archive reached the model with only its newest 16 ([#23689](https://github.com/can1357/oh-my-pi/pull/23689) by [@materemias](https://github.com/materemias))
 - Fixed new sessions failing to start on Bun 1.5.0 with a missing `streamSimple` export from the legacy Pi compatibility module.
 - In Tern, a chat woken from hibernation keeps showing its conversation until it is back, instead of switching to an empty chat with only the welcome card while omp loads.
 - A command that writes into a file or pipe instead of printing (`cmd > build.log`, `cmd | tail`) now shows that output live, under the file's name, on its bash card and in a wait card's job console, instead of "No output yet". This also covers a finished background job that printed nothing itself, where the "(no output)" notice used to show, in the jobs sheet too.
