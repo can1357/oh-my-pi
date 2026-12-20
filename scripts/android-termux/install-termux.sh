@@ -22,6 +22,18 @@ APP_DIR="${OMP_DIR}/app"
 LAUNCH_DIR="${OMP_DIR}/.dev-cwd"
 mkdir -p "$BIN_DIR" "$APP_DIR" "$LAUNCH_DIR"
 
+TMP_BUN=""
+TMP_NODE=""
+cleanup() {
+  if [ -n "$TMP_BUN" ]; then
+    rm -f "$TMP_BUN"
+  fi
+  if [ -n "$TMP_NODE" ]; then
+    rm -f "$TMP_NODE"
+  fi
+}
+trap cleanup EXIT HUP INT TERM
+
 BUN_XZ="$(ls "$ARTIFACT_DIR"/bun-v*-android-arm64.xz 2>/dev/null | head -n 1 || true)"
 BUN_RAW="$(ls "$ARTIFACT_DIR"/bun-v*-android-arm64 2>/dev/null | head -n 1 || true)"
 NODE_XZ="${ARTIFACT_DIR}/pi_natives.android-arm64.node.xz"
@@ -57,20 +69,26 @@ if [ -f "${ARTIFACT_DIR}/SHA256SUMS.txt" ]; then
 fi
 
 echo "=== [1/5] Installing bun -> ${BIN_DIR}/bun ==="
+TMP_BUN="${BIN_DIR}/.bun.tmp.$$"
 if [ -n "$BUN_XZ" ]; then
-  xz -dc "$BUN_XZ" > "${BIN_DIR}/bun"
+  xz -dc "$BUN_XZ" > "$TMP_BUN"
 else
-  cp "$BUN_RAW" "${BIN_DIR}/bun"
+  cp "$BUN_RAW" "$TMP_BUN"
 fi
-chmod 755 "${BIN_DIR}/bun"
+chmod 755 "$TMP_BUN"
+mv -f "$TMP_BUN" "${BIN_DIR}/bun"
+TMP_BUN=""
 
 echo "=== [2/5] Installing pi_natives.android-arm64.node -> ${NATIVES_VERSION_DIR}/ ==="
+TMP_NODE="${NATIVES_VERSION_DIR}/.pi_natives.android-arm64.node.tmp.$$"
 if [ -f "$NODE_XZ" ]; then
-  xz -dc "$NODE_XZ" > "${NATIVES_VERSION_DIR}/pi_natives.android-arm64.node"
+  xz -dc "$NODE_XZ" > "$TMP_NODE"
 else
-  cp "$NODE_RAW" "${NATIVES_VERSION_DIR}/pi_natives.android-arm64.node"
+  cp "$NODE_RAW" "$TMP_NODE"
 fi
-chmod 755 "${NATIVES_VERSION_DIR}/pi_natives.android-arm64.node"
+chmod 755 "$TMP_NODE"
+mv -f "$TMP_NODE" "${NATIVES_VERSION_DIR}/pi_natives.android-arm64.node"
+TMP_NODE=""
 
 echo "=== [3/5] Unpacking $(basename "$BUNDLE_TAR") -> ${APP_DIR}/ ==="
 rm -rf "${APP_DIR}/omp_js_bundle"

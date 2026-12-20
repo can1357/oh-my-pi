@@ -444,44 +444,42 @@ pub use desktop_impl::*;
 
 #[cfg(target_os = "android")]
 mod android_impl {
-	use std::io::Write;
-	use std::process::{Command, Stdio};
 	use napi::{JsString, bindgen_prelude::*};
 	use napi_derive::napi;
-	use crate::{js, task};
 
+	use crate::task;
+
+	const ANDROID_CLIPBOARD_UNAVAILABLE: &str =
+		"Native clipboard is unavailable on Android; use termux-api";
+
+	/// Clipboard image payload encoded as PNG bytes.
 	#[napi(object)]
-	pub struct ClipboardImage { pub data: Uint8Array, pub mime_type: String }
-
-	#[napi]
-	pub fn copy_to_clipboard(text: JsString) -> Result<()> {
-		let text = js::utf8(text)?;
-		let mut child = Command::new("termux-clipboard-set")
-			.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::piped())
-			.spawn().map_err(|e| Error::from_reason(format!("termux-clipboard-set spawn: {e}")))?;
-		if let Some(mut s) = child.stdin.take() {
-			s.write_all(text.as_bytes()).map_err(|e| Error::from_reason(format!("stdin: {e}")))?;
-		}
-		let out = child.wait_with_output().map_err(|e| Error::from_reason(format!("wait: {e}")))?;
-		if !out.status.success() {
-			return Err(Error::from_reason(String::from_utf8_lossy(&out.stderr).into_owned()));
-		}
-		Ok(())
+	pub struct ClipboardImage {
+		/// PNG-encoded image bytes.
+		pub data:      Uint8Array,
+		/// MIME type for the encoded image payload.
+		pub mime_type: String,
 	}
 
+	/// Android has no in-process native clipboard API; Termux sessions use the
+	/// bounded asynchronous `termux-clipboard-set` path in JS rather than
+	/// blocking the JS thread here.
+	#[napi]
+	pub fn copy_to_clipboard(text: JsString) -> Result<()> {
+		let _ = text;
+		Err(Error::from_reason(ANDROID_CLIPBOARD_UNAVAILABLE))
+	}
+
+	/// Android has no in-process native clipboard API; Termux sessions read
+	/// clipboard text through the bounded `termux-clipboard-get` path in JS.
 	#[napi]
 	pub fn read_text_from_clipboard() -> task::Promise<Option<String>> {
 		task::blocking("clipboard.read_text", (), move |_| -> Result<Option<String>> {
-			let out = Command::new("termux-clipboard-get")
-				.output().map_err(|e| Error::from_reason(format!("termux-clipboard-get: {e}")))?;
-			if !out.status.success() {
-				return Err(Error::from_reason(String::from_utf8_lossy(&out.stderr).into_owned()));
-			}
-			let s = String::from_utf8_lossy(&out.stdout).into_owned();
-			Ok(if s.is_empty() { None } else { Some(s) })
+			Err(Error::from_reason(ANDROID_CLIPBOARD_UNAVAILABLE))
 		})
 	}
 
+	/// Read an image from the system clipboard (unsupported on Android).
 	#[napi]
 	pub fn read_image_from_clipboard() -> task::Promise<Option<ClipboardImage>> {
 		task::blocking("clipboard.read_image", (), move |_| Ok(None))
