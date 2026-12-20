@@ -123,8 +123,16 @@ export class GenerationUnit implements ModuleUnit {
 
 	async attach(tunnel: ModuleTunnel, channel?: string): Promise<void> {
 		while (this.#transfer) await this.#transfer;
+		if (tunnel.closed) return;
 		if (this.#ended || this.#stopping) throw new Error("Daemon unit stopped");
 		await this.#owner.attach(this.#request.unitId, tunnel, channel);
+	}
+
+	/** Retry a refused barrier when its participants change, not on each call or ACK. */
+	disconnected(worker: ApplicationGeneration): void {
+		if (worker !== this.#owner || !this.#anchor || this.#ended || this.#stopping) return;
+		if (this.#transfer) void this.#transfer.then(() => this.migrate());
+		else this.migrate();
 	}
 
 	released(client: ModuleClient): void {

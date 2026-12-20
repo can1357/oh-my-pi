@@ -25,6 +25,8 @@ export interface ModuleClient {
 /** Daemon side of an attached tunnel. */
 export interface ModuleTunnel {
 	readonly client: ModuleClient;
+	/** A public connection can disconnect while its unit waits for a new owner. */
+	readonly closed?: boolean;
 	send(data: string | Uint8Array): boolean;
 	drained(): Promise<void>;
 	/** Call once, synchronously inside `attach`; bytes received earlier are buffered. */

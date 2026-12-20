@@ -13,6 +13,7 @@ import * as path from "node:path";
 import { IpcConnection, TouchOwner, TouchSession } from "@oh-my-pi/pi-natives";
 import { getSessionsDir, TempDir } from "@oh-my-pi/pi-utils";
 import { daemonClient, probeDaemon } from "../../src/daemon/client";
+import { GENERATION_PROTOCOL } from "../../src/daemon/generation-protocol";
 import { DaemonMutex } from "../../src/daemon/modules/mutex";
 import { DaemonProviderSlots, PROVIDER_SLOTS_KIND } from "../../src/daemon/modules/provider-slots";
 import { daemonEndpoint, daemonTokenPath, daemonTouchEndpoint, unitLogDir } from "../../src/daemon/paths";
@@ -22,16 +23,18 @@ import {
 	type DaemonClient,
 	type DaemonHello,
 	GLOBAL_SCOPE,
+	parseDaemonBuild,
 	type UnitSnapshot,
 } from "../../src/daemon/protocol";
 import { openDaemonTouch } from "../../src/daemon/touch-client";
 import { tryAcquireSessionLease } from "../../src/session/lease-client";
 import { SESSION_LEASES_KIND } from "../../src/session/move-control";
 import { resolveCliEntryCmd } from "../../src/subprocess/worker-client";
-import { IsolatedDaemon, isAlive, waitFor } from "../fixtures/daemon-harness";
+import { daemonLockHeld, IsolatedDaemon, isAlive, waitFor } from "../fixtures/daemon-harness";
 import { touchFrame } from "../fixtures/touch-wire";
 import { initWorktreeFixture } from "../helpers/git-worktree";
 import { rejectionOf } from "../helpers/rejection";
+import { currentGeneration } from "../mcp-host/reexec-support";
 
 let harness: IsolatedDaemon;
 
@@ -280,6 +283,11 @@ describe.skipIf(process.platform === "win32")("rolling daemon upgrade", () => {
 			expect(await client.request({ op: "ping" })).toEqual({ pid: before.pid, build: before.build });
 			release();
 			expect(await rolling).toEqual({ reexec: false, reason: "failed" });
+			// A version bump in a malformed inventory must not authorize a full restart.
+			const caps = { ...client.welcome.caps, mcp: client.welcome.caps.mcp + 1, speech: null };
+			const ready = { type: "ready", protocol: GENERATION_PROTOCOL, build: "999.0.0+1", caps };
+			await Bun.write(entry, `process.send(${JSON.stringify(ready)});`);
+			expect(await candidate.request({ op: "upgrade" })).toEqual({ reexec: false, reason: "failed" });
 			const after = await probeDaemon();
 			try {
 				expect(after?.welcome.daemon).toEqual(before);
@@ -292,6 +300,85 @@ describe.skipIf(process.platform === "win32")("rolling daemon upgrade", () => {
 			candidate.close();
 		}
 	}, 30_000);
+
+	it("defers a module protocol bump until managed work is gone, then serves the new capabilities", async () => {
+		const owner = await daemonClient("startup-only");
+		const before = owner.welcome;
+		harness.track(before.daemon.pid);
+		const entry = path.join(harness.dir, "new-install.ts");
+		const source = (file: string) => JSON.stringify(path.resolve(import.meta.dir, file));
+		// Re-enter the same install for the readiness probe, supervisor and its first worker.
+		await Bun.write(
+			entry,
+			`import { declareWorkerHostEntry } from ${source("../../../utils/src/worker-host.ts")};
+			import { DAEMON_GENERATION_ARG } from ${source("../../src/cli/worker-selectors.ts")};
+			import { daemonBuildId } from ${source("../../src/daemon/build.ts")};
+			import { runDaemonGeneration } from ${source("../../src/daemon/generation-worker.ts")};
+			import { mcpModule } from ${source("../../src/daemon/modules/mcp.ts")};
+			import { DAEMON_WORKER_ARG } from ${source("../../src/daemon/protocol.ts")};
+			import { startDaemonFromEnvironment } from ${source("../../src/daemon/server.ts")};
+			declareWorkerHostEntry();
+			mcpModule.version++;
+			if (process.argv.includes(DAEMON_GENERATION_ARG)) await runDaemonGeneration();
+			else if (process.argv.includes(DAEMON_WORKER_ARG)) await startDaemonFromEnvironment();
+			else process.stdout.write(daemonBuildId());`,
+		);
+		const newerTime = new Date(parseDaemonBuild(before.daemon.build).stamp / 1000 + 10_000);
+		await fs.utimes(entry, newerTime, newerTime);
+		const build = await Bun.$`${process.execPath} ${entry}`.text();
+		const newer = await wireClient(build, process.pid, [process.execPath, entry]);
+		try {
+			const unit = await openUnit(owner, "held", "exec sleep 600", false);
+			const upgrade = { op: "upgrade", keepConnection: true };
+			expect(await newer.request(upgrade)).toEqual({ reexec: false, reason: "busy" });
+			expect(await byId(owner, unit.id)).toMatchObject({ leases: 1, state: "running", pids: unit.pids });
+			await owner.request({ op: "stop", unit: unit.id, timeoutMs: 5_000 });
+			owner.close();
+			await waitFor(async () => {
+				const result = (await newer.request({ op: "describe", unit: unit.id })) as { unit: UnitSnapshot };
+				return result.unit.leases === 0;
+			}, "the process lease to end");
+			expect(await newer.request(upgrade)).toEqual({ reexec: true });
+			await newer.closed;
+			const after = await waitFor(() => probeDaemon(), "the replacement supervisor to answer");
+			try {
+				expect(after.welcome.daemon).toMatchObject({ pid: before.daemon.pid, build });
+				expect(after.welcome.caps.mcp).toBe(before.caps.mcp + 1);
+			} finally {
+				after.close();
+			}
+		} finally {
+			owner.close();
+			newer.close();
+		}
+	}, 30_000);
+
+	it("releases the daemon lock when a dead generation's executable has been pruned", async () => {
+		harness.track((await daemonClient()).welcome.daemon.pid);
+		const [runtime, ...args] = resolveCliEntryCmd();
+		const executable = path.join(harness.dir, "versioned-bun");
+		await fs.symlink(runtime, executable);
+		const newer = await wireClient("999.0.0+1", process.pid, [executable, ...args]);
+		try {
+			expect(await newer.request({ op: "upgrade" })).toEqual({ reexec: true });
+			await newer.closed;
+			const active = await currentGeneration(harness);
+			await fs.unlink(executable);
+			process.kill(active.generationPid, "SIGKILL");
+			await waitFor(() => !daemonLockHeld(), "the unavailable supervisor to step aside");
+			const replacement = await daemonClient("startup-only");
+			try {
+				const ping = await replacement.request({ op: "ping" });
+				harness.track(ping.pid);
+				expect(ping.pid).not.toBe(active.pid);
+			} finally {
+				replacement.close();
+			}
+		} finally {
+			newer.close();
+		}
+	}, 30_000);
+
 	it("keeps a tool writer connected and snapshots writes on both sides of an upgrade", async () => {
 		using temp = TempDir.createSync("omp-touch-upgrade-");
 		const { cwd } = await initWorktreeFixture(temp, []);

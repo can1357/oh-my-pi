@@ -6,7 +6,12 @@ import { MUTEX_KIND } from "@oh-my-pi/pi-coding-agent/daemon/modules/mutex";
 import { daemonTokenPath, daemonTouchEndpoint } from "@oh-my-pi/pi-coding-agent/daemon/paths";
 import { type DaemonClient, GLOBAL_SCOPE, type UnitSnapshot } from "@oh-my-pi/pi-coding-agent/daemon/protocol";
 import { holdSharedMcp } from "@oh-my-pi/pi-coding-agent/mcp/host/access";
-import { MCP_DRAIN_METHOD, MCP_MODULE_KIND } from "@oh-my-pi/pi-coding-agent/mcp/host/contract";
+import {
+	MCP_DRAIN_METHOD,
+	MCP_MODULE_KIND,
+	MCP_RESTART_METHOD,
+	MCP_RESUME_METHOD,
+} from "@oh-my-pi/pi-coding-agent/mcp/host/contract";
 import { disposeLocalMcpHost } from "@oh-my-pi/pi-coding-agent/mcp/host/local";
 import { MCPManager } from "@oh-my-pi/pi-coding-agent/mcp/manager";
 import type { MCPTool } from "@oh-my-pi/pi-coding-agent/mcp/tool-bridge";
@@ -190,6 +195,36 @@ describe.skipIf(process.platform === "win32")("MCP across rolling daemon upgrade
 	);
 
 	it(
+		"keeps serving a legacy client until it disconnects, then retires the old generation",
+		async () => {
+			const manager = openManager();
+			const daemon = await daemonClient();
+			const first = await currentGeneration(harness);
+			await manager.connectServers({ [LEGACY]: CONFIGS[LEGACY] }, {});
+			await manager.waitForStartup(0);
+			const before = await call<LegacyServerState>(LEGACY, STATE_TOOL);
+			const [unit] = await mcpUnits(daemon);
+			const old = linkOver(await daemon.attach(unit.id));
+			try {
+				await upgradeDaemon(harness, first);
+				const drain = await old.next(message => message.method === MCP_DRAIN_METHOD, "legacy drain");
+				old.raw({ jsonrpc: "2.0", id: drain.id, error: { code: -32601, message: "Method not found" } });
+				await old.next(message => message.method === MCP_RESUME_METHOD, "resume after refusal");
+				const reply = await old.call("still-open", "tools/call", { name: STATE_TOOL, arguments: {} });
+				expect(reply.result).toMatchObject({
+					content: [{ type: "text", text: JSON.stringify({ ...before, calls: 2 }) }],
+				});
+				expect(isAlive(first.generationPid)).toBe(true);
+			} finally {
+				old.disconnect();
+			}
+			await waitFor(() => !isAlive(first.generationPid), "legacy client's generation to retire");
+			expect(await call<LegacyServerState>(LEGACY, STATE_TOOL)).toEqual({ ...before, calls: 3 });
+		},
+		UPGRADE_TEST_TIMEOUT_MS,
+	);
+
+	it(
 		"serves queued work on the same session when a touch route opens during drain",
 		async () => {
 			const manager = openManager();
@@ -209,6 +244,15 @@ describe.skipIf(process.platform === "win32")("MCP across rolling daemon upgrade
 				await upgradeDaemon(harness, first);
 				const drain = await observer.next(message => message.method === MCP_DRAIN_METHOD, "drain request");
 				const route = await owner.open("late writer");
+				// Neither the call nor a fire-and-forget restart should reach the new owner.
+				// A later cancellation cannot undo a restart, even if it races the call.
+				const abandoned = await daemon.attach(unit.id);
+				const link = linkOver(abandoned);
+				link.request("abandoned", "tools/call", { name: STATE_TOOL, arguments: {} });
+				link.notify(MCP_RESTART_METHOD);
+				await abandoned.drained();
+				abandoned.close();
+				await waitFor(() => link.closed, "abandoned attachment to close");
 				const queued = call<LegacyServerState>(LEGACY, STATE_TOOL);
 				expect(isAlive(first.generationPid)).toBe(true);
 				observer.raw({ jsonrpc: "2.0", id: drain.id, result: true });

@@ -6,7 +6,7 @@ import { daemonClient } from "@oh-my-pi/pi-coding-agent/daemon/client";
 import { decodeMessage, encodeMessage, FrameDecoder } from "@oh-my-pi/pi-coding-agent/daemon/modules/speech-frames";
 import { daemonDbPath } from "@oh-my-pi/pi-coding-agent/daemon/paths";
 import { readStoredUnits } from "@oh-my-pi/pi-coding-agent/daemon/store";
-import { holdSharedMcp } from "@oh-my-pi/pi-coding-agent/mcp/host/access";
+import { holdSharedMcp, mcpHostAccess } from "@oh-my-pi/pi-coding-agent/mcp/host/access";
 import {
 	MCP_DRAIN_METHOD,
 	MCP_MODULE_KIND,
@@ -15,7 +15,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/mcp/host/contract";
 import { disposeLocalMcpHost } from "@oh-my-pi/pi-coding-agent/mcp/host/local";
 import { MCPManager } from "@oh-my-pi/pi-coding-agent/mcp/manager";
-import { MCP_PROTOCOL_VERSION } from "@oh-my-pi/pi-coding-agent/mcp/protocol";
+import { MCP_PROTOCOL_VERSION, MCP_SUBSCRIPTION_ACKNOWLEDGED, MCPMeta } from "@oh-my-pi/pi-coding-agent/mcp/protocol";
 import type { MCPTool } from "@oh-my-pi/pi-coding-agent/mcp/tool-bridge";
 import { resolveCliEntryCmd } from "@oh-my-pi/pi-coding-agent/subprocess/worker-client";
 import { ToolAbortError } from "@oh-my-pi/pi-coding-agent/tools/tool-errors";
@@ -25,13 +25,14 @@ import { rejectionOf } from "../helpers/rejection";
 import { withEnv } from "../helpers/Ucodingagen4";
 import { currentGeneration, leasedUnits, requestUpgrade, upgradeDaemon } from "./reexec-support";
 import { linkOver } from "./scripted";
+import { httpSpec } from "./upstream-support";
 
 const noCtx = {} as Parameters<MCPTool["execute"]>[3];
 const encoder = new TextEncoder();
 const tool = { name: "count", description: "Count calls", inputSchema: { type: "object" } };
 
 /** One origin serving modern HTTP, handshake-era Streamable HTTP and a legacy event stream. */
-function serve() {
+function serve(listen?: (id: unknown) => Response) {
 	const token = crypto.randomUUID();
 	const urlKey = crypto.randomUUID();
 	const sessions = new Map<string, ReadableStreamDefaultController<Uint8Array>>();
@@ -81,8 +82,10 @@ function serve() {
 			}
 			if (method === "server/discover") {
 				if (pathname !== "/modern") return new Response(null, { status: 405 });
-				return reply({ supportedVersions: [MCP_PROTOCOL_VERSION], capabilities: { tools: {} } });
+				const tools = listen ? { listChanged: true } : {};
+				return reply({ supportedVersions: [MCP_PROTOCOL_VERSION], capabilities: { tools } });
 			}
+			if (method === "subscriptions/listen" && listen) return listen(id);
 			if (method === "initialize") {
 				const key = stream ? pathname : crypto.randomUUID();
 				initializes.push(key);
@@ -147,6 +150,29 @@ it("never asks an older daemon to persist remote credentials", () => {
 	}
 });
 
+it("accepts an upgrade with idle HTTP and SSE clients still attached", async () => {
+	await using harness = await IsolatedDaemon.running();
+	const daemon = await daemonClient();
+	const pid = daemon.welcome.daemon.pid;
+	const fixture = serve();
+	const shared = holdSharedMcp(true);
+	const manager = new MCPManager(harness.dir);
+	try {
+		const { http, sse } = fixture.configs;
+		await manager.connectServers({ http, sse }, {});
+		expect((await manager.waitForStartup(0)).connected.sort()).toEqual(["http", "sse"]);
+		await leasedUnits(daemon, 2);
+		expect(await requestUpgrade(resolveCliEntryCmd())).toEqual({ reexec: true });
+		if (process.platform === "win32") await waitFor(() => !isAlive(pid), "Windows daemon to exit after drain");
+		else expect((await currentGeneration(harness)).pid).toBe(pid);
+	} finally {
+		await manager.disconnectAll();
+		shared.release();
+		await disposeLocalMcpHost();
+		await fixture.server.stop(true);
+	}
+}, 30_000);
+
 describe.skipIf(process.platform === "win32")("remote MCP across rolling daemon upgrades", () => {
 	it("refuses an incompatible resume without returning parked credentials", async () => {
 		const [application, ...args] = resolveCliEntryCmd();
@@ -173,6 +199,57 @@ describe.skipIf(process.platform === "win32")("remote MCP across rolling daemon 
 			await child.exited;
 		}
 	});
+
+	it("delivers tool changes after the generation retries a listen that received HTTP 503", async () => {
+		await using harness = await IsolatedDaemon.running();
+		let attempts = 0;
+		const fixture = serve(id => {
+			if (++attempts === 1) return new Response(null, { status: 503 });
+			const _meta = { [MCPMeta.subscriptionId]: id };
+			const frames = [
+				{
+					jsonrpc: "2.0",
+					method: MCP_SUBSCRIPTION_ACKNOWLEDGED,
+					params: { notifications: { toolsListChanged: true }, _meta },
+				},
+				{ jsonrpc: "2.0", method: "notifications/tools/list_changed", params: { _meta } },
+			];
+			return new Response(frames.map(frame => `data: ${JSON.stringify(frame)}\n\n`).join(""), {
+				headers: { "Content-Type": "text/event-stream" },
+			});
+		});
+		const shared = holdSharedMcp(true);
+		try {
+			const { url, headers } = fixture.configs.modern;
+			const access = await mcpHostAccess();
+			expect(access.shared).toBe(true);
+			const attachment = await access.attach({
+				spec: httpSpec(url, headers),
+				era: "modern",
+				name: "changes",
+				instance: "changes",
+				idleMs: 0,
+			});
+			try {
+				const link = linkOver(attachment.tunnel);
+				link.request("watch", "subscriptions/listen", { notifications: { toolsListChanged: true } });
+				await link.call(1, "tools/list");
+				harness.track(workerPid());
+				await waitFor(() => attempts >= 2, "a replacement listen after HTTP 503");
+				const change = await link.next(
+					message => message.method === "notifications/tools/list_changed",
+					"tool change",
+				);
+				expect(change.params).toMatchObject({ _meta: { [MCPMeta.subscriptionId]: "watch" } });
+			} finally {
+				attachment.tunnel.close();
+				attachment.release();
+			}
+		} finally {
+			shared.release();
+			await fixture.server.stop(true);
+		}
+	}, 30_000);
 
 	it("uses the daemon's proxy for both discovery and tool calls", async () => {
 		const fixture = serve();

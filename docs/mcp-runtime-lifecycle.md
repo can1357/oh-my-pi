@@ -113,9 +113,11 @@ Identity (`mcpIdentity`): for stdio the command, arguments, working directory, d
 
 On Unix, a supervisor keeps the socket, leases and subprocess pipes open during upgrades. Once the new build is ready it accepts new work, even while a tool is running on an earlier build. If startup fails, the previous build continues serving.
 
-Each MCP unit switches separately after its outstanding calls finish and its clients acknowledge delivery. Calls queued on that unit keep their deadlines and cancellation signals. A unit that cannot switch stays on its current build. The host never replays a tool call that may already have run.
+Each MCP unit switches separately after its outstanding calls finish and its clients acknowledge delivery. Calls queued on that unit keep their deadlines and cancellation signals. If an idle client does not acknowledge or an older client cannot pause requests, the unit resumes on its current build. It can switch when that client disconnects. A successful handoff reconnects clients to the existing session without probing a second one. The host never replays a tool call that may already have run.
 
-Stdio servers keep their pipes. Existing HTTP and SSE sessions stay on their shared worker; new connections use the new build's worker. Earlier builds exit when their last units and requests finish. The supervisor itself updates on the next daemon restart. Windows still restarts the daemon to upgrade.
+Stdio servers keep their pipes. Existing HTTP and SSE sessions stay on their shared worker; new connections use the new build's worker. Earlier builds exit when their last units and requests finish.
+
+A module version change requires a full daemon restart, which waits until the daemon has no work to preserve. If the active build crashes and cannot relaunch, the daemon shuts down so a client can start its installed build. Windows still restarts the daemon to upgrade.
 
 ### Where the host runs
 

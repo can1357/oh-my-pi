@@ -633,8 +633,8 @@ interface LegacyListen {
 interface UriHold {
 	/** Subscriptions, open or still opening, that list the URI. */
 	holders: number;
-	state: "pending" | "subscribed" | "failed";
-	/** Settles with the server's answer to the subscribe. */
+	subscribed: boolean;
+	/** Waits out any preceding unsubscribe before accepting a new subscribe. */
 	ready: Promise<void>;
 }
 
@@ -806,38 +806,47 @@ class LegacyPeer implements McpPeer {
 	#hold(uri: string): UriHold {
 		let hold = this.#subscribed.get(uri);
 		if (!hold) {
-			const ready = Promise.withResolvers<void>();
-			// Whoever holds the URI awaits this; a subscribe nobody waits for any more must not surface as unhandled.
-			void ready.promise.catch(() => {});
-			const requested: UriHold = { holders: 0, state: "pending", ready: ready.promise };
-			void this.#wire.call("resources/subscribe", { uri }).then(
-				() => {
-					requested.state = "subscribed";
-					// Everyone who wanted it left while the server was answering.
-					if (requested.holders === 0) this.#unsubscribe(uri, requested);
-					ready.resolve();
-				},
-				error => {
-					requested.state = "failed";
-					if (this.#subscribed.get(uri) === requested) this.#subscribed.delete(uri);
-					ready.reject(error);
-				},
-			);
-			this.#subscribed.set(uri, requested);
-			hold = requested;
+			hold = { holders: 0, subscribed: false, ready: this.#subscribe(uri) };
+			this.#subscribed.set(uri, hold);
 		}
 		hold.holders++;
 		return hold;
 	}
 
-	/** Drop one hold; the last one on an accepted subscribe unsubscribes upstream. */
-	#release(uri: string, hold: UriHold): void {
-		if (--hold.holders === 0 && hold.state === "subscribed") this.#unsubscribe(uri, hold);
+	async #subscribe(uri: string): Promise<void> {
+		try {
+			await this.#wire.call("resources/subscribe", { uri });
+		} catch (error) {
+			this.#subscribed.delete(uri);
+			throw error;
+		}
+		const hold = this.#subscribed.get(uri);
+		if (!hold) throw this.#wire.lost();
+		if (hold.holders === 0) this.unsubscribe(uri);
+		else hold.subscribed = true;
 	}
 
-	#unsubscribe(uri: string, hold: UriHold): void {
-		if (this.#subscribed.get(uri) === hold) this.#subscribed.delete(uri);
-		if (this.#wire.upstream.connected) void this.#wire.call("resources/unsubscribe", { uri }).catch(() => {});
+	/** Drop one hold; the last one on an accepted subscribe unsubscribes upstream. */
+	#release(uri: string, hold: UriHold): void {
+		if (--hold.holders === 0 && hold.subscribed) this.unsubscribe(uri);
+	}
+
+	/** A retained session can acquire new listeners before the server finishes removing the old ones. */
+	unsubscribe(uri: string): void {
+		if (!this.#wire.upstream.connected) {
+			this.#subscribed.delete(uri);
+			return;
+		}
+		const settled = () => {
+			if (next.holders > 0) return this.#subscribe(uri);
+			this.#subscribed.delete(uri);
+		};
+		const next: UriHold = {
+			holders: 0,
+			subscribed: false,
+			ready: this.#wire.call("resources/unsubscribe", { uri }).then(settled, settled),
+		};
+		this.#subscribed.set(uri, next);
 	}
 
 	async close(reason: string): Promise<void> {
@@ -1134,7 +1143,7 @@ export const mcpUpstreams: McpUpstreams = {
 		const peer = new LegacyPeer(wire, session, earlier);
 		upstream.adopt(child, position);
 		for (const uri of Array.isArray(saved.subscribed) ? saved.subscribed : []) {
-			if (typeof uri === "string") void wire.call("resources/unsubscribe", { uri }).catch(() => {});
+			if (typeof uri === "string") peer.unsubscribe(uri);
 		}
 		return peer;
 	},

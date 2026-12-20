@@ -3,6 +3,8 @@ import { isRecord } from "@oh-my-pi/pi-utils";
 import { MCPTransportError } from "@oh-my-pi/pi-coding-agent/mcp/errors";
 import {
 	decodeHostError,
+	encodeJsonLine,
+	MCP_COMMIT_METHOD,
 	MCP_DRAIN_METHOD,
 	MCP_HOST_ERROR_CODE,
 	MCP_RESTART_METHOD,
@@ -108,7 +110,54 @@ describe("McpEndpoint upstream lifecycle", () => {
 		expect((await link.response(1)).result).toMatchObject({ value: 7 });
 	});
 
-	it("defers an upgrade for a busy older link but accepts its ordered refusal when idle", async () => {
+	it("resumes acknowledged readers when an idle reader stalls, without cancelling another link's call", async () => {
+		vi.useFakeTimers();
+		const endpoint = unit();
+		const active = attachLink(endpoint);
+		const ready = attachLink(endpoint);
+		const stalled = attachLink(endpoint);
+		const result = Promise.withResolvers<Record<string, unknown>>();
+		upstreams.handler = (method, params) =>
+			method === "tools/call" && params.name === "held" ? result.promise : undefined;
+		active.request(1, "tools/call", { name: "held" });
+		await callsUpstream(1);
+
+		const drain = rejectionOf(endpoint.beginUpgrade(new AbortController().signal));
+		const request = await ready.next(message => message.method === MCP_DRAIN_METHOD, "drain");
+		ready.raw({ jsonrpc: "2.0", id: request.id, result: true });
+		await settle();
+		vi.advanceTimersByTime(5_000);
+		expect(await drain).toBeInstanceOf(Error);
+		expect((await ready.next(message => message.method === MCP_RESUME_METHOD, "resume")).params).toEqual({
+			requestId: request.id,
+		});
+		expect(stalled.named(MCP_RESUME_METHOD)).toHaveLength(1);
+		expect((await ready.call(2, "tools/call", { name: "alpha" })).result).toMatchObject({ resultType: "complete" });
+		result.resolve({ value: 7 });
+		expect((await active.response(1)).result).toMatchObject({ value: 7 });
+	});
+
+	it("starts the delivery deadline only after a request crossing the drain has finished", async () => {
+		vi.useFakeTimers();
+		const endpoint = unit();
+		const link = attachLink(endpoint);
+		const result = Promise.withResolvers<Record<string, unknown>>();
+		upstreams.handler = method => (method === "tools/call" ? result.promise : undefined);
+		const drain = rejectionOf(endpoint.beginUpgrade(new AbortController().signal));
+		link.request(1, "tools/call", { name: "held" });
+		await callsUpstream(1);
+		vi.advanceTimersByTime(60_000);
+		await settle();
+		expect(link.named(MCP_RESUME_METHOD)).toEqual([]);
+
+		result.resolve({ value: 7 });
+		expect((await link.response(1)).result).toMatchObject({ value: 7 });
+		vi.advanceTimersByTime(5_000);
+		expect(await drain).toBeInstanceOf(Error);
+		expect(link.named(MCP_RESUME_METHOD)).toHaveLength(1);
+	});
+
+	it("keeps serving an older link across a drain refusal, even when idle at the barrier", async () => {
 		const endpoint = unit();
 		const link = attachLink(endpoint);
 		scriptCrashAndSlow();
@@ -127,11 +176,75 @@ describe("McpEndpoint upstream lifecycle", () => {
 		link.notify("notifications/cancelled", { requestId: 1 });
 		await until(() => upstreams.last.aborted.includes("tools/call"), "call cancellation");
 		link.clear();
-		const idle = endpoint.beginUpgrade(signal);
+		const idle = rejectionOf(endpoint.beginUpgrade(signal));
 		await refuse();
-		await idle;
-		expect((await link.call(2, "tools/call", { name: "late" })).error).toBeDefined();
-		expect(upstreams.last.count("tools/call")).toBe(1);
+		link.request(2, "tools/call", { name: "alpha" });
+		expect(await idle).toBeInstanceOf(Error);
+		expect((await link.response(2)).result).toMatchObject({ resultType: "complete" });
+		expect(upstreams.last.count("tools/call")).toBe(2);
+	});
+
+	it("keeps a drained HTTP peer parked without reporting outstanding work to a restarting daemon", async () => {
+		vi.useFakeTimers();
+		const endpoint = scriptedEndpoint({
+			store,
+			upstreams,
+			spec: { transport: "http", url: "https://example.com/mcp", headers: {}, timeoutMs: 0 },
+			idleMs: 20,
+		});
+		endpoints.push(endpoint);
+		const link = attachLink(endpoint);
+		await link.call(1, "tools/call", { name: "alpha" });
+		await until(() => !endpoint.busy(), "idle remote peer");
+		const drain = endpoint.beginUpgrade(new AbortController().signal);
+		const request = await link.next(message => message.method === MCP_DRAIN_METHOD, "drain");
+		link.raw({ jsonrpc: "2.0", id: request.id, result: true });
+		await drain;
+		vi.advanceTimersByTime(60_000);
+		await settle();
+		expect(endpoint.busy()).toBe(false);
+		expect(upstreams.last.gone).toBe(false);
+		link.clear();
+		endpoint.cancelUpgrade();
+		vi.advanceTimersByTime(20);
+		await link.status({ state: "idle", links: 1 });
+		expect(upstreams.last.gone).toBe(true);
+	});
+
+	it("delivers the matching commit before closing even when tunnel credit has not returned", async () => {
+		const endpoint = unit();
+		const other = attachLink(endpoint);
+		const credit = Promise.withResolvers<void>();
+		const writes: unknown[] = [];
+		let receive!: (chunk: Uint8Array) => void;
+		let requestId: unknown;
+		endpoint.attach({
+			client: { connectionId: "reader", pid: process.pid, build: "test" },
+			start(onData) {
+				receive = onData;
+			},
+			send(data) {
+				const message: Message = JSON.parse(typeof data === "string" ? data : new TextDecoder().decode(data));
+				if (message.method !== MCP_DRAIN_METHOD) {
+					writes.push(message);
+					return true;
+				}
+				requestId = message.id;
+				receive(new TextEncoder().encode(encodeJsonLine({ jsonrpc: "2.0", id: requestId, result: true })));
+				return false;
+			},
+			drained: () => credit.promise,
+			close() {
+				writes.push("closed");
+				credit.resolve();
+			},
+		});
+		const drain = endpoint.beginUpgrade(new AbortController().signal);
+		other.disconnect();
+		await drain;
+		writes.length = 0;
+		await endpoint.detachForUpgrade();
+		expect(writes).toEqual([{ jsonrpc: "2.0", method: MCP_COMMIT_METHOD, params: { requestId } }, "closed"]);
 	});
 
 	it("starts nothing on attach and reports idle", async () => {

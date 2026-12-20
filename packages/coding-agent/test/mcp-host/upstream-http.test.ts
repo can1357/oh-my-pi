@@ -797,6 +797,42 @@ describe("era cache through the local HTTP host", () => {
 });
 
 describe("handshake-era Streamable HTTP session", () => {
+	it("keeps a replacement subscription active when a retained session finishes unsubscribing late", async () => {
+		const removing = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const removed = Promise.withResolvers<void>();
+		const subscribed = new Set<unknown>();
+		const { url } = serveLegacy(
+			async entry => {
+				const { uri } = paramsOf(entry);
+				if (entry.body.method === "resources/subscribe") subscribed.add(uri);
+				if (entry.body.method === "resources/unsubscribe") {
+					removing.resolve();
+					await release.promise;
+					subscribed.delete(uri);
+					removed.resolve();
+				}
+				return json(entry.body.id, {});
+			},
+			{ capabilities: { resources: { subscribe: true } } },
+		);
+		const peer = await legacyPeer(url);
+		const watch = (uri: string) => peer.listen({ resourceSubscriptions: [uri] }, {}, () => {});
+		const old = await watch("file:///a");
+		old.close();
+		await removing.promise;
+		const renewed = watch("file:///a");
+		// The in-flight unsubscribe must not block a different URI on this session.
+		const independent = await watch("file:///b");
+		release.resolve();
+		await removed.promise;
+		const current = await renewed;
+		expect(current.acknowledged.resourceSubscriptions).toEqual(["file:///a"]);
+		expect(subscribed.has("file:///a")).toBe(true);
+		current.close();
+		independent.close();
+	});
+
 	it("opens the session in the order servers require: initialize, initialized, then the GET stream", async () => {
 		// Servers reject session traffic, the GET included, that precedes the initialized notification.
 		const { url, seen } = serveLegacy(() => new Response(null, { status: 404 }));

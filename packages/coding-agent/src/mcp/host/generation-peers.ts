@@ -89,6 +89,7 @@ class UnitPeers implements McpUpstreams {
 	readonly #listeners = new Map<string, Listener>();
 	readonly #peers = new Map<string, { deps: McpPeerDeps; exit?: PromiseWithResolvers<McpUpstreamExit> }>();
 	#remote?: ManagedChildState;
+	#starting?: Promise<void>;
 	#released = false;
 
 	constructor(
@@ -182,6 +183,12 @@ class UnitPeers implements McpUpstreams {
 	}
 
 	async start(spec: McpServerSpec, era: McpEra, deps: McpPeerDeps, signal?: AbortSignal): Promise<McpPeer> {
+		// A timeout can overtake a successful start reply. Its proxy must close
+		// the abandoned peer before a replacement reaches the router.
+		const previous = this.#starting;
+		const done = Promise.withResolvers<void>();
+		this.#starting = done.promise;
+		if (previous) await previous;
 		const peer = crypto.randomUUID();
 		const exit = Promise.withResolvers<McpUpstreamExit>();
 		// A server can ask for roots during initialize, before start returns.
@@ -197,6 +204,9 @@ class UnitPeers implements McpUpstreams {
 		} catch (error) {
 			this.#peers.delete(peer);
 			throw error;
+		} finally {
+			if (this.#starting === done.promise) this.#starting = undefined;
+			done.resolve();
 		}
 	}
 

@@ -15,6 +15,7 @@ import {
 	decodeHostError,
 	encodeJsonLine,
 	JsonLineDecoder,
+	MCP_COMMIT_METHOD,
 	MCP_DRAIN_METHOD,
 	MCP_RESTART_METHOD,
 	MCP_RESUME_METHOD,
@@ -493,13 +494,13 @@ export class HostLink implements MCPTransport {
 		return attempt;
 	}
 
-	#lost(attached: Attached, reason: string | null): void {
+	#lost(attached: Attached, reason: string | null, era?: McpEra): void {
 		if (this.#attached !== attached) return;
 		const generation = ++this.#generation;
 		this.#attached = undefined;
 		attached.upgrade?.resume.resolve();
 		this.#failPending(this.#closedError(reason ? `MCP host connection lost: ${reason}` : "MCP host connection lost"));
-		void this.#retake(generation, attached, undefined, this.#spec, false).catch(() => {});
+		void this.#retake(generation, attached, undefined, this.#spec, false, era).catch(() => {});
 	}
 
 	#hostReplaced(): void {
@@ -591,11 +592,15 @@ export class HostLink implements MCPTransport {
 					);
 					return;
 				}
-				if (message.method === MCP_RESUME_METHOD) {
+				if (message.method === MCP_RESUME_METHOD || message.method === MCP_COMMIT_METHOD) {
 					const upgrade = attached.upgrade;
-					if (upgrade && isRecord(message.params) && message.params.requestId === upgrade.id) {
+					if (!upgrade || !isRecord(message.params) || message.params.requestId !== upgrade.id) return;
+					if (message.method === MCP_RESUME_METHOD) {
 						attached.upgrade = undefined;
 						upgrade.resume.resolve();
+					} else if (upgrade.acknowledged) {
+						// Only a commit proves the same unit is waiting. Probing it could open a second session.
+						this.#lost(attached, "daemon upgrade", attached.era);
 					}
 					return;
 				}

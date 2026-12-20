@@ -1,7 +1,7 @@
 /** The supervisor alone owns public connections, leases and the board. Application
  * builds overlap on separate inherited pipes; a reply always goes to the caller
  * that submitted it, never to the build that happens to be current now. */
-import { errorMessage, logger, withTimeout } from "@oh-my-pi/pi-utils";
+import { errorMessage, isRecord, logger, withTimeout } from "@oh-my-pi/pi-utils";
 import { DAEMON_GENERATION_ARG } from "../cli/worker-selectors";
 import { MCP_MODULE_KIND } from "../mcp/host/contract";
 import type { PeerDown } from "../mcp/host/generation-peers";
@@ -24,6 +24,7 @@ import { compareDaemonBuilds, parseDaemonBuild } from "./protocol";
 
 type Ready = Extract<GenerationOutput, { type: "ready" }>;
 type Request = Extract<GenerationInput, { id: string }>;
+type Activation = "active" | "busy" | "replace";
 
 export class ApplicationGeneration {
 	readonly #worker: SpawnedSubprocess<GenerationOutput>;
@@ -72,21 +73,28 @@ export class ApplicationGeneration {
 		return !this.#failed && !this.#closed && this.#worker.proc.exitCode === null;
 	}
 
-	async ready(modules: readonly DaemonModule[]): Promise<void> {
+	/** A valid candidate with a newer public module protocol needs a new supervisor too. */
+	async ready(modules: readonly DaemonModule[]): Promise<"compatible" | "replace"> {
 		const info = await withTimeout(this.#startup.promise, 15_000, "Daemon generation startup timed out");
 		if (
 			!this.available ||
 			info.protocol !== GENERATION_PROTOCOL ||
-			!Bun.semver.satisfies(parseDaemonBuild(info.build).version, "* || >=0.0.0-0")
+			typeof info.build !== "string" ||
+			!Bun.semver.satisfies(parseDaemonBuild(info.build).version, "* || >=0.0.0-0") ||
+			!isRecord(info.caps)
 		) {
 			throw new Error("Incompatible daemon generation");
 		}
+		let compatible = true;
 		for (const module of modules) {
-			if (isGenerationModule(module.kind) && info.caps[module.kind] !== module.version) {
+			const version = info.caps[module.kind];
+			if (!Number.isSafeInteger(version) || version < module.version) {
 				throw new Error(`Incompatible daemon module: ${module.kind}`);
 			}
+			if (version > module.version) compatible = false;
 		}
 		this.#info = info;
+		return compatible ? "compatible" : "replace";
 	}
 
 	#receive(message: GenerationOutput): void {
@@ -161,7 +169,9 @@ export class ApplicationGeneration {
 		tunnel.start(
 			data => this.send({ type: "data", tunnel: id, data }),
 			() => {
-				if (this.#tunnels.delete(id)) this.send({ type: "end", tunnel: id });
+				if (!this.#tunnels.delete(id)) return;
+				this.send({ type: "end", tunnel: id });
+				this.#units.get(unitId)?.disconnected(this);
 			},
 		);
 		await attached;
@@ -208,12 +218,16 @@ export class GenerationPool {
 	readonly #live = new Set<ApplicationGeneration>();
 	readonly #units = new Set<GenerationUnit>();
 	#current?: ApplicationGeneration;
-	#starting?: Promise<boolean>;
+	#starting?: Promise<Activation>;
 	#remote?: RemoteMcpHost;
 	#closing = false;
 	readonly modules: DaemonModule[];
 
-	constructor(modules: readonly DaemonModule[], resumed: boolean) {
+	constructor(
+		modules: readonly DaemonModule[],
+		resumed: boolean,
+		private readonly onUnavailable: () => void,
+	) {
 		this.#modules = modules;
 		this.modules = modules.map(module => {
 			const { kind } = module;
@@ -268,33 +282,40 @@ export class GenerationPool {
 		return this.#starting !== undefined;
 	}
 
-	start(command = resolveCliEntryCmd()): Promise<boolean> {
-		if (this.#starting || this.#closing) return Promise.resolve(false);
-		this.#starting = this.#activate(command).finally(() => {
+	start(command = resolveCliEntryCmd(), upgradeBuild?: string): Promise<Activation> {
+		if (this.#starting || this.#closing) return Promise.resolve("busy");
+		this.#starting = this.#activate(command, upgradeBuild).finally(() => {
 			this.#starting = undefined;
 		});
 		return this.#starting;
 	}
 
-	async #activate(command: string[]): Promise<boolean> {
+	async #activate(command: string[], upgradeBuild?: string): Promise<Activation> {
 		const candidate = new ApplicationGeneration(command, worker => {
 			this.#live.delete(worker);
 			if (this.#closing || this.#current !== worker) return;
 			// Let an already-starting candidate win. If it fails too, restore
 			// admission from the last good command, never replaying a request.
-			void this.#recover(worker).catch(error =>
-				logger.error("Daemon generation restart failed", { error: errorMessage(error) }),
-			);
+			void this.#recover(worker).catch(error => {
+				if (this.#closing || this.#current !== worker) return;
+				logger.error("Daemon generation restart failed", { error: errorMessage(error) });
+				this.onUnavailable();
+			});
 		});
 		this.#live.add(candidate);
 		try {
-			await candidate.ready(this.#modules);
-			if (
-				this.#closing ||
-				!candidate.available ||
-				(this.#current && compareDaemonBuilds(candidate.build, this.#current.build) < 0)
-			) {
+			const readiness = await candidate.ready(this.#modules);
+			const order = this.#current && compareDaemonBuilds(candidate.build, this.#current.build);
+			if (this.#closing || !candidate.available || (order !== undefined && order < 0)) {
 				throw new Error("Daemon generation cannot replace the active build");
+			}
+			if (readiness === "replace") {
+				// Only a verified upgrade can retire the supervisor, never startup or crash recovery.
+				if (candidate.build !== upgradeBuild || order === undefined || order <= 0) {
+					throw new Error("Daemon candidate does not match the requested upgrade");
+				}
+				candidate.kill();
+				return "replace";
 			}
 		} catch (error) {
 			candidate.kill();
@@ -305,11 +326,11 @@ export class GenerationPool {
 		this.#remote?.activate(command);
 		previous?.retire();
 		for (const unit of this.#units) unit.migrate();
-		return true;
+		return "active";
 	}
 
 	async #recover(worker: ApplicationGeneration): Promise<void> {
-		await this.#starting?.catch(() => false);
+		while (this.#starting) await this.#starting.catch(() => {});
 		if (this.#current === worker && !this.#closing) await this.start(worker.command);
 	}
 	async shutdown(): Promise<void> {

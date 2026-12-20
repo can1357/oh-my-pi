@@ -70,7 +70,8 @@ class WorkerTunnel implements ModuleTunnel {
 	}
 
 	send(data: string | Uint8Array): boolean {
-		if (this.#closed || this.owner.detaching) return false;
+		// The endpoint sends its final handoff notification during detach, before end.
+		if (this.#closed) return false;
 		this.#bytes += typeof data === "string" ? Buffer.byteLength(data) : data.byteLength;
 		const drain = !this.#drain && this.#bytes >= TUNNEL_HIGH_WATER_BYTES;
 		if (drain) this.#drain = Promise.withResolvers<void>();
@@ -132,12 +133,13 @@ class GenerationWorker {
 			setMcpGenerationPeers((id, spec) => this.#peers.forUnit(id, spec));
 			const caps: Record<string, number> = {};
 			for (const module of DAEMON_MODULES) {
+				// A supervisor-owned module can also require a different public protocol.
+				caps[module.kind] = module.version;
 				if (!isGenerationModule(module.kind)) continue;
 				const context = this.#context(module.kind);
 				this.#modules.set(module.kind, { module, context });
 				await module.init?.(context);
 				if (this.#closing) return;
-				caps[module.kind] = module.version;
 			}
 			this.send({ type: "ready", protocol: GENERATION_PROTOCOL, build: daemonBuildId(), caps });
 			await this.#finished.promise;

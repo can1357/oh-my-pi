@@ -194,29 +194,60 @@ it("pins the daemon for a legacy route but not for its idle owner", async () => 
 	}
 }, 15_000);
 
-it("withdraws the private touch endpoint and its bind lock when the host exits", async () => {
-	await using _daemon = await IsolatedDaemon.create();
+function runTouchHost(tmpdir: string): string {
 	const client = path.join(import.meta.dir, "../../src/daemon/touch-client.ts");
 	const result = Bun.spawnSync(
 		[
 			process.execPath,
 			"-e",
-			`import { openDaemonTouch } from ${JSON.stringify(client)};
+			`import { postmortem } from "@oh-my-pi/pi-utils";
+			import { existsSync } from "node:fs";
+			import { dirname } from "node:path";
+			import { openDaemonTouch } from ${JSON.stringify(client)};
 			const route = await openDaemonTouch("unfinished");
-			if (!route) process.exit(1);
-			process.stdout.write(route.sock);`,
+			if (!route) throw new Error("No touch route");
+			await postmortem.cleanup();
+			if (process.platform !== "win32" && existsSync(dirname(route.sock))) throw new Error("Socket directory survived cleanup");
+			const next = await openDaemonTouch("after-cleanup");
+			if (!next) throw new Error("No touch route after cleanup");
+			process.stdout.write(next.sock);`,
 		],
-		{ timeout: 5_000 },
+		{ cwd: import.meta.dir, env: { ...process.env, TMPDIR: tmpdir }, timeout: 5_000 },
 	);
-	expect(result.exitCode).toBe(0);
+	expect(result.exitCode, result.stderr.toString()).toBe(0);
 	expect(daemonLockHeld()).toBe(false);
-	const sock = result.stdout.toString();
+	return result.stdout.toString();
+}
+
+it("removes the private socket and bind lock before restart and cleans up a later broker at exit", async () => {
+	await using daemon = await IsolatedDaemon.create();
+	const tmpdir = path.join(daemon.dir, "t");
+	await fs.mkdir(tmpdir);
+	const sock = runTouchHost(tmpdir);
 	if (process.platform === "win32") {
 		expect(await rejectionOf(IpcConnection.connect(sock, { framing: "raw", timeoutMs: 1000 }))).toBeInstanceOf(Error);
 	} else {
+		expect(path.dirname(path.dirname(sock))).toBe(tmpdir);
 		expect(await rejectionOf(fs.stat(path.dirname(sock)))).toMatchObject({ code: "ENOENT" });
 	}
 }, 10_000);
+
+it.skipIf(process.platform === "win32")(
+	"uses the configured runtime dir when TMPDIR cannot host a private socket",
+	async () => {
+		await using daemon = await IsolatedDaemon.create();
+		const file = path.join(daemon.dir, "file");
+		const long = path.join(daemon.dir, "x".repeat(110));
+		await Bun.write(file, "not a directory");
+		await fs.mkdir(long);
+		for (const tmpdir of [file, long]) {
+			const sock = runTouchHost(tmpdir);
+			expect(path.dirname(path.dirname(sock))).toBe(daemon.dir);
+			expect(await rejectionOf(fs.stat(path.dirname(sock)))).toMatchObject({ code: "ENOENT" });
+		}
+		expect(await fs.readdir(long)).toEqual([]);
+	},
+);
 
 it("opens concurrent routes without starting a daemon and snapshots while the host JS thread is blocked", async () => {
 	using temp = TempDir.createSync("omp-touch-git-");

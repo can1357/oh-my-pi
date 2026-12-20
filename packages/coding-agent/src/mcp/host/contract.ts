@@ -219,12 +219,15 @@ export const MCP_STATUS_METHOD = "omp/status";
 /**
  * Host → session request: hold new requests until re-attach and answer `true`
  * once every outstanding reply (or subscription acknowledgement) has arrived.
- * Older links answer MethodNotFound, which is a barrier only for an idle link.
+ * Older links answer MethodNotFound and keep their endpoint until disconnect.
  */
 export const MCP_DRAIN_METHOD = "omp/drain";
 
 /** Host → session notification `{ requestId }`: the upgrade was abandoned; release this drain. */
 export const MCP_RESUME_METHOD = "omp/resume";
+
+/** Host → session notification `{ requestId }`: reclaim this session on the new owner. */
+export const MCP_COMMIT_METHOD = "omp/commit";
 
 /**
  * Session → host notification: stop the upstream now and forget its crash
@@ -302,11 +305,16 @@ export function encodeHostError(error: MCPTransportError, exit?: McpUpstreamExit
 		stage: error.stage,
 		failure: error.failure,
 		retryable: error.retryable,
-		code: error.code,
-		data: error.data,
-		traceId: error.traceId,
-		exit,
 	};
+	// Unlike JSON, generation IPC preserves present-but-undefined properties.
+	if (error.code !== undefined) data.code = error.code;
+	if (error.data !== undefined) data.data = error.data;
+	if (error.traceId !== undefined) data.traceId = error.traceId;
+	if (exit) {
+		data.exit = { stderr: exit.stderr };
+		if (exit.code !== undefined) data.exit.code = exit.code;
+		if (exit.signal !== undefined) data.exit.signal = exit.signal;
+	}
 	return { code: MCP_HOST_ERROR_CODE, message: error.message, data };
 }
 

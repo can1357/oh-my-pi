@@ -305,7 +305,8 @@ export class RemoteMcpHost {
 				application: application!,
 				args: [...args, MCP_REMOTE_WORKER_ARG],
 				env,
-				cwd: this.#context.stateDir,
+				// Resolve relative trust paths against the same cwd as discovery.
+				cwd: process.cwd(),
 			}),
 		);
 		return this.#current;

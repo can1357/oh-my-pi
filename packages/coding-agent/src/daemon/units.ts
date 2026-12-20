@@ -472,6 +472,16 @@ export class UnitTable {
 		return caps;
 	}
 
+	/** A clean restart cannot carry managed units or their connection-bound leases.
+	 * External board registrations belong to clients, which rebind them on reconnect. */
+	canReplace(): boolean {
+		if (this.#starting.size || this.#leases.size) return false;
+		for (const entry of this.#units.values()) {
+			if (entry.externalConnection === undefined && !isTerminal(entry.snapshot.state)) return false;
+		}
+		return true;
+	}
+
 	/** The first module that still owns live state it cannot transfer to the next daemon image, and why. */
 	upgradeBlocker(): { module: string; reason: string } | undefined {
 		for (const module of this.#modules.values()) {

@@ -1,10 +1,18 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import { MCPTransportError } from "@oh-my-pi/pi-coding-agent/mcp/errors";
-import { encodeHostError, MCP_DRAIN_METHOD, MCP_RESUME_METHOD } from "@oh-my-pi/pi-coding-agent/mcp/host/contract";
+import {
+	encodeHostError,
+	MCP_COMMIT_METHOD,
+	MCP_DRAIN_METHOD,
+	MCP_RESUME_METHOD,
+} from "@oh-my-pi/pi-coding-agent/mcp/host/contract";
+import { LocalMcpHost } from "@oh-my-pi/pi-coding-agent/mcp/host/local";
+import { MCP_ERA_RECHECK_MS, McpStore } from "@oh-my-pi/pi-coding-agent/mcp/host/store";
 import { HostLink } from "@oh-my-pi/pi-coding-agent/mcp/link";
 import type { MCPProgress } from "@oh-my-pi/pi-coding-agent/tools/mcp-progress";
 import { rejectionOf, trackUnhandled } from "../helpers/rejection";
 import { FakeHost, type Message, metaOf, paramsOf, REMOTE_SPEC, settled, unauthorized } from "./link-fake-host";
+import { linkOver, ScriptedUpstreams } from "./scripted";
 
 const TIMEOUT_ENV = "OMP_MCP_TIMEOUT_MS";
 const CANCELLED = "notifications/cancelled";
@@ -87,14 +95,70 @@ describe("HostLink request deadlines and cancellation", () => {
 		]);
 		expect(tunnel.sent.filter(message => message.method === "tools/call")).toEqual([request]);
 
-		tunnel.drop();
+		const adopting = Promise.withResolvers<void>();
+		host.attachGate = adopting.promise;
+		tunnel.push({ method: MCP_COMMIT_METHOD, params: { requestId: "upgrade" } });
+		tunnel.drop(null);
 		expect(await listen).toMatchObject({ failure: "closed" });
+		expect(tunnel.released).toBe(false);
+		adopting.resolve();
 		const successor = await host.attached(2);
 		const resumed = await successor.next("tools/call");
+		expect(tunnel.released).toBe(true);
 		expect(paramsOf(resumed).name).toBe("next");
 		successor.push({ id: resumed.id, result: { done: true } });
 		expect(await next).toEqual({ done: true });
 		expect(successor.sent.filter(message => message.method === "tools/call")).toEqual([resumed]);
+	});
+
+	it("reclaims the retained legacy session after its era expires even if the server refuses another probe", async () => {
+		vi.useFakeTimers();
+		const upstreams = new ScriptedUpstreams();
+		upstreams.probeResult = { era: "legacy" };
+		const successor = new LocalMcpHost({ store: McpStore.memory(), upstreams });
+		host.resolve = spec => successor.resolve(spec);
+		const link = await connected();
+		try {
+			const source = host.tunnel;
+			const retained = await successor.attach(source.request);
+			await linkOver(retained.tunnel).call(1, "tools/call", { name: "alpha" });
+			const peer = upstreams.last;
+			vi.advanceTimersByTime(MCP_ERA_RECHECK_MS);
+			const probe = vi.spyOn(upstreams, "probe").mockRejectedValue(new Error("Only one session allowed"));
+
+			source.push({ method: MCP_DRAIN_METHOD, id: "upgrade" });
+			const queued = link.request("tools/call", { name: "alpha", arguments: { n: 2 } });
+			host.attach = request => successor.attach(request);
+			source.push({ method: MCP_COMMIT_METHOD, params: { requestId: "upgrade" } });
+			source.drop(null);
+
+			expect(await queued).toMatchObject({ content: [{ text: '{"n":2}' }] });
+			expect(peer.count("tools/call")).toBe(2);
+			expect(probe).not.toHaveBeenCalled();
+			retained.release();
+		} finally {
+			await link.close();
+			await successor.dispose();
+		}
+	});
+
+	it("re-probes after an acknowledged drain loses its tunnel without a matching commit", async () => {
+		host.era = "legacy";
+		const link = await connected();
+		const source = host.tunnel;
+		const failure = new Error("Server unavailable");
+		host.resolveFailures.push(failure);
+		const error = Promise.withResolvers<Error>();
+		link.onError = error.resolve;
+		source.push({ method: MCP_DRAIN_METHOD, id: "upgrade" });
+		const queued = rejectionOf(link.request("tools/list"));
+		source.push({ method: MCP_COMMIT_METHOD, params: { requestId: "stale" } });
+		source.drop(null);
+
+		expect(await error.promise).toBe(failure);
+		expect(await queued).toMatchObject({ failure: "closed" });
+		expect(source.released).toBe(true);
+		expect(link.connected).toBe(false);
 	});
 
 	it("withdraws expired and cancelled calls during a drain and releases the rest if the upgrade fails", async () => {

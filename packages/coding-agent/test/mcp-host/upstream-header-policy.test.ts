@@ -2,11 +2,13 @@ import { afterEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { spawnManagedChild } from "@oh-my-pi/pi-coding-agent/daemon/children";
 import type { McpRemoteSpec } from "@oh-my-pi/pi-coding-agent/mcp/host/contract";
 import { setGeneratedHeader } from "@oh-my-pi/pi-coding-agent/mcp/host/header-policy";
 import { HttpUpstream } from "@oh-my-pi/pi-coding-agent/mcp/host/http-upstream";
+import { RemoteMcpHost } from "@oh-my-pi/pi-coding-agent/mcp/host/remote-host";
 import { rejectionOf } from "../helpers/rejection";
-import { httpSpec } from "./upstream-support";
+import { httpSpec, realDeps } from "./upstream-support";
 
 const LOCALHOST_CERT = `-----BEGIN CERTIFICATE-----
 MIIBjjCCATSgAwIBAgIUDqCmhiK21hvtyURmE/76OrsM3uAwCgYIKoZIzj0EAwIw
@@ -65,7 +67,7 @@ describe("setGeneratedHeader", () => {
 });
 
 describe("header policy of a remote MCP upstream", () => {
-	it("trusts a CA loaded after startup, for direct requests and for origin-locked redirects", async () => {
+	it("trusts a relative CA bundle for direct requests, origin-locked redirects and the remote worker", async () => {
 		const originalCa = Bun.env.NODE_EXTRA_CA_CERTS;
 		const dir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-mcp-ca-"));
 		const caFile = path.join(dir, "ca.pem");
@@ -86,18 +88,36 @@ describe("header policy of a remote MCP upstream", () => {
 			expect(await rejectionOf(direct.request("tools/list"))).toMatchObject({ transport: "http", stage: "send" });
 
 			await Bun.write(caFile, LOCALHOST_CERT);
-			Bun.env.NODE_EXTRA_CA_CERTS = caFile;
+			Bun.env.NODE_EXTRA_CA_CERTS = path.relative(process.cwd(), caFile);
 			expect(await direct.request<unknown>("tools/list")).toEqual({ ok: true });
 
 			const locked = await connected(`https://127.0.0.1:${server.port}/redirect`, { headerPolicy: "origin-locked" });
 			expect(await locked.request<unknown>("tools/list")).toEqual({ ok: true });
+
+			if (process.platform !== "win32") {
+				const host = new RemoteMcpHost({
+					stateDir: import.meta.dir,
+					spawn: spawnManagedChild,
+					adoptChild: () => undefined,
+					changed() {},
+					unit: () => undefined,
+				});
+				try {
+					const spec = httpSpec(`https://127.0.0.1:${server.port}/mcp`);
+					const peer = await host.forUnit("tls", spec).start(spec, "modern", realDeps());
+					expect(await peer.request("tools/list", {})).toMatchObject({ ok: true });
+					await peer.close("test over");
+				} finally {
+					host.close();
+				}
+			}
 		} finally {
 			await server.stop(true);
 			if (originalCa === undefined) delete Bun.env.NODE_EXTRA_CA_CERTS;
 			else Bun.env.NODE_EXTRA_CA_CERTS = originalCa;
 			await fs.rm(dir, { recursive: true, force: true });
 		}
-	});
+	}, 30_000);
 
 	it("keeps the protocol's own headers when configured ones collide with them by casing", async () => {
 		const received = Promise.withResolvers<Headers>();

@@ -36,6 +36,7 @@ import {
 	encodeHostError,
 	encodeJsonLine,
 	JsonLineDecoder,
+	MCP_COMMIT_METHOD,
 	MCP_DRAIN_METHOD,
 	MCP_NO_STORE,
 	MCP_RESTART_METHOD,
@@ -90,6 +91,8 @@ const CRASH_DETAIL_CHARS = 600;
 const EXIT_WAIT_MS = 1_000;
 /** Deadline of a request the host makes for itself when the spec sets no timeout. */
 const HOST_REQUEST_TIMEOUT_MS = 30_000;
+/** Time an idle reader has to confirm delivery; a running request keeps its caller's deadline. */
+const DRAIN_ACK_MS = 2_000;
 /** Pause before the shared subscription is opened again after it ended, doubling up to the maximum. */
 const RESUBSCRIBE_MIN_MS = 250;
 const RESUBSCRIBE_MAX_MS = 10_000;
@@ -194,9 +197,8 @@ class Link {
 	readonly listens = new Map<RequestId, Listen>();
 	upgrade?: {
 		id: string;
-		/** A request overlapped the barrier: an old link cannot prove it received the reply. */
-		active: boolean;
 		wait?: PromiseWithResolvers<void>;
+		timer?: NodeJS.Timeout;
 	};
 	roots: McpRoot[] = [];
 	closed = false;
@@ -207,16 +209,32 @@ class Link {
 		this.tunnel = tunnel;
 	}
 
-	/** Write `message`, queueing behind earlier ones while the tunnel is over its buffer limit. */
-	send(message: unknown): void {
+	armDrainTimeout(): void {
+		const upgrade = this.upgrade;
+		if (!upgrade?.wait || this.requests.size > 0) return;
+		const { wait } = upgrade;
+		upgrade.timer = setTimeout(
+			() => wait.reject(new Error("MCP link drain acknowledgement timed out")),
+			DRAIN_ACK_MS,
+		);
+		upgrade.timer.unref();
+	}
+
+	finishRequest(id: RequestId): void {
+		this.requests.delete(id);
+		if (this.upgrade) this.armDrainTimeout();
+	}
+
+	/** Only the final commit can bypass queued notifications: the reader has acknowledged every reply. */
+	send(message: unknown, mode?: "final"): void {
 		if (this.closed) return;
 		const line = encodeJsonLine(message);
-		if (this.#blocked) {
+		if (this.#blocked && mode !== "final") {
 			this.#queue.push(line);
 			return;
 		}
 		try {
-			if (this.tunnel.send(line)) return;
+			if (this.tunnel.send(line) || mode === "final") return;
 		} catch (error) {
 			logger.debug("MCP link write failed", { error: String(error) });
 			return;
@@ -229,6 +247,7 @@ class Link {
 		try {
 			while (!this.closed) {
 				await this.tunnel.drained();
+				if (this.closed) return;
 				let sent = 0;
 				let open = true;
 				while (open && sent < this.#queue.length) open = this.tunnel.send(this.#queue[sent++]);
@@ -566,8 +585,7 @@ export class McpEndpoint implements ModuleUnit {
 	 * counts only while a link is attached, so an abandoned unit can be stopped.
 	 */
 	busy(): boolean {
-		// An idle stop cannot close a peer while its transport is parked for replacement.
-		if (this.#upgrading || this.#forwarded > 0) return true;
+		if (this.#forwarded > 0) return true;
 		for (const link of this.#links) {
 			if (link.requests.size > 0) return true;
 		}
@@ -599,7 +617,8 @@ export class McpEndpoint implements ModuleUnit {
 		for (const link of this.#links) {
 			const id = crypto.randomUUID();
 			const wait = Promise.withResolvers<void>();
-			link.upgrade = { id, active: link.requests.size > 0, wait };
+			link.upgrade = { id, wait };
+			link.armDrainTimeout();
 			replies.push(wait.promise);
 			link.send({ jsonrpc: "2.0", id, method: MCP_DRAIN_METHOD });
 		}
@@ -622,6 +641,7 @@ export class McpEndpoint implements ModuleUnit {
 			const upgrade = link.upgrade;
 			if (!upgrade) continue;
 			link.upgrade = undefined;
+			clearTimeout(upgrade.timer);
 			upgrade.wait?.resolve();
 			link.send(notification(MCP_RESUME_METHOD, { requestId: upgrade.id }));
 		}
@@ -645,6 +665,10 @@ export class McpEndpoint implements ModuleUnit {
 		}
 		this.#stopped = true;
 		for (const link of this.#links) {
+			const upgrade = link.upgrade;
+			if (action === "detach" && upgrade && !upgrade.wait) {
+				link.send(notification(MCP_COMMIT_METHOD, { requestId: upgrade.id }), "final");
+			}
 			this.#detach(link);
 			link.tunnel.close();
 		}
@@ -672,6 +696,7 @@ export class McpEndpoint implements ModuleUnit {
 	#detach(link: Link): void {
 		if (link.closed) return;
 		link.closed = true;
+		clearTimeout(link.upgrade?.timer);
 		link.upgrade?.wait?.resolve();
 		this.#links.delete(link);
 		if (this.#served === link) this.#served = undefined;
@@ -682,7 +707,7 @@ export class McpEndpoint implements ModuleUnit {
 		link.listens.clear();
 		for (const listen of listens) listen.upstream?.close();
 		this.#abandonUnusedStart();
-		this.#publish();
+		if (!this.#stopped) this.#publish();
 	}
 
 	#publish(): void {
@@ -716,8 +741,9 @@ export class McpEndpoint implements ModuleUnit {
 		const upgrade = link.upgrade;
 		if (typeof method !== "string") {
 			if (!upgrade?.wait || id !== upgrade.id) return;
-			const unsupported = isRecord(message.error) && message.error.code === MCPErrorCode.MethodNotFound;
-			if (link.requests.size > 0 || (message.result !== true && !(unsupported && !upgrade.active))) {
+			clearTimeout(upgrade.timer);
+			// Older clients reply MethodNotFound but continue sending requests on this tunnel.
+			if (link.requests.size > 0 || message.error !== undefined || message.result !== true) {
 				upgrade.wait.reject(new Error("MCP link could not drain for upgrade"));
 			} else {
 				upgrade.wait.resolve();
@@ -727,12 +753,9 @@ export class McpEndpoint implements ModuleUnit {
 		}
 		const params = isRecord(message.params) ? message.params : undefined;
 		if (typeof id === "string" || typeof id === "number") {
-			if (upgrade) {
-				if (!upgrade.wait) {
-					link.send(errorResponse(id, { code: INVALID_REQUEST, message: "MCP host is upgrading" }));
-					return;
-				}
-				upgrade.active = true;
+			if (upgrade && !upgrade.wait) {
+				link.send(errorResponse(id, { code: INVALID_REQUEST, message: "MCP host is upgrading" }));
+				return;
 			}
 			void this.#serve(link, id, method, params);
 			return;
@@ -754,7 +777,7 @@ export class McpEndpoint implements ModuleUnit {
 		if (typeof id !== "string" && typeof id !== "number") return;
 		const controller = link.requests.get(id);
 		if (controller) {
-			link.requests.delete(id);
+			link.finishRequest(id);
 			controller.abort(new Error("MCP request cancelled"));
 		}
 		const listen = link.listens.get(id);
@@ -797,6 +820,8 @@ export class McpEndpoint implements ModuleUnit {
 		this.#meta = forwarded._meta;
 		const controller = new AbortController();
 		link.requests.set(id, controller);
+		// This request may have crossed the drain frame on its way to the host.
+		if (link.upgrade) clearTimeout(link.upgrade.timer);
 		if (method === LISTEN_METHOD) {
 			await this.#listen(link, id, forwarded, controller);
 			return;
@@ -817,7 +842,7 @@ export class McpEndpoint implements ModuleUnit {
 		}
 		// A cancelled or disconnected request was removed from the table and gets no response.
 		if (link.requests.get(id) !== controller) return;
-		link.requests.delete(id);
+		link.finishRequest(id);
 		link.send(response);
 	}
 
@@ -1444,7 +1469,7 @@ export class McpEndpoint implements ModuleUnit {
 	): Promise<void> {
 		const filter = parseFilter(params.notifications);
 		if (!filter) {
-			link.requests.delete(id);
+			link.finishRequest(id);
 			link.send(
 				errorResponse(id, {
 					code: MCPErrorCode.InvalidParams,
@@ -1454,7 +1479,7 @@ export class McpEndpoint implements ModuleUnit {
 			return;
 		}
 		if (!hasResourceSubscriptions(filter)) {
-			link.requests.delete(id);
+			link.finishRequest(id);
 			const acknowledged = supportedListChanges(filter, this.#stored(DISCOVER_METHOD, FIRST_PAGE)?.result);
 			link.listens.set(id, { requested: filter, filter: acknowledged });
 			link.send(streamNotification(MCP_SUBSCRIPTION_ACKNOWLEDGED, { notifications: acknowledged }, id));
@@ -1491,7 +1516,7 @@ export class McpEndpoint implements ModuleUnit {
 			this.#armIdle();
 			const failure = await this.#failure(error, record, "receive");
 			if (link.requests.get(id) !== controller) return;
-			link.requests.delete(id);
+			link.finishRequest(id);
 			link.send(errorResponse(id, this.#encode(failure)));
 			return;
 		}
@@ -1507,7 +1532,7 @@ export class McpEndpoint implements ModuleUnit {
 			subscription.close();
 			return;
 		}
-		link.requests.delete(id);
+		link.finishRequest(id);
 		link.listens.set(id, listen);
 		link.send(streamNotification(MCP_SUBSCRIPTION_ACKNOWLEDGED, { notifications: subscription.acknowledged }, id));
 		acknowledged = true;

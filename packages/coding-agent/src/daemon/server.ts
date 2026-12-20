@@ -5,11 +5,13 @@
  * idle exit, and rolling replacement of application generations on Unix.
  */
 import * as fs from "node:fs/promises";
-import { FileLock, type IpcConnection, IpcServer, TouchBroker } from "@oh-my-pi/pi-natives";
+import { execReplace, FileLock, type IpcConnection, IpcServer, TouchBroker } from "@oh-my-pi/pi-natives";
 import { errorMessage, isEnoent, isRecord, logger, postmortem, setProcessName, withTimeout } from "@oh-my-pi/pi-utils";
+import { workerEnvFromParent } from "../subprocess/worker-client";
 import { daemonBuildId } from "./build";
+import { processStartTime } from "./children";
 import { GenerationPool } from "./generation";
-import { liveHandover } from "./launch";
+import { type Handover, liveHandover } from "./launch";
 import type { ModuleClient, ModuleTunnel } from "./module";
 import { DAEMON_MODULES } from "./modules";
 import {
@@ -31,6 +33,7 @@ import {
 	DAEMON_RESUME_ENV,
 	DAEMON_RESUME_LEASE_GRACE_ENV,
 	DAEMON_RESUME_LEASE_GRACE_MS,
+	DAEMON_WORKER_ARG,
 	type DaemonEvent,
 	type DaemonHello,
 	type DaemonOp,
@@ -52,7 +55,7 @@ const LOCK_HANDOVER_TIMEOUT_MS = 10_000;
 const REPLACE_DRAIN_MS = 1_000;
 /** A slow tool defers the upgrade rather than losing its tunnel or holding up new work indefinitely. */
 const UPGRADE_DRAIN_MS = 5_000;
-/** Bound shutdown on Windows so a stuck module cannot hold the daemon lock indefinitely. */
+/** Bound a full replacement so a stuck module cannot hold the daemon lock indefinitely. */
 const REPLACE_TIMEOUT_MS = 30_000;
 
 /** Daemon side of one tunnelled connection. */
@@ -69,7 +72,12 @@ class ConnectionTunnel implements ModuleTunnel {
 		this.#connection = connection;
 	}
 
+	get closed(): boolean {
+		return this.#closed || this.#connection.closed;
+	}
+
 	push(chunk: Uint8Array): void {
+		if (this.closed) return;
 		if (this.#onData) this.#onData(chunk);
 		else this.#pending.push(chunk);
 	}
@@ -77,6 +85,7 @@ class ConnectionTunnel implements ModuleTunnel {
 	ended(): void {
 		if (this.#closed) return;
 		this.#closed = true;
+		this.#pending.length = 0;
 		this.#onClose?.();
 	}
 
@@ -205,7 +214,11 @@ class Daemon {
 		this.#lock = lock;
 		this.#store = store;
 		this.#idleExitGraceMs = idleExitGraceMs;
-		if (process.platform !== "win32") this.#generations = new GenerationPool(DAEMON_MODULES, resumed);
+		if (process.platform !== "win32") {
+			this.#generations = new GenerationPool(DAEMON_MODULES, resumed, () => {
+				if (!this.#closing) void this.shutdown();
+			});
+		}
 		this.#units = new UnitTable({
 			store,
 			modules: this.#generations?.modules ?? DAEMON_MODULES,
@@ -360,15 +373,17 @@ class Daemon {
 				if (mutation) this.#mutations--;
 				if (controller && state.inFlight.get(id) === controller) state.inFlight.delete(id);
 			}
+			const replace = request.op === "upgrade" && result === "replace";
+			if (replace) result = { reexec: true } satisfies DaemonResults["upgrade"];
 			state.connection.send(JSON.stringify({ id, ok: true, result }));
 			if (request.op === "shutdown") setTimeout(() => void this.shutdown(), 10);
 			if (request.op === "upgrade" && (result as DaemonResults["upgrade"]).reexec) {
-				if (this.#generations) {
+				if (!replace) {
 					if (!request.keepConnection) state.connection.end();
 					return;
 				}
 				void withTimeout(
-					this.#finishUpgrade(),
+					this.#finishUpgrade(this.#generations ? state.hello.client.exe : undefined),
 					REPLACE_TIMEOUT_MS,
 					`Daemon did not shut down within ${REPLACE_TIMEOUT_MS / 1000}s`,
 				).catch(error => {
@@ -384,6 +399,7 @@ class Daemon {
 
 	async #attach(state: DaemonConnection, request: Extract<DaemonRequest, { op: "attach" }>): Promise<void> {
 		const unit = await this.#units.attachable(request.unit);
+		if (state.closed) return;
 		const tunnel = new ConnectionTunnel(state.client, state.connection);
 		const result: DaemonResults["attach"] = { unit };
 		state.connection.send(JSON.stringify({ id: request.id, ok: true, result }));
@@ -462,27 +478,30 @@ class Daemon {
 		}
 	}
 
-	async #upgrade(state: DaemonConnection): Promise<DaemonResults["upgrade"]> {
+	async #upgrade(state: DaemonConnection): Promise<DaemonResults["upgrade"] | "replace"> {
 		const hello = state.hello;
 		if (!hello || hello.client.exe.length === 0) return { reexec: false, reason: "no-exe" };
 		const pool = this.#generations;
 		if (compareDaemonBuilds(hello.client.build, pool?.active.build ?? daemonBuildId()) <= 0)
 			return { reexec: false, reason: "not-newer" };
+		if (this.#draining) return { reexec: false, reason: "busy" };
 		if (pool) {
-			if (pool.starting) return { reexec: false, reason: "busy" };
 			try {
-				if (!(await pool.start(hello.client.exe))) return { reexec: false, reason: "busy" };
+				const activation = await pool.start(hello.client.exe, hello.client.build);
+				if (activation === "busy") return { reexec: false, reason: "busy" };
+				if (activation === "active") {
+					await this.#units.retireEphemeralProcesses();
+					return { reexec: true };
+				}
 			} catch (error) {
 				logger.warn("Daemon candidate failed before activation", { error: errorMessage(error) });
 				return { reexec: false, reason: "failed" };
 			} finally {
 				this.#scheduleIdleExit();
 			}
-			await this.#units.retireEphemeralProcesses();
-			return { reexec: true };
 		}
-		// Windows still restarts the whole daemon. Its admission fence is global.
-		if (this.#draining || this.#mutations !== 0) return { reexec: false, reason: "busy" };
+		// Windows always restarts. Unix only replaces the supervisor with no managed work to lose.
+		if (this.#mutations !== 0 || (pool && !this.#units.canReplace())) return { reexec: false, reason: "busy" };
 		const blocker = this.#units.upgradeBlocker();
 		if (blocker) {
 			logger.warn("Daemon upgrade deferred: a module cannot hand its state to the next image", {
@@ -511,13 +530,14 @@ class Daemon {
 			if (
 				state.closed ||
 				this.#closing ||
+				(pool && !this.#units.canReplace()) ||
 				this.#units.upgradeBlocker() ||
 				(this.#touch && !this.#touch.stopIfIdle())
 			) {
 				return { reexec: false, reason: "busy" };
 			}
 			this.#closing = true;
-			return { reexec: true };
+			return "replace";
 		} catch (error) {
 			logger.warn("Daemon upgrade deferred while draining units", { error: errorMessage(error) });
 			return { reexec: false, reason: "busy" };
@@ -531,13 +551,28 @@ class Daemon {
 		}
 	}
 
-	/** Windows: let the upgrade reply reach the client before stepping aside. */
-	async #finishUpgrade(): Promise<void> {
+	/** Let the upgrade reply reach the client. On Unix reserve the lock for our new image. */
+	async #finishUpgrade(command: string[] | undefined): Promise<void> {
 		await Promise.race([
 			Promise.all(Array.from(this.#connections, connection => connection.connection.drained())),
 			Bun.sleep(REPLACE_DRAIN_MS),
 		]);
-		await this.shutdown();
+		try {
+			if (command) {
+				const handover: Handover = { pid: process.pid, startedAt: processStartTime(process.pid), at: Date.now() };
+				await fs.writeFile(daemonHandoverPath(), JSON.stringify(handover), { mode: 0o600 });
+			}
+		} finally {
+			await this.shutdown();
+		}
+		if (command) {
+			execReplace(
+				command[0],
+				[...command, DAEMON_WORKER_ARG],
+				workerEnvFromParent({ [DAEMON_RESUME_ENV]: "1" }),
+				[],
+			);
+		}
 		process.exit(0);
 	}
 
