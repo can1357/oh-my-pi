@@ -1,16 +1,18 @@
 import { describe, expect, it } from "bun:test";
 import {
-	adoptReplayedGeminiSignatures,
+	adoptReplayedOpaqueReasoning,
 	encodeResponse,
 	encodeStream,
 	parseRequest,
 } from "@oh-my-pi/pi-ai/providers/openai-chat-server";
+import { convertMessages } from "@oh-my-pi/pi-ai/providers/openai-completions";
 import { convertOpenAICodexResponsesTools } from "@oh-my-pi/pi-ai/providers/openai-codex-responses";
 import { transformMessages } from "@oh-my-pi/pi-ai/providers/transform-messages";
 import type { AssistantMessage, AssistantMessageEvent, Model, ToolCall } from "@oh-my-pi/pi-ai/types";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { createCodexModel } from "./helpers";
+import { testModel } from "./helpers/uai7";
 import { assistant, eventsFor, rawStream, readSse, streamOf, usage } from "./helpers/tai7";
 
 const chatAssistant = (content: AssistantMessage["content"] = [], overrides: Partial<AssistantMessage> = {}) =>
@@ -157,7 +159,7 @@ describe("auth-gateway openai-chat: parseRequest", () => {
 		const context = parseRequest({ model: "gemini", messages: toolTurn(call) }).context;
 		const replayedSignature = (model: Model) => {
 			const adopted = structuredClone(context);
-			adoptReplayedGeminiSignatures(adopted, model);
+			adoptReplayedOpaqueReasoning(adopted, model);
 			const replayed = transformMessages(adopted.messages, model).find(message => message.role === "assistant");
 			const toolCall =
 				replayed?.role === "assistant" ? replayed.content.find(part => part.type === "toolCall") : undefined;
@@ -168,6 +170,29 @@ describe("auth-gateway openai-chat: parseRequest", () => {
 		if (!nativeModel || !compatibleModel) throw new Error("expected bundled Gemini models");
 		expect(replayedSignature(nativeModel)).toBe(native);
 		expect(JSON.parse(replayedSignature(compatibleModel) ?? "null")).toEqual(compatible);
+	});
+
+	it("sends an echoed thinking_blocks trace to the SubQ model on its reasoning field", () => {
+		const trace = "rt1.0.QUJDREVGRw==";
+		const subq = testModel({
+			id: "subq-savant-1.4",
+			api: "openai-completions",
+			provider: "subq",
+			baseUrl: "https://api.subq.ai/v1",
+			reasoning: true,
+		});
+		const { context } = parseRequest({
+			model: subq.id,
+			messages: [
+				{ role: "user", content: "hi" },
+				{ role: "assistant", content: "done", thinking_blocks: [{ type: "redacted_thinking", data: trace }] },
+				{ role: "user", content: "again" },
+			],
+		});
+		adoptReplayedOpaqueReasoning(context, subq);
+		const wire = convertMessages(subq, context, subq.compat).find(message => message.role === "assistant");
+		expect(wire).toMatchObject({ role: "assistant", content: "done", reasoning: trace });
+		expect(wire).not.toHaveProperty("thinking_blocks");
 	});
 
 	it("coerces content:null to empty content, except on the legacy function role (Codex #10956)", () => {
@@ -313,6 +338,23 @@ describe("auth-gateway openai-chat: encodeResponse", () => {
 		});
 	});
 
+	it("excludes encrypted rt1 traces from the non-streaming reasoning channel", () => {
+		const message = chatAssistant([
+			{ type: "redactedThinking", data: "rt1.0.QUJDREVGRw==" },
+			{ type: "thinking", thinking: "plain reasoning" },
+			{ type: "text", text: "done" },
+		]);
+		const response = encodeResponse(message, "gpt-5.2") as {
+			choices: { message: Record<string, unknown> }[];
+		};
+		const wire = response.choices[0].message;
+		expect(wire.reasoning_content).toBe("plain reasoning");
+		expect(JSON.stringify(wire.reasoning_content)).not.toContain("rt1.0.");
+		// Excluded from the readable channel, not dropped: serialized opaquely
+		// like the streaming done-case so clients can retain and replay it.
+		expect(wire.thinking_blocks).toEqual([{ type: "redacted_thinking", data: "rt1.0.QUJDREVGRw==" }]);
+	});
+
 	it("maps length stop reason and emits null content when text is empty", () => {
 		expect(encodeResponse(chatAssistant([], { stopReason: "length" }), "gpt-test")).toMatchObject({
 			choices: [{ finish_reason: "length", message: { content: null } }],
@@ -370,6 +412,28 @@ describe("auth-gateway openai-chat: encodeStream", () => {
 			[1, "{}"],
 		]);
 		expect(chunks.at(-1)?.choices[0]).toEqual({ index: 0, delta: {}, logprobs: null, finish_reason: "tool_calls" });
+	});
+
+	it("preserves encrypted traces opaquely at stream end, like encodeResponse, and not other redacted blocks", async () => {
+		const trace = "rt1.0.QUJDREVGRw==";
+		const message = chatAssistant([
+			{ type: "redactedThinking", data: trace },
+			{ type: "redactedThinking", data: "QUJDREVGRw==" },
+			{ type: "text", text: "done" },
+		]);
+		const { chunks } = await encodeChunks([
+			{ type: "text_delta", contentIndex: 1, delta: "done", partial: message },
+			{ type: "done", reason: "stop", message },
+		]);
+		const deltas = chunks.map(chunk => chunk.choices[0].delta);
+		expect(deltas).toContainEqual(
+			expect.objectContaining({ thinking_blocks: [{ type: "redacted_thinking", data: trace }] }),
+		);
+		expect(deltas.filter(delta => "thinking_blocks" in delta)).toHaveLength(1);
+		expect(
+			deltas.some(delta => typeof delta.reasoning_content === "string" && delta.reasoning_content.includes("rt1")),
+		).toBe(false);
+		expect(chunks.at(-1)?.choices[0].finish_reason).toBe("stop");
 	});
 
 	it("emits settled tool arguments when the provider streams no argument deltas", async () => {

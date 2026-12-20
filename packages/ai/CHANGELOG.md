@@ -5,6 +5,7 @@
 ### Fixed
 
 - Fixed SubQ encrypted reasoning traces showing as thinking text when plain reasoning or a second trace follows one, when a trace is repeated on two reasoning fields, or when the host streams cumulative snapshots. Long traces now stream in linear time, and only the first trace of a turn is replayed, because SubQ ignores two traces joined in one field ([#23704](https://github.com/can1357/oh-my-pi/pull/23704) by [@RONNCC](https://github.com/RONNCC)).
+- The auth gateway now returns encrypted `rt1` reasoning traces as opaque `thinking_blocks` (streaming and not) instead of dropping them or showing them as reasoning text, and sends echoed `thinking_blocks` traces on to the SubQ model ([#23704](https://github.com/can1357/oh-my-pi/pull/23704) by [@RONNCC](https://github.com/RONNCC)).
 
 ## [19.8.5] - 2026-12-20
 

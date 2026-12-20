@@ -26,6 +26,7 @@ import type {
 	ToolResultMessage,
 	TSchema,
 } from "../types";
+import { encryptedReasoningTraces, isEncryptedReasoningTrace } from "../utils/reasoning-source";
 import {
 	type OpenAIChatContentPart,
 	type OpenAIChatMessage,
@@ -131,6 +132,7 @@ export function parseRequest(body: unknown, headers?: Headers): ParsedRequest {
 						(m.content ?? undefined) as string | OpenAIChatContentPart[] | undefined,
 						m.tool_calls,
 						(m as { reasoning_content?: string | null }).reasoning_content ?? undefined,
+						(m as { thinking_blocks?: unknown }).thinking_blocks,
 						data.model,
 						now,
 					),
@@ -258,6 +260,7 @@ function buildAssistantMessage(
 	content: string | OpenAIChatContentPart[] | undefined,
 	toolCalls: OpenAIChatToolCall[] | undefined,
 	reasoningContent: string | undefined,
+	thinkingBlocks: unknown,
 	modelId: string,
 	now: number,
 ): AssistantMessage {
@@ -267,6 +270,18 @@ function buildAssistantMessage(
 		// completions providers that demand exact `reasoning_content` replay
 		// (DeepSeek/Kimi) echo the model's actual reasoning back verbatim.
 		parts.push({ type: "thinking", thinking: reasoningContent, thinkingSignature: "reasoning_content" });
+	}
+	// Echoed opaque `thinking_blocks` (an encrypted trace serialized by
+	// `encodeStream` or `encodeResponse`) become redacted thinking, like the
+	// LiteLLM inbound decode in openai-completions. Replay picks the field.
+	if (Array.isArray(thinkingBlocks)) {
+		for (const entry of thinkingBlocks) {
+			if (typeof entry !== "object" || entry === null) continue;
+			if (Reflect.get(entry, "type") !== "redacted_thinking") continue;
+			const data = Reflect.get(entry, "data");
+			if (typeof data !== "string" || data.length === 0) continue;
+			parts.push({ type: "redactedThinking", data });
+		}
 	}
 	const text = stringifyContent(content);
 	if (text.length > 0) parts.push({ type: "text", text });
@@ -319,16 +334,17 @@ function buildAssistantMessage(
 }
 
 /**
- * Stamp the replayed tool-call turns that carry a Gemini signature as `model`'s own: they came from this gateway
- * model, and a turn labeled as a foreign model loses its signature in `transformMessages`. Native Gemini
- * transports replay the raw signature; every other transport keeps the stored envelope.
+ * Stamp the replayed turns that carry a Gemini signature or an encrypted reasoning trace as `model`'s own: they
+ * came from this gateway model, and a turn labeled as a foreign model loses both in `transformMessages`. Native
+ * Gemini transports replay the raw signature; every other transport keeps the stored envelope.
  */
-export function adoptReplayedGeminiSignatures(context: Context, model: Model): void {
+export function adoptReplayedOpaqueReasoning(context: Context, model: Model): void {
 	const nativeGemini =
 		model.api === "google-generative-ai" || model.api === "google-vertex" || model.api === "google-interactions";
 	for (const message of context.messages) {
 		if (message.role !== "assistant") continue;
-		if (!message.content.some(block => block.type === "toolCall" && block.thoughtSignature)) continue;
+		const carriesSignature = message.content.some(block => block.type === "toolCall" && block.thoughtSignature);
+		if (!carriesSignature && encryptedReasoningTraces(message.content).length === 0) continue;
 		message.provider = model.provider;
 		message.api = model.api;
 		message.model = model.id;
@@ -454,6 +470,14 @@ export function encodeResponse(message: AssistantMessage, requestedModelId: stri
 		// DeepSeek-style / o-series reasoning channel.
 		responseMessage.reasoning_content = reasoning;
 	}
+	// Encrypted traces are excluded from the readable reasoning channel by
+	// `flattenAssistant`; serialize them opaquely in `thinking_blocks` like
+	// the streaming done-case so non-streaming clients can retain and replay
+	// them instead of losing the ciphertext.
+	const encryptedTraces = encryptedReasoningTraces(message.content);
+	if (encryptedTraces.length > 0) {
+		responseMessage.thinking_blocks = encryptedTraces.map(data => ({ type: "redacted_thinking", data }));
+	}
 	if (toolCalls.length > 0) {
 		responseMessage.tool_calls = toolCalls.map(tc => {
 			const extraContent = geminiToolCallExtraContent(tc.thoughtSignature);
@@ -525,7 +549,9 @@ function flattenAssistant(message: AssistantMessage): {
 			case "redactedThinking":
 				// Opaque blob — surface verbatim on the reasoning channel so the
 				// concatenation round-trips through clients that just echo it.
-				reasoning += part.data;
+				// Encrypted `rt1` traces are the exception: they must not surface
+				// as readable reasoning text on the non-streaming wire.
+				if (!isEncryptedReasoningTrace(part.data)) reasoning += part.data;
 				break;
 			case "toolCall":
 				toolCalls.push(part);
@@ -796,7 +822,7 @@ export function encodeStream(
 							break;
 						}
 
-						case "done":
+						case "done": {
 							finishReason =
 								event.reason === "toolUse"
 									? "tool_calls"
@@ -805,11 +831,20 @@ export function encodeStream(
 										: hasToolCalls
 											? "tool_calls"
 											: "stop";
+							// Encrypted traces never stream as deltas; preserve them opaquely so
+							// clients keep the replayable payload without rendering it as thinking text.
+							for (const data of encryptedReasoningTraces(event.message.content)) {
+								writeSse(
+									controller,
+									baseChunk({ thinking_blocks: [{ type: "redacted_thinking", data }] }, null),
+								);
+							}
 							writeSse(controller, baseChunk({}, finishReason, event.message));
 							if (includeUsage) writeUsage(controller, event.message);
 							controller.enqueue(encoder.encode("data: [DONE]\n\n"));
 							controller.close();
 							return;
+						}
 
 						case "error": {
 							const msg = event.error.errorMessage ?? "stream error";
