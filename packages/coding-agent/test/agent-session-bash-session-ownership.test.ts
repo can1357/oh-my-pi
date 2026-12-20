@@ -482,8 +482,8 @@ describe("AgentSession bash session ownership", () => {
 		});
 	});
 
-	it("keeps the spill of a command a fork interrupts out of the fork", async () => {
-		const oldSessionFile = await createSeededSession();
+	/** Starts a command that has spilled and keeps writing until `finish` runs. */
+	async function startSpillingCommand() {
 		const head = "head\n".repeat(12_000);
 		await Bun.write(path.join(tempDir.path(), "output.txt"), head);
 		const spilling = Promise.withResolvers<void>();
@@ -496,13 +496,37 @@ describe("AgentSession bash session ownership", () => {
 			},
 		);
 		await spilling.promise;
-		expect(await session.fork()).toBe(true);
-		await Bun.write(path.join(tempDir.path(), "release"), "");
-		const { artifactId } = await running;
-		if (!artifactId) throw new Error("Truncated bash result has no artifact ID");
+		return {
+			full: `${head}tail`,
+			async finish(): Promise<string> {
+				await Bun.write(path.join(tempDir.path(), "release"), "");
+				const { artifactId } = await running;
+				if (!artifactId) throw new Error("Truncated bash result has no artifact ID");
+				return artifactId;
+			},
+		};
+	}
+
+	it.each([
+		["fork", () => session.fork()],
+		[
+			"rewind",
+			async () => {
+				const seed = session.sessionManager
+					.getEntries()
+					.find(entry => entry.type === "message" && entry.message.role === "user");
+				return !(await session.branch(seed!.id)).cancelled;
+			},
+		],
+	])("keeps the spill of a command a %s interrupts out of the new session", async (_label, transition) => {
+		const oldSessionFile = await createSeededSession();
+		const command = await startSpillingCommand();
+		expect(await transition()).toBe(true);
+		const artifactId = await command.finish();
+		await session.sessionManager.flush();
 
 		const oldSession = await openSession(oldSessionFile);
-		expect(await Bun.file((await oldSession.getArtifactPath(artifactId))!).text()).toBe(`${head}tail`);
+		expect(await Bun.file((await oldSession.getArtifactPath(artifactId))!).text()).toBe(command.full);
 		expect(await session.sessionManager.getArtifactPath(artifactId)).toBeNull();
 	});
 

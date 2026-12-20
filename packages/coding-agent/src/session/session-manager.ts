@@ -3319,6 +3319,11 @@ export class SessionManager {
 		this.#stowColdEntries();
 	}
 
+	/** Settles once the background artifact copy into this session file (a branch or move-off) is done. */
+	async waitForArtifactCopy(): Promise<void> {
+		await this.#pendingArtifactCopy?.done;
+	}
+
 	/**
 	 * Start a new session and persist its header before returning, except for a
 	 * `drop` (/delete) successor.
@@ -5435,6 +5440,8 @@ export class SessionManager {
 			trigger?: SessionForkTrigger;
 			origin?: SessionBranchOrigin;
 			copyArtifacts?: boolean;
+			/** Spill files the copy leaves behind: ones running commands are still writing. */
+			skipArtifacts?: ReadonlySet<string>;
 			subagentTree?: SubagentTreeSpend;
 		},
 	): string | undefined {
@@ -5536,7 +5543,7 @@ export class SessionManager {
 		if (options?.copyArtifacts && sourceSessionFile) {
 			this.#pendingArtifactCopy = {
 				sessionFile: newSessionFile,
-				done: copySessionArtifacts(sourceSessionFile, newSessionFile),
+				done: copySessionArtifacts(sourceSessionFile, newSessionFile, options.skipArtifacts),
 			};
 		}
 		this.#expectedDiskSize = null;
