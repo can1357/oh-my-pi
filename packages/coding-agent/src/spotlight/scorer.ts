@@ -52,10 +52,6 @@ export class RecordingScorer implements Scorer {
 			this.usage.failureCauses ??= {};
 			this.usage.failureCauses[cause] = (this.usage.failureCauses[cause] ?? 0) + 1;
 			logger.debug("spotlight ranking failed", { status: error.status, code: error.code, error: error.message });
-			// A cold or unreachable endpoint may be ready for the next tool call.
-			if (error.status === 0 && error.code !== "no_credential" && error.code !== "policy" && !signal?.aborted) {
-				this.#client.warm();
-			}
 			return null;
 		}
 	}
