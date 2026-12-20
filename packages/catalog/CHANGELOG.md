@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Stopped splitting Jev judgments into batches of 32, avoiding repeated input for larger requests. Gateways that reuse Jev model IDs no longer inherit that limit ([#23591](https://github.com/can1357/oh-my-pi/pull/23591) by [@xiyihan0](https://github.com/xiyihan0)).
+
 ## [19.8.5] - 2026-12-20
 
 ### Fixed
