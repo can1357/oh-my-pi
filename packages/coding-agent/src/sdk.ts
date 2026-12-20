@@ -4821,6 +4821,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				getEditReplaceTool: getCursorBridgeEditTool,
 				getToolContext: () => toolContextStore.getContext(undefined, true),
 				getJudge: (purpose, s) => extensionRunner.getJudge(purpose, s),
+				runToolGuard: (tool, args, tier, signal) => extensionRunner.runToolGuard(tool, args, tier, signal),
 				mcpResources: cursorMcpResources,
 				emitEvent: event => cursorEventEmitter?.(event),
 				getTodoPhases: () => session.getTodoPhases(),

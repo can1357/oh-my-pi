@@ -324,7 +324,7 @@ import { type ConfiguredThinkingLevel } from "../utils/render-utils";
 import { isAttachmentOnlyTitleInput, isLowSignalTitleInput } from "../tiny/text";
 import type { ImageAttachmentEntry, ToolSession } from "../tools";
 import { resolveApproval } from "../tools/approval";
-import { type AskToolDetails } from "../tools/details/ask";
+import { ASK_CONSENT_ENTRY, type AskToolDetails, isAskConsent } from "../tools/details/ask";
 import { recoverAskHtml } from "../tools/ask";
 import {
 	armIdleCloseForOwner,
@@ -3561,7 +3561,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				stop: reason => {
 					void this.abort({ reason });
 				},
-				isBuiltInTool: name => this.hasBuiltInTool(name),
+				// The built-in `ask` form's own records, kept per answer on the branch: an extension's `ask`, a
+				// result hook, or a tool registered later cannot add or forge one.
+				askConsents: () =>
+					this.sessionManager
+						.getBranch()
+						.flatMap(entry =>
+							entry.type === "custom" && entry.customType === ASK_CONSENT_ENTRY && isAskConsent(entry.data)
+								? [entry.data]
+								: [],
+						),
 				sessionId: () => this.sessionManager.getSessionId(),
 				// Compaction replaces the context, not the branch: the requests stay readable there.
 				requestMessages: () =>
@@ -3798,6 +3807,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			restrictOAuthAccounts: providerSessionId => this.#accountPoolScope?.restrict(providerSessionId),
 			agentKind: () => this.#agentKind,
 			getJudge: (purpose, settingsOverride) => this.#extensionRunner?.getJudge(purpose, settingsOverride),
+			runToolGuard: async (tool, args, tier, signal) =>
+				this.#extensionRunner?.runToolGuard(tool, args, tier, signal),
 		};
 		const sharedTransformProviderContext = config.transformProviderContext;
 		this.#advisors = new SessionAdvisors(advisorsHost, {

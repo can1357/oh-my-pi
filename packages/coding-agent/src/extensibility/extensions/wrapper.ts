@@ -687,9 +687,15 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 			let refusal: string | undefined;
 			try {
 				// The calls of one message start together: the guard judges this one only once the earlier calls
-				// that can change what it reads for it have run.
-				refusal = await this.runner.runToolGuard?.(this.tool, resolvedArgs, resolved.tier, signal, matches =>
-					earlierCalls(context, signal, matches),
+				// that can change what it reads for it have run. It checks targets on the private arguments that run,
+				// but shows the judge only the observable ones, configured secrets masked.
+				refusal = await this.runner.runToolGuard?.(
+					this.tool,
+					resolvedArgs,
+					resolved.tier,
+					signal,
+					matches => earlierCalls(context, signal, matches),
+					observableArgs,
 				);
 			} catch (err) {
 				cancelPreflight();

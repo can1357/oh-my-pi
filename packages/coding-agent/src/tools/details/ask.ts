@@ -11,7 +11,22 @@ export interface AskToolDetails {
 	timedOut?: boolean;
 }
 
-/** Whether a tool result's `details` has the {@link AskToolDetails} shape: an `answers` array and, if any, a `notes` array. */
-export function isAskToolDetails(value: unknown): value is AskToolDetails {
-	return isRecord(value) && Array.isArray(value.answers) && (value.notes === undefined || Array.isArray(value.notes));
+/** Custom session entry the built-in `ask` tool appends when the user submits its form; extensions cannot write it. */
+export const ASK_CONSENT_ENTRY = "ask-consent";
+
+/** The user's own submission of a built-in `ask` form, recorded by the tool itself, never read back from its result. */
+export interface AskConsent {
+	toolCallId: string;
+	answers: FormAnswer[];
+	notes?: OptionNote[];
+}
+
+/** Whether a custom entry's `data` has the {@link AskConsent} shape. */
+export function isAskConsent(value: unknown): value is AskConsent {
+	return (
+		isRecord(value) &&
+		typeof value.toolCallId === "string" &&
+		Array.isArray(value.answers) &&
+		(value.notes === undefined || Array.isArray(value.notes))
+	);
 }

@@ -11,6 +11,7 @@ import {
 	resolveToolEffect,
 	TOOL_RESULT_ADDITIONAL_CONTEXT,
 	type ToolResultWithAdditionalContext,
+	type ToolTier,
 	validateAgentToolArguments,
 } from "@oh-my-pi/pi-agent-core";
 import type {
@@ -109,6 +110,8 @@ interface CursorExecBridgeOptions {
 	getEditReplaceTool?: () => CursorBridgeTool | undefined;
 	getToolContext?: () => AgentToolContext | undefined;
 	getJudge?: (purpose: string, settings?: Settings) => Judge | undefined;
+	/** The session's tool guard (`tools.guard`): its refusal of a call approval allowed, or undefined to run it. */
+	runToolGuard?: (tool: AgentTool, args: unknown, tier: ToolTier, signal?: AbortSignal) => Promise<string | undefined>;
 	emitEvent?: (event: AgentEvent) => void;
 	/**
 	 * Whether frames that mutate the filesystem WITHOUT running a registry tool
@@ -536,9 +539,24 @@ async function refuseByWritePolicy(
 			return formatInterceptionDenyReason(interception) ?? `Tool "${toolName}" was intercepted.`;
 		}
 	}
-	if (policy === "allow") return null;
-	return `Tool "${toolName}" requires approval, which this channel cannot request.`;
+	if (policy !== "allow") return `Tool "${toolName}" requires approval, which this channel cannot request.`;
+	// No prompt is asked here, so the tool guard screens the mutation like any unprompted write.
+	const cwd = options.getCwd?.() ?? options.cwd;
+	const frameTool = {
+		name: toolName,
+		label: toolName,
+		description: NATIVE_WRITE_DESCRIPTIONS[toolName] ?? toolName,
+		approval: "write",
+		approvalCacheTargets: () => [resolveToCwd(pathArg, cwd)],
+	} as unknown as AgentTool;
+	return (await options.runToolGuard?.(frameTool, { path: pathArg }, "write", signal)) ?? null;
 }
+
+/** What the native frames that mutate the filesystem directly do, as the tool guard's judge reads them. */
+const NATIVE_WRITE_DESCRIPTIONS: Readonly<Record<string, string>> = {
+	delete: "Deletes the file at `path` (Cursor's native delete).",
+	write: "Writes an MCP resource's contents to the file at `path` (Cursor's resource download).",
+};
 
 async function executeDelete(
 	options: CursorExecBridgeOptions,

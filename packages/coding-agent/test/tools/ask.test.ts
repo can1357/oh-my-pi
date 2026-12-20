@@ -14,6 +14,7 @@ import type {
 } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { AskTool, recoverAskHtml } from "@oh-my-pi/pi-coding-agent/tools/ask";
+import { ASK_CONSENT_ENTRY } from "@oh-my-pi/pi-coding-agent/tools/details/ask";
 import { ToolAbortError } from "@oh-my-pi/pi-coding-agent/tools/tool-errors";
 import * as terminalSession from "@oh-my-pi/pi-tui/driver/session";
 import { tagImageAttachmentSource } from "@oh-my-pi/pi-coding-agent/utils/image-source";
@@ -197,6 +198,32 @@ describe("AskTool form dialog", () => {
 		);
 		expect(result.details?.timedOut).toBe(true);
 		expect(result.details?.notes).toEqual(notes);
+	});
+
+	it("records the user's own submission for the tool guard, and nothing for a timed-out form", async () => {
+		const entries: { customType: string; data: unknown }[] = [];
+		const sessionManager = {
+			appendCustomEntry: (customType: string, data?: unknown) => {
+				entries.push({ customType, data });
+				return "entry";
+			},
+		} as unknown as ToolSession["sessionManager"];
+		const tool = new AskTool(createSession({ sessionManager }));
+		const run = (timedOut: boolean) =>
+			tool.execute(
+				"ask-7",
+				{ html: DB_FORM },
+				undefined,
+				undefined,
+				createContext({ formDialog: async () => ({ data: { store: "sqlite", ttl: 30 }, timedOut }) }),
+			);
+
+		await run(true);
+		expect(entries).toEqual([]);
+		const result = await run(false);
+		expect(entries).toEqual([
+			{ customType: ASK_CONSENT_ENTRY, data: { toolCallId: "ask-7", answers: result.details?.answers } },
+		]);
 	});
 
 	it("tells the model a note sits on an unchosen option, keeping the note's lines", async () => {

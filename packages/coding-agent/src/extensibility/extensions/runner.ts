@@ -176,13 +176,18 @@ export interface ToolCallPreflight {
  * refusal shown to the model in place of the result, or undefined to run the call.
  */
 export interface ToolCallGuard {
-	/** `earlier` waits for the batch's earlier calls `matches` accepts; a guard that judges awaits those it reads after. */
+	/**
+	 * `earlier` waits for the batch's earlier calls `matches` accepts; a guard that judges awaits those it reads after.
+	 * `args` are the arguments that run (secrets restored), for local checks; `judgmentArgs` is what may leave the
+	 * process, with configured secrets masked.
+	 */
 	check(
 		tool: AgentTool,
 		args: unknown,
 		tier: ToolTier,
 		signal?: AbortSignal,
 		earlier?: (matches: (call: EarlierToolCall) => boolean) => Promise<void> | undefined,
+		judgmentArgs?: unknown,
 	): Promise<string | undefined>;
 }
 
@@ -904,8 +909,9 @@ export class ExtensionRunner {
 		tier: ToolTier,
 		signal?: AbortSignal,
 		earlier?: (matches: (call: EarlierToolCall) => boolean) => Promise<void> | undefined,
+		judgmentArgs?: unknown,
 	): Promise<string | undefined> {
-		return this.#toolGuard?.check(tool, args, tier, signal, earlier);
+		return this.#toolGuard?.check(tool, args, tier, signal, earlier, judgmentArgs);
 	}
 
 	async runToolCallPreflightBefore(
