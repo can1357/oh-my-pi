@@ -586,6 +586,7 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 		const languages = [backend.id];
 		const tailBuffer = new TailBuffer(DEFAULT_MAX_BYTES * 2);
 		const shellNotices: string[] = [];
+		let backgroundJobIds: Set<string> | undefined;
 		const images: ImageContent[] = [];
 		const cellResult: EvalCellResult = {
 			index: 0,
@@ -611,6 +612,16 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 						: cellResult,
 				],
 			};
+			if (backgroundJobIds) {
+				let backgroundJobs: { id: string; label: string }[] | undefined;
+				for (const id of backgroundJobIds) {
+					const job = session.asyncJobManager?.getJob(id);
+					if (job?.type === "bash" && job.status === "running") {
+						(backgroundJobs ??= []).push({ id, label: job.label });
+					}
+				}
+				if (backgroundJobs) details.backgroundJobs = backgroundJobs;
+			}
 			if (live && images.length > 0) details.images = images;
 			if (notice) details.notice = notice;
 			return details;
@@ -676,8 +687,15 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 					onStatus: event => {
 						if (event.op === EVAL_TIMEOUT_PAUSE_OP) return idle?.pause();
 						if (event.op === EVAL_TIMEOUT_RESUME_OP) return idle?.resume();
-						if (event.op === "run" && typeof event.shellJobNotice === "string")
-							shellNotices.push(event.shellJobNotice);
+						if (event.op === "run") {
+							if (typeof event.shellJobNotice === "string") shellNotices.push(event.shellJobNotice);
+							// Display events are bounded; recovery must keep handles from earlier bridge calls too.
+							if (Array.isArray(event.backgroundJobIds)) {
+								for (const id of event.backgroundJobIds) {
+									if (typeof id === "string") (backgroundJobIds ??= new Set()).add(id);
+								}
+							}
+						}
 						if (event.op === "log" && journal) journal.push(`${String(event.message ?? "")}\n`);
 						recordStatusEvent(cellResult, resolveStatusEvent(event));
 						pushUpdate();
