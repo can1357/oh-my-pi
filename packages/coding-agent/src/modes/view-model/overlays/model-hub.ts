@@ -79,7 +79,7 @@ export interface ScopedModelItem {
 export type ModelRoleSelectionScope = "global" | "project";
 
 export interface ModelHubCallbacks {
-	/** Persist a role assignment. */
+	/** Assign a role in the active storage mode. Only project mode offers a choice of scopes. */
 	onAssign: (
 		model: Model,
 		role: string,
@@ -144,5 +144,5 @@ export interface ModelHubOptions {
 	/** Preselect this provider's sidebar entry (e.g. when reopening after /login). */
 	initialProviderId?: string;
 	/** `provider/id` of the session's model, marked current in the native picker. */
-	currentSelector?: string;
+	currentSelector?: () => string | undefined;
 }

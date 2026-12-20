@@ -17,6 +17,7 @@ import { cfgAdvisorEnabled } from "../advisor/settings";
 import { cfgContextFilesExtra } from "../session/context-settings";
 import { cfgToolsRestrictedFolders } from "../tools/settings";
 import { cfgAuthUnpausedProviders } from "./model-settings";
+import { cfgSpotlightExperimentEnabled } from "../spotlight/settings";
 import { cfgLspLocalBinaries, cfgLspProjectConfig, cfgLspWorkspaceDiagnostics } from "../lsp/settings";
 import { nativeRendering } from "@oh-my-pi/pi-tui";
 import { terminalCapabilities } from "@oh-my-pi/pi-tui/driver/session";
@@ -49,7 +50,14 @@ const CONDITIONS: Record<string, () => boolean> = {
 	lspProjectConfigNotProject: whenSettings(s => cfgLspProjectConfig.provenance(s) !== "project"),
 	lspLocalBinariesNotProject: whenSettings(s => cfgLspLocalBinaries.provenance(s) !== "project"),
 	lspWorkspaceDiagnosticsNotProject: whenSettings(s => cfgLspWorkspaceDiagnostics.provenance(s) !== "project"),
+	// Off, nothing calls Spotlight, so the panel does not show it as a choice either.
+	spotlightEnabled: whenSettings(s => cfgSpotlightExperimentEnabled.get(s)),
 };
+
+/** Resolves a {@link SubmenuOption.condition} name; an unknown name holds. */
+function optionCondition(name: string): boolean {
+	return CONDITIONS[name]?.() ?? true;
+}
 
 /** Description suffix telling the panel user that an environment variable is in play. */
 function envNote(setting: AnySetting): string {
@@ -79,6 +87,7 @@ export function createSettingsHost(): SettingsHost {
 				enumValues: setting.enumValues,
 				credential: setting.isCredential,
 				condition: ui.condition ? CONDITIONS[ui.condition] : undefined,
+				optionCondition,
 			});
 		}
 	}
