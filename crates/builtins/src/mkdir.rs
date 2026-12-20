@@ -10,8 +10,6 @@ use std::{
 };
 
 use clap::{Arg, ArgAction, ArgMatches, Command, builder::ValueParser, parser::ValuesRef};
-#[cfg(target_os = "linux")]
-use omp_vfs::BlockingFs;
 use omp_vfs::{DirOptions, is_virtual_path, parent_path};
 use uucore::{display::Quotable, fs};
 #[cfg(not(windows))]
@@ -32,52 +30,35 @@ mod options {
 
 struct Config {
 	recursive: bool,
-	mode:      u32,
+	/// The `-m` mode, if given.
+	mode:      Option<u32>,
 	verbose:   bool,
 }
 
 #[cfg(windows)]
-fn get_mode(_matches: &ArgMatches, _umask: u32) -> Result<u32, String> {
-	Ok(DEFAULT_PERM)
+fn get_mode(_matches: &ArgMatches, _umask: u32) -> Result<Option<u32>, String> {
+	Ok(None)
 }
 
 #[cfg(not(windows))]
-fn get_mode(matches: &ArgMatches, umask: u32) -> Result<u32, String> {
-	if let Some(mode_arg) = matches.get_one::<String>(options::MODE) {
-		mode::parse_chmod(DEFAULT_PERM, mode_arg, true, umask)
-	} else {
-		// If no mode argument is specified, return the mode derived from umask.
-		Ok(!umask & DEFAULT_PERM)
-	}
+fn get_mode(matches: &ArgMatches, umask: u32) -> Result<Option<u32>, String> {
+	matches
+		.get_one::<String>(options::MODE)
+		.map(|mode_arg| mode::parse_chmod(DEFAULT_PERM, mode_arg, true, umask))
+		.transpose()
 }
 
 #[derive(Debug)]
 enum MkdirError {
 	Message(String),
-	Io { context: Option<String>, source: io::Error },
-}
-
-impl MkdirError {
-	fn io(source: io::Error) -> Self {
-		Self::Io { context: None, source }
-	}
-
-	#[cfg(all(unix, target_os = "linux"))]
-	fn io_with_context(source: io::Error, context: String) -> Self {
-		Self::Io { context: Some(context), source }
-	}
+	Io(io::Error),
 }
 
 impl fmt::Display for MkdirError {
 	fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
 		match self {
 			Self::Message(message) => formatter.write_str(message),
-			Self::Io { context, source } => {
-				if let Some(context) = context {
-					write!(formatter, "{context}: ")?;
-				}
-				formatter.write_str(&strip_errno(source))
-			},
+			Self::Io(source) => formatter.write_str(&strip_errno(source)),
 		}
 	}
 }
@@ -210,43 +191,6 @@ fn strip_dot_for_creation(path: &Path) -> PathBuf {
 	PathBuf::from(spelled)
 }
 
-#[cfg(all(unix, target_os = "linux"))]
-fn chmod(
-	filesystem: &BlockingFs,
-	fs_path: &Path,
-	display_path: &Path,
-	mode: u32,
-) -> Result<(), MkdirError> {
-	filesystem
-		.set_permissions(fs_path, omp_vfs::Permissions::from_mode(mode))
-		.map_err(|source| {
-			MkdirError::io_with_context(
-				source,
-				format!("cannot set permissions {}", display_path.quote()),
-			)
-		})
-}
-
-/// Permission bits inherited from the `system.posix_acl_default` ACL on `path`,
-/// or 0 when it has none.
-///
-/// The xattr value is a 4 byte header followed by `posix_acl_entry` records
-/// (`e_tag: u16, e_perm: u16, e_id: u32`) separated by `0xFFFFFFFF`; see
-/// `include/uapi/linux/posix_acl_xattr.h`.
-#[cfg(all(unix, target_os = "linux"))]
-fn acl_default_perm_bits(filesystem: &BlockingFs, path: &Path) -> u32 {
-	let Ok(Some(value)) = filesystem.get_xattr(path, "system.posix_acl_default", false) else {
-		return 0;
-	};
-	if value.len() < 3 {
-		return 0;
-	}
-	let entries: Vec<u8> = value[3..].iter().copied().filter(|&byte| byte != 255).collect();
-	entries.as_chunks::<4>().0.iter().fold(0, |perm, &[_, _, lo, hi]| {
-		(perm << 3) | u32::from(lo) | u32::from(hi)
-	})
-}
-
 /// Creates `path`; with `-p`, also its missing ancestors.
 fn create_dir(
 	path: &Path,
@@ -276,7 +220,7 @@ fn create_dir(
 		// The leaf is tried first; its ancestors are looked at only when it
 		// reports one missing.
 		match create_single_dir(path, is_parent, config, host) {
-			Err(MkdirError::Io { source, .. }) if source.kind() == io::ErrorKind::NotFound => {},
+			Err(MkdirError::Io(source)) if source.kind() == io::ErrorKind::NotFound => {},
 			result => return result,
 		}
 	}
@@ -309,47 +253,33 @@ fn create_single_dir(
 	let filesystem = host.fs().clone();
 	let fs_path = host.resolve(path);
 
+	// As GNU mkdir: `-p` parents get `0o777` under the umask less `u+wx`, and
+	// `-m` its mode under no umask; host directories go through a view with
+	// that mask, so a parent's default ACL and setgid bit apply as `mkdir(2)`
+	// applies them. Providers apply the mode as given.
 	#[cfg(unix)]
-	let create_mode = if is_parent {
-		// Parents made by `-p` use the umask-derived mode with `u+wx` restored.
-		(!host.umask() & 0o777) | 0o300
-	} else {
-		config.mode
+	let (filesystem, create_mode) = {
+		let umask = host.umask();
+		let (mode, mask) = match config.mode {
+			_ if is_parent => (DEFAULT_PERM, umask & !0o300),
+			Some(mode) => (mode, 0),
+			None => (DEFAULT_PERM, umask),
+		};
+		if filesystem.is_native_local(&fs_path) {
+			(filesystem.with_creation_mask(Some(mask)), mode)
+		} else {
+			(filesystem, mode & !mask)
+		}
 	};
 	#[cfg(not(unix))]
-	let create_mode = config.mode;
+	let create_mode = config.mode.unwrap_or(DEFAULT_PERM);
 
 	match filesystem.create_dir_with(&fs_path, &DirOptions::new().mode(create_mode)) {
 		Ok(()) => {
-			// The effective umask (the shell's, which the filesystem applies,
-			// or else the host's, which the kernel applies) cleared bits that
-			// `-m` and `-p` parents must keep. The host umask is shared with
-			// every thread of the host, so it is never changed; the directory
-			// is `chmod`ed instead, as GNU mkdir does for `-m`. Providers apply
-			// the mode as given.
-			#[cfg(unix)]
-			if filesystem.is_native_local(&fs_path) && create_mode & host.umask() != 0 {
-				filesystem
-					.set_permissions(&fs_path, omp_vfs::Permissions::from_mode(create_mode))
-					.map_err(|source| MkdirError::Io {
-						context: Some(format!("cannot set permissions {}", path.quote())),
-						source,
-					})?;
-			}
-
 			if config.verbose {
 				writeln!(host.stdout, "mkdir: created directory {}", path.quote())
-					.map_err(MkdirError::io)?;
+					.map_err(MkdirError::Io)?;
 			}
-			// Reaching here proves the directory is new.
-			#[cfg(all(unix, target_os = "linux"))]
-			{
-				let acl_perm_bits = acl_default_perm_bits(&filesystem, &fs_path);
-				if acl_perm_bits != 0 {
-					chmod(&filesystem, &fs_path, path, create_mode | acl_perm_bits)?;
-				}
-			}
-
 			Ok(())
 		},
 		// A missing ancestor cannot leave `path` a directory; `-p` creates it.
@@ -358,11 +288,11 @@ fn create_single_dir(
 				matches!(path.components().next_back(), Some(std::path::Component::ParentDir));
 			if config.verbose && is_parent && config.recursive && !ends_with_parent_dir {
 				writeln!(host.stdout, "mkdir: created directory {}", path.quote())
-					.map_err(MkdirError::io)?;
+					.map_err(MkdirError::Io)?;
 			}
 			Ok(())
 		},
-		Err(source) => Err(MkdirError::io(source)),
+		Err(source) => Err(MkdirError::Io(source)),
 	}
 }
 
@@ -440,5 +370,69 @@ mod tests {
 			.mode()
 			& 0o777;
 		assert_eq!(parent_mode & 0o300, 0o300);
+	}
+
+	#[cfg(unix)]
+	fn mode(path: &std::path::Path) -> u32 {
+		use std::os::unix::fs::PermissionsExt;
+		std::fs::metadata(path).unwrap().permissions().mode() & 0o7777
+	}
+
+	/// Under a parent's default ACL the kernel derives the mode from the ACL,
+	/// as for `/usr/bin/mkdir`; no setuid, setgid, or sticky bit appears.
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn default_acl_sets_the_mode_without_special_bits() {
+		use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+		let cwd = tempfile::tempdir().unwrap();
+		let parent = cwd.path().join("shared");
+		std::fs::create_dir(&parent).unwrap();
+		std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o700)).unwrap();
+		let uid = std::fs::metadata(&parent).unwrap().uid();
+		// u::rwx,u:<uid>:rwx,g::---,m::rwx,o::---, as `setfacl -d -m u:<me>:rwx`
+		// writes it on a 0700 directory.
+		let mut acl = 2u32.to_le_bytes().to_vec();
+		for (tag, perm, id) in
+			[(1u16, 7u16, u32::MAX), (2, 7, uid), (4, 0, u32::MAX), (0x10, 7, u32::MAX), (0x20, 0, u32::MAX)]
+		{
+			acl.extend(tag.to_le_bytes());
+			acl.extend(perm.to_le_bytes());
+			acl.extend(id.to_le_bytes());
+		}
+		if omp_vfs::BlockingFs::native()
+			.set_xattr(&parent, "system.posix_acl_default", &acl, true)
+			.is_err()
+		{
+			// The filesystem has no POSIX ACLs.
+			return;
+		}
+
+		let (code, capture) = run_util::<Mkdir>(&["-p", "shared/a/b"], "", cwd.path());
+		assert_eq!(code, 0, "{}", capture.err());
+		assert_eq!(mode(&parent.join("a")), 0o770);
+		assert_eq!(mode(&parent.join("a/b")), 0o770);
+	}
+
+	/// New directories keep the setgid bit the kernel inherits from a setgid
+	/// parent.
+	#[cfg(unix)]
+	#[test]
+	fn setgid_parent_passes_its_bit_on() {
+		use std::os::unix::fs::PermissionsExt;
+
+		let cwd = tempfile::tempdir().unwrap();
+		let parent = cwd.path().join("shared");
+		std::fs::create_dir(&parent).unwrap();
+		std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o2775)).unwrap();
+		if mode(&parent) & 0o2000 == 0 {
+			// Not a member of the directory's group.
+			return;
+		}
+
+		let (code, capture) = run_util::<Mkdir>(&["-p", "shared/a/b"], "", cwd.path());
+		assert_eq!(code, 0, "{}", capture.err());
+		assert_eq!(mode(&parent.join("a")) & 0o7000, 0o2000);
+		assert_eq!(mode(&parent.join("a/b")) & 0o7000, 0o2000);
 	}
 }
