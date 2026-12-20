@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- With `task.promptCacheFanout` on (off by default), subagents started together on OpenAI GPT-5.6+ write their shared system prompt to the prompt cache once and read it from there, instead of each paying to write it.
+
 ## [19.8.5] - 2026-12-20
 
 ### Added
