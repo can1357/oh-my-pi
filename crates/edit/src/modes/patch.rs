@@ -1561,11 +1561,13 @@ fn require_diff<'a>(
 				Some(rename) => format!(
 					"Update operation requires diff (hunks): {label} carries rename={rename:?} but no \
 					 diff. rename moves the file only together with diff hunks in the same entry; omit \
-					 rename entirely for a plain in-place update. No file was changed."
+					 rename entirely for a plain in-place update. Put `diff` first in the entry, \
+					 before `op`. No file was changed."
 				),
 				None => format!(
 					"Update operation requires diff (hunks): {label} has no diff. Add @@ hunks to the \
-					 entry's diff, or use op=delete to remove the file. No file was changed."
+					 entry's diff, or use op=delete to remove the file. Put `diff` first in the entry, \
+					 before `op`. No file was changed."
 				),
 			})),
 		},
