@@ -28,6 +28,16 @@ provider "stencil" {
 	// Cloud serves the delta tunnel at `GET /v1/tunnel` for Messages, Responses
 	// and Chat Completions; `providers.deltaTunnel` (on by default) decides whether omp uses it.
 	supports-delta-tunnel #true
+	// Cloud forwards each wire to hosts whose strictest image cap is 90 (Claude
+	// on Bedrock, the OpenRouter fallbacks); without a budget the 5-image floor
+	// evicted an early image on every new screenshot and rewrote the cached
+	// prompt from it. Cloud caps request bodies on /v1/{messages,responses,
+	// chat/completions} and the tunnel at 64 MiB; the image budget keeps an
+	// 8 MiB reserve under it, as DeepSeek's rule does.
+	catalog-endpoint-budgets #true
+	image-count-budget 90
+	inline-image-byte-budget 58720256
+	request-body-byte-limit 67108864
 
 	// Public fallback for cold starts; costs mirror Cloud's primary-route list
 	// prices. Live /v1/models replaces the chat roster.
