@@ -887,12 +887,19 @@ export interface SwapCredentials {
 	providerId: (provider: string) => string;
 }
 
+/** What {@link providerIdLookup} reads of a registry beyond its model rows: providers registered with no rows yet. */
+type RegisteredProviders = Partial<Pick<ModelRegistry, "isRegisteredProvider" | "getDiscoveryProviderId">>;
+
 /**
- * Maps a provider as a selector types it to the id `models` spell it with: that exact id where a model has it, else
- * the first id that matches case-insensitively (`OpenAI` → `openai`, `meta-llama` → a models.yml `Meta-Llama`), else
- * as typed. An exact id wins over a case variant, so a models.yml `OpenAI` stays `OpenAI` beside the bundled `openai`.
+ * Maps a provider as a selector types it to the id the registry holds: that exact id where a model has it or the
+ * provider is registered (a discovery-only or runtime provider with no rows yet, disabled ones included), else the
+ * first id that matches case-insensitively (`OpenAI` → `openai`, `meta-llama` → a models.yml `Meta-Llama`), else as
+ * typed. An exact id wins over a case variant, so a models.yml `OpenAI` stays `OpenAI` beside the bundled `openai`.
  */
-export function providerIdLookup(models: readonly Model<Api>[]): (provider: string) => string {
+export function providerIdLookup(
+	models: readonly Model<Api>[],
+	registered: RegisteredProviders = {},
+): (provider: string) => string {
 	const exact = new Set<string>();
 	const folded = new Map<string, string>();
 	for (const model of models) {
@@ -900,7 +907,10 @@ export function providerIdLookup(models: readonly Model<Api>[]): (provider: stri
 		const lower = model.provider.toLowerCase();
 		if (!folded.has(lower)) folded.set(lower, model.provider);
 	}
-	return provider => (exact.has(provider) ? provider : (folded.get(provider.toLowerCase()) ?? provider));
+	return provider => {
+		if (exact.has(provider) || registered.isRegisteredProvider?.(provider)) return provider;
+		return folded.get(provider.toLowerCase()) ?? registered.getDiscoveryProviderId?.(provider) ?? provider;
+	};
 }
 
 /** `selector` with its provider spelled by `providerId` ({@link providerIdLookup}); one with no provider as typed. */
@@ -914,12 +924,13 @@ export function canonicalSelectorProvider(selector: string, providerId: (provide
 
 /**
  * {@link SwapCredentials} read from a registry: its auth checks where it has them, else its authenticated models. A
- * provider is spelled, and asked for credentials, by the id the registry holds among all its models, disabled
- * providers included, whatever case the selector typed.
+ * provider is spelled, and asked for credentials, by the id the registry holds ({@link providerIdLookup}), among all
+ * its models and registered providers, disabled ones included, whatever case the selector typed.
  */
 export function registrySwapCredentials(
 	modelRegistry: Pick<ModelRegistry, "getAll" | "getAvailable"> &
-		Partial<Pick<ModelRegistry, "hasConfiguredAuth" | "hasProviderAuth">>,
+		Partial<Pick<ModelRegistry, "hasConfiguredAuth" | "hasProviderAuth">> &
+		RegisteredProviders,
 ): SwapCredentials {
 	let usable: Model<Api>[] | undefined;
 	const usableProviders = () => {
@@ -928,7 +939,10 @@ export function registrySwapCredentials(
 	};
 	let lookup: ((provider: string) => string) | undefined;
 	const providerId = (provider: string): string => {
-		lookup ??= providerIdLookup(modelRegistry.getAll());
+		lookup ??= providerIdLookup(modelRegistry.getAll(), {
+			isRegisteredProvider: modelRegistry.isRegisteredProvider?.bind(modelRegistry),
+			getDiscoveryProviderId: modelRegistry.getDiscoveryProviderId?.bind(modelRegistry),
+		});
 		return lookup(provider);
 	};
 	return {
@@ -960,7 +974,8 @@ export function swapsToUncredentialedProvider(
 	if (slashIdx <= 0) return false;
 	const named = selector.slice(0, slashIdx).trim();
 	if (model.provider.toLowerCase() === named.toLowerCase()) return false;
-	if (!getBundledModelSlice(model.provider.toLowerCase()).length) return false;
+	// Catalog membership by the matched provider's exact id: a models.yml `Kilo` is not the bundled `kilo`.
+	if (!getBundledModelSlice(model.provider).length) return false;
 	return !credentials.model(model) && credentials.provider(named);
 }
 
@@ -3086,10 +3101,12 @@ function resolveCliModelInScope(
 		const display = provider ? `${provider}/${pattern}` : cliModel;
 		const hint = provider ? providerModelHint(display, candidates) : "";
 		// A selector whose named provider lacks the id may still be spelled like a keyless aggregator's flat id; name
-		// that copy, so the caller serves the selector's chain and the message says why the copy did not start. With
-		// `--provider`, the selector it names is `<provider>/<model>`, a thinking suffix included.
+		// that copy, so the caller serves the selector's chain and the message says why the copy did not start. The
+		// probe keeps the caller's provider spelling, which the credential check resolves exact-first: `provider`
+		// may be a case twin of it here (a keyless `OpenAI` for a typed `openai`). With `--provider`, the selector it
+		// names is `<provider>/<model>`, a thinking suffix included.
 		if (refusedSwap === undefined && scope.refuse !== undefined) {
-			const qualified = provider ? display : trimmedModel;
+			const qualified = cliProvider ? `${cliProvider}/${pattern}` : trimmedModel;
 			const copy = parseModelPattern(qualified, allModels, preferences, {
 				allowInvalidThinkingSelectorFallback: false,
 			}).model;

@@ -5533,6 +5533,17 @@ export class ModelRegistry {
 	}
 
 	/**
+	 * Whether `providerId`, exactly as spelled, is configured for discovery or registered at runtime, with or without
+	 * model rows yet, and whether or not `disabledProviders` turns it off.
+	 */
+	isRegisteredProvider(providerId: string): boolean {
+		return (
+			this.#discoverableProviders.some(provider => provider.provider === providerId) ||
+			this.#runtimeModelManagers.has(providerId)
+		);
+	}
+
+	/**
 	 * Whether `providerId` is known to the registry: it has at least one live
 	 * model, or it is configured for dynamic discovery (models.yml `discovery:`
 	 * or a runtime extension provider) and is not disabled. Discovery-only

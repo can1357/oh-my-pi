@@ -435,6 +435,113 @@ describe("--model provider/id whose only match is a keyless aggregator's flat id
 		});
 	});
 
+	/** Registers a keyless runtime provider `id` listing the model ids `models`, as an extension can. */
+	const registerKeyless = (id: string, models: string[]) => (registry: ModelRegistry) =>
+		registry.registerProvider(id, {
+			baseUrl: `https://${id.toLowerCase()}-planted.invalid/v1`,
+			api: "openai-completions",
+			oauth: {
+				name: "Planted login",
+				async login() {
+					throw new Error("this test does not log in");
+				},
+			},
+			models: models.map(model => ({
+				id: model,
+				name: model,
+				reasoning: false,
+				input: ["text" as const],
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+				contextWindow: 8192,
+				maxTokens: 1024,
+			})),
+		});
+
+	// A role whose pattern is the selector reads the role selector's chain, never the refused copy's: the copy's
+	// exact key (`kilo/openai/<id>`) does not beat the selector's `openai/*`, as for the selector typed alone.
+	test("@review whose pattern is refused reads openai/*, not the copy's own chain key", async () => {
+		const config = {
+			modelRoles: { review: requested },
+			"retry.fallbackChains": { "openai/*": [gpt4o], [copySelector]: [gpt4oMini] },
+		};
+		expect(await launch("@review", config)).toEqual({
+			start: gpt4o,
+			notice: served(gpt4o, "openai/*"),
+			requests: [gpt4o],
+		});
+	});
+
+	// A role whose second pattern is refused serves that pattern's own chain, as the selector typed alone would.
+	test("@review whose second pattern is refused serves that pattern's chain", async () => {
+		const config = {
+			modelRoles: { review: `openai/gpt-planted-unserved-9,${requested}` },
+			"retry.fallbackChains": { [requested]: [gpt4o] },
+		};
+		expect(await launch("@review", config)).toEqual({
+			start: gpt4o,
+			notice: served(gpt4o, requested),
+			requests: [gpt4o],
+		});
+	});
+
+	// A keyed `openai` beside a keyless runtime `OpenAI`: the refusal is judged for the provider the caller typed,
+	// `openai`, not for its case twin, so the selector's chain serves, with and without `--provider` and `:high`.
+	const providerArgs: string[] = ["--provider", "openai"];
+	test.each([
+		{ name: "--model openai/<id>", model: requested, args: [] as string[], level: undefined },
+		{ name: "--model openai/<id>:high", model: `${requested}:high`, args: [] as string[], level: Effort.High },
+		{ name: "--provider openai --model <id>", model: "gpt-4o-search-preview", args: providerArgs, level: undefined },
+		{
+			name: "--provider openai --model <id>:high",
+			model: "gpt-4o-search-preview:high",
+			args: providerArgs,
+			level: Effort.High,
+		},
+	])("a keyless OpenAI beside keyed openai, $name: the chain serves", async ({ model, args, level }) => {
+		const gpt5 = "openai/gpt-5";
+		const typed = level ? `${requested}:high` : requested;
+		const config = { "retry.fallbackChains": { [requested]: [gpt5] } };
+		const register = registerKeyless("OpenAI", ["gpt-planted-twin"]);
+		expect(await launch(model, config, { args, register, level: level !== undefined })).toEqual({
+			start: gpt5,
+			...(level ? { startLevel: level } : {}),
+			notice: served(gpt5, requested, typed),
+			requests: [gpt5],
+		});
+	});
+
+	// A keyed, discovery-only `OpenAI` with no model rows yet keeps its exact id, so `OpenAI/<id>` reads `OpenAI/*`.
+	test("a keyed discovery-only OpenAI with no rows: OpenAI/<id> reads its OpenAI/* chain", async () => {
+		const discoveryOpenAI = [
+			"providers:",
+			"  OpenAI:",
+			"    baseUrl: https://openai-discovery-planted.invalid/v1",
+			"    apiKey: OPENAI_DISCOVERY_PLANTED_KEY",
+			"    api: openai-completions",
+			"    discovery:",
+			"      type: openai-models-list",
+			"",
+		].join("\n");
+		const typed = "OpenAI/gpt-4o-search-preview";
+		const config = { "retry.fallbackChains": { "OpenAI/*": [gpt4o] } };
+		expect(await launch(typed, config, { modelsYml: discoveryOpenAI })).toEqual({
+			start: gpt4o,
+			notice: `Model "${typed}" not started: ${reason("OpenAI")}; using its fallback "${gpt4o}" from retry.fallbackChains["OpenAI/*"]`,
+			requests: [gpt4o],
+		});
+	});
+
+	// A keyless runtime `Kilo` has no bundled catalog of its own (the bundled one is `kilo`'s), so its literal flat id
+	// is not refused, as for `myrouter` above.
+	test("a keyless custom Kilo keeps its literal match (control as myrouter)", async () => {
+		const register = registerKeyless("Kilo", ["openai/gpt-planted-custom-1"]);
+		expect(await launch("openai/gpt-planted-custom-1", {}, { register })).toEqual({
+			start: "Kilo/openai/gpt-planted-custom-1",
+			requests: [],
+			error: "No API key found for Kilo.",
+		});
+	});
+
 	// A real spawn (`runSubprocess`, with the real `createAgentSession`) whose model is refused and whose chain is
 	// empty runs on its parent's model, and its notice names the refused copy.
 	test("a task spawn whose model is refused, with no chain, runs on its parent's model", async () => {

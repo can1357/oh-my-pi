@@ -3899,15 +3899,23 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 						return refusedSelectorChain(refused);
 					}
 					if (resolved.configuredPatterns && resolved.configuredPatterns.length > 0) {
-						const primaryPatterns: Array<{
-							pattern: string;
-							retryFallback: InitialRetryFallbackState | undefined;
-						}> = resolved.configuredPatterns.map(pattern => ({
+						const configuredPatterns = resolved.configuredPatterns;
+						const primaryPatterns: DeferredPattern[] = configuredPatterns.map(pattern => ({
 							pattern,
 							retryFallback: undefined,
 						}));
+						// A later pattern of the role refused as another provider's keyless copy serves its own chain, as
+						// that selector typed alone would, after the role's patterns and ahead of the role's chain. The
+						// first pattern's chain is the role's, below.
+						const refusedLaterPatterns = configuredPatterns.slice(1).flatMap(pattern => {
+							if (parseModelPattern(pattern, availableModels, matchPreferences).model) return [];
+							const copy = parseModelPattern(pattern, allEnabledModels, matchPreferences).model;
+							return copy && swapsToUncredentialedProvider(pattern, copy, keylessCopy)
+								? refusedSelectorChain({ selector: pattern, model: copy })
+								: [];
+						});
 						if (!resolved.configuredRole || !cfgRetryModelFallback.get(settings)) {
-							return primaryPatterns;
+							return [...primaryPatterns, ...refusedLaterPatterns];
 						}
 						const fallbackContext: RetryFallbackResolutionContext = {
 							chains: expandDefaultRetryFallbackChains(cfgRetryFallbackChains.get(settings), [
@@ -3919,21 +3927,25 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 						};
 						// The role's first pattern, with its provider as the registry spells it (`OpenAI/x` reads
 						// `openai/*`), as for a refused selector above.
-						const originalSelector = canonicalSelectorProvider(
-							resolved.configuredPatterns[0],
-							keylessCopy.providerId,
-						);
+						const originalSelector = canonicalSelectorProvider(configuredPatterns[0], keylessCopy.providerId);
 						const availableOriginal = parseModelPattern(originalSelector, availableModels, matchPreferences);
-						const originalModel =
+						const matchedOriginal =
 							availableOriginal.model ??
 							parseModelPattern(originalSelector, allEnabledModels, matchPreferences).model;
+						// A refused copy is not the role's model: its selector's chain key (kilo's exact
+						// `kilo/openai/<id>`) must not beat the role selector's own (`openai/*`), so the chain is read by
+						// the role's configured selector and role name alone.
+						const originalModel =
+							matchedOriginal && swapsToUncredentialedProvider(originalSelector, matchedOriginal, keylessCopy)
+								? undefined
+								: matchedOriginal;
 						const chainKey = resolveRetryFallbackChainKey(
 							fallbackContext,
 							originalSelector,
 							originalModel,
 							resolved.configuredRole,
 						);
-						if (!chainKey) return primaryPatterns;
+						if (!chainKey) return [...primaryPatterns, ...refusedLaterPatterns];
 						const parsedOriginal = parseModelString(originalSelector, {
 							allowMaxSuffix: true,
 							allowAutoAlias: true,
@@ -3946,6 +3958,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 						};
 						return [
 							...primaryPatterns,
+							...refusedLaterPatterns,
 							...findRetryFallbackCandidates(fallbackContext, chainKey, originalSelector, originalModel, {
 								allowMissingPrimary: true,
 							}).map(candidate => ({ pattern: candidate.raw, retryFallback })),
