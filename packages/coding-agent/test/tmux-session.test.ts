@@ -26,7 +26,7 @@ function createRunner(captured: string | undefined = "shell\t1"): RecordingRunne
 		},
 		captureSync(args) {
 			calls.push(args);
-			if (args[0] === "show-window-options") return this.localStyles[args[4] as string] ?? "";
+			if (args[0] === "show-window-options" && args[4]) return this.localStyles[args[4]] ?? "";
 			if (args[4]?.startsWith("#{window-status-style}")) return this.styleBases;
 			return this.captured;
 		},
@@ -66,7 +66,7 @@ afterEach(() => {
 
 /** Every `rename-window` argv the runner saw, in order. */
 function renamedNames(): string[] {
-	return runner.calls.filter(args => args[0] === "rename-window").map(args => args[4] as string);
+	return runner.calls.filter(args => args[0] === "rename-window").map(args => args[4] ?? "");
 }
 
 describe("sanitizeTmuxWindowName", () => {
@@ -286,6 +286,19 @@ describe("TmuxWindowNamer accent", () => {
 		]);
 	});
 
+	it("keeps both styles intact when one local capture fails, without blocking the rename", async () => {
+		const capture = runner.captureSync.bind(runner);
+		runner.captureSync = args => (args[4] === "window-status-current-style" ? undefined : capture(args));
+		namer.sync("session", undefined, "#abcdef");
+		await namer.drain();
+		namer.restore();
+
+		expect(renamedNames()).toEqual(["session", "shell"]);
+		expect(runner.calls.filter(args => args[0] === "set-window-option")).toEqual([
+			["set-window-option", "-t", "%7", "automatic-rename", "on"],
+		]);
+	});
+
 	it("puts the styles back when the accent is turned off mid-session", async () => {
 		namer.sync("session", "/tmp/project", "#d787af");
 		await namer.drain();
@@ -312,6 +325,90 @@ describe("TmuxWindowNamer accent", () => {
 
 		expect(runner.calls).toContainEqual(["set-window-option", "-u", "-t", "%7", "window-status-style"]);
 		expect(runner.calls).toContainEqual(["set-window-option", "-u", "-t", "%7", "window-status-current-style"]);
+	});
+});
+
+describe("TmuxWindowNamer live settings", () => {
+	it("restores only the name after a queued rename and leaves subsequent manual names alone", async () => {
+		namer.sync("session", undefined, "#abcdef");
+		namer.setEnabled(false);
+		await namer.drain();
+
+		expect(renamedNames()).toEqual(["session", "shell"]);
+		expect(runner.calls.at(-1)).toEqual(["set-window-option", "-t", "%7", "automatic-rename", "on"]);
+		runner.calls.length = 0;
+		namer.sync("other", undefined, "#abcdef");
+		namer.restore();
+		expect(runner.calls).toEqual([
+			["set-window-option", "-u", "-t", "%7", "window-status-style"],
+			["set-window-option", "-u", "-t", "%7", "window-status-current-style"],
+		]);
+	});
+
+	it("captures changes made while both settings were off, even for the same name and accent", async () => {
+		namer.sync("session", undefined, "#abcdef");
+		namer.setEnabled(false);
+		namer.sync("session");
+		await namer.drain();
+		runner.captured = "manual\t0";
+		runner.localStyles["window-status-style"] = "bg=blue";
+		runner.styleBases = "bg=blue\tdefault";
+		runner.calls.length = 0;
+
+		namer.setEnabled(true);
+		namer.sync("session", undefined, "#abcdef");
+		await namer.drain();
+		namer.restore();
+
+		expect(renamedNames()).toEqual(["session", "manual"]);
+		expect(runner.calls).toContainEqual(["set-window-option", "-t", "%7", "automatic-rename", "off"]);
+		expect(runner.calls).toContainEqual([
+			"set-window-option",
+			"-t",
+			"%7",
+			"window-status-style",
+			"bg=blue,fg=#abcdef",
+		]);
+		expect(runner.calls).toContainEqual(["set-window-option", "-t", "%7", "window-status-style", "bg=blue"]);
+	});
+
+	it("keeps the original capture when both settings return before their restores finish", async () => {
+		namer.sync("session", undefined, "#abcdef");
+		await namer.drain();
+		runner.captured = "session\t0";
+		runner.localStyles["window-status-style"] = "fg=#abcdef";
+		runner.calls.length = 0;
+
+		namer.setEnabled(false);
+		namer.sync("session");
+		namer.setEnabled(true);
+		namer.sync("session", undefined, "#abcdef");
+		await namer.drain();
+		expect(renamedNames().at(-1)).toBe("session");
+		expect(runner.calls).toContainEqual(["set-window-option", "-t", "%7", "window-status-style", "fg=#abcdef"]);
+
+		runner.calls.length = 0;
+		namer.restore();
+		expect(runner.calls).toEqual([
+			["rename-window", "-t", "%7", "--", "shell"],
+			["set-window-option", "-t", "%7", "automatic-rename", "on"],
+			["set-window-option", "-u", "-t", "%7", "window-status-style"],
+			["set-window-option", "-u", "-t", "%7", "window-status-current-style"],
+		]);
+	});
+
+	it("restores the name synchronously when shutdown interrupts a live disable", async () => {
+		namer.sync("session");
+		await namer.drain();
+		namer.setEnabled(false);
+		runner.calls.length = 0;
+		namer.restore();
+		expect(runner.calls).toEqual([
+			["rename-window", "-t", "%7", "--", "shell"],
+			["set-window-option", "-t", "%7", "automatic-rename", "on"],
+		]);
+		await namer.drain();
+		expect(renamedNames()).toEqual(["shell"]);
 	});
 });
 
@@ -375,16 +472,27 @@ describe("TmuxWindowNamer.restore", () => {
 		]);
 	});
 
-	it("skips restore when the original window could not be captured", async () => {
+	it.each([undefined, "shell", "shell\tunknown", "\t1"])(
+		"leaves the name and automatic-rename alone after an incomplete capture (%s)",
+		async captured => {
+			runner.captured = captured;
+			namer.sync("session", "/tmp/project");
+			await namer.drain();
+			namer.restore();
+
+			expect(runner.calls.map(args => args[0])).toEqual(["display-message"]);
+		},
+	);
+
+	it("retries the same name after capture recovers and preserves the original whitespace", async () => {
 		runner.captured = undefined;
-		namer.sync("session", "/tmp/project");
+		namer.sync("session");
+		runner.captured = " shell\tname \t1\n";
+		namer.sync("session");
 		await namer.drain();
-		runner.calls.length = 0;
-
 		namer.restore();
-		await namer.drain();
 
-		expect(runner.calls).toEqual([]);
+		expect(renamedNames()).toEqual(["session", " shell\tname "]);
 	});
 
 	it("skips restore when no rename ever happened", async () => {

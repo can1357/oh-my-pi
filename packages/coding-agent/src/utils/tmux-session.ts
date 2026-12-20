@@ -72,10 +72,11 @@ const defaultRunner: TmuxCommandRunner = {
 	},
 };
 
-interface CapturedWindow {
-	name: string;
-	/** tmux renders `#{automatic-rename}` as `1`/`0`; `set-window-option` wants `on`/`off`. */
-	automaticRename: "on" | "off";
+interface WindowOverride {
+	last?: string;
+	restore: string[][];
+	cancelCleanup: () => void;
+	pendingRestore?: Promise<void>;
 }
 
 /**
@@ -128,22 +129,13 @@ function composeAccentStyle(base: string, hex: string): string {
 export class TmuxWindowNamer {
 	readonly #runner: TmuxCommandRunner;
 	#enabled = false;
-	/** Last name handed to tmux, so a repeated rename is a no-op. */
-	#lastName?: string;
-	/** Last accent handed to tmux, so a repeated sync is a no-op. */
-	#lastAccentHex?: string;
-	/** Effective pre-omp status style per option; the accent appends to it so user styling survives. */
-	#styleBase?: Record<TmuxStatusStyleOption, string>;
-	/** Locally-set status styles captured before the first accent; `""` = inherited, so restore unsets. */
-	#originalStyles?: Record<TmuxStatusStyleOption, string>;
-	/** `undefined` = not captured yet, `null` = capture failed, so skip restore. */
-	#original?: CapturedWindow | null;
-	/** Serializes the fire-and-forget renames so they land in call order. */
+	readonly #overrides: {
+		name?: WindowOverride;
+		styles?: WindowOverride & { base: Record<TmuxStatusStyleOption, string> };
+	} = {};
+	/** Serialize writes and live restores in the order requested. */
 	#queue: Promise<void> = Promise.resolve();
-	/** Set by {@link restore}: the window is back to its original name, stay off it. */
 	#restored = false;
-	#cancelCleanup?: () => void;
-	#cancelStyleCleanup?: () => void;
 
 	/** `runner` is the test seam; production always uses the real `tmux` binary. */
 	constructor(runner: TmuxCommandRunner = defaultRunner) {
@@ -153,6 +145,7 @@ export class TmuxWindowNamer {
 	/** Enable/disable window renaming (driven by the `tui.tmuxWindowName` setting). */
 	setEnabled(enabled: boolean): void {
 		this.#enabled = enabled;
+		if (!enabled) this.#queueRestore("name");
 	}
 
 	/** Await every tmux call queued so far. Test-only; production paths never block. */
@@ -183,9 +176,10 @@ export class TmuxWindowNamer {
 		// The title card (`<icon> <CODE>: `) is for Tern's parked panes; tmux windows show the plain title.
 		const title = sessionName && (splitCardTitle(sessionName)?.title ?? sessionName);
 		const next = sanitizeTmuxWindowName(title) ?? getFallbackTmuxWindowName(cwd);
-		if (!next || next === this.#lastName) return;
-		this.#lastName = next;
-		this.#captureOriginal(pane);
+		if (!next || next === this.#overrides.name?.last) return;
+		if (!this.#overrides.name) this.#captureOriginal(pane);
+		if (!this.#overrides.name) return;
+		this.#overrides.name.last = next;
 		// `--` stops tmux's option scan, which otherwise continues past `-t` and
 		// rejects a session name like `-debug` as an unknown flag.
 		this.#enqueue(["rename-window", "-t", pane, "--", next]);
@@ -202,20 +196,17 @@ export class TmuxWindowNamer {
 	 */
 	#syncAccent(pane: string, accentHex: string | undefined): void {
 		const hex = accentHex && TMUX_STYLE_HEX.test(accentHex) ? accentHex.toLowerCase() : undefined;
-		if (hex === this.#lastAccentHex) return;
+		if (hex === this.#overrides.styles?.last) return;
 		if (!hex) {
-			this.#lastAccentHex = undefined;
-			// `#originalStyles` deliberately survives: if this queued restore loses
-			// the race with process exit, {@link restore} still owes it synchronously.
-			for (const args of this.#styleRestoreArgs(pane)) this.#enqueue(args);
+			this.#queueRestore("styles");
 			return;
 		}
-		this.#captureStyles(pane);
-		// No capture means no safe restore target; leave the styles alone.
-		if (!this.#styleBase) return;
-		this.#lastAccentHex = hex;
+		if (!this.#overrides.styles) this.#captureStyles(pane);
+		const styles = this.#overrides.styles;
+		if (!styles) return;
+		styles.last = hex;
 		for (const option of TMUX_STATUS_STYLE_OPTIONS) {
-			this.#enqueue(["set-window-option", "-t", pane, option, composeAccentStyle(this.#styleBase[option], hex)]);
+			this.#enqueue(["set-window-option", "-t", pane, option, composeAccentStyle(styles.base[option], hex)]);
 		}
 	}
 
@@ -232,40 +223,32 @@ export class TmuxWindowNamer {
 	restore(): void {
 		if (this.#restored) return;
 		this.#restored = true;
-		this.#cancelCleanup?.();
-		this.#cancelCleanup = undefined;
-		this.#cancelStyleCleanup?.();
-		this.#cancelStyleCleanup = undefined;
-		const original = this.#original;
-		// Set exactly once the styles were first touched: the honest "we owe a
-		// restore" flag. `#lastAccentHex` is not, because clearing the accent
-		// resets it while its queued restore may still be pending.
-		const owesStyles = this.#originalStyles !== undefined;
-		this.#lastName = undefined;
-		this.#lastAccentHex = undefined;
-		this.#original = undefined;
-		const pane = Bun.env.TMUX_PANE;
-		if (pane && original) {
-			this.#runner.runSync(["rename-window", "-t", pane, "--", original.name]);
-			// rename-window forces automatic-rename off, so reinstate it afterwards.
-			this.#runner.runSync(["set-window-option", "-t", pane, "automatic-rename", original.automaticRename]);
+		for (const state of [this.#overrides.name, this.#overrides.styles]) {
+			if (!state) continue;
+			state.cancelCleanup();
+			for (const args of state.restore) this.#runner.runSync(args);
 		}
-		if (pane && owesStyles) for (const args of this.#styleRestoreArgs(pane)) this.#runner.runSync(args);
-		this.#originalStyles = undefined;
-		this.#styleBase = undefined;
+		this.#overrides.name = undefined;
+		this.#overrides.styles = undefined;
 	}
 
-	/**
-	 * Capture the pre-omp window name before the first rename is queued.
-	 *
-	 * Blocking (once per session, a single `tmux display-message`) so `#original`
-	 * is populated the moment a rename becomes possible. Capturing through the
-	 * async queue instead would let a shutdown that starts mid-capture find
-	 * `#original` still unset, skip the restore, and then have the queued rename
-	 * run *after* it — leaving the window renamed with `automatic-rename` off.
-	 */
+	/** Keep the capture available for shutdown or re-enable until the last restore finishes. */
+	#queueRestore(key: "name" | "styles"): void {
+		const state = this.#overrides[key];
+		if (!state?.last || this.#restored) return;
+		state.last = undefined;
+		for (const args of state.restore) this.#enqueue(args);
+		const pending = this.#queue;
+		state.pendingRestore = pending;
+		this.#queue = pending.then(() => {
+			if (this.#restored || state.last || state.pendingRestore !== pending) return;
+			state.cancelCleanup();
+			delete this.#overrides[key];
+		});
+	}
+
+	/** Capture synchronously so even a signal before the first queued write can restore the window. */
 	#captureOriginal(pane: string): void {
-		if (this.#original !== undefined) return;
 		const output = this.#runner.captureSync([
 			"display-message",
 			"-p",
@@ -273,14 +256,17 @@ export class TmuxWindowNamer {
 			pane,
 			"#{window_name}\t#{automatic-rename}",
 		]);
-		const [name, automaticRename] = output?.trim().split("\t") ?? [];
-		// No capture means no safe restore target: skip restore rather than guess.
-		this.#original = name ? { name, automaticRename: automaticRename === "1" ? "on" : "off" } : null;
-		if (!this.#original) return;
-		// `InteractiveMode.shutdown()` is not reached on SIGINT/SIGTERM/SIGHUP or a
-		// fatal error — postmortem runs its callbacks and exits. Register here so an
-		// SSH disconnect or `kill` restores the window too.
-		this.#cancelCleanup = postmortem.register("tmux-window-name", () => this.restore());
+		// Preserve whitespace in the original name. Only the final tab separates the flag.
+		const match = output?.match(/^(.+)\t([01])\n?$/s);
+		if (!match?.[1]) return;
+		this.#overrides.name = {
+			restore: [
+				["rename-window", "-t", pane, "--", match[1]],
+				// rename-window forces automatic-rename off, so reinstate it afterwards.
+				["set-window-option", "-t", pane, "automatic-rename", match[2] === "1" ? "on" : "off"],
+			],
+			cancelCleanup: postmortem.register("tmux-window-name", () => this.restore()),
+		};
 	}
 
 	/**
@@ -294,7 +280,6 @@ export class TmuxWindowNamer {
 	 * target.
 	 */
 	#captureStyles(pane: string): void {
-		if (this.#originalStyles) return;
 		const effective = this.#runner.captureSync([
 			"display-message",
 			"-p",
@@ -302,28 +287,21 @@ export class TmuxWindowNamer {
 			pane,
 			"#{window-status-style}\t#{window-status-current-style}",
 		]);
-		if (effective === undefined) return;
-		const [statusStyle, currentStyle] = effective.trim().split("\t");
-		this.#styleBase = {
-			"window-status-style": statusStyle ?? "",
-			"window-status-current-style": currentStyle ?? "",
-		};
-		const captured = {} as Record<TmuxStatusStyleOption, string>;
+		const [statusStyle, currentStyle] = effective?.trimEnd().split("\t") ?? [];
+		if (statusStyle === undefined || currentStyle === undefined) return;
+		const restore: string[][] = [];
 		for (const option of TMUX_STATUS_STYLE_OPTIONS) {
-			captured[option] = this.#runner.captureSync(["show-window-options", "-v", "-t", pane, option])?.trim() ?? "";
+			const prior = this.#runner.captureSync(["show-window-options", "-v", "-t", pane, option])?.trim();
+			if (prior === undefined) return;
+			restore.push(
+				prior ? ["set-window-option", "-t", pane, option, prior] : ["set-window-option", "-u", "-t", pane, option],
+			);
 		}
-		this.#originalStyles = captured;
-		this.#cancelStyleCleanup = postmortem.register("tmux-window-style", () => this.restore());
-	}
-
-	/** `set-window-option` argv that puts each status style back the way it was. */
-	#styleRestoreArgs(pane: string): string[][] {
-		return TMUX_STATUS_STYLE_OPTIONS.map(option => {
-			const prior = this.#originalStyles?.[option];
-			return prior
-				? ["set-window-option", "-t", pane, option, prior]
-				: ["set-window-option", "-u", "-t", pane, option];
-		});
+		this.#overrides.styles = {
+			base: { "window-status-style": statusStyle, "window-status-current-style": currentStyle },
+			restore,
+			cancelCleanup: postmortem.register("tmux-window-style", () => this.restore()),
+		};
 	}
 
 	/** Chain onto the tmux queue; a rejection never escapes into the caller's turn. */

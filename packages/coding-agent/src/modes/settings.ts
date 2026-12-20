@@ -871,7 +871,7 @@ export const cfgTuiTmuxWindowName = register({
 		group: "Display",
 		label: "Tmux Window Name",
 		description:
-			"Rename the enclosing tmux window to the current session name, without its title card, so `tmux list-windows -a` identifies live sessions; the original window name is restored on exit",
+			"Use the session name without its title card. Split panes share the name. Turning this off or exiting restores the previous name",
 	},
 });
 
@@ -884,7 +884,7 @@ export const cfgTuiTmuxWindowNameColor = register({
 		group: "Display",
 		label: "Tmux Window Accent",
 		description:
-			"Tint this window's tmux status entry with the session accent color, independently of `tui.tmuxWindowName`; the window's prior status styles are restored on exit",
+			"Tint the tmux status entry with the session accent, even when renaming is off. Split panes share the styles. Turning this off or exiting restores the previous styles",
 	},
 });
 export const cfgTuiHyperlinks = register({

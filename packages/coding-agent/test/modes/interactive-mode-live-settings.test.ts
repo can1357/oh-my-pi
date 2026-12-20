@@ -8,16 +8,20 @@ import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { TmuxWindowNamer } from "@oh-my-pi/pi-coding-agent/utils/tmux-session";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import * as themeService from "@oh-my-pi/pi-coding-agent/ui/theme/service";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { createModeTerminal, type ModeTerminal } from "../helpers/mode-terminal";
+import { restoreEnvValue } from "../helpers/settings-test-state";
 
 import {
 	cfgGitChildRepoDiscovery,
 	cfgStatusLineContextLine,
 	cfgStatusLineLeftSegments,
 	cfgSymbolPreset,
+	cfgTuiTmuxWindowName,
+	cfgTuiTmuxWindowNameColor,
 } from "@oh-my-pi/pi-coding-agent/modes/settings";
 import { cfgHideThinkingBlock } from "@oh-my-pi/pi-coding-agent/session/settings";
 
@@ -94,6 +98,58 @@ describe("InteractiveMode live settings", () => {
 		expect(effective.leftSegments).toEqual(["time", "model"]);
 		expect(effective.contextLine).toBe("off");
 		expect(mode.hideThinkingBlock).toBe(true);
+	});
+
+	it("applies each tmux setting without a session rename or restart", async () => {
+		const writes: string[][] = [];
+		const namer = new TmuxWindowNamer({
+			captureSync(args) {
+				if (args[0] === "show-window-options") return "";
+				return args[4]?.startsWith("#{window_name}") ? "shell\t1" : "default\tdefault";
+			},
+			async run(args) {
+				writes.push(args);
+			},
+			runSync(args) {
+				writes.push(args);
+			},
+		});
+		const sync = namer.sync.bind(namer);
+		const enable = namer.setEnabled.bind(namer);
+		vi.spyOn(TmuxWindowNamer.prototype, "sync").mockImplementation(sync);
+		vi.spyOn(TmuxWindowNamer.prototype, "setEnabled").mockImplementation(enable);
+		const toggle = async (setting: typeof cfgTuiTmuxWindowName | typeof cfgTuiTmuxWindowNameColor, on: boolean) => {
+			writes.length = 0;
+			setting.set(session.settings, on);
+			await Promise.resolve();
+			await namer.drain();
+		};
+		const { TMUX, TMUX_PANE } = Bun.env;
+		try {
+			Bun.env.TMUX = tempDir.join("tmux,1234,0");
+			Bun.env.TMUX_PANE = "%7";
+			await toggle(cfgTuiTmuxWindowName, true);
+			expect(writes).toEqual([["rename-window", "-t", "%7", "--", path.basename(tempDir.path())]]);
+			await toggle(cfgTuiTmuxWindowNameColor, true);
+			expect(writes).toEqual([
+				["set-window-option", "-t", "%7", "window-status-style", expect.stringMatching(/^fg=#/)],
+				["set-window-option", "-t", "%7", "window-status-current-style", expect.stringMatching(/^fg=#/)],
+			]);
+			await toggle(cfgTuiTmuxWindowName, false);
+			expect(writes).toEqual([
+				["rename-window", "-t", "%7", "--", "shell"],
+				["set-window-option", "-t", "%7", "automatic-rename", "on"],
+			]);
+			await toggle(cfgTuiTmuxWindowNameColor, false);
+			expect(writes).toEqual([
+				["set-window-option", "-u", "-t", "%7", "window-status-style"],
+				["set-window-option", "-u", "-t", "%7", "window-status-current-style"],
+			]);
+		} finally {
+			namer.restore();
+			restoreEnvValue("TMUX", TMUX);
+			restoreEnvValue("TMUX_PANE", TMUX_PANE);
+		}
 	});
 
 	it("invalidates the idle checkout on both child discovery transitions", async () => {
