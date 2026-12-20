@@ -1,4 +1,4 @@
-import type { ApiKeyResolver, ResolvedApiKey } from "../auth-retry";
+import type { ApiKeyResolver, ApiKeyScope, ResolvedApiKey } from "../auth-retry";
 import type { SessionCredential } from "./affinity";
 import type {
 	OAuthAuthInfo,
@@ -1291,7 +1291,7 @@ export interface OAuthApi {
 	 * is session-sticky for `sessionId`. This is a read-only lookup for display and
 	 * metadata paths; it does not refresh tokens, rank usage, or advance selection.
 	 */
-	identity(provider: string, sessionId?: string): OAuthAccountIdentity | undefined;
+	identity(provider: string, sessionId?: string, selected?: ApiKeyScope): OAuthAccountIdentity | undefined;
 	/**
 	 * Return the configured account policy matching an OAuth identity.
 	 *

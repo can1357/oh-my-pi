@@ -330,41 +330,58 @@ describe("idle compaction gate", () => {
 		).toMatchObject({ shouldRun: true, coldReason: "idle-timeout" });
 	});
 
-	for (const reason of [{ kind: "expired", at: nowMs }, { kind: "refresh-missed" }] as const) {
-		it(`honors a reported ${reason.kind} between requests even before the override elapses`, () => {
-			const input = {
-				...resume,
-				model: persistent,
-				isUserTurn: false,
-				beforeRequest: true,
-				promptCacheStatus: { ...warm, state: "cold", reason },
-			} as const;
-			expect(evaluateIdleCompactionGate({ ...input, settings: ttlPolicy })).toMatchObject({
-				shouldRun: true,
-				coldReason: reason.kind,
-			});
-			expect(evaluateIdleCompactionGate({ ...input, settings: { ...ttlPolicy, idleBeforeRequest: false } })).toEqual(
-				{ shouldRun: false, reason: "not-user-turn" },
-			);
+	it("replaces a nonpersistent provider's expired five-minute estimate up to the exact override boundary", () => {
+		const touchedAt = nowMs - 3_600_000;
+		const promptCacheStatus: PromptCacheStatus = {
+			...warm,
+			tier: "short",
+			touchedAt,
+			ttlMs: 300_000,
+			state: "cold",
+			reason: { kind: "expired", at: touchedAt + 300_000 },
+		};
+		const input = {
+			...resume,
+			model: getBundledModel("anthropic", "claude-sonnet-4-5")!,
+			settings: ttlPolicy,
+			promptCacheStatus,
+		};
+		expect(evaluateIdleCompactionGate({ ...input, nowMs: nowMs - 1 }).shouldRun).toBe(false);
+		expect(evaluateIdleCompactionGate(input)).toMatchObject({ shouldRun: true, coldReason: "expired" });
+		expect(evaluateIdleCompactionGate({ ...input, nowMs: nowMs - 1, settings })).toMatchObject({
+			shouldRun: true,
+			coldReason: "expired",
 		});
-	}
+	});
 
-	it("rejects invalid provider lifetimes and handoff cutoffs rather than silently disabling cold maintenance", () => {
+	it("honors a missed refresh between requests before the override elapses", () => {
+		const input = {
+			...resume,
+			model: persistent,
+			isUserTurn: false,
+			beforeRequest: true,
+			promptCacheStatus: { ...warm, state: "cold", reason: { kind: "refresh-missed" } },
+		} as const;
+		expect(evaluateIdleCompactionGate({ ...input, settings: ttlPolicy })).toMatchObject({
+			shouldRun: true,
+			coldReason: "refresh-missed",
+		});
+		expect(evaluateIdleCompactionGate({ ...input, settings: { ...ttlPolicy, idleBeforeRequest: false } })).toEqual({
+			shouldRun: false,
+			reason: "not-user-turn",
+		});
+	});
+
+	it("rejects invalid provider lifetimes rather than silently disabling cold maintenance", () => {
 		for (const seconds of [0, Number.POSITIVE_INFINITY, "3600"]) {
 			expect(() => Settings.isolated({ "compaction.idleCacheTtlSeconds": { example: seconds } })).toThrow(
 				"compaction.idleCacheTtlSeconds.example",
 			);
 		}
-		expect(() => Settings.isolated({ "compaction.handoffAboveTokens": -1 })).toThrow("compaction.handoffAboveTokens");
 	});
 
-	it("rejects invalid handoff budgets, percentages and counts instead of silently changing the policy", () => {
+	it("rejects invalid minimum savings settings instead of silently changing the policy", () => {
 		for (const [id, value] of [
-			["compaction.handoffKeepRecentTokens", 0],
-			["compaction.handoffKeepRecentTokens", Number.MAX_SAFE_INTEGER + 1],
-			["compaction.handoffWeakReductionPercent", 101],
-			["compaction.handoffWeakReductionCount", 1.5],
-			["compaction.handoffRecentInstructions", -1],
 			["compaction.idleMinSavingsPercent", 101],
 			["compaction.idleMinSavingsTokens", -1],
 			["compaction.idleMinSavingsTokens", 1.5],

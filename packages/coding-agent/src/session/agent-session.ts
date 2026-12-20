@@ -25,6 +25,8 @@ import {
 	type AfterToolCallResult,
 	type Agent,
 	AgentBusyError,
+	type AgentCredentialPin,
+	servingCredentialPin,
 	type AgentEvent,
 	type AgentContinueOptions,
 	type AgentMessage,
@@ -489,7 +491,7 @@ import {
 } from "./codex-auto-reset";
 import { computeSessionContextBreakdownWithSavings } from "./context-usage-runtime";
 import { COST_GATE_NOTICE_SOURCE, type CostCapRefusal, CostGate, type CostGateApi } from "./cost-gate";
-import { recordCredentialPin, seedCredentialPins } from "./credential-pin";
+import { seedCredentialPins, selectedCredentialPin } from "./credential-pin";
 import { isDateCwdReminderControl } from "./date-cwd-reminder";
 import { EvalRunner, type EvalRunnerHost, type PythonExecuteOptions } from "./eval-runner";
 import {
@@ -583,7 +585,6 @@ import {
 	isUserQueuedMessage,
 	queueChipRichText,
 	queueChipText,
-	queuedSubmissionQuery,
 	readMessageRichText,
 	toRestoredQueuedMessage,
 } from "./queued-messages";
@@ -612,6 +613,7 @@ import {
 	type PromptCacheEntry,
 	promptCacheTtlMs,
 	promptTokensOf,
+	requestedCacheModelId,
 	resolvePromptCacheTier,
 } from "./cache-warmer";
 import { computeOwnerWake, hasOwnerWake, type OwnerWake, type PendingWake, readsOwnerWakeOnMain } from "./owner-wake";
@@ -789,6 +791,8 @@ import type { PerCallModelAdvertisement } from "../task/model-approval";
 import { cfgTaskDisabledAgents, perCallModelEnabled } from "../task/settings";
 import {
 	cfgBranchSummaryReserveTokens,
+	cfgCompactionIdleEnabled,
+	cfgCompactionIdleOnAccountChange,
 	cfgCompactionModelThresholds,
 	cfgCompactionModelThresholdsEnabled,
 	cfgCompactionV2RetainedMessageBudget,
@@ -1037,9 +1041,11 @@ interface BranchPromptCacheScan {
 	branch: readonly SessionEntry[];
 	scanned: number;
 	observation: BranchPromptCacheObservation | undefined;
-	/** Newest observation per model ({@link cacheModelKey}), for models other than the current one. */
+	/** Newest cached reply per requested model ({@link cacheModelKey}). */
 	byModel: Map<string, BranchPromptCacheObservation>;
-	/** Last serving OAuth scope, never the active account a future request may select. */
+	/** Last reply per requested model, including providers that report no cache usage. */
+	lastAssistantAt: Map<string, number>;
+	/** Last successful serving scope, never the account a future request may select. */
 	pins: Map<string, string>;
 }
 
@@ -1048,7 +1054,6 @@ function scanBranchPromptCache(scan: BranchPromptCacheScan): void {
 	const { branch } = scan;
 	for (let index = scan.scanned; index < branch.length; index++) {
 		const entry = branch[index]!;
-		const observation = scan.observation;
 		if (entry.type === "credential_pin") {
 			scan.pins.set(entry.provider, entry.hash);
 			continue;
@@ -1062,11 +1067,13 @@ function scanBranchPromptCache(scan: BranchPromptCacheScan): void {
 		if (entry.type === "reset_boundary") {
 			scan.observation = undefined;
 			scan.byModel.clear();
+			scan.lastAssistantAt.clear();
 			scan.pins.clear();
 			continue;
 		}
 		// Failed, replaced and outdated refreshes carry no outcome: they say nothing about this entry.
 		if (entry.type === "model_usage" && entry.cacheRefresh !== undefined) {
+			const observation = scan.byModel.get(cacheModelKey(entry.provider, entry.model));
 			if (!observation) continue;
 			const { sentAt, hit } = entry.cacheRefresh;
 			// A refresh that wrote the prefix again left it cached from its send, as a hit does.
@@ -1077,9 +1084,12 @@ function scanBranchPromptCache(scan: BranchPromptCacheScan): void {
 		}
 		if (entry.type !== "message" || entry.message.role !== "assistant") continue;
 		const reply = entry.message;
-		if (reply.stopReason === "error" || reply.usage.cacheRead + reply.usage.cacheWrite <= 0) continue;
+		if (reply.stopReason === "error" || reply.stopReason === "aborted") continue;
+		const key = cacheModelKey(reply.provider, requestedCacheModelId(reply));
+		scan.lastAssistantAt.set(key, reply.timestamp);
+		if (reply.usage.cacheRead + reply.usage.cacheWrite <= 0) continue;
 		scan.observation = { reply, warmedAt: 0, refreshMissed: false, compacted: false };
-		scan.byModel.set(cacheModelKey(reply.provider, reply.model), scan.observation);
+		scan.byModel.set(key, scan.observation);
 	}
 	scan.scanned = branch.length;
 }
@@ -1957,7 +1967,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#promptCacheArmSessionId: string | undefined;
 	/** Each armed main-loop request's dispatch hook, keyed by the context it was armed with. */
 	readonly #promptCacheDispatch = new WeakMap<Context, () => void>();
-	/** {@link #branchPromptCacheObservation}'s fold of the current branch view. */
+	/** Incremental cache observations for the current branch view. */
 	#branchPromptCacheScan: BranchPromptCacheScan | undefined;
 	#hindsightSessionState: HindsightSessionState | undefined = undefined;
 	readonly #memory: SessionMemory;
@@ -3541,6 +3551,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			},
 		});
 		this.agent.setOnBeforeYield(() => this.#ttsr.settleJudgments());
+		this.agent.getCredentialPin = (provider, selected) =>
+			selectedCredentialPin(
+				this.#modelRegistry.authStorage,
+				provider,
+				selected,
+				cfgCompactionIdleOnAccountChange.get(this.settings) && cfgCompactionIdleEnabled.get(this.settings),
+			);
 		this.agent.setOnModelCallSystemPrompt(prompt => {
 			// Captured, not sent: the call may still be transformed, gated or cancelled.
 			this.#tools.noteHeadInFlight();
@@ -3922,7 +3939,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			shakeAnchorSnapshot: (assistant, tokensRemoved) => this.#stats.shakeAnchorSnapshot(assistant, tokensRemoved),
 			getContextBreakdown: options => this.getContextBreakdown(options),
 			getContextUsage: options => this.getContextUsage(options),
-			getPromptCacheStatus: nowMs => this.getPromptCacheStatus(nowMs),
+			getPromptCacheStatus: (model, nowMs, nextTokens) => this.getPromptCacheStatus(nowMs, nextTokens, model),
+			lastAssistantTimestampFor: model =>
+				this.#branchPromptCacheScanned().lastAssistantAt.get(cacheModelKey(model.provider, model.id)),
 			lastCredentialPin: provider => this.#branchPromptCacheScanned().pins.get(provider),
 			isSpotlightCompactionAvailable: () => this.isSpotlightCompactionAvailable(),
 			offersSpotlightCompaction: () => this.offersSpotlightCompaction(),
@@ -3946,8 +3965,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		};
 		this.#maintenance = new SessionMaintenance(maintenanceHost);
 		this.addDisposer(
-			this.agent.addBeforeModelCallHook((signal, context, request) => {
-				if (request) return this.#maintenance.maintainBeforeRequest(context.messages, request, signal);
+			this.agent.addBeforeModelCallHook(async (signal, context, request) => {
+				if (!request) return;
+				// The previous turn's pin is committed with its message, independently of notification listeners.
+				if (cfgCompactionIdleOnAccountChange.get(this.settings) && cfgCompactionIdleEnabled.get(this.settings)) {
+					await this.#messageEndPersistenceTail;
+				}
+				await this.#maintenance.maintainBeforeRequest(context.messages, request, signal);
 			}),
 		);
 		this.addDisposer(
@@ -5702,10 +5726,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	};
 
 	/** Commit messages in emission order without waiting for notification listeners. */
-	#queueMessageEndPersistence(message: AgentMessage, promptGeneration: number): Promise<void> {
+	#queueMessageEndPersistence(
+		message: AgentMessage,
+		promptGeneration: number,
+		credentialPin?: AgentCredentialPin,
+	): Promise<void> {
 		const key = sessionMessagePersistenceKey(message);
 		const pending = this.#messageEndPersistenceTail
-			.then(() => this.#persistMessageEnd(message, promptGeneration))
+			.then(() => this.#persistMessageEnd(message, promptGeneration, credentialPin))
 			.finally(() => {
 				if (key !== undefined && this.#pendingMessageEndPersistence.get(key) === pending) {
 					this.#pendingMessageEndPersistence.delete(key);
@@ -5887,7 +5915,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		};
 	}
 
-	async #persistMessageEnd(message: AgentMessage, promptGeneration: number): Promise<void> {
+	async #persistMessageEnd(
+		message: AgentMessage,
+		promptGeneration: number,
+		credentialPin?: AgentCredentialPin,
+	): Promise<void> {
 		// Session transitions may replace the transcript before a queued commit
 		// runs. Never append the previous conversation to the replacement session.
 		if (this.#promptGeneration !== promptGeneration) {
@@ -5935,6 +5967,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			return;
 		}
 		this.#persistSessionMessageIfMissing(message);
+		if (
+			credentialPin &&
+			message.role === "assistant" &&
+			message.stopReason !== "error" &&
+			message.stopReason !== "aborted" &&
+			this.#branchPromptCacheScanned().pins.get(credentialPin.provider) !== credentialPin.hash
+		) {
+			this.sessionManager.appendCredentialPin(credentialPin.provider, credentialPin.hash);
+		}
 	}
 
 	/** Keep the shareable timeline separate from opt-in, request-tagged raw payloads; a write failure must not change recovery. */
@@ -6322,7 +6363,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// extension notifications must not own or delay the persistence work.
 		const messageEndPersistence =
 			event.type === "message_end"
-				? this.#queueMessageEndPersistence(event.message, eventPromptGeneration)
+				? this.#queueMessageEndPersistence(
+						event.message,
+						eventPromptGeneration,
+						servingCredentialPin(event.message),
+					)
 				: undefined;
 
 		if (event.type !== "agent_end") {
@@ -6428,7 +6473,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					this.#skippedPostTurnSpeculationCompletion = speculativeHandoff;
 				}
 				await this.#recovery.onAssistantSettledSuccessfully(assistantMsg);
-				this.#maintenance.noteCacheRequestCompleted();
 				// Broker deployments: report this request's burn so the broker can
 				// attribute token usage per install. No-op with a local auth store.
 				this.#modelRegistry.authStorage.usage.observe({
@@ -6443,15 +6487,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					},
 					costUsd: assistantMsg.usage.cost.total,
 				});
-				// Persist which account served this turn so a resumed process can
-				// re-pin it and keep the provider's account-scoped prompt cache
-				// warm (broker-mode sticky routing is process-local).
-				recordCredentialPin(
-					this.#modelRegistry.authStorage,
-					this.sessionManager,
-					this.sessionId,
-					assistantMsg.provider,
-				);
 			}
 			if (event.message.role === "toolResult") {
 				const { toolName, toolCallId, isError, content } = event.message;
@@ -7028,18 +7063,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// the revert via runPrePromptCompactionIfNeeded; the auto-continue
 			// path must do the same so agent.continue() never sends a
 			// predictably oversized request to the reverted (smaller) model.
-			// Queued input starts a turn as a typed prompt does, so it gets the same
-			// maintenance first: a user submission's pass previewed by the composer
-			// chip (model switch, cold resume), then the window check.
+			// A peek can size mandatory recovery. Only the dequeued batch may authorize an idle rewrite.
 			const queuedOnly = request.options.queuedOnly === true;
 			if (reverted || queuedOnly) {
 				const steering = this.agent.peekSteeringQueue();
 				const queued = !queuedOnly ? [] : steering.length > 0 ? steering : this.agent.peekFollowUpQueue();
-				const submission = queuedSubmissionQuery(queued);
-				await this.#maintenance.runPrePromptCompactionIfNeeded([...queued], {
-					followupQuery: submission,
-					isUserTurn: submission !== undefined,
-				});
+				await this.#maintenance.runPrePromptCompactionIfNeeded([...queued]);
 				if (signal.aborted || this.#isDisposed || this.#abortInProgress) {
 					return { status: "skipped", reason: reverted ? "post-restore-unavailable" : "session-unavailable" };
 				}
@@ -7846,36 +7875,35 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
-	 * What the next request finds in the prompt cache at `nowMs`. Undefined
-	 * without a warmer (side sessions) or a reply that used the cache.
-	 * `nextTokens` is the next request's context size when the caller already
-	 * counted it (the status line); otherwise it is counted here.
+	 * What the next request finds in the prompt cache at `nowMs`. A maintenance
+	 * caller supplies `destination` to exclude other models' entries, even when
+	 * their mismatches would be useful to display on the status line.
+	 * `nextTokens` is the next request's context size when already counted.
 	 */
-	getPromptCacheStatus(nowMs = Date.now(), nextTokens?: number): PromptCacheStatus | undefined {
+	getPromptCacheStatus(nowMs = Date.now(), nextTokens?: number, destination?: Model): PromptCacheStatus | undefined {
 		const warmer = this.#cacheWarmer;
-		if (!warmer) return undefined;
-		const armed = this.#promptCacheArmSessionId === this.sessionManager.getSessionId();
+		if (!warmer && !destination) return undefined;
+		const armed = warmer !== undefined && this.#promptCacheArmSessionId === this.sessionManager.getSessionId();
 		const view = armed ? warmer.confirmedView : undefined;
-		// Back on a model after another one's turns: the entry this model confirmed speaks for its
-		// prefix, not the other model's newer one. It has no warm-up running.
-		const model = this.model;
+		const model = destination ?? this.model;
 		const modelKey = model && wireModelKey(model);
-		const own =
-			armed && view?.entry && modelKey !== undefined && wireModelKey(view.entry.model) !== modelKey
-				? warmer.confirmedEntryFor(modelKey)
-				: undefined;
-		const confirmed = own ?? view?.entry;
+		// A different model's live entry must not hide a destination entry from a reopened branch.
+		const current = view?.entry;
+		const confirmed =
+			current && modelKey !== undefined && wireModelKey(current.model) !== modelKey
+				? (warmer?.confirmedEntryFor(modelKey) ?? (destination ? undefined : current))
+				: current;
 		const change = confirmed?.change;
 		// A replaced transcript (rewind, branch switch, reload, compaction) no longer extends the
 		// armed request; the branch now on screen says what its own replies cached.
 		const live = confirmed !== undefined && change?.kind !== "history";
 		const entry: ObservedPromptCacheEntry | undefined = live
 			? { ...confirmed, change, inferred: false }
-			: this.#inferredPromptCacheEntry();
+			: this.#inferredPromptCacheEntry(destination);
 		if (!entry) return undefined;
 		return promptCacheStatus(entry, {
 			nowMs,
-			warming: live && !own ? view?.warming : undefined,
+			warming: live && confirmed === view?.entry ? view?.warming : undefined,
 			nextTokens: nextTokens ?? this.getContextUsage()?.tokens ?? 0,
 		});
 	}
@@ -7888,16 +7916,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * credential at the time are unknown; model, compaction and the system
 	 * prompt digest recorded for that reply are not.
 	 */
-	#inferredPromptCacheEntry(): ObservedPromptCacheEntry | undefined {
-		const observed = this.#branchPromptCacheObservation();
+	#inferredPromptCacheEntry(destination?: Model): ObservedPromptCacheEntry | undefined {
+		const scan = this.#branchPromptCacheScanned();
+		const current = destination ?? this.model;
+		const own = destination && scan.byModel.get(cacheModelKey(destination.provider, destination.id));
+		const observed = own ?? (destination ? undefined : scan.observation);
 		if (!observed) return undefined;
 		const { reply } = observed;
-		// A server-side fallback retags the reply with the served model; the cache entry is the requested one's.
-		const fallback = reply.content.find(block => block.type === "fallback");
-		const model = this.#modelRegistry.find(
-			reply.provider,
-			fallback?.type === "fallback" ? fallback.from.model : reply.model,
-		);
+		const model = own ? current : this.#modelRegistry.find(reply.provider, requestedCacheModelId(reply));
 		if (!model) return undefined;
 		const isOAuth = model.api === "anthropic-messages" && this.#modelRegistry.isUsingOAuth(model);
 		const requestedTier = resolvePromptCacheTier(
@@ -7910,7 +7936,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const tier =
 			observedPromptCacheTier(reply.usage) ?? requestedTier ?? resolvePromptCacheTier(model, undefined, isOAuth);
 		if (tier === undefined) return undefined;
-		const current = this.model;
 		let change: ObservedPromptCacheEntry["change"];
 		if (current?.provider !== model.provider || current.id !== model.id) {
 			change = { kind: "model", from: model.name, to: current?.name ?? "no model" };
@@ -7944,20 +7969,19 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return undefined;
 	}
 
-	/**
-	 * The branch's newest reply that used the prompt cache, with what followed it
-	 * (the latest warm refresh, a compaction).
-	 */
-	#branchPromptCacheObservation(): BranchPromptCacheObservation | undefined {
-		return this.#branchPromptCacheScanned().observation;
-	}
-
 	/** The branch folded into per-model cache observations; each entry is folded once per branch view. */
 	#branchPromptCacheScanned(): BranchPromptCacheScan {
 		const branch = this.sessionManager.getBranchView();
 		let scan = this.#branchPromptCacheScan;
 		if (scan?.branch !== branch) {
-			scan = { branch, scanned: 0, observation: undefined, byModel: new Map(), pins: new Map() };
+			scan = {
+				branch,
+				scanned: 0,
+				observation: undefined,
+				byModel: new Map(),
+				lastAssistantAt: new Map(),
+				pins: new Map(),
+			};
 			this.#branchPromptCacheScan = scan;
 		}
 		if (scan.scanned < branch.length) scanBranchPromptCache(scan);
@@ -8305,7 +8329,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					purpose: extensionOverride ? "cache-warm:extension-override" : "cache-warm",
 					api: message.api,
 					provider: message.provider,
-					model: message.model,
+					model: requestedCacheModelId(message),
 					usage: message.usage,
 					stopReason: message.stopReason,
 					errorMessage: message.errorMessage,

@@ -159,12 +159,6 @@ The automatic paths are intentionally different:
    - Uses `reason: "idle"` and does not auto-continue afterward.
    - Methods that do not need a warm prefix (`spotlight`, `shake`, `smolscan`, `snapcompact`) run before a returning user's next submission, not on the timer. Switching models also checks these methods at the next user submission without waiting for the idle timeout, so a switch onto a model whose window cannot hold the context lands at once and compacts there, then falls through to the threshold pass if the context still does not fit. The idle threshold still applies, except that a switched submission the target's own threshold pass would compact runs from that lower trigger: that pass compacts anyway, and prefix-free methods suit the cold target better. Switching back before submitting cancels the switch trigger. A submission sent while the agent is still running counts too: the pass runs before the queued message goes out, at the next turn boundary or after an interrupt.
 
-### Recovering a decision after Snapcompact
-
-The images are pages of the earlier conversation, not screenshots of the current task. The frame budget can leave gaps. After the archive, the model gets a reminder to read the pages and verify missing details in the original text rather than guess.
-
-For example, `grep` a distinctive term in `history://current/archive` or `read` `history://current/archive?turns=-3` for the last three compacted turns. This view includes only the calling session's compacted user and assistant text since the last reset. It excludes reasoning, tools and the live tail. It does not require experimental context management.
-
 ### Choosing when to compact a cold request
 
 In **Settings → Context → Compaction**, the idle threshold is the minimum history worth rewriting. It is independent of the ordinary compaction threshold. For example:
@@ -179,20 +173,12 @@ compaction:
   idleBeforeRequest: true
   idleCacheTtlSeconds:
     openai-codex: 7200
-  handoffAboveTokens: 140000
-  handoffKeepRecentTokens: 20000
-  handoffRecentInstructions: 3
-  handoffWeakReductionPercent: 20
-  handoffWeakReductionCount: 2
 ```
 
-- **Account change** compares the last serving OAuth account on this branch with the selected account, including its organization and project. A known change overrides a warm indicator even on a persistent provider. No previous account means no switch. The account order is independent of the ordinary idle order; only methods that can work without a warm prefix are eligible.
+- **Account change** compares the last successful request on this branch with the credential selected for dispatch. Stored OAuth logins use their account and billing scope. For other keys, OMP compares provider-specific fingerprints; a key rotation can look like a switch. A known change overrides a warm indicator even on a persistent provider. No previous account means no switch. The account order is independent of the ordinary idle order; only methods that can work without a warm prefix are eligible.
 - **Before each request** extends the check to tool loops, queued work and subagents, including headless sessions. It does not start a timer. A routine tool call does not trigger the user idle-timeout fallback. A retry internal to a provider transport cannot rewrite a request already in flight.
 - **Minimum Idle Savings** checks the estimated reduction before changing history. Both limits must pass; `0` disables each limit independently (both off by default). In this example a 118K context must shrink by at least 23.6K. A smaller rewrite can invalidate a much larger cached prefix. OMP tries the remaining eligible methods against the original history; if none qualifies, it leaves history alone rather than forcing a handoff. Manual compaction, normal threshold and overflow recovery are independent.
 - **Cache TTL** is a per-provider estimate in seconds, not a guarantee of a cache hit. For example, `openai-codex: 7200` makes a persistent Codex entry eligible after two hours. Omit the provider to keep its normal behavior. A reported refresh miss can trigger a pass sooner.
-- **Handoff cutoff** is a separate upper limit on the context left by automatic threshold or idle reduction. Above it, try a fresh handoff once rather than repeatedly carrying a large archive forward. This can cost a summarization request. The resulting context starts from the handoff and a safe recent tail; the session ID and transcript remain intact. A failed handoff is not a guarantee of reaching the limit. Set `0` to disable escalation.
-
-With escalation enabled, the example also requests a fresh handoff after two consecutive automatic reductions save less than 20% each. A reduction saving exactly 20% breaks the streak. Set the count to `0` for the size limit alone. The handoff keeps about 20K recent tokens, respecting tool groups, plus up to three earlier user instructions quoted verbatim within a bounded space. It does not open a new session.
 
 ### Payload-rejection guard
 
@@ -613,7 +599,7 @@ Defined in `packages/coding-agent/src/session/context-settings.ts`:
 - `compaction.idleTimeoutSeconds` = `300` (fallback unless a confirmed 1h prompt-cache entry sets the timing)
 - `compaction.idleOnAccountChange` = `false`; `compaction.idleAccountMethodOrder` = `["snapcompact", "spotlight", "shake"]`
 - `compaction.idleBeforeRequest` = `false`; `compaction.idleCacheTtlSeconds` = `{}`
-- `compaction.handoffAboveTokens` = `0` (disabled)
+- `compaction.idleMinSavingsPercent` = `0`; `compaction.idleMinSavingsTokens` = `0`
 - `compaction.supersedeReads` = `true`
 - `compaction.dropUseless` = `true`
 - `snapcompact.systemPrompt` = `"none"` (`"agents-md"` and `"all"` opt into transient system-prompt imaging)

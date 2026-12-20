@@ -556,6 +556,7 @@ export class Agent {
 
 	streamFn: StreamFn;
 	getApiKey?: (model: Model) => Promise<ApiKey | undefined> | ApiKey | undefined;
+	getCredentialPin?: AgentLoopConfig["getCredentialPin"];
 	/** Prepare actual queue deliveries after dequeue gates; commit runs only while ownership remains valid. */
 	prepareQueuedMessages?: PrepareQueuedMessages;
 	/**
@@ -2329,6 +2330,7 @@ export class Agent {
 			onResponse: this.#onResponse,
 			onSseEvent: this.#onSseEvent,
 			getApiKey: this.getApiKey,
+			getCredentialPin: this.getCredentialPin,
 			getToolContext: this.#getToolContext,
 			syncContextBeforeModelCall: async (context, signal, request) => {
 				await this.#runBeforeModelCallHooks(signal, context, request);

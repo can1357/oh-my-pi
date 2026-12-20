@@ -5084,7 +5084,7 @@ export class SessionManager {
 		return [...names];
 	}
 
-	/** Append a credential pin recording which OAuth account served `provider`. */
+	/** Append the successful serving scope for `provider` (OAuth digest or opaque key fingerprint). */
 	appendCredentialPin(provider: string, hash: string): string {
 		const entry: CredentialPinEntry = {
 			type: "credential_pin",
@@ -5097,7 +5097,7 @@ export class SessionManager {
 	}
 
 	/**
-	 * Latest credential pin per provider on the current branch (root → leaf),
+	 * Latest restorable OAuth pin per provider on the current branch (root → leaf),
 	 * with the effective last-use time of the pinned account.
 	 *
 	 * Pins are appended only when the serving account *changes*, so a long
@@ -5110,8 +5110,15 @@ export class SessionManager {
 		const pins = new Map<string, { hash: string; lastUsedAt: number }>();
 		for (const entry of this.getBranch()) {
 			if (entry.type === "credential_pin") {
-				pins.set(entry.provider, { hash: entry.hash, lastUsedAt: new Date(entry.timestamp).getTime() });
-			} else if (entry.type === "message" && entry.message.role === "assistant") {
+				// An external key supersedes the old login but cannot seed or suppress inherited OAuth affinity.
+				if (entry.hash.startsWith("key:")) pins.delete(entry.provider);
+				else pins.set(entry.provider, { hash: entry.hash, lastUsedAt: new Date(entry.timestamp).getTime() });
+			} else if (
+				entry.type === "message" &&
+				entry.message.role === "assistant" &&
+				entry.message.stopReason !== "error" &&
+				entry.message.stopReason !== "aborted"
+			) {
 				const pin = pins.get(entry.message.provider);
 				if (pin) pin.lastUsedAt = Math.max(pin.lastUsedAt, entry.message.timestamp);
 			}

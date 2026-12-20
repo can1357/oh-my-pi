@@ -48,13 +48,13 @@ describe("AgentSession prompt-cache status", () => {
 	/** Holds a sent warm refresh's response back. */
 	let responseGate: Promise<void> | undefined;
 
-	function createSession(sessionModel: Model): void {
+	function createSession(sessionModel: Model, sessionSettings = Settings.isolated()): void {
 		warmer?.cancel();
 		model = sessionModel;
 		refreshUsage = usage({ cacheRead: 100_000 });
 		refreshStopReason = "stop";
 		refreshGate = responseGate = undefined;
-		settings = Settings.isolated();
+		settings = sessionSettings;
 		warmer = new CacheWarmer({
 			getMode: () => cfgProvidersCacheWarming.get(settings),
 			getPromptTokens: () => 100_000,
@@ -334,6 +334,58 @@ describe("AgentSession prompt-cache status", () => {
 		});
 	});
 
+	describe("cold compaction on a reopened branch", () => {
+		const hour = 3_600_000;
+		const codex = getBundledModel("openai-codex", "gpt-5.6-sol")!;
+		beforeEach(() => {
+			createSession(
+				codex,
+				Settings.isolated({
+					"compaction.idleEnabled": true,
+					"compaction.idleThresholdTokens": 1,
+					"compaction.idleMethodOrder": ["shake"],
+					"compaction.idleCacheTtlSeconds": { "openai-codex": 7200 },
+				}),
+			);
+		});
+
+		function add(target: Model, ageMs: number, cacheWrite: number): void {
+			session.sessionManager.appendMessage({
+				...reply(target, usage({ cacheWrite })),
+				timestamp: Date.now() - ageMs,
+			});
+		}
+
+		function pending() {
+			session.agent.replaceMessages(session.buildDisplaySessionContext().messages);
+			return session.getPendingColdCompaction();
+		}
+
+		it("expires the destination's own entry despite a newer cached reply from another provider", () => {
+			add(codex, 3 * hour, 50_000);
+			add(sonnet(), 60_000, 20_000);
+			expect(session.getPromptCacheStatus(Date.now(), 0, codex)).toMatchObject({
+				inferred: true,
+				touchedAt: Date.now() - 3 * hour,
+			});
+			expect(pending()).toMatchObject({ reason: "expired", method: "shake" });
+		});
+
+		it("does not inherit another provider's expired estimate or another model's stale activity", () => {
+			add(sonnet(), 4 * hour, 20_000);
+			add({ ...codex, id: "other-model" } as Model, 3 * hour, 0);
+			expect(pending()).toBeUndefined();
+		});
+
+		it("falls back to the matching uncached reply, not the latest assistant on the branch", () => {
+			add(codex, 2 * hour - 1, 0);
+			add(sonnet(), 60_000, 20_000);
+			expect(pending()).toBeUndefined();
+			vi.advanceTimersByTime(1);
+			expect(session.getPendingColdCompaction()).toMatchObject({ reason: "expired" });
+		});
+	});
+
 	describe("for a transcript this process has not sent (a reopened session)", () => {
 		// The bundled model declares both tiers.
 		beforeEach(() => createSession(sonnet()));
@@ -433,6 +485,7 @@ describe("AgentSession prompt-cache status", () => {
 
 			refresh(usage({}), { sentAt: Date.now(), hit: false });
 			expectStatus(Date.now(), { state: "cold", reason: { kind: "refresh-missed" } });
+			expectStatus(rewrittenAt + SHORT_TTL_MS, { state: "cold", reason: { kind: "refresh-missed" } });
 		});
 	});
 });

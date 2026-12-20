@@ -1,5 +1,6 @@
 import type {
 	ApiKey,
+	ApiKeyScope,
 	AssistantMessage,
 	AssistantMessageEvent,
 	AssistantMessageEventStream,
@@ -136,11 +137,17 @@ export type AgentBeforeModelCall = (
 	signal?: AbortSignal,
 ) => AgentPreModelCallResult | void | Promise<AgentPreModelCallResult | void>;
 
+/** Serving provenance belongs to the dispatched provider, not necessarily the model echoed by a router. */
+export interface AgentCredentialPin {
+	readonly provider: string;
+	readonly hash: string;
+}
+
 /** Inputs not yet journaled and a way to settle routing before rewriting the live request. */
 export interface AgentRequestBoundary {
 	readonly inputs: readonly AgentMessage[];
-	/** Select this call's account once. Does not expose credentials to the hook. */
-	selectAccount(): Promise<void>;
+	/** Select once and return the opaque account pin, never a bearer or mutable session affinity. */
+	selectAccount(): Promise<string | undefined>;
 }
 
 /** The tool-call shape a {@link SoftToolRequirement} inspects. */
@@ -397,6 +404,9 @@ export interface AgentLoopConfig extends SimpleStreamOptions, AgentToolCallingOp
 	 * the model-scoped credential after auth/usage-limit errors.
 	 */
 	getApiKey?: (model: Model) => Promise<ApiKey | undefined> | ApiKey | undefined;
+
+	/** Map one resolved attempt to the host's persisted account scope without resolving it again. */
+	getCredentialPin?: (provider: string, selected: ApiKeyScope) => string | undefined;
 
 	/**
 	 * Returns steering messages to inject into the conversation mid-run.

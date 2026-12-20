@@ -186,32 +186,6 @@ async function setup(
 }
 
 describe("snapcompact archive read by another model", () => {
-	it("sends the recall link after the archived pages, before the retained conversation on every request", async () => {
-		const reader = await setup(gpt);
-		for (const input of ["Continue.", "Check the earlier decision."]) {
-			await reader.session.prompt(input);
-			const sent = reader.mock.calls.at(-1)!.context.messages;
-			const blocks = sent.flatMap(message => {
-				if (message.role !== "user") return [];
-				return typeof message.content === "string"
-					? [{ type: "text" as const, text: message.content }]
-					: message.content;
-			});
-			const lastPage = blocks.findLastIndex(block => block.type === "image");
-			const cue = blocks.findIndex(
-				block => block.type === "text" && block.text.includes("history://current/archive"),
-			);
-			expect(lastPage).toBeGreaterThanOrEqual(0);
-			expect(cue).toBeGreaterThan(lastPage);
-			expect(blocks.findIndex(block => block.type === "text" && block.text.includes("Kept turn."))).toBeGreaterThan(
-				cue,
-			);
-			expect(
-				blocks.filter(block => block.type === "text" && block.text.includes("history://current/archive")),
-			).toHaveLength(1);
-		}
-	});
-
 	const originalAgentDir = getAgentDir();
 	beforeEach(() => setAgentDir(harness.harnessDir().join("agent")));
 	afterEach(async () => {

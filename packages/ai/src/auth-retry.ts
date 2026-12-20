@@ -1,4 +1,5 @@
 import { extractHttpStatusFromError } from "@oh-my-pi/pi-utils";
+import { AUTHENTICATED_SENTINEL } from "./registry/types";
 import type {
 	CredentialRotation,
 	LimitsApi,
@@ -192,6 +193,28 @@ export type ApiKey = string | ApiKeyResolver;
 /** Keyless-provider credential marker; transports must not send it in authentication headers. */
 export const NO_AUTH_SENTINEL = "N/A";
 
+/** Non-secret provenance of one resolved request attempt, independent of session affinity. */
+export interface ApiKeyScope {
+	credentialId?: number;
+	accountId?: string;
+	bearerHash: string;
+}
+
+export function requestBearerHash(provider: string, bearer: string): string {
+	return new Bun.CryptoHasher("sha256").update("key\0").update(provider).update("\0").update(bearer).digest("hex");
+}
+
+export function resolvedApiKeyScope(provider: string, resolved: ApiKeyResolution): ApiKeyScope | undefined {
+	const bearer = resolvedApiKeyBearer(resolved);
+	if (!bearer || bearer === NO_AUTH_SENTINEL || bearer === AUTHENTICATED_SENTINEL) return undefined;
+	const credential = typeof resolved === "object" ? resolved : undefined;
+	return {
+		credentialId: credential?.credentialId,
+		accountId: credential?.oauthIdentity?.accountId,
+		bearerHash: requestBearerHash(provider, credential?.oauthAccess ?? bearer),
+	};
+}
+
 /** Narrows {@link ApiKey} to its resolver form. */
 export function isApiKeyResolver(key: ApiKey | undefined): key is ApiKeyResolver {
 	return typeof key === "function";
@@ -224,7 +247,8 @@ export async function resolveApiKeyOnce(
  * and all later resolutions delegate to `resolver`.
  */
 export function seedApiKeyResolver(seed: ApiKeyResolution, resolver: ApiKeyResolver): ApiKeyResolver {
-	let seedPending = resolvedApiKeyBearer(seed) !== undefined;
+	// An initial resolution without a bearer is still a completed resolution (e.g. AWS's credential chain).
+	let seedPending = true;
 	return ctx => {
 		if (seedPending && ctx.error === undefined) {
 			seedPending = false;

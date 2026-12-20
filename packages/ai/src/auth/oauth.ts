@@ -1,5 +1,6 @@
 import { providerAccessOff } from "@oh-my-pi/pi-catalog/compat/auth";
 import { untilAborted } from "@oh-my-pi/pi-utils";
+import { type ApiKeyScope, requestBearerHash } from "../auth-retry";
 import * as AIError from "../error";
 import { getProviderDefinition, PASTE_CODE_LOGIN_PROVIDERS } from "../registry";
 import { assertProviderEnabled, getOAuthProvider, loginRiskWarning } from "../registry/oauth";
@@ -370,9 +371,21 @@ export class OAuthAccounts implements OAuthApi {
 	 * is session-sticky for `sessionId`. This is a read-only lookup for display and
 	 * metadata paths; it does not refresh tokens, rank usage, or advance selection.
 	 */
-	identity(provider: string, sessionId?: string): OAuthAccountIdentity | undefined {
-		const preferred = this.#deps.affinity.activeOAuth(provider, sessionId);
-		if (!preferred) return undefined;
+	identity(provider: string, sessionId?: string, selected?: ApiKeyScope): OAuthAccountIdentity | undefined {
+		// A request may have been resolved by an SDK callback, or a sibling request may already
+		// have moved the sticky. Never substitute a preferred account for an explicit selection.
+		const preferred = selected
+			? this.#deps.pool
+					.entries(provider)
+					.find(({ id, credential }) =>
+						selected.credentialId !== undefined
+							? id === selected.credentialId
+							: credential.type === "oauth" &&
+								requestBearerHash(provider, credential.access) === selected.bearerHash,
+					)?.credential
+			: this.#deps.affinity.activeOAuth(provider, sessionId);
+		if (preferred?.type !== "oauth") return undefined;
+		if (selected?.accountId && preferred.accountId !== selected.accountId) return undefined;
 		const identity: OAuthAccountIdentity = {};
 		if (typeof preferred.accountId === "string" && preferred.accountId.length > 0) {
 			identity.accountId = preferred.accountId;

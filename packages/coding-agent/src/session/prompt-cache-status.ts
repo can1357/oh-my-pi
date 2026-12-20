@@ -25,9 +25,9 @@ export interface PromptCacheStatusInputs {
 
 /**
  * Status of `entry` at `nowMs`. The entry lapses its lifetime after the last
- * touch, or later while a keepalive renewal holds it. A lapsed lifetime is the
- * reason whenever it holds: it is certain, and a change in the next request
- * only matters while the entry would otherwise still be live. A refresh in
+ * touch, or later while a keepalive renewal holds it. A missed refresh is
+ * direct evidence of a cold prefix even after its estimated lifetime lapses.
+ * Otherwise expiry takes precedence over a change in the next request. A refresh in
  * flight that the provider sent before the entry lapsed holds expiry off: it
  * moves the touch once it hits. One sent after it cannot revive it.
  */
@@ -35,12 +35,12 @@ export function promptCacheStatus(entry: ObservedPromptCacheEntry, inputs: Promp
 	const persistent = isPromptCachePersistent(entry.model);
 	const warming = persistent ? undefined : inputs.warming;
 	const expiresAt = persistent ? undefined : Math.max(entry.touchedAt + entry.ttlMs, entry.keptAliveUntil ?? 0);
-	let reason: PromptCacheColdReason | undefined;
-	if (expiresAt !== undefined) {
+	let reason: PromptCacheColdReason | undefined = entry.refreshMissed ? { kind: "refresh-missed" } : undefined;
+	if (!reason && expiresAt !== undefined) {
 		const heldOff = warming?.state === "refreshing" && warming.sentAt !== undefined && warming.sentAt < expiresAt;
 		if (inputs.nowMs >= expiresAt && !heldOff) reason = { kind: "expired", at: expiresAt };
 	}
-	reason ??= entry.change ?? (entry.refreshMissed ? { kind: "refresh-missed" } : undefined);
+	reason ??= entry.change;
 	return {
 		state: reason ? "cold" : "warm",
 		reason,

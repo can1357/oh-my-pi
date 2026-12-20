@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Account checks can identify the credential selected for a request independently of session routing preferences ([#23652](https://github.com/can1357/oh-my-pi/pull/23652) by [@sharifhh](https://github.com/sharifhh)).
+
 ## [19.8.5] - 2026-12-20
 
 ### Changed

@@ -443,7 +443,7 @@ export interface TtsrInjectionEntry extends SessionEntryBase {
 }
 
 /**
- * Records which OAuth account served this session's requests for a provider.
+ * Records which credential served this session's requests for a provider.
  *
  * Provider prompt caches (Anthropic in particular) are account-scoped, and the
  * auth store's session-sticky routing is process-local under a remote auth
@@ -456,7 +456,7 @@ export interface CredentialPinEntry extends SessionEntryBase {
 	type: "credential_pin";
 	/** Provider id the pin applies to (e.g. "anthropic"). */
 	provider: string;
-	/** `credentialPinHash()` of the serving account's identity + scope tuple. */
+	/** OAuth identity + scope digest, or `key:` followed by a provider-scoped bearer digest. */
 	hash: string;
 }
 

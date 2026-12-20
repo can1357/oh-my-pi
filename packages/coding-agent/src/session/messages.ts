@@ -87,7 +87,6 @@ import { richTextToLlmText } from "../atoms/format";
 import type { SecretObfuscator } from "../secrets/obfuscator";
 import liveEndedTemplate from "../live/prompts/live-ended.md" with { type: "text" };
 import voiceRequestTemplate from "../live/prompts/voice-request.md" with { type: "text" };
-import archiveRecall from "../prompts/system/snapcompact-recall.md" with { type: "text" };
 import userInterjectionTemplate from "../prompts/steering/user-interjection.md" with { type: "text" };
 import { cleanTinyMessage, formatTitleConversationContext, type TitleConversationTurn } from "../tiny/message-preproc";
 
@@ -1401,16 +1400,6 @@ function convertOne(m: AgentMessage, interruptedNext: boolean, obfuscator?: Secr
 			// duplicating them here is how snapcompact frames once
 			// silently fell off the provider request.
 			const converted = convertMessageToLlm(m);
-			// Place the cue after the pages, even on resume and on a reader change.
-			// Core constructs a fresh content array; never change a persisted archive or its cache anchor.
-			if (
-				m.role === "compactionSummary" &&
-				m.method === "snapcompact" &&
-				converted?.role === "user" &&
-				Array.isArray(converted.content)
-			) {
-				converted.content.push({ type: "text", text: archiveRecall });
-			}
 			return converted ? [converted] : [];
 		}
 		default:

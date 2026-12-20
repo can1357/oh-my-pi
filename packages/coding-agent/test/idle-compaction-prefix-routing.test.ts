@@ -170,7 +170,44 @@ describe("prefix-aware idle compaction routing", () => {
 			expect(messageTexts(mock.calls[0]!.context.messages).join(" ")).toContain("old search output");
 		});
 
-		it("still runs normal threshold recovery after rejecting an account-switch edit at 180K", async () => {
+		it("still runs threshold recovery when a successful idle trim leaves an oversized tail", async () => {
+			const manager = history();
+			manager.appendMessage(userMessage("retained context ".repeat(8_000)));
+			manager.appendMessage(assistantMessage("ready"));
+			const { session, agent, mock } = harness.create({
+				sessionManager: manager,
+				settings: {
+					...settings,
+					"compaction.enabled": true,
+					"compaction.asyncEnabled": false,
+					"compaction.thresholdTokens": 10_000,
+					"compaction.idleOnAccountChange": false,
+					"compaction.methodOrder": ["shake"],
+				},
+				mock: { responses: [{ content: ["done"] }] },
+			});
+			agent.replaceMessages(session.buildDisplaySessionContext().messages);
+			vi.spyOn(session, "getPromptCacheStatus").mockReturnValue({
+				state: "cold",
+				inferred: false,
+				tier: "long",
+				touchedAt: Date.now() - 7_200_000,
+				cachedTokens: 60_000,
+				nextTokens: 60_000,
+				reason: { kind: "expired", at: Date.now() },
+			});
+			const passes: string[] = [];
+			session.subscribe(event => {
+				if (event.type === "auto_compaction_start") passes.push(event.reason);
+			});
+			await session.prompt("continue after trim");
+			expect(passes.slice(0, 2)).toEqual(["idle", "threshold"]);
+			const sent = messageTexts(mock.calls[0]!.context.messages).join(" ");
+			expect(sent).not.toContain("old search output");
+			expect(sent).toContain("retained context");
+		});
+
+		it("still runs normal threshold recovery after rejecting an expired-prefix edit at 180K", async () => {
 			const manager = history();
 			const billed = assistantMessage("ready");
 			billed.usage.input = 180_000;
@@ -183,7 +220,7 @@ describe("prefix-aware idle compaction routing", () => {
 					"compaction.enabled": true,
 					"compaction.asyncEnabled": false,
 					"compaction.thresholdTokens": 180_000,
-					"compaction.handoffAboveTokens": 140_000,
+					"compaction.idleOnAccountChange": false,
 					"compaction.idleMinSavingsPercent": 20,
 					"compaction.idleMinSavingsTokens": 15_000,
 					"compaction.idleAccountMethodOrder": ["shake"],
@@ -192,7 +229,15 @@ describe("prefix-aware idle compaction routing", () => {
 				mock: { responses: [{ content: ["done"] }] },
 			});
 			agent.replaceMessages(session.buildDisplaySessionContext().messages);
-			vi.spyOn(session.modelRegistry.authStorage.oauth, "identity").mockReturnValue({ accountId: "second" });
+			vi.spyOn(session, "getPromptCacheStatus").mockReturnValue({
+				state: "cold",
+				inferred: false,
+				tier: "long",
+				touchedAt: Date.now() - 7_200_000,
+				cachedTokens: 180_000,
+				nextTokens: 180_000,
+				reason: { kind: "expired", at: Date.now() },
+			});
 			const passes: string[] = [];
 			session.subscribe(event => {
 				if (event.type === "auto_compaction_start") passes.push(event.reason);
@@ -204,13 +249,21 @@ describe("prefix-aware idle compaction routing", () => {
 			expect(sent).not.toContain("old search output");
 		});
 
-		for (const midTurn of [false, true]) {
-			it(`rewrites the actual ${midTurn ? "tool continuation" : "pending prompt"} on late rotation without losing input or selecting twice`, async () => {
+		for (const [midTurn, beforeRequest] of [
+			[false, false],
+			[false, true],
+			[true, true],
+		] as const) {
+			it(`rewrites the actual ${midTurn ? "tool continuation" : "pending prompt"} on late rotation without losing input or selecting twice (beforeRequest=${beforeRequest})`, async () => {
 				let accountId = "first";
 				let resolutions = 0;
 				const { session, agent, mock } = harness.create({
 					sessionManager: history(),
-					settings: { ...settings, "compaction.idleAccountMethodOrder": ["shake"] },
+					settings: {
+						...settings,
+						"compaction.idleBeforeRequest": beforeRequest,
+						"compaction.idleAccountMethodOrder": ["shake"],
+					},
 					tools: [stubTool("lookup")],
 					agent: {
 						getApiKey: () => () => {
@@ -416,7 +469,7 @@ describe("prefix-aware idle compaction routing", () => {
 			expect(session.getPendingColdCompaction()).toBeUndefined();
 		});
 
-		it("runs the model-switch pass before a running turn delivers a steer", async () => {
+		it("prices a running turn's model-switch pass against the entire dequeued steer", async () => {
 			const { session, mock, shake } = startSession([
 				{ content: [{ type: "toolCall", id: "pause", name: "pause", arguments: {} }] },
 				{ content: ["answered"] },
@@ -440,7 +493,7 @@ describe("prefix-aware idle compaction routing", () => {
 			const run = session.prompt("start");
 			await withTimeout(started.promise, 2_000, "tool did not start");
 			await session.setModel(other);
-			await session.steer("steered after the switch");
+			await session.steer(`steered after the switch ${"pending ".repeat(25_000)}`);
 			expect(shake).not.toHaveBeenCalled();
 			released.resolve();
 			await run;
@@ -448,6 +501,7 @@ describe("prefix-aware idle compaction routing", () => {
 
 			expect(shake).toHaveBeenCalledTimes(1);
 			expect(shake).toHaveBeenCalledWith("elide", switchShake);
+			expect(shake.mock.calls[0]?.[1]?.idleMarker?.tokensBefore).toBeGreaterThan(24_000);
 			expect(mock.calls).toHaveLength(2);
 			expect(sentText(mock.calls[1]!.context.messages)).toContain("steered after the switch");
 		});

@@ -17,7 +17,6 @@
  * - history:// - Index of all registry + on-disk agents (id, status, kind, last activity)
  * - history://<agentId> - Transcript of that agent (`session/transcript-view.ts`):
  *   complete by default; `?detail=`, `?budget=`, `?turns=` compact or narrow it
- * - history://current/archive - Caller-owned compacted user and assistant text since the last reset.
  * - history://current/full - Full, caller-bound current branch history (experimental);
  *   bare history://current reads the same unless an agent is named `current`. With
  *   `?detail=`, `?budget=` or `?turns=` either reads as a `history://<id>` transcript.
@@ -46,7 +45,6 @@ import {
 	createBranchSummaryMessage,
 	createCompactionSummaryMessage,
 	INTERRUPTED_THINKING_MESSAGE_TYPE,
-	isUserWrittenPrompt,
 	pythonExecutionToText,
 	type BashExecutionMessage,
 	type BranchSummaryMessage,
@@ -207,16 +205,15 @@ interface RefLookup {
 /**
  * `full` for `history://current/full`, `bare` for `history://current` (which
  * means the same unless an agent is named `current`), undefined for any other
- * id. `archive` exposes only the caller's compacted dialogue.
+ * id; throws for any other `current/<path>`.
  */
-function currentRoute(url: InternalUrl): "full" | "bare" | "archive" | undefined {
+function currentRoute(url: InternalUrl): "full" | "bare" | undefined {
 	const agentId = url.rawHost || url.hostname;
 	if (agentId.toLowerCase() !== "current") return undefined;
 	if (!url.pathname || url.pathname === "/") return "bare";
-	if (url.pathname === "/archive" && !url.hash) return "archive";
 	if (url.pathname !== "/full" || url.hash) {
 		throw new Error(
-			"Invalid history://current route; use history://current/full or history://current/archive, optionally with ?detail=, ?budget= or ?turns= (selectors may follow it)",
+			"Invalid history://current route; use history://current/full, optionally with ?detail=, ?budget= or ?turns= (selectors may follow it)",
 		);
 	}
 	return "full";
@@ -540,7 +537,7 @@ export class HistoryProtocolHandler implements ProtocolHandler {
 	 */
 	async locate(url: InternalUrl, context?: ResolveContext): Promise<string | null> {
 		const current = currentRoute(url);
-		if (current === "full" || current === "archive") return null;
+		if (current === "full") return null;
 		const agentId = url.rawHost || url.hostname;
 		if (!agentId) return null;
 		const { ref, root, storage } = await this.#lookup(agentId, context);
@@ -589,44 +586,6 @@ export class HistoryProtocolHandler implements ProtocolHandler {
 		return { ref, visible, root, storage };
 	}
 
-	/** Only the summarized span of this tool's own branch. Never fall back to a parent, disk, or registry. */
-	#resolveArchive(url: InternalUrl, context: ResolveContext | undefined): InternalResource {
-		const session = context?.session;
-		const manager = session?.sessionManager;
-		const owner = session?.getSessionId?.();
-		if (!session || session.isDisposed?.() || !manager || !owner || manager.getSessionId?.() !== owner) {
-			throw new Error("history://current/archive requires the caller's own live session");
-		}
-		const branch = manager.getBranch();
-		const start = branch.findLastIndex(entry => entry.type === "reset_boundary") + 1;
-		const cut = branch.findLastIndex(entry => entry.type === "compaction");
-		const boundary = branch[cut];
-		const end =
-			cut >= start && boundary?.type === "compaction"
-				? branch.findIndex(entry => entry.id === boundary.firstKeptEntryId)
-				: -1;
-		if (end <= start || end > cut) {
-			throw new Error("No compacted conversation is available since the last reset");
-		}
-
-		const messages: AgentMessage[] = [];
-		for (let i = start; i < end; i++) {
-			const entry = branch[i]!;
-			if (entry.type !== "message") continue;
-			const message = entry.message;
-			if (message.role === "user" && isUserWrittenPrompt(message)) {
-				messages.push(message);
-			} else if (message.role === "assistant") {
-				// Never replay thinking, tool inputs, images, or results through this view.
-				const content = message.content.filter(block => block.type === "text");
-				if (content.length) messages.push({ ...message, content });
-			}
-		}
-		const options = historyViewOptions(url, "Compacted conversation — reference only");
-		const view = renderTranscriptMessages(messages, options);
-		return { url: url.href, content: view.text, contentType: "text/markdown", size: Buffer.byteLength(view.text) };
-	}
-
 	#resolveCurrentFull(url: InternalUrl, context: ResolveContext | undefined): InternalResource {
 		if (!context?.experimentalContextManagement) {
 			throw new Error(
@@ -670,7 +629,6 @@ export class HistoryProtocolHandler implements ProtocolHandler {
 	async resolve(url: InternalUrl, context?: ResolveContext): Promise<InternalResource> {
 		const current = currentRoute(url);
 		if (current === "full") return this.#resolveCurrentFull(url, context);
-		if (current === "archive") return this.#resolveArchive(url, context);
 		const agentId = url.rawHost || url.hostname;
 		if (!agentId) {
 			const { visible, root, storage } = await this.#roster(context);

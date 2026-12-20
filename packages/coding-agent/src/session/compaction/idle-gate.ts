@@ -46,6 +46,7 @@ export type IdleCompactionGateInput = {
 			 * anyway, and the prefix-free methods suit a cold target better than its warm-prefix ones.
 			 */
 			compactionTriggerTokens?: number;
+			/** Only the destination model's cache entry and transcript activity count. */
 			promptCacheStatus?: PromptCacheStatus;
 			lastAssistantTimestamp?: number;
 	  }
@@ -134,19 +135,26 @@ export function evaluateIdleCompactionGate(input: IdleCompactionGateInput): Idle
 	const status = input.promptCacheStatus;
 	const kind = status?.reason?.kind;
 	const touchedAt = status?.touchedAt ?? input.lastAssistantTimestamp;
+	// The status line's expiry is an estimate, not a provider observation. An override
+	// replaces that estimate in either direction without changing the warmer's schedule.
 	const expired =
-		ttlSeconds !== undefined &&
-		touchedAt !== undefined &&
-		(input.nowMs ?? Date.now()) - touchedAt >= ttlSeconds * 1000;
+		ttlSeconds === undefined
+			? kind === "expired"
+			: touchedAt !== undefined && (input.nowMs ?? Date.now()) - touchedAt >= ttlSeconds * 1000;
 	let coldReason: ColdReason;
 	if (accountSwitched) {
 		coldReason = "account-switch";
-	} else if (status?.state === "warm" && !expired && (!modelSwitched || !status.inferred)) {
+	} else if (
+		status &&
+		(status.state === "warm" || kind === "expired") &&
+		!expired &&
+		(!modelSwitched || !status.inferred)
+	) {
 		// A model switch trusts a confirmed destination entry, not a transcript inference.
 		return { shouldRun: false, reason: "cache-warm" };
 	} else if (modelSwitched) {
 		coldReason = "model-switch";
-	} else if (kind === "expired" || kind === "refresh-missed") {
+	} else if (kind === "refresh-missed") {
 		coldReason = kind;
 	} else if (expired) {
 		coldReason = "expired";

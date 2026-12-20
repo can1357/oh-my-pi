@@ -15,7 +15,7 @@ import {
 	EventStream,
 	isApiKeyResolver,
 	type Model,
-	resolveApiKeyOnce,
+	resolvedApiKeyScope,
 	seedApiKeyResolver,
 	streamSimple,
 	stripSchemaDescriptions,
@@ -98,6 +98,7 @@ import {
 } from "./tool-context";
 import type {
 	AgentContext,
+	AgentCredentialPin,
 	AgentEvent,
 	AgentLoopConfig,
 	AgentMessage,
@@ -1588,8 +1589,10 @@ async function runLoopBody(
 							async selectAccount() {
 								const model = config.getModel?.() ?? config.model;
 								const tier = config.getServiceTier ? config.getServiceTier(model) : config.serviceTier;
-								if (selected?.model === model && selected.tier === tier) return;
-								selected = { model, tier, key: await selectRequestKey(config, model, tier, signal) };
+								if (selected?.model !== model || selected.tier !== tier) {
+									selected = await selectRequestAccount(config, model, tier, signal);
+								}
+								return selected.pin?.hash;
 							},
 						});
 					}
@@ -1793,7 +1796,7 @@ async function runLoopBody(
 					message = snapshotAssistantMessage(message);
 					currentContext.messages.push(message);
 					stream.push({ type: "message_start", message: snapshotAssistantMessage(message) });
-					stream.push({ type: "message_end", message: snapshotAssistantMessage(message) });
+					emitProviderMessageEnd(stream, message, preparedProviderCall.selected);
 				}
 				newMessages.push(message);
 
@@ -2161,25 +2164,64 @@ interface SelectedAccount {
 	model: Model;
 	tier: ServiceTier | undefined;
 	key: ApiKey | undefined;
+	pin?: AgentCredentialPin;
 }
 
-/** Seed only this call. A later provider retry still goes through the normal resolver. */
-async function selectRequestKey(
+/** Seed this call once. A provider retry replaces the pin with its own selection. */
+async function selectRequestAccount(
 	config: AgentLoopConfig,
 	model: Model,
 	tier: ServiceTier | undefined,
 	signal: AbortSignal | undefined,
-): Promise<ApiKey | undefined> {
+): Promise<SelectedAccount> {
 	const key = withRequestServiceTier(
 		(config.getApiKey ? await config.getApiKey(model) : undefined) ?? config.apiKey,
 		tier,
 	);
-	if (!isApiKeyResolver(key)) return key;
-	let credential: ApiKeyResolution;
-	const bearer = await resolveApiKeyOnce(key, signal, resolved => {
-		credential = resolved;
-	});
-	return seedApiKeyResolver(credential ?? bearer, key);
+	const selected: SelectedAccount = { model, tier, key };
+	const remember = (resolved: ApiKeyResolution) => {
+		if (!config.getCredentialPin) return;
+		const provider = model.provider;
+		const scope = resolvedApiKeyScope(provider, resolved);
+		const hash = scope && config.getCredentialPin(provider, scope);
+		selected.pin = hash ? { provider, hash } : undefined;
+	};
+	if (isApiKeyResolver(key)) {
+		const initial = await key({ lastChance: false, error: undefined, signal });
+		remember(initial);
+		selected.key = seedApiKeyResolver(
+			initial,
+			config.getCredentialPin
+				? async ctx => {
+						const next = await key(ctx);
+						remember(next);
+						return next;
+					}
+				: key,
+		);
+	} else {
+		remember(key);
+	}
+	return selected;
+}
+
+// Keep request provenance off the serialized event, transcript and extension wire formats.
+const servingPins = new WeakMap<AgentMessage, AgentCredentialPin>();
+
+export function servingCredentialPin(message: AgentMessage): AgentCredentialPin | undefined {
+	return servingPins.get(message);
+}
+
+function emitProviderMessageEnd(
+	stream: EventStream<AgentEvent, AgentMessage[]>,
+	message: AssistantMessage,
+	selected: SelectedAccount | undefined,
+): void {
+	const event: AgentEvent = { type: "message_end", message: snapshotAssistantMessage(message) };
+	if (selected?.pin && message.stopReason !== "error" && message.stopReason !== "aborted") {
+		servingPins.set(event.message, selected.pin);
+	}
+	stream.push(event);
 }
 
 interface PreparedProviderCall {
@@ -2419,12 +2461,12 @@ async function streamAssistantResponse(
 			: providerAbortSignals.length === 1
 				? providerAbortSignals[0]!
 				: AbortSignal.any(providerAbortSignals);
-	const selected = providerCall.selected;
-	providerCall.selected = undefined;
-	const apiKey =
-		selected?.model === model && selected.tier === effectiveServiceTier
-			? selected.key
-			: await selectRequestKey(config, model, effectiveServiceTier, finalRequestSignal);
+	let selected = providerCall.selected;
+	if (selected?.model !== model || selected.tier !== effectiveServiceTier) {
+		selected = await selectRequestAccount(config, model, effectiveServiceTier, finalRequestSignal);
+		providerCall.selected = selected;
+	}
+	const apiKey = selected.key;
 	providerCall.laps?.lap("apiKeyMs");
 
 	// Re-resolve metadata after credential selection so the per-request value
@@ -2740,7 +2782,7 @@ async function streamAssistantResponse(
 						if (!addedPartial) {
 							stream.push({ type: "message_start", message: snapshotAssistantMessage(finalMessage) });
 						}
-						stream.push({ type: "message_end", message: snapshotAssistantMessage(finalMessage) });
+						emitProviderMessageEnd(stream, finalMessage, selected);
 						await finishChat(finalMessage);
 						speculationSettled = true;
 						providerStreamSettled = true;
@@ -3005,7 +3047,7 @@ async function streamAssistantResponse(
 					stream.push({ type: "message_start", message: snapshotAssistantMessage(trailing) });
 				}
 				await appendCursorToolResults();
-				stream.push({ type: "message_end", message: snapshotAssistantMessage(trailing) });
+				emitProviderMessageEnd(stream, trailing, selected);
 				await finishChat(trailing);
 				speculationSettled = true;
 				providerStreamSettled = true;
