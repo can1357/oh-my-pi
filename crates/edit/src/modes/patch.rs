@@ -491,12 +491,11 @@ fn fallback_variants(hunk: &DiffHunk, aggressive: bool) -> Vec<HunkVariant> {
 			|| !matches!(
 				variant.kind,
 				HunkVariantKind::CollapseRepeated | HunkVariantKind::SingleLine
-			))
-			&& seen.insert(format!(
-				"{}||{}",
-				variant.old_lines.join("\n"),
-				variant.new_lines.join("\n")
-			))
+			)) && seen.insert(format!(
+			"{}||{}",
+			variant.old_lines.join("\n"),
+			variant.new_lines.join("\n")
+		))
 	});
 	variants
 }
@@ -1534,6 +1533,40 @@ struct AppliedEntry {
 	undecodable:      bool,
 }
 
+/// Diff presence for create/update entries, checked before rename
+/// resolution so a rename-only entry reports the missing diff instead
+/// of a destination error. `entry` is the 1-based entry index when the
+/// caller iterates a multi-entry batch.
+fn require_diff<'a>(input: &PatchInput<'a>, entry: Option<usize>) -> Result<&'a str, EditError> {
+	let label = match entry {
+		Some(n) => format!("entry {n} for {}", input.path),
+		None => input.path.to_owned(),
+	};
+	match input.op {
+		Operation::Delete => Ok(input.diff.unwrap_or("")),
+		Operation::Create => input.diff.ok_or_else(|| {
+			EditError::apply(format!(
+				"Create operation requires diff (file content): {label} has no diff. Set diff to the \
+				 full file content. No file was changed."
+			))
+		}),
+		Operation::Update => match input.diff {
+			Some(diff) => Ok(diff),
+			None => Err(EditError::apply(match input.rename {
+				Some(rename) => format!(
+					"Update operation requires diff (hunks): {label} carries rename={rename:?} but no \
+					 diff. rename moves the file only together with diff hunks in the same entry; omit \
+					 rename entirely for a plain in-place update. No file was changed."
+				),
+				None => format!(
+					"Update operation requires diff (hunks): {label} has no diff. Add @@ hunks to the \
+					 entry's diff, or use op=delete to remove the file. No file was changed."
+				),
+			})),
+		},
+	}
+}
+
 fn apply_entry(
 	input: &PatchInput<'_>,
 	files: &mut dyn FileSource,
@@ -1543,12 +1576,13 @@ fn apply_entry(
 ) -> Result<AppliedEntry, EditError> {
 	let must_exist = input.op != Operation::Create;
 	let resolved = files.resolve(input.path, must_exist)?;
+	// Check diff presence before resolving rename so a rename-only entry
+	// reports the missing diff instead of a destination error.
+	let required_diff = require_diff(input, None)?;
 	let move_to = validate_rename(input, &resolved, files)?;
 	match input.op {
 		Operation::Create => {
-			let diff = input
-				.diff
-				.ok_or_else(|| EditError::apply("Create operation requires diff (file content)"))?;
+			let diff = required_diff;
 			// Existence must not decode, but the generated-file guard must
 			// still run: an undecodable file still exists, and a generated
 			// one still rejects on overwrite. try_read runs the guard before
@@ -1620,9 +1654,7 @@ fn apply_entry(
 			}
 		},
 		Operation::Update => {
-			let diff = input
-				.diff
-				.ok_or_else(|| EditError::apply("Update operation requires diff (hunks)"))?;
+			let diff = required_diff;
 			let read = files.read(input.path)?;
 			let (after, warnings) = if input.first_match
 				&& move_to.is_some()
@@ -1838,8 +1870,10 @@ impl ModeEngine for PatchEngine {
 		let mut warnings = Vec::new();
 		let mut move_to = None;
 		let mut use_new_encoding = false;
-		for entry in entries {
+		for (index, entry) in entries.into_iter().enumerate() {
 			let input = entry_input(path, entry, self.first_match)?;
+			// Check diff presence before resolving rename (see apply_entry).
+			let required_diff = require_diff(&input, Some(index + 1))?;
 			if let Some(rename) = input.rename {
 				let destination = files.resolve(rename, false)?;
 				if destination.location == initial_resolved.location {
@@ -1856,9 +1890,7 @@ impl ModeEngine for PatchEngine {
 			}
 			match input.op {
 				Operation::Create => {
-					let diff = input.diff.ok_or_else(|| {
-						EditError::apply("Create operation requires diff (file content)")
-					})?;
+					let diff = required_diff;
 					let normalized = normalize_create_content(diff);
 					current = if normalized.ends_with('\n') {
 						normalized
@@ -1886,9 +1918,7 @@ impl ModeEngine for PatchEngine {
 							format!("File not found: {path}"),
 						));
 					}
-					let diff = input
-						.diff
-						.ok_or_else(|| EditError::apply("Update operation requires diff (hunks)"))?;
+					let diff = required_diff;
 					let hunks = if self.first_match {
 						parse_apply_patch_hunks(diff)?
 					} else {
