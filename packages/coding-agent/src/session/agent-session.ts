@@ -1524,7 +1524,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#planReferenceSent = false;
 	#planReferencePath = "local://PLAN.md";
 	#planReferenceApproved = false;
-	/** The approved plan came from `/plan-orchestrate`: its reference carries the orchestrate contract. */
+	/**
+	 * The approved plan came from `/plan-orchestrate`: its reference carries the orchestrate contract. The flag
+	 * lives as long as the approved-plan reference: re-sent after every history rewrite (compaction, resume) until
+	 * the next plan mode entry or a session reset replaces it. The reference tells the model to ignore a stale
+	 * plan, the contract included.
+	 */
 	#planReferenceOrchestrate = false;
 	#clientBridge: ClientBridge | undefined;
 	/** Session file created by this session's `/move`; removed on dispose if it stayed empty. */

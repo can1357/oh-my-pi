@@ -400,6 +400,8 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 		},
 		handleTui: draftModeHandler((ctx, prompt, input) => ctx.handlePlanModeCommand(prompt, input)),
 	},
+	// TUI only: the orchestrated approval flow (`InteractiveMode.#approvePlan`) has no ACP or RPC counterpart, so
+	// there is no text-mode `handle`.
 	{
 		name: "plan-orchestrate",
 		icon: "plan",
