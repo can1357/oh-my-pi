@@ -668,6 +668,7 @@ async function runPhase2(options: MemoryStartupOptions): Promise<void> {
 			}
 			const consolidated = await runConsolidationModel({
 				memoryRoot,
+				outputs,
 				model: phase2Model,
 				session,
 				apiKey: modelRegistry.resolver(phase2Model, session.sessionId),
@@ -1050,16 +1051,28 @@ async function cleanupConsolidatedArtifacts(memoryRoot: string): Promise<void> {
 	await fs.rm(path.join(memoryRoot, "skills"), { recursive: true, force: true });
 }
 
-function buildRawMemoriesMarkdown(outputs: Stage1OutputRow[]): string {
+/** Phase 2 prompt budget for raw memories: ~20k tokens at ~4 chars/token. */
+const PHASE2_RAW_MEMORIES_MAX_CHARS = 80_000;
+
+/**
+ * Render stage-1 outputs as the raw-memories corpus (`raw_memories.md` and the phase 2 prompt).
+ * `outputs` arrive newest-first, so `maxChars` keeps the newest whole entries and drops the oldest.
+ */
+function buildRawMemoriesMarkdown(outputs: Stage1OutputRow[], maxChars = Number.POSITIVE_INFINITY): string {
 	if (outputs.length === 0) {
 		return "# Raw Memories\n\nNo raw memories yet.\n";
 	}
 
-	const blocks = outputs.map(row => {
-		const header = [`## ${row.threadId}`, `updated_at: ${row.sourceUpdatedAt}`, ""].join("\n");
-		return `${header}${row.rawMemory.trim()}\n`;
-	});
-	return `# Raw Memories\n\n${blocks.join("\n")}`;
+	let body = "# Raw Memories\n\n";
+	let kept = 0;
+	for (const row of outputs) {
+		const block = `${kept > 0 ? "\n" : ""}## ${row.threadId}\nupdated_at: ${row.sourceUpdatedAt}\n${row.rawMemory.trim()}\n`;
+		if (body.length + block.length > maxChars) break;
+		body += block;
+		kept++;
+	}
+	const omitted = outputs.length - kept;
+	return omitted > 0 ? `${body}\n...[${omitted} older raw memories omitted]...\n` : body;
 }
 
 async function readRolloutSummaries(memoryRoot: string): Promise<string> {
@@ -1082,6 +1095,7 @@ async function readRolloutSummaries(memoryRoot: string): Promise<string> {
 
 async function runConsolidationModel(options: {
 	memoryRoot: string;
+	outputs: Stage1OutputRow[];
 	model: Model;
 	session: AgentSession;
 	apiKey: ApiKey;
@@ -1098,11 +1112,10 @@ async function runConsolidationModel(options: {
 		examples: ConsolidationSkillFileSchema[];
 	}>;
 }> {
-	const { memoryRoot } = options;
-	const rawMemories = await Bun.file(path.join(memoryRoot, "raw_memories.md")).text();
+	const { memoryRoot, outputs } = options;
 	const rolloutSummaries = await readRolloutSummaries(memoryRoot);
 	const input = prompt.render(consolidationTemplate, {
-		raw_memories: truncateByApproxTokens(rawMemories, 20_000),
+		raw_memories: buildRawMemoriesMarkdown(outputs, PHASE2_RAW_MEMORIES_MAX_CHARS),
 		rollout_summaries: truncateByApproxTokens(rolloutSummaries, 12_000),
 	});
 
