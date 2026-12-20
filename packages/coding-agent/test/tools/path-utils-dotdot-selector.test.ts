@@ -54,3 +54,19 @@ it.each<[string, NodeJS.Platform, NodeJS.ProcessEnv | undefined, string]>([
 ])("normalizeWindowsDriveAliasPath(%p, %p, %p) → %p", (input, platform, env, expected) => {
 	expect(normalizeWindowsDriveAliasPath(input, platform, env)).toBe(expected);
 });
+
+const TEMP = "C:\\Users\\me\\AppData\\Local\\Temp";
+it.each<[string, NodeJS.Platform, string]>([
+	// `/tmp` names the system temp dir on Windows, as it does in the shell
+	["/tmp", "win32", TEMP],
+	["/tmp/out/a.txt", "win32", `${TEMP}\\out\\a.txt`],
+	["/tmp/../tmp/a.txt", "win32", `${TEMP}\\a.txt`],
+	// lookalikes, escapes, UNC, and other platforms stay unchanged
+	["/tmpfoo/a.txt", "win32", "/tmpfoo/a.txt"],
+	["/var/tmp/a.txt", "win32", "/var/tmp/a.txt"],
+	["/tmp/../etc/a.txt", "win32", "/tmp/../etc/a.txt"],
+	["//tmp/a.txt", "win32", "//tmp/a.txt"],
+	["/tmp/a.txt", "linux", "/tmp/a.txt"],
+])("normalizeWindowsDriveAliasPath(%p, %p) with a temp dir → %p", (input, platform, expected) => {
+	expect(normalizeWindowsDriveAliasPath(input, platform, {}, () => TEMP)).toBe(expected);
+});

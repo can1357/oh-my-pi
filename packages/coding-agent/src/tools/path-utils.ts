@@ -9,6 +9,7 @@ import {
 	toPathList,
 } from "../utils/render-utils";
 import * as fs from "node:fs";
+import * as os from "node:os";
 import * as path from "node:path";
 import * as url from "node:url";
 import { glob } from "@oh-my-pi/pi-natives";
@@ -160,11 +161,29 @@ function windowsDriveAliasPath(filePath: string): string | undefined {
 }
 
 /**
+ * The temp-dir path a POSIX `/tmp` alias names on Windows, matching the shell's
+ * own translation (`omp_vfs::msys::native`): `.` and `..` resolve POSIX-style
+ * first, so `/tmp/../x` and `/tmpfoo` are no alias, and `//host/…` stays UNC.
+ */
+function windowsTmpAliasPath(filePath: string, tempDir: () => string): string | undefined {
+	if (!filePath.startsWith("/") || filePath.startsWith("//")) return undefined;
+	const names: string[] = [];
+	for (const name of filePath.slice(1).split(/[/\\]/)) {
+		if (name === "" || name === ".") continue;
+		if (name === "..") names.pop();
+		else names.push(name);
+	}
+	if (names[0] !== "tmp") return undefined;
+	return path.win32.join(tempDir(), ...names.slice(1));
+}
+
+/**
  * Reconcile a drive-alias path with the current host so filesystem reads land
  * on the same bytes the user meant, in either translation direction:
  *
  * - On native Windows (`win32`), MSYS/WSL mount roots (`/c/...`, `/mnt/c/...`)
- *   map to native drive paths (`C:\...`).
+ *   map to native drive paths (`C:\...`), and `/tmp/...` maps under the system
+ *   temp directory like it does in the shell.
  * - Under WSL, pasted Windows drive paths (`C:\...`, `C:/...`) map to their
  *   `/mnt/<drive>/...` mount so the file resolves on the Linux side instead of
  *   being `path.resolve`d into a nonexistent path under cwd (issue #10426).
@@ -173,8 +192,11 @@ export function normalizeWindowsDriveAliasPath(
 	filePath: string,
 	platform: NodeJS.Platform = process.platform,
 	env: NodeJS.ProcessEnv = process.env,
+	tempDir: () => string = os.tmpdir,
 ): string {
-	if (platform === "win32") return windowsDriveAliasPath(filePath) ?? filePath;
+	if (platform === "win32") {
+		return windowsDriveAliasPath(filePath) ?? windowsTmpAliasPath(filePath, tempDir) ?? filePath;
+	}
 	if (isWsl(platform, env)) return windowsPathToWslMount(filePath) ?? filePath;
 	return filePath;
 }

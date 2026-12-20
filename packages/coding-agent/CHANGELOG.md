@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- On Windows, `read`, `write`, `edit`, `grep`, and other file tools resolve `/tmp/...` to the system temp directory, the same place `bash` writes it, instead of a drive-root `C:\tmp`.
+
 ## [19.8.6] - 2026-12-20
 
 ### Fixed
