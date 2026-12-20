@@ -333,6 +333,7 @@ import {
 	cfgDisplayCollapseCompacted,
 	cfgDisplayCompactionHistoryLimit,
 	cfgDisplayPinnedAgents,
+	cfgDisplayRequestStatusDelaySeconds,
 	cfgDisplayShellVisualization,
 	cfgDisplayStepSummaries,
 	cfgDisplayUsageEnabled,
@@ -580,6 +581,7 @@ const cfgLiveUiSettings = combine({
 	"display.stepSummaries": cfgDisplayStepSummaries,
 	"display.usage.enabled": cfgDisplayUsageEnabled,
 	"display.usage.items": cfgDisplayUsageItems,
+	"display.requestStatusDelaySeconds": cfgDisplayRequestStatusDelaySeconds,
 	"tui.colorfulMarkdown": cfgTuiColorfulMarkdown,
 	"tui.showLinkUrl": cfgTuiShowLinkUrl,
 	"tui.renderMermaid": cfgTuiRenderMermaid,
@@ -855,6 +857,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		mcpMarkdown: signal(false),
 		readPreview: signal(true),
 		usageItems: signal<ReadonlySet<UsageItem>>(new Set(DEFAULT_USAGE_ITEMS)),
+		requestDelayMs: signal(cfgDisplayRequestStatusDelaySeconds.default * 1000),
 	};
 
 	isInitialized = false;
@@ -3827,6 +3830,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		display.mcpMarkdown.set(cfgMcpRenderMarkdownResults.get(this.settings));
 		display.readPreview.set(cfgReadToolResultPreview.get(this.settings));
 		display.usageItems.set(usageItems(this.settings));
+		display.requestDelayMs.set(cfgDisplayRequestStatusDelaySeconds.get(this.settings) * 1000);
 		setMarkdownLook({
 			colorful: cfgTuiColorfulMarkdown.get(this.settings),
 			mermaid: cfgTuiRenderMermaid.get(this.settings),
@@ -3896,7 +3900,15 @@ export class InteractiveMode implements InteractiveModeContext {
 			this.toolOutputExpanded = false;
 			resetDisplay = true;
 		}
-		if (any("terminal.showImages", "display.shellVisualization", "display.usage.enabled", "display.usage.items")) {
+		if (
+			any(
+				"terminal.showImages",
+				"display.shellVisualization",
+				"display.usage.enabled",
+				"display.usage.items",
+				"display.requestStatusDelaySeconds",
+			)
+		) {
 			this.#syncTranscriptDisplaySettings();
 		}
 		if (any("tui.autoGraph")) {
