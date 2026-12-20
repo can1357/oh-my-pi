@@ -119,6 +119,8 @@ describe("vibe_send attribution", () => {
 			wake.release();
 			await worker.waitForIdle();
 
+			// The parent's steer is inside input: the standing refusal holds it with the retained task, and the wake's own
+			// run carries neither.
 			expect(recordedUserMessages(worker.messages, retained)).toBe(0);
 			expect(outcome).toEqual({ id: spawned.id, mode: "steered" });
 			expect(
@@ -127,17 +129,21 @@ describe("vibe_send attribution", () => {
 					instruction,
 					true,
 				),
-			).toBe(1);
+			).toBe(0);
+			expect(worker.getSessionStatsWithoutAiu().userMessages).toBe(before);
+			expect(worker.getQueuedMessages()).toMatchObject({ followUp: [retained] });
+
+			const callsBefore = mock.calls.length;
+			await worker.followUp("explicit request for the worker", undefined, { origin: "outside" });
+			await worker.waitForIdle();
+			const later = mock.calls.slice(callsBefore).map(call => call.context);
+			expect(requestsCarrying(later, instruction, true)).toBe(1);
+			expect(requestsCarrying(later, retained, true)).toBe(1);
 			expect(
 				worker.messages.filter(
 					message => message.role === "user" && JSON.stringify(message.content).includes(instruction),
 				),
 			).toMatchObject([{ attribution: "agent" }]);
-			expect(worker.getSessionStatsWithoutAiu().userMessages).toBe(before + 1);
-			expect(worker.getQueuedMessages()).toMatchObject({ followUp: [retained] });
-
-			await worker.followUp("explicit request for the worker");
-			await worker.waitForIdle();
 			expect(recordedUserMessages(worker.messages, retained)).toBe(1);
 			expect(worker.getSessionStatsWithoutAiu().userMessages).toBe(before + 3);
 			expect(worker.getQueuedMessages()).toMatchObject({ steering: [], followUp: [] });

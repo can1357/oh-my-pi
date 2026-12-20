@@ -422,11 +422,14 @@ describe("annotation delivery release authority", () => {
 					refuseFirstPreparation(session.agent, new RangeError("annotation preparation refused"));
 					await session.followUp(retained);
 					await session.waitForIdle();
+					// A host turn runs its own input under the standing refusal, so a run is live when the delivery arrives.
 					const waking = busy
-						? session.sendCustomMessage(
-								{ customType: "annotation-wake", content: "unrelated wake", display: false },
-								{ triggerTurn: true },
-							)
+						? session.prompt("background wake", {
+								synthetic: true,
+								attribution: "agent",
+								expandPromptTemplates: false,
+								hostTurn: true,
+							})
 						: Promise.resolve();
 					const ctx = {
 						mode: "tui",
@@ -478,17 +481,25 @@ describe("annotation delivery release authority", () => {
 						await waking;
 						await session.waitForIdle();
 
-						expect(recordedUserMessages(session.messages, retained)).toBe(action === "open" ? 1 : 0);
-						expect(
-							requestsCarrying(
-								mock.calls.map(call => call.context),
-								note,
-								true,
-							),
-						).toBeGreaterThan(0);
+						// Only outside prompt-family input carries held input: the outside send (open) runs only its own
+						// input, and the unflagged send (submit) is held with the retained input.
+						expect(recordedUserMessages(session.messages, retained)).toBe(0);
+						const carrying = requestsCarrying(
+							mock.calls.map(call => call.context),
+							note,
+							true,
+						);
+						if (action === "open") expect(carrying).toBeGreaterThan(0);
+						else expect(carrying).toBe(0);
+						const callsBefore = mock.calls.length;
 						await session.prompt("later outside annotation request", { origin: "outside" });
 						await session.waitForIdle();
 						expect(recordedUserMessages(session.messages, retained)).toBe(1);
+						if (action === "submit") {
+							const later = mock.calls.slice(callsBefore).map(call => call.context);
+							expect(requestsCarrying(later, note, true)).toBe(1);
+							expect(requestsCarrying(later, retained, true)).toBe(1);
+						}
 					} finally {
 						wake.release();
 						await delivery;

@@ -237,6 +237,9 @@ describe("Codex saved-reset consent without a prompt UI", () => {
 				{ ...status, credentialId: 2, accountId: "acct-b", email: "other@example.com" },
 			]);
 			const questions = await attachFailingSelect(session, failure);
+			// The reset planner reads the session's known usage reports, not a fresh fetch; the getter is an accessor, which
+			// `spyOn` cannot replace.
+			Object.defineProperty(session, "cachedUsageReports", { configurable: true, get: () => [active, other] });
 			await trigger(session);
 			expect(targets.map(target => target.credentialId)).toEqual([1]);
 			expect(questions()).toBe(1);

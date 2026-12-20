@@ -73,16 +73,19 @@ it.each([{ route: "idle" }, { route: "streaming" }])(
 			refuseFirstPreparation(session.agent, new RangeError("queued task refused"));
 			await session.followUp(retained);
 			await session.waitForIdle();
-			const before = session.getSessionStatsWithoutAiu().userMessages;
 			const host = await startRealHost(mode);
 			const guest = await joinWelcomed(host.link);
 			if (route === "streaming") {
-				waking = session.sendCustomMessage(
-					{ customType: "unrelated-wake", content: "background wake", display: false, attribution: "agent" },
-					{ triggerTurn: true },
-				);
+				// A host turn runs its own input under the standing refusal, so a run is live when the prompt arrives.
+				waking = session.prompt("background wake", {
+					synthetic: true,
+					attribution: "agent",
+					expandPromptTemplates: false,
+					hostTurn: true,
+				});
 				await wake.reached;
 			}
+			const before = session.getSessionStatsWithoutAiu().userMessages;
 			const image: ImageContent = {
 				type: "image",
 				data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jD3sAAAAASUVORK5CYII=",

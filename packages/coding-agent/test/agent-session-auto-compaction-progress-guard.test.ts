@@ -756,6 +756,17 @@ describe("AgentSession auto-compaction progress guard", () => {
 		cfgContextPromotionEnabled.set(session.settings, false);
 		compactHookEnabled = false;
 		const handoff = vi.spyOn(compactionModule, "generateHandoffFromContext").mockResolvedValue(HANDOFF_DOC);
+		// The refusal is accepted where it happens: a dequeue check refuses the queued follow-up once.
+		const refusal = new RangeError("memory withdrawn before the request");
+		let refused = false;
+		session.agent.addBeforeQueuedMessageDequeueHook((_signal, onRefusal) => {
+			if (refused) return;
+			refused = true;
+			onRefusal?.(refusal);
+			throw refusal;
+		});
+		queueFollowUp();
+		await expect(Agent.prototype.continue.call(session.agent, undefined, { queuedOnly: true })).rejects.toBe(refusal);
 		emitTurn(
 			assistant({
 				content: [],

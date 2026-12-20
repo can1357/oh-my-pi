@@ -586,7 +586,7 @@ describe("prepareCompaction retained history", () => {
 			recentMessages: [d.message],
 			firstKeptEntryId: d.id,
 		});
-		expect(entries).toEqual(originalJournal);
+		expect(structuredClone(entries)).toEqual(originalJournal);
 		entries.push(compaction("Summary A+B1+B2+C", third.firstKeptEntryId));
 		expect(buildSessionContext(entries).messages.slice(1)).toEqual([d.message]);
 	});

@@ -478,7 +478,14 @@ describe("AgentSession snapcompact frame dead-end rescue", () => {
 		// own runs here): the follow-up stays queued.
 		await expect(Agent.prototype.continue.call(session.agent, undefined, { queuedOnly: true })).rejects.toBe(refusal);
 		expect(session.getQueuedMessages().followUp).toEqual([followUp]);
-		await maintain(session);
+		let compactionStarted = false;
+		session.subscribe(event => {
+			if (event.type === "auto_compaction_start") compactionStarted = true;
+		});
+		// The accepted refusal holds automatic maintenance: the turn's end starts no compaction to wait for.
+		session.agent.emitExternalEvent({ type: "agent_end", messages: [assistant(SONNET, "Done.", 190_000, 1000)] });
+		await session.waitForIdle();
+		expect(compactionStarted).toBe(false);
 
 		expect(resume).not.toHaveBeenCalled();
 		expect(session.getQueuedMessages().followUp).toEqual([followUp]);

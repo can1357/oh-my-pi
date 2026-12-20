@@ -130,7 +130,7 @@ describe("AgentSession.fork(entryId)", () => {
 		expect(await session.fork(forkAt)).toBe(false);
 
 		expect(emit).toHaveBeenCalledWith({ type: "session_before_branch", reason: "fork", entryId: forkAt });
-		expect(session.messages).toEqual(sourceMessages);
+		expect(structuredClone(session.messages)).toEqual(sourceMessages);
 		expect(await Bun.file(sourceFile).text()).toBe(sourceRaw);
 		await expectNoNewSessionFile(session, sourceFile);
 	});

@@ -122,12 +122,16 @@ describe("InputController skill queue chip metadata", () => {
 				await session.followUp(retained);
 				await session.waitForIdle();
 				if (isStreaming) {
-					running = session.sendCustomMessage(
-						{ customType: "unrelated-wake", content: "background wake", display: false, attribution: "agent" },
-						{ triggerTurn: true },
-					);
+					// A host turn runs its own input under the standing refusal, so a run is live when the skill arrives.
+					running = session.prompt("background wake", {
+						synthetic: true,
+						attribution: "agent",
+						expandPromptTemplates: false,
+						hostTurn: true,
+					});
 					await wake.reached;
 				}
+				const before = session.getSessionStatsWithoutAiu().userMessages;
 				const update = vi.spyOn(mode, "updatePendingMessagesDisplay");
 				const controller = new InputController(mode);
 				controller.setupEditorSubmitHandler();
@@ -154,7 +158,7 @@ describe("InputController skill queue chip metadata", () => {
 				expect(persisted[0]).toMatchObject({ attribution: "user" });
 				expect(mock.calls.some(call => JSON.stringify(call.context.messages).includes("Do the thing."))).toBe(true);
 				expect(recordedUserMessages(session.messages, retained)).toBe(1);
-				expect(session.getSessionStatsWithoutAiu().userMessages).toBe(2);
+				expect(session.getSessionStatsWithoutAiu().userMessages).toBe(before + 1);
 			} finally {
 				wake.release();
 				await running;
