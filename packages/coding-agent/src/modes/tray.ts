@@ -1450,6 +1450,13 @@ export function runsInlineAgent(sessions: readonly ObservableSession[], callId: 
 /** Where the tray takes an item it is asked to open. */
 type TrayTarget = "focus" | "thread" | "peek" | "sheet";
 
+/** What an act can do with a subagent: its card's facts while it has one, else what the session's registries say. */
+interface AgentRoute {
+	status: TspTrayStatus | undefined;
+	openable: boolean;
+	why: string;
+}
+
 /** The jobs the host's jobs sheet lists, read on first use: most routes never need them. */
 function lazySheetJobs(host: TrayHost): () => ReadonlySet<string> {
 	let jobs: ReadonlySet<string> | undefined;
@@ -1508,7 +1515,6 @@ export class TrayFeed {
 	/** Click targets are immutable faces: rebuild the lookup only when refresh publishes different items. */
 	#indexedItems: readonly TrayItem[] | undefined;
 	readonly #itemsByRef = new Map<string, TrayItem>();
-	readonly #doneById = new Map<string, TrayDoneEntry>();
 
 	constructor(host: TrayHost, model: TrayModel) {
 		this.#host = host;
@@ -1591,14 +1597,17 @@ export class TrayFeed {
 	 * The host stopped drawing the tray. Close the Tape and stop the closer look's timer, the feed's own
 	 * rebuilds, so nothing builds the tray until it shows again; then let go of what the last build
 	 * derived from the agents' progress frames (see {@link TrayMemory.release}) and of its input, whose
-	 * rows a session switch can leave holding a frame the registry no longer has. A Tape opened before
-	 * the next build reads the host's input then.
+	 * rows a session switch can leave holding a frame the registry no longer has. The dock itself stays
+	 * mounted, so its cards and closer look come down too; which card was looked at stays for the next
+	 * build. Until then, acts from threads and receipts read the host's input as they come.
 	 */
 	release(): void {
 		this.#setTape(false);
 		this.#clearPeekTimer();
 		this.#memory.release();
 		this.#input = undefined;
+		if (this.items.length) this.#model.items.set([]);
+		this.#model.peekDetail.set(undefined);
 	}
 
 	/** Whether the Tape is open. */
@@ -1613,33 +1622,39 @@ export class TrayFeed {
 	act(act: string, ref: string): void {
 		this.#indexItems();
 		const item = ref ? this.#itemsByRef.get(ref) : undefined;
+		// An agent ref routes as its agent, a job ref as its job: cards, threads and receipts alike.
 		switch (act) {
 			case "tray.retry": {
-				const job = item ? undefined : this.#job(ref);
-				const status = item?.status ?? (job ? jobStatus(job) : this.#doneById.get(ref)?.status);
-				if (status !== "failed") return;
-				if (job) this.#host.retryJob(ref);
-				else this.#host.retryAgent(ref, item?.item === "agent" ? item.why : "");
+				const input = this.#source();
+				const agent = this.#agent(ref, item, input);
+				if (agent) {
+					if (agent.status === "failed") this.#host.retryAgent(ref, agent.why);
+					return;
+				}
+				const job = this.#job(ref, input);
+				if (job && jobStatus(job) === "failed") this.#host.retryJob(ref);
 				return;
 			}
 			case "tray.kill": {
-				const job = item ? undefined : this.#job(ref);
-				if (job) {
-					if (isActive(jobStatus(job))) this.#host.cancelJob(ref);
-				} else if (ref && ref !== "done" && (item || this.#doneById.get(ref))) {
+				const input = this.#source();
+				if (this.#agent(ref, item, input)) {
 					this.#host.killAgent(ref);
+					return;
 				}
+				const job = this.#job(ref, input);
+				if (job && isActive(jobStatus(job))) this.#host.cancelJob(ref);
 				return;
 			}
 			case "fleet.open":
 			case "tray.thread": {
 				if (!ref || ref === "done") return;
+				const agent = this.#agent(ref, item, this.#source());
 				const sheetJobs = lazySheetJobs(this.#host);
 				const canOpenThread = (thread: string) => this.#host.canOpenThread(thread);
 				const target =
 					act === "fleet.open"
-						? this.#mentionTarget(ref, item, sheetJobs, canOpenThread)
-						: this.#threadTarget(ref, item, sheetJobs, canOpenThread);
+						? this.#mentionTarget(ref, item, agent, sheetJobs, canOpenThread)
+						: this.#threadTarget(ref, item, agent, sheetJobs, canOpenThread);
 				this.#model.peek.set(undefined);
 				switch (target) {
 					case "focus":
@@ -1674,32 +1689,40 @@ export class TrayFeed {
 				this.#batch(act, ref);
 				return;
 			case "tray.peek":
-				if (item && !item.look) return;
-				this.#model.peek.set(item?.ref);
+				// Closing (or a card since gone) needs no rebuild, which would also bring back cards the host withdrew.
+				if (!item) {
+					this.#clearPeekTimer();
+					this.#model.peek.set(undefined);
+					this.#model.peekDetail.set(undefined);
+					return;
+				}
+				if (!item.look) return;
+				this.#model.peek.set(ref);
 				this.refresh();
 				return;
 			case "tray.open": {
 				// The done card opens nothing: its closer look lists the agents, and each row opens one.
 				if (item?.item === "done") return;
-				if (item?.item === "agent") {
-					if (!item.openable) return;
-					this.#model.peek.set(undefined);
-					this.#host.focusAgent(item.ref);
-				} else if (ref && this.#doneById.get(ref)?.openable) {
+				const input = this.#source();
+				const agent = this.#agent(ref, item, input);
+				if (agent) {
+					if (!agent.openable) return;
 					this.#model.peek.set(undefined);
 					this.#host.focusAgent(ref);
-				} else if (this.#job(ref)) {
+				} else if (this.#job(ref, input)) {
 					this.#model.peek.set(undefined);
 					this.#host.showJobsSheet(ref);
 				}
 				return;
 			}
 			case "tray.stop": {
-				if (item) {
-					if (item.item === "agent" && isActive(item.status)) this.#host.stopTurn(item.ref);
+				const input = this.#source();
+				const agent = this.#agent(ref, item, input);
+				if (agent) {
+					if (agent.status && isActive(agent.status)) this.#host.stopTurn(ref);
 					return;
 				}
-				const job = this.#job(ref);
+				const job = this.#job(ref, input);
 				if (job && isActive(jobStatus(job))) this.#host.cancelJob(ref);
 				return;
 			}
@@ -1765,16 +1788,35 @@ export class TrayFeed {
 			this.#host.showTape(false);
 			return;
 		}
-		const input = this.#input ?? this.#host.input();
-		this.#model.tape.set(buildTape(input, this.#memory, this.items));
+		this.#model.tape.set(buildTape(this.#source(), this.#memory, this.items));
 		this.#host.showTape(true);
 		this.#tapeTimer = setInterval(() => this.refresh(), TAPE_TICK_MS);
 		this.#tapeTimer.unref?.();
 	}
 
+	/** What acts read: the last build's input while the tray shows, the host's input now once it is released. */
+	#source(): TrayInput {
+		return this.#input ?? this.#host.input();
+	}
+
+	/** Subagent `ref` as {@link act} routes it: its card's facts while it has one, else the registries'; undefined for no subagent. */
+	#agent(ref: string, item: TrayItem | undefined, input: TrayInput): AgentRoute | undefined {
+		if (item?.item === "agent") return { status: item.status, openable: item.openable, why: item.why };
+		if (!ref || ref === "done") return undefined;
+		const record = input.refs.find(agent => agent.id === ref && agent.kind === "sub");
+		const session = input.sessions.find(row => row.id === ref && row.kind === "subagent");
+		if (!record && !session) return undefined;
+		const status = agentStatus(session, registryRunning(input, record));
+		return {
+			status,
+			openable: record !== undefined && input.canOpen(record),
+			why: status === "failed" ? agentFailure(session, input.agentJob(ref)) : "",
+		};
+	}
+
 	/** The session's background job `ref` (one that runs no agent): job acts come from the Tape, threads and receipts, not from cards. */
-	#job(ref: string): AsyncJob | undefined {
-		return ref ? (this.#input ?? this.#host.input()).jobs.find(job => job.id === ref) : undefined;
+	#job(ref: string, input: TrayInput): AsyncJob | undefined {
+		return ref ? input.jobs.find(job => job.id === ref) : undefined;
 	}
 
 	#indexItems(): void {
@@ -1782,11 +1824,7 @@ export class TrayFeed {
 		if (items === this.#indexedItems) return;
 		this.#indexedItems = items;
 		this.#itemsByRef.clear();
-		this.#doneById.clear();
-		for (const item of items) {
-			this.#itemsByRef.set(item.ref, item);
-			if (item.item === "done") for (const entry of item.entries) this.#doneById.set(entry.id, entry);
-		}
+		for (const item of items) this.#itemsByRef.set(item.ref, item);
 	}
 
 	/**
@@ -1799,10 +1837,11 @@ export class TrayFeed {
 		const sheetJobs = lazySheetJobs(this.#host);
 		const out = new Set<string>();
 		this.#indexItems();
+		const input = this.#source();
 		for (const ref of refs) {
 			if (!ref || ref === "done") continue;
 			const item = this.#itemsByRef.get(ref);
-			if (this.#mentionTarget(ref, item, sheetJobs, canOpenThread)) out.add(ref);
+			if (this.#mentionTarget(ref, item, this.#agent(ref, item, input), sheetJobs, canOpenThread)) out.add(ref);
 		}
 		return out;
 	}
@@ -1814,11 +1853,11 @@ export class TrayFeed {
 	#mentionTarget(
 		ref: string,
 		item: TrayItem | undefined,
+		agent: AgentRoute | undefined,
 		sheetJobs: () => ReadonlySet<string>,
 		canOpenThread: (ref: string) => boolean,
 	): TrayTarget | undefined {
-		const openable = item ? item.item === "agent" && item.openable : this.#doneById.get(ref)?.openable;
-		return openable ? "focus" : this.#threadTarget(ref, item, sheetJobs, canOpenThread);
+		return agent?.openable ? "focus" : this.#threadTarget(ref, item, agent, sheetJobs, canOpenThread);
 	}
 
 	/**
@@ -1828,12 +1867,13 @@ export class TrayFeed {
 	#threadTarget(
 		ref: string,
 		item: TrayItem | undefined,
+		agent: AgentRoute | undefined,
 		sheetJobs: () => ReadonlySet<string>,
 		canOpenThread: (ref: string) => boolean,
 	): TrayTarget | undefined {
 		if (canOpenThread(ref)) return "thread";
 		if (item?.look) return "peek";
-		if (item?.item === "agent" ? item.openable : this.#doneById.get(ref)?.openable) return "focus";
+		if (agent?.openable) return "focus";
 		if (sheetJobs().has(ref)) return "sheet";
 		return undefined;
 	}

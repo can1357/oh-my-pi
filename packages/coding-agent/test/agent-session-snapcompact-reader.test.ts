@@ -12,6 +12,7 @@ import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-sessi
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { getAgentDir, setAgentDir } from "@oh-my-pi/pi-utils";
+import { seededRandom } from "@oh-my-pi/pi-utils/seeded-random";
 import * as snapcompact from "@oh-my-pi/snapcompact";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
 import * as harness from "./helpers/t-agent-session-7";
@@ -140,10 +141,14 @@ function startSession(
 }
 
 /** Seeds an archive rendered under `archiveModel` into `sessionManager` (`summary` replaces its summary, as an
- *  extension may). */
-async function seedArchive(sessionManager: SessionManager, summary?: string, archiveModel: Model = gpt) {
+ *  extension may); `filler` pads every turn. */
+async function seedArchive(
+	sessionManager: SessionManager,
+	summary?: string,
+	archiveModel: Model = gpt,
+	filler = "the quick brown fox jumps over the lazy dog. ".repeat(20),
+) {
 	const keptId = sessionManager.appendMessage({ role: "user", content: "Kept turn.", timestamp: Date.now() });
-	const filler = "the quick brown fox jumps over the lazy dog. ".repeat(20);
 	const messagesToSummarize = Array.from({ length: 40 }, (_, i): Message[] => [
 		{ role: "user", content: `turn ${i}: ${filler}`, timestamp: Date.now() },
 		gptReply([
@@ -229,6 +234,34 @@ describe("snapcompact archive read by another model", () => {
 		// An extension's summary carries neither the `¶think:` legend nor the frame legend.
 		const original = summary ? [REASONING] : [...NO_REASONING, FRAME_LEGEND];
 		await turn(reader, gpt, { contains: original, absent: [marker], frames: "original" });
+	});
+
+	it("sends a no-reasoning variant within each Claude reader's own payload budget, past the default", async () => {
+		const budget = snapcompact.DEFAULT_FRAME_DATA_BYTES_BUDGET;
+		const proxied: Model = { ...claude, baseUrl: "https://claude-proxy.example/v1" };
+		expect(snapcompact.frameDataBytesBudget(claude)).toBeGreaterThan(budget);
+		expect(snapcompact.frameDataBytesBudget(proxied)).toBe(budget);
+		// Incompressible filler: each frame's PNG approaches its raw size, so the variant outgrows 3 MB of base64.
+		const random = seededRandom(1);
+		const alphabet = "abcdefghijklmnopqrstuvwxyz0123456789     ";
+		const filler = Array.from({ length: 5_000 }, () => alphabet[Math.floor(random() * alphabet.length)]).join("");
+		const sessionManager = SessionManager.inMemory();
+		const seeded = await seedArchive(sessionManager, undefined, gpt, filler);
+		const reader = { ...startSession(sessionManager, gpt), ...seeded };
+		const bytes = (images: string[]) => images.reduce((sum, data) => sum + data.length, 0);
+
+		// A proxy keeps the default budget: its copy of the variant drops the oldest frames past it.
+		await reader.session.setModel(proxied);
+		await reader.session.prompt("Continue.");
+		const viaProxy = requestContent(reader.mock.calls.at(-1)?.context.messages).images;
+		const variantFrames = storedArchive(sessionManager).archive.withoutThinking!.archive.frames;
+		expect(viaProxy.length).toBeGreaterThan(0);
+		expect(viaProxy.length).toBeLessThan(variantFrames.length);
+		expect(bytes(viaProxy)).toBeLessThanOrEqual(budget);
+
+		// The official endpoint, reading the same stored variant next, gets every frame.
+		const { images } = await turn(reader, claude, VARIANT);
+		expect(bytes(images)).toBeGreaterThan(budget);
 	});
 
 	it("sends the no-reasoning variant on resume under Claude, persisted beside the original", async () => {

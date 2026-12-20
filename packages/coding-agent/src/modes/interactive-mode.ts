@@ -553,6 +553,7 @@ const cfgLiveUiSettings = combine({
 	"tui.vimStartMode": cfgTuiVimStartMode,
 	"display.pinnedAgents": cfgDisplayPinnedAgents,
 	"display.subagentLivePreview": cfgDisplaySubagentLivePreview,
+	"task.showResolvedModelBadge": cfgTaskShowResolvedModelBadge,
 	"compaction.idleEnabled": cfgCompactionIdleEnabled,
 	"compaction.idleAccountMethodOrder": cfgCompactionIdleAccountMethodOrder,
 	"compaction.idleCacheTtlSeconds": cfgCompactionIdleCacheTtlSeconds,
@@ -1024,7 +1025,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	/** Feed the native HUD pills: running agents and background jobs (the jobs a running agent owns count as its). */
 	#syncHudPills(): void {
 		const pills = this.hud.pills;
-		const showAgents = cfgDisplayPinnedAgents.get(settings) !== "off";
+		const showAgents = cfgDisplayPinnedAgents.get(this.settings) !== "off";
 		pills.showAgents.set(showAgents);
 		pills.agentsRunning.set(showAgents ? this.#runningSubagentCount : 0);
 		pills.agentsInSession.set(showAgents ? this.#inspectableSubagentCount : 0);
@@ -1096,6 +1097,8 @@ export class InteractiveMode implements InteractiveModeContext {
 			this.#hudPillsSyncQueued = false;
 			this.#syncHudPills();
 			if (this.#trayShown()) this.#scheduleTraySync();
+			// A tangent's running note lives in the transcript, even if Tern has turned the tray off.
+			else if (this.hud.tangents.cards.peek().length) this.#tangents.refresh();
 		});
 	}
 
@@ -1686,6 +1689,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#pinnedHudOverride = undefined;
 		this.#renderSubagentList();
 		this.#syncHudPills();
+		if (this.#trayShown()) this.#syncTray();
 	}
 
 	clearTransientSessionUi(options?: { viewOnly?: boolean; sessionReplaced?: boolean }): void {
@@ -1951,7 +1955,7 @@ export class InteractiveMode implements InteractiveModeContext {
 						manager: this.session.asyncJobManager,
 						snapshot: () => this.session.getAsyncJobSnapshot({ recentLimit: Number.POSITIVE_INFINITY }),
 						irc: IrcBus.existing(),
-						showAgents: cfgDisplayPinnedAgents.get(settings) !== "off",
+						showAgents: cfgDisplayPinnedAgents.get(this.settings) !== "off",
 						canFocus: this.collabGuest === undefined,
 						canSwitchModel: id => this.#trayModelSession(id) !== undefined,
 						reviving: this.#trayReviving,
@@ -2444,7 +2448,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	}
 
 	#togglePinnedHudExpanded(): void {
-		const expanded = this.#pinnedHudOverride ?? cfgDisplayPinnedAgents.get(settings) === "full";
+		const expanded = this.#pinnedHudOverride ?? cfgDisplayPinnedAgents.get(this.settings) === "full";
 		this.#pinnedHudOverride = !expanded;
 		this.#renderSubagentList();
 	}
@@ -2598,7 +2602,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		// Resuming from `/pause` repaints so elapsed markers catch up immediately.
 		this.#eventBusUnsubscribers.push(
 			agentPauseGate.onChange(() => {
-				if (!cfgDisplaySubagentLivePreview.get(settings)) return;
+				if (!cfgDisplaySubagentLivePreview.get(this.settings)) return;
 				this.#renderSubagentList();
 			}),
 		);
@@ -3882,7 +3886,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		if (any("spelling.autocomplete")) this.#wordCompletion.setMethod(cfgSpellingAutocomplete.get(this.settings));
 		if (anyPrefixed("tui.vim")) this.#applyVimModeSetting();
 		if (any("display.pinnedAgents")) this.applyPinnedAgentsSetting();
-		if (any("display.subagentLivePreview")) this.#renderSubagentList();
+		else if (any("display.subagentLivePreview", "task.showResolvedModelBadge")) this.#renderSubagentList();
 		const composerPrediction = this.#eventController.composerPrediction;
 		if (
 			(any("composer.predictions") && !next["composer.predictions"]) ||
@@ -4573,15 +4577,15 @@ export class InteractiveMode implements InteractiveModeContext {
 	/** Anchored HUD of in-flight subagents, driven by observer-registry change events. */
 	#renderSubagentList(): void {
 		const hud = this.hud.subagents;
-		const mode = cfgDisplayPinnedAgents.get(settings);
+		const mode = cfgDisplayPinnedAgents.get(this.settings);
 		const entries =
 			mode === "off"
 				? []
-				: subagentEntries(this.#observerRegistry.getSessions(), cfgTaskShowResolvedModelBadge.get(settings));
+				: subagentEntries(this.#observerRegistry.getSessions(), cfgTaskShowResolvedModelBadge.get(this.settings));
 		batch(() => {
 			hud.entries.set(entries);
 			hud.expanded.set(this.#pinnedHudOverride ?? mode === "full");
-			hud.livePreview.set(cfgDisplaySubagentLivePreview.get(settings) && !agentPauseGate.paused);
+			hud.livePreview.set(cfgDisplaySubagentLivePreview.get(this.settings) && !agentPauseGate.paused);
 			hud.hubKey.set(actionKey("app.agents.hub", this.keybindings) || undefined);
 		});
 	}
@@ -7995,7 +7999,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	showAgentHub(options?: AgentHubOpenOptions): void {
 		// On a tray host the key goes into the tray (or nothing); with its agents off it opens the hub.
 		if (options?.trayFirst && this.#trayShown()) {
-			if (this.hud.tray.focusTray() || cfgDisplayPinnedAgents.get(settings) !== "off") return;
+			if (this.hud.tray.focusTray() || cfgDisplayPinnedAgents.get(this.settings) !== "off") return;
 		}
 		this.#selectorController.showAgentHub(this.#observerRegistry, options, {
 			prompt: (act, prompt) => this.#onPromptAction(act, prompt),

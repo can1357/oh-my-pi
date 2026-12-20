@@ -989,6 +989,36 @@ describe("TrayFeed", () => {
 		);
 	});
 
+	it.each([
+		["the host withdraws the tray", (f: Fixture, feed: TrayFeed) => feed.release()],
+		[
+			"the tray hides its agents",
+			(f: Fixture, feed: TrayFeed) => {
+				f.showAgents = false;
+				feed.refresh();
+			},
+		],
+	])("keeps transcript actions on agents with no cards when %s", (_, withdraw) => {
+		const f = seeded();
+		f.jobs.push(job("Scout"));
+		const { host, tray } = setup(f);
+		tray.feed.refresh();
+		withdraw(f, tray.feed);
+		tray.act("tray.open", "Scout");
+		tray.act("tray.stop", "Scout");
+		tray.act("tray.open", "Review");
+		expect(host.focusAgent.mock.calls).toEqual([["Scout"], ["Review"]]);
+		expect([...tray.feed.openableMentions(["Review", "missing"], () => false)]).toEqual(["Review"]);
+		tray.act("fleet.open", "Review");
+		expect(host.focusAgent.mock.calls).toEqual([["Scout"], ["Review"], ["Review"]]);
+		expect(host.stopTurn.mock.calls).toEqual([["Scout"]]);
+		expect(host.showJobsSheet).not.toHaveBeenCalled();
+		expect(host.cancelJob).not.toHaveBeenCalled();
+		tray.act("tray.stop", "bg_1");
+		expect(host.cancelJob.mock.calls).toEqual([["bg_1"]]);
+		expect(tray.feed.items).toEqual([]);
+	});
+
 	it("routes each event: open, stop, dismiss, the jobs sheet and the hub; the done card opens nothing", () => {
 		const { host, tray } = setup(seeded());
 		tray.describe();
