@@ -1238,6 +1238,112 @@ describe("AgentSession advisor toggle", () => {
 		}
 	});
 
+	async function expectAdvisorRecoveryContinues(
+		overrides: Record<string, unknown>,
+		errorResponse: () => Response,
+	): Promise<void> {
+		let calls = 0;
+		const providerFetch = mockFetch(() => {
+			calls++;
+			if (calls === 1) return anthropicTextResponse("reviewed");
+			if (calls === 2) return errorResponse();
+			return anthropicTextResponse("reviewed after retry");
+		});
+		const { auth, live } = await realProviderAdvisorSession(
+			{
+				"retry.baseDelayMs": 0,
+				"retry.maxDelayMs": 90_000,
+				"retry.maxRetries": 1,
+				"retry.modelFallback": false,
+				...overrides,
+			},
+			providerAdvisorStreamFn(providerFetch),
+		);
+		const waitSpy = vi.spyOn(scheduler, "wait").mockResolvedValue(undefined);
+		const sleepSpy = vi.spyOn(Bun, "sleep").mockImplementation(async () => {});
+		try {
+			let yielded = nextAdvisorYield(live);
+			await live.prompt("First turn");
+			await live.waitForIdle();
+			await yielded;
+
+			yielded = nextAdvisorYield(live);
+			await live.prompt("Second turn");
+			await live.waitForIdle();
+			await yielded;
+
+			expect(calls).toBe(3);
+			expect(waitSpy).not.toHaveBeenCalled();
+			expect(live.getAdvisorStatusOverview().advisors[0]).toMatchObject({
+				status: "running",
+				yielded: true,
+				backlog: 0,
+			});
+		} finally {
+			sleepSpy.mockRestore();
+			waitSpy.mockRestore();
+			await live.dispose();
+			auth.close();
+		}
+	}
+
+	it("does not drop a session-advisor batch for a timed 429 when retry is disabled", async () => {
+		await expectAdvisorRecoveryContinues({ "retry.enabled": false }, () =>
+			anthropicErrorResponse(
+				429,
+				{ type: "rate_limit_error", message: "Rate limit exceeded, too many requests" },
+				{ "retry-after-ms": "18000000" },
+			),
+		);
+	});
+
+	it("does not drop a session-advisor batch for a timed 429 when the provider wait budget is exhausted", async () => {
+		await expectAdvisorRecoveryContinues({ "retry.enabled": true, "retry.maxRetries": 0 }, () =>
+			anthropicErrorResponse(
+				429,
+				{ type: "rate_limit_error", message: "Rate limit exceeded, too many requests" },
+				{ "retry-after-ms": "18000000" },
+			),
+		);
+	});
+
+	it("does not drop a session-advisor batch for a 429 without a provider retry hint", async () => {
+		const reviewer = createMockModel({
+			responses: [
+				{ content: ["reviewed"] },
+				{ stopReason: "error", errorMessage: "429 Rate limit exceeded, too many requests" },
+				{ content: ["reviewed after retry"] },
+			],
+		});
+		const { auth, live } = await realProviderAdvisorSession({ "retry.enabled": true }, reviewer.stream);
+		const waitSpy = vi.spyOn(scheduler, "wait").mockResolvedValue(undefined);
+		const sleepSpy = vi.spyOn(Bun, "sleep").mockImplementation(async () => {});
+		try {
+			let yielded = nextAdvisorYield(live);
+			await live.prompt("First turn");
+			await live.waitForIdle();
+			await yielded;
+
+			yielded = nextAdvisorYield(live);
+			await live.prompt("Second turn");
+			await live.waitForIdle();
+			await yielded;
+
+			expect(reviewer.calls).toHaveLength(3);
+			expect(waitSpy).not.toHaveBeenCalled();
+			expect(live.getAdvisorStatusOverview().advisors[0]).toMatchObject({
+				status: "running",
+				yielded: true,
+				backlog: 0,
+			});
+		} finally {
+			sleepSpy.mockRestore();
+			waitSpy.mockRestore();
+			await live.dispose();
+			auth.close();
+		}
+	});
+
 	it("marks structurally classified advisor usage limits", async () => {
 		const note = "The final result still needs a regression test.";
 		const providerFetch = mockFetch(() =>
