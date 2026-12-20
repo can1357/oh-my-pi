@@ -780,7 +780,8 @@ export function AssistantMessageBlock(props: { model: AssistantMessageModel }): 
 			/>
 			{() => {
 				const info = read(model.servedModelMismatch);
-				return info && <ServedModelMarker info={info} />;
+				if (!info || !flag(model.showRequestWarnings, true)) return undefined;
+				return <ServedModelMarker info={info} />;
 			}}
 			{() => {
 				const info = read(model.cacheInvalidation);

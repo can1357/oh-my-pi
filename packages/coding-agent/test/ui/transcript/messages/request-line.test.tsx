@@ -178,6 +178,19 @@ describe("the settled request note", () => {
 			/provider retr|stream silent|first token/,
 		);
 	});
+
+	test("a served-model divider follows the same request warnings preference", () => {
+		const message = signal(reply([{ type: "text", text: "done" }]));
+		const servedModelMismatch = signal({
+			requested: "claude-sonnet-4-5",
+			served: "claude-haiku-4-5",
+			provider: "anthropic",
+		});
+		expect(rows({ message, finalized: true, servedModelMismatch })).toContain("served claude-haiku-4-5");
+		expect(rows({ message, finalized: true, servedModelMismatch, showRequestWarnings: false })).not.toContain(
+			"served claude-haiku-4-5",
+		);
+	});
 });
 
 describe("the settled request note in transcript selector turns", () => {
