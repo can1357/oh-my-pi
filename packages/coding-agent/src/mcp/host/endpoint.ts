@@ -548,7 +548,7 @@ export class McpEndpoint implements ModuleUnit {
 		if (restore) {
 			const peer = this.#upstreams.restore(this.#spec, this.era, restore.peer, restore.adopt, this.#deps);
 			if (peer) {
-				// What it served before the re-exec is unknown, so it is taken to carry a session.
+				// What it served before the handoff is unknown, so it is taken to carry a session.
 				this.#adopt(peer).sessionBearing = true;
 				this.#armIdle();
 			}
@@ -629,7 +629,16 @@ export class McpEndpoint implements ModuleUnit {
 	}
 
 	/** Close every tunnel and the upstream; resolves once no process of the unit is left. */
-	async stop(reason: string): Promise<void> {
+	stop(reason: string): Promise<void> {
+		return this.#finish(reason, "stop");
+	}
+
+	/** The links have drained and the router has transferred ownership of the live peer. */
+	detachForUpgrade(): Promise<void> {
+		return this.#finish("daemon upgrade", "detach");
+	}
+
+	async #finish(reason: string, action: "stop" | "detach"): Promise<void> {
 		if (this.#stopped) {
 			await this.exited;
 			return;
@@ -639,8 +648,9 @@ export class McpEndpoint implements ModuleUnit {
 			this.#detach(link);
 			link.tunnel.close();
 		}
-		await this.#stopPeer(reason);
+		await this.#releasePeer(reason, action);
 		await this.#waitForRetiring();
+		this.#upgrading = false;
 		this.#exit.resolve({ reason });
 	}
 
@@ -1345,12 +1355,12 @@ export class McpEndpoint implements ModuleUnit {
 		if (this.#upgrading || this.#idleMs <= 0 || !current || this.#inflight > 0 || this.#forwarded > 0) return;
 		if (this.era === "legacy" && current.sessionBearing) return;
 		// Every change of activity re-arms the timer, so it only fires after a full quiet period.
-		this.#idleTimer = setTimeout(() => void this.#stopPeer("idle"), this.#idleMs);
+		this.#idleTimer = setTimeout(() => void this.#releasePeer("idle"), this.#idleMs);
 		this.#idleTimer.unref();
 	}
 
-	/** Stop the upstream, or the start in progress, on purpose; the status becomes `idle`. */
-	async #stopPeer(reason: string): Promise<void> {
+	/** Retire endpoint-owned work even when another generation keeps the transport. */
+	async #releasePeer(reason: string, action: "stop" | "detach" = "stop"): Promise<void> {
 		this.#interruptStart(reason);
 		this.#abortHostWork(reason);
 		const record = this.#current;
@@ -1360,7 +1370,7 @@ export class McpEndpoint implements ModuleUnit {
 		this.#armIdle();
 		this.#lastExit = undefined;
 		if (this.#state === "running" || this.#state === "failed") this.#setState("idle");
-		if (!record) return;
+		if (!record || action === "detach") return;
 		record.expected = true;
 		const closing = record.peer.close(reason);
 		this.#retire(closing);
@@ -1372,7 +1382,7 @@ export class McpEndpoint implements ModuleUnit {
 		this.#refuseUntil = 0;
 		this.#invalidate([DISCOVER_METHOD, ...LIST_METHODS]);
 		for (const change of LIST_CHANGES) this.#fanOut(change, "host");
-		await this.#stopPeer("restart requested");
+		await this.#releasePeer("restart requested");
 	}
 
 	// ── subscriptions ────────────────────────────────────────────────────────

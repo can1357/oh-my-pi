@@ -230,6 +230,13 @@ export class RemoteMcpHost {
 	readonly #units = new Map<string, RemoteUnit>();
 	readonly #workers = new Set<RemoteConnection>();
 	#current: RemoteConnection | undefined;
+	#command = resolveCliEntryCmd();
+
+	/** Existing sessions keep their worker; all new connections use the activated build. */
+	activate(command: string[]): void {
+		this.#command = command;
+		this.#current = undefined;
+	}
 
 	constructor(context: ModuleContext) {
 		this.#context = context;
@@ -250,7 +257,7 @@ export class RemoteMcpHost {
 
 	#ensure(): RemoteConnection {
 		if (this.#current) return this.#current;
-		const [application, ...args] = resolveCliEntryCmd();
+		const [application, ...args] = this.#command;
 		const env: Record<string, string> = {};
 		for (const name of [
 			"HOME",

@@ -59,7 +59,7 @@ export interface DaemonHello {
 		pid: number;
 		/** omp `VERSION` of the client. */
 		build: string;
-		/** Command that re-enters the client's build (`resolveCliEntryCmd()`); the daemon re-execs it on `upgrade`. */
+		/** Command that re-enters the client's build (`resolveCliEntryCmd()`) to start a generation. */
 		exe: string[];
 		session?: string;
 		project?: string;
@@ -69,7 +69,8 @@ export interface DaemonHello {
 /** Reply to {@link DaemonHello}. */
 export interface DaemonWelcome {
 	v: number;
-	daemon: { pid: number; build: string; startedAt: number };
+	/** Stable supervisor pid and the active application build, activation time and worker pid. */
+	daemon: { pid: number; build: string; startedAt: number; generationPid?: number };
 	/** Module kind -> module protocol version. */
 	caps: Record<string, number>;
 }
@@ -158,8 +159,8 @@ export type DaemonOp =
 			replays?: string[];
 			unsubscribes?: string[];
 	  }
-	/** Re-exec the daemon into the client's newer build, keeping its `survive: "exec"` units. */
-	| { op: "upgrade" }
+	/** A deferred upgrade may already hold leases on its control connection. */
+	| { op: "upgrade"; keepConnection?: boolean }
 	| { op: "shutdown" };
 
 export interface DaemonLogs {
@@ -208,9 +209,10 @@ export interface DaemonResults {
  * Why a daemon stayed on its build after `upgrade`:
  * - `no-exe`: the hello carried no command to re-exec.
  * - `not-newer`: the client's build is not newer than the daemon's.
- * - `busy`: open touch routes, session claims or project moves pin the current image; ask again later.
+ * - `busy`: another upgrade is starting or a restart would discard state; ask again later.
+ * - `failed`: the candidate failed its readiness check; the previous generation still serves.
  */
-export type DaemonUpgradeRefusal = "no-exe" | "not-newer" | "busy";
+export type DaemonUpgradeRefusal = "no-exe" | "not-newer" | "busy" | "failed";
 
 export type DaemonResult<O extends DaemonOp["op"]> = DaemonResults[O];
 

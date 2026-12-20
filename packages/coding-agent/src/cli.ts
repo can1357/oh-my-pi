@@ -49,6 +49,7 @@ import { attachRestartSupervisor, superviseRestarts } from "./cli/restart-superv
 import {
 	AUTO_UPDATE_WORKER_ARG,
 	COMPUTER_WORKER_ARG,
+	DAEMON_GENERATION_ARG,
 	MCP_REMOTE_WORKER_ARG,
 	PARENT_WATCHDOG_WORKER_ARG,
 	MNEMOPI_STORE_WORKER_ARG,
@@ -366,6 +367,12 @@ async function runWorkerEntrypoint(arg: string | undefined): Promise<boolean> {
 		// Only this worker selector should load the remote transport graph during bootstrap.
 		const { runMcpRemoteWorker } = await import("./mcp/host/remote-worker");
 		await runMcpRemoteWorker();
+		return true;
+	}
+	if (arg === DAEMON_GENERATION_ARG) {
+		// Dispatch only the private application runtime, never a second public listener.
+		const { runDaemonGeneration } = await import("./daemon/generation-worker");
+		await runDaemonGeneration();
 		return true;
 	}
 	if (arg === DAEMON_WORKER_ARG) {

@@ -25,3 +25,5 @@ export const TRANSCRIPT_INDEX_WORKER_ARG = "__omp_worker_transcript_index";
 export const SESSION_LEASE_WORKER_ARG = "__omp_worker_session_lease";
 /** Process that keeps remote MCP connections open across daemon replacement. */
 export const MCP_REMOTE_WORKER_ARG = "__omp_worker_mcp_remote";
+/** Private application runtime below the stable daemon router. */
+export const DAEMON_GENERATION_ARG = "__omp_worker_daemon_generation";

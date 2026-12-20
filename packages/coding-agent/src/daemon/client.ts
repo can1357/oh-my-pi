@@ -881,10 +881,10 @@ class DaemonConnection implements DaemonClient {
 		this.#upgradeRetryTimer = setTimeout(() => {
 			this.#upgradeRetryTimer = undefined;
 			if (this.#closed || this.#link !== link || link.conn.closed) return;
-			this.#sendRequest(link.conn, { op: "upgrade" }).then(
+			this.#sendRequest(link.conn, { op: "upgrade", keepConnection: true }).then(
 				result => {
 					if (result.reexec) {
-						// The daemon closes this link; the next connection meets the successor.
+						// Rolling supervisors retain the link and its leases. Older daemons reconnect.
 						logger.debug("The omp daemon accepted a deferred upgrade", { from: link.welcome.daemon.build });
 					} else if (upgradeIsDeferred(result.reason)) {
 						this.#deferUpgrade(link);

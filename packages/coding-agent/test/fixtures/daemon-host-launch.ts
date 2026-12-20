@@ -8,12 +8,18 @@
  */
 import * as path from "node:path";
 import { declareWorkerHostEntry } from "@oh-my-pi/pi-utils";
+import { DAEMON_GENERATION_ARG } from "../../src/cli/worker-selectors";
+import { runDaemonGeneration } from "../../src/daemon/generation-worker";
 import { closeDaemonClient, daemonClient } from "../../src/daemon/client";
 import { daemonDir } from "../../src/daemon/paths";
 import { DAEMON_WORKER_ARG } from "../../src/daemon/protocol";
 import { startDaemonFromEnvironment } from "../../src/daemon/server";
 
 declareWorkerHostEntry();
+if (process.argv.includes(DAEMON_GENERATION_ARG)) {
+	await runDaemonGeneration();
+	process.exit(0);
+}
 if (process.argv.includes(DAEMON_WORKER_ARG)) {
 	await Bun.write(
 		path.join(daemonDir(), "daemon-launch.json"),

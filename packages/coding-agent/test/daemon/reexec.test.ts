@@ -1,7 +1,6 @@
-// Integration test: a real daemon re-execs itself in place (same pid, new image) and must carry its
-// `survive: "exec"` units across. Progress is observed by polling with a deadline.
+// Integration test: a real supervisor activates a successor while retaining its control plane.
 //
-// The upgrade seam: the daemon re-execs when a client's hello presents a build newer than its own
+// The upgrade seam: the daemon rolls when a client's hello presents a build newer than its own
 // (`compareDaemonBuilds`, server.ts `#upgrade`). `DaemonClient` always sends this process's own
 // `daemonBuildId()`, so the newer/older clients here speak the documented wire protocol directly
 // (hello line, then `{ id, op }` requests) with a chosen build string and this checkout's entry as
@@ -13,7 +12,7 @@ import * as net from "node:net";
 import * as path from "node:path";
 import { IpcConnection, TouchOwner, TouchSession } from "@oh-my-pi/pi-natives";
 import { getSessionsDir, TempDir } from "@oh-my-pi/pi-utils";
-import { closeDaemonClient, daemonClient, probeDaemon } from "../../src/daemon/client";
+import { daemonClient, probeDaemon } from "../../src/daemon/client";
 import { DaemonMutex } from "../../src/daemon/modules/mutex";
 import { DaemonProviderSlots, PROVIDER_SLOTS_KIND } from "../../src/daemon/modules/provider-slots";
 import { daemonEndpoint, daemonTokenPath, daemonTouchEndpoint, unitLogDir } from "../../src/daemon/paths";
@@ -74,7 +73,7 @@ async function openUnit(
 type WireResponse = { id?: string; ok?: boolean; result?: unknown; error?: string };
 
 /** A control connection that presents `build` (and `pid`, standing for another process) in its hello. */
-async function wireClient(build: string, pid = process.pid) {
+async function wireClient(build: string, pid = process.pid, exe = resolveCliEntryCmd()) {
 	const token = (await fs.readFile(daemonTokenPath(), "utf8")).trim();
 	const conn = await IpcConnection.connect(daemonEndpoint(), { framing: "lines", timeoutMs: 2_000 });
 	const responses = new Map<string, WireResponse>();
@@ -100,7 +99,7 @@ async function wireClient(build: string, pid = process.pid) {
 	const hello: DaemonHello = {
 		v: DAEMON_PROTOCOL_VERSION,
 		token,
-		client: { pid, build, exe: resolveCliEntryCmd() },
+		client: { pid, build, exe },
 	};
 	conn.send(JSON.stringify(hello));
 	await welcome.promise;
@@ -138,10 +137,8 @@ async function stalledClient(): Promise<net.Socket> {
 	return socket;
 }
 
-/** Have a newer-build client trigger the re-exec, then return a client of the re-exec'd daemon. */
+/** Upgrade from another connection without releasing the first client's leases. */
 async function upgradeToNewer(): Promise<DaemonClient> {
-	// The shared client must not race the re-exec gap by spawning a second daemon.
-	await closeDaemonClient();
 	const newer = await wireClient("999.0.0+1");
 	try {
 		expect(await newer.request({ op: "upgrade" })).toEqual({ reexec: true });
@@ -149,7 +146,7 @@ async function upgradeToNewer(): Promise<DaemonClient> {
 	} finally {
 		newer.close();
 	}
-	return waitFor(() => probeDaemon(), "the re-exec'd daemon to answer");
+	return waitFor(() => probeDaemon(), "the successor to answer");
 }
 
 async function logText(client: DaemonClient, id: string): Promise<string> {
@@ -173,13 +170,20 @@ async function lastTick(client: DaemonClient, id: string): Promise<number> {
 	return ticks(await logText(client, id)).at(-1) ?? 0;
 }
 
-it("still defers upgrades until a legacy client's daemon touch route closes", async () => {
+it("keeps a legacy touch route usable across a roll and defers a full restart", async () => {
 	harness.track((await daemonClient()).welcome.daemon.pid);
 	const newer = await wireClient("999.0.0+1");
 	let owner: TouchOwner | undefined;
 	try {
 		owner = await TouchOwner.connect(daemonTouchEndpoint(), (await Bun.file(daemonTokenPath()).text()).trim());
 		const id = await owner.open("step");
+		if (process.platform !== "win32") {
+			expect(await newer.request({ op: "upgrade" })).toEqual({ reexec: true });
+			await newer.closed;
+			owner.revoke(id);
+			owner.revoke(await owner.open("step"));
+			return;
+		}
 		// A newer client must be able to tell "come back later" from "not newer".
 		expect(await newer.request({ op: "upgrade" })).toEqual({ reexec: false, reason: "busy" });
 		owner.revoke(id);
@@ -196,7 +200,7 @@ it("still defers upgrades until a legacy client's daemon touch route closes", as
 	}
 });
 
-it("waits for a daemon lock to be released but not a provider stream running in a client", async () => {
+it("retains a lock and provider stream across a roll, blocking a full restart until unlock", async () => {
 	const client = await daemonClient();
 	harness.track(client.welcome.daemon.pid);
 	const slots = new DaemonProviderSlots({ connect: async () => client, key: () => "handoff" });
@@ -204,6 +208,13 @@ it("waits for a daemon lock to be released but not a provider stream running in 
 	const release = await new DaemonMutex("handoff").lock("shared");
 	const newer = await wireClient("999.0.0+1");
 	try {
+		if (process.platform !== "win32") {
+			expect(await newer.request({ op: "upgrade", keepConnection: true })).toEqual({ reexec: true });
+			expect(await newer.request({ op: "ping" })).toMatchObject({ pid: client.welcome.daemon.pid });
+			expect((await client.request({ op: "list", kind: PROVIDER_SLOTS_KIND })).units).toMatchObject([{ leases: 1 }]);
+			expect((await client.request({ op: "list", kind: "mutex" })).units).toMatchObject([{ leases: 1 }]);
+			return;
+		}
 		expect(await newer.request({ op: "upgrade" })).toEqual({ reexec: false, reason: "busy" });
 		release();
 		expect((await client.request({ op: "list", kind: PROVIDER_SLOTS_KIND })).units).toMatchObject([{ leases: 1 }]);
@@ -219,22 +230,68 @@ it("waits for a daemon lock to be released but not a provider stream running in 
 	}
 });
 
-it("keeps a move's fence through publication instead of upgrading under its coordinator", async () => {
+it("preserves a move's publication fence while upgrading", async () => {
 	const client = await daemonClient();
 	const { token } = await client.call<{ token: string }>(SESSION_LEASES_KIND, "beginMove", { profile: harness.dir });
 	const newer = await wireClient("999.0.0+1");
 	try {
 		await client.call(SESSION_LEASES_KIND, "publishing", { token });
-		expect(await newer.request({ op: "upgrade" })).toEqual({ reexec: false, reason: "busy" });
-		await client.call(SESSION_LEASES_KIND, "endMove", { token });
-		expect(await newer.request({ op: "upgrade" })).toEqual({ reexec: true });
+		if (process.platform === "win32") {
+			expect(await newer.request({ op: "upgrade" })).toEqual({ reexec: false, reason: "busy" });
+			await client.call(SESSION_LEASES_KIND, "endMove", { token });
+			expect(await newer.request({ op: "upgrade" })).toEqual({ reexec: true });
+		} else {
+			expect(await newer.request({ op: "upgrade" })).toEqual({ reexec: true });
+			await client.call(SESSION_LEASES_KIND, "endMove", { token });
+		}
 		await newer.closed;
 	} finally {
 		newer.close();
 	}
 });
 
-describe.skipIf(process.platform === "win32")("daemon in-place re-exec", () => {
+describe.skipIf(process.platform === "win32")("rolling daemon upgrade", () => {
+	it("continues serving during startup and rejects a concurrent roll and an incompatible candidate", async () => {
+		const client = await daemonClient();
+		const before = client.welcome.daemon;
+		harness.track(before.pid);
+		const socket = path.join(harness.dir, "candidate.sock");
+		const connected = Promise.withResolvers<() => void>();
+		const barrier = Bun.listen({
+			unix: socket,
+			socket: { open: peer => connected.resolve(() => peer.end()), data() {} },
+		});
+		const entry = path.join(harness.dir, "candidate.ts");
+		await Bun.write(
+			entry,
+			`await Bun.connect({
+			unix: ${JSON.stringify(socket)},
+			socket: { data() {}, close() {
+				process.send({ type: "ready", protocol: -1, build: "999.0.0+1", caps: {} });
+			} }
+		});`,
+		);
+		const candidate = await wireClient("999.0.0+1", process.pid, [process.execPath, entry]);
+		const other = await wireClient("999.0.0+2");
+		try {
+			const rolling = candidate.request({ op: "upgrade" });
+			const release = await connected.promise;
+			expect(await other.request({ op: "upgrade" })).toEqual({ reexec: false, reason: "busy" });
+			expect(await client.request({ op: "ping" })).toEqual({ pid: before.pid, build: before.build });
+			release();
+			expect(await rolling).toEqual({ reexec: false, reason: "failed" });
+			const after = await probeDaemon();
+			try {
+				expect(after?.welcome.daemon).toEqual(before);
+			} finally {
+				after?.close();
+			}
+		} finally {
+			barrier.stop(true);
+			other.close();
+			candidate.close();
+		}
+	}, 30_000);
 	it("keeps a tool writer connected and snapshots writes on both sides of an upgrade", async () => {
 		using temp = TempDir.createSync("omp-touch-upgrade-");
 		const { cwd } = await initWorktreeFixture(temp, []);
@@ -312,7 +369,7 @@ describe.skipIf(process.platform === "win32")("daemon in-place re-exec", () => {
 	}, 30_000);
 
 	// The re-exec used to wait for every connection to drain, refusing all requests as restarting meanwhile.
-	it("re-execs while a client has stopped reading its replies", async () => {
+	it("activates a successor while a client has stopped reading its replies", async () => {
 		const client = await daemonClient();
 		const daemonPid = client.welcome.daemon.pid;
 		const firstStartedAt = client.welcome.daemon.startedAt;
@@ -376,7 +433,7 @@ describe.skipIf(process.platform === "win32")("daemon in-place re-exec", () => {
 			expect(["exited", "failed"]).toContain((await byId(after, doomed.id)).state);
 			await waitFor(() => !isAlive(doomed.pids[0]), "the survive:none unit's process to exit");
 
-			// The same shell process keeps counting: its pipes crossed the exec.
+			// The same shell process keeps counting on the original pipes.
 			await after.request({ op: "send", unit: counter.id, data: "b\n" });
 			await waitForLog(after, counter.id, "2:b");
 			expect((await fs.stat(counterLog)).ino).toBe(logInode);
@@ -389,7 +446,7 @@ describe.skipIf(process.platform === "win32")("daemon in-place re-exec", () => {
 
 			for (const unit of tickers) {
 				const resumedAt = await lastTick(after, unit.id);
-				// Output printed after the exec reaches the log too.
+				// Output printed after activation reaches the log too.
 				await waitFor(async () => (await lastTick(after, unit.id)) >= resumedAt + 20, "ticks after");
 				await after.request({ op: "stop", unit: unit.id, timeoutMs: 5_000 });
 				await waitFor(

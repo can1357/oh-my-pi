@@ -23,11 +23,11 @@ import {
 	mcpUnitPolicy,
 } from "../../mcp/host/contract";
 import { McpEndpoint, McpEraResolver } from "../../mcp/host/endpoint";
-import type { McpPeerState } from "../../mcp/host/peer";
+import type { McpPeerState, McpUpstreams } from "../../mcp/host/peer";
 import { mcpUpstreams } from "../../mcp/host/peers";
 import { RemoteMcpHost } from "../../mcp/host/remote-host";
 import { McpStore } from "../../mcp/host/store";
-import type { DaemonModule, ModuleContext } from "../module";
+import type { DaemonModule, ModuleContext, ModuleOpen, ModuleUnit } from "../module";
 
 const StdioSpec = type({
 	transport: "'stdio'",
@@ -71,6 +71,20 @@ function parseEra(value: unknown): McpEra {
 let store: McpStore | undefined;
 let resolver: McpEraResolver | undefined;
 let remote: RemoteMcpHost | undefined;
+let generationPeers: ((unitId: string, spec: McpServerSpec) => McpUpstreams) | undefined;
+
+/** Installed only inside an application generation, never in the supervisor. */
+export function setMcpGenerationPeers(peers: (unitId: string, spec: McpServerSpec) => McpUpstreams): void {
+	generationPeers = peers;
+}
+
+export function openGenerationMcp(context: ModuleContext, request: ModuleOpen, restore?: McpPeerState): ModuleUnit {
+	return endpoint(context, request.unitId, parseUnitParams(request.params), restore);
+}
+
+export function mcpSpec(params: unknown): McpServerSpec {
+	return parseUnitParams(params).spec;
+}
 
 function endpoint(context: ModuleContext, unitId: string, params: McpUnitParams, peer?: McpPeerState): McpEndpoint {
 	if (!store) throw new Error("mcp module is not initialized");
@@ -81,7 +95,9 @@ function endpoint(context: ModuleContext, unitId: string, params: McpUnitParams,
 		era,
 		name,
 		store,
-		upstreams: spec.transport === "stdio" || !remote ? mcpUpstreams : remote.forUnit(unitId, spec),
+		upstreams:
+			generationPeers?.(unitId, spec) ??
+			(spec.transport === "stdio" || !remote ? mcpUpstreams : remote.forUnit(unitId, spec)),
 		deps: { spawn: spec => context.spawn(spec) },
 		idleMs,
 		changed: unitId => context.changed(unitId),
@@ -106,7 +122,7 @@ export const mcpModule: DaemonModule = {
 	init(context) {
 		store = McpStore.open(context.stateDir);
 		resolver = new McpEraResolver(store, mcpUpstreams, spec => context.spawn(spec));
-		if (process.platform !== "win32") remote ??= new RemoteMcpHost(context);
+		if (!generationPeers && process.platform !== "win32") remote ??= new RemoteMcpHost(context);
 	},
 	open(context, request) {
 		return endpoint(context, request.unitId, parseUnitParams(request.params));

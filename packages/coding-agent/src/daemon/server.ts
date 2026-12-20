@@ -2,13 +2,13 @@
  * The single per-user omp daemon process (`__omp_worker_daemon`): one
  * control listener with hello/token auth, dispatch into the {@link UnitTable},
  * raw tunnels after `attach`, board/completion fan-out, a local touch broker,
- * idle exit, and in-place re-exec into a newer client's build on `upgrade`.
+ * idle exit, and rolling replacement of application generations on Unix.
  */
 import * as fs from "node:fs/promises";
-import { execReplace, FileLock, type IpcConnection, IpcServer, TouchBroker } from "@oh-my-pi/pi-natives";
+import { FileLock, type IpcConnection, IpcServer, TouchBroker } from "@oh-my-pi/pi-natives";
 import { errorMessage, isEnoent, isRecord, logger, postmortem, setProcessName, withTimeout } from "@oh-my-pi/pi-utils";
 import { daemonBuildId } from "./build";
-import { processStartTime } from "./children";
+import { GenerationPool } from "./generation";
 import { liveHandover } from "./launch";
 import type { ModuleClient, ModuleTunnel } from "./module";
 import { DAEMON_MODULES } from "./modules";
@@ -31,7 +31,6 @@ import {
 	DAEMON_RESUME_ENV,
 	DAEMON_RESUME_LEASE_GRACE_ENV,
 	DAEMON_RESUME_LEASE_GRACE_MS,
-	DAEMON_WORKER_ARG,
 	type DaemonEvent,
 	type DaemonHello,
 	type DaemonOp,
@@ -47,17 +46,13 @@ import { type UnitConnection, UnitTable } from "./units";
 /** Control lines carry whole launch environments; tunnels are unframed. */
 const MAX_FRAME_BYTES = 16 * 1024 * 1024;
 const LISTEN_OPTIONS = { framing: "lines", maxFrameBytes: MAX_FRAME_BYTES } as const;
-/** How long a re-exec'd image (or one whose exec failed) retries for the lock a stepping-aside daemon briefly holds. */
+/** A pre-rolling daemon can still hand its lock and pipes to the first supervisor. */
 const LOCK_HANDOVER_TIMEOUT_MS = 10_000;
 /** How long a replacement lets queued replies (the `upgrade` answer among them) reach their clients. */
 const REPLACE_DRAIN_MS = 1_000;
 /** A slow tool defers the upgrade rather than losing its tunnel or holding up new work indefinitely. */
 const UPGRADE_DRAIN_MS = 5_000;
-/**
- * Longest an accepted upgrade may take to reach its exec; past it the daemon exits. A step that never
- * settles (a module that does not dispose, a child that does not pause) would otherwise leave it refusing
- * every request as restarting while it keeps the lock and endpoint from any successor.
- */
+/** Bound shutdown on Windows so a stuck module cannot hold the daemon lock indefinitely. */
 const REPLACE_TIMEOUT_MS = 30_000;
 
 /** Daemon side of one tunnelled connection. */
@@ -180,7 +175,8 @@ async function readOrCreateToken(): Promise<string> {
 
 class Daemon {
 	readonly #token: string;
-	#lock: FileLock;
+	readonly #lock: FileLock;
+	readonly #generations: GenerationPool | undefined;
 	readonly #store: DaemonStore;
 	readonly #units: UnitTable;
 	readonly #idleExitGraceMs: number;
@@ -209,9 +205,10 @@ class Daemon {
 		this.#lock = lock;
 		this.#store = store;
 		this.#idleExitGraceMs = idleExitGraceMs;
+		if (process.platform !== "win32") this.#generations = new GenerationPool(DAEMON_MODULES, resumed);
 		this.#units = new UnitTable({
 			store,
-			modules: DAEMON_MODULES,
+			modules: this.#generations?.modules ?? DAEMON_MODULES,
 			resumed,
 			leaseGraceMs,
 			onLivenessChange: () => this.#scheduleIdleExit(),
@@ -220,6 +217,7 @@ class Daemon {
 
 	/** Start the units and listen; rejects when the daemon cannot serve. */
 	async start(): Promise<void> {
+		await this.#generations?.start();
 		await this.#units.start();
 		await this.#listen();
 		this.#scheduleIdleExit();
@@ -253,6 +251,7 @@ class Daemon {
 			} catch (error) {
 				logger.error("Daemon unit shutdown failed", { error: errorMessage(error) });
 			}
+			await this.#generations?.shutdown();
 			await this.#closeTransport();
 			this.#store.close();
 			this.#lock.release();
@@ -310,7 +309,12 @@ class Daemon {
 				};
 				const welcome: DaemonWelcome = {
 					v: DAEMON_PROTOCOL_VERSION,
-					daemon: { pid: process.pid, build: daemonBuildId(), startedAt: this.#startedAt },
+					daemon: {
+						pid: process.pid,
+						build: this.#generations?.active.build ?? daemonBuildId(),
+						startedAt: this.#generations?.active.startedAt ?? this.#startedAt,
+						generationPid: this.#generations?.active.pid,
+					},
 					caps: this.#units.caps(),
 				};
 				state.connection.send(JSON.stringify(welcome));
@@ -359,10 +363,14 @@ class Daemon {
 			state.connection.send(JSON.stringify({ id, ok: true, result }));
 			if (request.op === "shutdown") setTimeout(() => void this.shutdown(), 10);
 			if (request.op === "upgrade" && (result as DaemonResults["upgrade"]).reexec) {
+				if (this.#generations) {
+					if (!request.keepConnection) state.connection.end();
+					return;
+				}
 				void withTimeout(
-					this.#replace(state.hello),
+					this.#finishUpgrade(),
 					REPLACE_TIMEOUT_MS,
-					`Daemon replacement did not reach its exec within ${REPLACE_TIMEOUT_MS / 1000}s`,
+					`Daemon did not shut down within ${REPLACE_TIMEOUT_MS / 1000}s`,
 				).catch(error => {
 					logger.error("Daemon replacement failed", { error: errorMessage(error) });
 					process.exit(1);
@@ -394,7 +402,10 @@ class Daemon {
 		const units = this.#units;
 		switch (request.op) {
 			case "ping":
-				return { pid: process.pid, build: daemonBuildId() } satisfies DaemonResults["ping"];
+				return {
+					pid: process.pid,
+					build: this.#generations?.active.build ?? daemonBuildId(),
+				} satisfies DaemonResults["ping"];
 			case "list":
 				return units.list(request);
 			case "describe":
@@ -454,7 +465,23 @@ class Daemon {
 	async #upgrade(state: DaemonConnection): Promise<DaemonResults["upgrade"]> {
 		const hello = state.hello;
 		if (!hello || hello.client.exe.length === 0) return { reexec: false, reason: "no-exe" };
-		if (compareDaemonBuilds(hello.client.build, daemonBuildId()) <= 0) return { reexec: false, reason: "not-newer" };
+		const pool = this.#generations;
+		if (compareDaemonBuilds(hello.client.build, pool?.active.build ?? daemonBuildId()) <= 0)
+			return { reexec: false, reason: "not-newer" };
+		if (pool) {
+			if (pool.starting) return { reexec: false, reason: "busy" };
+			try {
+				if (!(await pool.start(hello.client.exe))) return { reexec: false, reason: "busy" };
+			} catch (error) {
+				logger.warn("Daemon candidate failed before activation", { error: errorMessage(error) });
+				return { reexec: false, reason: "failed" };
+			} finally {
+				this.#scheduleIdleExit();
+			}
+			await this.#units.retireEphemeralProcesses();
+			return { reexec: true };
+		}
+		// Windows still restarts the whole daemon. Its admission fence is global.
 		if (this.#draining || this.#mutations !== 0) return { reexec: false, reason: "busy" };
 		const blocker = this.#units.upgradeBlocker();
 		if (blocker) {
@@ -504,71 +531,23 @@ class Daemon {
 		}
 	}
 
-	/** Become the client's newer build in place (Unix) or step aside for a respawn (Windows). */
-	async #replace(hello: DaemonHello | undefined): Promise<void> {
-		// Let the `upgrade` reply reach the client first. A client that stopped reading never drains;
-		// it loses what it did not read when the transport closes, like any client of an exiting daemon.
+	/** Windows: let the upgrade reply reach the client before stepping aside. */
+	async #finishUpgrade(): Promise<void> {
 		await Promise.race([
 			Promise.all(Array.from(this.#connections, connection => connection.connection.drained())),
 			Bun.sleep(REPLACE_DRAIN_MS),
 		]);
-		if (process.platform === "win32" || !hello) {
-			await this.shutdown();
-			process.exit(0);
-		}
-		clearTimeout(this.#idleTimer);
-		this.#idleTimer = undefined;
-		// The lock cannot cross the exec; a daemon that wins it in the gap sees this record and steps aside.
-		// Written before any connection closes: clients that see this record wait for this pid instead of
-		// launching replacements.
-		await Bun.write(
-			daemonHandoverPath(),
-			JSON.stringify({ pid: process.pid, startedAt: processStartTime(process.pid), at: Date.now() }),
-		);
-		await this.#units.prepareReexec();
-		await this.#closeTransport();
-		const [command, ...rest] = hello.client.exe;
-		const application = Bun.which(command) ?? command;
-		const env: Record<string, string> = {};
-		for (const name in process.env) {
-			const value = process.env[name];
-			if (value !== undefined) env[name] = value;
-		}
-		env[DAEMON_RESUME_ENV] = "1";
-		// Output read from here on would have no log to land in: leave it in the pipes for the successor.
-		await this.#units.pauseOutput();
-		// Last await.
-		await this.#units.releaseLogs();
-		// From here to the exec nothing awaits: no callback of this image can run in between.
-		const keepFds = this.#units.reexecFds();
-		logger.debug("omp daemon re-exec", { from: daemonBuildId(), to: hello.client.build, keepFds });
-		try {
-			// Closed explicitly so no store fd crosses the exec, whatever its close-on-exec flag.
-			this.#store.close();
-			this.#lock.release();
-			execReplace(application, [command, ...rest, DAEMON_WORKER_ARG], env, keepFds);
-		} catch (error) {
-			logger.error("Daemon re-exec failed; resuming service", { application, error: errorMessage(error) });
-			// Idempotent; still held when the store failed to close.
-			this.#lock.release();
-			await this.#resumeAfterFailedExec();
-		}
-	}
-
-	/** `execReplace` threw: take the lock and store back, restore the units, and listen again. */
-	async #resumeAfterFailedExec(): Promise<void> {
-		const lock = await acquireDaemonLock(LOCK_HANDOVER_TIMEOUT_MS);
-		if (!lock) throw new Error("Could not retake the daemon lock after a failed re-exec");
-		this.#lock = lock;
-		this.#store.reopen();
-		await this.#units.abortReexec();
-		this.#closing = false;
-		await this.#listen();
-		this.#scheduleIdleExit();
+		await this.shutdown();
+		process.exit(0);
 	}
 
 	#keepsDaemonAlive(): boolean {
-		return this.#connections.size > 0 || this.#touch?.active === true || this.#units.keepsDaemonAlive();
+		return (
+			this.#connections.size > 0 ||
+			this.#generations?.starting === true ||
+			this.#touch?.active === true ||
+			this.#units.keepsDaemonAlive()
+		);
 	}
 
 	/** Exit once no control connection, touch route, or managed unit needs the daemon. */

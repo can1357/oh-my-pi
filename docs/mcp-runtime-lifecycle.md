@@ -111,9 +111,11 @@ Identity (`mcpIdentity`): for stdio the command, arguments, working directory, d
 | A probe process | always, before the probe returns |
 | Stored results | replaced on refetch, invalidated on list change, dropped after 30 days unread |
 
-On Unix, a daemon upgrade keeps subprocesses and their pipes alive. Existing HTTP and SSE sessions stay on their shared worker. New connections use the new build's worker, and the old worker exits when its last unit is released or reconnects.
+On Unix, a supervisor keeps the socket, leases and subprocess pipes open during upgrades. Once the new build is ready it accepts new work, even while a tool is running on an earlier build. If startup fails, the previous build continues serving.
 
-The daemon waits for running requests to finish before switching builds. Requests made during the handoff wait for the link to re-attach, subject to their normal deadlines and cancellation. If a request takes too long to drain, the daemon continues serving and the client retries the upgrade later. The host never replays a tool call that may already have run.
+Each MCP unit switches separately after its outstanding calls finish and its clients acknowledge delivery. Calls queued on that unit keep their deadlines and cancellation signals. A unit that cannot switch stays on its current build. The host never replays a tool call that may already have run.
+
+Stdio servers keep their pipes. Existing HTTP and SSE sessions stay on their shared worker; new connections use the new build's worker. Earlier builds exit when their last units and requests finish. The supervisor itself updates on the next daemon restart. Windows still restarts the daemon to upgrade.
 
 ### Where the host runs
 

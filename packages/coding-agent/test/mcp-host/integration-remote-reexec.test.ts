@@ -2,10 +2,9 @@ import { describe, expect, it } from "bun:test";
 import * as path from "node:path";
 import { MCP_REMOTE_WORKER_ARG } from "@oh-my-pi/pi-coding-agent/cli/worker-selectors";
 import { spawnManagedChild } from "@oh-my-pi/pi-coding-agent/daemon/children";
-import { daemonClient, probeDaemon } from "@oh-my-pi/pi-coding-agent/daemon/client";
+import { daemonClient } from "@oh-my-pi/pi-coding-agent/daemon/client";
 import { decodeMessage, encodeMessage, FrameDecoder } from "@oh-my-pi/pi-coding-agent/daemon/modules/speech-frames";
 import { daemonDbPath } from "@oh-my-pi/pi-coding-agent/daemon/paths";
-import { DAEMON_RESUME_LEASE_GRACE_ENV } from "@oh-my-pi/pi-coding-agent/daemon/protocol";
 import { readStoredUnits } from "@oh-my-pi/pi-coding-agent/daemon/store";
 import { holdSharedMcp } from "@oh-my-pi/pi-coding-agent/mcp/host/access";
 import {
@@ -19,10 +18,12 @@ import { MCPManager } from "@oh-my-pi/pi-coding-agent/mcp/manager";
 import { MCP_PROTOCOL_VERSION } from "@oh-my-pi/pi-coding-agent/mcp/protocol";
 import type { MCPTool } from "@oh-my-pi/pi-coding-agent/mcp/tool-bridge";
 import { resolveCliEntryCmd } from "@oh-my-pi/pi-coding-agent/subprocess/worker-client";
+import { ToolAbortError } from "@oh-my-pi/pi-coding-agent/tools/tool-errors";
 import { isRecord } from "@oh-my-pi/pi-utils";
 import { isAlive, IsolatedDaemon, waitFor } from "../fixtures/daemon-harness";
+import { rejectionOf } from "../helpers/rejection";
 import { withEnv } from "../helpers/Ucodingagen4";
-import { forceDaemonReexec } from "./reexec-support";
+import { currentGeneration, leasedUnits, requestUpgrade, upgradeDaemon } from "./reexec-support";
 import { linkOver } from "./scripted";
 
 const noCtx = {} as Parameters<MCPTool["execute"]>[3];
@@ -38,7 +39,7 @@ function serve() {
 	const initializes: string[] = [];
 	const deleted: string[] = [];
 	const hold = Promise.withResolvers<void>();
-	const running = Promise.withResolvers<void>();
+	const running = Promise.withResolvers<AbortSignal>();
 	const roots: unknown[] = [];
 	const server = Bun.serve({
 		hostname: "127.0.0.1",
@@ -99,7 +100,7 @@ function serve() {
 				calls.push(session);
 				if (stream) event({ jsonrpc: "2.0", id: crypto.randomUUID(), method: "roots/list", params: {} });
 				if (pathname === "/http" && calls.filter(key => key === session).length === 2) {
-					running.resolve();
+					running.resolve(request.signal);
 					await hold.promise;
 				}
 				return reply({ content: [{ type: "text", text: session }] });
@@ -146,7 +147,7 @@ it("never asks an older daemon to persist remote credentials", () => {
 	}
 });
 
-describe.skipIf(process.platform === "win32")("remote MCP across a daemon re-exec", () => {
+describe.skipIf(process.platform === "win32")("remote MCP across rolling daemon upgrades", () => {
 	it("refuses an incompatible resume without returning parked credentials", async () => {
 		const [application, ...args] = resolveCliEntryCmd();
 		const child = spawnManagedChild({
@@ -207,32 +208,20 @@ describe.skipIf(process.platform === "win32")("remote MCP across a daemon re-exe
 		}
 	}, 30_000);
 
-	it("starts new connections on the new build and retires inherited workers independently", async () => {
-		await using harness = await withEnv({ [DAEMON_RESUME_LEASE_GRACE_ENV]: "1000" }, () => IsolatedDaemon.running());
+	it("cancels a held call across activation and retires old transport workers independently", async () => {
+		await using harness = await IsolatedDaemon.running();
+		const daemon = await daemonClient();
+		const initial = await currentGeneration(harness);
 		const fixture = serve();
-		fixture.hold.resolve();
 		const shared = holdSharedMcp(true);
 		const first = new MCPManager(harness.dir);
 		const second = new MCPManager(harness.dir);
-		async function count(manager: MCPManager): Promise<string> {
+		async function count(manager: MCPManager, signal?: AbortSignal): Promise<string> {
 			const tool = manager.getTools().find(tool => tool.mcpToolName === "count")!;
-			const result = await tool.execute(crypto.randomUUID(), {}, () => {}, noCtx);
+			const result = await tool.execute(crypto.randomUUID(), {}, () => {}, noCtx, signal);
 			const content = result.content[0];
 			if (content?.type !== "text" || result.details?.isError) throw new Error("Remote count failed");
 			return content.text;
-		}
-		async function replace(expected: number) {
-			expect(await forceDaemonReexec()).toBe(true);
-			await waitFor(async () => {
-				const client = await probeDaemon();
-				if (!client) return false;
-				try {
-					const { units } = await client.request({ op: "list", kind: MCP_MODULE_KIND });
-					return units.length === expected && units.every(unit => unit.leases === 1);
-				} finally {
-					client.close();
-				}
-			}, "remote leases after replacement");
 		}
 		try {
 			await first.connectServers({ http: fixture.configs.http }, {});
@@ -240,7 +229,24 @@ describe.skipIf(process.platform === "win32")("remote MCP across a daemon re-exe
 			const http = await count(first);
 			const original = workerPid();
 			harness.track(original);
-			await replace(1);
+			const { units } = await daemon.request({ op: "list", kind: MCP_MODULE_KIND });
+			const observer = linkOver(await daemon.attach(units[0]!.id));
+			const caller = new AbortController();
+			const cancelled = rejectionOf(count(first, caller.signal));
+			const request = await fixture.running.promise;
+			const middle = await upgradeDaemon(harness, initial);
+			try {
+				await observer.next(message => message.method === MCP_DRAIN_METHOD, "HTTP drain request");
+				caller.abort();
+				expect(await cancelled).toBeInstanceOf(ToolAbortError);
+				await waitFor(() => request.aborted, "cancellation to reach the original HTTP request");
+			} finally {
+				observer.disconnect();
+				fixture.hold.resolve();
+			}
+			await waitFor(() => !isAlive(initial.generationPid), "the cancelled call's generation to retire");
+			expect(await count(first)).toBe(http);
+			expect(fixture.calls).toEqual([http, http, http]);
 			await second.connectServers({ sse: fixture.configs.sse }, {});
 			expect((await second.waitForStartup(0)).connected).toEqual(["sse"]);
 			const sse = await count(second);
@@ -249,15 +255,20 @@ describe.skipIf(process.platform === "win32")("remote MCP across a daemon re-exe
 			expect(workers.size).toBe(1);
 			const [next] = workers;
 			harness.track(next!);
-			await replace(2);
+			const initializations = [...fixture.initializes];
+			await upgradeDaemon(harness, middle);
+			await waitFor(() => !isAlive(middle.generationPid), "the second application generation to retire");
 			expect(await count(first)).toBe(http);
 			expect(await count(second)).toBe(sse);
+			expect(fixture.initializes).toEqual(initializations);
+			await leasedUnits(daemon, 2);
 			await first.disconnectAll();
 			await waitFor(() => fixture.deleted.includes(http), "the first unit closing its HTTP session");
 			await waitFor(() => !isAlive(original), "last unit releasing the old worker");
 			expect(workerPid()).toBe(next!);
 			expect(await count(second)).toBe(sse);
 		} finally {
+			fixture.hold.resolve();
 			await first.disconnectAll();
 			await second.disconnectAll();
 			shared.release();
@@ -307,7 +318,7 @@ describe.skipIf(process.platform === "win32")("remote MCP across a daemon re-exe
 		const shared = holdSharedMcp(true);
 		const manager = new MCPManager(harness.dir);
 		const daemon = await daemonClient();
-		const { startedAt, pid } = daemon.welcome.daemon;
+		const initial = await currentGeneration(harness);
 		let seq = 0;
 		async function call(server: string): Promise<string> {
 			const count = manager.getTools().find(tool => tool.mcpServerName === server && tool.mcpToolName === "count");
@@ -332,45 +343,56 @@ describe.skipIf(process.platform === "win32")("remote MCP across a daemon re-exe
 			const ids = units.map(unit => unit.id).sort();
 			expect(ids).toHaveLength(3);
 			expect(units.every(unit => unit.policy.survive === "exec")).toBe(true);
-			async function reattached() {
-				const after = await waitFor(() => probeDaemon(), "the daemon to answer");
-				try {
-					const resumed = await waitFor(async () => {
-						const { units } = await after.request({ op: "list", kind: MCP_MODULE_KIND });
-						return units.length === 3 && units.every(unit => unit.leases === 1) ? units : undefined;
-					}, "all remote leases to return");
-					expect(resumed.map(unit => unit.id).sort()).toEqual(ids);
-					expect(after.welcome.daemon.pid).toBe(pid);
-					expect(workerPid()).toBe(worker);
-					const stored = JSON.stringify(readStoredUnits(daemonDbPath()));
-					for (const value of [fixture.token, fixture.urlKey, http, sse]) expect(stored).not.toContain(value);
-					return after.welcome.daemon.startedAt;
-				} finally {
-					after.close();
-				}
+			async function checkSessions() {
+				const resumed = await leasedUnits(daemon, 3);
+				expect(resumed.map(unit => unit.id).sort()).toEqual(ids);
+				expect(workerPid()).toBe(worker);
+				const stored = JSON.stringify(readStoredUnits(daemonDbPath()));
+				for (const value of [fixture.token, fixture.urlKey, http, sse]) expect(stored).not.toContain(value);
 			}
 
-			expect(await forceDaemonReexec([path.join(harness.dir, "no-such-image")])).toBe(true);
-			expect(await reattached()).toBe(startedAt);
-			expect(await call("sse")).toBe(sse);
-			const observer = linkOver(await daemon.attach(ids[0]!));
-			const pending = call("http");
-			await fixture.running.promise;
-			const upgrade = forceDaemonReexec();
-			await observer.next(message => message.method === MCP_DRAIN_METHOD, "drain request");
-			observer.disconnect();
-			fixture.hold.resolve();
-			const [result, replaced] = await Promise.all([pending, upgrade]);
-			expect(result).toBe(http);
-			expect(replaced).toBe(true);
-			expect(await reattached()).not.toBe(startedAt);
-			manager.setCwd(path.join(harness.dir, "moved"));
-			expect(await call("sse")).toBe(sse);
+			const sseUnit = units.find(unit => unit.label === "mcp sse")!;
+			const observer = linkOver(await daemon.attach(sseUnit.id));
+			try {
+				expect(await requestUpgrade([path.join(harness.dir, "no-such-image")])).toEqual({
+					reexec: false,
+					reason: "failed",
+				});
+				expect(await currentGeneration(harness)).toEqual(initial);
+				expect(await observer.call("still-serving", "tools/list")).toMatchObject({
+					result: { tools: [{ name: "count" }] },
+				});
+				expect(observer.named(MCP_DRAIN_METHOD)).toEqual([]);
+				await checkSessions();
+				expect(await call("sse")).toBe(sse);
+
+				const pending = call("http");
+				const request = await fixture.running.promise;
+				const middle = await upgradeDaemon(harness, initial);
+				const drain = await observer.next(message => message.method === MCP_DRAIN_METHOD, "SSE drain request");
+				observer.raw({ jsonrpc: "2.0", id: drain.id, result: true });
+				await waitFor(() => observer.closed, "SSE handoff while HTTP is still running");
+				manager.setCwd(path.join(harness.dir, "moved"));
+				expect(await call("sse")).toBe(sse);
+				expect(await call("modern")).toBe("/modern");
+				expect(isAlive(initial.generationPid)).toBe(true);
+				expect(request.aborted).toBe(false);
+				fixture.hold.resolve();
+				expect(await pending).toBe(http);
+				await waitFor(() => !isAlive(initial.generationPid), "the original HTTP generation to retire");
+				await checkSessions();
+
+				await upgradeDaemon(harness, middle);
+				await waitFor(() => !isAlive(middle.generationPid), "the middle generation to retire");
+				await checkSessions();
+			} finally {
+				observer.disconnect();
+			}
 			expect(await call("http")).toBe(http);
-			expect(await call("modern")).toBe("/modern");
-			await waitFor(() => fixture.roots.length === 3, "answers to roots/list");
+			expect(await call("sse")).toBe(sse);
+			await waitFor(() => fixture.roots.length === 4, "answers to roots/list");
 			expect(fixture.roots.at(-1)).toMatchObject([{ name: "moved" }]);
-			expect(fixture.calls).toEqual([http, sse, "/modern", sse, http, sse, http, "/modern"]);
+			expect(fixture.calls).toEqual([http, sse, "/modern", sse, http, sse, "/modern", http, sse]);
 			expect(fixture.initializes).toEqual(initializations);
 			expect(fixture.deleted).not.toContain(http);
 			await manager.disconnectAll();

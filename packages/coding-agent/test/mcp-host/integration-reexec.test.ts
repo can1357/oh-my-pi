@@ -1,24 +1,12 @@
-/**
- * MCP stdio units declare `survive: "exec"`: a daemon that re-execs itself in
- * place keeps the server processes, and a session that was attached finds them
- * again by itself. End to end: `MCPManager` → `HostLink` → a real daemon in a
- * private runtime dir → real fixture server processes, with the upgrade forced
- * the way a newer install's client forces it.
- */
+/** Real stdio peers and manager links across rolling upgrades of a private daemon. */
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as path from "node:path";
-import { daemonClient, probeDaemon } from "@oh-my-pi/pi-coding-agent/daemon/client";
+import { daemonClient } from "@oh-my-pi/pi-coding-agent/daemon/client";
 import { MUTEX_KIND } from "@oh-my-pi/pi-coding-agent/daemon/modules/mutex";
 import { daemonTokenPath, daemonTouchEndpoint } from "@oh-my-pi/pi-coding-agent/daemon/paths";
-import {
-	DAEMON_RESUME_LEASE_GRACE_ENV,
-	DAEMON_RESUME_LEASE_GRACE_MS,
-	type DaemonClient,
-	GLOBAL_SCOPE,
-	type UnitSnapshot,
-} from "@oh-my-pi/pi-coding-agent/daemon/protocol";
+import { type DaemonClient, GLOBAL_SCOPE, type UnitSnapshot } from "@oh-my-pi/pi-coding-agent/daemon/protocol";
 import { holdSharedMcp } from "@oh-my-pi/pi-coding-agent/mcp/host/access";
-import { MCP_DRAIN_METHOD, MCP_MODULE_KIND, MCP_RESUME_METHOD } from "@oh-my-pi/pi-coding-agent/mcp/host/contract";
+import { MCP_DRAIN_METHOD, MCP_MODULE_KIND } from "@oh-my-pi/pi-coding-agent/mcp/host/contract";
 import { disposeLocalMcpHost } from "@oh-my-pi/pi-coding-agent/mcp/host/local";
 import { MCPManager } from "@oh-my-pi/pi-coding-agent/mcp/manager";
 import type { MCPTool } from "@oh-my-pi/pi-coding-agent/mcp/tool-bridge";
@@ -26,22 +14,16 @@ import type { MCPStdioServerConfig } from "@oh-my-pi/pi-coding-agent/mcp/types";
 import { TouchOwner } from "@oh-my-pi/pi-natives";
 import { IsolatedDaemon, isAlive, waitFor } from "../fixtures/daemon-harness";
 import { type LegacyServerState, STATE_TOOL } from "./reexec-legacy-server";
-import { forceDaemonReexec } from "./reexec-support";
+import { currentGeneration, leasedUnits, upgradeDaemon } from "./reexec-support";
 import { linkOver } from "./scripted";
 
 const MODERN_FIXTURE = path.join(import.meta.dir, "..", "fixtures", "modern-mcp.ts");
 const LEGACY_FIXTURE = path.join(import.meta.dir, "reexec-legacy-server.ts");
 const MODERN = "modern";
 const LEGACY = "legacy";
-const REEXEC_TEST_TIMEOUT_MS = 90_000;
+const UPGRADE_TEST_TIMEOUT_MS = 90_000;
 const WAIT_MS = 20_000;
-/**
- * Linger of the unleased modern unit and the daemon's reconnect grace when a test waits them out. A link
- * that comes back after either ran out finds a stopped server, so no test that waits them out also asserts
- * that the links got the same processes back: a loaded machine can take over a second to re-attach.
- */
 const SHORT_IDLE_MS = 1_000;
-const SHORT_RESUME_GRACE_MS = 1_000;
 
 const noop = () => {};
 const noCtx = {} as Parameters<MCPTool["execute"]>[3];
@@ -57,24 +39,19 @@ interface ModernServerState {
 	calls: number;
 }
 
-describe.skipIf(process.platform === "win32")("MCP across a daemon re-exec", () => {
+describe.skipIf(process.platform === "win32")("MCP across rolling daemon upgrades", () => {
 	let harness: IsolatedDaemon;
 	let shared: { release(): void };
 	let manager: MCPManager | undefined;
 	let callSeq = 0;
-	let previousGrace: string | undefined;
 
 	beforeEach(async () => {
-		previousGrace = process.env[DAEMON_RESUME_LEASE_GRACE_ENV];
 		harness = await IsolatedDaemon.create();
 		shared = holdSharedMcp(true);
 	});
 
-	// Past the harness's 10s lock wait: a daemon stuck mid-exec is killed before the next test swaps
-	// `OMP_DAEMON_DIR`, instead of a timed-out teardown restoring the env and removing the dir under it.
+	// Allow the harness's lock wait to finish before another test swaps OMP_DAEMON_DIR.
 	afterEach(async () => {
-		if (previousGrace === undefined) delete process.env[DAEMON_RESUME_LEASE_GRACE_ENV];
-		else process.env[DAEMON_RESUME_LEASE_GRACE_ENV] = previousGrace;
 		await manager?.disconnectAll();
 		manager = undefined;
 		shared.release();
@@ -82,10 +59,7 @@ describe.skipIf(process.platform === "win32")("MCP across a daemon re-exec", () 
 		await harness.dispose();
 	}, 30_000);
 
-	/** A manager whose daemon, spawned by its first connect, resumes with `graceMs` of reconnect grace. */
-	function openManager(graceMs: number, idleMs?: number): MCPManager {
-		// Read by the daemon this test spawns and carried across its re-exec.
-		process.env[DAEMON_RESUME_LEASE_GRACE_ENV] = String(graceMs);
+	function openManager(idleMs?: number): MCPManager {
 		manager = new MCPManager(harness.dir, undefined, idleMs);
 		return manager;
 	}
@@ -109,13 +83,9 @@ describe.skipIf(process.platform === "win32")("MCP across a daemon re-exec", () 
 	it(
 		"keeps both server processes and their sessions, and the manager's links re-attach by themselves",
 		async () => {
-			// The default grace and idle window: nothing here waits them out (teardown stops the daemon), and
-			// the links must re-attach inside both to find the same processes.
-			const manager = openManager(DAEMON_RESUME_LEASE_GRACE_MS);
+			const manager = openManager();
 			const daemon = await daemonClient();
-			const daemonPid = daemon.welcome.daemon.pid;
-			const firstStartedAt = daemon.welcome.daemon.startedAt;
-			harness.track(daemonPid);
+			const first = await currentGeneration(harness);
 			await manager.connectServers(CONFIGS, {});
 			expect((await manager.waitForStartup(0)).connected.sort()).toEqual([LEGACY, MODERN]);
 
@@ -129,34 +99,17 @@ describe.skipIf(process.platform === "win32")("MCP across a daemon re-exec", () 
 			const unitsBefore = await mcpUnits(daemon);
 			expect(unitsBefore.map(unit => unit.pids).sort()).toEqual([[modernBefore.pid], [legacyBefore.pid]].sort());
 
-			expect(await forceDaemonReexec()).toBe(true);
+			const second = await upgradeDaemon(harness, first);
+			await waitFor(() => !isAlive(first.generationPid), "the first generation to retire");
+			await upgradeDaemon(harness, second);
+			await waitFor(() => !isAlive(second.generationPid), "the second generation to retire");
+			expect(isAlive(modernBefore.pid)).toBe(true);
+			expect(isAlive(legacyBefore.pid)).toBe(true);
 
-			const after = await waitFor(() => probeDaemon(), "the re-exec'd daemon to answer", WAIT_MS);
-			try {
-				expect(after.welcome.daemon.pid).toBe(daemonPid);
-				// A new image answered, not the old one.
-				expect(after.welcome.daemon.startedAt).not.toBe(firstStartedAt);
-				expect(isAlive(modernBefore.pid)).toBe(true);
-				expect(isAlive(legacyBefore.pid)).toBe(true);
-
-				// Nothing reconnects the manager: its links take their leases back on their own,
-				// on the very units (and processes) they held before the exec.
-				const unitsAfter = await waitFor(
-					async () => {
-						const units = await mcpUnits(after);
-						return units.length === 2 && units.every(unit => unit.leases === 1) ? units : undefined;
-					},
-					"both mcp units leased again",
-					WAIT_MS,
-				);
-				expect(
-					unitsAfter.map(unit => ({ id: unit.id, pids: unit.pids })).sort((a, b) => a.id.localeCompare(b.id)),
-				).toEqual(
-					unitsBefore.map(unit => ({ id: unit.id, pids: unit.pids })).sort((a, b) => a.id.localeCompare(b.id)),
-				);
-			} finally {
-				after.close();
-			}
+			const unitsAfter = await leasedUnits(daemon, 2);
+			const identities = (units: UnitSnapshot[]) =>
+				units.map(({ id, pids }) => ({ id, pids })).sort((a, b) => a.id.localeCompare(b.id));
+			expect(identities(unitsAfter)).toEqual(identities(unitsBefore));
 
 			// Same processes, counters continued; the handshake-era session was not initialized again.
 			expect(await call<ModernServerState>(MODERN, "whoami")).toMatchObject({
@@ -176,15 +129,15 @@ describe.skipIf(process.platform === "win32")("MCP across a daemon re-exec", () 
 				WAIT_MS,
 			);
 		},
-		REEXEC_TEST_TIMEOUT_MS,
+		UPGRADE_TEST_TIMEOUT_MS,
 	);
 
 	it(
-		"delivers a running tool's result once before re-exec even when another link disappears mid-drain",
+		"runs new work and retires an intermediate generation while an older tool is still running",
 		async () => {
-			const manager = openManager(DAEMON_RESUME_LEASE_GRACE_MS);
+			const manager = openManager();
 			const daemon = await daemonClient();
-			harness.track(daemon.welcome.daemon.pid);
+			const first = await currentGeneration(harness);
 			const started = Promise.withResolvers<() => void>();
 			const socket = path.join(harness.dir, "hold.sock");
 			const barrier = Bun.listen({
@@ -198,27 +151,50 @@ describe.skipIf(process.platform === "win32")("MCP across a daemon re-exec", () 
 				const release = await started.promise;
 				const [unit] = await mcpUnits(daemon);
 				const observer = linkOver(await daemon.attach(unit.id));
-				const upgrade = forceDaemonReexec();
-				await observer.next(message => message.method === MCP_DRAIN_METHOD, "daemon asking links to drain");
-				observer.disconnect();
-				release();
-				const [state, replaced] = await Promise.all([running, upgrade]);
-				expect(replaced).toBe(true);
+				try {
+					const second = await upgradeDaemon(harness, first);
+					await observer.next(message => message.method === MCP_DRAIN_METHOD, "legacy drain request");
+					// Neither a new endpoint nor a control mutation waits for the held call or the observer.
+					await manager.connectServers({ [MODERN]: CONFIGS[MODERN] }, {});
+					expect((await manager.waitForStartup(0)).connected).toContain(MODERN);
+					const modern = await call<ModernServerState>(MODERN, "whoami");
+					harness.track(modern.pid);
+					const opened = await daemon.open({ kind: MUTEX_KIND, scope: GLOBAL_SCOPE, key: "during-drain" });
+					expect(opened.unit.leases).toBe(1);
+
+					await upgradeDaemon(harness, second);
+					await waitFor(() => !isAlive(second.generationPid), "the modern unit to leave the middle generation");
+					expect(isAlive(first.generationPid)).toBe(true);
+					expect(observer.closed).toBe(false);
+					expect(await call<ModernServerState>(MODERN, "whoami")).toMatchObject({
+						pid: modern.pid,
+						calls: modern.calls + 1,
+					});
+					// The original control connection still owns its lease, even after the second upgrade.
+					const { unit: mutex } = await daemon.request({ op: "describe", unit: opened.unit.id });
+					expect(mutex.leases).toBe(1);
+					await daemon.release(opened.lease!);
+				} finally {
+					observer.disconnect();
+					release();
+				}
+				const state = await running;
 				expect(state).toEqual({ pid: unit.pids[0], initializes: 1, calls: 1 });
+				await waitFor(() => !isAlive(first.generationPid), "the held generation to retire");
 				expect(await call<LegacyServerState>(LEGACY, STATE_TOOL)).toEqual({ ...state, calls: 2 });
 			} finally {
 				barrier.stop(true);
 			}
 		},
-		REEXEC_TEST_TIMEOUT_MS,
+		UPGRADE_TEST_TIMEOUT_MS,
 	);
 
 	it(
-		"releases queued work on the same session when a legacy touch route opens during drain",
+		"serves queued work on the same session when a touch route opens during drain",
 		async () => {
-			const manager = openManager(DAEMON_RESUME_LEASE_GRACE_MS);
+			const manager = openManager();
 			const daemon = await daemonClient();
-			harness.track(daemon.welcome.daemon.pid);
+			const first = await currentGeneration(harness);
 			await manager.connectServers({ [LEGACY]: CONFIGS[LEGACY] }, {});
 			await manager.waitForStartup(0);
 			const before = await call<LegacyServerState>(LEGACY, STATE_TOOL);
@@ -230,38 +206,29 @@ describe.skipIf(process.platform === "win32")("MCP across a daemon re-exec", () 
 				(await Bun.file(daemonTokenPath()).text()).trim(),
 			);
 			try {
-				const upgrading = forceDaemonReexec();
+				await upgradeDaemon(harness, first);
 				const drain = await observer.next(message => message.method === MCP_DRAIN_METHOD, "drain request");
 				const route = await owner.open("late writer");
 				const queued = call<LegacyServerState>(LEGACY, STATE_TOOL);
-				// The list travels behind the open on the same control connection. The daemon
-				// must not add a new unit to the set it just asked to drain.
-				const opening = daemon.open({ kind: MUTEX_KIND, scope: GLOBAL_SCOPE, key: "during-drain" });
-				expect((await daemon.request({ op: "list", kind: MUTEX_KIND })).units).toEqual([]);
+				expect(isAlive(first.generationPid)).toBe(true);
 				observer.raw({ jsonrpc: "2.0", id: drain.id, result: true });
-				expect(await upgrading).toBe(false);
-				const resume = await observer.next(message => message.method === MCP_RESUME_METHOD, "drain cancelled");
-				expect(resume.params).toEqual({ requestId: drain.id });
-				const opened = await opening;
-				expect(opened.unit.key).toBe("during-drain");
-				if (opened.lease) await daemon.release(opened.lease);
 				expect(await queued).toEqual({ ...before, calls: 2 });
+				await waitFor(() => !isAlive(first.generationPid), "the acknowledged generation to retire");
 				owner.revoke(route);
 			} finally {
 				observer.disconnect();
 				owner.close();
 			}
 		},
-		REEXEC_TEST_TIMEOUT_MS,
+		UPGRADE_TEST_TIMEOUT_MS,
 	);
 
 	it(
-		"stops the servers after the re-exec only once the idle window and the reconnect grace ran out",
+		"retires a generation whose last lease is released during drain and still idles the migrated server",
 		async () => {
-			const manager = openManager(SHORT_RESUME_GRACE_MS, SHORT_IDLE_MS);
+			const manager = openManager(SHORT_IDLE_MS);
 			const daemon = await daemonClient();
-			const firstStartedAt = daemon.welcome.daemon.startedAt;
-			harness.track(daemon.welcome.daemon.pid);
+			const first = await currentGeneration(harness);
 			await manager.connectServers(CONFIGS, {});
 			expect((await manager.waitForStartup(0)).connected.sort()).toEqual([LEGACY, MODERN]);
 			harness.track((await call<ModernServerState>(MODERN, "whoami")).pid);
@@ -269,15 +236,19 @@ describe.skipIf(process.platform === "win32")("MCP across a daemon re-exec", () 
 			const legacyBefore = await call<LegacyServerState>(LEGACY, STATE_TOOL);
 			harness.track(legacyBefore.pid);
 
-			expect(await forceDaemonReexec()).toBe(true);
+			const legacy = (await mcpUnits(daemon)).find(unit => unit.pids.includes(legacyBefore.pid))!;
+			const observer = linkOver(await daemon.attach(legacy.id));
+			try {
+				await upgradeDaemon(harness, first);
+				await observer.next(message => message.method === MCP_DRAIN_METHOD, "legacy drain request");
+				await manager.disconnectServer(LEGACY);
+			} finally {
+				observer.disconnect();
+			}
+			await waitFor(() => !isAlive(first.generationPid), "the old generation to retire");
+			await waitFor(() => !isAlive(legacyBefore.pid), "the released handshake-era server to exit");
 
-			const after = await waitFor(() => probeDaemon(), "the re-exec'd daemon to answer", WAIT_MS);
-			const resumedAt = after.welcome.daemon.startedAt;
-			after.close();
-			expect(resumedAt).not.toBe(firstStartedAt);
-
-			// Whichever process serves this call, the restored one or a restart, it stops once it went
-			// unused for the idle window, counted from its last request.
+			// The modern server's idle window counts from its last request, not from the disconnect.
 			const lastModernCallAt = Date.now();
 			const modernAfter = await call<ModernServerState>(MODERN, "whoami");
 			harness.track(modernAfter.pid);
@@ -286,15 +257,7 @@ describe.skipIf(process.platform === "win32")("MCP across a daemon re-exec", () 
 
 			await waitFor(() => !isAlive(modernAfter.pid), "modern server exit after the idle window", WAIT_MS);
 			expect(Date.now() - lastModernCallAt).toBeGreaterThanOrEqual(SHORT_IDLE_MS - 100);
-			// The handshake-era server stops with its last lease, but a resumed daemon stops no unit
-			// for idleness before its clients had the reconnect grace to come back.
-			await waitFor(
-				() => !isAlive(legacyBefore.pid),
-				"handshake-era server exit",
-				Math.max(0, resumedAt + SHORT_RESUME_GRACE_MS - Date.now()) + WAIT_MS,
-			);
-			expect(Date.now() - resumedAt).toBeGreaterThanOrEqual(SHORT_RESUME_GRACE_MS);
 		},
-		REEXEC_TEST_TIMEOUT_MS,
+		UPGRADE_TEST_TIMEOUT_MS,
 	);
 });

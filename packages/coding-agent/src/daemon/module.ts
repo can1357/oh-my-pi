@@ -120,6 +120,8 @@ export interface ModuleUnit {
 	released?(client: ModuleClient): void;
 	/** Pause admission and settle requests already on attached tunnels before a planned replacement. */
 	beginUpgrade?(signal: AbortSignal): Promise<void>;
+	/** Relinquish a drained endpoint without closing its supervisor-owned transport. */
+	detachForUpgrade?(): Promise<void>;
 	/** Resume admission if the upgrade was deferred or exec failed. */
 	cancelUpgrade?(): void;
 	/** Save state before an `onIdle: "flush-stop"` stop or a daemon replacement. */
