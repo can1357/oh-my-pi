@@ -1188,17 +1188,18 @@ describe("AgentSession advisor toggle", () => {
 
 	it("does not drop a session-advisor batch for a long Retry-After on a 503", async () => {
 		let calls = 0;
-		const providerFetch = mockFetch(() =>
-			++calls === 1
-				? anthropicTextResponse("reviewed")
-				: ++calls === 2
-					? anthropicErrorResponse(
-							503,
-							{ type: "overloaded_error", message: "Service overloaded" },
-							{ "retry-after-ms": "18000000" },
-						)
-					: anthropicTextResponse("reviewed after retry"),
-		);
+		const providerFetch = mockFetch(() => {
+			calls++;
+			if (calls === 1) return anthropicTextResponse("reviewed");
+			if (calls === 2) {
+				return anthropicErrorResponse(
+					503,
+					{ type: "overloaded_error", message: "Service overloaded" },
+					{ "retry-after-ms": "18000000" },
+				);
+			}
+			return anthropicTextResponse("reviewed after retry");
+		});
 		const { auth, live } = await realProviderAdvisorSession(
 			{
 				"retry.enabled": true,
