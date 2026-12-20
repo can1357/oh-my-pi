@@ -5465,12 +5465,24 @@ export class ModelRegistry {
 	 * ignores that alias so SuperGrok is not auto-selected from a paid key.
 	 */
 	hasConfiguredAuth(model: Model<Api>): boolean {
-		const keyConfig = this.#customProviderApiKeys.get(model.provider);
+		return this.#hasConfiguredProviderAuth(model.provider);
+	}
+
+	/**
+	 * {@link hasConfiguredAuth} for a provider id as a selector spells it: the id itself, else its lowercase form, so
+	 * `OpenAI/…` asks the bundled `openai`. A provider with credentials counts whether or not it lists any model.
+	 */
+	hasProviderAuth(provider: string): boolean {
+		return this.#hasConfiguredProviderAuth(provider) || this.#hasConfiguredProviderAuth(provider.toLowerCase());
+	}
+
+	#hasConfiguredProviderAuth(provider: string): boolean {
+		const keyConfig = this.#customProviderApiKeys.get(provider);
 		return (
 			keyConfig !== undefined ||
-			this.#keylessProviders.has(model.provider) ||
-			this.authStorage.keys.source(model.provider, { env: "aliases" }) !== undefined ||
-			this.authStorage.keys.keyless(model.provider)
+			this.#keylessProviders.has(provider) ||
+			this.authStorage.keys.source(provider, { env: "aliases" }) !== undefined ||
+			this.authStorage.keys.keyless(provider)
 		);
 	}
 

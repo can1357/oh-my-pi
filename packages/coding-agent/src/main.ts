@@ -1630,6 +1630,7 @@ export async function buildSessionOptions(
 				modelRegistry,
 				settings: activeSettings,
 				preferences: modelMatchPreferences,
+				refuseKeylessCopies: true,
 			});
 		if (resolved.warning) warn(resolved.warning);
 		// Deferring a disabled pin to post-extension resolution would let it through (#13079).
@@ -1638,6 +1639,10 @@ export async function buildSessionOptions(
 		}
 		if ((resolved.configuredPatternIndex ?? 0) > 0) {
 			// Extensions may register an earlier configured role candidate.
+			options.modelPattern = selector;
+		} else if (resolved.refusedSwap) {
+			// The only match is another provider's copy without credentials: the session refuses it too, and serves
+			// the selector's own fallback chain in its place once extensions have loaded, a thinking suffix included.
 			options.modelPattern = selector;
 		} else if (resolved.error) {
 			if (

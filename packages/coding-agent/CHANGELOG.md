@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- `--model openai/<id>`, when your keyed `openai` does not list that id, no longer starts the session on a keyless aggregator's copy spelled the same way (such as Kilo's flat `openai/<id>`) and fails with "No API key found". The session now uses the selector's own `retry.fallbackChains` entry (also `openai/*` or `default`) and says which entry stands in; with no usable entry it starts without a model and names the copy it refused. A keyed aggregator still serves its copy, and `kilo/openai/<id>` still selects it ([#NNNN](https://github.com/can1357/oh-my-pi/pull/NNNN) by [@sjawhar](https://github.com/sjawhar)).
+
 ## [19.8.5] - 2026-12-20
 
 ### Added

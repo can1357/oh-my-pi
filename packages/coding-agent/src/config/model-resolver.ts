@@ -680,7 +680,7 @@ export interface ModelMatchPreferences {
 
 export type ModelLookupRegistry = Pick<ModelRegistry, "getAvailable">;
 type CliModelRegistry = Pick<ModelRegistry, "getAll" | "getAvailable"> &
-	Partial<Pick<ModelRegistry, "hasProvider" | "getProviderModels">>;
+	Partial<Pick<ModelRegistry, "hasProvider" | "getProviderModels" | "hasConfiguredAuth" | "hasProviderAuth">>;
 
 /** `provider/id` → last position in the snapshot, used only to break a preference tie. */
 function getModelOrderIndex(availableModels: readonly Model<Api>[]): Map<string, number> {
@@ -875,6 +875,60 @@ function isProviderLockedCrossMatch(pattern: string, matchedModel: Model<Api>): 
 	// not evaporate on either variance (catalog provider keys are lowercase;
 	// model ids may not be).
 	return getBundledModelSlice(provider).some(m => revisionSpellingKey(m.id) === modelId);
+}
+
+/** The two credential checks {@link swapsToUncredentialedProvider} judges a cross-provider match by. */
+export interface SwapCredentials {
+	/** Whether the matched model's own provider has credentials. */
+	model: (model: Model<Api>) => boolean;
+	/** Whether the provider a selector names has credentials, whatever it lists. */
+	provider: (provider: string) => boolean;
+}
+
+/** {@link SwapCredentials} read from a registry: its auth checks where it has them, else its authenticated models. */
+export function registrySwapCredentials(
+	modelRegistry: Pick<ModelRegistry, "getAvailable"> &
+		Partial<Pick<ModelRegistry, "hasConfiguredAuth" | "hasProviderAuth">>,
+): SwapCredentials {
+	let usable: Model<Api>[] | undefined;
+	const usableProviders = () => {
+		usable ??= modelRegistry.getAvailable();
+		return usable;
+	};
+	return {
+		model: model =>
+			modelRegistry.hasConfiguredAuth?.(model) ??
+			usableProviders().some(candidate => candidate.provider === model.provider),
+		provider: provider =>
+			modelRegistry.hasProviderAuth?.(provider) ??
+			usableProviders().some(candidate => candidate.provider.toLowerCase() === provider.toLowerCase()),
+	};
+}
+
+/**
+ * Whether `model` answers a provider-qualified `selector` from another provider that has no credentials, while the
+ * provider the selector names has them: a keyless aggregator's flat id spelled like the selector (kilo's
+ * `openai/gpt-4o-search-preview` for a keyed `openai` that lacks that id). {@link isProviderLockedCrossMatch} locks
+ * such a selector only where the named provider bundles the id; a session must not start on this copy either, since
+ * it cannot call it and the user named another provider. A copy on a keyed provider still matches, as does a literal
+ * id on a provider with no bundled catalog (#8800) and a selector naming the aggregator itself.
+ */
+export function swapsToUncredentialedProvider(
+	selector: string,
+	model: Model<Api>,
+	credentials: SwapCredentials,
+): boolean {
+	const slashIdx = selector.indexOf("/");
+	if (slashIdx <= 0) return false;
+	const named = selector.slice(0, slashIdx).trim();
+	if (model.provider.toLowerCase() === named.toLowerCase()) return false;
+	if (!getBundledModelSlice(model.provider.toLowerCase()).length) return false;
+	return !credentials.model(model) && credentials.provider(named);
+}
+
+/** The clause a "not found" message adds for a copy {@link swapsToUncredentialedProvider} refused. */
+export function refusedSwapNote(model: Model<Api>): string {
+	return ` (${formatModelString(model)} matched, but ${model.provider} has no credentials; add them, then select it by that name)`;
 }
 
 /**
@@ -2449,6 +2503,12 @@ export interface ResolveCliModelResult {
 	 * instead of deferring it to a later resolution pass.
 	 */
 	disabledProvider?: string;
+	/**
+	 * With `refuseKeylessCopies`, the keyless aggregator copy the selector, or a role's pattern, matched and that was
+	 * refused ({@link swapsToUncredentialedProvider}). Set only alongside `error`. The session serves the selector's
+	 * own fallback chain in its place, so a launch defers such a selector instead of failing.
+	 */
+	refusedSwap?: Model<Api>;
 }
 
 /** Inputs accepted by {@link resolveCliModel}. */
@@ -2460,15 +2520,23 @@ interface CliModelOptions {
 	availableModels?: Model<Api>[];
 	settings?: Settings;
 	preferences?: ModelMatchPreferences;
+	/**
+	 * Refuse a match on another provider's keyless copy of a provider-qualified selector or role pattern
+	 * ({@link swapsToUncredentialedProvider}), reporting it as `refusedSwap`. Only callers that then serve the
+	 * selector's fallback chain set this: the launch, which defers it, and the session's deferred selection.
+	 */
+	refuseKeylessCopies?: boolean;
 }
 
 /**
  * Catalog a CLI selector may bind to: the full set plus the preferred
- * (authenticated, or `--models`-scoped) subset.
+ * (authenticated, or `--models`-scoped) subset, and the credential checks a
+ * keyless copy is refused by, where the caller asked for that.
  */
 interface CliModelScope {
 	all: Model<Api>[];
 	available: Model<Api>[];
+	refuse?: SwapCredentials;
 }
 
 /**
@@ -2524,12 +2592,14 @@ export function resolveCliModel(options: CliModelOptions): ResolveCliModelResult
 	const scope: CliModelScope = {
 		all: modelRegistry.getAll(),
 		available: available ?? modelRegistry.getAvailable(),
+		refuse: options.refuseKeylessCopies ? registrySwapCredentials(modelRegistry) : undefined,
 	};
 	if (disabled.size === 0) return resolveCliModelInScope(scoped, scope);
 
 	const enabled = resolveCliModelInScope(scoped, {
 		all: scope.all.filter(model => !disabled.has(model.provider)),
 		available: scope.available.filter(model => !disabled.has(model.provider)),
+		refuse: scope.refuse,
 	});
 	if (enabled.model) return enabled;
 
@@ -2779,6 +2849,14 @@ function resolveCliModelInScope(
 		isKnownProvider: id => modelRegistry.hasProvider?.(id) ?? false,
 	};
 	const { all: allModels, available: availableModels } = scope;
+	// With `refuseKeylessCopies`, a keyless aggregator copy of a provider-qualified selector or role pattern is no
+	// match: the result names it (`refusedSwap`) so the caller can serve the selector's fallback chain instead.
+	let refusedSwap: Model<Api> | undefined;
+	const refuses = (selector: string, model: Model<Api>): boolean => {
+		if (scope.refuse === undefined || !swapsToUncredentialedProvider(selector, model, scope.refuse)) return false;
+		refusedSwap ??= model;
+		return true;
+	};
 	if (allModels.length === 0) {
 		return {
 			model: undefined,
@@ -2808,7 +2886,7 @@ function resolveCliModelInScope(
 		const exact = findExactCliModel(trimmedModel, allModels, availableModels, preferences, {
 			catalogFallback: false,
 		});
-		if (exact) {
+		if (exact && !refuses(trimmedModel, exact)) {
 			return {
 				model: exact,
 				selector: formatModelString(exact),
@@ -2826,7 +2904,7 @@ function resolveCliModelInScope(
 			const exactSuffixed = findExactCliModel(exactBase, allModels, availableModels, preferences, {
 				catalogFallback: false,
 			});
-			if (exactSuffixed) {
+			if (exactSuffixed && !refuses(trimmedModel, exactSuffixed)) {
 				return {
 					model: exactSuffixed,
 					selector: formatModelString(exactSuffixed),
@@ -2868,7 +2946,8 @@ function resolveCliModelInScope(
 						settings,
 						matchPreferences: preferences,
 					});
-			if (resolved.model) {
+			const matchedPattern = configuredPatterns?.[resolved.matchedPatternIndex ?? 0] ?? roleSelector;
+			if (resolved.model && (availableResolved.model || !refuses(matchedPattern, resolved.model))) {
 				return {
 					model: resolved.model,
 					selector: formatModelStringWithRouting(resolved.model),
@@ -2888,7 +2967,8 @@ function resolveCliModelInScope(
 					selector: undefined,
 					thinkingLevel: undefined,
 					warning: resolved.warning,
-					error: `Model "${trimmedModel}" not found. Run "omp models" to see available models.`,
+					error: `Model "${trimmedModel}" not found${refusedSwap ? refusedSwapNote(refusedSwap) : ""}. Run "omp models" to see available models.`,
+					...(refusedSwap ? { refusedSwap } : {}),
 				};
 			}
 		}
@@ -2937,19 +3017,29 @@ function resolveCliModelInScope(
 		parsed = parseModelPattern(pattern, allModels, preferences, {
 			allowInvalidThinkingSelectorFallback: false,
 		});
+		if (parsed.model && refuses(trimmedModel, parsed.model)) parsed = { ...parsed, model: undefined };
 	}
 	const { model, thinkingLevel, warning, upstream } = parsed;
 
 	if (!model) {
 		const display = provider ? `${provider}/${pattern}` : cliModel;
 		const hint = provider ? providerModelHint(display, candidates) : "";
+		// A selector whose named provider lacks the id may still be spelled like a keyless aggregator's flat id; name
+		// that copy, so the caller serves the selector's chain and the message says why the copy did not start.
+		if (refusedSwap === undefined && scope.refuse !== undefined && !cliProvider) {
+			const copy = parseModelPattern(trimmedModel, allModels, preferences, {
+				allowInvalidThinkingSelectorFallback: false,
+			}).model;
+			if (copy) refuses(trimmedModel, copy);
+		}
 		return {
 			model: undefined,
 			configuredPatterns,
 			selector: undefined,
 			thinkingLevel: undefined,
 			warning,
-			error: `Model "${display}" not found.${hint} Run "omp models" to see available models.`,
+			error: `Model "${display}" not found${refusedSwap ? refusedSwapNote(refusedSwap) : ""}.${hint} Run "omp models" to see available models.`,
+			...(refusedSwap ? { refusedSwap } : {}),
 		};
 	}
 
