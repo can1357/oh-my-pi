@@ -100,6 +100,12 @@ interface BtwAsideView {
 	stopWatchingDelivery?: () => void;
 }
 
+/** A card may enter scrollback only when neither its answer nor its delivery can still change. */
+function asidePending(view: BtwAsideView): boolean {
+	if (view.turn.peek().status === "running") return true;
+	return view.delivery.peek() === "sending";
+}
+
 /**
  * The side topic answering what the user sends while main works (`steeringTarget: aside`): one per main run, so
  * later answers follow up on earlier ones. Main never sees it; only the `<inject>` blocks it holds reach main, each
@@ -213,7 +219,7 @@ export class BtwController {
 	#span: BtwSpan | undefined;
 	/** Topics drawn as transcript cards (span topics): never also drawn as notes. */
 	readonly #asideTopics = new Map<string, BtwAsideView[]>();
-	/** The latest span message's card, held at the transcript's end (`btwAside`) until main yields or a newer one comes. */
+	/** The latest span message's card, while pinned in the `btwAside` dock slot. */
 	#heldAside: BtwAsideView | undefined;
 	/** Placed cards' blocks: a card placed at the same spot later goes after them, keeping send order. */
 	readonly #asideBlocks = new WeakSet<TranscriptBlock>();
@@ -602,9 +608,8 @@ export class BtwController {
 			while (at < blocks.length && this.#asideBlocks.has(blocks[at]!)) at++;
 			before = blocks[at];
 		}
-		view.block = this.ctx.present(() => BtwAside(view), { live: true, ...(before ? { before } : {}) });
+		view.block = this.ctx.present(() => BtwAside(view), { live: asidePending(view), ...(before ? { before } : {}) });
 		this.#asideBlocks.add(view.block);
-		this.#settleAsideOnceFinal(view);
 	}
 
 	/** Watches main's transcript for `aside`'s queued request, which can still be withdrawn until then. */
@@ -625,22 +630,16 @@ export class BtwController {
 		aside.stopWatchingDelivery = undefined;
 	}
 
-	/** Settles a placed card once its answer and delivery are final, so the terminal may retire it to scrollback. */
+	/** Release a finished answer or settle an already placed card so it can enter scrollback. */
 	#settleAsideOnceFinal(view: BtwAsideView | undefined): void {
-		const block = view?.block;
-		if (!block || block.node.disposed) return;
-		if (view.turn.peek().status === "running" || view.delivery.peek() === "sending") return;
-		this.ctx.shell.transcript.settle(block);
-	}
-
-	/**
-	 * With `steeringAsideHold: answer`, places the held card in the transcript once it has nothing left to show:
-	 * its answer stopped streaming and no request it holds is still on its way to main.
-	 */
-	#releaseSettledAside(view: BtwAsideView): void {
-		if (view !== this.#heldAside || cfgSteeringAsideHold.get(this.ctx.settings) !== "answer") return;
-		if (view.turn.peek().status === "running" || view.delivery.peek() === "sending") return;
-		this.#placeHeldAside();
+		if (!view || asidePending(view)) return;
+		if (view.block) {
+			if (!view.block.node.disposed) this.ctx.shell.transcript.settle(view.block);
+			return;
+		}
+		// A session change cancels the old turn before dropping its card.
+		if (view !== this.#heldAside || this.#span?.sessionId !== this.ctx.sessionManager.getSessionId()) return;
+		if (cfgSteeringAsideHold.get(this.ctx.settings) === "answer") this.#placeHeldAside();
 	}
 
 	/** Whether `view` is on screen: held at the transcript's end, or placed in a block the transcript still shows. */
@@ -778,7 +777,6 @@ export class BtwController {
 					this.#settleAsideOnceFinal(aside);
 				}
 				this.#injectsChanged(request.record);
-				if (aside) this.#releaseSettledAside(aside);
 				if (!sent) this.#error(`Aside could not steer the agent: ${reason ?? "dropped"}`);
 			},
 			() => {

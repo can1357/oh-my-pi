@@ -21,6 +21,7 @@ import { KITTY_PLACEHOLDER } from "@oh-my-pi/pi-tui/driver/images/kitty";
 import { TerminalImages } from "@oh-my-pi/pi-tui/driver/images/store";
 import { driverImages } from "@oh-my-pi/pi-tui/term/backend";
 import { paintNode, staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
+import { createTestTerminal } from "@oh-my-pi/pi-tui/testing/terminal";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import "@oh-my-pi/pi-coding-agent/ui/styles/messages/index";
 import { KITTY } from "../../ui/transcript/figures/harness";
@@ -928,8 +929,9 @@ describe("BtwController while working", () => {
 	type MainPrompt = (text: string, options?: { onPromptAdmitted?: () => void }) => Promise<boolean>;
 
 	/** Main's `prompt`: every send is admitted as a steer. */
-	const mainPrompt = () =>
+	const mainPrompt = (gate?: Promise<void>) =>
 		vi.fn<MainPrompt>(async (_text, options) => {
+			if (gate) await gate;
 			options?.onPromptAdmitted?.();
 			return true;
 		});
@@ -1369,10 +1371,9 @@ describe("BtwController while working", () => {
 		expect(isSettled(secondCard()!.node)).toBe(true);
 	});
 
-	it("with steeringAsideHold answer, places the card where it was sent once it finished and its request reached main", async () => {
-		const pending = Promise.withResolvers<TurnResult>();
-		const turn = vi.fn((_args: SpanTurnArgs) => pending.promise);
-		const session = fakeSession(turn as unknown as Turn, { prompt: mainPrompt(), isStreaming: true });
+	it("with answer, inserts the finished card before output produced while it was pinned", async () => {
+		const { pending, turn } = held();
+		const session = fakeSession(turn, { prompt: mainPrompt(), isStreaming: true });
 		const ctx = makeCtx(session, { steeringAsideHold: "answer" });
 		const controller = track(new BtwController(ctx));
 		const mainSays = (text: string) => ctx.present(() => jsx("md", { text }));
@@ -1381,8 +1382,11 @@ describe("BtwController while working", () => {
 		expect(await controller.askWhileWorking(said("also add new arrivals"))).toBe(true);
 		await until(() => turn.mock.calls.length === 1);
 		turn.mock.calls[0]![0].onTextDelta?.("<inject>Also add the new arrivals.</inject>");
+		await until(() => session.queuedMessages.length === 1);
+		consumeQueued(session);
+		mainSays("main after");
 		// Passed to main, but its answer still streams: it stays held.
-		await until(() => heldTone(ctx) === "success");
+		expect(heldTone(ctx)).toBe("success");
 		expect(heldCard(ctx)).toContain("also add new arrivals");
 		pending.resolve(reply("<inject>Also add the new arrivals.</inject> Passing it on."));
 		await controller.flush();
@@ -1391,7 +1395,6 @@ describe("BtwController while working", () => {
 		expect(heldCard(ctx)).toBe("");
 		const [card] = transcriptCards(ctx, "also add new arrivals");
 		expect(card).toContain("Passed to the agent");
-		mainSays("main after");
 		const order = ctx.shell.transcript.blocks().map(block => {
 			const text = nodeText(block.node);
 			return ["main before", "also add new arrivals", "main after"].find(part => text.includes(part));
@@ -1400,6 +1403,64 @@ describe("BtwController while working", () => {
 		// The run's end places nothing twice.
 		controller.endWorkingSpan("finished");
 		expect(transcriptCards(ctx, "also add new arrivals")).toHaveLength(1);
+	});
+
+	it("with answer, holds a final-only request through admission until main takes it", async () => {
+		const gate = Promise.withResolvers<void>();
+		const prompt = mainPrompt(gate.promise);
+		const session = fakeSession(answering("<inject>Use blue.</inject> Done."), { prompt, isStreaming: true });
+		const ctx = makeCtx(session, { steeringAsideHold: "answer" });
+		const controller = track(new BtwController(ctx));
+
+		await controller.askWhileWorking(said("change the color"));
+		await until(() => prompt.mock.calls.length === 1);
+		expect(heldCard(ctx)).toContain("Done.");
+		gate.resolve();
+		await until(() => session.queuedMessages.length === 1);
+		expect(heldCard(ctx)).toContain("change the color");
+		consumeQueued(session);
+		expect(heldCard(ctx)).toBe("");
+		expect(transcriptCards(ctx, "change the color")).toEqual([expect.stringContaining("Passed to the agent")]);
+	});
+
+	it("with answer, releases a queued card after its verbatim fallback is admitted", async () => {
+		const { pending, turn } = held();
+		const gate = Promise.withResolvers<void>();
+		const prompt = mainPrompt(gate.promise);
+		const session = fakeSession(turn, { prompt, isStreaming: true });
+		const ctx = makeCtx(session, { steeringAsideHold: "answer" });
+		const controller = track(new BtwController(ctx));
+
+		await controller.askWhileWorking(said("first question"));
+		await controller.askWhileWorking(said("queued question"));
+		Object.assign(session, { model: undefined });
+		pending.resolve(reply("First answer."));
+		await until(() => prompt.mock.calls.length === 1);
+		expect(prompt.mock.calls[0]![0]).toBe("queued question");
+		expect(heldCard(ctx)).toContain("queued question");
+		gate.resolve();
+		await until(() => heldCard(ctx) === "");
+		expect(transcriptCards(ctx, "queued question")).toEqual([expect.stringContaining("Sent to the agent")]);
+	});
+
+	it("with answer, lets an aside and the following reply enter inline scrollback before run end", async () => {
+		const ctx = makeCtx(fakeSession(answering("Aside answer.")), { steeringAsideHold: "answer" });
+		const controller = track(new BtwController(ctx));
+		const term = createTestTerminal(() => ({}), { surface: ctx.shell.surface, rows: 12 });
+		try {
+			await controller.askWhileWorking(said("status question"));
+			await until(() => heldCard(ctx) === "");
+			term.render();
+			expect(term.screen().join("\n")).toContain("Aside answer.");
+			for (let i = 0; i < 25; i++) ctx.present(() => jsx("md", { text: `Following row ${i}.` }));
+			term.render();
+			const history = Bun.stripANSI(term.history().join("\n"));
+			expect(history).toContain("Aside answer.");
+			expect(history).toContain("Following row 0.");
+			expect(term.screen().join("\n")).toContain("Following row 24.");
+		} finally {
+			term.dispose();
+		}
 	});
 
 	it("places each answer back where its message was sent, in send order, ahead of what main said after", async () => {
@@ -1497,18 +1558,18 @@ describe("BtwController while working", () => {
 		pending.resolve(reply("Done."));
 	});
 
-	it("gives a run's messages back and drops its held card when main moves to another session mid-run", async () => {
-		const turn = vi.fn((_args: SpanTurnArgs) => Promise.withResolvers<TurnResult>().promise);
+	it.each(["run", "answer"] as const)("with %s, drops the old card when main changes session mid-run", async hold => {
+		const turn = hanging();
 		const prompt = mainPrompt();
-		const session = fakeSession(turn as unknown as Turn, { prompt, isStreaming: true });
-		const ctx = makeCtx(session);
+		const session = fakeSession(turn, { prompt, isStreaming: true });
+		const ctx = makeCtx(session, { steeringAsideHold: hold });
 		const composer = fakeComposer();
 		Object.assign(ctx, { composer });
 		const controller = track(new BtwController(ctx));
 
 		expect(await controller.askWhileWorking(said("rename the module"))).toBe(true);
 		await until(() => turn.mock.calls.length === 1);
-		(ctx as unknown as { setTestSessionId(id: string): void }).setTestSessionId("session-2");
+		ctx.setTestSessionId("session-2");
 		await controller.dispose();
 
 		expect(heldCard(ctx)).toBe("");

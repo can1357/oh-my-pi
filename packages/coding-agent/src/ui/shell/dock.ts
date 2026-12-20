@@ -18,7 +18,7 @@ export type DockSlot =
 	/** `!`/`$` runs started while the agent streams, until they move into the transcript. */
 	| "pendingShell"
 	| "pendingMessages"
-	/** The latest mid-turn /btw answer (`steeringTarget: aside`), held at the transcript's end until main yields. */
+	/** The latest mid-turn answer, pinned for the duration selected by `steeringAsideHold`. */
 	| "btwAside"
 	| "todo"
 	| "subagents"

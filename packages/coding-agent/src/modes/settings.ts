@@ -1284,7 +1284,7 @@ export const cfgSteeringAsideHold = register({
 		group: "Input",
 		label: "Aside Card Hold",
 		description:
-			"How long an aside's card stays at the transcript's end while the agent works: run holds it until the agent yields; answer moves it back where you sent it once its answer finishes and any request it passed reached the agent",
+			"With Steering Target set to aside, run pins the latest card until the agent finishes. Answer moves it back where you sent it once the reply and any delivery are complete.",
 	},
 });
 
