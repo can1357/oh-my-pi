@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added catalog policy rules for the built-in `antigravity` provider's model limits, modalities and thinking levels ([#23623](https://github.com/can1357/oh-my-pi/pull/23623) by [@itskaism](https://github.com/itskaism)).
+
 ## [19.8.6] - 2026-12-20
 
 ### Fixed
