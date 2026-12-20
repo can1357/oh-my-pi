@@ -19,7 +19,12 @@ import * as natives from "@oh-my-pi/pi-natives";
 import { getProjectDir, postmortem, setProjectDir, TempDir } from "@oh-my-pi/pi-utils";
 import { initTheme } from "../src/ui/theme/service";
 import { createModeTerminal } from "./helpers/mode-terminal";
-import { createTestSession, disposeTestSessions, onDispose, type TestSessionOptions } from "./helpers/t-agent-session-7";
+import {
+	createTestSession,
+	disposeTestSessions,
+	onDispose,
+	type TestSessionOptions,
+} from "./helpers/t-agent-session-7";
 
 describe("InteractiveMode restart", () => {
 	let tempDir: TempDir;
