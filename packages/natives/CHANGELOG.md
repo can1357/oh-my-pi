@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- `msysTmpAlias(path)` in `@oh-my-pi/pi-natives/path` returns the temp-dir path a POSIX `/tmp/x` names on Windows, the same one the embedded shell uses.
+
 ## [19.8.5] - 2026-12-20
 
 ### Fixed

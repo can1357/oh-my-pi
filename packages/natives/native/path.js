@@ -15,6 +15,12 @@ export function expandWindowsLongPath(path) {
 	return process.platform === "win32" ? nativePathFn("expandWindowsLongPath")(path) : path;
 }
 
+/** The temp-dir path the POSIX alias `/tmp/x` names on Windows, as the shell resolves it; `null` otherwise. Load the addon only for a single-slash path on Windows. */
+export function msysTmpAlias(path) {
+	if (process.platform !== "win32" || !path.startsWith("/") || path.startsWith("//")) return null;
+	return nativePathFn("msysTmpAlias")(path);
+}
+
 /** Get the existing Windows 8.3 spelling. Load the addon only on Windows; preserve paths on other platforms. */
 export function getWindowsShortPath(path) {
 	return process.platform === "win32" ? nativePathFn("getWindowsShortPath")(path) : path;

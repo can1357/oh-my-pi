@@ -59,17 +59,17 @@ impl GitRoot {
 ///
 /// - `/dev/null` → `NUL`;
 /// - `/c/x`, `/mnt/c/x` → `C:\x`;
-/// - `/tmp/x` → `x` under `temp`, `.` and `..` resolved as POSIX would;
+/// - `/tmp/x` → `x` under `temp` ([`tmp_alias_in`]);
 /// - `/<dir>/x` → `<root>\<dir>\x` for the first Git installation in `git` that
 ///   has the MSYS top-level directory `<dir>` ([`MOUNTS`]).
 ///
-/// A `//host/…` path is a UNC path, never an alias. `temp` is asked only for a
-/// `/tmp` path.
+/// A `//host/…` or `/\host\…` path is a UNC path, never an alias. `temp` is
+/// asked only for a `/tmp` path.
 pub fn native_in(path: &[u8], temp: impl FnOnce() -> PathBuf, git: &[GitRoot]) -> Option<PathBuf> {
 	if path == b"/dev/null" {
 		return Some(PathBuf::from("NUL"));
 	}
-	if path.starts_with(b"//") {
+	if is_unc(path) {
 		return None;
 	}
 	let text = std::str::from_utf8(path).ok()?;
@@ -81,14 +81,42 @@ pub fn native_in(path: &[u8], temp: impl FnOnce() -> PathBuf, git: &[GitRoot]) -
 			tail.split('/'),
 		));
 	}
-	let rest = text.strip_prefix('/')?;
-	let names = posix_names(rest)?;
-	let (&first, inner) = names.split_first()?;
-	if first == "tmp" {
-		return Some(windows_path(temp(), inner.iter().copied()));
+	if let Some(temp) = tmp_alias_in(path, temp) {
+		return Some(temp);
 	}
+	let names = posix_names(text.strip_prefix('/')?)?;
+	let first = *names.first()?;
 	let root = git.iter().find(|root| root.has_dir(first))?;
 	Some(windows_path(root.path.clone(), names.iter().copied()))
+}
+
+/// The path under `temp` the POSIX alias `/tmp/x` names, or `None` otherwise.
+///
+/// `.` and `..` resolve as POSIX would, so `/tmp/../x` is no alias; neither
+/// is a UNC path nor one with a name holding a colon (a drive or an NTFS
+/// stream). `temp` is asked only for a `/tmp` path.
+pub fn tmp_alias_in(path: &[u8], temp: impl FnOnce() -> PathBuf) -> Option<PathBuf> {
+	if is_unc(path) {
+		return None;
+	}
+	let names = posix_names(std::str::from_utf8(path).ok()?.strip_prefix('/')?)?;
+	let (&first, inner) = names.split_first()?;
+	(first == "tmp").then(|| windows_path(temp(), inner.iter().copied()))
+}
+
+/// [`tmp_alias_in`] with this process's temporary directory, the one the
+/// shell's `/tmp` names, so every tool resolves `/tmp` to the same place.
+#[cfg(windows)]
+pub fn tmp_alias(path: &[u8]) -> Option<PathBuf> {
+	if path.first() != Some(&b'/') {
+		return None;
+	}
+	tmp_alias_in(path, std::env::temp_dir)
+}
+
+/// Two leading separators of either kind name a UNC path on Windows.
+fn is_unc(path: &[u8]) -> bool {
+	path.starts_with(b"//") || path.starts_with(b"/\\")
 }
 
 /// [`native_in`] with this process's temporary directory and Git
@@ -276,6 +304,20 @@ mod tests {
 		assert_eq!(translate("/tmp/../tmp/f"), Some(Path::new("T").join("f")));
 		assert_eq!(translate("/tmp"), Some(PathBuf::from("T")));
 		assert_eq!(translate("/var/tmp"), None);
+		assert_eq!(translate("/tmpfoo/f"), None);
+		assert_eq!(translate("/tmp/../opt/f"), None);
+	}
+
+	#[test]
+	fn unc_and_colon_paths_are_no_tmp_alias() {
+		// Both separators spell a UNC root: `/\tmp\share` is `\\tmp\share`.
+		assert_eq!(translate("//tmp/share/f"), None);
+		assert_eq!(translate("/\\tmp\\share\\f"), None);
+		// An NTFS stream (or a drive) is never under the temp dir.
+		assert_eq!(translate("/tmp/f:stream"), None);
+		assert_eq!(tmp_alias_in(b"/\\tmp/f", || PathBuf::from("T")), None);
+		assert_eq!(tmp_alias_in(b"/tmp/f", || PathBuf::from("T")), Some(Path::new("T").join("f")));
+		assert_eq!(tmp_alias_in(b"/usr/bin", || PathBuf::from("T")), None);
 	}
 
 	#[test]

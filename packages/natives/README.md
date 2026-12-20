@@ -108,6 +108,10 @@ The addon loads only when a helper is called on Windows; other platforms preserv
 the input path without loading it. These helpers change long/8.3 spellings without
 resolving symlinks or junctions.
 
+`msysTmpAlias(path)` from the same module returns the system temp-dir path a
+POSIX `/tmp/x` names on Windows, as the embedded shell resolves it, and `null`
+for any other path or platform.
+
 ## Building
 
 ```bash

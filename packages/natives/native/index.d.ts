@@ -4408,6 +4408,12 @@ export interface MinimizerResult {
  */
 export declare function mmrRerankIndices(contents: Array<string>, scores: Float64Array, lambdaParam: number, topK: number): Uint32Array
 
+/**
+ * The path under the system temp directory that the POSIX alias `/tmp/x`
+ * names, as the shell resolves it; `null` for any other path or off Windows.
+ */
+export declare function msysTmpAlias(path: string): string | null
+
 /** Construction options for [`NativeOAuthCallback`]. */
 export interface NativeOAuthCallbackOptions {
   /** Custom URL scheme to register. */

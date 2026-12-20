@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- On Windows, `read`, `write`, `edit`, `grep`, and other file tools resolve `/tmp/...` to the system temp directory, the same place `bash` writes it, instead of a drive-root `C:\tmp` ([#23611](https://github.com/can1357/oh-my-pi/pull/23611) by [@c-w-z](https://github.com/c-w-z)).
+- On Windows, `read`, `write`, `edit`, `grep`, and other file tools resolve `/tmp/...` to the system temp directory, the same place `bash` writes it, instead of a drive-root `C:\tmp`; `bash` no longer treats a `/\host\share` UNC path as `/tmp` ([#23611](https://github.com/can1357/oh-my-pi/pull/23611) by [@c-w-z](https://github.com/c-w-z)).
 
 ## [19.8.6] - 2026-12-20
 
