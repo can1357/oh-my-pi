@@ -56,15 +56,40 @@ export function isFullyQualifiedPath(filePath: string, platform: NodeJS.Platform
 	return true;
 }
 
-/** Expands a leading `~` (`~`, `~/…`, `~\…`, `~name`) to `home`, the user's home directory by default. */
+/** Expands a leading `~` (`~`, `~/…`, `~\…`) to the home directory, without spawning a shell.
+ *
+ * - `~`, `~/…`, `~\…` resolve under `home`, the current user's home directory.
+ * - Anything starting `~name` (bare or `~user/…`) stays literal: it is usually
+ *   a filename (`~foo.txt`), and another user's home cannot be derived without
+ *   a user-database lookup, so it is never guessed.
+ * - Anything else (absolute, relative, empty) passes through unchanged.
+ */
 export function expandTilde(filePath: string, home?: string): string {
 	const h = home ?? os.homedir();
 	if (filePath === "~") return h;
 	if (filePath.startsWith("~/") || filePath.startsWith("~\\")) {
 		return h + filePath.slice(1);
 	}
-	if (filePath.startsWith("~")) {
-		return path.join(h, filePath.slice(1));
-	}
+	return filePath;
+}
+
+export interface ExpandTildeSlashOptions {
+	/** Also expand a lone `~` to home. Default false: only `~/` is expanded. */
+	bare?: boolean;
+}
+
+/** Strict subset of {@link expandTilde} for inputs where `~name` must stay
+ * literal (shell arguments, config file references, move destinations,
+ * interpreter paths, completion prefixes): expands only `~/…`, plus a lone
+ * `~` when `bare` is set. Never touches `~name`, `~user/`, or backslashes,
+ * and always normalizes the joined result.
+ */
+export function expandTildeSlash(
+	filePath: string,
+	home: string = os.homedir(),
+	options: ExpandTildeSlashOptions = {},
+): string {
+	if (filePath === "~") return options.bare ? home : filePath;
+	if (filePath.startsWith("~/")) return path.join(home, filePath.slice(2));
 	return filePath;
 }
