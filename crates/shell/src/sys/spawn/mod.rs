@@ -258,7 +258,7 @@ impl Shared {
 		let feed = if let Some(feed) = found {
 			feed
 		} else {
-			let feed = Arc::new(Feed::new(fd)?);
+			let feed = Feed::new(fd)?;
 			feeds.push(Arc::downgrade(&feed));
 			feed
 		};

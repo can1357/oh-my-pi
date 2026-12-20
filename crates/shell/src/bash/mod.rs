@@ -66,7 +66,10 @@ pub mod zshopt;
 pub mod pattern;
 pub mod syntax;
 
-pub(crate) use self::vm::{death_signal, decode_zsh_dollar_quote, exported_function_name};
+pub(crate) use self::{
+	fd::ReadAhead,
+	vm::{death_signal, decode_zsh_dollar_quote, exported_function_name},
+};
 /// zsh/newuser's startup check: the `newuser` scripts an interactive zsh
 /// sources after `/etc/zshenv` when the user has no startup files.
 pub use crate::bash::vm::newuser_startup_scripts;

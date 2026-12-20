@@ -29,8 +29,9 @@
 //!   would race the others for the same bytes and lose whatever it took into a
 //!   pipe its child never reads (`cat < <(…)` holds the procsub on fd 0 and fd
 //!   63; in `diff <(a) <(b)`, `b` inherits `a`'s fd 63). Every external holding
-//!   a feed advances it when polled. Bytes in a feed nobody consumed go back to
-//!   the engine object when its last external is done (see [`Feed`]).
+//!   a feed advances it when polled. On Linux, engine readers also read from
+//!   the feed before reading newer bytes from the engine object. Remaining
+//!   bytes return to the object when the last holder drops the feed.
 //! - **Duplex** (Unix, extra fds whose direction the spec does not say): one
 //!   end of a socket pair, pumped both ways.
 
@@ -40,9 +41,9 @@ pub(crate) mod os;
 use std::{
 	fs,
 	future::Future,
-	io,
+	io::{self, Read},
 	pin::Pin,
-	sync::Arc,
+	sync::{Arc, Weak},
 	task::{Context, Poll, Wake, Waker},
 };
 
@@ -50,7 +51,7 @@ use parking_lot::Mutex;
 
 use self::os::OsPipe;
 use crate::{
-	bash::{FdRef, File},
+	bash::{FdRef, File, ReadAhead},
 	sys::lifecycle::Tracker,
 };
 
@@ -419,23 +420,25 @@ impl Drop for Pumps {
 ///
 /// The `ExtProc` of every external holding a duplicate keeps the `Feed`
 /// alive and advances its pump when polled; the feed wakes every holder
-/// that polled it, so whichever runs next moves the bytes. When the last
-/// holder is dropped, the drop gives back what no child consumed at once,
-/// on the dropping thread, without waiting for any task: it closes our write
-/// end (the pipe's only one) first, so reading the child's end ends at end
-/// of file, then puts the bytes still in the OS pipe, followed by those the
-/// pump took from the engine object but had not written yet, in front of the
-/// object's unread data ([`FdRef::unread`]). `f(){ date; cat "$1"; }; f <(echo
-/// x)` and `exec 4< <(echo x); /bin/echo; read v <&4` then see `x`, as with
-/// bash's one kernel pipe. (A grandchild still holding the read end may race
-/// the drain for bytes, as two readers of one pipe do.)
+/// that polled it, so whichever runs next moves the bytes.
+///
+/// An engine reader takes bytes from the feed before advancing the source
+/// (Linux), so inheriting a descriptor does not take input away from a
+/// builtin that reads it.
+///
+/// The last holder to drop closes the pipe's writer, drains its unread
+/// bytes, and returns them and the pending chunk in order to the engine
+/// object. Any surviving grandchild can still race the drain for bytes.
 pub struct Feed {
 	/// The child's end.
 	read:   fs::File,
+	/// Our own non-blocking open of the pipe's read side, for engine reads;
+	/// `None` where the platform has none ([`os::feed_pipe`]).
+	back:   Option<fs::File>,
 	/// Engine object it is fed from (identity for sharing).
 	fd:     FdRef,
-	/// The pump. Holders poll it under the lock, which is never held across
-	/// a `Pending`.
+	/// The pump. Holders and engine reads take it under the lock, which is
+	/// never held across a `Pending`; it is taken before the engine object's.
 	state:  Mutex<FeedState>,
 	/// The holders' wakers, woken through `waker` (the one the engine object
 	/// and the OS side keep).
@@ -448,9 +451,25 @@ struct FeedState {
 	/// Our write end, the pipe's only one; `None` once the pump ended (the
 	/// children read end of file).
 	pipe:  Option<OsPipe>,
-	src:   End,
 	/// Bytes taken from the engine object, not written into the pipe yet.
 	chunk: Chunk,
+}
+
+/// A feed's engine object, read past its [`ReadAhead`] (the feed itself).
+struct Direct<'a>(&'a FdRef);
+
+impl PollIo for Direct<'_> {
+	fn poll_read(&mut self, cx: &mut Context<'_>, buf: &mut [u8]) -> Poll<io::Result<usize>> {
+		self.0.poll_read_direct(cx, buf)
+	}
+
+	fn poll_write(&mut self, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+		self.0.poll_write(cx, buf)
+	}
+
+	fn poll_flush(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+		self.0.poll_flush(cx)
+	}
 }
 
 /// Wakers of the holders of a feed: waking it wakes them all once.
@@ -484,22 +503,25 @@ impl Wake for Wakers {
 }
 
 impl Feed {
-	/// A feed of a new OS pipe, filled from `fd`.
-	pub fn new(fd: FdRef) -> io::Result<Self> {
-		let (pipe, read) = os::pipe(true)?;
+	/// A feed of a new OS pipe, filled from `fd`, and `fd`'s [`ReadAhead`]
+	/// where the platform can give bytes back while children hold the pipe.
+	pub fn new(fd: FdRef) -> io::Result<Arc<Self>> {
+		let (pipe, read, back) = os::feed_pipe()?;
 		let wakers = Arc::new(Wakers::default());
 		let waker = Waker::from(Arc::clone(&wakers));
-		Ok(Self {
+		let feed = Arc::new(Self {
 			read,
-			fd: fd.clone(),
-			state: Mutex::new(FeedState {
-				pipe:  Some(pipe),
-				src:   End::Fd(fd),
-				chunk: Chunk::new(),
-			}),
+			back,
+			fd,
+			state: Mutex::new(FeedState { pipe: Some(pipe), chunk: Chunk::new() }),
 			wakers,
 			waker,
-		})
+		});
+		if feed.back.is_some() {
+			let ahead: Weak<Self> = Arc::downgrade(&feed);
+			feed.fd.set_read_ahead(ahead);
+		}
+		Ok(feed)
 	}
 
 	/// Whether this feed is filled from the engine object `fd`.
@@ -517,15 +539,57 @@ impl Feed {
 		self.wakers.add(cx.waker());
 		let mut fcx = Context::from_waker(&self.waker);
 		let mut st = self.state.lock();
-		let FeedState { pipe, src, chunk } = &mut *st;
+		let FeedState { pipe, chunk } = &mut *st;
 		if let Some(p) = pipe
-			&& chunk.poll_copy(&mut fcx, src, p).is_ready()
+			&& chunk
+				.poll_copy(&mut fcx, &mut Direct(&self.fd), p)
+				.is_ready()
 		{
 			// End of the engine object (flushed): the children read end of
 			// file. A refused write cannot happen while `read` is open; any
 			// other failure keeps the unwritten bytes for the drop.
 			*pipe = None;
 		}
+	}
+}
+
+impl ReadAhead for Feed {
+	fn poll_read(
+		&self,
+		fd: &FdRef,
+		cx: &mut Context<'_>,
+		buf: &mut [u8],
+	) -> Poll<io::Result<usize>> {
+		let mut st = self.state.lock();
+		if let Some(mut reader) = self.back.as_ref() {
+			let chunk = &mut st.chunk;
+			if buf.is_empty() {
+				// Empty reads probe readiness without consuming input.
+				#[cfg(unix)]
+				if !chunk.pending().is_empty() || os::pipe_bytes(reader)? > 0 {
+					return Poll::Ready(Ok(0));
+				}
+			} else {
+				// Other readers can only take bytes while the pump is locked.
+				// Read from the OS pipe, then the chunk, then the source.
+				loop {
+					match reader.read(buf) {
+						Ok(0) => break,
+						Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
+						Err(err) if err.kind() == io::ErrorKind::Interrupted => {},
+						result => return Poll::Ready(result),
+					}
+				}
+				let pending = chunk.pending();
+				if !pending.is_empty() {
+					let n = buf.len().min(pending.len());
+					buf[..n].copy_from_slice(&pending[..n]);
+					chunk.start += n;
+					return Poll::Ready(Ok(n));
+				}
+			}
+		}
+		fd.poll_read_direct(cx, buf)
 	}
 }
 
@@ -541,6 +605,8 @@ impl Drop for Feed {
 			// An object that cannot take them back loses them.
 			let _ = self.fd.unread(&back);
 		}
+		// Engine reads wait for this: the bytes are back in front.
+		self.fd.clear_read_ahead(self);
 	}
 }
 

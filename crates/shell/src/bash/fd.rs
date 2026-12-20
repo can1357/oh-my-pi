@@ -4,7 +4,7 @@
 use std::{
 	fmt, io,
 	sync::{
-		Arc,
+		Arc, Weak,
 		atomic::{AtomicU8, Ordering},
 	},
 	task::{Context, Poll},
@@ -39,6 +39,20 @@ pub struct FdObj {
 	origin: FdOrigin,
 	/// [`FdFlags`] bits.
 	flags:  AtomicU8,
+	/// The host bridge reading this object ahead for externals, if any
+	/// ([`FdRef::set_read_ahead`]).
+	ahead:  Mutex<Option<Weak<dyn ReadAhead>>>,
+}
+
+/// A host bridge that reads an fd object ahead of a reader outside the
+/// engine.
+///
+/// Registered by the host while an external shares the stream, so engine
+/// reads see the bytes read ahead but not yet consumed by the external.
+pub(crate) trait ReadAhead: Send + Sync {
+	/// Read buffered bytes before reading the underlying object directly.
+	fn poll_read(&self, fd: &FdRef, cx: &mut Context<'_>, buf: &mut [u8])
+	-> Poll<io::Result<usize>>;
 }
 
 /// Per-descriptor flags of an fd object ([`FdRef::flags`]).
@@ -127,20 +141,21 @@ impl FdState {
 
 impl FdRef {
 	pub(crate) fn open(file: Box<dyn File>, origin: FdOrigin) -> Self {
+		Self::new(FdState::Open(file), origin, 0)
+	}
+
+	fn new(state: FdState, origin: FdOrigin, flags: u8) -> Self {
 		Self(Arc::new(FdObj {
-			state: Mutex::new(FdState::Open(file)),
+			state: Mutex::new(state),
 			origin,
-			flags: AtomicU8::new(0),
+			flags: AtomicU8::new(flags),
+			ahead: Mutex::new(None),
 		}))
 	}
 
 	/// An fd for an engine memory object.
 	pub(crate) fn mem(file: impl Into<MemFile>) -> Self {
-		Self(Arc::new(FdObj {
-			state:  Mutex::new(FdState::Mem(file.into())),
-			origin: FdOrigin::Mem,
-			flags:  AtomicU8::new(0),
-		}))
+		Self::new(FdState::Mem(file.into()), FdOrigin::Mem, 0)
 	}
 
 	/// Identity of the fd object (shared by every slot holding this handle).
@@ -166,15 +181,11 @@ impl FdRef {
 	}
 
 	pub(crate) fn closed() -> Self {
-		Self(Arc::new(FdObj {
-			state:  Mutex::new(FdState::Closed),
-			origin: FdOrigin::Closed,
-			flags:  AtomicU8::new(0),
-		}))
+		Self::new(FdState::Closed, FdOrigin::Closed, 0)
 	}
 
 	pub(crate) fn lost(origin: FdOrigin) -> Self {
-		Self(Arc::new(FdObj { state: Mutex::new(FdState::Lost), origin, flags: AtomicU8::new(0) }))
+		Self::new(FdState::Lost, origin, 0)
 	}
 
 	/// A handle that does not keep the object alive: whether some fd still
@@ -264,10 +275,52 @@ impl FdRef {
 	}
 
 	/// Read into `buf`; `Ok(0)` at end of file (also for closed or lost fds).
+	/// Goes through the object's [`ReadAhead`] while one is registered; one
+	/// being dropped is waited for (`Pending`, woken at once), as its drop
+	/// still gives back what it holds before it clears itself.
 	pub fn poll_read(&self, cx: &mut Context<'_>, buf: &mut [u8]) -> Poll<io::Result<usize>> {
+		let slot = self.0.ahead.lock();
+		let Some(ahead) = slot.as_ref() else {
+			// A feed must not take bytes between this check and the read.
+			return self.poll_read_direct(cx, buf);
+		};
+		let ahead = ahead.upgrade();
+		drop(slot);
+		if let Some(ahead) = ahead {
+			return ahead.poll_read(self, cx, buf);
+		}
+		cx.waker().wake_by_ref();
+		Poll::Pending
+	}
+
+	/// [`Self::poll_read`] past the object's [`ReadAhead`]: how the
+	/// read-ahead itself reads it.
+	pub(crate) fn poll_read_direct(
+		&self,
+		cx: &mut Context<'_>,
+		buf: &mut [u8],
+	) -> Poll<io::Result<usize>> {
 		match self.0.state.lock().file() {
 			Some(f) => f.poll_read(cx, buf),
 			None => Poll::Ready(Ok(0)),
+		}
+	}
+
+	/// Route every [`Self::poll_read`] of this object through `ahead`
+	/// (replacing an earlier one) until [`Self::clear_read_ahead`]; its drop
+	/// must call that.
+	pub(crate) fn set_read_ahead(&self, ahead: Weak<dyn ReadAhead>) {
+		*self.0.ahead.lock() = Some(ahead);
+	}
+
+	/// Stop routing reads through `ahead`, if it is the registered one.
+	pub(crate) fn clear_read_ahead(&self, ahead: &dyn ReadAhead) {
+		let mut slot = self.0.ahead.lock();
+		if slot
+			.as_ref()
+			.is_some_and(|w| std::ptr::addr_eq(w.as_ptr(), ahead))
+		{
+			*slot = None;
 		}
 	}
 
@@ -303,11 +356,7 @@ impl FdRef {
 			return self;
 		}
 		let origin = self.0.origin;
-		Self(Arc::new(FdObj {
-			state: Mutex::new(FdState::Tagged(Box::new(TaggedOutput { base: self, tag }))),
-			origin,
-			flags: AtomicU8::new(OUTPUT_TAGGED),
-		}))
+		Self::new(FdState::Tagged(Box::new(TaggedOutput { base: self, tag })), origin, OUTPUT_TAGGED)
 	}
 
 	fn is_tagged(&self) -> bool {

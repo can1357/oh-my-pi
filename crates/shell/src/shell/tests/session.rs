@@ -112,6 +112,26 @@ async fn builtins_read_process_substitution_fds() {
 	assert_eq!((result.exit_code, output.as_str()), (Some(0), "x\n1\nb\n"));
 }
 
+/// A `<(…)` inherits the pipeline's in-memory stdin, which the builtin `cmp`
+/// reads; the external in it (asleep, then not reading stdin) holds a feed
+/// of that pipe. The bytes the feed moved toward its OS pipe must reach
+/// `cmp`, in order: they were skipped, so `cmp` saw a difference (#23555).
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn process_substitution_external_leaves_stdin_to_the_builtin() {
+	let (result, output) = run_command_capture_within(
+		Duration::from_secs(10),
+		"seq 1 100000 | cmp - <(/bin/sh -c 'sleep 0.2; exec seq 1 100000') && echo same",
+		None,
+		None,
+		CancelToken::default(),
+	)
+	.await
+	.expect("the comparison finishes");
+
+	assert_eq!((result.exit_code, output.as_str()), (Some(0), "same\n"));
+}
+
 /// Every run reads through a cancellable filesystem, and its redirects must
 /// still open a FIFO as a blocking open does. A non-blocking open let a
 /// reader that reads the descriptor itself (an external `cat`, `$(< f)`)

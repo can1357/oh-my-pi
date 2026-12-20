@@ -5,6 +5,7 @@
 ### Fixed
 
 - Fixed `renderHtml` and `Reader` crashing or dropping text when emphasis tags are nested around a symbol, such as `Core<i><b>™</b></i> i9` ([#23479](https://github.com/can1357/oh-my-pi/issues/23479)).
+- Fixed the shell on Linux losing or reordering piped input when a builtin reads stdin while an external in a process substitution also inherits it, so `gzip -dc f | cmp - <(gzip -dc f)` reported a difference ([#23555](https://github.com/can1357/oh-my-pi/issues/23555)).
 
 ## [19.8.3] - 2026-12-19
 

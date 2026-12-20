@@ -30,6 +30,8 @@ use std::{
 #[cfg(windows)]
 pub use self::imp::PIPE_PREFIX;
 #[cfg(unix)]
+pub(super) use self::imp::pipe_bytes;
+#[cfg(unix)]
 pub use self::imp::socket_pair;
 pub use self::imp::{OsPipe, Timer, reclaim};
 
@@ -37,6 +39,18 @@ pub use self::imp::{OsPipe, Timer, reclaim};
 /// = the child reads).
 pub fn pipe(child_reads: bool) -> io::Result<(OsPipe, fs::File)> {
 	imp::pipe(child_reads)
+}
+
+/// A pipe for a feed the child reads: our end, the child's end, and our own
+/// non-blocking open of the read side, through which the feed takes back
+/// bytes no child read without touching the child's open file description
+/// (whose blocking mode the child relies on). Only Linux can open a second
+/// description of an anonymous pipe (through `/proc/self/fd`); elsewhere, or
+/// without `/proc`, the third end is `None`. A FIFO would give one anywhere,
+/// but opening it by path (`cat /dev/fd/63`) once its writer is gone waits
+/// for a writer that never comes, where a pipe reads end of file.
+pub fn feed_pipe() -> io::Result<(OsPipe, fs::File, Option<fs::File>)> {
+	imp::feed_pipe()
 }
 
 /// A named pipe the child opens by path (a process substitution's
@@ -173,6 +187,32 @@ mod imp {
 		Ok((OsPipe(UnixEnd::new(ours)?), fs::File::from(theirs)))
 	}
 
+	pub fn feed_pipe() -> io::Result<(OsPipe, fs::File, Option<fs::File>)> {
+		let (ours, child) = pipe(true)?;
+		let back = second_reader(&child);
+		Ok((ours, child, back))
+	}
+
+	/// A non-blocking open file description of its own on the pipe `read`
+	/// is the read end of.
+	#[cfg(any(target_os = "linux", target_os = "android"))]
+	fn second_reader(read: &fs::File) -> Option<fs::File> {
+		use std::os::unix::fs::OpenOptionsExt;
+
+		fs::OpenOptions::new()
+			.read(true)
+			.custom_flags(libc::O_NONBLOCK)
+			.open(format!("/proc/self/fd/{}", read.as_raw_fd()))
+			.ok()
+	}
+
+	/// None: `/dev/fd/N` duplicates the descriptor, sharing its open file
+	/// description.
+	#[cfg(not(any(target_os = "linux", target_os = "android")))]
+	fn second_reader(_read: &fs::File) -> Option<fs::File> {
+		None
+	}
+
 	/// A socket pair for a duplex pump: our end, and the child's.
 	pub fn socket_pair() -> io::Result<(OsPipe, fs::File)> {
 		let (ours, theirs) = std::os::unix::net::UnixStream::pair()?;
@@ -228,14 +268,19 @@ mod imp {
 		}
 
 		pub fn available(&self) -> io::Result<usize> {
-			let mut n: libc::c_int = 0;
-			// SAFETY: FIONREAD stores the byte count into `n` for our open
-			// descriptor.
-			if unsafe { libc::ioctl(self.file.as_raw_fd(), libc::FIONREAD as _, &raw mut n) } < 0 {
-				return Err(io::Error::last_os_error());
-			}
-			Ok(usize::try_from(n).unwrap_or(0))
+			pipe_bytes(&self.file)
 		}
+	}
+
+	/// Bytes currently queued in the pipe, without consuming input.
+	pub fn pipe_bytes(file: &fs::File) -> io::Result<usize> {
+		let mut n: libc::c_int = 0;
+		// SAFETY: FIONREAD stores the byte count into `n` for our open
+		// descriptor.
+		if unsafe { libc::ioctl(file.as_raw_fd(), libc::FIONREAD as _, &raw mut n) } < 0 {
+			return Err(io::Error::last_os_error());
+		}
+		Ok(usize::try_from(n).unwrap_or(0))
 	}
 
 	/// What a feed's pipe still holds, read through the child's end `read`
@@ -573,6 +618,10 @@ mod imp {
 			CreateFileW(wide.as_ptr(), desired, 0, ptr::null(), OPEN_EXISTING, 0, ptr::null_mut())
 		})?;
 		Ok((OsPipe(WinPipe::End(WinEnd::new(server)?)), fs::File::from(client)))
+	}
+
+	pub fn feed_pipe() -> io::Result<(OsPipe, fs::File, Option<fs::File>)> {
+		pipe(true).map(|(ours, child)| (ours, child, None))
 	}
 
 	pub fn named_pipe(child_reads: bool) -> io::Result<(OsPipe, String)> {
