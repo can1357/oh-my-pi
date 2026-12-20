@@ -3884,13 +3884,16 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					chainPrimary: primary !== undefined && candidate.raw === primary,
 				}));
 			};
-			const expandedModelPatterns = deferredModelPatterns.flatMap<DeferredPattern>(pattern => {
-				// A comma list of selectors resolves as it did before this change: the loop takes the first selector
-				// that names a model it may start on, so a later selector the user listed serves where an earlier one
-				// matches only a keyless copy. The refusal, and the chain that stands in for a refused selector, apply
-				// to a single selector, and to a role, whose own patterns may be a list.
-				const listed = pattern.split(",").filter(selector => selector.trim()).length > 1;
-				return pattern.split(",").flatMap<DeferredPattern>(selector => {
+			// A list of selectors resolves as it did before this change: the loop takes the first selector that names a
+			// model it may start on, so a later selector the user listed serves where an earlier one matches only a
+			// keyless copy. A list arrives as one comma value (`--model a,b`) or as several entries (`--models a,b`,
+			// which the flag parser splits, and a subagent's model list), so it is counted over every entry. The
+			// refusal, and the chain that stands in for a refused selector, apply to a single selector and to a role,
+			// whose own patterns may be a list.
+			const listed =
+				deferredModelPatterns.flatMap(pattern => pattern.split(",")).filter(selector => selector.trim()).length > 1;
+			const expandedModelPatterns = deferredModelPatterns.flatMap<DeferredPattern>(pattern =>
+				pattern.split(",").flatMap<DeferredPattern>(selector => {
 					const trimmedSelector = selector.trim();
 					if (!trimmedSelector) return [];
 					const resolved = resolveCliModel({
@@ -3994,8 +3997,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 						retryFallback: undefined,
 						listed,
 					}));
-				});
-			});
+				}),
+			);
 			const resolutionModels = expandedModelPatterns.some(
 				({ pattern }) => parseModelPattern(pattern, availableModels, matchPreferences).model,
 			)

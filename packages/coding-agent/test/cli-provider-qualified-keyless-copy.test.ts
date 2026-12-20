@@ -1,12 +1,15 @@
 import { afterAll, afterEach, beforeAll, describe, expect, test, vi } from "bun:test";
 import * as fs from "node:fs/promises";
+import { authProviders } from "@oh-my-pi/pi-catalog/compat/auth";
+import { providerEntries } from "@oh-my-pi/pi-catalog/compat/providers";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
+import { getEnvApiKey, getEnvApiKeyName, listProvidersWithEnvKey } from "@oh-my-pi/pi-ai/env-api-key";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { parseArgs } from "@oh-my-pi/pi-coding-agent/cli/args";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { formatModelString, parseModelPattern } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { buildSessionOptions } from "@oh-my-pi/pi-coding-agent/main";
+import { buildSessionOptions, resolveScopedModels } from "@oh-my-pi/pi-coding-agent/main";
 import * as sdkModule from "@oh-my-pi/pi-coding-agent/sdk";
 import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -15,6 +18,23 @@ import { Snowflake, TempDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 import { mockSchedulerWaitWithClock } from "./helpers/mock-scheduler-clock";
 import { executorOptions } from "./helpers/ucodingagen9";
+
+/**
+ * Every environment variable omp reads a provider credential from, by its own tables: each catalog provider's `env`
+ * (and its discovery's), each auth policy's `env` and its OAuth bearer variables, and the single variable behind each
+ * env-key fallback. A name-suffix filter would miss `AWS_BEARER_TOKEN_BEDROCK`.
+ */
+const providerCredentialEnv = new Set<string>([
+	...Object.values(providerEntries()).flatMap(entry => [
+		...(entry.envVars ?? []),
+		...(entry.discovery?.envVars ?? []),
+	]),
+	...authProviders().flatMap(policy => [
+		...(policy.env && "vars" in policy.env ? policy.env.vars : []),
+		...(policy.oauthTokenEnv ?? []),
+	]),
+	...listProvidersWithEnvKey().flatMap(provider => getEnvApiKeyName(provider) ?? []),
+]);
 
 // `openai/gpt-4o-search-preview` names openai, whose catalog lacks that id, while keyless aggregators (kilo, nanogpt)
 // list a flat id spelled exactly that. With openai keyed, the session must not start on an aggregator's copy it has no
@@ -30,12 +50,12 @@ describe("--model provider/id whose only match is a keyless aggregator's flat id
 	const hiddenEnv = new Map<string, string>();
 
 	beforeAll(() => {
-		for (const [name, value] of Object.entries(process.env)) {
-			if (/(API_KEY|AUTH_TOKEN|ACCESS_TOKEN|OAUTH|_TOKEN|CREDENTIALS)$/.test(name) && value !== undefined) {
-				hiddenEnv.set(name, value);
-				delete process.env[name];
-				delete Bun.env[name];
-			}
+		for (const name of providerCredentialEnv) {
+			const value = process.env[name] ?? Bun.env[name];
+			if (value === undefined) continue;
+			hiddenEnv.set(name, value);
+			delete process.env[name];
+			delete Bun.env[name];
 		}
 	});
 
@@ -52,13 +72,14 @@ describe("--model provider/id whose only match is a keyless aggregator's flat id
 	});
 
 	/**
-	 * A real `--model <model>` launch (`buildSessionOptions`, then `createAgentSession`) with `openai` keyed (unless
-	 * `openaiKeyless`), plus the providers in `keyed`, `config` in the settings, the flags in `args` and the `modelsYml`
-	 * file; then one prompt, where `failing` answers 429. The launch's exit, or where the session starts (with `level`,
-	 * at what level), its notice, each request and the prompt's error.
+	 * A real launch (`buildSessionOptions`, then `createAgentSession`) with `--model <model>` (none where `model` is
+	 * undefined), `openai` keyed (unless `openaiKeyless`), plus the providers in `keyed`, `config` in the settings, the
+	 * flags in `args` and the `modelsYml` file; with `scoped`, `--models` resolves through `resolveScopedModels`, as
+	 * `main` runs it. Then one prompt, where `failing` answers 429. The launch's exit, or where the session starts (with
+	 * `level`, at what level), its notice, each request and the prompt's error.
 	 */
 	async function launch(
-		model: string,
+		model: string | undefined,
 		config: Record<string, unknown> = {},
 		setup: {
 			keyed?: string[];
@@ -66,7 +87,10 @@ describe("--model provider/id whose only match is a keyless aggregator's flat id
 			failing?: string;
 			level?: boolean;
 			openaiLists?: string[];
+			/** A provider's model listing: requests under `baseUrl` answer with `ids`. */
+			listing?: { baseUrl: string; ids: string[] };
 			args?: string[];
+			scoped?: boolean;
 			modelsYml?: string;
 			/** Registers providers on the registry before the launch. */
 			register?: (registry: ModelRegistry) => void;
@@ -89,6 +113,12 @@ describe("--model provider/id whose only match is a keyless aggregator's flat id
 						data: setup.openaiLists.map(id => ({ id, object: "model", owned_by: "openai" })),
 					});
 				}
+				if (setup.listing && url.startsWith(setup.listing.baseUrl) && url.includes("/models")) {
+					return Response.json({
+						object: "list",
+						data: setup.listing.ids.map(id => ({ id, object: "model", owned_by: "planted" })),
+					});
+				}
 				return new Response("", { status: 404 });
 			},
 		});
@@ -104,9 +134,11 @@ describe("--model provider/id whose only match is a keyless aggregator's flat id
 				throw new Error(`buildSessionOptions exited with ${code}`);
 			});
 			vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+			const parsed = parseArgs([...(setup.args ?? []), ...(model === undefined ? [] : ["--model", model])]);
+			const scopedModels = setup.scoped ? await resolveScopedModels(parsed, registry, settings) : [];
 			const launched = await buildSessionOptions(
-				parseArgs([...(setup.args ?? []), "--model", model]),
-				[],
+				parsed,
+				scopedModels,
 				SessionManager.inMemory(),
 				registry,
 				settings,
@@ -342,17 +374,19 @@ describe("--model provider/id whose only match is a keyless aggregator's flat id
 
 	// A comma list of selectors resolves as it did before this change: the first selector that names a model the
 	// session may start on wins, so a later selector the user listed serves where an earlier one matches only a
-	// keyless copy. Opus's four configurations, which each start on the listed `openai/gpt-4o`. With no chain at all
-	// there is nothing to stand in for the refused selector, so that row is the control: it holds on both sides.
-	test.each([
-		{ name: "no chain (control)", config: {} as Record<string, unknown> },
+	// keyless copy. In each of these four chain setups the list starts on the listed `openai/gpt-4o`. With no chain
+	// at all there is nothing to stand in for the refused selector, so for these `--model` rows that one is the
+	// control: it holds on both sides.
+	const listChains = [
+		{ name: "no chain", config: {} as Record<string, unknown> },
 		{
 			name: "a default chain under modelRoles.default",
 			config: { modelRoles: { default: gpt4oMini }, "retry.fallbackChains": { default: ["openai/gpt-5"] } },
 		},
 		{ name: "the selector's own chain", config: { "retry.fallbackChains": { [requested]: ["openai/gpt-5"] } } },
 		{ name: "an openai/* chain", config: { "retry.fallbackChains": { "openai/*": [gpt4oMini] } } },
-	])("a list whose first selector is refused starts on the next one: $name", async ({ config }) => {
+	];
+	test.each(listChains)("a list whose first selector is refused starts on the next one: $name", async ({ config }) => {
 		expect(await launch(`${requested},${gpt4o}`, config)).toEqual({ start: gpt4o, requests: [gpt4o] });
 	});
 
@@ -364,6 +398,56 @@ describe("--model provider/id whose only match is a keyless aggregator's flat id
 			start: "openrouter/openai/gpt-audio",
 			requests: [],
 			error: "No API key found for openrouter.",
+		});
+	});
+
+	// `--models a,b` reaches the session as a list too, split by the flag parser into separate entries, with no
+	// `--model`, as `main` runs it (`resolveScopedModels`). Every selector refused: the session starts on the first
+	// copy, as before this change, and the missing-key walk at the first prompt goes on from that copy's own selector.
+	test.each(listChains)("--models with two refused selectors resolves as before: $name", async ({ config }) => {
+		const listed = await launch(undefined, config, {
+			args: ["--models", `openai/gpt-audio,${requested}`],
+			scoped: true,
+		});
+		const defaultRole = "modelRoles" in config;
+		expect(listed).toEqual({
+			start: "openrouter/openai/gpt-audio",
+			requests: defaultRole ? [gpt4oMini] : [],
+			...(defaultRole ? {} : { error: "No API key found for openrouter." }),
+		});
+	});
+
+	// Control: `--models` with one selector is a single selector, refused, and its chain serves.
+	test("--models with one refused selector serves its chain (control)", async () => {
+		const config = { "retry.fallbackChains": { [requested]: [gpt4o] } };
+		expect(await launch(undefined, config, { args: ["--models", requested], scoped: true })).toEqual({
+			start: gpt4o,
+			notice: served(gpt4o, requested),
+			requests: [gpt4o],
+		});
+	});
+
+	// A deliberate difference from main: a list naming `@review`, whose model is refused, beside a selector on a
+	// provider whose catalog has not loaded yet. Main resolves `@review` to Kilo's copy at once, so it never loads
+	// that catalog, and the prompt fails on Kilo's missing key. Here the refusal leaves nothing resolved, so the
+	// session loads that catalog and starts on the user's own second selector, which works.
+	test("@review beside a selector of a provider not loaded yet starts on that selector", async () => {
+		const coldYml = [
+			"providers:",
+			"  review-cold:",
+			"    baseUrl: https://review-cold.invalid/v1",
+			"    apiKey: REVIEW_COLD_PLANTED_KEY",
+			"    api: openai-completions",
+			"    discovery:",
+			"      type: openai-models-list",
+			"",
+		].join("\n");
+		const cold = "review-cold/review-cold-model";
+		const listing = { baseUrl: "https://review-cold.invalid/", ids: ["review-cold-model"] };
+		const config = { modelRoles: { review: requested } };
+		expect(await launch(`@review,${cold}`, config, { modelsYml: coldYml, listing })).toEqual({
+			start: cold,
+			requests: [cold],
 		});
 	});
 
@@ -605,9 +689,12 @@ describe("--model provider/id whose only match is a keyless aggregator's flat id
 		});
 	});
 
-	// A real spawn (`runSubprocess`, with the real `createAgentSession`) whose model is refused and whose chain is
-	// empty runs on its parent's model, and its notice names the refused copy.
-	test("a task spawn whose model is refused, with no chain, runs on its parent's model", async () => {
+	/**
+	 * A real spawn (`runSubprocess`, with the real `createAgentSession`) of a subagent with `modelOverride`, its parent
+	 * on `openai/gpt-4o`, `openai` keyed and `config` in the settings: its exit code, its output, and where each session
+	 * it created started, with that session's notice.
+	 */
+	async function spawn(modelOverride: string[], config: Record<string, unknown> = {}) {
 		const auth = createInMemoryAuthStorage();
 		auth.keys.setRuntime("openai", "test-key");
 		const name = `spawn-${Snowflake.next()}`;
@@ -635,20 +722,52 @@ describe("--model provider/id whose only match is a keyless aggregator's flat id
 			const result = await runSubprocess(
 				executorOptions({
 					cwd: dir,
-					modelOverride: [requested],
+					modelOverride,
 					parentActiveModelPattern: gpt4o,
-					settings: Settings.isolated({}),
+					settings: Settings.isolated(config),
 					modelRegistry: registry,
 					authStorage: auth,
 				}),
 			);
-			expect({ exitCode: result.exitCode, output: result.output, started }).toEqual({
-				exitCode: 0,
-				output: "done",
-				started: [{ start: gpt4o, notice: `${refusal}. Using parent model ${gpt4o}` }],
-			});
+			return { exitCode: result.exitCode, output: result.output, started };
 		} finally {
 			auth.close();
 		}
+	}
+
+	// A subagent whose model is refused and whose chain is empty runs on its parent's model, and its notice names the
+	// refused copy.
+	test("a task spawn whose model is refused, with no chain, runs on its parent's model", async () => {
+		expect(await spawn([requested])).toEqual({
+			exitCode: 0,
+			output: "done",
+			started: [{ start: gpt4o, notice: `${refusal}. Using parent model ${gpt4o}` }],
+		});
+	});
+
+	// A subagent's model list is a list too: with every selector refused it resolves as before this change, whatever
+	// the chains say, and runs on its parent's model.
+	test.each([
+		{ name: "no chain", config: {} as Record<string, unknown> },
+		{
+			name: "the selectors' own chains",
+			config: { "retry.fallbackChains": { "openai/gpt-audio": ["openai/o4-mini"], [requested]: ["openai/gpt-5"] } },
+		},
+		{ name: "an openai/* chain", config: { "retry.fallbackChains": { "openai/*": [gpt4oMini] } } },
+	])("a task spawn with two refused models runs on its parent's model, as before: $name", async ({ config }) => {
+		expect(await spawn(["openai/gpt-audio", requested], config)).toEqual({
+			exitCode: 0,
+			output: "done",
+			started: [{ start: gpt4o, notice: undefined }],
+		});
+	});
+
+	// The fixture hides every provider credential variable omp reads, by omp's own tables, so no ambient key decides a
+	// case. A name-suffix filter leaves `AWS_BEARER_TOKEN_BEDROCK`, which keys Amazon Bedrock.
+	test("the fixture hides every provider credential variable omp reads", () => {
+		const visible = [...providerCredentialEnv].filter(
+			name => process.env[name] !== undefined || Bun.env[name] !== undefined,
+		);
+		expect({ visible, kilo: getEnvApiKey("kilo") }).toEqual({ visible: [], kilo: undefined });
 	});
 });
