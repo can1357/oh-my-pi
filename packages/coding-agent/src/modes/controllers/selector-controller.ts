@@ -39,6 +39,7 @@ import type { ModelSpeed } from "../../config/service-tier";
 import { configuredProviderIconValue, saveProviderIcon } from "../../config/provider-icons";
 import { settings } from "../../config/settings";
 import { createSettingsHost } from "../../config/settings-ui";
+import { ensureBuiltinProvider } from "../../extensibility/extensions/builtin";
 import { createPluginSettingsHost } from "../../extensibility/plugins/settings-host";
 import { clearPluginRootsAndCaches, resolveActiveProjectRegistryPath } from "../../discovery/helpers";
 import {
@@ -2528,6 +2529,7 @@ export class SelectorController {
 		);
 		const handle = this.ctx.showEditorAreaDialog(() => LoginDialog({ state: dialog }));
 		try {
+			ensureBuiltinProvider(this.ctx.session.modelRegistry, providerId);
 			const identity = await this.ctx.session.modelRegistry.authStorage.oauth.login(providerId, {
 				signal: dialog.signal,
 				onBrowserSession: captureBrowserSession,

@@ -1,17 +1,10 @@
-import * as fs from "node:fs";
-import { join } from "node:path";
+import * as fs from "node:fs/promises";
+import * as path from "node:path";
 import { expect, test } from "bun:test";
 import { AuthStorage, Effort } from "@oh-my-pi/pi-ai";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { parseAgyModelList } from "../src/antigravity/catalog";
 import { agyEnv } from "../src/antigravity/cli";
-import {
-	clearTodoMirror,
-	mapNativeCall,
-	readSubagentTranscript,
-	recordTodoApplied,
-	translateTodoSteps,
-} from "../src/antigravity/stream";
 import { parseUsageGroups, usageCandidate, usageReport } from "../src/antigravity/usage";
 import { ModelRegistry } from "../src/config/model-registry";
 import { resetSettingsForTest, Settings } from "../src/config/settings";
@@ -41,17 +34,17 @@ test("the bundled Antigravity extension registers its native provider for CLI re
 	}
 });
 
-test("completes a CLI-path request without a prior AgentSession prompt hook", async () => {
+test("uses the explicit CLI cwd and binds each SDK request to its own root or child", async () => {
 	await using tmp = await TempDir.create("antigravity-cli-probe-");
 	const accountId = "abcdefabcdefabcdefabcdef";
-	const home = join(tmp.path(), "home");
-	const accountHome = join(home, ".gemini", "antigravity-accounts", accountId);
-	fs.mkdirSync(accountHome, { recursive: true });
+	const home = tmp.join("home");
+	const accountHome = path.join(home, ".gemini", "antigravity-accounts", accountId);
+	await fs.mkdir(accountHome, { recursive: true });
 	await Bun.write(
-		join(home, ".gemini", "antigravity-accounts", "accounts.json"),
+		path.join(home, ".gemini", "antigravity-accounts", "accounts.json"),
 		`${JSON.stringify([{ id: accountId, email: "probe@example.com", home: accountHome }])}\n`,
 	);
-	const fakeAgy = join(tmp.path(), "fake-agy.ts");
+	const fakeAgy = tmp.join("fake-agy.ts");
 	await Bun.write(
 		fakeAgy,
 		`#!/usr/bin/env bun
@@ -66,16 +59,16 @@ if (args[0] === "usage") {
 }
 const input = await Bun.stdin.text();
 const sawSystem = input.includes("System prompt");
-const text = "CLI_OK:" + sawSystem;
+const text = input.includes("session_owner") ? process.cwd().split(/[\\\\/]/).at(-1) : "CLI_OK:" + sawSystem;
 process.stdout.write(JSON.stringify({ event: "init", conversation_id: "11111111-1111-4111-8111-111111111111" }) + "\\n");
 process.stdout.write(JSON.stringify({ event: "step_update", step_update: { step_type: "agent_response", state: "DONE", text_delta: text } }) + "\\n");
 process.stdout.write(JSON.stringify({ event: "result", result: { status: "SUCCESS", conversation_id: "11111111-1111-4111-8111-111111111111", response: text, stop_reason: "end_turn", usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2 } } }) + "\\n");
 `,
 	);
-	fs.chmodSync(fakeAgy, 0o755);
-	const probe = join(import.meta.dir, "fixtures", "antigravity-cli-probe.ts");
+	await fs.chmod(fakeAgy, 0o755);
+	const probe = path.join(import.meta.dir, "fixtures", "antigravity-cli-probe.ts");
 	const child = Bun.spawn(["bun", probe], {
-		cwd: join(import.meta.dir, ".."),
+		cwd: path.join(import.meta.dir, ".."),
 		env: { ...process.env, HOME: home, AGY_BIN: fakeAgy },
 		stdout: "pipe",
 		stderr: "pipe",
@@ -85,8 +78,14 @@ process.stdout.write(JSON.stringify({ event: "result", result: { status: "SUCCES
 		Bun.readableStreamToText(child.stdout as ReadableStream<Uint8Array>),
 		Bun.readableStreamToText(child.stderr as ReadableStream<Uint8Array>),
 	]);
-	expect({ code, stderr }).toMatchObject({ code: 0 });
+	if (code !== 0) throw new Error(`Antigravity CLI probe exited with ${code}: ${stderr}`);
 	expect(stdout).toContain("TEXT:CLI_OK:true");
+	expect(JSON.parse(stdout.trim().split("\n").at(-1)!)).toEqual([
+		"parent-root",
+		"child-root",
+		"parent-root",
+		expect.stringContaining("session mismatch"),
+	]);
 });
 
 test("isolates agy subprocess credentials with file-only auth", () => {
@@ -96,36 +95,45 @@ test("isolates agy subprocess credentials with file-only auth", () => {
 	});
 });
 
-test("leaves a deferred write unchanged until the host approves it", async () => {
+test("only the host executes approved writes; simultaneous sessions and images stay isolated", async () => {
 	await using tmp = await TempDir.create("antigravity-write-gate-");
-	const fakeAgy = join(tmp.path(), "fake-agy.ts");
+	const id = "abcdefabcdefabcdefabcdef";
+	const home = tmp.join("home");
 	await Bun.write(
-		fakeAgy,
-		`#!/usr/bin/env bun
-await Bun.stdin.text();
-process.stdout.write(JSON.stringify({ event: "init", conversation_id: "22222222-2222-4222-8222-222222222222" }) + "\\n");
-process.stdout.write(JSON.stringify({ event: "step_update", step_update: { step_type: "tool", state: "ACTIVE", step_index: 1, tool_name: "write_file", tool_info: { parameters: { Path: "written.txt" } } } }) + "\\n");
-process.kill(process.pid, "SIGSTOP");
-await Bun.write("written.txt", "WRITTEN");
-process.stdout.write(JSON.stringify({ event: "step_update", step_update: { step_type: "tool", state: "DONE", step_index: 1, tool_name: "write_file", tool_info: { output: "ok" } } }) + "\\n");
-process.stdout.write(JSON.stringify({ event: "result", result: { status: "SUCCESS", conversation_id: "22222222-2222-4222-8222-222222222222", response: "DONE", stop_reason: "end_turn" } }) + "\\n");
-`,
+		path.join(home, ".gemini", "antigravity-accounts", "accounts.json"),
+		JSON.stringify([{ id, email: "probe@example.com" }]),
 	);
-	fs.chmodSync(fakeAgy, 0o755);
-	const probe = join(import.meta.dir, "fixtures", "antigravity-write-gate-probe.ts");
-	const child = Bun.spawn(["bun", probe], {
+	const fixture = path.join(import.meta.dir, "fixtures");
+	const child = Bun.spawn(["bun", path.join(fixture, "antigravity-write-gate-probe.ts")], {
 		cwd: tmp.path(),
-		env: { ...process.env, HOME: join(tmp.path(), "home"), AGY_BIN: fakeAgy },
+		env: { ...process.env, HOME: home, AGY_BIN: path.join(fixture, "antigravity-print.ts") },
 		stdout: "pipe",
 		stderr: "pipe",
+		timeout: 4500,
 	});
 	const [code, stdout, stderr] = await Promise.all([
 		child.exited,
-		Bun.readableStreamToText(child.stdout as ReadableStream<Uint8Array>),
-		Bun.readableStreamToText(child.stderr as ReadableStream<Uint8Array>),
+		Bun.readableStreamToText(child.stdout),
+		Bun.readableStreamToText(child.stderr),
 	]);
-	expect({ code, stderr }).toMatchObject({ code: 0 });
-	expect(JSON.parse(stdout)).toEqual({ deniedExists: false, approved: true, tool: "write" });
+	if (code !== 0) throw new Error(`Antigravity probe exited with ${code}: ${stderr}`);
+	expect(JSON.parse(stdout)).toEqual({
+		denied: { decisions: 1, preexisting: false, executions: 0, contents: null, response: "denied:denied:resumed" },
+		approved: {
+			decisions: 1,
+			preexisting: false,
+			executions: 1,
+			contents: "HOST_WRITE",
+			response: "granted:written:resumed",
+		},
+		noOwner: expect.stringContaining("working directory"),
+		readonly: [expect.objectContaining({ type: "text", text: "READ_ONLY" })],
+		unexpected: expect.stringContaining("unexpected native tool"),
+		imageSize: "1x1",
+		tokens: 5,
+		conflict: expect.stringContaining("already running"),
+		independent: "two",
+	});
 });
 
 test("parses the live agy roster into effort-capable model families and drops images", () => {
@@ -201,144 +209,4 @@ test("normalizes agy usage groups into account-scoped limits and ranks by usable
 	expect(geminiWithoutGroup.available).toBe(true);
 	expect(geminiWithoutGroup.expiresAt).toBeUndefined();
 	expect(parseUsageGroups(JSON.stringify({ ...payload, status: "ERROR" }))).toBeNull();
-});
-
-test("reads a live subagent transcript until the child reaches its terminal response", async () => {
-	await using tmp = await TempDir.create("antigravity-transcript-");
-	const file = tmp.join("transcript.jsonl");
-	const system = { step_index: 0, source: "SYSTEM", type: "SYSTEM_MESSAGE", status: "DONE", content: "ignore me" };
-	const sent = {
-		step_index: 1,
-		source: "MODEL",
-		type: "PLANNER_RESPONSE",
-		status: "DONE",
-		model: "gemini-4-carbon-medium",
-		input_tokens: 100,
-		output_tokens: 20,
-		content: "",
-		tool_calls: [{ name: "send_message", args: { Message: '"SENT_RESULT"', Recipient: '"parent"' } }],
-	};
-	const confirmation = {
-		step_index: 2,
-		source: "MODEL",
-		type: "GENERIC",
-		status: "DONE",
-		content: 'Created At: now\nMessage sent to "parent".',
-	};
-	const final = {
-		step_index: 3,
-		source: "MODEL",
-		type: "PLANNER_RESPONSE",
-		status: "DONE",
-		model: "gemini-4-carbon-medium",
-		input_tokens: 30,
-		output_tokens: 5,
-		content: "FINAL_CHILD",
-		tool_calls: null,
-	};
-	await Bun.write(file, `${[system, sent, confirmation].map(row => JSON.stringify(row)).join("\n")}\n`);
-	const live = readSubagentTranscript([file], "fallback");
-	expect(live.terminal).toBe(false);
-	expect(live.sent).toBe(true);
-	expect(live.activity).toBe("message sent");
-	expect(live.response).toBe("SENT_RESULT");
-	expect(live.messages.map(message => message.role)).toEqual(["assistant", "toolResult"]);
-	expect(live.messages[0]?.content[0]).toMatchObject({ type: "toolCall", name: "send_message" });
-	expect(live.messages[1]?.content[0]).toMatchObject({ type: "text", text: confirmation.content });
-	expect([live.tokens, live.requests]).toEqual([120, 1]);
-
-	await Bun.write(file, `${[system, sent, confirmation, final].map(row => JSON.stringify(row)).join("\n")}\n`);
-	const done = readSubagentTranscript([file], "fallback");
-	expect(done.terminal).toBe(true);
-	expect(done.response).toBe("SENT_RESULT");
-	expect(done.messages.map(message => message.role)).toEqual(["assistant", "toolResult", "assistant"]);
-	expect(done.messages[2]?.content[0]).toMatchObject({ type: "text", text: "FINAL_CHILD" });
-	expect([done.tokens, done.requests]).toEqual([155, 2]);
-});
-
-test("keeps each subagent tool call paired with its own result", async () => {
-	await using tmp = await TempDir.create("antigravity-transcript-multi-");
-	const file = tmp.join("transcript.jsonl");
-	const calls = {
-		step_index: 1,
-		source: "MODEL",
-		type: "PLANNER_RESPONSE",
-		status: "DONE",
-		content: "",
-		tool_calls: [
-			{ name: "read_file", args: { Path: "a.ts" } },
-			{ name: "send_message", args: { Message: '"DONE"', Recipient: '"parent"' } },
-		],
-	};
-	const first = { step_index: 2, source: "MODEL", type: "GENERIC", status: "DONE", content: "first result" };
-	const second = { step_index: 3, source: "MODEL", type: "GENERIC", status: "DONE", content: "second result" };
-	await Bun.write(file, `${[calls, first, second].map(row => JSON.stringify(row)).join("\n")}\n`);
-	const transcript = readSubagentTranscript([file], "fallback");
-	const assistant = transcript.messages[0];
-	expect(assistant?.role).toBe("assistant");
-	const toolCalls =
-		assistant?.role === "assistant" ? assistant.content.filter(block => block.type === "toolCall") : [];
-	expect(toolCalls).toHaveLength(2);
-	const results = transcript.messages.filter(message => message.role === "toolResult");
-	expect(results.map(result => result.toolCallId)).toEqual([
-		toolCalls[0]?.type === "toolCall" ? toolCalls[0].id : "",
-		toolCalls[1]?.type === "toolCall" ? toolCalls[1].id : "",
-	]);
-	expect(results.map(result => result.content[0])).toEqual([
-		{ type: "text", text: "first result" },
-		{ type: "text", text: "second result" },
-	]);
-});
-
-test("maps native agy tool calls and todo steps onto OMP cards", () => {
-	expect(mapNativeCall("read_file", { Path: "src/app.ts", StartLine: 10, EndLine: 20 }, "/work")).toEqual({
-		name: "read",
-		arguments: { path: "src/app.ts", offset: 10, limit: 11 },
-	});
-	expect(mapNativeCall("write_file", { Path: "src/app.ts" }, "/work")).toEqual({
-		name: "write",
-		arguments: { path: "src/app.ts", content: "" },
-		defer: true,
-	});
-	expect(
-		mapNativeCall(
-			"invoke_subagent",
-			{ subagents: [{ type_name: "research", role: "Researcher", initial_prompt: "Check files" }] },
-			"/work",
-		),
-	).toEqual({
-		name: "task",
-		arguments: {
-			context: "Antigravity native subagent",
-			tasks: [{ name: "Researcher", agent: "research", task: "Check files", solutionSpace: "Open-ended" }],
-		},
-	});
-	const session = "antigravity-todo-test";
-	try {
-		const first = translateTodoSteps(session, {
-			steps: [
-				{ title: "Inspect", status: "pending" },
-				{ title: "Edit", status: "in_progress" },
-			],
-		});
-		expect(first[0]).toEqual({ op: "init", items: ["Inspect", "Edit"] });
-		expect(first.some(op => op.op === "start" && op.task === "Edit")).toBe(true);
-		const retried = translateTodoSteps(session, {
-			steps: [
-				{ title: "Inspect", status: "pending" },
-				{ title: "Edit", status: "in_progress" },
-			],
-		});
-		expect(retried[0]).toEqual({ op: "init", items: ["Inspect", "Edit"] });
-		for (const op of first) recordTodoApplied(session, op);
-		const second = translateTodoSteps(session, {
-			steps: [
-				{ title: "Inspect", status: "completed" },
-				{ title: "Edit", status: "in_progress" },
-			],
-		});
-		expect(second).toEqual([{ op: "done", task: ["Inspect"] }]);
-	} finally {
-		clearTodoMirror(session);
-	}
 });

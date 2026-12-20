@@ -1,251 +1,226 @@
-import { mkdirSync } from "node:fs";
-import { join } from "node:path";
-import { acquireFileLock, isRecord } from "@oh-my-pi/pi-utils";
-import { accountsRoot, agyInvocation } from "./cli";
+import * as fs from "node:fs/promises";
+import * as path from "node:path";
+import { acquireFileLock, isEnoent, isRecord, readLines, tryAcquireFileLock } from "@oh-my-pi/pi-utils";
+import type { AgyAccount } from "./accounts";
+import chatAgent from "./chat-agent.md" with { type: "text" };
+import { accountsRoot, agyEnv, agyPath } from "./cli";
+import imageAgent from "./image-agent.md" with { type: "text" };
 import { numberField } from "./parse";
 import { childProcessOptions, killChildProcess } from "./process";
-
-export interface NativeUsage {
-	inputTokens: number;
-	outputTokens: number;
-	cachedReadTokens: number;
-	cachedWriteTokens: number;
-	totalTokens: number;
-	thoughtTokens: number;
-}
 
 export interface NativeResult {
 	sessionId: string;
 	stopReason: "end_turn" | "length";
 	contextTokens?: number;
-	usage?: NativeUsage;
+	usage?: {
+		inputTokens: number;
+		outputTokens: number;
+		cachedReadTokens: number;
+		cachedWriteTokens: number;
+		totalTokens: number;
+		thoughtTokens: number;
+	};
 }
 
-export interface ToolEventDetail {
-	args?: unknown;
-	output?: unknown;
-}
-
-interface PrintOptions {
+interface PrintRun {
+	account: AgyAccount;
+	cwd: string;
 	model: string;
 	effort?: string;
 	signal?: AbortSignal;
+	prompt: string;
+	attachmentDir?: string;
+	previous?: string;
 	onText(delta: string): void;
-	onTool?(name: string, success: boolean, detail?: ToolEventDetail): void;
-	onActivity?(title: string): void;
-	onPermissionDenied?(): void;
-}
-
-interface PrintRun extends PrintOptions {
-	cwd: string;
-	agent?: string;
-	sandbox?: boolean;
-	noTools?: boolean;
 	onSession?(id: string): void;
-	onToolStart?(): void;
+	onPermissionDenied?(): void;
+	onImageTool?(state: "started" | "completed" | "failed"): void;
 }
 
-export async function runCli(
-	turn: PrintRun,
-	home: string,
-	prompt: string,
-	attachmentDir?: string,
-	previous?: string,
-	replay?: string,
-): Promise<NativeResult> {
+// ACTIVE is a notification, not an approval request. Only the image profile has a native tool.
+const settings = JSON.stringify({
+	permissions: { deny: ["run_command(*)", "write_file(*)", "edit_file(*)", "mcp(*)", "unsandboxed(*)"] },
+});
+
+async function installAgent(home: string, name: string, definition: string) {
+	const file = path.join(home, ".gemini", "config", "agents", `${name}.md`);
+	try {
+		if ((await Bun.file(file).text()) === definition) return;
+	} catch (error) {
+		if (!isEnoent(error)) throw error;
+	}
+	await fs.mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
+	const temporary = `${file}.${crypto.randomUUID()}`;
+	await Bun.write(temporary, definition);
+	await fs.rename(temporary, file);
+}
+
+export async function runCli(turn: PrintRun): Promise<NativeResult> {
 	turn.signal?.throwIfAborted();
-	const promptText = replay ? `${replay}\n\n---\n\n${prompt}` : prompt;
-	const args = [
-		"--model",
-		turn.model,
-		"--input-format",
-		"stream-json",
-		"--output-format",
-		"stream-json",
-		"--disable-slash-commands",
-	];
-	if (turn.effort) args.push("--effort", turn.effort);
-	if (previous) args.push("--conversation", previous);
-	const readOnly = turn.agent === "agy-readonly";
-	if (turn.sandbox || readOnly) args.push("--sandbox");
-	const agent = turn.agent ?? (turn.noTools ? "agy-chat" : undefined);
-	if (agent) args.push("--agent", agent);
-	if (readOnly) {
-		args.push(
-			"--no-server",
-			"--settings",
-			JSON.stringify({
-				agentMode: "",
-				toolPermission: "proceed-in-sandbox",
-				permissions: { deny: ["write_file(*)", "mcp(*)", "unsandboxed(*)"] },
-			}),
-		);
+	const { home, id } = turn.account;
+	const locks = path.join(accountsRoot, "locks");
+	await fs.mkdir(locks, { recursive: true, mode: 0o700 });
+	// A resumed conversation has one writer. Independent turns share only the startup
+	// lease for profile installation and credential refresh, released at agy's init.
+	const conversation = turn.previous
+		? tryAcquireFileLock(path.join(locks, `${id}-${Bun.hash(turn.previous)}`))
+		: undefined;
+	if (conversation === null) throw new Error("This Antigravity conversation is already running.");
+	try {
+		const startup = await acquireFileLock(path.join(locks, id), {
+			retries: 300,
+			retryDelayMs: 100,
+			signal: turn.signal,
+		});
+		try {
+			const agent = turn.onImageTool ? "agy-image" : "print-chat";
+			await installAgent(home, agent, turn.onImageTool ? imageAgent : chatAgent);
+			const args = [
+				agyPath,
+				"--model",
+				turn.model,
+				"--input-format",
+				"stream-json",
+				"--output-format",
+				"stream-json",
+				"--disable-slash-commands",
+				"--no-server",
+				"--agent",
+				agent,
+				"--sandbox",
+				"--settings",
+				settings,
+			];
+			if (turn.effort) args.push("--effort", turn.effort);
+			if (turn.previous) args.push("--conversation", turn.previous);
+			if (turn.attachmentDir) args.push("--add-dir", turn.attachmentDir);
+			turn.signal?.throwIfAborted();
+			return await print(turn, args, () => startup.release());
+		} finally {
+			startup.release();
+		}
+	} finally {
+		conversation?.release();
 	}
-	if (attachmentDir) args.push("--add-dir", attachmentDir);
-	const invocation = agyInvocation(args, home);
-	let cmd = invocation.cmd;
-	if (readOnly) {
-		const bwrap = Bun.which("bwrap");
-		if (!bwrap) throw new Error("Read-only search requires bubblewrap to protect the workspace.");
-		// The CLI terminal sandbox normally mounts the workspace read-write.
-		cmd = [bwrap, "--die-with-parent", "--dev-bind", "/", "/", "--ro-bind", turn.cwd, turn.cwd, "--", ...cmd];
-	}
-	const child = Bun.spawn(cmd, {
+}
+
+async function print(turn: PrintRun, args: string[], initialized: () => void): Promise<NativeResult> {
+	const child = Bun.spawn(args, {
 		...childProcessOptions(),
 		cwd: turn.cwd,
-		env: invocation.env,
+		env: agyEnv(turn.account.home),
 		stdin: "pipe",
 		stdout: "pipe",
 		stderr: "pipe",
-		signal: turn.signal,
-		timeout: 60 * 60_000,
 	});
-	child.stdin!.write(`${JSON.stringify({ event: "user", message: { content: promptText } })}\n`);
-	child.stdin!.end();
-	const stderrPromise = Bun.readableStreamToText(child.stderr as ReadableStream<Uint8Array>);
-	const reader = (child.stdout as ReadableStream<Uint8Array>).getReader();
-	const decoder = new TextDecoder();
-	let buffer = "";
+	const abort = () => killChildProcess(child);
+	const timeout = setTimeout(abort, 60 * 60_000);
+	turn.signal?.addEventListener("abort", abort, { once: true });
+	const stderrPromise = Bun.readableStreamToText(child.stderr);
 	let emitted = false;
-	let conversationId = "";
+	let sessionId = "";
 	let contextTokens = 0;
 	let thoughtTokens = 0;
-	let lastActivity = "";
-	const activity = (title: string) => {
-		if (lastActivity === title) return;
-		lastActivity = title;
-		turn.onActivity?.(title);
-	};
 	let result: Record<string, unknown> | undefined;
-
-	const handle = (line: string) => {
-		let parsed: unknown;
-		try {
-			parsed = JSON.parse(line);
-		} catch {
-			return;
-		}
-		if (!isRecord(parsed)) return;
-		const eventName = typeof parsed.event === "string" ? parsed.event : "";
-		if (eventName === "init" && typeof parsed.conversation_id === "string") {
-			conversationId = parsed.conversation_id;
-			turn.onSession?.(conversationId);
-			activity("waiting for a response");
-		}
-		const update = isRecord(parsed.step_update) ? parsed.step_update : undefined;
-		if (eventName === "step_update" && update) {
-			if (typeof update.conversation_id === "string") conversationId = update.conversation_id;
-			const toolInfo = isRecord(update.tool_info) ? update.tool_info : undefined;
-			if (update.step_type === "agent_response") {
-				if (typeof update.text_delta === "string" && update.text_delta) {
-					emitted = true;
-					activity("responding");
-					turn.onText(update.text_delta);
-				}
-				const step = isRecord(update.usage) ? update.usage : undefined;
-				if (update.state === "DONE" && step) {
-					contextTokens =
-						numberField(step.input_tokens) +
-						numberField(step.cache_read_tokens) +
-						numberField(step.output_tokens);
-					thoughtTokens += numberField(step.thinking_tokens);
-					if (thoughtTokens) activity(`${thoughtTokens} reasoning tokens`);
-				}
-			} else if (update.step_type === "tool") {
-				const rawName = update.tool_name ?? toolInfo?.name;
-				const name = typeof rawName === "string" && /^[\w.:-]{1,96}$/.test(rawName) ? rawName : "tool";
-				const done = update.state === "DONE";
-				const failed = update.state === "ERROR" || Boolean(toolInfo?.error);
-				const state = failed ? "failed" : done ? "done" : "running";
-				turn.onToolStart?.();
-				activity(`${name} · ${state}${thoughtTokens ? ` · ${thoughtTokens} reasoning tokens` : ""}`);
-				if (done || failed)
-					turn.onTool?.(name, !failed, {
-						args: toolInfo?.parameters,
-						output: toolInfo?.output,
-					});
-			}
-		}
-		if (eventName === "result" && isRecord(parsed.result)) {
-			result = parsed.result;
-			if (typeof result.conversation_id === "string") conversationId = result.conversation_id;
-			if (result.status !== "SUCCESS") {
-				// An auth error can otherwise sit waiting for a browser login timeout after printing its terminal result.
-				killChildProcess(child);
-			}
-		}
-	};
-
 	try {
-		while (true) {
-			const { done, value } = await reader.read();
-			if (done) break;
-			buffer += decoder.decode(value, { stream: true });
-			for (let index = buffer.indexOf("\n"); index >= 0; index = buffer.indexOf("\n")) {
-				const line = buffer.slice(0, index).trim();
-				buffer = buffer.slice(index + 1);
-				if (line) handle(line);
+		child.stdin.write(`${JSON.stringify({ event: "user", message: { content: turn.prompt } })}\n`);
+		await child.stdin.end();
+		const decoder = new TextDecoder();
+		for await (const line of readLines(child.stdout, turn.signal)) {
+			let event: unknown;
+			try {
+				event = JSON.parse(decoder.decode(line));
+			} catch {
+				continue;
+			}
+			if (!isRecord(event)) continue;
+			if (event.event === "init" && typeof event.conversation_id === "string") {
+				initialized();
+				sessionId = event.conversation_id;
+				turn.onSession?.(sessionId);
+			} else if (event.event === "step_update" && isRecord(event.step_update)) {
+				const update = event.step_update;
+				if (typeof update.conversation_id === "string") sessionId = update.conversation_id;
+				if (update.step_type === "agent_response") {
+					if (typeof update.text_delta === "string" && update.text_delta) {
+						emitted = true;
+						turn.onText(update.text_delta);
+					}
+					if (update.state === "DONE" && isRecord(update.usage)) {
+						const step = update.usage;
+						contextTokens =
+							numberField(step.input_tokens) +
+							numberField(step.cache_read_tokens) +
+							numberField(step.output_tokens);
+						thoughtTokens += numberField(step.thinking_tokens);
+					}
+				} else if (update.step_type === "tool") {
+					const info = isRecord(update.tool_info) ? update.tool_info : undefined;
+					const name = update.tool_name ?? info?.name;
+					if (name === "finish") continue;
+					if (name !== "generate_image" || !turn.onImageTool) {
+						throw new Error("agy reported an unexpected native tool. Stopping this request without replay.");
+					}
+					turn.onImageTool(
+						update.state === "ERROR" || info?.error
+							? "failed"
+							: update.state === "DONE"
+								? "completed"
+								: "started",
+					);
+				}
+			} else if (event.event === "result" && isRecord(event.result)) {
+				result = event.result;
+				if (typeof result.conversation_id === "string") sessionId = result.conversation_id;
+				// Failed headless auth can otherwise wait for a browser after the terminal result.
+				if (result.status !== "SUCCESS") abort();
 			}
 		}
-		buffer += decoder.decode();
-		if (buffer.trim()) handle(buffer.trim());
+		const [code, stderr] = await Promise.all([child.exited, stderrPromise]);
+		turn.signal?.throwIfAborted();
+		if (
+			/permissions\.allow|requires? (?:approval|permission)|permission (?:denied|required)|denied in headless/i.test(
+				stderr,
+			)
+		) {
+			turn.onPermissionDenied?.();
+		}
+		if (!result) throw new Error(stderr.trim() || `agy exited with code ${code} and no result.`);
+		if (result.status !== "SUCCESS" || code !== 0) {
+			const message = [result.error, result.message, result.response, stderr].find(
+				(value): value is string => typeof value === "string" && Boolean(value.trim()),
+			);
+			throw new Error((message?.trim() || JSON.stringify(result)).slice(0, 2000));
+		}
+		if (!emitted && typeof result.response === "string" && result.response) turn.onText(result.response);
+		const usage = isRecord(result.usage) ? result.usage : undefined;
+		const input = numberField(usage?.input_tokens);
+		const output = numberField(usage?.output_tokens);
+		const rawStop = [result.stop_reason, result.finish_reason, result.finished_reason, result.reason].find(
+			value => typeof value === "string",
+		);
+		return {
+			sessionId,
+			stopReason: typeof rawStop === "string" && /max.?tokens|length/i.test(rawStop) ? "length" : "end_turn",
+			contextTokens: contextTokens || input || undefined,
+			usage: usage
+				? {
+						inputTokens: input,
+						outputTokens: output,
+						cachedReadTokens: numberField(usage.cache_read_tokens),
+						cachedWriteTokens: numberField(usage.cache_write_tokens),
+						totalTokens: numberField(usage.total_tokens) || input + output,
+						thoughtTokens: numberField(usage.thinking_tokens) || thoughtTokens,
+					}
+				: undefined,
+		};
 	} catch (error) {
-		killChildProcess(child);
+		if (child.exitCode === null) abort();
 		await Promise.allSettled([child.exited, stderrPromise]);
-		if (turn.signal?.aborted) throw new DOMException("Cancelled.", "AbortError");
+		turn.signal?.throwIfAborted();
 		throw error;
+	} finally {
+		clearTimeout(timeout);
+		turn.signal?.removeEventListener("abort", abort);
 	}
-	const [code, stderr] = await Promise.all([child.exited, stderrPromise]);
-	if (turn.signal?.aborted) throw new DOMException("Cancelled.", "AbortError");
-	if (!result) throw new Error(stderr.trim() || `agy exited with code ${code} and no result.`);
-	if (result.status !== "SUCCESS" || code !== 0) {
-		const message =
-			typeof result.error === "string"
-				? result.error
-				: typeof result.message === "string"
-					? result.message
-					: typeof result.response === "string" && result.response.trim()
-						? result.response.trim()
-						: JSON.stringify(result);
-		throw new Error(String(message).slice(0, 2000));
-	}
-	if (
-		/permissions\.allow|requires? (?:approval|permission)|permission (?:denied|required)|denied in headless/i.test(
-			stderr,
-		)
-	) {
-		turn.onPermissionDenied?.();
-	}
-	if (!emitted && typeof result.response === "string" && result.response) turn.onText(result.response);
-	const usage = isRecord(result.usage) ? result.usage : undefined;
-	const input = numberField(usage?.input_tokens);
-	const output = numberField(usage?.output_tokens);
-	const rawStop = [result.stop_reason, result.finish_reason, result.reason].find(value => typeof value === "string");
-	const stopReason = typeof rawStop === "string" && /max.?tokens|length/i.test(rawStop) ? "length" : "end_turn";
-	return {
-		sessionId: conversationId || (typeof result.conversation_id === "string" ? result.conversation_id : ""),
-		stopReason,
-		contextTokens: contextTokens || input || undefined,
-		usage: usage
-			? {
-					inputTokens: input,
-					outputTokens: output,
-					cachedReadTokens: numberField(usage.cache_read_tokens),
-					cachedWriteTokens: 0,
-					totalTokens: numberField(usage.total_tokens) || input + output,
-					thoughtTokens: numberField(usage.thinking_tokens) || thoughtTokens,
-				}
-			: undefined,
-	};
-}
-
-export async function lockAccount(id: string, signal?: AbortSignal) {
-	signal?.throwIfAborted();
-	mkdirSync(join(accountsRoot, "locks"), { recursive: true, mode: 0o700 });
-	const lock = await acquireFileLock(join(accountsRoot, "locks", id), {
-		retries: 7_200,
-		retryDelayMs: 100,
-		signal,
-	});
-	return () => lock.release();
 }

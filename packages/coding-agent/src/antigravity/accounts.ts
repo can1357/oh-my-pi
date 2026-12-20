@@ -1,24 +1,9 @@
-import {
-	chmodSync,
-	copyFileSync,
-	cpSync,
-	existsSync,
-	lstatSync,
-	mkdirSync,
-	readdirSync,
-	readFileSync,
-	renameSync,
-	rmSync,
-	symlinkSync,
-	unlinkSync,
-	writeFileSync,
-} from "node:fs";
-import { randomUUID } from "node:crypto";
-import { homedir } from "node:os";
-import { join } from "node:path";
+import * as fs from "node:fs/promises";
+import * as os from "node:os";
+import * as path from "node:path";
 import type { OAuthCredentials, OAuthLoginCallbacks } from "@oh-my-pi/pi-ai";
 import { classifyModel } from "@oh-my-pi/pi-catalog/identity";
-import { isRecord, withFileLockSync } from "@oh-my-pi/pi-utils";
+import { isEexist, isEnoent, isRecord, pathExists, withFileLock } from "@oh-my-pi/pi-utils";
 import {
 	accountId,
 	accountsFile,
@@ -40,186 +25,144 @@ export interface AgyAccount {
 }
 
 export type AccountFamily = "gemini" | "claude";
-export const ompLoginMarker = join(accountsRoot, "omp-login");
-const legacyAccountsRoot = join(homedir(), ".omp", "agent", "antigravity-accounts");
-const legacyCooldownFile = join(accountsRoot, "cooldowns.json");
-const cooldownDir = join(accountsRoot, "cooldowns");
+export const ompLoginMarker = path.join(accountsRoot, "omp-login");
+const legacyAccountsRoot = path.join(os.homedir(), ".omp", "agent", "antigravity-accounts");
+const legacyCooldownFile = path.join(accountsRoot, "cooldowns.json");
+const cooldownDir = path.join(accountsRoot, "cooldowns");
 const homeLinks = [".config", ".cache", ".local", ".bun", ".npm", ".gitconfig", "go", ".ssh"];
 const sharedDirs = ["brain", "cache", "implicit", "annotations", "media_cas", "persistent_terminals", "builtin"];
 const lastFailureAt = new Map<string, number>();
 const lastUsed = new Map<string, number>();
 let installation: string | undefined;
-let legacyCooldownsChecked = false;
 
-function hasPath(path: string) {
-	try {
-		lstatSync(path);
-		return true;
-	} catch {
-		return false;
-	}
+async function ensureDir(dir: string) {
+	await fs.mkdir(dir, { recursive: true, mode: 0o700 });
+	await fs.chmod(dir, 0o700);
 }
 
-function ensureDir(path: string) {
-	mkdirSync(path, { recursive: true, mode: 0o700 });
-	try {
-		chmodSync(path, 0o700);
-	} catch {}
-}
-
-function installationId() {
+async function installationId() {
 	if (installation) return installation;
-	for (const path of [join(globalStateDir, "installation_id"), join(accountsRoot, "installation_id")]) {
-		if (!hasPath(path)) continue;
-		const value = readFileSync(path, "utf8").trim();
-		if (value) return (installation = value);
+	for (const dir of [globalStateDir, accountsRoot]) {
+		try {
+			const value = (await Bun.file(path.join(dir, "installation_id")).text()).trim();
+			if (value) return (installation = value);
+		} catch (error) {
+			if (!isEnoent(error)) throw error;
+		}
 	}
-	ensureDir(accountsRoot);
-	const value = randomUUID();
-	writeFileSync(join(accountsRoot, "installation_id"), `${value}\n`, { mode: 0o644 });
-	return (installation = value);
+	const id = crypto.randomUUID();
+	await Bun.write(path.join(accountsRoot, "installation_id"), `${id}\n`);
+	return (installation = id);
 }
 
-function ensureAccountHome(home: string) {
-	ensureDir(home);
-	const ompLink = join(home, ".omp");
-	if (hasPath(ompLink) && lstatSync(ompLink).isSymbolicLink()) {
-		try {
-			unlinkSync(ompLink);
-		} catch {}
+async function removeLegacyLink(file: string) {
+	try {
+		if ((await fs.lstat(file)).isSymbolicLink()) await fs.unlink(file);
+	} catch (error) {
+		if (!isEnoent(error)) throw error;
 	}
+}
+
+async function ensureAccountHome(home: string) {
+	await ensureDir(home);
+	await removeLegacyLink(path.join(home, ".omp"));
 	for (const name of homeLinks) {
-		const source = join(homedir(), name);
-		const target = join(home, name);
-		if (!hasPath(source) || hasPath(target)) continue;
+		const source = path.join(os.homedir(), name);
+		const target = path.join(home, name);
+		if (!(await pathExists(source)) || (await pathExists(target))) continue;
 		try {
-			symlinkSync(source, target);
-		} catch {}
-	}
-	const gemini = join(home, ".gemini");
-	ensureDir(gemini);
-	const config = join(gemini, "config");
-	if (hasPath(config) && lstatSync(config).isSymbolicLink()) {
-		try {
-			unlinkSync(config);
-		} catch {}
-	}
-	if (!hasPath(config)) {
-		try {
-			if (hasPath(globalConfigDir)) cpSync(globalConfigDir, config, { recursive: true });
-			else ensureDir(config);
-		} catch {
-			ensureDir(config);
+			await fs.symlink(source, target);
+		} catch (error) {
+			if (!isEexist(error) && process.platform !== "win32") throw error;
 		}
 	}
-	const state = join(gemini, "antigravity-cli");
-	ensureDir(state);
-	const marker = join(state, "antigravity-oauth-token-unified-session");
-	if (!hasPath(marker)) writeFileSync(marker, "", { mode: 0o600 });
+	const gemini = path.join(home, ".gemini");
+	const state = path.join(gemini, "antigravity-cli");
+	await ensureDir(gemini);
+	await ensureDir(state);
+	const config = path.join(gemini, "config");
+	await removeLegacyLink(config);
+	if (!(await pathExists(config))) {
+		if (await pathExists(globalConfigDir)) await fs.cp(globalConfigDir, config, { recursive: true });
+		else await ensureDir(config);
+	}
+	const marker = path.join(state, "antigravity-oauth-token-unified-session");
+	if (!(await pathExists(marker))) await Bun.write(marker, "", { mode: 0o600 });
+	await fs.chmod(marker, 0o600);
+	const id = path.join(state, "installation_id");
+	const sharedId = await installationId();
 	try {
-		chmodSync(marker, 0o600);
-	} catch {}
-	const id = join(state, "installation_id");
-	const sharedId = installationId();
-	let currentId = "";
-	try {
-		currentId = readFileSync(id, "utf8");
-	} catch {}
-	if (currentId !== sharedId) writeFileSync(id, sharedId, { mode: 0o644 });
-	const conversations = join(state, "conversations");
-	if (hasPath(conversations) && lstatSync(conversations).isSymbolicLink()) {
-		try {
-			unlinkSync(conversations);
-		} catch {}
+		if ((await Bun.file(id).text()).trim() !== sharedId) await Bun.write(id, sharedId);
+	} catch (error) {
+		if (!isEnoent(error)) throw error;
+		await Bun.write(id, sharedId);
 	}
-	if (!hasPath(conversations)) ensureDir(conversations);
-	for (const name of sharedDirs) {
-		const target = join(state, name);
-		if (hasPath(target) && lstatSync(target).isSymbolicLink()) {
-			try {
-				unlinkSync(target);
-			} catch {}
-		}
-		if (hasPath(target)) continue;
-		if (name === "builtin" && hasPath(join(globalStateDir, name))) {
-			try {
-				cpSync(join(globalStateDir, name), target, { recursive: true });
-			} catch {
-				ensureDir(target);
-			}
-		} else {
-			ensureDir(target);
+	for (const name of ["conversations", ...sharedDirs, "log", "bin"]) {
+		const target = path.join(state, name);
+		await removeLegacyLink(target);
+		if (await pathExists(target)) continue;
+		const source = path.join(globalStateDir, name);
+		if ((name === "builtin" || name === "bin") && (await pathExists(source))) {
+			await fs.cp(source, target, { recursive: true });
+		} else if (name !== "bin") {
+			await ensureDir(target);
 		}
 	}
-	ensureDir(join(state, "log"));
-	const bin = join(state, "bin");
-	if (!hasPath(bin) && hasPath(join(globalStateDir, "bin"))) {
-		try {
-			cpSync(join(globalStateDir, "bin"), bin, { recursive: true });
-		} catch {}
-	}
-	const settings = join(globalStateDir, "settings.json");
-	const settingsTarget = join(state, "settings.json");
-	if (!hasPath(settingsTarget) && hasPath(settings)) copyFileSync(settings, settingsTarget);
+	const settings = path.join(globalStateDir, "settings.json");
+	const target = path.join(state, "settings.json");
+	if (!(await pathExists(target)) && (await pathExists(settings))) await fs.copyFile(settings, target);
 }
 
-function copyCredentials(fromState: string, toState: string) {
+async function copyCredentials(fromState: string, toState: string) {
 	for (const name of tokenFileNames) {
-		const source = join(fromState, name);
-		if (!hasPath(source)) continue;
-		const target = join(toState, name);
-		copyFileSync(source, target);
+		const target = path.join(toState, name);
 		try {
-			chmodSync(target, 0o600);
-		} catch {}
+			await fs.copyFile(path.join(fromState, name), target);
+			await fs.chmod(target, 0o600);
+		} catch (error) {
+			if (!isEnoent(error)) throw error;
+		}
 	}
 }
 
-function createPendingHome() {
-	ensureDir(accountsRoot);
-	const pending = join(accountsRoot, `pending-${randomUUID()}`);
-	ensureAccountHome(pending);
+async function createPendingHome() {
+	await ensureDir(accountsRoot);
+	const pending = path.join(accountsRoot, `pending-${crypto.randomUUID()}`);
+	await withFileLock(accountsFile, () => ensureAccountHome(pending));
 	return pending;
 }
 
-function claimPendingAccount(pending: string, email: string): AgyAccount {
-	ensureDir(accountsRoot);
-	return withFileLockSync(accountsFile, () => {
+async function claimPendingAccount(pending: string, email: string): Promise<AgyAccount> {
+	return withFileLock(accountsFile, async () => {
 		const id = accountId(email);
-		const home = join(accountsRoot, id);
-		const accounts = loadAccounts();
+		const accounts = await loadAccounts();
 		const existing = accounts.find(account => account.id === id);
-		const state = join(pending, ".gemini", "antigravity-cli");
-		if (existing) {
-			ensureAccountHome(existing.home);
-			copyCredentials(state, join(existing.home, ".gemini", "antigravity-cli"));
-			if (existing.email !== email) {
-				existing.email = email;
-				saveAccounts(accounts);
-			}
-			rmSync(pending, { recursive: true, force: true });
-			return existing;
-		}
-		if (hasPath(home)) {
-			ensureAccountHome(home);
-			copyCredentials(state, join(home, ".gemini", "antigravity-cli"));
+		const home = existing?.home ?? path.join(accountsRoot, id);
+		if (existing || (await pathExists(home))) {
+			await ensureAccountHome(home);
+			await copyCredentials(
+				path.join(pending, ".gemini", "antigravity-cli"),
+				path.join(home, ".gemini", "antigravity-cli"),
+			);
+			await fs.rm(pending, { recursive: true, force: true });
 		} else {
-			renameSync(pending, home);
+			await fs.rename(pending, home);
 		}
 		const added = { id, email, home };
-		accounts.push(added);
-		saveAccounts(accounts);
+		if (existing) existing.email = email;
+		else accounts.push(added);
+		await saveAccounts(accounts);
 		return added;
 	});
 }
 
-function oauthCredentialsFor(account: AgyAccount): OAuthCredentials {
-	const path = join(account.home, ".gemini", "antigravity-cli", "antigravity-oauth-token-unified");
+async function oauthCredentialsFor(account: AgyAccount): Promise<OAuthCredentials> {
+	const file = path.join(account.home, ".gemini", "antigravity-cli", "antigravity-oauth-token-unified");
 	let access = "";
 	let refresh = "";
 	let expires = NaN;
 	try {
-		const raw: unknown = JSON.parse(readFileSync(path, "utf8"));
+		const raw: unknown = await Bun.file(file).json();
 		if (raw && typeof raw === "object" && "token" in raw && raw.token && typeof raw.token === "object") {
 			const token = raw.token;
 			if ("access_token" in token && typeof token.access_token === "string") access = token.access_token;
@@ -239,10 +182,10 @@ function oauthCredentialsFor(account: AgyAccount): OAuthCredentials {
 
 async function loginOAuth(callbacks: OAuthLoginCallbacks): Promise<OAuthCredentials> {
 	if (callbacks.signal?.aborted) throw new Error("Antigravity sign-in cancelled.");
-	const pending = createPendingHome();
+	const pending = await createPendingHome();
 	callbacks.onProgress?.("Sign in with agy. Check your quota in /usage after signing in.");
 	const child = Bun.spawn([agyPath, "login", "--no-browser"], {
-		cwd: homedir(),
+		cwd: os.homedir(),
 		env: agyEnv(pending, false),
 		stdin: "pipe",
 		stdout: "pipe",
@@ -320,17 +263,17 @@ async function loginOAuth(callbacks: OAuthLoginCallbacks): Promise<OAuthCredenti
 		if (exitCode !== 0) throw new Error("agy sign-in failed. Try again.");
 		const email = await loginStatus(pending, callbacks.signal);
 		if (!email) throw new Error("Could not identify the signed-in Antigravity account.");
-		const account = claimPendingAccount(pending, email);
-		const credentials = oauthCredentialsFor(account);
+		const account = await claimPendingAccount(pending, email);
+		const credentials = await oauthCredentialsFor(account);
 		claimed = true;
-		writeFileSync(ompLoginMarker, `${account.id}\n`, { mode: 0o600 });
+		await Bun.write(ompLoginMarker, `${account.id}\n`, { mode: 0o600 });
 		return credentials;
 	} finally {
 		try {
 			child.kill("SIGKILL");
 		} catch {}
 		await Promise.race([child.exited.catch(() => {}), Bun.sleep(250)]);
-		if (!claimed) rmSync(pending, { recursive: true, force: true });
+		if (!claimed) await fs.rm(pending, { recursive: true, force: true });
 	}
 }
 
@@ -338,18 +281,18 @@ export const antigravityOAuth = {
 	name: "Antigravity (agy)",
 	login: loginOAuth,
 	async refreshToken(credentials: OAuthCredentials, signal?: AbortSignal): Promise<OAuthCredentials> {
-		const accounts = loadAccounts();
+		const accounts = await loadAccounts();
 		const account =
 			accounts.find(item => item.id === credentials.accountId) ??
 			(credentials.email ? accounts.find(item => item.email === credentials.email!.toLowerCase()) : undefined);
 		if (!account) return credentials;
 		try {
-			const current = oauthCredentialsFor(account);
+			const current = await oauthCredentialsFor(account);
 			if (current.expires > Date.now() + 60_000) return { ...credentials, ...current };
 		} catch {}
 		await runAgy(["usage", "--json"], { home: account.home, signal, timeout: 10_000 }).catch(() => undefined);
 		try {
-			return { ...credentials, ...oauthCredentialsFor(account) };
+			return { ...credentials, ...(await oauthCredentialsFor(account)) };
 		} catch {
 			return credentials;
 		}
@@ -359,9 +302,9 @@ export const antigravityOAuth = {
 	},
 };
 
-export function loadAccounts(): AgyAccount[] {
+async function loadAccounts(): Promise<AgyAccount[]> {
 	try {
-		const parsed = JSON.parse(readFileSync(accountsFile, "utf8"));
+		const parsed: unknown = await Bun.file(accountsFile).json();
 		if (!Array.isArray(parsed)) return [];
 		const seen = new Set<string>();
 		const accounts: AgyAccount[] = [];
@@ -375,87 +318,71 @@ export function loadAccounts(): AgyAccount[] {
 			accounts.push({
 				id,
 				email: email.toLowerCase(),
-				home: typeof home === "string" && home ? home : join(accountsRoot, id),
+				home: typeof home === "string" && home ? home : path.join(accountsRoot, id),
 			});
 		}
 		return accounts;
-	} catch {
-		return [];
+	} catch (error) {
+		if (isEnoent(error)) return [];
+		throw error;
 	}
 }
 
-function saveAccounts(accounts: AgyAccount[]) {
-	ensureDir(accountsRoot);
-	const temporary = `${accountsFile}.tmp.${process.pid}.${randomUUID()}`;
-	writeFileSync(temporary, `${JSON.stringify(accounts, null, 2)}\n`, { mode: 0o600 });
-	renameSync(temporary, accountsFile);
+async function saveAccounts(accounts: AgyAccount[]) {
+	const temporary = `${accountsFile}.tmp.${crypto.randomUUID()}`;
+	await Bun.write(temporary, `${JSON.stringify(accounts, null, 2)}\n`, { mode: 0o600 });
+	await fs.rename(temporary, accountsFile);
 }
 
 async function adoptGlobalAccount(): Promise<AgyAccount | undefined> {
-	const state = globalStateDir;
-	if (!tokenFileNames.some(name => hasPath(join(state, name)))) return undefined;
-	let email: string | undefined;
-	try {
-		email = await loginStatus();
-	} catch {
-		return undefined;
-	}
+	const tokens = await Promise.all(tokenFileNames.map(name => pathExists(path.join(globalStateDir, name))));
+	if (!tokens.some(Boolean)) return undefined;
+	const email = await loginStatus().catch(() => undefined);
 	if (!email) return undefined;
 	const id = accountId(email);
-	const home = join(accountsRoot, id);
-	ensureAccountHome(home);
-	copyCredentials(state, join(home, ".gemini", "antigravity-cli"));
-	try {
-		if ((await loginStatus(home)) !== email) return undefined;
-	} catch {
-		return undefined;
-	}
+	const home = path.join(accountsRoot, id);
+	await ensureAccountHome(home);
+	await copyCredentials(globalStateDir, path.join(home, ".gemini", "antigravity-cli"));
+	if ((await loginStatus(home).catch(() => undefined)) !== email) return undefined;
 	return { id, email, home };
 }
 
-function migrateLegacyAccounts() {
-	ensureDir(accountsRoot);
-	withFileLockSync(accountsFile, () => {
-		if (hasPath(accountsFile)) return;
-		const oldFile = join(legacyAccountsRoot, "accounts.json");
-		if (!hasPath(oldFile)) return;
-		copyFileSync(oldFile, accountsFile);
-		const accounts = loadAccounts();
-		for (const account of accounts) {
-			const oldHome = account.home;
-			const newHome = join(accountsRoot, account.id);
-			if (oldHome !== newHome && hasPath(oldHome)) {
-				if (!hasPath(newHome)) renameSync(oldHome, newHome);
-				account.home = newHome;
-			}
+async function migrateLegacyAccounts() {
+	if (await pathExists(accountsFile)) return;
+	const oldFile = path.join(legacyAccountsRoot, "accounts.json");
+	if (!(await pathExists(oldFile))) return;
+	await fs.copyFile(oldFile, accountsFile);
+	const accounts = await loadAccounts();
+	for (const account of accounts) {
+		const oldHome = account.home;
+		const newHome = path.join(accountsRoot, account.id);
+		if (oldHome !== newHome && (await pathExists(oldHome))) {
+			if (!(await pathExists(newHome))) await fs.rename(oldHome, newHome);
+			account.home = newHome;
 		}
-		saveAccounts(accounts);
-		for (const name of ["installation_id", "omp-login"]) {
-			const old = join(legacyAccountsRoot, name);
-			const next = join(accountsRoot, name);
-			if (hasPath(old) && !hasPath(next)) renameSync(old, next);
-		}
-	});
+	}
+	await saveAccounts(accounts);
+	for (const name of ["installation_id", "omp-login"]) {
+		const old = path.join(legacyAccountsRoot, name);
+		const next = path.join(accountsRoot, name);
+		if ((await pathExists(old)) && !(await pathExists(next))) await fs.rename(old, next);
+	}
 }
 
 export async function ensureAccounts(): Promise<AgyAccount[]> {
-	migrateLegacyAccounts();
-	ensureDir(accountsRoot);
-	const existing = loadAccounts();
-	if (existing.length) {
-		for (const account of existing) ensureAccountHome(account.home);
-		return existing;
-	}
-	const adopted = await adoptGlobalAccount();
-	if (!adopted) return [];
-	withFileLockSync(accountsFile, () => {
-		const accounts = loadAccounts();
-		if (!accounts.some(account => account.id === adopted.id)) {
-			accounts.push(adopted);
-			saveAccounts(accounts);
+	await ensureDir(accountsRoot);
+	return withFileLock(accountsFile, async () => {
+		await migrateLegacyAccounts();
+		const accounts = await loadAccounts();
+		if (accounts.length) {
+			for (const account of accounts) await ensureAccountHome(account.home);
+			return accounts;
 		}
+		const adopted = await adoptGlobalAccount();
+		if (!adopted) return [];
+		await saveAccounts([adopted]);
+		return [adopted];
 	});
-	return loadAccounts();
 }
 
 export function familyOfModel(model: string): AccountFamily {
@@ -464,89 +391,71 @@ export function familyOfModel(model: string): AccountFamily {
 }
 
 function cooldownPath(id: string, family?: AccountFamily) {
-	return join(cooldownDir, `${id}.${family ?? "all"}.json`);
+	return path.join(cooldownDir, `${id}.${family ?? "all"}.json`);
 }
 
-function readCooldownFile(path: string) {
+async function readCooldownFile(file: string) {
 	try {
-		const value: unknown = JSON.parse(readFileSync(path, "utf8"));
+		const value: unknown = await Bun.file(file).json();
 		return typeof value === "number" && Number.isFinite(value) ? value : 0;
-	} catch {
-		return 0;
+	} catch (error) {
+		if (isEnoent(error) || error instanceof SyntaxError) return 0;
+		throw error;
 	}
 }
 
-function writeCooldownFile(path: string, until: number) {
-	const now = Date.now();
-	if (until <= now) {
-		try {
-			unlinkSync(path);
-		} catch {}
+async function writeCooldownFile(file: string, until: number) {
+	if (until <= Date.now()) {
+		await fs.rm(file, { force: true });
 		return;
 	}
+	await ensureDir(cooldownDir);
+	const temporary = `${file}.tmp.${crypto.randomUUID()}`;
+	await Bun.write(temporary, JSON.stringify(until), { mode: 0o600 });
+	await fs.rename(temporary, file);
+}
+
+async function migrateLegacyCooldowns() {
+	let parsed: unknown;
 	try {
-		ensureDir(cooldownDir);
-		const temporary = `${path}.tmp.${process.pid}.${Math.random().toString(36).slice(2)}`;
-		writeFileSync(temporary, JSON.stringify(until), { mode: 0o600 });
-		renameSync(temporary, path);
-	} catch {}
+		parsed = await Bun.file(legacyCooldownFile).json();
+	} catch (error) {
+		if (isEnoent(error) || error instanceof SyntaxError) return;
+		throw error;
+	}
+	if (!isRecord(parsed)) return;
+	for (const [key, value] of Object.entries(parsed)) {
+		if (typeof value !== "number" || !Number.isFinite(value)) continue;
+		const colon = key.lastIndexOf(":");
+		if (colon <= 0) continue;
+		const id = key.slice(0, colon);
+		const rawFamily = key.slice(colon + 1);
+		const family = rawFamily === "gemini" || rawFamily === "claude" ? rawFamily : undefined;
+		await writeCooldownFile(cooldownPath(id, family), value);
+	}
+	await fs.rm(legacyCooldownFile, { force: true });
 }
 
-function migrateLegacyCooldowns() {
-	if (legacyCooldownsChecked) return;
-	legacyCooldownsChecked = true;
-	if (!existsSync(legacyCooldownFile)) return;
-	try {
-		const parsed: unknown = JSON.parse(readFileSync(legacyCooldownFile, "utf8"));
-		if (!parsed || typeof parsed !== "object") return;
-		for (const [key, value] of Object.entries(parsed)) {
-			if (typeof value !== "number" || !Number.isFinite(value)) continue;
-			const colon = key.lastIndexOf(":");
-			if (colon <= 0) continue;
-			const id = key.slice(0, colon);
-			const rawFamily = key.slice(colon + 1);
-			const family: AccountFamily | undefined =
-				rawFamily === "gemini" || rawFamily === "claude" ? rawFamily : undefined;
-			writeCooldownFile(cooldownPath(id, family), value);
-		}
-		unlinkSync(legacyCooldownFile);
-	} catch {}
+async function cooldownUntil(id: string, family?: AccountFamily) {
+	const all = await readCooldownFile(cooldownPath(id));
+	return family ? Math.max(all, await readCooldownFile(cooldownPath(id, family))) : all;
 }
 
-export function isAccountCooling(id: string, family?: AccountFamily) {
-	migrateLegacyCooldowns();
-	const all = readCooldownFile(cooldownPath(id));
-	if (!family) return all > Date.now();
-	return Math.max(all, readCooldownFile(cooldownPath(id, family))) > Date.now();
+export async function isAccountCooling(id: string, family?: AccountFamily) {
+	return (await cooldownUntil(id, family)) > Date.now();
 }
 
-export function markAccountFailure(id: string, durationMs: number, family?: AccountFamily) {
-	migrateLegacyCooldowns();
+export async function markAccountFailure(id: string, durationMs: number, family?: AccountFamily) {
 	const now = Date.now();
 	lastFailureAt.set(id, now);
-	const path = cooldownPath(id, family);
-	writeCooldownFile(path, Math.max(readCooldownFile(path), now + durationMs));
+	const file = cooldownPath(id, family);
+	await writeCooldownFile(file, Math.max(await readCooldownFile(file), now + durationMs));
 }
 
-export function clearAccountFailure(id: string, family?: AccountFamily) {
-	migrateLegacyCooldowns();
-	try {
-		if (family) {
-			for (const target of [cooldownPath(id), cooldownPath(id, family)]) {
-				try {
-					unlinkSync(target);
-				} catch {}
-			}
-		} else {
-			for (const name of readdirSync(cooldownDir)) {
-				if (name.startsWith(`${id}.`)) {
-					try {
-						unlinkSync(join(cooldownDir, name));
-					} catch {}
-				}
-			}
-		}
-	} catch {}
+export async function clearAccountFailure(id: string, family: AccountFamily) {
+	for (const file of [cooldownPath(id), cooldownPath(id, family)]) {
+		if ((await readCooldownFile(file)) <= Date.now()) await fs.rm(file, { force: true });
+	}
 	lastFailureAt.delete(id);
 }
 
@@ -558,17 +467,10 @@ export function lastUsedAt(id: string) {
 	return lastUsed.get(id) ?? 0;
 }
 
-export function nextAccountReadyAt(accounts: AgyAccount[], family?: AccountFamily) {
-	migrateLegacyCooldowns();
-	const now = Date.now();
-	const ready = accounts
-		.map(account =>
-			Math.max(
-				readCooldownFile(cooldownPath(account.id)),
-				family ? readCooldownFile(cooldownPath(account.id, family)) : 0,
-			),
-		)
-		.filter(until => until > now);
+export async function nextAccountReadyAt(accounts: AgyAccount[], family?: AccountFamily) {
+	const ready = (await Promise.all(accounts.map(account => cooldownUntil(account.id, family)))).filter(
+		until => until > Date.now(),
+	);
 	return ready.length ? Math.min(...ready) : undefined;
 }
 
@@ -577,16 +479,18 @@ export async function accountsForRequest(
 	allowed?: readonly string[],
 	family?: AccountFamily,
 ): Promise<AgyAccount[]> {
-	migrateLegacyCooldowns();
+	await migrateLegacyCooldowns();
 	const accounts = await ensureAccounts();
-	const scoped = allowed === undefined ? accounts : accounts.filter(account => allowed.includes(account.id));
+	const scoped: AgyAccount[] = [];
+	for (const account of accounts) {
+		if (allowed && !allowed.includes(account.id)) continue;
+		if (!(await isAccountCooling(account.id, family))) scoped.push(account);
+	}
 	const chosen = preference && preference !== "auto" ? scoped.find(account => account.id === preference) : undefined;
-	return scoped
-		.filter(account => !isAccountCooling(account.id, family))
-		.sort((a, b) => {
-			const priorityA = a.id === chosen?.id ? -1 : 0;
-			const priorityB = b.id === chosen?.id ? -1 : 0;
-			if (priorityA !== priorityB) return priorityA - priorityB;
-			return (lastFailureAt.get(a.id) ?? 0) - (lastFailureAt.get(b.id) ?? 0);
-		});
+	return scoped.sort((a, b) => {
+		const priorityA = a.id === chosen?.id ? -1 : 0;
+		const priorityB = b.id === chosen?.id ? -1 : 0;
+		if (priorityA !== priorityB) return priorityA - priorityB;
+		return (lastFailureAt.get(a.id) ?? 0) - (lastFailureAt.get(b.id) ?? 0);
+	});
 }

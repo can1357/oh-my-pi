@@ -64,8 +64,6 @@ import {
 } from "./advisor/watchdog";
 import { AsyncJobManager, type AsyncJobManagerApi } from "./async";
 import { AutoLearnController, buildAutoLearnInstructions } from "./autolearn/controller";
-import createAntigravityExtension from "./antigravity";
-import { addBuiltinExtensions } from "./extensibility/extensions/builtin";
 import { createAutoresearchExtension } from "./autoresearch";
 import { loadCapability, reset as resetCapabilities } from "./capability";
 import {
@@ -157,6 +155,12 @@ import {
 	type ToolDefinition,
 	wrapRegisteredTools,
 } from "./extensibility/extensions";
+import {
+	addBuiltinExtensions,
+	builtinProviderSource,
+	createBuiltinHookLoader,
+	registerSessionBuiltinProviders,
+} from "./extensibility/extensions/builtin";
 import type { UserWaitTracker } from "./extensibility/extensions/user-wait";
 import { formatExtensionLoadNotifications } from "./extensibility/extensions/load-errors";
 import {
@@ -3536,7 +3540,6 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			}
 			customToolsFactory = createFileCustomToolsExtension(customToolsLoadResult.tools);
 
-			inlineExtensions.push(createAntigravityExtension);
 			inlineExtensions.push(...(options.extensions ?? []));
 			inlineExtensions.push(...(options.topLevelExtensions ?? []));
 			inlineExtensions.push(createAutoresearchExtension);
@@ -3629,7 +3632,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// factory itself, while worker threads, which cannot import an `<inline-N>` source
 		// id, report it instead (see `thread/services/integrations`). `topLevelExtensions`
 		// and this session's own autoresearch/custom-tool factories stay with this session.
-		const rebindableInlineExtensionCount = 1 + (options.extensions?.length ?? 0);
+		const rebindableInlineExtensionCount = options.extensions?.length ?? 0;
 		if (inlineExtensions.length > 0) {
 			for (let i = 0; i < inlineExtensions.length; i++) {
 				const factory = inlineExtensions[i];
@@ -3685,8 +3688,11 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// extensions are available for model selection on session resume / fallback.
 		if (!restrictToolNames) {
 			const activeExtensionSources = extensionsResult.extensions.map(extension => extension.path);
+			const reloadedSources = new Set(activeExtensionSources);
+			// A child using a different model must not evict the parent's built-in provider.
+			activeExtensionSources.push(builtinProviderSource);
 			modelRegistry.syncExtensionSources(activeExtensionSources);
-			modelRegistry.clearSourceRegistrations(new Set(activeExtensionSources));
+			modelRegistry.clearSourceRegistrations(reloadedSources);
 		}
 		if (extensionsResult.runtime.pendingProviderRegistrations.length > 0) {
 			for (const { name, config, sourceId } of extensionsResult.runtime.pendingProviderRegistrations) {
@@ -3694,6 +3700,14 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			}
 			extensionsResult.runtime.pendingProviderRegistrations = [];
 		}
+		registerSessionBuiltinProviders(
+			modelRegistry,
+			settings,
+			model?.provider,
+			hasExplicitModel ? deferredModelPatterns : defaultRoleValue,
+			sessionModelStrings,
+			options.modelPatternParentFallback,
+		);
 		// Hydrate cached runtime (extension) provider catalogs before model
 		// resolution. Dynamic-only providers have no synchronous registration side
 		// effect, so a cold --model/provider resume must see the same fresh SQLite
@@ -4339,6 +4353,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				logger.error("Failed to load custom command", { path, error });
 			}
 		}
+
+		const loadBuiltinHooks = createBuiltinHookLoader(extensionsResult, cwd, eventBus);
+		await loadBuiltinHooks(model?.provider);
 
 		// The runner is created unconditionally — even with zero extensions loaded — because the
 		// `ExtensionToolWrapper` installed below is the only place the per-tool approval gate runs.
@@ -5559,6 +5576,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			createSessionDateCwdReminderJournal(sessionManager),
 		);
 		const onPayload = async (payload: unknown, model?: Model, signal?: AbortSignal) => {
+			const binding = loadBuiltinHooks(model?.provider, extensionRunner);
+			if (binding) await binding;
 			return await extensionRunner.emitBeforeProviderRequest(payload, model, signal);
 		};
 		const onResponse: SimpleStreamOptions["onResponse"] = async (response, model, signal) => {

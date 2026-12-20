@@ -1,4 +1,4 @@
-import { existsSync } from "node:fs";
+import * as fs from "node:fs";
 import type { UsageLimit, UsageProvider, UsageReport, UsageWindow } from "@oh-my-pi/pi-ai";
 import type { AgyAccount } from "./accounts";
 import { ensureAccounts, familyOfModel, lastUsedAt, ompLoginMarker } from "./accounts";
@@ -244,7 +244,7 @@ export const nativeUsage: UsageProvider = {
 		}
 
 		// Before /login, OMP has one registration key for all CLI accounts and their history.
-		if (existsSync(ompLoginMarker)) return null;
+		if (fs.existsSync(ompLoginMarker)) return null;
 		const limits: UsageLimit[] = [];
 		const identities: string[] = [];
 		for (const [index, account] of accounts.entries()) {

@@ -1,7 +1,9 @@
-import { chmodSync, constants, copyFileSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { isAbsolute, join } from "node:path";
+import * as fs from "node:fs/promises";
+import * as os from "node:os";
+import * as path from "node:path";
 import type { AudioContent, ImageContent, TextContent, VideoReferenceContent } from "@oh-my-pi/pi-ai";
+import { prompt } from "@oh-my-pi/pi-utils";
+import attachmentTemplate from "./attachment.md" with { type: "text" };
 
 export type PromptPart = TextContent | ImageContent | AudioContent | VideoReferenceContent;
 const extensions: Record<string, string> = {
@@ -34,24 +36,24 @@ export function stageImage(dir: string, index: number, image: { data: string; mi
 	return stageFile(dir, index, { type: "image", data: image.data, mimeType: image.mimeType });
 }
 
-function stageFile(dir: string, index: number, part: Exclude<PromptPart, TextContent>) {
+async function stageFile(dir: string, index: number, part: Exclude<PromptPart, TextContent>) {
 	const mime = part.mimeType.split(";", 1)[0].trim().toLowerCase();
 	const extension = extensions[mime];
 	if (!extension || !mime.startsWith(`${part.type}/`)) throw new Error(`Unsupported attachment type: ${mime}.`);
-	const path = join(dir, `${part.type}-${index}.${extension}`);
+	const file = path.join(dir, `${part.type}-${index}.${extension}`);
 	if (part.type === "video") {
-		if (!isAbsolute(part.sourcePath)) throw new Error("Attach a local video file or provide a preview.");
-		copyFileSync(part.sourcePath, path, constants.COPYFILE_EXCL | constants.COPYFILE_FICLONE);
-		chmodSync(path, 0o600);
+		if (!path.isAbsolute(part.sourcePath)) throw new Error("Attach a local video file or provide a preview.");
+		await fs.copyFile(part.sourcePath, file, fs.constants.COPYFILE_EXCL | fs.constants.COPYFILE_FICLONE);
+		await fs.chmod(file, 0o600);
 	} else {
 		const bytes = Buffer.from(part.data, "base64");
 		if (!bytes.length) throw new Error("The attachment is empty.");
-		writeFileSync(path, bytes, { flag: "wx", mode: 0o600 });
+		await fs.writeFile(file, bytes, { flag: "wx", mode: 0o600 });
 	}
-	return path;
+	return file;
 }
 
-export function materializePrompt(parts: PromptPart[]) {
+export async function materializePrompt(parts: PromptPart[]) {
 	const texts: string[] = [];
 	let dir: string | undefined;
 	try {
@@ -60,18 +62,25 @@ export function materializePrompt(parts: PromptPart[]) {
 				if (part.text.trim()) texts.push(part.text);
 				continue;
 			}
-			dir ??= mkdtempSync(join(tmpdir(), "agy-attachment-"));
-			if (part.type === "video" && part.preview && !isAbsolute(part.sourcePath)) {
-				texts.push(`[Video preview only: ${stageImage(dir, texts.length, part.preview)}]`);
-			} else {
-				const path = stageFile(dir, texts.length, part);
-				const rate = part.type === "audio" && part.format?.sampleRate;
-				texts.push(`[Attached ${part.type}${rate ? `, ${rate} Hz` : ""}: ${path}]`);
-			}
+			dir ??= await fs.mkdtemp(path.join(os.tmpdir(), "agy-attachment-"));
+			const preview = part.type === "video" && !path.isAbsolute(part.sourcePath) ? part.preview : undefined;
+			const target = preview
+				? await stageImage(dir, texts.length, preview)
+				: await stageFile(dir, texts.length, part);
+			texts.push(
+				prompt
+					.render(attachmentTemplate, {
+						preview: Boolean(preview),
+						type: part.type,
+						rate: part.type === "audio" && part.format?.sampleRate,
+						path: target,
+					})
+					.trimEnd(),
+			);
 		}
 		return { text: texts.join("\n\n"), dir };
 	} catch (error) {
-		if (dir) rmSync(dir, { recursive: true, force: true });
+		if (dir) await fs.rm(dir, { recursive: true, force: true });
 		throw error;
 	}
 }

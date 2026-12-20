@@ -1,6 +1,6 @@
-import { mkdtemp, readdir, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+import * as fs from "node:fs/promises";
+import * as os from "node:os";
+import * as path from "node:path";
 import type { GeneratedImage } from "@oh-my-pi/pi-ai/images";
 import { ProviderHttpError } from "@oh-my-pi/pi-ai/error";
 import type { ProviderConfig } from "@oh-my-pi/pi-coding-agent";
@@ -14,30 +14,23 @@ import {
 	markAccountUsed,
 } from "./accounts";
 import { runAgy } from "./cli";
-import { cost, imageModel } from "./catalog";
+import { cost, imageChatModel, imageModel } from "./catalog";
 import { isAuthFailure, isRateLimited } from "./errors";
-import imageAgentDefinition from "./image-agent.md" with { type: "text" };
 import imageRequestTemplate from "./image-request.md" with { type: "text" };
 import { stageImage } from "./media";
-import { lockAccount, runCli } from "./native";
+import { runCli } from "./native";
 import { invalidateUsage, rankAccounts, rateLimitDelay } from "./usage";
 
-const imageChatModel = "gemini-4-neon";
-
 async function generatedImage(brain: string): Promise<GeneratedImage> {
-	const files = await readdir(brain, { withFileTypes: true });
+	const files = await fs.readdir(brain, { withFileTypes: true });
 	for (const file of files) {
 		if (!file.isFile() || !/\.(png|jpe?g|webp|gif)$/i.test(file.name)) continue;
-		const bytes = await Bun.file(join(brain, file.name)).bytes();
+		const bytes = await Bun.file(path.join(brain, file.name)).bytes();
 		const metadata = parseImageMetadata(bytes);
 		if (!metadata?.width || !metadata.height) continue;
 		return { data: bytes.toBase64(), mimeType: metadata.mimeType, size: `${metadata.width}x${metadata.height}` };
 	}
 	throw new Error("generate_image returned no valid image.");
-}
-
-async function writeImageAgent(home: string) {
-	await Bun.write(join(home, ".gemini", "config", "agents", "agy-image.md"), imageAgentDefinition);
 }
 
 export const generateImage: NonNullable<ProviderConfig["generateImage"]> = async (model, request, options) => {
@@ -62,8 +55,9 @@ export const generateImage: NonNullable<ProviderConfig["generateImage"]> = async
 	let previousKey: string | undefined;
 	let directory: string | undefined;
 	try {
-		directory = await mkdtemp(join(tmpdir(), "agy-image-"));
-		const paths = request.inputImages?.map((image, i) => stageImage(directory!, i, image));
+		directory = await fs.mkdtemp(path.join(os.tmpdir(), "agy-image-"));
+		const paths: string[] = [];
+		for (const image of request.inputImages ?? []) paths.push(await stageImage(directory, paths.length, image));
 		const args = {
 			ImageName: "image",
 			Prompt: request.prompt,
@@ -101,13 +95,8 @@ export const generateImage: NonNullable<ProviderConfig["generateImage"]> = async
 			}
 			if (!account) break;
 			attempted.add(account.id);
-			if (isAccountCooling(account.id, "gemini")) {
+			if (await isAccountCooling(account.id, "gemini")) {
 				lastError = new Error("429 RESOURCE_EXHAUSTED.");
-				continue;
-			}
-			const unlock = await lockAccount(account.id, signal);
-			if (isAccountCooling(account.id, "gemini")) {
-				unlock();
 				continue;
 			}
 			let session: string | undefined;
@@ -115,38 +104,32 @@ export const generateImage: NonNullable<ProviderConfig["generateImage"]> = async
 			let succeeded = false;
 			let toolStarted = false;
 			try {
-				await writeImageAgent(account.home);
-				const result = await runCli(
-					{
-						cwd: directory,
-						agent: "agy-image",
-						model: imageChatModel,
-						effort: "low",
-						signal,
-						onText(delta) {
-							response += delta;
-						},
-						onSession(value) {
-							if (!/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(value))
-								throw new Error("Invalid image conversation ID.");
-							session = value;
-						},
-						onToolStart() {
-							toolStarted = true;
-						},
-						onTool(name, ok) {
-							if (name === "generate_image" && ok) succeeded = true;
-						},
+				const result = await runCli({
+					account,
+					cwd: directory,
+					prompt: text,
+					model: imageChatModel,
+					effort: "low",
+					signal,
+					onText(delta) {
+						response += delta;
 					},
-					account.home,
-					text,
-				);
+					onSession(value) {
+						if (!/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(value))
+							throw new Error("Invalid image conversation ID.");
+						session = value;
+					},
+					onImageTool(state) {
+						toolStarted = true;
+						if (state === "completed") succeeded = true;
+					},
+				});
 				if (!session || session !== result.sessionId || !succeeded) {
 					throw new Error(`generate_image failed. ${response.trim().slice(0, 400)}`);
 				}
-				const image = await generatedImage(join(account.home, ".gemini", "antigravity-cli", "brain", session));
+				const image = await generatedImage(path.join(account.home, ".gemini", "antigravity-cli", "brain", session));
 				signal?.throwIfAborted();
-				clearAccountFailure(account.id, "gemini");
+				await clearAccountFailure(account.id, "gemini");
 				markAccountUsed(account.id);
 				const u = result.usage;
 				return {
@@ -170,7 +153,7 @@ export const generateImage: NonNullable<ProviderConfig["generateImage"]> = async
 					const delay =
 						(await rateLimitDelay(account, imageChatModel, signal)) ??
 						5 * 60_000 + Math.floor(Math.random() * 10 * 60_000);
-					markAccountFailure(account.id, delay, "gemini");
+					await markAccountFailure(account.id, delay, "gemini");
 					errors.push(failure);
 					if (toolStarted) throw failure;
 					lastError = failure;
@@ -181,7 +164,7 @@ export const generateImage: NonNullable<ProviderConfig["generateImage"]> = async
 				}
 				if (isAuthFailure(failure)) {
 					invalidateUsage(account.id);
-					markAccountFailure(account.id, 5 * 60_000 + Math.floor(Math.random() * 10 * 60_000), "gemini");
+					await markAccountFailure(account.id, 5 * 60_000 + Math.floor(Math.random() * 10 * 60_000), "gemini");
 					errors.push(failure);
 					if (toolStarted) throw failure;
 					lastError = failure;
@@ -207,7 +190,7 @@ export const generateImage: NonNullable<ProviderConfig["generateImage"]> = async
 								});
 							}
 						} finally {
-							await rm(join(account.home, ".gemini", "antigravity-cli", "brain", session), {
+							await fs.rm(path.join(account.home, ".gemini", "antigravity-cli", "brain", session), {
 								recursive: true,
 								force: true,
 							});
@@ -217,8 +200,6 @@ export const generateImage: NonNullable<ProviderConfig["generateImage"]> = async
 					logger.warn("Could not clean up an agy image session", {
 						error: error instanceof Error ? error.message : String(error),
 					});
-				} finally {
-					unlock();
 				}
 			}
 		}
@@ -232,6 +213,6 @@ export const generateImage: NonNullable<ProviderConfig["generateImage"]> = async
 			throw new ProviderHttpError("Antigravity image generation is unavailable.", 429, { code: "rate_limit" });
 		throw last;
 	} finally {
-		if (directory) await rm(directory, { recursive: true, force: true });
+		if (directory) await fs.rm(directory, { recursive: true, force: true });
 	}
 };

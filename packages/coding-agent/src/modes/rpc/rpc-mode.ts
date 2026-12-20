@@ -34,6 +34,7 @@ import {
 	getExtensionUISelectOptionLabel,
 	timedOutAskDialogResult,
 } from "../../extensibility/extensions";
+import { ensureBuiltinProvider } from "../../extensibility/extensions/builtin";
 import {
 	type BuiltSkillPromptMessage,
 	loadSkillPrompt,
@@ -3265,6 +3266,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				// The login-warning acceptance is the exception: a plain yes/no the host can show.
 				let authEmitted = false;
 				try {
+					ensureBuiltinProvider(session.modelRegistry, command.providerId);
 					await session.modelRegistry.authStorage.oauth.login(command.providerId, {
 						onAuth: info => {
 							authEmitted = true;

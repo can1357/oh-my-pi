@@ -7,7 +7,6 @@ import { ensureAccounts } from "./accounts";
 import { runAgy } from "./cli";
 
 export const cost = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
-export const imageModel = "gemini-nano-banana-3";
 const levels: EffortType[] = [Effort.Low, Effort.Medium, Effort.High, Effort.XHigh, Effort.Max];
 
 const seedModelsById = new Map(
@@ -38,13 +37,15 @@ function providerModel(model: Model<Api>): ProviderModelConfig {
 	};
 }
 
-function imageSeed(): ProviderModelConfig {
-	const seed = seedModelsById.get(imageModel);
-	if (!seed) throw new Error("The Antigravity catalog has no image model.");
-	return { ...providerModel(seed), api: "antigravity-acp" };
+const imageSeed = Array.from(seedModelsById.values()).find(
+	model => model.kind === "image" && model.id === model.imageModel,
+);
+if (!imageSeed?.requestModelId || !seedModelsById.has(imageSeed.requestModelId)) {
+	throw new Error("The Antigravity catalog needs an image model and its chat driver.");
 }
-
-export const models: ProviderModelConfig[] = [imageSeed()];
+export const imageModel = imageSeed.id;
+export const imageChatModel = imageSeed.requestModelId;
+export const models: ProviderModelConfig[] = [{ ...providerModel(imageSeed), api: "antigravity-acp" }];
 
 const offlineChatModels: ProviderModelConfig[] = Array.from(seedModelsById.values())
 	.filter(model => model.kind !== "image")

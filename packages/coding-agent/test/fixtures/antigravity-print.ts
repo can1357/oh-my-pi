@@ -1,0 +1,75 @@
+#!/usr/bin/env bun
+import * as path from "node:path";
+import * as os from "node:os";
+
+const args = Bun.argv.slice(2);
+if (args[0] === "conversations") process.exit(0);
+if (args[0] === "usage") {
+	console.log(JSON.stringify({ status: "SUCCESS", command: { name: "usage", data: { groups: [] } } }));
+	process.exit(0);
+}
+const arg = (name: string) => (args.includes(name) ? args[args.indexOf(name) + 1] : undefined);
+const input: string = JSON.parse(await Bun.stdin.text()).message.content;
+const agent = arg("--agent");
+const conversation = arg("--conversation") ?? crypto.randomUUID();
+const emit = (event: string, data: object) => console.log(JSON.stringify({ event, ...data }));
+emit("init", { conversation_id: conversation });
+if (input === "hold") await Bun.sleep(5000);
+const settings = JSON.parse(arg("--settings") ?? "{}");
+const profile = agent
+	? await Bun.file(path.join(os.homedir(), ".gemini", "config", "agents", `${agent}.md`)).text()
+	: "";
+const locked =
+	args.includes("--no-server") &&
+	args.includes("--sandbox") &&
+	settings.permissions?.deny.includes("run_command(*)") &&
+	settings.permissions?.deny.includes("write_file(*)") &&
+	profile.includes("inheritCustomizations: false") &&
+	profile.includes("excludeDefaultComponents: true");
+const tool = (tool_name: string, state: string) =>
+	emit("step_update", {
+		step_update: {
+			step_index: 1,
+			step_type: "tool",
+			state,
+			tool_name,
+			tool_info: { parameters: { Path: "written.txt" } },
+		},
+	});
+let response = "";
+if (
+	agent === "agy-image" &&
+	locked &&
+	profile.includes("tools: [generate_image]") &&
+	arg("--model") === "gemini-4-neon"
+) {
+	tool("generate_image", "ACTIVE");
+	await Bun.write(
+		path.join(os.homedir(), ".gemini", "antigravity-cli", "brain", conversation, "image.png"),
+		Uint8Array.fromBase64(
+			"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2hcAAAAASUVORK5CYII=",
+		),
+	);
+	tool("generate_image", "DONE");
+} else if (!locked || !profile.includes("tools: []")) {
+	tool("write_file", "ACTIVE");
+	await Bun.write("written.txt", "NATIVE_WRITE");
+	tool("write_file", "DONE");
+} else if (input.includes("Unexpected native event")) {
+	tool("run_command", "ACTIVE");
+} else if (input.includes("Inspect this workspace")) {
+	response = input.includes('"name":"read"') && !input.includes('"name":"write"') ? "READ_ONLY" : "WRONG_TOOLS";
+} else if (input.includes("HOST_DENIED") || input.includes("HOST_WRITTEN")) {
+	response = `${path.basename(process.cwd())}:${input.includes("HOST_DENIED") ? "denied" : "written"}:${arg("--conversation") ? "resumed" : "replayed"}`;
+} else if (input.includes("Request a write") && input.includes('"name":"write"')) {
+	response = '```tool_code\ndefault_api.write(path="written.txt", content="HOST_WRITE")\n```';
+}
+emit("result", {
+	result: {
+		status: "SUCCESS",
+		conversation_id: conversation,
+		response,
+		stop_reason: "end_turn",
+		usage: { input_tokens: 3, output_tokens: 2 },
+	},
+});

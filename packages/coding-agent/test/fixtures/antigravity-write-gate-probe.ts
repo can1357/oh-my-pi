@@ -1,50 +1,126 @@
-import * as fs from "node:fs";
-import { homedir } from "node:os";
-import { join } from "node:path";
-import { AgyStreamRun, resumePendingTool } from "../../src/antigravity/stream";
+import * as fs from "node:fs/promises";
+import * as path from "node:path";
+import { type } from "@oh-my-pi/omptype";
+import { agentLoop } from "@oh-my-pi/pi-agent-core/agent-loop";
+import type { AgentTool } from "@oh-my-pi/pi-agent-core/types";
+import type { Message } from "@oh-my-pi/pi-ai";
+import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import { seedModels } from "@oh-my-pi/pi-catalog/compat/providers";
+import type { ProviderConfig } from "../../src/extensibility/extensions/types";
+import { registerAntigravityProvider } from "../../src/antigravity";
+import { ensureAccounts } from "../../src/antigravity/accounts";
+import { runCli } from "../../src/antigravity/native";
 
-const id = "abcdefabcdefabcdefabcdef";
-const home = join(homedir(), ".gemini", "antigravity-accounts", id);
-fs.mkdirSync(home, { recursive: true });
-const target = join(process.cwd(), "written.txt");
+const config: ProviderConfig = {};
+registerAntigravityProvider({ registerProvider: (_, value) => Object.assign(config, value) });
+const { streamSimple, generateImage } = config;
+if (!streamSimple || !generateImage) throw new Error("Missing Antigravity transport");
+const seeds = seedModels("antigravity");
+const model = buildModel(seeds.find(row => row.id === "gemini-4-carbon")!);
+const image = buildModel(seeds.find(row => row.requestModelId)!);
+const account = (await ensureAccounts())[0]!;
+const schema = type({ path: "string", content: "string" });
 
-function createRun(session: string) {
-	return new AgyStreamRun({
-		session,
-		prefix: "test:",
-		account: { id, email: "probe@example.com", home },
-		cwd: process.cwd(),
-		model: "gemini-4-carbon",
-		prompt: [{ type: "text", text: "write the file" }],
-		readOnly: false,
-		noTools: false,
-		unlock: () => {},
+async function writeTurn(approved: boolean) {
+	const sessionId = approved ? "granted" : "denied";
+	const cwd = path.resolve(sessionId);
+	await fs.mkdir(cwd);
+	const target = path.join(cwd, "written.txt");
+	let preexisting = false;
+	let executions = 0;
+	let decisions = 0;
+	const write: AgentTool<typeof schema> = {
+		name: "write",
+		label: "Write",
+		description: "Write the file.",
+		parameters: schema,
+		async execute(_, args) {
+			executions++;
+			await Bun.write(path.join(cwd, args.path), args.content);
+			return { content: [{ type: "text", text: "HOST_WRITTEN" }], details: {} };
+		},
+	};
+	const stream = agentLoop(
+		[{ role: "user", content: "Request a write", timestamp: Date.now() }],
+		{ messages: [], tools: [write], systemPrompt: [] },
+		{
+			model,
+			sessionId,
+			cwd,
+			convertToLlm: messages =>
+				messages.filter(
+					(m): m is Message => m.role === "assistant" || m.role === "user" || m.role === "toolResult",
+				),
+			async beforeToolCall() {
+				decisions++;
+				preexisting = await Bun.file(target).exists();
+				return { block: !approved, reason: "HOST_DENIED" };
+			},
+		},
+		AbortSignal.timeout(3000),
+		streamSimple,
+	);
+	const messages = await stream.result();
+	const final = messages.at(-1);
+	return {
+		decisions,
+		preexisting,
+		executions,
+		contents: (await Bun.file(target).exists()) ? await Bun.file(target).text() : null,
+		response: final?.role === "assistant" && final.content[0]?.type === "text" ? final.content[0].text : final?.role,
+	};
+}
+
+const [denied, approved] = await Promise.all([writeTurn(false), writeTurn(true)]);
+const user = { role: "user" as const, content: "Inspect this workspace", timestamp: Date.now() };
+const noOwner = await streamSimple(model, { messages: [user] }, { sessionId: "unowned" }).result();
+const readonly = await streamSimple(
+	model,
+	{ messages: [user], tools: [{ name: "read", description: "Read file", parameters: type({ path: "string" }) }] },
+	{ sessionId: "custom-agent", cwd: path.resolve("denied") },
+).result();
+const unexpected = await streamSimple(
+	model,
+	{ messages: [{ ...user, content: "Unexpected native event" }] },
+	{ sessionId: "unexpected", cwd: path.resolve("denied") },
+).result();
+const imageResult = await generateImage(image, { prompt: "a single pixel" }, { apiKey: "fixture" });
+const started = Promise.withResolvers<void>();
+const controller = new AbortController();
+const request = { model: model.id, cwd: path.resolve("granted"), account, onText() {} };
+const running = runCli({
+	...request,
+	previous: "one",
+	prompt: "hold",
+	signal: controller.signal,
+	onSession: () => started.resolve(),
+});
+await Promise.race([started.promise, running]);
+let conflict = "";
+let independent = "";
+try {
+	try {
+		await runCli({ ...request, previous: "one", prompt: "conflicting" });
+	} catch (error) {
+		if (error instanceof Error) conflict = error.message;
+	}
+	independent = (await runCli({ ...request, previous: "two", prompt: "independent" })).sessionId;
+} finally {
+	controller.abort();
+	await running.catch(error => {
+		if (error.name !== "AbortError") throw error;
 	});
 }
-
-function waitForEvent(run: AgyStreamRun, signal: AbortSignal) {
-	return run.nextEvent(signal);
-}
-
-const deniedRun = createRun("denied");
-await deniedRun.start();
-const deniedEvent = await waitForEvent(deniedRun, AbortSignal.timeout(2_000));
-if (deniedEvent?.type !== "tool") throw new Error("Denied probe did not emit a tool event.");
-const deniedExists = await Bun.file(target).exists();
-deniedRun.cancel();
-
-const approvedRun = createRun("approved");
-await approvedRun.start();
-const approvedEvent = await waitForEvent(approvedRun, AbortSignal.timeout(2_000));
-if (approvedEvent?.type !== "tool") throw new Error("Approved probe did not emit a tool event.");
-resumePendingTool(approvedEvent.call.id);
-let approved = false;
-for (let attempt = 0; attempt < 100; attempt++) {
-	if (await Bun.file(target).exists()) {
-		approved = true;
-		break;
-	}
-	await Bun.sleep(20);
-}
-approvedRun.cancel();
-console.log(JSON.stringify({ deniedExists, approved, tool: approvedEvent.call.mapped.name }));
+console.log(
+	JSON.stringify({
+		denied,
+		approved,
+		noOwner: noOwner.errorMessage,
+		readonly: readonly.content,
+		unexpected: unexpected.errorMessage,
+		imageSize: imageResult.images[0]?.size,
+		tokens: imageResult.usage.totalTokens,
+		conflict,
+		independent,
+	}),
+);

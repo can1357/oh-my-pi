@@ -1,14 +1,15 @@
-import { existsSync, mkdirSync } from "node:fs";
-import { homedir } from "node:os";
-import { join } from "node:path";
+import * as fs from "node:fs/promises";
+import * as os from "node:os";
+import * as path from "node:path";
+import { isEnoent } from "@oh-my-pi/pi-utils";
 import { agyCredentialEnv } from "@oh-my-pi/pi-ai/providers/antigravity-cli/credentials";
 
 export const provider = "antigravity";
-export const agyPath = process.env.AGY_BIN || Bun.which("agy") || `${homedir()}/.local/bin/agy`;
-export const accountsRoot = `${homedir()}/.gemini/antigravity-accounts`;
-export const accountsFile = `${accountsRoot}/accounts.json`;
-export const globalStateDir = `${homedir()}/.gemini/antigravity-cli`;
-export const globalConfigDir = `${homedir()}/.gemini/config`;
+export const agyPath = process.env.AGY_BIN || Bun.which("agy") || path.join(os.homedir(), ".local", "bin", "agy");
+export const accountsRoot = path.join(os.homedir(), ".gemini", "antigravity-accounts");
+export const accountsFile = path.join(accountsRoot, "accounts.json");
+export const globalStateDir = path.join(os.homedir(), ".gemini", "antigravity-cli");
+export const globalConfigDir = path.join(os.homedir(), ".gemini", "config");
 export const tokenFileNames = [
 	"antigravity-oauth-token-unified",
 	"antigravity-oauth-token-unified-session",
@@ -35,14 +36,14 @@ const keys = [
 ];
 const browserKeys = ["DISPLAY", "WAYLAND_DISPLAY", "XDG_DATA_DIRS", "BROWSER", "WSL_DISTRO_NAME", "WSL_INTEROP"];
 
-export function agyEnv(home = homedir(), browser = false) {
+export function agyEnv(home = os.homedir(), browser = false) {
 	const env: Record<string, string> = {};
 	for (const key of browser ? [...keys, ...browserKeys] : keys) {
 		const value = process.env[key];
 		if (value) env[key] = value;
 	}
 	env.HOME = home;
-	if (env.XDG_CONFIG_HOME) env.XDG_CONFIG_HOME = join(home, ".config");
+	if (env.XDG_CONFIG_HOME) env.XDG_CONFIG_HOME = path.join(home, ".config");
 	for (const [key, value] of Object.entries(agyCredentialEnv())) env[key] = value;
 	return env;
 }
@@ -61,26 +62,33 @@ export interface AgyRunOptions {
 	cwd?: string;
 }
 
-export function agyInvocation(args: string[], home = homedir(), browser = false) {
-	const stateDir = join(home, ".gemini", "antigravity-cli");
-	const token = join(stateDir, "antigravity-oauth-token-unified");
-	const conversations = join(stateDir, "conversations");
+async function agyInvocation(args: string[], home = os.homedir(), browser = false) {
+	const stateDir = path.join(home, ".gemini", "antigravity-cli");
 	const bwrap = Bun.which("bwrap");
-	if (home === homedir() || !bwrap || !existsSync(token) || !existsSync(conversations)) {
-		return { cmd: [agyPath, ...args], env: agyEnv(home, browser) };
+	if (
+		home !== os.homedir() &&
+		bwrap &&
+		(await Bun.file(path.join(stateDir, "antigravity-oauth-token-unified")).exists())
+	) {
+		try {
+			await fs.access(path.join(stateDir, "conversations"));
+			await fs.mkdir(globalStateDir, { recursive: true, mode: 0o700 });
+			return {
+				cmd: [bwrap, "--dev-bind", "/", "/", "--bind", stateDir, globalStateDir, "--", agyPath, ...args],
+				env: agyEnv(os.homedir(), browser),
+			};
+		} catch (error) {
+			if (!isEnoent(error)) throw error;
+		}
 	}
-	if (!existsSync(globalStateDir)) mkdirSync(globalStateDir, { recursive: true, mode: 0o700 });
-	return {
-		cmd: [bwrap, "--dev-bind", "/", "/", "--bind", stateDir, globalStateDir, "--", agyPath, ...args],
-		env: { ...agyEnv(homedir(), browser), ...agyCredentialEnv() },
-	};
+	return { cmd: [agyPath, ...args], env: agyEnv(home, browser) };
 }
 
 export async function runAgy(args: string[], options: AgyRunOptions = {}): Promise<AgyRun> {
 	options.signal?.throwIfAborted();
-	const invocation = agyInvocation(args, options.home, options.browser);
+	const invocation = await agyInvocation(args, options.home, options.browser);
 	const child = Bun.spawn(invocation.cmd, {
-		cwd: options.cwd ?? homedir(),
+		cwd: options.cwd ?? os.homedir(),
 		env: invocation.env,
 		stdin: "ignore",
 		stdout: "pipe",
@@ -96,7 +104,7 @@ export async function runAgy(args: string[], options: AgyRunOptions = {}): Promi
 	return { code, stdout, stderr };
 }
 
-export async function loginStatus(home = homedir(), signal?: AbortSignal): Promise<string | undefined> {
+export async function loginStatus(home = os.homedir(), signal?: AbortSignal): Promise<string | undefined> {
 	const result = await runAgy(["login", "--status"], { home, signal, timeout: 10_000 });
 	if (result.code === 1) return undefined;
 	if (result.code !== 0) throw new Error("Could not read the active agy account.");

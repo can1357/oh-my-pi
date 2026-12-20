@@ -5,11 +5,12 @@
 provider "antigravity" {
 	default-model "gemini-4-carbon"
 	preserves-max-output-tokens #false
-	requires-native-tools #true
 	image-model "gemini-nano-banana-3"
 
 	seed api="antigravity-acp" base-url="local://agy-cli" bundle="fallback" {
 		model "gemini-nano-banana-3" name="Nano Banana 3" {
+			// The CLI takes a chat model and dispatches generate_image itself.
+			request-model-id "gemini-4-neon"
 			reasoning #false
 			input "text" "image"
 			cost input=0 output=0 cache-read=0 cache-write=0
