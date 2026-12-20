@@ -76,6 +76,7 @@ import {
 	restrictedFolderReason,
 } from "../tools/approval";
 import { getApprovalGrants } from "../tools/approval-cache";
+import { isReviewableApproval } from "../tools/approval-review";
 import { wrapToolWithMetaNotice } from "../tools/output-meta";
 import { isFilesystemSourcePath } from "../tools/path-utils";
 import { supportsExternalThinking } from "../tools/think";
@@ -1599,16 +1600,6 @@ export class SessionTools {
 					if (!permissionIntent) {
 						return await target.execute(toolCallId, args as never, signal, onUpdate, ctx as never);
 					}
-					// Preserve the exact arguments authorized by a selected or
-					// persisted ACP grant; inner handlers may mutate `args` in place.
-					const approvedCtx = (ctx ? { ...ctx, acpApprovedArgs: structuredCloneJSON(args) } : ctx) as never;
-					const command =
-						target.name === "bash" && args && typeof args === "object" && !Array.isArray(args)
-							? stringProperty(args, "command")
-							: undefined;
-					const commandContent = command
-						? [{ type: "content" as const, content: { type: "text" as const, text: `$ ${command}` } }]
-						: undefined;
 					// Short-circuit on persisted decisions.
 					const persisted = cacheable ? this.#acpPermissionDecisions.get(permissionIntent.cacheKey) : undefined;
 					if (persisted === "reject_always") {
@@ -1617,6 +1608,19 @@ export class SessionTools {
 					if (signal?.aborted) {
 						throw new ToolAbortError("Permission request cancelled");
 					}
+					// The inner broker reviews the final, possibly rewritten arguments and asks ACP on handoff.
+					// ACP's implicit-yolo prompt has no corresponding inner approval.
+					if (
+						!persisted &&
+						target instanceof ExtensionToolWrapper &&
+						mode === approvalMode &&
+						isReviewableApproval(approvalMode, acpResolved, this.#host.extensionRunner()?.approvalReviewer)
+					) {
+						return await target.execute(toolCallId, args as never, signal, onUpdate, ctx as never);
+					}
+					// Preserve the exact arguments authorized by a selected or
+					// persisted ACP grant; inner handlers may mutate `args` in place.
+					const approvedCtx = (ctx ? { ...ctx, acpApprovedArgs: structuredCloneJSON(args) } : ctx) as never;
 					if (cfgToolInterceptorEnabled.get(this.#host.settings)) {
 						const aliases = [acpResolved.policyKey, target.customWireName].filter(
 							(alias): alias is string => typeof alias === "string" && alias.length > 0 && alias !== target.name,
@@ -1653,6 +1657,13 @@ export class SessionTools {
 					if (ctx?.approvalUnavailable) {
 						throw new ToolError(`Tool "${target.name}" requires approval, but ${ctx.approvalUnavailable}.`);
 					}
+					const command =
+						target.name === "bash" && args && typeof args === "object" && !Array.isArray(args)
+							? stringProperty(args, "command")
+							: undefined;
+					const commandContent = command
+						? [{ type: "content" as const, content: { type: "text" as const, text: `$ ${command}` } }]
+						: undefined;
 					let settleApproval: (approved: boolean, reason?: string) => Promise<void> = async () => {};
 					try {
 						const outcome = await requestPermissionWithSteering(

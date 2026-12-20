@@ -1031,7 +1031,7 @@ export interface ApprovalRequestOptions {
 	answerable: boolean;
 	/** The call's abort signal: aborting rejects the request, closes the dialog and turns later answers away. */
 	signal?: AbortSignal;
-	/** Redacts a resolution reason (an error message can quote a named secret) before it is reported. */
+	/** Redacts named secrets in review and resolution reasons before they are shown or recorded. */
 	sanitizeText?: (text: string) => string;
 	/** Runs right before the host's dialog opens; not when an extension or the reviewer answered first. */
 	onDialog?: () => void;
@@ -1054,6 +1054,13 @@ export interface ApprovalBrokerReporting {
 	/** The session journal the records go to; read per request, as the runner's session can change. */
 	records(): ApprovalRecordSink;
 	reviewer?(): ApprovalReviewer | undefined;
+}
+
+interface PendingReview {
+	reviewer: ApprovalReviewer;
+	request: ReviewableApproval;
+	recordRequested(): Promise<void>;
+	escalation?: ApprovalReview & { decision: "ask" };
 }
 
 interface OpenApproval {
@@ -1149,12 +1156,14 @@ export class ApprovalBroker {
 					approved,
 					...(reason ? { reason } : {}),
 					by,
-					...(review ? { review } : {}),
+					...(review ? { review: { ...review } } : {}),
 				}),
 			).catch(error => {
 				if (!signal?.aborted) throw error;
 			});
 		};
+		const review: PendingReview | undefined = reviewer &&
+			reviewable && { reviewer, request: reviewable, recordRequested };
 		let outcome: ApprovalOutcome;
 		try {
 			const prompt =
@@ -1166,14 +1175,18 @@ export class ApprovalBroker {
 				// `tool_approval_requested` without awaiting first, so `announced` matches what handlers saw.
 				if (signal?.aborted) throw new AbortError(signal);
 				announced = true;
-				const review = reviewer && reviewable && { reviewer, request: reviewable, recordRequested };
 				outcome = await this.#settle(ui, prompt, options, requestedHandlers, review);
 			} else {
 				// No prompt means nobody could read it: no UI and no approval handlers, so the call is refused.
 				outcome = { answer: "deny", by: "local" };
 			}
 		} catch (error) {
-			await reportResolved(false, "local", error instanceof Error ? error.message : "approval aborted");
+			await reportResolved(
+				false,
+				"local",
+				error instanceof Error ? error.message : "approval aborted",
+				review?.escalation,
+			);
 			throw error;
 		}
 		const approved = outcome.answer !== "deny";
@@ -1191,9 +1204,7 @@ export class ApprovalBroker {
 		prompt: ExtensionApprovalPrompt,
 		options: ApprovalRequestOptions,
 		requestedHandlers: boolean,
-		review:
-			| { reviewer: ApprovalReviewer; request: ReviewableApproval; recordRequested: () => Promise<void> }
-			| undefined,
+		review: PendingReview | undefined,
 	): Promise<ApprovalOutcome> {
 		const { subject, signal, resolved } = options;
 		const answerable = options.answerable && ui !== undefined;
@@ -1201,7 +1212,6 @@ export class ApprovalBroker {
 		const { promise, resolve, reject } = Promise.withResolvers<ApprovalOutcome>();
 		const dialog = new AbortController();
 		let settled = false;
-		let escalation: (ApprovalReview & { decision: "ask" }) | undefined;
 		// The one settle point. An approval leaves the open set as it settles, so nothing can answer it twice.
 		const finish = (outcome: ApprovalOutcome | Error): void => {
 			if (settled) return;
@@ -1210,7 +1220,10 @@ export class ApprovalBroker {
 			signal?.removeEventListener("abort", onAbort);
 			dialog.abort();
 			if (outcome instanceof Error) reject(outcome);
-			else resolve(escalation && outcome.by !== "reviewer" ? { ...outcome, review: escalation } : outcome);
+			else
+				resolve(
+					review?.escalation && outcome.by !== "reviewer" ? { ...outcome, review: review.escalation } : outcome,
+				);
 		};
 		const onAbort = () => finish(new AbortError(signal!));
 		signal?.addEventListener("abort", onAbort, { once: true });
@@ -1237,14 +1250,31 @@ export class ApprovalBroker {
 			if (settled) return;
 			let shown = prompt;
 			if (review) {
-				const commit = await review.reviewer.prepare(review.request, prompt, dialog.signal);
+				const { reviewer, request } = review;
+				// A session switch can retire the reviewer while handlers run or while it prepares its answer.
+				const commit =
+					this.reporting.reviewer?.() === reviewer
+						? await reviewer.prepare(structuredCloneJSON(request), structuredClone(prompt), dialog.signal)
+						: undefined;
 				if (settled) return;
-				const report = commit();
-				if (report.decision !== "ask") {
-					return finish({ answer: report.decision === "allow" ? "once" : "deny", by: "reviewer", review: report });
+				if (commit && this.reporting.reviewer?.() === reviewer) {
+					const result = commit();
+					const reason = sanitizeText(options.sanitizeText?.(result.reason) ?? result.reason)
+						.replace(/\s+/g, " ")
+						.trim();
+					const report = { ...result, reason };
+					if (report.decision !== "ask") {
+						return finish({
+							answer: report.decision === "allow" ? "once" : "deny",
+							by: "reviewer",
+							review: report,
+						});
+					}
+					review.escalation = report;
+					shown = { ...prompt, review: report.reason };
+					const open = this.#open.get(subject.approvalId);
+					if (open) open.prompt = shown;
 				}
-				escalation = report;
-				shown = { ...prompt, review: report.reason };
 				await review.recordRequested();
 				if (settled) return;
 			}

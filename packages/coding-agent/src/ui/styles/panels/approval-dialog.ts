@@ -18,6 +18,7 @@ const DETAIL_ROWS = 8;
 
 interface ApprovalTerm {
 	readonly title: string;
+	readonly reviewNote?: string;
 	readonly drafting: boolean;
 	readonly draftHost: boolean;
 	/** Only a click, the approve keys and cancel answer; Enter never sends the draft. */
@@ -42,7 +43,7 @@ defineRolePainter("col", "omp.approval", (node, cx): Block => {
 	const layout = (width: number) => entries.flatMap(entry => (entry.wraps ? wrap(entry.text, width) : [entry.text]));
 	let lines = layout(inner);
 	if (lines.length > DETAIL_ROWS) lines = layout(inner - 1);
-	const content: string[] = [];
+	const content = term.reviewNote === undefined ? [] : wrap(theme.fg("text", term.reviewNote), inner);
 	if (lines.length === 0) content.push("");
 	else if (lines.length <= DETAIL_ROWS)
 		for (const line of lines) content.push(truncate(line, inner, theme.symbols.ellipsis));

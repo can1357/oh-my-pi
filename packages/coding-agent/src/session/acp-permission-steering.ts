@@ -2,7 +2,9 @@ import type { AgentToolContext } from "@oh-my-pi/pi-agent-core";
 import { ToolAbortError } from "../tools/tool-errors";
 import type { SessionToolsHost } from "./session-tools";
 
-export type PermissionHost = Pick<SessionToolsHost, "agent" | "steeringArrivalSignal" | "steeringArrivalPromote">;
+export interface PermissionHost extends Pick<SessionToolsHost, "steeringArrivalSignal" | "steeringArrivalPromote"> {
+	agent: Pick<SessionToolsHost["agent"], "getInterruptMode">;
+}
 
 /**
  * Runs an ACP permission wait with the owning turn's user-steering and abort semantics. `request` gets one
@@ -11,7 +13,7 @@ export type PermissionHost = Pick<SessionToolsHost, "agent" | "steeringArrivalSi
 export async function requestPermissionWithSteering<T>(
 	host: PermissionHost,
 	signal: AbortSignal | undefined,
-	context: AgentToolContext | undefined,
+	context: Pick<AgentToolContext, "primarySessionToolCall" | "toolCall"> | undefined,
 	request: (signal: AbortSignal) => Promise<T>,
 	beforeWait?: () => void | Promise<void>,
 ): Promise<T> {

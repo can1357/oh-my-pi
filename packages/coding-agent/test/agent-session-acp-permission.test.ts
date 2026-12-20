@@ -37,7 +37,8 @@ import {
 } from "@oh-my-pi/pi-coding-agent/secrets/message-transform";
 import { SecretObfuscator } from "@oh-my-pi/pi-coding-agent/secrets/obfuscator";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
-import { ApprovalBroker } from "@oh-my-pi/pi-coding-agent/tools/approval";
+import { ApprovalBroker, type ApprovalMode } from "@oh-my-pi/pi-coding-agent/tools/approval";
+import type { ApprovalReview, ReviewableApproval } from "@oh-my-pi/pi-coding-agent/tools/approval-review";
 import * as toolInterceptor from "@oh-my-pi/pi-coding-agent/tools/tool-interceptor";
 import { BashTool } from "@oh-my-pi/pi-coding-agent/tools/bash";
 import { WriteTool } from "@oh-my-pi/pi-coding-agent/tools/write";
@@ -1381,6 +1382,119 @@ it("short-circuits non-bash tools.approval deny before toolInterceptor or ACP re
 	).rejects.toThrow('Tool "edit" is blocked by user policy.');
 	expect(bridge.requests).toHaveLength(0);
 	expect(editTool.executeCalls).toBe(0);
+});
+
+function registerReviewer(runner: ExtensionRunner, review: ApprovalReview, mode: ApprovalMode = "always-ask") {
+	const requests: ReviewableApproval[] = [];
+	runner.approvalReviewer = {
+		mode,
+		async prepare(request) {
+			requests.push(request);
+			return () => review;
+		},
+	};
+	return requests;
+}
+
+it.each(["allow", "deny", "ask"] as const)("reviews ordinary ACP bash before asking the client: %s", async decision => {
+	const bridge = makeBridge();
+	const tool = makeFakeTool("bash");
+	tool.approval = new BashTool(makeToolSession(bridge)).approval;
+	const { runner, manager, settings } = await gate([tool], bridge, ALWAYS_ASK, { extensionRunner: true });
+	const reviews = registerReviewer(runner, { decision, via: "model", reason: "Check the output." });
+	const args = { command: "echo reviewed" };
+	const call = run("bash", args, { ctx: testToolContext(settings) });
+	if (decision === "deny") await expect(call).rejects.toThrow("Check the output.");
+	else await call;
+
+	expect(reviews).toMatchObject([{ toolName: "bash", call: { args } }]);
+	expect(approvalRecords(manager).map(record => record.customType)).toEqual([
+		"tool_approval_requested",
+		"tool_approval_resolved",
+	]);
+	expect(tool.executeCalls).toBe(decision === "deny" ? 0 : 1);
+	expect(bridge.requests).toHaveLength(decision === "ask" ? 1 : 0);
+	if (decision === "ask") {
+		expect(bridge.requests[0]).toMatchObject({
+			rawInput: args,
+			content: [{ type: "content", content: { text: expect.stringContaining("Reviewer: Check the output.") } }],
+		});
+	}
+});
+
+it("honors a client rejection when the reviewer hands off an ACP delete", async () => {
+	const bridge = makeBridge(selected("reject_once"));
+	const tool = makeFakeTool("delete");
+	const { runner, settings } = await gate([tool], bridge, ALWAYS_ASK, { extensionRunner: true });
+	const reviews = registerReviewer(runner, { decision: "ask", via: "model", reason: "Check the target." });
+	await expect(run("delete", { path: GONE }, { ctx: testToolContext(settings) })).rejects.toThrow(/by user/);
+	expect(reviews).toHaveLength(1);
+	expect(bridge.requests).toHaveLength(1);
+	expect(tool.executeCalls).toBe(0);
+});
+
+it.each<[string, Record<string, unknown>, ApprovalMode]>([
+	["implicit yolo", {}, "yolo"],
+	["a different reviewer mode", ALWAYS_ASK, "write"],
+	["a user prompt", { ...ALWAYS_ASK, "tools.approval": { bash: "prompt" } }, "always-ask"],
+	["a restricted folder", { ...ALWAYS_ASK, "tools.restrictedFolders": ["/tmp"] }, "always-ask"],
+])("keeps the ACP client gate for %s", async (_case, config, mode) => {
+	const bridge = makeBridge(selected("reject_once"));
+	const tool = makeFakeTool("bash");
+	const { runner, settings } = await gate([tool], bridge, config, { extensionRunner: true });
+	const reviews = registerReviewer(runner, { decision: "allow", via: "model", reason: "Routine." }, mode);
+	const ctx = testToolContext(settings);
+	await expect(run("bash", { command: "echo hi", cwd: "/tmp" }, { ctx })).rejects.toThrow(/by user/);
+	expect(bridge.requests).toHaveLength(1);
+	expect(reviews).toHaveLength(0);
+	expect(tool.executeCalls).toBe(0);
+});
+
+it("keeps an ACP rejection made before the reviewer registered", async () => {
+	const bridge = makeBridge(selected("reject_always"));
+	const tool = makeFakeTool("bash");
+	const { runner, settings } = await gate([tool], bridge, ALWAYS_ASK, { extensionRunner: true });
+	const ctx = testToolContext(settings);
+	await expect(run("bash", { command: "echo first" }, { ctx })).rejects.toThrow(/rejected by user/);
+	const reviews = registerReviewer(runner, { decision: "allow", via: "model", reason: "Routine." });
+	await expect(run("bash", { command: "echo second" }, { ctx })).rejects.toThrow(/rejected by user/);
+	expect(bridge.requests).toHaveLength(1);
+	expect(reviews).toHaveLength(0);
+	expect(tool.executeCalls).toBe(0);
+});
+
+it("keeps the client gate for an unwrapped ACP tool even with a session reviewer", async () => {
+	const bridge = makeBridge(selected("reject_once"));
+	const tool = makeFakeTool("bash");
+	const { runner, manager, settings } = await makeRunner(ALWAYS_ASK);
+	await createSession([tool], { bridge, settings: ALWAYS_ASK, sessionManager: manager, extensionRunner: runner });
+	await session!.setActiveToolsByName(["bash"]);
+	const reviews = registerReviewer(runner, { decision: "allow", via: "model", reason: "Routine." });
+	await expect(run("bash", { command: "echo hi" }, { ctx: testToolContext(settings) })).rejects.toThrow(
+		/rejected by user/,
+	);
+	expect(bridge.requests).toHaveLength(1);
+	expect(reviews).toHaveLength(0);
+	expect(tool.executeCalls).toBe(0);
+});
+
+it("rechecks ACP bash pattern overrides on the input a tool_call handler rewrites", async () => {
+	const config = { ...ALWAYS_ASK, "bash.patterns": [{ match: "echo confirm*", approval: "prompt" }] };
+	const bridge = makeBridge(selected("reject_once"));
+	const tool = makeFakeTool("bash");
+	tool.approval = new BashTool({ ...makeToolSession(bridge), settings: Settings.isolated(config) }).approval;
+	const { runner, settings } = await gate([tool], bridge, config, { extensionRunner: true });
+	const reviews = registerReviewer(runner, { decision: "allow", via: "model", reason: "Routine." });
+	const ctx = testToolContext(settings);
+	const forced = { command: "echo confirm" };
+	await expect(run("bash", forced, { ctx })).rejects.toThrow(/rejected by user/);
+
+	spyOn(runner, "hasHandlers").mockImplementation(event => event === "tool_call");
+	spyOn(runner, "emitToolCall").mockResolvedValue({ input: forced });
+	await expect(run("bash", { command: "echo ordinary" }, { ctx })).rejects.toThrow(/by user/);
+	expect(bridge.requests.map(request => request.rawInput)).toEqual([forced, forced]);
+	expect(reviews).toHaveLength(0);
+	expect(tool.executeCalls).toBe(0);
 });
 
 it("always-ask ACP bash: grants satisfy the inner prompt, patterns decide, persistent grants skip critical commands", async () => {

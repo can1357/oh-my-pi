@@ -1,6 +1,14 @@
 import type { ToolTier } from "@oh-my-pi/pi-agent-core";
+import { prompt } from "@oh-my-pi/pi-utils";
 import type { ExtensionApprovalPrompt } from "../extensibility/extensions/types";
-import type { ApprovalMode, ApprovalOutcome, ApprovalRequestOptions, ApprovalRequestSubject } from "./approval";
+import refusalTemplate from "../prompts/tools/approval-review-refused.md" with { type: "text" };
+import type {
+	ApprovalMode,
+	ApprovalOutcome,
+	ApprovalRequestOptions,
+	ApprovalRequestSubject,
+	ResolvedApproval,
+} from "./approval";
 
 export interface ApprovalCall {
 	/** The arguments that will run: after `tool_call` rewrites, named secrets masked. */
@@ -44,30 +52,28 @@ export interface ApprovalReviewer {
 	): Promise<() => ApprovalReview>;
 }
 
+export function isReviewableApproval(
+	mode: ApprovalMode,
+	resolved: ResolvedApproval,
+	reviewer: ApprovalReviewer | undefined,
+): boolean {
+	return reviewer?.mode === mode && resolved.policy === "prompt" && resolved.source === "mode" && !resolved.override;
+}
+
 export function reviewableApproval(
 	{ subject, resolved, call }: Pick<ApprovalRequestOptions, "subject" | "resolved" | "call">,
 	reviewer: ApprovalReviewer | undefined,
 ): ReviewableApproval | undefined {
-	if (!reviewer || !call || subject.approvalMode !== reviewer.mode || subject.safetyChecks) return undefined;
-	if (resolved.policy !== "prompt" || resolved.source !== "mode" || resolved.override) return undefined;
+	if (!call || subject.safetyChecks) return undefined;
+	if (!isReviewableApproval(subject.approvalMode, resolved, reviewer)) return undefined;
 	return { ...subject, tier: resolved.tier, call } as ReviewableApproval;
 }
 
 export function reviewRefusal(toolName: string, outcome: ApprovalOutcome, hasUI: boolean): string | undefined {
-	if (outcome.by === "reviewer") {
-		if (outcome.answer !== "deny") return undefined;
-		return (
-			`Blocked by reviewer: ${outcome.review.reason}\n` +
-			"Do not try to reach the same outcome through a workaround, indirect execution, or a different tool. " +
-			"Use a materially safer alternative, or stop and ask the user."
-		);
-	}
-	if (!outcome.review || hasUI) return undefined;
-	return (
-		`"${toolName}" was not run: the reviewer did not approve it and no interactive UI is available to ask the user.\n` +
-		`Reviewer: ${outcome.review.reason}\n` +
-		"Do not try to reach the same outcome another way. Stop and ask the user."
-	);
+	if (outcome.answer !== "deny" || !outcome.review) return undefined;
+	const denied = outcome.by === "reviewer";
+	if (!denied && hasUI) return undefined;
+	return prompt.render(refusalTemplate, { denied, tool: toolName, reason: outcome.review.reason }).trim();
 }
 
 export function approvalPromptText(prompt: Pick<ExtensionApprovalPrompt, "full" | "review">): string {

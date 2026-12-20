@@ -29,7 +29,7 @@ export interface AcpApprovalCall {
 	sessionGrant: boolean;
 	sanitizeText?: (text: string) => string;
 	signal: AbortSignal | undefined;
-	context: AgentToolContext | undefined;
+	context: Pick<AgentToolContext, "primarySessionToolCall" | "toolCall" | "cursorToolCall"> | undefined;
 	/** A card the client had not seen opened: `finish` reports how the call settled. */
 	onCardOpened?(finish: (status: "completed" | "failed") => void): void;
 }

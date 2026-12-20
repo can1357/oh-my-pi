@@ -8,6 +8,7 @@
  */
 import { afterEach, beforeEach, describe, expect, it, spyOn, vi } from "bun:test";
 import * as fsp from "node:fs/promises";
+import { Agent } from "@oh-my-pi/pi-agent-core";
 import { CollabGuestLink } from "@oh-my-pi/pi-coding-agent/collab/guest";
 import { CollabHost } from "@oh-my-pi/pi-coding-agent/collab/host";
 import { COLLAB_PROTO, type CollabFrame } from "@oh-my-pi/pi-coding-agent/collab/protocol";
@@ -19,8 +20,10 @@ import type {
 } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import { ExtensionUiController } from "@oh-my-pi/pi-coding-agent/modes/controllers/extension-ui-controller";
 import type { InteractiveModeContext, InteractiveSelectorDialogOptions } from "@oh-my-pi/pi-coding-agent/modes/types";
+import { corpusEnvironment, describeTree } from "@oh-my-pi/pi-tui/testing/corpus";
 import { MAX_AUTO_REJOINS } from "@oh-my-pi/pi-wire";
-import { createInteractiveModeContext } from "../helpers/interactive-mode-context";
+import { setNative } from "../helpers/btw-ui";
+import { attachTerminal, createInteractiveModeContext } from "../helpers/interactive-mode-context";
 import {
 	defer,
 	guestContext,
@@ -401,6 +404,50 @@ function askContext(): InteractiveModeContext {
 		closeLinkBrowser: () => {},
 	});
 }
+
+it.each(["terminal", "Tern"])("shows the handoff reason once at the start of a long %s guest approval", async face => {
+	const ctx = askContext();
+	Object.assign(ctx.session, {
+		agent: new Agent(),
+		getQueuedMessages: () => ({ steering: [], followUp: [], liveSteered: 0 }),
+	});
+	const host = await startHost(ctx);
+	const guestUi = createInteractiveModeContext();
+	if (face === "Tern") setNative(guestUi.shell, true);
+	const guestController = new ExtensionUiController(guestUi);
+	const term = attachTerminal(guestUi);
+	const guest = new CollabGuestLink(
+		guestContext({ showHookSelector: guestController.showHookSelector.bind(guestController) }),
+	);
+	const abort = new AbortController();
+	try {
+		await guest.join(host.link);
+		const pending = new ExtensionUiController(ctx).showCollabAwareApproval(
+			{
+				full: `Allow tool: write\nPath: notes.txt\n${"Pending content\n".repeat(30)}End of content`,
+				compact: "Allow tool: write\nPath: notes.txt · Pending content…",
+				review: "The destination needs a human check.",
+			},
+			{ signal: abort.signal },
+		);
+		await waitFor(() => guestUi.hookSelector !== undefined, "guest did not open the approval");
+		term.render();
+		const screen =
+			face === "Tern"
+				? JSON.stringify(describeTree(guestUi.hookSelector!.node, corpusEnvironment("dark")))
+				: term.screen().join("\n");
+		const reviewer = "Reviewer: The destination needs a human check.";
+		expect(screen.split(reviewer)).toHaveLength(2);
+		expect(screen).toContain("Path: notes.txt");
+		expect(screen.indexOf(reviewer)).toBeLessThan(screen.indexOf("Path: notes.txt"));
+		term.press("enter");
+		expect(await pending).toBe("once");
+	} finally {
+		abort.abort();
+		await guest.leave("test done");
+		term.dispose();
+	}
+});
 
 async function openAsk() {
 	const ctx = askContext();

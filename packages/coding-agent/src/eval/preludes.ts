@@ -209,16 +209,21 @@ async function approvePreludeInvocation(
 		undefined,
 		approvalRestrictions(settings, context.session.cwd),
 	);
+	const secrets = context.context?.toolSecrets;
+	if (secrets && resolved.reason) resolved.reason = secrets.sanitizeText(resolved.reason);
 	if (resolved.policy === "deny") throw denyError(resolved, definition.name);
 	if (resolved.policy !== "prompt") return;
 
+	// A prelude may take any JSON value, including a bare string, rather than a tool's argument record.
+	const args = secrets ? secrets.sanitizeArguments({ parameters }, definition.name).parameters : parameters;
 	const ui = context.context?.hasUI === false ? undefined : context.context?.ui;
 	// Through the session's broker the approval is reported like a tool's (events and journal) and an extension
 	// may answer it; a context without one (no extension runner) shows the dialog alone.
 	const broker = context.context?.approvalBroker;
 	const outcome = await untilAborted(context.signal, () =>
-		requestApproval(ui, subject, parameters, {
+		requestApproval(ui, subject, args, {
 			reason: resolved.reason,
+			sanitizeText: secrets?.sanitizeText,
 			signal: context.signal,
 			broker: broker
 				? {
@@ -235,7 +240,7 @@ async function approvePreludeInvocation(
 						},
 						answerable: extensionAnswerable(resolved, { hasUI: ui !== undefined, safetyChecks: false }),
 						resolved,
-						call: { args: parameters, cwd: context.session.cwd, masked: false },
+						call: { args, cwd: context.session.cwd, masked: args !== parameters },
 					}
 				: null,
 		}),

@@ -1,8 +1,9 @@
 import { afterEach, beforeAll, beforeEach, describe, expect, it, type Mock, spyOn, vi } from "bun:test";
 import { Agent } from "@oh-my-pi/pi-agent-core";
-import { type KeyEvent, UiNode } from "@oh-my-pi/pi-tui";
+import { type KeyEvent, nativeRendering, setNativeRenderingForTest, UiNode } from "@oh-my-pi/pi-tui";
 import { bubbleEvent } from "@oh-my-pi/pi-tui/dispatch";
 import type { MouseEvent } from "@oh-my-pi/pi-tui/driver/contract";
+import { corpusEnvironment, describeTree } from "@oh-my-pi/pi-tui/testing/corpus";
 import { memoryTerminal } from "@oh-my-pi/pi-tui/testing/memory-terminal";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { setTerminalHeadless } from "@oh-my-pi/pi-utils";
@@ -19,6 +20,7 @@ import type { ExtensionRows } from "../../../src/extensibility/extensions/render
 import { ExtensionUiController } from "../../../src/modes/controllers/extension-ui-controller";
 import { InputController } from "../../../src/modes/controllers/input-controller";
 import type { InteractiveModeContext } from "../../../src/modes/types";
+import { buildApprovalPrompt } from "../../../src/tools/approval";
 import { initTheme } from "../../../src/ui/theme/service";
 import * as externalEditor from "../../../src/utils/external-editor";
 import {
@@ -662,6 +664,50 @@ describe("ExtensionUiController tool approval", () => {
 		now = 2_000;
 		return { h, pending };
 	}
+
+	it.each(["terminal", "Tern"])(
+		"shows the reviewer once in the %s approval before and after expansion",
+		async face => {
+			const reviewed = await buildApprovalPrompt(
+				{
+					name: "write",
+					formatApprovalDetails: () => `Content:\nSummary line\nFull-only detail\n${"Body line\n".repeat(20)}`,
+				},
+				{},
+				{ reason: "File update requested" },
+			);
+			const h = makeHarness();
+			const native = nativeRendering();
+			const abort = new AbortController();
+			setNativeRenderingForTest(face === "Tern");
+			try {
+				const pending = h.controller.showCollabAwareApproval(
+					{ ...reviewed, review: "The destination needs a human check." },
+					{ signal: abort.signal },
+				);
+				const text = () =>
+					face === "Tern"
+						? JSON.stringify(describeTree(h.ctx.shell.focused()!, corpusEnvironment("dark")))
+						: h.screen();
+				const reviewer = "Reviewer: The destination needs a human check.";
+				const compact = text();
+				expect(compact.split(reviewer)).toHaveLength(2);
+				expect(compact).toContain("Summary line");
+				expect(compact).not.toContain("Full-only detail");
+
+				h.press("ctrl+o");
+				const expanded = text();
+				expect(expanded.split(reviewer)).toHaveLength(2);
+				expect(expanded).toContain("Full-only detail");
+				h.press("escape");
+				expect(await pending).toBe("deny");
+			} finally {
+				abort.abort();
+				setNativeRenderingForTest(native);
+				h.term.dispose();
+			}
+		},
+	);
 
 	it("lists the choices over the live composer: the arrows and Enter take the session approval", async () => {
 		const { h, pending } = approving({ session: "Approve bash for this session" });

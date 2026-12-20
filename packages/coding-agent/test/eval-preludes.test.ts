@@ -3,9 +3,12 @@ import type { AgentToolContext, AgentToolResult } from "@oh-my-pi/pi-agent-core"
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { EvalPreludeDefinition } from "@oh-my-pi/pi-coding-agent/eval";
 import { getEnabledEvalPreludes, invokeEvalPrelude, noteEvalPreludesNamed } from "@oh-my-pi/pi-coding-agent/eval";
+import { obfuscateToolArguments } from "@oh-my-pi/pi-coding-agent/secrets/message-transform";
+import { SecretObfuscator } from "@oh-my-pi/pi-coding-agent/secrets/obfuscator";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { ApprovalBroker } from "@oh-my-pi/pi-coding-agent/tools/approval";
+import type { ApprovalReviewer } from "@oh-my-pi/pi-coding-agent/tools/approval-review";
 import { rejectionOf } from "./helpers/rejection";
 
 function makeSession(getEvalPreludes: () => EvalPreludeDefinition[]): ToolSession {
@@ -139,6 +142,66 @@ describe("eval prelude host invocation", () => {
 		const [open] = broker.list();
 		expect(broker.resolve(open?.approvalId ?? "missing", "deny")).toBe(true);
 		await expect(denied).rejects.toThrow("Eval prelude call denied by extension: probe");
+	});
+
+	it("masks prelude arguments and reasons for the reviewer, extensions, dialog and journal only", async () => {
+		const marker = "synthetic-prelude-value";
+		const obfuscator = new SecretObfuscator([], "prelude-approval-test");
+		const token = obfuscator.registerNamedSecret("probe_input", marker);
+		const journal = SessionManager.inMemory();
+		const events: unknown[] = [];
+		const reviews: unknown[] = [];
+		const dialogs: string[] = [];
+		const reviewer: ApprovalReviewer = {
+			mode: "always-ask",
+			prepare: async (request, prompt) => {
+				reviews.push({ request, prompt });
+				return () => ({ decision: "ask", via: "model", reason: `Check ${marker}` });
+			},
+		};
+		const broker = new ApprovalBroker({
+			records: () => journal,
+			hasHandlers: () => true,
+			emit: async event => {
+				events.push(event);
+			},
+			reviewer: () => reviewer,
+		});
+		const context = {
+			settings: Settings.isolated({ "tools.approvalMode": "always-ask" }),
+			hasUI: true,
+			ui: {
+				select: async (title: string) => {
+					dialogs.push(title);
+					return "Approve";
+				},
+			},
+			approvalBroker: broker,
+			toolSecrets: {
+				sanitizeArguments: (args: Record<string, unknown>) => obfuscateToolArguments(obfuscator, args),
+				sanitizeText: (text: string) => obfuscator.obfuscate(text),
+			},
+		} as unknown as AgentToolContext;
+		const { definition, invoke } = prelude({
+			approval: args => ({ tier: "exec", reason: `Uses ${String(args)}` }),
+		});
+		const session = makeSession(() => [definition]);
+		await invokeEvalPrelude("probe", [marker], { session, toolCallId: "masked", context });
+		await invokeEvalPrelude("probe", marker, { session, toolCallId: "scalar", context });
+		await invokeEvalPrelude("probe", { count: 1 }, { session, toolCallId: "plain", context });
+
+		expect(invoke).toHaveBeenCalledWith([marker], expect.anything());
+		const masked = { call: { args: [token], masked: true }, reason: `Uses ${token}` };
+		expect(reviews).toMatchObject([
+			{ request: masked, prompt: { full: expect.stringContaining(token) } },
+			{ request: { call: { args: token, masked: true } } },
+			{ request: { call: { args: { count: 1 }, masked: false } } },
+		]);
+		expect(events[0]).toMatchObject({ type: "tool_approval_requested", ...masked });
+		expect(dialogs[0]).toContain(token);
+		const records = journal.getEntries();
+		expect(records[0]).toMatchObject({ customType: "tool_approval_requested", data: { reason: `Uses ${token}` } });
+		expect(JSON.stringify([reviews, events, dialogs, records])).not.toContain(marker);
 	});
 
 	it("notes first use on the host before invoking a prelude, without changing its output", async () => {

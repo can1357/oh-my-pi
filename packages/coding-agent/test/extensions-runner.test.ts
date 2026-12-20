@@ -60,6 +60,7 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import { createEvalCustomTools, describeEvalTools } from "@oh-my-pi/pi-coding-agent/task/eval-tools";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { releaseShellSessions } from "@oh-my-pi/pi-coding-agent/exec/bash-executor";
+import type { ApprovalReviewer } from "@oh-my-pi/pi-coding-agent/tools/approval-review";
 import { BashTool } from "@oh-my-pi/pi-coding-agent/tools/bash";
 import type { ToolCommandState } from "@oh-my-pi/pi-coding-agent/tools/tool-commands";
 import { EvalTool } from "@oh-my-pi/pi-coding-agent/tools/eval";
@@ -1722,6 +1723,64 @@ describe("ExtensionRunner", () => {
 			await sessionManager.newSession();
 			await run(approvalTool, "call-new-session");
 			expect(select).toHaveBeenCalledTimes(5);
+		});
+
+		it("requires a fresh reviewer after /new and after switching transcripts on the same runner", async () => {
+			const manager = SessionManager.create(tempDir.path(), path.join(tempDir.path(), "review-sessions"));
+			try {
+				const original = await manager.newSession();
+				if (!original) throw new Error("Expected a persisted session");
+				const runner = new ExtensionRunner([], new ExtensionRuntime(), tempDir.path(), manager, modelRegistry);
+				const run = () => exec(approvalTool, runner, {}, toolContext("always-ask", { sessionManager: manager }));
+				const reviewer: ApprovalReviewer = {
+					mode: "always-ask",
+					prepare: async () => () => ({ decision: "allow", via: "model", reason: "Approved" }),
+				};
+				runner.approvalReviewer = reviewer;
+				expect(firstText(await run())).toBe("ok");
+
+				await manager.newSession();
+				await expect(run()).rejects.toThrow(/no interactive UI/);
+				runner.approvalReviewer = reviewer;
+				expect(firstText(await run())).toBe("ok");
+
+				await manager.setSessionFile(original);
+				await expect(run()).rejects.toThrow(/no interactive UI/);
+				runner.approvalReviewer = reviewer;
+				expect(firstText(await run())).toBe("ok");
+
+				// No approval was requested while away from the original session.
+				await manager.newSession();
+				await manager.setSessionFile(original);
+				await expect(run()).rejects.toThrow(/no interactive UI/);
+			} finally {
+				await manager.close();
+			}
+		});
+
+		it("discards a pending review even when the same reviewer is installed in the new session", async () => {
+			const runner = bareRunner();
+			const started = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			const commit = vi.fn(() => ({ decision: "allow", via: "model", reason: "Approved" }) as const);
+			const reviewer: ApprovalReviewer = {
+				mode: "always-ask",
+				prepare: async () => {
+					started.resolve();
+					await release.promise;
+					return commit;
+				},
+			};
+			runner.approvalReviewer = reviewer;
+			const pending = exec(approvalTool, runner, {}, toolContext());
+			await started.promise;
+			await sessionManager.newSession();
+			runner.approvalReviewer = reviewer;
+			release.resolve();
+			await expect(pending).rejects.toThrow(/no interactive UI/);
+			expect(commit).not.toHaveBeenCalled();
+			expect(firstText(await exec(approvalTool, runner, {}, toolContext()))).toBe("ok");
+			expect(commit).toHaveBeenCalledTimes(1);
 		});
 
 		it("runs bridged preflight before approval and cancels denied state", async () => {

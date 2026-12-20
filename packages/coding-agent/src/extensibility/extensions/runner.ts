@@ -41,6 +41,7 @@ import type { MemoryRuntimeContext } from "../../memory-backend";
 import type { ComposerShape } from "../../ui/styles/composer/shapes";
 import type { SendUserMessageOptions } from "../../session/agent-session";
 import { MAIN_AGENT_ID } from "../../registry/agent-registry";
+import type { SessionHeader } from "../../session/session-entries";
 import type { SessionManager } from "../../session/session-manager";
 import type { ApprovalRecordSink } from "../../session/tool-approval-records";
 import { ApprovalBroker } from "../../tools/approval";
@@ -656,13 +657,35 @@ export class ExtensionRunner {
 	#sessionApprovals = new Set<string>();
 	/** Set by the owning session while its ACP client can answer permission requests. */
 	acpToolApprovals: AcpToolApprovals | undefined;
-	approvalReviewer: ApprovalReviewer | undefined;
+	#reviewer: (ApprovalReviewer & { session: SessionHeader | null; original: ApprovalReviewer }) | undefined;
+
+	get #currentReviewer() {
+		// Reloading a transcript replaces its header, even when switching back to the same session id.
+		if (this.#reviewer && this.#reviewer.session !== this.sessionManager.getHeader()) this.#reviewer = undefined;
+		return this.#reviewer;
+	}
+
+	get approvalReviewer(): ApprovalReviewer | undefined {
+		return this.#currentReviewer?.original;
+	}
+
+	set approvalReviewer(reviewer: ApprovalReviewer | undefined) {
+		// Give the broker a distinct installation to check before committing an in-flight review.
+		this.#reviewer = reviewer && {
+			session: this.sessionManager.getHeader(),
+			original: reviewer,
+			get mode() {
+				return reviewer.mode;
+			},
+			prepare: reviewer.prepare.bind(reviewer),
+		};
+	}
 	/** Tool approvals open right now, answered by the host's dialog, an extension or the session's reviewer, reported to handlers and the journal. */
 	readonly approvalBroker = new ApprovalBroker({
 		hasHandlers: type => this.hasHandlers(type),
 		emit: event => this.emit(event),
 		records: () => this.approvalRecords,
-		reviewer: () => this.approvalReviewer,
+		reviewer: () => this.#currentReviewer,
 	});
 	#trackUserWait?: UserWaitTracker;
 	#errorListeners: Set<ExtensionErrorListener> = new Set();

@@ -72,7 +72,7 @@ function scripted(review: ApprovalReview, until: Promise<void> = Promise.resolve
 function stand(
 	reviewer: ApprovalReviewer | undefined,
 	hooks: {
-		dialog?: ExtensionApprovalAnswer;
+		dialog?: ExtensionApprovalAnswer | (() => ExtensionApprovalAnswer);
 		requested?: (event: ToolApprovalRequestedEvent, broker: ApprovalBroker) => void;
 	} = {},
 ) {
@@ -104,7 +104,7 @@ function stand(
 		approve: async (shown: ExtensionApprovalPrompt) => {
 			dialogs.push(shown);
 			recordedAtDialog.push(records());
-			return hooks.dialog ?? "deny";
+			return typeof hooks.dialog === "function" ? hooks.dialog() : (hooks.dialog ?? "deny");
 		},
 	};
 	const request = ({
@@ -157,6 +157,52 @@ describe("ApprovalBroker with a session reviewer", () => {
 		expect(resolved).toMatchObject([{ approved: true, by: "local", review: ask }]);
 	});
 
+	it.each([allow, deny, ask])("publishes only a redacted, single-line $decision report", async review => {
+		const raw = { ...review, reason: "\x1b[31mCheck\x1b[0m synthetic\nkey\r\nbefore\tcontinuing.\x07\u2028End." };
+		const safe = { ...review, reason: "Check [redacted] before continuing. End." };
+		const { request, dialogs, resolved, records } = stand(scripted(raw).reviewer);
+		const outcome = await request({ sanitizeText: text => text.replaceAll("synthetic\nkey", "[redacted]") });
+		raw.reason = "Changed after the decision.";
+
+		expect(resolved[0].review).toEqual(safe);
+		Object.assign(resolved[0].review!, { reason: "Edited by an extension." });
+		expect(outcome.review).toEqual(safe);
+		expect(records().at(-1)).toMatchObject({ review: safe });
+		if (review.decision === "ask") expect(dialogs[0].review).toBe(safe.reason);
+	});
+
+	it("lists the redacted handoff and keeps it when an extension answers", async () => {
+		const { broker, request } = stand(scripted({ ...ask, reason: "Check example-key\nfirst." }).reviewer);
+		const outcome = await request({
+			sanitizeText: text => text.replaceAll("example-key", "[redacted]"),
+			onDialog: () => {
+				expect(broker.list()[0].prompt.review).toBe("Check [redacted] first.");
+				broker.resolve("a", "once");
+			},
+		});
+
+		expect(outcome).toEqual({
+			answer: "once",
+			by: "extension",
+			review: { ...ask, reason: "Check [redacted] first." },
+		});
+	});
+
+	it.each(["aborts", "throws"])("keeps the committed ask when the dialog %s", async action => {
+		const turn = new AbortController();
+		const { request, resolved, records } = stand(scripted(ask).reviewer, {
+			dialog: () => {
+				if (action === "throws") throw new Error("Dialog failed");
+				turn.abort();
+				return "once";
+			},
+		});
+
+		await expect(request({ signal: turn.signal })).rejects.toThrow(action === "throws" ? /Dialog failed/ : /Aborted/);
+		expect(resolved).toMatchObject([{ approved: false, by: "local", review: ask }]);
+		expect(records().at(-1)).toMatchObject({ approved: false, by: "local", review: ask });
+	});
+
 	it("refuses an `ask` where nobody can be asked", async () => {
 		const { request, records } = stand(scripted(ask).reviewer);
 
@@ -180,6 +226,8 @@ describe("ApprovalBroker with a session reviewer", () => {
 		expect(commit).not.toHaveBeenCalled();
 		expect(reviewSignal.aborted).toBe(true);
 		expect(resolved).toMatchObject([{ approved: true, by: "extension" }]);
+		expect(resolved[0]).not.toHaveProperty("review");
+		expect(records().at(-1)).not.toHaveProperty("review");
 		expect(records().filter(record => record.type === "tool_approval_resolved")).toHaveLength(1);
 	});
 
@@ -191,10 +239,21 @@ describe("ApprovalBroker with a session reviewer", () => {
 		expect(requests).toHaveLength(0);
 	});
 
+	it("reports no review when the request aborts before the reviewer starts", async () => {
+		const turn = new AbortController();
+		const { reviewer, requests } = scripted(allow);
+		const { request, resolved, records } = stand(reviewer, { requested: () => turn.abort() });
+
+		await expect(request({ signal: turn.signal })).rejects.toThrow(/Aborted/);
+		expect(requests).toHaveLength(0);
+		expect(resolved[0]).not.toHaveProperty("review");
+		expect(records().at(-1)).not.toHaveProperty("review");
+	});
+
 	it("rejects with the abort, uncommitted, when the call is aborted mid-review", async () => {
 		const turn = new AbortController();
 		const { reviewer, commit, started } = scripted(allow, Promise.withResolvers<void>().promise);
-		const { request, records } = stand(reviewer);
+		const { request, resolved, records } = stand(reviewer);
 
 		const outcome = request({ signal: turn.signal });
 		await started;
@@ -203,6 +262,8 @@ describe("ApprovalBroker with a session reviewer", () => {
 		await expect(outcome).rejects.toThrow(/Aborted/);
 		expect(commit).not.toHaveBeenCalled();
 		expect(records().at(-1)).toMatchObject({ type: "tool_approval_resolved", approved: false, by: "local" });
+		expect(resolved[0]).not.toHaveProperty("review");
+		expect(records().at(-1)).not.toHaveProperty("review");
 	});
 
 	it.each<[string, Partial<ApprovalRequestOptions>]>([
@@ -333,6 +394,7 @@ function gate(
 		settings,
 	} as unknown as AgentToolContext;
 	return {
+		runner,
 		requests,
 		dialogs,
 		run: (tool: AgentTool, args: unknown = {}) =>
@@ -353,8 +415,63 @@ describe("tool approval gate with a session reviewer", () => {
 		]);
 	});
 
+	it("isolates the executed arguments and the fallback prompt from reviewer edits", async () => {
+		const { runner, run, dialogs } = gate(ask, { human: "once" });
+		runner.approvalReviewer = {
+			mode: "always-ask",
+			async prepare({ call }, shown) {
+				if (isRecord(call.args) && isRecord(call.args.target)) call.args.target.name = "changed";
+				shown.full = "Changed prompt";
+				shown.session = "Unexpected grant";
+				return () => ask;
+			},
+		};
+		const tool = probe("exec");
+
+		await run(tool, { target: { name: "original" } });
+
+		expect(tool.ran).toEqual([{ target: { name: "original" } }]);
+		expect(dialogs[0].full).toContain("original");
+		expect(dialogs[0].session).not.toBe("Unexpected grant");
+	});
+
+	it("skips a reviewer removed while rendering the prompt", async () => {
+		const { runner, requests } = gate(allow);
+		const outcome = await runner.approvalBroker.request(
+			undefined,
+			async () => {
+				runner.approvalReviewer = undefined;
+				return prompt;
+			},
+			{ subject, answerable: false, resolved: modePrompt, call },
+		);
+
+		expect(requests).toHaveLength(0);
+		expect(outcome).toEqual({ answer: "deny", by: "local" });
+	});
+
+	it("leaves the decision to the person when the reviewer is removed mid-review", async () => {
+		const { runner, run, dialogs } = gate(allow, { human: "deny" });
+		const pending = Promise.withResolvers<void>();
+		const { reviewer, started, commit } = scripted(allow, pending.promise);
+		runner.approvalReviewer = reviewer;
+		const tool = probe("exec");
+		const result = run(tool);
+		await started;
+		runner.approvalReviewer = undefined;
+		pending.resolve();
+
+		await expect(result).rejects.toThrow(/denied by user/);
+		expect(commit).not.toHaveBeenCalled();
+		expect(dialogs[0]).not.toHaveProperty("review");
+		expect(tool.ran).toHaveLength(0);
+	});
+
 	it("never runs a call the reviewer denies, and tells the agent why and not to work around it", async () => {
-		const { run, dialogs } = gate(deny, { human: "once" });
+		const { run, dialogs } = gate(
+			{ ...deny, reason: "Deploys\nwithout being \x1b[31masked\x1b[0m to." },
+			{ human: "once" },
+		);
 		const tool = probe("exec");
 
 		await expect(run(tool)).rejects.toThrow(/^Blocked by reviewer: Deploys without being asked to\.\n.*ask the user/);
@@ -464,18 +581,16 @@ describe("ACP permission card for a call the reviewer hands on", () => {
 				return { outcome: "selected", optionId: options[0].optionId, kind: options[0].kind };
 			},
 		};
-		const host = {
-			agent: { getInterruptMode: () => "wait" },
-			steeringArrivalSignal: () => new AbortController().signal,
-			steeringArrivalPromote: () => false,
-			waitForUser: <T>(wait: () => Promise<T>) => wait(),
-		} as unknown as Parameters<typeof createAcpToolApprovals>[0];
-		const approvals = createAcpToolApprovals(host, bridge)!;
+		const approvals = createAcpToolApprovals(
+			{
+				agent: { getInterruptMode: () => "wait" },
+				steeringArrivalSignal: () => new AbortController().signal,
+				steeringArrivalPromote: () => false,
+				waitForUser: wait => wait(),
+			},
+			bridge,
+		)!;
 		const { broker } = stand(scripted(ask).reviewer);
-		const context = {
-			primarySessionToolCall: true,
-			toolCall: { toolCalls: [{ id: "call-a", name: "probe" }], index: 0 },
-		} as unknown as AgentToolContext;
 
 		const outcome = await approvals.request(
 			{
@@ -487,7 +602,10 @@ describe("ACP permission card for a call the reviewer hands on", () => {
 				replacedInput: false,
 				sessionGrant: false,
 				signal: undefined,
-				context,
+				context: {
+					primarySessionToolCall: true,
+					toolCall: { batchId: "batch-a", total: 1, toolCalls: [{ id: "call-a", name: "probe" }], index: 0 },
+				},
 			},
 			(ui, signal) =>
 				broker.request(ui, async () => prompt, {
