@@ -15,14 +15,13 @@ export class StreamingReasoning {
 	#block?: ThinkingContent;
 	#source?: Channel;
 	#matched?: Partial<Record<Channel, number>>;
-	#pending = "";
-	#pendingSource?: Channel;
+	#pending?: Partial<Record<Channel, string>>;
 
 	constructor(private readonly emit: Emit) {}
 
 	/** Finish a tagged span without interrupting an ongoing native stream. */
 	endInline(): void {
-		if (this.#pendingSource === "inline") this.#pending = "";
+		delete this.#pending?.inline;
 		if (this.#matched) this.#matched.inline = 0;
 		if (this.#source === "inline") this.#source = undefined;
 	}
@@ -39,7 +38,7 @@ export class StreamingReasoning {
 		if (this.#block && (!text || text.trim())) this.#block = undefined;
 		this.#source = undefined;
 		this.#matched = undefined;
-		this.#pending = "";
+		this.#pending = undefined;
 	}
 
 	/**
@@ -58,7 +57,10 @@ export class StreamingReasoning {
 		}
 		// A mirror joining mid-run starts from wherever its twin now stands.
 		const end = source === this.#source ? this.#block?.thinking.length : this.#matched?.[source];
-		if (end) (this.#matched ??= {})[mirror] = end;
+		if (end) {
+			(this.#matched ??= {})[mirror] = end;
+			delete this.#pending?.[mirror];
+		}
 	}
 
 	#push(source: Channel, text: string): void {
@@ -69,15 +71,16 @@ export class StreamingReasoning {
 		}
 
 		const offset = this.#matched?.[source] ?? 0;
-		// Delay punctuation only at a channel's start: a dot may introduce `.env`,
-		// and whitespace or punctuation in an established trace is significant.
+		const pending = this.#pending?.[source];
+		// At a channel's start, a placeholder can be the prefix of a word like `.env`.
 		if (!offset && isReasoningPlaceholder(text)) {
-			this.#pending = this.#pendingSource === source ? this.#pending + text : text;
-			this.#pendingSource = source;
+			(this.#pending ??= {})[source] = pending ? pending + text : text;
 			return;
 		}
-		if (this.#pending && this.#pendingSource === source) text = this.#pending + text;
-		this.#pending = "";
+		if (pending) {
+			text = pending + text;
+			delete this.#pending?.[source];
+		}
 
 		const prior = this.#block?.thinking;
 		if (prior) {
@@ -97,8 +100,7 @@ export class StreamingReasoning {
 					// Either a tag's trailing formatting or text the leader has yet
 					// to send; the mirror's next chunk decides.
 					(this.#matched ??= {})[source] = prior.length;
-					this.#pending = extension;
-					this.#pendingSource = source;
+					(this.#pending ??= {})[source] = extension;
 					return;
 				}
 				if (this.#source) {
@@ -114,6 +116,7 @@ export class StreamingReasoning {
 			if (isReasoningPlaceholder(text)) return;
 		}
 		this.#matched = undefined;
+		this.#pending = undefined;
 		this.#source = source;
 		this.#block = this.emit(text, undefined, source);
 	}
