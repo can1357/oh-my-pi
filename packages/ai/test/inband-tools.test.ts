@@ -327,6 +327,24 @@ describe("in-band tool dialects", () => {
 		expect(resultText).toBe("<|im_system|>read<|im_middle|>## Return of functions.read:0\nFILE A<|im_end|>");
 	});
 
+	it("preserves media from consecutive tool results in wire order", () => {
+		const first = result("functions.read:0", "read", "clip");
+		const second = result("functions.read:1", "read", "preview");
+		first.content.push(
+			{ type: "audio", mimeType: "audio/wav", data: "YQ==" },
+			{ type: "video", mimeType: "video/mp4", videoId: "clip", sourcePath: "/clip.mp4" },
+		);
+		second.content.push({ type: "image", mimeType: "image/png", data: "Yg==" });
+		const encoded = encodeInbandToolHistory([first, second], "gemini", TOOLS);
+		expect(encoded.map(message => message.content)).toEqual([
+			[
+				expect.objectContaining({ type: "text", text: expect.stringContaining("preview") }),
+				...first.content.slice(1),
+				second.content[1],
+			],
+		]);
+	});
+
 	it("streams string arguments incrementally for GLM", () => {
 		const text = getDialectDefinition("glm").renderAssistantToolCalls(
 			[

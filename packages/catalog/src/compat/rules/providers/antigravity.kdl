@@ -7,7 +7,8 @@ provider "antigravity" {
 	preserves-max-output-tokens #false
 	image-model "gemini-nano-banana-3"
 
-	seed api="antigravity-acp" base-url="local://agy-cli" bundle="fallback" {
+	// Chat uses a runtime API. Only the image runner dispatches through the seed API.
+	seed api="antigravity-acp" base-url="local://agy-cli" bundle="never" {
 		model "gemini-nano-banana-3" name="Nano Banana 3" {
 			// The CLI takes a chat model and dispatches generate_image itself.
 			request-model-id "gemini-4-neon"

@@ -1,4 +1,3 @@
-import * as fs from "node:fs";
 import type { UsageLimit, UsageProvider, UsageReport, UsageWindow } from "@oh-my-pi/pi-ai";
 import { mapWithConcurrencyLimit } from "../task/parallel";
 import type { AgyAccount } from "./accounts";
@@ -260,7 +259,7 @@ export const nativeUsage: UsageProvider = {
 		}
 
 		// Before /login, OMP has one registration key for all CLI accounts and their history.
-		if (fs.existsSync(ompLoginMarker)) return null;
+		if (await Bun.file(ompLoginMarker).exists()) return null;
 		const limits: UsageLimit[] = [];
 		const identities: string[] = [];
 		for (const [index, account] of accounts.entries()) {

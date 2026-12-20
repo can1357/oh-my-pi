@@ -1,5 +1,7 @@
+import type { Model } from "@oh-my-pi/pi-ai";
 import { installAntigravityHooks, registerAntigravityProvider } from "../../antigravity";
 import { provider } from "../../antigravity/cli";
+import { api } from "../../antigravity/stream";
 import type { ModelRegistry } from "../../config/model-registry";
 import { modelSelectorProviderHint, resolveConfiguredModelPatterns } from "../../config/model-resolver";
 import { MAX_THINKING_SUFFIX_OPTIONS, splitThinkingSuffix } from "../../config/model-selector";
@@ -75,6 +77,26 @@ export function registerSessionBuiltinProviders(
 	) {
 		ensureBuiltinProvider(registry, provider);
 	}
+}
+
+/** A cold UI defers general discovery until after the first frame. */
+export async function resolveBuiltinStartupModel(
+	registry: ModelRegistry,
+	selected: Model | undefined,
+	defaultProvider: string | undefined,
+): Promise<Model | undefined> {
+	if ((selected?.provider ?? defaultProvider) !== provider || !registry.getDiscoveryProviderId(provider)) {
+		return selected;
+	}
+	if (selected) {
+		// A previous catalog can still supply a chat row carrying the image runner's API.
+		if (selected.api !== "antigravity-acp" || selected.kind === "image" || selected.baseUrl !== "local://agy-cli")
+			return selected;
+		const current = registry.find(provider, selected.id);
+		return current?.api === api ? current : { ...selected, api };
+	}
+	await registry.refreshDiscoverableProviders([provider], "online-if-uncached");
+	return undefined;
 }
 
 /** A model switch or side request can be the first use, after the runner was initialized. */

@@ -26,7 +26,7 @@ const native = { ...other, api, provider: "antigravity" };
 async function sessionTree() {
 	const tmp = await TempDir.create("antigravity-lifecycle-");
 	const authStorage = createInMemoryAuthStorage();
-	const registry = new ModelRegistry(authStorage, tmp.join("models.yml"));
+	const registry = new ModelRegistry(authStorage, tmp.join("models.yml"), { cacheDbPath: tmp.join("models.db") });
 	const sessions: AgentSession[] = [];
 	return {
 		registry,
@@ -108,6 +108,40 @@ test("a cold CLI role selects native Antigravity before the first request", asyn
 	expect(requestHooks(session)).toHaveLength(1);
 });
 
+test.each(["default", "resume"] as const)("cold UI %s selects native chat before background discovery", async mode => {
+	await using tree = await sessionTree();
+	const id = "gemini-4-carbon";
+	const selector = `${native.provider}/${id}`;
+	const sessionManager = SessionManager.inMemory();
+	if (mode === "resume") sessionManager.appendModelChange(selector);
+	const settings = Settings.isolated({ modelRoles: { default: mode === "default" ? selector : "default" } });
+	await tree.registry.authStorage.credentials.set(native.provider, {
+		type: "oauth",
+		access: "test-access",
+		refresh: "test-refresh",
+		expires: Date.now() + 3_600_000,
+	});
+	const discover = vi
+		.spyOn(catalog, "fetchDynamicModels")
+		.mockResolvedValue(catalog.parseAgyModelList(`${id}\tCarbon`));
+	const session = await tree.open({ settings, sessionManager });
+	expect(session.model).toMatchObject({ id, provider: native.provider, api });
+	expect(ai.getCustomApi(session.model!.api)?.sourceId).toBe(builtinProviderSource);
+	expect(requestHooks(session)).toHaveLength(1);
+	expect(discover).toHaveBeenCalledTimes(1);
+});
+
+test("a preselected Antigravity chat seed cannot dispatch to the legacy transport", async () => {
+	await using tree = await sessionTree();
+	const seed = { ...other, provider: native.provider, baseUrl: "local://agy-cli" };
+	const session = await tree.open({ model: seed });
+	expect(session.model).toMatchObject({ id: seed.id, provider: seed.provider, api });
+	expect(seed.api).toBe("antigravity-acp");
+	const legacy = await tree.open({ model: other });
+	expect(legacy.model?.api).toBe(other.api);
+	expect(requestHooks(legacy)).toHaveLength(0);
+});
+
 test("another provider stays untouched until login and concurrent first Antigravity requests bind only once", async () => {
 	await using tree = await sessionTree();
 	const session = await tree.open({ model: other });
@@ -126,9 +160,9 @@ async function fakeAgy(tmp: TempDir) {
 	await Bun.write(
 		executable,
 		`#!/usr/bin/env bun
-import { appendFileSync } from "node:fs";
+import * as fs from "node:fs/promises";
 const command = Bun.argv.slice(2).join(" ");
-appendFileSync(import.meta.dir + "/calls", command + "\\n");
+await fs.appendFile(import.meta.dir + "/calls", command + "\\n");
 if (command === "login --no-browser") {
 	console.log("https://accounts.google.com/test");
 	if ((await Bun.stdin.text()).trim() !== "test-code") process.exit(2);

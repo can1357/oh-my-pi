@@ -160,6 +160,7 @@ import {
 	createBuiltinHookLoader,
 	registerCliProviders,
 	registerSessionBuiltinProviders,
+	resolveBuiltinStartupModel,
 } from "./extensibility/extensions/builtin";
 import type { UserWaitTracker } from "./extensibility/extensions/user-wait";
 import { formatExtensionLoadNotifications } from "./extensibility/extensions/load-errors";
@@ -3710,6 +3711,19 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// cache that `omp models find` uses before the online refresh continues in
 		// the background.
 		await modelRegistry.refreshRuntimeProviders("offline");
+		if (!hasExplicitModel || model) {
+			const initial = await resolveBuiltinStartupModel(
+				modelRegistry,
+				model,
+				!model && !sessionModelStrings.length
+					? (defaultSelector ?? getStartupModelRoleSelector(defaultRoleValue, settings))?.provider
+					: undefined,
+			);
+			if (initial && initial !== model) {
+				model = initial;
+				adoptThinkingForModel(initial);
+			}
+		}
 		// Online runtime discovery must not steal the event loop from the first UI
 		// frame. Explicit deferred model selectors still start it immediately
 		// because they await it below; normal UI startup receives a one-shot

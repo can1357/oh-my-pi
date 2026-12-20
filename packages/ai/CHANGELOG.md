@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### Changed
+
+- OAuth login uses the registered extension handler when it supplies a provider's login flow ([#23629](https://github.com/can1357/oh-my-pi/pull/23629) by [@itskaism](https://github.com/itskaism)).
+
+### Fixed
+
+- In-band tool results now keep audio and video alongside images ([#23629](https://github.com/can1357/oh-my-pi/pull/23629) by [@itskaism](https://github.com/itskaism)).
+
 ## [19.8.5] - 2026-12-20
 
 ### Changed
