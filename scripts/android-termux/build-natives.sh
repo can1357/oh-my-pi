@@ -28,6 +28,10 @@ ANDROID_NDK_HOME="${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-/opt/android-ndk/curre
 ANDROID_API="${ANDROID_API:-31}"
 CARGO_PROFILE="${CARGO_PROFILE:-ci}"
 OUT_DIR="${OUT_DIR:-${REPO_ROOT}/dist/android-termux}"
+case "$OUT_DIR" in
+  /*) ;;
+  *) OUT_DIR="$(pwd -P)/${OUT_DIR}" ;;
+esac
 
 if [ ! -d "$ANDROID_NDK_HOME" ]; then
   echo "ERROR: ANDROID_NDK_HOME not found: $ANDROID_NDK_HOME" >&2
@@ -89,12 +93,14 @@ readelf -n "$NODE_PATH" || true
 GLIBC_HITS="$(nm -D -u "$NODE_PATH" | grep -c 'GLIBC' || true)"
 if [ "$GLIBC_HITS" -ne 0 ]; then
   echo "ERROR: Found ${GLIBC_HITS} GLIBC symbol references in ${NODE_PATH}!" >&2
-  nm -D -u "$NODE_PATH" | grep 'GLIBC' | head -n 20 >&2
+  nm -D -u "$NODE_PATH" | grep 'GLIBC' | head -n 20 >&2 || true
   exit 1
 fi
 echo "GLIBC_REFS=0 (OK)"
 
-if ! readelf -Ws --dyn-syms "$NODE_PATH" | grep -q 'napi_register_module_v1'; then
+# Capture readelf output before grepping so early grep exit cannot trigger SIGPIPE under pipefail.
+DYN_SYMS="$(readelf -Ws --dyn-syms "$NODE_PATH")"
+if ! grep -Fq 'napi_register_module_v1' <<< "$DYN_SYMS"; then
   echo "ERROR: napi_register_module_v1 export not found in ${NODE_PATH}!" >&2
   exit 1
 fi
@@ -105,21 +111,23 @@ echo "RAW_SHA256=${RAW_SHA}"
 
 mkdir -p "$OUT_DIR"
 if [ "$COMPRESS" -eq 1 ]; then
-  XZ_PATH="${OUT_DIR}/pi_natives.android-arm64.node.xz"
-  echo "=== Compressing to ${XZ_PATH} ==="
-  xz -T0 -6 -f -c "$NODE_PATH" > "$XZ_PATH"
-  xz -t "$XZ_PATH"
-  XZ_SHA="$(sha256sum "$XZ_PATH" | awk '{print $1}')"
+  OUT_ARTIFACT="${OUT_DIR}/pi_natives.android-arm64.node.xz"
+  echo "=== Compressing to ${OUT_ARTIFACT} ==="
+  xz -T0 -6 -f -c "$NODE_PATH" > "$OUT_ARTIFACT"
+  xz -t "$OUT_ARTIFACT"
+  XZ_SHA="$(sha256sum "$OUT_ARTIFACT" | awk '{print $1}')"
   echo "XZ_SHA256=${XZ_SHA}"
-  ls -lh "$XZ_PATH"
-  {
-    echo "${XZ_SHA}  pi_natives.android-arm64.node.xz"
-    echo "${RAW_SHA}  pi_natives.android-arm64.node"
-  } >> "${OUT_DIR}/SHA256SUMS.txt"
+  ls -lh "$OUT_ARTIFACT"
 else
-  cp "$NODE_PATH" "${OUT_DIR}/pi_natives.android-arm64.node"
-  echo "${RAW_SHA}  pi_natives.android-arm64.node" >> "${OUT_DIR}/SHA256SUMS.txt"
+  OUT_ARTIFACT="${OUT_DIR}/pi_natives.android-arm64.node"
+  cp "$NODE_PATH" "$OUT_ARTIFACT"
 fi
+
+bun "${REPO_ROOT}/scripts/ci-release-checksums.ts" \
+  --update \
+  --replace-glob 'pi_natives.android-arm64.node*' \
+  "${OUT_DIR}/SHA256SUMS.txt" \
+  "$OUT_ARTIFACT"
 
 date
 echo "ANDROID_NATIVES_BUILD_OK"

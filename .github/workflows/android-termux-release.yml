@@ -8,6 +8,7 @@ on:
       - "crates/**"
       - "packages/**"
       - "scripts/android-termux/**"
+      - "scripts/ci-release-checksums.ts"
       - "Cargo.toml"
       - "Cargo.lock"
       - "rust-toolchain.toml"
@@ -26,8 +27,8 @@ permissions:
   contents: write
 
 concurrency:
-  group: android-termux-release-${{ github.ref }}
-  cancel-in-progress: true
+  group: android-termux-release-${{ inputs.release_tag || 'termux-latest' }}
+  cancel-in-progress: false
 
 env:
   ANDROID_API: "31"
@@ -39,7 +40,7 @@ jobs:
   build-and-release:
     name: Build omp-js-bundle & pi_natives.android-arm64.node
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 120
 
     steps:
       - name: Checkout repository
@@ -117,6 +118,13 @@ jobs:
           restore-keys: |
             cargo-android-${{ env.ANDROID_API }}-
 
+      - name: Cache prebuilt Bionic Bun archive
+        id: bun-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.OUT_DIR }}/bun-v${{ env.BUN_VERSION }}-android-arm64.xz
+          key: bun-android-arm64-v${{ env.BUN_VERSION }}-ndk-r27d-api-${{ env.ANDROID_API }}-${{ hashFiles('scripts/android-termux/build-bun-android.sh') }}
+
       - name: Install workspace dependencies
         run: bun install --frozen-lockfile
 
@@ -136,31 +144,143 @@ jobs:
           CARGO_PROFILE="$CARGO_PROFILE" \
             bash scripts/android-termux/build-natives.sh --compress
 
-      - name: Fetch prebuilt Bionic Bun from bun-v${{ env.BUN_VERSION }} release
+      - name: Obtain Bionic Bun (bun-v${{ env.BUN_VERSION }})
         env:
           GH_TOKEN: ${{ github.token }}
+          ANDROID_NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
+          ANDROID_NDK_ROOT: ${{ steps.setup-ndk.outputs.ndk-path }}
         run: |
-          gh release download "bun-v${BUN_VERSION}" \
+          mkdir -p "$OUT_DIR"
+          BUN_ARCHIVE="${OUT_DIR}/bun-v${BUN_VERSION}-android-arm64.xz"
+          if [ -f "$BUN_ARCHIVE" ] && xz -t "$BUN_ARCHIVE"; then
+            echo "Using cached Bionic Bun archive: ${BUN_ARCHIVE}"
+          elif gh release download "bun-v${BUN_VERSION}" \
             --repo "$GITHUB_REPOSITORY" \
             -p "bun-v${BUN_VERSION}-android-arm64.xz" \
             --dir "$OUT_DIR" \
-            --clobber
+            --clobber; then
+            echo "Fetched Bionic Bun from ${GITHUB_REPOSITORY} release bun-v${BUN_VERSION}"
+          else
+            echo "bun-v${BUN_VERSION} release not found on ${GITHUB_REPOSITORY}; building Bionic Bun from source..."
+            LLVM_DIR="${RUNNER_TEMP}/llvm" \
+            BUN_SRC="${RUNNER_TEMP}/bun" \
+            OUT_DIR="$OUT_DIR" \
+            BUN_VERSION="$BUN_VERSION" \
+              bash scripts/android-termux/build-bun-android.sh --compress
+          fi
 
       - name: Finalize SHA256SUMS.txt
         env:
           OMP_VERSION: ${{ steps.version.outputs.omp_version }}
         run: |
-          cd "$OUT_DIR"
-          {
-            echo "# version: ${OMP_VERSION}"
-            echo "# commit: ${GITHUB_SHA}"
-            echo "# target: aarch64-linux-android (API ${ANDROID_API}, NDK r27d, -C target-cpu=generic, profile=${CARGO_PROFILE})"
-            sha256sum \
-              "bun-v${BUN_VERSION}-android-arm64.xz" \
-              "omp-js-bundle-${OMP_VERSION}.tar.xz" \
-              "pi_natives.android-arm64.node.xz"
-          } > SHA256SUMS.txt
-          cat SHA256SUMS.txt
+          bun scripts/ci-release-checksums.ts \
+            "${OUT_DIR}/SHA256SUMS.txt" \
+            "${OUT_DIR}/bun-v${BUN_VERSION}-android-arm64.xz" \
+            "${OUT_DIR}/omp-js-bundle-${OMP_VERSION}.tar.xz" \
+            "${OUT_DIR}/pi_natives.android-arm64.node.xz"
+          cat "${OUT_DIR}/SHA256SUMS.txt"
+
+      - name: Verify packaged artifacts, bundle layout, and installer
+        env:
+          OMP_VERSION: ${{ steps.version.outputs.omp_version }}
+        run: |
+          set -euo pipefail
+          WORK="$(mktemp -d)"
+          trap 'rm -rf "$WORK"' EXIT
+
+          # 1. Verify published checksum manifest
+          (cd "$OUT_DIR" && sha256sum -c SHA256SUMS.txt)
+
+          # 2. Verify packaged bundle contents, native loader layout, and PI_BUNDLED mode outside repo
+          tar -xf "${OUT_DIR}/omp-js-bundle-${OMP_VERSION}.tar.xz" -C "$WORK"
+          BUNDLE_DIR="${WORK}/omp_js_bundle"
+          test -f "${BUNDLE_DIR}/packages/coding-agent/src/cli.js"
+          test -f "${BUNDLE_DIR}/.termux-native-dir"
+          NATIVE_DIR_REL="$(tr -d '\r\n' < "${BUNDLE_DIR}/.termux-native-dir")"
+          echo "Declared bundle nativeDir: ${NATIVE_DIR_REL}"
+
+          # Verify the declared nativeDir matches the emitted chunk containing resolveLoaderCandidates
+          # and confirm PI_BUNDLED virtual-module mode is embedded.
+          BUNDLE_DIR="$BUNDLE_DIR" NATIVE_DIR_REL="$NATIVE_DIR_REL" bun -e '
+            import * as fs from "node:fs";
+            import * as path from "node:path";
+            const root = process.env.BUNDLE_DIR!;
+            const declared = process.env.NATIVE_DIR_REL!;
+            const files: string[] = [];
+            const walk = (dir: string) => {
+              for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+                const full = path.join(dir, ent.name);
+                if (ent.isDirectory()) walk(full);
+                else if (ent.name.endsWith(".js")) files.push(full);
+              }
+            };
+            walk(root);
+            let foundLoader = false;
+            let foundBundledVirtual = false;
+            for (const f of files) {
+              const txt = fs.readFileSync(f, "utf8");
+              if (txt.includes("resolveLoaderCandidates") && txt.includes("pi_natives.")) {
+                const actual = path.relative(root, path.resolve(path.dirname(f), "..", "native")).split(path.sep).join("/");
+                if (actual !== declared) {
+                  throw new Error(`nativeDir mismatch: declared=${declared} actual=${actual} (chunk=${f})`);
+                }
+                foundLoader = true;
+              }
+              if (txt.includes("omp-legacy-pi-modules")) {
+                foundBundledVirtual = true;
+              }
+            }
+            if (!foundLoader) throw new Error("Loader chunk not found in packaged bundle");
+            if (!foundBundledVirtual) throw new Error("Bundled legacy Pi virtual module registry not found in packaged bundle");
+            console.log("BUNDLE_LAYOUT_AND_PI_BUNDLED_OK");
+          '
+
+          # 3. Verify installer syntax and clean-HOME staged install + poisoned-cwd isolation
+          sh -n scripts/android-termux/install-termux.sh
+          FIXTURE_ART="${WORK}/fixture-art"
+          FIXTURE_HOME="${WORK}/fixture-home"
+          POISON_CWD="${WORK}/poison-cwd"
+          mkdir -p "$FIXTURE_ART" "$FIXTURE_HOME" "$POISON_CWD"
+          printf 'preload = ["./boom.js"]\n' > "${POISON_CWD}/bunfig.toml"
+          printf 'process.exit(99);\n' > "${POISON_CWD}/boom.js"
+
+          cat > "${WORK}/stub-bun" << 'STUB_EOF'
+          #!/usr/bin/env sh
+          set -eu
+          if [ -f "./bunfig.toml" ]; then
+            echo "ERROR: bun invoked from caller cwd with bunfig.toml!" >&2
+            exit 99
+          fi
+          case "${1:-}" in
+            --version) echo "1.4.5-fixture" ;;
+            -e)
+              case "${OMP_STAGE_NODE:-}" in
+                *.node) echo "NAPI_EXPORTS=200" ;;
+                *) echo "ERROR: OMP_STAGE_NODE lacks .node suffix: ${OMP_STAGE_NODE:-}" >&2; exit 1 ;;
+              esac
+              ;;
+            --preload)
+              shift 3
+              case "${1:-}" in
+                --version) echo "fixture-omp" ;;
+                bash) echo "omp-shell OK on aarch64" ;;
+              esac
+              ;;
+          esac
+          STUB_EOF
+          xz -c "${WORK}/stub-bun" > "${FIXTURE_ART}/bun-v${BUN_VERSION}-android-arm64.xz"
+          cp "${OUT_DIR}/omp-js-bundle-${OMP_VERSION}.tar.xz" "${FIXTURE_ART}/"
+          cp "${OUT_DIR}/pi_natives.android-arm64.node.xz" "${FIXTURE_ART}/"
+          bun scripts/ci-release-checksums.ts \
+            "${FIXTURE_ART}/SHA256SUMS.txt" \
+            "${FIXTURE_ART}/bun-v${BUN_VERSION}-android-arm64.xz" \
+            "${FIXTURE_ART}/omp-js-bundle-${OMP_VERSION}.tar.xz" \
+            "${FIXTURE_ART}/pi_natives.android-arm64.node.xz"
+
+          (cd "$POISON_CWD" && HOME="$FIXTURE_HOME" sh "${GITHUB_WORKSPACE}/scripts/android-termux/install-termux.sh" "$FIXTURE_ART")
+          test -L "${FIXTURE_HOME}/.omp/app/current"
+          test -L "${FIXTURE_HOME}/.omp/app/current/${NATIVE_DIR_REL}/pi_natives.android-arm64.node"
+          echo "INSTALLER_CLEAN_HOME_SMOKE_OK"
 
       - name: Upload workflow artifacts
         uses: actions/upload-artifact@v4
@@ -188,7 +308,7 @@ jobs:
 
           - **Commit:** \`${GITHUB_SHA}\`
           - **Artifacts:**
-            - \`${BUN_ASSET}\` (fetched from \`bun-v${BUN_VERSION}\` release)
+            - \`${BUN_ASSET}\`
             - \`${BUNDLE_ASSET}\`
             - \`${NODE_ASSET}\`
             - \`SHA256SUMS.txt\`

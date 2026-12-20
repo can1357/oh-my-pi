@@ -246,7 +246,8 @@ fi
 chmod 755 "$STAGE_BUN"
 
 echo "=== [2/6] Staging pi_natives.android-arm64.node (v${OMP_VERSION}) ==="
-STAGE_NODE="${NATIVES_VERSION_DIR}/.pi_natives.android-arm64.node.tmp.$$"
+# Preserve the `.node` suffix so Bun loads the staged file as a native N-API addon during smoke tests.
+STAGE_NODE="${NATIVES_VERSION_DIR}/.pi_natives.android-arm64.tmp.$$.node"
 if [ "$NODE_IS_XZ" -eq 1 ]; then
   xz -dc "$NODE_SRC" > "$STAGE_NODE"
 else
@@ -276,7 +277,21 @@ else
   ENTRY_REL="${ENTRY_ABS#${STAGE_BUNDLE_DIR}/}"
 fi
 
-BUNDLE_NATIVE_DIR="${STAGE_BUNDLE_DIR}/chunks/packages/coding-agent/native"
+NATIVE_DIR_REL="chunks/packages/coding-agent/native"
+if [ -f "${STAGE_BUNDLE_DIR}/.termux-native-dir" ]; then
+  DECLARED_NATIVE_DIR="$(tr -d '\r\n' < "${STAGE_BUNDLE_DIR}/.termux-native-dir")"
+  case "$DECLARED_NATIVE_DIR" in
+    ""|/*|*..*|*[[:space:]]*)
+      echo "ERROR: Invalid .termux-native-dir metadata: ${DECLARED_NATIVE_DIR}" >&2
+      exit 1
+      ;;
+    *)
+      NATIVE_DIR_REL="$DECLARED_NATIVE_DIR"
+      ;;
+  esac
+fi
+
+BUNDLE_NATIVE_DIR="${STAGE_BUNDLE_DIR}/${NATIVE_DIR_REL}"
 mkdir -p "$BUNDLE_NATIVE_DIR"
 ln -sfn "$STAGE_NODE" "${BUNDLE_NATIVE_DIR}/pi_natives.android-arm64.node"
 
@@ -306,16 +321,17 @@ EOF
 chmod 755 "$STAGE_OMP"
 
 echo "=== [5/6] Running staged smoke tests before activation ==="
-"$STAGE_BUN" --version
 (
   OMP_LAUNCH_CWD="$PWD"
   export OMP_LAUNCH_CWD
   export PI_NATIVES_DIR="${STAGE_RELEASE_DIR}/.natives-stage"
+  export OMP_STAGE_NODE="$STAGE_NODE"
   cd "$LAUNCH_DIR"
+  "$STAGE_BUN" --version
   "$STAGE_BUN" --preload "$STAGE_RESTORE" "${STAGE_BUNDLE_DIR}/${ENTRY_REL}" --version
   "$STAGE_BUN" --preload "$STAGE_RESTORE" "${STAGE_BUNDLE_DIR}/${ENTRY_REL}" bash -c 'echo "omp-shell OK on $(uname -m)"'
+  "$STAGE_BUN" -e 'const m = require(process.env.OMP_STAGE_NODE); const n = Object.keys(m).length; if (n <= 0) { console.error("ERROR: staged native addon exported 0 symbols"); process.exit(1); } console.log("NAPI_EXPORTS=" + n);'
 )
-"$STAGE_BUN" -e "const m = require('${STAGE_NODE}'); console.log('NAPI_EXPORTS=' + Object.keys(m).length);"
 
 echo "=== [6/6] Atomically activating staged release v${OMP_VERSION} ==="
 ln -sfn "${NATIVES_VERSION_DIR}/pi_natives.android-arm64.node" \

@@ -26,6 +26,7 @@ for arg in "$@"; do
   esac
 done
 
+REPO_ROOT="$(CDPATH='' cd -- "$(dirname -- "$0")/../.." && pwd -P)"
 BUN_VERSION="${BUN_VERSION:-1.4.5}"
 BUN_TAG="bun-v${BUN_VERSION}"
 BUN_SRC="${BUN_SRC:-/content/bun}"
@@ -34,7 +35,16 @@ LLVM_VERSION="${LLVM_VERSION:-23.1.1}"
 LLVM_X64_SHA256="${LLVM_X64_SHA256:-832aeb58d105de1cabc7b982dd2c65de0610f7377df48ae8fc2dd8e97420a15c}"
 BUN_RUST_TOOLCHAIN="${BUN_RUST_TOOLCHAIN:-nightly-2026-09-15}"
 ANDROID_NDK_ROOT="${ANDROID_NDK_ROOT:-${ANDROID_NDK_HOME:-/opt/android-ndk/current}}"
-OUT_DIR="${OUT_DIR:-$(pwd)/dist/android-termux}"
+OUT_DIR="${OUT_DIR:-$(pwd -P)/dist/android-termux}"
+case "$OUT_DIR" in
+  /*) ;;
+  *) OUT_DIR="$(pwd -P)/${OUT_DIR}" ;;
+esac
+
+SUDO=""
+if [ "$(id -u)" -ne 0 ] && command -v sudo >/dev/null 2>&1; then
+  SUDO="sudo"
+fi
 
 if [ ! -d "$ANDROID_NDK_ROOT" ]; then
   echo "ERROR: ANDROID_NDK_ROOT not found: $ANDROID_NDK_ROOT" >&2
@@ -57,14 +67,15 @@ fi
 "${LLVM_DIR}/bin/clang" --version
 
 echo "=== [2/5] Checking ld.lld shared library dependencies (libicu70 on Ubuntu 24.04) ==="
-if ldd "${LLVM_DIR}/bin/ld.lld" 2>&1 | grep -q 'libicui18n.so.70 => not found'; then
+LDD_OUT="$(ldd "${LLVM_DIR}/bin/ld.lld" 2>&1 || true)"
+if grep -Fq 'libicui18n.so.70 => not found' <<< "$LDD_OUT"; then
   echo "libicu70 missing for LLVM ${LLVM_VERSION} ld.lld; installing from Ubuntu jammy main..."
   JAMMY_LIST="/etc/apt/sources.list.d/jammy-icu-temp.list"
-  echo "deb https://archive.ubuntu.com/ubuntu jammy main" > "$JAMMY_LIST"
-  trap 'rm -f "$JAMMY_LIST"' EXIT
-  apt-get update -qq
-  apt-get install -y --no-install-recommends libicu70
-  rm -f "$JAMMY_LIST"
+  echo "deb https://archive.ubuntu.com/ubuntu jammy main" | $SUDO tee "$JAMMY_LIST" >/dev/null
+  trap '$SUDO rm -f "$JAMMY_LIST"' EXIT
+  $SUDO apt-get update -qq
+  $SUDO apt-get install -y --no-install-recommends libicu70
+  $SUDO rm -f "$JAMMY_LIST"
   trap - EXIT
 fi
 "${LLVM_DIR}/bin/ld.lld" --version
@@ -116,21 +127,23 @@ echo "RAW_SHA256=${RAW_SHA}"
 mkdir -p "$OUT_DIR"
 if [ "$COMPRESS" -eq 1 ]; then
   XZ_NAME="bun-v${BUN_VERSION}-android-arm64.xz"
-  XZ_PATH="${OUT_DIR}/${XZ_NAME}"
-  echo "=== Compressing to ${XZ_PATH} ==="
-  xz -T0 -6 -f -c "$BUN_BIN" > "$XZ_PATH"
-  xz -t "$XZ_PATH"
-  XZ_SHA="$(sha256sum "$XZ_PATH" | awk '{print $1}')"
+  OUT_ARTIFACT="${OUT_DIR}/${XZ_NAME}"
+  echo "=== Compressing to ${OUT_ARTIFACT} ==="
+  xz -T0 -6 -f -c "$BUN_BIN" > "$OUT_ARTIFACT"
+  xz -t "$OUT_ARTIFACT"
+  XZ_SHA="$(sha256sum "$OUT_ARTIFACT" | awk '{print $1}')"
   echo "XZ_SHA256=${XZ_SHA}"
-  ls -lh "$XZ_PATH"
-  {
-    echo "${XZ_SHA}  ${XZ_NAME}"
-    echo "${RAW_SHA}  bun-v${BUN_VERSION}-android-arm64"
-  } >> "${OUT_DIR}/SHA256SUMS.txt"
+  ls -lh "$OUT_ARTIFACT"
 else
-  cp "$BUN_BIN" "${OUT_DIR}/bun-v${BUN_VERSION}-android-arm64"
-  echo "${RAW_SHA}  bun-v${BUN_VERSION}-android-arm64" >> "${OUT_DIR}/SHA256SUMS.txt"
+  OUT_ARTIFACT="${OUT_DIR}/bun-v${BUN_VERSION}-android-arm64"
+  cp "$BUN_BIN" "$OUT_ARTIFACT"
 fi
+
+bun "${REPO_ROOT}/scripts/ci-release-checksums.ts" \
+  --update \
+  --replace-glob 'bun-v*-android-arm64*' \
+  "${OUT_DIR}/SHA256SUMS.txt" \
+  "$OUT_ARTIFACT"
 
 date
 echo "BUN_ANDROID_BUILD_EXIT_OK"
