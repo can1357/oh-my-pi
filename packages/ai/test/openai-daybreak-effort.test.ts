@@ -1,8 +1,10 @@
 import { expect, test } from "bun:test";
+import { transformRequestBody } from "@oh-my-pi/pi-ai/providers/openai-codex/request-transformer";
 import { buildParams } from "@oh-my-pi/pi-ai/providers/openai-responses";
 import type { Model, OpenAICompat } from "@oh-my-pi/pi-ai/types";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { createCodexModel } from "./helpers";
 import { modelFixture, userContext } from "./helpers/uai9";
 
 const GPT_56_MODEL_IDS = [
@@ -33,6 +35,21 @@ test.each(GPT_56_MODEL_IDS)("%s serializes Off and every supported GPT-5.6 effor
 	for (const effort of GPT_56_EFFORTS) {
 		expect(reasoning(model, effort)).toEqual({ effort, summary: "auto", ...mode });
 	}
+});
+
+test("a Pro alias that does not reason sends no reasoning field on either OpenAI wire", async () => {
+	const responses = getBundledModel<"openai-responses">("openai", "gpt-5.6-sol-pro");
+	// The Codex catalog lists no Pro alias today; this one carries the fields an alias would.
+	const codex = createCodexModel("gpt-5.6-sol-pro", { requestModelId: "gpt-5.6-sol", reasoningMode: "pro" });
+	// Control: an alias that reasons is the Pro path on both wires.
+	expect(buildParams(responses, context, undefined, undefined).params.reasoning?.mode).toBe("pro");
+	expect((await transformRequestBody({ model: codex.id }, codex, {})).reasoning?.mode).toBe("pro");
+	expect(
+		buildParams({ ...responses, reasoning: false }, context, undefined, undefined).params.reasoning,
+	).toBeUndefined();
+	expect(
+		(await transformRequestBody({ model: codex.id }, { ...codex, reasoning: false }, {})).reasoning,
+	).toBeUndefined();
 });
 
 test("uses a custom Responses model's configured xhigh mapping", () => {

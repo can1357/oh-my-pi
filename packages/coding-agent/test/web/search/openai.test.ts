@@ -184,6 +184,20 @@ describe("OpenAI API-billed Responses web search", () => {
 		});
 	});
 
+	it("sends no Pro mode for a model that does not reason", async () => {
+		const { params, seen } = setup(
+			{ output: [searchCall({ query: "grounded model", sources: [] }), answer("Alias answer.")] },
+			{ requestModelId: "gpt-5.6-pro", reasoningMode: "pro" },
+		);
+		await searchOpenAIResponses({
+			...params,
+			model: { ...params.model, reasoning: false },
+			thinkingLevel: ThinkingLevel.High,
+		});
+		expect(seen.body?.model).toBe("gpt-5.6-pro");
+		expect(seen.body).not.toHaveProperty("reasoning");
+	});
+
 	it("hard-caps sources while keeping annotated answer URLs ahead of consulted sources", async () => {
 		const cited = { url: "https://cited.example.test/11", title: "Answer citation" };
 		const consulted = Array.from({ length: 10 }, (_, i) => ({

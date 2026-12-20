@@ -853,10 +853,53 @@ describe("model cache materialized round trip", () => {
 
 	cacheTest("keeps a DeepInfra image runner when the chat roster repeats its id", async cacheDbPath => {
 		const id = "black-forest-labs/FLUX-2-pro";
+		const wireId = `deepinfra/${id}`;
 		const metadata = { tags: ["chat"], context_length: 32_000, pricing: { input_tokens: 1, output_tokens: 2 } };
-		const options = deepinfraModelManagerOptions({ fetch: async () => Response.json({ data: [{ id, metadata }] }) });
-		const resolved = await resolveProviderModels({ ...options, cacheDbPath }, "online");
-		expect(byId(resolved.models, id)).toMatchObject(imageRunner);
+		const options = {
+			...deepinfraModelManagerOptions({ fetch: async () => Response.json({ data: [{ id: wireId, metadata }] }) }),
+			cacheDbPath,
+		};
+		const resolved = await resolveProviderModels(options, "online");
+		expect(byId(resolved.models, id)).toMatchObject({ ...imageRunner, requestModelId: wireId });
+
+		// The bundle changes while the endpoint is offline. Its new runner metadata
+		// wins, but the last successful listing still determines the wire id.
+		const runner = getBundledModel("deepinfra", id)!;
+		const offline = await resolveProviderModels(
+			{ ...options, staticModels: [{ ...toModelSpec(runner), name: "Updated image runner" }] },
+			"offline",
+		);
+		expect(byId(offline.models, id)).toMatchObject({
+			name: "Updated image runner",
+			kind: "image",
+			requestModelId: wireId,
+		});
+	});
+
+	cacheTest("keeps a cached bare runner wire id when its bundled row changes target", async cacheDbPath => {
+		const id = "black-forest-labs/FLUX-2-pro";
+		const options = {
+			...deepinfraModelManagerOptions({
+				fetch: async () => Response.json({ data: [{ id, metadata: { tags: ["chat"] } }] }),
+			}),
+			cacheDbPath,
+		};
+		const listed = byId((await resolveProviderModels(options, "online")).models, id);
+		expect(listed?.requestModelId ?? listed?.id).toBe(id);
+
+		const runner = getBundledModel("deepinfra", id)!;
+		const offline = await resolveProviderModels(
+			{
+				...options,
+				staticModels: [
+					{ ...toModelSpec(runner), name: "Updated runner", requestModelId: "bundled-unlisted-new-target" },
+				],
+			},
+			"offline",
+		);
+		const row = byId(offline.models, id);
+		expect(row).toMatchObject({ name: "Updated runner", kind: "image" });
+		expect(row?.requestModelId ?? row?.id).toBe(id);
 	});
 
 	cacheTest("preserves static long-context pricing through dynamic refresh and cache restore", async cacheDbPath => {

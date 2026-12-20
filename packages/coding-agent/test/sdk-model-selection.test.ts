@@ -630,6 +630,22 @@ describe("createAgentSession deferred model pattern resolution", () => {
 		expect(session.model?.maxTokens).toBe(12_345);
 	});
 
+	test("disposing a session disposes the model registry it built, never one it was given", async () => {
+		const disposed: ModelRegistry[] = [];
+		vi.spyOn(ModelRegistry.prototype, "dispose").mockImplementation(function (this: ModelRegistry) {
+			disposed.push(this);
+		});
+		const built = await start({ authStorage: auth("anthropic"), model: sonnet() });
+		const given = authed(["anthropic"]);
+		const lent = await start({ ...given, model: sonnet() });
+		for (const { session } of [built, lent]) {
+			sessions.splice(sessions.indexOf(session), 1);
+			await session.dispose();
+		}
+		expect(disposed).toHaveLength(1);
+		expect(disposed[0]).toBe(built.session.modelRegistry);
+	});
+
 	test("hydrates credential-scoped model caches before fallback validation", async () => {
 		const authStorage = auth("openai");
 		const providers = [

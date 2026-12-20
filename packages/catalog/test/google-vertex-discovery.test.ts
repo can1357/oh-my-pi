@@ -8,6 +8,9 @@ import {
 	googleModelManagerOptions,
 	googleVertexModelManagerOptions,
 } from "@oh-my-pi/pi-catalog/provider-models/google";
+import { resolveModelCacheProviderId } from "@oh-my-pi/pi-catalog/provider-models/cache-provider-id";
+import { PROVIDER_DESCRIPTORS } from "@oh-my-pi/pi-catalog/provider-models/descriptors";
+import { typesafeModelManagerOptions } from "@oh-my-pi/pi-catalog/provider-models/special";
 import {
 	MODELS_DEV_PROVIDER_DESCRIPTORS,
 	mapModelsDevToModels,
@@ -44,6 +47,83 @@ async function resolveOverStaleCache(
 }
 
 describe("google-vertex model catalog", () => {
+	it("uses the configured Google endpoint and header authentication for discovery", async () => {
+		let requestedUrl: URL | undefined;
+		let requestedKey: string | null | undefined;
+		const credentials = { ["api" + "Key"]: "gateway-key" };
+		const options = googleModelManagerOptions({
+			...credentials,
+			baseUrl: "https://gateway.example/v1beta",
+			fetch: async (input, init) => {
+				requestedUrl = new URL(String(input));
+				requestedKey = new Headers(init?.headers).get("x-goog-api-key");
+				return Response.json({
+					models: [{ name: "models/gemini-3.5-flash", supportedGenerationMethods: ["generateContent"] }],
+				});
+			},
+		});
+		if (!options.fetchDynamicModels) throw new Error("Expected Google discovery");
+		const models = await options.fetchDynamicModels();
+		expect(requestedUrl?.toString()).toBe("https://gateway.example/v1beta/models?pageSize=100");
+		expect(requestedUrl?.searchParams.has("key")).toBe(false);
+		expect(requestedKey).toBe("gateway-key");
+		expect(models?.map(model => model.id)).toEqual(["gemini-3.5-flash"]);
+	});
+
+	it("isolates each redirected built-in provider cache by normalized endpoint", () => {
+		const vendor = resolveModelCacheProviderId("anthropic", { baseUrl: "https://api.anthropic.com" });
+		const firstGateway = resolveModelCacheProviderId("anthropic", { baseUrl: "https://gateway.example/v1/" });
+		const equivalentGateway = resolveModelCacheProviderId("anthropic", { baseUrl: " https://gateway.example/v1 " });
+		const secondGateway = resolveModelCacheProviderId("anthropic", { baseUrl: "https://gateway.example/v2" });
+		expect(vendor).toBe("anthropic");
+		expect(firstGateway).toMatch(/^anthropic:models-v1:/);
+		expect(equivalentGateway).toBe(firstGateway);
+		expect(secondGateway).not.toBe(firstGateway);
+	});
+
+	it("scopes a redirected vendor but leaves other providers' cache ids alone", () => {
+		expect(resolveModelCacheProviderId("anthropic", { baseUrl: "https://gateway.example/v1" })).toMatch(
+			/^anthropic:models-v1:/,
+		);
+		expect(resolveModelCacheProviderId("lm-studio", { baseUrl: "https://gpu.example/v1" })).toBe("lm-studio");
+		// OpenRouter owns a credential/endpoint-scoped namespace; generic vendor
+		// scoping must not replace it.
+		expect(resolveModelCacheProviderId("openrouter", { baseUrl: "https://custom.example/v1" })).toBe(
+			`openrouter:pseudo-api:${Bun.hash("\u0000https://custom.example/v1").toString(36)}`,
+		);
+		expect(resolveModelCacheProviderId("typesafe", { baseUrl: "https://ts.example/v1" })).toMatch(
+			/^typesafe:models-v1:/,
+		);
+	});
+
+	it("gives typesafe's manager the endpoint-scoped cache id the startup read uses", () => {
+		const configured = typesafeModelManagerOptions({ baseUrl: "https://ts.example/v1" });
+		expect(configured.cacheProviderId).toBe(
+			resolveModelCacheProviderId("typesafe", { baseUrl: "https://ts.example/v1" }),
+		);
+		const bare = typesafeModelManagerOptions({});
+		expect(bare.cacheProviderId).toBe(resolveModelCacheProviderId("typesafe", { baseUrl: undefined }));
+	});
+
+	it("reads at a redirect the namespace each manager that pins an endpoint-free id writes", () => {
+		// A manager pinning an id that ignores the endpoint keeps writing that id when
+		// the provider is redirected, so the redirected startup read must name it too.
+		const gateway = "https://gateway.example/v1";
+		const checked: string[] = [];
+		const split: string[] = [];
+		for (const descriptor of PROVIDER_DESCRIPTORS) {
+			const provider = descriptor.providerId;
+			const pinned = descriptor.createModelManagerOptions({ baseUrl: gateway }).cacheProviderId;
+			// Only an id that ignores the endpoint: the manager writes the same one at its vendor's.
+			if (pinned === undefined || pinned !== descriptor.createModelManagerOptions({}).cacheProviderId) continue;
+			checked.push(provider);
+			const startup = resolveModelCacheProviderId(provider, { baseUrl: gateway });
+			if (startup !== pinned) split.push(provider);
+		}
+		expect(checked).toEqual(expect.arrayContaining(["local", "web", "cloudflare-workers-ai"]));
+		expect(split).toEqual([]);
+	});
+
 	it("maps the stencil.so Vertex catalog onto per-publisher endpoints", () => {
 		const tool = (npm: string, extra = {}) => ({ tool_call: true, provider: { npm }, ...extra });
 		const payload = {

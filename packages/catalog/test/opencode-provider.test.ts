@@ -481,6 +481,7 @@ describe("OpenCode provider discovery", () => {
 				cost: expect.objectContaining({ input: 0.042, output: 0 }),
 			}),
 		]);
+		// A proxy serves the seed only when it lists it, rebased onto the configured base.
 		const proxied = await discover(
 			"opencode-zen",
 			[sol, { id: "jev-1.13", name: "Jev 1.13", context_length: 32_000 }],
@@ -495,6 +496,8 @@ describe("OpenCode provider discovery", () => {
 			kind: "judge",
 			baseUrl: "https://proxy.example/zen/systemone",
 		});
+		const proxiedJudges = proxied.specs.map(spec => buildModel(spec)).filter(model => model.kind === "judge");
+		expect(proxiedJudges.map(model => model.id)).toEqual(["jev-1.13"]);
 	});
 
 	test("routes Go's free Jev judge to the Console System One endpoint, not the Go gateway", async () => {

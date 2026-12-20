@@ -1,0 +1,29 @@
+{
+  "object": "list",
+  "data": [
+    { "id": "anthropic/claude-sonnet-4-6", "mode": "chat", "max_input_tokens": 1000000, "max_output_tokens": 64000 },
+    { "id": "claude-opus-4-5", "mode": "chat" },
+    { "id": "anthropic/claude-haiku-4-5", "mode": "chat" },
+    { "id": "team-a/claude-sonnet-4-6", "mode": "chat" },
+    { "id": "anthropic/claude-review-embed", "mode": "embedding" },
+    { "id": "claude-review-sample" },
+    { "id": "vertex_ai/gemini-4-argon", "mode": "chat", "max_input_tokens": 1048576 },
+    { "id": "gemini-4-carbon", "mode": "chat" },
+    { "id": "google/gemini-review-sample", "mode": "chat" },
+    { "id": "vertex_ai/google/gemma-review-it", "mode": "chat" },
+    { "id": "vertex_ai/text-embedding-review", "mode": "embedding" },
+    { "id": "preview-b/gemini-4-neon", "mode": "chat" },
+    { "id": "openai/gpt-5.3-codex", "mode": "responses", "max_input_tokens": 272000 },
+    { "id": "openai/gpt-4o", "mode": "chat" },
+    { "id": "gpt-4.1", "mode": "chat" },
+    { "id": "openai/chat-latest", "mode": "chat" },
+    { "id": "openai/gpt-5-search-api", "mode": "chat" },
+    { "id": "openai/gpt-realtime-review", "mode": "realtime" },
+    { "id": "openai/gpt-review-sample", "mode": "responses" },
+    { "id": "text-embedding-3-small", "mode": "embedding" },
+    { "id": "probe/stream" },
+    { "id": "team-a/gpt-5.3-codex", "mode": "responses" },
+    { "id": "openai/gpt-audio-mini", "mode": "chat" },
+    { "id": "openai/gpt-image-review", "mode": "chat" }
+  ]
+}
