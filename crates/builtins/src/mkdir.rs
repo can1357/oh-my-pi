@@ -31,21 +31,37 @@ mod options {
 struct Config {
 	recursive: bool,
 	/// The `-m` mode, if given.
-	mode:      Option<u32>,
+	mode:      Option<ExplicitMode>,
 	verbose:   bool,
 }
 
+/// A parsed `-m` mode.
+#[derive(Clone, Copy)]
+struct ExplicitMode {
+	/// The mode applied to `0o777`.
+	bits:    u32,
+	/// The setuid and setgid bits the mode sets or clears (`g-s`, `u=rwxs`,
+	/// `00755`); the others keep what the kernel gave the directory, such as
+	/// a setgid parent's bit, as GNU mkdir keeps them.
+	#[cfg(not(windows))]
+	special: u32,
+}
+
 #[cfg(windows)]
-fn get_mode(_matches: &ArgMatches, _umask: u32) -> Result<Option<u32>, String> {
+fn get_mode(_matches: &ArgMatches, _umask: u32) -> Result<Option<ExplicitMode>, String> {
 	Ok(None)
 }
 
 #[cfg(not(windows))]
-fn get_mode(matches: &ArgMatches, umask: u32) -> Result<Option<u32>, String> {
-	matches
-		.get_one::<String>(options::MODE)
-		.map(|mode_arg| mode::parse_chmod(DEFAULT_PERM, mode_arg, true, umask))
-		.transpose()
+fn get_mode(matches: &ArgMatches, umask: u32) -> Result<Option<ExplicitMode>, String> {
+	let Some(mode_arg) = matches.get_one::<String>(options::MODE) else {
+		return Ok(None);
+	};
+	let bits = mode::parse_chmod(DEFAULT_PERM, mode_arg, true, umask)?;
+	// A setuid/setgid bit the mode leaves alone carries over from the
+	// starting mode, so it differs between these two parses.
+	let carried = mode::parse_chmod(DEFAULT_PERM | 0o6000, mode_arg, true, umask)?;
+	Ok(Some(ExplicitMode { bits, special: !(bits ^ carried) & 0o6000 }))
 }
 
 #[derive(Debug)]
@@ -262,7 +278,7 @@ fn create_single_dir(
 		let umask = host.umask();
 		let (mode, mask) = match config.mode {
 			_ if is_parent => (DEFAULT_PERM, umask & !0o300),
-			Some(mode) => (mode, 0),
+			Some(mode) => (mode.bits, 0),
 			None => (DEFAULT_PERM, umask),
 		};
 		if filesystem.is_native_local(&fs_path) {
@@ -272,10 +288,26 @@ fn create_single_dir(
 		}
 	};
 	#[cfg(not(unix))]
-	let create_mode = config.mode.unwrap_or(DEFAULT_PERM);
+	let create_mode = config.mode.map_or(DEFAULT_PERM, |mode| mode.bits);
 
 	match filesystem.create_dir_with(&fs_path, &DirOptions::new().mode(create_mode)) {
 		Ok(()) => {
+			// `mkdir(2)` sets a setgid parent's bit whatever the mode says;
+			// a `-m` that clears it, or sets setuid/setgid, is applied after.
+			#[cfg(unix)]
+			if let Some(mode) = config.mode
+				&& !is_parent
+				&& mode.special != 0
+				&& filesystem.is_native_local(&fs_path)
+			{
+				set_special_bits(&filesystem, &fs_path, mode).map_err(|source| {
+					MkdirError::Message(format!(
+						"cannot set permissions {}: {}",
+						path.quote(),
+						strip_errno(&source)
+					))
+				})?;
+			}
 			if config.verbose {
 				writeln!(host.stdout, "mkdir: created directory {}", path.quote())
 					.map_err(MkdirError::Io)?;
@@ -294,6 +326,22 @@ fn create_single_dir(
 		},
 		Err(source) => Err(MkdirError::Io(source)),
 	}
+}
+
+/// Gives the new directory at `fs_path` the setuid/setgid bits `mode`
+/// decides, leaving its other bits as created.
+#[cfg(unix)]
+fn set_special_bits(
+	filesystem: &omp_vfs::BlockingFs,
+	fs_path: &Path,
+	mode: ExplicitMode,
+) -> io::Result<()> {
+	let current = filesystem.metadata(fs_path)?.mode() & 0o7777;
+	let wanted = (current & !mode.special) | (mode.bits & mode.special);
+	if wanted == current {
+		return Ok(());
+	}
+	filesystem.set_permissions(fs_path, omp_vfs::Permissions::from_mode(wanted))
 }
 
 #[cfg(test)]
@@ -434,5 +482,15 @@ mod tests {
 		assert_eq!(code, 0, "{}", capture.err());
 		assert_eq!(mode(&parent.join("a")) & 0o7000, 0o2000);
 		assert_eq!(mode(&parent.join("a/b")) & 0o7000, 0o2000);
+
+		// A `-m` mode keeps the bit unless it clears it, as GNU mkdir.
+		for (mode_arg, dir, expected) in
+			[("755", "keep", 0o2755), ("g-s", "symbolic", 0o777), ("00755", "numeric", 0o755)]
+		{
+			let (code, capture) =
+				run_util::<Mkdir>(&["-m", mode_arg, &format!("shared/{dir}")], "", cwd.path());
+			assert_eq!(code, 0, "{}", capture.err());
+			assert_eq!(mode(&parent.join(dir)), expected, "-m {mode_arg}");
+		}
 	}
 }
