@@ -253,6 +253,43 @@ function mountSixel(factory: () => JSXNode) {
 
 const img = (alt: string, data = PNG_1X1) => `<img src="data:image/png;base64,${data}" alt="${alt}">`;
 
+test("a text-only terminal keeps the prose around an SVG and points to its source instead of printing XML", () => {
+	const text = "Before\n\n```svg\n<svg viewBox='0 0 180 48'>\n<rect width='178' height='46'/>\n</svg>\n```\n\nAfter";
+	const message = assistant([{ type: "text", text }], 2);
+	const renderSvg = signal(true);
+	const node = single(
+		<AssistantMessageBlock model={{ message, finalized: true, renderSvg, figureCell: () => undefined }} />,
+	);
+	const env = staticEnvironment(loadThemeSync("dark"));
+	const paint = () => stripEscapes(paintNode(env, node, 80).rows.join("\n"));
+	expect(paint()).not.toContain("viewBox");
+	expect(paint()).toMatch(/Before[\s\S]*\/copy[\s\S]*After/);
+
+	renderSvg.set(false);
+	expect(paint()).toContain("viewBox");
+});
+
+test("a streaming reply on a text-only terminal holds an SVG fence out of scrollback and replaces it when settled", () => {
+	const finalized = signal(false);
+	const renderSvg = signal(true);
+	const text = "Before\n\n```svg\n<svg viewBox='0 0 180 48'>\n<rect width='178' height='46'/>\n</svg>\n```\n\nAfter";
+	const message = assistant([{ type: "text", text }], 2);
+	const node = single(
+		<AssistantMessageBlock
+			model={{ message, transient: true, finalized, renderSvg, figureCell: () => undefined }}
+		/>,
+	);
+	const env = staticEnvironment(loadThemeSync("dark"));
+	const streaming = paintNode(env, node, 80);
+	expect(stripEscapes(streaming.rows.join("\n"))).toContain("viewBox");
+	expect(stripEscapes(streaming.rows.slice(0, streaming.stable ?? 0).join("\n"))).not.toContain("viewBox");
+
+	finalized.set(true);
+	const settled = stripEscapes(paintNode(env, node, 80).rows.join("\n"));
+	expect(settled).not.toContain("viewBox");
+	expect(settled).toMatch(/Before[\s\S]*\/copy[\s\S]*After/);
+});
+
 test("a finished assistant SVG fence draws inline on SIXEL, not as XML", async () => {
 	const finalized = signal(false);
 	const renderSvg = signal(true);

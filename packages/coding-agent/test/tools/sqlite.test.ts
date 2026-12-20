@@ -308,6 +308,26 @@ describe("SQLite tool support", () => {
 		for (const part of shown) expect(text).toContain(part);
 	});
 
+	it.each([
+		{ path: "raw ?q=", selector: "?q=SELECT id FROM ids ORDER BY id" },
+		{ path: "paged raw ?q=", selector: "?q=SELECT id FROM ids ORDER BY id&limit=5&offset=0" },
+		{ path: "table query", selector: ":ids?order=id:asc&limit=5" },
+		{ path: "row lookup", selector: ":ids:9007199254740993" },
+	])("shows INTEGER values past 2^53 exactly through the $path path (#23556)", async ({ selector }) => {
+		const dbPath = path.join(tmpDir, "bigint-ids.sqlite");
+		const db = memDb(
+			"CREATE TABLE ids (id INTEGER PRIMARY KEY); INSERT INTO ids VALUES (9007199254740992), (9007199254740993);",
+		);
+		try {
+			await Bun.write(dbPath, db.serialize());
+		} finally {
+			db.close();
+		}
+		const text = await read(`${dbPath}${selector}`);
+		expect(text).toContain("9007199254740993");
+		if (!selector.startsWith(":ids:")) expect(text).toContain("9007199254740992");
+	});
+
 	it("rejects composite primary key row lookups and unknown table names instead of interpolating them", async () => {
 		await expect(read(`${sqlitePath}:composite:1`)).rejects.toThrow(/composite primary key/i);
 		await expect(read(`${sqlitePath}:users;DROP TABLE users;`)).rejects.toThrow(/not found/i);
