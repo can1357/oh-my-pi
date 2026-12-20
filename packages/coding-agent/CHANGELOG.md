@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- On Unix, daemon upgrades no longer wait for running tools. Bash and Eval keep tracking writes, and MCP calls finish on their original server sessions.
+- On Unix, daemon upgrades no longer wait for running tools. Bash and Eval keep tracking writes, and MCP calls finish on their original server sessions ([#23594](https://github.com/can1357/oh-my-pi/pull/23594) by [@wolfiesch](https://github.com/wolfiesch))
 
 ## [19.8.6] - 2026-12-20
 

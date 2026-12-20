@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- Fixed Unix subprocesses staying open after a daemon upgrade because a later process inherited their pipes.
+- Fixed Unix subprocesses staying open after a daemon upgrade because a later process inherited their pipes ([#23594](https://github.com/can1357/oh-my-pi/pull/23594) by [@wolfiesch](https://github.com/wolfiesch))
 
 ## [19.8.5] - 2026-12-20
 
