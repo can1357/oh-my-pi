@@ -33,6 +33,9 @@ import type {
 	ExtensionError,
 	ExtensionFormDialogResult,
 	ExtensionFormDismissal,
+	ExtensionSidebar,
+	ExtensionSidebarFactory,
+	ExtensionSidebarOptions,
 	ExtensionUIContext,
 	ExtensionUIDialogOptions,
 	ExtensionUISearchSource,
@@ -197,6 +200,13 @@ function givenFormAnswers(form: HtmlForm, given: HtmlFormResult): ExtensionFormD
 	return changed ? { ...given, data } : undefined;
 }
 
+/** Invalidate the view's input handlers before disposal or parking for a session switch. */
+function detachSidebar(slot: InteractiveModeContext["shell"]["sidebar"]) {
+	const panel = slot.peek();
+	slot.set(undefined);
+	return panel;
+}
+
 /** The Decline button of a declinable form; see `ExtensionUIContext.declinableFormDialog`. */
 const DECLINE_ACTIONS: readonly HtmlFormAction[] = [{ id: "decline", label: "Decline" }];
 
@@ -262,9 +272,13 @@ export class ExtensionUiController {
 
 	/** Initialize the hook system with TUI-based UI context. */
 	async initHooksAndCustomTools(): Promise<void> {
+		const { shell } = this.ctx;
 		const uiContext: ExtensionHostUIContext = {
 			timeoutStartsOnPresentation: true,
 			supportsEditor: true,
+			get supportsRightSidebar() {
+				return !shell.native();
+			},
 			select: (title, options, dialogOptions) => this.showCollabAwareSelector(title, options, dialogOptions),
 			searchSelect: (title, source, dialogOptions) => this.showSearchSelector(title, source, dialogOptions),
 			confirm: (title, message, dialogOptions) => this.showHookConfirm(title, message, dialogOptions),
@@ -281,6 +295,8 @@ export class ExtensionUiController {
 			setStatus: (key, text) => this.setHookStatus(key, text),
 			setWorkingMessage: message => this.ctx.setWorkingMessage(message),
 			setWidget: (key, content, options) => this.setHookWidget(key, content, options),
+			setSidebar: (key, factory, options) => this.#setSidebar(key, factory, options),
+			focusAgent: id => (id === undefined ? this.ctx.unfocusSession() : this.ctx.focusAgentSession(id)),
 			setOwnedWidget: (owner, key, content, options) => this.setHookWidget(key, content, options, owner),
 			setTitle: title => setExtensionTerminalTitle(title),
 			custom: (factory, options) => this.showHookCustom(factory, options),
@@ -298,7 +314,8 @@ export class ExtensionUiController {
 				),
 			addAutocompleteProvider: factory => this.ctx.addAutocompleteProvider(factory),
 			composer: {
-				addKeyHandler: handler => this.ctx.composer.addKeyHandler(key => handler(key)),
+				addKeyHandler: (handler, options) => this.ctx.composer.addKeyHandler(key => handler(key), options),
+				addPasteHandler: (handler, options) => this.ctx.composer.addPasteHandler(paste => handler(paste), options),
 				addDecorator: decorator => this.ctx.composer.addDecorator(decorator),
 				setSubmitTransform: transform => this.ctx.composer.setSubmitTransform(transform),
 				setShape: (id, paddingX) => {
@@ -549,11 +566,94 @@ export class ExtensionUiController {
 		);
 	}
 
+	#setSidebar(key: string, factory: ExtensionSidebarFactory | undefined, options?: ExtensionSidebarOptions): void {
+		const slot = options?.side === "right" ? this.ctx.shell.rightSidebar : this.ctx.shell.sidebar;
+		if (!factory && slot.peek()?.key !== key) return;
+		const width = options?.width ?? 32;
+		if (!Number.isSafeInteger(width) || width < 1) throw new RangeError("Sidebar width must be a positive integer");
+		detachSidebar(slot)?.dispose();
+		if (!factory) return;
+
+		const revision = signal(0);
+		const host = this.#uiHost(revision);
+		let view: ExtensionSidebar;
+		try {
+			view = factory(host, extensionTheme(currentTheme()));
+		} catch (error) {
+			this.#reportRenderError(`sidebar "${key}"`, error);
+			return;
+		}
+		const report = (error: unknown) => this.#reportRenderError(`sidebar "${key}"`, error);
+		// Detach a broken view outside the paint pass. Never remove a replacement.
+		const fail = (error: unknown): void => {
+			queueMicrotask(() => {
+				if (slot.peek() !== panel) return;
+				detachSidebar(slot)?.dispose();
+				report(error);
+			});
+		};
+		const guard = <T>(handler: ((value: T) => void) | undefined) =>
+			handler &&
+			((value: T) => {
+				if (slot.peek() !== panel) return;
+				try {
+					handler.call(view, value);
+				} catch (error) {
+					fail(error);
+				}
+			});
+		const images = view.images;
+		let rendered = false;
+		const panel = {
+			key,
+			width,
+			fullscreen: options?.side === "right" && options.fullscreen === true,
+			dispose: () => {
+				try {
+					view.dispose?.();
+				} catch (error) {
+					report(error);
+				}
+			},
+			render: (columns: number, rows: number) => {
+				if (slot.peek() !== panel) return [];
+				revision();
+				try {
+					const lines = view.render(columns, rows);
+					rendered = true;
+					return lines;
+				} catch (error) {
+					rendered = false;
+					fail(error);
+					return [];
+				}
+			},
+			images:
+				images &&
+				(() => {
+					if (!rendered || slot.peek() !== panel) return [];
+					try {
+						return images.call(view);
+					} catch (error) {
+						fail(error);
+						return [];
+					}
+				}),
+			onMouse: guard(view.onMouse),
+			onResize: guard(view.onResize),
+		};
+		slot.set(panel);
+	}
+
 	/** What extension UI factories receive: `requestRender` bumps `revision`, which rows views read. */
 	#uiHost(revision: Signal<number>): ExtensionUiHost {
 		return {
 			requestRender: () => revision.set(revision.peek() + 1),
 			size: () => this.ctx.shell.size(),
+			imageInfo: () => {
+				const caps = this.ctx.shell.host?.driver.capabilities;
+				return { protocol: caps?.images ?? null, ...(caps?.cell && { cell: { ...caps.cell } }) };
+			},
 			suspend: run => this.ctx.suspend(run),
 		};
 	}
@@ -1831,20 +1931,30 @@ export class ExtensionUiController {
 		this.#unsubscribeBeforeSessionSwitch = undefined;
 	}
 
+	#clearSidebars(): void {
+		detachSidebar(this.ctx.shell.sidebar)?.dispose();
+		detachSidebar(this.ctx.shell.rightSidebar)?.dispose();
+	}
+
 	clearHookWidgets(): void {
+		this.#clearSidebars();
 		this.ctx.hud.widgets.clear();
 	}
 
-	/** Park the outgoing conversation's hook widgets and terminal input listeners; see `onBeforeSessionSwitchHooks`. */
+	/** Park the outgoing conversation's widgets, sidebars and input listeners; see `onBeforeSessionSwitchHooks`. */
 	#stageSessionSwitchTeardown(): SessionUiTeardown {
 		const outgoingListeners = new Set(this.#extensionTerminalInputEntries);
 		for (const entry of outgoingListeners) {
 			entry.active = false;
 		}
+		const outgoingSidebar = detachSidebar(this.ctx.shell.sidebar);
+		const outgoingRightSidebar = detachSidebar(this.ctx.shell.rightSidebar);
 		const outgoingWidgets = this.ctx.hud.widgets.snapshot();
 		this.ctx.hud.widgets.clear();
 		return {
 			commit: () => {
+				outgoingSidebar?.dispose();
+				outgoingRightSidebar?.dispose();
 				for (const entry of outgoingListeners) {
 					if (this.#extensionTerminalInputEntries.delete(entry)) {
 						entry.unsubscribe();
@@ -1864,6 +1974,9 @@ export class ExtensionUiController {
 						entry.active = true;
 					}
 				}
+				this.#clearSidebars();
+				this.ctx.shell.sidebar.set(outgoingSidebar);
+				this.ctx.shell.rightSidebar.set(outgoingRightSidebar);
 				this.ctx.hud.widgets.restore(outgoingWidgets);
 			},
 		};

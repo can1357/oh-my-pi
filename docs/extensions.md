@@ -1178,6 +1178,74 @@ to remove a widget; setting a key again replaces it in place. Widgets and
 `onTerminalInput` listeners belong to the conversation: `/new`, `/resume` and
 `ctx.newSession`/`ctx.switchSession` remove them, so register them again in a
 `session_switch` handler. Forks and branches keep them.
+
+`ctx.ui.setSidebar?.(key, factory, { width: 32 })` reserves a column beside the
+transcript and composer in fullscreen terminals. The default side is `"left"`.
+Check `ctx.ui.supportsRightSidebar` before using `"right"`: older hosts may
+ignore `side` and replace the left view instead.
+
+```ts
+ctx.ui.setSidebar?.("files", tree, { width: 24 });
+if (ctx.ui.supportsRightSidebar) {
+    ctx.ui.setSidebar?.("files", showPreview ? preview : undefined, { side: "right", width: 40 });
+}
+```
+
+Each side has one independent slot. Replacing it calls the old view's
+`dispose()`. Passing `undefined` removes only the matching key on that side.
+Like widgets, register sidebars again after a session switch. Both hide in
+inline mode. The terminal leaves at least 60 columns for the session, fitting
+the left sidebar first. A hidden sidebar returns when there's room.
+
+The factory receives `(ui, theme)` and returns `render(width, height)` rows,
+optionally `onMouse({ row, col, kind })` and `dispose()`. Call `ui.requestRender()`
+when data changes. Coordinates are zero-based within the sidebar; `kind` is
+`"click"` (left press), `"up"` or `"down"` (wheel). The composer keeps keyboard
+focus. `await ctx.ui.focusAgent?.(id)` opens a local subagent as the Agent Hub
+does; omit `id` to return to the main conversation. Track the selection with
+`agent_view_changed`. This does not resume a different saved session.
+
+Draw the divider in the last column of a left sidebar or the first column
+(`col: 0`) of a right sidebar. Both `width` and mouse coordinates include it.
+Return `onResize(width)` from the factory to make the divider a drag handle.
+The terminal draws a grip over the divider on hover or at mid-height
+until the first mouse motion report. Supported terminals also change the pointer.
+With fullscreen mouse reporting on, dragging with the left button requests
+a new width in cells, leaving at least 60 columns for the session. A click
+on the handle alone does nothing. To accept a width, call `setSidebar` again
+with the same key, side and new width. The drag continues on the replacement
+view. Without `onResize`, the divider receives ordinary clicks.
+
+To use the whole terminal for a preview, pass `{ side: "right", fullscreen: true }`.
+The session and left sidebar stay mounted underneath. Draw all columns, with
+no divider or drag handle. Remove the preview or replace it with a regular
+right sidebar to return. This does not transfer keyboard focus.
+
+For images, return `images()` alongside `render`. The host can call it after
+`render` to place PNGs over the corresponding text cells. Always draw a text
+fallback: it stays visible while the image is prepared or when graphics are
+unavailable. For example, to place a picture just inside a right divider:
+
+```ts
+const picture = { row: 1, col: 1, width: 20, height: 8, png, pixelWidth: 320, pixelHeight: 256 };
+const preview = () => ({
+    render: () => ["│ Screenshot", "│ [320 × 256 PNG]"],
+    images: () => [picture],
+});
+```
+
+`row` and `col` are zero-based within the sidebar, including the divider.
+Keep the whole rectangle inside the latest `render(width, height)` bounds.
+`png` is a `Uint8Array` of PNG bytes; reuse it unchanged between frames.
+`pixelWidth` and `pixelHeight` describe the original image in pixels, not cells.
+`ui.imageInfo?.()` reports the current `protocol` (`"kitty"`, `"iterm"`,
+`"sixel"` or `null`) and, when measured, `cell: { w, h }` in pixels.
+
+For styled text, `theme.renderMarkdown?.(source, width)` returns terminal rows
+at the given cell width. It uses the host's Markdown settings for links, tables,
+code fences and Mermaid diagrams. Links show their destinations when terminal
+hyperlinks are unavailable. Rendering does not fetch linked files or embeds.
+
 `custom(factory, options)` shows the factory's view with keyboard focus until it
 calls `done`: one root node (it takes focus, so handle keys with its `onKey`) or a
 rows object (keys and pastes arrive at its `handleInput` as raw input).
@@ -1542,7 +1610,13 @@ pi.on("session_start", (_event, ctx) => {
 });
 ```
 
-`addKeyHandler` and `addDecorator` return their removal. There is one submit transform: setting it replaces the previous one, `undefined` removes it.
+`addKeyHandler`, `addPasteHandler` and `addDecorator` return their removal.
+Pass `{ capture: true }` as the second argument to a key or paste handler to
+run it before app shortcuts or paste handling while the composer has focus.
+Capture handlers run in registration order until one returns `true`.
+For example, a sidebar can consume navigation keys and block pastes while
+browsing its tree. Return `false` outside that mode to preserve normal editing.
+There is one submit transform: setting it replaces the previous one, `undefined` removes it.
 
 The composer's Vim state, the same inputs the built-in `vim` status-line segment draws from, is readable too:
 

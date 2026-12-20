@@ -19,6 +19,7 @@ import type { ExtensionRows } from "../../../src/extensibility/extensions/render
 import { ExtensionUiController } from "../../../src/modes/controllers/extension-ui-controller";
 import { InputController } from "../../../src/modes/controllers/input-controller";
 import type { InteractiveModeContext } from "../../../src/modes/types";
+import type { SessionUiTeardown } from "../../../src/session/agent-session";
 import { initTheme } from "../../../src/ui/theme/service";
 import * as externalEditor from "../../../src/utils/external-editor";
 import {
@@ -243,12 +244,12 @@ describe("ExtensionUiController ask dialog", () => {
 	});
 });
 
-describe("ExtensionUiController image paste into prompts", () => {
-	const PNG = Buffer.from(
-		"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==",
-		"base64",
-	);
+const PNG = Buffer.from(
+	"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==",
+	"base64",
+);
 
+describe("ExtensionUiController image paste into prompts", () => {
 	beforeAll(async () => {
 		if (!isSettingsInitialized()) await Settings.init({ inMemory: true });
 	});
@@ -326,6 +327,238 @@ describe("ExtensionUiController image paste into prompts", () => {
 	});
 });
 
+describe("extension sidebar", () => {
+	const picture = { row: 0, col: 1, width: 1, height: 1, png: PNG, pixelWidth: 1, pixelHeight: 1 };
+
+	it("routes only current clicks and retires each view exactly once", async () => {
+		const h = makeHarness();
+		const ui = await h.init();
+		const clicks: number[] = [];
+		const retired: string[] = [];
+		ui.setSidebar!(
+			"first",
+			() => ({
+				render: (width, height) => [`${width}x${height}`],
+				onMouse: ({ row }) => clicks.push(row),
+				dispose: () => retired.push("first"),
+			}),
+			{ width: 24 },
+		);
+		const first = h.ctx.shell.sidebar()!;
+		expect(first.render(first.width, 9)).toEqual(["24x9"]);
+		first.onMouse?.({ kind: "click", row: 3, col: 0 });
+		ui.setSidebar!("second", () => ({ render: () => ["next"], dispose: () => retired.push("second") }));
+		ui.setSidebar!("first", undefined);
+		first.onMouse?.({ kind: "click", row: 4, col: 0 });
+		expect(clicks).toEqual([3]);
+		expect(h.ctx.shell.sidebar()?.render(32, 9)).toEqual(["next"]);
+		h.controller.clearHookWidgets();
+		expect(h.ctx.shell.sidebar()).toBeUndefined();
+		expect(retired).toEqual(["first", "second"]);
+	});
+
+	it("keeps same-key sidebars independent through right-side resize, removal and shutdown", async () => {
+		const h = makeHarness();
+		const ui = await h.init();
+		const retired: string[] = [];
+		const clicks: number[] = [];
+		ui.setSidebar!("files", () => ({ render: () => ["tree"], dispose: () => retired.push("tree") }));
+		const preview = (width: number): void => {
+			if (!ui.supportsRightSidebar) return;
+			ui.setSidebar!(
+				"files",
+				() => ({
+					render: () => ["preview"],
+					onMouse: ({ col }) => clicks.push(col),
+					onResize: preview,
+					dispose: () => retired.push(`preview:${width}`),
+				}),
+				{ side: "right", width },
+			);
+		};
+		preview(24);
+		const first = h.ctx.shell.rightSidebar()!;
+		first.onMouse?.({ kind: "click", row: 0, col: 1 });
+		first.onResize?.(38);
+		first.onMouse?.({ kind: "click", row: 0, col: 2 });
+		expect(clicks).toEqual([1]);
+		ui.setSidebar!("other", undefined, { side: "right" });
+		expect(h.ctx.shell.rightSidebar()?.width).toBe(38);
+		ui.setSidebar!("files", undefined, { side: "right" });
+		expect(h.ctx.shell.rightSidebar()).toBeUndefined();
+		expect(h.ctx.shell.sidebar()?.render(32, 9)).toEqual(["tree"]);
+		expect(retired).toEqual(["preview:24", "preview:38"]);
+		preview(40);
+		h.controller.clearHookWidgets();
+		expect(h.ctx.shell.rightSidebar()).toBeUndefined();
+		expect(retired.slice(2).sort()).toEqual(["preview:40", "tree"]);
+	});
+
+	it("lets a fullscreen preview fit its image to the latest cell measurement and retires it on close", async () => {
+		const h = makeHarness();
+		const ui = await h.init();
+		const driver = { capabilities: { images: "iterm", cell: { w: 8, h: 16 } } };
+		Object.defineProperty(h.ctx.shell, "host", { get: () => ({ driver }) });
+		let col = 0;
+		ui.setSidebar!(
+			"photo",
+			host => ({
+				render(width) {
+					const info = host.imageInfo!();
+					col = width - 1;
+					return [`${info.protocol} ${width * info.cell!.w}px`];
+				},
+				images: () => [{ ...picture, col }],
+			}),
+			{ side: "right", fullscreen: true },
+		);
+		const panel = h.ctx.shell.rightSidebar()!;
+		expect(panel.fullscreen).toBe(true);
+		expect(panel.render(80, 15)).toEqual(["iterm 640px"]);
+		expect(panel.images?.()[0]?.col).toBe(79);
+		driver.capabilities = { images: "kitty", cell: { w: 10, h: 20 } };
+		expect(panel.render(90, 15)).toEqual(["kitty 900px"]);
+		expect(panel.images?.()[0]?.col).toBe(89);
+		ui.setSidebar!("photo", undefined, { side: "right" });
+		expect(panel.images?.()).toEqual([]);
+	});
+
+	it("isolates a failed image callback and never detaches a replacement", async () => {
+		const h = makeHarness();
+		const ui = await h.init();
+		const dispose = vi.fn();
+		ui.setSidebar!("files", () => ({
+			render: () => ["fallback"],
+			images() {
+				throw new Error("bad preview");
+			},
+			dispose,
+		}));
+		const first = h.ctx.shell.sidebar()!;
+		expect(first.render(24, 9)).toEqual(["fallback"]);
+		expect(first.images?.()).toEqual([]);
+		ui.setSidebar!("files", () => ({ render: () => ["replacement"] }));
+		await flushMicrotasks();
+		expect(h.ctx.shell.sidebar()?.render(24, 9)).toEqual(["replacement"]);
+		expect(dispose).toHaveBeenCalledTimes(1);
+	});
+
+	it("does not advertise a terminal sidebar while Tern renders natively", async () => {
+		const h = makeHarness();
+		const native = spyOn(h.ctx.shell, "native").mockReturnValue(true);
+		const ui = await h.init();
+		expect(ui.supportsRightSidebar).toBe(false);
+		native.mockReturnValue(false);
+		expect(ui.supportsRightSidebar).toBe(true);
+	});
+
+	it("accepts resize requests only from the current view and leaves fixed sidebars clickable", async () => {
+		const h = makeHarness();
+		const ui = await h.init();
+		const mount = (width: number) =>
+			ui.setSidebar!("agents", () => ({ render: () => [], onResize: mount }), { width });
+		mount(24);
+		const first = h.ctx.shell.sidebar()!;
+		first.onResize?.(36);
+		expect(h.ctx.shell.sidebar()?.width).toBe(36);
+		first.onResize?.(42);
+		expect(h.ctx.shell.sidebar()?.width).toBe(36);
+		ui.setSidebar!("agents", () => ({ render: () => [] }));
+		expect(h.ctx.shell.sidebar()?.onResize).toBeUndefined();
+	});
+
+	it("restores both views on a cancelled switch and retires them on commit", async () => {
+		const h = makeHarness();
+		let stage!: () => SessionUiTeardown;
+		h.ctx.session.onBeforeSessionSwitchHooks = fn => {
+			stage = fn;
+			return () => {};
+		};
+		const ui = await h.init();
+		const retired: string[] = [];
+		const show = (id: string) => {
+			for (const side of ["left", "right"] as const) {
+				const label = `${id}:${side}`;
+				ui.setSidebar!(
+					"agents",
+					() => ({
+						render: () => [label],
+						images: () => [picture],
+						dispose: () => retired.push(label),
+					}),
+					{ side, fullscreen: side === "right" },
+				);
+			}
+		};
+		show("original");
+		const preview = h.ctx.shell.rightSidebar()!;
+		preview.render(80, 24);
+		const first = stage();
+		expect(preview.images?.()).toEqual([]);
+		expect(h.ctx.shell.sidebar()).toBeUndefined();
+		expect(h.ctx.shell.rightSidebar()).toBeUndefined();
+		show("cancelled");
+		first.rollback();
+		expect(retired.sort()).toEqual(["cancelled:left", "cancelled:right"]);
+		expect(h.ctx.shell.sidebar()?.render(32, 9)).toEqual(["original:left"]);
+		expect(h.ctx.shell.rightSidebar()?.render(32, 9)).toEqual(["original:right"]);
+		expect(h.ctx.shell.rightSidebar()?.fullscreen).toBe(true);
+		expect(h.ctx.shell.rightSidebar()?.images?.()[0]?.png).toBe(PNG);
+		const second = stage();
+		show("next");
+		second.commit();
+		expect(retired.slice(2).sort()).toEqual(["original:left", "original:right"]);
+		expect(preview.images?.()).toEqual([]);
+		expect(h.ctx.shell.sidebar()?.render(32, 9)).toEqual(["next:left"]);
+		expect(h.ctx.shell.rightSidebar()?.render(32, 9)).toEqual(["next:right"]);
+	});
+
+	it("drops stale pictures on a failed repaint without removing the same key on the left", async () => {
+		const h = makeHarness();
+		const ui = await h.init();
+		const dispose = vi.fn();
+		ui.setSidebar!("files", () => ({ render: () => ["tree"] }));
+		ui.setSidebar!(
+			"files",
+			() => ({
+				render(width) {
+					if (width < 40) throw new Error("preview failed");
+					return ["photo"];
+				},
+				images: () => [picture],
+				dispose,
+			}),
+			{ side: "right", fullscreen: true },
+		);
+		const panel = h.ctx.shell.rightSidebar()!;
+		panel.render(80, 9);
+		expect(panel.images?.()[0]?.png).toBe(PNG);
+		expect(panel.render(32, 9)).toEqual([]);
+		expect(panel.images?.()).toEqual([]);
+		await flushMicrotasks();
+		expect(h.ctx.shell.rightSidebar()).toBeUndefined();
+		expect(dispose).toHaveBeenCalledTimes(1);
+		expect(h.ctx.shell.sidebar()?.render(32, 9)).toEqual(["tree"]);
+		expect(h.ctx.showWarning).toHaveBeenCalledWith(expect.stringContaining("preview failed"));
+	});
+
+	it("a failed paint cannot remove a newer sidebar or change the draft", async () => {
+		const h = makeHarness();
+		const ui = await h.init();
+		ui.setEditorText("unfinished");
+		ui.setSidebar!("test", () => ({
+			render() {
+				throw new Error("broken");
+			},
+		}));
+		expect(h.ctx.shell.sidebar()?.render(32, 9)).toEqual([]);
+		ui.setSidebar!("test", () => ({ render: () => ["replacement"] }));
+		await flushMicrotasks();
+		expect(h.ctx.shell.sidebar()?.render(32, 9)).toEqual(["replacement"]);
+		expect(ui.getEditorText()).toBe("unfinished");
+	});
+});
+
 describe("ExtensionUiController editor UI", () => {
 	it("hands the terminal to the external editor from an editor dialog and takes its text back", async () => {
 		const h = makeHarness();
@@ -386,6 +619,63 @@ describe("ExtensionUiController editor UI", () => {
 		remove();
 		h.term.type("x");
 		expect(seen).toEqual(["x", "y"]);
+	});
+
+	it("lets a focused sidebar take navigation and paste before app shortcuts, then release them", async () => {
+		const h = makeHarness();
+		const ui = await h.init();
+		ui.setEditorText("draft");
+		const appKeys: string[] = [];
+		h.composer.addKeyHandler(key => {
+			appKeys.push(key.id);
+			return true;
+		});
+		const appPastes: string[] = [];
+		h.composer.addPasteHandler(paste => {
+			appPastes.push(paste.text);
+			return true;
+		});
+		const releaseKey = ui.composer!.addKeyHandler(key => key.id === "left", { capture: true });
+		const releasePaste = ui.composer!.addPasteHandler(() => true, { capture: true });
+		h.press("left");
+		h.press("right");
+		h.term.paste("held");
+		expect(appKeys).toEqual(["right"]);
+		expect(appPastes).toEqual([]);
+		expect(ui.getEditorText()).toBe("draft");
+		releaseKey();
+		releasePaste();
+		h.press("left");
+		h.term.paste("released");
+		expect(appKeys).toEqual(["right", "left"]);
+		expect(appPastes).toEqual(["released"]);
+	});
+
+	it("gives the first capturing extension both keys and pastes until it releases them", async () => {
+		const h = makeHarness();
+		const { composer } = await h.init();
+		const seen: string[] = [];
+		function register(name: string) {
+			const consume = () => {
+				seen.push(name);
+				return true;
+			};
+			const offKey = composer!.addKeyHandler(consume, { capture: true });
+			const offPaste = composer!.addPasteHandler(consume, { capture: true });
+			return () => {
+				offKey();
+				offPaste();
+			};
+		}
+		const release = register("first");
+		const finish = register("second");
+		h.press("left");
+		h.term.paste("one");
+		release();
+		h.press("left");
+		h.term.paste("two");
+		finish();
+		expect(seen).toEqual(["first", "first", "second", "second"]);
 	});
 
 	it("reports the composer's Vim mode, pending command and Visual selection to extensions (#20861)", async () => {

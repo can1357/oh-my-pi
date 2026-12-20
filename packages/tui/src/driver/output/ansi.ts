@@ -7,7 +7,7 @@
  */
 import { forEachEscape } from "../../text/ansi";
 import { textSizedRows } from "../../text/osc";
-import { replaceTabs, truncate, visibleWidth } from "../../text/width";
+import { padTo, replaceTabs, sliceColumns, truncate, visibleWidth } from "../../text/width";
 
 export const CSI = "\x1b[";
 /** Begin / end synchronized update (DEC 2026). */
@@ -266,11 +266,8 @@ export function drawRow(row: string, width: number, covered = 0, knownWidth?: nu
 	return (knownWidth ?? visibleWidth(row)) >= width ? `\r${row}` : `\r${row}${ERASE_LINE_RIGHT}`;
 }
 
-/**
- * Cells of row `k` of `rows` covered by an OSC 66 scaled span on a row above
- * (the covering row's width), 0 when none reaches it.
- */
-export function coveredCells(rows: readonly string[], k: number): number {
+/** Prefix through the last OSC 66 span reaching row `k` from above. */
+function coveringText(rows: readonly string[], k: number): string | undefined {
 	for (let j = k - 1; j >= 0 && k - j < 8; j--) {
 		const row = rows[j]!;
 		if (!row.includes("\x1b]66;") || textSizedRows(row) <= k - j) continue;
@@ -279,9 +276,37 @@ export function coveredCells(rows: readonly string[], k: number): number {
 		const st = row.indexOf("\x1b\\", start);
 		const bel = row.indexOf("\x07", start);
 		const end = st < 0 ? (bel < 0 ? row.length : bel + 1) : bel >= 0 && bel < st ? bel + 1 : st + 2;
-		return visibleWidth(row.slice(0, end));
+		return row.slice(0, end);
 	}
-	return 0;
+	return undefined;
+}
+
+/** Columns through the last scaled glyph covering row `k`, 0 when none reaches it. */
+export function coveredCells(rows: readonly string[], k: number): number {
+	const text = coveringText(rows, k);
+	return text ? visibleWidth(text) : 0;
+}
+
+/**
+ * Sidebars can make the spacer under a scaled heading nonblank. Draw the two sides without
+ * writing (or erasing) cells in the middle occupied by the heading above.
+ */
+export function drawMulticellRow(rows: readonly string[], k: number, width: number, knownWidth?: number): string {
+	const row = rows[k]!;
+	const above = coveringText(rows, k);
+	if (!above) return drawRow(row, width, 0, knownWidth);
+	const end = visibleWidth(above);
+	// Sidebar draws follow all text at absolute columns. Never slice their payload, or erase the
+	// scaled glyph with the whole-line clear drawRow would use for a graphics row.
+	const at = row.search(/\x1b\[\d+G(?=\x1b(?:7|P|_G|\]1337;))/);
+	const cells = at < 0 ? row : row.slice(0, at);
+	const drawings = at < 0 ? "" : row.slice(at);
+	if (hasGraphics(cells) || !Bun.stripANSI(cells).trim()) return drawRow(cells, width, end, knownWidth) + drawings;
+	const start = visibleWidth(above.slice(0, above.indexOf("\x1b]66;")));
+	// A sheet painting through the heading takes precedence.
+	if (Bun.stripANSI(sliceColumns(cells, start, end)).trim()) return drawRow(row, width, end, knownWidth);
+	const padded = padTo(cells, width);
+	return `\r${sliceColumns(padded, 0, start)}${column(end)}${sliceColumns(padded, end, width)}${drawings}`;
 }
 
 /** Screen rows `row` takes once a terminal rewraps it at `columns`. */

@@ -471,7 +471,7 @@ import { setLinkSchemes } from "@oh-my-pi/pi-tui/term/painters/md";
 import { setMarkdownLook } from "@oh-my-pi/pi-tui/text/markdown/look";
 import { KeybindingsManager } from "../config/keybindings/keybindings";
 import { appInterruptKeys } from "../config/keybindings/matchers";
-import { setExtensionLinkClicksProvider } from "../extensibility/extensions/link-clicks";
+import { setExtensionLinkProvider } from "../extensibility/extensions/link-clicks";
 import { getAssistantMessageLinkTargets } from "../session/transcript/link-targets";
 import { onTranscriptPresentersChanged } from "../session/transcript/transcript-presentation";
 import { followsViewportOnly } from "../session/transcript/tool-execution";
@@ -1831,7 +1831,10 @@ export class InteractiveMode implements InteractiveModeContext {
 				this.syncExtensionLinks();
 			}),
 		);
-		setExtensionLinkClicksProvider(() => this.#extensionLinkClicksAvailable());
+		setExtensionLinkProvider({
+			clicks: () => this.#extensionLinkClicksAvailable(),
+			hyperlinks: () => this.#frame.hyperlinks() ?? this.shell.host?.driver.capabilities.hyperlinks ?? false,
+		});
 
 		// A fresh session's meter keeps the prepainted bar's predicted context until startup reads begin.
 		const startupContext = session.messages.length === 0 ? this.#frame.predictedContext : undefined;
@@ -6769,9 +6772,9 @@ export class InteractiveMode implements InteractiveModeContext {
 			});
 			this.#ownsStartedUi = false;
 		}
-		// The Markdown painter's link schemes and the link-click provider are process-wide.
+		// The Markdown painter's link schemes and the extension link provider are process-wide.
 		setLinkSchemes([]);
-		setExtensionLinkClicksProvider(undefined);
+		setExtensionLinkProvider(undefined);
 		this.#presenter.setPresenters([]);
 		this.isInitialized = false;
 	}

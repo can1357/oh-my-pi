@@ -1,18 +1,26 @@
 /**
- * Whether a link whose scheme an extension registered (`pi.registerLinkScheme`) can be picked
- * now to raise `link_activate`. The interactive mode installs the answer (schemes registered, a
- * plain terminal, a bound hint key or mouse clicks); without it nothing in this process can pick
- * a link. Process-wide, so a UI-less extension runner (a subagent's, whose transcript the user may
- * focus) answers like the interactive one.
+ * Link handling for extensions follows the interactive mode, even in a UI-less subagent whose
+ * transcript the user may focus. Picking a registered scheme to raise `link_activate` is
+ * independent of the terminal's own OSC 8 hyperlinks in rendered Markdown.
  */
-let provider: (() => boolean) | undefined;
+interface LinkProvider {
+	clicks(): boolean;
+	hyperlinks(): boolean;
+}
+
+let provider: LinkProvider | undefined;
 
 /** Install (or with `undefined`, remove) the interactive mode's answer. */
-export function setExtensionLinkClicksProvider(next: (() => boolean) | undefined): void {
+export function setExtensionLinkProvider(next: LinkProvider | undefined): void {
 	provider = next;
 }
 
 /** See the module docs. */
 export function extensionLinkClicksAvailable(): boolean {
-	return provider?.() === true;
+	return provider?.clicks() === true;
+}
+
+/** Whether the terminal can open links in extension-rendered rows. */
+export function extensionHyperlinksAvailable(): boolean {
+	return provider?.hyperlinks() === true;
 }

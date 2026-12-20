@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Fullscreen terminal hosts can show left and right sidebars with independent clicks, scrolling and drag resizing. The right sidebar hides first to keep at least 60 columns for the transcript and dock ([#23488](https://github.com/can1357/oh-my-pi/pull/23488) by [@SnakeO](https://github.com/SnakeO)).
+
 ## [19.8.5] - 2026-12-20
 
 ### Changed

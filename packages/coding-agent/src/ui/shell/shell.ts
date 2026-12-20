@@ -35,7 +35,7 @@ import {
 import type { InputEvent, TerminalDriverOptions } from "@oh-my-pi/pi-tui/driver/index";
 import type { MouseTracking } from "@oh-my-pi/pi-tui/driver/io";
 import { insideMultiplexer } from "@oh-my-pi/pi-tui/driver/mux/detect";
-import type { TranscriptScroll } from "@oh-my-pi/pi-tui/term/backend";
+import type { TermSidebar, TranscriptScroll } from "@oh-my-pi/pi-tui/term/backend";
 import { staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
 import { renderBlock } from "@oh-my-pi/pi-tui/term/render";
 
@@ -101,10 +101,14 @@ export interface TerminalSize {
 	readonly rows: number;
 }
 
+type SidebarView = TermSidebar & { key: string; dispose(): void };
+
 /** See the module docs. */
 export class Shell {
 	readonly transcript = new Transcript();
 	readonly dock = new Dock();
+	readonly sidebar = signal<SidebarView | undefined>(undefined);
+	readonly rightSidebar = signal<SidebarView | undefined>(undefined);
 	readonly overlays: Overlays;
 	readonly surface: Surface;
 	readonly #native: Signal<boolean> = signal(false);
@@ -220,6 +224,8 @@ export class Shell {
 			surface: this.surface,
 			theme: options.theme,
 			separator: this.transcript.separator,
+			sidebar: this.sidebar,
+			rightSidebar: this.rightSidebar,
 			...(options.title ? { title: options.title } : {}),
 			// Tern names every omp surface "omp"; the terminal title is the session's own business.
 			surfaceTitle: "omp",
