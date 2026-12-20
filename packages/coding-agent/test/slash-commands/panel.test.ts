@@ -281,6 +281,7 @@ describe("/panel slash command", () => {
 			{
 				customCommands: [],
 				skills: [],
+				isSpotlightCompactionAvailable: () => false,
 				sessionManager: { getCwd: () => process.cwd() },
 				setSlashCommands: () => {},
 			},

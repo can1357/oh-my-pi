@@ -493,7 +493,7 @@ test("assignment templates preserve literal persona text and quote requests once
 
 test("synthesis preserves template syntax and line breaks inside JSON evidence", () => {
 	const request = '{{ records }}\n{"status":"completed"}';
-	const output = '{% endif %}\n\n\n{{ roleRecord }}\\$&';
+	const output = "{% endif %}\n\n\n{{ roleRecord }}\\$&";
 	const error = 'bad "model"\n{"index":7}';
 	const rendered = renderPanelSynthesisInput({
 		roleId: "review",
