@@ -1089,11 +1089,13 @@ export interface CreateAgentSessionOptions {
 	 */
 	allowRestrictedExtensionTools?: boolean;
 	/**
-	 * Admit MCP tools from explicitly allowlisted servers (`mcp.allowedServers` / `--only-mcp`,
-	 * or explicit {@link mcpServers} / {@link mcpTools}) inside a restricted session. Built-in
-	 * tools not listed in {@link toolNames}, extensions, ambient custom tools, LSP, memory, and
-	 * all non-allowlisted MCP servers remain disabled. Requires a non-empty allowlist so
-	 * unrestricted ambient MCP discovery never runs in a restricted session. Default: false.
+	 * Admit MCP tools inside a restricted session. Discovery and manager reuse require a
+	 * non-empty effective server scope (`mcp.allowedServers` / `--only-mcp` intersected with
+	 * {@link mcpServers} when both are set), which stays enforced on the manager after startup.
+	 * Explicit {@link mcpTools} are filtered by that same server scope when present, and never
+	 * enable ambient discovery or unscoped manager reuse on their own. Built-in tools not listed
+	 * in {@link toolNames}, extensions, ambient custom tools, LSP, memory, and non-allowlisted
+	 * MCP servers remain disabled. Default: false.
 	 */
 	allowRestrictedMcp?: boolean;
 
@@ -2914,12 +2916,20 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 	const allowRestrictedExtensionTools = restrictToolNames && options.allowRestrictedExtensionTools === true;
 	const admitsExtensionTools = !restrictToolNames || allowRestrictedExtensionTools;
 	const allowedMcpServers = cfgMcpAllowedServers.get(settings);
-	const allowRestrictedMcp =
-		restrictToolNames &&
-		options.allowRestrictedMcp === true &&
-		(allowedMcpServers.length > 0 ||
-			(options.mcpServers !== undefined && options.mcpServers.length > 0) ||
-			(options.mcpTools !== undefined && options.mcpTools.length > 0));
+	const restrictedMcpOptIn = restrictToolNames && options.allowRestrictedMcp === true;
+	const restrictedServerScope = restrictedMcpOptIn
+		? intersectMCPServers(options.mcpServers, allowedMcpServers.length > 0 ? allowedMcpServers : undefined)
+		: undefined;
+	const allowRestrictedMcpManager =
+		restrictedMcpOptIn && restrictedServerScope !== undefined && restrictedServerScope.length > 0;
+	const allowRestrictedMcpTools =
+		restrictedMcpOptIn &&
+		(allowRestrictedMcpManager ||
+			(restrictedServerScope === undefined && options.mcpTools !== undefined && options.mcpTools.length > 0));
+	const filterRestrictedMcpTools = <T extends { mcpServerName?: string }>(tools: readonly T[]): T[] =>
+		restrictedServerScope === undefined
+			? [...tools]
+			: tools.filter(tool => tool.mcpServerName !== undefined && restrictedServerScope.includes(tool.mcpServerName));
 	// The session tree shares one cost gate: a subagent is given its parent's; a root
 	// session owns one that follows its session file. Read it per request, so a request
 	// lands on the gate of the session file it was sent for.
@@ -3413,14 +3423,13 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		});
 
 		// Restricted sessions cannot inherit or discover MCP capabilities unless explicitly opted into
-		// an allowlisted MCP surface (`allowRestrictedMcp`, e.g. `--no-tools --only-mcp <servers>`).
+		// a non-empty server scope (`allowRestrictedMcp`, e.g. `--no-tools --only-mcp <servers>`).
 		const mcpServers = options.mcpServers;
-		const effectiveMcpServers =
-			allowRestrictedMcp && allowedMcpServers.length > 0
-				? intersectMCPServers(mcpServers, allowedMcpServers)
-				: mcpServers;
+		const effectiveMcpServers = restrictToolNames ? restrictedServerScope : mcpServers;
 		const enableMCP =
-			(!restrictToolNames || allowRestrictedMcp) && (options.enableMCP ?? true) && effectiveMcpServers?.length !== 0;
+			(!restrictToolNames || allowRestrictedMcpManager) &&
+			(options.enableMCP ?? true) &&
+			effectiveMcpServers?.length !== 0;
 		// Daemon-hosted MCP servers (see mcp/host/contract.ts). The mode is process
 		// state read whenever a server is attached, so like the shared-LSP mode below
 		// only a session that binds process state holds it, until disposed. Taken
@@ -3470,11 +3479,12 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				evalActive: toolRegistry.has("eval") && activeToolNames.has("eval"),
 			}),
 			extensionRoots: buildSessionExtensionRoots(),
-			allowedServers: cfgMcpAllowedServers.get(settings),
+			allowedServers: allowRestrictedMcpManager ? restrictedServerScope : cfgMcpAllowedServers.get(settings),
 		};
 		if (ownsMCPDiscovery && isMainThread()) {
 			if (deferMCPDiscoveryForUI) {
 				const deferredMCPManager = new MCPManager(cwd, undefined, mcpIdleStopMs);
+				if (allowRestrictedMcpManager) deferredMCPManager.setEnforcedAllowedServers(restrictedServerScope);
 				ownedMcpManager = deferredMCPManager;
 				mcpManager = deferredMCPManager;
 				deferredMCPManager.setAuthStorage(authStorage);
@@ -3509,13 +3519,13 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 							// Connected MCP tools are
 							// enabled and mounted as tool commands right away, so a turn whose
 							// wait runs out still carries them.
-							await liveSession.refreshMCPTools(mcpResult.tools);
+							await liveSession.refreshMCPTools(filterRestrictedMcpTools(mcpResult.tools));
 							// Discovery returns after the startup window while slower servers keep
 							// connecting. Give them the first turn's wait budget, then publish the
 							// final snapshot so that turn's prompt carries their instructions too.
 							await deferredMCPManager.waitForStartup(MCP_DISCOVERY_TURN_WAIT_MS);
 							if (liveSession.isDisposed) return;
-							await liveSession.refreshMCPTools(deferredMCPManager.getTools());
+							await liveSession.refreshMCPTools(filterRestrictedMcpTools(deferredMCPManager.getTools()));
 						} catch (error) {
 							logger.error("MCP tool load failed", {
 								path: ".mcp.json",
@@ -3531,6 +3541,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					...mcpDiscoverOptions,
 					idleStopMs: mcpIdleStopMs,
 					authStorage,
+					enforcedAllowedServers: allowRestrictedMcpManager ? restrictedServerScope : undefined,
 				});
 				const discoveredMCPManager = mcpResult.manager;
 				// Its servers hold host leases from here on; a startup that fails before a
@@ -3553,15 +3564,16 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 
 				// MCP tools are LoadedCustomTool, extract the tool property while
 				// retaining their origins for initial registry ownership.
-				const loadedMcpTools = mcpResult.tools.map(loaded => loaded.tool);
+				const loadedMcpTools = filterRestrictedMcpTools(mcpResult.tools.map(loaded => loaded.tool));
 				initialMcpManagerTools.push(...loadedMcpTools);
 			}
 		}
-		// Only top-level sessions own the global MCPManager. Subagents already
-		// receive the parent's manager via `options.mcpManager`, and reassigning
-		// the singleton to the same value is a no-op — keep the gate explicit
-		// to mirror the AsyncJobManager ownership rule.
-		if (mcpManager instanceof MCPManager && !options.parentTaskPrefix) MCPManager.setInstance(mcpManager);
+		// Only unrestricted top-level sessions own the process-global MCPManager.
+		// Subagents reuse their parent's manager, and restricted roots stay session-local
+		// so they never replace another root session's global manager (e.g. persisted revive).
+		if (mcpManager instanceof MCPManager && !options.parentTaskPrefix && !restrictToolNames) {
+			MCPManager.setInstance(mcpManager);
+		}
 
 		const builtInToolNames = [...toolRegistry.keys()];
 		let customToolPaths: ToolPathWithSource[] = [];
@@ -4535,16 +4547,12 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				: (options.customTools?.filter(tool => !isLegacyBuiltinToolDefinition(tool)) ?? []);
 		const explicitCustomToolNames = new Set(explicitCustomTools.map(tool => tool.name));
 		const sdkMcpTools =
-			restrictToolNames && !allowRestrictedMcp
+			restrictToolNames && !allowRestrictedMcpTools
 				? []
-				: (options.mcpTools ?? []).filter(
-						tool =>
-							!explicitCustomToolNames.has(tool.name) &&
-							(!allowRestrictedMcp ||
-								allowedMcpServers.length === 0 ||
-								(tool.mcpServerName !== undefined && allowedMcpServers.includes(tool.mcpServerName))),
+				: filterRestrictedMcpTools(
+						(options.mcpTools ?? []).filter(tool => !explicitCustomToolNames.has(tool.name)),
 					);
-		const restrictedDiscoveredMcpTools = allowRestrictedMcp
+		const restrictedDiscoveredMcpTools = allowRestrictedMcpManager
 			? initialMcpManagerTools.filter(tool => !explicitCustomToolNames.has(tool.name))
 			: [];
 		initialMcpManagerTools.push(...sdkMcpTools);
@@ -5354,7 +5362,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// unless the effective registry winner is hidden / defaultInactive. Restricted callers own the list,
 		// except when `allowRestrictedMcp` explicitly admits allowlisted MCP tools.
 		const alwaysInclude: string[] = restrictToolNames
-			? allowRestrictedMcp
+			? allowRestrictedMcpTools
 				? [...initialMcpManagerToolNames].filter(name => !defaultInactiveToolNames.has(name))
 				: []
 			: [
@@ -6378,7 +6386,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			reconcileBrowserMcpFilter: mcpManager
 				? async enabled => {
 						await mcpManager.reconcileBrowserFilter(enabled);
-						return mcpManager.getTools();
+						return filterRestrictedMcpTools(mcpManager.getTools());
 					}
 				: undefined,
 			restrictToolNames,
@@ -7342,7 +7350,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			const ownedManager = ownedMcpManager;
 			ownedMcpManager.setOnToolsChanged(async tools => {
 				try {
-					await session.refreshMCPTools(tools);
+					await session.refreshMCPTools(filterRestrictedMcpTools(tools));
 				} catch (error) {
 					logger.warn("MCP tool refresh failed", {
 						error: error instanceof Error ? error.message : String(error),
@@ -7420,12 +7428,12 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				if (owningSession.isDisposed) return;
 				await ownedMCPManager.reconcileProjectConfig(enabled);
 				if (owningSession.isDisposed) return;
-				await owningSession.refreshMCPTools(ownedMCPManager.getTools());
+				await owningSession.refreshMCPTools(filterRestrictedMcpTools(ownedMCPManager.getTools()));
 			});
 		}
 
 		if (ownedMcpManager && !deferMCPDiscoveryForUI) {
-			const currentMcpManagerTools = ownedMcpManager.getTools();
+			const currentMcpManagerTools = filterRestrictedMcpTools(ownedMcpManager.getTools());
 			let sameMcpManagerTools = currentMcpManagerTools.length === initialMcpManagerTools.length;
 			for (let i = 0; sameMcpManagerTools && i < currentMcpManagerTools.length; i++) {
 				sameMcpManagerTools = currentMcpManagerTools[i] === initialMcpManagerTools[i];
