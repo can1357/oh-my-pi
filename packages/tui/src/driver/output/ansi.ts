@@ -296,12 +296,17 @@ export function drawMulticellRow(rows: readonly string[], k: number, width: numb
 	const above = coveringText(rows, k);
 	if (!above) return drawRow(row, width, 0, knownWidth);
 	const end = visibleWidth(above);
-	if (hasGraphics(row) || !Bun.stripANSI(row).trim()) return drawRow(row, width, end, knownWidth);
+	// Sidebar draws follow all text at absolute columns. Never slice their payload, or erase the
+	// scaled glyph with the whole-line clear drawRow would use for a graphics row.
+	const at = row.search(/\x1b\[\d+G(?=\x1b(?:7|P|_G|\]1337;))/);
+	const cells = at < 0 ? row : row.slice(0, at);
+	const drawings = at < 0 ? "" : row.slice(at);
+	if (hasGraphics(cells) || !Bun.stripANSI(cells).trim()) return drawRow(cells, width, end, knownWidth) + drawings;
 	const start = visibleWidth(above.slice(0, above.indexOf("\x1b]66;")));
 	// A sheet painting through the heading takes precedence.
-	if (Bun.stripANSI(sliceColumns(row, start, end)).trim()) return drawRow(row, width, end, knownWidth);
-	const padded = padTo(row, width);
-	return `\r${sliceColumns(padded, 0, start)}${column(end)}${sliceColumns(padded, end, width)}`;
+	if (Bun.stripANSI(sliceColumns(cells, start, end)).trim()) return drawRow(row, width, end, knownWidth);
+	const padded = padTo(cells, width);
+	return `\r${sliceColumns(padded, 0, start)}${column(end)}${sliceColumns(padded, end, width)}${drawings}`;
 }
 
 /** Screen rows `row` takes once a terminal rewraps it at `columns`. */

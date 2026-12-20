@@ -602,9 +602,12 @@ export class ExtensionUiController {
 					fail(error);
 				}
 			});
+		const images = view.images;
+		let rendered = false;
 		const panel = {
 			key,
 			width,
+			fullscreen: options?.side === "right" && options.fullscreen === true,
 			dispose: () => {
 				try {
 					view.dispose?.();
@@ -613,14 +616,29 @@ export class ExtensionUiController {
 				}
 			},
 			render: (columns: number, rows: number) => {
+				if (slot.peek() !== panel) return [];
 				revision();
 				try {
-					return view.render(columns, rows);
+					const lines = view.render(columns, rows);
+					rendered = true;
+					return lines;
 				} catch (error) {
+					rendered = false;
 					fail(error);
 					return [];
 				}
 			},
+			images:
+				images &&
+				(() => {
+					if (!rendered || slot.peek() !== panel) return [];
+					try {
+						return images.call(view);
+					} catch (error) {
+						fail(error);
+						return [];
+					}
+				}),
 			onMouse: guard(view.onMouse),
 			onResize: guard(view.onResize),
 		};
@@ -632,6 +650,10 @@ export class ExtensionUiController {
 		return {
 			requestRender: () => revision.set(revision.peek() + 1),
 			size: () => this.ctx.shell.size(),
+			imageInfo: () => {
+				const caps = this.ctx.shell.host?.driver.capabilities;
+				return { protocol: caps?.images ?? null, ...(caps?.cell && { cell: { ...caps.cell } }) };
+			},
 			suspend: run => this.ctx.suspend(run),
 		};
 	}

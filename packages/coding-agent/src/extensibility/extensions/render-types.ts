@@ -42,6 +42,8 @@ export interface ExtensionTheme extends Theme {
 	underline(text: string): string;
 	strikethrough(text: string): string;
 	inverse(text: string): string;
+	/** The host's styled Markdown rows at `width` cells. Does not load linked content or embeds. */
+	renderMarkdown?(source: string, width: number): readonly string[];
 }
 
 /** What UI factories receive in place of the old pi-tui `TUI`. */
@@ -53,6 +55,8 @@ export interface ExtensionUiHost {
 	requestRender(): void;
 	/** The terminal's size in cells (reactive when read inside nodes). */
 	size(): { readonly columns: number; readonly rows: number };
+	/** Current terminal graphics protocol and, when measured, the pixel size of a cell. */
+	imageInfo?(): { protocol: string | null; cell?: { w: number; h: number } };
 	/**
 	 * Hand the terminal to `run` (an external editor, a pager) and take it back once it settles;
 	 * resolves with what `run` resolves.

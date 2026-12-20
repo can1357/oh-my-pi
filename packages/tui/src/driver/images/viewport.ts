@@ -10,7 +10,7 @@ import { type SixelBands, sixelBands, sliceSixel } from "./sixel-window";
 const ANCHOR = /\x1b7\x1b\[(\d+)A/;
 const TMUX = "\x1bPtmux;";
 const ST = "\x1b\\";
-const DIRECT_KITTY = /\x1b_Ga=p,q=2,C=1,i=(\d+),p=(\d+),/;
+const DIRECT_KITTY = /\x1b_Ga=p,q=2,C=1,i=(\d+),p=(\d+),/g;
 const DRAW = /\x1b(?:_Ga=[pT],|\]1337;File=|P(?:[\d;]*q|tmux;|\x1b(?:_G|\]1337;)))/;
 
 // Gutter and overlay composition put a drawing after the text with an absolute column move.
@@ -105,22 +105,24 @@ export function clipViewportImages(
 	}
 }
 
-/** Assign an alternate-screen position to a direct Kitty band and encode how to remove just that placement. */
-export function alternatePlacement(row: string, y: number): { row: string; deletion: string } | undefined {
-	if (!row.includes("\x1b_Ga=p,")) return undefined;
-	const match = DIRECT_KITTY.exec(row);
-	if (!match) return undefined;
-	// Direct placement IDs are per image. The same blob can appear twice at the same fitted size
-	// (an attachment reused in two turns). Address its alternate placements by screen row, outside
-	// the 24-bit range reserved for virtual placements, so showing one copy never moves the other.
-	const id = Number(match[1]);
-	const placement = 0x100_0000 + y;
-	const at = match.index + match[0].length - match[2]!.length - 1;
+/** Keep copies of the same image in different panes independent, even when they share a screen row. */
+export function alternatePlacements(row: string, y: number, deletions: Set<string>): string {
 	const multiplexer = row.includes(TMUX) ? "tmux" : row.includes("\x1bP\x1b_G") ? "screen" : null;
-	return {
-		row: row.slice(0, at) + placement + row.slice(at + match[2]!.length),
-		deletion: kittyDeletePlacement(id, placement, multiplexer),
-	};
+	let band = 0;
+	return row.replace(DIRECT_KITTY, (command, id: string, previous: string) => {
+		// The lower 24 bits are reserved for virtual placements. Each band gets a lane of 65536 rows.
+		const placement = 0x100_0000 + y + band++ * 0x1_0000;
+		deletions.add(kittyDeletePlacement(Number(id), placement, multiplexer));
+		return command.slice(0, -previous.length - 1) + placement + ",";
+	});
+}
+
+/** Multiple pictures may end on the same row. Repaint the union of their vertical extents. */
+function rise(row: string): number {
+	if (!row.includes("\x1b7\x1b[")) return 0;
+	let above = 0;
+	for (const match of row.matchAll(/\x1b7\x1b\[(\d+)A/g)) above = Math.max(above, Number(match[1]));
+	return above;
 }
 
 /** Dirty cells which row-string equality misses: an iTerm/SIXEL anchor draws into the rows above it. */
@@ -129,14 +131,13 @@ export function rasterDamage(previous: readonly string[], next: readonly string[
 	for (let y = 0; y < next.length; y++) {
 		const old = previous[y];
 		if (!old || old === next[y]) continue;
-		const match = ANCHOR.exec(old);
-		if (match) (damage ??= new Uint8Array(next.length)).fill(1, Math.max(0, y - Number(match[1])), y + 1);
+		const above = rise(old);
+		if (above) (damage ??= new Uint8Array(next.length)).fill(1, Math.max(0, y - above), y + 1);
 	}
 	for (let y = 0; y < next.length; y++) {
 		if (previous[y] !== next[y]) continue; // Already repainting this anchor.
-		const match = ANCHOR.exec(next[y]!);
-		if (!match) continue;
-		for (let r = Math.max(0, y - Number(match[1])); r < y; r++) {
+		const above = rise(next[y]!);
+		for (let r = Math.max(0, y - above); r < y; r++) {
 			if (previous[r] === next[r] && !damage?.[r]) continue;
 			(damage ??= new Uint8Array(next.length))[y] = 1;
 			break;

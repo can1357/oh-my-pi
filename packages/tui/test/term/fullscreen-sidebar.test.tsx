@@ -658,6 +658,41 @@ it("offsets transcript and dock hits but blocks sidebar and underlying widgets b
 	expect(hits).toEqual(["main:0", "dock:69", "sidebar", "right", "dock:0"]);
 });
 
+it("gives a fullscreen right sidebar the entire terminal and pointer, then restores the session", () => {
+	const full = signal(true);
+	const events: string[] = [];
+	term = createTestTerminal(() => ({ main: <rows lines={["session"]} />, dock: <input text="draft" cursor={2} /> }), {
+		columns: 80,
+		rows: 4,
+		screen: () => "fullscreen",
+		sidebar: () => ({ width: 8, render: () => ["agents"] }),
+		rightSidebar: () => ({
+			width: 12,
+			fullscreen: full(),
+			render: (cols, rows) => [`${cols}x${rows}`],
+			onMouse: ({ row, col, kind }) => events.push(`${kind}:${row},${col}`),
+			onResize: () => events.push("resize"),
+		}),
+	});
+	term.focus(term.surface.dock()[0]!);
+	expect(term.screen()).toEqual(["80x4", "", "", ""]);
+	expect(term.cursor()).toBeNull();
+	expect(term.backend.hasResizeDivider).toBeFalse();
+	expect(term.backend.openSearch()).toBeFalse();
+	term.resize(34, 3);
+	expect(term.screen()).toEqual(["34x3", "", ""]);
+	mouse(0, 0);
+	mouse(0, 8, "left", "drag");
+	mouse(2, 33, "wheel-down");
+	expect(events).toEqual(["click:0,0", "down:2,33"]);
+	full.set(false);
+	term.resize(80, 4);
+	expect(term.screen()[0]).toStartWith("agents  session");
+	expect(term.screen()[3]).toContain("draft");
+	expect(term.backend.hasResizeDivider).toBeTrue();
+	expect(term.cursor()).not.toBeNull();
+});
+
 it("keeps an end-of-row editor caret off the right divider", () => {
 	term = createTestTerminal(() => ({ dock: <editor text={"x".repeat(60)} cursor={60} /> }), {
 		columns: 80,

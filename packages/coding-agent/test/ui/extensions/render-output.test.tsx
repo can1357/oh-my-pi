@@ -5,6 +5,7 @@ import { createTestTerminal } from "@oh-my-pi/pi-tui/testing/terminal";
 import { builtinThemes } from "@oh-my-pi/pi-tui/theme/loader";
 import { currentTheme, setCurrentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { createTheme, type ResolvedTheme } from "@oh-my-pi/pi-tui/theme/theme";
+import * as links from "../../../src/extensibility/extensions/link-clicks";
 import type { ExtensionRows } from "../../../src/extensibility/extensions/render-types";
 import {
 	extensionOutput,
@@ -161,6 +162,42 @@ describe("extension render output", () => {
 		expect(theme.bold("b")).not.toBe("b");
 		expect(theme.fg("accent", "x")).toBe(currentTheme().fg("accent", "x"));
 		expect(theme.name).toBe(currentTheme().name);
+	});
+
+	it("renders Markdown tables, fences and diagrams as bounded rows without passing through terminal commands", () => {
+		const theme = extensionTheme(currentTheme());
+		const source = [
+			"\x1b]52;c;dGVzdA==\x07**Report**",
+			"| Task | State |\n| --- | --- |\n| build | ready |",
+			"```ts\nconst done = true;\n```",
+			"```mermaid\ngraph TD\nA[Start]-->B[End]\n```",
+		].join("\n\n");
+		const rows = theme.renderMarkdown!(source, 32);
+		const plain = rows.map(row => Bun.stripANSI(row)).join("\n");
+		expect(rows.every(row => Bun.stringWidth(row) <= 32)).toBe(true);
+		expect(rows.join("")).not.toContain("\x1b]52;");
+		expect(plain).toContain("Report");
+		expect(plain).not.toContain("**Report**");
+		expect(plain).toMatch(/│\s*build\s*│\s*ready\s*│/);
+		expect(plain).toContain("const done = true;");
+		expect(plain).toContain("Start");
+		expect(plain).toContain("End");
+		expect(plain).not.toContain("graph TD");
+	});
+
+	it("keeps link destinations readable when terminal hyperlinks are disabled", () => {
+		const render = extensionTheme(currentTheme()).renderMarkdown!;
+		const hyperlinks = vi.spyOn(links, "extensionHyperlinksAvailable").mockReturnValue(true);
+		try {
+			const source = "[Read](https://example.org)";
+			expect(render(source, 40).join("")).toContain("\x1b]8;;https://example.org\x07");
+			hyperlinks.mockReturnValue(false);
+			const line = render(source, 40).join("");
+			expect(line).not.toContain("\x1b]8;");
+			expect(Bun.stripANSI(line)).toContain("Read (https://example.org)");
+		} finally {
+			hyperlinks.mockRestore();
+		}
 	});
 
 	it("gates extensionTheme.italic on the theme's italics capability", () => {

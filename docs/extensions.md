@@ -1216,6 +1216,36 @@ on the handle alone does nothing. To accept a width, call `setSidebar` again
 with the same key, side and new width. The drag continues on the replacement
 view. Without `onResize`, the divider receives ordinary clicks.
 
+To use the whole terminal for a preview, pass `{ side: "right", fullscreen: true }`.
+The session and left sidebar stay mounted underneath. Draw all columns, with
+no divider or drag handle. Remove the preview or replace it with a regular
+right sidebar to return. This does not transfer keyboard focus.
+
+For images, return `images()` alongside `render`. The host can call it after
+`render` to place PNGs over the corresponding text cells. Always draw a text
+fallback: it stays visible while the image is prepared or when graphics are
+unavailable. For example, to place a picture just inside a right divider:
+
+```ts
+const picture = { row: 1, col: 1, width: 20, height: 8, png, pixelWidth: 320, pixelHeight: 256 };
+const preview = () => ({
+    render: () => ["│ Screenshot", "│ [320 × 256 PNG]"],
+    images: () => [picture],
+});
+```
+
+`row` and `col` are zero-based within the sidebar, including the divider.
+Keep the whole rectangle inside the latest `render(width, height)` bounds.
+`png` is a `Uint8Array` of PNG bytes; reuse it unchanged between frames.
+`pixelWidth` and `pixelHeight` describe the original image in pixels, not cells.
+`ui.imageInfo?.()` reports the current `protocol` (`"kitty"`, `"iterm"`,
+`"sixel"` or `null`) and, when measured, `cell: { w, h }` in pixels.
+
+For styled text, `theme.renderMarkdown?.(source, width)` returns terminal rows
+at the given cell width. It uses the host's Markdown settings for links, tables,
+code fences and Mermaid diagrams. Links show their destinations when terminal
+hyperlinks are unavailable. Rendering does not fetch linked files or embeds.
+
 `custom(factory, options)` shows the factory's view with keyboard focus until it
 calls `done`: one root node (it takes focus, so handle keys with its `onKey`) or a
 rows object (keys and pastes arrive at its `handleInput` as raw input).

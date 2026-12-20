@@ -35,7 +35,7 @@ import { widthEpoch } from "../../text/width";
 import type { FramePlan, HistoryBatch } from "../contract";
 import { dropCutImages, RESERVED_ROW } from "../images/anchor";
 import { kittyReferences } from "../images/kitty";
-import { alternatePlacement, rasterDamage } from "../images/viewport";
+import { alternatePlacements, rasterDamage } from "../images/viewport";
 import type { ScreenSwitch } from "../io";
 import {
 	ALT_ENTER,
@@ -1288,12 +1288,11 @@ export class FrameWriter {
 			if (!entry) entry = normalizeRowMeta(raw, width);
 			nextNorm.set(raw, entry);
 			anchors ||= entry.text.includes("\x1b7\x1b[");
-			const placement = alternatePlacement(entry.text, row);
-			next.push(placement?.row ?? entry.text);
-			nextWidths.push(placement ? undefined : entry.width);
-			altGraphics ||= entry.graphics || Boolean(placement);
+			const direct = entry.text.includes("\x1b_Ga=p,");
+			next.push(direct ? alternatePlacements(entry.text, row, (placements ??= new Set())) : entry.text);
+			nextWidths.push(entry.width);
+			altGraphics ||= entry.graphics || direct;
 			altOsc66 ||= entry.osc66;
-			if (placement) (placements ??= new Set()).add(placement.deletion);
 		}
 		this.#altNormalized = nextNorm;
 		this.#altNormalizedWidth = width;

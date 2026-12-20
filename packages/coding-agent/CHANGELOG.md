@@ -4,7 +4,7 @@
 
 ### Added
 
-- Extensions can display left and right sidebars in fullscreen terminals with `ctx.ui.setSidebar`, enable drag resizing with `onResize` and navigate local subagents with `ctx.ui.focusAgent` ([#23488](https://github.com/can1357/oh-my-pi/pull/23488) by [@SnakeO](https://github.com/SnakeO)).
+- Extensions can show resizable left and right sidebars with `ctx.ui.setSidebar`, preview images and Markdown, expand the right pane to fullscreen and navigate local subagents with `ctx.ui.focusAgent` ([#23488](https://github.com/can1357/oh-my-pi/pull/23488) by [@SnakeO](https://github.com/SnakeO)).
 - Added `task.capEffortAtParent` (default on): turn it off to let subagents think at their own configured level, above the agent that spawned them, so a lead at `medium` can run a worker whose role is set to `:xhigh` ([#23614](https://github.com/can1357/oh-my-pi/pull/23614) by [@turgaybulut](https://github.com/turgaybulut)).
 
 ## [19.8.6] - 2026-12-20

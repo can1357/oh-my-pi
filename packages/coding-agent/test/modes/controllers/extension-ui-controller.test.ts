@@ -244,12 +244,12 @@ describe("ExtensionUiController ask dialog", () => {
 	});
 });
 
-describe("ExtensionUiController image paste into prompts", () => {
-	const PNG = Buffer.from(
-		"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==",
-		"base64",
-	);
+const PNG = Buffer.from(
+	"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==",
+	"base64",
+);
 
+describe("ExtensionUiController image paste into prompts", () => {
 	beforeAll(async () => {
 		if (!isSettingsInitialized()) await Settings.init({ inMemory: true });
 	});
@@ -328,6 +328,8 @@ describe("ExtensionUiController image paste into prompts", () => {
 });
 
 describe("extension sidebar", () => {
+	const picture = { row: 0, col: 1, width: 1, height: 1, png: PNG, pixelWidth: 1, pixelHeight: 1 };
+
 	it("routes only current clicks and retires each view exactly once", async () => {
 		const h = makeHarness();
 		const ui = await h.init();
@@ -392,6 +394,55 @@ describe("extension sidebar", () => {
 		expect(retired.slice(2).sort()).toEqual(["preview:40", "tree"]);
 	});
 
+	it("lets a fullscreen preview fit its image to the latest cell measurement and retires it on close", async () => {
+		const h = makeHarness();
+		const ui = await h.init();
+		const driver = { capabilities: { images: "iterm", cell: { w: 8, h: 16 } } };
+		Object.defineProperty(h.ctx.shell, "host", { get: () => ({ driver }) });
+		let col = 0;
+		ui.setSidebar!(
+			"photo",
+			host => ({
+				render(width) {
+					const info = host.imageInfo!();
+					col = width - 1;
+					return [`${info.protocol} ${width * info.cell!.w}px`];
+				},
+				images: () => [{ ...picture, col }],
+			}),
+			{ side: "right", fullscreen: true },
+		);
+		const panel = h.ctx.shell.rightSidebar()!;
+		expect(panel.fullscreen).toBe(true);
+		expect(panel.render(80, 15)).toEqual(["iterm 640px"]);
+		expect(panel.images?.()[0]?.col).toBe(79);
+		driver.capabilities = { images: "kitty", cell: { w: 10, h: 20 } };
+		expect(panel.render(90, 15)).toEqual(["kitty 900px"]);
+		expect(panel.images?.()[0]?.col).toBe(89);
+		ui.setSidebar!("photo", undefined, { side: "right" });
+		expect(panel.images?.()).toEqual([]);
+	});
+
+	it("isolates a failed image callback and never detaches a replacement", async () => {
+		const h = makeHarness();
+		const ui = await h.init();
+		const dispose = vi.fn();
+		ui.setSidebar!("files", () => ({
+			render: () => ["fallback"],
+			images() {
+				throw new Error("bad preview");
+			},
+			dispose,
+		}));
+		const first = h.ctx.shell.sidebar()!;
+		expect(first.render(24, 9)).toEqual(["fallback"]);
+		expect(first.images?.()).toEqual([]);
+		ui.setSidebar!("files", () => ({ render: () => ["replacement"] }));
+		await flushMicrotasks();
+		expect(h.ctx.shell.sidebar()?.render(24, 9)).toEqual(["replacement"]);
+		expect(dispose).toHaveBeenCalledTimes(1);
+	});
+
 	it("does not advertise a terminal sidebar while Tern renders natively", async () => {
 		const h = makeHarness();
 		const native = spyOn(h.ctx.shell, "native").mockReturnValue(true);
@@ -428,11 +479,22 @@ describe("extension sidebar", () => {
 		const show = (id: string) => {
 			for (const side of ["left", "right"] as const) {
 				const label = `${id}:${side}`;
-				ui.setSidebar!("agents", () => ({ render: () => [label], dispose: () => retired.push(label) }), { side });
+				ui.setSidebar!(
+					"agents",
+					() => ({
+						render: () => [label],
+						images: () => [picture],
+						dispose: () => retired.push(label),
+					}),
+					{ side, fullscreen: side === "right" },
+				);
 			}
 		};
 		show("original");
+		const preview = h.ctx.shell.rightSidebar()!;
+		preview.render(80, 24);
 		const first = stage();
+		expect(preview.images?.()).toEqual([]);
 		expect(h.ctx.shell.sidebar()).toBeUndefined();
 		expect(h.ctx.shell.rightSidebar()).toBeUndefined();
 		show("cancelled");
@@ -440,15 +502,18 @@ describe("extension sidebar", () => {
 		expect(retired.sort()).toEqual(["cancelled:left", "cancelled:right"]);
 		expect(h.ctx.shell.sidebar()?.render(32, 9)).toEqual(["original:left"]);
 		expect(h.ctx.shell.rightSidebar()?.render(32, 9)).toEqual(["original:right"]);
+		expect(h.ctx.shell.rightSidebar()?.fullscreen).toBe(true);
+		expect(h.ctx.shell.rightSidebar()?.images?.()[0]?.png).toBe(PNG);
 		const second = stage();
 		show("next");
 		second.commit();
 		expect(retired.slice(2).sort()).toEqual(["original:left", "original:right"]);
+		expect(preview.images?.()).toEqual([]);
 		expect(h.ctx.shell.sidebar()?.render(32, 9)).toEqual(["next:left"]);
 		expect(h.ctx.shell.rightSidebar()?.render(32, 9)).toEqual(["next:right"]);
 	});
 
-	it("detaches a broken right view without removing the same key on the left", async () => {
+	it("drops stale pictures on a failed repaint without removing the same key on the left", async () => {
 		const h = makeHarness();
 		const ui = await h.init();
 		const dispose = vi.fn();
@@ -456,14 +521,20 @@ describe("extension sidebar", () => {
 		ui.setSidebar!(
 			"files",
 			() => ({
-				render() {
-					throw new Error("preview failed");
+				render(width) {
+					if (width < 40) throw new Error("preview failed");
+					return ["photo"];
 				},
+				images: () => [picture],
 				dispose,
 			}),
-			{ side: "right" },
+			{ side: "right", fullscreen: true },
 		);
-		expect(h.ctx.shell.rightSidebar()?.render(32, 9)).toEqual([]);
+		const panel = h.ctx.shell.rightSidebar()!;
+		panel.render(80, 9);
+		expect(panel.images?.()[0]?.png).toBe(PNG);
+		expect(panel.render(32, 9)).toEqual([]);
+		expect(panel.images?.()).toEqual([]);
 		await flushMicrotasks();
 		expect(h.ctx.shell.rightSidebar()).toBeUndefined();
 		expect(dispose).toHaveBeenCalledTimes(1);

@@ -81,6 +81,8 @@ import type {
 import type { OAuthCredentials, OAuthLoginCallbacks } from "@oh-my-pi/pi-ai/oauth/types";
 import type { KeyEvent, PasteEvent } from "@oh-my-pi/pi-tui";
 import type { MouseTracking } from "@oh-my-pi/pi-tui/driver/io";
+import type { SidebarImage } from "@oh-my-pi/pi-tui/term/backend";
+export type { SidebarImage } from "@oh-my-pi/pi-tui/term/backend";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import type { Keybinding } from "../../config/keybindings/app-keybindings";
 import type { AutocompleteItem, AutocompleteProvider } from "../../autocomplete/autocomplete";
@@ -321,8 +323,10 @@ export interface ExtensionWidgetOptions {
 
 /** A non-modal fullscreen terminal column. Zero-based coordinates and width include the divider. */
 export interface ExtensionSidebar {
-	/** Draw the divider in the last cell of each left sidebar row, or the first cell on the right. */
+	/** Draw a divider at the inner edge, except when the right sidebar takes the whole screen. */
 	render(width: number, height: number): readonly string[];
+	/** Optional PNGs over the last render's rows. Always render fallback text for terminals without graphics. */
+	images?(): readonly SidebarImage[];
 	onMouse?(event: { row: number; col: number; kind: "click" | "up" | "down" }): void;
 	/** Reserve the divider for dragging. Set the same side again with the accepted width. */
 	onResize?(width: number): void;
@@ -336,6 +340,8 @@ export interface ExtensionSidebarOptions {
 	side?: "left" | "right";
 	/** Width in cells including the divider. Defaults to 32. */
 	width?: number;
+	/** Right side only: use the entire fullscreen terminal instead of a column, with no resize divider. */
+	fullscreen?: boolean;
 }
 
 /** An open `ExtensionUIContext.custom()` overlay. */
