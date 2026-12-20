@@ -47,7 +47,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/lsp/utils";
 import { fileToUri, uriToFile } from "@oh-my-pi/pi-coding-agent/lsp/uri";
 import { initTheme } from "@oh-my-pi/pi-coding-agent/ui/theme/service";
-import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
+import type { FileChangeReport, ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { ToolAbortError } from "@oh-my-pi/pi-coding-agent/tools/tool-errors";
 import { clampTimeout } from "@oh-my-pi/pi-coding-agent/tools/tool-timeouts";
 import * as piUtils from "@oh-my-pi/pi-utils";
@@ -2133,6 +2133,57 @@ describe("lsp regressions", () => {
 		expect(await runLsp({ action: "symbols", file })).toContain("NewName");
 	});
 
+	it("journals each file an applied rename rewrites as the calling session's change (#23670)", async () => {
+		// Without a record, `commit.draft()` attributes the renamed lines to an unrecorded actor.
+		const declaration = path.join(cwd, "api.py");
+		const usage = path.join(cwd, "consumer.py");
+		await Bun.write(declaration, "def record_task():\n    return 1\n");
+		await Bun.write(usage, "from api import record_task\nrecord_task()\n");
+		const range = (line: number, start: number) => ({
+			start: { line, character: start },
+			end: { line, character: start + "record_task".length },
+		});
+		overlayServer({ renameProvider: true }, new Map(), message =>
+			message.method === "textDocument/rename"
+				? {
+						changes: {
+							[fileToUri(declaration)]: [{ range: range(0, 4), newText: "save_task" }],
+							[fileToUri(usage)]: [
+								{ range: range(0, 16), newText: "save_task" },
+								{ range: range(1, 0), newText: "save_task" },
+							],
+						},
+					}
+				: null,
+		);
+		useServers({ "fake-py": { ...FAKE_TS, fileTypes: [".py"] } });
+		const changes: FileChangeReport[] = [];
+		const session = { ...makeLspSession(cwd), recordFileChange: (change: FileChangeReport) => changes.push(change) };
+
+		await new LspTool(session).execute("lsp", {
+			action: "rename",
+			file: declaration,
+			line: 1,
+			symbol: "record_task",
+			new_name: "save_task",
+		});
+
+		expect(changes).toEqual([
+			{
+				path: declaration,
+				tool: "lsp",
+				before: "def record_task():\n    return 1\n",
+				after: "def save_task():\n    return 1\n",
+			},
+			{
+				path: usage,
+				tool: "lsp",
+				before: "from api import record_task\nrecord_task()\n",
+				after: "from api import save_task\nsave_task()\n",
+			},
+		]);
+	});
+
 	it("reconciles an open document from disk before a semantic query after an external edit", async () => {
 		const file = path.join(cwd, "target.py");
 		const original = "def target():\n    return 1\ndef wrong():\n    return 2\nvalue = target()\n";
@@ -3054,7 +3105,7 @@ describe("lsp regressions", () => {
 		};
 		const executed: ExecutedWorkspaceChange[] = [];
 		await expect(
-			applyWorkspaceEdit({ documentChanges: [rename] }, cwd, change => executed.push(change)),
+			applyWorkspaceEdit({ documentChanges: [rename] }, cwd, { onExecuted: change => executed.push(change) }),
 		).rejects.toThrow("EXDEV");
 
 		expect(fs.readFileSync(oldPath, "utf8")).toBe("SOURCE");

@@ -1,7 +1,9 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { isEexist, isEnoent, logger } from "@oh-my-pi/pi-utils";
+import { readSnapshot } from "../commit/selective/journal";
 import { formatPathRelativeToCwd } from "../tools/path-utils";
+import type { FileChangeReport } from "../tools/registry";
 import { ToolError } from "../tools/tool-errors";
 import type {
 	CreateFile,
@@ -158,13 +160,14 @@ export function flattenWorkspaceTextEdits(edit: WorkspaceEdit): Map<string, Text
 }
 
 /**
- * Apply text edits to a file.
+ * Apply text edits to a file and return the text written.
  * Edits are applied in reverse order (bottom-to-top) to preserve line/character indices.
  */
-export async function applyTextEdits(filePath: string, edits: TextEdit[]): Promise<void> {
+export async function applyTextEdits(filePath: string, edits: TextEdit[]): Promise<string> {
 	const content = await readTextFromDisk(filePath);
 	const result = applyTextEditsToString(content, edits);
 	await Bun.write(filePath, result);
+	return result;
 }
 
 /** A reference file and the text edits a rename computed for it. */
@@ -297,6 +300,32 @@ export type ExecutedWorkspaceChange =
 	| { kind: "rename"; oldUri: string; newUri: string }
 	| { kind: "delete"; uri: string };
 
+/** Observers of the writes {@link applyWorkspaceEdit} performs. */
+export interface WorkspaceEditHooks {
+	/** Fires after each filesystem mutation, including those of an edit that later throws. */
+	onExecuted?: (change: ExecutedWorkspaceChange) => void;
+	/**
+	 * Journals each text edit's file contents before and after the write (`tool: "lsp"`), so
+	 * `commit.draft()` attributes the change to the calling agent. Resource operations are not reported.
+	 */
+	recordFileChange?: (change: FileChangeReport) => void;
+}
+
+/** Apply `edits` to `filePath`, reporting the write through `recordFileChange` when given. */
+async function applyJournaledTextEdits(
+	filePath: string,
+	edits: TextEdit[],
+	recordFileChange: WorkspaceEditHooks["recordFileChange"],
+): Promise<void> {
+	if (!recordFileChange) {
+		await applyTextEdits(filePath, edits);
+		return;
+	}
+	const before = await readSnapshot(filePath);
+	const after = await applyTextEdits(filePath, edits);
+	if (before) recordFileChange({ path: filePath, tool: "lsp", before: before.text, after });
+}
+
 /** What {@link applyWorkspaceEdit} did: human-readable summaries plus the ops that really ran. */
 export interface WorkspaceEditResult {
 	applied: string[];
@@ -309,21 +338,22 @@ export interface WorkspaceEditResult {
  * All text-edit batches are overlap-validated before anything is written so a
  * conflict throws without leaving the workspace half-applied.
  *
- * `onExecuted` fires after each filesystem mutation. When a later op throws,
+ * `hooks.onExecuted` fires after each filesystem mutation. When a later op throws,
  * the callback has already reported the executed prefix — callers that must
  * reconcile external state (e.g. LSP overlays) rely on this because the
- * returned {@link WorkspaceEditResult} is lost on failure.
+ * returned {@link WorkspaceEditResult} is lost on failure. `hooks.recordFileChange`
+ * likewise journals each text edit as it is written.
  */
 export async function applyWorkspaceEdit(
 	edit: WorkspaceEdit,
 	cwd: string,
-	onExecuted?: (change: ExecutedWorkspaceChange) => void,
+	hooks: WorkspaceEditHooks = {},
 ): Promise<WorkspaceEditResult> {
 	const applied: string[] = [];
 	const executed: ExecutedWorkspaceChange[] = [];
 	const record = (change: ExecutedWorkspaceChange) => {
 		executed.push(change);
-		onExecuted?.(change);
+		hooks.onExecuted?.(change);
 	};
 
 	if (edit.documentChanges) {
@@ -334,7 +364,7 @@ export async function applyWorkspaceEdit(
 		for (const op of ops) {
 			if (op.kind === "text") {
 				const filePath = uriToFile(op.uri);
-				await applyTextEdits(filePath, op.edits);
+				await applyJournaledTextEdits(filePath, op.edits, hooks.recordFileChange);
 				applied.push(`Applied ${op.edits.length} edit(s) to ${formatPathRelativeToCwd(filePath, cwd)}`);
 				record({ kind: "edit", uri: op.uri });
 			} else if (op.kind === "create") {
@@ -443,7 +473,7 @@ export async function applyWorkspaceEdit(
 			const textEdits = changes[uri];
 			if (textEdits.length === 0) continue;
 			const filePath = uriToFile(uri);
-			await applyTextEdits(filePath, textEdits);
+			await applyJournaledTextEdits(filePath, textEdits, hooks.recordFileChange);
 			applied.push(`Applied ${textEdits.length} edit(s) to ${formatPathRelativeToCwd(filePath, cwd)}`);
 			record({ kind: "edit", uri });
 		}

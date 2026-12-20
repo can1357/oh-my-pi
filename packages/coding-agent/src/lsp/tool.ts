@@ -1859,7 +1859,10 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 								(await sendRequest(client, "codeAction/resolve", actionItem, signal)) as CodeAction,
 							applyWorkspaceEdit: edit => {
 								answer = edit;
-								return applyWorkspaceEditWithLsp(edit, this.session.cwd, signal);
+								return applyWorkspaceEditWithLsp(edit, this.session.cwd, {
+									signal,
+									recordFileChange: this.session.recordFileChange,
+								});
 							},
 							executeCommand: async commandItem => {
 								await sendRequest(
@@ -1981,7 +1984,10 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 						answer = result;
 						const shouldApply = apply !== false;
 						if (shouldApply) {
-							const applied = await applyWorkspaceEditWithLsp(result, this.session.cwd, signal);
+							const applied = await applyWorkspaceEditWithLsp(result, this.session.cwd, {
+								signal,
+								recordFileChange: this.session.recordFileChange,
+							});
 							output = `Applied rename:\n${applied.map(a => `  ${a}`).join("\n")}`;
 							// Whatever still names the old symbol was not renamed.
 							const leftover = symbolName
