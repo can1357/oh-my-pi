@@ -1,8 +1,8 @@
-import { flattenLine } from "@oh-my-pi/pi-utils/format";
 import type { ReactNode } from "react";
 import { Fragment, useMemo } from "react";
+import { askContextBlocks } from "../../../../coding-agent/src/tools/html-form/ask-context";
 import type { FormBlock, FormSpan } from "../../../../coding-agent/src/tools/html-form/parse";
-import { parseHtmlForm, spansText } from "../../../../coding-agent/src/tools/html-form/parse";
+import { parseHtmlForm } from "../../../../coding-agent/src/tools/html-form/parse";
 
 /** An image source a browser guest may load from agent-written HTML: a remote http(s) URL or an image data URI. */
 function safeImageSrc(src: string): string | undefined {
@@ -115,29 +115,23 @@ function ContextBlock({ block }: { block: FormBlock }): ReactNode {
  * The `ask` form's prose, tables, code and safe pictures above one of its field questions. The host mirrors the
  * form's HTML with every per-field request (`formHtml`); only its non-control blocks render here, never the
  * controls the select or editor below answers. Section legends become headings and a named `<booldeck>` card
- * contributes its blocks; text that is the question itself is skipped because the host already titles the
- * request with it.
+ * contributes its blocks. The block the question was taken from, `questionBlock` as the host numbered it, is
+ * skipped because the request already titles itself with it.
  */
-export function AskContext({ html, title, cardName }: { html: string; title: string; cardName?: string }): ReactNode {
+export function AskContext({
+	html,
+	cardName,
+	questionBlock,
+}: {
+	html: string;
+	cardName?: string;
+	questionBlock?: number;
+}): ReactNode {
 	const form = useMemo(() => parseHtmlForm(html), [html]);
-	const blocks = useMemo(() => {
-		const question = flattenLine(title);
-		const shown: FormBlock[] = [];
-		const push = (block: FormBlock): void => {
-			if (block.kind === "field") return;
-			if (block.kind === "text" && flattenLine(spansText(block.spans)) === question) return;
-			shown.push(block);
-		};
-		for (const section of form.sections) {
-			if (section.title.length > 0 && flattenLine(spansText(section.title)) !== question) {
-				shown.push({ kind: "text", spans: section.title, heading: true });
-			}
-			for (const block of section.blocks) push(block);
-		}
-		const card = cardName ? form.cards.find(candidate => candidate.name === cardName) : undefined;
-		if (card !== undefined) for (const block of card.blocks) push(block);
-		return shown;
-	}, [form, title, cardName]);
+	const blocks = useMemo(
+		() => askContextBlocks(form, cardName).filter((_, index) => index !== questionBlock),
+		[form, cardName, questionBlock],
+	);
 	if (blocks.length === 0) return null;
 	return (
 		<div className="sh-ask-context">

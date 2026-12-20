@@ -161,7 +161,7 @@ export const Composer = memo(function Composer({
 				{uiRequest.formHtml !== undefined && (
 					<AskContext
 						html={uiRequest.formHtml}
-						title={uiRequest.title}
+						questionBlock={uiRequest.questionBlock}
 						cardName={uiRequest.kind === "select" ? uiRequest.cardName : undefined}
 					/>
 				)}

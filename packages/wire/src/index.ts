@@ -378,6 +378,8 @@ export type CollabUiRequestDraft =
 			approval?: boolean;
 			/** The whole `ask` form this request is one step of, as the HTML the agent wrote, so a guest can show its context. Absent outside an `ask` form. */
 			formHtml?: string;
+			/** Position of the block this request's `title` was taken from among the form's context blocks (each section's title, then its blocks besides fields, then the named card's blocks), so a guest leaves just that one out; absent when the question has no block of its own. */
+			questionBlock?: number;
 			/** The `<booldeck>` card this select asks about, by its `name`; present only for a named card in an `ask` form. */
 			cardName?: string;
 	  }
@@ -387,6 +389,8 @@ export type CollabUiRequestDraft =
 			prefill?: string;
 			/** The whole `ask` form this request is one step of, as the HTML the agent wrote, so a guest can show its context. Absent outside an `ask` form. */
 			formHtml?: string;
+			/** Position of the block this request's `title` was taken from among the form's context blocks (each section's title, then its blocks besides fields, then the named card's blocks), so a guest leaves just that one out; absent when the question has no block of its own. */
+			questionBlock?: number;
 	  };
 
 export type CollabUiRequest = CollabUiRequestDraft & { reqId: number };

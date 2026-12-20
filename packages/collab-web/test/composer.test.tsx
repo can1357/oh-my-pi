@@ -44,6 +44,7 @@ it("draws the ask form's context above the question when the host mirrors its HT
 			<label><input type="radio" name="db" value="sqlite"> SQLite</label>
 			<label><input type="radio" name="db" value="postgres"> Postgres</label>
 		</form>`,
+		questionBlock: 5,
 	});
 	const contextAt = html.indexOf('class="sh-ask-context"');
 	const titleAt = html.indexOf('class="sh-ask-title"');
@@ -88,6 +89,7 @@ it("draws the deck card's blocks by name and sanitizes them like sections", () =
 			<card name="docs"><p>Ship the docs?</p><pre>+ documented()</pre></card>
 		</booldeck></form>`,
 		cardName: "fix",
+		questionBlock: 0,
 	});
 	expect(html.indexOf('class="sh-ask-context"')).toBeGreaterThan(-1);
 	expect(html).toContain('<pre class="sh-ask-context-pre"><code>+ fixed()</code></pre>');
@@ -110,6 +112,7 @@ it("picks deck card blocks by cardName when cards share an opening question", ()
 		options: ["Ship", "Hold", "Skip"],
 		formHtml,
 		cardName: "first",
+		questionBlock: 0,
 	});
 	expect(first).toContain('<pre class="sh-ask-context-pre"><code>+ first()</code></pre>');
 	expect(first).not.toContain("+ second()");
@@ -121,6 +124,7 @@ it("picks deck card blocks by cardName when cards share an opening question", ()
 		options: ["Ship", "Hold", "Skip"],
 		formHtml,
 		cardName: "second",
+		questionBlock: 0,
 	});
 	expect(second).toContain('<pre class="sh-ask-context-pre"><code>+ second()</code></pre>');
 	expect(second).not.toContain("+ first()");
@@ -152,9 +156,61 @@ it("omits a fieldset legend that already titles the question", () => {
 			<label><input type="radio" name="db" value="sqlite"> SQLite</label>
 			<label><input type="radio" name="db" value="postgres"> Postgres</label>
 		</fieldset></form>`,
+		questionBlock: 0,
 	});
 	expect(html.match(/>Database</g) ?? []).toHaveLength(1);
 	expect(html).not.toContain("sh-ask-context");
+});
+
+it("shows a caption-derived question once on a validation retry that retitles the request", () => {
+	const html = render({
+		reqId: 13,
+		kind: "editor",
+		title: "How many workers? (must be at least 1)",
+		prefill: "0",
+		formHtml: `<form>
+			<p>Each worker needs one core.</p>
+			<p>How many workers?</p>
+			<input type="number" name="workers" value="3" min="1">
+		</form>`,
+		questionBlock: 1,
+	});
+	expect(html).toContain("Each worker needs one core.");
+	expect(html.match(/How many workers\?/g) ?? []).toHaveLength(1);
+});
+
+it("hides only the block the question came from when two sections open with the same sentence", () => {
+	const html = render({
+		reqId: 14,
+		kind: "select",
+		title: "Pick one.",
+		options: ["B1", "B2"],
+		formHtml: `<form>
+			<fieldset><legend>Setup</legend><p>Pick one.</p>
+				<label><input type="radio" name="a" value="a1"> A1</label>
+			</fieldset>
+			<fieldset><legend>Teardown</legend><p>Pick one.</p>
+				<label><input type="radio" name="b" value="b1"> B1</label>
+				<label><input type="radio" name="b" value="b2"> B2</label>
+			</fieldset>
+		</form>`,
+		questionBlock: 3,
+	});
+	// Context blocks: Setup 0, its text 1, Teardown 2, its text 3 (the source).
+	expect(html).toContain('<p class="sh-ask-context-text">Pick one.</p>');
+	expect(html.match(/Pick one\./g) ?? []).toHaveLength(2);
+	expect(html).toContain("Setup");
+	expect(html).toContain("Teardown");
+});
+
+it("draws every text block of a request that names no source block", () => {
+	const html = render({
+		reqId: 15,
+		kind: "editor",
+		title: "Workers",
+		formHtml: `<form><p>Workers</p><label>Workers <input type="number" name="workers"></label></form>`,
+	});
+	expect(html).toContain('<p class="sh-ask-context-text">Workers</p>');
 });
 
 /** Each option row's marker, in order ("" for a row without one). */
