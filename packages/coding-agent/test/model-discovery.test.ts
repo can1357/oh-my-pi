@@ -2898,6 +2898,21 @@ describe("ModelRegistry runtime discovery", () => {
 		});
 	});
 
+	test("litellm discovery refetches rows cached with /model_group/info's defaulted supports_reasoning false", async () => {
+		const baseUrl = `${GW}/v1`;
+		writeRawModelsJson({ "litellm-test": provider(baseUrl, "litellm") });
+		// A pre-fix build took the defaulted `false` as no reasoning and cached the row that way.
+		cacheModels("litellm-test:litellm-rich-v11", [
+			localModel("litellm-test", "gpt-5", { api: "openai-responses", baseUrl, reasoning: false }),
+		]);
+		const registry = newRegistry(
+			routes({ [`${GW}/model_group/info`]: { data: [{ model_group: "gpt-5", supports_reasoning: false }] } }),
+		);
+		await registry.refreshProvider("litellm-test", "online-if-uncached");
+
+		expect(registry.find("litellm-test", "gpt-5")).toMatchObject({ reasoning: true, thinking: { mode: "effort" } });
+	});
+
 	test("litellm discovery defaults to LiteLLM local proxy when baseUrl is omitted", async () => {
 		writeRawModelsJson({ "litellm-test": provider(undefined, "litellm") });
 		const registry = newRegistry(

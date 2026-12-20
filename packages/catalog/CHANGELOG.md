@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed LiteLLM reasoning models losing their thinking levels when the proxy's `/model_group/info` lists them with `supports_reasoning: false` but omp's catalog knows they reason ([#23604](https://github.com/can1357/oh-my-pi/pull/23604) by [@sjawhar](https://github.com/sjawhar)).
+- Fixed LiteLLM discovery ignoring a deployment's `supports_reasoning` or `supports_function_calling` from `/model/info` when `/model_group/info` had already described the model ([#23604](https://github.com/can1357/oh-my-pi/pull/23604) by [@sjawhar](https://github.com/sjawhar)).
+
 ## [19.8.6] - 2026-12-20
 
 ### Fixed

@@ -3786,7 +3786,10 @@ type LiteLLMRichEndpointModel<TApi extends Api> = {
 	model: ModelSpec<TApi>;
 	apiRoute: LiteLLMApiRoute;
 	supportsVision: unknown;
-	supportsReasoning: unknown;
+	/** The endpoint's `supports_reasoning`; `undefined` where it proves nothing (absent, or a `/model_group/info` `false`). */
+	supportsReasoning: boolean | undefined;
+	/** The endpoint's `supports_function_calling`, read the same way. */
+	supportsFunctionCalling: boolean | undefined;
 	hasContextWindow: boolean;
 	hasMaxTokens: boolean;
 	hasToolMetadata: boolean;
@@ -4055,13 +4058,15 @@ function mapLiteLLMRichEntry<TApi extends Api>(
 	const supportsReasoning = getLiteLLMMetadataValue(entry, "supports_reasoning");
 	const supportsFunctionCalling = getLiteLLMMetadataValue(entry, "supports_function_calling");
 	const supportedOpenAIParams = getSupportedOpenAIParams(entry);
-	// LiteLLM's `ModelGroupInfo` coerces every capability it could not look up (a deployment missing from its
-	// cost map) to `false` and `supported_openai_params` to `[]`, so `/model_group/info` proves tool support
-	// only affirmatively; a defaulted `false` must not push a tool-capable model onto an in-band dialect (#21061).
-	const reportedFunctionCalling =
-		supportsFunctionCalling === true || (supportsFunctionCalling === false && endpoint !== "/model_group/info")
-			? supportsFunctionCalling
-			: undefined;
+	// LiteLLM's `ModelGroupInfo` reports `false` for every capability its model map does not set (an entry
+	// without the key, or a deployment missing from the map) and `[]` for unknown `supported_openai_params`, so
+	// `/model_group/info` proves tool and reasoning support only affirmatively. A defaulted tool `false` must not
+	// push a tool-capable model onto an in-band dialect (#21061); a reasoning `false` yields to the catalog's
+	// answer for a model it knows, and stands for one it does not.
+	const reported = (value: unknown): boolean | undefined =>
+		value === true || (value === false && endpoint !== "/model_group/info") ? value : undefined;
+	const reportedReasoning = reported(supportsReasoning);
+	const reportedFunctionCalling = reported(supportsFunctionCalling);
 	const reportedToolParams = supportedOpenAIParams?.length
 		? supportedOpenAIParams.some(param => ["tools", "tool_choice", "functions", "function_call"].includes(param))
 		: undefined;
@@ -4107,7 +4112,7 @@ function mapLiteLLMRichEntry<TApi extends Api>(
 						? ["text", "image"]
 						: ["text"]
 					: (reference?.input ?? ["text"]),
-			reasoning: typeof supportsReasoning === "boolean" ? supportsReasoning : reference?.reasoning,
+			reasoning: reportedReasoning ?? reference?.reasoning ?? (supportsReasoning === false ? false : undefined),
 			thinking: reference?.thinking,
 			cost:
 				reportedCost.input === undefined && reportedCost.output === undefined
@@ -4118,7 +4123,8 @@ function mapLiteLLMRichEntry<TApi extends Api>(
 		},
 		apiRoute: classifyLiteLLMApiRoute(entry, id),
 		supportsVision,
-		supportsReasoning,
+		supportsReasoning: reportedReasoning,
+		supportsFunctionCalling: reportedFunctionCalling,
 		hasContextWindow: reportedContextWindow !== null,
 		hasMaxTokens: reportedMaxTokens !== null,
 		hasToolMetadata: reportedFunctionCalling !== undefined || reportedToolParams !== undefined,
@@ -4186,6 +4192,8 @@ function mergeLiteLLMRichEndpointModels<TApi extends Api>(
 		...next,
 		apiRoute,
 		model,
+		supportsReasoning: next.supportsReasoning ?? existing.supportsReasoning,
+		supportsFunctionCalling: next.supportsFunctionCalling ?? existing.supportsFunctionCalling,
 		effortLevels: next.effortLevels ?? existing.effortLevels,
 		hasDeploymentModelInfo: existing.hasDeploymentModelInfo || next.hasDeploymentModelInfo,
 		reportedCost: { ...existing.reportedCost, ...next.reportedCost },
@@ -4211,17 +4219,26 @@ function liteLLMEntryNeedsMetadata<TApi extends Api>(
 }
 
 /**
- * Take only a per-deployment endpoint's effort declaration. Used for groups
- * whose other axes earlier endpoints already answered: `/model/info` lists one
- * row per deployment, and those rows must not overwrite the group's aggregate
+ * Take only a per-deployment endpoint's effort declaration and the reasoning and tool-calling flags it
+ * states, as the full merge does. Used for groups whose other axes earlier endpoints already answered:
+ * `/model/info` lists one row per deployment, and those rows must not overwrite the group's aggregate
  * limits, vision, cost, or mode.
  */
 function mergeLiteLLMEffortLevels<TApi extends Api>(
 	existing: LiteLLMRichEndpointModel<TApi>,
 	next: LiteLLMRichEndpointModel<TApi>,
 ): LiteLLMRichEndpointModel<TApi> {
+	const supportsReasoning = next.supportsReasoning ?? existing.supportsReasoning;
+	const supportsFunctionCalling = next.supportsFunctionCalling ?? existing.supportsFunctionCalling;
+	const model = { ...existing.model };
+	if (next.supportsReasoning !== undefined) model.reasoning = next.supportsReasoning;
+	if (next.supportsFunctionCalling !== undefined) model.supportsTools = next.supportsFunctionCalling;
 	return {
 		...existing,
+		model,
+		supportsReasoning,
+		supportsFunctionCalling,
+		hasToolMetadata: existing.hasToolMetadata || next.supportsFunctionCalling !== undefined,
 		effortLevels: next.effortLevels ?? existing.effortLevels,
 		hasDeploymentModelInfo: existing.hasDeploymentModelInfo || next.hasDeploymentModelInfo,
 	};

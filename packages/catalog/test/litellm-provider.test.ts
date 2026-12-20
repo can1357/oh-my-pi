@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, test, vi } from "bun:test";
 import { sendsImageInputOnWire } from "@oh-my-pi/pi-ai/providers/vision-guard";
+import { streamSimple } from "@oh-my-pi/pi-ai/stream";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { getBundledModelReferenceIndex, resolveModelReference } from "@oh-my-pi/pi-catalog/identity";
@@ -11,6 +12,7 @@ import {
 } from "@oh-my-pi/pi-catalog/provider-models/openai-compat";
 import type { Api, FetchImpl, ModelSpec } from "@oh-my-pi/pi-catalog/types";
 import * as logger from "@oh-my-pi/pi-utils/logger";
+import { TempDir } from "@oh-my-pi/pi-utils";
 import { resolveOpenAICompatPolicy } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import { fixtureModel } from "./helpers/ucatalog1";
 
@@ -854,6 +856,154 @@ describe("LiteLLM provider discovery", () => {
 			[V2]: rows({ model_name: "deployment-no-tools", model_info: { supports_function_calling: false } }),
 		});
 		expect(deployed.byId("deployment-no-tools")?.supportsTools).toBe(false);
+	});
+
+	test("keeps a deployment's stated supports_function_calling past a complete unpriced group row", async () => {
+		// The group row answers every axis but effort levels, so later endpoints take the partial merge.
+		const group = {
+			model_group: "acme-tools",
+			providers: ["acme"],
+			mode: "chat",
+			supports_vision: false,
+			supports_function_calling: false,
+		};
+		const deployment = (supportsFunctionCalling: boolean | null) => ({
+			model_name: "acme-tools",
+			model_info: { supports_function_calling: supportsFunctionCalling },
+		});
+		for (const stated of [true, false]) {
+			const { models } = await rich({ [GROUP]: rows(group), [V2]: rows(deployment(stated)) });
+			expect(models?.[0]?.supportsTools).toBe(stated);
+		}
+		// One deployment states the flag and another of the same group reports nothing, in either order.
+		for (const order of [
+			[deployment(true), deployment(null)],
+			[deployment(null), deployment(true)],
+		]) {
+			const { models } = await rich({ [GROUP]: rows(group), [V2]: rows(...order) });
+			expect(models?.[0]?.supportsTools).toBe(true);
+		}
+		const { models } = await rich({ [GROUP]: rows(group), [V2]: rows(deployment(null)) });
+		expect(models?.[0]?.supportsTools).toBeUndefined();
+	});
+
+	describe("a /model_group/info supports_reasoning false", () => {
+		// LiteLLM's ModelGroupInfo reports `false` for every capability its model map does not set: a map entry
+		// without `supports_reasoning` (the Vertex AI entries below) or a deployment missing from the map.
+		const known = "vertex_ai/gemini-2.5-computer-use-preview-10-2025";
+		const unknown = "vertex_ai/medlm-large";
+		const resolveReference = (id: string) => resolveModelReference(id, getBundledModelReferenceIndex());
+		// A row as a LiteLLM proxy serves it for a Vertex AI Gemini deployment: no `reasoning_effort` in its params.
+		const vertexGroup = (id: string, supportsReasoning = false) => ({
+			model_group: id,
+			providers: ["vertex_ai"],
+			mode: "chat",
+			max_input_tokens: 128_000,
+			max_output_tokens: 64_000,
+			supports_vision: true,
+			supports_function_calling: true,
+			supports_reasoning: supportsReasoning,
+			supported_reasoning_efforts: [],
+			supported_openai_params: ["temperature", "top_p", "max_tokens", "max_completion_tokens", "stream", "tools"],
+		});
+
+		test("defers to the catalog for a model it knows and stands for one it does not", async () => {
+			expect(resolveReference(known)?.reasoning).toBe(true);
+			expect(resolveReference(unknown)?.reasoning).toBeUndefined();
+			const grouped = await rich(
+				{ [GROUP]: rows(vertexGroup(known), vertexGroup(unknown), vertexGroup("group-reasoner", true)) },
+				{ referenceResolver: resolveReference },
+			);
+			const byId = (id: string) => grouped.models?.find(model => model.id === id);
+			const reasoner = byId(known);
+			if (!reasoner) throw new Error(`expected ${known} to be discovered`);
+			expect(reasoner.reasoning).toBe(true);
+			const thinking = buildModel(reasoner).thinking;
+			expect(thinking?.efforts.length).toBeGreaterThan(0);
+			expect(thinking?.unverified).toBeUndefined();
+			// The route takes no `reasoning_effort`, so the levels send none.
+			expect(reasoner.compat).toMatchObject({ supportsReasoningEffort: false });
+			const other = byId(unknown);
+			if (!other) throw new Error(`expected ${unknown} to be discovered`);
+			expect(other.reasoning).toBe(false);
+			expect(buildModel(other).thinking).toBeUndefined();
+			expect(byId("group-reasoner")?.reasoning).toBe(true);
+			const deployed = await rich(
+				{ [V2]: rows({ model_name: known, model_info: { supports_vision: true, supports_reasoning: false } }) },
+				{ referenceResolver: resolveReference },
+			);
+			expect(deployed.models?.find(model => model.id === known)?.reasoning).toBe(false);
+		});
+
+		test("sends a turn as one request, with no thinking probe and no reasoning_effort", async () => {
+			await using temp = await TempDir.create("litellm-group-reasoning-");
+			const { models } = await rich(
+				{ [GROUP]: rows(vertexGroup(known), vertexGroup(unknown)) },
+				{ referenceResolver: resolveReference },
+			);
+			for (const id of [known, unknown]) {
+				const spec = models?.find(model => model.id === id);
+				if (!spec) throw new Error(`expected ${id} to be discovered`);
+				const bodies: Record<string, unknown>[] = [];
+				const fetch = (async (_input: string | URL | Request, init?: RequestInit) => {
+					bodies.push(JSON.parse(String(init?.body)));
+					const chunk = (delta: Record<string, unknown>, finish: string | null) =>
+						`data: ${JSON.stringify({ id: "turn", choices: [{ index: 0, delta, finish_reason: finish }] })}\n\n`;
+					return new Response(`${chunk({ content: "pong" }, null)}${chunk({}, "stop")}data: [DONE]\n\n`, {
+						headers: { "content-type": "text/event-stream" },
+					});
+				}) as FetchImpl;
+				const result = await streamSimple(
+					buildModel(spec),
+					{ messages: [{ role: "user", content: "Say pong.", timestamp: 1 }] },
+					{ apiKey: "sk-test", fetch, reasoning: Effort.High, thinkingCapabilityDbPath: temp.join("models.db") },
+				).result();
+				expect(result.stopReason).toBe("stop");
+				expect(bodies).toHaveLength(1);
+				expect(bodies[0]?.reasoning_effort).toBeUndefined();
+			}
+		});
+
+		test("keeps a deployment's stated reasoning flag past a complete unpriced group row", async () => {
+			// A complete, unpriced group row leaves later endpoints only effort levels to add.
+			const group = { model_group: known, providers: ["vertex_ai"], mode: "chat", supports_vision: true };
+			const deployment = (supportsReasoning: boolean | null) => ({
+				model_name: known,
+				model_info: { supports_reasoning: supportsReasoning },
+			});
+			const off = await rich(
+				{ [GROUP]: rows({ ...group, supports_reasoning: false }), [V2]: rows(deployment(false)) },
+				{ referenceResolver: resolveReference },
+			);
+			expect(off.models?.find(model => model.id === known)?.reasoning).toBe(false);
+			// A deployment's stated flag replaces the group's, as the full merge does.
+			const stated = await rich(
+				{ [GROUP]: rows({ ...group, supports_reasoning: true }), [V2]: rows(deployment(false)) },
+				{ referenceResolver: resolveReference },
+			);
+			expect(stated.models?.find(model => model.id === known)?.reasoning).toBe(false);
+			// It still applies when another deployment of the group reports nothing after it.
+			const mixed = await rich(
+				{
+					[GROUP]: rows({ ...group, supports_reasoning: true }),
+					[V2]: rows(deployment(false), deployment(null)),
+				},
+				{ referenceResolver: resolveReference },
+			);
+			expect(mixed.models?.find(model => model.id === known)?.reasoning).toBe(false);
+			// A priced group takes the full merge; a deployment that reports nothing keeps the catalog's answer.
+			const priced = {
+				...group,
+				supports_reasoning: false,
+				input_cost_per_token: 1.25e-6,
+				output_cost_per_token: 1e-5,
+			};
+			const unset = await rich(
+				{ [GROUP]: rows(priced), [V2]: rows(deployment(null)) },
+				{ referenceResolver: resolveReference },
+			);
+			expect(unset.models?.find(model => model.id === known)?.reasoning).toBe(true);
+		});
 	});
 
 	test.each([
