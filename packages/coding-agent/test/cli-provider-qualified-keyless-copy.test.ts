@@ -1,4 +1,4 @@
-import { afterAll, afterEach, describe, expect, test, vi } from "bun:test";
+import { afterAll, afterEach, beforeAll, describe, expect, test, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
@@ -25,8 +25,25 @@ describe("--model provider/id whose only match is a keyless aggregator's flat id
 	const gpt4o = "openai/gpt-4o";
 	const gpt4oMini = "openai/gpt-4o-mini";
 	const tempDir = TempDir.createSync("pi-cli-keyless-copy-");
+	// Only the credentials each case plants exist. An ambient `KILO_API_KEY` or `OPENROUTER_API_KEY` in the environment
+	// would give an aggregator the credentials these cases refuse it for, and the session would start on its copy.
+	const hiddenEnv = new Map<string, string>();
+
+	beforeAll(() => {
+		for (const [name, value] of Object.entries(process.env)) {
+			if (/(API_KEY|AUTH_TOKEN|ACCESS_TOKEN|OAUTH|_TOKEN|CREDENTIALS)$/.test(name) && value !== undefined) {
+				hiddenEnv.set(name, value);
+				delete process.env[name];
+				delete Bun.env[name];
+			}
+		}
+	});
 
 	afterAll(() => {
+		for (const [name, value] of hiddenEnv) {
+			process.env[name] = value;
+			Bun.env[name] = value;
+		}
 		tempDir.removeSync();
 	});
 
@@ -323,12 +340,58 @@ describe("--model provider/id whose only match is a keyless aggregator's flat id
 		});
 	});
 
-	// Two refused selectors in one list: the notice names the one whose chain serves, and that one's own copy.
-	test("a list of two refused selectors names the one whose chain serves", async () => {
+	// A comma list of selectors resolves as it did before this change: the first selector that names a model the
+	// session may start on wins, so a later selector the user listed serves where an earlier one matches only a
+	// keyless copy. Opus's four configurations, which each start on the listed `openai/gpt-4o`. With no chain at all
+	// there is nothing to stand in for the refused selector, so that row is the control: it holds on both sides.
+	test.each([
+		{ name: "no chain (control)", config: {} as Record<string, unknown> },
+		{
+			name: "a default chain under modelRoles.default",
+			config: { modelRoles: { default: gpt4oMini }, "retry.fallbackChains": { default: ["openai/gpt-5"] } },
+		},
+		{ name: "the selector's own chain", config: { "retry.fallbackChains": { [requested]: ["openai/gpt-5"] } } },
+		{ name: "an openai/* chain", config: { "retry.fallbackChains": { "openai/*": [gpt4oMini] } } },
+	])("a list whose first selector is refused starts on the next one: $name", async ({ config }) => {
+		expect(await launch(`${requested},${gpt4o}`, config)).toEqual({ start: gpt4o, requests: [gpt4o] });
+	});
+
+	// Every selector of the list refused: the list resolves as before this change too, so the session starts on the
+	// first copy and the prompt fails on its missing key, with no refusal notice.
+	test("a list of two refused selectors starts on the first copy, as before", async () => {
 		const config = { "retry.fallbackChains": { [requested]: [gpt4o] } };
 		expect(await launch(`openai/gpt-audio,${requested}`, config)).toEqual({
+			start: "openrouter/openai/gpt-audio",
+			requests: [],
+			error: "No API key found for openrouter.",
+		});
+	});
+
+	// An entry of a chain is not the selector the user typed: a keyless-copy entry in the chain of a role that was
+	// never refused leaves the role's own not-found notice, as before this change.
+	test("a keyless-copy chain entry does not rename the not-found notice", async () => {
+		const config = {
+			modelRoles: { review: "openai/gpt-planted-unserved-9" },
+			"retry.fallbackChains": { review: ["openai/gpt-audio"] },
+		};
+		expect(await launch("@review", config)).toEqual({
+			start: null,
+			notice: expect.stringContaining('Model "@review" not found'),
+			requests: [],
+			error: "No model selected.",
+		});
+	});
+
+	// `review` is assigned the requested selector, so its chain key is `review`, which has no `retry.fallbackChains`
+	// key of its own and takes `default`'s entries. The notice names the key the user wrote, `default`.
+	test("a role that takes the default chain names default in the notice", async () => {
+		const config = {
+			modelRoles: { review: requested, default: gpt4oMini },
+			"retry.fallbackChains": { default: [gpt4o] },
+		};
+		expect(await launch(requested, config)).toEqual({
 			start: gpt4o,
-			notice: served(gpt4o, requested),
+			notice: served(gpt4o, "default"),
 			requests: [gpt4o],
 		});
 	});
