@@ -925,17 +925,21 @@ describe("InteractiveMode goal mode integration", () => {
 				expect(recordedUserMessages(session.messages, retained)).toBe(0);
 				let waking: Promise<boolean> | undefined;
 				const startWake = async () => {
-					waking = session.sendCustomMessage(
-						{ customType: "unrelated-wake", content: "background wake", display: false, attribution: "agent" },
-						{ triggerTurn: true },
-					);
+					// A host turn has its own authority under the standing refusal, so a run is live when the UI action
+					// arrives, and it carries none of the held input.
+					waking = session.prompt("background wake", {
+						synthetic: true,
+						attribution: "agent",
+						expandPromptTemplates: false,
+						hostTurn: true,
+					});
 					await wake.reached;
 				};
 				if (route === "busy fallback") {
 					const prompt = session.prompt.bind(session);
 					vi.spyOn(session, "prompt").mockImplementationOnce(async (text, options) => {
 						// The UI chose idle dispatch, but another client-owned automatic prompt wins before it enters.
-						waking = prompt("automatic competing request", { synthetic: true, origin: "inside" });
+						waking = prompt("automatic competing request", { synthetic: true, origin: "inside", hostTurn: true });
 						await wake.reached;
 						return prompt(text, options);
 					});

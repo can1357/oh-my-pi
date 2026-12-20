@@ -734,28 +734,20 @@ describe("InteractiveMode plan review rendering", () => {
 	it("keeps an extension's refine pick after a refused run for the next explicit request", async () => {
 		await planReady();
 		const mock = createMockModel({ handler: { content: ["ok"] } });
-		session.agent.streamFn = mock.stream;
-		const refused: AssistantMessage = {
-			role: "assistant",
-			content: [{ type: "text", text: "" }],
-			api: "anthropic-messages",
-			provider: "anthropic",
-			model: SONNET_ID,
-			usage: {
-				input: 0,
-				output: 0,
-				cacheRead: 0,
-				cacheWrite: 0,
-				totalTokens: 0,
-				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-			},
-			stopReason: "error",
-			errorMessage: "memory withdrawn before the request",
-			errorDispatchRefused: true,
-			timestamp: Date.now(),
+		const refusal = new RangeError("memory withdrawn before the request");
+		let refusedOnce = false;
+		// The run's request is refused at its admission, so the refusal is accepted and its hold stands.
+		session.agent.streamFn = (model, context, options) => {
+			if (refusedOnce) return mock.stream(model, context, options);
+			refusedOnce = true;
+			const stream = new AssistantMessageEventStream();
+			queueMicrotask(() => {
+				options?.onDispatchRefusal?.(refusal);
+				stream.fail(refusal);
+			});
+			return stream;
 		};
-		session.agent.emitExternalEvent({ type: "message_end", message: refused });
-		session.agent.emitExternalEvent({ type: "agent_end", messages: [refused] });
+		await session.prompt("refused request", { origin: "outside" });
 		await session.waitForIdle();
 		const refiner = planReviewRecorder("refiner", (event, ctx) => {
 			ctx.resolvePlanReview(event.reviewId, "refine", { feedback: "split step 2" });
@@ -1850,6 +1842,8 @@ describe("InteractiveMode plan review rendering", () => {
 					if (event.type !== "plan_review_requested") return;
 					try {
 						if (route === "streaming") {
+							// An outside send through the extension API starts its own run under the standing refusal, so a run is
+							// live when the pick arrives, and it carries none of the held input.
 							waking = session.sendCustomMessage(
 								{
 									customType: "unrelated-wake",
@@ -1857,7 +1851,7 @@ describe("InteractiveMode plan review rendering", () => {
 									display: false,
 									attribution: "agent",
 								},
-								{ triggerTurn: true },
+								{ triggerTurn: true, origin: "outside" },
 							);
 							await wake.reached;
 						}
@@ -1893,20 +1887,40 @@ describe("InteractiveMode plan review rendering", () => {
 					await waking;
 					await session.waitForIdle();
 
-					expect(mock.calls.some(call => JSON.stringify(call.context.messages).includes(marker))).toBe(true);
-					expect(recordedUserMessages(session.messages, retained)).toBe(releases ? 1 : 0);
-					const directives = session.messages.filter(
-						message =>
-							message.role === "developer" &&
-							message.synthetic &&
-							JSON.stringify(message.content).includes(marker),
-					);
-					expect(directives).toHaveLength(1);
-					expect(directives[0]).toMatchObject({ attribution: "agent" });
-					if (directives[0]?.role === "developer") expect(directives[0].userInitiated).not.toBe(true);
-					expect(session.getSessionStatsWithoutAiu().userMessages).toBe(userMessages + (releases ? 1 : 0));
+					const carries = (messages: unknown) => JSON.stringify(messages).includes(marker);
+					const expectOneDirective = () => {
+						const directives = session.messages.filter(
+							message => message.role === "developer" && message.synthetic && carries(message.content),
+						);
+						expect(directives).toHaveLength(1);
+						expect(directives[0]).toMatchObject({ attribution: "agent" });
+						if (directives[0]?.role === "developer") expect(directives[0].userInitiated).not.toBe(true);
+					};
+					if (releases) {
+						expect(mock.calls.some(call => carries(call.context.messages))).toBe(true);
+						expect(recordedUserMessages(session.messages, retained)).toBe(1);
+						expectOneDirective();
+						expect(session.getSessionStatsWithoutAiu().userMessages).toBe(userMessages + 1);
+					} else {
+						// Inside or unflagged input is automatic: the standing refusal holds the directive with the retained input.
+						expect(mock.calls.some(call => carries(call.context.messages))).toBe(false);
+						expect(recordedUserMessages(session.messages, retained)).toBe(0);
+					}
+					const callsBefore = mock.calls.length;
 					await session.followUp("release after extension pick", undefined, { origin: "outside" });
 					await session.waitForIdle();
+					if (!releases) {
+						// The explicit request carries the held directive exactly once, behind the held input, still a directive.
+						const carriers = mock.calls.slice(callsBefore).filter(call => carries(call.context.messages));
+						expect(carriers).toHaveLength(1);
+						const sent = JSON.stringify(carriers[0]!.context.messages);
+						expect(sent.split(marker).length - 1).toBe(1);
+						expect(sent.indexOf(retained)).toBeGreaterThanOrEqual(0);
+						expect(sent.indexOf(retained)).toBeLessThan(sent.indexOf(marker));
+						expectOneDirective();
+						// The retained input and the explicit follow-up; the directive is no user message.
+						expect(session.getSessionStatsWithoutAiu().userMessages).toBe(userMessages + 2);
+					}
 					expect(recordedUserMessages(session.messages, retained)).toBe(1);
 					expect(session.agent.hasQueuedMessages()).toBe(false);
 				} finally {
@@ -1940,9 +1954,11 @@ describe("InteractiveMode plan review rendering", () => {
 					let waking: Promise<boolean> | undefined;
 					let dispatch: Promise<void> | undefined;
 					const startWake = async () => {
+						// An outside send through the extension API starts its own run under the standing refusal, so a run is
+						// live when the pick arrives, and it carries none of the held input.
 						waking = session.sendCustomMessage(
 							{ customType: "unrelated-wake", content: "background wake", display: false, attribution: "agent" },
-							{ triggerTurn: true },
+							{ triggerTurn: true, origin: "outside" },
 						);
 						await wake.reached;
 					};
@@ -2017,25 +2033,45 @@ describe("InteractiveMode plan review rendering", () => {
 					try {
 						expect(await picked.promise).toBe(true);
 						await submitted.promise;
-						if (route === "streaming" && delivery !== "direct plain") await queued.promise;
+						// Held custom input (a skill) waits as a pending next-turn message, not in the queue the chips show.
+						const queuesBehindRun = delivery === "pending plain" || (delivery === "pending skill" && releases);
+						if (route === "streaming" && queuesBehindRun) await queued.promise;
 						wake.release();
 						await approval;
 						await dispatch;
 						await waking;
 						await session.waitForIdle();
 
-						expect(mock.calls.some(call => JSON.stringify(call.context.messages).includes(marker))).toBe(true);
-						expect(recordedUserMessages(session.messages, retained)).toBe(releases ? 1 : 0);
-						const delivered = session.messages.filter(
-							message => "content" in message && JSON.stringify(message.content).includes(marker),
-						);
-						expect(delivered).toHaveLength(1);
-						expect(delivered[0]).toMatchObject({ attribution: "user" });
-						expect(session.getSessionStatsWithoutAiu().userMessages).toBe(
-							before + (delivery === "pending skill" ? 0 : 1) + (releases ? 1 : 0),
-						);
+						const carries = (messages: unknown) => JSON.stringify(messages).includes(marker);
+						const delivered = () =>
+							session.messages.filter(message => "content" in message && carries(message.content));
+						if (releases) {
+							expect(mock.calls.some(call => carries(call.context.messages))).toBe(true);
+							expect(recordedUserMessages(session.messages, retained)).toBe(1);
+							expect(delivered()).toHaveLength(1);
+							expect(delivered()[0]).toMatchObject({ attribution: "user" });
+							expect(session.getSessionStatsWithoutAiu().userMessages).toBe(
+								before + (delivery === "pending skill" ? 0 : 1) + 1,
+							);
+						} else {
+							// Inside or unflagged input is automatic: the standing refusal holds the refinement with the retained input.
+							expect(mock.calls.some(call => carries(call.context.messages))).toBe(false);
+							expect(recordedUserMessages(session.messages, retained)).toBe(0);
+						}
+						const callsBefore = mock.calls.length;
 						await session.followUp("release after refinement", undefined, { origin: "outside" });
 						await session.waitForIdle();
+						if (!releases) {
+							// The explicit request carries the held refinement exactly once, behind the held input.
+							const carriers = mock.calls.slice(callsBefore).filter(call => carries(call.context.messages));
+							expect(carriers).toHaveLength(1);
+							const sent = JSON.stringify(carriers[0]!.context.messages);
+							expect(sent.split(marker).length - 1).toBe(1);
+							expect(sent.indexOf(retained)).toBeGreaterThanOrEqual(0);
+							expect(sent.indexOf(retained)).toBeLessThan(sent.indexOf(marker));
+							expect(delivered()).toHaveLength(1);
+							expect(delivered()[0]).toMatchObject({ attribution: "user" });
+						}
 						expect(recordedUserMessages(session.messages, retained)).toBe(1);
 						expect(session.agent.hasQueuedMessages()).toBe(false);
 					} finally {

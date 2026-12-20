@@ -366,11 +366,23 @@ describe("interactive loop origin release authority", () => {
 			await submitInteractiveInput(mode, session, input);
 			await session.waitForIdle();
 
-			expect(mock.calls.some(call => JSON.stringify(call.context.messages).includes(marker))).toBe(true);
-			expect(recordedUserMessages(session.messages, marker)).toBe(1);
+			// The loop's prompt is inside input: the standing refusal holds it with the retained input.
+			const carries = (messages: unknown) => JSON.stringify(messages).includes(marker);
+			expect(input.origin).toBe("inside");
+			expect(mock.calls.some(call => carries(call.context.messages))).toBe(false);
+			expect(recordedUserMessages(session.messages, marker)).toBe(0);
 			expect(recordedUserMessages(session.messages, retained)).toBe(0);
+			const callsBefore = mock.calls.length;
 			await session.followUp("later explicit request", undefined, { origin: "outside" });
 			await session.waitForIdle();
+			// The explicit request carries the held loop prompt exactly once, behind the held input.
+			const carriers = mock.calls.slice(callsBefore).filter(call => carries(call.context.messages));
+			expect(carriers).toHaveLength(1);
+			const sent = JSON.stringify(carriers[0]!.context.messages);
+			expect(sent.split(marker).length - 1).toBe(1);
+			expect(sent.indexOf(retained)).toBeGreaterThanOrEqual(0);
+			expect(sent.indexOf(retained)).toBeLessThan(sent.indexOf(marker));
+			expect(recordedUserMessages(session.messages, marker)).toBe(1);
 			expect(recordedUserMessages(session.messages, retained)).toBe(1);
 			expect(session.agent.hasQueuedMessages()).toBe(false);
 		} finally {
