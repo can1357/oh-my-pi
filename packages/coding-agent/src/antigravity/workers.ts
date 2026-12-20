@@ -9,7 +9,7 @@ const MAX_LINE_BYTES = 8192;
 type LineWaiter = {
 	resolve(value: string): void;
 	reject(error: Error): void;
-	timer?: ReturnType<typeof setTimeout>;
+	timer?: Timer;
 };
 
 export function isWorkerAgentId(id: string) {
@@ -54,7 +54,7 @@ class SocketLines {
 		if (!this.#lines.length || !this.#waiter) return;
 		const waiter = this.#waiter;
 		this.#waiter = undefined;
-		clearTimeout(waiter.timer as ReturnType<typeof setTimeout> | undefined);
+		clearTimeout(waiter.timer);
 		waiter.resolve(this.#lines.shift()!);
 	}
 
@@ -65,7 +65,7 @@ class SocketLines {
 		const waiter = this.#waiter;
 		this.#waiter = undefined;
 		if (waiter) {
-			clearTimeout(waiter.timer as ReturnType<typeof setTimeout> | undefined);
+			clearTimeout(waiter.timer);
 			waiter.reject(this.#error);
 		}
 		if (!this.#lines.length) this.close();
@@ -98,7 +98,7 @@ class SocketLines {
 		const waiter = this.#waiter;
 		this.#waiter = undefined;
 		if (waiter) {
-			clearTimeout(waiter.timer as ReturnType<typeof setTimeout> | undefined);
+			clearTimeout(waiter.timer);
 			waiter.reject(this.#error ?? new Error("agy-worker disconnected."));
 		}
 	}
