@@ -86,8 +86,6 @@ describe("FileSessionStorage.writeTextAtomic commitGuard cleanup", () => {
 		expect(fs.existsSync(target)).toBe(false);
 	});
 
-	// The guard passes before staging and before the primary rename (which hits EPERM), then rejects inside the fallback,
-	// either after the move-aside (existing target) or on its ENOENT branch (missing target).
 	it.each([
 		["seed\n", "seed\n"],
 		[undefined, undefined],
@@ -96,11 +94,10 @@ describe("FileSessionStorage.writeTextAtomic commitGuard cleanup", () => {
 		storage.tempFailures = 1;
 		const target = path.join(dir, "session.jsonl");
 		if (seed) fs.writeFileSync(target, seed);
-		let guardCalls = 0;
-		await storage.writeTextAtomic(target, "next\n", { commitGuard: () => ++guardCalls <= 2 });
+		await storage.writeTextAtomic(target, "next\n", { commitGuard: () => storage.tempAttempts === 0 });
 
 		expect(storage.tempAttempts).toBe(1);
-		expect(guardCalls).toBe(3);
+		expect(storage.backupPath).toBeString();
 		expect(leftovers()).toEqual([]);
 		expect(fs.existsSync(target) ? fs.readFileSync(target, "utf8") : undefined).toBe(expected);
 	});

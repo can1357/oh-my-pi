@@ -220,38 +220,17 @@ function failEnrollment(lease: HeldLease, error: unknown): void {
 
 function enrollOffline(client: LeaseBridge): void {
 	for (const [lease, endpoint] of offline) {
-		if (endpoint !== client.endpoint) continue;
-		try {
-			const granted = client.request({
-				method: "claim",
-				params: { profile: lease.profile, key: lease.key, session: lease.session },
-			});
-			if (granted === null) return; // Endpoint present but still no running daemon.
-			if (!granted) {
-				lease.contested = true;
-				lease.client = undefined;
-			} else {
-				lease.client = client;
-				lease.lost = false;
-				lease.fileValidation = lease.session !== undefined ? new Set(lease.sessionFiles) : undefined;
-			}
-		} catch (error) {
-			// The connection went away mid-pass: nothing was refused, so the next bridge retries.
-			if (client.lost) return;
-			failEnrollment(lease, error);
-		}
-		offline.delete(lease);
+		if (endpoint === client.endpoint && !enrollLease(client, lease, "request")) break;
 	}
-	stopEmptyRetry();
 }
 
-function enrollLease(client: LeaseBridge, lease: HeldLease): void {
+function enrollLease(client: LeaseBridge, lease: HeldLease, method: "request" | "enroll"): boolean {
 	try {
-		const granted = client.enroll({
+		const granted = client[method]({
 			method: "claim",
 			params: { profile: lease.profile, key: lease.key, session: lease.session },
 		});
-		if (granted === null) return;
+		if (granted === null) return false;
 		if (!granted) {
 			lease.contested = true;
 			lease.client = undefined;
@@ -261,11 +240,12 @@ function enrollLease(client: LeaseBridge, lease: HeldLease): void {
 			lease.fileValidation = lease.session !== undefined ? new Set(lease.sessionFiles) : undefined;
 		}
 	} catch (error) {
-		if (client.lost) return;
+		if (client.lost) return false;
 		failEnrollment(lease, error);
 	}
 	offline.delete(lease);
 	stopEmptyRetry();
+	return true;
 }
 
 /**
@@ -411,25 +391,23 @@ export function localLeaseBinding(profile: string, key: string): "live" | "enrol
 	if (!lease || lease.profile !== profile || !lease.share || lease.error || lease.contested) return "lost";
 	recoverLost(lease);
 	if (lease.client) return lease.fileValidation ? "enrolled" : "live";
-	const client = bridge();
+	const target = daemonTarget();
+	if (offline.get(lease) !== target.endpoint) return "offline";
+	const client = bridge(target);
 	if (!client) return "offline";
-	if (lease.lost) enrollLease(client, lease);
-	else if (offline.has(lease)) enrollOffline(client);
+	if (lease.lost) enrollLease(client, lease, "enroll");
+	else enrollOffline(client);
 	if (lease.error || lease.contested) return "lost";
 	if (lease.client) return "enrolled";
 	return "offline";
 }
 
-/** A daemon-held claim whose reconnect is still unconfirmed; unlike an initially offline local claim, it cannot authorize relocation. */
-export function localLeaseReconnecting(profile: string, key: string): boolean {
+/** A retry deadline permits another request; only a reply clears the endpoint's stall. */
+export function localLeaseUnconfirmed(profile: string, key: string): boolean {
 	const lease = heldKeys.get(key);
-	return (
-		lease?.profile === profile &&
-		lease.lost === true &&
-		lease.client === undefined &&
-		!lease.error &&
-		!lease.contested
-	);
+	if (lease?.profile !== profile) return false;
+	const endpoint = offline.get(lease);
+	return endpoint !== undefined && (lease.lost === true || stalls.has(endpoint));
 }
 
 /** The journal at a re-enrolled session claim's path still belongs to that session. */
@@ -459,14 +437,13 @@ export function probeSessionLeases(ids: readonly string[], profile = getSessions
 		const lease = heldKeys.get(`session:${id}`);
 		return lease?.profile === profile && !lease.error && !lease.contested;
 	};
-	// A daemon that just left a request unanswered may hold any of them.
-	if (stalled(daemonTarget().endpoint)) failed = true;
-	else if (!ids.every(id => reserved(id))) {
+	if (!ids.every(id => reserved(id))) {
 		try {
-			const client = enrolledBridge();
+			const target = daemonTarget();
+			const client = enrolledBridge(target);
 			const result = client?.request({ method: "probe", params: { profile, ids } });
 			if (Array.isArray(result)) remote = result;
-			else if (client) failed = true;
+			else failed = client ? result !== null : stalled(target.endpoint);
 		} catch {
 			failed = true;
 		}

@@ -4590,17 +4590,33 @@ export class SessionManager {
 	}
 
 	/**
-	 * Whether another live omp process owns this session, so this process's
-	 * next write would move it to a sibling (`"open-elsewhere"`) instead of
-	 * appending. Claims the session when it is free, as a write would.
+	 * Whether a reader must skip its exit record. Reserve a free session for
+	 * the write; a previous writer may still continue in a sibling.
 	 * `AgentSession` checks it before writing its exit record: a process that
 	 * only loaded a session it does not own has nothing of its own to save.
 	 */
 	isOwnedElsewhere(): boolean {
-		if (!this.#sessionFile || this.#released || this.#sessionFileRelocating) return false;
-		if (this.#sessionClaim?.sessionId === this.#sessionId && this.#sessionClaim.release) return false;
-		if (this.#storage.isSessionOwnedElsewhere) return this.#storage.isSessionOwnedElsewhere(this.#sessionFile);
-		return this.#continuationReason() !== undefined;
+		if (!this.#persist || !this.#sessionFile || this.#released || this.#sessionFileRelocating) return false;
+		// A prior writer still needs to save its exit, even if it must continue in a sibling.
+		if (this.#sessionClaim?.release && this.#sessionClaim.sessionId === this.#sessionId) return false;
+		if (!this.#storage.claimSession) return this.#storage.isSessionOwnedElsewhere?.(this.#sessionFile) === true;
+		try {
+			if (this.#sessionOwnedElsewhere()) return true;
+			// A fresh claim can share another manager's stale local lease.
+			if (
+				this.#storage.hasSessionClaim?.(this.#sessionId, this.#sessionFile, { requireConfirmed: true }) !== false
+			) {
+				return false;
+			}
+		} catch (error) {
+			logger.warn("Skipping session exit because ownership could not be confirmed", {
+				sessionFile: this.#sessionFile,
+				error,
+			});
+		}
+		SessionManager.#releaseClaimRef(this.#sessionClaim);
+		this.#sessionClaim = undefined;
+		return true;
 	}
 
 	getArtifactsDir(): string | null {

@@ -23,7 +23,7 @@ const CLI = path.join(import.meta.dir, "../../src/cli.ts");
 const NATIVES = Bun.resolveSync("@oh-my-pi/pi-natives", import.meta.dir);
 
 /** A separate realm holding a draft claim, with no journal on disk, until stdin closes or it crashes. */
-async function owner(id: string, dir: TempDir) {
+async function owner(id: string, dir: TempDir): Promise<Bun.Subprocess<"pipe", "pipe", "pipe">> {
 	const file = dir.join("draft.jsonl");
 	const child = Bun.spawn(
 		[
@@ -50,12 +50,8 @@ release?.();`,
 	return child;
 }
 
-/**
- * A stand-in for a daemon on its way out on this runtime dir's endpoint, until killed: it welcomes
- * clients and refuses every request as restarting, or refuses every hello as shutting down. It runs
- * in its own process because a synchronous lease claim blocks this thread while it waits.
- */
-async function exitingDaemon(refuse: "request" | "hello") {
+/** A separate IPC server can answer even while a synchronous lease request blocks this thread. */
+async function standInDaemon(refuse: "request" | "hello" | "failure") {
 	const welcome: DaemonWelcome = {
 		v: DAEMON_PROTOCOL_VERSION,
 		daemon: { pid: process.pid, build: daemonBuildId(), startedAt: Date.now() },
@@ -75,7 +71,8 @@ await IpcServer.listen(endpoint, { framing: "lines" }, conn => {
 			conn.send(JSON.stringify({ error: "Daemon is shutting down" }));
 			conn.end();
 		} else if (welcomed) {
-			conn.send(JSON.stringify({ id: JSON.parse(line).id, ok: false, error: "Daemon is restarting" }));
+			const error = refuse === "failure" ? "Lease service unavailable" : "Daemon is restarting";
+			conn.send(JSON.stringify({ id: JSON.parse(line).id, ok: false, error }));
 		} else {
 			welcomed = true;
 			conn.send(welcome);
@@ -110,6 +107,33 @@ async function waitForLeaseDisconnection(id: string): Promise<void> {
 	}, "lease connection loss");
 }
 
+function pauseFirstStaging(dir: TempDir) {
+	const ready = Promise.withResolvers<void>();
+	const release = Promise.withResolvers<void>();
+	const createFile = Bun.file;
+	let intercepted = false;
+	vi.spyOn(Bun, "file").mockImplementation((input, options) => {
+		const file = createFile(input as string, options);
+		if (intercepted || typeof input !== "string" || path.dirname(input) !== dir.path() || !input.endsWith(".tmp")) {
+			return file;
+		}
+		intercepted = true;
+		const createWriter = file.writer.bind(file);
+		vi.spyOn(file, "writer").mockImplementation(writerOptions => {
+			const sink = createWriter(writerOptions);
+			const end = sink.end.bind(sink);
+			vi.spyOn(sink, "end").mockImplementation(async () => {
+				ready.resolve();
+				await release.promise;
+				return end();
+			});
+			return sink;
+		});
+		return file;
+	});
+	return { ready: ready.promise, release: release.resolve, [Symbol.dispose]: release.resolve };
+}
+
 function userMessagesInJournal(file: string): string[] {
 	return fs
 		.readFileSync(file, "utf8")
@@ -129,7 +153,7 @@ describe("session lease bridge", () => {
 		async refuse => {
 			await using daemon = await IsolatedDaemon.create();
 			const id = Bun.randomUUIDv7();
-			const exiting = await exitingDaemon(refuse);
+			const exiting = await standInDaemon(refuse);
 			const started = performance.now();
 			const lease = await Promise.try(() => tryAcquireSessionLease(id)).finally(() => {
 				exiting.kill("SIGKILL");
@@ -153,6 +177,40 @@ describe("session lease bridge", () => {
 		},
 		30_000,
 	);
+
+	it.each(["request", "failure"] as const)("distinguishes restart from probe failure (%s)", async refuse => {
+		await using _daemon = await IsolatedDaemon.create();
+		const child = await standInDaemon(refuse);
+		try {
+			expect(isSessionLeaseHeld(Bun.randomUUIDv7())).toBe(refuse === "request" ? false : null);
+		} finally {
+			child.kill("SIGKILL");
+			await child.exited;
+		}
+	});
+
+	it("keeps local reservations held and remote IDs unknown when enrollment stalls before a probe", async () => {
+		await using _daemon = await IsolatedDaemon.create();
+		const child = await standInDaemon("request");
+		const local = Bun.randomUUIDv7();
+		const remote = Bun.randomUUIDv7();
+		try {
+			const lease = tryAcquireSessionLease(local);
+			expect(lease).not.toBeNull();
+			try {
+				// Expire only the synchronous wait for the offline reservation's enrollment.
+				vi.spyOn(Atomics, "wait").mockReturnValueOnce("timed-out");
+				expect(probeSessionLeases([local, remote])).toEqual({ held: [local], unknown: [remote] });
+				expect(isSessionLeaseHeld(remote)).toBeNull();
+			} finally {
+				vi.restoreAllMocks();
+				lease!.release();
+			}
+		} finally {
+			child.kill("SIGKILL");
+			await child.exited;
+		}
+	});
 
 	it("keeps same-realm claims refcounted but takes no cross-process lock offline", async () => {
 		await using _daemon = await IsolatedDaemon.create(); // Deliberately never started.
@@ -444,10 +502,6 @@ describe("session lease bridge", () => {
 		await using daemon = await IsolatedDaemon.running();
 		using dir = TempDir.createSync("omp-lease-staged-rewrite-");
 		const manager = SessionManager.create(dir.path(), dir.path(), new FileSessionStorage());
-		const createFile = Bun.file;
-		const stagingReady = Promise.withResolvers<void>();
-		const releaseStaging = Promise.withResolvers<void>();
-		let intercepted = false;
 		try {
 			await manager.ensureOnDisk();
 			const original = manager.getSessionFile()!;
@@ -455,32 +509,9 @@ describe("session lease bridge", () => {
 			manager.appendMessage({ role: "user", content: "before", timestamp: 1 });
 			await manager.flush();
 			const originalBytes = fs.readFileSync(original);
-			vi.spyOn(Bun, "file").mockImplementation((input, options) => {
-				const file = createFile(input as string, options);
-				if (
-					intercepted ||
-					typeof input !== "string" ||
-					path.dirname(input) !== dir.path() ||
-					!input.endsWith(".tmp")
-				) {
-					return file;
-				}
-				intercepted = true;
-				const createWriter = file.writer.bind(file);
-				vi.spyOn(file, "writer").mockImplementation(writerOptions => {
-					const sink = createWriter(writerOptions);
-					const end = sink.end.bind(sink);
-					vi.spyOn(sink, "end").mockImplementation(async () => {
-						stagingReady.resolve();
-						await releaseStaging.promise;
-						return end();
-					});
-					return sink;
-				});
-				return file;
-			});
+			using staging = pauseFirstStaging(dir);
 			const rewrite = manager.rewriteEntries();
-			await stagingReady.promise;
+			await staging.ready;
 			process.kill((await daemonClient()).welcome.daemon.pid, "SIGKILL");
 			await closeDaemonClient();
 			await waitForLeaseDisconnection(id);
@@ -492,7 +523,7 @@ describe("session lease bridge", () => {
 					key: `session:${id}`,
 				}),
 			).toBe(true);
-			releaseStaging.resolve();
+			staging.release();
 			await rewrite;
 			const continuation = manager.getSessionFile()!;
 			expect(continuation).not.toBe(original);
@@ -501,7 +532,6 @@ describe("session lease bridge", () => {
 			expect(fs.existsSync(continuation)).toBe(true);
 			expect(userMessagesInJournal(continuation)).toEqual(["before"]);
 		} finally {
-			releaseStaging.resolve();
 			vi.restoreAllMocks();
 			await manager.close();
 		}
@@ -511,47 +541,19 @@ describe("session lease bridge", () => {
 		await using _daemon = await IsolatedDaemon.running();
 		using dir = TempDir.createSync("omp-lease-close-rewrite-");
 		const manager = SessionManager.create(dir.path(), dir.path(), new FileSessionStorage());
-		const createFile = Bun.file;
-		const stagingReady = Promise.withResolvers<void>();
-		const releaseStaging = Promise.withResolvers<void>();
-		let intercepted = false;
 		try {
 			await manager.ensureOnDisk();
 			const id = manager.getSessionId();
 			manager.appendMessage({ role: "user", content: "before", timestamp: 1 });
 			await manager.flush();
-			vi.spyOn(Bun, "file").mockImplementation((input, options) => {
-				const file = createFile(input as string, options);
-				if (
-					intercepted ||
-					typeof input !== "string" ||
-					path.dirname(input) !== dir.path() ||
-					!input.endsWith(".tmp")
-				) {
-					return file;
-				}
-				intercepted = true;
-				const createWriter = file.writer.bind(file);
-				vi.spyOn(file, "writer").mockImplementation(writerOptions => {
-					const sink = createWriter(writerOptions);
-					const end = sink.end.bind(sink);
-					vi.spyOn(sink, "end").mockImplementation(async () => {
-						stagingReady.resolve();
-						await releaseStaging.promise;
-						return end();
-					});
-					return sink;
-				});
-				return file;
-			});
+			using staging = pauseFirstStaging(dir);
 			const rewrite = manager.rewriteEntries();
-			await stagingReady.promise;
+			await staging.ready;
 			const closing = manager.close();
-			releaseStaging.resolve();
+			staging.release();
 			await Promise.all([rewrite, closing]);
 			expect(probeSessionLeases([id])).toEqual({ held: [], unknown: [] });
 		} finally {
-			releaseStaging.resolve();
 			vi.restoreAllMocks();
 			await manager.close();
 		}
@@ -561,10 +563,6 @@ describe("session lease bridge", () => {
 		await using daemon = await IsolatedDaemon.running();
 		using dir = TempDir.createSync("omp-lease-relocation-staged-rewrite-");
 		const manager = SessionManager.create(dir.path(), dir.path(), new FileSessionStorage());
-		const createFile = Bun.file;
-		const stagingReady = Promise.withResolvers<void>();
-		const releaseStaging = Promise.withResolvers<void>();
-		let intercepted = false;
 		try {
 			await manager.ensureOnDisk();
 			const original = manager.getSessionFile()!;
@@ -576,30 +574,7 @@ describe("session lease bridge", () => {
 			const beforeAt = peerBytes.indexOf("before");
 			expect(beforeAt).toBeGreaterThanOrEqual(0);
 			peerBytes.write("xxxxxx", beforeAt, "utf8");
-			vi.spyOn(Bun, "file").mockImplementation((input, options) => {
-				const file = createFile(input as string, options);
-				if (
-					intercepted ||
-					typeof input !== "string" ||
-					path.dirname(input) !== dir.path() ||
-					!input.endsWith(".tmp")
-				) {
-					return file;
-				}
-				intercepted = true;
-				const createWriter = file.writer.bind(file);
-				vi.spyOn(file, "writer").mockImplementation(writerOptions => {
-					const sink = createWriter(writerOptions);
-					const end = sink.end.bind(sink);
-					vi.spyOn(sink, "end").mockImplementation(async () => {
-						stagingReady.resolve();
-						await releaseStaging.promise;
-						return end();
-					});
-					return sink;
-				});
-				return file;
-			});
+			using staging = pauseFirstStaging(dir);
 			const edited = manager
 				.getBranchView()
 				.find(entry => entry.type === "message" && entry.message.role === "user");
@@ -607,7 +582,7 @@ describe("session lease bridge", () => {
 				throw new Error("missing user entry");
 			edited.message.content = "edited";
 			const rewrite = manager.rewriteEntries();
-			await stagingReady.promise;
+			await staging.ready;
 			const targetSessions = dir.join("move-target-sessions");
 			const move = manager.moveTo(dir.join("move-target-cwd"), targetSessions);
 			const moveResult = move.then(
@@ -628,7 +603,7 @@ describe("session lease bridge", () => {
 			).toBe(true);
 			fs.writeFileSync(original, peerBytes);
 			manager.appendMessage({ role: "user", content: "during", timestamp: 2 });
-			releaseStaging.resolve();
+			staging.release();
 			await rewrite;
 			const moveError = await moveResult;
 			expect(moveError).toBeInstanceOf(Error);
@@ -638,7 +613,6 @@ describe("session lease bridge", () => {
 			expect(continuation).not.toBe(original);
 			expect(userMessagesInJournal(continuation!)).toEqual(["edited", "during"]);
 		} finally {
-			releaseStaging.resolve();
 			vi.restoreAllMocks();
 			await manager.close();
 		}
@@ -699,52 +673,24 @@ describe("session lease bridge", () => {
 		await using _daemon = await IsolatedDaemon.running();
 		using dir = TempDir.createSync("omp-lease-authoritative-move-");
 		const manager = SessionManager.create(dir.path(), dir.path(), new FileSessionStorage());
-		const createFile = Bun.file;
-		const stagingReady = Promise.withResolvers<void>();
-		const releaseStaging = Promise.withResolvers<void>();
-		let intercepted = false;
 		try {
 			await manager.ensureOnDisk();
 			const original = manager.getSessionFile()!;
 			manager.appendMessage({ role: "user", content: "before", timestamp: 1 });
 			await manager.flush();
-			vi.spyOn(Bun, "file").mockImplementation((input, options) => {
-				const file = createFile(input as string, options);
-				if (
-					intercepted ||
-					typeof input !== "string" ||
-					path.dirname(input) !== dir.path() ||
-					!input.endsWith(".tmp")
-				) {
-					return file;
-				}
-				intercepted = true;
-				const createWriter = file.writer.bind(file);
-				vi.spyOn(file, "writer").mockImplementation(writerOptions => {
-					const sink = createWriter(writerOptions);
-					const end = sink.end.bind(sink);
-					vi.spyOn(sink, "end").mockImplementation(async () => {
-						stagingReady.resolve();
-						await releaseStaging.promise;
-						return end();
-					});
-					return sink;
-				});
-				return file;
-			});
+			using staging = pauseFirstStaging(dir);
 			const recovery = manager.recoverPersistenceFromCurrentState();
-			await stagingReady.promise;
+			await staging.ready;
 			const targetSessions = dir.join("authoritative-target-sessions");
 			const move = manager.moveTo(dir.join("authoritative-target-cwd"), targetSessions);
 			await waitFor(() => fs.existsSync(path.join(targetSessions, path.basename(original))), "the moved journal");
-			releaseStaging.resolve();
+			staging.release();
 			await Promise.all([recovery, move]);
 			expect(fs.existsSync(original)).toBe(false);
 			const moved = manager.getSessionFile()!;
 			expect(moved).toBe(path.join(targetSessions, path.basename(original)));
 			expect(userMessagesInJournal(moved)).toEqual(["before"]);
 		} finally {
-			releaseStaging.resolve();
 			vi.restoreAllMocks();
 			await manager.close();
 		}
@@ -754,12 +700,8 @@ describe("session lease bridge", () => {
 		await using daemon = await IsolatedDaemon.running();
 		using dir = TempDir.createSync("omp-lease-authoritative-refusal-");
 		const manager = SessionManager.create(dir.path(), dir.path(), new FileSessionStorage());
-		const createFile = Bun.file;
-		const stagingReady = Promise.withResolvers<void>();
-		const releaseStaging = Promise.withResolvers<void>();
 		const artifactStarted = Promise.withResolvers<void>();
 		const releaseArtifact = Promise.withResolvers<void>();
-		let intercepted = false;
 		try {
 			await manager.ensureOnDisk();
 			const original = manager.getSessionFile()!;
@@ -772,30 +714,7 @@ describe("session lease bridge", () => {
 			const targetSessions = dir.join("authoritative-refusal-target-sessions");
 			const moved = path.join(targetSessions, path.basename(original));
 			const newArtifacts = moved.slice(0, -".jsonl".length);
-			vi.spyOn(Bun, "file").mockImplementation((input, options) => {
-				const file = createFile(input as string, options);
-				if (
-					intercepted ||
-					typeof input !== "string" ||
-					path.dirname(input) !== dir.path() ||
-					!input.endsWith(".tmp")
-				) {
-					return file;
-				}
-				intercepted = true;
-				const createWriter = file.writer.bind(file);
-				vi.spyOn(file, "writer").mockImplementation(writerOptions => {
-					const sink = createWriter(writerOptions);
-					const end = sink.end.bind(sink);
-					vi.spyOn(sink, "end").mockImplementation(async () => {
-						stagingReady.resolve();
-						await releaseStaging.promise;
-						return end();
-					});
-					return sink;
-				});
-				return file;
-			});
+			using staging = pauseFirstStaging(dir);
 			const renameFile = fs.promises.rename;
 			vi.spyOn(fs.promises, "rename").mockImplementation(async (source, destination) => {
 				if (source === oldArtifacts && destination === newArtifacts) {
@@ -811,7 +730,7 @@ describe("session lease bridge", () => {
 				() => undefined,
 				(error: unknown) => error,
 			);
-			await stagingReady.promise;
+			await staging.ready;
 			const move = manager.moveTo(dir.join("authoritative-refusal-cwd"), targetSessions);
 			const moveResult = move.then(
 				() => undefined,
@@ -833,8 +752,10 @@ describe("session lease bridge", () => {
 				() => localLeaseBinding(getSessionsDir(), `session:${id}`) === "lost",
 				"the victim to observe the peer claim",
 			);
-			releaseStaging.resolve();
-			await new Promise<void>(resolve => setImmediate(resolve));
+			staging.release();
+			const turn = Promise.withResolvers<void>();
+			setImmediate(turn.resolve);
+			await turn.promise;
 			releaseArtifact.resolve();
 			const [recoveryError, moveError] = await Promise.all([recovery, moveResult]);
 			expect(recoveryError).toBeUndefined();
@@ -844,7 +765,6 @@ describe("session lease bridge", () => {
 			expect(manager.getHeader()?.continuationOf).toBe(id);
 			expect(userMessagesInJournal(journal)).toEqual(["before"]);
 		} finally {
-			releaseStaging.resolve();
 			releaseArtifact.resolve();
 			vi.restoreAllMocks();
 			await manager.close();
@@ -855,39 +775,12 @@ describe("session lease bridge", () => {
 		await using daemon = await IsolatedDaemon.running();
 		using dir = TempDir.createSync("omp-lease-first-publish-move-");
 		const manager = SessionManager.create(dir.path(), dir.path(), new FileSessionStorage());
-		const createFile = Bun.file;
-		const stagingReady = Promise.withResolvers<void>();
-		const releaseStaging = Promise.withResolvers<void>();
-		let intercepted = false;
 		try {
 			const id = manager.getSessionId();
 			const original = manager.getSessionFile()!;
-			vi.spyOn(Bun, "file").mockImplementation((input, options) => {
-				const file = createFile(input as string, options);
-				if (
-					intercepted ||
-					typeof input !== "string" ||
-					path.dirname(input) !== dir.path() ||
-					!input.endsWith(".tmp")
-				) {
-					return file;
-				}
-				intercepted = true;
-				const createWriter = file.writer.bind(file);
-				vi.spyOn(file, "writer").mockImplementation(writerOptions => {
-					const sink = createWriter(writerOptions);
-					const end = sink.end.bind(sink);
-					vi.spyOn(sink, "end").mockImplementation(async () => {
-						stagingReady.resolve();
-						await releaseStaging.promise;
-						return end();
-					});
-					return sink;
-				});
-				return file;
-			});
+			using staging = pauseFirstStaging(dir);
 			const ensure = manager.ensureOnDisk();
-			await stagingReady.promise;
+			await staging.ready;
 			const move = manager.moveTo(dir.join("first-publish-cwd"), dir.join("first-publish-sessions"));
 			await waitFor(() => fs.existsSync(dir.join("first-publish-sessions")), "relocation target creation");
 			process.kill((await daemonClient()).welcome.daemon.pid, "SIGKILL");
@@ -901,14 +794,13 @@ describe("session lease bridge", () => {
 					key: `session:${id}`,
 				}),
 			).toBe(true);
-			releaseStaging.resolve();
+			staging.release();
 			await Promise.all([ensure, move]);
 			const journal = manager.getSessionFile()!;
 			expect(journal).not.toBe(original);
 			expect(fs.existsSync(journal)).toBe(true);
 			expect(manager.getHeader()?.continuationOf).toBe(id);
 		} finally {
-			releaseStaging.resolve();
 			vi.restoreAllMocks();
 			await manager.close();
 		}
@@ -920,7 +812,7 @@ describe("session lease bridge", () => {
 		const manager = SessionManager.create(dir.path(), dir.path(), new FileSessionStorage());
 		const readStarted = Promise.withResolvers<void>();
 		const releaseRead = Promise.withResolvers<void>();
-		let foreignOwner: Awaited<ReturnType<typeof owner>> | undefined;
+		let foreignOwner: Bun.Subprocess<"pipe", "pipe", "pipe"> | undefined;
 		try {
 			await manager.ensureOnDisk();
 			const original = manager.getSessionFile()!;

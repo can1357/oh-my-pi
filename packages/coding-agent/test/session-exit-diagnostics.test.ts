@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, vi } from "bun:test";
 import { IsolatedDaemon, waitFor } from "./fixtures/daemon-harness";
 import * as fs from "node:fs";
 import * as path from "node:path";
@@ -201,6 +201,91 @@ describe("session exit diagnostics", () => {
 				.some(entry => entry.type === "custom" && entry.customType === SESSION_EXIT_CUSTOM_TYPE),
 		).toBe(false);
 	});
+
+	async function persistedReaderSession() {
+		const { dir, modelRegistry } = await setup("pi-reader-session-exit-");
+		const creator = SessionManager.create(dir.path(), dir.path());
+		try {
+			creator.appendMessage({ role: "user", content: "inspect the file", timestamp: Date.now() });
+			creator.appendMessage({ ...pendingAssistant, content: [{ type: "text", text: "done" }], stopReason: "stop" });
+			await creator.flush();
+		} finally {
+			await creator.close();
+		}
+		const file = creator.getSessionFile();
+		if (!file) throw new Error("Expected a persisted session file");
+		return { dir, modelRegistry, file, id: creator.getSessionId() };
+	}
+
+	it("reserves a free session against peer claims until the reader writes its exit marker in place", async () => {
+		await using _daemon = await IsolatedDaemon.running();
+		const { dir, modelRegistry, file } = await persistedReaderSession();
+		const peer = await daemonClient();
+		const storage = new FileSessionStorage();
+		const reader = await SessionManager.open(file, dir.path(), storage, { suppressBreadcrumb: true });
+		try {
+			createSession(reader, modelRegistry);
+			const id = reader.getSessionId();
+			const profile = getSessionsDir();
+			const lease = { profile, key: `session:${id}` };
+			expect(await peer.call<boolean[]>(SESSION_LEASES_KIND, "probe", { profile, ids: [id] })).toEqual([false]);
+			expect(reader.isOwnedElsewhere()).toBe(false);
+			const granted = await peer.call<boolean>(SESSION_LEASES_KIND, "claim", lease);
+			if (granted) await peer.call(SESSION_LEASES_KIND, "release", lease);
+			expect(granted).toBe(false);
+		} finally {
+			if (session) await session.dispose();
+			else await reader.close();
+			session = undefined;
+		}
+
+		expect(reader.getSessionFile()).toBe(file);
+		expect(storage.listFilesSync(dir.path(), "*.jsonl")).toEqual([file]);
+		expect(await readPersistedExit(reader, dir)).toMatchObject({ reason: "dispose" });
+	}, 30_000);
+
+	function checkOwnershipWithStalledClaim(reader: SessionManager): boolean {
+		const wait = vi.spyOn(Atomics, "wait").mockReturnValueOnce("timed-out");
+		try {
+			const ownedElsewhere = reader.isOwnedElsewhere();
+			expect(wait).toHaveBeenCalled();
+			return ownedElsewhere;
+		} finally {
+			wait.mockRestore();
+		}
+	}
+
+	it("skips the reader exit marker when its first claim times out on a peer-owned session", async () => {
+		await using _daemon = await IsolatedDaemon.running();
+		const { dir, modelRegistry, file, id } = await persistedReaderSession();
+		const original = fs.readFileSync(file);
+		const peer = await daemonClient();
+		const lease = { profile: getSessionsDir(), key: `session:${id}` };
+		expect(await peer.call<boolean>(SESSION_LEASES_KIND, "claim", lease)).toBe(true);
+		try {
+			const storage = new FileSessionStorage();
+			const reader = await SessionManager.open(file, dir.path(), storage, { suppressBreadcrumb: true });
+			let readerExit = false;
+			let ownedElsewhere: boolean;
+			try {
+				reader.onEntryAppended = entry => {
+					if (entry.type === "custom" && entry.customType === SESSION_EXIT_CUSTOM_TYPE) readerExit = true;
+				};
+				createSession(reader, modelRegistry);
+				ownedElsewhere = checkOwnershipWithStalledClaim(reader);
+			} finally {
+				if (session) await session.dispose();
+				else await reader.close();
+				session = undefined;
+			}
+			expect(ownedElsewhere).toBe(true);
+			expect(readerExit).toBe(false);
+			expect(fs.readFileSync(file)).toEqual(original);
+			expect(storage.listFilesSync(dir.path(), "*.jsonl")).toEqual([file]);
+		} finally {
+			await peer.call(SESSION_LEASES_KIND, "release", lease);
+		}
+	}, 30_000);
 
 	it("does not fork a session another live process owns when this process only loaded it", async () => {
 		await using _daemon = await IsolatedDaemon.running();

@@ -12,8 +12,8 @@ import {
 	claimLease,
 	type LeaseHandle,
 	localLeaseBinding,
-	localLeaseReconnecting,
 	localLeaseHeld,
+	localLeaseUnconfirmed,
 	probeSessionLeases,
 	sessionLeaseFileVerified,
 	updateSessionOwner,
@@ -281,10 +281,9 @@ export interface SessionStorage {
 	 * Whether this realm still holds `sessionId`'s claim at `sessionPath` (see
 	 * `claimSession`), re-enrolling a lost lease when a daemon is reachable;
 	 * `false` when enrollment fails or when an offline lease's journal names
-	 * another session. With `requireConfirmed`, a lease disconnected from its
-	 * daemon is not ownership until enrollment confirms it again; a lease that
-	 * was offline from the start still counts because its first enrollment was
-	 * attempted synchronously above.
+	 * another session. When confirmation is required, a lost connection or an
+	 * unanswered claim requires confirmation from the original daemon endpoint.
+	 * A local claim made without a daemon still counts.
 	 */
 	hasSessionClaim?(sessionId: string, sessionPath: string, options?: { requireConfirmed?: boolean }): boolean;
 	/** Refresh a held writer's location (including a draft without a journal) in the move broker. */
@@ -1145,7 +1144,7 @@ export class FileSessionStorage implements SessionStorage {
 		const key = `session:${sessionId}`;
 		const binding = localLeaseBinding(profile, key);
 		if (binding === "lost") return false;
-		if (options?.requireConfirmed && binding === "offline" && localLeaseReconnecting(profile, key)) return false;
+		if (options?.requireConfirmed && binding === "offline" && localLeaseUnconfirmed(profile, key)) return false;
 		if (binding === "live") return true;
 		const onDisk = readSessionHeaderIdSync(sessionPath);
 		const matches = onDisk === undefined || onDisk === sessionId;
