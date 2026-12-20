@@ -24,7 +24,7 @@ export interface EvalToolDescriptionOptions {
 	/** Enabled preludes; each becomes a `help://eval/<name>` doc topic. */
 	preludes?: readonly Pick<
 		EvalPreludeDefinition,
-		"name" | "documentation" | "summary" | "firstCallDocumentation" | "hasFirstCallGuide"
+		"name" | "documentation" | "summary" | "firstCallDocumentation" | "hasFirstCallGuide" | "topics"
 	>[];
 	/** The session can send first-call guides; without it such a prelude is listed as read-first. */
 	firstCallGuides?: boolean;
@@ -74,6 +74,11 @@ export function getEvalDocTopics(options: EvalToolDescriptionOptions = {}): Reco
 	for (const prelude of options.preludes ?? []) {
 		const doc = prelude.documentation.trim();
 		if (doc) topics[prelude.name] = doc;
+		const extra = prelude.topics;
+		for (const key in extra) {
+			const sub = extra[key].trim();
+			if (sub) topics[`${prelude.name}.${key}`] = sub;
+		}
 	}
 	return topics;
 }
