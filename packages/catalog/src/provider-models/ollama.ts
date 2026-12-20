@@ -138,7 +138,7 @@ export function ollamaCloudModelManagerOptions(
 			}
 			const payload = (await response.json()) as { models?: OllamaTagEntry[] };
 			const entries = payload.models ?? [];
-			// `/api/show` takes the id the endpoint listed; the row maps by its bare id.
+			// `/api/show` takes the id the endpoint listed, which also names the row.
 			const listings = await Promise.all(
 				entries.map(async entry => {
 					const listedId = entry.model ?? entry.name;
@@ -158,7 +158,7 @@ export function ollamaCloudModelManagerOptions(
 			for (const listing of listings) {
 				if (!listing) continue;
 				const { entry, metadata } = listing;
-				roster.add(listing.listedId, (id, listedId, unnamedName) => {
+				roster.add(listing.listedId, id => {
 					const reference = resolveReference(id);
 					const providerReference = getProviderReferences().get(id);
 					const capabilities = metadata?.capabilities;
@@ -187,9 +187,7 @@ export function ollamaCloudModelManagerOptions(
 						: ((reference?.input as Array<"text" | "image"> | undefined) ?? (["text"] as Array<"text">));
 					const listedName = listingName(entry.name);
 					const resolvedName =
-						listedName !== undefined && listedName !== listedId
-							? listedName
-							: (reference?.name ?? unnamedName ?? id);
+						listedName !== undefined && listedName !== id ? listedName : (reference?.name ?? id);
 					return {
 						id,
 						name: resolvedName,

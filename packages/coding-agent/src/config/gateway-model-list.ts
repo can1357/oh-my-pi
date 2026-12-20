@@ -17,7 +17,7 @@ import {
 	DEFAULT_OPENAI_COMPATIBLE_DISCOVERY_TIMEOUT_MS,
 	withOpenAICompatibleDiscoveryTimeout,
 } from "@oh-my-pi/pi-catalog/discovery/openai-compatible";
-import { ListingRoster } from "@oh-my-pi/pi-catalog/discovery/own-prefix";
+import { ListingRoster, providerLocalId } from "@oh-my-pi/pi-catalog/discovery/own-prefix";
 import { getBundledModel, type getBundledModels } from "@oh-my-pi/pi-catalog/models";
 import { type OwnFields, withEndpointDescription } from "@oh-my-pi/pi-catalog/provider-models/advertised-reasoning";
 import { listRequestCredentials } from "@oh-my-pi/pi-catalog/provider-models/list-credentials";
@@ -82,8 +82,9 @@ export async function fetchGatewayModelList(request: GatewayModelListRequest): P
 	const roster = new ListingRoster<Api>(providerId, "last", true, request.baseUrl);
 	for (const entry of entries) {
 		if (!isRecord(entry) || typeof entry.id !== "string" || entry.id.length === 0) continue;
-		roster.add(entry.id, (id, listedId) =>
-			ownsGatewayListing(providerId, listedId) && isGatewayChatListing(providerId, id, entry.mode)
+		roster.add(entry.id, id =>
+			ownsGatewayListing(providerId, id) &&
+			isGatewayChatListing(providerId, providerLocalId(providerId, id), entry.mode)
 				? gatewayRow(entry, { id, api, providerId, baseUrl: request.baseUrl })
 				: null,
 		);
@@ -124,20 +125,17 @@ function isGatewayChatListing(providerId: string, id: string, mode: unknown): bo
 }
 
 /**
- * One chat row: a bundled id takes its catalog name, reasoning, input, cost and limits; another id
- * is named by its id and takes no reasoning, text input, no price and no limits. The context window
- * comes from `max_input_tokens`, else `context_length`, the output limit from `max_output_tokens`,
- * each only when it is a positive number; a limit the entry leaves out stays the catalog's, also for
- * a Google `vertex_ai/…` id, which the catalog names without its prefix.
+ * One chat row, named by the id the gateway listed: a bundled id takes its catalog name,
+ * reasoning, input, cost and limits; another id is named by its id and takes no reasoning, text
+ * input, no price and no limits. The context window comes from `max_input_tokens`, else
+ * `context_length`, the output limit from `max_output_tokens`, each only when it is a positive
+ * number; a limit the entry leaves out stays the catalog's.
  */
 function gatewayRow(
 	entry: Record<string, unknown>,
 	row: { id: string; api: Api; providerId: string; baseUrl: string },
 ): ModelSpec<Api> {
-	// Google's `vertex_ai/…` entries keep their listed id; the catalog names the model without it.
-	const catalogId =
-		row.providerId === "google" && row.id.startsWith("vertex_ai/") ? row.id.slice("vertex_ai/".length) : row.id;
-	const bundled = getBundledModel(row.providerId as GeneratedProvider, catalogId) as Model<Api> | undefined;
+	const bundled = getBundledModel(row.providerId as GeneratedProvider, row.id) as Model<Api> | undefined;
 	const spec: ModelSpec<Api> = {
 		id: row.id,
 		name: bundled?.name ?? row.id,

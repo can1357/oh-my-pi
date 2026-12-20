@@ -33,7 +33,6 @@
  * generator, and the model-manager merge point.
  */
 import { buildModel } from "../build";
-import { isListedUnderOwnPrefix, isSentUnderOwnPrefix } from "../discovery/listed-wire-id";
 import { Effort, STANDARD_EFFORTS } from "../effort";
 import type { Api, Model, ModelSpec, Provider, ThinkingConfig } from "../types";
 import { resolveModelPolicy } from "./resolve";
@@ -843,11 +842,6 @@ function reconcileCursorMaxMode<TSpec extends VariantSpecLike>(spec: TSpec, memb
 	};
 }
 
-/** The id a family member is sent under: its wire id when discovery listed it under its provider's prefix. */
-function memberWireId(spec: VariantSpecLike | undefined, id: string): string {
-	return spec !== undefined && isSentUnderOwnPrefix(spec) ? (spec.requestModelId ?? id) : id;
-}
-
 /**
  * Collapse every family in `table` found in `specs`. Non-member specs pass
  * through verbatim (by reference), order preserved; the collapsed spec
@@ -877,8 +871,7 @@ function collapseWithTable<TSpec extends VariantSpecLike>(
 		const existing = byId.get(family.id);
 		const existingCollapsed =
 			existing !== undefined &&
-			((existing.requestModelId !== undefined && !isListedUnderOwnPrefix(existing)) ||
-				existing.thinking?.effortRouting !== undefined);
+			(existing.requestModelId !== undefined || existing.thinking?.effortRouting !== undefined);
 		const reconciled =
 			existing !== undefined && existingCollapsed && retired !== undefined
 				? reconcileRetiredRouting(existing, family, retired)
@@ -938,7 +931,7 @@ function collapseWithTable<TSpec extends VariantSpecLike>(
 			const preserveAbsentEffort =
 				target !== undefined && effort !== "off" && family.preserveAbsentEffortRoutes === true;
 			if (target !== undefined && (targetPresent || preserveAbsentEffort) && !retired?.has(target)) {
-				routing[effort] = memberWireId(byId.get(target), target);
+				routing[effort] = target;
 				hasRouting = true;
 				if (effort !== "off") hasEffortRoute = true;
 				if (!targetPresent && effort !== "off") usedAbsentEffortRoute = true;
@@ -992,9 +985,8 @@ function collapseWithTable<TSpec extends VariantSpecLike>(
 			!retired?.has(family.defaultMember)
 				? family.defaultMember
 				: undefined;
-		const defaultMember = preferredDefault ?? rawPresent.find(id => !retired?.has(id)) ?? rawPresent[0];
-		if (defaultMember === undefined) continue;
-		const defaultWireId = memberWireId(byId.get(defaultMember), defaultMember);
+		const defaultWireId = preferredDefault ?? rawPresent.find(id => !retired?.has(id)) ?? rawPresent[0];
+		if (defaultWireId === undefined) continue;
 		if (defaultWireId === family.id) {
 			if (usedAbsentEffortRoute) {
 				collapsed.requestModelId = defaultWireId;

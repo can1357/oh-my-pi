@@ -92,11 +92,6 @@ export interface OpenAICompatibleModelMapperContext<TApi extends Api> {
 	api: TApi;
 	provider: Provider;
 	baseUrl: string;
-	/**
-	 * The id the endpoint listed for this entry. It differs from the entry's id when the
-	 * listing carries the provider's own prefix: the mapper then sees the bare id.
-	 */
-	listedId: string;
 }
 
 /**
@@ -256,21 +251,20 @@ export async function fetchOpenAICompatibleModels<TApi extends Api>(
 		entries.push(...pageEntries);
 	}
 
-	const context: Omit<OpenAICompatibleModelMapperContext<TApi>, "listedId"> = {
+	const context: OpenAICompatibleModelMapperContext<TApi> = {
 		api: options.api,
 		provider: options.provider,
 		baseUrl,
 	};
 
 	const roster = new ListingRoster<TApi>(options.provider, "last", options.roster === true, baseUrl);
-	for (const listed of entries) {
-		roster.add(listed.id, (id, listedId, unnamedName) => {
-			const entry = id === listed.id ? listed : { ...listed, id };
+	for (const entry of entries) {
+		roster.add(entry.id, () => {
 			const reasoning: unknown = Reflect.get(entry, "reasoning");
 			const supportsReasoning: unknown = Reflect.get(entry, "supports_reasoning");
 			const defaults: ModelSpec<TApi> = {
 				id: entry.id,
-				name: listingName(entry.name) ?? unnamedName ?? entry.id,
+				name: listingName(entry.name) ?? entry.id,
 				api: options.api,
 				provider: options.provider,
 				baseUrl,
@@ -288,7 +282,7 @@ export async function fetchOpenAICompatibleModels<TApi extends Api>(
 
 			// `mapModel` returning null skips the entry (documented contract); only a
 			// missing mapper falls back to the defaults.
-			const mapped = options.mapModel ? options.mapModel(entry, defaults, { ...context, listedId }) : defaults;
+			const mapped = options.mapModel ? options.mapModel(entry, defaults, context) : defaults;
 			if (!mapped || typeof mapped.id !== "string" || mapped.id.length === 0) return null;
 			return options.filterModel && !options.filterModel(entry, mapped) ? null : mapped;
 		});

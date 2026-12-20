@@ -628,15 +628,13 @@ export async function resolveProviderModels<TApi extends Api = Api, TModelsDevPa
 
 /**
  * Materialized discovery rows plus provenance captured from their specs: a kind present
- * before policy can supply a KDL kind, and a row its listing left unnamed (`unnamedListing`),
- * which `buildModel` does not carry.
+ * before policy can supply a KDL kind.
  */
 type DiscoveredModelSet<TApi extends Api> = DiscoveredProvenance<TApi> & { models: Model<TApi>[] };
 
 /** What a discovery source said about its rows beyond the rows themselves. */
 interface DiscoveredProvenance<TApi extends Api> {
 	explicitKindModels: ReadonlySet<Model<TApi>>;
-	unnamedModels: ReadonlySet<Model<TApi>>;
 }
 
 async function fetchModelsDev<TApi extends Api, TModelsDevPayload>(
@@ -780,15 +778,7 @@ async function mergeDynamicModels<TApi extends Api>(
 			if (takesWireIds) merged.set(dynamicModel.id, sentAsListed(existingModel, dynamicModel));
 			return;
 		}
-		merged.set(
-			dynamicModel.id,
-			mergeDynamicModel(
-				existingModel,
-				dynamicModel,
-				authority,
-				provenance?.unnamedModels.has(dynamicModel) === true,
-			),
-		);
+		merged.set(dynamicModel.id, mergeDynamicModel(existingModel, dynamicModel, authority));
 	});
 	return Array.from(merged.values());
 }
@@ -898,15 +888,11 @@ function staticFingerprintForHash(hash: string, policy: StaticFingerprintPolicy)
 	return `${MODEL_CACHE_FINGERPRINT_VERSION}${policyKey}:${hash}`;
 }
 
-/**
- * `dynamicModel` laid over `existingModel`. `unnamed`: the dynamic row's listing left it unnamed,
- * so it carries its listed id as its name only until the existing row names it.
- */
+/** `dynamicModel` laid over `existingModel`. */
 function mergeDynamicModel<TApi extends Api>(
 	existingModel: Model<TApi>,
 	dynamicModel: Model<TApi>,
 	authority: DynamicMergeAuthority,
-	unnamed: boolean,
 ): Model<TApi> {
 	// When discovery resolves the same model id to a different endpoint (e.g.
 	// a GitHub Copilot business/enterprise host), the bundled reference's
@@ -920,7 +906,8 @@ function mergeDynamicModel<TApi extends Api>(
 	// images to a now text-only route.
 	const endpointChanged = existingModel.baseUrl !== dynamicModel.baseUrl;
 	// `"described"` replaces the fallback's input only where the row's endpoint described it. A
-	// description names text and image only, so the fallback's audio support merges in there.
+	// description that names no audio replaces the fallback's audio support, as it does for text
+	// and image: an endpoint that lists audio states it (`advertised-reasoning.ts`, `{ audio: true }`).
 	const describedInput = authority.input === "described" ? dynamicModel.endpointDescription?.input : undefined;
 	const dynamicInputAuthoritative = authority.input !== "described" && (endpointChanged || authority.input);
 	const supportsImage =
@@ -1006,7 +993,7 @@ function mergeDynamicModel<TApi extends Api>(
 		...dynamicModel,
 		name:
 			authority.staticNames?.get(dynamicModel.id) ??
-			(unnamed ? existingModel.name : preferDiscoveryName(dynamicModel.name, existingModel.name, dynamicModel.id)),
+			preferDiscoveryName(dynamicModel.name, existingModel.name, dynamicModel.id),
 		reasoning,
 		// `buildModel` re-derives a provisional ladder from the merged evidence;
 		// carried over, it would erase that evidence (see `resolveModelPolicy`).
@@ -1091,9 +1078,8 @@ function preferDiscoveryLimit(discoveryLimit: number | null, fallbackLimit: numb
 async function buildDiscoveredModelSpecs<TApi extends Api>(values: unknown): Promise<DiscoveredModelSet<TApi>> {
 	const models: Model<TApi>[] = [];
 	const explicitKindModels = new Set<Model<TApi>>();
-	const unnamedModels = new Set<Model<TApi>>();
 	if (!Array.isArray(values)) {
-		return { models, explicitKindModels, unnamedModels };
+		return { models, explicitKindModels };
 	}
 	const failures: unknown[] = [];
 	await forEachInSlices<unknown>(values, value => {
@@ -1113,10 +1099,9 @@ async function buildDiscoveredModelSpecs<TApi extends Api>(values: unknown): Pro
 		}
 		models.push(model);
 		if (item.kind !== undefined) explicitKindModels.add(model);
-		if (item.unnamedListing === true) unnamedModels.add(model);
 	});
 	if (models.length === 0 && failures.length > 0) throw failures[0];
-	return { models, explicitKindModels, unnamedModels };
+	return { models, explicitKindModels };
 }
 
 /** Finite rates; 0 and negatives stay valid. */

@@ -711,12 +711,14 @@ this list:
 - The cache row is named by the configured key reference. A runtime key (`--api-key`,
   `keys.setRuntime`) is sent with the list request, and its list is used for the session but never
   stored in the configured key's row.
-- A running session asks the endpoint again 30 minutes after each online refresh, and updates the
-  active model in place when its description changed. The cached list is fresh for 30 minutes.
+- The endpoint is asked again 30 minutes after each online refresh, and the cached list is fresh for
+  30 minutes. A running session keeps the address, headers, wire id and output ceiling its model
+  had when it started: a later list applies at its next model pick, or at a restart.
 - Changing the provider's `baseUrl` or key, at runtime or in models.yml, drops the old endpoint's
   list at once; a discovery still in flight for the old endpoint sends no further request, and
-  neither lands nor stores its list. The catalog is offered until the new endpoint answers. An
-  active model the new endpoint has not listed yet moves to the new address with the provider.
+  neither lands nor stores its list. The catalog is offered until the new endpoint answers. A
+  session already running keeps the address and key its model was picked with, and takes the new
+  ones at its next model pick, or at a restart.
 
 A provider is at another endpoint when the origin of its `baseUrl` (scheme, host and port) is
 not that of its vendor's default discovery address, bundled models or `endpoint-hosts`. Nothing
@@ -746,8 +748,8 @@ that address. It lists from that protocol's own model list API (Anthropic's
 `GET {baseUrl}/v1/models` with its key headers, OpenAI's `GET {baseUrl}/models`, Gemini's native
 `GET {baseUrl}/models`), offers the models listed there, takes the endpoint's description of
 each one by the table above, and fills the rest from the catalog for an id it knows. Its list is
-fresh for 30 minutes, and a running session asks the endpoint again 30 minutes after each online
-refresh and updates the active model in place, as for a built-in provider at another endpoint:
+fresh for 30 minutes, and the endpoint is asked again 30 minutes after each online refresh, as for
+a built-in provider at another endpoint:
 
 ```yaml
 providers:
@@ -784,10 +786,13 @@ providers:
   its mode is `responses`, or `chat` for an id the OpenAI catalog bundles, an id the Responses name
   rule recognises, or exactly `chat-latest`. An entry with another mode (`embedding`, `realtime`,
   `rerank`) or none is not offered.
-- **Whose entry.** An entry under the provider's own prefix (`openai/gpt-6.3-astra`) is offered
-  under its bare id and sent under the listed id. Google also takes `vertex_ai/` entries, under
-  their listed id. An entry under another prefix (`team-a/`) is not the provider's.
-  A bare entry is the provider's when its catalog lists the id or the id's model family.
+- **Whose entry.** An entry under the provider's own prefix (`openai/gpt-6.3-astra`) is the
+  provider's, and is offered and sent under that listed id; the catalog's own entry stays available
+  by its exact name (`gpt-6.3-astra`). Whether it is a chat model is read from its id without the
+  prefix, but it is a model of its own: it takes no name, reasoning, limit or price from the catalog
+  entry. Google also takes `vertex_ai/` entries, under their listed id. An entry under another
+  prefix (`team-a/`) is not the provider's. A bare entry is the provider's when its catalog lists the
+  id or the id's model family.
 - **The rows.** Each model uses the provider's gateway API: `anthropic-messages`,
   `openai-responses`, or `openai-completions` for Google, also where an `api: openai-completions`
   scopes the `baseUrl`: the gateway's list decides every Google model. A model the catalog
@@ -871,30 +876,26 @@ model, a new id) is kept as well. A provider whose manager defines its own cache
 its full roster. Configure a custom provider with `discovery.type: proxy` or `openai-models-list`
 when an aggregate proxy roster is intentional.
 
-Each discovered model is sent only under ids its endpoint lists. A model listed under the provider's
-own prefix (`openai/gpt-6.3-astra`) appears under its bare id and is sent under the listed id. A
-name the listing gives replaces the catalog's name, except a name that is empty, blank or only the
-model's bare id: an empty or blank name is no name, and a bare-id name yields to the catalog's or
-models.dev's name. So a catalog model keeps its catalog name when its listing gives no name or only
-its bare id. A few providers keep the catalog's name whatever the listing says: OpenAI Codex
-(`keep-bundled-names`), CoralBricks and DeepInfra, which name a catalog model from the catalog,
-Alibaba Token Plan, which offers its catalog row as it is, xAI OAuth for its curated models, and
-Cline Pass for its subscription models. CoreWeave and GitHub Copilot follow the rule for catalog
-models too: CoreWeave offers the catalog models its endpoint lists from that listing, and GitHub
-Copilot merges a model's prefixed listing into its catalog row. A model outside the catalog listed
-only under the provider's prefix, with no name, takes its listed id at a built-in provider at
-another endpoint ([A built-in provider at another
-endpoint](#a-built-in-provider-at-another-endpoint)), where
-Anthropic first takes models.dev's name; another provider, such as GitHub Copilot, takes
-models.dev's name, and with no models.dev entry it is the listed id. A bare listing that nothing
-names, or a model listed both ways, takes models.dev's name where the provider's discovery reads
-models.dev and keeps its id where it does not. An
-effort variant or an alias's target goes out as the endpoint lists it; an effort whose variant the
+Each discovered model is sent only under ids its endpoint lists. A model the endpoint lists under
+its own prefix is offered under that id; the catalog's own entry stays available by its exact name.
+Such a listing (`openai/gpt-6.3-astra`) is a model of its own, sent under the listed id: it takes no
+name, limit, price or reasoning from the catalog entry of its bare id (`gpt-6.3-astra`), and with no
+name of its own it is named by its listed id. A name the listing gives replaces the catalog's name,
+except a name that is empty, blank or only the model's id: an empty or blank name is no name, and a
+name that is only the id yields to the catalog's or models.dev's name. So a catalog model keeps its
+catalog name when its listing gives no name or only its id. A few providers keep the catalog's name
+whatever the listing says: OpenAI Codex (`keep-bundled-names`), CoralBricks and DeepInfra, which
+name a catalog model from the catalog, Alibaba Token Plan, which offers its catalog row as it is, xAI
+OAuth for its curated models, and Cline Pass for its subscription models. CoreWeave and GitHub
+Copilot follow the rule for catalog models too: CoreWeave offers the catalog models its endpoint
+lists from that listing. A bare listing that nothing names takes models.dev's name where the
+provider's discovery reads models.dev and keeps its id where it does not. An effort variant or an
+alias's target goes out only under the exact id the endpoint lists; an effort whose variant the
 endpoint does not list is not offered, and an alias whose target it does not list is not offered.
 When that list is the provider's roster ([A built-in provider at another
-endpoint](#a-built-in-provider-at-another-endpoint)), an alias it lists without its target is the
-endpoint's own model: it is offered and sent under the id it was listed by (`gpt-5.6-sol-pro`),
-never under the unlisted target.
+endpoint](#a-built-in-provider-at-another-endpoint)), an alias it lists without its target is offered
+and sent under its authored target (`gpt-5.6-sol-pro` sends `gpt-5.6-sol`): a gateway can serve a
+target it does not list.
 A proxy can serve an authored seed such as the Decisions judge by listing its request target
 (`gpt-6-luna` or `openai/gpt-6-luna`), without listing the local selector `gpt-6-luna-decisions`.
 If the URL override applies only to a particular API, only seeds using that API need a proxy

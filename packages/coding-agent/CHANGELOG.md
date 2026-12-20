@@ -24,6 +24,11 @@
 - Removing a `modelOverrides` entry from a provider that discovers its models gives back the endpoint's values at the next start ([#22819](https://github.com/can1357/oh-my-pi/pull/22819) by [@sjawhar](https://github.com/sjawhar)).
 - `modelOverrides` limits and `input` survive `registerProvider`, `modifyModels` and Bedrock guardrail settings ([#22819](https://github.com/can1357/oh-my-pi/pull/22819) by [@sjawhar](https://github.com/sjawhar)).
 - An Ollama entry with a key, or logged in with `/login ollama`, sends the key with its model list requests ([#22819](https://github.com/can1357/oh-my-pi/pull/22819) by [@sjawhar](https://github.com/sjawhar)).
+- A model list that lands after a session started no longer changes that session's next request: it keeps the address, headers, wire id and output ceiling its model was picked with, and takes a newer list at its next model pick or at a restart ([#22819](https://github.com/can1357/oh-my-pi/pull/22819) by [@sjawhar](https://github.com/sjawhar)).
+- A model list request carries only the headers configured for the address it goes to, and a redirect to another origin carries neither those headers nor any credential ([#22819](https://github.com/can1357/oh-my-pi/pull/22819) by [@sjawhar](https://github.com/sjawhar)).
+- A provider at another endpoint offers its bundled models, judges included, until that endpoint's list lands; once a list lands, the list decides ([#22819](https://github.com/can1357/oh-my-pi/pull/22819) by [@sjawhar](https://github.com/sjawhar)).
+- A model list fetched with a runtime key (`--api-key`, `keys.setRuntime`) serves the session only: it is never stored, it no longer filters what the provider offers, and it carries no roster authority. An empty `--api-key` is not a runtime key ([#22819](https://github.com/can1357/oh-my-pi/pull/22819) by [@sjawhar](https://github.com/sjawhar)).
+- A worker that receives a model through the registry mirror keeps that model's recorded output cap, so widening its context window there gives the cap back, as it does for the session that owns the registry ([#22819](https://github.com/can1357/oh-my-pi/pull/22819) by [@sjawhar](https://github.com/sjawhar)).
 
 ## [19.8.6] - 2026-12-20
 

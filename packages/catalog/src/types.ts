@@ -2127,14 +2127,6 @@ export interface ModelSpec<TApi extends Api = Api> extends Omit<
 	reasoning?: boolean;
 	/** Sparse compatibility overrides; resolved into `Model.compat` by `buildModel`. */
 	compat?: CompatConfigOf<TApi>;
-	/**
-	 * Discovery's record that the endpoint listed this row under its provider's own prefix and
-	 * that neither the listing nor the mapper named it, so it carries the listed id as its name.
-	 * The model manager reads it before it builds the row and lets a catalog or models.dev
-	 * row's name replace that one; a built-in provider at another endpoint drops it, so the
-	 * listed id stands. `buildModel` never carries it into a `Model`.
-	 */
-	unnamedListing?: boolean;
 }
 
 /**

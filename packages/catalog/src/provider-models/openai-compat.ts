@@ -24,11 +24,10 @@ import {
 	type OpenAICompatibleModelRecord,
 	withOpenAICompatibleDiscoveryTimeout,
 } from "../discovery/openai-compatible";
-import { isListedUnderOwnPrefix, isSentUnderOwnPrefix } from "../discovery/listed-wire-id";
 import {
 	ListingRoster,
 	listingName,
-	listingRowName,
+	providerLocalId,
 	seedsSentToEndpoint,
 	seedsServedAt,
 	vendorSeedIds,
@@ -842,12 +841,13 @@ function createOpenAICompatibleModelManagerOptions<TApi extends Api>({
 		// task this provider runs (its KDL `kind-apis`) is kept past the chat id
 		// filter and takes that kind and runner API, and the endpoint's own
 		// description of a row outranks what the mapper took from the catalog. A
-		// listed id whose own catalog row is a task (OpenAI's `text-embedding-3-small`)
-		// keeps that row's kind and runner though its list row names no output, so
-		// the model manager merges it as that kind, with the endpoint's limits. A
-		// row's own declared output outranks its catalog row: a row whose only
-		// output is a kind this provider has no runner for (OpenAI's speech) is
-		// left out, since it is no chat model and omp cannot run its task here.
+		// listed id whose own catalog row is a task (OpenAI's `text-embedding-3-small`,
+		// also listed as `openai/text-embedding-3-small`) keeps that row's kind and
+		// runner though its list row names no output, so the model manager merges it
+		// as that kind, with the endpoint's limits. A row's own declared output
+		// outranks its catalog row: a row whose only output is a kind this provider
+		// has no runner for (OpenAI's speech) is left out, since it is no chat model
+		// and omp cannot run its task here.
 		const kindApis = providerEntries()[providerId]?.kindApis;
 		const listedTask = (entry: OpenAICompatibleModelRecord, id: string) => {
 			const kind = advertisedOutputKind(entry);
@@ -855,7 +855,7 @@ function createOpenAICompatibleModelManagerOptions<TApi extends Api>({
 				const taskApi = kindApis?.[kind];
 				return taskApi ? { kind, api: taskApi } : null;
 			}
-			const known: Model | undefined = getBundledModel(providerId, id);
+			const known: Model | undefined = getBundledModel(providerId, providerLocalId(providerId, id));
 			return known && modelKind(known) !== "chat" ? { kind: modelKind(known), api: known.api } : undefined;
 		};
 		const mapRow = options.mapModel;
@@ -980,14 +980,13 @@ function mapUmansModelInfo(
 	raw: Record<string, unknown>,
 	baseUrl: string,
 	reference: ModelSpec<"anthropic-messages"> | undefined,
-	unnamedName?: string,
 ): ModelSpec<"anthropic-messages"> {
 	const capabilities = isRecord(raw.capabilities) ? raw.capabilities : {};
 	const thinking = mapUmansThinkingConfig(capabilities.reasoning);
 	return {
 		...reference,
 		id: modelId,
-		name: toModelName(raw.display_name, toModelName(raw.name, unnamedName ?? modelId)),
+		name: toModelName(raw.display_name, toModelName(raw.name, modelId)),
 		api: "anthropic-messages",
 		provider: "umans",
 		baseUrl,
@@ -1031,9 +1030,7 @@ async function fetchUmansModelsInfo(
 	const roster = new ListingRoster<"anthropic-messages">("umans", "last", false, baseUrl);
 	for (const [listedId, value] of Object.entries(payload)) {
 		if (!listedId || !isRecord(value)) continue;
-		roster.add(listedId, (id, _listedId, unnamedName) =>
-			mapUmansModelInfo(id, value, baseUrl, references.get(id), unnamedName),
-		);
+		roster.add(listedId, id => mapUmansModelInfo(id, value, baseUrl, references.get(id)));
 	}
 	return roster.rows().sort((left, right) => left.id.localeCompare(right.id));
 }
@@ -1065,7 +1062,11 @@ export function openaiModelManagerOptions(config?: OpenAIModelManagerConfig): Mo
 		defaultBaseUrl: OPENAI_API_BASE_URL,
 		config,
 		requireApiKey: true,
-		filterModel: (_entry, model, references) => isLikelyOpenAIResponsesModelId(model.id, references),
+		// A listing under the provider's own prefix (`openai/gpt-4o-mini`) is admitted as its local id
+		// would be. Its row keeps the listed id, and `mapModel` looks its metadata up by that id, so a
+		// prefixed row borrows nothing from the catalog row of its local id (an alias's target least).
+		filterModel: (_entry, model, references) =>
+			isLikelyOpenAIResponsesModelId(providerLocalId("openai", model.id), references),
 		mapModel: mapWithBundledReference,
 	});
 	const fetchDiscovered = options.fetchDynamicModels;
@@ -1348,7 +1349,6 @@ function mapDeepinfraModel(
 	entry: Record<string, unknown>,
 	baseUrl: string,
 	reference: ModelSpec<"openai-completions"> | undefined,
-	unnamedName?: string,
 ): ModelSpec<"openai-completions"> | null {
 	const id = typeof entry.id === "string" ? entry.id.trim() : "";
 	if (!id) return null;
@@ -1378,7 +1378,7 @@ function mapDeepinfraModel(
 	return {
 		...chatReference,
 		id,
-		name: reference?.name ?? unnamedName ?? id,
+		name: reference?.name ?? id,
 		api: "openai-completions",
 		provider: "deepinfra",
 		baseUrl,
@@ -1423,9 +1423,7 @@ async function fetchDeepinfraModels(
 	const roster = new ListingRoster<"openai-completions">("deepinfra", "first", false, baseUrl);
 	for (const listed of payload.data) {
 		if (!isRecord(listed) || typeof listed.id !== "string") continue;
-		roster.add(listed.id.trim(), (id, _listedId, unnamedName) =>
-			mapDeepinfraModel(id === listed.id ? listed : { ...listed, id }, baseUrl, references.get(id), unnamedName),
-		);
+		roster.add(listed.id.trim(), id => mapDeepinfraModel(listed, baseUrl, references.get(id)));
 	}
 	return roster.rows();
 }
@@ -1645,9 +1643,7 @@ function applyXAIOAuthCuration(
 	const byId = new Map(filtered.map(e => [e.id, e]));
 	const template = redirected ? undefined : filtered[0];
 	// An injected row is another model, so it sends neither the template's wire id nor its
-	// effort routes; when the template was listed under the provider's prefix, the injected
-	// id is sent the same way.
-	const templateListedUnderPrefix = template !== undefined && isSentUnderOwnPrefix(template);
+	// effort routes: it is sent under its own id.
 	const curatedFirst: ModelSpec<"openai-responses">[] = [];
 	for (const curated of curatedModels) {
 		const existing = byId.get(curated.id);
@@ -1661,7 +1657,7 @@ function applyXAIOAuthCuration(
 			...template,
 			id: curated.id,
 			name: curated.id,
-			requestModelId: templateListedUnderPrefix ? `xai-oauth/${curated.id}` : undefined,
+			requestModelId: undefined,
 			thinking: template.thinking && { ...template.thinking, effortRouting: undefined },
 		};
 		curatedFirst.push(mergeCuratedIntoModel(base, curated));
@@ -1912,12 +1908,12 @@ async function fetchFireworksServerlessModels(
 			// `name` is the resource name, e.g. `accounts/fireworks/models/kimi-k2p7-code`.
 			const listedId = typeof record.name === "string" && toFireworksPublicModelId(record.name);
 			if (!listedId) continue;
-			roster.add(listedId, (id, _listedId, unnamedName) => {
+			roster.add(listedId, id => {
 				const reference = modelsDevReferences.get(id) ?? bundledReferences(id);
 				const model: ModelSpec<"openai-completions"> = {
 					...reference,
 					id,
-					name: toModelName(record.displayName, reference?.name ?? unnamedName ?? id),
+					name: toModelName(record.displayName, reference?.name ?? id),
 					api: "openai-completions",
 					provider: "fireworks",
 					baseUrl,
@@ -5038,12 +5034,10 @@ function copilotLongContextLabel(tokens: number): string {
 
 /**
  * Synthesize the opt-in `-1m` sibling for a model reporting a long-context price tier. It keeps the
- * upstream id on the wire via `requestModelId`; the base row stays on the default tier. `baseName` is
- * the name the base row is offered under.
+ * upstream id on the wire via `requestModelId`; the base row stays on the default tier.
  */
 function createCopilotLongContextVariant(
 	base: ModelSpec<Api>,
-	baseName: string,
 	fullContextWindow: number | null,
 	maxTokens: number | null,
 	longContext: unknown,
@@ -5059,7 +5053,7 @@ function createCopilotLongContextVariant(
 		...base,
 		id: `${base.id}-1m`,
 		requestModelId: base.id,
-		name: `${baseName} (${copilotLongContextLabel(variantWindow)})`,
+		name: `${base.name} (${copilotLongContextLabel(variantWindow)})`,
 		contextWindow: variantWindow,
 		contextPromotionTarget: undefined,
 	};
@@ -5082,7 +5076,7 @@ function createCopilotLongContextVariant(
 
 /**
  * One selectable Copilot `/models` row, capped to its default price tier; its long-context sibling goes to
- * `variants` under the id the endpoint listed (`listedId`), or leaves it when this listing has none.
+ * `variants` under the row's id, or leaves it when this listing has none.
  */
 function mapCopilotModel(
 	entry: OpenAICompatibleModelRecord,
@@ -5091,7 +5085,6 @@ function mapCopilotModel(
 	providerReference: ModelSpec<Api> | undefined,
 	requestBaseUrl: string,
 	variants: Map<string, ModelSpec<Api>>,
-	listedId: string,
 ): ModelSpec<Api> {
 	const limits = nestedRecord(entry, "capabilities", "limits");
 	const supports = nestedRecord(entry, "capabilities", "supports");
@@ -5222,25 +5215,17 @@ function mapCopilotModel(
 		// An unpriced sentinel keeps only Copilot's own bundled price; another host's list price is not a Copilot charge.
 		base.cost = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
 	}
-	// The 1M sibling is not a roster row: it takes the name the roster gives the base row when nothing names it.
-	const variant = createCopilotLongContextVariant(
-		base,
-		listingRowName(base.name, listedId),
-		contextWindow,
-		maxTokens,
-		longContext,
-		batchSize,
-	);
+	const variant = createCopilotLongContextVariant(base, contextWindow, maxTokens, longContext, batchSize);
 	const promo = billing?.promo;
 	if (defaultCost && promo) {
 		base.cost = applyCopilotPromo(defaultCost, promo);
 	}
 	if (variant) {
 		if (defaultCost && promo) variant.cost = applyCopilotPromo(variant.cost, promo);
-		variants.set(listedId, variant);
+		variants.set(base.id, variant);
 		base.contextPromotionTarget = `github-copilot/${variant.id}`;
 	} else {
-		variants.delete(listedId);
+		variants.delete(base.id);
 	}
 	return base;
 }
@@ -5276,9 +5261,8 @@ export function githubCopilotModelManagerOptions(config?: ProviderConfig): Model
 							discoverGitHubCopilotApiEndpoint(apiKey, fetchImpl, signal),
 						)) ?? baseUrl)
 					: baseUrl;
-				// Each listing's long-context sibling, by the id the endpoint listed: the sibling
-				// follows the listing discovery keeps, so a model listed both bare and under the
-				// provider's prefix keeps only the kept listing's sibling.
+				// Each listing's long-context sibling, by its row's id: the sibling follows the
+				// listing discovery keeps, so a model listed twice keeps only the kept listing's sibling.
 				const longContextVariants = new Map<string, ModelSpec<Api>>();
 				const models = await fetchOpenAICompatibleModels<Api>({
 					api: "openai-completions",
@@ -5286,7 +5270,7 @@ export function githubCopilotModelManagerOptions(config?: ProviderConfig): Model
 					baseUrl: requestBaseUrl,
 					apiKey,
 					headers: COPILOT_DISCOVERY_HEADERS,
-					mapModel: (entry, defaults, context) => {
+					mapModel: (entry, defaults) => {
 						switch (copilotModelKind(entry)) {
 							case "chat":
 								return mapCopilotModel(
@@ -5296,7 +5280,6 @@ export function githubCopilotModelManagerOptions(config?: ProviderConfig): Model
 									getProviderReferences().get(defaults.id),
 									requestBaseUrl,
 									longContextVariants,
-									context.listedId,
 								);
 							case "judge":
 								return mapCopilotDecisionModel(entry, defaults, requestBaseUrl);
@@ -5311,12 +5294,10 @@ export function githubCopilotModelManagerOptions(config?: ProviderConfig): Model
 				const takenIds = new Set(models.map(model => model.id));
 				const siblings: ModelSpec<Api>[] = [];
 				for (const model of models) {
-					const listedId = isListedUnderOwnPrefix(model) ? (model.requestModelId ?? model.id) : model.id;
-					const variant = longContextVariants.get(listedId);
+					const variant = longContextVariants.get(model.id);
 					if (!variant || takenIds.has(variant.id)) continue;
 					takenIds.add(variant.id);
-					// The sibling is sent under the id its base was listed under.
-					siblings.push({ ...variant, requestModelId: listedId });
+					siblings.push(variant);
 				}
 				return [...models, ...siblings].sort((left, right) => left.id.localeCompare(right.id));
 			},
@@ -5351,15 +5332,11 @@ export function anthropicModelManagerOptions(config?: ProviderConfig): ModelMana
 					// A redirected endpoint's list is its whole roster, so read every page of it; the vendor's
 					// first page adds to the catalog, as before.
 					...(config?.redirected && { nextPageQuery: anthropicNextPageQuery }),
-					mapModel: (entry, defaults, context) => {
-						// A listing under the provider's prefix reaches the mapper under its bare id
-						// (`ListingRoster`); the listed id says it had the prefix.
-						const prefixed = config?.redirected === true && context.listedId !== defaults.id;
-						const reference = references.get(defaults.id);
+					mapModel: (entry, defaults) => {
 						const row: ModelSpec<"anthropic-messages"> = {
-							...(reference ?? defaults),
+							...(references.get(defaults.id) ?? defaults),
 							id: defaults.id,
-							name: listingName(entry.display_name) ?? (prefixed && reference ? reference.name : defaults.name),
+							name: listingName(entry.display_name) ?? defaults.name,
 							api: "anthropic-messages",
 							provider: "anthropic",
 							baseUrl,

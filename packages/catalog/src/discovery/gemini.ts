@@ -163,8 +163,8 @@ export async function fetchGeminiModels(
 		for (const item of parsed.models) {
 			const listedId = normalizeModelId(item.name);
 			if (!listedId) continue;
-			roster.add(listedId, (id, _listedId, unnamedName) => {
-				const model = normalizeModel(item, id, baseUrl, bundledById, options.redirected === true, unnamedName);
+			roster.add(listedId, id => {
+				const model = normalizeModel(item, id, baseUrl, bundledById, options.redirected === true);
 				return model && options.redirected ? withEndpointDescription(item, model) : model;
 			});
 		}
@@ -228,7 +228,6 @@ function normalizeModel(
 	baseUrl: string,
 	bundledById: Map<string, ModelSpec<"google-generative-ai">>,
 	redirected: boolean,
-	unnamedName: string | undefined,
 ): ModelSpec<"google-generative-ai"> | null {
 	// A redirected endpoint's list is its roster of every kind: a listed catalog
 	// model stays with the catalog's kind and runner even when it does not
@@ -241,7 +240,7 @@ function normalizeModel(
 	const reference = bundledById.get(id);
 	const contextWindow = normalizePositiveInt(item.inputTokenLimit, reference?.contextWindow ?? null);
 	const maxTokens = normalizePositiveInt(item.outputTokenLimit, reference?.maxTokens ?? null);
-	const name = normalizeModelName(item.displayName, reference?.name ?? unnamedName ?? id);
+	const name = normalizeModelName(item.displayName, reference?.name ?? id);
 	// The ListModels contract disallows a top-k override when the model has no topK default.
 	const compat = {
 		...reference?.compat,

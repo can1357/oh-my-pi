@@ -47,8 +47,12 @@ const HEADER_RESTORE_VERSION = 1;
  * Explicit compatibility gate for materialized rows. Bump whenever buildModel
  * semantics change without an app-version change. The compiled-rules content
  * hash catches every KDL policy edit even when the package version is unchanged.
+ * Every writer and the composed startup catalog share this stamp. v3: rows that
+ * folded a listing under the provider's own prefix (`openai/gpt-4o-mini`) onto
+ * its bare catalog row (`gpt-4o-mini`, sent as the listed id); a listing is now
+ * its own row, so no row an earlier build wrote is read by any path.
  */
-const MODEL_MATERIALIZATION_VERSION = 2;
+const MODEL_MATERIALIZATION_VERSION = 3;
 const plainModelPolicy = `app-${VERSION}:builder-${MODEL_MATERIALIZATION_VERSION}:rules-${rules.version}-${rules.hash}`;
 // Old binaries must never mistake a compact compat reference for a resolved compat record.
 const compactModelPolicy = `${plainModelPolicy}:compat-ref-1`;

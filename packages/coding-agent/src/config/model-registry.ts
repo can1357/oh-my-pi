@@ -54,7 +54,7 @@ import {
 	resolveMaxContextWindow,
 } from "@oh-my-pi/pi-catalog/compat/context-window";
 import { isFoundryEnabled } from "@oh-my-pi/pi-ai/utils/foundry";
-import { vendorSeedIds } from "@oh-my-pi/pi-catalog/discovery/own-prefix";
+import { providerLocalId, vendorSeedIds } from "@oh-my-pi/pi-catalog/discovery/own-prefix";
 import { hasVertexUrlTemplate, vertexUrlTemplateValues } from "@oh-my-pi/pi-catalog/hosts";
 import { classifyModel } from "@oh-my-pi/pi-catalog/identity";
 import { getBundledModelReferenceIndex } from "@oh-my-pi/pi-catalog/identity/bundled";
@@ -3187,9 +3187,9 @@ export class ModelRegistry {
 	}
 
 	/**
-	 * Ask every endpoint roster again one period after this online pass, so a
-	 * running session follows its endpoints' lists and descriptions without a
-	 * restart. Only a pass that got every endpoint roster's list from its
+	 * Ask every endpoint roster again one period after this online pass, so the
+	 * next model pick, and the next session, see what each endpoint lists now.
+	 * Only a pass that got every endpoint roster's list from its
 	 * endpoint (`fetched`) moves the deadline already set; a pass that left one
 	 * out (one provider's refresh, a model mention's retry of an unavailable
 	 * local server, a fresh cache that answered, a failed request) keeps it. It
@@ -5036,31 +5036,18 @@ export class ModelRegistry {
 						fetchDynamicModels: async (signal?: AbortSignal) => {
 							const models = await fetchVendorModels(signal);
 							if (!models) return null;
-							// Discovery already maps a listing under the provider's own prefix to its
-							// bare id (`ListingRoster`). An id of another vendor's family is never
-							// offered, also where the endpoint's list is the roster. A built-in provider
-							// at another endpoint keeps an unnamed prefixed listing's listed id as its
-							// name, even where models.dev names the bare id: its `unnamedListing` mark
-							// is dropped here.
-							const offered: ModelSpec<Api>[] = [];
-							for (const model of models) {
-								if (
-									!providerOwnsModelId(descriptor.providerId, model.id) &&
-									!(
-										redirected &&
-										classifyModel(descriptor.providerId, model.id, { lenient: true }).class === "unknown"
-									)
-								) {
-									continue;
-								}
-								if (model.unnamedListing !== true) {
-									offered.push(model);
-									continue;
-								}
-								const { unnamedListing: _named, ...listed } = model;
-								offered.push(listed);
-							}
-							return offered;
+							// An id of another vendor's family is never offered, also where the endpoint's
+							// list is the roster. Ownership and class read the id with the provider's own
+							// prefix stripped (`openai/gpt-4o-mini` is OpenAI's); the row keeps the id the
+							// endpoint listed, and sends it.
+							return models.filter(model => {
+								const localId = providerLocalId(descriptor.providerId, model.id);
+								return (
+									providerOwnsModelId(descriptor.providerId, localId) ||
+									(redirected &&
+										classifyModel(descriptor.providerId, localId, { lenient: true }).class === "unknown")
+								);
+							});
 						},
 					}),
 			};
