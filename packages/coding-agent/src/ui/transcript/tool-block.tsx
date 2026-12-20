@@ -230,8 +230,6 @@ export class ToolCall {
 	readonly #obfuscator: ToolCallOptions["obfuscator"];
 	readonly #argsComplete = signal(false);
 	readonly #startedAt = signal<number | undefined>(undefined);
-	/** When the card's block mounted: the start of what the elapsed rows display (a thinking or queue gap before execution belongs to the call's visible lifetime). */
-	readonly #mountRecordedAt = signal<number | undefined>(undefined);
 	readonly #settledAt = signal<number | undefined>(undefined);
 	readonly #result = signal<ToolCallResult | undefined>(undefined);
 	#rawResult: ToolCallResult | undefined;
@@ -359,21 +357,11 @@ export class ToolCall {
 		this.#scope.dispose();
 	}
 
-	/** When the card's clock starts: its mount (see {@link mountTime}), less the time the earlier waits of its run took. */
+	/** When the card's clock starts: the call's start, less the time the earlier waits of its run took. */
 	readonly #clockStart = (): number | undefined => {
 		const startedAt = this.#startedAt();
-		return startedAt === undefined ? undefined : this.mountTime() - (this.#run()?.earlierMs ?? 0);
+		return startedAt === undefined ? undefined : startedAt - (this.#run()?.earlierMs ?? 0);
 	};
-
-	/** Start of the elapsed the card displays: its block's mount once recorded, else the execution start. */
-	mountTime(): number {
-		return this.#mountRecordedAt.peek() ?? this.#startedAt.peek() ?? this.#now();
-	}
-
-	/** The card's block mounted (the transcript calls it once); the display elapsed measures from here. */
-	recordMount(): void {
-		if (this.#mountRecordedAt.peek() === undefined) this.#mountRecordedAt.set(this.#now());
-	}
 
 	#stateOf(renderContext: Readonly<Record<string, unknown>>): ToolViewState {
 		const startedAt = this.#clockStart();
@@ -932,7 +920,7 @@ export interface ToolNodeInput {
 	/** A native fold override. */
 	readonly fold?: boolean;
 	readonly startedAt?: number;
-	/** Ms the call has been on screen (running) or was (settled), mount to now/settle; undefined before it started. */
+	/** Ms the call has been running (running) or ran (settled); undefined before it started. */
 	readonly elapsedMs?: number;
 	readonly sealedWithoutResult?: boolean;
 	readonly interruptSkip?: boolean;
@@ -952,8 +940,6 @@ export interface ToolNodeInput {
 	readonly showImages?: boolean;
 	/** The result's image placeholders and the images they link to. */
 	readonly imageLinks?: readonly ImagePlaceholderLink[];
-	/** Where the ticking compact rows count from (the block's mount): the queue/thinking gap before execution counts. */
-	readonly elapsedFrom?: number;
 }
 
 /** An image placeholder (`[Image: [image/png] 1x1]`) a look may draw, and the image it opens. */
@@ -1079,7 +1065,7 @@ export function toolNodeProps(input: ToolNodeInput): ToolNodeProps {
 			...view?.term,
 			label: input.label,
 			expanded: input.expanded,
-			...(input.startedAt !== undefined ? { startedAt: input.elapsedFrom ?? input.startedAt } : {}),
+			...(input.startedAt !== undefined ? { startedAt: input.startedAt } : {}),
 			...(compact ? { compact: compactSpec ? "label" : presentation === "concise" ? "concise" : "bare" } : {}),
 			...(input.activity ? { activity: input.activity } : {}),
 			...(input.activityLine ? { activityLine: input.activityLine } : {}),
@@ -1171,7 +1157,6 @@ export function ToolBlock(props: { readonly call: ToolCall }): JSXNode {
 			expanded: state.expanded,
 			fold: facts.fold(),
 			startedAt: facts.startedAt(),
-			elapsedFrom: call.mountTime(),
 			elapsedMs: state.elapsedMs,
 			sealedWithoutResult: facts.sealed() && (result === undefined || facts.partial()),
 			interruptSkip: result !== undefined && !facts.partial() && isInterruptSkip(result),

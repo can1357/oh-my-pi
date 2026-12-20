@@ -1179,8 +1179,6 @@ export class TranscriptPresenter {
 			return [<ToolBlock call={call} />, notice];
 		};
 		const block = this.#mount(factory, { before, compact: () => call.facts.presentation() !== "full" });
-		// A live card's elapsed counts from its mount; a replayed one keeps its persisted execution start.
-		if (!spec.replayed) call.recordMount();
 		// The span time settles with the card's final result (seal without one counts as cancelled then).
 		(block as EntryTagged)[kSpan] = { mountedAt: spec.timestamp ?? call.calledAt };
 		// A replayed card (stamped with its wire time) that never got a result has no known end:
@@ -1256,7 +1254,7 @@ export class TranscriptPresenter {
 				id: change.id,
 				replayResult: change.result,
 				cwd: viewSession.sessionManager.getCwd(),
-				...(at !== undefined ? { timestamp: at, replayed: true } : {}),
+				...(at !== undefined ? { timestamp: at } : {}),
 			};
 			// The built-in presenter: the change carries the built-in's details.
 			const previous = drawn.get(change.id);

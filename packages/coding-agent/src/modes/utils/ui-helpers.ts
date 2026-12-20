@@ -850,7 +850,6 @@ export class UiHelpers {
 						id: content.id,
 						cwd: ctx.viewSession.sessionManager.getCwd(),
 						timestamp: message.timestamp,
-						replayed: true,
 						replayResult: errorMessage ? undefined : results?.get(content.id),
 					});
 					// A card a repair reuses may hold the run it had live: the replay's own run replaces it.

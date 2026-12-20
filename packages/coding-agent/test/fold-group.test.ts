@@ -17,7 +17,7 @@ import { nativeShell } from "./helpers/native-shell";
 import type { InteractiveModeContext, PendingTool } from "../src/modes/types";
 import type { TranscriptBlock } from "../src/ui/shell";
 import { initTheme } from "../src/ui/theme/service";
-import { type ToolCallResult, ToolCall } from "../src/ui/transcript/tool-block";
+import type { ToolCallResult } from "../src/ui/transcript/tool-block";
 import {
 	type ContextOverrides,
 	contextDisplay,
@@ -686,44 +686,22 @@ describe("Tern's own work fold", () => {
 });
 
 describe("honest elapsed times", () => {
-	it("a card's elapsed covers the thinking gap before its execution start", () => {
-		let clock = 1_000;
-		const call = new ToolCall({ id: "c1", name: "bash", args: { command: "echo hi" }, now: () => clock });
-		// The card's block mounts; the model thinks for five seconds before execution starts.
-		call.recordMount();
-		clock += 5_000;
-		call.setArgsComplete();
-		call.setExecutionStarted();
-		clock += 2_000;
-		call.updateResult({ content: [{ type: "text", text: "hi" }], details: {} }, false);
-		// 7s from mount to settle, not only the 2s of execution.
-		expect(call.state().elapsedMs).toBe(7_000);
-	});
-
-	it("without a recorded mount the elapsed measures execution start to settle", () => {
-		let clock = 1_000;
-		const call = new ToolCall({ id: "c2", name: "bash", args: {}, now: () => clock });
-		call.setExecutionStarted();
-		clock += 2_000;
-		call.updateResult({ content: [{ type: "text", text: "hi" }], details: {} }, false);
-		expect(call.state().elapsedMs).toBe(2_000);
-	});
-
-	it("a live card's elapsed runs from its mount, not from its streaming message's start", () => {
+	it("a live card's elapsed is its execution time, not the time its arguments streamed", () => {
 		const ctx = createInteractiveModeContext();
-		// The live call carries its streaming message's time: the model thought for 20s before the call arrived.
-		const pending = ctx.presentToolCall({
-			name: "bash",
-			args: { command: "echo hi" },
-			tool: undefined,
-			id: "live",
-			cwd: "/",
-			timestamp: Date.now() - 20_000,
-		});
-		pending.setArgsComplete("live");
-		pending.setExecutionStarted("live");
-		pending.updateResult({ content: [{ type: "text", text: "hi" }], details: {} }, false, "live");
-		expect(pending.call?.state().elapsedMs).toBeLessThan(20_000);
+		try {
+			setSystemTime(new Date(1_000_000));
+			const pending = ctx.presentToolCall({ name: "bash", args: {}, tool: undefined, id: "w", cwd: "/" });
+			// The arguments stream for 40s; the call then runs for 5ms.
+			setSystemTime(new Date(1_040_000));
+			pending.updateArgs({ command: "echo w" }, "w");
+			pending.setArgsComplete("w");
+			pending.setExecutionStarted("w");
+			setSystemTime(new Date(1_040_005));
+			pending.updateResult({ content: [{ type: "text", text: outputOf("w") }], details: {} }, false, "w");
+			expect(pending.call?.state().elapsedMs).toBe(5);
+		} finally {
+			setSystemTime();
+		}
 	});
 
 	it("the span wall time runs from the first member's mount to the last member's settle", () => {

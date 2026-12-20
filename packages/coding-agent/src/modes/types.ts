@@ -328,11 +328,6 @@ export interface ToolCallSpec {
 	readonly cwd: string;
 	/** Wall-clock ms the model made the call (a replayed call's message time); defaults to now. */
 	readonly timestamp?: number;
-	/**
-	 * Drawn from history, which keeps no time for when the card first appeared: no mount is
-	 * recorded, so its elapsed runs from the call's persisted execution start.
-	 */
-	readonly replayed?: boolean;
 	/** During focus repair only: an unambiguous final result this call will receive in the authoritative replay. */
 	readonly replayResult?: ToolCallResult;
 }
