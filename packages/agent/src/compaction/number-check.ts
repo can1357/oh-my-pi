@@ -23,27 +23,34 @@ export interface NumberCheckReport {
 }
 
 /**
- * A number as the input may show it, anywhere: `1,234,567.8` or `1234.5`. A comma only groups
- * thousands, so `538791,481979` is two numbers. Deliberately loose (digits inside identifiers
- * count too): a wider seen set can only make the check keep more.
+ * A minus that is a sign: right before a digit and not after a letter, digit, `_`, `.`, `/` or
+ * another `-`, so `-12` and `x=-12` are negative while `claude-sonnet-4-5`, `7-9` and `--12` are not.
  */
-const NUMBER = /\d{1,3}(?:,\d{3})+(?!\d)(?:\.\d+)?|\d+(?:\.\d+)?/g;
+const SIGN = String.raw`(?:(?<![\p{L}\p{N}_./\-])-(?=\d))`;
+/**
+ * A number as the input may show it, anywhere: `1,234,567.8`, `1234.5` or `-12`. A comma only groups
+ * thousands, so `538791,481979` is two numbers. Deliberately loose (digits inside identifiers
+ * count too): a wider seen set can only make the check keep more. A sign is kept, so a summary
+ * that turns `-12` into `12` is caught.
+ */
+const NUMBER = new RegExp(String.raw`${SIGN}?(?:\d{1,3}(?:,\d{3})+(?!\d)(?:\.\d+)?|\d+(?:\.\d+)?)`, "gu");
 /**
  * A dotted version as the input shows it (`18.20.2`), so a summary's version token can match it whole.
  * This and `NUMBER_LIST` start only where a digit run starts: a match inside a run extends back to
  * the run's start anyway, and retrying from every digit of a long run is quadratic.
  */
 const VERSION = /(?<!\d)\d+(?:\.\d+){2,}/g;
-/** A list of numbers as written (`120, 126, 131`); packed into a summary it may read `120,126`. */
-const NUMBER_LIST = /(?<!\d)\d+(?:\.\d+)?(?:,\s+\d+(?:\.\d+)?)+/g;
+/** A list of numbers as written (`120, 126, 131` or `538791,481979`); packed into a summary it may read `120,126`. */
+const NUMBER_LIST = new RegExp(String.raw`(?<!\d)${SIGN}?\d+(?:\.\d+)?(?:,\s*${SIGN}?\d+(?:\.\d+)?)+`, "gu");
 /**
  * A number the summary states: a standalone token, never digits inside an identifier
  * (`base64url`, `IPv6`, `claude-sonnet-4-5`, `HTTP/2`, `oauth2.ts`, a commit hash). It may carry
- * one unit suffix (`88.4%`, `73.25s`, `4KB`, `3x`); any other letter or digit right after it
- * makes it part of a word.
+ * a sign (`-12`) and one unit suffix (`88.4%`, `73.25s`, `4KB`, `3x`); any other letter or digit
+ * right after it makes it part of a word. Comma-joined digits (`1,234` or a packed list `12,13`)
+ * are one token: {@link SeenNumbers.has} reads it as a grouped value or as a list.
  */
 const UNIT = String.raw`(?:KiB|MiB|GiB|TiB|KB|MB|GB|TB|ms|us|ns|px|[%smhdBkKMGx])`;
-const STANDALONE_NUMBER = String.raw`(?<![\p{L}\p{N}_./\-])(?:\d{1,3}(?:,\d{3})+(?!\d)(?:\.\d+)?|\d+(?:\.\d+)*)(?=${UNIT}?(?![\p{L}\p{N}_]))`;
+const STANDALONE_NUMBER = String.raw`(?<![\p{L}\p{N}_./\-])-?(?:\d+(?:\.\d+)?(?:,\d+(?:\.\d+)?)+(?!\d)|\d+(?:\.\d+)*)(?=${UNIT}?(?![\p{L}\p{N}_]))`;
 /**
  * Structure, not values: a list item's own number at the start of a line (`2. report`) and a
  * heading's section number (`## 3. Next`, `### 1.2 Scope`). Without this a plan's `2.` would be
@@ -60,11 +67,12 @@ const CODE_SPAN = /(`+)[^`].*?\1/g;
 const FIX_OLD = /^\s*OLD:[ \t]?(.*)$/;
 const FIX_NEW = /^\s*NEW:[ \t]?(.*)$/;
 
-/** A number the summary states: where it is, as written, and the line that holds it. */
+/** A number the summary states: where it is, as written, and the line (and its index) that holds it. */
 interface NumberToken {
 	index: number;
 	text: string;
 	line: string;
+	lineIndex: number;
 }
 
 /**
@@ -75,7 +83,9 @@ function numberTokens(text: string): NumberToken[] {
 	const tokens: NumberToken[] = [];
 	let offset = 0;
 	let fence: string | undefined;
+	let lineIndex = -1;
 	for (const line of text.split("\n")) {
+		lineIndex++;
 		const lineStart = offset;
 		offset += line.length + 1;
 		const marker = FENCE.exec(line)?.[1];
@@ -91,17 +101,22 @@ function numberTokens(text: string): NumberToken[] {
 		for (const match of line.matchAll(MARK_OR_NUMBER)) {
 			if (match.groups?.mark !== undefined) continue;
 			if (code.some(([start, end]) => match.index >= start && match.index < end)) continue;
-			tokens.push({ index: lineStart + match.index, text: match[0], line });
+			tokens.push({ index: lineStart + match.index, text: match[0], line, lineIndex });
 		}
 	}
 	return tokens;
 }
 
-/** `1,234.50` and `1234.5` are one number; a dotted version (`1.10.0`) is kept as written. */
+/** Digits grouped by thousands (`1,234,567.8`), as opposed to a packed list (`12,13`). */
+const GROUPED = /^-?\d{1,3}(?:,\d{3})+(?:\.\d+)?$/;
+
+/** `1,234.50` and `1234.5` are one number; a dotted version (`1.10.0`) is kept as written; the sign stays. */
 function numberValue(number: string): string {
-	let plain = number.replaceAll(",", "");
+	const negative = number.startsWith("-");
+	let plain = (negative ? number.slice(1) : number).replaceAll(",", "");
 	if (plain.split(".").length === 2) plain = plain.replace(/0+$/, "").replace(/\.$/, "");
-	return plain.replace(/^0+(?=\d)/, "") || "0";
+	plain = plain.replace(/^0+(?=\d)/, "") || "0";
+	return negative && plain !== "0" ? `-${plain}` : plain;
 }
 
 /** The numbers an input shows, and its lists of numbers, to tell whether a number in a summary was shown. */
@@ -118,10 +133,11 @@ export class SeenNumbers {
 	}
 
 	has(number: string): boolean {
-		if (this.#values.has(numberValue(number))) return true;
-		if (!number.includes(",")) return false;
-		// `120,126` is a list packed together when every item is in ONE list the input showed;
-		// items scattered over the input do not count, or a made-up `125,135` would pass.
+		const packed = number.includes(",");
+		if ((!packed || GROUPED.test(number)) && this.#values.has(numberValue(number))) return true;
+		if (!packed) return false;
+		// `120,126` or `12,13` is a list packed together when every item is in ONE list the input
+		// showed; items scattered over the input do not count, or a made-up `125,135` would pass.
 		const items = number.split(",").map(numberValue);
 		return this.#lists.some(list => items.every(item => list.has(item)));
 	}
@@ -156,11 +172,15 @@ function* messageTexts(message: Message): Generator<string> {
 
 function* contextTexts(context: Context): Generator<string> {
 	if (context.systemPrompt) yield* context.systemPrompt;
-	for (const tool of context.tools ?? []) yield tool.description;
+	// The provider sends each tool's description and its parameter schema (descriptions, enums, bounds).
+	for (const tool of context.tools ?? []) {
+		yield tool.description;
+		yield JSON.stringify(tool.parameters);
+	}
 	for (const message of context.messages) yield* messageTexts(message);
 }
 
-/** Every number a provider request shows: system prompt, tool descriptions, text, reasoning, tool arguments and results. */
+/** Every number a provider request shows: system prompt, tools with their parameter schemas, text, reasoning, tool arguments and results. */
 export function numbersSeenInContext(context: Context): SeenNumbers {
 	return numbersSeenIn(contextTexts(context));
 }
@@ -184,11 +204,12 @@ export function blankUnseenNumbers(text: string, seen: SeenNumbers): string {
 
 /**
  * Apply the writer's `OLD:`/`NEW:` line fixes to `text`. A fix applies only when its OLD line
- * matches exactly one line of `text` (ignoring surrounding whitespace) and that line holds a
- * number `seen` lacks, so the fix round can only rewrite or drop lines that hold an unseen number.
- * An empty NEW drops the line.
+ * matches exactly one line of `text` (ignoring surrounding whitespace), that line is one of
+ * `flaggedLines` (the lines the full-summary scan found an unseen number on, so never a line
+ * inside a fenced block), and NEW does not open or close a fence. The fix round can only rewrite
+ * or drop lines that hold an unseen number. An empty NEW drops the line.
  */
-export function applyNumberFixes(text: string, reply: string, seen: SeenNumbers): string {
+export function applyNumberFixes(text: string, reply: string, flaggedLines: ReadonlySet<number>): string {
 	const lines: (string | null)[] = text.split("\n");
 	const replyLines = reply.split("\n");
 	for (let i = 0; i < replyLines.length - 1; i++) {
@@ -199,10 +220,10 @@ export function applyNumberFixes(text: string, reply: string, seen: SeenNumbers)
 		const target = oldMatch[1].trim();
 		if (!target) continue;
 		const at = lines.flatMap((line, index) => (line?.trim() === target ? [index] : []));
-		if (at.length !== 1) continue;
-		const line = lines[at[0]] as string;
-		if (unseenNumbers(line, seen).length === 0) continue;
+		if (at.length !== 1 || !flaggedLines.has(at[0])) continue;
 		const replacement = newMatch[1].trim();
+		if (FENCE.test(replacement)) continue;
+		const line = lines[at[0]] as string;
 		lines[at[0]] = replacement ? (/^\s*/.exec(line)?.[0] ?? "") + replacement : null;
 	}
 	return lines.filter(line => line !== null).join("\n");
@@ -226,13 +247,16 @@ export class SummaryNumberCheck {
 	/**
 	 * `summary` with numbers its input never showed fixed by one `requestFix` round, and those
 	 * still unseen blanked. `requestFix` sends the fix prompt in the summary request's own fork
-	 * and returns the reply text; a failed or empty reply skips straight to blanking.
+	 * and returns the reply text; a failed or empty reply skips straight to blanking. `fits`
+	 * bounds the fixed summary to the original request's output budget: fixes that overrun it
+	 * are dropped and the original summary is blanked instead.
 	 */
 	async verify(
 		summary: string,
 		seen: SeenNumbers,
 		requestFix: (fixPrompt: string) => Promise<string | undefined>,
 		signal?: AbortSignal,
+		fits?: (text: string) => boolean,
 	): Promise<string> {
 		const tokens = numberTokens(summary).filter(token => !seen.has(token.text));
 		if (tokens.length === 0) return summary;
@@ -245,7 +269,10 @@ export class SummaryNumberCheck {
 		let text = summary;
 		try {
 			const reply = await requestFix(prompt.render(summaryNumberFixPrompt, { items }));
-			if (reply) text = applyNumberFixes(text, reply, seen);
+			if (reply) {
+				const fixed = applyNumberFixes(summary, reply, new Set(tokens.map(token => token.lineIndex)));
+				if (!fits || fits(fixed)) text = fixed;
+			}
 		} catch (error) {
 			if (signal?.aborted) throw error;
 			logger.warn("Summary number fix request failed; blanking unseen numbers", {

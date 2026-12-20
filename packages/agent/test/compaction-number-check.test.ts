@@ -14,6 +14,7 @@ import {
 import type { AssistantMessage, Context, Model, SimpleStreamOptions } from "@oh-my-pi/pi-ai";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import * as snapcompact from "@oh-my-pi/snapcompact";
+import { Type } from "@sinclair/typebox";
 
 /**
  * Defends `compaction.numberCheck`: a summary may keep only numbers its input
@@ -240,5 +241,90 @@ describe("compaction.numberCheck", () => {
 		expect(checked.details).toMatchObject({ numberCheck: { unseenNumbers: ["5555"], blanked: ["5555"] } });
 		expect(unchecked.summary).toStartWith("- 5555 tests pass");
 		expect(unchecked.details).not.toHaveProperty("numberCheck");
+	});
+
+	test("checks signed numbers by sign on both sides, not identifier hyphens", () => {
+		const seen = numbersSeenIn(["temperature dropped to -12, then rose by 3", "range 7-9 on claude-sonnet-4-5"]);
+
+		expect(unseenNumbers("dropped to -12, rose by 3", seen)).toEqual([]);
+		expect(unseenNumbers("dropped to 12", seen)).toEqual(["12"]);
+		expect(unseenNumbers("dropped to -13; range 7-9", seen)).toEqual(["-13"]);
+		expect(unseenNumbers("rose by -3", seen)).toEqual(["-3"]);
+		expect(blankUnseenNumbers("now -13 degrees", seen)).toBe("now ? degrees");
+		expect(unseenNumbers("on claude-sonnet-4-5, range 9", seen)).toEqual([]);
+	});
+
+	test("reads a packed list of any digit count as seen only when one input list holds every item", () => {
+		const scattered = numbersSeenIn(["IDs 12", "IDs 13"]);
+		const listed = numbersSeenIn(["IDs 12, 13"]);
+
+		expect(unseenNumbers("IDs 12,13", scattered)).toEqual(["12,13"]);
+		expect(blankUnseenNumbers("IDs 12,13 failed", scattered)).toBe("IDs ? failed");
+		expect(unseenNumbers("IDs 12,13", listed)).toEqual([]);
+		expect(unseenNumbers("IDs 1213", listed)).toEqual(["1213"]);
+		expect(unseenNumbers("rows 538791,481979", numbersSeenIn(["rows 538791,481979"]))).toEqual([]);
+		expect(unseenNumbers("total 1,234,567.8", numbersSeenIn(["total 1234567.80"]))).toEqual([]);
+	});
+
+	test("the fix round leaves fenced code alone and cannot open a fence", async () => {
+		const summary = ["- 4871 tests pass", "```sh", "exit 4242", "```", "- left 99"].join("\n");
+		const { result, check } = summarize(
+			summary,
+			reply(
+				[
+					"OLD: - 4871 tests pass",
+					"NEW: - 4817 tests pass",
+					"OLD: exit 4242",
+					"NEW: exit 1",
+					"OLD: - left 99",
+					"NEW: ```",
+				].join("\n"),
+			),
+		);
+
+		expect(await result).toBe(["- 4817 tests pass", "```sh", "exit 4242", "```", "- left ?"].join("\n"));
+		expect(check.report).toEqual({ unseenNumbers: ["4871", "99"], blanked: ["99"] });
+	});
+
+	test("counts numbers in the tool parameter schemas a handoff request sends", async () => {
+		const context: Context = {
+			systemPrompt: ["system"],
+			tools: [
+				{
+					name: "search",
+					description: "Search the repo.",
+					parameters: Type.Object({ limit: Type.Number({ description: "At most 250 results." }) }),
+				},
+			],
+			messages: [{ role: "user", content: "search the repo", timestamp: 1 }],
+		};
+		const mock = writer("## Goal\nsearch, capped at 250 results");
+		const check = new SummaryNumberCheck();
+
+		const document = await generateHandoffFromContext(context, getModel(), {
+			streamOptions: { apiKey: "test-key" },
+			completeImpl: mock.completeImpl,
+			numberCheck: check,
+		});
+
+		expect(document).toBe("## Goal\nsearch, capped at 250 results");
+		expect(mock.calls).toHaveLength(1);
+		expect(check.report).toBeUndefined();
+	});
+
+	test("rejects a fix round that pushes the summary over its output budget and blanks instead", async () => {
+		const check = new SummaryNumberCheck();
+		const longLine = `- 4817 tests pass ${"and every other suite also passed cleanly ".repeat(40)}`.trim();
+		const mock = writer("- 4871 tests pass", reply(`OLD: - 4871 tests pass\nNEW: ${longLine}`));
+		const result = await generateSummary(messages, getModel(), 16_384, "test-key", undefined, undefined, undefined, {
+			completeImpl: mock.completeImpl,
+			oneshotRetry: false,
+			numberCheck: check,
+			summaryMaxTokens: 64,
+		});
+
+		expect(mock.calls[0].options.maxTokens).toBe(64);
+		expect(result).toBe("- ? tests pass");
+		expect(check.report).toEqual({ unseenNumbers: ["4871"], blanked: ["4871"] });
 	});
 });

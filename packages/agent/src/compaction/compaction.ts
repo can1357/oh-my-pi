@@ -1201,8 +1201,9 @@ async function summarizeConversationWindow(
 /**
  * Run `check` on a summary `response` gave for `context`. The fix question goes
  * out as the next user turn after `response`, with the same request options, so
- * the provider reuses the cached prefix of the summary request. Without a check,
- * the summary is returned as written.
+ * the fix request extends the summary request's prefix (cacheable where the
+ * provider caches prompts). Fixes must keep the summary within the request's
+ * `maxTokens`. Without a check, the summary is returned as written.
  */
 function verifySummaryNumbers(
 	check: SummaryNumberCheck | undefined,
@@ -1214,6 +1215,7 @@ function verifySummaryNumbers(
 	span: Pick<HandoffFromContextOptions, "telemetry" | "completeImpl">,
 ): Promise<string> {
 	if (!check) return Promise.resolve(summary);
+	const { maxTokens } = requestOptions;
 	return check.verify(
 		summary,
 		numbersSeenInContext(context),
@@ -1239,6 +1241,7 @@ function verifySummaryNumbers(
 			return fix.stopReason === "stop" ? joinTextContent(fix.content) : undefined;
 		},
 		requestOptions.signal,
+		maxTokens ? text => new Tokenizer(model).checkTokenBudget(text, maxTokens).fits : undefined,
 	);
 }
 
