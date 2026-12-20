@@ -4,18 +4,28 @@ import type { KeybindingsConfig } from "@oh-my-pi/pi-coding-agent/config/keybind
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { InputController } from "@oh-my-pi/pi-coding-agent/modes/controllers/input-controller";
 import type { ComposerOwner, InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
+import { RequestMonitor } from "@oh-my-pi/pi-coding-agent/session/request-trace";
 import { imageAttachmentSource } from "@oh-my-pi/pi-coding-agent/utils/image-source";
+import { encodeRawPng } from "@oh-my-pi/pi-coding-agent/utils/png-encode";
 import type { KeyEvent, UiNode } from "@oh-my-pi/pi-tui";
 import type { InputEvent } from "@oh-my-pi/pi-tui/driver/index";
 import { TempDir } from "@oh-my-pi/pi-utils";
-import type { HtmlFormData } from "../src/tools/html-form/data";
+import type { HtmlFormData, HtmlFormResult } from "../src/tools/html-form/data";
 import { parseHtmlForm } from "../src/tools/html-form/parse";
 import type { Composer } from "../src/ui/composer/composer";
 import { HtmlFormModel } from "../src/ui/forms/html-form";
 import type { OverlayHandle } from "../src/ui/shell";
 import type { InputHarness } from "./helpers/input-harness";
+import { trackUnhandled } from "./helpers/rejection";
 import { beginSettingsTest, restoreSettingsTestState, type SettingsTestState } from "./helpers/settings-test-state";
-import { createInputContext, fakeNode, gate, type InputContextOptions, nextCall } from "./helpers/tcodingagen16";
+import {
+	createInputContext,
+	fakeNode,
+	gate,
+	type InputContextOptions,
+	nextCall,
+	submitDraft,
+} from "./helpers/tcodingagen16";
 import { key, sendKey } from "./ui/composer/harness";
 
 const KEYS: KeybindingsConfig = {
@@ -139,6 +149,17 @@ describe("InputController keybinding setup", () => {
 		expect(ctx.updateEditorBorderColor).toHaveBeenCalledTimes(1);
 	});
 
+	it("resyncs the composer when a shell draft flips between sent and kept from the model", () => {
+		const { ctx, editor } = wired();
+		editor.setText("!ls");
+		editor.setText("!!ls");
+		editor.setText("!!ls -a");
+		editor.setText("!ls -a");
+		// One border update entering bash mode; `!` ↔ `!!` keeps the mode, so the composer's state syncs instead.
+		expect(ctx.updateEditorBorderColor).toHaveBeenCalledTimes(1);
+		expect(ctx.syncComposerState).toHaveBeenCalledTimes(2);
+	});
+
 	it.each([
 		["retries the failed turn", {}, true, undefined],
 		["retries the focused view session instead of the main one", { focusedAgentId: "worker" }, true, undefined],
@@ -152,7 +173,7 @@ describe("InputController keybinding setup", () => {
 	] as const)(
 		"%s on the retry key, keeping the draft and its attachments",
 		async (_name, overrides, retried, status) => {
-			const target = { retry: vi.fn(async () => status !== "Nothing to retry") };
+			const target = { retry: vi.fn(async () => status !== "Nothing to retry"), requests: new RequestMonitor() };
 			const focused = "focusedAgentId" in overrides;
 			const { ctx, editor, press, session } = wired({
 				ctx: focused ? { ...overrides, viewSession: target } : overrides,
@@ -260,8 +281,8 @@ describe("InputController keybinding setup", () => {
 		enhancedTextPaste(enhanced, text);
 		await pasted;
 
-		expect(enhanced.editor.text()).toBe(bracketed.editor.text());
-		expect(enhanced.editor.chips().map(chip => chip.kind)).toEqual(["paste"]);
+		expect(enhanced.editor.richText()).toEqual(bracketed.editor.richText());
+		expect(enhanced.editor.richText()[0]).toMatchObject({ type: "paste" });
 		expect(enhanced.editor.expandedText()).toBe(`${text} `);
 	});
 
@@ -298,6 +319,48 @@ describe("InputController keybinding setup", () => {
 		expect(press("ctrl+shift+k")).toBe("composer");
 		expect(handler).toHaveBeenCalledTimes(1);
 	});
+	it.each([
+		[
+			"async rejection",
+			async () => {
+				throw new Error("boom");
+			},
+		],
+		[
+			"sync throw",
+			() => {
+				throw new Error("boom");
+			},
+		],
+	] as const)(
+		"reports an extension shortcut %s through emitError instead of an unhandled rejection",
+		async (_name, handler) => {
+			const emitError = vi.fn();
+			const extensionRunner = {
+				getShortcuts: () => new Map([["ctrl+shift+k", { extensionPath: "/ext/fail.ts", handler }]]),
+				isExtensionActive: () => true,
+				createCommandContext: () => ({}),
+				runScoped: <T>(run: () => T) => run(),
+				emitError,
+			};
+			const { press } = wired({ session: { extensionRunner } });
+			const tracker = trackUnhandled();
+			try {
+				expect(press("ctrl+shift+k")).toBe("composer");
+				// Let the event loop report any unhandled rejection before checking.
+				const { promise, resolve } = Promise.withResolvers<void>();
+				setImmediate(resolve);
+				await promise;
+				expect(tracker.capture()).toEqual([]);
+			} finally {
+				tracker.release();
+			}
+			expect(emitError).toHaveBeenCalledTimes(1);
+			expect(emitError).toHaveBeenCalledWith(
+				expect.objectContaining({ extensionPath: "/ext/fail.ts", event: "shortcut", error: "boom" }),
+			);
+		},
+	);
 
 	function withCompactionQueue(options: InputContextOptions = {}) {
 		const t = createContext(options);
@@ -339,7 +402,8 @@ describe("InputController keybinding setup", () => {
 		await controller.handleFollowUp();
 		expect(handleCompactCommand).not.toHaveBeenCalled();
 		expect(ctx.showError).not.toHaveBeenCalled();
-		expect(ctx.yieldCompaction).toEqual({
+		expect(ctx.yieldCompaction).toMatchObject({
+			richText: ["/compact keep the API notes"],
 			text: "/compact keep the API notes",
 			sessionId: "session-1",
 			leafId: "entry-7",
@@ -353,6 +417,7 @@ describe("InputController keybinding setup", () => {
 		expect(session.prompt).not.toHaveBeenCalled();
 		expect(queueCompactionMessage).toHaveBeenCalledWith("now continue", "followUp", undefined, {
 			preserveDraft: true,
+			richText: ["now continue"],
 		});
 
 		// A steer sent after the compaction lands before the yield.
@@ -398,7 +463,7 @@ describe("InputController keybinding setup", () => {
 			editor.setText("/compact");
 			const compact = controller.handleFollowUp();
 			let message: unknown;
-			if (viaEnter) message = editor.onSubmit?.("=> after the compaction");
+			if (viaEnter) message = submitDraft(editor, "=> after the compaction");
 			else {
 				editor.setText("after the compaction");
 				message = controller.handleFollowUp();
@@ -413,6 +478,7 @@ describe("InputController keybinding setup", () => {
 			else
 				expect(queueCompactionMessage).toHaveBeenCalledWith("after the compaction", "followUp", undefined, {
 					preserveDraft: true,
+					richText: ["after the compaction"],
 				});
 		}
 	});
@@ -468,7 +534,7 @@ describe("InputController keybinding setup", () => {
 		const controller = new InputController(ctx);
 		controller.setupEditorSubmitHandler();
 
-		const submitted = editor.onSubmit?.("=> sent with Enter");
+		const submitted = submitDraft(editor, "=> sent with Enter");
 		let dispatched = false;
 		const waiting = controller.waitForSubmissionDispatches().then(() => {
 			dispatched = true;
@@ -493,6 +559,7 @@ describe("InputController keybinding setup", () => {
 
 		expect(ctx.yieldCompaction).toBeUndefined();
 		expect(session.prompt).toHaveBeenCalledWith("for the new conversation", {
+			richText: ["for the new conversation"],
 			streamingBehavior: "followUp",
 			images: undefined,
 		});
@@ -505,9 +572,13 @@ describe("InputController keybinding setup", () => {
 		const onInput = vi.fn();
 		ctx.onInputCallback = onInput;
 		new InputController(ctx).setupEditorSubmitHandler();
-		await editor.onSubmit?.("c");
+		await submitDraft(editor, "c");
 		expect(onInput).not.toHaveBeenCalled();
-		expect(session.prompt).toHaveBeenCalledWith("c", { streamingBehavior: "steer", images: undefined });
+		expect(session.prompt).toHaveBeenCalledWith("c", {
+			streamingBehavior: "steer",
+			images: undefined,
+			richText: ["c"],
+		});
 	});
 });
 
@@ -518,7 +589,7 @@ describe("InputController image paste into an image-accepting prompt", () => {
 	beforeEach(async () => {
 		settingsState = beginSettingsTest();
 		await Settings.init({ inMemory: true });
-		tempDir = await TempDir.create("@omp-prompt-image-");
+		tempDir = await TempDir.create("omp-prompt-image-");
 	});
 
 	afterEach(async () => {
@@ -533,14 +604,16 @@ describe("InputController image paste into an image-accepting prompt", () => {
 		Object.assign(t.fn.sessionManager, { getCwd: () => tempDir.path(), getArtifactsDir: () => tempDir.path() });
 		const node = fakeNode("editor");
 		const attachImage = vi.fn<(image: ImageContent) => void>();
-		if (options.acceptImages) Object.assign(t.ctx, { promptPasteTarget: { node, attachImage, setText: vi.fn() } });
+		const insertText = vi.fn<(text: string) => void>();
+		if (options.acceptImages)
+			Object.assign(t.ctx, { promptPasteTarget: { node, attachImage, setText: vi.fn(), insertText } });
 		t.setFocused(node);
 		/** The source path of the single image the prompt received. */
 		const attachedSource = () => {
 			expect(attachImage).toHaveBeenCalledTimes(1);
 			return imageAttachmentSource(attachImage.mock.calls[0]![0])?.path;
 		};
-		return { ...t, attachImage, attachedSource };
+		return { ...t, attachImage, insertText, attachedSource };
 	}
 
 	async function writePng(name: string): Promise<string> {
@@ -635,7 +708,9 @@ describe("InputController image paste into an image-accepting prompt", () => {
 		const videoPath = tempDir.join("clip.mp4");
 		await new InputController(t.ctx).handleImagePathPaste(videoPath);
 		expect(t.ctx.showStatus).toHaveBeenCalledWith("Video paste is not supported in this prompt");
-		expect(t.fn.shell.paste).toHaveBeenCalledWith(videoPath);
+		// Typed into the prompt, never pasted again: the prompt would read the path as a path paste, forever.
+		expect(t.insertText).toHaveBeenCalledWith(videoPath);
+		expect(t.fn.shell.paste).not.toHaveBeenCalled();
 		expect(t.attachImage).not.toHaveBeenCalled();
 	});
 
@@ -659,11 +734,11 @@ describe("InputController image paste into an image-accepting prompt", () => {
 	/** A focused dialog with `owner` registered as the composer owner. */
 	function ownedDialog(owner?: (dialog: UiNode) => ComposerOwner) {
 		const t = createPrompt();
-		const insertAtom = vi.spyOn(t.editor, "insertAtom");
+		const attachImage = vi.spyOn(t.editor, "attachImage");
 		const dialog = fakeNode();
 		Object.assign(t.ctx, { composerOwner: owner?.(dialog) });
 		t.setFocused(dialog);
-		return { ...t, insertAtom };
+		return { ...t, attachImage };
 	}
 
 	it("sends an enhanced image paste to the main editor only for the dialog the composer owner owns", async () => {
@@ -676,16 +751,21 @@ describe("InputController image paste into an image-accepting prompt", () => {
 		for (const row of rows) {
 			const t = ownedDialog(row.owner);
 			new InputController(t.ctx).setupKeyHandlers();
-			const settled = Promise.race([nextCall(t.insertAtom), nextCall(t.fn.showStatus)]);
+			const settled = Promise.race([nextCall(t.attachImage), nextCall(t.fn.showStatus)]);
 			enhancedImagePaste(t);
 			await settled;
-			expect(t.insertAtom.mock.calls.length, row.name).toBe(row.toEditor ? 1 : 0);
+			expect(
+				t.editor.richText().some(part => typeof part !== "string" && part.type === "image"),
+				row.name,
+			).toBe(row.toEditor);
 			expect(t.fn.showStatus.mock.calls.length > 0, row.name).toBe(!row.toEditor);
 		}
 	});
 
 	it("reads an HTML clipboard paste only for a dialog the composer owner owns", async () => {
-		const html = `<p>see</p><img src="data:image/png;base64,${TINY_PNG}">`;
+		// Two colours: an HTML paste leaves a one-colour image out as a page's placeholder.
+		const picture = encodeRawPng(new Uint8Array([0, 0, 0, 255, 255, 255]), 2, 1, 3).toString("base64");
+		const html = `<p>see</p><img src="data:image/png;base64,${picture}">`;
 		for (const owns of [true, false]) {
 			const t = ownedDialog(node => ({ node, owns: () => owns }));
 			new InputController(t.ctx).setupKeyHandlers();
@@ -697,12 +777,169 @@ describe("InputController image paste into an image-accepting prompt", () => {
 				`requests ${mime}`,
 			).toBe(true);
 
-			const attached = owns ? nextCall(t.insertAtom) : undefined;
+			const attached = owns ? nextCall(t.attachImage) : undefined;
 			osc(t, ["type=read:status=OK"], DATA(mime, base64(owns ? html : "see")), ["type=read:status=DONE"]);
 			await attached;
-			if (owns) expect(t.insertAtom).toHaveBeenCalledTimes(1);
+			if (owns) expect(t.editor.richText()).toContainEqual(expect.objectContaining({ type: "image", n: 1 }));
 			else expect(t.fn.shell.paste).toHaveBeenCalledWith("see");
 		}
+	});
+
+	it("leaves a page's one-colour placeholder image out of an HTML paste, pasting its text alone", async () => {
+		const placeholder = encodeRawPng(new Uint8Array(12).fill(128), 2, 2, 3).toString("base64");
+		const t = ownedDialog(node => ({ node, owns: () => true }));
+		new InputController(t.ctx).setupKeyHandlers();
+		const settled = Promise.race([nextCall(t.attachImage), nextCall(t.fn.shell.paste)]);
+		osc(t, ["type=read:status=OK"], DATA(".", base64("text/plain text/html")), ["type=read:status=DONE"]);
+		const html = `<p>see</p><img src="data:image/png;base64,${placeholder}">`;
+		osc(t, ["type=read:status=OK"], DATA("text/html", base64(html)), ["type=read:status=DONE"]);
+		await settled;
+		expect(t.attachImage).not.toHaveBeenCalled();
+		expect(t.fn.shell.paste).toHaveBeenCalledWith("see");
+		expect(t.fn.showStatus).toHaveBeenCalledWith("Left out 1 blank placeholder image");
+	});
+
+	it("drops an HTML paste cancelled with Escape while its images are checked", async () => {
+		const picture = encodeRawPng(new Uint8Array([0, 0, 0, 255, 255, 255]), 2, 1, 3).toString("base64");
+		const t = ownedDialog(node => ({ node, owns: () => true }));
+		new InputController(t.ctx).setupKeyHandlers();
+		const settled = Promise.race([nextCall(t.attachImage), nextCall(t.fn.shell.paste), nextCall(t.fn.showStatus)]);
+		osc(t, ["type=read:status=OK"], DATA(".", base64("text/plain text/html")), ["type=read:status=DONE"]);
+		const html = `<p>see</p><img src="data:image/png;base64,${picture}">`;
+		osc(t, ["type=read:status=OK"], DATA("text/html", base64(html)), ["type=read:status=DONE"]);
+		t.press("escape");
+		await settled;
+		expect(t.fn.showStatus).toHaveBeenCalledWith("Paste cancelled");
+		expect(t.attachImage).not.toHaveBeenCalled();
+		expect(t.editor.text()).toBe("");
+	});
+
+	it("places an HTML paste where it started when a dialog takes focus while its images are checked", async () => {
+		const picture = encodeRawPng(new Uint8Array([0, 0, 0, 255, 255, 255]), 2, 1, 3).toString("base64");
+		const t = ownedDialog(node => ({ node, owns: () => true }));
+		new InputController(t.ctx).setupKeyHandlers();
+		const settled = Promise.race([nextCall(t.attachImage), nextCall(t.fn.showStatus)]);
+		osc(t, ["type=read:status=OK"], DATA(".", base64("text/plain text/html")), ["type=read:status=DONE"]);
+		const html = `<p>see</p><img src="data:image/png;base64,${picture}">`;
+		osc(t, ["type=read:status=OK"], DATA("text/html", base64(html)), ["type=read:status=DONE"]);
+		// A selector without an image prompt opens before the image check settles.
+		t.setFocused(fakeNode());
+		await settled;
+		expect(t.fn.showStatus).not.toHaveBeenCalled();
+		expect(t.editor.text()).toContain("see");
+		expect(t.attachImage).toHaveBeenCalledTimes(1);
+	});
+
+	it("holds typing behind an enhanced paste queued after an HTML paste with an image", async () => {
+		const picture = encodeRawPng(new Uint8Array([0, 0, 0, 255, 255, 255]), 2, 1, 3).toString("base64");
+		const t = createContext();
+		const order: string[] = [];
+		t.fn.shell.paste.mockImplementation(text => {
+			order.push(`paste:${text}`);
+			return true;
+		});
+		// Held input replays through the shell, as the real one does; record when it comes back.
+		const replayed = Promise.withResolvers<void>();
+		Object.assign(t.fn.shell, {
+			input: (event: InputEvent) => {
+				if (event.type === "key") order.push(`key:${event.key.id}`);
+				replayed.resolve();
+			},
+		});
+		const attached = nextCall(vi.spyOn(t.editor, "attachImage"));
+		const second = nextCall(t.fn.shell.paste);
+		new InputController(t.ctx).setupKeyHandlers();
+		osc(t, ["type=read:status=OK"], DATA(".", base64("text/plain text/html")), ["type=read:status=DONE"]);
+		osc(
+			t,
+			["type=read:status=OK"],
+			DATA("text/html", base64(`<p>first</p><img src="data:image/png;base64,${picture}">`)),
+			["type=read:status=DONE"],
+		);
+		enhancedTextPaste(t, "second");
+		t.press("x");
+		await Promise.all([attached, second, replayed.promise]);
+		expect(order).toEqual(["paste:second", "key:x"]);
+	});
+
+	it("replays a key typed before a queued enhanced paste ahead of it", async () => {
+		const picture = encodeRawPng(new Uint8Array([0, 0, 0, 255, 255, 255]), 2, 1, 3).toString("base64");
+		const t = createContext();
+		const order: string[] = [];
+		t.fn.shell.paste.mockImplementation(text => {
+			order.push(`paste:${text}`);
+			return true;
+		});
+		Object.assign(t.fn.shell, {
+			input: (event: InputEvent) => {
+				if (event.type === "key") order.push(`key:${event.key.id}`);
+			},
+		});
+		const second = nextCall(t.fn.shell.paste);
+		new InputController(t.ctx).setupKeyHandlers();
+		osc(t, ["type=read:status=OK"], DATA(".", base64("text/plain text/html")), ["type=read:status=DONE"]);
+		osc(
+			t,
+			["type=read:status=OK"],
+			DATA("text/html", base64(`<p>first</p><img src="data:image/png;base64,${picture}">`)),
+			["type=read:status=DONE"],
+		);
+		// Typed while the HTML paste checks its images, before the second paste completes.
+		t.press("x");
+		enhancedTextPaste(t, "second");
+		await second;
+		expect(order).toEqual(["key:x", "paste:second"]);
+	});
+
+	it("replays an enhanced paste queued behind an HTML paste that Escape cancels, as a bracketed paste", async () => {
+		const picture = encodeRawPng(new Uint8Array([0, 0, 0, 255, 255, 255]), 2, 1, 3).toString("base64");
+		const t = createContext();
+		const order: string[] = [];
+		t.fn.shell.paste.mockImplementation(text => {
+			order.push(`paste:${text}`);
+			return true;
+		});
+		const replayed = Promise.withResolvers<void>();
+		Object.assign(t.fn.shell, {
+			input: (event: InputEvent) => {
+				if (event.type === "key") order.push(`key:${event.key.id}`);
+				replayed.resolve();
+			},
+		});
+		const cancelled = nextCall(t.fn.showStatus);
+		const second = nextCall(t.fn.shell.paste);
+		new InputController(t.ctx).setupKeyHandlers();
+		osc(t, ["type=read:status=OK"], DATA(".", base64("text/plain text/html")), ["type=read:status=DONE"]);
+		osc(
+			t,
+			["type=read:status=OK"],
+			DATA("text/html", base64(`<p>first</p><img src="data:image/png;base64,${picture}">`)),
+			["type=read:status=DONE"],
+		);
+		enhancedTextPaste(t, "second");
+		t.press("x");
+		t.press("escape");
+		await Promise.all([cancelled, second, replayed.promise]);
+		expect(t.fn.showStatus).toHaveBeenCalledWith("Paste cancelled");
+		expect(order).toEqual(["paste:second", "key:x"]);
+	});
+
+	it("drops an HTML paste's text when the prompt it started in loses focus while its images are checked", async () => {
+		const placeholder = encodeRawPng(new Uint8Array(12).fill(128), 2, 2, 3).toString("base64");
+		const t = createPrompt({ acceptImages: true });
+		new InputController(t.ctx).setupKeyHandlers();
+		const checked = nextCall(t.fn.showStatus);
+		osc(t, ["type=read:status=OK"], DATA(".", base64("text/plain text/html")), ["type=read:status=DONE"]);
+		const html = `<p>see</p><img src="data:image/png;base64,${placeholder}">`;
+		osc(t, ["type=read:status=OK"], DATA("text/html", base64(html)), ["type=read:status=DONE"]);
+		// The prompt closes; an unrelated field takes focus before the image check settles.
+		Object.assign(t.ctx, { promptPasteTarget: undefined });
+		t.setFocused(fakeNode("input"));
+		await checked;
+		expect(t.fn.showStatus).toHaveBeenCalledWith("Left out 1 blank placeholder image");
+		expect(t.fn.shell.paste).not.toHaveBeenCalled();
+		expect(t.insertText).not.toHaveBeenCalled();
+		expect(t.editor.text()).toBe("");
 	});
 
 	it("attaches a clipboard image to the main editor only when the composer owns the focused dialog", async () => {
@@ -741,7 +978,7 @@ describe("InputController paste into an ask form", () => {
 	/** A focused one-field form wired like the extension UI controller's, its pastes routed through the shell. */
 	function mountForm(
 		clipboard: { image?: { data: Uint8Array; mimeType: string }; text?: string },
-		onSubmit: (data: HtmlFormData) => void = () => {},
+		onSubmit: (result: HtmlFormResult) => void = () => {},
 	) {
 		const t = createContext();
 		const controller = new InputController(t.ctx, {
@@ -782,14 +1019,14 @@ describe("InputController paste into an ask form", () => {
 
 	it("holds Ctrl+V followed by Enter until the clipboard text arrives", async () => {
 		const submitted = Promise.withResolvers<HtmlFormData>();
-		const t = mountForm({ text: "from clipboard" }, data => submitted.resolve(data));
+		const t = mountForm({ text: "from clipboard" }, result => submitted.resolve(result.data));
 		t.press("ctrl+v");
 		t.press("enter");
 		expect(await submitted.promise).toEqual({ answer: "from clipboard" });
 		expect(t.editor.text()).toBe("");
 	});
 
-	it("refuses a Ctrl+V image while no note is open", async () => {
+	it("refuses a Ctrl+V image where the form takes no image pastes", async () => {
 		const t = mountForm({ image: { data: PNG_BYTES, mimeType: "image/png" } });
 		const refused = nextCall(t.fn.showStatus);
 		t.press("ctrl+v");
@@ -797,6 +1034,36 @@ describe("InputController paste into an ask form", () => {
 		expect(t.fn.showStatus).toHaveBeenCalledWith("Image paste is not supported in this prompt");
 		expect(t.editor.pendingImages).toHaveLength(0);
 		expect(t.model.data()).toEqual({ answer: "" });
+	});
+
+	it("types a video path dropped into a field that takes images, never pasting it again", async () => {
+		const t = createContext();
+		const controller = new InputController(t.ctx);
+		let dropped: Promise<void> | undefined;
+		const model = new HtmlFormModel(parseHtmlForm(`<form><label>Answer <input name="answer"></label></form>`), {
+			onSubmit: () => {},
+			onCancel: () => {},
+			onPasteImage: () => void controller.handleImagePaste(),
+			onPasteImagePath: path => {
+				dropped = controller.handleImagePathPaste(path);
+			},
+		});
+		const node = fakeNode();
+		const target = {
+			node,
+			attachImage: vi.fn(),
+			setText: vi.fn(),
+			insertText: (text: string) => model.insertText(text),
+		};
+		Object.assign(t.ctx, { promptPasteTarget: target });
+		t.setFocused(node);
+		// A re-paste would reach the form as a fresh path paste and loop without yielding (the shell mock does not forward it).
+		const path = "/Users/me/Videos/Screen Recording 2026-12-09 at 12.01.37.mov";
+		model.paste(path);
+		await dropped;
+		expect(t.fn.showStatus).toHaveBeenCalledWith("Video paste is not supported in this prompt");
+		expect(t.fn.shell.paste).not.toHaveBeenCalled();
+		expect(model.data()).toEqual({ answer: path });
 	});
 });
 

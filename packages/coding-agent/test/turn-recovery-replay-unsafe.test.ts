@@ -11,13 +11,12 @@ import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import {
 	type RecoveryCompactionResult,
 	kUsageLimitRequestProvider,
+	type TextOutputSink,
 	TurnRecovery,
 	type TurnRecoveryHost,
 } from "@oh-my-pi/pi-coding-agent/session/turn-recovery";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { createProviderErrorMessage } from "../../ai/src/providers/error-message";
-import { streamFactoryDroidGemini } from "../../ai/src/providers/factory-droid/gemini";
-import { captureFetch, gemini as factoryGemini } from "../../ai/test/helpers/factory-droid";
 
 type Block = AssistantMessage["content"][number];
 
@@ -120,7 +119,7 @@ let modelRegistry: ModelRegistry;
 
 interface HostOptions {
 	fallbackChains?: Record<string, string[]>;
-	textOutputCommitted?: boolean;
+	textOutput?: TextOutputSink;
 	messages?: AgentMessage[];
 	lastModelChangeRole?: string;
 	modelRoles?: Record<string, string>;
@@ -154,7 +153,7 @@ function createHost(current: Model = model, options: HostOptions = {}): TurnReco
 		configWarnings: [],
 		model: () => current,
 		contextFitsModel: () => options.contextFits !== false,
-		textOutputCommitted: () => options.textOutputCommitted !== false,
+		textOutput: () => options.textOutput ?? "committed",
 		thinkingLevel: () => undefined,
 		configuredThinkingLevel: () => undefined,
 		setThinkingLevel: () => {},
@@ -174,12 +173,13 @@ function createHost(current: Model = model, options: HostOptions = {}): TurnReco
 		sessionMessageAlreadyPersisted: () => false,
 		setModelWithProviderSessionReset: async () => {},
 		resolveActiveEditMode: () => "hashline",
-		syncAfterModelChange: async () => {},
+		reconcileHead: async () => {},
+		forceHeadFold: async () => {},
 		resetCurrentResponsesProviderSession: () => {},
 		maybeAutoRedeemReset: async () => ({ restored: false }),
 		runAutoCompaction: async () => ({ continuationScheduled: false }) as RecoveryCompactionResult,
 		shakeForRequestBodyReadTimeout: async () => options.shakeSucceeds === true,
-		withBashBranchTransition: <T>(operation: () => T): T => operation(),
+		withBranchTransition: <T>(operation: () => T): T => operation(),
 	};
 }
 
@@ -197,7 +197,7 @@ function continuationHost(message: AssistantMessage, options: HostOptions = {}, 
 
 describe("TurnRecovery replay-unsafe output classification", () => {
 	beforeAll(async () => {
-		tempDir = TempDir.createSync("@pi-turn-recovery-replay-");
+		tempDir = TempDir.createSync("pi-turn-recovery-replay-");
 		authStorage = await AuthStorage.create(tempDir.join("testauth.db"));
 		// Live-role resolution filters by provider auth; pin a runtime key so host env credentials don't matter.
 		authStorage.keys.setRuntime("anthropic", "test-key");
@@ -299,14 +299,15 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 		expect(rec().isRetryableError(msg(content, extra))).toBe(expected);
 	});
 
-	it.each<[string, Block[], boolean, boolean]>([
-		["committed text", [TEXT], true, false],
-		["thinking only", [THINK], true, true],
-		["tool call", [call()], true, false],
-		["uncommitted buffered text", [TEXT], false, true],
-		["uncommitted text beside a tool call", [TEXT, call()], false, false],
-	])("retry and hard fallback with a chain: %s → %p", (_label, content, committed, expected) => {
-		const recovery = rec({ fallbackChains: CHAIN, textOutputCommitted: committed });
+	it.each<[string, Block[], TextOutputSink, boolean]>([
+		["committed text", [TEXT], "committed", false],
+		["thinking only", [THINK], "committed", true],
+		["tool call", [call()], "committed", false],
+		["buffered text", [TEXT], "buffered", true],
+		["buffered text beside a tool call", [TEXT, call()], "buffered", false],
+		["discardable text", [TEXT], "discardable", true],
+	])("retry and hard fallback with a chain: %s → %p", (_label, content, textOutput, expected) => {
+		const recovery = rec({ fallbackChains: CHAIN, textOutput });
 		const message = msg(content);
 		expect(recovery.isRetryableError(message)).toBe(expected);
 		expect(recovery.isHardErrorFallbackEligible(message)).toBe(expected);
@@ -805,24 +806,6 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 		expect(continues).toEqual(["stream-stall-continue"]);
 	});
 
-	it("resumes a Factory Droid Gemini text stream that ends without a finish reason", async () => {
-		const truncated = JSON.stringify({
-			candidates: [{ content: { role: "model", parts: [{ text: "Here is the first half" }] } }],
-		});
-		const message = await streamFactoryDroidGemini(
-			factoryGemini(),
-			{ messages: [{ role: "user", content: "hi", timestamp: 1 }] },
-			{
-				baseUrl: "https://api.factory.ai/api/llm/g/v1",
-				headers: { "x-api-provider": "google" },
-				fetch: captureFetch([], [truncated]),
-			},
-		).result();
-		const { recovery, continues } = continuationHost(message);
-		expect(recovery.handleCommittedTextStreamStall(message)).toBe(true);
-		expect(continues).toEqual(["stream-stall-continue"]);
-	});
-
 	it("continues a Codex turn the native lane dropped over omp's steer after committed text", () => {
 		const astra = bundled("openai-codex", "gpt-6-astra");
 		const message = msg(
@@ -841,14 +824,14 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 	});
 
 	it("leaves uncommitted text, tool turns, other errors, and disabled retry to the error path", () => {
-		const cases: Array<[AssistantMessage, boolean]> = [
-			[stalledTextTurn(), false],
-			[stalledTextTurn([{ type: "text", text: "Reading it now" }, call()]), true],
-			[stalledTextTurn([THINK]), true],
-			[stalledTextTurn(undefined, "500 Internal Server Error"), true],
+		const cases: Array<[AssistantMessage, TextOutputSink]> = [
+			[stalledTextTurn(), "buffered"],
+			[stalledTextTurn([{ type: "text", text: "Reading it now" }, call()]), "committed"],
+			[stalledTextTurn([THINK]), "committed"],
+			[stalledTextTurn(undefined, "500 Internal Server Error"), "committed"],
 		];
-		for (const [message, textOutputCommitted] of cases) {
-			const { recovery, messages, continues } = continuationHost(message, { textOutputCommitted });
+		for (const [message, textOutput] of cases) {
+			const { recovery, messages, continues } = continuationHost(message, { textOutput });
 			expect(recovery.handleCommittedTextStreamStall(message)).toBe(false);
 			expect(messages).toHaveLength(1);
 			expect(continues).toEqual([]);

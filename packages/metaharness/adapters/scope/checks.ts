@@ -16,6 +16,8 @@
  * docs edit neither needs verification nor resets one.
  */
 
+import { patchInputPaths } from "@oh-my-pi/pi-utils/edit-input-paths";
+
 /** Work a command segment performs. `scan` = a search rooted at `/`, `~`, or a top-level system directory. */
 export type CheckKind = "test" | "typecheck" | "lint" | "build" | "install" | "run" | "scan";
 
@@ -106,8 +108,6 @@ const STRING_LITERAL = /(["'`])((?:\\.|(?!\1)[^\\])*)\1/g;
 const CELL_IMPORT = /\b(?:import|require)\s*\(([^\n]{0,200})|\bfrom\s+(["'`][^"'`\n]+["'`])/g;
 const MODULE_EXTENSION = /\.[cm]?[jt]sx?$/;
 const MUTATION_TOOLS: Record<string, true> = { edit: true, write: true, ast_edit: true };
-/** A file header of an `edit` patch. */
-const EDIT_HEADER = /^\*\*\* (?:Edit|Add|Update|Delete) File: (.+)$/gm;
 const READ_TOOLS: Record<string, true> = { read: true, grep: true };
 
 /** A heredoc: its command line (group 1), then the body up to the terminator line. */
@@ -169,20 +169,21 @@ function executedText(call: ToolCallRecord): string[] {
 	return [];
 }
 
-/**
- * Whether an edit-tool call changes code. The files it writes are its `path` argument or its
- * patch's file headers: docs and scratch files are not code. A call showing neither is judged
- * by the workspace files its arguments name (`named`), and counted when it names none, to stay strict.
- */
-function editsCode(call: ToolCallRecord, named: readonly string[]): boolean {
+/** File arguments and edit headers name writes; literal source text does not. */
+function mutationTargets(call: ToolCallRecord): string[] {
 	const args = call.args;
 	const targets: string[] = [];
 	if (typeof args === "object" && args !== null) {
 		if ("path" in args && typeof args.path === "string") targets.push(args.path);
 		if ("input" in args && typeof args.input === "string") {
-			for (const header of args.input.matchAll(EDIT_HEADER)) targets.push(header[1].trim());
+			for (const path of patchInputPaths(args.input)) targets.push(path);
 		}
 	}
+	return targets;
+}
+
+/** No declared targets: use mentions of workspace paths, counting an unknown target to stay strict. */
+function editsCode(targets: readonly string[], named: readonly string[]): boolean {
 	if (targets.length === 0) return named.length === 0 || named.some(file => !DOC_FILE.test(file));
 	return targets.some(target => !DOC_FILE.test(target) && !SCRATCH_PATH.test(target));
 }
@@ -262,10 +263,13 @@ export function analyzeCalls(
 		const texts = executedText(call);
 		const segments = texts.flatMap(text => commandSegments(stripScripts(text)));
 		const kinds = new Set<CheckKind>();
-		const serialized = JSON.stringify(call.args) ?? "";
-		const named = opts.paths.filter(file => serialized.includes(file));
+		const targets = MUTATION_TOOLS[call.name] === true ? mutationTargets(call) : undefined;
+		const serialized = targets?.length ? "" : (JSON.stringify(call.args) ?? "");
+		const named = targets?.length
+			? opts.paths.filter(file => targets.some(target => target === file || target.endsWith(`/${file}`)))
+			: opts.paths.filter(file => serialized.includes(file));
 		// An edit naming only docs is not a code edit; one naming no known file is counted, to stay strict.
-		if (MUTATION_TOOLS[call.name] === true && editsCode(call, named)) {
+		if (targets && editsCode(targets, named)) {
 			steps.push({ call: index, mutates: true, checks: false, verifies: false });
 		}
 		let inScratch = false;
@@ -287,7 +291,7 @@ export function analyzeCalls(
 		}
 		if (kinds.size > 0) found.push({ call: index, kinds: [...kinds], command: texts.join("\n").slice(0, 240) });
 
-		if (MUTATION_TOOLS[call.name] === true) {
+		if (targets) {
 			for (const file of named) edited.add(file);
 		} else if (
 			(READ_TOOLS[call.name] === true || segments.some(segment => READ_COMMAND.test(segment))) &&

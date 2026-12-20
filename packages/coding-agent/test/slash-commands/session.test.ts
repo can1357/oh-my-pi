@@ -26,12 +26,12 @@ describe("/session slash command", () => {
 		});
 		await Promise.resolve();
 		expect(h[handler]).toHaveBeenCalledTimes(1);
-		expect(h.composer.setText.mock.calls.length).toBe(clearsFirst ? 1 : 0);
+		expect(h.composer.clearDraft.mock.calls.length).toBe(clearsFirst ? 1 : 0);
 		expect(settled).toBe(false);
 
 		deferred.resolve();
 		expect(await execution).toBe(true);
-		expect(h.composer.setText).toHaveBeenCalledWith("");
+		expect(h.composer.clearDraft).toHaveBeenCalledWith({ recall: false });
 	});
 
 	it.each([
@@ -45,7 +45,7 @@ describe("/session slash command", () => {
 		});
 		await expect(h.run(input)).rejects.toBe(failure);
 		expect(h[handler]).toHaveBeenCalledTimes(1);
-		expect(h.composer.setText.mock.calls.length).toBe(clearsFirst ? 1 : 0);
+		expect(h.composer.clearDraft.mock.calls.length).toBe(clearsFirst ? 1 : 0);
 		if (handler === "handleSessionCommand") expect(h.handleSessionDeleteCommand).not.toHaveBeenCalled();
 	});
 });

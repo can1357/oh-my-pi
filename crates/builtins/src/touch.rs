@@ -25,7 +25,7 @@ use uucore::{display::Quotable, parser::shortcut_value_parser::ShortcutValuePars
 use thiserror::Error as ThisError;
 
 use crate::{
-	host::{Host, Utility, format_usage, matches_parser},
+	host::{Host, Utility, format_usage, matches_parser, strip_errno},
 	time_zone::shell_time_zone,
 };
 
@@ -35,7 +35,7 @@ enum TouchError {
 	InvalidDateFormat(String),
 	#[error("Source has invalid access or modification time: {}", display_file_time(.0))]
 	InvalidFiletime(SystemTime),
-	#[error("failed to get attributes of {}: {}", .0.quote(), io_error(.1))]
+	#[error("failed to get attributes of {}: {}", .0.quote(), strip_errno(.1))]
 	ReferenceFileInaccessible(PathBuf, std::io::Error),
 	#[cfg(windows)]
 	#[error("GetFinalPathNameByHandleW failed with code {0}")]
@@ -44,22 +44,8 @@ enum TouchError {
 	Message(String),
 }
 
-fn io_error(error: &std::io::Error) -> String {
-	if error.raw_os_error().is_some() {
-		match error.kind() {
-			ErrorKind::NotFound => "No such file or directory".into(),
-			ErrorKind::PermissionDenied => "Permission denied".into(),
-			ErrorKind::AlreadyExists => "Already exists".into(),
-			ErrorKind::WouldBlock => "Would block".into(),
-			_ => error.to_string().split(" (os error ").next().unwrap_or_default().into(),
-		}
-	} else {
-		error.to_string()
-	}
-}
-
 fn io_context(error: std::io::Error, context: impl std::fmt::Display) -> TouchError {
-	TouchError::Message(format!("{context}: {}", io_error(&error)))
+	TouchError::Message(format!("{context}: {}", strip_errno(&error)))
 }
 
 /// Options contains all the possible behaviors and flags for touch.
@@ -1053,6 +1039,33 @@ mod tests {
 		assert_eq!(code, 0);
 		assert_eq!(capture.err(), "");
 		assert_eq!(unix_seconds(times_of(&root.join("stamp")).1), 981_140_706);
+	}
+
+	/// `EPERM` prints the OS's text, `Operation not permitted`, as GNU's
+	/// `touch` does, not `EACCES`'s `Permission denied`, though Rust's
+	/// `ErrorKind` for both is `PermissionDenied`. Explicit times on a file
+	/// another user owns need `CAP_FOWNER`, and `utimensat` refuses them with
+	/// `EPERM`. As root, the test takes `nobody`'s file system user ID on its
+	/// own thread around the run with [`AsNobody`](crate::host::AsNobody),
+	/// which also clears `CAP_FOWNER` from that thread's effective set and
+	/// gives both back when dropped; `-h` makes `touch` set the times by
+	/// path, with `utimensat` on this thread. It returns early where the
+	/// thread cannot take another file system user ID: in a process that is
+	/// not root, or where `setfsuid` does not take.
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn eperm_from_utimensat_is_operation_not_permitted() {
+		use std::os::unix::fs::PermissionsExt as _;
+
+		let (_dir, root) = canonical_tempdir();
+		// `nobody` must reach the file for its times to be refused.
+		fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).unwrap();
+		fs::write(root.join("f"), b"x").unwrap();
+		let Some(nobody) = crate::host::AsNobody::new() else { return };
+		let (code, capture) = run_util::<Touch>(&["-h", "-d", "@0", "f"], "", &root);
+		drop(nobody);
+		let err = capture.err();
+		assert_eq!((code, err.as_str()), (1, "touch: setting times of 'f': Operation not permitted\n"));
 	}
 
 	#[test]

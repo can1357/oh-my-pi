@@ -59,6 +59,14 @@ describe("ModelsConfigSchema compat overrides", () => {
 });
 
 describe("ModelsConfigSchema model fields", () => {
+	test("accepts the native SubQ judgment API", () => {
+		const config = providerWith({
+			api: "subq-systemone",
+			models: [{ id: "subq-snap-latest", kind: "judge" }],
+		});
+		expect(ModelsConfigSchema(config)).not.toBeInstanceOf(OmpErrors);
+	});
+
 	test("accepts the cl100k tokenizer and rejects an unknown one", () => {
 		const config = (tokenizer: string) =>
 			providerWith({ models: [{ id: "legacy-gpt-4", api: "openai-completions", tokenizer }] });
@@ -134,6 +142,17 @@ describe("model kind must match its api", () => {
 			/modelOverrides\.x: kind "tts" does not match api "openai-images"/,
 		);
 		validate({ ...provider, modelOverrides: { "gpt-image-2": { kind: "image", api: "openai-images" } } })();
+		// An exact key's kind is checked against the api a matching wildcard key layers under it.
+		validate({
+			...provider,
+			modelOverrides: { "gpt-image-*": { api: "openai-speech" }, "gpt-image-2": { kind: "tts" } },
+		})();
+		expect(
+			validate({
+				...provider,
+				modelOverrides: { "gpt-image-*": { api: "openai-speech" }, "gpt-image-2": { kind: "embedding" } },
+			}),
+		).toThrow(/modelOverrides\.gpt-image-2: kind "embedding" does not match api "openai-speech"/);
 		// A built-in provider names no api in the file.
 		validateProviderConfiguration(
 			"openrouter",
@@ -160,7 +179,7 @@ describe("models.yml input modality the catalog cannot express (#16342)", () => 
 		JSON.stringify({ providers: { openrouter: { baseUrl, apiKey: "sk-test", api: "openai-completions", models } } });
 
 	function writeModelsFile(...models: { id: string; input: unknown[] }[]): string {
-		const file = path.join(TempDir.createSync("@models-config-input-").path(), "models.yml");
+		const file = path.join(TempDir.createSync("models-config-input-").path(), "models.yml");
 		fs.writeFileSync(file, modelsJson(...models));
 		return file;
 	}
@@ -169,7 +188,7 @@ describe("models.yml input modality the catalog cannot express (#16342)", () => 
 		const config = ModelsConfigFile.relocate(writeModelsFile(videoModel));
 		const result = config.tryLoad();
 		if (result.status !== "ok") throw new Error("expected the file to load");
-		expect(firstInput(result)).toEqual(catalogModalities);
+		expect(firstInput(result)).toEqual(["text", "image"]);
 		const [warning] = result.warnings;
 		const parts = ['provider "openrouter"', `model "${videoModel.id}"`, 'modality "video"', ...catalogModalities];
 		for (const part of parts) expect(warning).toContain(part);
@@ -206,12 +225,48 @@ describe("models.yml input modality the catalog cannot express (#16342)", () => 
 			await registry.refresh("offline", { refreshCommandCredentials: true });
 			expect(registry.getError()).toBeUndefined();
 			const input: readonly string[] = registry.getAll().find(entry => entry.id === videoModel.id)?.input ?? [];
-			expect(input).toEqual(catalogModalities);
+			expect(input).toEqual(["text", "image"]);
 			const warnings = registry.drainConfigWarnings().filter(warning => warning.includes('modality "video"'));
 			expect(warnings).toHaveLength(1);
 			expect(warnings[0]).toContain(`model "${videoModel.id}"`);
 		} finally {
 			authStorage.close();
 		}
+	});
+});
+
+describe("models.yml values older files may carry", () => {
+	test("an unknown endpoint type or reasoningDisableMode maps to the closest value, or is ignored when none is close", () => {
+		const file = path.join(TempDir.createSync("models-config-lenient-").path(), "models.yml");
+		fs.writeFileSync(
+			file,
+			JSON.stringify({
+				providers: {
+					p: {
+						baseUrl,
+						apiKey: "K",
+						api: "openai-completions",
+						type: "aphrodite",
+						compat: { reasoningDisableMode: "none", whenThinking: { reasoningDisableMode: "none-effort" } },
+						models: [{ id: "m", compat: { reasoningDisableMode: "off" } }],
+					},
+					q: { baseUrl, apiKey: "K", api: "openai-completions", type: "tgi", models: [{ id: "m" }] },
+				},
+			}),
+		);
+		const result = ModelsConfigFile.relocate(file).tryLoad();
+		if (result.status !== "ok") throw new Error(`expected the file to load: ${JSON.stringify(result)}`);
+		const p = result.value?.providers?.p;
+		expect(p?.type).toBe("vllm");
+		expect(p?.compat?.reasoningDisableMode).toBe("none-effort");
+		expect(p?.compat?.whenThinking?.reasoningDisableMode).toBe("none-effort");
+		expect(p?.models?.[0]?.compat?.reasoningDisableMode).toBeUndefined();
+		expect(result.value?.providers?.q?.type).toBeUndefined();
+		expect(result.warnings).toEqual([
+			expect.stringContaining('type "aphrodite" is not a known value — using "vllm"'),
+			expect.stringContaining('reasoningDisableMode "none" is not a known value — using "none-effort"'),
+			expect.stringContaining('reasoningDisableMode "off" is not supported'),
+			expect.stringContaining('type "tgi" is not supported'),
+		]);
 	});
 });

@@ -61,7 +61,15 @@ For headless or remote setups backed by a shared auth broker, the CLI exposes `o
 
 When a model has no credentials, `omp` tells you to run `/login` or set the provider's environment variable.
 
+For Google, open `/login` and choose **Google (Google AI Ultra plan or Gemini API key)**. Choose **Sign in with Google (AI Ultra)** to use your plan, or **Gemini API key** to use a separate key from [Google AI Studio](https://aistudio.google.com/apikey). After you link the plan, the menu calls it **Google AI Ultra**. The plan includes Gemini Helium, Gemini 4 Hydrogen, Gemini 4 Neon, Gemini 4 Carbon, and Gemini 3.5 Flash-Lite. These models share one monthly allowance for third-party apps such as omp. It is separate from your Google AI Ultra limits in AI Studio and Antigravity. Cached input uses the allowance at a lower rate, and larger reasoning models use it up faster than smaller ones. When the allowance runs out, omp pauses every plan model on that account until it resets; until then, use a Gemini API key or continue in [Antigravity](https://antigravity.google/). If Google refuses an account without an eligible plan, omp links to [ai.dev/ultra](https://ai.dev/ultra) to upgrade. Plan requests follow the [Gemini API Unpaid Services Terms](https://ai.google.dev/gemini-api/terms#unpaid-services). Learn more at [ai.dev/connect](https://ai.dev/connect).
+
 For ClinePass, set `CLINE_API_KEY` or run `/login cline-pass` to open the Cline dashboard and validate a newly created API key against `/users/me`, without a completion probe or subscription-quota charge. OMP refreshes membership from Cline's public recommended-models endpoint and bundles reviewed Cline metadata for offline startup. New live IDs are enriched from upstream references or use conservative metadata without invented reasoning controls. `omp usage` reports five-hour, weekly, and monthly quota windows. Free-tier models are marked `(free)` and use the same key; subscription models show API-equivalent reference pricing, while streamed gateway cost is authoritative for the actual charge. Requests mirror Cline CLI client headers and a stable per-session task ID; reasoning controls remain model-specific.
+
+**Muse Glimmer 1.5 is free with any stencil.so account.** Run `/login stencil`, then select `stencil/meta/muse-glimmer-1.5` in `/model`. It supports text and image input, tools, a 1,048,576-token context window, and `low`, `medium`, `high`, or `xhigh` reasoning (default `xhigh`). No omp pass is required.
+
+Stencil Cloud also accepts a personal `sk-omp-…` key in `STENCIL_API_KEY`. The omp pass default is `stencil/deepseek/deepseek-v4.1-flash`. The chat roster is bundled for offline selection; live discovery replaces it with the models available to your account. Anthropic models use Messages, OpenAI models use Responses, and the rest use Chat Completions. The `jev-*` judges use Cloud's System One route and require a pass. `omp usage` shows the plan's 5-hour and weekly windows. `STENCIL_CLOUD_URL` points every Cloud route at another deployment. Session turns go through Cloud's [delta tunnel](./models.md#delta-tunnel), which uploads only what changed since the previous request, and fall back to HTTP when the server refuses it; `providers.deltaTunnel: false` turns it off. Claude and OpenAI models whose roster row lists the `compaction` capability compact natively through Cloud ([remote compaction](./compaction.md)).
+
+On **omp pass Max only**, `/fast` and `/ultrafast` spend more of the plan pool per token. They require a tier advertised by Cloud for the selected model: Fast on direct Opus 5.5 or GPT-6.2 Sol, Ultrafast on direct Sol only. Core and Pro use standard speed. A bundled model is not proof of availability. Turn the mode off to return to standard; changing Opus speed also changes its prompt cache.
 
 For Command Code, set `COMMAND_CODE_API_KEY` or run `/login commandcode`; login checks the key against Command Code's `/alpha/whoami` endpoint and rejects it only on a 401, as the Command Code CLI does, so a 403 or an unreachable check keeps the key. Claude models use the Anthropic Messages endpoint, the ten GPT models use the OpenAI Responses endpoint, and every other model uses Chat Completions, the same split the Command Code CLI uses. Thinking levels, image input, output limits, and prices follow the Command Code CLI's model registry; Claude Sonnet 5.5, whose thinking levels and image input that registry does not list yet, takes those two from Anthropic's catalog. The GPT models can run hosted web search, but not hosted image generation, which Command Code does not serve. TypeSafe's `typesafe/jev` decision model is available to the `judge` role. `omp usage`, `/usage`, and the status line show the credit balance, plus the five-hour and weekly windows on plans that have them. These figures come from the account endpoints the Command Code CLI uses; the Provider API docs do not document them.
 
@@ -122,6 +130,7 @@ The variables below supply credentials after runtime/config overrides and stored
 | `chutes`                         | `CHUTES_API_KEY`                                                                    |
 | `commandcode`                    | `COMMAND_CODE_API_KEY`, then `COMMANDCODE_API_KEY`                                  |
 | `coralbricks`                    | `CORAL_API_KEY`, then `CORALBRICKS_API_KEY`                                         |
+| `coralbricks-subscription`       | `CORAL_SUBSCRIPTION_KEY`, then `CORALBRICKS_SUBSCRIPTION_KEY`                       |
 | `deepinfra`                      | `DEEPINFRA_API_KEY`                                                                 |
 | `deepseek`                       | `DEEPSEEK_API_KEY`                                                                  |
 | `siliconflow`                    | `SILICONFLOW_API_KEY`                                                               |
@@ -150,6 +159,7 @@ The variables below supply credentials after runtime/config overrides and stored
 | `liquid`                         | `LIQUID_API_KEY`                                                                    |
 | `nace`                           | `NACE_API_KEY`                                                                      |
 | `snowflake`                      | `SNOWFLAKE_PAT` + `SNOWFLAKE_ACCOUNT`                                               |
+| `subq`                           | `SUBQ_API_KEY`                                                                      |
 | `litellm`                        | `LITELLM_API_KEY`; optional `LITELLM_BASE_URL` for the proxy endpoint               |
 | `bifrost`                        | `BIFROST_API_KEY`; optional `BIFROST_BASE_URL` for the gateway endpoint             |
 | `modal`                          | `MODAL_PROXY_TOKEN`; optional `MODAL_BASE_URL` for dedicated endpoints              |
@@ -165,6 +175,7 @@ The variables below supply credentials after runtime/config overrides and stored
 | `minimax-code`                   | `MINIMAX_CODE_API_KEY`                                                              |
 | `minimax-code-cn`                | `MINIMAX_CODE_CN_API_KEY`                                                           |
 | `minimax`                        | `MINIMAX_API_KEY`                                                                   |
+| `minimax-cn`                     | `MINIMAX_CN_API_KEY`                                                                |
 | `alibaba-coding-plan`            | `ALIBABA_CODING_PLAN_API_KEY`                                                       |
 | `sakana`                         | `SAKANA_API_KEY`, then `FUGU_API_KEY`                                               |
 | `sambanova`                      | `SAMBANOVA_API_KEY`                                                                 |
@@ -175,7 +186,7 @@ The variables below supply credentials after runtime/config overrides and stored
 | `gitlab-duo`, `gitlab-duo-agent` | `GITLAB_TOKEN`                                                                      |
 | `opencode-zen`, `opencode-go`    | `OPENCODE_API_KEY`                                                                  |
 | `cline-pass`                     | `CLINE_API_KEY`                                                                     |
-| `factory-droid`                  | none — use `/login factory-droid`                                                   |
+| `stencil`                        | `STENCIL_API_KEY` (`sk-omp-…`) or `/login stencil`; optional `STENCIL_CLOUD_URL`    |
 | `firepass`                       | `FIREPASS_API_KEY`                                                                  |
 | `wafer-serverless`               | `WAFER_SERVERLESS_API_KEY`                                                          |
 | `xiaomi`                         | `XIAOMI_API_KEY`                                                                    |

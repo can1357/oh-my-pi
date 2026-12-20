@@ -155,6 +155,9 @@ pub struct Options {
 	/// unfinished end is drawn as it will most likely continue.
 	#[serde(skip_serializing)]
 	pub streaming:      bool,
+	/// The host supplies live output separately; replay still uses the journal.
+	#[serde(skip)]
+	pub omit_output:    bool,
 }
 impl Default for Options {
 	fn default() -> Self {
@@ -169,6 +172,7 @@ impl Default for Options {
 			selected_node:  None,
 			expanded_nodes: Vec::new(),
 			streaming:      false,
+			omit_output:    false,
 		}
 	}
 }

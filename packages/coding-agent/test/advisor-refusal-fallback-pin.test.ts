@@ -29,7 +29,7 @@ describe("advisor classifier-refusal fallback", () => {
 	let session: AgentSession | undefined;
 
 	beforeAll(() => {
-		tempDir = TempDir.createSync("@pi-advisor-refusal-pin-");
+		tempDir = TempDir.createSync("pi-advisor-refusal-pin-");
 		authStorage = createInMemoryAuthStorage();
 		authStorage.keys.setRuntime("anthropic", "test-key");
 		authStorage.keys.setRuntime("google", "test-key");
@@ -156,14 +156,14 @@ describe("advisor classifier-refusal fallback", () => {
 		const fallback = fallbackRefuses ? secondFallback : advisorFallback;
 		expect(advisorRequests).toContain(advisorPrimary.id);
 		expect(advisorRequests).toContain(advisorFallback.id);
-		expect(s.getAdvisorAgent()?.state.model.id).toBe(fallback.id);
+		expect(s.getAdvisorAgent()?.requireModel().id).toBe(fallback.id);
 
 		const start = advisorRequests.length;
 		vi.spyOn(Date, "now").mockReturnValue(Date.now() + PAST_COOLDOWN_MS);
 		await review("turn after the cooldown window");
 		const expected = failure === "refusal" ? fallback.id : advisorPrimary.id;
 		expect(advisorRequests.slice(start)).toEqual([expected]);
-		expect(s.getAdvisorAgent()?.state.model.id).toBe(expected);
+		expect(s.getAdvisorAgent()?.requireModel().id).toBe(expected);
 	});
 
 	it("retries the refusing primary after the session compacts", async () => {
@@ -178,6 +178,6 @@ describe("advisor classifier-refusal fallback", () => {
 		await review("turn after compaction");
 
 		expect(advisorRequests.filter(id => id === advisorPrimary.id)).toHaveLength(refusals + 1);
-		expect(s.getAdvisorAgent()?.state.model.id).toBe(advisorPrimary.id);
+		expect(s.getAdvisorAgent()?.requireModel().id).toBe(advisorPrimary.id);
 	});
 });

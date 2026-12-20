@@ -186,8 +186,8 @@ const hasErrorStartingWith = (result: GcResult, prefix: string) =>
 	result.archive?.errors.some(error => error.startsWith(prefix));
 
 /** Runs `run` while another writer holds `id`'s session ownership lease. */
-async function withLease<T>(id: string, file: string, run: () => Promise<T>): Promise<T> {
-	const release = new FileSessionStorage().claimSession(id, file);
+async function withLease<T>(id: string, file: string, run: () => Promise<T>, agentDir = root): Promise<T> {
+	const release = new FileSessionStorage(getSessionsDir(agentDir)).claimSession(id, file);
 	if (!release) throw new Error("Expected to claim the session lease");
 	try {
 		return await run();
@@ -631,6 +631,27 @@ describe("runGcCommand cold-session archive", () => {
 		expect(await exists(path.join(archiveDir(), "archive-me", "0.bash.log"))).toBe(true);
 		for (const kept of [keepRecent, pending, interrupted, parent, nested]) expect(await exists(kept)).toBe(true);
 		expect(await exists(path.join(archiveDir(), "parent.jsonl.gz"))).toBe(false);
+	});
+
+	test("keeps a session tree in place while its own or a nested session's lease is held", async () => {
+		const free = await writeSession("free", "complete", { ageDays: 90 });
+		const owned = await writeSession("owned", "complete", { ageDays: 90 });
+		const parent = await writeSession("parent", "complete", { ageDays: 90 });
+		const child = await writeJsonl(
+			path.join(parent.slice(0, -".jsonl".length), "child.jsonl"),
+			[header("child"), { type: "message", message: STATUS_TAIL.complete }],
+			90,
+		);
+
+		const [dryRun, applied] = await withLease("owned", owned, () =>
+			withLease("child", child, async () => [await archiveGc({ apply: false }), await archiveGc()]),
+		);
+
+		expect(dryRun.archive).toMatchObject({ wouldArchive: 1, skippedActive: 2 });
+		expect(applied.archive).toMatchObject({ archived: 1, skippedActive: 2, errors: [] });
+		expect(await exists(free)).toBe(false);
+		for (const kept of [owned, parent, child]) expect(await exists(kept)).toBe(true);
+		expect((await fs.readdir(archiveDir())).sort()).toEqual(["free.jsonl.gz"]);
 	});
 
 	test("keeps the source journal when compression encounters a read error", async () => {
@@ -1367,8 +1388,11 @@ describe("runGcCommand stale state", () => {
 		// `--continue` in this terminal reopens the replica it last switched to.
 		await writeAged(getTerminalSessionsDir(agentDir), "tty-guest", `${root}\n${resumed}\n`);
 		// A live guest writing its replica holds the session's ownership lease.
-		const result = await withLease(heldId, held, () =>
-			gc({ agentDir, stale: true, staleRetainNewest: 0, staleRetainDays: 30, apply: true }),
+		const result = await withLease(
+			heldId,
+			held,
+			() => gc({ agentDir, stale: true, staleRetainNewest: 0, staleRetainDays: 30, apply: true }),
+			agentDir,
 		);
 
 		expect(result.stale).toMatchObject({ expiredReplicas: 1, deleted: 1, errors: [] });

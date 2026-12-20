@@ -46,6 +46,7 @@ export type RpcGoalSession = Pick<
 	| "promptCustomMessage"
 	| "waitForIdle"
 	| "isStreaming"
+	| "isRunActive"
 	| "isDisposed"
 	| "isSessionTransitioning"
 	| "hasAdmittedSubmission"
@@ -273,7 +274,9 @@ export class RpcGoalController {
 		const enabledTools = this.#session.getEnabledToolNames();
 		const state = await start();
 		this.#goalToolAddedByMode = !enabledTools.includes("goal");
-		await this.#session.setActiveToolsByName([...new Set([...enabledTools, "goal"])]);
+		await this.#session.setActiveToolsByName([...new Set([...enabledTools, "goal"])], {
+			modeSwitch: this.#goalToolAddedByMode,
+		});
 		this.#session.setGoalModeState(state);
 		this.#resetContinuation();
 		if (this.#session.isStreaming) {
@@ -364,7 +367,9 @@ export class RpcGoalController {
 		if (!restored?.goal) return;
 		const enabledTools = this.#session.getEnabledToolNames();
 		this.#goalToolAddedByMode = !enabledTools.includes("goal");
-		await this.#session.setActiveToolsByName([...new Set([...enabledTools, "goal"])]);
+		await this.#session.setActiveToolsByName([...new Set([...enabledTools, "goal"])], {
+			modeSwitch: this.#goalToolAddedByMode,
+		});
 	}
 
 	/**
@@ -446,8 +451,11 @@ export class RpcGoalController {
 			}
 			this.#continuationScheduled = false;
 			const session = this.#session;
+			// An open run counts even while it is paused on background jobs or subagents and nothing streams: it still
+			// ends with its own agent_end, which counts the turn off and schedules the next continuation.
 			const idle =
 				!session.isStreaming &&
+				!session.isRunActive &&
 				!session.hasAdmittedSubmission &&
 				session.queuedMessageCount === 0 &&
 				!session.isSessionTransitioning;

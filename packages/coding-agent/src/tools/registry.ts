@@ -1,7 +1,9 @@
 import type { AgentOptions, AgentTelemetryConfig, AgentTool, AgentToolContext } from "@oh-my-pi/pi-agent-core";
+import type { ThinkingLevel } from "@oh-my-pi/pi-agent-core/thinking";
 import type { ToolConversationState } from "./tool-state";
 import type { FetchImpl, ImageContent, Message, Model, ServiceTierByFamily, ToolChoice } from "@oh-my-pi/pi-ai";
 import { logger } from "@oh-my-pi/pi-utils";
+import type { NamedSecretEntry } from "../secrets/obfuscator";
 import type { AsyncJobManagerApi } from "../async/job-manager";
 import type { NotifyBatch } from "../async/notify";
 import type { Rule } from "../capability/rule";
@@ -45,6 +47,7 @@ import type { ToolChoiceQueue } from "../session/tool-choice-queue";
 import { TaskTool } from "../task";
 import type { PerCallModelAdvertisement } from "../task/model-approval";
 import type { AgentOutputManager } from "../task/output-manager";
+import type { PromptCacheFanout } from "../task/prompt-cache-fanout";
 import { type AgentDefinition, canSpawnAtDepth } from "../task/types";
 import type { WorkPoolYieldItem } from "../task/workpool-yield";
 import type { EventBus } from "../utils/event-bus";
@@ -65,7 +68,6 @@ import { GithubTool } from "./gh";
 import { GitlabTool } from "./gl";
 import { GlobTool } from "./glob";
 import { GrepTool } from "./grep";
-import { isIrcEnabled } from "../irc/messaging";
 import { FindTool, isFindEnabled } from "./jfind";
 import { LearnTool } from "./learn";
 import { ManageSkillTool } from "./manage-skill";
@@ -79,6 +81,7 @@ import { type PlanProposalHandler, specialToolCommands } from "./resolve";
 import { SecurityScanTool } from "./security-scan";
 import { supportsExternalThinking, ThinkTool } from "./think";
 import { TodoTool } from "./todo";
+import { supportsVideoRead, VideoReadTool } from "./video-read";
 import { WriteTool } from "./write";
 import type * as VibeTools from "./vibe";
 import { WaitTool } from "./wait";
@@ -89,7 +92,6 @@ import {
 	cfgAskEnabled,
 	cfgAstEditEnabled,
 	cfgAstGrepEnabled,
-	cfgAsyncEnabled,
 	cfgCheckpointEnabled,
 	cfgDebugEnabled,
 	cfgFindEnabled,
@@ -97,7 +99,6 @@ import {
 	cfgGitlabEnabled,
 	cfgGlobEnabled,
 	cfgGrepEnabled,
-	cfgLaunchEnabled,
 	cfgSecurityEnabled,
 	cfgTodoEnabled,
 	cfgToolsCommands,
@@ -111,6 +112,7 @@ import { cfgPythonInterpreter } from "../eval/settings";
 import { cfgExternalThinking } from "../session/settings";
 import { cfgGoalEnabled } from "../goals/settings";
 import { cfgLspEnabled } from "../lsp/settings";
+import { cfgMcpNamespaceThreshold } from "../mcp/settings";
 import { cfgMemoryBackend } from "../memory-backend/settings";
 import { cfgTaskMaxRecursionDepth } from "../task/settings";
 import type { RawSseDebugBuffer } from "../debug/raw-sse-buffer";
@@ -174,6 +176,8 @@ export interface FileChangeReport {
 export interface ToolSession {
 	/** Current working directory */
 	cwd: string;
+	/** Child checkout selected for this cwd at the last system-prompt build. Never starts discovery. */
+	getActiveRepoRoot?: () => string | undefined;
 	/** Agent-owned database references, released independently from other sessions. */
 	[DSM_REFERENCES]?: DsmReferenceOwner;
 	/** Cost gate of the session tree, forwarded to subagents. */
@@ -195,6 +199,14 @@ export interface ToolSession {
 	 * false for print, RPC, ACP, and subagent sessions. See `CreateAgentSessionOptions.tuiTranscript`.
 	 */
 	tuiTranscript?: boolean;
+	/** Allow ordinary bash/eval calls to promote after their foreground window (default true). */
+	timedPromotion?: boolean;
+	/** Inherited from the root host, including in subagents. Omitted by headless embeddings. */
+	readonly backgroundLifecycle?: "interactive" | "externalHost";
+	/** An external host that waits for shell jobs with a finite `timeout` (`-p --wait-async`). */
+	readonly waitShellJobs?: boolean;
+	/** A subagent that cannot hand off must finish its anonymous jobs. */
+	readonly strictJobScope?: boolean;
 	/** Whether this session has begun disposal. */
 	isDisposed?: () => boolean;
 	/**
@@ -220,6 +232,8 @@ export interface ToolSession {
 	workspaceTree?: WorkspaceTree;
 	/** Pre-loaded skills */
 	skills?: readonly Skill[];
+	/** Skill names an extension hid from the session's `<skills>` listing; subagents inherit them as hidden. */
+	hiddenSkillNames?: ReadonlySet<string>;
 	/**
 	 * Frozen skill-URI hint visibility: snapshot taken at the last system-prompt
 	 * rebuild. Tools with a provider-side `skill://` hint read this instead of
@@ -306,9 +320,9 @@ export interface ToolSession {
 	outputSchemaMode?: StructuredSubagentSchemaMode;
 	/** Whether to include the yield tool by default */
 	requireYieldTool?: boolean;
-	/** Session starts with a prewalk hand-off armed. Keeps `todo` in yield-gated
-	 *  (subagent) registries: the prewalk plan nudge + todo gate need it. */
-	prewalkArmed?: boolean;
+	/** Prewalk claims `todo` (its plan nudge + todo gate need it): offered whatever `todo.enabled` says,
+	 *  including in yield-gated (subagent) registries. */
+	prewalkOwnsTodo?: boolean;
 	/**
 	 * Constrain the active set to the caller's explicit built-in names (plus a
 	 * required yield tool). Suppresses automatic tool-set expansion.
@@ -324,13 +338,16 @@ export interface ToolSession {
 	 * from back-to-back waits like a top-level session.
 	 */
 	tanFork?: boolean;
+	/** This session belongs to an advisor: a subagent at the primary's depth, bound by subagent-only settings. */
+	advisor?: boolean;
 	/** Get this agent's eval executor session ID; keys its retained JS/Python/Ruby/Julia state. */
 	getEvalSessionId?: () => string | null;
 	/** Get session file */
 	getSessionFile: () => string | null;
 	/**
-	 * Owning journal; full SDK managers also supply registered identity and the
-	 * cost ledger (`appendModelUsage`) without changing advisor-local IDs.
+	 * Owning journal; full SDK managers also supply registered identity, the
+	 * cost ledger (`appendModelUsage`) without changing advisor-local IDs, and
+	 * the recap journal the archive's recaps view reads (`getRecapJournalPath`).
 	 */
 	sessionManager?: Pick<SessionManager, "appendCustomEntry" | "ensureOnDisk" | "flush" | "getBranch" | "getEntries"> &
 		Partial<
@@ -341,7 +358,9 @@ export interface ToolSession {
 				| "appendModelUsage"
 				| "getArtifactsDir"
 				| "getSessionStorageDirs"
+				| "getStorage"
 				| "branchNavigationRevision"
+				| "getRecapJournalPath"
 			>
 		>;
 	/**
@@ -377,6 +396,8 @@ export interface ToolSession {
 	getAgentSession?: () => AgentSessionHandle | undefined;
 	/** Parent cache identity for sibling sharing; the child stores it independently of its initial model, and each request consumes it only when its own model opts in. */
 	getPromptCacheKey?: () => string | undefined;
+	/** Lets subagents this session starts together write their shared prompt-cache head once (see `task/prompt-cache-fanout.ts`). */
+	promptCacheFanout?: PromptCacheFanout;
 	/** Prompt cache entry the session's latest main-loop request wrote, while still current (see `AgentSession.promptCacheEntry`). */
 	getPromptCacheEntry?: () => PromptCacheEntry | undefined;
 	/** Whether something besides the current turn starts this agent's next one (see `AgentSession.hasWakeAfterTurn`). */
@@ -411,6 +432,10 @@ export interface ToolSession {
 	getSessionSpawns: () => string | null;
 	/** Session-scoped agent definitions (user-tagged model pseudonyms) merged after discovered agents. */
 	getSessionAgents?: () => readonly AgentDefinition[];
+	/** Explicit grants passed into the child registry, never into its task prompt. */
+	getNamedSecrets?: () => readonly NamedSecretEntry[];
+	/** Parent's placeholder key location, when separate from the installation default. */
+	secretKeyDir?: string;
 	/**
 	 * Session agents baked into the current base prompt surface. The task
 	 * description lists these instead of the live set so tagging a model
@@ -430,13 +455,14 @@ export interface ToolSession {
 	/** Get the current session model string, regardless of how it was chosen */
 	getActiveModelString?: () => string | undefined;
 	/**
-	 * Replace configured secrets in `text` with this session's placeholders. Tool
-	 * arguments arrive deobfuscated, so a tool shipping model-written text off the
-	 * machine (`report_issue`) passes it through here first.
+	 * Replace configured secrets in `text` with this session's placeholders before
+	 * the tool reports text outside the session.
 	 */
 	obfuscate?: (text: string) => string;
 	/** Get the current session model object (provider/api capabilities), regardless of how it was chosen. */
 	getActiveModel?: () => Model | undefined;
+	/** The session's effective thinking level (the resolved level under `auto`); subagent spawns never exceed it. */
+	getThinkingLevel?: () => ThinkingLevel | undefined;
 	/** Get the session's live per-family service tiers (undefined = none). Source of truth for subagent `tier.subagent: inherit`. */
 	getServiceTierByFamily?: () => ServiceTierByFamily | undefined;
 	/**
@@ -460,6 +486,8 @@ export interface ToolSession {
 	mcpManager?: MCPManagerApi;
 	/** This session's view of {@link mcpManager}; subagents it spawns start from it. Unset for the owner. */
 	mcpToolScope?: MCPToolScope;
+	/** MCP servers this session is limited to (agent `mcp:`); absent = every server, empty = none. */
+	mcpServers?: readonly string[];
 	/** Brings this session's MCP tools up to its shared manager's current view; set for sessions following a manager they do not own (the owner is refreshed by the manager itself). */
 	syncMCPTools?: () => Promise<void>;
 	/** Local protocol root to propagate to nested subagents and eval-created agents. */
@@ -501,6 +529,8 @@ export interface ToolSession {
 	) => TodoApplyOutcome | Promise<TodoApplyOutcome>;
 	/** Active workpool items whose incremental yields complete the current turn. */
 	getWorkPoolYieldItems?: () => readonly WorkPoolYieldItem[];
+	/** A workpool worker for the session's whole life, batch active or not; fixes its `yield` shape. */
+	workPoolWorker?: boolean;
 	/** The `i` intent the model wrote on a tool call of the current turn, by call ID. */
 	getToolCallIntent?: (toolCallId: string) => string | undefined;
 	/**
@@ -596,6 +626,15 @@ export interface ToolSession {
 	getTelemetry?: () => AgentTelemetryConfig | undefined;
 	/** Return image attachments visible to tools for resolving labels such as `Image #1`. */
 	getImageAttachments?: () => ImageAttachmentEntry[];
+	/** Resolve a session-authorized client `video_id` to its local video file path for `video_read`. */
+	resolveVideoAttachment?: (videoId: string) => string | undefined;
+	/** Total inline media bytes already in conversation history toward the 512 MiB `video_read` request limit. */
+	getVideoInlineMediaBytes?: () => number;
+	/** Persist a durable session copy of an attached or read video/audio file under `local://`. */
+	keepMediaFile?: (
+		absolutePath: string,
+		kind: "video" | "audio",
+	) => Promise<{ url: string; filePath: string } | undefined>;
 }
 
 export type ToolFactory = (session: ToolSession) => Tool | null | Promise<Tool | null>;
@@ -641,6 +680,7 @@ export const HIDDEN_TOOLS: Record<HiddenToolName, ToolFactory> = {
 	think: () => new ThinkTool(),
 	yield: s => new YieldTool(s),
 	goal: s => new GoalTool(s),
+	video_read: s => new VideoReadTool(s),
 };
 
 export type ToolName = BuiltinToolName;
@@ -707,6 +747,7 @@ async function buildBuiltinToolPlan(
 	const goalModeActive = !restrictToolNames && goalEnabled && session.getGoalModeState?.()?.enabled === true;
 	const externalThinkingActive =
 		cfgExternalThinking.get(session.settings) && supportsExternalThinking(session.getActiveModel?.());
+	const videoReadActive = !restrictToolNames && supportsVideoRead(session.getActiveModel?.());
 	if (goalModeActive && requestedTools && !requestedTools.includes("goal")) {
 		requestedTools.push("goal");
 	}
@@ -726,6 +767,7 @@ async function buildBuiltinToolPlan(
 				checkPythonKernelAvailability,
 				session.cwd,
 				cfgPythonInterpreter.get(session.settings)?.trim() || undefined,
+				{ settings: session.settings },
 			);
 			pythonAvailable = availability.ok;
 			if (!availability.ok) {
@@ -825,7 +867,7 @@ async function buildBuiltinToolPlan(
 		if (name === "eval") return allowEval;
 		if (name === "debug") return cfgDebugEnabled.get(session.settings);
 		if (name === "todo")
-			return (!includeYield || session.prewalkArmed === true) && cfgTodoEnabled.get(session.settings);
+			return session.prewalkOwnsTodo === true || (!includeYield && cfgTodoEnabled.get(session.settings));
 		if (name === "glob") return cfgGlobEnabled.get(session.settings);
 		if (name === "grep") return cfgGrepEnabled.get(session.settings);
 		if (name === "find") return isFindEnabled(session);
@@ -844,13 +886,6 @@ async function buildBuiltinToolPlan(
 				cfgCheckpointEnabled.get(session.settings) &&
 				((session.taskDepth ?? 0) === 0 || requestedTools !== undefined)
 			);
-		if (name === "wait") {
-			return (
-				cfgAsyncEnabled.get(session.settings) ||
-				(session.enableIrc !== false && isIrcEnabled(session.settings, session.taskDepth ?? 0)) ||
-				cfgLaunchEnabled.get(session.settings)
-			);
-		}
 		if (name === "retain" || name === "recall" || name === "reflect") {
 			return ["hindsight", "mnemopi"].includes(cfgMemoryBackend.get(session.settings));
 		}
@@ -892,7 +927,11 @@ async function buildBuiltinToolPlan(
 		...(externalThinkingActive ? ["think"] : []),
 		...(includeYield ? ["yield"] : []),
 		...(goalModeActive ? ["goal"] : []),
+		...(videoReadActive ? ["video_read"] : []),
 	];
+	if (requestedTools && videoReadActive && !names.includes("video_read")) {
+		names.push("video_read");
+	}
 	return { requestedTools, names, isAllowed: isToolAllowed };
 }
 
@@ -911,6 +950,8 @@ export function createToolCommandState(
 		// Card rendering reads the same predicate as execution: mounted commands
 		// plus active top-level tools.
 		resolve: name => resolveToolCommand(state, name),
+		mcpNamespaceThreshold: () =>
+			session.restrictToolNames === true ? 0 : cfgMcpNamespaceThreshold.get(session.settings),
 	};
 	return state;
 }

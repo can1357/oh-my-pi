@@ -86,6 +86,17 @@ export class HookWidgetsModel {
 		this.#above.set([]);
 		this.#below.set([]);
 	}
+
+	/** Snapshot current widget lists so a rolled-back session switch can restore them. */
+	snapshot(): { above: readonly WidgetEntry[]; below: readonly WidgetEntry[] } {
+		return { above: this.#above.peek(), below: this.#below.peek() };
+	}
+
+	/** Restore a previously snapshotted widget state, discarding entries added since. */
+	restore(snapshot: { above: readonly WidgetEntry[]; below: readonly WidgetEntry[] }): void {
+		this.#above.set(snapshot.above);
+		this.#below.set(snapshot.below);
+	}
 }
 
 function isRows(content: WidgetContent): content is WidgetRows {

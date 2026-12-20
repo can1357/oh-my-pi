@@ -1,10 +1,15 @@
 // Provider-wire compat for "lm-studio".
 
 provider "lm-studio" {
+	endpoint-type "engine" {
+		detect owned-by="organization_owner" entry-keys="id object owned_by"
+	}
 	default-model "llama-3-8b"
 	env "LM_STUDIO_API_KEY"
 	allow-unauthenticated #true
 
 	// Replaces the string-only named-tool-choice provider table.
 	supports-named-tool-choice #false
+	// Model load and prompt prefill stream nothing for minutes: no first-event deadline.
+	stream-first-event-timeout-ms 0
 }

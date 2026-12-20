@@ -13,7 +13,9 @@ import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
-import { BUILTIN_CONTROL_SLASH_COMMANDS } from "@oh-my-pi/pi-coding-agent/slash-commands/builtin-control";
+// Through the registry, as production loads it: importing builtin-control first enters the
+// builtin-control → vibe → agent-session → builtin-registry cycle before control's commands exist.
+import { lookupBuiltinSlashCommand } from "@oh-my-pi/pi-coding-agent/slash-commands/builtin-registry";
 import type { TuiSlashCommandRuntime } from "@oh-my-pi/pi-coding-agent/slash-commands/types";
 import { VibeWaitTool } from "@oh-my-pi/pi-coding-agent/tools/vibe";
 import { VibeSessionRegistry } from "@oh-my-pi/pi-coding-agent/vibe/runtime";
@@ -44,7 +46,7 @@ function startPause(session: object = idleSession()): PauseRun {
 	});
 	// The session itself, not merged into the fixture's: the test moves its state while the screen polls.
 	Object.defineProperty(ctx, "session", { value: session, configurable: true });
-	const pause = BUILTIN_CONTROL_SLASH_COMMANDS.find(command => command.name === "pause");
+	const pause = lookupBuiltinSlashCommand("pause");
 	if (!pause?.handleTui) throw new Error("expected /pause TUI handler");
 	const runtime = { draftDetached: true, ctx } as unknown as TuiSlashCommandRuntime;
 	const done = Promise.resolve(pause.handleTui({ name: "pause", args: "", text: "/pause" }, runtime)).then(() => {});

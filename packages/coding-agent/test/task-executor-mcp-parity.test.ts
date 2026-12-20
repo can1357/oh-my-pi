@@ -62,7 +62,7 @@ it("keeps MCP strict output disabled through the custom-tool registration bridge
 });
 
 it("preserves the skill catalog and URI guidance through the custom reader bridge", async () => {
-	using dir = TempDir.createSync("@pi-custom-reader-bridge-");
+	using dir = TempDir.createSync("pi-custom-reader-bridge-");
 	const cwd = dir.path();
 	const skillFile = dir.join("SKILL.md");
 	await Bun.write(skillFile, "# Bridge Skill\n");

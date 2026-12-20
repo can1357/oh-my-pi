@@ -1,6 +1,7 @@
 import { type } from "@oh-my-pi/omptype";
 import type { Usage } from "@oh-my-pi/pi-ai";
 import type { AgentProgress as WireAgentProgress } from "@oh-my-pi/pi-wire";
+import type { HandedOffJob } from "../session/agent-session-types";
 import type { ConfiguredThinkingLevel } from "../utils/render-utils";
 import { sanitizeText } from "@oh-my-pi/pi-utils";
 
@@ -97,6 +98,8 @@ export interface TaskItem {
 	tools?: string[];
 	/** Run this spawn in an isolated worktree (batch form; flat form carries it top-level). */
 	isolated?: boolean;
+	/** Delivery of this background spawn's result; overrides the call's {@link TaskParams.wake}. */
+	wake?: "each" | "all";
 }
 
 /**
@@ -132,6 +135,11 @@ export interface TaskParams {
 	context?: string;
 	/** Run in an isolated worktree (flat form; per-item in batch form). */
 	isolated?: boolean;
+	/**
+	 * Batch form: `"each"` (default) delivers every background result as it lands; `"all"` holds each
+	 * briefly for the others and delivers them in batches. Per-item `wake` overrides it.
+	 */
+	wake?: "each" | "all";
 }
 
 /**
@@ -387,6 +395,8 @@ export interface SingleResult {
 	};
 	/** Output metadata for agent:// URL integration */
 	outputMeta?: { lineCount: number; charCount: number };
+	/** Bash jobs still running when the agent finished, now the parent's (`task.pendingJobs: handoff`). */
+	handedOffJobs?: HandedOffJob[];
 }
 
 /** Tool details for TUI rendering */
@@ -401,6 +411,7 @@ export interface TaskToolDetails {
 	async?: {
 		state: "running" | "completed" | "failed";
 		jobId: string;
+		jobIds?: readonly string[];
 		type: "task";
 	};
 }

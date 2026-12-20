@@ -1,4 +1,7 @@
-import { describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, vi } from "bun:test";
+import { type } from "@oh-my-pi/omptype";
+import { Agent, type AgentTool } from "@oh-my-pi/pi-agent-core";
+import { resolveLocalUrlToPath } from "@oh-my-pi/pi-coding-agent/internal-urls";
 import {
 	humanizePlanTitle,
 	normalizePlanTitle,
@@ -7,6 +10,7 @@ import {
 	resolvePlanTitle,
 } from "@oh-my-pi/pi-coding-agent/plan-mode/approved-plan";
 import { InternalUrlRouter } from "@oh-my-pi/pi-coding-agent/internal-urls/router";
+import { createModeHarness, type ModeHarness } from "../helpers/tcodingagen19";
 
 const auth = "local://auth-plan.md";
 const canonical = "local://PLAN.md";
@@ -88,5 +92,65 @@ describe("resolvePlanTitle", () => {
 			fileName: `${title}.md`,
 			source,
 		});
+	});
+});
+
+describe("approved plan directive", () => {
+	let harness: ModeHarness | undefined;
+
+	afterEach(async () => {
+		await harness?.dispose();
+		harness = undefined;
+	});
+
+	/** Approves a plan with keep-context in a session whose enabled tools are `enabled`; returns the directive sent. */
+	async function approvedDirective(enabled: readonly string[]): Promise<string> {
+		const tools: AgentTool[] = enabled.map(name => ({
+			name,
+			label: name,
+			description: `Fake ${name}`,
+			parameters: type({}),
+			execute: async () => ({ content: [{ type: "text" as const, text: "ok" }] }),
+		}));
+		harness = await createModeHarness({
+			session: ({ modelRegistry }) => ({
+				agent: new Agent({
+					initialState: {
+						model: modelRegistry.find("anthropic", "claude-sonnet-4-5"),
+						systemPrompt: ["Test"],
+						tools,
+						messages: [],
+					},
+				}),
+				toolRegistry: new Map(tools.map(tool => [tool.name, tool])),
+				builtInToolNames: enabled,
+				rebuildSystemPrompt: async () => ({ systemPrompt: ["Test"] }),
+			}),
+		});
+		const { mode, session } = harness;
+		const planFilePath = "local://PLAN.md";
+		const localPath = resolveLocalUrlToPath(planFilePath, {
+			getArtifactsDir: () => session.sessionManager.getArtifactsDir(),
+			getSessionId: () => session.sessionManager.getSessionId(),
+		});
+		await Bun.write(localPath, "# Plan\n\nShip it.");
+		mode.planModeEnabled = true;
+		mode.planModePlanFilePath = planFilePath;
+		vi.spyOn(session, "getContextUsage").mockReturnValue(undefined);
+		vi.spyOn(mode, "showPlanReview").mockResolvedValue("keep");
+		const prompt = vi.spyOn(session, "prompt").mockResolvedValue(true);
+
+		await mode.handlePlanApproval({ planFilePath, planExists: true, title: "PLAN" });
+
+		expect(prompt).toHaveBeenCalledTimes(1);
+		return prompt.mock.calls[0]![0];
+	}
+
+	it("tells the agent to track the plan with todo when todo is enabled", async () => {
+		expect(await approvedDirective(["read", "todo"])).toContain("`todo`");
+	});
+
+	it("leaves todo tracking out when todo is disabled", async () => {
+		expect(await approvedDirective(["read"])).not.toContain("`todo`");
 	});
 });

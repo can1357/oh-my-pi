@@ -73,6 +73,14 @@ pub fn run_slice(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, slice: u32, op
 	let mut held: Option<Arc<Unit>> = None;
 	// Time passed since the last turn (`Kernel::clock`).
 	k.clock_stale();
+	// An ended vproc gets turns only to settle its queued output: no new
+	// trap or job suspension may run after its last frame is gone.
+	if !vp.has_code() {
+		if !k.root.has_fault() {
+			settle_out(k, cx, vp);
+		}
+		return;
+	}
 	// A process of the shell's foreground job stopped while it waited for
 	// something else: the job is suspended before anything else runs.
 	if k.jobctl.has_fg_stop() {
@@ -82,12 +90,8 @@ pub fn run_slice(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, slice: u32, op
 		if k.root.has_fault() {
 			return;
 		}
-		if !vp.out.is_empty() {
-			let at = k.ctl.wakes();
-			match flush_out(k, vp) {
-				Some(fd) => return park(k, cx, vp, WaitKey::Write { fd }, at),
-				None => unblock(k, cx, vp),
-			}
+		if !vp.out.is_empty() && settle_out(k, cx, vp) {
+			return;
 		}
 		if vp.pending_traps != crate::bash::signal::SigSet::EMPTY && !vp.waiting_foreground() {
 			let pending = vp.pending_traps.iter().find(|sig| {
@@ -737,6 +741,9 @@ fn run_boundary(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>) -> bool {
 		return false;
 	}
 	run.started = true;
+	if vp.parent.is_none() {
+		vp.lineage.set(*vp.lineage, run.id);
+	}
 	if run.explicit_mode {
 		run.restore_mode = Some(vp.mode);
 		let mode = run.mode;
@@ -822,6 +829,7 @@ fn end_run(k: &mut Kernel, vp: &Vproc, cx: &mut Cx<'_>, run: &super::proc::Run) 
 		k.run_usage.insert(run.id, *usage);
 	}
 	k.done.push_back((run.id, status));
+	k.release_run(cx.host, run.id);
 }
 
 /// Park `vp` on `key` (emitting `Blocked` when the key changes).
@@ -846,6 +854,18 @@ fn unblock(k: &mut Kernel, cx: &mut Cx<'_>, vp: &mut Vproc) {
 fn unpark(k: &mut Kernel, cx: &mut Cx<'_>, vp: &mut Vproc) {
 	if let Some(b) = vp.blocked.take() {
 		k.emit(cx, (vp.vpid, vp.mode), vp.runs.front(), EventData::Unblocked { key: &b.key });
+	}
+}
+
+/// Flush queued output; return whether `vp` parked on a blocked write.
+fn settle_out(k: &mut Kernel, cx: &mut Cx<'_>, vp: &mut Vproc) -> bool {
+	let at = k.ctl.wakes();
+	if let Some(fd) = flush_out(k, vp) {
+		park(k, cx, vp, WaitKey::Write { fd }, at);
+		true
+	} else {
+		unblock(k, cx, vp);
+		false
 	}
 }
 
@@ -1653,7 +1673,13 @@ fn read_script_line(
 		ProbeResult::Bytes(Err(msg)) => {
 			k.diag(cx, vp, 0, Diag::Usage { msg: msg.to_string().into() });
 			vp.status = 1;
-			if let FrameKind::Script { stdin, .. } = &mut top_frame(vp).kind {
+			if let FrameKind::Script { src, pos, aux, stdin, .. } = &mut top_frame(vp).kind {
+				// An input error is not EOF: don't let the parser finish a
+				// continued command or supply a partial here-document.
+				src.truncate(pos.0 as usize);
+				if let Some(aux) = aux {
+					aux.pending = None;
+				}
 				*stdin = false;
 			}
 			return None;
@@ -2030,15 +2056,15 @@ fn break_loops(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, n: u32, cont: bo
 	let mut remaining = n.max(1);
 	loop {
 		let f = top_frame(vp);
-		if let Some(rec) = f.loops.last().cloned() {
+		if let Some(&LoopRec { depth, exit, cont: next, .. }) = f.loops.last() {
 			// More levels than loops: the outermost loop ends.
 			if remaining > 1 && f.loops.len() > 1 {
 				f.loops.pop();
-				truncate(vp, rec.depth);
+				truncate(vp, depth);
 				remaining -= 1;
 				continue;
 			}
-			truncate(vp, rec.depth);
+			truncate(vp, depth);
 			// The status is the builtin's: 0, or 1 for `break 0` (which
 			// leaves every loop).
 			let status = vp.status;
@@ -2048,7 +2074,7 @@ fn break_loops(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, n: u32, cont: bo
 			if let Some(r) = f.loops.last_mut() {
 				r.status = status;
 			}
-			f.pc = if cont { rec.cont } else { rec.exit };
+			f.pc = if cont { next } else { exit };
 			return;
 		}
 		let crossable = matches!(
@@ -4084,6 +4110,9 @@ fn retarget_bang(k: &mut Kernel, job_vproc: Vpid, unit: &Unit, stages: &[(Vpid, 
 	}
 	match lone(last_entry) {
 		Some(stage) => {
+			if let Some(unit) = k.units.get_mut(&job_vproc) {
+				unit.pipeline = true;
+			}
 			let bang = &mut k.bangs[i];
 			bang.vproc = last;
 			bang.stage = stage;
@@ -4159,10 +4188,71 @@ fn spawn(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, unit: &Arc<Unit>, op: 
 					// A job of its own: its processes get their own group.
 					super::jobctl::own_job(k, child.vpid);
 				}
-				children.push(child.vpid);
 				let vpid = child.vpid;
-				k.spawned.push(Box::new(child));
 				if info.kind == SpawnKind::Background {
+					use crate::bash::{StdFd, UnitAdmission, UnitStart};
+					let job = k.job_id(cx.store);
+					let text = job_text(k, cx, vp, unit, op.node);
+					let run = k
+						.units
+						.get(&vp.vpid)
+						.map_or_else(|| vp.lineage.run(), |u| u.run);
+					let admission = cx.host.unit_started(&UnitStart {
+						parent: vp.lineage.unit,
+						run,
+						vpid,
+						job,
+						text: BStr::new(&text),
+						detached: child.lineage.detached,
+						std_out: child
+							.fds
+							.iter()
+							.any(|(_, f)| f.std_output() == Some(StdFd::Stdout)),
+						std_err: child
+							.fds
+							.iter()
+							.any(|(_, f)| f.std_output() == Some(StdFd::Stderr)),
+					});
+					match admission {
+						UnitAdmission::Untracked => {},
+						UnitAdmission::Tracked { token, io } => {
+							let stdout = io.stdout.map(FdRef::from_file);
+							let stderr = io.stderr.map(FdRef::from_file);
+							let slots: Vec<_> = child
+								.fds
+								.iter()
+								.filter_map(|(fd, f)| {
+									let replacement = match f.std_output()? {
+										StdFd::Stdout => stdout.as_ref(),
+										StdFd::Stderr => stderr.as_ref(),
+										StdFd::Stdin => None,
+									}?;
+									Some((fd, replacement.clone()))
+								})
+								.collect();
+							for (fd, replacement) in slots {
+								child.fds.set(fd, Some(replacement));
+							}
+							child
+								.lineage
+								.set(crate::bash::Lineage { unit: Some(token), ..*child.lineage }, run);
+							k.units.insert(vpid, super::BackgroundUnit {
+								token,
+								job,
+								parent: vp.lineage.unit,
+								run,
+								pipeline: false,
+							});
+						},
+						UnitAdmission::Refused { mut message } => {
+							message.push(b'\n');
+							vp.out
+								.push_back(PendingWrite { fd: 2, bytes: message, off: 0 });
+							super::jobctl::forget_vproc(k, vpid);
+							vp.status = 1;
+							return Flow::Jump(info.end);
+						},
+					}
 					vp.last_bg = LastBg::new(vpid);
 					// Known by its program's OS pid if the first command it runs
 					// spawns it (bash's subshell `exec`s a lone simple command):
@@ -4173,20 +4263,25 @@ fn spawn(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, unit: &Arc<Unit>, op: 
 						}
 						k.bangs.push(Bang { vproc: vpid, job: vpid, stage });
 					}
-					let job = k.job_id(cx.store);
 					// zsh `&|` / `&!`: disowned at once (no job entry).
 					if op.flags & Op::DISOWN == 0 {
-						let text = job_text(k, cx, vp, unit, op.node);
 						let cwd = vp.cwd.clone();
 						let number = vp.jobs.add(job, vpid, text, control, cwd);
+						if let Some(unit) = k.units.get(&vpid) {
+							cx.host
+								.unit_identified(unit.token, Some(number), None, false);
+						}
 						if vp.parent.is_none() {
 							super::jobctl::started(k, cx, vpid, number);
 						}
 					}
+					k.spawned.push(Box::new(child));
 					k.emit_op(cx, vp, op.node, EventData::Background { job, pid: vpid });
 					vp.status = 0;
 					return Flow::Jump(info.end);
 				}
+				children.push(vpid);
+				k.spawned.push(Box::new(child));
 				k.emit_op(cx, vp, op.node, EventData::Subshell {
 					child:       vpid,
 					script_file: false,
@@ -4199,7 +4294,7 @@ fn spawn(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, unit: &Arc<Unit>, op: 
 			},
 			SpawnKind::Pipeline => {
 				let n = info.stages.len();
-				let tap = cx.host.pipe_tap();
+				let tap = cx.host.pipe_tap(vp.lineage.unit);
 				// `lastpipe` without job control: the last stage runs here. zsh
 				// runs it in the current shell but under sh emulation
 				// (`execcmd_exec`'s `last1 == 2 && input &&
@@ -5391,30 +5486,35 @@ fn zsh_break(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, n: u32, cont: bool
 	let mut remaining = n.min(zsh_loop_count(vp)).max(1);
 	loop {
 		let f = top_frame(vp);
-		if let Some(rec) = f.loops.last().cloned() {
-			match rec.kind {
-				LoopKind::Try { always: false, .. } => {
+		if let Some(rec) = f.loops.last() {
+			let (depth, exit, next) = (rec.depth, rec.exit, rec.cont);
+			let try_always = match rec.kind {
+				LoopKind::Try { always, .. } => Some(always),
+				_ => None,
+			};
+			match try_always {
+				Some(false) => {
 					if let Some(LoopRec { kind: LoopKind::Try { pending, .. }, .. }) = f.loops.last_mut()
 					{
 						*pending = Some(TryEnd::Break { n: remaining, cont });
 					}
-					truncate(vp, rec.depth);
-					top_frame(vp).pc = rec.exit;
+					truncate(vp, depth);
+					top_frame(vp).pc = exit;
 					return;
 				},
-				LoopKind::Try { always: true, .. } => {
+				Some(true) => {
 					f.loops.pop();
-					truncate(vp, rec.depth);
+					truncate(vp, depth);
 					continue;
 				},
-				_ if remaining > 1 => {
+				None if remaining > 1 => {
 					f.loops.pop();
-					truncate(vp, rec.depth);
+					truncate(vp, depth);
 					remaining -= 1;
 					continue;
 				},
-				_ => {
-					truncate(vp, rec.depth);
+				None => {
+					truncate(vp, depth);
 					let status = vp.status;
 					let f = top_frame(vp);
 					// `continue` ends the body with its status too: the loop's
@@ -5422,7 +5522,7 @@ fn zsh_break(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, n: u32, cont: bool
 					if let Some(r) = f.loops.last_mut() {
 						r.status = status;
 					}
-					f.pc = if cont { rec.cont } else { rec.exit };
+					f.pc = if cont { next } else { exit };
 					return;
 				},
 			}

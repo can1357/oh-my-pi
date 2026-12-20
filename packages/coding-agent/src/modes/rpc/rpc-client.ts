@@ -182,6 +182,8 @@ const sessionEventTypes: Record<WireSessionEvent["type"], true> = {
 	config_warnings_changed: true,
 	advisor_cost_changed: true,
 	advisor_yielded: true,
+	advisor_catchup_start: true,
+	advisor_catchup_end: true,
 	ttsr_triggered: true,
 	todo_reminder: true,
 	todo_auto_clear: true,
@@ -355,7 +357,7 @@ export class RpcClient {
 	#subagentEventListeners = new Set<RpcSubagentEventListener>();
 	#availableCommandsUpdateListeners = new Set<RpcAvailableCommandsUpdateListener>();
 	#btwDeltaListeners = new Set<(frame: RpcBtwDeltaFrame) => void>();
-	#btwRecordListeners = new Set<(record: RpcBtwHistoryRecord) => void>();
+	#btwRecordListeners = new Set<(record: RpcBtwHistoryRecord, inject?: string) => void>();
 	#promptResultListeners = new Set<RpcPromptResultListener>();
 	#sessionSettledListeners = new Set<RpcSessionSettledListener>();
 	#liveListeners = new Set<RpcLiveListener>();
@@ -680,8 +682,11 @@ export class RpcClient {
 		return () => this.#btwDeltaListeners.delete(listener);
 	}
 
-	/** Subscribe to `btw_record` frames: a side question's full record on every lifecycle change. */
-	onBtwRecord(listener: (record: RpcBtwHistoryRecord) => void): () => void {
+	/**
+	 * Subscribe to `btw_record` frames: a side question's full record on every lifecycle change,
+	 * plus the steering prompt parsed from a completed `inject` turn's `<inject>` block.
+	 */
+	onBtwRecord(listener: (record: RpcBtwHistoryRecord, inject?: string) => void): () => void {
 		this.#btwRecordListeners.add(listener);
 		return () => this.#btwRecordListeners.delete(listener);
 	}
@@ -877,8 +882,13 @@ export class RpcClient {
 			...state,
 			fastModeEnabled: state.fastModeEnabled === true,
 			fastModeActive: state.fastModeActive === true,
+			extendedContextEnabled: state.extendedContextEnabled === true,
+			computerActive: state.computerActive === true,
+			dictationAvailable: state.dictationAvailable === true,
 			slowModeSupported: state.slowModeSupported === true,
 			slowModeEnabled: state.slowModeEnabled === true,
+			advisorEnabled: state.advisorEnabled === true,
+			advisors: state.advisors ?? [],
 			goal: state.goal ?? null,
 			tokensPerSecond:
 				typeof state.tokensPerSecond === "number" && Number.isFinite(state.tokensPerSecond)
@@ -924,7 +934,7 @@ export class RpcClient {
 	 * and recording. `instructions` replaces the bundled live prompt (template:
 	 * `{{username}}`, `{{firstName}}`). Frames arrive through {@link onLive}.
 	 */
-	async liveStart(options?: { voice?: string; instructions?: string }): Promise<{ voice: string }> {
+	async liveStart(options?: { voice?: string; instructions?: string }): Promise<{ voice?: string }> {
 		const response = await this.#send({
 			type: "live_start",
 			voice: options?.voice,
@@ -942,7 +952,7 @@ export class RpcClient {
 	async liveConnect(
 		sdpOffer: string,
 		options?: { voice?: string; instructions?: string },
-	): Promise<{ voice: string; sdpAnswer: string }> {
+	): Promise<{ voice?: string; sdpAnswer: string }> {
 		const response = await this.#send({
 			type: "live_connect",
 			sdpOffer,
@@ -1213,9 +1223,15 @@ export class RpcClient {
 	/**
 	 * Ask a side question (`/btw`), or a follow-up in topic `recordId`. Resolves with the
 	 * running record; the answer streams via {@link onBtwDelta} and {@link onBtwRecord}.
+	 * With `inject`, the turn drafts a steering prompt for the main session in an `<inject>` block.
 	 */
-	async btw(question: string, recordId?: string): Promise<RpcBtwHistoryRecord> {
-		const response = await this.#send({ type: "btw", question, ...(recordId === undefined ? {} : { recordId }) });
+	async btw(question: string, recordId?: string, inject?: boolean): Promise<RpcBtwHistoryRecord> {
+		const response = await this.#send({
+			type: "btw",
+			question,
+			...(recordId === undefined ? {} : { recordId }),
+			...(inject === undefined ? {} : { inject }),
+		});
 		return this.#getData<{ record: RpcBtwHistoryRecord }>(response).record;
 	}
 
@@ -1232,10 +1248,11 @@ export class RpcClient {
 	}
 
 	/**
-	 * Summarize the session into a handoff document and compact it in place.
+	 * Summarize the session into a handoff document and compact it in place, or with `local` save a model-free brief
+	 * and leave the session unchanged.
 	 */
-	async handoff(customInstructions?: string): Promise<RpcHandoffResult | null> {
-		const response = await this.#send({ type: "handoff", customInstructions });
+	async handoff(options?: { customInstructions?: string; local?: boolean }): Promise<RpcHandoffResult | null> {
+		const response = await this.#send({ type: "handoff", ...options });
 		return this.#getData(response);
 	}
 
@@ -1705,7 +1722,7 @@ export class RpcClient {
 		}
 
 		if (isRpcBtwRecordFrame(data)) {
-			for (const listener of this.#btwRecordListeners) listener(data.record);
+			for (const listener of this.#btwRecordListeners) listener(data.record, data.inject);
 			return;
 		}
 

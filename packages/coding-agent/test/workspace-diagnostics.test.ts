@@ -29,7 +29,7 @@ test.each([
 	["overlapping Python markers", ["pyproject.toml", "pyrightconfig.json"], ["python"]],
 	["no markers", [], ["unknown"]],
 ] as const)("detects toolchains in %s", async (_name, markers, types) => {
-	await using root = await TempDir.create("@omp-workspace-diagnostics-");
+	await using root = await TempDir.create("omp-workspace-diagnostics-");
 	for (const marker of markers) await Bun.write(root.join(marker), "");
 	const detected = await detectProjectTypes(root.path());
 	expect(detected.map(entry => entry.type)).toEqual([...types]);

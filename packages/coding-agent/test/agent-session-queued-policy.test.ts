@@ -17,10 +17,9 @@ import * as memoryBackend from "@oh-my-pi/pi-coding-agent/memory-backend";
 import type { MemoryBackend } from "@oh-my-pi/pi-coding-agent/memory-backend/types";
 import { loadMnemopiConfig } from "@oh-my-pi/pi-coding-agent/mnemopi/config";
 import { cfgMnemopiInjectionTokenLimit } from "@oh-my-pi/pi-coding-agent/mnemopi/settings";
+import { loadMnemopi, loadMnemopiCore } from "@oh-my-pi/pi-coding-agent/mnemopi/module";
 import {
 	getMnemopiSessionState,
-	loadMnemopi,
-	loadMnemopiCore,
 	MnemopiSessionState,
 	setMnemopiSessionState,
 } from "@oh-my-pi/pi-coding-agent/mnemopi/state";
@@ -117,8 +116,8 @@ describe("queued user delivery policy", () => {
 		const events: BeforeAgentStartEvent[] = [];
 		const delivered: AgentMessage[] = [];
 		const manager = SessionManager.inMemory();
-		// Only credential lookup is needed; requests use the local scripted provider.
-		const registry = { getApiKey: async () => "test-key" } as unknown as ModelRegistry;
+		// Only credential and model lookups are needed; requests use the local scripted provider.
+		const registry = { getApiKey: async () => "test-key", find: () => undefined } as unknown as ModelRegistry;
 		let beforePrepare: (() => Promise<void>) | undefined;
 		const extensions = [
 			extension("policy", async event => {
@@ -217,7 +216,7 @@ describe("queued user delivery policy", () => {
 		recall: (attempt: number) => Promise<string | undefined> | string | undefined,
 		policy = false,
 	) {
-		const dir = TempDir.createSync("@pi-queued-memory-");
+		const dir = TempDir.createSync("pi-queued-memory-");
 		tempDirs.push(dir);
 		const settings = Settings.isolated({
 			"compaction.enabled": false,
@@ -298,7 +297,7 @@ describe("queued user delivery policy", () => {
 			expect(fx.prompt(0)).not.toContain("recall-1");
 			if (recalled) expect(fx.prompt(0)).toContain("recall-2");
 			for (const next of ["continue", "after canonical rebuild"]) {
-				if (next !== "continue") await session.refreshBaseSystemPrompt();
+				if (next !== "continue") await session.proposeHeadRefresh();
 				await session.prompt(next);
 				expect(fx.recalls()).toBe(2);
 				if (recalled) expect(fx.prompt(-1).match(/recall-2/g)).toHaveLength(1);
@@ -427,7 +426,7 @@ describe("queued user delivery policy", () => {
 	it.each([64, 512])("bounds real mnemopi staged recall at an injection limit of %s", async limit => {
 		const fx = await setupMemory("mnemopi", () => `recall prefix ${"memory detail ".repeat(500)}recall overflow`);
 		cfgMnemopiInjectionTokenLimit.set(session.settings, limit);
-		await session.refreshBaseSystemPrompt();
+		await session.proposeHeadRefresh();
 		await session.prompt("bounded first recall");
 		// The fixture's base/tool blocks precede the backend-owned instruction blocks.
 		const memoryPrompt = fx.requests[0].systemPrompt?.slice(BASE.length + 1).join("\n\n") ?? "";
@@ -436,7 +435,7 @@ describe("queued user delivery policy", () => {
 		expect(memoryPrompt.includes("recall prefix")).toBe(limit !== 64);
 
 		cfgMnemopiInjectionTokenLimit.set(session.settings, 6000);
-		await session.refreshBaseSystemPrompt();
+		await session.proposeHeadRefresh();
 		await session.prompt("use the committed full recall");
 		expect(fx.recalls()).toBe(1);
 		expect(fx.prompt(1)).toContain("recall overflow");
@@ -534,7 +533,7 @@ describe("queued user delivery policy", () => {
 		const { requests, events, pausePreparation } = setup(undefined, async () => ({ systemPrompt: rebuilt }), {
 			policy,
 		});
-		pausePreparation(() => session.refreshBaseSystemPrompt());
+		pausePreparation(() => session.proposeHeadRefresh());
 		await session.steer("first");
 		await session.waitForIdle();
 		expect(events).toHaveLength(1);
@@ -878,8 +877,8 @@ describe("queued user delivery policy", () => {
 				steering: [],
 				followUp: [],
 				[queue]: [
-					{ text: "dequeued input", images: [image] },
-					{ text: "queued after", images: [image] },
+					{ text: "dequeued input", images: [image], richText: ["dequeued input"] },
+					{ text: "queued after", images: [image], richText: ["queued after"] },
 				],
 			});
 			expect(agent.hasQueuedMessages()).toBe(false);
@@ -908,7 +907,10 @@ describe("queued user delivery policy", () => {
 		held.remove();
 
 		expect(delivered.filter(message => JSON.stringify(message).includes("dequeued"))).toEqual([]);
-		expect(restored).toEqual({ steering: [{ text: "dequeued steer" }], followUp: [{ text: "dequeued follow-up" }] });
+		expect(restored).toEqual({
+			steering: [{ text: "dequeued steer", images: undefined, richText: ["dequeued steer"] }],
+			followUp: [{ text: "dequeued follow-up", images: undefined, richText: ["dequeued follow-up"] }],
+		});
 		expect(agent.hasQueuedMessages()).toBe(false);
 	});
 

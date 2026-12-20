@@ -358,7 +358,11 @@ describe("/mcp auth commands", () => {
 			await seedCredential(A_TOKEN_URL);
 			acceptConnect();
 			const tokenRequests: URLSearchParams[] = [];
-			routeFetch({ [AUTH_SERVER_METADATA]: pinnedMetadata, [TOKEN_URL]: tokenEndpoint(tokenRequests) });
+			routeFetch({
+				[AUTH_SERVER_METADATA]: pinnedMetadata,
+				[TOKEN_URL]: tokenEndpoint(tokenRequests),
+				"https://mcp.example.com/tool-prm": { scopes_supported: ["orders.read"] },
+			});
 			const authUrls = loginViaAuthUrl(true);
 
 			await reauth();
@@ -371,11 +375,14 @@ describe("/mcp auth commands", () => {
 			await seedCredential(A_TOKEN_URL);
 			const { controller } = createController();
 			await controller.handleMCPAuthChallenge("envserver", {
-				wwwAuthenticate: ['Bearer error="insufficient_scope" scope="orders.write"'],
+				wwwAuthenticate: [
+					'Bearer error="insufficient_scope" scope="orders.write" resource_metadata="https://mcp.example.com/tool-prm"',
+				],
 			});
-			const scope = authUrls.at(-1)?.searchParams.get("scope") ?? "";
-			expect(scope.split(" ")).toContain("orders.write");
-			expect(scope).not.toContain("foreign.scope");
+			const scopes = authUrls.at(-1)?.searchParams.get("scope")?.split(" ") ?? [];
+			expect(scopes).toContain("orders.read");
+			expect(scopes).toContain("orders.write");
+			expect(scopes).not.toContain("foreign.scope");
 		});
 
 		test("keeps a configured public client id when the auth block records no issuer", async () => {
@@ -705,11 +712,17 @@ describe("/mcp auth commands", () => {
 		test("prefers the triggering tool challenge's scope over the probe's", async () => {
 			await writeEnvServer({ oauth: { authorizationServer: PIN } });
 			rejectConnect(new Error('HTTP 401: WWW-Authenticate: Bearer scope="probe.read"'));
-			routeFetch({ [AUTH_SERVER_METADATA]: pinnedMetadata, [TOKEN_URL]: tokenEndpoint([]) });
+			routeFetch({
+				[AUTH_SERVER_METADATA]: pinnedMetadata,
+				[TOKEN_URL]: tokenEndpoint([]),
+				"https://mcp.example.com/tool-prm": { scopes_supported: ["orders.read"] },
+			});
 			const authUrls = loginViaAuthUrl(true);
 
 			const { controller, showError } = createController();
-			await controller.handleMCPAuthChallenge("envserver", { wwwAuthenticate: ['Bearer scope="tool.write"'] });
+			await controller.handleMCPAuthChallenge("envserver", {
+				wwwAuthenticate: ['Bearer scope="tool.write" resource_metadata="https://mcp.example.com/tool-prm"'],
+			});
 
 			expect(showError).not.toHaveBeenCalled();
 			expect(authUrls[0]?.searchParams.get("scope")).toBe("tool.write");
@@ -745,8 +758,9 @@ describe("/mcp auth commands", () => {
 		expect(escape.press()).toBe(true);
 		await reauthPromise;
 
+		// A dismissed login is silent: no error and no "cancelled" echo.
 		expect(showError).not.toHaveBeenCalled();
-		expect(showStatus).toHaveBeenCalledWith(expect.stringMatching(/cancel/i));
+		expect(showStatus).not.toHaveBeenCalled();
 		// The claim is released so later Esc presses keep their interrupt semantics.
 		expect(escape.active()).toBe(0);
 		expect(escape.press()).toBe(false);
@@ -782,7 +796,7 @@ describe("/mcp auth commands", () => {
 
 		expect(loginAttempt).toBe(2);
 		expect(showError).not.toHaveBeenCalled();
-		expect(showStatus).toHaveBeenCalledWith(expect.stringMatching(/cancel/i));
+		expect(showStatus).not.toHaveBeenCalled();
 		expect(credentialFor(authStorage, EXPANDED_SERVER_URL)).toMatchObject({ access: "replacement-access" });
 		expect(escape.active()).toBe(0);
 	});

@@ -5,7 +5,9 @@
 //! selects entries with it, [`crate::grep`] and ast-grep discovery restrict the
 //! files they read with it, so one pattern means the same paths everywhere.
 //! Patterns use [`crate::pattern`] syntax against `/`-separated walk-relative
-//! paths, after pi's normalisation: backslashes become `/`, unclosed `{`
+//! paths, after pi's normalisation: backslashes become `/`, a closed `{…}`
+//! group without a top-level `,` is literal text (`{rule}*.md` names files
+//! starting `{rule}`, as in shell brace expansion), unclosed `{`
 //! groups are closed, and in recursive mode a pattern without `/` that does
 //! not start with `**` (and is not an exact brace union) matches at any
 //! depth, as if prefixed with `**/`. The same compiled glob also prunes the
@@ -21,7 +23,7 @@
 //! }).await?;
 //! ```
 
-use std::{cmp::Ordering, fmt, path::Path};
+use std::{borrow::Cow, cmp::Ordering, fmt, path::Path};
 
 use crate::{
 	fs::{Detail, FileType, Fs},
@@ -40,11 +42,12 @@ pub struct Selector {
 	git:          bool,
 }
 
-/// pi's normalisation: backslashes become `/`, a recursive pattern without
-/// `/` that neither starts with `**` nor is an exact brace union gets a
-/// `**/` prefix, and unclosed `{` groups are closed.
+/// pi's normalisation: backslashes become `/`, comma-less `{…}` groups become
+/// literal braces, a recursive pattern without `/` that neither starts with
+/// `**` nor is an exact brace union gets a `**/` prefix, and unclosed `{`
+/// groups are closed.
 fn build_pattern(pattern: &str, recursive: bool) -> String {
-	let normalized = pattern.replace('\\', "/");
+	let normalized = escape_literal_braces(&pattern.replace('\\', "/"));
 	let mut out = if !recursive
 		|| normalized.contains('/')
 		|| normalized.starts_with("**")
@@ -57,6 +60,64 @@ fn build_pattern(pattern: &str, recursive: bool) -> String {
 	let opens = out.bytes().filter(|&b| b == b'{').count();
 	let closes = out.bytes().filter(|&b| b == b'}').count();
 	out.extend(std::iter::repeat_n('}', opens.saturating_sub(closes)));
+	out
+}
+
+/// Escapes each closed `{…}` group that has no top-level `,`, so it matches
+/// its braces literally instead of being a one-alternative union. Braces
+/// inside a `[…]` class are already literal and stay untouched; unclosed
+/// groups are left for [`build_pattern`] to close.
+fn escape_literal_braces(pattern: &str) -> String {
+	let bytes = pattern.as_bytes();
+	if !bytes.contains(&b'{') {
+		return pattern.to_owned();
+	}
+	// (index of `{`, saw a top-level `,`) per open group.
+	let mut open: Vec<(usize, bool)> = Vec::new();
+	let mut literal: Vec<usize> = Vec::new();
+	let mut i = 0;
+	while i < bytes.len() {
+		match bytes[i] {
+			b'[' => {
+				let mut j = i + 1;
+				if matches!(bytes.get(j), Some(b'!' | b'^')) {
+					j += 1;
+				}
+				if bytes.get(j) == Some(&b']') {
+					j += 1;
+				}
+				if let Some(close) = bytes[j.min(bytes.len())..].iter().position(|&b| b == b']') {
+					i = j + close;
+				}
+			},
+			b'{' => open.push((i, false)),
+			b',' => {
+				if let Some(group) = open.last_mut() {
+					group.1 = true;
+				}
+			},
+			b'}' => {
+				if let Some((start, false)) = open.pop() {
+					literal.push(start);
+					literal.push(i);
+				}
+			},
+			_ => {},
+		}
+		i += 1;
+	}
+	if literal.is_empty() {
+		return pattern.to_owned();
+	}
+	literal.sort_unstable();
+	let mut out = String::with_capacity(pattern.len() + literal.len());
+	let mut last = 0;
+	for at in literal {
+		out.push_str(&pattern[last..at]);
+		out.push('\\');
+		last = at;
+	}
+	out.push_str(&pattern[last..]);
 	out
 }
 
@@ -109,14 +170,14 @@ impl Selector {
 			if pattern.is_empty() {
 				continue;
 			}
-			let built = match pattern.strip_prefix('/') {
-				Some(anchored) => anchored.to_owned(),
+			let built: Cow<'_, str> = match pattern.strip_prefix('/') {
+				Some(anchored) => Cow::Borrowed(anchored),
 				// Slashless patterns match at any depth, exact brace unions
 				// (`{vendor,gen}`) included.
 				None if !pattern.contains('/') && !pattern.starts_with("**") => {
-					build_pattern(&format!("**/{pattern}"), true)
+					Cow::Owned(build_pattern(&format!("**/{pattern}"), true))
 				},
-				None => build_pattern(pattern, true),
+				None => Cow::Owned(build_pattern(pattern, true)),
 			};
 			globs.push(Glob::new(&built)?);
 		}
@@ -174,6 +235,9 @@ pub struct GlobOptions {
 	pub sort_by_mtime:        bool,
 	/// Descend into `node_modules`; `None` does so when the pattern names it.
 	pub include_node_modules: Option<bool>,
+	/// [`Selector::exclude`] patterns: matching entries are not reported and
+	/// matching directories are not entered.
+	pub exclude:              Vec<String>,
 	/// Traversal: `hidden`, `gitignore`, `follow_links`, `cache`, `workers`
 	/// are honoured; `.git` is pruned unless a pattern segment is `.git`, and
 	/// detail, depth, and `node_modules` pruning follow the pattern and the
@@ -226,6 +290,7 @@ pub async fn glob(fs: &Fs, root: &Path, opts: &GlobOptions) -> Result<Vec<GlobMa
 		pattern => pattern,
 	};
 	let selector = Selector::new(pattern, opts.recursive).map_err(GlobError::Pattern)?;
+	let exclude = Selector::exclude(&opts.exclude).map_err(GlobError::Pattern)?;
 	if opts.max_results == Some(0) {
 		return Ok(Vec::new());
 	}
@@ -249,6 +314,13 @@ pub async fn glob(fs: &Fs, root: &Path, opts: &GlobOptions) -> Result<Vec<GlobMa
 	};
 	let file_type = opts.file_type;
 	let entries = walk::collect(fs, root, &wopts, !opts.sort_by_mtime, move |_, entry| {
+		if exclude.as_ref().is_some_and(|ex| ex.matches(entry.path)) {
+			return if entry.file_type == FileType::Dir {
+				Action::SkipDir
+			} else {
+				Action::Skip
+			};
+		}
 		if selector.matches(entry.path) && wanted(file_type, entry) {
 			return Action::Continue;
 		}
@@ -421,6 +493,13 @@ mod tests {
 		assert_eq!(build_pattern("*.{ts,js}", true), "**/*.{ts,js}");
 		assert_eq!(build_pattern("{alpha.txt,beta.txt}", true), "{alpha.txt,beta.txt}");
 		assert_eq!(build_pattern("{*.ts,*.tsx}", true), "**/{*.ts,*.tsx}");
+		assert_eq!(build_pattern("{rule}*.md", true), "**/\\{rule\\}*.md");
+		assert_eq!(build_pattern("{a{b},c}", true), "**/{a\\{b\\},c}");
+		assert_eq!(build_pattern("[{]rule[}]*.md", true), "**/[{]rule[}]*.md");
+		assert_eq!(build_pattern("{rule", true), "**/{rule}");
+		let literal = Selector::new("notes/{rule}*.md", true).expect("compile");
+		assert!(literal.matches(b"notes/{rule} a.md"));
+		assert!(!literal.matches(b"notes/rule a.md"));
 		assert!(Selector::new("*.{ts,tsx,js", true).is_ok());
 	}
 
@@ -481,6 +560,27 @@ mod tests {
 			assert!(!ex.matches(path), "{}", String::from_utf8_lossy(path));
 		}
 		assert!(Selector::exclude(&["["]).is_err());
+	}
+
+	#[tokio::test(flavor = "multi_thread")]
+	async fn exclude_drops_matches_and_skips_excluded_directories() {
+		let dir = TempDir::new();
+		dir.write("src/a.ts");
+		dir.write("src/a.test.ts");
+		dir.write("src/gen/b.ts");
+		dir.write("gen/c.ts");
+		let excluding = |exclude: &[&str]| GlobOptions {
+			exclude: exclude.iter().map(|&p| p.to_owned()).collect(),
+			..options("*.ts")
+		};
+		assert_eq!(paths(&run(dir.path(), &excluding(&["*.test.ts", "gen"])).await), ["src/a.ts"]);
+		assert_eq!(paths(&run(dir.path(), &excluding(&["/gen"])).await), [
+			"src/a.test.ts",
+			"src/a.ts",
+			"src/gen/b.ts"
+		]);
+		let invalid = glob(&Fs::native(), dir.path(), &excluding(&["["])).await;
+		assert!(matches!(invalid, Err(GlobError::Pattern(_))));
 	}
 
 	#[tokio::test(flavor = "multi_thread")]

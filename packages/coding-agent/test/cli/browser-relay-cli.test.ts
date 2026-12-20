@@ -78,9 +78,10 @@ class NativeHostPort {
 
 /**
  * Run an installed `background.js` as Chrome would, linked through the native host to the relay on `port`, with
- * `manifest` as what `chrome.runtime.getManifest()` returns. Returns a stop function that ends the worker's host links.
+ * `manifest` as what `chrome.runtime.getManifest()` returns, and `id` as its extension id. Returns a stop function that
+ * ends the worker's host links.
  */
-function runExtensionWorker(script: string, port: number, manifest: object): () => void {
+function runExtensionWorker(script: string, port: number, manifest: object, id: string): () => void {
 	const hosts: NativeHostPort[] = [];
 	const event = { addListener() {}, removeListener() {} };
 	// Only storage defaults and the runtime's identity/native link need real behavior; `inert` covers the rest.
@@ -93,7 +94,7 @@ function runExtensionWorker(script: string, port: number, manifest: object): () 
 			session: { get: () => Promise.resolve({}), set: () => Promise.resolve() },
 		},
 		runtime: {
-			id: "abcdefghijklmnopabcdefghijklmnop",
+			id,
 			getManifest: () => manifest,
 			connectNative: () => {
 				const host = new NativeHostPort(port);
@@ -128,7 +129,7 @@ describe("omp browser-relay install", () => {
 	let stopWorker: (() => void) | undefined;
 
 	beforeEach(async () => {
-		dir = await TempDir.create("@omp-relay-install-");
+		dir = await TempDir.create("omp-relay-install-");
 		spyOn(console, "log").mockImplementation(() => {});
 	});
 
@@ -198,21 +199,26 @@ describe("omp browser-relay install", () => {
 
 	it("reports the omp that installed the running script when Chrome restarts onto a newer manifest", async () => {
 		// After reinstalling, a Chrome restart re-reads manifest.json but keeps running the old service worker.
+		const registryFile = dir.join("installs.json");
+		const installed = await installRelayExtension(dir.join("extension"), { registryFile });
 		const port = await findFreeCdpPort();
 		const settled = Promise.withResolvers<void>();
+		let reloads = 0;
 		relay = startRelayServer({
 			port,
 			group: false,
-			installRegistryFile: dir.join("installs.json"),
+			installRegistryFile: registryFile,
 			log: message => {
-				// The relay hides an outdated extension's version while it checks whether it may rewrite its files;
-				// this worker is no registered install, so the check ends with the update stopped.
-				if (message === "extension update stopped") settled.resolve();
+				// The relay rewrites the registered folder and asks the outdated worker to reload, then asks once more to
+				// reload into the folder's build. The old worker keeps running and redials both times; its third hello
+				// finds both reloads tried, so the relay leaves it connected as it is.
+				if (message === "extension reloading into update") reloads++;
+				else if (message === "extension connected" && reloads === 2) settled.resolve();
 			},
 		});
 		const runningScript = (await relayExtensionFiles("18.6.1"))["background.js"]!;
 		const manifestOnDisk = JSON.parse((await relayExtensionFiles(VERSION))["manifest.json"]!);
-		stopWorker = runExtensionWorker(runningScript, port, manifestOnDisk);
+		stopWorker = runExtensionWorker(runningScript, port, manifestOnDisk, extensionIdForPath(installed));
 		await settled.promise;
 		expect(await relayExtensionNotice(`http://127.0.0.1:${port}`)).toContain(
 			`installed by omp 18.6.1; this is omp ${VERSION}`,

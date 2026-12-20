@@ -12,6 +12,7 @@ import type { ImageContent } from "@oh-my-pi/pi-ai";
 import { type Accessor, type JSXNode, type Signal, signal } from "@oh-my-pi/pi-tui";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import type { AdvisorMessageDetails } from "../../advisor";
+import { legacyTextToRichText, richTextToPlainCopy } from "../../atoms";
 import { COLLAB_PROMPT_MESSAGE_TYPE } from "../../collab/protocol";
 import type { MessageRenderer } from "../../extensibility/extensions/render-types";
 import { LAUNCH_COMPLETION_MESSAGE_TYPE } from "../../session/launch-completion";
@@ -19,10 +20,12 @@ import {
 	BACKGROUND_TAN_DISPATCH_MESSAGE_TYPE,
 	LSP_LATE_DIAGNOSTIC_MESSAGE_TYPE,
 	SKILL_PROMPT_MESSAGE_TYPE,
+	BTW_INJECT_MESSAGE_TYPE,
 	type SkillPromptDetails,
 	TAN_RESULT_MESSAGE_TYPE,
 	type TanResultDetails,
 } from "../../session/messages";
+import { IDLE_COMPACTION_MARKER_MESSAGE_TYPE, isIdleCompactionMarkerInfo } from "../../session/compaction/labels";
 import type { LateDiagnosticsFile } from "../../session/transcript/late-diagnostics-message";
 import {
 	ASYNC_NOTIFY_MESSAGE_TYPE,
@@ -32,6 +35,7 @@ import {
 import { imageContent, textContent } from "../../session/transcript/transcript-entry";
 import { extensionTheme, isCompactOutput, renderExtension } from "../../ui/extensions/render-output";
 import { CollabPrompt } from "../../ui/transcript/figures/collab";
+import { BtwToMain, shownInAsideCard } from "../../ui/transcript/btw-aside";
 import { AdvisorMessage } from "../../ui/transcript/messages/advisor-message";
 import {
 	AsyncNotify,
@@ -45,6 +49,7 @@ import {
 import { FileMentions } from "../../ui/transcript/messages/file-mention";
 import { CustomMessageBlock, type FrameRenderer, HookMessageBlock } from "../../ui/transcript/messages/frame";
 import { LateDiagnostics } from "../../ui/transcript/messages/late-diagnostics";
+import { IdleCompactionMarker } from "../../ui/transcript/messages/markers";
 import { ToolActivity } from "../../ui/transcript/messages/panel";
 import { TangentDispatch, TangentResult } from "../../ui/transcript/messages/notices";
 import { SkillMessage } from "../../ui/transcript/messages/skill-message";
@@ -55,6 +60,7 @@ import {
 } from "../../ui/transcript/messages/summaries";
 import { type SentPrompt, UserMessage } from "../../ui/transcript/messages/user-message";
 import { FleetReceipt, FleetSent } from "../../ui/fleet/thread";
+import type { TangentView } from "../../ui/fleet/tangent";
 import {
 	FLEET_RECEIPT_MESSAGE_TYPE,
 	FLEET_SENT_MESSAGE_TYPE,
@@ -79,6 +85,10 @@ export interface MessageFaceEnv {
 	onRenderError(customType: string, error: unknown): void;
 	/** Files of a prompt's attached images (chips and thumbnails open them). */
 	imageLinks(message: AgentMessage, images: readonly ImageContent[]): (string | undefined)[] | undefined;
+	/** File of a prompt's attached recording, from its stored source (the session's `local://` copy). */
+	audioFile(sourcePath: string): string | undefined;
+	/** Whether a prompt's attached images show as pictures (`terminal.showImages`); shown when absent. */
+	readonly showImages?: Accessor<boolean>;
 	/** SKILL.md of a skill chip. */
 	skillPath(name: string): string | undefined;
 	/** Whether a host handles transcript actions (the prompt's copy/edit controls). */
@@ -93,6 +103,8 @@ export interface MessageFaceEnv {
 	onUserAction(act: string, prompt: SentPrompt): void;
 	/** The session's fleet: a prompt's agent chips show their state and open their thread. */
 	readonly fleet?: FleetView;
+	/** The session's tangents: a tangent's card rings while the composer talks to it, and acts on it. */
+	readonly tangents?: TangentView;
 }
 
 /** A message's face and how the transcript mounts it. */
@@ -103,6 +115,8 @@ export interface MessageFace {
 	readonly presented?: CustomOrHookMessage;
 	/** Packs against compact neighbours (an extension renderer's one-row output). */
 	readonly compact?: Accessor<boolean>;
+	/** Verify the mount-time inputs not carried by the message itself. */
+	readonly matches?: (options?: MessageFaceOptions) => boolean;
 	/** A prompt bubble's reaction: the next reply's opening emoji lands here. */
 	readonly reaction?: Signal<string | undefined>;
 }
@@ -121,7 +135,7 @@ export function messageFace(
 	switch (message.role) {
 		case "custom":
 		case "hookMessage":
-			return message.display ? customFace(message, env) : undefined;
+			return message.display ? customFace(message, env, options) : undefined;
 		case "compactionSummary":
 			return {
 				face: () => <CompactionSummaryBlock message={message} expanded={env.expanded} />,
@@ -135,14 +149,17 @@ export function messageFace(
 				? { face: () => <FileMentions files={message.files} indent={0} /> }
 				: undefined;
 		case "user":
-		case "developer":
 			return promptFace(message, env, options);
 		default:
 			return undefined;
 	}
 }
 
-function customFace(message: CustomOrHookMessage, env: MessageFaceEnv): MessageFace | undefined {
+function customFace(
+	message: CustomOrHookMessage,
+	env: MessageFaceEnv,
+	options: MessageFaceOptions | undefined,
+): MessageFace | undefined {
 	const customType = message.customType;
 	if (customType === "async-result") {
 		const renderer = env.renderer(customType);
@@ -157,6 +174,7 @@ function customFace(message: CustomOrHookMessage, env: MessageFaceEnv): MessageF
 					{...(frameRenderer ? { renderer: frameRenderer } : {})}
 				/>
 			),
+			matches: () => env.renderer(customType) === renderer,
 			presented: message,
 			...(renderer ? { compact: () => isCompactOutput(output()) } : {}),
 		};
@@ -166,7 +184,7 @@ function customFace(message: CustomOrHookMessage, env: MessageFaceEnv): MessageF
 		if (files.length === 0) return undefined;
 		return {
 			face: fold => (
-				<ToolActivity visible={env.activityVisible}>
+				<ToolActivity visible={env.activityVisible} chatPart="note">
 					<LateDiagnostics files={files} {...(fold ?? { expanded: env.expanded })} />
 				</ToolActivity>
 			),
@@ -188,12 +206,27 @@ function customFace(message: CustomOrHookMessage, env: MessageFaceEnv): MessageF
 		const prompt = message as CustomMessage<{ from?: string }>;
 		return { face: () => <CollabPrompt message={prompt} /> };
 	}
+	if (customType === BTW_INJECT_MESSAGE_TYPE) {
+		// Its aside card already shows it while on screen; once a rebuild dropped the card, it draws here.
+		if (shownInAsideCard(message)) return undefined;
+		const content = message.content;
+		return { face: () => <BtwToMain content={content} /> };
+	}
 	if (customType === SKILL_PROMPT_MESSAGE_TYPE) {
 		const skill = message as CustomMessage<SkillPromptDetails>;
+		const images = imageContent(skill.content);
+		const imageLinks = options?.imageLinks ?? env.imageLinks(skill, images);
 		return {
 			face: fold => (
-				<SkillMessage content={skill.content} details={skill.details} {...(fold ?? { expanded: env.expanded })} />
+				<SkillMessage
+					content={skill.content}
+					details={skill.details}
+					imageLinks={imageLinks}
+					magicKeywords={env.magicKeywords}
+					{...(fold ?? { expanded: env.expanded })}
+				/>
 			),
+			matches: next => Bun.deepEquals(imageLinks, next?.imageLinks ?? env.imageLinks(skill, images)),
 			presented: message,
 		};
 	}
@@ -215,13 +248,17 @@ function customFace(message: CustomOrHookMessage, env: MessageFaceEnv): MessageF
 			presented: message,
 		};
 	}
+	if (customType === IDLE_COMPACTION_MARKER_MESSAGE_TYPE) {
+		const { details } = message;
+		return isIdleCompactionMarkerInfo(details) ? { face: () => <IdleCompactionMarker info={details} /> } : undefined;
+	}
 	if (customType === BACKGROUND_TAN_DISPATCH_MESSAGE_TYPE) {
 		const details = (message as CustomMessage<Record<string, unknown>>).details;
 		return { face: () => <TangentDispatch details={details} /> };
 	}
 	if (customType === TAN_RESULT_MESSAGE_TYPE) {
 		const details = (message as CustomMessage<Partial<TanResultDetails>>).details;
-		return { face: () => <TangentResult details={details} /> };
+		return { face: () => <TangentResult details={details} tangents={env.tangents} /> };
 	}
 	if (customType === "handoff") {
 		return { face: () => <HandoffSummaryBlock content={message.content} expanded={env.expanded} /> };
@@ -248,6 +285,7 @@ function customFace(message: CustomOrHookMessage, env: MessageFaceEnv): MessageF
 				/>
 			),
 			compact,
+			matches: () => env.renderer(customType) === renderer,
 		};
 	}
 	return {
@@ -259,6 +297,7 @@ function customFace(message: CustomOrHookMessage, env: MessageFaceEnv): MessageF
 			/>
 		),
 		compact,
+		matches: () => env.renderer(customType) === renderer,
 	};
 }
 
@@ -281,32 +320,49 @@ function extensionFace(
 }
 
 function promptFace(
-	message: Extract<AgentMessage, { role: "user" | "developer" }>,
+	message: Extract<AgentMessage, { role: "user" }>,
 	env: MessageFaceEnv,
 	options: MessageFaceOptions | undefined,
 ): MessageFace | undefined {
-	if (message.role === "user" && message.parentIrc) {
+	if (message.parentIrc) {
 		const parentIrc = message.parentIrc;
 		return {
 			face: () => <ParentIrcMessage parentIrc={parentIrc} timestamp={message.timestamp} expanded={env.expanded} />,
 		};
 	}
-	const text = message.role === "user" ? textContent(message.content) : "";
-	if (!text) return undefined;
 	const images = imageContent(message.content);
+	let skillPaths: Map<string, string | undefined> | undefined;
+	const richText =
+		message.richText ??
+		legacyTextToRichText(textContent(message.content), {
+			skillPath(name) {
+				const path = env.skillPath(name);
+				(skillPaths ??= new Map()).set(name, path);
+				return path;
+			},
+		});
+	if (richText.length === 0 && images.length === 0) return undefined;
 	const imageLinks = options?.imageLinks ?? env.imageLinks(message, images);
+	const audioFiles =
+		typeof message.content === "string"
+			? []
+			: message.content.flatMap(block =>
+					block.type === "audio" ? [block.sourcePath ? env.audioFile(block.sourcePath) : undefined] : [],
+				);
 	const reaction = signal<string | undefined>(undefined);
-	const synthetic = message.role === "developer" ? true : (message.synthetic ?? false);
+	const synthetic = message.synthetic ?? false;
+	const liveSteered = message.liveSteered === true;
 	return {
 		face: () => (
 			<UserMessage
 				model={{
-					text,
+					richText,
 					images,
 					...(imageLinks ? { imageLinks } : {}),
+					...(audioFiles.length > 0 ? { audioFiles } : {}),
+					showImages: env.showImages,
 					synthetic,
-					liveSteered: message.role === "user" && message.liveSteered === true,
-					skillPath: env.skillPath,
+					liveSteered,
 					timestamp: message.timestamp,
 					hour12: env.hour12,
 					reaction,
@@ -315,10 +371,24 @@ function promptFace(
 					promptZoneKey: message,
 					magicKeywords: env.magicKeywords,
 					...(env.fleet ? { fleet: env.fleet } : {}),
-					onAction: act => env.onUserAction(act, { text, images, timestamp: message.timestamp }),
+					onAction: act =>
+						env.onUserAction(act, {
+							text: richTextToPlainCopy(richText),
+							richText,
+							images,
+							timestamp: message.timestamp,
+						}),
 				}}
 			/>
 		),
 		reaction,
+		matches(next) {
+			// Provider steering can mark the original prompt object after it was mounted.
+			if (liveSteered !== (message.liveSteered === true)) return false;
+			if (skillPaths) {
+				for (const [name, path] of skillPaths) if (env.skillPath(name) !== path) return false;
+			}
+			return Bun.deepEquals(imageLinks, next?.imageLinks ?? env.imageLinks(message, images));
+		},
 	};
 }

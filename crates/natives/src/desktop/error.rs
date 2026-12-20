@@ -82,7 +82,7 @@ impl DesktopError {
 		Self::new(ErrorCode::InputBusy, message)
 	}
 
-	#[cfg(any(target_os = "macos", target_os = "linux"))]
+	#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 	pub(crate) fn user_intervened(message: impl Into<String>) -> Self {
 		Self::new(ErrorCode::UserIntervened, message)
 	}
@@ -97,6 +97,16 @@ impl DesktopError {
 
 	pub(crate) fn window_not_found(message: impl Into<String>) -> Self {
 		Self::new(ErrorCode::WindowNotFound, message)
+	}
+
+	/// Gives the caller the exact missing window id without replacing the
+	/// backend's reason.
+	pub(crate) fn name_missing_window(mut self, id: &str) -> Self {
+		if self.code == ErrorCode::WindowNotFound && !self.message.starts_with("window id ") {
+			let id = serde_json::to_string(id).expect("a string is always valid JSON");
+			self.message = format!("window id {id}: {}", self.message);
+		}
+		self
 	}
 
 	pub(crate) fn window_unavailable(message: impl Into<String>) -> Self {
@@ -127,7 +137,7 @@ impl DesktopError {
 		Self::new(ErrorCode::AxFailed, message)
 	}
 
-	#[cfg(any(target_os = "macos", target_os = "windows"))]
+	#[cfg(any(target_os = "macos", target_os = "windows", test))]
 	pub(crate) fn ax_unconfirmed(message: impl Into<String>) -> Self {
 		Self::new(ErrorCode::AxUnconfirmed, message)
 	}

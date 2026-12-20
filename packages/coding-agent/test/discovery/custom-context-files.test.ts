@@ -30,8 +30,8 @@ describe("contextFiles.extra", () => {
 	beforeEach(() => {
 		state = beginSettingsTest();
 		resetCapabilityForTests();
-		home = TempDir.createSync("@omp-extra-ctx-home-");
-		tmp = TempDir.createSync("@omp-extra-ctx-");
+		home = TempDir.createSync("omp-extra-ctx-home-");
+		tmp = TempDir.createSync("omp-extra-ctx-");
 		process.env.HOME = home.path();
 		process.env.USERPROFILE = home.path();
 		vi.spyOn(os, "homedir").mockReturnValue(home.path());

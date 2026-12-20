@@ -473,8 +473,14 @@ export async function resolveMcpOAuthEndpointsFromServer(
 	let oauth = authorizationServer === undefined && authResult.authType === "oauth" ? (authResult.oauth ?? null) : null;
 
 	if (!oauth && (config.type === "http" || config.type === "sse") && config.url) {
+		// An `insufficient_scope` challenge names what the grant lacks, not what the
+		// resource needs: discover the baseline from `scopes_supported` instead, and
+		// `reauthorizeMcpServer` adds the challenged scopes on top.
+		const isStepUp = opts.authChallenge
+			? insufficientScopeOf(opts.authChallenge.wwwAuthenticate) !== undefined
+			: false;
 		oauth = await discoverOAuthEndpoints(config.url, authResult.authServerUrl, resourceMetadataUrl, {
-			protectedScopes,
+			protectedScopes: isStepUp ? undefined : protectedScopes,
 			signal: opts.signal,
 			authorizationServer,
 			// A pin replaces the inline endpoints, not the resource's audience hint.
@@ -656,6 +662,7 @@ export async function runMcpOAuthFlow(opts: McpOAuthFlowRunOptions): Promise<OAu
 			resource: flow.resource,
 			authorizationUrl: flow.authorizationUrl,
 			scope: flow.grantedScope,
+			expiresInferred: flow.expiresInferred,
 		};
 
 		await opts.authStorage.credentials.set(credentialId, oauthCredential);

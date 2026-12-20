@@ -249,6 +249,9 @@ function candidateParent(file, directoryOp) {
 }
 // The worker owns a reusable connection while the writing thread waits on the shared ACK state.
 let relay;
+// Until the frame is on the channel: starting the relay worker and connecting, which a loaded machine slows.
+const SEND_TIMEOUT_MS = 10_000;
+// From the frame on the channel to its ACK. The broker answers within its own receipt timeout (1.5s).
 const ACK_TIMEOUT_MS = 2000;
 const MAX_PATH_BYTES = 65536;
 
@@ -348,7 +351,12 @@ function report(sock, id, file) {
 	const { worker, ack } = client;
 	Atomics.store(ack, 0, -1);
 	worker.postMessage(frame, [frame.buffer]);
-	if (Atomics.wait(ack, 0, -1, ACK_TIMEOUT_MS) === "timed-out") {
+	// The worker moves -1 to -2 once the frame is written, then to the ACK. Only the host's answer is
+	// held to the ACK budget: a cold relay must not cost a cell its tracking (a failed report ends the route).
+	if (
+		Atomics.wait(ack, 0, -1, SEND_TIMEOUT_MS) === "timed-out" ||
+		Atomics.wait(ack, 0, -2, ACK_TIMEOUT_MS) === "timed-out"
+	) {
 		// A late ACK must not satisfy the next route's request.
 		stopRelay(client);
 		return 2;

@@ -13,13 +13,14 @@ import { cfgCommitEnabled } from "../../tools/settings";
 import { commitSelection } from "./apply";
 import { createDraft, type Draft, type ScopeSpec } from "./draft";
 import { ChangeJournal } from "./journal";
-// @ts-expect-error Bun imports this JavaScript source as text instead of evaluating its module shape.
 import commitJavascript from "./prelude.js" with { type: "text" };
 import commitPython from "./prelude.py" with { type: "text" };
 import { formatPatchPreview } from "./preview";
 
 /** Drafts kept per session; older ones expire. */
 const MAX_DRAFTS = 8;
+/** File text, in characters, a session's kept drafts may hold together; past it older ones expire, never the newest. */
+const MAX_DRAFT_CHARS = 32 * 1024 * 1024;
 
 const paramsSchema = type({ action: "'draft'", "agents?": "string | string[]", "repo?": "string > 0", "+": "reject" })
 	.or({ action: "'show'", draft: "string > 0", "path?": "string > 0", "+": "reject" })
@@ -41,6 +42,7 @@ const paramsSchema = type({ action: "'draft'", "agents?": "string | string[]", "
 		"fixes?": "(number | string)[]",
 		"amend?": "boolean",
 		"noVerify?": "boolean",
+		"allowEmpty?": "boolean",
 		"+": "reject",
 	});
 
@@ -99,9 +101,13 @@ export function createCommitPrelude(session: ToolSession): HostEvalPreludeDefini
 	const drafts = new Map<string, { draft: Draft; scope: ScopeSpec }>();
 	const remember = (draft: Draft, scope: ScopeSpec) => {
 		drafts.set(draft.id, { draft, scope });
-		for (const id of drafts.keys()) {
-			if (drafts.size <= MAX_DRAFTS) break;
+		let chars = 0;
+		for (const entry of drafts.values()) chars += entry.draft.textChars;
+		// Oldest first, up to the draft just made: it stays even when it alone is over the budget.
+		for (const [id, entry] of drafts) {
+			if (id === draft.id || (drafts.size <= MAX_DRAFTS && chars <= MAX_DRAFT_CHARS)) break;
 			drafts.delete(id);
+			chars -= entry.draft.textChars;
 		}
 	};
 	/** Draft context in `cwd`: the session cwd unless a call targets another repository. */
@@ -154,6 +160,7 @@ export function createCommitPrelude(session: ToolSession): HostEvalPreludeDefini
 						fixes: params.fixes,
 						amend: params.amend,
 						noVerify: params.noVerify,
+						allowEmpty: params.allowEmpty,
 					},
 					{
 						hookSession: {

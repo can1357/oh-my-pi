@@ -487,7 +487,7 @@ describe("AgentSession auto-compaction progress guard", () => {
 				seedPriorTurns();
 			}
 			if (window) {
-				session.agent.setModel({ ...session.agent.state.model, contextWindow: window, maxTokens: 1024 });
+				session.agent.setModel({ ...session.agent.requireModel(), contextWindow: window, maxTokens: 1024 });
 				cfgContextPromotionEnabled.set(session.settings, false);
 			}
 			if (reserve) cfgCompactionReserveTokens.set(session.settings, reserve);
@@ -695,7 +695,7 @@ describe("AgentSession auto-compaction progress guard", () => {
 		// An empty zero-token `length` turn with no handoff document re-entered
 		// shake-retry ~once/second and persisted hundreds of empty turns.
 		await session.dispose();
-		const tempDir = TempDir.createSync("@pi-incomplete-recovery-cap-");
+		const tempDir = TempDir.createSync("pi-incomplete-recovery-cap-");
 		tempDirs.push(tempDir);
 		const sessionDir = path.join(tempDir.path(), "sessions");
 		sessionManager = SessionManager.create(tempDir.path(), sessionDir);

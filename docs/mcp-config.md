@@ -92,7 +92,7 @@ Top-level keys:
 - `disabledServers` — active-profile user denylist; it hides a discovered server by name regardless of the source entry's `enabled` value
 - `enabledServers` — active-profile user allowlist; it can force-enable a same-named entry whose source says `enabled: false` or that a [built-in transform](#built-in-transforms) would drop, but `disabledServers` still wins
 
-The config writer accepts names up to 100 characters containing letters, numbers, `_`, `-`, `.`, `:`, and single spaces between non-space name segments. The bundled schema omits colons and spaces from its name pattern, so names such as `cloudflare:cloudflare-api` or `MaaS Slack` may be valid at runtime while an editor reports a schema error.
+Server names may be up to 100 characters long. They may contain letters, numbers, `_`, `-`, `.`, `:`, and single spaces between name segments. For example, both `cloudflare:cloudflare-api` and `MaaS Slack` are valid.
 
 ## Supported server fields
 
@@ -101,6 +101,7 @@ Shared fields for every transport:
 - `enabled?: boolean` — skip this server when `false`, unless the active-profile user `enabledServers` allowlist names it
 - `timeout?: number` — MCP request timeout in milliseconds; `0` disables client-side MCP timeouts
 - `requestIdFormat?: "number" | "string"` — outgoing JSON-RPC request-id encoding; defaults to per-transport integers. `"string"` uses collision-resistant snowflake IDs. This OMP-specific field is read only from OMP-native files, root `mcp.json` / `.mcp.json`, and OMP extension packages; configs translated from other tools ignore it.
+- `platforms?: string[]` — `process.platform` values the server runs on, such as `["win32"]` or `["darwin", "linux"]`; omit to run everywhere. See [Platform-scoped servers](#platform-scoped-servers). OMP-specific, like `requestIdFormat`.
 - `instructions?: boolean` — include server-provided instructions in the system prompt (default: `true`). Set `false` to omit that server's instructions without disabling its tools. Like `requestIdFormat`, this is OMP-specific and is ignored in configs translated from other tools.
 - `auth?: { ... }` — stored-credential metadata; managed credential injection is implemented for OAuth
 - `oauth?: { ... }` — explicit OAuth client and callback settings used during auth/reauth
@@ -119,14 +120,18 @@ Client-generated remote protocol headers take precedence over configured headers
 
 Remote HTTP and SSE transports do not impose an additional socket-idle timeout. Without an applicable MCP deadline, a silent connection can wait indefinitely; cancel the call or close the transport to stop it. A quiet stream alone does not prove that its peer is still reachable.
 
+## Large servers as namespaces
+
+A server with more than `mcp.namespaceThreshold` enabled tools (default `12`; `0` disables) presents as one namespace instead of one tool per entry. While `bash` runs tool commands it is one command, `mcp-<server>` (the sanitized server name, as in `mcp__<server>_<tool>`); while `eval` is active it is one global named like an `mcp.evalNamespaces` global. When at least two prefixes of three or more tools each cover half of the server's tools, and a prefix is not a generic verb such as `get` or `list`, the tools split into groups: `mcp-stencil_admin auth get_user --id …` in bash, `await stencil_admin.auth.get_user({ id })` in eval. `mcp-<server> --help`, `mcp-<server> <group> --help` and `help://eval/<server>.<group>` list the commands on demand; `mcp-<server> auth_get_user` also accepts the server's own tool name. Member tools keep their `mcp__<server>_<tool>` registry names, so `tools.approval` policies written for them still apply.
+
 ## Where servers run, and when they are shared
 
 OMP sessions do not start MCP servers themselves. Every configured server is hosted by the per-user omp daemon and each session attaches to it. With `mcp.shared` off, or when the daemon cannot be reached, the same host runs inside the session and shares only between sessions of that process.
 
-How a server is shared depends on the protocol revision it speaks, which OMP detects once per server and remembers:
+How a server is shared depends on its transport and the protocol revision it speaks, which OMP detects once per server and remembers:
 
 - **MCP 2026-07-28 servers** are stateless by specification. One process (or one remote origin) serves every session whose configuration matches. It starts when a session first needs it and stops after `mcp.idleStopMinutes` (default 5) without use; the next call starts it again.
-- **Servers that require the `initialize` handshake** (2025-11-25 and earlier, and every `sse` server) keep a session inside the process. Each OMP session gets its own process, started on that session's first call and stopped when the session ends.
+- **Servers that require the `initialize` handshake** (2025-11-25 and earlier) keep a session inside the process. A `stdio` server is shared by the sessions attached to it at the same time and stops when the last one disconnects. A remote (`http`/`sse`) server gets one session per OMP session, started on that session's first call and stopped when the session ends.
 
 Tool, prompt and resource lists are cached per server for as long as the server declares them fresh (30 days for handshake-era servers, which declare nothing), so a session that never calls a server starts no process for it. A list past its freshness window is still shown immediately and refreshed in the background.
 
@@ -490,6 +495,44 @@ An explicit enable always wins:
 
 `omp read` does not apply built-in transforms.
 
+## Platform-scoped servers
+
+One user `mcp.json` synced across machines can hold servers that exist only on some operating systems. List those in `platforms`:
+
+```json
+{
+	"mcpServers": {
+		"windbg": { "type": "stdio", "command": "windbg-mcp", "platforms": ["win32"] }
+	}
+}
+```
+
+On any other platform discovery skips the server: it does not start, contributes no tools or instructions, and reports no error. `/mcp list` shows it under **Other platforms** with its platform list and file, and the `/extensions` dashboard shows it as disabled. Valid values are `aix`, `android`, `cygwin`, `darwin`, `freebsd`, `haiku`, `linux`, `netbsd`, `openbsd`, `sunos`, and `win32`; a list naming anything else is ignored with a warning, so the server runs everywhere.
+
+`enabled: true` on the entry does not override `platforms`. `/mcp enable <name>` (or the name in the user `enabledServers` list) does: the server then starts regardless of `platforms`.
+
+## Scoping a session to named servers
+
+`mcp.allowedServers` lists the MCP servers a session loads; while it is non-empty, every other discovered server is skipped, whatever source defines it (OMP, other tools' configs, plugins, `-e` packages). `--only-mcp <names>` sets it for one run:
+
+```sh
+omp --only-mcp cauldron,project
+```
+
+The list matches server names after discovery, so a same-named entry from a higher-priority source still wins. `disabledServers`, `enabled: false`, and `mcp.enableProjectConfig: false` still apply to the named servers. A name no source defines is skipped silently. Mounted servers (`o2ctl mcp mount`) are not affected, and servers added with `/mcp add` during a scoped session load only if their name is listed.
+
+## On-disk servers in ACP sessions
+
+`omp acp` sessions load only the MCP servers the ACP host passes in `session/new.mcpServers`; on-disk configs are not discovered. To use on-disk servers with a host that cannot pass them, name them in `mcp.acpServers`, for example in a `--config` overlay the host's launch command passes:
+
+```yaml
+# acp-mcp.yml, used as: omp acp --config acp-mcp.yml
+mcp:
+  acpServers: [linear, github]
+```
+
+Each ACP session then also loads those servers from the on-disk configs. A host server with the same name wins. `disabledServers`, `enabled: false`, and `mcp.enableProjectConfig: false` still apply, and servers not named in the list do not start.
+
 ## `/mcp add` vs editing JSON directly
 
 Use `/mcp add` when you want guided setup.
@@ -577,10 +620,6 @@ OMP drops recognized browser-automation servers at config load, before any conne
 The drop is quiet, but not equally visible everywhere: servers from any source other than the two primary files (`~/.omp/agent/mcp.json` and `.omp/mcp.json`) never reach `/mcp list`. Third-party configs, root `mcp.json` / `.mcp.json` fallbacks, and servers from OMP extension packages all vanish once filtered. An entry in one of the two primary files still shows up there as `not connected`, so a missing server with a primary-file entry may have been filtered. No error or warning is recorded either way.
 
 To run a browser MCP server instead of the native browser tool, set `browser.enabled: false` in your settings. `omp read` does not apply this filter.
-
-### A namespaced server works but the editor rejects its name
-
-The runtime/config writer accepts `:` and single internal spaces in names. The bundled JSON schema's `propertyNames` pattern currently does not; this is a schema/runtime mismatch rather than a connection failure.
 
 ### A config file is silently absent from the list
 

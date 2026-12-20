@@ -1,0 +1,192 @@
+---
+group: Tools & capabilities
+slug: review
+title: Code review
+lede: Get a strict, read-only review of a diff, pull request, or plan, add your own notes, and drive CI to green.
+---
+
+omp has four review commands. Each has a different job:
+
+| You want | Use |
+|---|---|
+| omp to find bugs in a diff, a pull request, or a merge request | `/review` |
+| To write your own notes on a diff, file, or reply and hand them to omp | `/annotate` |
+| To comment on omp's plan before you approve it | `/plan-review` |
+| omp to keep fixing and pushing until CI passes | `/green` |
+
+`/review` is stricter than asking "review this". It pins an exact diff, drops generated noise, and reports only provable bugs that the diff introduced, each tied to changed lines. Style, documentation nits, and older defects are out of scope. Use an ordinary prompt when you want design advice instead.
+
+## Review your changes
+
+```text
+/review
+```
+
+omp opens the **Review Mode** menu:
+
+| Choice | Reviews |
+|---|---|
+| **Review PR owner/repo#N from conversation** | A pull or merge request mentioned recently in this conversation. Up to three are listed. |
+| **1. Review against a base branch (PR Style)** | Everything your current branch adds on top of a base branch you pick. Use this before opening a PR. |
+| **2. Review uncommitted changes** | Staged and unstaged work together. In a Jujutsu repository, the working-copy diff. |
+| **3. Review a specific commit** | One commit, picked from the 20 most recent. |
+| **4. Review a specific PR/MR** | An open pull or merge request, picked from a searchable list. |
+| **5. Custom review instructions** | Your own instructions, applied to the uncommitted diff when there is one. |
+
+The review does not edit files. It ends with a list of findings and a verdict.
+
+## Skip the menu
+
+Give `/review` a target and it starts right away. Any words after the target are a focus for the review.
+
+| Command | Reviews |
+|---|---|
+| `/review https://github.com/acme/widgets/pull/418` | That GitHub pull request |
+| `/review acme/widgets#418` | The same, short form |
+| `/review #418` | Pull request 418 in the current checkout's GitHub repository |
+| `/review !7` | Merge request 7 in the current checkout's GitLab project |
+| `/review ../api #12` | Pull request 12 of the repository in `../api` |
+| `/review pr://acme/widgets/418` | A pull request by its `pr://` reference |
+| `/review #418 focus on authorization checks` | Pull request 418, with a focus |
+| `/review focus on cancellation and cleanup` | Opens the menu, then applies the focus to your choice |
+
+GitLab merge request URLs and `mr://` references work the same way. Pull requests need the GitHub CLI (`gh`), and merge requests need the GitLab CLI (`glab`), each signed in to an account that can read the repository. See [GitHub & GitLab](/docs/github).
+
+A pull or merge request review is tied to the diff omp fetched. It does not mix in files from your local checkout, which may be on another revision. omp checks for a newer revision before it reuses a cached diff.
+
+Good focus text names a failure boundary:
+
+```text
+/review focus on backward compatibility of the saved session format
+/review #418 focus on partial writes, retries, and idempotency
+```
+
+## What gets reviewed
+
+Before the review, omp removes files that only add noise and tells you which ones it skipped:
+
+- Lock files such as `package-lock.json`, `Cargo.lock`, and `poetry.lock`
+- Minified files, generated files, snapshots, and source maps
+- Top-level `dist/`, `build/`, and `out/` folders, and `node_modules`
+
+If nothing is left, the review stops with **No reviewable files (all changes filtered out)** instead of reporting a clean result.
+
+omp hands the diff to one or more `reviewer` subagents. A small change gets one reviewer; a large one is split across several that run in parallel, with related files and their tests kept together. Reviewers can read code and run read-only version-control commands. They cannot edit files or start builds.
+
+## Read the result
+
+Each finding has:
+
+- **Priority**, from `P0` to `P3`
+- **Confidence**, from `0.0` to `1.0`: how likely the bug is real
+- A title, an explanation with the trigger and the impact, and a file with a short line range
+
+| Priority | Meaning |
+|---|---|
+| `P0` | Blocks a release: data corruption, an authentication bypass |
+| `P1` | High impact. Fix in the next cycle. |
+| `P2` | Medium impact, such as a mishandled edge case. Fix eventually. |
+| `P3` | Informational. Nice to have. |
+
+Confidence is not severity. A `P0` at `0.55` is a serious claim with thin evidence. A `P2` at `0.98` is a narrow problem that is almost certainly real.
+
+The verdict is **correct** or **incorrect**, with a short explanation and its own confidence. **Correct** means no bugs or blockers were found under these rules. It does not certify style, documentation, or performance.
+
+## Act on findings
+
+`/review` never applies fixes. Decide per finding, then ask for exactly what you want:
+
+```text
+The P1 finding in src/auth/refresh.ts is valid. Fix the race without changing the public
+token API, run the auth tests, and show me the result.
+```
+
+```text
+The P2 finding assumes retries can overlap, but this worker is single-flight.
+Confirm that from the code and leave it unchanged.
+```
+
+After a large fix, run `/review` again.
+
+## Add your own notes with `/annotate`
+
+`/annotate` opens a fullscreen view of some content and lets you attach notes to lines. When you finish, the notes become a structured message for omp. Use it when you already know what you think and want to say it precisely.
+
+| Command | Annotates |
+|---|---|
+| `/annotate` | Opens the **Select content to annotate** menu |
+| `/annotate code-review` | A diff: the same targets and arguments as `/review` |
+| `/annotate last` | omp's latest reply |
+| `/annotate session` | A message or code block you pick from this session |
+| `/annotate src/auth.ts` | A file |
+| `/annotate "some text"` | Literal text in quotes |
+
+In the view:
+
+| Key | Action |
+|---|---|
+| `Up` / `Down` | Move between lines or files |
+| `a` | Add a note on the current line |
+| `Shift+A` | Add a note on the whole file or text |
+| `e` | Edit a note |
+| `u` | Undo |
+| `Tab` | Switch between panes and the actions |
+
+When you finish, choose an action:
+
+- **Continue with LLM review** (diffs only) starts a `/review` of the same diff with your notes as guidance.
+- **Paste annotations into prompt** puts the notes in the prompt so you can edit them before sending.
+- **Discard notes and close** drops everything, after a second confirmation.
+
+Notes on text sources are always pasted into the prompt, never sent for you. Unfinished notes are saved with the session: run `/annotate` and pick **Saved draft** to continue.
+
+## Comment on a plan with `/plan-review`
+
+In [Plan mode](/docs/plan), omp shows its plan in a review view before any code changes. `/plan-review` opens that view again for the latest plan, for example after you closed it to check something. Press `a` to annotate a section or line. When the plan has notes, **Refine plan** sends them back to omp for another pass. **Save** writes the plan to a file and keeps the review open.
+
+`/plan-review` works only while plan mode is active.
+
+## Drive CI to green with `/green`
+
+```text
+/green
+```
+
+`/green` tells omp to keep going until CI passes for the current branch. omp watches the workflow runs for the current commit, reads the logs of any failed job, makes the smallest correct fix, pushes, and watches the new commit. It repeats until the latest commit is green.
+
+It uses the GitHub tool's Actions watch when that tool is enabled, and the `gh` CLI otherwise.
+
+> **Warning:** `/green` pushes commits to your remote as part of the loop; whether each push asks first depends on your [approval mode](/docs/approvals). If the current commit carries a tag, omp moves that tag to each new commit and pushes branch and tag together. Run it on a branch where that is acceptable.
+
+## Review without the interactive UI
+
+In [headless runs](/docs/headless) there is no menu. Give a target, or omp reviews recent changes with your words as the focus:
+
+```sh
+omp -p "/review https://github.com/acme/widgets/pull/418 focus on API compatibility"
+omp -p "/review focus on authentication regressions"
+```
+
+`/annotate code-review` behaves like `/review` here. Other `/annotate` sources need the interactive UI.
+
+## Troubleshooting
+
+| Message | Fix |
+|---|---|
+| **No uncommitted changes found** | The working tree is clean. Pick the base-branch or commit mode for work that is already committed. |
+| **No diff content found** | Changes exist but produce no diff, usually because they are only untracked files. Stage them and run `/review` again. |
+| **No changes between `base` and `branch`** | You picked the current branch, or a base that already contains your work. Pick another base. |
+| **No common history between `base` and `branch`** | The two branches are unrelated. Pick the branch you actually forked from. |
+| **No git branches found**, **No commits found** | Run omp inside the repository you mean to review. |
+| **No reviewable files (all changes filtered out)** | Every changed file was noise. This is not a clean review; ask in a normal prompt if those files matter. |
+| **No repository in …; use /review `<dir>` or /review owner/repo#N** | omp is not inside a checkout. Name the folder or the full reference. |
+| **Cannot resolve #N in …** | `gh` or `glab` could not work out the repository. Use the full `owner/repo#N` form or a URL. |
+| **Failed to fetch PR diff for …**, **Failed to fetch MR diff for …** | Check `gh auth status` or `glab auth status`, and that your account can read the repository. |
+| A pull request you mentioned is not in the menu | Only the three most recent are listed. Pass it as an argument. |
+
+## Related
+
+- [GitHub & GitLab](/docs/github): set up `gh` and `glab`, check out a PR, watch CI
+- [Commits & git](/docs/commit): commit the reviewed work and browse diffs with `/git`
+- [Plan mode](/docs/plan): where plan review fits
+- [Security scans](/docs/security): a dedicated review for vulnerabilities

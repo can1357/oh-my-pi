@@ -268,6 +268,13 @@ describe("mcp oauth flow", () => {
 		expect(new URLSearchParams(tokenBody).get("code")).toBe("manual-code");
 	});
 
+	it("refuses an authorization URL the browser would hand to another app", async () => {
+		const flow = new MCPOAuthFlow({ ...PROVIDER, clientId: "c", authorizationUrl: "ms-settings:privacy" }, {});
+		await expect(flow.generateAuthUrl("state", "http://127.0.0.1:53172/callback")).rejects.toThrow(
+			"OAuth authorization URL must use http or https, not ms-settings:",
+		);
+	});
+
 	it("rejects https loopback redirectUri values without a separate callback port", () => {
 		expect(
 			() => new MCPOAuthFlow({ ...PROVIDER, redirectUri: "https://localhost:3000/slack/oauth_redirect" }, {}),
@@ -534,6 +541,26 @@ describe("mcp oauth flow", () => {
 		// RFC 6749 §6: a refresh must not ask for more than was granted.
 		expect(await signIn("api://hub/access_as_user")).toBe("api://hub/access_as_user");
 		expect(await signIn(undefined)).toBe("api://hub/access_as_user api://hub/admin offline_access");
+	});
+
+	it("marks a lifetime the token response did not name as inferred", async () => {
+		const redirect = "http://127.0.0.1:14581/callback";
+		const signIn = async (expiresIn: number | undefined) => {
+			const flow = new MCPOAuthFlow(
+				{
+					...PROVIDER,
+					clientId: "client-id",
+					fetch: async () => Response.json({ access_token: "access", expires_in: expiresIn }),
+				},
+				{},
+			);
+			await flow.generateAuthUrl("state-x", redirect);
+			await flow.exchangeToken("test-code", "state-x", redirect);
+			return flow.expiresInferred;
+		};
+
+		expect(await signIn(undefined)).toBe(true);
+		expect(await signIn(60)).toBe(false);
 	});
 
 	describe("RFC 8707 resource indicator", () => {

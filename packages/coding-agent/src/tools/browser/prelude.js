@@ -1,5 +1,6 @@
 {
 	/* PRELUDE_ARGUMENTS */
+	const MARKER_KEYS = ["__omp_fn", "__omp_re", "__omp_lit"];
 	// Functions and RegExps nested in plain objects and arrays (`requests({filter: /x/})`) are encoded too.
 	const encodeArg = (label, value) => {
 		if (typeof value === "function") return { __omp_fn: serializeFunction(label, value) };
@@ -8,7 +9,12 @@
 		if (value !== null && typeof value === "object") {
 			const prototype = Object.getPrototypeOf(value);
 			if (prototype === Object.prototype || prototype === null) {
-				return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, encodeArg(label, item)]));
+				const encoded = Object.fromEntries(
+					Object.entries(value).map(([key, item]) => [key, encodeArg(label, item)]),
+				);
+				// An object already shaped like a marker (page data can be) is sent as a literal, never run.
+				const keys = Object.keys(encoded);
+				return keys.length === 1 && MARKER_KEYS.includes(keys[0]) ? { __omp_lit: encoded } : encoded;
 			}
 		}
 		return value;
@@ -81,6 +87,8 @@
 		const element = Object.assign(Object.create(null), entry);
 		const role = element.role;
 		let line = `[${showField(element.id, inspect)}] ${typeof role === "string" && /^\S+$/.test(role) ? role : showField(role, inspect)}`;
+		// States before the free text, so the output's column cap cuts the text first.
+		if (Array.isArray(element.states) && element.states.length > 0) line += ` ${element.states.join(" ")}`;
 		for (const key of ["name", "value", "description", "keyshortcuts"]) {
 			if (element[key] !== undefined)
 				line += ` ${key === "name" ? "" : `${key}=`}${showField(element[key], inspect)}`;
@@ -88,7 +96,6 @@
 		for (const [key, value] of Object.entries(element)) {
 			if (!knownElementKeys.has(key) && value !== undefined) line += ` ${key}=${showField(value, inspect)}`;
 		}
-		if (Array.isArray(element.states) && element.states.length > 0) line += ` ${element.states.join(" ")}`;
 		return line;
 	};
 	const withPrintForm = observation => {
@@ -116,9 +123,13 @@
 		printAs(observation, "Observation {", "}", inspect => {
 			const lines = [];
 			for (const [key, value] of Object.entries(observation)) {
-				if (key !== "elements" && value !== undefined) lines.push(`${key}: ${showField(value, inspect)}`);
+				if (key !== "elements" && key !== "filter" && value !== undefined) {
+					lines.push(`${key}: ${showField(value, inspect)}`);
+				}
 			}
-			lines.push(`elements (${elements.length}; tab.id(n) acts on [n]):`);
+			const filter = observation.filter;
+			const summary = filter ? ` (filter ${filter.label}: ${elements.length} of ${filter.total} elements)` : "";
+			lines.push(`elements (${elements.length}; tab.id(n) acts on [n])${summary}:`);
 			for (const element of elements) lines.push(elementLine(element, inspect));
 			return lines;
 		});

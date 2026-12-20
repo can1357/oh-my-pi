@@ -5,7 +5,7 @@ import { collapseVariants, type EffortVariantFamily, reviewedVariantFamilyId } f
 import { compareRevision, parseRevision } from "../compat/revision";
 import { resolveCatalogAxes, resolveModelPolicy } from "../compat/resolve";
 import { classifyModel } from "../compat/taxonomy";
-import { Effort, THINKING_EFFORTS } from "../effort";
+import { Effort, STANDARD_EFFORTS } from "../effort";
 import { getBundledModels } from "../models";
 import { datedCost, parseDatedCostCards } from "../pricing";
 import { toModelSpec } from "../provider-models/bundled-references";
@@ -838,7 +838,7 @@ function buildRichCursorLane(
 		const discoveredContextWindow =
 			contextLimit ?? details.autoContextExtendedMaxTokens ?? details.autoContextMaxTokens;
 		const fallbackContext = reference?.contextWindow ?? DEFAULT_CONTEXT_WINDOW;
-		const input: ("text" | "image")[] =
+		const input: ("text" | "image" | "audio")[] =
 			details.supportsImages === undefined
 				? resolveCursorInput(entry.id, reference?.input)
 				: details.supportsImages
@@ -934,7 +934,7 @@ function buildRichCursorLane(
 		.map(entry => routeKeys.get(entry))
 		.find((routeKey): routeKey is string => routeKey !== undefined);
 	defaultMember ??= routing.off ?? members[0]?.id;
-	const efforts = THINKING_EFFORTS.filter(effort => routing[effort] !== undefined);
+	const efforts = STANDARD_EFFORTS.filter(effort => routing[effort] !== undefined);
 	const family: EffortVariantFamily = {
 		id: laneId,
 		name: laneName,
@@ -1168,7 +1168,10 @@ function pickModelDisplayName(model: CursorModelDetailsValue, fallbackId: string
  * Without a reference, families whose native catalogs are multimodal
  * (anthropic, gemini, openai) fall back to id classification.
  */
-export function resolveCursorInput(id: string, referenceInput?: ("text" | "image")[]): ("text" | "image")[] {
+export function resolveCursorInput(
+	id: string,
+	referenceInput?: ("text" | "image" | "audio")[],
+): ("text" | "image" | "audio")[] {
 	if (referenceInput) {
 		return referenceInput;
 	}

@@ -1,5 +1,5 @@
 import { afterEach, expect, it, vi } from "bun:test";
-import type { Context, Model, ProviderSessionState } from "@oh-my-pi/pi-ai";
+import { type Context, Effort, type Model, type ProviderSessionState } from "@oh-my-pi/pi-ai";
 import { parseArgs } from "@oh-my-pi/pi-coding-agent/cli/args";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { CommandController } from "@oh-my-pi/pi-coding-agent/modes/controllers/command-controller";
@@ -28,7 +28,7 @@ afterEach(() => {
 });
 
 async function fixture(settingOverrides: Record<string, unknown> = {}) {
-	const dir = TempDir.createSync("@omp-task-cache-forks-");
+	const dir = TempDir.createSync("omp-task-cache-forks-");
 	const auth = await AuthStorage.create(dir.join("auth.db"));
 	auth.keys.setRuntime("muse-code", "test-key");
 	auth.keys.setRuntime("openai-codex", "test-key");
@@ -43,7 +43,6 @@ async function fixture(settingOverrides: Record<string, unknown> = {}) {
 		requests.push({ key, sessionId: options?.sessionId, state: options?.providerSessionState, context });
 	});
 	const settings = Settings.isolated({
-		"async.enabled": true,
 		"marketplace.autoUpdate": "off",
 		"compaction.enabled": false,
 		"task.enableLsp": false,
@@ -223,6 +222,39 @@ it("restores automatic affinity from disk without promoting a legacy fork fallba
 	});
 	await h.request(overridden, muse, "caller-override");
 	await h.request(overridden, luna, "caller-override");
+});
+
+it("keeps an inherited key through a model switch undone before the next request and drops it once one is sent", async () => {
+	await using h = await fixture();
+	const manager = SessionManager.create(h.dir.path(), h.dir.join("fork"));
+	const forked = await h.create({
+		sessionManager: manager,
+		model: muse,
+		providerPromptCacheKey: "parent-cache",
+		providerPromptCacheKeySource: "fork",
+	});
+	await h.request(forked, muse, "parent-cache");
+	await forked.setModel(luna);
+	await h.request(forked, muse, "parent-cache");
+	await h.request(forked, luna, undefined);
+	await h.request(forked, muse, undefined);
+});
+
+it("keeps an inherited key when a pinned thinking level is put back to auto before the next request", async () => {
+	await using h = await fixture({ defaultThinkingLevel: "auto" });
+	const forked = await h.create({
+		sessionManager: SessionManager.create(h.dir.path(), h.dir.join("fork")),
+		model: muse,
+		providerPromptCacheKey: "parent-cache",
+		providerPromptCacheKeySource: "fork",
+	});
+	expect(forked.configuredThinkingLevel()).toBe("auto");
+	await h.request(forked, muse, "parent-cache");
+	forked.setThinkingLevel(Effort.High);
+	forked.setThinkingLevel("auto");
+	await h.request(forked, muse, "parent-cache");
+	forked.setThinkingLevel(Effort.High);
+	await h.request(forked, muse, undefined);
 });
 
 it("clears automatic affinity on new and partial sessions and restores the destination on switch", async () => {

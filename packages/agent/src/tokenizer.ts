@@ -1,6 +1,5 @@
 import type { Api, AssistantMessage, ImageContent, Model } from "@oh-my-pi/pi-ai";
 import { renderDemotedThinking } from "@oh-my-pi/pi-ai/dialect/demotion";
-import { isFactoryDroidGeminiWire, keepsFactoryGeminiReasoning } from "@oh-my-pi/pi-ai/providers/factory-droid/gemini";
 import { ollamaChatDropsOwnThinking } from "@oh-my-pi/pi-ai/providers/ollama";
 import {
 	completionsDropsOwnThinking,
@@ -26,6 +25,7 @@ import { LRUCache } from "@oh-my-pi/pi-utils/lru";
 import * as snapcompact from "@oh-my-pi/snapcompact";
 import { isEstimateCacheable, messageEstimateVersion } from "./compaction/message-cache";
 import { base64ImageSize, estimateImageTokens, type ImageDetail, type ImageSize } from "./image-tokens";
+import { isExcludedFromContext } from "./message-context";
 import type { AgentMessage } from "./types";
 
 const testEnv = Bun.env.NODE_ENV === "test";
@@ -141,11 +141,19 @@ function opaqueReplayPolicy(model: TokenizerModel | null | undefined): "none" | 
 	return replayBase && (thinking === undefined || replayThinking) ? "always" : "optional";
 }
 
-function hasOpaqueThinkingSignature(turn: AssistantMessage): boolean {
-	for (const block of turn.content) {
-		if (block.type === "thinking" && block.thinkingSignature?.includes("reasoningOpaque")) return true;
+/** Only these blocks can change price when the compaction floor excludes encrypted reasoning. */
+function reasoningPayload(message: AgentMessage): "none" | "encrypted" | "opaque" {
+	if (message.role !== "assistant") return "none";
+	let encrypted = false;
+	for (const block of message.content) {
+		if (block.type === "thinking" && block.thinkingSignature) {
+			if (block.thinkingSignature.includes("reasoningOpaque")) return "opaque";
+			encrypted = true;
+		} else if (block.type === "redactedThinking" || block.type === "anthropicServerTool") {
+			encrypted = true;
+		}
 	}
-	return false;
+	return encrypted ? "encrypted" : "none";
 }
 
 /** Identity of the reader whose replayed reasoning a {@link Tokenizer} counts; equal keys count it alike. */
@@ -216,21 +224,30 @@ interface NativeTokenCount {
 	exact: boolean;
 }
 
-// Growing streamed text and large tool results must not evict the reusable
-// short fragments. Account for UTF-16 key storage plus a per-entry allowance.
-const NATIVE_CACHE_MAX_LENGTH = 16 * 1024;
+// Keep repeated system prompts and tool output separate: growing streamed
+// text must not evict the reusable short fragments.
+interface NativeCounts {
+	short?: LRUCache<string, number>;
+	long?: LRUCache<string, number>;
+}
 
 function countNativeFragment(
 	text: string,
 	encoding: natives.Encoding | null | undefined,
-	counts: LRUCache<string, number>,
+	counts: NativeCounts,
 ): number {
-	if (text.length > NATIVE_CACHE_MAX_LENGTH) return natives.countTokens(text, encoding);
-	const cached = counts.get(text);
+	if (text.length > 128 * 1024) return natives.countTokens(text, encoding);
+	const tier = text.length > 16 * 1024 ? "long" : "short";
+	const cache = (counts[tier] ??= new LRUCache<string, number>({
+		max: 256,
+		maxSize: 512 * 1024,
+		sizeCalculation: (_tokens, key) => key.length * 2 + 64,
+	}));
+	const cached = cache.get(text);
 	if (cached !== undefined) return cached;
 	const tokens = natives.countTokens(text, encoding);
 	// Detach sliced strings so a small key cannot retain a much larger source.
-	counts.set(materializeString(text), tokens);
+	cache.set(materializeString(text), tokens);
 	return tokens;
 }
 
@@ -290,7 +307,7 @@ function countTokensNat(
 	text: string | string[],
 	encoding: natives.Encoding | null | undefined,
 	mode: TokenCountMode,
-	counts: LRUCache<string, number>,
+	counts: NativeCounts,
 ): NativeTokenCount {
 	try {
 		let tokens: number;
@@ -363,8 +380,6 @@ export class Tokenizer {
 	readonly #opaqueReplayPolicy: "none" | "optional" | "always";
 	/** Claude's own API and prefix-bound hosts keep another model's signature from their deployment. */
 	readonly #readsDeploymentSignatures: boolean;
-	/** Factory's Gemini generate wire, whose replay pass keeps only Google-origin reasoning. */
-	readonly #factoryGeminiWire: boolean;
 	readonly reasoningReplayKey: string;
 	/** How the reader bills replayed signed thinking (catalog `thinking-replay-tokens`). */
 	readonly thinkingReplayTokens: ThinkingReplayTokens;
@@ -379,11 +394,7 @@ export class Tokenizer {
 	readonly #counter: natives.MessageCounter;
 
 	/** Native results only; byte fallbacks remain mode-dependent and uncached. */
-	readonly #nativeCounts = new LRUCache<string, number>({
-		max: 256,
-		maxSize: 512 * 1024,
-		sizeCalculation: (_tokens, text) => text.length * 2 + 64,
-	});
+	readonly #nativeCounts: NativeCounts = {};
 
 	/**
 	 * Per-message estimate memo. Keyed by message identity, deliberately not a
@@ -418,10 +429,6 @@ export class Tokenizer {
 			model?.api === "anthropic-messages" &&
 			((compat !== undefined && "officialEndpoint" in compat && compat.officialEndpoint) ||
 				model.thinking?.prefixBinding === true);
-		this.#factoryGeminiWire =
-			model?.api === "factory-droid-agent" &&
-			model.id !== undefined &&
-			isFactoryDroidGeminiWire({ id: model.id, requestModelId: model.requestModelId });
 		this.reasoningReplayKey = reasoningReplayKey(model);
 		this.thinkingReplayTokens = resolveThinkingReplayTokens(model ?? {});
 		this.nativeHistoryReplay = options?.nativeHistoryReplay ?? true;
@@ -479,9 +486,12 @@ export class Tokenizer {
 		}
 		const cached = floored ? entry.floored : entry.default;
 		if (cached !== undefined) return cached;
-		const result = this.#measureMessage(message, floored, false);
-		if (floored) entry.floored = result;
-		else entry.default = result;
+		// Eviction counts the transcript at full price, then compaction walks it
+		// again at the floor. Share one measurement wherever those prices agree.
+		const payload = reasoningPayload(message);
+		const result = this.#measureMessage(message, floored, false, payload);
+		if (floored || payload === "none") entry.floored = result;
+		if (!floored || payload === "none") entry.default = result;
 		return result;
 	}
 
@@ -533,15 +543,13 @@ export class Tokenizer {
 	/**
 	 * Whether `message`'s opaque reasoning payload (thinking signatures, redacted
 	 * thinking) may reach this reader: everything except what `transformMessages`
-	 * certainly strips from another model's turn, or what Factory's Gemini wire
-	 * drops from a turn not of Google origin. Without a replay reader (no
+	 * certainly strips from another model's turn. Without a replay reader (no
 	 * model, or a `filterReasoningHistory` target) every payload is charged,
 	 * which overcounts a filtering reader's foreign turns.
 	 */
 	#receivesReasoningPayload(message: AssistantMessage): boolean {
 		const reader = this.#reasoningReader;
 		if (reader === undefined) return true;
-		if (this.#factoryGeminiWire) return keepsFactoryGeminiReasoning(message);
 		return !dropsForeignReasoningPayload(message, reader);
 	}
 
@@ -564,10 +572,20 @@ export class Tokenizer {
 		return total;
 	}
 
-	#measureMessage(message: AgentMessage, excludeEncryptedReasoning: boolean, latestTurn: boolean): number {
+	#measureMessage(
+		message: AgentMessage,
+		excludeEncryptedReasoning: boolean,
+		latestTurn: boolean,
+		payload = reasoningPayload(message),
+	): number {
+		if (message.role === "toolResult" && message.collapsedAt !== undefined) return 0;
+		// A row kept out of context (a `!!` run, an excluded custom message) is in no
+		// request, so it costs nothing however large it is; the native counter's own
+		// execution guard covers `!!`/`$$` only.
+		if (isExcludedFromContext(message)) return 0;
 		if (message.role !== "assistant") return this.#counter.count(message);
 		const plan = this.#replayPlan(message, excludeEncryptedReasoning, latestTurn);
-		if (!hasOpaqueThinkingSignature(message)) return this.#counter.count(message, plan);
+		if (payload !== "opaque") return this.#counter.count(message, plan);
 		return this.#countAssistantWithOpaqueReplay(message, plan, excludeEncryptedReasoning, latestTurn);
 	}
 

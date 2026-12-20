@@ -23,7 +23,7 @@ export async function resolvePythonEvalWarning({
 	if (!cfgEvalPy.get(settings)) return undefined;
 	const interpreter = cfgPythonInterpreter.get(settings)?.trim() || undefined;
 	const { checkPythonKernelAvailability } = require("./py/kernel") as typeof PythonKernel;
-	const availability = await checkPythonKernelAvailability(cwd, interpreter, { signal });
+	const availability = await checkPythonKernelAvailability(cwd, interpreter, { signal, settings });
 	if (availability.ok || signal?.aborted) return undefined;
 	// The reason embeds interpreter paths and spawn errors: shorten home, strip controls, bound length.
 	const [reason] = sanitizeDisplayWarnings([availability.reason ?? "no working Python interpreter"]);
@@ -46,14 +46,14 @@ export async function resolveFirstLaunchPythonEvalWarning({
 	settings,
 	signal,
 }: {
-	args: Pick<Args, "continue" | "resume" | "fromClaude" | "fromCodex" | "tools" | "noTools">;
+	args: Pick<Args, "continue" | "resume" | "fromClaude" | "fromCodex" | "fromAgy" | "tools" | "noTools">;
 	lastChangelogVersion: string | undefined;
 	cwd: string;
 	settings: Settings;
 	signal?: AbortSignal;
 }): Promise<string | undefined> {
 	if (lastChangelogVersion !== undefined) return undefined;
-	if (args.continue || args.resume || args.fromClaude || args.fromCodex) return undefined;
+	if (args.continue || args.resume || args.fromClaude || args.fromCodex || args.fromAgy) return undefined;
 	// An explicit --tools list wins over --no-tools, matching session tool selection.
 	const evalExposed = args.tools ? args.tools.includes("eval") : !args.noTools;
 	if (!evalExposed) return undefined;

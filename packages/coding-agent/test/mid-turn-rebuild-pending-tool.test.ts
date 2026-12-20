@@ -220,14 +220,14 @@ describe("InteractiveMode rebuild renders each tool call once", () => {
 	beforeAll(async () => {
 		initTheme();
 		resetSettingsForTest();
-		settingsDir = TempDir.createSync("@pi-rebuild-tool-once-settings-");
+		settingsDir = TempDir.createSync("pi-rebuild-tool-once-settings-");
 		await Settings.init({ inMemory: true, cwd: settingsDir.path() });
 		authStorage = await AuthStorage.create(":memory:");
 		modelRegistry = new ModelRegistry(authStorage);
 	});
 
 	beforeEach(() => {
-		tempDir = TempDir.createSync("@pi-rebuild-tool-once-");
+		tempDir = TempDir.createSync("pi-rebuild-tool-once-");
 		const model = modelRegistry.find("anthropic", "claude-sonnet-4-5");
 		if (!model) throw new Error("Expected claude-sonnet-4-5 test model");
 

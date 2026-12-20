@@ -13,7 +13,7 @@ import {
 	type Model,
 	retryTransientCompletion,
 } from "@oh-my-pi/pi-ai";
-import { StreamMarkupHealing } from "@oh-my-pi/pi-ai/utils/stream-markup-healing";
+import { MarkupHealingScanner } from "@oh-my-pi/pi-ai/utils/stream-markup-healing";
 import { SPINNER_FRAMES } from "../modes/view-model/theme/symbols";
 import { $env, isTerminalHeadless, isWsl, logger, prompt } from "@oh-my-pi/pi-utils";
 import { cfgOffline } from "../config/auxiliary-model-policy";
@@ -37,6 +37,22 @@ import { formatTitleUserMessage } from "../tiny/message-preproc";
 
 const TITLE_SYSTEM_PROMPT = prompt.render(titleSystemPrompt);
 const TITLE_MARKER_INSTRUCTION = prompt.render(titleMarkerInstruction);
+
+/** The example replies (`<title>…</title>`) the default title prompt shows, lowercased. */
+const TITLE_SYSTEM_EXAMPLE_TITLES = new Set(
+	Array.from(TITLE_SYSTEM_PROMPT.matchAll(/<title>([^<\n]+)<\/title>/gi), ([, title]) => title.trim().toLowerCase()),
+);
+
+/**
+ * Whether `title` repeats an example from the default title prompt. Small title
+ * models copy the example closest to their input (a long replan `<chat>` copied
+ * the multi-step example into every session), so such a reply names nothing and
+ * is discarded. Custom prompts are exempt: short-name prompts such as `/tan`'s
+ * show examples that are often the right answer.
+ */
+function copiesPromptExample(title: string, customSystemPrompt: string | undefined): boolean {
+	return customSystemPrompt === undefined && TITLE_SYSTEM_EXAMPLE_TITLES.has(title.trim().toLowerCase());
+}
 
 // Plain π, not the nerd-font `icon.omp` glyph: window/tab titles render in the
 // OS UI font, which has no nerd-font PUA coverage.
@@ -335,6 +351,15 @@ export async function generateSessionTitle(
 			formatTitleUserMessage(firstMessage),
 			{ titleSessionId: sessionId, model: firstModel.id },
 		);
+		if (copiesPromptExample(localTitle, titleSystemPrompt)) {
+			logger.debug("title-generator: local tiny model copied a prompt example; skipping", {
+				titleSessionId: sessionId,
+				model: firstModel.id,
+				title: localTitle,
+				reason: "copied-example",
+			});
+			return null;
+		}
 		return localTitle;
 	} catch (err) {
 		logger.warn("title-generator: local tiny model errored; skipping (no online fallback)", {
@@ -472,12 +497,15 @@ async function generateTitleOnlineWithModels(
 			}
 
 			const extractedTitle = extractGeneratedTitle(response.content);
-			const title = normalizeGeneratedTitle(extractedTitle, firstMessage);
+			const normalized = normalizeGeneratedTitle(extractedTitle, firstMessage);
+			const copiedExample = normalized !== null && copiesPromptExample(normalized, titleSystemPrompt);
+			const title = copiedExample ? null : normalized;
 
 			if (!title) {
 				logger.debug("title-generator: no title returned", {
 					...modelContext,
-					reason: extractedTitle === null ? "model-returned-none" : "invalid-title",
+					reason:
+						extractedTitle === null ? "model-returned-none" : copiedExample ? "copied-example" : "invalid-title",
 					usage: response.usage,
 					stopReason: response.stopReason,
 				});
@@ -591,8 +619,12 @@ function stripLeadingLeakedThinkingMarkup(text: string): string {
 }
 
 function stripLeakedThinkingMarkup(text: string): string {
-	const healer = new StreamMarkupHealing({ pattern: "thinking" });
-	return healer.feed(text) + healer.flushPending();
+	const healer = new MarkupHealingScanner();
+	let visible = "";
+	for (const event of [...healer.feed(text), ...healer.flush()]) {
+		if (event.type === "text") visible += event.text;
+	}
+	return visible;
 }
 
 /**
@@ -674,15 +706,18 @@ function writeTerminalTitle(title: string, recomposeStaticOnFailure = false): vo
 			if (recomposeStaticOnFailure) {
 				const latched =
 					terminalTitleRuntime.extensionOverride ??
-					buildTerminalTitleWithState(
-						terminalTitleRuntime.label,
-						terminalTitleRuntime.state,
-						terminalTitleRuntime.frame,
-						terminalTitleRuntime.enabled,
-						process.platform,
-						terminalTitleRuntime.style,
-						$env as NodeJS.ProcessEnv,
-						true,
+					prefixTerminalTitle(
+						terminalTitleRuntime.prefix,
+						buildTerminalTitleWithState(
+							terminalTitleRuntime.label,
+							terminalTitleRuntime.state,
+							terminalTitleRuntime.frame,
+							terminalTitleRuntime.enabled,
+							process.platform,
+							terminalTitleRuntime.style,
+							$env as NodeJS.ProcessEnv,
+							true,
+						),
 					);
 				if (latched === lastTerminalTitle) return;
 				writeTerminalSequence(`\x1b]0;${latched}\x07`);
@@ -859,6 +894,8 @@ const terminalTitleRuntime: {
 	frame: number;
 	enabled: boolean;
 	style: TerminalTitleSpinnerStyle;
+	/** The `tui.titlePrefix` marker put before the composed title; empty for none. */
+	prefix: string;
 	/** Spinner period in ms; `SPINNER_INTERVAL_STATIC` (0) pins the working separator to `:`. */
 	intervalMs: number;
 	timer: NodeJS.Timeout | undefined;
@@ -898,6 +935,7 @@ const terminalTitleRuntime: {
 	frame: 0,
 	enabled: true,
 	style: "centered",
+	prefix: "",
 	intervalMs: DEFAULT_TITLE_SPINNER_INTERVAL_MS,
 	timer: undefined,
 	extensionOverride: undefined,
@@ -955,6 +993,14 @@ export function buildNativeTerminalTitle(sessionName: string | undefined, pullRe
 	return pullRequest === undefined ? name : `${name} · #${pullRequest}`;
 }
 
+/**
+ * Put the `tui.titlePrefix` marker (e.g. a per-profile emoji) before a composed
+ * title, space-separated: `🔵 π > label`. An empty prefix leaves the title as is.
+ */
+export function prefixTerminalTitle(prefix: string, title: string): string {
+	return prefix ? `${prefix} ${title}` : title;
+}
+
 function emitTerminalTitle(): void {
 	// The teardown latch lives at the sink (`writeTerminalTitle`), so every path
 	// here is covered without a second check.
@@ -963,19 +1009,22 @@ function emitTerminalTitle(): void {
 	const native = untrack(nativeRendering) && !terminalTitleRuntime.handoff;
 	const next =
 		terminalTitleRuntime.extensionOverride ??
-		(native
-			? buildNativeTerminalTitle(terminalTitleRuntime.sessionName, terminalTitleRuntime.pullRequest)
-			: buildTerminalTitleWithState(
-					terminalTitleRuntime.label,
-					terminalTitleRuntime.state,
-					terminalTitleRuntime.frame,
-					terminalTitleRuntime.enabled,
-					process.platform,
-					terminalTitleRuntime.style,
-					$env as NodeJS.ProcessEnv,
-					(process.platform === "win32" && terminalTitleRuntime.nativeTitleFailed) ||
-						terminalTitleRuntime.intervalMs === SPINNER_INTERVAL_STATIC,
-				));
+		prefixTerminalTitle(
+			terminalTitleRuntime.prefix,
+			native
+				? buildNativeTerminalTitle(terminalTitleRuntime.sessionName, terminalTitleRuntime.pullRequest)
+				: buildTerminalTitleWithState(
+						terminalTitleRuntime.label,
+						terminalTitleRuntime.state,
+						terminalTitleRuntime.frame,
+						terminalTitleRuntime.enabled,
+						process.platform,
+						terminalTitleRuntime.style,
+						$env as NodeJS.ProcessEnv,
+						(process.platform === "win32" && terminalTitleRuntime.nativeTitleFailed) ||
+							terminalTitleRuntime.intervalMs === SPINNER_INTERVAL_STATIC,
+					),
+		);
 	// The composed working title is the only write that can fail into an
 	// animated OSC frame: on native failure it re-pins static (`:`), while a
 	// direct `setTerminalTitle` preserves its caller's title verbatim.
@@ -1044,6 +1093,19 @@ export function setTerminalTitleStateEnabled(enabled: boolean): void {
 	terminalTitleRuntime.enabled = enabled;
 	if (enabled && terminalTitleRuntime.state === "working") startTerminalTitleSpinner();
 	else stopTerminalTitleSpinner();
+	emitTerminalTitle();
+}
+
+/**
+ * Set the marker put before omp's composed title (driven by `tui.titlePrefix`).
+ * Surrounding whitespace is dropped; an extension's `setTitle()` override stays
+ * verbatim.
+ */
+export function setTerminalTitlePrefix(prefix: string): void {
+	// Control characters (BEL, ESC) could end the OSC title early and inject sequences on the raw fallback path.
+	const next = sanitizeTerminalTitlePart(prefix) ?? "";
+	if (next === terminalTitleRuntime.prefix) return;
+	terminalTitleRuntime.prefix = next;
 	emitTerminalTitle();
 }
 

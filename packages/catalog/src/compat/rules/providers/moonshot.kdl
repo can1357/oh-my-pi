@@ -7,6 +7,15 @@ provider "moonshot" {
 	// `kimi-code` / `kimi-code-global` providers and is no longer accepted
 	// here (removes the legacy #2883 alias; combines #960/#12405/#15889).
 	env "MOONSHOT_API_KEY"
+	// Image parts must be inline data URLs on both the OpenAI and the
+	// Anthropic-format transport; remote URLs 400 ("unsupported image url").
+	remote-image-urls #false
+	// Moonshot serves the K2 chat template on every model; heal leaked
+	// section/tool-call markup regardless of family, as the Kimi Code providers do.
+	// The priority settles it against a class's own grammar.
+	models "*" priority=10 {
+		stream-markup-healing-pattern "kimi"
+	}
 	discovery label="Moonshot"
 	// Moonshot's China platform, selected with MOONSHOT_BASE_URL (#2883).
 	endpoint-hosts "api.moonshot.cn"

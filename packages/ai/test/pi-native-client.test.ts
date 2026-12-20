@@ -16,6 +16,7 @@ import type {
 	ProviderResponseMetadata,
 } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 
 function sseEventBytes(event: AssistantMessageEvent): Uint8Array {
 	return new TextEncoder().encode(`data: ${JSON.stringify(event)}\n\n`);
@@ -197,6 +198,20 @@ describe("streamPiNative request shape", () => {
 			stream: true,
 			options: { temperature: 0.7 },
 		});
+	});
+
+	it("omits unsupported OpenAI sampling overrides from the gateway envelope", async () => {
+		const { fetch, body } = capture();
+		const model = getBundledModel("openai", "gpt-4o-mini");
+		await streamSimple({ ...model, transport: "pi-native" }, baseContext, {
+			...key,
+			fetch,
+			temperature: 0.6,
+			topP: 0.9,
+			topK: 40,
+		}).result();
+		expect(body().options).toMatchObject({ temperature: 0.6, topP: 0.9 });
+		expect(body().options).not.toHaveProperty("topK");
 	});
 
 	it.each([undefined, "from-caller"])("merges Bedrock options and honors caller User-Agent %j", async agent => {

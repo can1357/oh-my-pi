@@ -6,10 +6,12 @@
 //! ignored reset to its default (`SETSIGDEF`, which restores `SIGPIPE` that
 //! Rust hosts ignore), an empty signal mask, and on macOS
 //! `POSIX_SPAWN_CLOEXEC_DEFAULT` so no stray host fd leaks into the child.
-//! It cannot set a umask or *ignore* a signal, so a spec whose umask differs
-//! from the process's, or that ignores a signal the host does not ignore,
-//! takes the fork path: std's `Command` with an async-signal-safe `pre_exec`
-//! hook (umask, extra fds, dispositions, `setsid`). A spec with
+//! It cannot set a umask, *ignore* a signal or raise the out-of-memory score,
+//! so a spec whose umask differs from the process's, or that ignores a signal
+//! the host does not ignore, and every spawn while [`omp_builtins::oom`]
+//! raising is on, takes the fork path: std's `Command` with an
+//! async-signal-safe `pre_exec` hook (umask, extra fds, dispositions,
+//! `setsid`, out-of-memory score). A spec with
 //! redirections for the process to apply ([`SpawnSpec::redirs`]) takes a
 //! bare `fork`: std's `Command` and `posix_spawn` both wait for the exec,
 //! and an open in the child may wait for a FIFO's other end, which only the
@@ -703,15 +705,35 @@ pub(super) fn spawn(
 		Some(redirs) => fork_redirs(&program, fds, place, redirs, seccomp.as_ref()),
 		None => launch(&shared.state, &program, fds, place, seccomp.as_ref()),
 	};
+	// A spare runs the program as an already started interpreter: nothing
+	// can apply limits, a terminal, tracking or a measuring helper before
+	// its start-up any more.
 	#[cfg(target_os = "linux")]
-	let (launched, report) = match report {
-		Some(report) => {
+	let tracked = seccomp.is_some() || report.is_some();
+	#[cfg(not(target_os = "linux"))]
+	let tracked = false;
+	let warm = (shared.config.warm_python
+		&& !tracked
+		&& redirs.is_none()
+		&& ctty.is_none()
+		&& tty.is_none()
+		&& rlimits.is_empty()
+		&& place == Place::Session)
+		.then(|| warm::Job::new(path, argv, env, cwd))
+		.flatten()
+		.and_then(|job| warm::claim(shared, &job, &program, &fds))
+		.map(|pid| Ok((pid, Place::Session)));
+	#[cfg(target_os = "linux")]
+	let (launched, report) = match (warm, report) {
+		// A spare is only claimed untracked, so no measuring report exists.
+		(Some(warm), _) => (warm, None),
+		(None, Some(report)) => {
 			report.launch(&shared.state, &program, &mut fds, place, seccomp.as_ref(), direct)
 		},
-		None => (direct(&fds), None),
+		(None, None) => (direct(&fds), None),
 	};
 	#[cfg(not(target_os = "linux"))]
-	let launched = direct(&fds);
+	let launched = warm.unwrap_or_else(|| direct(&fds));
 	// Our copies of the child's ends: pumps see end of file when the child
 	// (and what it forks) closes its own.
 	drop(fds);
@@ -799,9 +821,12 @@ fn launch(
 	seccomp: Option<&Seccomp>,
 ) -> io::Result<(i32, Place)> {
 	// `posix_spawn` cannot set resource limits either, nor hand a terminal
-	// to the child's group before the exec, nor install a seccomp filter.
+	// to the child's group before the exec, nor install a seccomp filter,
+	// nor raise the out-of-memory score (a write after the spawn would lose
+	// the race to the program's first children).
 	#[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
 	if seccomp.is_none()
+		&& !omp_builtins::oom::enabled()
 		&& prog.rlimits.is_empty()
 		&& prog.tty.is_none()
 		&& state.posix_eligible(prog.umask, prog.ign)
@@ -970,8 +995,8 @@ fn fork_exec(
 		cmd.process_group(pgid);
 	}
 	// SAFETY: the hook runs in the forked child before exec and calls only
-	// async-signal-safe functions (umask, dup2, close, signal, setsid,
-	// execve) on data prepared before the fork, without allocating.
+	// async-signal-safe functions (umask, open, write, dup2, close, signal,
+	// setsid, execve) on data prepared before the fork, without allocating.
 	unsafe {
 		cmd.pre_exec(move || {
 			// Use the whole value: a closure naming only `exec.argv` would
@@ -984,6 +1009,7 @@ fn fork_exec(
 				attach_tty(tty, libc::getpgrp());
 			}
 			libc::umask(mask);
+			omp_builtins::oom::raise_self();
 			for &(target, src) in &extra {
 				if libc::dup2(src, target) < 0 {
 					return Err(io::Error::last_os_error());
@@ -1194,6 +1220,7 @@ fn fork_redirs(
 				libc::close(target);
 			}
 			libc::umask(mask);
+			omp_builtins::oom::raise_self();
 			for (n, &ign) in ignore.iter().enumerate().skip(1) {
 				let n = n as i32;
 				if n == libc::SIGKILL || n == libc::SIGSTOP {
@@ -1820,6 +1847,10 @@ impl UnixProc {
 }
 
 impl ExtProc for UnixProc {
+	fn take_custody(&mut self) {
+		self.detached = false;
+	}
+
 	fn pid(&self) -> u32 {
 		self.pid as u32
 	}
@@ -2051,6 +2082,7 @@ pub(super) fn kill_leftovers(shared: &Shared) -> io::Result<Vec<Leftover>> {
 mod measure;
 #[cfg(target_os = "linux")]
 pub(crate) mod seccomp;
+mod warm;
 
 /// Whether spawns can track their process tree's file changes.
 #[allow(clippy::missing_const_for_fn, reason = "probes the kernel at runtime on Linux")]

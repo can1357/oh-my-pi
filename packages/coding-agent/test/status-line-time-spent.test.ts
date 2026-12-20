@@ -59,6 +59,28 @@ describe("status line active-time accounting", () => {
 		expect(activeMs()).toBe(5_000);
 	});
 
+	it("stops the spinner and time spent when the session goes idle without agent_end", () => {
+		vi.useFakeTimers({ now: 2_000_000_000 });
+		let onRunState: ((state: "running" | "idle") => void) | undefined;
+		const session = statusSession({
+			subscribeRunState(listener: (state: "running" | "idle") => void) {
+				onRunState = listener;
+				return () => {
+					onRunState = undefined;
+				};
+			},
+		});
+		const line = statusLine(session, { preset: "custom", leftSegments: ["pi", "time_spent"], rightSegments: [] });
+		line.markActivityStart();
+		vi.advanceTimersByTime(3_000);
+		expect(line.facts().turnStartedAt).toBe(2_000_000_000);
+
+		onRunState?.("idle");
+		vi.advanceTimersByTime(60_000);
+		expect(line.facts().turnStartedAt).toBeUndefined();
+		expect(line.facts().activeMs).toBe(3_000);
+	});
+
 	it("is idempotent: reentrant markActivityStart and unmatched markActivityEnd never double-count", () => {
 		const { line, activeMs, advance } = timedLine(3_000_000_000);
 		line.markActivityEnd();

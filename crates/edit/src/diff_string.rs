@@ -259,10 +259,18 @@ pub struct LineDiff<'a> {
 impl<'a> LineDiff<'a> {
 	/// Tokenize both texts and run Myers over their lines.
 	pub fn new(old: &'a str, new: &'a str) -> Self {
+		Self::within(old, new, usize::MAX)
+			.expect("a line diff always finishes within the total number of lines")
+	}
+
+	/// Skip a preview whose diff needs more than `max_edits` added or removed
+	/// lines.
+	pub fn within(old: &'a str, new: &'a str, max_edits: usize) -> Option<Self> {
 		let old_tokens = omp_diff::line_tokens_str(old);
 		let new_tokens = omp_diff::line_tokens_str(new);
-		let runs = omp_diff::diff_line_tokens(&old_tokens, &new_tokens);
-		Self { old, new, old_tokens, new_tokens, runs }
+		let (old_ids, new_ids) = omp_diff::intern(&old_tokens, &new_tokens);
+		let runs = omp_diff::myers_diff_within(&old_ids, &new_ids, max_edits)?;
+		Some(Self { old, new, old_tokens, new_tokens, runs })
 	}
 
 	/// Numbered diff with nearby and enclosing-block context.

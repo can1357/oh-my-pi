@@ -21,6 +21,7 @@ import {
 	findReusableCdp,
 	gracefulKillTreeOnce,
 	normalizeAppArgs,
+	ownedChromiumProfile,
 	pickElectronTarget,
 	probeCdpStatus,
 	waitForCdp,
@@ -39,8 +40,14 @@ import {
 	type PuppeteerBrowserHandle,
 	releaseBrowser,
 } from "@oh-my-pi/pi-coding-agent/tools/browser/registry";
-import { acquireTab, getTab, listTabs } from "@oh-my-pi/pi-coding-agent/tools/browser/tab-supervisor";
+import {
+	acquireTab,
+	getTab,
+	listTabs,
+	releaseTabsForOwner,
+} from "@oh-my-pi/pi-coding-agent/tools/browser/tab-supervisor";
 import { Process, ProcessStatus } from "@oh-my-pi/pi-natives";
+import * as piUtils from "@oh-my-pi/pi-utils";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import {
 	type Browser,
@@ -234,7 +241,7 @@ async function copyBun(destination: string): Promise<string> {
 
 /** A running copy of the Bun binary, standing in for an app executable. */
 async function spawnDisposableExecutable(args: string[] = []) {
-	const dir = await TempDir.create("@omp-browser-app-path-");
+	const dir = await TempDir.create("omp-browser-app-path-");
 	const executable = await copyBun(dir.join(path.basename(process.execPath)));
 	const child = await spawnReady(executable, args);
 	return {
@@ -251,7 +258,7 @@ async function spawnDisposableExecutable(args: string[] = []) {
 async function spawnChromium(prefix: string, flags: string[] = []) {
 	const exe = await ensureChromiumExecutable();
 	if (!exe) throw new Error("Expected a Chromium executable");
-	const root = await TempDir.create(`@${prefix}`);
+	const root = await TempDir.create(`${prefix}`);
 	const profile = root.join("profile");
 	const port = await findFreeCdpPort();
 	const child = Bun.spawn(
@@ -504,6 +511,55 @@ describe("pickElectronTarget", () => {
 		}
 	}, 10_000);
 
+	it.each([
+		{
+			name: "seeds omp's own profile",
+			own: true,
+			expected: { profile: { password_manager_leak_detection: false }, printing: { enabled: false } },
+		},
+		{ name: "leaves a caller's profile as it was", own: false, expected: { printing: { enabled: true } } },
+	])(
+		"$name with the dialog-suppressing preferences before it starts a Chromium from a path",
+		async ({ own, expected }) => {
+			await using dir = await TempDir.create("omp-browser-spawned-profile-");
+			const profile = own ? undefined : dir.join("mine");
+			if (profile) await Bun.write(path.join(profile, "Default", "Preferences"), JSON.stringify(expected));
+			const started = Promise.withResolvers<unknown>();
+			using marker = Bun.serve({
+				hostname: "127.0.0.1",
+				port: 0,
+				fetch: async request => {
+					started.resolve(await request.json());
+					return new Response("ok");
+				},
+			});
+			const exe = await copyBun(dir.join(process.platform === "win32" ? "chromium.exe" : "chromium"));
+			const profiles = vi.spyOn(piUtils, "getBrowserProfilesDir").mockReturnValue(dir.join("profiles"));
+			const controller = new AbortController();
+			const signal = controller.signal;
+			let opening: Promise<unknown> = Promise.resolve();
+			try {
+				const owned = path.join(ownedChromiumProfile(exe, [])!, "Default", "Preferences");
+				// Bun drops `--user-data-dir`, so the stand-in Chromium posts the Preferences of the profile it is given.
+				const file = JSON.stringify(profile ? path.join(profile, "Default", "Preferences") : owned);
+				const childScript = `let body = "{}"; try { body = await Bun.file(${file}).text(); } catch {} await fetch(${JSON.stringify(marker.url.href)}, { method: "POST", body });`;
+				const args = ["--eval", childScript, ...(profile ? [`--user-data-dir=${profile}`] : [])];
+				// A launch that fails, or opens without the stand-in posting, shows as that outcome.
+				opening = acquireBrowser({ kind: "spawned", path: exe, args }, { cwd: process.cwd(), signal }).then(
+					() => "opened",
+					(error: unknown) => error,
+				);
+				expect(await Promise.race([started.promise, opening])).toEqual(expected);
+				expect(await Bun.file(owned).exists()).toBe(own);
+			} finally {
+				controller.abort();
+				await opening;
+				profiles.mockRestore();
+			}
+		},
+		10_000,
+	);
+
 	test("reuses an explicit app without launch defaults but requires explicitly requested switches", async () => {
 		using cdp = serveJson();
 		await using existing = await spawnDisposableExecutable([`--remote-debugging-port=${cdp.port}`]);
@@ -535,7 +591,7 @@ describe("pickElectronTarget", () => {
 	});
 
 	test.skipIf(process.platform !== "linux")("reuses Chromium launched through a distro wrapper", async () => {
-		await using root = await TempDir.create("@omp-browser-wrapper-");
+		await using root = await TempDir.create("omp-browser-wrapper-");
 		using cdp = serveJson();
 		const wrapper = root.join("google-chrome");
 		const profile = `--user-data-dir=${root.join("profile")}`;
@@ -553,7 +609,7 @@ describe("pickElectronTarget", () => {
 		"reuses Chromium started by a compiled launcher through its profile lock",
 		async () => {
 			// Arch's /usr/bin/chromium is an ELF that execs /usr/lib/chromium/chromium.
-			await using root = await TempDir.create("@omp-browser-launcher-");
+			await using root = await TempDir.create("omp-browser-launcher-");
 			using cdp = serveJson();
 			const launcher = root.join("chromium");
 			const profile = root.join("profile");
@@ -676,11 +732,46 @@ describe("pickElectronTarget", () => {
 	);
 
 	test.skipIf(!CHROMIUM_AVAILABLE)(
+		"keeps a spawned app owned after a non-kill close, reattaches to it, and kills it when its session ends",
+		async () => {
+			const exe = await ensureChromiumExecutable();
+			if (!exe) throw new Error("Expected a Chromium executable");
+			await using root = await TempDir.create("omp-browser-spawned-owner-");
+			await using prelude = makePrelude("spawned-owner");
+			const ownerId = `owner-${crypto.randomUUID()}`;
+			prelude.session.getEvalKernelOwnerId = () => ownerId;
+			const argv = [...CHROME_FLAGS, `--user-data-dir=${root.join("profile")}`];
+			const name = uniqueName("spawned-owner");
+			const url = "data:text/html,<title>Spawned owner</title>";
+			const openTab = async () => {
+				await prelude.invoke({ action: "open", name, app: exe, argv, url });
+				const tab = getTab(name);
+				if (tab?.backend !== "worker" || !("subprocess" in tab.browser)) throw new Error("Expected a spawned tab");
+				const { subprocess } = tab.browser;
+				if (!subprocess) throw new Error("Expected omp to own the spawned app");
+				return subprocess;
+			};
+			const spawned = await openTab();
+			await prelude.invoke({ action: "close", name });
+			expect(spawned.exitCode).toBeNull();
+			// Reopening adopts the still-running app as omp's, not as a borrowed CDP endpoint.
+			expect(await openTab()).toBe(spawned);
+			await prelude.invoke({ action: "close", name });
+			expect(spawned.exitCode).toBeNull();
+			await releaseTabsForOwner(ownerId, { kill: true });
+			await spawned.exited;
+			// POSIX reports a signal kill as a null exitCode with a signalCode.
+			expect(spawned.exitCode ?? spawned.signalCode).not.toBeNull();
+		},
+		30_000,
+	);
+
+	test.skipIf(!CHROMIUM_AVAILABLE)(
 		"opens and owns a page in an empty custom Chrome profile",
 		async () => {
 			const exe = await ensureChromiumExecutable();
 			if (!exe) throw new Error("Expected a Chromium executable");
-			await using root = await TempDir.create("@omp-browser-empty-profile-");
+			await using root = await TempDir.create("omp-browser-empty-profile-");
 			await using prelude = makePrelude("empty-profile");
 			const flags = [...CHROME_FLAGS, "--no-startup-window", `--user-data-dir=${root.join("fresh")}`];
 			const name = uniqueName("empty-profile");
@@ -702,7 +793,8 @@ describe("pickElectronTarget", () => {
 	test.skipIf(!CHROMIUM_AVAILABLE)(
 		"reports a connected browser's own viewport on open and observe, and applies one an open asks for",
 		async () => {
-			const flags = ["--window-size=900,700", "--force-device-scale-factor=2"];
+			// Start on about:blank so the test does not depend on the network.
+			const flags = ["--window-size=900,700", "--force-device-scale-factor=2", "about:blank"];
 			await using chromium = await spawnChromium("omp-connected-viewport-", flags);
 			await using prelude = makePrelude("connected-viewport");
 			const { invoke, run } = prelude;
@@ -738,17 +830,18 @@ describe("pickElectronTarget", () => {
 			expect(await run(name, pageSize)).toMatchObject({ value: asked });
 			// Reopening the live tab resizes it the same way.
 			await invoke({ action: "open", name, app, viewport: { width: 400, height: 800 } });
-			expect(await run(name, pageSize)).toMatchObject({ value: { width: 400, height: 800, deviceScaleFactor: 2 } });
 			// A viewport larger than the user's window is still just emulation on this tab.
 			const emulated = await run(
 				name,
 				`const client = await page.createCDPSession();
 try {
+	const reopened = await tab.evaluate(() => ${windowSize});
 	const { windowId, bounds } = await client.send("Browser.getWindowForTarget");
 	const width = bounds.width + 200;
 	await tab.emulate({ viewport: { width, height: 800, scale: 2 } });
 	const after = await client.send("Browser.getWindowBounds", { windowId });
 	return {
+		reopened,
 		viewportApplied: (await tab.evaluate(() => innerWidth)) === width,
 		windowUnchanged: after.bounds.width === bounds.width && after.bounds.height === bounds.height,
 	};
@@ -756,10 +849,81 @@ try {
 	await client.detach();
 }`,
 			);
-			expect(emulated).toMatchObject({ value: { viewportApplied: true, windowUnchanged: true } });
+			expect(emulated).toMatchObject({
+				value: {
+					reopened: { width: 400, height: 800, deviceScaleFactor: 2 },
+					viewportApplied: true,
+					windowUnchanged: true,
+				},
+			});
 		},
 		30_000,
 	);
+
+	// Blank, internal and HTTP documents exercise different Chromium page classes.
+	for (const startPage of ["about:blank", "chrome://version/", "a locally served web page"]) {
+		test.skipIf(!CHROMIUM_AVAILABLE)(
+			`applies an open's viewport to a connected borrowed tab on committed ${startPage}`,
+			async () => {
+				using server =
+					startPage === "a locally served web page"
+						? serve(
+								() =>
+									new Response("<!doctype html><title>start</title><p>start page</p>", {
+										headers: { "content-type": "text/html" },
+									}),
+							)
+						: undefined;
+				await using chromium = await spawnChromium("omp-connected-start-", [
+					"--window-size=900,700",
+					"--force-device-scale-factor=2",
+					"about:blank",
+				]);
+				await using prelude = makePrelude("connected-start");
+				const name = uniqueName("connected-start");
+				const start = server?.url.href ?? startPage;
+				const puppeteer = await loadPuppeteer();
+				const driver = await puppeteer.connect({ browserURL: chromium.cdpUrl, defaultViewport: null });
+				let target: string;
+				try {
+					const startTarget = await driver.waitForTarget(candidate => String(candidate.type()) === "page", {
+						timeout: 10_000,
+					});
+					const startTab = await startTarget.page();
+					if (!startTab) throw new Error("Expected Chromium's startup tab");
+					expect(startTab.url()).toBe("about:blank");
+					// Navigate here: chrome://version/ on Chromium's argv can open a new-tab page instead.
+					// Finish the load before sizing so the open adopts a committed document.
+					await startTab.goto(start, { waitUntil: "load", timeout: 10_000 });
+					const committed = await startTab.evaluate("({ href: location.href, readyState: document.readyState })");
+					expect(committed).toEqual({ href: start, readyState: "complete" });
+					const targetId = privateTargetId(startTab.target());
+					if (!targetId) throw new Error("Expected Chromium's startup tab to have a target id");
+					target = targetId;
+				} finally {
+					await driver.disconnect();
+				}
+				const viewport = { width: 390, height: 844 };
+				const asked = { ...viewport, deviceScaleFactor: 2 };
+				const opened = await prelude.invoke({
+					action: "open",
+					name,
+					app: chromium.cdpUrl,
+					target,
+					viewport,
+				});
+				expect(getTab(name)?.targetId).toBe(target);
+				expect(opened.details).toMatchObject({ viewport: asked });
+				expect(
+					await prelude.run(
+						name,
+						"return await tab.evaluate(() => ({ href: location.href, width: innerWidth, height: innerHeight, deviceScaleFactor: devicePixelRatio }));",
+					),
+				).toMatchObject({ value: { href: start, ...asked } });
+			},
+			30_000,
+		);
+	}
 
 	test.skipIf(!CHROMIUM_AVAILABLE)(
 		"keeps a tab on a connection-scoped CDP endpoint through tab listing and a worker exit",
@@ -978,6 +1142,11 @@ describe("pickElectronTarget relay path", () => {
 		relayTab("PAGE_1", "First", "https://x.test/PAGE_2"),
 		relayTab("PAGE_2", "Second", "about:blank"),
 	];
+	// PAGE_1's URL is a prefix of PAGE_10's, which is listed first.
+	const URL_PREFIX = [
+		relayTab("PAGE_10", "B", "https://x.test/docs/10"),
+		relayTab("PAGE_1", "A", "https://x.test/docs/1", { active: true }),
+	];
 	const BLANKS = [relayTab("PAGE_1", "", "about:blank"), relayTab("PAGE_2", "", "about:blank")];
 	const EXAMPLE = relayTab("PAGE_AVAILABLE", "Example", "https://example.com/");
 
@@ -1003,6 +1172,22 @@ describe("pickElectronTarget relay path", () => {
 			matcher: "PAGE_2",
 			picked: "PAGE_2",
 			untouched: ["PAGE_1"],
+		},
+		// #23563: the URL `browser.targets()` lists for a tab adopted the first tab whose URL contained it.
+		{
+			name: "adopts the tab a full URL names before an earlier tab whose URL contains it",
+			entries: URL_PREFIX,
+			matcher: "https://x.test/docs/1",
+			picked: "PAGE_1",
+			untouched: ["PAGE_10"],
+		},
+		{
+			name: "direct: adopts the tab a full URL names before an earlier tab whose URL contains it",
+			direct: true,
+			targets: URL_PREFIX,
+			matcher: "https://x.test/docs/1",
+			picked: "PAGE_1",
+			untouched: ["PAGE_10"],
 		},
 		{ name: "skips an active service worker page", entries: SW_TABS, picked: "PAGE_B", untouched: ["PAGE_A"] },
 		{

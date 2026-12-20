@@ -51,6 +51,7 @@ it.each([
 	["--external-thinking", "externalThinking"],
 	["--from-claude", "fromClaude"],
 	["--from-codex", "fromCodex"],
+	["--from-agy", "fromAgy"],
 ] as const)("recognizes %s without consuming positional text", (flag, key) => {
 	expect(parseArgs([flag, "continue"])).toMatchObject({ [key]: true, messages: ["continue"], unrecognizedFlags: [] });
 });
@@ -87,6 +88,7 @@ describe("enum validation", () => {
 	it.each([
 		["--approval-mode", "approvalMode", "yolo", "sometimes"],
 		["--mode", "mode", "json", "bogus"],
+		["--output-schema-mode", "outputSchemaMode", "strict", "lenient"],
 	] as const)("reports invalid %s instead of silently choosing a default", (flag, key, good, bad) => {
 		expect(parseArgs([`${flag}=${good}`])[key]).toBe(good);
 		const parsed = parseArgs([flag, bad]);
@@ -122,6 +124,7 @@ it.each([
 ])("parses file argument %s", (arg, file) => expect(parseArgs([arg]).fileArgs).toEqual([file]));
 
 describe("restartArgv", () => {
+	// Callers reopen the session with `--restore` ahead of the kept flags.
 	const restored = ["--restore", "sid"];
 	it.each([
 		["drops prompt text and attachments", ["--model", "gpt-5", "fix this", "@notes.md"], ["--model", "gpt-5"]],
@@ -134,59 +137,50 @@ describe("restartArgv", () => {
 		["drops everything after --", ["--print-thoughts", "--", "--model", "opus"], ["--print-thoughts"]],
 		["replaces a stale --restore", ["--restore", "/s/a.jsonl", "--model", "x"], ["--model", "x"]],
 	])("%s", (_name, input, expected) => {
-		expect(restartArgv(input, "sid")).toEqual([...expected, ...restored]);
+		expect(restartArgv(input)).toEqual(expected);
 	});
 
 	it("drops fresh-session goals so restart passes goal and restore validation", () => {
-		const relaunch = restartArgv(["--goal", "ship the release", "--model", "gpt-5"], "sid");
-		expect(relaunch).toEqual(["--model", "gpt-5", ...restored]);
-		const parsed = parseArgs(relaunch);
+		const relaunch = restartArgv(["--goal", "ship the release", "--model", "gpt-5"]);
+		expect(relaunch).toEqual(["--model", "gpt-5"]);
+		const parsed = parseArgs([...restored, ...relaunch]);
 		validateGoalLaunch(parsed, true);
 		validateRestoreLaunch(parsed, true);
 	});
 
-	it("drops caller overrides and omits --restore if the session was never saved", () => {
+	it("drops caller overrides", () => {
 		const overrides = { "--model": true, "--thinking": true, "--cwd": true } as const;
-		expect(
-			restartArgv(["--model=a/b", "--thinking", "low", "--no-tools", "--cwd", "/old"], undefined, overrides),
-		).toEqual(["--no-tools"]);
-		expect(restartArgv(["--no-session", "hello"], undefined)).toEqual(["--no-session"]);
+		expect(restartArgv(["--model=a/b", "--thinking", "low", "--no-tools", "--cwd", "/old"], overrides)).toEqual([
+			"--no-tools",
+		]);
 	});
 
 	it("keeps bare --plan as a boolean and preserves a value-like --plan model", () => {
-		const booleanPlan = restartArgv(["--plan", "--continue", "fix the bug"], "sid");
-		expect(booleanPlan).toEqual(["--plan", ...restored]);
-		const args = parseArgs(booleanPlan);
+		const booleanPlan = restartArgv(["--plan", "--continue", "fix the bug"]);
+		expect(booleanPlan).toEqual(["--plan"]);
+		const args = parseArgs([...restored, ...booleanPlan]);
 		expect(args).toMatchObject({ restore: true, resume: "sid", messages: [] });
 		expect(args.plan).toBeUndefined();
 		validateRestoreLaunch(args, true);
-		expect(restartArgv(["--plan", "opus", "--continue", "fix the bug"], "sid")).toEqual([
-			"--plan",
-			"opus",
-			...restored,
-		]);
+		expect(restartArgv(["--plan", "opus", "--continue", "fix the bug"])).toEqual(["--plan", "opus"]);
 	});
 
 	it("records values for caller-dropped flags without matching consumed or post-separator tokens", () => {
 		const dropped = new Map<string, string>();
 		expect(
-			restartArgv(
-				["--cwd=first=dir", "--model", "opus", "--cwd", "second", "--cwd"],
-				undefined,
-				{ "--cwd": true },
-				dropped,
-			),
+			restartArgv(["--cwd=first=dir", "--model", "opus", "--cwd", "second", "--cwd"], { "--cwd": true }, dropped),
 		).toEqual(["--model", "opus"]);
 		expect(dropped.get("--cwd")).toBe("second");
 
 		const cleared = new Map<string, string>();
-		restartArgv(["--cwd", "first", "--cwd="], undefined, { "--cwd": true }, cleared);
+		restartArgv(["--cwd", "first", "--cwd="], { "--cwd": true }, cleared);
 		expect(cleared.get("--cwd")).toBe("");
 
 		const ignored = new Map<string, string>();
-		expect(
-			restartArgv(["--system-prompt", "--cwd", "--", "--cwd", "after"], undefined, { "--cwd": true }, ignored),
-		).toEqual(["--system-prompt", "--cwd"]);
+		expect(restartArgv(["--system-prompt", "--cwd", "--", "--cwd", "after"], { "--cwd": true }, ignored)).toEqual([
+			"--system-prompt",
+			"--cwd",
+		]);
 		expect(ignored.has("--cwd")).toBe(false);
 	});
 });

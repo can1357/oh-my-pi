@@ -176,28 +176,19 @@ describe("createTools", () => {
 		expect(tools.map(tool => tool.name)).toEqual(["read", "lsp", "write"]);
 	});
 
-	it("updates an already-created yield tool to the active workpool key schema", async () => {
-		let items: Array<{ id: string; index: number }> = [];
-		const tools = await createTools(
-			createTestSession({ requireYieldTool: true, getWorkPoolYieldItems: () => items }),
-		);
-		const yieldTool = tools.find(tool => tool.name === "yield")!;
-		expect(Reflect.get(yieldTool.parameters, "properties")).toHaveProperty("type");
-		expect(Reflect.get(yieldTool.parameters, "properties")).not.toHaveProperty("key");
-
-		items = [{ id: "pool#1", index: 1 }];
-		expect(Reflect.get(yieldTool.parameters, "required")).toEqual(["key"]);
-		const properties = Reflect.get(yieldTool.parameters, "properties");
-		expect(properties).toHaveProperty("key");
-		expect(properties).not.toHaveProperty("type");
-	});
-
-	it("gives yield sessions yield but not todo, unless prewalk is armed", async () => {
+	it("gives yield sessions yield but not todo, unless prewalk claims it", async () => {
 		// The prewalk plan nudge + todo gate need the child to commit its own todo list before the model hand-off.
 		const subagent = await toolNames({ requireYieldTool: true });
 		expect(subagent).toContain("yield");
 		expect(subagent).not.toContain("todo");
-		expect(await toolNames({ requireYieldTool: true, prewalkArmed: true })).toContain("todo");
+		expect(await toolNames({ requireYieldTool: true, prewalkOwnsTodo: true })).toContain("todo");
+	});
+
+	it("offers todo to a prewalk even when todo.enabled is off", async () => {
+		const disabled = { "todo.enabled": false };
+		expect(await toolNames({}, disabled)).not.toContain("todo");
+		expect(await toolNames({ prewalkOwnsTodo: true }, disabled)).toContain("todo");
+		expect(await toolNames({ requireYieldTool: true, prewalkOwnsTodo: true }, disabled)).toContain("todo");
 	});
 
 	it("offers ask only with a UI and ask.enabled", async () => {
@@ -232,7 +223,7 @@ describe("createTools", () => {
 	});
 
 	it("grants wait to subagents when explicitly requested", async () => {
-		const settings = { "async.enabled": true };
+		const settings = {};
 		expect(await toolNames({}, settings, ["read", "wait"])).toContain("wait");
 		expect(await toolNames({ taskDepth: 1 }, settings, ["read", "wait"])).toContain("wait");
 	});

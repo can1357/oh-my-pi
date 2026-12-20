@@ -127,7 +127,10 @@ if "__omp_prelude_loaded__" not in globals():
     def write(path: str | Path, content: str) -> Path | str:
         """Write file contents (create parents). `scheme://` paths without an on-disk root go through the write tool."""
         if _should_delegate_read(path):
-            _bridge_call("write", {"path": path, "content": content})
+            result = _bridge_call("write", {"path": path, "content": content})
+            # A failed write (an agent that cannot take the message, a read-only scheme) is a result, not a raise.
+            if isinstance(result, dict) and result.get("hasError"):
+                raise RuntimeError(f"write() to {path} failed: {result.get('text', '')}")
             _emit_status("write", path=str(path), chars=len(content))
             return path
         p = _resolve_omp_path(path)
@@ -713,6 +716,8 @@ if "__omp_prelude_loaded__" not in globals():
             )
 
     tool = _ToolProxy()
+    # OpenAI models are trained on `functions.<name>(...)` calls and write them unprompted.
+    functions = tool
 
     _HANDLE_UNSET = object()
 
@@ -856,13 +861,15 @@ if "__omp_prelude_loaded__" not in globals():
             ):
                 try:
                     results[index] = _handle_value(handle, snapshot)
-                except RuntimeError as error:
+                except TimeoutError:
+                    raise
+                except Exception as error:
                     results[index] = error
             if len(snapshots) != len(pending):
                 raise RuntimeError("wait() returned an incomplete handle result")
         if raise_errors:
             for result in results:
-                if isinstance(result, RuntimeError):
+                if isinstance(result, Exception):
                     raise result
         return results
 
@@ -1123,7 +1130,7 @@ if "__omp_prelude_loaded__" not in globals():
         def __repr__(self):
             return f"<workpool {self.name} ({self.agent}) {self.limit} agents>"
 
-    def workpool(agent=None, *, name=None, context=None, tools=None, model=None):
+    def workpool(agent=None, *, name=None, context=None, tools=None, model=None, fresh_agents=None):
         """Create a pool of keep-alive subagents."""
         args = {"op": "create"}
         if agent is not None:
@@ -1136,6 +1143,8 @@ if "__omp_prelude_loaded__" not in globals():
             args["tools"] = list(tools)
         if model is not None:
             args["model"] = model
+        if fresh_agents is not None:
+            args["freshAgents"] = fresh_agents
         result = _bridge_call("__workpool__", args)
         if not isinstance(result, dict) or not isinstance(result.get("name"), str):
             raise RuntimeError("workpool() did not return a pool")

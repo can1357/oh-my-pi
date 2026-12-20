@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, setSystemTime, vi } from "bun:test";
 import { AuthStorage, SqliteAuthCredentialStore } from "@oh-my-pi/pi-ai/auth-storage";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import type { UsageProvider, UsageReport } from "@oh-my-pi/pi-ai/usage";
@@ -43,6 +43,8 @@ describe("Devin model-specific rate limits", () => {
 	let reports: Record<string, UsageReport>;
 
 	beforeEach(async () => {
+		// A frozen clock makes each block's stored deadline exact to the minute.
+		setSystemTime(new Date("2026-12-02T19:14:43Z"));
 		unexpectedRequests = [];
 		vi.spyOn(globalThis, "fetch").mockImplementation(
 			Object.assign(
@@ -80,6 +82,7 @@ describe("Devin model-specific rate limits", () => {
 	});
 
 	afterEach(() => {
+		setSystemTime();
 		vi.restoreAllMocks();
 		storage.close();
 		expect(unexpectedRequests).toEqual([]);
@@ -93,10 +96,10 @@ describe("Devin model-specific rate limits", () => {
 		return row.id;
 	}
 
-	function blocks(access: string): Array<{ blockScope: string; hours: number }> {
+	function blocks(access: string): Array<{ blockScope: string; minutes: number }> {
 		return store.listCredentialBlocks([rowId(access)]).map(block => {
 			expect(block.providerKey).toBe(PROVIDER_KEY);
-			return { blockScope: block.blockScope, hours: Math.round((block.blockedUntilMs - Date.now()) / HOUR_MS) };
+			return { blockScope: block.blockScope, minutes: (block.blockedUntilMs - Date.now()) / 60_000 };
 		});
 	}
 
@@ -117,9 +120,10 @@ describe("Devin model-specific rate limits", () => {
 		const rotation = await rotate("login-a", LIMITED_MODEL, PER_MODEL_ERROR);
 
 		expect(rotation.switched).toBe(true);
-		// The provider's reset is honoured, but under the model's own scope: an
-		// empty-scope row would read as an account-wide block for every model.
-		expect(blocks("login-a")).toEqual([{ blockScope: `model-limit:${LIMITED_MODEL}`, hours: 20 }]);
+		// The provider's reset is honoured, minutes included, but under the
+		// model's own scope: an empty-scope row would read as an account-wide
+		// block for every model.
+		expect(blocks("login-a")).toEqual([{ blockScope: `model-limit:${LIMITED_MODEL}`, minutes: 20 * 60 + 2 }]);
 		expect(blocks("login-b")).toEqual([]);
 
 		expect(await storage.keys.get(PROVIDER, "limited-session", { modelId: LIMITED_MODEL })).toBe("login-b");
@@ -149,6 +153,6 @@ describe("Devin model-specific rate limits", () => {
 			modelScoped: true,
 		});
 
-		expect(blocks("login-a")).toEqual([{ blockScope: `model-limit:${LIMITED_MODEL}`, hours: 20 }]);
+		expect(blocks("login-a")).toEqual([{ blockScope: `model-limit:${LIMITED_MODEL}`, minutes: 20 * 60 }]);
 	});
 });

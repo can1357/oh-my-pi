@@ -14,7 +14,8 @@
       "type": "object",
       "description": "Map of MCP server name to server configuration.",
       "propertyNames": {
-        "pattern": "^[a-zA-Z0-9_.-]{1,100}$"
+        "maxLength": 100,
+        "pattern": "^[a-zA-Z0-9_.:-]+(?: [a-zA-Z0-9_.:-]+)*(?![\\s\\S])"
       },
       "additionalProperties": {
         "$ref": "#/$defs/serverConfig"
@@ -139,6 +140,15 @@
           "default": true,
           "description": "Include server-provided instructions in the system prompt. Set false to omit them without disabling the server or its tools. OMP-specific: supported by native config, standalone mcp.json/.mcp.json, and OMP extension packages; imported tool configs ignore it."
         },
+        "platforms": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": ["aix", "android", "cygwin", "darwin", "freebsd", "haiku", "linux", "netbsd", "openbsd", "sunos", "win32"]
+          },
+          "uniqueItems": true,
+          "description": "Operating systems (`process.platform` values) the server runs on. On any other platform discovery skips the server without starting it; `/mcp list` shows it under Other platforms. Omit to run everywhere. An explicit `/mcp enable <name>` (the user `enabledServers` list) overrides the skip. OMP-specific, like `instructions`."
+        },
         "auth": {
           "$ref": "#/$defs/authConfig"
         },
@@ -161,6 +171,7 @@
             "timeout": {},
             "requestIdFormat": {},
             "instructions": {},
+            "platforms": {},
             "auth": {},
             "oauth": {},
             "type": {
@@ -209,6 +220,7 @@
             "timeout": {},
             "requestIdFormat": {},
             "instructions": {},
+            "platforms": {},
             "auth": {},
             "oauth": {},
             "type": {
@@ -246,6 +258,7 @@
             "timeout": {},
             "requestIdFormat": {},
             "instructions": {},
+            "platforms": {},
             "auth": {},
             "oauth": {},
             "type": {

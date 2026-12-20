@@ -378,7 +378,8 @@ export function isOpenAIReasoningEffort(value: unknown): value is Effort {
 		value === "medium" ||
 		value === "high" ||
 		value === "xhigh" ||
-		value === "max"
+		value === "max" ||
+		value === "persistent"
 	);
 }
 
@@ -391,19 +392,21 @@ const CORS_HEADERS: Record<string, string> = {
 	"Access-Control-Allow-Origin": "*",
 	"Access-Control-Allow-Methods": "GET, POST, OPTIONS",
 	"Access-Control-Allow-Headers":
-		"authorization, content-type, anthropic-version, anthropic-beta, anthropic-user-profile-id, openai-organization, openai-project, x-stainless-*, x-api-key",
+		"authorization, content-type, anthropic-version, anthropic-beta, anthropic-user-profile-id, openai-organization, openai-project, x-stainless-*, x-api-key, x-stencil-speed",
 	"Access-Control-Expose-Headers":
 		"x-request-id, request-id, x-litellm-model-id, x-litellm-model-api-base, x-litellm-response-cost, x-litellm-response-duration-ms, openai-processing-ms",
 	"Access-Control-Max-Age": "86400",
 };
 
 /**
- * CORS headers for the auth-gateway. Currently echoes a wildcard origin; the
- * request is accepted so future tightening can mirror `Origin` without
- * threading the request through every caller.
+ * Allow browser uploads with `Content-Encoding` only on the Spotlight route.
  */
-export function corsHeaders(_req: Request): Record<string, string> {
-	return { ...CORS_HEADERS };
+export function corsHeaders(req: Request): Record<string, string> {
+	const headers = { ...CORS_HEADERS };
+	if (req.method === "OPTIONS" && new URL(req.url).pathname === "/v1/spotlight") {
+		headers["Access-Control-Allow-Headers"] += ", content-encoding";
+	}
+	return headers;
 }
 
 /**

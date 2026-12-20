@@ -143,12 +143,22 @@ describe("eval js read() URI delegation", () => {
 		]);
 	});
 
+	it("rejects write() when the write tool reports a failed delivery", async () => {
+		const failed = "Failed: Lemmas is not running. ENOENT: no such file or directory";
+		const { sandbox, run } = prelude({ write: () => ({ text: failed, details: {}, hasError: true }) });
+		sandbox.__omp_helpers__ = { hasRoot: () => false };
+
+		await expect(run(`write("agent://Lemmas", "resume")`)).rejects.toThrow(
+			`write() to agent://Lemmas failed: ${failed}`,
+		);
+	});
+
 	it("reads a large spill local://<N>.log from the injected root without the read tool", async () => {
 		// Over the 50 KB a bare `:raw` read through the read tool inlines, with a line wider than any column cap.
 		const largeSpill = ["head", "w".repeat(60_000), ...Array.from({ length: 3000 }, (_, i) => `row ${i}`), ""].join(
 			"\n",
 		);
-		using tmp = TempDir.createSync("@eval-prelude-spill-");
+		using tmp = TempDir.createSync("eval-prelude-spill-");
 		await Bun.write(tmp.join("7.log"), largeSpill);
 		const { sandbox, calls, run } = prelude({});
 		sandbox.__omp_helpers__ = createHelpers({
@@ -217,7 +227,7 @@ describe("eval js output() options (issue #17455)", () => {
 	}
 
 	it("selects windows, queries JSON, and formats output", async () => {
-		using tmp = TempDir.createSync("@eval-prelude-output-");
+		using tmp = TempDir.createSync("eval-prelude-output-");
 		const out = await outputPrelude(tmp);
 
 		expect(await out(`output("Scout", { offset: 3990, limit: 2 })`)).toBe(`${rows[3989]}\n${rows[3990]}`);
@@ -248,7 +258,7 @@ describe("eval js output() options (issue #17455)", () => {
 	});
 
 	it("keeps the previous-run banner while the agent streams a follow-up, but queries the published data", async () => {
-		using tmp = TempDir.createSync("@eval-prelude-output-superseded-");
+		using tmp = TempDir.createSync("eval-prelude-output-superseded-");
 		const out = await outputPrelude(tmp);
 		const registry = AgentRegistry.global();
 		for (const id of ["Scout", "Report"]) {

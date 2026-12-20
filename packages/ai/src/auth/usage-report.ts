@@ -179,6 +179,11 @@ function mergeUsageReportGroup(reports: UsageReport[]): UsageReport {
 
 const RETRY_AFTER_NOTE = "From retry-after refusals: an account reads exhausted until the provider's stated reset.";
 
+/** True for a report {@link blockUsageReports} derived from retry-after blocks rather than a provider probe. */
+export function isBlockDerivedReport(report: UsageReport): boolean {
+	return report.limits.length > 0 && report.limits.every(limit => limit.window?.id === RETRY_AFTER_WINDOW_ID);
+}
+
 /**
  * Usage reports for a provider without a usage endpoint, read off its live
  * usage-limit blocks (the retry-after deadlines its refusals stated). Every
@@ -337,6 +342,12 @@ export function reserveUsageLimits(
 	});
 }
 
+/** Whether `limit` still describes the account: its window has not reset since `report` was fetched. */
+export function isCurrentUsageLimit(report: UsageReport, limit: UsageLimit, nowMs: number): boolean {
+	const resetsAt = limit.window?.resetsAt;
+	return resetsAt === undefined || resetsAt > nowMs || report.fetchedAt >= resetsAt;
+}
+
 /** Measure currently available quota outside expired windows. */
 export function remainingUsageFraction(
 	strategy: CredentialRankingStrategy | undefined,
@@ -346,10 +357,7 @@ export function remainingUsageFraction(
 ): number | undefined {
 	if (!report) return undefined;
 	const usedFractions = reserveUsageLimits(strategy, report, rankingContext)
-		.filter(limit => {
-			const resetsAt = limit.window?.resetsAt;
-			return resetsAt === undefined || resetsAt > nowMs || report.fetchedAt >= resetsAt;
-		})
+		.filter(limit => isCurrentUsageLimit(report, limit, nowMs))
 		.map(resolveUsedFraction)
 		.filter((fraction): fraction is number => fraction !== undefined);
 	return usedFractions.length === 0 ? undefined : Math.max(0, 1 - Math.max(...usedFractions));

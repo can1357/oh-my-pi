@@ -2,7 +2,6 @@ import { afterEach, describe, expect, test, vi } from "bun:test";
 import * as path from "node:path";
 import type { Api, AssistantMessage, Model, ProviderSessionState } from "@oh-my-pi/pi-ai";
 import { renderDemotedThinking } from "@oh-my-pi/pi-ai/dialect/demotion";
-import { adoptFactoryReplay } from "@oh-my-pi/pi-ai/providers/factory-droid/gemini";
 import { convertCodexResponsesMessages } from "@oh-my-pi/pi-ai/providers/openai-codex-responses";
 import { convertMessages } from "@oh-my-pi/pi-ai/providers/openai-completions";
 import { type OpenAIResponsesOptions, streamOpenAIResponses } from "@oh-my-pi/pi-ai/providers/openai-responses";
@@ -246,6 +245,21 @@ describe("countMessage", () => {
 	// A persisted custom message whose content is neither text nor blocks is dropped from every request.
 	test("counts 0 for custom content no request carries", () => {
 		expect(count({ role: "custom", customType: "note", content: undefined, display: false, timestamp: 0 })).toBe(0);
+	});
+
+	test("counts 0 for a custom message no request carries", () => {
+		const tokenizer = new Tokenizer();
+		const included = {
+			role: "custom",
+			customType: "note",
+			content: TEXT,
+			display: true,
+			timestamp: 0,
+		} as AgentMessage;
+		const excluded = { ...included, excludeFromContext: true } as AgentMessage;
+
+		expect(tokenizer.countMessage(included)).toBeGreaterThan(0);
+		expect(tokenizer.countMessage(excluded)).toBe(0);
 	});
 });
 
@@ -739,33 +753,20 @@ describe("countMessage replayed thinking", () => {
 	});
 
 	// The signature is charged exactly when the request encoder keeps it: what `transformMessages`
-	// (after Factory's Gemini adoption pass) leaves on the turn.
+	// leaves on the turn.
 	function keptSignature(model: Model, turn: AssistantMessage): boolean {
-		const history =
-			model.api === "factory-droid-agent"
-				? [adoptFactoryReplay(turn, model as Model<"factory-droid-agent">)]
-				: [turn];
-		return transformMessages(history, model).some(
+		return transformMessages([turn], model).some(
 			message =>
 				message.role === "assistant" &&
 				message.content.some(block => block.type === "thinking" && block.thinkingSignature === SIGNATURE),
 		);
 	}
 	const gemini = bundled("google", "gemini-3-pro-preview");
-	// Factory serves this id on its Gemini generate wire.
-	const factoryGemini = {
-		...gemini,
-		id: "gemini-3.8-flash",
-		api: "factory-droid-agent",
-		provider: "factory-droid",
-	} as Model;
 	const glm = bundled("zai", "glm-5.3");
 	test.each([
 		["Gemini's own turn to a reader whose catalog prices it", gemini, gemini, true],
 		["a Claude turn to Gemini", gemini, opus, false],
 		["another Gemini model's turn to Gemini", gemini, bundled("google", "gemini-3-flash-preview"), false],
-		["a Claude turn to Factory Gemini", factoryGemini, opus, false],
-		["Factory Gemini's own turn", factoryGemini, { ...factoryGemini, api: "google-generative-ai" }, true],
 		["another GLM's turn to a compatible Anthropic endpoint", glm, bundled("zai", "glm-5.2"), true],
 		["a MiniMax turn to a compatible Anthropic endpoint", glm, bundled("minimax", "MiniMax-M3"), true],
 	] as const)("charges the signature of %s only when the request keeps it", (_case, model, from, kept) => {
@@ -886,31 +887,39 @@ describe("replayed Responses reasoning", () => {
 		).toBe(replaying.countTokens(THINKING));
 	});
 
-	test("prices the thinking a filtered route rebuilds into a synthetic item for a tool-call turn", async () => {
-		// A filtering route that requires reasoning on tool calls and accepts a synthetic item rebuilds
-		// the dropped item from the turn's thinking text (OpenRouter's Claude routes, filter forced on).
-		const claude = bundled<"openrouter">("openrouter", "anthropic/claude-sonnet-4.5");
-		const openRouter = { ...claude, compat: { ...claude.compat, filterReasoningHistory: true } };
-		const tokenizer = new Tokenizer(openRouter);
-		const cases: Array<[AssistantMessage["content"][number], AssistantMessage["stopReason"], string[]]> = [
-			// The whole thinking text rides as `reasoning_text`, never a placeholder.
-			[toolCall, "toolUse", [THINKING, "read", '{"path":"a.ts"}']],
-			// Without a tool call nothing is rebuilt and the thinking text is dropped.
-			[{ type: "text", text: "answer" }, "stop", ["answer"]],
-		];
-		for (const [last, stopReason, expected] of cases) {
-			const turn = responsesTurn(
-				openRouter,
-				undefined,
-				[{ type: "thinking", thinking: THINKING }, last],
-				stopReason,
-			);
-			const sent = assistantWireText(await responsesWireInput(openRouter, turn, undefined, { reasoning: "high" }));
-			expect(sent).toEqual(expected);
-			expect(tokenizer.countMessage(turn)).toBe(tokenizer.countTokens(sent));
-			expect(tokenizer.countMessage(turn, floored)).toBe(tokenizer.countTokens(sent));
-		}
-	});
+	test.each([
+		["moonshotai/kimi-k2.5", true],
+		["anthropic/claude-sonnet-4.5", false],
+	] as const)(
+		"prices filtered tool-call thinking for %s according to its reconstruction policy",
+		async (id, rebuilds) => {
+			// Force filtering on two routes: Kimi requires synthetic reasoning for tool calls,
+			// while Claude must not receive synthetic reasoning.
+			const model = bundled<"openrouter">("openrouter", id);
+			const openRouter = { ...model, compat: { ...model.compat, filterReasoningHistory: true } };
+			const tokenizer = new Tokenizer(openRouter);
+			const cases: Array<[AssistantMessage["content"][number], AssistantMessage["stopReason"], string[]]> = [
+				// When required, the whole thinking text rides as `reasoning_text`, never a placeholder.
+				[toolCall, "toolUse", [...(rebuilds ? [THINKING] : []), "read", '{"path":"a.ts"}']],
+				// Without a tool call nothing is rebuilt and the thinking text is dropped.
+				[{ type: "text", text: "answer" }, "stop", ["answer"]],
+			];
+			for (const [last, stopReason, expected] of cases) {
+				const turn = responsesTurn(
+					openRouter,
+					undefined,
+					[{ type: "thinking", thinking: THINKING }, last],
+					stopReason,
+				);
+				const sent = assistantWireText(
+					await responsesWireInput(openRouter, turn, undefined, { reasoning: "high" }),
+				);
+				expect(sent).toEqual(expected);
+				expect(tokenizer.countMessage(turn)).toBe(tokenizer.countTokens(sent));
+				expect(tokenizer.countMessage(turn, floored)).toBe(tokenizer.countTokens(sent));
+			}
+		},
+	);
 
 	test("charges nothing, signature included, for a turn whose replay sends no reasoning", () => {
 		const tokenizer = new Tokenizer(sol);
@@ -973,7 +982,7 @@ describe("replayed Responses reasoning", () => {
 	});
 
 	test("follows a cold Responses session, which rebuilds encrypted reasoning out of the request", async () => {
-		const copilot = bundled<"openai-responses">("github-copilot", "gpt-5.4");
+		const copilot = bundled<"openai-responses">("github-copilot", "gpt-5.2");
 		const encrypted = responsesTurn(copilot, history(copilot.provider));
 		// Plaintext reasoning bound to no server state replays natively even cold.
 		const plaintext = responsesTurn(

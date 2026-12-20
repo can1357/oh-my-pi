@@ -81,6 +81,52 @@ describe("ModelRegistry", () => {
 		return { models: JSON.parse(out.stdout).models, stderr: out.stderr };
 	}
 
+	test("layers wildcard modelOverrides keys in file order under the exact key, merging nested fields", async () => {
+		const ids = ["codex/gpt-6.3-astra", "codex/gpt-6.2-sol", "group/gpt-6-luna"];
+		const custom = {
+			baseUrl: "https://example.test/v1",
+			auth: "none",
+			api: "openai-completions",
+			models: [...ids, "group/gpt-5-mini"].map(id => ({ id })),
+			modelOverrides: {
+				"codex/gpt-6.2-sol": { name: "exact", compat: { supportsStore: false } },
+				"*/gpt-6*": {
+					name: "gpt-6 family",
+					maxTokens: 1000,
+					compat: { supportsDeveloperRole: false, supportsStore: true },
+				},
+				"codex/*": { name: "codex family", compat: { supportsReasoningEffort: false } },
+			},
+		};
+		await Bun.write(modelsPath, JSON.stringify({ providers: { custom } }));
+		await registry.refresh("offline");
+		const pick = (id: string) => {
+			// The provider api is openai-completions, whose compat carries these flags.
+			const model = registry.find("custom", id) as Model<"openai-completions"> | undefined;
+			const compat = model?.compatConfig;
+			return {
+				name: model?.name,
+				maxTokens: model?.maxTokens,
+				developerRole: compat?.supportsDeveloperRole,
+				store: compat?.supportsStore,
+				reasoningEffort: compat?.supportsReasoningEffort,
+			};
+		};
+		const gpt6 = { maxTokens: 1000, developerRole: false };
+		expect(ids.map(pick)).toEqual([
+			{ ...gpt6, name: "codex family", store: true, reasoningEffort: false },
+			{ ...gpt6, name: "exact", store: false, reasoningEffort: false },
+			{ ...gpt6, name: "gpt-6 family", store: true, reasoningEffort: undefined },
+		]);
+		expect(pick("group/gpt-5-mini")).toMatchObject({
+			name: "group/gpt-5-mini",
+			developerRole: undefined,
+			store: undefined,
+			reasoningEffort: undefined,
+		});
+		expect(pick("group/gpt-5-mini").maxTokens).not.toBe(1000);
+	});
+
 	const compatWarning = (key: string) =>
 		`Warning: Unknown compat key in ${modelsPath}: providers.custom.${key} (configuration still loaded).`;
 
@@ -129,7 +175,12 @@ describe("ModelRegistry", () => {
 			openRouterRouting: { only: ["example"], onyl: ["example"] },
 			vercelGatewayRouting: { order: ["example"], oder: [] },
 			reasoningEffortMap: { high: "high", hgh: "high" },
-			whenThinking: { supportsStroe: false, reasoningDisableMode: "none", extraBody: nested, whenThinking: {} },
+			whenThinking: {
+				supportsStroe: false,
+				reasoningDisableMode: "none-effort",
+				extraBody: nested,
+				whenThinking: {},
+			},
 			extraBody: { supportsStroe: false, ...nested },
 			defaultLevel: "high",
 		};

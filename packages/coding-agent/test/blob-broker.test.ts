@@ -9,6 +9,7 @@ import { getProjectDir } from "@oh-my-pi/pi-utils";
 import * as snapcompact from "@oh-my-pi/snapcompact";
 import { LocalBlobBackend } from "../src/blob-broker/broker";
 import { contextHasImageUrls, supportsRemoteImageUrls } from "../src/blob-broker/context-images";
+import type { ProviderFileManager } from "../src/blob-broker/provider-files";
 import { ImageUrlService } from "../src/blob-broker/service";
 import { type BlobPersistence, BlobRegistry } from "../src/blob-broker/store";
 import { wrapStreamFnWithBlobUrlFallback } from "../src/blob-broker/stream-fallback";
@@ -244,6 +245,218 @@ describe("ImageUrlService", () => {
 		expect(await service.decorateContext(context, anthropicModel)).toBe(context);
 	});
 
+	describe("sent forms", () => {
+		const FILE = { provider: "anthropic", id: "file_test" } as const;
+		/** A service whose provider-file upload lands once `upload.landed` flips, attaching `FILE` to every image. */
+		const uploadingService = () => {
+			const upload = { landed: false };
+			const providerFiles = {
+				decorateContext: async (context: Context) =>
+					upload.landed
+						? {
+								...context,
+								messages: context.messages.map(message =>
+									Array.isArray(message.content)
+										? {
+												...message,
+												content: message.content.map(block =>
+													block.type === "image" ? { ...block, providerFile: FILE } : block,
+												),
+											}
+										: message,
+								),
+							}
+						: context,
+			} as unknown as ProviderFileManager;
+			const service = new ImageUrlService(process.cwd(), [], { daemon: false, providerFiles });
+			cleanups.push(() => service.stop());
+			return { service, upload };
+		};
+
+		it("keeps an image sent inline inline for the rest of its epoch after its upload lands", async () => {
+			const { service, upload } = uploadingService();
+			expect(
+				imageAt(await service.decorateContext(makeContext(), anthropicModel, 0), 0, 1).providerFile,
+			).toBeUndefined();
+			upload.landed = true;
+			const sameEpoch = await service.decorateContext(makeContext(), anthropicModel, 0);
+			expect(imageAt(sameEpoch, 0, 1)).toEqual({ type: "image", data: PNG_B64, mimeType: "image/png" });
+			expect(imageAt(sameEpoch, 1, 0).providerFile).toBeUndefined();
+			// A forced event moves the epoch: the new form goes out and holds from then on.
+			expect(imageAt(await service.decorateContext(makeContext(), anthropicModel, 1), 0, 1).providerFile).toEqual(
+				FILE,
+			);
+			expect(imageAt(await service.decorateContext(makeContext(), anthropicModel, 1), 0, 1).providerFile).toEqual(
+				FILE,
+			);
+		});
+
+		it("sends references instead of inline images the byte budget would drop", async () => {
+			const { service, upload } = uploadingService();
+			// The official Anthropic endpoint takes 120 MB of inline images per request.
+			const official = buildModel({ ...anthropicModel, baseUrl: "https://api.anthropic.com", compat: undefined });
+			const big = (index: number) => Buffer.alloc(50_000_000, index).toString("base64").slice(0, 50_000_000);
+			const turns = (count: number): Context => ({
+				messages: Array.from({ length: count }, (_, index) => ({
+					role: "user" as const,
+					content: [{ type: "image" as const, data: big(index), mimeType: "image/png" }],
+					timestamp: index,
+				})),
+			});
+			const providerFiles = (context: Context) =>
+				context.messages.flatMap(message =>
+					Array.isArray(message.content)
+						? message.content.flatMap(block => (block.type === "image" ? [block.providerFile] : []))
+						: [],
+				);
+			// Uploads are down: two images go inline, within the budget.
+			expect(providerFiles(await service.decorateContext(turns(2), official, 0))).toEqual([undefined, undefined]);
+			upload.landed = true;
+			// Within the budget the sent inline form holds; a new image goes by reference.
+			expect(providerFiles(await service.decorateContext(turns(3), official, 0))).toEqual([
+				undefined,
+				undefined,
+				FILE,
+			]);
+			// Uploads go down again: the next image goes inline too, and three inline images exceed the budget.
+			upload.landed = false;
+			await service.decorateContext(turns(4), official, 0);
+			// Kept inline they would still exceed it, and the clamp would drop one: every image switches
+			// to its reference instead, and keeps it.
+			upload.landed = true;
+			expect(providerFiles(await service.decorateContext(turns(4), official, 0))).toEqual([FILE, FILE, FILE, FILE]);
+			expect(providerFiles(await service.decorateContext(turns(4), official, 0))).toEqual([FILE, FILE, FILE, FILE]);
+		});
+
+		it("keeps the forms of a byte-budget switch in the epoch the switch opens", async () => {
+			// Uploads land per image: one is attached once its first four base64 characters are in `landed`.
+			const landed = new Set<string>();
+			const providerFiles = {
+				decorateContext: async (context: Context) => ({
+					...context,
+					messages: context.messages.map(message =>
+						Array.isArray(message.content)
+							? {
+									...message,
+									content: message.content.map(block =>
+										block.type === "image" && landed.has(block.data.slice(0, 4))
+											? { ...block, providerFile: FILE }
+											: block,
+									),
+								}
+							: message,
+					),
+				}),
+			} as unknown as ProviderFileManager;
+			const service = new ImageUrlService(process.cwd(), [], { daemon: false, providerFiles });
+			cleanups.push(() => service.stop());
+			const official = buildModel({ ...anthropicModel, baseUrl: "https://api.anthropic.com", compat: undefined });
+			const big = (index: number) => Buffer.alloc(50_000_000, index).toString("base64").slice(0, 50_000_000);
+			const turns = (count: number): Context => ({
+				messages: Array.from({ length: count }, (_, index) => ({
+					role: "user" as const,
+					content: [{ type: "image" as const, data: big(index), mimeType: "image/png" }],
+					timestamp: index,
+				})),
+			});
+			const sentFiles = (context: Context) =>
+				context.messages.flatMap(message =>
+					Array.isArray(message.content)
+						? message.content.flatMap(block => (block.type === "image" ? [block.providerFile] : []))
+						: [],
+				);
+			let epoch = 0;
+			const moved = () => ++epoch;
+			// Two images go inline while uploads are down.
+			await service.decorateContext(turns(2), official, epoch, moved);
+			// The first three uploads land; kept inline, the four images exceed the budget, so the request
+			// switches to references and moves the epoch. The fourth, with no upload yet, stays inline.
+			for (const index of [0, 1, 2]) landed.add(big(index).slice(0, 4));
+			expect(sentFiles(await service.decorateContext(turns(4), official, epoch, moved))).toEqual([
+				FILE,
+				FILE,
+				FILE,
+				undefined,
+			]);
+			expect(epoch).toBe(1);
+			// Its upload lands later: the next request, in the new epoch, still sends it inline.
+			landed.add(big(3).slice(0, 4));
+			expect(sentFiles(await service.decorateContext(turns(4), official, epoch, moved))).toEqual([
+				FILE,
+				FILE,
+				FILE,
+				undefined,
+			]);
+			expect(epoch).toBe(1);
+		});
+
+		it("switches to the renewed URL once the URL first sent has expired", async () => {
+			let now = Date.now();
+			const clock = vi.spyOn(Date, "now").mockImplementation(() => now);
+			let url = "https://blobs.test/first.png";
+			const ensureBlob = vi
+				.spyOn(LocalBlobBackend.prototype, "ensureBlob")
+				.mockImplementation(async () => ({ url, destination: "direct", bytes: 24, expiresAt: now + 60_000 }));
+			try {
+				const service = makeService();
+				expect(imageAt(await service.decorateContext(makeContext(), anthropicModel, 0), 0, 1).url).toBe(url);
+				now += 120_000;
+				url = "https://blobs.test/renewed.png";
+				expect(imageAt(await service.decorateContext(makeContext(), anthropicModel, 0), 0, 1).url).toBe(url);
+			} finally {
+				ensureBlob.mockRestore();
+				clock.mockRestore();
+			}
+		});
+
+		it("sends a re-issued provider file, not the one first sent", async () => {
+			let handle: { provider: "anthropic"; id: string } = FILE;
+			const providerFiles = {
+				decorateContext: async (context: Context) => ({
+					...context,
+					messages: context.messages.map(message =>
+						Array.isArray(message.content)
+							? {
+									...message,
+									content: message.content.map(block =>
+										block.type === "image" ? { ...block, providerFile: handle } : block,
+									),
+								}
+							: message,
+					),
+				}),
+			} as unknown as ProviderFileManager;
+			const service = new ImageUrlService(process.cwd(), [], { daemon: false, providerFiles });
+			cleanups.push(() => service.stop());
+			expect(imageAt(await service.decorateContext(makeContext(), anthropicModel, 0), 0, 1).providerFile).toEqual(
+				FILE,
+			);
+			handle = { provider: "anthropic", id: "file_reissued" };
+			expect(imageAt(await service.decorateContext(makeContext(), anthropicModel, 0), 0, 1).providerFile).toEqual(
+				handle,
+			);
+		});
+
+		it("freezes nothing without an epoch", async () => {
+			const { service, upload } = uploadingService();
+			expect(
+				imageAt(await service.decorateContext(makeContext(), anthropicModel), 0, 1).providerFile,
+			).toBeUndefined();
+			upload.landed = true;
+			expect(imageAt(await service.decorateContext(makeContext(), anthropicModel), 0, 1).providerFile).toEqual(FILE);
+		});
+
+		it("does not let an unepoched call freeze the cached requests' form", async () => {
+			const { service, upload } = uploadingService();
+			// An uncached side request (no epoch) sees the image inline first.
+			await service.decorateContext(makeContext(), anthropicModel);
+			upload.landed = true;
+			expect(imageAt(await service.decorateContext(makeContext(), anthropicModel, 0), 0, 1).providerFile).toEqual(
+				FILE,
+			);
+		});
+	});
+
 	it("serves lazy snapcompact frames on fetch and materializes them for inline retries", async () => {
 		const service = makeService();
 		const frames = (await service.frameSink.framesFor(
@@ -278,6 +491,7 @@ it.each([
 	["openai-completions", "kimi-code", false],
 	["anthropic-messages", "kimi-code", false],
 	["openai-completions", "moonshot", false],
+	["openai-completions", "refuseless", false],
 	["bedrock-converse-stream", "amazon-bedrock", false],
 ])("supportsRemoteImageUrls(%s via %s) is %p", (api, provider, expected) => {
 	expect(supportsRemoteImageUrls(makeModel(api, provider))).toBe(expected);
@@ -403,6 +617,64 @@ describe("wrapStreamFnWithBlobUrlFallback", () => {
 		expect(events).toEqual(["start", "done"]);
 		expect((await stream.result()).stopReason).toBe("stop");
 		expect(service.isQuarantined("anthropic")).toBe(true);
+	});
+
+	it("clamps the inline retry with the configured eviction step", async () => {
+		// The official Anthropic endpoint takes 120 MB of inline images: five 25 MB images exceed it by 5 MB.
+		const official = buildModel({ ...anthropicModel, baseUrl: "https://api.anthropic.com", compat: undefined });
+		const data = "A".repeat(25_000_000);
+		const context: Context = {
+			messages: Array.from({ length: 5 }, (_, index) => ({
+				role: "user" as const,
+				content: [{ type: "image" as const, data, mimeType: "image/png", url: `https://blobs.test/${index}.png` }],
+				timestamp: index,
+			})),
+		};
+		const done = message("stop");
+		const responses: AssistantMessageEvent[][] = [
+			[{ type: "start", partial: message("error", "") }, failure("Could not fetch image")],
+			[
+				{ type: "start", partial: done },
+				{ type: "done", reason: "stop", message: done },
+			],
+		];
+		const retriedImages = async (evictionStep: number) => {
+			const service = makeService();
+			const calls: Context[] = [];
+			const base = (_model: Model, sent: Context) => {
+				const stream = new AssistantMessageEventStream();
+				for (const event of responses[calls.push(sent) - 1]) stream.push(event);
+				return stream;
+			};
+			const wrapped = wrapStreamFnWithBlobUrlFallback(
+				base as never,
+				() => service,
+				() => evictionStep,
+			);
+			await (await wrapped(official, context, undefined)).result();
+			return calls[1].messages.filter(
+				sent => Array.isArray(sent.content) && sent.content.some(block => block.type === "image"),
+			).length;
+		};
+		// A zero step drops only the excess (one image); the default 25% step drops a quarter of the budget.
+		expect(await retriedImages(0)).toBe(4);
+		expect(await retriedImages(25)).toBe(3);
+	});
+
+	it("hands a context overflow back without an inline retry", async () => {
+		const { service, calls, wrapped } = wrap([
+			[
+				{ type: "start", partial: message("error", "") },
+				failure(
+					'400 {"type":"error","error":{"type":"invalid_request_error","message":"prompt is too long: 2800111 tokens > 1000000 maximum"}}',
+				),
+			],
+		]);
+		const decorated = await service.decorateContext(makeContext(), anthropicModel);
+		const result = await (await wrapped(anthropicModel, decorated, undefined)).result();
+		expect(result.errorMessage).toContain("prompt is too long");
+		expect(calls).toHaveLength(1);
+		expect(service.isQuarantined("anthropic")).toBe(false);
 	});
 
 	it("does not retry once content streamed, and passes undecorated contexts through", async () => {

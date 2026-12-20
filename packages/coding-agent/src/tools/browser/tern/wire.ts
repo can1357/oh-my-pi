@@ -7,6 +7,8 @@
  * - `browser`: Tern's browser op protocol, REQUEST `{"op": …}`.
  * - `fork`: REQUEST `{"block":P,"dir":"right"|"down","tab":true}` opens `omp --fork` of pane P beside it, or in a tab
  *   of its own after P's (a Tern from before `tab` splits instead); result `{"block":M}`, plus `"tab":T`.
+ * - `stencil`: REQUEST `{}` asks for an access token of the Stencil account Tern is signed in to; result
+ *   `{"token":T,"expires":E}` (Unix seconds), or a `signed_out` error.
  * Unknown members and message kinds are skipped, so omp is not tied to a Tern build.
  */
 import * as net from "node:net";
@@ -31,6 +33,7 @@ const PROTOCOL_ERROR_KINDS = [
 	"js",
 	"failed",
 	"unresponsive",
+	"signed_out",
 ] as const;
 
 /** Error kinds a Tern request answers with, plus the client's own failures. */
@@ -67,11 +70,11 @@ function encodeTernFrame(message: object): Uint8Array {
 }
 
 /** Request kinds whose answers the client correlates by id. */
-export type TernChannel = "browser" | "fork";
+export type TernChannel = "browser" | "fork" | "stencil";
 
 /** A reply the client understands; a kind it does not know (a newer Tern's) is `other`. */
 export type TernReply =
-	| { type: "welcome"; ops: string[] }
+	| { type: "welcome"; ops: string[]; revision?: number }
 	| { type: TernChannel; id: number; answer: unknown }
 	| { type: "other" };
 
@@ -88,13 +91,18 @@ export function decodeTernReply(payload: Uint8Array, product = "Tern"): TernRepl
 	}
 	if ("welcome" in reply) {
 		const welcome = reply.welcome;
+		if (!welcome || typeof welcome !== "object") return { type: "welcome", ops: [] };
 		const ops =
-			welcome && typeof welcome === "object" && "ops" in welcome && Array.isArray(welcome.ops)
+			"ops" in welcome && Array.isArray(welcome.ops)
 				? welcome.ops.filter((op): op is string => typeof op === "string")
 				: [];
+		if ("revision" in welcome && typeof welcome.revision === "number") {
+			return { type: "welcome", ops, revision: welcome.revision };
+		}
 		return { type: "welcome", ops };
 	}
-	const channel = "browser" in reply ? "browser" : "fork" in reply ? "fork" : undefined;
+	const channel =
+		"browser" in reply ? "browser" : "fork" in reply ? "fork" : "stencil" in reply ? "stencil" : undefined;
 	if (!channel) return { type: "other" };
 	const id = "id" in reply ? reply.id : undefined;
 	if (typeof id !== "number") throw new TernError("protocol", `${product} sent a ${channel} answer without an id`);
@@ -190,6 +198,13 @@ export interface TernForkRequest {
 export interface TernForked {
 	block: number;
 	tab?: number;
+}
+
+/** An access token of the Stencil account Tern is signed in to. */
+export interface TernStencilToken {
+	token: string;
+	/** When it expires, in Unix seconds. */
+	expires: number;
 }
 
 interface PendingOp {
@@ -290,6 +305,7 @@ export class TernSocketClient {
 	#connecting: Promise<void> | undefined;
 	#welcomed = false;
 	#ops: ReadonlySet<string> = new Set();
+	#revision = 0;
 	#closed = false;
 	#closeError: TernError | undefined;
 	#nextId = 1;
@@ -317,6 +333,11 @@ export class TernSocketClient {
 	/** Whether the connection is up and welcomed. */
 	get connected(): boolean {
 		return this.#welcomed && !this.#closed;
+	}
+
+	/** Protocol revision advertised by the host; hosts that omit it are revision 0. */
+	get protocolRevision(): number {
+		return this.#revision;
 	}
 
 	/** Whether the welcome listed request kind `op` (an older Tern lists none, yet answers `browser`). */
@@ -349,6 +370,25 @@ export class TernSocketClient {
 		}
 		const tab = "tab" in result && typeof result.tab === "number" ? result.tab : undefined;
 		return tab === undefined ? { block: result.block } : { block: result.block, tab };
+	}
+
+	/**
+	 * Ask for an access token of the Stencil account Tern is signed in to. Only a Tern that {@link supports}
+	 * `stencil` answers it; a signed-out Tern rejects with kind `signed_out`.
+	 */
+	async stencilToken(opts: TernRequestOptions = {}): Promise<TernStencilToken> {
+		const result = await this.#send("stencil", {}, "stencil token", opts);
+		if (
+			!result ||
+			typeof result !== "object" ||
+			!("token" in result) ||
+			typeof result.token !== "string" ||
+			!("expires" in result) ||
+			typeof result.expires !== "number"
+		) {
+			throw new TernError("protocol", `${this.product} answered stencil without a "token" and "expires"`);
+		}
+		return { token: result.token, expires: result.expires };
 	}
 
 	#throwIfClosed(): void {
@@ -464,6 +504,7 @@ export class TernSocketClient {
 			}
 			if (reply.type === "welcome") {
 				this.#ops = new Set(reply.ops);
+				this.#revision = reply.revision ?? 0;
 				this.#welcomed = true;
 				this.#greeting?.resolve();
 			} else if (reply.type !== "other") {

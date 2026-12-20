@@ -77,6 +77,7 @@ export type RelayRpcRequest =
 	/** `active: false` opens the tab without selecting it; absent keeps Chrome's default (selected). */
 	| { op: "createTab"; url: string; active?: boolean }
 	| { op: "removeTab"; tabId: number }
+	/** Select the tab in its window, leaving the window's and the app's focus alone. */
 	| { op: "activateTab"; tabId: number }
 	/**
 	 * Navigate a tab with Chrome's tab API, no debugger needed (Chrome keeps it out of PDF viewers and other
@@ -110,9 +111,13 @@ export const CANCELLED_RELEASE_POINT = -7919;
 /** What a relay `overlay` RPC asks of a tab's page overlay. */
 export type OverlayAction = "mount" | "unmount" | "hide" | "show";
 
-/** Acknowledged root-session input for the overlay to draw; `x`/`y` are viewport CSS pixels as sent to `Input.dispatchMouseEvent`. */
+/**
+ * Acknowledged root-session input for the overlay to draw; `x`/`y` are viewport CSS pixels as sent to
+ * `Input.dispatchMouseEvent`, and a move's `buttons` is the pressed-buttons mask it was sent with, if any.
+ */
 export type OverlayInput =
-	| { kind: "move" | "release" | "wheel"; x: number; y: number }
+	| { kind: "move"; x: number; y: number; buttons?: number }
+	| { kind: "release" | "wheel"; x: number; y: number }
 	| {
 			kind: "press";
 			x: number;
@@ -205,6 +210,26 @@ export const EXTENSION_RELOAD_PROTOCOL_VERSION = 1;
 
 /** Chrome's refusal of a debugger request while another extension's frame (a password manager's menu) is in the tab. */
 export const FOREIGN_FRAME_REFUSAL = /chrome-extension:\/\/ URL of different extension/i;
+
+/**
+ * Chrome's refusal of `chrome.debugger.attach` on a tab the calling extension already debugs. DevTools or another
+ * extension debugging the tab never causes it: Chrome lets each client attach beside the others.
+ */
+export const DEBUGGER_ALREADY_ATTACHED = /Another debugger is already attached/i;
+
+/**
+ * CDP `{ enabled }` switches Chrome keeps per debugger attachment. Every relay session of a tab shares the one
+ * attachment, which outlives them, so a switch stays on while any session asks for it and turns off once none does:
+ * the bridge arbitrates between its clients, the extension between the relay links holding the tab.
+ */
+export const TAB_WIDE_SWITCHES = ["Page.setInterceptFileChooserDialog", "Emulation.setFocusEmulationEnabled"] as const;
+/** One of {@link TAB_WIDE_SWITCHES}. */
+export type TabWideSwitch = (typeof TAB_WIDE_SWITCHES)[number];
+
+/** Whether `method` is one of {@link TAB_WIDE_SWITCHES}. */
+export function isTabWideSwitch(method: string): method is TabWideSwitch {
+	return TAB_WIDE_SWITCHES.some(known => known === method);
+}
 
 /** Another extension's frame the relay extension emptied and hid in a tab omp drives, so Chrome lets omp attach. */
 export interface HiddenFrame {
@@ -330,7 +355,9 @@ export type ToNativeHost =
 	| { t: "open"; cwd: string; extensionId: string; resume?: string }
 	| { t: "link"; extensionId: string }
 	| { t: "rpc"; line: string }
-	| { t: "relay"; line: string };
+	| { t: "relay"; line: string }
+	/** Extension → host heartbeat; the host consumes it and never forwards it. */
+	| { t: "ping" };
 
 /**
  * Native host → extension. Chat ports get `ready`, `rpc` and `exit`; link ports get `linked`, `relay` ({@link

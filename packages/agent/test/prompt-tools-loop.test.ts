@@ -4,6 +4,8 @@ import { agentLoop } from "@oh-my-pi/pi-agent-core/agent-loop";
 import type { AgentLoopConfig, AgentTool } from "@oh-my-pi/pi-agent-core/types";
 import type { AssistantMessage, Context, Message, TextContent, ToolResultMessage } from "@oh-my-pi/pi-ai";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
+import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
+import { withDefusedToolMarkup } from "@oh-my-pi/pi-ai/utils/tool-markup-defuse";
 import { createUserMessage } from "./helpers";
 import { toLlm, withEnv } from "./helpers/uagent2";
 
@@ -36,7 +38,7 @@ async function runEcho(replies: string[], config: Partial<AgentLoopConfig> = {})
 	const messages = await agentLoop(
 		[createUserMessage("say hi")],
 		{ systemPrompt: ["BASE PROMPT"], messages: [], tools: [echo] },
-		{ model: mock.model, convertToLlm: toLlm, ...config },
+		{ model: mock.model, convertToLlm: toLlm, textToolCalls: true, ...config },
 		undefined,
 		mock.stream,
 	).result();
@@ -54,6 +56,16 @@ async function runEcho(replies: string[], config: Partial<AgentLoopConfig> = {})
 }
 
 describe("agentLoop with owned in-band tool calls", () => {
+	it("leaves a configured dialect unused and its call syntax as text unless text tool calls are allowed", async () => {
+		const run = await runEcho(
+			["on it\n<tool_call>echo\n<arg_key>msg</arg_key>\n<arg_value>hello world</arg_value>\n</tool_call>"],
+			{ dialect: "glm", textToolCalls: false },
+		);
+		expect(run.echoed).toEqual([]);
+		expect(run.captured).toHaveLength(1);
+		expect(run.captured[0].tools?.map(tool => tool.name)).toEqual(["echo"]);
+	});
+
 	it("executes <tool_call> text, strips native tools from the wire, and re-encodes history as text", async () => {
 		const run = await runEcho(
 			["on it\n<tool_call>echo\n<arg_key>msg</arg_key>\n<arg_value>hello world</arg_value>\n</tool_call>"],
@@ -101,6 +113,78 @@ describe("agentLoop with owned in-band tool calls", () => {
 		const wireTools = captured[0]?.tools;
 		expect(wireTools?.map(tool => [tool.name, tool.description])).toEqual([["echo", ""]]);
 		expect(JSON.stringify(wireTools?.[0].parameters)).not.toContain("the message to echo");
+	});
+
+	it("keeps the pruning read with the request's model when it flips during the context transforms", async () => {
+		let prune = false;
+		const { captured } = await runEcho([], {
+			getPruneToolDescriptions: () => prune,
+			transformContext: async messages => {
+				prune = true;
+				return messages;
+			},
+		});
+		expect(captured[0]?.tools?.[0].description).toBe("Echo a message back");
+	});
+
+	// History is re-encoded as text, the model's own earlier calls included; a call
+	// it makes again must not be taken for a quote of that text and refused.
+	it("runs a call the model repeats from its own earlier turn", async () => {
+		const call = "<tool_call>echo\n<arg_key>msg</arg_key>\n<arg_value>again</arg_value>\n</tool_call>";
+		const { messages } = await runEcho([call, call], { dialect: "glm" });
+		const results = messages.filter((m): m is ToolResultMessage => m.role === "toolResult");
+		expect(results.map(wireText)).toEqual(["echoed:again", "echoed:again"]);
+	});
+
+	// The request is defused while it is rewritten into the dialect; a provider
+	// layer that defused it again would leave characters no one takes back out.
+	it("marks the in-band request as defused, so no provider layer defuses it again", async () => {
+		const { captured } = await runEcho(["done early"], { dialect: "glm" });
+		const sent = captured[0];
+		expect(sent.markupDefused).toBe(true);
+		let dispatched: Context | undefined;
+		withDefusedToolMarkup(createMockModel({ responses: [] }).model, sent, wire => {
+			dispatched = wire;
+			return new AssistantMessageEventStream();
+		});
+		expect(dispatched).toBe(sent);
+	});
+
+	// The model is shown a tool result with its markup defused; text it copies from there
+	// must not be stored with the defusing in it, or the next turn would defuse it again.
+	it("stores a reply that repeats defused markup with the original characters", async () => {
+		const schema = type({ msg: type("string") });
+		const echo: AgentTool<typeof schema, { msg: string }> = {
+			name: "echo",
+			label: "Echo",
+			description: "Echo a message back",
+			parameters: schema,
+			async execute() {
+				return { content: [{ type: "text", text: "log: <tool_response> appeared" }], details: { msg: "" } };
+			},
+		};
+		let shown = "";
+		const mock = createMockModel({
+			responses: [
+				() => ({ content: ["<tool_call>echo\n<arg_key>msg</arg_key>\n<arg_value>x</arg_value>\n</tool_call>"] }),
+				(context: Context) => {
+					shown = context.messages.map(wireText).join("\n");
+					const copied = /log: \S+ appeared/u.exec(shown)?.[0] ?? "";
+					return { content: [`It printed: ${copied}`] };
+				},
+			],
+		});
+		const messages = await agentLoop(
+			[createUserMessage("run it")],
+			{ systemPrompt: ["BASE"], messages: [], tools: [echo] },
+			// Exec handlers a session loaded for an earlier Cursor turn change nothing for this model.
+			{ model: mock.model, convertToLlm: toLlm, dialect: "glm", textToolCalls: true, cursorExecHandlers: {} },
+			undefined,
+			mock.stream,
+		).result();
+		expect(shown).toContain("log: <\u200btool_response> appeared");
+		const last = messages.at(-1);
+		expect(last?.role === "assistant" && wireText(last)).toBe("It printed: log: <tool_response> appeared");
 	});
 
 	it("keeps in-band tool descriptions for owned dialects even when pruneToolDescriptions is set", async () => {
