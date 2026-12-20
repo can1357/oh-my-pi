@@ -12,7 +12,7 @@
  * in another session does not. A role or `defaultThinkingLevel` edit made while
  * on it (the model hub, `/settings`, `cfg://`) stays the session's own until
  * `/modelpreset save` writes it back. `modelPreset` in config names the preset
- * new sessions start on: the last one switched to, until `/modelpreset clear`.
+ * new sessions start on; only global and project storage update it on switch.
  */
 import type { Model } from "@oh-my-pi/pi-ai";
 import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
@@ -28,6 +28,7 @@ import {
 	cfgModelPreset,
 	cfgModelPresets,
 	cfgModelRoles,
+	cfgModelRoleStorage,
 	hasSessionModelPresetEdits,
 	type ModelPreset,
 	type SessionModelPreset,
@@ -368,10 +369,8 @@ function resolvePresetDefault(
 
 /**
  * Switch the session to preset `name`: record it as the session's preset (dropping
- * `--model`/`--smol` role overrides and the session's own edits), make it the preset
- * new sessions start on, then switch the live model and thinking level to its default.
- * With `name` undefined (`/modelpreset clear`), the session leaves its preset for config
- * `modelRoles` alone and new sessions start on none.
+ * `--model`/`--smol` role overrides and the session's own edits), then switch the live
+ * model and thinking level. `clear` leaves the preset for config roles alone.
  *
  * The default is checked against the scope the switched roles yield before anything
  * changes. A live switch that still fails afterwards is reported as `failed`, never as
@@ -406,10 +405,14 @@ async function applyModelPresetLocked(
 	const live = resolvePresetDefault(session, candidates, settings, preview);
 	if (typeof live === "string") return { kind: "unavailable", reason: live };
 
-	cfgModelRoles.clearOverride(settings);
+	const sessionOnly = cfgModelRoleStorage.get(settings) === "session";
+	if (sessionOnly) settings.overrideSessionModelRole();
+	else cfgModelRoles.clearOverride(settings);
 	session.setModelPreset(target);
-	if (name === undefined) cfgModelPreset.unset(settings);
-	else cfgModelPreset.set(settings, name);
+	if (!sessionOnly) {
+		if (name === undefined) cfgModelPreset.unset(settings);
+		else cfgModelPreset.set(settings, name);
+	}
 	if (session.scopedModelsFromSettings) await session.refreshScopedModels();
 	try {
 		await session.setModel(live.model, "default", { persist: false });

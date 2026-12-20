@@ -471,13 +471,14 @@ describe("ModelHub", () => {
 			expect(assignment(onAssign)).toMatchObject({ model: GPT_56, role: "default", scope: undefined });
 		});
 
-		test("x clears a configured role back to auto-selection", () => {
-			const settings = Settings.isolated({ modelRoles: { smol: "test/model-a" } });
-			// Emulate the controller: clearing deletes the persisted role.
-			const onUnassign = (role: string) => settings.setModelRole(role, undefined);
+		test("x clears a configured role for this session without changing global settings", () => {
+			const settings = Settings.isolated();
+			settings.setModelRole("smol", "test/model-a");
+			const onUnassign = (role: string) => settings.overrideSessionModelRole(role, null);
 			const { hub } = createHub([MODEL_A], { scoped: true, settings, callbacks: { onUnassign } });
 			press(hub, UP, ENTER, DOWN, "x"); // Roles rows: default → smol, clear.
 			expect(settings.getModelRole("smol")).toBeUndefined();
+			expect(settings.getGlobalModelRole("smol")).toBe("test/model-a");
 			// No auto candidate resolves for this synthetic model, so the row reads as unassigned.
 			expectText(rowWith(hub, "SMOL"), ["—"], ["model-a"]);
 		});
@@ -720,9 +721,15 @@ describe("ModelHub", () => {
 		test("Enter opens the role strip; assigning fires onAssign and opens the thinking strip", () => {
 			const { hub, onAssign } = createHub([GPT_55], { scoped: true });
 			press(hub, ENTER, ENTER); // sidebar → model list → strip
-			expectText(footer(hub), ["default", "retry-fallback"], ["project default", "global default"]);
+			expectText(footer(hub, 400), ["session default", "retry-fallback"], ["project default", "global default"]);
 			press(hub, ENTER); // assign to default (first chip)
-			expect(onAssign.mock.calls).toEqual([[GPT_55, "default", ThinkingLevel.Inherit, "openai/gpt-5.5", "global"]]);
+			expect(assignment(onAssign)).toEqual({
+				model: GPT_55,
+				role: "default",
+				thinking: ThinkingLevel.Inherit,
+				selector: "openai/gpt-5.5",
+				scope: undefined,
+			});
 		});
 
 		// After assigning the first chip, the thinking strip follows the model's real ladder: no invented
@@ -911,11 +918,11 @@ describe("ModelHub", () => {
 		test("overflowing role strip scrolls left so the selected chip stays visible", () => {
 			const { hub } = createHub([makeModel("test", "narrow-strip-model")], { scoped: true });
 			press(hub, ENTER, ENTER);
-			expect(footer(hub)).not.toContain("…"); // every chip fits at full width
+			expect(footer(hub, 400)).not.toContain("…"); // every chip fits at full width
 			press(hub, LEFT); // wrap to the trailing retry-fallback chip
 			expectText(footer(hub, 80), ["[ retry-fallback ]", "…"]);
 			press(hub, RIGHT); // back on the first chip the window resets
-			expect(footer(hub, 80)).toContain("[ default");
+			expect(footer(hub, 80)).toContain("[ session default");
 			expect(footer(hub, 80).trimStart().startsWith("…")).toBe(false);
 		});
 	});

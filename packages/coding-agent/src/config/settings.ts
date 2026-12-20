@@ -918,6 +918,8 @@ export class Settings {
 	 * when the role had no runtime override).
 	 */
 	#savedRuntimeModelRoleOverrides = new Map<string, string | null | undefined>();
+	/** Launch overrides displaced by a session-only hub or preset switch. */
+	#launchModelRoles?: Record<string, string | null>;
 	/** The model preset of the session these settings serve ({@link setSessionModelPreset}). */
 	#sessionModelPreset: SessionModelPreset | undefined;
 	/** Observers of session preset edits a masked config write made ({@link onSessionModelPresetEdit}). */
@@ -2519,6 +2521,33 @@ export class Settings {
 			}
 		}
 		this.#setRuntimeModelRoleOverrides(next);
+	}
+
+	/** A hub edit changes one role; a preset switch drops all runtime role overrides. */
+	overrideSessionModelRole(...edit: [] | [role: string, value: string | null]): void {
+		this.#launchModelRoles ??= this.#runtimeModelRoleOverridesForEdit();
+		if (!edit.length) {
+			cfgModelRoles.clearOverride(this);
+			return;
+		}
+		const next = this.#runtimeModelRoleOverridesForEdit();
+		next[edit[0]] = edit[1];
+		this.#setRuntimeModelRoleOverrides(next);
+	}
+
+	/** Restore launch flags when changing conversations, with an undo for a failed resume. */
+	resetSessionModelRoles(): (() => void) | undefined {
+		const launch = this.#launchModelRoles;
+		if (!launch) return;
+		const previous = this.#runtimeModelRoleOverridesForEdit();
+		this.#launchModelRoles = undefined;
+		if (Object.keys(launch).length) this.#setRuntimeModelRoleOverrides(launch);
+		else cfgModelRoles.clearOverride(this);
+		return () => {
+			this.#launchModelRoles = launch;
+			if (Object.keys(previous).length) this.#setRuntimeModelRoleOverrides(previous);
+			else cfgModelRoles.clearOverride(this);
+		};
 	}
 
 	/** The model preset of the session these settings serve, if any. */

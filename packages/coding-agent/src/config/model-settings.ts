@@ -167,23 +167,28 @@ export const cfgDisabledProviders = register({
 export const cfgModelRoleStorage = register({
 	id: "modelRoleStorage",
 	type: "enum",
-	values: ["global", "project"] as const,
-	default: "global",
+	values: ["session", "global", "project"] as const,
+	default: "session",
 	ui: {
 		tab: "model",
 		group: "Prompt",
 		label: "Model Role Storage",
-		description: "Where model selector role assignments are saved",
+		description: "Where model role edits apply and whether preset switches change the startup preset",
 		options: [
+			{
+				value: "session",
+				label: "Session only",
+				description: "Keep role edits and preset switches in this session without changing config",
+			},
 			{
 				value: "global",
 				label: "Global",
-				description: "Save role models in the active profile config (current behavior)",
+				description: "Save role models and the startup preset in the active profile config",
 			},
 			{
 				value: "project",
 				label: "Per-project",
-				description: "Save project role models in .omp/config.yml; missing project roles use global defaults",
+				description: "Choose project or global roles; save the startup preset globally",
 			},
 		],
 	},
@@ -211,7 +216,7 @@ export const cfgModelPresets = register({
 	default: EMPTY_MODEL_PRESETS_RECORD,
 });
 
-/** The preset new sessions start on: the last one `/modelpreset switch` applied. */
+/** The configured preset new sessions start on. */
 export const cfgModelPreset = register({ id: "modelPreset", type: "string", default: undefined });
 
 export const cfgModelTags = register({ id: "modelTags", type: "record", default: EMPTY_MODEL_TAGS_RECORD });

@@ -6209,6 +6209,11 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			advisorConfigDir: agentDir,
 			agent,
 			thinkingLevel: autoThinking ? AUTO_THINKING : effectiveThinkingLevel,
+			launchSelection: {
+				model: hasExplicitModel ? model : undefined,
+				thinkingLevel: options.thinkingLevel ?? (hasExplicitModel ? restoredSessionThinkingLevel : undefined),
+				preset: options.modelPreset,
+			},
 			thinkingLevelCeiling: options.thinkingLevelCeiling,
 			assertDispatchModel: options.assertDispatchModel,
 			disableModelFallback: options.disableModelFallback,

@@ -557,6 +557,23 @@ export class ModelControls {
 		return filterAvailableModelsByEnabledPatterns(all, patterns, this.#host.settings, roleLookup);
 	}
 
+	resolveDefaultSelection(candidates: Model[], preferredProvider?: string): ResolvedModelRoleValue {
+		const role = resolveModelRoleValue(this.#host.settings.getModelRole("default"), candidates, {
+			settings: this.#host.settings,
+			matchPreferences: getModelMatchPreferences(this.#host.settings),
+		});
+		if (role.model) return role;
+		const preferred = preferredProvider
+			? candidates.filter(candidate => candidate.provider === preferredProvider)
+			: [];
+		const pool = preferred.length > 0 ? preferred : candidates;
+		const model = pickDefaultAvailableModel(
+			pool.filter(candidate => this.#host.modelRegistry.hasConfiguredAuth(candidate)),
+			provider => this.#host.modelRegistry.hasConcreteAuth(provider),
+		);
+		return { model, explicitThinkingLevel: false, warning: role.warning };
+	}
+
 	/**
 	 * Adopt a default model when the session has none: the configured `default`
 	 * role resolved within the `enabledModels` scope, else the first credentialed
@@ -568,25 +585,12 @@ export class ModelControls {
 	 */
 	async adoptDefaultModel(preferredProvider?: string): Promise<Model | undefined> {
 		if (this.#model) return undefined;
-		const candidates = this.getAvailableModels();
-		const role = resolveModelRoleValue(this.#host.settings.getModelRole("default"), candidates, {
-			settings: this.#host.settings,
-			matchPreferences: getModelMatchPreferences(this.#host.settings),
-		});
-		const preferred = preferredProvider
-			? candidates.filter(candidate => candidate.provider === preferredProvider)
-			: [];
-		const pool = preferred.length > 0 ? preferred : candidates;
-		const pick =
-			role.model ??
-			pickDefaultAvailableModel(
-				pool.filter(candidate => this.#host.modelRegistry.hasConfiguredAuth(candidate)),
-				provider => this.#host.modelRegistry.hasConcreteAuth(provider),
-			);
+		const role = this.resolveDefaultSelection(this.getAvailableModels(), preferredProvider);
+		const pick = role.model;
 		if (!pick) return undefined;
 		try {
 			await this.setModel(pick, "default");
-			if (role.model && role.explicitThinkingLevel && role.thinkingLevel !== undefined) {
+			if (role.explicitThinkingLevel && role.thinkingLevel !== undefined) {
 				this.setThinkingLevel(role.thinkingLevel);
 			}
 			return pick;

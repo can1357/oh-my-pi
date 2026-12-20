@@ -534,6 +534,7 @@ describe("AgentSession role model thinking behavior", () => {
 	it("does not carry the previous session's auto-resolved level across /new (#13383)", async () => {
 		classifier().mockResolvedValue(Effort.Medium);
 		const { model } = autoSession();
+		cfgDefaultThinkingLevel.set(session.settings, AUTO_THINKING);
 		await session.prompt("Classify this turn");
 		expect(session.autoResolvedThinkingLevel()).toBe(Effort.Medium);
 

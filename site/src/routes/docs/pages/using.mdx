@@ -155,11 +155,11 @@ Use your defaults until a task calls for a change. The status line always shows 
 
 | Control | What it does |
 | --- | --- |
-| `/model` or `Alt+M` | Open the model hub to inspect or update persistent role assignments. |
+| `/model` or `Alt+M` | Open the model hub to inspect or change role assignments. Changes apply only to this session by default. |
 | `/switch [model]` or `Alt+P` | Temporarily switch models for this session without changing saved roles (accepts `provider/id`, fuzzy names, `@role`, `:level`). |
 | `Ctrl+P` / `Ctrl+Shift+P` | Cycle forward or backward through your configured model cycle order. |
 | `/effort [level]` or `Shift+Tab` | Set or cycle thinking effort for this session. |
-| `/modelpreset [save\|switch\|delete\|list] [name]` | Save or apply a named bundle of role models and thinking level. |
+| `/modelpreset [save\|switch\|clear\|delete\|list] [name]` | Save a named setup, switch to one, or clear it. Switching and clearing affect only this session by default. |
 | `/force <tool-name> [prompt]` | Pin the next model call to one active tool from `/tools`, then return to normal turns. |
 
 `/force` also accepts `/force:<tool-name> [prompt]`. With no inline prompt, it applies to the next prompt you send. It fails rather than guessing if the named tool is inactive—for example, write tools in [Plan mode](/docs/plan).
