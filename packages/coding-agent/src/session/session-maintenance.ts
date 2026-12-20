@@ -6834,9 +6834,11 @@ export class SessionMaintenance {
 		const fallbackFromShake = options.fallbackFromShake === true;
 		const inlineShake = !armedSpec && (method === "shake" || method === "spotlight") ? method : undefined;
 		// A shake/spotlight that falls back has already rewritten history. Charge its
-		// savings against the threshold trigger figure so the next method's
-		// recovery-band check sees the cumulative reduction of this chain, not the
-		// original pre-trim usage.
+		// savings against the threshold trigger figure: the corrected figure becomes
+		// the baseline for the rest of the chain — the next shake's recovery-band
+		// check, armed-speculation validation, snapcompact's reduction check and a
+		// later summary's recorded `tokensBefore` — since all of them measure the
+		// post-trim history, not the original pre-trim usage.
 		const tryNextMethod = (tokensFreed = 0) =>
 			this.runAutoCompaction(reason, willRetry, {
 				...options,
