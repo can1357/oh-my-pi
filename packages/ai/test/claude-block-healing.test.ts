@@ -6,7 +6,7 @@ import {
 	type StoredAuthCredential,
 } from "@oh-my-pi/pi-ai/auth-storage";
 import { ProviderHttpError } from "@oh-my-pi/pi-ai/error";
-import type { UsageLimit, UsageProvider, UsageReport } from "@oh-my-pi/pi-ai/usage";
+import type { CredentialRankingStrategy, UsageLimit, UsageProvider, UsageReport } from "@oh-my-pi/pi-ai/usage";
 import { claudeRankingStrategy, parseClaudeUsagePayload } from "@oh-my-pi/pi-ai/usage/claude";
 import { claudeResetClearedBlockScopes } from "@oh-my-pi/pi-ai/usage/claude-reset";
 
@@ -101,6 +101,7 @@ interface HealHarness {
 	probeCount: () => number;
 	/** Persisted blocks, keyed `credentialId:blockScope`, so a test can add one. */
 	blocks: Map<string, number>;
+	removeCredential: (credentialId: number) => Promise<void>;
 }
 
 type HarnessOptions = {
@@ -108,10 +109,15 @@ type HarnessOptions = {
 	blockedCredentialId?: number;
 	blockedUntilMs?: number;
 	seedBlock?: boolean;
+	rankingStrategy?: CredentialRankingStrategy;
+	restrictTo?: readonly string[];
+	onBlockRead?: () => void;
+	onUsage?: (accessToken: string | undefined) => void | Promise<void>;
 };
 
 function makeHarness(report: UsageReport, blockScope = "tier:fable", options?: HarnessOptions): HealHarness {
 	const rows = options?.reports ? options.reports.map((_, index) => oauthRow(index + 1)) : [oauthRow(1), oauthRow(2)];
+	const reportRows = [...rows];
 	const cache = new Map<string, { value: string; expiresAtSec: number }>();
 	const blocks = new Map<string, number>();
 	if (options?.seedBlock !== false) {
@@ -133,6 +139,15 @@ function makeHarness(report: UsageReport, blockScope = "tier:fable", options?: H
 		replaceAuthCredentials: async () => rows,
 		upsertAuthCredential: async () => rows,
 		async deleteAuthCredentials() {},
+		getCredentialBlockScopes: (credentialId: number, _providerKey: string) => {
+			options?.onBlockRead?.();
+			const scopes = new Map<string, number>();
+			const prefix = `${credentialId}:`;
+			for (const [key, blockedUntil] of blocks) {
+				if (key.startsWith(prefix)) scopes.set(key.slice(prefix.length), blockedUntil);
+			}
+			return scopes;
+		},
 		getCredentialBlock: (credentialId: number, _providerKey: string, scope: string) =>
 			blocks.get(`${credentialId}:${scope}`),
 		upsertCredentialBlock: block => {
@@ -157,8 +172,12 @@ function makeHarness(report: UsageReport, blockScope = "tier:fable", options?: H
 			const access = params.credential.type === "oauth" ? params.credential.accessToken : undefined;
 			if (options?.reports) {
 				probes += 1;
-				const index = rows.findIndex(row => row.credential.type === "oauth" && row.credential.access === access);
-				return options.reports[index] ?? null;
+				const index = reportRows.findIndex(
+					row => row.credential.type === "oauth" && row.credential.access === access,
+				);
+				const selectedReport = options.reports[index] ?? null;
+				if (options.onUsage) await options.onUsage(access);
+				return selectedReport;
 			}
 			if (access === "access-2") return nearlySpentSiblingReport();
 			probes += 1;
@@ -167,10 +186,22 @@ function makeHarness(report: UsageReport, blockScope = "tier:fable", options?: H
 	};
 	const storage = new AuthStorage(store, {
 		usageProviderResolver: provider => (provider === "anthropic" ? usageProvider : undefined),
-		rankingStrategyResolver: provider => (provider === "anthropic" ? claudeRankingStrategy : undefined),
+		rankingStrategyResolver: provider =>
+			provider === "anthropic" ? (options?.rankingStrategy ?? claudeRankingStrategy) : undefined,
 		configValueResolver: async value => value,
 	});
-	return { storage, clearedScopes, probeCount: () => probes, blocks };
+	return {
+		storage,
+		clearedScopes,
+		probeCount: () => probes,
+		blocks,
+		async removeCredential(credentialId) {
+			const index = rows.findIndex(row => row.id === credentialId);
+			if (index === -1) return;
+			rows.splice(index, 1);
+			await storage.credentials.reload();
+		},
+	};
 }
 
 const storages: AuthStorage[] = [];
@@ -189,6 +220,7 @@ async function fixture(report: UsageReport, scope?: string, options?: HarnessOpt
 	const { storage } = h;
 	storages.push(storage);
 	await storage.credentials.reload();
+	if (options?.restrictTo) storage.sessions.restrict("anthropic", "session", options.restrictTo);
 	return {
 		...h,
 		key: (modelId = fable, sessionId = "session") => storage.keys.get("anthropic", sessionId, { modelId }),
@@ -220,6 +252,64 @@ describe("claude usage-block healing", () => {
 		// Opus/Sonnet requests never take a scoped block, so nothing to heal.
 		expect(ids).not.toContain("anthropic:7d:opus");
 		expect(scopes.some(scope => scope.blockScope === "tier:opus")).toBe(false);
+	});
+
+	for (const targetAlreadyBlocked of [false, true]) {
+		it(`does not apply a credential's usage to its healthy neighbor after an earlier removal (target blocked=${targetAlreadyBlocked})`, async () => {
+			const h = await fixture(healthyReport(), fableScope, {
+				reports: [healthyReport(), claudeReport(usage(1, 1, 1)), healthyReport()],
+				blockedCredentialId: 2,
+				seedBlock: targetAlreadyBlocked,
+				onUsage: async access => {
+					if (access === "access-2") await h.removeCredential(1);
+				},
+			});
+
+			expect(await h.key()).toBe("access-3");
+			expect(h.blocks.has(`2:${fableScope}`)).toBe(true);
+			expect(h.blocks.has(`3:${fableScope}`)).toBe(false);
+		});
+	}
+
+	it("blocks the exhausted allowed account, not an earlier account outside the session restriction", async () => {
+		const h = await fixture(healthyReport(), fableScope, {
+			reports: [healthyReport(), claudeReport(usage(1, 1, 1)), healthyReport()],
+			seedBlock: false,
+			restrictTo: ["account:account-2", "account:account-3"],
+		});
+
+		expect(await h.key()).toBe("access-3");
+		expect(h.blocks.has(`1:${fableScope}`)).toBe(false);
+		expect(h.blocks.has(`2:${fableScope}`)).toBe(true);
+	});
+
+	it("does not re-read blocks for unblocked accounts after a cached usage read", async () => {
+		let blockReads = 0;
+		let readsAtRanking = -1;
+		let ranked = false;
+		const rankingStrategy: CredentialRankingStrategy = {
+			...claudeRankingStrategy,
+			findWindowLimits(report, context) {
+				if (!ranked) {
+					ranked = true;
+					readsAtRanking = blockReads;
+				}
+				return claudeRankingStrategy.findWindowLimits(report, context);
+			},
+		};
+		const h = await fixture(healthyReport(), fableScope, {
+			seedBlock: false,
+			rankingStrategy,
+			onBlockRead: () => {
+				blockReads += 1;
+			},
+		});
+		await h.storage.keys.prefetchUsage("anthropic", "session", { modelId: fable });
+		blockReads = 0;
+
+		expect(await h.key()).toBe("access-1");
+		// One initial read per account; only a healable block needs a post-usage re-read.
+		expect(readsAtRanking).toBe(2);
 	});
 
 	it.each([
