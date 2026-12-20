@@ -342,7 +342,7 @@
 - Removed redundant status messages for session creation and resume, navigation, retries, queued sends, cancellations, and other actions already visible in the UI. `/loop`, `/vibe`, and `/precise` now simply confirm that the mode is enabled. Provider and model information for stalled requests remains available in expanded details.
 ### Added
 
-- Use `/seppuku` (🗡️) to have the agent apologize for a serious mistake, record a concrete vow in `~/.seppuku`, and compose a jisei. Adapted from [seppuku](https://github.com/deeflect/seppuku) by Dmitry (Dee) Kargaev ([#23463](https://github.com/can1357/oh-my-pi/pull/23463) by [@dpdanpittman](https://github.com/dpdanpittman)).
+- Use `/seppuku` (🗡️) to have the agent apologize for a serious mistake, draw ASCII art, append a dated vow to the local `~/.seppuku` ledger, and present a jisei in the conversation. Adapted from [seppuku](https://github.com/deeflect/seppuku) by Dmitry (Dee) Kargaev ([#23463](https://github.com/can1357/oh-my-pi/pull/23463) by [@dpdanpittman](https://github.com/dpdanpittman)).
 
 ## [19.6.1] - 2026-12-14
 

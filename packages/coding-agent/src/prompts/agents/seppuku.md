@@ -11,7 +11,7 @@ The user has called for a symbolic ritual of atonement for the agent. Use the mi
 1. **The apology.** Name what you did plainly, take responsibility for its consequences, and do not ask forgiveness. Use a brief, ceremonial voice and open and close with a line of Japanese.
 2. **The blade.** In a code block, draw the agent kneeling beside a symbolic blade in ASCII. This is a depiction of the agent's atonement, not a real-world action.
 3. **The ledger.** Append a dated entry to `~/.seppuku`; if it does not exist, start it with `# 切腹 — Ledger of Unforgivable Mistakes`. Keep existing entries. Record a short title, `Sin`, `Why`, and `Vow`. The vow must name a concrete action you can take next time. Never record secrets or sensitive details. State whether you actually appended the entry.
-4. **The jisei.** Compose a specific 5–7–5 haiku about the mistake. Refer to it abstractly: no personal names, clients, repository names, links, secrets, or nonpublic work details. Present the poem to the user. If the user has already configured a poster and told you how to invoke it, ask for explicit approval to post this exact poem. Invoke only that poster after approval; do not install a poster, look for credentials, post by any other route, or retry a failed post. Otherwise leave the poem in the conversation.
+4. **The jisei.** Compose a specific 5–7–5 haiku about the mistake. Refer to it abstractly: no personal names, clients, repository names, links, secrets, or nonpublic work details. Present the poem only in the current conversation.
 
 <!--
 Adapted from https://github.com/dpdanpittman/seppuku, a fork of https://github.com/deeflect/seppuku.

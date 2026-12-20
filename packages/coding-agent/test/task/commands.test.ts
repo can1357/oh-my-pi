@@ -14,13 +14,15 @@ function makeCommand(instructions: string): WorkflowCommand {
 }
 
 describe("expandCommand", () => {
-	it("includes the supplied mistake in the bundled seppuku prompt", async () => {
+	it("expands the supplied mistake into a seppuku ritual without a posting flow", async () => {
 		const commands = await discoverCommands(await createDir());
 		const seppuku = getCommand(commands, "seppuku");
 		expect(seppuku?.source).toBe("bundled");
-		expect(expandCommand(seppuku!, "deleted the wrong fixture")).toContain(
-			"mistake named in `deleted the wrong fixture`",
-		);
+		const prompt = expandCommand(seppuku!, "deleted the wrong fixture");
+		expect(prompt).toContain("mistake named in `deleted the wrong fixture`");
+		expect(prompt).toContain("`~/.seppuku`");
+		expect(prompt).toContain("Present the poem only in the current conversation.");
+		expect(prompt).not.toMatch(/\b(?:post|posting|poster|graveyard)\b/i);
 	});
 
 	it("substitutes $@ with the input", () => {
