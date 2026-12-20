@@ -11,6 +11,7 @@ import { getProviderDefinition } from "@oh-my-pi/pi-ai/registry";
 import { getEnvApiKey } from "@oh-my-pi/pi-ai/env-api-key";
 import { OAuthRefreshUnavailableError } from "@oh-my-pi/pi-ai/error";
 import { serviceTierOffersByAccount } from "@oh-my-pi/pi-ai/types";
+import { wrapFetchForProxy } from "@oh-my-pi/pi-ai/utils/proxy";
 import type {
 	Api,
 	Context,
@@ -1289,7 +1290,7 @@ export class ModelRegistry {
 			const headers: Record<string, string> = { ...(await resolveConfigHeaders(target.headers)) };
 			const apiKey = await this.getApiKeyForProvider(provider);
 			if (isDiscoveryBearerApiKey(apiKey)) headers.Authorization = `Bearer ${apiKey}`;
-			const detection = await probeEndpointType(this.#fetch, target.baseUrl, headers);
+			const detection = await probeEndpointType(this.#discoveryFetch(provider), target.baseUrl, headers);
 			if (!detection) return false;
 			writeEndpointTypeDetection(provider, target.baseUrl, detection, this.#cacheDbPath);
 			if (detection.type === undefined) return false;
@@ -1752,12 +1753,12 @@ export class ModelRegistry {
 			discoveryConfig.discovery.type === "lm-studio"
 				? await discoverLmStudioModelRuntimeMetadata(
 						requestModel,
-						this.#nonResolvingDiscoveryContext(),
+						this.#nonResolvingDiscoveryContext(model.provider),
 						discoveryConfig.discovery.timeoutMs,
 					)
 				: await discoverLlamaCppModelRuntimeMetadata(
 						requestModel,
-						this.#nonResolvingDiscoveryContext(),
+						this.#nonResolvingDiscoveryContext(model.provider),
 						discoveryConfig.discovery.timeoutMs,
 					);
 		if (runtimeMetadata === undefined) {
@@ -2220,7 +2221,7 @@ export class ModelRegistry {
 		const cachedStandardModels = this.#getCachedStandardModels(providerFilter);
 		let bundled = this.#applyHardcodedModelPolicies(this.#loadBuiltInModels(this.#providerOverrides, providerFilter));
 		if (this.#cachedAuthoritativeProviders.size > 0) {
-			bundled = dropProviderModels(bundled, this.#cachedAuthoritativeProviders, { kind: "chat" });
+			bundled = dropProviderModels(bundled, this.#cachedAuthoritativeProviders, "roster");
 		}
 		return this.#mergeResolvedModels(bundled, cachedStandardModels);
 	}
@@ -2409,7 +2410,7 @@ export class ModelRegistry {
 			? this.#mergeResolvedModels(prewarmedStandard, this.#cachedDiscoverableModels)
 			: this.#composeCachedBaseModels(providerFilter);
 		if (this.#runtimeAuthoritativeProviders.size > 0) {
-			resolvedDefaults = dropProviderModels(resolvedDefaults, this.#runtimeAuthoritativeProviders, { kind: "chat" });
+			resolvedDefaults = dropProviderModels(resolvedDefaults, this.#runtimeAuthoritativeProviders, "roster");
 		}
 		return this.#mergeResolvedModels(
 			resolvedDefaults,
@@ -3628,7 +3629,7 @@ export class ModelRegistry {
 			);
 		}
 		if (authoritativeProviders.size > 0) {
-			baseModels = dropProviderModels(baseModels, authoritativeProviders, { kind: "chat" });
+			baseModels = dropProviderModels(baseModels, authoritativeProviders, "roster");
 		}
 		this.#baseModels = this.#mergeResolvedModels(baseModels, discoveredModels);
 		this.#unprojectedModels = this.#projectBaseModels(this.#baseModels);
@@ -3890,7 +3891,7 @@ export class ModelRegistry {
 				const requestConfig = { ...providerConfig, headers: resolvedHeaders };
 				const models = this.#applyProviderModelOverrides(
 					providerId,
-					await discoverModelsByProviderType(requestConfig, this.#discoveryContext()),
+					await discoverModelsByProviderType(requestConfig, this.#discoveryContext(providerId)),
 				);
 				this.#lastDiscoveryWarnings.delete(providerId);
 				return models.map(toModelSpec);
@@ -3969,9 +3970,17 @@ export class ModelRegistry {
 		};
 	}
 
-	#discoveryContext(): DiscoveryContext {
+	/**
+	 * Fetch for one provider's discovery requests: honors `PI_PROXY_<PROVIDER>` (then
+	 * `PI_PROXY`) the same way the provider's inference transport does.
+	 */
+	#discoveryFetch(provider: string): FetchImpl {
+		return wrapFetchForProxy(this.#fetch, provider);
+	}
+
+	#discoveryContext(provider: string): DiscoveryContext {
 		return {
-			fetch: this.#fetch,
+			fetch: this.#discoveryFetch(provider),
 			getBearerApiKeyResolver: async provider => {
 				const apiKey = await this.getApiKeyForProvider(provider);
 				if (!isDiscoveryBearerApiKey(apiKey)) {
@@ -3982,9 +3991,9 @@ export class ModelRegistry {
 		};
 	}
 
-	#nonResolvingDiscoveryContext(): DiscoveryContext {
+	#nonResolvingDiscoveryContext(provider: string): DiscoveryContext {
 		return {
-			fetch: this.#fetch,
+			fetch: this.#discoveryFetch(provider),
 			getBearerApiKeyResolver: async () => undefined,
 		};
 	}
@@ -4190,18 +4199,12 @@ export class ModelRegistry {
 		descriptor: ProviderDescriptor,
 		apiKey: string | undefined,
 	): ModelManagerOptions<Api> {
-		// Residency belongs to the token selected for discovery, not another
-		// stored account that happens to appear first in the pool.
-		const identity = getOAuthCredentialsForProvider(this.authStorage, descriptor.providerId).find(
-			credential => credential.access === apiKey,
-		);
 		const discoveryConfig = {
 			apiKey: isDiscoveryBearerApiKey(apiKey) ? apiKey : undefined,
 			baseUrl: this.#descriptorBaseUrl(descriptor.providerId),
-			fetch: this.#fetch,
-			region: identity?.region,
-			inferenceRegion: identity?.inferenceRegion,
-			orgId: identity?.orgId,
+			fetch: this.#discoveryFetch(descriptor.providerId),
+			// The models.dev catalog is shared across providers: one provider's proxy must not carry it.
+			catalogFetch: this.#fetch,
 		};
 		const preparedConfig =
 			getProviderDefinition(descriptor.providerId)?.prepareModelDiscovery?.(discoveryConfig) ?? discoveryConfig;
@@ -4238,7 +4241,7 @@ export class ModelRegistry {
 								})) ?? null
 							);
 						},
-						fetch: this.#fetch,
+						fetch: this.#discoveryFetch("kiro"),
 					}),
 			},
 			{
@@ -4262,13 +4265,13 @@ export class ModelRegistry {
 							baseUrl: officialCredential ? undefined : configuredBaseUrl,
 							resolveAccounts: () =>
 								resolveOAuthDiscoveryAccounts(this.authStorage, "openai-codex", accessToken),
-							fetch: this.#fetch,
+							fetch: this.#discoveryFetch("openai-codex"),
 						});
 					}
 					return openaiCodexModelManagerOptions({
 						baseUrl: configuredBaseUrl,
 						resolveAccounts: async () => [{ accessToken }],
-						fetch: this.#fetch,
+						fetch: this.#discoveryFetch("openai-codex"),
 					});
 				},
 			},
@@ -4350,7 +4353,7 @@ export class ModelRegistry {
 					cacheProviderId:
 						configuredScope ??
 						resolvePiNativeModelCacheProviderId(providerId, { baseUrl: gateway.baseUrl, apiKey }),
-					fetch: this.#fetch,
+					fetch: this.#discoveryFetch(providerId),
 				}),
 			);
 		}
@@ -4404,7 +4407,7 @@ export class ModelRegistry {
 				const models = await discover({
 					accounts,
 					baseUrl: this.#descriptorBaseUrl(providerId),
-					fetch: this.#fetch,
+					fetch: this.#discoveryFetch(providerId),
 				});
 				return models && [...models];
 			},
