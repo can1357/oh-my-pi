@@ -257,7 +257,10 @@ export class ExtensionUiController {
 	}
 
 	async #reloadTranscript(): Promise<void> {
-		await this.ctx.renderInitialMessages({ clearTerminalHistory: true });
+		// A live branch or tree navigation keeps the run going: its streaming reply and running tool cards keep their
+		// blocks, at the cost of the terminal-history clear.
+		if (this.ctx.viewSession.isStreaming) this.ctx.rebuildChatFromMessages();
+		else await this.ctx.renderInitialMessages({ clearTerminalHistory: true });
 		await this.ctx.reloadTodos();
 	}
 

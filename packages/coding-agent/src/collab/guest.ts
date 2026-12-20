@@ -776,6 +776,9 @@ export class CollabGuestLink {
 			this.#streamedSnapshot = event.message;
 		} else if (event.type === "message_end") {
 			this.#streamedSnapshot = undefined;
+		} else if (event.type === "transcript_rewritten") {
+			// The ingested entries link along the host's branch, in its order; the message array took them at its tail.
+			this.#ctx.session.agent.replaceMessages(this.#ctx.session.buildDisplaySessionContext().messages);
 		}
 		this.#mirrorEvent(event);
 	}

@@ -4914,6 +4914,18 @@
 			],
 			"description": "Coalesced snapshot of the displayable steering/follow-up queue, sent whenever it changes."
 		},
+		"TranscriptRewrittenEvent": {
+			"type": "object",
+			"properties": {
+				"type": {
+					"const": "transcript_rewritten"
+				}
+			},
+			"required": [
+				"type"
+			],
+			"description": "The transcript changed somewhere other than its tail, with no message events for what moved: a live run put records a branch or tree navigation left out back ahead of its reply, or took a tool result out until its next reply. Fetch the messages again to draw it."
+		},
 		"RpcAgentEvent": {
 			"anyOf": [
 				{
@@ -5020,6 +5032,9 @@
 				},
 				{
 					"$ref": "#/$defs/QueueUpdateEvent"
+				},
+				{
+					"$ref": "#/$defs/TranscriptRewrittenEvent"
 				}
 			],
 			"description": "A session event, discriminated by `type`; `set_event_filter` selects which are sent."

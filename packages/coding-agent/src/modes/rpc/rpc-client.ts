@@ -192,6 +192,7 @@ const sessionEventTypes: Record<WireSessionEvent["type"], true> = {
 	thinking_level_changed: true,
 	goal_updated: true,
 	queue_update: true,
+	transcript_rewritten: true,
 };
 
 function isRpcResponse(value: unknown): value is RpcResponse {

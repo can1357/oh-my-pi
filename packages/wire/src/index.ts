@@ -219,7 +219,9 @@ export type AgentEvent =
 	  }
 	| { type: "auto_retry_start"; attempt: number; maxAttempts: number; delayMs: number; errorMessage: string }
 	| { type: "auto_retry_end"; success: boolean; attempt: number; finalError?: string }
-	| { type: "thinking_level_changed"; thinkingLevel?: string };
+	| { type: "thinking_level_changed"; thinkingLevel?: string }
+	/** The transcript changed away from its tail; the entries sent so far hold it in order. */
+	| { type: "transcript_rewritten" };
 
 // ═══════════════════════════════════════════════════════════════════════════
 // State & agents

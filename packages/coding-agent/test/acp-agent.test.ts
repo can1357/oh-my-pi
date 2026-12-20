@@ -3,7 +3,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
-import { AgentBusyError, type AgentTool } from "@oh-my-pi/pi-agent-core";
+import { AgentBusyError, type AgentMessage, type AgentTool } from "@oh-my-pi/pi-agent-core";
 import { ThinkingLevel } from "@oh-my-pi/pi-agent-core/thinking";
 import { Database } from "bun:sqlite";
 import { AuthStorage, SqliteAuthCredentialStore } from "@oh-my-pi/pi-ai";
@@ -176,6 +176,7 @@ class FakeAgentSession {
 	customCommands: unknown[] = [];
 	extensionRunner: ExtensionRunner | undefined = undefined;
 	isStreaming = false;
+	messages: AgentMessage[] = [];
 	queuedMessageCount = 0;
 	systemPrompt = "system";
 	disposed = false;
@@ -854,6 +855,24 @@ describe("ACP agent", () => {
 		session.isStreaming = false;
 		session.finishTurn();
 		await prompt;
+	});
+
+	// Failure mode: a transcript rewrite sends no message events, so a record whose own `message_end` reached no prompt
+	// turn never reaches the client, or a record the client already got live reaches it a second time.
+	it("sends a transcript rewrite's records the client never got live once, and none it got live", async () => {
+		const { harness, sessionId, session } = await openSession();
+		const unseen = makeAssistantMessage("answered while no prompt was open");
+		session.emit({ type: "message_end", message: unseen });
+		const live = makeAssistantMessage("pong");
+		scriptPrompt(session, () => {
+			session.emit(textDelta(live, "pong"), { type: "message_end", message: live });
+			session.messages = [unseen, live];
+			session.emit({ type: "transcript_rewritten" }, { type: "transcript_rewritten" });
+			session.emit({ type: "agent_end", messages: [live] });
+		});
+		await promptText(harness, sessionId, "ping");
+
+		expect(chunkTexts(harness, sessionId)).toEqual(["pong", "answered while no prompt was open"]);
 	});
 
 	it("keeps the ACP handle after the durable session changes", async () => {

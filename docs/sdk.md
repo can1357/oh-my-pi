@@ -231,6 +231,7 @@ const unsubscribe = session.subscribe(event => {
 - `notice`
 - `goal_updated`
 - `queue_update` (displayable `steering` and `followUp` string-array snapshots)
+- `transcript_rewritten` (`session.messages` changed somewhere other than its tail, with no message events for what moved: draw it again)
 - `cache_warming_start` / `cache_warming_end`
 - `config_warnings_changed`
 - `advisor_cost_changed` / `advisor_yielded`

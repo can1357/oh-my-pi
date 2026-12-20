@@ -947,7 +947,7 @@ Common event types:
 - `ttsr_triggered` (rule injection)
 - `todo_reminder`, `todo_auto_clear`
 - `irc_message`, `notice`, `goal_updated`
-- `queue_update`
+- `queue_update`, `transcript_rewritten`
 
 ### `queue_update` event
 
@@ -967,6 +967,20 @@ is still pending. Live-steered messages stay listed until recorded in the
 transcript, even after they cease to be removable. Render the queue from this
 event rather than tracking chips independently, and treat removal replies as
 confirmation of a change rather than independent queue state.
+
+### `transcript_rewritten` event
+
+```json
+{ "type": "transcript_rewritten" }
+```
+
+Emitted when the transcript changed somewhere other than its tail, with no
+`message_start`/`message_end` for what moved. After a live branch or tree
+navigation, a running turn's reply puts the earlier records of its run that the
+selected branch lacks (its prompt, a tool call and its result) back ahead of
+itself; a tool result that ends before them stays out of the transcript until
+that reply. Hosts that keep their own message list fetch it again
+(`get_messages`) and redraw it.
 
 Extension runner errors are emitted separately as:
 

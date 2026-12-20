@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- `AgentEvent` includes `{ type: "transcript_rewritten" }`: the session inserted or removed records other than at the end of its transcript, so a mirror redraws from the session's messages ([#22228](https://github.com/can1357/oh-my-pi/pull/22228) by [@sjawhar](https://github.com/sjawhar))
+
 ## [19.8.0] - 2026-12-17
 
 ### Breaking Changes

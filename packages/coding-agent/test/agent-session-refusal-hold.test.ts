@@ -27,11 +27,12 @@ import type {
 } from "@oh-my-pi/pi-ai";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async";
-import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { LoadedCustomCommand } from "@oh-my-pi/pi-coding-agent/extensibility/custom-commands/types";
 import type { CustomTool } from "@oh-my-pi/pi-coding-agent/extensibility/custom-tools/types";
 import type { ExtensionFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import { MEMORY_RECALL_CHANGES_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/memory-backend/recall-entry";
+import { InteractiveMode } from "@oh-my-pi/pi-coding-agent/modes/interactive-mode";
 import { ULTRATHINK_NOTICE } from "@oh-my-pi/pi-coding-agent/modes/magic-keywords";
 import { initializeExtensions } from "@oh-my-pi/pi-coding-agent/modes/runtime-init";
 import { SessionSecrets } from "@oh-my-pi/pi-coding-agent/secrets/session-secrets";
@@ -57,9 +58,11 @@ import { SUBAGENT_COMMAND_OUTPUT_TYPE } from "@oh-my-pi/pi-coding-agent/slash-co
 import { remindUntilYield } from "@oh-my-pi/pi-coding-agent/task/yield-driver";
 import { TodoTool } from "@oh-my-pi/pi-coding-agent/tools";
 import type { ToolCommandState } from "@oh-my-pi/pi-coding-agent/tools/tool-commands";
+import { initTheme } from "@oh-my-pi/pi-coding-agent/ui/theme/service";
 import * as imageLoading from "@oh-my-pi/pi-coding-agent/utils/image-loading";
 import { tagImageAttachmentSource } from "@oh-my-pi/pi-coding-agent/utils/image-source";
 import { getPreservedArchive } from "@oh-my-pi/snapcompact";
+import { createModeTerminal } from "./helpers/mode-terminal";
 import { hold, requestsCarrying } from "./helpers/queued-message-fixtures";
 import { turn as fallbackTurn, MINI, SONNET, sel, useRetryFallbackHarness } from "./helpers/retry-fallback-harness";
 import {
@@ -71,6 +74,7 @@ import {
 	type TestSession,
 	type TestSessionOptions,
 } from "./helpers/t-agent-session-7";
+import { blockText } from "./helpers/transcript-text";
 
 const REFUSAL = new RangeError("memory withdrawn before the request");
 const DENIAL = new Error("usage limit reached for every candidate model");
@@ -5250,7 +5254,7 @@ describe("a live history edit that removes the running prompt", () => {
 				writing.resolve();
 				await written.promise;
 			}
-			return mkdir.apply(this, args);
+			await mkdir.apply(this, args);
 		});
 		await h.s.prompt("Request the provider declines", PERSON);
 		await writing.promise;
@@ -5272,7 +5276,7 @@ describe("a live history edit that removes the running prompt", () => {
 
 	// Failure mode: the reply ends while a tree navigation awaits, and its save waits behind an earlier one until the
 	// navigation rebuilt the transcript: the file records the prompt again ahead of the reply, but the next request is
-	// built without either, and no message event shows the person the prompt recorded again.
+	// built without either, and no event shows the person the prompt recorded again.
 	it("sends the running prompt ahead of a reply whose save waits past the navigation's rebuild", async () => {
 		const DECLINED = "Request the provider declines";
 		const LIVE_REPLY = "Answer the running prompt finished with";
@@ -5297,16 +5301,17 @@ describe("a live history edit that removes the running prompt", () => {
 				writing.resolve();
 				await written.promise;
 			}
-			return mkdir.apply(this, args);
+			await mkdir.apply(this, args);
 		});
 		await h.s.prompt(DECLINED, PERSON);
 		await writing.promise;
 		const target = replyBefore(h.s, DECLINED);
-		const promptEvents: string[] = [];
+		const shownBy: string[] = [];
 		h.s.subscribe(event => {
+			if (event.type === "transcript_rewritten") shownBy.push(event.type);
 			if (event.type !== "message_start" && event.type !== "message_end") return;
 			if (event.message.role === "user" && JSON.stringify(event.message.content).includes(FIRST)) {
-				promptEvents.push(event.type);
+				shownBy.push(event.type);
 			}
 		});
 		const running = h.s.prompt(FIRST, PERSON);
@@ -5328,7 +5333,7 @@ describe("a live history edit that removes the running prompt", () => {
 		gate.release();
 		await replied.promise;
 		unsubscribe();
-		const promptEventsBefore = promptEvents.length;
+		const shownBefore = shownBy.length;
 		proceed.resolve();
 		await navigating;
 		written.resolve();
@@ -5342,8 +5347,8 @@ describe("a live history edit that removes the running prompt", () => {
 		expect({
 			counts: [FIRST, LIVE_REPLY].map(value => occurrences(next, value)),
 			ahead: sent.indexOf(FIRST) < sent.indexOf(LIVE_REPLY) && sent.indexOf(LIVE_REPLY) < sent.indexOf(NEXT),
-			promptEvents: promptEvents.slice(promptEventsBefore),
-		}).toEqual({ counts: [1, 1], ahead: true, promptEvents: ["message_start", "message_end"] });
+			shownBy: shownBy.slice(shownBefore),
+		}).toEqual({ counts: [1, 1], ahead: true, shownBy: ["transcript_rewritten"] });
 	});
 
 	/** A switch to a session recorded in another directory: it aborts the running prompt, then is refused and rolled back. */
@@ -5396,5 +5401,584 @@ describe("a live history edit that removes the running prompt", () => {
 			transcript: prompts.transcript.filter(entry => entry !== "reply"),
 			saved: prompts.saved.filter(entry => entry !== "reply"),
 		}).toEqual({ transcript: row.prompts, saved: row.prompts });
+	});
+
+	/** A turn that calls the probe tool under call id `id`. */
+	const callsProbe =
+		(id: string): Turn =>
+		stream => {
+			const toolCall: ToolCall = { type: "toolCall", id, name: "probe", arguments: {} };
+			const message = reply([toolCall], "toolUse");
+			stream.push({ type: "start", partial: message });
+			stream.push({ type: "toolcall_start", contentIndex: 0, partial: message });
+			stream.push({ type: "toolcall_end", contentIndex: 0, toolCall, partial: message });
+			stream.push({ type: "done", reason: "toolUse", message });
+		};
+
+	/** The request waits at `gate` once it reached the provider, then is refused. */
+	const refusedAt =
+		(gate: SetupGate): Turn =>
+		async (stream, call) => {
+			await gate.wait();
+			refuse(stream, call);
+		};
+
+	/** A record as a label: the prompt or the peer's message a run answers, a turn calling the probe, its result, a reply. */
+	const step = (message: AgentMessage): string | undefined => {
+		if (message.role === "toolResult") return "result";
+		if (message.role === "assistant")
+			return message.content.some(part => part.type === "toolCall") ? "call" : "reply";
+		if (message.role !== "user" && message.role !== "custom") return undefined;
+		const content = JSON.stringify(message.content);
+		return content.includes(PEER_MESSAGE) ? "peer" : [EARLIER, FIRST, NEXT].find(value => content.includes(value));
+	};
+
+	/** The transcript the next request is built from and the saved branch, as records in order. */
+	const steps = (h: Harness) => ({
+		transcript: h.s.messages.flatMap(message => step(message) ?? []),
+		saved: h.s.sessionManager.getBranch().flatMap(entry => {
+			if (entry.type === "message") return step(entry.message) ?? [];
+			return entry.type === "custom_message" && JSON.stringify(entry.content).includes(PEER_MESSAGE) ? ["peer"] : [];
+		}),
+	});
+
+	/** The saved turn that calls the probe first. */
+	function firstCall(s: AgentSession): string {
+		const entry = s.sessionManager
+			.getBranch()
+			.find(
+				candidate =>
+					candidate.type === "message" &&
+					candidate.message.role === "assistant" &&
+					candidate.message.content.some(part => part.type === "toolCall"),
+			);
+		if (!entry) throw new Error("Expected a saved turn that calls the probe");
+		return entry.id;
+	}
+
+	/**
+	 * Starts a run with `start` whose earlier requests call the probe and whose later request waits at `gate` once it
+	 * reached the provider. Returns the run once the session saved what came before that request.
+	 */
+	async function laterRequestHeld(h: Harness, gate: SetupGate, start: () => Promise<unknown>) {
+		const running = start();
+		await gate.reached;
+		await h.s.settleInFlightMessagePersistence();
+		return { running };
+	}
+
+	// Failure mode: a branch or tree navigation while a later request of the run waits leaves the selected history without
+	// what that request answers (the prompt or the peer's message, the turn that called the probe, the probe's result),
+	// and the reply is recorded there alone: a resume and the next request show an answer to history they do not hold.
+	it.each<{
+		name: string;
+		earlier?: true;
+		turns: (gate: SetupGate) => Turn[];
+		start: (h: Harness) => Promise<unknown>;
+		edit?: (h: Harness) => Promise<unknown>;
+		chain: string[];
+	}>([
+		{
+			name: "no history edit",
+			turns: gate => [callsProbe("probe-1"), writtenThenAborted(gate), answer],
+			start: h => h.s.prompt(FIRST, PERSON),
+			chain: [FIRST, "call", "result", "reply"],
+		},
+		{
+			name: "a branch at the prompt",
+			turns: gate => [callsProbe("probe-1"), writtenThenAborted(gate), answer],
+			start: h => h.s.prompt(FIRST, PERSON),
+			edit: h => h.s.branch(userEntryId(h.s, FIRST)),
+			chain: [FIRST, "call", "result", "reply"],
+		},
+		{
+			name: "a tree navigation to the prompt",
+			turns: gate => [callsProbe("probe-1"), writtenThenAborted(gate), answer],
+			start: h => h.s.prompt(FIRST, PERSON),
+			edit: h => h.s.navigateTree(userEntryId(h.s, FIRST), {}),
+			chain: [FIRST, "call", "result", "reply"],
+		},
+		{
+			name: "a branch at the request ahead of a peer's message that woke the run",
+			earlier: true,
+			turns: gate => [answer, callsProbe("probe-1"), writtenThenAborted(gate), answer],
+			start: h => h.s.deliverIrcMessage(peerMessage("peer-wakes-chain")),
+			edit: h => h.s.branch(userEntryId(h.s, EARLIER)),
+			chain: ["peer", "call", "result", "reply"],
+		},
+		{
+			name: "a tree navigation to the run's first tool call",
+			turns: gate => [callsProbe("probe-1"), callsProbe("probe-2"), writtenThenAborted(gate), answer],
+			start: h => h.s.prompt(FIRST, PERSON),
+			edit: h => h.s.navigateTree(firstCall(h.s), {}),
+			chain: [FIRST, "call", "result", "call", "result", "reply"],
+		},
+	])("records the run's earlier records once ahead of its later reply after $name", async row => {
+		const gate = hold();
+		const h = startSession(row.turns(gate), { sessionManager: "persisted" });
+		if (row.earlier) await explicit(h.s, EARLIER);
+		const { running } = await laterRequestHeld(h, gate, () => row.start(h));
+		await row.edit?.(h);
+		gate.release();
+		await running;
+		await h.s.waitForIdle();
+		const recordedSteps = steps(h);
+		const from = h.provider.requests.length;
+		await explicit(h.s, NEXT);
+		const next = (h.provider.requests[from]?.messages ?? []).flatMap(message => step(message) ?? []);
+
+		expect({ ...recordedSteps, next }).toEqual({
+			transcript: row.chain,
+			saved: row.chain,
+			next: [...row.chain, NEXT],
+		});
+	});
+
+	/** The records a request carries, in order. */
+	const sent = (context: Context | undefined): string[] =>
+		(context?.messages ?? []).flatMap(message => step(message) ?? []);
+
+	/**
+	 * The person's FIRST calls the probe, and a branch at FIRST lands while the probe runs; the run's next request plays
+	 * `later`. Returns the run once the branch is done and the probe was let finish.
+	 */
+	async function resultAfterBranch(later: Turn) {
+		const toolStarted = Promise.withResolvers<void>();
+		const releaseTool = Promise.withResolvers<void>();
+		const tool: AgentTool = {
+			...probeTool,
+			execute: async () => {
+				toolStarted.resolve();
+				await releaseTool.promise;
+				return { content: [{ type: "text", text: "probed" }] };
+			},
+		};
+		const h = startSession([callsProbe("probe-1"), later, answer], { sessionManager: "persisted", tools: [tool] });
+		const callSaved = Promise.withResolvers<void>();
+		h.s.sessionManager.onEntryAppended = entry => {
+			if (entry.type === "message" && entry.message.role === "assistant") callSaved.resolve();
+		};
+		const running = h.s.prompt(FIRST, PERSON);
+		await toolStarted.promise;
+		await callSaved.promise;
+		h.s.sessionManager.onEntryAppended = undefined;
+		await h.s.branch(userEntryId(h.s, FIRST));
+		releaseTool.resolve();
+		return { h, running };
+	}
+
+	// Failure mode: a branch while the run's tool runs saves the tool's result alone on the branch it selected, and the
+	// reply that follows records the prompt and the call behind that result, out of order.
+	it("records the prompt, the call and its result once ahead of a reply that follows a branch while the tool ran", async () => {
+		const { h, running } = await resultAfterBranch(answer);
+		await running;
+		await h.s.waitForIdle();
+		const recordedSteps = steps(h);
+		const from = h.provider.requests.length;
+		await explicit(h.s, NEXT);
+
+		const chain = [FIRST, "call", "result", "reply"];
+		expect({ ...recordedSteps, later: sent(h.provider.requests[1]), next: sent(h.provider.requests[from]) }).toEqual({
+			transcript: chain,
+			saved: chain,
+			later: [FIRST, "call", "result"],
+			next: [...chain, NEXT],
+		});
+	});
+
+	// Failure mode: the tool's result ends after a branch while the tool ran, and an abort ends the run before any later
+	// reply: the transcript keeps that result without the call it answers, and the next request sends it as an orphan.
+	it("keeps a result that ends after a branch while the tool ran out of the history when an abort ends the run", async () => {
+		const gate = hold();
+		const { h, running } = await resultAfterBranch(writtenThenAborted(gate));
+		await gate.reached;
+		const aborting = h.s.abort();
+		gate.release();
+		await aborting;
+		await running.catch(() => undefined);
+		await h.s.waitForIdle();
+		await h.s.settleInFlightMessagePersistence();
+		const left = steps(h);
+		const from = h.provider.requests.length;
+		await explicit(h.s, NEXT);
+
+		// The aborted turn is recorded as any abort records it.
+		const withoutAborted = (records: string[]) => records.filter(record => record !== "reply");
+		expect({
+			later: sent(h.provider.requests[1]),
+			transcript: withoutAborted(left.transcript),
+			saved: withoutAborted(left.saved),
+			next: withoutAborted(sent(h.provider.requests[from])),
+		}).toEqual({ later: [FIRST, "call", "result"], transcript: [], saved: [], next: [NEXT] });
+	});
+
+	/** Holds the write of the session's next refusal report, and every save queued behind it, until `written` resolves. */
+	function holdReportWrite(h: Harness) {
+		const reportDir = h.s.sessionManager.getArtifactsDir();
+		const writing = Promise.withResolvers<void>();
+		const written = Promise.withResolvers<void>();
+		let held = false;
+		const mkdir = fs.promises.mkdir;
+		vi.spyOn(fs.promises, "mkdir").mockImplementation(async function (this: typeof fs.promises, ...args) {
+			if (args[0] === reportDir && !held) {
+				held = true;
+				writing.resolve();
+				await written.promise;
+			}
+			await mkdir.apply(this, args);
+		});
+		return { writing, written };
+	}
+
+	const DECLINED = "Request the provider declines";
+
+	/**
+	 * After an answered EARLIER and a DECLINED whose refusal report's write waits, the person's FIRST runs: its first
+	 * request calls the probe, and its reply to the next ends while every save of the run waits behind that write.
+	 */
+	async function replyWhileSavesWait() {
+		const gate = hold();
+		const h = startSession([answer, contentRefusal, callsProbe("probe-1"), writtenThenAborted(gate), answer], {
+			sessionManager: "persisted",
+			settings: { "retry.enabled": false },
+		});
+		await explicit(h.s, EARLIER);
+		const { writing, written } = holdReportWrite(h);
+		await h.s.prompt(DECLINED, PERSON);
+		await writing.promise;
+		const running = h.s.prompt(FIRST, PERSON);
+		await gate.reached;
+		const replied = Promise.withResolvers<void>();
+		const unsubscribe = h.s.subscribe(event => {
+			if (event.type === "message_end" && step(event.message) === "reply") replied.resolve();
+		});
+		gate.release();
+		await replied.promise;
+		unsubscribe();
+		return { h, written, running };
+	}
+
+	// Failure mode: the run's reply ends while an earlier save waits for its write, and a branch or tree navigation lands
+	// before the reply's own save runs: the save is dropped with the history the edit left, though the run went on into
+	// the history the edit selected, so neither the saved branch nor the transcript holds the reply or what it answers.
+	it.each<{ name: string; edit: (h: Harness) => Promise<unknown> }>([
+		{ name: "a branch", edit: h => h.s.branch(userEntryId(h.s, DECLINED)) },
+		{ name: "a tree navigation", edit: h => h.s.navigateTree(replyBefore(h.s, DECLINED), {}) },
+	])("records the reply and what it answers once when $name lands while the reply's save waits", async row => {
+		const { h, written, running } = await replyWhileSavesWait();
+		await row.edit(h);
+		written.resolve();
+		await running;
+		await h.s.waitForIdle();
+		await h.s.settleInFlightMessagePersistence();
+
+		const chain = [EARLIER, "reply", FIRST, "call", "result", "reply"];
+		expect(steps(h)).toEqual({ transcript: chain, saved: chain });
+	});
+
+	// Failure mode: the provider accepts the running prompt while a branch or tree navigation awaits, and the prompt's save
+	// waits behind an earlier write until after the edit rebuilt the transcript: the reply that ends then is recorded
+	// behind the prompt in the file, but the transcript the next request is built from lacks the prompt.
+	it.each<{ name: string; edit: (h: Harness) => Promise<unknown> }>([
+		{ name: "a branch", edit: h => h.s.branch(userEntryId(h.s, DECLINED)) },
+		{ name: "a tree navigation", edit: h => h.s.navigateTree(replyBefore(h.s, DECLINED), {}) },
+	])("shows the prompt ahead of its reply when $name rebuilds the transcript before the prompt's save", async row => {
+		const accept = hold();
+		const respond = hold();
+		const acceptedThenAnswered: Turn = async (stream, call) => {
+			await accept.wait();
+			stream.push({ type: "start", partial: text("") });
+			await respond.wait();
+			stop(stream, call);
+		};
+		const h = startSession([answer, contentRefusal, acceptedThenAnswered, answer], {
+			sessionManager: "persisted",
+			settings: { "retry.enabled": false },
+		});
+		await explicit(h.s, EARLIER);
+		const { writing, written } = holdReportWrite(h);
+		await h.s.prompt(DECLINED, PERSON);
+		await writing.promise;
+		const recordedFirst = Promise.withResolvers<void>();
+		let firstRecorded = false;
+		h.s.subscribe(event => {
+			if (event.type !== "message_end" || step(event.message) !== FIRST) return;
+			firstRecorded = true;
+			recordedFirst.resolve();
+		});
+		const running = h.s.prompt(FIRST, PERSON);
+		await accept.reached;
+		// The window this test needs: the session records the prompt only once the provider accepts its request.
+		expect(firstRecorded).toBe(false);
+		const parked = Promise.withResolvers<void>();
+		const proceed = Promise.withResolvers<void>();
+		const load = SessionSecrets.prototype.load;
+		vi.spyOn(SessionSecrets.prototype, "load").mockImplementationOnce(async function (this: SessionSecrets, ...args) {
+			parked.resolve();
+			await proceed.promise;
+			return load.apply(this, args);
+		});
+		const editing = row.edit(h);
+		await parked.promise;
+		accept.release();
+		await recordedFirst.promise;
+		proceed.resolve();
+		await editing;
+		respond.release();
+		written.resolve();
+		await running;
+		await h.s.waitForIdle();
+		await h.s.settleInFlightMessagePersistence();
+
+		const chain = [EARLIER, "reply", FIRST, "reply"];
+		expect(steps(h)).toEqual({ transcript: chain, saved: chain });
+	});
+
+	// Failure mode: a new session or a switch lands while the run's saves wait behind an earlier write, and the old
+	// conversation's records are saved into the session that replaced it.
+	it.each<{ name: string; replace: (h: Harness) => Promise<unknown> }>([
+		{ name: "a new session", replace: h => h.s.newSession() },
+		{ name: "a switch to another session", replace: async h => h.s.switchSession(await targetSessionFile()) },
+	])("keeps the run's waiting saves out of the session that $name opens", async row => {
+		const { h, written, running } = await replyWhileSavesWait();
+		await row.replace(h);
+		written.resolve();
+		await running.catch(() => undefined);
+		await h.s.waitForIdle();
+		await h.s.settleInFlightMessagePersistence();
+
+		expect(steps(h)).toEqual({ transcript: [], saved: [] });
+	});
+
+	// Failure mode: a run that records no reply to its later request records what that request answers on the branch a
+	// live branch selected.
+	it.each<{
+		name: string;
+		later: (gate: SetupGate) => Turn;
+		end: (h: Harness, gate: SetupGate) => Promise<unknown>;
+	}>([
+		{
+			name: "an abort",
+			later: writtenThenAborted,
+			end: async (h, gate) => {
+				const aborting = h.s.abort();
+				gate.release();
+				await aborting;
+			},
+		},
+		{ name: "a refusal", later: refusedAt, end: async (_h, gate) => gate.release() },
+	])("records nothing new when $name ends the later request after a branch at the prompt", async row => {
+		const gate = hold();
+		const h = startSession([callsProbe("probe-1"), row.later(gate), answer], { sessionManager: "persisted" });
+		const { running } = await laterRequestHeld(h, gate, () => h.s.prompt(FIRST, PERSON));
+		await h.s.branch(userEntryId(h.s, FIRST));
+		await row.end(h, gate);
+		await running.catch(() => undefined);
+		await h.s.waitForIdle();
+
+		const left = steps(h);
+		expect({
+			transcript: left.transcript.filter(record => record !== "reply"),
+			saved: left.saved.filter(record => record !== "reply"),
+		}).toEqual({ transcript: [], saved: [] });
+	});
+
+	// Failure mode: the refusal of the later request after a branch ends the hold, so input that arrives without authority
+	// reaches the model, or the person's next request goes out without it.
+	it("holds input for the explicit request after a refusal of the later request that follows a branch", async () => {
+		const gate = hold();
+		const h = startSession([callsProbe("probe-1"), refusedAt(gate), answer], { sessionManager: "persisted" });
+		const { running } = await laterRequestHeld(h, gate, () => h.s.prompt(FIRST, PERSON));
+		await h.s.branch(userEntryId(h.s, FIRST));
+		gate.release();
+		await running.catch(() => undefined);
+		await h.s.waitForIdle();
+		await holdInput(h.s);
+		const from = h.provider.requests.length;
+
+		await h.s.followUp(EXPLICIT, undefined, PERSON);
+		await h.s.waitForIdle();
+
+		expect(behind(h.provider.requests[from], EXPLICIT, HELD)).toEqual({ counts: [1, 1, 1, 1], behind: true });
+	});
+
+	describe("drawn live", () => {
+		/**
+		 * A session over `turns`, drawn by an InteractiveMode that follows its events. Its extension's command context
+		 * makes the live edits, so they reach the view through the extension UI's session actions, as an extension's do.
+		 */
+		async function drawnSession(turns: Turn[], options: TestSessionOptions = {}) {
+			resetSettingsForTest();
+			await Settings.init({ inMemory: true, cwd: process.cwd() });
+			onDispose(() => resetSettingsForTest());
+			const provider = new Provider(turns);
+			const test = await createExtensionSession(() => {}, {
+				tools: [probeTool],
+				sessionManager: "persisted",
+				...options,
+				agent: { streamFn: provider.stream, convertToLlm },
+				config: { sideStreamFn: provider.side },
+			});
+			const h: Harness = { ...test, s: test.session, provider };
+			initTheme();
+			const mode = new InteractiveMode(
+				h.s,
+				"test",
+				undefined,
+				undefined,
+				undefined,
+				undefined,
+				createModeTerminal().frame,
+			);
+			onDispose(() => mode.stop());
+			mode.isInitialized = true;
+			mode.eventController.subscribeToAgent();
+			await mode.initHooksAndCustomTools();
+			await mode.renderInitialMessages();
+			const runner = h.s.extensionRunner;
+			if (!runner) throw new Error("Expected the session's extension runner");
+			return { h, mode, edits: runner.createCommandContext() };
+		}
+
+		/** The run settled, and the view handled every event it sent. */
+		async function settled(h: Harness, mode: InteractiveMode): Promise<void> {
+			await h.s.waitForIdle();
+			await h.s.settleInFlightMessagePersistence();
+			await mode.eventController.runSerialized(async () => {});
+		}
+
+		/**
+		 * The view's blocks as the records they draw, in order: a user block as its prompt, the reply still streaming as
+		 * `streaming`, another reply block as `reply`, or as `call` when it shows no text (the turn only calls the probe),
+		 * the probe's card as `result` once it shows the result, else as `running`.
+		 */
+		const drawn = (mode: InteractiveMode): string[] =>
+			mode.shell.transcript.blocks().flatMap(block => {
+				const entry = mode.transcriptEntry(block);
+				const shown = blockText(block).trim();
+				if (entry?.kind === "message") return step(entry.message) ?? [];
+				if (entry?.kind === "assistant") {
+					if (block === mode.streaming?.block) return "streaming";
+					return shown ? "reply" : "call";
+				}
+				if (entry?.kind === "tool") return shown.includes("probed") ? "result" : "running";
+				return [];
+			});
+
+		// Failure mode: the run records the prompt, the call and its result again ahead of the reply that follows a live
+		// branch while the tool ran, but the view draws them below that reply as appended rows, without the tool's card,
+		// so the person sees an order the history does not hold until the transcript is drawn again.
+		it.each<{ name: string; branch: boolean; abort: boolean; chain: string[] }>([
+			{ name: "no history edit", branch: false, abort: false, chain: [FIRST, "call", "result", "reply"] },
+			{
+				name: "a branch at the prompt while the tool runs",
+				branch: true,
+				abort: false,
+				chain: [FIRST, "call", "result", "reply"],
+			},
+			{
+				name: "a branch at the prompt while the tool runs and an abort of the later request",
+				branch: true,
+				abort: true,
+				chain: ["reply"],
+			},
+		])("draws the run's records live in the transcript's order after $name", async row => {
+			const toolStarted = Promise.withResolvers<void>();
+			const releaseTool = Promise.withResolvers<void>();
+			const tool: AgentTool = {
+				...probeTool,
+				execute: async () => {
+					toolStarted.resolve();
+					await releaseTool.promise;
+					return { content: [{ type: "text", text: "probed" }] };
+				},
+			};
+			const gate = hold();
+			const { h, mode, edits } = await drawnSession([callsProbe("probe-1"), writtenThenAborted(gate), answer], {
+				tools: [tool],
+			});
+			const callSaved = Promise.withResolvers<void>();
+			h.s.sessionManager.onEntryAppended = entry => {
+				if (entry.type === "message" && entry.message.role === "assistant") callSaved.resolve();
+			};
+			const running = h.s.prompt(FIRST, PERSON);
+			await toolStarted.promise;
+			await callSaved.promise;
+			h.s.sessionManager.onEntryAppended = undefined;
+			if (row.branch) await edits.branch(userEntryId(h.s, FIRST));
+			releaseTool.resolve();
+			await gate.reached;
+			if (row.abort) {
+				const aborting = h.s.abort();
+				gate.release();
+				await aborting;
+			} else gate.release();
+			await running.catch(() => undefined);
+			await settled(h, mode);
+
+			expect({ drawn: drawn(mode), transcript: steps(h).transcript }).toEqual({
+				drawn: row.chain,
+				transcript: row.chain,
+			});
+		});
+
+		// Failure mode: a live tree navigation lands while the provider streams the running prompt's reply, before the
+		// prompt's save: the view's rebuild drops the streaming reply, and the prompt recorded again ahead of it is drawn
+		// alone, so the person never sees the reply the history holds.
+		it("draws the prompt and its reply live when a tree navigation rebuilds the transcript before the prompt's save", async () => {
+			const accept = hold();
+			const respond = hold();
+			const acceptedThenAnswered: Turn = async (stream, call) => {
+				await accept.wait();
+				stream.push({ type: "start", partial: text("") });
+				await respond.wait();
+				stop(stream, call);
+			};
+			const { h, mode, edits } = await drawnSession([answer, contentRefusal, acceptedThenAnswered, answer]);
+			await explicit(h.s, EARLIER);
+			const { writing, written } = holdReportWrite(h);
+			await h.s.prompt(DECLINED, PERSON);
+			await writing.promise;
+			const recordedFirst = Promise.withResolvers<void>();
+			const replyStarted = Promise.withResolvers<void>();
+			h.s.subscribe(event => {
+				if (event.type === "message_end" && step(event.message) === FIRST) recordedFirst.resolve();
+				if (event.type === "message_start" && event.message.role === "assistant") replyStarted.resolve();
+			});
+			const running = h.s.prompt(FIRST, PERSON);
+			await accept.reached;
+			const parked = Promise.withResolvers<void>();
+			const proceed = Promise.withResolvers<void>();
+			const load = SessionSecrets.prototype.load;
+			vi.spyOn(SessionSecrets.prototype, "load").mockImplementationOnce(async function (
+				this: SessionSecrets,
+				...args
+			) {
+				parked.resolve();
+				await proceed.promise;
+				return load.apply(this, args);
+			});
+			const editing = edits.navigateTree(replyBefore(h.s, DECLINED), {});
+			await parked.promise;
+			accept.release();
+			await recordedFirst.promise;
+			await replyStarted.promise;
+			proceed.resolve();
+			await editing;
+			await mode.eventController.runSerialized(async () => {});
+			// The streaming reply keeps its row through the navigation's rebuild, below what the transcript holds.
+			const streaming = drawn(mode);
+			respond.release();
+			written.resolve();
+			await running;
+			await settled(h, mode);
+
+			const chain = [EARLIER, "reply", FIRST, "reply"];
+			expect({ streaming, drawn: drawn(mode), transcript: steps(h).transcript }).toEqual({
+				streaming: [EARLIER, "reply", "streaming"],
+				drawn: chain,
+				transcript: chain,
+			});
+		});
 	});
 });

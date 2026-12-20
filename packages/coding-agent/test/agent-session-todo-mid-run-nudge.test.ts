@@ -1,10 +1,17 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
-import { Agent, type AsideBoundary, type AsideMessage } from "@oh-my-pi/pi-agent-core";
+import { type } from "@oh-my-pi/omptype";
+import { Agent, type AgentTool, type AsideBoundary, type AsideMessage } from "@oh-my-pi/pi-agent-core";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
-import type { CustomMessage } from "@oh-my-pi/pi-coding-agent/session/messages";
+import { convertToLlm, type CustomMessage } from "@oh-my-pi/pi-coding-agent/session/messages";
 import type { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { cfgTodoMidRunNudges } from "@oh-my-pi/pi-coding-agent/tools/settings";
-import { createTodoSession, disposeTestSessions, emitTextStop, emitToolRoundTrip } from "./helpers/t-agent-session-7";
+import {
+	createTestSession,
+	createTodoSession,
+	disposeTestSessions,
+	emitTextStop,
+	emitToolRoundTrip,
+} from "./helpers/t-agent-session-7";
 
 /**
  * Regression coverage for issue #3651: the mid-run todo nudge is a MODEL-ONLY hint (hidden custom
@@ -186,5 +193,62 @@ describe("AgentSession mid-run todo reconciliation nudge", () => {
 		emit("edit", 1);
 		expect(drainNudges()).toEqual([]);
 		expect(reminders).toEqual([1]);
+	});
+});
+
+describe("AgentSession mid-run todo nudge through the agent loop", () => {
+	afterEach(disposeTestSessions);
+
+	const writeTool: AgentTool = {
+		name: "write",
+		label: "write",
+		description: "write",
+		parameters: type({}),
+		execute: async () => ({ content: [{ type: "text", text: "written" }] }),
+	};
+	const todoTool: AgentTool = { ...writeTool, name: "todo", label: "todo", description: "todo" };
+
+	async function runEdits(edits: number) {
+		const { session, mock } = createTestSession({
+			tools: [todoTool, writeTool],
+			settings: { "todo.enabled": true, "todo.reminders": true, "todo.remindersMax": 0 },
+			responses: [
+				{
+					content: Array.from({ length: edits }, (_, i) => ({
+						type: "toolCall" as const,
+						id: `w${i}`,
+						name: "write",
+						arguments: {},
+					})),
+				},
+			],
+			mock: { handler: () => ({ content: ["done"] }) },
+			// The session's own converter, as production wires it: the Agent's default drops custom messages.
+			agent: { convertToLlm },
+		});
+		session.setTodoPhases([{ name: "Work", tasks: [{ content: "task", status: "pending" }] }]);
+		await session.prompt("Make the edits.");
+		// The nudge is the run's only custom message, which reaches the provider as developer context.
+		return mock.calls.map(call => ({
+			toolResults: call.context.messages.filter(m => m.role === "toolResult").length,
+			nudge: call.context.messages.some(m => m.role === "developer"),
+		}));
+	}
+
+	// Failure mode: the loop polls its work-boundary asides before the session has counted the turn's tool results,
+	// so the nudge misses the request right after the edits and arrives once the work is done, starting a model call
+	// on a turn that had already finished.
+	it("puts the nudge in the request right after the edits that reach the threshold, and starts no later call", async () => {
+		expect(await runEdits(THRESHOLD)).toEqual([
+			{ toolResults: 0, nudge: false },
+			{ toolResults: THRESHOLD, nudge: true },
+		]);
+	});
+
+	it("puts no nudge in any request below the threshold", async () => {
+		expect(await runEdits(THRESHOLD - 1)).toEqual([
+			{ toolResults: 0, nudge: false },
+			{ toolResults: THRESHOLD - 1, nudge: false },
+		]);
 	});
 });

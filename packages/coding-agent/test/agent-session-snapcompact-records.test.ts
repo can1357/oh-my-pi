@@ -50,7 +50,7 @@ describe("AgentSession snapcompact archive of custom messages", () => {
 		for (const message of history) {
 			if (message.role === "custom")
 				sessionManager.appendCustomMessageEntry("job-result", NOTE, false, undefined, "agent", 3);
-			else sessionManager.appendMessage(message);
+			else if (message.role === "user" || message.role === "assistant") sessionManager.appendMessage(message);
 		}
 		const session = harness.create(
 			SONNET,

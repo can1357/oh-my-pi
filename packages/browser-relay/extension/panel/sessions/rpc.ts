@@ -56,6 +56,7 @@ import type {
 	ToolExecutionEndEvent,
 	ToolExecutionStartEvent,
 	ToolExecutionUpdateEvent,
+	TranscriptRewrittenEvent,
 } from "../../../../coding-agent/src/modes/rpc/wire/rpc-wire.generated";
 import { shakeDeltaMarker } from "../../../../coding-agent/src/session/compaction/transcript-label";
 import { errorMessage, isRecord } from "@oh-my-pi/pi-utils/type-guards";
@@ -140,6 +141,7 @@ type RpcFrame =
 	| ModelChangedEvent
 	| ThinkingLevelChangedEvent
 	| QueueUpdateEvent
+	| TranscriptRewrittenEvent
 	| PromptResultEvent
 	| SessionInfoUpdateEvent
 	| ConfigUpdateEvent
@@ -694,6 +696,9 @@ export class RpcPanelSession implements PanelSession {
 			case "queue_update":
 				this.#queuedMessageCount = frame.steering.length + frame.followUp.length;
 				this.#rebuildState();
+				break;
+			case "transcript_rewritten":
+				this.#refreshEntries();
 				break;
 			case "session_info_update":
 				if (!this.#rpcState) return;

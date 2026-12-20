@@ -1,5 +1,5 @@
 import * as path from "node:path";
-import { AgentBusyError, type AgentToolResult } from "@oh-my-pi/pi-agent-core";
+import { AgentBusyError, type AgentMessage, type AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, Model } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { stripRawHttpRequestDiagnostics } from "@oh-my-pi/pi-ai/utils/http-inspector";
@@ -438,6 +438,9 @@ type ManagedSessionRecord = {
 	liveMessageProgress: { textEmitted: boolean; thoughtEmitted: boolean } | undefined;
 	toolArgsById: Map<string, unknown>;
 	openToolCallIds: Set<string>;
+	// Records whose `message_end` came while no prompt turn could deliver it (an autonomous turn, a cancelled or
+	// settled one). A `transcript_rewritten` sends no message events, so it sends those it holds then.
+	undeliveredMessages: WeakSet<AgentMessage>;
 	extensionsConfigured: boolean;
 	// Capture at registration, independently of prompt turns. Delivery opens
 	// after the bootstrap guard or a client prompt proves the session is known.
@@ -2149,6 +2152,7 @@ export class AcpAgent implements Agent {
 			liveMessageProgress: undefined,
 			toolArgsById: new Map(),
 			openToolCallIds: new Set(),
+			undeliveredMessages: new WeakSet(),
 			extensionsConfigured: false,
 			closedError: undefined,
 			pendingPromptDispatches: [],
@@ -2161,6 +2165,10 @@ export class AcpAgent implements Agent {
 	}
 
 	#handleLifetimeEvent(record: ManagedSessionRecord, event: AgentSessionEvent): void {
+		const turn = record.promptTurn;
+		if (event.type === "message_end" && (!turn || turn.settled || turn.cancelRequested)) {
+			record.undeliveredMessages.add(event.message);
+		}
 		const sessionId = record.protocolSessionId;
 		let notification: AcpLifetimeNotification;
 		if (event.type === "auto_compaction_start") {
@@ -2298,6 +2306,10 @@ export class AcpAgent implements Agent {
 		if (record.promptTurn !== promptTurn || promptTurn.settled || promptTurn.cancelRequested) {
 			return;
 		}
+		if (event.type === "transcript_rewritten") {
+			await this.#sendUndeliveredRecords(record, promptTurn);
+			return;
+		}
 
 		// Starts can be suppressed by the mapper, and providers can reuse IDs in later steps.
 		// Invalidate synchronously, before any delivery awaits, so an older end cannot erase a newer start.
@@ -2387,6 +2399,31 @@ export class AcpAgent implements Agent {
 				stopReason: outcome,
 				usage: this.#buildTurnUsage(promptTurn.usageBaseline, record.session.sessionManager.getUsageStatistics()),
 			});
+		}
+	}
+
+	/**
+	 * A transcript rewrite puts records back with no message events: send those the client never got live, each once,
+	 * appended after what it already shows rather than in their place.
+	 */
+	async #sendUndeliveredRecords(record: ManagedSessionRecord, promptTurn: PromptTurnState): Promise<void> {
+		// Taken out before any delivery awaits, so a second rewrite cannot send them again.
+		const undelivered = record.session.messages.filter(message => record.undeliveredMessages.has(message));
+		for (const message of undelivered) record.undeliveredMessages.delete(message);
+		const cwd = record.session.sessionManager.getCwd();
+		const toolCallIds = new Set<string>();
+		const toolCallArgs = new Map<string, unknown>();
+		for (const message of undelivered) {
+			for (const notification of this.#messageToReplayNotifications(
+				record.protocolSessionId,
+				message as ReplayableMessage,
+				cwd,
+				toolCallIds,
+				toolCallArgs,
+			)) {
+				if (!this.#canDeliver(record, promptTurn)) return;
+				await this.#connection.sessionUpdate(notification);
+			}
 		}
 	}
 

@@ -696,6 +696,11 @@ export class EventController {
 			queue_update: async () => {
 				this.ctx.updatePendingMessagesDisplay();
 			},
+			// Records the transcript gained or lost away from its tail come with no message events to draw them in
+			// place; the rebuild keeps the reply still streaming and the running tool cards live.
+			transcript_rewritten: async () => {
+				this.ctx.rebuildChatFromMessages();
+			},
 		} satisfies AgentSessionEventHandlers;
 	}
 

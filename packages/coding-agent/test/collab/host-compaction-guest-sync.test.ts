@@ -13,7 +13,7 @@ import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { CollabGuestLink } from "@oh-my-pi/pi-coding-agent/collab/guest";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { AgentSession, type AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { TOOL_EXECUTION_START_CUSTOM_TYPE } from "@oh-my-pi/pi-coding-agent/session/exit-diagnostics";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { tryAcquireSessionLease } from "@oh-my-pi/pi-coding-agent/session/session-storage";
@@ -48,14 +48,17 @@ afterAll(async () => {
 	await homeDir.remove().catch(() => {});
 });
 
-/** Host `hostManager` and join it from a real guest session; returns that session. */
-async function joinedGuest(hostManager: SessionManager): Promise<AgentSession> {
-	const host = await startHost(hostContext({ sessionManager: hostManager }));
+/** Host `hostManager` and join it from a real guest session; returns that session. `over` layers onto either context. */
+async function joinedGuest(
+	hostManager: SessionManager,
+	over: { host?: object; guest?: object } = {},
+): Promise<AgentSession> {
+	const host = await startHost(hostContext({ sessionManager: hostManager, ...over.host }));
 	const dir = TempDir.createSync("pi-collab-guest-sync-");
 	const manager = SessionManager.create(dir.path(), dir.path());
 	const agent = new Agent({ initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] } });
 	const session = new AgentSession({ agent, sessionManager: manager, settings: Settings.isolated(), modelRegistry });
-	const guest = new CollabGuestLink(guestContext({ sessionManager: manager, session }));
+	const guest = new CollabGuestLink(guestContext({ sessionManager: manager, session, ...over.guest }));
 	defer(async () => {
 		await guest.leave("test cleanup").catch(() => {});
 		await session.dispose().catch(() => {});
@@ -234,5 +237,46 @@ describe("collab host → guest: entries linked past entries guests never receiv
 		const session = await joinedGuest(manager);
 		await until(() => session.sessionManager.getEntry("m1") !== undefined, "guest never received m1");
 		expect(contextView(session.messages)).toEqual([{ role: "user", content: "under the cycle" }]);
+	});
+});
+
+describe("collab host → guest: a transcript the host rewrites mid-run", () => {
+	// Failure mode: a live branch on the host moves its history (no entry tells the guest), and the run then records its
+	// earlier records again on the branch the host selected: the guest's message array takes them at its tail, behind
+	// the records the host left, so its context (/dump, context estimates) is not the host's.
+	it("matches the host's context after a branch mid-run once the host rewrites its transcript", async () => {
+		let emit: ((event: AgentSessionEvent) => void) | undefined;
+		const rewritten = Promise.withResolvers<void>();
+		const {
+			manager,
+			ids: [, replyId],
+		} = seeded("earlier", "reply", "first");
+		const session = await joinedGuest(manager, {
+			host: {
+				session: {
+					subscribe: (listener: (event: AgentSessionEvent) => void) => {
+						emit = listener;
+						return () => {};
+					},
+				},
+			},
+			guest: {
+				eventController: {
+					dispatchMainEvent: async (event: AgentSessionEvent) => {
+						if (event.type === "transcript_rewritten") rewritten.resolve();
+					},
+				},
+			},
+		});
+		await until(() => session.messages.length === 3, "snapshot never replicated");
+		manager.branch(replyId);
+		manager.appendMessage({ role: "user", content: "first", timestamp: 0 });
+		const lastId = manager.appendMessage(createAssistantMessage("reply"));
+		await until(() => session.sessionManager.getEntry(lastId) !== undefined, "guest never received the last entry");
+		if (!emit) throw new Error("Expected the host to follow its session's events");
+		emit({ type: "transcript_rewritten" });
+		await rewritten.promise;
+
+		expect(contextView(session.messages)).toEqual(contextView(manager.buildSessionContext().messages));
 	});
 });

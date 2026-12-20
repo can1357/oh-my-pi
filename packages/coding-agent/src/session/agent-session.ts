@@ -1247,6 +1247,46 @@ type PersistedAssistantMessage = AssistantMessage & { [kPersistedSessionEntryId]
 /** A held record's identity: its session entry id once recorded, else the message itself. */
 type HeldRecordKey = string | AgentMessage;
 
+/** A model loop's own records, in the order it made them: see {@link AgentSession} `#runChain`. */
+interface RunChain {
+	readonly records: AgentMessage[];
+	/** The prompt generation under which the selected branch was last seen holding every record. */
+	verified: number | undefined;
+	/**
+	 * The latest history rebuild the transcript was checked against for the chain: a record that ended before a rebuild
+	 * and was saved after it is missing from the rebuilt transcript, whenever the reply that answers it ends.
+	 */
+	shown: HistoryRebuild | undefined;
+}
+
+/** A branch's or tree navigation's rebuild of the transcript: the leaf it showed the history through. */
+interface HistoryRebuild {
+	readonly leaf: string | null;
+}
+
+/** A reply or tool result of a model loop as it ended: its place in the loop's {@link RunChain}. */
+interface RunChainPlace {
+	readonly chain: RunChain;
+	readonly index: number;
+	/** The prompt generation net of history moves when it ended: see {@link AgentSession} `#recordGeneration`. */
+	readonly generation: number;
+	/** The latest history rebuild when it ended. */
+	readonly rebuild: HistoryRebuild | undefined;
+}
+
+/**
+ * One-run instructions never return from persisted history: prewalk nudges are consumed once, plan and Vibe context are
+ * rebuilt only while active.
+ */
+function isOneRunInstruction(message: AgentMessage): boolean {
+	return (
+		(message.role === "custom" || message.role === "hookMessage") &&
+		(isPrewalkPlanNudge(message) ||
+			message.customType === VIBE_MODE_CONTEXT_MESSAGE_TYPE ||
+			message.customType === PLAN_MODE_CONTEXT_MESSAGE_TYPE)
+	);
+}
+
 const INTERRUPTED_THINKING_MIN_CHARS = 60;
 const SESSION_CWD_CHANGE_REJECTED = Symbol("sessionCwdChangeRejected");
 
@@ -1667,11 +1707,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	#unacceptedPromptInput: ReadonlySet<AgentMessage> = new Set();
 	/**
-	 * The run's direct input an accepted request carried, in request order, until that request's reply takes it
-	 * ({@link #takeAnsweredInput}): wherever the history moved since, the reply is recorded behind it
-	 * ({@link #recordAnsweredInput}).
+	 * The live model loop's own records, in order: the input its accepted requests carried, and its replies and tool
+	 * results as they end. A live branch or tree navigation may move the history off them; a reply of the loop then
+	 * records those the selected branch lacks ahead of itself ({@link #recordInRunChain}).
 	 */
-	#answeredInput: readonly AgentMessage[] = [];
+	#runChain: RunChain | undefined;
 	/**
 	 * Held next-turn messages and background deliveries a request carries as additions ({@link #takeHeldAdditions}),
 	 * until it is accepted: `commit` settles a delivery's entries, `restore` puts the message back where it was held.
@@ -1753,6 +1793,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** A refused plan waits for the user's feedback: no `ask`/`propose` reminder until their next turn. */
 	#planDecisionAwaitsUser = false;
 	readonly #todo: TodoTracker;
+	/** Tool results the mid-run todo counter has taken, so the turn-end hook and the agent's event count each once. */
+	readonly #todoCountedResults = new WeakSet<AgentMessage>();
 	readonly #scheduledPrompts: PromptScheduler;
 	/** Set while a collab guest mirrors this session ({@link setCollabReplica}). */
 	#collabReplica = false;
@@ -2066,6 +2108,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#promptGeneration = 0;
 	// abort() can finish in a message_end listener before queued settle work runs.
 	#activeAgentPromptGeneration = this.#promptGeneration;
+	/**
+	 * The {@link #promptGeneration} bumps a branch or tree navigation made: those move the history a live loop records
+	 * into and replace no conversation, unlike every other bump (an abort, a new session, a switch).
+	 */
+	#historyMoves = 0;
+	/** The latest transcript rebuild of a branch or tree navigation. */
+	#historyRebuild: HistoryRebuild | undefined;
 	/** Bumped by newSession()/switchSession() at the same point they clear the pending IRC/aside
 	 *  queue (restored on a rolled-back switchSession()). A message-queueing call that spans an
 	 *  await (image normalization) captures this before the await and checks
@@ -3395,6 +3444,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				const result = this.#bash.withBranchTransition(operation);
 				// The cut branch may hold the live preset's entry: record it where the session now continues.
 				this.#recordModelPreset();
+				this.#keepRunChainOnSelectedBranch();
 				return result;
 			},
 			preciseModeEnabled: () => this.#preciseModeState?.enabled === true,
@@ -3539,6 +3589,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.agent.setOnTurnEnd(async (messages, signal, context) => {
 			// Detached: a memory release must never hold up the loop.
 			void this.#pythonMemory.onTurnEnd();
+			// The loop polls its work-boundary asides right after this hook, before the agent has emitted these results'
+			// events: the mid-run todo nudge must see them counted by then.
+			for (const result of context?.toolResults ?? []) this.#countTodoResult(result);
 			if (signal?.aborted) return;
 			const rewindReport = this.#extractRewindReport(messages);
 			if (rewindReport) {
@@ -6088,11 +6141,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#queueMessageEndPersistence(
 		message: AgentMessage,
 		promptGeneration: number,
-		answered: readonly AgentMessage[] | undefined,
+		place: RunChainPlace | undefined,
 	): Promise<void> {
 		const key = sessionMessagePersistenceKey(message);
 		const pending = this.#messageEndPersistenceTail
-			.then(() => this.#persistMessageEnd(message, promptGeneration, answered))
+			.then(() => this.#persistMessageEnd(message, promptGeneration, place))
 			.finally(() => {
 				if (key !== undefined && this.#pendingMessageEndPersistence.get(key) === pending) {
 					this.#pendingMessageEndPersistence.delete(key);
@@ -6288,7 +6341,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				? lastAssistant.content.flatMap(block => (block.type === "toolCall" ? [block.id] : []))
 				: [],
 		);
-		// A save can rewrite the transcript (answered input goes in ahead of its reply): walk what ended here.
+		// A save can rewrite the transcript (a loop's earlier records go in ahead of its reply): walk what ended here.
 		for (const message of messages.slice(start)) {
 			if (message.role === "toolResult") {
 				if (!knownCalls.has(message.toolCallId)) continue;
@@ -6299,7 +6352,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				if (sessionEntryIdOf(message) === undefined) this.#persistCustomMessage(message);
 				continue;
 			}
-			await this.#persistMessageEnd(message, this.#promptGeneration, this.#takeAnsweredInput(message));
+			await this.#persistMessageEnd(message, this.#promptGeneration, this.#placeInRunChain(message));
 			if (message.role === "assistant" && this.#onSelectedBranch(message)) {
 				for (const block of message.content) if (block.type === "toolCall") knownCalls.add(block.id);
 			}
@@ -6334,14 +6387,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		};
 	}
 
-	async #persistMessageEnd(
-		message: AgentMessage,
-		promptGeneration: number,
-		answered?: readonly AgentMessage[],
-	): Promise<void> {
-		// Session transitions may replace the transcript before a queued commit
-		// runs. Never append the previous conversation to the replacement session.
-		if (this.#promptGeneration !== promptGeneration) {
+	async #persistMessageEnd(message: AgentMessage, promptGeneration: number, place?: RunChainPlace): Promise<void> {
+		// Session transitions may replace the transcript before a queued commit runs: never append the previous
+		// conversation to the replacement session. A branch or tree navigation replaces none, so a loop's reply or tool
+		// result is still recorded where the move left the history, behind what it answers.
+		if (this.#promptGeneration !== promptGeneration && this.#recordGeneration() !== place?.generation) {
+			// What is dropped may be the live loop's input: its next reply looks for it on the selected branch again.
+			if (this.#runChain) this.#runChain.verified = undefined;
 			// The message has already left the agent queue. If it was a deferred TTSR
 			// delivery, queue cleanup cannot clear its reservation.
 			if (message.role === "custom" && message.customType === "ttsr-injection") {
@@ -6362,18 +6414,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			await this.#saveRefusalReport(message);
 			return;
 		}
-		if (answered) await this.#recordAnsweredInput(message, answered, promptGeneration);
-		this.#persistSessionMessageIfMissing(message);
+		if (place) this.#recordInRunChain(message, place);
+		else this.#persistSessionMessageIfMissing(message);
+	}
+
+	/** {@link #promptGeneration} net of {@link #historyMoves}: what a loop's queued reply or tool result must still match. */
+	#recordGeneration(): number {
+		return this.#promptGeneration - this.#historyMoves;
 	}
 
 	#persistCustomMessage(message: CustomMessage | HookMessage): void {
-		// One-run instructions must not return from persisted history: prewalk
-		// nudges are consumed once; plan and Vibe context are rebuilt only while active.
-		if (
-			!isPrewalkPlanNudge(message) &&
-			message.customType !== VIBE_MODE_CONTEXT_MESSAGE_TYPE &&
-			message.customType !== PLAN_MODE_CONTEXT_MESSAGE_TYPE
-		) {
+		if (!isOneRunInstruction(message)) {
 			const entryId = this.sessionManager.appendCustomMessageEntry(
 				message.customType,
 				message.content,
@@ -6395,52 +6446,137 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 	}
 
-	/** The run's input `message` answers, when it is the reply to the accepted request that carried that input. */
-	#takeAnsweredInput(message: AgentMessage): readonly AgentMessage[] | undefined {
-		if (
-			this.#answeredInput.length === 0 ||
-			message.role !== "assistant" ||
-			message.stopReason === "aborted" ||
-			message.stopReason === "error"
-		) {
+	/** Places `message` in the live loop's chain when it is a reply or a tool result the loop records. */
+	#placeInRunChain(message: AgentMessage): RunChainPlace | undefined {
+		const chain = this.#runChain;
+		if (!chain) return undefined;
+		if (message.role === "assistant") {
+			if (
+				message.stopReason === "aborted" ||
+				message.stopReason === "error" ||
+				this.#recovery.isClassifierRefusal(message)
+			) {
+				return undefined;
+			}
+		} else if (message.role !== "toolResult") {
 			return undefined;
 		}
-		const answered = this.#answeredInput;
-		this.#answeredInput = [];
-		return answered;
+		chain.records.push(message);
+		return {
+			chain,
+			index: chain.records.length - 1,
+			generation: this.#recordGeneration(),
+			rebuild: this.#historyRebuild,
+		};
 	}
 
 	/**
-	 * Records `answered`, the run's input that `reply` answers, once and ahead of the reply, where the branch the reply is
-	 * recorded on lacks it: a live tree navigation or branch moved the history off the run's prompt, before or after the
-	 * provider accepted its request. The transcript then holds that input ahead of the reply too, with the message events
-	 * that show it: the agent appended the reply before the session saw it, and a navigation that rebuilt the transcript
-	 * before the reply's save left out both.
+	 * Records `record`, a reply or tool result of a loop, behind the loop's earlier records. Where the history may have
+	 * moved since the selected branch was last seen holding them all (a live branch or tree navigation, a dropped save,
+	 * input accepted after it was recorded), those the branch lacks are recorded first, once and in order. A tool result
+	 * leaves them, and itself, to the loop's next reply and stays out of the transcript until then, so a loop that ends
+	 * without one adds nothing to the history the move selected and no later request carries the result without its call.
+	 * The transcript then holds them in that order too: a move that rebuilt it before their saves left them out, and with
+	 * them a record that ended before that rebuild. Each change to the transcript here sends one `transcript_rewritten`,
+	 * and no message events, since views would draw those records at its tail.
 	 */
-	async #recordAnsweredInput(
-		reply: AgentMessage,
-		answered: readonly AgentMessage[],
-		promptGeneration: number,
-	): Promise<void> {
-		// Every input event of the request came before its reply, so each input's save already ran or was dropped.
-		const missing = answered.filter(input => !this.#onSelectedBranch(input));
-		if (missing.length === 0 && this.agent.state.messages.lastIndexOf(reply) >= 0) return;
-		for (const input of missing) await this.#persistMessageEnd(input, promptGeneration);
+	#recordInRunChain(record: AgentMessage, { chain, index, rebuild }: RunChainPlace): void {
+		const recorded: number[] = [];
+		if (chain.verified !== this.#promptGeneration) {
+			const missing = this.#offSelectedBranch(chain.records, index).filter(
+				at => !isOneRunInstruction(chain.records[at]),
+			);
+			if (record.role === "toolResult" && missing.length > 0) {
+				// The loop builds its next request from its own context, which keeps the result.
+				const messages = this.agent.state.messages;
+				const at = messages.lastIndexOf(record);
+				if (at >= 0) {
+					this.agent.replaceMessages(messages.toSpliced(at, 1));
+					void this.#emitSessionEvent({ type: "transcript_rewritten" });
+				}
+				return;
+			}
+			for (const at of missing) {
+				const earlier = chain.records[at];
+				if (earlier.role === "custom" || earlier.role === "hookMessage") this.#persistCustomMessage(earlier);
+				else this.#persistSessionMessageIfMissing(earlier);
+				if (sessionEntryIdOf(earlier) === this.sessionManager.getLeafId()) recorded.push(at);
+			}
+			chain.verified = this.#promptGeneration;
+		}
+		this.#persistSessionMessageIfMissing(record);
+		const rebuilt = rebuild !== this.#historyRebuild || chain.shown !== this.#historyRebuild;
+		chain.shown = this.#historyRebuild;
+		if (recorded.length === 0 && !rebuilt) return;
 		const messages = this.agent.state.messages;
 		const shown = new Set(messages.map(message => this.#heldRecordKey(message)));
-		// Input the session never saves (one-run instructions) stays out of the transcript too.
-		const unshown = answered.filter(input => !shown.has(this.#heldRecordKey(input)) && this.#onSelectedBranch(input));
-		// The reply itself, or a copy rebuilt from its saved entry (a mid-run compaction saves it).
-		const replyKey = this.#heldRecordKey(reply);
-		const at = messages.findLastIndex(message => this.#heldRecordKey(message) === replyKey);
-		if (unshown.length === 0 && at >= 0) return;
-		this.agent.replaceMessages(
-			at >= 0 ? [...messages.slice(0, at), ...unshown, ...messages.slice(at)] : [...messages, ...unshown, reply],
-		);
-		for (const input of unshown) {
-			void this.#emitSessionEvent({ type: "message_start", message: input });
-			void this.#emitSessionEvent({ type: "message_end", message: input });
+		const since = rebuilt ? this.#entriesSinceHistoryRebuild() : new Set<string>();
+		const unshown: number[] = [];
+		for (let at = 0; at < index; at++) {
+			const earlier = chain.records[at];
+			if (shown.has(this.#heldRecordKey(earlier))) continue;
+			const entryId = sessionEntryIdOf(earlier);
+			if (recorded.includes(at) || (entryId !== undefined && since.has(entryId))) unshown.push(at);
 		}
+		const recordUnshown = !shown.has(this.#heldRecordKey(record)) && this.#onSelectedBranch(record);
+		if (unshown.length === 0 && !recordUnshown) return;
+		const order = new Map(chain.records.map((message, at) => [this.#heldRecordKey(message), at]));
+		const transcript = [...messages];
+		for (const at of recordUnshown ? [...unshown, index] : unshown) {
+			const later = transcript.findIndex(message => (order.get(this.#heldRecordKey(message)) ?? -1) > at);
+			transcript.splice(later < 0 ? transcript.length : later, 0, chain.records[at]);
+		}
+		this.agent.replaceMessages(transcript);
+		void this.#emitSessionEvent({ type: "transcript_rewritten" });
+	}
+
+	/**
+	 * Entry ids the selected branch gained after the latest history rebuild showed it, which the rebuilt transcript lacks;
+	 * none once the branch moved off the point that rebuild showed.
+	 */
+	#entriesSinceHistoryRebuild(): Set<string> {
+		const since = new Set<string>();
+		const rebuild = this.#historyRebuild;
+		if (!rebuild) return since;
+		let id = this.sessionManager.getLeafId();
+		while (id !== null && id !== rebuild.leaf) {
+			since.add(id);
+			id = this.sessionManager.getEntry(id)?.parentId ?? null;
+		}
+		if (id !== rebuild.leaf) since.clear();
+		return since;
+	}
+
+	/** Indexes of `records` before `end` whose session entries the selected branch lacks, from one walk up from its leaf. */
+	#offSelectedBranch(records: readonly AgentMessage[], end: number): number[] {
+		const off: number[] = [];
+		const pending = new Map<string, number>();
+		for (let at = 0; at < end; at++) {
+			const entryId = sessionEntryIdOf(records[at]);
+			// A message whose save found an equal one already on the branch keeps no entry of its own.
+			if (entryId !== undefined) pending.set(entryId, at);
+			else if (!this.#sessionMessageAlreadyPersisted(records[at])) off.push(at);
+		}
+		for (
+			let id = this.sessionManager.getLeafId();
+			id !== null && pending.size > 0;
+			id = this.sessionManager.getEntry(id)?.parentId ?? null
+		) {
+			pending.delete(id);
+		}
+		return [...off, ...pending.values()].sort((left, right) => left - right);
+	}
+
+	/** A cut of the live loop's history (a rewind, a discarded turn) leaves what it cut behind: no reply records it again. */
+	#keepRunChainOnSelectedBranch(): void {
+		const chain = this.#runChain;
+		if (!chain) return;
+		const off = new Set(this.#offSelectedBranch(chain.records, chain.records.length));
+		this.#runChain = {
+			records: chain.records.filter((_, at) => !off.has(at)),
+			verified: this.#promptGeneration,
+			shown: chain.shown,
+		};
 	}
 
 	/** Whether the session entry `message` was recorded as lies on the selected branch. */
@@ -6632,6 +6768,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
+	 * Steps the mid-run todo counter for `result` once. Keyed on the tool result (not the assistant's tool call) so
+	 * planned-but-aborted or permission-denied calls never count; only successful mutating tools tick, since read-only
+	 * exploration is not progress an agent could mark done.
+	 */
+	#countTodoResult(result: ToolResultMessage): void {
+		if (this.#todoCountedResults.has(result)) return;
+		this.#todoCountedResults.add(result);
+		this.#todo.onToolResult(result.toolName, result.isError);
+	}
+
+	/**
 	 * Synchronous bookkeeping for an agent event, run by {@link #processAgentEvent} before its first await.
 	 * Returns the hidden thinking a user interrupt demoted off an assistant `message_end`, to persist.
 	 */
@@ -6651,7 +6798,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			for (const [message, notice] of this.#pendingNotices) if (notice.run) this.#settlePendingNotice(message);
 			this.#runAuthority = false;
 			this.#requestAuthority = false;
-			this.#answeredInput = [];
+			this.#runChain = undefined;
 		}
 		// A fresh run supersedes the previously settled (and pruned) refusal
 		// turn: state-based lookups take over again.
@@ -6671,26 +6818,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (this.#loopEnd) this.#pauseLoop(this.#loopEnd);
 			this.#loopEnd = undefined;
 			this.#openRun();
+			this.#runChain = { records: [], verified: this.#promptGeneration, shown: this.#historyRebuild };
 			this.#runEpoch++;
 			this.#maintenance.noteTurnStarted();
 		}
 		// This must happen before event fan-out awaits: streamed tool-call deltas
 		// can otherwise queue validation that a delayed turn-start reset erases.
 		if (event.type === "turn_start") this.#streamingEditGuard.reset();
-		// Step the mid-run todo counter synchronously, BEFORE any await in this
-		// handler. The agent loop's next-turn `getAsideMessages` poll can run
-		// before queued microtasks drain, so `#takeMidRunTodoNudge` MUST see the
-		// freshest counter — otherwise a turn that just invoked `todo` could
-		// trip a spurious nudge against stale state, and a turn that just hit
-		// the threshold could fail to nudge until a later turn (issue #3651).
-		// Pure in-memory math — no ordering requirement vs persistence or
-		// session-event fan-out. Keyed on toolResult (not the assistant toolCall
-		// turn) so planned-but-aborted or permission-denied calls never count,
-		// and only successful mutating tools tick — read-only exploration is
-		// not progress an agent could mark done.
-		if (event.type === "message_end" && event.message.role === "toolResult") {
-			this.#todo.onToolResult(event.message.toolName, event.message.isError);
-		}
+		// Count a tool result the turn-end hook did not see (issue #3651), BEFORE any await in this handler: a stale count
+		// could trip a spurious nudge after a `todo` call, or miss the threshold until a later turn.
+		if (event.type === "message_end" && event.message.role === "toolResult") this.#countTodoResult(event.message);
 		// Track the settled assistant turn synchronously as well: agent_end
 		// maintenance reads `#lastAssistantMessage`, and when a turn's events all
 		// land in one tick its handler can run before this handler's post-emit
@@ -6867,7 +7004,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				? this.#queueMessageEndPersistence(
 						event.message,
 						eventPromptGeneration,
-						this.#takeAnsweredInput(event.message),
+						this.#placeInRunChain(event.message),
 					)
 				: undefined;
 
@@ -9269,6 +9406,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (disconnectGeneration !== undefined && disconnectGeneration !== this.#agentDisconnectGeneration) return;
 		if (this.#unsubscribeAgent) return; // Already connected
 		this.#disconnectedMessageCount = undefined;
+		// The loop the disconnect cut off ended unseen: its records leave the run chain.
+		this.#runChain = undefined;
 		this.#unsubscribeAgent = this.agent.subscribe(this.#handleAgentEvent);
 		this.#unsubscribeQueueChange = this.agent.onQueueChange(() => this.#handleAgentQueueChange());
 		this.#wakeQueueDrainWaiters();
@@ -10460,7 +10599,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			const unaccepted = new Set(this.#unacceptedPromptInput);
 			const answered = messages.filter(message => unaccepted.delete(message));
 			this.#unacceptedPromptInput = unaccepted;
-			if (answered.length > 0) this.#answeredInput = answered;
+			if (answered.length > 0 && this.#runChain) {
+				this.#runChain.records.push(...answered);
+				// Recorded before its request was accepted, the input may have left the selected branch since.
+				this.#runChain.verified = undefined;
+			}
 		}
 		const deferredOwner = live ? undefined : this.#deferredOwner;
 		const deferring = live ? this.#hold.carrierGeneration(messages, carried) : undefined;
@@ -18644,6 +18787,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			activeMessages.splice(0, activeMessages.length, ...sessionContext.messages);
 		}
 		this.replaceMessagesFromSessionContext(activeMessages ?? sessionContext.messages);
+		this.#keepRunChainOnSelectedBranch();
 		this.#advisors.resetSessionState({ preserveCost: true });
 		this.#todo.syncFromBranch();
 		this.#syncBranchRegistries();
@@ -20561,6 +20705,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				// A prompt admitted during the drain awaits above belongs to the history
 				// being replaced; the generation bump drops its pending setup.
 				this.#promptGeneration++;
+				this.#historyMoves++;
 				if (!leafId) {
 					const title = this.sessionManager.getSessionName();
 					const titleSource = this.sessionManager.titleSource;
@@ -20622,6 +20767,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// before they are applied: a record saved while it ran is in the new file.
 			const sessionContext = this.buildDisplaySessionContext();
 			if (!skipConversationRestore) {
+				this.#historyRebuild = { leaf: this.sessionManager.getLeafId() };
 				this.replaceMessagesFromSessionContext(sessionContext.messages);
 				this.#restartHeads();
 				this.#advisors.resetSessionState();
@@ -21029,6 +21175,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// All cancellation/no-op exits are behind us. Invalidate prompt setup
 		// admitted on the abandoned branch before committing any tree changes.
 		this.#promptGeneration++;
+		this.#historyMoves++;
 		this.#maintenance.cancelSpeculation();
 		this.#maintenance.resetColdCompactionState();
 
@@ -21122,6 +21269,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			model: this.model,
 			retainedMessageTokenBudget: cfgCompactionV2RetainedMessageBudget.get(this.settings),
 		});
+		this.#historyRebuild = { leaf: this.sessionManager.getLeafId() };
 		const displayContext = this.#withEvalStateContext(stateContext);
 		// Re-seed the announced mounts from the retained branch, so the next mount delta is
 		// measured against what this branch's model was told. Eval prelude calls stay: their

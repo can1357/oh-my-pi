@@ -174,7 +174,7 @@ const savedLabels = (h: Harness): string[] => labels(h.session.sessionManager.bu
 function entryHolding(h: Harness, text: string): string {
 	const entry = h.session.sessionManager
 		.getBranch()
-		.find(candidate => candidate.type === "message" && JSON.stringify(candidate.message.content).includes(text));
+		.find(candidate => candidate.type === "message" && JSON.stringify(candidate.message).includes(text));
 	if (!entry) throw new Error(`Expected a saved message holding ${text}`);
 	return entry.id;
 }
