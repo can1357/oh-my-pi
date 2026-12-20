@@ -891,8 +891,14 @@ export class Reconciler {
 		if (rec.kind === "md") {
 			// The extension link schemes whose clicks route back here (Tern sends them as `link` actions),
 			// unless the node names its own (a thought's `links: []`, which the terminal routes none of either).
+			// While none route here, a node's own `links` stay home too: an older Tern has no use for them.
 			const links = routedLinkSchemes();
-			if (links.length > 0 && raw.links === undefined) raw = { ...raw, links };
+			if (links.length > 0) {
+				if (raw.links === undefined) raw = { ...raw, links };
+			} else if ("links" in raw) {
+				const { links: _links, ...rest } = raw;
+				raw = rest;
+			}
 			if ("prepared" in raw) {
 				// Nor does an `md`'s note that its streaming text is final as given.
 				const { prepared, ...rest } = raw;
@@ -1333,16 +1339,19 @@ export class Reconciler {
 		};
 		drop(rec);
 		const root = rec.node!;
+		let md = false;
 		const read = (node: UiNode): void => {
+			if (node.kind === "md") md = true;
 			node.props();
 			for (const child of node.children()) read(child);
 		};
 		rec.stop = createRoot(dispose => {
 			let first = true;
 			effect(() => {
-				// The routed link schemes reach its `md`s (`#sentProps`).
-				routedLinkSchemes();
+				md = false;
 				read(root);
+				// The routed link schemes reach its `md`s (`#sentProps`); a block without one ignores them.
+				if (md) routedLinkSchemes();
 				if (first) first = false;
 				else this.#markDirty(rec);
 			});

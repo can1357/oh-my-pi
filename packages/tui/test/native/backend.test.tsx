@@ -1167,6 +1167,8 @@ describe("native pacing and transport", () => {
 			expect(acts).toEqual(["link"]);
 			h.run(() => setLinkSchemes([]));
 			expect(h.doc().nodes.get("main/reply/text")?.p.links).toBeUndefined();
+			// Nothing routed: a node's own `links` are not sent either.
+			expect(h.doc().nodes.get("main/reply/thought")?.p.links).toBeUndefined();
 		} finally {
 			setLinkSchemes([]);
 		}
