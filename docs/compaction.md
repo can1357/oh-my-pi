@@ -397,7 +397,7 @@ When `compaction.handoffSaveToDisk` is enabled, an **automatically triggered** h
 
 ### Number check
 
-With `compaction.numberCheck` enabled (default `false`), every locally generated summary (each folded window and the split-turn prefix) and every handoff document is checked for numbers its writer was never shown. The check is ported from nace-ai/intern (Apache-2.0).
+With `compaction.numberCheck` enabled (default `false`), every locally generated summary (each folded window and the split-turn prefix) and every handoff document is checked for numbers its writer was never shown. The check is based on the approach in nace-ai/intern.
 
 1. Numbers are extracted from the summary as standalone tokens: integers, decimals, negative values (`-12`), thousands-grouped values (`1,234.5`), packed lists (`12,13`), dotted versions (`18.20.2`), and numbers with one unit suffix (`88.4%`, `73.25s`, `4KB`, `3x`). Digits inside an identifier are not numbers the summary states and are never checked: `base64url`, `IPv6`, `HTTP/2`, `claude-sonnet-4-5`, `oauth2.ts` and commit hashes stay as written, and a hyphen inside a word or range (`7-9`) is not a sign. Fenced code blocks and inline code spans are skipped, and so are a list item's own number at the start of a line (`2. step`, `3) step`) and a heading's section number (`## 2. Next`, `### 1.2 Scope`).
 2. Each number is compared by value and sign (`1,234.50` equals `1234.5`; `12` does not equal `-12`) with every number in the request the writer received: system prompt, tool descriptions and parameter schemas, message text, reasoning, tool-call arguments and tool results. A packed list such as `12,13` counts as seen only when one list in the input holds every item.

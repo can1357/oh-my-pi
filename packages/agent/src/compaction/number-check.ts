@@ -8,7 +8,7 @@
  * the input the summarizer was sent, names the unseen ones back to the writer
  * once in the same request fork, and blanks any still unseen to `?`.
  *
- * Ported from nace-ai/intern (Apache-2.0), `context.py`.
+ * Based on the approach in nace-ai/intern.
  */
 import type { Context, Message } from "@oh-my-pi/pi-ai";
 import { logger, prompt } from "@oh-my-pi/pi-utils";
