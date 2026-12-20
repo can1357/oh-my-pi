@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added the `dark-ink`, `dark-moss`, `dark-moonstone` and `dark-vellum` built-in themes: white ink on a black canvas, pale mint on deep evergreen, cool white on blue-black slate, and warm ivory on a near-black page. Each keeps color for status, diffs and syntax and draws everything else in neutral or tinted inks.
+
 ## [19.8.5] - 2026-12-20
 
 ### Changed
