@@ -1,4 +1,4 @@
-import { FuzzyQuery, FuzzyText } from "../../utils/fuzzy";
+import { type FuzzyFilterResult, FuzzyQuery, FuzzyText } from "../../utils/fuzzy";
 import { type Extension } from "./types";
 
 /** Searchable fields an extension's cached {@link FuzzyText} was built from. */
@@ -45,25 +45,30 @@ function extensionSearchText(ext: Extension): FuzzyText {
 	return text;
 }
 
-/**
- * Apply fuzzy filter to extensions.
- */
+/** Rank matching extensions by fuzzy relevance; a blank query leaves inventory order intact. */
 export function applyFilter(extensions: Extension[], query: string): Extension[] {
-	if (!query.trim()) {
+	query = query.trim();
+	if (!query) {
 		return extensions;
 	}
 
 	const tokens = query
 		.toLowerCase()
 		.split(/\s+/)
-		.filter(Boolean)
 		.map(token => new FuzzyQuery(token));
-	if (tokens.length === 0) {
-		return extensions;
+
+	const results: FuzzyFilterResult<Extension>[] = [];
+	extensions: for (const item of extensions) {
+		const searchable = extensionSearchText(item);
+		let score = 0;
+		for (const token of tokens) {
+			const match = token.match(searchable);
+			if (!match.matches) continue extensions;
+			score += match.score;
+		}
+		results.push({ item, score });
 	}
 
-	return extensions.filter(ext => {
-		const searchable = extensionSearchText(ext);
-		return tokens.every(token => token.match(searchable).matches);
-	});
+	results.sort((a, b) => a.score - b.score);
+	return results.map(result => result.item);
 }

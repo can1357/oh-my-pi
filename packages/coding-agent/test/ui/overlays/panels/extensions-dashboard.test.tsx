@@ -1,4 +1,5 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
+import { expect, it } from "bun:test";
 import { signal, type UiEvent } from "@oh-my-pi/pi-tui";
 import { corpusEnvironment } from "@oh-my-pi/pi-tui/testing/corpus";
 import type { ExtensionDashboardRuntime } from "../../../../src/extensibility/inventory/extension-dashboard";
@@ -277,6 +278,38 @@ const settle = async () => {
 };
 
 // ─── List ───────────────────────────────────────────────────────────────────
+
+it("puts direct skill-name matches ahead of weaker search hits", () => {
+	const items = [
+		{ name: "1password-cli-linux-integration", description: "Use a terminal" },
+		{ name: "android-apk-device-smoke", description: "Check an Android package" },
+		{ name: "apk-blackbox-spec", description: "Inspect an Android package" },
+	].map(
+		({ name, description }): Extension => ({
+			id: `skill:${name}`,
+			kind: "skill",
+			name,
+			displayName: name,
+			description,
+			path: `/skills/${name}/SKILL.md`,
+			source: src(),
+			state: "active",
+			raw: null,
+		}),
+	);
+	const list = new ExtensionListModel(items);
+	const visibleNames = () => list.rows.flatMap(row => (row.type === "extension" ? [row.item.name] : []));
+
+	list.setSearchQuery("apk");
+	expect(visibleNames()).toEqual(["apk-blackbox-spec", "android-apk-device-smoke", "1password-cli-linux-integration"]);
+	expect(list.selectedExtension()?.name).toBe("apk-blackbox-spec");
+
+	list.setSearchQuery("apk smoke");
+	expect(visibleNames()).toEqual(["android-apk-device-smoke"]);
+
+	list.clearSearch();
+	expect(visibleNames()).toEqual(items.map(item => item.name));
+});
 
 function mountList(caseName: string): Mounted {
 	const setups: Record<string, [string | null, number | undefined]> = {
