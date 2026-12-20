@@ -14,9 +14,8 @@ use std::{
 	hash::{BuildHasher, RandomState},
 	path::{Path, PathBuf},
 	sync::{
-		Arc, LazyLock, OnceLock, Weak,
+		Arc, OnceLock, Weak,
 		atomic::{AtomicBool, AtomicU64, Ordering},
-		mpsc,
 	},
 	time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -57,7 +56,7 @@ use crate::{
 	VoiceResult,
 	audio::{
 		CaptureOptions, CaptureStream, DepthTarget, JitterReserve, PlaybackOptions, PlaybackState,
-		PlaybackStream, PlaybackWriter,
+		PlaybackStream, PlaybackWriter, open_capture,
 	},
 	dump::{SampleSource, SampleTap, WavDump, sample_channel},
 	processing::PROCESSING_SAMPLE_RATE,
@@ -555,14 +554,22 @@ impl LivePeerCore {
 		// holds input `AudioQueueStart` behind an unanswered microphone
 		// permission prompt, starting (or stopping on cancel) a playback
 		// AudioQueue synchronously blocks the tokio worker thread and prevents
-		// `close()` from cancelling startup.
+		// `close()` from cancelling startup. Playback must exist before the
+		// peer is built (`PeerEvents` holds its writer), so the open cannot
+		// overlap peer setup either.
 		let capture_dropped = Arc::new(AtomicU64::new(0));
-		let (microphone, capture_source) = self
-			.await_microphone(open_microphone(
-				self.options.input_device.clone(),
-				Arc::clone(&capture_dropped),
-			))
-			.await?;
+		let opening = open_capture(
+			PROCESSING_SAMPLE_RATE,
+			CaptureOptions { device: self.options.input_device.clone() },
+			{
+				let dropped = Arc::clone(&capture_dropped);
+				move || {
+					let (tap, source) = sample_channel(dropped);
+					Some((move |samples: &[f32]| tap.push(samples), source))
+				}
+			},
+		);
+		let (microphone, capture_source) = self.await_microphone(opening).await?;
 
 		let dumps = self
 			.options
@@ -964,76 +971,6 @@ async fn run_data_channel(data_channel: Arc<dyn DataChannel>, core: Weak<LivePee
 	}
 }
 
-type OpenedMicrophone = (CaptureStream, SampleSource);
-
-struct MicOpenRequest {
-	device:  Option<String>,
-	dropped: Arc<AtomicU64>,
-	done:    oneshot::Sender<VoiceResult<OpenedMicrophone>>,
-}
-
-/// One thread opens every live microphone in turn. The OS can hold a capture
-/// start indefinitely (macOS does while a microphone permission prompt is
-/// unanswered); serializing opens keeps at most one thread waiting on the OS
-/// and skips queued requests whose peer already closed.
-static MIC_OPENER: LazyLock<VoiceResult<mpsc::Sender<MicOpenRequest>>> = LazyLock::new(|| {
-	let (requests, queue) = mpsc::channel::<MicOpenRequest>();
-	std::thread::Builder::new()
-		.name("omp-live-mic-open".to_owned())
-		.stack_size(256 * 1024)
-		.spawn(move || {
-			for request in queue {
-				run_mic_open_request(request, |device, tap| {
-					CaptureStream::start(
-						PROCESSING_SAMPLE_RATE,
-						CaptureOptions { device },
-						move |samples| tap.push(samples),
-					)
-				});
-			}
-		})
-		.map(|_| requests)
-		.map_err(|error| format!("Failed to start the live microphone opener: {error}"))
-});
-
-fn run_mic_open_request(
-	request: MicOpenRequest,
-	open: impl FnOnce(Option<String>, SampleTap) -> VoiceResult<CaptureStream>,
-) {
-	let MicOpenRequest { device, dropped, done } = request;
-	if done.is_closed() {
-		return;
-	}
-	// Allocate the capture buffer pool only once this request is dequeued so
-	// cancelled requests waiting behind a blocked open do not retain buffers.
-	let (tap, source) = sample_channel(dropped);
-	let opened = open(device, tap).map(|stream| (stream, source));
-	if let Err(Ok((mut stream, _source))) = done.send(opened) {
-		let _ = stream.stop();
-	}
-}
-
-/// Queue a microphone open on the shared opener thread. A stream that opens
-/// after its receiver gave up (the peer closed) is stopped at once.
-fn open_microphone(
-	device: Option<String>,
-	dropped: Arc<AtomicU64>,
-) -> oneshot::Receiver<VoiceResult<OpenedMicrophone>> {
-	let (done, opened_rx) = oneshot::channel();
-	let queued = match &*MIC_OPENER {
-		Ok(requests) => requests
-			.send(MicOpenRequest { device, dropped, done })
-			.map_err(|_| "The live microphone opener stopped".to_owned()),
-		Err(error) => Err(error.clone()),
-	};
-	if let Err(error) = queued {
-		let (failed_tx, failed_rx) = oneshot::channel();
-		let _ = failed_tx.send(Err(error));
-		return failed_rx;
-	}
-	opened_rx
-}
-
 /// Forward encoded microphone packets to the peer once it connects; packets
 /// before that are dropped.
 async fn run_input_audio(
@@ -1424,20 +1361,5 @@ mod tests {
 			result.err().as_deref(),
 			Some("Native live WebRTC peer was closed while opening the microphone")
 		);
-	}
-
-	/// Queued microphone opens whose peer already closed must be skipped
-	/// without touching the audio backend.
-	#[test]
-	fn mic_opener_skips_already_cancelled_request() {
-		let dropped = Arc::new(AtomicU64::new(0));
-		let (done, rx) = oneshot::channel();
-		drop(rx);
-		let mut called = false;
-		run_mic_open_request(MicOpenRequest { device: None, dropped, done }, |_, _| {
-			called = true;
-			Err("unexpected open".to_owned())
-		});
-		assert!(!called, "cancelled request must not call CaptureStream::start");
 	}
 }
