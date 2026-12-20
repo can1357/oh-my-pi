@@ -21,6 +21,13 @@
 - A command that writes into a file or pipe instead of printing (`cmd > build.log`, `cmd | tail`) now shows that output live, under the file's name, on its bash card and in a wait card's job console, instead of "No output yet". This also covers a finished background job that printed nothing itself, where the "(no output)" notice used to show, in the jobs sheet too.
 - Local HTML files that declare no charset no longer show garbled text such as `Â·` for `·` in browser tabs driven through Chromium (omp's own Chromium, an attached Chrome, or the relay). A page that is valid UTF-8 now loads as UTF-8, while pages that name their own encoding or aren't UTF-8 load as before.
 
+### Fixed
+
+- Turning off Tern's Agents tray or Pinned Agents now hides existing cards immediately ([#23627](https://github.com/can1357/oh-my-pi/pull/23627) by [@Xytronix](https://github.com/Xytronix)).
+- Show, Retry, Stop and Open in agent receipts and threads, and agent mentions, keep working with Tern's Agents tray or Pinned Agents off ([#23627](https://github.com/can1357/oh-my-pi/pull/23627) by [@Xytronix](https://github.com/Xytronix)).
+- Pinned agents' live previews and model badges now follow changes to the session's settings ([#23627](https://github.com/can1357/oh-my-pi/pull/23627) by [@Xytronix](https://github.com/Xytronix)).
+- Running tangent notes now disappear when their jobs finish even with the Agents tray off ([#23627](https://github.com/can1357/oh-my-pi/pull/23627) by [@Xytronix](https://github.com/Xytronix)).
+
 ## [19.8.6] - 2026-12-20
 
 ### Fixed
