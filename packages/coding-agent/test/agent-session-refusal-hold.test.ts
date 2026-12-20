@@ -5,6 +5,7 @@
  * preserve those holds. Requests are inspected where they reach the provider.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
+import * as fs from "node:fs";
 import { scheduler } from "node:timers/promises";
 import { type } from "@oh-my-pi/omptype";
 import { Agent, AgentBusyError, type AgentTool, type StreamFn } from "@oh-my-pi/pi-agent-core";
@@ -1202,6 +1203,19 @@ async function targetSessionFile(): Promise<string> {
 	return file;
 }
 
+/** A saved session recorded in another directory: a switch to it is refused and rolled back. */
+async function foreignSessionFile(): Promise<string> {
+	const elsewhere = harnessDir().join("elsewhere");
+	fs.mkdirSync(elsewhere, { recursive: true });
+	const target = SessionManager.create(elsewhere, harnessDir().join("sessions"));
+	target.appendMessage({ role: "user", content: "target", timestamp: Date.now() });
+	await target.ensureOnDisk();
+	const file = target.getSessionFile();
+	if (!file) throw new Error("Expected a target session file");
+	await target.close();
+	return file;
+}
+
 describe("transcript resets", () => {
 	const RESETS: Array<{ name: string; reset: (s: AgentSession) => Promise<unknown> }> = [
 		{ name: "a new session", reset: s => s.newSession() },
@@ -1227,6 +1241,65 @@ describe("transcript resets", () => {
 		await explicit(h.s, NEXT);
 		expect(requestsCarrying(h.provider.requests.slice(from), NEXT)).toBeGreaterThan(0);
 		expect(occurrences(h.provider.requests.at(-1), AUTOMATIC)).toBe(1);
+	});
+
+	const AUTOMATIC_AGAIN = "Prompt the session sent on its own after the person's next request";
+
+	// Failure mode: after a new session or a committed switch, the person's next request releases the old transcript's
+	// withheld records, which have no place in the new transcript, so they count as omitted and the hold never ends
+	// there; or a rolled-back switch drops held input it should restore.
+	it.each([
+		{ name: "a new session", reset: (s: AgentSession) => s.newSession(), restored: false },
+		{
+			name: "a switch to another session",
+			reset: async (s: AgentSession) => s.switchSession(await targetSessionFile()),
+			restored: false,
+		},
+		{
+			name: "a switch that rolls back",
+			reset: async (s: AgentSession) => s.switchSession(await foreignSessionFile()),
+			restored: true,
+		},
+	])("ends the hold at the person's first request after $name, which carries the held input left there", async row => {
+		const h = startSession([answer, refuse, answer], { sessionManager: "persisted" });
+		await explicit(h.s, EARLIER);
+		await refusedRun(h);
+		await holdInput(h.s);
+		await row.reset(h.s);
+		const from = h.provider.requests.length;
+
+		expect(await h.s.prompt(AUTOMATIC)).toBe(false);
+		await h.s.waitForIdle();
+		expect(h.provider.requests).toHaveLength(from);
+		await explicit(h.s, NEXT);
+		const held = row.restored ? [HELD_USER_TEXT, MCP_MARKER, HELD_NEXT_TURN, AUTOMATIC] : [MCP_MARKER, AUTOMATIC];
+		const next = h.provider.requests.at(-1);
+		expect(behind(next, NEXT, held)).toEqual({ counts: [1, ...held.map(() => 1)], behind: true });
+		expect(occurrences(next, FIRST)).toBe(row.restored ? 1 : 0);
+
+		expect(await h.s.prompt(AUTOMATIC_AGAIN)).toBe(true);
+		await h.s.waitForIdle();
+		expect(newInput(h.provider.requests.at(-1)!)).toContain(AUTOMATIC_AGAIN);
+	});
+
+	// Failure mode: a withheld record of a session the person left is dropped, or sent by automatic work, when the
+	// person switches back to that session after the hold ended elsewhere.
+	it("withholds an earlier session's record until the person's request carries it after switching back", async () => {
+		const h = startSession([answer, refuse, answer], { sessionManager: "persisted" });
+		await explicit(h.s, EARLIER);
+		await refusedRun(h);
+		await h.s.sessionManager.flush();
+		const file = h.s.sessionManager.getSessionFile();
+		if (!file) throw new Error("Expected a persisted session");
+		expect(await h.s.switchSession(await targetSessionFile())).toBe(true);
+		await explicit(h.s, NEXT);
+		expect(await h.s.switchSession(file)).toBe(true);
+		const from = h.provider.requests.length;
+
+		await peerRun(h, "peer-after-switching-back");
+		expectCarriesNone(h.provider.requests.slice(from), [FIRST]);
+		await explicit(h.s, EXPLICIT);
+		expect(occurrences(h.provider.requests.at(-1), FIRST)).toBe(1);
 	});
 
 	const BRANCH_A = "Prompt the person typed on the branch they return to";
@@ -3375,6 +3448,91 @@ describe("request settlement and provider history", () => {
 		);
 		expect(behind(sent[0], NEXT, items)).toEqual({ counts: [1, ...items.map(() => 1)], behind: true });
 		expectCarriesNone(sent, row.dropped);
+	});
+
+	const HELD_STEER_TEXT = "Steer the session queued while the person's run worked";
+	const NEXT_AGAIN = "Request the person typed after the next one";
+
+	// Failure mode: a new session, a session switch or a compaction the person runs aborts the person's follow-up while
+	// its request waits for its provider, with the session disconnected, so what that request took from the hold never
+	// goes back: a held notice reaches only a later request, a peer's record from the old session reaches the new one, or
+	// after a rolled-back switch or a compaction the follow-up's own request leaves held input behind. Held input nothing
+	// took shows the expected outcome.
+	it.each(
+		[
+			{ name: "a new session", reset: (s: AgentSession) => s.newSession(), committed: true, restored: false },
+			{
+				name: "a switch to another session",
+				reset: async (s: AgentSession) => s.switchSession(await targetSessionFile()),
+				committed: true,
+				restored: false,
+			},
+			{
+				name: "a switch that rolls back",
+				reset: async (s: AgentSession) => s.switchSession(await foreignSessionFile()),
+				committed: false,
+				restored: true,
+			},
+			{
+				name: "a compaction the person runs",
+				reset: async (s: AgentSession) =>
+					!!(await s.compact(undefined, { origin: "outside", suppressContinuation: true })),
+				committed: true,
+				restored: true,
+				settings: {
+					"compaction.methodOrder": ["soft"],
+					"compaction.keepRecentTokens": 1,
+					"compaction.autoContinue": false,
+				},
+			},
+		].flatMap(row => [
+			{ ...row, taken: true },
+			{ ...row, taken: false },
+		]),
+	)("keeps or drops held input at $name as if no waiting request took it (taken: $taken)", async row => {
+		const streaming = Promise.withResolvers<void>();
+		const proceed = Promise.withResolvers<void>();
+		const written = Promise.withResolvers<void>();
+		const outcome = Promise.withResolvers<"answer" | "refuse">();
+		const worksThenRefused = streamThen(streaming, proceed.promise, finishWithToolCall);
+		const h = startSession(
+			row.taken
+				? [worksThenRefused, refuse, waitsAtProvider(written, outcome.promise), answer]
+				: [worksThenRefused, refuse, answer],
+			{ sessionManager: "persisted", settings: row.settings },
+		);
+		// The person's run takes a peer's aside and a steer without origin at its tool boundary; its next request is
+		// refused, so both are held, as are the extension text, notice and next-turn context sent after it.
+		const running = h.s.prompt(FIRST, PERSON);
+		await streaming.promise;
+		await h.s.deliverIrcMessage(peerMessage(`peer-held-at-${row.name}`));
+		await h.s.steer(HELD_STEER_TEXT);
+		proceed.resolve();
+		await running;
+		await h.s.waitForIdle();
+		expect(h.s.getLastAssistantMessage()).toMatchObject({ errorDispatchRefused: true });
+		await holdInput(h.s);
+		if (row.taken) {
+			await h.s.followUp(EXPLICIT, undefined, PERSON);
+			await written.promise;
+		}
+		const from = h.provider.requests.length;
+
+		expect(await row.reset(h.s)).toBe(row.committed);
+		outcome.resolve("answer");
+		await h.s.waitForIdle();
+		await explicit(h.s, NEXT);
+		await explicit(h.s, NEXT_AGAIN);
+
+		const sent = h.provider.requests.slice(from);
+		const held = [HELD_STEER_TEXT, HELD_USER_TEXT, PEER_MESSAGE, MCP_MARKER, HELD_NEXT_TURN];
+		const kept = row.restored ? held : [MCP_MARKER];
+		const lead = row.restored && row.taken ? EXPLICIT : NEXT;
+		expect(kept.map(value => sent.filter(request => newInput(request).includes(value)).length)).toEqual(
+			kept.map(() => 1),
+		);
+		expect(behind(sent[0], lead, kept)).toEqual({ counts: [1, ...kept.map(() => 1)], behind: true });
+		expectCarriesNone(sent, row.restored ? [] : [...held.filter(value => value !== MCP_MARKER), EXPLICIT]);
 	});
 
 	const LATE_TEXT = "User text an extension sent while the request waited at the hold gate";

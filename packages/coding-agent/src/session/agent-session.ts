@@ -1626,13 +1626,19 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * Input a refusal touched after it was recorded: it stays in the displayed transcript, but every provider request,
 	 * side requests included, leaves it out until an explicit request carries it, each under the generation of the
 	 * refusal that withheld it. Keyed by session entry once recorded ({@link #heldRecordKey}), so a rebuild of the
-	 * transcript (branch, tree navigation, session switch, compaction) keeps it withheld.
+	 * transcript (branch, tree navigation, compaction) keeps it withheld; a new session or a switch parks it with its
+	 * session ({@link #exchangeHeldRecords}).
 	 */
 	readonly #withheldRecords = new Map<HeldRecordKey, number>();
 	/** Withheld records an explicit claim released ({@link #releaseHeld}), until a request carrying them is accepted. */
 	readonly #releasedRecords = new Map<HeldRecordKey, number>();
 	/** The released records the run's latest model request contained ({@link #syncHeldRecords}). */
 	readonly #releasedInRequest = new Set<HeldRecordKey>();
+	/**
+	 * Withheld records of sessions this one left by a new session or a committed switch, by session id: no request in
+	 * another transcript can carry them, so they wait here until a switch returns to their session.
+	 */
+	readonly #parkedHeldRecords = new Map<string, Map<HeldRecordKey, number>>();
 	/**
 	 * The open run's input recorded without an accepted request yet (its direct prompt input, a wake's records and
 	 * deliveries, yield deliveries taken as asides): a refusal ending the run withholds it.
@@ -4163,7 +4169,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			scheduleCompactionContinuation: options => this.#scheduleCompactionContinuation(options),
 			persistTurnMessagesForMidRunCompaction: context => this.#persistTurnMessagesForMidRunCompaction(context),
 			findLastAssistantMessage: () => this.#findLastAssistantMessage(),
-			disconnectFromAgent: () => this.#disconnectFromAgent(),
+			abortDisconnected: options => this.#abortDisconnected(options),
 			reconnectToAgent: () => this.#reconnectToAgent(),
 			drainStrandedQueuedMessages: () => this.#drainStrandedQueuedMessages(),
 			buildDisplaySessionContext: model => this.buildDisplaySessionContext(model),
@@ -9115,6 +9121,20 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#scheduleRunCheck();
 	}
 
+	/**
+	 * Disconnect from the agent, then abort the live run, as a new session, a session switch and a foreground compaction
+	 * do before they reset: the abort's own drain must start nothing on the transcript they replace. The run's
+	 * `agent_end` then goes unanswered, so what its request took from the hold goes back where it was here, before the
+	 * reset keeps or drops it as it would had nothing taken it. Returns the disconnect generation for
+	 * {@link #reconnectToAgent}.
+	 */
+	async #abortDisconnected(options?: { goalReason?: "internal"; preserveCompaction?: boolean }): Promise<number> {
+		const disconnectGeneration = this.#disconnectFromAgent();
+		await this.abort(options);
+		this.#holdCarryAgain();
+		return disconnectGeneration;
+	}
+
 	#activeProviderSessionId(sessionId?: string): string {
 		return this.#freshProviderSessionId ?? this.#providerSessionId ?? sessionId ?? this.sessionManager.getSessionId();
 	}
@@ -10064,6 +10084,24 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			records.set(entryId, heldUnder);
 		}
 		if (this.#releasedInRequest.delete(message)) this.#releasedInRequest.add(entryId);
+	}
+
+	/**
+	 * A committed new session or switch left session `outgoingSessionId`: its withheld and released records have no
+	 * place in the new transcript, so they leave what the next explicit request must carry, parked with that session,
+	 * and the records parked with the session now current come back, withheld, to be carried there.
+	 */
+	#exchangeHeldRecords(outgoingSessionId: string): void {
+		const outgoing = new Map([...this.#withheldRecords, ...this.#releasedRecords]);
+		this.#withheldRecords.clear();
+		this.#releasedRecords.clear();
+		this.#releasedInRequest.clear();
+		if (outgoing.size > 0) this.#parkedHeldRecords.set(outgoingSessionId, outgoing);
+		const currentSessionId = this.sessionManager.getSessionId();
+		const returning = this.#parkedHeldRecords.get(currentSessionId);
+		if (!returning) return;
+		this.#parkedHeldRecords.delete(currentSessionId);
+		for (const [key, heldUnder] of returning) this.#withheldRecords.set(key, heldUnder);
 	}
 
 	/** Whether session entry `entryId` is a withheld or released record, which compaction must keep unsummarized. */
@@ -17065,9 +17103,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 		}
 
-		const disconnectGeneration = this.#disconnectFromAgent();
+		const disconnectGeneration = await this.#abortDisconnected();
+		const previousSessionId = this.sessionManager.getSessionId();
 		let advisorRecordersDetached = false;
-		await this.abort();
 		this.#cancelOwnAsyncJobs();
 		this.#maintenance.cancelSpeculation();
 		this.#maintenance.resetColdCompactionState();
@@ -17136,6 +17174,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				logger.warn("Failed to reset the memory context for the new session", { error });
 			}
 			this.#dropPendingNextTurnMessages();
+			this.#exchangeHeldRecords(previousSessionId);
 			this.#pendingExcludedRows = [];
 			// The abort above may have skipped the loop's final aside poll (issue: stranded
 			// asides survive an aborted turn by design so a resumed session can still see
@@ -19448,8 +19487,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 		}
 
-		this.#disconnectFromAgent();
-		await this.abort({ goalReason: "internal" });
+		await this.#abortDisconnected({ goalReason: "internal" });
 		await this.#sessionBeforeSwitchReconciler?.();
 
 		await this.#bash.flushPending();
@@ -19770,6 +19808,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#releaseTtsrReservations(previousSteeringMessages);
 			this.#releaseTtsrReservations(previousFollowUpMessages);
 			this.#releaseHeldQueuedMessages([...previousSteeringMessages, ...previousFollowUpMessages]);
+			this.#exchangeHeldRecords(previousSessionState.sessionId);
 			if (previousSessionState.sessionId !== this.sessionManager.getSessionId()) {
 				this.#notifySessionChangeCallbacks();
 			}
