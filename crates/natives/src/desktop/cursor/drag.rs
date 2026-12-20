@@ -12,6 +12,10 @@
 //!
 //! Reduced motion keeps only a static Grip. Pure state: each overlay paints
 //! the [`Marks`] it is given.
+//!
+//! The Chrome relay draws the same trail on a canvas in
+//! `packages/browser-relay/extension/overlay/drag.ts`. Keep the `wake` and
+//! `ribbon` sampling rules in sync.
 
 use std::{
 	collections::VecDeque,
@@ -20,7 +24,7 @@ use std::{
 
 use super::{
 	motion::{PRESS_OUT, Point},
-	sprite::{self, HIGHLIGHT, HOTSPOT, INK, ORDER, SIDE},
+	sprite::{self, HIGHLIGHT, HOTSPOT, INK, SIDE, diagonal, grain},
 };
 
 /// How far back along the path a trail reaches, in points.
@@ -183,7 +187,7 @@ struct Tones {
 impl Tones {
 	fn new(fill: Option<[u32; 3]>) -> Self {
 		let stops = fill.unwrap_or(sprite::PASS);
-		let tinted = stops.map(|c| rgb(c, INK, 0.4));
+		let tinted = stops.map(sprite::darken);
 		let caps: &[u32] = if fill.is_some() {
 			&tinted
 		} else {
@@ -292,12 +296,6 @@ fn walk(trail: &[Sample], at: Point, pitch: f64, mut visit: impl FnMut(&Station)
 /// Rounds halves up, as the canvas places a dot.
 fn place(v: f64) -> i32 {
 	(v + 0.5).floor() as i32
-}
-
-/// The sprite's ordered dither, sampled where the pixel lands so a moving mark
-/// never swims.
-fn grain(x: i32, y: i32) -> f64 {
-	(f64::from(ORDER[((x & 3) + (y & 3) * 4) as usize]) + 0.5) / 16.0
 }
 
 fn hash(a: i64, b: u32) -> f64 {
@@ -577,7 +575,7 @@ impl Drag {
 				{
 					continue;
 				}
-				let shade = (f64::from(y).mul_add(0.214, f64::from(x)) - 3.4) / 14.6;
+				let shade = diagonal(f64::from(x), f64::from(y));
 				put(x + hx, y + hy, tones.mid.at(shade), 1.0);
 			}
 		}
@@ -592,11 +590,8 @@ impl Drag {
 		if let Some(head) = corners.next_if(|c| c.arrived > scene.now) {
 			// Mid-glide: the sprite is on its way from the previous corner.
 			let (x, y) = scene.at;
-			let s = self
-				.path
-				.iter()
-				.rev()
-				.nth(1)
+			let s = corners
+				.peek()
 				.map_or(head.s, |p| p.s + (x - p.x).hypot(y - p.y));
 			out.push(Sample { x, y, s, arrived: 0.0, left: 0.0 });
 		}

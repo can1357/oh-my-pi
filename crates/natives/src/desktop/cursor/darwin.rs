@@ -1,24 +1,38 @@
 //! The macOS overlay: an embedded helper process with its own `AppKit` run loop
-//! (the addon cannot pump the host's), driven by frames on its stdin.
+//! (the addon cannot pump the host's), driven by fixed-2× premultiplied BGRA
+//! sprites rendered by Rust and 44-byte placement records on its stdin.
 
 use std::{
-	io::{Read, Write},
-	os::fd::AsRawFd,
-	process::{Child, ChildStdin, ChildStdout, Command, Stdio},
+	io::{self, Read, Write},
+	os::{fd::OwnedFd, unix::net::UnixStream},
+	path::Path,
+	process::{Child, Command, Stdio},
+	time::Duration,
 };
 
-use super::{Appearance, CoreResult, Frame, Marks, Scope, Surface, drag::Mark};
-use crate::desktop::{DesktopError, native_helper::HelperDirectory};
+use super::{Appearance, CoreResult, Frame, Marks, Scope, Surface, sprite};
+use crate::desktop::{
+	DesktopError,
+	native_helper::{HelperDirectory, socket_pair},
+};
 
 const HELPER: &[u8] = include_bytes!(env!("OMP_AGENT_CURSOR_DARWIN_HELPER"));
-const SHOW: f32 = 1.0;
-const HIDE: f32 = 2.0;
-const REFRESH: f32 = 3.0;
-const APPEARANCE: f32 = 4.0;
-/// `[5, count, left, top, right, bottom, 0, 0]` with an empty placement, then
-/// `count` marks of 8 bytes: `i16` x and y in points from the hotspot, `u32`
-/// 0xAARRGGBB.
-const MARKS: f32 = 5.0;
+const OP_SHOW: u32 = 1;
+const OP_HIDE: u32 = 2;
+const OP_REFRESH: u32 = 3;
+/// Fixed raster scale: crisp at 2× Retina and halves cleanly on 1× displays
+/// with nearest-neighbour sampling, even if a parked window crosses screens.
+const SCALE: f64 = 2.0;
+
+/// Ready flag: the user asked for reduced motion.
+const REDUCED_MOTION: u8 = 2;
+/// Ready flag: display captures go through `ScreenCaptureKit`, whose filters
+/// leave out [`super::capture_exclusions`].
+const FILTERED_CAPTURE: u8 = 4;
+
+fn closed(e: io::Error) -> DesktopError {
+	DesktopError::window_unavailable(format!("agent cursor closed: {e}"))
+}
 
 pub(super) const fn available(_: Option<&str>) -> bool {
 	!HELPER.is_empty()
@@ -27,94 +41,61 @@ pub(super) const fn available(_: Option<&str>) -> bool {
 pub(super) fn open() -> CoreResult<Box<dyn Surface>> {
 	let directory = HelperDirectory::create("omp-agent-cursor")?;
 	let path = directory.write("omp-agent-cursor", HELPER, 0o700)?;
+	Ok(Box::new(launch(&path, directory)?))
+}
+
+fn launch(path: &Path, directory: HelperDirectory) -> CoreResult<Helper> {
+	// A sprite can exceed the socket buffer. Allow for WindowServer stalls
+	// without letting a wedged AppKit loop block teardown indefinitely.
+	let timeout = Duration::from_secs(1);
+	let (socket, peer) = socket_pair(timeout).map_err(closed)?;
+	socket
+		.set_read_timeout(Some(Duration::from_secs(2)))
+		.map_err(closed)?;
 	let mut cmd = Command::new(path);
 	cmd.arg(std::process::id().to_string());
 	let _probe = super::super::presenter::cursor_probe(&mut cmd);
-	let mut child = cmd
-		.stdin(Stdio::piped())
-		.stdout(Stdio::piped())
+	let child = cmd
+		.stdin(Stdio::from(OwnedFd::from(peer.try_clone().map_err(closed)?)))
+		.stdout(Stdio::from(OwnedFd::from(peer)))
 		.stderr(Stdio::null())
 		.spawn()
 		.map_err(|e| DesktopError::internal(format!("cannot launch agent cursor: {e}")))?;
-	let (Some(input), Some(output)) = (child.stdin.take(), child.stdout.take()) else {
-		let _ = child.kill();
-		let _ = child.wait();
-		return Err(DesktopError::internal("agent cursor pipes unavailable"));
-	};
+	drop(cmd);
 	let mut helper = Helper {
 		child,
-		input,
-		output,
+		socket,
 		flags: 0,
 		window: 0,
-		appearance: Appearance::default(),
-		marks: Vec::new(),
-		out: Vec::new(),
+		sprite: sprite::Sprite::default(),
 		_directory: directory,
 	};
-	helper.wait_readable(2000)?;
 	let mut ready = [0u8; 5];
-	helper
-		.output
-		.read_exact(&mut ready)
-		.map_err(|e| DesktopError::window_unavailable(format!("agent cursor exited: {e}")))?;
+	helper.socket.read_exact(&mut ready).map_err(closed)?;
 	helper.flags = ready[0];
 	helper.window = u32::from_le_bytes([ready[1], ready[2], ready[3], ready[4]]);
-	Ok(Box::new(helper))
+	helper
+		.socket
+		.set_read_timeout(Some(timeout))
+		.map_err(closed)?;
+	Ok(helper)
 }
-
-/// Ready flag: the user asked for reduced motion.
-const REDUCED_MOTION: u8 = 2;
-/// Ready flag: display captures go through `ScreenCaptureKit`, whose filters
-/// leave out [`super::capture_exclusions`].
-const FILTERED_CAPTURE: u8 = 4;
 
 struct Helper {
 	child:      Child,
-	input:      ChildStdin,
-	output:     ChildStdout,
+	socket:     UnixStream,
 	flags:      u8,
 	window:     u32,
-	appearance: Appearance,
-	/// The marks the helper holds; their extent follows from them.
-	marks:      Vec<Mark>,
-	/// Records queued for one write.
-	out:        Vec<u8>,
+	sprite:     sprite::Sprite,
 	_directory: HelperDirectory,
 }
 
 impl Helper {
-	fn record(&mut self, record: [f32; 8], placement: [u32; 3]) {
-		for word in record.map(f32::to_bits).into_iter().chain(placement) {
-			self.out.extend_from_slice(&word.to_le_bytes());
-		}
-	}
-
-	fn flush(&mut self) -> CoreResult<()> {
-		let sent = self.input.write_all(&self.out);
-		self.out.clear();
-		sent.map_err(|e| DesktopError::window_unavailable(format!("agent cursor closed: {e}")))
-	}
-
-	fn wait_readable(&self, timeout_ms: i32) -> CoreResult<()> {
-		let mut poll =
-			libc::pollfd { fd: self.output.as_raw_fd(), events: libc::POLLIN, revents: 0 };
-		// SAFETY: One valid, initialized pollfd for an fd this struct owns.
-		if unsafe { libc::poll(&raw mut poll, 1, timeout_ms) } <= 0 {
-			return Err(DesktopError::timeout("agent cursor did not answer"));
-		}
-		Ok(())
-	}
-
-	/// One status byte, waiting at most `timeout_ms`.
-	fn reply(&mut self, timeout_ms: i32) -> CoreResult<u8> {
-		self.wait_readable(timeout_ms)?;
-		let mut byte = [0];
+	fn send(&mut self, words: [u32; 11]) -> CoreResult<()> {
 		self
-			.output
-			.read_exact(&mut byte)
-			.map_err(|e| DesktopError::window_unavailable(format!("agent cursor exited: {e}")))?;
-		Ok(byte[0])
+			.socket
+			.write_all(words.map(u32::to_le_bytes).as_flattened())
+			.map_err(closed)
 	}
 }
 
@@ -127,30 +108,18 @@ impl Surface for Helper {
 		scope: Scope,
 		refresh: bool,
 	) -> CoreResult<()> {
-		if self.appearance != appearance {
-			// Each 24-bit sRGB stop fits exactly in a float. Negative means Pass.
-			let [left, mid, right] = appearance
-				.fill
-				.map_or([-1.0; 3], |rgb| rgb.map(|v| v as f32));
-			let dark = if appearance.dark { 1.0 } else { 0.0 };
-			self.record([APPEARANCE, dark, left, mid, right, 0.0, 0.0, 0.0], [0; 3]);
-			self.appearance = appearance;
-		}
-		let dots = marks.dots();
-		if self.marks != dots {
+		// Opacity goes only to NSPanel.alphaValue: fades never re-rasterize or
+		// upload a bitmap, and pixels never suffer double opacity.
+		let upload = self
+			.sprite
+			.render(&Frame { opacity: 1.0, ..*f }, marks, SCALE, appearance);
+		let [left, top, right, bottom] = if upload {
 			let e = marks.extent();
-			let count = dots.len() as f32;
-			let bounds = [e.left, e.top, e.right, e.bottom].map(|v| v as f32);
-			self.record([MARKS, count, bounds[0], bounds[1], bounds[2], bounds[3], 0.0, 0.0], [0; 3]);
-			for m in dots {
-				self.out.extend_from_slice(&m.x.to_le_bytes());
-				self.out.extend_from_slice(&m.y.to_le_bytes());
-				self.out.extend_from_slice(&m.argb.to_le_bytes());
-			}
-			self.marks.clear();
-			self.marks.extend_from_slice(dots);
-		}
-		let placement = match scope {
+			[e.left as u32, e.top as u32, e.right as u32, e.bottom as u32]
+		} else {
+			[0; 4]
+		};
+		let [target, owner, anchor] = match scope {
 			Scope::Display => [0; 3],
 			Scope::Window { id, pid, .. } => {
 				let id = u32::try_from(id).unwrap_or_default();
@@ -158,16 +127,29 @@ impl Surface for Helper {
 			},
 			Scope::Hidden => [0, u32::MAX, 0],
 		};
-		let [r0, r1, r2] = f.ripples.map(|r| r.unwrap_or(-1.0));
-		let op = if refresh { REFRESH } else { SHOW };
-		self.record([op, f.x as f32, f.y as f32, f.opacity, f.press, r0, r1, r2], placement);
-		self.flush()
+		let op = if refresh { OP_REFRESH } else { OP_SHOW };
+		self.send([
+			op,
+			(f.x as f32).to_bits(),
+			(f.y as f32).to_bits(),
+			f.opacity.to_bits(),
+			left,
+			top,
+			right,
+			bottom,
+			target,
+			owner,
+			anchor,
+		])?;
+		if upload {
+			self.socket.write_all(&self.sprite.pixels).map_err(closed)?;
+		}
+		Ok(())
 	}
 
 	fn hide(&mut self) -> CoreResult<()> {
-		self.record([HIDE, 0.0, 0.0, 0.0, 0.0, -1.0, -1.0, -1.0], [0; 3]);
-		self.flush()?;
-		self.reply(1000).map(drop)
+		self.send([OP_HIDE, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])?;
+		self.socket.read_exact(&mut [0]).map_err(closed)
 	}
 
 	fn reduced_motion(&self) -> bool {
@@ -190,5 +172,76 @@ impl Drop for Helper {
 	fn drop(&mut self) {
 		let _ = self.child.kill();
 		let _ = self.child.wait();
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn mac_blits_the_sprite_and_clips_without_moving_the_tip() {
+		let dir = HelperDirectory::create("cursor-test").unwrap();
+		dir.write("helper.m", include_bytes!("helper.m"), 0o600)
+			.unwrap();
+		let source = dir
+			.write("offscreen.m", include_bytes!("offscreen.m"), 0o600)
+			.unwrap();
+		let exe = source.with_extension("exe");
+		let built = Command::new("/usr/bin/xcrun")
+			.args([
+				"clang",
+				"-fobjc-arc",
+				"-fblocks",
+				"-framework",
+				"AppKit",
+				"-framework",
+				"CoreGraphics",
+			])
+			.arg(source)
+			.arg("-o")
+			.arg(&exe)
+			.status()
+			.unwrap();
+		assert!(built.success());
+		let mut helper = launch(&exe, dir).unwrap();
+		let frame = Frame {
+			x:       100.0,
+			y:       100.0,
+			opacity: 1.0,
+			press:   0.5,
+			ripples: [Some(0.45), None, None],
+		};
+		let marks = Marks::default();
+		let look = Appearance { dark: true, fill: Some([0x44cfff, 0x3e99ff, 0x3b6cff]) };
+		let side = sprite::side(SCALE) as usize;
+		let mut pixels = vec![0; side * side * 4];
+		helper
+			.show(&frame, &marks, look, Scope::Display, false)
+			.unwrap();
+		helper.socket.read_exact(&mut pixels).unwrap();
+		assert_eq!(pixels, helper.sprite.pixels, "Retina BGRA and alpha");
+
+		// Move without changing the art. The helper clips 14 points off the
+		// left and 18 off the top of the cached image, then draws at 1x.
+		let moved = Frame { x: 140.0, ..frame };
+		helper
+			.show(&moved, &marks, look, Scope::Display, true)
+			.unwrap();
+		let mut crop = vec![0; 30 * 26 * 4];
+		helper.socket.read_exact(&mut crop).unwrap();
+		for (y, row) in crop.chunks_exact(30 * 4).enumerate() {
+			for (x, pixel) in row.chunks_exact(4).enumerate() {
+				let start = ((y + 18) * 2 * side + (x + 14) * 2) * 4;
+				// A fractional ring can have four different samples. Nearest
+				// must choose one of them, never blur adjoining cells together.
+				assert!(
+					[0, 4, side * 4, side * 4 + 4]
+						.iter()
+						.any(|offset| pixel == &pixels[start + offset..][..4]),
+					"1x crop at {x},{y}"
+				);
+			}
+		}
 	}
 }

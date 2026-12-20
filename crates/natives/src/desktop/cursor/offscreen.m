@@ -1,33 +1,41 @@
-// Draw the real view on the process's main thread, without launching the app.
+// Exercise the real wire format and view without opening a window.
 #define main cursor_main
 #import "helper.m"
 #undef main
 
 int main(void) {
 	@autoreleasepool {
-		extentLeft = extentTop = -Hotspot;
-		extentRight = extentBottom = Side - Hotspot;
-		NSRect rect = NSMakeRect(0, 0, Side, Side);
-		CursorView *cursor = [[CursorView alloc] initWithFrame:rect];
-		cursor.r0 = cursor.r1 = cursor.r2 = -1;
-		CGColorSpaceRef space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
-		CGContextRef c = CGBitmapContextCreate(NULL, Side, Side, 8, 4 * Side, space,
-			kCGBitmapByteOrder32Little | kCGImageAlphaPremultipliedFirst);
-		CGColorSpaceRelease(space);
-		if (!c) return 1;
-		CGContextTranslateCTM(c, 0, Side);
-		CGContextScaleCTM(c, 1, -1);
-		NSGraphicsContext.currentContext = [NSGraphicsContext graphicsContextWithCGContext:c flipped:YES];
-		for (int i = 0; i < 3; i++) {
-			cursor.press = i != 0;
-			if (i == 2) cursor.r0 = 0.5;
-			CGContextClearRect(c, rect);
-			[cursor drawRect:rect];
+		unsigned char ready[5] = {1};
+		if (write(STDOUT_FILENO, ready, sizeof ready) != sizeof ready) return 1;
+		view = [[CursorView alloc] initWithFrame:NSZeroRect];
+		for (int scale = 2; scale >= 1; scale--) {
+			Record r;
+			ReadAll(&r, sizeof r);
+			NSData *payload = ReadBitmap(r);
+			if (scale == 2) {
+				if (!payload || r.op != OpShow) return 2;
+				SetBitmap(r, payload);
+			} else if (payload || r.op != OpRefresh) return 3;
+
+			// First the whole Retina sprite, then a clipped redraw on a 1x display.
+			CGRect sprite = Sprite(CGPointMake(r.x, r.y));
+			CGRect visible = scale == 2 ? sprite : CGRectIntersection(sprite, CGRectMake(130, 94, 30, 26));
+			[view setFrameSize:visible.size];
+			Position(sprite, visible);
+			size_t w = visible.size.width * scale, h = visible.size.height * scale;
+			CGContextRef c = CGBitmapContextCreate(NULL, w, h, 8, w * 4, srgb,
+				kCGBitmapByteOrder32Little | kCGImageAlphaPremultipliedFirst);
+			if (!c) return 4;
+			CGContextTranslateCTM(c, 0, h);
+			CGContextScaleCTM(c, scale, -scale);
+			CGContextTranslateCTM(c, -view.bounds.origin.x, -view.bounds.origin.y);
+			NSGraphicsContext.currentContext = [NSGraphicsContext graphicsContextWithCGContext:c flipped:YES];
+			[view drawRect:view.bounds];
 			CGContextFlush(c);
-			if (fwrite(CGBitmapContextGetData(c), 4, Side * Side, stdout) != Side * Side) return 2;
+			if (fwrite(CGBitmapContextGetData(c), 4, w * h, stdout) != w * h || fflush(stdout)) return 5;
+			NSGraphicsContext.currentContext = nil;
+			CGContextRelease(c);
 		}
-		NSGraphicsContext.currentContext = nil;
-		CGContextRelease(c);
 	}
 	return 0;
 }

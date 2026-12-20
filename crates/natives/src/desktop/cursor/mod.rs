@@ -519,19 +519,27 @@ fn run(
 		}
 		refresh = true;
 		surface.pump();
-		let mut wait = motion
-			.next_wake(Instant::now())
-			.map_or(Duration::from_millis(250), |at| at.saturating_duration_since(Instant::now()));
-		if matches!(scope, Scope::Window { .. }) && shared.visible.load(Ordering::Acquire) {
-			// A stationary pointer still has to follow a moved or closed window.
-			wait = wait.min(motion::FRAME_INTERVAL);
-		}
-		let received = rx.recv_timeout(wait);
+		let visible = shared.visible.load(Ordering::Acquire);
+		let received = if !visible && !cfg!(windows) {
+			// Only Windows needs to pump messages while the cursor is hidden.
+			rx.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected)
+		} else {
+			let now = Instant::now();
+			let mut wait = motion
+				.next_wake(now)
+				.map_or(Duration::from_millis(250), |at| at.saturating_duration_since(now));
+			if matches!(scope, Scope::Window { .. }) {
+				// AX reports moves and resizes at the end, and does not report
+				// another app slipping between the panel and its target.
+				wait = wait.min(motion::FRAME_INTERVAL);
+			}
+			rx.recv_timeout(wait)
+		};
 		match received {
 			Ok(command) => next = Some(command),
 			Err(mpsc::RecvTimeoutError::Timeout) => {},
 			Err(mpsc::RecvTimeoutError::Disconnected) => {
-				if shared.visible.load(Ordering::Acquire) {
+				if visible {
 					let _ = surface.hide();
 					shared.visible.store(false, Ordering::Release);
 				}
@@ -762,6 +770,7 @@ mod tests {
 		}
 		thread::sleep(Duration::from_millis(220));
 		assert_eq!(shown(&log).last().unwrap().press, 0.0, "released on drop");
+		assert!(matches!(log.events.lock().first(), Some(Event::Show(_, _, false))));
 		// After the window moves, a gesture cleanup or click without a new
 		// point must not place the cursor back at the old screen coordinates.
 		let start = log.events.lock().len();
@@ -854,53 +863,6 @@ mod tests {
 		c.track((2.0, 2.0), Scope::Display);
 		assert_eq!(*log.opened.lock(), 0);
 		assert!(!c.available(Some("quartz")));
-	}
-
-	#[cfg(target_os = "macos")]
-	#[test]
-	fn mac_view_matches_the_bitmap_at_rest_and_while_held() {
-		use std::process::Command;
-
-		let dir = tempfile::tempdir().unwrap();
-		let exe = dir.path().join("offscreen");
-		std::fs::write(dir.path().join("helper.m"), include_bytes!("helper.m")).unwrap();
-		std::fs::write(dir.path().join("offscreen.m"), include_bytes!("offscreen.m")).unwrap();
-		let built = Command::new("/usr/bin/xcrun")
-			.current_dir(dir.path())
-			.args([
-				"clang",
-				"-fobjc-arc",
-				"-fblocks",
-				"-framework",
-				"AppKit",
-				"-framework",
-				"CoreGraphics",
-			])
-			.args(["offscreen.m", "-o", "offscreen"])
-			.status()
-			.unwrap();
-		assert!(built.success());
-		let mac = Command::new(exe).output().unwrap();
-		assert!(mac.status.success());
-
-		let mut bitmap = sprite::Sprite::default();
-		for (i, press) in [0.0, 1.0].into_iter().enumerate() {
-			let frame = Frame { x: 0.0, y: 0.0, opacity: 1.0, press, ripples: [None; 3] };
-			bitmap.render(&frame, &Marks::default(), 1.0, Appearance::default());
-			let start = i * bitmap.pixels.len();
-			assert!(
-				mac.stdout[start..start + bitmap.pixels.len()] == bitmap.pixels,
-				"arrow at press {press}"
-			);
-		}
-		// The third frame has a half-faded ring. Its glow rasterizes
-		// differently in Core Graphics, but neither cap should be opaque.
-		let ring = &mac.stdout[2 * bitmap.pixels.len()..];
-		let tip = sprite::HOTSPOT as usize;
-		for y in tip - 15..=tip - 13 {
-			let alpha = ring[4 * (y * sprite::side(1.0) as usize + tip) + 3];
-			assert!((127..=161).contains(&alpha), "Mac tick at {y}: {alpha}");
-		}
 	}
 
 	#[test]

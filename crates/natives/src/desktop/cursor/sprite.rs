@@ -1,13 +1,5 @@
-//! The Windows and X11 cursor bitmap, and the arrow's shape Grip traces on
-//! every platform. Keep the pixel grid and colors in sync with the
-//! standalone macOS cursor in helper.m.
-#![cfg_attr(
-	target_os = "macos",
-	allow(
-		dead_code,
-		reason = "the macOS helper paints its own bitmap; Grip reads only the arrow's cells"
-	)
-)]
+//! The native cursor bitmap rendered on every platform, and the arrow's shape
+//! Grip traces.
 
 use super::{
 	Appearance,
@@ -51,6 +43,7 @@ impl Layout {
 
 	/// The hotspot pixel, from the overlay's top-left corner. Growing the
 	/// overlay never moves the sprite relative to it.
+	#[cfg(any(test, windows, target_os = "linux"))]
 	pub(super) fn hotspot(self, scale: f64) -> (i32, i32) {
 		let offset = (HOTSPOT * scale).round() as u32;
 		((self.left + offset) as i32, (self.top + offset) as i32)
@@ -70,8 +63,23 @@ pub(super) const HIGHLIGHT: u32 = 0xfff3d6;
 /// them.
 pub(super) const PASS: [u32; 3] = [0xffb46e, 0xff929c, 0xff7bef];
 pub(super) const DUSK: [u32; 4] = [0xc65a32, 0xb73c62, 0xb83e8d, 0x7e357d];
-/// Ordered dither, indexed `(y % 4) * 4 + x % 4`.
-pub(super) const ORDER: [u8; 16] = [0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5];
+const ORDER: [u8; 16] = [0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5];
+
+/// Ordered dither, fixed to the pixel grid so a moving mark never swims.
+pub(super) fn grain(x: i32, y: i32) -> f64 {
+	(f64::from(ORDER[((x & 3) + (y & 3) * 4) as usize]) + 0.5) / 16.0
+}
+
+/// How far along the fill's gradient a point of the arrow lies, 0 to 1.
+pub(super) fn diagonal(u: f64, v: f64) -> f64 {
+	((0.214f64.mul_add(v, u) - 3.4) / 14.6).clamp(0.0, 1.0)
+}
+
+/// `color` 40% toward ink, as packed sRGB: an agent's caps, and its dark
+/// face's step from gradient to ink.
+pub(super) fn darken(color: u32) -> u32 {
+	u32::from_le_bytes(mix(color, INK, 0.4)) & 0x00ff_ffff
+}
 
 /// Only the current session palette and its five press steps stay resident.
 #[derive(Default)]
@@ -84,6 +92,7 @@ pub(super) struct Sprite {
 }
 
 impl Sprite {
+	#[cfg(any(test, windows, target_os = "linux"))]
 	pub(super) const fn invalidate(&mut self) {
 		self.drawn = None;
 	}
@@ -240,9 +249,8 @@ fn face(press: usize, appearance: Appearance) -> Face {
 			let v = 21.0 * y as f64 / last_y;
 			let curve = (-0.018 * u).mul_add(u, 0.71f64.mul_add(u, v));
 			let front = 1.2f64.mul_add(press as f64, curve - 16.55);
-			let grain = (f64::from(ORDER[(y % 4) * 4 + x % 4]) + 0.5) / 16.0;
-			let shade = ((0.214f64.mul_add(v, u) - 3.4) / 14.6).clamp(0.0, 1.0);
-			let distance = (0.5 - grain).mul_add(8.0, front);
+			let shade = diagonal(u, v);
+			let distance = (0.5 - grain(x as i32, y as i32)).mul_add(8.0, front);
 			let pixel = &mut pixels[y + 1][x + 1];
 			let paper = if appearance.dark {
 				// On the 20×24 grid the first interior cell is (1,1).
@@ -274,7 +282,7 @@ fn face(press: usize, appearance: Appearance) -> Face {
 			} else if distance <= -0.6 {
 				(0xff000000 | INK).to_le_bytes()
 			} else if appearance.fill.is_some() {
-				mix(u32::from_le_bytes(fill), INK, 0.4)
+				(0xff000000 | darken(u32::from_le_bytes(fill))).to_le_bytes()
 			} else {
 				(0xff000000u32 | DUSK[(u as usize / 4).min(3)]).to_le_bytes()
 			};
@@ -349,9 +357,7 @@ fn corona(out: &mut Canvas, scale: f64, progress: f32, fill: Option<[u32; 3]>) {
 	}
 	// Left, top and right marks straddle the ring. Shade just their ends.
 	let ticks = fill.unwrap_or([0xffbd71, 0xff78bd, 0xff79e6]);
-	let shadows = fill.map_or([0xc65a32, 0xb73c62, 0xb83e8d], |colors| {
-		colors.map(|rgb| u32::from_le_bytes(mix(rgb, INK, 0.4)))
-	});
+	let shadows = fill.map_or([0xc65a32, 0xb73c62, 0xb83e8d], |colors| colors.map(darken));
 	let length = (3.0 * (1.0 - t)).round() as i32 + 1;
 	let outer = radius + (length + 1) / 2;
 	for offset in -1..=0 {

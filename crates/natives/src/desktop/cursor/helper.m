@@ -1,25 +1,22 @@
-// The agent cursor overlay: a click-through, nonactivating panel that draws
-// the frames the addon streams on stdin. It never takes input, focus or key
-// status, never moves the real pointer and reads no pixels.
+// The agent cursor overlay: a click-through, nonactivating panel that blits
+// premultiplied 2x BGRA sprites rendered by Rust and places the panel on
+// screen. It never takes input, focus or key status, never moves the real
+// pointer and reads no pixels.
 //
-// stdin: 8 floats [op, x, y, opacity, press, r0, r1, r2] in global points,
-// then 3 uint32s [target, owner, anchor], all little endian. A zero owner
-// denotes display input. Op 1 places a new cue, 3 refreshes it, 2 hides and
-// acknowledges once off screen. Negative ripples are absent. EOF exits.
-// Op 4 selects [op, dark, a, b, c, ...], using -1 for the warm palette.
-// Op 5 sets a drag's marks: [op, count, left, top, right, bottom, ...], then
-// count 8-byte marks (int16 x, int16 y in points from the hotspot, uint32
-// 0xAARRGGBB straight alpha), drawn in order over the rings and under the
-// arrow; the panel spans left..right by top..bottom around the hotspot.
+// stdin: a little-endian Record, followed by premultiplied BGRA8 pixels
+// at 2x when the extent is nonzero. Zero extent reuses the last bitmap.
+// A zero owner denotes display input. Hide acknowledges once off screen.
 // stdout: five ready bytes after launch (flags: bit 1 the user asked for
 // reduced motion, bit 2 ScreenCaptureKit display capture; then the panel's
 // window number), then one byte per hide.
 #import <AppKit/AppKit.h>
 #import <CoreGraphics/CoreGraphics.h>
 #include <fcntl.h>
+#include <stdint.h>
 #include <unistd.h>
 
 static const CGFloat Side = 56, Hotspot = 24;
+enum { Scale = 2, MaxPixels = 4 * 1024 * 1024 };
 
 @interface CursorPanel : NSPanel
 @end
@@ -28,232 +25,41 @@ static const CGFloat Side = 56, Hotspot = 24;
 - (BOOL)canBecomeMainWindow { return NO; }
 @end
 
-// The helper is a standalone executable. Keep the pixel grid and colors
-// in sync with sprite.rs (Windows/X11).
-static uint32_t Mix(uint32_t a, uint32_t b, CGFloat t) {
-	uint32_t color = 0xff000000;
-	for (int shift = 0; shift < 24; shift += 8) {
-		int from = (a >> shift) & 255, to = (b >> shift) & 255;
-		color |= (uint32_t)round(from + (to - from) * t) << shift;
-	}
-	return color;
-}
-
-// A transparent cell around the outline prevents Core Graphics from
-// extending the outermost pixel to the image bounds at fractional scales.
-enum { FaceWidth = 22, FaceHeight = 26, FaceTip = 2 };
-
-// One helper per overlay. Only the main thread reads or replaces its art.
-static BOOL dark, tinted;
-static const uint32_t Paper = 0xfffffaf2, Ink = 0x1c1523, Highlight = 0xfff3d6;
-static const uint32_t Pass[] = {0xffb46e, 0xff929c, 0xff7bef};
-static uint32_t tint[3], tickShadows[3], orbitColors[3];
-static CGImageRef images[5];
-static CGGradientRef glow;
-// The drag's marks and the panel's bounds around the hotspot, in points.
-enum { MaxMarks = 4096 };
-static NSData *marks;
-static CGFloat extentLeft, extentTop, extentRight, extentBottom;
-
-static void SetMarks(const float *r, NSData *data) {
-	marks = data;
-	extentLeft = r[2]; extentTop = r[3]; extentRight = r[4]; extentBottom = r[5];
-}
-
-static void SetAppearance(const float *r) {
-	dark = r[1] != 0;
-	tinted = r[2] >= 0;
-	if (tinted) {
-		for (int i = 0; i < 3; i++) {
-			tint[i] = (uint32_t)r[2 + i];
-			tickShadows[i] = Mix(tint[i], Ink, 0.4);
-			orbitColors[i] = Mix(tint[i], Ink, 0.1);
-		}
-	}
-	for (int i = 0; i < 5; i++) {
-		if (images[i]) CGImageRelease(images[i]);
-		images[i] = NULL;
-	}
-	if (glow) CGGradientRelease(glow);
-	glow = NULL;
-}
-
-// Lift dark rim cells to 7:1 against #110d18, matching canvas byte rounding.
-static uint32_t GuardRim(uint32_t fill) {
-	static double linear[256];
-	static dispatch_once_t once;
-	dispatch_once(&once, ^{
-		for (int i = 0; i < 256; i++) {
-			double c = i / 255.;
-			linear[i] = c <= 0.04045 ? c / 12.92 : pow((c + 0.055) / 1.055, 2.4);
-		}
-	});
-	uint32_t pixel = fill;
-	for (int step = 1; step <= 32; step++) {
-		double luminance = 0.2126 * linear[(pixel >> 16) & 255] +
-			0.7152 * linear[(pixel >> 8) & 255] + 0.0722 * linear[pixel & 255];
-		if (luminance >= 0.3331076403646408) break;
-		pixel = 0xff000000;
-		for (int shift = 0; shift < 24; shift += 8) {
-			int from = (fill >> shift) & 255, to = (Paper >> shift) & 255;
-			pixel |= (uint32_t)nearbyint(from + (to - from) * step / 32.) << shift;
-		}
-	}
-	return pixel;
-}
-
-static CGImageRef Face(int press) {
-	static const char *const rows[] = {
-		"##", "###", "####", "######", "#######", "########", "##########",
-		"###########", "############", "##############", "###############",
-		"################", "##################", "##########", "##########",
-		"#####.#####", "####..#####", "###....#####", "#......#####",
-		"........#####", "........#####", ".........#####"
-	};
-	static const int order[] = {0,8,2,10, 12,4,14,6, 3,11,1,9, 15,7,13,5};
-	if (images[press]) return images[press];
-	// The image provider owns these pixels even if the palette changes
-	// while Core Graphics is still using the previous image.
-	NSMutableData *pixels = [NSMutableData dataWithLength:FaceHeight * FaceWidth * sizeof(uint32_t)];
-	uint32_t (*face)[FaceWidth] = pixels.mutableBytes;
-	BOOL mask[FaceHeight][FaceWidth] = {};
-	const uint32_t *fill = tinted ? tint : Pass;
-	static const uint32_t shadows[] = {0xc65a32, 0xb73c62, 0xb83e8d, 0x7e357d};
-	CGFloat k = 1 - 0.13 * press / 4;
-	int w = round(18 * k) - 1, h = round(22 * k) - 1;
-	for (int j = 0; j < 22; j++) {
-		for (int i = 0; rows[j][i]; i++) {
-			if (rows[j][i] != '#') continue;
-			int x = round(i * w / 17.0), y = round(j * h / 21.0);
-			mask[y + 1][x + 1] = YES;
-			// Outline after compression so no edge drops out at 1x.
-			for (int dy = y + FaceTip - 1; dy <= y + FaceTip + 1; dy++)
-				for (int dx = x + FaceTip - 1; dx <= x + FaceTip + 1; dx++)
-					face[dy][dx] = 0xff110d18;
-		}
-	}
-	for (int y = 0; y <= h; y++) {
-		for (int x = 0; x <= w; x++) {
-			if (!mask[y + 1][x + 1]) continue;
-			CGFloat u = 17.0 * x / w, v = 21.0 * y / h;
-			CGFloat front = v + 0.71 * u - 0.018 * u * u - 16.55 + 1.2 * press;
-			CGFloat grain = (order[(y % 4) * 4 + x % 4] + 0.5) / 16;
-			CGFloat s = fmin(1, fmax(0, (u + 0.214 * v - 3.4) / 14.6));
-			CGFloat d = front + (0.5 - grain) * 8;
-			uint32_t *pixel = &face[y + FaceTip][x + FaceTip];
-			if (dark ? y + 1 + 0.58 * (x + 1) <= 7.5 : d < 0) {
-				*pixel = Paper;
-				continue;
-			}
-			*pixel = s < 0.52 ? Mix(fill[0], fill[1], s / 0.52) : Mix(fill[1], fill[2], (s - 0.52) / 0.48);
-			if (!dark) continue;
-			BOOL rim = NO;
-			for (int j = y; j <= y + 2; j++)
-				for (int i = x; i <= x + 2; i++)
-					if (!mask[j][i]) rim = YES;
-			if (rim) {
-				*pixel = v < 7 ? (0xff000000 | Highlight) : GuardRim(*pixel);
-			} else if (d <= -0.6) {
-				*pixel = 0xff000000 | Ink;
-			} else if (d < 3.5) {
-				*pixel = tinted ? Mix(*pixel, Ink, 0.4) : (0xff000000 | shadows[MIN(3, (int)u / 4)]);
-			}
-		}
-	}
-	CGColorSpaceRef space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
-	CGDataProviderRef provider = CGDataProviderCreateWithCFData((__bridge CFDataRef)pixels);
-	images[press] = CGImageCreate(FaceWidth, FaceHeight, 8, 32, sizeof face[0], space,
-		kCGBitmapByteOrder32Little | kCGImageAlphaPremultipliedFirst, provider, NULL, false, kCGRenderingIntentDefault);
-	CGDataProviderRelease(provider);
-	CGColorSpaceRelease(space);
-	return images[press];
-}
-
-static void Color(CGContextRef c, uint32_t rgb) {
-	CGContextSetRGBFillColor(c, ((rgb >> 16) & 255) / 255., ((rgb >> 8) & 255) / 255., (rgb & 255) / 255., 1);
-}
-
-static void Corona(CGContextRef c, CGFloat t) {
-	if (!glow) {
-		CGColorSpaceRef space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
-		static const uint32_t halo[] = {0xff852c, 0xff7659, 0xff76b9};
-		CGFloat stops[12];
-		for (int i = 0; i < 3; i++) {
-			uint32_t rgb = tinted ? tint[i] : halo[i];
-			stops[i * 4] = (rgb >> 16) / 255.;
-			stops[i * 4 + 1] = ((rgb >> 8) & 255) / 255.;
-			stops[i * 4 + 2] = (rgb & 255) / 255.;
-			stops[i * 4 + 3] = i == 1 ? 131/255. : 0;
-		}
-		glow = CGGradientCreateWithColorComponents(space, stops, NULL, 3);
-		CGColorSpaceRelease(space);
-	}
-	CGContextSaveGState(c);
-	CGContextSetAlpha(c, 1 - t);
-	CGFloat r = 14 - 10 * pow(1 - t, 3), radius = round(r);
-	CGContextDrawRadialGradient(c, glow, CGPointZero, r - 3, CGPointZero, r + 3, 0);
-	static const uint32_t orbit[] = {0xf1a461, 0xed8b67, 0xed797c, 0xed7199, 0xed6ab1, 0xdf68cc};
-	for (int i = 0; i < 36; i++) {
-		if (i % 9 == 0 || (i % 2 && i / 37.0 < t)) continue;
-		CGFloat a = i * M_PI / 18, d = radius + (i % 3 == 1);
-		CGFloat x = floor(cos(a) * d + 0.5), y = floor(sin(a) * d + 0.5);
-		int last = tinted ? 2 : 5;
-		int band = round((x + 9 + (y + 5) * 0.18) * last / 19);
-		Color(c, (tinted ? orbitColors : orbit)[MAX(0, MIN(last, band))]);
-		CGContextFillRect(c, CGRectMake(x, y, 1, 1));
-		if (i % 3 == 1)
-			CGContextFillRect(c, CGRectMake(floor(cos(a) * (d + 2) + 0.5), floor(sin(a) * (d + 2) + 0.5), 1, 1));
-	}
-	// Three marks straddle the ring, with a dark outer and light inner edge.
-	static const uint32_t ticks[] = {0xffbd71, 0xff78bd, 0xff79e6};
-	static const uint32_t shadows[] = {0xc65a32, 0xb73c62, 0xb83e8d};
-	int length = (int)round(3 * (1 - t)) + 1;
-	CGFloat y = -radius - ceil(length / 2.0);
-	CGContextRotateCTM(c, -M_PI_2);
-	for (int i = 0; i < 3; i++) {
-		uint32_t shadow = tinted ? tickShadows[i] : shadows[i], tick = tinted ? tint[i] : ticks[i];
-		// Each cell gets the fade once, including the two caps.
-		for (int step = 0; step < length; step++) {
-			Color(c, step == 0 ? shadow : step == length - 1 && t < 0.52 ? Highlight : tick);
-			CGContextFillRect(c, CGRectMake(-1, y + step, 2, 1));
-		}
-		CGContextRotateCTM(c, M_PI_2);
-	}
-	CGContextRestoreGState(c);
-}
+// One helper per overlay. Only the main thread reads or replaces the sprite.
+static CGImageRef bitmap;
+static CGFloat extentLeft = -Hotspot, extentTop = -Hotspot;
+static CGFloat extentRight = Side - Hotspot, extentBottom = Side - Hotspot;
+static CGColorSpaceRef srgb;
 
 @interface CursorView : NSView
-@property(nonatomic) CGFloat press;
-@property(nonatomic) CGFloat r0, r1, r2;
 @end
 @implementation CursorView
 - (BOOL)isFlipped { return YES; }
 - (NSView *)hitTest:(NSPoint)point { return nil; }
 - (void)drawRect:(NSRect)dirty {
+	(void)dirty;
+	if (!bitmap) return;
+	CGFloat w = extentRight - extentLeft, h = extentBottom - extentTop;
 	CGContextRef c = NSGraphicsContext.currentContext.CGContext;
 	CGContextSaveGState(c);
-	CGContextTranslateCTM(c, -extentLeft, -extentTop);
-	CGContextSetShouldAntialias(c, false);
-	CGFloat ripples[] = {self.r0, self.r1, self.r2};
-	for (int i = 0; i < 3; i++)
-		if (ripples[i] >= 0) Corona(c, ripples[i]);
-	const uint8_t *mark = marks.bytes;
-	for (NSUInteger i = 0; i < marks.length / 8; i++, mark += 8) {
-		int16_t x = (int16_t)(mark[0] | mark[1] << 8), y = (int16_t)(mark[2] | mark[3] << 8);
-		CGContextSetRGBFillColor(c, mark[6] / 255., mark[5] / 255., mark[4] / 255., mark[7] / 255.);
-		CGContextFillRect(c, CGRectMake(x, y, 1, 1));
-	}
-	// The first interior pixel stays at the hotspot. CGImage rows run
-	// opposite the flipped view, and the outline extends one point past it.
+	// CGImage rows run top-down; flip across the sprite's point rect in this
+	// flipped view so clipping via view.bounds.origin never moves the hotspot.
+	CGContextTranslateCTM(c, 0, h);
 	CGContextScaleCTM(c, 1, -1);
 	CGContextSetInterpolationQuality(c, kCGInterpolationNone);
-	int press = (int)round(fmax(0, fmin(1, self.press)) * 4);
-	CGContextDrawImage(c, CGRectMake(-FaceTip, FaceTip - FaceHeight, FaceWidth, FaceHeight), Face(press));
+	CGContextDrawImage(c, CGRectMake(0, 0, w, h), bitmap);
 	CGContextRestoreGState(c);
 }
 @end
 
-typedef struct { float v[8]; uint32_t target, owner, anchor; } Record;
+enum { OpShow = 1, OpHide = 2, OpRefresh = 3 };
+
+typedef struct {
+	uint32_t op;
+	float x, y, opacity;
+	int32_t left, top, right, bottom;
+	uint32_t target, owner, anchor;
+} Record;
 
 static CursorPanel *panel;
 static CursorView *view;
@@ -267,6 +73,32 @@ static void ReadAll(void *buffer, size_t size) {
 		if (n <= 0) Exit();
 		got += (size_t)n;
 	}
+}
+
+// Read and validate the complete image before sending anything to AppKit.
+static NSData *ReadBitmap(Record r) {
+	if (r.op != OpShow && r.op != OpRefresh) Exit();
+	if (!(r.left || r.top || r.right || r.bottom)) return nil;
+	int64_t w = ((int64_t)r.right - r.left) * Scale;
+	int64_t h = ((int64_t)r.bottom - r.top) * Scale;
+	if (w <= 0 || h <= 0 || w > MaxPixels / h) Exit();
+	NSMutableData *pixels = [NSMutableData dataWithLength:(NSUInteger)(w * h) * 4];
+	if (!pixels) Exit();
+	ReadAll(pixels.mutableBytes, pixels.length);
+	return pixels;
+}
+
+static void SetBitmap(Record r, NSData *pixels) {
+	extentLeft = r.left; extentTop = r.top; extentRight = r.right; extentBottom = r.bottom;
+	size_t w = (r.right - r.left) * Scale, h = (r.bottom - r.top) * Scale;
+	if (!srgb) srgb = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+	CGDataProviderRef provider = CGDataProviderCreateWithCFData((__bridge CFDataRef)pixels);
+	if (!provider) Exit();
+	if (bitmap) CGImageRelease(bitmap);
+	bitmap = CGImageCreate(w, h, 8, 32, w * 4, srgb,
+		kCGBitmapByteOrder32Little | kCGImageAlphaPremultipliedFirst, provider, NULL, false, kCGRenderingIntentDefault);
+	CGDataProviderRelease(provider);
+	if (!bitmap) Exit();
 }
 
 static NSWindowCollectionBehavior displayBehavior;
@@ -341,7 +173,7 @@ static BOOL Place(Record r, CGPoint at) {
 	NSInteger level = [row[(__bridge NSString *)kCGWindowLayer] integerValue];
 	// A drag that moves the window already includes that movement. Follow the
 	// window only when redrawing a point that has come to rest.
-	if (r.v[0] == 3 && anchored && CGPointEqualToPoint(at, lastPoint)) {
+	if (r.op == OpRefresh && anchored && CGPointEqualToPoint(at, lastPoint)) {
 		at = CGPointMake(bounds.origin.x + localPoint.x, bounds.origin.y + localPoint.y);
 	} else {
 		lastPoint = at;
@@ -379,7 +211,7 @@ static BOOL Place(Record r, CGPoint at) {
 	CFRelease(above);
 	if (placed && panel.level == level) {
 		Position(sprite, visible);
-		if (panel.alphaValue != r.v[3]) panel.alphaValue = r.v[3];
+		if (panel.alphaValue != r.opacity) panel.alphaValue = r.opacity;
 		return YES;
 	}
 	// Never expose a new position until WindowServer confirms its order.
@@ -391,8 +223,11 @@ static BOOL Place(Record r, CGPoint at) {
 	return YES;
 }
 
-static void Show(Record record) {
-	const float *r = record.v;
+static void Show(Record record, NSData *payload) {
+	if (payload) {
+		SetBitmap(record, payload);
+		view.needsDisplay = YES;
+	}
 	BOOL scoped = record.owner != 0;
 	if (lastTarget != record.target || lastOwner != record.owner) {
 		[panel orderOut:nil];
@@ -402,7 +237,7 @@ static void Show(Record record) {
 		lastOwner = record.owner;
 		anchored = NO;
 	}
-	CGPoint at = CGPointMake(r[1], r[2]);
+	CGPoint at = CGPointMake(record.x, record.y);
 	if (scoped) {
 		if (!Place(record, at)) {
 			if (panel.visible) { panel.alphaValue = 0; [panel orderOut:nil]; }
@@ -418,12 +253,7 @@ static void Show(Record record) {
 			panel.level = CGWindowLevelForKey(kCGCursorWindowLevelKey) - 1;
 			[panel orderFrontRegardless];
 		}
-		panel.alphaValue = r[3];
-	}
-	if (round(view.press * 4) != round(r[4] * 4) || view.r0 != r[5] || view.r1 != r[6] || view.r2 != r[7]) {
-		view.press = r[4];
-		view.r0 = r[5]; view.r1 = r[6]; view.r2 = r[7];
-		view.needsDisplay = YES;
+		panel.alphaValue = record.opacity;
 	}
 }
 
@@ -480,11 +310,7 @@ int main(int argc, char **argv) {
 		panel.collectionBehavior = behavior;
 		// Just below the real pointer, above menus and full-screen apps.
 		panel.level = CGWindowLevelForKey(kCGCursorWindowLevelKey) - 1;
-		// Until a drag grows it, the panel is the arrow's own cell.
-		extentLeft = extentTop = -Hotspot;
-		extentRight = extentBottom = Side - Hotspot;
 		view = [[CursorView alloc] initWithFrame:NSMakeRect(0, 0, Side, Side)];
-		view.r0 = view.r1 = view.r2 = -1;
 		panel.contentView = view;
 		// Ready: flags, then the panel's window number (little-endian) so the
 		// addon's own display captures can leave it out.
@@ -496,32 +322,25 @@ int main(int argc, char **argv) {
 		unsigned char ready[5] = { flags,
 			number & 0xff, (number >> 8) & 0xff, (number >> 16) & 0xff, number >> 24 };
 		if (write(STDOUT_FILENO, ready, sizeof ready) != sizeof ready) return 4;
-		dispatch_source_t watch = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
-		dispatch_source_set_timer(watch, DISPATCH_TIME_NOW, 500 * NSEC_PER_MSEC, 100 * NSEC_PER_MSEC);
-		dispatch_source_set_event_handler(watch, ^{ if (getppid() != parent) Exit(); });
-		dispatch_resume(watch);
+		// EOF normally ends the helper. Also watch the parent in case
+		// another process inherited its end of the socket.
+		__attribute__((objc_precise_lifetime)) dispatch_source_t death =
+			dispatch_source_create(DISPATCH_SOURCE_TYPE_PROC, (uintptr_t)parent, DISPATCH_PROC_EXIT, dispatch_get_main_queue());
+		if (death) {
+			dispatch_source_set_event_handler(death, ^{ Exit(); });
+			dispatch_resume(death);
+		}
+		if (getppid() != parent) Exit();
 		[NSThread detachNewThreadWithBlock:^{
-			// This loop never returns to the thread's own pool: drain per record.
+			// Bound in-flight work to one record at a time so the main queue
+			// never accumulates backlog and bitmap + placement apply atomically.
 			for (;;) @autoreleasepool {
 				Record record;
 				ReadAll(&record, sizeof record);
-				NSMutableData *payload = nil;
-				if (record.v[0] == 5) {
-					float count = record.v[1];
-					if (!(count >= 0 && count <= MaxMarks)) Exit();
-					payload = [[NSMutableData alloc] initWithLength:(NSUInteger)count * 8];
-					ReadAll(payload.mutableBytes, payload.length);
-				}
-				dispatch_async(dispatch_get_main_queue(), ^{
-					if (record.v[0] == 1 || record.v[0] == 3) Show(record);
-					else if (record.v[0] == 2) Hide();
-					else if (record.v[0] == 4) {
-						SetAppearance(record.v);
-						view.needsDisplay = YES;
-					} else if (record.v[0] == 5) {
-						SetMarks(record.v, payload);
-						view.needsDisplay = YES;
-					} else Exit();
+				NSData *payload = record.op == OpHide ? nil : ReadBitmap(record);
+				dispatch_sync(dispatch_get_main_queue(), ^{
+					if (record.op == OpHide) Hide();
+					else Show(record, payload);
 				});
 			}
 		}];
