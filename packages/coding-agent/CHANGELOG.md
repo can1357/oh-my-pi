@@ -8,7 +8,7 @@
 
 ### Fixed
 
-- Reading a version-specific PyPI project URL now shows that release instead of the latest version ([#23575](https://github.com/can1357/oh-my-pi/issues/23575)).
+- Reading a version-specific PyPI project URL now shows that release instead of the latest version ([#23575](https://github.com/can1357/oh-my-pi/issues/23575), [#23644](https://github.com/can1357/oh-my-pi/pull/23644) by [@holny](https://github.com/holny)).
 
 ## [19.8.6] - 2026-12-20
 
