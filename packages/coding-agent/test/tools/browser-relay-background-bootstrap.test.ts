@@ -31,14 +31,18 @@ interface ProbeReport {
 	filenameHeld?: unknown[];
 	filenameSuggested?: unknown[];
 	independent?: boolean;
+	session?: Record<string, unknown>;
 }
 
-function runProbe(env: { downloads?: boolean; downloadEvents?: boolean; scenario?: string } = {}): ProbeReport {
+function runProbe(
+	env: { downloads?: boolean; downloadEvents?: boolean; scenario?: string; session?: Record<string, unknown> } = {},
+): ProbeReport {
 	const proc = Bun.spawnSync([process.execPath, PROBE], {
 		env: {
 			...Bun.env,
 			PROBE_DOWNLOADS: env.downloads ? "1" : "0",
 			PROBE_DOWNLOAD_EVENTS: env.downloadEvents ? "1" : "0",
+			PROBE_SESSION: JSON.stringify(env.session ?? {}),
 			PROBE_SCENARIO: env.scenario ?? "",
 		},
 	});
@@ -79,6 +83,21 @@ it("survives a browser that never exposed chrome.downloads: still links the rela
 	expect(sent.find(frame => frame.t === "cdpEvent")).toMatchObject({ tabId: 5, method: "Page.loadEventFired" });
 });
 
+it.each(["afterRestart", "wakeOnComplete", "retryStorage"])(
+	"reports completion to the original tab at the resumed attempt after a service worker restart (%s)",
+	scenario => {
+		const options = { downloads: true, downloadEvents: true };
+		const before = runProbe({ ...options, scenario: "beforeRestart" });
+		expect(before.sent.filter(frame => frame.t === "download").at(-1)).toMatchObject({
+			download: { id: 7, state: "in_progress", resumeCount: 1 },
+		});
+		const after = runProbe({ ...options, scenario, session: before.session });
+		expect(after.sent[0]?.t).toBe("hello");
+		expect(after.sent.filter(frame => frame.t === "download")).toMatchObject([
+			{ tabId: 5, download: { id: 7, state: "complete", resumeCount: 1 } },
+		]);
+	},
+);
 it("keeps the viewer PDF through interruption and orders delayed Chrome snapshots before completion", () => {
 	const { sent, independent } = runProbe({ downloads: true, scenario: "resume" });
 	expect(independent).toBe(true);

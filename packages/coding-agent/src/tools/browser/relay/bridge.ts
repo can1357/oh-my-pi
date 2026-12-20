@@ -199,6 +199,7 @@ interface ExtInstance {
 		ompBuild?: string;
 		reloadProtocol?: number;
 		downloadsProtocol?: number;
+		downloadRecovery?: boolean;
 		overlayProtocol?: number;
 		panelProtocol?: number;
 	} | null;
@@ -994,6 +995,7 @@ export class RelayBridge {
 			ompBuild: typeof msg.ompBuild === "string" ? msg.ompBuild : undefined,
 			reloadProtocol: msg.reloadProtocol,
 			downloadsProtocol: msg.downloadsProtocol,
+			downloadRecovery: msg.downloadRecovery,
 			overlayProtocol: msg.overlayProtocol,
 			panelProtocol: msg.panelProtocol,
 		};
@@ -3152,12 +3154,28 @@ export class RelayBridge {
 	#onDownload(inst: ExtInstance, item: RelayDownloadItem, reportedTabId: number | undefined): void {
 		const itemKey = tabKeyOf(inst.code, item.id);
 		let owner = this.#downloadOwners.owner(itemKey);
+		if (owner === undefined && item.resumeCount !== undefined) {
+			// Only an exact, previously confirmed owner may recover a change. Never consult
+			// armed sites, opener lineage or the filename reserved for the next creation.
+			if (!inst.info?.downloadRecovery || reportedTabId === undefined) return;
+			const tabKey = tabKeyOf(inst.code, reportedTabId);
+			// Hello can precede the page worker's first arm. The existing per-tab
+			// replay queue keeps the snapshot until that exact tab has a listener.
+			if (!this.#tabs.has(tabKey)) return;
+			owner = this.#downloadOwners.created(itemKey, item, tabKey, key => key === tabKey);
+		}
 		if (owner === undefined) {
-			// A change after the owner expired must not take another tab's pending name.
-			if (item.resumeCount !== undefined) return;
 			const reportedBy = reportedTabId === undefined ? undefined : tabKeyOf(inst.code, reportedTabId);
 			owner = this.#downloadOwners.created(itemKey, item, reportedBy, tabKey => this.#tabDriven(tabKey));
 			this.#log("download attributed", { item: itemKey, owner });
+			if (inst.info?.downloadRecovery && owner.kind === "tab") {
+				const tabId = this.#tabs.get(owner.tabKey)?.tabId;
+				if (tabId !== undefined) {
+					void this.#rpc({ op: "rememberDownloadOwner", downloadId: item.id, tabId }, inst).catch(() => {
+						this.#log("download owner could not be saved", { item: itemKey });
+					});
+				}
+			}
 			this.#nameDownload(inst, item.id, owner);
 			for (const tabKey of this.#downloadOwners.armedTabs()) {
 				if (owner.kind === "tab" && owner.tabKey === tabKey) continue;

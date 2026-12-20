@@ -100,6 +100,8 @@ export type RelayRpcRequest =
 	 * (briefly) for a `nameDownload`; while off it is never held.
 	 */
 	| { op: "nameDownloads"; active: boolean }
+	/** Retain the discovery relay’s confirmed owner until the download ends. */
+	| { op: "rememberDownloadOwner"; downloadId: number; tabId: number }
 	/** Chrome's filename choice for download `downloadId`: `filename` relative to Chrome's download folder, absent for Chrome's own. */
 	| { op: "nameDownload"; downloadId: number; filename?: string }
 	/**
@@ -330,6 +332,7 @@ export type ExtToRelayMessage =
 			/** Capability versions ({@link EXTENSION_RELOAD_PROTOCOL_VERSION} etc.); every optional field is absent in older extensions. */
 			reloadProtocol?: number;
 			downloadsProtocol?: number;
+			downloadRecovery?: boolean;
 			overlayProtocol?: number;
 			panelProtocol?: number;
 	  }
@@ -344,7 +347,7 @@ export type ExtToRelayMessage =
 	| { t: "tabCreated"; tab: TabSnapshot }
 	| { t: "tabUpdated"; tab: TabSnapshot }
 	| { t: "tabRemoved"; tabId: number }
-	/** A download Chrome created or changed; `tabId` names the driven tab whose page reported it, when one did. */
+	/** On creation, `tabId` names the reporting page. On changes it can only name a confirmed owner (downloadRecovery). */
 	| { t: "download"; download: RelayDownloadItem; tabId?: number }
 	| ({ t: "rpcResult" } & RequestResult);
 

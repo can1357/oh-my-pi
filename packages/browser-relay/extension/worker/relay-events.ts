@@ -9,7 +9,7 @@ import type {
 import { DownloadPairing } from "../download-pairing";
 import { onForeignFramesHidden } from "../foreign-frames";
 import { attachmentEnded } from "./attachments";
-import { broadcastRelayEvent } from "./relay";
+import { broadcastRelayEvent, eraseWaitingDownload } from "./relay";
 import { snapshot } from "./tabs";
 
 /** Pairs the downloads driven tabs' pages report with Chrome's download items. */
@@ -37,10 +37,63 @@ const relayRequests = new Map<string, number>();
 const relayItems = new Set<number>();
 /** Deliver snapshots for one item in Chrome event order, even when search() answers out of order. */
 const pendingChanges = new Map<number, Promise<void>>();
-const resumes = new Map<number, number>();
+interface DownloadSession {
+	resumeCount: number;
+	relayItem: boolean;
+	tabId?: number;
+}
+
+// Chrome reuses tab ids across browser runs. Session storage shares exactly that
+// lifetime and survives worker suspension; never persist URLs or filenames.
+const sessions = new Map<number, Promise<DownloadSession | undefined>>();
+
+function sessionKey(id: number): string {
+	return "ompDownload:" + id;
+}
+
+function downloadSession(id: number): Promise<DownloadSession | undefined> {
+	const current = sessions.get(id);
+	if (current) return current;
+	const key = sessionKey(id);
+	const restored = (async (): Promise<DownloadSession | undefined> => {
+		const empty = { resumeCount: 0, relayItem: false };
+		if (!chrome.storage?.session) return empty;
+		for (let attempt = 0; attempt < 2; attempt++) {
+			try {
+				const stored = (await chrome.storage.session.get({ [key]: null }))[key] as DownloadSession | null;
+				if (!stored || !Number.isSafeInteger(stored.resumeCount) || stored.resumeCount < 0) return empty;
+				return stored;
+			} catch {
+				// A transient read failure must never reset a persisted generation.
+			}
+		}
+		return undefined;
+	})();
+	sessions.set(id, restored);
+	void restored.then(session => {
+		if (!session && sessions.get(id) === restored) sessions.delete(id);
+	});
+	return restored;
+}
+
+function saveSession(id: number, session: DownloadSession): void {
+	void chrome.storage?.session?.set({ [sessionKey(id)]: { ...session } }).catch(() => {});
+}
+
+/** Ignore late acknowledgements after completion or erasure. */
+export function rememberDownloadOwner(id: number, tabId: number): void {
+	const active = sessions.get(id);
+	if (!active) return;
+	void active.then(session => {
+		if (!session || sessions.get(id) !== active || session.tabId !== undefined) return;
+		session.tabId = tabId;
+		saveSession(id, session);
+	});
+}
 
 function forgetDownload(id: number): void {
-	resumes.delete(id);
+	sessions.delete(id);
+	void chrome.storage?.session?.remove?.(sessionKey(id)).catch(() => {});
 	relayItems.delete(id);
 	suggestedNames.delete(id);
 }
@@ -161,28 +214,39 @@ export function installRelayEvents(): void {
 		} else {
 			tabId = downloads.created(item.finalUrl || item.url);
 		}
+		const session = { resumeCount: 0, relayItem: relayItems.has(item.id) };
+		sessions.set(item.id, Promise.resolve(session));
+		if (session.relayItem) saveSession(item.id, session);
 		broadcastRelayEvent({ t: "download", download: relayDownloadItem(item), ...(tabId === undefined ? {} : { tabId }) });
 	});
 	chrome.downloads?.onChanged.addListener(delta => {
 		if (!FORWARDED_CHANGES.some(key => key in delta)) return;
 		const id = delta.id;
 		// Record the actual transition, even if a fast retry ends before search resolves.
-		if (delta.state?.previous === "interrupted" && delta.state.current === "in_progress") {
-			resumes.set(id, (resumes.get(id) ?? 0) + 1);
-		}
-		const resumeCount = resumes.get(id) ?? 0;
+		const active = downloadSession(id);
+		const attempt = active.then(session => {
+			if (!session || sessions.get(id) !== active) return;
+			if (delta.state?.previous === "interrupted" && delta.state.current === "in_progress") {
+				session.resumeCount++;
+				saveSession(id, session);
+			}
+			return session.resumeCount;
+		});
 		const snapshot = chrome.downloads.search({ id }).catch(() => []);
 		const previous = pendingChanges.get(id);
 		const send = async () => {
 			await previous;
 			const [item] = await snapshot;
-			if (!item || !pendingChanges.has(id)) return;
+			const resumeCount = await attempt;
+			const session = await active;
+			if (!item || !session || resumeCount === undefined || sessions.get(id) !== active) return;
 			// A search started in a previous attempt can see the newest attempt's
 			// interruption. Only the newer request may publish that snapshot.
-			if ((resumes.get(id) ?? 0) > resumeCount) return;
+			if (session.resumeCount > resumeCount) return;
+			if (session.relayItem) relayItems.add(id);
 			if (forwarded(item)) {
 				const download = { ...relayDownloadItem(item), resumeCount, canResume: item.canResume };
-				broadcastRelayEvent({ t: "download", download });
+				broadcastRelayEvent({ t: "download", download }, session.tabId);
 			}
 			// A viewer PDF was requested by the relay. Losing its ID here would
 			// make the resumed item look like the extension's own export.
@@ -197,6 +261,7 @@ export function installRelayEvents(): void {
 	});
 	chrome.downloads?.onErased?.addListener(id => {
 		pendingChanges.delete(id);
+		eraseWaitingDownload(id);
 		forgetDownload(id);
 	});
 	// Registered once at start, as Chrome requires; a download nobody names gets Chrome's own name at once.

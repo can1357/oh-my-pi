@@ -5,13 +5,14 @@
  * host, the relay, the panel and the tabs saw. Scenario from the environment: `PROBE_DOWNLOADS`, `PROBE_DOWNLOAD_EVENTS`,
  * `PROBE_SCENARIO` (`panel`, `overlay`, `epoch`, `chunk`, `reconnect`, `refused`).
  */
-import { FakePort, probe } from "./browser-relay-background-stubs";
+import { FakePort, probe, sessionArea } from "./browser-relay-background-stubs";
 
 /**
  * The worker, loaded after the stubs. A non-literal specifier keeps it out of this package's type program: it is
  * typed against Chrome's and the DOM's types in `browser-relay`'s own.
  */
 const WORKER: string = "../../../browser-relay/extension/background";
+if (Bun.env.PROBE_SESSION) await sessionArea.set(JSON.parse(Bun.env.PROBE_SESSION));
 await import(WORKER);
 
 async function settle(): Promise<void> {
@@ -92,10 +93,12 @@ async function openPanel(): Promise<FakePort> {
 await settle();
 const report: Record<string, unknown> = {};
 // Nothing but the link request goes out before a relay listens.
-report.postedBeforeLinked = [...host().posted];
-host().hostSays({ t: "linked" });
-await settle();
-
+const waking = Bun.env.PROBE_SCENARIO === "wakeOnComplete";
+if (!waking) {
+	report.postedBeforeLinked = [...host().posted];
+	host().hostSays({ t: "linked" });
+	await settle();
+}
 switch (Bun.env.PROBE_SCENARIO) {
 	case "resume": {
 		const url = "https://example.com/viewer.pdf";
@@ -278,11 +281,12 @@ switch (Bun.env.PROBE_SCENARIO) {
 		if (Bun.env.PROBE_DOWNLOAD_EVENTS === "1") {
 			// The relay asks about the site's automatic-downloads setting, which this browser has no API for.
 			relaySays({ t: "rpc", id: 1, op: "allowDownloads", url: "https://example.com/report" });
-			// A driven tab's page reports a download; Chrome then creates its item and later finishes it.
-			fire("debuggerOnEvent", { tabId: 5 }, "Page.downloadWillBegin", {
-				guid: "g",
-				url: "https://example.com/report.pdf",
-			});
+			// Only the original scenario has a page report. Recovery must rely on the relay's saved owner.
+			if (!Bun.env.PROBE_SCENARIO)
+				fire("debuggerOnEvent", { tabId: 5 }, "Page.downloadWillBegin", {
+					guid: "g",
+					url: "https://example.com/report.pdf",
+				});
 			const item = {
 				id: 7,
 				url: "https://example.com/report.pdf",
@@ -298,7 +302,34 @@ switch (Bun.env.PROBE_SCENARIO) {
 				startTime: "2026-12-03T10:00:00.000Z",
 				exists: true,
 			};
+			if (waking || Bun.env.PROBE_SCENARIO === "afterRestart" || Bun.env.PROBE_SCENARIO === "retryStorage") {
+				if (Bun.env.PROBE_SCENARIO === "retryStorage") sessionArea.failNextRead();
+				probe.searchResult = [
+					{ ...item, state: "complete", filename: "/tmp/report.pdf", fileSize: 4, bytesReceived: 4 },
+				];
+				fire("downloadsOnChanged", { id: 7, state: { previous: "in_progress", current: "complete" } });
+				await settle();
+				if (waking) {
+					report.postedBeforeLinked = [...host().posted];
+					host().hostSays({ t: "linked" });
+					await settle();
+				}
+				break;
+			}
 			fire("downloadsOnCreated", item);
+			if (Bun.env.PROBE_SCENARIO === "beforeRestart") {
+				await settle();
+				relaySays({ t: "rpc", id: 2, op: "rememberDownloadOwner", downloadId: 7, tabId: 5 });
+				await settle();
+				probe.searchResult = [{ ...item, state: "interrupted", canResume: true, error: "NETWORK_FAILED" }];
+				fire("downloadsOnChanged", { id: 7, state: { previous: "in_progress", current: "interrupted" } });
+				await settle();
+				probe.searchResult = [item];
+				fire("downloadsOnChanged", { id: 7, state: { previous: "interrupted", current: "in_progress" } });
+				await settle();
+				report.session = await sessionArea.get();
+				break;
+			}
 			// Nobody names downloads: Chrome's filename choice is never held.
 			const suggested: unknown[] = [];
 			const held = probe.listeners.downloadsOnDeterminingFilename?.map(listener =>

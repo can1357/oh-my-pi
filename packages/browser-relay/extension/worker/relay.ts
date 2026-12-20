@@ -182,6 +182,7 @@ async function buildHello(origin: Link): Promise<ExtToRelayMessage> {
 		// the actionable "predates download tracking" error instead of a generic not-found.
 		downloadsProtocol:
 			chrome.downloads === undefined ? undefined : DOWNLOADS_PROTOCOL_VERSION,
+		downloadRecovery: origin === link && chrome.downloads !== undefined,
 		overlayProtocol: OVERLAY_PROTOCOL_VERSION,
 		panelProtocol: PANEL_PROTOCOL_VERSION,
 		tabs: snapshots,
@@ -233,11 +234,43 @@ function handleRelayLine(raw: string, origin: Link, sendReply: (message: ExtToRe
 	}
 }
 
+export function isDiscoveryLink(origin: RelayLink): boolean {
+	return origin === link;
+}
+
 const chatLinks = new Set<(message: ExtToRelayMessage) => void>();
 
+// A terminal change may be the only event waking a suspended worker. Keep the
+// latest confirmed snapshot per item until the discovery link finishes hello.
+type DownloadEvent = Extract<ExtToRelayMessage, { t: "download" }>;
+const waitingDownloads = new Map<number, { event: DownloadEvent; at: number }>();
+const MAX_WAITING_DOWNLOADS = 50;
+const DOWNLOAD_RELINK_MS = 5 * 60_000;
+let readyLink: Link | null = null;
+
+export function eraseWaitingDownload(id: number): void {
+	waitingDownloads.delete(id);
+}
+
+function sendOwnedDownload(event: DownloadEvent): void {
+	const id = event.download.id;
+	waitingDownloads.delete(id);
+	if (readyLink && readyLink === link && post(event)) return;
+	waitingDownloads.set(id, { event, at: Date.now() });
+	if (waitingDownloads.size > MAX_WAITING_DOWNLOADS) {
+		const oldest = waitingDownloads.keys().next();
+		if (!oldest.done) waitingDownloads.delete(oldest.value);
+	}
+}
+
 /** Forward browser lifecycle events to each bridge tracking this Chrome profile. */
-export function broadcastRelayEvent(message: ExtToRelayMessage): void {
-	post(message);
+export function broadcastRelayEvent(message: ExtToRelayMessage, ownerTabId?: number): void {
+	// Only the discovery relay can recover its own attribution. Chat links are independent.
+	if (message.t === "download" && ownerTabId !== undefined) {
+		sendOwnedDownload({ ...message, tabId: ownerTabId });
+	} else {
+		post(message);
+	}
 	for (const send of chatLinks) send(message);
 }
 
@@ -275,6 +308,10 @@ function linked(): void {
 	void setBadge(true);
 	void buildHello(epoch).then((hello) => {
 		if (link !== epoch || !post(hello)) return;
+		readyLink = epoch;
+		for (const [id, { event, at }] of waitingDownloads) {
+			if (Date.now() - at >= DOWNLOAD_RELINK_MS || post(event)) waitingDownloads.delete(id);
+		}
 		// A new link starts idle; tell the relay right away when it isn't.
 		if (busyReasons.size > 0) post({ t: "busy", busy: true });
 	});
@@ -286,6 +323,7 @@ function unlinked(reason: string): void {
 	clearLinkDeadline();
 	const epoch = link;
 	link = null;
+	readyLink = null;
 	void setBadge(false);
 	if (!epoch) return;
 	epoch.close(reason);

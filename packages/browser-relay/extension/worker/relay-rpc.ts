@@ -6,8 +6,8 @@ import { pastForeignFrames } from "../foreign-frames";
 import { attachTab, detachTab, sendToTab } from "./attachments";
 import { enqueueGroupOp, groupRelayTabs, isNonEmpty } from "./groups";
 import { relayOverlay } from "./overlay-host";
-import type { RelayLink } from "./relay";
-import { allowAutomaticDownloads, downloadForTab, nameDownload, setDownloadNaming } from "./relay-events";
+import { isDiscoveryLink, type RelayLink } from "./relay";
+import { allowAutomaticDownloads, downloadForTab, nameDownload, rememberDownloadOwner, setDownloadNaming } from "./relay-events";
 import { navigateTab, removeTab, selectTab, snapshot } from "./tabs";
 
 /** Run one relay RPC; `origin` is the link epoch it came in on, which alone can carry its answer. */
@@ -63,6 +63,9 @@ export async function runRelayRpc(request: RelayRpcRequest, origin: RelayLink): 
 			return await allowAutomaticDownloads(request.url);
 		case "nameDownloads":
 			setDownloadNaming(request.active);
+			return {};
+		case "rememberDownloadOwner":
+			if (isDiscoveryLink(origin)) rememberDownloadOwner(request.downloadId, request.tabId);
 			return {};
 		case "nameDownload":
 			nameDownload(request.downloadId, request.filename);

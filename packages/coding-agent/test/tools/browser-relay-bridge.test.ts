@@ -2341,6 +2341,54 @@ describe("RelayBridge downloads", () => {
 		]);
 	});
 
+	it("replays a recovered completion received before the original tab reattaches to the restarted relay", async () => {
+		const { bridge, ext } = relay(
+			[tab({ tabId: 1 }), tab({ tabId: 2 })],
+			{},
+			{ downloadsProtocol: 2, downloadRecovery: true },
+		);
+		await fromExt(bridge, ext, {
+			t: "download",
+			tabId: 1,
+			download: item(7, { resumeCount: 1, state: "complete", filename: "/d/original.csv" }),
+		});
+		const [other, otherId] = client(bridge, pageId(2));
+		await arm(bridge, otherId, 2, { armed: false });
+		expect(events(other, "OMP.download")).toHaveLength(0);
+		const [worker, id] = client(bridge, pageId(1));
+		await arm(bridge, id, 1, { armed: false });
+		await arm(bridge, id, 1);
+		expect(events(worker, "OMP.download").map(e => e.params)).toMatchObject([
+			{ targetId: pageId(1), download: { id: 7, state: "complete", filename: "/d/original.csv" } },
+		]);
+	});
+
+	it("restores a resumed download after relay restart without consuming another pending filename", async () => {
+		const tabs = [tab({ tabId: 1 }), tab({ tabId: 2, url: "https://bank.example/statements" })];
+		const { bridge, ext } = relay(tabs, {}, { downloadsProtocol: 2, downloadRecovery: true });
+		const [one] = await driveTab(bridge, ext, 1);
+		const [two, id] = await driveTab(bridge, ext, 2);
+		await arm(bridge, id, 2, { wait: true, filename: "next.csv" });
+		await ack(bridge, ext, "nameDownloads");
+		await ack(bridge, ext, "allowDownloads");
+		await fromExt(bridge, ext, { t: "download", tabId: 1, download: item(7, { resumeCount: 1 }) });
+		await fromExt(bridge, ext, {
+			t: "download",
+			download: item(7, { resumeCount: 0, state: "complete", filename: "/d/stale.csv" }),
+		});
+		await fromExt(bridge, ext, {
+			t: "download",
+			download: item(7, { resumeCount: 1, state: "complete", filename: "/d/original.csv" }),
+		});
+		await fromExt(bridge, ext, { t: "download", tabId: 2, download: item(8) });
+		expect(events(one, "OMP.download").map(e => e.params)).toMatchObject([
+			{ download: { id: 7, state: "in_progress" } },
+			{ download: { id: 7, state: "complete", filename: "/d/original.csv" } },
+		]);
+		expect(events(two, "OMP.download").map(e => e.params)).toMatchObject([{ download: { id: 8 } }]);
+		expect(ext.rpcs("nameDownload").map(rpc => [rpc.downloadId, rpc.filename])).toEqual([[8, "next.csv"]]);
+		expect(ext.rpcs("rememberDownloadOwner")).toContainEqual(expect.objectContaining({ downloadId: 8, tabId: 2 }));
+	});
 	it("does not use a new tab's filename for an update without a known owner", async () => {
 		const { bridge, ext } = relay(
 			[tab({ tabId: 1, url: "https://bank.example/statements" })],

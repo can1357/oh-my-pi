@@ -112,9 +112,17 @@ const event = (name: string) => ({
 /** `chrome.storage` area over a map, honoring the key shapes `get` accepts. */
 function storageArea() {
 	const items = new Map<string, unknown>();
+	let failRead = false;
 	return {
 		onChanged: event("storageAreaChanged"),
+		failNextRead() {
+			failRead = true;
+		},
 		async get(keys?: string | string[] | Record<string, unknown> | null): Promise<Record<string, unknown>> {
+			if (failRead) {
+				failRead = false;
+				throw new Error("storage temporarily unavailable");
+			}
 			if (keys === undefined || keys === null) return Object.fromEntries(items);
 			if (typeof keys === "string") keys = [keys];
 			if (Array.isArray(keys))
@@ -122,6 +130,9 @@ function storageArea() {
 			const found: Record<string, unknown> = {};
 			for (const key in keys) found[key] = items.has(key) ? items.get(key) : keys[key];
 			return found;
+		},
+		async remove(keys: string | string[]): Promise<void> {
+			for (const key of typeof keys === "string" ? [keys] : keys) items.delete(key);
 		},
 		async set(values: Record<string, unknown>): Promise<void> {
 			for (const key in values) items.set(key, values[key]);
@@ -143,6 +154,7 @@ function tabFor(id: number): StubTab {
 	);
 }
 
+export const sessionArea = storageArea();
 const globals = globalThis as Record<string, unknown>;
 globals.chrome = {
 	runtime: {
@@ -168,7 +180,7 @@ globals.chrome = {
 	},
 	storage: {
 		local: storageArea(),
-		session: storageArea(),
+		session: sessionArea,
 		onChanged: event("storageChanged"),
 	},
 	alarms: { create: async () => {}, clear: async () => true, getAll: async () => [], onAlarm: event("alarm") },
