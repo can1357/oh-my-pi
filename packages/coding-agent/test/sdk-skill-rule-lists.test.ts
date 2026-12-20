@@ -21,7 +21,8 @@ import { type CreateAgentSessionOptions, createAgentSession } from "@oh-my-pi/pi
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { logger, removeSyncWithRetries, Snowflake } from "@oh-my-pi/pi-utils";
+import { removeSyncWithRetries, Snowflake } from "@oh-my-pi/pi-utils";
+import { runBun } from "./helpers/Ucodingagen30";
 import { bareSessionOptions } from "./helpers/sdk-bare-session";
 
 function skill(name: string): Skill {
@@ -357,8 +358,8 @@ describe("skill:// and rule:// lists a top-level session publishes", () => {
 		expect(seen).toEqual({ rule: "# starting-rule", skills: ["starting-skill"] });
 	});
 
-	// Plan A′ (finding 2): a session that republished over a live newer session must leave its list when it ends; a
-	// hand-back is only an exact undo, so it never overwrites a publish another session made later.
+	// A session that republished over a live newer session leaves its list when it ends: a hand-back is only an exact
+	// undo, so it never overwrites a publish another session made later.
 	it("keeps a republished older session's rules when it ends while a newer session stays live", async () => {
 		const a = await open("a", { rules: [rule("shared"), rule("a-only")] });
 		await open("b", { rules: [rule("shared"), rule("b-only")] });
@@ -450,29 +451,39 @@ describe("skill:// and rule:// lists a top-level session publishes", () => {
 		expect((failure as Error).message).toBe('Agent "late" was replaced during session initialization.');
 	});
 
-	it("logs a rules observer's error with a BigInt cause during a later startup that fails, and keeps the live session's lists", async () => {
+	it("keeps the live session's lists when a rules observer throws an error with a BigInt cause during a later startup that fails", async () => {
 		await open("host");
-		const logDir = fs.mkdtempSync(path.join(os.tmpdir(), `pi-sdk-skill-rule-lists-log-${Snowflake.next()}-`));
-		tempDirs.push(logDir);
 		const agentRegistry = new AgentRegistry();
 		spyOn(agentRegistry, "attachSession").mockReturnValue(false);
 		const unsubscribe = onActiveRulesChange(() => {
 			unsubscribe();
-			// `JSON.stringify` throws on a BigInt, so a log record that serializes this error's `cause` is lost.
 			throw new Error("observer failed", { cause: 1n });
 		});
 
-		logger.setTransports({ file: logDir });
-		try {
-			await expect(open("late", { agentRegistry })).rejects.toThrow(
-				'Agent "late" was replaced during session initialization.',
-			);
-		} finally {
-			// Closing the test's file transport writes its buffered records.
-			logger.setTransports({ file: true });
-		}
+		await expect(open("late", { agentRegistry })).rejects.toThrow(
+			'Agent "late" was replaced during session initialization.',
+		);
 
 		expect(await unscoped()).toEqual({ skills: ["host-skill"], rules: ["host-rule"] });
+	});
+
+	it("writes a rules observer's error with a BigInt cause to the log file", async () => {
+		// `JSON.stringify` throws on a BigInt, so a log record that serializes this error's `cause` is lost. The probe
+		// runs in its own process, with its own log directory and level, so this process's logger is left as it is.
+		const root = fs.mkdtempSync(path.join(os.tmpdir(), `pi-sdk-skill-rule-lists-log-${Snowflake.next()}-`));
+		tempDirs.push(root);
+		const logDir = path.join(root, "logs");
+		fs.mkdirSync(logDir);
+		const probe = path.join(import.meta.dir, "fixtures", "active-rules-observer-log-probe.ts");
+
+		const { exitCode, stderr } = await runBun([probe, logDir], path.resolve(import.meta.dir, "../../.."), {
+			...process.env,
+			HOME: root,
+			TMPDIR: root,
+			OMP_LOG_LEVEL: "warn",
+		});
+
+		expect(exitCode, stderr).toBe(0);
 		const records = fs
 			.readdirSync(logDir)
 			.flatMap(name => fs.readFileSync(path.join(logDir, name), "utf8").split("\n"))
