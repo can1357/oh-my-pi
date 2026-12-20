@@ -82,7 +82,7 @@ describe("Agent — buildSideRequestContext", () => {
 	});
 
 	it("returns empty tools when owned dialect is active", async () => {
-		const context = await makeAgent({ dialect: "glm" }).buildSideRequestContext(sideRequest);
+		const context = await makeAgent({ dialect: "glm", textToolCalls: true }).buildSideRequestContext(sideRequest);
 		expect(context.tools).toEqual([]);
 		expect(context.systemPrompt).toEqual(["system"]);
 	});

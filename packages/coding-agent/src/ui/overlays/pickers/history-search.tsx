@@ -5,11 +5,12 @@
  * second click) puts the prompt in the editor; ⌦ at the end of the query
  * deletes the selected prompt from history.
  *
- * When the host gives a scheduler, query edits search after a quiet period;
- * navigation and picks run a pending search first so they act on the
+ * When the host gives a scheduler, query edits search after a quiet period
+ * and the search runs in short slices between keys, so typing never waits on
+ * it; navigation and picks finish a pending search first so they act on the
  * current query's results.
  */
-import { batch, type JSXNode, type KeyEvent, signal } from "@oh-my-pi/pi-tui";
+import { batch, type JSXNode, type KeyEvent, onCleanup, signal } from "@oh-my-pi/pi-tui";
 import { shortenHome } from "@oh-my-pi/pi-tui/text/sanitize";
 import type { TspPickerAction, TspPickerItem } from "@oh-my-pi/pi-wire";
 import "../../styles/pickers/history";
@@ -30,12 +31,19 @@ export interface HistorySearchEntry {
 	readonly cwd?: string;
 }
 
+/** A search run in steps: each `next()` does a bounded slice of it, the last returns the results. */
+export type HistorySearchSteps = Iterator<void, readonly HistorySearchEntry[], void>;
+
 /** Searchable prompt history. */
 export interface HistorySource {
-	search(query: string, limit: number): readonly HistorySearchEntry[];
+	/** Search for `query` in steps (`HistoryStorage.searchSteps`); `return()` abandons it. */
+	searchSteps(query: string, limit: number): HistorySearchSteps;
 	getRecent(limit: number): readonly HistorySearchEntry[];
 	delete(id: number): void;
 }
+
+/** Runs `run` after `ms`; returns its cancel. */
+type Schedule = (run: () => void, ms: number) => () => void;
 
 export interface HistorySearchProps {
 	readonly source: HistorySource;
@@ -43,12 +51,17 @@ export interface HistorySearchProps {
 	onCancel(): void;
 	/** The clock ages are measured against (default `Date.now`). */
 	now?(): number;
-	/** Run `search` after `ms` of quiet; returns its cancel. Absent: every edit searches at once. */
-	schedule?(search: () => void, ms: number): () => void;
+	/** Timers for the quiet period and the slices. Absent: every edit searches at once, to the end. */
+	schedule?: Schedule;
 }
 
 const RESULT_LIMIT = 100;
+/** Quiet time after an edit before its search starts. */
 const DEBOUNCE_MS = 100;
+/** Longest a search runs before letting keys and frames through. */
+const SLICE_MS = 8;
+/** Characters of a prompt a row can show: prompts can be megabytes, and the rest never reaches the screen. */
+const SHOWN_CHARS = 1024;
 const actions = (): TspPickerAction[] => [
 	pickerAction("insert", "Insert", confirmKbd(), { primary: true }),
 	pickerAction("close", "Close", cancelKbd(), { end: true }),
@@ -62,9 +75,42 @@ function queryTokens(query: string): string[] {
 		.filter(token => token.length > 0);
 }
 
-/** A key-path safe id stable across queries (prompts may hold `/` and newlines). */
-function entryKey(entry: HistorySearchEntry): string {
-	return `${entry.created_at}-${Bun.hash(entry.prompt).toString(36)}`;
+/** A result as the list draws it, derived once per search. */
+interface ResultRow {
+	/** Item id: the entry's id, unique within a result set. */
+	readonly key: string;
+	readonly entry: HistorySearchEntry;
+	/** The first line, whitespace collapsed. */
+	readonly label: string;
+	/** The prompt on one line. */
+	readonly line: string;
+}
+
+function resultRow(entry: HistorySearchEntry): ResultRow {
+	const head = entry.prompt.slice(0, SHOWN_CHARS);
+	return {
+		key: String(entry.id),
+		entry,
+		label: head.trim().split("\n", 1)[0]!.replace(/\s+/g, " ").trim(),
+		line: head.replace(/\s+/g, " ").trim(),
+	};
+}
+
+/** What the list shows. */
+interface Results {
+	/** The trimmed query the rows answer; empty for recent history. */
+	readonly query: string;
+	readonly tokens: readonly string[];
+	readonly rows: readonly ResultRow[];
+	/** Each row's {@link ResultRow.line} by key, as the terminal look reads it. */
+	readonly prompts: Readonly<Record<string, string>>;
+}
+
+/** A search under way: its query, its steps once started, and the cancel of its next scheduled run. */
+interface Search {
+	readonly query: string;
+	steps?: HistorySearchSteps;
+	cancel?: () => void;
 }
 
 /** Keys ({@link selectKeyId}) the query field never takes: they move through results. */
@@ -81,57 +127,82 @@ const NAVIGATION: Readonly<Record<string, true>> = {
 export function HistorySearch(props: HistorySearchProps): JSXNode {
 	const now = (): number => props.now?.() ?? Date.now();
 	const line = signal<LineState>({ text: "", cursor: 0 });
-	const results = signal<readonly HistorySearchEntry[]>([]);
-	/** The trimmed query `results` belong to. */
-	const resultsQuery = signal("");
+	const results = signal<Results>({ query: "", tokens: [], rows: [], prompts: {} });
 	const selected = signal<string | null>(null);
-	let cancelPending: (() => void) | undefined;
+	let running: Search | undefined;
 
-	const update = (): void => {
-		cancelPending?.();
-		cancelPending = undefined;
-		const query = line().text.trim();
-		const found = query ? props.source.search(query, RESULT_LIMIT) : props.source.getRecent(RESULT_LIMIT);
+	const show = (query: string, found: readonly HistorySearchEntry[]): void => {
+		const rows = found.map(resultRow);
+		const prompts: Record<string, string> = {};
+		for (const row of rows) prompts[row.key] = row.line;
 		batch(() => {
-			resultsQuery.set(query);
-			results.set(found);
-			selected.set(found[0] ? entryKey(found[0]) : null);
+			results.set({ query, tokens: queryTokens(query), rows, prompts });
+			selected.set(rows[0]?.key ?? null);
 		});
 	};
+	/** Drops the search under way, releasing the source's scan. */
+	const stop = (): void => {
+		running?.cancel?.();
+		running?.steps?.return?.();
+		running = undefined;
+	};
+	/** Runs `search` to the end, or with `schedule` for one slice whose rest it schedules; done, its results show. */
+	const advance = (search: Search, schedule?: Schedule): void => {
+		search.cancel?.();
+		search.cancel = undefined;
+		const steps = (search.steps ??= props.source.searchSteps(search.query, RESULT_LIMIT));
+		const deadline = performance.now() + SLICE_MS;
+		for (;;) {
+			const step = steps.next();
+			if (step.done) {
+				if (running === search) running = undefined;
+				show(search.query, step.value);
+				return;
+			}
+			if (schedule && performance.now() >= deadline) {
+				search.cancel = schedule(() => advance(search, schedule), 0);
+				return;
+			}
+		}
+	};
+	/** Finishes the search under way, so a pick sees the current query's results. */
 	const flush = (): void => {
-		if (cancelPending) update();
+		if (running) advance(running);
 	};
-	const schedule = (): void => {
+	/** Shows the current query's results now. */
+	const refresh = (): void => {
+		stop();
 		const query = line().text.trim();
-		if (query === resultsQuery()) {
-			cancelPending?.();
-			cancelPending = undefined;
-			return;
-		}
-		if (!query || !props.schedule) {
-			update();
-			return;
-		}
-		cancelPending?.();
-		cancelPending = props.schedule(() => {
-			cancelPending = undefined;
-			update();
-		}, DEBOUNCE_MS);
+		if (query) advance({ query });
+		else show("", props.source.getRecent(RESULT_LIMIT));
 	};
-	update();
+	/** Searches for the edited query once the typing pauses (at once without a scheduler). */
+	const edited = (): void => {
+		const query = line().text.trim();
+		if (query === running?.query) return;
+		stop();
+		if (query === results().query) return;
+		const schedule = props.schedule;
+		if (!query || !schedule) {
+			refresh();
+			return;
+		}
+		const search: Search = { query };
+		running = search;
+		search.cancel = schedule(() => advance(search, schedule), DEBOUNCE_MS);
+	};
+	refresh();
+	onCleanup(stop);
 
-	const entryById = (id: string): HistorySearchEntry | undefined => results().find(entry => entryKey(entry) === id);
+	const rowByKey = (key: string | null): ResultRow | undefined => results().rows.find(row => row.key === key);
 	const insert = (): void => {
 		flush();
-		const entry = entryById(selected() ?? "");
-		if (entry) {
-			cancelPending?.();
-			props.onSelect(entry.prompt);
-		}
+		const row = rowByKey(selected());
+		if (row) props.onSelect(row.entry.prompt);
 	};
 	const onKey = (key: KeyEvent): boolean => {
 		if (matchesAppInterrupt(key)) {
-			cancelPending?.();
+			stop();
 			props.onCancel();
 			return true;
 		}
@@ -142,28 +213,27 @@ export function HistorySearch(props: HistorySearchProps): JSXNode {
 		}
 		if (key.id === "delete" && line().cursor === line().text.length) {
 			flush();
-			const entry = entryById(selected() ?? "");
-			if (entry) {
-				props.source.delete(entry.id);
-				update();
+			const row = rowByKey(selected());
+			if (row) {
+				props.source.delete(row.entry.id);
+				refresh();
 			}
 			return true;
 		}
 		const next = editLine(line(), key);
 		if (!next) return false;
 		line.set(next);
-		schedule();
+		edited();
 		return true;
 	};
 
 	const items = (): TspPickerItem[] => {
-		const tokens = queryTokens(resultsQuery());
+		const { rows, tokens } = results();
 		const at = now();
-		return results().map(entry => {
-			const label = entry.prompt.trim().split("\n", 1)[0]!.replace(/\s+/g, " ").trim();
+		return rows.map(({ key, entry, label }) => {
 			const hits = tokenHits(label, tokens);
 			return {
-				id: entryKey(entry),
+				id: key,
 				label,
 				...(entry.cwd ? { detail: shortenHome(entry.cwd) } : {}),
 				facts: { when: pickerAge(entry.created_at * 1000, at) },
@@ -173,15 +243,13 @@ export function HistorySearch(props: HistorySearchProps): JSXNode {
 		});
 	};
 	const term = (): HistoryLookTerm => {
-		const prompts: Record<string, string> = {};
-		for (const entry of results()) prompts[entryKey(entry)] = entry.prompt.replace(/\s+/g, " ").trim();
-		const query = resultsQuery();
+		const { query, tokens, prompts } = results();
 		return {
 			look: "omp.history",
 			title: "History",
 			field: line(),
 			prompts,
-			tokens: queryTokens(query),
+			tokens,
 			searched: query.length > 0,
 			wrap: false,
 		};
@@ -209,23 +277,23 @@ export function HistorySearch(props: HistorySearchProps): JSXNode {
 				onKey={onKey}
 				onSelect={id => {
 					flush();
-					if (entryById(id)) selected.set(id);
+					if (rowByKey(id)) selected.set(id);
 				}}
 				onActivate={id => {
 					flush();
-					const entry = entryById(id);
-					if (!entry) return;
+					const row = rowByKey(id);
+					if (!row) return;
 					selected.set(id);
-					props.onSelect(entry.prompt);
+					props.onSelect(row.entry.prompt);
 				}}
 				onAction={act => {
 					if (act === "close") {
-						cancelPending?.();
+						stop();
 						props.onCancel();
 					} else if (act === "insert") insert();
 					else if (act === "clear") {
 						line.set({ text: "", cursor: 0 });
-						update();
+						refresh();
 					}
 				}}
 			/>
