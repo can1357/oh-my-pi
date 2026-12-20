@@ -9,7 +9,11 @@ import {
 	MAIN_AGENT_ID,
 	type RegistryEvent,
 } from "../../registry/agent-registry";
-import { type AgentViewSession, isAgentViewSession } from "../../session/agent-session-handle";
+import {
+	type AgentViewSession,
+	isAgentViewSession,
+	type ToolExecutionUpdateEvent,
+} from "../../session/agent-session-handle";
 import type { AgentSessionEvent } from "../../session/agent-session";
 import { sameMessageContent, sessionMessagePersistenceKey } from "../../session/turn-persistence";
 import {
@@ -19,6 +23,47 @@ import {
 	matchesJobFrame,
 } from "../../session/transcript/tool-execution";
 import type { InteractiveModeContext } from "../types";
+
+/** Cached terminal frames can present file changes even without a card. AgentSession
+ * caches one frame per call ID. Index those frames so a long hidden history is
+ * scanned at most once, even when many detached jobs finished while away. */
+function replayableUpdates(
+	updates: readonly ToolExecutionUpdateEvent[],
+	hidden: readonly AgentMessage[] | undefined,
+	visibleResults: ReadonlyMap<string, ToolResultMessage>,
+): readonly ToolExecutionUpdateEvent[] {
+	if (!hidden?.length) return updates;
+	const candidates = new Map<string, { toolName: string; ids: Set<string> }>();
+	for (const event of updates) {
+		if (visibleResults.has(event.toolCallId) || !isSettledJobFrame(event.partialResult.details)) continue;
+		candidates.set(event.toolCallId, {
+			toolName: event.toolName,
+			ids: new Set(backgroundJobIds(event.partialResult.details)),
+		});
+	}
+	if (candidates.size) {
+		for (const source of hidden) {
+			if (source.role !== "toolResult") continue;
+			const frame = candidates.get(source.toolCallId);
+			if (!frame || frame.toolName !== source.toolName || asyncJobState(source.details) !== "running") continue;
+			// As in matchesJobFrame, a missing ID on either side is a wildcard.
+			const ids = backgroundJobIds(source.details);
+			if (frame.ids.size && ids.length && !ids.some(id => frame.ids.has(id))) continue;
+			candidates.delete(source.toolCallId);
+			if (!candidates.size) break;
+		}
+	}
+	return updates.filter(event => {
+		if (!isSettledJobFrame(event.partialResult.details)) return true;
+		const visible = visibleResults.get(event.toolCallId);
+		if (!visible) return candidates.has(event.toolCallId);
+		return (
+			visible.toolName === event.toolName &&
+			asyncJobState(visible.details) === "running" &&
+			matchesJobFrame(backgroundJobIds(visible.details), event.partialResult.details)
+		);
+	});
+}
 
 /** Whether a rebuild's own reads of the session already show `event`, the `arrival`-th it emitted. */
 type ShownByRebuild = (event: AgentSessionEvent, arrival: number) => boolean;
@@ -565,26 +610,7 @@ export class SessionFocusController {
 		const liveRead = queue.length;
 		const consumed = hidden?.length ? hiddenReplayEvents(queue, hidden, target, attachedAt) : undefined;
 		const live = target.agent.state.streamMessage;
-		// A cached terminal update can still present file changes even without a card.
-		// Keep updates for live jobs and for calls belonging to the displayed branch.
-		const running = target.activeToolExecutionUpdates().filter(event => {
-			if (!hidden?.length || !isSettledJobFrame(event.partialResult.details)) return true;
-			const visible = resultTools.get(event.toolCallId);
-			if (visible)
-				return (
-					visible.toolName === event.toolName &&
-					asyncJobState(visible.details) === "running" &&
-					matchesJobFrame(backgroundJobIds(visible.details), event.partialResult.details)
-				);
-			return !hidden.some(
-				source =>
-					source.role === "toolResult" &&
-					asyncJobState(source.details) === "running" &&
-					source.toolCallId === event.toolCallId &&
-					source.toolName === event.toolName &&
-					matchesJobFrame(backgroundJobIds(source.details), event.partialResult.details),
-			);
-		});
+		const running = replayableUpdates(target.activeToolExecutionUpdates(), hidden, resultTools);
 		const restored = this.#runSerialized(generation, async () => {
 			// The queued events have drained. Do not retain the hidden history in the subscription.
 			hidden = undefined;

@@ -850,6 +850,39 @@ describe("bounded inline history", () => {
 		expect(ctx.pendingTools.has("task-bg")).toBe(false);
 	});
 
+	it("replays only unrelated cached completions when hidden calls reuse IDs across jobs and tools", async () => {
+		const { journal, main, ctx, focus } = bounded(false);
+		const first = journal.appendMessage({ role: "user", content: "start", timestamp: 1000 });
+		for (const [toolCallId, toolName, jobIds] of [
+			["batch", "task", ["previous", "job-bg"]],
+			["batch", "task", ["later"]],
+			["retry", "task", ["previous"]],
+			["other", "bash", ["job-bg"]],
+			["legacy", "task", []],
+		] as const) {
+			journal.appendMessage({
+				...backgroundTaskRunningResult,
+				toolCallId,
+				toolName,
+				details: { async: { state: "running", jobIds } },
+			});
+		}
+		journal.appendCompaction("summary", undefined, first, 9000);
+		await ctx.renderInitialMessages();
+		await focus.focusAgent("Worker");
+		const replayed: string[] = [];
+		const handle = ctx.eventController.handleEvent.bind(ctx.eventController);
+		ctx.eventController.handleEvent = event => {
+			if (event.type === "tool_execution_update") replayed.push(event.toolCallId);
+			return handle(event);
+		};
+		for (const toolCallId of ["batch", "retry", "other", "legacy", "fresh"]) {
+			await main.emitToolUpdate({ ...backgroundProgressUpdate("finished", "completed"), toolCallId });
+		}
+		await focus.unfocus();
+		expect(replayed).toEqual(["retry", "other", "fresh"]);
+	});
+
 	it("restores the right files after a hidden job finishes later than the visible job with the same call ID", async () => {
 		const { journal, main, ctx } = bounded(false);
 		main.session.sessionManager.getEntries = () => journal.getEntries();
