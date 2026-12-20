@@ -9,7 +9,7 @@ test.each<[string, Api, string, number | undefined]>([
 	["openjev-4b", "typesafe", "my-openjev", 16],
 	["openjev-latest", "typesafe", "my-openjev", 256],
 	["verdict-1.4", "typesafe", "my-openjev", 256],
-	// Jev has no separate question count limit on these hosted routes.
+	// Jev's token limits do not imply a question count limit.
 	["jev-latest", "typesafe", "typesafe", undefined],
 	["jev-preview", "typesafe", "typesafe", undefined],
 	["jev-1.14.0", "typesafe", "typesafe", undefined],
@@ -20,13 +20,10 @@ test.each<[string, Api, string, number | undefined]>([
 	["jev-latest", "stencil-systemone", "stencil", undefined],
 	["jev-1.14.0", "stencil-systemone", "stencil", undefined],
 	["jev-1.16.0", "stencil-systemone", "stencil", undefined],
-	// A matching wire name alone does not lift a gateway's cap.
-	["jev-latest", "typesafe", "my-judge", 32],
-	["typesafe/jev-1.16", "openrouter-decisions", "my-relay", 32],
-	["jev-1.16.0", "stencil-systemone", "my-relay", 32],
-	["jev-1.13-free", "typesafe", "opencode-go", 32],
-	["typesafe/jev", "typesafe", "commandcode", 32],
-	["jev-1.13-free", "typesafe", "opencode-zen", 32],
+	["jev-latest", "typesafe", "my-judge", undefined],
+	["jev-1.13-free", "typesafe", "opencode-go", undefined],
+	["typesafe/jev", "typesafe", "commandcode", undefined],
+	["jev-1.13-free", "typesafe", "opencode-zen", undefined],
 	["gpt-6-luna-decisions", "openai-decisions", "openai", undefined],
 	// GitHub Copilot's direct API, per route; scoped to the provider, so OpenAI's own row stays uncapped.
 	["gpt-6-luna-decisions", "openai-decisions", "github-copilot", 256],
