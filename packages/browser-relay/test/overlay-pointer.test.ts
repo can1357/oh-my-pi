@@ -215,7 +215,11 @@ it("keeps a quiet hold but not another agent's path, even when their gradients m
 		const pointer = new Pointer(() => {});
 		const cursor = pointer.layer.querySelector(".cursor")!;
 		const arrow = cursor.querySelector(".arrow")!;
-		const first = { driver: 1, slot: 0, appearance: { dark: false, fill: [0x6972ff, 0x4465ff, 0x005bfb] as const } };
+		const first = {
+			driver: "chat",
+			slot: 0,
+			appearance: { dark: false, fill: [0x6972ff, 0x4465ff, 0x005bfb] as const },
+		};
 		pointer.input({ kind: "press", x: 10, y: 10, button: "left", clickCount: 1, ...first });
 		pointer.input({ kind: "move", x: 130, y: 10, buttons: 1, ...first });
 		const painted = (selector: string) => ink.has(cursor.querySelector<HTMLCanvasElement>(selector)!);
@@ -231,12 +235,20 @@ it("keeps a quiet hold but not another agent's path, even when their gradients m
 		vi.advanceTimersByTime(80);
 		expect(painted(".comet")).toBe(false);
 		expect(painted(".grip")).toBe(true);
-		pointer.input({ kind: "move", x: 150, y: 10, buttons: 1, ...first, slot: 6, driver: 2 });
-		pointer.input({ kind: "cancel", driver: 1 });
+		pointer.input({ kind: "move", x: 150, y: 10, buttons: 1, ...first, slot: 6, driver: "discovery" });
+		pointer.input({ kind: "cancel", driver: first.driver });
 		expect(arrow.classList.contains("pressed")).toBe(true);
-		pointer.input({ kind: "cancel", driver: 2 });
+		pointer.input({ kind: "cancel", driver: "discovery" });
 		expect(cursor.querySelector(".grip")).toBeNull();
 		expect(arrow.classList.contains("pressed")).toBe(false);
+
+		// An older relay can't send a cancellation. Even a parked cursor must shed a stranded hold.
+		pointer.setPersistent(true);
+		pointer.input({ kind: "move", x: 160, y: 10, buttons: 1 });
+		expect(arrow.classList.contains("pressed")).toBe(true);
+		vi.advanceTimersByTime(60_000);
+		expect(arrow.classList.contains("pressed")).toBe(false);
+		expect(cursor.querySelector(".grip")).toBeNull();
 	} finally {
 		restore();
 	}

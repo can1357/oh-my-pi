@@ -2403,7 +2403,7 @@ describe("RelayBridge page overlay", () => {
 
 	const actions = (socket: FakeExtSocket) => socket.rpcs("overlay").map(rpc => [rpc.tabId, rpc.action]);
 	const inputs = (socket: FakeExtSocket) =>
-		socket.messages.flatMap(msg => (msg.t === "input" ? [[msg.tabId, msg.input]] : []));
+		socket.messages.flatMap(msg => (msg.t === "input" ? [[msg.tabId, msg.input] as const] : []));
 
 	/** An overlay-drawing extension with tab 1 claimed by a client holding `sessions` page sessions on it. */
 	async function claimedTab(sessions = 1) {
@@ -2467,8 +2467,8 @@ describe("RelayBridge page overlay", () => {
 		const bridge = new RelayBridge();
 		const ext = extension(bridge, [tab({ tabId: 1 })], OVERLAY);
 		const [, registryId, registrySession] = await openPage(bridge, ext, 1);
-		const [driver, driverId] = client(bridge, pageId(1));
-		const session = await attachPage(bridge, ext, driver, driverId, 1);
+		const [driver, clientId] = client(bridge, pageId(1));
+		const session = await attachPage(bridge, ext, driver, clientId, 1);
 		await ack(bridge, ext, "overlay");
 
 		/** Send one input command and answer its RPC with `ok`; resolves what the extension was told to draw for it. */
@@ -2476,7 +2476,7 @@ describe("RelayBridge page overlay", () => {
 			method: string,
 			params: Record<string, unknown>,
 			ok = true,
-			connId = driverId,
+			connId = clientId,
 			sessionId = session,
 		) => {
 			const before = inputs(ext).length;
@@ -2492,9 +2492,10 @@ describe("RelayBridge page overlay", () => {
 		expect(
 			await drive("Input.dispatchMouseEvent", { type: "mouseMoved", x: 5, y: 5 }, true, registryId, registrySession),
 		).toEqual([]);
-		expect(await mouse({ type: "mouseMoved", x: 10, y: 20 })).toEqual([
-			[1, { kind: "move", driver: driverId, x: 10, y: 20 }],
-		]);
+		const moved = await mouse({ type: "mouseMoved", x: 10, y: 20 });
+		const driverId = moved[0][1].driver;
+		if (!driverId) throw new Error("acknowledged move has no cursor driver");
+		expect(moved).toEqual([[1, { kind: "move", driver: driverId, x: 10, y: 20 }]]);
 		// The pressed-buttons mask tells the overlay whether a move is held, zero included.
 		expect(await mouse({ type: "mouseMoved", x: 10, y: 20, buttons: 1 })).toEqual([
 			[1, { kind: "move", driver: driverId, x: 10, y: 20, buttons: 1 }],
@@ -2527,6 +2528,16 @@ describe("RelayBridge page overlay", () => {
 		expect(await drive("Input.insertText", { text: "secret" })).toEqual([[1, { kind: "key", driver: driverId }]]);
 		// What was typed never reaches the extension.
 		expect(JSON.stringify(ext.messages.filter(msg => msg.t === "input"))).not.toContain("secret");
+	});
+
+	it("distinguishes drivers from separate relay bridges sharing one Chrome tab", async () => {
+		const send = async () => {
+			const { bridge, ext, connId, pages } = await claimedTab();
+			await request(bridge, connId, { sessionId: pages[0], method: "Input.insertText", params: { text: "a" } });
+			await ack(bridge, ext, "send");
+			return inputs(ext)[0][1].driver;
+		};
+		expect(await send()).not.toBe(await send());
 	});
 
 	it("draws each claiming client's input in the appearance it set before sending it", async () => {
@@ -2565,14 +2576,18 @@ describe("RelayBridge page overlay", () => {
 		await setAppearance(firstId, { dark: true, fill: [0x6972ff, "blue", 0] });
 		await move(firstId, firstSession, 4);
 		await answerAll();
-		expect(drawn()).toEqual([
-			{ kind: "move", x: 1, y: 1, driver: firstId, slot: 0, appearance: agent },
-			{ kind: "move", x: 2, y: 1, driver: firstId, slot: 6, appearance: agent },
-			{ kind: "move", x: 3, y: 1, driver: secondId },
-			{ kind: "move", x: 4, y: 1, driver: firstId },
+		const moves = drawn();
+		const firstDriver = moves[0].driver;
+		const secondDriver = moves[2].driver;
+		expect(firstDriver).not.toBe(secondDriver);
+		expect(moves).toEqual([
+			{ kind: "move", x: 1, y: 1, driver: firstDriver, slot: 0, appearance: agent },
+			{ kind: "move", x: 2, y: 1, driver: firstDriver, slot: 6, appearance: agent },
+			{ kind: "move", x: 3, y: 1, driver: secondDriver },
+			{ kind: "move", x: 4, y: 1, driver: firstDriver },
 		]);
 		bridge.cdpClosed(firstId);
-		expect(ext.messages.at(-1)).toMatchObject({ t: "cancelInput", driver: firstId, tabId: 1 });
+		expect(ext.messages.at(-1)).toMatchObject({ t: "cancelInput", driver: firstDriver, tabId: 1 });
 	});
 
 	it("draws in the browser of the claimed tab when another browser has a tab with the same id", async () => {
@@ -2588,7 +2603,7 @@ describe("RelayBridge page overlay", () => {
 			params: { type: "mouseMoved", x: 1, y: 2 },
 		});
 		await ack(bridge, chrome, "send");
-		expect(inputs(chrome)).toEqual([[1, { kind: "move", x: 1, y: 2, driver: connId }]]);
+		expect(inputs(chrome)).toEqual([[1, { kind: "move", x: 1, y: 2, driver: expect.any(String) }]]);
 		expect(actions(edge)).toEqual([]);
 		expect(inputs(edge)).toEqual([]);
 	});

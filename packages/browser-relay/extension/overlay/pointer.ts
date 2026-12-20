@@ -29,7 +29,7 @@ function translate(point: Point): string {
 
 interface Contact {
 	from: Point;
-	driver?: number;
+	driver?: string;
 	since: number;
 	dragging: boolean;
 }
@@ -76,7 +76,7 @@ export class Pointer {
 	#at: Point = { x: 0, y: 0 };
 	/** Target of the last pointer input; keys are drawn there. */
 	#lastAim: Point | null = null;
-	#driver?: number;
+	#driver?: string;
 	#slot?: number;
 	#lastPress: (Point & { at: number }) | null = null;
 	#held: Contact | null = null;

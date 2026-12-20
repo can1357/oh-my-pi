@@ -122,6 +122,8 @@ class CdpConnection {
 	/** Real child session id → the session it was announced on; its events and detach go there. */
 	readonly childParents = new Map<string, string>();
 	readonly explicitChildren = new Set<string>();
+	/** The same tab can receive input from several chat bridges, each numbering connections from 1. */
+	readonly cursorDriver = crypto.randomUUID();
 	/** How the overlay draws this connection's input (`OMP.setCursorAppearance`); unset draws omp's light arrow. */
 	cursor?: { appearance: OverlayAppearance; slot?: number };
 
@@ -455,7 +457,7 @@ function isOverlayButton(value: unknown): value is OverlayButton {
 function overlayInputOf(
 	method: string,
 	params: Record<string, unknown> | undefined,
-	driver: number,
+	driver: string,
 ): OverlayInput | null {
 	if (method === "Input.dispatchKeyEvent" || method === "Input.insertText") return { kind: "key" };
 	if (method !== "Input.dispatchMouseEvent") return null;
@@ -1311,7 +1313,7 @@ export class RelayBridge {
 			if (tab) this.#syncTabGrouping(tab);
 			// The last claim on the tab went: nobody drives it, so nothing draws on it.
 			if (tab && !this.#claimed(tab.tabKey)) this.#unmountOverlay(tab);
-			else if (tab?.overlayMounted) this.#cancelOverlayInput(tab, conn.id);
+			else if (tab?.overlayMounted) this.#cancelOverlayInput(tab, conn.cursorDriver);
 		}
 		conn.claims.clear();
 		for (const tab of this.#tabs.values()) this.#endScreencasts(tab, key => key.startsWith(`${conn.id} `));
@@ -1648,14 +1650,14 @@ export class RelayBridge {
 			// Chrome acknowledged the input, so the overlay may draw it; only the client driving the tab moves omp's
 			// pointer, never one that merely holds a session on it (the registry connection, another tool).
 			if (realSessionId === undefined && tab.overlayMounted && conn.claims.has(tabKey)) {
-				const input = overlayInputOf(msg.method, msg.params, conn.id);
-				if (input?.kind === "cancel") this.#cancelOverlayInput(tab, conn.id);
+				const input = overlayInputOf(msg.method, msg.params, conn.cursorDriver);
+				if (input?.kind === "cancel") this.#cancelOverlayInput(tab, input.driver);
 				else if (input) {
 					inst.socket?.send(
 						JSON.stringify({
 							t: "input",
 							tabId: tab.tabId,
-							input: { ...input, driver: conn.id, ...cursor },
+							input: { ...input, driver: conn.cursorDriver, ...cursor },
 						} satisfies RelayToExtMessage),
 					);
 				}
@@ -1784,7 +1786,7 @@ export class RelayBridge {
 		if (tab.overlayCaptures > 0 || tab.screencasts.size > 0) tab.overlayHidden = this.#overlayRpc(tab, "hide");
 	}
 
-	#cancelOverlayInput(tab: TabState, driver: number): void {
+	#cancelOverlayInput(tab: TabState, driver: string): void {
 		this.#instances
 			.get(tab.instanceId)
 			?.socket?.send(JSON.stringify({ t: "cancelInput", tabId: tab.tabId, driver } satisfies RelayToExtMessage));
