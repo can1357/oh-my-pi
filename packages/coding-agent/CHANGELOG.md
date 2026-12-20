@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Background jobs started by a `bash` call keep running their tool commands when the call returns instead of losing them to an abort ([#23588](https://github.com/can1357/oh-my-pi/pull/23588) by [@eggpeat](https://github.com/eggpeat))
+- Stopping a background job, or a bash call that times out, stops the tool command that job is running; a foreground tool abandoned by `timeout` no longer runs after the call returns ([#23588](https://github.com/can1357/oh-my-pi/pull/23588) by [@eggpeat](https://github.com/eggpeat))
+
 ## [19.8.5] - 2026-12-20
 
 ### Added
@@ -55,10 +60,6 @@
 ### Removed
 
 - Removed omp Wrapped: the `/wrapped` command, `omp wrapped`, and the once-a-year startup offer to replay your year.
-### Fixed
-
-- Background jobs started by a `bash` call keep running their tool commands when the call returns instead of losing them to an abort ([#23588](https://github.com/can1357/oh-my-pi/pull/23588) by [@eggpeat](https://github.com/eggpeat))
-- Stopping a background job, or a bash call that times out, stops the tool command that job is running; a foreground tool abandoned by `timeout` no longer runs after the call returns ([#23588](https://github.com/can1357/oh-my-pi/pull/23588) by [@eggpeat](https://github.com/eggpeat))
 
 ## [19.8.3] - 2026-12-19
 
