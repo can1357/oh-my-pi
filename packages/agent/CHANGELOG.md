@@ -2,6 +2,16 @@
 
 ## [Unreleased]
 
+## [19.8.5] - 2026-12-20
+
+### Added
+
+- `AgentTelemetryConfig.userId` and `AgentTelemetryConfig.sessionId` stamp every span with the semconv `user.id` and `session.id`; `session.id` defaults to the conversation, so a host can keep subagent and advisor spans in the root session. Attribute resolvers and span hooks receive both, and `telemetrySessionId()` derives a child's session ([#23053](https://github.com/can1357/oh-my-pi/pull/23053) by [@arg3t](https://github.com/arg3t))
+
+### Fixed
+
+- Fixed `planProgressiveShake` with `targetTokens` so it now drops thinking content immediately after dead weight, and drops protected-tail thinking before compacting tail tool results, regardless of any relevance score assigned by a ranker.
+
 ## [19.8.3] - 2026-12-19
 
 ### Fixed

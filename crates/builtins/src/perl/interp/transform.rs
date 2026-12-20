@@ -287,16 +287,16 @@ impl Interp<'_> {
 
 	fn sort_plan(&mut self, call: &Call) -> PResult<(Vec<Sv>, Vec<usize>)> {
 		let cv = if let Some(CallSlot::Comparator(e)) = &call.slot {
-			let (cv, name) = if let ExprKind::Bareword(name) = &ungroup(e).kind { (self.named_code(name), self.qualify(name)) }
+			let (cv, name) = if let ExprKind::Bareword(name) = &ungroup(e).kind { (self.named_code(name), Some(self.qualify(name))) }
 			else {
 				let value = self.eval_scalar(e)?;
-				let name = if let Value::Ref(_) = value { Rc::from("__ANON__") } else { self.qualify(&value.to_pstr().to_string_lossy()) };
+				let name = if let Value::Ref(_) = value { None } else { Some(self.qualify(&value.to_pstr().to_string_lossy())) };
 				(self.code_value(&value, false)?, name)
 			};
 			// pp_sort: `Undefined sort subroutine "main::name" called`, also for a declared stub.
 			match cv.filter(|cv| !matches!(*cv.body.borrow(), CodeImpl::Undefined)) {
 				Some(cv) => Some(cv),
-				None => return Err(self.die_msg(format!("Undefined sort subroutine \"{name}\" called"))),
+				None => return Err(self.die_msg(format!("Undefined sort subroutine \"{}\" called", name.as_deref().unwrap_or("__ANON__")))),
 			}
 		} else { None };
 		let values = self.transform_input(call)?;
