@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Before-model-call hooks can settle account selection before rewriting history and preserve pending inputs without resolving the same request twice ([#23652](https://github.com/can1357/oh-my-pi/pull/23652) by [@sharifhh](https://github.com/sharifhh)).
+
 ### Breaking Changes
 
 - `AgentState.model` is now typed `Model | undefined` (an agent can start or be put on no model), `Agent.setModel` accepts `undefined`, and `Agent.requireModel()` returns the model or throws `No model configured` ([#23675](https://github.com/can1357/oh-my-pi/pull/23675) by [@brymko](https://github.com/brymko))

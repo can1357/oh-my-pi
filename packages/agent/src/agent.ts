@@ -63,6 +63,7 @@ import type {
 	AgentEvent,
 	AgentLoopConfig,
 	AgentMessage,
+	AgentRequestBoundary,
 	AgentState,
 	AgentTool,
 	AgentToolCallingOptions,
@@ -409,6 +410,12 @@ interface QueuedMessageClaim {
 	controller: AbortController;
 }
 
+type BeforeModelCallHook = (
+	signal: AbortSignal | undefined,
+	context: AgentContext,
+	request?: AgentRequestBoundary,
+) => Promise<void> | void;
+
 export class Agent {
 	#state: AgentState = {
 		systemPrompt: [],
@@ -532,7 +539,7 @@ export class Agent {
 	#asideMessageProvider?: (boundary: AsideBoundary) => AsideMessage[] | Promise<AsideMessage[]>;
 	#telemetry?: AgentLoopConfig["telemetry"];
 	#beforeQueuedMessageDequeueHooks = new Set<(signal?: AbortSignal) => Promise<void> | void>();
-	#beforeModelCallHooks = new Set<(signal: AbortSignal | undefined, context: AgentContext) => Promise<void> | void>();
+	#beforeModelCallHooks = new Set<BeforeModelCallHook>();
 
 	/**
 	 * Tool calls a dispatched request carried without a result; each encoder
@@ -549,6 +556,7 @@ export class Agent {
 
 	streamFn: StreamFn;
 	getApiKey?: (model: Model) => Promise<ApiKey | undefined> | ApiKey | undefined;
+	getCredentialPin?: AgentLoopConfig["getCredentialPin"];
 	/** Prepare actual queue deliveries after dequeue gates; commit runs only while ownership remains valid. */
 	prepareQueuedMessages?: PrepareQueuedMessages;
 	/**
@@ -1227,16 +1235,18 @@ export class Agent {
 
 	/** Register an independently removable hook that runs immediately before each model call, with the
 	 *  loop's live context (mutating `context.messages` changes what this and later calls send). */
-	addBeforeModelCallHook(
-		hook: (signal: AbortSignal | undefined, context: AgentContext) => Promise<void> | void,
-	): () => void {
-		const registration = (signal: AbortSignal | undefined, context: AgentContext) => hook(signal, context);
+	addBeforeModelCallHook(hook: BeforeModelCallHook): () => void {
+		const registration: BeforeModelCallHook = (signal, context, request) => hook(signal, context, request);
 		this.#beforeModelCallHooks.add(registration);
 		return () => this.#beforeModelCallHooks.delete(registration);
 	}
 
-	async #runBeforeModelCallHooks(signal: AbortSignal | undefined, context: AgentContext): Promise<void> {
-		for (const hook of this.#beforeModelCallHooks) await hook(signal, context);
+	async #runBeforeModelCallHooks(
+		signal: AbortSignal | undefined,
+		context: AgentContext,
+		request?: AgentRequestBoundary,
+	): Promise<void> {
+		for (const hook of this.#beforeModelCallHooks) await hook(signal, context, request);
 	}
 
 	async #runBeforeQueuedMessageDequeueHooks(signal?: AbortSignal): Promise<void> {
@@ -2320,9 +2330,10 @@ export class Agent {
 			onResponse: this.#onResponse,
 			onSseEvent: this.#onSseEvent,
 			getApiKey: this.getApiKey,
+			getCredentialPin: this.getCredentialPin,
 			getToolContext: this.#getToolContext,
-			syncContextBeforeModelCall: async (context, signal) => {
-				await this.#runBeforeModelCallHooks(signal, context);
+			syncContextBeforeModelCall: async (context, signal, request) => {
+				await this.#runBeforeModelCallHooks(signal, context, request);
 				if (this.#listeners.size > 0) {
 					await Bun.sleep(0);
 				}

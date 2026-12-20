@@ -82,7 +82,12 @@ export interface CompactionAvailabilityContext {
 }
 
 /** Reason a deferred pre-prompt idle compaction will fire on the next user turn. */
-export type PendingIdleCompactionReason = "expired" | "refresh-missed" | "idle-timeout" | "model-switch";
+export type PendingIdleCompactionReason =
+	| "expired"
+	| "refresh-missed"
+	| "idle-timeout"
+	| "model-switch"
+	| "account-switch";
 
 /** Deferred prefix-free compaction queued for the next user turn (cold resume or model switch). */
 export interface PendingColdCompaction {

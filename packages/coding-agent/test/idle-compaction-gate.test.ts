@@ -1,8 +1,13 @@
 import { describe, expect, it } from "bun:test";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { PromptCacheStatus } from "../src/modes/view-model/status-line/host";
-import { computeIdleCompactionDelayMs, evaluateIdleCompactionGate } from "../src/session/compaction/idle-gate";
+import {
+	computeIdleCompactionDelayMs,
+	evaluateIdleCompactionGate,
+	minimumIdleSavings,
+} from "../src/session/compaction/idle-gate";
 import { cfgCompaction, type CompactionSettings } from "../src/session/context-settings";
 
 const persistent = buildModel({
@@ -187,6 +192,202 @@ describe("idle compaction gate", () => {
 		expect(
 			evaluateIdleCompactionGate({ ...switched, settings: { ...settings, idleMethodOrder: ["handoff"] } }),
 		).toEqual({ shouldRun: false, reason: "no-eligible-methods" });
+	});
+
+	it("prefers the account order over a simultaneous model switch, even with a confirmed warm prefix", () => {
+		const input = {
+			...resume,
+			model: { ...persistent, input: ["text", "image"] } as typeof persistent,
+			accountChanged: true,
+			modelSwitched: true,
+			promptCacheStatus: warm,
+		};
+		expect(evaluateIdleCompactionGate(input)).toEqual({ shouldRun: false, reason: "cache-warm" });
+		const enabled = { ...settings, idleOnAccountChange: true };
+		expect(evaluateIdleCompactionGate({ ...input, settings: enabled })).toMatchObject({
+			shouldRun: true,
+			coldReason: "account-switch",
+			methods: ["snapcompact", "spotlight", "shake"],
+		});
+		expect(evaluateIdleCompactionGate({ ...input, settings: enabled, contextTokens: 99 })).toEqual({
+			shouldRun: false,
+			reason: "below-threshold",
+		});
+	});
+
+	it("filters account methods independently without falling back to warm-prefix or regular idle methods", () => {
+		const policy: CompactionSettings = {
+			...settings,
+			idleOnAccountChange: true,
+			idleAccountMethodOrder: ["handoff", "snapcompact", "spotlight", "smolscan", "soft", "smolscan"],
+		};
+		const input = { ...resume, model: persistent, accountChanged: true, spotlightAvailable: false, settings: policy };
+		expect(evaluateIdleCompactionGate(input)).toMatchObject({
+			shouldRun: true,
+			coldReason: "account-switch",
+			methods: ["smolscan"],
+		});
+		expect(
+			evaluateIdleCompactionGate({ ...input, settings: { ...policy, idleAccountMethodOrder: ["soft"] } }),
+		).toEqual({ shouldRun: false, reason: "no-eligible-methods" });
+	});
+
+	it("requires both account and request opt-ins between tool calls, and never uses a generic timeout or model switch", () => {
+		const input = { ...resume, isUserTurn: false, beforeRequest: true, accountChanged: true, modelSwitched: true };
+		const enabled = { ...settings, idleBeforeRequest: true, idleOnAccountChange: true };
+		expect(evaluateIdleCompactionGate({ ...input, settings: { ...enabled, idleBeforeRequest: false } })).toEqual({
+			shouldRun: false,
+			reason: "not-user-turn",
+		});
+		expect(evaluateIdleCompactionGate({ ...input, settings: { ...enabled, idleOnAccountChange: false } })).toEqual({
+			shouldRun: false,
+			reason: "below-timeout",
+		});
+		expect(evaluateIdleCompactionGate({ ...input, settings: enabled, beforeRequest: false })).toEqual({
+			shouldRun: false,
+			reason: "not-user-turn",
+		});
+		expect(evaluateIdleCompactionGate({ ...input, settings: enabled })).toMatchObject({
+			shouldRun: true,
+			coldReason: "account-switch",
+		});
+	});
+
+	it.each([
+		[118_016, 115_417, false],
+		[118_000, 98_000, false],
+		[118_000, 90_000, true],
+		[150_000, 110_000, true],
+		[180_000, 170_000, false],
+		[75_000, 60_000, true],
+		[75_001, 60_001, false],
+		[60_000, 45_001, false],
+	] as const)("checks both savings floors for %i → %i tokens", (before, after, accepted) => {
+		const policy = { ...settings, idleMinSavingsPercent: 20, idleMinSavingsTokens: 15_000 };
+		expect(before - after >= minimumIdleSavings(policy, before)).toBe(accepted);
+	});
+
+	it("does not expire a 93-minute Codex pause under a two-hour override, but still detects a switch", () => {
+		const input = {
+			...resume,
+			nowMs: 10_000_000,
+			lastAssistantTimestamp: 10_000_000 - 93 * 60_000,
+			model: persistent,
+			settings: {
+				...settings,
+				idleOnAccountChange: true,
+				idleCacheTtlSeconds: { "openai-codex": 7200 },
+				idleAccountMethodOrder: ["shake"] as CompactionSettings["idleAccountMethodOrder"],
+			},
+		};
+		expect(evaluateIdleCompactionGate(input).shouldRun).toBe(false);
+		expect(evaluateIdleCompactionGate({ ...input, accountChanged: true })).toMatchObject({
+			shouldRun: true,
+			coldReason: "account-switch",
+		});
+		expect(evaluateIdleCompactionGate({ ...input, lastAssistantTimestamp: input.nowMs - 7_200_000 })).toMatchObject({
+			shouldRun: true,
+			coldReason: "expired",
+		});
+	});
+
+	const ttlPolicy = {
+		...settings,
+		idleBeforeRequest: true,
+		idleCacheTtlSeconds: { "openai-codex": 3600, anthropic: 3600 },
+	};
+
+	it("expires a persistent entry on its last touch, without arming a timer or trusting a stale warm marker", () => {
+		const input = {
+			...resume,
+			settings: ttlPolicy,
+			model: persistent,
+			isUserTurn: false,
+			beforeRequest: true,
+			lastAssistantTimestamp: nowMs - 4_000_000,
+		};
+		expect(evaluateIdleCompactionGate({ ...timer, settings: ttlPolicy, model: persistent })).toEqual({
+			shouldRun: false,
+			reason: "persistent-cache",
+		});
+		expect(
+			evaluateIdleCompactionGate({ ...input, promptCacheStatus: { ...warm, touchedAt: nowMs - 3_599_999 } }),
+		).toEqual({ shouldRun: false, reason: "cache-warm" });
+		expect(
+			evaluateIdleCompactionGate({ ...input, promptCacheStatus: { ...warm, touchedAt: nowMs - 3_600_000 } }),
+		).toMatchObject({ shouldRun: true, coldReason: "expired", methods: ["shake"] });
+	});
+
+	it("uses the provider lifetime instead of a shorter idle timeout when only the transcript is available", () => {
+		const input = { ...resume, model: getBundledModel("anthropic", "claude-sonnet-4-5")!, settings: ttlPolicy };
+		expect(evaluateIdleCompactionGate(input)).toEqual({ shouldRun: false, reason: "below-timeout" });
+		expect(evaluateIdleCompactionGate({ ...input, lastAssistantTimestamp: nowMs - 3_600_000 })).toMatchObject({
+			shouldRun: true,
+			coldReason: "expired",
+		});
+		expect(
+			evaluateIdleCompactionGate({ ...input, settings: { ...ttlPolicy, idleCacheTtlSeconds: { other: 3600 } } }),
+		).toMatchObject({ shouldRun: true, coldReason: "idle-timeout" });
+	});
+
+	it("replaces a nonpersistent provider's expired five-minute estimate up to the exact override boundary", () => {
+		const touchedAt = nowMs - 3_600_000;
+		const promptCacheStatus: PromptCacheStatus = {
+			...warm,
+			tier: "short",
+			touchedAt,
+			ttlMs: 300_000,
+			state: "cold",
+			reason: { kind: "expired", at: touchedAt + 300_000 },
+		};
+		const input = {
+			...resume,
+			model: getBundledModel("anthropic", "claude-sonnet-4-5")!,
+			settings: ttlPolicy,
+			promptCacheStatus,
+		};
+		expect(evaluateIdleCompactionGate({ ...input, nowMs: nowMs - 1 }).shouldRun).toBe(false);
+		expect(evaluateIdleCompactionGate(input)).toMatchObject({ shouldRun: true, coldReason: "expired" });
+		expect(evaluateIdleCompactionGate({ ...input, nowMs: nowMs - 1, settings })).toMatchObject({
+			shouldRun: true,
+			coldReason: "expired",
+		});
+	});
+
+	it("honors a missed refresh between requests before the override elapses", () => {
+		const input = {
+			...resume,
+			model: persistent,
+			isUserTurn: false,
+			beforeRequest: true,
+			promptCacheStatus: { ...warm, state: "cold", reason: { kind: "refresh-missed" } },
+		} as const;
+		expect(evaluateIdleCompactionGate({ ...input, settings: ttlPolicy })).toMatchObject({
+			shouldRun: true,
+			coldReason: "refresh-missed",
+		});
+		expect(evaluateIdleCompactionGate({ ...input, settings: { ...ttlPolicy, idleBeforeRequest: false } })).toEqual({
+			shouldRun: false,
+			reason: "not-user-turn",
+		});
+	});
+
+	it("rejects invalid provider lifetimes rather than silently disabling cold maintenance", () => {
+		for (const seconds of [0, Number.POSITIVE_INFINITY, "3600"]) {
+			expect(() => Settings.isolated({ "compaction.idleCacheTtlSeconds": { example: seconds } })).toThrow(
+				"compaction.idleCacheTtlSeconds.example",
+			);
+		}
+	});
+
+	it("rejects invalid minimum savings settings instead of silently changing the policy", () => {
+		for (const [id, value] of [
+			["compaction.idleMinSavingsPercent", 101],
+			["compaction.idleMinSavingsTokens", -1],
+			["compaction.idleMinSavingsTokens", 1.5],
+		] as const) {
+			expect(() => Settings.isolated({ [id]: value })).toThrow(id);
+		}
 	});
 
 	const modelSwitch: PromptCacheStatus = { ...warm, state: "cold", reason: { kind: "model", from: "old", to: "new" } };

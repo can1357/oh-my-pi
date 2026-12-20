@@ -106,7 +106,7 @@ const METHOD_DEF_BY_ID: Record<CompactionMethod, CompactionMethodDef> = Object.f
 	COMPACTION_METHOD_DEFS.map(def => [def.value, def]),
 ) as Record<CompactionMethod, CompactionMethodDef>;
 
-/** Choices presented by the ordered compaction-method settings (`methodOrder` and `idleMethodOrder`). */
+/** Choices presented by the ordered compaction-method settings. */
 export const COMPACTION_METHOD_CHOICES = COMPACTION_METHOD_DEFS.map(({ value, label, description, condition }) => ({
 	value,
 	label,
@@ -127,6 +127,9 @@ export const DEFAULT_COMPACTION_METHOD_ORDER: CompactionMethod[] = [
 
 /** Default idle-compaction order: prefix-free methods run on cold resumption rather than on an idle timer. */
 export const DEFAULT_IDLE_COMPACTION_METHOD_ORDER: CompactionMethod[] = ["spotlight", "shake"];
+
+/** A new account cannot reuse the old account's prefix; prefer a local image archive when possible. */
+export const DEFAULT_IDLE_ACCOUNT_METHOD_ORDER: CompactionMethod[] = ["snapcompact", "spotlight", "shake"];
 
 /** Look up the canonical {@link CompactionMethodDef} for `method`. */
 export function getCompactionMethodDef(method: CompactionMethod): CompactionMethodDef {
@@ -203,9 +206,9 @@ export function isCompactionMethodUsable(
 	}
 }
 
-/** Prefix-aware idle-compaction plan derived from `compaction.idleMethodOrder`. */
+/** Prefix-aware idle-compaction plan. */
 export interface IdleCompactionPlan {
-	/** Usable methods in configured `idleMethodOrder`. */
+	/** Usable methods in the configured order. */
 	usable: CompactionMethod[];
 	/** Methods that need the warm prefix (`requiresWarmPrefix === true`) — executed on the idle timer. */
 	warmPrefixMethods: CompactionMethod[];
@@ -220,15 +223,16 @@ export interface IdleCompactionPlan {
 }
 
 /**
- * Partition `compaction.idleMethodOrder` into warm-prefix (idle-timer) and
+ * Partition the idle or account-switch order into warm-prefix (idle-timer) and
  * prefix-free (cold-resumption) methods for `model`.
  */
 export function resolveIdleCompactionPlan(
 	model: Model | undefined,
 	settings: CompactionSettings,
 	availability?: CompactionAvailabilityContext,
+	order: readonly CompactionMethod[] = settings.idleMethodOrder,
 ): IdleCompactionPlan {
-	const configured = resolveCompactionMethodOrder(settings.idleMethodOrder);
+	const configured = resolveCompactionMethodOrder(order);
 	const usable = configured.filter(method =>
 		isCompactionMethodUsable(method, "idle", model, settings, false, availability),
 	);

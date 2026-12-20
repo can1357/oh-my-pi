@@ -17,6 +17,7 @@
  * stick or re-rank.
  */
 
+import type { ApiKeyScope } from "@oh-my-pi/pi-ai";
 import type { AuthStorage } from "./auth-storage";
 import type { SessionManager } from "./session-manager";
 
@@ -54,7 +55,26 @@ export function credentialPinHash(provider: string, identity: CredentialPinIdent
 }
 
 /**
- * Record the account that served the latest assistant turn for `provider`.
+ * Resolve only the selected row or bearer, never the session's preferred account. A stored
+ * OAuth login keeps its historical billing-scope digest across refreshes. An external key
+ * has no restorable login; tag it so neither preview nor session adoption guesses one.
+ */
+export function selectedCredentialPin(
+	authStorage: AuthStorage,
+	provider: string,
+	selected: ApiKeyScope,
+	trackKeys: boolean,
+): string | undefined {
+	const identity =
+		selected.credentialId !== undefined || authStorage.credentials.hasOAuth(provider)
+			? authStorage.oauth.identity(provider, undefined, selected)
+			: undefined;
+	const hash = credentialPinHash(provider, identity ?? selected);
+	return hash ?? (trackKeys ? `key:${selected.bearerHash}` : undefined);
+}
+
+/**
+ * Record the account explicitly assigned to a session outside a provider request.
  * Appends a `credential_pin` entry only when the account differs from the
  * branch's latest pin, so steady-state sessions add a single entry; the
  * effective last-use time is derived from later assistant turns on read

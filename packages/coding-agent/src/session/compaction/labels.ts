@@ -51,6 +51,7 @@ export function isIdleCompactionMarkerInfo(value: unknown): value is IdleCompact
 		(value.trigger === "idle-timer" ||
 			value.trigger === "cold-resume" ||
 			value.trigger === "model-switch" ||
+			value.trigger === "account-switch" ||
 			value.trigger === "shake") &&
 		"tokensBefore" in value &&
 		isTokenCount(value.tokensBefore) &&
@@ -78,6 +79,8 @@ export function compactionLabel(
 			return `${label} · while idle`;
 		case "model-switch":
 			return `${label} · on model switch`;
+		case "account-switch":
+			return `${label} · on account switch`;
 		default:
 			return label;
 	}

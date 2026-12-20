@@ -6,6 +6,15 @@ import type { CompactionSettings } from "../context-settings";
 import { resolveIdleCompactionPlan } from "./registry";
 import type { CompactionMethod } from "./types";
 
+/** Round up so a fractional token below the configured percentage never passes. */
+export function minimumIdleSavings(settings: CompactionSettings, tokensBefore: number): number {
+	return Math.max(settings.idleMinSavingsTokens, Math.ceil((tokensBefore * settings.idleMinSavingsPercent) / 100));
+}
+
+export function hasIdleSavingsFloor(settings: CompactionSettings): boolean {
+	return settings.idleMinSavingsTokens > 0 || settings.idleMinSavingsPercent > 0;
+}
+
 /** Shortest configured idle interval, independent of cache expiry. */
 export const IDLE_COMPACTION_MIN_SECONDS = 60;
 /** Longest configured idle interval. */
@@ -13,7 +22,7 @@ export const IDLE_COMPACTION_MAX_SECONDS = 3600;
 /** Start warm-prefix compaction this far ahead of the scheduled cache refresh. */
 export const IDLE_COMPACTION_CACHE_LEAD_MS = 5_000;
 
-/** Session facts needed to schedule a timer or check a returning user turn. */
+/** Session facts needed to schedule a timer or check a request boundary. */
 export type IdleCompactionGateInput = {
 	model: Model | undefined;
 	settings: CompactionSettings;
@@ -25,6 +34,10 @@ export type IdleCompactionGateInput = {
 	| {
 			mode: "cold-resume";
 			isUserTurn: boolean;
+			/** A non-user request boundary, e.g. continuing after a tool result. */
+			beforeRequest?: boolean;
+			/** The selected account differs from the account that sent the previous request. */
+			accountChanged?: boolean;
 			/** One-shot identity change since the last user submission; independent of observed cache entries. */
 			modelSwitched?: boolean;
 			/**
@@ -33,6 +46,7 @@ export type IdleCompactionGateInput = {
 			 * anyway, and the prefix-free methods suit a cold target better than its warm-prefix ones.
 			 */
 			compactionTriggerTokens?: number;
+			/** Only the destination model's cache entry and transcript activity count. */
 			promptCacheStatus?: PromptCacheStatus;
 			lastAssistantTimestamp?: number;
 	  }
@@ -49,7 +63,7 @@ export type IdleCompactionGateSkipReason =
 	| "cache-warm"
 	| "below-timeout";
 
-type ColdReason = "expired" | "refresh-missed" | "idle-timeout" | "model-switch";
+type ColdReason = "expired" | "refresh-missed" | "idle-timeout" | "model-switch" | "account-switch";
 
 /** The ordered methods to try at this trigger point, or why it was skipped. */
 export type IdleCompactionGateDecision =
@@ -78,22 +92,34 @@ export function computeIdleCompactionDelayMs(
 	return idleTimeoutMs(timeoutSeconds);
 }
 
-/** Determine whether idle compaction should be armed now or run on this returning user turn. */
+/** Provider-specific cold-resume lifetime, independent of cache warming and idle timers. */
+export function getIdleCacheTtlSeconds(model: Model | undefined, settings: CompactionSettings): number | undefined {
+	const overrides = settings.idleCacheTtlSeconds;
+	return model && Object.hasOwn(overrides, model.provider) ? overrides[model.provider] : undefined;
+}
+
+/** Determine whether idle compaction should be armed now or run before this request. */
 export function evaluateIdleCompactionGate(input: IdleCompactionGateInput): IdleCompactionGateDecision {
 	const { model, settings, contextTokens, spotlightAvailable } = input;
 	const thresholdTokens = settings.idleThresholdTokens;
 	if (!settings.idleEnabled) return { shouldRun: false, reason: "disabled" };
 	if (thresholdTokens <= 0) return { shouldRun: false, reason: "invalid-threshold" };
-	const switched = input.mode === "cold-resume" && input.isUserTurn && input.modelSwitched === true;
-	// Persistent entries do not expire, but an entry for the old model does not warm the new one.
-	if (!switched && model !== undefined && isPromptCachePersistent(model))
+	const resume = input.mode === "cold-resume" ? input : undefined;
+	const beforeRequest = resume?.beforeRequest === true;
+	if (resume && (beforeRequest ? !settings.idleBeforeRequest : !resume.isUserTurn))
+		return { shouldRun: false, reason: "not-user-turn" };
+	const accountSwitched = settings.idleOnAccountChange && resume?.accountChanged === true;
+	const modelSwitched = !beforeRequest && resume?.modelSwitched === true;
+	// Overrides only affect cold resumption: never schedule a timer for a persistent entry.
+	const ttlSeconds = resume && !accountSwitched ? getIdleCacheTtlSeconds(model, settings) : undefined;
+	if (!accountSwitched && !modelSwitched && ttlSeconds === undefined && model && isPromptCachePersistent(model))
 		return { shouldRun: false, reason: "persistent-cache" };
-	const trigger = switched && input.mode === "cold-resume" ? input.compactionTriggerTokens : undefined;
+	const trigger = modelSwitched ? resume.compactionTriggerTokens : undefined;
 	const runAtTokens = trigger === undefined ? thresholdTokens : Math.min(thresholdTokens, trigger);
 	if (contextTokens < runAtTokens) return { shouldRun: false, reason: "below-threshold" };
 
-	const plan = resolveIdleCompactionPlan(model, settings, { spotlightAvailable });
 	if (input.mode === "idle-timer") {
+		const plan = resolveIdleCompactionPlan(model, settings, { spotlightAvailable });
 		if (!plan.armsIdleTimer || plan.warmPrefixMethods.length === 0)
 			return { shouldRun: false, reason: "no-eligible-methods" };
 		return {
@@ -106,19 +132,35 @@ export function evaluateIdleCompactionGate(input: IdleCompactionGateInput): Idle
 		};
 	}
 
-	if (!input.isUserTurn) return { shouldRun: false, reason: "not-user-turn" };
-	if (plan.coldResumeMethods.length === 0) return { shouldRun: false, reason: "no-eligible-methods" };
-	// Transcript inference knows the reply's provider/model, not its routed upstream. Only a
-	// confirmed destination entry can veto a one-shot switch; ordinary resumes trust either.
-	if (input.promptCacheStatus?.state === "warm" && (!switched || !input.promptCacheStatus.inferred))
-		return { shouldRun: false, reason: "cache-warm" };
-	const kind = input.promptCacheStatus?.reason?.kind;
+	const status = input.promptCacheStatus;
+	const kind = status?.reason?.kind;
+	const touchedAt = status?.touchedAt ?? input.lastAssistantTimestamp;
+	// The status line's expiry is an estimate, not a provider observation. An override
+	// replaces that estimate in either direction without changing the warmer's schedule.
+	const expired =
+		ttlSeconds === undefined
+			? kind === "expired"
+			: touchedAt !== undefined && (input.nowMs ?? Date.now()) - touchedAt >= ttlSeconds * 1000;
 	let coldReason: ColdReason;
-	if (switched) {
-		coldReason = "model-switch";
-	} else if (kind === "expired" || kind === "refresh-missed") {
-		coldReason = kind;
+	if (accountSwitched) {
+		coldReason = "account-switch";
 	} else if (
+		status &&
+		(status.state === "warm" || kind === "expired") &&
+		!expired &&
+		(!modelSwitched || !status.inferred)
+	) {
+		// A model switch trusts a confirmed destination entry, not a transcript inference.
+		return { shouldRun: false, reason: "cache-warm" };
+	} else if (modelSwitched) {
+		coldReason = "model-switch";
+	} else if (kind === "refresh-missed") {
+		coldReason = kind;
+	} else if (expired) {
+		coldReason = "expired";
+	} else if (
+		!beforeRequest &&
+		ttlSeconds === undefined &&
 		input.lastAssistantTimestamp !== undefined &&
 		(input.nowMs ?? Date.now()) - input.lastAssistantTimestamp >= idleTimeoutMs(settings.idleTimeoutSeconds)
 	) {
@@ -126,6 +168,11 @@ export function evaluateIdleCompactionGate(input: IdleCompactionGateInput): Idle
 	} else {
 		return { shouldRun: false, reason: "below-timeout" };
 	}
+
+	// Most request boundaries are warm; resolve method eligibility only when a pass is due.
+	const order = accountSwitched ? settings.idleAccountMethodOrder : settings.idleMethodOrder;
+	const plan = resolveIdleCompactionPlan(model, settings, { spotlightAvailable }, order);
+	if (plan.coldResumeMethods.length === 0) return { shouldRun: false, reason: "no-eligible-methods" };
 	return {
 		shouldRun: true,
 		mode: input.mode,

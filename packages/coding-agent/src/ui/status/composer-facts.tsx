@@ -163,7 +163,14 @@ function cacheFactProps(
 function pendingCompactionMark(pending: ComposerPendingCompaction, at: number): TspMeterMark {
 	const budget = pendingCompactionBudget(pending);
 	const target = budget ? ` to ${budget} tokens` : "";
-	const trigger = pending.reason === "model-switch" ? " (model switch)" : pending.reason ? " (cold resume)" : "";
+	const trigger =
+		pending.reason === "account-switch"
+			? " (account switch)"
+			: pending.reason === "model-switch"
+				? " (model switch)"
+				: pending.reason
+					? " (cold resume)"
+					: "";
 	return {
 		at,
 		icon: "context.shrink",

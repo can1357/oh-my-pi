@@ -9,6 +9,7 @@ import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { type CompactionMethod, resolveSpeculationMethod } from "@oh-my-pi/pi-coding-agent/session/compaction";
+import * as smolscan from "@oh-my-pi/pi-coding-agent/session/compaction/smolscan";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionMaintenance, type SessionMaintenanceHost } from "@oh-my-pi/pi-coding-agent/session/session-maintenance";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -20,6 +21,8 @@ import * as snapcompactModule from "@oh-my-pi/snapcompact";
 import {
 	cfgCompaction,
 	cfgCompactionAsyncEnabled,
+	cfgCompactionIdleMinSavingsPercent,
+	cfgCompactionIdleMinSavingsTokens,
 	cfgCompactionKeepRecentTokens,
 	cfgCompactionMethodOrder,
 	cfgCompactionRemoteEndpoint,
@@ -264,6 +267,16 @@ describe("async speculative compaction", () => {
 		maintenance.maybeStartSpeculativeCompaction(SPECULATION_BAND_START, CONTEXT_WINDOW);
 		expect(reminders()).toBe(3);
 		expect(network).not.toHaveBeenCalled();
+	});
+
+	it("counts pending input against an optional rollover but still admits a required rollover", async () => {
+		maintenance = createMaintenance({ experimental: true });
+		cfgCompactionIdleMinSavingsPercent.override(maintenanceSettings, 80);
+		const leaf = sessionManager.getLeafId();
+		await maintenance.runAutoCompaction("idle", false, { pendingContextTokens: 50_000 });
+		expect(sessionManager.getLeafId()).toBe(leaf);
+		await runThreshold();
+		expect(lastCompaction()?.details).toMatchObject({ kind: "experimental-context-rollover" });
 	});
 
 	it("keeps legacy speculation when experimental recovery tools are unavailable", async () => {
@@ -912,6 +925,96 @@ describe("async speculative compaction", () => {
 		await maintenance.speculationCompletion();
 		expect(endpointCalls()).toBe(2);
 		expect(generateHandoffDocument).not.toHaveBeenCalled();
+	});
+
+	it("publishes only the Smolscan transcript referenced by an accepted summary", async () => {
+		using dir = TempDir.createSync("smolscan-spill-");
+		maintenanceSettings.setModelRole("smol", `${model.provider}/${model.id}`);
+		vi.spyOn(modelRegistry, "getAvailable").mockReturnValue([model]);
+		let id = 0;
+		vi.spyOn(sessionManager, "allocateArtifactPath").mockImplementation(async () => {
+			const path = `${dir.path()}/${++id}.log`;
+			await Bun.write(path, "");
+			return { id: String(id), path };
+		});
+		vi.spyOn(modelRegistry, "getApiKey").mockResolvedValue("test-key");
+		vi.spyOn(smolscan, "runSmolscanCompaction").mockImplementation(async options => {
+			const artifact = await options.saveArtifact!("original transcript");
+			return {
+				summary: `Recall local://${artifact}.log`,
+				firstKeptEntryId: sessionManager.getLeafId()!,
+				tokensBefore: 40_000,
+				details: {},
+			};
+		});
+		const run = () => maintenance.runAutoCompaction("idle", false, { methodsOverride: ["smolscan"] });
+		const leaf = sessionManager.getLeafId();
+		cfgCompactionIdleMinSavingsTokens.override(maintenanceSettings, 100_000);
+		await run();
+		expect(id).toBe(1);
+		expect(await Bun.file(`${dir.path()}/1.log`).exists()).toBe(false);
+		expect(sessionManager.getLeafId()).toBe(leaf);
+		cfgCompactionIdleMinSavingsTokens.override(maintenanceSettings, 1);
+		await run();
+		expect(lastCompaction()?.summary).toContain("local://2.log");
+		expect(await Bun.file(`${dir.path()}/2.log`).text()).toBe("original transcript");
+	});
+
+	describe("minimum optional savings", () => {
+		it("skips an insufficient idle archive without a forced handoff, then permits required recovery", async () => {
+			const generateHandoffDocument = vi.fn(async () => "## Goal\nContinue.");
+			maintenance = createMaintenance({ methodOrder: ["soft"], generateHandoffDocument });
+			const archive = stubSnapcompact();
+			const soft = stubCompact();
+			cfgCompactionIdleMinSavingsTokens.override(maintenanceSettings, 100_000);
+			const leaf = sessionManager.getLeafId();
+			const result = await maintenance.runAutoCompaction("idle", false, {
+				methodsOverride: ["snapcompact"],
+				idleTrigger: "account-switch",
+				triggerContextTokens: 118_016,
+			});
+			expect(archive).toHaveBeenCalledTimes(1);
+			expect(result.historyRewritten).not.toBe(true);
+			expect(sessionManager.getLeafId()).toBe(leaf);
+			expect(generateHandoffDocument).not.toHaveBeenCalled();
+			expect(compactions()).toEqual([]);
+
+			await runThreshold(180_000);
+			expect(soft).toHaveBeenCalledTimes(1);
+			expect(lastCompaction()?.method).toBe("soft");
+		});
+
+		it("tries the next method on the untouched branch and commits only a qualifying candidate", async () => {
+			const leaf = sessionManager.getLeafId();
+			const soft = stubCompact(() => ({ summary: "large summary ".repeat(11_000) }));
+			const generateHandoffDocument = vi.fn(async () => {
+				expect(sessionManager.getLeafId()).toBe(leaf);
+				return "## Goal\nContinue.";
+			});
+			maintenance = createMaintenance({ generateHandoffDocument });
+			cfgCompactionIdleMinSavingsPercent.override(maintenanceSettings, 50);
+			await maintenance.runAutoCompaction("idle", false, {
+				methodsOverride: ["soft", "handoff"],
+				idleTrigger: "idle-timer",
+			});
+			expect(soft).toHaveBeenCalledTimes(1);
+			expect(generateHandoffDocument).toHaveBeenCalledTimes(1);
+			expect(compactions()).toMatchObject([{ method: "handoff" }]);
+		});
+
+		it("does not count pending input as savings or publish a weak speculative result", async () => {
+			const soft = stubCompact();
+			cfgCompactionIdleMinSavingsPercent.override(maintenanceSettings, 80);
+			await arm();
+			const leaf = sessionManager.getLeafId();
+			await maintenance.runAutoCompaction("idle", false, {
+				methodsOverride: ["soft"],
+				pendingContextTokens: 30_000,
+			});
+			expect(soft).toHaveBeenCalledTimes(1);
+			expect(sessionManager.getLeafId()).toBe(leaf);
+			expect(compactions()).toEqual([]);
+		});
 	});
 
 	describe("handoff speculation", () => {

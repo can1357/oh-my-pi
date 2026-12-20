@@ -5,6 +5,8 @@
 import {
 	type AssistantMessage,
 	type AssistantMessageEvent,
+	type ApiKey,
+	type ServiceTier,
 	type ApiKeyResolution,
 	type AudioContent,
 	type ComputerAction,
@@ -13,7 +15,7 @@ import {
 	EventStream,
 	isApiKeyResolver,
 	type Model,
-	resolveApiKeyOnce,
+	resolvedApiKeyScope,
 	seedApiKeyResolver,
 	streamSimple,
 	stripSchemaDescriptions,
@@ -96,6 +98,7 @@ import {
 } from "./tool-context";
 import type {
 	AgentContext,
+	AgentCredentialPin,
 	AgentEvent,
 	AgentLoopConfig,
 	AgentMessage,
@@ -1578,9 +1581,20 @@ async function runLoopBody(
 							: turnMessages,
 					);
 				};
+				let selected: SelectedAccount | undefined;
 				try {
 					if (config.syncContextBeforeModelCall) {
-						await config.syncContextBeforeModelCall(currentContext, signal);
+						await config.syncContextBeforeModelCall(currentContext, signal, {
+							inputs: turnMessages,
+							async selectAccount() {
+								const model = config.getModel?.() ?? config.model;
+								const tier = config.getServiceTier ? config.getServiceTier(model) : config.serviceTier;
+								if (selected?.model !== model || selected.tier !== tier) {
+									selected = await selectRequestAccount(config, model, tier, signal);
+								}
+								return selected.pin?.hash;
+							},
+						});
 					}
 					prep.laps.lap("syncContextMs");
 					if (signal?.aborted && (await endAbortedBeforeModel(turnMessages, turnOpen))) return;
@@ -1613,6 +1627,7 @@ async function runLoopBody(
 					}
 
 					preparedProviderCall = await prepareProviderCall(currentContext, config, signal, prep.laps);
+					preparedProviderCall.selected = selected;
 					if (signal?.aborted && (await endAbortedBeforeModel(turnMessages, turnOpen))) return;
 					preparedProviderCall.liveSteering = openLiveSteering(config, signal, preparedProviderCall);
 					gateResult = (await config.beforeModelCall?.(preparedProviderCall.context, signal)) || undefined;
@@ -1781,7 +1796,7 @@ async function runLoopBody(
 					message = snapshotAssistantMessage(message);
 					currentContext.messages.push(message);
 					stream.push({ type: "message_start", message: snapshotAssistantMessage(message) });
-					stream.push({ type: "message_end", message: snapshotAssistantMessage(message) });
+					emitProviderMessageEnd(stream, message, preparedProviderCall.selected);
 				}
 				newMessages.push(message);
 
@@ -2145,8 +2160,73 @@ async function emitHarmonyAudit(
 	);
 }
 
+interface SelectedAccount {
+	model: Model;
+	tier: ServiceTier | undefined;
+	key: ApiKey | undefined;
+	pin?: AgentCredentialPin;
+}
+
+/** Seed this call once. A provider retry replaces the pin with its own selection. */
+async function selectRequestAccount(
+	config: AgentLoopConfig,
+	model: Model,
+	tier: ServiceTier | undefined,
+	signal: AbortSignal | undefined,
+): Promise<SelectedAccount> {
+	const key = withRequestServiceTier(
+		(config.getApiKey ? await config.getApiKey(model) : undefined) ?? config.apiKey,
+		tier,
+	);
+	const selected: SelectedAccount = { model, tier, key };
+	const remember = (resolved: ApiKeyResolution) => {
+		if (!config.getCredentialPin) return;
+		const provider = model.provider;
+		const scope = resolvedApiKeyScope(provider, resolved);
+		const hash = scope && config.getCredentialPin(provider, scope);
+		selected.pin = hash ? { provider, hash } : undefined;
+	};
+	if (isApiKeyResolver(key)) {
+		const initial = await key({ lastChance: false, error: undefined, signal });
+		remember(initial);
+		selected.key = seedApiKeyResolver(
+			initial,
+			config.getCredentialPin
+				? async ctx => {
+						const next = await key(ctx);
+						remember(next);
+						return next;
+					}
+				: key,
+		);
+	} else {
+		remember(key);
+	}
+	return selected;
+}
+
+// Keep request provenance off the serialized event, transcript and extension wire formats.
+const servingPins = new WeakMap<AgentMessage, AgentCredentialPin>();
+
+export function servingCredentialPin(message: AgentMessage): AgentCredentialPin | undefined {
+	return servingPins.get(message);
+}
+
+function emitProviderMessageEnd(
+	stream: EventStream<AgentEvent, AgentMessage[]>,
+	message: AssistantMessage,
+	selected: SelectedAccount | undefined,
+): void {
+	const event: AgentEvent = { type: "message_end", message: snapshotAssistantMessage(message) };
+	if (selected?.pin && message.stopReason !== "error" && message.stopReason !== "aborted") {
+		servingPins.set(event.message, selected.pin);
+	}
+	stream.push(event);
+}
+
 interface PreparedProviderCall {
 	model: Model;
+	selected?: SelectedAccount;
 	context: Context;
 	promptToolWireTools: Context["tools"];
 	ownedDialect: Dialect | undefined;
@@ -2381,19 +2461,13 @@ async function streamAssistantResponse(
 			: providerAbortSignals.length === 1
 				? providerAbortSignals[0]!
 				: AbortSignal.any(providerAbortSignals);
-	// The credential is chosen for the tier this request will ask for.
-	const requestApiKey = withRequestServiceTier(
-		(config.getApiKey ? await config.getApiKey(model) : undefined) ?? config.apiKey,
-		effectiveServiceTier,
-	);
-	let resolvedCredential: ApiKeyResolution;
-	const resolvedApiKey = await resolveApiKeyOnce(requestApiKey, finalRequestSignal, resolved => {
-		resolvedCredential = resolved;
-	});
+	let selected = providerCall.selected;
+	if (selected?.model !== model || selected.tier !== effectiveServiceTier) {
+		selected = await selectRequestAccount(config, model, effectiveServiceTier, finalRequestSignal);
+		providerCall.selected = selected;
+	}
+	const apiKey = selected.key;
 	providerCall.laps?.lap("apiKeyMs");
-	const apiKey = isApiKeyResolver(requestApiKey)
-		? seedApiKeyResolver(resolvedCredential ?? resolvedApiKey, requestApiKey)
-		: requestApiKey;
 
 	// Re-resolve metadata after credential selection so the per-request value
 	// reflects the credential actually used, not the snapshot from AgentLoopConfig construction.
@@ -2708,7 +2782,7 @@ async function streamAssistantResponse(
 						if (!addedPartial) {
 							stream.push({ type: "message_start", message: snapshotAssistantMessage(finalMessage) });
 						}
-						stream.push({ type: "message_end", message: snapshotAssistantMessage(finalMessage) });
+						emitProviderMessageEnd(stream, finalMessage, selected);
 						await finishChat(finalMessage);
 						speculationSettled = true;
 						providerStreamSettled = true;
@@ -2973,7 +3047,7 @@ async function streamAssistantResponse(
 					stream.push({ type: "message_start", message: snapshotAssistantMessage(trailing) });
 				}
 				await appendCursorToolResults();
-				stream.push({ type: "message_end", message: snapshotAssistantMessage(trailing) });
+				emitProviderMessageEnd(stream, trailing, selected);
 				await finishChat(trailing);
 				speculationSettled = true;
 				providerStreamSettled = true;

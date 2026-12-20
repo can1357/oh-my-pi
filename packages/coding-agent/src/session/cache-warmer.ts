@@ -210,16 +210,17 @@ export function promptTokensOf(usage: Usage): number {
 	return usage.input + usage.cacheRead + usage.cacheWrite;
 }
 
-/**
- * Whether `message` is the response to a request sent to `model`. A
- * server-side fallback retags the response with the served model, so its
- * fallback marker's `from` names the model the request went to.
- */
-function answers(message: AssistantMessage, model: Model<Api>): boolean {
-	if (message.provider !== model.provider) return false;
-	if (message.model === model.id) return true;
+/** A server-side fallback retags the reply with the served model; its cache belongs to the requested one. */
+export function requestedCacheModelId(message: AssistantMessage): string {
 	const fallback = message.content.find(block => block.type === "fallback");
-	return fallback?.type === "fallback" && fallback.from.model === model.id;
+	return fallback?.type === "fallback" ? fallback.from.model : message.model;
+}
+
+/** Whether `message` is the response to a request sent to `model`. */
+function answers(message: AssistantMessage, model: Model<Api>): boolean {
+	return (
+		message.provider === model.provider && (message.model === model.id || requestedCacheModelId(message) === model.id)
+	);
 }
 
 /**

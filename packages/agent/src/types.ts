@@ -1,5 +1,6 @@
 import type {
 	ApiKey,
+	ApiKeyScope,
 	AssistantMessage,
 	AssistantMessageEvent,
 	AssistantMessageEventStream,
@@ -135,6 +136,19 @@ export type AgentBeforeModelCall = (
 	context: Context,
 	signal?: AbortSignal,
 ) => AgentPreModelCallResult | void | Promise<AgentPreModelCallResult | void>;
+
+/** Serving provenance belongs to the dispatched provider, not necessarily the model echoed by a router. */
+export interface AgentCredentialPin {
+	readonly provider: string;
+	readonly hash: string;
+}
+
+/** Inputs not yet journaled and a way to settle routing before rewriting the live request. */
+export interface AgentRequestBoundary {
+	readonly inputs: readonly AgentMessage[];
+	/** Select once and return the opaque account pin, never a bearer or mutable session affinity. */
+	selectAccount(): Promise<string | undefined>;
+}
 
 /** The tool-call shape a {@link SoftToolRequirement} inspects. */
 export type SoftToolCall = { name: string; arguments?: Record<string, unknown> };
@@ -391,6 +405,9 @@ export interface AgentLoopConfig extends SimpleStreamOptions, AgentToolCallingOp
 	 */
 	getApiKey?: (model: Model) => Promise<ApiKey | undefined> | ApiKey | undefined;
 
+	/** Map one resolved attempt to the host's persisted account scope without resolving it again. */
+	getCredentialPin?: (provider: string, selected: ApiKeyScope) => string | undefined;
+
 	/**
 	 * Returns steering messages to inject into the conversation mid-run.
 	 *
@@ -543,7 +560,11 @@ export interface AgentLoopConfig extends SimpleStreamOptions, AgentToolCallingOp
 	 * Mutate the agent context here; use `beforeModelCall` to inspect the
 	 * provider-bound context.
 	 */
-	syncContextBeforeModelCall?: (context: AgentContext, signal?: AbortSignal) => void | Promise<void>;
+	syncContextBeforeModelCall?: (
+		context: AgentContext,
+		signal?: AbortSignal,
+		request?: AgentRequestBoundary,
+	) => void | Promise<void>;
 
 	/**
 	 * Asked after the complete provider context has been built, including
