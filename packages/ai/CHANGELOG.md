@@ -2,12 +2,12 @@
 
 ## [Unreleased]
 
+## [19.8.5] - 2026-12-20
+
 ### Changed
 
 - OpenAI GPT-5.6+ requests cache the tools and static system prompt as one head that every session, subagent and fork reads, and no longer send a per-session `prompt_cache_key`, which kept sessions from reading each other's cached prompt.
 - `cacheRetention: "long"` on OpenAI GPT-5.6+ now keeps only that system-prompt head for 12 hours. Conversation writes stay at the 30-minute rate instead of the 12-hour rate, which costs twice as much.
-
-## [19.8.5] - 2026-12-20
 
 ### Fixed
 
