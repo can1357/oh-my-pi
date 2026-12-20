@@ -2323,15 +2323,18 @@ export class Agent {
 	 * request ended. Accepted, or ended by a stop or a failure, ordinary input is recorded. Full-replaced input records
 	 * only after acceptance. Refused or aborted queued input stays unrecorded for restoration; context prepared for that
 	 * input leaves with it. A refusal also drops content derived for its turn, while an abort records that content.
+	 * Input withdrawn for this run ({@link withdrawUndeliveredQueuedMessages}) is never recorded.
 	 */
 	#settleInputEvents(outcome: "accepted" | "ended" | "refused" | "aborted"): void {
 		const events = this.#pendingInputEvents;
 		this.#pendingInputEvents = [];
+		const run = this.#abortController;
 		const unaccepted = outcome === "refused" || outcome === "aborted";
 		const returned = new Map<(messages: AgentMessage[], refused: boolean) => void, Set<AgentMessage>>();
 		for (const event of events) {
 			if (event.type !== "message_start" && event.type !== "message_end") continue;
 			const message = event.message;
+			if (run && this.#withdrawnMessages.get(message) === run) continue;
 			if (!this.#acceptedInput.has(message) && this.#isReplacedQueuedMessage(message)) {
 				this.#droppedInput.add(message);
 				continue;

@@ -8,7 +8,14 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
 import { scheduler } from "node:timers/promises";
 import { type } from "@oh-my-pi/omptype";
-import { Agent, AgentBusyError, type AgentMessage, type AgentTool, type StreamFn } from "@oh-my-pi/pi-agent-core";
+import {
+	Agent,
+	AgentBusyError,
+	type AgentEvent,
+	type AgentMessage,
+	type AgentTool,
+	type StreamFn,
+} from "@oh-my-pi/pi-agent-core";
 import type {
 	AssistantMessage,
 	Context,
@@ -27,6 +34,7 @@ import type { ExtensionFactory } from "@oh-my-pi/pi-coding-agent/extensibility/e
 import { MEMORY_RECALL_CHANGES_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/memory-backend/recall-entry";
 import { ULTRATHINK_NOTICE } from "@oh-my-pi/pi-coding-agent/modes/magic-keywords";
 import { initializeExtensions } from "@oh-my-pi/pi-coding-agent/modes/runtime-init";
+import { SessionSecrets } from "@oh-my-pi/pi-coding-agent/secrets/session-secrets";
 import {
 	type AgentSession,
 	PromptDroppedError,
@@ -51,6 +59,7 @@ import { TodoTool } from "@oh-my-pi/pi-coding-agent/tools";
 import type { ToolCommandState } from "@oh-my-pi/pi-coding-agent/tools/tool-commands";
 import * as imageLoading from "@oh-my-pi/pi-coding-agent/utils/image-loading";
 import { tagImageAttachmentSource } from "@oh-my-pi/pi-coding-agent/utils/image-source";
+import { getPreservedArchive } from "@oh-my-pi/snapcompact";
 import { hold, requestsCarrying } from "./helpers/queued-message-fixtures";
 import { turn as fallbackTurn, MINI, SONNET, sel, useRetryFallbackHarness } from "./helpers/retry-fallback-harness";
 import {
@@ -1580,6 +1589,34 @@ describe("recorded refusal history", () => {
 		expect(retainedAt).toBeGreaterThanOrEqual(0);
 		expect(retainedAt).toBeLessThanOrEqual(customAt);
 		await checkHeldUntilNextRequest(h, "peer-after-custom-compaction");
+	});
+
+	// Failure mode: snapcompact renders a refused custom request into its archive, which every later request replays
+	// before the person authorizes it; or, once a carrier sent it, the archive drops it from provider history.
+	it("keeps a refused custom request out of a snapcompact archive until its carrier sends it, then archives it", async () => {
+		const h = startSession([answer, answer, refuse, answer], {
+			sessionManager: "persisted",
+			settings: { "compaction.keepRecentTokens": 1, "compaction.autoContinue": false },
+		});
+		const archiveText = () => {
+			const compaction = h.s.sessionManager.getBranch().findLast(entry => entry.type === "compaction");
+			if (compaction?.type !== "compaction") throw new Error("Expected a compaction entry");
+			return getPreservedArchive(compaction.preserveData)?.text ?? "";
+		};
+		await explicit(h.s, `${SUMMARY_PREFIX}: ${"previous work ".repeat(4000)}`);
+		await explicit(h.s, EARLIER);
+		await refuseCustom(h);
+		await peerRun(h, "peer-before-snapcompact");
+
+		await h.s.compact(undefined, { mode: "snapcompact", origin: "outside", suppressContinuation: true });
+
+		expect(archiveText()).toContain(SUMMARY_PREFIX);
+		expect(archiveText()).not.toContain(RECORDED_CUSTOM);
+		await checkHeldUntilNextRequest(h, "peer-after-snapcompact");
+
+		await h.s.compact(undefined, { mode: "snapcompact", origin: "outside", suppressContinuation: true });
+
+		expect(archiveText().split(RECORDED_CUSTOM)).toHaveLength(2);
 	});
 
 	// Failure mode: a peer run drops withheld history from its first context and never restores it when an explicit
@@ -3309,6 +3346,64 @@ describe("request settlement and provider history", () => {
 		expectCarriesNone(sent, [FIRST, HELD_USER_TEXT, MCP_MARKER, EXPLICIT]);
 	});
 
+	// Failure mode: a prompt the person sent before dispose, parked in its setup past its agent-start commit, resumes
+	// after dispose: it starts a run on the disposed session and takes the input the refusal held into it, so that
+	// input leaves its hold for a run that never sends it, and the host is never handed the prompt back.
+	it("ends a prompt dispose lands on at its pre-prompt compaction as an abort ends it", async () => {
+		const PROMPT = "Request the person typed before the session was disposed";
+		const markersIn = (value: unknown): string[] => {
+			const sent = JSON.stringify(value);
+			return [PROMPT, ...HELD].filter(marker => sent.includes(marker));
+		};
+		const h = startSession([refuse, answer]);
+		// Registered before the refusal installs the session's gate, so it runs first and sees every model call the
+		// gate then stops, with the context that call would send.
+		const modelCalls: string[][] = [];
+		h.agent.addBeforeModelCall(context => {
+			modelCalls.push(markersIn(context.messages));
+			return undefined;
+		});
+		await refusedRun(h);
+		await holdInput(h.s);
+		await h.s.waitForIdle();
+		const dropped: string[] = [];
+		h.s.setPromptDropped(prompt => dropped.push(prompt.text));
+
+		const reached = Promise.withResolvers<void>();
+		const proceed = Promise.withResolvers<void>();
+		const compact = SessionMaintenance.prototype.runPrePromptCompactionIfNeeded;
+		vi.spyOn(SessionMaintenance.prototype, "runPrePromptCompactionIfNeeded").mockImplementationOnce(async function (
+			this: SessionMaintenance,
+			...args
+		) {
+			reached.resolve();
+			await proceed.promise;
+			return compact.apply(this, args);
+		});
+		const settled = h.s.prompt(PROMPT, PERSON);
+		await reached.promise;
+		const requestsBeforeDispose = h.provider.requests.length;
+		const modelCallsBeforeDispose = modelCalls.length;
+
+		await h.s.dispose();
+		const runEvents: AgentEvent[] = [];
+		const unsubscribe = h.agent.subscribe(event => runEvents.push(event));
+		proceed.resolve();
+		await settled;
+		await h.agent.waitForIdle();
+		unsubscribe();
+
+		expect({
+			requestsAfterDispose: h.provider.requests.slice(requestsBeforeDispose).map(markersIn),
+			runStarts: runEvents.filter(event => event.type === "agent_start").length,
+			heldInModelCallsAfterDispose: modelCalls
+				.slice(modelCallsBeforeDispose)
+				.flat()
+				.filter(marker => HELD.includes(marker)),
+			droppedToHost: dropped,
+		}).toEqual({ requestsAfterDispose: [], runStarts: 0, heldInModelCallsAfterDispose: [], droppedToHost: [PROMPT] });
+	});
+
 	/** A peer's response that takes the person's steer live and holds the claim without settling it. */
 	const claimsAndWaits =
 		(ready: PromiseWithResolvers<void>, claimed: PromiseWithResolvers<LiveSteerClaim>): Turn =>
@@ -4399,5 +4494,473 @@ describe("held input form", () => {
 			ran: held.ran,
 			...formOf(held.h, from, kind.marks, userMessages(held.h.s) - users - 1),
 		}).toEqual({ shown: queuedShown, ...expected });
+	});
+});
+
+/**
+ * The public calls that change the prompt generation and keep the session. `dropsNextTurn`: the call also drops the
+ * pending next-turn messages, which belong to the transcript it replaces.
+ */
+const SUPERSEDERS: Array<{
+	name: string;
+	supersede: (h: Harness) => Promise<unknown>;
+	waitsForTurn?: true;
+	dropsNextTurn?: true;
+}> = [
+	{ name: "an abort", supersede: h => h.s.abort(), waitsForTurn: true },
+	{ name: "a branch", supersede: h => h.s.branch(userEntryId(h.s, FIRST)), dropsNextTurn: true },
+	{ name: "a fork", supersede: h => h.s.fork() },
+	{ name: "a tree navigation", supersede: h => h.s.navigateTree(userEntryId(h.s, FIRST), {}) },
+];
+
+describe("a turn-triggering custom message superseded during its usage check", () => {
+	const WAKE = "Notice an extension sent to start a turn";
+	const carries = (value: unknown): boolean => JSON.stringify(value).includes(WAKE);
+
+	// Failure mode: an extension's notice that asks for a turn is sent while the session is idle; an abort, a branch, a
+	// fork or a tree navigation lands during the turn's usage check, and the notice is neither recorded, queued nor
+	// held, so the model never reads it and the caller, told `false`, does not send it again.
+	it.each(SUPERSEDERS)("keeps the message when $name supersedes its turn", async row => {
+		// A whole-session fork copies the session file: an in-memory session has none to fork.
+		const h = startSession([answer], { sessionManager: "persisted" });
+		await explicit(h.s, EARLIER);
+		await explicit(h.s, FIRST);
+
+		const reached = Promise.withResolvers<void>();
+		const proceed = Promise.withResolvers<void>();
+		const check = TurnRecovery.prototype.maybeApplyUsageAwareFallback;
+		vi.spyOn(TurnRecovery.prototype, "maybeApplyUsageAwareFallback").mockImplementationOnce(async function (
+			this: TurnRecovery,
+			...args
+		) {
+			reached.resolve();
+			await proceed.promise;
+			return check.apply(this, args);
+		});
+		const sent = h.s.sendCustomMessage(
+			{ customType: "probe-wake", content: WAKE, display: true },
+			{ triggerTurn: true },
+		);
+		await reached.promise;
+		const requestsBeforeSupersede = h.provider.requests.length;
+
+		await row.supersede(h);
+		proceed.resolve();
+		await sent;
+		await h.s.waitForIdle();
+		const observed = {
+			inTranscript: carries(h.s.messages),
+			inSavedEntries: carries(h.s.sessionManager.getEntries()),
+			inAgentQueues: carries([...h.agent.peekSteeringQueue(), ...h.agent.peekFollowUpQueue()]),
+			requestsCarryingBeforeNext: h.provider.requests.slice(requestsBeforeSupersede).filter(carries).length,
+		};
+		await explicit(h.s, NEXT);
+
+		const kept =
+			observed.inTranscript ||
+			observed.inSavedEntries ||
+			observed.inAgentQueues ||
+			observed.requestsCarryingBeforeNext > 0 ||
+			carries(h.provider.requests.at(-1));
+		expect({ row: row.name, kept }).toEqual({ row: row.name, kept: true });
+	});
+});
+
+describe("next-turn messages a superseded turn took", () => {
+	const CONTEXTS = ["First next-turn context an extension sent", "Second next-turn context an extension sent"];
+	const PARKED = "Prompt parked in its setup after it took the next-turn messages";
+
+	/**
+	 * Leaves both next-turn messages pending behind the person's run, then parks the turn that takes them at its
+	 * pre-prompt compaction, after its prompt-generation stamp and its take. Without `prompt` that turn is the hidden
+	 * turn the messages ask for once the run ends; with it, a prompt sent with those options after the run.
+	 */
+	async function parkTaker(prompt?: PromptOptions) {
+		const started = Promise.withResolvers<void>();
+		const ended = Promise.withResolvers<void>();
+		// A whole-session fork copies the session file: an in-memory session has none to fork.
+		const h = startSession([answer, streamThen(started, ended.promise, stop), answer], {
+			sessionManager: "persisted",
+		});
+		await explicit(h.s, EARLIER);
+		const running = h.s.prompt(FIRST, PERSON);
+		await started.promise;
+		for (const content of CONTEXTS) {
+			await h.s.sendCustomMessage(
+				{ customType: "next-turn-context", content, display: false },
+				{ deliverAs: "nextTurn", triggerTurn: prompt === undefined },
+			);
+		}
+		const reached = Promise.withResolvers<void>();
+		const proceed = Promise.withResolvers<void>();
+		const compact = SessionMaintenance.prototype.runPrePromptCompactionIfNeeded;
+		vi.spyOn(SessionMaintenance.prototype, "runPrePromptCompactionIfNeeded").mockImplementationOnce(async function (
+			this: SessionMaintenance,
+			...args
+		) {
+			reached.resolve();
+			await proceed.promise;
+			return compact.apply(this, args);
+		});
+		ended.resolve();
+		const taking = prompt === undefined ? running : running.then(() => h.s.prompt(PARKED, prompt));
+		await reached.promise;
+		const from = h.provider.requests.length;
+		return {
+			h,
+			resume: () => proceed.resolve(),
+			settled: async () => {
+				await running;
+				await taking;
+				await h.s.waitForIdle();
+			},
+			/** How many requests since the turn parked sent each message as new input. */
+			sends: () =>
+				CONTEXTS.map(
+					content => h.provider.requests.slice(from).filter(request => newInput(request).includes(content)).length,
+				),
+		};
+	}
+
+	const TAKERS: Array<{ taker: string; prompt?: PromptOptions }> = [
+		{ taker: "a hidden turn" },
+		{ taker: "the person's prompt", prompt: PERSON },
+	];
+
+	// Failure mode: an abort, a fork or a tree navigation cancels a turn's setup after it took the pending next-turn
+	// messages, and nothing puts them back: no later request sends them. Or a branch, which drops the pending messages
+	// with the transcript it replaces, has them put back, so the branch's next request sends them, unlike pending
+	// messages no turn took.
+	it.each(
+		TAKERS.flatMap(taker =>
+			SUPERSEDERS.map(row => ({
+				...taker,
+				...row,
+				outcome: row.dropsNextTurn ? "drops" : "keeps",
+				sends: row.dropsNextTurn ? [0, 0] : [1, 1],
+			})),
+		),
+	)("$outcome the next-turn messages $taker took when $name supersedes it", async row => {
+		const parked = await parkTaker(row.prompt);
+		const superseding = row.supersede(parked.h);
+		// An abort waits for the hidden turn it stops to settle; every other call returns before that turn resumes.
+		if (!row.waitsForTurn) await superseding;
+		parked.resume();
+		await superseding;
+		await parked.settled();
+		await explicit(parked.h.s, NEXT);
+
+		expect({ row: `${row.taker}, ${row.name}`, sends: parked.sends() }).toEqual({
+			row: `${row.taker}, ${row.name}`,
+			sends: row.sends,
+		});
+	});
+
+	// Failure mode: the person switches sessions while a turn that took the left session's next-turn messages is in its
+	// setup; the turn ends after the switch dropped that session's pending messages and puts them back, so the next
+	// request in the new session sends context from the session the person left. A switch that rolls back keeps them.
+	it.each(
+		TAKERS.flatMap(taker => [
+			{ ...taker, name: "a switch to another session", target: targetSessionFile, switched: true, sends: [0, 0] },
+			{ ...taker, name: "a switch that rolls back", target: foreignSessionFile, switched: false, sends: [1, 1] },
+		]),
+	)("sends the messages $taker took only in their own session after $name", async row => {
+		const parked = await parkTaker(row.prompt);
+		const switching = parked.h.s.switchSession(await row.target());
+		// The switch's abort waits for a hidden turn it stops, not for a prompt still in its setup.
+		if (row.prompt !== undefined) await switching;
+		parked.resume();
+		const switched = await switching;
+		await parked.settled();
+		await explicit(parked.h.s, NEXT);
+
+		expect({ row: `${row.taker}, ${row.name}`, switched, sends: parked.sends() }).toEqual({
+			row: `${row.taker}, ${row.name}`,
+			switched: row.switched,
+			sends: row.sends,
+		});
+	});
+
+	// Failure mode: the turn sends the messages twice, or leaves them pending for the next request too.
+	it.each(TAKERS)("sends each message once in $taker when nothing supersedes it", async row => {
+		const parked = await parkTaker(row.prompt);
+		parked.resume();
+		await parked.settled();
+		await explicit(parked.h.s, NEXT);
+
+		expect(parked.sends()).toEqual([1, 1]);
+	});
+
+	// Failure mode: a refusal accepted during the turn's setup holds its claim, and the messages it took are lost
+	// instead of put back for the person's next request.
+	it.each<{ taker: string; prompt?: PromptOptions }>([
+		{ taker: "a hidden turn" },
+		{ taker: "an automatic prompt", prompt: {} },
+	])("puts the messages back for the person's next request when a refusal holds the claim of $taker", async row => {
+		const parked = await parkTaker(row.prompt);
+		const { settled } = await refusedSideCall(parked.h);
+		parked.resume();
+		await parked.settled();
+		await settled;
+		await explicit(parked.h.s, NEXT);
+
+		expect(parked.sends()).toEqual([1, 1]);
+	});
+});
+
+describe("a live history edit that removes the running prompt", () => {
+	const label = (message: AgentMessage): string | undefined => {
+		if (message.role === "assistant") return "reply";
+		if (message.role !== "user") return undefined;
+		const content = JSON.stringify(message.content);
+		return [EARLIER, FIRST, EXPLICIT].find(text => content.includes(text)) ?? "user";
+	};
+
+	/** The transcript the next request is built from and the saved branch, as prompts and replies in order. */
+	const recorded = (h: Harness) => ({
+		transcript: h.s.messages.flatMap(message => label(message) ?? []),
+		saved: h.s.sessionManager
+			.getBranch()
+			.flatMap(entry => (entry.type === "message" ? (label(entry.message) ?? []) : [])),
+	});
+
+	/**
+	 * After an answered EARLIER, the person's FIRST runs: its request reaches the provider, which waits at `gate`, and
+	 * the session has recorded FIRST.
+	 */
+	async function runningPrompt(waiting: (gate: SetupGate) => Turn) {
+		const gate = hold();
+		const h = startSession([answer, waiting(gate), answer], { sessionManager: "persisted" });
+		await explicit(h.s, EARLIER);
+		const saved = Promise.withResolvers<void>();
+		const unsubscribe = h.s.subscribe(event => {
+			if (event.type === "message_end" && label(event.message) === FIRST) saved.resolve();
+		});
+		const running = h.s.prompt(FIRST, PERSON);
+		await gate.reached;
+		await saved.promise;
+		unsubscribe();
+		return { h, gate, running };
+	}
+
+	const branchAtPrompt = (h: Harness) => h.s.branch(userEntryId(h.s, FIRST));
+
+	// Failure mode: a branch or tree navigation while the person's request waits cuts the prompt its run recorded at the
+	// claim; the provider then accepts the request, and the reply is recorded without the prompt it answers.
+	it.each<{ name: string; edit: (h: Harness) => Promise<unknown>; followUp?: true }>([
+		{ name: "a branch at it", edit: branchAtPrompt },
+		{ name: "a tree navigation to it", edit: h => h.s.navigateTree(userEntryId(h.s, FIRST), {}) },
+		{ name: "a branch at it with a follow-up queued", edit: branchAtPrompt, followUp: true },
+	])("records the running prompt once ahead of its accepted reply after $name", async row => {
+		const { h, gate, running } = await runningPrompt(writtenThenAborted);
+		if (row.followUp) await h.s.followUp(EXPLICIT, undefined, PERSON);
+		await row.edit(h);
+		gate.release();
+		await running;
+		await h.s.waitForIdle();
+
+		const order = [EARLIER, "reply", FIRST, "reply", ...(row.followUp ? [EXPLICIT, "reply"] : [])];
+		expect(recorded(h)).toEqual({ transcript: order, saved: order });
+	});
+
+	// Failure mode: the prompt is recorded twice when no history edit removed it.
+	it.each<{ name: string; edit?: (h: Harness) => Promise<unknown> }>([
+		{ name: "no history edit" },
+		{ name: "a whole-session fork, which keeps it", edit: h => h.s.fork() },
+	])("records the running prompt once ahead of its reply after $name", async row => {
+		const { h, gate, running } = await runningPrompt(writtenThenAborted);
+		await row.edit?.(h);
+		gate.release();
+		await running;
+		await h.s.waitForIdle();
+
+		const order = [EARLIER, "reply", FIRST, "reply"];
+		expect(recorded(h)).toEqual({ transcript: order, saved: order });
+	});
+
+	// Failure mode: a request the provider never accepted records the prompt a live branch removed, though no reply
+	// answers it there.
+	it.each<{
+		name: string;
+		waiting: (gate: SetupGate) => Turn;
+		end: (h: Harness, gate: SetupGate) => Promise<unknown>;
+	}>([
+		{
+			name: "an abort",
+			waiting: writtenThenAborted,
+			end: async (h, gate) => {
+				const aborting = h.s.abort();
+				gate.release();
+				await aborting;
+			},
+		},
+		{
+			name: "a refusal",
+			waiting: gate => async (stream, call) => {
+				await gate.wait();
+				refuse(stream, call);
+			},
+			end: async (_h, gate) => gate.release(),
+		},
+	])("leaves the running prompt out of the selected history when $name ends it after a branch at it", async row => {
+		const { h, gate, running } = await runningPrompt(row.waiting);
+		await branchAtPrompt(h);
+		await row.end(h, gate);
+		await running.catch(() => undefined);
+		await h.s.waitForIdle();
+
+		const prompts = recorded(h);
+		expect({
+			transcript: prompts.transcript.filter(entry => entry !== "reply"),
+			saved: prompts.saved.filter(entry => entry !== "reply"),
+		}).toEqual({ transcript: [EARLIER], saved: [EARLIER] });
+	});
+
+	// Failure mode: a branch or tree navigation moves the history while the running prompt's input is being recorded:
+	// the prompt is saved where the edit lands but left out of the transcript the edit rebuilds, so the accepted reply is
+	// recorded there without the prompt it answers and the next request is built without it.
+	it.each<{ name: string; edit: (h: Harness) => Promise<unknown> }>([
+		{ name: "a tree navigation", edit: h => h.s.navigateTree(userEntryId(h.s, EARLIER), {}) },
+		{ name: "a branch", edit: h => h.s.branch(userEntryId(h.s, EARLIER)) },
+	])(
+		"records the running prompt once ahead of its accepted reply when $name lands as the prompt is recorded",
+		async row => {
+			const gate = hold();
+			const h = startSession([answer, writtenThenAborted(gate), answer], { sessionManager: "persisted" });
+			await explicit(h.s, EARLIER);
+			const recordedFirst = Promise.withResolvers<void>();
+			let firstRecorded = false;
+			h.s.subscribe(event => {
+				if (event.type !== "message_end" || label(event.message) !== FIRST) return;
+				firstRecorded = true;
+				recordedFirst.resolve();
+			});
+			const running = h.s.prompt(FIRST, PERSON);
+			await gate.reached;
+			// The window this test needs: the request reached the provider before the session recorded its prompt.
+			expect(firstRecorded).toBe(false);
+			// Parks the edit after it moved the session's leaf and before it rebuilds the transcript from there.
+			const parked = Promise.withResolvers<void>();
+			const proceed = Promise.withResolvers<void>();
+			const load = SessionSecrets.prototype.load;
+			vi.spyOn(SessionSecrets.prototype, "load").mockImplementationOnce(async function (
+				this: SessionSecrets,
+				...args
+			) {
+				parked.resolve();
+				await proceed.promise;
+				return load.apply(this, args);
+			});
+			const editing = row.edit(h);
+			await parked.promise;
+			await recordedFirst.promise;
+			proceed.resolve();
+			await editing;
+			gate.release();
+			await running;
+			await h.s.waitForIdle();
+
+			expect(recorded(h)).toEqual({ transcript: [FIRST, "reply"], saved: [FIRST, "reply"] });
+		},
+	);
+
+	/** The provider declines the request itself with a content refusal: the session writes a report of it. */
+	const contentRefusal: Turn = stream =>
+		stream.push({
+			type: "error",
+			reason: "error",
+			error: { ...reply([], "error"), stopDetails: { type: "refusal" }, errorMessage: "Refusal" },
+		});
+
+	// Failure mode: the running prompt is recorded while an earlier save still waits for its write, and a tree
+	// navigation lands before the prompt's own save: that save is dropped with the history the navigation left, so
+	// neither the transcript nor the saved branch holds the prompt the accepted reply answers.
+	it("records the running prompt once ahead of its accepted reply when a tree navigation drops its save", async () => {
+		const gate = hold();
+		const h = startSession([answer, contentRefusal, writtenThenAborted(gate), answer], {
+			sessionManager: "persisted",
+			settings: { "retry.enabled": false },
+		});
+		await explicit(h.s, EARLIER);
+		// Holds the write of the refusal's report, and every save queued behind it.
+		const reportDir = h.s.sessionManager.getArtifactsDir();
+		const writing = Promise.withResolvers<void>();
+		const written = Promise.withResolvers<void>();
+		const mkdir = fs.promises.mkdir;
+		vi.spyOn(fs.promises, "mkdir").mockImplementation(async function (this: typeof fs.promises, ...args) {
+			if (args[0] === reportDir) {
+				writing.resolve();
+				await written.promise;
+			}
+			return mkdir.apply(this, args);
+		});
+		await h.s.prompt("Request the provider declines", PERSON);
+		await writing.promise;
+		const recordedFirst = Promise.withResolvers<void>();
+		h.s.subscribe(event => {
+			if (event.type === "message_end" && label(event.message) === FIRST) recordedFirst.resolve();
+		});
+		const running = h.s.prompt(FIRST, PERSON);
+		await gate.reached;
+		await recordedFirst.promise;
+		await h.s.navigateTree(userEntryId(h.s, EARLIER), {});
+		written.resolve();
+		gate.release();
+		await running;
+		await h.s.waitForIdle();
+
+		expect(recorded(h)).toEqual({ transcript: [FIRST, "reply"], saved: [FIRST, "reply"] });
+	});
+
+	/** A switch to a session recorded in another directory: it aborts the running prompt, then is refused and rolled back. */
+	async function rollBackSwitch(h: Harness, gate: SetupGate): Promise<void> {
+		const switching = h.s.switchSession(await foreignSessionFile());
+		gate.release();
+		expect(await switching).toBe(false);
+	}
+
+	// Failure mode: a session switch that fails after a live tree navigation removed the running prompt rolls the session
+	// back to a selected branch that holds the prompt again while the transcript does not: the next request is built
+	// without the prompt, and a reload of the session file brings it back.
+	it.each<{
+		name: string;
+		navigate: boolean;
+		end: (h: Harness, gate: SetupGate) => Promise<unknown>;
+		prompts: string[];
+	}>([
+		{
+			name: "a switch that rolls back after a tree navigation to it",
+			navigate: true,
+			end: (h, gate) => rollBackSwitch(h, gate),
+			prompts: [EARLIER],
+		},
+		{
+			name: "an abort after a tree navigation to it",
+			navigate: true,
+			end: async (h, gate) => {
+				const aborting = h.s.abort();
+				gate.release();
+				await aborting;
+			},
+			prompts: [EARLIER],
+		},
+		{
+			name: "a switch that rolls back",
+			navigate: false,
+			end: (h, gate) => rollBackSwitch(h, gate),
+			prompts: [EARLIER, FIRST],
+		},
+	])("keeps the selected history and the transcript in step when $name stops the running prompt", async row => {
+		const { h, gate, running } = await runningPrompt(writtenThenAborted);
+		if (row.navigate) await h.s.navigateTree(userEntryId(h.s, FIRST), {});
+		await row.end(h, gate);
+		await running.catch(() => undefined);
+		await h.s.waitForIdle();
+
+		const prompts = recorded(h);
+		expect({
+			transcript: prompts.transcript.filter(entry => entry !== "reply"),
+			saved: prompts.saved.filter(entry => entry !== "reply"),
+		}).toEqual({ transcript: row.prompts, saved: row.prompts });
 	});
 });

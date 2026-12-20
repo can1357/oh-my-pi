@@ -1,20 +1,29 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
+import * as path from "node:path";
+import { scheduler } from "node:timers/promises";
 import { Agent, type AgentMessage } from "@oh-my-pi/pi-agent-core";
+import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
+import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { IrcBus, type IrcBusApi } from "@oh-my-pi/pi-coding-agent/irc/bus";
 import { executeSend } from "@oh-my-pi/pi-coding-agent/irc/messaging";
 import { type IrcMessage } from "@oh-my-pi/pi-coding-agent/irc/irc-types";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { AgentRegistry, type AgentRegistryApi } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
+import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import { AgentSession, type AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { AsyncNotifyEntry } from "@oh-my-pi/pi-coding-agent/session/async-notify";
+import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { IrcBridge, type IrcBridgeHost } from "@oh-my-pi/pi-coding-agent/session/irc-bridge";
 import type { CustomMessage } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { ASYNC_NOTIFY_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/transcript/messages";
 import { attachIrcWakeTurnMonitor } from "@oh-my-pi/pi-coding-agent/task/executor";
 import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
+import { TempDir, untilAborted } from "@oh-my-pi/pi-utils";
+import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
+import { bareSessionOptions } from "../helpers/sdk-bare-session";
 import { createSessionDefaults } from "../helpers/session-defaults";
 import { until } from "../helpers/tcodingagen21";
 
@@ -679,6 +688,136 @@ describe("IRC", () => {
 			expect(parentSteer?.role).toBe("user");
 			if (parentSteer?.role !== "user") throw new Error("expected queued parent IRC steer");
 			expect(parentSteer.content).toContain("change approach");
+		});
+
+		describe("on a session createAgentSession built", () => {
+			/** The session's idle delivery window: how long a delivered message waits before its wake turn starts. */
+			const IDLE_DELIVERY_WINDOW_MS = 1_000;
+			const cleanups: Array<() => unknown> = [];
+			afterEach(async () => {
+				for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
+			});
+
+			/** Only runtime keys count: a key in the environment would give the model-less session a model. */
+			function hideEnvAuth(authStorage: AuthStorage): void {
+				const source = authStorage.keys.source.bind(authStorage.keys);
+				vi.spyOn(authStorage.keys, "source").mockImplementation((provider, options) => {
+					const auth = source(provider, options);
+					return auth?.kind === "env" ? undefined : auth;
+				});
+			}
+
+			/** Without credentials no model resolves, and the session starts without one. */
+			async function sdkSession(withModel: boolean): Promise<AgentSession> {
+				const dir = TempDir.createSync("pi-irc-wake-");
+				cleanups.push(() => dir.removeSync());
+				const authStorage = createInMemoryAuthStorage();
+				cleanups.push(() => authStorage.close());
+				hideEnvAuth(authStorage);
+				if (withModel) authStorage.keys.setRuntime("anthropic", "test-key");
+				const { session } = await createAgentSession({
+					sessionManager: SessionManager.inMemory(dir.path()),
+					...bareSessionOptions(),
+					cwd: dir.path(),
+					agentDir: dir.path(),
+					extensions: [],
+					rules: [],
+					preloadedCustomToolPaths: [],
+					toolNames: ["read"],
+					authStorage,
+					modelRegistry: new ModelRegistry(authStorage, path.join(dir.path(), "models.yml")),
+					settings: Settings.isolated({ "compaction.enabled": false }),
+				});
+				cleanups.push(() => session.dispose());
+				return session;
+			}
+
+			/**
+			 * Closes the first two idle delivery windows at once and holds any later one open; `held` resolves once a third
+			 * opens. Other scheduled waits end at once.
+			 */
+			function passTwoDeliveryWindows(): { opened: () => number; held: Promise<void> } {
+				const wait = scheduler.wait.bind(scheduler);
+				const held = Promise.withResolvers<void>();
+				let opened = 0;
+				vi.spyOn(scheduler, "wait").mockImplementation((delay, options) => {
+					if (delay !== IDLE_DELIVERY_WINDOW_MS) return wait(0, options);
+					if (++opened <= 2) return wait(0, options);
+					held.resolve();
+					return untilAborted(options?.signal, Promise.withResolvers<void>().promise);
+				});
+				return { opened: () => opened, held: held.promise };
+			}
+
+			/** Waits out the wake turn each passed window starts. */
+			async function settleTwoWindows(session: AgentSession): Promise<void> {
+				for (let window = 0; window < 2; window++) {
+					await session.waitForIdle();
+					await session.waitForStreamEnd();
+				}
+			}
+
+			/** How often the transcript and the saved session hold the IRC record of message `id`. */
+			function recorded(session: AgentSession, id: string): { transcript: number; saved: number } {
+				return {
+					transcript: session.messages.filter(
+						message =>
+							message.role === "custom" &&
+							message.customType === "irc:incoming" &&
+							JSON.stringify(message.details).includes(id),
+					).length,
+					saved: session.sessionManager
+						.getEntries()
+						.filter(
+							entry =>
+								entry.type === "custom_message" &&
+								entry.customType === "irc:incoming" &&
+								JSON.stringify(entry.details).includes(id),
+						).length,
+				};
+			}
+
+			// Failure mode: a peer's message reaches a session with no model; its wake turn cannot start and the message is
+			// dropped, so no later request carries it, or the wake keeps retrying a start that cannot succeed.
+			it("records a peer's message once without a turn when the session has no model to start one", async () => {
+				const session = await sdkSession(false);
+				expect(session.model).toBeUndefined();
+				const windows = passTwoDeliveryWindows();
+				const starts = vi.spyOn(session.agent, "prompt");
+
+				expect(
+					await session.deliverIrcMessage(inbound("msg-no-model", "Peer note for a session with no model")),
+				).toBe("woken");
+				await Promise.race([settleTwoWindows(session), windows.held]);
+
+				expect({
+					windows: windows.opened(),
+					starts: starts.mock.calls.length,
+					recorded: recorded(session, "msg-no-model"),
+				}).toEqual({ windows: 1, starts: 1, recorded: { transcript: 1, saved: 1 } });
+			});
+
+			// Failure mode: a wake that runs its turn also has its message recorded without one, so the transcript holds it
+			// twice, or the turn does not send it.
+			it("sends a peer's message in its wake turn when the session has a model", async () => {
+				const BODY = "Peer note for a session with a model";
+				const session = await sdkSession(true);
+				expect(session.model).toBeDefined();
+				const mock = createMockModel({ responses: [{ content: ["on it"] }] });
+				session.agent.streamFn = mock.stream;
+				const windows = passTwoDeliveryWindows();
+				const starts = vi.spyOn(session.agent, "prompt");
+
+				expect(await session.deliverIrcMessage(inbound("msg-with-model", BODY))).toBe("woken");
+				await Promise.race([settleTwoWindows(session), windows.held]);
+
+				expect({
+					windows: windows.opened(),
+					starts: starts.mock.calls.length,
+					requestsCarrying: mock.calls.filter(call => JSON.stringify(call.context.messages).includes(BODY)).length,
+					recorded: recorded(session, "msg-with-model"),
+				}).toEqual({ windows: 1, starts: 1, requestsCarrying: 1, recorded: { transcript: 1, saved: 1 } });
+			});
 		});
 	});
 });

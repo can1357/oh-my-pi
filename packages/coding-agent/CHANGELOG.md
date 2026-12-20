@@ -37,6 +37,11 @@
 - A memory repair that fails with an unprintable value still refuses the request with the memory refusal instead of failing it with a conversion error ([#22228](https://github.com/can1357/oh-my-pi/pull/22228) by [@sjawhar](https://github.com/sjawhar))
 - Yield queue receipts still reject, and later batches are still delivered, when an injection or idle-flush scheduling fails with an unprintable value ([#22228](https://github.com/can1357/oh-my-pi/pull/22228) by [@sjawhar](https://github.com/sjawhar))
 - A job-change listener that throws an unprintable value no longer skips later job-change listeners or fails job registration ([#22228](https://github.com/can1357/oh-my-pi/pull/22228) by [@sjawhar](https://github.com/sjawhar))
+- Closing a session while a prompt you sent is still being prepared no longer starts that prompt's turn afterwards; the prompt is handed back as unsent ([#22228](https://github.com/can1357/oh-my-pi/pull/22228) by [@sjawhar](https://github.com/sjawhar))
+- A message an extension sends to start a turn is no longer lost when an interruption, branch, fork or tree navigation lands while that turn is being prepared; it is recorded without a turn ([#22228](https://github.com/can1357/oh-my-pi/pull/22228) by [@sjawhar](https://github.com/sjawhar))
+- Next-turn messages a turn picked up are no longer lost when an interruption, fork or tree navigation cancels that turn before it is sent; the next turn sends them ([#22228](https://github.com/can1357/oh-my-pi/pull/22228) by [@sjawhar](https://github.com/sjawhar))
+- Branching or navigating the session tree to a point before a prompt whose reply is still on its way no longer records that reply without the prompt; the prompt is recorded again just ahead of its reply ([#22228](https://github.com/can1357/oh-my-pi/pull/22228) by [@sjawhar](https://github.com/sjawhar))
+- A peer's message that reaches a session with no model selected is no longer dropped; it is recorded in the conversation, and the next request carries it ([#22228](https://github.com/can1357/oh-my-pi/pull/22228) by [@sjawhar](https://github.com/sjawhar))
 
 ## [19.8.5] - 2026-12-20
 

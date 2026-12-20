@@ -4,11 +4,14 @@
  * a turn and go to the model with the next turn; hidden queued context is discarded.
  */
 import { afterEach, describe, expect, it } from "bun:test";
-import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
+import type { AgentMessage, StreamFn } from "@oh-my-pi/pi-agent-core";
+import type { Context } from "@oh-my-pi/pi-ai";
 import type { MockModel, MockResponse, MockResponseSource } from "@oh-my-pi/pi-ai/providers/mock";
+import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { convertToLlm, USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
 import type { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { createAssistantMessage } from "./helpers/agent-session-setup";
 import { createTestSession, disposeTestSessions, holdApiKey } from "./helpers/t-agent-session-7";
 
 const IMAGE = {
@@ -16,6 +19,9 @@ const IMAGE = {
 	mimeType: "image/png",
 	data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jD3sAAAAASUVORK5CYII=",
 };
+
+/** The person's input as hosts send it. */
+const PERSON = { origin: "outside" } as const;
 
 afterEach(disposeTestSessions);
 
@@ -34,6 +40,44 @@ async function startParked(tail: MockResponse[] = []) {
 	const running = harness.session.prompt("first task");
 	await started.promise;
 	return { ...harness, running };
+}
+
+/**
+ * A session whose first request reaches the provider, which starts its stream only when `start` is set and ends it
+ * only when the run is aborted; every later request is answered. `written` resolves one macrotask after the first
+ * request reaches the provider: by then the agent has taken the request's input events and the start, as it has by
+ * the time a person interrupts. `requests` keeps each request as it was sent.
+ */
+function parkFirstRequest(start: boolean) {
+	const written = Promise.withResolvers<void>();
+	const requests: Context[] = [];
+	const streamFn: StreamFn = (_model, context, options) => {
+		const first = requests.length === 0;
+		requests.push(context);
+		const stream = new AssistantMessageEventStream();
+		queueMicrotask(() => {
+			if (!first) {
+				const message = createAssistantMessage("answered");
+				stream.push({ type: "start", partial: message });
+				stream.push({ type: "done", reason: "stop", message });
+				return;
+			}
+			if (start) stream.push({ type: "start", partial: createAssistantMessage("") });
+			options?.signal?.addEventListener(
+				"abort",
+				() =>
+					stream.push({
+						type: "error",
+						reason: "aborted",
+						error: { ...createAssistantMessage(""), stopReason: "aborted" },
+					}),
+				{ once: true },
+			);
+			setImmediate(() => written.resolve());
+		});
+		return stream;
+	};
+	return { ...createTestSession({ agent: { streamFn, convertToLlm } }), written: written.promise, requests };
 }
 
 /** Interrupt the parked turn; nothing stays queued and no further model call starts. */
@@ -241,5 +285,63 @@ describe("AgentSession editor-restoring interrupt", () => {
 
 		expect(transcript(sessionManager)).toEqual(["user: first task"]);
 		expect(JSON.stringify(session.agent.state.messages)).not.toMatch(/hidden (context|directive)/);
+	});
+
+	// Failure mode: the person's follow-up goes back to the editor, and the stopped run records it too, so the next
+	// request sends it as history and resubmitting the restored text sends it twice.
+	it("hands back a follow-up whose request was written but not accepted, and neither records nor sends it", async () => {
+		const { session, sessionManager, written, requests } = parkFirstRequest(false);
+		await session.followUp("typed follow-up", undefined, PERSON);
+		await written;
+
+		const restored = session.clearQueue({ forInterrupt: true });
+		await session.abort({ reason: USER_INTERRUPT_LABEL });
+		await session.waitForIdle();
+		await session.prompt("next prompt");
+		await session.waitForIdle();
+
+		expect({
+			restored: restored.followUp.map(message => message.text),
+			recorded: transcript(sessionManager),
+			sentAfterInterrupt: requests.slice(1).filter(request => JSON.stringify(request).includes("typed follow-up"))
+				.length,
+		}).toEqual({ restored: ["typed follow-up"], recorded: ["user: next prompt"], sentAfterInterrupt: 0 });
+	});
+
+	// Failure mode: a follow-up the provider already took is handed back to the editor as unsent, or dropped from the
+	// transcript of the run that sent it.
+	it("records a follow-up whose request the provider accepted, and hands nothing back", async () => {
+		const { session, sessionManager, written } = parkFirstRequest(true);
+		await session.followUp("typed follow-up", undefined, PERSON);
+		await written;
+
+		const restored = session.clearQueue({ forInterrupt: true });
+		await session.abort({ reason: USER_INTERRUPT_LABEL });
+		await session.waitForIdle();
+
+		expect({ restored, recorded: transcript(sessionManager) }).toEqual({
+			restored: { steering: [], followUp: [] },
+			recorded: ["user: typed follow-up"],
+		});
+	});
+
+	// Failure mode: a peer's IRC message that arrives while the follow-up's request is written wakes a run after the
+	// interrupt, and that run sends the follow-up the interrupt handed back to the editor.
+	it("keeps a follow-up it hands back out of the run an IRC message wakes after the interrupt", async () => {
+		const { session, written, requests } = parkFirstRequest(false);
+		await session.followUp("typed follow-up", undefined, PERSON);
+		await written;
+		await session.deliverIrcMessage({ id: "peer-1", from: "peer", to: "main", body: "peer message", ts: Date.now() });
+
+		const restored = session.clearQueue({ forInterrupt: true });
+		await session.abort({ reason: USER_INTERRUPT_LABEL });
+		await session.waitForIdle();
+
+		const woken = requests.slice(1);
+		expect({
+			restored: restored.followUp.map(message => message.text),
+			wakes: woken.filter(request => JSON.stringify(request).includes("peer message")).length,
+			wakesSendingFollowUp: woken.filter(request => JSON.stringify(request).includes("typed follow-up")).length,
+		}).toEqual({ restored: ["typed follow-up"], wakes: 1, wakesSendingFollowUp: 0 });
 	});
 });
