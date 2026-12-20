@@ -5,6 +5,15 @@
 ### Added
 
 - Fullscreen terminal hosts can show a left sidebar with mouse clicks, scrolling and optional drag resizing. It hides when fewer than 60 columns would remain for the transcript and dock ([#23488](https://github.com/can1357/oh-my-pi/pull/23488) by [@SnakeO](https://github.com/SnakeO)).
+## [19.8.5] - 2026-12-20
+
+### Changed
+
+- Updated the working spinner to a three-dot snake around the full Braille cell, so it is vertically centered instead of sitting high.
+
+### Fixed
+
+- Fixed fullscreen wheel scrolling stopping after the terminal pane lost focus in multiplexers that still deliver the wheel to unfocused panes, such as Herdr ([#23494](https://github.com/can1357/oh-my-pi/issues/23494)).
 
 ## [19.8.3] - 2026-12-19
 

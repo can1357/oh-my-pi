@@ -83,6 +83,7 @@ import {
 	normalizeToolCallId,
 	resolveCacheAffinitySessionId,
 	resolveCacheRetention,
+	systemPromptCacheAnchor,
 } from "../utils";
 import { createAbortSourceTracker } from "../utils/abort";
 import {
@@ -2037,6 +2038,7 @@ const streamAnthropicOnce = (
 			stream.push({ type: "start", partial: output });
 			// Provider transport/rate-limit failures retry only before any content
 			// starts; malformed envelopes only before replay-unsafe content is visible.
+			const maxAttempts = options?.maxHttpAttempts ?? PROVIDER_MAX_RETRIES + 1;
 			let providerRetryAttempt = 0;
 			const firstEventTimeoutAbortError = new AIError.StreamTimeoutError(
 				"Anthropic stream timed out while waiting for the first event",
@@ -2996,7 +2998,7 @@ const streamAnthropicOnce = (
 					const canRetry =
 						(isTransientEnvelopeFailure && !streamedReplayUnsafeContent) ||
 						(!isLocalIdleTimeout && beforeContent && AIError.isProviderRetryableError(streamFailure));
-					if (activeAbortTracker.wasCallerAbort() || providerRetryAttempt >= PROVIDER_MAX_RETRIES || !canRetry) {
+					if (activeAbortTracker.wasCallerAbort() || providerRetryAttempt + 1 >= maxAttempts || !canRetry) {
 						throw streamFailure;
 					}
 					providerRetryAttempt++;
@@ -3011,7 +3013,7 @@ const streamAnthropicOnce = (
 					const delayMs = headerDelayMs !== undefined ? Math.max(headerDelayMs, backoffDelayMs) : backoffDelayMs;
 					notifyProviderRetry(options, model, {
 						attempt: providerRetryAttempt,
-						maxAttempts: PROVIDER_MAX_RETRIES + 1,
+						maxAttempts,
 						status: AIError.status(streamFailure),
 						reason: streamFailureMessage,
 						delayMs,
@@ -3610,9 +3612,6 @@ function applyPromptCaching(params: MessageCreateParamsStreaming, cacheControl?:
 	for (const index of trailingCandidates) decorate(index);
 }
 
-/** Leading tags of per-session/per-turn system segments; the head breakpoint anchors before them. */
-const VOLATILE_SYSTEM_SEGMENT_MARKERS = ["<memories>", "<project-context>"];
-
 /** Anchor cache_control on the stable head (last non-deferred tool, last stable system block). */
 function applyHeadCaching(
 	systemBlocks: AnthropicSystemBlock[] | undefined,
@@ -3626,10 +3625,7 @@ function applyHeadCaching(
 		if (anchorTool) anchorTool.cache_control = { ...cacheControl };
 	}
 	if (systemBlocks && systemBlocks.length > 0) {
-		const suffixStart = systemBlocks.findIndex(block =>
-			VOLATILE_SYSTEM_SEGMENT_MARKERS.some(marker => block.text.startsWith(marker)),
-		);
-		const anchor = systemBlocks[suffixStart <= 0 ? systemBlocks.length - 1 : suffixStart - 1];
+		const anchor = systemBlocks[systemPromptCacheAnchor(systemBlocks)];
 		if (anchor && anchor.cache_control == null) {
 			for (const block of systemBlocks) delete block.cache_control;
 			anchor.cache_control = { ...cacheControl };
