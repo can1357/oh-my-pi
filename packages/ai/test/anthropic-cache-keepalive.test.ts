@@ -8,7 +8,7 @@ import {
 	resetClaudeCacheKeepaliveForTesting,
 	settleClaudeCacheKeepalive,
 } from "@oh-my-pi/pi-ai/providers/anthropic-cache-keepalive";
-import type { Context, FetchImpl } from "@oh-my-pi/pi-ai/types";
+import type { Context, FetchImpl, ProviderSessionState } from "@oh-my-pi/pi-ai/types";
 import { requestBodyText } from "@oh-my-pi/pi-ai/utils/request-body";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { withOfficialAnthropicEndpoint } from "./helpers";
@@ -148,5 +148,201 @@ describe("Anthropic cache keepalive", () => {
 		await settle();
 
 		expect(isClaudeCacheKeepaliveAvailable()).toBe(false);
+	});
+
+	it("stops armed senders when provider session state releases a session or closes", async () => {
+		vi.useFakeTimers();
+		const touchedSessions: string[] = [];
+		const providerSessionState = new Map<string, ProviderSessionState>();
+		let requestNumber = 0;
+		const fetch: FetchImpl = async (input, init) => {
+			if (String(input).endsWith("/v1/messages/cache_touch")) {
+				const { request_id: requestId } = JSON.parse(requestBodyText(init) ?? "{}") as { request_id: string };
+				touchedSessions.push(requestId);
+				return new Response("{}", { status: 200 });
+			}
+			return reply({
+				"request-id": `req_${++requestNumber}`,
+				"anthropic-cache-keepalive": "active",
+			});
+		};
+
+		for (const sessionId of ["sess-a", "sess-b"]) {
+			await streamAnthropic(MODEL, CONTEXT, {
+				apiKey: "test-token",
+				isOAuth: true,
+				sessionId,
+				anthropicCacheKeepalive: true,
+				providerSessionState,
+				fetch,
+			}).result();
+		}
+
+		for (const state of providerSessionState.values()) state.releaseSession?.("sess-a");
+		expect(claudeCacheKeepaliveHeldUntil("sess-a", "req_1")).toBeUndefined();
+		expect(claudeCacheKeepaliveHeldUntil("sess-b", "req_2")).toBeDefined();
+
+		vi.advanceTimersByTime(30_000);
+		await settle();
+		expect(touchedSessions).toEqual(["req_2"]);
+
+		for (const state of providerSessionState.values()) state.close();
+		expect(claudeCacheKeepaliveHeldUntil("sess-b", "req_2")).toBeUndefined();
+
+		vi.advanceTimersByTime(30_000);
+		await settle();
+		expect(touchedSessions).toEqual(["req_2"]);
+	});
+
+	it("settles keepalive on mid-stream errors so 404 responses stop the sender", async () => {
+		vi.useFakeTimers();
+		let touchCount = 0;
+		const encoder = new TextEncoder();
+		const fetch: FetchImpl = async input => {
+			if (String(input).endsWith("/v1/messages/cache_touch")) {
+				touchCount++;
+				return new Response("{}", { status: 404 });
+			}
+			const startEvent = {
+				type: "message_start",
+				message: { id: "msg_1", usage: { input_tokens: 10, output_tokens: 1 } },
+			};
+			const body = new ReadableStream<Uint8Array>({
+				start(controller) {
+					controller.enqueue(encoder.encode(`event: message_start\ndata: ${JSON.stringify(startEvent)}\n\n`));
+					controller.error(new Error("stream dropped"));
+				},
+			});
+			return new Response(body, {
+				status: 200,
+				headers: {
+					"Content-Type": "text/event-stream",
+					"request-id": "req_mid_err",
+					"anthropic-cache-keepalive": "active",
+				},
+			});
+		};
+
+		const result = await streamAnthropic(MODEL, CONTEXT, {
+			apiKey: "test-token",
+			isOAuth: true,
+			sessionId: "sess-mid-err",
+			anthropicCacheKeepalive: true,
+			maxHttpAttempts: 1,
+			fetch,
+		}).result();
+		expect(result.stopReason).toBe("error");
+
+		for (let i = 0; i < 4; i++) {
+			vi.advanceTimersByTime(30_000);
+			await settle();
+		}
+
+		expect(touchCount).toBe(3);
+		expect(claudeCacheKeepaliveHeldUntil("sess-mid-err", "req_mid_err")).toBeUndefined();
+	});
+
+	it("stops an unsettled idle sender once the activity window expires", async () => {
+		vi.useFakeTimers();
+		let touches = 0;
+		armClaudeCacheKeepalive("sess-open-idle", "req_open_idle", async () => {
+			touches++;
+		});
+
+		for (let elapsed = 0; elapsed < 61 * MINUTE; elapsed += 30_000) {
+			vi.advanceTimersByTime(30_000);
+			await settle();
+		}
+
+		expect(claudeCacheKeepaliveHeldUntil("sess-open-idle", "req_open_idle")).toBeUndefined();
+		const atStop = touches;
+		noteClaudeCacheActivity("sess-open-idle");
+		vi.advanceTimersByTime(5 * MINUTE);
+		await settle();
+		expect(touches).toBe(atStop);
+	});
+
+	it("stops an existing sender when keepalive is disabled or retention drops, but not on auxiliary turns", async () => {
+		vi.useFakeTimers();
+		let touches = 0;
+		let requestNumber = 0;
+		let failNext = false;
+		const fetch: FetchImpl = async input => {
+			if (String(input).endsWith("/v1/messages/cache_touch")) {
+				touches++;
+				return new Response("{}", { status: 200 });
+			}
+			if (failNext) {
+				throw new Error("offline");
+			}
+			return reply({
+				"request-id": `req_opt_${++requestNumber}`,
+				"anthropic-cache-keepalive": "active",
+			});
+		};
+
+		// Arm on a main turn.
+		await streamAnthropic(MODEL, CONTEXT, {
+			apiKey: "test-token",
+			isOAuth: true,
+			sessionId: "sess-opt",
+			anthropicCacheKeepalive: true,
+			fetch,
+		}).result();
+		expect(claudeCacheKeepaliveHeldUntil("sess-opt", "req_opt_1")).toBeDefined();
+
+		// An auxiliary turn sharing the sessionId leaves the main sender running.
+		await streamAnthropic(
+			MODEL,
+			{ messages: [{ role: "user", content: "Summarize", timestamp: 2 }] },
+			{
+				apiKey: "test-token",
+				isOAuth: true,
+				sessionId: "sess-opt",
+				anthropicCacheKeepalive: true,
+				fetch,
+			},
+		).result();
+		expect(claudeCacheKeepaliveHeldUntil("sess-opt", "req_opt_1")).toBeDefined();
+
+		// Opting out stops the sender even if the request fails before returning headers.
+		failNext = true;
+		const optOutResult = await streamAnthropic(MODEL, CONTEXT, {
+			apiKey: "test-token",
+			isOAuth: true,
+			sessionId: "sess-opt",
+			anthropicCacheKeepalive: false,
+			maxHttpAttempts: 1,
+			fetch,
+		}).result();
+		expect(optOutResult.stopReason).toBe("error");
+		expect(claudeCacheKeepaliveHeldUntil("sess-opt", "req_opt_1")).toBeUndefined();
+		vi.advanceTimersByTime(30_000);
+		await settle();
+		expect(touches).toBe(0);
+
+		// Re-arm, then drop cacheRetention to short on a main turn.
+		failNext = false;
+		await streamAnthropic(MODEL, CONTEXT, {
+			apiKey: "test-token",
+			isOAuth: true,
+			sessionId: "sess-opt",
+			anthropicCacheKeepalive: true,
+			fetch,
+		}).result();
+		expect(claudeCacheKeepaliveHeldUntil("sess-opt", "req_opt_3")).toBeDefined();
+
+		await streamAnthropic(MODEL, CONTEXT, {
+			apiKey: "test-token",
+			isOAuth: true,
+			sessionId: "sess-opt",
+			anthropicCacheKeepalive: true,
+			cacheRetention: "short",
+			fetch,
+		}).result();
+		expect(claudeCacheKeepaliveHeldUntil("sess-opt", "req_opt_3")).toBeUndefined();
+		vi.advanceTimersByTime(30_000);
+		await settle();
+		expect(touches).toBe(0);
 	});
 });
