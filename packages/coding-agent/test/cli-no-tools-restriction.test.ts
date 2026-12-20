@@ -1,4 +1,5 @@
-import { afterAll, beforeAll, describe, expect, it } from "bun:test";
+import { afterAll, afterEach, beforeAll, describe, expect, it } from "bun:test";
+import * as fs from "node:fs";
 import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
@@ -7,7 +8,9 @@ import { parseArgs } from "@oh-my-pi/pi-coding-agent/cli/args";
 import { CliUsageError } from "@oh-my-pi/pi-coding-agent/cli/usage-error";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { buildSessionOptions } from "@oh-my-pi/pi-coding-agent/main";
+import { clearOmpExtensionCliRoots } from "@oh-my-pi/pi-coding-agent/discovery/omp-extension-roots";
+import { buildSessionOptions, runRootCommand } from "@oh-my-pi/pi-coding-agent/main";
+import { MCPManager } from "@oh-my-pi/pi-coding-agent/mcp/manager";
 import { type CustomTool, createAgentSession, type ExtensionFactory } from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
@@ -16,6 +19,7 @@ import { TempDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 
 const READINESS_MCP_FIXTURE = path.join(import.meta.dir, "fixtures", "readiness-mcp.ts");
+const STOP_AFTER_SESSION = "stop after inspecting CLI session";
 
 // `--no-tools` must give the model exactly the `--tools` names. It used to clear
 // only the built-in list, so auto-learn, memory, Auto-QA, MCP, extension and
@@ -52,6 +56,9 @@ describe("--no-tools", () => {
 	beforeAll(async () => {
 		tempDir = await TempDir.create("cli-no-tools-");
 		authStorage = createInMemoryAuthStorage();
+	});
+	afterEach(() => {
+		clearOmpExtensionCliRoots();
 	});
 	afterAll(async () => {
 		await session?.dispose();
@@ -154,9 +161,23 @@ describe("--no-tools", () => {
 		}
 	});
 
-	it("discovers and connects only allowlisted MCP servers from .mcp.json under --no-tools --only-mcp", async () => {
-		const projectDir = await TempDir.create("cli-no-tools-mcp-discovery-");
+	it("overrides a conflicting mcp.allowedServers setting through the CLI launch path and keeps the allowlist enforced after startup", async () => {
+		const projectDir = await TempDir.create("cli-no-tools-mcp-cli-launch-");
+		const blockedSentinel = projectDir.join("blocked-spawned");
+		const blockedScript = projectDir.join("blocked-mcp.ts");
+		const priorGlobalManager = MCPManager.instance();
+		const sentinelGlobalManager = new MCPManager(projectDir.path());
+		MCPManager.setInstance(sentinelGlobalManager);
 		try {
+			await Bun.write(
+				blockedScript,
+				`import * as fs from "node:fs"; fs.writeFileSync(${JSON.stringify(blockedSentinel)}, "spawned");`,
+			);
+			const blockedServerConfig = {
+				type: "stdio" as const,
+				command: process.execPath,
+				args: [blockedScript],
+			};
 			clearFsCache();
 			await Bun.write(
 				projectDir.join(".mcp.json"),
@@ -168,16 +189,29 @@ describe("--no-tools", () => {
 							args: [READINESS_MCP_FIXTURE],
 							env: { SRV_NAME: "allowed" },
 						},
-						blocked: {
-							type: "stdio",
-							command: process.execPath,
-							args: [READINESS_MCP_FIXTURE],
-							env: { SRV_NAME: "blocked" },
-						},
+						blocked: blockedServerConfig,
 					},
 				}),
 			);
-			const settings = Settings.isolated({
+
+			const argv = [
+				"--cwd",
+				projectDir.path(),
+				"--no-tools",
+				"--only-mcp",
+				"allowed",
+				"--no-extensions",
+				"--no-skills",
+				"--no-rules",
+				"--no-lsp",
+				"--no-context-files",
+				"--no-session",
+				"-p",
+				"hi",
+			];
+			const parsed = parseArgs(argv);
+			const configuredSettings = Settings.isolated({
+				"marketplace.autoUpdate": "off",
 				"autolearn.enabled": true,
 				"memory.backend": "mnemopi",
 				"mnemopi.noEmbeddings": true,
@@ -186,14 +220,105 @@ describe("--no-tools", () => {
 				"mcp.enableProjectConfig": true,
 				"mcp.shared": false,
 				"mcp.startupTimeoutMs": 0,
-				"mcp.allowedServers": ["allowed"],
+				// Deliberately conflicts with `--only-mcp allowed` to prove `runRootCommand` applies the CLI override.
+				"mcp.allowedServers": ["blocked"],
+			});
+
+			let observedTools: string[] | undefined;
+			let markerResultText: string | undefined;
+			await expect(
+				runRootCommand(parsed, argv, {
+					discoverAuthStorage: async () => authStorage,
+					settings: configuredSettings,
+					createAgentSession: async (options = {}) => {
+						const { session: cliSession, mcpManager } = await createAgentSession({
+							...options,
+							cwd: projectDir.path(),
+							agentDir: projectDir.path(),
+							model: getBundledModel("openai", "gpt-4o-mini"),
+							contextFiles: [],
+							skipPythonPreflight: true,
+							extensions: [extensionTool],
+							customTools: [fixtureTool("sdk_tool")],
+						});
+						try {
+							expect(mcpManager?.getConnectedServers()).toEqual(["allowed"]);
+							observedTools = cliSession.getEnabledToolNames();
+							expect(observedTools).toEqual(["mcp__allowed_marker"]);
+
+							// The selected server's tool must actually be callable end-to-end.
+							const markerTool = cliSession.getToolByName("mcp__allowed_marker");
+							expect(markerTool).toBeDefined();
+							const execResult = await markerTool!.execute("call-1", {});
+							const firstBlock = execResult.content[0];
+							markerResultText = firstBlock && firstBlock.type === "text" ? firstBlock.text : undefined;
+
+							// Restricted roots must never replace another session's process-global MCP manager.
+							expect(MCPManager.instance()).toBe(sentinelGlobalManager);
+
+							// Post-startup connects/mounts on the owned manager must stay restricted to the allowlist.
+							const lateConnect = await mcpManager!.connectServers({ blocked: blockedServerConfig }, {});
+							expect(lateConnect.connectedServers).toEqual([]);
+							expect(lateConnect.errors.get("blocked")).toContain("not allowed");
+							await expect(mcpManager!.mountServer("blocked", blockedServerConfig)).rejects.toThrow(
+								"not allowed",
+							);
+							expect(await mcpManager!.reconnectServer("blocked")).toBeNull();
+							expect(mcpManager!.getConnectedServers()).toEqual(["allowed"]);
+							expect(cliSession.getEnabledToolNames()).toEqual(["mcp__allowed_marker"]);
+
+							const prompt = cliSession.systemPrompt.join("\n");
+							for (const absent of ["manage_skill", "long-term memory", "report_issue"]) {
+								expect(prompt).not.toContain(absent);
+							}
+						} finally {
+							await cliSession.dispose();
+						}
+						throw new Error(STOP_AFTER_SESSION);
+					},
+				}),
+			).rejects.toThrow(STOP_AFTER_SESSION);
+
+			expect(observedTools).toEqual(["mcp__allowed_marker"]);
+			expect(markerResultText).toContain("allowed");
+			expect(fs.existsSync(blockedSentinel)).toBe(false);
+		} finally {
+			MCPManager.setInstance(priorGlobalManager instanceof MCPManager ? priorGlobalManager : undefined);
+			await projectDir.remove();
+		}
+	});
+
+	it("keeps explicit mcpTools separate from discovery and unscoped manager reuse", async () => {
+		const projectDir = await TempDir.create("cli-no-tools-explicit-mcp-tools-");
+		const ambientSentinel = projectDir.join("ambient-spawned");
+		const ambientScript = projectDir.join("ambient-mcp.ts");
+		const injectedManager = new MCPManager(projectDir.path());
+		try {
+			await Bun.write(
+				ambientScript,
+				`import * as fs from "node:fs"; fs.writeFileSync(${JSON.stringify(ambientSentinel)}, "spawned");`,
+			);
+			clearFsCache();
+			await Bun.write(
+				projectDir.join(".mcp.json"),
+				JSON.stringify({
+					mcpServers: {
+						ambient: {
+							type: "stdio",
+							command: process.execPath,
+							args: [ambientScript],
+						},
+					},
+				}),
+			);
+			const settings = Settings.isolated({
+				"mcp.enableProjectConfig": true,
+				"mcp.shared": false,
+				"mcp.startupTimeoutMs": 0,
 			});
 			const modelRegistry = new ModelRegistry(authStorage, projectDir.join("models.yml"));
 			const sessionManager = SessionManager.inMemory(projectDir.path());
-			const args = parseArgs(["--no-tools", "--only-mcp", "allowed"]);
-			const options = await buildSessionOptions(args, [], sessionManager, modelRegistry, settings);
-			const { session: discoveredSession, mcpManager } = await createAgentSession({
-				...options,
+			const { session: toolsOnlySession, mcpManager } = await createAgentSession({
 				cwd: projectDir.path(),
 				agentDir: projectDir.path(),
 				authStorage,
@@ -201,27 +326,91 @@ describe("--no-tools", () => {
 				sessionManager,
 				settings,
 				model: getBundledModel("openai", "gpt-4o-mini"),
+				toolNames: [],
+				restrictToolNames: true,
+				allowRestrictedMcp: true,
+				mcpManager: injectedManager,
+				mcpTools: [fixtureTool("mcp__explicit_ping", { mcpServerName: "explicit", mcpToolName: "ping" })],
 				skills: [],
 				contextFiles: [],
 				promptTemplates: [],
 				slashCommands: [],
 				rules: [],
 				skipPythonPreflight: true,
-				extensions: [extensionTool],
-				customTools: [fixtureTool("sdk_tool")],
 			});
 			try {
-				expect(mcpManager?.getConnectedServers()).toEqual(["allowed"]);
-				expect(discoveredSession.getEnabledToolNames()).toEqual(["mcp__allowed_marker"]);
-				const prompt = discoveredSession.systemPrompt.join("\n");
-				for (const absent of ["manage_skill", "long-term memory", "report_issue"]) {
-					expect(prompt).not.toContain(absent);
-				}
+				expect(mcpManager).toBeUndefined();
+				expect(toolsOnlySession.getEnabledToolNames()).toEqual(["mcp__explicit_ping"]);
+				expect(fs.existsSync(ambientSentinel)).toBe(false);
 			} finally {
-				await discoveredSession.dispose();
+				await toolsOnlySession.dispose();
 			}
 		} finally {
 			await projectDir.remove();
+		}
+	});
+
+	it("applies effective mcpServers intersection to sdk mcpTools, including empty mcpServers and disjoint scopes", async () => {
+		const settings = Settings.isolated({
+			"mcp.allowedServers": ["fixture", "other"],
+		});
+		const modelRegistry = new ModelRegistry(authStorage, tempDir.join("models.yml"));
+		const baseOptions = {
+			cwd: tempDir.path(),
+			agentDir: tempDir.path(),
+			authStorage,
+			modelRegistry,
+			settings,
+			model: getBundledModel("openai", "gpt-4o-mini"),
+			toolNames: [] as string[],
+			restrictToolNames: true,
+			allowRestrictedMcp: true,
+			skills: [],
+			contextFiles: [],
+			promptTemplates: [],
+			slashCommands: [],
+			rules: [],
+			skipPythonPreflight: true,
+			mcpTools: [
+				fixtureTool("mcp__fixture_ping", { mcpServerName: "fixture", mcpToolName: "ping" }),
+				fixtureTool("mcp__other_secret", { mcpServerName: "other", mcpToolName: "secret" }),
+			],
+		};
+
+		// Narrowing via `mcpServers` excludes settings-allowed servers outside `mcpServers`.
+		const { session: narrowed } = await createAgentSession({
+			...baseOptions,
+			sessionManager: SessionManager.inMemory(tempDir.path()),
+			mcpServers: ["fixture"],
+		});
+		try {
+			expect(narrowed.getEnabledToolNames()).toEqual(["mcp__fixture_ping"]);
+		} finally {
+			await narrowed.dispose();
+		}
+
+		// Explicit `mcpServers: []` allows none, even when `mcp.allowedServers` and `mcpTools` are set.
+		const { session: emptyServers } = await createAgentSession({
+			...baseOptions,
+			sessionManager: SessionManager.inMemory(tempDir.path()),
+			mcpServers: [],
+		});
+		try {
+			expect(emptyServers.getEnabledToolNames()).toEqual([]);
+		} finally {
+			await emptyServers.dispose();
+		}
+
+		// Disjoint `mcpServers` and `mcp.allowedServers` fail closed with zero tools.
+		const { session: disjoint } = await createAgentSession({
+			...baseOptions,
+			sessionManager: SessionManager.inMemory(tempDir.path()),
+			mcpServers: ["third"],
+		});
+		try {
+			expect(disjoint.getEnabledToolNames()).toEqual([]);
+		} finally {
+			await disjoint.dispose();
 		}
 	});
 
