@@ -23,6 +23,7 @@
 - Fixed new sessions failing to start on Bun 1.5.0 with a missing `streamSimple` export from the legacy Pi compatibility module.
 - In Tern, a chat woken from hibernation keeps showing its conversation until it is back, instead of switching to an empty chat with only the welcome card while omp loads.
 - A command that writes into a file or pipe instead of printing (`cmd > build.log`, `cmd | tail`) now shows that output live, under the file's name, on its bash card and in a wait card's job console, instead of "No output yet". This also covers a finished background job that printed nothing itself, where the "(no output)" notice used to show, in the jobs sheet too.
+- `grep` now reports a missing entry of a `;` path list such as `one.md;notes/ wanted.md` as skipped, instead of searching all of `notes/` plus `wanted.md` when those happen to exist ([#23568](https://github.com/can1357/oh-my-pi/issues/23568)).
 - Local HTML files that declare no charset no longer show garbled text such as `Â·` for `·` in browser tabs driven through Chromium (omp's own Chromium, an attached Chrome, or the relay). A page that is valid UTF-8 now loads as UTF-8, while pages that name their own encoding or aren't UTF-8 load as before.
 
 ### Fixed
