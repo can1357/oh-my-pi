@@ -960,7 +960,9 @@ describe("AgentSession advisor toggle", () => {
 		});
 		expect(live.setAdvisorEnabled(true)).toBe(true);
 		const advisorAgent = live.getAdvisorAgent()!;
-		return { auth, live, primary, advisorAgent, advisorModel: advisorAgent.state.model };
+		const advisorModel = advisorAgent.state.model;
+		if (!advisorModel) throw new Error("advisor model missing");
+		return { auth, live, primary, advisorAgent, advisorModel };
 	}
 
 	function providerAdvisorStreamFn(fetchImpl: FetchImpl, apiKey?: string): StreamFn {
@@ -1042,7 +1044,7 @@ describe("AgentSession advisor toggle", () => {
 			expect(calls).toBe(2);
 			expect(waitSpy).not.toHaveBeenCalled();
 			expect(live.getAdvisorStatusOverview().advisors[0]).toMatchObject({ status: "error", backlog: 0 });
-			expect(advisorAgent.state.model.id).toBe(advisorModel.id);
+			expect(advisorAgent.state.model?.id).toBe(advisorModel.id);
 		} finally {
 			await live.dispose();
 			auth.close();
@@ -1080,8 +1082,8 @@ describe("AgentSession advisor toggle", () => {
 			expect(calls).toBe(2);
 			expect(waitSpy).not.toHaveBeenCalled();
 			expect(applied).toEqual([{ to: fallbackSelector, role: "advisor" }]);
-			expect(advisorAgent.state.model.id).toBe(fallbackModel.id);
-			expect(advisorAgent.state.model.id).not.toBe(advisorModel.id);
+			expect(advisorAgent.state.model?.id).toBe(fallbackModel.id);
+			expect(advisorAgent.state.model?.id).not.toBe(advisorModel.id);
 			expect(live.getAdvisorStatusOverview().advisors[0]).toMatchObject({
 				status: "running",
 				backlog: 0,
