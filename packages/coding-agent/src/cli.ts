@@ -49,6 +49,7 @@ import { attachRestartSupervisor, superviseRestarts } from "./cli/restart-superv
 import {
 	AUTO_UPDATE_WORKER_ARG,
 	COMPUTER_WORKER_ARG,
+	MCP_REMOTE_WORKER_ARG,
 	PARENT_WATCHDOG_WORKER_ARG,
 	MNEMOPI_STORE_WORKER_ARG,
 	JUDGMENT_CACHE_WORKER_ARG,
@@ -359,6 +360,12 @@ async function runWorkerEntrypoint(arg: string | undefined): Promise<boolean> {
 		const parentPort = getWorkerParentPort();
 		if (parentPort) installWorkerInbox(parentPort);
 		await import("./subprocess/parent-watchdog-worker");
+		return true;
+	}
+	if (arg === MCP_REMOTE_WORKER_ARG) {
+		// Only this worker selector should load the remote transport graph during bootstrap.
+		const { runMcpRemoteWorker } = await import("./mcp/host/remote-worker");
+		await runMcpRemoteWorker();
 		return true;
 	}
 	if (arg === DAEMON_WORKER_ARG) {

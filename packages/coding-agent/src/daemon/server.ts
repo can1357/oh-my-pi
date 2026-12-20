@@ -51,6 +51,8 @@ const LISTEN_OPTIONS = { framing: "lines", maxFrameBytes: MAX_FRAME_BYTES } as c
 const LOCK_HANDOVER_TIMEOUT_MS = 10_000;
 /** How long a replacement lets queued replies (the `upgrade` answer among them) reach their clients. */
 const REPLACE_DRAIN_MS = 1_000;
+/** A slow tool defers the upgrade rather than losing its tunnel or holding up new work indefinitely. */
+const UPGRADE_DRAIN_MS = 5_000;
 /**
  * Longest an accepted upgrade may take to reach its exec; past it the daemon exits. A step that never
  * settles (a module that does not dispose, a child that does not pause) would otherwise leave it refusing
@@ -188,6 +190,9 @@ class Daemon {
 	#server: IpcServer | undefined;
 	#touch: TouchBroker | undefined;
 	#idleTimer: NodeJS.Timeout | undefined;
+	/** Mutations admitted before an upgrade must finish before its set of units and tunnels is stable. */
+	#mutations = 0;
+	#draining: Promise<void> | undefined;
 	/** `upgrade` or `shutdown` began: new requests are rejected. */
 	#closing = false;
 	#shutdown: Promise<void> | undefined;
@@ -321,18 +326,34 @@ class Daemon {
 			// Correlate before validating so a request this build cannot parse still fails its caller.
 			if (isRecord(decoded) && typeof decoded.id === "string") id = decoded.id;
 			const request = parseRequest(decoded);
-			if (this.#closing) throw new Error("Daemon is restarting");
-			if (request.op === "attach") {
-				await this.#attach(state, request);
-				return;
-			}
 			const abortable = request.op === "wait" || request.op === "logs";
+			const mutation =
+				!abortable &&
+				request.op !== "cancel" &&
+				request.op !== "ping" &&
+				request.op !== "list" &&
+				request.op !== "describe" &&
+				request.op !== "watch" &&
+				request.op !== "upgrade";
+			// A deferred upgrade resumes these requests here. A committed one explicitly refuses
+			// them before dispatch, so clients may safely submit them to the successor.
+			while (mutation && this.#draining) {
+				await this.#draining;
+				if (state.closed) return;
+			}
+			if (this.#closing) throw new Error("Daemon is restarting");
 			const controller = abortable ? new AbortController() : undefined;
 			if (controller) state.inFlight.set(id, controller);
 			let result: unknown;
+			if (mutation) this.#mutations++;
 			try {
+				if (request.op === "attach") {
+					await this.#attach(state, request);
+					return;
+				}
 				result = await this.#dispatch(state, request, controller?.signal);
 			} finally {
+				if (mutation) this.#mutations--;
 				if (controller && state.inFlight.get(id) === controller) state.inFlight.delete(id);
 			}
 			state.connection.send(JSON.stringify({ id, ok: true, result }));
@@ -430,10 +451,11 @@ class Daemon {
 		}
 	}
 
-	#upgrade(state: DaemonConnection): DaemonResults["upgrade"] {
+	async #upgrade(state: DaemonConnection): Promise<DaemonResults["upgrade"]> {
 		const hello = state.hello;
 		if (!hello || hello.client.exe.length === 0) return { reexec: false, reason: "no-exe" };
 		if (compareDaemonBuilds(hello.client.build, daemonBuildId()) <= 0) return { reexec: false, reason: "not-newer" };
+		if (this.#draining || this.#mutations !== 0) return { reexec: false, reason: "busy" };
 		const blocker = this.#units.upgradeBlocker();
 		if (blocker) {
 			logger.warn("Daemon upgrade deferred: a module cannot hand its state to the next image", {
@@ -444,8 +466,9 @@ class Daemon {
 			});
 			return { reexec: false, reason: "busy" };
 		}
-		if (this.#touch && !this.#touch.stopIfIdle()) {
-			// Open routes belong to running tool steps; the client asks again once they may have closed.
+		// Legacy clients still use the daemon's touch broker. A new route can open while we
+		// drain, so the final test and stop must remain atomic.
+		if (this.#touch?.active) {
 			logger.warn("Daemon upgrade deferred: touch routes are open", {
 				build: daemonBuildId(),
 				client: hello.client.build,
@@ -453,8 +476,32 @@ class Daemon {
 			});
 			return { reexec: false, reason: "busy" };
 		}
-		this.#closing = true;
-		return { reexec: true };
+		const gate = Promise.withResolvers<void>();
+		this.#draining = gate.promise;
+		const controller = new AbortController();
+		try {
+			await withTimeout(this.#units.beginUpgrade(controller.signal), UPGRADE_DRAIN_MS, "Unit drain timed out");
+			if (
+				state.closed ||
+				this.#closing ||
+				this.#units.upgradeBlocker() ||
+				(this.#touch && !this.#touch.stopIfIdle())
+			) {
+				return { reexec: false, reason: "busy" };
+			}
+			this.#closing = true;
+			return { reexec: true };
+		} catch (error) {
+			logger.warn("Daemon upgrade deferred while draining units", { error: errorMessage(error) });
+			return { reexec: false, reason: "busy" };
+		} finally {
+			this.#draining = undefined;
+			gate.resolve();
+			if (!this.#closing) {
+				controller.abort();
+				this.#units.cancelUpgrade();
+			}
+		}
 	}
 
 	/** Become the client's newer build in place (Unix) or step aside for a respawn (Windows). */

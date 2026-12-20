@@ -3,10 +3,10 @@
 ``sitecustomize`` in this directory calls :func:`install` when the host puts
 the directory first on ``PYTHONPATH``: the embedded shell does for every
 program it launches (so a Python that ``uv run``, ``make`` or a script starts
-inherits it), the eval kernel for itself. ``PI_TOUCH_SOCK`` names the daemon's
+inherits it), the eval kernel for itself. ``PI_TOUCH_SOCK`` names the host's
 touch channel: a Unix socket on POSIX, a named pipe (``\\\\.\\pipe\\...``) on
 Windows. Before this process changes a candidate path, it sends a FilteredTouch frame
-with the path and current ``PI_TOUCH_ID`` over a persistent connection. The daemon
+with the path and current ``PI_TOUCH_ID`` over a persistent connection. The broker
 replies with one byte: 1 if handled, 0 on refusal, or 3 if the parent is ineligible.
 The writer skips directories outside a checkout and those the host rejects.
 Both variables are read at every change, so eval cells can use distinct IDs
@@ -159,7 +159,7 @@ _WRAPPED = (
 
 
 class _Channel(object):
-    """This process's connection to the daemon, reused as the step ID changes."""
+    """This process's connection to the broker, reused as the step ID changes."""
 
     def __init__(self, path):
         self.path = path
@@ -533,7 +533,7 @@ if os.name == "nt":
         time.sleep(min(0.01, _remaining(deadline)))
 
     def _connect(path, deadline):
-        """Open the pipe without letting a busy or missing daemon stall writes."""
+        """Open the pipe without letting a busy or missing broker stall writes."""
         conn = None
         try:
             while True:

@@ -3,6 +3,8 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { IpcConnection, ipcEndpoint, TouchBroker, TouchOwner, TouchSession } from "@oh-my-pi/pi-natives";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { daemonClient } from "../../src/daemon/client";
+import { daemonTokenPath, daemonTouchEndpoint } from "../../src/daemon/paths";
 import { DAEMON_IDLE_EXIT_GRACE_ENV } from "../../src/daemon/protocol";
 import { type DaemonTouchRoute, openDaemonTouch } from "../../src/daemon/touch-client";
 import { daemonLockHeld, IsolatedDaemon, waitFor } from "../fixtures/daemon-harness";
@@ -159,22 +161,72 @@ it("routes same-step owners independently and rejects deliveries after revoke, d
 	}
 });
 
-it("snapshots while the host JS thread is blocked and pins the daemon only while a route is held", async () => {
+it("pins the daemon for a legacy route but not for its idle owner", async () => {
+	await using harness = await IsolatedDaemon.create();
+	const grace = process.env[DAEMON_IDLE_EXIT_GRACE_ENV];
+	const idleMs = 300;
+	process.env[DAEMON_IDLE_EXIT_GRACE_ENV] = String(idleMs);
+	let owner: TouchOwner | undefined;
+	try {
+		const startup = await daemonClient("startup-only");
+		harness.track(startup.welcome.daemon.pid);
+		let id: string;
+		try {
+			owner = await TouchOwner.connect(daemonTouchEndpoint(), (await Bun.file(daemonTokenPath()).text()).trim());
+			id = await owner.open("step");
+		} finally {
+			startup.close();
+		}
+		// The idle timer runs in the daemon process, outside the test clock.
+		await Bun.sleep(idleMs + 300);
+		expect(daemonLockHeld()).toBe(true);
+		owner.revoke(id);
+		await waitFor(() => !daemonLockHeld(), "idle exit despite idle owner", 4000);
+	} finally {
+		owner?.close();
+		if (grace === undefined) delete process.env[DAEMON_IDLE_EXIT_GRACE_ENV];
+		else process.env[DAEMON_IDLE_EXIT_GRACE_ENV] = grace;
+	}
+}, 15_000);
+
+it("withdraws the private touch endpoint and its bind lock when the host exits", async () => {
+	await using _daemon = await IsolatedDaemon.create();
+	const client = path.join(import.meta.dir, "../../src/daemon/touch-client.ts");
+	const result = Bun.spawnSync(
+		[
+			process.execPath,
+			"-e",
+			`import { openDaemonTouch } from ${JSON.stringify(client)};
+			const route = await openDaemonTouch("unfinished");
+			if (!route) process.exit(1);
+			process.stdout.write(route.sock);`,
+		],
+		{ timeout: 5_000 },
+	);
+	expect(result.exitCode).toBe(0);
+	expect(daemonLockHeld()).toBe(false);
+	const sock = result.stdout.toString();
+	if (process.platform === "win32") {
+		await expect(IpcConnection.connect(sock, { framing: "raw", timeoutMs: 1000 })).rejects.toThrow();
+	} else {
+		await expect(fs.stat(path.dirname(sock))).rejects.toMatchObject({ code: "ENOENT" });
+	}
+}, 10_000);
+
+it("opens concurrent routes without starting a daemon and snapshots while the host JS thread is blocked", async () => {
 	using temp = TempDir.createSync("omp-touch-git-");
 	const { cwd } = await initWorktreeFixture(temp, [], {
 		files: { ".gitignore": "outputs/\n*.scratch\n", "lesson.txt": "before\n" },
 	});
 	const lesson = await fs.realpath(path.join(cwd, "lesson.txt"));
-	const harness = await IsolatedDaemon.create();
-	const grace = process.env[DAEMON_IDLE_EXIT_GRACE_ENV];
-	const idleMs = 300;
-	process.env[DAEMON_IDLE_EXIT_GRACE_ENV] = String(idleMs);
+	await using _daemon = await IsolatedDaemon.create();
 	let routes: Array<DaemonTouchRoute | undefined> = [];
 	let session: TouchSession | undefined;
 	try {
 		routes = await Promise.all([openDaemonTouch("step"), openDaemonTouch("step")]);
 		const [route, unused] = routes;
-		if (!route || !unused) throw new Error("Daemon touch routes unavailable");
+		if (!route || !unused) throw new Error("Tool touch routes unavailable");
+		expect(daemonLockHeld()).toBe(false);
 		expect(route.id).not.toBe(unused.id);
 		unused.close();
 		session = TouchSession.open(route.id);
@@ -209,8 +261,6 @@ it("snapshots while the host JS thread is blocked and pins the daemon only while
 			await fs.symlink(lesson, link);
 			expect(await report(link)).toBe(1);
 		}
-		// Its idle timer runs in a separate process and cannot be advanced by the test clock.
-		await Bun.sleep(idleMs + 300);
 		// The child cannot mutate until the native owner has captured "before". A JS owner would deadlock.
 		const result = Bun.spawnSync(
 			[
@@ -241,16 +291,8 @@ it("snapshots while the host JS thread is blocked and pins the daemon only while
 		session = undefined;
 		expect(await report(excluded)).toBe(0); // Route still owned, collector gone.
 		sender.connection.destroy();
-		route.close();
-		await waitFor(() => !daemonLockHeld(), "idle exit despite idle owner", 4000);
 	} finally {
 		await session?.close();
 		for (const route of routes) route?.close();
-		try {
-			await harness.dispose();
-		} finally {
-			if (grace === undefined) delete process.env[DAEMON_IDLE_EXIT_GRACE_ENV];
-			else process.env[DAEMON_IDLE_EXIT_GRACE_ENV] = grace;
-		}
 	}
 }, 15_000);

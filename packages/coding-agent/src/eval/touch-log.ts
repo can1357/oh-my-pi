@@ -2,7 +2,7 @@
  * An eval cell's touch log: what the cell's own file I/O changed, recorded as the agent's edits
  * ({@link ToolSession.recordFileChange}) and listed on the eval card (`details.changes`).
  *
- * The host registers a {@link TouchSession} for the cell's route in the shared daemon. Before the
+ * The host registers a {@link TouchSession} for the cell's route on its own broker. Before the
  * cell's runtime changes a path it sends the route and path, then waits for the host to snapshot it:
  * a Python kernel through its hook
  * (`touch-hook/_omp_pyhook.py`), the JS worker through its wrapped `node:fs` and `Bun` writes
@@ -33,7 +33,7 @@ export function recordEvalChange(
 
 /** One eval cell's touch log. */
 export interface CellTouchLog {
-	/** Shared daemon touch endpoint and capability for this cell. */
+	/** Host touch endpoint and capability for this cell. */
 	sock: string;
 	id: string;
 	/** Snapshot one host-side helper write using this cell's destination-directory cache. */

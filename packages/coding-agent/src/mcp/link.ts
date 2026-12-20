@@ -15,7 +15,9 @@ import {
 	decodeHostError,
 	encodeJsonLine,
 	JsonLineDecoder,
+	MCP_DRAIN_METHOD,
 	MCP_RESTART_METHOD,
+	MCP_RESUME_METHOD,
 	MCP_ROOTS_METHOD,
 	MCP_STATUS_METHOD,
 	type McpAttachment,
@@ -80,6 +82,7 @@ interface PendingRequest {
 	onProgress?: MCPRequestOptions["onProgress"];
 	/** The host acknowledged this `subscriptions/listen`: it is a stream now and has no deadline. */
 	acknowledged?: () => void;
+	streaming?: boolean;
 }
 
 /** One attachment and the lines waiting for its tunnel to drain. */
@@ -89,6 +92,8 @@ interface Attached {
 	/** Unwritten lines in order; `id` names the request a line carries, so it can still be withdrawn. */
 	backlog: { line: string; id?: number }[];
 	draining: boolean;
+	/** Admission is closed until the tunnel is replaced or the host abandons this upgrade. */
+	upgrade?: { id: string; resume: PromiseWithResolvers<void>; acknowledged: boolean };
 }
 
 function isRequestId(value: unknown): value is string | number {
@@ -234,6 +239,9 @@ export class HostLink implements MCPTransport {
 	}
 
 	async notify(method: string, params?: Record<string, unknown>): Promise<void> {
+		if (this.#attached?.upgrade) {
+			while (this.#admissionBarrier) await this.#admissionBarrier;
+		}
 		const attached = this.#attached;
 		if (!attached) throw this.#notConnected();
 		this.#writeLine(attached, encodeJsonLine({ jsonrpc: "2.0", method, params: params ?? {} }));
@@ -284,9 +292,15 @@ export class HostLink implements MCPTransport {
 		this.#offReconnect = undefined;
 		const attached = this.#attached;
 		this.#attached = undefined;
+		attached?.upgrade?.resume.resolve();
 		attached?.host.tunnel.close();
 		attached?.host.release();
 		this.#failPending(this.#closedError("Transport closed"));
+	}
+
+	/** A successful upgrade replaces the drain barrier with the re-attach barrier. */
+	get #admissionBarrier(): Promise<void> | undefined {
+		return this.#retaking ?? this.#attached?.upgrade?.resume.promise;
 	}
 
 	get #kind(): MCPTransportKind {
@@ -347,6 +361,7 @@ export class HostLink implements MCPTransport {
 		const previous = this.#attached;
 		this.#attached = undefined;
 		this.#failPending(this.#closedError("MCP server connection was replaced"));
+		previous?.upgrade?.resume.resolve();
 		previous?.host.tunnel.close();
 		previous?.host.release();
 		await this.#retake(generation, undefined, signal, replaced, recovery, era);
@@ -482,6 +497,7 @@ export class HostLink implements MCPTransport {
 		if (this.#attached !== attached) return;
 		const generation = ++this.#generation;
 		this.#attached = undefined;
+		attached.upgrade?.resume.resolve();
 		this.#failPending(this.#closedError(reason ? `MCP host connection lost: ${reason}` : "MCP host connection lost"));
 		void this.#retake(generation, attached, undefined, this.#spec, false).catch(() => {});
 	}
@@ -536,13 +552,34 @@ export class HostLink implements MCPTransport {
 		}
 	}
 
+	/** Only acknowledged streams may outlive the barrier; the owner reopens them on re-attach. */
+	#acknowledgeDrain(attached: Attached): void {
+		const upgrade = attached.upgrade;
+		if (!upgrade || upgrade.acknowledged || this.#attached !== attached) return;
+		for (const request of this.#pending.values()) {
+			if (!request.streaming) return;
+		}
+		upgrade.acknowledged = true;
+		try {
+			this.#writeLine(attached, encodeJsonLine({ jsonrpc: "2.0", id: upgrade.id, result: true }));
+		} catch {
+			this.#lost(attached, "upgrade acknowledgement failed");
+		}
+	}
+
 	#receive(attached: Attached, line: string): void {
+		if (this.#attached !== attached) return;
 		try {
 			const message: unknown = JSON.parse(line);
 			if (!isRecord(message)) return;
 			const id = message.id;
 			if (typeof message.method === "string") {
 				if (isRequestId(id)) {
+					if (message.method === MCP_DRAIN_METHOD && typeof id === "string") {
+						attached.upgrade = { id, resume: Promise.withResolvers<void>(), acknowledged: false };
+						this.#acknowledgeDrain(attached);
+						return;
+					}
 					// 2026-07-28 has no server-to-client requests; asks arrive as `input_required` results.
 					this.#writeLine(
 						attached,
@@ -554,7 +591,15 @@ export class HostLink implements MCPTransport {
 					);
 					return;
 				}
-				this.#notified(message.method, message.params);
+				if (message.method === MCP_RESUME_METHOD) {
+					const upgrade = attached.upgrade;
+					if (upgrade && isRecord(message.params) && message.params.requestId === upgrade.id) {
+						attached.upgrade = undefined;
+						upgrade.resume.resolve();
+					}
+					return;
+				}
+				this.#notified(attached, message.method, message.params);
 				return;
 			}
 			if (!isRequestId(id)) return;
@@ -581,7 +626,7 @@ export class HostLink implements MCPTransport {
 		return decodeHostError(rpc) ?? createMCPJsonRpcError(this.#kind, rpc);
 	}
 
-	#notified(method: string, params: unknown): void {
+	#notified(attached: Attached, method: string, params: unknown): void {
 		if (method === MCP_STATUS_METHOD) {
 			const status = UpstreamStatus(params);
 			if (status instanceof type.errors) return;
@@ -603,7 +648,12 @@ export class HostLink implements MCPTransport {
 		}
 		if (method === MCP_SUBSCRIPTION_ACKNOWLEDGED) {
 			const listen = subscriptionIdOf(params);
-			if (listen !== undefined) this.#pending.get(listen)?.acknowledged?.();
+			const pending = listen !== undefined ? this.#pending.get(listen) : undefined;
+			if (pending?.acknowledged) {
+				pending.streaming = true;
+				pending.acknowledged();
+				this.#acknowledgeDrain(attached);
+			}
 		}
 		this.onNotification?.(method, params);
 	}
@@ -699,8 +749,10 @@ export class HostLink implements MCPTransport {
 	): Promise<T> {
 		const signal = options?.signal;
 		const startedAt = Date.now();
-		// A newer attachment may start being taken while this one is awaited.
-		while (this.#retaking) await this.#awaitShared(this.#retaking, signal, deadline.timeoutMs, startedAt);
+		// A drain can end with a re-attach. Only requests that have not yet been handed off wait here.
+		while (this.#admissionBarrier) {
+			await this.#awaitShared(this.#admissionBarrier, signal, deadline.timeoutMs, startedAt);
+		}
 		const attached = this.#attached;
 		if (!attached) throw this.#notConnected();
 		if (signal?.aborted) throw abortReason(signal);
@@ -768,14 +820,16 @@ export class HostLink implements MCPTransport {
 		// Progress restarts the deadline, never past the request's hard cap.
 		const armTimer = (): void => {
 			const now = Date.now();
-			const delay = Math.min(deadline.timeoutMs, startedAt + deadline.maxTotalMs - now);
+			const limit = timer ? deadline.maxTotalMs : deadline.timeoutMs;
+			const delay = Math.min(deadline.timeoutMs, startedAt + limit - now);
 			expiresAt = now + delay;
-			if (delay <= 0) return;
-			const limit = delay < deadline.timeoutMs ? deadline.maxTotalMs : deadline.timeoutMs;
+			const timeout = delay < deadline.timeoutMs ? limit : deadline.timeoutMs;
+			const expire = (): void => {
+				if (settle(this.#timeoutError(timeout))) sendCancellation(`Request timed out after ${timeout}ms`);
+			};
 			clearTimeout(timer);
-			timer = setTimeout(() => {
-				if (settle(this.#timeoutError(limit))) sendCancellation(`Request timed out after ${limit}ms`);
-			}, delay);
+			if (delay <= 0) expire();
+			else timer = setTimeout(expire, delay);
 		};
 
 		this.#pending.set(id, {
@@ -800,13 +854,15 @@ export class HostLink implements MCPTransport {
 				settle(error);
 			},
 		});
-		if (isMCPTimeoutEnabled(deadline.timeoutMs)) armTimer();
 		signal?.addEventListener("abort", onAbort, { once: true });
+		if (isMCPTimeoutEnabled(deadline.timeoutMs)) armTimer();
 
 		try {
-			options?.onRequestId?.(id);
-			this.#writeLine(attached, line, id);
-			sent = true;
+			if (!settled) options?.onRequestId?.(id);
+			if (!settled) {
+				this.#writeLine(attached, line, id);
+				sent = true;
+			}
 		} catch (error) {
 			settle(
 				new MCPTransportError({
@@ -842,6 +898,9 @@ export class HostLink implements MCPTransport {
 			}
 			if (signal?.aborted) throw abortReason(signal);
 			throw error;
+		} finally {
+			// Cancellation has been sent (or its unwritten request withdrawn) before the barrier goes out.
+			if (attached.upgrade) this.#acknowledgeDrain(attached);
 		}
 	}
 }

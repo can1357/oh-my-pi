@@ -7,13 +7,16 @@
 // (hello line, then `{ id, op }` requests) with a chosen build string and this checkout's entry as
 // `exe`, which is exactly what a newer install's client sends.
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { once } from "node:events";
 import * as fs from "node:fs/promises";
 import * as net from "node:net";
 import * as path from "node:path";
-import { IpcConnection } from "@oh-my-pi/pi-natives";
-import { getSessionsDir } from "@oh-my-pi/pi-utils";
+import { IpcConnection, TouchOwner, TouchSession } from "@oh-my-pi/pi-natives";
+import { getSessionsDir, TempDir } from "@oh-my-pi/pi-utils";
 import { closeDaemonClient, daemonClient, probeDaemon } from "../../src/daemon/client";
-import { daemonEndpoint, daemonTokenPath, unitLogDir } from "../../src/daemon/paths";
+import { DaemonMutex } from "../../src/daemon/modules/mutex";
+import { DaemonProviderSlots, PROVIDER_SLOTS_KIND } from "../../src/daemon/modules/provider-slots";
+import { daemonEndpoint, daemonTokenPath, daemonTouchEndpoint, unitLogDir } from "../../src/daemon/paths";
 import {
 	DAEMON_PROTOCOL_VERSION,
 	DAEMON_RESUME_LEASE_GRACE_ENV,
@@ -27,6 +30,8 @@ import { tryAcquireSessionLease } from "../../src/session/lease-client";
 import { SESSION_LEASES_KIND } from "../../src/session/move-control";
 import { resolveCliEntryCmd } from "../../src/subprocess/worker-client";
 import { IsolatedDaemon, isAlive, waitFor } from "../fixtures/daemon-harness";
+import { touchFrame } from "../fixtures/touch-wire";
+import { initWorktreeFixture } from "../helpers/git-worktree";
 
 let harness: IsolatedDaemon;
 
@@ -167,14 +172,16 @@ async function lastTick(client: DaemonClient, id: string): Promise<number> {
 	return ticks(await logText(client, id)).at(-1) ?? 0;
 }
 
-it("declines an upgrade as busy while a touch route is open, and accepts it once the route closes", async () => {
-	const route = await openDaemonTouch("step");
-	if (!route) throw new Error("Daemon touch route unavailable");
+it("still defers upgrades until a legacy client's daemon touch route closes", async () => {
+	harness.track((await daemonClient()).welcome.daemon.pid);
 	const newer = await wireClient("999.0.0+1");
+	let owner: TouchOwner | undefined;
 	try {
+		owner = await TouchOwner.connect(daemonTouchEndpoint(), (await Bun.file(daemonTokenPath()).text()).trim());
+		const id = await owner.open("step");
 		// A newer client must be able to tell "come back later" from "not newer".
 		expect(await newer.request({ op: "upgrade" })).toEqual({ reexec: false, reason: "busy" });
-		route.close();
+		owner.revoke(id);
 		// The revoke reaches the broker asynchronously; until then the daemon still answers busy.
 		await waitFor(async () => {
 			const result = (await newer.request({ op: "upgrade" })) as { reexec: boolean; reason?: string };
@@ -183,6 +190,30 @@ it("declines an upgrade as busy while a touch route is open, and accepts it once
 		}, "the daemon to accept the upgrade");
 		await newer.closed;
 	} finally {
+		owner?.close();
+		newer.close();
+	}
+});
+
+it("waits for a daemon lock to be released but not a provider stream running in a client", async () => {
+	const client = await daemonClient();
+	harness.track(client.welcome.daemon.pid);
+	const slots = new DaemonProviderSlots({ connect: async () => client, key: () => "handoff" });
+	const finish = await slots.acquire("test", 1);
+	const release = await new DaemonMutex("handoff").lock("shared");
+	const newer = await wireClient("999.0.0+1");
+	try {
+		expect(await newer.request({ op: "upgrade" })).toEqual({ reexec: false, reason: "busy" });
+		release();
+		expect((await client.request({ op: "list", kind: PROVIDER_SLOTS_KIND })).units).toMatchObject([{ leases: 1 }]);
+		await waitFor(async () => {
+			const result = (await newer.request({ op: "upgrade" })) as { reexec: boolean };
+			return result.reexec;
+		}, "the daemon to accept the upgrade after unlock");
+		await newer.closed;
+	} finally {
+		release();
+		finish();
 		newer.close();
 	}
 });
@@ -203,6 +234,40 @@ it("keeps a move's fence through publication instead of upgrading under its coor
 });
 
 describe.skipIf(process.platform === "win32")("daemon in-place re-exec", () => {
+	it("keeps a tool writer connected and snapshots writes on both sides of an upgrade", async () => {
+		using temp = TempDir.createSync("omp-touch-upgrade-");
+		const { cwd } = await initWorktreeFixture(temp, []);
+		const file = await fs.realpath(path.join(cwd, "lesson.txt"));
+		harness.track((await daemonClient()).welcome.daemon.pid);
+		const route = await openDaemonTouch("step");
+		if (!route) throw new Error("Tool touch route unavailable");
+		const session = TouchSession.open(route.id);
+		const writer = net.createConnection(route.sock);
+		try {
+			const frame = touchFrame(10, route.id, Buffer.from(file));
+			const write = async (text: string) => {
+				const ack = once(writer, "data", { signal: AbortSignal.timeout(2_000) });
+				writer.write(frame);
+				expect((await ack)[0]).toEqual(Buffer.from([1]));
+				await Bun.write(file, text);
+				return session.flush();
+			};
+			expect(await write("during\n")).toEqual([
+				{ path: file, before: Buffer.from("before\n"), after: Buffer.from("during\n") },
+			]);
+			const daemonToken = (await Bun.file(daemonTokenPath()).text()).trim();
+			await expect(TouchOwner.connect(route.sock, daemonToken)).rejects.toThrow();
+			(await upgradeToNewer()).close();
+			expect(await write("after\n")).toEqual([
+				{ path: file, before: Buffer.from("during\n"), after: Buffer.from("after\n") },
+			]);
+		} finally {
+			writer.destroy();
+			route.close();
+			await session.close();
+		}
+	}, 30_000);
+
 	it("upgrades with a session open, and keeps its claim for this process alone", async () => {
 		process.env[DAEMON_RESUME_LEASE_GRACE_ENV] = "4000";
 		try {

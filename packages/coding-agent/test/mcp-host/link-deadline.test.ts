@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import { MCPTransportError } from "@oh-my-pi/pi-coding-agent/mcp/errors";
-import { encodeHostError } from "@oh-my-pi/pi-coding-agent/mcp/host/contract";
+import { encodeHostError, MCP_DRAIN_METHOD, MCP_RESUME_METHOD } from "@oh-my-pi/pi-coding-agent/mcp/host/contract";
 import { HostLink } from "@oh-my-pi/pi-coding-agent/mcp/link";
 import type { MCPProgress } from "@oh-my-pi/pi-coding-agent/tools/mcp-progress";
 import { rejectionOf, trackUnhandled } from "../helpers/rejection";
@@ -66,6 +66,59 @@ describe("HostLink request deadlines and cancellation", () => {
 			params: { progressToken: metaOf(request).progressToken, progress: amount, ...rest },
 		});
 	}
+
+	it("drains through the last cancellation but not an open subscription, then sends only new calls on the successor", async () => {
+		const link = await connected();
+		const tunnel = host.tunnel;
+		const listen = rejectionOf(link.request("subscriptions/listen", { notifications: { toolsListChanged: true } }));
+		const caller = new AbortController();
+		const first = rejectionOf(link.request("tools/call", { name: "first" }, { signal: caller.signal }));
+		const request = sent("tools/call");
+		tunnel.push({ method: MCP_DRAIN_METHOD, id: "upgrade" });
+		const next = link.request("tools/call", { name: "next" });
+		tunnel.acknowledge(sent("subscriptions/listen"));
+		await settled();
+		expect(tunnel.sent.some(message => message.id === "upgrade")).toBe(false);
+		caller.abort(new Error("stop"));
+		expect(await first).toEqual(new Error("stop"));
+		expect(tunnel.sent.slice(-2)).toMatchObject([
+			{ method: CANCELLED, params: { requestId: request.id } },
+			{ id: "upgrade", result: true },
+		]);
+		expect(tunnel.sent.filter(message => message.method === "tools/call")).toEqual([request]);
+
+		tunnel.drop();
+		expect(await listen).toMatchObject({ failure: "closed" });
+		const successor = await host.attached(2);
+		const resumed = await successor.next("tools/call");
+		expect(paramsOf(resumed).name).toBe("next");
+		successor.push({ id: resumed.id, result: { done: true } });
+		expect(await next).toEqual({ done: true });
+		expect(successor.sent.filter(message => message.method === "tools/call")).toEqual([resumed]);
+	});
+
+	it("withdraws expired and cancelled calls during a drain and releases the rest if the upgrade fails", async () => {
+		vi.useFakeTimers();
+		const link = await connected(150);
+		const tunnel = host.tunnel;
+		tunnel.push({ method: MCP_DRAIN_METHOD, id: "upgrade" });
+		const caller = new AbortController();
+		const cancelled = rejectionOf(link.request("tools/call", { name: "cancel" }, { signal: caller.signal }));
+		const expired = rejectionOf(link.request("tools/call", { name: "expire" }));
+		caller.abort(new Error("cancelled while queued"));
+		expect(await cancelled).toEqual(new Error("cancelled while queued"));
+		vi.advanceTimersByTime(150);
+		expect(await expired).toMatchObject({ failure: "timeout" });
+
+		const kept = link.request("tools/call", { name: "keep" });
+		tunnel.push({ method: MCP_RESUME_METHOD, params: { requestId: "upgrade" } });
+		await settled();
+		const calls = tunnel.sent.filter(message => message.method === "tools/call");
+		expect(calls.map(message => paramsOf(message).name)).toEqual(["keep"]);
+		expect(cancellations()).toEqual([]);
+		tunnel.push({ id: calls[0].id, result: { done: true } });
+		expect(await kept).toEqual({ done: true });
+	});
 
 	it("keeps the deadline's error and its one cancellation when the caller aborts afterwards", async () => {
 		vi.useFakeTimers();

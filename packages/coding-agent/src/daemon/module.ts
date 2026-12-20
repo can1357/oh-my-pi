@@ -118,6 +118,10 @@ export interface ModuleUnit {
 	attach(tunnel: ModuleTunnel, channel: string | undefined): void | Promise<void>;
 	/** A lease was released or its connection closed. */
 	released?(client: ModuleClient): void;
+	/** Pause admission and settle requests already on attached tunnels before a planned replacement. */
+	beginUpgrade?(signal: AbortSignal): Promise<void>;
+	/** Resume admission if the upgrade was deferred or exec failed. */
+	cancelUpgrade?(): void;
 	/** Save state before an `onIdle: "flush-stop"` stop or a daemon replacement. */
 	flush?(): Promise<void>;
 	stop(reason: string): Promise<void>;
@@ -132,6 +136,11 @@ export interface DaemonModule {
 	readonly kind: string;
 	/** Advertised in `DaemonWelcome.caps`; clients fall back or `upgrade` on mismatch. */
 	readonly version: number;
+	/**
+	 * Who carries live work across replacement. `client` work keeps running outside the unit;
+	 * `exec` units must retain their state even when an older client asks for `survive: "none"`.
+	 */
+	readonly handoff?: "client" | "exec";
 	/** Policy of a unit opened with `params`, before the request's overrides. */
 	policy(params: unknown): UnitPolicy;
 	init?(context: ModuleContext): Promise<void> | void;
@@ -154,6 +163,10 @@ export interface DaemonModule {
 	disconnected?(client: ModuleClient): void;
 	/** Why a planned re-exec would discard non-transferable live state; undefined when it would not. Unexpected daemon exits remain possible. */
 	upgradeBlocker?(): string | undefined;
-	/** Daemon is stopping or being replaced. */
-	dispose?(): Promise<void>;
+	/** Freeze shared transports after all units have drained, before replacement becomes irreversible. */
+	park?(signal: AbortSignal): Promise<void>;
+	/** Unfreeze shared transports before resuming their units. */
+	cancelUpgrade?(): void;
+	/** Release module resources, retaining transferable children only for an in-place replacement. */
+	dispose?(reason?: "reexec"): Promise<void>;
 }

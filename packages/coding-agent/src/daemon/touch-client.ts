@@ -1,8 +1,5 @@
-import { TouchOwner } from "@oh-my-pi/pi-natives";
-import { errorMessage, logger, postmortem } from "@oh-my-pi/pi-utils";
-import { daemonClient } from "./client";
-import { daemonTokenPath, daemonTouchEndpoint } from "./paths";
-import type { DaemonClient } from "./protocol";
+import { ipcEndpoint, TouchBroker, TouchOwner } from "@oh-my-pi/pi-natives";
+import { errorMessage, logger, postmortem, TempDir } from "@oh-my-pi/pi-utils";
 
 /** The writer capability for one tool step; close it when the step ends. */
 export interface DaemonTouchRoute {
@@ -13,73 +10,80 @@ export interface DaemonTouchRoute {
 
 interface OwnerLink {
 	sock: string;
-	pending: Promise<TouchOwner>;
-	owner?: TouchOwner;
-	startup?: DaemonClient;
+	owner: TouchOwner;
+	close(): Promise<void>;
 }
 
-let shared: OwnerLink | undefined;
-let exitCleanup = false;
+// Keep the endpoint stable for long-lived eval kernels. Both ends of the relay run
+// on native threads in the tool host, so neither a busy JS thread nor a daemon
+// upgrade can interrupt a writer waiting for its pre-mutation snapshot.
+let shared: Promise<OwnerLink> | undefined;
 
-function releaseStartup(link: OwnerLink): void {
-	link.startup?.close();
-	link.startup = undefined;
-}
+async function connect(): Promise<OwnerLink> {
+	// Keep the Unix path short so ipcEndpoint never relocates the socket and
+	// its bind lock outside the private directory we remove on exit.
+	const dir = await TempDir.create(process.platform === "win32" ? "omp-touch-" : "/tmp/omp-touch-");
+	let broker: TouchBroker | undefined;
+	let owner: TouchOwner | undefined;
 
-function disconnect(): void {
-	if (!shared) return;
-	shared.owner?.close();
-	releaseStartup(shared);
-	shared = undefined;
-}
-
-function getLink(sock: string): OwnerLink {
-	if (shared?.sock === sock && !shared.owner?.closed) return shared;
-	disconnect();
-	const tokenPath = daemonTokenPath();
-	const link: OwnerLink = { sock, pending: connect() };
-	shared = link;
-	if (!exitCleanup) {
-		postmortem.register("daemon-touch-owner", disconnect);
-		exitCleanup = true;
-	}
-	return link;
-
-	async function connect(): Promise<TouchOwner> {
-		const startup = await daemonClient("startup-only");
+	async function close(reason?: postmortem.Reason): Promise<void> {
+		owner?.close();
+		if (reason === postmortem.Reason.EXIT) {
+			// The exit event cannot await native shutdown.
+			dir.removeSync();
+			return;
+		}
 		try {
-			if (shared !== link) throw new Error("Touch endpoint changed during startup");
-			link.startup = startup;
-			const token = (await Bun.file(tokenPath).text()).trim();
-			const owner = await TouchOwner.connect(sock, token);
-			if (shared !== link) {
-				owner.close();
-				throw new Error("Touch endpoint changed during authentication");
-			}
-			link.owner = owner;
-			return owner;
-		} catch (error) {
-			startup.close();
-			link.startup = undefined;
-			throw error;
+			await broker?.close();
+		} finally {
+			await dir.remove();
 		}
 	}
+
+	try {
+		const sock = ipcEndpoint(dir.path(), "touch");
+		const token = crypto.randomUUID();
+		broker = await TouchBroker.listen(sock, token, () => {});
+		owner = await TouchOwner.connect(sock, token);
+		const unregister = postmortem.register("touch-broker", close, { exitOnly: true });
+		return {
+			sock,
+			owner,
+			close() {
+				unregister();
+				return close();
+			},
+		};
+	} catch (error) {
+		await close();
+		throw error;
+	}
+}
+
+function getLink(): Promise<OwnerLink> {
+	return (shared ??= connect().catch(error => {
+		shared = undefined;
+		throw error;
+	}));
 }
 
 /** Open a route for one tool step; missing touch tracking must not fail the tool. */
 export async function openDaemonTouch(step: string): Promise<DaemonTouchRoute | undefined> {
-	let link: OwnerLink | undefined;
 	try {
-		link = getLink(daemonTouchEndpoint());
-		const owner = await link.pending;
+		const pending = getLink();
+		let link = await pending;
+		if (link.owner.closed) {
+			if (shared === pending) {
+				shared = undefined;
+				await link.close();
+			}
+			link = await getLink();
+		}
+		const { sock, owner } = link;
 		const id = await owner.open(step);
-		return { sock: link.sock, id, close: () => owner.revoke(id) };
+		return { sock, id, close: () => owner.revoke(id) };
 	} catch (error) {
-		if (link && shared === link && (!link.owner || link.owner.closed)) disconnect();
-		logger.debug("Daemon touch route unavailable", { error: errorMessage(error) });
+		logger.debug("Touch route unavailable", { error: errorMessage(error) });
 		return undefined;
-	} finally {
-		// Once open has returned, the route itself keeps the daemon alive.
-		if (link) releaseStartup(link);
 	}
 }

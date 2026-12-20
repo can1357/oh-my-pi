@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Bash and Eval keep tracking file changes during daemon upgrades. On Unix, shared MCP servers keep their stdio, HTTP and SSE sessions across upgrades, and running tool calls finish before the daemon switches builds.
+
 ## [19.8.5] - 2026-12-20
 
 ### Added

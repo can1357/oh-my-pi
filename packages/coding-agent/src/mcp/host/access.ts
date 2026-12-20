@@ -4,7 +4,7 @@
  * process.
  */
 import { logger } from "@oh-my-pi/pi-utils";
-import { canonicalProjectDir, daemonClient } from "../../daemon/client";
+import { canonicalProjectDir, daemonClient, DaemonRestartingError } from "../../daemon/client";
 import { type DaemonClient, GLOBAL_SCOPE, projectScope } from "../../daemon/protocol";
 import { createMCPJsonRpcError } from "../errors";
 import {
@@ -66,27 +66,31 @@ class DaemonMcpAccess implements McpHostAccess {
 		const { spec, era, name } = request;
 		const scope = spec.transport === "stdio" ? projectScope(await canonicalProjectDir(spec.cwd)) : GLOBAL_SCOPE;
 		const params: McpUnitParams = { spec, era, name, idleMs: request.idleMs };
-		signal?.throwIfAborted();
-		// `open` is quick and not abortable: an abandoned answer would leave a lease this process can never drop.
-		const opened = await this.#daemon.open({
+		const open = {
 			kind: MCP_MODULE_KIND,
 			scope,
 			key: mcpUnitKey(spec, era, request.instance),
 			params,
 			policy: mcpUnitPolicy(spec, era, request.idleMs),
 			label: `mcp ${name}`,
-		});
-		let lease = opened.lease;
-		const release = (): void => {
-			if (lease) void this.#daemon.release(lease).catch(() => {});
-			lease = undefined;
 		};
-		try {
+		for (let attempt = 0; ; attempt++) {
 			signal?.throwIfAborted();
-			return { tunnel: await this.#daemon.attach(opened.unit.id, undefined, signal), release };
-		} catch (error) {
-			release();
-			throw error;
+			// Do not abandon an open: its answer holds the lease we must release.
+			const opened = await this.#daemon.open(open);
+			let lease = opened.lease;
+			const release = (): void => {
+				if (lease) void this.#daemon.release(lease).catch(() => {});
+				lease = undefined;
+			};
+			try {
+				signal?.throwIfAborted();
+				return { tunnel: await this.#daemon.attach(opened.unit.id, undefined, signal), release };
+			} catch (error) {
+				release();
+				// Only an explicit refusal between open and attach proves nothing reached the unit.
+				if (attempt !== 0 || !(error instanceof DaemonRestartingError)) throw error;
+			}
 		}
 	}
 

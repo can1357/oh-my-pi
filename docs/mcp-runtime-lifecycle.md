@@ -111,7 +111,7 @@ Identity (`mcpIdentity`): for stdio the command, arguments, working directory, d
 | A probe process | always, before the probe returns |
 | Stored results | replaced on refetch, invalidated on list change, dropped after 30 days unread |
 
-Subprocess units survive a daemon re-exec with their pipes; sessions re-attach afterwards.
+On Unix, a daemon upgrade keeps subprocesses and their pipes alive. A shared worker keeps remote HTTP and SSE connections open, including negotiated sessions. The daemon waits for running requests to finish before switching builds. Requests made during the handoff wait for the link to re-attach, subject to their normal deadlines and cancellation. If a request takes too long to drain, the daemon continues serving and the client retries the upgrade later. The host never replays a tool call that may already have run.
 
 ### Where the host runs
 

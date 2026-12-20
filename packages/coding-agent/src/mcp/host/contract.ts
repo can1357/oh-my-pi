@@ -170,8 +170,8 @@ export function mcpUnitKey(spec: McpServerSpec, era: McpEra, instance: string): 
 /**
  * Lifetime policy of a unit. `idleMs` is how long an unleased modern unit
  * lingers for the next session; a handshake-era unit stops with its last
- * lease, since nothing else can adopt the session inside it. Subprocess units
- * cross a daemon re-exec with their pipes; remote units hold nothing to keep.
+ * lease, since nothing else can adopt the session inside it. On Unix, both
+ * subprocess servers and the remote transport worker keep their pipes across exec.
  */
 export function mcpUnitPolicy(spec: McpServerSpec, era: McpEra, idleMs: number): UnitPolicy {
 	return {
@@ -179,7 +179,7 @@ export function mcpUnitPolicy(spec: McpServerSpec, era: McpEra, idleMs: number):
 		idleMs: era === "legacy" ? 0 : idleMs,
 		onIdle: "stop",
 		restart: "no",
-		survive: spec.transport === "stdio" ? "exec" : "none",
+		survive: spec.transport === "stdio" || process.platform !== "win32" ? "exec" : "none",
 	};
 }
 
@@ -213,6 +213,16 @@ export const MCP_NO_STORE = "no-store";
 
 /** Host → session notification carrying an {@link McpUpstreamStatus}: once on attach, then on every change. */
 export const MCP_STATUS_METHOD = "omp/status";
+
+/**
+ * Host → session request: hold new requests until re-attach and answer `true`
+ * once every outstanding reply (or subscription acknowledgement) has arrived.
+ * Older links answer MethodNotFound, which is a barrier only for an idle link.
+ */
+export const MCP_DRAIN_METHOD = "omp/drain";
+
+/** Host → session notification `{ requestId }`: the upgrade was abandoned; release this drain. */
+export const MCP_RESUME_METHOD = "omp/resume";
 
 /**
  * Session → host notification: stop the upstream now and forget its crash

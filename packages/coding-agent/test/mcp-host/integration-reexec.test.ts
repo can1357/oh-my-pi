@@ -8,21 +8,26 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as path from "node:path";
 import { daemonClient, probeDaemon } from "@oh-my-pi/pi-coding-agent/daemon/client";
+import { MUTEX_KIND } from "@oh-my-pi/pi-coding-agent/daemon/modules/mutex";
+import { daemonTokenPath, daemonTouchEndpoint } from "@oh-my-pi/pi-coding-agent/daemon/paths";
 import {
 	DAEMON_RESUME_LEASE_GRACE_ENV,
 	DAEMON_RESUME_LEASE_GRACE_MS,
 	type DaemonClient,
+	GLOBAL_SCOPE,
 	type UnitSnapshot,
 } from "@oh-my-pi/pi-coding-agent/daemon/protocol";
 import { holdSharedMcp } from "@oh-my-pi/pi-coding-agent/mcp/host/access";
-import { MCP_MODULE_KIND } from "@oh-my-pi/pi-coding-agent/mcp/host/contract";
+import { MCP_DRAIN_METHOD, MCP_MODULE_KIND, MCP_RESUME_METHOD } from "@oh-my-pi/pi-coding-agent/mcp/host/contract";
 import { disposeLocalMcpHost } from "@oh-my-pi/pi-coding-agent/mcp/host/local";
 import { MCPManager } from "@oh-my-pi/pi-coding-agent/mcp/manager";
 import type { MCPTool } from "@oh-my-pi/pi-coding-agent/mcp/tool-bridge";
 import type { MCPStdioServerConfig } from "@oh-my-pi/pi-coding-agent/mcp/types";
+import { TouchOwner } from "@oh-my-pi/pi-natives";
 import { IsolatedDaemon, isAlive, waitFor } from "../fixtures/daemon-harness";
 import { type LegacyServerState, STATE_TOOL } from "./reexec-legacy-server";
 import { forceDaemonReexec } from "./reexec-support";
+import { linkOver } from "./scripted";
 
 const MODERN_FIXTURE = path.join(import.meta.dir, "..", "fixtures", "modern-mcp.ts");
 const LEGACY_FIXTURE = path.join(import.meta.dir, "reexec-legacy-server.ts");
@@ -170,6 +175,82 @@ describe.skipIf(process.platform === "win32")("MCP across a daemon re-exec", () 
 				"both runtimes reported again after the re-attach",
 				WAIT_MS,
 			);
+		},
+		REEXEC_TEST_TIMEOUT_MS,
+	);
+
+	it(
+		"delivers a running tool's result once before re-exec even when another link disappears mid-drain",
+		async () => {
+			const manager = openManager(DAEMON_RESUME_LEASE_GRACE_MS);
+			const daemon = await daemonClient();
+			harness.track(daemon.welcome.daemon.pid);
+			const started = Promise.withResolvers<() => void>();
+			const socket = path.join(harness.dir, "hold.sock");
+			const barrier = Bun.listen({
+				unix: socket,
+				socket: { open: peer => started.resolve(() => peer.end()), data() {} },
+			});
+			try {
+				await manager.connectServers({ [LEGACY]: { ...CONFIGS[LEGACY], args: [LEGACY_FIXTURE, socket] } }, {});
+				expect((await manager.waitForStartup(0)).connected).toEqual([LEGACY]);
+				const running = call<LegacyServerState>(LEGACY, STATE_TOOL);
+				const release = await started.promise;
+				const [unit] = await mcpUnits(daemon);
+				const observer = linkOver(await daemon.attach(unit.id));
+				const upgrade = forceDaemonReexec();
+				await observer.next(message => message.method === MCP_DRAIN_METHOD, "daemon asking links to drain");
+				observer.disconnect();
+				release();
+				const [state, replaced] = await Promise.all([running, upgrade]);
+				expect(replaced).toBe(true);
+				expect(state).toEqual({ pid: unit.pids[0], initializes: 1, calls: 1 });
+				expect(await call<LegacyServerState>(LEGACY, STATE_TOOL)).toEqual({ ...state, calls: 2 });
+			} finally {
+				barrier.stop(true);
+			}
+		},
+		REEXEC_TEST_TIMEOUT_MS,
+	);
+
+	it(
+		"releases queued work on the same session when a legacy touch route opens during drain",
+		async () => {
+			const manager = openManager(DAEMON_RESUME_LEASE_GRACE_MS);
+			const daemon = await daemonClient();
+			harness.track(daemon.welcome.daemon.pid);
+			await manager.connectServers({ [LEGACY]: CONFIGS[LEGACY] }, {});
+			await manager.waitForStartup(0);
+			const before = await call<LegacyServerState>(LEGACY, STATE_TOOL);
+			harness.track(before.pid);
+			const [unit] = await mcpUnits(daemon);
+			const observer = linkOver(await daemon.attach(unit.id));
+			const owner = await TouchOwner.connect(
+				daemonTouchEndpoint(),
+				(await Bun.file(daemonTokenPath()).text()).trim(),
+			);
+			try {
+				const upgrading = forceDaemonReexec();
+				const drain = await observer.next(message => message.method === MCP_DRAIN_METHOD, "drain request");
+				const route = await owner.open("late writer");
+				const queued = call<LegacyServerState>(LEGACY, STATE_TOOL);
+				// The list travels behind the open on the same control connection. The daemon
+				// must not add a new unit to the set it just asked to drain.
+				const opening = daemon.open({ kind: MUTEX_KIND, scope: GLOBAL_SCOPE, key: "during-drain" });
+				expect((await daemon.request({ op: "list", kind: MUTEX_KIND })).units).toEqual([]);
+				observer.raw({ jsonrpc: "2.0", id: drain.id, result: true });
+				expect(await upgrading).toBe(false);
+				const resume = await observer.next(message => message.method === MCP_RESUME_METHOD, "drain cancelled");
+				expect(resume.params).toEqual({ requestId: drain.id });
+				const opened = await opening;
+				expect(opened.unit.key).toBe("during-drain");
+				if (opened.lease) await daemon.release(opened.lease);
+				expect(await queued).toEqual({ ...before, calls: 2 });
+				owner.revoke(route);
+			} finally {
+				observer.disconnect();
+				owner.close();
+			}
 		},
 		REEXEC_TEST_TIMEOUT_MS,
 	);

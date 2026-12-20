@@ -3,14 +3,17 @@ import { isRecord } from "@oh-my-pi/pi-utils";
 import { MCPTransportError } from "@oh-my-pi/pi-coding-agent/mcp/errors";
 import {
 	decodeHostError,
+	MCP_DRAIN_METHOD,
 	MCP_HOST_ERROR_CODE,
 	MCP_RESTART_METHOD,
+	MCP_RESUME_METHOD,
 	MCP_ROOTS_METHOD,
 	mcpIdentity,
 } from "@oh-my-pi/pi-coding-agent/mcp/host/contract";
 import type { McpEndpoint } from "@oh-my-pi/pi-coding-agent/mcp/host/endpoint";
 import { McpStore } from "@oh-my-pi/pi-coding-agent/mcp/host/store";
 import type { JsonRpcError } from "@oh-my-pi/pi-coding-agent/mcp/types";
+import { rejectionOf } from "../helpers/rejection";
 import {
 	attachLink,
 	type Message,
@@ -85,6 +88,50 @@ describe("McpEndpoint upstream lifecycle", () => {
 		for (const endpoint of endpoints) await endpoint.stop("test over");
 		store.close();
 		vi.useRealTimers();
+	});
+
+	it("resumes a stalled reader after an aborted drain without interrupting its outstanding call", async () => {
+		const endpoint = unit();
+		const link = attachLink(endpoint);
+		const result = Promise.withResolvers<Record<string, unknown>>();
+		upstreams.handler = method => (method === "tools/call" ? result.promise : undefined);
+		link.request(1, "tools/call", { name: "held" });
+		await callsUpstream(1);
+		const controller = new AbortController();
+		const drain = rejectionOf(endpoint.beginUpgrade(controller.signal));
+		const request = await link.next(message => message.method === MCP_DRAIN_METHOD, "drain");
+		controller.abort(new Error("deadline"));
+		expect(await drain).toEqual(new Error("deadline"));
+		const resume = await link.next(message => message.method === MCP_RESUME_METHOD, "resume");
+		expect(resume.params).toEqual({ requestId: request.id });
+		result.resolve({ value: 7 });
+		expect((await link.response(1)).result).toMatchObject({ value: 7 });
+	});
+
+	it("defers an upgrade for a busy older link but accepts its ordered refusal when idle", async () => {
+		const endpoint = unit();
+		const link = attachLink(endpoint);
+		scriptCrashAndSlow();
+		link.request(1, "tools/call", { name: "slow" });
+		await callsUpstream(1);
+		const refuse = async () => {
+			const request = await link.next(message => message.method === MCP_DRAIN_METHOD, "drain");
+			link.raw({ jsonrpc: "2.0", id: request.id, error: { code: -32601, message: "Method not found" } });
+		};
+		const signal = new AbortController().signal;
+		const busy = rejectionOf(endpoint.beginUpgrade(signal));
+		await refuse();
+		expect(await busy).toBeInstanceOf(Error);
+		expect(upstreams.last.aborted).not.toContain("tools/call");
+
+		link.notify("notifications/cancelled", { requestId: 1 });
+		await until(() => upstreams.last.aborted.includes("tools/call"), "call cancellation");
+		link.clear();
+		const idle = endpoint.beginUpgrade(signal);
+		await refuse();
+		await idle;
+		expect((await link.call(2, "tools/call", { name: "late" })).error).toBeDefined();
+		expect(upstreams.last.count("tools/call")).toBe(1);
 	});
 
 	it("starts nothing on attach and reports idle", async () => {
@@ -394,6 +441,21 @@ describe("McpEndpoint upstream lifecycle", () => {
 		expect(upstreams.startAborts).toBe(0);
 		expect(upstreams.last.count("tools/call")).toBe(1);
 		expect(link.messages.filter(message => message.id === 1)).toHaveLength(0);
+	});
+
+	it("does not carry an abandoned start into the next daemon after its caller cancelled", async () => {
+		upstreams.startGate = Promise.withResolvers<void>().promise;
+		const endpoint = unit();
+		const link = attachLink(endpoint);
+		link.request(1, "tools/call", { name: "alpha" });
+		await until(() => upstreams.startAttempts === 1, "start");
+		const drain = endpoint.beginUpgrade(new AbortController().signal);
+		const request = await link.next(message => message.method === MCP_DRAIN_METHOD, "drain");
+		link.notify("notifications/cancelled", { requestId: 1 });
+		link.raw({ jsonrpc: "2.0", id: request.id, result: true });
+		await drain;
+		expect(upstreams.startAborts).toBe(1);
+		expect(endpoint.pids()).toEqual([]);
 	});
 
 	it("stop() settles only after the upstream of a start it interrupted is closed", async () => {

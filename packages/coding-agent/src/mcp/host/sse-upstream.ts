@@ -9,7 +9,7 @@ import { MCPTransportError, nonRetryableMCPTransportError, normalizeMCPTransport
 import { routeProgressNotification, withProgressToken } from "../progress";
 import { RequestIdAllocator } from "../request-id";
 import type { MCPRequestOptions, MCPTransport } from "../types";
-import type { McpRemoteSpec } from "./contract";
+import { type McpRemoteSpec, mcpPublicIdentity } from "./contract";
 import { mcpFetch } from "./header-policy";
 import { answerServerRequest, settleJsonRpcResponse } from "./stdio-upstream";
 
@@ -193,7 +193,10 @@ export class SseUpstream implements MCPTransport {
 				const failure = nonRetryableMCPTransportError(
 					normalizeMCPTransportError(error, { transport: "http", stage: "receive" }),
 				);
-				logger.debug("Legacy SSE stream error", { url: this.#spec.url, error: failure.message });
+				logger.debug("Legacy SSE stream error", {
+					server: mcpPublicIdentity(this.#spec),
+					failure: failure.failure,
+				});
 				this.onError?.(failure);
 				this.#rejectPending(failure);
 			}

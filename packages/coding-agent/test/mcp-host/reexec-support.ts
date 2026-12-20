@@ -27,12 +27,12 @@ interface UpgradeResponse {
 /**
  * Ask the running daemon to upgrade to a newer build.
  *
- * @returns whether the daemon re-exec'd; when it did, the old image has
- * already dropped this connection, so every other client lost its own too.
+ * @returns whether the daemon accepted the upgrade and dropped its connections.
+ * A nonexistent `exe` exercises rollback after that point.
  * @throws when the daemon refuses the hello or the upgrade, or neither
  * answers nor hangs up within the deadline.
  */
-export async function forceDaemonReexec(): Promise<boolean> {
+export async function forceDaemonReexec(exe: string[] = resolveCliEntryCmd()): Promise<boolean> {
 	const token = (await fs.readFile(daemonTokenPath(), "utf8")).trim();
 	const conn = await IpcConnection.connect(daemonEndpoint(), { framing: "lines", timeoutMs: 2_000 });
 	const id = crypto.randomUUID();
@@ -63,7 +63,7 @@ export async function forceDaemonReexec(): Promise<boolean> {
 	const hello: DaemonHello = {
 		v: DAEMON_PROTOCOL_VERSION,
 		token,
-		client: { pid: process.pid, build: NEWER_BUILD, exe: resolveCliEntryCmd() },
+		client: { pid: process.pid, build: NEWER_BUILD, exe },
 	};
 	const deadline = Promise.withResolvers<never>();
 	const timer = setTimeout(

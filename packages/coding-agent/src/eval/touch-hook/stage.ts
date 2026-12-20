@@ -12,7 +12,7 @@
  *   (`python3`, `uv run`, `bun x.ts`, `npm run`) can report changes to the run's `onFileChange`.
  * - The Python eval kernel runs with the hook, and the JS eval worker loads `_omp_touch.cjs` itself.
  *   Each cell has its own route ID (`PI_TOUCH_ID`); the programs a cell starts inherit it and the
- *   shared daemon endpoint (`PI_TOUCH_SOCK`).
+ *   host's touch endpoint (`PI_TOUCH_SOCK`).
  *
  * The files live under the agent's cache directory, not the OS temp directory: a long-lived program
  * keeps the preload path in its environment, and a temp sweeper must not delete it underneath.

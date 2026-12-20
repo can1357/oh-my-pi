@@ -189,6 +189,8 @@ class ProviderSlotsUnit implements ModuleUnit {
 export const providerSlotsModule: DaemonModule = {
 	kind: PROVIDER_SLOTS_KIND,
 	version: PROVIDER_SLOTS_VERSION,
+	// Streams live in clients, which announce them again on reconnect.
+	handoff: "client",
 	policy: () => POLICY,
 	open: (_context, request) => new ProviderSlotsUnit(request.key),
 };

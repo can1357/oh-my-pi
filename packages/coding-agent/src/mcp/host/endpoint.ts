@@ -36,13 +36,16 @@ import {
 	encodeHostError,
 	encodeJsonLine,
 	JsonLineDecoder,
+	MCP_DRAIN_METHOD,
 	MCP_NO_STORE,
 	MCP_RESTART_METHOD,
+	MCP_RESUME_METHOD,
 	MCP_ROOTS_METHOD,
 	MCP_STALE_OK,
 	MCP_STATUS_METHOD,
 	type McpEra,
 	type McpServerSpec,
+	type McpStdioSpec,
 	type McpUpstreamExit,
 	type McpUpstreamStatus,
 	mcpIdentity,
@@ -189,6 +192,12 @@ class Link {
 	/** Requests being served, by the link's own id. Removing an entry suppresses its response. */
 	readonly requests = new Map<RequestId, AbortController>();
 	readonly listens = new Map<RequestId, Listen>();
+	upgrade?: {
+		id: string;
+		/** A request overlapped the barrier: an old link cannot prove it received the reply. */
+		active: boolean;
+		wait?: PromiseWithResolvers<void>;
+	};
 	roots: McpRoot[] = [];
 	closed = false;
 	#queue: string[] = [];
@@ -449,11 +458,13 @@ export interface McpEndpointOptions {
 
 /** What {@link McpEndpoint.snapshot} returns: enough to rebuild the unit after a daemon re-exec. */
 export interface McpEndpointSnapshot {
-	spec: McpServerSpec;
+	/** Remote URLs, headers and sessions stay in the worker, never in the daemon database. */
+	spec?: McpStdioSpec;
+	remote?: ManagedChildState;
 	era: McpEra;
 	name: string;
 	idleMs: number;
-	/** Present only while a subprocess upstream is running. */
+	/** Present only while an upstream is running. */
 	peer?: McpPeerState;
 }
 
@@ -503,6 +514,7 @@ export class McpEndpoint implements ModuleUnit {
 	#inflight = 0;
 	#forwarded = 0;
 	#idleTimer: NodeJS.Timeout | undefined;
+	#upgrading = false;
 	#stopped = false;
 
 	#crashes: number[] = [];
@@ -554,7 +566,8 @@ export class McpEndpoint implements ModuleUnit {
 	 * counts only while a link is attached, so an abandoned unit can be stopped.
 	 */
 	busy(): boolean {
-		if (this.#forwarded > 0) return true;
+		// An idle stop cannot close a peer while its transport is parked for replacement.
+		if (this.#upgrading || this.#forwarded > 0) return true;
 		for (const link of this.#links) {
 			if (link.requests.size > 0) return true;
 		}
@@ -562,7 +575,7 @@ export class McpEndpoint implements ModuleUnit {
 	}
 
 	attach(tunnel: ModuleTunnel): void {
-		if (this.#stopped) {
+		if (this.#stopped || this.#upgrading) {
 			tunnel.close();
 			return;
 		}
@@ -577,6 +590,44 @@ export class McpEndpoint implements ModuleUnit {
 		this.#publish();
 	}
 
+	/** A tunnel write alone cannot prove delivery. Wait for the reader at the other end. */
+	async beginUpgrade(signal: AbortSignal): Promise<void> {
+		signal.throwIfAborted();
+		this.#upgrading = true;
+		this.#armIdle();
+		const replies: Promise<void>[] = [];
+		for (const link of this.#links) {
+			const id = crypto.randomUUID();
+			const wait = Promise.withResolvers<void>();
+			link.upgrade = { id, active: link.requests.size > 0, wait };
+			replies.push(wait.promise);
+			link.send({ jsonrpc: "2.0", id, method: MCP_DRAIN_METHOD });
+		}
+		try {
+			await untilAborted(Promise.all(replies), signal);
+			// No link can start a peer now. An abandoned call or cache refresh may still own a start;
+			// don't let it produce an untracked child between parking the upstreams and taking the snapshot.
+			this.#interruptStart("daemon upgrade");
+			await untilAborted(this.#waitForRetiring(), signal);
+		} catch (error) {
+			this.cancelUpgrade();
+			throw error;
+		}
+	}
+
+	cancelUpgrade(): void {
+		if (!this.#upgrading) return;
+		this.#upgrading = false;
+		for (const link of this.#links) {
+			const upgrade = link.upgrade;
+			if (!upgrade) continue;
+			link.upgrade = undefined;
+			upgrade.wait?.resolve();
+			link.send(notification(MCP_RESUME_METHOD, { requestId: upgrade.id }));
+		}
+		this.#armIdle();
+	}
+
 	/** Close every tunnel and the upstream; resolves once no process of the unit is left. */
 	async stop(reason: string): Promise<void> {
 		if (this.#stopped) {
@@ -589,19 +640,19 @@ export class McpEndpoint implements ModuleUnit {
 			link.tunnel.close();
 		}
 		await this.#stopPeer(reason);
-		// Interrupted starts are in here too, each until the upstream it may still produce is closed.
-		while (this.#retiring.size > 0) await Promise.all(this.#retiring);
+		await this.#waitForRetiring();
 		this.#exit.resolve({ reason });
 	}
 
 	snapshot(): McpEndpointSnapshot {
 		const snapshot: McpEndpointSnapshot = {
-			spec: this.#spec,
 			era: this.era,
 			name: this.#name,
 			idleMs: this.#idleMs,
 		};
-		const peer = this.#spec.transport === "stdio" ? this.#current?.peer.snapshot() : undefined;
+		if (this.#spec.transport === "stdio") snapshot.spec = this.#spec;
+		else snapshot.remote = this.#upstreams.remoteChild?.();
+		const peer = this.#current?.peer.snapshot();
 		if (peer) snapshot.peer = peer;
 		return snapshot;
 	}
@@ -611,6 +662,7 @@ export class McpEndpoint implements ModuleUnit {
 	#detach(link: Link): void {
 		if (link.closed) return;
 		link.closed = true;
+		link.upgrade?.wait?.resolve();
 		this.#links.delete(link);
 		if (this.#served === link) this.#served = undefined;
 		const requests = [...link.requests.values()];
@@ -649,10 +701,29 @@ export class McpEndpoint implements ModuleUnit {
 			logger.debug("MCP link sent a malformed line", { server: this.#name, error: String(error) });
 			return;
 		}
-		if (!isRecord(message) || typeof message.method !== "string") return;
+		if (!isRecord(message)) return;
 		const { id, method } = message;
+		const upgrade = link.upgrade;
+		if (typeof method !== "string") {
+			if (!upgrade?.wait || id !== upgrade.id) return;
+			const unsupported = isRecord(message.error) && message.error.code === MCPErrorCode.MethodNotFound;
+			if (link.requests.size > 0 || (message.result !== true && !(unsupported && !upgrade.active))) {
+				upgrade.wait.reject(new Error("MCP link could not drain for upgrade"));
+			} else {
+				upgrade.wait.resolve();
+				upgrade.wait = undefined;
+			}
+			return;
+		}
 		const params = isRecord(message.params) ? message.params : undefined;
 		if (typeof id === "string" || typeof id === "number") {
+			if (upgrade) {
+				if (!upgrade.wait) {
+					link.send(errorResponse(id, { code: INVALID_REQUEST, message: "MCP host is upgrading" }));
+					return;
+				}
+				upgrade.active = true;
+			}
 			void this.#serve(link, id, method, params);
 			return;
 		}
@@ -661,7 +732,7 @@ export class McpEndpoint implements ModuleUnit {
 				this.#cancel(link, params?.requestId);
 				break;
 			case MCP_RESTART_METHOD:
-				void this.#restart();
+				if (!upgrade || upgrade.wait) void this.#restart();
 				break;
 			case MCP_ROOTS_METHOD:
 				link.roots = parseRoots(params?.roots);
@@ -1158,6 +1229,11 @@ export class McpEndpoint implements ModuleUnit {
 		}
 	}
 
+	/** A start interrupted while we wait can itself add the shutdown of the peer it produced. */
+	async #waitForRetiring(): Promise<void> {
+		while (this.#retiring.size > 0) await Promise.all(this.#retiring);
+	}
+
 	/** Keep `closing`, the shutdown of an upstream, where `stop` can wait for it. */
 	#retire(closing: Promise<void>): void {
 		const tracked = closing
@@ -1266,7 +1342,7 @@ export class McpEndpoint implements ModuleUnit {
 		clearTimeout(this.#idleTimer);
 		this.#idleTimer = undefined;
 		const current = this.#current;
-		if (this.#idleMs <= 0 || !current || this.#inflight > 0 || this.#forwarded > 0) return;
+		if (this.#upgrading || this.#idleMs <= 0 || !current || this.#inflight > 0 || this.#forwarded > 0) return;
 		if (this.era === "legacy" && current.sessionBearing) return;
 		// Every change of activity re-arms the timer, so it only fires after a full quiet period.
 		this.#idleTimer = setTimeout(() => void this.#stopPeer("idle"), this.#idleMs);

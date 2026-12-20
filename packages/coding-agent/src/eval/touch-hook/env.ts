@@ -15,7 +15,7 @@ import * as path from "node:path";
 
 /** `"1"` in eval cells: the host may flush mid-run, so clients must not dedupe repeated paths. */
 export const TOUCH_SYNC_ENV = "PI_TOUCH_SYNC";
-/** The daemon's shared touch channel: a Unix socket (POSIX) or named pipe (Windows). */
+/** The host's shared touch channel: a Unix socket (POSIX) or named pipe (Windows). */
 export const TOUCH_SOCK_ENV = "PI_TOUCH_SOCK";
 /** The current step's capability to request pre-write snapshots over the shared touch channel. */
 export const TOUCH_ID_ENV = "PI_TOUCH_ID";

@@ -535,7 +535,37 @@ export class UnitTable {
 			const reason = module.upgradeBlocker?.();
 			if (reason) return { module: module.kind, reason };
 		}
+		for (const entry of this.#units.values()) {
+			if (
+				entry.moduleRuntime &&
+				entry.moduleRuntime.module.handoff !== "client" &&
+				entry.snapshot.policy.survive === "none" &&
+				!isTerminal(entry.snapshot.state) &&
+				this.#busy(entry)
+			) {
+				return { module: entry.snapshot.kind, reason: "non-transferable work in progress" };
+			}
+		}
 		return undefined;
+	}
+
+	/** Control-plane admission is paused; existing tunnels still carry replies and cancellations. */
+	async beginUpgrade(signal: AbortSignal): Promise<void> {
+		const pending: Promise<void>[] = [];
+		for (const entry of this.#units.values()) {
+			const unit = entry.moduleRuntime?.unit;
+			if (unit?.beginUpgrade && !isTerminal(entry.snapshot.state)) pending.push(unit.beginUpgrade(signal));
+		}
+		await Promise.all(pending);
+		for (const module of this.#modules.values()) {
+			signal.throwIfAborted();
+			if (module.park) await module.park(signal);
+		}
+	}
+
+	cancelUpgrade(): void {
+		for (const module of this.#modules.values()) module.cancelUpgrade?.();
+		for (const entry of this.#units.values()) entry.moduleRuntime?.unit?.cancelUpgrade?.();
 	}
 
 	/** Initialize every module; a module whose init throws is logged and left serving without it. */
@@ -1111,7 +1141,7 @@ export class UnitTable {
 				runtime.restartTimer = undefined;
 			}
 		}
-		await this.#disposeModules();
+		await this.#disposeModules("reexec");
 	}
 
 	/**
@@ -1208,6 +1238,7 @@ export class UnitTable {
 			this.#evaluateIdle(entry);
 		}
 		for (const child of this.#moduleChildren) child.resumeOutput();
+		this.cancelUpgrade();
 	}
 
 	/** Stop everything except units that outlive the daemon; used by `shutdown`, the Windows `upgrade`, and daemon exit. */
@@ -1271,10 +1302,10 @@ export class UnitTable {
 		return true;
 	}
 
-	async #disposeModules(): Promise<void> {
+	async #disposeModules(reason?: "reexec"): Promise<void> {
 		for (const module of this.#modules.values()) {
 			try {
-				await module.dispose?.();
+				await module.dispose?.(reason);
 			} catch (error) {
 				logger.warn("Daemon module dispose failed", { kind: module.kind, error: errorMessage(error) });
 			}
@@ -1403,6 +1434,7 @@ export class UnitTable {
 		if (existing && !isTerminal(existing.snapshot.state)) await this.#stopEntry(existing, 2_000, "replaced");
 		if (existing) this.#removeEntry(existing);
 		const policy: UnitPolicy = { ...module.policy(request.params), ...request.policy };
+		if (module.handoff === "exec") policy.survive = "exec";
 		await this.#enforceCap(request.kind, request.scope, policy.cap);
 		const now = Date.now();
 		const entry = this.#newEntry({

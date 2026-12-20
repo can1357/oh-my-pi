@@ -6,6 +6,7 @@
  * served. A test can tell from two answers whether the same process and the
  * same `initialize` session served both.
  */
+import { createConnection } from "node:net";
 import * as readline from "node:readline";
 
 export const STATE_TOOL = "state";
@@ -57,7 +58,11 @@ function startServer(): void {
 			case "tools/call": {
 				calls++;
 				const state: LegacyServerState = { pid: process.pid, initializes, calls };
-				reply(id, { content: [{ type: "text", text: JSON.stringify(state) }] });
+				const answer = () => reply(id, { content: [{ type: "text", text: JSON.stringify(state) }] });
+				// An optional private socket holds the first tool open until the test releases it.
+				const barrier = process.argv[2];
+				if (barrier && calls === 1) createConnection(barrier).once("end", answer).resume();
+				else answer();
 				return;
 			}
 			default:

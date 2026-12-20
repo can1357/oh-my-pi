@@ -27,7 +27,7 @@ export interface McpPeerDeps {
 	 */
 	spawn(spec: ChildSpawn): ManagedChild;
 	/** Roots answered to a handshake-era upstream's `roots/list`, read at call time. */
-	roots(): McpRoot[];
+	roots(): McpRoot[] | Promise<McpRoot[]>;
 }
 
 /** Options of {@link McpPeer.request}. */
@@ -118,6 +118,9 @@ export interface McpProbeResult {
 
 /** Entry points `peers.ts` and `probe.ts` implement; the unit and the module depend on these alone. */
 export interface McpUpstreams {
+	/** The daemon's shared remote transport worker, including for an idle unit. */
+	remoteChild?(): ManagedChildState | undefined;
+
 	/**
 	 * Decide a server's era on a throwaway upstream: a modern server answers
 	 * `server/discover` (or rejects it with a modern-only error); anything else

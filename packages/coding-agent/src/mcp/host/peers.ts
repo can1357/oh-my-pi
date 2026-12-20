@@ -140,7 +140,7 @@ function discoverResultOf(value: unknown): MCPDiscoverResult | undefined {
 function legacyRequestHandler(deps: McpPeerDeps): (method: string) => Promise<unknown> {
 	return async method => {
 		if (method === "ping") return {};
-		if (method === "roots/list") return { roots: deps.roots() };
+		if (method === "roots/list") return { roots: await deps.roots() };
 		throw Object.assign(new Error(`Unsupported server request: ${method}`), { code: MCPErrorCode.MethodNotFound });
 	};
 }

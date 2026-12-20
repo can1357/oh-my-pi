@@ -25,8 +25,9 @@ import {
 import { McpEndpoint, McpEraResolver } from "../../mcp/host/endpoint";
 import type { McpPeerState } from "../../mcp/host/peer";
 import { mcpUpstreams } from "../../mcp/host/peers";
+import { RemoteMcpHost } from "../../mcp/host/remote-host";
 import { McpStore } from "../../mcp/host/store";
-import type { DaemonModule } from "../module";
+import type { DaemonModule, ModuleContext } from "../module";
 
 const StdioSpec = type({
 	transport: "'stdio'",
@@ -46,10 +47,8 @@ const RemoteSpec = type({
 	"headerPolicy?": "'origin-locked'",
 	"requestIdFormat?": "'string' | 'number'",
 });
-const PeerState = type({
-	child: { pid: "number", startedAt: "number", stdin: "number", stdout: "number", stderr: "number" },
-	state: "unknown",
-});
+const ChildState = type({ pid: "number", startedAt: "number", stdin: "number", stdout: "number", stderr: "number" });
+const PeerState = type({ child: ChildState, state: "unknown" });
 
 function parseSpec(value: unknown): McpServerSpec {
 	const spec = isRecord(value) && value.transport === "stdio" ? StdioSpec(value) : RemoteSpec(value);
@@ -71,11 +70,32 @@ function parseEra(value: unknown): McpEra {
 
 let store: McpStore | undefined;
 let resolver: McpEraResolver | undefined;
+let remote: RemoteMcpHost | undefined;
+
+function endpoint(context: ModuleContext, unitId: string, params: McpUnitParams, peer?: McpPeerState): McpEndpoint {
+	if (!store) throw new Error("mcp module is not initialized");
+	const { spec, era, name, idleMs } = params;
+	const unit = new McpEndpoint({
+		unitId,
+		spec,
+		era,
+		name,
+		store,
+		upstreams: spec.transport === "stdio" ? mcpUpstreams : (remote ?? mcpUpstreams),
+		deps: { spawn: spec => context.spawn(spec) },
+		idleMs,
+		changed: unitId => context.changed(unitId),
+		restore: peer && { peer, adopt: child => context.adoptChild(child) },
+	});
+	if (spec.transport !== "stdio") remote?.register(unitId, spec, unit.exited);
+	return unit;
+}
 
 /** The MCP host: one unit per upstream server, shared according to its era. */
 export const mcpModule: DaemonModule = {
 	kind: MCP_MODULE_KIND,
 	version: MCP_MODULE_VERSION,
+	handoff: "exec",
 	policy(params) {
 		const unit = parseUnitParams(params);
 		return mcpUnitPolicy(unit.spec, unit.era, unit.idleMs);
@@ -83,21 +103,10 @@ export const mcpModule: DaemonModule = {
 	init(context) {
 		store = McpStore.open(context.stateDir);
 		resolver = new McpEraResolver(store, mcpUpstreams, spec => context.spawn(spec));
+		if (process.platform !== "win32") remote ??= new RemoteMcpHost(context);
 	},
 	open(context, request) {
-		if (!store) throw new Error("mcp module is not initialized");
-		const params = parseUnitParams(request.params);
-		return new McpEndpoint({
-			unitId: request.unitId,
-			spec: params.spec,
-			era: params.era,
-			name: params.name,
-			store,
-			upstreams: mcpUpstreams,
-			deps: { spawn: spec => context.spawn(spec) },
-			idleMs: params.idleMs,
-			changed: unitId => context.changed(unitId),
-		});
+		return endpoint(context, request.unitId, parseUnitParams(request.params));
 	},
 	async call(_context, method, params) {
 		if (method !== MCP_RESOLVE_METHOD) throw new Error(`unknown mcp method: ${method}`);
@@ -126,24 +135,40 @@ export const mcpModule: DaemonModule = {
 			if (parsed instanceof type.errors) return undefined;
 			peer = parsed;
 		}
-		return new McpEndpoint({
-			unitId: request.unitId,
-			spec: parseSpec(state.spec),
-			era: parseEra(state.era),
-			name: state.name,
-			store,
-			upstreams: mcpUpstreams,
-			deps: { spawn: spec => context.spawn(spec) },
-			idleMs: state.idleMs,
-			changed: unitId => context.changed(unitId),
-			restore: peer && { peer, adopt: child => context.adoptChild(child) },
-		});
+		let spec: McpServerSpec;
+		if (state.remote !== undefined) {
+			const child = ChildState(state.remote);
+			if (child instanceof type.errors) return undefined;
+			const restored = await remote?.adopt(request.unitId, child);
+			if (!restored) return undefined;
+			spec = restored;
+		} else {
+			const restored = StdioSpec(state.spec);
+			if (restored instanceof type.errors) return undefined;
+			spec = restored;
+		}
+		return endpoint(
+			context,
+			request.unitId,
+			{ spec, era: parseEra(state.era), name: state.name, idleMs: state.idleMs },
+			peer,
+		);
 	},
-	async dispose() {
+	async park(signal) {
+		await remote?.park(signal);
+	},
+	cancelUpgrade() {
+		remote?.rollback();
+	},
+	async dispose(reason) {
 		// Probes write their verdict to the store; they must be gone before it closes.
 		await resolver?.dispose();
 		resolver = undefined;
 		store?.close();
 		store = undefined;
+		if (reason !== "reexec") {
+			remote?.close();
+			remote = undefined;
+		}
 	},
 };

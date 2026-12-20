@@ -26,7 +26,7 @@ import { routeProgressNotification, withProgressToken } from "../progress";
 import { MCP_PROTOCOL_VERSION, MCPMeta } from "../protocol";
 import { RequestIdAllocator } from "../request-id";
 import type { JsonRpcError, JsonRpcMessage, MCPRequestOptions, MCPTransport } from "../types";
-import type { McpRemoteSpec } from "./contract";
+import { type McpRemoteSpec, mcpPublicIdentity } from "./contract";
 import { type MCPFetchInit, mcpFetch, withoutHeader } from "./header-policy";
 import { answerServerRequest, jsonRpcErrorOf } from "./stdio-upstream";
 
@@ -217,14 +217,17 @@ export class HttpUpstream implements MCPTransport {
 		return request;
 	}
 
+	/** Neither the URL nor an exception quoting it belongs in a worker's log. */
+	#logFailure(message: string, error: unknown): void {
+		const { failure } = normalizeMCPTransportError(error, { transport: "http", stage: "receive" });
+		logger.debug(message, { server: mcpPublicIdentity(this.#spec), failure });
+	}
+
 	/** Own a fire-and-forget body drain until it settles. */
 	#trackBackgroundDrain(drain: Promise<void>): void {
 		const handled = drain.catch(error => {
 			if (error instanceof Error && error.name === "AbortError") return;
-			logger.debug("MCP HTTP background drain failed", {
-				url: this.#spec.url,
-				error: error instanceof Error ? error.message : String(error),
-			});
+			this.#logFailure("MCP HTTP background drain failed", error);
 		});
 		this.#backgroundDrains.add(handled);
 		void handled.then(() => this.#backgroundDrains.delete(handled));
@@ -331,7 +334,7 @@ export class HttpUpstream implements MCPTransport {
 			}
 		} catch (error) {
 			if (error instanceof Error && error.name !== "AbortError") {
-				logger.debug("HTTP SSE stream error", { url: this.#spec.url, error: error.message });
+				this.#logFailure("HTTP SSE stream error", error);
 				this.onError?.(error);
 			}
 		}
@@ -362,10 +365,7 @@ export class HttpUpstream implements MCPTransport {
 				}
 			} catch (error) {
 				if (signal.aborted) return;
-				logger.debug("HTTP SSE stream error", {
-					url: this.#spec.url,
-					error: error instanceof Error ? error.message : String(error),
-				});
+				this.#logFailure("HTTP SSE stream error", error);
 			}
 			body = null;
 			while (this.#connected && !signal.aborted && idleReconnects < MAX_IDLE_SSE_RECONNECTS) {
@@ -376,10 +376,7 @@ export class HttpUpstream implements MCPTransport {
 					break;
 				} catch (error) {
 					if (signal.aborted) return;
-					logger.debug("HTTP SSE listener reconnect failed", {
-						url: this.#spec.url,
-						error: error instanceof Error ? error.message : String(error),
-					});
+					this.#logFailure("HTTP SSE listener reconnect failed", error);
 				}
 			}
 			if (body === null) return;
@@ -749,10 +746,7 @@ export class HttpUpstream implements MCPTransport {
 						// An abrupt drop is as resumable as a server-initiated close once an event ID exists.
 						if (captured) return;
 						if (signal.aborted || resume.lastEventId === null) throw error;
-						logger.debug("MCP SSE response stream dropped; resuming", {
-							url: this.#spec.url,
-							error: error instanceof Error ? error.message : String(error),
-						});
+						this.#logFailure("MCP SSE response stream dropped; resuming", error);
 					}
 					if (captured) return;
 					if (signal.aborted) throw abortError(signal);
@@ -930,10 +924,7 @@ export class HttpUpstream implements MCPTransport {
 		try {
 			onClose?.();
 		} catch (error) {
-			logger.debug("MCP HTTP onClose callback failed during teardown", {
-				url: this.#spec.url,
-				error: error instanceof Error ? error.message : String(error),
-			});
+			this.#logFailure("MCP HTTP onClose callback failed during teardown", error);
 		}
 	}
 }

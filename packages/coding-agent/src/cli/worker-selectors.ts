@@ -23,3 +23,5 @@ export const MNEMOPI_STORE_WORKER_ARG = "__omp_worker_mnemopi_store";
 export const TRANSCRIPT_INDEX_WORKER_ARG = "__omp_worker_transcript_index";
 /** Probe-only session ownership and move-control daemon bridge. */
 export const SESSION_LEASE_WORKER_ARG = "__omp_worker_session_lease";
+/** Process that keeps remote MCP connections open across daemon replacement. */
+export const MCP_REMOTE_WORKER_ARG = "__omp_worker_mcp_remote";

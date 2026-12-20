@@ -5,7 +5,7 @@
  * `install(getRoute)` wraps, once per realm, the functions that change files: `node:fs`'s
  * (sync, callback and `fs.promises`), `Bun.write`, and a `Bun.file()`'s `write`, `writer`, `delete`
  * and `unlink`. Before the process changes a candidate path, the wrapper sends a FilteredTouch
- * frame to the daemon's touch channel and waits for the host's one-byte snapshot decision.
+ * frame to the host's touch channel and waits for its one-byte snapshot decision.
  * The channel is a Unix socket on POSIX and a named pipe (`\\.\pipe\…`) on Windows; `net.connect(path)`
  * opens either, from the worker thread `_omp_touch_worker.cjs`. `_omp_pyhook.py` speaks the same wire.
  *
