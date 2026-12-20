@@ -72,8 +72,8 @@
 - `bash` and `eval` now honor `tools.artifactSpillThreshold`, `tools.artifactTailBytes` and `tools.artifactTailLines` for their inline output; previously it stayed near 50 KB regardless ([#23172](https://github.com/can1357/oh-my-pi/issues/23172))
 - Resuming or switching to a session recorded under a symlink spelling of the same directory (e.g. `/tmp/x` vs `/private/tmp/x`) no longer rejects the switch or adopts the recorded spelling, so a second ACP `session/load`/`session/resume` with that cwd keeps working ([#23311](https://github.com/can1357/oh-my-pi/issues/23311), ported from [#23316](https://github.com/can1357/oh-my-pi/pull/23316) by [@koeria](https://github.com/koeria))
 - Fixed `omp auth-broker serve` rejecting every client with 401 when two brokers started for the first time at the same moment; concurrent first runs of the auth broker and auth gateway now share one bearer token ([#23062](https://github.com/can1357/oh-my-pi/pull/23062) by [@pasquale95](https://github.com/pasquale95)).
-- A Python eval cell that times out or is cancelled while another cell blocks the kernel now settles at once instead of shutting down the retained kernel and losing its state ([#N](https://github.com/can1357/oh-my-pi/pull/N) by [@eggpeat](https://github.com/eggpeat))
-- Cancelling a Python eval cell and then cancelling a retry that reuses its id no longer runs the retry and overwrites values the session already saved ([#N](https://github.com/can1357/oh-my-pi/pull/N) by [@eggpeat](https://github.com/eggpeat))
+- A Python eval cell that times out or is cancelled while another cell blocks the kernel now settles at once instead of shutting down the retained kernel and losing its state ([#23587](https://github.com/can1357/oh-my-pi/pull/23587) by [@eggpeat](https://github.com/eggpeat))
+- Cancelling a Python eval cell and then cancelling a retry that reuses its id no longer runs the retry and overwrites values the session already saved ([#23587](https://github.com/can1357/oh-my-pi/pull/23587) by [@eggpeat](https://github.com/eggpeat))
 
 ### Removed
 
