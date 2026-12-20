@@ -997,6 +997,9 @@ describe("TrayFeed", () => {
 		tray.act("tray.stop", "Scout");
 		tray.act("tray.open", "Review");
 		expect(host.focusAgent.mock.calls).toEqual([["Scout"], ["Review"]]);
+		expect([...tray.feed.openableMentions(["Review", "missing"], () => false)]).toEqual(["Review"]);
+		tray.act("fleet.open", "Review");
+		expect(host.focusAgent.mock.calls).toEqual([["Scout"], ["Review"], ["Review"]]);
 		expect(host.stopTurn.mock.calls).toEqual([["Scout"]]);
 		expect(host.showJobsSheet).not.toHaveBeenCalled();
 		expect(host.cancelJob).not.toHaveBeenCalled();

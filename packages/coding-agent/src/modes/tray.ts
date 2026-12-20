@@ -1781,10 +1781,11 @@ export class TrayFeed {
 		const sheetJobs = lazySheetJobs(this.#host);
 		const out = new Set<string>();
 		this.#indexItems();
+		let input = this.#input;
 		for (const ref of refs) {
 			if (!ref || ref === "done") continue;
 			const item = this.#itemsByRef.get(ref);
-			if (this.#mentionTarget(ref, item, sheetJobs, canOpenThread)) out.add(ref);
+			if (this.#mentionTarget(ref, item, sheetJobs, canOpenThread, (input ??= this.#host.input()))) out.add(ref);
 		}
 		return out;
 	}
@@ -1798,8 +1799,10 @@ export class TrayFeed {
 		item: TrayItem | undefined,
 		sheetJobs: () => ReadonlySet<string>,
 		canOpenThread: (ref: string) => boolean,
+		input = this.#input ?? this.#host.input(),
 	): TrayTarget | undefined {
 		const openable = item ? item.item === "agent" && item.openable : this.#doneById.get(ref)?.openable;
+		if (!this.#input && input.refs.some(agent => agent.id === ref && input.canOpen(agent))) return "focus";
 		return openable ? "focus" : this.#threadTarget(ref, item, sheetJobs, canOpenThread);
 	}
 
