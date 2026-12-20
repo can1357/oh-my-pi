@@ -177,7 +177,7 @@ pub mod sys {
 	use std::{
 		fs,
 		os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd},
-		str::{FromStr, SplitWhitespace},
+		str::FromStr,
 	};
 
 	/// Every pid `/proc` lists.
@@ -294,17 +294,22 @@ pub mod sys {
 	}
 
 	/// The fields of a `/proc/<pid>/stat` line from `state` (field 3) on. The
-	/// command name before them may itself contain spaces and parentheses, so
-	/// the split starts after the *last* `)`.
-	pub(crate) fn stat_fields(stat: &str) -> Option<SplitWhitespace<'_>> {
-		Some(stat[stat.rfind(')')? + 1..].split_whitespace())
+	/// command name before them may itself contain spaces, parentheses, or
+	/// non-UTF-8 bytes, so the split starts after the *last* `)`.
+	pub(crate) fn stat_fields(stat: &[u8]) -> Option<impl Iterator<Item = &[u8]>> {
+		let close = stat.iter().rposition(|&b| b == b')')?;
+		Some(
+			stat
+				.get(close + 1..)?
+				.split(u8::is_ascii_whitespace)
+				.filter(|field| !field.is_empty()),
+		)
 	}
 
 	fn stat_field<T: FromStr>(pid: i32, index: usize) -> Option<T> {
-		stat_fields(&fs::read_to_string(format!("/proc/{pid}/stat")).ok()?)?
-			.nth(index)?
-			.parse()
-			.ok()
+		let stat = fs::read(format!("/proc/{pid}/stat")).ok()?;
+		let field = stat_fields(&stat)?.nth(index)?;
+		std::str::from_utf8(field).ok()?.parse().ok()
 	}
 
 	/// Start time in clock ticks since boot (`starttime`, field 22). Together
@@ -313,10 +318,10 @@ pub mod sys {
 		stat_field(pid, 19)
 	}
 
-	fn parse_state_and_start_time(stat: &str) -> Option<(char, u64)> {
+	pub(super) fn parse_state_and_start_time(stat: &[u8]) -> Option<(u8, u64)> {
 		let mut fields = stat_fields(stat)?;
-		let state = fields.next()?.chars().next()?;
-		let start_time = fields.nth(18)?.parse().ok()?;
+		let state = *fields.next()?.first()?;
+		let start_time = std::str::from_utf8(fields.nth(18)?).ok()?.parse().ok()?;
 		Some((state, start_time))
 	}
 
@@ -339,13 +344,13 @@ pub mod sys {
 			if tid == pid {
 				continue;
 			}
-			let Ok(task_stat) = fs::read_to_string(entry.path().join("stat")) else {
+			let Ok(task_stat) = fs::read(entry.path().join("stat")) else {
 				continue;
 			};
 			let Some((task_state, _)) = parse_state_and_start_time(&task_stat) else {
 				continue;
 			};
-			if !matches!(task_state, 'Z' | 'X' | 'x') {
+			if !matches!(task_state, b'Z' | b'X' | b'x') {
 				// Re-verify process identity in case the pid was recycled while scanning tasks.
 				return self::start_time(pid) == Some(start_time);
 			}
@@ -358,7 +363,7 @@ pub mod sys {
 	/// zombie so `pthread_exit()` on the main thread does not report a live
 	/// multithreaded process as exited).
 	pub fn process_status(pid: i32, start_time: u64) -> super::ProcessStatus {
-		let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) else {
+		let Ok(stat) = fs::read(format!("/proc/{pid}/stat")) else {
 			return super::ProcessStatus::Exited;
 		};
 		let Some((state, current_start_time)) = parse_state_and_start_time(&stat) else {
@@ -367,7 +372,7 @@ pub mod sys {
 		if current_start_time != start_time {
 			return super::ProcessStatus::Exited;
 		}
-		if !matches!(state, 'Z' | 'X' | 'x') || has_live_task(pid, start_time) {
+		if !matches!(state, b'Z' | b'X' | b'x') || has_live_task(pid, start_time) {
 			super::ProcessStatus::Running
 		} else {
 			super::ProcessStatus::Exited
@@ -658,7 +663,7 @@ mod proc_snapshot {
 		};
 		entries
 			.flatten()
-			.filter_map(|entry| parse_stat(&fs::read_to_string(entry.path().join("stat")).ok()?))
+			.filter_map(|entry| parse_stat(&fs::read(entry.path().join("stat")).ok()?))
 			.map(|stat| {
 				let seconds = |value: u64| ticks.map(|ticks| Duration::from_secs_f64(value as f64 / ticks));
 				// A thread started within the current clock tick has no elapsed time
@@ -686,32 +691,37 @@ mod proc_snapshot {
 	}
 
 	fn read_stat(pid: i32) -> Option<Stat> {
-		parse_stat(&fs::read_to_string(format!("/proc/{pid}/stat")).ok()?)
+		parse_stat(&fs::read(format!("/proc/{pid}/stat")).ok()?)
 	}
 
-	fn parse_stat(content: &str) -> Option<Stat> {
-		let comm = content[content.find('(')? + 1..content.rfind(')')?].to_string();
-		let fields: Vec<&str> = sys::stat_fields(content)?.collect();
+	fn parse_stat(content: &[u8]) -> Option<Stat> {
+		fn field<T: std::str::FromStr>(fields: &[&[u8]], index: usize) -> Option<T> {
+			std::str::from_utf8(fields.get(index)?).ok()?.parse().ok()
+		}
+		let open = content.iter().position(|&b| b == b'(')?;
+		let close = content.iter().rposition(|&b| b == b')')?;
+		let comm = String::from_utf8_lossy(content.get(open + 1..close)?).into_owned();
+		let fields: Vec<&[u8]> = sys::stat_fields(content)?.collect();
 		Some(Stat {
 			comm,
-			state: fields.first()?.chars().next()?,
-			policy: fields.get(38).and_then(|value| value.parse().ok()),
-			ppid: fields.get(1)?.parse().ok()?,
-			pgrp: fields.get(2)?.parse().ok()?,
-			session: fields.get(3)?.parse().ok()?,
-			tty: fields.get(4)?.parse().ok()?,
-			tpgid: fields.get(5)?.parse().ok()?,
-			flags: fields.get(6)?.parse().ok()?,
-			minflt: fields.get(7)?.parse().ok()?,
-			majflt: fields.get(9)?.parse().ok()?,
-			utime: fields.get(11)?.parse().ok()?,
-			stime: fields.get(12)?.parse().ok()?,
-			priority: fields.get(15)?.parse().ok()?,
-			nice: fields.get(16)?.parse().ok()?,
-			threads: fields.get(17)?.parse().ok()?,
-			start_time: fields.get(19)?.parse().ok()?,
-			virtual_: fields.get(20)?.parse().ok()?,
-			rss_pages: fields.get(21)?.parse().ok()?,
+			state: std::str::from_utf8(fields.first()?).ok()?.chars().next()?,
+			policy: field(&fields, 38),
+			ppid: field(&fields, 1)?,
+			pgrp: field(&fields, 2)?,
+			session: field(&fields, 3)?,
+			tty: field(&fields, 4)?,
+			tpgid: field(&fields, 5)?,
+			flags: field(&fields, 6)?,
+			minflt: field(&fields, 7)?,
+			majflt: field(&fields, 9)?,
+			utime: field(&fields, 11)?,
+			stime: field(&fields, 12)?,
+			priority: field(&fields, 15)?,
+			nice: field(&fields, 16)?,
+			threads: field(&fields, 17)?,
+			start_time: field(&fields, 19)?,
+			virtual_: field(&fields, 20)?,
+			rss_pages: field(&fields, 21)?,
 		})
 	}
 
@@ -2805,30 +2815,82 @@ mod tests {
 	#[cfg(any(target_os = "linux", target_os = "android"))]
 	const ZOMBIE_LEADER: &str = "OMP_PROC_SYS_TEST_ZOMBIE_LEADER";
 	#[cfg(any(target_os = "linux", target_os = "android"))]
-	const ZOMBIE_LEADER_TEST: &str = "proc_snapshot::tests::zombie_leader_helper";
+	const NON_UTF8_COMM: &str = "OMP_PROC_SYS_TEST_NON_UTF8_COMM";
+	#[cfg(any(target_os = "linux", target_os = "android"))]
+	const NON_UTF8_COMM_BYTES: &[u8] = b"bad\xff)name";
+	#[cfg(any(target_os = "linux", target_os = "android"))]
+	const NON_UTF8_COMM_CSTR: &[u8] = b"bad\xff)name\0";
 
 	#[cfg(any(target_os = "linux", target_os = "android"))]
-	#[test]
-	#[ignore = "spawned by process_status_reports_running_when_leader_exits_with_surviving_thread"]
-	fn zombie_leader_helper() {
-		if std::env::var_os(ZOMBIE_LEADER).is_none() {
-			return;
-		}
-		std::thread::spawn(|| {
-			std::thread::sleep(std::time::Duration::from_secs(60));
-		});
-		// Give the worker thread a moment to enter the kernel task list before
-		// the leader exits into zombie state.
-		std::thread::sleep(std::time::Duration::from_millis(50));
-		// SAFETY: exits only the calling (leader) thread while the worker thread
-		// keeps the thread group alive.
-		unsafe { libc::pthread_exit(std::ptr::null_mut()) };
+	static ZOMBIE_LEADER_WORKER_STARTED: std::sync::atomic::AtomicBool =
+		std::sync::atomic::AtomicBool::new(false);
+
+	#[cfg(any(target_os = "linux", target_os = "android"))]
+	extern "C" fn zombie_leader_worker(_: *mut libc::c_void) -> *mut libc::c_void {
+		ZOMBIE_LEADER_WORKER_STARTED.store(true, std::sync::atomic::Ordering::Release);
+		// SAFETY: plain sleep syscall wrapper with no pointer arguments.
+		unsafe { libc::sleep(60) };
+		std::ptr::null_mut()
 	}
 
-	/// When a process's leader thread calls `pthread_exit()` while another
-	/// thread survives, `/proc/<pid>/stat` shows state `Z` even though the
-	/// process is still running. `process_status` and `signal_pid_checked` must
-	/// treat it as running until the last thread exits.
+	/// Runs on the actual process leader before `main()`/libtest spawns worker
+	/// threads. `#[test]` functions always run on a libtest worker thread, so
+	/// exiting from a test unwinds through libtest and cannot exercise a real
+	/// zombie leader (or rename the leader's `/proc/<pid>/stat` comm).
+	#[cfg(any(target_os = "linux", target_os = "android"))]
+	extern "C" fn proc_test_ctor() {
+		// SAFETY: getenv takes a NUL-terminated static literal and only reads the environment.
+		if !unsafe { libc::getenv(c"OMP_PROC_SYS_TEST_NON_UTF8_COMM".as_ptr()) }.is_null() {
+			// SAFETY: NON_UTF8_COMM_CSTR is NUL-terminated and valid for the call.
+			unsafe {
+				libc::prctl(
+					libc::PR_SET_NAME,
+					NON_UTF8_COMM_CSTR.as_ptr().cast::<libc::c_char>(),
+					0 as libc::c_ulong,
+					0 as libc::c_ulong,
+					0 as libc::c_ulong,
+				);
+			}
+		}
+		// SAFETY: getenv takes a NUL-terminated static literal and only reads the environment.
+		if unsafe { libc::getenv(c"OMP_PROC_SYS_TEST_ZOMBIE_LEADER".as_ptr()) }.is_null() {
+			return;
+		}
+		// SAFETY: pthread_t is an opaque handle initialized by pthread_create.
+		let mut tid: libc::pthread_t = unsafe { std::mem::zeroed() };
+		// SAFETY: `tid` is writable, default attributes are null, and
+		// `zombie_leader_worker` performs only an atomic store and `sleep(60)`.
+		if unsafe {
+			libc::pthread_create(
+				&raw mut tid,
+				std::ptr::null(),
+				zombie_leader_worker,
+				std::ptr::null_mut(),
+			)
+		} != 0
+		{
+			// SAFETY: plain syscall wrapper with scalar argument.
+			unsafe { libc::_exit(99) };
+		}
+		while !ZOMBIE_LEADER_WORKER_STARTED.load(std::sync::atomic::Ordering::Acquire) {
+			// SAFETY: plain syscall wrapper with no pointer arguments.
+			unsafe { libc::sched_yield() };
+		}
+		// SAFETY: executes on the actual process leader before `main()`/libtest
+		// creates any Rust frames, so `SYS_exit` terminates only the leader thread
+		// while leaving the worker thread alive (leader enters state `Z`).
+		unsafe { libc::syscall(libc::SYS_exit, libc::c_long::from(0_i32)) };
+	}
+
+	#[cfg(any(target_os = "linux", target_os = "android"))]
+	#[used]
+	#[unsafe(link_section = ".init_array")]
+	static PROC_TEST_CTOR: extern "C" fn() = proc_test_ctor;
+
+	/// A process whose leader thread exits while a worker thread survives shows
+	/// state `Z` in `/proc/<pid>/stat` even though the process is still running.
+	/// `process_status` and `signal_pid_checked` must treat it as running until
+	/// the last thread exits.
 	#[cfg(any(target_os = "linux", target_os = "android"))]
 	#[test]
 	fn process_status_reports_running_when_leader_exits_with_surviving_thread() {
@@ -2842,29 +2904,34 @@ mod tests {
 
 		let mut child = Reap(
 			Command::new(std::env::current_exe().expect("test binary path"))
-				.args([ZOMBIE_LEADER_TEST, "--exact", "--ignored", "--test-threads=1"])
+				.arg("--list")
 				.env(ZOMBIE_LEADER, "1")
 				.stdin(Stdio::null())
 				.stdout(Stdio::null())
 				.stderr(Stdio::null())
 				.spawn()
-				.expect("spawn zombie_leader_helper"),
+				.expect("spawn zombie leader fixture"),
 		);
 		let pid = i32::try_from(child.0.id()).expect("pid fits in i32");
-		let start_time = sys::start_time(pid).expect("child start_time");
-
 		let deadline = Instant::now() + Duration::from_secs(5);
+		let mut start_time = None;
 		let mut leader_zombied = false;
 		while Instant::now() < deadline {
-			if let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat"))
-				&& let Some(mut fields) = sys::stat_fields(&stat)
-				&& fields.next() == Some("Z")
+			if let Ok(stat) = fs::read(format!("/proc/{pid}/stat"))
+				&& let Some((state, started)) = sys::parse_state_and_start_time(&stat)
 			{
-				leader_zombied = true;
-				break;
+				start_time = Some(started);
+				if state == b'Z' {
+					leader_zombied = true;
+					break;
+				}
+			}
+			if let Some(status) = child.0.try_wait().expect("poll zombie leader") {
+				panic!("zombie leader fixture exited early: {status}");
 			}
 			std::thread::sleep(Duration::from_millis(10));
 		}
+		let start_time = start_time.expect("child start_time");
 		assert!(leader_zombied, "leader thread did not enter zombie state");
 
 		// On gVisor `/proc/<pid>/task` returns ENOENT once the leader exits.
@@ -2877,9 +2944,67 @@ mod tests {
 			ProcessStatus::Running,
 			"surviving worker thread must keep process_status Running"
 		);
-		assert_eq!(
+		assert!(
 			sys::signal_pid_checked(pid, start_time, libc::SIGTERM).expect("signal zombie leader"),
-			true
+			"zombie leader with surviving worker thread must be signaled"
+		);
+		let status = child.0.wait().expect("wait for terminated child");
+		assert_eq!(std::os::unix::process::ExitStatusExt::signal(&status), Some(libc::SIGTERM));
+		assert_eq!(sys::process_status(pid, start_time), ProcessStatus::Exited);
+	}
+
+	/// A Linux/Android process with non-UTF-8 bytes (and `)` inside `comm`) must
+	/// still pass `start_time`, `process_status`, and `signal_pinned` checks.
+	#[cfg(any(target_os = "linux", target_os = "android"))]
+	#[test]
+	fn signal_pinned_handles_non_utf8_comm() {
+		use std::{
+			fs,
+			process::{Command, Stdio},
+			time::{Duration, Instant},
+		};
+
+		use super::{ProcessStatus, sys};
+
+		let synthetic =
+			b"4242 (bad\xff)name) S 1 4242 4242 0 -1 4194560 0 0 0 0 0 0 0 0 20 0 1 0 987654 0 0\n";
+		assert_eq!(sys::parse_state_and_start_time(synthetic), Some((b'S', 987654)));
+
+		let mut child = Reap(
+			Command::new(std::env::current_exe().expect("test binary path"))
+				.args([SLEEPER_TEST, "--exact", "--ignored"])
+				.env(SLEEPER, "1")
+				.env(NON_UTF8_COMM, "1")
+				.stdin(Stdio::null())
+				.stdout(Stdio::null())
+				.stderr(Stdio::null())
+				.spawn()
+				.expect("spawn non-utf8 comm sleeper"),
+		);
+		let pid = i32::try_from(child.0.id()).expect("pid fits in i32");
+		let deadline = Instant::now() + Duration::from_secs(5);
+		let mut renamed = false;
+		while Instant::now() < deadline {
+			if let Ok(raw_stat) = fs::read(format!("/proc/{pid}/stat"))
+				&& raw_stat
+					.windows(NON_UTF8_COMM_BYTES.len())
+					.any(|window| window == NON_UTF8_COMM_BYTES)
+			{
+				renamed = true;
+				break;
+			}
+			if let Some(status) = child.0.try_wait().expect("poll non-utf8 comm child") {
+				panic!("non-utf8 comm fixture exited early: {status}");
+			}
+			std::thread::sleep(Duration::from_millis(10));
+		}
+		assert!(renamed, "child /proc/{pid}/stat did not contain non-UTF-8 comm");
+
+		let start_time = sys::start_time(pid).expect("start_time with non-UTF-8 comm");
+		assert_eq!(sys::process_status(pid, start_time), ProcessStatus::Running);
+		assert!(
+			sys::signal_pinned(pid, start_time, libc::SIGTERM).expect("signal non-UTF-8 comm child"),
+			"non-UTF-8 comm child must be signaled"
 		);
 		let status = child.0.wait().expect("wait for terminated child");
 		assert_eq!(std::os::unix::process::ExitStatusExt::signal(&status), Some(libc::SIGTERM));
