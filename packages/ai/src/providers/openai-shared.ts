@@ -4826,12 +4826,7 @@ export async function processResponsesStream<TApi extends Api>(
 				options?.requestServiceTier,
 				output.serviceTier,
 			);
-			markOpenAIPriorityDowngrade(
-				model,
-				output,
-				(response as { service_tier?: unknown } | undefined)?.service_tier,
-				options?.requestServiceTier,
-			);
+			markOpenAIPriorityDowngrade(model, output, echo, options?.requestServiceTier);
 			output.stopReason = mapOpenAIResponsesStopReason(response?.status);
 			const nativeError = getNativeFinishReasonError(
 				(response as { native_finish_reason?: unknown } | undefined)?.native_finish_reason,

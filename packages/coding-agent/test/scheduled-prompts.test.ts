@@ -217,9 +217,13 @@ describe("AgentSession scheduled prompts", () => {
 			await gate.promise;
 			return { content: ["first answer"] };
 		};
-		const { session } = createTestSession({ responses: [held, { content: ["second answer"] }] });
+		const { session, mock } = createTestSession({
+			responses: [held, { content: ["second answer"] }],
+			settings: { "tier.autoFastMode": true },
+		});
 		const running = session.prompt("first");
 		await reached.promise;
+		session.setFastMode(false);
 
 		session.scheduledPrompts.add("scheduled hello", Date.now() - 1);
 		session.scheduledPrompts.start();
@@ -238,5 +242,6 @@ describe("AgentSession scheduled prompts", () => {
 					: content.map(part => ("text" in part ? part.text : "")).join("");
 			});
 		expect(turns).toEqual(["first", "first answer", "scheduled hello", "second answer"]);
+		expect(mock.calls.map(call => call.options?.serviceTier)).toEqual(["priority", undefined]);
 	});
 });

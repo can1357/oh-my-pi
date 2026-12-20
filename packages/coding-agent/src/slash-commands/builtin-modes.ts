@@ -189,12 +189,12 @@ function draftModeHandler(
 
 /** Whether the tier is selected or a Fast activity lease is live. */
 function speedTierEnabled(
-	session: Pick<AgentSession, "isUltrafastModeEnabled" | "isFastModeEnabled" | "fastModeState">,
+	session: Pick<AgentSession, "isUltrafastModeEnabled" | "isFastModeEnabled" | "autoFastModeExpiresAt">,
 	ultra: boolean,
 ): boolean {
 	return ultra
 		? session.isUltrafastModeEnabled()
-		: !session.isUltrafastModeEnabled() && (session.isFastModeEnabled() || session.fastModeState() !== "off");
+		: !session.isUltrafastModeEnabled() && (session.isFastModeEnabled() || session.autoFastModeExpiresAt !== undefined);
 }
 
 const completeToggle = buildArgumentCompletions(subcommands({ on: "Enable this mode", off: "Disable this mode" }));

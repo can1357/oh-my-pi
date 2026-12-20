@@ -78,6 +78,7 @@ let shortHostname: string | undefined;
 interface StatusSessionExtras {
 	readonly isStreaming?: boolean;
 	fastModeState?(): "off" | "active" | "blocked";
+	readonly autoFastModeExpiresAt?: number;
 	getPromptCacheStatus?(nowMs: number, nextTokens?: number): StatusFacts["promptCache"];
 	getAdvisorStatusOverview?(): {
 		configured: boolean;
@@ -161,7 +162,7 @@ export class SessionStatusLine implements StatusLineModel {
 	 */
 	readonly #meters = new WeakMap<AgentViewSession, ActiveMeter>();
 	readonly #openMeterWatchers = new Map<AgentViewSession, () => void>();
-	/** The active model's next tariff change, and the wakeup repainting the cost at it. */
+	/** The active model's next tariff change or automatic Fast expiry. */
 	#pricingTimer: NodeJS.Timeout | undefined;
 	#pricingAt: number | undefined;
 	/** When the shown warm prompt-cache entry lapses, and the wakeup turning the `cache` marker cold at it. */
@@ -571,9 +572,12 @@ export class SessionStatusLine implements StatusLineModel {
 		clearTimeout(this.#vcsTimer);
 	}
 
-	/** Wake at the shown cost's next time-based tariff change (peak/off-peak), idle or not, to repaint it. */
+	/** The idle bar needs one wakeup for whichever pricing change comes first. */
 	#syncPricingTimer(cost: ModelCost | undefined, now: number): void {
-		const at = cost?.timeBased && !this.#disposed ? getNextTimeBasedPricingTransition(cost, now) : undefined;
+		if (this.#disposed) return;
+		const tariff = cost?.timeBased ? getNextTimeBasedPricingTransition(cost, now) : undefined;
+		const expiry = this.#session.autoFastModeExpiresAt;
+		const at = expiry !== undefined && (tariff === undefined || expiry < tariff) ? expiry : tariff;
 		if (at === this.#pricingAt) return;
 		clearTimeout(this.#pricingTimer);
 		this.#pricingAt = at;
@@ -1065,6 +1069,8 @@ export class SessionStatusLine implements StatusLineModel {
 			if (this.#disposed || this.#session !== session || this.#usageKey !== key) return;
 			if (sequence < this.#usageApplied) return;
 			this.#usageApplied = sequence;
+			// An entitlement can change without a quota or session event.
+			if (reports && session.fastModeState) this.refresh();
 			this.#quota.set(quotaFromReports(reports, context, statusLineHost, Date.now()));
 			if (this.#focusedAgentId === undefined && Array.isArray(reports) && this.#onResetExpiryNotice) {
 				const notice = statusLineHost.resetExpiryNotice?.(session, reports, Date.now());

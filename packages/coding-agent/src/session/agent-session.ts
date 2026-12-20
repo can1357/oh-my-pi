@@ -91,6 +91,7 @@ import type {
 } from "@oh-my-pi/pi-ai";
 import {
 	type Effort,
+	getEnvApiKey,
 	isAnthropicFastModeFallbackDisabled,
 	realizesPriorityServiceTier,
 	SERVICE_TIER_UNAVAILABLE_FEATURE,
@@ -98,6 +99,7 @@ import {
 	streamSimple,
 	validateToolCall,
 } from "@oh-my-pi/pi-ai";
+import { matchesUsageAccount } from "@oh-my-pi/pi-ai/auth/usage-report";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { getOAuthCredentialProvider } from "@oh-my-pi/pi-ai/oauth";
 import { clearAnthropicFastModeFallback } from "@oh-my-pi/pi-ai/providers/anthropic-state";
@@ -5352,6 +5354,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const run = this.prompt(scheduled.text, {
 			streamingBehavior: "followUp",
 			userInitiated: true,
+			scheduled: true,
 			onPromptAdmitted: () => {
 				taken = true;
 				admitted.resolve();
@@ -11539,6 +11542,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 		const promptAttribution = options?.attribution ?? (options?.synthetic ? "agent" : "user");
 		const userInitiated = options?.userInitiated ?? (!options?.synthetic && promptAttribution === "user");
+		const liveActivity = userInitiated && !options?.scheduled;
 
 		// Magic keywords (see modes/magic-keywords.ts): append hidden system notices after the
 		// user's message that steer this turn. User-authored prompts only — synthetic /
@@ -11587,7 +11591,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				onPromptAdmitted: onPromptQueuedAdmitted,
 				preparedInput: input,
 				promptGeneration: queueGeneration,
-				userInitiated,
+				liveActivity,
 			});
 			outcome.sessionClaimed = queued;
 			if (!queued) this.#reportDroppedPrompt(typedText, options, followUps);
@@ -11665,7 +11669,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				prependMessages: prependNotices,
 				rawText: typedText,
 				audios: options?.audios,
-				userInitiated,
+				liveActivity,
 				preprocessed: { images: normalizedImages },
 				preparedInput: input,
 				onPromptAdmitted: onPromptQueuedAdmitted,
@@ -11715,7 +11719,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			preludeMessages.push(eagerTaskPrelude);
 		}
 
-		if (userInitiated) this.#recordUserActivity();
+		if (liveActivity) this.#recordUserActivity();
 
 		// A user prompt on a kept-alive subagent (focused-session steering) starts a
 		// turn no task executor drives: observe it like an IRC wake so an accepted
@@ -13098,13 +13102,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			 * message is not queued, matching prompt()'s idle drop.
 			 */
 			promptGeneration?: number;
-			userInitiated?: boolean;
+			liveActivity?: boolean;
 		},
 	): Promise<boolean> {
 		while (this.#projectMoveInput) await this.#projectMoveInput.promise;
 		using _writer = this.#independentMoveWriter.enter();
 		const attribution = options?.attribution ?? "user";
-		const userInitiated = options?.userInitiated ?? attribution === "user";
+		const liveActivity = options?.liveActivity ?? attribution === "user";
 		// A user's steer or follow-up is the feedback a refused plan waits for.
 		if (attribution === "user" && mode !== "aside") this.#planDecisionAwaitsUser = false;
 		const timestamp = options?.timestamp;
@@ -13176,7 +13180,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 		if (mode === "aside") {
 			if (await this.#sessionGenerationChanged(sessionGeneration)) return false;
-			if (userInitiated) this.#recordUserActivity();
+			if (liveActivity) this.#recordUserActivity();
 			const records: AgentMessage[] = [...prependMessages, ...attachmentSourceNotices];
 			const userMessage: AgentMessage = {
 				role: "user",
@@ -13197,7 +13201,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#resumeStrandedIrcAsides();
 			return true;
 		}
-		if (userInitiated) this.#recordUserActivity();
+		if (liveActivity) this.#recordUserActivity();
 		// The session-agent notice rides in prependMessages (from prompt() or
 		// #expandQueuedMentions), so it arrives alongside the user message in the same turn (#14093).
 		const queued = this.#pushQueuedUserMessage(
@@ -16130,45 +16134,55 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			return this.#models.isFastModeActive() ? "active" : "off";
 		}
 		if (configuredTier !== undefined && configuredTier !== "priority") return "off";
-		if (configuredTier === undefined && !this.#autoPriorityLeaseLive(model)) return "off";
-		if (configuredTier === "priority" && !this.#models.isFastModeActive()) return "blocked";
-		if (configuredTier === undefined && this.#priorityEntitlementReason(model) !== undefined) return "blocked";
-		return this.#priorityBlockedReason(model) === undefined ? "active" : "blocked";
-	}
-
-	/**
-	 * Why priority cannot land on `model`, or `undefined` when nothing objects.
-	 * Every branch needs positive evidence: an unknown entitlement, an unfetched
-	 * usage report, or a provider that never echoes its tier all read as fine.
-	 * What the provider actually did last turn outranks the account snapshot,
-	 * which can be stale in both directions.
-	 */
-	#priorityBlockedReason(model: Model): string | undefined {
-		if (model.provider === "anthropic" && isAnthropicFastModeFallbackDisabled(this.providerSessionState, model)) {
-			return "the provider rejected fast mode for this model";
-		}
+		if (configuredTier === undefined) {
+			if (this.#autoPriorityLeaseExpiresAt(model) === undefined) return "off";
+			if (isAnthropicFastModeFallbackDisabled(this.providerSessionState, model)) return "blocked";
+		} else if (!this.#models.isFastModeActive()) return "blocked";
 		const observed = this.#priorityObserved.get(`${model.provider}/${model.id}`);
-		if (observed !== undefined) {
-			return observed ? undefined : "the provider refused priority on the last turn";
-		}
-		return this.#priorityEntitlementReason(model);
+		if (observed === false) return "blocked";
+		// A manual request can override stale evidence. The automatic lease always obeys the gate.
+		if (configuredTier === "priority" && observed) return "active";
+		return this.#priorityEntitlementReason(model) === undefined ? "active" : "blocked";
 	}
 
-	/**
-	 * Account-level reason priority is unavailable, from the usage reports the
-	 * status-line poll already fetches. `undefined` whenever no report carries an
-	 * entitlement, so the gate can only suppress a request the account is known
-	 * to be ineligible for. With several credentials on one provider a single
-	 * eligible account keeps priority armed.
-	 */
+	/** Suppress automatic priority only when every candidate has evidence against it. */
 	#priorityEntitlementReason(model: Model): string | undefined {
-		const entitlements = this.#usageReports
-			?.filter(report => report.provider === model.provider)
-			.map(report => report.priorityEntitlement)
-			.filter(entitlement => entitlement !== undefined);
-		if (!entitlements || entitlements.length === 0) return undefined;
-		if (entitlements.some(entitlement => entitlement.available)) return undefined;
-		return entitlements[0]?.reason ?? "the account is not entitled to priority processing";
+		const { provider } = model;
+		const reports = this.#usageReports;
+		if (!reports) return undefined;
+		let reason: string | undefined;
+		for (const report of reports) {
+			if (report.provider !== provider) continue;
+			if (report.priorityEntitlement?.available !== false) return undefined;
+			reason ??= report.priorityEntitlement.reason ?? "the account is not entitled to priority processing";
+		}
+		if (reason === undefined) return undefined;
+
+		const { credentials, keys, sessions } = this.#modelRegistry.authStorage;
+		const source = keys.source(provider)?.kind;
+		if (source === "runtime" || source === "config" || source === "env") {
+			// Overrides have no stored row. A report for a stored account says nothing about them.
+			if (!reports.some(report => report.provider === provider && report.metadata?.credentialId === undefined)) {
+				return undefined;
+			}
+		} else {
+			// A tier request can fall back from a subscription to an unprobed environment key.
+			if (getEnvApiKey(provider)) return undefined;
+			const rows = credentials.list(provider);
+			if (!rows.length) return undefined;
+			for (const { id, credential } of rows) {
+				if (!sessions.permits(provider, this.sessionId, id)) continue;
+				const covered = reports.some(report => {
+					if (report.provider !== provider) return false;
+					const ids = report.metadata?.credentialIds;
+					if (Array.isArray(ids)) return ids.includes(id);
+					if (report.metadata?.credentialId !== undefined) return report.metadata.credentialId === id;
+					return credential.type === "oauth" && matchesUsageAccount(report, credential);
+				});
+				if (!covered) return undefined;
+			}
+		}
+		return reason;
 	}
 
 	/** Reports whether Fast can be turned on for the active model; turning it off never depends on it. */
@@ -16279,9 +16293,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return true;
 	}
 
-	/** Toggles priority based on configured and currently realized state. */
+	/** Toggle only the selected tier or a live lease. A forced Fast SKU has no switch. */
 	toggleFastMode(): boolean {
-		const shouldEnable = !this.isFastModeEnabled() && this.fastModeState() === "off";
+		const shouldEnable = !this.isFastModeEnabled() && this.autoFastModeExpiresAt === undefined;
 		if (!this.setFastMode(shouldEnable)) return false;
 		return this.#models.isFastModeEnabled();
 	}
@@ -16291,8 +16305,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#autoFastModeSuppressed = false;
 	}
 
-	/** True while a main-session user-activity lease would supply priority for `model`. */
-	#autoPriorityLeaseLive(model: Model): boolean {
+	/** Deadline of the live Fast lease on the active model, including a blocked lease. */
+	get autoFastModeExpiresAt(): number | undefined {
+		const model = this.model;
+		if (!model || this.#models.effectiveServiceTier(model) !== undefined) return undefined;
+		return this.#autoPriorityLeaseExpiresAt(model);
+	}
+
+	#autoPriorityLeaseExpiresAt(model: Model): number | undefined {
 		if (
 			!cfgTierAutoFastMode.get(this.settings) ||
 			this.#autoFastModeSuppressed ||
@@ -16300,14 +16320,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			!serviceTierFamily(model) ||
 			!realizesPriorityServiceTier("priority", model)
 		) {
-			return false;
+			return undefined;
 		}
-		const autoFastModeActivityWindowMs = cfgTierAutoFastModeDurationMinutes.get(this.settings) * 60 * 1000;
-		return Date.now() - this.#lastUserPromptAt < autoFastModeActivityWindowMs;
+		const expiresAt = this.#lastUserPromptAt + cfgTierAutoFastModeDurationMinutes.get(this.settings) * 60_000;
+		return Date.now() < expiresAt ? expiresAt : undefined;
 	}
 
 	#resolveAutoServiceTier(model: Model): ServiceTier | undefined {
-		if (!this.#autoPriorityLeaseLive(model)) return undefined;
+		if (this.#autoPriorityLeaseExpiresAt(model) === undefined) return undefined;
 		// The lease is an optimization, so skip it when the account is known to be
 		// ineligible — no point spending a rejected round-trip per process. Only
 		// the entitlement gates here: a transient provider refusal is the
@@ -16336,12 +16356,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#priorityObserved.set(priorityKey, true);
 		}
 
-		if (
-			denied &&
-			message.provider === "anthropic" &&
-			source !== "auto" &&
-			this.serviceTierByFamily.anthropic === "priority"
-		) {
+		// The Messages encoder emits this marker only for first-party Fast, including aliases.
+		if (denied && message.api === "anthropic-messages") {
 			let recorded = false;
 			try {
 				recorded = await this.#modelRegistry.authStorage.limits.markServiceTierUnavailable(message.provider, {
@@ -16352,10 +16368,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			} catch (error) {
 				logger.warn("Failed to record a refused service tier", { provider: message.provider, error });
 			}
-			if (recorded) {
-				// Credential selection now keeps fast mode away from this account; the
-				// provider's session-wide latch would silence the accounts that offer it too.
-				clearAnthropicFastModeFallback(this.#providerSessionState);
+			// A model-wide latch would silence sibling credentials and survive the refusal cooldown.
+			if (recorded || source === "auto") clearAnthropicFastModeFallback(this.#providerSessionState);
+			if (source === "auto" || this.serviceTierByFamily.anthropic !== "priority") {
+				if (!firstDenial) return;
+				const notice =
+					source === "auto"
+						? `Auto fast mode rejected for ${priorityKey}; retried without it. Later requests can use another eligible account.`
+						: "Priority/fast mode was rejected for this request and retried without it.";
+				this.emitNotice("warning", notice, "priority");
+			} else if (recorded) {
 				this.emitNotice(
 					"warning",
 					"Fast mode was refused for the account serving this turn; retried without it. Later turns use an account or API key that offers it, else standard speed.",
@@ -16372,13 +16394,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			return;
 		}
 		if (denied && firstDenial) {
-			const retried = message.provider === "anthropic";
 			const notice =
 				source === "auto"
-					? `Auto fast mode rejected for ${priorityKey}${retried ? "; retried without it" : ""}. Other models keep auto fast mode; /fast on re-arms this one.`
-					: retried
-						? "Priority/fast mode was rejected for this request and retried without it."
-						: `Priority was not served for ${priorityKey}.`;
+					? `Auto fast mode rejected for ${priorityKey}. Other models keep auto fast mode; /fast on re-arms this one.`
+					: `Priority was not served for ${priorityKey}.`;
 			this.emitNotice("warning", notice, "priority");
 		}
 		const model = this.model;

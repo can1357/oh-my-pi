@@ -1,7 +1,9 @@
 import { describe, expect, it } from "bun:test";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
+import { streamOpenAIResponses } from "@oh-my-pi/pi-ai/providers/openai-responses";
 import { markOpenAIPriorityDowngrade } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import { bodyFetch, responsesSse } from "./helpers/tai12";
 
 function message(): AssistantMessage {
 	return {
@@ -43,6 +45,28 @@ function responsesModel<TApi extends "openai-responses" | "openai-codex-response
 }
 
 const openai = responsesModel("openai-responses", "openai", "https://api.openai.com/v1");
+
+it.each([
+	["priority", undefined, false],
+	["priority", "flex", false],
+	["default", "priority", true],
+] as const)("checks the default echo against the body after a hook replaces %s with %s", async (requested, sent, denied) => {
+	const { fetch, bodies } = bodyFetch(() => responsesSse("ok", "default"));
+	const result = await streamOpenAIResponses(
+		openai,
+		{ messages: [{ role: "user", content: "Hi", timestamp: 0 }] },
+		{
+			apiKey: "test-key",
+			preferWebsockets: false,
+			fetch,
+			serviceTier: requested,
+			onPayload: payload => ({ ...(payload as object), service_tier: sent }),
+		},
+	).result();
+	expect(result.stopReason).toBe("stop");
+	expect(bodies.map(body => body.service_tier)).toEqual([sent]);
+	expect(result.disabledFeatures?.includes("priority") ?? false).toBe(denied);
+});
 
 describe("markOpenAIPriorityDowngrade", () => {
 	it("marks a priority request served at a lower tier", () => {

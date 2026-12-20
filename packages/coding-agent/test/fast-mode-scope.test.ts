@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
+import { scheduler as eventLoop } from "node:timers/promises";
 import { Agent } from "@oh-my-pi/pi-agent-core";
 import type {
 	Api,
@@ -11,6 +12,7 @@ import type {
 	ServiceTierByFamily,
 	UsageReport,
 } from "@oh-my-pi/pi-ai";
+import { streamSimple } from "@oh-my-pi/pi-ai";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
@@ -108,6 +110,13 @@ describe("/fast targets the current model's service-tier family", () => {
 			...spec,
 		});
 	}
+	const aliased = tierModel({
+		id: claude.id,
+		api: "anthropic-messages",
+		provider: "anthropic-alias",
+		baseUrl: "https://api.anthropic.com",
+		compat: { firstPartyProvider: true },
+	});
 	const fireworks = tierModel({
 		id: "gpt-oss-120b",
 		api: "openai-completions",
@@ -264,13 +273,6 @@ describe("/fast targets the current model's service-tier family", () => {
 	});
 
 	it("keeps Fast on an Anthropic-compatible host whose compat marks it first-party", async () => {
-		const aliased = tierModel({
-			id: "claude-sonnet-4-5",
-			api: "anthropic-messages",
-			provider: "anthropic-alias",
-			baseUrl: "https://api.anthropic.com",
-			compat: { firstPartyProvider: true },
-		});
 		expect(supportedModelSpeeds(aliased)).toContain("fast");
 		const session = await createSessionForModel(aliased);
 		expect(session.isFastModeSupported()).toBe(true);
@@ -294,6 +296,7 @@ describe("/fast targets the current model's service-tier family", () => {
 		});
 		const session = await createSessionForModel(forced);
 		expect(supportedModelSpeeds(forced)).not.toContain("fast");
+		expect((await runCommand(session, "/fast")).result).toMatchObject({ failed: true });
 		expect(session.isFastModeSupported()).toBe(false);
 		expect(session.setFastMode(true)).toBe(false);
 		expect(session.serviceTierByFamily).toEqual({});
@@ -662,6 +665,83 @@ describe("/fast targets the current model's service-tier family", () => {
 			expect(session.agent.serviceTierResolver?.(model)).toBeUndefined();
 		});
 
+		it.each([
+			{ model: claude, auto: true },
+			{ model: aliased, auto: false },
+		])("retries a refusal on $model.provider and sends Fast on a sibling credential", async ({ model, auto }) => {
+			let now = Date.now();
+			vi.spyOn(Date, "now").mockImplementation(() => now);
+			const { provider } = model;
+			const speeds: unknown[] = [];
+			const live: AgentSession = await createSessionForModel(
+				model,
+				Settings.isolated({ "tier.autoFastMode": auto, "compaction.enabled": false, "retry.enabled": false }),
+				(target, context, options) =>
+					streamSimple(target, context, {
+						...options,
+						apiKey: modelRegistry.resolver(target, live.sessionId),
+						fetch: async (_url, init) => {
+							speeds.push(JSON.parse(String(init?.body)).speed);
+							if (speeds.length === 1) {
+								return Response.json(
+									{
+										type: "error",
+										error: {
+											type: "invalid_request_error",
+											message: "This model does not support the `speed` parameter.",
+										},
+									},
+									{ status: 400 },
+								);
+							}
+							const events = [
+								{
+									type: "message_start",
+									message: { id: `msg_${speeds.length}`, usage: { input_tokens: 10, output_tokens: 0 } },
+								},
+								{ type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
+								{ type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "ok" } },
+								{ type: "content_block_stop", index: 0 },
+								{ type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 1 } },
+								{ type: "message_stop" },
+							];
+							const body = events.map(event => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join("");
+							return new Response(body, { headers: { "content-type": "text/event-stream" } });
+						},
+					}),
+			);
+			authStorage.keys.removeRuntime(provider);
+			await authStorage.credentials.set(provider, [
+				{ type: "api_key", key: "sk-ant-test-one", source: "login" },
+				{ type: "api_key", key: "sk-ant-test-two", source: "login" },
+			]);
+			if (!auto) expect(live.setFastMode(true)).toBe(true);
+			await live.prompt("First request");
+			await live.waitForIdle();
+			expect(speeds).toEqual(["fast", undefined]);
+			expect(live.fastModeState()).toBe("blocked");
+			await live.prompt("Second request");
+			await live.waitForIdle();
+			expect(speeds).toEqual(["fast", undefined, "fast"]);
+			const replies = live.messages.filter(message => message.role === "assistant");
+			expect(replies[0].credentialId).toBeDefined();
+			expect(replies[1].credentialId).toBeDefined();
+			expect(replies[1].credentialId).not.toBe(replies[0].credentialId);
+			expect(live.fastModeState()).toBe("active");
+			expect(live.serviceTierByFamily.anthropic).toBe(auto ? undefined : "priority");
+
+			if (auto) {
+				now += 20 * 60_000;
+				live.scheduledPrompts.add("Unattended turn", now);
+				live.scheduledPrompts.start();
+				while (live.scheduledPrompts.prompts.length) await eventLoop.yield();
+				await live.waitForIdle();
+				expect(speeds).toEqual(["fast", undefined, "fast", undefined]);
+				expect(live.fastModeState()).toBe("off");
+				expect(live.messages.filter(message => message.role === "user")).toHaveLength(3);
+			}
+		});
+
 		it("warns once when the provider refuses an activity-lease priority request", async () => {
 			const model = getBundledModel("anthropic", "claude-sonnet-4-5");
 			if (!model) throw new Error("Expected bundled claude-sonnet-4-5 model to exist");
@@ -715,7 +795,7 @@ describe("/fast targets the current model's service-tier family", () => {
 			await session.waitForIdle();
 
 			expect(notices).toEqual([
-				`Auto fast mode rejected for ${model.provider}/${model.id}; retried without it. Other models keep auto fast mode; /fast on re-arms this one.`,
+				`Auto fast mode rejected for ${model.provider}/${model.id}; retried without it. Later requests can use another eligible account.`,
 			]);
 			// The lease is per-request, so the family map stays untouched and every
 			// other model keeps its own lease.
@@ -884,6 +964,38 @@ describe("/fast targets the current model's service-tier family", () => {
 			await session.fetchUsageReports();
 			return { model, session, sentTiers };
 		}
+
+		it("keeps priority available until every stored credential reports ineligibility", async () => {
+			const model = aliased;
+			const mock = createMockModel({ responses: Array.from({ length: 3 }, () => ({ content: ["Done"] })) });
+			const live = await createSessionForModel(
+				model,
+				Settings.isolated({ "tier.autoFastMode": true, "compaction.enabled": false }),
+				mock.stream,
+			);
+			const { provider } = model;
+			authStorage.keys.removeRuntime(provider);
+			await authStorage.credentials.set(provider, [
+				{ type: "api_key", key: "sk-ant-test-one" },
+				{ type: "api_key", key: "sk-ant-test-two" },
+			]);
+			const [first, second] = authStorage.credentials.list(provider);
+			const reports: UsageReport[] = [{ ...creditlessReport(), provider, metadata: { credentialId: first.id } }];
+			vi.spyOn(authStorage.usage, "reports").mockImplementation(async () => [...reports]);
+			await live.fetchUsageReports();
+			await live.prompt("Second report missing");
+			await live.waitForIdle();
+			reports.push({ provider, limits: [], fetchedAt: Date.now(), metadata: { credentialId: second.id } });
+			await live.fetchUsageReports();
+			await live.prompt("Second entitlement unknown");
+			await live.waitForIdle();
+			reports[1].priorityEntitlement = { available: false };
+			await live.fetchUsageReports();
+			await live.prompt("Both accounts ineligible");
+			await live.waitForIdle();
+			expect(mock.calls.map(call => call.options?.serviceTier)).toEqual(["priority", "priority", undefined]);
+			expect(live.fastModeState()).toBe("blocked");
+		});
 
 		it("skips the auto lease when the account cannot use priority", async () => {
 			const { session, sentTiers } = await createEntitlementSession();

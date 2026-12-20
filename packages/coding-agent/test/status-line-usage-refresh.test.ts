@@ -179,6 +179,35 @@ describe("status line usage refresh", () => {
 		resetSettingsForTest();
 	});
 
+	it("updates Fast after a usage poll and at lease expiry without a clock segment", async () => {
+		const expiresAt = Date.now() + 60_000;
+		let entitled = true;
+		const view = session(
+			async () => {
+				entitled = false;
+				return [claudeReport(10, { priorityEntitlement: { available: false } })];
+			},
+			"anthropic",
+			{
+				effectiveServiceTier: () => undefined,
+				fastModeState: () => (Date.now() >= expiresAt ? "off" : entitled ? "active" : "blocked"),
+			},
+		);
+		Object.defineProperty(view, "autoFastModeExpiresAt", {
+			get: () => (Date.now() < expiresAt ? expiresAt : undefined),
+		});
+		const line = statusLine(view, USAGE_ONLY);
+		observe(line);
+		expect(line.facts().fastTier).toBe("priority");
+		vi.advanceTimersByTime(FETCH_DELAY_MS);
+		await flushStatus();
+		expect(line.facts().fastBlocked).toBe(true);
+		vi.advanceTimersByTime(60_000 - FETCH_DELAY_MS);
+		await flushStatus();
+		expect(line.facts().fastBlocked).toBeUndefined();
+		expect(line.facts().fastTier).toBeUndefined();
+	});
+
 	it("fetches usage only after the post-paint delay, never after disposal", async () => {
 		let calls = 0;
 		const line = statusLine(

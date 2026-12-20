@@ -1344,7 +1344,7 @@ const streamOpenAIResponsesOnce = (
 						nativeOutputItems.push(item as unknown as Record<string, unknown>);
 					},
 					onCompleted,
-					requestServiceTier: options?.serviceTier,
+					requestServiceTier: activeRequestParams?.service_tier ?? undefined,
 					toolNamesByWire: wireToolNames,
 					tools: context.tools,
 				});
