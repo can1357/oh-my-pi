@@ -332,6 +332,7 @@ import {
 	cfgDisplayCacheMissMarker,
 	cfgDisplayCollapseCompacted,
 	cfgDisplayPinnedAgents,
+	cfgDisplayRequestStatusDelaySeconds,
 	cfgDisplayShellVisualization,
 	cfgDisplayStepSummaries,
 	cfgDisplayUsageEnabled,
@@ -578,6 +579,7 @@ const cfgLiveUiSettings = combine({
 	"display.stepSummaries": cfgDisplayStepSummaries,
 	"display.usage.enabled": cfgDisplayUsageEnabled,
 	"display.usage.items": cfgDisplayUsageItems,
+	"display.requestStatusDelaySeconds": cfgDisplayRequestStatusDelaySeconds,
 	"tui.colorfulMarkdown": cfgTuiColorfulMarkdown,
 	"tui.showLinkUrl": cfgTuiShowLinkUrl,
 	"tui.renderMermaid": cfgTuiRenderMermaid,
@@ -853,6 +855,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		mcpMarkdown: signal(false),
 		readPreview: signal(true),
 		usageItems: signal<ReadonlySet<UsageItem>>(new Set(DEFAULT_USAGE_ITEMS)),
+		requestDelayMs: signal(cfgDisplayRequestStatusDelaySeconds.default * 1000),
 	};
 
 	isInitialized = false;
@@ -3825,6 +3828,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		display.mcpMarkdown.set(cfgMcpRenderMarkdownResults.get(this.settings));
 		display.readPreview.set(cfgReadToolResultPreview.get(this.settings));
 		display.usageItems.set(usageItems(this.settings));
+		display.requestDelayMs.set(cfgDisplayRequestStatusDelaySeconds.get(this.settings) * 1000);
 		setMarkdownLook({
 			colorful: cfgTuiColorfulMarkdown.get(this.settings),
 			mermaid: cfgTuiRenderMermaid.get(this.settings),
@@ -3894,7 +3898,15 @@ export class InteractiveMode implements InteractiveModeContext {
 			this.toolOutputExpanded = false;
 			resetDisplay = true;
 		}
-		if (any("terminal.showImages", "display.shellVisualization", "display.usage.enabled", "display.usage.items")) {
+		if (
+			any(
+				"terminal.showImages",
+				"display.shellVisualization",
+				"display.usage.enabled",
+				"display.usage.items",
+				"display.requestStatusDelaySeconds",
+			)
+		) {
 			this.#syncTranscriptDisplaySettings();
 		}
 		if (any("tui.autoGraph")) {
@@ -4785,8 +4797,9 @@ export class InteractiveMode implements InteractiveModeContext {
 			// The initial active tool set never includes "goal": re-add it for this goal.
 			if (restored?.goal) {
 				const enabledTools = this.session.getEnabledToolNames();
-				if (!enabledTools.includes("goal")) this.#goalToolAddedByMode = true;
-				await this.session.setActiveToolsByName([...new Set([...enabledTools, "goal"])]);
+				const added = !enabledTools.includes("goal");
+				if (added) this.#goalToolAddedByMode = true;
+				await this.session.setActiveToolsByName([...new Set([...enabledTools, "goal"])], { modeSwitch: added });
 			}
 			this.#updateGoalModeStatus();
 			return;
@@ -5025,7 +5038,7 @@ export class InteractiveMode implements InteractiveModeContext {
 						objective: options.objective ?? "",
 						tokenBudget: options.tokenBudget,
 					});
-			await this.session.setActiveToolsByName(goalTools);
+			await this.session.setActiveToolsByName(goalTools, { modeSwitch: !enabledTools.includes("goal") });
 		} catch (error) {
 			this.#goalToolAddedByMode = ownedGoalTool;
 			// The journaled goal must not stay active without its tool, or every later entry is refused.
@@ -6009,10 +6022,11 @@ export class InteractiveMode implements InteractiveModeContext {
 			}
 
 			// Expose the goal tool so the interview can end with `goal create`; exit drops only the tool this added.
+			// A mode switch: the kickoff request must declare it even while the prompt cache is warm.
 			const enabledTools = this.session.getEnabledToolNames();
 			if (!enabledTools.includes("goal")) {
 				this.#goalToolAddedByMode = true;
-				await this.session.setActiveToolsByName([...enabledTools, "goal"]);
+				await this.session.setActiveToolsByName([...enabledTools, "goal"], { modeSwitch: true });
 			}
 			this.#guidedGoalInterviewActive = true;
 

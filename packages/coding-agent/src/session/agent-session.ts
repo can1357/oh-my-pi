@@ -726,6 +726,7 @@ import {
 	cfgPrewalkInto,
 	cfgProvidersCacheWarming,
 	cfgProvidersCacheRetention,
+	configuredCacheRetention,
 	cfgRetryModelFallback,
 	cfgRetryUsageAwareFallback,
 	cfgSampling,
@@ -7762,10 +7763,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// A copy: `/clear` truncates the live array in place, which an alias would follow.
 		const armMessages = this.messages.slice();
 		const armRevision = historyRevision(armMessages, armMessages.length);
-		const retentionSetting = cfgProvidersCacheRetention.get(this.settings);
 		const warmingOptions = {
 			...options,
-			cacheRetention: options.cacheRetention ?? (retentionSetting === "auto" ? undefined : retentionSetting),
+			cacheRetention: options.cacheRetention ?? configuredCacheRetention(this.settings),
 		};
 		const armShape = this.#promptCacheShape(model);
 		const dispatched = warmer.start({ model, context, options: warmingOptions }, () =>
@@ -7884,11 +7884,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			fallback?.type === "fallback" ? fallback.from.model : reply.model,
 		);
 		if (!model) return undefined;
-		const retention = cfgProvidersCacheRetention.get(this.settings);
 		const isOAuth = model.api === "anthropic-messages" && this.#modelRegistry.isUsingOAuth(model);
 		const requestedTier = resolvePromptCacheTier(
 			model,
-			{ cacheRetention: retention === "auto" ? undefined : retention },
+			{ cacheRetention: configuredCacheRetention(this.settings) },
 			isOAuth,
 		);
 		// A reply that used the cache wrote some tier even when the next request asks for none; a provider
@@ -8242,8 +8241,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/**
 	 * A forced head-fold event: every model's head may fold at its next use, and the current one
 	 * re-renders now, even while the cache is warm. For {@link foldHead}, memory clear, mental-model reload,
-	 * compaction, account failover and `security.enabled`; plan/vibe mode changes bump the sequence
-	 * directly and fold at the next reconcile.
+	 * compaction, account failover and `security.enabled`; plan/vibe mode changes and mode-switch tool
+	 * activations (`setActiveToolsByName`) bump the sequence directly and fold at the next reconcile.
 	 */
 	async forceHeadFold(): Promise<void> {
 		this.#forceHeadEvent();
@@ -9796,8 +9795,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return refresh;
 	}
 
-	/** Selects enabled tools, ignoring names absent from the registry. */
-	setActiveToolsByName(toolNames: string[]): Promise<void> {
+	/**
+	 * Selects enabled tools, ignoring names absent from the registry. `modeSwitch` marks a mode change
+	 * (goal mode, the `/guided-goal` interview) whose tools the next request must declare: like entering
+	 * plan or vibe mode it is a forced event, so the head folds even while the prompt cache is warm.
+	 */
+	setActiveToolsByName(toolNames: string[], options?: { modeSwitch?: boolean }): Promise<void> {
+		if (options?.modeSwitch) this.#forceHeadEvent();
 		return this.#tools.setActiveToolsByName(toolNames);
 	}
 
