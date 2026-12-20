@@ -1543,6 +1543,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * an explicit request that came after that refusal carries them.
 	 */
 	#heldNextTurnMessages = new WeakMap<CustomMessage, number>();
+	/**
+	 * Resets that dropped the pending next-turn messages for a new or edited transcript. A held next-turn message a
+	 * request took before such a reset is dropped with them, not put back, when that request is not accepted
+	 * ({@link #takeHeldAdditions}).
+	 */
+	#nextTurnResets = 0;
 	/** Rows kept out of context that arrived while a run was live; drawn and saved once it ends or the next prompt starts. */
 	#pendingExcludedRows: CustomMessage[] = [];
 	#scheduledHiddenNextTurnGenerationValue: number | undefined = undefined;
@@ -1555,6 +1561,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	set #pendingNextTurnMessages(messages: CustomMessage[]) {
 		this.#pendingNextTurnMessagesValue = messages;
 		this.#wakeQueueDrainWaiters();
+	}
+
+	/** Drop the pending next-turn messages: they belong to the transcript a reset replaces. */
+	#dropPendingNextTurnMessages(): void {
+		this.#pendingNextTurnMessages = [];
+		this.#nextTurnResets++;
 	}
 
 	get #scheduledHiddenNextTurnGeneration(): number | undefined {
@@ -9103,28 +9115,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#scheduleRunCheck();
 	}
 
-	/**
-	 * Ends the run still open when a branch or tree navigation replaces its transcript, before the reset, as a new
-	 * session or a switch does: nothing that run sends later (a late provider start, a retry) reaches the new
-	 * transcript, and the queued input its abort puts back stays queued. The session answers no agent event until
-	 * `reconnect` or disposal, so the abort's own drain starts nothing on the transcript being replaced.
-	 */
-	async #endRunBeforeReset(): Promise<(Disposable & { reconnect(): void }) | undefined> {
-		if (!this.isStreaming && !this.#runActive) return undefined;
-		const disconnectGeneration = this.#disconnectFromAgent();
-		const reconnect = () => this.#reconnectToAgent(disconnectGeneration);
-		try {
-			await this.abort({ goalReason: "internal" });
-		} catch (error) {
-			reconnect();
-			throw error;
-		}
-		// The run's `agent_end` went unanswered: nothing can resume a run whose transcript is being replaced.
-		if (this.#runActive) this.#closeRun();
-		for (const [message, notice] of this.#pendingNotices) if (notice.run) this.#settlePendingNotice(message);
-		return { reconnect, [Symbol.dispose]: reconnect };
-	}
-
 	#activeProviderSessionId(sessionId?: string): string {
 		return this.#freshProviderSessionId ?? this.#providerSessionId ?? sessionId ?? this.sessionManager.getSessionId();
 	}
@@ -9844,7 +9834,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// its record instead of landing here (mirrors newSession()).
 		this.#sessionGeneration++;
 		this.#irc.drainIdleWakes();
-		this.#pendingNextTurnMessages = [];
+		this.#dropPendingNextTurnMessages();
 		this.#pendingExcludedRows = [];
 		this.#experimentalContextNotesReminder = undefined;
 		this.#scheduledHiddenNextTurnGeneration = undefined;
@@ -10127,17 +10117,20 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * additions to the request about to carry the explicit item stamped at `generation`: its batch's or its prompt's own
 	 * messages, after that item. Input can stay held after the hold ended (held while the request that ended it waited
 	 * for its provider), so this takes whether or not a refusal is still in force. The transcript records them only if
-	 * the request is accepted; otherwise {@link #holdCarryAgain} puts each back where it was held, as it was.
+	 * the request is accepted; otherwise {@link #holdCarryAgain} puts each back where it was held, as it was, except a
+	 * next-turn message whose pending list a reset dropped since ({@link #dropPendingNextTurnMessages}): it goes with them.
 	 */
 	#takeHeldAdditions(generation: number): AgentMessage[] {
 		const additions: AgentMessage[] = [];
 		const before = this.#pendingNextTurnMessages;
+		const resets = this.#nextTurnResets;
 		for (const [message, heldUnder] of this.#heldNextTurnMarks()) {
 			if (heldUnder > generation) continue;
 			this.#pendingNextTurnMessages = this.#pendingNextTurnMessages.filter(pending => pending !== message);
 			this.#heldNextTurnMessages.delete(message);
 			this.#addHeld(message, {
 				restore: () => {
+					if (this.#nextTurnResets !== resets) return;
 					this.#pendingNextTurnMessages = restoreHeldAt(this.#pendingNextTurnMessages, before, message);
 					this.#heldNextTurnMessages.set(message, heldUnder);
 				},
@@ -16864,7 +16857,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// while nothing can start a continuation, and invalidate deliveries still in preparation.
 			this.#sessionGeneration++;
 			this.#irc.clearPending();
-			this.#pendingNextTurnMessages = [];
+			this.#dropPendingNextTurnMessages();
 			this.#scheduledHiddenNextTurnGeneration = undefined;
 			this.#releaseQueuedTtsrReservations();
 			this.agent.clearAllQueues();
@@ -17142,7 +17135,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			} catch (error) {
 				logger.warn("Failed to reset the memory context for the new session", { error });
 			}
-			this.#pendingNextTurnMessages = [];
+			this.#dropPendingNextTurnMessages();
 			this.#pendingExcludedRows = [];
 			// The abort above may have skipped the loop's final aside poll (issue: stranded
 			// asides survive an aborted turn by design so a resumed session can still see
@@ -19482,6 +19475,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const previousSteeringMessages = [...this.agent.peekSteeringQueue()];
 		const previousFollowUpMessages = [...this.agent.peekFollowUpQueue()];
 		const previousPendingNextTurnMessages = [...this.#pendingNextTurnMessages];
+		const previousNextTurnResets = this.#nextTurnResets;
 		const previousScheduledHiddenNextTurnGeneration = this.#scheduledHiddenNextTurnGeneration;
 		const previousQueuedMessageDrainHold = this.#queuedMessageDrainHold;
 		const previousUsagePreflightReadyForNextModelCall = this.#usagePreflightReadyForNextModelCall;
@@ -19531,7 +19525,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const generationSettled = Promise.withResolvers<void>();
 		const previousSessionGenerationSettled = this.#sessionGenerationSettled;
 		this.#sessionGenerationSettled = generationSettled.promise;
-		this.#pendingNextTurnMessages = [];
+		this.#dropPendingNextTurnMessages();
 		this.#pendingExcludedRows = [];
 		this.#scheduledHiddenNextTurnGeneration = undefined;
 		this.#allowQueuedMessageDrainRetry();
@@ -19837,6 +19831,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			generationSettled.resolve();
 			this.#sessionGenerationSettled = previousSessionGenerationSettled;
 			this.#pendingNextTurnMessages = previousPendingNextTurnMessages;
+			this.#nextTurnResets = previousNextTurnResets;
 			this.#scheduledHiddenNextTurnGeneration = previousScheduledHiddenNextTurnGeneration;
 			if (
 				previousQueuedMessageDrainHold &&
@@ -20029,7 +20024,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// A turn or user command may have started while the hook awaited.
 			if (requireIdleFor) this.#assertIdleForSnapshot(requireIdleFor);
 		}
-		using runEnded = await this.#endRunBeforeReset();
 
 		await this.#bash.flushPending();
 		this.#flushExcludedRows();
@@ -20041,7 +20035,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (requireIdleFor) this.#assertIdleForSnapshot(requireIdleFor);
 
 		// Clear pending messages (bound to old session state)
-		this.#pendingNextTurnMessages = [];
+		this.#dropPendingNextTurnMessages();
 		this.#pendingExcludedRows = [];
 		this.#scheduledHiddenNextTurnGeneration = undefined;
 		this.#allowQueuedMessageDrainRetry();
@@ -20128,7 +20122,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.#advisors.resetSessionState();
 				this.#closeCodexProviderSessionsForHistoryRewrite();
 			}
-			runEnded?.reconnect();
 
 			this.#advisors.reattachRecorderFeeds();
 			advisorRecordersDetached = false;
@@ -20192,7 +20185,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		);
 		this.#assertIdleForSnapshot("branch /btw");
 
-		this.#pendingNextTurnMessages = [];
+		this.#dropPendingNextTurnMessages();
 		this.#pendingExcludedRows = [];
 		this.#scheduledHiddenNextTurnGeneration = undefined;
 		this.#releaseQueuedTtsrReservations();
@@ -20528,7 +20521,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 		// A run admitted during the hook or summary awaits would keep writing into the branch the leaf leaves.
 		if (options.requireIdle) this.#assertIdleForSnapshot("navigate the session tree");
-		using runEnded = await this.#endRunBeforeReset();
 
 		// All cancellation/no-op exits are behind us. Invalidate prompt setup
 		// admitted on the abandoned branch before committing any tree changes.
@@ -20639,7 +20631,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#todo.syncFromBranch();
 		this.#syncBranchRegistries();
 		this.#closeCodexProviderSessionsForHistoryRewrite();
-		runEnded?.reconnect();
 
 		this.#branchSummaryAbortController = undefined;
 

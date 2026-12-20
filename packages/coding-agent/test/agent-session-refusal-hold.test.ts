@@ -18,7 +18,6 @@ import type {
 	ToolCall,
 } from "@oh-my-pi/pi-ai";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
-import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { CustomTool } from "@oh-my-pi/pi-coding-agent/extensibility/custom-tools/types";
@@ -1260,9 +1259,9 @@ describe("transcript resets", () => {
 		});
 	});
 
-	// Failure mode: a tree navigation while the person's run streams drops the follow-up the person queued in that run,
-	// sends it with the branch the navigation left, or sends it twice.
-	it("keeps the person's queued follow-up across a tree navigation and sends it once", async () => {
+	// Failure mode: a tree navigation while the person's run streams stops that run, so its prompt never completes and
+	// the follow-up the person queued in it waits for another request; or the follow-up is dropped or sent twice.
+	it("leaves the person's run streaming across a tree navigation and sends its queued follow-up once", async () => {
 		const started = Promise.withResolvers<void>();
 		const release = Promise.withResolvers<void>();
 		const streamsUntilReleased: Turn = async (stream, call) => {
@@ -1279,22 +1278,20 @@ describe("transcript resets", () => {
 		const h = startSession([answer, answer, streamsUntilReleased, answer], { sessionManager: "persisted" });
 		await explicit(h.s, EARLIER);
 		await explicit(h.s, BRANCH_A);
-		const running = h.s.prompt(FIRST, PERSON).catch(() => undefined);
+		const running = h.s.prompt(FIRST, PERSON);
 		await started.promise;
 		await h.s.followUp(EXPLICIT, undefined, PERSON);
+		const from = h.provider.requests.length;
 
 		await h.s.navigateTree(userEntryId(h.s, BRANCH_A), {});
-		const from = h.provider.requests.length;
 		release.resolve();
 		await running;
 		await h.s.waitForIdle();
-		expect(h.s.getQueuedMessages().followUp.filter(value => value.includes(EXPLICIT))).toHaveLength(1);
-		await explicit(h.s, NEXT);
 
 		const sent = h.provider.requests.slice(from);
-		expectCarriesNone(sent, [BRANCH_A, FIRST]);
+		expect(sent.filter(request => newInput(request).includes(EXPLICIT))).toHaveLength(1);
+		expect(h.s.getQueuedMessages().followUp.filter(value => value.includes(EXPLICIT))).toHaveLength(0);
 		expect(JSON.stringify(h.s.messages).split(EXPLICIT).length - 1).toBe(1);
-		expect(sent.some(request => newInput(request).includes(EXPLICIT))).toBe(true);
 	});
 
 	// Failure mode: a yield notice the person's refused request carried comes back as ordinary queued input, so a new
@@ -3251,83 +3248,133 @@ describe("request settlement and provider history", () => {
 	});
 
 	const LATE_REPLY = "Reply the provider started only after the reset";
-
-	// Failure mode: a branch or tree navigation while the person's follow-up waits for its provider start leaves that
-	// request open; once the provider starts it, the reply and what the request carried land in the new transcript, the
-	// old run sends the discarded transcript again, or the follow-up the reset kept never goes out again.
-	it.each<{ name: string; reset: (s: AgentSession) => Promise<unknown> }>([
+	const RESETS_DURING_RUN: Array<{ name: string; reset: (s: AgentSession) => Promise<unknown> }> = [
 		{ name: "a branch from an earlier prompt", reset: s => s.branch(userEntryId(s, EARLIER)) },
 		{ name: "a tree navigation to an earlier prompt", reset: s => s.navigateTree(userEntryId(s, EARLIER), {}) },
-	])("counts nothing for a request whose provider starts only after $name", async row => {
-		const written = Promise.withResolvers<void>();
-		const release = Promise.withResolvers<void>();
-		const startsLate: Turn = async stream => {
+	];
+
+	/**
+	 * Signals `written` once the request reaches the provider, then plays `outcome`: the provider starts it and answers
+	 * with {@link LATE_REPLY}, or refuses it. An abort of the run ends it first.
+	 */
+	const waitsAtProvider =
+		(written: PromiseWithResolvers<void>, outcome: Promise<"answer" | "refuse">): Turn =>
+		async (stream, call) => {
 			written.resolve();
-			await release.promise;
-			const message = text(LATE_REPLY);
-			stream.push({ type: "start", partial: message });
-			stream.push({ type: "done", reason: "stop", message });
+			const aborted = Promise.withResolvers<"aborted">();
+			call.options?.signal?.addEventListener("abort", () => aborted.resolve("aborted"), { once: true });
+			const result = await Promise.race([outcome, aborted.promise]);
+			if (result === "aborted") {
+				stream.push({ type: "error", reason: "aborted", error: text("", "aborted") });
+			} else if (result === "refuse") {
+				refuse(stream, call);
+			} else {
+				const message = text(LATE_REPLY);
+				stream.push({ type: "start", partial: message });
+				stream.push({ type: "done", reason: "stop", message });
+			}
 		};
-		const h = startSession([answer, refuse, startsLate, answer], { sessionManager: "persisted" });
+
+	/** The person's follow-up after a refusal, carrying held input, whose request reached the provider and waits there. */
+	async function carrierAtProvider(
+		outcome: Promise<"answer" | "refuse">,
+		heldNextTurn: boolean,
+	): Promise<{ h: Harness; from: number }> {
+		const written = Promise.withResolvers<void>();
+		const h = startSession([answer, refuse, waitsAtProvider(written, outcome), answer], {
+			sessionManager: "persisted",
+		});
 		await explicit(h.s, EARLIER);
 		await refusedRun(h);
-		await holdInput(h.s, false);
+		await holdInput(h.s, heldNextTurn);
 		await h.s.followUp(EXPLICIT, undefined, PERSON);
 		await written.promise;
+		return { h, from: h.provider.requests.length - 1 };
+	}
+
+	// Failure mode: a branch or tree navigation while the person's follow-up waits for its provider start stops that
+	// request, so its reply and what it carried never reach the transcript; another request goes out before it; or the
+	// hold outlives the explicit request that ended it, or its held input is sent again.
+	it.each(RESETS_DURING_RUN)(
+		"settles a request whose provider starts only after $name with what it carried",
+		async row => {
+			const outcome = Promise.withResolvers<"answer" | "refuse">();
+			const { h, from } = await carrierAtProvider(outcome.promise, false);
+
+			await row.reset(h.s);
+			expect(h.provider.requests).toHaveLength(from + 1);
+			outcome.resolve("answer");
+			await h.s.waitForIdle();
+
+			expect(behind(h.provider.requests[from], EXPLICIT, [HELD_USER_TEXT, MCP_MARKER])).toEqual({
+				counts: [1, 1, 1],
+				behind: true,
+			});
+			const transcript = JSON.stringify(h.s.messages);
+			expect(
+				[EXPLICIT, HELD_USER_TEXT, MCP_MARKER, LATE_REPLY].map(value => transcript.split(value).length - 1),
+			).toEqual([1, 1, 1, 1]);
+			expect(await h.s.prompt(AUTOMATIC)).toBe(true);
+			await h.s.waitForIdle();
+			const sent = h.provider.requests.slice(from + 1);
+			expect(sent).toHaveLength(1);
+			expect([EXPLICIT, HELD_USER_TEXT, MCP_MARKER].map(value => occurrences(sent[0], value))).toEqual([1, 1, 1]);
+			expect(newInput(sent[0])).toContain(AUTOMATIC);
+			expect([EXPLICIT, HELD_USER_TEXT, MCP_MARKER].some(value => newInput(sent[0]).includes(value))).toBe(false);
+		},
+	);
+
+	// Failure mode: a branch or tree navigation while the person's follow-up waits for its provider start stops that
+	// request without settling what it took from the hold: a held notice or held next-turn context is never sent or
+	// recorded, or held text and the follow-up go out twice.
+	it.each(RESETS_DURING_RUN)(
+		"sends each held item a waiting request took exactly once, behind its explicit item, across $name",
+		async row => {
+			const outcome = Promise.withResolvers<"answer" | "refuse">();
+			const { h, from } = await carrierAtProvider(outcome.promise, true);
+
+			await row.reset(h.s);
+			outcome.resolve("answer");
+			await h.s.waitForIdle();
+			await explicit(h.s, NEXT);
+
+			const sent = h.provider.requests.slice(from);
+			const items = [EXPLICIT, ...HELD];
+			expect(items.map(value => sent.filter(request => newInput(request).includes(value)).length)).toEqual([
+				1, 1, 1, 1,
+			]);
+			expect(behind(sent[0], EXPLICIT, HELD).behind).toBe(true);
+			const transcript = JSON.stringify(h.s.messages);
+			expect(items.map(value => transcript.split(value).length - 1)).toEqual([1, 1, 1, 1]);
+		},
+	);
+
+	// Failure mode: a request the provider refuses after a branch or tree navigation loses what it took from the hold,
+	// lets automatic work run before the person's next request, or puts back next-turn context that the branch dropped
+	// with the old session's pending messages.
+	it.each([
+		{ ...RESETS_DURING_RUN[0], carried: [HELD_USER_TEXT, MCP_MARKER], dropped: [HELD_NEXT_TURN] },
+		{ ...RESETS_DURING_RUN[1], carried: [HELD_USER_TEXT, MCP_MARKER, HELD_NEXT_TURN], dropped: [] },
+	])("holds again what a request refused after $name took, except next-turn context the reset dropped", async row => {
+		const outcome = Promise.withResolvers<"answer" | "refuse">();
+		const { h } = await carrierAtProvider(outcome.promise, true);
 
 		await row.reset(h.s);
-		const from = h.provider.requests.length;
-		release.resolve();
+		outcome.resolve("refuse");
 		await h.s.waitForIdle();
+		const from = h.provider.requests.length;
+		expect(await h.s.prompt(AUTOMATIC)).toBe(false);
+		await h.s.waitForIdle();
+		expect(h.provider.requests).toHaveLength(from);
 		await explicit(h.s, NEXT);
 
 		const sent = h.provider.requests.slice(from);
-		expectCarriesNone(sent, [LATE_REPLY, EARLIER, FIRST]);
-		const transcript = JSON.stringify(h.s.messages);
-		expect([LATE_REPLY, EXPLICIT].map(value => transcript.split(value).length - 1)).toEqual([0, 1]);
-		expect(sent.some(request => newInput(request).includes(EXPLICIT))).toBe(true);
-	});
-
-	const HARMONY_LEAK = "<|channel|>analysis ";
-	const RETRY_REPLY = "Reply to the request the run sent again";
-
-	// Failure mode: a branch while a response streams leaves its run open, and the run's Harmony retry sends the
-	// discarded transcript to the provider again and records what comes back in the new transcript.
-	it("sends nothing from the discarded transcript when a run's Harmony retry follows a branch", async () => {
-		const started = Promise.withResolvers<void>();
-		const leakNow = Promise.withResolvers<void>();
-		const leaks: Turn = async stream => {
-			stream.push({ type: "start", partial: text("") });
-			started.resolve();
-			await leakNow.promise;
-			stream.push({ type: "text_delta", contentIndex: 0, delta: HARMONY_LEAK, partial: text(HARMONY_LEAK) });
-			stream.push({ type: "done", reason: "stop", message: text(`${HARMONY_LEAK}more`) });
-		};
-		const retried: Turn = stream => {
-			const message = text(RETRY_REPLY);
-			stream.push({ type: "start", partial: message });
-			stream.push({ type: "done", reason: "stop", message });
-		};
-		const h = startSession([answer, leaks, retried], {
-			sessionManager: "persisted",
-			model: getBundledModel("openai-codex", "gpt-5.6-sol")!,
-		});
-		await explicit(h.s, EARLIER);
-		const prompting = h.s.prompt(FIRST, PERSON);
-		await started.promise;
-
-		await h.s.branch(userEntryId(h.s, EARLIER));
-		const from = h.provider.requests.length;
-		leakNow.resolve();
-		await prompting.catch(() => undefined);
-		await h.s.waitForIdle();
-
-		expectCarriesNone(h.provider.requests.slice(from), [EARLIER]);
-		const transcript = JSON.stringify(h.s.messages);
-		expect({ leak: transcript.includes(HARMONY_LEAK.trim()), retry: transcript.includes(RETRY_REPLY) }).toEqual({
-			leak: false,
-			retry: false,
-		});
+		const items = [...row.carried, EXPLICIT];
+		expect(items.map(value => sent.filter(request => newInput(request).includes(value)).length)).toEqual(
+			items.map(() => 1),
+		);
+		expect(behind(sent[0], NEXT, items)).toEqual({ counts: [1, ...items.map(() => 1)], behind: true });
+		expectCarriesNone(sent, row.dropped);
 	});
 
 	const LATE_TEXT = "User text an extension sent while the request waited at the hold gate";

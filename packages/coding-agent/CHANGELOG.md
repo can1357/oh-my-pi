@@ -37,7 +37,6 @@
 - A memory repair that fails with an unprintable value still refuses the request with the memory refusal instead of failing it with a conversion error ([#22228](https://github.com/can1357/oh-my-pi/pull/22228) by [@sjawhar](https://github.com/sjawhar))
 - Yield queue receipts still reject, and later batches are still delivered, when an injection or idle-flush scheduling fails with an unprintable value ([#22228](https://github.com/can1357/oh-my-pi/pull/22228) by [@sjawhar](https://github.com/sjawhar))
 - A job-change listener that throws an unprintable value no longer skips later job-change listeners or fails job registration ([#22228](https://github.com/can1357/oh-my-pi/pull/22228) by [@sjawhar](https://github.com/sjawhar))
-- Branching or navigating the session tree while a reply is streaming now stops that reply first, so it no longer lands in the new branch ([#22228](https://github.com/can1357/oh-my-pi/pull/22228) by [@sjawhar](https://github.com/sjawhar))
 
 ## [19.8.5] - 2026-12-20
 

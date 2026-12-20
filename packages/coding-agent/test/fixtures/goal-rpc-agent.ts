@@ -83,7 +83,8 @@ const { session } = await createAgentSession({
 		}
 		return defaultPrompt;
 	},
-	// Extension commands that change the session (/goaltest-new-session), navigate within it (/goaltest-navigate-here),
+	// Extension commands that change the session (/goaltest-new-session), navigate within it (/goaltest-navigate-here)
+	// or branch it before its latest request (/goaltest-branch-here),
 	// end the "slow" script's stalled turn (/goaltest-release) or wait for it (/goaltest-await-stall), hold a run open
 	// on a background job (/goaltest-hold-job, /goaltest-release-job), enter vibe mode, in which a new session is
 	// refused before anything is torn down (/goaltest-vibe), start a turn nobody prompted (/goaltest-wake), or have the
@@ -140,6 +141,15 @@ const { session } = await createAgentSession({
 				handler: async (_args, ctx) => {
 					const leaf = ctx.sessionManager.getLeafId();
 					if (leaf) await ctx.navigateTree(leaf);
+				},
+			});
+			pi.registerCommand("goaltest-branch-here", {
+				description: "branch before the latest user request (a new session file)",
+				handler: async (_args, ctx) => {
+					const request = ctx.sessionManager
+						.getBranch()
+						.findLast(entry => entry.type === "message" && entry.message.role === "user");
+					if (request) await ctx.branch(request.id);
 				},
 			});
 			pi.registerCommand("goaltest-hold-job", {

@@ -540,6 +540,38 @@ describe("RPC goal command", () => {
 		await rpc.prompt("/plan on");
 		expect((await rpc.getState()).planModeEnabled).toBe(false);
 	}, 30_000);
+
+	// Failure mode: a branch or tree navigation while a run streams ends that run without its agent_end, and RPC, which
+	// leaves branch and navigation runs to their own yield, never reports the run's prompt.
+	test.each([
+		["an extension navigation", "/goaltest-navigate-here"],
+		["an extension branch", "/goaltest-branch-here"],
+		["the host's branch command", undefined],
+	])(
+		"%s during a live run reports every accepted prompt exactly once",
+		async (_name, command) => {
+			const rpc = await start({ continuation: false, script: "slow", persist: true });
+			const reported = new Map<string, string[]>();
+			const unsubscribe = rpc.onPromptResult(result => {
+				if (result.id) reported.set(result.id, [...(reported.get(result.id) ?? []), result.status]);
+			});
+			using prompts = watchPromptResults(rpc);
+			try {
+				const first = await rpc.prompt("first, stalls");
+				await rpc.promptAndWait("/goaltest-await-stall");
+				if (command) await rpc.promptAndWait(command);
+				else await branchAt(rpc, "first, stalls");
+				expect(reported.has(first)).toBe(false);
+				await rpc.promptAndWait("/goaltest-release");
+				expect(await prompts.statusOf(first)).toBe("completed");
+				expect((await rpc.getState()).isSettled).toBe(true);
+				expect([...reported].filter(([, statuses]) => statuses.length !== 1)).toEqual([]);
+			} finally {
+				unsubscribe();
+			}
+		},
+		30_000,
+	);
 });
 
 describe("RpcGoalController continuation gate", () => {
