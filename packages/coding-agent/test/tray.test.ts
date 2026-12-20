@@ -142,6 +142,7 @@ function input(f: Fixture, now = 60_000): TrayInput {
 		consumed: id => f.consumed.has(id),
 		showAgents: f.showAgents,
 		canOpen: candidate => !f.unopenable.has(candidate.id),
+		canSwitchModel: id => !f.unopenable.has(id) && f.refs.some(ref => ref.id === id && ref.status === "running"),
 		reviving: id => f.reviving.has(id),
 		now,
 	};
@@ -923,6 +924,7 @@ function host(f: Fixture, main = () => f.main) {
 		showJobsSheet: vi.fn(),
 		sheetJobs: () => new Set(f.jobs.map(job => job.id)),
 		steer: vi.fn(),
+		switchModel: vi.fn(),
 		stopTurn: vi.fn(),
 		killAgent: vi.fn(),
 		retryAgent: vi.fn(),
@@ -1317,7 +1319,8 @@ describe("fleet", () => {
 		expect(clicks(dialogs)).toEqual([]);
 		expect(dialogs.p?.actions).toEqual({
 			menu: [
-				{ id: "agent.steer=Dialogs", label: "Steer…", danger: false },
+				{ id: "tray.model=Dialogs", label: "Switch model", danger: false },
+				{ id: "agent.steer=Dialogs", label: "Steer", danger: false },
 				{ id: "tray.stop=Dialogs", label: "Stop turn", danger: false },
 				{ id: "tray.kill=Dialogs", label: "Kill", danger: true },
 			],
@@ -1357,7 +1360,7 @@ describe("fleet", () => {
 		// Steer addresses an agent under way.
 		tray.act("agent.steer", "Live");
 		tray.act("agent.steer", "Broke");
-		expect(host.steer.mock.calls).toEqual([["Live"]]);
+		expect(host.steer.mock.calls).toEqual([[["Live"]]]);
 
 		// The thread unfolds where the host can; a job with none opens the jobs sheet, having no closer look.
 		host.canOpenThread.mockImplementation(ref => ref === "Live" || ref === "bg_1");
@@ -1385,6 +1388,35 @@ describe("fleet", () => {
 		// `Gone` now sits in the done card, whose entry opens its chat.
 		expect(clicked).toEqual(["Live", "Broke", "Fine", "bg_1", "bg_2", "Gone"]);
 		expect([...tray.feed.openableMentions(mentions, ref => ref === "Live")]).toEqual(clicked);
+	});
+
+	it("applies batch actions to the live group without killing settled agents or switching only some models", () => {
+		const f = fixture();
+		f.refs.push(ref("First", "running"), ref("Second", "running"), ref("Settled", "idle"));
+		f.sessions.push(observed("First", "active"), observed("Second", "active"), observed("Settled", "completed"));
+		settle(f, "Settled", "completed");
+		f.jobs.push(job("bg_1"));
+		const { host, tray } = fleetHost(f);
+		const root = tray.describe();
+		expect(prop(root, "batch")).toBe(true);
+		expect(prop(card(root, "First"), "switchModel")).toBe(true);
+		expect(prop(card(root, "Settled"), "switchModel")).toBeUndefined();
+
+		const targets = JSON.stringify(["First", "Settled", "Second", "First", "Gone", "bg_1"]);
+		tray.act("tray.batch.steer", targets);
+		tray.act("tray.batch.model", targets);
+		tray.act("tray.model", "First");
+		tray.act("tray.model", "Settled");
+		tray.act("tray.batch.stop", targets);
+		tray.act("tray.batch.kill", targets);
+		tray.act("tray.batch.kill", '["First", 1]');
+		f.unopenable.add("Second");
+		tray.act("tray.batch.model", targets);
+		expect(host.steer.mock.calls).toEqual([[["First", "Second"]]]);
+		expect(host.switchModel.mock.calls).toEqual([[["First", "Second"]], [["First"]]]);
+		expect(host.stopTurn.mock.calls).toEqual([["First"], ["Second"]]);
+		expect(host.killAgent.mock.calls).toEqual([["First"], ["Second"]]);
+		expect(host.cancelJob).not.toHaveBeenCalled();
 	});
 
 	it("records the Tape: each call from start to end, the result, and a job's life", () => {

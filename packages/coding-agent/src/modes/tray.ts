@@ -55,7 +55,7 @@ import { replaceTabs } from "../utils/text-width";
 import { tapeHighlight, traceCommands } from "../tools/shell-commands";
 import { jobDisplayLabel } from "../async/job-label";
 import { type AgentProgress, isWaitingOnOwnWork } from "../task/task-details";
-import { formatCount, formatDuration, formatNumber, sanitizeText } from "@oh-my-pi/pi-utils";
+import { formatCount, formatDuration, formatNumber, sanitizeText, tryParseJson } from "@oh-my-pi/pi-utils";
 import type { AsyncJob, AsyncJobManagerApi } from "../async";
 import { agentRunOf } from "../async/job-control";
 import type { IrcBusApi } from "../irc/bus";
@@ -100,6 +100,8 @@ export interface TrayInput {
 	readonly showAgents: boolean;
 	/** Whether focusing agent `ref` can show its transcript (a live session, or one on disk to revive). */
 	canOpen(ref: AgentRecordLike): boolean;
+	/** Whether the agent has a live session whose model can be changed without opening it. */
+	canSwitchModel(id: string): boolean;
 	/**
 	 * Whether agent `id` is being opened for viewing: reviving it to show its
 	 * transcript passes its registry status through `running` without it doing
@@ -121,6 +123,8 @@ export interface TraySources {
 	readonly showAgents: boolean;
 	/** False where agent transcripts cannot be focused at all (a collab guest). */
 	readonly canFocus: boolean;
+	/** Live model-switch eligibility, checked by the owner of the actual session handles. */
+	canSwitchModel(id: string): boolean;
 	/** Agents being opened for viewing (see {@link TrayInput.reviving}). */
 	readonly reviving: ReadonlySet<string>;
 }
@@ -151,6 +155,7 @@ export function collectTrayInput(sources: TraySources): TrayInput {
 		// Focusing revives through the lifecycle: a live session, or a transcript on disk. Advisors are
 		// read-only transcripts that focusing never opens.
 		canOpen: ref => sources.canFocus && ref.kind === "sub" && (ref.session !== null || ref.sessionFile !== null),
+		canSwitchModel: sources.canSwitchModel,
 		reviving: id => sources.reviving.has(id),
 		now: Date.now(),
 	};
@@ -790,6 +795,7 @@ function agentItem(
 		start: remembered.start,
 		duration: remembered.duration,
 		openable: ref !== undefined && input.canOpen(ref),
+		switchModel: status !== "stopped" && input.canSwitchModel(id),
 		look: agentHasLook(memory, id, session, doing.text),
 	};
 }
@@ -890,6 +896,7 @@ function finishedAgentItem(
 		start,
 		duration,
 		openable: ref !== undefined && input.canOpen(ref),
+		switchModel: status !== "stopped" && input.canSwitchModel(id),
 		look: agentHasLook(memory, id, session, text),
 	};
 }
@@ -1463,8 +1470,10 @@ export interface TrayHost {
 	showJobsSheet(selected?: string): void;
 	/** The jobs {@link showJobsSheet} can open on: every job a sheet it would show lists. */
 	sheetJobs(): ReadonlySet<string>;
-	/** Address the composer's draft to agent `id` and focus it (Steer). */
-	steer(id: string): void;
+	/** Address one draft to these agents and focus the composer (Steer). */
+	steer(ids: readonly string[]): void;
+	/** Open one model picker for these agents without changing the viewed session. */
+	switchModel(ids: readonly string[]): void;
 	/** Stop agent `id`'s current turn; it stays, to be messaged or retried. */
 	stopTurn(id: string): void;
 	/** Kill agent `id`: end its turn and its session, as cancelling its task job does. */
@@ -1653,7 +1662,16 @@ export class TrayFeed {
 				this.#setTape(ref !== "off");
 				return;
 			case "agent.steer":
-				if (item?.item === "agent" && isActive(item.status)) this.#host.steer(ref);
+				if (item?.item === "agent" && isActive(item.status)) this.#host.steer([ref]);
+				return;
+			case "tray.model":
+				if (item?.item === "agent" && item.switchModel) this.#host.switchModel([ref]);
+				return;
+			case "tray.batch.steer":
+			case "tray.batch.stop":
+			case "tray.batch.kill":
+			case "tray.batch.model":
+				this.#batch(act, ref);
 				return;
 			case "tray.peek":
 				if (item && !item.look) return;
@@ -1707,6 +1725,33 @@ export class TrayFeed {
 			case "agents.open":
 				this.#host.showAgentHub();
 				return;
+		}
+	}
+
+	/** Recheck the selected cards against the latest feed before applying a menu snapshot. */
+	#batch(act: "tray.batch.steer" | "tray.batch.stop" | "tray.batch.kill" | "tray.batch.model", value: string): void {
+		const refs = tryParseJson(value);
+		if (!Array.isArray(refs) || !refs.every((ref): ref is string => typeof ref === "string")) return;
+		const active = [...new Set(refs)].filter(ref => {
+			const card = this.#itemsByRef.get(ref);
+			return card?.item === "agent" && isActive(card.status);
+		});
+		if (active.length === 0) return;
+		switch (act) {
+			case "tray.batch.steer":
+				this.#host.steer(active);
+				break;
+			case "tray.batch.model": {
+				const input = this.#input ?? this.#host.input();
+				if (active.every(id => input.canSwitchModel(id))) this.#host.switchModel(active);
+				break;
+			}
+			case "tray.batch.stop":
+				for (const id of active) this.#host.stopTurn(id);
+				break;
+			case "tray.batch.kill":
+				for (const id of active) this.#host.killAgent(id);
+				break;
 		}
 	}
 

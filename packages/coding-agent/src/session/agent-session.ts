@@ -314,7 +314,12 @@ import { cfgSecretsEnabled, isSecretsScannerEnabled } from "../secrets/settings"
 import { releaseSharpshooterSession } from "../sharpshooter/backend";
 import { flushSharpshooterExtraction } from "../sharpshooter/extract";
 import { toolReadsSkillUris } from "../system-prompt";
-import { AUTO_THINKING, parseConfiguredThinkingLevel, shouldDisableReasoning } from "../thinking/levels";
+import {
+	AUTO_THINKING,
+	newSessionThinkingLevel,
+	parseConfiguredThinkingLevel,
+	shouldDisableReasoning,
+} from "../thinking/levels";
 import { type ConfiguredThinkingLevel } from "../utils/render-utils";
 import { isAttachmentOnlyTitleInput, isLowSignalTitleInput } from "../tiny/text";
 import type { ImageAttachmentEntry, ToolSession } from "../tools";
@@ -388,6 +393,7 @@ import {
 	type AgentModelChange,
 	type AgentModelSelectionState,
 	type AgentViewSession,
+	type TemporaryModelOptions,
 	type ToolExecutionUpdateEvent,
 } from "./agent-session-handle";
 import {
@@ -757,8 +763,18 @@ import {
 import { cfgInterruptMode } from "../modes/settings";
 import { cfgFollowUpMode } from "../modes/settings";
 import { cfgSteeringMode } from "../modes/settings";
-import { cfgDisabledProviders, cfgModelRoles, type SessionModelPreset } from "../config/model-settings";
-import { sameSessionModelPreset } from "../config/model-presets";
+import {
+	cfgDisabledProviders,
+	cfgModelRoles,
+	cfgModelRoleStorage,
+	type SessionModelPreset,
+} from "../config/model-settings";
+import {
+	sameSessionModelPreset,
+	roleModelCandidates,
+	sessionModelPresetThinkingLevel,
+	startupSessionModelPreset,
+} from "../config/model-presets";
 import { cfgEvalJs, cfgEvalPy, cfgEvalToolsEnabled, cfgEvalWorkpoolFreshAgents } from "../eval/settings";
 import { cfgExtensions, type SkillsSettings } from "../extensibility/settings";
 import {
@@ -1364,6 +1380,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#fallbackChainValidationDeferred = false;
 
 	readonly #models: ModelControls;
+	/** What a fresh transcript starts from with `modelRoleStorage: session` ({@link #restoreLaunchModelState}). */
+	readonly #launch: {
+		modelRoles: Record<string, unknown> | undefined;
+		model: Model | undefined;
+		modelPreset: string | undefined;
+		thinkingLevel: ConfiguredThinkingLevel | undefined;
+	};
 	readonly #tools: SessionTools;
 	readonly #sessionToolsHost: SessionToolsHost;
 	readonly #prewalk: PrewalkCoordinator;
@@ -3028,6 +3051,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			magicKeywordEnabled: keyword => this.#magicKeywordEnabled(keyword),
 			emit: event => this.#emit(event),
 			emitSessionEvent: event => this.#emitSessionEvent(event),
+		};
+		// The launch role flags are the runtime role overrides the session starts under.
+		const launchRoles = this.settings.ownOverrideValue(cfgModelRoles);
+		this.#launch = {
+			modelRoles: isRecord(launchRoles) ? { ...launchRoles } : undefined,
+			model: config.launchModel,
+			modelPreset: config.launchModelPreset,
+			thinkingLevel: config.launchThinkingLevel,
 		};
 		this.#models = new ModelControls(modelControlsHost, {
 			scopedModels: config.scopedModels,
@@ -15347,6 +15378,83 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.sessionManager.appendModelPreset(preset ?? null);
 	}
 
+	/** Whether a main session moving to another transcript starts it from the launch state (`modelRoleStorage: session`). */
+	#startsTranscriptsFresh(): boolean {
+		return this.#agentKind === "main" && cfgModelRoleStorage.get(this.settings) === "session";
+	}
+
+	/** Replace the runtime role overrides (the layer launch flags live in) with `roles`, or drop them. */
+	#setModelRoleOverrides(roles: unknown): void {
+		if (isRecord(roles)) cfgModelRoles.override(this.settings, { ...(roles as Record<string, string>) });
+		else cfgModelRoles.clearOverride(this.settings);
+	}
+
+	/** Undo for the runtime role overrides, the session preset and the scope they derive, as they are now. */
+	#modelSettingsUndo(): () => Promise<void> {
+		const roles = this.settings.ownOverrideValue(cfgModelRoles);
+		const preset = this.settings.sessionModelPreset;
+		return async () => {
+			// A whole-map override write drops project-edit captures: leave untouched overrides alone.
+			const rolesMoved = !Bun.deepEquals(this.settings.ownOverrideValue(cfgModelRoles), roles);
+			const presetMoved = this.settings.sessionModelPreset !== preset;
+			if (rolesMoved) this.#setModelRoleOverrides(roles);
+			if (presetMoved) this.settings.setSessionModelPreset(preset);
+			if ((rolesMoved || presetMoved) && this.scopedModelsFromSettings) await this.refreshScopedModels();
+		};
+	}
+
+	/**
+	 * Put the settings back on the launch state for another transcript: the launch role flags
+	 * (`--model`, `--smol`, …) a preset switch or role edit dropped, and the preset the transcript
+	 * `recorded` (`null`: none), else `--preset` or the configured startup preset.
+	 */
+	async #restoreLaunchModelState(recorded: SessionModelPreset | null | undefined): Promise<void> {
+		this.#setModelRoleOverrides(this.#launch.modelRoles);
+		this.settings.setSessionModelPreset(
+			recorded === undefined
+				? startupSessionModelPreset(this.settings, undefined, this.#launch.modelPreset)
+				: (recorded ?? undefined),
+		);
+		// A settings-derived scope may name roles (`@smol`) the restored state decides differently.
+		if (this.scopedModelsFromSettings) await this.refreshScopedModels();
+	}
+
+	/**
+	 * Leave role edits made on no preset with the transcript they were made in (`modelRoleStorage:
+	 * session` made them; global storage carries a session's preset into the next one): unbind them
+	 * and give back the launch flags they replaced.
+	 */
+	#releaseTranscriptRoleEdits(): void {
+		const bound = this.settings.sessionModelPreset;
+		if (bound === undefined || bound.preset !== undefined) return;
+		this.settings.setSessionModelPreset(undefined);
+		const launch = this.#launch.modelRoles;
+		const restored: Record<string, string> = {};
+		for (const role in bound.roles) {
+			const selector = launch?.[role];
+			if (typeof selector === "string") restored[role] = selector;
+		}
+		if (Object.keys(restored).length > 0) this.settings.overrideModelRoles(restored);
+	}
+
+	/** The model and thinking selector a session starting now would get, as startup picks them. */
+	#freshModelSelection(): { model: Model | undefined; thinkingLevel: ConfiguredThinkingLevel | undefined } {
+		const launchModel = this.#launch.model;
+		const role = launchModel
+			? undefined
+			: this.#models.resolveDefaultSelection(roleModelCandidates(this), { scoped: this.scopedModels[0] });
+		const model = launchModel ?? role?.model;
+		const thinkingLevel =
+			this.#launch.thinkingLevel ??
+			newSessionThinkingLevel(
+				model,
+				(role?.explicitThinkingLevel ? role.thinkingLevel : undefined) ??
+					sessionModelPresetThinkingLevel(this.settings),
+				parseConfiguredThinkingLevel(cfgDefaultThinkingLevel.get(this.settings)),
+			);
+		return { model, thinkingLevel };
+	}
+
 	/**
 	 * Start a new session, optionally with initial messages and parent tracking.
 	 * Clears all messages and starts a new session.
@@ -15433,11 +15541,24 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#freshProviderSessionId = undefined;
 			this.#releaseInheritedProviderPromptCacheKey();
 			this.#syncAgentSessionId();
+			const fresh = this.#startsTranscriptsFresh();
+			if (fresh) {
+				// Neither prewalk's planner nor a retry fallback's primary may pull the departing
+				// session's model back into the new transcript.
+				this.#prewalk.releaseHandoff();
+				this.#recovery.clearActiveRetryFallback();
+				await this.#restoreLaunchModelState(undefined);
+				const selection = this.#freshModelSelection();
+				await this.#setModelWithProviderSessionReset(selection.model, { restoringSession: true, commit: true });
+				this.#models.restoreThinkingLevel(selection.thinkingLevel);
+			} else if (this.#agentKind === "main") {
+				this.#releaseTranscriptRoleEdits();
+			}
 			await this.#prewalk.resetForNewSession(this.#agentKind === "main" && cfgPrewalkEnabled.get(this.settings));
-			// Re-apply the configured selector so the new session does not inherit
-			// the previous session's auto-classified effort: auto stays auto but
-			// restarts at the provisional level; a pinned level re-resolves to itself.
-			this.#models.restoreThinkingLevel(this.configuredThinkingLevel());
+			if (!fresh) {
+				// Restart auto at the provisional level rather than inheriting the last classification.
+				this.#models.restoreThinkingLevel(this.configuredThinkingLevel());
+			}
 			// The new transcript has no head of its own yet: its first request folds one.
 			this.#restartHeads();
 			this.#memory.rekeyForCurrentSessionId();
@@ -15885,7 +16006,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	async setModelTemporary(
 		model: Model,
 		thinkingLevel?: ConfiguredThinkingLevel,
-		options?: { ephemeral?: boolean },
+		options?: TemporaryModelOptions,
 	): Promise<void> {
 		await this.#models.setModelTemporary(model, thinkingLevel, options);
 	}
@@ -16575,12 +16696,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	async #setModelWithProviderSessionReset(
-		model: Model,
+		model: Model | undefined,
 		options?: { restoringSession: boolean; commit?: boolean },
 	): Promise<void> {
 		const currentModel = this.model;
+		if (!currentModel && !model) return;
 		const isChanging = !routedModelsAreEqual(currentModel, model);
-		if (currentModel) {
+		// A transition to no model has already closed all provider sessions.
+		if (currentModel && model) {
 			// Reselecting the same routed model on the same transport keeps its provider sessions: their
 			// `previous_response_id` chain and Codex WebSocket still match the conversation, and retiring
 			// them forces a full-context replay on a fresh connection that misses the prompt cache.
@@ -16624,7 +16747,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// A model that cannot replay the latest provider-native compaction reads
 		// the history behind it instead (see `BuildSessionContextOptions.model`):
 		// rebuild the context whenever the two models stand on different boundaries.
-		if (isChanging && this.#providerBoundary.readsOtherCompaction(currentModel, model)) {
+		if (
+			isChanging &&
+			(this.#providerBoundary.readsOtherCompaction(currentModel, model) ||
+				(!model && frameDataBytesBudget(currentModel) !== frameDataBytesBudget(model)))
+		) {
 			this.agent.replaceMessages(this.buildDisplaySessionContext(model).messages);
 		}
 
@@ -17820,6 +17947,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		let previousSessionClaim: SessionClaimHandle | undefined;
 		let claimTaken = false;
 		let uiTeardown: SessionUiTeardown | undefined;
+		let undoModelSettings: (() => Promise<void>) | undefined;
 		try {
 			if (switchingToDifferentSession) {
 				// Stop and settle in-flight advisors while the old-session feeds can
@@ -17864,10 +17992,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#syncAgentSessionId(undefined, false);
 			this.#memory.rekeyForCurrentSessionId();
 
-			// The target's own model preset decides its roles; one recorded before presets keeps the live one.
-			if (this.#agentKind === "main") {
+			// Judged on the target's settings: its project decides how its transcript opens.
+			const freshDefaults = switchingToDifferentSession && this.#startsTranscriptsFresh();
+			if (this.#agentKind === "main") undoModelSettings = this.#modelSettingsUndo();
+			if (freshDefaults) {
+				await this.#restoreLaunchModelState(this.sessionManager.getModelPreset());
+			} else if (this.#agentKind === "main") {
+				// The target's own model preset decides its roles; one recorded before presets keeps the live one.
+				if (switchingToDifferentSession) this.#releaseTranscriptRoleEdits();
 				const recorded = this.sessionManager.getModelPreset();
-				this.settings.setSessionModelPreset(recorded === undefined ? previousModelPreset : (recorded ?? undefined));
+				if (recorded !== undefined) this.settings.setSessionModelPreset(recorded ?? undefined);
 			}
 			let sessionContext = this.buildDisplaySessionContext();
 			// Resolve the target's model before announcing the switch, so an
@@ -17878,20 +18012,24 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			);
 			let targetModel = explicitModel;
 			let modelFallbackWarning: string | undefined;
-			if (!targetModel && !options?.keepModel && targetModelStrings.length > 0) {
+			const restoreSavedModel = !targetModel && !options?.keepModel && targetModelStrings.length > 0;
+			if (restoreSavedModel) {
 				targetModel = await this.#resolveSessionModel(targetModelStrings);
-				if (!targetModel && switchingToDifferentSession) {
-					// Like startup resume: never hand the transcript to a model the
-					// session did not choose unless a UI can say so.
-					if (!this.#allowSessionModelFallback || !cfgRetryModelFallback.get(this.settings)) {
-						throw new Error(`Could not restore model ${targetModelStrings[0]}`);
-					}
-					const currentModel = this.model;
-					modelFallbackWarning = currentModel
-						? `Could not restore model ${targetModelStrings[0]}. Using ${currentModel.provider}/${currentModel.id}`
-						: `Could not restore model ${targetModelStrings[0]}`;
-				}
 			}
+			const freshSelection =
+				freshDefaults && !targetModel && !options?.keepModel ? this.#freshModelSelection() : undefined;
+			if (restoreSavedModel && !targetModel && switchingToDifferentSession) {
+				// Like startup resume: never hand the transcript to a model the
+				// session did not choose unless a UI can say so.
+				if (!this.#allowSessionModelFallback || !cfgRetryModelFallback.get(this.settings)) {
+					throw new Error(`Could not restore model ${targetModelStrings[0]}`);
+				}
+				const fallback = freshSelection ? freshSelection.model : this.model;
+				modelFallbackWarning = fallback
+					? `Could not restore model ${targetModelStrings[0]}. Using ${fallback.provider}/${fallback.id}`
+					: `Could not restore model ${targetModelStrings[0]}`;
+			}
+			targetModel ??= freshSelection?.model;
 			// The first build was read by the departing model; rebuild it for the
 			// model this session is about to adopt when that one sizes the archive
 			// differently or stands on another compaction boundary.
@@ -17965,6 +18103,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				if (explicitModel && !routedModelsAreEqual(savedModel, targetModel)) {
 					this.sessionManager.appendModelChange(formatModelStringWithRouting(targetModel));
 				}
+			} else if (freshSelection) {
+				await this.#setModelWithProviderSessionReset(undefined, { restoringSession: true, commit: true });
 			}
 
 			const model = this.model;
@@ -17985,7 +18125,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			const hasServiceTierEntry = this.sessionManager
 				.getBranch()
 				.some(entry => entry.type === "service_tier_change");
-			const defaultThinkingLevel = parseConfiguredThinkingLevel(cfgDefaultThinkingLevel.get(this.settings));
+			const defaultThinkingLevel = freshSelection
+				? freshSelection.thinkingLevel
+				: parseConfiguredThinkingLevel(cfgDefaultThinkingLevel.get(this.settings));
 			const configuredServiceTierByFamily = cfgTiers.get(this.settings);
 			// Restore the thinking selector. Each change persists the configured
 			// selector (`auto` or a concrete level), so prefer it: an `auto` session
@@ -18069,6 +18211,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// Last, after every step that can throw (`onModelFallback` included): a throw before this
 			// point rolls back in the catch below, which restores the outgoing claim.
 			if (claimTaken) this.sessionManager.commitSessionClaim(previousSessionClaim);
+			if (freshDefaults && !options?.keepModel) this.#prewalk.releaseHandoff();
 			uiTeardown?.commit();
 			await this.#finishBashTransition(bashTransition, true);
 			return true;
@@ -18128,14 +18271,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// here — before the target session's thinking level is unwound —
 			// would push a { previousModel, target-session-thinking } config that
 			// was never a real session state.
-			let modelRolledBack = false;
-			if (previousModel) {
-				const rolledBackModel = this.model;
-				this.agent.setModel(previousModel);
-				modelRolledBack = !routedModelsAreEqual(rolledBackModel, previousModel);
-			}
+			const rolledBackModel = this.model;
+			const modelRolledBack =
+				rolledBackModel !== previousModel && !routedModelsAreEqual(rolledBackModel, previousModel);
+			this.agent.setModel(previousModel);
 			this.#models.restoreThinkingSnapshot(previousThinkingLevel, previousAutoThinking, previousAutoResolvedLevel);
 			this.#models.restoreServiceTiers(previousServiceTierByFamily);
+			await undoModelSettings?.();
 			if (this.settings.sessionModelPreset !== previousModelPreset) {
 				this.settings.setSessionModelPreset(previousModelPreset);
 			}

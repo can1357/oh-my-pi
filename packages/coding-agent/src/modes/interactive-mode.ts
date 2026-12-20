@@ -1143,7 +1143,7 @@ export class InteractiveMode implements InteractiveModeContext {
 				this.#tray.act("fleet.open", ref);
 				return;
 			case "agent.steer":
-				this.#steerAgent(ref);
+				this.#steerAgents([ref]);
 				return;
 			case "agent.fold":
 				this.#fleet.fold(ref);
@@ -1153,11 +1153,21 @@ export class InteractiveMode implements InteractiveModeContext {
 		}
 	}
 
-	/** Steer agent `id` (a thread's or card's Steer): address the draft to it and put the keys there. */
-	#steerAgent(id: string): void {
-		if (!this.isAddressable(id)) return;
-		this.composer.addressTo(id);
+	/** Address one draft to the selected agents without leaving the current view. */
+	#steerAgents(ids: readonly string[]): void {
+		const recipients = ids.filter(id => this.isAddressable(id));
+		if (recipients.length === 0) return;
+		this.composer.addressTo(recipients);
 		this.#selectorController.focusActiveEditorArea();
+	}
+
+	/** The model picker acts only on live child session handles, not on transcripts or the root. */
+	#trayModelSession(id: string): AgentViewSession | undefined {
+		if (this.collabGuest) return undefined;
+		const ref = AgentRegistry.global().get(id);
+		return ref?.kind === "sub" && ref.status !== "aborted" && ref.session && isAgentViewSession(ref.session)
+			? ref.session
+			: undefined;
 	}
 
 	/** Whether a native host advertising `tray` draws this session. */
@@ -1619,7 +1629,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		});
 	}
 	isAddressable(id: string): boolean {
-		if (this.collabGuest || id === MAIN_AGENT_ID || id === this.focusedAgentId) return false;
+		if (this.collabGuest || id === MAIN_AGENT_ID) return false;
 		const ref = AgentRegistry.global().get(id);
 		return ref !== undefined && ref.kind === "sub";
 	}
@@ -1943,6 +1953,7 @@ export class InteractiveMode implements InteractiveModeContext {
 						irc: IrcBus.existing(),
 						showAgents: cfgDisplayPinnedAgents.get(settings) !== "off",
 						canFocus: this.collabGuest === undefined,
+						canSwitchModel: id => this.#trayModelSession(id) !== undefined,
 						reviving: this.#trayReviving,
 					});
 				},
@@ -1953,7 +1964,14 @@ export class InteractiveMode implements InteractiveModeContext {
 				showAgentHub: () => this.showAgentHub(),
 				showJobsSheet: selected => this.showJobsSheet(selected),
 				sheetJobs: () => new Set(this.#jobsSheetSessions().flatMap(session => this.#sheetJobIds(session))),
-				steer: id => this.#steerAgent(id),
+				steer: ids => this.#steerAgents(ids),
+				switchModel: ids => {
+					const targets = ids.flatMap(id => {
+						const session = this.#trayModelSession(id);
+						return session ? [{ id, session }] : [];
+					});
+					this.#selectorController.showAgentModelPicker(targets);
+				},
 				stopTurn: id => this.#stopTrayTurn(id),
 				killAgent: id => this.#killTrayAgent(id),
 				retryAgent: (id, why) => this.#retryTrayAgent(id, why),
@@ -2314,9 +2332,10 @@ export class InteractiveMode implements InteractiveModeContext {
 			untrack(() => this.shell.host?.replayHistory());
 		});
 		this.shell.setInlineMouse(this.#mouseCapture ? "any" : "off");
-		// Tern routes link clicks itself: follow it as it comes and goes.
+		// Tern routes link clicks back once it lists `links`: follow it as it comes and goes.
 		this.#effect(() => {
 			this.shell.native();
+			this.shell.host?.feature("links");
 			untrack(() => this.syncExtensionLinks());
 		});
 		// Tern draws the tray itself, and drops `tray` from its features while it cannot (its Agents tray
@@ -4028,10 +4047,14 @@ export class InteractiveMode implements InteractiveModeContext {
 		return changed;
 	}
 
-	/** Schemes are registered, Tern does not route clicks itself, and a hint key or `tui.mouse` can pick links. */
+	/**
+	 * Schemes are registered, and either Tern routes their clicks back (its `links` feature) or, in a
+	 * plain terminal, a hint key or `tui.mouse` can pick links.
+	 */
 	#extensionLinkClicksAvailable(): boolean {
 		const schemes = this.viewSession.extensionRunner?.getLinkSchemes() ?? [];
-		if (schemes.length === 0 || this.shell.native()) return false;
+		if (schemes.length === 0) return false;
+		if (this.shell.native()) return this.shell.host?.feature("links") === true;
 		return this.#mouseCapture || this.keybindings.keysFor("app.links.hint").length > 0;
 	}
 
