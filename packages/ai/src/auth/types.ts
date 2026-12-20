@@ -66,9 +66,9 @@ export interface AuthAccountPolicy {
 	/** Remaining quota percentage, above the reserve, at which this account takes back lower-priority warm pins. */
 	readonly reclaimAbovePct?: number;
 	/**
-	 * Hard per-window usage caps in percent used (0 < pct <= 100), keyed by usage limit id without the provider
-	 * prefix (`"5h"`, `"7d"`, `"7d:fable"`); a full limit id (`"anthropic:7d"`) matches too. An account whose latest
-	 * usage report has a not-yet-reset window at or above its cap is capped until the window resets.
+	 * Per-window usage thresholds in percent used (0 < pct <= 100), keyed by usage limit id without the provider
+	 * prefix (`"5h"`, `"7d"`, `"7d:fable"`); a full limit id (`"anthropic:7d"`) matches too. Report-only: `omp usage`
+	 * lists the windows whose latest report is at or above their threshold; credential selection ignores it.
 	 */
 	readonly maxUsedPct?: Readonly<Record<string, number>>;
 }

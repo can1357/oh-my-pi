@@ -530,7 +530,7 @@ describe("usage policy diagnostics", () => {
 		if (line) expect(breakdown([report], [], { policy: options })).toContain(line);
 	});
 
-	it("lists configured caps in the policy line and marks a reached cap with its lift time", () => {
+	it("lists configured thresholds in the policy line and reports a reached one without claiming routing is blocked", () => {
 		const policy = {
 			provider: "anthropic",
 			account: { email: "dev@example.test" },
@@ -549,29 +549,62 @@ describe("usage policy diagnostics", () => {
 			]);
 
 		const breached = breakdown([weekly(0.61)], [], { now: NOW, policy: options });
-		expect(breached).toContain("caps 7d≤60%");
-		expect(breached).toMatch(/⛔ capped 7d 61\.0% >= 60% until \d{4}-\d{2}-\d{2} \d{2}:\d{2} \(in 2d\)/);
+		expect(breached).toContain("usage thresholds 7d 60% (report-only, routing unaffected)");
+		expect(breached).toMatch(
+			/at\/above cap 7d 61\.0% >= 60% \(reported reset \d{4}-\d{2}-\d{2} \d{2}:\d{2}, in 2d; routing unaffected\)/,
+		);
+		for (const claim of ["capped", "blocked", "⛔", "until"]) expect(breached).not.toContain(claim);
 		// The badge uses the shared formatter (`(usedFraction * 100).toFixed(1)`), like the usage rows.
-		expect(breakdown([weekly(0.9005)], [], { now: NOW, policy: options })).toContain("capped 7d 90.0% >= 60%");
+		expect(breakdown([weekly(0.9005)], [], { now: NOW, policy: options })).toContain("at/above cap 7d 90.0% >= 60%");
 
 		const calm = breakdown([weekly(0.5)], [], { now: NOW, policy: options });
-		expect(calm).toContain("caps 7d≤60%");
-		expect(calm).not.toContain("capped");
+		expect(calm).toContain("usage thresholds 7d 60%");
+		expect(calm).not.toContain("at/above cap");
 
 		const unreported = breakdown([], [{ provider: "anthropic", type: "oauth", email: "dev@example.test" }], {
 			now: NOW,
 			policy: options,
 		});
-		expect(unreported).toContain("caps 7d≤60%");
+		expect(unreported).toContain("usage thresholds 7d 60%");
 
 		const [annotated] = annotateUsagePolicy([weekly(0.61)], [], [], options, NOW).reports;
 		expect(annotated?.policy).toMatchObject({
 			maxUsedPct: { "7d": 60 },
-			capped: [{ window: "7d", limitId: "anthropic:7d", capPct: 60, usedFraction: 0.61, resetsAt: NOW + 2 * DAY }],
+			capsEnforced: false,
+			capsReached: [
+				{ window: "7d", limitId: "anthropic:7d", capPct: 60, usedFraction: 0.61, resetsAt: NOW + 2 * DAY },
+			],
 		});
+		expect(annotated?.policy).not.toHaveProperty("capped");
 		const [calmAnnotated] = annotateUsagePolicy([weekly(0.5)], [], [], options, NOW).reports;
 		expect(calmAnnotated?.policy?.maxUsedPct).toEqual({ "7d": 60 });
-		expect(calmAnnotated?.policy).not.toHaveProperty("capped");
+		expect(calmAnnotated?.policy).not.toHaveProperty("capsReached");
+	});
+
+	it("shows threshold keys and badges as one sanitized line and keeps the original key in JSON", () => {
+		const key = "7d\nINJECTED\there\x1b[2J\x07";
+		const policy = {
+			provider: "anthropic",
+			account: { email: "dev@example.test" },
+			maxUsedPct: { [key]: 60 },
+		};
+		const options: UsagePolicyDiagnosticsOptions = { globalReservePct: 10, getAccountPolicy: () => policy };
+		const report = makeReport("anthropic", "dev@example.test", [
+			{
+				...makeLimit(`anthropic:${key}`, 0.7, { window: "7d", shared: true }),
+				window: { id: "7d", label: "7d", durationMs: SEVEN_DAYS, resetsAt: NOW + 2 * DAY },
+			},
+		]);
+		const text = breakdown([report], [], { now: NOW, policy: options });
+		const lines = text.split("\n").filter(line => /usage thresholds|at\/above cap/.test(line));
+		expect(lines).toHaveLength(2);
+		expect(lines[0]).toContain("at/above cap 7d INJECTED here 70.0% >= 60%");
+		expect(lines[1]).toContain("usage thresholds 7d INJECTED here 60%");
+		for (const line of lines) expect(line).not.toMatch(/[\x00-\x08\x0B-\x1F\x7F]/);
+
+		const [annotated] = annotateUsagePolicy([report], [], [], options, NOW).reports;
+		expect(annotated?.policy?.maxUsedPct).toEqual({ [key]: 60 });
+		expect(annotated?.policy?.capsReached?.[0]?.window).toBe(key);
 	});
 });
 
@@ -671,8 +704,8 @@ describe("formatUsageBreakdown", () => {
 			}),
 		};
 		const text = breakdown([report], [], { now: NOW, policy: options });
-		expect(text).toContain("caps google:openai:default:3p-5h≤20%");
-		expect(text).toContain("⛔ capped google:openai:default:3p-5h 25.0% >= 20%");
+		expect(text).toContain("usage thresholds google:openai:default:3p-5h 20%");
+		expect(text).toContain("at/above cap google:openai:default:3p-5h 25.0% >= 20%");
 	});
 
 	it("keeps near-exhausted capacity fractional instead of rounding it to an exact need", () => {

@@ -1,10 +1,14 @@
+import { isPlainRecord } from "@oh-my-pi/pi-utils";
 import * as AIError from "../error";
 import type { UsageLimit, UsageReport } from "../usage";
 import { resolveUsedFraction } from "../usage";
 import { windowResetAt } from "./usage-report";
 
-/** Float slack so a fraction derived as `used / limit` still reaches a cap it sits exactly on. */
-const CAP_BOUNDARY_EPSILON = 1e-9;
+/**
+ * Relative float slack, in ulps of the larger compared fraction, so a fraction derived as `used / limit` still
+ * reaches a cap it sits exactly on. Proportional to the values: a fixed slack would exceed a small valid cap.
+ */
+const CAP_BOUNDARY_ULPS = 8;
 
 function isCapPct(value: unknown): value is number {
 	return typeof value === "number" && Number.isFinite(value) && value > 0 && value <= 100;
@@ -17,7 +21,7 @@ function isCapPct(value: unknown): value is number {
  */
 export function parseMaxUsedPct(value: unknown, path: string): Readonly<Record<string, number>> | undefined {
 	if (value === undefined) return undefined;
-	if (value === null || typeof value !== "object" || Array.isArray(value)) {
+	if (!isPlainRecord(value)) {
 		throw new AIError.ConfigurationError(`${path} must be an object mapping usage windows to percentages`);
 	}
 	const caps: Record<string, number> = {};
@@ -33,7 +37,7 @@ export function parseMaxUsedPct(value: unknown, path: string): Readonly<Record<s
 	return caps;
 }
 
-/** One cap of {@link AuthAccountPolicy.maxUsedPct} that the account's latest usage report has reached. */
+/** One cap of {@link AuthAccountPolicy.maxUsedPct} that the account's latest usage report is at or above. */
 export interface UsageCapBreach {
 	/** Cap key as configured ("7d"). */
 	window: string;
@@ -68,10 +72,11 @@ export function findUsageCap(
 }
 
 /**
- * Breached caps: limits whose key matches a cap, used fraction at or above
+ * Reached caps: limits whose key matches a cap, used fraction at or above
  * `capPct / 100`, and whose window has not reset (`resetsAt` undefined or after
- * `nowMs`). A limit without a measurable used fraction never breaches, nor does
- * a report-less account: unknown usage is not capped.
+ * `nowMs`). A limit without a measurable used fraction never reaches one, nor does
+ * a report-less account: unknown usage is not over a cap. Observation only: nothing
+ * in credential selection reads this.
  */
 export function evaluateUsageCaps(
 	provider: string,
@@ -87,12 +92,14 @@ export function evaluateUsageCaps(
 		const usedFraction = resolveUsedFraction(limit);
 		if (usedFraction === undefined || !Number.isFinite(usedFraction)) continue;
 		// Incremental quota windows (`resetLabel` "regen"/"tick") report their next tick in `resetsAt`:
-		// it neither lifts the cap nor bounds the breach, which lasts until usage drops below the cap.
+		// it does not bound the observation, which lasts until usage drops below the cap.
 		const resetLabel = limit.window?.resetLabel;
 		const incremental = resetLabel === "regen" || resetLabel === "tick";
 		const resetsAt = incremental ? undefined : windowResetAt(limit.window);
 		if (resetsAt !== undefined && resetsAt <= nowMs) continue;
-		if (usedFraction < cap.capPct / 100 - CAP_BOUNDARY_EPSILON) continue;
+		const capFraction = cap.capPct / 100;
+		if (usedFraction < capFraction - Math.max(usedFraction, capFraction) * CAP_BOUNDARY_ULPS * Number.EPSILON)
+			continue;
 		breaches.push({
 			window: cap.window,
 			limitId: limit.id,
@@ -105,15 +112,15 @@ export function evaluateUsageCaps(
 }
 
 /**
- * When the account stops being capped: the latest reset among `breaches`, once
- * every one reports its window reset; `undefined` when any does not (or there are none).
+ * The latest window reset the provider reports among `breaches`, once every one reports one;
+ * `undefined` when any does not (or there are none). A reported time, not a promise that the account is usable then.
  */
-export function usageCapLiftsAt(breaches: readonly UsageCapBreach[]): number | undefined {
+export function usageCapReportedResetAt(breaches: readonly UsageCapBreach[]): number | undefined {
 	if (breaches.length === 0) return undefined;
-	let liftsAt = Number.NEGATIVE_INFINITY;
+	let resetAt = Number.NEGATIVE_INFINITY;
 	for (const breach of breaches) {
 		if (breach.resetsAt === undefined) return undefined;
-		liftsAt = Math.max(liftsAt, breach.resetsAt);
+		resetAt = Math.max(resetAt, breach.resetsAt);
 	}
-	return liftsAt;
+	return resetAt;
 }

@@ -105,6 +105,25 @@ describe("resolveAuthBrokerConfig config discovery", () => {
 		expect(await loadAuthAccountPolicyConfig({ agentDir })).toEqual(EMPTY_POLICY_CONFIG);
 	});
 
+	test("accepts null-prototype maxUsedPct records and rejects containers that are not plain records", async () => {
+		const policy = (maxUsedPct: unknown) => [
+			{ provider: "anthropic", account: { email: "policy@example.com" }, maxUsedPct },
+		];
+		const nullPrototype = Object.assign(Object.create(null) as Record<string, number>, { "7d": 60 });
+		const loaded = await loadAuthAccountPolicyConfig({ accountPolicies: policy(nullPrototype), usageReservePct: 10 });
+		expect(loaded.accountPolicies[0]?.maxUsedPct).toEqual({ "7d": 60 });
+
+		class Caps {
+			"7d" = 60;
+		}
+		const containers = [new Map([["7d", 60]]), new Set(["7d"]), [["7d", 60]], new Caps(), new Date(0)];
+		for (const container of containers) {
+			await expect(
+				loadAuthAccountPolicyConfig({ accountPolicies: policy(container), usageReservePct: 10 }),
+			).rejects.toThrow(`${P0}.maxUsedPct must be an object mapping usage windows to percentages`);
+		}
+	});
+
 	test.each(["", "# nothing configured yet\n"])("treats config.yml %j as no configuration", async content => {
 		await writeConfig(content);
 		expect(await resolveAuthBrokerConfig({ agentDir })).toBeNull();
