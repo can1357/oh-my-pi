@@ -302,6 +302,10 @@ export interface TspColProps {
 	 * tray's agents itself.
 	 */
 	hub?: boolean;
+	/** On `omp.tray`: accepts grouped `tray.batch.*` actions with a JSON array of card refs. */
+	batch?: boolean;
+	/** On `omp.tray.card`: offers a session-only model switch for this agent. */
+	switchModel?: boolean;
 	/** On `omp.tray.card`: what the card stands for. */
 	item?: TspTrayItem;
 	/** On `omp.tray.card` and `omp.tray.peek`: the item's id (an agent id, a job id, or `done`). */

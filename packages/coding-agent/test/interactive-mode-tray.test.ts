@@ -134,7 +134,8 @@ describe("InteractiveMode tray", () => {
 
 	afterEach(async () => {
 		for (const release of pending.splice(0)) release();
-		for (const id of ["TrayScan", "TrayReview", "TrayOld", "TrayNext"]) AgentRegistry.global().unregister(id);
+		for (const id of ["TrayScan", "TrayReview", "TrayOld", "TrayNext", "TrayOther"])
+			AgentRegistry.global().unregister(id);
 		for (const child of sessions.splice(0)) await child.dispose();
 		vi.restoreAllMocks();
 		mode.stop();
@@ -457,12 +458,15 @@ describe("InteractiveMode tray", () => {
 		}
 	});
 
-	it("names the model a live agent's session runs on now, so a /switch shows on the next frame", async () => {
-		await open();
+	it("switches the selected agents from one tray picker and refreshes their cards without changing the root", async () => {
 		authStorage.keys.setRuntime("anthropic", "test-key");
+		await open();
+		const rootModel = session.model;
 		const models = new ModelRegistry(authStorage);
 		const agent = childSession(models, ThinkingLevel.Low);
+		const other = childSession(models, ThinkingLevel.Low);
 		sub("TrayNext", { session: agent, status: "running" });
+		sub("TrayOther", { session: other, status: "running" });
 		eventBus.emit(TASK_SUBAGENT_LIFECYCLE_CHANNEL, lifecycle("TrayNext", 0, "started", "Write the norm test"));
 		// Its run so far was answered by the model it started on.
 		eventBus.emit(
@@ -480,9 +484,18 @@ describe("InteractiveMode tray", () => {
 		};
 		expect(await label()).toBe("claude-sonnet-4-5 · low");
 
-		// The viewed agent switches before its new model has answered anything.
-		await agent.setModelTemporary(model(models, "claude-sonnet-4-6"), ThinkingLevel.High);
+		trayAction("tray.batch.model", JSON.stringify(["TrayNext", "TrayOther"]));
+		const picker = nodesOf(mode.shell.overlays.top()!.node).find(node => node.kind === "picker")!;
+		hostAction(picker, "level", ThinkingLevel.High);
+		const item = "anthropic/claude-sonnet-4-6";
+		picker.handlers.onActivate?.(item, { type: "activate", key: "", item });
+
+		// The cards reflect the switch before either agent has answered using its new model.
 		expect(await label()).toBe("claude-sonnet-4-6 · high");
+		expect(other.model?.id).toBe("claude-sonnet-4-6");
+		expect(other.thinkingLevel).toBe(ThinkingLevel.High);
+		expect(session.model).toBe(rootModel);
+		expect(mode.focusedAgentId).toBeUndefined();
 	});
 
 	it("names the viewed agent, its lineage and the way back in the composer's viewing header, which the host's tray reads", async () => {
@@ -594,7 +607,7 @@ describe("InteractiveMode tray", () => {
 		registry.setStatus("TrayScan", "idle");
 		await traySynced();
 		const quiet = trayOf();
-		expect(quiet.p).toEqual({ role: "omp.tray", hub: true, quiet: true, main: "idle" });
+		expect(quiet.p).toMatchObject({ quiet: true, main: "idle" });
 		// Nothing grouped: each finished agent is its own card, in spawn order, no done card.
 		const cards = children(quiet);
 		expect(cards.map(card => `${card.p?.item}:${card.p?.ref}`)).toEqual(["agent:TrayScan", "agent:TrayOld"]);

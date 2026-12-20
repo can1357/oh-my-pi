@@ -36,6 +36,7 @@ describe("SelectorController model selector writes", () => {
 	let tempDir: TempDir;
 	let authStorage: AuthStorage;
 	let session: AgentSession | undefined;
+	const children: AgentSession[] = [];
 	let state: SettingsTestState | undefined;
 
 	beforeEach(async () => {
@@ -49,6 +50,7 @@ describe("SelectorController model selector writes", () => {
 		vi.restoreAllMocks();
 		restoreSettingsTestState(state);
 		state = undefined;
+		await Promise.all(children.splice(0).map(child => child.dispose()));
 		await session?.dispose();
 		session = undefined;
 		authStorage.close();
@@ -58,12 +60,12 @@ describe("SelectorController model selector writes", () => {
 		tempDir.removeSync();
 	});
 
-	function start(
+	function createSession(
 		settings: Settings,
 		initial: Model,
 		scope?: Pick<AgentSessionConfig, "scopedModels" | "scopedModelsFromSettings">,
-	): { controller: SelectorController; showError: () => unknown } {
-		const live = new AgentSession({
+	): AgentSession {
+		return new AgentSession({
 			agent: new Agent({ initialState: { model: initial, systemPrompt: ["Test"], tools: [], messages: [] } }),
 			sessionManager: SessionManager.inMemory(),
 			settings,
@@ -71,6 +73,14 @@ describe("SelectorController model selector writes", () => {
 			obfuscator: new SecretObfuscator([]),
 			...scope,
 		});
+	}
+
+	function start(
+		settings: Settings,
+		initial: Model,
+		scope?: Pick<AgentSessionConfig, "scopedModels" | "scopedModelsFromSettings">,
+	): { controller: SelectorController; showError: () => unknown } {
+		const live = createSession(settings, initial, scope);
 		session = live;
 		const showError = vi.fn();
 		const focused = signal<UiNode | null>(null);
@@ -109,7 +119,10 @@ describe("SelectorController model selector writes", () => {
 	}
 
 	type PickerProps = modelPickerModule.ModelPickerProps;
-	function openModelPicker(controller: SelectorController): {
+	function openModelPicker(
+		controller: SelectorController,
+		targets?: readonly { id: string; session: AgentSession }[],
+	): {
 		callbacks: PickerProps["callbacks"];
 		options: NonNullable<PickerProps["options"]>;
 	} {
@@ -118,7 +131,8 @@ describe("SelectorController model selector writes", () => {
 			opened = { callbacks: props.callbacks, options: props.options ?? {} };
 			return jsx("picker", {});
 		});
-		controller.showModelSelector({ temporaryOnly: true });
+		if (targets) controller.showAgentModelPicker(targets);
+		else controller.showModelSelector({ temporaryOnly: true });
 		if (!opened) throw new Error("model picker was not opened");
 		return opened;
 	}
@@ -130,6 +144,46 @@ describe("SelectorController model selector writes", () => {
 		if (project) await Bun.write(tempDir.join(".omp", "config.yml"), YAML.stringify(project));
 		return Settings.init({ agentDir: tempDir.join("agent"), cwd: tempDir.path(), configFiles });
 	}
+
+	it("applies a confirmed agent pick only to the snapshotted sessions, including effort and speed", async () => {
+		const settings = await projectSettings();
+		const origin = model("claude-sonnet-4-5");
+		const opus = model("claude-opus-4-5");
+		const { controller, showError } = start(settings, origin);
+		const first = createSession(settings, origin);
+		const second = createSession(settings, origin);
+		const other = createSession(settings, origin);
+		children.push(first, second, other);
+		const role = settings.getModelRole("default");
+		const targets = [
+			{ id: "first", session: first },
+			{ id: "second", session: second },
+		];
+		const meta = { thinkingLevel: Effort.High, speed: "fast" } as const;
+
+		const cancelled = openModelPicker(controller, targets);
+		cancelled.callbacks.onCancel();
+		await cancelled.callbacks.onPick(opus, "anthropic/claude-opus-4-5", meta);
+		expect([first.model?.id, second.model?.id]).toEqual([origin.id, origin.id]);
+
+		const opened = openModelPicker(controller, targets);
+		targets.splice(0, targets.length, { id: "other", session: other });
+		await opened.callbacks.onPick(opus, "anthropic/claude-opus-4-5", meta);
+
+		expect(showError).not.toHaveBeenCalled();
+		for (const child of [first, second]) {
+			expect([child.model?.id, child.configuredThinkingLevel(), child.effectiveServiceTier(opus)]).toEqual([
+				opus.id,
+				Effort.High,
+				"priority",
+			]);
+		}
+		for (const untouched of [session!, other]) {
+			expect(untouched.model?.id).toBe(origin.id);
+			expect(untouched.serviceTierByFamily.anthropic).toBeUndefined();
+		}
+		expect(settings.getModelRole("default")).toEqual(role);
+	});
 
 	it("shows and keeps the session's own level on its current model, not its role's", async () => {
 		const sonnet = model("claude-sonnet-4-5");
