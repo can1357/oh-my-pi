@@ -491,11 +491,12 @@ fn fallback_variants(hunk: &DiffHunk, aggressive: bool) -> Vec<HunkVariant> {
 			|| !matches!(
 				variant.kind,
 				HunkVariantKind::CollapseRepeated | HunkVariantKind::SingleLine
-			)) && seen.insert(format!(
-			"{}||{}",
-			variant.old_lines.join("\n"),
-			variant.new_lines.join("\n")
-		))
+			))
+			&& seen.insert(format!(
+				"{}||{}",
+				variant.old_lines.join("\n"),
+				variant.new_lines.join("\n")
+			))
 	});
 	variants
 }
@@ -1536,22 +1537,26 @@ struct AppliedEntry {
 /// Diff presence for create/update entries, checked before rename
 /// resolution so a rename-only entry reports the missing diff instead
 /// of a destination error. `entry` is the 1-based entry index when the
-/// caller iterates a multi-entry batch.
-fn require_diff<'a>(input: &PatchInput<'a>, entry: Option<usize>) -> Result<&'a str, EditError> {
+/// caller iterates a multi-entry batch. Returns the entry's diff for
+/// create/update, or `None` for delete, which carries no diff.
+fn require_diff<'a>(
+	input: &PatchInput<'a>,
+	entry: Option<usize>,
+) -> Result<Option<&'a str>, EditError> {
 	let label = match entry {
 		Some(n) => format!("entry {n} for {}", input.path),
 		None => input.path.to_owned(),
 	};
 	match input.op {
-		Operation::Delete => Ok(input.diff.unwrap_or("")),
-		Operation::Create => input.diff.ok_or_else(|| {
+		Operation::Delete => Ok(None),
+		Operation::Create => input.diff.map(Some).ok_or_else(|| {
 			EditError::apply(format!(
 				"Create operation requires diff (file content): {label} has no diff. Set diff to the \
 				 full file content. No file was changed."
 			))
 		}),
 		Operation::Update => match input.diff {
-			Some(diff) => Ok(diff),
+			Some(diff) => Ok(Some(diff)),
 			None => Err(EditError::apply(match input.rename {
 				Some(rename) => format!(
 					"Update operation requires diff (hunks): {label} carries rename={rename:?} but no \
@@ -1582,7 +1587,7 @@ fn apply_entry(
 	let move_to = validate_rename(input, &resolved, files)?;
 	match input.op {
 		Operation::Create => {
-			let diff = required_diff;
+			let diff = required_diff.expect("presence checked by require_diff above");
 			// Existence must not decode, but the generated-file guard must
 			// still run: an undecodable file still exists, and a generated
 			// one still rejects on overwrite. try_read runs the guard before
@@ -1654,7 +1659,7 @@ fn apply_entry(
 			}
 		},
 		Operation::Update => {
-			let diff = required_diff;
+			let diff = required_diff.expect("presence checked by require_diff above");
 			let read = files.read(input.path)?;
 			let (after, warnings) = if input.first_match
 				&& move_to.is_some()
@@ -1890,7 +1895,7 @@ impl ModeEngine for PatchEngine {
 			}
 			match input.op {
 				Operation::Create => {
-					let diff = required_diff;
+					let diff = required_diff.expect("presence checked by require_diff above");
 					let normalized = normalize_create_content(diff);
 					current = if normalized.ends_with('\n') {
 						normalized
@@ -1918,7 +1923,7 @@ impl ModeEngine for PatchEngine {
 							format!("File not found: {path}"),
 						));
 					}
-					let diff = required_diff;
+					let diff = required_diff.expect("presence checked by require_diff above");
 					let hunks = if self.first_match {
 						parse_apply_patch_hunks(diff)?
 					} else {
