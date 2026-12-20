@@ -12,6 +12,7 @@ import { cfgBtwInject } from "@oh-my-pi/pi-coding-agent/modes/settings";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { BTW_INJECT_LABEL, BTW_INJECTED_LABEL } from "@oh-my-pi/pi-coding-agent/modes/view-model/overlays/btw-inject";
 import { BtwHistoryStore } from "@oh-my-pi/pi-coding-agent/session/btw-history";
+import { journalCompletion } from "@oh-my-pi/pi-coding-agent/session/model-usage-journal";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { Shell, type TranscriptBlock } from "@oh-my-pi/pi-coding-agent/ui/shell/index";
 import * as clipboard from "@oh-my-pi/pi-coding-agent/utils/clipboard";
@@ -135,6 +136,7 @@ function makeCtx(session: Session, settings: Readonly<Record<string, unknown>> =
 		setShowImages: showImages.set,
 		sessionManager: {
 			getLeafId: () => leafId,
+			isLeafUnchanged: (captured: string) => captured === leafId,
 			getSessionId: () => sessionId,
 			getArtifactsDir: () => undefined,
 			ensureOnDisk: async () => {},
@@ -800,6 +802,43 @@ describe("BtwController", () => {
 			"session-1",
 			[screenshot],
 		);
+	});
+
+	// Failure mode: the side turn journals its spend under the leaf it was asked at, which moves the leaf onto the usage
+	// entry, so the answer is refused with "the session changed since /btw started" although nothing else touched it.
+	it("branches an answer whose turn journaled its spend on the session", async () => {
+		await withManager(async manager => {
+			manager.appendMessage({ role: "user", content: "Main task", timestamp: Date.now() });
+			const leaf = manager.getLeafId();
+			const turn: Turn = vi.fn(async () => {
+				const answer = reply("Side answer");
+				journalCompletion(manager, { purpose: "btw" })?.(answer.assistantMessage);
+				return answer;
+			});
+			const ctx = makeCtx(fakeSession(turn));
+			ctx.sessionManager = manager;
+			const controller = track(new BtwController(ctx));
+			await controller.start("Side question");
+			await drain();
+
+			const leafEntry = manager.getLeafEntry()?.type;
+			const branchable = controller.canBranch();
+			const branched = await controller.handleBranch();
+			await controller.dispose();
+
+			expect({ leafEntry, branchable, branched }).toEqual({
+				leafEntry: "model_usage",
+				branchable: true,
+				branched: true,
+			});
+			expect(ctx.handleBtwBranch).toHaveBeenCalledWith(
+				"Side question",
+				expect.anything(),
+				leaf,
+				manager.getSessionId(),
+				undefined,
+			);
+		});
 	});
 
 	it("copies the sanitized visible reply text after a complete non-empty reply", async () => {

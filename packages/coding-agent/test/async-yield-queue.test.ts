@@ -40,6 +40,7 @@ function createHarness(streaming: boolean) {
 		injectStreaming: message => void followUps.push(message),
 		injectIdle: async messages => void prompts.push(messages),
 		scheduleIdleFlush: run => void scheduledFlushes.push(run),
+		recordWithoutTurn: () => {},
 	});
 	queue.register<AsyncEntry>("async-result", {
 		isStale: entry => manager.isDeliverySuppressed(entry.jobId),
@@ -135,6 +136,7 @@ for (const stage of ["stale check", "build"] as const) {
 				isStreaming: () => true,
 				injectIdle: async () => {},
 				scheduleIdleFlush: () => {},
+				recordWithoutTurn: () => {},
 			});
 			queue.register("failing", {
 				isStale: () => {
@@ -179,6 +181,7 @@ test.each(refusalDisplayRows())(
 				throw failure;
 			},
 			scheduleIdleFlush: () => {},
+			recordWithoutTurn: () => {},
 		});
 		queue.register<AsyncEntry>("async-result", { build: buildAsyncMessage });
 		const receipt = queue
@@ -213,6 +216,7 @@ test.each(refusalDisplayRows())(
 			},
 			injectIdle: async () => {},
 			scheduleIdleFlush: () => {},
+			recordWithoutTurn: () => {},
 		});
 		queue.register<AsyncEntry>("failing", { build: buildAsyncMessage });
 		queue.register<AsyncEntry>("later", { build: buildAsyncMessage });
@@ -247,6 +251,7 @@ test.each(refusalDisplayRows())(
 			scheduleIdleFlush: () => {
 				throw failure;
 			},
+			recordWithoutTurn: () => {},
 		});
 		queue.register<AsyncEntry>("async-result", { build: buildAsyncMessage });
 		let receipt: Promise<void> | undefined;
@@ -273,6 +278,7 @@ test("puts held entries an unaccepted request took back at their own positions a
 		isStreaming: () => false,
 		injectIdle: async () => {},
 		scheduleIdleFlush: () => {},
+		recordWithoutTurn: () => {},
 		refusals: () => refusals,
 	});
 	queue.register<string>("notice", {
@@ -303,4 +309,98 @@ test("puts held entries an unaccepted request took back at their own positions a
 	for (const entry of taken) entry.restore();
 
 	expect(contents(queue.takeHeld(2))).toEqual(["held later\nfirst held\nsecond held"]);
+});
+
+// Failure mode: a turn that cannot start took one kind's entries with and without a receipt in one message, and the
+// message handed back for recording still holds the receipted entry, which its sender then sends again, so the model
+// reads it twice; or the receipt never learns the start failed.
+test("builds a failed start's entries without a receipt into their own message and rejects each receipt", async () => {
+	const queue = new YieldQueue({
+		isStreaming: () => true,
+		injectIdle: async () => {},
+		scheduleIdleFlush: () => {},
+		recordWithoutTurn: () => {},
+	});
+	queue.register<AsyncEntry>("async-result", { build: buildAsyncMessage });
+	const receipt = queue
+		.enqueueWithReceipt<AsyncEntry>("async-result", { jobId: "receipted", result: "sent again by its sender" })
+		.then(
+			() => "delivered",
+			(error: unknown) => error,
+		);
+	queue.enqueue<AsyncEntry>("async-result", { jobId: "receiptless", result: "sent by no one again" });
+	const delivery = queue.takeIdle();
+	expect(delivery.messages.map(deliveredIds)).toEqual([["receipted", "receiptless"]]);
+	const failure = new Error("No model configured");
+
+	expect(delivery.takeReceiptless(failure).map(deliveredIds)).toEqual([["receiptless"]]);
+	expect(await receipt).toBe(failure);
+	expect(queue.has()).toBe(false);
+});
+
+// Failure mode: a refusal is accepted between a turn's take and its failed start, and the entry without authority that
+// refusal holds is handed back for recording, so it enters the transcript before an explicit request carries it.
+test("keeps held a failed start's entry without a receipt that a refusal accepted since its take holds", () => {
+	let refusals: { latest: number; holding: number | undefined } = { latest: 0, holding: undefined };
+	const queue = new YieldQueue({
+		isStreaming: () => false,
+		injectIdle: async () => {},
+		scheduleIdleFlush: () => {},
+		recordWithoutTurn: () => {},
+		refusals: () => refusals,
+	});
+	const build = (notices: string[]): AgentMessage => ({
+		role: "custom",
+		customType: "notice",
+		content: notices.join("\n"),
+		display: false,
+		attribution: "agent",
+		timestamp: 0,
+	});
+	queue.register<string>("notice", { build });
+	queue.register<string>("job-notice", { build, outside: true });
+	queue.enqueue("notice", "notice without authority");
+	queue.enqueue("job-notice", "job notice");
+	const delivery = queue.takeIdle();
+	refusals = { latest: 1, holding: 1 };
+
+	const unsent = delivery.takeReceiptless(new Error("No model configured"));
+	expect(unsent.map(message => (message as CustomMessage).content)).toEqual(["job notice"]);
+	expect(queue.takeHeld(1).map(({ message }) => (message as CustomMessage).content)).toEqual([
+		"notice without authority",
+	]);
+});
+
+// Failure mode: the idle flush's turn fails to start for another reason than a busy agent, and the entry queued
+// without a receipt is dropped with it, or queued again for another start that fails the same way; or the receipted
+// entry is recorded too, so its sender's retry repeats it.
+test("hands a failed idle start's entries without a receipt to the host to record once and rejects each receipt", async () => {
+	const failure = new Error("No model configured");
+	const scheduled: Array<() => Promise<void>> = [];
+	const recorded: AgentMessage[][] = [];
+	const queue = new YieldQueue({
+		isStreaming: () => false,
+		injectIdle: async () => {
+			throw failure;
+		},
+		scheduleIdleFlush: run => void scheduled.push(run),
+		recordWithoutTurn: messages => void recorded.push(messages),
+	});
+	queue.register<AsyncEntry>("async-result", { build: buildAsyncMessage });
+	const receipt = queue
+		.enqueueWithReceipt<AsyncEntry>("async-result", { jobId: "receipted", result: "sent again by its sender" })
+		.then(
+			() => "delivered",
+			(error: unknown) => error,
+		);
+	queue.enqueue<AsyncEntry>("async-result", { jobId: "receiptless", result: "sent by no one again" });
+
+	await scheduled[0]?.();
+
+	expect({
+		recorded: recorded.map(batch => batch.map(deliveredIds)),
+		queued: queue.has(),
+		flushes: scheduled.length,
+	}).toEqual({ recorded: [[["receiptless"]]], queued: false, flushes: 1 });
+	expect(await receipt).toBe(failure);
 });

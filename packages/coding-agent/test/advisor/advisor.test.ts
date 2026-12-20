@@ -474,6 +474,7 @@ describe("advisor", () => {
 					injected.push(...messages);
 				},
 				scheduleIdleFlush: onSchedule,
+				recordWithoutTurn: () => {},
 			});
 			const build = (entries: unknown[]) => (entries.length === 0 ? null : ({ role: "custom" } as AgentMessage));
 			yq.register<{ note: string }>("normal", { build });

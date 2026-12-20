@@ -305,7 +305,7 @@ export class BtwController {
 		if (!request.leafId) return "the session has no branch point";
 		if (
 			request.sessionId !== this.ctx.sessionManager.getSessionId() ||
-			request.leafId !== this.ctx.sessionManager.getLeafId()
+			!this.ctx.sessionManager.isLeafUnchanged(request.leafId)
 		)
 			return "the session changed since /btw started";
 		if (this.ctx.session.isStreaming) return "a turn is still running";

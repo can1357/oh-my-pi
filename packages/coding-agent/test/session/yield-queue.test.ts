@@ -22,6 +22,7 @@ function createHarness(streaming: boolean, injectIdle?: (messages: CommittableAs
 		injectStreaming: message => streamingMessages.push(message),
 		injectIdle: injectIdle ?? (async messages => void idleBatches.push(messages)),
 		scheduleIdleFlush: run => scheduledFlushes.push(run),
+		recordWithoutTurn: () => {},
 	});
 	/** Registers `kind`, by default building one message joining the entry ids. */
 	const register = (kind: string, dispatcher: Partial<YieldDispatcher<Entry>> = {}) =>

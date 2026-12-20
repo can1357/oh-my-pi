@@ -1,5 +1,7 @@
-import { afterEach, expect, it, vi } from "bun:test";
+import { afterEach, describe, expect, it, vi } from "bun:test";
+import type { StreamFn } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, ImageContent, Model } from "@oh-my-pi/pi-ai";
+import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { loadAdvisorTranscriptCosts } from "@oh-my-pi/pi-coding-agent/advisor/transcript-recorder";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type {
@@ -8,6 +10,8 @@ import type {
 	SessionBeforeBranchResult,
 } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { beginBtwTurn, runBtwTurn } from "@oh-my-pi/pi-coding-agent/session/btw-turn";
+import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
 import { createTestImageDescriptions } from "./helpers/image-description";
 import {
@@ -245,4 +249,105 @@ it("refuses when post-prompt work starts a turn while a branch hook is pending",
 	const { session } = harness;
 	session.queueDeferredMessage({ role: "custom", customType: "hidden", content: "", display: false, timestamp: 0 });
 	await expectBusy(harness);
+});
+
+describe("a /btw answer branched from the leaf its turn started at", () => {
+	const EARLIER = "Earlier request the person typed";
+	const EARLIER_REPLY = "Answer to that earlier request";
+	const BTW_QUESTION = "Side question the person asked with /btw";
+	const BTW_ANSWER = "Answer to that side question";
+
+	/** A stream function that answers every request with `text`. */
+	function answering(text: string): StreamFn {
+		return () => {
+			const stream = new AssistantMessageEventStream();
+			queueMicrotask(() => {
+				const message = createAssistantMessage(text);
+				stream.push({ type: "start", partial: message });
+				stream.push({ type: "done", reason: "stop", message });
+			});
+			return stream;
+		};
+	}
+
+	/** A saved session with EARLIER answered; side requests, the /btw turn's, answer BTW_ANSWER. */
+	async function answeredSession(): Promise<AgentSession> {
+		const { session } = createTestSession({
+			sessionManager: "persisted",
+			agent: { streamFn: answering(EARLIER_REPLY), convertToLlm },
+			config: { sideStreamFn: answering(BTW_ANSWER) },
+		});
+		await session.prompt(EARLIER, { origin: "outside" });
+		await session.waitForIdle();
+		// The controller saves the session file before it captures the leaf.
+		await session.sessionManager.ensureOnDisk();
+		return session;
+	}
+
+	/** The /btw turn the interactive controller runs for a new topic asked at `leafId`. */
+	function btwTurn(session: AgentSession, leafId: string | null) {
+		const { conversationKey } = beginBtwTurn(BTW_QUESTION, leafId);
+		return runBtwTurn(session, {
+			question: BTW_QUESTION,
+			inject: false,
+			working: false,
+			conversationKey,
+			onTextDelta: () => {},
+			signal: new AbortController().signal,
+		});
+	}
+
+	/** What a branch from `leafId` did: refused with its error, or the selected branch of the session it moved to. */
+	async function branchFrom(session: AgentSession, leafId: string | null, assistantMessage: AssistantMessage) {
+		const sourceFile = session.sessionFile;
+		try {
+			if (!leafId) throw new Error("Expected a leaf to branch /btw from");
+			const result = await session.branchFromBtw(
+				BTW_QUESTION,
+				assistantMessage,
+				leafId,
+				session.sessionManager.getSessionId(),
+			);
+			return {
+				cancelled: result.cancelled,
+				movedToNewSession: result.sessionFile !== sourceFile,
+				branch: session.sessionManager
+					.buildSessionContext()
+					.messages.flatMap(message => {
+						const serialized = JSON.stringify(message);
+						return (
+							[EARLIER, EARLIER_REPLY, BTW_QUESTION, BTW_ANSWER].find(marker => serialized.includes(marker)) ??
+							[]
+						);
+					})
+					.join(" | "),
+			};
+		} catch (error) {
+			return { refused: error instanceof Error ? error.message : String(error) };
+		}
+	}
+
+	const BRANCHED = {
+		cancelled: false,
+		movedToNewSession: true,
+		branch: [EARLIER, EARLIER_REPLY, BTW_QUESTION, BTW_ANSWER].join(" | "),
+	};
+
+	// Failure mode: the turn's usage journal moves the leaf, so every branch action after a /btw answer is refused with
+	// "session changed since /btw started" although nothing else touched the session.
+	it("branches with the question and its answer when the leaf is captured before the turn", async () => {
+		const session = await answeredSession();
+		const leafId = session.sessionManager.getLeafId();
+		const { assistantMessage } = await btwTurn(session, leafId);
+
+		expect(await branchFrom(session, leafId, assistantMessage)).toEqual(BRANCHED);
+	});
+
+	// Contrast: a leaf read after the turn is wherever the turn left it, so the branch is allowed.
+	it("branches when the leaf is captured after the turn", async () => {
+		const session = await answeredSession();
+		const { assistantMessage } = await btwTurn(session, session.sessionManager.getLeafId());
+
+		expect(await branchFrom(session, session.sessionManager.getLeafId(), assistantMessage)).toEqual(BRANCHED);
+	});
 });

@@ -1071,6 +1071,7 @@ describe("AsyncJobManager", () => {
 			isStreaming: () => true,
 			injectIdle: async () => {},
 			scheduleIdleFlush: () => {},
+			recordWithoutTurn: () => {},
 		});
 		queue.register<{ jobId: string }>("async-result", {
 			isStale: entry => manager.isDeliverySuppressed(entry.jobId),

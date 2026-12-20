@@ -12,17 +12,21 @@ import { type IrcMessage } from "@oh-my-pi/pi-coding-agent/irc/irc-types";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { AgentRegistry, type AgentRegistryApi } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
+import { SessionSecrets } from "@oh-my-pi/pi-coding-agent/secrets/session-secrets";
 import { AgentSession, type AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { AsyncNotifyEntry } from "@oh-my-pi/pi-coding-agent/session/async-notify";
 import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { IrcBridge, type IrcBridgeHost } from "@oh-my-pi/pi-coding-agent/session/irc-bridge";
 import type { CustomMessage } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { ASYNC_NOTIFY_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/transcript/messages";
+import {
+	ASYNC_NOTIFY_MESSAGE_TYPE,
+	LAUNCH_COMPLETION_MESSAGE_TYPE,
+} from "@oh-my-pi/pi-coding-agent/session/transcript/messages";
 import { attachIrcWakeTurnMonitor } from "@oh-my-pi/pi-coding-agent/task/executor";
 import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
 import { TempDir, untilAborted } from "@oh-my-pi/pi-utils";
-import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
+import { createAssistantMessage, createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import { bareSessionOptions } from "../helpers/sdk-bare-session";
 import { createSessionDefaults } from "../helpers/session-defaults";
 import { until } from "../helpers/tcodingagen21";
@@ -652,6 +656,109 @@ describe("IRC", () => {
 			expect(session.ircWakesPending).toBe(false);
 		});
 
+		const KEPT = "Request on the branch the navigation selects";
+		const KEPT_REPLY = "Answer on the branch the navigation selects";
+		const LEFT = "Request on the branch the navigation leaves";
+		const LEFT_REPLY = "Answer on the branch the navigation leaves";
+
+		/**
+		 * A session on the branch KEPT, its reply, LEFT, its reply; each wake records the history its turn starts from in
+		 * `histories`. `navigate()` starts a tree navigation to KEPT's reply, and resolves once it parks after it moved the
+		 * leaf and before it rebuilds the transcript, with the navigation; `release()` lets it finish.
+		 */
+		function sessionAboutToNavigate() {
+			const { session, sessionManager } = createRealSession();
+			sessions.push(session);
+			sessionManager.appendMessage({ role: "user", content: KEPT, timestamp: Date.now() });
+			const target = sessionManager.appendMessage(createAssistantMessage(KEPT_REPLY));
+			sessionManager.appendMessage({ role: "user", content: LEFT, timestamp: Date.now() });
+			sessionManager.appendMessage(createAssistantMessage(LEFT_REPLY));
+			session.agent.replaceMessages(sessionManager.buildSessionContext().messages);
+			const wait = scheduler.wait.bind(scheduler);
+			vi.spyOn(scheduler, "wait").mockImplementation((_delay, options) => wait(0, options));
+			const histories: string[][] = [];
+			vi.spyOn(session.agent, "prompt").mockImplementation(async () => {
+				histories.push(
+					session.agent.state.messages.flatMap(message => {
+						const serialized = JSON.stringify(message);
+						return [KEPT, KEPT_REPLY, LEFT, LEFT_REPLY].find(marker => serialized.includes(marker)) ?? [];
+					}),
+				);
+			});
+			const proceed = Promise.withResolvers<void>();
+			const navigate = async () => {
+				const parked = Promise.withResolvers<void>();
+				const load = SessionSecrets.prototype.load;
+				vi.spyOn(SessionSecrets.prototype, "load").mockImplementationOnce(async function (
+					this: SessionSecrets,
+					...args
+				) {
+					parked.resolve();
+					await proceed.promise;
+					return load.apply(this, args);
+				});
+				const navigating = session.navigateTree(target, {});
+				await parked.promise;
+				return { navigating };
+			};
+			return { session, histories, navigate, release: () => proceed.resolve() };
+		}
+
+		/** Waits out the delivery window and the wake it starts. */
+		async function settleWake(session: AgentSession): Promise<void> {
+			await session.waitForIdle();
+			await session.waitForStreamEnd();
+		}
+
+		// Failure mode: a peer's message reaches a session while a tree navigation awaits, after the leaf moved and before
+		// the transcript is rebuilt: its wake turn starts from the transcript the navigation leaves, so the model answers
+		// over history the person navigated away from, and the record and reply land on the selected branch without it.
+		it("starts a wake from the branch a tree navigation selected, not from the branch it left", async () => {
+			const { session, histories, navigate, release } = sessionAboutToNavigate();
+			const { navigating } = await navigate();
+
+			const outcome = await session.deliverIrcMessage(inbound("msg-mid-navigation", "status?"));
+			await settleWake(session);
+			const startedWhileNavigating = histories.length;
+			release();
+			await navigating;
+			await settleWake(session);
+
+			expect({ outcome, startedWhileNavigating, histories }).toEqual({
+				outcome: "woken",
+				startedWhileNavigating: 0,
+				histories: [[KEPT, KEPT_REPLY]],
+			});
+		});
+
+		// Failure mode: a wake waits for a yield-contract change after its delivery window closed, a tree navigation starts
+		// meanwhile, and once the change settles the wake starts from the transcript the navigation leaves.
+		it("holds a wake that waited for a yield-contract change until a tree navigation started meanwhile ends", async () => {
+			const { session, histories, navigate, release } = sessionAboutToNavigate();
+			const refresh = vi.spyOn(session, "proposeHeadRefresh").mockResolvedValue(undefined);
+			await session.setWorkPoolYieldItems([{ id: "pool#1", index: 1 }]);
+			const refreshing = Promise.withResolvers<void>();
+			refresh.mockImplementationOnce(() => refreshing.promise);
+			const clearing = session.setWorkPoolYieldItems([]);
+			expect(await session.deliverIrcMessage(inbound("msg-behind-contract", "status?"))).toBe("woken");
+			// The delivery window closes; its wake waits for the contract change.
+			await session.waitForIdle();
+			const { navigating } = await navigate();
+
+			refreshing.resolve();
+			await clearing;
+			await settleWake(session);
+			const startedWhileNavigating = histories.length;
+			release();
+			await navigating;
+			await settleWake(session);
+
+			expect({ startedWhileNavigating, histories }).toEqual({
+				startedWhileNavigating: 0,
+				histories: [[KEPT, KEPT_REPLY]],
+			});
+		});
+
 		it("queues peer IRC as an interrupt while a turn is streaming", async () => {
 			const { session, promptSpy } = realSession(true);
 
@@ -757,22 +864,26 @@ describe("IRC", () => {
 				}
 			}
 
-			/** How often the transcript and the saved session hold the IRC record of message `id`. */
-			function recorded(session: AgentSession, id: string): { transcript: number; saved: number } {
+			/** How often the transcript and the saved session hold a `customType` record whose details hold `marker`. */
+			function recorded(
+				session: AgentSession,
+				marker: string,
+				customType = "irc:incoming",
+			): { transcript: number; saved: number } {
 				return {
 					transcript: session.messages.filter(
 						message =>
 							message.role === "custom" &&
-							message.customType === "irc:incoming" &&
-							JSON.stringify(message.details).includes(id),
+							message.customType === customType &&
+							JSON.stringify(message.details).includes(marker),
 					).length,
 					saved: session.sessionManager
 						.getEntries()
 						.filter(
 							entry =>
 								entry.type === "custom_message" &&
-								entry.customType === "irc:incoming" &&
-								JSON.stringify(entry.details).includes(id),
+								entry.customType === customType &&
+								JSON.stringify(entry.details).includes(marker),
 						).length,
 				};
 			}
@@ -818,6 +929,150 @@ describe("IRC", () => {
 					recorded: recorded(session, "msg-with-model"),
 				}).toEqual({ windows: 1, starts: 1, requestsCarrying: 1, recorded: { transcript: 1, saved: 1 } });
 			});
+
+			const NOTICE_LINE = "ERROR: the web service lost its database";
+			const EXIT_UNIT = "web-unit-1";
+
+			/**
+			 * Queues a supervised service's matching line, which has no receipt, and its exit, whose receipt tells the broker
+			 * whether to send it again. Returns how that receipt settles.
+			 */
+			function queueServiceNotices(session: AgentSession): Promise<unknown> {
+				const owner = session.sessionManager.getSessionId();
+				session.queueServiceNotify({
+					id: "web",
+					type: "service",
+					pattern: "ERROR",
+					owner,
+					running: () => false,
+					lines: [NOTICE_LINE],
+					omitted: 0,
+					stopped: false,
+				});
+				return session
+					.queueLaunchCompletion({
+						ev: "completed",
+						completionId: "web-exit",
+						owner,
+						unit: {
+							id: EXIT_UNIT,
+							kind: "proc",
+							scope: { kind: "session", id: owner },
+							key: "web",
+							label: "web",
+							generation: "1",
+							state: "failed",
+							pids: [],
+							exitCode: 1,
+							createdAt: 1,
+							startedAt: 1,
+							exitedAt: 2,
+							restartCount: 0,
+							outputBytes: 0,
+							owner,
+							leases: 0,
+							policy: { hold: "leases", idleMs: 0, onIdle: "stop", restart: "no", survive: "none" },
+							supervised: true,
+						},
+					})
+					.then(
+						() => "delivered",
+						(error: unknown) => error,
+					);
+			}
+
+			/** The two starts that take queued background notices: the idle flush's own turn, and a peer's wake turn. */
+			const NOTICE_STARTS: Array<{ name: string; start(session: AgentSession): unknown; carried: string[] }> = [
+				{
+					name: "the idle flush",
+					start: () => undefined,
+					carried: [ASYNC_NOTIFY_MESSAGE_TYPE, LAUNCH_COMPLETION_MESSAGE_TYPE],
+				},
+				{
+					name: "a peer's wake",
+					start: session => session.deliverIrcMessage(inbound("msg-notices", "Peer note while a service failed")),
+					carried: ["irc:incoming", ASYNC_NOTIFY_MESSAGE_TYPE, LAUNCH_COMPLETION_MESSAGE_TYPE],
+				},
+			];
+
+			// Failure mode: a background notice queued without a receipt rides a turn that cannot start for want of a model,
+			// and is dropped with the start, since no sender sends it again; or it is queued again and starts another turn
+			// that fails the same way. The exit notice, which has a receipt, must still fail back to its sender.
+			it.each(NOTICE_STARTS)(
+				"records a receiptless background notice once without a turn when $name cannot start one for want of a model",
+				async row => {
+					const session = await sdkSession(false);
+					expect(session.model).toBeUndefined();
+					const windows = passTwoDeliveryWindows();
+					const starts = vi.spyOn(session.agent, "prompt");
+
+					const started = row.start(session);
+					const exit = queueServiceNotices(session);
+					await started;
+					await Promise.race([settleTwoWindows(session), windows.held]);
+
+					expect({
+						windows: windows.opened(),
+						starts: starts.mock.calls.length,
+						carried: [starts.mock.calls[0]?.[0] as unknown]
+							.flat()
+							.map(message => (message as CustomMessage).customType),
+						notice: recorded(session, NOTICE_LINE, ASYNC_NOTIFY_MESSAGE_TYPE),
+						exit: recorded(session, EXIT_UNIT, LAUNCH_COMPLETION_MESSAGE_TYPE),
+						queued: session.yieldQueue.has(),
+					}).toEqual({
+						windows: 1,
+						starts: 1,
+						carried: row.carried,
+						notice: { transcript: 1, saved: 1 },
+						exit: { transcript: 0, saved: 0 },
+						queued: false,
+					});
+					expect(await exit).toBeInstanceOf(Error);
+				},
+			);
+
+			// Failure mode: a turn that runs also has its background notices recorded without one, so the transcript holds
+			// them twice, or the turn does not send them and the exit notice's sender is never told it was delivered.
+			it.each(NOTICE_STARTS)(
+				"sends background notices in the turn $name starts when the session has a model",
+				async row => {
+					const session = await sdkSession(true);
+					expect(session.model).toBeDefined();
+					const mock = createMockModel({ responses: [{ content: ["on it"] }] });
+					session.agent.streamFn = mock.stream;
+					const windows = passTwoDeliveryWindows();
+					const starts = vi.spyOn(session.agent, "prompt");
+
+					const started = row.start(session);
+					const exit = queueServiceNotices(session);
+					await started;
+					await Promise.race([settleTwoWindows(session), windows.held]);
+
+					expect({
+						windows: windows.opened(),
+						starts: starts.mock.calls.length,
+						carried: [starts.mock.calls[0]?.[0] as unknown]
+							.flat()
+							.map(message => (message as CustomMessage).customType),
+						requestsCarrying: mock.calls.filter(call =>
+							JSON.stringify(call.context.messages).includes(NOTICE_LINE),
+						).length,
+						notice: recorded(session, NOTICE_LINE, ASYNC_NOTIFY_MESSAGE_TYPE),
+						exit: recorded(session, EXIT_UNIT, LAUNCH_COMPLETION_MESSAGE_TYPE),
+						queued: session.yieldQueue.has(),
+					}).toEqual({
+						windows: 1,
+						starts: 1,
+						carried: row.carried,
+						requestsCarrying: 1,
+						notice: { transcript: 1, saved: 1 },
+						exit: { transcript: 1, saved: 1 },
+						queued: false,
+					});
+					expect(await exit).toBe("delivered");
+				},
+			);
 		});
 	});
 });

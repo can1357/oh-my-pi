@@ -50,6 +50,12 @@ export interface YieldQueueOptions {
 	scheduleIdleFlush(run: () => Promise<void>): void;
 	/** @internal The host's refusals; without it nothing is held. Only AgentSession passes it. */
 	refusals?(): YieldRefusals;
+	/**
+	 * Records messages in the transcript without starting a turn. An idle flush whose turn failed to start for another
+	 * reason than a busy agent hands it the entries without a receipt: no sender sends them again, and another start
+	 * would fail the same way.
+	 */
+	recordWithoutTurn(messages: AgentMessage[]): void;
 }
 
 type YieldFlushMode = "streaming" | "idle";
@@ -86,17 +92,23 @@ interface Settlement {
 
 /**
  * Messages {@link YieldQueue.takeIdle} built for a turn about to start. The agent loop settles
- * their entries as it commits the messages; `commit` and `discard` settle them when no loop does.
+ * their entries as it commits the messages; `commit` settles them when no loop does.
  * For a turn that never started, `restore` puts every entry back at the head of its kind's queue,
  * unsettled, in order; `restoreReceiptless` puts back only entries without a receipt and rejects
- * each receipt with `error`, so its sender decides whether to send again.
+ * each receipt with `error`, so its sender decides whether to send again. For a start that another
+ * try would fail the same way, `takeReceiptless` rejects the receipts likewise and returns the entries
+ * without one, built without the others, for its caller to record without a turn; an entry a refusal
+ * accepted since the take holds goes back to its queue, held, as a drain would leave it.
  */
-export interface IdleDelivery extends Settlement {
+export interface IdleDelivery {
 	readonly messages: AgentMessage[];
+	commit(): void;
 	/** @internal */
 	restore(): void;
 	/** @internal */
 	restoreReceiptless(error: Error): void;
+	/** @internal */
+	takeReceiptless(error: Error): AgentMessage[];
 }
 
 export class YieldQueue {
@@ -202,12 +214,15 @@ export class YieldQueue {
 	#syncHold(): void {
 		const holding = this.#standingHold();
 		if (holding === undefined) return;
-		for (const [kind, entries] of this.#entries) {
-			if (this.#dispatchers.get(kind)?.outside) continue;
-			for (const entry of entries) {
-				const since = entry.deliverableSince ?? 0;
-				if (entry.heldUnder === undefined && since < holding) entry.heldUnder = since + 1;
-			}
+		for (const [kind, entries] of this.#entries) this.#holdEntries(kind, entries, holding);
+	}
+
+	/** Holds `kind`'s `entries` that the standing refusal `holding` holds, as {@link #syncHold} does for queued ones. */
+	#holdEntries(kind: string, entries: readonly StoredEntry[], holding: number): void {
+		if (this.#dispatchers.get(kind)?.outside) return;
+		for (const entry of entries) {
+			const since = entry.deliverableSince ?? 0;
+			if (entry.heldUnder === undefined && since < holding) entry.heldUnder = since + 1;
 		}
 	}
 
@@ -237,7 +252,9 @@ export class YieldQueue {
 					delivery.restoreReceiptless(failure);
 					this.requestIdleFlush();
 				} else {
-					delivery.discard(failure);
+					// Sent again, the entries without a receipt would only meet a start that fails the same way.
+					const unsent = delivery.takeReceiptless(failure);
+					if (unsent.length > 0) this.#options.recordWithoutTurn(unsent);
 				}
 				logger.warn("Yield queue idle dispatch failed", { error });
 			}
@@ -277,29 +294,41 @@ export class YieldQueue {
 			messages.push(built.message);
 			taken.push({ kind, settlement: this.#attachEntrySettlement(built) });
 		}
+		const rejectReceipts = (error: Error) =>
+			taken.map(({ kind, settlement }) => {
+				const entries = settlement.take() ?? [];
+				this.#rejectEntries(
+					entries.filter(entry => entry.reject),
+					error,
+				);
+				return { kind, receiptless: entries.filter(entry => !entry.reject) };
+			});
 		return {
 			messages,
 			commit: () => {
 				for (const { settlement } of taken) settlement.commit();
 			},
-			discard: error => {
-				for (const { settlement } of taken) settlement.discard(error);
-			},
 			restore: () => {
 				for (const { kind, settlement } of taken) this.#putBack(kind, settlement.take() ?? []);
 			},
 			restoreReceiptless: error => {
-				for (const { kind, settlement } of taken) {
-					const entries = settlement.take() ?? [];
+				for (const { kind, receiptless } of rejectReceipts(error)) this.#putBack(kind, receiptless);
+			},
+			takeReceiptless: error => {
+				const holding = this.#standingHold();
+				const unsent: AgentMessage[] = [];
+				for (const { kind, receiptless } of rejectReceipts(error)) {
+					if (holding !== undefined) this.#holdEntries(kind, receiptless, holding);
 					this.#putBack(
 						kind,
-						entries.filter(entry => !entry.reject),
+						receiptless.filter(entry => entry.heldUnder !== undefined),
 					);
-					this.#rejectEntries(
-						entries.filter(entry => entry.reject),
-						error,
-					);
+					const dispatcher = this.#dispatchers.get(kind);
+					const deliverable = receiptless.filter(entry => entry.heldUnder === undefined);
+					const built = dispatcher && this.#build(kind, dispatcher, deliverable);
+					if (built) unsent.push(built.message);
 				}
+				return unsent;
 			},
 		};
 	}

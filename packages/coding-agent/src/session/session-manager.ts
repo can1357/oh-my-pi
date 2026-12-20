@@ -5112,6 +5112,19 @@ export class SessionManager {
 		return this.#index.leafId();
 	}
 
+	/**
+	 * Whether the leaf is still `leafId`, as a caller captured it: the leaf is that entry, or a chain of `model_usage`
+	 * entries hanging off it, since journaling a side call's spend ({@link appendModelUsage}) changes no conversation.
+	 */
+	isLeafUnchanged(leafId: string): boolean {
+		let entry = this.#index.leafEntry();
+		while (entry && entry.id !== leafId) {
+			if (entry.type !== "model_usage" || entry.parentId === null) return false;
+			entry = this.#index.get(entry.parentId);
+		}
+		return entry !== undefined;
+	}
+
 	getLeafEntry(): SessionEntry | undefined {
 		return this.#index.leafEntry();
 	}

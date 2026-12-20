@@ -67,6 +67,7 @@ import {
 	createTestSession,
 	disposeTestSessions,
 	harnessDir,
+	onDispose,
 	type TestSession,
 	type TestSessionOptions,
 } from "./helpers/t-agent-session-7";
@@ -2866,7 +2867,11 @@ describe("request settlement and provider history", () => {
 			...args
 		) {
 			reached.resolve();
-			await proceed.promise;
+			// The real restore ends on the setup's abort, so a parked one must too.
+			const [signal] = args;
+			const aborted = Promise.withResolvers<void>();
+			signal?.addEventListener("abort", () => aborted.resolve(), { once: true });
+			await Promise.race([proceed.promise, aborted.promise]);
 			try {
 				return await original.apply(this, args);
 			} finally {
@@ -3082,6 +3087,35 @@ describe("request settlement and provider history", () => {
 		expect(h.provider.requests.filter(request => newInput(request).includes(BACKGROUND_NOTE))).toHaveLength(row.sent);
 		expect(JSON.stringify(h.s.messages).split(BACKGROUND_NOTE).length - 1).toBe(row.sent);
 		if (receipt) expect(await receipt).toBeInstanceOf(AgentBusyError);
+	});
+
+	const JOB_NOTICE_KIND = "hold-job-notice";
+	const JOB_NOTICE = "Notice a background job queued without a receipt while the hold stood";
+
+	// Failure mode: while a refusal's hold stands, the idle flush's turn for a background job's notice fails to start for
+	// another reason than a busy agent, and the notice, queued without a receipt, is dropped for good; or the input the
+	// refusal holds is recorded with it, so later requests carry it ahead of the person's next request or twice.
+	it("records a job's receiptless notice once and keeps held input held when the idle flush's turn fails to start", async () => {
+		const h = startSession([refuse, answer]);
+		registerYieldKind(h.s, JOB_NOTICE_KIND, true);
+		await refusedRun(h);
+		h.s.yieldQueue.enqueue(MCP_KIND, MCP_MARKER);
+		const failed = Promise.withResolvers<void>();
+		vi.spyOn(h.agent, "prompt").mockImplementationOnce(async () => {
+			failed.resolve();
+			throw new Error("No model configured");
+		});
+
+		h.s.yieldQueue.enqueue(JOB_NOTICE_KIND, JOB_NOTICE);
+		await failed.promise;
+		await h.s.waitForIdle();
+
+		expect(JSON.stringify(h.s.messages).split(JOB_NOTICE).length - 1).toBe(1);
+		expectOutOfTranscript(h.s, [MCP_MARKER]);
+		await explicit(h.s, NEXT);
+		const next = h.provider.requests.at(-1);
+		expect(behind(next, NEXT, [MCP_MARKER])).toEqual({ counts: [1, 1], behind: true });
+		expect(occurrences(next, JOB_NOTICE)).toBe(1);
 	});
 
 	const ASIDE_NOTE = "Notice an MCP server queued while the run worked";
@@ -4708,6 +4742,190 @@ describe("next-turn messages a superseded turn took", () => {
 	});
 });
 
+describe("a session_stop continuation a hidden turn took", () => {
+	const STOP_CONTEXT = "Context the session_stop hook left for a continuation";
+
+	/**
+	 * The person's FIRST runs and ends; the session_stop hook asks once for a continuation, and the hidden turn that takes
+	 * it parks at its pre-prompt compaction.
+	 */
+	async function parkedContinuation() {
+		let stops = 0;
+		const provider = new Provider([answer]);
+		const test = await createExtensionSession(
+			pi =>
+				pi.on("session_stop", () =>
+					++stops === 1 ? { continue: true, additionalContext: STOP_CONTEXT } : undefined,
+				),
+			{
+				tools: [probeTool],
+				agent: { streamFn: provider.stream, convertToLlm },
+				config: { sideStreamFn: provider.side },
+			},
+		);
+		await initializeExtensions(test.session, {
+			reportSendError: () => {},
+			reportRuntimeError: () => {},
+			trackExtensionSend: () => {},
+		});
+		const h: Harness = { ...test, s: test.session, provider };
+		const reached = Promise.withResolvers<void>();
+		const proceed = Promise.withResolvers<void>();
+		onDispose(() => proceed.resolve());
+		const compact = SessionMaintenance.prototype.runPrePromptCompactionIfNeeded;
+		let setups = 0;
+		vi.spyOn(SessionMaintenance.prototype, "runPrePromptCompactionIfNeeded").mockImplementation(async function (
+			this: SessionMaintenance,
+			...args
+		) {
+			if (++setups === 2) {
+				reached.resolve();
+				await proceed.promise;
+			}
+			return compact.apply(this, args);
+		});
+		const running = h.s.prompt(FIRST, PERSON);
+		await reached.promise;
+		return { h, running, resume: () => proceed.resolve() };
+	}
+
+	// Failure mode: the person aborts while the hidden turn that took the stop hook's continuation is in its setup; the
+	// setup returns after the abort cleared the pending continuations and puts the one it took back, so the person's
+	// next request carries a continuation they stopped.
+	it("drops the continuation when the person aborts during the hidden turn's setup", async () => {
+		const { h, running, resume } = await parkedContinuation();
+		const aborting = h.s.abort();
+		resume();
+		await aborting;
+		await running;
+		await h.s.waitForIdle();
+		const from = h.provider.requests.length;
+		await explicit(h.s, NEXT);
+
+		expect(h.provider.requests.slice(from).map(request => occurrences(request, STOP_CONTEXT))).toEqual([0]);
+	});
+
+	const LATER = "Later request the person typed";
+
+	/** A session whose session_stop hook asks once for a continuation; `onStop` runs as the hook answers. */
+	async function stopHookSession(onStop: (h: Harness) => void): Promise<Harness> {
+		let stops = 0;
+		const provider = new Provider([answer]);
+		const loaded: { h?: Harness } = {};
+		const test = await createExtensionSession(
+			pi =>
+				pi.on("session_stop", () => {
+					if (++stops !== 1 || !loaded.h) return undefined;
+					onStop(loaded.h);
+					return { continue: true, additionalContext: STOP_CONTEXT };
+				}),
+			{
+				tools: [probeTool],
+				agent: { streamFn: provider.stream, convertToLlm },
+				config: { sideStreamFn: provider.side },
+			},
+		);
+		await initializeExtensions(test.session, {
+			reportSendError: () => {},
+			reportRuntimeError: () => {},
+			trackExtensionSend: () => {},
+		});
+		loaded.h = { ...test, s: test.session, provider };
+		return loaded.h;
+	}
+
+	/** Holds at `gate` the next wait for the agent's run to settle: the one the queued continuation's hidden turn makes. */
+	const holdSettleWait = (gate: SetupGate) => (h: Harness) => {
+		const waitForIdle = h.agent.waitForIdle.bind(h.agent);
+		vi.spyOn(h.agent, "waitForIdle").mockImplementationOnce(async () => {
+			await gate.wait();
+			return waitForIdle();
+		});
+	};
+
+	// Failure mode: the person aborts while the hidden turn waits for the run it continues to settle; that wait ends
+	// inside the abort's drain, before the abort drops the continuations, so the hidden turn takes the continuation and
+	// runs a turn with it.
+	it("runs no hidden turn when the person aborts while it waits for the run to settle", async () => {
+		const settle = hold();
+		const h = await stopHookSession(holdSettleWait(settle));
+		const running = h.s.prompt(FIRST, PERSON);
+		await settle.reached;
+		const aborting = h.s.abort();
+		settle.release();
+		await aborting;
+		await running;
+		await h.s.waitForIdle();
+		await explicit(h.s, NEXT);
+
+		expect(h.provider.requests.map(request => occurrences(request, STOP_CONTEXT))).toEqual([0, 0]);
+	});
+
+	// Contrast: with no abort, the hidden turn that waited for the run to settle runs once with the continuation, which
+	// NEXT's request then carries once in its history.
+	it("runs the hidden turn once after it waited for the run to settle", async () => {
+		const settle = hold();
+		const h = await stopHookSession(holdSettleWait(settle));
+		const running = h.s.prompt(FIRST, PERSON);
+		await settle.reached;
+		settle.release();
+		await running;
+		await h.s.waitForIdle();
+		await explicit(h.s, NEXT);
+
+		expect(h.provider.requests.map(request => occurrences(request, STOP_CONTEXT))).toEqual([0, 1, 1]);
+	});
+
+	/**
+	 * FIRST runs and ends; the hidden turn that takes the stop hook's continuation finds no API key and leaves it for the
+	 * person's next prompt. NEXT's setup takes it, then runs `nextSetup` at its pre-prompt compaction.
+	 */
+	async function continuationLeftForPerson(nextSetup: () => Promise<void>): Promise<Harness> {
+		const h = await stopHookSession(stopped => {
+			vi.spyOn(stopped.modelRegistry, "getApiKey").mockImplementationOnce(async () => undefined);
+		});
+		const compact = SessionMaintenance.prototype.runPrePromptCompactionIfNeeded;
+		vi.spyOn(SessionMaintenance.prototype, "runPrePromptCompactionIfNeeded").mockImplementation(async function (
+			this: SessionMaintenance,
+			...args
+		) {
+			if (JSON.stringify(args[0]).includes(NEXT)) await nextSetup();
+			return compact.apply(this, args);
+		});
+		await explicit(h.s, FIRST);
+		return h;
+	}
+
+	// Failure mode: the person aborts while the setup of the prompt that took the continuation waits; the abort drops the
+	// continuations still pending, and the setup, returning after it, puts the one it took back, so the person's later
+	// request carries a continuation they stopped.
+	it("drops the continuation when the person aborts the setup of the prompt that took it", async () => {
+		const setup = hold();
+		const h = await continuationLeftForPerson(setup.wait);
+		const running = h.s.prompt(NEXT, PERSON);
+		await setup.reached;
+		await h.s.abort();
+		setup.release();
+		await running.catch(() => undefined);
+		await h.s.waitForIdle();
+		await explicit(h.s, LATER);
+
+		expect(h.provider.requests.map(request => occurrences(request, STOP_CONTEXT))).toEqual([0, 0]);
+	});
+
+	// Contrast: a setup that ends with no run and no abort puts the continuation back for the person's next request.
+	it("keeps the continuation for the next request when the setup of the prompt that took it fails", async () => {
+		const h = await continuationLeftForPerson(async () => {
+			throw new Error("pre-prompt compaction failed");
+		});
+		await h.s.prompt(NEXT, PERSON).catch(() => undefined);
+		await h.s.waitForIdle();
+		await explicit(h.s, LATER);
+
+		expect(h.provider.requests.map(request => occurrences(request, STOP_CONTEXT))).toEqual([0, 1]);
+	});
+});
+
 describe("a live history edit that removes the running prompt", () => {
 	const label = (message: AgentMessage): string | undefined => {
 		if (message.role === "assistant") return "reply";
@@ -4776,6 +4994,146 @@ describe("a live history edit that removes the running prompt", () => {
 
 		const order = [EARLIER, "reply", FIRST, "reply"];
 		expect(recorded(h)).toEqual({ transcript: order, saved: order });
+	});
+
+	/** The provider accepts the request (its stream starts), waits at `gate`, then answers. */
+	const acceptedThenAnswered =
+		(gate: SetupGate): Turn =>
+		async (stream, call) => {
+			stream.push({ type: "start", partial: text("") });
+			await gate.wait();
+			stop(stream, call);
+		};
+
+	/** The saved reply ahead of the user entry holding `value`. */
+	function replyBefore(s: AgentSession, value: string): string {
+		const branch = s.sessionManager.getBranch();
+		const prompt = userEntryId(s, value);
+		const entry = branch
+			.slice(
+				0,
+				branch.findIndex(candidate => candidate.id === prompt),
+			)
+			.findLast(candidate => candidate.type === "message" && candidate.message.role === "assistant");
+		if (!entry) throw new Error(`Expected a saved reply ahead of ${value}`);
+		return entry.id;
+	}
+
+	// Failure mode: the provider accepted the request before a tree navigation moved the history off the running prompt,
+	// and the reply is recorded on the selected branch without the prompt it answers, so a resume and the next request
+	// show an answer to a question the history never asked.
+	it.each([
+		{ ends: "while the navigation awaits the secrets load", inWindow: true, target: "the running prompt" },
+		{ ends: "after the navigation", inWindow: false, target: "the running prompt" },
+		{ ends: "while the navigation awaits the secrets load", inWindow: true, target: "the reply before it" },
+		{ ends: "after the navigation", inWindow: false, target: "the reply before it" },
+	])("records the running prompt once ahead of a reply that ends $ends, after a navigation to $target", async row => {
+		const { h, gate, running } = await runningPrompt(acceptedThenAnswered);
+		const target = row.target === "the running prompt" ? userEntryId(h.s, FIRST) : replyBefore(h.s, FIRST);
+		if (row.inWindow) {
+			const parked = Promise.withResolvers<void>();
+			const proceed = Promise.withResolvers<void>();
+			const load = SessionSecrets.prototype.load;
+			vi.spyOn(SessionSecrets.prototype, "load").mockImplementationOnce(async function (
+				this: SessionSecrets,
+				...args
+			) {
+				parked.resolve();
+				await proceed.promise;
+				return load.apply(this, args);
+			});
+			const navigating = h.s.navigateTree(target, {});
+			await parked.promise;
+			const replySaved = Promise.withResolvers<void>();
+			h.s.sessionManager.onEntryAppended = entry => {
+				if (entry.type === "message" && entry.message.role === "assistant") replySaved.resolve();
+			};
+			gate.release();
+			await replySaved.promise;
+			h.s.sessionManager.onEntryAppended = undefined;
+			proceed.resolve();
+			await navigating;
+		} else {
+			await h.s.navigateTree(target, {});
+			gate.release();
+		}
+		await running;
+		await h.s.waitForIdle();
+
+		const order = [EARLIER, "reply", FIRST, "reply"];
+		expect(recorded(h)).toEqual({ transcript: order, saved: order });
+	});
+
+	// Failure mode: a run that records no reply to its accepted request, or no accepted request at all, records its
+	// prompt again on the branch a tree navigation selected.
+	it.each<{
+		name: string;
+		waiting: (gate: SetupGate) => Turn;
+		end: (h: Harness, gate: SetupGate) => Promise<unknown>;
+	}>([
+		{
+			name: "an abort of a request the provider accepted before the navigation",
+			waiting:
+				gate =>
+				async (stream, { options }) => {
+					stream.push({ type: "start", partial: text("") });
+					options?.signal?.addEventListener(
+						"abort",
+						() => stream.push({ type: "error", reason: "aborted", error: text("", "aborted") }),
+						{ once: true },
+					);
+					await gate.wait();
+				},
+			end: async (h, gate) => {
+				const aborting = h.s.abort();
+				gate.release();
+				await aborting;
+			},
+		},
+		{
+			name: "an abort of a request the provider accepts after the navigation",
+			waiting:
+				gate =>
+				async (stream, { options }) => {
+					await gate.wait();
+					options?.signal?.addEventListener(
+						"abort",
+						() => stream.push({ type: "error", reason: "aborted", error: text("", "aborted") }),
+						{ once: true },
+					);
+					stream.push({ type: "start", partial: text("") });
+				},
+			end: async (h, gate) => {
+				const accepted = Promise.withResolvers<void>();
+				const unsubscribe = h.s.subscribe(event => {
+					if (event.type === "message_start" && event.message.role === "assistant") accepted.resolve();
+				});
+				gate.release();
+				await accepted.promise;
+				unsubscribe();
+				await h.s.abort();
+			},
+		},
+		{
+			name: "a refusal before the provider accepted the request",
+			waiting: gate => async (stream, call) => {
+				await gate.wait();
+				refuse(stream, call);
+			},
+			end: async (_h, gate) => gate.release(),
+		},
+	])("records nothing new when $name ends the run after a tree navigation to it", async row => {
+		const { h, gate, running } = await runningPrompt(row.waiting);
+		await h.s.navigateTree(userEntryId(h.s, FIRST), {});
+		await row.end(h, gate);
+		await running.catch(() => undefined);
+		await h.s.waitForIdle();
+
+		const prompts = recorded(h);
+		expect({
+			transcript: prompts.transcript.filter(entry => entry !== "reply"),
+			saved: prompts.saved.filter(entry => entry !== "reply"),
+		}).toEqual({ transcript: [EARLIER], saved: [EARLIER] });
 	});
 
 	// Failure mode: a request the provider never accepted records the prompt a live branch removed, though no reply
@@ -4910,6 +5268,82 @@ describe("a live history edit that removes the running prompt", () => {
 		await h.s.waitForIdle();
 
 		expect(recorded(h)).toEqual({ transcript: [FIRST, "reply"], saved: [FIRST, "reply"] });
+	});
+
+	// Failure mode: the reply ends while a tree navigation awaits, and its save waits behind an earlier one until the
+	// navigation rebuilt the transcript: the file records the prompt again ahead of the reply, but the next request is
+	// built without either, and no message event shows the person the prompt recorded again.
+	it("sends the running prompt ahead of a reply whose save waits past the navigation's rebuild", async () => {
+		const DECLINED = "Request the provider declines";
+		const LIVE_REPLY = "Answer the running prompt finished with";
+		const gate = hold();
+		const answersLive: Turn = async stream => {
+			stream.push({ type: "start", partial: text("") });
+			await gate.wait();
+			stream.push({ type: "done", reason: "stop", message: text(LIVE_REPLY) });
+		};
+		const h = startSession([answer, contentRefusal, answersLive, answer], {
+			sessionManager: "persisted",
+			settings: { "retry.enabled": false },
+		});
+		await explicit(h.s, EARLIER);
+		// Holds the write of the refusal's report, and every save queued behind it.
+		const reportDir = h.s.sessionManager.getArtifactsDir();
+		const writing = Promise.withResolvers<void>();
+		const written = Promise.withResolvers<void>();
+		const mkdir = fs.promises.mkdir;
+		vi.spyOn(fs.promises, "mkdir").mockImplementation(async function (this: typeof fs.promises, ...args) {
+			if (args[0] === reportDir) {
+				writing.resolve();
+				await written.promise;
+			}
+			return mkdir.apply(this, args);
+		});
+		await h.s.prompt(DECLINED, PERSON);
+		await writing.promise;
+		const target = replyBefore(h.s, DECLINED);
+		const promptEvents: string[] = [];
+		h.s.subscribe(event => {
+			if (event.type !== "message_start" && event.type !== "message_end") return;
+			if (event.message.role === "user" && JSON.stringify(event.message.content).includes(FIRST)) {
+				promptEvents.push(event.type);
+			}
+		});
+		const running = h.s.prompt(FIRST, PERSON);
+		await gate.reached;
+		const parked = Promise.withResolvers<void>();
+		const proceed = Promise.withResolvers<void>();
+		const load = SessionSecrets.prototype.load;
+		vi.spyOn(SessionSecrets.prototype, "load").mockImplementationOnce(async function (this: SessionSecrets, ...args) {
+			parked.resolve();
+			await proceed.promise;
+			return load.apply(this, args);
+		});
+		const navigating = h.s.navigateTree(target, {});
+		await parked.promise;
+		const replied = Promise.withResolvers<void>();
+		const unsubscribe = h.s.subscribe(event => {
+			if (event.type === "message_end" && event.message.role === "assistant") replied.resolve();
+		});
+		gate.release();
+		await replied.promise;
+		unsubscribe();
+		const promptEventsBefore = promptEvents.length;
+		proceed.resolve();
+		await navigating;
+		written.resolve();
+		await running;
+		await h.s.waitForIdle();
+		const from = h.provider.requests.length;
+		await explicit(h.s, NEXT);
+		const next = h.provider.requests[from];
+		const sent = serialized(next);
+
+		expect({
+			counts: [FIRST, LIVE_REPLY].map(value => occurrences(next, value)),
+			ahead: sent.indexOf(FIRST) < sent.indexOf(LIVE_REPLY) && sent.indexOf(LIVE_REPLY) < sent.indexOf(NEXT),
+			promptEvents: promptEvents.slice(promptEventsBefore),
+		}).toEqual({ counts: [1, 1], ahead: true, promptEvents: ["message_start", "message_end"] });
 	});
 
 	/** A switch to a session recorded in another directory: it aborts the running prompt, then is refused and rolled back. */

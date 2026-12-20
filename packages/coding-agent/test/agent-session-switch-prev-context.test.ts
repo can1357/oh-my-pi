@@ -67,8 +67,10 @@ describe("AgentSession.switchSession", () => {
 		expect(await session.switchSession(target)).toBe(true);
 
 		expect(session.sessionFile).toBe(target);
+		// Each build reads the target: the switch builds it to resolve the target's model and again after the
+		// session_switch hook; only a reload also builds the previous context, which is the same file.
 		const targetBuild = { sessionFile: target, transcript: undefined };
-		expect(calls).toEqual(reload ? [targetBuild, targetBuild] : [targetBuild]);
+		expect(calls).toEqual(reload ? [targetBuild, targetBuild, targetBuild] : [targetBuild, targetBuild]);
 	});
 
 	it.each([
