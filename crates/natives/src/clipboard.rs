@@ -449,9 +449,6 @@ mod android_impl {
 
 	use crate::task;
 
-	const ANDROID_CLIPBOARD_UNAVAILABLE: &str =
-		"Native clipboard is unavailable on Android; use termux-api";
-
 	/// Clipboard image payload encoded as PNG bytes.
 	#[napi(object)]
 	pub struct ClipboardImage {
@@ -461,25 +458,35 @@ mod android_impl {
 		pub mime_type: String,
 	}
 
-	/// Android has no in-process native clipboard API; Termux sessions use the
-	/// bounded asynchronous `termux-clipboard-set` path in JS rather than
-	/// blocking the JS thread here.
+	/// Copy plain text to the system clipboard.
+	///
+	/// On Android/Termux, clipboard writes are handled asynchronously with a
+	/// timeout via `termux-clipboard-set` in `packages/coding-agent/src/utils/clipboard.ts`.
+	/// Returning an immediate error prevents retrying the same helper
+	/// synchronously without a deadline on the JS thread when it times out.
 	#[napi]
-	pub fn copy_to_clipboard(text: JsString) -> Result<()> {
-		let _ = text;
-		Err(Error::from_reason(ANDROID_CLIPBOARD_UNAVAILABLE))
+	pub fn copy_to_clipboard(_text: JsString) -> Result<()> {
+		Err(Error::from_reason(
+			"Native clipboard is unavailable on Android; use termux-clipboard-set via termux-api",
+		))
 	}
 
-	/// Android has no in-process native clipboard API; Termux sessions read
-	/// clipboard text through the bounded `termux-clipboard-get` path in JS.
+	/// Read plain text from the system clipboard.
+	///
+	/// On Android/Termux, text reads are handled asynchronously via
+	/// `termux-clipboard-get` in `packages/coding-agent/src/utils/clipboard.ts`.
 	#[napi]
 	pub fn read_text_from_clipboard() -> task::Promise<Option<String>> {
 		task::blocking("clipboard.read_text", (), move |_| -> Result<Option<String>> {
-			Err(Error::from_reason(ANDROID_CLIPBOARD_UNAVAILABLE))
+			Err(Error::from_reason(
+				"Native clipboard is unavailable on Android; use termux-clipboard-get via termux-api",
+			))
 		})
 	}
 
-	/// Read an image from the system clipboard (unsupported on Android).
+	/// Read an image from the system clipboard.
+	///
+	/// Returns `Ok(None)` on Android (no native image clipboard support).
 	#[napi]
 	pub fn read_image_from_clipboard() -> task::Promise<Option<ClipboardImage>> {
 		task::blocking("clipboard.read_image", (), move |_| Ok(None))
