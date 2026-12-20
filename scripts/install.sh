@@ -734,8 +734,11 @@ remove_state() {
     esac
     # Lexical normalization (never follows symlinks): `~/link/../state` must
     # resolve to `$HOME/state` exactly as the CLI's path.join computes it,
-    # before the existence check, the guard, and the removal below.
-    state_root="$(lexical_normpath "$state_root")"
+    # before the existence check, the guard, and the removal below. Command
+    # substitution strips trailing newlines, so sentinel-preserve them: a
+    # PI_CONFIG_DIR ending in \n must not silently select `$HOME/.omp`.
+    state_root="$(lexical_normpath "$state_root"; printf x)"
+    state_root=${state_root%x}
     if [ -d "$state_root" ]; then
         assert_safe_state_root "$state_root"
         set -- "$state_root"
