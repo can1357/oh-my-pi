@@ -39,12 +39,14 @@ struct Config {
 #[derive(Clone, Copy)]
 struct ExplicitMode {
 	/// The mode applied to `0o777`.
-	bits:    u32,
-	/// The setuid and setgid bits the mode sets or clears (`g-s`, `u=rwxs`,
-	/// `00755`); the others keep what the kernel gave the directory, such as
-	/// a setgid parent's bit, as GNU mkdir keeps them.
+	bits:     u32,
+	/// The mode bits the mode sets or clears (all of `rwx` and sticky for
+	/// `777`, the setgid bit for `g-s`, `o` read for `o+r`). After creation
+	/// these are set from [`ExplicitMode::bits`]; the others keep what the
+	/// kernel gave the directory (a default ACL's permissions, a setgid
+	/// parent's bit), as GNU mkdir keeps them.
 	#[cfg(not(windows))]
-	special: u32,
+	affected: u32,
 }
 
 #[cfg(windows)]
@@ -58,10 +60,11 @@ fn get_mode(matches: &ArgMatches, umask: u32) -> Result<Option<ExplicitMode>, St
 		return Ok(None);
 	};
 	let bits = mode::parse_chmod(DEFAULT_PERM, mode_arg, true, umask)?;
-	// A setuid/setgid bit the mode leaves alone carries over from the
-	// starting mode, so it differs between these two parses.
-	let carried = mode::parse_chmod(DEFAULT_PERM | 0o6000, mode_arg, true, umask)?;
-	Ok(Some(ExplicitMode { bits, special: !(bits ^ carried) & 0o6000 }))
+	// A bit the mode leaves alone carries over from the starting mode, so it
+	// differs between these two parses; a bit it sets or clears does not.
+	let from_none = mode::parse_chmod(0, mode_arg, true, umask)?;
+	let from_all = mode::parse_chmod(0o7777, mode_arg, true, umask)?;
+	Ok(Some(ExplicitMode { bits, affected: !(from_none ^ from_all) & 0o7777 }))
 }
 
 #[derive(Debug)]
@@ -292,15 +295,16 @@ fn create_single_dir(
 
 	match filesystem.create_dir_with(&fs_path, &DirOptions::new().mode(create_mode)) {
 		Ok(()) => {
-			// `mkdir(2)` sets a setgid parent's bit whatever the mode says;
-			// a `-m` that clears it, or sets setuid/setgid, is applied after.
+			// `mkdir(2)` takes the permissions from a parent's default ACL
+			// and sets a setgid parent's bit whatever the mode says; the bits
+			// `-m` names are applied after, as GNU mkdir applies them.
 			#[cfg(unix)]
 			if let Some(mode) = config.mode
 				&& !is_parent
-				&& mode.special != 0
+				&& mode.affected != 0
 				&& filesystem.is_native_local(&fs_path)
 			{
-				set_special_bits(&filesystem, &fs_path, mode).map_err(|source| {
+				apply_explicit_mode(&filesystem, &fs_path, mode).map_err(|source| {
 					MkdirError::Message(format!(
 						"cannot set permissions {}: {}",
 						path.quote(),
@@ -328,16 +332,16 @@ fn create_single_dir(
 	}
 }
 
-/// Gives the new directory at `fs_path` the setuid/setgid bits `mode`
-/// decides, leaving its other bits as created.
+/// Sets the bits `mode` names on the new directory at `fs_path`, leaving its
+/// other bits as created.
 #[cfg(unix)]
-fn set_special_bits(
+fn apply_explicit_mode(
 	filesystem: &omp_vfs::BlockingFs,
 	fs_path: &Path,
 	mode: ExplicitMode,
 ) -> io::Result<()> {
 	let current = filesystem.metadata(fs_path)?.mode() & 0o7777;
-	let wanted = (current & !mode.special) | (mode.bits & mode.special);
+	let wanted = (current & !mode.affected) | (mode.bits & mode.affected);
 	if wanted == current {
 		return Ok(());
 	}
@@ -427,7 +431,8 @@ mod tests {
 	}
 
 	/// Under a parent's default ACL the kernel derives the mode from the ACL,
-	/// as for `/usr/bin/mkdir`; no setuid, setgid, or sticky bit appears.
+	/// as for `/usr/bin/mkdir`; no setuid, setgid, or sticky bit appears. A
+	/// `-m` mode overrides the bits it names.
 	#[cfg(target_os = "linux")]
 	#[test]
 	fn default_acl_sets_the_mode_without_special_bits() {
@@ -460,6 +465,13 @@ mod tests {
 		assert_eq!(code, 0, "{}", capture.err());
 		assert_eq!(mode(&parent.join("a")), 0o770);
 		assert_eq!(mode(&parent.join("a/b")), 0o770);
+
+		for (mode_arg, dir, expected) in [("777", "all", 0o777), ("o+r", "other", 0o774)] {
+			let (code, capture) =
+				run_util::<Mkdir>(&["-m", mode_arg, &format!("shared/{dir}")], "", cwd.path());
+			assert_eq!(code, 0, "{}", capture.err());
+			assert_eq!(mode(&parent.join(dir)), expected, "-m {mode_arg}");
+		}
 	}
 
 	/// New directories keep the setgid bit the kernel inherits from a setgid
