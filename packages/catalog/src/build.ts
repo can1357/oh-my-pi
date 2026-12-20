@@ -108,12 +108,10 @@ function applyCatalogAssignments<TApi extends Api>(model: Model<TApi>, catalog: 
 		model.editPromptVariant = editPromptVariant;
 	}
 	const pricingStatus = catalog.pricingStatus;
-	if (
-		pricingStatus === "free" ||
-		pricingStatus === "included" ||
-		pricingStatus === "variable" ||
-		pricingStatus === "unknown"
-	) {
+	if (pricingStatus === "free" || pricingStatus === "included") {
+		// A live roster can declare the account's pool independently of the bundled default.
+		model.pricingStatus ??= pricingStatus;
+	} else if (pricingStatus === "variable" || pricingStatus === "unknown") {
 		model.pricingStatus = pricingStatus;
 	}
 	setRuleOwnedFlag(model, "requiresCursorToolSchemaProjection", catalog.requiresCursorToolSchemaProjection);

@@ -2980,7 +2980,7 @@ export interface ResponseInputFile {
 	 */
 	filename?: string;
 	/** Explicit OpenAI prompt-cache breakpoint. */
-	prompt_cache_breakpoint?: { mode: "explicit" };
+	prompt_cache_breakpoint?: { mode: "explicit"; ttl?: "30m" | "12h" };
 }
 /**
  * A file input to the model.
@@ -3013,7 +3013,7 @@ export interface ResponseInputFileContent {
 	 */
 	filename?: string | null;
 	/** Explicit OpenAI prompt-cache breakpoint. */
-	prompt_cache_breakpoint?: { mode: "explicit" };
+	prompt_cache_breakpoint?: { mode: "explicit"; ttl?: "30m" | "12h" };
 }
 /**
  * An image input to the model. Learn about
@@ -3039,7 +3039,7 @@ export interface ResponseInputImage {
 	 */
 	image_url?: string | null;
 	/** Explicit OpenAI prompt-cache breakpoint. */
-	prompt_cache_breakpoint?: { mode: "explicit" };
+	prompt_cache_breakpoint?: { mode: "explicit"; ttl?: "30m" | "12h" };
 }
 /**
  * An image input to the model. Learn about
@@ -3065,7 +3065,7 @@ export interface ResponseInputImageContent {
 	 */
 	image_url?: string | null;
 	/** Explicit OpenAI prompt-cache breakpoint. */
-	prompt_cache_breakpoint?: { mode: "explicit" };
+	prompt_cache_breakpoint?: { mode: "explicit"; ttl?: "30m" | "12h" };
 }
 /**
  * A message input to the model with a role indicating instruction following
@@ -3765,7 +3765,7 @@ export interface ResponseInputText {
 	 */
 	type: "input_text";
 	/** Explicit OpenAI prompt-cache breakpoint. */
-	prompt_cache_breakpoint?: { mode: "explicit" };
+	prompt_cache_breakpoint?: { mode: "explicit"; ttl?: "30m" | "12h" };
 }
 /**
  * A text input to the model.
@@ -3780,7 +3780,7 @@ export interface ResponseInputTextContent {
 	 */
 	type: "input_text";
 	/** Explicit OpenAI prompt-cache breakpoint. */
-	prompt_cache_breakpoint?: { mode: "explicit" };
+	prompt_cache_breakpoint?: { mode: "explicit"; ttl?: "30m" | "12h" };
 }
 /**
  * Represents the use of a local environment to perform shell actions.
@@ -6053,7 +6053,7 @@ export interface ResponseCreateParamsBase {
 	 *   `prompt_cache_retention` is not specified.
 	 */
 	prompt_cache_retention?: "in_memory" | "24h" | null;
-	/** Explicit prompt-cache mode and minimum lifetime (`12h` is Responses-only) for GPT-5.6+ models. */
+	/** Prompt-cache mode and request-wide minimum lifetime (`12h` is Responses-only) for GPT-5.6+ models. */
 	prompt_cache_options?: { mode: "implicit" | "explicit"; ttl?: "30m" | "12h" } | null;
 	/**
 	 * **gpt-5 and o-series models only**
