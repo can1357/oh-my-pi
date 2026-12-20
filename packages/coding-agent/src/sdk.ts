@@ -3857,7 +3857,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					getModelRole: role => settings.getModelRole(role),
 					modelLookup: modelRegistry,
 				};
-				const selector = canonicalSelectorProvider(refused.selector, allEnabledModels);
+				const selector = canonicalSelectorProvider(refused.selector, keylessCopy.providerId);
 				const chainKey = resolveRetryFallbackChainKey(fallbackContext, selector);
 				if (!chainKey) return [];
 				const parsedSelector = parseModelString(selector, {
@@ -3917,7 +3917,12 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 							getModelRole: role => settings.getModelRole(role),
 							modelLookup: modelRegistry,
 						};
-						const originalSelector = resolved.configuredPatterns[0];
+						// The role's first pattern, with its provider as the registry spells it (`OpenAI/x` reads
+						// `openai/*`), as for a refused selector above.
+						const originalSelector = canonicalSelectorProvider(
+							resolved.configuredPatterns[0],
+							keylessCopy.providerId,
+						);
 						const availableOriginal = parseModelPattern(originalSelector, availableModels, matchPreferences);
 						const originalModel =
 							availableOriginal.model ??
@@ -3978,7 +3983,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				const refusePattern = (model: Model) => {
 					const refused = { selector: pattern, model };
 					refusedCopy ??= refused;
-					if (!refusedPatterns.has(pattern)) refusedPatterns.set(pattern, refused);
+					// Keyed as the role branch spells its `originalSelector`, for the notice of the chain serving it.
+					const key = canonicalSelectorProvider(pattern, keylessCopy.providerId);
+					if (!refusedPatterns.has(key)) refusedPatterns.set(key, refused);
 				};
 				if (primary.model && swapsToUncredentialedProvider(pattern, primary.model, keylessCopy)) {
 					refusePattern(primary.model);
@@ -4157,7 +4164,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 						const source = chainPrimary
 							? `"${pattern}", the "${retryFallback.role}" role's model, which heads retry.fallbackChains["${retryFallback.role}"]`
 							: `"${pattern}" from retry.fallbackChains["${retryFallback.role}"]`;
-						modelFallbackMessage = `Model "${origin.selector}" not started: ${refusedSwapReason(origin.selector, origin.model, allEnabledModels)}; using its fallback ${source}`;
+						modelFallbackMessage = `Model "${origin.selector}" not started: ${refusedSwapReason(origin.selector, origin.model, keylessCopy.providerId)}; using its fallback ${source}`;
 					}
 				}
 				void prewarmModelConnection(selectedModel);
@@ -4173,7 +4180,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				const hint =
 					deferredModelPatterns.length === 1 ? providerModelHint(deferredModelPatterns[0], allEnabledModels) : "";
 				modelFallbackMessage = refusedCopy
-					? `Model "${refusedCopy.selector}" not found${refusedSwapNote(refusedCopy.selector, refusedCopy.model, allEnabledModels)}`
+					? `Model "${refusedCopy.selector}" not found${refusedSwapNote(refusedCopy.selector, refusedCopy.model, keylessCopy.providerId)}`
 					: `Model ${requested} not found${hint ? `.${hint}` : ""}`;
 				// A subagent whose own patterns match nothing runs on its parent's model
 				// rather than starting with none; the message names the substitution.

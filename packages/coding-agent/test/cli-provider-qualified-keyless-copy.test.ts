@@ -35,16 +35,17 @@ describe("--model provider/id whose only match is a keyless aggregator's flat id
 	});
 
 	/**
-	 * A real `--model <model>` launch (`buildSessionOptions`, then `createAgentSession`) with `openai` keyed, plus the
-	 * providers in `keyed`, `config` in the settings, the flags in `args` and the `modelsYml` file; then one prompt,
-	 * where `failing` answers 429. The launch's exit, or where the session starts (with `level`, at what level), its
-	 * notice, each request and the prompt's error.
+	 * A real `--model <model>` launch (`buildSessionOptions`, then `createAgentSession`) with `openai` keyed (unless
+	 * `openaiKeyless`), plus the providers in `keyed`, `config` in the settings, the flags in `args` and the `modelsYml`
+	 * file; then one prompt, where `failing` answers 429. The launch's exit, or where the session starts (with `level`,
+	 * at what level), its notice, each request and the prompt's error.
 	 */
 	async function launch(
 		model: string,
 		config: Record<string, unknown> = {},
 		setup: {
 			keyed?: string[];
+			openaiKeyless?: boolean;
 			failing?: string;
 			level?: boolean;
 			openaiLists?: string[];
@@ -55,7 +56,8 @@ describe("--model provider/id whose only match is a keyless aggregator's flat id
 		} = {},
 	) {
 		const auth = createInMemoryAuthStorage();
-		for (const provider of ["openai", ...(setup.keyed ?? [])]) auth.keys.setRuntime(provider, "test-key");
+		const keyed = [...(setup.openaiKeyless ? [] : ["openai"]), ...(setup.keyed ?? [])];
+		for (const provider of keyed) auth.keys.setRuntime(provider, "test-key");
 		const name = `launch-${Snowflake.next()}`;
 		const dir = tempDir.join(name);
 		await fs.mkdir(dir, { recursive: true });
@@ -351,6 +353,52 @@ describe("--model provider/id whose only match is a keyless aggregator's flat id
 			startLevel: Effort.High,
 			notice: served(gpt5, requested, `${requested}:high`),
 			requests: [gpt5],
+		});
+	});
+
+	// A keyed models.yml `OpenAI` beside the bundled, keyless `openai`: `OpenAI/<id>` names the custom provider, whose
+	// exact id wins over the case variant. It is refused for that provider, and its `default` chain serves.
+	test("a keyed models.yml OpenAI beside keyless openai: OpenAI/<id> is refused and the chain serves", async () => {
+		const customOpenAI = [
+			"providers:",
+			"  OpenAI:",
+			"    baseUrl: https://openai-custom.invalid/v1",
+			"    apiKey: OPENAI_CUSTOM_PLANTED_KEY",
+			"    api: openai-completions",
+			"    models:",
+			"      - id: gpt-planted-custom",
+			"",
+		].join("\n");
+		const typed = "OpenAI/gpt-4o-search-preview";
+		const entry = "OpenAI/gpt-planted-custom";
+		const config = { "retry.fallbackChains": { default: [entry] } };
+		expect(await launch(typed, config, { openaiKeyless: true, modelsYml: customOpenAI })).toEqual({
+			start: entry,
+			notice: `Model "${typed}" not started: ${reason("OpenAI")}; using its fallback "${entry}" from retry.fallbackChains["default"]`,
+			requests: [entry],
+		});
+	});
+
+	// A role whose pattern types the provider in another case reads the chain the same way as a selector does.
+	test("@review whose role pattern is OpenAI/<id>: its openai/* chain serves", async () => {
+		const typed = "OpenAI/gpt-4o-search-preview";
+		const config = { modelRoles: { review: typed }, "retry.fallbackChains": { "openai/*": [gpt4o] } };
+		expect(await launch("@review", config)).toEqual({
+			start: gpt4o,
+			notice: served(gpt4o, "openai/*", typed),
+			requests: [gpt4o],
+		});
+	});
+
+	// With `openai` disabled, the provider is still spelled as the registry holds it, so `OpenAI/<id>` reads `openai/*`.
+	test("openai disabled: OpenAI/<id> still reads its openai/* chain", async () => {
+		const typed = "OpenAI/gpt-4o-search-preview";
+		const sonnet = "anthropic/claude-sonnet-4-5";
+		const config = { disabledProviders: ["openai"], "retry.fallbackChains": { "openai/*": [sonnet] } };
+		expect(await launch(typed, config, { keyed: ["anthropic"] })).toEqual({
+			start: sonnet,
+			notice: served(sonnet, "openai/*", typed),
+			requests: [sonnet],
 		});
 	});
 

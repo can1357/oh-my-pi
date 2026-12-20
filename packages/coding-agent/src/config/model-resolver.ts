@@ -877,29 +877,46 @@ function isProviderLockedCrossMatch(pattern: string, matchedModel: Model<Api>): 
 	return getBundledModelSlice(provider).some(m => revisionSpellingKey(m.id) === modelId);
 }
 
-/** The two credential checks {@link swapsToUncredentialedProvider} judges a cross-provider match by. */
+/** The credential checks {@link swapsToUncredentialedProvider} judges a cross-provider match by. */
 export interface SwapCredentials {
 	/** Whether the matched model's own provider has credentials. */
 	model: (model: Model<Api>) => boolean;
 	/** Whether the provider a selector names has credentials, whatever it lists. */
 	provider: (provider: string) => boolean;
+	/** The provider id the registry holds for a provider as a selector types it ({@link providerIdLookup}). */
+	providerId: (provider: string) => string;
 }
 
 /**
- * `selector` with its provider spelled as `models` spell it, matched case-insensitively, as the CLI resolver matches
- * `--provider` and a `provider/` prefix (`OpenAI/gpt-4o` → `openai/gpt-4o`, `meta-llama/x` → `Meta-Llama/x` for a
- * models.yml `Meta-Llama`). A selector whose provider no model names is returned as typed.
+ * Maps a provider as a selector types it to the id `models` spell it with: that exact id where a model has it, else
+ * the first id that matches case-insensitively (`OpenAI` → `openai`, `meta-llama` → a models.yml `Meta-Llama`), else
+ * as typed. An exact id wins over a case variant, so a models.yml `OpenAI` stays `OpenAI` beside the bundled `openai`.
  */
-export function canonicalSelectorProvider(selector: string, models: readonly Model<Api>[]): string {
+export function providerIdLookup(models: readonly Model<Api>[]): (provider: string) => string {
+	const exact = new Set<string>();
+	const folded = new Map<string, string>();
+	for (const model of models) {
+		exact.add(model.provider);
+		const lower = model.provider.toLowerCase();
+		if (!folded.has(lower)) folded.set(lower, model.provider);
+	}
+	return provider => (exact.has(provider) ? provider : (folded.get(provider.toLowerCase()) ?? provider));
+}
+
+/** `selector` with its provider spelled by `providerId` ({@link providerIdLookup}); one with no provider as typed. */
+export function canonicalSelectorProvider(selector: string, providerId: (provider: string) => string): string {
 	const slashIdx = selector.indexOf("/");
 	if (slashIdx <= 0) return selector;
 	const typed = selector.slice(0, slashIdx);
-	const lower = typed.toLowerCase();
-	const provider = models.find(model => model.provider.toLowerCase() === lower)?.provider;
-	return provider === undefined || provider === typed ? selector : `${provider}${selector.slice(slashIdx)}`;
+	const provider = providerId(typed);
+	return provider === typed ? selector : `${provider}${selector.slice(slashIdx)}`;
 }
 
-/** {@link SwapCredentials} read from a registry: its auth checks where it has them, else its authenticated models. */
+/**
+ * {@link SwapCredentials} read from a registry: its auth checks where it has them, else its authenticated models. A
+ * provider is spelled, and asked for credentials, by the id the registry holds among all its models, disabled
+ * providers included, whatever case the selector typed.
+ */
 export function registrySwapCredentials(
 	modelRegistry: Pick<ModelRegistry, "getAll" | "getAvailable"> &
 		Partial<Pick<ModelRegistry, "hasConfiguredAuth" | "hasProviderAuth">>,
@@ -909,26 +926,20 @@ export function registrySwapCredentials(
 		usable ??= modelRegistry.getAvailable();
 		return usable;
 	};
-	// A provider is asked for credentials by the id the registry holds, whatever case the selector typed.
-	let providerIds: Map<string, string> | undefined;
-	const registryProviderId = (provider: string): string => {
-		if (!providerIds) {
-			providerIds = new Map();
-			for (const model of modelRegistry.getAll()) {
-				const lower = model.provider.toLowerCase();
-				if (!providerIds.has(lower)) providerIds.set(lower, model.provider);
-			}
-		}
-		return providerIds.get(provider.toLowerCase()) ?? provider;
+	let lookup: ((provider: string) => string) | undefined;
+	const providerId = (provider: string): string => {
+		lookup ??= providerIdLookup(modelRegistry.getAll());
+		return lookup(provider);
 	};
 	return {
 		model: model =>
 			modelRegistry.hasConfiguredAuth?.(model) ??
 			usableProviders().some(candidate => candidate.provider === model.provider),
 		provider: provider => {
-			const id = registryProviderId(provider);
+			const id = providerId(provider);
 			return modelRegistry.hasProviderAuth?.(id) ?? usableProviders().some(candidate => candidate.provider === id);
 		},
+		providerId,
 	};
 }
 
@@ -955,17 +966,21 @@ export function swapsToUncredentialedProvider(
 
 /**
  * Why a provider-qualified `selector` did not start on the copy {@link swapsToUncredentialedProvider} refused: first
- * that its provider, as `models` spell it, does not list the id, then the copy that matched and its missing key.
+ * that its provider, spelled by `providerId`, does not list the id, then the copy that matched and its missing key.
  */
-export function refusedSwapReason(selector: string, model: Model<Api>, models: readonly Model<Api>[]): string {
-	const canonical = canonicalSelectorProvider(selector, models);
+export function refusedSwapReason(
+	selector: string,
+	model: Model<Api>,
+	providerId: (provider: string) => string,
+): string {
+	const canonical = canonicalSelectorProvider(selector, providerId);
 	const named = canonical.slice(0, canonical.indexOf("/"));
 	return `${named} does not list it, and ${formatModelString(model)} matched but ${model.provider} has no credentials`;
 }
 
 /** The clause a "not found" message adds for a copy {@link swapsToUncredentialedProvider} refused. */
-export function refusedSwapNote(selector: string, model: Model<Api>, models: readonly Model<Api>[]): string {
-	return `: ${refusedSwapReason(selector, model, models)} (to use that copy, add ${model.provider}'s credentials and select it by that name)`;
+export function refusedSwapNote(selector: string, model: Model<Api>, providerId: (provider: string) => string): string {
+	return `: ${refusedSwapReason(selector, model, providerId)} (to use that copy, add ${model.provider}'s credentials and select it by that name)`;
 }
 
 /**
@@ -2900,8 +2915,8 @@ function resolveCliModelInScope(
 	};
 	/** The not-found message: for a refused copy, the selector refused and why, else `Model "<display>" not found`. */
 	const notFound = (display: string): string =>
-		refusedSwap
-			? `Model "${refusedSelector}" not found${refusedSwapNote(refusedSelector, refusedSwap, allModels)}`
+		refusedSwap && scope.refuse
+			? `Model "${refusedSelector}" not found${refusedSwapNote(refusedSelector, refusedSwap, scope.refuse.providerId)}`
 			: `Model "${display}" not found`;
 	if (allModels.length === 0) {
 		return {
