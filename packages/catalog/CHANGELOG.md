@@ -4,7 +4,7 @@
 
 ### Added
 
-- Added catalog policy rules for the built-in `antigravity` provider's model limits, modalities and thinking levels ([#PRNUM](https://github.com/can1357/oh-my-pi/pull/PRNUM) by [@itskaism](https://github.com/itskaism)).
+- Added catalog policy rules for the built-in `antigravity` provider's model limits, modalities and thinking levels ([#23629](https://github.com/can1357/oh-my-pi/pull/23629) by [@itskaism](https://github.com/itskaism)).
 
 ## [19.8.6] - 2026-12-20
 
