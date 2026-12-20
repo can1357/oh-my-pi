@@ -1,8 +1,8 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { getAgentDir, peekFile } from "@oh-my-pi/pi-utils";
-import { shortenPath } from "../utils/render-utils";
+import { getDisasmStoreDir, peekFile } from "@oh-my-pi/pi-utils";
 import { ToolError } from "../tools/tool-errors";
+import { shortenPath } from "../utils/render-utils";
 import type { DisasmBackend } from "./backend";
 
 /** Number of leading bytes needed by {@link isExecutableHeader} (a full 64-byte DOS header for PE). */
@@ -228,14 +228,12 @@ async function hashFileContent(absPath: string): Promise<string> {
 }
 
 /**
- * Lock target of an in-place database at `realPath` (already symlink-resolved). A file directly inside one of
- * `backend`'s managed store directories (`<agent dir>/<storeDir>/<id>/`) shares that directory's `db` lock,
- * spelled exactly as {@link locateDatabase} spells it for the managed unit, so opening a managed database by
- * its own path cannot run beside the unit that manages it.
+ * A database directly inside a managed store directory shares the unit's `db` lock, so it cannot be
+ * opened by its own path while the unit is open.
  */
 async function inPlaceLockTarget(backend: DisasmBackend, realPath: string): Promise<string> {
 	const dir = path.dirname(realPath);
-	const storeRoot = path.join(getAgentDir(), backend.storeDir);
+	const storeRoot = getDisasmStoreDir(backend.storeDir);
 	const realStoreRoot = await fs.promises.realpath(storeRoot).catch(() => storeRoot);
 	return path.dirname(dir) === realStoreRoot ? path.join(storeRoot, path.basename(dir), "db") : realPath;
 }
@@ -279,7 +277,7 @@ export async function locateDatabase(
 	const sha = await hashFileContent(absPath);
 	const fat = slices ? { slice: selectSlice(slices, options.arch), slices } : undefined;
 	const id = `${sha.slice(0, 16)}-${name}${fat ? `.${sanitizeDatabaseName(fat.slice.arch)}` : ""}`;
-	const dir = path.join(getAgentDir(), backend.storeDir, id);
+	const dir = path.join(getDisasmStoreDir(backend.storeDir), id);
 	return {
 		id,
 		dir,

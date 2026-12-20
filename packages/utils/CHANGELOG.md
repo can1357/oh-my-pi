@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Exported `getDisasmStoreDir()` to resolve managed disassembler database directories with XDG support ([#23615](https://github.com/can1357/oh-my-pi/pull/23615) by [@Parsifa1](https://github.com/Parsifa1)).
+
 ## [19.8.3] - 2026-12-19
 
 ### Added

@@ -975,6 +975,11 @@ export function getGhidraDir(): string {
 	return dirs.rootSubdir("ghidra", "data");
 }
 
+/** Resolve a disassembler's managed database directory under the agent's data root. */
+export function getDisasmStoreDir(storeDir: string): string {
+	return dirs.agentSubdir(undefined, storeDir, "data");
+}
+
 /** Get the shared Python gateway state directory (~/.omp/agent/python-gateway; XDG default: $XDG_STATE_HOME/omp/python-gateway). */
 export function getPythonGatewayDir(): string {
 	return dirs.agentSubdir(undefined, "python-gateway", "state");
