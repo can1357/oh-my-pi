@@ -6,6 +6,10 @@
 
 - Added `task.capEffortAtParent` (default on): turn it off to let subagents think at their own configured level, above the agent that spawned them, so a lead at `medium` can run a worker whose role is set to `:xhigh` ([#23614](https://github.com/can1357/oh-my-pi/pull/23614) by [@turgaybulut](https://github.com/turgaybulut)).
 
+### Fixed
+
+- Running omp in macOS terminals that do not send color-scheme change notifications (such as Terminal.app) now follows system dark/light switches without restarting or pressing Ctrl+L.
+
 ## [19.8.6] - 2026-12-20
 
 ### Fixed

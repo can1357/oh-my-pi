@@ -7,6 +7,8 @@
  * was transient (preview, terminal appearance) or should also redraw history.
  */
 import * as path from "node:path";
+import { MacAppearanceObserver, MacOSAppearance } from "@oh-my-pi/pi-natives";
+import { logger } from "@oh-my-pi/pi-utils";
 import { getCustomThemesDir } from "@oh-my-pi/pi-utils/dirs";
 import { capabilitiesFromEnv, isWsl } from "@oh-my-pi/pi-tui/driver/caps/env";
 import { detectTerminalId } from "@oh-my-pi/pi-tui/driver/caps/identity";
@@ -143,15 +145,92 @@ export function isAutoTheme(): boolean {
 	return controller?.auto ?? true;
 }
 
+/** The slice of a terminal driver the system appearance watcher uses. */
+export interface SystemAppearanceDriver {
+	refreshAppearance(): void;
+}
+
+/** A running system appearance watcher; `stop()` detaches it. */
+export interface SystemAppearanceWatcherHandle {
+	stop(): void;
+}
+
+/**
+ * Starts reporting the macOS system appearance: once with the current value,
+ * then on every change. Injectable so tests can drive appearance events.
+ */
+export type SystemAppearanceWatcher = (report: (appearance: "dark" | "light") => void) => SystemAppearanceWatcherHandle;
+
+function watchSystemAppearance(report: (appearance: "dark" | "light") => void): SystemAppearanceWatcherHandle {
+	return MacAppearanceObserver.start((error, appearance) => {
+		if (error) {
+			logger.debug("macOS appearance observer failed", { error: error.message });
+			return;
+		}
+		report(appearance === MacOSAppearance.Dark ? "dark" : "light");
+	});
+}
+
+/**
+ * Re-query the terminal background (OSC 11) when the macOS system appearance
+ * changes. Terminals without DEC mode 2031 notifications (Terminal.app) never
+ * report the switch themselves; the OSC 11 reply still decides the palette, so
+ * a terminal with a fixed profile under a light system stays dark.
+ *
+ * The first report is the current appearance, not a change: skipping it avoids
+ * a duplicate OSC 11 query right after startup.
+ */
+export function followSystemAppearance(
+	driver: SystemAppearanceDriver,
+	options: {
+		readonly platform?: NodeJS.Platform;
+		readonly watch?: SystemAppearanceWatcher;
+	} = {},
+): () => void {
+	if ((options.platform ?? process.platform) !== "darwin") return () => {};
+	let previous: "dark" | "light" | undefined;
+	let stopped = false;
+	let watcher: SystemAppearanceWatcherHandle | undefined;
+	try {
+		watcher = (options.watch ?? watchSystemAppearance)(appearance => {
+			if (stopped) return;
+			if (previous === undefined) {
+				previous = appearance;
+				return;
+			}
+			if (appearance === previous) return;
+			previous = appearance;
+			driver.refreshAppearance();
+		});
+	} catch (error) {
+		logger.debug("System appearance watcher unavailable", {
+			error: error instanceof Error ? error.message : String(error),
+		});
+		return () => {};
+	}
+	return () => {
+		if (stopped) return;
+		stopped = true;
+		watcher?.stop();
+	};
+}
+
 /**
  * Follow a terminal driver: its color depth, emoji support and, in auto mode,
  * its appearance. Returns a function that stops following.
  */
-export function followTerminal(driver: Pick<TerminalDriver, "capabilities" | "onCapabilities">): () => void {
+export function followTerminal(
+	driver: Pick<TerminalDriver, "capabilities" | "onCapabilities"> & SystemAppearanceDriver,
+): () => void {
 	void applyTerminalCapabilities(driver.capabilities);
-	return driver.onCapabilities(capabilities => {
+	const stopCapabilities = driver.onCapabilities(capabilities => {
 		void applyTerminalCapabilities(capabilities);
 	});
+	const stopSystemAppearance = followSystemAppearance(driver);
+	return () => {
+		stopCapabilities();
+		stopSystemAppearance();
+	};
 }
 
 /**
