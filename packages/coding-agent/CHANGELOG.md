@@ -8,7 +8,7 @@
 
 ### Fixed
 
-- Running omp in macOS terminals that do not send color-scheme change notifications (such as Terminal.app) now follows system dark/light switches without restarting or pressing Ctrl+L.
+- Running omp in macOS terminals that do not send color-scheme change notifications (such as Terminal.app) now follows system dark/light switches without restarting or pressing Ctrl+L ([#23645](https://github.com/can1357/oh-my-pi/pull/23645) by [@yukeyao20-star](https://github.com/yukeyao20-star)).
 
 ## [19.8.6] - 2026-12-20
 
