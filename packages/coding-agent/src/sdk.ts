@@ -156,9 +156,9 @@ import {
 	wrapRegisteredTools,
 } from "./extensibility/extensions";
 import {
-	addBuiltinExtensions,
 	builtinProviderSource,
 	createBuiltinHookLoader,
+	registerCliProviders,
 	registerSessionBuiltinProviders,
 } from "./extensibility/extensions/builtin";
 import type { UserWaitTracker } from "./extensibility/extensions/user-wait";
@@ -1408,15 +1408,11 @@ export async function loadCliExtensionProviders(
 ): Promise<void> {
 	const eventBus = new EventBus();
 	const extensionsResult = await loadSessionExtensions(options, cwd, settings, eventBus);
-	await addBuiltinExtensions(extensionsResult, cwd, eventBus);
-	const activeSources = extensionsResult.extensions.map(extension => extension.path);
-	modelRegistry.syncExtensionSources(activeSources);
-	modelRegistry.clearSourceRegistrations(new Set(activeSources));
-	for (const { name, config, sourceId } of extensionsResult.runtime.pendingProviderRegistrations) {
-		modelRegistry.registerProvider(name, config, sourceId);
-	}
-	extensionsResult.runtime.pendingProviderRegistrations = [];
-	if (options.discoverModels !== false) await modelRegistry.refreshRuntimeProviders();
+	await registerCliProviders(
+		modelRegistry,
+		extensionsResult,
+		options.discoverModels === false ? false : "online-if-uncached",
+	);
 }
 
 /**

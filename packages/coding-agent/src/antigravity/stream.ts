@@ -16,36 +16,62 @@ import transcriptTemplate from "./transcript.md" with { type: "text" };
 
 export const api = "antigravity-native-acp";
 
-function stripReminder(text: string) {
-	return text.replace(/^(?:<system-reminder>[\s\S]*?<\/system-reminder>\s*)+/, "").trim();
-}
-
-function textOf(message: Message) {
-	if (typeof message.content === "string") return message.content;
-	const parts: string[] = [];
-	for (const part of message.content) if (part.type === "text") parts.push(part.text);
-	return parts.join("\n");
+function turnParts(message: Message, label: boolean) {
+	const parts: PromptPart[] = [];
+	if (typeof message.content === "string") {
+		if (message.content.trim()) parts.push({ type: "text", text: message.content });
+	} else {
+		for (const part of message.content) {
+			if (
+				(part.type === "text" && part.text.trim()) ||
+				part.type === "image" ||
+				part.type === "audio" ||
+				part.type === "video"
+			)
+				parts.push(part);
+		}
+	}
+	const tool = message.role === "toolResult" ? message : undefined;
+	if (!tool && (!parts.length || (!label && message.role === "user"))) return parts;
+	const first = parts[0];
+	const text = first?.type === "text" ? first.text : "";
+	const header = tool?.isError
+		? prompt.render(deniedTemplate, { toolName: tool.toolName, text })
+		: prompt.render(transcriptTemplate, {
+				user: message.role === "user",
+				developer: message.role === "developer",
+				toolName: tool?.toolName,
+				toolCallId: tool?.toolCallId,
+				text,
+			});
+	if (first?.type === "text") parts[0] = { type: "text", text: header.trimEnd() };
+	else parts.unshift({ type: "text", text: header.trimEnd() });
+	return parts;
 }
 
 function buildReplay(messages: readonly Message[], end: number) {
-	const chunks: string[] = [];
-	let length = 0;
-	for (let i = end - 1; i >= 0 && length < 60_000; i--) {
-		const message = messages[i]!;
-		if (message.role !== "user" && message.role !== "assistant") continue;
-		const user = message.role === "user";
-		const text = user ? stripReminder(textOf(message)) : textOf(message).trim();
-		if (!text) continue;
-		const line = prompt.render(transcriptTemplate, { user, text }).trimEnd();
-		chunks.push(line);
-		length += line.length;
+	const history: PromptPart[] = [];
+	let remaining = 60_000;
+	for (let i = end - 1; i >= 0 && remaining > 0; i--) {
+		const parts = turnParts(messages[i]!, true);
+		for (let j = parts.length - 1; j >= 0 && remaining > 0; j--) {
+			const part = parts[j]!;
+			// Charge media against the replay budget too, even for attachment-only turns.
+			const cost = part.type === "text" ? part.text.length : 1024;
+			if (cost > remaining) {
+				if (part.type === "text") history.push({ type: "text", text: part.text.slice(-remaining) });
+				return history.reverse();
+			}
+			history.push(part);
+			remaining -= cost + 2;
+		}
 	}
-	return chunks.reverse().join("\n\n").slice(-60_000);
+	return history.reverse();
 }
 
 function requestedTools(context: Context, options: SimpleStreamOptions): Tool[] | undefined {
 	const choice = options.toolChoice;
-	if (choice === "none" || !context.tools?.length) return undefined;
+	if (options.textToolCalls === false || choice === "none" || !context.tools?.length) return undefined;
 	if (typeof choice !== "object") return context.tools;
 	if (choice.type === "computer") return context.tools.filter(tool => tool.native?.type === "computer");
 	const name = "name" in choice ? choice.name : choice.function.name;
@@ -61,57 +87,26 @@ export interface ChatRequest {
 	complete(result: NativeResult, responseId: string): void;
 }
 
-export async function preparePrompt(request: ChatRequest, task: boolean) {
-	const { context, side } = request;
+export async function preparePrompt(context: Context, resume: boolean) {
 	const { messages } = context;
-	const lastAssistant = messages.findLastIndex(m => m.role === "assistant");
-	let index = messages.findLastIndex(m => m.role === "user" && (side || !m.synthetic));
-	if (index <= lastAssistant && lastAssistant >= 0) {
-		index = messages.findLastIndex(m => m.role === "developer" && (side || !m.synthetic));
-	}
-	if (index <= lastAssistant && messages.at(-1)?.role === "toolResult") index = messages.length - 1;
-	const current = messages[index];
-	if (
-		index <= lastAssistant ||
-		!current ||
-		(current.role !== "user" && current.role !== "developer" && current.role !== "toolResult")
-	) {
-		throw new Error("No new user message.");
-	}
-	if (!side && !task && current.role === "user" && current.attribution === "agent")
-		throw new Error("No new user message.");
-	const blocks: PromptPart[] = [];
+	const start = messages.findLastIndex(message => message.role === "assistant") + 1;
+	if (start === messages.length) throw new Error("No new user message.");
+	const blocks = resume ? [] : buildReplay(messages, start);
+	const replayEnd = blocks.length;
 	for (const text of context.systemPrompt ?? []) {
 		if (text.trim()) blocks.push({ type: "text", text: text.trim() });
 	}
-	if (current.role === "toolResult" && current.isError) {
-		blocks.push({
-			type: "text",
-			text: prompt.render(deniedTemplate, { toolName: current.toolName, text: textOf(current).trim() }).trimEnd(),
-		});
-	} else if (typeof current.content === "string") {
-		blocks.push({ type: "text", text: stripReminder(current.content) });
-	} else {
-		for (const part of current.content) {
-			if (part.type === "text") {
-				const text = stripReminder(part.text);
-				if (text) blocks.push({ type: "text", text });
-			} else blocks.push(part);
-		}
+	const pending = blocks.length;
+	for (let i = start; i < messages.length; i++) {
+		blocks.push(...turnParts(messages[i]!, messages.length - start > 1));
 	}
-	const materialized = await materializePrompt(blocks);
-	if (!materialized.text) throw new Error("The agy prompt is empty.");
+	if (blocks.length === pending) throw new Error("The agy prompt is empty.");
+	const { text, replay, dir } = await materializePrompt(blocks, replayEnd);
 	return {
-		attachmentDir: materialized.dir,
-		message(previous?: string) {
-			if (previous) return materialized.text;
-			const replay = buildReplay(messages, index);
-			return replay
-				? prompt.render(replayTemplate, { replay, message: materialized.text }).trimEnd()
-				: materialized.text;
-		},
+		attachmentDir: dir,
+		content: replay ? prompt.render(replayTemplate, { replay, message: text }).trimEnd() : text,
 		async dispose() {
-			if (materialized.dir) await fs.rm(materialized.dir, { recursive: true, force: true });
+			if (dir) await fs.rm(dir, { recursive: true, force: true });
 		},
 	};
 }

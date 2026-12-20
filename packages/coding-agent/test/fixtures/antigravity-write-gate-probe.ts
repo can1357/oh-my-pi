@@ -21,8 +21,8 @@ const image = buildModel(seeds.find(row => row.requestModelId)!);
 const account = (await ensureAccounts())[0]!;
 const schema = type({ path: "string", content: "string" });
 
-async function writeTurn(approved: boolean) {
-	const sessionId = approved ? "granted" : "denied";
+async function writeTurn(approved: boolean, textToolCalls?: boolean) {
+	const sessionId = textToolCalls === false ? "plain" : approved ? "granted" : "denied";
 	const cwd = path.resolve(sessionId);
 	await fs.mkdir(cwd);
 	const target = path.join(cwd, "written.txt");
@@ -41,12 +41,13 @@ async function writeTurn(approved: boolean) {
 		},
 	};
 	const stream = agentLoop(
-		[{ role: "user", content: "Request a write", timestamp: Date.now() }],
+		[{ role: "user", content: textToolCalls === false ? "Quote a write" : "Request a write", timestamp: Date.now() }],
 		{ messages: [], tools: [write], systemPrompt: [] },
 		{
 			model,
 			sessionId,
 			cwd,
+			textToolCalls,
 			convertToLlm: messages =>
 				messages.filter(
 					(m): m is Message => m.role === "assistant" || m.role === "user" || m.role === "toolResult",
@@ -71,7 +72,7 @@ async function writeTurn(approved: boolean) {
 	};
 }
 
-const [denied, approved] = await Promise.all([writeTurn(false), writeTurn(true)]);
+const [denied, approved, plain] = await Promise.all([writeTurn(false), writeTurn(true, true), writeTurn(true, false)]);
 const user = { role: "user" as const, content: "Inspect this workspace", timestamp: Date.now() };
 const noOwner = await streamSimple(model, { messages: [user] }, { sessionId: "unowned" }).result();
 const readonly = await streamSimple(
@@ -115,6 +116,7 @@ console.log(
 	JSON.stringify({
 		denied,
 		approved,
+		plain,
 		noOwner: noOwner.errorMessage,
 		readonly: readonly.content,
 		unexpected: unexpected.errorMessage,

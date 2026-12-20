@@ -2939,6 +2939,7 @@ export class SessionAdvisors {
 						// re-issues the advisor's request shape and reads its cached prefix.
 						remoteSystemPrompt: agent.state.systemPrompt,
 						sessionId: advisorProviderSessionId,
+						cwd: this.#host.sessionManager.getCwd(),
 						promptCacheKey: advisorProviderSessionId,
 						metadata: advisorMetadata,
 						providerSessionState: this.#host.providerSessionState,

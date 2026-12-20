@@ -1,1 +1,1 @@
-{% if user %}User: {{text}}{% else %}Assistant: {{text}}{% endif %}
+{% if user %}User{% elif developer %}Developer{% elif toolName %}Tool result ({{toolName}}, {{toolCallId}}){% else %}Assistant{% endif %}: {{text}}

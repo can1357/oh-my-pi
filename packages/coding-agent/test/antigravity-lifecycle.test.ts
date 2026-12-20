@@ -1,15 +1,21 @@
 import { afterEach, expect, test, vi } from "bun:test";
-import { getCustomApi } from "@oh-my-pi/pi-ai";
+import * as fs from "node:fs/promises";
+import * as path from "node:path";
+import { compact, DEFAULT_COMPACTION_SETTINGS } from "@oh-my-pi/pi-agent-core/compaction";
+import * as ai from "@oh-my-pi/pi-ai";
 import { getOAuthProvider } from "@oh-my-pi/pi-ai/oauth";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { createFileOps } from "@oh-my-pi/snapcompact";
 import * as catalog from "../src/antigravity/catalog";
 import { api } from "../src/antigravity/stream";
 import { ModelRegistry } from "../src/config/model-registry";
 import { Settings } from "../src/config/settings";
 import { builtinProviderSource, ensureBuiltinProvider } from "../src/extensibility/extensions/builtin";
+import { RpcClient } from "../src/modes/rpc/rpc-client";
 import { type CreateAgentSessionOptions, createAgentSession } from "../src/sdk";
 import type { AgentSession } from "../src/session/agent-session";
 import { SessionManager } from "../src/session/session-manager";
+import { unmeteredMessage } from "../src/utils/title-generator";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 import { getTestModel } from "./helpers/model-fixtures";
 import { bareSessionOptions } from "./helpers/sdk-bare-session";
@@ -89,7 +95,7 @@ test("native parent and child bind separate request hooks without shifting or fo
 	});
 	expect(requestHooks(sibling)).toHaveLength(0);
 	expect(tree.registry.getDiscoveryProviderId(native.provider)).toBe(native.provider);
-	expect(getCustomApi(api)).toBeDefined();
+	expect(ai.getCustomApi(api)).toBeDefined();
 });
 
 test("a cold CLI role selects native Antigravity before the first request", async () => {
@@ -113,4 +119,158 @@ test("another provider stays untouched until login and concurrent first Antigrav
 	const { onPayload } = session.prepareSimpleStreamOptions({});
 	await Promise.all([onPayload!({}, native), onPayload!({}, native)]);
 	expect(requestHooks(session)).toHaveLength(1);
+});
+
+async function fakeAgy(tmp: TempDir) {
+	const executable = tmp.join("agy.ts");
+	await Bun.write(
+		executable,
+		`#!/usr/bin/env bun
+import { appendFileSync } from "node:fs";
+const command = Bun.argv.slice(2).join(" ");
+appendFileSync(import.meta.dir + "/calls", command + "\\n");
+if (command === "login --no-browser") {
+	console.log("https://accounts.google.com/test");
+	if ((await Bun.stdin.text()).trim() !== "test-code") process.exit(2);
+	await Bun.write(process.env.HOME + "/.gemini/antigravity-cli/antigravity-oauth-token-unified",
+		JSON.stringify({token: {access_token: "test-access", refresh_token: "test-refresh", expiry: "2099-01-01T00:00:00Z"}}));
+} else if (command === "login --status") console.log("Signed in as test@example.com");
+else if (command === "models") console.log("gemini-4-carbon\\tGemini Carbon");
+else process.exit(1);
+`,
+	);
+	await fs.chmod(executable, 0o755);
+	return {
+		AGY_BIN: executable,
+		HOME: tmp.path(),
+		PATH: path.dirname(process.execPath),
+		PI_CODING_AGENT_DIR: tmp.join("agent"),
+		PI_TEST_RUNTIME: "1",
+	};
+}
+
+const childSetup = `
+import { ModelRegistry } from "./src/config/model-registry";
+import { Settings } from "./src/config/settings";
+import { createInMemoryAuthStorage } from "./test/helpers/agent-session-setup";
+globalThis.fetch = async () => { throw new Error("Unexpected network request"); };
+const cwd = process.env.HOME;
+const authStorage = createInMemoryAuthStorage();
+const modelRegistry = new ModelRegistry(authStorage, cwd + "/models.yml");
+const settings = Settings.isolated();
+`;
+
+test("cold one-shot commands leave CLI accounts untouched until an explicit model listing", async () => {
+	await using tmp = await TempDir.create("antigravity-discovery-");
+	const env = await fakeAgy(tmp);
+	await Bun.write(tmp.join(".gemini", "antigravity-cli", "antigravity-oauth-token-unified"), "{}");
+	const child = Bun.spawn(
+		[
+			process.execPath,
+			"-e",
+			`${childSetup}
+import { loadCliExtensionProviders } from "./src/sdk";
+import { runModelsListing } from "./src/cli/models-cli";
+await loadCliExtensionProviders(modelRegistry, settings, cwd, { disableExtensionDiscovery: true });
+const listing = { modelRegistry, cwd, json: true, disableExtensionDiscovery: true };
+await runModelsListing({ ...listing, pattern: "openai" });
+if (await Bun.file(cwd + "/calls").exists()) throw new Error("Unrelated command launched agy");
+await authStorage.credentials.set("antigravity", {
+	type: "oauth", access: "test-access", refresh: "test-refresh", expires: Date.now() + 3_600_000,
+});
+await runModelsListing({ ...listing, pattern: "antigravity" });
+authStorage.close();
+`,
+		],
+		{ cwd: path.resolve(import.meta.dir, ".."), env, stdout: "pipe", stderr: "pipe", timeout: 10_000 },
+	);
+	const [code, stdout, stderr] = await Promise.all([
+		child.exited,
+		Bun.readableStreamToText(child.stdout),
+		Bun.readableStreamToText(child.stderr),
+	]);
+	if (code !== 0) throw new Error(`CLI discovery exited with ${code}: ${stderr}`);
+	expect(stdout).toContain("antigravity/gemini-4-carbon");
+	expect(await Bun.file(tmp.join("calls")).text()).toBe("models\n");
+	expect(await fs.readdir(tmp.join(".gemini"))).toEqual(["antigravity-cli"]);
+});
+
+test("RPC login pastes the agy code and stores the signed-in account", async () => {
+	await using tmp = await TempDir.create("antigravity-login-");
+	const client = new RpcClient({
+		cwd: path.resolve(import.meta.dir, ".."),
+		env: await fakeAgy(tmp),
+		command: () => [
+			process.execPath,
+			"-e",
+			`${childSetup}
+import { createAgentSession } from "./src/sdk";
+import { runRpcMode } from "./src/modes/rpc/rpc-mode";
+import { SessionManager } from "./src/session/session-manager";
+import { bareSessionOptions } from "./test/helpers/sdk-bare-session";
+const { session } = await createAgentSession({
+	...bareSessionOptions(), modelRegistry, cwd, settings, toolNames: [], sessionManager: SessionManager.inMemory(cwd),
+});
+await runRpcMode(session);
+`,
+		],
+	});
+	await client.start();
+	try {
+		const urls: string[] = [];
+		await client.login(native.provider, {
+			onOpenUrl: url => urls.push(url),
+			onManualCodeInput: () => "https://example.test/callback?code=test-code",
+		});
+		expect(urls).toEqual(["https://accounts.google.com/test"]);
+		expect(await client.getLogoutAccounts(native.provider)).toMatchObject([
+			{ provider: native.provider, type: "oauth", label: "test@example.com" },
+		]);
+	} finally {
+		await client.stop();
+	}
+}, 15_000);
+
+test("online titles use the owning session directory", async () => {
+	await using tree = await sessionTree();
+	const settings = Settings.isolated({ modelRoles: { tiny: `${native.provider}/${native.id}` } });
+	const session = await tree.open({ model: native, settings });
+	vi.spyOn(tree.registry, "getAvailable").mockReturnValue([native]);
+	vi.spyOn(tree.registry, "getApiKey").mockResolvedValue("test-key");
+	const completion = vi
+		.spyOn(ai, "completeSimple")
+		.mockResolvedValue(unmeteredMessage(native, "<title>Check the catalog</title>"));
+	expect(await session.generateTitle("Check the new model catalog for changes")).toBe("Check the catalog");
+	expect(completion.mock.calls[0]?.[2]?.cwd).toBe(session.sessionManager.getCwd());
+});
+
+test("split compaction keeps the same cwd for history, turn prefix and short summary", async () => {
+	await using tmp = await TempDir.create("antigravity-compaction-");
+	const directories: (string | undefined)[] = [];
+	const user = (content: string) => ({ role: "user" as const, content, timestamp: 1 });
+	await compact(
+		{
+			firstKeptEntryId: "kept",
+			messagesToSummarize: [user("Earlier history")],
+			turnPrefixMessages: [user("Current request")],
+			recentMessages: [user("Recent message")],
+			isSplitTurn: true,
+			tokensBefore: 100_000,
+			fileOps: createFileOps(),
+			settings: { ...DEFAULT_COMPACTION_SETTINGS, remoteEnabled: false },
+		},
+		native,
+		"test-key",
+		undefined,
+		undefined,
+		{
+			sessionId: "compaction",
+			cwd: tmp.path(),
+			completeImpl: async (model, _context, options) => {
+				directories.push(options.cwd);
+				return unmeteredMessage(model, "Catalog updated");
+			},
+		},
+	);
+	expect(directories).toEqual([tmp.path(), tmp.path(), tmp.path()]);
 });

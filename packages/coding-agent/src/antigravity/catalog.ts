@@ -3,7 +3,7 @@ import { Effort } from "@oh-my-pi/pi-ai";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { seedModels } from "@oh-my-pi/pi-catalog/compat/providers";
 import type { ProviderModelConfig } from "@oh-my-pi/pi-coding-agent";
-import { ensureAccounts } from "./accounts";
+import { loadAccounts } from "./accounts";
 import { runAgy } from "./cli";
 
 export const cost = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
@@ -134,8 +134,7 @@ export function parseAgyModelList(stdout: string): ProviderModelConfig[] {
 
 export async function fetchDynamicModels(): Promise<ProviderModelConfig[]> {
 	try {
-		const accounts = await ensureAccounts();
-		const account = accounts[0];
+		const [account] = await loadAccounts();
 		const result = await runAgy(["models"], { home: account?.home, timeout: 10_000 });
 		if (result.code !== 0) throw new Error("Could not list agy models. Check agy login --status.");
 		return parseAgyModelList(result.stdout);

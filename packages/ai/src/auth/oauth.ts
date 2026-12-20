@@ -77,8 +77,7 @@ export class OAuthAccounts implements OAuthApi {
 						}),
 					)
 			: undefined;
-		// Built-in registry first, then runtime-registered extension providers.
-		const def = getProviderDefinition(provider) ?? getOAuthProvider(provider);
+		const def = getOAuthProvider(provider) ?? getProviderDefinition(provider);
 		if (!def?.login) {
 			throw new AIError.ConfigurationError(`Unknown OAuth provider: ${provider}`);
 		}

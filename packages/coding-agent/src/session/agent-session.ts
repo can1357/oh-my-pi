@@ -14965,6 +14965,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					costGate.record(message.usage.cost.total);
 					this.#reportTitleUsage(usageOwner, "title", message, prompt);
 				},
+				this.sessionManager.getCwd(),
 			),
 		);
 		if (await this.#sessionGenerationChanged(sessionGeneration)) return null;

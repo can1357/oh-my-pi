@@ -1599,6 +1599,7 @@ interface RunMonitorArgs {
 	modelRegistry?: ModelRegistry;
 	/** Parent settings for tiny-model label generation. */
 	settings?: Settings;
+	cwd?: string;
 	parentActiveModelPattern?: string;
 	parentActiveProvider?: string;
 	/** See {@link ExecutorOptions.journalTaskLabel}. */
@@ -2201,6 +2202,7 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 			args.parentActiveModelPattern,
 			args.parentActiveProvider,
 			args.journalTaskLabel,
+			args.cwd,
 		)
 			.then(label => {
 				if (!label || abortSignal.aborted || progress.description) return;
@@ -5646,6 +5648,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 		description: options.description,
 		modelRegistry: options.modelRegistry,
 		settings,
+		cwd,
 		parentActiveModelPattern: options.parentActiveModelPattern,
 		parentActiveProvider: options.parentActiveProvider,
 		journalTaskLabel: options.journalTaskLabel,

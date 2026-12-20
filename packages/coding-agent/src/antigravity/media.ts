@@ -53,20 +53,23 @@ async function stageFile(dir: string, index: number, part: Exclude<PromptPart, T
 	return file;
 }
 
-export async function materializePrompt(parts: PromptPart[]) {
+export async function materializePrompt(parts: PromptPart[], replayEnd: number) {
 	const texts: string[] = [];
+	let replay = "";
 	let dir: string | undefined;
 	try {
-		for (const part of parts) {
+		for (const [index, part] of parts.entries()) {
+			if (index === replayEnd && replayEnd > 0) {
+				replay = texts.join("\n\n");
+				texts.length = 0;
+			}
 			if (part.type === "text") {
 				if (part.text.trim()) texts.push(part.text);
 				continue;
 			}
 			dir ??= await fs.mkdtemp(path.join(os.tmpdir(), "agy-attachment-"));
 			const preview = part.type === "video" && !path.isAbsolute(part.sourcePath) ? part.preview : undefined;
-			const target = preview
-				? await stageImage(dir, texts.length, preview)
-				: await stageFile(dir, texts.length, part);
+			const target = preview ? await stageImage(dir, index, preview) : await stageFile(dir, index, part);
 			texts.push(
 				prompt
 					.render(attachmentTemplate, {
@@ -78,7 +81,7 @@ export async function materializePrompt(parts: PromptPart[]) {
 					.trimEnd(),
 			);
 		}
-		return { text: texts.join("\n\n"), dir };
+		return { text: texts.join("\n\n"), replay, dir };
 	} catch (error) {
 		if (dir) await fs.rm(dir, { recursive: true, force: true });
 		throw error;

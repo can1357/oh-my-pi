@@ -22,6 +22,7 @@ export async function generateTaskLabel(
 	parentActiveModelPattern?: string,
 	parentActiveProvider?: string,
 	onUsage?: TitleUsageReporter,
+	cwd?: string,
 ): Promise<string | null> {
 	const text = assignment.trim();
 	if (!text) return null;
@@ -45,6 +46,7 @@ export async function generateTaskLabel(
 			signal,
 			undefined,
 			onUsage,
+			cwd,
 		);
 		if (!label || labelEchoesHandle(sessionId, label)) return null;
 		return label;

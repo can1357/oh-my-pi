@@ -272,6 +272,7 @@ export function unmeteredMessage(model: Model<Api>, text: string): AssistantMess
  * @param onUsage Optional reporter for every title attempt the provider billed
  *   and for a local model's title, so the caller can journal the request on
  *   the session's cost ledger.
+ * @param cwd Working directory of the session that requested the title
  */
 export async function generateSessionTitle(
 	firstMessage: string,
@@ -284,6 +285,7 @@ export async function generateSessionTitle(
 	signal?: AbortSignal,
 	credentialSourceSessionId?: string,
 	onUsage?: TitleUsageReporter,
+	cwd?: string,
 ): Promise<string | null> {
 	// Defer titling for greetings / acknowledgements / empty input. The default
 	// tiny title model can't reliably decline trivial input, so this happens
@@ -313,6 +315,7 @@ export async function generateSessionTitle(
 			titleSystemPrompt,
 			credentialSourceSessionId,
 			onUsage,
+			cwd,
 		);
 	}
 
@@ -381,6 +384,7 @@ async function generateTitleOnlineWithModels(
 	customSystemPrompt?: string,
 	credentialSourceSessionId?: string,
 	onUsage?: TitleUsageReporter,
+	cwd?: string,
 ): Promise<string | null> {
 	const titleSystemPrompt = customSystemPrompt?.trim() || undefined;
 	// The model is always asked to wrap the title in `<title>...</title>` and
@@ -458,6 +462,7 @@ async function generateTitleOnlineWithModels(
 						{
 							apiKey: registry.resolver(model, sessionId),
 							sessionId,
+							cwd,
 							maxTokens,
 							disableReasoning: true,
 							// Greedy decode: titling is extraction, not generation. Backends that

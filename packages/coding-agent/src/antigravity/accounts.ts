@@ -302,7 +302,7 @@ export const antigravityOAuth = {
 	},
 };
 
-async function loadAccounts(): Promise<AgyAccount[]> {
+export async function loadAccounts(): Promise<AgyAccount[]> {
 	try {
 		const parsed: unknown = await Bun.file(accountsFile).json();
 		if (!Array.isArray(parsed)) return [];
@@ -404,15 +404,15 @@ async function readCooldownFile(file: string) {
 	}
 }
 
-async function writeCooldownFile(file: string, until: number) {
-	if (until <= Date.now()) {
-		await fs.rm(file, { force: true });
-		return;
-	}
+async function extendCooldown(file: string, until: number) {
+	if (until <= Date.now()) return;
 	await ensureDir(cooldownDir);
-	const temporary = `${file}.tmp.${crypto.randomUUID()}`;
-	await Bun.write(temporary, JSON.stringify(until), { mode: 0o600 });
-	await fs.rename(temporary, file);
+	await withFileLock(file, async () => {
+		if ((await readCooldownFile(file)) >= until) return;
+		const temporary = `${file}.tmp.${crypto.randomUUID()}`;
+		await Bun.write(temporary, JSON.stringify(until), { mode: 0o600 });
+		await fs.rename(temporary, file);
+	});
 }
 
 async function migrateLegacyCooldowns() {
@@ -429,9 +429,10 @@ async function migrateLegacyCooldowns() {
 		const colon = key.lastIndexOf(":");
 		if (colon <= 0) continue;
 		const id = key.slice(0, colon);
+		if (!/^[a-f0-9]{24}$/.test(id)) continue;
 		const rawFamily = key.slice(colon + 1);
 		const family = rawFamily === "gemini" || rawFamily === "claude" ? rawFamily : undefined;
-		await writeCooldownFile(cooldownPath(id, family), value);
+		await extendCooldown(cooldownPath(id, family), value);
 	}
 	await fs.rm(legacyCooldownFile, { force: true });
 }
@@ -448,15 +449,20 @@ export async function isAccountCooling(id: string, family?: AccountFamily) {
 export async function markAccountFailure(id: string, durationMs: number, family?: AccountFamily) {
 	const now = Date.now();
 	lastFailureAt.set(id, now);
-	const file = cooldownPath(id, family);
-	await writeCooldownFile(file, Math.max(await readCooldownFile(file), now + durationMs));
+	await extendCooldown(cooldownPath(id, family), now + durationMs);
 }
 
 export async function clearAccountFailure(id: string, family: AccountFamily) {
+	const failure = lastFailureAt.get(id);
 	for (const file of [cooldownPath(id), cooldownPath(id, family)]) {
-		if ((await readCooldownFile(file)) <= Date.now()) await fs.rm(file, { force: true });
+		const until = await readCooldownFile(file);
+		if (!until || until > Date.now()) continue;
+		await withFileLock(file, async () => {
+			if ((await readCooldownFile(file)) <= Date.now()) await fs.rm(file, { force: true });
+		});
 	}
-	lastFailureAt.delete(id);
+	if (failure !== undefined && !(await isAccountCooling(id, family)) && lastFailureAt.get(id) === failure)
+		lastFailureAt.delete(id);
 }
 
 export function markAccountUsed(id: string) {

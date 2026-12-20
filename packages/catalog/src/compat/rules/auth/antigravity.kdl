@@ -6,6 +6,7 @@ auth "antigravity" {
 	logo "google-antigravity"
 	login-warning "Uses the official agy CLI with a separate isolated home per account."
 	login "custom" hook="antigravity"
+	paste-code #true
 	refresh hook="antigravity"
 	api-key-format "structured"
 }

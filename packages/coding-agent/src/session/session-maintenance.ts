@@ -4937,6 +4937,7 @@ export class SessionMaintenance {
 				: undefined,
 			tools: this.#host.agent.state.tools,
 			sessionId: this.#host.sessionId(),
+			cwd: this.#host.sessionManager.getCwd(),
 			// Explicit cache keys only (never a sessionId fallback): V2
 			// treats any truthy key as provenance for x-opencode-session.
 			// Conventional summaries run on `candidate`; remote compaction

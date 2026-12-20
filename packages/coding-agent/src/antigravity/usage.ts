@@ -1,5 +1,6 @@
 import * as fs from "node:fs";
 import type { UsageLimit, UsageProvider, UsageReport, UsageWindow } from "@oh-my-pi/pi-ai";
+import { mapWithConcurrencyLimit } from "../task/parallel";
 import type { AgyAccount } from "./accounts";
 import { ensureAccounts, familyOfModel, lastUsedAt, ompLoginMarker } from "./accounts";
 import { accountId, provider, readAgy } from "./cli";
@@ -23,11 +24,13 @@ export interface UsageCandidate {
 
 interface CachedUsage {
 	fetchedAt: number;
-	groups: UsageGroup[];
+	groups?: UsageGroup[];
 }
 
 const usageCache = new Map<string, CachedUsage>();
 const USAGE_CACHE_MS = 15 * 60_000;
+const USAGE_FAILURE_CACHE_MS = 30_000;
+const RANKING_DEADLINE_MS = 3_000;
 
 export function parseUsageGroups(text: string): UsageGroup[] | null {
 	const payload = JSON.parse(text);
@@ -119,20 +122,25 @@ export async function usageGroups(
 	account: AgyAccount,
 	signal?: AbortSignal,
 	fresh = false,
+	probeSignal = signal,
 ): Promise<UsageGroup[] | undefined> {
+	signal?.throwIfAborted();
 	const cached = usageCache.get(account.id);
-	if (!fresh && cached && Date.now() - cached.fetchedAt < USAGE_CACHE_MS && !hasPassedReset(cached.groups))
-		return cached.groups;
-	try {
-		const text = await readAgy(["usage", "--json"], account.home, signal);
-		const groups = parseUsageGroups(text);
-		if (!groups) return undefined;
-		usageCache.set(account.id, { fetchedAt: Date.now(), groups });
-		return groups;
-	} catch (error) {
-		if (signal?.aborted) throw error;
-		return undefined;
+	if (!fresh && cached) {
+		const age = Date.now() - cached.fetchedAt;
+		if (cached.groups ? age < USAGE_CACHE_MS && !hasPassedReset(cached.groups) : age < USAGE_FAILURE_CACHE_MS)
+			return cached.groups;
 	}
+	if (probeSignal?.aborted) return undefined;
+	let groups: UsageGroup[] | undefined;
+	try {
+		const text = await readAgy(["usage", "--json"], account.home, probeSignal);
+		groups = parseUsageGroups(text) ?? undefined;
+	} catch {
+		signal?.throwIfAborted();
+	}
+	usageCache.set(account.id, { fetchedAt: Date.now(), groups });
+	return groups;
 }
 
 export function invalidateUsage(id: string) {
@@ -202,15 +210,23 @@ export async function rateLimitDelay(
 }
 
 export async function rankAccounts(accounts: AgyAccount[], model: string, signal?: AbortSignal): Promise<AgyAccount[]> {
-	const ranked: { account: AgyAccount; candidate: UsageCandidate; used: number }[] = [];
-	for (const account of accounts) {
-		const groups = await usageGroups(account, signal);
-		ranked.push({
+	const deadline = AbortSignal.timeout(RANKING_DEADLINE_MS);
+	const probeSignal = signal ? AbortSignal.any([signal, deadline]) : deadline;
+	const { results } = await mapWithConcurrencyLimit(
+		accounts,
+		4,
+		account => usageGroups(account, signal, false, probeSignal),
+		signal,
+	);
+	signal?.throwIfAborted();
+	const ranked = accounts.map((account, index) => {
+		const groups = results[index];
+		return {
 			account,
-			candidate: groups ? usageCandidate(groups, model) : { available: true },
+			candidate: groups ? usageCandidate(groups, model) : { available: true, expiresAt: undefined },
 			used: lastUsedAt(account.id),
-		});
-	}
+		};
+	});
 	return ranked
 		.sort((a, b) => {
 			if (a.candidate.available !== b.candidate.available) return a.candidate.available ? -1 : 1;

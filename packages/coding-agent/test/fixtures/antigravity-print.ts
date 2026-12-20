@@ -5,6 +5,19 @@ import * as os from "node:os";
 const args = Bun.argv.slice(2);
 if (args[0] === "conversations") process.exit(0);
 if (args[0] === "usage") {
+	const name = path.basename(os.homedir());
+	if (["available", "exhausted", "unavailable"].includes(name)) {
+		if (name === "unavailable" && !(await Bun.file(path.join(os.homedir(), "recovered")).exists())) process.exit(1);
+		const bucket = {
+			id: "test",
+			window: "5h",
+			reset_time: new Date(Date.now() + (name === "available" ? 120_000 : 60_000)).toISOString(),
+			remaining_fraction: name === "exhausted" ? 0 : 0.75,
+		};
+		const groups = [{ name: "Gemini", buckets: [bucket] }];
+		console.log(JSON.stringify({ status: "SUCCESS", command: { name: "usage", data: { groups } } }));
+		process.exit(0);
+	}
 	console.log(JSON.stringify({ status: "SUCCESS", command: { name: "usage", data: { groups: [] } } }));
 	process.exit(0);
 }
@@ -61,7 +74,9 @@ if (
 	response = input.includes('"name":"read"') && !input.includes('"name":"write"') ? "READ_ONLY" : "WRONG_TOOLS";
 } else if (input.includes("HOST_DENIED") || input.includes("HOST_WRITTEN")) {
 	response = `${path.basename(process.cwd())}:${input.includes("HOST_DENIED") ? "denied" : "written"}:${arg("--conversation") ? "resumed" : "replayed"}`;
-} else if (input.includes("Request a write") && input.includes('"name":"write"')) {
+} else if (input.includes("Quote a write") && input.includes('"name":"write"')) {
+	response = "UNEXPECTED_TOOL_PROMPT";
+} else if (input.includes("Quote a write") || (input.includes("Request a write") && input.includes('"name":"write"'))) {
 	response = '```tool_code\ndefault_api.write(path="written.txt", content="HOST_WRITE")\n```';
 }
 emit("result", {

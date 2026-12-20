@@ -75,6 +75,7 @@ import type {
 	UsageReport,
 	SimpleStreamOptions,
 } from "@oh-my-pi/pi-ai";
+import type { SessionCredential } from "@oh-my-pi/pi-ai/auth/affinity";
 import type {
 	ImageGenerationOptions,
 	ImageGenerationRequest,
@@ -245,6 +246,7 @@ export type AuthStorageProtocol = {
 	"sessions.restrict": RpcMethod<[provider: string, sessionId: string, identityKeys: readonly string[]], number>;
 	"sessions.unrestrict": RpcMethod<[provider: string, sessionId: string, lease: number], void>;
 	"sessions.permits": RpcMethod<[provider: string, sessionId: string, credentialId: number], boolean>;
+	"sessions.sticky": RpcMethod<[provider: string, sessionId: string | undefined], SessionCredential | undefined>;
 	"sessions.release": RpcMethod<[provider: string, sessionId: string], boolean>;
 
 	"usage.reports": RpcMethod<[options?: WireUsageReportsOptions], UsageReport[] | null>;

@@ -12,20 +12,32 @@ import type { LoadExtensionsResult } from "./types";
 
 export const builtinProviderSource = `<builtin:${provider}>`;
 
-/** One-shot CLI commands discover providers without binding any session hooks. */
-export async function addBuiltinExtensions(
-	result: Pick<LoadExtensionsResult, "extensions" | "runtime">,
-	cwd: string,
-	eventBus: EventBus,
-) {
-	if (
-		result.extensions.some(extension => extension.path === builtinProviderSource) ||
-		result.runtime.pendingProviderRegistrations.some(entry => entry.name === provider)
-	)
-		return;
-	result.extensions.push(
-		await loadExtensionFromFactory(registerAntigravityProvider, cwd, eventBus, result.runtime, builtinProviderSource),
-	);
+export async function registerCliProviders(
+	registry: ModelRegistry,
+	{ extensions, runtime }: Pick<LoadExtensionsResult, "extensions" | "runtime">,
+	strategy: "online" | "online-if-uncached" | false,
+	pattern?: string,
+): Promise<void> {
+	const sources = extensions.map(extension => extension.path);
+	registry.syncExtensionSources(sources);
+	registry.clearSourceRegistrations(new Set(sources));
+	const pending = runtime.pendingProviderRegistrations;
+	for (const { name, config, sourceId } of pending) registry.registerProvider(name, config, sourceId);
+	runtime.pendingProviderRegistrations = [];
+
+	const builtin = !pending.some(entry => entry.name === provider);
+	const filter = pattern?.toLowerCase();
+	const discover =
+		builtin &&
+		strategy !== false &&
+		(filter === provider ||
+			filter?.startsWith(`${provider}/`) ||
+			(registry.authStorage.credentials.hasOAuth(provider) &&
+				(!filter || !registry.getProviderModels(filter).length)));
+	// Register after discovery on a cold CLI so login and usage still have the provider without launching agy.
+	if (discover) ensureBuiltinProvider(registry, provider);
+	if (strategy) await registry.refreshRuntimeProviders(strategy);
+	if (builtin && !discover) ensureBuiltinProvider(registry, provider);
 }
 
 /** The registry can be shared by a session, its children and the login picker. */
