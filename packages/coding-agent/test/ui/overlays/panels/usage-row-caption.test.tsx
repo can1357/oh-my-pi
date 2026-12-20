@@ -32,7 +32,14 @@ function mount() {
 				<col>
 					{
 						(
-							<UsageRow usage={USAGE} durationMs={2000} timestamp={STAMP} summary={summary} items={ALL_USAGE} />
+							<UsageRow
+								usage={USAGE}
+								durationMs={2000}
+								ttftMs={900}
+								timestamp={STAMP}
+								summary={summary}
+								items={ALL_USAGE}
+							/>
 						) as JSXNode
 					}
 				</col>
@@ -47,6 +54,14 @@ function mount() {
 }
 
 describe("usage row step caption", () => {
+	test("TTFT and throughput share a wrapping text run when the metrics exceed a narrow pane", () => {
+		const { native } = mount();
+		const spans = native().c?.[0]?.p?.spans;
+		const text = spans?.map(span => span.t).join("") ?? "";
+		expect(Bun.stringWidth(text)).toBeGreaterThan(50);
+		expect(text).toContain("ttft 0.9s · 250.0 tok/s");
+	});
+
 	test("a late caption sits on its own line above the unchanged metrics", () => {
 		const { summary, block, native } = mount();
 		const metrics = native();

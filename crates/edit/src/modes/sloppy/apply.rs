@@ -10,7 +10,7 @@ use std::{
 };
 
 use super::{
-	parse::{operation_payload, parse_section},
+	parse::{defuse_row_start_headers, operation_payload, parse_section},
 	types::{
 		BlockGap, Candidate, CandidateResult, EdgeGaps, MAX_CANDIDATES, MAX_COMBINATIONS,
 		NormalizedText, Occurrence, Operation, OperationRewrite, PARSE_FAILURE_NOTICE, ParsedPattern,
@@ -87,11 +87,13 @@ pub fn normalize_text(source: &str) -> NormalizedText {
 		if character.is_ascii_whitespace() {
 			continue;
 		}
-		let normalized = if character.is_ascii() {
-			character.to_string()
-		} else {
-			normalize_unicode(&character.to_string())
-		};
+		if character.is_ascii() {
+			text.push(character);
+			starts.push(start);
+			ends.push(end);
+			continue;
+		}
+		let normalized = normalize_unicode(character.encode_utf8(&mut [0; 4]));
 		text.push_str(&normalized);
 		starts.extend(iter::repeat_n(start, normalized.len()));
 		ends.extend(iter::repeat_n(end, normalized.len()));
@@ -770,7 +772,7 @@ fn numbered_preview(content: &str, offset: usize) -> String {
 
 fn display_fragment(text: &str) -> String {
 	if text.contains('\n') && text.split('\n').count() <= 8 {
-		return format!("\n{text}");
+		return format!("\n{}", defuse_row_start_headers(text));
 	}
 	let compact = text.split_whitespace().collect::<Vec<_>>().join(" ");
 	let compact = if compact.chars().count() > 80 {

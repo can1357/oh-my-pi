@@ -1448,6 +1448,18 @@ describe("RelayBridge page-session target lifecycle", () => {
 		expect(ext.rpcs("activateTab")).toHaveLength(0);
 		expect(ext.rpcs("removeTab")).toHaveLength(0);
 	});
+
+	it("answers a page session's bringToFront by selecting the tab, never letting Chrome focus its window", async () => {
+		const { bridge, ext } = relay([tab({ tabId: 1 })]);
+		const [cdp, connId, sessionId] = await openPage(bridge, ext, 1);
+		const sent = ext.rpcs("send").length;
+		const id = sendCdp(bridge, connId, { sessionId, method: "Page.bringToFront", params: {} });
+		await ack(bridge, ext, "activateTab");
+
+		expect(ext.rpcs("send").slice(sent)).toHaveLength(0);
+		expect(ext.rpcs("activateTab").map(rpc => rpc.tabId)).toEqual([1]);
+		expect(cdp.reply(id)).toMatchObject({ sessionId, result: {} });
+	});
 });
 
 describe("RelayBridge auto-attach gating", () => {
@@ -2481,6 +2493,13 @@ describe("RelayBridge page overlay", () => {
 			await drive("Input.dispatchMouseEvent", { type: "mouseMoved", x: 5, y: 5 }, true, registryId, registrySession),
 		).toEqual([]);
 		expect(await mouse({ type: "mouseMoved", x: 10, y: 20 })).toEqual([[1, { kind: "move", x: 10, y: 20 }]]);
+		// The pressed-buttons mask tells the overlay whether a move is held, zero included.
+		expect(await mouse({ type: "mouseMoved", x: 10, y: 20, buttons: 1 })).toEqual([
+			[1, { kind: "move", x: 10, y: 20, buttons: 1 }],
+		]);
+		expect(await mouse({ type: "mouseMoved", x: 10, y: 20, buttons: 0 })).toEqual([
+			[1, { kind: "move", x: 10, y: 20, buttons: 0 }],
+		]);
 		// Chrome refused it: nothing happened on the page, so nothing is drawn.
 		const press = { type: "mousePressed", x: 10, y: 20, button: "right", clickCount: 2 };
 		expect(await mouse(press, false)).toEqual([]);
