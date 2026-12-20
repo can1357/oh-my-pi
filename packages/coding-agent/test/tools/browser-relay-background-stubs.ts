@@ -26,9 +26,10 @@ export const probe = {
 	/** Relay messages the worker sent, decoded from the `relay` frames of every native port. */
 	sent: [] as Array<Record<string, unknown>>,
 	searchCalls: [] as unknown[],
+	targets: undefined as Promise<unknown[]> | undefined,
 	/** What `chrome.downloads.search` answers. */
-	searchResult: [] as unknown[] | Promise<unknown[]>,
-	createDownload: undefined as ((url: string) => number) | undefined,
+	searchResult: [] as unknown[] | Promise<unknown[]> | ((id: number) => unknown[] | Promise<unknown[]>),
+	createDownload: undefined as ((url: string) => number | Promise<number>) | undefined,
 	/** `chrome.tabs.sendMessage` calls: tab and message. */
 	tabMessages: [] as Array<{ tabId: number; message: unknown }>,
 	/** `chrome.scripting.executeScript` calls that injected files. */
@@ -112,30 +113,43 @@ const event = (name: string) => ({
 /** `chrome.storage` area over a map, honoring the key shapes `get` accepts. */
 function storageArea() {
 	const items = new Map<string, unknown>();
-	let failRead = false;
+	let failedReads = 0;
+	let failedWrites = 0;
+	function checkWrite(): void {
+		if (!failedWrites) return;
+		failedWrites--;
+		throw new Error("storage temporarily unavailable");
+	}
 	return {
 		onChanged: event("storageAreaChanged"),
-		failNextRead() {
-			failRead = true;
+		failNextRead(count = 1) {
+			failedReads = count;
+		},
+		failNextWrite() {
+			failedWrites++;
 		},
 		async get(keys?: string | string[] | Record<string, unknown> | null): Promise<Record<string, unknown>> {
-			if (failRead) {
-				failRead = false;
+			if (failedReads > 0) {
+				failedReads--;
 				throw new Error("storage temporarily unavailable");
 			}
 			if (keys === undefined || keys === null) return Object.fromEntries(items);
 			if (typeof keys === "string") keys = [keys];
 			if (Array.isArray(keys))
-				return Object.fromEntries(keys.filter(key => items.has(key)).map(key => [key, items.get(key)]));
+				return Object.fromEntries(
+					keys.filter(key => items.has(key)).map(key => [key, structuredClone(items.get(key))]),
+				);
 			const found: Record<string, unknown> = {};
 			for (const key in keys) found[key] = items.has(key) ? items.get(key) : keys[key];
 			return found;
 		},
 		async remove(keys: string | string[]): Promise<void> {
+			checkWrite();
 			for (const key of typeof keys === "string" ? [keys] : keys) items.delete(key);
 		},
 		async set(values: Record<string, unknown>): Promise<void> {
-			for (const key in values) items.set(key, values[key]);
+			checkWrite();
+			for (const key in values) items.set(key, structuredClone(values[key]));
 		},
 	};
 }
@@ -216,14 +230,14 @@ globals.chrome = {
 	debugger: {
 		onEvent: event("debuggerOnEvent"),
 		onDetach: event("debuggerOnDetach"),
-		getTargets: async () => [],
+		getTargets: async () => probe.targets ?? [],
 	},
 	...(Bun.env.PROBE_DOWNLOADS === "1"
 		? {
 				downloads: {
-					search: async (query: unknown) => {
+					search: async (query: { id: number }) => {
 						probe.searchCalls.push(query);
-						return probe.searchResult;
+						return typeof probe.searchResult === "function" ? probe.searchResult(query.id) : probe.searchResult;
 					},
 					download: async (options: { url: string }) => probe.createDownload?.(options.url),
 					onErased: event("downloadsOnErased"),

@@ -15,6 +15,7 @@ import {
 	TAB_WIDE_SWITCHES,
 } from "../../../coding-agent/src/tools/browser/relay/protocol";
 import type { RelayLink } from "./relay";
+import { serialize } from "./serialize";
 
 /** Root-session commands that switch something on the shared attachment. */
 const SHARED_SWITCHES = [...TAB_WIDE_SWITCHES, "Target.setAutoAttach"] as const;
@@ -41,7 +42,7 @@ const detaching = new Set<number>();
  * adopts.
  */
 export function attachTab(tabId: number, origin: RelayLink, attach: () => Promise<void>): Promise<void> {
-	return serialize(tabId, async () => {
+	return serialize(pending, tabId, async () => {
 		const tab = shared.get(tabId);
 		if (tab) {
 			if (origin.open) tab.holders.add(origin);
@@ -66,7 +67,7 @@ export function attachTab(tabId: number, origin: RelayLink, attach: () => Promis
  * @throws Chrome's refusal of `chrome.debugger.detach`, such as for a tab it no longer debugs.
  */
 export function detachTab(tabId: number, origin: RelayLink): Promise<void> {
-	return serialize(tabId, async () => {
+	return serialize(pending, tabId, async () => {
 		const tab = shared.get(tabId);
 		if (tab) {
 			leave(tabId, tab, origin);
@@ -152,15 +153,4 @@ function leave(tabId: number, tab: Shared, origin: RelayLink): void {
 				: { enabled: false };
 		void chrome.debugger.sendCommand({ tabId }, method, off).catch(() => {});
 	}
-}
-
-/** Run `op` once the tab's previous attach or detach settled. */
-function serialize(tabId: number, op: () => Promise<void>): Promise<void> {
-	const run = (pending.get(tabId) ?? Promise.resolve()).then(op);
-	const settled = run.catch(() => {});
-	pending.set(tabId, settled);
-	void settled.then(() => {
-		if (pending.get(tabId) === settled) pending.delete(tabId);
-	});
-	return run;
 }

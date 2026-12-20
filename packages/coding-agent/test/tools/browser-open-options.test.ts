@@ -8,7 +8,11 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { disposeAllVmContexts } from "@oh-my-pi/pi-coding-agent/eval/js/context-manager";
 import { createBrowserPrelude } from "@oh-my-pi/pi-coding-agent/tools/browser";
 import { findFreeCdpPort } from "@oh-my-pi/pi-coding-agent/tools/browser/attach";
-import { DownloadManager, responseFilename } from "@oh-my-pi/pi-coding-agent/tools/browser/downloads";
+import {
+	DownloadManager,
+	fetchFileFromPage,
+	responseFilename,
+} from "@oh-my-pi/pi-coding-agent/tools/browser/downloads";
 import {
 	buildHeadlessLaunchArgs,
 	closeLaunchedBrowser,
@@ -21,6 +25,7 @@ import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools/index";
 import { ToolAbortError, ToolError } from "@oh-my-pi/pi-coding-agent/tools/tool-errors";
 import type { Browser, Page } from "puppeteer-core";
 import { rejectionOf } from "../helpers/rejection";
+import { SYMLINKS_USABLE } from "../helpers/symlink-support";
 import { chromiumAvailable } from "./chromium-probe";
 
 const CHROMIUM_AVAILABLE = await chromiumAvailable();
@@ -144,8 +149,13 @@ describe("browser open options CDP helpers", () => {
 			send,
 			detach: async () => undefined,
 		};
-		const browser = { target: () => ({ createCDPSession: async () => session }) } as unknown as Browser;
-		const page = { frames: () => [{ _id: "frame" }], browserContext: () => ({}) } as unknown as Page;
+		const target = { createCDPSession: async () => session };
+		const browser = { target: () => target } as unknown as Browser;
+		const page = {
+			frames: () => [{ _id: "frame" }],
+			browserContext: () => ({}),
+			off: () => undefined,
+		} as unknown as Page;
 		const downloads = new DownloadManager(browser, page, "tab", { perTab, relay: false, notice: () => true });
 		const complete = async (
 			guid: unknown,
@@ -167,7 +177,16 @@ describe("browser open options CDP helpers", () => {
 			await Bun.write(saved, content);
 			return { guid, saved };
 		};
-		return { directory, elsewhere, downloads, complete, guidFile, report: path.join(directory, "report.txt") };
+		return {
+			directory,
+			elsewhere,
+			downloads,
+			complete,
+			guidFile,
+			report: path.join(directory, "report.txt"),
+			target,
+			session,
+		};
 	}
 
 	it("names a fetched file after its Content-Disposition, else its URL, as a plain file name", () => {
@@ -317,11 +336,33 @@ describe("browser open options CDP helpers", () => {
 		enabling.resolve();
 	});
 
+	it("detaches a CDP session that arrives after the tab closed without enabling downloads", async () => {
+		const { downloads, directory, target, session } = await fakeDownloads();
+		const requested = Promise.withResolvers<void>();
+		const created = Promise.withResolvers<typeof session>();
+		spyOn(target, "createCDPSession").mockImplementation(() => {
+			requested.resolve();
+			return created.promise;
+		});
+		const detached = spyOn(session, "detach");
+		const sent = spyOn(session, "send");
+		const enabling = rejectionOf(downloads.enable(directory));
+		await requested.promise;
+		await downloads.close();
+		created.resolve(session);
+		expect(await enabling).toBeInstanceOf(ToolError);
+		expect(detached).toHaveBeenCalledTimes(1);
+		expect(sent).not.toHaveBeenCalled();
+	});
+
 	/**
 	 * A relay tab's downloads: the relay's root-session `OMP.*` events for tab `PAGEx.1`, and its answer to each
 	 * `OMP.*` command from `answer`.
 	 */
-	function fakeRelayDownloads(answer: (method: string, params: Record<string, unknown>) => unknown = () => ({})) {
+	function fakeRelayDownloads(
+		answer: (method: string, params: Record<string, unknown>) => unknown = method =>
+			method === "OMP.downloadReserved" ? { reserved: false } : {},
+	) {
 		const listeners = new Map<string, (event: unknown) => void>();
 		const sent: Array<{ method: string; params: Record<string, unknown> }> = [];
 		const notices: string[] = [];
@@ -428,7 +469,8 @@ describe("browser open options CDP helpers", () => {
 		await downloads.start();
 		const waiting = downloads.wait({ dir: wanted, filename: "march.csv" });
 		await downloads.arming;
-		expect(sent.at(-1)?.params).toMatchObject({ wait: true, filename: "march.csv" });
+		expect(sent.at(-1)?.params).toMatchObject({ wait: true, uniqueFilename: "march.csv" });
+		expect(sent.at(-1)?.params).not.toHaveProperty("filename");
 		emit(item({ filename: saved, state: "complete", fileSize: 4 }));
 		const download = await waiting;
 		expect(download.path).toBe(path.join(wanted, "march.csv"));
@@ -547,6 +589,68 @@ describe("browser open options CDP helpers", () => {
 		await downloads.close();
 	});
 
+	it("retires the name and rejects the wait on close even if Chrome never finishes arming", async () => {
+		const gate = Promise.withResolvers<void>();
+		const { downloads, sent } = fakeRelayDownloads((_, params) => (params.wait ? gate.promise : {}));
+		await downloads.start();
+		downloads.setRunActive(true);
+		const waiting = rejectionOf(downloads.wait({ filename: "abandoned.pdf" }));
+		await downloads.close();
+		try {
+			expect(await Promise.race([waiting, Bun.sleep(0)])).toBeInstanceOf(ToolError);
+			expect(sent.at(-1)?.params.armed).toBe(false);
+			expect(sent.at(-1)?.params).not.toHaveProperty("filename");
+			expect(await rejectionOf(downloads.wait())).toBeInstanceOf(ToolError);
+		} finally {
+			gate.resolve();
+		}
+	});
+
+	it("allows an already delivered file to be claimed while Chrome blocks a wait for a new one", async () => {
+		const gate = Promise.withResolvers<void>();
+		const { downloads, emit, item } = fakeRelayDownloads(async (_, params) => {
+			if (params.wait) await gate.promise;
+			return { setting: { origin: "https://bank.example", setting: "block", changed: false } };
+		});
+		await downloads.start();
+		const blocked = rejectionOf(downloads.wait({ filename: "next.pdf" }));
+		emit(item({ state: "interrupted", error: "NETWORK_FAILED" }));
+		await Promise.resolve();
+		const buffered = downloads.wait();
+		gate.resolve();
+		expect(await blocked).toBeInstanceOf(ToolError);
+		expect((await buffered).state).toBe("interrupted");
+		await downloads.close();
+	});
+
+	it("does not grant download permission for a canceled wait or consume the ready file", async () => {
+		const { downloads, sent, emit, item } = fakeRelayDownloads();
+		await downloads.start();
+		emit(item({ state: "interrupted", error: "NETWORK_FAILED" }));
+		await Promise.resolve();
+		const signal = AbortSignal.abort(new Error("canceled"));
+		expect(await rejectionOf(downloads.wait({ signal }))).toBe(signal.reason);
+		expect(sent.some(command => command.params.wait)).toBe(false);
+		expect((await downloads.wait()).state).toBe("interrupted");
+		await downloads.close();
+	});
+
+	it("arms the second named wait when two waits find just one ready download", async () => {
+		const { downloads, sent, emit, item } = fakeRelayDownloads();
+		await downloads.start();
+		emit(item({ state: "interrupted", error: "NETWORK_FAILED" }));
+		await Promise.resolve();
+		const first = downloads.wait({ filename: "previous.pdf", signal: new AbortController().signal });
+		const second = downloads.wait({ filename: "next.pdf" });
+		await downloads.arming;
+		expect(sent.at(-1)?.params).toMatchObject({ armed: true, wait: true, uniqueFilename: "next.pdf" });
+		const saved = path.join(await tempDir(), "next.pdf");
+		emit(item({ id: 8, filename: saved, state: "complete" }));
+		expect((await first).state).toBe("interrupted");
+		expect((await second).path).toBe(saved);
+		await downloads.close();
+	});
+
 	it.each(["first", "second"])("aborting the %s shared wait preserves the surviving name", async which => {
 		const gate = Promise.withResolvers<void>();
 		const { downloads, emit, item, sent } = fakeRelayDownloads((_, params) => (params.wait ? gate.promise : {}));
@@ -559,12 +663,12 @@ describe("browser open options CDP helpers", () => {
 		const rejected = rejectionOf(which === "first" ? first : second);
 		losing.abort();
 		expect(await rejected).toBe(losing.signal.reason);
-		if (which === "second") expect(sent.at(-1)?.params.filename).toBe("a.pdf");
+		if (which === "second") expect(sent.at(-1)?.params.uniqueFilename).toBe("a.pdf");
 		gate.resolve();
 		await downloads.arming;
 		const filename = which === "first" ? "b.pdf" : "a.pdf";
 		const saved = path.join(await tempDir(), filename);
-		expect(sent.at(-1)?.params.filename).toBe(filename);
+		expect(sent.at(-1)?.params.uniqueFilename).toBe(filename);
 		emit(item({ state: "complete", filename: saved }));
 		expect((await (which === "first" ? second : first)).path).toBe(saved);
 		await downloads.close();
@@ -592,7 +696,10 @@ describe("browser open options CDP helpers", () => {
 		expect((await first).path).toBe(a);
 		emit(item({ id: 8, filename: b, state: "complete" }));
 		expect((await second).path).toBe(b);
-		expect(sent.flatMap(c => (c.params.filename ? [c.params.filename] : []))).toEqual(["first.pdf", "second.pdf"]);
+		expect(sent.flatMap(c => (c.params.uniqueFilename ? [c.params.uniqueFilename] : []))).toEqual([
+			"first.pdf",
+			"second.pdf",
+		]);
 		expect(await Bun.file(a).text()).toBe("first");
 		expect(await Bun.file(b).text()).toBe("second");
 		await downloads.close();
@@ -664,6 +771,181 @@ describe("browser open options CDP helpers", () => {
 		await downloads.close();
 	});
 
+	it("does not claim an unknown path reserved by a resumable Chrome download", async () => {
+		const { downloads, emit, item } = fakeRelayDownloads();
+		await downloads.start();
+		emit(item({ state: "interrupted", error: "NETWORK_FAILED", canResume: true }));
+		await downloads.wait();
+		const saved = path.join(await tempDir(), "new.pdf");
+		await Bun.write(saved, "new");
+		emit(item({ id: 8, filename: saved, state: "complete" }));
+		expect((await downloads.wait({ filename: "held.pdf" })).path).toBe(saved);
+		expect(await Bun.file(saved).text()).toBe("new");
+		await downloads.close();
+	});
+
+	it("does not move a relay file whose source path is in use by another download", async () => {
+		const { downloads, emit, item } = fakeRelayDownloads();
+		await downloads.start();
+		const saved = path.join(await tempDir(), "shared.pdf");
+		await Bun.write(saved, "other");
+		emit(item({ filename: saved, state: "complete" }));
+		emit(item({ id: 8, filename: saved }));
+		expect((await downloads.wait({ filename: "mine.pdf" })).path).toBe(saved);
+		expect(await Bun.file(saved).text()).toBe("other");
+		await downloads.close();
+	});
+
+	it.skipIf(!SYMLINKS_USABLE)("leaves a symlink in place when a relay wait requests a different name", async () => {
+		const { downloads, emit, item } = fakeRelayDownloads();
+		await downloads.start();
+		const dir = await tempDir();
+		const file = path.join(dir, "original.pdf");
+		const link = path.join(dir, "link.pdf");
+		await Bun.write(file, "original");
+		await fs.symlink(file, link);
+		emit(item({ filename: link, state: "complete" }));
+		expect((await downloads.wait({ filename: "mine.pdf" })).path).toBe(link);
+		expect(await fs.readlink(link)).toBe(file);
+		expect(await fs.readdir(dir)).toHaveLength(2);
+		await downloads.close();
+	});
+
+	it.each(["EXDEV", "EPERM"])(
+		"publishes across devices but keeps the original if linking is forbidden (%s)",
+		async code => {
+			const { downloads, emit, item } = fakeRelayDownloads();
+			await downloads.start();
+			const dir = await tempDir();
+			const saved = path.join(dir, "download.pdf");
+			await Bun.write(saved, "content");
+			spyOn(fs, "link").mockRejectedValueOnce(Object.assign(new Error(code), { code }));
+			emit(item({ filename: saved, state: "complete" }));
+			const result = await downloads.wait({ filename: "destination.pdf" });
+			expect(result.path).toBe(code === "EXDEV" ? path.join(dir, "destination.pdf") : saved);
+			expect(await Bun.file(result.path).text()).toBe("content");
+			expect(await fs.readdir(dir)).toEqual([result.filename]);
+			await downloads.close();
+		},
+	);
+
+	it("warns when both names still refer to the same relay file after source removal fails", async () => {
+		const { downloads, emit, item, notices } = fakeRelayDownloads();
+		await downloads.start();
+		const dir = await tempDir();
+		const saved = path.join(dir, "download.pdf");
+		const target = path.join(dir, "report.pdf");
+		await Bun.write(saved, "content");
+		spyOn(fs, "unlink").mockRejectedValueOnce(Object.assign(new Error("locked"), { code: "EACCES" }));
+		emit(item({ filename: saved, state: "complete" }));
+		expect((await downloads.wait({ filename: "report.pdf" })).path).toBe(saved);
+		expect((await fs.stat(target)).ino).toBe((await fs.stat(saved)).ino);
+		expect(notices.some(text => text.includes("same file") && text.includes(target) && text.includes(saved))).toBe(
+			true,
+		);
+		await downloads.close();
+	});
+
+	it.each(["local", "EXDEV"])(
+		"keeps Chrome's file when another file owns the requested path in a different folder (%s)",
+		async mode => {
+			const { downloads, emit, item, notices } = fakeRelayDownloads();
+			await downloads.start();
+			const dir = await tempDir();
+			const saved = path.join(await tempDir(), "statement.pdf");
+			const target = path.join(dir, "statement.pdf");
+			await Bun.write(saved, "new");
+			await Bun.write(target, "original");
+			if (mode === "EXDEV") {
+				spyOn(fs, "link").mockRejectedValueOnce(Object.assign(new Error(mode), { code: mode }));
+			}
+			emit(item({ filename: saved, state: "complete" }));
+			const result = await downloads.wait({ dir, filename: "statement.pdf" });
+			expect(await Bun.file(target).text()).toBe("original");
+			expect(await Bun.file(saved).text()).toBe("new");
+			expect(result.path).toBe(saved);
+			expect(downloads.list()).toEqual([result]);
+			expect(notices.some(text => text.includes(target) && text.includes(saved))).toBe(true);
+			expect(await fs.readdir(dir)).toEqual(["statement.pdf"]);
+			await downloads.close();
+		},
+	);
+
+	it.each(["abort", "close", "reserve", "unknown", "failure"])(
+		"retains the Chrome path if placement becomes unsafe during a reservation check (%s)",
+		async mode => {
+			const gate = Promise.withResolvers<unknown>();
+			const asked = Promise.withResolvers<void>();
+			const { downloads, emit, item } = fakeRelayDownloads(method => {
+				if (method !== "OMP.downloadReserved") return {};
+				asked.resolve();
+				return gate.promise;
+			});
+			await downloads.start();
+			const dir = await tempDir();
+			const saved = path.join(dir, "statement.pdf");
+			const target = path.join(dir, "result.pdf");
+			await Bun.write(saved, "saved");
+			const abort = new AbortController();
+			const waiting = downloads.wait({ filename: "result.pdf", signal: abort.signal });
+			await downloads.arming;
+			emit(item({ filename: saved, state: "complete" }));
+			await asked.promise;
+			if (mode === "abort" || mode === "close") {
+				const rejected = rejectionOf(waiting);
+				if (mode === "abort") abort.abort(new Error("stop placement"));
+				else await downloads.close();
+				gate.resolve({ reserved: false });
+				expect(await rejected).toBeInstanceOf(Error);
+			} else {
+				if (mode === "reserve") emit(item({ id: 8, filename: target }));
+				if (mode === "failure") gate.reject(new Error("disconnected"));
+				else gate.resolve(mode === "unknown" ? {} : { reserved: false });
+				expect((await waiting).path).toBe(saved);
+			}
+			expect(await Bun.file(saved).text()).toBe("saved");
+			expect(await Bun.file(target).exists()).toBeFalse();
+			await downloads.close();
+		},
+	);
+
+	it("returns the published relay fetch even if temporary-file cleanup fails", async () => {
+		const directory = await tempDir();
+		const replies = [
+			{ ok: true, id: "reader", url: "https://example.test/receipt.pdf", contentType: "application/pdf" },
+			{ data: btoa("saved"), done: true },
+		];
+		const page = { evaluate: async () => replies.shift() } as unknown as Page;
+		const remove = spyOn(fs, "rm").mockRejectedValueOnce(Object.assign(new Error("locked"), { code: "EACCES" }));
+		const result = await fetchFileFromPage(page, "https://example.test/receipt.pdf", {
+			directory,
+			reserved: async () => false,
+		});
+		expect(remove).toHaveBeenCalledTimes(1);
+		expect(result.path).toBe(path.join(directory, "receipt.pdf"));
+		expect(await Bun.file(result.path).text()).toBe("saved");
+	});
+
+	it("preserves both downloads when two relay tabs place the same name concurrently", async () => {
+		const dir = await tempDir();
+		const results = await Promise.all(
+			["a", "b"].map(async name => {
+				const { downloads, emit, item } = fakeRelayDownloads();
+				await downloads.start();
+				const saved = path.join(dir, `${name}.pdf`);
+				await Bun.write(saved, name);
+				const wait = downloads.wait({ filename: "report.pdf" });
+				await downloads.arming;
+				emit(item({ filename: saved, state: "complete" }));
+				const result = await wait;
+				await downloads.close();
+				return result;
+			}),
+		);
+		expect(results.map(result => result.path)).toContain(path.join(dir, "report.pdf"));
+		expect(await Promise.all(results.map(result => Bun.file(result.path).text()))).toEqual(["a", "b"]);
+	});
+
 	it("reports a download Chrome refused as blocked", async () => {
 		const { downloads, item, emit } = fakeRelayDownloads();
 		await downloads.start();
@@ -689,7 +971,8 @@ describe("browser open options CDP helpers", () => {
 		]);
 		const named = await rejectionOf(downloads.wait({ filename: "blocked.pdf" }));
 		expect(named).toBeInstanceOf(ToolError);
-		expect(sent.some(c => c.params.wait && c.params.filename === "blocked.pdf")).toBe(true);
+		expect(sent.some(c => c.params.wait && c.params.uniqueFilename === "blocked.pdf")).toBe(true);
+		expect(sent.some(c => c.params.wait && "filename" in c.params)).toBeFalse();
 		expect(sent.at(-1)).toMatchObject({ method: "OMP.armDownloads", params: { armed: false } });
 		expect(sent.at(-1)?.params).not.toHaveProperty("filename");
 		expect(sent.at(-1)?.params).not.toHaveProperty("wait");

@@ -21,6 +21,7 @@ const IDENTIFY_ID = "omp-worker:identify";
 
 interface Live {
 	port: chrome.runtime.Port;
+	relay?: { receive(line: string): void; close(): void };
 	/** Partial oversized lines by chunk id. */
 	chunks: Map<number, string[]>;
 	/** Periodic `ping` to the native host; cleared when the session ends. */
@@ -106,15 +107,16 @@ export class RpcSessions {
 			}
 			this.#deliver(info.sessionKey, line);
 		};
-		let relay: { receive(line: string): void; close(): void } | undefined;
 		const timer = setTimeout(() => {
 			ready.reject(new Error(`omp native host did not start omp within ${READY_TIMEOUT_MS / 1000}s`));
 			clearInterval(live.heartbeat);
+			live.relay?.close();
 			port.disconnect();
 			this.#live.delete(info.sessionKey);
 		}, READY_TIMEOUT_MS);
 
 		const exit = (code: number | null, stderr: string): void => {
+			live.relay?.close();
 			clearInterval(live.heartbeat);
 			if (!this.#live.has(info.sessionKey)) return;
 			this.#live.delete(info.sessionKey);
@@ -132,10 +134,11 @@ export class RpcSessions {
 		port.onMessage.addListener((message: FromNativeHost) => {
 			switch (message.t) {
 				case "linked":
-					relay = connectChatRelay(port);
+					live.relay?.close();
+					live.relay = connectChatRelay(port, () => exit(null, "chat relay failed to initialize"));
 					return;
 				case "relay":
-					relay?.receive(message.line);
+					live.relay?.receive(message.line);
 					return;
 				case "ready":
 					started = true;
@@ -154,7 +157,7 @@ export class RpcSessions {
 					}
 					live.chunks.delete(message.id);
 					const line = parts.join("");
-					if (message.relay) relay?.receive(line);
+					if (message.relay) live.relay?.receive(line);
 					else deliver(line);
 					return;
 				}
@@ -165,7 +168,6 @@ export class RpcSessions {
 			}
 		});
 		port.onDisconnect.addListener(() => {
-			relay?.close();
 			exit(null, chrome.runtime.lastError?.message ?? "omp native host disconnected");
 		});
 		const open: ToNativeHost = {
@@ -230,6 +232,7 @@ export class RpcSessions {
 		if (live) {
 			clearInterval(live.heartbeat);
 			this.#live.delete(sessionKey);
+			live.relay?.close();
 			live.port.disconnect();
 			this.#ended(sessionKey, null, "closed");
 		}

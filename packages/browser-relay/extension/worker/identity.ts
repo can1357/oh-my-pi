@@ -22,7 +22,10 @@ export function ensureInstanceId(): Promise<string> {
 		const created = crypto.randomUUID();
 		await chrome.storage.local.set({ [INSTANCE_KEY]: created });
 		return created;
-	})();
+	})().catch(error => {
+		instanceId = null;
+		throw error;
+	});
 	return instanceId;
 }
 
@@ -42,7 +45,10 @@ export function ensureBrowserSession(): Promise<string> {
 		const created = crypto.randomUUID();
 		await chrome.storage.session.set({ [BROWSER_SESSION_KEY]: created });
 		return created;
-	})();
+	})().catch(error => {
+		browserSession = null;
+		throw error;
+	});
 	return browserSession;
 }
 

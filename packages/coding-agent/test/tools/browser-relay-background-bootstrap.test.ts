@@ -65,6 +65,70 @@ function relayStatuses(received: PanelFrame[]): unknown[] {
 
 const EXTENSION_ID = "a".repeat(32);
 
+it("keeps a path reserved as a paused Chrome download resumes", () => {
+	const lookup = runProbe({ downloads: true, scenario: "resumeDuringReservation" });
+	expect(rpcResults(lookup.sent)).toMatchObject([{ ok: true, result: true }]);
+});
+
+it("does not recover or relocate a deleted file or a path now belonging to another Chrome id", () => {
+	const session = {
+		ompWaitingDownloads: [{ id: 7, at: Date.now(), terminal: true }],
+		"ompDownload:7": { tabId: 5, resumeCount: 0, relayItem: false },
+	};
+	const wake = runProbe({ downloads: true, scenario: "missingAfterWake", session });
+	expect(wake.sent.filter(frame => frame.t === "download")).toEqual([]);
+	expect(wake.session?.ompWaitingDownloads).toEqual([]);
+	const lookup = runProbe({ downloads: true, scenario: "staleSource" });
+	expect(rpcResults(lookup.sent)).toMatchObject([
+		{ ok: true, result: true },
+		{ ok: true, result: true },
+	]);
+});
+
+it("delivers completion despite a stalled progress lookup for the same id", () => {
+	const { sent } = runProbe({ downloads: true, scenario: "stalledProgress" });
+	expect(sent.filter(frame => frame.t === "download")).toMatchObject([{ download: { id: 7, state: "complete" } }]);
+});
+
+it("pairs overlapping PDF requests by the exact Chrome id, regardless of creation order", () => {
+	const { sent } = runProbe({ downloads: true, scenario: "parallelPdfs" });
+	const downloads = sent.filter(frame => frame.t === "download");
+	expect(downloads).toHaveLength(7);
+	expect(downloads).toEqual(
+		expect.arrayContaining([
+			expect.objectContaining({ tabId: 10, download: expect.objectContaining({ id: 76 }) }),
+			expect.objectContaining({ tabId: 11, download: expect.objectContaining({ id: 77 }) }),
+			expect.objectContaining({ tabId: 9, download: expect.objectContaining({ id: 75 }) }),
+			expect.objectContaining({ tabId: 5, download: expect.objectContaining({ id: 71 }) }),
+			expect.objectContaining({ tabId: 6, download: expect.objectContaining({ id: 72, state: "in_progress" }) }),
+			expect.objectContaining({ tabId: 7, download: expect.objectContaining({ id: 73 }) }),
+		]),
+	);
+	expect(
+		downloads
+			.filter(frame => (frame.download as { id: number }).id === 72)
+			.map(frame => (frame.download as { state: string }).state),
+	).toEqual(["in_progress", "complete"]);
+});
+
+it("keeps filename decisions isolated across discovery restarts and chat shutdown", () => {
+	const { filenameHeld, filenameSuggested } = runProbe({ downloads: true, scenario: "parallelNaming" });
+	expect(filenameHeld).toEqual([true, true, null, null]);
+	expect(filenameSuggested).toEqual(
+		["chat.csv", "second.csv", "early.csv"].map(filename => ({ filename, conflictAction: "uniquify" })),
+	);
+});
+
+it("recovers the same browser identity on reconnect after a transient session read failure", () => {
+	const { sent, linkRequests } = runProbe({
+		downloads: true,
+		scenario: "retryIdentity",
+		session: { relayBrowserSession: "original-browser" },
+	});
+	expect(linkRequests).toHaveLength(2);
+	expect(sent.filter(frame => frame.t === "hello")).toMatchObject([{ browserSession: "original-browser" }]);
+});
+
 it("links the native host with its extension id, says hello only once linked, and advertises its capabilities", () => {
 	const { linkRequests, postedBeforeLinked, sent } = runProbe({ downloads: true });
 	expect(linkRequests).toEqual([{ host: "sh.omp.browser", first: { t: "link", extensionId: EXTENSION_ID } }]);
@@ -83,21 +147,84 @@ it("survives a browser that never exposed chrome.downloads: still links the rela
 	expect(sent.find(frame => frame.t === "cdpEvent")).toMatchObject({ tabId: 5, method: "Page.loadEventFired" });
 });
 
-it.each(["afterRestart", "wakeOnComplete", "retryStorage"])(
-	"reports completion to the original tab at the resumed attempt after a service worker restart (%s)",
-	scenario => {
+it("does not block a new download on a stale search or forward its late result", () => {
+	const { sent, independent } = runProbe({ downloads: true, downloadEvents: true, scenario: "createdDuringSearch" });
+	expect(independent).toBe(true);
+	expect(sent.filter(frame => frame.t === "download")).toMatchObject([
+		{ download: { id: 7, state: "in_progress" } },
+		{ tabId: 5, download: { id: 7, state: "complete", filename: "/tmp/report.pdf" } },
+	]);
+});
+
+it("ignores an owner acknowledgement after both session reads failed", () => {
+	const { session, sent } = runProbe({ downloads: true, downloadEvents: true, scenario: "failedLookup" });
+	expect(sent.filter(frame => frame.t === "download")).toEqual([]);
+	expect(session).not.toHaveProperty("ompDownload:7");
+});
+
+it.each([
+	["beforeRestart", "afterRestart"],
+	["beforeRestart", "wakeOnComplete"],
+	["beforeRestart", "retryStorage"],
+	["retryWrite", "afterRestart"],
+	["beforeRestart", "searchRejected"],
+	["beforeRestart", "searchEmpty"],
+])(
+	"reports completion to the original tab at the resumed attempt after a service worker restart (%s → %s)",
+	(start, finish) => {
 		const options = { downloads: true, downloadEvents: true };
-		const before = runProbe({ ...options, scenario: "beforeRestart" });
+		const before = runProbe({ ...options, scenario: start });
 		expect(before.sent.filter(frame => frame.t === "download").at(-1)).toMatchObject({
 			download: { id: 7, state: "in_progress", resumeCount: 1 },
 		});
-		const after = runProbe({ ...options, scenario, session: before.session });
+		const after = runProbe({ ...options, scenario: finish, session: before.session });
 		expect(after.sent[0]?.t).toBe("hello");
 		expect(after.sent.filter(frame => frame.t === "download")).toMatchObject([
 			{ tabId: 5, download: { id: 7, state: "complete", resumeCount: 1 } },
 		]);
+		expect(after.session).not.toHaveProperty("ompDownload:7");
 	},
 );
+
+it("recovers a confirmed completion once after a second suspension before hello, within the relink window", () => {
+	const options = { downloads: true, downloadEvents: true };
+	const before = runProbe({ ...options, scenario: "beforeRestart" });
+	const asleep = runProbe({ ...options, scenario: "sleepOnComplete", session: before.session });
+	expect(asleep.sent).toEqual([]);
+	expect(JSON.stringify(asleep.session)).not.toMatch(/example\.com|report\.pdf/);
+	const missing = runProbe({ ...options, scenario: "linkMissing", session: asleep.session });
+	expect(missing.searchCalls).toEqual([{ id: 7 }, { id: 7 }]);
+	expect(missing.sent.filter(frame => frame.t === "download")).toEqual([]);
+	const after = runProbe({ ...options, scenario: "linkOnly", session: missing.session });
+	expect(after.sent).toMatchObject([
+		{ t: "hello" },
+		{ t: "download", tabId: 5, download: { id: 7, state: "complete", resumeCount: 1 } },
+	]);
+	for (const { scenario, session } of [
+		{ scenario: "linkOnly", session: after.session },
+		{ scenario: "linkExpired", session: asleep.session },
+		{ scenario: "eraseOnLink", session: asleep.session },
+	]) {
+		const linked = runProbe({ ...options, scenario, session });
+		expect(linked.sent.filter(frame => frame.t === "download")).toEqual([]);
+		expect(linked.session).not.toHaveProperty("ompDownload:7");
+	}
+});
+
+it("replays one tab's files in order without letting a stalled search block later files or publish late", () => {
+	const ids = [71, 72, 73, 74];
+	const session = {
+		ompWaitingDownloads: ids.map(id => ({ id, at: Date.now(), terminal: true })),
+		...Object.fromEntries(ids.map(id => [`ompDownload:${id}`, { tabId: 5, resumeCount: 0, relayItem: false }])),
+	};
+	const { sent } = runProbe({ downloads: true, scenario: "orderedRecovery", session });
+	expect(sent.filter(frame => frame.t === "download")).toMatchObject([
+		{ tabId: 5, download: { id: 71 } },
+		{ tabId: 5, download: { id: 72 } },
+		{ tabId: 5, download: { id: 74 } },
+	]);
+});
+
 it("keeps the viewer PDF through interruption and orders delayed Chrome snapshots before completion", () => {
 	const { sent, independent } = runProbe({ downloads: true, scenario: "resume" });
 	expect(independent).toBe(true);

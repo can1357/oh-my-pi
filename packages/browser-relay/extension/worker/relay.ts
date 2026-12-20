@@ -19,6 +19,7 @@ import {
 	type OverlayInput,
 	PANEL_PROTOCOL_VERSION,
 	type PanelCall,
+	type RelayDownloadItem,
 	type RelayRpcRequest,
 	type RelayToExtMessage,
 	type TabSnapshot,
@@ -32,6 +33,7 @@ import {
 	type ToNativeHost,
 } from "../messages";
 import { RelayCalls } from "./calls";
+import { setDownloadNaming } from "./download-names";
 import { ensureBrowserSession, ensureInstanceId } from "./identity";
 import { snapshot } from "./tabs";
 
@@ -69,6 +71,7 @@ export interface RelayHandlers {
 
 /** A link epoch and the extension → relay calls in flight on it. */
 class Link implements RelayLink {
+	helloSent = false;
 	readonly calls = new RelayCalls();
 	#open = true;
 
@@ -81,6 +84,7 @@ class Link implements RelayLink {
 		this.#open = false;
 		this.calls.failAll(reason);
 		releaseLink(this);
+		setDownloadNaming(this, false);
 	}
 }
 
@@ -240,42 +244,28 @@ export function isDiscoveryLink(origin: RelayLink): boolean {
 
 const chatLinks = new Set<(message: ExtToRelayMessage) => void>();
 
-// A terminal change may be the only event waking a suspended worker. Keep the
-// latest confirmed snapshot per item until the discovery link finishes hello.
-type DownloadEvent = Extract<ExtToRelayMessage, { t: "download" }>;
-const waitingDownloads = new Map<number, { event: DownloadEvent; at: number }>();
-const MAX_WAITING_DOWNLOADS = 50;
-const DOWNLOAD_RELINK_MS = 5 * 60_000;
-let readyLink: Link | null = null;
+let discoveryReady: (() => void) | undefined;
 
-export function eraseWaitingDownload(id: number): void {
-	waitingDownloads.delete(id);
+/** The discovery relay can accept events only after it has seen this browser's hello. */
+export function onDiscoveryReady(listener: () => void): void {
+	discoveryReady = listener;
 }
 
-function sendOwnedDownload(event: DownloadEvent): void {
-	const id = event.download.id;
-	waitingDownloads.delete(id);
-	if (readyLink && readyLink === link && post(event)) return;
-	waitingDownloads.set(id, { event, at: Date.now() });
-	if (waitingDownloads.size > MAX_WAITING_DOWNLOADS) {
-		const oldest = waitingDownloads.keys().next();
-		if (!oldest.done) waitingDownloads.delete(oldest.value);
-	}
+export function postOwnedDownload(download: RelayDownloadItem, tabId: number): boolean {
+	return !!link?.helloSent && post({ t: "download", download, tabId });
 }
 
-/** Forward browser lifecycle events to each bridge tracking this Chrome profile. */
-export function broadcastRelayEvent(message: ExtToRelayMessage, ownerTabId?: number): void {
-	// Only the discovery relay can recover its own attribution. Chat links are independent.
-	if (message.t === "download" && ownerTabId !== undefined) {
-		sendOwnedDownload({ ...message, tabId: ownerTabId });
-	} else {
-		post(message);
-	}
+/** Only the discovery relay may recover an owner. Chat links get the original event. */
+export function broadcastRelayEvent(message: ExtToRelayMessage, ownerTabId?: number): boolean {
+	const sent = message.t === "download" && ownerTabId !== undefined
+		? postOwnedDownload(message.download, ownerTabId)
+		: post(message);
 	for (const send of chatLinks) send(message);
+	return sent;
 }
 
 /** Bind browser traffic to an already-open chat port, independently of the discovery relay. */
-export function connectChatRelay(port: chrome.runtime.Port): { receive(line: string): void; close(): void } {
+export function connectChatRelay(port: chrome.runtime.Port, failed: () => void): { receive(line: string): void; close(): void } {
 	const origin = new Link();
 	const send = (message: ExtToRelayMessage): void => {
 		if (!origin.open) return;
@@ -293,7 +283,12 @@ export function connectChatRelay(port: chrome.runtime.Port): { receive(line: str
 		if (!origin.open) return;
 		chatLinks.add(send);
 		send(hello);
-	}).catch(() => port.disconnect());
+	}).catch(() => {
+		if (!origin.open) return;
+		close();
+		failed();
+		port.disconnect();
+	});
 	return { receive: line => handleRelayLine(line, origin, send), close };
 }
 
@@ -301,19 +296,25 @@ export function connectChatRelay(port: chrome.runtime.Port): { receive(line: str
 function linked(): void {
 	if (link) unlinked("omp relay changed");
 	clearLinkDeadline();
-	reconnectDelay = RECONNECT_MIN_MS;
 	hostError = undefined;
 	const epoch = new Link();
 	link = epoch;
 	void setBadge(true);
 	void buildHello(epoch).then((hello) => {
 		if (link !== epoch || !post(hello)) return;
-		readyLink = epoch;
-		for (const [id, { event, at }] of waitingDownloads) {
-			if (Date.now() - at >= DOWNLOAD_RELINK_MS || post(event)) waitingDownloads.delete(id);
-		}
+		reconnectDelay = RECONNECT_MIN_MS;
+		epoch.helloSent = true;
+		discoveryReady?.();
 		// A new link starts idle; tell the relay right away when it isn't.
 		if (busyReasons.size > 0) post({ t: "busy", busy: true });
+	}, () => {
+		// An unavailable identity store must not strand this browser in a half-open epoch.
+		if (link !== epoch) return;
+		const port = hostPort;
+		hostPort = null;
+		unlinked("could not initialize the browser relay");
+		port?.disconnect();
+		scheduleReconnect();
 	});
 	handlers?.status(relayStatus());
 }
@@ -323,7 +324,6 @@ function unlinked(reason: string): void {
 	clearLinkDeadline();
 	const epoch = link;
 	link = null;
-	readyLink = null;
 	void setBadge(false);
 	if (!epoch) return;
 	epoch.close(reason);

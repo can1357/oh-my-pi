@@ -39,13 +39,10 @@ export class RelayDownloadProgress {
 		if (this.#end === "final") return false;
 		// Neither byte counts nor a repeated progress snapshot prove a new attempt.
 		// A delayed snapshot from a previous attempt must not consume another wait.
-		if (item.resumeCount !== undefined) {
-			if (item.resumeCount < this.#resumeCount) return false;
-			if (item.resumeCount > this.#resumeCount) {
-				this.#resumeCount = item.resumeCount;
-				this.#end = undefined;
-			}
-		}
+		const attempt = item.resumeCount ?? this.#resumeCount;
+		if (attempt < this.#resumeCount) return false;
+		if (attempt > this.#resumeCount) this.#end = undefined;
+		this.#resumeCount = attempt;
 		if (item.state === "in_progress") return !this.#end;
 		if (item.state === "complete") {
 			// A short resume can finish before the extension reads its first progress snapshot.
@@ -68,6 +65,7 @@ export type DownloadOwner =
 interface TabView {
 	url: string;
 	opener?: string;
+	cancelled?: boolean;
 	closedAt?: number;
 }
 
@@ -82,13 +80,8 @@ interface Arming {
 
 /** The origin of `url`, or undefined for an opaque one (data:, about:) that would match every page. */
 function originOf(url: string): string | undefined {
-	if (!url) return undefined;
-	try {
-		const origin = new URL(url).origin;
-		return origin === "null" ? undefined : origin;
-	} catch {
-		return undefined;
-	}
+	const origin = URL.parse(url)?.origin;
+	return origin === "null" ? undefined : origin;
 }
 
 /** Attributes Chrome's downloads to the omp tabs that started them, and remembers each item's owner. */
@@ -107,7 +100,7 @@ export class DownloadAttributor {
 
 	/** A tab's URL or opener changed (or it appeared). */
 	tabChanged(tabKey: string, url: string, opener: string | undefined): void {
-		this.#tabs.set(tabKey, opener === undefined ? { url } : { url, opener });
+		this.#tabs.set(tabKey, { url, opener, cancelled: this.cancelled(tabKey) });
 	}
 
 	/** A tab closed; it still links downloads to its opener for {@link CLOSED_TAB_MEMORY_MS}. */
@@ -141,29 +134,29 @@ export class DownloadAttributor {
 		}
 	}
 
+	/** Navigating a cancelled tab does not give it back to its old driver or its opener. */
+	cancelled(tabKey: string): boolean {
+		return this.#tabs.get(tabKey)?.cancelled === true;
+	}
+
+	setCancelled(tabKey: string, cancelled: boolean): void {
+		const view = this.#tabs.get(tabKey);
+		if (view) view.cancelled = cancelled;
+		if (cancelled) this.#armed.delete(tabKey);
+	}
+
 	/** `holder` went away: it arms nothing any more. */
 	release(holder: number): void {
-		const now = this.#now();
-		for (const arming of this.#armed.values()) {
-			if (arming.holders.delete(holder) && arming.holders.size === 0) arming.idleSince = now;
-		}
+		for (const tabKey of this.#armed.keys()) this.arm(tabKey, holder, false, []);
 	}
 
 	/** Tabs armed now: held, or let go less than {@link DOWNLOAD_ARM_GRACE_MS} ago. */
 	armedTabs(): string[] {
 		const now = this.#now();
-		const armed: string[] = [];
-		for (const [tabKey, arming] of this.#armed) {
-			if (
-				arming.holders.size > 0 ||
-				(arming.idleSince !== undefined && now - arming.idleSince < DOWNLOAD_ARM_GRACE_MS)
-			) {
-				armed.push(tabKey);
-			} else {
-				this.#armed.delete(tabKey);
-			}
+		for (const [tabKey, { idleSince }] of this.#armed) {
+			if (idleSince !== undefined && now - idleSince >= DOWNLOAD_ARM_GRACE_MS) this.#armed.delete(tabKey);
 		}
-		return armed;
+		return [...this.#armed.keys()];
 	}
 
 	/** The owner recorded for item `itemKey`, if it was attributed. */
@@ -229,13 +222,16 @@ export class DownloadAttributor {
 			for (const tabKey of this.#lineage(reportedBy)) if (driven(tabKey)) return { kind: "tab", tabKey };
 			return { kind: "none", reason: "it started in a tab omp does not drive" };
 		}
-		const origins = new Set<string>();
-		for (const url of [item.referrer, item.url, item.finalUrl]) {
-			const origin = originOf(url);
-			if (origin) origins.add(origin);
+		const origins = new Set([item.referrer, item.url, item.finalUrl].map(originOf));
+		origins.delete(undefined);
+		const matches = (url: string) => origins.has(originOf(url));
+		// Walk each matching document's opener chain once. A frame belongs only to its own tab.
+		const documents = new Set<string>();
+		for (const [key, view] of this.#tabs) {
+			if (matches(view.url)) for (const ancestor of this.#lineage(key)) documents.add(ancestor);
 		}
 		const matched = this.armedTabs().filter(
-			tabKey => driven(tabKey) && this.#relatedOrigins(tabKey).some(origin => origins.has(origin)),
+			key => driven(key) && (documents.has(key) || this.#armed.get(key)?.frames.some(matches)),
 		);
 		if (matched.length === 1) return { kind: "tab", tabKey: matched[0]! };
 		if (matched.length > 1) return { kind: "ambiguous", tabKeys: matched };
@@ -246,25 +242,11 @@ export class DownloadAttributor {
 	#lineage(tabKey: string): string[] {
 		const chain: string[] = [];
 		for (let key: string | undefined = tabKey; key !== undefined && chain.length < MAX_OPENER_DEPTH;) {
-			if (chain.includes(key)) break;
+			if (this.cancelled(key) || chain.includes(key)) break;
 			chain.push(key);
 			key = this.#tabs.get(key)?.opener;
 		}
 		return chain;
-	}
-
-	/** Origins of `tabKey`'s document and frames, and of every tab it opened, directly or through others. */
-	#relatedOrigins(tabKey: string): string[] {
-		const urls = [this.#tabs.get(tabKey)?.url ?? "", ...(this.#armed.get(tabKey)?.frames ?? [])];
-		for (const [key, view] of this.#tabs) {
-			if (key !== tabKey && this.#lineage(key).includes(tabKey)) urls.push(view.url);
-		}
-		const origins: string[] = [];
-		for (const url of urls) {
-			const origin = originOf(url);
-			if (origin) origins.push(origin);
-		}
-		return origins;
 	}
 
 	#forgetStale(): void {

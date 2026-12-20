@@ -2237,6 +2237,157 @@ describe("RelayBridge downloads", () => {
 			params: { targetId: pageId(tabId), armed: true, frames: [], ...params },
 		});
 
+	it.each(["active", "cancel", "remove"])("rechecks the tab before releasing a Chrome path (%s)", async mode => {
+		const { bridge, ext } = relay([tab({ tabId: 1 })], {}, { downloadsProtocol: 2 });
+		const [cdp, connId] = await driveTab(bridge, ext, 1);
+		await arm(bridge, connId, 1);
+		await fromExt(bridge, ext, { t: "download", download: item(9), tabId: 1 });
+		const id = sendCdp(bridge, connId, {
+			method: "OMP.downloadReserved",
+			params: { targetId: pageId(1), downloadId: 9, filename: "result.csv" },
+		});
+		await flush();
+		if (mode === "cancel") await fromExt(bridge, ext, { t: "detached", tabId: 1, reason: "canceled_by_user" });
+		if (mode === "remove") await fromExt(bridge, ext, { t: "tabRemoved", tabId: 1 });
+		await ack(bridge, ext, "downloadReserved", false);
+		expect(cdp.reply(id)).toMatchObject({ result: { reserved: mode !== "active" } });
+	});
+
+	it.each(["navigate", "disconnect", "disarm", "cancel", "release"])(
+		"does not grant automatic downloads after %s while naming is pending",
+		async mode => {
+			const { bridge, ext } = relay([tab({ tabId: 1 })], {}, { downloadsProtocol: 2 });
+			const [, id, session] = mode === "release" ? await openPage(bridge, ext, 1) : await driveTab(bridge, ext, 1);
+			await arm(bridge, id, 1, { wait: true, filename: "one.csv" });
+			if (mode === "navigate") {
+				await fromExt(bridge, ext, { t: "tabUpdated", tab: tab({ tabId: 1, url: "https://other.example/" }) });
+			} else if (mode === "disconnect") bridge.cdpClosed(id);
+			else if (mode === "disarm") await arm(bridge, id, 1, { armed: false });
+			else if (session) await release(bridge, id, session);
+			else await fromExt(bridge, ext, { t: "detached", tabId: 1, reason: "canceled_by_user" });
+			await ack(bridge, ext, "nameDownloads");
+			if (session) {
+				client(bridge, pageId(1));
+				await fromExt(bridge, ext, { t: "download", tabId: 1, download: item(9) });
+				expect(ext.rpcs("nameDownload").map(rpc => rpc.uniqueFilename)).not.toContain("one.csv");
+			}
+			expect(ext.rpcs("allowDownloads")).toHaveLength(0);
+		},
+	);
+
+	it("does not save or replay a user's downloads after they cancel debugging", async () => {
+		const { bridge, ext } = relay(
+			[tab({ tabId: 1, url: "https://bank.example/" })],
+			{},
+			{ downloadsProtocol: 2, downloadRecovery: true },
+		);
+		const [, id] = await driveTab(bridge, ext, 1);
+		await arm(bridge, id, 1);
+		await fromExt(bridge, ext, { t: "detached", tabId: 1, reason: "canceled_by_user" });
+		bridge.cdpClosed(id);
+		await fromExt(bridge, ext, { t: "download", download: item(12) });
+		await fromExt(bridge, ext, {
+			t: "download",
+			download: item(12, { state: "complete", resumeCount: 0, filename: "/d/user-file" }),
+		});
+		await fromExt(bridge, ext, { t: "download", tabId: 1, download: item(13) });
+		await fromExt(bridge, ext, { t: "tabUpdated", tab: tab({ tabId: 1 }) });
+		const [worker, next] = await driveTab(bridge, ext, 1);
+		await arm(bridge, next, 1, { armed: false });
+		expect(events(worker, "OMP.download")).toHaveLength(0);
+		expect(ext.rpcs("rememberDownloadOwner")).toHaveLength(0);
+		await fromExt(bridge, ext, { t: "download", tabId: 1, download: item(14) });
+		expect(ext.rpcs("rememberDownloadOwner")).toMatchObject([{ downloadId: 14, tabId: 1 }]);
+	});
+
+	it.each(["opener", "navigation"])("keeps a cancelled tab's downloads private across %s", async mode => {
+		const { bridge, ext } = relay(
+			[tab({ tabId: 1, openerTabId: mode === "opener" ? 2 : undefined }), tab({ tabId: 2 })],
+			{},
+			{ downloadsProtocol: 2, downloadRecovery: true },
+		);
+		client(bridge, pageId(2));
+		const [, id] = await driveTab(bridge, ext, 1);
+		await fromExt(bridge, ext, { t: "detached", tabId: 1, reason: "canceled_by_user" });
+		if (mode === "opener") bridge.cdpClosed(id);
+		else await fromExt(bridge, ext, { t: "tabUpdated", tab: tab({ tabId: 1, url: "https://new.example/" }) });
+		await fromExt(bridge, ext, { t: "download", tabId: 1, download: item(13) });
+		expect(ext.rpcs("rememberDownloadOwner")).toHaveLength(0);
+	});
+
+	it.each(["cancel", "replace", "cross-tab", "viewer"])(
+		"saves only the current tab's GET PDF after %s",
+		async mode => {
+			jest.useFakeTimers();
+			try {
+				const url = "https://bank.example/x.pdf";
+				const { bridge, ext } = relay([tab({ tabId: 1, url }), tab({ tabId: 2 })], {}, { downloadsProtocol: 2 });
+				client(bridge, pageId(1));
+				const doc = (tabId: number, method: string, params: object) =>
+					fromExt(bridge, ext, {
+						t: "cdpEvent",
+						tabId,
+						method: `Network.${method}`,
+						params: { type: "Document", requestId: "same", ...params },
+					});
+				const start = (id: number, method: string) => doc(id, "requestWillBeSent", { request: { method, url } });
+				const response = () => doc(1, "responseReceived", { response: { url, mimeType: "application/pdf" } });
+				await start(1, mode === "cross-tab" ? "POST" : "GET");
+				if (mode === "cross-tab") await start(2, "GET");
+				await response();
+				if (mode === "replace") {
+					await start(1, "GET");
+					await response();
+				} else if (mode !== "cross-tab") {
+					const reason = mode === "cancel" ? "canceled_by_user" : "target_closed";
+					await fromExt(bridge, ext, { t: "detached", tabId: 1, reason });
+				}
+				jest.advanceTimersByTime(1_600);
+				expect(ext.rpcs("download")).toHaveLength(mode === "replace" || mode === "viewer" ? 1 : 0);
+			} finally {
+				jest.useRealTimers();
+			}
+		},
+	);
+
+	it("isolates unreported downloads from another profile armed on the same site", async () => {
+		const tabs = [tab({ tabId: 1, url: "https://bank.example/statements" })];
+		const hello = { downloadsProtocol: 2, downloadRecovery: true };
+		const { bridge, ext } = relay(tabs, {}, hello);
+		const other = extension(bridge, tabs, { ...hello, instanceId: "edge" });
+		const targetId = pageId(1, "edge");
+		const [foreign, id] = client(bridge, targetId);
+		await arm(bridge, id, 1, { targetId });
+		// With only the foreign profile armed, the source must not persist its tab ID.
+		await fromExt(bridge, ext, { t: "download", download: item(7) });
+		expect(ext.rpcs("rememberDownloadOwner")).toHaveLength(0);
+		const [local, localId] = client(bridge, pageId(1));
+		await arm(bridge, localId, 1);
+		await fromExt(bridge, ext, { t: "download", download: item(8) });
+		expect(events(local, "OMP.download").map(e => e.params)).toMatchObject([{ download: { id: 8 } }]);
+		expect(ext.rpcs("rememberDownloadOwner")).toMatchObject([{ downloadId: 8, tabId: 1 }]);
+		expect(other.rpcs("rememberDownloadOwner")).toHaveLength(0);
+		expect(events(foreign, "OMP.download")).toHaveLength(0);
+		expect(events(foreign, "OMP.downloadSeen")).toHaveLength(0);
+	});
+
+	it("re-enables download naming after reconnect for an outstanding filename", async () => {
+		const tabs = [tab({ tabId: 1 })];
+		const hello = { downloadsProtocol: 2 };
+		const { bridge, ext } = relay(tabs, {}, hello);
+		const [, id] = client(bridge, pageId(1));
+		await arm(bridge, id, 1, { wait: true, filename: "pending.csv" });
+		await ack(bridge, ext, "nameDownloads");
+		await ack(bridge, ext, "allowDownloads");
+		bridge.extClosed(ext);
+		const back = extension(bridge, tabs, hello);
+		await flush();
+		expect(back.rpcs("nameDownloads").map(rpc => rpc.active)).toEqual([true]);
+		await ack(bridge, back, "nameDownloads");
+		await fromExt(bridge, back, { t: "download", tabId: 1, download: item(9) });
+		expect(back.rpcs("nameDownload")).toMatchObject([{ downloadId: 9, uniqueFilename: "pending.csv" }]);
+	});
+
 	it.each(["observer", "connecting", "teardown", "late disarm"])(
 		"replays a PDF to the replacement worker on the first idle arm during %s",
 		async phase => {
@@ -2317,7 +2468,7 @@ describe("RelayBridge downloads", () => {
 		await ack(bridge, ext, "allowDownloads");
 		await fromExt(bridge, ext, { t: "download", download: item(12, { state: "complete" }), tabId: 1 });
 		expect(events(next, "OMP.download").map(event => event.params)).toMatchObject([{ download: { id: 12 } }]);
-		expect(ext.rpcs("nameDownload").map(rpc => [rpc.downloadId, rpc.filename])).toEqual([[12, "next.pdf"]]);
+		expect(ext.rpcs("nameDownload").map(rpc => [rpc.downloadId, rpc.uniqueFilename])).toEqual([[12, "next.pdf"]]);
 	});
 
 	it("hands off the latest state of each download in completion order after a resume", async () => {
@@ -2354,6 +2505,9 @@ describe("RelayBridge downloads", () => {
 		});
 		const [other, otherId] = client(bridge, pageId(2));
 		await arm(bridge, otherId, 2, { armed: false });
+		// Knowing another tab's target ID must not let this worker drain its queue.
+		const wrong = await arm(bridge, otherId, 1, { armed: false });
+		expect(other.reply(wrong)).toMatchObject({ error: expect.anything() });
 		expect(events(other, "OMP.download")).toHaveLength(0);
 		const [worker, id] = client(bridge, pageId(1));
 		await arm(bridge, id, 1, { armed: false });
@@ -2386,7 +2540,7 @@ describe("RelayBridge downloads", () => {
 			{ download: { id: 7, state: "complete", filename: "/d/original.csv" } },
 		]);
 		expect(events(two, "OMP.download").map(e => e.params)).toMatchObject([{ download: { id: 8 } }]);
-		expect(ext.rpcs("nameDownload").map(rpc => [rpc.downloadId, rpc.filename])).toEqual([[8, "next.csv"]]);
+		expect(ext.rpcs("nameDownload").map(rpc => [rpc.downloadId, rpc.uniqueFilename])).toEqual([[8, "next.csv"]]);
 		expect(ext.rpcs("rememberDownloadOwner")).toContainEqual(expect.objectContaining({ downloadId: 8, tabId: 2 }));
 	});
 	it("does not use a new tab's filename for an update without a known owner", async () => {
@@ -2401,7 +2555,7 @@ describe("RelayBridge downloads", () => {
 		await ack(bridge, ext, "allowDownloads");
 		await fromExt(bridge, ext, { t: "download", download: item(7, { resumeCount: 0, state: "complete" }) });
 		await fromExt(bridge, ext, { t: "download", download: item(8), tabId: 1 });
-		expect(ext.rpcs("nameDownload").map(rpc => [rpc.downloadId, rpc.filename])).toEqual([[8, "fresh.pdf"]]);
+		expect(ext.rpcs("nameDownload").map(rpc => [rpc.downloadId, rpc.uniqueFilename])).toEqual([[8, "fresh.pdf"]]);
 		expect(events(worker, "OMP.download").map(event => event.params)).toMatchObject([{ download: { id: 8 } }]);
 	});
 
@@ -2492,7 +2646,7 @@ describe("RelayBridge downloads", () => {
 				if (reason === "late disarm") await arm(bridge, id, 1, { armed: false });
 			}
 			await fromExt(bridge, ext, { t: "download", download: item(21) });
-			expect(ext.rpcs("nameDownload").map(rpc => rpc.filename)).not.toContain("statement.pdf");
+			expect(ext.rpcs("nameDownload").map(rpc => rpc.uniqueFilename)).not.toContain("statement.pdf");
 			expect(ext.rpcs("nameDownloads").map(rpc => rpc.active)).toEqual([true, false]);
 		},
 	);
@@ -2513,7 +2667,7 @@ describe("RelayBridge downloads", () => {
 		await fromExt(bridge, ext, { t: "detached", tabId: 1, reason: "canceled_by_user" });
 		await fromExt(bridge, ext, { t: "download", download: item(22), tabId: 1 });
 		await fromExt(bridge, ext, { t: "download", download: item(23), tabId: 2 });
-		expect(ext.rpcs("nameDownload").map(rpc => [rpc.downloadId, rpc.filename])).toEqual([
+		expect(ext.rpcs("nameDownload").map(rpc => [rpc.downloadId, rpc.uniqueFilename])).toEqual([
 			[22, undefined],
 			[23, "other.pdf"],
 		]);
@@ -2536,7 +2690,7 @@ describe("RelayBridge downloads", () => {
 			await arm(bridge, old, 1, { armed: false });
 			bridge.cdpClosed(old);
 			await fromExt(bridge, ext, { t: "download", download: item(24), tabId: 1 });
-			expect(ext.rpcs("nameDownload").map(rpc => rpc.filename)).toEqual(["new.pdf"]);
+			expect(ext.rpcs("nameDownload").map(rpc => rpc.uniqueFilename)).toEqual(["new.pdf"]);
 		},
 	);
 
@@ -2559,9 +2713,9 @@ describe("RelayBridge downloads", () => {
 		await ack(bridge, ext, "allowDownloads", setting);
 		expect(cdp.reply(id)).toMatchObject({ result: { setting } });
 		await fromExt(bridge, ext, { t: "download", download: item(9), tabId: 1 });
-		expect(ext.rpcs("nameDownload").map(({ downloadId, filename }) => ({ downloadId, filename }))).toEqual([
-			{ downloadId: 9, filename: "march.csv" },
-		]);
+		// An older worker ignores uniqueFilename. It would overwrite on seeing filename.
+		expect(ext.rpcs("nameDownload")).toMatchObject([{ downloadId: 9, uniqueFilename: "march.csv" }]);
+		expect(ext.rpcs("nameDownload")[0]).not.toHaveProperty("filename");
 		await ack(bridge, ext, "nameDownload");
 		await flush();
 		// The name was for one download: Chrome no longer holds its choice.

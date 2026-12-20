@@ -185,14 +185,14 @@ async function launchRelayFixture(
 			}
 			if (url.pathname === "/held.csv") {
 				const release = Promise.withResolvers<void>();
-				held.push(release);
+				const sequence = held.push(release);
 				heldArrived.resolve();
 				heldArrived = Promise.withResolvers<void>();
 				const body = new ReadableStream<Uint8Array>({
 					async start(controller) {
 						controller.enqueue(new TextEncoder().encode("a,b\n"));
 						await release.promise;
-						controller.enqueue(new TextEncoder().encode("1,2\n"));
+						controller.enqueue(new TextEncoder().encode(`${sequence},2\n`));
 						controller.close();
 					},
 				});
@@ -863,6 +863,80 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("relay tab ownership", () => {
 		});
 	}, 60_000);
 
+	it("protects a pre-existing PDF when Chrome names a relay download", async () => {
+		await withRelay(async ({ fixture, open }) => {
+			const original = path.join(fixture.downloads, "statement.pdf");
+			const saved = PDF + "\n% previous statement\n";
+			await Bun.write(original, saved);
+			const { name } = await open("existing", { url: "/receipt" });
+			const download = (
+				await run(
+					name,
+					'const pending = tab.waitForDownload({ filename: "statement.pdf", timeout: 10000 }); await tab.click("#receipt"); return await pending;',
+					20_000,
+				)
+			).returnValue as BrowserDownload;
+			expect(await Bun.file(original).text()).toBe(saved);
+			expect(download.path).not.toBe(original);
+			expect(await Bun.file(download.path).text()).toBe(PDF);
+		});
+	}, 60_000);
+
+	it("does not rename a buffered download onto a different tab's active Chrome path", async () => {
+		await withRelay(async ({ fixture, open }) => {
+			const a = await open("active", { url: "/download" });
+			const b = await open("buffered", { url: "/download" });
+			await run(a.name, "await tab.click('#held');", 20_000);
+			const release = await fixture.heldDownload(0);
+			const takeBuffered = async (count: number) => {
+				await run(b.name, "await tab.click('#report');", 20_000);
+				const deadline = Date.now() + 10_000;
+				while (Number((await run(b.name, "return (await tab.downloads()).length;")).returnValue) < count) {
+					if (Date.now() > deadline) throw new Error("The buffered download did not finish");
+					await Bun.sleep(20);
+				}
+				return (
+					await run(b.name, 'return await tab.waitForDownload({ filename: "held.csv", timeout: 10000 });', 20_000)
+				).returnValue as BrowserDownload;
+			};
+			const buffered = await takeBuffered(1);
+			release.resolve();
+			const active = (await run(a.name, "return await tab.waitForDownload({ timeout: 10000 });", 20_000))
+				.returnValue as BrowserDownload;
+			expect(buffered.path).toBe(path.join(fixture.downloads, "report.csv"));
+			expect(active.path).toBe(path.join(fixture.downloads, "held.csv"));
+			expect(await fs.readdir(fixture.downloads)).toHaveLength(2);
+			// A completed Chrome history entry alone no longer reserves a vacated name.
+			await fs.rename(active.path, path.join(fixture.downloads, "archive.csv"));
+			expect((await takeBuffered(2)).path).toBe(active.path);
+			expect(await Bun.file(buffered.path).text()).toBe("a,b\n1,2\n");
+		});
+	}, 60_000);
+
+	it("keeps both files when two tabs request the same filename and finish in reverse order", async () => {
+		await withRelay(async ({ fixture, open }) => {
+			const a = await open("first", { url: "/download" });
+			const b = await open("second", { url: "/download" });
+			const save = async (name: string) =>
+				(
+					await run(
+						name,
+						'const pending = tab.waitForDownload({ filename: "shared.csv", timeout: 20000 }); await tab.click("#held"); return await pending;',
+						25_000,
+					)
+				).returnValue as BrowserDownload;
+			const first = save(a.name);
+			const release = await fixture.heldDownload(0);
+			const second = save(b.name);
+			(await fixture.heldDownload(1)).resolve();
+			const later = await second.finally(() => release.resolve());
+			const earlier = await first;
+			expect(earlier.path).not.toBe(later.path);
+			expect(await Bun.file(earlier.path).text()).toBe("a,b\n1,2\n");
+			expect(await Bun.file(later.path).text()).toBe("a,b\n2,2\n");
+		});
+	}, 60_000);
+
 	it("leaves an existing PDF intact after canceling a borrowed tab's named wait", async () => {
 		await withRelay(async ({ fixture, open }) => {
 			const human = await fixture.browser.newPage();
@@ -938,6 +1012,32 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("relay tab ownership", () => {
 			const saved = result.returnValue as BrowserDownload;
 			expect(saved).toMatchObject({ mimeType: "application/pdf", state: "complete" });
 			expect(await Bun.file(saved.path).text()).toBe(PDF);
+		});
+	}, 60_000);
+
+	it("keeps an existing PDF and both concurrent tab.fetchFile results in the relay", async () => {
+		await withRelay(async ({ fixture, open }) => {
+			const first = await open("fetch-a", { url: "/receipt" });
+			const second = await open("fetch-b", { url: "/receipt" });
+			const original = path.join(fixture.downloads, "receipt.pdf");
+			await Bun.write(original, "original");
+			const fetch = async (name: string) =>
+				(
+					await run(
+						name,
+						`return await tab.fetchFile("/receipt.pdf", { dir: ${JSON.stringify(fixture.downloads)} });`,
+						20_000,
+					)
+				).returnValue as BrowserDownload;
+			const files = await Promise.all([fetch(first.name), fetch(second.name)]);
+			expect(await Bun.file(original).text()).toBe("original");
+			expect(new Set(files.map(file => file.path)).size).toBe(2);
+			for (const file of files) {
+				expect(file.suggestedFilename).toBe("receipt.pdf");
+				expect(file.filename).toBe(path.basename(file.path));
+				expect(await Bun.file(file.path).text()).toBe(PDF);
+			}
+			expect(await fs.readdir(fixture.downloads)).toHaveLength(3);
 		});
 	}, 60_000);
 

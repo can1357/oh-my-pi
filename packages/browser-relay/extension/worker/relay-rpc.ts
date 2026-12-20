@@ -6,8 +6,9 @@ import { pastForeignFrames } from "../foreign-frames";
 import { attachTab, detachTab, sendToTab } from "./attachments";
 import { enqueueGroupOp, groupRelayTabs, isNonEmpty } from "./groups";
 import { relayOverlay } from "./overlay-host";
+import { nameDownload, setDownloadNaming } from "./download-names";
 import { isDiscoveryLink, type RelayLink } from "./relay";
-import { allowAutomaticDownloads, downloadForTab, nameDownload, rememberDownloadOwner, setDownloadNaming } from "./relay-events";
+import { allowAutomaticDownloads, downloadForTab, rememberDownloadOwner } from "./relay-events";
 import { navigateTab, removeTab, selectTab, snapshot } from "./tabs";
 
 /** Run one relay RPC; `origin` is the link epoch it came in on, which alone can carry its answer. */
@@ -61,14 +62,32 @@ export async function runRelayRpc(request: RelayRpcRequest, origin: RelayLink): 
 		}
 		case "allowDownloads":
 			return await allowAutomaticDownloads(request.url);
+		case "downloadReserved": {
+			// Chrome can reuse a path after the original file was moved or deleted. A late
+			// wait must not move whichever file happens to be there now.
+			if (request.downloadId !== undefined) {
+				const [source] = await chrome.downloads.search({ id: request.downloadId });
+				if (!source?.exists || source.state !== "complete" || !source.filename) return true;
+				const [latest] = await chrome.downloads.search({ filename: source.filename, orderBy: ["-startTime"], limit: 1 });
+				if (latest?.id !== source.id) return true;
+			}
+			// One snapshot: a resumable item can switch states between separate state queries.
+			const name = request.filename.toLowerCase();
+			const filenameRegex = "(?i)" + name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + "$";
+			const items = await chrome.downloads.search({ filenameRegex, limit: 0 });
+			return items.some(item =>
+				(item.state === "in_progress" || (item.state === "interrupted" && item.canResume)) &&
+				item.filename.split(/[\\/]/).pop()?.toLowerCase() === name
+			);
+		}
 		case "nameDownloads":
-			setDownloadNaming(request.active);
+			setDownloadNaming(origin, request.active);
 			return {};
 		case "rememberDownloadOwner":
-			if (isDiscoveryLink(origin)) rememberDownloadOwner(request.downloadId, request.tabId);
+			if (isDiscoveryLink(origin)) void rememberDownloadOwner(request.downloadId, request.tabId);
 			return {};
 		case "nameDownload":
-			nameDownload(request.downloadId, request.filename);
+			nameDownload(origin, request.downloadId, request.uniqueFilename ?? request.filename);
 			return {};
 		case "download":
 			return await downloadForTab(request.tabId, request.url);

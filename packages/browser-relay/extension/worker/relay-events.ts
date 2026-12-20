@@ -2,37 +2,37 @@
  * Streams tab, debugger and download events to the relay, pairs page download reports with Chrome's items, names the
  * downloads a driven tab asked to name, and sets Chrome's automatic-downloads setting for the relay.
  */
+import { isRecord } from "@oh-my-pi/pi-utils/type-guards";
 import type {
 	AutomaticDownloadsSetting,
 	RelayDownloadItem,
 } from "../../../coding-agent/src/tools/browser/relay/protocol";
-import { DownloadPairing } from "../download-pairing";
+import { DOWNLOAD_PAIRING_MS, DownloadPairing } from "../download-pairing";
 import { onForeignFramesHidden } from "../foreign-frames";
 import { attachmentEnded } from "./attachments";
-import { broadcastRelayEvent, eraseWaitingDownload } from "./relay";
+import { expectDownloadName, releaseDownloadName, suggestDownloadName } from "./download-names";
+import { broadcastRelayEvent, onDiscoveryReady, postOwnedDownload } from "./relay";
+import { serialize } from "./serialize";
+import { SessionValue } from "./session-store";
 import { snapshot } from "./tabs";
 
 /** Pairs the downloads driven tabs' pages report with Chrome's download items. */
 const downloads = new DownloadPairing();
 
-/**
- * How long Chrome's filename choice for a new download may wait for the relay's `nameDownload` while a driven tab
- * names its downloads; past it the download keeps Chrome's own name.
- */
-const NAMING_WAIT_MS = 2_000;
 /** Item changes the relay hears; byte progress and the file's later removal are not news to it. */
 const FORWARDED_CHANGES = ["state", "filename", "error", "danger", "mime", "totalBytes", "fileSize", "finalUrl", "endTime"];
 
-/** Whether the relay names downloads now (`nameDownloads`); while off, Chrome's filename choice is never held. */
-let naming = false;
-/** Chrome's filename choices waiting for the relay's answer, by download id. */
-const heldNames = new Map<number, { suggest: (suggestion?: chrome.downloads.FilenameSuggestion) => void; timer: NodeJS.Timeout }>();
-/** The relay's answers that came before Chrome asked for the name, by download id. */
-const decidedNames = new Map<number, string | undefined>();
 /** Names this extension gave its own downloads (`chrome.downloads.download`), by URL, for the filename listener. */
 const ownNames = new Map<string, string>();
-/** Downloads the relay asked for (`download`), by URL until Chrome creates the item: the tab they are for. */
-const relayRequests = new Map<string, number>();
+// The API result and onCreated can arrive in either order. A URL is only
+// a reason to defer attribution; only Chrome's returned id identifies a PDF.
+interface PdfRequest {
+	url: string;
+	tabId: number;
+	id?: number;
+}
+const relayRequests = new Set<PdfRequest>();
+const pendingPdfs = new Map<number, { url: string; resolve(tabId?: number): void }>();
 /** Chrome's items for the relay's `download` requests: forwarded like a page's. */
 const relayItems = new Set<number>();
 /** Deliver snapshots for one item in Chrome event order, even when search() answers out of order. */
@@ -45,58 +45,141 @@ interface DownloadSession {
 
 // Chrome reuses tab ids across browser runs. Session storage shares exactly that
 // lifetime and survives worker suspension; never persist URLs or filenames.
-const sessions = new Map<number, Promise<DownloadSession | undefined>>();
+const sessions = new Map<number, SessionValue<DownloadSession>>();
+const storageRetries = { readRetries: 1, writeRetries: 1 };
 
-function sessionKey(id: number): string {
-	return "ompDownload:" + id;
+function nonNegativeInteger(value: unknown): boolean {
+	return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
 }
 
-function downloadSession(id: number): Promise<DownloadSession | undefined> {
-	const current = sessions.get(id);
-	if (current) return current;
-	const key = sessionKey(id);
-	const restored = (async (): Promise<DownloadSession | undefined> => {
-		const empty = { resumeCount: 0, relayItem: false };
-		if (!chrome.storage?.session) return empty;
-		for (let attempt = 0; attempt < 2; attempt++) {
-			try {
-				const stored = (await chrome.storage.session.get({ [key]: null }))[key] as DownloadSession | null;
-				if (!stored || !Number.isSafeInteger(stored.resumeCount) || stored.resumeCount < 0) return empty;
-				return stored;
-			} catch {
-				// A transient read failure must never reset a persisted generation.
-			}
-		}
-		return undefined;
-	})();
-	sessions.set(id, restored);
-	void restored.then(session => {
-		if (!session && sessions.get(id) === restored) sessions.delete(id);
+function validDownloadSession(value: unknown): value is DownloadSession {
+	return (
+		isRecord(value) &&
+		Object.keys(value).every(key => key === "resumeCount" || key === "tabId" || key === "relayItem") &&
+		nonNegativeInteger(value.resumeCount) &&
+		typeof value.relayItem === "boolean" &&
+		(!("tabId" in value) || nonNegativeInteger(value.tabId))
+	);
+}
+
+function newDownloadSession(id: number): SessionValue<DownloadSession> {
+	const value = new SessionValue<DownloadSession>("ompDownload:" + id, () => ({ resumeCount: 0, relayItem: false }), {
+		validate: validDownloadSession,
+		...storageRetries,
 	});
-	return restored;
-}
-
-function saveSession(id: number, session: DownloadSession): void {
-	void chrome.storage?.session?.set({ [sessionKey(id)]: { ...session } }).catch(() => {});
+	sessions.set(id, value);
+	return value;
 }
 
 /** Ignore late acknowledgements after completion or erasure. */
-export function rememberDownloadOwner(id: number, tabId: number): void {
+export async function rememberDownloadOwner(id: number, tabId: number): Promise<void> {
 	const active = sessions.get(id);
 	if (!active) return;
-	void active.then(session => {
-		if (!session || sessions.get(id) !== active || session.tabId !== undefined) return;
-		session.tabId = tabId;
-		saveSession(id, session);
-	});
+	const session = await active.get().catch(() => undefined);
+	if (!session || sessions.get(id) !== active || session.tabId !== undefined) return;
+	session.tabId = tabId;
+	await active.save();
 }
 
 function forgetDownload(id: number): void {
+	const value = sessions.get(id) ?? newDownloadSession(id);
 	sessions.delete(id);
-	void chrome.storage?.session?.remove?.(sessionKey(id)).catch(() => {});
+	void value.remove();
 	relayItems.delete(id);
 	suggestedNames.delete(id);
+	releaseDownloadName(id);
 }
+
+// A terminal change may be the only event waking a suspended worker. Keep the
+// confirmed owner until hello succeeds, even if Chrome reaps the worker again.
+interface WaitingDownload {
+	id: number;
+	at: number;
+	terminal: boolean;
+}
+const MAX_WAITING_DOWNLOADS = 50;
+const DOWNLOAD_RELINK_MS = 5 * 60_000;
+const waiting = new SessionValue<WaitingDownload[]>("ompWaitingDownloads", () => [], {
+	...storageRetries,
+	validate: (value): value is WaitingDownload[] =>
+		Array.isArray(value) &&
+		value.length <= MAX_WAITING_DOWNLOADS &&
+		value.every(entry =>
+			isRecord(entry) && Object.keys(entry).length === 3 && nonNegativeInteger(entry.id) &&
+			nonNegativeInteger(entry.at) && typeof entry.terminal === "boolean"
+		),
+});
+// Keep names and URLs in memory only. A replacement worker re-reads Chrome's item.
+const snapshots = new WeakMap<WaitingDownload, RelayDownloadItem>();
+
+/** Replace a queued change, or retire the previous one when delivered, erased or superseded. */
+function updateWaiting(list: WaitingDownload[], id: number, download?: RelayDownloadItem): void {
+	const index = list.findIndex(entry => entry.id === id);
+	if (index >= 0) list.splice(index, 1);
+	if (download) {
+		const entry = { id, at: Date.now(), terminal: terminal(download) };
+		snapshots.set(entry, download);
+		list.push(entry);
+		if (list.length > MAX_WAITING_DOWNLOADS) {
+			const expired = list.shift()!;
+			if (expired.terminal) forgetDownload(expired.id);
+		}
+	}
+	if (index >= 0 || download) void waiting.save();
+}
+
+function resetDownload(id: number): void {
+	pendingPdfs.get(id)?.resolve();
+	pendingPdfs.delete(id);
+	pendingChanges.delete(id);
+	forgetDownload(id);
+	void waiting.get().then(list => updateWaiting(list, id)).catch(() => {});
+}
+
+async function findDownload(
+	id: number,
+	active: SessionValue<DownloadSession>,
+	retry: boolean,
+): Promise<chrome.downloads.DownloadItem | undefined> {
+	// Bound live lookups as well as replays. A lost progress reply must not stall a later completion.
+	const search = async () => {
+		const timeout = Promise.withResolvers<never[]>();
+		const timer = setTimeout(() => timeout.resolve([]), 1_000);
+		try {
+			return await Promise.race([chrome.downloads.search({ id }).catch(() => []), timeout.promise]);
+		} finally {
+			clearTimeout(timer);
+		}
+	};
+	let [item] = await search();
+	if (!item && retry && sessions.get(id) === active) [item] = await search();
+	return item?.id === id ? item : undefined;
+}
+
+function terminal(item: chrome.downloads.DownloadItem | RelayDownloadItem): boolean {
+	return item.state === "complete" || (item.state === "interrupted" && !item.canResume);
+}
+
+async function replayDownload(list: WaitingDownload[], entry: WaitingDownload): Promise<void> {
+	const { id, at } = entry;
+	const fresh = () => Date.now() >= at && Date.now() - at < DOWNLOAD_RELINK_MS;
+	if (!list.includes(entry) || pendingChanges.has(id)) return;
+	const active = sessions.get(id) ?? newDownloadSession(id);
+	const session = await active.get().catch(() => undefined);
+	if (!session || sessions.get(id) !== active) return;
+	let download = snapshots.get(entry);
+	if (!download && session.tabId !== undefined && fresh()) {
+		const item = await findDownload(id, active, true);
+		if (!item || (item.byExtensionId === chrome.runtime.id && !session.relayItem)) return;
+		if (item.state !== "complete" || item.exists !== false) download = relayDownloadItem(item, session.resumeCount);
+	}
+	// A fresh event or erasure can supersede both the lookup and a concurrent hello.
+	if (sessions.get(id) !== active || !list.includes(entry) || pendingChanges.has(id)) return;
+	if (download && session.tabId !== undefined && fresh() && !postOwnedDownload(download, session.tabId)) return;
+	updateWaiting(list, id);
+	if (download ? terminal(download) : entry.terminal) forgetDownload(id);
+}
+
 /** The name Chrome suggested for each running download, before any rename, by id. */
 const suggestedNames = new Map<number, string>();
 
@@ -108,11 +191,20 @@ function basename(file: string): string {
 /** Download `url` with the user's session for tab `tabId` (relay `download`); its items name that tab. */
 export async function downloadForTab(tabId: number, url: string): Promise<{ downloadId: number }> {
 	if (chrome.downloads === undefined) throw new Error("this browser exposes no downloads API to the omp extension");
-	relayRequests.set(url, tabId);
+	const request: PdfRequest = { url, tabId };
+	relayRequests.add(request);
 	try {
-		return { downloadId: await chrome.downloads.download({ url }) };
+		const downloadId = await chrome.downloads.download({ url });
+		request.id = downloadId;
+		const pending = pendingPdfs.get(downloadId);
+		if (pending) pending.resolve(tabId);
+		else setTimeout(() => relayRequests.delete(request), DOWNLOAD_PAIRING_MS);
+		return { downloadId };
 	} finally {
-		relayRequests.delete(url);
+		if (request.id === undefined || pendingPdfs.has(request.id)) relayRequests.delete(request);
+		if (![...relayRequests].some(other => other.url === url && other.id === undefined)) {
+			for (const entry of pendingPdfs.values()) if (entry.url === url) entry.resolve();
+		}
 	}
 }
 
@@ -121,31 +213,6 @@ function forwarded(item: chrome.downloads.DownloadItem): boolean {
 	return item.byExtensionId !== chrome.runtime.id || relayItems.has(item.id);
 }
 
-function suggestion(filename: string | undefined): chrome.downloads.FilenameSuggestion | undefined {
-	return filename === undefined ? undefined : { filename, conflictAction: "overwrite" };
-}
-
-/** Turn the relay's download naming on or off; off hands every held download Chrome's own name. */
-export function setDownloadNaming(active: boolean): void {
-	naming = active;
-	if (active) return;
-	for (const id of [...heldNames.keys()]) nameDownload(id, undefined);
-	decidedNames.clear();
-}
-
-/** Give download `id` the relay's `filename` (relative to Chrome's download folder), or Chrome's own when absent. */
-export function nameDownload(id: number, filename: string | undefined): void {
-	const held = heldNames.get(id);
-	if (held) {
-		heldNames.delete(id);
-		clearTimeout(held.timer);
-		held.suggest(suggestion(filename));
-		return;
-	}
-	// Chrome asks for the name after announcing the item, so the answer may come first; it is asked once, soon.
-	decidedNames.set(id, filename);
-	setTimeout(() => decidedNames.delete(id), NAMING_WAIT_MS * 5);
-}
 
 /** Name the download this extension starts for `url`: with a filename listener registered, Chrome ignores the name it was given. */
 export function nameOwnDownload(url: string, filename: string): void {
@@ -153,7 +220,7 @@ export function nameOwnDownload(url: string, filename: string): void {
 }
 
 /** Chrome's item as the relay hears it. */
-function relayDownloadItem(item: chrome.downloads.DownloadItem): RelayDownloadItem {
+function relayDownloadItem(item: chrome.downloads.DownloadItem, resumeCount?: number): RelayDownloadItem {
 	return {
 		id: item.id,
 		url: item.url,
@@ -165,6 +232,7 @@ function relayDownloadItem(item: chrome.downloads.DownloadItem): RelayDownloadIt
 		fileSize: item.fileSize,
 		bytesReceived: item.bytesReceived,
 		state: item.state,
+		...(resumeCount === undefined ? {} : { resumeCount, canResume: item.canResume }),
 		...(item.error === undefined ? {} : { error: item.error }),
 		...(suggestedNames.has(item.id) ? { suggestedFilename: suggestedNames.get(item.id) } : {}),
 		danger: item.danger,
@@ -202,71 +270,99 @@ export async function allowAutomaticDownloads(url: string): Promise<AutomaticDow
 export function installRelayEvents(): void {
 	// A browser that runs this script without having granted `downloads` exposes no API here (the permission set
 	// rides the loaded manifest, the script re-reads from disk); degrade to no download tracking, never to a dead worker.
+	if (chrome.downloads) onDiscoveryReady(() => {
+		void waiting.get().then(async list => {
+			// A tab consumes files in order. Each delivery removes its entry from the live list.
+			for (const entry of [...list]) await replayDownload(list, entry);
+		}).catch(() => {});
+	});
 	// The extension's own downloads (GIF exports) are no page's.
 	chrome.downloads?.onCreated.addListener(item => {
-		// Chrome may announce the extension's own item before it names the extension as its starter.
-		let tabId = relayRequests.get(item.url);
-		if (tabId !== undefined) {
-			relayRequests.delete(item.url);
-			relayItems.add(item.id);
-		} else if (item.byExtensionId === chrome.runtime.id) {
-			return;
-		} else {
-			tabId = downloads.created(item.finalUrl || item.url);
-		}
-		const session = { resumeCount: 0, relayItem: relayItems.has(item.id) };
-		sessions.set(item.id, Promise.resolve(session));
-		if (session.relayItem) saveSession(item.id, session);
-		broadcastRelayEvent({ t: "download", download: relayDownloadItem(item), ...(tabId === undefined ? {} : { tabId }) });
+		// A stale lookup or owner acknowledgement must not apply to a new creation.
+		resetDownload(item.id);
+		const { id, url } = item;
+		const confirmed = [...relayRequests].find(request => request.id === id);
+		const pending = !confirmed && [...relayRequests].some(request => request.url === url && request.id === undefined);
+		if (!confirmed && !pending && item.byExtensionId === chrome.runtime.id) return;
+		// Only consume an earlier page report once Chrome rules out an extension PDF.
+		const through = downloads.sequence;
+		expectDownloadName(id);
+		const session = { resumeCount: 0, relayItem: false };
+		const active = newDownloadSession(id);
+		active.seed(session);
+		const announce = (tabId?: number) => {
+			if (sessions.get(id) !== active) return;
+			if (tabId !== undefined) {
+				session.relayItem = true;
+				relayItems.add(id);
+				void active.save();
+			} else {
+				if (item.byExtensionId !== chrome.runtime.id) tabId = downloads.created(item.finalUrl || url, through);
+				// Don't let the bridge's same-site fallback claim an unrelated user's download.
+				if (pending && tabId === undefined) {
+					releaseDownloadName(id);
+					return;
+				}
+			}
+			broadcastRelayEvent({ t: "download", download: relayDownloadItem(item), ...(tabId === undefined ? {} : { tabId }) });
+		};
+		if (confirmed) relayRequests.delete(confirmed);
+		if (!pending) return announce(confirmed?.tabId);
+		const gate = Promise.withResolvers<number | undefined>();
+		pendingPdfs.set(id, { url, resolve: gate.resolve });
+		const timer = setTimeout(() => gate.resolve(undefined), DOWNLOAD_PAIRING_MS);
+		void serialize(pendingChanges, id, async () => {
+			const tabId = await gate.promise;
+			clearTimeout(timer);
+			if (sessions.get(id) !== active) return;
+			pendingPdfs.delete(id);
+			announce(tabId);
+		});
 	});
 	chrome.downloads?.onChanged.addListener(delta => {
 		if (!FORWARDED_CHANGES.some(key => key in delta)) return;
 		const id = delta.id;
 		// Record the actual transition, even if a fast retry ends before search resolves.
-		const active = downloadSession(id);
-		const attempt = active.then(session => {
+		const active = sessions.get(id) ?? newDownloadSession(id);
+		const restored = active.get().catch(() => {
+			// A late owner acknowledgement must not retry a failed lookup.
+			if (sessions.get(id) === active) sessions.delete(id);
+			return undefined;
+		});
+		const attempt = restored.then(session => {
 			if (!session || sessions.get(id) !== active) return;
 			if (delta.state?.previous === "interrupted" && delta.state.current === "in_progress") {
 				session.resumeCount++;
-				saveSession(id, session);
+				void active.save();
 			}
-			return session.resumeCount;
+			return { session, resumeCount: session.resumeCount };
 		});
-		const snapshot = chrome.downloads.search({ id }).catch(() => []);
-		const previous = pendingChanges.get(id);
-		const send = async () => {
-			await previous;
-			const [item] = await snapshot;
-			const resumeCount = await attempt;
-			const session = await active;
-			if (!item || !session || resumeCount === undefined || sessions.get(id) !== active) return;
-			// A search started in a previous attempt can see the newest attempt's
-			// interruption. Only the newer request may publish that snapshot.
-			if (session.resumeCount > resumeCount) return;
+		const state = delta.state?.current;
+		const snapshot = findDownload(id, active, state === "complete" || state === "interrupted");
+		void serialize(pendingChanges, id, async () => {
+			const item = await snapshot;
+			const frame = await attempt;
+			if (!item || !frame) return;
+			// A stale search can observe a later attempt's interruption.
+			const { session, resumeCount } = frame;
+			const list = session.tabId === undefined ? undefined : await waiting.get().catch(() => undefined);
+			if (sessions.get(id) !== active || session.resumeCount > resumeCount) return;
 			if (session.relayItem) relayItems.add(id);
 			if (forwarded(item)) {
-				const download = { ...relayDownloadItem(item), resumeCount, canResume: item.canResume };
-				broadcastRelayEvent({ t: "download", download }, session.tabId);
+				const download = relayDownloadItem(item, resumeCount);
+				const sent = broadcastRelayEvent({ t: "download", download }, session.tabId);
+				if (list) updateWaiting(list, id, sent ? undefined : download);
+				if (!sent && session.tabId !== undefined) return;
 			}
 			// A viewer PDF was requested by the relay. Losing its ID here would
 			// make the resumed item look like the extension's own export.
-			if (item.state === "complete" || (item.state === "interrupted" && !item.canResume)) {
-				forgetDownload(id);
-			}
-		};
-		const pending = send().finally(() => {
-			if (pendingChanges.get(id) === pending) pendingChanges.delete(id);
+			if (terminal(item)) forgetDownload(id);
 		});
-		pendingChanges.set(id, pending);
 	});
-	chrome.downloads?.onErased?.addListener(id => {
-		pendingChanges.delete(id);
-		eraseWaitingDownload(id);
-		forgetDownload(id);
-	});
+	chrome.downloads?.onErased?.addListener(resetDownload);
 	// Registered once at start, as Chrome requires; a download nobody names gets Chrome's own name at once.
 	chrome.downloads?.onDeterminingFilename?.addListener((item, suggest) => {
-		if (!forwarded(item)) {
+		if (!forwarded(item) && !pendingPdfs.has(item.id)) {
 			const own = ownNames.get(item.url);
 			ownNames.delete(item.url);
 			suggest(own === undefined ? undefined : { filename: own });
@@ -274,17 +370,7 @@ export function installRelayEvents(): void {
 		}
 		// Chrome's tentative name, before the relay's rename or a " (1)" suffix.
 		suggestedNames.set(item.id, basename(item.filename));
-		if (decidedNames.has(item.id)) {
-			const filename = decidedNames.get(item.id);
-			decidedNames.delete(item.id);
-			suggest(suggestion(filename));
-			return;
-		}
-		if (!naming) return;
-		const timer = setTimeout(() => nameDownload(item.id, undefined), NAMING_WAIT_MS);
-		heldNames.set(item.id, { suggest, timer });
-		// The answer comes later.
-		return true;
+		return suggestDownloadName(item.id, suggest);
 	});
 
 	chrome.debugger.onEvent.addListener((source, method, params) => {

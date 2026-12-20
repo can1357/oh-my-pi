@@ -15,7 +15,13 @@ export const DOWNLOAD_PAIRING_MS = 5_000;
 export class DownloadPairing {
 	readonly #now: () => number;
 	/** Reports waiting for Chrome's item, oldest first. */
-	readonly #reports: Array<{ guid: string; tabId: number; url: string; at: number }> = [];
+	readonly #reports: Array<{ guid: string; tabId: number; url: string; at: number; sequence: number }> = [];
+	#sequence = 0;
+
+	/** The last report Chrome had made when an item appeared, even within a single millisecond. */
+	get sequence(): number {
+		return this.#sequence;
+	}
 
 	constructor(now: () => number = Date.now) {
 		this.#now = now;
@@ -25,13 +31,13 @@ export class DownloadPairing {
 	report(guid: string, tabId: number, url: string): void {
 		this.#dropAgedReports();
 		if (this.#reports.some(report => report.guid === guid)) return;
-		this.#reports.push({ guid, tabId, url, at: this.#now() });
+		this.#reports.push({ guid, tabId, url, at: this.#now(), sequence: ++this.#sequence });
 	}
 
 	/** The tab whose page reported the download Chrome just created for `url`, if one did. */
-	created(url: string): number | undefined {
+	created(url: string, through = this.#sequence): number | undefined {
 		this.#dropAgedReports();
-		const index = this.#reports.findIndex(report => report.url === url);
+		const index = this.#reports.findIndex(report => report.sequence <= through && report.url === url);
 		if (index < 0) return undefined;
 		const [report] = this.#reports.splice(index, 1);
 		return report?.tabId;

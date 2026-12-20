@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- Keep PDF downloads when the browser reconnects to a tab and report files that Chrome finishes after a resume ([#23241](https://github.com/can1357/oh-my-pi/pull/23241) by [@nikimagic](https://github.com/nikimagic)).
+- Keep PDF downloads across browser relay reconnects, report resumed downloads, and preserve existing files when tabs request the same name ([#23241](https://github.com/can1357/oh-my-pi/pull/23241) by [@nikimagic](https://github.com/nikimagic)).
 
 ## [19.8.6] - 2026-12-20
 

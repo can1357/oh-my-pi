@@ -118,8 +118,8 @@ class CdpConnection {
 	readonly sessions = new Map<string, SessionRef>();
 	/** Tabs this connection claimed as drive targets (`/cdp?claim=` / `Target.createTarget`). */
 	readonly claims = new Set<string>();
-	/** A detached worker can send a final idle arm before its connection closes. */
-	readonly downloadListeners = new Map<string, "listening" | "detached">();
+	/** Latest arm per tab. A detached worker can send a final idle arm before its connection closes. */
+	readonly downloadListeners = new Map<string, { url: string } | "detached">();
 	/** Real child session id → the session it was announced on; its events and detach go there. */
 	readonly childParents = new Map<string, string>();
 	readonly explicitChildren = new Set<string>();
@@ -135,6 +135,10 @@ class CdpConnection {
 			if (ref.tabKey === tabKey && (!kind || ref.kind === kind)) out.push(sessionId);
 		}
 		return out;
+	}
+
+	drives(tabKey: string): boolean {
+		return this.claims.has(tabKey) || this.sessionsForTab(tabKey, "page").length > 0;
 	}
 
 	/** This tab's first page session that armed auto-attach; one per connection so no child is announced twice. */
@@ -187,6 +191,7 @@ export type RelayBridgeInstalledStamp = (extensionId: string) => Promise<RelayEx
 
 /** A connected extension browser instance; one per browser/profile. */
 interface ExtInstance {
+	namingDownloads: boolean | undefined;
 	instanceId: string;
 	/** Short code derived from the instance id and browser run; names target ids (`TAB<code>.<tabId>`). */
 	code: string;
@@ -317,6 +322,10 @@ class TabState {
 	 * takes what the last one could not.
 	 */
 	hiddenFrames: HiddenFrame[] = [];
+	/** Document request IDs belong to one root debugger session. */
+	readonly documentRequests = new Map<string, string>();
+	downloadName?: { connId: number; filename: string };
+	heldDownloads: { event: { targetId: string; download: RelayDownloadItem }; at: number }[] = [];
 	/**
 	 * The relay asked the extension to mount the page overlay in this tab's document and has not unmounted it since:
 	 * a client claims the tab and its extension draws the overlay ({@link OVERLAY_PROTOCOL_VERSION}).
@@ -588,19 +597,8 @@ export class RelayBridge {
 	#realSessionTabs = new Map<string, string>();
 	/** Which driven tab each of Chrome's downloads belongs to. */
 	readonly #downloadOwners = new DownloadAttributor();
-	/** Only the connection that requested a filename can release it when its wait ends. */
-	readonly #downloadNames = new Map<string, { connId: number; filename: string }>();
-	/** Instances told to hold Chrome's filename choice for a `nameDownload` (some tab of theirs names downloads). */
-	readonly #namingInstances = new Set<string>();
 	/** When the last connection driving each tab went away: its downloads stay its own a while (a worker swap). */
 	readonly #tabsLetGo = new Map<string, number>();
-	/** Downloads awaiting a worker with a listener for this tab. */
-	readonly #heldTabEvents = new Map<
-		string,
-		Array<{ method: string; params: Record<string, unknown>; at: number; downloadId: number }>
-	>();
-	/** HTTP methods of root-session document requests, by request id, until their response. */
-	readonly #documentRequests = new Map<string, string>();
 	/**
 	 * The PDF each tab's document response named and omp has yet to save: whether the tab went to it (not a frame of
 	 * it), and whether Chrome's grace to download it by itself is over.
@@ -951,6 +949,7 @@ export class RelayBridge {
 				goneSince: null,
 				reconnected: null,
 				extensionId: null,
+				namingDownloads: false,
 				updating: false,
 				busy: false,
 			};
@@ -1000,6 +999,9 @@ export class RelayBridge {
 			panelProtocol: msg.panelProtocol,
 		};
 		this.#lastHelloInstance = instanceId;
+		// A replacement worker starts with naming off. The old worker may also
+		// reconnect after its last named wait was canceled while offline.
+		if (inst.namingDownloads) inst.namingDownloads = undefined;
 		// The hello GC is scoped to this instance: another browser's tabs are
 		// untouched, which is what lets Chrome and Edge share one relay.
 		const seen = new Set<number>();
@@ -1014,6 +1016,7 @@ export class RelayBridge {
 			if (tab.instanceId !== instanceId || seen.has(tab.tabId)) continue;
 			this.#onTabRemoved(key);
 		}
+		void this.#syncDownloadNaming(instanceId);
 		// Close the tabs whose close failed while this browser was offline, unless the user closed them meanwhile or
 		// the id now names another page.
 		for (const [key, url] of this.#closeOnHello) {
@@ -1281,6 +1284,7 @@ export class RelayBridge {
 		}
 		const letGoAt = Date.now();
 		for (const tabKey of new Set([...conn.claims, ...[...conn.sessions.values()].map(ref => ref.tabKey)])) {
+			if (this.#downloadOwners.cancelled(tabKey)) continue;
 			if (this.#tabDrivers(tabKey).length === 0) this.#tabsLetGo.set(tabKey, letGoAt);
 		}
 		const touched = new Set<string>();
@@ -1750,6 +1754,7 @@ export class RelayBridge {
 		if (!tab) return;
 		if (!conn.claims.has(tabKey)) {
 			conn.claims.add(tabKey);
+			if (tab.refusal !== USER_CANCEL_REFUSAL) this.#downloadOwners.setCancelled(tabKey, false);
 			this.#log("tab claimed", { conn: conn.id, tabKey });
 		}
 		this.#syncTabGrouping(tab);
@@ -2138,6 +2143,35 @@ export class RelayBridge {
 			case "OMP.armDownloads":
 				await this.#armDownloads(conn, msg);
 				return;
+			case "OMP.downloadReserved": {
+				const found = this.#downloadTab(conn, msg);
+				if (!found) return;
+				const { tab, inst } = found;
+				const { filename, downloadId } = msg.params ?? {};
+				const socket = inst.socket;
+				const live = () =>
+					this.#tabs.get(tab.tabKey) === tab &&
+					conn.drives(tab.tabKey) &&
+					tab.refusal !== USER_CANCEL_REFUSAL &&
+					conn.downloadListeners.get(tab.tabKey) !== "detached" &&
+					inst.socket === socket;
+				const owner = typeof downloadId === "number" && this.#downloadOwners.owner(tabKeyOf(inst.code, downloadId));
+				if (
+					!live() ||
+					typeof filename !== "string" ||
+					!filename ||
+					(downloadId !== undefined &&
+						(typeof downloadId !== "number" || !owner || owner.kind !== "tab" || owner.tabKey !== tab.tabKey))
+				) {
+					this.#replyError(conn, msg, "The download no longer belongs to this tab");
+					return;
+				}
+				const reserved = await this.#rpc({ op: "downloadReserved", downloadId, filename }, inst);
+				if (typeof reserved !== "boolean")
+					this.#replyError(conn, msg, "Reload the updated browser relay extension to check download paths");
+				else this.#reply(conn, msg, { reserved: !live() || reserved });
+				return;
+			}
 			case "OMP.allowDownloads":
 				await this.#allowDownloads(conn, msg);
 				return;
@@ -2328,8 +2362,10 @@ export class RelayBridge {
 		const cancelledByUser = reason === "canceled_by_user";
 		if (cancelledByUser) {
 			tab.refuse(USER_CANCEL_REFUSAL, false);
-			// A borrowed tab survives cancellation. Its next download can still be
-			// attributed to it during the grace period, after the wait is gone.
+			// Cancel returns the tab to the user immediately, without worker-swap grace.
+			this.#downloadOwners.setCancelled(tabKey, true);
+			this.#tabsLetGo.delete(tabKey);
+			this.#tabPdfs.delete(tabKey);
 			void this.#clearDownloadName(tab);
 		}
 		// A user cancel releases the tab's omp-group membership; any other detach keeps it.
@@ -2342,7 +2378,10 @@ export class RelayBridge {
 				const sessions = conn.sessionsForTab(tabKey, "page");
 				// Retire the worker before notifying it. Its socket and claim can
 				// outlive the download listener while the worker cleans up.
-				if (sessions.length && (conn.claims.has(tabKey) || conn.downloadListeners.has(tabKey))) {
+				if (
+					(cancelledByUser || sessions.length) &&
+					(conn.claims.has(tabKey) || conn.downloadListeners.has(tabKey))
+				) {
 					conn.downloadListeners.set(tabKey, "detached");
 					this.#downloadOwners.arm(tabKey, conn.id, false, []);
 				}
@@ -2363,7 +2402,7 @@ export class RelayBridge {
 		const tab = this.#tabs.get(tabKey);
 		if (!tab) return;
 		this.#downloadOwners.tabClosed(tabKey);
-		this.#heldTabEvents.delete(tabKey);
+		this.#tabsLetGo.delete(tabKey);
 		this.#tabPdfs.delete(tabKey);
 		void this.#clearDownloadName(tab);
 		// The overlay went with the tab: a capture still in flight must not try to show it.
@@ -2660,6 +2699,11 @@ export class RelayBridge {
 		if (ref.autoAttach) this.#releaseAutoAttach(ref.tabKey);
 		if (ref.kind === "page" && tab && !conn.childTargetSessionForTab(ref.tabKey)) {
 			this.#forgetConnectionChildren(conn, tab, true);
+			// A session-only listener can release its last page without closing its socket.
+			if (!conn.drives(ref.tabKey) && conn.downloadListeners.delete(ref.tabKey)) {
+				this.#downloadOwners.arm(ref.tabKey, conn.id, false, []);
+				void this.#clearDownloadName(tab, conn.id);
+			}
 		}
 		const targetId = ref.kind === "tab" ? tabTargetIdFromKey(ref.tabKey) : pageTargetIdFromKey(ref.tabKey);
 		this.#emit(conn, "Target.detachedFromTarget", { sessionId, targetId }, parentSessionId);
@@ -2698,6 +2742,7 @@ export class RelayBridge {
 	}
 
 	#resetRuntime(tab: TabState): void {
+		tab.documentRequests.clear();
 		tab.runtimeContexts.clear();
 		tab.rootRuntimeEnabled = false;
 		tab.rootRuntimeEnabling = null;
@@ -2952,7 +2997,7 @@ export class RelayBridge {
 		const found = this.#downloadTab(conn, msg);
 		if (!found) return;
 		const { tab, inst } = found;
-		if (conn.downloadListeners.get(tab.tabKey) === "detached") {
+		if (tab.refusal === USER_CANCEL_REFUSAL || conn.downloadListeners.get(tab.tabKey) === "detached") {
 			// A late disarm must not consume the next worker's queue.
 			void this.#clearDownloadName(tab, conn.id);
 			this.#reply(conn, msg, {});
@@ -2964,26 +3009,34 @@ export class RelayBridge {
 		const frames = Array.isArray(params.frames)
 			? params.frames.filter((frame): frame is string => typeof frame === "string")
 			: [];
+		this.#downloadOwners.setCancelled(tab.tabKey, false);
 		this.#downloadOwners.arm(tab.tabKey, conn.id, armed, frames);
 		// The first arm announces the listener even if there is no active wait.
-		conn.downloadListeners.set(tab.tabKey, "listening");
-		const held = this.#heldTabEvents.get(tab.tabKey);
-		if (held) {
-			this.#heldTabEvents.delete(tab.tabKey);
-			const now = Date.now();
-			for (const event of held) {
-				if (now - event.at < HELD_TAB_EVENT_MS) this.#emit(conn, event.method, event.params);
-			}
+		const listener = { url: tab.url };
+		const socket = inst.socket;
+		conn.downloadListeners.set(tab.tabKey, listener);
+		const now = Date.now();
+		for (const { event, at } of tab.heldDownloads.splice(0)) {
+			if (now - at < HELD_TAB_EVENT_MS) this.#emit(conn, "OMP.download", event);
 		}
-		const filename = wait && typeof params.filename === "string" && params.filename ? params.filename : undefined;
+		const requested = params.uniqueFilename ?? params.filename;
+		const filename = wait && typeof requested === "string" && requested ? requested : undefined;
 		if (filename !== undefined) {
-			this.#downloadNames.set(tab.tabKey, { connId: conn.id, filename });
+			tab.downloadName = { connId: conn.id, filename };
 			await this.#syncDownloadNaming(inst.instanceId);
 		} else {
 			const cleared = this.#clearDownloadName(tab, conn.id);
 			if (cleared) await cleared;
 		}
-		if (!wait) {
+		// Naming can take a round trip. A stale wait must not change a site's persistent permissions.
+		if (!this.#conns.has(conn.id)) return;
+		if (
+			!wait ||
+			conn.downloadListeners.get(tab.tabKey) !== listener ||
+			!conn.drives(tab.tabKey) ||
+			tab.url !== listener.url ||
+			inst.socket !== socket
+		) {
 			this.#reply(conn, msg, {});
 			return;
 		}
@@ -2993,7 +3046,7 @@ export class RelayBridge {
 		}
 		let setting: unknown = null;
 		try {
-			setting = await this.#rpc({ op: "allowDownloads", url: tab.url }, inst);
+			setting = await this.#rpc({ op: "allowDownloads", url: listener.url }, inst);
 		} catch (err) {
 			// The wait goes on without it; Chrome may still ask the user.
 			this.#log("automatic downloads setting failed", {
@@ -3011,6 +3064,10 @@ export class RelayBridge {
 		const tab = parsed ? this.#tabs.get(parsed.key) : undefined;
 		if (!tab) {
 			this.#replyError(conn, msg, `${msg.method} names no tab the relay knows`);
+			return null;
+		}
+		if (!conn.drives(tab.tabKey) && conn.downloadListeners.get(tab.tabKey) !== "detached") {
+			this.#replyError(conn, msg, `${msg.method} requires a claim or page session on the tab`);
 			return null;
 		}
 		const inst = this.#instances.get(tab.instanceId);
@@ -3053,30 +3110,31 @@ export class RelayBridge {
 	async #syncDownloadNaming(instanceId: string): Promise<void> {
 		const inst = this.#instances.get(instanceId);
 		if (!inst?.socket || inst.info?.downloadsProtocol !== DOWNLOADS_PROTOCOL_VERSION) return;
-		let active = false;
-		for (const tabKey of this.#downloadNames.keys()) {
-			if (this.#tabs.get(tabKey)?.instanceId === instanceId) active = true;
-		}
-		if (active === this.#namingInstances.has(instanceId)) return;
-		if (active) this.#namingInstances.add(instanceId);
-		else this.#namingInstances.delete(instanceId);
+		const active = [...this.#tabs.values()].some(
+			tab => tab.instanceId === instanceId && tab.downloadName !== undefined,
+		);
+		if (active === inst.namingDownloads) return;
+		const socket = inst.socket;
+		inst.namingDownloads = active;
 		try {
 			await this.#rpc({ op: "nameDownloads", active }, inst);
 		} catch (err) {
+			if (socket === inst.socket && inst.namingDownloads === active) inst.namingDownloads = undefined;
 			this.#log("download naming switch failed", { error: err instanceof Error ? err.message : String(err) });
 		}
 	}
 
 	/** Tab cancellation clears any wait. A late disarm or socket close must spare a replacement's name. */
 	#clearDownloadName(tab: TabState, connId?: number): Promise<void> | undefined {
-		const pending = this.#downloadNames.get(tab.tabKey);
+		const pending = tab.downloadName;
 		if (!pending || (connId !== undefined && pending.connId !== connId)) return;
-		this.#downloadNames.delete(tab.tabKey);
+		tab.downloadName = undefined;
 		return this.#syncDownloadNaming(tab.instanceId);
 	}
 
 	/** Whether `tabKey` is omp's: some connection drives it, or did until a moment ago (a worker swap). */
 	#tabDriven(tabKey: string): boolean {
+		if (this.#downloadOwners.cancelled(tabKey)) return false;
 		if (this.#tabDrivers(tabKey).length > 0) return true;
 		const letGo = this.#tabsLetGo.get(tabKey);
 		return letGo !== undefined && Date.now() - letGo < DOWNLOAD_ARM_GRACE_MS;
@@ -3098,17 +3156,17 @@ export class RelayBridge {
 		if (method === "Network.requestWillBeSent") {
 			const request = params.request;
 			if (!isRecord(request) || typeof request.method !== "string") return;
-			this.#documentRequests.set(params.requestId, request.method);
+			tab.documentRequests.set(params.requestId, request.method);
 			// Responses that never came (cancelled navigations) must not pile up.
-			if (this.#documentRequests.size > 256) {
-				const oldest = this.#documentRequests.keys().next().value;
-				if (oldest !== undefined) this.#documentRequests.delete(oldest);
+			if (tab.documentRequests.size > 256) {
+				const oldest = tab.documentRequests.keys().next().value;
+				if (oldest !== undefined) tab.documentRequests.delete(oldest);
 			}
 			return;
 		}
 		if (method !== "Network.responseReceived") return;
-		const requestMethod = this.#documentRequests.get(params.requestId);
-		this.#documentRequests.delete(params.requestId);
+		const requestMethod = tab.documentRequests.get(params.requestId);
+		tab.documentRequests.delete(params.requestId);
 		const response = params.response;
 		if (!isRecord(response) || typeof response.url !== "string" || response.mimeType !== "application/pdf") return;
 		if (requestMethod !== "GET" || !this.#tabDriven(tab.tabKey)) return;
@@ -3127,8 +3185,8 @@ export class RelayBridge {
 	 * itself. A frame's PDF is no PDF the tab shows: it waits until the tab commits another document.
 	 */
 	#saveShownPdf(tabKey: string, pdf: TabPdf): void {
-		if (!pdf.shown || !pdf.graced) return;
-		if (this.#tabPdfs.get(tabKey) === pdf) this.#tabPdfs.delete(tabKey);
+		if (!pdf.shown || !pdf.graced || this.#tabPdfs.get(tabKey) !== pdf) return;
+		this.#tabPdfs.delete(tabKey);
 		const shown = this.#tabs.get(tabKey);
 		if (!shown || this.#downloadOwners.downloaded(tabKey, pdf.url)) return;
 		const inst = this.#instances.get(shown.instanceId);
@@ -3141,9 +3199,7 @@ export class RelayBridge {
 
 	/** Connections that drive `tabKey`: they claimed it, or hold a page session on it. */
 	#tabDrivers(tabKey: string): CdpConnection[] {
-		return [...this.#conns.values()].filter(
-			conn => conn.claims.has(tabKey) || conn.sessionsForTab(tabKey, "page").length > 0,
-		);
+		return [...this.#conns.values()].filter(conn => conn.drives(tabKey));
 	}
 
 	/**
@@ -3166,7 +3222,8 @@ export class RelayBridge {
 		}
 		if (owner === undefined) {
 			const reportedBy = reportedTabId === undefined ? undefined : tabKeyOf(inst.code, reportedTabId);
-			owner = this.#downloadOwners.created(itemKey, item, reportedBy, tabKey => this.#tabDriven(tabKey));
+			const local = (key: string) => this.#tabs.get(key)?.instanceId === inst.instanceId;
+			owner = this.#downloadOwners.created(itemKey, item, reportedBy, key => local(key) && this.#tabDriven(key));
 			this.#log("download attributed", { item: itemKey, owner });
 			if (inst.info?.downloadRecovery && owner.kind === "tab") {
 				const tabId = this.#tabs.get(owner.tabKey)?.tabId;
@@ -3178,24 +3235,27 @@ export class RelayBridge {
 			}
 			this.#nameDownload(inst, item.id, owner);
 			for (const tabKey of this.#downloadOwners.armedTabs()) {
-				if (owner.kind === "tab" && owner.tabKey === tabKey) continue;
-				this.#emitToTab(tabKey, "OMP.downloadSeen", {
+				if (!local(tabKey) || (owner.kind === "tab" && owner.tabKey === tabKey)) continue;
+				this.#emitToTab(tabKey, {
 					url: item.finalUrl || item.url,
 					reason: downloadElsewhereReason(owner, tabKey),
 				});
 			}
 		}
 		if (!this.#downloadOwners.changed(itemKey, item)) return;
-		if (owner.kind === "tab") this.#emitToTab(owner.tabKey, "OMP.download", { download: item }, item.id);
+		if (owner.kind === "tab") this.#emitToTab(owner.tabKey, { download: item });
 	}
 
 	/** Answer Chrome's filename choice for new download `id`, held while its browser names downloads. */
 	#nameDownload(inst: ExtInstance, id: number, owner: DownloadOwner): void {
-		if (!this.#namingInstances.has(inst.instanceId)) return;
-		const filename = owner.kind === "tab" ? this.#downloadNames.get(owner.tabKey)?.filename : undefined;
-		// A name is for one download; the wait asks again for the next.
-		if (filename !== undefined && owner.kind === "tab") this.#downloadNames.delete(owner.tabKey);
-		void this.#rpc({ op: "nameDownload", downloadId: id, ...(filename === undefined ? {} : { filename }) }, inst)
+		if (!inst.namingDownloads) return;
+		const tab = owner.kind === "tab" ? this.#tabs.get(owner.tabKey) : undefined;
+		const filename = tab?.downloadName?.filename;
+		if (tab) tab.downloadName = undefined;
+		void this.#rpc(
+			{ op: "nameDownload", downloadId: id, ...(filename === undefined ? {} : { uniqueFilename: filename }) },
+			inst,
+		)
 			.catch(err => {
 				this.#log("download naming failed", { id, error: err instanceof Error ? err.message : String(err) });
 			})
@@ -3206,21 +3266,26 @@ export class RelayBridge {
 	 * Send a relay-private event about `tabKey` (named by its page `targetId`) on the root session of every connection
 	 * driving it: the tab's own sessions end while Chrome keeps it detached.
 	 */
-	#emitToTab(tabKey: string, method: string, params: Record<string, unknown>, downloadId?: number): void {
+	#emitToTab(tabKey: string, params: { download: RelayDownloadItem } | { url: string; reason: string }): void {
+		const tab = this.#tabs.get(tabKey);
+		if (!tab) return;
 		const event = { targetId: pageTargetIdFromKey(tabKey), ...params };
-		const drivers = this.#tabDrivers(tabKey).filter(conn => conn.downloadListeners.get(tabKey) !== "detached");
-		for (const conn of drivers) this.#emit(conn, method, event);
-		// An observer may stay attached while the PDF viewer replaces the worker.
-		// A page session or a claim alone does not mean a worker heard the event.
-		if (downloadId === undefined || drivers.some(conn => conn.downloadListeners.get(tabKey) === "listening")) return;
-		// The next worker needs each download's latest snapshot, in the order of the last changes.
-		// Replaying an older interruption before a completed file would consume the first wait.
+		const method = "download" in event ? "OMP.download" : "OMP.downloadSeen";
+		let heard = false;
+		for (const conn of this.#tabDrivers(tabKey)) {
+			const listener = conn.downloadListeners.get(tabKey);
+			if (listener === "detached") continue;
+			this.#emit(conn, method, event);
+			if (listener) heard = true;
+		}
+		// An observer can outlive the worker. Replay only the latest snapshot per ID, in last-change order.
+		if (heard || !("download" in event)) return;
 		const now = Date.now();
-		const held = (this.#heldTabEvents.get(tabKey) ?? []).filter(
-			entry => entry.downloadId !== downloadId && now - entry.at < HELD_TAB_EVENT_MS,
+		const held = tab.heldDownloads.filter(
+			entry => entry.event.download.id !== event.download.id && now - entry.at < HELD_TAB_EVENT_MS,
 		);
-		held.push({ method, params: event, at: now, downloadId });
-		this.#heldTabEvents.set(tabKey, held.slice(-HELD_TAB_EVENTS));
+		held.push({ event, at: now });
+		tab.heldDownloads = held.slice(-HELD_TAB_EVENTS);
 	}
 
 	#rpc(

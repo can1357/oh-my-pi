@@ -95,6 +95,8 @@ export type RelayRpcRequest =
 	| { op: "ungroup"; tabIds: number[] }
 	/** Let the site of `url` start several downloads without Chrome's prompt; answers an {@link AutomaticDownloadsSetting}. */
 	| { op: "allowDownloads"; url: string }
+	/** Check a proposed basename without exposing the caller's directory or another tab's files. */
+	| { op: "downloadReserved"; downloadId?: number; filename: string }
 	/**
 	 * Whether a driven tab wants its downloads named: while on, Chrome's filename choice for each new download waits
 	 * (briefly) for a `nameDownload`; while off it is never held.
@@ -102,8 +104,8 @@ export type RelayRpcRequest =
 	| { op: "nameDownloads"; active: boolean }
 	/** Retain the discovery relay’s confirmed owner until the download ends. */
 	| { op: "rememberDownloadOwner"; downloadId: number; tabId: number }
-	/** Chrome's filename choice for download `downloadId`: `filename` relative to Chrome's download folder, absent for Chrome's own. */
-	| { op: "nameDownload"; downloadId: number; filename?: string }
+	/** Older senders use filename. Only send uniqueFilename so older workers fall back to Chrome rather than overwrite. */
+	| { op: "nameDownload"; downloadId: number; uniqueFilename?: string; filename?: string }
 	/**
 	 * Download `url` with the user's session as tab `tabId`'s own download (its `download` messages name the tab);
 	 * answers `{ downloadId }`, Chrome's download id.

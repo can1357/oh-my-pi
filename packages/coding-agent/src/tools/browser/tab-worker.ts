@@ -3783,6 +3783,7 @@ export class WorkerCore {
 				return op("tab.fetchFile()", waitMs(opts?.timeout), async sig => {
 					const download = await fetchFileFromPage(page, url, {
 						directory: opts?.dir === undefined ? downloads.folder() : resolveToCwd(opts.dir, session.cwd),
+						reserved: this.#relay ? filename => downloads.downloadReserved(filename, sig) : undefined,
 						...(opts?.filename === undefined ? {} : { filename: opts.filename }),
 						signal: sig,
 					});
