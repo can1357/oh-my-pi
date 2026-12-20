@@ -1,6 +1,6 @@
 /**
  * `<omp-tool-view>` — web-component wrapper around ToolView for non-React
- * hosts (the exported-session HTML page).
+ * hosts (the exported-session HTML page and the standalone tool-view bundle).
  *
  * Payload sources, in priority order:
  * 1. `el.data = {...}` property assignment.

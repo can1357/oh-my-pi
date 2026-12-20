@@ -1,4 +1,5 @@
 import * as path from "node:path";
+import type { CacheRetention } from "@oh-my-pi/pi-ai";
 import { isRecord } from "@oh-my-pi/pi-utils";
 import { CACHE_RETENTION_SETTING_VALUES } from "../config/cache-retention";
 import { combine, effect, register, type ScopeLike, type Setting, type SettingValueOf } from "../config/registry";
@@ -1324,17 +1325,20 @@ export const cfgProvidersOpenaiResponsesWebsockets = register({
 	},
 });
 
-/** Whether omp pass (`stencil` provider) session turns go through the WebSocket delta tunnel; a refused upgrade falls back to HTTP. */
-export const cfgProvidersStencilDeltaTunnel = register({
-	id: "providers.stencilDeltaTunnel",
+/**
+ * Whether omp pass (`stencil` provider) and auth-gateway (`transport: pi-native`) session turns go
+ * through the WebSocket delta tunnel; a refused upgrade falls back to HTTP.
+ */
+export const cfgProvidersDeltaTunnel = register({
+	id: "providers.deltaTunnel",
 	type: "boolean",
 	default: true,
 	ui: {
 		tab: "providers",
 		group: "Protocol",
-		label: "Stencil Delta Tunnel",
+		label: "Delta Tunnel",
 		description:
-			"Send omp pass requests over one WebSocket per session, uploading only what changed since the previous request; falls back to HTTP when the server refuses it",
+			"Send omp pass and auth-gateway requests over one WebSocket per session, uploading only what changed since the previous request; falls back to HTTP when the server refuses it",
 	},
 });
 
@@ -1439,6 +1443,15 @@ export const cfgProvidersCacheRetention = register({
 	},
 });
 
+/**
+ * `providers.cacheRetention` as a request's `cacheRetention`. `auto` leaves it
+ * unset so provider defaults and the `PI_CACHE_RETENTION` override keep working.
+ */
+export function configuredCacheRetention(scope: ScopeLike): CacheRetention | undefined {
+	const retention = cfgProvidersCacheRetention.get(scope);
+	return retention === "auto" ? undefined : retention;
+}
+
 export const cfgProvidersCacheWarming = register({
 	id: "providers.cacheWarming",
 	type: "enum",
@@ -1449,7 +1462,7 @@ export const cfgProvidersCacheWarming = register({
 		group: "Protocol",
 		label: "Cache Warming",
 		description:
-			"Refresh the last request's prompt-cache entry shortly before it expires (Anthropic max_tokens 0 pre-warm, else a one-token replay)",
+			"Refresh the last request's prompt-cache entry shortly before it expires (Anthropic max_tokens 0 pre-warm, else a capped replay)",
 		options: [
 			{ value: "off", label: "Off", description: "Disable cache warming" },
 			{

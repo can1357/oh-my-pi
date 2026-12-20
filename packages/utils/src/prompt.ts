@@ -381,6 +381,11 @@ export function parameters(source: string): ReadonlyMap<string, boolean> {
 	return compiled(source).parameters;
 }
 
+/** Anchor names (`{% block %}` and `{% slot %}`) a template declares. */
+export function blocks(source: string): ReadonlySet<string> {
+	return compiled(source).blocks;
+}
+
 /** Root variables supplied to an untyped runtime template. */
 export type TemplateContext = Record<string, unknown>;
 

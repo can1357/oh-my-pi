@@ -374,8 +374,8 @@ export const rpcCommands: readonly RpcCommandSpec[] = [
 	{ name: "set_session_name", doc: "Rename the session.", params: { name: "string" } },
 	{
 		name: "handoff",
-		doc: "Hand the conversation off to a fresh session; null when no handoff was produced.",
-		params: { "customInstructions?": "string" },
+		doc: "Hand the conversation off to a fresh session, or with `local` save a model-free brief and keep the session; null when no handoff was produced.",
+		params: { "customInstructions?": "string", "local?": "boolean" },
 		result: "HandoffResult",
 		nullable: true,
 	},
@@ -444,7 +444,7 @@ export const rpcCommands: readonly RpcCommandSpec[] = [
 			"recordId?": "string",
 			"inject?": doc(
 				"boolean",
-				"Ask for a steering prompt for the main session in an `<inject>` block (the TUI's `btw.inject`); applies to this turn.",
+				"Ask for a steering prompt for the main session in an `<inject>` block (the TUI's `btw.inject`); applies to this turn. Defaults to the `btw.inject` setting.",
 			),
 		},
 		result: { record: "BtwHistoryRecord" },

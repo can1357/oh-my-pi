@@ -278,7 +278,7 @@ describe("LiveSessionController with a caller-owned peer", () => {
 		const phases: string[] = [];
 		const session = new LiveSessionController({
 			session: {
-				modelRegistry: { authStorage: {} },
+				modelRegistry: { authStorage: { credentials: { hasOAuth: () => true } } },
 				settings: Settings.isolated(),
 				sessionId: "s1",
 				messages: [],
