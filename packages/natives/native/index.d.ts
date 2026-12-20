@@ -985,6 +985,16 @@ export declare class RunTrace {
    */
   snapshot(): string
   /**
+   * Incremental JSON relative to a snapshot of this run (`since` is its
+   * `seq`, or zero for the first poll). `historyStart` is the absolute
+   * index of the first retained record. Keep `historyKeep` records from
+   * there, then append `snapshot.history`, replacing any coalesced tail.
+   * A null `unitIndices` replaces all units and the script; otherwise
+   * retain the script and replace/append just the indexed `snapshot.units`.
+   * All remaining `snapshot` fields replace their previous values.
+   */
+  snapshotSince(since: number): string
+  /**
    * Render directly over the borrowed native state; no snapshot or syntax
    * roundtrip.
    */
@@ -1122,7 +1132,13 @@ export declare class ShellVisualization {
   presentAsync(options: ShellVizOptions): Promise<string>
 }
 
-/** One word-completion engine running on its own thread. */
+/**
+ * One word-completion engine running on its own thread.
+ *
+ * The engine (model weights included) lives until [`TextPredictor::close`]
+ * or garbage collection drops the job sender; JS GC does not see native
+ * memory, so owners MUST close engines they retire.
+ */
 export declare class TextPredictor {
   /**
    * Spawn the engine thread and start opening the engine; load errors
@@ -1132,6 +1148,11 @@ export declare class TextPredictor {
    * Returns an error when the engine thread cannot be spawned.
    */
   constructor(options: TextPredictorOptions)
+  /**
+   * Stop the engine and free it once already-queued calls finish; later
+   * calls reject. Resolves after the engine is dropped. Idempotent.
+   */
+  close(): Promise<void>
   /**
    * Resolve once the engine has loaded.
    *
@@ -4521,6 +4542,18 @@ export interface PdfMarkdownResult {
   hasEncodingIssues: boolean
 }
 
+/** One rendered PDF page. */
+export interface PdfPageImage {
+  /** PNG-encoded page image on an opaque white background. */
+  png: Uint8Array
+  /** Image width in pixels. */
+  width: number
+  /** Image height in pixels. */
+  height: number
+  /** Number of pages in the document. */
+  pageCount: number
+}
+
 /**
  * Convert an in-memory PDF to Markdown and return its inspection metadata.
  *
@@ -5058,6 +5091,17 @@ export interface RenderHtmlOptions {
 export declare function renderMermaidAscii(text: string, options?: MermaidRenderOptions | undefined | null): string
 
 /**
+ * Render one page of the PDF at `path` to a PNG whose longer side is
+ * `long_side_px` pixels, keeping the page's aspect ratio and rotation.
+ *
+ * `page` is one-indexed. Rejections carry a `code`: `ERR_PDF_PAGE_RANGE`
+ * when the page is past the end of the document (the message names the page
+ * count), `ERR_PDF_LOAD` when the file cannot be read, parsed or decrypted,
+ * and `ERR_PDF_RENDER` when the page cannot be rendered or encoded.
+ */
+export declare function renderPdfPage(path: string, page: number, longSidePx: number): Promise<PdfPageImage>
+
+/**
  * Render pre-normalized text on a worker and return its indexed PNG as base64.
  * Height hugs used rows with a 64px floor. Overlong input clips to the grid.
  */
@@ -5094,7 +5138,8 @@ export interface ReplayPlan {
 }
 
 /**
- * Select one installed face covering every supplied printable character.
+ * Select one face covering every supplied printable character: an installed
+ * face when one does, else the bundled `DejaVu Sans Mono` subset.
  *
  * Runs on a worker: the first call reads every installed face's `cmap` and
  * parses covering faces' outlines. The caller supplies distinct scalars,

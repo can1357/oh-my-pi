@@ -33,6 +33,7 @@ import type { TanResultDetails } from "../session/transcript/messages";
 import type { ObservableSession } from "../task/session-observer-registry";
 import { isTaskToolDetails } from "../task/task-details";
 import { shellStep } from "../tools/shell-commands";
+import { liveSource, nativeShellStreams, OWN_OUTPUT, outputSources } from "../tools/shell-steps";
 import type { Addressee } from "../ui/composer/address";
 import { isActive, type TrayAgentItem, type TrayItem, type TrayJob, trayDoingText } from "../ui/dock/tray";
 import { jobThreadButtons, receiptLine, receiptText } from "../ui/fleet/thread";
@@ -52,6 +53,8 @@ import { splitNonProse } from "./view-model/prompt/markdown-prose";
 
 /** Output lines an unfolded agent shows. */
 const THREAD_OUT_LINES = 4;
+/** How often a console following a running job's pipe or redirected file reads it again. */
+const STREAMS_POLL_MS = 500;
 
 /** A fleet item as last seen. */
 interface Known {
@@ -270,6 +273,14 @@ export class FleetThreads<Block> implements FleetView {
 	readonly #tick = signal(0);
 	/** Bumped on every job manager change: {@link FleetThreads.job} reads live jobs. */
 	readonly #jobsTick = signal(0);
+	/**
+	 * Bumped every {@link STREAMS_POLL_MS} while {@link FleetThreads.job} reads a running job's pipes
+	 * and redirected files: their writes raise no job event.
+	 */
+	readonly #streamsTick = signal(0);
+	#streamsPoll: NodeJS.Timeout | undefined;
+	/** {@link FleetThreads.job} read a running job's streams since the last poll: the poll goes on. */
+	#streamsRead = false;
 	/** Every agent the tray showed and every job its feed followed, as last seen. */
 	readonly #known: Signal<ReadonlyMap<string, Known>>;
 	/**
@@ -329,6 +340,8 @@ export class FleetThreads<Block> implements FleetView {
 	}
 
 	dispose(): void {
+		clearInterval(this.#streamsPoll);
+		this.#streamsPoll = undefined;
 		for (const dispose of this.#disposers.splice(0)) dispose();
 		this.#cardScope.dispose();
 	}
@@ -373,15 +386,45 @@ export class FleetThreads<Block> implements FleetView {
 		const job = this.#host.jobs()?.getJob(id);
 		if (!job) return undefined;
 		const output =
-			job.status === "running" ? job.progressText : (job.resultText ?? job.errorText ?? job.progressText);
+			(job.status === "running" ? job.progressText : (job.resultText ?? job.errorText ?? job.progressText)) ?? "";
 		const exitCode = job.latestDetails?.exitCode;
 		return {
 			status: job.status,
 			step: shellStep(job.process?.trace?.()),
-			output: output ?? "",
+			...this.#followed(job, output),
 			...(typeof exitCode === "number" ? { exitCode } : {}),
 			durationMs: Math.max(0, (job.endTime ?? this.#host.now()) - job.startTime),
 		};
+	}
+
+	/**
+	 * What job `job`'s console shows: its own `output`, unless it writes a pipe or redirected file the
+	 * jobs sheet would follow instead ({@link liveSource}); a binary stream leaves the own output.
+	 */
+	#followed(job: AsyncJob, output: string): Pick<JobRun, "output" | "source"> {
+		const process = job.process;
+		if (!process?.streams) return { output };
+		const open = job.status === "running";
+		if (open) this.#pollStreams();
+		const own = { text: output, modified: process.outputModified?.(), open };
+		const source = liveSource(outputSources(own, nativeShellStreams(process.streams)), this.#host.now());
+		const tail = source.id === OWN_OUTPUT ? undefined : source.tail();
+		return tail === undefined ? { output } : { output: tail, source: source.label };
+	}
+
+	/** Read the streams again on the next poll; the poll stops once a poll passes without a read. */
+	#pollStreams(): void {
+		this.#streamsTick();
+		this.#streamsRead = true;
+		this.#streamsPoll ??= setInterval(() => {
+			if (this.#streamsRead) {
+				this.#streamsRead = false;
+				this.#streamsTick.update(n => n + 1);
+				return;
+			}
+			clearInterval(this.#streamsPoll);
+			this.#streamsPoll = undefined;
+		}, STREAMS_POLL_MS);
 	}
 
 	/**

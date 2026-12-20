@@ -57,6 +57,7 @@ export interface AsyncJobWire {
 	readonly endTime?: number;
 	readonly label: string;
 	readonly intent?: string;
+	readonly toolCallId?: string;
 	readonly resultText?: string;
 	readonly errorText?: string;
 	readonly structured?: AsyncJob["structured"];
@@ -68,6 +69,8 @@ export interface AsyncJobWire {
 	readonly agentOutputPublished?: boolean;
 	readonly queued?: boolean;
 	readonly foreground?: boolean;
+	readonly deliveryGroup?: string;
+	readonly waveHeldUntil?: number;
 	readonly foregroundWindowSpent?: boolean;
 	/** The job's process: command line, start directory, and its live pids at projection time. */
 	readonly process?: {
@@ -129,7 +132,9 @@ export interface WireRegisterOptions {
 	readonly onProgress?: (text: string, details?: AsyncJobDetails) => void | Promise<void>;
 	readonly queued?: boolean;
 	readonly foreground?: boolean;
+	readonly deliveryGroup?: string;
 	readonly intent?: string;
+	readonly toolCallId?: string;
 	readonly feed?: WireJobFeed;
 }
 
