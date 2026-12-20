@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Tern's Files pane now follows an omp block whose working directory is a Windows share (`\\server\share\...`, e.g. an OVNFS checkout) instead of losing the server name ([#23619](https://github.com/can1357/oh-my-pi/issues/23619)).
+
 ## [19.8.6] - 2026-12-20
 
 ### Fixed
