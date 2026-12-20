@@ -562,10 +562,11 @@ impl LivePeerCore {
 			PROCESSING_SAMPLE_RATE,
 			CaptureOptions { device: self.options.input_device.clone() },
 			{
+				let core = Arc::downgrade(self);
 				let dropped = Arc::clone(&capture_dropped);
 				move || {
-					let (tap, source) = sample_channel(dropped);
-					Some((move |samples: &[f32]| tap.push(samples), source))
+					Self::microphone_tap(&core, dropped)
+						.map(|(tap, source)| (move |samples: &[f32]| tap.push(samples), source))
 				}
 			},
 		);
@@ -734,6 +735,20 @@ impl LivePeerCore {
 		};
 		*resources_slot = Some(resources);
 		Ok(sdp)
+	}
+
+	/// The capture tap for a queued microphone open, or `None` once the peer
+	/// is closing. Runs on the opener thread: `close()` sets `closing` before
+	/// the waiting `create_offer` drops its receiver, so checking it here keeps
+	/// an open that reaches the opener in that window from starting capture.
+	fn microphone_tap(
+		core: &Weak<Self>,
+		dropped: Arc<AtomicU64>,
+	) -> Option<(SampleTap, SampleSource)> {
+		core
+			.upgrade()
+			.filter(|core| !core.closing.load(Ordering::Acquire))
+			.map(|_| sample_channel(dropped))
 	}
 
 	/// Wait for the microphone to open, giving up when the peer closes.
@@ -1311,6 +1326,62 @@ mod tests {
 		assert_eq!(played, 2 * OUTPUT_FRAME_SAMPLES);
 		assert_eq!(decoder.stats.empty_payloads, 1);
 		assert_eq!(decoder.stats.lost_frames, 0);
+	}
+
+	/// A queued live open that reaches the opener after `close()` must not
+	/// build a capture tap, even while `create_offer` still holds its receiver.
+	#[tokio::test]
+	async fn closed_peer_builds_no_microphone_tap() {
+		let peer = idle_peer();
+		let core = Arc::downgrade(&peer);
+		assert!(LivePeerCore::microphone_tap(&core, Arc::default()).is_some());
+		peer.close().await;
+		assert!(LivePeerCore::microphone_tap(&core, Arc::default()).is_none());
+		drop(peer);
+		assert!(LivePeerCore::microphone_tap(&core, Arc::default()).is_none());
+	}
+
+	/// While the OS holds a microphone open (here: the shared opener is busy),
+	/// `close()` must cancel `create_offer()` before speaker playback starts;
+	/// on macOS starting playback then would block on the held `AudioQueue`.
+	#[tokio::test]
+	async fn close_cancels_create_offer_before_playback() {
+		use std::{
+			future::Future,
+			pin::pin,
+			sync::mpsc,
+			task::{Context, Waker},
+		};
+
+		// Hold the opener thread until `release` drops (also on panic).
+		let (release, held) = mpsc::channel::<()>();
+		let (entered_tx, entered) = mpsc::channel();
+		let _blocker = open_capture(PROCESSING_SAMPLE_RATE, CaptureOptions::default(), move || {
+			let _ = entered_tx.send(());
+			let _ = held.recv();
+			None::<(fn(&[f32]), ())>
+		});
+		entered
+			.recv_timeout(Duration::from_secs(5))
+			.expect("the opener runs the blocking job");
+
+		let peer = idle_peer();
+		let mut offer = pin!(peer.create_offer());
+		let mut cx = Context::from_waker(Waker::noop());
+		assert!(
+			offer.as_mut().poll(&mut cx).is_pending(),
+			"create_offer waits for the held microphone open"
+		);
+		peer.close().await;
+		let result = tokio::time::timeout(Duration::from_secs(1), offer)
+			.await
+			.expect("create_offer returns promptly on close");
+		drop(release);
+		assert_eq!(
+			result.err().as_deref(),
+			Some("Native live WebRTC peer was closed while opening the microphone")
+		);
+		assert!(peer.stats.playback.get().is_none(), "playback must not start before the microphone");
 	}
 
 	fn idle_peer() -> Arc<LivePeerCore> {
