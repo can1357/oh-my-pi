@@ -30,7 +30,6 @@ const deniedRun = createRun("denied");
 await deniedRun.start();
 const deniedEvent = await waitForEvent(deniedRun, AbortSignal.timeout(2_000));
 if (deniedEvent?.type !== "tool") throw new Error("Denied probe did not emit a tool event.");
-await Bun.sleep(50);
 const deniedExists = await Bun.file(target).exists();
 deniedRun.cancel();
 
