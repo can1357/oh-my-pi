@@ -6164,7 +6164,6 @@ export function extractSessionInit(entries: readonly FileEntry[]): PersistedSess
 			perCallModelIdentity: entry.perCallModelIdentity,
 			perCallThinkingLevel: entry.perCallThinkingLevel,
 			...(entry.taskEffortCeiling ? { taskEffortCeiling: true } : undefined),
-			parentEffortCeiling: entry.parentEffortCeiling,
 			retryFallback: entry.retryFallback,
 			readOnly: entry.readOnly,
 			outputSchema: entry.outputSchema,

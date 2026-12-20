@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Subagents think at their own configured level again, including above the level of the agent that spawned them: an agent definition, a role or `:level` selector, an `effort` hint or a later effort change is no longer capped at the parent's thinking level, and a parent thinking `off` no longer turns its subagents' thinking off. `task.maxEffort` and `task.maxEffortByModel` still cap `effort` hints and per-call model selections ([#23602](https://github.com/can1357/oh-my-pi/issues/23602)).
+
 ## [19.8.6] - 2026-12-20
 
 ### Fixed
