@@ -211,7 +211,7 @@ import { parseMCPToolName } from "./tools/details/mcp";
 import { isEvalNamespaceTool, MCPEvalNamespaceCatalog } from "./mcp/eval-namespaces";
 import { namespacedMCPToolNames } from "./mcp/namespaces";
 import { mapPromptArguments, missingRequiredPromptArguments } from "./mcp/prompt-args";
-import { scopeMCPManager } from "./mcp/server-scope";
+import { intersectMCPServers, scopeMCPManager } from "./mcp/server-scope";
 import { MCP_CONNECTION_STATUS_EVENT_CHANNEL, type McpConnectionStatusEvent } from "./mcp/startup-events";
 import { resolveMCPToolAlias } from "./mcp/tool-bridge";
 import { createSessionMemoryRuntimeContext, resolveMemoryBackend } from "./memory-backend";
@@ -1088,6 +1088,14 @@ export interface CreateAgentSessionOptions {
 	 * (task tool, revival) inherit the opt-in. Default: false.
 	 */
 	allowRestrictedExtensionTools?: boolean;
+	/**
+	 * Admit MCP tools from explicitly allowlisted servers (`mcp.allowedServers` / `--only-mcp`,
+	 * or explicit {@link mcpServers} / {@link mcpTools}) inside a restricted session. Built-in
+	 * tools not listed in {@link toolNames}, extensions, ambient custom tools, LSP, memory, and
+	 * all non-allowlisted MCP servers remain disabled. Requires a non-empty allowlist so
+	 * unrestricted ambient MCP discovery never runs in a restricted session. Default: false.
+	 */
+	allowRestrictedMcp?: boolean;
 
 	/** Output schema for structured completion (subagents). */
 	outputSchema?: unknown;
@@ -2905,6 +2913,13 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 	// Unrestricted sessions always admit extension tools; restricted ones only on opt-in.
 	const allowRestrictedExtensionTools = restrictToolNames && options.allowRestrictedExtensionTools === true;
 	const admitsExtensionTools = !restrictToolNames || allowRestrictedExtensionTools;
+	const allowedMcpServers = cfgMcpAllowedServers.get(settings);
+	const allowRestrictedMcp =
+		restrictToolNames &&
+		options.allowRestrictedMcp === true &&
+		(allowedMcpServers.length > 0 ||
+			(options.mcpServers !== undefined && options.mcpServers.length > 0) ||
+			(options.mcpTools !== undefined && options.mcpTools.length > 0));
 	// The session tree shares one cost gate: a subagent is given its parent's; a root
 	// session owns one that follows its session file. Read it per request, so a request
 	// lands on the gate of the session file it was sent for.
@@ -3397,9 +3412,15 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			evalActive: activeToolNames.has("eval"),
 		});
 
-		// Restricted sessions cannot inherit or discover MCP capabilities.
+		// Restricted sessions cannot inherit or discover MCP capabilities unless explicitly opted into
+		// an allowlisted MCP surface (`allowRestrictedMcp`, e.g. `--no-tools --only-mcp <servers>`).
 		const mcpServers = options.mcpServers;
-		const enableMCP = !restrictToolNames && (options.enableMCP ?? true) && mcpServers?.length !== 0;
+		const effectiveMcpServers =
+			allowRestrictedMcp && allowedMcpServers.length > 0
+				? intersectMCPServers(mcpServers, allowedMcpServers)
+				: mcpServers;
+		const enableMCP =
+			(!restrictToolNames || allowRestrictedMcp) && (options.enableMCP ?? true) && effectiveMcpServers?.length !== 0;
 		// Daemon-hosted MCP servers (see mcp/host/contract.ts). The mode is process
 		// state read whenever a server is attached, so like the shared-LSP mode below
 		// only a session that binds process state holds it, until disposed. Taken
@@ -3416,12 +3437,12 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		let mcpManager: MCPManagerApi | undefined = enableMCP ? options.mcpManager : undefined;
 		// A subagent worker thread never connects MCP servers itself: it reuses the main thread's manager.
 		if (enableMCP && !mcpManager && !isMainThread()) mcpManager = MCPManager.instance();
-		if (mcpManager) mcpManager = scopeMCPManager(mcpManager, mcpServers);
+		if (mcpManager) mcpManager = scopeMCPManager(mcpManager, effectiveMcpServers);
 		/** Manager this session created by running discovery (it owns its callbacks); unset when reused. */
 		let ownedMcpManager: MCPManager | undefined;
 		toolSession.mcpManager = mcpManager;
 		toolSession.mcpToolScope = options.mcpToolScope;
-		toolSession.mcpServers = mcpServers;
+		toolSession.mcpServers = effectiveMcpServers;
 		toolSession.syncMCPTools = options.syncMCPTools;
 		toolSession.enableMCP = enableMCP;
 		const ownsMCPDiscovery = enableMCP && !mcpManager && mcpServers === undefined;
@@ -4513,11 +4534,21 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				? []
 				: (options.customTools?.filter(tool => !isLegacyBuiltinToolDefinition(tool)) ?? []);
 		const explicitCustomToolNames = new Set(explicitCustomTools.map(tool => tool.name));
-		const sdkMcpTools = restrictToolNames
-			? []
-			: (options.mcpTools ?? []).filter(tool => !explicitCustomToolNames.has(tool.name));
+		const sdkMcpTools =
+			restrictToolNames && !allowRestrictedMcp
+				? []
+				: (options.mcpTools ?? []).filter(
+						tool =>
+							!explicitCustomToolNames.has(tool.name) &&
+							(!allowRestrictedMcp ||
+								allowedMcpServers.length === 0 ||
+								(tool.mcpServerName !== undefined && allowedMcpServers.includes(tool.mcpServerName))),
+					);
+		const restrictedDiscoveredMcpTools = allowRestrictedMcp
+			? initialMcpManagerTools.filter(tool => !explicitCustomToolNames.has(tool.name))
+			: [];
 		initialMcpManagerTools.push(...sdkMcpTools);
-		const sdkCustomTools = [...sdkMcpTools, ...explicitCustomTools];
+		const sdkCustomTools = [...restrictedDiscoveredMcpTools, ...sdkMcpTools, ...explicitCustomTools];
 		const sdkCustomToolNames = new Set(sdkCustomTools.map(tool => tool.name));
 		const allCustomTools = [
 			...registeredTools,
@@ -5320,9 +5351,12 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		let initialToolNames = [...initialRequestedActiveToolNames];
 
 		// Custom tools and extension-registered tools are always included
-		// unless the effective registry winner is hidden / defaultInactive. Restricted callers own the list.
+		// unless the effective registry winner is hidden / defaultInactive. Restricted callers own the list,
+		// except when `allowRestrictedMcp` explicitly admits allowlisted MCP tools.
 		const alwaysInclude: string[] = restrictToolNames
-			? []
+			? allowRestrictedMcp
+				? [...initialMcpManagerToolNames].filter(name => !defaultInactiveToolNames.has(name))
+				: []
 			: [
 					...sdkCustomTools.map(t => t.name),
 					...registeredTools.map(t => t.definition.name),

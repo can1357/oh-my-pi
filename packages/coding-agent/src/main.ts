@@ -1751,11 +1751,15 @@ export async function buildSessionOptions(
 	if (titleSystemPrompt) options.titleSystemPrompt = titleSystemPrompt;
 
 	if (parsed.noTools) {
-		// `--tools` is the whole tool surface (no MCP, extensions, custom tools, memory, auto-learn or
+		// `--tools` is the whole tool surface (no extensions, custom tools, memory, auto-learn or
 		// Auto-QA; subagents inherit it), so extension factories do not run either.
+		// Explicit `--only-mcp <servers>` opts only those allowlisted MCP servers back in.
 		options.toolNames = parsed.tools && parsed.tools.length > 0 ? parsed.tools : [];
 		options.restrictToolNames = true;
 		options.disableExtensionDiscovery = true;
+		if (parsed.onlyMcp && parsed.onlyMcp.length > 0) {
+			options.allowRestrictedMcp = true;
+		}
 	} else if (parsed.tools) {
 		options.toolNames = parsed.tools;
 	}
