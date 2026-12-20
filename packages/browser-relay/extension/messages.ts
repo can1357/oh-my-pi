@@ -218,7 +218,13 @@ export interface PanelRequestMap {
 	/** One rpc JSON command line for the session's `omp --mode rpc` stdin. */
 	rpcSend: [{ sessionKey: string; line: string }, void];
 	rpcClose: [{ sessionKey: string }, void];
+	/** Give `tabIds` to a running rpc session, taking them from every other running session. */
+	rpcClaimTabs: [{ sessionKey: string; tabIds: number[] }, void];
 	rpcSessions: [{}, RpcSessionInfo[]];
+	/** Consume a page overlay's Open in this window and resolve the tab's current RPC owner. */
+	takeOverlayOpen: [{ windowId: number }, RpcSessionInfo | null];
+	/** Accept an overlay Stop offer and send the panel's queue-restoring RPC to its current owner. */
+	acceptOverlayStop: [{ token: string; sessionKey: string; commandId: string }, boolean];
 	/** Forwarded to the relay as the `pastSessions` call. */
 	pastSessions: [{ cwds: string[] }, PanelPastSession[]];
 	teachStart: [{ tabId: number }, void];
@@ -238,8 +244,9 @@ export type PanelEvent =
 	| { event: "relay"; status: RelayStatus }
 	/** The active tab of `windowId` changed, navigated, or was retitled. */
 	| { event: "activeTab"; windowId: number; tab: TabContext | null }
-	/** The user pressed Stop or Open on a tab's page overlay. */
-	| { event: "overlay"; tabId: number; action: "stop" | "open" }
+	/** A page overlay's Open, or Stop (owner-keyed for worker-owned RPC sessions). */
+	| { event: "overlay"; windowId: number; tabId: number; action: "open" }
+	| { event: "overlay"; windowId: number; tabId: number; action: "stop"; owner?: { sessionKey: string; token: string } }
 	| { event: "rpcLine"; sessionKey: string; line: string }
 	| { event: "rpcSessions"; sessions: RpcSessionInfo[] }
 	| { event: "teachStep"; step: TeachStep }

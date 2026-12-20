@@ -10,6 +10,7 @@
 - Stdio MCP servers are now shared across concurrent omp sessions by default, including handshake-era servers, so sessions reuse one process instead of starting one per session.
 
 ### Fixed
+- Routed overlay Open and Stop by the tab's current session owner ([#21820](https://github.com/can1357/oh-my-pi/pull/21820) by [@jchanghong023](https://github.com/jchanghong023)).
 
 - Fixed new sessions failing to start on Bun 1.5.0 with a missing `streamSimple` export from the legacy Pi compatibility module.
 - A command that writes into a file or pipe instead of printing (`cmd > build.log`, `cmd | tail`) now shows that output live, under the file's name, on its bash card and in a wait card's job console, instead of "No output yet". This also covers a finished background job that printed nothing itself, where the "(no output)" notice used to show, in the jobs sheet too.
