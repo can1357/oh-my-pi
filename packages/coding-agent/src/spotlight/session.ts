@@ -191,8 +191,7 @@ export class SpotlightExperiment implements SpotlightSession {
 	 * lands on the result's own journal entry.
 	 */
 	makeScorer(session: SpotlightScorerSession): ScoringScorer {
-		if (this.ranker === "judge")
-			return judgeScorerFor(session, cfgSpotlightTimeoutMs.get(session.settings), "spotlight");
+		if (this.ranker === "judge") return judgeScorerFor(session, cfgSpotlightTimeoutMs.get(session.settings));
 		if (!this.client) throw new Error("spotlight: no client to rank with");
 		return new RecordingScorer(this.client, this.thinking);
 	}

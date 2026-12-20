@@ -8,9 +8,6 @@ import type { CallContext, Scorer, ScorerUsage, SpotlightThinking } from "./type
 /** The score-free coin's scorer: answers null without asking Spotlight, so the no-score rules decide the cut. */
 export const SCORE_FREE_SCORER: Scorer = { scoreFree: true, score: async () => null };
 
-/** Re-exported for callers that keep the scoring surface next to its implementation. */
-export type { ScorerUsage } from "./types";
-
 /** Ranks each set of items together so scores are comparable, and records usage for the tool result. */
 export class RecordingScorer implements Scorer {
 	readonly usage: ScorerUsage = { calls: 0, failures: 0, ms: 0, tokens: 0, costUsd: 0 };

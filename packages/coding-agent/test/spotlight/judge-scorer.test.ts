@@ -254,6 +254,15 @@ describe("judge scorer", () => {
 		expect(scorer.usage.failureCauses).toEqual({ no_judge: 1 });
 	});
 
+	it("keeps a provider error that quotes the missing-judge text a provider failure", async () => {
+		const { judge } = fakeJudge(() => {
+			throw new Error("upstream 503: no judge model available in region");
+		});
+		const scorer = new JudgeScorer(judge, 5_000);
+		expect(await scorer.score(["a"], context())).toBeNull();
+		expect(scorer.usage.failureCauses).toEqual({ provider: 1 });
+	});
+
 	it("answers nothing when there is nothing to rank", async () => {
 		const { judge, requests } = fakeJudge(() => 0.5);
 		expect(await new JudgeScorer(judge, 5_000).score([], context())).toEqual([]);

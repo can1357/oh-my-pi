@@ -14,7 +14,7 @@ import { mapWithConcurrencyLimit } from "../task/parallel";
 import { chunks } from "../tools/jfind/cascade";
 import type { Request } from "../tools/jfind/questions";
 import type { ModelRegistry } from "../config/model-registry";
-import { journalJudgmentUsage, resolveJudge } from "../judgment";
+import { journalJudgmentUsage, NoJudgeError, resolveJudge } from "../judgment";
 import { sharedJudgmentCache } from "../judgment/cache";
 import type { CostGateApi } from "../session/cost-gate";
 import type { ModelUsageLedger } from "../session/model-usage-journal";
@@ -120,7 +120,8 @@ export class JudgeScorer implements Scorer {
 				budget,
 			);
 			if (aborted) throw budget.reason;
-			return (results as number[][]).flat();
+			// Not aborted, so every batch ran and none is undefined.
+			return results.filter((batch): batch is number[] => batch !== undefined).flat();
 		} catch (error) {
 			this.#fail(causeOf(error, budget, signal), error);
 			// The caller's own cancellation is not a ranking failure: let it end the tool call.
@@ -188,15 +189,15 @@ function causeOf(error: unknown, deadline: AbortSignal, signal?: AbortSignal): s
 	if (error instanceof AIError.ConfigurationError) return "refused";
 	if (signal?.aborted) return "cancelled";
 	// A session can hold a registry and still have a `judge` role that resolves no candidate; the chain says so.
-	if (error instanceof Error && error.message.includes("no judge model available")) return "no_judge";
+	if (error instanceof NoJudgeError) return "no_judge";
 	return "provider";
 }
 
 /**
- * The judge this session ranks with, or undefined when the `judge` role has no native candidate (or the session has
- * no model registry): shaping then falls back to its unranked rules rather than reporting a score-free result.
+ * The judge this session ranks shaped output with. A session without a model registry, or whose `judge` role resolves
+ * no candidate, still gets one: its rankings fail as `no_judge`, and shaping falls back to its unranked rules.
  */
-export function judgeScorerFor(session: SpotlightScorerSession, budgetMs: number, purpose = "spotlight"): JudgeScorer {
+export function judgeScorerFor(session: SpotlightScorerSession, budgetMs: number): JudgeScorer {
 	const registry = session.modelRegistry;
 	if (!registry) return new JudgeScorer(undefined, budgetMs);
 	// No up-front candidate check: a `judge` role may name a prompted chat model as well as a native judgment API, and
@@ -209,7 +210,7 @@ export function judgeScorerFor(session: SpotlightScorerSession, budgetMs: number
 			registry,
 			sessionModel,
 			sessionId: session.getSessionId?.() ?? undefined,
-			purpose,
+			purpose: "spotlight",
 			onUsage: journalJudgmentUsage(session.sessionManager),
 			telemetry: session.getTelemetry?.(),
 			costGate: session.costGate,

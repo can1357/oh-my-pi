@@ -594,6 +594,14 @@ export async function judgeNatively<Q extends Questions>(
 	}, options);
 }
 
+/** The `judge` role resolved no candidate at all, as opposed to candidates that were tried and failed. */
+export class NoJudgeError extends Error {
+	constructor() {
+		super("judgment: no judge model available");
+		this.name = "NoJudgeError";
+	}
+}
+
 /**
  * Judge facade that falls through the live `judge` role chain. `withCandidate`
  * lets a caller choose candidate-specific questions while retaining the exact
@@ -780,7 +788,7 @@ export class ChainJudge implements Judge {
 				throw new Error("judgment: no judge candidate answers box questions");
 			}
 			if (requiresImages) throw new Error("judgment: no compatible judge candidate supports images");
-			throw new Error("judgment: no judge model available");
+			throw new NoJudgeError();
 		}
 		throw new Error(`judgment: every judge candidate failed: ${lastFailure ?? lastUnavailable ?? "unknown error"}`);
 	}
