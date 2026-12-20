@@ -182,6 +182,7 @@ Each provider search transport receives a hard timeout from `providers.webSearch
    - **OpenRouter** — `packages/coding-agent/src/web/search/providers/openrouter.ts`
       - Availability: credentials for the selected model provider.
       - Querying: POST `<model.baseUrl>/chat/completions` with `plugins: [{ id: "web", max_results }]`. `num_search_results` sets `max_results` (default `5`); `limit`, `recency`, `max_tokens`, and `temperature` are not used.
+      - Uses omp's OpenRouter app headers unless overridden by configured headers. Response caching is opt-in. `compat.extraBody.provider` replaces the entire `compat.openRouterRouting` object. Web search ignores all other `extraBody` fields.
       - Parses answer and URL-citation annotations into sources/citations. Grounded responses without sources/citations are rejected by the orchestrator.
    - **xAI** — `packages/coding-agent/src/web/search/providers/xai.ts`
       - Availability: credentials for the selected model's provider (`xai`, `xai-oauth`, or a compatible host). The role candidate chooses the provider; this adapter does not independently prefer OAuth over API-key models.
