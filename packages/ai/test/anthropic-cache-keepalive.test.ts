@@ -194,6 +194,42 @@ describe("Anthropic cache keepalive", () => {
 		expect(touchedSessions).toEqual(["req_2"]);
 	});
 
+	it("closing a state leaves the sender another state armed later for the same session running", async () => {
+		vi.useFakeTimers();
+		const touched: string[] = [];
+		let requestNumber = 0;
+		const fetch: FetchImpl = async (input, init) => {
+			if (String(input).endsWith("/v1/messages/cache_touch")) {
+				const { request_id: requestId } = JSON.parse(requestBodyText(init) ?? "{}") as { request_id: string };
+				touched.push(requestId);
+				return new Response("{}", { status: 200 });
+			}
+			return reply({ "request-id": `req_${++requestNumber}`, "anthropic-cache-keepalive": "active" });
+		};
+		// Separate state maps sharing one session ID, as the auth gateway keeps one per model.
+		const olderStates = new Map<string, ProviderSessionState>();
+		const newerStates = new Map<string, ProviderSessionState>();
+		for (const providerSessionState of [olderStates, newerStates]) {
+			await streamAnthropic(MODEL, CONTEXT, {
+				apiKey: "test-token",
+				isOAuth: true,
+				sessionId: "sess-shared",
+				anthropicCacheKeepalive: true,
+				providerSessionState,
+				fetch,
+			}).result();
+		}
+
+		for (const state of olderStates.values()) state.close();
+		expect(claudeCacheKeepaliveHeldUntil("sess-shared", "req_2")).toBeDefined();
+		vi.advanceTimersByTime(30_000);
+		await settle();
+		expect(touched).toEqual(["req_2"]);
+
+		for (const state of newerStates.values()) state.close();
+		expect(claudeCacheKeepaliveHeldUntil("sess-shared", "req_2")).toBeUndefined();
+	});
+
 	it("settles keepalive on mid-stream errors so 404 responses stop the sender", async () => {
 		vi.useFakeTimers();
 		let touchCount = 0;

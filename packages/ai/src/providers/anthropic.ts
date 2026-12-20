@@ -357,8 +357,8 @@ type AnthropicProviderSessionState = ProviderSessionState & { [K in (typeof LEAR
 	threads: AnthropicThreadChains;
 	/** `anthropic-beta` values the endpoint refused for this credential: withheld from every request. */
 	rejectedBetas: Set<string>;
-	/** Routing session IDs with a cache-keepalive sender armed through this state. */
-	keepaliveSessions: Set<string>;
+	/** Routing session ID → request ID of the cache-keepalive sender armed through this state. */
+	keepaliveSessions: Map<string, string>;
 	/**
 	 * Whether a request crossed the many-image threshold: the tighter cap then stays for the session so
 	 * images already sent capped never grow back (the first re-encode is reported as the `image-cap` latch).
@@ -373,7 +373,7 @@ function createAnthropicProviderSessionState(): AnthropicProviderSessionState {
 		reportedPrefixDroppedThinking: new Set(),
 		threads: new Map(),
 		rejectedBetas: new Set(),
-		keepaliveSessions: new Set(),
+		keepaliveSessions: new Map(),
 		manyImageCapEngaged: false,
 		releaseSession: sessionId => {
 			state.threads.delete(sessionId);
@@ -386,7 +386,8 @@ function createAnthropicProviderSessionState(): AnthropicProviderSessionState {
 			state.reportedPrefixDroppedThinking.clear();
 			state.threads.clear();
 			state.rejectedBetas.clear();
-			for (const sessionId of state.keepaliveSessions) stopClaudeCacheKeepalive(sessionId);
+			// Another state sharing the session ID may have armed a newer sender since: leave that one running.
+			for (const [sessionId, requestId] of state.keepaliveSessions) stopClaudeCacheKeepalive(sessionId, requestId);
 			state.keepaliveSessions.clear();
 			state.manyImageCapEngaged = false;
 		},
@@ -452,7 +453,7 @@ function getAnthropicProviderSessionState(
 		existing.cacheControlOptionsUnsupported ??= false;
 		existing.threads ??= new Map();
 		existing.rejectedBetas ??= new Set();
-		existing.keepaliveSessions ??= new Set();
+		existing.keepaliveSessions ??= new Map();
 		existing.manyImageCapEngaged ??= false;
 	} else {
 		store.set(key, state);
@@ -1692,6 +1693,8 @@ const streamAnthropicOnce = (
 			const rejectedBetas = providerSessionState?.rejectedBetas ?? new Set<string>();
 			// The request advertised the cache-keepalive beta.
 			let cacheKeepalive = false;
+			// A main OAuth turn that opted in: it arms keepalive when eligible and otherwise stops the session's sender.
+			let keepaliveMainTurn = false;
 			const stopKeepalive = (sessionId: string): void => {
 				providerSessionState?.keepaliveSessions.delete(sessionId);
 				stopClaudeCacheKeepalive(sessionId);
@@ -1782,12 +1785,14 @@ const streamAnthropicOnce = (
 						})
 					: undefined;
 				// Claude Code keeps only subscriber 1-hour caches alive, per session.
-				cacheKeepalive =
+				keepaliveMainTurn =
 					options?.anthropicCacheKeepalive === true &&
 					options.sessionId !== undefined &&
 					claudeCodeTurn?.requestClass === "main" &&
+					!options.prewarm;
+				cacheKeepalive =
+					keepaliveMainTurn &&
 					extendedCacheTtl &&
-					!options.prewarm &&
 					isOfficialAnthropicApiUrl(baseUrl) &&
 					isClaudeCacheKeepaliveAvailable();
 				clientArgs = {
@@ -2246,10 +2251,7 @@ const streamAnthropicOnce = (
 				if (
 					!cacheKeepalive &&
 					options?.sessionId &&
-					(options.anthropicCacheKeepalive === false ||
-						(options.anthropicCacheKeepalive === true &&
-							claudeCodeTurn?.requestClass === "main" &&
-							!options.prewarm))
+					(options.anthropicCacheKeepalive === false || keepaliveMainTurn)
 				) {
 					stopKeepalive(options.sessionId);
 				}
@@ -2283,6 +2285,8 @@ const streamAnthropicOnce = (
 				};
 				let capture: AnthropicRefusalCapture | undefined;
 				let streamedReplayUnsafeContent = false;
+				// Settled however the attempt ends, so an errored or aborted stream cannot keep its record open.
+				let armedKeepalive: { sessionId: string; requestId: string } | undefined;
 
 				try {
 					let requestTimeout: NodeJS.Timeout | undefined;
@@ -2307,7 +2311,6 @@ const streamAnthropicOnce = (
 					}
 					const { response, requestId } = streamResponse;
 					capture = streamResponse.capture;
-					let armedKeepalive: { sessionId: string; requestId: string } | undefined;
 					// A live keepalive record replaces the session's last; any other answer ends it.
 					if (cacheKeepalive && options?.sessionId) {
 						const keepaliveSession = options.sessionId;
@@ -2317,7 +2320,7 @@ const streamAnthropicOnce = (
 							response.headers.get(CACHE_KEEPALIVE_HEADER) === "active"
 						) {
 							const touchClient = client;
-							providerSessionState?.keepaliveSessions.add(keepaliveSession);
+							providerSessionState?.keepaliveSessions.set(keepaliveSession, requestId);
 							armClaudeCacheKeepalive(keepaliveSession, requestId, signal =>
 								touchClient.post(
 									CACHE_TOUCH_PATH,
@@ -2330,420 +2333,398 @@ const streamAnthropicOnce = (
 							stopKeepalive(keepaliveSession);
 						}
 					}
-					try {
-						output.requestId = requestId ?? undefined;
-						await notifyProviderResponse(options, response, sourceModel, requestId);
-						if (slowMode) {
-							const slowSignal = parseAnthropicSlowModeHeaders(response.headers);
-							if (slowSignal) slowMode.observe(slowSignal, slowLane);
+					output.requestId = requestId ?? undefined;
+					await notifyProviderResponse(options, response, sourceModel, requestId);
+					if (slowMode) {
+						const slowSignal = parseAnthropicSlowModeHeaders(response.headers);
+						if (slowSignal) slowMode.observe(slowSignal, slowLane);
+					}
+					let sawEvent = false;
+					let sawMessageStart = false;
+					let sawTerminalEnvelope = false;
+					let sawMessageStop = false;
+					let messageStopAtMs: number | undefined;
+					// After a duplicate message_start splices a second envelope onto the
+					// stream, closed indexes refuse to reopen so replayed content cannot duplicate.
+					let sawSplicedEnvelope = false;
+					const closedBlockIndexes = new Set<number>();
+					const openBlocks = new Map<
+						number,
+						{
+							contentIndex: number;
+							/** True once a native signature_delta arrived; a block-start signature is only a fallback. */
+							signatureDeltaStarted?: boolean;
+							kind: OpenBlockKind;
 						}
-						let sawEvent = false;
-						let sawMessageStart = false;
-						let sawTerminalEnvelope = false;
-						let sawMessageStop = false;
-						let messageStopAtMs: number | undefined;
-						// After a duplicate message_start splices a second envelope onto the
-						// stream, closed indexes refuse to reopen so replayed content cannot duplicate.
-						let sawSplicedEnvelope = false;
-						const closedBlockIndexes = new Set<number>();
-						const openBlocks = new Map<
-							number,
-							{
-								contentIndex: number;
-								/** True once a native signature_delta arrived; a block-start signature is only a fallback. */
-								signatureDeltaStarted?: boolean;
-								kind: OpenBlockKind;
+					>();
+					const openBlock = (index: number, kind: OpenBlockKind, block?: Block): number => {
+						if (block) output.content.push(block);
+						if (block && kind !== "fallback") streamedReplayUnsafeContent = true;
+						const contentIndex = block ? output.content.length - 1 : -1;
+						openBlocks.set(index, { contentIndex, kind });
+						return contentIndex;
+					};
+					// A compaction block is complete at content_block_start; held until the stop reason confirms it.
+					let compactionPayload: AnthropicCompactionPayload | undefined;
+
+					// Pings count as progress only after a real event and within a bounded window (#4900).
+					let sawNonPingEvent = false;
+					let lastNonPingProgressAtMs = 0;
+					const pingProgressCapMs =
+						idleTimeoutMs !== undefined && idleTimeoutMs > 0
+							? idleTimeoutMs * PING_PROGRESS_MAX_IDLE_MULTIPLIER
+							: undefined;
+					const timedAnthropicStream = iterateWithIdleTimeout(streamResponse.events, {
+						idleTimeoutMs,
+						firstItemTimeoutMs: firstEventTimeoutMs,
+						errorMessage: idleTimeoutAbortError.message,
+						firstItemErrorMessage: firstEventTimeoutAbortError.message,
+						onIdle: () => activeAbortTracker.abortLocally(idleTimeoutAbortError),
+						onFirstItemTimeout: () => activeAbortTracker.abortLocally(firstEventTimeoutAbortError),
+						abortSignal: options?.signal,
+						isProgressItem: item => {
+							const event = item as AnthropicStreamEvent;
+							if (isEmptyContentDelta(event)) return false;
+							if (event.type === "ping") {
+								if (!sawNonPingEvent) return false;
+								if (pingProgressCapMs === undefined) return true;
+								return Date.now() - lastNonPingProgressAtMs < pingProgressCapMs;
 							}
-						>();
-						const openBlock = (index: number, kind: OpenBlockKind, block?: Block): number => {
-							if (block) output.content.push(block);
-							if (block && kind !== "fallback") streamedReplayUnsafeContent = true;
-							const contentIndex = block ? output.content.length - 1 : -1;
-							openBlocks.set(index, { contentIndex, kind });
-							return contentIndex;
-						};
-						// A compaction block is complete at content_block_start; held until the stop reason confirms it.
-						let compactionPayload: AnthropicCompactionPayload | undefined;
+							sawNonPingEvent = true;
+							lastNonPingProgressAtMs = Date.now();
+							return true;
+						},
+					});
+					const drainRequestAbortController = activeAbortTracker.requestAbortController;
+					const drainedAnthropicStream = iterateWithTerminalGrace(timedAnthropicStream, {
+						finishedAtMs: () => messageStopAtMs,
+						graceMs: ANTHROPIC_POST_STOP_GRACE_MS,
+						// A bare abort sets no local reason, so the completed turn is not an error.
+						onGraceEnd: () => drainRequestAbortController.abort(),
+						awaitDrainOnReturn: options?.waitForTerminalDrain,
+					});
+					for await (const event of drainedAnthropicStream) {
+						sawEvent = true;
 
-						// Pings count as progress only after a real event and within a bounded window (#4900).
-						let sawNonPingEvent = false;
-						let lastNonPingProgressAtMs = 0;
-						const pingProgressCapMs =
-							idleTimeoutMs !== undefined && idleTimeoutMs > 0
-								? idleTimeoutMs * PING_PROGRESS_MAX_IDLE_MULTIPLIER
-								: undefined;
-						const timedAnthropicStream = iterateWithIdleTimeout(streamResponse.events, {
-							idleTimeoutMs,
-							firstItemTimeoutMs: firstEventTimeoutMs,
-							errorMessage: idleTimeoutAbortError.message,
-							firstItemErrorMessage: firstEventTimeoutAbortError.message,
-							onIdle: () => activeAbortTracker.abortLocally(idleTimeoutAbortError),
-							onFirstItemTimeout: () => activeAbortTracker.abortLocally(firstEventTimeoutAbortError),
-							abortSignal: options?.signal,
-							isProgressItem: item => {
-								const event = item as AnthropicStreamEvent;
-								if (isEmptyContentDelta(event)) return false;
-								if (event.type === "ping") {
-									if (!sawNonPingEvent) return false;
-									if (pingProgressCapMs === undefined) return true;
-									return Date.now() - lastNonPingProgressAtMs < pingProgressCapMs;
-								}
-								sawNonPingEvent = true;
-								lastNonPingProgressAtMs = Date.now();
-								return true;
-							},
-						});
-						const drainRequestAbortController = activeAbortTracker.requestAbortController;
-						const drainedAnthropicStream = iterateWithTerminalGrace(timedAnthropicStream, {
-							finishedAtMs: () => messageStopAtMs,
-							graceMs: ANTHROPIC_POST_STOP_GRACE_MS,
-							// A bare abort sets no local reason, so the completed turn is not an error.
-							onGraceEnd: () => drainRequestAbortController.abort(),
-							awaitDrainOnReturn: options?.waitForTerminalDrain,
-						});
-						for await (const event of drainedAnthropicStream) {
-							sawEvent = true;
-
-							if (event.type === "message_start") {
-								if (sawMessageStart) {
-									// A transparent reconnect spliced a fresh envelope onto the stream:
-									// keep the original message; replayed blocks are dropped below.
-									reportAnthropicEnvelopeAnomaly("duplicate message_start event");
-									sawSplicedEnvelope = true;
-									continue;
-								}
-								sawMessageStart = true;
-								const startMessage = event.message;
-								if (startMessage?.id) output.responseId = startMessage.id;
-								applyReportedInputTransformations(
-									output,
-									startMessage?.input_transformations,
-									seenInputTransformations,
-									params,
-									providerSessionState,
-								);
-								if (startMessage?.usage) {
-									setAnthropicUsageCounts(output.usage, startMessage.usage);
-									applyWireUsage(startMessage.usage);
-								} else {
-									reportAnthropicEnvelopeAnomaly("message_start missing usage");
-								}
+						if (event.type === "message_start") {
+							if (sawMessageStart) {
+								// A transparent reconnect spliced a fresh envelope onto the stream:
+								// keep the original message; replayed blocks are dropped below.
+								reportAnthropicEnvelopeAnomaly("duplicate message_start event");
+								sawSplicedEnvelope = true;
 								continue;
 							}
-							if (!sawMessageStart) {
-								if (
-									typeof event.type === "string" &&
-									(event.type === "ping" || !ANTHROPIC_MESSAGE_EVENTS.has(event.type))
-								) {
+							sawMessageStart = true;
+							const startMessage = event.message;
+							if (startMessage?.id) output.responseId = startMessage.id;
+							applyReportedInputTransformations(
+								output,
+								startMessage?.input_transformations,
+								seenInputTransformations,
+								params,
+								providerSessionState,
+							);
+							if (startMessage?.usage) {
+								setAnthropicUsageCounts(output.usage, startMessage.usage);
+								applyWireUsage(startMessage.usage);
+							} else {
+								reportAnthropicEnvelopeAnomaly("message_start missing usage");
+							}
+							continue;
+						}
+						if (!sawMessageStart) {
+							if (
+								typeof event.type === "string" &&
+								(event.type === "ping" || !ANTHROPIC_MESSAGE_EVENTS.has(event.type))
+							) {
+								continue;
+							}
+							throw new AIError.AnthropicStreamEnvelopeError(`received ${event.type} before message_start`);
+						}
+						if (event.type === "message_stop") {
+							sawTerminalEnvelope = true;
+							sawMessageStop = true;
+							// Protocol complete even if the body stays open; the grace wrapper drains it.
+							messageStopAtMs = Date.now();
+							break;
+						}
+						if (!ANTHROPIC_MESSAGE_EVENTS.has(event.type)) continue;
+						if (sawTerminalEnvelope) {
+							// E.g. a spliced reconnect's second envelope must not overwrite the completed message.
+							reportAnthropicEnvelopeAnomaly(`received ${event.type} after terminal stop signal`);
+							continue;
+						}
+
+						if (event.type === "content_block_start") {
+							if (openBlocks.has(event.index)) {
+								reportAnthropicEnvelopeAnomaly(`duplicate content_block_start index ${event.index}`);
+								continue;
+							}
+							if (sawSplicedEnvelope && closedBlockIndexes.has(event.index)) {
+								reportAnthropicEnvelopeAnomaly(
+									`replayed content_block_start index ${event.index} after duplicate message_start`,
+								);
+								openBlock(event.index, "ignored");
+								continue;
+							}
+							const contentBlock = event.content_block;
+							if (!contentBlock?.type) {
+								reportAnthropicEnvelopeAnomaly("content_block_start missing content_block payload");
+								continue;
+							}
+							if (!firstTokenTime) firstTokenTime = performance.now();
+							const blockIndex = { [kStreamingBlockIndex]: event.index };
+							if (contentBlock.type === "fallback") {
+								// Persisted even without the opt-in (a gateway can opt in for the
+								// client): replay needs it to tell the two models' reasoning apart.
+								const fallback = parseAnthropicFallbackWireBlock(contentBlock);
+								if (!fallback) {
+									reportAnthropicEnvelopeAnomaly("fallback content_block missing model refs");
+									openBlock(event.index, "ignored");
 									continue;
 								}
-								throw new AIError.AnthropicStreamEnvelopeError(`received ${event.type} before message_start`);
+								openBlock(event.index, "fallback", { ...fallback, ...blockIndex });
+								// Adopt the served id at once so pricing downstream sees it.
+								if (serverSideFallback) output.model = fallback.to.model;
+							} else if (contentBlock.type === "text") {
+								const contentIndex = openBlock(event.index, "text", { type: "text", text: "", ...blockIndex });
+								stream.push({ type: "text_start", contentIndex, partial: output });
+							} else if (contentBlock.type === "thinking") {
+								const thinking = contentBlock.thinking ?? "";
+								const contentIndex = openBlock(event.index, "thinking", {
+									type: "thinking",
+									thinking,
+									thinkingSignature: typeof contentBlock.signature === "string" ? contentBlock.signature : "",
+									...blockIndex,
+								});
+								stream.push({ type: "thinking_start", contentIndex, partial: output });
+								if (thinking)
+									stream.push({ type: "thinking_delta", contentIndex, delta: thinking, partial: output });
+							} else if (contentBlock.type === "redacted_thinking") {
+								openBlock(event.index, "redactedThinking", {
+									type: "redactedThinking",
+									data: contentBlock.data,
+									...blockIndex,
+								});
+							} else if (
+								isAnthropicServerToolHistoryBlock(contentBlock) &&
+								(umansGatewayWebSearchHeader === undefined ||
+									(contentBlock.type === "server_tool_use"
+										? contentBlock.name !== "web_search"
+										: contentBlock.type !== "web_search_tool_result"))
+							) {
+								openBlock(event.index, "anthropicServerTool", {
+									type: "anthropicServerTool",
+									block: { ...contentBlock },
+									[kStreamingPartialJson]: "",
+									...blockIndex,
+								});
+							} else if (contentBlock.type === "tool_use") {
+								const contentIndex = openBlock(event.index, "toolCall", {
+									type: "toolCall",
+									id: contentBlock.id,
+									name:
+										isOAuthToken || model.compat.escapeBuiltinToolNames
+											? stripClaudeToolPrefix(contentBlock.name)
+											: contentBlock.name,
+									arguments: contentBlock.input ?? {},
+									[kStreamingPartialJson]: "",
+									...blockIndex,
+								});
+								pushToolCallEvent({ type: "toolcall_start", contentIndex, partial: output });
+							} else if (contentBlock.type === "compaction") {
+								compactionPayload = parseAnthropicCompactionBlock(contentBlock, sourceModel.provider);
+								openBlock(event.index, "compaction");
+							} else {
+								openBlock(event.index, "ignored");
 							}
-							if (event.type === "message_stop") {
+						} else if (event.type === "content_block_delta") {
+							const open = openBlocks.get(event.index);
+							if (!open) {
+								reportAnthropicEnvelopeAnomaly(
+									`received content_block_delta for unopened index ${event.index}`,
+								);
+								continue;
+							}
+							if (open.kind === "ignored") continue;
+							const delta = event.delta;
+							if (!delta?.type) {
+								reportAnthropicEnvelopeAnomaly("content_block_delta missing delta payload");
+								continue;
+							}
+							const block = blocks[open.contentIndex];
+							const contentIndex = open.contentIndex;
+							if (delta.type === "text_delta") {
+								if (block?.type !== "text") {
+									reportAnthropicEnvelopeAnomaly(`received text_delta for ${open.kind} block`);
+									continue;
+								}
+								streamedReplayUnsafeContent = true;
+								block.text += delta.text;
+								stream.push({ type: "text_delta", contentIndex, delta: delta.text, partial: output });
+							} else if (delta.type === "thinking_delta") {
+								if (block?.type !== "thinking") {
+									reportAnthropicEnvelopeAnomaly(`received thinking_delta for ${open.kind} block`);
+									continue;
+								}
+								streamedReplayUnsafeContent = true;
+								block.thinking += delta.thinking;
+								stream.push({ type: "thinking_delta", contentIndex, delta: delta.thinking, partial: output });
+							} else if (delta.type === "input_json_delta") {
+								if (block?.type === "anthropicServerTool" && block.block.type === "server_tool_use") {
+									block[kStreamingPartialJson] = (block[kStreamingPartialJson] ?? "") + delta.partial_json;
+									continue;
+								}
+								if (block?.type !== "toolCall") {
+									reportAnthropicEnvelopeAnomaly(`received input_json_delta for ${open.kind} block`);
+									continue;
+								}
+								streamedReplayUnsafeContent = true;
+								block[kStreamingPartialJson] += delta.partial_json;
+								const throttled = parseStreamingJsonThrottled(
+									block[kStreamingPartialJson],
+									block[kStreamingLastParseLen] ?? 0,
+								);
+								if (throttled) {
+									block.arguments = throttled.value;
+									block[kStreamingLastParseLen] = throttled.parsedLen;
+								}
+								pushToolCallEvent({
+									type: "toolcall_delta",
+									contentIndex,
+									delta: delta.partial_json,
+									partial: output,
+								});
+							} else if (delta.type === "signature_delta") {
+								if (block?.type !== "thinking") {
+									reportAnthropicEnvelopeAnomaly(`received signature_delta for ${open.kind} block`);
+									continue;
+								}
+								streamedReplayUnsafeContent = true;
+								// A block-start signature (some compatible endpoints) is a fallback
+								// the first native delta replaces, not a prefix of it.
+								block.thinkingSignature = open.signatureDeltaStarted
+									? `${block.thinkingSignature ?? ""}${delta.signature}`
+									: delta.signature;
+								open.signatureDeltaStarted = true;
+							}
+						} else if (event.type === "content_block_stop") {
+							const open = openBlocks.get(event.index);
+							if (!open) {
+								reportAnthropicEnvelopeAnomaly(`received content_block_stop for unopened index ${event.index}`);
+								continue;
+							}
+							openBlocks.delete(event.index);
+							if (open.kind === "ignored") continue;
+							const block = blocks[open.contentIndex];
+							if (open.kind !== "compaction" && (!block || block.type !== open.kind)) {
+								reportAnthropicEnvelopeAnomaly(`content_block_stop kind mismatch for index ${event.index}`);
+								continue;
+							}
+							closedBlockIndexes.add(event.index);
+							if (block) finalizeStreamBlock(block, open.contentIndex);
+						} else if (event.type === "message_delta") {
+							// Copilot reports the per-request charge as a top-level `copilot_usage` field.
+							if (resolveCatalogPolicy(model).reportsAiu === true) applyCopilotUsageFrame(output.usage, event);
+							const delta = event.delta;
+							applyReportedInputTransformations(
+								output,
+								event.input_transformations,
+								seenInputTransformations,
+								params,
+								providerSessionState,
+								true,
+							);
+							const rawStopReason = delta?.stop_reason;
+							if (rawStopReason) {
+								output.stopReason = mapStopReason(rawStopReason);
 								sawTerminalEnvelope = true;
-								sawMessageStop = true;
-								// Protocol complete even if the body stays open; the grace wrapper drains it.
-								messageStopAtMs = Date.now();
-								break;
-							}
-							if (!ANTHROPIC_MESSAGE_EVENTS.has(event.type)) continue;
-							if (sawTerminalEnvelope) {
-								// E.g. a spliced reconnect's second envelope must not overwrite the completed message.
-								reportAnthropicEnvelopeAnomaly(`received ${event.type} after terminal stop signal`);
-								continue;
-							}
-
-							if (event.type === "content_block_start") {
-								if (openBlocks.has(event.index)) {
-									reportAnthropicEnvelopeAnomaly(`duplicate content_block_start index ${event.index}`);
-									continue;
-								}
-								if (sawSplicedEnvelope && closedBlockIndexes.has(event.index)) {
-									reportAnthropicEnvelopeAnomaly(
-										`replayed content_block_start index ${event.index} after duplicate message_start`,
-									);
-									openBlock(event.index, "ignored");
-									continue;
-								}
-								const contentBlock = event.content_block;
-								if (!contentBlock?.type) {
-									reportAnthropicEnvelopeAnomaly("content_block_start missing content_block payload");
-									continue;
-								}
-								if (!firstTokenTime) firstTokenTime = performance.now();
-								const blockIndex = { [kStreamingBlockIndex]: event.index };
-								if (contentBlock.type === "fallback") {
-									// Persisted even without the opt-in (a gateway can opt in for the
-									// client): replay needs it to tell the two models' reasoning apart.
-									const fallback = parseAnthropicFallbackWireBlock(contentBlock);
-									if (!fallback) {
-										reportAnthropicEnvelopeAnomaly("fallback content_block missing model refs");
-										openBlock(event.index, "ignored");
-										continue;
-									}
-									openBlock(event.index, "fallback", { ...fallback, ...blockIndex });
-									// Adopt the served id at once so pricing downstream sees it.
-									if (serverSideFallback) output.model = fallback.to.model;
-								} else if (contentBlock.type === "text") {
-									const contentIndex = openBlock(event.index, "text", {
-										type: "text",
-										text: "",
-										...blockIndex,
-									});
-									stream.push({ type: "text_start", contentIndex, partial: output });
-								} else if (contentBlock.type === "thinking") {
-									const thinking = contentBlock.thinking ?? "";
-									const contentIndex = openBlock(event.index, "thinking", {
-										type: "thinking",
-										thinking,
-										thinkingSignature:
-											typeof contentBlock.signature === "string" ? contentBlock.signature : "",
-										...blockIndex,
-									});
-									stream.push({ type: "thinking_start", contentIndex, partial: output });
-									if (thinking)
-										stream.push({ type: "thinking_delta", contentIndex, delta: thinking, partial: output });
-								} else if (contentBlock.type === "redacted_thinking") {
-									openBlock(event.index, "redactedThinking", {
-										type: "redactedThinking",
-										data: contentBlock.data,
-										...blockIndex,
-									});
-								} else if (
-									isAnthropicServerToolHistoryBlock(contentBlock) &&
-									(umansGatewayWebSearchHeader === undefined ||
-										(contentBlock.type === "server_tool_use"
-											? contentBlock.name !== "web_search"
-											: contentBlock.type !== "web_search_tool_result"))
-								) {
-									openBlock(event.index, "anthropicServerTool", {
-										type: "anthropicServerTool",
-										block: { ...contentBlock },
-										[kStreamingPartialJson]: "",
-										...blockIndex,
-									});
-								} else if (contentBlock.type === "tool_use") {
-									const contentIndex = openBlock(event.index, "toolCall", {
-										type: "toolCall",
-										id: contentBlock.id,
-										name:
-											isOAuthToken || model.compat.escapeBuiltinToolNames
-												? stripClaudeToolPrefix(contentBlock.name)
-												: contentBlock.name,
-										arguments: contentBlock.input ?? {},
-										[kStreamingPartialJson]: "",
-										...blockIndex,
-									});
-									pushToolCallEvent({ type: "toolcall_start", contentIndex, partial: output });
-								} else if (contentBlock.type === "compaction") {
-									compactionPayload = parseAnthropicCompactionBlock(contentBlock, sourceModel.provider);
-									openBlock(event.index, "compaction");
-								} else {
-									openBlock(event.index, "ignored");
-								}
-							} else if (event.type === "content_block_delta") {
-								const open = openBlocks.get(event.index);
-								if (!open) {
-									reportAnthropicEnvelopeAnomaly(
-										`received content_block_delta for unopened index ${event.index}`,
-									);
-									continue;
-								}
-								if (open.kind === "ignored") continue;
-								const delta = event.delta;
-								if (!delta?.type) {
-									reportAnthropicEnvelopeAnomaly("content_block_delta missing delta payload");
-									continue;
-								}
-								const block = blocks[open.contentIndex];
-								const contentIndex = open.contentIndex;
-								if (delta.type === "text_delta") {
-									if (block?.type !== "text") {
-										reportAnthropicEnvelopeAnomaly(`received text_delta for ${open.kind} block`);
-										continue;
-									}
-									streamedReplayUnsafeContent = true;
-									block.text += delta.text;
-									stream.push({ type: "text_delta", contentIndex, delta: delta.text, partial: output });
-								} else if (delta.type === "thinking_delta") {
-									if (block?.type !== "thinking") {
-										reportAnthropicEnvelopeAnomaly(`received thinking_delta for ${open.kind} block`);
-										continue;
-									}
-									streamedReplayUnsafeContent = true;
-									block.thinking += delta.thinking;
-									stream.push({
-										type: "thinking_delta",
-										contentIndex,
-										delta: delta.thinking,
-										partial: output,
-									});
-								} else if (delta.type === "input_json_delta") {
-									if (block?.type === "anthropicServerTool" && block.block.type === "server_tool_use") {
-										block[kStreamingPartialJson] = (block[kStreamingPartialJson] ?? "") + delta.partial_json;
-										continue;
-									}
-									if (block?.type !== "toolCall") {
-										reportAnthropicEnvelopeAnomaly(`received input_json_delta for ${open.kind} block`);
-										continue;
-									}
-									streamedReplayUnsafeContent = true;
-									block[kStreamingPartialJson] += delta.partial_json;
-									const throttled = parseStreamingJsonThrottled(
-										block[kStreamingPartialJson],
-										block[kStreamingLastParseLen] ?? 0,
-									);
-									if (throttled) {
-										block.arguments = throttled.value;
-										block[kStreamingLastParseLen] = throttled.parsedLen;
-									}
-									pushToolCallEvent({
-										type: "toolcall_delta",
-										contentIndex,
-										delta: delta.partial_json,
-										partial: output,
-									});
-								} else if (delta.type === "signature_delta") {
-									if (block?.type !== "thinking") {
-										reportAnthropicEnvelopeAnomaly(`received signature_delta for ${open.kind} block`);
-										continue;
-									}
-									streamedReplayUnsafeContent = true;
-									// A block-start signature (some compatible endpoints) is a fallback
-									// the first native delta replaces, not a prefix of it.
-									block.thinkingSignature = open.signatureDeltaStarted
-										? `${block.thinkingSignature ?? ""}${delta.signature}`
-										: delta.signature;
-									open.signatureDeltaStarted = true;
-								}
-							} else if (event.type === "content_block_stop") {
-								const open = openBlocks.get(event.index);
-								if (!open) {
-									reportAnthropicEnvelopeAnomaly(
-										`received content_block_stop for unopened index ${event.index}`,
-									);
-									continue;
-								}
-								openBlocks.delete(event.index);
-								if (open.kind === "ignored") continue;
-								const block = blocks[open.contentIndex];
-								if (open.kind !== "compaction" && (!block || block.type !== open.kind)) {
-									reportAnthropicEnvelopeAnomaly(`content_block_stop kind mismatch for index ${event.index}`);
-									continue;
-								}
-								closedBlockIndexes.add(event.index);
-								if (block) finalizeStreamBlock(block, open.contentIndex);
-							} else if (event.type === "message_delta") {
-								// Copilot reports the per-request charge as a top-level `copilot_usage` field.
-								if (resolveCatalogPolicy(model).reportsAiu === true)
-									applyCopilotUsageFrame(output.usage, event);
-								const delta = event.delta;
-								applyReportedInputTransformations(
-									output,
-									event.input_transformations,
-									seenInputTransformations,
-									params,
-									providerSessionState,
-									true,
-								);
-								const rawStopReason = delta?.stop_reason;
-								if (rawStopReason) {
-									output.stopReason = mapStopReason(rawStopReason);
-									sawTerminalEnvelope = true;
-									// On-demand compaction ends with no ordinary assistant content.
-									if (rawStopReason === "compaction") {
-										output.stopDetails = { type: "compaction" };
-										output.providerPayload = compactionPayload;
-									}
-								}
-								if (output.stopReason === "error") {
-									const stopDetails = delta?.stop_details;
-									output.stopDetails = stopDetails ?? (rawStopReason ? { type: rawStopReason } : null);
-									if (stopDetails?.type === "refusal") {
-										const explanation = stopDetails.explanation?.trim();
-										const label = stopDetails.category ? `Refusal (${stopDetails.category})` : "Refusal";
-										output.errorMessage = explanation ? `${label}: ${explanation}` : label;
-										// Refusal turns are never written to the session, so the frozen body stays in memory.
-										if (stopDetails.fallback_credit_token) {
-											output.fallbackCreditHandle = {
-												token: stopDetails.fallback_credit_token,
-												prefillClaim: stopDetails.fallback_has_prefill_claim,
-												params: structuredClone(params),
-												betas: Array.from(requestExtraBetas),
-												betaHeader: sentBetaHeader,
-												expiresAt: Date.now() + FALLBACK_CREDIT_TTL_MS,
-												refusedContent: output.content ? structuredClone(output.content) : undefined,
-												demotedReasoningBlocks,
-											};
-										}
-										if (demotedReasoningBlocks > 0) output.demotedReasoningBlocks = demotedReasoningBlocks;
-									}
-									// An error-class stop without stop_details: surface the raw reason.
-									output.errorMessage ||=
-										rawStopReason === "refusal"
-											? "Refusal (no details provided)"
-											: rawStopReason === "sensitive"
-												? "Content flagged by safety filters"
-												: `Anthropic stream ended with stop_reason: ${rawStopReason ?? "unknown"}`;
-								}
-								const deltaUsage = event.usage;
-								if (deltaUsage) {
-									if (deltaUsage.input_tokens != null) output.usage.input = deltaUsage.input_tokens;
-									if (deltaUsage.output_tokens != null) output.usage.output = deltaUsage.output_tokens;
-									if (deltaUsage.cache_read_input_tokens != null) {
-										output.usage.cacheRead = deltaUsage.cache_read_input_tokens;
-									}
-									if (deltaUsage.cache_creation_input_tokens != null) {
-										output.usage.cacheWrite = deltaUsage.cache_creation_input_tokens;
-									}
-									applyWireUsage(deltaUsage);
+								// On-demand compaction ends with no ordinary assistant content.
+								if (rawStopReason === "compaction") {
+									output.stopDetails = { type: "compaction" };
+									output.providerPayload = compactionPayload;
 								}
 							}
-						}
-
-						const localAbortError = activeAbortTracker.getLocalAbortReason();
-						if (localAbortError) throw localAbortError;
-						if (activeAbortTracker.wasCallerAbort()) throw new AIError.AbortError();
-						if (!sawEvent || !sawMessageStart) {
-							throw new AIError.AnthropicStreamEnvelopeError("stream ended before message_start");
-						}
-						// No stop_reason and no message_stop: the connection died; fail rather than a silent truncated stop.
-						if (!sawTerminalEnvelope) {
-							throw new AIError.AnthropicStreamEnvelopeError("stream ended before message_stop");
-						}
-						// A stop_reason arrived, only the trailing frame is missing: best-effort.
-						if (!sawMessageStop) reportAnthropicEnvelopeAnomaly("stream ended before message_stop");
-						for (const [openIndex, open] of openBlocks) {
-							reportAnthropicEnvelopeAnomaly(
-								`stream ended with an unterminated ${open.kind} block at index ${openIndex}`,
-							);
-							if (open.kind === "ignored" || open.contentIndex < 0) continue;
-							const danglingBlock = blocks[open.contentIndex];
-							if (danglingBlock) finalizeStreamBlock(danglingBlock, open.contentIndex);
-						}
-						openBlocks.clear();
-
-						if (output.stopReason === "aborted" || output.stopReason === "error") {
-							const error = new AIError.ProviderResponseError(
-								output.errorMessage ?? "An unknown error occurred",
-								{
-									provider: model.provider,
-									kind: "output",
-								},
-							);
-							if (capture && output.stopDetails?.type === "refusal") {
-								pendingRefusal = { error, timeline: capture.finish() };
-								capture = undefined;
+							if (output.stopReason === "error") {
+								const stopDetails = delta?.stop_details;
+								output.stopDetails = stopDetails ?? (rawStopReason ? { type: rawStopReason } : null);
+								if (stopDetails?.type === "refusal") {
+									const explanation = stopDetails.explanation?.trim();
+									const label = stopDetails.category ? `Refusal (${stopDetails.category})` : "Refusal";
+									output.errorMessage = explanation ? `${label}: ${explanation}` : label;
+									// Refusal turns are never written to the session, so the frozen body stays in memory.
+									if (stopDetails.fallback_credit_token) {
+										output.fallbackCreditHandle = {
+											token: stopDetails.fallback_credit_token,
+											prefillClaim: stopDetails.fallback_has_prefill_claim,
+											params: structuredClone(params),
+											betas: Array.from(requestExtraBetas),
+											betaHeader: sentBetaHeader,
+											expiresAt: Date.now() + FALLBACK_CREDIT_TTL_MS,
+											refusedContent: output.content ? structuredClone(output.content) : undefined,
+											demotedReasoningBlocks,
+										};
+									}
+									if (demotedReasoningBlocks > 0) output.demotedReasoningBlocks = demotedReasoningBlocks;
+								}
+								// An error-class stop without stop_details: surface the raw reason.
+								output.errorMessage ||=
+									rawStopReason === "refusal"
+										? "Refusal (no details provided)"
+										: rawStopReason === "sensitive"
+											? "Content flagged by safety filters"
+											: `Anthropic stream ended with stop_reason: ${rawStopReason ?? "unknown"}`;
 							}
-							throw error;
-						}
-						capture?.discard();
-						break;
-					} finally {
-						if (armedKeepalive) {
-							settleClaudeCacheKeepalive(armedKeepalive.sessionId, armedKeepalive.requestId);
+							const deltaUsage = event.usage;
+							if (deltaUsage) {
+								if (deltaUsage.input_tokens != null) output.usage.input = deltaUsage.input_tokens;
+								if (deltaUsage.output_tokens != null) output.usage.output = deltaUsage.output_tokens;
+								if (deltaUsage.cache_read_input_tokens != null) {
+									output.usage.cacheRead = deltaUsage.cache_read_input_tokens;
+								}
+								if (deltaUsage.cache_creation_input_tokens != null) {
+									output.usage.cacheWrite = deltaUsage.cache_creation_input_tokens;
+								}
+								applyWireUsage(deltaUsage);
+							}
 						}
 					}
+
+					const localAbortError = activeAbortTracker.getLocalAbortReason();
+					if (localAbortError) throw localAbortError;
+					if (activeAbortTracker.wasCallerAbort()) throw new AIError.AbortError();
+					if (!sawEvent || !sawMessageStart) {
+						throw new AIError.AnthropicStreamEnvelopeError("stream ended before message_start");
+					}
+					// No stop_reason and no message_stop: the connection died; fail rather than a silent truncated stop.
+					if (!sawTerminalEnvelope) {
+						throw new AIError.AnthropicStreamEnvelopeError("stream ended before message_stop");
+					}
+					// A stop_reason arrived, only the trailing frame is missing: best-effort.
+					if (!sawMessageStop) reportAnthropicEnvelopeAnomaly("stream ended before message_stop");
+					for (const [openIndex, open] of openBlocks) {
+						reportAnthropicEnvelopeAnomaly(
+							`stream ended with an unterminated ${open.kind} block at index ${openIndex}`,
+						);
+						if (open.kind === "ignored" || open.contentIndex < 0) continue;
+						const danglingBlock = blocks[open.contentIndex];
+						if (danglingBlock) finalizeStreamBlock(danglingBlock, open.contentIndex);
+					}
+					openBlocks.clear();
+
+					if (output.stopReason === "aborted" || output.stopReason === "error") {
+						const error = new AIError.ProviderResponseError(output.errorMessage ?? "An unknown error occurred", {
+							provider: model.provider,
+							kind: "output",
+						});
+						if (capture && output.stopDetails?.type === "refusal") {
+							pendingRefusal = { error, timeline: capture.finish() };
+							capture = undefined;
+						}
+						throw error;
+					}
+					capture?.discard();
+					break;
 				} catch (streamError) {
 					capture?.discard();
 					const localAbortReason = activeAbortTracker.getLocalAbortReason();
@@ -3063,6 +3044,8 @@ const streamAnthropicOnce = (
 					});
 					await waitForRetry(options?.providerRetryWait, delayMs, options?.signal);
 					resetStreamOutputState("transient");
+				} finally {
+					if (armedKeepalive) settleClaudeCacheKeepalive(armedKeepalive.sessionId, armedKeepalive.requestId);
 				}
 			}
 			const retained = settleFallbackHandoff();

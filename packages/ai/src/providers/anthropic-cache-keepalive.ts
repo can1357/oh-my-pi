@@ -107,10 +107,10 @@ export function settleClaudeCacheKeepalive(sessionId: string, requestId: string)
 	sender.lastActivityAt = now;
 }
 
-/** Stop a session's touches (its record lapses on its own). */
-export function stopClaudeCacheKeepalive(sessionId: string): void {
+/** Stop a session's touches (its record lapses on its own); with `requestId`, only while that record is the session's. */
+export function stopClaudeCacheKeepalive(sessionId: string, requestId?: string): void {
 	const sender = senders.get(sessionId);
-	if (!sender) return;
+	if (!sender || (requestId !== undefined && sender.requestId !== requestId)) return;
 	clearInterval(sender.timer);
 	senders.delete(sessionId);
 }
