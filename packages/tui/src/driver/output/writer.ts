@@ -49,6 +49,7 @@ import {
 	coveredCells,
 	deleteLines,
 	down,
+	drawMulticellRow,
 	drawRow,
 	ERASE_DOWN,
 	ERASE_LINE,
@@ -1338,7 +1339,10 @@ export class FrameWriter {
 		for (let row = 0; row < height; row++) {
 			const text = next[row]!;
 			if (this.#altShown && baseline[row] === text && !damaged?.[row]) continue;
-			body += `${position(row, 0)}${drawRow(text, width, altOsc66 ? coveredCells(next, row) : 0, nextWidths[row])}`;
+			const bytes = altOsc66
+				? drawMulticellRow(next, row, width, nextWidths[row])
+				: drawRow(text, width, 0, nextWidths[row]);
+			body += position(row, 0) + bytes;
 		}
 		this.#altShown = next;
 		const show = cursor !== null && cursor.row >= 0 && cursor.row < height;

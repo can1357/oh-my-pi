@@ -355,6 +355,52 @@ describe("extension sidebar", () => {
 		expect(retired).toEqual(["first", "second"]);
 	});
 
+	it("keeps same-key sidebars independent through right-side resize, removal and shutdown", async () => {
+		const h = makeHarness();
+		const ui = await h.init();
+		const retired: string[] = [];
+		const clicks: number[] = [];
+		ui.setSidebar!("files", () => ({ render: () => ["tree"], dispose: () => retired.push("tree") }));
+		const preview = (width: number): void => {
+			if (!ui.supportsRightSidebar) return;
+			ui.setSidebar!(
+				"files",
+				() => ({
+					render: () => ["preview"],
+					onMouse: ({ col }) => clicks.push(col),
+					onResize: preview,
+					dispose: () => retired.push(`preview:${width}`),
+				}),
+				{ side: "right", width },
+			);
+		};
+		preview(24);
+		const first = h.ctx.shell.rightSidebar()!;
+		first.onMouse?.({ kind: "click", row: 0, col: 1 });
+		first.onResize?.(38);
+		first.onMouse?.({ kind: "click", row: 0, col: 2 });
+		expect(clicks).toEqual([1]);
+		ui.setSidebar!("other", undefined, { side: "right" });
+		expect(h.ctx.shell.rightSidebar()?.width).toBe(38);
+		ui.setSidebar!("files", undefined, { side: "right" });
+		expect(h.ctx.shell.rightSidebar()).toBeUndefined();
+		expect(h.ctx.shell.sidebar()?.render(32, 9)).toEqual(["tree"]);
+		expect(retired).toEqual(["preview:24", "preview:38"]);
+		preview(40);
+		h.controller.clearHookWidgets();
+		expect(h.ctx.shell.rightSidebar()).toBeUndefined();
+		expect(retired.slice(2).sort()).toEqual(["preview:40", "tree"]);
+	});
+
+	it("does not advertise a terminal sidebar while Tern renders natively", async () => {
+		const h = makeHarness();
+		const native = spyOn(h.ctx.shell, "native").mockReturnValue(true);
+		const ui = await h.init();
+		expect(ui.supportsRightSidebar).toBe(false);
+		native.mockReturnValue(false);
+		expect(ui.supportsRightSidebar).toBe(true);
+	});
+
 	it("accepts resize requests only from the current view and leaves fixed sidebars clickable", async () => {
 		const h = makeHarness();
 		const ui = await h.init();
@@ -370,7 +416,7 @@ describe("extension sidebar", () => {
 		expect(h.ctx.shell.sidebar()?.onResize).toBeUndefined();
 	});
 
-	it("restores the old view on a cancelled switch and retires it on commit", async () => {
+	it("restores both views on a cancelled switch and retires them on commit", async () => {
 		const h = makeHarness();
 		let stage!: () => SessionUiTeardown;
 		h.ctx.session.onBeforeSessionSwitchHooks = fn => {
@@ -379,22 +425,50 @@ describe("extension sidebar", () => {
 		};
 		const ui = await h.init();
 		const retired: string[] = [];
-		const show = (id: string) =>
-			ui.setSidebar!("agents", () => ({
-				render: () => [id],
-				dispose: () => retired.push(id),
-			}));
+		const show = (id: string) => {
+			for (const side of ["left", "right"] as const) {
+				const label = `${id}:${side}`;
+				ui.setSidebar!("agents", () => ({ render: () => [label], dispose: () => retired.push(label) }), { side });
+			}
+		};
 		show("original");
 		const first = stage();
 		expect(h.ctx.shell.sidebar()).toBeUndefined();
+		expect(h.ctx.shell.rightSidebar()).toBeUndefined();
 		show("cancelled");
 		first.rollback();
-		expect(h.ctx.shell.sidebar()?.render(32, 9)).toEqual(["original"]);
+		expect(retired.sort()).toEqual(["cancelled:left", "cancelled:right"]);
+		expect(h.ctx.shell.sidebar()?.render(32, 9)).toEqual(["original:left"]);
+		expect(h.ctx.shell.rightSidebar()?.render(32, 9)).toEqual(["original:right"]);
 		const second = stage();
 		show("next");
 		second.commit();
-		expect(retired).toEqual(["cancelled", "original"]);
-		expect(h.ctx.shell.sidebar()?.render(32, 9)).toEqual(["next"]);
+		expect(retired.slice(2).sort()).toEqual(["original:left", "original:right"]);
+		expect(h.ctx.shell.sidebar()?.render(32, 9)).toEqual(["next:left"]);
+		expect(h.ctx.shell.rightSidebar()?.render(32, 9)).toEqual(["next:right"]);
+	});
+
+	it("detaches a broken right view without removing the same key on the left", async () => {
+		const h = makeHarness();
+		const ui = await h.init();
+		const dispose = vi.fn();
+		ui.setSidebar!("files", () => ({ render: () => ["tree"] }));
+		ui.setSidebar!(
+			"files",
+			() => ({
+				render() {
+					throw new Error("preview failed");
+				},
+				dispose,
+			}),
+			{ side: "right" },
+		);
+		expect(h.ctx.shell.rightSidebar()?.render(32, 9)).toEqual([]);
+		await flushMicrotasks();
+		expect(h.ctx.shell.rightSidebar()).toBeUndefined();
+		expect(dispose).toHaveBeenCalledTimes(1);
+		expect(h.ctx.shell.sidebar()?.render(32, 9)).toEqual(["tree"]);
+		expect(h.ctx.showWarning).toHaveBeenCalledWith(expect.stringContaining("preview failed"));
 	});
 
 	it("a failed paint cannot remove a newer sidebar or change the draft", async () => {

@@ -319,11 +319,12 @@ export interface ExtensionWidgetOptions {
 	placement?: WidgetPlacement;
 }
 
-/** A non-modal left column in the fullscreen terminal. Coordinates are zero-based cells within the column. */
+/** A non-modal fullscreen terminal column. Zero-based coordinates and width include the divider. */
 export interface ExtensionSidebar {
+	/** Draw the divider in the last cell of each left sidebar row, or the first cell on the right. */
 	render(width: number, height: number): readonly string[];
 	onMouse?(event: { row: number; col: number; kind: "click" | "up" | "down" }): void;
-	/** Reserve the last column for dragging. Set the sidebar again with the accepted width. */
+	/** Reserve the divider for dragging. Set the same side again with the accepted width. */
 	onResize?(width: number): void;
 	dispose?(): void;
 }
@@ -331,6 +332,8 @@ export interface ExtensionSidebar {
 export type ExtensionSidebarFactory = (ui: ExtensionUiHost, theme: ExtensionTheme) => ExtensionSidebar;
 
 export interface ExtensionSidebarOptions {
+	/** Which slot to replace or remove. Defaults to left. Check `supportsRightSidebar` before using right. */
+	side?: "left" | "right";
 	/** Width in cells including the divider. Defaults to 32. */
 	width?: number;
 }
@@ -564,7 +567,10 @@ export interface ExtensionUIContext {
 	 */
 	setWidget(key: string, content: ExtensionWidgetContent, options?: ExtensionWidgetOptions): void;
 
-	/** Replace the single sidebar, or remove it by key. Hidden when fewer than 60 columns would remain. */
+	/** True when `setSidebar` supports an independent right slot, even while hidden. */
+	readonly supportsRightSidebar?: boolean;
+
+	/** Replace one sidebar or remove it by key on that side. The left sidebar has priority on narrow screens. */
 	setSidebar?(key: string, factory: ExtensionSidebarFactory | undefined, options?: ExtensionSidebarOptions): void;
 
 	/** View a local subagent in the current conversation, or return to main without an id. */

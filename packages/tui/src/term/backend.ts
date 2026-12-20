@@ -36,7 +36,7 @@ import { dropCutImages, holdsImage } from "../driver/images/anchor";
 import { DEFAULT_CELL, layoutCell } from "../driver/images/fit";
 import type { TerminalImages } from "../driver/images/store";
 import { KITTY_PLACEHOLDER } from "../driver/images/kitty";
-import { clipViewportImages, maskOverlayImages, offsetImageColumn } from "../driver/images/viewport";
+import { clipViewportImages, maskOverlayImages, offsetImageColumn, withImageGutter } from "../driver/images/viewport";
 import { bubbleEvent, bubbleKey, bubblePaste, keypathOf, pathTo } from "../dispatch";
 import type { KeyEvent } from "../events";
 import type { ScrollRequest, UiNode } from "../node";
@@ -111,18 +111,20 @@ interface ScrollAnchor {
 	readonly basis?: { readonly row: number; readonly rows: readonly string[] };
 }
 
-/** A left strip of the fullscreen session. Width includes any separator; mouse cells are zero-based. */
+/** A fullscreen strip. Width and zero-based local mouse columns include the separator. */
 export interface TermSidebar {
 	/** Keep this key across width changes; change it when another sidebar takes the slot. */
 	readonly key?: string;
 	readonly width: number;
 	render(width: number, height: number): readonly string[];
 	onMouse?(event: { row: number; col: number; kind: "click" | "up" | "down" }): void;
-	/** Reserve the last column for dragging. Publish the accepted width through the sidebar accessor. */
+	/** Reserve the column facing the session (first on the right) for dragging. Publish the accepted width via the accessor. */
 	onResize?(width: number): void;
 }
 
 const MIN_SESSION_COLUMNS = 60;
+
+type SidebarSlot = "sidebar" | "rightSidebar";
 
 /** The fullscreen transcript window as the last frame drew it. */
 interface SessionWindow {
@@ -133,8 +135,11 @@ interface SessionWindow {
 	readonly width: number;
 	/** The wheel scrolls it: no modal sheet owns the pointer. */
 	readonly wheel: boolean;
-	/** The strip actually painted, not a request waiting for the next frame. */
+	/** Physical column just past the session, including the scrollbar lane. */
+	readonly end: number;
+	/** The strips actually painted, not requests waiting for the next frame. */
 	readonly sidebar: TermSidebar | undefined;
+	readonly rightSidebar: TermSidebar | undefined;
 }
 
 /** Options for replaying terminal scrollback from the current transcript. */
@@ -190,8 +195,10 @@ export interface TermBackendOptions {
 	readonly images?: PaintImages;
 	/** Where the session draws (may change at runtime: frames follow it). Default `inline`. */
 	readonly screen?: Accessor<ScreenMode>;
-	/** Draw beside the transcript and dock when at least 60 columns remain for the session. */
+	/** Draw on the left when at least 60 columns remain for the transcript and dock. */
 	readonly sidebar?: Accessor<TermSidebar | undefined>;
+	/** Draw on the right when at least 60 columns remain after reserving the left strip. */
+	readonly rightSidebar?: Accessor<TermSidebar | undefined>;
 	/** Ask the terminal host for a horizontal resize pointer while the divider owns the mouse. */
 	readonly resizePointer?: (active: boolean) => void;
 	/** Copy plain transcript text through the host's clipboard service. */
@@ -583,8 +590,8 @@ export class TermBackend {
 	#window: SessionWindow | undefined;
 	#index: TranscriptIndex | undefined;
 	#pointer: TranscriptPointer | undefined;
-	#sidebarDrag: { key: string | undefined; width: number } | undefined;
-	#dividerRow: number | undefined;
+	/** Only one divider can own the pointer. A drag stays with that slot even across the other strip. */
+	#divider: { slot: SidebarSlot; row: number; dragWidth: number | undefined } | undefined;
 	#receivedMotion = false;
 	#pointerFocused = true;
 	/** Nonmodal sheets and toasts cover transcript cells even where they have no widget hit. */
@@ -644,8 +651,7 @@ export class TermBackend {
 		this.#unsubscribe.push(
 			this.#driver.onInput(event => this.#routeInput(event, true)),
 			this.#driver.onResize(() => {
-				this.#sidebarDrag = undefined;
-				this.#setDividerRow(undefined);
+				this.#setDivider();
 				this.requestRender();
 			}),
 			this.#driver.onCapabilities(capabilities => {
@@ -780,8 +786,7 @@ export class TermBackend {
 	openSearch(): boolean {
 		if (!this.#running || !this.#window || !this.#searchable()) return false;
 		if (!this.#search) {
-			this.#sidebarDrag = undefined;
-			this.#setDividerRow(undefined);
+			this.#setDivider();
 			this.#pointer?.reset();
 			this.#search = new TranscriptSearch(this.#anchor, this.#surface.focused(), this.#env, field =>
 				this.#widgetContext([field]),
@@ -818,11 +823,11 @@ export class TermBackend {
 			this.requestRender();
 			return false;
 		}
-		const sidebar = this.#window?.sidebar;
-		if (event.type === "mouse" && sidebar) {
-			const col = event.mouse.col - sidebar.width;
-			if (col < 0) return true;
-			event = { type: "mouse", mouse: { ...event.mouse, col } };
+		const view = this.#window;
+		if (event.type === "mouse" && view) {
+			const col = event.mouse.col - (view.sidebar?.width ?? 0);
+			if (col < 0 || event.mouse.col >= view.end) return true;
+			if (view.sidebar) event = { type: "mouse", mouse: { ...event.mouse, col } };
 		}
 		if (
 			event.type === "mouse" &&
@@ -1130,6 +1135,39 @@ export class TermBackend {
 		return summary;
 	}
 
+	#fitSidebar(slot: SidebarSlot, columns: number): TermSidebar | undefined {
+		const strip = this.#options[slot]?.();
+		return strip && Number.isInteger(strip.width) && strip.width > 0 && columns - strip.width >= MIN_SESSION_COLUMNS
+			? strip
+			: undefined;
+	}
+
+	#paintSidebar(rows: string[], width: number, slot: SidebarSlot, sidebar: TermSidebar): void {
+		const right = slot === "rightSidebar";
+		const strip = sidebar.render(sidebar.width, rows.length);
+		// Keep the arrow clear of the pointer. Without buttonless motion reports, leave a grip at mid-height.
+		let grip: number | undefined;
+		if (sidebar.onResize && this.hasResizeDivider) {
+			if (this.#divider?.slot === slot)
+				grip = this.#divider.row > 0 ? this.#divider.row - 1 : Math.min(1, rows.length - 1);
+			else if (!this.#divider && !this.#receivedMotion) grip = Math.floor(rows.length / 2);
+		}
+		const theme = grip === undefined ? undefined : this.#options.theme();
+		for (let row = 0; row < rows.length; row++) {
+			const line = singleLine(strip[row] ?? "");
+			let cells: string;
+			if (grip !== undefined && theme && Math.abs(row - grip) <= 1) {
+				const mark = `\x1b[0;1m${theme.fg("accent", row === grip ? "↔" : "┃")}`;
+				cells = right
+					? `${mark}\x1b[0m${padTo(sliceColumns(line, 1, sidebar.width), sidebar.width - 1)}`
+					: `${padTo(line, sidebar.width - 1)}${mark}`;
+			} else cells = padTo(line, sidebar.width);
+			rows[row] = right
+				? withImageGutter(rows[row]!, width, `\x1b[0m${cells}\x1b[0m`)
+				: `${cells}\x1b[0m${offsetImageColumn(rows[row]!, sidebar.width)}`;
+		}
+	}
+
 	#compose(): FramePlan {
 		const columns = Math.max(1, this.#driver.columns);
 		const height = Math.max(1, this.#driver.rows);
@@ -1141,16 +1179,12 @@ export class TermBackend {
 		const layer = flush ? [] : this.#surface.layer();
 		const fullscreenAt = layer.findLastIndex(isFullscreen);
 		const screen = this.#options.screen?.() ?? "inline";
-		const requested = !flush && fullscreenAt < 0 && screen === "fullscreen" ? this.#options.sidebar?.() : undefined;
-		const sidebar =
-			requested &&
-			Number.isInteger(requested.width) &&
-			requested.width > 0 &&
-			columns - requested.width >= MIN_SESSION_COLUMNS
-				? requested
-				: undefined;
+		const sessionVisible = !flush && fullscreenAt < 0 && screen === "fullscreen";
+		const sidebar = sessionVisible ? this.#fitSidebar("sidebar", columns) : undefined;
+		const remaining = columns - (sidebar?.width ?? 0);
+		const rightSidebar = sessionVisible ? this.#fitSidebar("rightSidebar", remaining) : undefined;
 		// Session layers, hits and selection all use the same local columns until final composition.
-		const width = columns - (sidebar?.width ?? 0);
+		const width = remaining - (rightSidebar?.width ?? 0);
 		if (this.#hitLayer !== layer) this.#pointer?.blur();
 		this.#pointerCovers.length = 0;
 		this.#hitLayer = layer;
@@ -1202,43 +1236,32 @@ export class TermBackend {
 			this.#nextPin = this.#pin;
 			return { viewport: [], cursor, fullscreen: rows };
 		}
-		if (screen === "fullscreen" && !flush) {
+		if (sessionVisible) {
 			const modal = layer.some(
 				node => node.kind === "overlay" && (node.props() as { modal?: boolean }).modal === true,
 			);
 			if (modal) this.#pointer?.blur();
-			if (this.#sidebarDrag && (modal || !sidebar?.onResize || sidebar.key !== this.#sidebarDrag.key))
-				this.#sidebarDrag = undefined;
-			if (modal || !sidebar?.onResize || this.#window?.sidebar?.key !== sidebar.key) {
-				this.#setDividerRow(undefined);
+			const previous = this.#window;
+			const session = this.#composeSession(width, height, hits, !modal, sidebar, rightSidebar);
+			if (!this.hasResizeDivider) {
+				this.#setDivider();
 				this.#receivedMotion = false;
-			} else if (!this.#sidebarDrag && this.#window?.sidebar?.width !== sidebar.width) {
-				this.#setDividerRow(undefined);
+			} else if (this.#divider) {
+				const { slot, dragWidth } = this.#divider;
+				const next = this.#window![slot];
+				const old = previous?.[slot];
+				if (!next?.onResize || next.key !== old?.key || (dragWidth === undefined && next.width !== old?.width))
+					this.#setDivider();
 			}
-			const session = this.#composeSession(width, height, hits, !modal, sidebar);
 			cursor = session.cursor;
 			for (const node of layer) place(session.rows, node);
-			if (sidebar) {
-				const strip = sidebar.render(sidebar.width, height);
-				// Keep the arrow clear of the pointer, even when the terminal forces its own I-beam.
-				// Without buttonless motion reports, leave a discoverable grip at mid-height.
-				let grip: number | undefined;
-				if (this.hasResizeDivider) {
-					if (this.#dividerRow !== undefined)
-						grip = this.#dividerRow > 0 ? this.#dividerRow - 1 : Math.min(1, height - 1);
-					else if (!this.#receivedMotion) grip = Math.floor(height / 2);
-				}
-				const theme = grip === undefined ? undefined : this.#options.theme();
-				for (let row = 0; row < session.rows.length; row++) {
-					const line = singleLine(strip[row] ?? "");
-					const prefix =
-						grip !== undefined && theme && Math.abs(row - grip) <= 1
-							? `${padTo(line, sidebar.width - 1)}\x1b[0;1m${theme.fg("accent", row === grip ? "↔" : "┃")}`
-							: padTo(line, sidebar.width);
-					session.rows[row] = `${prefix}\x1b[0m${offsetImageColumn(session.rows[row]!, sidebar.width)}`;
-				}
-				if (cursor) cursor = { row: cursor.row, col: cursor.col + sidebar.width };
-			}
+			// Add the right gutter before translating any absolute image draws into physical columns.
+			if (rightSidebar) this.#paintSidebar(session.rows, width, "rightSidebar", rightSidebar);
+			if (sidebar) this.#paintSidebar(session.rows, width, "sidebar", sidebar);
+			// A full editor row can leave its caret one past the last cell. Clamp it to the session,
+			// not the physical edge where the driver would otherwise park it.
+			if (cursor && (sidebar || rightSidebar))
+				cursor = { row: cursor.row, col: (sidebar?.width ?? 0) + Math.min(width - 1, cursor.col) };
 			this.#hits = hits;
 			// The normal screen stays as it was under the alternate one.
 			this.#nextPin = this.#pin;
@@ -1672,8 +1695,7 @@ export class TermBackend {
 	}
 
 	#leavePointerWindow(): void {
-		this.#sidebarDrag = undefined;
-		this.#setDividerRow(undefined);
+		this.#setDivider();
 		this.#receivedMotion = false;
 		this.#window = undefined;
 		this.#pointer?.reset();
@@ -1735,6 +1757,7 @@ export class TermBackend {
 		hits: { hit: Hit; top: number; left: number }[],
 		wheel: boolean,
 		sidebar: TermSidebar | undefined,
+		rightSidebar: TermSidebar | undefined,
 	): { rows: string[]; cursor: Cell | null } {
 		let cursor: Cell | null = null;
 		const search = this.#search;
@@ -1823,7 +1846,9 @@ export class TermBackend {
 			rows: room,
 			width,
 			wheel,
+			end: screenWidth + (sidebar?.width ?? 0),
 			sidebar,
+			rightSidebar,
 		};
 
 		this.#sessionPointer().update(
@@ -1886,14 +1911,11 @@ export class TermBackend {
 			this.#pointerFocused = event.focused;
 			if (!event.focused && this.#window) this.clearHover();
 		} else if (event.type === "mouse" && this.#window && !this.#acceptsMouse(event.mouse)) {
-			this.#sidebarDrag = undefined;
+			this.#setDivider();
 			return;
 		}
 		if (this.#searchInput(event) || (intercept && this.#options.intercept?.(event))) {
-			if (event.type === "mouse") {
-				this.#sidebarDrag = undefined;
-				this.#setDividerRow(undefined);
-			}
+			if (event.type === "mouse") this.#setDivider();
 			return;
 		}
 		this.#onInput(event);
@@ -1945,42 +1967,54 @@ export class TermBackend {
 
 	/** A resizable session may request motion reports without changing inline or sheet tracking. */
 	get hasResizeDivider(): boolean {
-		return !!this.#window?.wheel && !!this.#window.sidebar?.onResize && !this.#search;
+		const view = this.#window;
+		return !!view?.wheel && !!(view.sidebar?.onResize || view.rightSidebar?.onResize) && !this.#search;
 	}
 
-	#setDividerRow(row: number | undefined): void {
-		if (row === this.#dividerRow) return;
-		if (row === undefined || this.#dividerRow === undefined) this.#options.resizePointer?.(row !== undefined);
-		this.#dividerRow = row;
+	#setDivider(slot?: SidebarSlot, row = 0): void {
+		if (this.#divider && this.#divider.slot === slot) {
+			this.#divider.row = row;
+			return;
+		}
+		if (!!slot !== !!this.#divider) this.#options.resizePointer?.(!!slot);
+		this.#divider = slot ? { slot, row, dragWidth: undefined } : undefined;
 	}
 
-	/** A divider drag owns the pointer across both panes, including the final release cell. */
-	#captureSidebar(report: MouseEvent): boolean {
-		const drag = this.#sidebarDrag;
-		if (!drag || report.button.startsWith("wheel-")) return false;
+	/** A divider drag owns the pointer across all panes, including the final release cell. */
+	#captureSidebar(report: MouseEvent, row: number): boolean {
+		const divider = this.#divider;
+		if (!divider || divider.dragWidth === undefined || report.button.startsWith("wheel-")) return false;
 		const { action, button, mods, col } = report;
-		// A fresh press or buttonless move also ends a gesture whose release was lost.
-		if (action !== "drag") this.#sidebarDrag = undefined;
-		if (action !== "drag" && action !== "release") return false;
+		if (action !== "drag" && action !== "release") {
+			// A fresh press or buttonless move ends a gesture whose release was lost.
+			divider.dragWidth = undefined;
+			return false;
+		}
 
-		// A resize callback can remount the view before the next frame. Never call the retired view.
-		const current = this.#options.sidebar?.();
-		const limit = this.#driver.columns - MIN_SESSION_COLUMNS;
+		// A resize can remount either view before the next frame. Never call a retired view or squeeze
+		// the opposite strip offscreen, even if several reports arrive together.
+		const columns = this.#driver.columns;
+		const left = this.#fitSidebar("sidebar", columns);
+		const right = this.#fitSidebar("rightSidebar", columns - (left?.width ?? 0));
+		const fromRight = divider.slot === "rightSidebar";
+		const current = fromRight ? right : left;
 		if (
 			!current?.onResize ||
-			current.key !== drag.key ||
-			current.width > limit ||
+			current.key !== this.#window?.[divider.slot]?.key ||
 			mods.length ||
 			(button !== "left" && !(action === "release" && button === "none"))
 		) {
-			this.#sidebarDrag = undefined;
+			this.#setDivider();
 			return true;
 		}
-		const width = Math.max(1, Math.min(col + 1, limit));
-		if (width !== drag.width) {
-			drag.width = width;
-			current.onResize(width);
-		}
+		const limit = columns - MIN_SESSION_COLUMNS - ((fromRight ? left : right)?.width ?? 0);
+		const requested = fromRight ? columns - col : col + 1;
+		const width = Math.max(1, Math.min(requested, limit));
+		const previous = divider.dragWidth;
+		divider.row = row;
+		divider.dragWidth = action === "drag" ? width : undefined;
+		if (action === "release" && (!this.#receivedMotion || requested !== current.width)) this.#setDivider();
+		if (width !== previous) current.onResize(width);
 		return true;
 	}
 
@@ -1996,28 +2030,27 @@ export class TermBackend {
 		}
 		const pointer =
 			this.#window?.wheel && (!this.#hitLayer?.length || this.#searchable()) ? this.#pointer : undefined;
-		const sidebar = this.#window?.sidebar;
-		if (!pointer) this.#sidebarDrag = undefined;
-		else if (this.#captureSidebar(report)) {
-			const released = this.#receivedMotion && report.action === "release" && sidebar?.width === report.col + 1;
-			this.#setDividerRow(this.#sidebarDrag || released ? viewportRow : undefined);
-			return;
-		}
-		if (sidebar?.onResize && report.action === "move") this.#receivedMotion = true;
-		const mouse = sidebar ? { ...report, col: report.col - sidebar.width } : report;
-		// A selection or thumb drag started in the session owns its release even over the strip.
+		const view = this.#window;
+		if (!pointer) this.#setDivider();
+		else if (this.#captureSidebar(report, viewportRow)) return;
+		if (report.action === "move" && this.hasResizeDivider) this.#receivedMotion = true;
+		const mouse = view?.sidebar ? { ...report, col: report.col - view.sidebar.width } : report;
+		// A selection or thumb drag started in the session owns its release even over either strip.
 		if (pointer?.capture(mouse, viewportRow)) return;
-		this.#setDividerRow(
-			this.#pointerFocused && pointer && sidebar?.onResize && mouse.col === -1 ? viewportRow : undefined,
-		);
-		if (sidebar && mouse.col < 0) {
+		const slot = mouse.col < 0 ? "sidebar" : view && report.col >= view.end ? "rightSidebar" : undefined;
+		const sidebar = slot && view?.[slot];
+		const divider = sidebar?.onResize && (slot === "sidebar" ? mouse.col === -1 : report.col === view?.end);
+		if (this.#divider?.dragWidth === undefined)
+			this.#setDivider(this.#pointerFocused && pointer && divider ? slot : undefined, viewportRow);
+		if (sidebar) {
 			this.#hover.set(null);
 			if (!pointer || report.action !== "press") return;
-			const { button, col, mods } = report;
+			const { button, mods } = report;
+			const col = slot === "sidebar" ? report.col : report.col - view!.end;
+			if (col < 0 || col >= sidebar.width) return;
 			if (button === "left" && !mods.length) {
-				if (sidebar.onResize && col === sidebar.width - 1) {
-					this.#sidebarDrag = { key: sidebar.key, width: sidebar.width };
-				} else sidebar.onMouse?.({ row: viewportRow, col, kind: "click" });
+				if (divider) this.#divider!.dragWidth = sidebar.width;
+				else sidebar.onMouse?.({ row: viewportRow, col, kind: "click" });
 			} else if (button === "wheel-up" || button === "wheel-down")
 				sidebar.onMouse?.({ row: viewportRow, col, kind: button === "wheel-up" ? "up" : "down" });
 			return;
@@ -2081,9 +2114,8 @@ export class TermBackend {
 
 	/** Forget the hit under the pointer (pointer tracking went off: no report would ever clear it). */
 	clearHover(): void {
-		this.#sidebarDrag = undefined;
-		if (this.#dividerRow !== undefined) {
-			this.#setDividerRow(undefined);
+		if (this.#divider) {
+			this.#setDivider();
 			this.requestRender();
 		}
 		if (this.#pointer?.blur()) this.requestRender();

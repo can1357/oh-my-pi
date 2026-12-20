@@ -38,6 +38,7 @@ export interface TestTerminalOptions {
 	readonly textSizing?: TermBackendOptions["textSizing"];
 	readonly screen?: TermBackendOptions["screen"];
 	readonly sidebar?: TermBackendOptions["sidebar"];
+	readonly rightSidebar?: TermBackendOptions["rightSidebar"];
 	readonly copySelection?: TermBackendOptions["copySelection"];
 	readonly copyOnSelect?: TermBackendOptions["copyOnSelect"];
 	readonly wheelLines?: TermBackendOptions["wheelLines"];
@@ -188,6 +189,7 @@ export function createTestTerminal(template: () => SurfaceTemplate, options: Tes
 		...(options.textSizing ? { textSizing: options.textSizing } : {}),
 		...(options.screen ? { screen: options.screen } : {}),
 		...(options.sidebar ? { sidebar: options.sidebar } : {}),
+		...(options.rightSidebar ? { rightSidebar: options.rightSidebar } : {}),
 		...(options.copySelection ? { copySelection: options.copySelection } : {}),
 		...(options.copyOnSelect ? { copyOnSelect: options.copyOnSelect } : {}),
 		...(options.wheelLines ? { wheelLines: options.wheelLines } : {}),

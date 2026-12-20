@@ -101,11 +101,14 @@ export interface TerminalSize {
 	readonly rows: number;
 }
 
+type SidebarView = TermSidebar & { key: string; dispose(): void };
+
 /** See the module docs. */
 export class Shell {
 	readonly transcript = new Transcript();
 	readonly dock = new Dock();
-	readonly sidebar = signal<(TermSidebar & { key: string; dispose(): void }) | undefined>(undefined);
+	readonly sidebar = signal<SidebarView | undefined>(undefined);
+	readonly rightSidebar = signal<SidebarView | undefined>(undefined);
 	readonly overlays: Overlays;
 	readonly surface: Surface;
 	readonly #native: Signal<boolean> = signal(false);
@@ -222,6 +225,7 @@ export class Shell {
 			theme: options.theme,
 			separator: this.transcript.separator,
 			sidebar: this.sidebar,
+			rightSidebar: this.rightSidebar,
 			...(options.title ? { title: options.title } : {}),
 			// Tern names every omp surface "omp"; the terminal title is the session's own business.
 			surfaceTitle: "omp",

@@ -1179,11 +1179,23 @@ to remove a widget; setting a key again replaces it in place. Widgets and
 `ctx.newSession`/`ctx.switchSession` remove them, so register them again in a
 `session_switch` handler. Forks and branches keep them.
 
-`ctx.ui.setSidebar?.(key, factory, { width: 32 })` reserves a left column beside
-the transcript and composer in fullscreen terminals. It hides in inline mode
-and when fewer than 60 columns would remain. There is one slot: replacing it
-calls the old view's `dispose()`. Pass `undefined` as the factory to remove
-your key. Like widgets, register it again after a session switch.
+`ctx.ui.setSidebar?.(key, factory, { width: 32 })` reserves a column beside the
+transcript and composer in fullscreen terminals. The default side is `"left"`.
+Check `ctx.ui.supportsRightSidebar` before using `"right"`: older hosts may
+ignore `side` and replace the left view instead.
+
+```ts
+ctx.ui.setSidebar?.("files", tree, { width: 24 });
+if (ctx.ui.supportsRightSidebar) {
+    ctx.ui.setSidebar?.("files", showPreview ? preview : undefined, { side: "right", width: 40 });
+}
+```
+
+Each side has one independent slot. Replacing it calls the old view's
+`dispose()`. Passing `undefined` removes only the matching key on that side.
+Like widgets, register sidebars again after a session switch. Both hide in
+inline mode. The terminal leaves at least 60 columns for the session, fitting
+the left sidebar first. A hidden sidebar returns when there's room.
 
 The factory receives `(ui, theme)` and returns `render(width, height)` rows,
 optionally `onMouse({ row, col, kind })` and `dispose()`. Call `ui.requestRender()`
@@ -1193,15 +1205,16 @@ focus. `await ctx.ui.focusAgent?.(id)` opens a local subagent as the Agent Hub
 does; omit `id` to return to the main conversation. Track the selection with
 `agent_view_changed`. This does not resume a different saved session.
 
-Return `onResize(width)` from the factory to make the sidebar's last column
-a drag handle. Draw the divider in that column; it counts toward `width`.
+Draw the divider in the last column of a left sidebar or the first column
+(`col: 0`) of a right sidebar. Both `width` and mouse coordinates include it.
+Return `onResize(width)` from the factory to make the divider a drag handle.
 The terminal draws a grip over the divider on hover or at mid-height
 until the first mouse motion report. Supported terminals also change the pointer.
 With fullscreen mouse reporting on, dragging with the left button requests
 a new width in cells, leaving at least 60 columns for the session. A click
 on the handle alone does nothing. To accept a width, call `setSidebar` again
-with the same key and the new width. The drag continues on the replacement
-view. Without `onResize`, the last column receives ordinary clicks.
+with the same key, side and new width. The drag continues on the replacement
+view. Without `onResize`, the divider receives ordinary clicks.
 
 `custom(factory, options)` shows the factory's view with keyboard focus until it
 calls `done`: one root node (it takes focus, so handle keys with its `onKey`) or a
