@@ -270,7 +270,7 @@ async function searchWithAuthStorage(
 	authStorage: AuthStorage,
 	sessionId?: string,
 	sourcePolicy?: ParallelSourcePolicy,
-): Promise<ParallelSearchResult> {
+): Promise<{ result: ParallelSearchResult; route: "api" | "stencil" | "public-mcp" }> {
 	const hasConfiguredAuth = authStorage.keys.source("parallel") !== undefined;
 	const apiKey = await authStorage.keys.get("parallel", sessionId, { signal: params.signal });
 	const body = searchBody(objective, queries, sourcePolicy);
@@ -283,14 +283,14 @@ async function searchWithAuthStorage(
 		}
 		if (stencilRouteOpen(authStorage)) {
 			const result = await searchWithStencil(body, params, authStorage, sessionId);
-			if (result) return result;
+			if (result) return { result, route: "stencil" };
 			if (params.keylessAllowed === false) {
 				throw new ParallelApiError(
 					"Stencil Cloud did not run this search, and providers.webKeyless is off, so Parallel's public MCP may not.",
 				);
 			}
 		}
-		return searchWithPublicMcp(objective, [params.mcpQuery], params);
+		return { result: await searchWithPublicMcp(objective, [params.mcpQuery], params), route: "public-mcp" };
 	}
 
 	// Drive the (already-present) credential through the central force-refresh /
@@ -298,7 +298,7 @@ async function searchWithAuthStorage(
 	// `statusCode`, which `withAuth`'s default classifier reads to detect a
 	// retryable 401 / usage-limit.
 	const keyOrResolver: ApiKey = authStorage.keys.resolver("parallel", { sessionId });
-	return withAuth(
+	const result = await withAuth(
 		keyOrResolver,
 		async key => {
 			const response = await (params.fetch ?? fetch)(PARALLEL_SEARCH_URL, {
@@ -321,6 +321,7 @@ async function searchWithAuthStorage(
 		},
 		{ signal: params.signal },
 	);
+	return { result, route: "api" };
 }
 
 export async function searchParallel(
@@ -347,7 +348,7 @@ export async function searchParallel(
 		!parsed.after && sourcePolicy?.after_date ? `${rawMcpQuery} after:${sourcePolicy.after_date}` : rawMcpQuery;
 
 	try {
-		const result = await searchWithAuthStorage(
+		const { result, route } = await searchWithAuthStorage(
 			query,
 			[query],
 			{
@@ -371,6 +372,7 @@ export async function searchParallel(
 			: result.sources;
 		return {
 			provider: "parallel",
+			route,
 			sources: toSearchSources(ranked, numResults),
 			requestId: result.requestId,
 		};

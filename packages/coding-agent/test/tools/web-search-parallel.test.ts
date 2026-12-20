@@ -80,10 +80,12 @@ afterEach(() => {
 });
 
 describe("Parallel REST", () => {
-	it("uses a stored API key instead of anonymous MCP and maps public sources", async () => {
+	it("uses a stored API key instead of Stencil Cloud or anonymous MCP and maps public sources", async () => {
+		process.env.STENCIL_API_KEY = "stencil-token-unused";
 		const f = fixture();
 		expect(await searchParallel({ query: "query", fetch: f.fetch }, restKey())).toMatchObject({
 			provider: "parallel",
+			route: "api",
 			requestId: "search-1",
 			sources: [{ ...source, ageSeconds: expect.any(Number) }],
 		});
@@ -170,6 +172,7 @@ describe("Parallel through Stencil Cloud", () => {
 		expect(new ParallelProvider().isKeyless(anonymous)).toBe(false);
 		expect(await searchParallel({ query: "query", fetch: r.fetch }, anonymous, "session-1")).toEqual({
 			provider: "parallel",
+			route: "stencil",
 			requestId: "search-1",
 			sources: [{ ...source, ageSeconds: expect.any(Number) }],
 		});
@@ -192,7 +195,9 @@ describe("Parallel through Stencil Cloud", () => {
 		process.env.STENCIL_API_KEY = `stencil-token-${status}`;
 		const r = routes(() => Response.json({ error: { type: code, message: "refused" } }, { status }));
 		for (let i = 0; i < 2; i++) {
-			expect((await searchParallel({ query: "query", fetch: r.fetch }, anonymous)).sources).toHaveLength(1);
+			const response = await searchParallel({ query: "query", fetch: r.fetch }, anonymous);
+			expect(response.route).toBe("public-mcp");
+			expect(response.sources).toHaveLength(1);
 		}
 		expect(r.urls()).toEqual([...urls]);
 		expect(new ParallelProvider().isKeyless(anonymous)).toBe(status === 403);
@@ -274,6 +279,7 @@ describe("anonymous Parallel MCP", () => {
 		const result = await searchParallel({ query, recency, num_results: 1, fetch: f.fetch }, anonymous);
 		expect(result).toEqual({
 			provider: "parallel",
+			route: "public-mcp",
 			requestId: "search-1",
 			sources: [{ ...source, ageSeconds: expect.any(Number) }],
 		});
@@ -287,6 +293,7 @@ describe("anonymous Parallel MCP", () => {
 		const result = await searchParallel({ query: "query", fetch: f.fetch }, anonymous);
 		expect(result).toEqual({
 			provider: "parallel",
+			route: "public-mcp",
 			requestId: hasJson ? "search-1" : "",
 			sources: hasJson ? [{ ...source, ageSeconds: expect.any(Number) }] : [],
 		});

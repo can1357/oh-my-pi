@@ -211,6 +211,17 @@ it("shows timed-out ask answers, matching option notes and an explicit empty ans
 	expect(html).not.toContain("ignored malformed note");
 });
 
+it("shows the route that served a search, and the auth mode only when no route is recorded", () => {
+	for (const [response, provider] of [
+		[{ provider: "parallel", route: "public-mcp" }, "parallel (Public MCP)"],
+		[{ provider: "parallel", route: "eu-proxy" }, "parallel (eu-proxy)"],
+		[{ provider: "openai", authMode: "api_key" }, "openai (API)"],
+		[{ provider: "parallel" }, "parallel"],
+	] as const) {
+		expect(render("web_search", { result: result({ response }) })).toContain(`>${provider}<`);
+	}
+});
+
 it("shows clean source excerpts instead of the numbered fallback listing when search has no answer", () => {
 	const sources = [{ title: "Src", url: "https://example.com/a", snippet: "\n  first\t excerpt\n```\nsecond" }];
 	const html = render("web_search", {
