@@ -12,6 +12,7 @@ import { agyInvocation } from "./cli";
 import type { PromptPart } from "./media";
 import { materializePrompt } from "./media";
 import { numberField, pick, stringField } from "./parse";
+import { childProcessOptions, signalChildProcess } from "./process";
 
 export interface NativeUsage {
 	inputTokens: number;
@@ -1157,6 +1158,7 @@ export class AgyStreamRun {
 			cmd = [bwrap, "--die-with-parent", "--dev-bind", "/", "/", "--ro-bind", this.cwd, this.cwd, "--", ...cmd];
 		}
 		const child = Bun.spawn(cmd, {
+			...childProcessOptions(),
 			cwd: this.cwd,
 			env: invocation.env,
 			stdin: "pipe",
@@ -1334,10 +1336,8 @@ export class AgyStreamRun {
 		if (eventName === "result" && isRecord(event.result)) {
 			this.#result = event.result;
 			if (typeof event.result.conversation_id === "string") this.conversationId = event.result.conversation_id;
-			if (event.result.status !== "SUCCESS") {
-				try {
-					this.#child?.kill();
-				} catch {}
+			if (event.result.status !== "SUCCESS" && this.#child) {
+				signalChildProcess(this.#child.pid, "SIGKILL");
 			}
 		}
 	}
@@ -1589,18 +1589,14 @@ export class AgyStreamRun {
 
 	pause() {
 		if (this.paused || this.canceled || !this.#child) return;
-		try {
-			process.kill(this.#child.pid, "SIGSTOP");
-			this.paused = true;
-		} catch {}
+		signalChildProcess(this.#child.pid, "SIGSTOP");
+		this.paused = true;
 	}
 
 	resume() {
 		if (!this.paused || this.canceled || !this.#child) return;
-		try {
-			process.kill(this.#child.pid, "SIGCONT");
-			this.paused = false;
-		} catch {}
+		signalChildProcess(this.#child.pid, "SIGCONT");
+		this.paused = false;
 	}
 
 	disposePending() {
@@ -1628,9 +1624,7 @@ export class AgyStreamRun {
 		if (this.canceled) return;
 		this.canceled = true;
 		this.events.close();
-		try {
-			if (this.#child) process.kill(this.#child.pid, "SIGKILL");
-		} catch {}
+		if (this.#child) signalChildProcess(this.#child.pid, "SIGKILL");
 		for (const tool of this.#pending.splice(0)) tool.resolve(this.#pendingResult(error));
 		this.disposePending();
 		if (!this.#started) this.#releaseResources();

@@ -3,6 +3,7 @@ import { join } from "node:path";
 import { acquireFileLock, isRecord } from "@oh-my-pi/pi-utils";
 import { accountsRoot, agyInvocation } from "./cli";
 import { numberField } from "./parse";
+import { childProcessOptions, killChildProcess } from "./process";
 
 export interface NativeUsage {
 	inputTokens: number;
@@ -90,6 +91,7 @@ export async function runCli(
 		cmd = [bwrap, "--die-with-parent", "--dev-bind", "/", "/", "--ro-bind", turn.cwd, turn.cwd, "--", ...cmd];
 	}
 	const child = Bun.spawn(cmd, {
+		...childProcessOptions(),
 		cwd: turn.cwd,
 		env: invocation.env,
 		stdin: "pipe",
@@ -169,9 +171,7 @@ export async function runCli(
 			if (typeof result.conversation_id === "string") conversationId = result.conversation_id;
 			if (result.status !== "SUCCESS") {
 				// An auth error can otherwise sit waiting for a browser login timeout after printing its terminal result.
-				try {
-					child.kill();
-				} catch {}
+				killChildProcess(child);
 			}
 		}
 	};
@@ -190,7 +190,7 @@ export async function runCli(
 		buffer += decoder.decode();
 		if (buffer.trim()) handle(buffer.trim());
 	} catch (error) {
-		child.kill();
+		killChildProcess(child);
 		await Promise.allSettled([child.exited, stderrPromise]);
 		if (turn.signal?.aborted) throw new DOMException("Cancelled.", "AbortError");
 		throw error;
