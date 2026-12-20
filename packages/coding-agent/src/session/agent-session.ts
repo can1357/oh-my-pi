@@ -3441,6 +3441,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			systemPromptSources: config.systemPromptSources,
 			restoredHead: this.#persistedHeadFor(this.model),
 			skills: config.skills,
+			publishesSkills: config.publishesSkills,
 			initialSkillVisibility: config.initialSkillVisibility,
 			explicitSkills: config.explicitSkills,
 			skillWarnings: config.skillWarnings,

@@ -298,6 +298,11 @@ export interface AgentSessionConfig {
 	/** Loaded skills already discovered by the SDK. */
 	skills?: Skill[];
 	/**
+	 * Whether this session republishes its skills as the process-wide list; false for a session that binds no process
+	 * state, which never publishes it. Default: true.
+	 */
+	publishesSkills?: boolean;
+	/**
 	 * On warm revival, restore live hides and hold the committed prompt's hides until the first primary call.
 	 * Undefined means both sets start empty with no held visibility; a warm revival passes an empty snapshot instead.
 	 */

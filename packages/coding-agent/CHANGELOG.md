@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- A helper session that omp starts for the current session (a `/security` scan, the agents hub's agent generator) no longer replaces the skills and rules that `skill://` and `rule://` serve to lookups that name no session, such as `skill://` completion: not when it starts, rebuilds its prompt or reloads its skills ([#23595](https://github.com/can1357/oh-my-pi/pull/23595) by [@sjawhar](https://github.com/sjawhar)).
+
 ## [19.8.6] - 2026-12-20
 
 ### Fixed
