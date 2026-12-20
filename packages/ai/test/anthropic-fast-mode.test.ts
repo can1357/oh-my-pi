@@ -6,7 +6,7 @@ import {
 	streamAnthropic,
 } from "@oh-my-pi/pi-ai/providers/anthropic";
 import type { Model, ProviderSessionState, ServiceTier } from "@oh-my-pi/pi-ai/types";
-import { withOfficialAnthropicEndpoint } from "./helpers";
+import { withEnv, withOfficialAnthropicEndpoint } from "./helpers";
 import { testModel, userMessage } from "./helpers/uai7";
 import { capturePayload } from "./helpers/uai8";
 
@@ -62,6 +62,31 @@ it("scopes learned fast-mode fallback to the exact model and endpoint", async ()
 		expect(isAnthropicFastModeFallbackDisabled(state, target)).toBe(disabled);
 		expect((await capture(target, "priority", state)).speed).toBe(disabled ? undefined : "fast");
 	}
+});
+
+it("reads a third-party fast-mode SKU's fallback at the endpoint the encoder keys it on, with Foundry on", async () => {
+	const thirdParty = testModel({
+		id: "claude-opus-4-7-fast",
+		api: "anthropic-messages",
+		provider: "acme",
+		baseUrl: "https://gateway.example",
+		reasoning: true,
+	});
+	const sku: Model<"anthropic-messages"> = {
+		...thirdParty,
+		compat: { ...thirdParty.compat, fastMode: true, firstPartyProvider: false },
+	};
+	const state = new Map<string, ProviderSessionState>();
+	state.set(`anthropic-messages:${sku.baseUrl}\u0000${sku.id}`, {
+		strictToolsDisabled: false,
+		fastModeDisabled: true,
+		replayUnsignedThinkingDisabled: false,
+		close() {},
+	} as ProviderSessionState);
+	await withEnv({ CLAUDE_CODE_USE_FOUNDRY: "1", FOUNDRY_BASE_URL: "https://foundry.example/anthropic" }, async () => {
+		expect(isAnthropicFastModeFallbackDisabled(state, sku)).toBe(true);
+		expect((await capture(sku, undefined, state)).speed).toBeUndefined();
+	});
 });
 
 it("clears only fast-mode learning and does not materialize an unused session", () => {

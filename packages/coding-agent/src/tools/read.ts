@@ -1534,9 +1534,12 @@ function repeatReadNotice(
 		hash = Bun.hash.wyhash(content.type, hash);
 		if (content.type === "text") {
 			hash = Bun.hash.wyhash(content.text, hash);
-		} else if (content.type === "image") {
+		} else if (content.type === "image" || content.type === "audio") {
 			hash = Bun.hash.wyhash(content.mimeType, hash);
 			hash = Bun.hash.wyhash(content.data, hash);
+		} else if (content.type === "video") {
+			// The id tracks the file's revision, so it covers the source and preview.
+			hash = Bun.hash.wyhash(content.videoId, hash);
 		}
 	}
 	const entry = tracker.get(path);
@@ -1546,7 +1549,9 @@ function repeatReadNotice(
 	}
 	entry.count++;
 	if (entry.count < REPEAT_READ_HINT_THRESHOLD) return;
-	const next = acceptsLineSelector(path) ? "use a narrower selector (path:A-B), or proceed" : "proceed";
+	const next = acceptsLineSelector(path, result.details?.contentType)
+		? "use a narrower selector (path:A-B), or proceed"
+		: "proceed";
 	return `[You have received this identical output ${entry.count} times. Re-reading '${path}' will not change it — ${next} with the edit.]`;
 }
 
@@ -1555,7 +1560,8 @@ function repeatReadNotice(
  * URLs and `lines` schemes do; selector-free schemes (`attachment://`),
  * opaque MCP resources and unregistered schemes would read the tail as part of the URL.
  */
-function acceptsLineSelector(path: string): boolean {
+function acceptsLineSelector(path: string, contentType: string | undefined): boolean {
+	if (contentType?.startsWith("audio/") || contentType?.startsWith("video/")) return false;
 	const router = InternalUrlRouter.instance();
 	if (!router.canResolve(path)) return true;
 	const scheme = extractUriScheme(router.normalize(path));
@@ -1918,7 +1924,9 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 		if (supportsVideoRead && selector === null) {
 			const kept = await this.session.keepMediaFile?.(absolutePath, "video");
 			const sourcePath = kept?.url ?? absolutePath;
-			const videoId = `vid_r_${Bun.hash(sourcePath).toString(36).slice(0, 12)}`;
+			// A kept copy is content-addressed; the live path is not, so key it on the file's revision.
+			const identity = kept ? sourcePath : `${sourcePath}\0${(await fs.stat(absolutePath)).mtimeMs}\0${fileSize}`;
+			const videoId = `vid_r_${Bun.hash(identity).toString(36).slice(0, 12)}`;
 			let preview: ImageContent | undefined;
 			try {
 				const sheet = await buildVideoContactSheetPng(absolutePath, meta, signal);

@@ -56,9 +56,9 @@ use crate::{
 	VoiceResult,
 	audio::{
 		CaptureOptions, CaptureStream, DepthTarget, JitterReserve, PlaybackOptions, PlaybackState,
-		PlaybackStream, PlaybackWriter,
+		PlaybackStream, PlaybackWriter, open_capture,
 	},
-	dump::{SampleTap, WavDump, sample_channel},
+	dump::{SampleSource, SampleTap, WavDump, sample_channel},
 	processing::PROCESSING_SAMPLE_RATE,
 };
 
@@ -548,6 +548,29 @@ impl LivePeerCore {
 			return Err("Native live WebRTC peer is closed".to_owned());
 		}
 
+		// Open and await the microphone before starting speaker playback or
+		// the peer. On macOS, AudioToolbox serializes every AudioQueue call
+		// through one `AudioQueueXPC_Bridge` dispatch queue: while CoreAudio
+		// holds input `AudioQueueStart` behind an unanswered microphone
+		// permission prompt, starting (or stopping on cancel) a playback
+		// AudioQueue synchronously blocks the tokio worker thread and prevents
+		// `close()` from cancelling startup. Playback must exist before the
+		// peer is built (`PeerEvents` holds its writer), so the open cannot
+		// overlap peer setup either.
+		let capture_dropped = Arc::new(AtomicU64::new(0));
+		let opening = open_capture(
+			PROCESSING_SAMPLE_RATE,
+			CaptureOptions { device: self.options.input_device.clone() },
+			{
+				let dropped = Arc::clone(&capture_dropped);
+				move || {
+					let (tap, source) = sample_channel(dropped);
+					Some((move |samples: &[f32]| tap.push(samples), source))
+				}
+			},
+		);
+		let (microphone, capture_source) = self.await_microphone(opening).await?;
+
 		let dumps = self
 			.options
 			.audio_dump_dir
@@ -560,9 +583,6 @@ impl LivePeerCore {
 			},
 			None => (None, Vec::new(), MicDumps::default(), Vec::new()),
 		};
-		let capture_dropped = Arc::new(AtomicU64::new(0));
-		let (capture_tap, capture_source) = sample_channel(Arc::clone(&capture_dropped));
-		let microphone = open_microphone(self.options.input_device.clone(), capture_tap);
 		let (reference_tap, reference_source) =
 			sample_channel(Arc::clone(&self.stats.reference_dropped));
 		speaker_taps.push(reference_tap);
@@ -660,13 +680,6 @@ impl LivePeerCore {
 			let _ = peer.close().await;
 			return Err(format!("Failed to install the live SDP offer: {error}"));
 		}
-		let microphone = match self.await_microphone(microphone).await {
-			Ok(microphone) => microphone,
-			Err(error) => {
-				let _ = peer.close().await;
-				return Err(error);
-			},
-		};
 		let (packet_tx, packet_rx) = flume::unbounded();
 		let mic_stop = Arc::new(AtomicBool::new(false));
 		let worker = MicWorker {
@@ -680,22 +693,23 @@ impl LivePeerCore {
 			stats: Arc::clone(&self.stats),
 			stop: Arc::clone(&mic_stop),
 		};
-		let mic_thread = match std::thread::Builder::new()
-			.name("omp-live-mic".to_owned())
-			.spawn(move || worker.run())
-		{
-			Ok(thread) => thread,
-			Err(error) => {
-				let _ = peer.close().await;
-				return Err(format!("Failed to start the live microphone thread: {error}"));
-			},
-		};
 		let mut resources_slot = self.resources.lock();
 		if self.closing.load(Ordering::Acquire) {
 			drop(resources_slot);
 			let _ = peer.close().await;
 			return Err("Native live WebRTC peer was closed while starting".to_owned());
 		}
+		let mic_thread = match std::thread::Builder::new()
+			.name("omp-live-mic".to_owned())
+			.spawn(move || worker.run())
+		{
+			Ok(thread) => thread,
+			Err(error) => {
+				drop(resources_slot);
+				let _ = peer.close().await;
+				return Err(format!("Failed to start the live microphone thread: {error}"));
+			},
+		};
 
 		let input_task = tokio::spawn(run_input_audio(
 			track,
@@ -725,8 +739,8 @@ impl LivePeerCore {
 	/// Wait for the microphone to open, giving up when the peer closes.
 	async fn await_microphone(
 		&self,
-		opening: oneshot::Receiver<VoiceResult<CaptureStream>>,
-	) -> VoiceResult<CaptureStream> {
+		opening: oneshot::Receiver<VoiceResult<(CaptureStream, SampleSource)>>,
+	) -> VoiceResult<(CaptureStream, SampleSource)> {
 		let mut signal_rx = self.signal_tx.subscribe();
 		let closed = async {
 			while !matches!(*signal_rx.borrow_and_update(), PeerSignal::Closed) {
@@ -736,10 +750,11 @@ impl LivePeerCore {
 			}
 		};
 		tokio::select! {
+			biased;
+			() = closed => Err("Native live WebRTC peer was closed while opening the microphone".to_owned()),
 			opened = opening => {
 				opened.map_err(|_| "The live microphone opener stopped".to_owned())?
 			},
-			() = closed => Err("Native live WebRTC peer was closed while opening the microphone".to_owned()),
 		}
 	}
 
@@ -954,34 +969,6 @@ async fn run_data_channel(data_channel: Arc<dyn DataChannel>, core: Weak<LivePee
 	if let Some(core) = core.upgrade() {
 		core.report_failure("Live data channel closed unexpectedly".to_owned());
 	}
-}
-
-/// Open the microphone on its own thread: the OS may hold the open behind a
-/// permission prompt. A stream that opens after its receiver gave up (the
-/// peer closed) is stopped at once.
-fn open_microphone(
-	device: Option<String>,
-	tap: SampleTap,
-) -> oneshot::Receiver<VoiceResult<CaptureStream>> {
-	let (opened_tx, opened_rx) = oneshot::channel();
-	let spawned = std::thread::Builder::new()
-		.name("omp-live-mic-open".to_owned())
-		.spawn(move || {
-			let opened = CaptureStream::start(
-				PROCESSING_SAMPLE_RATE,
-				CaptureOptions { device },
-				move |samples| tap.push(samples),
-			);
-			if let Err(Ok(mut stream)) = opened_tx.send(opened) {
-				let _ = stream.stop();
-			}
-		});
-	if let Err(error) = spawned {
-		let (failed_tx, failed_rx) = oneshot::channel();
-		let _ = failed_tx.send(Err(format!("Failed to start the live microphone opener: {error}")));
-		return failed_rx;
-	}
-	opened_rx
 }
 
 /// Forward encoded microphone packets to the peer once it connects; packets
@@ -1324,5 +1311,55 @@ mod tests {
 		assert_eq!(played, 2 * OUTPUT_FRAME_SAMPLES);
 		assert_eq!(decoder.stats.empty_payloads, 1);
 		assert_eq!(decoder.stats.lost_frames, 0);
+	}
+
+	fn idle_peer() -> Arc<LivePeerCore> {
+		Arc::new(LivePeerCore::new(
+			LiveCallbacks {
+				event:   Box::new(|_| {}),
+				levels:  Box::new(|_, _| {}),
+				failure: Box::new(|_| {}),
+			},
+			LiveOptions::default(),
+		))
+	}
+
+	/// `close()` must cancel a microphone open held by the OS without waiting
+	/// for the opener to reply, and cancellation must win even when both are
+	/// already ready.
+	#[tokio::test]
+	async fn close_cancels_pending_microphone_open() {
+		use std::{
+			future::Future,
+			pin::pin,
+			task::{Context, Waker},
+		};
+
+		let peer = idle_peer();
+		let (_tx, rx) = oneshot::channel();
+		let mut wait = pin!(peer.await_microphone(rx));
+		let mut cx = Context::from_waker(Waker::noop());
+		assert!(
+			wait.as_mut().poll(&mut cx).is_pending(),
+			"await_microphone must stay pending until the opener replies or close() runs"
+		);
+		peer.close().await;
+		let result = tokio::time::timeout(Duration::from_secs(1), wait)
+			.await
+			.expect("await_microphone returns promptly on close");
+		assert_eq!(
+			result.err().as_deref(),
+			Some("Native live WebRTC peer was closed while opening the microphone")
+		);
+
+		let closed_peer = idle_peer();
+		closed_peer.close().await;
+		let (tx, rx) = oneshot::channel();
+		let _ = tx.send(Err("should lose to close".to_owned()));
+		let result = closed_peer.await_microphone(rx).await;
+		assert_eq!(
+			result.err().as_deref(),
+			Some("Native live WebRTC peer was closed while opening the microphone")
+		);
 	}
 }
