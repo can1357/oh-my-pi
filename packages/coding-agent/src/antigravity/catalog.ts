@@ -1,82 +1,140 @@
-import type { ProviderModelConfig } from "@oh-my-pi/pi-coding-agent";
+import type { Api, Effort as EffortType, Model } from "@oh-my-pi/pi-ai";
 import { Effort } from "@oh-my-pi/pi-ai";
-import { ensureAccounts, linkedAccountIds } from "./accounts";
+import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import { seedModels } from "@oh-my-pi/pi-catalog/compat/providers";
+import type { ProviderModelConfig } from "@oh-my-pi/pi-coding-agent";
+import { ensureAccounts } from "./accounts";
 import { runAgy } from "./cli";
 
 export const cost = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
 export const imageModel = "gemini-nano-banana-3";
-const levels: Effort[] = [Effort.Low, Effort.Medium, Effort.High, Effort.XHigh, Effort.Max];
-const standard = levels.slice(0, 3);
-const extended = levels.slice(0, 4);
+const levels: EffortType[] = [Effort.Low, Effort.Medium, Effort.High, Effort.XHigh, Effort.Max];
 
-function chat(id: string, name: string, defaultLevel?: Effort, efforts = standard): ProviderModelConfig {
-	const claude = id.startsWith("claude-");
+const seedModelsById = new Map(
+	seedModels<"antigravity-acp">("antigravity")
+		.map(spec => buildModel(spec))
+		.map(model => [model.id, model] as const),
+);
+
+function providerModel(model: Model<Api>): ProviderModelConfig {
+	const input = model.input.filter(
+		(value): value is "text" | "image" | "audio" => value === "text" || value === "image" || value === "audio",
+	);
 	return {
-		id,
-		name,
-		input: ["text", "image", "audio"],
-		cost,
-		contextWindow: claude ? 1_000_000 : 1_048_576,
-		maxTokens: claude ? 128_000 : 262_144,
-		reasoning: Boolean(defaultLevel),
-		thinking: defaultLevel ? { mode: "effort", defaultLevel, efforts } : undefined,
+		id: model.id,
+		name: model.name,
+		kind: model.kind,
+		input,
+		cost: {
+			input: model.cost.input,
+			output: model.cost.output,
+			cacheRead: model.cost.cacheRead,
+			cacheWrite: model.cost.cacheWrite,
+		},
+		contextWindow: model.contextWindow ?? 0,
+		maxTokens: model.maxTokens ?? 0,
+		reasoning: model.reasoning,
+		...(model.thinking ? { thinking: model.thinking } : {}),
 	};
 }
 
-const offlineChatModels: ProviderModelConfig[] = [
-	chat("gemini-4-neon", "Gemini Neon", Effort.High, extended),
-	chat("gemini-4-carbon", "Gemini Carbon", Effort.Medium),
-	chat("gemini-4-hydrogen", "Gemini Hydrogen", Effort.Medium, extended),
-	chat("gemini-helium", "Gemini Helium", Effort.High, extended),
-	chat("gemini-pro-orchestrator-neon", "Orchestrator (Neon)"),
-	chat("gemini-pro-orchestrator", "Orchestrator (Carbon)"),
-	chat("claude-opus-5-5", "Claude Opus 5.5", Effort.Medium),
-	chat("claude-sonnet-5-5", "Claude Sonnet 5.5", Effort.Medium),
-];
+function imageSeed(): ProviderModelConfig {
+	const seed = seedModelsById.get(imageModel);
+	if (!seed) throw new Error("The Antigravity catalog has no image model.");
+	return { ...providerModel(seed), api: "antigravity-acp" };
+}
 
-export const models: ProviderModelConfig[] = [
-	{
-		id: imageModel,
-		name: "Nano Banana 3",
-		kind: "image",
-		api: "antigravity-acp",
-		input: ["text", "image"],
+export const models: ProviderModelConfig[] = [imageSeed()];
+
+const offlineChatModels: ProviderModelConfig[] = Array.from(seedModelsById.values())
+	.filter(model => model.kind !== "image")
+	.map(providerModel);
+
+function fallbackModel(
+	id: string,
+	name: string,
+	level?: EffortType,
+	efforts = levels.slice(0, 3),
+): ProviderModelConfig {
+	return {
+		id,
+		name,
+		input: ["text"],
 		cost,
-		reasoning: false,
 		contextWindow: 0,
 		maxTokens: 0,
-	},
-];
+		reasoning: Boolean(level),
+		...(level ? { thinking: { mode: "effort", defaultLevel: level, efforts } } : {}),
+	};
+}
 
 export function parseAgyModelList(stdout: string): ProviderModelConfig[] {
-	const families = new Map<string, { name: string; efforts: Set<Effort> }>();
+	const rows: { slug: string; label: string; effort?: EffortType }[] = [];
 	for (const line of Bun.stripANSI(stdout).split(/\r?\n/)) {
 		const match = /^([\w.-]+)(?:\t+| {2,})(.+?)\s*$/.exec(line);
 		if (!match) continue;
 		const [, slug, label] = match;
+		if (slug === imageModel) continue;
 		const effort = levels.find(level => slug.endsWith(`-${level}`) && label.toLowerCase().endsWith(`(${level})`));
-		const id = effort ? slug.slice(0, -effort.length - 1) : slug;
-		if (id === imageModel) continue;
-		const name = effort ? label.slice(0, -effort.length - 2).trimEnd() : label;
-		let family = families.get(id);
-		if (!family) families.set(id, (family = { name, efforts: new Set() }));
-		if (effort) family.efforts.add(effort);
+		rows.push({ slug, label, ...(effort ? { effort } : {}) });
 	}
-	if (!families.size) throw new Error("Could not parse the agy model list.");
-	return Array.from(families, ([id, family]) => {
-		const available = levels.filter(level => family.efforts.has(level));
-		const preferred = offlineChatModels.find(model => model.id === id)?.thinking?.defaultLevel;
-		const level = preferred && family.efforts.has(preferred) ? preferred : family.efforts.values().next().value;
-		return chat(id, family.name, level, available);
-	});
+	if (!rows.length) throw new Error("Could not parse the agy model list.");
+
+	const families = new Map<string, typeof rows>();
+	for (const row of rows) {
+		const base = row.effort ? row.slug.slice(0, -row.effort.length - 1) : row.slug;
+		const family = families.get(base);
+		if (family) family.push(row);
+		else families.set(base, [row]);
+	}
+
+	const parsed: ProviderModelConfig[] = [];
+	for (const [base, family] of families) {
+		const available = levels.filter(level => family.some(row => row.effort === level));
+		if (available.length > 1) {
+			const seed = seedModelsById.get(base);
+			const name = seed?.name ?? family[0]!.label.replace(/\s*\((?:Low|Medium|High|XHigh|Max)\)$/i, "").trimEnd();
+			const configured = seed ? providerModel(seed) : fallbackModel(base, name);
+			const preferred = seed?.thinking?.defaultLevel;
+			const level = preferred && available.includes(preferred) ? preferred : available[0];
+			parsed.push({
+				...configured,
+				id: base,
+				name,
+				reasoning: true,
+				thinking: { mode: "effort", defaultLevel: level, efforts: available },
+			});
+			continue;
+		}
+		for (const row of family) {
+			const exact = seedModelsById.get(row.slug);
+			if (exact) {
+				parsed.push(providerModel(exact));
+				continue;
+			}
+			const baseSeed = seedModelsById.get(base);
+			if (baseSeed && row.slug === baseSeed.id) {
+				parsed.push(providerModel(baseSeed));
+			} else if (baseSeed) {
+				parsed.push({
+					...providerModel(baseSeed),
+					id: row.slug,
+					name: row.label,
+					reasoning: false,
+					thinking: undefined,
+				});
+			} else {
+				parsed.push(fallbackModel(row.slug, row.label));
+			}
+		}
+	}
+	return parsed;
 }
 
 export async function fetchDynamicModels(): Promise<ProviderModelConfig[]> {
 	try {
 		const accounts = await ensureAccounts();
-		const linked = linkedAccountIds();
-		const account = linked ? accounts.find(item => linked.includes(item.id)) : accounts[0];
-		if (linked && !account) return offlineChatModels;
+		const account = accounts[0];
 		const result = await runAgy(["models"], { home: account?.home, timeout: 10_000 });
 		if (result.code !== 0) throw new Error("Could not list agy models. Check agy login --status.");
 		return parseAgyModelList(result.stdout);

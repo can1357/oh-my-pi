@@ -1,6 +1,6 @@
-import { closeSync, mkdirSync, openSync } from "node:fs";
+import { mkdirSync } from "node:fs";
 import { join } from "node:path";
-import { isRecord } from "@oh-my-pi/pi-utils";
+import { acquireFileLock, isRecord } from "@oh-my-pi/pi-utils";
 import { accountsRoot, agyInvocation } from "./cli";
 import { numberField } from "./parse";
 
@@ -54,18 +54,15 @@ export async function runCli(
 ): Promise<NativeResult> {
 	turn.signal?.throwIfAborted();
 	const promptText = replay ? `${replay}\n\n---\n\n${prompt}` : prompt;
-	const useStdin = Buffer.byteLength(promptText, "utf8") > 100_000;
-	const args = useStdin
-		? [
-				"--model",
-				turn.model,
-				"--input-format",
-				"stream-json",
-				"--output-format",
-				"stream-json",
-				"--disable-slash-commands",
-			]
-		: [`-p=${promptText}`, "--model", turn.model, "--output-format", "stream-json", "--disable-slash-commands"];
+	const args = [
+		"--model",
+		turn.model,
+		"--input-format",
+		"stream-json",
+		"--output-format",
+		"stream-json",
+		"--disable-slash-commands",
+	];
 	if (turn.effort) args.push("--effort", turn.effort);
 	if (previous) args.push("--conversation", previous);
 	const readOnly = turn.agent === "agy-readonly";
@@ -95,16 +92,14 @@ export async function runCli(
 	const child = Bun.spawn(cmd, {
 		cwd: turn.cwd,
 		env: invocation.env,
-		stdin: useStdin ? "pipe" : "ignore",
+		stdin: "pipe",
 		stdout: "pipe",
 		stderr: "pipe",
 		signal: turn.signal,
 		timeout: 60 * 60_000,
 	});
-	if (useStdin && child.stdin) {
-		child.stdin.write(`${JSON.stringify({ event: "user", message: { content: promptText } })}\n`);
-		child.stdin.end();
-	}
+	child.stdin!.write(`${JSON.stringify({ event: "user", message: { content: promptText } })}\n`);
+	child.stdin!.end();
 	const stderrPromise = Bun.readableStreamToText(child.stderr as ReadableStream<Uint8Array>);
 	const reader = (child.stdout as ReadableStream<Uint8Array>).getReader();
 	const decoder = new TextDecoder();
@@ -246,22 +241,11 @@ export async function runCli(
 
 export async function lockAccount(id: string, signal?: AbortSignal) {
 	signal?.throwIfAborted();
-	const lockDir = join(accountsRoot, "locks");
-	mkdirSync(lockDir, { recursive: true, mode: 0o700 });
-	const fd = openSync(join(lockDir, `${id}.lock`), "a", 0o600);
-	try {
-		const lock = Bun.spawn([Bun.which("flock") ?? "/usr/bin/flock", "-x", "0"], {
-			stdin: fd,
-			stdout: "ignore",
-			stderr: "ignore",
-			signal,
-		});
-		const code = await lock.exited;
-		signal?.throwIfAborted();
-		if (code !== 0) throw new Error("Could not lock the agy account.");
-		return () => closeSync(fd);
-	} catch (error) {
-		closeSync(fd);
-		throw error;
-	}
+	mkdirSync(join(accountsRoot, "locks"), { recursive: true, mode: 0o700 });
+	const lock = await acquireFileLock(join(accountsRoot, "locks", id), {
+		retries: 7_200,
+		retryDelayMs: 100,
+		signal,
+	});
+	return () => lock.release();
 }

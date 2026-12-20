@@ -4,7 +4,7 @@ import { join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { Subprocess } from "bun";
 import { Database } from "bun:sqlite";
-import type { ExtensionAPI, ExtensionContext, ExtensionAgentMessage } from "@oh-my-pi/pi-coding-agent";
+import type { ExtensionAgentMessage } from "@oh-my-pi/pi-coding-agent";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import { isRecord } from "@oh-my-pi/pi-utils";
 import type { AgyAccount } from "./accounts";
@@ -113,6 +113,7 @@ export interface SubagentTranscript {
 
 interface PendingToolHost {
 	results: Map<string, Promise<NativeToolResult>>;
+	toolCalls: Map<string, NativeToolCall>;
 	resumes: Map<string, () => void>;
 	runs: Map<string, AgyStreamRun>;
 	sideRuns: Map<string, AgyStreamRun>;
@@ -124,6 +125,7 @@ interface PendingToolHost {
 const hostKey = Symbol.for("omp.antigravity.stream.host");
 const host = ((globalThis as typeof globalThis & { [hostKey]?: PendingToolHost })[hostKey] ??= {
 	results: new Map(),
+	toolCalls: new Map(),
 	resumes: new Map(),
 	runs: new Map(),
 	sideRuns: new Map(),
@@ -140,6 +142,22 @@ export function pendingSubagentMeta(id: string) {
 	return host.subagentMeta.get(id);
 }
 
+export function pendingToolCall(id: string) {
+	return host.toolCalls.get(id);
+}
+
+export function cancelRunForTool(id: string) {
+	for (const map of [host.runs, host.sideRuns]) {
+		for (const [session, run] of map) {
+			if (!run.hasPendingTool(id)) continue;
+			map.delete(session);
+			run.cancel();
+			return true;
+		}
+	}
+	return false;
+}
+
 export function resumePendingTool(id: string) {
 	const resume = host.resumes.get(id);
 	if (resume) {
@@ -150,6 +168,7 @@ export function resumePendingTool(id: string) {
 
 export function forgetPendingToolResult(id: string) {
 	host.results.delete(id);
+	host.toolCalls.delete(id);
 	host.resumes.delete(id);
 	host.subagentMeta.delete(id);
 }
@@ -374,7 +393,7 @@ export function readSubagentTranscript(logPaths: readonly string[], fallbackMode
 	const messages: ExtensionAgentMessage[] = [];
 	let sentMessage = "";
 	let finalText = "";
-	let lastCall: { id: string; name: string } | undefined;
+	const pendingCalls: { id: string; name: string }[] = [];
 	let lastToolName = "";
 	let lastMeaningful: { type: string; content: string; toolCalls: number; status: string } | undefined;
 	let sentGeneric = false;
@@ -411,7 +430,7 @@ export function readSubagentTranscript(logPaths: readonly string[], fallbackMode
 				const args = isRecord(call.args) ? call.args : {};
 				const id = `agy_sub_${String(row.step_index ?? requests)}_${callIndex}_${name}`;
 				blocks.push({ type: "toolCall", id, name, arguments: args });
-				lastCall = { id, name };
+				pendingCalls.push({ id, name });
 				lastToolName = name;
 				if (name === "send_message") {
 					const rawMessage = args.Message ?? args.message;
@@ -432,16 +451,16 @@ export function readSubagentTranscript(logPaths: readonly string[], fallbackMode
 					transcriptAssistant(blocks, model, "toolUse", timestamp, transcriptUsage(input, output, cacheRead)),
 				);
 		} else if (content.trim()) {
-			if (lastCall) {
+			const call = pendingCalls.shift();
+			if (call) {
 				messages.push({
 					role: "toolResult",
-					toolCallId: lastCall.id,
-					toolName: lastCall.name,
+					toolCallId: call.id,
+					toolName: call.name,
 					content: [{ type: "text", text: content }],
 					isError: false,
 					timestamp,
 				});
-				lastCall = undefined;
 			} else {
 				messages.push(
 					transcriptAssistant(
@@ -634,8 +653,11 @@ export function translateTodoSteps(session: string, params: Record<string, unkno
 		}
 		break;
 	}
-	host.todoMirrors.set(session, mirror);
 	return ops;
+}
+
+export function recordTodoApplied(session: string, op: Record<string, unknown>) {
+	host.todoMirrors.set(session, todoOp(host.todoMirrors.get(session) ?? [], op));
 }
 
 export function mapNativeCall(nativeName: string, params: Record<string, unknown>, cwd: string): MappedCall | null {
@@ -1045,8 +1067,7 @@ export interface StartRunInput {
 	session: string;
 	prefix: string;
 	account: AgyAccount;
-	ctx: ExtensionContext;
-	pi: ExtensionAPI;
+	cwd: string;
 	model: string;
 	effort?: string;
 	prompt: PromptPart[];
@@ -1067,11 +1088,12 @@ export class AgyStreamRun {
 	conversationId = "";
 	anyText = false;
 	lastEmittedToolId: string | undefined;
+	lastExecutedToolId: string | undefined;
 	final: FinalResult | undefined;
 	error: Error | undefined;
 	canceled = false;
 	paused = false;
-	#child: Subprocess<"pipe" | "ignore", "pipe", "pipe"> | undefined;
+	#child: Subprocess<"pipe", "pipe", "pipe"> | undefined;
 	#unlock: (() => void) | undefined;
 	#attachmentDir: string | undefined;
 	#pending: PendingNativeTool[] = [];
@@ -1088,7 +1110,7 @@ export class AgyStreamRun {
 		this.session = input.session;
 		this.prefix = input.prefix;
 		this.account = input.account;
-		this.cwd = input.ctx.cwd;
+		this.cwd = input.cwd;
 		this.#unlock = input.unlock;
 		this.#input = input;
 	}
@@ -1100,18 +1122,15 @@ export class AgyStreamRun {
 		this.#attachmentDir = materialized.dir;
 		const promptText =
 			!input.previous && input.replay ? `${input.replay}\n\n---\n\n${materialized.text}` : materialized.text;
-		const useStdin = Buffer.byteLength(promptText, "utf8") > 100_000;
-		const args = useStdin
-			? [
-					"--model",
-					input.model,
-					"--input-format",
-					"stream-json",
-					"--output-format",
-					"stream-json",
-					"--disable-slash-commands",
-				]
-			: [`-p=${promptText}`, "--model", input.model, "--output-format", "stream-json", "--disable-slash-commands"];
+		const args = [
+			"--model",
+			input.model,
+			"--input-format",
+			"stream-json",
+			"--output-format",
+			"stream-json",
+			"--disable-slash-commands",
+		];
 		if (input.effort) args.push("--effort", input.effort);
 		if (input.previous) args.push("--conversation", input.previous);
 		const readOnly = input.readOnly;
@@ -1140,17 +1159,15 @@ export class AgyStreamRun {
 		const child = Bun.spawn(cmd, {
 			cwd: this.cwd,
 			env: invocation.env,
-			stdin: useStdin ? "pipe" : "ignore",
+			stdin: "pipe",
 			stdout: "pipe",
 			stderr: "pipe",
 			timeout: 60 * 60_000,
 		});
 		this.#child = child;
 		this.#stderrPromise = Bun.readableStreamToText(child.stderr as ReadableStream<Uint8Array>);
-		if (useStdin && child.stdin) {
-			child.stdin.write(`${JSON.stringify({ event: "user", message: { content: promptText } })}\n`);
-			child.stdin.end();
-		}
+		child.stdin!.write(`${JSON.stringify({ event: "user", message: { content: promptText } })}\n`);
+		child.stdin!.end();
 		this.#started = true;
 		void this.#pump();
 	}
@@ -1223,6 +1240,7 @@ export class AgyStreamRun {
 					})),
 				});
 				this.#createdIds.push(id);
+				this.lastExecutedToolId = id;
 				this.events.push({
 					type: "tool",
 					call: { id, nativeName: "invoke_subagent", params, mapped, done: Promise.resolve(spawn) },
@@ -1247,7 +1265,6 @@ export class AgyStreamRun {
 					if (!mapped) return;
 					this.pause();
 					const dbArgs = mapped.defer ? this.#enrichDeferredCall(nativeName, params, mapped) : undefined;
-					if (mapped.defer) this.resume();
 					const id = `agy_${this.#input.session}_${++host.seq}_${randomUUID().slice(0, 8)}`;
 					const done = Promise.withResolvers<NativeToolResult>();
 					const pending: PendingNativeTool = {
@@ -1264,7 +1281,11 @@ export class AgyStreamRun {
 					this.#pending.push(pending);
 					this.#createdIds.push(id);
 					host.results.set(id, done.promise);
-					if (!mapped.defer) host.resumes.set(id, () => this.resume());
+					host.toolCalls.set(id, { id, nativeName, params, mapped, done: done.promise });
+					host.resumes.set(id, () => {
+						this.lastExecutedToolId = id;
+						this.resume();
+					});
 					this.events.push({
 						type: "tool",
 						call: { id, nativeName, params, mapped, done: done.promise },
@@ -1585,20 +1606,33 @@ export class AgyStreamRun {
 	disposePending() {
 		for (const id of this.#createdIds.splice(0)) {
 			host.results.delete(id);
+			host.toolCalls.delete(id);
 			host.resumes.delete(id);
 			host.subagentMeta.delete(id);
 		}
 	}
 
+	hasPendingTool(id: string) {
+		return this.#pending.some(tool => tool.id === id);
+	}
+
+	toolExecuted(id: string) {
+		return this.lastExecutedToolId === id;
+	}
+
+	markToolExecuted(id: string) {
+		this.lastExecutedToolId = id;
+	}
+
 	cancel(error = "Cancelled.") {
 		if (this.canceled) return;
 		this.canceled = true;
+		this.events.close();
 		try {
 			if (this.#child) process.kill(this.#child.pid, "SIGKILL");
 		} catch {}
 		for (const tool of this.#pending.splice(0)) tool.resolve(this.#pendingResult(error));
 		this.disposePending();
-		this.events.close();
 		if (!this.#started) this.#releaseResources();
 	}
 

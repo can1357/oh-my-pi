@@ -1,22 +1,23 @@
 import { mkdtemp, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { ProviderConfig } from "@oh-my-pi/pi-coding-agent";
 import type { GeneratedImage } from "@oh-my-pi/pi-ai/images";
-import { parseImageMetadata } from "@oh-my-pi/pi-utils";
+import { ProviderHttpError } from "@oh-my-pi/pi-ai/error";
+import type { ProviderConfig } from "@oh-my-pi/pi-coding-agent";
+import { logger, parseImageMetadata, prompt } from "@oh-my-pi/pi-utils";
 import {
 	accountsForRequest,
 	clearAccountFailure,
 	ensureAccounts,
 	isAccountCooling,
-	linkedAccountIds,
 	markAccountFailure,
 	markAccountUsed,
-	nextAccountReadyAt,
 } from "./accounts";
 import { runAgy } from "./cli";
 import { cost, imageModel } from "./catalog";
 import { isAuthFailure, isRateLimited } from "./errors";
+import imageAgentDefinition from "./image-agent.md" with { type: "text" };
+import imageRequestTemplate from "./image-request.md" with { type: "text" };
 import { stageImage } from "./media";
 import { lockAccount, runCli } from "./native";
 import { invalidateUsage, rankAccounts, rateLimitDelay } from "./usage";
@@ -35,34 +36,31 @@ async function generatedImage(brain: string): Promise<GeneratedImage> {
 	throw new Error("generate_image returned no valid image.");
 }
 
+async function writeImageAgent(home: string) {
+	await Bun.write(join(home, ".gemini", "config", "agents", "agy-image.md"), imageAgentDefinition);
+}
+
 export const generateImage: NonNullable<ProviderConfig["generateImage"]> = async (model, request, options) => {
 	if (model.id !== imageModel) throw new Error(`Unsupported image model: ${model.id}.`);
 	if (!request.prompt.trim()) throw new Error("Describe the image to generate.");
 	if ((request.count ?? 1) !== 1) throw new Error("agy supports one image per request.");
 	const { signal, apiKey } = options;
 	signal?.throwIfAborted();
-	const selected =
-		typeof apiKey === "function" ? await apiKey({ error: undefined, lastChance: false, signal }) : undefined;
-	const requestedId = typeof selected === "object" ? selected.oauthIdentity?.accountId : undefined;
 	const all = await ensureAccounts();
 	if (!all.length) throw new Error("Open /login and choose Antigravity (agy) to generate images.");
-	const ready = await accountsForRequest(requestedId, linkedAccountIds(), "gemini");
-	const scoped = requestedId ? ready.filter(account => account.id === requestedId) : ready;
-	if (!scoped.length) {
-		const until = nextAccountReadyAt(all, "gemini");
-		throw new Error(
-			`429 RESOURCE_EXHAUSTED. Antigravity image generation is unavailable${until ? ` until ${new Date(until).toLocaleString("en-US")}` : ""}.`,
-		);
+	const ready = await accountsForRequest(undefined, undefined, "gemini");
+	const fallback = await rankAccounts(ready, imageChatModel, signal);
+	const isResolver = typeof apiKey === "function";
+	if (!isResolver && !fallback.length) {
+		throw new ProviderHttpError("429 RESOURCE_EXHAUSTED. Antigravity image generation is unavailable.", 429, {
+			code: "rate_limit",
+		});
 	}
-	const preferred = requestedId ? scoped.find(account => account.id === requestedId) : undefined;
-	const rest = await rankAccounts(
-		scoped.filter(account => account.id !== preferred?.id),
-		imageChatModel,
-		signal,
-	);
-	const ranked = preferred ? [preferred, ...rest] : rest;
-	let directory: string | undefined;
 	const errors: Error[] = [];
+	const attempted = new Set<string>();
+	let lastError: Error | undefined;
+	let previousKey: string | undefined;
+	let directory: string | undefined;
 	try {
 		directory = await mkdtemp(join(tmpdir(), "agy-image-"));
 		const paths = request.inputImages?.map((image, i) => stageImage(directory!, i, image));
@@ -72,9 +70,41 @@ export const generateImage: NonNullable<ProviderConfig["generateImage"]> = async
 			AspectRatio: request.aspectRatio,
 			ImagePaths: paths?.length ? paths : undefined,
 		};
-		const prompt = `Call generate_image once with these arguments: ${JSON.stringify(args)}${request.imageSize ? `\nRequested output size: ${request.imageSize}` : ""}`;
-		for (let index = 0; index < ranked.length; index++) {
-			const account = ranked[index]!;
+		const text = prompt.render(imageRequestTemplate, {
+			arguments: JSON.stringify(args),
+			imageSize: request.imageSize,
+		});
+		const maxAttempts = all.length + (isResolver ? 2 : 0);
+		for (let attempt = 0; attempt < maxAttempts; attempt++) {
+			signal?.throwIfAborted();
+			let selectedId: string | undefined;
+			let resolvedKey: string | undefined;
+			if (isResolver) {
+				const selected = await apiKey({ error: lastError, lastChance: attempt > 0, signal, previousKey });
+				if (typeof selected === "string") resolvedKey = selected;
+				else if (selected) {
+					resolvedKey = selected.apiKey;
+					selectedId = selected.oauthIdentity?.accountId;
+				}
+				if (!selected) break;
+			}
+			let account = selectedId ? all.find(item => item.id === selectedId) : undefined;
+			if (selectedId && !account) {
+				lastError = new Error(`Antigravity account ${selectedId} is not linked.`);
+				continue;
+			}
+			if (!account) {
+				account = fallback.find(item => !attempted.has(item.id));
+			} else if (attempted.has(account.id)) {
+				lastError = new Error("Antigravity selected an already-failed account.");
+				continue;
+			}
+			if (!account) break;
+			attempted.add(account.id);
+			if (isAccountCooling(account.id, "gemini")) {
+				lastError = new Error("429 RESOURCE_EXHAUSTED.");
+				continue;
+			}
 			const unlock = await lockAccount(account.id, signal);
 			if (isAccountCooling(account.id, "gemini")) {
 				unlock();
@@ -85,6 +115,7 @@ export const generateImage: NonNullable<ProviderConfig["generateImage"]> = async
 			let succeeded = false;
 			let toolStarted = false;
 			try {
+				await writeImageAgent(account.home);
 				const result = await runCli(
 					{
 						cwd: directory,
@@ -108,7 +139,7 @@ export const generateImage: NonNullable<ProviderConfig["generateImage"]> = async
 						},
 					},
 					account.home,
-					prompt,
+					text,
 				);
 				if (!session || session !== result.sessionId || !succeeded) {
 					throw new Error(`generate_image failed. ${response.trim().slice(0, 400)}`);
@@ -142,17 +173,21 @@ export const generateImage: NonNullable<ProviderConfig["generateImage"]> = async
 					markAccountFailure(account.id, delay, "gemini");
 					errors.push(failure);
 					if (toolStarted) throw failure;
-					if (index + 1 < ranked.length) await Bun.sleep(800 + Math.floor(Math.random() * 1_600));
-					signal?.throwIfAborted();
+					lastError = failure;
+					previousKey = resolvedKey;
+					if (!isResolver && attempt + 1 < fallback.length)
+						await Bun.sleep(800 + Math.floor(Math.random() * 1_600));
 					continue;
 				}
 				if (isAuthFailure(failure)) {
 					invalidateUsage(account.id);
-					markAccountFailure(account.id, 5 * 60_000 + Math.floor(Math.random() * 5 * 60_000), "gemini");
+					markAccountFailure(account.id, 5 * 60_000 + Math.floor(Math.random() * 10 * 60_000), "gemini");
 					errors.push(failure);
 					if (toolStarted) throw failure;
-					if (index + 1 < ranked.length) await Bun.sleep(800 + Math.floor(Math.random() * 1_600));
-					signal?.throwIfAborted();
+					lastError = failure;
+					previousKey = resolvedKey;
+					if (!isResolver && attempt + 1 < fallback.length)
+						await Bun.sleep(800 + Math.floor(Math.random() * 1_600));
 					continue;
 				}
 				throw failure;
@@ -165,8 +200,12 @@ export const generateImage: NonNullable<ProviderConfig["generateImage"]> = async
 								home: account.home,
 								timeout: 10_000,
 							});
-							if (cleanup.code !== 0)
-								process.stderr.write(`Could not remove agy image conversation ${session}.\n`);
+							if (cleanup.code !== 0) {
+								logger.warn("Could not remove an agy image conversation", {
+									conversationId: session,
+									code: cleanup.code,
+								});
+							}
 						} finally {
 							await rm(join(account.home, ".gemini", "antigravity-cli", "brain", session), {
 								recursive: true,
@@ -175,15 +214,23 @@ export const generateImage: NonNullable<ProviderConfig["generateImage"]> = async
 						}
 					}
 				} catch (error) {
-					process.stderr.write(
-						`Could not clean up agy image session: ${error instanceof Error ? error.message : String(error)}\n`,
-					);
+					logger.warn("Could not clean up an agy image session", {
+						error: error instanceof Error ? error.message : String(error),
+					});
 				} finally {
 					unlock();
 				}
 			}
 		}
-		throw errors.at(-1) ?? new Error("Antigravity image generation failed.");
+		const last = errors.at(-1);
+		if (last && (isRateLimited(last) || isAuthFailure(last))) {
+			throw new ProviderHttpError(last.message, isRateLimited(last) ? 429 : 401, {
+				code: isRateLimited(last) ? "rate_limit" : "authentication",
+			});
+		}
+		if (!last)
+			throw new ProviderHttpError("Antigravity image generation is unavailable.", 429, { code: "rate_limit" });
+		throw last;
 	} finally {
 		if (directory) await rm(directory, { recursive: true, force: true });
 	}

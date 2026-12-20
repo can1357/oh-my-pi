@@ -1,6 +1,7 @@
 import { existsSync, mkdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { agyCredentialEnv } from "@oh-my-pi/pi-ai/providers/antigravity-cli/credentials";
 
 export const provider = "antigravity";
 export const agyPath = process.env.AGY_BIN || Bun.which("agy") || `${homedir()}/.local/bin/agy`;
@@ -42,6 +43,7 @@ export function agyEnv(home = homedir(), browser = false) {
 	}
 	env.HOME = home;
 	if (env.XDG_CONFIG_HOME) env.XDG_CONFIG_HOME = join(home, ".config");
+	for (const [key, value] of Object.entries(agyCredentialEnv())) env[key] = value;
 	return env;
 }
 
@@ -70,7 +72,7 @@ export function agyInvocation(args: string[], home = homedir(), browser = false)
 	if (!existsSync(globalStateDir)) mkdirSync(globalStateDir, { recursive: true, mode: 0o700 });
 	return {
 		cmd: [bwrap, "--dev-bind", "/", "/", "--bind", stateDir, globalStateDir, "--", agyPath, ...args],
-		env: agyEnv(homedir(), browser),
+		env: { ...agyEnv(homedir(), browser), ...agyCredentialEnv() },
 	};
 }
 

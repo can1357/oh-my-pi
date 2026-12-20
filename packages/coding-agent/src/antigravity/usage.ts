@@ -1,7 +1,7 @@
 import { existsSync } from "node:fs";
 import type { UsageLimit, UsageProvider, UsageReport, UsageWindow } from "@oh-my-pi/pi-ai";
 import type { AgyAccount } from "./accounts";
-import { ensureAccounts, lastUsedAt, ompLoginMarker } from "./accounts";
+import { ensureAccounts, familyOfModel, lastUsedAt, ompLoginMarker } from "./accounts";
 import { accountId, provider, readAgy } from "./cli";
 
 export interface UsageBucket {
@@ -140,9 +140,9 @@ export function invalidateUsage(id: string) {
 }
 
 export function usageCandidate(groups: UsageGroup[], model: string): UsageCandidate {
-	const thirdParty = /^(claude|gpt)/i.test(model);
+	const thirdParty = familyOfModel(model) === "claude";
 	const focused = groups.filter(group => (thirdParty ? /claude|gpt/i.test(group.name) : /gemini/i.test(group.name)));
-	const buckets = (focused.length ? focused : groups).flatMap(group => group.buckets);
+	const buckets = focused.flatMap(group => group.buckets);
 	const points = buckets
 		.map(bucket => ({
 			remaining:
@@ -180,9 +180,10 @@ export async function rateLimitDelay(
 		if (signal?.aborted) throw error;
 	}
 	if (!groups) return undefined;
-	const thirdParty = /^(claude|gpt)/i.test(model);
+	const thirdParty = familyOfModel(model) === "claude";
 	const focused = groups.filter(group => (thirdParty ? /claude|gpt/i.test(group.name) : /gemini/i.test(group.name)));
-	const buckets = (focused.length ? focused : groups).flatMap(group => group.buckets);
+	if (!focused.length) return undefined;
+	const buckets = focused.flatMap(group => group.buckets);
 	const now = Date.now();
 	const points = buckets
 		.map(bucket => ({

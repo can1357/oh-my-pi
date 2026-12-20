@@ -1,0 +1,11 @@
+// Native `agy` provider auth policy. Login and refresh are registered by the
+// built-in Antigravity extension through `registerProvider({ oauth })`.
+auth "antigravity" {
+	name "Antigravity (agy)"
+	connected-name "Antigravity"
+	logo "google-antigravity"
+	login-warning "Uses the official agy CLI with a separate isolated home per account."
+	login "custom" hook="antigravity"
+	refresh hook="antigravity"
+	api-key-format "structured"
+}

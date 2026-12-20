@@ -17,7 +17,8 @@ import { randomUUID } from "node:crypto";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import type { OAuthCredentials, OAuthLoginCallbacks } from "@oh-my-pi/pi-ai";
-import { isRecord } from "@oh-my-pi/pi-utils";
+import { classifyModel } from "@oh-my-pi/pi-catalog/identity";
+import { isRecord, withFileLockSync } from "@oh-my-pi/pi-utils";
 import {
 	accountId,
 	accountsFile,
@@ -27,6 +28,7 @@ import {
 	globalConfigDir,
 	globalStateDir,
 	loginStatus,
+	provider,
 	runAgy,
 	tokenFileNames,
 } from "./cli";
@@ -39,7 +41,6 @@ export interface AgyAccount {
 
 export type AccountFamily = "gemini" | "claude";
 export const ompLoginMarker = join(accountsRoot, "omp-login");
-const linkedAccountsFile = join(accountsRoot, "linked.json");
 const legacyAccountsRoot = join(homedir(), ".omp", "agent", "antigravity-accounts");
 const legacyCooldownFile = join(accountsRoot, "cooldowns.json");
 const cooldownDir = join(accountsRoot, "cooldowns");
@@ -97,10 +98,19 @@ function ensureAccountHome(home: string) {
 	}
 	const gemini = join(home, ".gemini");
 	ensureDir(gemini);
-	if (hasPath(globalConfigDir) && !hasPath(join(gemini, "config"))) {
+	const config = join(gemini, "config");
+	if (hasPath(config) && lstatSync(config).isSymbolicLink()) {
 		try {
-			symlinkSync(globalConfigDir, join(gemini, "config"));
+			unlinkSync(config);
 		} catch {}
+	}
+	if (!hasPath(config)) {
+		try {
+			if (hasPath(globalConfigDir)) cpSync(globalConfigDir, config, { recursive: true });
+			else ensureDir(config);
+		} catch {
+			ensureDir(config);
+		}
 	}
 	const state = join(gemini, "antigravity-cli");
 	ensureDir(state);
@@ -173,31 +183,34 @@ function createPendingHome() {
 }
 
 function claimPendingAccount(pending: string, email: string): AgyAccount {
-	const id = accountId(email);
-	const home = join(accountsRoot, id);
-	const accounts = loadAccounts();
-	const existing = accounts.find(account => account.id === id);
-	const state = join(pending, ".gemini", "antigravity-cli");
-	if (existing) {
-		ensureAccountHome(existing.home);
-		copyCredentials(state, join(existing.home, ".gemini", "antigravity-cli"));
-		if (existing.email !== email) {
-			existing.email = email;
-			saveAccounts(accounts);
+	ensureDir(accountsRoot);
+	return withFileLockSync(accountsFile, () => {
+		const id = accountId(email);
+		const home = join(accountsRoot, id);
+		const accounts = loadAccounts();
+		const existing = accounts.find(account => account.id === id);
+		const state = join(pending, ".gemini", "antigravity-cli");
+		if (existing) {
+			ensureAccountHome(existing.home);
+			copyCredentials(state, join(existing.home, ".gemini", "antigravity-cli"));
+			if (existing.email !== email) {
+				existing.email = email;
+				saveAccounts(accounts);
+			}
+			rmSync(pending, { recursive: true, force: true });
+			return existing;
 		}
-		rmSync(pending, { recursive: true, force: true });
-		return existing;
-	}
-	if (hasPath(home)) {
-		ensureAccountHome(home);
-		copyCredentials(state, join(home, ".gemini", "antigravity-cli"));
-	} else {
-		renameSync(pending, home);
-	}
-	const added = { id, email, home };
-	accounts.push(added);
-	saveAccounts(accounts);
-	return added;
+		if (hasPath(home)) {
+			ensureAccountHome(home);
+			copyCredentials(state, join(home, ".gemini", "antigravity-cli"));
+		} else {
+			renameSync(pending, home);
+		}
+		const added = { id, email, home };
+		accounts.push(added);
+		saveAccounts(accounts);
+		return added;
+	});
 }
 
 function oauthCredentialsFor(account: AgyAccount): OAuthCredentials {
@@ -237,16 +250,13 @@ async function loginOAuth(callbacks: OAuthLoginCallbacks): Promise<OAuthCredenti
 		signal: callbacks.signal,
 		timeout: 10 * 60_000,
 	});
-	const decoder = new TextDecoder();
-	let output = "";
 	let found = false;
 	const auth = Promise.withResolvers<string>();
-	const scan = (chunk: Uint8Array, end = false) => {
-		output += decoder.decode(chunk, { stream: !end });
+	const scan = (text: string, end: boolean) => {
 		if (found) return;
 		const match = end
-			? /https:\/\/accounts\.google\.com\/[^\s\x1b]+/.exec(output)
-			: /https:\/\/accounts\.google\.com\/[^\s\x1b]+(?=[\s\x1b])/.exec(output);
+			? /https:\/\/accounts\.google\.com\/[^\s\x1b]+/.exec(text)
+			: /https:\/\/accounts\.google\.com\/[^\s\x1b]+(?=[\s\x1b])/.exec(text);
 		if (match) {
 			found = true;
 			auth.resolve(match[0]);
@@ -254,8 +264,15 @@ async function loginOAuth(callbacks: OAuthLoginCallbacks): Promise<OAuthCredenti
 	};
 	const pump = async (stream: ReadableStream<Uint8Array> | undefined) => {
 		if (!stream) return;
-		for await (const chunk of stream) scan(chunk);
-		scan(new Uint8Array(), true);
+		const decoder = new TextDecoder();
+		let text = "";
+		for await (const chunk of stream) {
+			text += decoder.decode(chunk, { stream: true });
+			scan(text, false);
+			if (text.length > 16_384) text = text.slice(-8_192);
+		}
+		text += decoder.decode();
+		scan(text, true);
 	};
 	const pumps = Promise.all([
 		pump(child.stdout as ReadableStream<Uint8Array>),
@@ -369,7 +386,7 @@ export function loadAccounts(): AgyAccount[] {
 
 function saveAccounts(accounts: AgyAccount[]) {
 	ensureDir(accountsRoot);
-	const temporary = `${accountsFile}.tmp.${process.pid}`;
+	const temporary = `${accountsFile}.tmp.${process.pid}.${randomUUID()}`;
 	writeFileSync(temporary, `${JSON.stringify(accounts, null, 2)}\n`, { mode: 0o600 });
 	renameSync(temporary, accountsFile);
 }
@@ -388,30 +405,37 @@ async function adoptGlobalAccount(): Promise<AgyAccount | undefined> {
 	const home = join(accountsRoot, id);
 	ensureAccountHome(home);
 	copyCredentials(state, join(home, ".gemini", "antigravity-cli"));
+	try {
+		if ((await loginStatus(home)) !== email) return undefined;
+	} catch {
+		return undefined;
+	}
 	return { id, email, home };
 }
 
 function migrateLegacyAccounts() {
-	if (hasPath(accountsFile)) return;
-	const oldFile = join(legacyAccountsRoot, "accounts.json");
-	if (!hasPath(oldFile)) return;
 	ensureDir(accountsRoot);
-	copyFileSync(oldFile, accountsFile);
-	const accounts = loadAccounts();
-	for (const account of accounts) {
-		const oldHome = account.home;
-		const newHome = join(accountsRoot, account.id);
-		if (oldHome !== newHome && hasPath(oldHome)) {
-			if (!hasPath(newHome)) renameSync(oldHome, newHome);
-			account.home = newHome;
+	withFileLockSync(accountsFile, () => {
+		if (hasPath(accountsFile)) return;
+		const oldFile = join(legacyAccountsRoot, "accounts.json");
+		if (!hasPath(oldFile)) return;
+		copyFileSync(oldFile, accountsFile);
+		const accounts = loadAccounts();
+		for (const account of accounts) {
+			const oldHome = account.home;
+			const newHome = join(accountsRoot, account.id);
+			if (oldHome !== newHome && hasPath(oldHome)) {
+				if (!hasPath(newHome)) renameSync(oldHome, newHome);
+				account.home = newHome;
+			}
 		}
-	}
-	saveAccounts(accounts);
-	for (const name of ["installation_id", "omp-login"]) {
-		const old = join(legacyAccountsRoot, name);
-		const next = join(accountsRoot, name);
-		if (hasPath(old) && !hasPath(next)) renameSync(old, next);
-	}
+		saveAccounts(accounts);
+		for (const name of ["installation_id", "omp-login"]) {
+			const old = join(legacyAccountsRoot, name);
+			const next = join(accountsRoot, name);
+			if (hasPath(old) && !hasPath(next)) renameSync(old, next);
+		}
+	});
 }
 
 export async function ensureAccounts(): Promise<AgyAccount[]> {
@@ -424,46 +448,19 @@ export async function ensureAccounts(): Promise<AgyAccount[]> {
 	}
 	const adopted = await adoptGlobalAccount();
 	if (!adopted) return [];
-	const accounts = loadAccounts();
-	if (!accounts.some(account => account.id === adopted.id)) {
-		accounts.push(adopted);
-		saveAccounts(accounts);
-	}
+	withFileLockSync(accountsFile, () => {
+		const accounts = loadAccounts();
+		if (!accounts.some(account => account.id === adopted.id)) {
+			accounts.push(adopted);
+			saveAccounts(accounts);
+		}
+	});
 	return loadAccounts();
 }
 
-export function setLinkedAccountIds(ids: string[] | undefined) {
-	try {
-		if (ids === undefined) {
-			try {
-				unlinkSync(linkedAccountsFile);
-			} catch {}
-			return;
-		}
-		const content = `${JSON.stringify([...new Set(ids)].sort())}\n`;
-		try {
-			if (readFileSync(linkedAccountsFile, "utf8") === content) return;
-		} catch {}
-		ensureDir(accountsRoot);
-		const temporary = `${linkedAccountsFile}.tmp.${process.pid}`;
-		writeFileSync(temporary, content, { mode: 0o600 });
-		renameSync(temporary, linkedAccountsFile);
-	} catch {}
-}
-
-export function linkedAccountIds(): string[] | undefined {
-	if (!existsSync(linkedAccountsFile)) return undefined;
-	try {
-		const parsed: unknown = JSON.parse(readFileSync(linkedAccountsFile, "utf8"));
-		if (!Array.isArray(parsed)) return [];
-		return parsed.filter((id): id is string => typeof id === "string" && /^[a-f0-9]{24}$/.test(id));
-	} catch {
-		return [];
-	}
-}
-
 export function familyOfModel(model: string): AccountFamily {
-	return /^(claude|gpt)/i.test(model) ? "claude" : "gemini";
+	const modelClass = classifyModel(provider, model, { lenient: true }).class;
+	return modelClass === "anthropic" || modelClass === "openai" || modelClass === "gpt-oss" ? "claude" : "gemini";
 }
 
 function cooldownPath(id: string, family?: AccountFamily) {

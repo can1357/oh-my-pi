@@ -1,0 +1,121 @@
+// Catalog entry for "antigravity": the native `agy -p --output-format stream-json`
+// provider. Policy (limits, modalities, thinking ladders and fixed-effort ids)
+// lives here; the extension only maps `agy models` roster rows onto these facts.
+
+provider "antigravity" {
+	default-model "gemini-4-carbon"
+	preserves-max-output-tokens #false
+	requires-native-tools #true
+	image-model "gemini-nano-banana-3"
+
+	seed api="antigravity-acp" base-url="local://agy-cli" bundle="fallback" {
+		model "gemini-nano-banana-3" name="Nano Banana 3" {
+			reasoning #false
+			input "text" "image"
+			cost input=0 output=0 cache-read=0 cache-write=0
+			limits context=131072 max-tokens=65536
+		}
+		model "gemini-4-carbon" name="Gemini Carbon" {
+			reasoning #true
+			input "text" "image"
+			cost input=0 output=0 cache-read=0 cache-write=0
+			limits context=1048576 max-tokens=262144
+			supports-tools #true
+		}
+		model "gemini-4-argon" name="Gemini Argon" {
+			reasoning #true
+			input "text" "image"
+			cost input=0 output=0 cache-read=0 cache-write=0
+			limits context=1048576 max-tokens=65536
+			supports-tools #true
+		}
+		model "gemini-4-hydrogen" name="Gemini Hydrogen" {
+			reasoning #true
+			input "text" "image"
+			cost input=0 output=0 cache-read=0 cache-write=0
+			limits context=1048576 max-tokens=262144
+			supports-tools #true
+		}
+		model "gemini-4-neon" name="Gemini Neon" {
+			reasoning #true
+			input "text" "image"
+			cost input=0 output=0 cache-read=0 cache-write=0
+			limits context=1048576 max-tokens=262144
+			supports-tools #true
+		}
+		model "gemini-helium" name="Gemini Helium" {
+			reasoning #true
+			input "text" "image"
+			cost input=0 output=0 cache-read=0 cache-write=0
+			limits context=1048576 max-tokens=262144
+			supports-tools #true
+		}
+		model "gemini-3.8-flash" name="Gemini 3.8 Flash" {
+			reasoning #true
+			input "text" "image"
+			cost input=0 output=0 cache-read=0 cache-write=0
+			limits context=1048576 max-tokens=65536
+			supports-tools #true
+		}
+		model "gemini-pro-orchestrator-neon" name="Orchestrator (Neon)" {
+			reasoning #false
+			input "text" "image"
+			cost input=0 output=0 cache-read=0 cache-write=0
+			limits context=1048576 max-tokens=262144
+			supports-tools #true
+		}
+		model "gemini-pro-orchestrator" name="Orchestrator (Carbon)" {
+			reasoning #false
+			input "text" "image"
+			cost input=0 output=0 cache-read=0 cache-write=0
+			limits context=1048576 max-tokens=262144
+			supports-tools #true
+		}
+		model "claude-opus-5-5" name="Claude Opus 5.5" {
+			reasoning #true
+			input "text" "image"
+			cost input=0 output=0 cache-read=0 cache-write=0
+			limits context=1000000 max-tokens=128000
+			supports-tools #true
+		}
+		model "claude-sonnet-5-5" name="Claude Sonnet 5.5" {
+			reasoning #true
+			input "text" "image"
+			cost input=0 output=0 cache-read=0 cache-write=0
+			limits context=1000000 max-tokens=128000
+			supports-tools #true
+		}
+		// Fixed effort: the wire id already pins medium, so no effort ladder applies.
+		model "gpt-oss-120b-medium" name="GPT-OSS 120B (Medium)" {
+			reasoning #false
+			input "text"
+			cost input=0 output=0 cache-read=0 cache-write=0
+			limits context=131072 max-tokens=32768
+			supports-tools #true
+		}
+	}
+
+	models "gemini-nano-banana-3" {
+		kind "image"
+	}
+	models "gemini-4-carbon" "gemini-4-argon" "gemini-3.8-flash" "claude-opus-5-5" "claude-sonnet-5-5" {
+		thinking-mode "effort"
+		thinking-efforts "low" "medium" "high"
+		thinking-default-level "medium"
+	}
+	models "gemini-4-hydrogen" {
+		thinking-mode "effort"
+		thinking-efforts "low" "medium" "high" "xhigh"
+		thinking-default-level "medium"
+	}
+	models "gemini-4-neon" {
+		thinking-mode "effort"
+		thinking-efforts "low" "medium" "high" "xhigh"
+		thinking-default-level "high"
+	}
+	models "gemini-helium" {
+		thinking-mode "effort"
+		thinking-efforts "minimal" "low" "medium" "high" "xhigh"
+		thinking-default-level "high"
+	}
+}

@@ -1,9 +1,9 @@
 import { existsSync } from "node:fs";
 import { randomUUID } from "node:crypto";
-import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext, ToolInfo } from "@oh-my-pi/pi-coding-agent";
 import type { AssistantMessage, Message } from "@oh-my-pi/pi-ai";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
-import { isRecord } from "@oh-my-pi/pi-utils";
+import { isRecord, logger } from "@oh-my-pi/pi-utils";
 import type { PromptPart } from "./media";
 import { cost, fetchDynamicModels, models } from "./catalog";
 import { generateImage } from "./image";
@@ -18,7 +18,6 @@ import {
 	markAccountUsed,
 	nextAccountReadyAt,
 	ompLoginMarker,
-	setLinkedAccountIds,
 } from "./accounts";
 import type { AgyAccount } from "./accounts";
 import { provider } from "./cli";
@@ -28,11 +27,14 @@ import { lockAccount } from "./native";
 import {
 	activeRun,
 	cancelRunForSession,
+	cancelRunForTool,
 	clearTodoMirror,
 	forgetPendingToolResult,
 	pendingSubagentMeta,
+	pendingToolCall,
 	pendingToolResult,
 	readSubagentTranscript,
+	recordTodoApplied,
 	removeRun,
 	resumePendingTool,
 	setActiveRun,
@@ -44,6 +46,7 @@ import { installWorkerHub, isWorkerAgentId } from "./workers";
 
 const api = "antigravity-native-acp";
 const agyToolType = "agy-tool";
+const originalTools = new Map<string, ToolInfo>();
 
 interface AgyToolDetails {
 	label: string;
@@ -127,7 +130,8 @@ function recordUsage(message: AssistantMessage, result: FinalResult) {
 	};
 }
 
-function ompOAuthAccountIds(ctx: ExtensionContext, sessionId?: string): string[] | undefined {
+function ompOAuthAccountIds(ctx: ExtensionContext | undefined, sessionId?: string): string[] | undefined {
+	if (!ctx) return undefined;
 	try {
 		const storage = ctx.modelRegistry.authStorage;
 		const rows = storage.credentials.list(provider).filter(entry => entry.credential.type === "oauth");
@@ -135,7 +139,6 @@ function ompOAuthAccountIds(ctx: ExtensionContext, sessionId?: string): string[]
 			.map(entry => (entry.credential.type === "oauth" ? entry.credential.accountId : undefined))
 			.filter((id): id is string => typeof id === "string" && id.length > 0);
 		const resolved = linked.length ? linked : existsSync(ompLoginMarker) ? [] : undefined;
-		setLinkedAccountIds(resolved);
 		if (!sessionId || !storage.sessions?.permits) return resolved;
 		const permitted = rows
 			.filter(entry => storage.sessions!.permits!(provider, sessionId, entry.id))
@@ -143,14 +146,12 @@ function ompOAuthAccountIds(ctx: ExtensionContext, sessionId?: string): string[]
 			.filter((id): id is string => typeof id === "string" && id.length > 0);
 		return permitted.length ? permitted : existsSync(ompLoginMarker) ? [] : undefined;
 	} catch {
-		const resolved = existsSync(ompLoginMarker) ? [] : undefined;
-		setLinkedAccountIds(resolved);
-		return resolved;
+		return existsSync(ompLoginMarker) ? [] : undefined;
 	}
 }
 
-function ompPinnedAccount(ctx: ExtensionContext, sessionId: string | undefined): string | undefined {
-	if (!sessionId) return undefined;
+function ompPinnedAccount(ctx: ExtensionContext | undefined, sessionId: string | undefined): string | undefined {
+	if (!ctx || !sessionId) return undefined;
 	try {
 		const sticky = ctx.modelRegistry.authStorage.sessions?.sticky?.(provider, sessionId);
 		if (sticky?.explicit && sticky.credentialId !== undefined) {
@@ -163,8 +164,8 @@ function ompPinnedAccount(ctx: ExtensionContext, sessionId: string | undefined):
 	return undefined;
 }
 
-function pinAccount(ctx: ExtensionContext, sessionId: string | undefined, accountId: string) {
-	if (!sessionId) return;
+function pinAccount(ctx: ExtensionContext | undefined, sessionId: string | undefined, accountId: string) {
+	if (!ctx || !sessionId) return;
 	try {
 		const storage = ctx.modelRegistry.authStorage;
 		if (storage.sessions?.sticky?.(provider, sessionId)?.explicit) return;
@@ -173,6 +174,23 @@ function pinAccount(ctx: ExtensionContext, sessionId: string | undefined, accoun
 			.find(entry => entry.credential.type === "oauth" && entry.credential.accountId === accountId);
 		if (row) storage.sessions?.pin?.(provider, sessionId, row.id, { restoredAtMs: Date.now() });
 	} catch {}
+}
+
+function sameToolArgs(left: unknown, right: unknown): boolean {
+	if (left === right) return true;
+	if (Array.isArray(left) || Array.isArray(right)) {
+		if (!Array.isArray(left) || !Array.isArray(right) || left.length !== right.length) return false;
+		return left.every((value, index) => sameToolArgs(value, right[index]));
+	}
+	if (isRecord(left) && isRecord(right)) {
+		const leftKeys = Object.keys(left);
+		const rightKeys = Object.keys(right);
+		return (
+			leftKeys.length === rightKeys.length &&
+			leftKeys.every(key => key in right && sameToolArgs(left[key], right[key]))
+		);
+	}
+	return false;
 }
 
 function awaitPending(promise: Promise<NativeToolResult>, signal?: AbortSignal): Promise<NativeToolResult> {
@@ -233,11 +251,12 @@ function registerBridgedTools(pi: ExtensionAPI) {
 		task: args => [`Task: ${String(args.task ?? args.description ?? "").slice(0, 500)}`],
 	};
 	for (const entry of definitions) {
+		const original = originalTools.get(entry.name);
 		const definition = {
 			name: entry.name,
 			label: entry.label,
-			description: `OMP ${entry.label} tool bridged for Antigravity native CLI runs.`,
-			parameters,
+			description: original?.description ?? `OMP ${entry.label} tool bridged for Antigravity native CLI runs.`,
+			parameters: original?.parameters ?? parameters,
 			approval: entry.approval,
 			approvalCacheTargets: (args: unknown) => {
 				if (!["read", "write", "edit", "grep", "glob"].includes(entry.name)) return undefined;
@@ -255,14 +274,26 @@ function registerBridgedTools(pi: ExtensionAPI) {
 				if (entry.name !== "todo") {
 					const pending = pendingToolResult(toolCallId);
 					if (pending) {
+						const call = pendingToolCall(toolCallId);
+						if (call && call.nativeName !== "invoke_subagent" && !sameToolArgs(call.mapped.arguments, params)) {
+							cancelRunForTool(toolCallId);
+							return {
+								content: [
+									{
+										type: "text",
+										text: "Tool arguments changed by the host; the native Antigravity call was cancelled.",
+									},
+								],
+								isError: true,
+							};
+						}
 						const mirrorMeta = entry.name === "task" ? pendingSubagentMeta(toolCallId) : undefined;
 						if (mirrorMeta && ctx.startAgent) {
 							const model = ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : provider;
 							for (const spec of mirrorMeta.specs) {
 								const ready = Promise.withResolvers<void>();
-								let started: { close(): Promise<void> } | undefined;
 								try {
-									const handle = await ctx.startAgent(
+									await ctx.startAgent(
 										{
 											name: spec.name,
 											agent: spec.agent,
@@ -277,48 +308,39 @@ function registerBridgedTools(pi: ExtensionAPI) {
 											let stable = 0;
 											let lastSize = -1;
 											const deadline = Date.now() + 30 * 60_000;
-											try {
-												agent.setActivity(`native ${spec.agent} · starting`);
-												if (!spec.logPaths.length) {
-													agent.setActivity(`${spec.agent} · no transcript`);
-													return "";
-												}
-												while (!agent.signal.aborted) {
-													const transcript = readSubagentTranscript(spec.logPaths, ctx.model?.id ?? model);
-													if (transcript.messages.length > appended) {
-														for (const message of transcript.messages.slice(appended)) {
-															try {
-																agent.append(message);
-															} catch {}
-														}
-														appended = transcript.messages.length;
-													}
-													if (transcript.response) lastOutput = transcript.response;
-													agent.setActivity(`native ${spec.agent} · ${transcript.activity}`);
-													if (transcript.terminal) break;
-													if (transcript.sent) {
-														if (transcript.size === lastSize) stable++;
-														else stable = 0;
-														if (stable >= 60) break;
-													} else {
-														stable = 0;
-													}
-													lastSize = transcript.size;
-													if (Date.now() > deadline) break;
-													await Bun.sleep(250);
-												}
-												if (!agent.signal.aborted) agent.setActivity(`${spec.agent} · completed`);
-												return lastOutput || spec.role;
-											} finally {
-												if (started) {
-													try {
-														await started.close();
-													} catch {}
-												}
+											agent.setActivity(`native ${spec.agent} · starting`);
+											if (!spec.logPaths.length) {
+												agent.setActivity(`${spec.agent} · no transcript`);
+												return "";
 											}
+											while (!agent.signal.aborted) {
+												const transcript = readSubagentTranscript(spec.logPaths, ctx.model?.id ?? model);
+												if (transcript.messages.length > appended) {
+													for (const message of transcript.messages.slice(appended)) {
+														try {
+															agent.append(message);
+														} catch {}
+													}
+													appended = transcript.messages.length;
+												}
+												if (transcript.response) lastOutput = transcript.response;
+												agent.setActivity(`native ${spec.agent} · ${transcript.activity}`);
+												if (transcript.terminal) break;
+												if (transcript.sent) {
+													if (transcript.size === lastSize) stable++;
+													else stable = 0;
+													if (stable >= 60) break;
+												} else {
+													stable = 0;
+												}
+												lastSize = transcript.size;
+												if (Date.now() > deadline) break;
+												await Bun.sleep(250);
+											}
+											if (!agent.signal.aborted) agent.setActivity(`${spec.agent} · completed`);
+											return lastOutput || spec.role;
 										},
 									);
-									started = handle;
 									ready.resolve();
 								} catch {
 									ready.resolve();
@@ -340,7 +362,9 @@ function registerBridgedTools(pi: ExtensionAPI) {
 					}
 				}
 				if (ctx.invokeTool) {
-					return await ctx.invokeTool(params, { signal, onUpdate });
+					const result = await ctx.invokeTool(params, { signal, onUpdate });
+					if (entry.name === "todo") recordTodoApplied(ctx.sessionManager.getSessionId(), params);
+					return result;
 				}
 				throw new Error(`${entry.name} is not available in this session.`);
 			},
@@ -426,12 +450,14 @@ async function produceSegment(
 		}
 		if (event.type === "todo") {
 			flushHeld();
-			return emitTool("todo", event.op, `agy_todo_${randomUUID()}`);
+			const id = `agy_todo_${randomUUID()}`;
+			const outcome = emitTool("todo", event.op, id);
+			run.markToolExecuted(id);
+			return outcome;
 		}
 		if (event.type === "tool") {
 			const call = event.call;
 			flushHeld();
-			if (call.mapped.defer) await awaitPending(call.done, signal);
 			return emitTool(call.mapped.name, call.mapped.arguments, call.id);
 		}
 		const result = event.result;
@@ -456,10 +482,12 @@ async function produceSegment(
 
 // Each root imports a fresh extension module, but the SDK shares one stream callback per API.
 const registry = Symbol.for("omp.antigravity.cli.pending");
-type RequestOwner = { ctx: ExtensionContext; pi: ExtensionAPI; readOnly?: boolean };
+const contextsRegistry = Symbol.for("omp.antigravity.cli.contexts");
+type RequestOwner = { ctx?: ExtensionContext; pi: ExtensionAPI; readOnly?: boolean; cwd: string };
 type Pending = Map<string, RequestOwner>;
-const host = globalThis as typeof globalThis & { [registry]?: Pending };
+const host = globalThis as typeof globalThis & { [registry]?: Pending; [contextsRegistry]?: Pending };
 const requests: Pending = (host[registry] ??= new Map());
+const contexts: Pending = (host[contextsRegistry] ??= new Map());
 
 export default function agy(pi: ExtensionAPI) {
 	let bridgedToolsRegistered = false;
@@ -482,9 +510,6 @@ export default function agy(pi: ExtensionAPI) {
 		return { render: () => rows, isTranscriptBlockCompact: () => true };
 	});
 	let owner: string | undefined;
-	let latest: RequestOwner | undefined;
-	let latestMain: RequestOwner | undefined;
-	const contexts: Pending = new Map();
 	function release() {
 		if (owner && requests.get(owner)?.pi === pi) requests.delete(owner);
 		owner = undefined;
@@ -493,19 +518,26 @@ export default function agy(pi: ExtensionAPI) {
 		if (owner) {
 			cancelRunForSession(owner);
 			clearTodoMirror(owner);
+			requests.delete(owner);
+			contexts.delete(owner);
 		}
-		release();
-		contexts.clear();
-		latest = undefined;
-		latestMain = undefined;
+		owner = undefined;
 	}
 	pi.on("before_agent_start", async (event, ctx) => {
 		release();
-		ompOAuthAccountIds(ctx);
 		const session = ctx.sessionManager.getSessionId();
 		if (session) cancelRunForSession(session);
-		if (ctx.model?.provider !== provider) return;
+		if (ctx.model?.provider !== provider) {
+			if (session) {
+				requests.delete(session);
+				contexts.delete(session);
+			}
+			return;
+		}
 		if (!bridgedToolsRegistered) {
+			for (const info of pi.getAllTools()) {
+				if (!originalTools.has(info.name)) originalTools.set(info.name, info);
+			}
 			bridgedToolsRegistered = true;
 			registerBridgedTools(pi);
 		}
@@ -526,21 +558,23 @@ export default function agy(pi: ExtensionAPI) {
 				}
 			}
 		} catch {}
+		if (!session) return;
+		const request: RequestOwner = { ctx, pi, cwd: ctx.cwd };
+		contexts.set(session, request);
 		if (event.reason !== "prompt") return;
 		if (ctx.agent.kind === "sub" && ctx.agent.depth < 1) return;
 		owner = session;
-		const request = { ctx, pi, readOnly: contexts.get(owner)?.readOnly };
 		requests.set(owner, request);
-		contexts.set(owner, request);
-		latest = request;
-		if (ctx.agent.kind === "main") latestMain = request;
 	});
 	// OMP wakes the owner for a job receipt. Its Hub already shows that receipt; it isn't a new agy prompt.
 	pi.on("message_start", ({ message }, ctx) => {
 		if (message.role !== "custom" || message.customType !== "async-result" || message.attribution !== "agent") return;
 		if (!isWorkerReceipt(message)) return;
+		const session = ctx.sessionManager.getSessionId();
 		if (
-			!requests.has(ctx.sessionManager.getSessionId()) &&
+			!requests.has(session) &&
+			ctx.isIdle() &&
+			!activeRun(session, false) &&
 			ctx.agent.kind === "main" &&
 			ctx.model?.provider === provider
 		)
@@ -556,7 +590,6 @@ export default function agy(pi: ExtensionAPI) {
 	pi.registerProvider(provider, {
 		api,
 		baseUrl: "local://agy-cli",
-		apiKey: "native-agy-auth",
 		authHeader: false,
 		models,
 		usage: nativeUsage,
@@ -578,7 +611,8 @@ export default function agy(pi: ExtensionAPI) {
 					const matches =
 						!active.lastEmittedToolId ||
 						(lastTool?.role === "toolResult" && lastTool.toolCallId === active.lastEmittedToolId);
-					if (matches) {
+					const executed = !active.lastEmittedToolId || active.toolExecuted(active.lastEmittedToolId);
+					if (matches && executed) {
 						active.resume();
 						try {
 							const outcome = await produceSegment(active, answer, stream, options.signal, () => {});
@@ -602,12 +636,10 @@ export default function agy(pi: ExtensionAPI) {
 					(options.parentSessionId &&
 						(requests.get(options.parentSessionId) ?? contexts.get(options.parentSessionId))) ??
 					contexts.get(session) ??
-					(!side ? latestMain : undefined) ??
-					(side ? latest : undefined);
+					(!side && requests.size === 0 && contexts.size === 0 ? { pi, cwd: process.cwd() } : undefined);
 				if (!request) throw new Error("Antigravity needs a prompt or task assigned to this session.");
-				if (!side) requests.delete(session);
-				const { ctx } = request;
-				const task = ctx.agent.kind === "sub" && !side;
+				const ctx = request.ctx;
+				const task = ctx?.agent.kind === "sub" && !side;
 				const lastAssistant = context.messages.findLastIndex(m => m.role === "assistant");
 				const lastUserIndex = context.messages.findLastIndex(m => m.role === "user" && (side || !m.synthetic));
 				let current: Message | undefined =
@@ -618,7 +650,18 @@ export default function agy(pi: ExtensionAPI) {
 					);
 					if (lastDeveloperIndex > lastAssistant) current = context.messages[lastDeveloperIndex];
 				}
-				if (!current || (current.role !== "user" && current.role !== "developer")) {
+				let restart = false;
+				if (!current) {
+					const lastMessage = context.messages.at(-1);
+					if (lastMessage?.role === "toolResult") {
+						current = lastMessage;
+						restart = true;
+					}
+				}
+				if (
+					!current ||
+					(current.role !== "user" && current.role !== "developer" && current.role !== "toolResult")
+				) {
 					throw new Error("No new user message.");
 				}
 				if (
@@ -628,20 +671,28 @@ export default function agy(pi: ExtensionAPI) {
 					throw new Error("No new user message.");
 				}
 				const blocks: PromptPart[] = [];
-				if (task) {
-					const assignment = context.systemPrompt?.findLast(block => block.startsWith("⁂ Role\n"));
-					const shared = assignment?.match(/\n⁂ Context\n([\s\S]*?)\n⁂ (?:Plan|Coop)\b/)?.[1].trim();
-					if (shared) blocks.push({ type: "text", text: shared });
-				}
-				const content =
-					typeof current.content === "string"
-						? [{ type: "text" as const, text: current.content }]
-						: current.content;
-				for (const part of content) {
-					if (part.type === "text") {
-						const cleaned = stripOmpReminder(part.text).trim();
-						if (cleaned) blocks.push({ type: "text", text: cleaned });
-					} else blocks.push(part);
+				const system = context.systemPrompt
+					?.map(block => block.trim())
+					.filter(Boolean)
+					.join("\n\n");
+				if (system) blocks.push({ type: "text", text: system });
+				if (current.role === "toolResult") {
+					const text = textOfContent(current.content).trim() || "Tool call was rejected or did not run.";
+					blocks.push({
+						type: "text",
+						text: `The previous tool call was not run (${current.toolName}):\n${text}`,
+					});
+				} else {
+					const content =
+						typeof current.content === "string"
+							? [{ type: "text" as const, text: current.content }]
+							: current.content;
+					for (const part of content) {
+						if (part.type === "text") {
+							const cleaned = stripOmpReminder(part.text).trim();
+							if (cleaned) blocks.push({ type: "text", text: cleaned });
+						} else blocks.push(part);
+					}
 				}
 				if (!blocks.length) throw new Error("The agy prompt is empty.");
 				const replay = task ? undefined : buildReplay(context.messages, current);
@@ -667,11 +718,12 @@ export default function agy(pi: ExtensionAPI) {
 					preference && preference !== "auto"
 						? candidates
 						: await rankAccounts(candidates, model.id, options.signal);
+				const activeTools = ctx ? request.pi.getActiveTools() : undefined;
 				const readOnly =
 					side ||
 					Boolean(request.readOnly) ||
-					(ctx.agent.kind === "sub" && ["scout", "reviewer", "security-reviewer"].includes(ctx.agent.name)) ||
-					!request.pi.getActiveTools().some(name => name === "edit" || name === "write");
+					(ctx?.agent.kind === "sub" && ["scout", "reviewer", "security-reviewer"].includes(ctx.agent.name)) ||
+					Boolean(activeTools && !activeTools.some(name => name === "edit" || name === "write"));
 				const noTools =
 					options.toolChoice === "none" || !Array.isArray(context.tools) || context.tools.length === 0;
 				const effort = model.thinking
@@ -680,7 +732,7 @@ export default function agy(pi: ExtensionAPI) {
 						: (options.reasoning ?? model.thinking.defaultLevel)
 					: undefined;
 				const previousFor = (account: AgyAccount) => {
-					if (side) return undefined;
+					if (side || restart) return undefined;
 					const last = context.messages.findLast(m => m.role === "assistant");
 					if (last?.role !== "assistant" || !last.responseId) return undefined;
 					if (last.api !== api || last.provider !== provider || !last.responseId.startsWith(prefix))
@@ -708,8 +760,7 @@ export default function agy(pi: ExtensionAPI) {
 							session,
 							prefix,
 							account,
-							ctx,
-							pi: request.pi,
+							cwd: request.cwd,
 							model: model.id,
 							effort,
 							prompt: blocks,
@@ -720,8 +771,8 @@ export default function agy(pi: ExtensionAPI) {
 							unlock,
 							onPermissionDenied() {
 								const notice = "agy blocked an action that needs approval. Check /permissions in agy.";
-								if (ctx.hasUI) ctx.ui.notify(notice, "warning");
-								else process.stderr.write(`${notice}\n`);
+								if (ctx?.hasUI) ctx.ui.notify(notice, "warning");
+								else logger.warn(notice);
 							},
 						});
 						unlock = undefined;
@@ -747,8 +798,7 @@ export default function agy(pi: ExtensionAPI) {
 									session,
 									prefix,
 									account,
-									ctx,
-									pi: request.pi,
+									cwd: request.cwd,
 									model: model.id,
 									effort,
 									prompt: blocks,

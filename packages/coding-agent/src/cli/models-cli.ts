@@ -17,6 +17,7 @@ import { SKIPPED_MODELS_CONFIG_ENTRIES_STAGE } from "../config/models-config";
 import { setCommandConfigValuesEnabled } from "../config/resolve-config-value";
 import { Settings } from "../config/settings";
 import { discoverAndLoadExtensions, ExtensionRunner, emitSessionShutdownEvent } from "../extensibility/extensions";
+import { addBuiltinExtensions } from "../extensibility/extensions/builtin";
 import { cfgDisabledExtensions, cfgExtensions } from "../extensibility/settings";
 import { discoverSessionAuthStorage as discoverAuthStorage } from "../session/auth-broker-config";
 import { SessionManager } from "../session/session-manager";
@@ -240,13 +241,15 @@ export interface RunModelsListingOptions {
 export async function runModelsListing(options: RunModelsListingOptions): Promise<void> {
 	const { modelRegistry, cwd, action = "ls", additionalExtensionPaths = [] } = options;
 	const discover = !options.disableExtensionDiscovery;
+	const eventBus = new EventBus();
 	const extensionsResult = await discoverAndLoadExtensions(
 		discover ? [...additionalExtensionPaths, ...(options.settingsExtensions ?? [])] : additionalExtensionPaths,
 		cwd,
-		new EventBus(),
+		eventBus,
 		discover ? (options.disabledExtensionIds ?? []) : undefined,
 		{ ambient: discover, includeAmbientHooks: false },
 	);
+	await addBuiltinExtensions(extensionsResult, cwd, eventBus);
 	const { extensions, runtime, errors } = extensionsResult;
 	const extensionRunner =
 		extensions.length > 0

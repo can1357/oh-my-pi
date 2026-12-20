@@ -65,6 +65,7 @@ import {
 import { AsyncJobManager, type AsyncJobManagerApi } from "./async";
 import { AutoLearnController, buildAutoLearnInstructions } from "./autolearn/controller";
 import createAntigravityExtension from "./antigravity";
+import { addBuiltinExtensions } from "./extensibility/extensions/builtin";
 import { createAutoresearchExtension } from "./autoresearch";
 import { loadCapability, reset as resetCapabilities } from "./capability";
 import {
@@ -1403,15 +1404,7 @@ export async function loadCliExtensionProviders(
 ): Promise<void> {
 	const eventBus = new EventBus();
 	const extensionsResult = await loadSessionExtensions(options, cwd, settings, eventBus);
-	extensionsResult.extensions.push(
-		await loadExtensionFromFactory(
-			createAntigravityExtension,
-			cwd,
-			eventBus,
-			extensionsResult.runtime,
-			"<builtin:antigravity>",
-		),
-	);
+	await addBuiltinExtensions(extensionsResult, cwd, eventBus);
 	const activeSources = extensionsResult.extensions.map(extension => extension.path);
 	modelRegistry.syncExtensionSources(activeSources);
 	modelRegistry.clearSourceRegistrations(new Set(activeSources));
