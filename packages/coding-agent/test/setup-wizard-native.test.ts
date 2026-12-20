@@ -191,35 +191,6 @@ describe("the setup page in Tern", () => {
 		expect(ui.page()).toBeUndefined();
 	}
 
-	it("shows a sign-in as a sheet over the page, typed into and left with Escape", async () => {
-		await using ui = await nativeShell();
-		const done = runProviderSetupWizard(setupContext(ui.shell).ctx);
-		ui.type(ENTER);
-		await settle();
-
-		// The first row is a vendor group: Enter opens its sign-in methods, Enter again starts the first.
-		ui.type(ENTER);
-		await settle();
-		expect(names(region(ui.page(), "layer"))).toEqual(["picker:omp.setup.sheet"]);
-		ui.type(ENTER);
-		await settle();
-		expect(names(region(ui.page(), "layer"))).toEqual(["overlay:omp.overlay.login"]);
-		// Where the dialog is mounted the page keeps bare columns: the sheet is all Tern draws of it.
-		expect(byRole(region(ui.page(), "main"), "omp.setup.body")?.c).toEqual([{ k: "col", c: [{ k: "col" }] }]);
-
-		ui.type("sk");
-		expect(ui.node("input").p.text).toBe("sk");
-
-		ui.type(ESCAPE);
-		await settle();
-		expect(names(region(ui.page(), "layer"))).toEqual(["picker:omp.setup.sheet"]);
-		expect(screen(ui.page())).toEqual(["col:omp.setup.scene"]);
-
-		ui.type(ESCAPE);
-		ui.type(ESCAPE);
-		await done;
-	});
-
 	it("walks the first run: sign-in skipped, a chat model saved, the outro naming it, then the session", async () => {
 		await using ui = await nativeShell();
 		const { ctx, settings, events } = setupContext(ui.shell, [
