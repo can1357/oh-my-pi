@@ -43,7 +43,7 @@ There are no deferred or cached tool handles in the session: a server that has n
 
 ### Manager state
 
-`MCPManager` keeps connections, pending connects, tools in stable name order, source metadata, unresolved configs (so reconnect can re-resolve credentials), listeners, per-session tool scopes, tracked resource subscriptions, and the latest upstream status per server. Each manager owns one instance id, sent with every attach; it identifies the manager's private unit for handshake-era servers.
+`MCPManager` keeps connections, pending connects, tools in stable name order, source metadata, unresolved configs (so reconnect can re-resolve credentials), listeners, per-session tool scopes, tracked resource subscriptions, and the latest upstream status per server. Each manager owns one instance id, sent with every attach; it identifies the manager's private unit for handshake-era remote servers.
 
 `getConnectionStatus(name)` reports `connected` once discovery and `tools/list` succeeded on the link's current attachment, `connecting` during a connect, reconnect or re-attach, and `disconnected` otherwise; `waitForStartup` and print-mode readiness use the same test, so a server whose reload failed is not counted as ready even though its previous tools stay registered. `getServerRuntime(name)` returns the host's view (`McpUpstreamStatus`): era, `idle`/`starting`/`running`/`failed`, pid, how many sessions are attached, and the last exit. `/mcp list` shows it.
 
@@ -106,7 +106,7 @@ Identity (`mcpIdentity`): for stdio the command, arguments, working directory, d
 | A session's lease on a unit | its link closes, or the session process dies (leases are bound to the daemon connection) |
 | A unit | nothing holds a lease for `mcp.idleStopMinutes` (modern) or at once (handshake-era); daemon shutdown |
 | A modern server process | its unit stops, or it had no request in flight and no resource subscription for `mcp.idleStopMinutes`; the next request starts it again |
-| A handshake-era server process | its unit stops, i.e. its manager disconnected or died; or it has only served lists and reads so far (no session state yet) and sat idle for `mcp.idleStopMinutes` |
+| A handshake-era server process | its unit stops, i.e. its last attached session disconnected or died (for a remote server, its one session); or it has only served lists and reads so far (no session state yet) and sat idle for `mcp.idleStopMinutes` |
 | An upstream request | it is answered, or its link cancels or disconnects |
 | A probe process | always, before the probe returns |
 | Stored results | replaced on refetch, invalidated on list change, dropped after 30 days unread |
