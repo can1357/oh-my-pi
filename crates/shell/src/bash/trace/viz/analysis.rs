@@ -102,6 +102,38 @@ fn append_tail(parts: Seq<'_, WordPart<'_>>, out: &mut Vec<u8>) {
 	}
 }
 
+/// The color class of `word`, whose quote-removed text is `value` when it
+/// has no expansion: `flag` (`-n`, `--all`), `path` (holds a `/`), `str`
+/// (quoted), `num` (bare digits) or `var` (expands a parameter), else
+/// `fallback`. A command name stays `cmd`.
+pub(super) fn word_style<'s>(word: Word<'_>, value: Option<&str>, fallback: &'s str) -> &'s str {
+	if fallback == "cmd" {
+		return "cmd";
+	}
+	let Some(value) = value else {
+		return if contains_parameter(word.parts()) {
+			"var"
+		} else {
+			fallback
+		};
+	};
+	if value.starts_with('-') {
+		"flag"
+	} else if value.contains('/') {
+		"path"
+	} else if word
+		.parts()
+		.iter()
+		.any(|part| matches!(part.get(), Part::SQuote(_) | Part::DQuote(_) | Part::AnsiC(_)))
+	{
+		"str"
+	} else if !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()) {
+		"num"
+	} else {
+		fallback
+	}
+}
+
 fn contains_parameter(parts: Seq<'_, WordPart<'_>>) -> bool {
 	parts.iter().any(|part| match part.get() {
 		Part::Param(_) => true,
@@ -606,27 +638,7 @@ impl<'a> Walker<'a> {
 				self.result.source_slots.insert(self.key(word.id()), slot);
 			}
 		}
-		let style = if fallback == "cmd" {
-			"cmd"
-		} else if let Some(value) = value {
-			if value.starts_with('-') {
-				"flag"
-			} else if value.contains('/') {
-				"path"
-			} else if word
-				.parts()
-				.iter()
-				.any(|part| matches!(part.get(), Part::SQuote(_) | Part::DQuote(_) | Part::AnsiC(_)))
-			{
-				"str"
-			} else {
-				fallback
-			}
-		} else if contains_parameter(word.parts()) {
-			"var"
-		} else {
-			fallback
-		};
+		let style = word_style(word, value.as_deref(), fallback);
 		self.color(owner, word.span(), style);
 		self.parts(word.parts(), owner, context);
 	}

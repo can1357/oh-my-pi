@@ -32,6 +32,18 @@ interface VersionCheck {
 
 /** Fetch the latest non-prerelease tag from a GitHub repo, reduced to semver. */
 
+/** Highest ZCode Desktop release linked from its install docs; ZCode publishes no release feed. */
+async function fetchLatestZCodeDesktopVersion(): Promise<string | null> {
+	try {
+		const res = await fetch("https://zcode.z.ai/en/docs/install", { headers: { "User-Agent": USER_AGENT } });
+		if (!res.ok) return null;
+		const versions = Array.from((await res.text()).matchAll(/\/releases\/(\d+\.\d+\.\d+)\//g), match => match[1]);
+		return versions.sort(Bun.semver.order).at(-1) ?? null;
+	} catch {
+		return null;
+	}
+}
+
 /** Fetch the `latest` dist-tag version of an npm package. */
 async function fetchLatestNpmVersion(pkg: string): Promise<string | null> {
 	try {
@@ -59,6 +71,12 @@ const checks: VersionCheck[] = [
 		file: "packages/ai/src/providers/claude-code-fingerprint.ts",
 		sourcePattern: /DEFAULT_CLAUDE_CODE_VERSION\s*=\s*"(\d+\.\d+\.\d+)"/,
 		fetchLatest: () => fetchLatestNpmVersion("@anthropic-ai/claude-code"),
+	},
+	{
+		name: "ZCode Desktop",
+		file: "packages/ai/src/registry/oauth/zai.ts",
+		sourcePattern: /ZCODE_CLIENT_VERSION\s*=\s*"(\d+\.\d+\.\d+)"/,
+		fetchLatest: fetchLatestZCodeDesktopVersion,
 	},
 ];
 

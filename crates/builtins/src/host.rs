@@ -1949,8 +1949,9 @@ fn native_working_dir<'a>(filesystem: &BlockingFs, cwd: &'a Path) -> io::Result<
 
 impl ChildEnv {
 	/// Builds a `Command` for `program` with the shell's working directory and
-	/// environment, stderr piped, and (unix) in a new session with no
-	/// controlling terminal, so a `/dev/tty` open fails instead of prompting.
+	/// environment, stderr piped, (unix) in a new session with no controlling
+	/// terminal, so a `/dev/tty` open fails instead of prompting, and (Linux)
+	/// the out-of-memory killer's first pick when [`crate::oom`] says so.
 	///
 	/// Stdin and stdout are left untouched for the caller to wire; they default
 	/// to inherited, so a caller that leaves them alone MUST redirect them.
@@ -1971,6 +1972,7 @@ impl ChildEnv {
 			.stderr(std::process::Stdio::piped());
 		#[cfg(unix)]
 		std::os::unix::process::CommandExt::setsid(&mut command, true);
+		crate::oom::prepare(&mut command);
 		Ok(command)
 	}
 
@@ -3993,6 +3995,7 @@ mod testing {
 				if grouped {
 					std::os::unix::process::CommandExt::process_group(&mut child, 0);
 				}
+				crate::oom::prepare(&mut child);
 				let mut child = child.spawn()?;
 				let pid = child.id();
 				let wait = tokio::task::spawn_blocking(move || child.wait());

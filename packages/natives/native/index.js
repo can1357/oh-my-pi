@@ -23,8 +23,10 @@ const nativeBindings = loadNative();
 // --- generated native exports (do not edit) ---
 // classes
 export const AudioCapture = nativeBindings.AudioCapture ?? missingNativeClass("AudioCapture");
+export const AudioCaptureOpening = nativeBindings.AudioCaptureOpening ?? missingNativeClass("AudioCaptureOpening");
 export const AudioPlayback = nativeBindings.AudioPlayback ?? missingNativeClass("AudioPlayback");
 export const ConsoleInputReader = nativeBindings.ConsoleInputReader ?? missingNativeClass("ConsoleInputReader");
+export const DesktopFrameFeed = nativeBindings.DesktopFrameFeed ?? missingNativeClass("DesktopFrameFeed");
 export const DesktopSession = adaptDesktopSession(nativeBindings.DesktopSession);
 export const DiffStream = nativeBindings.DiffStream ?? missingNativeClass("DiffStream");
 export const DirectoryWatcher = nativeBindings.DirectoryWatcher ?? missingNativeClass("DirectoryWatcher");
@@ -134,6 +136,7 @@ export const isoResolve = nativeBindings.isoResolve ?? missingNativeExport("isoR
 export const isoStart = nativeBindings.isoStart ?? missingNativeExport("isoStart");
 export const isoStop = nativeBindings.isoStop ?? missingNativeExport("isoStop");
 export const killProcessFamily = nativeBindings.killProcessFamily ?? missingNativeExport("killProcessFamily");
+export const listAudioDevices = nativeBindings.listAudioDevices ?? missingNativeExport("listAudioDevices");
 export const listProcessesWithEnvPrefix = nativeBindings.listProcessesWithEnvPrefix ?? missingNativeExport("listProcessesWithEnvPrefix");
 export const listWorkspace = nativeBindings.listWorkspace ?? missingNativeExport("listWorkspace");
 export const macOSAutocorrectWord = nativeBindings.macOSAutocorrectWord ?? missingNativeExport("macOSAutocorrectWord");
@@ -160,6 +163,7 @@ export const readTextFromClipboard = nativeBindings.readTextFromClipboard ?? mis
 export const reapChild = nativeBindings.reapChild ?? missingNativeExport("reapChild");
 export const renderHtml = nativeBindings.renderHtml ?? missingNativeExport("renderHtml");
 export const renderMermaidAscii = nativeBindings.renderMermaidAscii ?? missingNativeExport("renderMermaidAscii");
+export const renderPdfPage = nativeBindings.renderPdfPage ?? missingNativeExport("renderPdfPage");
 export const renderSnapcompactPng = nativeBindings.renderSnapcompactPng ?? missingNativeExport("renderSnapcompactPng");
 export const repairHeredocContinuations = nativeBindings.repairHeredocContinuations ?? missingNativeExport("repairHeredocContinuations");
 export const resolveSnapcompactFont = nativeBindings.resolveSnapcompactFont ?? missingNativeExport("resolveSnapcompactFont");

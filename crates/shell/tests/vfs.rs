@@ -13,7 +13,7 @@ use std::{
 use async_trait::async_trait;
 use bytes::Bytes;
 use omp_shell::{
-	ShellExecuteOptions, StreamSinks,
+	Shell, ShellExecuteOptions, ShellRunOptions, StreamSinks,
 	cancel::{AbortReason, CancelToken},
 	execute_shell_streams,
 };
@@ -1396,4 +1396,62 @@ async fn closed_descriptors_read_only_a_drive_file_that_exists() {
 		assert_eq!(run.status, Some(status), "{spelled}: stderr {:?}", run.stderr);
 		assert_eq!(run.stdout, stdout, "{spelled}");
 	}
+}
+
+/// Runs `script` in the persistent `shell` over `filesystem`, from `cwd`.
+async fn run_in(shell: &Shell, filesystem: Fs, cwd: &Path, script: &str) -> (Option<i32>, String) {
+	let (tx, rx) = flume::unbounded::<String>();
+	let result = shell
+		.run(
+			ShellRunOptions {
+				command: script.to_owned(),
+				cwd: Some(cwd.to_str().expect("UTF-8 working directory").to_owned()),
+				filesystem: Some(filesystem),
+				..Default::default()
+			},
+			Some(tx),
+			CancelToken::new(Some(10_000)),
+		)
+		.await
+		.expect("persistent shell run");
+	(result.exit_code, rx.drain().collect())
+}
+
+/// A background job keeps its run's filesystem after the run returned:
+/// between runs, and while a later run with a filesystem of its own is in
+/// the foreground, which never sees the job's.
+#[tokio::test(flavor = "multi_thread")]
+async fn background_jobs_keep_their_runs_filesystem() {
+	let work = tempfile::tempdir().expect("work dir");
+	let first = tempfile::tempdir().expect("first root");
+	let second = tempfile::tempdir().expect("second root");
+	let shell = Shell::new(None);
+	let job = "{ while [ ! -e go1 ]; do sleep 0.01; done; echo idle > virtual://idle; while [ ! -e \
+	           go2 ]; do sleep 0.01; done; echo busy > virtual://busy; echo \"status=$?\" > done; \
+	           } & printf started";
+	let (status, output) = run_in(&shell, provider(first.path(), true), work.path(), job).await;
+	assert_eq!((status, output.as_str()), (Some(0), "started"));
+
+	fs::write(work.path().join("go1"), "").expect("go1");
+	let deadline = std::time::Instant::now() + Duration::from_secs(5);
+	while !first.path().join("idle").exists() {
+		assert!(std::time::Instant::now() < deadline, "the job never wrote between runs");
+		tokio::time::sleep(Duration::from_millis(10)).await;
+	}
+
+	let (status, output) = run_in(
+		&shell,
+		provider(second.path(), true),
+		work.path(),
+		"echo fg > virtual://fg; touch go2; while [ ! -e done ]; do sleep 0.01; done; cat done",
+	)
+	.await;
+	assert_eq!((status, output.as_str()), (Some(0), "status=0\n"));
+	assert_eq!(fs::read_to_string(first.path().join("idle")).expect("idle"), "idle\n");
+	assert_eq!(fs::read_to_string(first.path().join("busy")).expect("busy"), "busy\n");
+	assert_eq!(fs::read_to_string(second.path().join("fg")).expect("fg"), "fg\n");
+	assert!(
+		!second.path().join("busy").exists(),
+		"the job wrote through the later run's filesystem"
+	);
 }

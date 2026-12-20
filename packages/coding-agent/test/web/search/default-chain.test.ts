@@ -170,6 +170,10 @@ describe("default web chain", () => {
 		/** Credentials and endpoints that would make a keyless-capable engine count as configured. */
 		const ENGINE_ENV = [
 			"PARALLEL_API_KEY",
+			// A Stencil credential (or a Tern pane that may hold one) carries Parallel through Stencil Cloud.
+			"STENCIL_API_KEY",
+			"TERN_PANE",
+			"TERN_PANE_SOCKET",
 			"EXA_API_KEY",
 			"FIRECRAWL_API_KEY",
 			"FIRECRAWL_BASE_URL",
