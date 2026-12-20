@@ -5,6 +5,12 @@
 ### Fixed
 
 - `edit` patch mode: an update entry carrying `rename` but no `diff` — a common placeholder shape from weak callers — now fails with an error naming the entry, the rename value, and the remedy, checked before rename resolution so it is no longer masked by a destination-exists error; the `diff`/`rename` schema descriptions and the patch prompt likewise state that `rename` is only valid together with `diff` in the same entry. No file is changed.
+## [19.8.6] - 2026-12-20
+
+### Fixed
+
+- Images dropped to fit a provider's image count or size limit stay dropped for the rest of the session while that model's prompt cache stays warm, so pruning a result or removing an attachment no longer brings an old image back and rewrites the whole cached prompt.
+- Snapcompact no longer switches an already-sent tool result between frames and text when an earlier image is pruned or a new one arrives, so the provider prompt cache stays warm until the session rewrites its prefix anyway
 
 ## [19.8.5] - 2026-12-20
 
