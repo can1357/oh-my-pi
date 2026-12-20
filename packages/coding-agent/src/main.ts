@@ -63,6 +63,7 @@ import {
 	formatModelStringWithRouting,
 	getModelMatchPreferences,
 	modelSelectorProviderHint,
+	normalizeModelPatternList,
 	resolveCliModel,
 	resolveConfiguredModelPatterns,
 	resolveModelRoleValue,
@@ -1630,6 +1631,8 @@ export async function buildSessionOptions(
 				modelRegistry,
 				settings: activeSettings,
 				preferences: modelMatchPreferences,
+				// The refusal applies to one selector or one role; a list resolves as it did before this change.
+				refuseKeylessCopies: normalizeModelPatternList(selector).length === 1,
 			});
 		if (resolved.warning) warn(resolved.warning);
 		// Deferring a disabled pin to post-extension resolution would let it through (#13079).
@@ -1639,6 +1642,14 @@ export async function buildSessionOptions(
 		if ((resolved.configuredPatternIndex ?? 0) > 0) {
 			// Extensions may register an earlier configured role candidate.
 			options.modelPattern = selector;
+		} else if (resolved.refusedSwap) {
+			// The only match is another provider's copy without credentials: the session refuses it too, and serves
+			// the selector's own fallback chain in its place once extensions have loaded, a thinking suffix included.
+			// `--provider` names the provider the selector is qualified by.
+			options.modelPattern =
+				!parsed.provider || selector.toLowerCase().startsWith(`${parsed.provider.toLowerCase()}/`)
+					? selector
+					: `${parsed.provider}/${selector}`;
 		} else if (resolved.error) {
 			if (
 				parsed.provider &&

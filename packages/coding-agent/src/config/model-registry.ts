@@ -5465,12 +5465,21 @@ export class ModelRegistry {
 	 * ignores that alias so SuperGrok is not auto-selected from a paid key.
 	 */
 	hasConfiguredAuth(model: Model<Api>): boolean {
-		const keyConfig = this.#customProviderApiKeys.get(model.provider);
+		return this.hasProviderAuth(model.provider);
+	}
+
+	/**
+	 * {@link hasConfiguredAuth} for a provider id as this registry spells it (`openai`, a models.yml `Meta-Llama`); a
+	 * caller holding a typed spelling maps it to that id first. A provider with credentials counts whether or not it
+	 * lists any model.
+	 */
+	hasProviderAuth(provider: string): boolean {
+		const keyConfig = this.#customProviderApiKeys.get(provider);
 		return (
 			keyConfig !== undefined ||
-			this.#keylessProviders.has(model.provider) ||
-			this.authStorage.keys.source(model.provider, { env: "aliases" }) !== undefined ||
-			this.authStorage.keys.keyless(model.provider)
+			this.#keylessProviders.has(provider) ||
+			this.authStorage.keys.source(provider, { env: "aliases" }) !== undefined ||
+			this.authStorage.keys.keyless(provider)
 		);
 	}
 
@@ -5521,6 +5530,17 @@ export class ModelRegistry {
 			if (provider.toLowerCase() === normalized) return provider;
 		}
 		return undefined;
+	}
+
+	/**
+	 * Whether `providerId`, exactly as spelled, is configured for discovery or registered at runtime, with or without
+	 * model rows yet, and whether or not `disabledProviders` turns it off.
+	 */
+	isRegisteredProvider(providerId: string): boolean {
+		return (
+			this.#discoverableProviders.some(provider => provider.provider === providerId) ||
+			this.#runtimeModelManagers.has(providerId)
+		);
 	}
 
 	/**
