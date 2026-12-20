@@ -33,6 +33,8 @@ const RUNTIME_ONLY_PROVIDERS = new Set([
 	"cloudflare-workers-ai",
 	// User-configured models.yml provider: the NousResearch inference API.
 	"nous",
+	// Built-in coding-agent extension provider registered by its own extension module.
+	"antigravity",
 ]);
 
 function collectReferencedProviders(): Map<string, string> {

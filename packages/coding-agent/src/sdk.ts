@@ -64,6 +64,8 @@ import {
 } from "./advisor/watchdog";
 import { AsyncJobManager, type AsyncJobManagerApi } from "./async";
 import { AutoLearnController, buildAutoLearnInstructions } from "./autolearn/controller";
+import createAntigravityExtension from "./antigravity";
+import { addBuiltinExtensions } from "./extensibility/extensions/builtin";
 import { createAutoresearchExtension } from "./autoresearch";
 import { loadCapability, reset as resetCapabilities } from "./capability";
 import {
@@ -1402,6 +1404,7 @@ export async function loadCliExtensionProviders(
 ): Promise<void> {
 	const eventBus = new EventBus();
 	const extensionsResult = await loadSessionExtensions(options, cwd, settings, eventBus);
+	await addBuiltinExtensions(extensionsResult, cwd, eventBus);
 	const activeSources = extensionsResult.extensions.map(extension => extension.path);
 	modelRegistry.syncExtensionSources(activeSources);
 	modelRegistry.clearSourceRegistrations(new Set(activeSources));
@@ -3533,6 +3536,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			}
 			customToolsFactory = createFileCustomToolsExtension(customToolsLoadResult.tools);
 
+			inlineExtensions.push(createAntigravityExtension);
 			inlineExtensions.push(...(options.extensions ?? []));
 			inlineExtensions.push(...(options.topLevelExtensions ?? []));
 			inlineExtensions.push(createAutoresearchExtension);
@@ -3625,7 +3629,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// factory itself, while worker threads, which cannot import an `<inline-N>` source
 		// id, report it instead (see `thread/services/integrations`). `topLevelExtensions`
 		// and this session's own autoresearch/custom-tool factories stay with this session.
-		const rebindableInlineExtensionCount = options.extensions?.length ?? 0;
+		const rebindableInlineExtensionCount = 1 + (options.extensions?.length ?? 0);
 		if (inlineExtensions.length > 0) {
 			for (let i = 0; i < inlineExtensions.length; i++) {
 				const factory = inlineExtensions[i];
