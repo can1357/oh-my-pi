@@ -2638,6 +2638,41 @@ export class TurnRecovery {
 		});
 	}
 
+	/**
+	 * Resolves a fallback candidate's live usage health and reports whether it is
+	 * eligible: candidates inside their provider's reserve or depleted skip
+	 * (issue #23690), the same filter the usage-aware preflight path applies.
+	 * A healthy aggregate whose selected account is unhealthy releases the
+	 * session so the next turn can pick the healthy sibling. Unknown usage fails
+	 * open for an otherwise valid fallback.
+	 */
+	async #candidateUsageAvailable(candidate: Model, signal?: AbortSignal): Promise<boolean> {
+		try {
+			const candidateHealth = await this.#host.modelRegistry.authStorage.health.model(candidate.provider, {
+				modelId: candidate.id,
+				sessionId: this.#host.sessionId(),
+				baseUrl: candidate.baseUrl,
+				reserveFraction: cfgRetryUsageReservePct.get(this.#host.settings) / 100,
+				signal,
+			});
+			if (signal?.aborted) return false;
+			if (candidateHealth.state === "depleted" || candidateHealth.state === "reserve") return false;
+			if (candidateHealth.state === "healthy") {
+				const selected = candidateHealth.accounts.find(account => account.selected);
+				if (
+					selected &&
+					selected.state !== "healthy" &&
+					candidateHealth.accounts.some(account => account.state === "healthy")
+				) {
+					this.#host.modelRegistry.authStorage.sessions.release(candidate.provider, this.#host.sessionId());
+				}
+			}
+		} catch {
+			if (signal?.aborted) return false;
+		}
+		return true;
+	}
+
 	/** First keyed, eligible fallback candidate; undefined when none or when the walk went stale. */
 	async #findKeyedRetryFallback(
 		currentSelector: string,
@@ -2657,37 +2692,9 @@ export class TurnRecovery {
 				// Skip a candidate whose window cannot hold the live context so we
 				// never switch onto an oversized request (issue #8065).
 				if (!this.#host.contextFitsModel(candidateModel)) continue;
-				try {
-					const candidateHealth = await this.#host.modelRegistry.authStorage.health.model(
-						candidateModel.provider,
-						{
-							modelId: candidateModel.id,
-							sessionId: this.#host.sessionId(),
-							baseUrl: candidateModel.baseUrl,
-							reserveFraction: cfgRetryUsageReservePct.get(this.#host.settings) / 100,
-							signal,
-						},
-					);
-					if (stale()) return undefined;
-					if (candidateHealth.state === "depleted" || candidateHealth.state === "reserve") continue;
-					if (candidateHealth.state === "healthy") {
-						const selected = candidateHealth.accounts.find(account => account.selected);
-						if (
-							selected &&
-							selected.state !== "healthy" &&
-							candidateHealth.accounts.some(account => account.state === "healthy")
-						) {
-							this.#host.modelRegistry.authStorage.sessions.release(
-								candidateModel.provider,
-								this.#host.sessionId(),
-							);
-						}
-					}
-				} catch {
-					if (stale()) return undefined;
-					// Unknown usage fails open for an otherwise valid fallback.
-				}
+				const usageAvailable = await this.#candidateUsageAvailable(candidateModel, signal);
 				if (stale()) return undefined;
+				if (!usageAvailable) continue;
 				let apiKey: string | undefined;
 				try {
 					apiKey = await this.#host.modelRegistry.getApiKey(candidateModel, this.#host.sessionId(), { signal });
@@ -2956,6 +2963,10 @@ export class TurnRecovery {
 					this.#contextFitRejections.push(`${candidate.provider}/${candidate.id}`);
 					continue;
 				}
+				// Skip a candidate whose provider is inside its usage reserve or depleted,
+				// exactly like the usage-aware preflight walk: a failed turn must never
+				// land the session on a quota the reserve is holding back (issue #23690).
+				if (!(await this.#candidateUsageAvailable(candidate))) continue;
 				// A session restricted to an OAuth account pool throws for a provider
 				// none of its pooled accounts can serve; that candidate is unavailable,
 				// exactly like one without a credential.

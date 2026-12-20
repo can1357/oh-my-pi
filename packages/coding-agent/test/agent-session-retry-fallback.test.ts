@@ -928,6 +928,26 @@ describe("AgentSession retry fallback", () => {
 		]);
 	});
 
+	it("does not land a failed-turn fallback inside the candidate's usage reserve (#23690)", async () => {
+		// The failed-turn walk once ignored usage health entirely: a lane whose turn
+		// failed could spend the reserve the orchestrator relies on.
+		vi.spyOn(h.authStorage.health, "model").mockImplementation(async provider =>
+			provider === "openai"
+				? { state: "reserve", accounts: [account(1, "reserve", { selected: true, remainingFraction: 0.05 })] }
+				: { state: "healthy", accounts: [] },
+		);
+		const { session, requested, events } = h.fallback({
+			chains: [MINI],
+			respond: { [SONNET]: { throw: OVERLOADED_503 } },
+		});
+
+		await turn(session, "Fail while the fallback sits inside its reserve");
+
+		expect(requested.every(selector => selector === SONNET)).toBe(true);
+		expect(sel(session.model!)).toBe(SONNET);
+		expect(events("retry_fallback_applied")).toEqual([]);
+	});
+
 	it("walks the default chain when the live model matches no role primary (#12421)", async () => {
 		// A live model no role names resolved no chain, so a wait past `retry.maxDelayMs` aborted at once.
 		const RETRY_AFTER_3H = "429 rate_limit_error retry-after-ms=11180001";
