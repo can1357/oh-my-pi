@@ -2451,9 +2451,9 @@ export interface ResolveCliModelResult {
 	disabledProvider?: string;
 	/**
 	 * With `disabledProvider`, when the selector is a role: the role, the disabled model it resolves to and the effort
-	 * of the role pattern that matched, so a caller may serve the role's fallback chain in place of its disabled models,
-	 * read under that model even when the role's value names no provider. Kept apart from `configuredPatterns`, which
-	 * callers read as a reason to defer the selector.
+	 * the matching role pattern asks for, so a caller may serve the role's fallback chain in place of its disabled
+	 * models and record that model as the primary. Kept apart from `configuredPatterns`, which callers read as a reason
+	 * to defer the selector.
 	 */
 	disabledRole?: { role: string; model: Model<Api>; thinkingLevel?: ConfiguredThinkingLevel };
 }
@@ -2560,11 +2560,20 @@ export function resolveCliModel(options: CliModelOptions): ResolveCliModelResult
 					disabledRole: {
 						role: unfiltered.configuredRole,
 						model: unfiltered.model,
-						thinkingLevel: splitThinkingSuffix(
-							unfiltered.configuredPatterns[unfiltered.configuredPatternIndex ?? 0] ?? "",
-							-1,
-							MAX_THINKING_SUFFIX_OPTIONS,
-						).level,
+						// The matched pattern's own effort. The literal-id lookup reads every model, disabled ones
+						// included, so a model id that ends in `:max` stays an id rather than an effort.
+						thinkingLevel: extractExplicitThinkingSelector(
+							unfiltered.configuredPatterns[unfiltered.configuredPatternIndex ?? 0],
+							settings,
+							{
+								isLiteralModelId: (provider, id) =>
+									scope.all.some(
+										model =>
+											model.id === id &&
+											(provider === undefined || model.provider.toLowerCase() === provider.toLowerCase()),
+									),
+							},
+						),
 					},
 				}
 			: {}),

@@ -1,13 +1,14 @@
 import type { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { Model } from "@oh-my-pi/pi-ai";
 import type { ModelRegistry } from "../config/model-registry";
-import { cfgDisabledProviders, cfgModelRoles } from "../config/model-settings";
+import { cfgModelRoles } from "../config/model-settings";
 import { formatModelSelectorValue, parseModelString } from "../config/model-selector";
 import { formatModelString, formatModelStringWithRouting } from "../config/model-resolver";
 import type { Settings } from "../config/settings";
 import { AUTO_THINKING, concreteThinkingLevel, resolveThinkingLevelForModel } from "../thinking/levels";
 import { type ConfiguredThinkingLevel } from "../utils/render-utils";
 import {
+	disabledProviderIds,
 	resolveConfiguredModelPatterns,
 	resolveModelRoleValue,
 	resolveRoutedModelSelector,
@@ -746,27 +747,61 @@ export function resolveRoleStartupFallback(
 }
 
 /**
- * The startup chain for a role whose every model is on a disabled provider (`resolveCliModel`'s `disabledRole`). It is
- * read under the concrete disabled model and the role's effort, not the role's raw value, so a value with no provider
- * (`review: lit-router`, or a display name) keeps its wildcard entries and its effort, and the retry-fallback state
- * names a primary the runtime walk and the restore can parse. `[]` under the role stops it, whatever a key for that
- * model says. Entries on a disabled provider are dropped: none may stand in for the role.
+ * The startup chain for a role whose every model is on a disabled provider (`resolveCliModel`'s `disabledRole`): the
+ * role's own `retry.fallbackChains` entries, or `default`'s for a role with no key of its own. `[]` stops it; a key
+ * for the disabled model does not apply. Each entry's provider is the registry's id for it (exact, else the one that
+ * differs only in case), and an entry on a disabled provider is dropped: none may stand in for the role. A
+ * `provider/*` entry keeps the disabled model's id. The retry-fallback state records the disabled model with the
+ * role's effort as the primary, as a runtime hop records the model it leaves, so the runtime walk and the restore run
+ * as they do for any hop.
  */
 export function resolveDisabledRoleStartupFallback(
 	settings: Settings,
-	modelLookup: RetryFallbackModelLookup,
+	modelRegistry: Pick<ModelRegistry, "find" | "hasProvider" | "getAll">,
 	disabledRole: { role: string; model: Model; thinkingLevel?: ConfiguredThinkingLevel },
 ): { retryFallback: InitialRetryFallbackState; candidates: RetryFallbackSelector[] } | undefined {
-	const ownChain = cfgRetryFallbackChains.get(settings)[disabledRole.role];
-	if (Array.isArray(ownChain) && ownChain.length === 0) return undefined;
-	const fallback = resolveRoleStartupFallback(
-		settings,
-		modelLookup,
-		disabledRole.role,
-		formatModelSelectorValue(formatModelStringWithRouting(disabledRole.model), disabledRole.thinkingLevel),
-		disabledRole.model,
-	);
-	if (!fallback) return undefined;
-	const disabled = new Set(cfgDisabledProviders.get(settings));
-	return { ...fallback, candidates: fallback.candidates.filter(candidate => !disabled.has(candidate.provider)) };
+	if (!cfgRetryModelFallback.get(settings)) return undefined;
+	const { role, model, thinkingLevel } = disabledRole;
+	const chains = expandDefaultRetryFallbackChains(cfgRetryFallbackChains.get(settings), [
+		...Object.keys(settings.getModelRoles()),
+		role,
+	]);
+	const entries = chains[role];
+	if (!Array.isArray(entries) || entries.length === 0) return undefined;
+	const context: RetryFallbackResolutionContext = {
+		chains,
+		getModelRole: name => settings.getModelRole(name),
+		modelLookup: modelRegistry,
+	};
+	const primary: RetryFallbackSelector = {
+		raw: formatModelSelectorValue(formatModelStringWithRouting(model), thinkingLevel),
+		provider: model.provider,
+		id: model.id,
+		thinkingLevel,
+	};
+	const providers = new Set(modelRegistry.getAll().map(candidate => candidate.provider));
+	const canonicalProvider = (provider: string) =>
+		providers.has(provider)
+			? provider
+			: ([...providers].find(known => known.toLowerCase() === provider.toLowerCase()) ?? provider);
+	const disabled = disabledProviderIds(settings);
+	const seen = new Set<string>([`${primary.provider}/${primary.id}:${primary.thinkingLevel ?? ""}`]);
+	const candidates: RetryFallbackSelector[] = [];
+	for (const entry of entries) {
+		const parsed = parseRetryFallbackChainEntry(context, entry, primary);
+		if (!parsed) continue;
+		const provider = canonicalProvider(parsed.provider);
+		if (disabled.has(provider)) continue;
+		const base = `${provider}/${parsed.id}`;
+		const identity = `${base}:${parsed.thinkingLevel ?? ""}`;
+		if (seen.has(identity)) continue;
+		seen.add(identity);
+		candidates.push({
+			raw: formatModelSelectorValue(base, parsed.thinkingLevel),
+			provider,
+			id: parsed.id,
+			thinkingLevel: parsed.thinkingLevel,
+		});
+	}
+	return { retryFallback: { role, originalSelector: primary.raw, originalThinkingLevel: thinkingLevel }, candidates };
 }

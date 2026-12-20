@@ -1478,8 +1478,10 @@ function applyStartupScopedModels(
 			}
 		} else if (cliScope) {
 			// A CLI scope that matched nothing yet names extension/discovery models: defer the choice to
-			// the SDK's post-extension `modelPattern` resolution (#6694, #9220).
+			// the SDK's post-extension `modelPattern` resolution (#6694, #9220). The scope stays closed: a role
+			// in it whose models are all on a disabled provider does not start on the role's fallback chain.
 			options.modelPattern = parsed.models;
+			options.modelPatternDisabledRoleChain = false;
 		}
 	}
 

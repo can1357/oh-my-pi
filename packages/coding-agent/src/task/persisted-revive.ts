@@ -494,7 +494,11 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 			subagentEventBus: spec.subagentEventBus,
 			modelRegistry: spec.modelRegistry,
 			...(perCallModel ? { model: perCallModel, thinkingLevel: init.perCallThinkingLevel ?? undefined } : {}),
-			...(persistedModelPattern ? { modelPattern: persistedModelPattern } : {}),
+			// A task's role on a disabled provider runs on its parent's model; its own chain serves only an explicit
+			// role selection, as at the spawn.
+			...(persistedModelPattern
+				? { modelPattern: persistedModelPattern, modelPatternDisabledRoleChain: false }
+				: {}),
 			modelPatternParentFallback: init.perCallModel ? undefined : init.resolvedModel,
 			settings: subagentSettings,
 			sessionManager: reopened,

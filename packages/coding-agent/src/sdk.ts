@@ -795,6 +795,12 @@ export interface CreateAgentSessionOptions {
 	/** Validated inherited retry chain for a deferred singleton pattern; empty explicitly disables fallbacks. */
 	modelPatternDefaultFallbackChain?: string[];
 	/**
+	 * Whether a `modelPattern` that names a role whose every model is on a disabled provider may start on that role's
+	 * own fallback chain. On unless `false`: `--models` scope deferral passes `false`, so the scope stays closed, and so
+	 * do task spawns and their revives, which then run on the parent's model.
+	 */
+	modelPatternDisabledRoleChain?: boolean;
+	/**
 	 * Called with the model of every main-loop request before it is sent; throw to
 	 * refuse it. Per-call `model` subagents use it so no switch reaches a model the
 	 * operator did not approve.
@@ -3839,17 +3845,15 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				/** The refusal of the role whose models are all on a disabled provider, which this chain entry serves. */
 				servesDisabled?: string;
 				/**
-				 * The provider a chain entry names: the entry matches only that provider's models, so another provider's
-				 * flat id spelled the same way (`myrouter`'s `litprov/lit-other`) never stands in for it.
+				 * The registry's id for the provider a chain entry names: the entry matches only that provider's models,
+				 * so another provider's flat id spelled the same way (`myrouter`'s `litprov/lit-other`) never stands in.
 				 */
 				provider?: string;
 			};
 			const matchDeferredPattern = (entry: DeferredPattern, models: typeof allEnabledModels) =>
 				parseModelPattern(
 					entry.pattern,
-					entry.provider === undefined
-						? models
-						: models.filter(model => model.provider.toLowerCase() === entry.provider?.toLowerCase()),
+					entry.provider === undefined ? models : models.filter(model => model.provider === entry.provider),
 					matchPreferences,
 				);
 			const expandedModelPatterns = deferredModelPatterns.flatMap<DeferredPattern>(pattern =>
@@ -3865,20 +3869,21 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					// Every model the selector names is on a disabled provider. main.ts refuses such a selector at launch
 					// unless it is a role whose chain has an entry on an enabled provider, but one reaches this point
 					// unrefused when its provider registers after the launch (an extension), or when no launch resolved it
-					// (a task spawn's or an SDK caller's `modelPattern`, models.yml providers included). `resolveCliModel`
-					// has already tried every enabled match, so the selector itself names nothing more to try: read as a
-					// plain pattern, a role's bare name would substring-match another provider's id (`review` in a
-					// `…-preview-…` id). A role's fallback chain serves in its place, as for a role whose model is
-					// unavailable (below). Entries on a disabled provider are dropped, and each entry matches only its own
-					// provider's models, so nothing is sent to a disabled provider. With no chain, or no usable entry, the
-					// notice below names the provider; a subagent still runs on its parent's model
-					// (`modelPatternParentFallback`).
+					// (an SDK caller's `modelPattern`, models.yml providers included). `resolveCliModel` has already tried
+					// every enabled match, so the selector itself names nothing more to try: read as a plain pattern, a
+					// role's bare name would substring-match another provider's id (`review` in a `…-preview-…` id). For an
+					// explicit role selection (`--model <role>`, or an SDK caller's role), the role's own chain serves in its
+					// place: entries on a disabled provider are dropped, and each entry matches only its own provider's
+					// models, so nothing is sent to a disabled provider. `--models` scope deferral and task spawns opt out
+					// (`modelPatternDisabledRoleChain: false`), as does a role with no usable entry: the notice below names
+					// the provider, and a task still runs on its parent's model (`modelPatternParentFallback`).
 					if (resolved.disabledProvider !== undefined) {
 						const refusal = resolved.error ?? `Provider "${resolved.disabledProvider}" is disabled.`;
 						disabledRefusal ??= refusal;
-						const fallback = resolved.disabledRole
-							? resolveDisabledRoleStartupFallback(settings, modelRegistry, resolved.disabledRole)
-							: undefined;
+						const fallback =
+							resolved.disabledRole && options.modelPatternDisabledRoleChain !== false
+								? resolveDisabledRoleStartupFallback(settings, modelRegistry, resolved.disabledRole)
+								: undefined;
 						return (
 							fallback?.candidates.map(candidate => ({
 								pattern: candidate.raw,
@@ -3940,8 +3945,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			let usageFallbackTriggered = false;
 			let usageFallbackReason: { from: string; reason: string } | undefined;
 			for (let patternIndex = 0; patternIndex < expandedModelPatterns.length; patternIndex += 1) {
-				const { pattern, retryFallback, servesDisabled } = expandedModelPatterns[patternIndex];
-				const primary = matchDeferredPattern(expandedModelPatterns[patternIndex], resolutionModels);
+				const entry = expandedModelPatterns[patternIndex];
+				const { retryFallback, servesDisabled } = entry;
+				const primary = matchDeferredPattern(entry, resolutionModels);
 				if (!primary.model || (retryFallback && !hasModelAuth(primary.model))) continue;
 				let hasUsageFallbackCandidate = false;
 				for (
@@ -4094,14 +4100,18 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 						effectiveThinkingLevel,
 					)}\n${usageFallbackReason.reason}`;
 				if (servesDisabled && retryFallback) {
-					// The switch is never silent: name the disabled provider first, then the entry that stands in for the
-					// role, under the key `retry.fallbackChains` is written under (a role with none takes `default`'s),
-					// then the usage preflight's reason when it skipped an earlier entry.
+					// The switch is never silent: name the disabled provider first, then the model that started: the
+					// chain entry, under the key `retry.fallbackChains` is written under (a role with none takes
+					// `default`'s), or the parent model when the entry's key could not be read. The usage preflight's
+					// reason follows when it skipped an earlier entry.
+					const started = formatModelStringWithRouting(selectedModel);
 					const configuredKey =
 						cfgRetryFallbackChains.get(settings)[retryFallback.role] === undefined
 							? "default"
 							: retryFallback.role;
-					modelFallbackMessage = `${servesDisabled} Using its fallback "${pattern}" from retry.fallbackChains["${configuredKey}"].`;
+					modelFallbackMessage = authFallbackUsed
+						? `${servesDisabled.replace(/\.$/, "")}. Using parent model ${started}`
+						: `${servesDisabled} Using its fallback "${started}" from retry.fallbackChains["${configuredKey}"].`;
 					if (usageFallbackNotice) modelFallbackMessage = `${modelFallbackMessage}\n${usageFallbackNotice}`;
 				} else if (usageFallbackNotice) {
 					modelFallbackMessage = usageFallbackNotice;

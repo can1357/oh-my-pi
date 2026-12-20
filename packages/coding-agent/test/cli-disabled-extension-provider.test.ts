@@ -46,76 +46,77 @@ class ProcessExit extends Error {
 	}
 }
 
+const sonnet = "anthropic/claude-sonnet-4-5";
+const gpt4o = "openai/gpt-4o";
+const LITPROV_KEY = "LIT_KEY";
+const route = {
+	id: "lit-router",
+	name: "Primary route",
+	reasoning: false,
+	input: ["text" as const],
+	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+	contextWindow: 128000,
+	maxTokens: 8192,
+};
+const provider = {
+	baseUrl: "https://invalid.example/v1",
+	apiKey: LITPROV_KEY,
+	api: "openai-completions" as const,
+	models: [route],
+};
+const tempDir = TempDir.createSync("pi-cli-disabled-provider-");
+const hiddenEnv = new Map<string, string>();
+
+beforeAll(() => {
+	for (const name of providerCredentialEnv) {
+		const value = process.env[name] ?? Bun.env[name];
+		if (value === undefined) continue;
+		hiddenEnv.set(name, value);
+		delete process.env[name];
+		delete Bun.env[name];
+	}
+});
+
+afterAll(() => {
+	for (const [name, value] of hiddenEnv) {
+		process.env[name] = value;
+		Bun.env[name] = value;
+	}
+	tempDir.removeSync();
+});
+
+afterEach(() => {
+	vi.restoreAllMocks();
+});
+
 // `--model review`, where every model of `review` is on a provider that `disabledProviders` turns off, never starts on
 // another provider's model, and never sends a request to the disabled provider. The provider comes from models.yml
-// (known at launch) or from an extension (registered only while the session is created, so the launch defers). With a
-// `retry.fallbackChains` entry for the role, the session starts on the first enabled entry with credentials and says
-// so; with no chain, an empty one or no usable entry, it is refused and the refusal names the provider.
+// (known at launch) or from an extension (registered only while the session is created, so the launch defers). With
+// an entry of the role's own `retry.fallbackChains` key, the session starts on the first enabled entry with credentials
+// and says so; with no chain, an empty one or no usable entry, it is refused and the refusal names the provider.
 describe("--model naming a role whose provider is disabled", () => {
-	const sonnet = "anthropic/claude-sonnet-4-5";
-	const gpt4o = "openai/gpt-4o";
-	const LITPROV_KEY = "LIT_KEY";
-	const route = {
-		id: "lit-router",
-		name: "Primary route",
-		reasoning: false,
-		input: ["text" as const],
-		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-		contextWindow: 128000,
-		maxTokens: 8192,
-	};
-	const provider = {
-		baseUrl: "https://invalid.example/v1",
-		apiKey: LITPROV_KEY,
-		api: "openai-completions" as const,
-		models: [route],
-	};
-	/** `litprov` with a second model, `lit-other`. */
-	const twoRoutes = { ...provider, models: [route, { ...route, id: "lit-other", name: "lit-other" }] };
+	/** `litprov` whose model id is the literal `lit-router:max`. */
+	const literalMax = { ...provider, models: [{ ...route, id: "lit-router:max" }] };
 	/** An enabled provider listing `lit-router` too, for an `altprov/*` chain entry. */
 	const altprov = { ...provider, models: [{ ...route, name: "Alternate route" }] };
-	/** An enabled provider whose flat id is spelled like the disabled entry `litprov/lit-other`. */
-	const myrouter = { ...provider, models: [{ ...route, id: "litprov/lit-other", name: "litprov/lit-other" }] };
+	/** An enabled provider whose one model has the flat id `id`, spelled like a `litprov` selector. */
+	const myrouter = (id: string) => ({ ...provider, models: [{ ...route, id, name: id }] });
 	const litExtension =
 		(litprov: typeof provider): ExtensionFactory =>
 		pi =>
 			pi.registerProvider("litprov", litprov);
-	const tempDir = TempDir.createSync("pi-cli-disabled-provider-");
-	const hiddenEnv = new Map<string, string>();
-
-	beforeAll(() => {
-		for (const name of providerCredentialEnv) {
-			const value = process.env[name] ?? Bun.env[name];
-			if (value === undefined) continue;
-			hiddenEnv.set(name, value);
-			delete process.env[name];
-			delete Bun.env[name];
-		}
-	});
-
-	afterAll(() => {
-		for (const [name, value] of hiddenEnv) {
-			process.env[name] = value;
-			Bun.env[name] = value;
-		}
-		tempDir.removeSync();
-	});
-
-	afterEach(() => {
-		vi.restoreAllMocks();
-	});
 
 	/**
 	 * `--model <model>` (`review` unless given) with `review = <review>`, `chains` as `retry.fallbackChains` (the
 	 * `review` and `default` chains `[sonnet]` unless given), anthropic keyed and openai keyed only with `openaiKey`:
-	 * `litprov` (with `lit-other` too under `twoRoutes`) from models.yml or from an extension, turned off where
-	 * `disabled`; `altprov` and `myrouter` from models.yml where asked. With `spawn`, a task spawn of that model, whose
-	 * parent runs on Sonnet, instead of the launch: the child session's options are supplied directly. The registry reads
-	 * the session's settings, as a real launch's does, unless `unbound`, as an SDK caller's registry built without them.
-	 * The launch's exit and its stderr, or whether the launch deferred, the session's model (with `level`, its thinking
-	 * level, the default level being `low`), its notice, and each request of one prompt over a mocked transport: a
-	 * `litprov` model answers 429, and so does `rateLimitOnce` the first time. `usage` makes the usage preflight see
-	 * `anthropic` depleted.
+	 * `litprov` (with the literal id `lit-router:max` under `literalMax`) from models.yml or from an extension, turned
+	 * off where `disabled`; `altprov`, and `myrouter` with the flat id it names, from models.yml where asked. With
+	 * `spawn`, a task spawn of that model, whose parent runs on Sonnet, instead of the launch: the child session's
+	 * options are supplied directly, as the task executor builds them. The registry reads the session's settings, as a
+	 * real launch's does, unless `unbound`, as an SDK caller's registry built without them. The launch's exit and its
+	 * stderr, or whether the launch deferred, the session's model (with `level`, its thinking level, the default level
+	 * being `low`), its notice, and each request of one prompt over a mocked transport: a `litprov` model answers 429,
+	 * and so does `rateLimitOnce` the first time. `usage` makes the usage preflight see `anthropic` depleted.
 	 */
 	async function launch(setup: {
 		source: "yml" | "ext";
@@ -127,9 +128,9 @@ describe("--model naming a role whose provider is disabled", () => {
 		spawn?: string;
 		unbound?: boolean;
 		openaiKey?: boolean;
-		twoRoutes?: boolean;
+		literalMax?: boolean;
 		altprov?: boolean;
-		myrouter?: boolean;
+		myrouter?: string;
 		rateLimitOnce?: string;
 		usage?: boolean;
 	}) {
@@ -140,11 +141,11 @@ describe("--model naming a role whose provider is disabled", () => {
 		const dir = tempDir.join(name);
 		await fs.mkdir(dir, { recursive: true });
 		const modelsPath = tempDir.join(name, "models.yml");
-		const litprov = setup.twoRoutes ? twoRoutes : provider;
+		const litprov = setup.literalMax ? literalMax : provider;
 		const providers = {
 			...(setup.source === "yml" ? { litprov } : {}),
 			...(setup.altprov ? { altprov } : {}),
-			...(setup.myrouter ? { myrouter } : {}),
+			...(setup.myrouter ? { myrouter: myrouter(setup.myrouter) } : {}),
 		};
 		if (Object.keys(providers).length > 0) await Bun.write(modelsPath, Bun.YAML.stringify({ providers }));
 		const settings = Settings.isolated({
@@ -179,6 +180,7 @@ describe("--model naming a role whose provider is disabled", () => {
 						options: {
 							modelPattern: setup.spawn,
 							modelPatternParentFallback: sonnet,
+							modelPatternDisabledRoleChain: false,
 							sessionManager: SessionManager.inMemory(),
 						},
 					}
@@ -254,13 +256,13 @@ describe("--model naming a role whose provider is disabled", () => {
 	}
 
 	/**
-	 * `omp -p hi --model review` through `runRootCommand`, with `review = <review>`, `chains` as
+	 * `omp -p hi <args>` (`--model review` unless given) through `runRootCommand`, with `review = <review>`, `chains` as
 	 * `retry.fallbackChains`, anthropic keyed and openai not, and `litprov` from the agent dir's models.yml, turned off.
 	 * The run's exit code (`process.exit`, or `postmortem.quit` after the answer), its stderr and stdout, the model each
 	 * session it created started on (none where the launch exited first), and each request the session sent; every
 	 * request answers "ok".
 	 */
-	async function printLaunch(setup: { review: string; chains: Record<string, string[]> }) {
+	async function printLaunch(setup: { review: string; chains: Record<string, string[]>; args?: string[] }) {
 		const name = `print-${Snowflake.next()}`;
 		const agentDir = tempDir.join(name);
 		await fs.mkdir(agentDir, { recursive: true });
@@ -269,7 +271,7 @@ describe("--model naming a role whose provider is disabled", () => {
 		setAgentDir(agentDir);
 		const auth = createInMemoryAuthStorage();
 		auth.keys.setRuntime("anthropic", "test-key");
-		const raw = ["-p", "hi", "--model", "review"];
+		const raw = ["-p", "hi", ...(setup.args ?? ["--model", "review"])];
 		const parsed = parseArgs(raw);
 		// Keep startup in memory and small: no session file, extensions, skills, rules, tools or LSP.
 		Object.assign(parsed, {
@@ -404,23 +406,22 @@ describe("--model naming a role whose provider is disabled", () => {
 		});
 	});
 
-	/** Each provider source with the role's value with a provider and without one. */
-	const spellings = [
-		{ source: "ext" as const, review: "litprov/lit-router" },
-		{ source: "ext" as const, review: "lit-router" },
-		{ source: "yml" as const, review: "litprov/lit-router" },
-		{ source: "yml" as const, review: "lit-router" },
-	];
-
-	// A role whose value names no provider keeps its chain after the first entry fails, as one that names its provider
-	// does: the retry walk and the restore read the chain under the role's disabled model, `litprov/lit-router`, which
-	// startup records, where `lit-router` alone parses to no selector. Sonnet answers 429 once, and GPT-4o answers.
-	test.each(spellings)(
-		"$source, review = $review: a 429 from the chain's first entry moves to the next entry",
-		async ({ source, review }) => {
+	// The session records the role's disabled model, `litprov/lit-router`, as the primary its fallback stands in for, as
+	// a runtime hop records the model it leaves. The runtime walk then reads the role's chain as for any hop: Sonnet
+	// answers 429 once, and GPT-4o answers.
+	test.each(["ext", "yml"] as const)(
+		"%s, review = litprov/lit-router: a 429 from the chain's first entry moves to the next entry",
+		async source => {
 			const chains = { review: [sonnet, gpt4o] };
 			expect(
-				await launch({ source, disabled: true, review, chains, openaiKey: true, rateLimitOnce: sonnet }),
+				await launch({
+					source,
+					disabled: true,
+					review: "litprov/lit-router",
+					chains,
+					openaiKey: true,
+					rateLimitOnce: sonnet,
+				}),
 			).toEqual({
 				deferred: true,
 				startModel: sonnet,
@@ -429,6 +430,14 @@ describe("--model naming a role whose provider is disabled", () => {
 			});
 		},
 	);
+
+	/** Each provider source with the role's value with a provider and without one. */
+	const spellings = [
+		{ source: "ext" as const, review: "litprov/lit-router" },
+		{ source: "ext" as const, review: "lit-router" },
+		{ source: "yml" as const, review: "litprov/lit-router" },
+		{ source: "yml" as const, review: "lit-router" },
+	];
 
 	// A `provider/*` entry keeps the disabled model's id whether or not the role's value names its provider: `altprov/*`
 	// serves `review` as `altprov/lit-router`. The value without a provider is the display name, `Primary route`: the
@@ -471,9 +480,43 @@ describe("--model naming a role whose provider is disabled", () => {
 		},
 	);
 
+	// A model id that ends in `:max` is an id, not an effort: the entry starts at the default level. The control asks
+	// for `max` through the selector and gets it.
+	test("review = a literal model id ending in :max: the chain's entry starts at the default level", async () => {
+		expect(
+			await launch({
+				source: "yml",
+				disabled: true,
+				review: "litprov/lit-router:max",
+				literalMax: true,
+				chains: { review: [sonnet] },
+				level: true,
+			}),
+		).toEqual({
+			deferred: true,
+			startModel: sonnet,
+			startLevel: ThinkingLevel.Low,
+			notice: served(sonnet, "review"),
+			requests: [sonnet],
+		});
+	});
+
+	test("`--model review:max`: the chain's entry does not start at the default level (control)", async () => {
+		const result = await launch({
+			source: "yml",
+			disabled: true,
+			review: "litprov/lit-router",
+			model: "review:max",
+			chains: { review: [sonnet] },
+			level: true,
+		});
+		expect(result).toMatchObject({ startModel: sonnet, requests: [sonnet] });
+		expect("startLevel" in result ? result.startLevel : undefined).not.toBe(ThinkingLevel.Low);
+	});
+
 	// A usage preflight that skips the chain's first entry keeps the disabled provider first in the notice, then names
-	// the entry that serves, then gives the preflight's reason.
-	test("a depleted first entry: the notice names the disabled provider, the serving entry, then the usage", async () => {
+	// the model that started, then gives the preflight's reason.
+	test("a depleted first entry: the notice names the disabled provider, the model started, then the usage", async () => {
 		const result = await launch({
 			source: "ext",
 			disabled: true,
@@ -495,11 +538,13 @@ describe("--model naming a role whose provider is disabled", () => {
 	});
 
 	// With no chain, the role is refused: the extension's case starts with no model and the refusal, and the models.yml
-	// case exits at launch with it, as before.
+	// case exits at launch with it, as before. An entry on the disabled provider counts as none, however its provider is
+	// spelled.
 	test.each<{ name: string; chains: Record<string, string[]> }>([
 		{ name: "no chain", chains: {} },
 		{ name: "review: [] beside default's chain", chains: { review: [], default: [sonnet] } },
 		{ name: "a chain of the disabled provider's model only", chains: { review: ["litprov/lit-router"] } },
+		{ name: "a chain of the disabled provider spelled in capitals", chains: { review: ["LITPROV/lit-router"] } },
 	])("refused with $name", async ({ chains }) => {
 		expect({
 			ext: await launch({ source: "ext", disabled: true, review: "lit-router", chains }),
@@ -523,7 +568,7 @@ describe("--model naming a role whose provider is disabled", () => {
 		).toEqual(refused);
 	});
 
-	// `[]` under the role stops it, though a key for the role's disabled model names Sonnet.
+	// The role's own key governs: `[]` under the role stops it, though a key for the role's disabled model names Sonnet.
 	test.each(["litprov/lit-router", "lit-router"])(
 		"refused with review: [] beside a key for its disabled model, review = %s",
 		async review => {
@@ -544,9 +589,36 @@ describe("--model naming a role whose provider is disabled", () => {
 		"%s, a disabled entry spelled like another provider's flat id: refused",
 		async source => {
 			const chains = { review: ["litprov/lit-other", gpt4o] };
-			expect(await launch({ source, disabled: true, review: "lit-router", myrouter: true, chains })).toEqual(
-				refused,
-			);
+			expect(
+				await launch({ source, disabled: true, review: "lit-router", myrouter: "litprov/lit-other", chains }),
+			).toEqual(refused);
+		},
+	);
+
+	// The restore never reaches the recorded primary's disabled provider, whether the registry reads the session's
+	// settings or, as an SDK caller may build it, not: the guard reads the recorded primary before any lookup, so the
+	// lookup cannot rebind it to `myrouter`'s flat id `litprov/lit-router` either. The role names the model by its display
+	// name, so it is the disabled model, not `myrouter`'s, that the role resolves to.
+	test.each([
+		{ registry: "reads the session's settings", unbound: false },
+		{ registry: "does not read the session's settings", unbound: true },
+	])(
+		"the disabled primary is neither restored nor rebound to another provider's flat id; the registry $registry",
+		async ({ unbound }) => {
+			expect(
+				await launch({
+					source: "yml",
+					disabled: true,
+					review: "Primary route",
+					myrouter: "litprov/lit-router",
+					unbound,
+				}),
+			).toEqual({
+				deferred: true,
+				startModel: sonnet,
+				notice: served(sonnet, "review"),
+				requests: [sonnet],
+			});
 		},
 	);
 
@@ -560,32 +632,6 @@ describe("--model naming a role whose provider is disabled", () => {
 				startModel: sonnet,
 				notice: served(sonnet, "review"),
 				requests: [sonnet],
-			});
-		},
-	);
-
-	// Nor does the retry walk take an entry on the disabled provider: Sonnet answers 429 once, the walk passes over
-	// `litprov/lit-other`, and GPT-4o answers.
-	test.each(["ext", "yml"] as const)(
-		"%s, a registry without the session's settings: the retry walk skips a disabled entry",
-		async source => {
-			const chains = { review: [sonnet, "litprov/lit-other", gpt4o] };
-			expect(
-				await launch({
-					source,
-					disabled: true,
-					review: "litprov/lit-router",
-					unbound: true,
-					twoRoutes: true,
-					chains,
-					openaiKey: true,
-					rateLimitOnce: sonnet,
-				}),
-			).toEqual({
-				deferred: true,
-				startModel: sonnet,
-				notice: served(sonnet, "review"),
-				requests: [sonnet, gpt4o],
 			});
 		},
 	);
@@ -610,6 +656,20 @@ describe("--model naming a role whose provider is disabled", () => {
 			stdout: expect.stringContaining("ok"),
 			started: [sonnet],
 			requests: [sonnet],
+		});
+	});
+
+	// A `--models` scope stays closed: `--models @review`, whose models are all on the disabled provider, does not start
+	// on the role's chain. The run exits 1 without a request, as before.
+	test("-p --models @review: the scope stays closed and the run exits 1 without a request", async () => {
+		expect(
+			await printLaunch({ review: "lit-router", chains: { review: [sonnet] }, args: ["--models", "@review"] }),
+		).toEqual({
+			code: 1,
+			stderr: expect.stringContaining('Provider "litprov" is disabled'),
+			stdout: "",
+			started: [null],
+			requests: [],
 		});
 	});
 
@@ -651,14 +711,167 @@ describe("--model naming a role whose provider is disabled", () => {
 		},
 	);
 
-	// A task spawn of the disabled provider's model names no role, so no role chain serves it: it runs on its parent's
-	// model, and its notice names the provider.
-	test("a task spawn of the extension's disabled model: its parent's model, with a notice naming the provider", async () => {
-		expect(await launch({ source: "ext", disabled: true, review: "lit-router", spawn: "lit-router" })).toEqual({
-			deferred: true,
-			startModel: sonnet,
-			notice: `${refusal("lit-router").replace(/\.$/, "")}. Using parent model ${sonnet}`,
-			requests: [sonnet],
+	// A task spawn runs on its parent's model when the model it names is on the disabled provider, and its notice names
+	// the provider. That holds when the task names the role `review` too: the role's chain serves only an explicit role
+	// selection.
+	test.each([
+		{ source: "ext" as const, spawn: "lit-router" },
+		{ source: "ext" as const, spawn: "review" },
+		{ source: "yml" as const, spawn: "review" },
+	])(
+		"$source, a task spawn of $spawn: its parent's model, with a notice naming the provider",
+		async ({ source, spawn }) => {
+			expect(await launch({ source, disabled: true, review: "lit-router", spawn })).toEqual({
+				deferred: true,
+				startModel: sonnet,
+				notice: `${refusal(spawn).replace(/\.$/, "")}. Using parent model ${sonnet}`,
+				requests: [sonnet],
+			});
+		},
+	);
+});
+
+// A session with no disabled provider walks its chains as before: these walks reach the chain's last entry on the first
+// prompt, and on the next, a day later, each walk moves on from there. `default` names its model without a provider.
+describe("walks in a session with no disabled provider", () => {
+	const alt = "altprov/alt-model";
+	const ALTPROV_KEY = "ALT_KEY";
+	const altprov = { ...provider, apiKey: ALTPROV_KEY, models: [{ ...route, id: "alt-model", name: "alt-model" }] };
+
+	/**
+	 * No `--model`, `default = claude-sonnet-4-5`, `chains` as `default`'s chain, anthropic and openai keyed, `altprov`
+	 * from models.yml, `retry.fallbackRevertPolicy: never`; two prompts a day apart. On the first, Sonnet and `first`
+	 * answer 429; on the second, `answer` decides. `between` runs before the second. Each prompt's requests and the
+	 * session's model after it.
+	 */
+	async function walk(setup: {
+		chain: string[];
+		first: string;
+		answer: (model: string) => "ok" | "429";
+		usage?: boolean;
+		between?: (ctx: { auth: ReturnType<typeof createInMemoryAuthStorage>; depleted: Set<string> }) => void;
+	}) {
+		const auth = createInMemoryAuthStorage();
+		auth.keys.setRuntime("anthropic", "test-key");
+		auth.keys.setRuntime("openai", "test-key");
+		const name = `walk-${Snowflake.next()}`;
+		const dir = tempDir.join(name);
+		await fs.mkdir(dir, { recursive: true });
+		const modelsPath = tempDir.join(name, "models.yml");
+		await Bun.write(modelsPath, Bun.YAML.stringify({ providers: { altprov } }));
+		const settings = Settings.isolated({
+			modelRoles: { default: "claude-sonnet-4-5" },
+			"retry.fallbackChains": { default: setup.chain },
+			"retry.enabled": true,
+			"retry.maxRetries": 1,
+			"retry.baseDelayMs": 1,
+			"retry.rateLimitWalksChain": true,
+			"retry.fallbackRevertPolicy": "never",
+			...(setup.usage ? { "retry.usageAwareFallback": true } : {}),
 		});
+		const registry = new ModelRegistry(auth, modelsPath, {
+			settings,
+			fetch: async () => new Response("", { status: 404 }),
+		});
+		const depleted = new Set<string>();
+		try {
+			const options = await buildSessionOptions(parseArgs([]), [], SessionManager.inMemory(), registry, settings);
+			vi.spyOn(auth.health, "model").mockImplementation(async usageProvider => {
+				const state = depleted.has(usageProvider) ? ("depleted" as const) : ("healthy" as const);
+				return { state, accounts: [{ credentialId: 1, credentialType: "oauth" as const, state }] };
+			});
+			const { session } = await createAgentSession({
+				...options,
+				settings,
+				cwd: dir,
+				agentDir: dir,
+				authStorage: auth,
+				modelRegistry: registry,
+				disableExtensionDiscovery: true,
+				extensions: [],
+				skills: [],
+				contextFiles: [],
+				enableMCP: false,
+				enableLsp: false,
+			});
+			try {
+				let now = Date.now();
+				vi.spyOn(Date, "now").mockImplementation(() => now);
+				mockSchedulerWaitWithClock();
+				const perPrompt: string[][] = [];
+				const modelAfter: (string | null)[] = [];
+				const errors: string[] = [];
+				const mock = createMockModel();
+				let promptIndex = 0;
+				session.agent.streamFn = (model, context, streamOptions) => {
+					const id = `${model.provider}/${model.id}`;
+					perPrompt.at(-1)?.push(id);
+					const answer =
+						promptIndex === 0 ? (id === sonnet || id === setup.first ? "429" : "ok") : setup.answer(id);
+					mock.push(
+						answer === "429" ? { throw: "429 rate_limit_error: rate limit exceeded" } : { content: ["ok"] },
+					);
+					return mock.stream(model, context, streamOptions);
+				};
+				for (let index = 0; index < 2; index += 1) {
+					promptIndex = index;
+					if (index > 0) {
+						setup.between?.({ auth, depleted });
+						now += 24 * 60 * 60 * 1000;
+					}
+					perPrompt.push([]);
+					try {
+						await session.prompt(`hi ${index}`);
+						await session.waitForIdle();
+					} catch (thrown) {
+						errors.push(
+							`p${index}: ${(thrown instanceof Error ? thrown.message : String(thrown)).split("\n")[0]}`,
+						);
+					}
+					modelAfter.push(session.model ? `${session.model.provider}/${session.model.id}` : null);
+				}
+				return { perPrompt, modelAfter, ...(errors.length > 0 ? { errors } : {}) };
+			} finally {
+				await session.dispose();
+			}
+		} finally {
+			vi.restoreAllMocks();
+			auth.close();
+		}
+	}
+
+	// The error walk: from the chain's last entry, which answers 429, back to GPT-4o.
+	test("an error walk from the chain's last entry", async () => {
+		const result = await walk({ chain: [gpt4o, alt], first: gpt4o, answer: model => (model === alt ? "429" : "ok") });
+		expect(result).toEqual({
+			perPrompt: [
+				[sonnet, gpt4o, alt],
+				[alt, gpt4o],
+			],
+			modelAfter: [alt, gpt4o],
+		});
+	});
+
+	// The usage walk: the chain's last entry is depleted at the second prompt's start, so GPT-4o serves it.
+	test("a usage walk from the chain's last entry", async () => {
+		const result = await walk({
+			chain: [gpt4o, alt],
+			first: gpt4o,
+			answer: () => "ok",
+			usage: true,
+			between: ({ depleted }) => depleted.add("altprov"),
+		});
+		expect(result).toEqual({ perPrompt: [[sonnet, gpt4o, alt], [gpt4o]], modelAfter: [alt, gpt4o] });
+	});
+
+	// The missing-credential walk: openai's key is gone at the second prompt's start, so the chain's first entry serves.
+	test("a missing-credential walk from the chain's last entry", async () => {
+		const result = await walk({
+			chain: [alt, gpt4o],
+			first: alt,
+			answer: () => "ok",
+			between: ({ auth }) => auth.keys.removeRuntime("openai"),
+		});
+		expect(result).toEqual({ perPrompt: [[sonnet, alt, gpt4o], [alt]], modelAfter: [gpt4o, alt] });
 	});
 });
