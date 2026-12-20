@@ -523,10 +523,16 @@ describe("InteractiveMode tray", () => {
 		const mode = await open();
 		const { promise, resolve } = Promise.withResolvers<string>();
 		manager.register("bash", "loadtest", () => promise, { id: "bg_1" });
+		sub("TrayReview", { status: "running" });
 		manager.register("task", "review", hold, { id: "TrayReview", agentId: "TrayReview" });
 		await traySynced();
 		expect(mode.hud.jobs.lines().map(line => [line.id, line.name])).toEqual([["bg_1", "loadtest"]]);
 		jobsFeature.set(true);
+		expect(dockNode("omp.tray.card")?.p?.ref).toBe("TrayReview");
+		expect(dockNode("omp.hud.job")?.p?.ref).toBe("bg_1");
+		trayFeature.set(false);
+		expect(trayOf().p?.hidden).toBe(true);
+		expect(dockNode("omp.tray.card")).toBeUndefined();
 		expect(dockNode("omp.hud.job")?.p?.ref).toBe("bg_1");
 		jobsFeature.set(false);
 		expect(dockNode("omp.hud.jobs")).toBeUndefined();

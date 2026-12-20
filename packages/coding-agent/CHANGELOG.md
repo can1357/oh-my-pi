@@ -8,8 +8,8 @@
 
 ### Fixed
 
-- Turning off Tern's Agents tray or Pinned Agents now hides existing cards immediately. Pinned agents' live previews and model badges also follow changes to the session's settings.
-- Running tangent notes now disappear when their jobs finish even with the Agents tray off.
+- Turning off Tern's Agents tray or Pinned Agents now hides existing cards immediately. Pinned agents' live previews and model badges also follow changes to the session's settings ([#23627](https://github.com/can1357/oh-my-pi/pull/23627) by [@Xytronix](https://github.com/Xytronix)).
+- Running tangent notes now disappear when their jobs finish even with the Agents tray off ([#23627](https://github.com/can1357/oh-my-pi/pull/23627) by [@Xytronix](https://github.com/Xytronix)).
 
 ## [19.8.6] - 2026-12-20
 
