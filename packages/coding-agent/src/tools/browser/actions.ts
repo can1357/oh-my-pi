@@ -28,7 +28,7 @@ import {
 	normalizeConnectedCdpUrl,
 	releaseBrowser,
 } from "./registry";
-import { browserConnection, chromiumNeedsDownload, ensureChromiumExecutable } from "./launch";
+import { browserConnection, chromiumAvailability, ensureChromiumExecutable } from "./launch";
 import { type EmulationViewport, viewportSchema } from "./viewport";
 import { sameAddress } from "./navigation";
 import { resolveInitScriptSources } from "./open-options";
@@ -595,7 +595,7 @@ async function installWebKitForOpen(
 		const kind = selectBrowserKind(params, session);
 		if (kind.kind !== "headless" || params.app === "chromium") return undefined;
 		if (!kind.headless && !VIEWER_PLATFORMS.includes(process.platform)) return undefined;
-		if (!(await chromiumNeedsDownload())) return undefined;
+		if ((await chromiumAvailability()) === "installed") return undefined;
 	}
 	try {
 		await untilAborted(signal, () => installWebKitEngine(engineDir));
