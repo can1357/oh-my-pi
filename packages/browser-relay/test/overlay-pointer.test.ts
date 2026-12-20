@@ -202,6 +202,43 @@ it("keeps the last bend of a sparse drag through an immediate drop but never ref
 	}
 });
 
+it("keeps a quiet hold but not another agent's path, even when their gradients match", () => {
+	const ink = new Set<HTMLCanvasElement>();
+	const restore = mountDom(canvas => {
+		if (canvas.className !== "comet" && canvas.className !== "grip") return null;
+		return { canvas, clearRect: () => ink.delete(canvas), fillRect: () => ink.add(canvas) };
+	});
+	try {
+		const pointer = new Pointer(() => {});
+		const cursor = pointer.layer.querySelector(".cursor")!;
+		const arrow = cursor.querySelector(".arrow")!;
+		const first = { driver: 1, slot: 0, appearance: { dark: false, fill: [0x6972ff, 0x4465ff, 0x005bfb] as const } };
+		pointer.input({ kind: "press", x: 10, y: 10, button: "left", clickCount: 1, ...first });
+		pointer.input({ kind: "move", x: 130, y: 10, buttons: 1, ...first });
+		const painted = (selector: string) => ink.has(cursor.querySelector<HTMLCanvasElement>(selector)!);
+		vi.advanceTimersByTime(60_000);
+		expect(cursor.classList.contains("rest")).toBe(false);
+		expect(arrow.classList.contains("pressed")).toBe(true);
+		expect(painted(".grip")).toBe(true);
+		expect(painted(".comet")).toBe(false);
+		pointer.input({ kind: "move", x: 140, y: 10, buttons: 1, ...first });
+		vi.advanceTimersByTime(10);
+		expect(painted(".comet")).toBe(true);
+		pointer.input({ kind: "key", ...first, slot: 6 });
+		vi.advanceTimersByTime(80);
+		expect(painted(".comet")).toBe(false);
+		expect(painted(".grip")).toBe(true);
+		pointer.input({ kind: "move", x: 150, y: 10, buttons: 1, ...first, slot: 6, driver: 2 });
+		pointer.input({ kind: "cancel", driver: 1 });
+		expect(arrow.classList.contains("pressed")).toBe(true);
+		pointer.input({ kind: "cancel", driver: 2 });
+		expect(cursor.querySelector(".grip")).toBeNull();
+		expect(arrow.classList.contains("pressed")).toBe(false);
+	} finally {
+		restore();
+	}
+});
+
 it("keeps the trail's dark edge under the color where it crosses itself", () => {
 	const pixels = new Map<number, string>();
 	const ink = "#1c1523";

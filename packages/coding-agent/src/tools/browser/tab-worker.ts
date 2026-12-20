@@ -26,7 +26,6 @@ import { CSSQueryHandler } from "puppeteer-core/internal/common/CSSQueryHandler.
 import { getQueryHandlerAndSelector } from "puppeteer-core/internal/common/GetQueryHandler.js";
 import { stringifyFunction } from "puppeteer-core/internal/util/Function.js";
 import { JsRuntime, type RuntimeHooks } from "../../eval/js/shared/runtime";
-import type { CursorAppearance } from "../cursor-appearance";
 import { resolveToCwd } from "../path-utils";
 import {
 	bindRunFacade,
@@ -342,7 +341,7 @@ declare module "devtools-protocol/types/protocol-mapping" {
 			"OMP.takeHiddenFrames": { paramsType: []; returnType: { frames?: unknown } };
 			/** How the relay draws input from this connection. */
 			"OMP.setCursorAppearance": {
-				paramsType: [{ appearance: CursorAppearance }];
+				paramsType: [NonNullable<SessionSnapshot["cursor"]>];
 				returnType: Record<string, never>;
 			};
 			/** The omp relay's own command: navigate a tab with Chrome's tab API, no debugger needed. */
@@ -2081,7 +2080,7 @@ export class WorkerCore {
 	#userDriven = false;
 	/** The tab is driven through the omp browser relay (Chrome's extension debugger API). */
 	#relay = false;
-	/** The cursor appearance last sent to the omp relay for this worker's connection, as JSON. */
+	/** The caller slot and appearance last sent on this connection. */
 	#cursorSent: string | undefined;
 	/** Buttons and keys `tab.mouseDown` / `tab.keyDown` pressed and nothing released yet; a run that is cut off releases them. */
 	readonly #heldButtons = new Set<MouseButton>();
@@ -2857,7 +2856,7 @@ export class WorkerCore {
 		if (sent === this.#cursorSent) return;
 		this.#cursorSent = sent;
 		browserConnection(this.#browser)
-			.send("OMP.setCursorAppearance", { appearance: session.cursor })
+			.send("OMP.setCursorAppearance", session.cursor)
 			.catch(() => {
 				// Cosmetic: the run's input goes on regardless.
 			});

@@ -23,7 +23,7 @@ import {
 } from "./computer/protocol";
 import { type ComputerController, ComputerSupervisor } from "./computer/supervisor";
 import { computerTurnInFlight, registerComputerController } from "./computer/owner-state";
-import { cursorAppearance } from "./cursor-appearance";
+import { cursorAppearance, cursorSlot } from "./cursor-appearance";
 import type { ToolSession } from "./index";
 import { renderFunctionRun, renderStatusCallChain } from "./run-code";
 import { ToolError, throwIfAborted } from "./tool-errors";
@@ -409,7 +409,7 @@ function buildComputerSnapshot(
 		// Resolving an agent's palette assigns its slot. Inspections don't need one.
 		cursorAppearance:
 			agentCursor && !readOnly
-				? cursorAppearance(agentId, cfgAgentCursorStyle.get(session.settings) === "umbra")
+				? cursorAppearance(cursorSlot(agentId), cfgAgentCursorStyle.get(session.settings) === "umbra")
 				: undefined,
 		readOnly,
 		takeover: cfgComputerTakeover.get(session.settings),

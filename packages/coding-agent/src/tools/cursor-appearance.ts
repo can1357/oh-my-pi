@@ -48,11 +48,16 @@ function matchRamps(slots: readonly string[]): (typeof RAMPS)[number][] {
 	return best.map(index => RAMPS[index]!);
 }
 
+/** Main has no slot. Keep the full arrival number: only the gradient repeats after six agents. */
+export function cursorSlot(agentId: string | undefined): number | undefined {
+	return !agentId || agentId === MAIN_AGENT_ID ? undefined : agentSlot(agentId);
+}
+
 /** Choose the face per call. Only the assignment of gradients to agent slots depends on the theme. */
-export function cursorAppearance(agentId: string | undefined, dark: boolean): CursorAppearance {
-	if (!agentId || agentId === MAIN_AGENT_ID) return { dark };
+export function cursorAppearance(slot: number | undefined, dark: boolean): CursorAppearance {
+	if (slot === undefined) return { dark };
 	const theme = currentTheme();
 	const tagged = theme as typeof theme & { [kCursors]?: readonly (typeof RAMPS)[number][] };
 	const cursors = (tagged[kCursors] ??= matchRamps(agentPalette(theme).subagents));
-	return { dark, fill: cursors[agentSlot(agentId) % cursors.length]! };
+	return { dark, fill: cursors[slot % cursors.length]! };
 }

@@ -14,8 +14,6 @@ const STRIKE_MS = 90;
 const SIGNAL_MS = 700;
 /** The arrow parks in its rest pose this long after the last input. */
 const REST_AFTER_MS = 1500;
-/** A held button stops postponing the rest pose after this long without input: its release was lost. */
-const HELD_LIMIT_MS = 10_000;
 /** Without a working conversation to own it, the arrow removes itself this long after the last input. */
 const EXPIRE_AFTER_MS = 30_000;
 /** The arrow's fade-out, matching `.cursor`'s transition. */
@@ -29,34 +27,34 @@ function translate(point: Point): string {
 	return `translate(${point.x.toFixed(2)}px, ${point.y.toFixed(2)}px)`;
 }
 
-interface Gesture {
-	pressedAt: Point | null;
+interface Contact {
+	from: Point;
+	driver?: number;
+	since: number;
 	dragging: boolean;
 }
 
-const NO_GESTURE: Gesture = { pressedAt: null, dragging: false };
 const DRAG_SLOP = 3;
+type Input = Exclude<OverlayInput, { kind: "cancel" }>;
 
-function nextGesture(gesture: Gesture, input: OverlayInput): Gesture {
+/** Only a button event or a move's button mask changes the hold. Keys and wheels leave it alone. */
+function nextContact(held: Contact | null, input: Input, now: number): Contact | null {
 	switch (input.kind) {
 		case "press":
-			return { pressedAt: { x: input.x, y: input.y }, dragging: false };
+			return { from: input, driver: input.driver, since: now, dragging: false };
 		case "release":
-			return NO_GESTURE;
-		case "move": {
-			// The button mask recovers a press or release that went undrawn.
-			if (input.buttons === 0) return NO_GESTURE;
-			const { pressedAt, dragging } = gesture;
-			if (!pressedAt) {
-				if (input.buttons === undefined) return gesture;
-				return { pressedAt: { x: input.x, y: input.y }, dragging: true };
+			return null;
+		case "move":
+			if (input.buttons === 0) return null;
+			// A held move can be the first input seen after mounting or changing drivers.
+			if (input.buttons && (!held || input.driver !== held.driver)) {
+				return { from: input, driver: input.driver, since: now, dragging: true };
 			}
-			if (dragging || Math.hypot(input.x - pressedAt.x, input.y - pressedAt.y) <= DRAG_SLOP) return gesture;
-			return { pressedAt, dragging: true };
-		}
-		case "wheel":
-		case "key":
-			return gesture;
+			if (!held) return null;
+			if (held.dragging || Math.hypot(input.x - held.from.x, input.y - held.from.y) <= DRAG_SLOP) return held;
+			return { ...held, dragging: true };
+		default:
+			return held;
 	}
 }
 
@@ -78,9 +76,10 @@ export class Pointer {
 	#at: Point = { x: 0, y: 0 };
 	/** Target of the last pointer input; keys are drawn there. */
 	#lastAim: Point | null = null;
-	#lastInputAt = 0;
+	#driver?: number;
+	#slot?: number;
 	#lastPress: (Point & { at: number }) | null = null;
-	#gesture: Gesture = NO_GESTURE;
+	#held: Contact | null = null;
 	#drag: Drag | null = null;
 	/** The trip being played, with the animation playing it. */
 	#trip: { plan: Trip; run: Animation } | null = null;
@@ -115,6 +114,16 @@ export class Pointer {
 
 	/** Draw one acknowledged input. */
 	input(input: OverlayInput): void {
+		if (input.kind === "cancel") {
+			if (this.#held?.driver === input.driver) this.clear();
+			return;
+		}
+		const now = performance.now();
+		const handoff = input.driver !== this.#driver || input.slot !== this.#slot;
+		this.#driver = input.driver;
+		this.#slot = input.slot;
+		if (handoff) this.#lastPress = null;
+
 		const look = `${input.appearance?.dark === true ? "dark" : "light"} ${input.appearance?.fill?.join() ?? ""}`;
 		const changed = look !== this.#look;
 		if (changed) {
@@ -122,36 +131,15 @@ export class Pointer {
 			this.#paintSignal = undefined;
 			paintArrow(this.#arrow, input.appearance);
 		}
-		const gesture = nextGesture(this.#gesture, input);
-		const target = input.kind === "key" ? this.#lastAim : { x: input.x, y: input.y };
-		this.#lastInputAt = performance.now();
-		// Never carry a dropped trail into a glide, bridge two presses, or recolor another agent's path.
-		const dropping = input.kind === "release" && this.#gesture.dragging;
-		if (this.#drag && (changed || (!gesture.dragging && !dropping && input.kind !== "key"))) this.#stopDrag();
-		if (gesture.dragging && gesture.pressedAt && target && !this.#drag) {
-			// A handoff can be a key or wheel event. Keep the rim, but start a fresh path here.
-			const from = changed || this.#gesture.dragging ? target : gesture.pressedAt;
-			this.#drag = new Drag(this.#lean, from, this.#lastInputAt, input.appearance?.fill);
-		}
-		if (this.#drag && input.kind !== "key") this.#drag.move(input, this.#lastInputAt);
-		if (gesture.pressedAt && !this.#gesture.pressedAt) {
-			clearTimeout(this.#releaseTimer);
-			this.#arrow.classList.remove("released");
-			this.#arrow.classList.add("pressed");
-		} else if (!gesture.pressedAt && this.#gesture.pressedAt) {
-			const held = this.#lastPress ? this.#lastInputAt - this.#lastPress.at : MIN_PRESS_MS;
-			if (held < MIN_PRESS_MS && !skipMotion()) {
-				this.#releaseTimer = window.setTimeout(() => this.#release(), MIN_PRESS_MS - held);
-			} else this.#release();
-		}
-		this.#gesture = gesture;
+		const target = input.kind === "key" ? this.#lastAim : input;
+		this.#updateContact(input, target, now, handoff || changed);
 		this.#appear();
 
 		if (target) {
 			this.#lastAim = target;
 			this.#cursor.classList.remove("rest");
 			// Contact (a press, its release, a move with a button held) interrupts even a trip already headed there.
-			if (input.kind === "press" || input.kind === "release" || gesture.pressedAt) this.#place(target);
+			if (this.#held || input.kind === "release") this.#place(target);
 			else this.#travel(target);
 		}
 		if (input.kind === "press") {
@@ -159,9 +147,9 @@ export class Pointer {
 			const repeat =
 				input.clickCount > 1 &&
 				last !== null &&
-				this.#lastInputAt - last.at < MULTI_CLICK_MS &&
+				now - last.at < MULTI_CLICK_MS &&
 				Math.hypot(input.x - last.x, input.y - last.y) < 2;
-			this.#lastPress = { x: input.x, y: input.y, at: this.#lastInputAt };
+			this.#lastPress = { x: input.x, y: input.y, at: now };
 			if (!repeat) this.#ring(input, input.appearance);
 		}
 		if (input.kind === "key" || input.kind === "wheel") this.#showSignal(input.kind, input.appearance);
@@ -170,10 +158,39 @@ export class Pointer {
 
 		clearTimeout(this.#restTimer);
 		clearTimeout(this.#expireTimer);
-		this.#restTimer = window.setTimeout(() => this.#rest(), REST_AFTER_MS);
+		// A quiet drag isn't a release. Current relays explicitly cancel an interrupted driver.
+		if (this.#held?.driver !== undefined) return;
+		if (!this.#held) this.#restTimer = window.setTimeout(() => this.#rest(), REST_AFTER_MS);
 		this.#expireTimer = window.setTimeout(() => {
-			if (!this.#persistent) this.clear();
+			// An older relay can't report off-page cancellation. Bound a stranded hold there.
+			if (!this.#persistent || this.#held) this.clear();
 		}, EXPIRE_AFTER_MS);
+	}
+
+	#updateContact(input: Input, target: Point | null, now: number, restart: boolean): void {
+		const previous = this.#held;
+		const held = nextContact(previous, input, now);
+		this.#held = held;
+
+		// A drop keeps its fading trail until the next motion. A new owner never inherits it.
+		if (restart || input.kind === "press" || (input.kind === "move" && (!previous || !held))) this.#stopDrag();
+		if (held?.dragging && target) {
+			const from = restart || previous?.dragging ? target : held.from;
+			this.#drag ??= new Drag(this.#lean, from, now, input.appearance?.fill);
+			if (input.kind === "move") this.#drag.move(target, now);
+		} else if (input.kind === "release" && previous?.dragging) {
+			this.#drag?.move(input, now);
+		}
+
+		if (held && (!previous || input.kind === "press")) {
+			clearTimeout(this.#releaseTimer);
+			this.#arrow.classList.remove("released");
+			this.#arrow.classList.add("pressed");
+		} else if (!held && previous) {
+			const remaining = MIN_PRESS_MS - (now - previous.since);
+			if (remaining > 0 && !skipMotion()) this.#releaseTimer = window.setTimeout(() => this.#release(), remaining);
+			else this.#release();
+		}
 	}
 
 	/** Fade the arrow out and forget the gesture. */
@@ -185,7 +202,7 @@ export class Pointer {
 		clearTimeout(this.#releaseTimer);
 		this.#arrow.classList.remove("pressed", "released");
 		this.#stopDrag();
-		this.#gesture = NO_GESTURE;
+		this.#held = null;
 		this.#lastAim = null;
 		this.#lastPress = null;
 		this.#cursor.classList.remove("on");
@@ -228,12 +245,7 @@ export class Pointer {
 
 	/** Dim the parked arrow without shrinking away its one-pixel outline. */
 	#rest(): void {
-		if (this.#gesture.pressedAt && performance.now() - this.#lastInputAt < HELD_LIMIT_MS) {
-			this.#restTimer = window.setTimeout(() => this.#rest(), REST_AFTER_MS);
-			return;
-		}
 		this.#stopDrag();
-		this.#gesture = NO_GESTURE;
 		this.#arrow.classList.remove("pressed", "released");
 		this.#cursor.classList.add("rest");
 		this.#travel(this.#restPoint());

@@ -73,7 +73,7 @@ export interface SessionSnapshot {
 	 * How the omp relay's page overlay draws this call's input: the calling agent's cursor. Unset for other tabs and for
 	 * omp's own runs (an open's navigation), which leave the tab's last appearance as it was.
 	 */
-	cursor?: CursorAppearance;
+	cursor?: { slot?: number; appearance: CursorAppearance };
 }
 
 /**

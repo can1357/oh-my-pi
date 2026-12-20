@@ -123,9 +123,11 @@ export interface OverlayAppearance {
 /**
  * Acknowledged root-session input for the overlay to draw; `x`/`y` are viewport CSS pixels as sent to
  * `Input.dispatchMouseEvent`, and a move's `buttons` is the pressed-buttons mask it was sent with, if any.
- * `appearance` is the one the sending client last set (`OMP.setCursorAppearance`) before it sent the input.
+ * `driver` identifies the connection, `slot` the caller on it (omitted for Main). Neither is a color or an agent name.
+ * Older relays omit both. A cancellation ends that driver's hold without drawing the off-page release.
  */
-export type OverlayInput = { appearance?: OverlayAppearance } & (
+export type OverlayInput = { driver?: number; slot?: number; appearance?: OverlayAppearance } & (
+	| { kind: "cancel"; driver: number }
 	| { kind: "move"; x: number; y: number; buttons?: number }
 	| { kind: "release" | "wheel"; x: number; y: number }
 	| {
@@ -210,6 +212,8 @@ export type RelayToExtMessage =
 	| { t: "reload" }
 	/** Acknowledged input for a tab whose overlay is mounted; fire-and-forget, never delays the driver. */
 	| { t: "input"; tabId: number; input: OverlayInput }
+	/** Separate tag so older extensions ignore cancellation instead of drawing an unknown kind at an invalid point. */
+	| { t: "cancelInput"; tabId: number; driver: number }
 	/** The relay's answer to an extension `call`. */
 	| ({ t: "callResult" } & RequestResult);
 
