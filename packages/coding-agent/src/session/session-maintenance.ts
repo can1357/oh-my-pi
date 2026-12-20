@@ -129,6 +129,7 @@ import {
 	type SpotlightRanker,
 } from "./compaction";
 import { preserveHandoffInstructions } from "./compaction/handoff-instructions";
+import { hasIdleSavingsFloor, minimumIdleSavings } from "./compaction/idle-gate";
 import type { IdleCompactionMarkerInfo, IdleCompactionTrigger } from "./compaction/labels";
 import { setCompactionPresentation } from "./compaction/presentation";
 import { credentialPinHash } from "./credential-pin";
@@ -1486,11 +1487,16 @@ export class SessionMaintenance {
 			});
 
 		let plan = buildPlan(artifactId);
+		// Price the actual ranked replacements, not the probe or the requested target.
+		// A rejected plan must never reach the journal or reset provider replay.
+		const minSavings = opts.idleMarker
+			? minimumIdleSavings(this.#compactionSettings, opts.idleMarker.tokensBefore)
+			: 0;
 		// The reservation is an empty `<id>.log` until written; any exit that leaves it empty removes it.
 		let reservationFilled = false;
 		try {
 			assertCurrent();
-			if (plan.items.length === 0) {
+			if (plan.items.length === 0 || plan.tokensFreed < minSavings) {
 				return { mode, toolResultsDropped: 0, blocksDropped: 0, tokensFreed: 0 };
 			}
 			if (reservedArtifact.path && reservedArtifact.id) {
@@ -1509,9 +1515,14 @@ export class SessionMaintenance {
 					throw new Error("shake could not save a recovery artifact");
 				}
 				plan = buildPlan(artifactId);
-				if (plan.items.length === 0) {
-					return { mode, toolResultsDropped: 0, blocksDropped: 0, tokensFreed: 0 };
+			}
+			// An artifact failure or a newly allocated ID can change replacement costs.
+			if (!reservationFilled && (plan.items.length === 0 || plan.tokensFreed < minSavings)) {
+				if (artifactId) {
+					const unused = await this.#host.sessionManager.getArtifactPath(artifactId);
+					if (unused) await fs.rm(unused, { force: true });
 				}
+				return { mode, toolResultsDropped: 0, blocksDropped: 0, tokensFreed: 0 };
 			}
 		} finally {
 			const reservedPath = reservedArtifact.path;
@@ -2551,6 +2562,7 @@ export class SessionMaintenance {
 			suppressContinuation?: boolean;
 			terminalTextAnswer?: boolean;
 			triggerContextTokens?: number;
+			pendingContextTokens?: number;
 			explicitNewContextRequest?: boolean;
 			detachPostCommit?: boolean;
 			idleTrigger?: IdleCompactionTrigger;
@@ -2698,6 +2710,29 @@ export class SessionMaintenance {
 							details: { kind: "experimental-context-rollover", version: 1 },
 							preserveData: prepared.preserveData,
 						};
+			if (reason === "idle" && hasIdleSavingsFloor(settings)) {
+				const before = this.#projectCurrentBranchContextTokens(branch);
+				const after = this.#projectExperimentalContextRolloverTokens({
+					...result,
+					method: undefined,
+					followingMessage: this.#host.evalStateContextMessage(),
+				});
+				const context = Math.max(before + (options.pendingContextTokens ?? 0), options.triggerContextTokens ?? 0);
+				if (before - after < minimumIdleSavings(settings, context)) {
+					await emitAuto(
+						{
+							type: "auto_compaction_end",
+							action: "context-full",
+							result: undefined,
+							aborted: false,
+							willRetry: false,
+							skipped: true,
+						},
+						detachPostCommit,
+					);
+					return COMPACTION_CHECK_NONE;
+				}
+			}
 			await this.#commitCompactionEntry({
 				...result,
 				fromExtension,
@@ -3839,7 +3874,13 @@ export class SessionMaintenance {
 			));
 
 		const contextTokens = this.#estimatePrePromptContextTokens(messages, contextWindow);
-		if (ranCold && compactionSettings.handoffAboveTokens > 0 && contextTokens < contextWindow) return;
+		if (
+			ranCold &&
+			!hasIdleSavingsFloor(compactionSettings) &&
+			compactionSettings.handoffAboveTokens > 0 &&
+			contextTokens < contextWindow
+		)
+			return;
 		const pendingMidTurnDeadEnd = this.#midTurnDeadEndPendingPrePrompt;
 		this.#midTurnDeadEndPendingPrePrompt = undefined;
 		if (!shouldCompact(contextTokens, contextWindow, compactionSettings)) {
@@ -3918,7 +3959,7 @@ export class SessionMaintenance {
 	 * cold resumption or a model switch — what {@link getPendingColdCompaction} previews — with the submission's
 	 * text as the query, under the idle timer's trigger and threshold gate. `midRun` runs it at a live run's turn
 	 * boundary: the finished turn is persisted first and the compacted history spliced into the loop's array.
-	 * Returns whether the pass ran.
+	 * Returns whether the pass rewrote history.
 	 */
 	async #runColdResumePass(
 		model: Model,
@@ -3978,7 +4019,8 @@ export class SessionMaintenance {
 			// The loop publishes this batch only after provider preparation. The journal rebuild cannot include it.
 			if (inputs) for (const input of inputs) midRun.activeMessages.push(input);
 		}
-		return true;
+		// An attempted but rejected idle pass must not suppress mandatory threshold recovery.
+		return result.historyRewritten === true;
 	}
 
 	/** Recheck after queue delivery and usage routing, before conversion, including tools and headless runs. */
@@ -4132,7 +4174,13 @@ export class SessionMaintenance {
 		const billedContextTokens = coldPassRan ? 0 : calculateContextTokens(lastAssistant.usage);
 		const storedContextTokens = this.#estimateStoredContextTokens();
 		const contextTokens = compactionContextTokens(billedContextTokens, storedContextTokens);
-		if (coldPassRan && compactionSettings.handoffAboveTokens > 0 && contextTokens < contextWindow) return;
+		if (
+			coldPassRan &&
+			!hasIdleSavingsFloor(compactionSettings) &&
+			compactionSettings.handoffAboveTokens > 0 &&
+			contextTokens < contextWindow
+		)
+			return;
 		// A bridge compaction replaced the long tool call's prompt-cache entry: its result lands here, whatever
 		// the threshold says. One still summarizing leaves this turn on the old, still warm, context.
 		if (this.#speculation?.bridge && this.#speculation.armed) {
@@ -6945,11 +6993,17 @@ export class SessionMaintenance {
 		const startIndex = options.methodIndex ?? 0;
 		const handoffIndex = methods.indexOf("handoff");
 		const handoffAboveTokens = handoff && !handoff.attempted ? compactionSettings.handoffAboveTokens : 0;
+		const guardedIdle = reason === "idle" && hasIdleSavingsFloor(compactionSettings);
 		const needsHandoff = () =>
 			handoff &&
 			!handoff.attempted &&
 			(handoff.needsHandoff() ||
-				this.#aboveHandoffTarget(handoffAboveTokens, options.triggerContextTokens, options.pendingContextTokens));
+				(!guardedIdle &&
+					this.#aboveHandoffTarget(
+						handoffAboveTokens,
+						options.triggerContextTokens,
+						options.pendingContextTokens,
+					)));
 		// Past the last method: a bridge commit that fails leaves the uncompacted history in place.
 		let methodIndex = bridgeSpec ? methods.length : -1;
 		let method: CompactionMethod | undefined = bridgeSpec?.method;
@@ -7092,6 +7146,7 @@ export class SessionMaintenance {
 				options.detachPostCommit === true,
 				options.followupQuery,
 				options.pendingContextTokens,
+				options.triggerContextTokens,
 				options.idleTrigger,
 				options.fallbackFromMethod,
 				handoff,
@@ -7138,7 +7193,9 @@ export class SessionMaintenance {
 						: undefined;
 				const branchBefore = this.#projectCurrentBranchContextTokens();
 				handoff?.noteBefore(branchBefore);
-				return await this.#commitAutoCompactionResult({
+				const outcome = await this.#commitAutoCompactionResult({
+					branchBefore,
+					triggerContextTokens: options.triggerContextTokens,
 					summary: armedSpec.result.summary,
 					shortSummary: armedSpec.result.shortSummary,
 					firstKeptEntryId: armedSpec.result.firstKeptEntryId,
@@ -7173,6 +7230,7 @@ export class SessionMaintenance {
 						compactionCommitted = true;
 					},
 				});
+				return outcome === "fallback" ? await tryNextMethod() : outcome;
 			}
 
 			if (!this.#model) {
@@ -7210,7 +7268,7 @@ export class SessionMaintenance {
 
 			let pathEntriesForCompaction = pathEntries;
 			let preparation = prepareCompaction(pathEntriesForCompaction, effectiveSettings, this.#model, this.#tokenizer);
-			if (!preparation && method !== "handoff" && needsHandoff()) {
+			if (!preparation && (guardedIdle || (method !== "handoff" && needsHandoff()))) {
 				// The normal kept window may cover the entire branch. Try the handoff's
 				// own tail budget before the destructive rescue tiers.
 				await emitAuto(
@@ -7224,7 +7282,7 @@ export class SessionMaintenance {
 					},
 					options.detachPostCommit === true,
 				);
-				return await tryNextMethod(0, true);
+				return await tryNextMethod(0, !guardedIdle);
 			}
 			if (!preparation) {
 				// prepareCompaction found nothing to summarize because the kept region
@@ -7933,7 +7991,7 @@ export class SessionMaintenance {
 				preserveData,
 				method: fromExtension ? undefined : method,
 				providerReplayThroughEntryId,
-				followingMessage: handoffAboveTokens > 0 ? this.#host.evalStateContextMessage() : undefined,
+				followingMessage: guardedIdle || handoffAboveTokens > 0 ? this.#host.evalStateContextMessage() : undefined,
 			});
 			if (
 				compactionPrep.kind !== "fromHook" &&
@@ -7982,7 +8040,9 @@ export class SessionMaintenance {
 				tokensBefore = liveTriggerTokensBefore;
 			}
 
-			return await this.#commitAutoCompactionResult({
+			const outcome = await this.#commitAutoCompactionResult({
+				branchBefore: branchTokensBefore,
+				triggerContextTokens: options.triggerContextTokens,
 				summary,
 				shortSummary,
 				firstKeptEntryId,
@@ -8012,6 +8072,7 @@ export class SessionMaintenance {
 					compactionCommitted = true;
 				},
 			});
+			return outcome === "fallback" ? await tryNextMethod() : outcome;
 		} catch (error) {
 			if (autoCompactionSignal.aborted) {
 				await emitAuto(
@@ -8156,17 +8217,42 @@ export class SessionMaintenance {
 		/** A pre-prompt pass's prompt, not yet in the session. */
 		pendingContextTokens?: number;
 		handoff?: AutoHandoffPass;
+		branchBefore?: number;
+		triggerContextTokens?: number;
 		projectedAfter?: number;
-	}): Promise<CompactionCheckResult> {
+	}): Promise<CompactionCheckResult | "fallback"> {
 		const { reason, willRetry, detachPostCommit, autoCompactionSignal, handoff: pass } = args;
-		if (pass && !pass.attempted && !args.fromExtension && !autoCompactionSignal.aborted) {
+		const settings = this.#compactionSettings;
+		const guardedIdle = reason === "idle" && hasIdleSavingsFloor(settings);
+		const canEscalate = pass && !pass.attempted && !args.fromExtension;
+		if ((guardedIdle || canEscalate) && !autoCompactionSignal.aborted) {
 			const projected =
 				args.projectedAfter ??
 				this.#projectCompactedContextTokens({
 					...args,
 					followingMessage: this.#host.evalStateContextMessage(),
 				});
-			if (pass.needsHandoff(projected + pass.pendingTokens)) {
+			if (guardedIdle) {
+				// Compare like-for-like reconstructions. Pending inputs increase the
+				// percentage denominator but are never credited as removed history.
+				const before = args.branchBefore ?? this.#projectCurrentBranchContextTokens();
+				const context = Math.max(before + (args.pendingContextTokens ?? 0), args.triggerContextTokens ?? 0);
+				if (before - projected < minimumIdleSavings(settings, context)) {
+					await this.#autoCompactionEmitter(args.method, args.idleTrigger)(
+						{
+							type: "auto_compaction_end",
+							action: args.action,
+							result: undefined,
+							aborted: false,
+							willRetry: false,
+							skipped: true,
+						},
+						detachPostCommit,
+					);
+					return "fallback";
+				}
+			}
+			if (canEscalate && pass.needsHandoff(projected + pass.pendingTokens)) {
 				pass.attempted = true;
 				const handoff = await this.#freshAutoHandoff(
 					pass.settings,
@@ -8459,6 +8545,7 @@ export class SessionMaintenance {
 		detachPostCommit = false,
 		followupQuery?: string,
 		pendingContextTokens?: number,
+		triggerContextTokens?: number,
 		idleTrigger?: IdleCompactionTrigger,
 		fallbackFromMethod?: CompactionMethod,
 		handoff?: AutoHandoffPass,
@@ -8495,10 +8582,14 @@ export class SessionMaintenance {
 				);
 				return "fallback";
 			}
-			if (handoff && handoff.after === undefined && handoff.settings.handoffWeakReductionCount > 0) {
-				handoff.noteBefore(this.#projectCurrentBranchContextTokens(branchEntries));
-			}
+			const branchBefore =
+				handoff && handoff.after === undefined && handoff.settings.handoffWeakReductionCount > 0
+					? this.#projectCurrentBranchContextTokens(branchEntries)
+					: undefined;
+			if (branchBefore !== undefined) handoff?.noteBefore(branchBefore);
 			return await this.#commitAutoCompactionResult({
+				branchBefore,
+				triggerContextTokens,
 				summary: result.summary,
 				shortSummary: result.shortSummary,
 				firstKeptEntryId: result.firstKeptEntryId,

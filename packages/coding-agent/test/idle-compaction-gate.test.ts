@@ -3,7 +3,11 @@ import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { PromptCacheStatus } from "../src/modes/view-model/status-line/host";
-import { computeIdleCompactionDelayMs, evaluateIdleCompactionGate } from "../src/session/compaction/idle-gate";
+import {
+	computeIdleCompactionDelayMs,
+	evaluateIdleCompactionGate,
+	minimumIdleSavings,
+} from "../src/session/compaction/idle-gate";
 import { cfgCompaction, type CompactionSettings } from "../src/session/context-settings";
 
 const persistent = buildModel({
@@ -249,6 +253,44 @@ describe("idle compaction gate", () => {
 		});
 	});
 
+	it.each([
+		[118_016, 115_417, false],
+		[118_000, 98_000, false],
+		[118_000, 90_000, true],
+		[150_000, 110_000, true],
+		[180_000, 170_000, false],
+		[75_000, 60_000, true],
+		[75_001, 60_001, false],
+		[60_000, 45_001, false],
+	] as const)("checks both savings floors for %i → %i tokens", (before, after, accepted) => {
+		const policy = { ...settings, idleMinSavingsPercent: 20, idleMinSavingsTokens: 15_000 };
+		expect(before - after >= minimumIdleSavings(policy, before)).toBe(accepted);
+	});
+
+	it("does not expire a 93-minute Codex pause under a two-hour override, but still detects a switch", () => {
+		const input = {
+			...resume,
+			nowMs: 10_000_000,
+			lastAssistantTimestamp: 10_000_000 - 93 * 60_000,
+			model: persistent,
+			settings: {
+				...settings,
+				idleOnAccountChange: true,
+				idleCacheTtlSeconds: { "openai-codex": 7200 },
+				idleAccountMethodOrder: ["shake"] as CompactionSettings["idleAccountMethodOrder"],
+			},
+		};
+		expect(evaluateIdleCompactionGate(input).shouldRun).toBe(false);
+		expect(evaluateIdleCompactionGate({ ...input, accountChanged: true })).toMatchObject({
+			shouldRun: true,
+			coldReason: "account-switch",
+		});
+		expect(evaluateIdleCompactionGate({ ...input, lastAssistantTimestamp: input.nowMs - 7_200_000 })).toMatchObject({
+			shouldRun: true,
+			coldReason: "expired",
+		});
+	});
+
 	const ttlPolicy = {
 		...settings,
 		idleBeforeRequest: true,
@@ -323,6 +365,9 @@ describe("idle compaction gate", () => {
 			["compaction.handoffWeakReductionPercent", 101],
 			["compaction.handoffWeakReductionCount", 1.5],
 			["compaction.handoffRecentInstructions", -1],
+			["compaction.idleMinSavingsPercent", 101],
+			["compaction.idleMinSavingsTokens", -1],
+			["compaction.idleMinSavingsTokens", 1.5],
 		] as const) {
 			expect(() => Settings.isolated({ [id]: value })).toThrow(id);
 		}

@@ -6,6 +6,15 @@ import type { CompactionSettings } from "../context-settings";
 import { resolveIdleCompactionPlan } from "./registry";
 import type { CompactionMethod } from "./types";
 
+/** Round up so a fractional token below the configured percentage never passes. */
+export function minimumIdleSavings(settings: CompactionSettings, tokensBefore: number): number {
+	return Math.max(settings.idleMinSavingsTokens, Math.ceil((tokensBefore * settings.idleMinSavingsPercent) / 100));
+}
+
+export function hasIdleSavingsFloor(settings: CompactionSettings): boolean {
+	return settings.idleMinSavingsTokens > 0 || settings.idleMinSavingsPercent > 0;
+}
+
 /** Shortest configured idle interval, independent of cache expiry. */
 export const IDLE_COMPACTION_MIN_SECONDS = 60;
 /** Longest configured idle interval. */

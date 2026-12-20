@@ -25,6 +25,8 @@ import {
 	cfgCompactionHandoffRecentInstructions,
 	cfgCompactionHandoffWeakReductionCount,
 	cfgCompactionHandoffWeakReductionPercent,
+	cfgCompactionIdleMinSavingsPercent,
+	cfgCompactionIdleMinSavingsTokens,
 	cfgCompactionKeepRecentTokens,
 	cfgCompactionMethodOrder,
 	cfgCompactionRemoteEndpoint,
@@ -271,6 +273,16 @@ describe("async speculative compaction", () => {
 		maintenance.maybeStartSpeculativeCompaction(SPECULATION_BAND_START, CONTEXT_WINDOW);
 		expect(reminders()).toBe(3);
 		expect(network).not.toHaveBeenCalled();
+	});
+
+	it("counts pending input against an optional rollover but still admits a required rollover", async () => {
+		maintenance = createMaintenance({ experimental: true });
+		cfgCompactionIdleMinSavingsPercent.override(maintenanceSettings, 80);
+		const leaf = sessionManager.getLeafId();
+		await maintenance.runAutoCompaction("idle", false, { pendingContextTokens: 50_000 });
+		expect(sessionManager.getLeafId()).toBe(leaf);
+		await runThreshold();
+		expect(lastCompaction()?.details).toMatchObject({ kind: "experimental-context-rollover" });
 	});
 
 	it("keeps legacy speculation when experimental recovery tools are unavailable", async () => {
@@ -902,6 +914,62 @@ describe("async speculative compaction", () => {
 			cfgCompactionHandoffAboveTokens.override(maintenanceSettings, cutoff);
 			cfgCompactionHandoffKeepRecentTokens.override(maintenanceSettings, keepRecentTokens);
 		}
+
+		it("skips an insufficient idle archive without a forced handoff, then permits required recovery", async () => {
+			const generateHandoffDocument = vi.fn(async () => "## Goal\nContinue.");
+			maintenance = createMaintenance({ methodOrder: ["soft"], generateHandoffDocument });
+			const archive = stubSnapcompact();
+			const soft = stubCompact();
+			enableFreshHandoff(1_000);
+			cfgCompactionIdleMinSavingsTokens.override(maintenanceSettings, 100_000);
+			const leaf = sessionManager.getLeafId();
+			const result = await maintenance.runAutoCompaction("idle", false, {
+				methodsOverride: ["snapcompact"],
+				idleTrigger: "account-switch",
+				triggerContextTokens: 118_016,
+			});
+			expect(archive).toHaveBeenCalledTimes(1);
+			expect(result.historyRewritten).not.toBe(true);
+			expect(sessionManager.getLeafId()).toBe(leaf);
+			expect(generateHandoffDocument).not.toHaveBeenCalled();
+			expect(compactions()).toEqual([]);
+
+			await runThreshold(180_000);
+			expect(soft).toHaveBeenCalledTimes(1);
+			expect(lastCompaction()?.method).toBe("soft");
+		});
+
+		it("tries the next method on the untouched branch and commits only a qualifying candidate", async () => {
+			const leaf = sessionManager.getLeafId();
+			const soft = stubCompact(() => ({ summary: "large summary ".repeat(11_000) }));
+			const generateHandoffDocument = vi.fn(async () => {
+				expect(sessionManager.getLeafId()).toBe(leaf);
+				return "## Goal\nContinue.";
+			});
+			maintenance = createMaintenance({ generateHandoffDocument });
+			cfgCompactionIdleMinSavingsPercent.override(maintenanceSettings, 50);
+			await maintenance.runAutoCompaction("idle", false, {
+				methodsOverride: ["soft", "handoff"],
+				idleTrigger: "idle-timer",
+			});
+			expect(soft).toHaveBeenCalledTimes(1);
+			expect(generateHandoffDocument).toHaveBeenCalledTimes(1);
+			expect(compactions()).toMatchObject([{ method: "handoff" }]);
+		});
+
+		it("does not count pending input as savings or publish a weak speculative result", async () => {
+			const soft = stubCompact();
+			cfgCompactionIdleMinSavingsPercent.override(maintenanceSettings, 80);
+			await arm();
+			const leaf = sessionManager.getLeafId();
+			await maintenance.runAutoCompaction("idle", false, {
+				methodsOverride: ["soft"],
+				pendingContextTokens: 30_000,
+			});
+			expect(soft).toHaveBeenCalledTimes(1);
+			expect(sessionManager.getLeafId()).toBe(leaf);
+			expect(compactions()).toEqual([]);
+		});
 
 		it("keeps a grouped recent tail and relays only the lost instruction on the second weak trim", async () => {
 			sessionManager = SessionManager.inMemory();

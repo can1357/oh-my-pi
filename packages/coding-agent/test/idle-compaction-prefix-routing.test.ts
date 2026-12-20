@@ -170,6 +170,40 @@ describe("prefix-aware idle compaction routing", () => {
 			expect(messageTexts(mock.calls[0]!.context.messages).join(" ")).toContain("old search output");
 		});
 
+		it("still runs normal threshold recovery after rejecting an account-switch edit at 180K", async () => {
+			const manager = history();
+			const billed = assistantMessage("ready");
+			billed.usage.input = 180_000;
+			billed.usage.totalTokens = billed.usage.input + billed.usage.output;
+			manager.appendMessage(billed);
+			const { session, agent, mock } = harness.create({
+				sessionManager: manager,
+				settings: {
+					...settings,
+					"compaction.enabled": true,
+					"compaction.asyncEnabled": false,
+					"compaction.thresholdTokens": 180_000,
+					"compaction.handoffAboveTokens": 140_000,
+					"compaction.idleMinSavingsPercent": 20,
+					"compaction.idleMinSavingsTokens": 15_000,
+					"compaction.idleAccountMethodOrder": ["shake"],
+					"compaction.methodOrder": ["shake"],
+				},
+				mock: { responses: [{ content: ["done"] }] },
+			});
+			agent.replaceMessages(session.buildDisplaySessionContext().messages);
+			vi.spyOn(session.modelRegistry.authStorage.oauth, "identity").mockReturnValue({ accountId: "second" });
+			const passes: string[] = [];
+			session.subscribe(event => {
+				if (event.type === "auto_compaction_start") passes.push(event.reason);
+			});
+			await session.prompt("send after recovery");
+			expect(passes.slice(0, 2)).toEqual(["idle", "threshold"]);
+			const sent = messageTexts(mock.calls[0]!.context.messages).join(" ");
+			expect(sent).toContain("send after recovery");
+			expect(sent).not.toContain("old search output");
+		});
+
 		for (const midTurn of [false, true]) {
 			it(`rewrites the actual ${midTurn ? "tool continuation" : "pending prompt"} on late rotation without losing input or selecting twice`, async () => {
 				let accountId = "first";
@@ -548,135 +582,154 @@ describe("prefix-aware idle compaction routing", () => {
 		});
 	});
 
-	it("runs prefix-free idle compaction on cold resumption (passing followup query) and skips when cache is warm", async () => {
-		const twoHoursAgo = Date.now() - 2 * 60 * 60_000;
-		const sessionManager = SessionManager.inMemory(harness.cwd);
-		sessionManager.appendMessage({ ...userMessage("old task"), timestamp: twoHoursAgo });
-		sessionManager.appendMessage(
-			assistantMessage([{ type: "toolCall", id: "tc-1", name: "bash", arguments: { command: "list" } }], {
-				timestamp: twoHoursAgo + 500,
-				stopReason: "toolUse",
-			}),
-		);
-		sessionManager.appendMessage({
-			role: "toolResult",
-			toolCallId: "tc-1",
-			toolName: "bash",
-			content: [{ type: "text", text: "old noisy log line ".repeat(600) }],
-			isError: false,
-			timestamp: twoHoursAgo + 1_000,
-		});
-		sessionManager.appendMessage(assistantMessage("done with old task", { timestamp: twoHoursAgo + 2_000 }));
-		sessionManager.appendMessage({ ...userMessage("protected tail ".repeat(3_000)), timestamp: twoHoursAgo + 3_000 });
+	it.each([0, 15_000])(
+		"preserves warm history and checks the %i token savings floor before a ranked cold rewrite",
+		async minSavings => {
+			const twoHoursAgo = Date.now() - 2 * 60 * 60_000;
+			const sessionManager = SessionManager.inMemory(harness.cwd);
+			sessionManager.appendMessage({ ...userMessage("old task"), timestamp: twoHoursAgo });
+			sessionManager.appendMessage(
+				assistantMessage([{ type: "toolCall", id: "tc-1", name: "bash", arguments: { command: "list" } }], {
+					timestamp: twoHoursAgo + 500,
+					stopReason: "toolUse",
+				}),
+			);
+			sessionManager.appendMessage({
+				role: "toolResult",
+				toolCallId: "tc-1",
+				toolName: "bash",
+				content: [{ type: "text", text: "old noisy log line ".repeat(600) }],
+				isError: false,
+				timestamp: twoHoursAgo + 1_000,
+			});
+			sessionManager.appendMessage(assistantMessage("done with old task", { timestamp: twoHoursAgo + 2_000 }));
+			sessionManager.appendMessage({
+				...userMessage("protected tail ".repeat(3_000)),
+				timestamp: twoHoursAgo + 3_000,
+			});
 
-		const { session } = harness.create({
-			sessionManager,
-			settings: {
-				"spotlight.experiment.enabled": true,
-				"compaction.idleEnabled": true,
-				"compaction.idleMethodOrder": ["spotlight", "shake"],
-				"compaction.idleThresholdTokens": 500,
-				"compaction.spotlightTargetTokens": 200,
-				"compaction.idleTimeoutSeconds": 300,
-			},
-		});
-		session.agent.replaceMessages(session.buildDisplaySessionContext().messages);
-		session.modelRegistry.authStorage.keys.setRuntime(session.model!.provider, "test-key");
-		session.modelRegistry.authStorage.keys.setRuntime("stencil", "test-stencil-token");
-		// Spotlight is known to serve the account; an unknown one would send a real access probe.
-		vi.spyOn(session, "offersSpotlightCompaction").mockReturnValue(true);
-		session.agent.getApiKey = () => "test-key";
-		// Prevent actual LLM network calls after pre-prompt compaction runs.
-		session.agent.streamFn = () => {
-			throw new Error("stop-before-network");
-		};
+			const { session } = harness.create({
+				sessionManager,
+				settings: {
+					"spotlight.experiment.enabled": true,
+					"compaction.idleEnabled": true,
+					"compaction.idleMethodOrder": ["spotlight", "shake"],
+					"compaction.idleThresholdTokens": 500,
+					"compaction.spotlightTargetTokens": 200,
+					"compaction.idleTimeoutSeconds": 300,
+					"compaction.idleMinSavingsTokens": minSavings,
+				},
+			});
+			session.agent.replaceMessages(session.buildDisplaySessionContext().messages);
+			session.modelRegistry.authStorage.keys.setRuntime(session.model!.provider, "test-key");
+			session.modelRegistry.authStorage.keys.setRuntime("stencil", "test-stencil-token");
+			// Spotlight is known to serve the account; an unknown one would send a real access probe.
+			vi.spyOn(session, "offersSpotlightCompaction").mockReturnValue(true);
+			session.agent.getApiKey = () => "test-key";
+			// Prevent actual LLM network calls after pre-prompt compaction runs.
+			session.agent.streamFn = () => {
+				throw new Error("stop-before-network");
+			};
 
-		const shakeSpy = vi.spyOn(session, "shake");
-		vi.spyOn(SpotlightClient.prototype, "rank").mockImplementation(async req => ({
-			scores: { followup: req.items.map(() => 0.1), state: req.items.map(() => 0.1) },
-			inputTokens: 100,
-			costUsd: 0,
-			ms: 1,
-			requestId: "cold-resume",
-		}));
-		const rendered: AgentMessage[] = [];
-		session.subscribe(event => {
-			if (
-				event.type === "message_start" &&
-				event.message.role === "custom" &&
-				event.message.customType === IDLE_COMPACTION_MARKER_MESSAGE_TYPE
-			) {
-				rendered.push(event.message);
+			const shakeSpy = vi.spyOn(session, "shake");
+			vi.spyOn(SpotlightClient.prototype, "rank").mockImplementation(async req => ({
+				scores: { followup: req.items.map(() => 0.1), state: req.items.map(() => 0.1) },
+				inputTokens: 100,
+				costUsd: 0,
+				ms: 1,
+				requestId: "cold-resume",
+			}));
+			const rendered: AgentMessage[] = [];
+			session.subscribe(event => {
+				if (
+					event.type === "message_start" &&
+					event.message.role === "custom" &&
+					event.message.customType === IDLE_COMPACTION_MARKER_MESSAGE_TYPE
+				) {
+					rendered.push(event.message);
+				}
+			});
+
+			const runUntilNetwork = async (text: string) => {
+				try {
+					await session.prompt(text);
+				} catch (err) {
+					if (!(err instanceof Error) || !err.message.includes("stop-before-network")) throw err;
+				}
+			};
+
+			// 1) Warm cache: cold-resumption compaction MUST NOT fire.
+			vi.spyOn(session, "getPromptCacheStatus").mockReturnValue({
+				state: "warm",
+				inferred: false,
+				tier: "long",
+				touchedAt: Date.now() - 10_000,
+				ttlMs: 3_600_000,
+				cachedTokens: 250_000,
+				nextTokens: 250_000,
+			});
+			await runUntilNetwork("warm followup");
+			expect(shakeSpy).not.toHaveBeenCalled();
+
+			// 2) Cold (expired) cache with Stencil auth: runs Spotlight with the user's followup query and emits a display-only marker.
+			vi.spyOn(session, "getPromptCacheStatus").mockReturnValue({
+				state: "cold",
+				reason: { kind: "expired", at: Date.now() - 60_000 },
+				inferred: false,
+				tier: "long",
+				touchedAt: twoHoursAgo,
+				ttlMs: 3_600_000,
+				cachedTokens: 250_000,
+				nextTokens: 250_000,
+			});
+			await runUntilNetwork("cold followup after 2h");
+			expect(shakeSpy).toHaveBeenCalledTimes(minSavings ? 2 : 1);
+			expect(shakeSpy).toHaveBeenCalledWith(
+				"elide",
+				expect.objectContaining({
+					useSpotlight: true,
+					requireSpotlight: true,
+					query: "cold followup after 2h",
+				}),
+			);
+
+			const deltas = sessionManager
+				.getBranch()
+				.filter(entry => entry.type === "custom" && entry.customType === SHAKE_DELTA_TYPE);
+			if (minSavings) {
+				expect(deltas).toEqual([]);
+				expect(rendered).toEqual([]);
+				expect(session.messages).toContainEqual(
+					expect.objectContaining({
+						role: "toolResult",
+						toolCallId: "tc-1",
+						content: [{ type: "text", text: "old noisy log line ".repeat(600) }],
+					}),
+				);
+				return;
 			}
-		});
-
-		const runUntilNetwork = async (text: string) => {
-			try {
-				await session.prompt(text);
-			} catch (err) {
-				if (!(err instanceof Error) || !err.message.includes("stop-before-network")) throw err;
+			expect(deltas).toHaveLength(1);
+			const markers = session
+				.buildTranscriptSessionContext()
+				.messages.filter(m => m.role === "custom" && m.customType === IDLE_COMPACTION_MARKER_MESSAGE_TYPE);
+			expect(markers).toHaveLength(1);
+			const marker = markers[0]!;
+			if (marker.role !== "custom" || !isIdleCompactionMarkerInfo(marker.details)) {
+				throw new Error("expected shake marker");
 			}
-		};
-
-		// 1) Warm cache: cold-resumption compaction MUST NOT fire.
-		vi.spyOn(session, "getPromptCacheStatus").mockReturnValue({
-			state: "warm",
-			inferred: false,
-			tier: "long",
-			touchedAt: Date.now() - 10_000,
-			ttlMs: 3_600_000,
-			cachedTokens: 250_000,
-			nextTokens: 250_000,
-		});
-		await runUntilNetwork("warm followup");
-		expect(shakeSpy).not.toHaveBeenCalled();
-
-		// 2) Cold (expired) cache with Stencil auth: runs Spotlight with the user's followup query and emits a display-only marker.
-		vi.spyOn(session, "getPromptCacheStatus").mockReturnValue({
-			state: "cold",
-			reason: { kind: "expired", at: Date.now() - 60_000 },
-			inferred: false,
-			tier: "long",
-			touchedAt: twoHoursAgo,
-			ttlMs: 3_600_000,
-			cachedTokens: 250_000,
-			nextTokens: 250_000,
-		});
-		await runUntilNetwork("cold followup after 2h");
-		expect(shakeSpy).toHaveBeenCalledTimes(1);
-		expect(shakeSpy).toHaveBeenCalledWith(
-			"elide",
-			expect.objectContaining({
-				useSpotlight: true,
-				requireSpotlight: true,
-				query: "cold followup after 2h",
-			}),
-		);
-
-		const deltas = sessionManager
-			.getBranch()
-			.filter(entry => entry.type === "custom" && entry.customType === SHAKE_DELTA_TYPE);
-		expect(deltas).toHaveLength(1);
-		const markers = session
-			.buildTranscriptSessionContext()
-			.messages.filter(m => m.role === "custom" && m.customType === IDLE_COMPACTION_MARKER_MESSAGE_TYPE);
-		expect(markers).toHaveLength(1);
-		const marker = markers[0]!;
-		if (marker.role !== "custom" || !isIdleCompactionMarkerInfo(marker.details)) {
-			throw new Error("expected shake marker");
-		}
-		expect(marker).toMatchObject({
-			display: true,
-			excludeFromContext: true,
-			details: { method: "spotlight", trigger: "cold-resume" },
-		});
-		expect(marker.details.tokensFreed).toBeGreaterThan(0);
-		expect(rendered).toEqual([marker]);
-		expect(convertMessageToLlm(marker)).toBeUndefined();
-		expect(
-			session.messages.some(m => m.role === "custom" && m.customType === IDLE_COMPACTION_MARKER_MESSAGE_TYPE),
-		).toBe(false);
-	});
+			expect(marker).toMatchObject({
+				display: true,
+				excludeFromContext: true,
+				details: { method: "spotlight", trigger: "cold-resume" },
+			});
+			expect(marker.details.tokensFreed).toBeGreaterThan(0);
+			expect(rendered).toEqual([marker]);
+			expect(convertMessageToLlm(marker)).toBeUndefined();
+			expect(
+				session.messages.some(m => m.role === "custom" && m.customType === IDLE_COMPACTION_MARKER_MESSAGE_TYPE),
+			).toBe(false);
+		},
+	);
 
 	it("skips spotlight when Stencil auth or Spotlight privileges (403 waitlisted) are absent and advances cleanly to the next method", async () => {
 		const twoHoursAgo = Date.now() - 2 * 60 * 60_000;

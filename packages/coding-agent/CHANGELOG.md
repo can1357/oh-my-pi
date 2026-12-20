@@ -4,7 +4,7 @@
 
 ### Added
 
-- Configure compaction after account changes or cache expiry, including tool continuations ([#23652](https://github.com/can1357/oh-my-pi/pull/23652) by [@sharifhh](https://github.com/sharifhh)).
+- Configure compaction after account changes or cache expiry, including tool continuations, and set minimum savings to avoid rewriting history for small gains ([#23652](https://github.com/can1357/oh-my-pi/pull/23652) by [@sharifhh](https://github.com/sharifhh)).
 - Fresh handoffs can keep recent history and quote user instructions when reductions leave too much context or repeatedly save too little ([#23652](https://github.com/can1357/oh-my-pi/pull/23652) by [@sharifhh](https://github.com/sharifhh)).
 - After Snapcompact, agents can look up missing decisions in the original dialogue at `history://current/archive` ([#23652](https://github.com/can1357/oh-my-pi/pull/23652) by [@sharifhh](https://github.com/sharifhh)).
 

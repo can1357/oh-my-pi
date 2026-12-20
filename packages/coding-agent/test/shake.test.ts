@@ -25,6 +25,8 @@ import { AgentSession, type AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import {
 	cfgCompactionDropUseless,
+	cfgCompactionIdleMinSavingsPercent,
+	cfgCompactionIdleMinSavingsTokens,
 	cfgCompactionKeepRecentTokens,
 	cfgCompactionMethodOrder,
 	cfgCompactionThresholdPercent,
@@ -222,6 +224,31 @@ describe("AgentSession shake", () => {
 	}
 
 	describe("elide", () => {
+		it("keeps a rejected idle edit out of the journal and provider history without blocking manual shake", async () => {
+			seedToolResult("old tool log ".repeat(900));
+			appendRecentProtectedTail();
+			syncAgent();
+			cfgCompactionIdleMinSavingsPercent.override(session.settings, 20);
+			cfgCompactionIdleMinSavingsTokens.override(session.settings, 15_000);
+			await sessionManager.flush();
+			const file = Bun.file(sessionManager.getSessionFile()!);
+			const before = await file.text();
+			const messages = session.agent.state.messages;
+			const result = await session.shake("elide", {
+				idleMarker: { method: "shake", trigger: "cold-resume", tokensBefore: 118_016 },
+			});
+			expect(result.tokensFreed).toBe(0);
+			await sessionManager.flush();
+			expect(await file.text()).toBe(before);
+			expect(session.agent.state.messages).toBe(messages);
+			expect(branchToolResults()[0]?.prunedAt).toBeUndefined();
+
+			const manual = await session.shake("elide");
+			expect(manual.tokensFreed).toBeGreaterThan(0);
+			expect(manual.tokensFreed).toBeLessThan(15_000);
+			expect(branchToolResults()[0]?.prunedAt).toBeGreaterThan(0);
+		});
+
 		it("drops the tool result, offloads to an artifact, and embeds the recovery link", async () => {
 			seedToolResult("X".repeat(4000));
 			appendRecentProtectedTail();

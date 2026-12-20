@@ -251,7 +251,7 @@ export const cfgCompactionModelThresholdsEnabled = register({
 	default: true,
 });
 
-function validateHandoffInteger(id: string, raw: unknown, min = 0, max = Number.MAX_SAFE_INTEGER): void {
+function validateCompactionInteger(id: string, raw: unknown, min = 0, max = Number.MAX_SAFE_INTEGER): void {
 	if (raw === undefined) return;
 	if (typeof raw !== "number" || !Number.isSafeInteger(raw) || raw < min || raw > max) {
 		throw new Error(`compaction.${id} must be an integer from ${min} to ${max}`);
@@ -262,7 +262,7 @@ export const cfgCompactionHandoffAboveTokens = register({
 	id: "compaction.handoffAboveTokens",
 	type: "number",
 	default: 0,
-	validate: raw => validateHandoffInteger("handoffAboveTokens", raw),
+	validate: raw => validateCompactionInteger("handoffAboveTokens", raw),
 	ui: {
 		tab: "context",
 		group: "Compaction",
@@ -290,7 +290,7 @@ export const cfgCompactionHandoffKeepRecentTokens = register({
 	id: "compaction.handoffKeepRecentTokens",
 	type: "number",
 	default: 20000,
-	validate: raw => validateHandoffInteger("handoffKeepRecentTokens", raw, 1),
+	validate: raw => validateCompactionInteger("handoffKeepRecentTokens", raw, 1),
 	ui: {
 		tab: "context",
 		group: "Compaction",
@@ -311,7 +311,7 @@ export const cfgCompactionHandoffWeakReductionPercent = register({
 	id: "compaction.handoffWeakReductionPercent",
 	type: "number",
 	default: 20,
-	validate: raw => validateHandoffInteger("handoffWeakReductionPercent", raw, 0, 100),
+	validate: raw => validateCompactionInteger("handoffWeakReductionPercent", raw, 0, 100),
 	ui: {
 		tab: "context",
 		group: "Compaction",
@@ -333,7 +333,7 @@ export const cfgCompactionHandoffWeakReductionCount = register({
 	id: "compaction.handoffWeakReductionCount",
 	type: "number",
 	default: 2,
-	validate: raw => validateHandoffInteger("handoffWeakReductionCount", raw),
+	validate: raw => validateCompactionInteger("handoffWeakReductionCount", raw),
 	ui: {
 		tab: "context",
 		group: "Compaction",
@@ -355,7 +355,7 @@ export const cfgCompactionHandoffRecentInstructions = register({
 	id: "compaction.handoffRecentInstructions",
 	type: "number",
 	default: 3,
-	validate: raw => validateHandoffInteger("handoffRecentInstructions", raw),
+	validate: raw => validateCompactionInteger("handoffRecentInstructions", raw),
 	ui: {
 		tab: "context",
 		group: "Compaction",
@@ -566,6 +566,52 @@ export const cfgCompactionIdleCacheTtlSeconds = register({
 	},
 });
 
+export const cfgCompactionIdleMinSavingsPercent = register({
+	id: "compaction.idleMinSavingsPercent",
+	type: "number",
+	default: 0,
+	validate: raw => validateCompactionInteger("idleMinSavingsPercent", raw, 0, 100),
+	ui: {
+		tab: "context",
+		group: "Compaction",
+		label: "Minimum Idle Savings (%)",
+		description: "Skip idle rewrites below this share of the context. Both enabled savings limits must be met.",
+		options: [
+			{ value: "0", label: "Off" },
+			{ value: "5", label: "5%" },
+			{ value: "10", label: "10%" },
+			{ value: "15", label: "15%" },
+			{ value: "20", label: "20%" },
+			{ value: "25", label: "25%" },
+			{ value: "30", label: "30%" },
+			{ value: "50", label: "50%" },
+		],
+	},
+});
+
+export const cfgCompactionIdleMinSavingsTokens = register({
+	id: "compaction.idleMinSavingsTokens",
+	type: "number",
+	default: 0,
+	validate: raw => validateCompactionInteger("idleMinSavingsTokens", raw),
+	ui: {
+		tab: "context",
+		group: "Compaction",
+		label: "Minimum Idle Savings (Tokens)",
+		description:
+			"Skip idle rewrites that would save fewer tokens. Normal threshold and overflow recovery are unaffected.",
+		options: [
+			{ value: "0", label: "Off" },
+			{ value: "5000", label: "5K tokens" },
+			{ value: "10000", label: "10K tokens" },
+			{ value: "15000", label: "15K tokens" },
+			{ value: "20000", label: "20K tokens" },
+			{ value: "30000", label: "30K tokens" },
+			{ value: "50000", label: "50K tokens" },
+		],
+	},
+});
+
 export const cfgCompactionIdleThresholdTokens = register({
 	id: "compaction.idleThresholdTokens",
 	type: "number",
@@ -683,6 +729,8 @@ export const cfgCompaction = combine({
 	idleAccountMethodOrder: cfgCompactionIdleAccountMethodOrder,
 	idleBeforeRequest: cfgCompactionIdleBeforeRequest,
 	idleCacheTtlSeconds: cfgCompactionIdleCacheTtlSeconds,
+	idleMinSavingsPercent: cfgCompactionIdleMinSavingsPercent,
+	idleMinSavingsTokens: cfgCompactionIdleMinSavingsTokens,
 	idleThresholdTokens: cfgCompactionIdleThresholdTokens,
 	idleTimeoutSeconds: cfgCompactionIdleTimeoutSeconds,
 	supersedeReads: cfgCompactionSupersedeReads,
