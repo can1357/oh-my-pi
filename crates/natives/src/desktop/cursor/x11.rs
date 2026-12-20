@@ -33,7 +33,7 @@ fn xerr(e: impl std::fmt::Display) -> DesktopError {
 const PATH_BYTES: usize = size_of::<libc::sockaddr_un>() - offset_of!(libc::sockaddr_un, sun_path);
 
 /// The Unix address of the listener a connection reached: only one X server
-/// can be accepting connections at it, and XRes ownership covers a server
+/// can be accepting connections at it, and `XRes` ownership covers a server
 /// replaced at the same address. Keep the kernel's bytes and length, since
 /// abstract names start with NUL and can contain or end in NUL. A TCP display
 /// has no local identity here, so its cursor still counts as a cover.

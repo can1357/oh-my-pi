@@ -685,11 +685,13 @@ describe("runSubprocess", () => {
 
 		const { opts } = await run(yieldingSession(), { id: "subagent-telemetry-derive", parentTelemetry });
 
-		// Child loop falls back to its own session id for gen_ai.conversation.id.
+		// Child loop falls back to its own session id for gen_ai.conversation.id; the
+		// trace-wide Judgment session stays the parent's conversation.
 		expect(opts?.telemetry).toEqual({
 			...parentTelemetry,
 			agent: { id: "subagent-telemetry-derive", name: baseAgent.name, description: baseAgent.description },
 			conversationId: undefined,
+			sessionId: "parent-conversation",
 		});
 		expect(opts?.telemetry?.tracer).toBe(parentTelemetry.tracer);
 	});

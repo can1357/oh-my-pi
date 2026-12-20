@@ -4,8 +4,36 @@
 
 ### Added
 
-- An `<overlay>` can anchor to a node itself (`anchor={{ node, side }}`), so an overlay opened on the layer can sit above a node in another region.
-- An `<overlay>`'s child keyed `end` is drawn at its title row's end in Tern.
+- Native view: `md` nodes carry the routed link schemes as `links`, and Tern's `link` action on one arrives as a `select` of the href, as the terminal painter sends it ([#23683](https://github.com/can1357/oh-my-pi/pull/23683) by [@materemias](https://github.com/materemias))
+- Added `holdFirstFrame` to `startHost` and `Host.releaseFirstFrame()`: a native surface opens at once but sends its document only once the app releases it (at most 10 s later), so Tern keeps showing what it shows until the document is whole.
+
+## [19.8.5] - 2026-12-20
+
+### Changed
+
+- Updated the working spinner to a three-dot snake around the full Braille cell, so it is vertically centered instead of sitting high.
+
+### Fixed
+
+- Fixed fullscreen wheel scrolling stopping after the terminal pane lost focus in multiplexers that still deliver the wheel to unfocused panes, such as Herdr ([#23494](https://github.com/can1357/oh-my-pi/issues/23494)).
+
+## [19.8.3] - 2026-12-19
+
+### Breaking Changes
+
+- `flattenLine` is no longer exported from `@oh-my-pi/pi-tui/text/sanitize`. Import it from `@oh-my-pi/pi-utils` or `@oh-my-pi/pi-utils/format` instead ([#23299](https://github.com/can1357/oh-my-pi/pull/23299) by [@pasquale95](https://github.com/pasquale95)).
+
+### Fixed
+
+- Rendered code no longer sends escape sequences or control characters from the source text to the terminal.
+- Fixed long Tern sessions flooding slow terminals with transcript redraws, and late Tern replies leaking into the shell after exit ([#22763](https://github.com/can1357/oh-my-pi/pull/22763) by [@eggpeat](https://github.com/eggpeat)).
+
+## [19.7.1] - 2026-12-17
+
+### Added
+
+- Overlays can anchor directly to a node, even in another region, using `anchor={{ node, side }}`. In Tern, an overlay child keyed `end` appears at the end of the title row.
+- Editors and inputs now emit a `hold` UI event and call `onHold` when TSP reports a held key listed in the component’s `hold` prop.
 
 ## [19.7.0] - 2026-12-15
 
