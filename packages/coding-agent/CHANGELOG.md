@@ -5,6 +5,7 @@
 ### Fixed
 
 - On Unix, daemon upgrades no longer wait for running tools. Bash and Eval keep tracking writes, and MCP calls finish on their original server sessions.
+
 ## [19.8.6] - 2026-12-20
 
 ### Fixed
