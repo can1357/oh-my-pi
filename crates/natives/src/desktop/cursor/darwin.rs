@@ -122,7 +122,6 @@ impl Surface for Helper {
 		let [target, owner, anchor] = match scope {
 			Scope::Display => [0; 3],
 			Scope::Window { id, pid, .. } => {
-				let id = u32::try_from(id).unwrap_or_default();
 				[id, pid, super::super::presenter::cursor_anchor(id, pid)]
 			},
 			Scope::Hidden => [0, u32::MAX, 0],

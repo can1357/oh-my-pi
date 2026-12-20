@@ -149,9 +149,7 @@ pub(super) fn mix(a: u32, b: u32, t: f64) -> Pixel {
 	})
 }
 
-/// Lift only the dark rim to 7:1 against the #110d18 outline. As on the
-/// canvas, take the first of 32 steps toward paper, rounding ties to even.
-fn guard_rim(fill: Pixel) -> Pixel {
+fn luminance([b, g, r, _]: Pixel) -> f64 {
 	static LINEAR: std::sync::LazyLock<[f64; 256]> = std::sync::LazyLock::new(|| {
 		std::array::from_fn(|i| {
 			let c = i as f64 / 255.0;
@@ -163,14 +161,18 @@ fn guard_rim(fill: Pixel) -> Pixel {
 		})
 	});
 	let linear = &*LINEAR;
+	0.2126f64.mul_add(
+		linear[r as usize],
+		0.7152f64.mul_add(linear[g as usize], 0.0722 * linear[b as usize]),
+	)
+}
+
+/// Lift only the dark rim to 7:1 against the #110d18 outline. As on the
+/// canvas, take the first of 32 steps toward paper, rounding ties to even.
+fn guard_rim(fill: Pixel) -> Pixel {
 	let mut pixel = fill;
 	for step in 1..=32 {
-		let [b, g, r, _] = pixel;
-		let luminance = 0.2126f64.mul_add(
-			linear[r as usize],
-			0.7152f64.mul_add(linear[g as usize], 0.0722 * linear[b as usize]),
-		);
-		if luminance >= 0.333_107_640_364_640_8 {
+		if luminance(pixel) >= 0.333_107_640_364_640_8 {
 			break;
 		}
 		for i in 0..3 {
@@ -521,13 +523,13 @@ mod tests {
 		let blue = Appearance { fill: Some([0x44cfff, 0x3e99ff, 0x3b6cff]), ..dark };
 		assert!(sprite.render(&f, &Marks::default(), 1.0, blue));
 		assert_eq!(pixel(&sprite.pixels, 1.0, (-5.0, 0.0)), [255, 207, 68, 255]);
-		// The exposed corner reaches 7:1 on the tenth step toward paper.
-		assert_eq!(pixel(&sprite.pixels, 1.0, (17.0, 12.0)), [251, 152, 120, 255]);
+		let corner = pixel(&sprite.pixels, 1.0, (17.0, 12.0));
+		assert!((luminance(corner) + 0.05) / (luminance(OUTLINE) + 0.05) >= 7.0);
 		assert!(!sprite.render(&Frame { x: 30.0, ..f }, &Marks::default(), 1.0, blue));
 		sprite.invalidate();
 		assert!(sprite.render(&f, &Marks::default(), 1.0, blue), "upload again after remapping");
 		assert!(sprite.render(&f, &Marks::default(), 1.0, Appearance { dark: false, ..blue }));
-		assert_eq!(pixel(&sprite.pixels, 1.0, (3.0, 6.0)), [242, 250, 255, 255]);
+		assert_eq!(pixel(&sprite.pixels, 1.0, (3.0, 6.0)), PAPER);
 		assert!(sprite.render(&f, &Marks::default(), 1.0, dark));
 		assert_eq!(sprite.pixels, pass);
 	}

@@ -365,7 +365,7 @@ pub(super) mod tests {
 
 	#[test]
 	fn a_grown_overlay_is_sent_in_bands_that_fit_one_request() {
-		// A trail's widest overlay, against the core protocol's 256 KiB limit.
+		// A grown overlay that exceeds the core protocol's 256 KiB limit.
 		let (height, row) = (296u16, 296 * 4);
 		let limit = 65_535 * 4;
 		let mut sent = 0;

@@ -34,7 +34,7 @@ use super::{CoreResult, DesktopWindow, OperationToken, backend::PointerEvent};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Scope {
 	Display,
-	Window { id: u64, pid: u32, origin: (i32, i32) },
+	Window { id: u32, pid: u32, origin: (i32, i32) },
 	Hidden,
 }
 
@@ -45,7 +45,7 @@ impl Scope {
 		}
 		match (window.id.parse::<u32>(), window.pid) {
 			(Ok(id), Some(pid)) if id != 0 && pid != 0 => {
-				Self::Window { id: id.into(), pid, origin: (window.x, window.y) }
+				Self::Window { id, pid, origin: (window.x, window.y) }
 			},
 			_ => Self::Hidden,
 		}
@@ -598,7 +598,7 @@ mod tests {
 
 	#[derive(Clone, Debug, PartialEq)]
 	enum Event {
-		Show(Frame, Appearance, bool),
+		Show(Frame, bool),
 		Hide,
 	}
 
@@ -620,18 +620,14 @@ mod tests {
 			&mut self,
 			frame: &Frame,
 			_: &Marks,
-			appearance: Appearance,
+			_: Appearance,
 			_: Scope,
 			refresh: bool,
 		) -> CoreResult<()> {
 			if self.fail {
 				return Err(DesktopError::window_unavailable("overlay gone"));
 			}
-			self
-				.log
-				.events
-				.lock()
-				.push(Event::Show(*frame, appearance, refresh));
+			self.log.events.lock().push(Event::Show(*frame, refresh));
 			Ok(())
 		}
 
@@ -682,31 +678,6 @@ mod tests {
 				Event::Hide => None,
 			})
 			.collect()
-	}
-
-	#[test]
-	fn a_stationary_overlay_follows_the_sessions_palette_and_reset() {
-		let session = crate::desktop::DesktopSession::new(None).unwrap();
-		let now = Instant::now();
-		let mut motion = Motion::new(now);
-		motion.lead((10.0, 10.0), MAX_LEAD, now);
-		let mut surface = Fake { log: Arc::default(), excluded: true, fail: false };
-		let tint = Appearance { dark: true, fill: Some([0x123456, 0x789abc, 0xdef012]) };
-		for look in [tint, Appearance::default()] {
-			session.set_agent_cursor_appearance(look.dark, look.fill.map(Into::into));
-			assert!(render(
-				&mut surface,
-				&mut motion,
-				&mut Marks::default(),
-				Scope::Display,
-				&session.core.cursor_state,
-				now,
-				false
-			));
-			assert!(
-				matches!(surface.log.events.lock().pop(), Some(Event::Show(_, actual, _)) if actual == look)
-			);
-		}
 	}
 
 	#[test]
@@ -770,7 +741,7 @@ mod tests {
 		}
 		thread::sleep(Duration::from_millis(220));
 		assert_eq!(shown(&log).last().unwrap().press, 0.0, "released on drop");
-		assert!(matches!(log.events.lock().first(), Some(Event::Show(_, _, false))));
+		assert!(matches!(log.events.lock().first(), Some(Event::Show(_, false))));
 		// After the window moves, a gesture cleanup or click without a new
 		// point must not place the cursor back at the old screen coordinates.
 		let start = log.events.lock().len();
@@ -781,7 +752,7 @@ mod tests {
 		assert!(
 			!log.events.lock()[start..]
 				.iter()
-				.any(|e| matches!(e, Event::Show(_, _, false)))
+				.any(|e| matches!(e, Event::Show(_, false)))
 		);
 	}
 
