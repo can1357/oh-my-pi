@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [19.8.5] - 2026-12-20
+
 ### Fixed
 
 - Fixed DeepSeek V4 thinking-level mapping on hosts that use the low/high/max effort scale: Medium now runs at `high` instead of `low`, and XHigh runs at `high`. Hosts that publish their own medium or xhigh levels keep them.
