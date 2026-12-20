@@ -47,6 +47,7 @@ async function spawnTaskAgent({ parent: parentLevel, thinkingLevel, taskRole }: 
 		"task.batch": true,
 		"task.isolation.enabled": false,
 		"todo.enabled": false,
+		"task.capEffortAtParent": false,
 		modelRoles: { default: "mock/mock-model", ...(taskRole ? { task: taskRole } : {}) },
 	});
 	const { session: parent } = await createAgentSession({
@@ -106,12 +107,13 @@ it.each([
 		const run = await spawnTaskAgent(spawn);
 
 		expect(localSession(run.ref.session).thinkingLevel).toBe(Effort.High);
+		// Parent and child share the mock model; the parent runs `task` directly and never calls it, so the last call is the child's.
 		expect(run.model.calls.at(-1)?.options?.reasoning).toBe(Effort.High);
 	},
 	30_000,
 );
 
-it("revives a subagent 19.8.5 stored under the parent cap at its saved level and lets it be raised", async () => {
+it("revives a subagent stored under the parent cap at its saved level and lets it be raised once the cap is off", async () => {
 	const run = await spawnTaskAgent({ parent: ThinkingLevel.Low, ...HIGH_BY_TASK_ROLE });
 	await AgentLifecycleManager.global().park(CHILD);
 	const rewritten = await rewriteAsStoredUnderParentCap(run.sessionFile, Effort.Low);
