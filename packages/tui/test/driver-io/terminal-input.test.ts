@@ -3,6 +3,7 @@ import { EventEmitter } from "node:events";
 import * as os from "node:os";
 import type { InputEvent, TerminalCapabilities } from "../../src/driver/contract";
 import { type ProcessInputOptions, ProcessTerminalInput } from "../../src/driver/process";
+import { kittyQueryFile } from "../../src/driver/images/kitty";
 import { FakeClock } from "./fake-clock";
 
 class FakeStdin extends EventEmitter {
@@ -104,6 +105,34 @@ async function started(options: Partial<ProcessInputOptions> = {}) {
 }
 
 describe("ProcessTerminalInput lifecycle", () => {
+	it("waits for the shutdown fence and trailing replies after a slow Tern flush", async () => {
+		const h = setup({ env: { TERM_PROGRAM: "tern" }, hello: "\x1b_tsp;q;{}\x1b\\" });
+		const starting = h.input.start();
+		h.feed('\x1b_tsp;r;{"r":"hello","v":1,"term":"tern","kinds":[]}\x1b\\');
+		h.settle();
+		await starting;
+		h.feed(DA1); // Settle the width probe before issuing the shutdown fence.
+		h.received.length = 0; // Only input delivered during handoff counts.
+		const gate = Promise.withResolvers<void>();
+		const draining = h.input.drainInput(() => gate.promise).then(() => h.input.stop());
+		h.clock.advance(1500);
+		gate.resolve();
+		await gate.promise;
+		h.clock.advance(100);
+		await Promise.resolve();
+		expect(h.stdin.isRaw).toBe(true);
+		h.feed(DA1);
+		h.clock.advance(49);
+		h.feed('\x1b_tsp;e;{"ev":"ack","sf":"s:1","s":2}\x1b\\');
+		h.clock.advance(49);
+		await Promise.resolve();
+		expect(h.stdin.isRaw).toBe(true);
+		h.clock.advance(1);
+		await draining;
+		expect(h.stdin.isRaw).toBe(false);
+		expect(h.received).toEqual([]);
+	});
+
 	it("enters raw mode, normalizes the keypad, and guards every startup probe behind DA1 sentinels", async () => {
 		const h = setup();
 		const done = h.input.start();
@@ -1140,5 +1169,41 @@ describe("ProcessTerminalInput Windows Terminal cell aspect", () => {
 		await drainMicrotasks();
 		expect(reads).toBe(2);
 		expect(h.input.capabilities.cellAspect).toBeNull();
+	});
+});
+
+describe("ProcessTerminalInput kitty file query", () => {
+	const PROBE = "/tmp/probe.png";
+	const query = () => kittyQueryFile(PROBE, 1)!;
+
+	it.each([
+		["OK", true],
+		["ENOENT:no such file", false],
+	])("answers %s with file transfer %p", async (message, expected) => {
+		const h = await started({ env: KITTY });
+		const answer = h.input.queryKittyFile(PROBE);
+		expect(h.out()).toEndWith(`${query()}\x1b[c`);
+		h.feed(`\x1b_Gi=1;${message}\x1b\\`, DA1);
+		expect(await answer).toBe(expected);
+	});
+
+	it("is off as soon as DA1 arrives without an answer", async () => {
+		const h = await started({ env: KITTY });
+		const answer = h.input.queryKittyFile(PROBE);
+		// The clock never advances: only the DA1 sentinel can settle the query.
+		h.feed(DA1);
+		expect(await answer).toBe(false);
+	});
+
+	it.each([
+		["over SSH", { ...KITTY, SSH_CONNECTION: "10.0.0.1 22 10.0.0.2 22" }],
+		["inside tmux", { ...KITTY, ...TMUX, PI_FORCE_IMAGE_PROTOCOL: "kitty" }],
+		["with PI_NO_KITTY_FILES=1", { ...KITTY, PI_NO_KITTY_FILES: "1" }],
+		["without kitty graphics", {}],
+	])("is not asked %s", async (_name, env) => {
+		const h = await started({ env });
+		const before = h.out().length;
+		expect(await h.input.queryKittyFile(PROBE)).toBe(false);
+		expect(h.out().slice(before)).toBe("");
 	});
 });

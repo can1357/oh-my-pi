@@ -49,12 +49,17 @@ interface PlanOptions {
 	yolo?: { write?: boolean; toolCommands?: boolean };
 	rebuildGate?: { fail: boolean };
 	advisorResponses?: MockResponse[];
+	/** Runs inside the fake `propose`, as a host's proposal handler would. */
+	onPropose?: (session: AgentSession) => void;
 }
 
 const BUILT_INS = ["ask", "write", "read", "bash"];
 
 /** A plan-mode session; turns past the scripted `responses` answer "planning". */
-function createPlanSession(responses: MockResponse[] = [], { yolo, rebuildGate, advisorResponses }: PlanOptions = {}) {
+function createPlanSession(
+	responses: MockResponse[] = [],
+	{ yolo, rebuildGate, advisorResponses, onPropose }: PlanOptions = {},
+) {
 	const toolCommands = yolo?.toolCommands ?? false;
 	const toolRegistry = new Map<string, AgentTool>(BUILT_INS.map(name => [name, fakeTool(name)]));
 	// The plan-submission tool leaves plan details on its result, so a submission is observable
@@ -64,7 +69,10 @@ function createPlanSession(responses: MockResponse[] = [], { yolo, rebuildGate, 
 	toolRegistry.set("propose", {
 		...fakeTool("propose"),
 		approval: "read",
-		execute: async () => ({ content, details }),
+		execute: async () => {
+			onPropose?.(harness.session);
+			return { content, details };
+		},
 	});
 	// `propose` presents top-level while plan mode is on, and `bash` carries the tool-command
 	// transport, so a discoverable tool mounts only while it is active in the session.
@@ -147,6 +155,38 @@ describe("AgentSession plan-mode convergence", () => {
 		expect(await session.deliverIrcMessage(message)).toBe("injected");
 		expect(session.agent.state.messages.some(m => m.role === "custom" && m.customType === "irc:incoming")).toBe(true);
 		expect(mock.calls.length).toBe(0);
+	});
+
+	it("a refused plan ends its turn without a reminder until the user writes again", async () => {
+		const { session, mock } = createPlanSession([call("propose", { title: "test-reset" }), say("I'll wait.")], {
+			onPropose: refused => refused.awaitUserBeforePlanDecision(),
+		});
+		const reminders = () =>
+			session.agent.state.messages.filter(
+				m => m.role === "developer" && JSON.stringify(m.content).includes(REMINDER_FRAGMENT),
+			).length;
+
+		// The refusal turn settles with no reminder and no further model call.
+		await run(session, "make a plan");
+		expect(mock.calls.length).toBe(2);
+		expect(reminders()).toBe(0);
+
+		// The user's feedback is a new turn: an undecided ending is reminded again.
+		await run(session, "split step 2");
+		expect(reminders()).toBe(1);
+	});
+
+	it("a refused plan is reminded again once the user's feedback arrives as a follow-up", async () => {
+		const { session } = createPlanSession([call("propose", { title: "test-reset" }), say("I'll wait.")], {
+			onPropose: refused => refused.awaitUserBeforePlanDecision(),
+		});
+		await run(session, "make a plan");
+		await session.followUp("split step 2");
+		await session.waitForIdle();
+		const reminders = session.agent.state.messages.filter(
+			m => m.role === "developer" && JSON.stringify(m.content).includes(REMINDER_FRAGMENT),
+		);
+		expect(reminders).toHaveLength(1);
 	});
 
 	it("accepts a proposal while plan mode is active without an installed handler", async () => {

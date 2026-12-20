@@ -22,7 +22,7 @@
 import { createTerminalDriver, type ProcessTerminalDriver, type TerminalDriverOptions } from "./driver";
 import { LoopWatchdog } from "./diag/loop-watchdog";
 import type { KeyEvent } from "./events";
-import { encodeHelloQuery, NativeSurfaces, TspConnection } from "./native";
+import { DEFAULT_HELLO_FEATURES, encodeHelloQuery, NativeSurfaces, TspConnection } from "./native";
 import { isTernPane, replaysPromptMarks } from "./driver/caps/identity";
 import type { UiNode } from "./node";
 import type { Surface } from "./surface";
@@ -65,6 +65,8 @@ export interface HostOptions extends Pick<
 	readonly role?: string;
 	/** Program version sent in the TSP hello. */
 	readonly version?: string;
+	/** Features the TSP hello advertises besides {@link DEFAULT_HELLO_FEATURES} (e.g. `live-audio`). */
+	readonly features?: readonly string[];
 	/** Keys nothing on the focus path consumed (global shortcuts). Return true when handled. */
 	readonly onKey?: (key: KeyEvent) => boolean;
 	/** Sees every decoded input event (keys, pastes, mouse, OSC replies) before routing; true consumes it. */
@@ -258,6 +260,14 @@ export function nativeSupports(kind: string): boolean {
 }
 
 /**
+ * The TSP connection of the host rendering this process's surface natively (reactive): undefined
+ * while a host renders terminal rows. For program features beyond rendering (queries, events).
+ */
+export function nativeTspConnection(): TspConnection | undefined {
+	return nativeSurface() ? nativeConnection : undefined;
+}
+
+/**
  * Whether the terminal drawing this process's surface natively lists feature
  * `name` (reactive), such as `styles` for program stylesheets. False while a
  * host renders terminal rows, and until the terminal's `hello` reply names it.
@@ -333,7 +343,14 @@ export async function startHost(options: HostOptions): Promise<Host> {
 			isLoopStalled: () => watchdog.isStalled(),
 			deferShellLine: () => options.screen?.() === "fullscreen",
 			...options.driver,
-			...(native ? { hello: encodeHelloQuery(options.version ? { ver: options.version } : {}) } : {}),
+			...(native
+				? {
+						hello: encodeHelloQuery({
+							...(options.version ? { ver: options.version } : {}),
+							...(options.features ? { features: [...DEFAULT_HELLO_FEATURES, ...options.features] } : {}),
+						}),
+					}
+				: {}),
 		},
 		() => {
 			if (stopped) return;

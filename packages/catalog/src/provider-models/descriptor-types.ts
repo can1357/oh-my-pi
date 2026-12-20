@@ -1,21 +1,16 @@
 import type { CompiledProviderDiscovery } from "../compat/types";
 import type { ModelManagerOptions } from "../model-manager";
 import type { Api, FetchImpl } from "../types";
-import type { AccountScope } from "../wire/factory-droid";
 
 /** Config passed to a provider's runtime model-manager factory. */
-export type ModelManagerConfig = AccountScope & {
+export type ModelManagerConfig = {
 	apiKey?: string;
 	baseUrl?: string;
 	fetch?: FetchImpl;
+	/** Fetch for the shared models.dev catalog; defaults to `fetch`. */
+	catalogFetch?: FetchImpl;
 	/** The supplied fetch already applies provider-specific authentication. */
 	authenticated?: boolean;
-	/**
-	 * `baseUrl` is not the vendor's own endpoint (a gateway, proxy or mirror): it
-	 * serves what its list names, and its description of a listed model outranks
-	 * the catalog's (`withEndpointDescription`).
-	 */
-	redirected?: boolean;
 };
 
 /**

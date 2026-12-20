@@ -18,6 +18,7 @@ import { rawBackspaceIsCtrl, synchronizedOutputOverride } from "../caps/env";
 import type { InputEvent, TerminalCapabilities } from "../contract";
 import { type Clock, systemClock } from "../input/clock";
 import { GLYPH_CONFIRMATION_CODEPOINT, GLYPH_SUPPORT_QUERY, glyphRegistrations, parseGlyphReply } from "../glyphs";
+import { kittyFilesProbeable, kittyQueryFile } from "../images/kitty";
 import { InputDecoder, type InputDecoderOptions } from "../input/decoder";
 import type { TerminalReply } from "../input/replies";
 import type {
@@ -149,6 +150,8 @@ const nativeConsoleMode: ConsoleMode = {
 };
 
 const DA1 = "\x1b[c";
+/** Image id of the kitty file query (`a=q` keeps nothing under it). */
+const KITTY_FILE_QUERY_ID = 1;
 /** Bound a shutdown drain even on a silent terminal. After the barrier, wait out one quiet input window. */
 const DRAIN_MAX_MS = 1000;
 const DRAIN_IDLE_MS = 50;
@@ -303,6 +306,8 @@ export class ProcessTerminalInput implements TerminalInput {
 	// OSC 99 capability query id while it is pending.
 	#notifyProbe: string | null = null;
 	// Graphics.
+	/** The pending kitty file query's answer. */
+	#kittyFileQuery: { ok: boolean } | null = null;
 	#sixelAdvertised = false;
 	#sixelGeometry = false;
 	#forcedImages: boolean;
@@ -508,10 +513,10 @@ export class ProcessTerminalInput implements TerminalInput {
 		const finish = (): void => {
 			finished = true;
 			cancelIdle?.();
-			cancelDeadline();
+			cancelDeadline?.();
 			resolve();
 		};
-		const cancelDeadline = this.#clock.schedule(DRAIN_MAX_MS, finish);
+		let cancelDeadline: (() => void) | undefined;
 		const activity = (): void => {
 			if (!flushed || finished || pending > 0) return;
 			cancelIdle?.();
@@ -528,6 +533,9 @@ export class ProcessTerminalInput implements TerminalInput {
 		this.#quiesce();
 		if (fence) this.#port.write(DA1);
 		void flush().then(() => {
+			if (finished) return;
+			// The driver bounds the flush. Only now can the last DA1 have reached the terminal.
+			cancelDeadline = this.#clock.schedule(DRAIN_MAX_MS, finish);
 			flushed = true;
 			activity();
 		}, reject);
@@ -711,6 +719,27 @@ export class ProcessTerminalInput implements TerminalInput {
 		void request.promise.then(cancel);
 		this.#port.write("\x1b[6n");
 		return request.promise;
+	}
+
+	/**
+	 * Ask whether the terminal loads kitty images from our files (`t=f`), naming `path` (a PNG):
+	 * true when it answers OK ahead of the query's DA1 sentinel. Unanswered (a terminal that ignores
+	 * the query answers DA1 alone), refused, or not asked (see `kittyFilesProbeable`; nothing is
+	 * written then): false. Bounded by the startup probe wait.
+	 */
+	queryKittyFile(path: string): Promise<boolean> {
+		const query = kittyQueryFile(path, KITTY_FILE_QUERY_ID);
+		const probeable = kittyFilesProbeable(this.#env, { images: this.#capabilities.images, ssh: this.#identity.ssh });
+		if (!this.#started || !probeable || query === null || this.#kittyFileQuery) return Promise.resolve(false);
+		const answer = { ok: false };
+		this.#kittyFileQuery = answer;
+		const { promise: timeout, resolve } = Promise.withResolvers<void>();
+		const cancel = this.#schedule(this.#probeTimeoutMs, resolve);
+		return Promise.race([this.#probe(query, () => {}), timeout]).then(() => {
+			cancel();
+			if (this.#kittyFileQuery === answer) this.#kittyFileQuery = null;
+			return answer.ok;
+		});
 	}
 
 	passthrough(sequence: string): string {
@@ -1284,6 +1313,9 @@ export class ProcessTerminalInput implements TerminalInput {
 				this.#settleCursor(position);
 				return;
 			}
+			case "kittyGraphics":
+				if (this.#kittyFileQuery && reply.id === KITTY_FILE_QUERY_ID) this.#kittyFileQuery.ok = reply.ok;
+				return;
 			case "da2":
 			case "dsr":
 				return;

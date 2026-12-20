@@ -2,6 +2,7 @@ import { type } from "@oh-my-pi/omptype";
 import { logger, VERSION } from "@oh-my-pi/pi-utils";
 import { buildModel } from "./build";
 import { collapseBuiltVariants } from "./compat/collapse";
+import { isRosterManagedModel } from "./compat/providers";
 import { applyCatalogMetrics, CatalogMetricsIndex } from "./identity/metrics";
 import { type CacheEntry, forEachInSlices, readCacheForHeaderRestore, writeModelCacheAsync } from "./model-cache";
 import {
@@ -11,7 +12,7 @@ import {
 	isBundledModelSlice,
 } from "./models";
 import { TimeBasedCostShape } from "./pricing";
-import { type Api, type Model, modelKind, type ModelSpec, type Provider } from "./types";
+import { type Api, type Model, type ModelCost, modelKind, type ModelSpec, type Provider } from "./types";
 import { isRecord } from "./utils";
 
 /** Cache age after which a discovered roster is stale, unless a manager sets `cacheTtlMs`. */
@@ -73,36 +74,11 @@ export interface ModelManagerOptions<TApi extends Api = Api, TModelsDevPayload =
 	 */
 	dynamicCostAuthoritative?: boolean;
 	/**
-	 * When true, a retained roster's rows are the endpoint's own last answer and
-	 * stay whole across a static catalog upgrade (limits, input, reasoning,
-	 * effort ladder, compat), also for an id the provider migrates
-	 * (`dropCachedModelIdsOnStaticMismatch`). Set for an endpoint whose
-	 * description of each listed model wins over the catalog.
-	 */
-	retainedRowsAuthoritative?: boolean;
-	/**
-	 * When true, an authoritative list (`dynamicModelsAuthoritative`) prunes
-	 * static rows of every kind it does not name, not only chat rows: the
-	 * endpoint's list is the authority for every kind it serves. Set for an
-	 * endpoint whose list is the provider's whole roster.
-	 */
-	dynamicKindsAuthoritative?: boolean;
-	/**
 	 * When true, a static row's display name wins over the cached or live row
 	 * for the same id, so a model keeps one name before and after discovery.
 	 * Set from the provider's `keep-bundled-names` catalog entry.
 	 */
 	keepStaticNames?: boolean;
-	/**
-	 * When true, a fresh cache never satisfies an online-eligible refresh: the
-	 * dynamic fetch always runs (an explicit `"offline"` strategy is still
-	 * honored), and the cache serves only as the fetch-failure fallback. For
-	 * providers whose dynamic result encodes fast-changing live state that a
-	 * TTL cache would replay wrongly — e.g. Factory discovery includes live
-	 * organization model policy and upstream blocks. Cached eligibility is
-	 * an offline snapshot, not current entitlement.
-	 */
-	alwaysRefetchDynamicModels?: boolean;
 	/** Cached model ids whose presence forces refresh when the static or migration-policy fingerprint changes. */
 	dropCachedModelIdsOnStaticMismatch?: readonly string[];
 	/**
@@ -122,8 +98,6 @@ export interface ModelManagerOptions<TApi extends Api = Api, TModelsDevPayload =
 	restoreCachedHeaders?: (model: Readonly<Model>) => Pick<Model, "headers" | "resolveHeaders"> | undefined;
 	/** Optional dynamic endpoint fetcher. */
 	fetchDynamicModels?: (signal?: AbortSignal) => Promise<readonly ModelSpec<TApi>[] | null>;
-	/** Whether this discovery still owns its cache row when its fetch completes. */
-	shouldWriteCache?: () => boolean;
 	/** Optional stencil.so fallback hook. */
 	modelsDev?: ModelsDevFallback<TApi, TModelsDevPayload>;
 	/** Clock override for deterministic tests. */
@@ -152,12 +126,6 @@ export interface ModelResolutionResult<TApi extends Api = Api> {
 	updatedAt?: number;
 	/** Why the provider's endpoint fetcher threw this call; the models then come from cache, models.dev or bundled data. */
 	fetchError?: string;
-	/**
-	 * True when the endpoint did not answer this call and `models` keep only the
-	 * chat ids of the roster an authoritative fetch last stored in the cache
-	 * (`dynamicModelsAuthoritative`). The result stays `stale`.
-	 */
-	retainedRoster?: boolean;
 }
 
 /**
@@ -297,9 +265,6 @@ export async function resolveProviderModels<TApi extends Api = Api, TModelsDevPa
 	signal?: AbortSignal,
 ): Promise<ModelResolutionResult<TApi>> {
 	throwIfAborted(signal);
-	if (options.alwaysRefetchDynamicModels && strategy === "online-if-uncached") {
-		strategy = "online";
-	}
 	const cacheProviderId = options.cacheProviderId ?? options.providerId;
 	const now = options.now ?? Date.now;
 	const ttlMs = options.cacheTtlMs ?? DEFAULT_CACHE_TTL_MS;
@@ -431,10 +396,6 @@ export async function resolveProviderModels<TApi extends Api = Api, TModelsDevPa
 		(!hasDynamicFetcher || dynamicFetchSucceeded);
 	const authoritativeDynamicFetchSucceeded = dynamicModelsAuthoritative && dynamicFetchSucceeded;
 	const remoteResolutionComplete = authoritativeDynamicFetchSucceeded || allConfiguredRemoteFetchesSucceeded;
-	// The roster an authoritative fetch last stored is the endpoint's last answer.
-	// Like a live answer it sits over the shared catalog, so it is laid on last,
-	// and its limits are the endpoint's even across a catalog upgrade.
-	const retainedRoster = !dynamicFetchSucceeded && isAuthoritativeDynamicCache && usableCachedModels.length > 0;
 	const preparedCacheModels = remoteResolutionComplete
 		? []
 		: prepareCacheModelsForStaticMismatch(
@@ -442,7 +403,6 @@ export async function resolveProviderModels<TApi extends Api = Api, TModelsDevPa
 				staticModels,
 				cacheFingerprintMatches,
 				options.dropCachedModelIdsOnStaticMismatch,
-				retainedRoster && (options.retainedRowsAuthoritative ?? false),
 			);
 	const cacheModels = cacheAdditiveStaticModelIds
 		? preparedCacheModels.filter(model => !cacheAdditiveStaticModelIds.has(model.id))
@@ -458,7 +418,7 @@ export async function resolveProviderModels<TApi extends Api = Api, TModelsDevPa
 			dynamicModels.length > 0 &&
 			(dynamicModelsAuthoritative || !hasModelsDevFetcher || modelsDevFetchSucceeded)
 		: modelsDevFetchSucceeded;
-	const mergedWithCache = await mergeCachedModels(staticModels, retainedRoster ? [] : cacheModels, {
+	const mergedWithCache = await mergeCachedModels(staticModels, cacheModels, {
 		authority: mergeAuthority,
 		matchesStatic: cacheFingerprintMatches,
 	});
@@ -474,51 +434,35 @@ export async function resolveProviderModels<TApi extends Api = Api, TModelsDevPa
 	)
 		? mergeCatalogMetrics(mergedWithModelsDev, catalogMetricsSource)
 		: mergedWithModelsDev;
-	const mergedModels = retainedRoster
-		? await mergeCachedModels(mergedWithCatalogMetrics, cacheModels, {
-				authority: mergeAuthority,
-				matchesStatic: cacheFingerprintMatches,
-			})
-		: await mergeDynamicModels(
-				mergedWithCatalogMetrics,
-				dynamicModels,
-				mergeAuthority,
-				fetchedDynamicModels?.explicitKindModels,
-			);
+	const mergedModels = await mergeDynamicModels(
+		mergedWithCatalogMetrics,
+		dynamicModels,
+		mergeAuthority,
+		fetchedDynamicModels?.explicitKindModels,
+	);
 	const models = collapseBuiltVariants(
 		authoritativeDynamicFetchSucceeded
-			? retainModelIds(mergedModels, dynamicModels, options.dynamicKindsAuthoritative)
-			: retainedRoster
-				? retainModelIds(mergedModels, usableCachedModels, options.dynamicKindsAuthoritative)
+			? retainModelIds(mergedModels, dynamicModels)
+			: !dynamicFetchSucceeded && isAuthoritativeDynamicCache && usableCachedModels.length > 0
+				? retainModelIds(mergedModels, usableCachedModels)
 				: mergedModels,
 	);
 	const resolutionAuthoritative = !hasRemoteFetcher || remoteResolutionComplete || shouldUseFreshCacheAsAuthoritative;
 	const remoteUpdatedAt = anyRemoteFetchSucceeded ? now() : undefined;
-	if (shouldFetchFromNetwork && (options.shouldWriteCache?.() ?? true)) {
+	if (shouldFetchFromNetwork) {
 		throwIfAborted(signal);
-		const persist = (updatedAt: number, snapshot: readonly Model<TApi>[], authoritative: boolean) =>
-			writeModelCacheAsync(
+		if (anyRemoteFetchSucceeded) {
+			await writeModelCacheAsync(
 				cacheProviderId,
-				updatedAt,
-				snapshot,
-				authoritative,
+				remoteUpdatedAt!,
+				models,
+				cacheAuthoritative,
 				staticFingerprint,
 				dbPath,
 				staticModels,
 				restorableHeaderFallback,
 				signal,
 			);
-		// A retained roster is still the endpoint's last authoritative answer, also
-		// where re-merging it with today's static catalog changed its payload: the
-		// payload keeps that authority (`CacheEntry.payloadAuthoritative`) and only
-		// the freshness side row records the failed refresh.
-		const persistRetained = async (snapshot: readonly Model<TApi>[], storedAt: number, failedAt: number) => {
-			await persist(storedAt, snapshot, true);
-			await persist(failedAt, snapshot, false);
-		};
-		if (anyRemoteFetchSucceeded) {
-			if (retainedRoster) await persistRetained(models, cache!.updatedAt, remoteUpdatedAt!);
-			else await persist(remoteUpdatedAt!, models, cacheAuthoritative);
 		} else {
 			// Remote fetch failed. Re-persist any prior catalog as a
 			// non-authoritative snapshot so stale state stays visible while the
@@ -547,13 +491,11 @@ export async function resolveProviderModels<TApi extends Api = Api, TModelsDevPa
 			const latestUsableCacheModels = latestRestoredCache.models.filter(
 				model => !latestRestoredCache.unresolvedModelIds.has(model.id),
 			);
-			const retainsLatestRoster = isAuthoritativeDynamicCache && latestUsableCacheModels.length > 0;
 			const preparedLatestCacheModels = prepareCacheModelsForStaticMismatch(
 				latestUsableCacheModels,
 				staticModels,
 				cacheFingerprintMatches,
 				options.dropCachedModelIdsOnStaticMismatch,
-				retainsLatestRoster && (options.retainedRowsAuthoritative ?? false),
 			);
 			const latestCacheModels = cacheAdditiveStaticModelIds
 				? preparedLatestCacheModels.filter(model => !cacheAdditiveStaticModelIds.has(model.id))
@@ -567,19 +509,25 @@ export async function resolveProviderModels<TApi extends Api = Api, TModelsDevPa
 				mergeAuthority,
 			);
 			const fallbackSnapshotModels = collapseBuiltVariants(
-				retainsLatestRoster
-					? retainModelIds(mergedFallbackModels, latestUsableCacheModels, options.dynamicKindsAuthoritative)
+				isAuthoritativeDynamicCache && latestUsableCacheModels.length > 0
+					? retainModelIds(mergedFallbackModels, latestUsableCacheModels)
 					: mergedFallbackModels,
 			);
 			if (
 				latestRestoredCache.unresolvedModelIds.size === 0 &&
 				(fallbackSnapshotModels.length > 0 || latestCache !== null || cache !== null)
 			) {
-				if (retainsLatestRoster) {
-					await persistRetained(fallbackSnapshotModels, (latestCache ?? cache)!.updatedAt, now());
-				} else {
-					await persist(now(), fallbackSnapshotModels, false);
-				}
+				await writeModelCacheAsync(
+					cacheProviderId,
+					now(),
+					fallbackSnapshotModels,
+					false,
+					staticFingerprint,
+					dbPath,
+					staticModels,
+					restorableHeaderFallback,
+					signal,
+				);
 			}
 		}
 		// A write the signal cancelled stored nothing; the caller has already given up.
@@ -603,7 +551,6 @@ export async function resolveProviderModels<TApi extends Api = Api, TModelsDevPa
 				? { updatedAt: cache.updatedAt }
 				: {}),
 		...(dynamicFetch?.error !== undefined ? { fetchError: dynamicFetch.error } : {}),
-		...(retainedRoster ? { retainedRoster } : {}),
 	};
 }
 
@@ -672,13 +619,8 @@ function prepareCacheModelsForStaticMismatch<TApi extends Api>(
 	staticModels: readonly Model<TApi>[],
 	cacheFingerprintMatches: boolean,
 	ids: readonly string[] | undefined,
-	endpointRoster = false,
 ): readonly Model<TApi>[] {
-	// A retained roster of an endpoint whose description wins is that endpoint's
-	// last answer: its rows stay whole across a catalog upgrade (limits, input,
-	// reasoning, effort ladder and wire overrides) and merge over the new catalog
-	// row, until the endpoint answers again.
-	if (models.length === 0 || cacheFingerprintMatches || endpointRoster) return models;
+	if (models.length === 0 || cacheFingerprintMatches) return models;
 
 	const droppedIds = ids && ids.length > 0 ? new Set(ids) : undefined;
 	const staticIds = staticModels.length > 0 ? new Set(staticModels.map(model => model.id)) : undefined;
@@ -761,11 +703,10 @@ async function mergeCachedModels<TApi extends Api>(
 function retainModelIds<TApi extends Api>(
 	models: readonly Model<TApi>[],
 	retainedModels: readonly Model<TApi>[],
-	allKinds = false,
 ): Model<TApi>[] {
 	if (models.length === 0) return [];
 	const retainedIds = new Set(retainedModels.map(model => model.id));
-	return models.filter(model => (!allKinds && modelKind(model) !== "chat") || retainedIds.has(model.id));
+	return models.filter(model => retainedIds.has(model.id) || !isRosterManagedModel(model));
 }
 
 const MODEL_CACHE_FINGERPRINT_VERSION = `merge-v5:${VERSION}`;
@@ -836,8 +777,6 @@ function mergeDynamicModel<TApi extends Api>(
 		: liveReasoning === true || fallbackReasoning === true
 			? true
 			: (liveReasoning ?? fallbackReasoning);
-	const longContextCost = dynamicModel.cost.longContext ?? existingModel.cost.longContext;
-	const timeBasedCost = dynamicModel.cost.timeBased ?? existingModel.cost.timeBased;
 	const existingHeaders = existingModel.resolveHeaders ?? existingModel.headers;
 	const dynamicHeaders = dynamicModel.resolveHeaders ?? dynamicModel.headers;
 	let resolveHeaders = dynamicModel.resolveHeaders ?? existingModel.resolveHeaders;
@@ -881,14 +820,11 @@ function mergeDynamicModel<TApi extends Api>(
 		// carried over, it would erase that evidence (see `resolveModelPolicy`).
 		thinking: thinking?.unverified ? undefined : thinking,
 		input: mergedInput,
-		cost: {
-			input: preferDiscoveryCost(dynamicModel.cost.input, existingModel.cost.input, authority.cost),
-			output: preferDiscoveryCost(dynamicModel.cost.output, existingModel.cost.output, authority.cost),
-			cacheRead: preferDiscoveryCost(dynamicModel.cost.cacheRead, existingModel.cost.cacheRead, authority.cost),
-			cacheWrite: preferDiscoveryCost(dynamicModel.cost.cacheWrite, existingModel.cost.cacheWrite, authority.cost),
-			...(longContextCost ? { longContext: longContextCost } : {}),
-			...(timeBasedCost ? { timeBased: timeBasedCost } : {}),
-		},
+		// Explicitly free rows must not inherit any part of a paid fallback card.
+		cost:
+			dynamicModel.pricingStatus === "free"
+				? dynamicModel.cost
+				: mergeDiscoveryCost(dynamicModel.cost, existingModel.cost, authority.cost),
 		contextWindow: preferDiscoveryLimit(dynamicModel.contextWindow, existingModel.contextWindow),
 		maxTokens: preferDiscoveryLimit(dynamicModel.maxTokens, existingModel.maxTokens),
 		headers: resolveHeaders
@@ -900,6 +836,19 @@ function mergeDynamicModel<TApi extends Api>(
 		compat,
 		contextPromotionTarget: dynamicModel.contextPromotionTarget ?? existingModel.contextPromotionTarget,
 	} as ModelSpec<TApi>);
+}
+
+function mergeDiscoveryCost(live: ModelCost, fallback: ModelCost, zeroIsPrice: boolean): ModelCost {
+	const longContext = live.longContext ?? fallback.longContext;
+	const timeBased = live.timeBased ?? fallback.timeBased;
+	return {
+		input: preferDiscoveryCost(live.input, fallback.input, zeroIsPrice),
+		output: preferDiscoveryCost(live.output, fallback.output, zeroIsPrice),
+		cacheRead: preferDiscoveryCost(live.cacheRead, fallback.cacheRead, zeroIsPrice),
+		cacheWrite: preferDiscoveryCost(live.cacheWrite, fallback.cacheWrite, zeroIsPrice),
+		...(longContext && { longContext }),
+		...(timeBased && { timeBased }),
+	};
 }
 
 /**

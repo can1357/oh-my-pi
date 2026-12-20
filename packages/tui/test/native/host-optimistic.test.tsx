@@ -175,8 +175,11 @@ describe("startHost optimistic native start in a Tern pane", () => {
 		const stdin = new Stdin();
 		const writes: string[] = [];
 		const surface = createSurface(() => ({ main: <text>hello there</text> }));
-		const host = await launch(surface, stdin, { env: TERN, probeTimeoutMs: 50, write: data => void writes.push(data) }, () =>
-			stdin.emit("data", Buffer.from(DA1 + DA1 + DA1)),
+		const host = await launch(
+			surface,
+			stdin,
+			{ env: TERN, probeTimeoutMs: 50, write: data => void writes.push(data) },
+			() => stdin.emit("data", Buffer.from(DA1 + DA1 + DA1)),
 		);
 		expect(host.native).toBe(false);
 		expect(writes.join("")).not.toContain("\x1b_tsp;o;");

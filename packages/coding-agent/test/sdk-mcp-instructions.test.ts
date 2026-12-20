@@ -8,6 +8,8 @@ import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { MCPManager } from "@oh-my-pi/pi-coding-agent/mcp/manager";
+import { mcpCommandName } from "@oh-my-pi/pi-coding-agent/mcp/namespaces";
+import { mcpToolNameParts } from "@oh-my-pi/pi-coding-agent/mcp/tool-names";
 import type { MCPStdioServerConfig } from "@oh-my-pi/pi-coding-agent/mcp/types";
 import { type CreateAgentSessionOptions, createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
@@ -30,10 +32,10 @@ import { bareSessionOptions } from "./helpers/sdk-bare-session";
 const FIXTURE_PATH = path.join(import.meta.dir, "fixtures", "instructions-mcp.ts");
 const MCP_TOOL_NAME = "mcp__instr_do_thing";
 /** Route line for the fixture's backtick-named tool: escaped label, normalized mount path. */
-const DO_THING_ROUTE = '- "do\\u0060thing" → `mcp__instr_do_thing`';
+const DO_THING_ROUTE = '- `mcp__instr_do_thing` (MCP tool "do\\u0060thing")';
 const MCP_ROUTE_SECTION = "## MCP Tool Commands";
 const INSTRUCTIONS_SECTION = "## MCP Server Instructions";
-const CONTEXT_MODE_ROUTE = '- "ctx_execute" → `mcp__context_mode_ctx_execute`';
+const CONTEXT_MODE_ROUTE = '- `mcp__context_mode_ctx_execute` (MCP tool "ctx_execute")';
 const CONTEXT_MODE_MCP_TOOL_NAME = "mcp__context_mode_ctx_execute";
 const USER_APPEND_MARKER = "USER_APPEND_SENTINEL_7d13f2: prefer Bun APIs over Node APIs.";
 
@@ -188,22 +190,27 @@ describe("createAgentSession MCP server instructions (deferred UI)", () => {
 
 	it("bounds mounted route guidance deterministically and lists the live command inventory", async () => {
 		writeServers({ instr: server(BOUNDED_GUIDANCE_MODE) });
-		await withSession({ hasUI: true }, async session => {
+		const settings = Settings.isolated({ "mcp.namespaceThreshold": 0 });
+		await withSession({ hasUI: true, settings }, async session => {
 			const prompt = await eventually(
 				() => promptOf(session),
 				text => text.includes(SERVER_INSTRUCTIONS) && text.includes(MCP_ROUTE_SECTION),
 			);
 			const lines = prompt.split("\n");
-			const renderedMappings = lines.filter(line => line.startsWith('- "row_'));
+			const renderedMappings = lines.filter(line => line.includes('(MCP tool "row_'));
 			expect(renderedMappings).toHaveLength(64);
-			expect(renderedMappings[0]).toBe('- "row_aa" → `mcp__instr_row_aa` — Bounded guidance fixture tool aa.');
-			expect(renderedMappings[63]).toBe('- "row_cl" → `mcp__instr_row_cl` — Bounded guidance fixture tool cl.');
+			expect(renderedMappings[0]).toBe(
+				'- `mcp__instr_row_aa` (MCP tool "row_aa") — Bounded guidance fixture tool aa.',
+			);
+			expect(renderedMappings[63]).toBe(
+				'- `mcp__instr_row_cl` (MCP tool "row_cl") — Bounded guidance fixture tool cl.',
+			);
 			expect(prompt).toContain("omitted");
 			// The tool the bound omits still appears once, on its catalog line.
 			const omittedLine = lines.find(
 				line => line.includes("mcp__instr_row_cm") && line.includes("Bounded guidance fixture tool cm."),
 			);
-			expect(omittedLine).not.toContain("→");
+			expect(omittedLine).not.toContain("(MCP tool");
 			const mountedRows = session
 				.getToolCommandEntries()
 				.map(entry => entry.name)
@@ -211,6 +218,25 @@ describe("createAgentSession MCP server instructions (deferred UI)", () => {
 			expect(mountedRows).toHaveLength(BOUNDED_GUIDANCE_TOOL_COUNT);
 			const listings = (name: string) => lines.filter(line => line.includes(`\`${name}\``)).length;
 			expect(mountedRows.filter(name => listings(name) !== 1)).toEqual([]);
+		});
+	}, 20_000);
+
+	it("collapses a server above the namespace threshold into one bash command", async () => {
+		writeServers({ instr: server(BOUNDED_GUIDANCE_MODE) });
+		const command = mcpCommandName(mcpToolNameParts("instr", "row_aa").server);
+		await withSession({ hasUI: true }, async session => {
+			const prompt = await eventually(
+				() => promptOf(session),
+				text => text.includes(SERVER_INSTRUCTIONS) && text.includes(`- \`${command}\``),
+			);
+			const entries = session
+				.getToolCommandEntries()
+				.map(entry => entry.name)
+				.filter(name => name === command || name.startsWith("mcp__instr_"));
+			expect(entries).toEqual([command]);
+			expect(prompt.split("\n").filter(line => line.startsWith(`- \`${command}\``))).toHaveLength(1);
+			expect(prompt).not.toContain("mcp__instr_");
+			expect(prompt).not.toContain(MCP_ROUTE_SECTION);
 		});
 	}, 20_000);
 

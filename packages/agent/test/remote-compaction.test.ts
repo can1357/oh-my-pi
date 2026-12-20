@@ -1005,6 +1005,16 @@ describe("remote compaction input forwarding", () => {
 			[0],
 		],
 		[
+			"keeps tool and effort updates while fitting the tool output immediately before them",
+			[
+				output("call_1", "large tool output".repeat(1_000)),
+				{ type: "additional_tools", role: "developer", tools: [{ type: "function", name: "read" }] },
+				{ type: "configuration_update", reasoning: { effort: "low" } },
+			],
+			1_000,
+			[0],
+		],
+		[
 			"scans past a synthetic tool-image attachment to rewrite its output",
 			[
 				output("call_1", "large tool output".repeat(1_000)),
@@ -1063,6 +1073,18 @@ describe("remote compaction input forwarding", () => {
 		expect(input).toEqual(original);
 	});
 
+	test("does not trim an earlier tool result across a user message and a tool update", () => {
+		const input = [
+			output("call_1", "large tool output".repeat(1_000)),
+			{ type: "message", role: "user", content: [{ type: "input_text", text: "next" }] },
+			{ type: "additional_tools", role: "developer", tools: [{ type: "function", name: "read" }] },
+		];
+		const result = trim(input, 1_000);
+		expect(result.fits).toBe(false);
+		expect(result.rewrittenOutputs).toBe(0);
+		expect(result.input).toEqual(input);
+	});
+
 	test("keeps the original input when trailing rewrites cannot make the request fit", () => {
 		const input = [
 			{ type: "function_call", call_id: "call_1", name: "read", arguments: "{}" },
@@ -1114,10 +1136,11 @@ describe("remote compaction input forwarding", () => {
 
 describe("requestCompactionV2Streaming", () => {
 	test.each([
-		{ id: "gpt-6.2-sol", baseUrl: "https://responses.example/v1", inline: true },
-		{ id: "gpt-6-luna", baseUrl: "https://responses.example/v1", inline: false },
-		{ id: "gpt-6-luna", baseUrl: "https://api.openai.com/v1", inline: true },
-	])("preserves the instruction cache prefix for $id at $baseUrl", async ({ id, baseUrl, inline }) => {
+		{ id: "gpt-6.2-sol", baseUrl: "https://responses.example/v1", inline: true, sharedHead: false },
+		{ id: "gpt-6-luna", baseUrl: "https://responses.example/v1", inline: false, sharedHead: false },
+		// OpenAI's own endpoint takes explicit breakpoints: the static system prompt closes the shared cache head.
+		{ id: "gpt-6-luna", baseUrl: "https://api.openai.com/v1", inline: true, sharedHead: true },
+	])("preserves the instruction cache prefix for $id at $baseUrl", async ({ id, baseUrl, inline, sharedHead }) => {
 		const model = v2Model({ id, baseUrl, preferWebsockets: false });
 		const systemPrompt = ["base instructions", " ", "workspace instructions"];
 		const messages: UserMessage[] = [{ role: "user", content: "Start the turn", timestamp: 1 }];
@@ -1140,7 +1163,12 @@ describe("requestCompactionV2Streaming", () => {
 			expect(main.instructions).toBeUndefined();
 			expect(main.input?.slice(0, 2)).toEqual([
 				{ role: "developer", content: systemPrompt[0] },
-				{ role: "developer", content: systemPrompt[2] },
+				{
+					role: "developer",
+					content: sharedHead
+						? [{ type: "input_text", text: systemPrompt[2], prompt_cache_breakpoint: { mode: "explicit" } }]
+						: systemPrompt[2],
+				},
 			]);
 			expect(JSON.stringify(v2.input?.slice(0, 2))).toBe(JSON.stringify(main.input?.slice(0, 2)));
 		} else {

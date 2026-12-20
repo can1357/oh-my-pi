@@ -140,7 +140,7 @@ import {
 	type CustomMessage,
 } from "./messages";
 import { type CompletionJournal, journalCompletion } from "./model-usage-journal";
-import { isTerminalTextAssistantAnswer } from "./queued-messages";
+import { isTerminalTextAssistantAnswer, queuedSubmissionQuery } from "./queued-messages";
 import {
 	resolveCompactionConfiguredTarget,
 	resolveContextPromotionConfiguredTarget,
@@ -1472,6 +1472,7 @@ export class SessionMaintenance {
 	#spotlightClient(): SpotlightClient {
 		return createSpotlightClient(this.#host.settings, {
 			sessionProvider: () => this.#model?.provider,
+			sessionId: () => this.#host.sessionManager.getSessionId(),
 			credential: new StencilCredential(this.#host.modelRegistry.authStorage),
 			timeoutMs: 30_000,
 		});
@@ -1854,7 +1855,7 @@ export class SessionMaintenance {
 					}
 					const cause = result.spotlightFallbackCause ?? "unavailable";
 					throw new Error(
-						`spotlight compaction requires Stencil auth and Spotlight access (${cause}). Run /compact shake instead.`,
+						`spotlight compaction requires spotlight.experiment.enabled, Stencil auth, and Spotlight access (${cause}). Run /compact shake instead.`,
 					);
 				}
 				if (countShakenItems(result) === 0 || result.tokensFreed === 0) {
@@ -3700,55 +3701,24 @@ export class SessionMaintenance {
 		};
 	}
 
+	/**
+	 * Context maintenance before a new turn goes out: the cold-resume or model-switch pass a user turn owes, then
+	 * the threshold pass sized with the turn's pending `messages`. The caller sends the turn itself, so no pass
+	 * here schedules a continuation.
+	 */
 	async runPrePromptCompactionIfNeeded(
 		messages: AgentMessage[],
 		options?: { followupQuery?: string; isUserTurn?: boolean },
 	): Promise<void> {
 		const model = this.#model;
-		let modelSwitched = false;
-		let suppressed = false;
-		if (options?.isUserTurn) {
-			if (this.#modelBeforeSwitch) {
-				modelSwitched = this.#hasOutstandingModelSwitch(model);
-				this.#modelBeforeSwitch = undefined;
-			}
-			suppressed = this.#isColdCompactionSuppressed();
-			this.#coldCompactionSuppressed = undefined;
-		}
+		const cold = options?.isUserTurn ? this.#takeColdCompactionState(model) : undefined;
 		if (!model) return;
 		const contextWindow = model.contextWindow ?? 0;
 		if (contextWindow <= 0) return;
 		const compactionSettings = this.#compactionSettings;
 
-		// Deferred prefix-free idle compaction (`spotlight`, `shake`, `smolscan`,
-		// `snapcompact`) shares the exact same trigger-point & threshold gate as
-		// the immediate idle timer, running here on cold resumption or a model
-		// switch with the user's actual followup query before the request goes out.
-		if (compactionSettings.idleEnabled && options?.isUserTurn && !suppressed) {
-			let idleDecision = this.#evaluateColdResume(model, contextWindow, compactionSettings, modelSwitched);
-			// Access still unknown: the evaluation (or the preview) started a probe; a short wait lets the run use its
-			// verdict.
-			const probe = this.#spotlightProbe;
-			if (probe) {
-				await Promise.race([probe, Bun.sleep(SPOTLIGHT_PROBE_WAIT_MS)]);
-				idleDecision = this.#evaluateColdResume(model, contextWindow, compactionSettings, modelSwitched);
-			}
-			if (idleDecision.shouldRun && idleDecision.mode === "cold-resume") {
-				logger.debug("Cold-resumption idle compaction triggered before prompt", {
-					currentTokens: idleDecision.contextTokens,
-					threshold: idleDecision.thresholdTokens,
-					coldReason: idleDecision.coldReason,
-					methods: idleDecision.methods,
-				});
-				await this.runAutoCompaction("idle", false, {
-					autoContinue: false,
-					phase: "pre_turn",
-					methodsOverride: idleDecision.methods,
-					followupQuery: options?.followupQuery,
-					triggerContextTokens: idleDecision.contextTokens,
-					idleTrigger: idleDecision.coldReason === "model-switch" ? "model-switch" : "cold-resume",
-				});
-			}
+		if (cold && !cold.suppressed) {
+			await this.#runColdResumePass(model, contextWindow, cold.modelSwitched, options?.followupQuery);
 		}
 
 		const contextTokens = this.#estimatePrePromptContextTokens(messages, contextWindow);
@@ -3806,11 +3776,85 @@ export class SessionMaintenance {
 		});
 		await this.runAutoCompaction("threshold", false, {
 			autoContinue: false,
+			suppressContinuation: true,
 			triggerContextTokens: contextTokens,
 			pendingContextTokens: this.#tokenizer.countMessages(messages, { excludeEncryptedReasoning: true }),
 			preparedContextTokens: this.#estimateStoredContextTokens(),
 			phase: "pre_turn",
 		});
+	}
+
+	/** Settle the model switch and chip cancellation a user submission consumes, whether or not a pass runs. */
+	#takeColdCompactionState(model: Model | undefined): { modelSwitched: boolean; suppressed: boolean } {
+		const modelSwitched = this.#hasOutstandingModelSwitch(model);
+		const suppressed = this.#isColdCompactionSuppressed();
+		this.#modelBeforeSwitch = undefined;
+		this.#coldCompactionSuppressed = undefined;
+		return { modelSwitched, suppressed };
+	}
+
+	/**
+	 * Run the deferred prefix-free pass (`spotlight`, `shake`, `smolscan`, `snapcompact`) a user submission owes on
+	 * cold resumption or a model switch — what {@link getPendingColdCompaction} previews — with the submission's
+	 * text as the query, under the idle timer's trigger and threshold gate. `midRun` runs it at a live run's turn
+	 * boundary: the finished turn is persisted first and the compacted history spliced into the loop's array.
+	 * Returns whether the pass ran.
+	 */
+	async #runColdResumePass(
+		model: Model,
+		contextWindow: number,
+		modelSwitched: boolean,
+		followupQuery: string | undefined,
+		midRun?: {
+			activeMessages: AgentMessage[];
+			context: AgentTurnEndContext | undefined;
+			signal: AbortSignal | undefined;
+		},
+	): Promise<boolean> {
+		const settings = this.#compactionSettings;
+		if (!settings.idleEnabled) return false;
+		let decision = this.#evaluateColdResume(model, contextWindow, settings, modelSwitched);
+		// Access still unknown: the evaluation (or the preview) started a probe; a short wait lets the run use its
+		// verdict.
+		const probe = this.#spotlightProbe;
+		if (probe) {
+			await Promise.race([probe, Bun.sleep(SPOTLIGHT_PROBE_WAIT_MS)]);
+			decision = this.#evaluateColdResume(model, contextWindow, settings, modelSwitched);
+		}
+		if (!decision.shouldRun || decision.mode !== "cold-resume") return false;
+		if (midRun) {
+			if (!(await this.#host.persistTurnMessagesForMidRunCompaction(midRun.context))) return false;
+			if (midRun.signal?.aborted) return false;
+		}
+		logger.debug("Cold-resumption idle compaction triggered before prompt", {
+			currentTokens: decision.contextTokens,
+			threshold: decision.thresholdTokens,
+			coldReason: decision.coldReason,
+			methods: decision.methods,
+			midRun: midRun !== undefined,
+		});
+		await this.runAutoCompaction("idle", false, {
+			autoContinue: false,
+			suppressContinuation: true,
+			phase: midRun ? "mid_turn" : "pre_turn",
+			detachPostCommit: midRun !== undefined,
+			methodsOverride: decision.methods,
+			followupQuery,
+			triggerContextTokens: decision.contextTokens,
+			idleTrigger: decision.coldReason === "model-switch" ? "model-switch" : "cold-resume",
+		});
+		if (midRun && !midRun.signal?.aborted) this.#replaceActiveMessages(midRun.activeMessages);
+		return true;
+	}
+
+	/**
+	 * Query text of the user submission the loop delivers after this turn ({@link queuedSubmissionQuery}): the
+	 * queued steering, or at a stop boundary the follow-ups when no steering waits.
+	 */
+	#queuedSubmissionQuery(context: AgentTurnEndContext | undefined): string | undefined {
+		const agent = this.#host.agent;
+		const steering = agent.peekSteeringQueue();
+		return queuedSubmissionQuery(steering.length > 0 || context?.willContinue ? steering : agent.peekFollowUpQueue());
 	}
 
 	#replaceActiveMessages(activeMessages: AgentMessage[]): void {
@@ -3849,11 +3893,26 @@ export class SessionMaintenance {
 				ready.fail(error);
 			}
 		}
-		if (!context?.willContinue || signal?.aborted) return;
+		// A user submission queued behind this turn goes out next, from a stop boundary too, so it gets what a typed
+		// prompt gets before its request: the pass its composer chip previews, then the threshold check.
+		const submission = this.#queuedSubmissionQuery(context);
+		if ((!context?.willContinue && submission === undefined) || signal?.aborted) return;
 
 		const model = this.#model;
 		const contextWindow = model?.contextWindow ?? 0;
 		if (contextWindow <= 0) return;
+		let coldPassRan = false;
+		if (submission !== undefined && model) {
+			const cold = this.#takeColdCompactionState(model);
+			coldPassRan =
+				!cold.suppressed &&
+				(await this.#runColdResumePass(model, contextWindow, cold.modelSwitched, submission, {
+					activeMessages,
+					context,
+					signal,
+				}));
+			if (signal?.aborted) return;
+		}
 		const compactionSettings = this.#compactionSettings;
 		const experimentalNewContextRequest =
 			this.#usesExperimentalContextManagement() && this.#host.takeExperimentalContextRolloverRequest(context);
@@ -3901,7 +3960,8 @@ export class SessionMaintenance {
 		// persistence; rewrites and dead-end cut-point rechecks do. Awaiting it on every tool turn lets
 		// a slow message_end listener leave the TUI "generating" with no provider
 		// request or tool running.
-		const billedContextTokens = calculateContextTokens(lastAssistant.usage);
+		// A cold pass just rewrote the history this reply was billed for, so only the stored estimate measures it.
+		const billedContextTokens = coldPassRan ? 0 : calculateContextTokens(lastAssistant.usage);
 		const storedContextTokens = this.#estimateStoredContextTokens();
 		const contextTokens = compactionContextTokens(billedContextTokens, storedContextTokens);
 		// A bridge compaction replaced the long tool call's prompt-cache entry: its result lands here, whatever
@@ -6724,19 +6784,30 @@ export class SessionMaintenance {
 				)
 			)
 				continue;
-			// Re-sending a remote request that just failed for good only delays the
-			// fallback. Skip it while a later method can still run.
 			const liveModel = this.#model;
-			if (
-				candidate === "remote" &&
-				liveModel &&
-				this.#remoteSpeculationFailed(liveModel) &&
-				laterMethodUsable(index)
-			) {
-				logger.debug("Skipping remote compaction after a failed speculative attempt", {
-					model: `${liveModel.provider}/${liveModel.id}`,
-				});
-				continue;
+			if (candidate === "remote" && liveModel && laterMethodUsable(index)) {
+				// Re-sending a remote request that just failed for good only delays the
+				// fallback. Skip it while a later method can still run.
+				if (this.#remoteSpeculationFailed(liveModel)) {
+					logger.debug("Skipping remote compaction after a failed speculative attempt", {
+						model: `${liveModel.provider}/${liveModel.id}`,
+					});
+					continue;
+				}
+				// The native lane hands the history to the model itself, which rejects more than its window holds
+				// before summarizing anything ("prompt is too long"). A configured endpoint is its own service.
+				const contextWindow = liveModel.contextWindow ?? 0;
+				if (
+					!compactionSettings.remoteEndpoint &&
+					contextWindow > 0 &&
+					this.#estimateStoredContextTokens() > contextWindow
+				) {
+					logger.debug("Skipping native remote compaction of history over the model's window", {
+						model: `${liveModel.provider}/${liveModel.id}`,
+						contextWindow: liveModel.contextWindow,
+					});
+					continue;
+				}
 			}
 			method = candidate;
 			methodIndex = index;

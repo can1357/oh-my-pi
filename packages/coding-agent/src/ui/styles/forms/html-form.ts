@@ -18,7 +18,7 @@ import { columnOf, type EditorRow, layoutText, rowOf } from "@oh-my-pi/pi-tui/te
 import { paintPicture } from "@oh-my-pi/pi-tui/term/painters/image";
 import { mermaidRows } from "@oh-my-pi/pi-tui/text/markdown/mermaid";
 import { fitColumns, longestWord } from "@oh-my-pi/pi-tui/text/markdown/table";
-import { flattenLine } from "@oh-my-pi/pi-tui/text/sanitize";
+import { flattenLine } from "@oh-my-pi/pi-utils";
 import { fgSgr } from "@oh-my-pi/pi-tui/theme/color";
 import type { Widget } from "@oh-my-pi/pi-tui/term/widgets";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
@@ -56,11 +56,9 @@ export type HtmlFormLook = {
 const HEIGHT_RATIO = 0.7;
 const CHROME_ROWS = 2;
 
-/** The open note's key hints; a note on an unchosen option is kept but not submitted. */
-export function noteEditHint(model: HtmlFormModel): string {
-	const note = model.note();
-	const chosen = note !== undefined && model.answer(note.field).checked.has(note.option);
-	return `enter save · blank removes · esc keep${chosen ? "" : " · sent only if chosen"}`;
+/** The open note's key hints. */
+export function noteEditHint(): string {
+	return `enter save · ${actionKey("tui.input.newLine")} new line · blank removes · esc keep`;
 }
 
 /**
@@ -69,7 +67,7 @@ export function noteEditHint(model: HtmlFormModel): string {
  * dropdown's keys while one is open.
  */
 export function htmlFormKeyHints(model: HtmlFormModel): string {
-	if (model.note()) return noteEditHint(model);
+	if (model.note()) return noteEditHint();
 	const hide = actionKey("app.ask.hide");
 	const cancel = actionKey("tui.select.cancel");
 	const active = model.active();
@@ -403,12 +401,16 @@ export function blockLines(
 	}
 }
 
-/** Preformatted text indented two cells, each line cut to `width`. */
+/** Preformatted text indented two cells, each line wider than `width` wrapped under that indent. */
 function codeLines(theme: Theme, text: string, width: number): string[] {
+	const room = Math.max(1, width - 2);
 	return text
 		.replaceAll("\t", "   ")
 		.split("\n")
-		.map(line => `  ${truncate(theme.fg("mdCodeBlock", line), Math.max(1, width - 2), "…")}`);
+		.flatMap(line => {
+			const rows = wrap(theme.fg("mdCodeBlock", line), room);
+			return (rows.length > 0 ? rows : [""]).map(row => `  ${row}`);
+		});
 }
 
 // ─── Folded fields ──────────────────────────────────────────────────────────
@@ -530,12 +532,8 @@ function optionRows(
 			const option = field.options[row]!;
 			const checked = answer.checked.has(row);
 			const glyph = field.multi ? (checked ? "☑" : "☐") : checked ? "◉" : "○";
-			// A submitted note, or a draft on an unchosen option.
-			const marker = !answer.notes.has(row)
-				? ""
-				: checked
-					? theme.fg("success", "  ✎ note")
-					: theme.fg("dim", "  ✎ draft");
+			// A note, on a chosen option or not.
+			const marker = answer.notes.has(row) ? theme.fg(checked ? "success" : "dim", "  ✎ note") : "";
 			// Long labels wrap under themselves.
 			const color = selected ? "accent" : checked ? "muted" : "text";
 			const flat = option.label.map(span => ({ text: span.text.replaceAll("\n", " "), style: span.style }));
@@ -548,7 +546,7 @@ function optionRows(
 		if (selected) column.focusEnd = caretEnd ?? lines.length;
 		if (view.note && view.note.field === index && view.note.option === row) {
 			const label = flattenLine(spansText(field.options[row]!.label));
-			lines.push(clip(`    ${theme.fg("muted", `Note for ${label} · ${noteEditHint(model)}`)}`, width));
+			lines.push(clip(`    ${theme.fg("muted", `Note for ${label} · ${noteEditHint()}`)}`, width));
 			const note = appendWrappedEditorRows(lines, theme, view.note, width, layouts, view.drawCaret);
 			column.focusEnd = note.end;
 			column.caret = note.caret;
@@ -568,8 +566,7 @@ function dropdownRows(
 	const chosen = [...model.answer(index).checked][0];
 	const answer = model.answer(index);
 	const labelOf = (i: number): string => flattenLine(spansText(field.options[i]!.label));
-	const markerOf = (i: number): string =>
-		answer.notes.has(i) ? (answer.checked.has(i) ? "  ✎ note" : "  ✎ draft") : "";
+	const markerOf = (i: number): string => (answer.notes.has(i) ? "  ✎ note" : "");
 	const natural = Math.max(...field.options.map((_, i) => visibleWidth(labelOf(i)) + visibleWidth(markerOf(i))));
 	const boxWidth = Math.min(natural + 8, Math.max(8, width - 2 - DROPDOWN_RIGHT_MARGIN));
 	const inside = boxWidth - 4;
@@ -644,7 +641,7 @@ function openFieldLines(
 		column.focusEnd = lines.length;
 		if (view.note && view.note.field === index) {
 			const label = flattenLine(spansText(field.options[view.note.option]!.label));
-			const rows = [clip(`    ${theme.fg("muted", `Note for ${label} · ${noteEditHint(model)}`)}`, width)];
+			const rows = [clip(`    ${theme.fg("muted", `Note for ${label} · ${noteEditHint()}`)}`, width)];
 			const note = appendWrappedEditorRows(rows, theme, view.note, width, layouts, view.drawCaret);
 			column.focusEnd = lines.length + note.end;
 			column.caret = { line: lines.length + note.caret.line, col: note.caret.col };
