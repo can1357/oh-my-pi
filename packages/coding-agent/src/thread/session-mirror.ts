@@ -42,6 +42,7 @@ import type {
 	AgentSessionAdvisorOverview,
 	AgentSessionHandle,
 	AgentViewToolSchema,
+	TemporaryModelOptions,
 	ToolExecutionUpdateEvent,
 } from "../session/agent-session-handle";
 import type { AgentSessionEvent, AgentSessionEventListener } from "../session/agent-session-events";
@@ -99,6 +100,67 @@ export interface WireStreamUpdate {
 	readonly patch: WirePatch;
 }
 
+/** Delta from the last execution update of this call, not the last event across all calls. */
+export interface WireToolUpdate {
+	readonly type: "tool_execution_update";
+	readonly toolCallId: string;
+	readonly toolPatch: WirePatch;
+}
+
+export type WireSessionEvent = AgentSessionEvent | WireStreamUpdate | WireToolUpdate;
+
+/**
+ * Tool progress is not an immutable assistant snapshot. A tool can keep filling
+ * the same details object or array between callbacks. Detach the wire containers
+ * while sharing strings (notably the growing output preview) with the producer.
+ */
+function snapshotToolData(value: unknown): unknown {
+	if (value === null || typeof value !== "object") return value;
+	if (Array.isArray(value)) return value.map(snapshotToolData);
+	if (!isPlainObject(value)) return structuredClone(value);
+	const copy = { ...value };
+	for (const key in copy) {
+		if (typeof copy[key] === "object") copy[key] = snapshotToolData(copy[key]);
+	}
+	return copy;
+}
+
+function isToolUpdate(value: unknown): value is ToolExecutionUpdateEvent {
+	return (
+		isPlainObject(value) &&
+		value.type === "tool_execution_update" &&
+		typeof value.toolCallId === "string" &&
+		typeof value.toolName === "string"
+	);
+}
+
+/** Record the queued snapshot as the next base. A failed send invalidates all queued bases. */
+export function encodeToolUpdate(
+	bases: Map<string, ToolExecutionUpdateEvent>,
+	event: ToolExecutionUpdateEvent,
+): ToolExecutionUpdateEvent | WireToolUpdate {
+	const previous = bases.get(event.toolCallId);
+	const next = snapshotToolData(toWireData(event));
+	if (!isToolUpdate(next)) throw new Error("Invalid tool execution update");
+	bases.set(event.toolCallId, next);
+	if (!previous) return next;
+	return {
+		type: "tool_execution_update",
+		toolCallId: event.toolCallId,
+		toolPatch: diffWireValue(previous, next) ?? { o: {} },
+	};
+}
+
+/** Rebuild the full event before updating the active tool map or dispatching to subscribers. */
+export function rebuildToolUpdate(
+	bases: ReadonlyMap<string, ToolExecutionUpdateEvent>,
+	update: WireToolUpdate,
+): ToolExecutionUpdateEvent {
+	const next = applyWirePatch(bases.get(update.toolCallId), update.toolPatch);
+	if (!isToolUpdate(next)) throw new Error(`Missing tool update base for ${update.toolCallId}`);
+	return next;
+}
+
 function isPlainObject(value: unknown): value is Record<string, unknown> {
 	if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
 	const proto: unknown = Object.getPrototypeOf(value);
@@ -131,6 +193,8 @@ export function diffWireValue(previous: unknown, next: unknown): WirePatch | und
 		let changed = false;
 		for (const key in next) {
 			if (!Object.hasOwn(next, key)) continue;
+			// A patch record cannot assign this key without invoking the prototype setter.
+			if (key === "__proto__") return { v: wire(next) };
 			const value = next[key];
 			if (typeof value === "function" || typeof value === "symbol") continue;
 			const patch = Object.hasOwn(previous, key) ? diffWireValue(previous[key], value) : { v: wire(value) };
@@ -393,7 +457,7 @@ export type SessionHostProtocol = {
 	abortRetry: RpcMethod<[], void>;
 	abortCompaction: RpcMethod<[reason?: unknown], void>;
 	setModelTemporary: RpcMethod<
-		[model: Model, thinkingLevel?: ConfiguredThinkingLevel, options?: { ephemeral?: boolean }],
+		[model: Model, thinkingLevel?: ConfiguredThinkingLevel, options?: TemporaryModelOptions],
 		void
 	>;
 	cycleRoleModels: RpcMethod<
@@ -415,7 +479,7 @@ export type SessionHostProtocol = {
 };
 
 /** One event and the meter update to apply before exposing it to main's subscribers. */
-export type SessionEventFrame = [event: AgentSessionEvent | WireStreamUpdate, tokenRate: TokenRateUpdate | undefined];
+export type SessionEventFrame = [event: WireSessionEvent, tokenRate: TokenRateUpdate | undefined];
 
 /**
  * Remote-object protocol (kind `"agent-session-bridge"`) a worker speaks to
