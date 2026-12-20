@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added `task.capEffortAtParent` (default on): turn it off to let subagents think at their own configured level, above the agent that spawned them, so a lead at `medium` can run a worker whose role is set to `:xhigh` ([#23614](https://github.com/can1357/oh-my-pi/pull/23614) by [@turgaybulut](https://github.com/turgaybulut)).
+
 ### Fixed
 
 - Keep PDF downloads across browser relay reconnects, report resumed downloads, and preserve existing files when tabs request the same name ([#23241](https://github.com/can1357/oh-my-pi/pull/23241) by [@nikimagic](https://github.com/nikimagic)).
