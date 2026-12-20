@@ -1,6 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, setSystemTime } from "bun:test";
 import type { FetchImpl } from "@oh-my-pi/pi-catalog/types";
-import { createVersionLookup, npmLatestVersion } from "@oh-my-pi/pi-catalog/wire/client-version-lookup";
+import {
+	createVersionLookup,
+	npmLatestVersion,
+	type VersionResolver,
+} from "@oh-my-pi/pi-catalog/wire/client-version-lookup";
 
 const TTL_MS = 60 * 60_000;
 const RETRY_MS = 10 * 60_000;
@@ -174,6 +178,46 @@ describe("createVersionLookup", () => {
 		expect(urls).toHaveLength(2);
 	});
 
+	it("retries after a cold failure in the background instead of holding the caller again", async () => {
+		const lookup = npmLookup();
+		let respond: () => Promise<Response> = async () => new Response("unavailable", { status: 503 });
+		const { fetcher, urls } = countingFetch(() => respond());
+
+		await lookup.ensure(fetcher);
+		expect(lookup.current()).toBeUndefined();
+
+		// The registry hangs on the retry: the caller still returns at once with no version.
+		advance(RETRY_MS + 1);
+		const release = Promise.withResolvers<Response>();
+		respond = () => release.promise;
+		expect(await settlesNow(lookup.ensure(fetcher))).toBe(true);
+		expect(urls).toHaveLength(2);
+
+		release.resolve(new Response(JSON.stringify({ latest: "2.0.0" }), { status: 200 }));
+		await flushMicrotasks();
+		expect(lookup.current()).toBe("2.0.0");
+	});
+
+	it("recovers after a resolver that throws synchronously", async () => {
+		let calls = 0;
+		const lookup = createVersionLookup({
+			resolve: (() => {
+				calls++;
+				if (calls === 1) throw new TypeError("sync failure");
+				return Promise.resolve("1.0.0");
+			}) as VersionResolver,
+		});
+
+		await lookup.ensure();
+		expect(lookup.current()).toBeUndefined();
+
+		advance(RETRY_MS + 1);
+		await lookup.ensure();
+		await flushMicrotasks();
+		expect(calls).toBe(2);
+		expect(lookup.current()).toBe("1.0.0");
+	});
+
 	it("treats a thrown fetch as a silent failure", async () => {
 		const lookup = npmLookup();
 		const { fetcher } = countingFetch(async () => {
@@ -205,12 +249,18 @@ describe("createVersionLookup", () => {
 	});
 
 	it("never re-checks a version with an infinite TTL", async () => {
-		const lookup = createVersionLookup({ ttlMs: Number.POSITIVE_INFINITY, resolve: async () => "1.0.0" });
-		const { fetcher, urls } = countingFetch(distTags({ latest: "1.0.0" }));
-		await lookup.ensure(fetcher);
+		let calls = 0;
+		const lookup = createVersionLookup({
+			ttlMs: Number.POSITIVE_INFINITY,
+			resolve: async () => {
+				calls++;
+				return "1.0.0";
+			},
+		});
+		await lookup.ensure();
 		advance(TTL_MS * 1_000);
-		await lookup.ensure(fetcher);
-		expect(urls).toHaveLength(0);
+		await lookup.ensure();
+		expect(calls).toBe(1);
 		expect(lookup.current()).toBe("1.0.0");
 	});
 

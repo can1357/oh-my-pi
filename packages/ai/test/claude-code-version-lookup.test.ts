@@ -10,10 +10,16 @@ import {
 } from "@oh-my-pi/pi-ai/providers/claude-code-fingerprint";
 import type { Context, FetchImpl } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import { CLOUDFLARE_AI_GATEWAY_ANTHROPIC_BASE_URL } from "@oh-my-pi/pi-catalog/wire/cloudflare-ai-gateway";
 import { withOfficialAnthropicEndpoint } from "./helpers";
 
 const DIST_TAGS_URL = "https://registry.npmjs.org/-/package/@anthropic-ai/claude-code/dist-tags";
-const savedVersion = process.env.PI_AI_CLAUDE_CODE_VERSION;
+const savedEnv = { version: process.env.PI_AI_CLAUDE_CODE_VERSION, nodeEnv: process.env.NODE_ENV };
+
+function restoreEnv(key: string, value: string | undefined): void {
+	if (value === undefined) delete process.env[key];
+	else process.env[key] = value;
+}
 
 function distTagsFetch(respond: () => Promise<Response>): { fetcher: FetchImpl; urls: string[] } {
 	const urls: string[] = [];
@@ -50,6 +56,13 @@ const OAUTH_MODEL = buildModel({
 	maxTokens: 8_192,
 });
 const OAUTH_CONTEXT: Context = { messages: [{ role: "user", content: "Hello there", timestamp: Date.now() }] };
+const IMAGE_MODEL = buildModel({ ...OAUTH_MODEL, input: ["text", "image"] });
+const GATEWAY_MODEL = buildModel({
+	...OAUTH_MODEL,
+	provider: "cloudflare-ai-gateway",
+	baseUrl: CLOUDFLARE_AI_GATEWAY_ANTHROPIC_BASE_URL,
+});
+const RED_1X1_PNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
 
 /** Provider transport that records each request's User-Agent and answers with a terminal 400. */
 function captureOAuthRequests(): { providerFetch: typeof fetch; userAgents: string[] } {
@@ -72,13 +85,25 @@ withOfficialAnthropicEndpoint();
 describe("Claude Code version lookup", () => {
 	beforeEach(() => {
 		delete process.env.PI_AI_CLAUDE_CODE_VERSION;
+		// bun test's NODE_ENV=test keeps the pin and would bypass the lookup.
+		process.env.NODE_ENV = "production";
 		resetClaudeCodeVersionForTest();
 	});
 
 	afterEach(() => {
 		resetClaudeCodeVersionForTest();
-		if (savedVersion === undefined) delete process.env.PI_AI_CLAUDE_CODE_VERSION;
-		else process.env.PI_AI_CLAUDE_CODE_VERSION = savedVersion;
+		restoreEnv("PI_AI_CLAUDE_CODE_VERSION", savedEnv.version);
+		restoreEnv("NODE_ENV", savedEnv.nodeEnv);
+	});
+
+	it("keeps the pin without querying the registry under bun test", async () => {
+		process.env.NODE_ENV = "test";
+		const { fetcher, urls } = distTagsFetch(latest("2.1.400"));
+
+		await ensureClaudeCodeVersion(fetcher);
+
+		expect(urls).toEqual([]);
+		expect(getClaudeCodeVersion()).toBe(DEFAULT_CLAUDE_CODE_VERSION);
 	});
 
 	it("reports the npm `latest` release of @anthropic-ai/claude-code", async () => {
@@ -187,6 +212,80 @@ describe("Claude Code version lookup", () => {
 		} finally {
 			registry.mockRestore();
 		}
+	});
+
+	it("does not query the registry for a Cloudflare AI Gateway request flagged as OAuth", async () => {
+		const registry = spyOn(globalThis, "fetch").mockImplementation(
+			Object.assign(async () => latest("2.1.400")(), { preconnect: fetch.preconnect }),
+		);
+		const { providerFetch, userAgents } = captureOAuthRequests();
+
+		try {
+			await streamAnthropic(GATEWAY_MODEL, OAUTH_CONTEXT, {
+				apiKey: "gateway-token",
+				isOAuth: true,
+				fetch: providerFetch,
+			}).result();
+			expect(registry).not.toHaveBeenCalled();
+		} finally {
+			registry.mockRestore();
+		}
+		expect(userAgents).toHaveLength(1);
+		expect(userAgents[0]).not.toStartWith("claude-cli/");
+	});
+
+	it("sends one version in the User-Agent and billing header while a background refresh lands", async () => {
+		let respond: () => Promise<Response> = latest("2.1.400");
+		const registry = spyOn(globalThis, "fetch").mockImplementation(
+			Object.assign(() => respond(), { preconnect: fetch.preconnect }),
+		);
+		const requests: { userAgent: string; body: string }[] = [];
+		const providerFetch = Object.assign(
+			async (_input: string | URL | Request, init?: RequestInit) => {
+				requests.push({
+					userAgent: new Headers(init?.headers).get("User-Agent") ?? "",
+					body: await new Response(init?.body).text(),
+				});
+				return new Response(
+					JSON.stringify({ type: "error", error: { type: "invalid_request_error", message: "captured" } }),
+					{ status: 400, headers: { "Content-Type": "application/json" } },
+				);
+			},
+			{ preconnect: fetch.preconnect },
+		);
+		// An image makes request preparation yield after the client is built, so the refresh can land mid-request.
+		const imageContext: Context = {
+			messages: [
+				{
+					role: "user",
+					content: [
+						{ type: "text", text: "Hello there" },
+						{ type: "image", data: RED_1X1_PNG, mimeType: "image/png" },
+					],
+					timestamp: Date.now(),
+				},
+			],
+		};
+		const send = () =>
+			streamAnthropic(IMAGE_MODEL, imageContext, { apiKey: "sk-ant-oat-test", fetch: providerFetch }).result();
+
+		try {
+			await send();
+			setSystemTime(new Date(Date.now() + 60 * 60_000 + 1));
+			respond = latest("2.1.401");
+			await send();
+			expect(registry).toHaveBeenCalledTimes(2);
+			expect(getClaudeCodeVersion()).toBe("2.1.401");
+		} finally {
+			setSystemTime();
+			registry.mockRestore();
+		}
+
+		expect(requests).toHaveLength(2);
+		const sent = requests[1];
+		const version = /^claude-cli\/(\S+) /.exec(sent.userAgent)?.[1];
+		expect(version).toBe("2.1.400");
+		expect(sent.body).toContain(`cc_version=${version}.`);
 	});
 
 	it("does not hold a request on a stale version's re-check, and adopts the result afterwards", async () => {

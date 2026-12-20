@@ -21,6 +21,8 @@ export type AnthropicHeaderOptions = {
 	claudeCodeBetas?: readonly string[];
 	/** Per-request attribution the OAuth branch sends as Claude Code's `x-claude-*` headers. */
 	claudeCodeTurn?: ClaudeCodeTurn;
+	/** Claude Code version the OAuth branch's User-Agent names; default: the current one. */
+	claudeCodeVersion?: string;
 	/** Allow explicit fingerprint headers to replace OAuth defaults on non-official endpoints. */
 	allowAnthropicHeaderOverrides?: boolean;
 };
@@ -241,7 +243,9 @@ export function buildAnthropicHeaders(options: AnthropicHeaderOptions): Record<s
 	}
 
 	if (oauthToken) {
-		const userAgent = isClaudeCodeClientUserAgent(incomingUserAgent) ? incomingUserAgent : getClaudeCodeUserAgent();
+		const userAgent = isClaudeCodeClientUserAgent(incomingUserAgent)
+			? incomingUserAgent
+			: getClaudeCodeUserAgent(options.claudeCodeVersion);
 		const headers = {
 			...modelHeaders,
 			Accept: acceptHeader,

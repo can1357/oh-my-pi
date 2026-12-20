@@ -51,12 +51,13 @@ export function getClaudeCodeVersion(): string {
  * Resolves the latest `@anthropic-ai/claude-code` release from npm, so a model
  * gated on a newer client works on the first request instead of costing a
  * `claude_code_version_too_old` rejection. Skipped entirely when
- * PI_AI_CLAUDE_CODE_VERSION is set; see {@link createVersionLookup} for
- * caching, back-off, and `signal` semantics: only the first lookup in a
- * process is awaited, later re-checks run in the background.
+ * PI_AI_CLAUDE_CODE_VERSION is set, and under `bun test` (`NODE_ENV=test`), which
+ * keeps the pin; see {@link createVersionLookup} for caching, back-off, and
+ * `signal` semantics: only the first lookup in a process is awaited, later
+ * lookups run in the background.
  */
 export function ensureClaudeCodeVersion(fetcher: FetchImpl = fetch, signal?: AbortSignal): Promise<void> {
-	if (process.env.PI_AI_CLAUDE_CODE_VERSION) return Promise.resolve();
+	if (process.env.PI_AI_CLAUDE_CODE_VERSION || process.env.NODE_ENV === "test") return Promise.resolve();
 	return claudeCodeVersionLookup.ensure(fetcher, signal);
 }
 
@@ -66,9 +67,9 @@ export function resetClaudeCodeVersionForTest(): void {
 	claudeCodeVersionLookup.resetForTest();
 }
 
-/** User-Agent emitted by Claude Code's CLI inference entrypoint. */
-export function getClaudeCodeUserAgent(): string {
-	return `claude-cli/${getClaudeCodeVersion()} (external, cli)`;
+/** User-Agent emitted by Claude Code's CLI inference entrypoint, for `version` (default: the current one). */
+export function getClaudeCodeUserAgent(version: string = getClaudeCodeVersion()): string {
+	return `claude-cli/${version} (external, cli)`;
 }
 
 /**

@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added `wire/client-version-lookup` with `createVersionLookup` and `npmLatestVersion`, which track a spoofed client's version from its npm `latest` release ([#19913](https://github.com/can1357/oh-my-pi/pull/19913) by [@Xytronix](https://github.com/Xytronix))
+
 ## [19.8.6] - 2026-12-20
 
 ### Fixed

@@ -22,12 +22,13 @@ export interface VersionLookup {
 	/**
 	 * Makes a version available when possible. Never rejects.
 	 *
-	 * With no version yet (cold cache), waits for the lookup, which is bounded
-	 * by its timeout; concurrent callers share one lookup, and `signal` ends this
-	 * caller's wait without cancelling it. Once a version is known, a stale one
-	 * is refreshed in the background and the call returns at once. Failures keep
-	 * the last good version (or none) and suppress lookups for the retry window.
-	 * An already-aborted `signal` starts no lookup.
+	 * Only the first lookup is awaited: it is bounded by its timeout, concurrent
+	 * callers share it, and `signal` ends this caller's wait without cancelling
+	 * it. Once that lookup has settled, the call returns at once and any due
+	 * lookup (a stale version's re-check, or a retry after a failure) runs in
+	 * the background. Failures keep the last good version (or none) and
+	 * suppress lookups for the retry window. An already-aborted `signal`
+	 * starts no lookup.
 	 */
 	ensure(fetcher?: FetchImpl, signal?: AbortSignal): Promise<void>;
 	/** Last version resolved, if any. */
@@ -63,36 +64,39 @@ export function createVersionLookup(options: VersionLookupOptions): VersionLooku
 			resolved = await resolve(fetcher, AbortSignal.timeout(timeoutMs));
 		} catch {
 			// Silent: the last good (or pinned) version stays valid when the source is unreachable.
-		} finally {
-			inflight = null;
-			if (resolved) {
-				version = resolved;
-				resolvedAt = Date.now();
-				failedAt = undefined;
-			} else {
-				failedAt = Date.now();
-			}
+		}
+		if (resolved) {
+			version = resolved;
+			resolvedAt = Date.now();
+			failedAt = undefined;
+		} else {
+			failedAt = Date.now();
 		}
 	};
 
-	const start = (fetcher: FetchImpl, now: number): Promise<void> | null => {
+	const start = (fetcher: FetchImpl): Promise<void> => {
 		if (inflight) return inflight;
-		if (failedAt !== undefined && now - failedAt < retryMs) return null;
-		inflight = lookup(fetcher);
-		return inflight;
+		// The flight is registered before it can settle, so a resolver that throws
+		// synchronously still clears it.
+		const flight = lookup(fetcher).finally(() => {
+			if (inflight === flight) inflight = null;
+		});
+		inflight = flight;
+		return flight;
 	};
 
 	return {
 		ensure(fetcher: FetchImpl = fetch, signal?: AbortSignal): Promise<void> {
 			if (signal?.aborted) return Promise.resolve();
 			const now = Date.now();
-			if (version !== undefined) {
-				// Stale-while-revalidate: the known version is good enough to send.
-				if (now - resolvedAt >= ttlMs) start(fetcher, now);
+			if (version !== undefined || failedAt !== undefined) {
+				// Stale-while-revalidate: the known version (or the caller's fallback) is good enough to send.
+				const stale = version === undefined || now - resolvedAt >= ttlMs;
+				const backingOff = failedAt !== undefined && now - failedAt < retryMs;
+				if (stale && !backingOff) start(fetcher);
 				return Promise.resolve();
 			}
-			const pending = start(fetcher, now);
-			if (!pending) return Promise.resolve();
+			const pending = start(fetcher);
 			if (!signal) return pending;
 			const { promise: aborted, resolve: release } = Promise.withResolvers<void>();
 			const onAbort = () => release();

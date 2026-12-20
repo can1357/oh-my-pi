@@ -478,11 +478,14 @@ function getCacheControl(
 // in the leaf module so registry/usage consumers avoid an init cycle.
 export * from "./claude-code-fingerprint";
 
-function createClaudeBillingHeader(firstUserMessageText: string, turn: ClaudeCodeTurn | undefined): string {
+function createClaudeBillingHeader(
+	firstUserMessageText: string,
+	turn: ClaudeCodeTurn | undefined,
+	version: string = getClaudeCodeVersion(),
+): string {
 	// Fingerprint: SHA256(salt + msg[4] + msg[7] + msg[20] + version)[:3], as CC's
 	// computeFingerprint, seeded from the first conversational wire user turn.
 	const k = [4, 7, 20].map(i => firstUserMessageText[i] ?? "0").join("");
-	const version = getClaudeCodeVersion();
 	const versionSuffix = Bun.SHA256.hash(`59cf53e54c78${k}${version}`, "hex").slice(0, 3);
 	// The cch placeholder is replaced with the real attestation hash by wrapFetchForCch.
 	const turnFields = turn ? claudeCodeBillingFields(turn) : "";
@@ -686,6 +689,8 @@ export type AnthropicClientOptionsArgs = {
 	extendedCacheTtl?: boolean;
 	/** Claude Code request attribution for the OAuth profile's headers. */
 	claudeCodeTurn?: ClaudeCodeTurn;
+	/** Claude Code version the OAuth profile's User-Agent names; default: the current one. */
+	claudeCodeVersion?: string;
 	/** Betas the endpoint refused (see {@link rejectedAnthropicBetas}): stripped from every `anthropic-beta` header. */
 	rejectedBetas?: ReadonlySet<string>;
 	/** The request advertises the cache-keepalive beta (OAuth profile). */
@@ -1675,8 +1680,9 @@ const streamAnthropicOnce = (
 					}
 				: options?.fetch;
 			let clientArgs: AnthropicClientOptionsArgs | undefined;
-			// The Claude Code version the current client sent, so a
-			// `claude_code_version_too_old` rejection is judged against it.
+			// The Claude Code version this request sends in the User-Agent and the billing
+			// header, read once per attempt so a background refresh cannot split them, and
+			// the version a `claude_code_version_too_old` rejection is judged against.
 			let sentClaudeCodeVersion = getClaudeCodeVersion();
 			let requestExtraBetas: readonly string[] = [];
 			let clientDefaultHeaders: Record<string, string> | undefined;
@@ -1795,6 +1801,7 @@ const streamAnthropicOnce = (
 						context.tools?.some(tool => ANTHROPIC_BUFFERED_INPUT_TOOLS.has(tool.name)) ?? false,
 					extendedCacheTtl,
 					claudeCodeTurn,
+					claudeCodeVersion: sentClaudeCodeVersion,
 					cacheKeepalive,
 					thinkingEnabled: options?.thinkingEnabled,
 					thinkingDisplay: options?.thinkingDisplay,
@@ -1811,19 +1818,27 @@ const streamAnthropicOnce = (
 					dropPromptCacheBetas: dropCacheControl || dropCacheControlOptions,
 					rejectedBetas,
 				};
-				sentClaudeCodeVersion = getClaudeCodeVersion();
 				const created = createClient(model, clientArgs);
 				clientDefaultHeaders = created.defaultHeaders;
 				return created;
 			};
-			// OAuth requests carry the Claude Code identity (User-Agent, billing
-			// header), whose version gates newer models; resolve the current release
-			// so a new model doesn't cost a `claude_code_version_too_old` round trip.
-			// Only a process's first lookup is awaited; later re-checks run in the
-			// background. The registry is public, so the lookup uses the global fetch
-			// rather than the provider's (possibly proxied or credentialed) fetcher.
-			if (!transport && !options?.client && (options?.isOAuth ?? isAnthropicOAuthToken(apiKey))) {
+			// The Claude Code identity (User-Agent, billing header) carries a version
+			// that gates newer models; resolve the current release so a new model
+			// doesn't cost a `claude_code_version_too_old` round trip. Only requests that
+			// send the identity wait: GitHub Copilot and Cloudflare AI Gateway clients
+			// build their own headers (see buildAnthropicClientOptions). Only a process's
+			// first lookup is awaited; later ones run in the background. The registry
+			// is public, so the lookup uses the global fetch rather than the provider's
+			// (possibly proxied or credentialed) fetcher.
+			if (
+				!transport &&
+				!options?.client &&
+				(options?.isOAuth ?? isAnthropicOAuthToken(apiKey)) &&
+				model.provider !== "github-copilot" &&
+				model.provider !== "cloudflare-ai-gateway"
+			) {
 				await ensureClaudeCodeVersion(fetch, options?.signal);
+				sentClaudeCodeVersion = getClaudeCodeVersion();
 			}
 			let { client, isOAuthToken } = resolveClient();
 			// Message threads: own client and session only; per-call context messages forbid one.
@@ -1878,6 +1893,7 @@ const streamAnthropicOnce = (
 					fallbacks,
 					effectiveBaseUrl: baseUrl,
 					claudeCodeTurn: isOAuthToken ? claudeCodeTurn : undefined,
+					claudeCodeVersion: sentClaudeCodeVersion,
 				});
 				let nextParams = built.params;
 				const offFields = transport?.forceThinkingOffFields;
@@ -2815,7 +2831,11 @@ const streamAnthropicOnce = (
 							model: model.id,
 							version: sentClaudeCodeVersion,
 						});
-						client = createClient(model, { ...clientArgs, disableStrictTools }).client;
+						client = createClient(model, {
+							...clientArgs,
+							disableStrictTools,
+							claudeCodeVersion: sentClaudeCodeVersion,
+						}).client;
 						// The version only changes client headers; a redemption keeps its frozen body.
 						if (!usingFallbackCredit) params = await prepareParams();
 						resetStreamOutputState("keepTransformations");
@@ -3195,6 +3215,8 @@ type SystemBlockOptions = {
 	firstUserMessageText?: string;
 	/** Request attribution appended to the billing header. */
 	claudeCodeTurn?: ClaudeCodeTurn;
+	/** Claude Code version the billing header names; default: the current one. */
+	claudeCodeVersion?: string;
 	/** Breakpoint for the OAuth identity block; omitted → default `ephemeral`. */
 	cacheControl?: AnthropicCacheControl;
 	/** Emit no `cache_control` on any block: the endpoint rejected the field. */
@@ -3210,6 +3232,7 @@ export function buildAnthropicSystemBlocks(
 		extraInstructions = [],
 		firstUserMessageText,
 		claudeCodeTurn,
+		claudeCodeVersion,
 		cacheControl,
 		dropCacheControl = false,
 	} = options;
@@ -3219,7 +3242,10 @@ export function buildAnthropicSystemBlocks(
 		const identityBlock: AnthropicSystemBlock = { type: "text", text: claudeCodeSystemInstruction };
 		if (!dropCacheControl) identityBlock.cache_control = cacheControl ? { ...cacheControl } : { type: "ephemeral" };
 		blocks.push(
-			{ type: "text", text: createClaudeBillingHeader(firstUserMessageText ?? "", claudeCodeTurn) },
+			{
+				type: "text",
+				text: createClaudeBillingHeader(firstUserMessageText ?? "", claudeCodeTurn, claudeCodeVersion),
+			},
 			identityBlock,
 		);
 	}
@@ -3293,6 +3319,7 @@ export function buildAnthropicClientOptions(args: AnthropicClientOptionsArgs): A
 		hasBufferedInputTools = false,
 		extendedCacheTtl = false,
 		claudeCodeTurn,
+		claudeCodeVersion,
 		cacheKeepalive = false,
 		thinkingEnabled = false,
 		isOAuth,
@@ -3412,6 +3439,7 @@ export function buildAnthropicClientOptions(args: AnthropicClientOptionsArgs): A
 				})
 			: [],
 		claudeCodeTurn: oauthToken ? claudeCodeTurn : undefined,
+		claudeCodeVersion,
 	});
 	applyInferenceHeaders(defaultHeaders, {
 		provider: model.provider,
@@ -4011,6 +4039,8 @@ type AnthropicParamBuildOptions = {
 	effectiveBaseUrl: string;
 	/** Claude Code request attribution (OAuth profile): billing fields and `diagnostics`. */
 	claudeCodeTurn?: ClaudeCodeTurn;
+	/** Claude Code version the billing header names. */
+	claudeCodeVersion?: string;
 };
 
 /** Whether a turn opens with reasoning (`fallback` is transparent); `undefined` for no or malformed lead. */
@@ -4143,6 +4173,7 @@ function buildParams(
 		forceThinkingOff,
 		effectiveBaseUrl,
 		claudeCodeTurn,
+		claudeCodeVersion,
 	} = buildOptions;
 	// A session-learned unsigned-thinking demotion, without mutating the shared model.
 	const effectiveModel =
@@ -4162,6 +4193,7 @@ function buildParams(
 			? extractClaudeCodeFirstWireUserMessageText(context.messages)
 			: "",
 		claudeCodeTurn,
+		claudeCodeVersion,
 		cacheControl,
 		dropCacheControl,
 	});
