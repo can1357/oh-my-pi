@@ -1,8 +1,8 @@
 // Most questions one System One judgment request may carry. A server that
 // validates the `questions` map rejects an oversized request (HTTP 400/422)
-// before judging anything, so the judge splits larger requests. Scoped by
-// adapter, not provider name: self-hosted servers are user-configured judge
-// rows under arbitrary provider ids.
+// before judging anything, so the judge splits larger requests. Scope defaults
+// by adapter for self-hosted judges under arbitrary provider ids, and override
+// them for known deployments.
 //
 // Unassigned, verified without a count cap (token budget only): Kev
 // (github.com/jaredpalmer/kev: "A request may carry any number of
@@ -13,14 +13,34 @@
 // (developers.openai.com/api/docs/guides/decisions) documents no question cap.
 // GitHub Copilot's decision routes are capped in `github-copilot.kdl`.
 //
-// Not isolatable: openjev-sglang (github.com/ekzhang/openjev-sglang) caps at
-// 64 but answers as `jev-latest` or its upstream model name, the same ids as
-// hosted jev; the hosted cap of 32 below stays under it.
+// TypeSafe now limits the combined request and each question by tokens, not
+// question count (https://docs.typesafe.ai/models#context-length). Jev 1.14
+// and 1.16 answered 128 questions in one request on all three routes below.
+provider "typesafe" {
+	on-api "typesafe" {
+		models "jev-*" {
+			judgment-questions-max "uncapped"
+		}
+	}
+}
+provider "openrouter" {
+	on-api "openrouter-decisions" {
+		models "typesafe/jev-*" "~typesafe/jev-*" {
+			judgment-questions-max "uncapped"
+		}
+	}
+}
+provider "stencil" {
+	on-api "stencil-systemone" {
+		models "jev-*" {
+			judgment-questions-max "uncapped"
+		}
+	}
+}
 on-api "typesafe" "openrouter-decisions" "stencil-systemone" {
-	// Hosted jev (TypeSafe, and the same backend behind OpenRouter Decisions,
-	// Stencil Cloud, Command Code and OpenCode Zen) answers HTTP 400 `questions must map 1
-	// through 32 ids to typed questions` above 32 questions, observed since
-	// 2026-10-01 despite docs.typesafe.ai/models citing only a 64k-token budget.
+	// Keep the historical 32-question limit (HTTP 400 since 2026-10-01) on
+	// unverified gateways and self-hosted servers. openjev-sglang caps at 64
+	// but answers under the same jev-latest or versioned ids as hosted Jev.
 	models "jev*" "*/jev*" {
 		judgment-questions-max 32
 	}
