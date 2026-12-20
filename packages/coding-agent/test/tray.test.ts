@@ -987,12 +987,21 @@ describe("TrayFeed", () => {
 		);
 	});
 
-	it("keeps transcript actions on agents after the host withdraws the tray", () => {
+	it.each([
+		["the host withdraws the tray", (f: Fixture, feed: TrayFeed) => feed.release()],
+		[
+			"the tray hides its agents",
+			(f: Fixture, feed: TrayFeed) => {
+				f.showAgents = false;
+				feed.refresh();
+			},
+		],
+	])("keeps transcript actions on agents with no cards when %s", (_, withdraw) => {
 		const f = seeded();
 		f.jobs.push(job("Scout"));
 		const { host, tray } = setup(f);
 		tray.feed.refresh();
-		tray.feed.release();
+		withdraw(f, tray.feed);
 		tray.act("tray.open", "Scout");
 		tray.act("tray.stop", "Scout");
 		tray.act("tray.open", "Review");
