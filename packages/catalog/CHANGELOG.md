@@ -6,6 +6,8 @@
 
 - Added `qianfan-token-plan-personal` for Baidu Qianfan personal subscriptions. Choose the personal Token Plan in `/login` and use its subscription key; the existing `qianfan` provider still uses the general API ([#23107](https://github.com/can1357/oh-my-pi/pull/23107) by [@sincerefly](https://github.com/sincerefly))
 
+## [19.8.5] - 2026-12-20
+
 ### Fixed
 
 - Fixed DeepSeek V4 thinking-level mapping on hosts that use the low/high/max effort scale: Medium now runs at `high` instead of `low`, and XHigh runs at `high`. Hosts that publish their own medium or xhigh levels keep them.

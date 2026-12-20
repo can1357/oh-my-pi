@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [19.8.5] - 2026-12-20
+
 ### Fixed
 
 - OpenAI-compatible requests to Qianfan Personal Token Plan and QwenCloud Token Plan require their own credentials and never fall back to `OPENAI_API_KEY` ([#23107](https://github.com/can1357/oh-my-pi/pull/23107) by [@sincerefly](https://github.com/sincerefly))
