@@ -10,6 +10,7 @@ import {
 	TERMINAL_TOOL_RESULT_ABORT_REASON,
 	ThinkingLevel,
 	type ToolCallContext,
+	telemetrySessionId,
 } from "@oh-my-pi/pi-agent-core";
 import {
 	canReplayRemoteCompaction,
@@ -613,11 +614,15 @@ export interface SessionAdvisorsHost {
 /**
  * One advisor's status-line slice: runtime status, whether it has finished
  * reviewing the current yield, its queued or in-flight review backlog, and
- * whether the live runtime is parked at the pause boundary.
+ * whether the live runtime is parked at the pause boundary. `model` names the
+ * live runtime's model by provider and id only, so transport fields such as
+ * credential headers never reach RPC clients or mirrored peers; absent while
+ * no runtime is attached.
  */
 export interface AdvisorStatusOverviewEntry {
 	name: string;
 	status: AdvisorRuntimeStatus;
+	model?: Pick<Model, "provider" | "id">;
 	yielded: boolean;
 	backlog: number;
 	isPaused: boolean;
@@ -1138,6 +1143,7 @@ export class SessionAdvisors {
 		if (telemetry?.agent) {
 			advisor.agent.setTelemetry({
 				...telemetry,
+				sessionId: telemetrySessionId(this.#host.agent.telemetry, primaryProviderSessionId),
 				agent: {
 					...telemetry.agent,
 					id: advisor.slug
@@ -1490,6 +1496,7 @@ export class SessionAdvisors {
 							description: formatModelString(advisorModel),
 						},
 						conversationId: undefined,
+						sessionId: telemetrySessionId(this.#host.agent.telemetry, primaryProviderSessionId),
 					}
 				: undefined;
 			// Mirror the SDK's provider-shaping options (streamFn/onPayload/...,
@@ -3255,10 +3262,18 @@ export class SessionAdvisors {
 		// clear on reset() but #advisorStatuses lags until the next build.
 		const liveStatusBySlug = new Map<
 			string,
-			{ status: AdvisorRuntimeStatus; yielded: boolean; canReview: boolean; backlog: number; isPaused: boolean }
+			{
+				status: AdvisorRuntimeStatus;
+				model: Pick<Model, "provider" | "id">;
+				yielded: boolean;
+				canReview: boolean;
+				backlog: number;
+				isPaused: boolean;
+			}
 		>();
 		for (const a of this.#advisors) {
 			liveStatusBySlug.set(a.slug, {
+				model: { provider: a.model.provider, id: a.model.id },
 				status: a.runtime.quotaExhausted ? "quota_exhausted" : a.runtime.failureNotified ? "error" : "running",
 				backlog: a.runtime.backlog,
 				yielded: a.runtime.yielded,
@@ -3271,6 +3286,7 @@ export class SessionAdvisors {
 			return {
 				name,
 				status: live?.status ?? status,
+				model: live?.model,
 				backlog: live?.backlog ?? 0,
 				isPaused: live?.isPaused ?? false,
 				// The eye only closes after the primary itself has yielded: while it

@@ -38,7 +38,13 @@
 #   APPLE_API_ISSUER_ID          App Store Connect API issuer id (UUID)
 #   APPLE_API_KEY                base64 of the App Store Connect .p8 private key
 #
-# Usage: scripts/ci-macos-sign.sh <path-to-binary>
+# loadable Mach-O dylibs (pi_natives.darwin-*.node) share this script: they
+# are signed like the binary but without entitlements (they apply only to a
+# process's main executable), then notarized the same way, so
+# Gatekeeper accepts them even when a browser-spawned process was the first
+# to unpack them and they inherited com.apple.quarantine (issue #22863).
+#
+# Usage: scripts/ci-macos-sign.sh <path-to-binary-or-native-addon>
 
 set -euo pipefail
 
@@ -96,7 +102,13 @@ curl -fsSL --retry 3 -o "$tarball" \
 echo "$sha  $tarball" | sha256sum -c - >/dev/null
 tar -xzf "$tarball" -C "$WORKDIR" --strip-components=1
 RCODESIGN="$WORKDIR/rcodesign"
-sign=("$RCODESIGN" sign --binary-identifier "$(basename "$BINARY")" --entitlements-xml-file "$ENTITLEMENTS")
+# Native addons (pi_natives.*.node) are loadable Mach-O dylibs: entitlements
+# apply only to a process's main executable, so they are signed without them.
+if [[ "$(basename "$BINARY")" == pi_natives.*.node ]]; then
+	sign=("$RCODESIGN" sign --binary-identifier "$(basename "$BINARY")")
+else
+	sign=("$RCODESIGN" sign --binary-identifier "$(basename "$BINARY")" --entitlements-xml-file "$ENTITLEMENTS")
+fi
 
 if ((!developer_id)); then
 	echo "ci-macos-sign: no APPLE_* credentials; signing ad hoc"
