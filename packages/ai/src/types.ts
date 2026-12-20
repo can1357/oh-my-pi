@@ -677,8 +677,8 @@ export interface StreamOptions {
 	estimatedPromptTokens?: number;
 	signal?: AbortSignal;
 	/**
-	 * OpenAI chat-completions HTTP attempt budget. When set, transient provider
-	 * errors are not replayed above the transport, so retries share this limit.
+	 * HTTP attempt budget for Chat Completions, Responses SSE and Anthropic Messages.
+	 * Set to one when the caller owns transient retries and model fallback.
 	 */
 	maxHttpAttempts?: number;
 	apiKey?: string;
