@@ -1,5 +1,5 @@
-// Stencil Cloud, the omp pass: one subscription serving vendor models over
-// their native wires. The `stencil` auth credential (the `/login` OAuth access
+// Stencil Cloud serves free and omp pass models over their native wires.
+// The `stencil` auth credential (the `/login` OAuth access
 // token or a personal `sk-omp-…` key in STENCIL_API_KEY) is the bearer on
 // every route.
 //
@@ -11,22 +11,33 @@
 // vendor's wire: OpenAI reasoning models refuse tools with reasoning on chat
 // completions, and Claude is served best by Messages.
 provider "stencil" {
-	default-model "google/gemini-4-neon"
+	default-model "deepseek/deepseek-v4.1-flash"
 	env "STENCIL_API_KEY"
 	base-url "https://cloud.stencil.so" {
 		env "STENCIL_CLOUD_URL"
 	}
-	dynamic-models-authoritative #true
+	// The manager adds System One judges only for accounts with a pass.
+	dynamic-models-authoritative #true runners=#true
 	// The roster's `listPrice` is the only list price for the pass; no same-id fills.
 	skip-cross-provider-reference-fills #true
-	// The pass includes every model: costs are list prices, shown struck through.
+	// Pass models show struck-through list prices. Discovery reports the pool per row.
 	pricing-status "included"
 	use-model-names-in-picker #true
 	// The roster's `contextWindow` is what Cloud admits for the pass.
 	context-window-authoritative #true
 	// Cloud serves the delta tunnel at `GET /v1/tunnel` for Messages, Responses
-	// and Chat Completions; `providers.stencilDeltaTunnel` (on by default) decides whether omp uses it.
+	// and Chat Completions; `providers.deltaTunnel` (on by default) decides whether omp uses it.
 	supports-delta-tunnel #true
+	// Cloud forwards each wire to hosts whose strictest image cap is 90 (Claude
+	// on Bedrock, the OpenRouter fallbacks); without a budget the 5-image floor
+	// evicted an early image on every new screenshot and rewrote the cached
+	// prompt from it. Cloud caps request bodies on /v1/{messages,responses,
+	// chat/completions} and the tunnel at 64 MiB; the image budget keeps an
+	// 8 MiB reserve under it, as DeepSeek's rule does.
+	catalog-endpoint-budgets #true
+	image-count-budget 90
+	inline-image-byte-budget 58720256
+	request-body-byte-limit 67108864
 
 	// Public fallback for cold starts; costs mirror Cloud's primary-route list
 	// prices. Live /v1/models replaces the chat roster.
@@ -57,6 +68,14 @@ provider "stencil" {
 			input "text" "image"
 			cost input=0.15 output=0.6 cache-read=0.003 cache-write=0
 			limits context=1048576 max-tokens=384000
+			supports-tools #true
+		}
+		model "meta/muse-glimmer-1.5" name="Muse Glimmer 1.5" api="openai-completions" {
+			reasoning #true
+			input "text" "image"
+			cost input=0 output=0 cache-read=0 cache-write=0
+			// Cloud reports a shared context window, not a separate output cap.
+			limits context=1048576
 			supports-tools #true
 		}
 		model "anthropic/claude-opus-5-5" name="Claude Opus 5.5" api="anthropic-messages" base-url="https://cloud.stencil.so" {
@@ -158,6 +177,34 @@ provider "stencil" {
 			limits context=32000 max-tokens=28800
 			supports-tools #false
 		}
+	}
+
+	// GPT reasoning summaries come back sparse under `"auto"` (GPT-6.3 Astra at
+	// max effort: 242 chars over 8.8k reasoning tokens, and often none across a
+	// whole turn's reasoning items); `"detailed"` asks for the fuller summary
+	// (529 chars over 12.8k). Cloud forwards `reasoning.summary` unchanged.
+	on-api "openai-responses" {
+		reasoning-summary-default "detailed"
+	}
+
+	// SGLang serves Glimmer on Chat Completions. The template accepts exactly
+	// these four efforts; omitting effort selects xhigh, not off.
+	// https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B/blob/main/chat_template.jinja
+	models "meta/muse-glimmer-1.5" {
+		pricing-status "free"
+		thinking-mode "effort"
+		thinking-efforts "low" "medium" "high" "xhigh"
+		thinking-default-level "xhigh"
+		thinking-requires-effort #true
+		thinking-format "openai"
+		supports-reasoning-effort #true
+		reasoning-disable-mode "lowest-effort"
+		reasoning-effort-map {
+			minimal "low"
+			max "xhigh"
+		}
+		reasoning-content-field "reasoning_content"
+		max-tokens-field "max_tokens"
 	}
 
 	models "jev-*" {
