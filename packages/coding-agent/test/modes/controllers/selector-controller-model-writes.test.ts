@@ -4,8 +4,11 @@ import { Agent } from "@oh-my-pi/pi-agent-core";
 import { Effort, type Model } from "@oh-my-pi/pi-ai";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import * as autoThinkingClassifier from "@oh-my-pi/pi-coding-agent/auto-thinking/classifier";
+import { parseArgs } from "@oh-my-pi/pi-coding-agent/cli/args";
+import { defaultSessionModelPreset } from "@oh-my-pi/pi-coding-agent/config/model-presets";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { formatModelStringWithRouting, parseModelPattern } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
+import { cfgModelRoleStorage } from "@oh-my-pi/pi-coding-agent/config/model-settings";
 import { type RawSettings, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { SelectorController } from "@oh-my-pi/pi-coding-agent/modes/controllers/selector-controller";
 import { SecretObfuscator } from "@oh-my-pi/pi-coding-agent/secrets";
@@ -235,37 +238,115 @@ describe("SelectorController model selector writes", () => {
 		expect(showError).not.toHaveBeenCalled();
 	});
 
-	it("saves only the edited fallback chain, never the chains a --config overlay supplies", async () => {
+	it.each(["fallback chain", "preset"] as const)("saves only the edited %s, not unrelated config", async edit => {
 		const overlayPath = tempDir.join("overlay.yml");
 		await Bun.write(overlayPath, YAML.stringify({ retry: { fallbackChains: { smol: ["overlay/cheap"] } } }));
-		const settings = await projectSettings(undefined, [overlayPath]);
+		const smol = "anthropic/claude-opus-4-5";
+		const project = edit === "preset" ? { modelRoleStorage: "session", modelRoles: { smol } } : undefined;
+		const settings = await projectSettings(project, [overlayPath]);
 		const { controller, showError } = start(settings, model("claude-sonnet-4-5"));
-
-		openModelHub(controller).onFallbackChainChange?.("slow", ["user/slow-fallback"]);
+		const hub = openModelHub(controller);
+		if (edit === "fallback chain") {
+			hub.onFallbackChainChange?.("slow", ["user/slow-fallback"]);
+		} else {
+			// No active preset: saving must capture the clear, not just the remaining assigned roles.
+			await hub.onUnassign("smol");
+			expect(settings.getModelRole("smol")).toBeUndefined();
+			hub.onSavePreset?.("mine");
+		}
 		await settings.flush();
 
 		expect(showError).not.toHaveBeenCalled();
 		const saved = YAML.parse(await Bun.file(tempDir.join("agent", "config.yml")).text()) as RawSettings;
-		expect(saved).toEqual({ retry: { fallbackChains: { slow: ["user/slow-fallback"] } } });
+		if (edit === "fallback chain") {
+			expect(saved).toEqual({ retry: { fallbackChains: { slow: ["user/slow-fallback"] } } });
+		} else {
+			expect(saved).toMatchObject({ modelPresets: { mine: { modelRoles: { smol: null } } } });
+			expect(await session!.newSession()).toBe(true);
+			expect(settings.getModelRole("smol")).toBe(smol);
+			await hub.onSwitchPreset?.("mine");
+			expect(settings.getModelRole("smol")).toBeUndefined();
+			expect(showError).not.toHaveBeenCalled();
+		}
 	});
 
-	// The session moved off the configured default earlier (an in-session pick); the hub shows the
-	// project default as assigned, so picking it sends unassign. A stale settings-derived scope is ignored.
-	it.each([false, true])(
-		"switches the session to the project default when its already-assigned chip is picked (stale scope: %p)",
-		async staleScope => {
-			const settings = await projectSettings({ modelRoles: { default: "anthropic/claude-opus-4-5" } });
-			const sonnet = model("claude-sonnet-4-5");
+	it.each([
+		{ scenario: "project default", staleScope: false },
+		{ scenario: "project default with stale scope", staleScope: true },
+		{ scenario: "session on startup preset", named: true },
+		{ scenario: "session changing storage to global", named: false },
+	] as const)("applies /models edits at the correct scope: $scenario", async row => {
+		const sonnet = model("claude-sonnet-4-5");
+		const opus = model("claude-opus-4-5");
+		const defaultRole = `anthropic/${opus.id}`;
+		if ("staleScope" in row) {
+			// Picking the already-assigned chip sends unassign even when the live model moved elsewhere.
+			const settings = await projectSettings({ modelRoles: { default: defaultRole } });
 			const { controller, showError } = start(
 				settings,
 				sonnet,
-				staleScope ? { scopedModels: [{ model: sonnet }], scopedModelsFromSettings: true } : undefined,
+				row.staleScope ? { scopedModels: [{ model: sonnet }], scopedModelsFromSettings: true } : undefined,
 			);
 			await openModelHub(controller).onUnassign("default");
 			expect(showError).not.toHaveBeenCalled();
-			expect(session?.model?.id).toBe("claude-opus-4-5");
-		},
-	);
+			expect(session?.model?.id).toBe(opus.id);
+			return;
+		}
+
+		const { named } = row;
+		const modelRoles = {
+			default: named ? "anthropic/claude-sonnet-4-6:medium" : `${defaultRole}:low`,
+			smol: defaultRole,
+		};
+		const configPath = tempDir.join("agent", "config.yml");
+		const config = YAML.stringify({
+			modelRoleStorage: "session",
+			modelRoles,
+			...(named && {
+				modelPreset: "work",
+				modelPresets: {
+					work: { modelRoles: { default: defaultRole, smol: defaultRole }, defaultThinkingLevel: "low" },
+				},
+			}),
+		});
+		await Bun.write(configPath, config);
+		const settings = await projectSettings();
+		settings.setSessionModelPreset(defaultSessionModelPreset(settings));
+		const launch = "anthropic/claude-sonnet-4-6";
+		settings.overrideModelRoles({ smol: parseArgs(["--smol", launch]).smol });
+		const { controller, showError } = start(settings, opus);
+		const hub = openModelHub(controller);
+		const picked = `anthropic/${sonnet.id}`;
+		await hub.onAssign(sonnet, "smol", undefined, picked);
+		expect(settings.getModelRole("smol")).toBe(picked);
+		if (named) {
+			await hub.onUnassign("smol");
+			expect(settings.getModelRole("smol")).toBeUndefined();
+		}
+		await hub.onAssign(sonnet, "default", Effort.High, picked);
+		expect(session!.model?.id).toBe(sonnet.id);
+		expect(session!.thinkingLevel).toBe(Effort.High);
+		expect(showError).not.toHaveBeenCalled();
+		await settings.flush();
+		expect(await Bun.file(configPath).text()).toBe(config);
+
+		if (!named) cfgModelRoleStorage.set(settings, "global");
+		expect(await session!.newSession()).toBe(true);
+		// The role edits stay with the transcript they were made in; the launch flag is back.
+		expect(settings.getModelRole("smol")).toBe(launch);
+		expect(settings.getModelRole("default")).toBe(named ? defaultRole : modelRoles.default);
+		// Session storage starts the new transcript fresh; global storage keeps the live model.
+		expect(session!.model?.id).toBe(named ? opus.id : sonnet.id);
+		expect(session!.thinkingLevel).toBe(named ? Effort.Low : Effort.High);
+		await settings.flush();
+		const after = await Bun.file(configPath).text();
+		if (named) {
+			expect(session!.sessionManager.getModelPreset()).toEqual({ preset: "work" });
+			expect(after).toBe(config);
+		} else {
+			expect(YAML.parse(after)).toEqual({ modelRoleStorage: "global", modelRoles });
+		}
+	});
 
 	it.each(["explicit", "settings"] as const)("keeps the live model on a disallowed %s-scope default", async scope => {
 		authStorage.keys.setRuntime("openrouter", "test-key");

@@ -28,13 +28,11 @@ import {
 	formatModelPresetSwitch,
 	roleModelCandidates,
 	saveSessionModelPreset,
-	sessionModelPresetInEffect,
 	unsavedModelPresetWarning,
 } from "../../config/model-presets";
 import { resolveAdvisorRoleSelection, resolveModelOverride, resolveModelRoleValue } from "../../config/model-resolver";
 import { routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import { formatModelSelectorValue } from "../../config/model-selector";
-import { getRoleInfo } from "../../config/model-roles";
 import type { ModelSpeed } from "../../config/service-tier";
 import { configuredProviderIconValue, saveProviderIcon } from "../../config/provider-icons";
 import { settings } from "../../config/settings";
@@ -188,7 +186,7 @@ import {
 
 import { cfgAdvisorSyncBacklog } from "../../advisor/settings";
 import { cfgBranchSummaryEnabled } from "../../session/context-settings";
-import { cfgCycleOrder, cfgDisabledProviders, cfgModelRoleStorage } from "../../config/model-settings";
+import { cfgCycleOrder, cfgDisabledProviders } from "../../config/model-settings";
 import { cfgDefaultThinkingLevel, cfgRetryFallbackChains, cfgSessionWorktreeScope } from "../../session/settings";
 import { cfgTreeFilterMode } from "../settings";
 import { cfgTaskAgentModelOverrides } from "../../task/settings";
@@ -918,8 +916,8 @@ export class SelectorController {
 
 	/**
 	 * Open a model selector. A focused subagent always gets the session-only
-	 * picker: the hub assigns persistent roles, which configure the main session
-	 * and future spawns rather than the agent being viewed.
+	 * picker: the hub assigns roles for the main session and future spawns,
+	 * not the agent being viewed.
 	 */
 	showModelSelector(options?: { temporaryOnly?: boolean }): void {
 		if (options?.temporaryOnly || this.ctx.focusedAgentId) {
@@ -1152,11 +1150,16 @@ export class SelectorController {
 			menu.handle?.close();
 		};
 		let hub: ModelHubState | undefined;
+		const source = createModelBrowserSource(this.ctx.settings, model => this.ctx.session.effectiveServiceTier(model));
+		const roleLabel = (role: string): string => {
+			const info = source.getRoleInfo(role);
+			return info.tag ?? info.name;
+		};
 		const callbacks: ModelHubProps["callbacks"] = {
 			onAssign: async (model, role, thinkingLevel, selector, scope?: ModelRoleSelectionScope) => {
 				const releaseDefaultMutation = role === "default" ? await this.#acquireDefaultRoleMutation() : undefined;
-				const configuredStorage = cfgModelRoleStorage.get(this.ctx.settings);
-				const targetScope = configuredStorage === "project" ? (scope ?? "project") : "global";
+				const configuredStorage = source.modelRoleStorage;
+				const targetScope = configuredStorage === "project" ? (scope ?? "project") : configuredStorage;
 				const selectorValue = selector ?? `${model.provider}/${model.id}`;
 				const scopeLabel =
 					configuredStorage === "project" ? `${targetScope === "project" ? "Project" : "Global"} ` : "";
@@ -1164,10 +1167,8 @@ export class SelectorController {
 				const isAuto = thinkingLevel === AUTO_THINKING;
 				const concreteThinking = isAuto || thinkingLevel === undefined ? undefined : thinkingLevel;
 				try {
-					if (sessionModelPresetInEffect(this.ctx.settings)) {
-						// A session on a model preset keeps the edit to itself until `/modelpreset save`
-						// writes it back. An `auto` pick stays on the role's selector, so it never
-						// reaches the shared `defaultThinkingLevel`.
+					if (targetScope === "session") {
+						// Keep `:auto` on the session selector, never in shared `defaultThinkingLevel`.
 						if (role === "default") {
 							const { switched } = await this.ctx.session.setModel(model, role, {
 								selector,
@@ -1183,9 +1184,8 @@ export class SelectorController {
 							role,
 							formatModelSelectorValue(selectorValue, thinkingLevel),
 						);
-						const roleInfo = getRoleInfo(role, settings);
 						this.ctx.showStatus(
-							`${roleInfo?.tag ?? roleInfo?.name ?? role} model: ${selector ?? model.id} (this session)`,
+							`${roleLabel(role)} model: ${selector ?? model.id} (this session)`,
 							feedback.state,
 						);
 						return true;
@@ -1243,11 +1243,7 @@ export class SelectorController {
 						} else {
 							this.ctx.settings.setModelRole(role, modelRoleValue);
 						}
-						const roleInfo = getRoleInfo(role, settings);
-						this.ctx.showStatus(
-							`${scopeLabel}${roleInfo?.tag ?? roleInfo?.name ?? role} model: ${selector ?? model.id}`,
-							feedback.state,
-						);
+						this.ctx.showStatus(`${scopeLabel}${roleLabel(role)} model: ${selector ?? model.id}`, feedback.state);
 					}
 					return true;
 				} catch (error) {
@@ -1260,17 +1256,14 @@ export class SelectorController {
 			},
 			onUnassign: async (role, scope?: ModelRoleSelectionScope) => {
 				const releaseDefaultMutation = role === "default" ? await this.#acquireDefaultRoleMutation() : undefined;
-				const configuredStorage = cfgModelRoleStorage.get(this.ctx.settings);
-				const targetScope = configuredStorage === "project" ? (scope ?? "project") : "global";
+				const configuredStorage = source.modelRoleStorage;
+				const targetScope = configuredStorage === "project" ? (scope ?? "project") : configuredStorage;
 				const scopeLabel =
 					configuredStorage === "project" ? `${targetScope === "project" ? "Project" : "Global"} ` : "";
 				try {
-					if (editSessionModelRole(this.ctx.settings, this.ctx.session, role, undefined)) {
-						const roleInfo = getRoleInfo(role, settings);
-						this.ctx.showStatus(
-							`${roleInfo?.tag ?? roleInfo?.name ?? role} role cleared (this session)`,
-							feedback.state,
-						);
+					if (targetScope === "session") {
+						editSessionModelRole(this.ctx.settings, this.ctx.session, role, undefined);
+						this.ctx.showStatus(`${roleLabel(role)} role cleared (this session)`, feedback.state);
 						return;
 					}
 					const previousEffectiveRoleValue =
@@ -1280,9 +1273,8 @@ export class SelectorController {
 					} else {
 						this.ctx.settings.setModelRole(role, undefined);
 					}
-					const roleInfo = getRoleInfo(role, settings);
 					this.ctx.showStatus(
-						`${scopeLabel}${roleInfo?.tag ?? roleInfo?.name ?? role} role cleared — auto-selection applies`,
+						`${scopeLabel}${roleLabel(role)} role cleared — auto-selection applies`,
 						feedback.state,
 					);
 					// Clearing either persisted scope can also remove a captured
@@ -1343,11 +1335,9 @@ export class SelectorController {
 			onFallbackChainChange: (role, chain) => {
 				try {
 					cfgRetryFallbackChains.setEntry(this.ctx.settings, role, chain.length > 0 ? chain : undefined);
-					const roleInfo = getRoleInfo(role, settings);
+					const label = roleLabel(role);
 					this.ctx.showStatus(
-						chain.length > 0
-							? `${roleInfo?.tag ?? roleInfo?.name ?? role} fallbacks: ${chain.join(" → ")}`
-							: `${roleInfo?.tag ?? roleInfo?.name ?? role} fallbacks cleared`,
+						chain.length > 0 ? `${label} fallbacks: ${chain.join(" → ")}` : `${label} fallbacks cleared`,
 						feedback.state,
 					);
 				} catch (error) {
@@ -1446,17 +1436,16 @@ export class SelectorController {
 			menu,
 			() =>
 				ModelHub({
-					source: createModelBrowserSource(this.ctx.settings, model =>
-						this.ctx.session.effectiveServiceTier(model),
-					),
+					source,
 					registry: this.ctx.session.modelRegistry,
 					scopedModels: this.ctx.session.scopedModels,
 					callbacks,
 					options: {
 						initialProviderId: hubOptions.initialProviderId,
-						currentSelector: this.ctx.session.model
-							? `${this.ctx.session.model.provider}/${this.ctx.session.model.id}`
-							: undefined,
+						currentSelector: () => {
+							const model = this.ctx.session.model;
+							return model ? `${model.provider}/${model.id}` : undefined;
+						},
 					},
 					terminalRows: () => size().rows,
 					terminalColumns: () => size().columns,
