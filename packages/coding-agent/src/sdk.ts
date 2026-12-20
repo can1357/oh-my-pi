@@ -540,6 +540,7 @@ import { SessionSecrets } from "./secrets/session-secrets";
 import { cfgSecretsEnabled, isSecretsPasteEnabled, isSecretsScannerEnabled } from "./secrets/settings";
 import { SecretWireNumbers, SecretWireRequest } from "./secrets/wire-aliases";
 import {
+	cfgSnapcompactArchiveRecall,
 	cfgSnapcompactShape,
 	cfgSnapcompactSystemPrompt,
 	cfgSnapcompactToolResults,
@@ -2592,7 +2593,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		sessionManager.appendMessage(interruptedTurnAbort);
 		existingBranch = logger.time("getRecoveredSessionBranch", () => sessionManager.getBranch());
 	}
-	let existingSession = logger.time("loadSessionContext", () => sessionManager.buildSessionContext());
+	const snapcompactArchiveRecall = cfgSnapcompactArchiveRecall.get(settings);
+	const loadSessionContext = () => sessionManager.buildSessionContext({ snapcompactArchiveRecall });
+	let existingSession = logger.time("loadSessionContext", loadSessionContext);
 	await secrets.load(existingBranch, options.inheritedNamedSecrets);
 	const hasExistingSession = existingBranch.length > 0;
 	// The host session's model preset decides its role models before any of them resolve.
@@ -4333,7 +4336,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				for (const result of createInterruptedToolResults(existingBranch)) sessionManager.appendMessage(result);
 				sessionManager.appendMessage(selectedModelAbort);
 				existingBranch = logger.time("getRecoveredUserTailBranch", () => sessionManager.getBranch());
-				existingSession = logger.time("loadRecoveredUserTailContext", () => sessionManager.buildSessionContext());
+				existingSession = logger.time("loadRecoveredUserTailContext", loadSessionContext);
 			}
 		}
 
@@ -5977,7 +5980,11 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				frameBudget === DEFAULT_FRAME_DATA_BYTES_BUDGET &&
 				getReadableCompactionEntry(branch, model) === getReadableCompactionEntry(branch, undefined)
 					? existingSession
-					: sessionManager.buildSessionContext({ maxFrameDataBytes: frameBudget, model });
+					: sessionManager.buildSessionContext({
+							maxFrameDataBytes: frameBudget,
+							model,
+							snapcompactArchiveRecall,
+						});
 			agent.replaceMessages(restored.messages);
 			// Only an explicit role alias re-owns a resumed branch; any other explicit model
 			// (subagent revival, SDK callers) keeps the role its history recorded.

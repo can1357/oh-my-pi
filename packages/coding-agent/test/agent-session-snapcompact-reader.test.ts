@@ -9,6 +9,7 @@ import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { setRuntimeProviderRule } from "@oh-my-pi/pi-catalog/compat/cascade";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { cfgSnapcompactArchiveRecall } from "@oh-my-pi/pi-coding-agent/session/context-settings";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { getAgentDir, setAgentDir } from "@oh-my-pi/pi-utils";
@@ -186,6 +187,37 @@ async function setup(
 }
 
 describe("snapcompact archive read by another model", () => {
+	it("leaves existing archives unchanged unless recall is enabled, then sends one cue after the pages", async () => {
+		const reader = await setup(gpt);
+		const link = "history://current/archive";
+		await turn(reader, undefined, { frames: "original", absent: [link] });
+		cfgSnapcompactArchiveRecall.override(reader.session.settings, true);
+		reader.session.agent.replaceMessages(reader.session.buildDisplaySessionContext().messages);
+		for (const input of ["Continue.", "Check the earlier decision."]) {
+			await reader.session.prompt(input);
+			const sent = reader.mock.calls.at(-1)!.context.messages;
+			const blocks = sent.flatMap(message => {
+				if (message.role !== "user") return [];
+				return typeof message.content === "string"
+					? [{ type: "text" as const, text: message.content }]
+					: message.content;
+			});
+			const lastPage = blocks.findLastIndex(block => block.type === "image");
+			const cue = blocks.findIndex(block => block.type === "text" && block.text.includes(link));
+			expect(lastPage).toBeGreaterThanOrEqual(0);
+			expect(cue).toBeGreaterThan(lastPage);
+			expect(blocks.findIndex(block => block.type === "text" && block.text.includes("Kept turn."))).toBeGreaterThan(
+				cue,
+			);
+			expect(blocks.filter(block => block.type === "text" && block.text.includes(link))).toHaveLength(1);
+		}
+		await turn(reader, claude, { ...VARIANT, contains: [link] });
+		cfgSnapcompactArchiveRecall.override(reader.session.settings, false);
+		reader.session.agent.replaceMessages(reader.session.buildDisplaySessionContext().messages);
+		expect(await sideRequestText(reader.session)).not.toContain(link);
+		expectOriginalIntact(reader);
+	});
+
 	const originalAgentDir = getAgentDir();
 	beforeEach(() => setAgentDir(harness.harnessDir().join("agent")));
 	afterEach(async () => {

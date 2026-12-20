@@ -272,6 +272,8 @@ export interface BuildSessionContextOptions {
 	 * A compaction that saved {@link RETAINED_PROMPT_BUDGET_KEY} keeps at most that many.
 	 */
 	retainedMessageTokenBudget?: number;
+	/** Include the archive lookup cue in Snapcompact model replay, never in the saved summary. */
+	snapcompactArchiveRecall?: boolean;
 }
 
 /**
@@ -415,6 +417,20 @@ export function getOpenAiRemoteCompactionPayload(
 		provider: candidate.provider,
 		items: candidate.replacementHistory,
 	};
+}
+
+/**
+ * Exclusive end of a native snapshot. Without an explicit anchor it covers everything before
+ * the commit. A named anchor must belong to this branch and precede the commit.
+ */
+export function compactionSnapshotEnd(
+	path: readonly SessionEntry[],
+	compactionIdx: number,
+	throughEntryId: string | undefined,
+): number | undefined {
+	if (throughEntryId === undefined) return compactionIdx;
+	const snapshotIdx = path.findIndex(entry => entry.id === throughEntryId);
+	return snapshotIdx >= 0 && snapshotIdx < compactionIdx ? snapshotIdx + 1 : undefined;
 }
 
 /** Session entries that replay as transcript messages: persisted messages and custom messages. */
@@ -795,19 +811,14 @@ export function buildBranchContext(
 		const firstKeptIdx = path.findIndex(
 			(entry, index) => index < compactionIdx && entry.id === compaction.firstKeptEntryId,
 		);
-		const snapshotIdx = compaction.providerReplayThroughEntryId
-			? path.findIndex(entry => entry.id === compaction.providerReplayThroughEntryId)
-			: -1;
 		// Remote replacement items take the place of raw kept turns for the
 		// provider, but never for the display transcript.
 		const replaced = remoteReplacementHistory !== undefined && !options?.transcript;
 		const retainedStart =
 			!replaced && firstKeptIdx >= 0
 				? firstKeptIdx
-				: (replaced || (anthropicPayload && compaction.firstKeptEntryId === "")) &&
-					  snapshotIdx >= 0 &&
-					  snapshotIdx < compactionIdx
-					? snapshotIdx + 1
+				: replaced || (anthropicPayload && compaction.firstKeptEntryId === "")
+					? (compactionSnapshotEnd(path, compactionIdx, compaction.providerReplayThroughEntryId) ?? compactionIdx)
 					: compactionIdx;
 		let historyRewriteAt: number | undefined;
 		if (anthropicPayload !== undefined) {
@@ -856,6 +867,9 @@ export function buildBranchContext(
 				historyRewriteAt,
 			},
 		);
+		if (!options?.transcript && options?.snapcompactArchiveRecall && compaction.method === "snapcompact") {
+			compactionSummaryMsg.snapcompactArchiveRecall = true;
+		}
 		// A live-ended notice paired with a kept prompt belongs to the tail,
 		// not to the summarized prefix. Rebuild the converter state at the cut
 		// so that the kept answer (including signed thinking) replays unchanged.

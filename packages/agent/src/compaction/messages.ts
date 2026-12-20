@@ -52,6 +52,8 @@ export interface CompactionSummaryMessage {
 	role: "compactionSummary";
 	/** Runtime replay state: a spoken delegation was still open at the retained-history boundary. */
 	liveVoiceOpen?: true;
+	/** Runtime-only opt-in, preserved when a reader swaps the archive for another view. */
+	snapcompactArchiveRecall?: true;
 	summary: string;
 	shortSummary?: string;
 	tokensBefore: number;
