@@ -4139,7 +4139,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		const runner = this.collabGuest ? undefined : this.session.extensionRunner;
 		const view = this.viewSession;
 		const child = view === this.session ? undefined : view.sessionManager.getSessionId();
-		return this.#presenter.setPresenters(runner?.getTranscriptPresenters(child) ?? []);
+		return this.#presenter.setPresenters(runner?.getTranscriptPresenters(child !== undefined) ?? [], child);
 	}
 
 	#syncTranscriptPresenters(): void {

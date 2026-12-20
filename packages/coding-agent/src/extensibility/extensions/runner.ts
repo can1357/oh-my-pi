@@ -1756,12 +1756,12 @@ export class ExtensionRunner {
 	 * (see `readTranscriptPresentation`), or `"full"` when it throws or answers something else,
 	 * reporting its first such failure through {@link emitError}.
 	 */
-	getTranscriptPresenters(subagentSessionId?: string): TranscriptPresenter[] {
+	getTranscriptPresenters(focusedSubagent = false): TranscriptPresenter[] {
 		if (!this.settings || !cfgExtensionTranscriptPresenters.get(this.settings)) return [];
 		const presenters: TranscriptPresenter[] = [];
 		for (const ext of this.#drawingExtensions()) {
 			for (const { present: presenter, focusedSubagents } of ext.transcriptPresenters) {
-				if (subagentSessionId !== undefined && !focusedSubagents) continue;
+				if (focusedSubagent && !focusedSubagents) continue;
 				let guarded = this.#guardedPresenters.get(presenter);
 				if (!guarded) {
 					let reported = false;
@@ -1791,8 +1791,7 @@ export class ExtensionRunner {
 					};
 					this.#guardedPresenters.set(presenter, guarded);
 				}
-				const draw = guarded;
-				presenters.push(subagentSessionId === undefined ? draw : block => draw(block, subagentSessionId));
+				presenters.push(guarded);
 			}
 		}
 		return presenters;
