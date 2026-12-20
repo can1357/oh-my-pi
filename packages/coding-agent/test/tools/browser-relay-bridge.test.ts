@@ -1448,6 +1448,18 @@ describe("RelayBridge page-session target lifecycle", () => {
 		expect(ext.rpcs("activateTab")).toHaveLength(0);
 		expect(ext.rpcs("removeTab")).toHaveLength(0);
 	});
+
+	it("answers a page session's bringToFront by selecting the tab, never letting Chrome focus its window", async () => {
+		const { bridge, ext } = relay([tab({ tabId: 1 })]);
+		const [cdp, connId, sessionId] = await openPage(bridge, ext, 1);
+		const sent = ext.rpcs("send").length;
+		const id = sendCdp(bridge, connId, { sessionId, method: "Page.bringToFront", params: {} });
+		await ack(bridge, ext, "activateTab");
+
+		expect(ext.rpcs("send").slice(sent)).toHaveLength(0);
+		expect(ext.rpcs("activateTab").map(rpc => rpc.tabId)).toEqual([1]);
+		expect(cdp.reply(id)).toMatchObject({ sessionId, result: {} });
+	});
 });
 
 describe("RelayBridge auto-attach gating", () => {
