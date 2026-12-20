@@ -156,29 +156,33 @@ describe("model presets", () => {
 		});
 	}
 
-	it("switching puts the session on the preset over config roles and makes it the default for new sessions, leaving modelRoles alone", async () => {
-		const settings = isolated({ default: OPUS, plan: SONNET_46 });
-		cfgDefaultThinkingLevel.set(settings, Effort.Low);
-		saveModelPreset(settings, "p");
+	it.each(["global", "session"] as const)(
+		"switching in %s storage applies the preset live without overwriting configured roles or effort",
+		async storage => {
+			const settings = isolated({ default: OPUS, plan: SONNET_46 }, { modelRoleStorage: storage });
+			cfgDefaultThinkingLevel.set(settings, Effort.Low);
+			saveModelPreset(settings, "p");
 
-		settings.setModelRole("default", SONNET);
-		settings.setModelRole("plan", undefined);
-		settings.setModelRole("smol", SONNET_46);
-		cfgDefaultThinkingLevel.set(settings, Effort.High);
-		const { session, result } = await applyPreset(settings);
+			settings.setModelRole("default", SONNET);
+			settings.setModelRole("plan", undefined);
+			settings.setModelRole("smol", SONNET_46);
+			cfgDefaultThinkingLevel.set(settings, Effort.High);
+			const { session, result } = await applyPreset(settings);
 
-		expect(result.kind).toBe("switched");
-		// `smol` is a role the preset leaves out: config still decides it.
-		expect({ ...settings.getModelRoles() }).toEqual({ default: OPUS, plan: SONNET_46, smol: SONNET_46 });
-		expect(session.model?.id).toBe("claude-opus-4-5");
-		// setModel alone keeps the previous `high`; the preset's `low` must win.
-		expect(session.thinkingLevel).toBe(Effort.Low);
-		expect(cfgDefaultThinkingLevel.get(settings)).toBe(Effort.Low);
-		expect(session.sessionManager.getModelPreset()).toEqual({ preset: "p" });
-		expect(cfgModelPreset.get(settings)).toBe("p");
-		expect(settings.getGlobalModelRole("default")).toBe(SONNET);
-		expect(settings.getGlobalModelRole("smol")).toBe(SONNET_46);
-	});
+			expect(result.kind).toBe("switched");
+			// `smol` is a role the preset leaves out: config still decides it.
+			expect({ ...settings.getModelRoles() }).toEqual({ default: OPUS, plan: SONNET_46, smol: SONNET_46 });
+			expect(session.model?.id).toBe("claude-opus-4-5");
+			// setModel alone keeps the previous `high`; the preset's `low` must win.
+			expect(session.thinkingLevel).toBe(Effort.Low);
+			expect(cfgDefaultThinkingLevel.get(settings)).toBe(Effort.Low);
+			expect(session.sessionManager.getModelPreset()).toEqual({ preset: "p" });
+			expect(cfgModelPreset.get(settings)).toBe(storage === "global" ? "p" : undefined);
+			expect(settings.getGlobalModelRole("default")).toBe(SONNET);
+			expect(settings.getGlobalModelRole("smol")).toBe(SONNET_46);
+			expect(settings.getGlobalSettings().defaultThinkingLevel).toBe(Effort.High);
+		},
+	);
 
 	it("a session follows edits to its preset under its own role edits; saving writes them back, a cleared role as null", async () => {
 		const settings = isolated({ default: SONNET, task: SONNET_46 });
@@ -188,7 +192,7 @@ describe("model presets", () => {
 		expect(findActiveModelPreset(settings)).toBe("p");
 
 		// Clearing `task` unsets it for this session even though config assigns it; preset edits still reach `default`.
-		expect(editSessionModelRole(settings, session, "task", undefined)).toBe(true);
+		editSessionModelRole(settings, session, "task", undefined);
 		cfgModelPresets.setEntry(settings, "p", { modelRoles: { default: SONNET_46, smol: SONNET_46 } });
 		expect({ ...settings.getModelRoles() }).toEqual({ default: SONNET_46, smol: SONNET_46 });
 		expect(findActiveModelPreset(settings)).toBeUndefined();
@@ -231,7 +235,7 @@ describe("model presets", () => {
 		expect(overlay.getModelRole("review")).toBe(SONNET_46);
 		expect(overlay.grantAuthority().getModelRole("review")).toBeUndefined();
 
-		expect(editSessionModelRole(settings, session, "smol", SONNET)).toBe(true);
+		editSessionModelRole(settings, session, "smol", SONNET);
 		expect(settings.getModelRole("review")).toBe(SONNET_46);
 		expect(settings.grantAuthority().getModelRole("review")).toBeUndefined();
 		expect(settings.grantAuthority().getModelRole("smol")).toBe(SONNET);
@@ -326,8 +330,8 @@ describe("model presets", () => {
 		settings.setSessionModelPreset({ preset: "p" });
 		settings.overrideModelRoles({ smol: SONNET_46, slow: SONNET_46 });
 
-		expect(editSessionModelRole(settings, session, "smol", SONNET)).toBe(true);
-		expect(editSessionModelRole(settings, session, "slow", undefined)).toBe(true);
+		editSessionModelRole(settings, session, "smol", SONNET);
+		editSessionModelRole(settings, session, "slow", undefined);
 		settings.overrideModelRoles({ plan: SONNET_46 });
 
 		expect({ ...settings.getModelRoles() }).toEqual({ default: OPUS, smol: SONNET, plan: SONNET_46 });
@@ -401,7 +405,7 @@ describe("model presets", () => {
 		expect((await settings.cloneForCwd(process.cwd())).getModelRole("default")).toBe(OPUS);
 	});
 
-	it("resuming a session restores its own preset; one recorded before presets keeps the live one", async () => {
+	it("resuming restores the recorded preset or the configured startup preset, not the previous session's", async () => {
 		const dir = TempDir.createSync("pi-model-presets-resume-");
 		tempDirs.push(dir);
 		const sessionDir = path.join(dir.path(), "sessions");
@@ -417,9 +421,10 @@ describe("model presets", () => {
 		};
 		const opusFile = await writeSession({ preset: "opus" });
 		const legacyFile = await writeSession();
-		const settings = isolated();
+		const settings = isolated(undefined, { modelRoleStorage: "session" });
 		cfgModelPresets.setEntry(settings, "opus", { modelRoles: { default: OPUS } });
 		cfgModelPresets.setEntry(settings, "other", { modelRoles: { default: SONNET_46 } });
+		cfgModelPreset.set(settings, "other");
 		const session = createSession(
 			settings,
 			SONNET,
@@ -432,8 +437,87 @@ describe("model presets", () => {
 		expect(await session.switchSession(opusFile)).toBe(true);
 		expect({ ...settings.getModelRoles() }).toEqual({ default: OPUS });
 		expect(await session.switchSession(legacyFile)).toBe(true);
-		expect({ ...settings.getModelRoles() }).toEqual({ default: OPUS });
+		expect({ ...settings.getModelRoles() }).toEqual({ default: SONNET_46 });
+		expect(session.sessionManager.getModelPreset()).toEqual({ preset: "other" });
+	});
+
+	it("with global storage, a resume of a session recorded before presets keeps the live preset but not role edits made on none", async () => {
+		const dir = TempDir.createSync("pi-model-presets-global-resume-");
+		tempDirs.push(dir);
+		const sessionDir = path.join(dir.path(), "sessions");
+		const writeSession = async () => {
+			const manager = SessionManager.create(dir.path(), sessionDir);
+			manager.appendMessage({ role: "user", content: "hi", timestamp: Date.now() });
+			await manager.ensureOnDisk();
+			const file = manager.getSessionFile();
+			if (!file) throw new Error("Expected a session file");
+			await manager.close();
+			return file;
+		};
+		const legacyFile = await writeSession();
+		const otherLegacyFile = await writeSession();
+		const settings = isolated({ default: SONNET, smol: SONNET });
+		cfgModelPresets.setEntry(settings, "opus", { modelRoles: { default: OPUS } });
+		const session = createSession(
+			settings,
+			SONNET,
+			Effort.High,
+			undefined,
+			SessionManager.create(dir.path(), sessionDir),
+		);
+		expect((await applyModelPreset(settings, session, "opus")).kind).toBe("switched");
+
+		expect(await session.switchSession(legacyFile)).toBe(true);
+		expect(settings.getModelRole("default")).toBe(OPUS);
 		expect(session.sessionManager.getModelPreset()).toEqual({ preset: "opus" });
+
+		// Edits made on no preset (session storage, since switched off) never ride into another transcript.
+		session.setModelPreset({ roles: { smol: SONNET_46 } });
+		expect(settings.getModelRole("smol")).toBe(SONNET_46);
+		expect(await session.switchSession(otherLegacyFile)).toBe(true);
+		expect(settings.sessionModelPreset).toBeUndefined();
+		expect(settings.getModelRole("smol")).toBe(SONNET);
+	});
+
+	it("with session storage, role edits on no preset stay with their transcript and /new starts from the launch flags", async () => {
+		const dir = TempDir.createSync("pi-model-presets-session-edits-");
+		tempDirs.push(dir);
+		const settings = isolated({ default: SONNET }, { modelRoleStorage: "session" });
+		cfgModelPresets.setEntry(settings, "p", { modelRoles: { default: SONNET_46, smol: SONNET } });
+		// `--model` and `--smol` as main.ts applies them.
+		settings.overrideModelRoles({ default: OPUS, smol: SONNET_46 });
+		const sessionManager = SessionManager.create(dir.path(), path.join(dir.path(), "sessions"));
+		const session = createSession(settings, OPUS, Effort.High, undefined, sessionManager);
+
+		// The edits replace the launch flag for this transcript and are recorded in it, not in config.
+		editSessionModelRole(settings, session, "smol", OPUS);
+		editSessionModelRole(settings, session, "slow", OPUS);
+		expect(settings.getModelRole("smol")).toBe(OPUS);
+		expect(sessionManager.getModelPreset()).toEqual({ roles: { smol: OPUS, slow: OPUS } });
+		sessionManager.appendMessage({ role: "user", content: "hi", timestamp: Date.now() });
+		await sessionManager.ensureOnDisk();
+		const edited = sessionManager.getSessionFile();
+		if (!edited) throw new Error("Expected a session file");
+
+		expect(await session.newSession()).toBe(true);
+		expect(settings.getModelRole("smol")).toBe(SONNET_46);
+		expect(settings.getModelRole("slow")).toBeUndefined();
+
+		// A preset switch drops the launch flags for its transcript only: /new brings `--model` back.
+		expect((await applyModelPreset(settings, session, "p")).kind).toBe("switched");
+		expect(session.model?.id).toBe("claude-sonnet-4-6");
+		expect(settings.getModelRole("smol")).toBe(SONNET);
+		expect(await session.newSession()).toBe(true);
+		expect(settings.sessionModelPreset).toBeUndefined();
+		expect({ ...settings.getModelRoles() }).toEqual({ default: OPUS, smol: SONNET_46 });
+		expect(session.model?.id).toBe("claude-opus-4-5");
+
+		// Resuming the edited transcript brings its edits back; this run's launch flags still win, as at startup.
+		expect(await session.switchSession(edited)).toBe(true);
+		expect(settings.getModelRole("slow")).toBe(OPUS);
+		expect(settings.getModelRole("smol")).toBe(SONNET_46);
+		expect(settings.getGlobalModelRole("slow")).toBeUndefined();
+		expect(cfgModelPreset.get(settings)).toBeUndefined();
 	});
 
 	it("a started session takes --preset, else the preset it recorded, else the configured default, and its effort", async () => {
@@ -536,7 +620,7 @@ describe("model presets", () => {
 		expect(settings.sessionModelPreset).toEqual({ preset: "p", roleFast: { default: false } });
 		expect(findActiveModelPreset(settings)).toBeUndefined();
 
-		expect(editSessionModelRoleFast(settings, session, "smol", true)).toBe(true);
+		editSessionModelRoleFast(settings, session, "smol", true);
 		saveSessionModelPreset(settings, session, "p");
 		const saved = getModelPreset(settings, "p");
 		expect(saved.kind === "found" && saved.preset.modelRoleFast).toEqual({ default: false, smol: true });
@@ -699,7 +783,7 @@ describe("model presets", () => {
 		const settings = await projectSettings({ project: teamPreset(SONNET) });
 		const session = createSession(settings);
 		settings.setSessionModelPreset({ preset: "team" });
-		expect(editSessionModelRole(settings, session, "default", OPUS)).toBe(true);
+		editSessionModelRole(settings, session, "default", OPUS);
 
 		expect(saveSessionModelPreset(settings, session, "team").shadowed).toBe(true);
 		expect(settings.getModelRole("default")).toBe(OPUS);
@@ -965,27 +1049,33 @@ describe("model presets", () => {
 		expect(session.sessionManager.getModelPreset()).toBeNull();
 	});
 
-	it("clearing leaves the preset for config roles, for this session, its resume and new sessions", async () => {
-		const settings = isolated({ default: SONNET });
-		const { session } = await applyPreset(settings, { modelRoles: { default: OPUS } });
-		expect(session.model?.id).toBe("claude-opus-4-5");
+	it.each(["global", "session"] as const)(
+		"clearing in %s storage keeps the resumed session off the preset independently of startup",
+		async storage => {
+			const settings = isolated({ default: SONNET }, { modelRoleStorage: storage });
+			cfgModelPreset.set(settings, "p");
+			const { session } = await applyPreset(settings, { modelRoles: { default: OPUS } });
+			expect(session.model?.id).toBe("claude-opus-4-5");
 
-		const result = await applyModelPreset(settings, session, undefined);
+			const result = await applyModelPreset(settings, session, undefined);
 
-		expect(result.kind).toBe("switched");
-		expect(formatModelPresetSwitch(undefined, result)).toStartWith("Left model preset");
-		expect(session.model?.id).toBe("claude-sonnet-4-5");
-		expect(settings.sessionModelPreset).toBeUndefined();
-		expect(cfgModelPreset.get(settings)).toBeUndefined();
-		expect(session.sessionManager.getModelPreset()).toBeNull();
-		// Even once another switch names a preset for new sessions, a resume of this one stays off it.
-		cfgModelPreset.set(settings, "p");
-		expect(startupSessionModelPreset(settings, session.sessionManager.getModelPreset(), undefined)).toBeUndefined();
-		expect(startupSessionModelPreset(settings, undefined, undefined)).toEqual({ preset: "p" });
-	});
+			expect(result.kind).toBe("switched");
+			expect(formatModelPresetSwitch(undefined, result)).toStartWith("Left model preset");
+			expect(session.model?.id).toBe("claude-sonnet-4-5");
+			expect(settings.sessionModelPreset).toBeUndefined();
+			expect(cfgModelPreset.get(settings)).toBe(storage === "session" ? "p" : undefined);
+			expect(session.sessionManager.getModelPreset()).toBeNull();
+			expect(
+				startupSessionModelPreset(settings, session.sessionManager.getModelPreset(), undefined),
+			).toBeUndefined();
+			expect(startupSessionModelPreset(settings, undefined, undefined)).toEqual(
+				storage === "session" ? { preset: "p" } : undefined,
+			);
+		},
+	);
 
 	it("deleting the preset new sessions start on unsets modelPreset", async () => {
-		const settings = isolated();
+		const settings = isolated(undefined, { modelRoleStorage: "project" });
 		await applyPreset(settings, { modelRoles: { default: OPUS } });
 		expect(cfgModelPreset.get(settings)).toBe("p");
 
