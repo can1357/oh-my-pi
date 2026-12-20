@@ -1,6 +1,8 @@
 import { transcriptEntryMessage } from "../../../../session/transcript/transcript-entry";
 import { jsx } from "@oh-my-pi/pi-tui";
 import { CopySelector } from "../../../../ui/overlays/pickers/copy-selector";
+import { findScopedSettings } from "../../../../config/settings";
+import { cfgDisplayRequestWarnings } from "../../../../modes/settings";
 import { openPath } from "../../../../utils/open";
 import { type CopyPickSource } from "../../../../modes/view-model/overlays/copy-selector";
 import type { CustomCommandContext } from "../../../../extensibility/custom-commands/types";
@@ -114,6 +116,8 @@ export async function selectSessionTextReviewSource(
 		ctx.ui.notify("No messages to annotate yet.", "warning");
 		return undefined;
 	}
+	// The command runs inside the session's active settings scope, so this reads the session's preference.
+	const settings = findScopedSettings(ctx.cwd);
 	const selection = await ctx.ui.custom<SessionPick | undefined>(
 		(ui, _theme, _keybindings, done) =>
 			jsx(CopySelector, {
@@ -121,6 +125,7 @@ export async function selectSessionTextReviewSource(
 				terminalRows: () => ui.size().rows,
 				title: "Select message to annotate",
 				actionLabel: "select",
+				...(settings ? { showRequestWarnings: cfgDisplayRequestWarnings.get(settings) } : {}),
 				onPick: (content: string, label: string, source: CopyPickSource) => done({ content, label, ...source }),
 				onOpen: (href: string, label: string) => {
 					done(undefined);
