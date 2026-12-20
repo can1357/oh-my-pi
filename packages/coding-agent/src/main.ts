@@ -1464,7 +1464,7 @@ function applyStartupScopedModels(
 					options.rebindModelAfterDiscovery = true;
 					if (!parsed.thinking && rememberedSpec.explicitThinkingLevel && rememberedSpec.thinkingLevel) {
 						options.thinkingLevel = rememberedSpec.thinkingLevel;
-						if (!cliScope) options.thinkingLevelFromSettings = true;
+						options.thinkingLevelFromSettings = true;
 					}
 				}
 			}
@@ -1476,7 +1476,7 @@ function applyStartupScopedModels(
 				options.model = first.model;
 				options.rebindModelAfterDiscovery = true;
 			}
-			if (options.model && !cliScope) options.modelFromSettings = true;
+			if (options.model) options.modelFromSettings = true;
 		} else if (cliScope) {
 			// A CLI scope that matched nothing yet names extension/discovery models: defer the choice to
 			// the SDK's post-extension `modelPattern` resolution (#6694, #9220).
@@ -1499,7 +1499,7 @@ function applyStartupScopedModels(
 		!restoringSession
 	) {
 		options.thinkingLevel = startScoped.thinkingLevel;
-		if (!cliScope) options.thinkingLevelFromSettings = true;
+		options.thinkingLevelFromSettings = true;
 	}
 
 	if (first) options.scopedModels = toSessionScopedModels(scopedModels, activeSettings);

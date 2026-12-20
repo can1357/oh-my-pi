@@ -1155,12 +1155,6 @@ export class SelectorController {
 			const info = source.getRoleInfo(role);
 			return info.tag ?? info.name;
 		};
-		const setSessionRole = (role: string, value: string | undefined): void => {
-			const session = this.ctx.session;
-			if (!editSessionModelRole(session.settings, session, role, value)) {
-				session.settings.overrideSessionModelRole(role, value ?? null);
-			}
-		};
 		const callbacks: ModelHubProps["callbacks"] = {
 			onAssign: async (model, role, thinkingLevel, selector, scope?: ModelRoleSelectionScope) => {
 				const releaseDefaultMutation = role === "default" ? await this.#acquireDefaultRoleMutation() : undefined;
@@ -1184,7 +1178,12 @@ export class SelectorController {
 							if (!switched) return false;
 							this.#applyPickedThinking(isAuto, concreteThinking, false);
 						}
-						setSessionRole(role, formatModelSelectorValue(selectorValue, thinkingLevel));
+						editSessionModelRole(
+							this.ctx.settings,
+							this.ctx.session,
+							role,
+							formatModelSelectorValue(selectorValue, thinkingLevel),
+						);
 						this.ctx.showStatus(
 							`${roleLabel(role)} model: ${selector ?? model.id} (this session)`,
 							feedback.state,
@@ -1263,7 +1262,7 @@ export class SelectorController {
 					configuredStorage === "project" ? `${targetScope === "project" ? "Project" : "Global"} ` : "";
 				try {
 					if (targetScope === "session") {
-						setSessionRole(role, undefined);
+						editSessionModelRole(this.ctx.settings, this.ctx.session, role, undefined);
 						this.ctx.showStatus(`${roleLabel(role)} role cleared (this session)`, feedback.state);
 						return;
 					}

@@ -1372,7 +1372,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#fallbackChainValidationDeferred = false;
 
 	readonly #models: ModelControls;
-	readonly #launchSelection: AgentSessionConfig["launchSelection"];
+	/** What a fresh transcript starts from with `modelRoleStorage: session` ({@link #restoreLaunchModelState}). */
+	readonly #launch: {
+		modelRoles: Record<string, unknown> | undefined;
+		model: Model | undefined;
+		modelPreset: string | undefined;
+		thinkingLevel: ConfiguredThinkingLevel | undefined;
+	};
 	readonly #tools: SessionTools;
 	readonly #sessionToolsHost: SessionToolsHost;
 	readonly #prewalk: PrewalkCoordinator;
@@ -3038,7 +3044,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			emit: event => this.#emit(event),
 			emitSessionEvent: event => this.#emitSessionEvent(event),
 		};
-		this.#launchSelection = config.launchSelection;
+		// The launch role flags are the runtime role overrides the session starts under.
+		const launchRoles = this.settings.ownOverrideValue(cfgModelRoles);
+		this.#launch = {
+			modelRoles: isRecord(launchRoles) ? { ...launchRoles } : undefined,
+			model: config.launchModel,
+			modelPreset: config.launchModelPreset,
+			thinkingLevel: config.launchThinkingLevel,
+		};
 		this.#models = new ModelControls(modelControlsHost, {
 			scopedModels: config.scopedModels,
 			thinkingLevel: config.thinkingLevel,
@@ -15350,16 +15363,78 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.sessionManager.appendModelPreset(preset ?? null);
 	}
 
-	#freshModelSelection() {
-		const launch = this.#launchSelection;
-		const role = launch?.model ? undefined : this.#models.resolveDefaultSelection(roleModelCandidates(this));
-		const model = launch?.model ?? role?.model;
-		const roleLevel = role?.explicitThinkingLevel ? role.thinkingLevel : undefined;
+	/** Whether a main session moving to another transcript starts it from the launch state (`modelRoleStorage: session`). */
+	#startsTranscriptsFresh(): boolean {
+		return this.#agentKind === "main" && cfgModelRoleStorage.get(this.settings) === "session";
+	}
+
+	/** Replace the runtime role overrides (the layer launch flags live in) with `roles`, or drop them. */
+	#setModelRoleOverrides(roles: unknown): void {
+		if (isRecord(roles)) cfgModelRoles.override(this.settings, { ...(roles as Record<string, string>) });
+		else cfgModelRoles.clearOverride(this.settings);
+	}
+
+	/** Undo for the runtime role overrides, the session preset and the scope they derive, as they are now. */
+	#modelSettingsUndo(): () => Promise<void> {
+		const roles = this.settings.ownOverrideValue(cfgModelRoles);
+		const preset = this.settings.sessionModelPreset;
+		return async () => {
+			// A whole-map override write drops project-edit captures: leave untouched overrides alone.
+			const rolesMoved = !Bun.deepEquals(this.settings.ownOverrideValue(cfgModelRoles), roles);
+			const presetMoved = this.settings.sessionModelPreset !== preset;
+			if (rolesMoved) this.#setModelRoleOverrides(roles);
+			if (presetMoved) this.settings.setSessionModelPreset(preset);
+			if ((rolesMoved || presetMoved) && this.scopedModelsFromSettings) await this.refreshScopedModels();
+		};
+	}
+
+	/**
+	 * Put the settings back on the launch state for another transcript: the launch role flags
+	 * (`--model`, `--smol`, …) a preset switch or role edit dropped, and the preset the transcript
+	 * `recorded` (`null`: none), else `--preset` or the configured startup preset.
+	 */
+	async #restoreLaunchModelState(recorded: SessionModelPreset | null | undefined): Promise<void> {
+		this.#setModelRoleOverrides(this.#launch.modelRoles);
+		this.settings.setSessionModelPreset(
+			recorded === undefined
+				? startupSessionModelPreset(this.settings, undefined, this.#launch.modelPreset)
+				: (recorded ?? undefined),
+		);
+		// A settings-derived scope may name roles (`@smol`) the restored state decides differently.
+		if (this.scopedModelsFromSettings) await this.refreshScopedModels();
+	}
+
+	/**
+	 * Leave role edits made on no preset with the transcript they were made in (`modelRoleStorage:
+	 * session` made them; global storage carries a session's preset into the next one): unbind them
+	 * and give back the launch flags they replaced.
+	 */
+	#releaseTranscriptRoleEdits(): void {
+		const bound = this.settings.sessionModelPreset;
+		if (bound === undefined || bound.preset !== undefined) return;
+		this.settings.setSessionModelPreset(undefined);
+		const launch = this.#launch.modelRoles;
+		const restored: Record<string, string> = {};
+		for (const role in bound.roles) {
+			const selector = launch?.[role];
+			if (typeof selector === "string") restored[role] = selector;
+		}
+		if (Object.keys(restored).length > 0) this.settings.overrideModelRoles(restored);
+	}
+
+	/** The model and thinking selector a session starting now would get, as startup picks them. */
+	#freshModelSelection(): { model: Model | undefined; thinkingLevel: ConfiguredThinkingLevel | undefined } {
+		const launchModel = this.#launch.model;
+		const role = launchModel
+			? undefined
+			: this.#models.resolveDefaultSelection(roleModelCandidates(this), { scoped: this.scopedModels[0] });
+		const model = launchModel ?? role?.model;
 		const thinkingLevel =
-			launch?.thinkingLevel ??
+			this.#launch.thinkingLevel ??
 			newSessionThinkingLevel(
 				model,
-				roleLevel ?? sessionModelPresetThinkingLevel(this.settings),
+				(role?.explicitThinkingLevel ? role.thinkingLevel : undefined) ??
+					sessionModelPresetThinkingLevel(this.settings),
 				parseConfiguredThinkingLevel(cfgDefaultThinkingLevel.get(this.settings)),
 			);
 		return { model, thinkingLevel };
@@ -15451,23 +15526,21 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#freshProviderSessionId = undefined;
 			this.#releaseInheritedProviderPromptCacheKey();
 			this.#syncAgentSessionId();
-			// Transient edits outlive a change to the storage setting, but not the conversation.
-			const main = this.#agentKind === "main";
-			const resetRoles = main ? this.settings.resetSessionModelRoles() : undefined;
-			const freshDefaults =
-				main && (resetRoles !== undefined || cfgModelRoleStorage.get(this.settings) === "session");
-			if (freshDefaults) {
-				// Don't let prewalk restore the departing session's planner into the new transcript.
+			const fresh = this.#startsTranscriptsFresh();
+			if (fresh) {
+				// Neither prewalk's planner nor a retry fallback's primary may pull the departing
+				// session's model back into the new transcript.
 				this.#prewalk.releaseHandoff();
-				this.settings.setSessionModelPreset(
-					startupSessionModelPreset(this.settings, undefined, this.#launchSelection?.preset),
-				);
+				this.#recovery.clearActiveRetryFallback();
+				await this.#restoreLaunchModelState(undefined);
 				const selection = this.#freshModelSelection();
 				await this.#setModelWithProviderSessionReset(selection.model, { restoringSession: true, commit: true });
 				this.#models.restoreThinkingLevel(selection.thinkingLevel);
+			} else if (this.#agentKind === "main") {
+				this.#releaseTranscriptRoleEdits();
 			}
-			await this.#prewalk.resetForNewSession(main && cfgPrewalkEnabled.get(this.settings));
-			if (!freshDefaults) {
+			await this.#prewalk.resetForNewSession(this.#agentKind === "main" && cfgPrewalkEnabled.get(this.settings));
+			if (!fresh) {
 				// Restart auto at the provisional level rather than inheriting the last classification.
 				this.#models.restoreThinkingLevel(this.configuredThinkingLevel());
 			}
@@ -17859,7 +17932,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		let previousSessionClaim: SessionClaimHandle | undefined;
 		let claimTaken = false;
 		let uiTeardown: SessionUiTeardown | undefined;
-		let restoreModelRoles: (() => void) | undefined;
+		let undoModelSettings: (() => Promise<void>) | undefined;
 		try {
 			if (switchingToDifferentSession) {
 				// Stop and settle in-flight advisors while the old-session feeds can
@@ -17875,11 +17948,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			claimTaken = true;
 			await this.sessionManager.setSessionFile(sessionPath);
 			this.#bash.markSessionTransition(bashTransition);
-			// Drop transient overrides before adopting the destination project's settings. Either
-			// project can scope model choices to the conversation, even without a role edit.
-			const changingMainSession = switchingToDifferentSession && this.#agentKind === "main";
-			const leavingSessionStorage = changingMainSession && cfgModelRoleStorage.get(this.settings) === "session";
-			if (changingMainSession) restoreModelRoles = this.settings.resetSessionModelRoles();
 			const newCwd = this.sessionManager.getCwd();
 			const recordedCwd = this.sessionManager.getRecordedCwd() ?? previousSessionState.cwd;
 			if (options?.preserveLocalCwd) {
@@ -17909,20 +17977,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#syncAgentSessionId(undefined, false);
 			this.#memory.rekeyForCurrentSessionId();
 
-			const freshDefaults =
-				changingMainSession &&
-				(leavingSessionStorage ||
-					restoreModelRoles !== undefined ||
-					cfgModelRoleStorage.get(this.settings) === "session");
-			if (this.#agentKind === "main") {
+			// Judged on the target's settings: its project decides how its transcript opens.
+			const freshDefaults = switchingToDifferentSession && this.#startsTranscriptsFresh();
+			if (this.#agentKind === "main") undoModelSettings = this.#modelSettingsUndo();
+			if (freshDefaults) {
+				await this.#restoreLaunchModelState(this.sessionManager.getModelPreset());
+			} else if (this.#agentKind === "main") {
+				// The target's own model preset decides its roles; one recorded before presets keeps the live one.
+				if (switchingToDifferentSession) this.#releaseTranscriptRoleEdits();
 				const recorded = this.sessionManager.getModelPreset();
-				const preset =
-					recorded !== undefined
-						? (recorded ?? undefined)
-						: freshDefaults
-							? startupSessionModelPreset(this.settings, undefined, this.#launchSelection?.preset)
-							: previousModelPreset;
-				this.settings.setSessionModelPreset(preset);
+				if (recorded !== undefined) this.settings.setSessionModelPreset(recorded ?? undefined);
 			}
 			let sessionContext = this.buildDisplaySessionContext();
 			// Resolve the target's model before announcing the switch, so an
@@ -18198,7 +18262,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.agent.setModel(previousModel);
 			this.#models.restoreThinkingSnapshot(previousThinkingLevel, previousAutoThinking, previousAutoResolvedLevel);
 			this.#models.restoreServiceTiers(previousServiceTierByFamily);
-			restoreModelRoles?.();
+			await undoModelSettings?.();
 			if (this.settings.sessionModelPreset !== previousModelPreset) {
 				this.settings.setSessionModelPreset(previousModelPreset);
 			}

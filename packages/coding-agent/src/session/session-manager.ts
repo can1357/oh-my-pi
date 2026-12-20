@@ -1,4 +1,4 @@
-import type { SessionModelPreset } from "../config/model-settings";
+import { hasSessionModelPresetEdits, type SessionModelPreset } from "../config/model-settings";
 import type { Settings } from "../config/settings";
 import { cfgDefaultThinkingLevel } from "./settings";
 import * as fs from "node:fs";
@@ -4802,17 +4802,22 @@ export class SessionManager {
 	}
 
 	/**
-	 * Append the session's model preset (`null`: it left its preset) as a child of the current leaf,
-	 * then advance the leaf.
+	 * Append the session's model preset (`null`: it is on none and holds no edits) as a child of the
+	 * current leaf, then advance the leaf. Edits made on no preset record `preset: null` with them.
 	 */
 	appendModelPreset(preset: SessionModelPreset | null): void {
-		this.#recordEntry({ type: "model_preset", ...this.#freshEntryFields(), ...(preset ?? { preset: null }) });
+		this.#recordEntry({
+			type: "model_preset",
+			...this.#freshEntryFields(),
+			...preset,
+			preset: preset?.preset ?? null,
+		});
 	}
 
 	/**
-	 * The model preset the active branch last recorded: `null` when it left its preset, undefined
-	 * when it never recorded one. A session file can hold anything: malformed entries are skipped,
-	 * malformed role selectors and thinking levels dropped.
+	 * The model preset the active branch last recorded: `null` when it left its preset without edits
+	 * of its own, undefined when it never recorded one. A session file can hold anything: malformed
+	 * entries are skipped, malformed role selectors and thinking levels dropped.
 	 */
 	getModelPreset(): SessionModelPreset | null | undefined {
 		const entry = this.getBranch().findLast(
@@ -4820,8 +4825,7 @@ export class SessionManager {
 				candidate.type === "model_preset" && (candidate.preset === null || typeof candidate.preset === "string"),
 		);
 		if (entry?.type !== "model_preset") return undefined;
-		if (entry.preset === null) return null;
-		const preset: SessionModelPreset = { preset: entry.preset };
+		const preset: SessionModelPreset = entry.preset === null ? {} : { preset: entry.preset };
 		if (isRecord(entry.roles)) {
 			const roles: Record<string, string | null> = {};
 			for (const [role, value] of Object.entries(entry.roles)) {
@@ -4832,6 +4836,7 @@ export class SessionManager {
 		if (cfgDefaultThinkingLevel.accepts(entry.defaultThinkingLevel)) {
 			preset.defaultThinkingLevel = entry.defaultThinkingLevel;
 		}
+		if (preset.preset === undefined && !hasSessionModelPresetEdits(preset)) return null;
 		return preset;
 	}
 

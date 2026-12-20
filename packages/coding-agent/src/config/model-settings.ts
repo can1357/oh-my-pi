@@ -33,10 +33,11 @@ export interface ModelPreset {
 /**
  * The model preset a session is on, recorded in its session file: `modelPresets.<preset>` as it is
  * now, under the session's own edits not yet saved back with `/modelpreset save`: `roles` (`null`
- * unsets a role) and `defaultThinkingLevel`.
+ * unsets a role) and `defaultThinkingLevel`. Without `preset`, the edits apply over config
+ * `modelRoles` alone (role edits made on no preset with `modelRoleStorage: session`).
  */
 export interface SessionModelPreset {
-	preset: string;
+	preset?: string;
 	roles?: Record<string, string | null>;
 	defaultThinkingLevel?: SettingValueOf<typeof cfgDefaultThinkingLevel>;
 }

@@ -332,9 +332,12 @@ describe("SelectorController model selector writes", () => {
 
 		if (!named) cfgModelRoleStorage.set(settings, "global");
 		expect(await session!.newSession()).toBe(true);
+		// The role edits stay with the transcript they were made in; the launch flag is back.
 		expect(settings.getModelRole("smol")).toBe(launch);
-		expect(session!.model?.id).toBe(opus.id);
-		expect(session!.thinkingLevel).toBe(Effort.Low);
+		expect(settings.getModelRole("default")).toBe(named ? defaultRole : modelRoles.default);
+		// Session storage starts the new transcript fresh; global storage keeps the live model.
+		expect(session!.model?.id).toBe(named ? opus.id : sonnet.id);
+		expect(session!.thinkingLevel).toBe(named ? Effort.Low : Effort.High);
 		await settings.flush();
 		const after = await Bun.file(configPath).text();
 		if (named) {

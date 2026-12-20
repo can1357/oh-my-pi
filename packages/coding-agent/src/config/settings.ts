@@ -918,8 +918,6 @@ export class Settings {
 	 * when the role had no runtime override).
 	 */
 	#savedRuntimeModelRoleOverrides = new Map<string, string | null | undefined>();
-	/** Launch overrides displaced by a session-only hub or preset switch. */
-	#launchModelRoles?: Record<string, string | null>;
 	/** The model preset of the session these settings serve ({@link setSessionModelPreset}). */
 	#sessionModelPreset: SessionModelPreset | undefined;
 	/** Observers of session preset edits a masked config write made ({@link onSessionModelPresetEdit}). */
@@ -2222,8 +2220,18 @@ export class Settings {
 
 	/** Runtime model-role override record for whole-map edits, keeping `null` tombstones. */
 	#runtimeModelRoleOverridesForEdit(): Record<string, string | null> {
+		const value = getByPath(this.#overrides, ["modelRoles"]);
 		const roles: Record<string, string | null> = {};
-		copyPresetModelRoles(getByPath(this.#overrides, ["modelRoles"]), roles);
+		if (!isRecord(value)) return roles;
+		for (const role in value) {
+			if (!Object.hasOwn(value, role)) continue;
+			if (value[role] === null) {
+				roles[role] = null;
+				continue;
+			}
+			const modelId = modelRoleValueFromUnknown(value[role]);
+			if (modelId !== undefined) roles[role] = modelId;
+		}
 		return roles;
 	}
 
@@ -2513,48 +2521,6 @@ export class Settings {
 		this.#setRuntimeModelRoleOverrides(next);
 	}
 
-	/** A session clear must still mask config after switching away and back to the saved preset. */
-	getModelRolesForPreset(): Record<string, string | null> {
-		const modelRoles: Record<string, string | null> = {};
-		const roles: unknown = cfgModelRoles.get(this);
-		if (!isRecord(roles)) return modelRoles;
-		const overrides = this.#launchModelRoles && this.ownOverrideValue(cfgModelRoles);
-		for (const role in roles) {
-			if (!Object.hasOwn(roles, role)) continue;
-			const selector = modelRoleValueFromUnknown(roles[role]);
-			if (selector) modelRoles[role] = selector;
-			else if (isRecord(overrides) && overrides[role] === null) modelRoles[role] = null;
-		}
-		return modelRoles;
-	}
-
-	/** A hub edit changes one role; a preset switch drops all runtime role overrides. */
-	overrideSessionModelRole(...edit: [] | [role: string, value: string | null]): void {
-		this.#launchModelRoles ??= this.#runtimeModelRoleOverridesForEdit();
-		if (!edit.length) {
-			cfgModelRoles.clearOverride(this);
-			return;
-		}
-		const next = this.#runtimeModelRoleOverridesForEdit();
-		next[edit[0]] = edit[1];
-		this.#setRuntimeModelRoleOverrides(next);
-	}
-
-	/** Restore launch flags when changing conversations, with an undo for a failed resume. */
-	resetSessionModelRoles(): (() => void) | undefined {
-		const launch = this.#launchModelRoles;
-		if (!launch) return;
-		const previous = this.#runtimeModelRoleOverridesForEdit();
-		this.#launchModelRoles = undefined;
-		if (Object.keys(launch).length) this.#setRuntimeModelRoleOverrides(launch);
-		else cfgModelRoles.clearOverride(this);
-		return () => {
-			this.#launchModelRoles = launch;
-			if (Object.keys(previous).length) this.#setRuntimeModelRoleOverrides(previous);
-			else cfgModelRoles.clearOverride(this);
-		};
-	}
-
 	/** The model preset of the session these settings serve, if any. */
 	get sessionModelPreset(): SessionModelPreset | undefined {
 		return this.#sessionModelPreset;
@@ -2657,8 +2623,11 @@ export class Settings {
 	#editSessionModelPreset(edit: Pick<SessionModelPreset, "roles" | "defaultThinkingLevel">): void {
 		const current = this.#sessionModelPreset;
 		if (!current) return;
-		const saved = this.#sessionPresetValues(this.#ownLayers(), { preset: current.preset }, false);
-		const next: SessionModelPreset = { preset: current.preset };
+		const saved =
+			current.preset === undefined
+				? undefined
+				: this.#sessionPresetValues(this.#ownLayers(), { preset: current.preset }, false);
+		const next: SessionModelPreset = current.preset === undefined ? {} : { preset: current.preset };
 		const roles: Record<string, string | null> = { ...current.roles };
 		for (const [role, value] of Object.entries(edit.roles ?? {})) {
 			if (saved && Object.hasOwn(saved.modelRoles, role) && saved.modelRoles[role] === value) delete roles[role];
@@ -2673,7 +2642,7 @@ export class Settings {
 		if (next.defaultThinkingLevel === current.defaultThinkingLevel && settingValuesEqual(next.roles, current.roles)) {
 			return;
 		}
-		this.setSessionModelPreset(next);
+		this.setSessionModelPreset(next.preset === undefined && !hasSessionModelPresetEdits(next) ? undefined : next);
 		for (const listener of Array.from(this.#sessionPresetEditListeners)) {
 			try {
 				listener();
@@ -2686,9 +2655,6 @@ export class Settings {
 	/** Drop the runtime override (a launch flag such as `--smol`) of `role`, so the layers below decide it. */
 	clearModelRoleOverride(role: string): void {
 		if (this.#mirror) return this.#forward(this.#mirror, { op: "clearModelRoleOverride", role });
-		if (cfgModelRoleStorage.get(this) === "session") {
-			this.#launchModelRoles ??= this.#runtimeModelRoleOverridesForEdit();
-		}
 		this.#savedRuntimeModelRoleOverrides.delete(role);
 		this.#updateRuntimeModelRoleOverride(role, undefined);
 	}
@@ -2705,7 +2671,8 @@ export class Settings {
 		operator: boolean,
 	): SessionPresetValues | undefined {
 		if (!preset) return undefined;
-		const entry = this.#ownedModelPresetIn(layers, preset.preset, operator)?.entry;
+		const entry =
+			preset.preset === undefined ? undefined : this.#ownedModelPresetIn(layers, preset.preset, operator)?.entry;
 		const base = isRecord(entry) && isRecord(entry.modelRoles) ? entry : undefined;
 		if (!base && !hasSessionModelPresetEdits(preset)) return undefined;
 		const modelRoles: Record<string, string | null> = {};

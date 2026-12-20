@@ -557,16 +557,34 @@ export class ModelControls {
 		return filterAvailableModelsByEnabledPatterns(all, patterns, this.#host.settings, roleLookup);
 	}
 
-	resolveDefaultSelection(candidates: Model[], preferredProvider?: string): ResolvedModelRoleValue {
+	/**
+	 * The `default` role resolved within `candidates`; without one, `preferred.scoped` (the cycling
+	 * scope's first entry, as startup takes it) at its own level while still a candidate, else the
+	 * first credentialed model, of `preferred.provider` when it has one.
+	 */
+	resolveDefaultSelection(
+		candidates: Model[],
+		preferred: { provider?: string; scoped?: { model: Model; thinkingLevel?: ThinkingLevel } } = {},
+	): ResolvedModelRoleValue {
 		const role = resolveModelRoleValue(this.#host.settings.getModelRole("default"), candidates, {
 			settings: this.#host.settings,
 			matchPreferences: getModelMatchPreferences(this.#host.settings),
 		});
 		if (role.model) return role;
-		const preferred = preferredProvider
+		const scoped = preferred.scoped;
+		if (scoped && candidates.some(candidate => routedModelsAreEqual(candidate, scoped.model))) {
+			return {
+				model: scoped.model,
+				thinkingLevel: scoped.thinkingLevel,
+				explicitThinkingLevel: scoped.thinkingLevel !== undefined,
+				warning: role.warning,
+			};
+		}
+		const preferredProvider = preferred.provider;
+		const preferredModels = preferredProvider
 			? candidates.filter(candidate => candidate.provider === preferredProvider)
 			: [];
-		const pool = preferred.length > 0 ? preferred : candidates;
+		const pool = preferredModels.length > 0 ? preferredModels : candidates;
 		const model = pickDefaultAvailableModel(
 			pool.filter(candidate => this.#host.modelRegistry.hasConfiguredAuth(candidate)),
 			provider => this.#host.modelRegistry.hasConcreteAuth(provider),
@@ -585,7 +603,7 @@ export class ModelControls {
 	 */
 	async adoptDefaultModel(preferredProvider?: string): Promise<Model | undefined> {
 		if (this.#model) return undefined;
-		const role = this.resolveDefaultSelection(this.getAvailableModels(), preferredProvider);
+		const role = this.resolveDefaultSelection(this.getAvailableModels(), { provider: preferredProvider });
 		const pick = role.model;
 		if (!pick) return undefined;
 		try {

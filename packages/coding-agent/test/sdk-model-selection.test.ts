@@ -9,7 +9,7 @@ import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { resolveModelCacheProviderId } from "@oh-my-pi/pi-catalog/provider-models";
 import { DEFAULT_MODEL_PER_PROVIDER } from "@oh-my-pi/pi-catalog/provider-models/descriptors";
 import { type Args, parseArgs } from "@oh-my-pi/pi-coding-agent/cli/args";
-import { defaultSessionModelPreset } from "@oh-my-pi/pi-coding-agent/config/model-presets";
+import { applyModelPreset, defaultSessionModelPreset } from "@oh-my-pi/pi-coding-agent/config/model-presets";
 import { ModelRegistry, type ProviderConfigInput } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import {
 	formatModelStringWithRouting,
@@ -1558,4 +1558,27 @@ describe("createAgentSession deferred model pattern resolution", () => {
 			expect(session.model).toBeUndefined();
 		},
 	);
+
+	test.each([
+		{ flags: ["--model", `${SONNET}:low`], thinking: Effort.Low },
+		// No default role: like startup, a fresh transcript takes the scope's first entry at its own level.
+		{ flags: ["--models", `${SONNET}:low,openai/gpt-4o-mini`], thinking: Effort.Low },
+	])("with session storage, /new after a preset switch starts on the launch selection again: $flags", async row => {
+		const env = authed(["openai", "anthropic"]);
+		const settings = Settings.isolated({
+			modelRoleStorage: "session",
+			modelPresets: { next: { modelRoles: { default: "openai/gpt-4o-mini" } } },
+		});
+		const parsed = parseArgs([...row.flags]);
+		const scopedModels = await resolveScopedModels(parsed, env.modelRegistry, settings);
+		const cli = await cliOptions(parsed, env.modelRegistry, settings, scopedModels);
+		const { session } = await start({ ...env, settings }, cli);
+		expect(modelKey(session.model)).toBe(SONNET);
+
+		expect((await applyModelPreset(settings, session, "next")).kind).toBe("switched");
+		expect(modelKey(session.model)).toBe("openai/gpt-4o-mini");
+		expect(await session.newSession()).toBe(true);
+		expect(modelKey(session.model)).toBe(SONNET);
+		expect(session.thinkingLevel).toBe(row.thinking);
+	});
 });

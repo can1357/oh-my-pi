@@ -839,9 +839,9 @@ export interface CreateAgentSessionOptions {
 	scopedModels?: Array<{ model: Model; thinkingLevel?: ThinkingLevel }>;
 	/** The cycling scope was derived from enabledModels rather than an explicit override. */
 	scopedModelsFromSettings?: boolean;
-	/** @internal The CLI seeded `model` from enabledModels, not an explicit launch selection. */
+	/** @internal The CLI seeded `model` from the startup scope or `default` role, not `--model`. */
 	modelFromSettings?: boolean;
-	/** @internal The CLI seeded `thinkingLevel` from enabledModels or its matching default role. */
+	/** @internal The CLI seeded `thinkingLevel` from the startup scope or `default` role, not `--thinking`. */
 	thinkingLevelFromSettings?: boolean;
 	/** Prewalk from the starting model to a fast/cheap target at the first edit/write once the todo list exists. */
 	prewalk?: Prewalk;
@@ -6196,9 +6196,6 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		) {
 			await hydrateFullStartupModelCaches();
 		}
-		// Settings-derived scope seeds select the initial session only. `/new` resolves its own preset.
-		const launchModel = hasExplicitModel && !options.modelFromSettings ? model : undefined;
-		const launchThinkingLevel = options.thinkingLevelFromSettings ? undefined : options.thinkingLevel;
 		// Advisor spend recorded before this resume is restored off the critical
 		// path below (issue #9553): a large advisor transcript would otherwise
 		// block createAgentSession for tens of seconds while the whole file is
@@ -6216,11 +6213,12 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			advisorConfigDir: agentDir,
 			agent,
 			thinkingLevel: autoThinking ? AUTO_THINKING : effectiveThinkingLevel,
-			launchSelection: {
-				model: launchModel,
-				thinkingLevel: launchThinkingLevel ?? (launchModel ? restoredSessionThinkingLevel : undefined),
-				preset: options.modelPreset,
-			},
+			// A seed from settings is re-derived for each fresh transcript, never pinned as a launch choice;
+			// neither is a `--models` scope (a pattern list), whose first entry a fresh transcript takes again.
+			launchModel:
+				hasExplicitModel && !options.modelFromSettings && !Array.isArray(options.modelPattern) ? model : undefined,
+			launchModelPreset: options.modelPreset,
+			launchThinkingLevel: options.thinkingLevelFromSettings ? undefined : options.thinkingLevel,
 			thinkingLevelCeiling: options.thinkingLevelCeiling,
 			assertDispatchModel: options.assertDispatchModel,
 			disableModelFallback: options.disableModelFallback,
