@@ -12290,11 +12290,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * @throws Error if streaming and no streamingBehavior specified
 	 * @throws Error if no model selected or no API key available (when not streaming)
 	 *
-	 * Returns `false` when the command was fully handled locally (extension or
-	 * custom-TS command consumed without calling the LLM). Returns `true` when
-	 * the prompt was forwarded to the agent — either directly or queued as a
-	 * steer/follow-up. Callers that render a UI or manage turn lifecycle (e.g.
-	 * the ACP agent) use this to know whether to expect an `agent_end` event.
+	 * Returns `false` when a local command consumes the prompt or a refusal hold
+	 * keeps it for a later explicit request. Neither starts a turn for this prompt.
+	 * Returns `true` when the prompt was forwarded to the agent — either directly
+	 * or queued as a steer/follow-up. UI and turn-lifecycle callers use this to
+	 * know whether to expect an `agent_end` event.
 	 *
 	 * A prompt dropped before dispatch also resolves `true` unless `throwOnDrop`
 	 * is set. RPC sets it and reports the drop from the {@link PromptDroppedError}
@@ -13088,10 +13088,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/**
 	 * @returns true when the message is (or will be) picked up by an agent turn
-	 * — queued into a running turn, or a new turn started synchronously. A drop
-	 * rejects with {@link PromptDroppedError} under `throwOnDrop`; without it,
-	 * a drop during image preparation or aside queueing resolves `true`, and a
-	 * drop during turn setup resolves `false`.
+	 * — queued into a running turn, or a new turn started synchronously. Returns
+	 * `false` when a refusal hold keeps it for a later explicit request, without
+	 * starting a turn. A drop rejects with {@link PromptDroppedError} under
+	 * `throwOnDrop`; without it, a drop during image preparation or aside queueing
+	 * resolves `true`, and a drop during turn setup resolves `false`.
 	 */
 	async promptCustomMessage<T = unknown>(
 		message: Pick<CustomMessage<T>, "customType" | "content" | "display" | "details" | "attribution">,

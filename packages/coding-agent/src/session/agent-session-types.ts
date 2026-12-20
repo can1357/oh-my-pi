@@ -595,10 +595,10 @@ export interface PromptOptions {
 	onPromptAdmitted?: () => void;
 	/**
 	 * Called synchronously when this prompt is pushed onto the steer or
-	 * follow-up queue, just before {@link onPromptAdmitted}, with the messages it
-	 * pushed (its hidden companions, then the prompt), so a caller can tell them
-	 * from other queued work; a prompt a refusal hold keeps is pushed onto the
-	 * follow-up queue too. Not called when the prompt starts its own turn or
+	 * follow-up queue, with the messages it pushed (its hidden companions, then
+	 * the prompt), so a caller can tell them from other queued work. Normally
+	 * {@link onPromptAdmitted} follows; a refusal hold queues the prompt and calls
+	 * only this callback. Not called when the prompt starts its own turn or
 	 * is queued as an aside.
 	 */
 	onPromptQueued?: (queued: readonly AgentMessage[]) => void;

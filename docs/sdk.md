@@ -288,6 +288,8 @@ Related APIs:
 
 A request refused or stopped before the provider accepts it carries nothing, and the input it took stays held. Within the same live `AgentSession`, an abort, history change or compaction does not end the hold. Held transcript records stay displayed but are excluded from provider history until carried. `Agent.refusalGeneration` counts the refusals the agent accepted. `Agent.onInputSent` reports input once the provider accepts the request that carries it; `AgentSession` sets it on its own agent, so do not replace it there. A late acceptance after that run's own refusal is ignored.
 
+Held transcript records belong to the session that recorded them. A new session or a completed switch parks the old session's held records until a switch back restores them; a request in the new session cannot carry them. A session with no saved file is not parked, and a parked set is discarded once its file is gone.
+
 [Non-compaction auto-retry policy](./non-compaction-retry-policy.md) covers the rest of the rule: live steering's next-full-request requirement, the host turns, IRC messages and job results that also send only their own input, side requests, background work, and the loss of held state across process restarts.
 
 ## Idle maintenance
