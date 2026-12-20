@@ -40,11 +40,24 @@ const fixture = JSON.parse(
 // Literal expectations for the sample list, transcribed from each entry's `mode` and namespace:
 // another namespace (`team-a/`, `preview-b/`, `probe/`), a missing or non-chat mode, an id the
 // Responses rule excludes (`gpt-5-search-api`, `gpt-image-*`) and an entry of another provider
-// are not offered. An own-prefix entry is offered under its bare id; `vertex_ai/` keeps its id.
+// are not offered. Every offered entry keeps the id the gateway listed, under the provider's own
+// prefix (`openai/…`) as under `vertex_ai/`.
 const SAMPLE_ROSTERS = {
-	anthropic: ["claude-haiku-4-5", "claude-opus-4-5", "claude-sonnet-4-6"],
-	google: ["gemini-4-carbon", "gemini-review-sample", "vertex_ai/gemini-4-argon", "vertex_ai/google/gemma-review-it"],
-	openai: ["chat-latest", "gpt-4.1", "gpt-4o", "gpt-5.3-codex", "gpt-audio-mini", "gpt-review-sample"],
+	anthropic: ["anthropic/claude-haiku-4-5", "anthropic/claude-sonnet-4-6", "claude-opus-4-5"],
+	google: [
+		"gemini-4-carbon",
+		"google/gemini-review-sample",
+		"vertex_ai/gemini-4-argon",
+		"vertex_ai/google/gemma-review-it",
+	],
+	openai: [
+		"gpt-4.1",
+		"openai/chat-latest",
+		"openai/gpt-4o",
+		"openai/gpt-5.3-codex",
+		"openai/gpt-audio-mini",
+		"openai/gpt-review-sample",
+	],
 } as const;
 
 describe("gateway list opt-in", () => {
@@ -99,27 +112,9 @@ describe("gateway list opt-in", () => {
 	});
 
 	for (const row of [
-		{
-			provider: "anthropic",
-			api: "anthropic-messages",
-			id: "claude-sonnet-4-6",
-			wire: "anthropic/claude-sonnet-4-6",
-			window: 1_000_000,
-		},
-		{
-			provider: "openai",
-			api: "openai-responses",
-			id: "gpt-5.3-codex",
-			wire: "openai/gpt-5.3-codex",
-			window: 272_000,
-		},
-		{
-			provider: "google",
-			api: "openai-completions",
-			id: "vertex_ai/gemini-4-argon",
-			wire: "vertex_ai/gemini-4-argon",
-			window: 1_048_576,
-		},
+		{ provider: "anthropic", api: "anthropic-messages", id: "anthropic/claude-sonnet-4-6", window: 1_000_000 },
+		{ provider: "openai", api: "openai-responses", id: "openai/gpt-5.3-codex", window: 272_000 },
+		{ provider: "google", api: "openai-completions", id: "vertex_ai/gemini-4-argon", window: 1_048_576 },
 	] as const) {
 		test(`K2 sample list: ${row.provider} roster`, async () => {
 			configure({ [row.provider]: config(row.api) });
@@ -127,9 +122,10 @@ describe("gateway list opt-in", () => {
 			const models = registry(net.fetch);
 			await models.refreshProvider(row.provider, "online");
 			expect(offered(models, row.provider)).toEqual([...SAMPLE_ROSTERS[row.provider]].sort());
+			// The row is named by the id the gateway listed and sends that id.
 			const selected = models.find(row.provider, row.id);
 			expect(selected?.api).toBe(row.api);
-			expect(selected?.requestModelId ?? selected?.id).toBe(row.wire);
+			expect(selected?.requestModelId ?? selected?.id).toBe(row.id);
 			expect(selected?.contextWindow).toBe(row.window);
 			expect(net.requests).toHaveLength(1);
 		});
@@ -141,21 +137,18 @@ describe("gateway list opt-in", () => {
 				provider: "anthropic",
 				api: "anthropic-messages",
 				listed: "anthropic/claude-sonnet-4-5",
-				offered: "claude-sonnet-4-5",
 				header: "x-api-key",
 			},
 			{
 				provider: "openai",
 				api: "openai-responses",
 				listed: "openai/gpt-5.3-codex",
-				offered: "gpt-5.3-codex",
 				header: "authorization",
 			},
 			{
 				provider: "google",
 				api: "openai-completions",
 				listed: "vertex_ai/gemini-4-argon",
-				offered: "vertex_ai/gemini-4-argon",
 				header: "authorization",
 			},
 		] as const) {
@@ -172,8 +165,9 @@ describe("gateway list opt-in", () => {
 			]);
 			const models = registry(net.fetch);
 			await models.refreshProvider(row.provider, "online");
-			expect(offered(models, row.provider)).toEqual([row.offered]);
-			const model = models.find(row.provider, row.offered);
+			// Offered, found and sent under the id the gateway listed.
+			expect(offered(models, row.provider)).toEqual([row.listed]);
+			const model = models.find(row.provider, row.listed);
 			expect(model?.api).toBe(row.api);
 			expect(model?.requestModelId ?? model?.id).toBe(row.listed);
 			expect(model?.contextWindow).toBe(123_456);
@@ -187,16 +181,19 @@ describe("gateway list opt-in", () => {
 	});
 
 	test("K2: max_completion_tokens alone is not a gateway output limit", async () => {
-		// A bundled id, so the base path offers it too: the compatible reader takes max_completion_tokens
-		// as the output limit, the gateway reader does not.
+		// The compatible reader takes max_completion_tokens as the output limit; the gateway reader does
+		// not. The listed row is its own, so it does not take the catalog's cap for its local id either.
 		const bundled = getBundledModel("openai", "gpt-5.3-codex");
 		expect(bundled?.maxTokens).toBeGreaterThan(123);
 		configure({ openai: config() });
 		const net = listing([{ id: "openai/gpt-5.3-codex", mode: "responses", max_completion_tokens: 123 }]);
 		const models = registry(net.fetch);
 		await models.refreshProvider("openai", "online");
-		expect(offered(models, "openai")).toContain("gpt-5.3-codex");
-		expect(models.find("openai", "gpt-5.3-codex")?.maxTokens).toBe(bundled?.maxTokens);
+		expect(offered(models, "openai")).toContain("openai/gpt-5.3-codex");
+		const row = models.find("openai", "openai/gpt-5.3-codex");
+		expect(row?.requestModelId ?? row?.id).toBe("openai/gpt-5.3-codex");
+		// With only max_completion_tokens stated, the output cap is unset: neither 123 nor the bundled cap.
+		expect(row?.maxTokens ?? undefined).toBeUndefined();
 	});
 
 	test("R2 prime: a prefixed declaration keeps its spelling when only a bare id is listed", async () => {
@@ -286,9 +283,14 @@ describe("gateway list opt-in", () => {
 	});
 
 	test("R3b: the gateway's list and the base list at the same address and key keep separate rows", async () => {
+		const sentinel = "openai/gpt-review-gateway-only";
 		configure({ openai: config() });
-		const gateway = listing([{ id: "openai/gpt-review-gateway-only", mode: "responses" }]);
-		await registry(gateway.fetch).refreshProvider("openai", "online");
+		const gateway = listing([{ id: sentinel, mode: "responses" }]);
+		const atGateway = registry(gateway.fetch);
+		await atGateway.refreshProvider("openai", "online");
+		// The positive leg: the gateway's own row offers the sentinel under the id it listed, so the absence
+		// below looks for the id that would leak.
+		expect(offered(atGateway, "openai")).toContain(sentinel);
 		const { gateway: _optIn, ...withoutKey } = config();
 		configure({ openai: withoutKey });
 		// Restarted without the opt-in while the address answers nothing: the base path has no row of its own yet,
@@ -297,6 +299,7 @@ describe("gateway list opt-in", () => {
 			String(input) === CATALOG ? Response.json({}) : new Response("", { status: 503 }),
 		);
 		await restarted.refreshProvider("openai", "online");
+		expect(offered(restarted, "openai")).not.toContain(sentinel);
 		expect(offered(restarted, "openai")).not.toContain("gpt-review-gateway-only");
 		expect(offered(restarted, "openai")).toContain("gpt-5");
 	});
@@ -308,7 +311,7 @@ describe("gateway list opt-in", () => {
 		configure({ anthropic: { ...config(), models: [{ id: "kimi-k3.1-pro", api: "anthropic-messages" }] } });
 		const restarted = registry(async () => new Response("", { status: 503 }));
 		await restarted.refreshProvider("anthropic", "online");
-		expect(offered(restarted, "anthropic")).toEqual(["claude-sonnet-4-5", "kimi-k3.1-pro"]);
+		expect(offered(restarted, "anthropic")).toEqual(["anthropic/claude-sonnet-4-5", "kimi-k3.1-pro"]);
 	});
 
 	test("R7: removing opt-in reads the pre-existing base roster, not the gateway roster", async () => {
@@ -317,7 +320,7 @@ describe("gateway list opt-in", () => {
 		const old = listing([{ id: "gpt-live-1.1", mode: "realtime" }]);
 		await registry(old.fetch).refreshProvider("openai", "online");
 		configure({ openai: config() });
-		// gpt-5.3-codex is offered on both paths, so a base that writes the gateway's answer into its
+		// openai/gpt-5.3-codex is offered on both paths, so a base that writes the gateway's answer into its
 		// own row is caught by the restart below, not hidden behind this leg's chat-latest check.
 		const gateway = listing([
 			{ id: "openai/chat-latest", mode: "chat" },
@@ -326,12 +329,12 @@ describe("gateway list opt-in", () => {
 		const active = registry(gateway.fetch);
 		await active.refreshProvider("openai", "online");
 		const gatewayOffered = offered(active, "openai");
-		expect(gatewayOffered).toContain("gpt-5.3-codex");
+		expect(gatewayOffered).toContain("openai/gpt-5.3-codex");
 		configure({ openai: base });
 		const restarted = registry(async () => new Response("", { status: 503 }));
 		await restarted.refreshProvider("openai", "online");
 		expect(offered(restarted, "openai")).toEqual(["gpt-live-1.1"]);
-		expect(gatewayOffered).toEqual(["chat-latest", "gpt-5.3-codex"]);
+		expect(gatewayOffered).toEqual(["openai/chat-latest", "openai/gpt-5.3-codex"]);
 	});
 
 	test("R7: Anthropic reuses its base row after removing opt-in or enabling same-address Foundry", async () => {
@@ -359,7 +362,7 @@ describe("gateway list opt-in", () => {
 		configure({ anthropic: config() });
 		const gateway = registry(fetch);
 		await gateway.refreshProvider("anthropic", "online");
-		expect(offered(gateway, "anthropic")).toEqual(["claude-review-gateway"]);
+		expect(offered(gateway, "anthropic")).toEqual(["anthropic/claude-review-gateway"]);
 		expect(requests.some(headers => !headers.has("anthropic-version"))).toBe(true);
 		down = true;
 		configure({ anthropic: base });
@@ -412,7 +415,7 @@ describe("gateway list opt-in", () => {
 			const models = registry(fetch);
 			await models.refreshProvider("openai", "online");
 			expect(proxies).toEqual(["http://proxy.example:3128"]);
-			expect(offered(models, "openai")).toEqual(["gpt-5"]);
+			expect(offered(models, "openai")).toEqual(["openai/gpt-5"]);
 		} finally {
 			delete Bun.env.PI_PROXY_OPENAI;
 			__resetProxyCache();
@@ -489,7 +492,7 @@ describe("gateway list opt-in", () => {
 		const models = registry(listing([{ id: "openai/chat-latest", mode: "chat" }]).fetch);
 		await models.refreshProvider("openai", "online");
 		expect(models.getError()).toBeUndefined();
-		expect(offered(models, "openai")).toEqual(["chat-latest"]);
+		expect(offered(models, "openai")).toEqual(["openai/chat-latest"]);
 	});
 
 	test("K11: declared models compose with a listed chat spelling", async () => {
@@ -539,11 +542,18 @@ describe("gateway list opt-in", () => {
 			const models = registry(net.fetch);
 			await models.refreshProvider(provider, "online");
 			for (const [id, wire] of declarations) {
-				const model = models.find(provider, id);
-				expect(model).toBeDefined();
-				expect(model?.api).toBe(api);
-				expect(model?.kind ?? "chat").toBe("chat");
-				expect(model?.requestModelId ?? model?.id).toBe(wire);
+				// The gateway's spelling is its own row, named by the id it listed and sending that id.
+				const listed = models.find(provider, wire);
+				expect([wire, listed?.api, listed?.kind ?? "chat", listed?.requestModelId ?? listed?.id]).toEqual([
+					wire,
+					api,
+					"chat",
+					wire,
+				]);
+				expect(offered(models, provider)).toContain(wire);
+				// The declaration stays offered under its own id and sends that id: no listing is folded onto it.
+				const declared = models.find(provider, id);
+				expect([id, declared?.api, declared?.requestModelId ?? declared?.id]).toEqual([id, api, id]);
 				expect(offered(models, provider)).toContain(id);
 			}
 			expect(offered(models, provider)).not.toContain("gemini-embedding-2");
@@ -593,11 +603,11 @@ describe("gateway list opt-in", () => {
 		const first = registry(current.fetch);
 		await first.refreshProvider("openai", "online-if-uncached");
 		expect(current.requests).toHaveLength(1);
-		expect(offered(first, "openai")).toEqual(["chat-latest"]);
+		expect(offered(first, "openai")).toEqual(["openai/chat-latest"]);
 		const restarted = registry(current.fetch);
 		await restarted.refreshProvider("openai", "online-if-uncached");
 		expect(current.requests).toHaveLength(1);
-		expect(offered(restarted, "openai")).toEqual(["chat-latest"]);
+		expect(offered(restarted, "openai")).toEqual(["openai/chat-latest"]);
 	});
 
 	test("R5: the redirected OpenAI adapter still excludes foreign ids, and `chat-latest` without opt-in", async () => {
@@ -607,7 +617,10 @@ describe("gateway list opt-in", () => {
 		const fileKey = "fixture-file-key";
 		const options = openaiModelManagerOptions({ redirected: true, baseUrl: GW, apiKey: fileKey, fetch: net.fetch });
 		const rows = await options.fetchDynamicModels?.();
-		expect(rows?.map(row => row.id)).toEqual(["gpt-6.1-sol"]);
+		// The own-prefix listing is admitted on its local id and kept, and sent, under the id it was listed as.
+		expect(rows?.map(row => [row.id, row.requestModelId ?? row.id])).toEqual([
+			["openai/gpt-6.1-sol", "openai/gpt-6.1-sol"],
+		]);
 		expect(net.requests).toHaveLength(1);
 	});
 
@@ -640,19 +653,46 @@ describe("gateway list opt-in", () => {
 		]);
 		const models = registry(net.fetch);
 		await models.refreshProvider("openai", "online");
-		expect(offered(models, "openai")).toEqual(["chat-latest"]);
-		expect(models.find("openai", "chat-latest")?.requestModelId).toBe("openai/chat-latest");
+		expect(offered(models, "openai")).toEqual(["openai/chat-latest"]);
+		const row = models.find("openai", "openai/chat-latest");
+		expect(row?.requestModelId ?? row?.id).toBe("openai/chat-latest");
 	});
 
-	test("a Google `vertex_ai/` entry without limits keeps the bundled model's limits", async () => {
+	test("B-gateway: own-prefix listings at a LiteLLM gateway are offered and sent under their listed ids", async () => {
+		configure({ openai: config() });
+		// Ownership is read on the listed namespace, `openai/`. The two `chat` entries are admitted on their
+		// local ids, `chat-latest` by its exact gateway chat id and `gpt-4o-mini` by the catalog and the
+		// Responses name rule; `opaque-responses` is a `responses` entry that no catalog row or rule names.
+		const listed = ["openai/chat-latest", "openai/gpt-4o-mini", "openai/opaque-responses"];
+		const net = listing([
+			{ id: "openai/chat-latest", mode: "chat" },
+			{ id: "openai/gpt-4o-mini", mode: "chat" },
+			{ id: "openai/opaque-responses", mode: "responses" },
+		]);
+		const models = registry(net.fetch);
+		await models.refreshProvider("openai", "online");
+		expect(net.requests).toHaveLength(1);
+		expect(offered(models, "openai")).toEqual(listed);
+		const sent = listed.map(id => {
+			const row = models.find("openai", id);
+			return [id, row?.api, row?.requestModelId ?? row?.id];
+		});
+		expect(sent).toEqual(listed.map(id => [id, "openai-responses", id]));
+	});
+
+	test("a Google `vertex_ai/` entry without limits keeps its listed id and takes no limits from the catalog", async () => {
 		configure({ google: config("openai-completions") });
 		const net = listing([{ id: "vertex_ai/gemini-3.5-flash", mode: "chat" }]);
 		const models = registry(net.fetch);
 		await models.refreshProvider("google", "online");
 		const bundled = getBundledModel("google", "gemini-3.5-flash");
+		expect(bundled?.contextWindow).toBeGreaterThan(0);
 		const row = models.find("google", "vertex_ai/gemini-3.5-flash");
-		expect([row?.contextWindow, row?.maxTokens]).toEqual([bundled?.contextWindow, bundled?.maxTokens]);
+		// The identity control: the listed id is offered and sent as listed.
+		expect(offered(models, "google")).toEqual(["vertex_ai/gemini-3.5-flash"]);
 		expect(row?.requestModelId ?? row?.id).toBe("vertex_ai/gemini-3.5-flash");
+		// The catalog's row for the id without its namespace lends the listed row nothing it did not state.
+		expect([row?.contextWindow, row?.maxTokens]).not.toEqual([bundled?.contextWindow, bundled?.maxTokens]);
 	});
 
 	test("K6: an unbundled responses alias with no limits remains a complete chat row", async () => {
@@ -660,16 +700,27 @@ describe("gateway list opt-in", () => {
 		const net = listing([{ id: "openai/review-responses-alias", mode: "responses" }]);
 		const models = registry(net.fetch);
 		await models.refreshProvider("openai", "online");
-		expect(offered(models, "openai")).toEqual(["review-responses-alias"]);
-		const row = models.find("openai", "review-responses-alias");
+		expect(offered(models, "openai")).toEqual(["openai/review-responses-alias"]);
+		const row = models.find("openai", "openai/review-responses-alias");
 		expect(row?.api).toBe("openai-responses");
-		expect(row?.requestModelId).toBe("openai/review-responses-alias");
+		expect(row?.requestModelId ?? row?.id).toBe("openai/review-responses-alias");
 		expect(row?.input).toEqual(["text"]);
 		expect(row?.cost).toEqual({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0 });
 	});
 
 	test("R8d: a held list under the old key cannot become the roster after a file reload", async () => {
 		configure({ openai: config() });
+		const sentinel = "openai/gpt-review-old-owner";
+		const answer = () => Response.json({ data: [{ id: sentinel, mode: "responses" }] });
+		// The positive leg, in a cache of its own: the same answer, with nothing superseding it, lands under the
+		// id it listed, so the absence below looks for the id that would leak.
+		const control = new ModelRegistry(auth, modelsPath, {
+			fetch: async input => (String(input) === CATALOG ? Response.json({}) : answer()),
+			cacheDbPath: path.join(dir, "control.db"),
+		});
+		await control.refreshProvider("openai", "online");
+		expect(offered(control, "openai")).toContain(sentinel);
+		expect(control.getProviderDiscoveryState("openai")?.models).toContain(sentinel);
 		const started = Promise.withResolvers<void>();
 		const release = Promise.withResolvers<void>();
 		const fetch: FetchImpl = async input => {
@@ -678,7 +729,7 @@ describe("gateway list opt-in", () => {
 			if (url.startsWith(GW) && new URL(url).pathname.endsWith("/models")) {
 				started.resolve();
 				await release.promise;
-				return Response.json({ data: [{ id: "openai/gpt-review-old-owner", mode: "responses" }] });
+				return answer();
 			}
 			return new Response("", { status: 503 });
 		};
@@ -689,8 +740,10 @@ describe("gateway list opt-in", () => {
 		const currentPass = models.refreshProvider("openai", "offline", { refreshCommandCredentials: true });
 		release.resolve();
 		await Promise.all([oldPass, currentPass]);
-		expect(offered(models, "openai")).not.toContain("gpt-review-old-owner");
-		expect(models.getProviderDiscoveryState("openai")?.models ?? []).not.toContain("gpt-review-old-owner");
+		for (const id of [sentinel, "gpt-review-old-owner"]) {
+			expect(offered(models, "openai")).not.toContain(id);
+			expect(models.getProviderDiscoveryState("openai")?.models ?? []).not.toContain(id);
+		}
 	});
 
 	test("R8g: an old gateway result held in landing preparation does not publish after reload", async () => {
@@ -707,14 +760,14 @@ describe("gateway list opt-in", () => {
 		const pass = models.refreshProvider("openai", "online");
 		await preparing.promise;
 		expect(net.requests).toHaveLength(1);
-		expect(models.getProviderDiscoveryState("openai")?.models).toContain("gpt-review-landing");
+		expect(models.getProviderDiscoveryState("openai")?.models).toContain("openai/gpt-review-landing");
 		configure({ openai: { ...config(), [KEY_FIELD]: "fixture-rotated-key" } });
 		// A file reload with no openai pass of its own: a later openai landing cannot mask the old one.
 		const current = models.refreshProvider("anthropic", "offline", { refreshCommandCredentials: true });
 		release.resolve();
 		await Promise.all([pass, current]);
-		expect(offered(models, "openai")).not.toContain("gpt-review-landing");
-		expect(models.getProviderDiscoveryState("openai")?.models ?? []).not.toContain("gpt-review-landing");
+		expect(offered(models, "openai")).not.toContain("openai/gpt-review-landing");
+		expect(models.getProviderDiscoveryState("openai")?.models ?? []).not.toContain("openai/gpt-review-landing");
 	});
 
 	for (const gateway of [true, false]) {
@@ -758,9 +811,9 @@ describe("gateway list opt-in", () => {
 					configure({ openai: { ...config(), [KEY_FIELD]: "fixture-rotated-key" } });
 					await models.refreshProvider("openai", "online", { refreshCommandCredentials: true });
 					expect(requests).toHaveLength(1);
-					expect(offered(models, "openai")).toEqual(["gpt-review-current"]);
+					expect(offered(models, "openai")).toEqual(["openai/gpt-review-current"]);
 					currentState = models.getProviderDiscoveryState("openai");
-					expect(currentState?.models).toEqual(["gpt-review-current"]);
+					expect(currentState?.models).toEqual(["openai/gpt-review-current"]);
 				} else {
 					models.registerProvider("openai", { baseUrl: "https://other.example/v1" });
 				}
@@ -773,7 +826,7 @@ describe("gateway list opt-in", () => {
 			expect(requests).toHaveLength(gateway ? 1 : 0);
 			expect(requests.every(url => !url.startsWith("https://other.example/v1"))).toBe(true);
 			if (gateway) {
-				expect(offered(models, "openai")).toEqual(["gpt-review-current"]);
+				expect(offered(models, "openai")).toEqual(["openai/gpt-review-current"]);
 				expect(models.getProviderDiscoveryState("openai")).toEqual(currentState);
 			}
 		});
@@ -841,14 +894,17 @@ describe("gateway list opt-in", () => {
 		await models.refreshProvider("openai", "online");
 		expect(net.requests).toHaveLength(1);
 		expect(net.requests[0].headers.get("authorization")).toBe("Bearer fixture-runtime-key");
-		expect(offered(models, "openai")).toEqual(["gpt-fixture-runtime"]);
+		// A runtime key's list filters nothing: its entry is offered beside the bundled peers it does not name.
+		// Red before the runtime-key fix: that list lands as the roster and leaves only `gpt-fixture-runtime`.
+		expect(offered(models, "openai")).toEqual(expect.arrayContaining(["gpt-fixture-runtime", "gpt-4o", "gpt-4.1"]));
 	});
 
 	test("K4: cold session resume discovers the saved unbundled model once", async () => {
 		configure({ openai: config() });
 		const net = listing([{ id: "openai/gpt-review-cold-only", mode: "responses" }]);
 		const models = registry(net.fetch);
-		expect(models.find("openai", "gpt-review-cold-only")).toBeUndefined();
+		// The saved selector names the listed row: provider `openai`, id `openai/gpt-review-cold-only`.
+		expect(models.find("openai", "openai/gpt-review-cold-only")).toBeUndefined();
 		const sessionFile = path.join(dir, "resume.jsonl");
 		const timestamp = new Date().toISOString();
 		fs.writeFileSync(
@@ -860,7 +916,7 @@ describe("gateway list opt-in", () => {
 					id: "saved",
 					parentId: null,
 					timestamp,
-					model: "openai/gpt-review-cold-only",
+					model: "openai/openai/gpt-review-cold-only",
 					role: "default",
 				},
 			]
@@ -891,7 +947,7 @@ describe("gateway list opt-in", () => {
 				toolNames: ["read"],
 			});
 			try {
-				expect(session.model?.id).toBe("gpt-review-cold-only");
+				expect(session.model?.id).toBe("openai/gpt-review-cold-only");
 				expect(net.requests).toHaveLength(1);
 			} finally {
 				await session.dispose();

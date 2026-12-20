@@ -143,6 +143,15 @@ describe("a transport with no base URL of its own refuses before it sends", () =
 					options,
 				)) as Send,
 		},
+		{
+			api: "xai-stt",
+			send: ((model, options) =>
+				transcribeAudio(
+					model,
+					{ audio: new Uint8Array([1, 2, 3]), mimeType: "audio/wav", responseFormat: "json" } as never,
+					options,
+				)) as Send,
+		},
 	] as const)("an $api request throws and sends nothing", async ({ api, send }) => {
 		const urls: string[] = [];
 		const fetch = (async (input: string | URL | Request) => {
@@ -218,5 +227,27 @@ describe("a transport with no base URL of its own refuses before it sends", () =
 		});
 		await judge.judge(request);
 		expect(urls).toEqual(["https://api.typesafe.ai/v1/systemone"]);
+	});
+
+	it.each([
+		{ api: "stencil-systemone", provider: "stencil" },
+		{ api: "subq-systemone", provider: "subq" },
+	] as const)("a $api judge with a blank base URL reaches its wire's own vendor root", async ({ api, provider }) => {
+		// Each of these wires names its vendor root for a blank one, so the request is absolute and is sent.
+		const urls: string[] = [];
+		const judge = new NativeJudge({
+			api,
+			provider,
+			model: "jev-test",
+			baseUrl: "",
+			apiKey: "probe-key",
+			fetch: async url => {
+				urls.push(String(url));
+				return new Response("{}", { status: refusedStatus });
+			},
+		});
+		await judge.judge(request).catch(() => undefined);
+		expect(urls.length).toBeGreaterThan(0);
+		expect(urls.every(url => url.startsWith("https://"))).toBe(true);
 	});
 });

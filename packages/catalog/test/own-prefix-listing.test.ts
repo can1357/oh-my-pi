@@ -71,17 +71,19 @@ const cases = [
 
 describe("a listing under the provider's own prefix", () => {
 	test.each(cases)(
-		"$provider maps it as its bare listing, under the listed wire id",
+		"$provider offers it as its own row, sent under the listed id",
 		async ({ provider, id, create }) => {
 			const listed = `${provider}/${id}`;
 			const rows = await create(gateway([listed])).fetchDynamicModels?.();
-			expect(rows?.find(row => row.id === id)?.requestModelId).toBe(listed);
-			expect(rows?.some(row => row.id.startsWith(`${provider}/`))).toBe(false);
+			const row = rows?.find(candidate => candidate.id === listed);
+			expect(row && (row.requestModelId ?? row.id)).toBe(listed);
+			// No row is folded onto the catalog's bare id.
+			expect(rows?.some(candidate => candidate.id === id)).toBe(false);
 
-			// Control: the bare listing maps to the same id without the listed wire id.
+			// Control: the bare listing maps to the bare id without the listed wire id.
 			const bare = await create(gateway([id])).fetchDynamicModels?.();
-			expect(bare?.find(row => row.id === id)).toBeDefined();
-			expect(bare?.find(row => row.id === id)?.requestModelId).not.toBe(listed);
+			expect(bare?.find(candidate => candidate.id === id)).toBeDefined();
+			expect(bare?.find(candidate => candidate.id === id)?.requestModelId).not.toBe(listed);
 		},
 	);
 
@@ -107,9 +109,12 @@ describe("a listing under the provider's own prefix", () => {
 		const create = (ids: string[]) =>
 			xaiOAuthModelManagerOptions({ apiKey: "k", baseUrl: GATEWAY, fetch: gateway(ids) }).fetchDynamicModels?.();
 		const rows = (await create([listed])) ?? [];
-		const injected = rows.filter(row => row.id !== id);
+		// The prefixed listing is its own row, sent as listed.
+		const own = rows.find(row => row.id === listed);
+		expect(own && (own.requestModelId ?? own.id)).toBe(listed);
+		const injected = rows.filter(row => row.id !== listed);
 		expect(injected.length).toBeGreaterThan(0);
-		expect(injected.filter(row => row.requestModelId !== `xai-oauth/${row.id}`).map(row => row.id)).toEqual([]);
+		expect(injected.filter(row => (row.requestModelId ?? row.id) !== row.id).map(row => row.id)).toEqual([]);
 
 		// Control: under a bare listing no injected row sends the listed model's id.
 		const bare = ((await create([id])) ?? []).filter(row => row.id !== id);
@@ -117,9 +122,10 @@ describe("a listing under the provider's own prefix", () => {
 		expect(bare.filter(row => (row.requestModelId ?? row.id) === id).map(row => row.id)).toEqual([]);
 	});
 
-	test("a redirected Anthropic listing under the prefix with no display name takes its models.dev name", async () => {
-		// The mapper sees the bare id (`ListingRoster`); the listed id says the listing had the
-		// prefix. Such a row is named from models.dev, and a bare one keeps its id.
+	test("a redirected Anthropic listing under the prefix is its own row, named as listed", async () => {
+		// A row is named and sent by the id the endpoint listed, and the mapper looks its metadata up
+		// by that id: a prefixed listing takes no models.dev name from its bare id. A bare listing
+		// with no display name keeps its id.
 		const fetch: FetchImpl = async input => {
 			if (new URL(String(input)).host === "gateway.example") {
 				return Response.json({
@@ -150,10 +156,13 @@ describe("a listing under the provider's own prefix", () => {
 		expect(
 			Object.fromEntries(rows.map(row => [row.id, { name: row.name, wire: row.requestModelId ?? row.id }])),
 		).toEqual({
-			"claude-prefixname-9": { name: "Claude Prefix Name 9", wire: "anthropic/claude-prefixname-9" },
+			"anthropic/claude-prefixname-9": {
+				name: "anthropic/claude-prefixname-9",
+				wire: "anthropic/claude-prefixname-9",
+			},
 			"claude-barename-9": { name: "claude-barename-9", wire: "claude-barename-9" },
 			// No models.dev entry and no display name: named as listed.
-			"claude-nodev-9": { name: "anthropic/claude-nodev-9", wire: "anthropic/claude-nodev-9" },
+			"anthropic/claude-nodev-9": { name: "anthropic/claude-nodev-9", wire: "anthropic/claude-nodev-9" },
 		});
 	});
 
@@ -165,8 +174,8 @@ describe("a listing under the provider's own prefix", () => {
 	] as const)(
 		"a $provider listing under the prefix with no name of its own is named as listed",
 		async ({ provider, id, create }) => {
-			// A row nothing names keeps its listed id as its name; the bare id the mapper sees is no
-			// better name. A row the catalog or the endpoint names keeps that name.
+			// A listing is its own row: one nothing names keeps its listed id as its name, and no row
+			// takes the bare id. A row the catalog or the endpoint names keeps that name.
 			const listed = `${provider}/${id}`;
 			const fetch: FetchImpl = async input => {
 				if (new URL(String(input)).host !== "gateway.example") return Response.json({});
@@ -183,7 +192,8 @@ describe("a listing under the provider's own prefix", () => {
 				redirected: true,
 			});
 			const rows = ((await options.fetchDynamicModels?.()) ?? []) as { id: string; name: string }[];
-			expect(rows.find(row => row.id === id)?.name).toBe(listed);
+			expect(rows.find(row => row.id === listed)?.name).toBe(listed);
+			expect(rows.some(row => row.id === id)).toBe(false);
 		},
 	);
 });

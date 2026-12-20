@@ -1,9 +1,10 @@
+import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
-import { readModelCache } from "@oh-my-pi/pi-catalog/model-cache";
+import { getModelCacheWriteStats, readModelCache } from "@oh-my-pi/pi-catalog/model-cache";
 import { resolveProviderModels } from "@oh-my-pi/pi-catalog/model-manager";
 import type { Api, ModelSpec, Provider } from "@oh-my-pi/pi-catalog/types";
 import { removeWithRetries } from "@oh-my-pi/pi-utils";
@@ -182,5 +183,42 @@ test("a migrated id in a retained roster keeps the endpoint's effort ladder and 
 		const row = failed.models.find(model => model.id === "bundled-model");
 		expect(row?.thinking).toMatchObject({ efforts: [Effort.Low, Effort.High], defaultLevel: Effort.High });
 		expect(row?.compat).toMatchObject({ supportsReasoningEffort: true, reasoningDisableMode: "none-effort" });
+	});
+});
+
+/** Resolves once `count` rows wait for the cache writer, checking at each turn of the event loop. */
+async function untilQueued(count: number): Promise<void> {
+	const deadline = Date.now() + 10_000;
+	while (getModelCacheWriteStats().queuedWrites < count) {
+		if (Date.now() > deadline) throw new Error(`fewer than ${count} cache writes ever queued`);
+		await new Promise(resolve => setImmediate(resolve));
+	}
+}
+
+test("a failed refresh's two cache writes never replace a newer list another refresh stores between them", async () => {
+	await withTempDir(async dir => {
+		const { state, options, stored } = endpoint(dir);
+		await resolveProviderModels(options(), "online");
+		// A catalog upgrade makes the failed refresh rewrite the retained roster, so its first write queues.
+		state.up = false;
+		state.staticModels = [{ ...bundled, contextWindow: 300_000 }];
+		// Another connection holds the write lock, so the rows wait in the writer's queue, in this order:
+		// the failed refresh's first write, then the newer list. Releasing the lock lands both, and only
+		// then does the failed refresh issue its second write.
+		const lock = new Database(path.join(dir, "models.db"));
+		try {
+			lock.run("BEGIN IMMEDIATE");
+			const queuedBefore = getModelCacheWriteStats().queuedWrites;
+			const failed = resolveProviderModels(options(), "online");
+			await untilQueued(queuedBefore + 1);
+			const newer = spec("openai-completions", "custom", "newer-model", { contextWindow: 70_000 });
+			const succeeded = resolveProviderModels({ ...options(), fetchDynamicModels: async () => [newer] }, "online");
+			await untilQueued(queuedBefore + 2);
+			lock.run("COMMIT");
+			await Promise.all([failed, succeeded]);
+		} finally {
+			lock.close();
+		}
+		expect(ids(stored()?.models ?? [])).toEqual(["newer-model"]);
 	});
 });

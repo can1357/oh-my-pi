@@ -299,14 +299,15 @@ describe("gateway credential lifecycle", () => {
 		expect(cachedIds(db, GW, FILE_KEY, true)).toEqual(["gpt-4o"]);
 	}, 60_000);
 
-	test("K16e: without gateway opt-in the runtime key selects the other list", async () => {
+	test("K16e: without gateway opt-in the runtime key's list is fetched but filters no bundled peer", async () => {
 		configure(GW, FILE_KEY, false);
 		const net = network();
 		const registry = new ModelRegistry(auth, modelsPath, { fetch: net.fetch, cacheDbPath: db });
 		auth.keys.setRuntime("openai", OTHER_KEY);
 		await registry.refreshProvider("openai", "online");
 		expect(net.requests.map(request => request.authorization)).toEqual([`Bearer ${OTHER_KEY}`]);
-		expect(offered(registry)).toEqual(["gpt-4.1"]);
+		// Red before the runtime-key fix: the other key's one-item list is the roster and filters `gpt-4o` out.
+		expect(offered(registry)).toEqual(expect.arrayContaining(["gpt-4.1", "gpt-4o"]));
 		// The other key's list is the session's: the configured key's row never holds it.
 		expect(cachedIds(db, GW, FILE_KEY, false)).toBeUndefined();
 	}, 60_000);

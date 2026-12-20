@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { fetchGeminiModels } from "@oh-my-pi/pi-catalog/discovery/gemini";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import type { FetchImpl } from "@oh-my-pi/pi-catalog/types";
 
 /** A fixture key, named so the repository's secret scan does not read it as a credential. */
@@ -54,5 +55,33 @@ describe("fetchGeminiModels", () => {
 	test("Google's own list keeps the pages read when reading stops early", async () => {
 		const read = ["gemini-2.5-flash", "gemini-2.5-pro"];
 		expect(await partReadLists(false)).toEqual({ repeated: read, capped: read, missing: ["gemini-2.5-pro"] });
+	});
+
+	test.each(["gemini-decision-1", "google/gemini-decision-1"])(
+		"a gateway that lists the catalog's judge as %s keeps it, on the judge's runner and under that id",
+		async listedId => {
+			// The judge generates no content; a redirected list keeps it as the catalog's judge, also when
+			// it is listed under the provider's own prefix: admission and kind read the id without it.
+			const specs = await fetchGeminiModels({
+				apiKey: TEST_KEY,
+				baseUrl: "https://gateway.example/v1beta",
+				redirected: true,
+				fetch: list({ "": { body: { models: [{ name: `models/${listedId}`, supportedGenerationMethods: [] }] } } }),
+			});
+			expect(specs?.map(spec => [spec.id, spec.api])).toEqual([[listedId, "google-decisions"]]);
+		},
+	);
+
+	test("a gateway that lists the catalog's image model under the provider's prefix keeps its image kind", async () => {
+		const bundled = getBundledModel("google", "gemini-nano-banana-3");
+		// Control: the catalog's row is an image model on the native API.
+		expect([bundled?.kind, bundled?.api]).toEqual(["image", "google-generative-ai"]);
+		const specs = await fetchGeminiModels({
+			apiKey: TEST_KEY,
+			baseUrl: "https://gateway.example/v1beta",
+			redirected: true,
+			fetch: list({ "": { ids: ["google/gemini-nano-banana-3"] } }),
+		});
+		expect(specs?.map(spec => [spec.id, spec.kind ?? "chat"])).toEqual([["google/gemini-nano-banana-3", "image"]]);
 	});
 });

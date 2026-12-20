@@ -5,6 +5,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import type { Api, Context, FetchImpl, Model } from "@oh-my-pi/pi-ai";
 import { buildParams } from "@oh-my-pi/pi-ai/providers/openai-responses";
+import { completeSimple } from "@oh-my-pi/pi-ai/stream";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import * as compatProviders from "@oh-my-pi/pi-catalog/compat/providers";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
@@ -19,12 +20,16 @@ import {
 } from "@oh-my-pi/pi-coding-agent/config/model-discovery";
 import { applyModelPatch, mergeDiscoveredModel } from "@oh-my-pi/pi-coding-agent/config/model-patch";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import { resolveCliModel } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
 import { cfgDisabledProviders } from "@oh-my-pi/pi-coding-agent/config/model-settings";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { cfgExtendedContext } from "@oh-my-pi/pi-coding-agent/session/context-settings";
+import { authService } from "@oh-my-pi/pi-coding-agent/thread/services/auth";
 import * as slicedWork from "@oh-my-pi/pi-coding-agent/utils/sliced-work";
-import { removeSyncWithRetries, Snowflake } from "@oh-my-pi/pi-utils";
+import { removeSyncWithRetries, Snowflake, VERSION } from "@oh-my-pi/pi-utils";
+import type { MirrorProbe } from "./fixtures/model-registry-mirror-worker";
+import { startServiceWorker } from "./helpers/service-worker";
 
 type Json = Record<string, unknown>;
 interface FetchCall {
@@ -54,6 +59,39 @@ function routes(table: Record<string, Route>): RoutedFetch {
 	};
 	const to = (prefix: string) => calls.filter(call => call.url.startsWith(prefix));
 	return Object.assign(fetchImpl, { calls, to });
+}
+
+/** The text of a request's body, however the transport handed it over. */
+async function requestText(input: string | URL | Request, init?: RequestInit): Promise<string> {
+	const body = init?.body;
+	if (typeof body === "string") return body;
+	if (body instanceof Uint8Array || body instanceof ArrayBuffer) return new TextDecoder().decode(body);
+	return input instanceof Request ? await input.clone().text() : "";
+}
+
+/** An OpenAI Responses stream whose one message is `text`. */
+function responsesReply(text: string): Response {
+	const item = { type: "message", id: "msg_fixture", role: "assistant" };
+	const events = [
+		{ type: "response.output_item.added", output_index: 0, item: { ...item, status: "in_progress", content: [] } },
+		{ type: "response.output_text.delta", item_id: "msg_fixture", output_index: 0, content_index: 0, delta: text },
+		{
+			type: "response.output_item.done",
+			output_index: 0,
+			item: { ...item, status: "completed", content: [{ type: "output_text", text }] },
+		},
+		{
+			type: "response.completed",
+			response: {
+				id: "resp_fixture",
+				status: "completed",
+				usage: { input_tokens: 10, output_tokens: 1, total_tokens: 11, input_tokens_details: { cached_tokens: 0 } },
+			},
+		},
+	];
+	return new Response(events.map(event => `data: ${JSON.stringify(event)}\n\n`).join(""), {
+		headers: { "content-type": "text/event-stream" },
+	});
 }
 
 /** Fixture keys, named so the repository's secret scan does not read them as credentials. */
@@ -165,6 +203,28 @@ describe("ModelRegistry runtime discovery", () => {
 
 	function cacheModels(cacheProviderId: string, models: Model[], updatedAt = Date.now()) {
 		writeModelCache(cacheProviderId, updatedAt, models, true, "", cacheDbPath);
+	}
+
+	/** Every stored cache row as text, so a check can ask whether an id was ever written to any table. */
+	function storedText(): string {
+		if (!fs.existsSync(cacheDbPath)) return "";
+		const db = new Database(cacheDbPath, { readonly: true });
+		try {
+			const decoder = new TextDecoder();
+			const tables = db.query("SELECT name FROM sqlite_master WHERE type = 'table'").all() as Array<{
+				name: string;
+			}>;
+			return tables
+				.flatMap(({ name }) => db.query(`SELECT * FROM "${name}"`).all() as Array<Record<string, unknown>>)
+				.map(row =>
+					Object.values(row)
+						.map(value => (value instanceof Uint8Array ? decoder.decode(value) : String(value)))
+						.join(" "),
+				)
+				.join("\n");
+		} finally {
+			db.close();
+		}
 	}
 
 	const ANTHROPIC_API = "https://api.anthropic.com/";
@@ -307,7 +367,7 @@ describe("ModelRegistry runtime discovery", () => {
 			expect(offered(registry, "anthropic")).toEqual(["claude-declared-4172", "claude-sonnet-4-5"]);
 		});
 
-		test("a prefixed-only gateway listing keeps its wire id and endpoint limits", async () => {
+		test("a prefixed-only gateway listing is offered and sent under its listed id, with the endpoint's limits", async () => {
 			writeRawModelsJson({ anthropic: { baseUrl: GATEWAY, ...credentials } });
 			const registry = newRegistry(
 				routes({
@@ -321,13 +381,16 @@ describe("ModelRegistry runtime discovery", () => {
 				}),
 			);
 			await registry.refreshProvider("anthropic", "online");
-			expect(offered(registry, "anthropic")).toEqual(["claude-other-roster-model", "claude-sonnet-4-5"]);
-			const model = registry.find("anthropic", "claude-sonnet-4-5");
+			expect(offered(registry, "anthropic")).toEqual(["anthropic/claude-sonnet-4-5", "claude-other-roster-model"]);
+			const model = registry.find("anthropic", "anthropic/claude-sonnet-4-5");
 			const bundled = getBundledModel("anthropic", "claude-sonnet-4-5");
-			expect(model?.requestModelId).toBe("anthropic/claude-sonnet-4-5");
+			expect(model?.requestModelId ?? model?.id).toBe("anthropic/claude-sonnet-4-5");
 			expect(model?.contextWindow).toBe(36_000);
-			expect(model?.name).toBe(bundled?.name);
-			expect(model?.input).toEqual(bundled?.input);
+			// The listing names no model, so the row takes no name from the catalog's row for its local id.
+			expect(model?.name).not.toBe(bundled?.name);
+			// The bundled bare row is not listed, so not offered; its exact selector still sends its own id.
+			const bare = registry.find("anthropic", "claude-sonnet-4-5");
+			expect(bare?.requestModelId ?? bare?.id).toBe("claude-sonnet-4-5");
 		});
 
 		test("a catalog model its endpoint did not list is not offered, but its exact selector still reaches that endpoint", async () => {
@@ -1009,6 +1072,345 @@ describe("ModelRegistry runtime discovery", () => {
 			expect(offered(newRegistry(offline), "openai")).not.toContain("gpt-runtime-key-only-4172");
 		});
 
+		describe("a list fetched under a runtime key is the session's: never stored, never a filter", () => {
+			const KEY_A = "gateway-key";
+			const KEY_B2 = "key-b2";
+			// Ids only key A's list, or only key B's, names: a scan for one finds where that list went.
+			const A_ONLY = "gpt-key-a-only-4172";
+			const B_ONLY = "gpt-key-b-only-4172";
+			/**
+			 * The endpoint's list as each bearer sees it; a key with no list gets 503. `onAsked` runs after the
+			 * request is recorded and before it is answered, so a row can hold the reply there.
+			 */
+			const listsByKey = (
+				lists: Record<string, readonly string[]>,
+				onAsked?: (key: string) => void | Promise<void>,
+			): RoutedFetch =>
+				routes({
+					"https://catalog.stencil.so/models.json.zstd": {},
+					[`${GATEWAY}*`]: async call => {
+						const key = call.headers.get("authorization")?.replace(/^Bearer /, "") ?? "";
+						await onAsked?.(key);
+						const ids = lists[key];
+						return ids ? { data: ids.map(id => ({ id })) } : new Response("unavailable", { status: 503 });
+					},
+				});
+			/** The `authorization` header of every list request, in order. */
+			const listKeys = (fetch: RoutedFetch) => fetch.to(GATEWAY).map(call => call.headers.get("authorization"));
+			const configureKeyA = () => writeRawModelsJson({ openai: { baseUrl: GATEWAY, ...credentials } });
+
+			test("B6b: under a runtime key, a model the configured key's list omits is offered at startup and after online-if-uncached", async () => {
+				configureKeyA();
+				const fetch = listsByKey({ [KEY_A]: ["gpt-4o"], [SECOND_KEY]: ["gpt-4.1"] });
+				const underA = newRegistry(fetch);
+				await underA.refreshProvider("openai", "online");
+				// Control: under the configured key its list is the roster, which leaves `gpt-4.1` out.
+				expect(offered(underA, "openai")).toEqual(["gpt-4o"]);
+				authStorage.keys.setRuntime("openai", SECOND_KEY);
+				const underB = newRegistry(fetch);
+				// Red before the runtime-key fix: the startup reads the configured key's stored roster and filters
+				// by it under key B, so `gpt-4.1` is left out.
+				expect(offered(underB, "openai")).toContain("gpt-4.1");
+				await underB.refreshProvider("openai", "online-if-uncached");
+				expect(offered(underB, "openai")).toContain("gpt-4.1");
+			});
+
+			test("R: under a runtime key whose list fails, a model the configured key's list omits is offered", async () => {
+				configureKeyA();
+				// Key B has no list: its request answers 503.
+				const fetch = listsByKey({ [KEY_A]: ["gpt-4o"] });
+				await newRegistry(fetch).refreshProvider("openai", "online");
+				authStorage.keys.setRuntime("openai", SECOND_KEY);
+				const underB = newRegistry(fetch);
+				await underB.refreshProvider("openai", "online");
+				// Control: key B's request was sent, and failed.
+				expect(listKeys(fetch)).toContain(`Bearer ${SECOND_KEY}`);
+				// Red before the runtime-key fix: the failed pass keeps the configured key's stored roster as the
+				// roster, which leaves `gpt-4.1` out.
+				expect(offered(underB, "openai")).toContain("gpt-4.1");
+			});
+
+			test("T: under a second runtime key, the first runtime key's list filters nothing", async () => {
+				configureKeyA();
+				const fetch = listsByKey({
+					[KEY_A]: ["gpt-4o"],
+					[SECOND_KEY]: ["gpt-4o", "gpt-4.1"],
+					[KEY_B2]: ["gpt-4o", "gpt-4o-mini"],
+				});
+				await newRegistry(fetch).refreshProvider("openai", "online");
+				authStorage.keys.setRuntime("openai", SECOND_KEY);
+				const session = newRegistry(fetch);
+				await session.refreshProvider("openai", "online");
+				// Control: the first runtime key's list was asked with that key.
+				expect(listKeys(fetch)).toEqual([`Bearer ${KEY_A}`, `Bearer ${SECOND_KEY}`]);
+				authStorage.keys.setRuntime("openai", KEY_B2);
+				// Red before the runtime-key fix: the first runtime key's list landed as the roster and still
+				// filters under the second key, so `gpt-4o-mini` is left out.
+				expect(offered(session, "openai")).toContain("gpt-4o-mini");
+				await session.refreshProvider("openai", "online-if-uncached");
+				expect(offered(session, "openai")).toContain("gpt-4o-mini");
+				await session.refreshProvider("openai", "online");
+				expect(listKeys(fetch).at(-1)).toBe(`Bearer ${KEY_B2}`);
+				expect(offered(session, "openai")).toContain("gpt-4o-mini");
+			});
+
+			test("K: a runtime key removed right after it is selected leaves its list in no stored row", async () => {
+				configureKeyA();
+				const fetch = listsByKey({ [KEY_A]: ["gpt-4o", A_ONLY], [SECOND_KEY]: ["gpt-4o", B_ONLY] });
+				await newRegistry(fetch).refreshProvider("openai", "online");
+				authStorage.keys.setRuntime("openai", SECOND_KEY);
+				// The pass selects its key through `keys.peek`; the runtime key goes away as soon as B is selected.
+				const peek = authStorage.keys.peek.bind(authStorage.keys);
+				let removed = false;
+				vi.spyOn(authStorage.keys, "peek").mockImplementation(async (provider, options) => {
+					const key = await peek(provider, options);
+					if (!removed && provider === "openai" && key === SECOND_KEY) {
+						removed = true;
+						authStorage.keys.removeRuntime("openai");
+					}
+					return key;
+				});
+				await newRegistry(fetch).refreshProvider("openai", "online");
+				// Control: key B was selected and removed, and its request still went out with B.
+				expect(removed).toBe(true);
+				expect(listKeys(fetch)).toEqual([`Bearer ${KEY_A}`, `Bearer ${SECOND_KEY}`]);
+				const stored = storedText();
+				// Red before the runtime-key fix: the write-time guard reads the key source after removeRuntime,
+				// sees the configured key, and stores B's list in the configured key's row.
+				expect(stored.includes(B_ONLY)).toBe(false);
+				// Control: the same scan finds A's list, so it could find B's.
+				expect(stored.includes(A_ONLY)).toBe(true);
+				expect(offered(newRegistry(offline), "openai")).not.toContain(B_ONLY);
+			});
+
+			test("K-oauth: a runtime key the expired-login fallback selects, removed while its list is held, leaves that list unstored", async () => {
+				// No configured key: the provider's only credential is a stored OAuth login whose access token expired.
+				writeRawModelsJson({ openai: { baseUrl: GATEWAY } });
+				await authStorage.credentials.set("openai", [
+					{
+						type: "oauth",
+						access: "expired-openai-access",
+						refresh: "openai-refresh",
+						expires: Date.now() - 60_000,
+					},
+				]);
+				// A stored row the scan must find, so a scan that finds no B list is not a blind one.
+				const SCAN_CONTROL = "gpt-scan-control-4172";
+				cacheModels("runtime-key-scan-control", [
+					{ ...getBundledModel("openai", "gpt-4o")!, id: SCAN_CONTROL, name: SCAN_CONTROL },
+				] as Model[]);
+				const replyAsked = Promise.withResolvers<void>();
+				const replyRelease = Promise.withResolvers<void>();
+				const fetch = listsByKey({ [SECOND_KEY]: ["gpt-4o", B_ONLY] }, async key => {
+					if (key !== SECOND_KEY) return;
+					replyAsked.resolve();
+					await replyRelease.promise;
+				});
+				const peekReached = Promise.withResolvers<void>();
+				const peekRelease = Promise.withResolvers<void>();
+				const peek = authStorage.keys.peek.bind(authStorage.keys);
+				let peekHeld = false;
+				vi.spyOn(authStorage.keys, "peek").mockImplementation(async (provider, options) => {
+					// The first peek reads before key B is set, finds no usable key, and answers after B is set.
+					const key = await peek(provider, options);
+					if (provider === "openai" && !peekHeld) {
+						peekHeld = true;
+						peekReached.resolve();
+						await peekRelease.promise;
+					}
+					return key;
+				});
+				const registry = newRegistry(fetch);
+				const fallback = vi.spyOn(registry, "getApiKeyForProvider");
+				const pass = registry.refreshProvider("openai", "online");
+				try {
+					await Promise.race([peekReached.promise, pass]);
+					expect(peekHeld).toBe(true);
+					authStorage.keys.setRuntime("openai", SECOND_KEY);
+					peekRelease.resolve();
+					await Promise.race([replyAsked.promise, pass]);
+					// Control: the peek missed, so the fallback supplied key B, and the request went out with it.
+					expect(fallback.mock.calls.map(([provider]) => provider)).toContain("openai");
+					expect(listKeys(fetch)).toEqual([`Bearer ${SECOND_KEY}`]);
+					authStorage.keys.removeRuntime("openai");
+				} finally {
+					peekRelease.resolve();
+					replyRelease.resolve();
+				}
+				await pass;
+				const stored = storedText();
+				// Red before the runtime-key fix: the write-time guard sees no runtime key once removeRuntime has
+				// run, and stores B's list in the configured row.
+				expect(stored.includes(B_ONLY)).toBe(false);
+				expect(stored.includes(SCAN_CONTROL)).toBe(true);
+				expect(offered(newRegistry(offline), "openai")).not.toContain(B_ONLY);
+			});
+
+			test("B6c: a runtime key's list reply held across removeRuntime is not stored", async () => {
+				configureKeyA();
+				const replyAsked = Promise.withResolvers<void>();
+				const replyRelease = Promise.withResolvers<void>();
+				const fetch = listsByKey({ [KEY_A]: ["gpt-4o", A_ONLY], [SECOND_KEY]: ["gpt-4o", B_ONLY] }, async key => {
+					if (key !== SECOND_KEY) return;
+					replyAsked.resolve();
+					await replyRelease.promise;
+				});
+				await newRegistry(fetch).refreshProvider("openai", "online");
+				authStorage.keys.setRuntime("openai", SECOND_KEY);
+				const pass = newRegistry(fetch).refreshProvider("openai", "online");
+				try {
+					await Promise.race([replyAsked.promise, pass]);
+					// Control: the request went out with key B, and its reply is held.
+					expect(listKeys(fetch)).toEqual([`Bearer ${KEY_A}`, `Bearer ${SECOND_KEY}`]);
+					authStorage.keys.removeRuntime("openai");
+				} finally {
+					replyRelease.resolve();
+				}
+				await pass;
+				const stored = storedText();
+				// Red before the runtime-key fix: the write-time guard reads the key source after removeRuntime and
+				// stores B's list in the configured key's row.
+				expect(stored.includes(B_ONLY)).toBe(false);
+				expect(stored.includes(A_ONLY)).toBe(true);
+				expect(offered(newRegistry(offline), "openai")).not.toContain(B_ONLY);
+			});
+
+			test("E: an empty runtime override is no runtime key: the configured key's list is stored and filters at a restart", async () => {
+				configureKeyA();
+				const fetch = listsByKey({ [KEY_A]: ["gpt-4o"] });
+				authStorage.keys.setRuntime("openai", "");
+				await newRegistry(fetch).refreshProvider("openai", "online");
+				// Companion: the list is asked with the configured key, and no request carries an empty bearer.
+				expect(listKeys(fetch)).toEqual([`Bearer ${KEY_A}`]);
+				authStorage.keys.removeRuntime("openai");
+				// Red before the runtime-key fix: the write-time guard counts the empty override as a runtime key and
+				// stores nothing, so the restart has no roster and offers the whole catalog.
+				expect(offered(newRegistry(offline), "openai")).toEqual(["gpt-4o"]);
+			});
+
+			test("E-worker: under an empty runtime override a worker keeps the configured key's roster, as its owner does", async () => {
+				// Control: passes before and after the runtime-key fix. Before it, no roster check reads a key source;
+				// after it, the worker asks its owner, which reads an empty override as no runtime key. Either way A's
+				// roster filters on both threads. Its witness is a worker that reads the empty override as a runtime
+				// key (the old `keys.source` answer): that worker drops A's roster while the owner keeps it.
+				configureKeyA();
+				const fetch = listsByKey({ [KEY_A]: ["gpt-4o"] });
+				const owner = newRegistry(fetch);
+				await owner.refreshProvider("openai", "online");
+				expect(listKeys(fetch)).toEqual([`Bearer ${KEY_A}`]);
+				const worker = await startServiceWorker<MirrorProbe>(
+					new URL("./fixtures/model-registry-mirror-worker.ts", import.meta.url),
+					[authService],
+				);
+				try {
+					const workerOffers = async () => [
+						await worker.probe.available(owner, "openai", "gpt-4o"),
+						await worker.probe.available(owner, "openai", "gpt-4.1"),
+					];
+					// These reads build the worker's mirror and warm its auth table under key A.
+					expect(await workerOffers()).toEqual([true, false]);
+					authStorage.keys.setRuntime("openai", "");
+					expect(offered(owner, "openai")).toEqual(["gpt-4o"]);
+					expect(await workerOffers()).toEqual([true, false]);
+				} finally {
+					await worker.stop();
+				}
+			}, 60_000);
+
+			test("E-worker-env: with the key from the environment, an empty runtime override keeps the worker's roster, as its owner's", async () => {
+				// The worker first reads after the empty override is set, so its availability table already counts
+				// that override as a runtime key (`keys.source`). A worker that classified an `env` answer from that
+				// table would drop the roster its owner keeps; it must take the owner's own answer.
+				const previous = Bun.env.OPENAI_API_KEY;
+				Bun.env.OPENAI_API_KEY = KEY_A;
+				writeRawModelsJson({ openai: { baseUrl: GATEWAY } });
+				const fetch = listsByKey({ [KEY_A]: ["gpt-4o"] });
+				const owner = newRegistry(fetch);
+				const worker = await startServiceWorker<MirrorProbe>(
+					new URL("./fixtures/model-registry-mirror-worker.ts", import.meta.url),
+					[authService],
+				);
+				try {
+					await owner.refreshProvider("openai", "online");
+					// Control: the environment's key listed the roster.
+					expect(listKeys(fetch)).toEqual([`Bearer ${KEY_A}`]);
+					authStorage.keys.setRuntime("openai", "");
+					// Control: the owner still filters by the environment key's roster.
+					expect(offered(owner, "openai")).toEqual(["gpt-4o"]);
+					expect([
+						await worker.probe.available(owner, "openai", "gpt-4o"),
+						await worker.probe.available(owner, "openai", "gpt-4.1"),
+					]).toEqual([true, false]);
+				} finally {
+					await worker.stop();
+					if (previous === undefined) delete Bun.env.OPENAI_API_KEY;
+					else Bun.env.OPENAI_API_KEY = previous;
+				}
+			}, 60_000);
+
+			test("X: once a runtime key's pass ends, its list filters nothing until the configured key lists again", async () => {
+				configureKeyA();
+				const fetch = listsByKey({ [KEY_A]: ["gpt-4o", "gpt-4o-mini"], [SECOND_KEY]: ["gpt-4o", "gpt-4.1"] });
+				const registry = newRegistry(fetch);
+				await registry.refreshProvider("openai", "online");
+				// Control: the configured key's list is the roster.
+				expect(offered(registry, "openai")).toEqual(["gpt-4o", "gpt-4o-mini"]);
+				authStorage.keys.setRuntime("openai", SECOND_KEY);
+				await registry.refreshProvider("openai", "online");
+				expect(listKeys(fetch)).toEqual([`Bearer ${KEY_A}`, `Bearer ${SECOND_KEY}`]);
+				authStorage.keys.removeRuntime("openai");
+				// Red before the runtime-key fix: B's list landed as the authoritative roster and still filters, so
+				// A's `gpt-4o-mini` is left out.
+				expect(offered(registry, "openai")).toEqual(expect.arrayContaining(["gpt-4o-mini", "gpt-4.1"]));
+				// A's filter returns at a restart and at the next configured-key list.
+				expect(offered(newRegistry(offline), "openai")).toEqual(["gpt-4o", "gpt-4o-mini"]);
+				await registry.refreshProvider("openai", "online");
+				expect(listKeys(fetch).at(-1)).toBe(`Bearer ${KEY_A}`);
+				expect(offered(registry, "openai")).toEqual(["gpt-4o", "gpt-4o-mini"]);
+			});
+
+			test("V3: a roster stored in the endpoint-v2 row is not read: a configured-key restart offers the catalog and lists again", async () => {
+				// Key B's list (K's payload) in the row where an earlier build stored every list, a runtime key's
+				// included. This build's cache writer stores it, so every check but the row's name passes.
+				const v2Row = `${resolveModelCacheProviderId("openai", { baseUrl: GATEWAY })}:endpoint-v2:${Bun.hash(`${KEY_A}\u0000${GATEWAY}`).toString(36)}`;
+				const gpt4o = { ...getBundledModel("openai", "gpt-4o")!, baseUrl: GATEWAY };
+				cacheModels(v2Row, [gpt4o, { ...gpt4o, id: B_ONLY, name: B_ONLY }] as Model[]);
+				// Control: this build reads the row back as written.
+				expect(readModelCache(v2Row, 3_600_000, Date.now, cacheDbPath)?.models.map(model => model.id)).toContain(
+					B_ONLY,
+				);
+				configureKeyA();
+				const fetch = listsByKey({ [KEY_A]: ["gpt-4o", "gpt-4.1"] });
+				const restarted = newRegistry(fetch);
+				const atStartup = offered(restarted, "openai");
+				expect(listKeys(fetch)).toEqual([]);
+				// Red before the runtime-key fix: the restart reads the endpoint-v2 row, so it offers B's sentinel
+				// and filters `gpt-4.1` out.
+				expect(atStartup.includes(B_ONLY)).toBe(false);
+				expect(atStartup).toContain("gpt-4.1");
+				await restarted.refreshProvider("openai", "online-if-uncached");
+				// The cold fetch: no row this build reads answers for the endpoint.
+				expect(listKeys(fetch)).toEqual([`Bearer ${KEY_A}`]);
+			});
+
+			test("P: a list fetched under a runtime key never reaches a stored row", async () => {
+				// Control: passes before and after the runtime-key fix. Before it, the write-time guard still sees key
+				// B when this steady pass writes; after it, the pass carries the runtime flag from its key's selection.
+				configureKeyA();
+				const fetch = listsByKey({ [KEY_A]: ["gpt-4o", A_ONLY], [SECOND_KEY]: ["gpt-4o", B_ONLY] });
+				await newRegistry(fetch).refreshProvider("openai", "online");
+				authStorage.keys.setRuntime("openai", SECOND_KEY);
+				await newRegistry(fetch).refreshProvider("openai", "online");
+				authStorage.keys.removeRuntime("openai");
+				expect(listKeys(fetch)).toEqual([`Bearer ${KEY_A}`, `Bearer ${SECOND_KEY}`]);
+				const stored = storedText();
+				// The same scan finds A's list, so it could find B's.
+				expect(stored.includes(A_ONLY)).toBe(true);
+				expect(stored.includes(B_ONLY)).toBe(false);
+				expect(offered(newRegistry(offline), "openai")).not.toContain(B_ONLY);
+			});
+		});
+
 		test("Anthropic in Foundry mode at another path of the same origin keeps the catalog", async () => {
 			const saved = ["CLAUDE_CODE_USE_FOUNDRY", "FOUNDRY_BASE_URL"].map(name => [name, Bun.env[name]] as const);
 			try {
@@ -1624,6 +2026,26 @@ describe("ModelRegistry runtime discovery", () => {
 					});
 				});
 
+				test("Ollama Cloud keeps every private tag its proxy lists, as before", async () => {
+					// A team's own tags are the endpoint's: `acme-private` is in no known family, and
+					// `claude-acme` borrows another vendor's name without being its model. Ollama Cloud offers
+					// what its proxy lists, as before this change.
+					const registry = await atGateway("ollama-cloud", {
+						[`${GATEWAY}/api/tags`]: {
+							models: [
+								{ model: "kimi-k2.6" },
+								{ model: "acme-private:latest" },
+								{ model: "claude-acme:latest" },
+							],
+						},
+						[`${GATEWAY}/api/show`]: { capabilities: ["completion"] },
+					});
+					// Control: the catalog's own model is listed.
+					expect(registry.find("ollama-cloud", "kimi-k2.6")).toBeDefined();
+					expect(registry.find("ollama-cloud", "acme-private:latest")).toBeDefined();
+					expect(registry.find("ollama-cloud", "claude-acme:latest")).toBeDefined();
+				});
+
 				test("Fireworks, whose control-plane mapper reads contextLength and supportsImageInput", async () => {
 					const record = (id: string, extra: Json = {}) => ({
 						name: `accounts/fireworks/models/${id}`,
@@ -1975,19 +2397,22 @@ describe("ModelRegistry runtime discovery", () => {
 					}));
 					const listed = new Map(rows.map(row => [row.id as string, row]));
 					const models = await offeredFrom(`https://gateway-${round}.example/v1`, rows);
+					const offeredIds = models.map(model => model.id).sort();
 					const offeredWireIds = models.map(model => model.requestModelId ?? model.id).sort();
-					// A listing under the provider's own prefix that the endpoint also lists bare names the
-					// same model, which is offered once, under the bare id.
-					const expectedWireIds = [...listed.keys()]
-						.filter(id => !(id.startsWith("xai-oauth/") && listed.has(id.slice("xai-oauth/".length))))
-						.sort();
+					// Each listing is its own row, named by the id the endpoint gave and sent under it: a model the
+					// endpoint lists both bare and under the provider's own prefix is offered twice, once under each id.
+					const expectedIds = [...listed.keys()].sort();
 					const where = `round ${round}, listed ${JSON.stringify(ids)}`;
-					if (JSON.stringify(offeredWireIds) !== JSON.stringify(expectedWireIds)) {
-						mismatches.push(`${where}: offered ${JSON.stringify(offeredWireIds)}`);
+					if (JSON.stringify([offeredIds, offeredWireIds]) !== JSON.stringify([expectedIds, expectedIds])) {
+						mismatches.push(
+							`${where}: offered ${JSON.stringify(offeredIds)}, sent as ${JSON.stringify(offeredWireIds)}`,
+						);
 						continue;
 					}
 					for (const model of models) {
-						const row = listed.get(model.requestModelId ?? model.id)!;
+						// A listing under the prefix is described by its own row alone: the curated row of its
+						// local id lends it nothing, so `curated` is read by the listed id.
+						const row = listed.get(model.id)!;
 						const architecture = row.architecture as Json | undefined;
 						const expected = {
 							contextWindow: row.context_length,
@@ -2006,6 +2431,127 @@ describe("ModelRegistry runtime discovery", () => {
 					}
 				}
 				expect(mismatches).toEqual([]);
+			});
+		});
+
+		describe("F6: a listing is its own row, named by the id the endpoint gave and sent under that id", () => {
+			/** The model id an OpenAI Responses request for `providerId`'s row `id` carries; undefined without that row. */
+			const sentAs = (registry: ModelRegistry, providerId: string, id: string) => {
+				const model = registry.find(providerId, id);
+				return (
+					model &&
+					buildParams(model as Model<"openai-responses">, { messages: [] }, undefined, undefined).params.model
+				);
+			};
+
+			for (const listedIds of [
+				["grok-4", "xai/grok-4"],
+				["xai/grok-4", "grok-4"],
+			] as const) {
+				test(`B-xai: grok-4 and xai/grok-4, listed ${listedIds.join(" then ")}, are two deployments, each reached by its own selector`, async () => {
+					expect(getBundledModel("xai", "grok-4")).toBeDefined();
+					writeRawModelsJson({ xai: { baseUrl: GATEWAY, ...credentials } });
+					// Each deployment answers with its own text, so a request that reaches the other one shows.
+					const replies: Record<string, string> = {
+						"grok-4": "the bare deployment answers",
+						"xai/grok-4": "the prefixed deployment answers",
+					};
+					const sent: string[] = [];
+					const fetch: FetchImpl = async (input, init) => {
+						const url = input instanceof Request ? input.url : String(input);
+						if (url === "https://catalog.stencil.so/models.json.zstd") return Response.json({});
+						if (!url.startsWith(GATEWAY)) return new Response("", { status: 404 });
+						// Everything at the endpoint but a model request is its list.
+						if (!new URL(url).pathname.endsWith("/responses")) {
+							return Response.json({ data: listedIds.map(id => ({ id })) });
+						}
+						const model = String((JSON.parse(await requestText(input, init)) as Json).model);
+						sent.push(model);
+						return responsesReply(replies[model] ?? `no deployment is named ${model}`);
+					};
+					const registry = newRegistry(fetch);
+					await registry.refreshProvider("xai", "online");
+					expect(offered(registry, "xai")).toEqual(expect.arrayContaining(["grok-4", "xai/grok-4"]));
+					const outcome: Record<string, unknown> = {};
+					for (const selector of ["xai/grok-4", "xai/xai/grok-4"]) {
+						const model = resolveCliModel({ cliModel: selector, modelRegistry: registry }).model;
+						const message =
+							model &&
+							(await completeSimple(
+								model,
+								{ messages: [{ role: "user", content: "hello", timestamp: 0 }] },
+								{ apiKey: "gateway-key", fetch },
+							));
+						const text = message?.content.flatMap(block => (block.type === "text" ? [block.text] : [])).join("");
+						outcome[selector] = { id: model?.id, sent: sent.splice(0), reply: text || message?.errorMessage };
+					}
+					expect(outcome).toEqual({
+						"xai/grok-4": { id: "grok-4", sent: ["grok-4"], reply: "the bare deployment answers" },
+						"xai/xai/grok-4": {
+							id: "xai/grok-4",
+							sent: ["xai/grok-4"],
+							reply: "the prefixed deployment answers",
+						},
+					});
+				});
+			}
+
+			test("B-prefixed: each own-prefix listing is offered and sent under its listed id and borrows no catalog metadata; the bundled bare row keeps its own id", async () => {
+				// Three legs, so the two admission paths are told apart: (a) bundled, but no Responses name rule
+				// names it, so only the catalog lookup on its local id admits it; (b) not bundled, so only the name
+				// rule admits it; (c) bundled and named by the rule, so either path alone admits it.
+				const daybreak = getBundledModel("openai", "daybreak-red-latest" as never);
+				const mini = getBundledModel("openai", "gpt-4o-mini");
+				expect(daybreak).toBeDefined();
+				expect(getBundledModel("openai", "gpt-zz-9" as never)).toBeUndefined();
+				expect(mini?.cost.input).toBeGreaterThan(0);
+				writeRawModelsJson({ openai: { baseUrl: GATEWAY, ...credentials } });
+				const listed = ["openai/daybreak-red-latest", "openai/gpt-zz-9", "openai/gpt-4o-mini"];
+				const registry = newRegistry(listing({ [GATEWAY]: listed }));
+				await registry.refreshProvider("openai", "online");
+				expect(offered(registry, "openai")).toEqual(expect.arrayContaining(listed));
+				expect(listed.map(id => [id, sentAs(registry, "openai", id)])).toEqual(listed.map(id => [id, id]));
+				// Nothing the endpoint did not state comes from the catalog's row for the local id.
+				expect(registry.find("openai", "openai/daybreak-red-latest")?.name).not.toBe(daybreak?.name);
+				expect(registry.find("openai", "openai/gpt-4o-mini")?.name).not.toBe(mini?.name);
+				expect(registry.find("openai", "openai/gpt-4o-mini")?.cost).not.toEqual(mini?.cost);
+				// The bundled bare row is not listed, so not offered, and its exact selector still sends its own id.
+				expect(sentAs(registry, "openai", "gpt-4o-mini")).toBe("gpt-4o-mini");
+			});
+
+			test("B-alias: an authored alias and its target, both listed under the prefix, are two rows, each sent as listed", async () => {
+				// The catalog's `gpt-5.6-sol-pro` is an alias whose requests carry `gpt-5.6-sol`.
+				expect(getBundledModel("openai", "gpt-5.6-sol-pro")?.requestModelId).toBe("gpt-5.6-sol");
+				writeRawModelsJson({ openai: { baseUrl: GATEWAY, ...credentials } });
+				const listed = ["openai/gpt-5.6-sol-pro", "openai/gpt-5.6-sol"];
+				const registry = newRegistry(listing({ [GATEWAY]: listed }));
+				await registry.refreshProvider("openai", "online");
+				expect(offered(registry, "openai")).toEqual(expect.arrayContaining(listed));
+				// The listed alias lends nothing from the bare alias's catalog row, its target included.
+				expect(listed.map(id => [id, sentAs(registry, "openai", id)])).toEqual(listed.map(id => [id, id]));
+			});
+
+			test("B-alias-only: a list holding only the bare alias sends the alias's authored target, as upstream does", async () => {
+				expect(getBundledModel("openai", "gpt-5.6-sol-pro")?.requestModelId).toBe("gpt-5.6-sol");
+				writeRawModelsJson({ openai: { baseUrl: GATEWAY, ...credentials } });
+				const registry = newRegistry(listing({ [GATEWAY]: ["gpt-5.6-sol-pro"] }));
+				await registry.refreshProvider("openai", "online");
+				expect(offered(registry, "openai")).toContain("gpt-5.6-sol-pro");
+				// A gateway can serve a target it does not list: sending the alias itself fails where upstream works.
+				expect(sentAs(registry, "openai", "gpt-5.6-sol-pro")).toBe("gpt-5.6-sol");
+			});
+
+			test("B-alias-colisted: with no list yet, or with its target listed beside it, the alias sends its authored target", async () => {
+				expect(getBundledModel("openai", "gpt-5.6-sol-pro")?.requestModelId).toBe("gpt-5.6-sol");
+				writeRawModelsJson({ openai: { baseUrl: GATEWAY, ...credentials } });
+				// The catalog alone: the endpoint has not answered, so the bundled alias is served as it is.
+				const catalogOnly = newRegistry(routes({ "https://catalog.stencil.so/models.json.zstd": {} }));
+				await catalogOnly.refreshProvider("openai", "online");
+				expect(sentAs(catalogOnly, "openai", "gpt-5.6-sol-pro")).toBe("gpt-5.6-sol");
+				const colisted = newRegistry(listing({ [GATEWAY]: ["gpt-5.6-sol-pro", "gpt-5.6-sol"] }));
+				await colisted.refreshProvider("openai", "online");
+				expect(offered(colisted, "openai")).toEqual(expect.arrayContaining(["gpt-5.6-sol", "gpt-5.6-sol-pro"]));
+				expect(sentAs(colisted, "openai", "gpt-5.6-sol-pro")).toBe("gpt-5.6-sol");
 			});
 		});
 
@@ -3184,6 +3730,110 @@ describe("ModelRegistry runtime discovery", () => {
 				restarted: expected,
 			});
 		});
+
+		describe("a list fetched under a runtime key is never stored", () => {
+			const LIST = `${ROOT}/claude/v1/models`;
+			const A_ONLY = "claude-key-a-only-4172";
+			const B_ONLY = "claude-key-b-only-4172";
+			const answer = (...ids: string[]) => ({ data: ids.map(id => ({ id })) });
+			/** The `x-api-key` of every list request, in order. */
+			const listKeys = (fetch: RoutedFetch) => fetch.to(LIST).map(call => call.headers.get("x-api-key"));
+			/** The entry with configured key A, whose list is stored in the entry's row first. */
+			const seedA = async (fetch: RoutedFetch) => {
+				writeRawModelsJson({
+					"claude-team": { api: "anthropic-messages", baseUrl: `${ROOT}/claude`, ...credentials },
+				});
+				await newRegistry(fetch).refreshProvider("claude-team", "online");
+				// Control: A's row is stored, and a restart reads it as the roster.
+				expect(listed(newRegistry(offline), "claude-team")).toEqual([A_ONLY, "claude-sonnet-4-5"]);
+			};
+
+			test("V-key: a runtime key set after the auth preflight, and removed before its list answers, leaves that list unstored", async () => {
+				const replyAsked = Promise.withResolvers<void>();
+				const replyRelease = Promise.withResolvers<void>();
+				const fetch = routes({
+					[`${LIST}*`]: async call => {
+						if (call.headers.get("x-api-key") !== SECOND_KEY) return answer("claude-sonnet-4-5", A_ONLY);
+						replyAsked.resolve();
+						await replyRelease.promise;
+						return answer("claude-sonnet-4-5", B_ONLY);
+					},
+				});
+				await seedA(fetch);
+				// The forced refresh starts under A and is held just after its auth preflight (`keys.peek`).
+				const preflightDone = Promise.withResolvers<void>();
+				const selection = Promise.withResolvers<void>();
+				const peek = authStorage.keys.peek.bind(authStorage.keys);
+				let preflightHeld = false;
+				vi.spyOn(authStorage.keys, "peek").mockImplementation(async (provider, options) => {
+					const key = await peek(provider, options);
+					if (provider === "claude-team" && !preflightHeld) {
+						preflightHeld = true;
+						preflightDone.resolve();
+						await selection.promise;
+					}
+					return key;
+				});
+				const pass = newRegistry(fetch).refreshProvider("claude-team", "online");
+				try {
+					await Promise.race([preflightDone.promise, pass]);
+					expect(preflightHeld).toBe(true);
+					authStorage.keys.setRuntime("claude-team", SECOND_KEY);
+					selection.resolve();
+					await Promise.race([replyAsked.promise, pass]);
+					// Control: the preflight read A, and the request then selected key B.
+					expect(listKeys(fetch)).toEqual(["gateway-key", SECOND_KEY]);
+					authStorage.keys.removeRuntime("claude-team");
+				} finally {
+					selection.resolve();
+					replyRelease.resolve();
+				}
+				await pass;
+				const stored = storedText();
+				// Red before the runtime-key fix: the write-time guard reads the key source after removeRuntime,
+				// sees the configured key, and stores B's list in the entry's row.
+				expect(stored.includes(B_ONLY)).toBe(false);
+				expect(stored.includes(A_ONLY)).toBe(true);
+				expect(listed(newRegistry(offline), "claude-team")).toEqual([A_ONLY, "claude-sonnet-4-5"]);
+			});
+
+			test("V-retry: a runtime key a 401 retry selects, removed before its list answers, leaves that list unstored", async () => {
+				const replyAsked = Promise.withResolvers<void>();
+				const replyRelease = Promise.withResolvers<void>();
+				let forcing = false;
+				const fetch = routes({
+					[`${LIST}*`]: async call => {
+						if (call.headers.get("x-api-key") === SECOND_KEY) {
+							replyAsked.resolve();
+							await replyRelease.promise;
+							return answer("claude-sonnet-4-5", B_ONLY);
+						}
+						if (!forcing) return answer("claude-sonnet-4-5", A_ONLY);
+						// The forced pass's attempt with A: key B is set, then A is refused.
+						authStorage.keys.setRuntime("claude-team", SECOND_KEY);
+						return new Response("invalid x-api-key", { status: 401 });
+					},
+				});
+				await seedA(fetch);
+				forcing = true;
+				const pass = newRegistry(fetch).refreshProvider("claude-team", "online");
+				try {
+					await Promise.race([replyAsked.promise, pass]);
+					// Control: the first attempt carried A and was refused; the retry selected again and carried B.
+					expect(listKeys(fetch)).toEqual(["gateway-key", "gateway-key", SECOND_KEY]);
+					authStorage.keys.removeRuntime("claude-team");
+				} finally {
+					replyRelease.resolve();
+				}
+				await pass;
+				const stored = storedText();
+				// Red before the runtime-key fix: the write-time guard reads the key source after removeRuntime,
+				// sees the configured key, and stores B's list in the entry's row.
+				expect(stored.includes(B_ONLY)).toBe(false);
+				expect(stored.includes(A_ONLY)).toBe(true);
+				expect(listed(newRegistry(offline), "claude-team")).toEqual([A_ONLY, "claude-sonnet-4-5"]);
+			});
+		});
 	});
 
 	describe("a built-in provider an extension registers with its own fetchDynamicModels", () => {
@@ -3640,6 +4290,53 @@ describe("ModelRegistry runtime discovery", () => {
 			}
 		});
 
+		test("B-kind: the same catalog model listed under the provider's own prefix keeps its kind and runner, and its listed id, also after a restart", async () => {
+			// Extends the row above to `openai/text-embedding-3-small` at the redirected built-in openai: the
+			// kind and runner come from the catalog row of its local id, while the row keeps the id it was listed as.
+			const bundled = getBundledModel("openai", "text-embedding-3-small");
+			// The catalog's own row is an embedding on a runner other than the chat one.
+			expect(bundled && modelKind(bundled)).toBe("embedding");
+			expect(bundled?.api).not.toBe("openai-responses");
+			const literal = "openai/text-embedding-3-small";
+			const entry = ENTRIES.find(candidate => candidate.name === "openai")!;
+			const registry = await discover(entry, [{ id: "gpt-5" }, { id: literal, context_length: 1_000 }]);
+			const served = (from: ModelRegistry) => {
+				const model = from.find("openai", literal);
+				const seed = from.find("openai", "text-embedding-3-small");
+				const ofKind = (kind: ModelKind) =>
+					from
+						.getAvailable(kind)
+						.filter(candidate => candidate.provider === "openai")
+						.map(candidate => candidate.id)
+						.sort();
+				return {
+					kind: model && modelKind(model),
+					api: model?.api,
+					window: model?.contextWindow,
+					sent: model && (model.requestModelId ?? model.id),
+					seedSent: seed && (seed.requestModelId ?? seed.id),
+					embedding: ofKind("embedding"),
+					chat: ofKind("chat"),
+				};
+			};
+			// `text-embedding-3-small` is also an authored seed: the endpoint lists its target under the
+			// prefix, so the seed is served too and sent under the id the endpoint listed (`seedsServedAt`).
+			const expected: ReturnType<typeof served> = {
+				kind: "embedding",
+				api: bundled?.api,
+				window: 1_000,
+				sent: literal,
+				seedSent: literal,
+				embedding: [literal, "text-embedding-3-small"],
+				chat: ["gpt-5"],
+			};
+			// A restart composes the cached rows again; `offline` throws on any request.
+			expect({ live: served(registry), restarted: served(newRegistry(offline)) }).toEqual({
+				live: expected,
+				restarted: expected,
+			});
+		});
+
 		test("a listed row whose only output is one omp cannot run there is not offered as chat", async () => {
 			// OpenAI's catalog declares no speech runner (`kind-apis`); a row that names no output stays chat.
 			for (const entry of ENTRIES.filter(candidate => candidate.protocol === "openai")) {
@@ -3750,6 +4447,200 @@ describe("ModelRegistry runtime discovery", () => {
 					live: ["embedding", "openai-embeddings"],
 					restarted: ["embedding", "openai-embeddings"],
 				},
+			});
+		});
+	});
+
+	describe("B-cache: a row a build before F6 stored in the folded shape is read by that build and by no later one", () => {
+		const GATEWAY = "https://gateway.example/v1";
+		const ROOT = "https://gateway.example/acct";
+		const CATALOG = "https://catalog.stencil.so/models.json.zstd";
+		// Built from parts so the repository's secret scan does not read the fixture as a credential.
+		const credentials = { ["api" + "Key"]: "gateway-key" };
+		const sentAs = (registry: ModelRegistry, providerId: string, id: string) => {
+			const model = registry.find(providerId, id);
+			return model && (model.requestModelId ?? model.id);
+		};
+
+		/** A row this build stored, read back: its cache id, stamp, static fingerprint, authority and models. */
+		interface StoredRow {
+			id: string;
+			stamp: string;
+			fingerprint: string;
+			authoritative: boolean;
+			models: Model[];
+		}
+		type StoredMeta = {
+			provider_id: string;
+			materialization_policy: string;
+			static_fingerprint: string;
+			authoritative: number;
+		};
+
+		/** The one row of `dbPath` whose cache id `isRow` names, as this build stored it. */
+		function storedRow(dbPath: string, isRow: (cacheId: string) => boolean): StoredRow {
+			const db = new Database(dbPath, { readonly: true });
+			let rows: StoredMeta[];
+			try {
+				rows = db
+					.query("SELECT provider_id, materialization_policy, static_fingerprint, authoritative FROM model_cache")
+					.all() as StoredMeta[];
+			} finally {
+				db.close();
+			}
+			const matching = rows.filter(row => isRow(row.provider_id));
+			if (matching.length !== 1) {
+				throw new Error(
+					`expected one stored row to match, found ${JSON.stringify(rows.map(row => row.provider_id))}`,
+				);
+			}
+			const row = matching[0]!;
+			return {
+				id: row.provider_id,
+				stamp: row.materialization_policy,
+				fingerprint: row.static_fingerprint,
+				authoritative: row.authoritative === 1,
+				models: readModelCache(row.provider_id, 3_600_000, Date.now, dbPath)?.models ?? [],
+			};
+		}
+
+		/**
+		 * The stamp a build before F6 put on every row it stored (`packages/catalog/src/model-cache.ts`: builder
+		 * version 2, compact compat references), with this application version and the compiled rules this
+		 * build stamps its own rows with.
+		 */
+		function preChangeStamp(stamp: string): string {
+			const rules = /:rules-([^:]+)/.exec(stamp)?.[1];
+			if (!stamp.startsWith(`app-${VERSION}:`) || rules === undefined) throw new Error(`unexpected stamp ${stamp}`);
+			return `app-${VERSION}:builder-2:rules-${rules}:compat-ref-1`;
+		}
+
+		/**
+		 * `models` with the row sent as `literal` named by its id without the provider's prefix: the shape a
+		 * build before F6 stored for a listing under the provider's own prefix. At F6's baseline the row this
+		 * build stores already has that shape.
+		 */
+		function folded(models: readonly Model[], literal: string): Model[] {
+			const bare = literal.slice(literal.indexOf("/") + 1);
+			const listed = models.find(model => (model.requestModelId ?? model.id) === literal);
+			if (!listed) throw new Error(`no stored row is sent as ${literal}`);
+			return [
+				...models.filter(model => model !== listed && model.id !== bare),
+				{ ...listed, id: bare, requestModelId: literal },
+			];
+		}
+
+		/** Stores `models` as `row` was stored, through this build's writer, under `stamp` when one is named. */
+		function store(dbPath: string, row: StoredRow, models: Model[], stamp?: string) {
+			expect(writeModelCache(row.id, Date.now(), models, row.authoritative, row.fingerprint, dbPath)).toBe(
+				"written",
+			);
+			if (stamp === undefined) return;
+			const db = new Database(dbPath);
+			try {
+				db.run("UPDATE model_cache SET materialization_policy = ? WHERE provider_id = ?", [stamp, row.id]);
+				db.run("DELETE FROM model_cache_freshness WHERE provider_id = ?", [row.id]);
+			} finally {
+				db.close();
+			}
+		}
+
+		/**
+		 * One writer's two legs. The folded row is the one this build stores for the endpoint's list, with the
+		 * listed row named by its bare id. Leg 1, the control: under this build's own stamp a restart reads it,
+		 * and the bare id is sent as the listed one. At F6's baseline that stamp is the pre-change one, so this
+		 * leg is the pre-change build reading its own row. Leg 2: the same row under the pre-change stamp, with
+		 * the same application version and rules hash, is not read: the bare id is not sent as the listed one,
+		 * the provider lists once, and the listed id is offered and sent as listed.
+		 */
+		async function stampLegs(arm: {
+			provider: string;
+			literal: string;
+			list: string;
+			endpoint: () => RoutedFetch;
+			isRow: (cacheId: string) => boolean;
+		}) {
+			const bare = arm.literal.slice(arm.literal.indexOf("/") + 1);
+			const at = (name: string, fetch: FetchImpl) =>
+				new ModelRegistry(authStorage, modelsJsonPath, { fetch, cacheDbPath: path.join(tempDir, name) });
+			await at("probe.db", arm.endpoint()).refreshProvider(arm.provider, "online");
+			const row = storedRow(path.join(tempDir, "probe.db"), arm.isRow);
+			const models = folded(row.models, arm.literal);
+
+			store(path.join(tempDir, "current-stamp.db"), row, models);
+			// `offline` throws on any request: what the restart offers is the stored row.
+			expect(sentAs(at("current-stamp.db", offline), arm.provider, bare)).toBe(arm.literal);
+
+			store(path.join(tempDir, "pre-change-stamp.db"), row, models, preChangeStamp(row.stamp));
+			const fetch = arm.endpoint();
+			const restarted = at("pre-change-stamp.db", fetch);
+			// Red before F6: the restart reads the row, so the bare id is sent as the listed one.
+			expect(sentAs(restarted, arm.provider, bare)).not.toBe(arm.literal);
+			await restarted.refreshProvider(arm.provider, "online-if-uncached");
+			expect(fetch.to(arm.list)).toHaveLength(1);
+			expect(
+				restarted
+					.getAvailable()
+					.filter(model => model.provider === arm.provider)
+					.map(model => model.id),
+			).toContain(arm.literal);
+			expect(sentAs(restarted, arm.provider, arm.literal)).toBe(arm.literal);
+		}
+
+		test("B-cache-redirected: a redirected endpoint's roster row", async () => {
+			writeRawModelsJson({ openai: { baseUrl: GATEWAY, ...credentials } });
+			const namespace = resolveModelCacheProviderId("openai", { baseUrl: GATEWAY });
+			await stampLegs({
+				provider: "openai",
+				literal: "openai/gpt-4o-mini",
+				list: `${GATEWAY}/models`,
+				endpoint: () => routes({ [CATALOG]: {}, [`${GATEWAY}*`]: { data: [{ id: "openai/gpt-4o-mini" }] } }),
+				isRow: cacheId => cacheId.startsWith(`${namespace}:`),
+			});
+		});
+
+		test("B-cache-litellm: a LiteLLM gateway's gateway-litellm-v1 row", async () => {
+			// `chat-latest` is the witness: the ordinary OpenAI arm never admits it (R5), the gateway's list does.
+			writeRawModelsJson({ openai: { baseUrl: GATEWAY, ...credentials, gateway: "litellm" } });
+			await stampLegs({
+				provider: "openai",
+				literal: "openai/chat-latest",
+				list: `${GATEWAY}/models`,
+				endpoint: () =>
+					routes({ [CATALOG]: {}, [`${GATEWAY}*`]: { data: [{ id: "openai/chat-latest", mode: "chat" }] } }),
+				isRow: cacheId => cacheId.includes(":gateway-litellm-v1:"),
+			});
+		});
+
+		test("B-cache-default: the ordinary vendor cache", async () => {
+			const VENDOR = "https://api.openai.com/v1";
+			writeRawModelsJson({ openai: { ...credentials } });
+			const namespace = resolveModelCacheProviderId("openai");
+			await stampLegs({
+				provider: "openai",
+				literal: "openai/gpt-4o-mini",
+				list: `${VENDOR}/models`,
+				endpoint: () => routes({ [CATALOG]: {}, [`${VENDOR}/models*`]: { data: [{ id: "openai/gpt-4o-mini" }] } }),
+				isRow: cacheId => cacheId === namespace,
+			});
+		});
+
+		test("B-cache-gemini: a configured Google entry's cache", async () => {
+			writeRawModelsJson({ gem: { api: "google-generative-ai", baseUrl: `${ROOT}/gem/v1beta`, ...credentials } });
+			await stampLegs({
+				provider: "gem",
+				literal: "google/gemini-2.5-flash",
+				list: `${ROOT}/gem/v1beta/models`,
+				endpoint: () =>
+					routes({
+						[CATALOG]: {},
+						[`${ROOT}/gem/v1beta/models*`]: {
+							models: [
+								{ name: "models/google/gemini-2.5-flash", supportedGenerationMethods: ["generateContent"] },
+							],
+						},
+					}),
+				isRow: cacheId => cacheId.startsWith("gem:"),
 			});
 		});
 	});

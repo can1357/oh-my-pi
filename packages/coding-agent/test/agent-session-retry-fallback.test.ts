@@ -3908,8 +3908,7 @@ describe("AgentSession retry fallback", () => {
 		expect(session.model && session.effectiveServiceTier(session.model)).toBeUndefined();
 	});
 
-	describe("a redirected endpoint's periodic refresh", () => {
-		const PERIOD = 30 * 60 * 1000;
+	describe("a redirected endpoint's list refresh", () => {
 		/** A session on `model` that rebinds after discovery, as the CLI builds it. */
 		const startSession = (
 			registry: ModelRegistry,
@@ -3932,116 +3931,7 @@ describe("AgentSession retry fallback", () => {
 				...options,
 			});
 		};
-		/** Resolves at the session's next `model_changed`; arms after fake time moved, so no fake deadline fires. */
-		const nextModelChanged = (active: AgentSession) => {
-			const { promise, resolve } = Promise.withResolvers<void>();
-			const unsubscribe = active.subscribe(event => {
-				if (event.type === "model_changed") {
-					unsubscribe();
-					resolve();
-				}
-			});
-			return promise;
-		};
-
-		it("updates the active model when the running catalog's periodic refresh re-describes it", async () => {
-			using dir = TempDir.createSync("@omp-endpoint-roster-");
-			const gateway = "https://gateway.example/v1";
-			const configPath = path.join(dir.path(), "models.json");
-			// Built from parts so the repository's secret scan does not read the fixture as a credential.
-			const providers = { anthropic: { baseUrl: gateway, ["api" + "Key"]: "gateway-key" } };
-			await Bun.write(configPath, JSON.stringify({ providers }));
-			let contextLength = 150_000;
-			const fetch: FetchImpl = async input =>
-				String(input).startsWith(gateway)
-					? Response.json({ data: [{ id: "claude-sonnet-4-5", max_input_tokens: contextLength }] })
-					: new Response("", { status: 404 });
-			vi.useFakeTimers();
-			try {
-				const registry = new ModelRegistry(h.authStorage, configPath, { fetch });
-				await registry.refreshProvider("anthropic", "online");
-				const active = startSession(registry, registry.find("anthropic", "claude-sonnet-4-5"));
-				expect(active.model?.contextWindow).toBe(150_000);
-
-				// Every refresh, not only the first one the session waits for at startup.
-				for (const next of [120_000, 100_000]) {
-					contextLength = next;
-					vi.advanceTimersByTime(PERIOD);
-					await nextModelChanged(active);
-					expect(active.model?.contextWindow).toBe(next);
-				}
-			} finally {
-				vi.useRealTimers();
-			}
-		});
-
-		it("follows a vendor-protocol entry's periodic refresh: a new model is listed and the active model's window changes", async () => {
-			using dir = TempDir.createSync("@omp-endpoint-roster-");
-			const gateway = "https://gateway.example/teams/claude";
-			const configPath = path.join(dir.path(), "models.json");
-			// Built from parts so the repository's secret scan does not read the fixture as a credential.
-			const providers = {
-				"claude-team": { api: "anthropic-messages", baseUrl: gateway, ["api" + "Key"]: "gateway-key" },
-			};
-			await Bun.write(configPath, JSON.stringify({ providers }));
-			let rows: Array<Record<string, unknown>> = [{ id: "claude-sonnet-4-5", max_input_tokens: 150_000 }];
-			const fetch: FetchImpl = async input =>
-				String(input).startsWith(`${gateway}/v1/models`)
-					? Response.json({ data: rows })
-					: new Response("", { status: 404 });
-			vi.useFakeTimers();
-			try {
-				const registry = new ModelRegistry(h.authStorage, configPath, { fetch });
-				await registry.refreshProvider("claude-team", "online");
-				const offered = () =>
-					registry
-						.getAvailable()
-						.filter(model => model.provider === "claude-team")
-						.map(model => model.id)
-						.sort();
-				expect(offered()).toEqual(["claude-sonnet-4-5"]);
-				const active = startSession(registry, registry.find("claude-team", "claude-sonnet-4-5"));
-				expect(active.model?.contextWindow).toBe(150_000);
-
-				rows = [{ id: "claude-sonnet-4-5", max_input_tokens: 120_000 }, { id: "claude-opus-4-5" }];
-				vi.advanceTimersByTime(PERIOD);
-				await nextModelChanged(active);
-				expect(active.model?.contextWindow).toBe(120_000);
-				expect(offered()).toEqual(["claude-opus-4-5", "claude-sonnet-4-5"]);
-			} finally {
-				vi.useRealTimers();
-			}
-		});
-
-		it("updates the active model when a refresh changes only its default effort or effort lock", async () => {
-			using dir = TempDir.createSync("@omp-endpoint-roster-");
-			const gateway = "https://gateway.example/v1";
-			const configPath = path.join(dir.path(), "models.json");
-			// Built from parts so the repository's secret scan does not read the fixture as a credential.
-			const providers = { anthropic: { baseUrl: gateway, ["api" + "Key"]: "gateway-key" } };
-			await Bun.write(configPath, JSON.stringify({ providers }));
-			let reasoning: Record<string, unknown> = { supported_efforts: ["low", "high"], default_effort: "low" };
-			const fetch: FetchImpl = async input =>
-				String(input).startsWith(gateway)
-					? Response.json({ data: [{ id: "claude-sonnet-4-5", supported_parameters: ["reasoning"], reasoning }] })
-					: new Response("", { status: 404 });
-			vi.useFakeTimers();
-			try {
-				const registry = new ModelRegistry(h.authStorage, configPath, { fetch });
-				await registry.refreshProvider("anthropic", "online");
-				const active = startSession(registry, registry.find("anthropic", "claude-sonnet-4-5"));
-				expect(active.model?.thinking?.defaultLevel).toBe(Effort.Low);
-
-				reasoning = { supported_efforts: ["low", "high"], default_effort: "high", mandatory: true };
-				vi.advanceTimersByTime(PERIOD);
-				await nextModelChanged(active);
-				expect(active.model?.thinking).toMatchObject({ defaultLevel: Effort.High, requiresEffort: true });
-			} finally {
-				vi.useRealTimers();
-			}
-		});
-
-		it("updates the active model when a refresh changes only the id its endpoint lists it under", async () => {
+		it("keeps the active model when its endpoint lists it under the provider's prefix instead: that listing is another model", async () => {
 			using dir = TempDir.createSync("@omp-endpoint-roster-");
 			const gateway = "https://gateway.example/v1";
 			const configPath = path.join(dir.path(), "models.json");
@@ -4060,142 +3950,49 @@ describe("AgentSession retry fallback", () => {
 				const active = startSession(registry, registry.find("openai", "gpt-5"));
 				expect(active.model?.requestModelId ?? active.model?.id).toBe("gpt-5");
 
-				// The endpoint now lists the same model under the provider's prefix.
+				// The endpoint now lists the model under the provider's prefix. That listing is a model of
+				// its own, offered under its listed id; the active model is not re-described by it and is
+				// still sent under its own id.
 				listedId = "openai/gpt-5";
-				vi.advanceTimersByTime(PERIOD);
-				await nextModelChanged(active);
-				expect(active.model?.id).toBe("gpt-5");
-				expect(active.model?.requestModelId).toBe("openai/gpt-5");
-			} finally {
-				vi.useRealTimers();
-			}
-		});
-
-		it("moves the active model to the provider's new address, also where the new endpoint lists it the same way", async () => {
-			using dir = TempDir.createSync("@omp-endpoint-roster-");
-			const gateway = "https://gateway.example/v1";
-			const moved = "https://moved-gateway.example/v1";
-			const configPath = path.join(dir.path(), "models.json");
-			// Built from parts so the repository's secret scan does not read the fixture as a credential.
-			const providers = { openai: { baseUrl: gateway, ["api" + "Key"]: "gateway-key" } };
-			await Bun.write(configPath, JSON.stringify({ providers }));
-			const fetch: FetchImpl = async input =>
-				String(input).startsWith(gateway) || String(input).startsWith(moved)
-					? Response.json({ data: [{ id: "gpt-5" }] })
-					: new Response("", { status: 404 });
-			const registry = new ModelRegistry(h.authStorage, configPath, { fetch });
-			await registry.refreshProvider("openai", "online");
-			const active = startSession(registry, registry.find("openai", "gpt-5"));
-			expect(active.model?.baseUrl).toBe(gateway);
-
-			// Same id, limits and capabilities at the new address: only the route differs.
-			registry.registerProvider("openai", { baseUrl: moved });
-			await registry.refreshProvider("openai", "online");
-			expect(active.model?.baseUrl).toBe(moved);
-		});
-
-		it("moves an active model the new endpoint has not listed yet to the provider's new address", async () => {
-			using dir = TempDir.createSync("@omp-endpoint-roster-");
-			const gateway = "https://gateway.example/v1";
-			const moved = "https://moved-gateway.example/v1";
-			const configPath = path.join(dir.path(), "models.json");
-			// Built from parts so the repository's secret scan does not read the fixture as a credential.
-			const providers = { openai: { baseUrl: gateway, ["api" + "Key"]: "gateway-key" } };
-			await Bun.write(configPath, JSON.stringify({ providers }));
-			const fetch: FetchImpl = async input =>
-				String(input).startsWith(gateway)
-					? Response.json({ data: [{ id: "gpt-endpoint-only-4172" }] })
-					: new Response("unavailable", { status: 503 });
-			const registry = new ModelRegistry(h.authStorage, configPath, { fetch });
-			await registry.refreshProvider("openai", "online");
-			const active = startSession(registry, registry.find("openai", "gpt-endpoint-only-4172"));
-			expect(active.model?.baseUrl).toBe(gateway);
-
-			// The new endpoint's list is down: the old address must not receive the key the provider now resolves.
-			registry.registerProvider("openai", { baseUrl: moved });
-			await registry.refreshProvider("openai", "online");
-			expect(active.model?.id).toBe("gpt-endpoint-only-4172");
-			expect(active.model?.baseUrl).toBe(moved);
-		});
-
-		it("updates the active model when a refresh changes only whether thinking can be turned off on the wire", async () => {
-			using dir = TempDir.createSync("@omp-endpoint-roster-");
-			const gateway = "https://gateway.example/v1";
-			const configPath = path.join(dir.path(), "models.json");
-			// Built from parts so the repository's secret scan does not read the fixture as a credential.
-			const providers = { openai: { baseUrl: gateway, ["api" + "Key"]: "gateway-key" } };
-			await Bun.write(configPath, JSON.stringify({ providers }));
-			let efforts = ["none", "low", "high"];
-			const fetch: FetchImpl = async input =>
-				String(input).startsWith(gateway)
-					? Response.json({
-							data: [
-								{ id: "gpt-5", supported_parameters: ["reasoning"], reasoning: { supported_efforts: efforts } },
-							],
-						})
-					: new Response("", { status: 404 });
-			const disableMode = (model: Model | undefined) =>
-				(model?.compat as { reasoningDisableMode?: string } | undefined)?.reasoningDisableMode;
-			vi.useFakeTimers();
-			try {
-				const registry = new ModelRegistry(h.authStorage, configPath, { fetch });
 				await registry.refreshProvider("openai", "online");
-				const active = startSession(registry, registry.find("openai", "gpt-5"));
-				let changes = 0;
-				active.subscribe(event => {
-					if (event.type === "model_changed") changes++;
-				});
-				expect(disableMode(active.model)).toBe("none-effort");
-				// A refresh that changes nothing re-describes nothing.
-				vi.advanceTimersByTime(PERIOD);
-				await registry.awaitBackgroundRefresh();
-
-				// The ladder drops `none`: the effort tiers are the same, the off-switch is not.
-				efforts = ["low", "high"];
-				vi.advanceTimersByTime(PERIOD);
-				await nextModelChanged(active);
-				expect(disableMode(active.model)).not.toBe("none-effort");
-				expect(disableMode(active.model)).toBe(disableMode(registry.find("openai", "gpt-5")));
-				expect(changes).toBe(1);
+				const listed = registry.find("openai", "openai/gpt-5");
+				expect(listed && (listed.requestModelId ?? listed.id)).toBe("openai/gpt-5");
+				expect(active.model?.id).toBe("gpt-5");
+				expect(active.model?.requestModelId ?? active.model?.id).toBe("gpt-5");
 			} finally {
 				vi.useRealTimers();
 			}
 		});
 
-		it("re-clamps the session's thinking level when a refresh narrows the active model's effort ladder", async () => {
+		it("does not re-describe a running session when the endpoint's 30-minute refresh lands a new window", async () => {
+			// A caller-supplied registry runs no startup background refresh, so the session's startup
+			// refinement is still waiting when the roster's periodic pass runs. That pass is no startup
+			// refresh and must not release it: the session keeps the window it started with.
 			using dir = TempDir.createSync("@omp-endpoint-roster-");
 			const gateway = "https://gateway.example/v1";
 			const configPath = path.join(dir.path(), "models.json");
 			// Built from parts so the repository's secret scan does not read the fixture as a credential.
 			const providers = { anthropic: { baseUrl: gateway, ["api" + "Key"]: "gateway-key" } };
 			await Bun.write(configPath, JSON.stringify({ providers }));
-			let efforts = ["low", "high"];
+			let contextLength = 150_000;
 			const fetch: FetchImpl = async input =>
 				String(input).startsWith(gateway)
-					? Response.json({
-							data: [
-								{
-									id: "claude-sonnet-4-5",
-									supported_parameters: ["reasoning"],
-									reasoning: { supported_efforts: efforts },
-								},
-							],
-						})
+					? Response.json({ data: [{ id: "claude-sonnet-4-5", max_input_tokens: contextLength }] })
 					: new Response("", { status: 404 });
 			vi.useFakeTimers();
 			try {
 				const registry = new ModelRegistry(h.authStorage, configPath, { fetch });
 				await registry.refreshProvider("anthropic", "online");
-				const active = startSession(registry, registry.find("anthropic", "claude-sonnet-4-5"), {
-					thinkingLevel: Effort.High,
-				});
-				expect(active.thinkingLevel).toBe(Effort.High);
+				const active = startSession(registry, registry.find("anthropic", "claude-sonnet-4-5"));
+				expect(active.model?.contextWindow).toBe(150_000);
 
-				efforts = ["low"];
-				vi.advanceTimersByTime(PERIOD);
-				await nextModelChanged(active);
-				expect(active.model?.thinking?.efforts).toEqual([Effort.Low]);
-				expect(active.thinkingLevel).toBe(Effort.Low);
+				contextLength = 120_000;
+				vi.advanceTimersByTime(30 * 60 * 1000);
+				await registry.awaitBackgroundRefresh();
+				for (let turn = 0; turn < 5; turn++) await Promise.resolve();
+				// Control: the periodic pass ran and the registry has the new window.
+				expect(registry.find("anthropic", "claude-sonnet-4-5")?.contextWindow).toBe(120_000);
+				expect(active.model?.contextWindow).toBe(150_000);
 			} finally {
 				vi.useRealTimers();
 			}

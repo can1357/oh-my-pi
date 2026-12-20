@@ -3,17 +3,21 @@ import { Database } from "bun:sqlite";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import type { FetchImpl } from "@oh-my-pi/pi-ai";
+import type { FetchImpl, Model } from "@oh-my-pi/pi-ai";
 import { readModelCache } from "@oh-my-pi/pi-catalog/model-cache";
+import { withContextWindow } from "@oh-my-pi/pi-coding-agent/config/model-patch";
 import { ModelRegistry, type ModelRegistryMirrorBatch } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { resolveConfigValue } from "@oh-my-pi/pi-coding-agent/config/resolve-config-value";
-import { resetSettingsForTest } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import { authService } from "@oh-my-pi/pi-coding-agent/thread/services/auth";
 import {
 	fromWireMirrorBatch,
 	toWireMirrorBatch,
 } from "@oh-my-pi/pi-coding-agent/thread/services/model-registry-mirror";
 import { Snowflake } from "@oh-my-pi/pi-utils";
+import type { MirrorProbe } from "./fixtures/model-registry-mirror-worker";
+import { startServiceWorker } from "./helpers/service-worker";
 
 const A = "https://gateway.example/v1";
 const OTHER = "https://other-gateway.example/v1";
@@ -21,6 +25,7 @@ const OPENAI_PORT = "https://api.openai.com:444/v1";
 const CATALOG = "https://catalog.stencil.so/models.json.zstd";
 const KEY = "fixture-file-key";
 const EXTENSION_KEY = "fixture-extension-key";
+const RUNTIME_KEY = "fixture-runtime-key";
 const KEY_FIELD = "api" + "Key";
 const ENV = [
 	"ANTHROPIC_API_KEY",
@@ -85,9 +90,10 @@ describe("gateway runtime discovery owners", () => {
 	});
 	const configure = (providers: Record<string, unknown>) =>
 		fs.writeFileSync(modelsPath, JSON.stringify({ providers }));
-	const open = (fetch: FetchImpl) =>
+	const open = (fetch: FetchImpl, settings?: Settings) =>
 		new ModelRegistry(auth, modelsPath, {
 			cacheDbPath: cachePath,
+			settings,
 			fetch: (input, init) => {
 				const url = String(input);
 				if (url !== CATALOG) {
@@ -123,14 +129,18 @@ describe("gateway runtime discovery owners", () => {
 			.sort();
 
 	// Cross the production wire conversion: discoverModels is deliberately not sent to the worker.
-	function workerOf(owner: ModelRegistry) {
+	// `copied` also crosses the structured clone a worker's message takes; only a batch that holds
+	// no function (no header resolver, no hook) survives that copy here.
+	function workerOf(owner: ModelRegistry, copied = false) {
 		const pending: ModelRegistryMirrorBatch[] = [];
 		const { snapshot, unsubscribe } = owner.subscribeMirror(batch => pending.push(batch));
 		subscriptions.push(unsubscribe);
 		const inputs = owner.mirrorInputs();
 		const worker = new ModelRegistry(auth, inputs.modelsPath, { ...inputs, owner });
-		const deliver = (batch: ModelRegistryMirrorBatch) =>
-			worker.applyMirrorBatch(fromWireMirrorBatch(toWireMirrorBatch(batch, owner)));
+		const deliver = (batch: ModelRegistryMirrorBatch) => {
+			const wire = toWireMirrorBatch(batch, owner);
+			worker.applyMirrorBatch(fromWireMirrorBatch(copied ? structuredClone(wire) : wire));
+		};
 		deliver(snapshot);
 		return {
 			worker,
@@ -157,7 +167,7 @@ describe("gateway runtime discovery owners", () => {
 		};
 		const moved = open(fetch);
 		await moved.refreshProvider("anthropic", "online");
-		expect(offered(moved, "anthropic")).toEqual(["claude-review-gateway"]);
+		expect(offered(moved, "anthropic")).toEqual(["anthropic/claude-review-gateway"]);
 		moved.registerProvider("anthropic", { baseUrl: OTHER });
 		await moved.refreshProvider("anthropic", "online");
 		expect(offered(moved, "anthropic")).toEqual(["claude-review-other"]);
@@ -187,7 +197,7 @@ describe("gateway runtime discovery owners", () => {
 		await bearing.refreshProvider("anthropic", "online");
 		expect(bearing.getProviderBaseUrl("anthropic")).toBe(A);
 		expect(requests.at(-1)).toStartWith(A);
-		expect(offered(bearing, "anthropic")).toEqual(["claude-review-declared", "claude-review-gateway"]);
+		expect(offered(bearing, "anthropic")).toEqual(["anthropic/claude-review-gateway", "claude-review-declared"]);
 	});
 
 	test("K13: same-address Foundry takes the base path's versioned Anthropic list request", async () => {
@@ -230,13 +240,13 @@ describe("gateway runtime discovery owners", () => {
 		};
 		const owner = open(fetch);
 		await owner.refreshProvider("openai", "online");
-		expect(offered(owner, "openai")).toEqual(["chat-latest"]);
+		expect(offered(owner, "openai")).toEqual(["openai/chat-latest"]);
 		Bun.env.OPENAI_BASE_URL = OTHER;
 		await owner.refreshProvider("openai", "online");
 		await owner.refreshProvider("openai", "online", { refreshCommandCredentials: true });
 		expect(requests.length).toBeGreaterThanOrEqual(2);
 		expect(requests.every(url => url.startsWith(OPENAI_PORT))).toBe(true);
-		expect(offered(owner, "openai")).toEqual(["chat-latest"]);
+		expect(offered(owner, "openai")).toEqual(["openai/chat-latest"]);
 	});
 
 	async function seedGoogleRows() {
@@ -341,9 +351,9 @@ describe("gateway runtime discovery owners", () => {
 			const owner = open(async () => new Response("", { status: 503 }));
 			// The owner itself loads the gateway row's slice before the registration moves openai off
 			// the gateway; the case above leaves it pending, so it never has a slice to drop.
-			expect(offered(owner, "openai")).toEqual(["chat-latest"]);
+			expect(offered(owner, "openai")).toEqual(["openai/chat-latest"]);
 			const warm = workerOf(owner);
-			expect(offered(warm.worker, "openai")).toEqual(["chat-latest"]);
+			expect(offered(warm.worker, "openai")).toEqual(["openai/chat-latest"]);
 			owner.registerProvider("openai", registration, "ext://openai-move");
 			await Promise.resolve();
 			warm.flush();
@@ -377,9 +387,9 @@ describe("gateway runtime discovery owners", () => {
 		owner.unregisterProvider("openai");
 		await owner.refreshProvider("openai", "online");
 		expect(keys.at(-1)).toBe(`Bearer ${KEY}`);
-		expect(offered(owner, "openai")).toEqual(["chat-latest"]);
+		expect(offered(owner, "openai")).toEqual(["openai/chat-latest"]);
 		expect(hasRow("gateway-litellm-v1")).toBe(true);
-		expect(cachedIds("gateway-litellm-v1")).toContain("chat-latest");
+		expect(cachedIds("gateway-litellm-v1")).toContain("openai/chat-latest");
 		expect(credentials.map(request => request.authorization)).toEqual([`Bearer ${EXTENSION_KEY}`, `Bearer ${KEY}`]);
 	});
 
@@ -412,10 +422,10 @@ describe("gateway runtime discovery owners", () => {
 		expect(owner.getProviderDiscoveryState("openai")?.models ?? []).not.toContain("gpt-review-hook-only");
 		expect(cachedIds("gateway-litellm-v1")).not.toContain("gpt-review-hook-only");
 		await owner.refreshProvider("openai", "online");
-		expect(offered(owner, "openai")).toEqual(["chat-latest"]);
+		expect(offered(owner, "openai")).toEqual(["openai/chat-latest"]);
 		expect(hasRow("gateway-litellm-v1")).toBe(true);
 		expect(cachedIds("gateway-litellm-v1")).not.toContain("gpt-review-hook-only");
-		expect(cachedIds("gateway-litellm-v1")).toContain("chat-latest");
+		expect(cachedIds("gateway-litellm-v1")).toContain("openai/chat-latest");
 	});
 
 	test("K15: completed hook uses and persists the base row, not a gateway row", async () => {
@@ -430,4 +440,96 @@ describe("gateway runtime discovery owners", () => {
 		expect(cachedIds("endpoint-v2")).toContain("gpt-review-hook-only");
 		expect(hasRow("gateway-litellm-v1")).toBe(false);
 	});
+
+	/**
+	 * Item 5. With extended context off the owner narrows Haiku 5.5 to its standard-price window,
+	 * 100,000, and its output cap with it, and records the catalog's 128,000 cap so a wider window
+	 * gives it back. The listing states no limits, so the record is the only place that cap is kept.
+	 * The anthropic entry has no headers and no hook is registered, so the batch survives a copy.
+	 */
+	const HAIKU = "claude-haiku-5-5";
+	function narrowedHaikuOwner() {
+		configure({ anthropic: { baseUrl: A, [KEY_FIELD]: KEY } });
+		const fetch: FetchImpl = async input => {
+			const url = String(input);
+			if (url === CATALOG) return Response.json({});
+			if (!url.startsWith(A)) return new Response("", { status: 404 });
+			return Response.json({
+				data: [{ type: "model", id: HAIKU, display_name: "Claude Haiku 5.5" }],
+				has_more: false,
+			});
+		};
+		return open(fetch, Settings.isolated({ extendedContext: false }));
+	}
+	const haikuOf = (registry: ModelRegistry) => {
+		const row = registry.find("anthropic", HAIKU);
+		if (!row) throw new Error(`expected the listed ${HAIKU} row`);
+		return row;
+	};
+	const limits = (row: Model) => [row.contextWindow, row.maxTokens];
+	const widenedCap = (registry: ModelRegistry) => withContextWindow(haikuOf(registry), 200_000).maxTokens;
+
+	test("item 5: a worker that receives a copied snapshot gives back the output cap the owner recorded", async () => {
+		const owner = narrowedHaikuOwner();
+		await owner.refreshProvider("anthropic", "online");
+		expect(limits(haikuOf(owner))).toEqual([100_000, 100_000]);
+		// Controls: the owner's own row, and a worker that receives the batch without the copy.
+		expect(widenedCap(owner)).toBe(128_000);
+		expect(widenedCap(workerOf(owner).worker)).toBe(128_000);
+		const copied = workerOf(owner, true);
+		expect(limits(haikuOf(copied.worker))).toEqual([100_000, 100_000]);
+		expect(widenedCap(copied.worker)).toBe(128_000);
+	});
+
+	test("item 5: a worker that receives a copied delta gives back the output cap the owner recorded", async () => {
+		const owner = narrowedHaikuOwner();
+		// Both workers subscribe before the list lands, so the row reaches them in a delta's added rows.
+		const copied = workerOf(owner, true);
+		const direct = workerOf(owner);
+		await owner.refreshProvider("anthropic", "online");
+		await Promise.resolve();
+		const added = copied.pending.flatMap(batch => {
+			const layer = batch.discovery as { catalog?: unknown; models?: { added?: Model[] } } | undefined;
+			return layer && !("catalog" in layer) ? (layer.models?.added ?? []) : [];
+		});
+		expect(added.map(row => row.id)).toContain(HAIKU);
+		copied.flush();
+		direct.flush();
+		// Controls: the owner's own row, and the worker that receives the batch without the copy.
+		expect(widenedCap(owner)).toBe(128_000);
+		expect(widenedCap(direct.worker)).toBe(128_000);
+		expect(limits(haikuOf(copied.worker))).toEqual([100_000, 100_000]);
+		expect(widenedCap(copied.worker)).toBe(128_000);
+	});
+
+	test("W: a worker whose auth table was read under the configured key offers what the owner offers under a runtime key, before any further batch", async () => {
+		// No gateway opt-in: a gateway's list keeps its configured key, and only a redirected endpoint's roster yields.
+		configure({ openai: { baseUrl: A, [KEY_FIELD]: KEY } });
+		const fetch: FetchImpl = async input => {
+			const url = String(input);
+			if (url === CATALOG) return Response.json({});
+			return url.startsWith(A) ? Response.json({ data: [{ id: "gpt-4o" }] }) : new Response("", { status: 404 });
+		};
+		const owner = open(fetch);
+		await owner.refreshProvider("openai", "online");
+		// Control: under the configured key its list is the roster, which leaves `gpt-4.1` out.
+		expect(offered(owner, "openai")).toEqual(["gpt-4o"]);
+		const worker = await startServiceWorker<MirrorProbe>(
+			new URL("./fixtures/model-registry-mirror-worker.ts", import.meta.url),
+			[authService],
+		);
+		try {
+			// One `getAvailable` read builds the worker's mirror and warms its auth table under the configured
+			// key. Control: the worker filters by the configured key's roster, as its owner does.
+			expect(await worker.probe.available(owner, "openai", "gpt-4.1")).toBe(false);
+			auth.keys.setRuntime("openai", RUNTIME_KEY);
+			// The worker reads before anything sends it another batch, so its auth table still holds the
+			// configured key. Red before the runtime-key fix: no roster check reads a key source, so the worker
+			// keeps the configured key's roster and leaves `gpt-4.1` out. Its mutant reads that cached table.
+			expect(await worker.probe.available(owner, "openai", "gpt-4.1")).toBe(true);
+			expect(offered(owner, "openai")).toContain("gpt-4.1");
+		} finally {
+			await worker.stop();
+		}
+	}, 60_000);
 });

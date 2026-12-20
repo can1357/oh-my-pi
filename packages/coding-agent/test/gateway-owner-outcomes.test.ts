@@ -304,24 +304,24 @@ describe("gateway owner changes and discovery outcomes", () => {
 			configure("openai", config(A, K1, true));
 			await active.refreshProvider("openai", "online");
 			expect(keys).toEqual([`Bearer ${K1}`, `Bearer ${K2}`, `Bearer ${K1}`]);
-			expect(offered(active, "openai")).toEqual(["gpt-review-new-k1"]);
+			expect(offered(active, "openai")).toEqual(["openai/gpt-review-new-k1"]);
 			const state = active.getProviderDiscoveryState("openai");
-			expect(state?.models).toEqual(["gpt-review-new-k1"]);
+			expect(state?.models).toEqual(["openai/gpt-review-new-k1"]);
 			expect(cacheView("openai", A, K1)).toEqual({
 				authoritative: true,
 				payloadAuthoritative: true,
-				ids: ["gpt-review-new-k1"],
+				ids: ["openai/gpt-review-new-k1"],
 			});
 			release.resolve();
 			await oldPass;
-			expect(offered(active, "openai")).toEqual(["gpt-review-new-k1"]);
+			expect(offered(active, "openai")).toEqual(["openai/gpt-review-new-k1"]);
 			expect(active.getProviderDiscoveryState("openai")).toEqual(state);
 			expect(cacheView("openai", A, K1)).toEqual({
 				authoritative: true,
 				payloadAuthoritative: true,
-				ids: ["gpt-review-new-k1"],
+				ids: ["openai/gpt-review-new-k1"],
 			});
-			expect(offered(registry(fetch), "openai")).toEqual(["gpt-review-new-k1"]);
+			expect(offered(registry(fetch), "openai")).toEqual(["openai/gpt-review-new-k1"]);
 		} finally {
 			release.resolve();
 			await oldPass;
@@ -334,8 +334,8 @@ describe("gateway owner changes and discovery outcomes", () => {
 			first: "rows",
 			second: null,
 			dev: false,
-			live: ["claude-sonnet-4-5"],
-			restart: ["claude-sonnet-4-5"],
+			live: ["anthropic/claude-sonnet-4-5"],
+			restart: ["anthropic/claude-sonnet-4-5"],
 			flags: [true, true],
 		},
 		{
@@ -352,8 +352,8 @@ describe("gateway owner changes and discovery outcomes", () => {
 			first: "rows",
 			second: "failure",
 			dev: false,
-			live: ["claude-sonnet-4-5"],
-			restart: ["claude-sonnet-4-5"],
+			live: ["anthropic/claude-sonnet-4-5"],
+			restart: ["anthropic/claude-sonnet-4-5"],
 			flags: [false, true],
 		},
 		{
