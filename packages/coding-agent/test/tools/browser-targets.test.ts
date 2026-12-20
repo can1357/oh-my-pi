@@ -534,6 +534,18 @@ describe("browser targets with a relay per Chrome profile", () => {
 		}
 	}, 20_000);
 
+	it("finds the relay listing the page a full URL names, past an earlier relay whose longer URL contains it", async () => {
+		const relays = await startRelayProfiles(
+			[snapshot(1, { url: "https://docs.example/1", title: "A" })],
+			[snapshot(2, { url: "https://docs.example/10", title: "B" })],
+		);
+		try {
+			expect(await findRelayForTarget([relays.newer, relays.older], "https://docs.example/1")).toBe(relays.older);
+		} finally {
+			await relays.cleanup();
+		}
+	}, 20_000);
+
 	it("adopts the live page when an earlier relay's match is discarded or internal", async () => {
 		const relays = await startRelayProfiles(
 			[

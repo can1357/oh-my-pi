@@ -18,7 +18,7 @@ import { ToolAbortError, ToolError, throwIfAborted } from "../tools/tool-errors"
 import { resolveSyscallTarget } from "../tools/path-utils";
 import { findRepoRoot } from "../capability/fs";
 import { getIdleTimeoutMs } from "./config";
-import { applyWorkspaceEdit, type ExecutedWorkspaceChange } from "./edits";
+import { applyWorkspaceEdit, type ExecutedWorkspaceChange, flattenWorkspaceTextEdits } from "./edits";
 import { getLspmuxCommand, isLspmuxSupported } from "./lspmux";
 import { daemonClient } from "../daemon/client";
 import type { DaemonTunnel } from "../daemon/protocol";
@@ -1970,9 +1970,12 @@ export async function getOrCreateClient(
 			throw new Error(message, { cause: err });
 		} finally {
 			clearTimeout(startupTimer);
-			if (clientLocks.get(key)?.token === lockToken) clientLocks.delete(key);
 		}
-	})();
+	})().finally(() => {
+		// Cleared on every settlement, including failures before `initialize` (a cancelled
+		// shared-server attach), so a later call starts afresh instead of inheriting this rejection.
+		if (clientLocks.get(key)?.token === lockToken) clientLocks.delete(key);
+	});
 
 	clientLocks.set(key, { promise: clientPromise, cwd, config, token: lockToken });
 	return clientPromise;
@@ -2332,6 +2335,33 @@ export async function reconcileOpenFilesFromDisk(
 		if (await syncOpenFileFromDisk(client, uriToFile(uri), uri, unreadable, signal)) reconciled++;
 	}
 	return reconciled;
+}
+
+/**
+ * Opens every existing file a workspace edit changes text in that the client
+ * does not hold open; `true` when any was opened.
+ *
+ * A server answers for an unopened file from its own index, which trails an
+ * edit made outside OMP until the file watcher reports it, so its ranges can
+ * land on unrelated text (#23553). An opened document carries the disk text
+ * and {@link reconcileOpenFilesFromDisk} keeps it current: a caller that gets
+ * `true` re-issues its request to get ranges computed against disk.
+ */
+export async function openEditedDocuments(
+	client: LspClient,
+	edit: WorkspaceEdit,
+	signal?: AbortSignal,
+): Promise<boolean> {
+	let opened = false;
+	for (const editedUri of flattenWorkspaceTextEdits(edit).keys()) {
+		if (!editedUri.startsWith("file://")) continue;
+		const filePath = uriToFile(editedUri);
+		const uri = fileToUri(filePath);
+		if (client.openFiles.has(uri)) continue;
+		await ensureFileOpen(client, filePath, signal);
+		if (client.openFiles.has(uri)) opened = true;
+	}
+	return opened;
 }
 
 /**

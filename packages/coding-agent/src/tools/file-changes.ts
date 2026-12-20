@@ -121,8 +121,9 @@ function pairMoves(
 	if (deleted.length === 0 || created.length === 0) return moves;
 	const byContent = Map.groupBy(created, entry => entry.content);
 	for (const from of deleted) {
+		// Absent, or emptied by earlier pairs when more files of this content were deleted than created.
 		const targets = byContent.get(from.content);
-		if (!targets) continue;
+		if (!targets?.length) continue;
 		const name = path.basename(from.file);
 		let index = targets.findIndex(target => path.basename(target.file) === name);
 		if (index < 0 && from.content !== "") index = 0;
