@@ -370,7 +370,7 @@ export const cfgCompactionIdleMethodOrder = register({
 		group: "Compaction",
 		label: "Idle Compaction Method Order",
 		description:
-			"Preferred fallback order for idle compaction; prefix-free methods (spotlight, shake, smolscan, snapcompact) defer to cold resumption while warm-prefix methods (remote, handoff, soft) run on the idle timer",
+			"Preferred fallback order for idle compaction; prefix-free methods (such as shake, smolscan, snapcompact) defer to cold resumption while warm-prefix methods (remote, handoff, soft) run on the idle timer",
 		options: COMPACTION_METHOD_CHOICES,
 		ordered: true,
 	},
@@ -467,6 +467,7 @@ export const cfgCompactionSpotlightTargetTokens = register({
 		group: "Compaction",
 		label: "Spotlight Target Tokens",
 		description: "Target token budget for Spotlight contextual compaction and progressive trimming",
+		condition: "spotlightEnabled",
 		options: [
 			{ value: "32000", label: "32K tokens" },
 			{ value: "48000", label: "48K tokens" },
@@ -550,6 +551,19 @@ export const cfgSnapcompactToolResults = register({
 		label: "Snapcompact Tool Results",
 		description:
 			"Experimental: render large tool results, the newest one included, as dense PNG image(s) instead of text (vision models only). Saves tokens on accumulated search and command output; read results stay text unless the model is known to edit exactly from images.",
+	},
+});
+
+export const cfgToolsTextToolCalls = register({
+	id: "tools.textToolCalls",
+	type: "boolean",
+	default: true,
+	ui: {
+		tab: "context",
+		group: "Experimental",
+		label: "Run Tool Calls Written As Text",
+		description:
+			"Recover tool calls a model writes as text instead of calling the tool: DeepSeek, Kimi K2 and Qwen-on-Ollama calls, tool calling for models without tool support (see Tool Calling Mode), and edit payloads written in a reply. Warning: this recovery is not sound. A call the model repeats from a file, a web page or an image cannot always be told from one it meant, and may run. Turn it off to have such calls reported as failed instead; only the models above are affected",
 	},
 });
 
