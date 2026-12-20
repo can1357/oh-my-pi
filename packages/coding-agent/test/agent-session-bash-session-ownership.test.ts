@@ -457,6 +457,30 @@ describe("AgentSession bash session ownership", () => {
 		});
 	});
 
+	it("keeps a truncated bash result and its full log in the session that started it", async () => {
+		const hook = Promise.withResolvers<undefined>();
+		const oldSessionFile = await createSeededSession(fakeRunner({ emitUserBash: () => hook.promise }));
+		const original = "head\n".repeat(5_000) + "missing middle\n" + "tail\n".repeat(7_000);
+		await Bun.write(path.join(tempDir.path(), "output.txt"), original);
+		const command = "cat output.txt";
+		const running = session.executeBash(command);
+		expect(await session.fork()).toBe(true);
+		hook.resolve(undefined);
+		const result = await running;
+
+		expect(result).toMatchObject({ exitCode: 0, truncated: true });
+		const { artifactId } = result;
+		if (!artifactId) throw new Error("Truncated bash result has no artifact ID");
+		expect(result.output).not.toContain("missing middle");
+		const oldSession = await openSession(oldSessionFile);
+		const artifactPath = await oldSession.getArtifactPath(artifactId);
+		expect(await Bun.file(artifactPath!).text()).toBe(original);
+		expect(await session.sessionManager.getArtifactPath(artifactId)).toBeNull();
+		expect(findBashEntry(oldSession.getBranch(), command)).toMatchObject({
+			message: { meta: { truncation: { artifactId } } },
+		});
+	});
+
 	it("does not recreate a dropped session for a late bash result or artifact", async () => {
 		const oldSessionFile = await createSeededSession();
 		const oldArtifactsDir = oldSessionFile.slice(0, -6);

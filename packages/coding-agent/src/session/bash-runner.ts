@@ -140,7 +140,10 @@ export class BashRunner {
 					isSessionCurrent: () => this.#host.sessionManager.getSessionId() === target.sessionId,
 					cwd,
 					timeout: clampTimeout("bash", undefined, cfgToolsMaxTimeout.get(this.#host.settings)) * 1000,
-					onMinimizedSave: originalText => this.#saveOriginalArtifact(target, originalText),
+					allocateArtifact: async () =>
+						(await this.#withTargetManager(target, manager => manager.allocateArtifactPath())) ?? {},
+					onMinimizedSave: originalText =>
+						this.#withTargetManager(target, manager => manager.saveArtifact(originalText)),
 					env: {
 						...shellEnv,
 						...sessionShellEnv({ id: target.sessionId, file: this.#host.sessionManager.getSessionFile() }),
@@ -302,10 +305,14 @@ export class BashRunner {
 		}
 	}
 
-	async #saveOriginalArtifact(target: BashSessionTarget, originalText: string): Promise<string | undefined> {
+	/** Runs `use` with the session that records the command's result, even after a fork or switch. */
+	async #withTargetManager<T>(
+		target: BashSessionTarget,
+		use: (manager: SessionManager) => Promise<T>,
+	): Promise<T | undefined> {
 		try {
 			const destination = target.destination ?? (await target.pending);
-			return await destination?.manager.saveArtifact(originalText);
+			return destination ? await use(destination.manager) : undefined;
 		} catch {
 			return undefined;
 		}
