@@ -99,11 +99,15 @@ export interface NativeBackendOptions {
 
 let nextSurface = 1;
 
-/** Map a terminal UI event to the {@link UiEvent} it means, with `key` the node's keypath. */
+/**
+ * Map a terminal UI event to the {@link UiEvent} it means, with `key` the node's keypath and `md`
+ * whether its node is an `md`.
+ */
 function toUiEvent(
 	event: Extract<TspEvent, { id: string; sf: string }>,
 	key: string,
 	item: (item: string) => string,
+	md: boolean,
 ): UiEvent {
 	switch (event.ev) {
 		case "toggle": {
@@ -122,6 +126,8 @@ function toUiEvent(
 		case "range":
 			return { type: "range", key, from: event.from, to: event.to };
 		case "action":
+			// A click on a link of a scheme an `md` claims (`links`): the href picked, as the terminal's `md` painter bubbles it.
+			if (md && event.act === "link" && event.value !== undefined) return { type: "select", key, item: event.value };
 			return {
 				type: "action",
 				key,
@@ -644,7 +650,12 @@ export class NativeBackend {
 			)
 				return;
 		}
-		const ui = toUiEvent(event, keypathOf(path), item => reconciler.itemKey(event.id, item));
+		const ui = toUiEvent(
+			event,
+			keypathOf(path),
+			item => reconciler.itemKey(event.id, item),
+			path.at(-1)?.kind === "md",
+		);
 		// Every node event is the user's doing (a click, a toggle, an edit of a controlled field): it
 		// shows once a frame echoes it. Held behind stalled credits, the clicked control stays on
 		// screen and each further click names a node already let go of.
