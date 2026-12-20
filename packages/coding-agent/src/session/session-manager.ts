@@ -708,8 +708,10 @@ export class SessionEntryIndex {
 	 */
 	#withUserTurn = new Set<string>();
 	#treePositionMemo: { generation: number; position: SessionTreePosition | undefined } | undefined;
-	/** Compactions counted over `branch` (a branch memo) up to `scanned`: an append to the leaf scans one entry. */
-	#compactionMemo: { branch: readonly SessionEntry[]; scanned: number; count: number } | undefined;
+	/** Compactions over `branch` (a branch memo) up to `scanned`: an append to the leaf scans one entry. */
+	#compactionMemo:
+		| { branch: readonly SessionEntry[]; scanned: number; count: number; latest: CompactionEntry | null }
+		| undefined;
 	/** Own assistant prompt-cache counters on `branch` since the latest compaction or reset boundary. */
 	#assistantCacheMemo:
 		| { branch: readonly SessionEntry[]; scanned: number; input: number; cacheRead: number; cacheWrite: number }
@@ -856,15 +858,28 @@ export class SessionEntryIndex {
 		return position;
 	}
 
-	/** Compaction entries on the active branch: how many times its context was compacted. */
-	compactionCount(): number {
+	#compactions(): { count: number; latest: CompactionEntry | null } {
 		const branch = this.branchView();
 		let memo = this.#compactionMemo;
-		if (memo?.branch !== branch) memo = this.#compactionMemo = { branch, scanned: 0, count: 0 };
+		if (memo?.branch !== branch) memo = this.#compactionMemo = { branch, scanned: 0, count: 0, latest: null };
 		for (; memo.scanned < branch.length; memo.scanned++) {
-			if (branch[memo.scanned]!.type === "compaction") memo.count++;
+			const entry = branch[memo.scanned]!;
+			if (entry.type === "compaction") {
+				memo.count++;
+				memo.latest = entry;
+			}
 		}
-		return memo.count;
+		return memo;
+	}
+
+	/** Compaction entries on the active branch: how many times its context was compacted. */
+	compactionCount(): number {
+		return this.#compactions().count;
+	}
+
+	/** The newest compaction entry on the active branch, or null. */
+	latestCompaction(): CompactionEntry | null {
+		return this.#compactions().latest;
 	}
 
 	/**
@@ -5156,6 +5171,11 @@ export class SessionManager {
 	/** How many times the active branch's context was compacted (the status line's `1M ×2`). */
 	getCompactionCount(): number {
 		return this.#index.compactionCount();
+	}
+
+	/** The active branch's newest compaction entry (the live object, so in-place updates show), or null. */
+	getLatestCompaction(): CompactionEntry | null {
+		return this.#index.latestCompaction();
 	}
 
 	/** All direct children of an entry. */
