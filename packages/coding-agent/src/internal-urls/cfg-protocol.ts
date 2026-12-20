@@ -6,7 +6,7 @@
  * - `cfg://<namespace>`       one namespace's subtree, e.g. `cfg://advisor`
  * - `cfg://<setting>`         one setting: value, type, default, source, description
  *
- * Write forms (content is the new value). Only a session created with
+ * Write forms (JSON content: `{ "value": …, "reason": "…" }`). Only a session created with
  * `settingsApproval` (the top-level TUI session) may write, and every write
  * requires user approval through the host registered with {@link setCfgApprovalHost}.
  * Other sessions (subagents, print, RPC, ACP, background forks) never see the
@@ -15,12 +15,13 @@
  * - `cfg://<setting>`         session-only runtime override
  * - `cfg://<setting>/save`    persisted to the global config.yml
  *
- * A record setting's content is a patch: a JSON object naming only the entries it
+ * A record setting's `value` is a patch: a JSON object naming only the entries it
  * changes, `null` removing one; the record's other entries stay as they are.
  *
  * Credential values are always redacted.
  */
-import { isRecord, prompt } from "@oh-my-pi/pi-utils";
+import { asRecord, isRecord, prompt, tryParseJson } from "@oh-my-pi/pi-utils";
+import { sanitizeDisplayLine } from "../extensibility/inventory/display-text";
 import { fuzzyFilter } from "../utils/fuzzy";
 import { type CfgWriteDetails, type CfgWriteOutcome } from "../tools/details/cfg-render";
 import { CFG_SAVE_SEGMENT, CFG_URL_PREFIX, parseCfgUrl } from "./cfg-url";
@@ -72,6 +73,8 @@ export interface CfgChangeRequest {
 	path: string;
 	previous: string;
 	value: string;
+	/** The agent's explanation for the user deciding whether to approve. */
+	reason: string;
 	/** Persist to config.yml instead of scoping the change to the session. */
 	save: boolean;
 	/** Higher layer that will keep a `/save` from taking effect here (e.g. `project config`); absent when it applies. */
@@ -149,20 +152,16 @@ function formatValue(setting: AnySetting, value: unknown): string {
 	return JSON.stringify(value);
 }
 
-/**
- * Patch written to a record setting: entries to set, `null` for entries to remove.
- *
- * @throws Error when `content` is not a JSON object.
- */
-function parseRecordPatch(content: string): Record<string, unknown> {
-	let patch: unknown;
-	try {
-		patch = JSON.parse(content);
-	} catch {
-		patch = undefined;
+/** Require a reason even when a session grant will skip the prompt. */
+function parseChange(content: string): { value: unknown; reason: string } {
+	const change = asRecord(tryParseJson(content));
+	const reason = typeof change?.reason === "string" && sanitizeDisplayLine(change.reason);
+	if (!change || !reason || !Object.hasOwn(change, "value")) {
+		throw new Error(
+			`${CFG_URL_PREFIX} writes require JSON content with a "value" and a non-empty "reason" explaining why the change is needed.`,
+		);
 	}
-	if (!isRecord(patch)) throw new Error(`Invalid record JSON: ${content}`);
-	return patch;
+	return { value: change.value, reason };
 }
 
 /** Own entry `key` of `record`; undefined when absent or `record` is not a record. */
@@ -434,11 +433,13 @@ export class CfgProtocolHandler implements ProtocolHandler {
 			const example = `${CFG_URL_PREFIX}${path ? `${path.replaceAll(".", "/")}/` : ""}<key>`;
 			throw new Error(`${path || CFG_URL_PREFIX} is a namespace; write a single setting, e.g. ${example}.`);
 		}
+		const { value: input, reason } = parseChange(content);
 		const save = target?.save ?? false;
 		const previous = leaf.get(settings);
 		// A record write is a patch naming only the entries it changes; `value` is the whole resulting record.
-		const patch = leaf.type === "record" ? parseRecordPatch(content) : undefined;
-		const value = patch ? applyPatch(previous, patch) : leaf.parse(content);
+		const patch = leaf.type === "record" ? input : undefined;
+		if (patch !== undefined && !isRecord(patch)) throw new Error(`Expected a JSON object patch for ${leaf.id}.`);
+		const value = patch ? applyPatch(previous, patch) : input;
 		// Refuse before prompting: an approved change that fails validation would only fail afterwards.
 		leaf.assertWritable(value);
 		// Shadowing is judged on what the write names: a patch leaves the record's other entries alone.
@@ -449,7 +450,7 @@ export class CfgProtocolHandler implements ProtocolHandler {
 				leaf,
 				patch ? Object.fromEntries(Object.keys(patch).map(key => [key, entryOf(current, key) ?? null])) : current,
 			);
-		const request: CfgChangeRequest = {
+		const request: Omit<CfgChangeRequest, "reason"> = {
 			path: leaf.id,
 			previous: shown(previous),
 			value: formatValue(leaf, written),
@@ -535,7 +536,7 @@ export class CfgProtocolHandler implements ProtocolHandler {
 			}
 		}
 		const sessionId = callerSession(context).getSessionId?.() ?? undefined;
-		const decision = approvalQueue.then(() => decide(host, request, sessionId, context?.signal));
+		const decision = approvalQueue.then(() => decide(host, { ...request, reason }, sessionId, context?.signal));
 		approvalQueue = decision.catch(() => undefined);
 		const answer = await decision;
 		if (answer === "timeout") {

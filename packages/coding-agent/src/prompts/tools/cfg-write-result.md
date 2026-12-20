@@ -29,6 +29,6 @@ Set `{{path}}` {% if patch %}entries{% else %}={% endif %} {{value}} for this se
 {% if effective %}
 Effective value is still {{effective}}: the {{provenance}} takes precedence over session overrides and the global config, so neither this change nor saving it takes effect. Tell the user; NEVER retry.
 {% else %}
-Ask the user whether they are happy with it. Yes → `write {{saveUrl}}` with the same content to persist. No → restore by writing {{previous}} to `{{url}}`.
+Ask the user whether they are happy with it. Yes → `write {{saveUrl}}` with the same `value` to persist. No → restore `{{url}}` with `value` set to {{previous}}. Include a `reason` in either write.
 {% endif %}
 {% endif %}

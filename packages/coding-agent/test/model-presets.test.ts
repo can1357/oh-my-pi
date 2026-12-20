@@ -60,7 +60,8 @@ const teamPreset = (model: string) => `modelPresets:\n  team:\n    modelRoles:\n
 function cfgWrite(url: string, content: string, settings: Settings): Promise<InternalWriteResult> {
 	setCfgApprovalHost({ approve: async () => "once", applied: () => {}, persistentSettings: settings });
 	const session = { settings, hasUI: true, settingsApproval: true, taskDepth: 0 } as unknown as ToolSession;
-	return new CfgProtocolHandler().write(parseInternalUrl(url), content, { session });
+	const change = `{"value":${content},"reason":"Use the requested model preset settings."}`;
+	return new CfgProtocolHandler().write(parseInternalUrl(url), change, { session });
 }
 
 const textOf = (result: InternalWriteResult) => (result.content[0]?.type === "text" ? result.content[0].text : "");

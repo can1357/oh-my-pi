@@ -26,8 +26,10 @@ function sessionWith(settings: Settings, caller: Partial<ToolSession> = {}): Too
 const handler = new CfgProtocolHandler();
 const read = (url: string, settings: Settings) =>
 	handler.resolve(parseInternalUrl(url), { session: sessionWith(settings) });
-const write = (url: string, content: string, settings: Settings, caller?: Partial<ToolSession>) =>
-	handler.write(parseInternalUrl(url), content, { session: sessionWith(settings, caller) });
+const write = (url: string, value: string, settings: Settings, caller?: Partial<ToolSession>) =>
+	handler.write(parseInternalUrl(url), `{"value":${value},"reason":"Apply the requested setting."}`, {
+		session: sessionWith(settings, caller),
+	});
 const textOf = (result: InternalWriteResult) => (result.content[0]?.type === "text" ? result.content[0].text : "");
 
 function captureApproval(settings: Settings, answer: "once" | "session" = "once", asked: CfgChangeRequest[] = []) {
@@ -82,6 +84,19 @@ describe("CfgProtocolHandler", () => {
 		expect(cfgAdvisorEnabled.get(settings)).toBe(false);
 	});
 
+	it("rejects missing or unusable reasons before prompting or writing settings", async () => {
+		const settings = Settings.isolated();
+		const asked = captureApproval(settings);
+		const session = sessionWith(settings);
+		const url = parseInternalUrl("cfg://advisor/enabled/save");
+
+		for (const content of ["true", '{"value":true}', '{"value":true,"reason":42}', '{"reason":"Enable reviews."}']) {
+			await expect(handler.write(url, content, { session })).rejects.toThrow("reason");
+		}
+		expect(asked).toEqual([]);
+		expect(cfgAdvisorEnabled.isConfigured(settings)).toBe(false);
+	});
+
 	it("applies a session change only after approval and leaves disk untouched", async () => {
 		const settings = Settings.isolated();
 		const persistent = Settings.isolated();
@@ -107,10 +122,14 @@ describe("CfgProtocolHandler", () => {
 		expect(applied).toEqual([{ path: "advisor.enabled", value: true, settings, save: false }]);
 		expect(cfgAdvisorEnabled.get(settings)).toBe(true);
 		expect(cfgAdvisorEnabled.isConfigured(persistent)).toBe(false);
-		expect(asked).toEqual([
-			{ path: "advisor.enabled", previous: "false", value: "true", save: false },
-			{ path: "advisor.enabled", previous: "false", value: "true", save: false },
-		]);
+		const expected = {
+			path: "advisor.enabled",
+			previous: "false",
+			value: "true",
+			save: false,
+			reason: "Apply the requested setting.",
+		};
+		expect(asked).toEqual([expected, expected]);
 	});
 
 	it("stops asking for the rest of the session once the user allows it always", async () => {
@@ -119,6 +138,12 @@ describe("CfgProtocolHandler", () => {
 		const inSession = (sessionId: string) => ({ getSessionId: () => sessionId });
 
 		await write("cfg://advisor/enabled", "true", settings, inSession("a"));
+		const blank = JSON.stringify({ value: false, reason: " \t\n\u001b[0m " });
+		const session = sessionWith(settings, inSession("a"));
+		await expect(handler.write(parseInternalUrl("cfg://advisor/enabled"), blank, { session })).rejects.toThrow(
+			"reason",
+		);
+		expect(cfgAdvisorEnabled.get(settings)).toBe(true);
 		await write("cfg://advisor/syncBacklog", '"3"', settings, inSession("a"));
 		expect(cfgAdvisorSyncBacklog.get(settings)).toBe("3");
 		expect(asked.map(request => request.path)).toEqual(["advisor.enabled"]);
@@ -290,7 +315,8 @@ describe("CfgProtocolHandler", () => {
 		const asked = captureApproval(settings);
 
 		await expect(write("cfg://advisor", "true", settings)).rejects.toThrow("is a namespace");
-		await expect(write("cfg://advisor/syncBacklog", "7", settings)).rejects.toThrow("Valid values: off, 1, 3, 5");
+		await expect(write("cfg://advisor/syncBacklog", '"7"', settings)).rejects.toThrow("off, 1, 3, 5");
+		await expect(write("cfg://modelRoles", "null", settings)).rejects.toThrow("object patch");
 		await expect(write("cfg://advisr/enabled", "true", settings)).rejects.toThrow("Similar: advisor.enabled");
 		expect(asked).toEqual([]);
 	});

@@ -1,1 +1,1 @@
-`{{path}}` gets {{ keys | join(", ") }} from the user's config files; a session change cannot remove entries configured there, so the user was not asked. To remove them from the global config, write `null` for them to `{{saveUrl}}`.
+`{{path}}` gets {{ keys | join(", ") }} from the user's config files; a session change cannot remove entries configured there, so the user was not asked. To remove them from the global config, write to `{{saveUrl}}` with those entries set to `null` in `value` and explain why in `reason`.

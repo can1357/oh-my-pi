@@ -444,9 +444,11 @@ describe("interactive collaboration startup", () => {
 		});
 		const settings = testSession.session.settings;
 		const session = { settings, hasUI: true, settingsApproval: true, taskDepth: 0 } as unknown as ToolSession;
-		const write = new CfgProtocolHandler().write(parseInternalUrl("cfg://advisor/enabled"), "true", { session });
+		const change = JSON.stringify({ value: true, reason: "  Get a second opinion\non the patch.  " });
+		const write = new CfgProtocolHandler().write(parseInternalUrl("cfg://advisor/enabled"), change, { session });
 		const { request } = await asked.promise;
 		expect(request.title).toContain("advisor.enabled");
+		expect(request.title).toContain("Get a second opinion on the patch.");
 		guest.send({ t: "ui-response", reqId: request.reqId, value: "Allow once" });
 		expect((await write).details?.cfg?.outcome).toBe("applied");
 		expect(cfgAdvisorEnabled.get(settings)).toBe(true);

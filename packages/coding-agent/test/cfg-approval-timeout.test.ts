@@ -118,7 +118,8 @@ describe("cfg:// approval prompt wiring", () => {
 			taskDepth: 0,
 			settings: testSession!.session.settings,
 		});
-		return new CfgProtocolHandler().write(parseInternalUrl("cfg://advisor/enabled"), "true", { session, signal });
+		const change = JSON.stringify({ value: true, reason: "Ask the advisor to review the patch." });
+		return new CfgProtocolHandler().write(parseInternalUrl("cfg://advisor/enabled"), change, { session, signal });
 	}
 
 	// #15080: the actual dialog must use the configured deadline, not a fixed 10s.

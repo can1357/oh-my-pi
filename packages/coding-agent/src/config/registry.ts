@@ -611,8 +611,8 @@ export class Setting<T, Id extends string = string> extends Derived<T> {
 	}
 
 	/**
-	 * Parses user- or agent-supplied text (`omp config set`, `write cfg://…`) into a value of this
-	 * setting's type. Booleans accept true/false, yes/no, on/off, 1/0; arrays and records take JSON;
+	 * Parses text (e.g. `omp config set`) into a value of this setting's type.
+	 * Booleans accept true/false, yes/no, on/off, 1/0; arrays and records take JSON;
 	 * strings and enums accept bare text or a JSON-quoted string.
 	 *
 	 * @throws Error when the text does not fit the type or enum values.
