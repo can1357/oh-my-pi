@@ -356,11 +356,12 @@ impl<'h> Interp<'h> {
 
 	/// Store a native errno in `$!` and `$^E`.
 	pub fn set_errno_code(&mut self, code: i32) {
-		let s = if code == 0 { String::new() } else {
-			let text = std::io::Error::from_raw_os_error(code).to_string();
-			text.split_once(" (os error ").map_or(text.as_str(), |(text, _)| text).to_owned()
+		let text;
+		let s = if code == 0 { "" } else {
+			text = std::io::Error::from_raw_os_error(code).to_string();
+			text.split_once(" (os error ").map_or(text.as_str(), |(text, _)| text)
 		};
-		let value = Value::Dual(Rc::new(Dual { num: Num::Int(i64::from(code)), str: PStr::from_str(&s) }));
+		let value = Value::Dual(Rc::new(Dual { num: Num::Int(i64::from(code)), str: PStr::from_str(s) }));
 		self.sv("main::!").replace(value.clone());
 		self.sv("main::^E").replace(value);
 		modules::update_errno(self, code);
@@ -581,12 +582,13 @@ impl<'h> Interp<'h> {
 			if let Ok(handle) = io.try_borrow() {
 				let n = handle.line_no();
 				if n != 0 {
-					let name: Rc<str> = if self.argv.current.as_ref().is_some_and(|argv| Rc::ptr_eq(argv, io)) { Rc::from("ARGV") } else {
-						func::sys::display_name(self, io).unwrap_or_else(|| {
+					let argv = self.argv.current.as_ref().is_some_and(|argv| Rc::ptr_eq(argv, io));
+					let found = if argv { None } else {
+						func::sys::display_name(self, io).or_else(|| {
 							self.symbols.values().find_map(|g| g.io.try_borrow().ok().filter(|p| p.as_ref().is_some_and(|p| Rc::ptr_eq(io, p))).map(|_| g.name.clone()))
-								.unwrap_or_else(|| Rc::from(""))
 						})
 					};
+					let name = if argv { "ARGV" } else { found.as_deref().unwrap_or("") };
 					// perlvar: "chunk" unless $/ is the default newline.
 					let unit = if matches!(self.input_sep(), RecordSep::Text(sep) if sep.bytes == b"\n") { "line" } else { "chunk" };
 					message.push(&PStr::from_str(&format!(", <{name}> {unit} {n}")));
