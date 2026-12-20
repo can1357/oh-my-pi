@@ -10,6 +10,8 @@ import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { Model } from "@oh-my-pi/pi-ai";
 import type { AgentSession } from "../session/agent-session";
 import { buildAvailableSlashCommands } from "../slash-commands/available-commands";
+import type { SlashCommandHostFeature } from "../slash-commands/types";
+import { MAX_REPLICATED_PAYLOAD_BYTES, replicationByteLength } from "./replication-shrink";
 import {
 	type CollabCapability,
 	type CollabControlOp,
@@ -21,6 +23,9 @@ import {
 const CAPABILITIES: Record<CollabCapability, true> = {
 	control: true,
 };
+
+/** A collab room is hosted by the TUI, which runs every feature a builtin can need. */
+const TUI_HOST_FEATURES: Record<SlashCommandHostFeature, boolean> = { plan: true, loop: true, goal: true };
 
 function isCapability(value: unknown): value is CollabCapability {
 	return typeof value === "string" && Object.hasOwn(CAPABILITIES, value);
@@ -62,50 +67,26 @@ function modelInfo(model: Model): CollabModelInfo {
 	};
 }
 
-type ControlOp<K extends CollabControlOp["kind"]> = Extract<CollabControlOp, { kind: K }>;
-type ControlResult<K extends CollabControlOp["kind"]> = Extract<CollabControlResult, { kind: K }>;
-type ControlHandler<K extends CollabControlOp["kind"]> = (
-	op: ControlOp<K>,
-	session: AgentSession,
-) => ControlResult<K> | Promise<ControlResult<K>>;
+/** Thrown for an op kind this host does not serve, so a client can feature-detect against older hosts. */
+function unknownControlOp(kind: unknown): Error {
+	return new Error(`unknown control op: ${JSON.stringify(kind)}`);
+}
 
-/**
- * Every read-only `control` op this host runs. Keyed by the op union, so an op added to the wire grammar does
- * not compile until it is listed here.
- */
-const CONTROL_OPS: { [K in CollabControlOp["kind"]]: ControlHandler<K> } = {
-	"list-models": async (_op, session) => {
-		await session.modelRegistry.awaitBackgroundRefresh();
-		const current = session.model;
-		return {
-			kind: "list-models",
-			models: session.getAvailableModels().map(modelInfo),
-			...(current ? { current: { provider: current.provider, id: current.id } } : {}),
-		};
-	},
-	"list-thinking-levels": (_op, session) => {
-		// The selectors omp's own `/effort` picker offers and marks (`showThinkingSelector`): `auto` among them,
-		// those above the session's effort ceiling left out, the configured one current (`auto` while it is on).
-		const configured = session.configuredThinkingLevel();
-		return {
-			kind: "list-thinking-levels",
-			levels: session.getAvailableEffortSelectors(),
-			...(configured ? { current: configured === ThinkingLevel.Inherit ? ThinkingLevel.Off : configured } : {}),
-		};
-	},
-	"list-commands": async (_op, session) => ({
-		kind: "list-commands",
-		// A collab room is hosted by the TUI, which runs every host feature.
-		commands: await buildAvailableSlashCommands(session, { plan: true, loop: true, goal: true }, { readOnly: true }),
-	}),
-};
-
-function isControlOpKind(kind: unknown): kind is CollabControlOp["kind"] {
-	return typeof kind === "string" && Object.hasOwn(CONTROL_OPS, kind);
+function listThinkingLevels(session: AgentSession): Extract<CollabControlResult, { kind: "list-thinking-levels" }> {
+	// The selectors omp's own `/effort` picker offers and marks (`showThinkingSelector`): `auto` among them,
+	// those above the session's effort ceiling left out, the configured one current (`auto` while it is on).
+	const configured = session.configuredThinkingLevel();
+	return {
+		kind: "list-thinking-levels",
+		levels: session.getAvailableEffortSelectors(),
+		...(configured ? { current: configured === ThinkingLevel.Inherit ? ThinkingLevel.Off : configured } : {}),
+	};
 }
 
 export class CollabHostCapabilities {
 	readonly #host: CapabilityHost;
+	/** The registry refresh every pending `list-models` request waits on, so concurrent requests share one await. */
+	#modelRefresh: Promise<void> | undefined;
 
 	constructor(host: CapabilityHost) {
 		this.#host = host;
@@ -116,23 +97,71 @@ export class CollabHostCapabilities {
 		const { reqId, op } = frame;
 		if (typeof reqId !== "number") return;
 		const peer = this.#host.peer(fromPeer);
+		// A delayed op must not reach a replacement guest after its peer left or a recreated room reused the id.
+		const current = () => this.#host.peer(fromPeer) === peer;
 		const reply = (result: { ok: true; result: CollabControlResult } | { ok: false; error: string }) => {
-			// A delayed op must not reach a replacement guest after its peer left or a recreated room reused the id.
-			if (this.#host.peer(fromPeer) !== peer) return;
-			this.#host.send({ t: "control-reply", reqId, ...result }, fromPeer);
+			if (!current()) return;
+			let frame: CollabFrame = { t: "control-reply", reqId, ...result };
+			if (result.ok) {
+				// An inventory can carry uncapped extension text. One frame over the relay's limit would drop the
+				// host's uplink for every guest, so the requester gets a small correlated refusal instead.
+				const bytes = replicationByteLength(frame);
+				if (bytes === null || bytes > MAX_REPLICATED_PAYLOAD_BYTES) {
+					frame = {
+						t: "control-reply",
+						reqId,
+						ok: false,
+						error: `control result is too large to send (limit ${MAX_REPLICATED_PAYLOAD_BYTES} bytes)`,
+					};
+				}
+			}
+			this.#host.send(frame, fromPeer);
 		};
 		if (!peer?.canWrite) return reply({ ok: false, error: "control is disabled on a read-only link" });
 		if (!peer.capabilities.has("control"))
 			return reply({ ok: false, error: "control was not granted to this guest" });
 		if (typeof op !== "object" || op === null) return reply({ ok: false, error: "control op must be an object" });
-		if (!isControlOpKind(op.kind)) {
-			return reply({ ok: false, error: `unknown control op: ${JSON.stringify(op.kind)}` });
-		}
-		// The table is keyed by kind, so the handler at `op.kind` accepts this op and names its result kind.
-		const run = CONTROL_OPS[op.kind] as ControlHandler<CollabControlOp["kind"]>;
-		Promise.resolve(run(op, this.#host.ctx.session)).then(
-			result => reply({ ok: true, result }),
+		void this.#run(op, current).then(
+			result => {
+				if (result) reply({ ok: true, result });
+			},
 			(error: unknown) => reply({ ok: false, error: error instanceof Error ? error.message : String(error) }),
 		);
+	}
+
+	/** Run one op; resolves `undefined` when the requester left while it waited, so no inventory is built for it. */
+	async #run(op: CollabControlOp, current: () => boolean): Promise<CollabControlResult | undefined> {
+		const session = this.#host.ctx.session;
+		// Wire input is untrusted: the declared union does not hold for a later guest's op.
+		const kind: unknown = op.kind;
+		switch (op.kind) {
+			case "list-models": {
+				await this.#awaitModelRefresh(session);
+				if (!current()) return undefined;
+				const model = session.model;
+				return {
+					kind: "list-models",
+					models: session.getAvailableModels().map(modelInfo),
+					...(model ? { current: { provider: model.provider, id: model.id } } : {}),
+				};
+			}
+			case "list-thinking-levels":
+				return listThinkingLevels(session);
+			case "list-commands":
+				return {
+					kind: "list-commands",
+					commands: await buildAvailableSlashCommands(session, TUI_HOST_FEATURES, { readOnly: true }),
+				};
+			default:
+				throw unknownControlOp(kind);
+		}
+	}
+
+	/** Discovery may still be running at startup; requests arriving meanwhile share one continuation on it. */
+	#awaitModelRefresh(session: AgentSession): Promise<void> {
+		this.#modelRefresh ??= session.modelRegistry.awaitBackgroundRefresh().finally(() => {
+			this.#modelRefresh = undefined;
+		});
+		return this.#modelRefresh;
 	}
 }

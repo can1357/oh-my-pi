@@ -6,6 +6,7 @@
 import { afterEach, expect, it, spyOn, vi } from "bun:test";
 import type { MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
+import { MAX_REPLICATED_PAYLOAD_BYTES } from "@oh-my-pi/pi-coding-agent/collab/replication-shrink";
 import {
 	type CollabControlOp,
 	type CollabControlResult,
@@ -144,7 +145,7 @@ it("lists the session's slash commands without replacing its explicit table", as
 	expect(session.slashCommands).toEqual(explicit);
 });
 
-it("drops a delayed control reply after the room is recreated and the peer id is reused", async () => {
+it("does no inventory work for a request whose peer left while discovery was pending, and answers no replacement", async () => {
 	const relay = installInMemoryRelay();
 	const probe = instrumentRelay(relay, { throttle: false });
 	const { ctx, session } = controlHost();
@@ -156,6 +157,7 @@ it("drops a delayed control reply after the room is recreated and the peer id is
 		reached.resolve();
 		await release.promise;
 	});
+	const inventory = spyOn(session, "getAvailableModels");
 	writer.socket.send({ t: "control", reqId: 7, op: { kind: "list-models" } });
 	await reached.promise;
 
@@ -168,20 +170,81 @@ it("drops a delayed control reply after the room is recreated and the peer id is
 	const replacement = await joinAsking(host, false, ["control"]);
 	expect(probe.targets.slice(beforeReplacement)).toContain(1);
 	expect(replacement.capabilities).toBeUndefined();
-	const computed = Promise.withResolvers<void>();
-	const readModels = session.getAvailableModels.bind(session);
-	spyOn(session, "getAvailableModels").mockImplementation(() => {
-		computed.resolve();
-		return readModels();
-	});
 	release.resolve();
-	await computed.promise;
-	await Promise.resolve();
 	// A later refusal from the host flushes its send queue, so a leaked reply would have arrived before it.
 	const refused = await replacement.control({ kind: "list-models" });
 	expect(refused).toMatchObject({ ok: false, error: "control is disabled on a read-only link" });
 	expect(replacement.frames.filter(frame => frame.t === "control-reply" && frame.reqId === 7)).toEqual([]);
+	expect(inventory).not.toHaveBeenCalled();
 }, 30_000);
+
+it("shares one registry continuation between concurrent list-models requests and builds an inventory per live request", async () => {
+	installInMemoryRelay();
+	const { ctx, session } = controlHost();
+	const guest = await joinAsking(await startHost(ctx), true, ["control"]);
+	const release = Promise.withResolvers<void>();
+	const refresh = spyOn(session.modelRegistry, "awaitBackgroundRefresh").mockImplementation(() => release.promise);
+	const inventory = spyOn(session, "getAvailableModels");
+	const count = 5;
+	for (let reqId = 1; reqId <= count; reqId++) guest.socket.send({ t: "control", reqId, op: { kind: "list-models" } });
+	await waitFor(() => refresh.mock.calls.length > 0, "list-models never waited on discovery");
+	await Bun.sleep(50);
+	expect(refresh).toHaveBeenCalledTimes(1);
+	expect(inventory).not.toHaveBeenCalled();
+	release.resolve();
+	await waitFor(
+		() => guest.frames.filter(frame => frame.t === "control-reply").length === count,
+		"not every list-models request was answered",
+	);
+	expect(guest.frames.filter(frame => frame.t === "control-reply" && frame.ok)).toHaveLength(count);
+	expect(inventory).toHaveBeenCalledTimes(count);
+});
+
+it("refuses a result over the frame ceiling with a correlated error and keeps the host uplink", async () => {
+	const relay = installInMemoryRelay();
+	const probe = instrumentRelay(relay, { throttle: false });
+	const sizes: number[] = [];
+	const forward = relay.forward.bind(relay);
+	relay.forward = (from, bytes) => {
+		if (from.role === "host") sizes.push(bytes.byteLength);
+		forward(from, bytes);
+	};
+	const huge = Array.from({ length: 4 }, (_, index) => ({
+		name: `bulk-${index}`,
+		description: "d".repeat(MAX_REPLICATED_PAYLOAD_BYTES / 2),
+		content: "body",
+		source: "test",
+	}));
+	const { ctx } = controlHost([], { slashCommands: huge });
+	const guest = await joinAsking(await startHost(ctx), true, ["control"]);
+	sizes.length = 0;
+	const reply = await guest.control({ kind: "list-commands" });
+	expect(reply).toMatchObject({
+		t: "control-reply",
+		reqId: 1,
+		ok: false,
+		error: expect.stringContaining("too large"),
+	});
+	expect(Math.max(...sizes)).toBeLessThan(MAX_REPLICATED_PAYLOAD_BYTES);
+	expect(probe.hostSocket().readyState).toBe(FakeWebSocket.OPEN);
+	// The guest and the host keep working after the refusal.
+	expect(resultOf(await guest.control({ kind: "list-thinking-levels" })).kind).toBe("list-thinking-levels");
+});
+
+it("answers a request whose handler throws synchronously with an error for its reqId", async () => {
+	installInMemoryRelay();
+	const { ctx, session } = controlHost();
+	const guest = await joinAsking(await startHost(ctx), true, ["control"]);
+	spyOn(session, "getAvailableEffortSelectors").mockImplementation(() => {
+		throw new Error("selectors unavailable");
+	});
+	expect(await guest.control({ kind: "list-thinking-levels" })).toEqual({
+		t: "control-reply",
+		reqId: 1,
+		ok: false,
+		error: "selectors unavailable",
+	});
+});
 
 it("refuses malformed and unknown ops, telling a client the host predates an unknown one", async () => {
 	installInMemoryRelay();

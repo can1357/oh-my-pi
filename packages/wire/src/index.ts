@@ -411,6 +411,7 @@ export type CollabCapability = "control";
 /** A `control` request; each kind calls the session method RPC mode's command of the same purpose calls. */
 export type CollabControlOp = { kind: "list-models" } | { kind: "list-thinking-levels" } | { kind: "list-commands" };
 
+/** One model a host can run, as `list-models` reports it; `reasoning` and `contextWindow` are left out when the host does not know them. */
 export interface CollabModelInfo {
 	provider: string;
 	id: string;
@@ -419,6 +420,7 @@ export interface CollabModelInfo {
 	contextWindow?: number;
 }
 
+/** One slash command the host offers, as `list-commands` reports it. `source` names where the host found it (for example `builtin`, `file`). */
 export interface CollabCommandInfo {
 	name: string;
 	aliases?: string[];
@@ -426,10 +428,13 @@ export interface CollabCommandInfo {
 	input?: { hint?: string };
 	subcommands?: Array<{ name: string; description?: string; usage?: string }>;
 	source: string;
-	/** Icon name the terminal's slash menu draws next to the command; clients map names they do not know to a generic icon. */
-	icon?: string;
 }
 
+/**
+ * The `ok` payload of a `control-reply`. `result.kind` is the `kind` of the op the request asked for, so a client
+ * can match a reply to its request by `reqId` and then narrow on `kind`. Absent `current` means the host has none
+ * selected: no active model for `list-models`, no configured level for `list-thinking-levels`.
+ */
 export type CollabControlResult =
 	| { kind: "list-models"; models: CollabModelInfo[]; current?: { provider: string; id: string } }
 	| { kind: "list-thinking-levels"; levels: string[]; current?: string }
