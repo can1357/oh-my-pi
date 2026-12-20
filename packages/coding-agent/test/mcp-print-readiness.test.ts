@@ -109,7 +109,7 @@ function printSession(manager: MCPManager, refreshGate?: Promise<void>, onRefres
 		waitForRunEnd: async () => {},
 		prepareForHeadlessAdvisorDrain: () => {},
 		waitForIdle: async () => {},
-		setTextOutputCommitted: () => {},
+		setTextOutput: () => {},
 		waitForAdvisorCatchup: async () => true,
 		dispose: async () => {
 			disposed = true;
