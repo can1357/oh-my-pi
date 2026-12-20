@@ -73,6 +73,7 @@ const LEGEND_NO_THINK = "`¶user:`, `¶ai:`, `¶call:`: user, assistant reply, t
 const CJK_RENDERABLE = (await scanRenderability("你")).isSafe;
 
 const user = (content: string): Message => ({ role: "user", content, timestamp: 0 });
+const note = (text: string): Message => ({ role: "developer", content: [say(text)], timestamp: 0 });
 const say = (text: string) => ({ type: "text" as const, text });
 const think = (thinking: string) => ({ type: "thinking" as const, thinking });
 const call = (id: string, name: string, args: Record<string, unknown>) => ({
@@ -723,6 +724,11 @@ describe("serializeConversation", () => {
 		);
 	});
 
+	it("archives developer context under its own heading, apart from the person's words", () => {
+		const turn = [user("run the build"), note("job 7 failed"), note("job 8 passed"), assistant([say("seen")])];
+		expect(serializeConversation(turn)).toBe("¶user:run the build\n\n¶note:job 7 failed\njob 8 passed\n\n¶ai:seen");
+	});
+
 	it("merges a tool call with its paired result, intent as a // comment", () => {
 		const paired = [
 			assistant([call("c1", "bash", { [INTENT_FIELD]: "Running tests", command: "bun test" })]),
@@ -1300,6 +1306,10 @@ describe("archive helpers", () => {
 				"- `¶user:`, `¶ai:`, and `¶call:` open user, assistant reply, and tool-call scopes.",
 				"¶user: hi\n¶ai: shown",
 			].join("\n"),
+		);
+		// A note after reasoning opens its own scope; it is not part of the dropped thought.
+		expect(textWithoutThinking("¶user: hi\n¶think: hidden\n¶note: job 7 failed")).toBe(
+			"¶user: hi\n¶note: job 7 failed",
 		);
 	});
 

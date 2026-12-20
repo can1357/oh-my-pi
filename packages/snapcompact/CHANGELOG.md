@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- A snapcompact compaction no longer drops messages that an extension, hook or background job added from its archive, so they stay in the model's context; the archive marks them `¶note:`, apart from your own messages ([#22228](https://github.com/can1357/oh-my-pi/pull/22228) by [@sjawhar](https://github.com/sjawhar))
+
 ## [19.5.1] - 2026-12-11
 
 ### Changed

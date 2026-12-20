@@ -1055,7 +1055,7 @@ export function serializeConversation(messages: Message[], options?: SerializeOp
 	const mergedCallIds = new Set<string>();
 
 	for (const msg of messages) {
-		if (msg.role === "user") {
+		if (msg.role === "user" || msg.role === "developer") {
 			const content =
 				typeof msg.content === "string"
 					? msg.content
@@ -1063,7 +1063,8 @@ export function serializeConversation(messages: Message[], options?: SerializeOp
 							.filter((content): content is { type: "text"; text: string } => content.type === "text")
 							.map(content => content.text)
 							.join("");
-			if (content) pushPart("¶user:", stripDimMarkers(content));
+			// Context the harness or an extension adds is not the person's words.
+			if (content) pushPart(msg.role === "user" ? "¶user:" : "¶note:", stripDimMarkers(content));
 		} else if (msg.role === "assistant") {
 			// Stream blocks in content order: buffer thinking/text, then flush a
 			// separate section for each block type right before each tool call.
@@ -2337,7 +2338,7 @@ const THINK_LABEL = "¶think:";
 
 /** A scope label opening a serialized section, at the start of a line in raw
  *  (`\n`) or normalized ({@link NEWLINE_GLYPH}) archive text. */
-const SECTION_START = new RegExp(`(?<=^|[\\n${NEWLINE_GLYPH}])(?=¶(?:user|think|ai|call):)`);
+const SECTION_START = new RegExp(`(?<=^|[\\n${NEWLINE_GLYPH}])(?=¶(?:user|note|think|ai|call):)`);
 
 const TRAILING_LINE_BREAKS = new RegExp(`[\\n${NEWLINE_GLYPH}]+$`);
 
