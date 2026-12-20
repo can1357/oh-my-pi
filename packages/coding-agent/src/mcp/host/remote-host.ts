@@ -237,14 +237,11 @@ export async function smokeTestRemoteMcpWorker(): Promise<void> {
 	try {
 		const worker = new RemoteConnection(child);
 		await worker.park([], new AbortController().signal);
-	} finally {
 		child.closeInput();
-		try {
-			await withTimeout(child.exited, CONTROL_TIMEOUT_MS, "MCP worker did not exit after EOF");
-		} catch (error) {
-			child.kill("SIGKILL");
-			throw error;
-		}
+		await withTimeout(child.exited, CONTROL_TIMEOUT_MS, "MCP worker did not exit after EOF");
+	} catch (error) {
+		child.kill("SIGKILL");
+		throw error;
 	}
 }
 
