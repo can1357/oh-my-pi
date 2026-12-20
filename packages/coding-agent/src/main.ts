@@ -1643,7 +1643,11 @@ export async function buildSessionOptions(
 		} else if (resolved.refusedSwap) {
 			// The only match is another provider's copy without credentials: the session refuses it too, and serves
 			// the selector's own fallback chain in its place once extensions have loaded, a thinking suffix included.
-			options.modelPattern = selector;
+			// `--provider` names the provider the selector is qualified by.
+			options.modelPattern =
+				!parsed.provider || selector.toLowerCase().startsWith(`${parsed.provider.toLowerCase()}/`)
+					? selector
+					: `${parsed.provider}/${selector}`;
 		} else if (resolved.error) {
 			if (
 				parsed.provider &&

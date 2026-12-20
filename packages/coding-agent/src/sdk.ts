@@ -79,6 +79,7 @@ import { type OAuthAccountPools, SessionAccountPoolScope } from "./config/accoun
 import { shouldInlineToolDescriptors } from "./config/inline-tool-descriptors-mode";
 import { type HydrateStartupModelCaches, isAuthenticated, kNoAuth, ModelRegistry } from "./config/model-registry";
 import {
+	canonicalSelectorProvider,
 	disabledProviderIds,
 	formatModelString,
 	formatModelStringWithRouting,
@@ -89,6 +90,7 @@ import {
 	pickDefaultAvailableModel,
 	providerModelHint,
 	refusedSwapNote,
+	refusedSwapReason,
 	registrySwapCredentials,
 	resolveAllowedModels,
 	resolveCliModel,
@@ -285,6 +287,8 @@ import {
 	expandDefaultRetryFallbackChains,
 	findRetryFallbackCandidates,
 	installRetryFallbackRole,
+	isRetryFallbackModelKey,
+	parseRetryFallbackSelector,
 	type RetryFallbackResolutionContext,
 	resolveRetryFallbackChainKey,
 } from "./session/retry-fallback-chains";
@@ -3823,16 +3827,27 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					: modelRegistry.getAvailable().filter(candidate => !disabledProviders.has(candidate.provider));
 			// A provider-qualified selector never starts on another provider's keyless copy (kilo's flat
 			// `openai/gpt-4o-search-preview` for a keyed `openai` that lacks the id): the session cannot call it, and the
-			// user named another provider. The first such copy is named in the notice.
+			// user named another provider. A notice names the selector, as typed, and the copy it refused.
 			const keylessCopy = registrySwapCredentials(modelRegistry);
-			let refusedCopy: { selector: string; model: Model } | undefined;
+			type RefusedCopy = { selector: string; model: Model };
+			type DeferredPattern = {
+				pattern: string;
+				retryFallback: InitialRetryFallbackState | undefined;
+				/** The refused selector this chain candidate stands in for. */
+				refusedOrigin?: RefusedCopy;
+				/** The candidate is the model of the role whose chain serves, ahead of that chain's entries. */
+				chainPrimary?: boolean;
+			};
+			/** The first refused copy, for the not-found notice. */
+			let refusedCopy: RefusedCopy | undefined;
+			/** A role pattern refused below, by its spelling, for the notice of the role chain that serves it. */
+			const refusedPatterns = new Map<string, RefusedCopy>();
 			// In place of a refused copy, the selector's own fallback chain serves, read by the key a runtime failure of
 			// that selector reads (`resolveRetryFallbackChainKey`: its own entry, a provider wildcard, then `default`),
-			// never by the copy's selector. Its entries carry the chain's state, so the one that starts is that
-			// selector's fallback, and the rest of the chain follows it.
-			const refusedSelectorChain = (
-				selector: string,
-			): Array<{ pattern: string; retryFallback: InitialRetryFallbackState | undefined }> => {
+			// never by the copy's selector. The chain is read under the selector as the registry spells its provider
+			// (`OpenAI/x` reads `openai/x` and `openai/*`). Its entries carry the chain's state, so the one that starts
+			// is that selector's fallback, and the rest of the chain follows it.
+			const refusedSelectorChain = (refused: RefusedCopy): DeferredPattern[] => {
 				if (!cfgRetryModelFallback.get(settings)) return [];
 				const fallbackContext: RetryFallbackResolutionContext = {
 					chains: expandDefaultRetryFallbackChains(
@@ -3842,6 +3857,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					getModelRole: role => settings.getModelRole(role),
 					modelLookup: modelRegistry,
 				};
+				const selector = canonicalSelectorProvider(refused.selector, allEnabledModels);
 				const chainKey = resolveRetryFallbackChainKey(fallbackContext, selector);
 				if (!chainKey) return [];
 				const parsedSelector = parseModelString(selector, {
@@ -3854,12 +3870,20 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					originalSelector: selector,
 					originalThinkingLevel: parsedSelector?.thinkingLevel,
 				};
+				// A role key's chain begins with the role's model where the selector is not that model.
+				const roleModel = isRetryFallbackModelKey(chainKey) ? undefined : settings.getModelRole(chainKey);
+				const primary = roleModel ? parseRetryFallbackSelector(roleModel, modelRegistry)?.raw : undefined;
 				return findRetryFallbackCandidates(fallbackContext, chainKey, selector, undefined, {
 					allowMissingPrimary: true,
-				}).map(candidate => ({ pattern: candidate.raw, retryFallback }));
+				}).map(candidate => ({
+					pattern: candidate.raw,
+					retryFallback,
+					refusedOrigin: refused,
+					chainPrimary: primary !== undefined && candidate.raw === primary,
+				}));
 			};
-			const expandedModelPatterns = deferredModelPatterns.flatMap(pattern =>
-				pattern.split(",").flatMap(selector => {
+			const expandedModelPatterns = deferredModelPatterns.flatMap<DeferredPattern>(pattern =>
+				pattern.split(",").flatMap<DeferredPattern>(selector => {
 					const trimmedSelector = selector.trim();
 					if (!trimmedSelector) return [];
 					const resolved = resolveCliModel({
@@ -3870,8 +3894,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 						refuseKeylessCopies: true,
 					});
 					if (resolved.refusedSwap && !resolved.configuredPatterns?.length) {
-						refusedCopy ??= { selector: trimmedSelector, model: resolved.refusedSwap };
-						return refusedSelectorChain(trimmedSelector);
+						const refused = { selector: trimmedSelector, model: resolved.refusedSwap };
+						refusedCopy ??= refused;
+						return refusedSelectorChain(refused);
 					}
 					if (resolved.configuredPatterns && resolved.configuredPatterns.length > 0) {
 						const primaryPatterns: Array<{
@@ -3946,19 +3971,22 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			let usageFallbackTriggered = false;
 			let usageFallbackReason: { from: string; reason: string } | undefined;
 			for (let patternIndex = 0; patternIndex < expandedModelPatterns.length; patternIndex += 1) {
-				const { pattern, retryFallback } = expandedModelPatterns[patternIndex];
+				const { pattern, retryFallback, refusedOrigin, chainPrimary } = expandedModelPatterns[patternIndex];
 				const primary = parseModelPattern(pattern, resolutionModels, matchPreferences);
 				// A role's pattern, or a raw selector, refused the same way: the patterns after it, and the role's
 				// chain, serve in its place. One that matches nothing usable is still named where it names a copy.
+				const refusePattern = (model: Model) => {
+					const refused = { selector: pattern, model };
+					refusedCopy ??= refused;
+					if (!refusedPatterns.has(pattern)) refusedPatterns.set(pattern, refused);
+				};
 				if (primary.model && swapsToUncredentialedProvider(pattern, primary.model, keylessCopy)) {
-					refusedCopy ??= { selector: pattern, model: primary.model };
+					refusePattern(primary.model);
 					continue;
 				}
-				if (!primary.model && !retryFallback && !refusedCopy && resolutionModels !== allEnabledModels) {
+				if (!primary.model && !retryFallback && resolutionModels !== allEnabledModels) {
 					const copy = parseModelPattern(pattern, allEnabledModels, matchPreferences).model;
-					if (copy && swapsToUncredentialedProvider(pattern, copy, keylessCopy)) {
-						refusedCopy = { selector: pattern, model: copy };
-					}
+					if (copy && swapsToUncredentialedProvider(pattern, copy, keylessCopy)) refusePattern(copy);
 				}
 				if (!primary.model || (retryFallback && !hasModelAuth(primary.model))) continue;
 				let hasUsageFallbackCandidate = false;
@@ -4120,9 +4148,17 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 						effectiveThinkingLevel,
 					);
 					modelFallbackMessage = `Fallback: ${usageFallbackReason.from} -> ${target}\n${usageFallbackReason.reason}`;
-				} else if (retryFallback && refusedCopy) {
-					// Say which selector did not start and why, and which chain entry stands in for it.
-					modelFallbackMessage = `Model "${refusedCopy.selector}" not started (${formatModelString(refusedCopy.model)} matched, but ${refusedCopy.model.provider} has no credentials); using its fallback "${pattern}" from retry.fallbackChains["${retryFallback.role}"]`;
+				} else {
+					// Say which selector did not start and why, and what stands in for it: an entry of its chain, or
+					// the model of the role whose chain serves it, which heads that chain.
+					const origin =
+						refusedOrigin ?? (retryFallback ? refusedPatterns.get(retryFallback.originalSelector) : undefined);
+					if (retryFallback && origin) {
+						const source = chainPrimary
+							? `"${pattern}", the "${retryFallback.role}" role's model, which heads retry.fallbackChains["${retryFallback.role}"]`
+							: `"${pattern}" from retry.fallbackChains["${retryFallback.role}"]`;
+						modelFallbackMessage = `Model "${origin.selector}" not started: ${refusedSwapReason(origin.selector, origin.model, allEnabledModels)}; using its fallback ${source}`;
+					}
 				}
 				void prewarmModelConnection(selectedModel);
 				break;
@@ -4137,7 +4173,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				const hint =
 					deferredModelPatterns.length === 1 ? providerModelHint(deferredModelPatterns[0], allEnabledModels) : "";
 				modelFallbackMessage = refusedCopy
-					? `Model "${refusedCopy.selector}" not found${refusedSwapNote(refusedCopy.model)}`
+					? `Model "${refusedCopy.selector}" not found${refusedSwapNote(refusedCopy.selector, refusedCopy.model, allEnabledModels)}`
 					: `Model ${requested} not found${hint ? `.${hint}` : ""}`;
 				// A subagent whose own patterns match nothing runs on its parent's model
 				// rather than starting with none; the message names the substitution.

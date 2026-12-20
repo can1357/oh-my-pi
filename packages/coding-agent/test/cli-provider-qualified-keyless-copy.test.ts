@@ -7,11 +7,14 @@ import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { formatModelString, parseModelPattern } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { buildSessionOptions } from "@oh-my-pi/pi-coding-agent/main";
+import * as sdkModule from "@oh-my-pi/pi-coding-agent/sdk";
 import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { runSubprocess } from "@oh-my-pi/pi-coding-agent/task/executor";
 import { Snowflake, TempDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 import { mockSchedulerWaitWithClock } from "./helpers/mock-scheduler-clock";
+import { executorOptions } from "./helpers/ucodingagen9";
 
 // `openai/gpt-4o-search-preview` names openai, whose catalog lacks that id, while keyless aggregators (kilo, nanogpt)
 // list a flat id spelled exactly that. With openai keyed, the session must not start on an aggregator's copy it has no
@@ -33,19 +36,30 @@ describe("--model provider/id whose only match is a keyless aggregator's flat id
 
 	/**
 	 * A real `--model <model>` launch (`buildSessionOptions`, then `createAgentSession`) with `openai` keyed, plus the
-	 * providers in `keyed`, and `config` in the settings; then one prompt, where `failing` answers 429. The launch's
-	 * exit, or where the session starts (with `level`, at what level), its notice, each request and the prompt's error.
+	 * providers in `keyed`, `config` in the settings, the flags in `args` and the `modelsYml` file; then one prompt,
+	 * where `failing` answers 429. The launch's exit, or where the session starts (with `level`, at what level), its
+	 * notice, each request and the prompt's error.
 	 */
 	async function launch(
 		model: string,
 		config: Record<string, unknown> = {},
-		setup: { keyed?: string[]; failing?: string; level?: boolean; openaiLists?: string[] } = {},
+		setup: {
+			keyed?: string[];
+			failing?: string;
+			level?: boolean;
+			openaiLists?: string[];
+			args?: string[];
+			modelsYml?: string;
+			/** Registers providers on the registry before the launch. */
+			register?: (registry: ModelRegistry) => void;
+		} = {},
 	) {
 		const auth = createInMemoryAuthStorage();
 		for (const provider of ["openai", ...(setup.keyed ?? [])]) auth.keys.setRuntime(provider, "test-key");
 		const name = `launch-${Snowflake.next()}`;
 		const dir = tempDir.join(name);
 		await fs.mkdir(dir, { recursive: true });
+		if (setup.modelsYml) await Bun.write(tempDir.join(name, "models.yml"), setup.modelsYml);
 		// openai's model listing answers only where `openaiLists` names ids; every other discovery request fails.
 		const registry = new ModelRegistry(auth, tempDir.join(name, "models.yml"), {
 			fetch: async input => {
@@ -59,6 +73,7 @@ describe("--model provider/id whose only match is a keyless aggregator's flat id
 				return new Response("", { status: 404 });
 			},
 		});
+		setup.register?.(registry);
 		const settings = Settings.isolated({
 			"retry.enabled": true,
 			"retry.maxRetries": 1,
@@ -71,7 +86,7 @@ describe("--model provider/id whose only match is a keyless aggregator's flat id
 			});
 			vi.spyOn(process.stderr, "write").mockImplementation(() => true);
 			const launched = await buildSessionOptions(
-				parseArgs(["--model", model]),
+				parseArgs([...(setup.args ?? []), "--model", model]),
 				[],
 				SessionManager.inMemory(),
 				registry,
@@ -152,9 +167,13 @@ describe("--model provider/id whose only match is a keyless aggregator's flat id
 		if (!match) throw new Error("Expected a catalog match for gpt-4o-search-preview");
 		return match;
 	})();
-	const refusal = `Model "${requested}" not found (${copySelector} matched, but ${copy.provider} has no credentials; add them, then select it by that name)`;
+	// Each notice states the real cause first: the provider the selector names does not list the id. Only then the copy
+	// that matched, and its missing key.
+	const reason = (named = "openai", copyOf = copySelector, copyProvider = copy.provider) =>
+		`${named} does not list it, and ${copyOf} matched but ${copyProvider} has no credentials`;
+	const refusal = `Model "${requested}" not found: ${reason()} (to use that copy, add ${copy.provider}'s credentials and select it by that name)`;
 	const served = (entry: string, chainKey: string, selector = requested) =>
-		`Model "${selector}" not started (${copySelector} matched, but ${copy.provider} has no credentials); using its fallback "${entry}" from retry.fallbackChains["${chainKey}"]`;
+		`Model "${selector}" not started: ${reason()}; using its fallback "${entry}" from retry.fallbackChains["${chainKey}"]`;
 
 	test("no chain: no model, and a notice naming the refused copy", async () => {
 		expect(await launch(requested)).toEqual({
@@ -262,5 +281,156 @@ describe("--model provider/id whose only match is a keyless aggregator's flat id
 			requests: [],
 			error: `No API key found for ${copy.provider}.`,
 		});
+	});
+
+	// The provider as typed may differ in case from the registry's id. The chain is read under the registry's spelling,
+	// as runtime fallback reads it; the notice keeps the spelling the user typed.
+	test.each([
+		{ name: "an openai/* chain", chainKey: "openai/*" },
+		{ name: "an openai/<id> chain", chainKey: requested },
+	])("OpenAI/<id> with $name serves that chain", async ({ chainKey }) => {
+		const typed = "OpenAI/gpt-4o-search-preview";
+		expect(await launch(typed, { "retry.fallbackChains": { [chainKey]: [gpt4o] } })).toEqual({
+			start: gpt4o,
+			notice: served(gpt4o, chainKey, typed),
+			requests: [gpt4o],
+		});
+	});
+
+	// A models.yml provider whose id has capitals (`Meta-Llama`), keyed, is the provider `meta-llama/...` names: kilo's
+	// flat `meta-llama/llama-3-70b-instruct` is refused for it, as for `openai`. The notice names the provider as the
+	// registry spells it, and the selector as typed.
+	test("a keyed models.yml Meta-Llama typed in lower case: kilo's copy is refused and the chain serves", async () => {
+		const metaLlama = [
+			"providers:",
+			"  Meta-Llama:",
+			"    baseUrl: https://meta-llama.invalid/v1",
+			"    apiKey: META_LLAMA_API_KEY",
+			"    api: openai-completions",
+			"    models:",
+			"      - id: llama-planted-other",
+			"",
+		].join("\n");
+		const selector = "meta-llama/llama-3-70b-instruct";
+		expect(
+			await launch(selector, { "retry.fallbackChains": { default: [gpt4o] } }, { modelsYml: metaLlama }),
+		).toEqual({
+			start: gpt4o,
+			notice: `Model "${selector}" not started: ${reason("Meta-Llama", `kilo/${selector}`, "kilo")}; using its fallback "${gpt4o}" from retry.fallbackChains["default"]`,
+			requests: [gpt4o],
+		});
+	});
+
+	// Two refused selectors in one list: the notice names the one whose chain serves, and that one's own copy.
+	test("a list of two refused selectors names the one whose chain serves", async () => {
+		const config = { "retry.fallbackChains": { [requested]: [gpt4o] } };
+		expect(await launch(`openai/gpt-audio,${requested}`, config)).toEqual({
+			start: gpt4o,
+			notice: served(gpt4o, requested),
+			requests: [gpt4o],
+		});
+	});
+
+	// With `modelRoles.default` set, the `default` chain starts at that role's model, ahead of its entries, as runtime
+	// fallback does; the notice says it is the role's model, not an entry of the chain.
+	test("the default chain under modelRoles.default starts on the role's model, and says so", async () => {
+		const config = { modelRoles: { default: gpt4oMini }, "retry.fallbackChains": { default: [gpt4o] } };
+		expect(await launch(requested, config)).toEqual({
+			start: gpt4oMini,
+			notice: `Model "${requested}" not started: ${reason()}; using its fallback "${gpt4oMini}", the "default" role's model, which heads retry.fallbackChains["default"]`,
+			requests: [gpt4oMini],
+		});
+	});
+
+	test("--provider openai with a thinking suffix: the chain serves at that level", async () => {
+		const gpt5 = "openai/gpt-5";
+		const config = { "retry.fallbackChains": { [requested]: [gpt5] } };
+		const flags = { level: true, args: ["--provider", "openai"] };
+		expect(await launch("gpt-4o-search-preview:high", config, flags)).toEqual({
+			start: gpt5,
+			startLevel: Effort.High,
+			notice: served(gpt5, requested, `${requested}:high`),
+			requests: [gpt5],
+		});
+	});
+
+	// A copy on a provider with no bundled catalog is the literal id of a provider the user configured (#8800): it is
+	// not refused, even with no credentials, so the session starts there and the prompt fails on that provider's missing
+	// key, as before. `myrouter` is registered at runtime with no key and lists a flat `openai/...` id.
+	test("a provider with no bundled catalog and no credentials: its copy is not refused (control)", async () => {
+		const registerMyRouter = (registry: ModelRegistry) =>
+			registry.registerProvider("myrouter", {
+				baseUrl: "https://myrouter.invalid/v1",
+				api: "openai-completions",
+				oauth: {
+					name: "Planted login",
+					async login() {
+						throw new Error("this test does not log in");
+					},
+				},
+				models: [
+					{
+						id: "openai/gpt-planted-custom-1",
+						name: "planted custom",
+						reasoning: false,
+						input: ["text"],
+						cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+						contextWindow: 8192,
+						maxTokens: 1024,
+					},
+				],
+			});
+		expect(await launch("openai/gpt-planted-custom-1", {}, { register: registerMyRouter })).toEqual({
+			start: "myrouter/openai/gpt-planted-custom-1",
+			requests: [],
+			error: "No API key found for myrouter.",
+		});
+	});
+
+	// A real spawn (`runSubprocess`, with the real `createAgentSession`) whose model is refused and whose chain is
+	// empty runs on its parent's model, and its notice names the refused copy.
+	test("a task spawn whose model is refused, with no chain, runs on its parent's model", async () => {
+		const auth = createInMemoryAuthStorage();
+		auth.keys.setRuntime("openai", "test-key");
+		const name = `spawn-${Snowflake.next()}`;
+		const dir = tempDir.join(name);
+		await fs.mkdir(dir, { recursive: true });
+		const registry = new ModelRegistry(auth, tempDir.join(name, "models.yml"), {
+			fetch: async () => new Response("", { status: 404 }),
+		});
+		const createSession = sdkModule.createAgentSession;
+		const started: Array<{ start: string | null; notice: string | undefined }> = [];
+		vi.spyOn(sdkModule, "createAgentSession").mockImplementation(async options => {
+			const created = await createSession(options);
+			started.push({
+				start: created.session.model ? formatModelString(created.session.model) : null,
+				notice: created.modelFallbackMessage,
+			});
+			const mock = createMockModel();
+			created.session.agent.streamFn = (target, context, streamOptions) => {
+				mock.push({ content: ["done"] });
+				return mock.stream(target, context, streamOptions);
+			};
+			return created;
+		});
+		try {
+			const result = await runSubprocess(
+				executorOptions({
+					cwd: dir,
+					modelOverride: [requested],
+					parentActiveModelPattern: gpt4o,
+					settings: Settings.isolated({}),
+					modelRegistry: registry,
+					authStorage: auth,
+				}),
+			);
+			expect({ exitCode: result.exitCode, output: result.output, started }).toEqual({
+				exitCode: 0,
+				output: "done",
+				started: [{ start: gpt4o, notice: `${refusal}. Using parent model ${gpt4o}` }],
+			});
+		} finally {
+			auth.close();
+		}
 	});
 });

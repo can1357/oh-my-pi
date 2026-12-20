@@ -885,9 +885,23 @@ export interface SwapCredentials {
 	provider: (provider: string) => boolean;
 }
 
+/**
+ * `selector` with its provider spelled as `models` spell it, matched case-insensitively, as the CLI resolver matches
+ * `--provider` and a `provider/` prefix (`OpenAI/gpt-4o` → `openai/gpt-4o`, `meta-llama/x` → `Meta-Llama/x` for a
+ * models.yml `Meta-Llama`). A selector whose provider no model names is returned as typed.
+ */
+export function canonicalSelectorProvider(selector: string, models: readonly Model<Api>[]): string {
+	const slashIdx = selector.indexOf("/");
+	if (slashIdx <= 0) return selector;
+	const typed = selector.slice(0, slashIdx);
+	const lower = typed.toLowerCase();
+	const provider = models.find(model => model.provider.toLowerCase() === lower)?.provider;
+	return provider === undefined || provider === typed ? selector : `${provider}${selector.slice(slashIdx)}`;
+}
+
 /** {@link SwapCredentials} read from a registry: its auth checks where it has them, else its authenticated models. */
 export function registrySwapCredentials(
-	modelRegistry: Pick<ModelRegistry, "getAvailable"> &
+	modelRegistry: Pick<ModelRegistry, "getAll" | "getAvailable"> &
 		Partial<Pick<ModelRegistry, "hasConfiguredAuth" | "hasProviderAuth">>,
 ): SwapCredentials {
 	let usable: Model<Api>[] | undefined;
@@ -895,13 +909,26 @@ export function registrySwapCredentials(
 		usable ??= modelRegistry.getAvailable();
 		return usable;
 	};
+	// A provider is asked for credentials by the id the registry holds, whatever case the selector typed.
+	let providerIds: Map<string, string> | undefined;
+	const registryProviderId = (provider: string): string => {
+		if (!providerIds) {
+			providerIds = new Map();
+			for (const model of modelRegistry.getAll()) {
+				const lower = model.provider.toLowerCase();
+				if (!providerIds.has(lower)) providerIds.set(lower, model.provider);
+			}
+		}
+		return providerIds.get(provider.toLowerCase()) ?? provider;
+	};
 	return {
 		model: model =>
 			modelRegistry.hasConfiguredAuth?.(model) ??
 			usableProviders().some(candidate => candidate.provider === model.provider),
-		provider: provider =>
-			modelRegistry.hasProviderAuth?.(provider) ??
-			usableProviders().some(candidate => candidate.provider.toLowerCase() === provider.toLowerCase()),
+		provider: provider => {
+			const id = registryProviderId(provider);
+			return modelRegistry.hasProviderAuth?.(id) ?? usableProviders().some(candidate => candidate.provider === id);
+		},
 	};
 }
 
@@ -926,9 +953,19 @@ export function swapsToUncredentialedProvider(
 	return !credentials.model(model) && credentials.provider(named);
 }
 
+/**
+ * Why a provider-qualified `selector` did not start on the copy {@link swapsToUncredentialedProvider} refused: first
+ * that its provider, as `models` spell it, does not list the id, then the copy that matched and its missing key.
+ */
+export function refusedSwapReason(selector: string, model: Model<Api>, models: readonly Model<Api>[]): string {
+	const canonical = canonicalSelectorProvider(selector, models);
+	const named = canonical.slice(0, canonical.indexOf("/"));
+	return `${named} does not list it, and ${formatModelString(model)} matched but ${model.provider} has no credentials`;
+}
+
 /** The clause a "not found" message adds for a copy {@link swapsToUncredentialedProvider} refused. */
-export function refusedSwapNote(model: Model<Api>): string {
-	return ` (${formatModelString(model)} matched, but ${model.provider} has no credentials; add them, then select it by that name)`;
+export function refusedSwapNote(selector: string, model: Model<Api>, models: readonly Model<Api>[]): string {
+	return `: ${refusedSwapReason(selector, model, models)} (to use that copy, add ${model.provider}'s credentials and select it by that name)`;
 }
 
 /**
@@ -2852,11 +2889,20 @@ function resolveCliModelInScope(
 	// With `refuseKeylessCopies`, a keyless aggregator copy of a provider-qualified selector or role pattern is no
 	// match: the result names it (`refusedSwap`) so the caller can serve the selector's fallback chain instead.
 	let refusedSwap: Model<Api> | undefined;
+	let refusedSelector = "";
 	const refuses = (selector: string, model: Model<Api>): boolean => {
 		if (scope.refuse === undefined || !swapsToUncredentialedProvider(selector, model, scope.refuse)) return false;
-		refusedSwap ??= model;
+		if (refusedSwap === undefined) {
+			refusedSwap = model;
+			refusedSelector = selector;
+		}
 		return true;
 	};
+	/** The not-found message: for a refused copy, the selector refused and why, else `Model "<display>" not found`. */
+	const notFound = (display: string): string =>
+		refusedSwap
+			? `Model "${refusedSelector}" not found${refusedSwapNote(refusedSelector, refusedSwap, allModels)}`
+			: `Model "${display}" not found`;
 	if (allModels.length === 0) {
 		return {
 			model: undefined,
@@ -2967,7 +3013,7 @@ function resolveCliModelInScope(
 					selector: undefined,
 					thinkingLevel: undefined,
 					warning: resolved.warning,
-					error: `Model "${trimmedModel}" not found${refusedSwap ? refusedSwapNote(refusedSwap) : ""}. Run "omp models" to see available models.`,
+					error: `${notFound(trimmedModel)}. Run "omp models" to see available models.`,
 					...(refusedSwap ? { refusedSwap } : {}),
 				};
 			}
@@ -3025,12 +3071,14 @@ function resolveCliModelInScope(
 		const display = provider ? `${provider}/${pattern}` : cliModel;
 		const hint = provider ? providerModelHint(display, candidates) : "";
 		// A selector whose named provider lacks the id may still be spelled like a keyless aggregator's flat id; name
-		// that copy, so the caller serves the selector's chain and the message says why the copy did not start.
-		if (refusedSwap === undefined && scope.refuse !== undefined && !cliProvider) {
-			const copy = parseModelPattern(trimmedModel, allModels, preferences, {
+		// that copy, so the caller serves the selector's chain and the message says why the copy did not start. With
+		// `--provider`, the selector it names is `<provider>/<model>`, a thinking suffix included.
+		if (refusedSwap === undefined && scope.refuse !== undefined) {
+			const qualified = provider ? display : trimmedModel;
+			const copy = parseModelPattern(qualified, allModels, preferences, {
 				allowInvalidThinkingSelectorFallback: false,
 			}).model;
-			if (copy) refuses(trimmedModel, copy);
+			if (copy) refuses(qualified, copy);
 		}
 		return {
 			model: undefined,
@@ -3038,7 +3086,7 @@ function resolveCliModelInScope(
 			selector: undefined,
 			thinkingLevel: undefined,
 			warning,
-			error: `Model "${display}" not found${refusedSwap ? refusedSwapNote(refusedSwap) : ""}.${hint} Run "omp models" to see available models.`,
+			error: `${notFound(display)}.${hint} Run "omp models" to see available models.`,
 			...(refusedSwap ? { refusedSwap } : {}),
 		};
 	}

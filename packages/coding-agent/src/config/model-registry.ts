@@ -5465,18 +5465,15 @@ export class ModelRegistry {
 	 * ignores that alias so SuperGrok is not auto-selected from a paid key.
 	 */
 	hasConfiguredAuth(model: Model<Api>): boolean {
-		return this.#hasConfiguredProviderAuth(model.provider);
+		return this.hasProviderAuth(model.provider);
 	}
 
 	/**
-	 * {@link hasConfiguredAuth} for a provider id as a selector spells it: the id itself, else its lowercase form, so
-	 * `OpenAI/…` asks the bundled `openai`. A provider with credentials counts whether or not it lists any model.
+	 * {@link hasConfiguredAuth} for a provider id as this registry spells it (`openai`, a models.yml `Meta-Llama`); a
+	 * caller holding a typed spelling maps it to that id first. A provider with credentials counts whether or not it
+	 * lists any model.
 	 */
 	hasProviderAuth(provider: string): boolean {
-		return this.#hasConfiguredProviderAuth(provider) || this.#hasConfiguredProviderAuth(provider.toLowerCase());
-	}
-
-	#hasConfiguredProviderAuth(provider: string): boolean {
 		const keyConfig = this.#customProviderApiKeys.get(provider);
 		return (
 			keyConfig !== undefined ||
