@@ -6305,12 +6305,12 @@ export class SessionMaintenance {
 			if (reader.withoutFrames && mayHoldArchive(original)) {
 				const entry = this.#archiveEntry(original, entries);
 				const view = entry && this.#viewWithoutFrames(entry, reader, model);
-				wanted = view ? this.#readerMessage(original, view, model) : original;
+				wanted = view ? this.#readerMessage(original, view, reader, model) : original;
 			} else if (!reader.withoutFrames) {
 				// A copy redrawn for another reader goes back to the original unless this reader has its own.
 				const entry = settled && mayHoldArchive(original) ? this.#archiveEntry(original, entries) : undefined;
 				const slot = entry && settled?.get(entry);
-				if (slot) wanted = slot.message ??= this.#readerMessage(original, slot.view, model, true);
+				if (slot) wanted = slot.message ??= this.#readerMessage(original, slot.view, reader, model, true);
 				else if (this.#redrawnCopies.has(message)) wanted = original;
 			}
 			if (wanted === message) return;
@@ -6354,7 +6354,7 @@ export class SessionMaintenance {
 					view = await this.#viewWithoutThinking(entry, model);
 				}
 				const shaped = await this.#viewInShape(entry, model, view?.archive);
-				if (shaped) return this.#readerMessage(message, shaped, model, true);
+				if (shaped) return this.#readerMessage(message, shaped, reader, model, true);
 			}
 		} else if (reader.excludeThinking && snapcompact.summaryIncludesThinking(message.summary)) {
 			// No archive behind it (e.g. archive text a summarizer folded into a plain
@@ -6364,18 +6364,18 @@ export class SessionMaintenance {
 				archive: { frames: [], totalChars: 0, truncatedChars: 0 },
 			};
 		}
-		return view ? this.#readerMessage(message, view, model) : message;
+		return view ? this.#readerMessage(message, view, reader, model) : message;
 	}
 
-	/** `message` rebuilt from `view` for `model`, one copy per original, reader, view and, for a reader of frames,
-	 *  frame byte budget. `redrawn` defaults to whether `model` reads text in place of frames. */
+	/** `message` rebuilt from `view` for `model` (read as `reader`), one copy per original, reader, view and, for a
+	 *  reader of frames, frame byte budget. */
 	#readerMessage(
 		message: CompactionSummaryMessage,
 		view: snapcompact.ArchiveView,
+		reader: ArchiveReader,
 		model: Model,
-		redrawn?: boolean,
+		redrawn = reader.withoutFrames,
 	): CompactionSummaryMessage {
-		const reader = archiveReader(model);
 		let cache = this.#readerSummaries.get(message);
 		if (!cache) {
 			cache = new Map();
@@ -6398,7 +6398,7 @@ export class SessionMaintenance {
 		};
 		cache.set(key, { view, message: readerMessage });
 		this.#originalSummaries.set(readerMessage, message);
-		if (redrawn ?? reader.withoutFrames) this.#redrawnCopies.add(readerMessage);
+		if (redrawn) this.#redrawnCopies.add(readerMessage);
 		return readerMessage;
 	}
 
