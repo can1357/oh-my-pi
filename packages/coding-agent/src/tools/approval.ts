@@ -969,15 +969,20 @@ export async function buildApprovalPrompt(
 
 /**
  * Show `prompt` to the user: the host's approval dialog when it has one, else a select with the full
- * prompt (RPC, ACP, extension hosts). `signal` closes the prompt. Anything but an explicit approval
- * the prompt offers is `deny`.
+ * prompt (RPC, ACP, extension hosts). `signal` closes the prompt; `call` names the gated tool call for
+ * hosts that show the prompt on it. Anything but an explicit approval the prompt offers is `deny`.
  */
 export async function presentApproval(
 	ui: Pick<ExtensionUIContext, "select" | "approve">,
 	prompt: ExtensionApprovalPrompt,
 	signal?: AbortSignal,
+	call?: Pick<ApprovalRequestSubject, "toolCallId" | "parentToolCallId">,
 ): Promise<ExtensionApprovalAnswer> {
-	const dialogOptions = signal ? { signal } : undefined;
+	const dialogOptions = {
+		...(signal && { signal }),
+		...(call && { toolCallId: call.toolCallId }),
+		...(call?.parentToolCallId !== undefined && { parentToolCallId: call.parentToolCallId }),
+	};
 	if (ui.approve) return acceptedApprovalAnswer(prompt, await ui.approve(prompt, dialogOptions)) ?? "deny";
 	return approvalAnswerForChoice(
 		prompt,
@@ -1182,7 +1187,7 @@ export class ApprovalBroker {
 			if (!ui) return finish({ answer: "deny", by: "local" });
 			options.onDialog?.();
 			// After an extension's answer or an abort the dialog closes and returns too; that settles nothing.
-			finish({ answer: await presentApproval(ui, prompt, dialog.signal), by: "local" });
+			finish({ answer: await presentApproval(ui, prompt, dialog.signal, subject), by: "local" });
 		})().catch(error => finish(toError(error)));
 		const outcome = await promise;
 		if (signal?.aborted) throw new AbortError(signal);
