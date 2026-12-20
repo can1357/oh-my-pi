@@ -18353,6 +18353,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			} finally {
 				await this.#finishBashTransition(bashTransition, sessionTransitioned);
 			}
+			// Before the branch hooks: one may run a command that needs the pause released.
+			if (resumeSpillClaims) void this.sessionManager.waitForArtifactCopy().then(resumeSpillClaims);
 			this.#prunedTerminalFailure = undefined;
 			this.#clearSessionScopedToolState();
 			this.#rehydrateCheckpointRewindState();

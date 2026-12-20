@@ -559,6 +559,22 @@ describe("AgentSession bash session ownership", () => {
 		expect(await Bun.file((await session.sessionManager.getArtifactPath(laterId))!).text()).toBe(later);
 	});
 
+	it("lets a branch hook run a command that spills", async () => {
+		await Bun.write(path.join(tempDir.path(), "output.txt"), "row\n".repeat(20_000));
+		let hookArtifactId: string | undefined;
+		const emit = vi.fn(async (event: { type: string }) => {
+			if (event.type === "session_branch") hookArtifactId = (await session.executeBash("cat output.txt")).artifactId;
+		});
+		await createSeededSession(fakeRunner({ emit }));
+		const seed = session.sessionManager
+			.getEntries()
+			.find(entry => entry.type === "message" && entry.message.role === "user");
+
+		expect((await session.branch(seed!.id)).cancelled).toBe(false);
+		if (!hookArtifactId) throw new Error("Truncated bash result has no artifact ID");
+		expect(await session.sessionManager.getArtifactPath(hookArtifactId)).not.toBeNull();
+	});
+
 	it("keeps a fork's copied spill ids for minimized output saved mid-fork", async () => {
 		await createSeededSession();
 		const earlier = "earlier\n".repeat(8_000);
