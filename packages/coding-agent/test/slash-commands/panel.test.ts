@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "bun:test";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
-import type { PanelRunResult, PanelSettings, PanelTaskMode } from "@oh-my-pi/pi-coding-agent/panel";
+import type { PanelRunOptions, PanelRunResult, PanelSettings, PanelTaskMode } from "@oh-my-pi/pi-coding-agent/panel";
 import { executeAcpBuiltinSlashCommand } from "@oh-my-pi/pi-coding-agent/slash-commands/acp-builtins";
 import {
 	buildAvailableSlashCommands,
@@ -42,8 +42,18 @@ function acpRuntime(overrides?: { runPanel?: (options: unknown) => Promise<unkno
 			})),
 	);
 	const output = vi.fn();
-	const runtime = { session: { runPanel }, output } as unknown as SlashCommandRuntime;
-	return { runPanel, output, runtime };
+	const role = SAVED_ROLE_PANEL_SETTINGS.roles.saved;
+	const preparePanelRun = vi.fn(({ taskMode, request, requestedRole }: Omit<PanelRunOptions, "session">) => ({
+		taskMode,
+		request,
+		preview: {
+			role: { roleId: requestedRole ?? "saved", role },
+			members: role.members.map(({ model }, index) => ({ index, selector: model })),
+			lineupHash: "sha256:reviewed",
+		},
+	}));
+	const runtime = { session: { preparePanelRun, runPanel }, output } as unknown as SlashCommandRuntime;
+	return { preparePanelRun, runPanel, output, runtime };
 }
 
 const SAVED_ROLE_PANEL_SETTINGS = {
@@ -116,30 +126,48 @@ function tuiRuntime(overrides: TuiRuntimeOverrides = {}) {
 }
 
 describe("/panel slash command", () => {
-	it("resolves the default role for a bare answer invocation", async () => {
+	it("previews the default lineup and requires confirmation before charging for an answer", async () => {
 		const h = acpRuntime();
 		const result = await executeAcpBuiltinSlashCommand("/panel answer what is the plan?", h.runtime);
 
-		expect(h.runPanel).toHaveBeenCalledWith({ taskMode: "answer", request: "what is the plan?" });
-		expect(result).toEqual({ prompt: "synthesis prompt" });
+		expect(result).toEqual({ consumed: true, failed: true });
+		expect(h.runPanel).not.toHaveBeenCalled();
+		const preview = h.output.mock.calls[0]?.[0];
+		expect(preview).toContain("anthropic/claude-opus-4-5");
+		expect(preview).toContain("openai/gpt-5.4");
+		expect(preview).toContain("--confirm sha256:reviewed");
+	});
+
+	it("refuses stale confirmation and shows the new lineup hash", async () => {
+		const h = acpRuntime();
+		const result = await executeAcpBuiltinSlashCommand("/panel --confirm sha256:old plan ship it", h.runtime);
+
+		expect(result).toEqual({ consumed: true, failed: true });
+		expect(h.runPanel).not.toHaveBeenCalled();
+		expect(h.output.mock.calls[0]?.[0]).toContain("--confirm sha256:reviewed");
 	});
 
 	it("resolves a plan invocation with a named @role", async () => {
 		const h = acpRuntime();
-		await executeAcpBuiltinSlashCommand("/panel plan @frontier ship the feature", h.runtime);
+		const command = "/panel --confirm sha256:reviewed plan @frontier ship the feature";
+		const result = await executeAcpBuiltinSlashCommand(command, h.runtime);
 
 		expect(h.runPanel).toHaveBeenCalledWith({
 			taskMode: "plan",
 			request: "ship the feature",
 			requestedRole: "frontier",
+			plan: h.preparePanelRun.mock.results[0]?.value,
+			signal: undefined,
 		});
+		expect(result).toEqual({ prompt: "synthesis prompt" });
 	});
 
 	it("preserves request whitespace after a named role", async () => {
 		const h = acpRuntime();
-		await executeAcpBuiltinSlashCommand("/panel plan @frontier  retain   this\tspacing", h.runtime);
+		const command = "/panel --confirm sha256:reviewed plan @frontier  retain   this\tspacing";
+		await executeAcpBuiltinSlashCommand(command, h.runtime);
 
-		expect(h.runPanel).toHaveBeenCalledWith({
+		expect(h.preparePanelRun).toHaveBeenCalledWith({
 			taskMode: "plan",
 			request: " retain   this\tspacing",
 			requestedRole: "frontier",
@@ -179,9 +207,8 @@ describe("/panel slash command", () => {
 			},
 		});
 
-		await expect(executeAcpBuiltinSlashCommand("/panel answer anything?", h.runtime)).rejects.toThrow(
-			"no available models for role",
-		);
+		const command = "/panel --confirm sha256:reviewed answer anything?";
+		await expect(executeAcpBuiltinSlashCommand(command, h.runtime)).rejects.toThrow("no available models for role");
 	});
 
 	it("withholds partial synthesis in ACP because it cannot obtain a confirmation", async () => {
@@ -194,7 +221,7 @@ describe("/panel slash command", () => {
 			}),
 		});
 
-		const result = await executeAcpBuiltinSlashCommand("/panel plan build it", h.runtime);
+		const result = await executeAcpBuiltinSlashCommand("/panel --confirm sha256:reviewed plan build it", h.runtime);
 
 		expect(h.output).toHaveBeenCalledWith(
 			"Panel: 1 completed, 1 failed, 1 aborted. Usage: 30 tokens, 3 requests, $0.1250. Partial synthesis requires confirmation in the interactive TUI.",
@@ -212,7 +239,7 @@ describe("/panel slash command", () => {
 			}),
 		});
 
-		const result = await executeAcpBuiltinSlashCommand("/panel answer build it", h.runtime);
+		const result = await executeAcpBuiltinSlashCommand("/panel --confirm sha256:reviewed answer build it", h.runtime);
 
 		expect(h.output).toHaveBeenCalledWith(
 			"Panel: 0 completed, 0 failed, 2 aborted. Usage: 0 tokens, 0 requests, $0.0000. No member completed; synthesis was skipped.",
@@ -230,7 +257,7 @@ describe("/panel slash command", () => {
 			}),
 		});
 
-		const result = await executeAcpBuiltinSlashCommand("/panel answer build it", h.runtime);
+		const result = await executeAcpBuiltinSlashCommand("/panel --confirm sha256:reviewed answer build it", h.runtime);
 
 		expect(h.output).toHaveBeenCalledWith(
 			"Panel: 1 completed, 0 failed, 1 aborted. Usage: 10 tokens, 1 request, $0.1000.",
@@ -260,7 +287,7 @@ describe("/panel slash command", () => {
 			async () => [],
 		);
 		const advertised = toAcpAvailableCommands(commands).find(command => command.name === "panel");
-		expect(advertised?.input?.hint).toBe("<answer|plan> [@role] <request>");
+		expect(advertised?.input?.hint).toBe("[--confirm <lineup-hash>] <answer|plan> [@role] <request>");
 	});
 });
 

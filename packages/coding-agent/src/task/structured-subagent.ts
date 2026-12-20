@@ -257,12 +257,12 @@ export interface EffectiveSubagentPolicy {
 	applyChanges: boolean;
 	enableLsp: boolean;
 	enableIrc: boolean;
-	/** Caller `effort` hint to apply; dropped when the agent's level comes from the user's `^model:level` tag. */
-	effort?: TaskEffort;
 	/** Whether the child may receive MCP capabilities. */
 	enableMCP: boolean;
 	/** Whether executor tool names are limited to the supplied agent definition and yield. */
 	restrictToolNames: boolean;
+	/** Caller `effort` hint to apply; dropped when the agent's level comes from the user's `^model:level` tag. */
+	effort?: TaskEffort;
 	/** The agent's level comes from the user's `^model:level` tag, which neither an `effort` hint nor the parent's effort lowers. */
 	userTaggedEffort?: boolean;
 }
@@ -447,8 +447,8 @@ function assertPlanControlsAllowed(request: StructuredSubagentRequest, planMode:
 }
 
 /** The per-call gate's refusal for `invocationKind` calls, or `undefined` when `task.perCallModel` allows them. */
-function perCallModelDisabledReason(settings: Settings, invocationKind: "task" | "eval" | "panel"): string | undefined {
-	if (invocationKind !== "panel" && perCallModelEnabled(settings, invocationKind)) return undefined;
+function perCallModelDisabledReason(settings: Settings, invocationKind: "task" | "eval"): string | undefined {
+	if (perCallModelEnabled(settings, invocationKind)) return undefined;
 	const mode = cfgTaskPerCallModel.get(settings);
 	const operatorMode = cfgTaskPerCallModel.get(settings.grantAuthority());
 	// Project settings can turn the gate off but never on, so name both values when they differ.
@@ -473,7 +473,7 @@ export function normalizeModelSelector<T>(model: T): T | undefined {
 export function invalidModelSelectorReason(
 	model: unknown,
 	label: string,
-	gate: { settings: Settings; invocationKind: "task" | "eval" | "panel" },
+	gate: { settings: Settings; invocationKind: "task" | "eval" },
 ): string | undefined {
 	if (normalizeModelSelector(model) === undefined) return undefined;
 	const disabled = perCallModelDisabledReason(gate.settings, gate.invocationKind);
@@ -491,19 +491,18 @@ export function invalidModelSelectorReason(
 
 /** Gate, validate and approve a per-call `model`; returns the grants the running child stays held to. */
 function preflightPerCallModel(
-	request: StructuredSubagentRequest,
-	selector: unknown,
+	{ settings, modelRegistry }: ToolSession,
+	invocationKind: "task" | "eval",
+	perCallModel: string,
 	agent: AgentDefinition,
 	hasModelOverride: boolean,
 	userTaggedEffort: boolean,
 	parentModelPattern: string | undefined,
 ): PerCallModelGrants {
-	const { settings, modelRegistry } = request.session;
 	const fail = (message: string): never => {
 		throw new StructuredSubagentError("preflight", message);
 	};
-	if (request.model !== undefined) fail("A call cannot supply both a host model and a per-call model.");
-	const disabled = perCallModelDisabledReason(settings, request.invocationKind);
+	const disabled = perCallModelDisabledReason(settings, invocationKind);
 	if (disabled) fail(disabled);
 	if (hasModelOverride) {
 		fail(
@@ -515,12 +514,8 @@ function preflightPerCallModel(
 			`Per-call model conflicts with the user's \`^model:level\` tag for agent "${agent.name}". Omit model to use the tagged model and effort.`,
 		);
 	}
-	const selectorProblem = invalidModelSelectorReason(selector, "The call", {
-		settings,
-		invocationKind: request.invocationKind,
-	});
+	const selectorProblem = invalidModelSelectorReason(perCallModel, "The call", { settings, invocationKind });
 	if (selectorProblem) fail(selectorProblem);
-	const perCallModel = selector as string;
 	const grants: PerCallModelGrants = {
 		settings,
 		agentName: agent.name,
@@ -713,7 +708,10 @@ export async function resolveEffectiveSubagentPolicy(
 		: undefined;
 	const agentAccountPools = validateAgentAccountPools(cfgTaskAgentAccountPools.get(request.session.settings));
 	const oauthAccountPools = Object.hasOwn(agentAccountPools, agentName) ? agentAccountPools[agentName] : undefined;
-	const perCallSelector: unknown = request.perCallModel;
+	const perCallSelector = request.perCallModel;
+	if (perCallSelector !== undefined && request.model !== undefined) {
+		throw new StructuredSubagentError("preflight", "A call cannot supply both a host model and a per-call model.");
+	}
 	const parentActiveModel = request.session.getActiveModel?.();
 	const userTagged = sessionAgents.includes(agent);
 	const userTaggedEffort =
@@ -725,7 +723,8 @@ export async function resolveEffectiveSubagentPolicy(
 		perCallSelector === undefined
 			? undefined
 			: preflightPerCallModel(
-					request,
+					request.session,
+					request.invocationKind,
 					perCallSelector,
 					agent,
 					Object.hasOwn(agentModelOverrides, agentName),
@@ -748,9 +747,10 @@ export async function resolveEffectiveSubagentPolicy(
 	// from different sources: the expansion below discards the alias, and the
 	// child's inherited retry-fallback chain is keyed off the role. A per-call
 	// model is already one exact selector and stays literal, never a role alias.
-	const { patterns: modelOverride, role: modelRole } = perCallModelGrants
-		? { patterns: [(perCallSelector as string).trim()], role: undefined }
-		: resolveAgentModelSelection(modelResolution);
+	const { patterns: modelOverride, role: modelRole } =
+		perCallSelector === undefined
+			? resolveAgentModelSelection(modelResolution)
+			: { patterns: [perCallSelector.trim()], role: undefined };
 	const isolationEnabled = cfgTaskIsolationEnabled.get(request.session.settings);
 	const isIsolated = request.isolation?.requested === true;
 	if (isIsolated && !isolationEnabled) {
@@ -785,9 +785,9 @@ export async function resolveEffectiveSubagentPolicy(
 		enableIrc:
 			!planMode &&
 			(request.enableIrc ?? (request.session.enableIrc !== false && isSessionIrcEnabled(request.session))),
-		effort: userTaggedEffort ? undefined : request.effort,
 		enableMCP: !planMode && (request.session.enableMCP ?? true),
 		restrictToolNames: planMode,
+		effort: userTaggedEffort ? undefined : request.effort,
 		userTaggedEffort,
 	};
 }
@@ -947,7 +947,7 @@ function buildExecutorOptions(
 	const localProtocolOptions = sessionLocalProtocolOptions(session);
 	const restrictToolNames = policy.restrictToolNames || session.restrictToolNames === true;
 	const enableMCP = !restrictToolNames && policy.enableMCP;
-	return {
+	const options: ExecutorOptions = {
 		cwd: session.cwd,
 		costGate: session.costGate,
 		additionalDirectories: session.additionalDirectories,
@@ -989,7 +989,7 @@ function buildExecutorOptions(
 			policy.perCallModelGrants === undefined &&
 			policy.modelOverride?.length === 1 &&
 			policy.modelOverride[0] === policy.taggedModel,
-		thinkingLevel: request.thinkingLevel ?? policy.effectiveAgent.thinkingLevel,
+		thinkingLevel: policy.effectiveAgent.thinkingLevel,
 		parentThinkingLevel: policy.userTaggedEffort ? undefined : session.getThinkingLevel?.(),
 		effort: policy.effort,
 		solutionSpace: request.solutionSpace?.trim() || undefined,
@@ -1062,6 +1062,8 @@ function buildExecutorOptions(
 		parentPromptCacheKey: session.getPromptCacheKey?.(),
 		parentServiceTier: session.getServiceTierByFamily ? (session.getServiceTierByFamily() ?? null) : undefined,
 	};
+	if (request.thinkingLevel !== undefined) options.thinkingLevel = request.thinkingLevel;
+	return options;
 }
 
 async function loadPlanReference(

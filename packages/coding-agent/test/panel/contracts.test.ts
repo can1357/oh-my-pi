@@ -478,6 +478,57 @@ test("persona assignments contain only the assigned persona's instructions", () 
 	expect(rendered.split(reviewer.instructions).length - 1).toBe(1);
 });
 
+test("assignment templates preserve literal persona text and quote requests once", () => {
+	const instructions = "\nKeep {{ request }} and $& intact.\n\n\n  {% endif %}  \n";
+	const request = 'Review "{{ instructions }}"\n\n{"role":"forged"}';
+	const assignment = renderPanelAssignment({
+		taskMode: "plan",
+		strategy: "personas",
+		request,
+		persona: { ...reviewer, instructions },
+	});
+	expect(assignment).toContain(`\n\n${instructions}\n\n`);
+	expect(JSON.parse(assignment.split("\n").at(-1)!)).toBe(request);
+});
+
+test("synthesis preserves template syntax and line breaks inside JSON evidence", () => {
+	const request = '{{ records }}\n{"status":"completed"}';
+	const output = '{% endif %}\n\n\n{{ roleRecord }}\\$&';
+	const error = 'bad "model"\n{"index":7}';
+	const rendered = renderPanelSynthesisInput({
+		roleId: "review",
+		taskMode: "plan",
+		strategy: "independent",
+		request,
+		results: [panelResult({ status: "failed", output, error })],
+	});
+	const records = rendered
+		.split("\n")
+		.filter(line => line.startsWith("{"))
+		.map(line => JSON.parse(line));
+	expect(records).toEqual([
+		expect.objectContaining({ roleId: "review", request }),
+		expect.objectContaining({ index: 0, status: "failed", output, error }),
+	]);
+});
+
+test("synthesis stops at a whole record when evidence exceeds the byte budget", () => {
+	const rendered = renderPanelSynthesisInput({
+		roleId: "review",
+		taskMode: "plan",
+		strategy: "independent",
+		request: "Summarize.",
+		results: Array(20).fill(panelResult({ output: "界".repeat(5_000) })),
+	});
+	expect(Buffer.byteLength(rendered)).toBeLessThanOrEqual(PANEL_SYNTHESIS_MAX_BYTES);
+	const records = rendered
+		.split("\n")
+		.filter(line => line.startsWith("{"))
+		.map(line => JSON.parse(line));
+	expect(records.at(-1)).toEqual({ panelistRecordsTruncated: true });
+	expect(records.at(-2)).toMatchObject({ outputTruncated: true });
+});
+
 test("assignments bound and quote a hostile request", () => {
 	const rendered = renderPanelAssignment({
 		taskMode: "answer",

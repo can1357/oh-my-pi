@@ -53,10 +53,11 @@ import type {
 	SubmittedUserInput,
 } from "../../modes/types";
 import { parsePanelSettings } from "../../panel/config";
-import type { PanelRunOptions, PanelRunPreview, PanelRunResult } from "../../panel/runtime";
+import { panelPreviewDetails } from "../../panel/lineup";
+import type { PanelRunOptions, PanelRunResult } from "../../panel/runtime";
 import { cfgPanel } from "../../panel/settings";
 import { formatPanelCompletionStatus, formatPanelProgress } from "../../panel/status";
-import type { PanelPersona, PanelSettings, PanelTaskMode } from "../../panel/types";
+import type { PanelSettings, PanelTaskMode } from "../../panel/types";
 import { AgentRegistry } from "../../registry/agent-registry";
 import { type AgentViewSession, isLocalAgentSession } from "../../session/agent-session-handle";
 import type { SessionOAuthAccountList } from "../../session/agent-session-types";
@@ -340,22 +341,6 @@ export function focusActiveEditorArea(ctx: InteractiveModeContext): void {
 }
 
 type InteractivePanelRunOptions = Omit<PanelRunOptions, "onProgress" | "plan" | "session" | "signal">;
-
-function panelPreviewDetails(preview: PanelRunPreview, request: string): string[] {
-	const normalizedRequest = request.replace(/\s+/g, " ").trim();
-	const requestPreview =
-		normalizedRequest.length <= 160 ? normalizedRequest : `${normalizedRequest.slice(0, 157).trimEnd()}...`;
-	return [
-		`Role: @${preview.role.roleId} · ${preview.role.role.strategy}`,
-		...preview.members.map(member => {
-			const parts = [`${member.index + 1}. ${member.selector}`];
-			if (member.thinking !== undefined) parts.push(`thinking ${member.thinking}`);
-			if (member.persona !== undefined) parts.push(`persona ${member.persona}`);
-			return parts.join(" · ");
-		}),
-		...(requestPreview ? [`Request: ${requestPreview}`] : []),
-	];
-}
 
 function panelHasCompletedResults(result: PanelRunResult): boolean {
 	return result.results.some(member => member.status === "completed");
@@ -1163,13 +1148,7 @@ export class SelectorController {
 					PanelPersonaEditor({
 						personas: existingPanel.personas,
 						callbacks: {
-							save: next => {
-								// The editor preserves raw entries that remain quarantined.
-								cfgPanel.set(this.ctx.settings, {
-									...existingPanel,
-									personas: next as Readonly<Record<string, PanelPersona>>,
-								});
-							},
+							save: next => cfgPanel.set(this.ctx.settings, { ...existingPanel, personas: next }),
 							close: () => overlay.close(),
 							notify: message => this.ctx.showStatus(message),
 						},

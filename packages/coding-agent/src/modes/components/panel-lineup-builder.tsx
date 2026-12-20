@@ -13,7 +13,8 @@ import type { TspListProps } from "@oh-my-pi/pi-wire";
 import { matchesSelectCancel, selectKeyId } from "../../config/keybindings/matchers";
 import type { ModelRegistry } from "../../config/model-registry";
 import type { Settings } from "../../config/settings";
-import { BUILTIN_PANEL_PERSONAS, panelModelFamily } from "../../panel/config";
+import { BUILTIN_PANEL_PERSONAS } from "../../panel/config";
+import { panelModelFamily } from "../../panel/lineup";
 import {
 	PANEL_MAX_MEMBERS,
 	type PanelMember,

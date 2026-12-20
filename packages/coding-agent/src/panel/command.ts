@@ -2,11 +2,14 @@ import { clearSubmittedText } from "../slash-commands/helpers/draft";
 import { usage } from "../slash-commands/helpers/parse";
 import type { SlashCommandSpec } from "../slash-commands/types";
 import { parsePanelSettings } from "./config";
+import { panelPreviewDetails } from "./lineup";
 import { cfgPanel } from "./settings";
 import { formatPanelCompletionStatus } from "./status";
 import type { PanelSettings, PanelTaskMode } from "./types";
 
-const PANEL_USAGE = "Usage: /panel <answer|plan> [@role] <request>";
+const PANEL_HINT = "<answer|plan> [@role] <request>";
+const PANEL_USAGE = `Usage: /panel ${PANEL_HINT}`;
+const PANEL_TEXT_HINT = `[--confirm <lineup-hash>] ${PANEL_HINT}`;
 const PANEL_LINEUP_USAGE = "Usage: /panel lineup <answer|plan> <request>";
 
 interface ParsedPanelInvocation {
@@ -68,7 +71,8 @@ function parsePanelLineupInvocation(args: string): ParsedPanelLineupInvocation |
 export const PANEL_SLASH_COMMAND: SlashCommandSpec = {
 	name: "panel",
 	description: "Ask a saved panel role for an answer or plan",
-	inlineHint: "<answer|plan> [@role] <request>",
+	inlineHint: PANEL_HINT,
+	acpInputHint: PANEL_TEXT_HINT,
 	allowArgs: true,
 	subcommands: [
 		{ name: "answer", description: "Answer a question with a saved panel role", usage: "[@role] <question>" },
@@ -81,20 +85,28 @@ export const PANEL_SLASH_COMMAND: SlashCommandSpec = {
 		{ name: "personas", description: "Edit saved panel personas (interactive TUI only)" },
 	],
 	handle: async (command, runtime) => {
-		const { token: subToken } = splitFirstToken(command.args);
+		const { token: subToken, remainder } = splitFirstToken(command.args);
 		const sub = subToken.toLowerCase();
 		if (sub === "lineup" || sub === "personas") {
 			return usage(`/panel ${sub} requires the interactive TUI.`, runtime);
 		}
 
-		const parsed = parsePanelInvocation(command.args);
-		if (!parsed) return usage(PANEL_USAGE, runtime);
+		const confirmation = sub === "--confirm" ? splitFirstToken(remainder.trimStart()) : undefined;
+		const parsed = parsePanelInvocation(confirmation?.remainder.trimStart() ?? command.args);
+		if (!parsed) return usage(`Usage: /panel ${PANEL_TEXT_HINT}`, runtime);
 
-		const result = await runtime.session.runPanel({
-			taskMode: parsed.taskMode,
-			request: parsed.request,
-			...(parsed.requestedRole !== undefined ? { requestedRole: parsed.requestedRole } : {}),
-		});
+		const plan = runtime.session.preparePanelRun(parsed);
+		const { preview } = plan;
+		if (!confirmation || confirmation.token !== preview.lineupHash) {
+			const details = panelPreviewDetails(preview);
+			if (confirmation) details.unshift("The confirmation does not match the current lineup.");
+			details.push(
+				`No models ran. The ${preview.members.length} members and the primary model may incur charges.`,
+				`To run this lineup, insert --confirm ${preview.lineupHash} immediately after /panel.`,
+			);
+			return usage(details.join("\n"), runtime);
+		}
+		const result = await runtime.session.runPanel({ ...parsed, plan, signal: runtime.signal });
 		if (result.cancelled) {
 			const completed = result.results.some(member => member.status === "completed");
 			await runtime.output(

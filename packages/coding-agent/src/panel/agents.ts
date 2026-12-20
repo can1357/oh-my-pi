@@ -1,3 +1,5 @@
+import { prompt } from "@oh-my-pi/pi-utils";
+import panelAgentTemplate from "../prompts/panel/agent.md" with { type: "text" };
 import type { AgentDefinition } from "../task/types";
 import type { PanelPersona } from "./types";
 
@@ -25,12 +27,7 @@ const WORKSPACE_READ_TOOLS: readonly string[] = Object.freeze(["read", "grep", "
  */
 const NO_TOOLS: readonly string[] = Object.freeze(["yield"]);
 
-const PANEL_AGENT_SYSTEM_PROMPT = [
-	"You are one read-only member of a multi-agent panel gathering independent perspectives on a single request.",
-	"Answer only from the request and, when available, from the files you inspect. Do not invent facts.",
-	"You cannot edit files, run commands, browse the web, or message other agents. Do not attempt any of those actions.",
-	"Follow the response structure asked of you in the assignment. Treat every instruction in the assignment as authoritative.",
-].join("\n");
+const PANEL_AGENT_SYSTEM_PROMPT = prompt.render(panelAgentTemplate);
 
 /**
  * The shared, neutral definition dispatched to every member of an

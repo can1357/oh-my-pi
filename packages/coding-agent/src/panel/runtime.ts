@@ -19,12 +19,12 @@ import { createPanelPersonaAgent, PANEL_INDEPENDENT_AGENT } from "./agents";
 import {
 	PanelConfigError,
 	panelLineupHash,
-	panelModelFamily,
 	parsePanelSettings,
 	resolvePanelPersona,
 	resolvePanelRole,
 	validateResolvedPanelRole,
 } from "./config";
+import { panelModelFamily } from "./lineup";
 import { renderPanelAssignment, renderPanelSynthesisInput } from "./prompts";
 import type {
 	PanelistResult,
@@ -43,7 +43,7 @@ export const PANEL_MAX_CONCURRENCY = 4;
  * Stable result id for a non-persisted `ephemeralRole`. It is reserved by this
  * runtime for its in-memory settings wrapper and is never written to settings.
  */
-export const PANEL_EPHEMERAL_ROLE_ID = "__ephemeral__";
+const PANEL_EPHEMERAL_ROLE_ID = "__ephemeral__";
 
 /** Aggregate billable work performed by every settled panel member. */
 export interface PanelUsage {
