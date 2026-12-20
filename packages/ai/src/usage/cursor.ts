@@ -32,7 +32,7 @@ function normalizeCursorBaseUrl(baseUrl?: string): string {
 	return baseUrl.replace(/\/+$/, "");
 }
 
-type CursorUsageSource = "auth-usage" | "usage-summary" | "plan-info";
+type CursorUsageSource = "auth-usage" | "usage-summary" | "plan-info" | "current-period-usage";
 
 async function fetchCursorJson(
 	ctx: UsageFetchContext,
@@ -62,16 +62,67 @@ async function fetchCursorJson(
 }
 
 const CURSOR_PLAN_INFO_URL = "https://api2.cursor.sh/aiserver.v1.DashboardService/GetPlanInfo";
+const CURSOR_CURRENT_PERIOD_USAGE_URL = "https://api2.cursor.sh/aiserver.v1.DashboardService/GetCurrentPeriodUsage";
+const WEEKLY_INCLUDED_USAGE_PERIOD = "INCLUDED_USAGE_PERIOD_WEEKLY";
 
-/** Next reset of the X Subscription's weekly pool (`planInfo.includedUsageResetsAt`, epoch ms). */
-async function fetchCursorWeeklyResetsAt(
+/** `planInfo` from GetPlanInfo: plan name, included-usage period and its next reset. */
+async function fetchCursorPlanInfo(
 	ctx: UsageFetchContext,
 	token: string,
 	signal: AbortSignal | undefined,
-): Promise<number | undefined> {
+): Promise<Record<string, unknown> | undefined> {
 	const payload = await fetchCursorJson(ctx, CURSOR_PLAN_INFO_URL, cursorConnectRequest(token, signal), "plan-info");
-	if (!isRecord(payload) || !isRecord(payload.planInfo)) return undefined;
-	return parseTimestamp(payload.planInfo.includedUsageResetsAt);
+	return isRecord(payload) && isRecord(payload.planInfo) ? payload.planInfo : undefined;
+}
+
+/**
+ * Parse GetCurrentPeriodUsage (the dashboard's own meter) for plans with a weekly included pool.
+ *
+ * Accounts on the merged Grok/Cursor plan (`includedUsagePeriod: WEEKLY`, e.g. Grok Build logins)
+ * get a stale `membershipType: "premium"` monthly payload from `/api/usage-summary` that always
+ * reads 0%; the live weekly pool percentages are only reported here, under `planUsage`.
+ */
+export function parseCursorCurrentPeriodUsage(payload: unknown, fallbackResetsAt?: number): UsageLimit[] {
+	if (!isRecord(payload) || payload.enabled === false || !isRecord(payload.planUsage)) return [];
+	const planUsage = payload.planUsage;
+	const resetsAt = parseTimestamp(payload.billingCycleEnd) ?? fallbackResetsAt;
+	const weekly: UsageWindow = {
+		id: "weekly",
+		label: "Weekly",
+		durationMs: 7 * DAY_MS,
+		...(resetsAt !== undefined ? { resetsAt } : {}),
+	};
+	const percentAmount = (pct: number): UsageAmount => {
+		const used = Math.max(0, pct);
+		return { used, usedFraction: used / 100, unit: "percent" };
+	};
+
+	const limits: UsageLimit[] = [];
+	const autoPct = toNumber(planUsage.autoPercentUsed) ?? toNumber(planUsage.totalPercentUsed);
+	if (autoPct !== undefined) {
+		const amount = percentAmount(autoPct);
+		limits.push({
+			id: "cursor:usd:individual-auto",
+			label: "Cursor Models",
+			scope: { provider: "cursor", windowId: weekly.id },
+			window: weekly,
+			amount,
+			status: usageStatus(amount.usedFraction ?? 0),
+		});
+	}
+	const apiPct = toNumber(planUsage.apiPercentUsed);
+	if (apiPct !== undefined) {
+		const amount = percentAmount(apiPct);
+		limits.push({
+			id: "cursor:usd:individual-api",
+			label: "Other Models",
+			scope: { provider: "cursor", windowId: weekly.id },
+			window: weekly,
+			amount,
+			status: usageStatus(amount.usedFraction ?? 0),
+		});
+	}
+	return limits;
 }
 
 function deriveResetsAt(payload: Record<string, unknown>): number | undefined {
@@ -582,7 +633,7 @@ export const cursorUsageProvider: UsageProvider = {
 		if (credential.type === "oauth" && baseUrl === CURSOR_DEFAULT_BASE_URL) {
 			const userId = extractCursorAccessTokenUserId(token);
 			if (userId) {
-				summaryReportPromise = fetchCursorJson(
+				const summaryPayloadPromise = fetchCursorJson(
 					ctx,
 					"https://cursor.com/api/usage-summary",
 					{
@@ -590,14 +641,38 @@ export const cursorUsageProvider: UsageProvider = {
 						signal: params.signal,
 					},
 					"usage-summary",
-				).then(async payload => {
-					// The X Subscription's weekly pool reset is not in the summary; GetPlanInfo carries it.
-					const weeklyResetsAt =
-						isRecord(payload) && isUnifiedMembership(payload)
-							? await fetchCursorWeeklyResetsAt(ctx, token, params.signal)
-							: undefined;
-					return parseCursorIndividualUsage(payload, fetchedAt, weeklyResetsAt);
-				});
+				);
+				const planInfoPromise = fetchCursorPlanInfo(ctx, token, params.signal);
+				summaryReportPromise = Promise.all([summaryPayloadPromise, planInfoPromise]).then(
+					async ([payload, planInfo]): Promise<UsageReport | null> => {
+						// Weekly pools' reset is not in the summary; GetPlanInfo carries it.
+						const weeklyResetsAt = planInfo ? parseTimestamp(planInfo.includedUsageResetsAt) : undefined;
+						if (isRecord(payload) && isUnifiedMembership(payload)) {
+							return parseCursorIndividualUsage(payload, fetchedAt, weeklyResetsAt);
+						}
+						const summaryReport = parseCursorIndividualUsage(payload, fetchedAt);
+						if (planInfo?.includedUsagePeriod !== WEEKLY_INCLUDED_USAGE_PERIOD) return summaryReport;
+
+						// Merged Grok/Cursor plan: the summary's plan rails are a stale monthly 0%.
+						// Take the weekly pool from the dashboard's own current-period meter.
+						const periodPayload = await fetchCursorJson(
+							ctx,
+							CURSOR_CURRENT_PERIOD_USAGE_URL,
+							cursorConnectRequest(token, params.signal),
+							"current-period-usage",
+						);
+						const periodLimits = parseCursorCurrentPeriodUsage(periodPayload, weeklyResetsAt);
+						if (periodLimits.length === 0) return summaryReport;
+						const onDemandLimits =
+							summaryReport?.limits.filter(limit => limit.id === "cursor:usd:individual-ondemand") ?? [];
+						return {
+							provider: "cursor",
+							fetchedAt,
+							limits: [...periodLimits, ...onDemandLimits],
+							raw: { usageSummary: payload, currentPeriodUsage: periodPayload },
+						};
+					},
+				);
 				profileEmailPromise = fetchCursorAccountEmail(token, ctx.fetch, params.signal).catch(error => {
 					ctx.logger?.warn("Cursor usage request error", {
 						provider: "cursor",

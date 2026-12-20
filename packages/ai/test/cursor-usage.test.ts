@@ -25,6 +25,7 @@ const AUTH_USAGE = "https://api2.cursor.sh/auth/usage";
 const SUMMARY = "https://cursor.com/api/usage-summary";
 const GET_ME = "https://api2.cursor.sh/aiserver.v1.DashboardService/GetMe";
 const GET_PLAN_INFO = "https://api2.cursor.sh/aiserver.v1.DashboardService/GetPlanInfo";
+const GET_CURRENT_PERIOD_USAGE = "https://api2.cursor.sh/aiserver.v1.DashboardService/GetCurrentPeriodUsage";
 const NO_CREDIT = { enabled: false, used: 0, limit: 0, remaining: 0 };
 const WITH_CREDIT = { enabled: true, used: 500, limit: 5000, remaining: 4500 };
 
@@ -579,7 +580,7 @@ describe("cursorUsageProvider", () => {
 			projectId: "project_123",
 		});
 
-		expect(seenUrls).toEqual([AUTH_USAGE, SUMMARY, GET_ME]);
+		expect(seenUrls).toEqual([AUTH_USAGE, SUMMARY, GET_PLAN_INFO, GET_ME]);
 		expect(report?.metadata).toEqual({
 			email: "person@example.com",
 			accountId: "account_123",
@@ -624,6 +625,91 @@ describe("cursorUsageProvider", () => {
 		expect(report?.metadata).toEqual({ email: "person@example.com" });
 	});
 
+	it("reads a weekly merged plan's pool from the current-period meter, not the stale summary", async () => {
+		// Grok Build logins: usage-summary answers a monthly "premium" payload stuck at 0%,
+		// while GetCurrentPeriodUsage carries the dashboard's live weekly percentage.
+		const accessToken = createCursorAccessToken("grok|user_456");
+		const weekEnd = Date.now() + 4 * DAY;
+		const seenUrls: string[] = [];
+		const fetch = routeFetch((url, init) => {
+			seenUrls.push(url);
+			if (url === AUTH_USAGE) return Response.json({ "gpt-4": { numRequests: 0, maxRequestUsage: null } });
+			if (url === SUMMARY) {
+				return Response.json({
+					billingCycleEnd: new Date(Date.now() + 11 * DAY).toISOString(),
+					membershipType: "premium",
+					individualUsage: {
+						plan: {
+							enabled: true,
+							used: 0,
+							limit: 4615,
+							autoPercentUsed: 0,
+							apiPercentUsed: 0,
+							totalPercentUsed: 0,
+						},
+						onDemand: { enabled: false, used: 0, limit: null, remaining: null },
+					},
+				});
+			}
+			if (url === GET_PLAN_INFO) {
+				return Response.json({
+					planInfo: {
+						planName: "Premium",
+						includedUsagePeriod: "INCLUDED_USAGE_PERIOD_WEEKLY",
+						includedUsageResetsAt: String(weekEnd),
+					},
+				});
+			}
+			if (url === GET_CURRENT_PERIOD_USAGE) {
+				expect(new Headers(init?.headers).get("Authorization")).toBe(`Bearer ${accessToken}`);
+				return Response.json({
+					billingCycleStart: String(weekEnd - 7 * DAY),
+					billingCycleEnd: String(weekEnd),
+					planUsage: { autoPercentUsed: 26.28, totalPercentUsed: 26.28 },
+					enabled: true,
+				});
+			}
+			return Response.json({ authId: "grok|user_456", email: "person@example.com" });
+		});
+
+		const report = await fetchCursorUsage(fetch, { type: "oauth", accessToken });
+
+		expect(seenUrls).toContain(GET_CURRENT_PERIOD_USAGE);
+		expect(report?.limits).toMatchObject([
+			{
+				id: "cursor:usd:individual-auto",
+				window: { id: "weekly", resetsAt: weekEnd },
+				amount: { used: 26.28, unit: "percent" },
+			},
+		]);
+		expect(report?.limits[0]?.amount.usedFraction).toBeCloseTo(0.2628);
+	});
+
+	it("keeps the summary's monthly rails when the plan's included usage is not weekly", async () => {
+		const accessToken = createCursorAccessToken("auth0|user_123");
+		const seenUrls: string[] = [];
+		const fetch = routeFetch(url => {
+			seenUrls.push(url);
+			if (url === AUTH_USAGE) return Response.json({});
+			if (url === SUMMARY) {
+				return Response.json({
+					membershipType: "pro",
+					individualUsage: { plan: { enabled: true, autoPercentUsed: 40, apiPercentUsed: 10 } },
+				});
+			}
+			if (url === GET_PLAN_INFO) return Response.json({ planInfo: { planName: "Pro" } });
+			return Response.json({ authId: "auth0|user_123" });
+		});
+
+		const report = await fetchCursorUsage(fetch, { type: "oauth", accessToken });
+
+		expect(seenUrls).not.toContain(GET_CURRENT_PERIOD_USAGE);
+		expect(report?.limits).toMatchObject([
+			{ id: "cursor:usd:individual-auto", window: { id: "monthly" }, amount: { used: 40 } },
+			{ id: "cursor:usd:individual-api", window: { id: "monthly" }, amount: { used: 10 } },
+		]);
+	});
+
 	it("ignores a profile email returned for a different subject", async () => {
 		const fetch = routeFetch(url => {
 			if (url === AUTH_USAGE) return Response.json({});
@@ -653,7 +739,7 @@ describe("cursorUsageProvider", () => {
 			email: "fallback@example.com",
 		});
 
-		expect(seenUrls).toEqual([AUTH_USAGE, SUMMARY, GET_ME]);
+		expect(seenUrls).toEqual([AUTH_USAGE, SUMMARY, GET_PLAN_INFO, GET_ME]);
 		expect(report?.limits.map(limit => limit.id)).toEqual(["cursor:requests:gpt-4"]);
 		expect(report?.raw).toEqual(authUsagePayload);
 		expect(report?.metadata).toEqual({ email: "fallback@example.com" });
