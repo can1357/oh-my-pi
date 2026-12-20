@@ -4,7 +4,8 @@
 
 ### Added
 
-- Set `display.requestWarnings: false` to hide warning dividers below completed replies while keeping request diagnostics in `/debug request` ([#23125](https://github.com/can1357/oh-my-pi/pull/23125) by [@PohpeDJH](https://github.com/PohpeDJH), for [#22759](https://github.com/can1357/oh-my-pi/issues/22759)).
+- Set `display.requestWarnings: false` to hide provider retry, slow-response, and model-routing notes below completed replies while keeping request diagnostics in `/debug request` ([#23125](https://github.com/can1357/oh-my-pi/pull/23125) by [@PohpeDJH](https://github.com/PohpeDJH), for [#22759](https://github.com/can1357/oh-my-pi/issues/22759)).
+
 ## [19.8.6] - 2026-12-20
 
 ### Fixed
