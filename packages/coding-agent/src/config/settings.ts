@@ -2222,18 +2222,8 @@ export class Settings {
 
 	/** Runtime model-role override record for whole-map edits, keeping `null` tombstones. */
 	#runtimeModelRoleOverridesForEdit(): Record<string, string | null> {
-		const value = getByPath(this.#overrides, ["modelRoles"]);
 		const roles: Record<string, string | null> = {};
-		if (!isRecord(value)) return roles;
-		for (const role in value) {
-			if (!Object.hasOwn(value, role)) continue;
-			if (value[role] === null) {
-				roles[role] = null;
-				continue;
-			}
-			const modelId = modelRoleValueFromUnknown(value[role]);
-			if (modelId !== undefined) roles[role] = modelId;
-		}
+		copyPresetModelRoles(getByPath(this.#overrides, ["modelRoles"]), roles);
 		return roles;
 	}
 
@@ -2523,6 +2513,21 @@ export class Settings {
 		this.#setRuntimeModelRoleOverrides(next);
 	}
 
+	/** A session clear must still mask config after switching away and back to the saved preset. */
+	getModelRolesForPreset(): Record<string, string | null> {
+		const modelRoles: Record<string, string | null> = {};
+		const roles: unknown = cfgModelRoles.get(this);
+		if (!isRecord(roles)) return modelRoles;
+		const overrides = this.#launchModelRoles && this.ownOverrideValue(cfgModelRoles);
+		for (const role in roles) {
+			if (!Object.hasOwn(roles, role)) continue;
+			const selector = modelRoleValueFromUnknown(roles[role]);
+			if (selector) modelRoles[role] = selector;
+			else if (isRecord(overrides) && overrides[role] === null) modelRoles[role] = null;
+		}
+		return modelRoles;
+	}
+
 	/** A hub edit changes one role; a preset switch drops all runtime role overrides. */
 	overrideSessionModelRole(...edit: [] | [role: string, value: string | null]): void {
 		this.#launchModelRoles ??= this.#runtimeModelRoleOverridesForEdit();
@@ -2681,6 +2686,9 @@ export class Settings {
 	/** Drop the runtime override (a launch flag such as `--smol`) of `role`, so the layers below decide it. */
 	clearModelRoleOverride(role: string): void {
 		if (this.#mirror) return this.#forward(this.#mirror, { op: "clearModelRoleOverride", role });
+		if (cfgModelRoleStorage.get(this) === "session") {
+			this.#launchModelRoles ??= this.#runtimeModelRoleOverridesForEdit();
+		}
 		this.#savedRuntimeModelRoleOverrides.delete(role);
 		this.#updateRuntimeModelRoleOverride(role, undefined);
 	}

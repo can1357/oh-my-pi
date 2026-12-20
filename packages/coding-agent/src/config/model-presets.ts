@@ -214,11 +214,10 @@ export function saveSessionModelPreset(
 function sessionModelPresetToSave(settings: Settings): ModelPreset {
 	const current = sessionModelPresetInEffect(settings);
 	if (!current) {
-		const modelRoles: Record<string, string> = {};
-		for (const [role, selector] of Object.entries(settings.getModelRoles())) {
-			if (selector) modelRoles[role] = selector;
-		}
-		return { modelRoles, defaultThinkingLevel: cfgDefaultThinkingLevel.get(settings) };
+		return {
+			modelRoles: settings.getModelRolesForPreset(),
+			defaultThinkingLevel: cfgDefaultThinkingLevel.get(settings),
+		};
 	}
 
 	const lookup = getModelPreset(settings, current.preset);

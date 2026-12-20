@@ -1523,10 +1523,11 @@ export class Agent {
 		this.#state.systemPrompt = typeof v === "string" ? [v] : v;
 	}
 
-	setModel(model: Model) {
-		// Sessions may start with no model selected (`initialState.model: undefined`).
+	setModel(model: Model | undefined) {
 		const resolved = this.#modelResolver && model ? this.#modelResolver(model) : model;
-		this.#state.model = resolved;
+		// A session transition can return to the same unselected state as `initialState.model: undefined`.
+		const state: Partial<AgentState> = this.#state;
+		state.model = resolved;
 		this.#syncTokenizer(resolved);
 	}
 
