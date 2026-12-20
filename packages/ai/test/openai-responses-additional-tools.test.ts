@@ -180,8 +180,15 @@ describe("OpenAI Responses additional_tools rejection", () => {
 		spyOn(ResponsesWebSocketConnection.prototype, "close").mockReturnValue(undefined);
 		spyOn(ResponsesWebSocketConnection.prototype, "streamRequest").mockImplementation(async function* (
 			exchange: ResponsesWebSocketExchange,
+			_timeouts,
+			_signal,
+			_observer,
+			_onOwned,
+			beforeSend,
 		) {
 			if (!("send" in exchange)) return;
+			// The connection runs the send admission right before the frame goes out.
+			beforeSend?.();
 			const index = requests.push(exchange.send) - 1;
 			const carriedAt = (exchange.send.input as Item[]).findIndex(item => item.type === "additional_tools");
 			const events =

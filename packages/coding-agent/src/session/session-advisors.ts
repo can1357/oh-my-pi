@@ -544,7 +544,7 @@ export interface AdvisorMessageDeliveryOptions {
 	acceptTerminalEmptyStop?: boolean;
 }
 
-/** @internal Session capabilities borrowed by the advisor controller; only AgentSession implements it. */
+/** Session capabilities borrowed by the advisor controller. */
 export interface SessionAdvisorsHost {
 	agent: Agent;
 	sessionManager: SessionManager;

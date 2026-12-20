@@ -76,7 +76,7 @@ interface TtsrContinueOptions {
 	onError?: () => void;
 }
 
-/** @internal Capabilities the TTSR coordinator borrows from its owning session; only AgentSession implements it. */
+/** Capabilities the TTSR coordinator borrows from its owning session. */
 export interface TtsrCoordinatorHost {
 	agent: Agent;
 	sessionManager: SessionManager;

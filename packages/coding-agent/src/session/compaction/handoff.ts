@@ -52,7 +52,12 @@ function throwIfHandoffTimedOut(deadline: AbortSignal | undefined, timeoutSecond
 	}
 }
 
-/** @internal Captured input authority; another request cannot renew an expired maintenance pass. */
+/**
+ * The input authority a maintenance pass captured when it started: the handoff stops once `signal` aborts or
+ * `canStart()` returns false, and another request cannot renew an expired pass. Any {@link AgentOperationOwner} is
+ * one (such as `SpeculativeLaunchAuthorizer.owner`); a host without one builds it from the signal that cancels its
+ * pass and a check of whether the pass may still start a model call.
+ */
 export type MaintenanceOwner = Pick<AgentOperationOwner, "signal" | "canStart">;
 
 /** Request snapshot and cancellation owned by the compaction pass. */
@@ -63,13 +68,13 @@ export interface HandoffGenerationOptions {
 	autoTriggered?: boolean;
 	/** Sees every provider attempt's response, billed or failed, beside the spend journal. */
 	onAttempt?: (message: AssistantMessage) => void;
-	/** @internal Authority captured by the owning maintenance pass. */
+	/** Authority captured by the owning maintenance pass. */
 	owner: MaintenanceOwner;
-	/** @internal The compaction pass's shared memory refusal record, read before cancellation or result projection. */
+	/** The compaction pass's shared memory refusal record, read before cancellation or result projection. */
 	memoryRefusal: DispatchRefusalRecord;
 }
 
-/** @internal Capabilities borrowed from the owning AgentSession; only AgentSession implements it. */
+/** Capabilities borrowed from the owning AgentSession. */
 export interface SessionHandoffHost {
 	agent: Agent;
 	sessionManager: SessionManager;

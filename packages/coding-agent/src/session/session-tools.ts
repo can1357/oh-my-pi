@@ -151,7 +151,7 @@ export function standbyTools(registry: ReadonlyMap<string, AgentTool>, active: r
 	return goal ? [goal] : [];
 }
 
-/** @internal Capabilities borrowed from the owning AgentSession; only AgentSession implements it. */
+/** Capabilities borrowed from the owning AgentSession. */
 export interface SessionToolsHost {
 	agent: Agent;
 	sessionManager: SessionManager;
@@ -316,7 +316,17 @@ interface SystemPromptPreparation {
 
 /** How a head refresh publishes ({@link SessionTools.proposeHeadRefresh}). */
 interface BaseSystemPromptRefreshOptions {
+	/**
+	 * Called once, synchronously, at the end of the commit that makes this render the base prompt, the commit that also
+	 * publishes the advisor memory the render carried; never for a proposal that commits nothing, is held, or carries
+	 * forward a base another fold published.
+	 */
 	onPublished?: () => void;
+	/**
+	 * @internal AgentSession's own. Forces an actual publication after a memory clear: it folds as a forced event does;
+	 * without a renderer it publishes the live clear generation, since nothing renders memory into a fixed prompt. An
+	 * active per-turn override the repair cannot vouch for stays as it is, and its turn stays refused.
+	 */
 	memoryRepair?: boolean;
 }
 
@@ -999,13 +1009,12 @@ export class SessionTools {
 	 * Replaces the controller-owned base prompt and its sources without applying them to the agent.
 	 * Pass the sources built with `prompt`; a prompt built before an appended memory promotion keeps
 	 * the current sources, since promotion only appends a block.
-	 * @internal Only AgentSession calls it.
 	 */
 	restoreBaseSystemPrompt(
 		prompt: string[],
 		sources: SystemPromptSources | undefined,
-		memoryPublication = this.#memoryPublication,
-		memoryDigest = this.#memoryDigest,
+		/** @internal */ memoryPublication = this.#memoryPublication,
+		/** @internal */ memoryDigest = this.#memoryDigest,
 	): void {
 		this.#baseSystemPrompt = prompt;
 		this.#systemPromptSources = sources;
@@ -3427,15 +3436,7 @@ export class SessionTools {
 	 * Proposes a head re-render after prompt inputs changed (settings, skills, memory, workspace
 	 * roots, MCP instructions): it folds now when allowed (see {@link #headFoldAllowed}), else the
 	 * change is held for the next allowed fold. `commitIf` lets an asynchronous producer discard
-	 * a stale render after its inputs were superseded. `onPublished` is called synchronously at
-	 * the end of the commit that makes this render the base prompt, the commit that also
-	 * publishes the advisor memory the render carried; never for a proposal that commits
-	 * nothing, is held, or carries forward a base another fold published. `memoryRepair`
-	 * forces an actual publication after a memory clear: it folds as a forced event does;
-	 * without a renderer it publishes the live clear generation, since nothing renders memory
-	 * into a fixed prompt. An active per-turn override the repair cannot vouch for stays as it
-	 * is, and its turn stays refused.
-	 * @internal `options` are AgentSession's own.
+	 * a stale render after its inputs were superseded.
 	 */
 	proposeHeadRefresh(commitIf?: () => boolean, options?: BaseSystemPromptRefreshOptions): Promise<void> {
 		return this.runToolRegistryMutation(async () => {

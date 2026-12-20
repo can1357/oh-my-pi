@@ -121,7 +121,9 @@ describe("Agent wire head per request", () => {
 		const events: string[] = [];
 		const agent = new Agent({
 			initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] },
-			streamFn: () => {
+			streamFn: (_model, _context, options) => {
+				// A transport runs the send admission as the last step before the request leaves.
+				options?.beforeDispatch?.();
 				events.push("stream");
 				const stream = new AssistantMessageEventStream();
 				queueMicrotask(() => stream.push({ type: "done", reason: "stop", message: textReply("ok") }));
@@ -138,5 +140,28 @@ describe("Agent wire head per request", () => {
 		expect(events).toEqual(["gate"]);
 		await agent.prompt("Q?");
 		expect(events).toEqual(["gate", "gate", "dispatch", "stream"]);
+	});
+
+	it("reports dispatch at the first event of a stream function that runs no send admission", async () => {
+		const events: string[] = [];
+		let eventless = true;
+		const agent = new Agent({
+			initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] },
+			streamFn: () => {
+				events.push("stream");
+				const stream = new AssistantMessageEventStream();
+				const reply = textReply("ok");
+				if (eventless) queueMicrotask(() => stream.end(reply));
+				else queueMicrotask(() => stream.push({ type: "done", reason: "stop", message: reply }));
+				return stream;
+			},
+		});
+		agent.setOnModelCallDispatch(() => events.push("dispatch"));
+
+		await agent.prompt("ends with no event");
+		expect(events).toEqual(["stream"]);
+		eventless = false;
+		await agent.prompt("Q?");
+		expect(events).toEqual(["stream", "stream", "dispatch"]);
 	});
 });

@@ -11,13 +11,20 @@ interface MemoryPublicationOwner {
 	sessionManager: object;
 }
 
-/** @internal The session a memory clear withdraws published memory from. */
+/**
+ * The session a memory clear withdraws published memory from, such as an `AgentSession`. `clearMemoryData` keys the
+ * clear by its `sessionManager`, records an empty memory snapshot there through `appendCustomEntry`, and calls
+ * `invalidatePublishedMemory()`, when present, so the session stops sending the memory it published.
+ */
 export interface MemoryClearSession extends MemoryPublicationOwner {
 	sessionManager: { appendCustomEntry(type: string): unknown };
 	invalidatePublishedMemory?(): void;
 }
 
-/** @internal The memory generation a read was made under; a later clear makes it stale. */
+/**
+ * The memory generation a read was made under; a later clear makes it stale. A host takes one with
+ * {@link memoryPublicationStamp} when it reads memory for a prompt, and keeps it with that prompt.
+ */
 export interface MemoryPublicationStamp {
 	readonly generation: number | undefined;
 }
@@ -63,7 +70,11 @@ export function memoryReadGeneration(session: MemoryPublicationOwner): number | 
 	return state && state.running > 0 ? undefined : (state?.started ?? 0);
 }
 
-/** @internal The stamp of a memory read made now. */
+/**
+ * The stamp of a memory read made now, for the memory of `session.sessionManager`: take it when reading memory for a
+ * prompt and keep it with that prompt. While a clear is deleting memory its generation is undefined, and such a stamp
+ * is never current.
+ */
 export function memoryPublicationStamp(session: MemoryPublicationOwner): MemoryPublicationStamp {
 	return { generation: memoryReadGeneration(session) };
 }

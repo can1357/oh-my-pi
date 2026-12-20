@@ -26,14 +26,15 @@ const TEXT_ENCODER = new TextEncoder();
 
 const processSessions = new DeltaTunnelSessions();
 
-/**
- * A {@link FetchImpl} that takes the send's admission: `admit` runs again right before each attempt the call makes, its
- * socket's first send, a full resend, a send on the next socket and the HTTP fallback, and a throw ends the call with
- * nothing more sent.
- */
+/** What {@link tunnelFetch} returns: a {@link FetchImpl}, called as one. */
 export type TunnelFetch = ((
 	input: string | URL | Request,
 	init?: RequestInit,
+	/**
+	 * @internal The send's admission: it runs again right before each attempt the call makes, its socket's first send,
+	 * a full resend, a send on the next socket and the HTTP fallback, and a throw ends the call with nothing more sent.
+	 * Only this package's transport passes it.
+	 */
 	admit?: () => void,
 ) => Promise<Response>) & {
 	preconnect?: FetchImpl["preconnect"];

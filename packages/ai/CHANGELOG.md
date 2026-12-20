@@ -7,6 +7,11 @@
 - `StreamOptions.onDispatchRefusal` is told the value a request's `beforeDispatch` admission refused it with, once, before the request fails with that value ([#22228](https://github.com/can1357/oh-my-pi/pull/22228) by [@sjawhar](https://github.com/sjawhar))
 - `AssistantMessage.errorDispatchRefused` marks an error message whose request its own admission refused, so retry, fallback and recovery code can tell a refusal from a provider failure; the agent runtime (`@oh-my-pi/pi-agent-core`) sets it on the last message of a refused run ([#22228](https://github.com/can1357/oh-my-pi/pull/22228) by [@sjawhar](https://github.com/sjawhar))
 - `retryTransientCompletion` takes the completion's `beforeDispatch` and hands each attempt the admission to send under, as `run`'s second argument: a refusal ends the completion with the refused value instead of being retried, and the admission is not called again ([#22228](https://github.com/can1357/oh-my-pi/pull/22228) by [@sjawhar](https://github.com/sjawhar))
+- `DispatchRefusalRecord` and `createDispatchRefusalRecord(onRefusal?)` (`@oh-my-pi/pi-ai/utils/transport-fetch`) keep one logical request's refusal: the first refusal recorded through `refuse` wins, `throwIfRefused` rethrows it, and `outcome` surfaces it in place of a later failure ([#22228](https://github.com/can1357/oh-my-pi/pull/22228) by [@sjawhar](https://github.com/sjawhar))
+
+### Changed
+
+- `tunnelFetch` now returns the exported `TunnelFetch` type, a `FetchImpl` with an added optional parameter; existing callers are unaffected ([#22228](https://github.com/can1357/oh-my-pi/pull/22228) by [@sjawhar](https://github.com/sjawhar))
 
 ### Fixed
 
@@ -16,7 +21,7 @@
 - Outbound Responses and Codex WebSocket frame observers run only after successful socket handoff; synchronous send failures produce no outbound event ([#22228](https://github.com/can1357/oh-my-pi/pull/22228) by [@sjawhar](https://github.com/sjawhar))
 - Nested requests (a completion inside `retryTransientCompletion`) preserve the original refusal, including string and `undefined` values, instead of replacing it with cancellation ([#22228](https://github.com/can1357/oh-my-pi/pull/22228) by [@sjawhar](https://github.com/sjawhar))
 - Refusal observers that throw unprintable values no longer replace the request's refusal or prevent later owners from being notified ([#22228](https://github.com/can1357/oh-my-pi/pull/22228) by [@sjawhar](https://github.com/sjawhar))
-- On macOS, resuming, forking, rewinding, or running `/btw` on an Antigravity CLI conversation whose `agy` process has exited now restores the saved conversation instead of replaying the whole transcript, which failed outright once the transcript passed the replay size limit ([#22434](https://github.com/can1357/oh-my-pi/pull/22434) by [@wolfiesch](https://github.com/wolfiesch))
+
 ## [19.8.5] - 2026-12-20
 
 ### Changed

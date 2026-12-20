@@ -163,10 +163,9 @@ function admitThrough(
 }
 
 /**
- * One logical request's record of the refusal that ended it ({@link createDispatchRefusalRecord}): the request's
- * credential, protocol and retry attempts, and every automatic recovery of it, share this one terminal state.
- *
- * @internal Shared with this repository's agent and coding-agent packages; not part of the SDK surface.
+ * One logical request's record of the refusal that ended it: the request's credential, protocol and retry attempts,
+ * and every automatic recovery of it, share this one terminal state. Create one per logical request with
+ * {@link createDispatchRefusalRecord}.
  */
 export interface DispatchRefusalRecord {
 	/** The first refusal recorded, whatever value the admission refused with (`undefined` included). */
@@ -186,8 +185,6 @@ export interface DispatchRefusalRecord {
  * A record of one logical request's refusal, kept by the value it holds so a primitive (which no mark can carry) is
  * a refusal as an Error is. `onRefusal` is told the first refusal, before anything converts it; its own failure is
  * only logged.
- *
- * @internal Shared with this repository's agent and coding-agent packages; not part of the SDK surface.
  */
 export function createDispatchRefusalRecord(onRefusal?: (error: unknown) => void): DispatchRefusalRecord {
 	let refusal: { error: unknown } | undefined;

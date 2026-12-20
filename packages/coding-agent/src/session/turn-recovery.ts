@@ -326,7 +326,7 @@ type RequestBodyReadTimeoutRecovery = "not-applicable" | "handled-retry" | "hand
  */
 export type TextOutputSink = "buffered" | "committed" | "discardable";
 
-/** @internal Capabilities borrowed from the owning AgentSession; only AgentSession implements it. */
+/** Capabilities borrowed from the owning AgentSession. */
 export interface TurnRecoveryHost {
 	agent: Agent;
 	sessionManager: SessionManager;
@@ -1074,14 +1074,14 @@ export class TurnRecovery {
 		if (at !== undefined) this.#usageLimitResetAt.set(provider, at);
 	}
 
-	/**
-	 * Applies model fallback policy from live usage health before a turn starts. A fail-closed denial is recorded
-	 * through `onDenial` before it is thrown, so its owner ends the request it guards on that record, not on its text.
-	 * @internal `onDenial` is AgentSession's own option.
-	 */
+	/** Applies model fallback policy from live usage health before a turn starts. */
 	maybeApplyUsageAwareFallback(
 		signal: AbortSignal,
 		confirmer?: UsageFallbackConfirmer,
+		/**
+		 * @internal AgentSession's own: a fail-closed denial is recorded through it before it is thrown, so its owner
+		 * ends the request it guards on that record, not on its text.
+		 */
 		onDenial?: (error: unknown) => void,
 	): Promise<boolean> {
 		return this.#maybeApplyUsageAwareFallback(signal, confirmer, onDenial);
@@ -4232,16 +4232,24 @@ export class TurnRecovery {
 	 * them.
 	 *
 	 * `replayTools: false` never replays: the model answers from the failed results.
-	 * `dropAtRunStart` drops the failed turn only once the retry's run starts, past its checks, so a retry whose start
-	 * is blocked leaves it (a refused turn's record stands until an explicit run replaces it). `release` is the retry's
-	 * entry stamp: the first request its run sends takes what refusals up to it held.
-	 * @internal `dropAtRunStart` and `release` are AgentSession's own options.
 	 *
 	 * @returns true if retry was initiated, false if no failed turn to retry or agent is busy
 	 */
 	async retry(
 		prunedTerminalFailure?: AssistantMessage,
-		options?: { replayTools?: boolean; dropAtRunStart?: boolean; release?: number },
+		options?: {
+			replayTools?: boolean;
+			/**
+			 * @internal AgentSession's own: drops the failed turn only once the retry's run starts, past its checks, so a
+			 * retry whose start is blocked leaves it (a refused turn's record stands until an explicit run replaces it).
+			 */
+			dropAtRunStart?: boolean;
+			/**
+			 * @internal AgentSession's own: the retry's entry stamp; the first request its run sends takes what refusals up
+			 * to it held.
+			 */
+			release?: number;
+		},
 	): Promise<boolean> {
 		if (this.#host.isStreaming() || this.#host.isCompacting() || this.isRetrying) return false;
 

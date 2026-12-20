@@ -571,7 +571,7 @@ function handoffSummaryFromDocument(
 	};
 }
 
-/** @internal Capabilities borrowed from the owning AgentSession; only AgentSession implements it. */
+/** Capabilities borrowed from the owning AgentSession. */
 export interface SessionMaintenanceHost {
 	agent: Agent;
 	sessionManager: SessionManager;

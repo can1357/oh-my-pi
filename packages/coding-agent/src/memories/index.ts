@@ -193,7 +193,13 @@ interface MemoryInstructionSession {
  * rebuilds, and tells whether a request has bound its prompt.
  */
 type MemoryStartupSession = MemoryInstructionSession &
-	Pick<AgentSession, "runToolRegistryMutation" | "proposeHeadRefresh" | "promptUnanswered" | "isStreaming">;
+	Pick<AgentSession, "runToolRegistryMutation" | "proposeHeadRefresh" | "isStreaming"> & {
+		/**
+		 * Whether nothing binds the system prompt yet, on any model: the transcript holds no reply, and no request has
+		 * captured or sent the prompt. Startup adopts a summary only while this holds.
+		 */
+		promptUnanswered(): boolean;
+	};
 
 interface MemoryToolDeveloperInstructionsSnapshot {
 	summary: string;

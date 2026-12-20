@@ -259,6 +259,12 @@ request, but leaves live-steered input alone. A request already written to the
 provider can still be accepted; its input is then recorded once as sent. If it
 ends without acceptance, replaced input is neither recorded nor restored.
 
+Input a refused request touched stays queued but withheld: no automatic dequeue takes it until a
+later explicit request releases it (`withholdQueuedMessages()`, `releaseWithheldQueuedMessages()`).
+`peekSteeringQueue()` and `peekFollowUpQueue()` still list withheld input, for display.
+`peekDeliverableSteeringQueue()` and `peekDeliverableFollowUpQueue()` leave it out: they return what
+a drain would deliver now, so a host can decide whether queued input starts or extends work.
+
 ### Lazy aside settlement
 
 `setAsideMessageProvider()` and `AgentLoopConfig.getAsideMessages` accept `AsideThunk`

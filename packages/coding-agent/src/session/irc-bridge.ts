@@ -10,7 +10,7 @@ import type { CustomMessage } from "./messages";
 import { restoreHeldAt } from "./refusal-hold";
 import type { SessionManager } from "./session-manager";
 
-/** @internal Capabilities the IRC bridge borrows from its owning session; only AgentSession implements it. */
+/** Capabilities the IRC bridge borrows from its owning session. */
 export interface IrcBridgeHost {
 	agent: Agent;
 	sessionManager: SessionManager;

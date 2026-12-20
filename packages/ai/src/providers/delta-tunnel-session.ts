@@ -68,7 +68,10 @@ export interface DeltaTunnelRequest {
 	/** Owned by the session once the server accepted it: kept as the anchor and zeroed when that is dropped. */
 	body: Uint8Array;
 	signal?: AbortSignal;
-	/** Runs right before each send of the request's frames; a throw ends the request with nothing more sent. */
+	/**
+	 * Runs right before each send of the request's frames; a throw ends the request with nothing more sent.
+	 * @internal Only `tunnelFetch` passes it; not part of the SDK surface.
+	 */
 	admit?: () => void;
 }
 

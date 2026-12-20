@@ -603,9 +603,10 @@ export interface AgentLoopConfig extends SimpleStreamOptions, AgentToolCallingOp
 	onModelCallHandoff?: () => void;
 
 	/**
-	 * Called once per provider request once it is dispatched: when its send admission (`beforeDispatch`) passed, or with
-	 * its first stream event when the stream function runs none. Never for a send its admission refused. `context` is
-	 * the provider context the request is built from.
+	 * Called once per provider request once it is dispatched: when its send admission (`beforeDispatch`) passed, or, for
+	 * a stream function that runs no admission, with its first stream event. Never for a send its admission refused or a
+	 * stream that ends with no event. {@link onModelCallHandoff} marks the earlier moment the request is handed to the
+	 * stream function. `context` is the provider context the request is built from.
 	 */
 	onModelCallDispatch?: (context: Context) => void;
 

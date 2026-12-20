@@ -53,7 +53,7 @@ interface ConversationTracking {
 /** The prompt a request sends: the installed one (a per-turn override when one is active) or only the base. */
 type MemoryRequestPrompt = "installed" | "base";
 
-/** @internal Capabilities borrowed from the owning AgentSession; only AgentSession implements it. */
+/** Capabilities borrowed from the owning AgentSession. */
 export interface SessionMemoryHost {
 	agent: Agent;
 	settings: Settings;

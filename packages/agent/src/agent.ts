@@ -1764,7 +1764,12 @@ export class Agent {
 		this.#onModelCallSystemPrompt = fn;
 	}
 
-	/** Called once a model request is dispatched: its send admission passed. Never for a send its admission refused. */
+	/**
+	 * Called once a model request is dispatched: when its send admission (`beforeDispatch`) passed, or, for a stream
+	 * function that runs no admission, with its first stream event. Never for a send its admission refused or a stream
+	 * that ends with no event. {@link setOnModelCallHandoff} marks the earlier moment the request is handed to the
+	 * stream function.
+	 */
 	setOnModelCallDispatch(fn: (() => void) | undefined): void {
 		this.#onModelCallDispatch = fn;
 	}
