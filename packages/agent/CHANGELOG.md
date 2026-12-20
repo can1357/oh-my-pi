@@ -4,7 +4,7 @@
 
 ### Added
 
-- Before-model-call hooks can settle account selection before rewriting history and preserve pending inputs without resolving the same request twice.
+- Before-model-call hooks can settle account selection before rewriting history and preserve pending inputs without resolving the same request twice ([#23652](https://github.com/can1357/oh-my-pi/pull/23652) by [@sharifhh](https://github.com/sharifhh)).
 
 ## [19.8.5] - 2026-12-20
 

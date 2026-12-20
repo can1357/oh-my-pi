@@ -4,10 +4,9 @@
 
 ### Added
 
-- Fresh handoffs can keep a recent tail and quote user instructions. Configure when repeated low-savings compactions should hand off instead.
-- After Snapcompact, agents can look up missing decisions in the original dialogue at `history://current/archive`.
-
-- Compaction settings can now trim cold requests after an account change or cache expiry, including tool continuations. Set **Fresh Handoff Above** to start a fresh context if automatic compaction leaves too much history.
+- Configure compaction after account changes or cache expiry, including tool continuations ([#23652](https://github.com/can1357/oh-my-pi/pull/23652) by [@sharifhh](https://github.com/sharifhh)).
+- Fresh handoffs can keep recent history and quote user instructions when reductions leave too much context or repeatedly save too little ([#23652](https://github.com/can1357/oh-my-pi/pull/23652) by [@sharifhh](https://github.com/sharifhh)).
+- After Snapcompact, agents can look up missing decisions in the original dialogue at `history://current/archive` ([#23652](https://github.com/can1357/oh-my-pi/pull/23652) by [@sharifhh](https://github.com/sharifhh)).
 
 - Added `task.capEffortAtParent` (default on): turn it off to let subagents think at their own configured level, above the agent that spawned them, so a lead at `medium` can run a worker whose role is set to `:xhigh` ([#23614](https://github.com/can1357/oh-my-pi/pull/23614) by [@turgaybulut](https://github.com/turgaybulut)).
 
