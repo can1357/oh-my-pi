@@ -633,9 +633,12 @@ const ASK_COMPOSER_HINT = "↑ answer the questions above, or type here to skip 
 /** Tern's placeholder while an ask waits above the composer. */
 const NATIVE_ASK_PLACEHOLDER = "Answer above, or type here to skip the questions";
 /** Slash-command type glyph for the autocomplete icon column (none under ASCII symbols), and its name. */
-function slashIconFields(iconName: string): { icon: string | undefined; iconName: string } {
+function slashIconFields(iconName: string, override?: string): { icon?: string; iconName?: string } {
 	const symbols = currentTheme().symbols;
-	return { icon: symbols.preset === "ascii" ? undefined : symbols.icon(iconName) || undefined, iconName };
+	return {
+		icon: symbols.preset === "ascii" ? undefined : (override ?? symbols.icon(iconName)) || undefined,
+		iconName: override === undefined ? iconName : undefined,
+	};
 }
 
 const EDITOR_MAX_HEIGHT_MIN = 6;
@@ -2919,7 +2922,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			return {
 				name: cmd.name,
 				description: cmd.description,
-				...(cmd.icon ? { icon: cmd.icon } : promptIcon),
+				...(cmd.icon ? slashIconFields("prompt", cmd.icon) : promptIcon),
 				argumentHint,
 				getInlineHint: argumentHint ? buildStaticInlineHint(argumentHint) : undefined,
 			};

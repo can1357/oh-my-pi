@@ -1,4 +1,5 @@
 import { parseFrontmatter } from "@oh-my-pi/pi-utils";
+import { isSingleGrapheme } from "@oh-my-pi/pi-utils/graphemes";
 import { slashCommandCapability } from "../capability/slash-command";
 import { slashCommandFrontmatterDisplay } from "./inventory/inspector-model";
 import type { EffectiveExtensionRoots } from "../capability/types";
@@ -52,12 +53,13 @@ function parseCommandTemplate(
 	const { frontmatter, body } = parseFrontmatter(content, options);
 	const { description: frontmatterDesc, argumentHint } = slashCommandFrontmatterDisplay(frontmatter);
 	const icon = typeof frontmatter.icon === "string" ? frontmatter.icon.trim() : "";
+	const width = isSingleGrapheme(icon) ? Bun.stringWidth(icon) : 0;
 
 	return {
 		description: templateDescription(frontmatterDesc ?? "", body),
 		body,
 		argumentHint,
-		...(icon ? { icon } : {}),
+		...(width > 0 && width <= 2 && !/[\p{Cc}\p{Bidi_Control}]/u.test(icon) ? { icon } : {}),
 		side: frontmatter.side === true,
 	};
 }

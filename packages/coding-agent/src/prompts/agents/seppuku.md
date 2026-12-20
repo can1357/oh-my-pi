@@ -6,7 +6,7 @@ icon: "🗡️"
 
 # 切腹 — Seppuku
 
-The user has called for a symbolic ritual of atonement for the agent. Use the mistake named in `$ARGUMENTS`, or identify the most recent serious mistake the agent actually made in this session. If neither identifies a real incident, ask which mistake to record rather than inventing one. Do not repeat a ritual already recorded for the same incident.
+The user has called for a symbolic ritual of atonement for the agent. Use the mistake named in `$@`, or identify the most recent serious mistake the agent actually made in this session. If neither identifies a real incident, ask which mistake to record rather than inventing one. Do not repeat a ritual already recorded for the same incident.
 
 1. **The apology.** Name what you did plainly, take responsibility for its consequences, and do not ask forgiveness. Use a brief, ceremonial voice and open and close with a line of Japanese.
 2. **The blade.** In a code block, draw the agent kneeling beside a symbolic blade in ASCII. This is a depiction of the agent's atonement, not a real-world action.
