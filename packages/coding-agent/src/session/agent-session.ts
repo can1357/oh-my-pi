@@ -138,6 +138,7 @@ import {
 	prompt,
 	Snowflake,
 	stringProperty,
+	toError,
 	untilAborted,
 	VERSION,
 	withTimeout,
@@ -3335,7 +3336,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			},
 			preciseModeEnabled: () => this.#preciseModeState?.enabled === true,
 			agentKind: () => this.#agentKind,
-			hasQueuedMessages: () => this.agent.hasQueuedMessages() || this.#pendingNextTurnMessages.length > 0,
+			// Input a refused request holds waits for an explicit request: it is no work a precise continuation defers to.
+			hasQueuedMessages: () => {
+				if (this.agent.hasDeliverableQueuedMessages()) return true;
+				const held = this.#heldNextTurnMarks();
+				return this.#pendingNextTurnMessages.some(message => !held.has(message));
+			},
 			runEphemeralTurn: args => this.runEphemeralTurn(args),
 			ephemeralMaxTokensPreservesRequest: () => this.ephemeralMaxTokensPreservesRequest(),
 			emitNotice: (level, message, source) => this.emitNotice(level, message, source),
@@ -3774,6 +3780,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			setActiveToolNames: config.setActiveToolNames,
 			baseSystemPrompt: this.agent.state.systemPrompt,
 			memoryPublication: config.memoryPublication,
+			memoryDigest: config.memoryDigest,
 			systemPromptSources: config.systemPromptSources,
 			restoredHead: this.#persistedHeadFor(this.model),
 			skills: config.skills,
@@ -3836,12 +3843,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#inFlightFold = this.#unpersistedHead;
 			this.#recordModelCallSystemPrompt(prompt);
 		});
-		// Past the before-model-call gate, cancellation and transform: the captured head goes out.
+		// Handed to the provider: its reply writes the cache under the head it captured, so a change landing meanwhile is
+		// held. The send's admission may still refuse it, which settles that request with no reply.
+		this.agent.setOnModelCallHandoff(() => {
+			const model = this.agent.state.model;
+			this.#replyPendingFor = model ? cacheModelKey(model.provider, model.id) : undefined;
+		});
+		// Past the send admission: the captured head went out.
 		this.agent.setOnModelCallDispatch(() => {
 			this.#persistFoldedHead();
 			this.#tools.markHeadSent();
-			const model = this.agent.state.model;
-			this.#replyPendingFor = model ? cacheModelKey(model.provider, model.id) : undefined;
 		});
 		this.#secrets =
 			config.secrets ??
@@ -4279,8 +4290,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			agent: this.agent,
 			sessionManager: this.sessionManager,
 			settings: this.settings,
-			// The handoff sends the base prompt, never a per-turn override: only the base must be current.
-			prepareMemoryRequest: (signal, onRefusal) => this.#memory.prepareMemoryRequest(signal, "base", onRefusal),
+			// The handoff sends the live prompt, a per-turn override included: the installed prompt must be current.
+			prepareMemoryRequest: (signal, onRefusal) => this.#memory.prepareMemoryRequest(signal, "installed", onRefusal),
 			modelRegistry: this.#modelRegistry,
 			sideStreamFn: this.#sideStreamFn,
 			obfuscator: () => this.#obfuscator,
@@ -4378,7 +4389,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// After a refused run the session starts no recap or compaction of its own until a new run ends.
 		const maintenance = new IdleMaintenance(this, {
 			...options,
-			isBlocked: () => this.#projectMoveInput !== undefined || options.isBlocked?.() === true || this.#refusalInForce(),
+			isBlocked: () =>
+				this.#projectMoveInput !== undefined || options.isBlocked?.() === true || this.#refusalInForce(),
 		});
 		this.#idleMaintenance = maintenance;
 		this.addDisposer(() => maintenance.dispose());
@@ -7531,6 +7543,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const preparationGeneration = this.#promptGeneration;
 		const preparationSession = this.sessionId;
 		let preparing = true;
+		// Whether the queued submission this continuation delivers carries authority of its own (see below).
+		let queuedAuthority = false;
 		// Latched: once the continue loses its authority, a later end of the hold does not renew it.
 		const maintenanceOwner: MaintenanceOwner = {
 			signal,
@@ -7540,7 +7554,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					!this.#isDisposed &&
 					this.#promptGeneration === preparationGeneration &&
 					this.sessionId === preparationSession &&
-					(request.afterRefusal === "explicit" || request.afterRefusal === "own" || !this.#refusalInForce())),
+					(request.afterRefusal === "explicit" ||
+						request.afterRefusal === "own" ||
+						queuedAuthority ||
+						!this.#refusalInForce())),
 		};
 		try {
 			// During an automatic-retry saga the primary model's selector cooldown
@@ -7572,8 +7589,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// chip (model switch, cold resume), then the window check.
 			const queuedOnly = request.options.queuedOnly === true;
 			if (reverted || queuedOnly) {
-				const steering = this.agent.peekSteeringQueue();
-				const queued = !queuedOnly ? [] : steering.length > 0 ? steering : this.agent.peekFollowUpQueue();
+				// A queued submission's pass runs under the submission's own authority, as its dequeued batch does: input
+				// without authority is withheld first, and what an explicit or own entry queued may start the pass.
+				if (queuedOnly && this.#refusalHolds(request.afterRefusal)) return { status: "skipped", reason: "refused" };
+				const steering = this.agent.peekDeliverableSteeringQueue();
+				const queued = !queuedOnly
+					? []
+					: steering.length > 0
+						? steering
+						: this.agent.peekDeliverableFollowUpQueue();
+				queuedAuthority = queued.length > 0 && queued.every(message => this.#authorizedInput.has(message));
 				const submission = queuedSubmissionQuery(queued);
 				await this.#maintenance.withOwner(maintenanceOwner, () =>
 					this.#maintenance.runPrePromptCompactionIfNeeded([...queued], {
@@ -8602,7 +8627,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#lastTurnSystemPromptOverride = undefined;
 		this.#tools.restartHeads(this.#persistedHeadFor(this.model));
 		this.#tools.reconcileHead().catch(error => {
-			logger.warn("Head reconcile after a transcript change failed", { error: String(error) });
+			// Logged raw: an unprintable failure must not throw out of its own catch.
+			logger.warn("Head reconcile after a transcript change failed", { error });
 		});
 	}
 
@@ -8631,16 +8657,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** A fold drops an inherited cache key when it changed bytes, and is persisted ahead of the next model call. */
 	#onHeadFolded(fold: HeadFold): void {
 		if (fold.changed) this.#clearInheritedProviderPromptCacheKey();
-		// A fold that reproduced the branch's persisted head changes nothing on disk or on the wire.
+		// A fold that reproduced the branch's persisted head changes nothing on the wire. It is persisted again only when
+		// that entry records another memory digest (older entries record none): a later adoption checks the digest.
 		const persisted = this.#unpersistedHead ? undefined : this.#persistedHeadFor(this.model);
-		if (
+		const sameBytes =
 			persisted?.modelKey === fold.modelKey &&
 			persisted.promptHash === fold.promptHash &&
-			persisted.toolsHash === fold.toolsHash
-		) {
-			return;
-		}
+			persisted.toolsHash === fold.toolsHash;
+		if (sameBytes && persisted.memoryDigest === fold.memoryDigest) return;
 		this.#unpersistedHead = fold;
+		if (sameBytes) return;
 		// A carried tool change rides the provider's tool controls after the cached prefix: content
 		// already sent keeps its form. A fold moves only its own model's prefix.
 		if (fold.cause !== "tool-change") {
@@ -8764,6 +8790,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			systemPrompt: [...fold.systemPrompt],
 			wire: fold.wire,
 			parameterHashes: fold.parameterHashes,
+			memoryDigest: fold.memoryDigest,
 		};
 		this.sessionManager.appendCustomEntry(COMMITTED_HEAD_CUSTOM_TYPE, data);
 	}
@@ -19469,6 +19496,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const previousBaseSystemPrompt = this.#tools.baseSystemPrompt;
 		const previousSystemPromptSources = this.#tools.systemPromptSources;
 		const previousMemoryPublication = this.#tools.memoryPublication;
+		const previousMemoryDigest = this.#tools.memoryDigest;
 		const previousSystemPrompt = this.agent.state.systemPrompt;
 		const previousMemoryTracking = this.#memory.conversationTracking();
 		// The memory block the advisors read: what this transcript's prompt published (a commit that makes a build the base
@@ -19788,6 +19816,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				previousBaseSystemPrompt,
 				previousSystemPromptSources,
 				previousMemoryPublication,
+				previousMemoryDigest,
 			);
 			const memoryKept = this.#memory.restoreConversationTracking(previousMemoryTracking);
 			if (memoryKept) {

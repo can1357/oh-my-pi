@@ -22,10 +22,22 @@ export interface MemoryPublicationStamp {
 	readonly generation: number | undefined;
 }
 
-/** @internal The memory prompt built for advisor sessions, with the generation it was read under. */
+/**
+ * @internal The memory prompt built for advisor sessions, with the generation it was read under and the
+ * {@link memoryContentDigest} of the memory block the build embeds.
+ */
 export interface AdvisorMemoryBuild {
 	prompt: string | undefined;
 	stamp?: MemoryPublicationStamp;
+	digest?: string;
+}
+
+/**
+ * @internal The identity of the memory block a prompt embeds, kept with a persisted head: unlike a generation, it means
+ * the same in every process, so a resume reuses a head only while the memory it embeds is the memory published now.
+ */
+export function memoryContentDigest(content: string | undefined): string {
+	return Bun.hash(content ?? "").toString(36);
 }
 
 interface MemoryClearState {

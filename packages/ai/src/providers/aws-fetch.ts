@@ -6,6 +6,7 @@
  * requests itself (`amazon-bedrock.ts`).
  */
 import type { FetchImpl } from "../types";
+import { withoutDispatchAdmission } from "../utils/transport-fetch";
 import { invalidateAwsCredentialCache, resolveAwsCredentials } from "./aws-credentials";
 import { signRequest } from "./aws-sigv4";
 
@@ -43,6 +44,9 @@ function mergedHeaders(input: string | URL | Request, init?: RequestInit): Heade
 
 function createSignedFetch(options: AwsFetchOptions, baseFetch: FetchImpl): FetchImpl {
 	const { service, region, profile } = options;
+	// The credential lookup is the request's prerequisite, not its payload: an admission installed in the transport
+	// beneath this signer runs at the signed send alone.
+	const credentialFetch = withoutDispatchAdmission(baseFetch);
 	return async (input, init) => {
 		const url = new URL(input instanceof Request ? input.url : input.toString());
 		const method = init?.method ?? (input instanceof Request ? input.method : "POST");
@@ -56,7 +60,7 @@ function createSignedFetch(options: AwsFetchOptions, baseFetch: FetchImpl): Fetc
 			profile,
 			region,
 			signal: init?.signal ?? options.signal,
-			fetch: baseFetch,
+			fetch: credentialFetch,
 		});
 		const signed = await signRequest({
 			method,

@@ -1307,6 +1307,23 @@ describe("eligible input behind a refused cohort", () => {
 });
 
 describe("queued input the host withholds", () => {
+	// Failure mode: a host deciding whether queued input starts work (a cold-resume pass, a precise-mode check) reads
+	// withheld input as the next submission, starting a pass or a model call for input no automatic run may deliver.
+	it("peeks only the queued input a drain would deliver", () => {
+		const { agent } = readySetup();
+		const withheldSteer = user("withheld steer");
+		const steer = user("deliverable steer");
+		const withheldFollowUp = user("withheld follow-up");
+		agent.steer(withheldSteer);
+		agent.steer(steer);
+		agent.followUp(withheldFollowUp);
+		agent.withholdQueuedMessages([withheldSteer, withheldFollowUp]);
+
+		expect(agent.peekDeliverableSteeringQueue()).toEqual([steer]);
+		expect(agent.peekDeliverableFollowUpQueue()).toEqual([]);
+		expect(agent.peekSteeringQueue()).toEqual([withheldSteer, steer]);
+	});
+
 	// Failure mode: input the host withheld (a notice the agent queued before its run was refused) goes out with a queue
 	// drain or a later run's boundary polls before an explicit request releases it, or the host withholds a message it
 	// never queued, so that message is skipped once it is queued later.

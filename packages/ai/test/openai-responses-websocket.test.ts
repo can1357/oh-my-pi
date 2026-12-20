@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, mock, spyOn } from "bun:test";
 import { streamSimple } from "@oh-my-pi/pi-ai";
 import { type as schemaType } from "@oh-my-pi/omptype";
 import { streamOpenAIResponses, type OpenAIResponsesOptions } from "@oh-my-pi/pi-ai/providers/openai-responses";
+import { StandardResponsesWebSocketSession } from "@oh-my-pi/pi-ai/providers/openai-responses-session";
 import type {
 	AssistantMessage,
 	AssistantMessageEventStream,
@@ -317,6 +318,39 @@ describe("standard OpenAI Responses WebSocket opt-in", () => {
 		expectText(await f.simple({ beforeDispatch }), "WS");
 		expect(f.counts()).toMatchObject({ ws: 1, http: 0 });
 		expect(beforeDispatch).toHaveBeenCalledTimes(2);
+	});
+
+	// Failure mode: a frame its send admission refused is recorded as sent, so the request reads a later validation
+	// error against input that never left.
+	it("records a frame's input as sent only once its admission accepted it", async () => {
+		const f = endpoint();
+		const session = new StandardResponsesWebSocketSession(
+			f.model.baseUrl,
+			{ authorization: "Bearer test-key" },
+			undefined,
+			1000,
+		);
+		resources.push(async () => session.connection.close("test done"));
+		await session.connection.connect();
+		const sent: unknown[] = [];
+		const refusal = new RangeError("publication withdrawn");
+		const body = { model: "gpt-5-mini", input: [{ role: "user" as const, content: "Hello" }] };
+		const refused = (async () => {
+			for await (const _ of session.events(body, {
+				signal: new AbortController().signal,
+				chain: false,
+				beforeSend: () => {
+					throw refusal;
+				},
+				onSend: input => sent.push(input),
+			})) {
+				// Nothing streams for a refused frame.
+			}
+		})();
+
+		expect(await refused.catch(error => error)).toBe(refusal);
+		expect(sent).toEqual([]);
+		expect(f.counts()).toMatchObject({ ws: 0 });
 	});
 
 	it("finishes response.done even when local handling crosses the first-event deadline", async () => {

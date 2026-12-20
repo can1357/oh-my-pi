@@ -652,6 +652,7 @@ export class Agent {
 	#onTurnEnd?: (messages: AgentMessage[], signal?: AbortSignal, context?: AgentTurnEndContext) => Promise<void> | void;
 	#onModelCallSystemPrompt?: (systemPrompt: string[]) => void;
 	#onModelCallDispatch?: () => void;
+	#onModelCallHandoff?: () => void;
 	#beforeModelCall?: AgentBeforeModelCall;
 	#additionalBeforeModelCalls = new Set<AgentBeforeModelCall>();
 	#asideMessageProvider?: (boundary: AsideBoundary) => AsideMessage[] | Promise<AsideMessage[]>;
@@ -1763,9 +1764,14 @@ export class Agent {
 		this.#onModelCallSystemPrompt = fn;
 	}
 
-	/** Called right before each model request is handed to the stream function, once nothing can cancel it. */
+	/** Called once a model request is dispatched: its send admission passed. Never for a send its admission refused. */
 	setOnModelCallDispatch(fn: (() => void) | undefined): void {
 		this.#onModelCallDispatch = fn;
+	}
+
+	/** Called as each model request is handed to the stream function, before its send admission. */
+	setOnModelCallHandoff(fn: (() => void) | undefined): void {
+		this.#onModelCallHandoff = fn;
 	}
 
 	/**
@@ -2462,6 +2468,19 @@ export class Agent {
 		return claim ? [...claim.messages, ...this.#followUpQueue] : this.#followUpQueue;
 	}
 
+	/**
+	 * {@link peekSteeringQueue} without the input a refused request withheld: what a drain would deliver now. A host
+	 * deciding whether queued input starts or extends work reads this; a display may still show the withheld input.
+	 */
+	peekDeliverableSteeringQueue(): readonly AgentMessage[] {
+		return this.#deliverable(this.peekSteeringQueue());
+	}
+
+	/** {@link peekFollowUpQueue} without withheld input; see {@link peekDeliverableSteeringQueue}. */
+	peekDeliverableFollowUpQueue(): readonly AgentMessage[] {
+		return this.#deliverable(this.peekFollowUpQueue());
+	}
+
 	/** Nonblocking snapshot of the latest results, including provisional payloads while transforms are pending. */
 	getPendingToolResults(): readonly ToolResultMessage[] {
 		const results = this.#cursorToolResultDrain?.map(({ toolResult }) => toolResult) ?? [];
@@ -3067,6 +3086,7 @@ export class Agent {
 			intentDescription: this.#intentDescription,
 			pruneToolDescriptions: this.#pruneToolDescriptions,
 			getPruneToolDescriptions: () => this.#pruneToolDescriptions,
+			onModelCallHandoff: () => this.#onModelCallHandoff?.(),
 			onModelCallDispatch: context => {
 				this.#noteDispatchedContext(context);
 				this.#onModelCallDispatch?.();

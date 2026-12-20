@@ -375,8 +375,10 @@ export function withoutDispatchAdmission(fetchImpl: FetchImpl): FetchImpl {
  * send: after the awaited `PI_REQ_DEBUG` recording and the first-use load of
  * the default Anthropic transport, and before dispatch bookkeeping; nothing
  * awaits between it and the send. A thrown refusal prevents that attempt.
- * Other methods (result polls, generation lookups) carry no payload and are
- * not admitted.
+ * Through the delta tunnel it runs again right before each attempt the tunnel
+ * makes within the call (its socket's first send after connecting, a full
+ * resend, the next socket, the HTTP fallback). Other methods (result polls,
+ * generation lookups) carry no payload and are not admitted.
  *
  * Idempotent: the built fetch is stamped and returned as-is on later passes
  * that supply no callback or its own. `streamSimple` re-enters `stream`, and
@@ -438,7 +440,7 @@ export function transportFetchWithRefusal(
 	const tunnel: TunnelFetchModule.TunnelFetchTarget | undefined =
 		deltaTunnel && tunnelUrl ? { url: tunnelUrl, sessionId: deltaTunnel.sessionId } : undefined;
 	// Built on first send and shared by every rebuild of this transport, as the one base they all send through.
-	let tunneled: FetchImpl | undefined;
+	let tunneled: TunnelFetchModule.TunnelFetch | undefined;
 	// The same transport without admissions, built once on first use for traffic that is not a model payload.
 	let unheld: TransportFetch | undefined;
 
@@ -447,6 +449,9 @@ export function transportFetchWithRefusal(
 		onRefusal: ((error: unknown) => void) | undefined,
 		root: RootAdmission | undefined,
 	): TransportFetch => {
+		const admit = (): void => {
+			for (const admission of admissions) admitThrough(root, admission, onRefusal);
+		};
 		const fetch: TransportFetch = async (input, init) => {
 			// A wrapper above the transport (body compression) can still be preparing
 			// when the caller aborts; a fetch that ignores the signal would send anyway.
@@ -466,6 +471,7 @@ export function transportFetchWithRefusal(
 				send = await coworkFetchPromise;
 				signal?.throwIfAborted();
 			}
+			let viaTunnel: TunnelFetchModule.TunnelFetch | undefined;
 			if (tunnel) {
 				if (!tunneled) {
 					// Loaded before admission too, so nothing awaits between the admission and the send.
@@ -474,14 +480,18 @@ export function transportFetchWithRefusal(
 					tunneled ??= tunnelFetch(send, tunnel);
 					signal?.throwIfAborted();
 				}
-				send = tunneled;
+				viaTunnel = tunneled;
 			}
-			if ((init?.method ?? (input instanceof Request ? input.method : "GET")) === "POST") {
-				for (const admit of admissions) admitThrough(root, admit, onRefusal);
+			const post = (init?.method ?? (input instanceof Request ? input.method : "GET")) === "POST";
+			if (post) {
+				admit();
 				recordDispatchOrigin(model, input);
 			}
-			if (!session) return send(input, init);
-			return session.wrapResponse(await send(input, init));
+			// The tunnel awaits its socket before it sends, and may resend or fall back to HTTP within this one send:
+			// each attempt runs the admissions again, right before it goes out.
+			const sent = viaTunnel ? viaTunnel(input, init, post ? admit : undefined) : send(input, init);
+			if (!session) return sent;
+			return session.wrapResponse(await sent);
 		};
 		if (direct?.preconnect) fetch.preconnect = direct.preconnect;
 		fetch[TRANSPORT_FETCH] = {

@@ -98,14 +98,18 @@ export class StandardResponsesWebSocketSession {
 			try {
 				const closedError = this.connection.closedError;
 				if (closedError) throw closedError;
-				options.onSend?.(wireRequest.input);
+				const input = wireRequest.input;
 				for await (const raw of this.connection.streamRequest(
 					{ send: wireRequest },
 					{},
 					options.signal,
 					options.onSseEvent,
 					undefined,
-					options.beforeSend,
+					() => {
+						options.beforeSend?.();
+						// Recorded once the admission accepted the frame: a refused frame sent nothing.
+						options.onSend?.(input);
+					},
 				)) {
 					const event = raw as unknown as ResponseStreamEvent;
 					const anchorError = event.type === "response.failed" ? event.response.error : raw;

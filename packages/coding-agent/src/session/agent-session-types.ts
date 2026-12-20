@@ -490,6 +490,11 @@ export interface AgentSessionConfig {
 	advisorMemoryPrompt?: string;
 	/** @internal Clear generation read before the SDK's first memory instruction read; set by `createAgentSession`. */
 	memoryPublication?: MemoryPublicationStamp;
+	/**
+	 * @internal Digest of the memory block the SDK's first build embeds (`memoryContentDigest`); a persisted head is
+	 * reused only when it embeds the same memory. Set by `createAgentSession`.
+	 */
+	memoryDigest?: string;
 	/** Advisors discovered from WATCHDOG.yml. */
 	advisorConfigs?: AdvisorConfig[];
 	/** Config problems collected during WATCHDOG.yml discovery. */

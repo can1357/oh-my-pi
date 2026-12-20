@@ -59,13 +59,14 @@ import {
 	readToolSupersedeKey,
 } from "@oh-my-pi/pi-agent-core/compaction/pruning";
 import type { ProtectedToolMatcher } from "@oh-my-pi/pi-agent-core/compaction/tool-protection";
-import type {
-	AssistantMessage,
-	CodexCompactionContext,
-	Context,
-	Message,
-	Model,
-	ProviderSessionState,
+import {
+	type AssistantMessage,
+	type CodexCompactionContext,
+	type Context,
+	completeSimple,
+	type Message,
+	type Model,
+	type ProviderSessionState,
 } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { antigravityCliReplayedDigests } from "@oh-my-pi/pi-ai/providers/antigravity-cli";
@@ -4065,12 +4066,15 @@ export class SessionMaintenance {
 
 	/**
 	 * Query text of the user submission the loop delivers after this turn ({@link queuedSubmissionQuery}): the
-	 * queued steering, or at a stop boundary the follow-ups when no steering waits.
+	 * deliverable queued steering, or at a stop boundary the deliverable follow-ups when no steering waits. Input a
+	 * refused request withheld goes out with no run of this one, so it starts no pass.
 	 */
 	#queuedSubmissionQuery(context: AgentTurnEndContext | undefined): string | undefined {
 		const agent = this.#host.agent;
-		const steering = agent.peekSteeringQueue();
-		return queuedSubmissionQuery(steering.length > 0 || context?.willContinue ? steering : agent.peekFollowUpQueue());
+		const steering = agent.peekDeliverableSteeringQueue();
+		return queuedSubmissionQuery(
+			steering.length > 0 || context?.willContinue ? steering : agent.peekDeliverableFollowUpQueue(),
+		);
 	}
 
 	#replaceActiveMessages(activeMessages: AgentMessage[]): void {

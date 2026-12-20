@@ -1414,9 +1414,11 @@ function injectExecutionAdditionalContext(
 	return contextMessage;
 }
 
+/** The refusal as an `Error`; one `String()` rejects reads as a refusal that keeps the value, not a generic throw. */
 function refusalDiscardError(value: unknown): Error {
+	if (value instanceof Error) return value;
 	try {
-		return toError(value);
+		return new Error(String(value));
 	} catch {
 		return new Error("Request refused", { cause: value });
 	}
@@ -2707,7 +2709,15 @@ async function streamAssistantResponse(
 			}
 			onProviderStart?.();
 			owner.complete();
-			config.onModelCallDispatch?.(llmContext);
+			// The request is dispatched once its admission passed: a send refused there dispatched nothing. A stream
+			// function that runs no admission dispatches with its first event, unless a refusal came first.
+			let dispatchNoted = false;
+			const noteDispatch = (): void => {
+				if (dispatchNoted || record.refusal) return;
+				dispatchNoted = true;
+				config.onModelCallDispatch?.(llmContext);
+			};
+			config.onModelCallHandoff?.();
 			let response = await streamFunction(model, llmContext, {
 				...config,
 				apiKey,
@@ -2721,6 +2731,10 @@ async function streamAssistantResponse(
 				signal: finalRequestSignal,
 				onResponse: captureOnResponse,
 				onDispatchRefusal: record.refuse,
+				beforeDispatch: () => {
+					config.beforeDispatch?.();
+					noteDispatch();
+				},
 				cursorOnToolResult: collectCursorToolResult,
 				liveSteering: providerCall.liveSteering,
 			});
@@ -2831,6 +2845,7 @@ async function streamAssistantResponse(
 					}
 
 					const event = next.value;
+					noteDispatch();
 					if (event.type === "done" || event.type === "error") {
 						const result = await response.result();
 						const streamedContent = turnSnapshot?.content;

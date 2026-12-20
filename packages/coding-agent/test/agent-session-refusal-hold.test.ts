@@ -13,6 +13,7 @@ import type {
 	Context,
 	ImageContent,
 	LiveSteerClaim,
+	Model,
 	SimpleStreamOptions,
 	ToolCall,
 } from "@oh-my-pi/pi-ai";
@@ -25,17 +26,18 @@ import { MEMORY_RECALL_CHANGES_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/me
 import { ULTRATHINK_NOTICE } from "@oh-my-pi/pi-coding-agent/modes/magic-keywords";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { convertToLlm, USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
+import * as preciseStopClassifier from "@oh-my-pi/pi-coding-agent/session/precise-stop-classifier";
 import { SessionMaintenance } from "@oh-my-pi/pi-coding-agent/session/session-maintenance";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { SessionMemory } from "@oh-my-pi/pi-coding-agent/session/session-memory";
 import { SessionTools } from "@oh-my-pi/pi-coding-agent/session/session-tools";
 import { cfgSessionMaxCost } from "@oh-my-pi/pi-coding-agent/session/settings";
 import { TurnRecovery } from "@oh-my-pi/pi-coding-agent/session/turn-recovery";
+import * as unexpectedStopClassifier from "@oh-my-pi/pi-coding-agent/session/unexpected-stop-classifier";
 import { TodoTool } from "@oh-my-pi/pi-coding-agent/tools";
 import type { ToolCommandState } from "@oh-my-pi/pi-coding-agent/tools/tool-commands";
 import * as imageLoading from "@oh-my-pi/pi-coding-agent/utils/image-loading";
 import { tagImageAttachmentSource } from "@oh-my-pi/pi-coding-agent/utils/image-source";
-import { createPrefixBindingModel } from "./helpers/Ucodingagen19";
 import { hold, requestsCarrying } from "./helpers/queued-message-fixtures";
 import { turn as fallbackTurn, MINI, SONNET, sel, useRetryFallbackHarness } from "./helpers/retry-fallback-harness";
 import {
@@ -98,6 +100,7 @@ afterEach(async () => {
 });
 
 interface ProviderCall {
+	model: Model;
 	context: Context;
 	options?: SimpleStreamOptions;
 }
@@ -200,18 +203,18 @@ class Provider {
 		this.#turns = turns;
 	}
 
-	readonly stream: StreamFn = (_model, context, options) => {
+	readonly stream: StreamFn = (model, context, options) => {
 		const turn = this.#turns[Math.min(this.requests.length, this.#turns.length - 1)]!;
 		this.requests.push(context);
 		const stream = new AssistantMessageEventStream();
-		queueMicrotask(() => void turn(stream, { context, options }));
+		queueMicrotask(() => void turn(stream, { model, context, options }));
 		return stream;
 	};
 
-	readonly side: StreamFn = (_model, context) => {
+	readonly side: StreamFn = (model, context) => {
 		this.sideRequests.push(context);
 		const stream = new AssistantMessageEventStream();
-		queueMicrotask(() => answer(stream, { context }));
+		queueMicrotask(() => answer(stream, { model, context }));
 		return stream;
 	};
 }
@@ -2572,6 +2575,88 @@ describe("runs of the session's own input", () => {
 	);
 });
 
+describe("precise mode under a standing hold", () => {
+	const OWN_RUN = "Request an extension relayed for an outside caller while the hold stands";
+	const PREDICTION = "Now fix the sibling call site too";
+	const CONTINUE: preciseStopClassifier.PreciseStopVerdict = {
+		shouldContinue: true,
+		scores: {
+			cornerCut: 0.94,
+			anomaly: 0.1,
+			measure: 0.1,
+			predClosesGap: 0.96,
+			readonlyOrClosing: 0.08,
+			optionalOrUnrelated: 0.12,
+			hasSideEffect: 0.05,
+			inventsUserReport: 0.06,
+			makesUserDecision: 0.22,
+			changesUserResources: 0.12,
+			authorizesVcsWrite: 0.08,
+		},
+	};
+
+	/** A refused run with input held behind it, precise mode on, and an own run that then stops. */
+	async function ownRunStops(prepare?: (h: Harness) => void): Promise<{ h: Harness; from: number }> {
+		vi.spyOn(unexpectedStopClassifier, "classifyUnexpectedStop").mockResolvedValue(false);
+		const h = startSession([refuse, answer]);
+		h.s.setPreciseModeState({ enabled: true });
+		await refusedRun(h);
+		await holdInput(h.s);
+		prepare?.(h);
+		const from = h.provider.requests.length;
+		await h.s.sendUserMessage(OWN_RUN, PERSON);
+		await h.s.waitForIdle();
+		return { h, from };
+	}
+
+	/** Only the own run's request went out; the held input waits for the explicit request, which carries it once. */
+	async function expectHeldUntilExplicit(h: Harness, from: number): Promise<void> {
+		expect(h.provider.requests).toHaveLength(from + 1);
+		expect(occurrences(h.provider.requests[from], OWN_RUN)).toBe(1);
+		expectCarriesNone(h.provider.requests.slice(from), HELD);
+		await explicit(h.s, NEXT);
+		expect(behind(h.provider.requests.at(-1), NEXT, HELD).counts).toEqual([1, 1, 1, 1]);
+	}
+
+	// Failure mode: an own run's stop starts precise mode's prediction turn, an automatic side call, while the hold
+	// stands, so the model reads the conversation before the person's explicit request; or held input keeps precise
+	// mode from judging the stop at all.
+	it("refuses the prediction turn of an own run's stop", async () => {
+		const judge = vi.spyOn(preciseStopClassifier, "classifyPreciseStop");
+		const predictions: Promise<unknown>[] = [];
+		const { h, from } = await ownRunStops(h => {
+			const run = h.s.runEphemeralTurn.bind(h.s);
+			vi.spyOn(h.s, "runEphemeralTurn").mockImplementation(args => {
+				const prediction = run(args);
+				predictions.push(prediction);
+				return prediction;
+			});
+		});
+
+		expect(predictions).toHaveLength(1);
+		await expect(predictions[0]).rejects.toThrow("waits for an explicit request");
+		expect(h.provider.sideRequests).toHaveLength(0);
+		expect(judge).not.toHaveBeenCalled();
+		await expectHeldUntilExplicit(h, from);
+	});
+
+	// Failure mode: precise mode's continuation, automatic work, starts while the hold stands once its prediction and
+	// judge ask for one, sending a turn before the person's explicit request.
+	it("starts no continuation for an own run's stop, even when its judge asks for one", async () => {
+		const { h, from } = await ownRunStops(h => {
+			vi.spyOn(h.s, "runEphemeralTurn").mockResolvedValue({
+				replyText: PREDICTION,
+				assistantMessage: text(PREDICTION),
+				messages: [],
+			});
+			vi.spyOn(preciseStopClassifier, "classifyPreciseStop").mockResolvedValue(CONTINUE);
+		});
+
+		expect(preciseStopClassifier.classifyPreciseStop).toHaveBeenCalledTimes(1);
+		await expectHeldUntilExplicit(h, from);
+	});
+});
+
 describe("request settlement and provider history", () => {
 	/** Pauses the next fallback restoration, a scheduled continue's first await, until `release()`. */
 	function gateContinueSetup() {
@@ -3262,18 +3347,37 @@ describe("request settlement and provider history", () => {
 });
 
 describe("pending notices", () => {
-	const ROSTER_NOTICE = "Now available: bash.";
+	const ROSTER_NOTICE = "Enabled, callable once the next context refresh declares them: bash.";
 	const MCP_INSTRUCTIONS = "Read the docs server's index before searching it";
 	/** The notice's heading: unlike the instructions, which its details repeat, it occurs once per recorded notice. */
 	const MCP_NOTICE = "MCP server instructions changed.";
 	const MOUNT_NOTICE = "Tool command inventory changed.";
+	const OPENING = "Opening request the person typed";
 
-	/** A session on a prefix-bound model, so a roster change waits as a pending notice instead of a prompt rebuild. */
+	/**
+	 * Answers as the requested model with a prompt-cache write, so that model's cache is warm afterwards: a head
+	 * change is held for the warm cache and waits as a pending notice instead of folding into the next request.
+	 */
+	const cachedAnswer: Turn = (stream, { model }) => {
+		const message: AssistantMessage = {
+			...text("ok"),
+			api: model.api,
+			provider: model.provider,
+			model: model.id,
+			usage: { ...ZERO_USAGE, input: 10, cacheWrite: 100, totalTokens: 110 },
+		};
+		stream.push({ type: "start", partial: message });
+		stream.push({ type: "done", reason: "stop", message });
+	};
+
+	/**
+	 * A session on the harness model, whose provider carries no tool change after the cached prefix, so a roster change
+	 * held for its warm cache waits as a pending notice.
+	 */
 	function startRosterSession(turns: Turn[]): Harness {
 		const read: AgentTool = { ...probeTool, name: "read", label: "read", description: "read" };
 		const bash: AgentTool = { ...probeTool, name: "bash", label: "bash", description: "bash" };
 		return startSession(turns, {
-			model: createPrefixBindingModel(),
 			tools: [read],
 			config: {
 				toolRegistry: new Map([
@@ -3357,7 +3461,10 @@ describe("pending notices", () => {
 			start: async ([first, ...rest]) => {
 				const started = Promise.withResolvers<void>();
 				const proceed = Promise.withResolvers<void>();
-				const h = startMountSession([streamThen(started, proceed.promise, first!), ...rest]);
+				// A mount that arrives before the session's first reply settles is startup state and folds into the next
+				// request, so this one arrives during a later request, while the reply that writes the cache is pending.
+				const h = startMountSession([first!, streamThen(started, proceed.promise, first!), ...rest]);
+				await explicit(h.s, OPENING);
 				const prompting = h.s.prompt(EARLIER, PERSON);
 				await started.promise;
 				await h.s.refreshMCPTools([SEARCH]);
@@ -3397,7 +3504,7 @@ describe("pending notices", () => {
 		"puts $notice back after $end and sends it once with the next request",
 		async row => {
 			const gate = hold();
-			const h = await row.start([answer, row.turn(gate), answer]);
+			const h = await row.start([cachedAnswer, row.turn(gate), answer]);
 			await row.settle(h, gate);
 			const from = h.provider.requests.length;
 

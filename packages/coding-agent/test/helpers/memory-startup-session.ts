@@ -11,7 +11,7 @@ export function memoryStartupSession(
 		isStreaming: false,
 		runToolRegistryMutation: <T>(mutation: () => Promise<T>) => mutation(),
 		promptUnanswered: options.unanswered ?? (() => true),
-		refreshBaseSystemPrompt: async (commitIf?: () => boolean, refresh?: { onPublished?: () => void }) => {
+		proposeHeadRefresh: async (commitIf?: () => boolean, refresh?: { onPublished?: () => void }) => {
 			options.onRebuild?.();
 			if (options.publishes !== false && commitIf?.() !== false) refresh?.onPublished?.();
 		},

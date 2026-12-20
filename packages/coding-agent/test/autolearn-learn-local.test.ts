@@ -279,7 +279,7 @@ describe("learned-lesson read-back", () => {
 		});
 		let clearing: Promise<void> | undefined;
 		let render: string | undefined;
-		session.refreshBaseSystemPrompt = async (commitIf, options) => {
+		session.proposeHeadRefresh = async (commitIf, options) => {
 			clearing = localBackend.clear(agentDir, cwd, session as unknown as AgentSession);
 			render = await prompt(session);
 			if (commitIf?.() !== false) options?.onPublished?.();

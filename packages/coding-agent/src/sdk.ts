@@ -209,7 +209,7 @@ import { scopeMCPManager } from "./mcp/server-scope";
 import { MCP_CONNECTION_STATUS_EVENT_CHANNEL, type McpConnectionStatusEvent } from "./mcp/startup-events";
 import { resolveMCPToolAlias } from "./mcp/tool-bridge";
 import { createSessionMemoryRuntimeContext, resolveMemoryBackend } from "./memory-backend";
-import { isPublishedMemoryCurrent, memoryPublicationStamp } from "./memory-backend/publication";
+import { isPublishedMemoryCurrent, memoryContentDigest, memoryPublicationStamp } from "./memory-backend/publication";
 import { cfgMemoryBackend } from "./memory-backend/settings";
 import { MEMORY_BACKEND_TOOL_NAMES } from "./memory-backend/tool-names";
 import type { MnemopiSessionStateApi } from "./mnemopi/state";
@@ -4979,6 +4979,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					? formatAdvisorMemoryPrompt(memoryInstructions)
 					: undefined,
 				stamp: memoryStamp,
+				digest: memoryContentDigest(memoryInstructions),
 			};
 			const inlineToolDescriptors = resolveInlineToolDescriptors();
 			// A fixed string or array in systemPrompt replaces all generated blocks.
@@ -5806,9 +5807,10 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				);
 				const merged: SimpleStreamOptions = {
 					...prepared,
+					// The memory check admits first: the loop's admission marks the request dispatched once it passes.
 					beforeDispatch: () => {
-						prepared.beforeDispatch?.();
 						memoryReady();
+						prepared.beforeDispatch?.();
 					},
 				};
 				// The provider calls `onPayload` as it sends, past any wait for an in-flight
@@ -6208,6 +6210,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			advisorContextPrompt,
 			advisorMemoryPrompt: advisorMemory?.prompt,
 			memoryPublication: advisorMemory?.stamp,
+			memoryDigest: advisorMemory?.digest,
 			advisorSharedInstructions: discoveredAdvisors.sharedInstructions,
 			advisorSharedMaxNotesPerUpdate: discoveredAdvisors.sharedMaxNotesPerUpdate,
 			advisorConfigs: discoveredAdvisors.advisors,

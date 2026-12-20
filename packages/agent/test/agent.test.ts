@@ -1879,4 +1879,29 @@ describe("Agent late tool results", () => {
 		expect(second.slice(0, first.length)).toEqual(first);
 		expect(second.slice(first.length).join("\n")).toContain("real output");
 	});
+
+	// Failure mode: a send its admission refused still reports a dispatch, so the host marks a head sent and the
+	// request's unanswered calls late though nothing went out.
+	it("reports a model call dispatched only once its admission passed", async () => {
+		const refusal = new Error("memory withdrawn before the send");
+		let refuse = true;
+		const agent = scriptedAgent((stream, options) => {
+			if (refuse) {
+				options?.onDispatchRefusal?.(refusal);
+				stream.fail(refusal);
+				return;
+			}
+			options?.beforeDispatch?.();
+			finish(stream, createAssistantMessage([{ type: "text", text: "sent" }]));
+		});
+		const dispatched = vi.fn();
+		agent.setOnModelCallDispatch(dispatched);
+
+		await agent.prompt("refused request");
+		expect(dispatched).not.toHaveBeenCalled();
+
+		refuse = false;
+		await agent.prompt("admitted request");
+		expect(dispatched).toHaveBeenCalledTimes(1);
+	});
 });

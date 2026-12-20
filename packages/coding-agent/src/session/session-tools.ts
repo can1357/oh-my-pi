@@ -55,6 +55,7 @@ import { resolveMemoryBackend } from "../memory-backend/resolve";
 import {
 	type AdvisorMemoryBuild,
 	isPublishedMemoryCurrent,
+	memoryContentDigest,
 	type MemoryPublicationStamp,
 	memoryPublicationStamp,
 } from "../memory-backend/publication";
@@ -292,6 +293,8 @@ interface SessionToolsOptions {
 	setActiveToolNames?: (names: Iterable<string>) => void;
 	baseSystemPrompt: string[];
 	memoryPublication?: MemoryPublicationStamp;
+	/** {@link memoryContentDigest} of the memory block `baseSystemPrompt` embeds. */
+	memoryDigest?: string;
 	systemPromptSources?: SystemPromptSources;
 	/** The head a resumed transcript was last sent with, kept while its cache may still be warm. */
 	restoredHead?: PersistedHead;
@@ -557,6 +560,8 @@ interface CommittedHead {
 	readonly foldedAtSeq: number;
 	/** Whether a request has sent this head; until then replacing it changes no sent bytes. */
 	readonly sent: boolean;
+	/** {@link memoryContentDigest} of the memory its prompt embeds; made current again only while that is published. */
+	readonly memoryDigest: string;
 	readonly promptHash: string;
 	readonly toolsHash: string;
 }
@@ -591,6 +596,11 @@ export interface PersistedHeadData {
 	 * still tells the model about a schema that changed under the same name. Absent in older entries.
 	 */
 	readonly parameterHashes?: Readonly<Record<string, string>>;
+	/**
+	 * {@link memoryContentDigest} of the memory its prompt embeds. A head is adopted again, in any process, only while
+	 * that is the memory published now; one with other memory, or without a digest (older entries), is rendered anew.
+	 */
+	readonly memoryDigest?: string;
 }
 
 /** A {@link PersistedHeadData} as read back, with its {@link headHashes} (computed on read, not stored). */
@@ -613,6 +623,7 @@ export function persistedHeadOf(data: unknown): PersistedHead | undefined {
 		}
 	}
 	const version = typeof data.version === "string" ? data.version : undefined;
+	const memoryDigest = typeof data.memoryDigest === "string" ? data.memoryDigest : undefined;
 	const wire = data.wire;
 	if (wire === undefined) {
 		return {
@@ -621,6 +632,7 @@ export function persistedHeadOf(data: unknown): PersistedHead | undefined {
 			systemPrompt,
 			wire: undefined,
 			parameterHashes,
+			memoryDigest,
 			...headHashes(systemPrompt, undefined),
 		};
 	}
@@ -642,6 +654,7 @@ export function persistedHeadOf(data: unknown): PersistedHead | undefined {
 		systemPrompt,
 		wire: restored,
 		parameterHashes,
+		memoryDigest,
 		...headHashes(systemPrompt, restored),
 	};
 }
@@ -662,6 +675,8 @@ export interface HeadFold {
 	readonly toolsHash: string;
 	/** See {@link PersistedHeadData.parameterHashes}. */
 	readonly parameterHashes?: Readonly<Record<string, string>>;
+	/** See {@link PersistedHeadData.memoryDigest}. */
+	readonly memoryDigest?: string;
 	/** Whether the head's bytes differ from the head it replaced for the same model. */
 	readonly changed: boolean;
 	readonly cause: string;
@@ -750,6 +765,8 @@ export class SessionTools {
 	#runtimeSelectedToolNames: ReadonlySet<string> | undefined;
 	#baseSystemPrompt: string[];
 	#memoryPublication: MemoryPublicationStamp;
+	/** {@link memoryContentDigest} of the memory the published base prompt embeds. */
+	#memoryDigest: string;
 	#systemPromptSources: SystemPromptSources | undefined;
 	/**
 	 * Per-turn system prompt returned by a `before_agent_start` extension hook
@@ -883,6 +900,7 @@ export class SessionTools {
 		this.#setActiveToolNames = options.setActiveToolNames;
 		this.#baseSystemPrompt = options.baseSystemPrompt;
 		this.#memoryPublication = options.memoryPublication ?? { generation: 0 };
+		this.#memoryDigest = options.memoryDigest ?? memoryContentDigest(undefined);
 		this.#systemPromptSources = options.systemPromptSources;
 		this.#skills = options.skills ?? [];
 		this.#promptSkills = this.#skills;
@@ -910,7 +928,7 @@ export class SessionTools {
 		this.#restartSeq = host.forcedSeq();
 		const restored = options.restoredHead;
 		const model = host.model();
-		if (restored && model && restored.modelKey === wireModelKey(model)) {
+		if (restored && model && restored.modelKey === wireModelKey(model) && this.#persistedHeadCurrent(restored)) {
 			// A resumed transcript was sent with this head: keep its bytes, and let the first
 			// allowed fold absorb whatever the fresh startup render changed.
 			this.#adoptPersistedHead(restored);
@@ -962,6 +980,11 @@ export class SessionTools {
 		return this.#memoryPublication;
 	}
 
+	/** @internal {@link memoryContentDigest} of the memory the base prompt embeds. */
+	get memoryDigest(): string {
+		return this.#memoryDigest;
+	}
+
 	/** @internal An installed override must belong to the same live memory generation as the canonical base. */
 	get requestMemoryPublication(): MemoryPublicationStamp | undefined {
 		if (
@@ -982,10 +1005,12 @@ export class SessionTools {
 		prompt: string[],
 		sources: SystemPromptSources | undefined,
 		memoryPublication = this.#memoryPublication,
+		memoryDigest = this.#memoryDigest,
 	): void {
 		this.#baseSystemPrompt = prompt;
 		this.#systemPromptSources = sources;
 		this.#memoryPublication = memoryPublication;
+		this.#memoryDigest = memoryDigest;
 	}
 
 	/** Sources committed with the base prompt; appended blocks (memory promotion) keep them valid. */
@@ -1055,9 +1080,11 @@ export class SessionTools {
 		return true;
 	}
 
-	/** Publishes a committed render's memory: its stamp, and the advisor memory it carried. */
+	/** Publishes a committed render's memory: its stamp, its digest, and the advisor memory it carried. */
 	#publishMemory(stamp: MemoryPublicationStamp, advisorMemory: AdvisorMemoryBuild | undefined): void {
 		this.#memoryPublication = stamp;
+		// A renderer that reports no memory embeds none.
+		this.#memoryDigest = advisorMemory?.digest ?? memoryContentDigest(undefined);
 		if (advisorMemory) this.#host.setAdvisorMemoryPrompt?.(advisorMemory.prompt);
 	}
 
@@ -2131,10 +2158,17 @@ export class SessionTools {
 		const head = this.#heads.get(key);
 		if (key !== this.#headModelKey) {
 			// A model change not yet reconciled (a model-dependent tool reconciling first): the incoming
-			// model's kept head decides, so a still-warm one is not overwritten.
-			if (head) return this.#host.headFoldAllowed(key, head.foldedAtSeq);
+			// model's kept head decides, so a still-warm one is not overwritten. One embedding memory other
+			// than the published memory is never made current again, so holding the change keeps nothing warm.
+			if (head) {
+				return head.memoryDigest !== this.#memoryDigest || this.#host.headFoldAllowed(key, head.foldedAtSeq);
+			}
 			const persisted = this.#host.persistedHead(model);
-			return !persisted || this.#host.headFoldAllowed(key, this.#persistedFoldedAtSeq(persisted));
+			return (
+				!persisted ||
+				!this.#persistedHeadCurrent(persisted) ||
+				this.#host.headFoldAllowed(key, this.#persistedFoldedAtSeq(persisted))
+			);
 		}
 		// A head no request has sent can be replaced for free.
 		return !head || !this.#headSent(head) || this.#host.headFoldAllowed(key, head.foldedAtSeq);
@@ -2248,18 +2282,24 @@ export class SessionTools {
 			promptHash,
 			toolsHash,
 			parameterHashes: Object.fromEntries(parameterHashes),
+			memoryDigest: head.memoryDigest,
 		};
 	}
 
 	/**
 	 * Stores the committed fields as the current model's head; `sent` when its bytes are already on the
-	 * wire. `restored` is a head the branch persisted earlier: its fold sequence and declared schemas.
+	 * wire. `restored` is a head the branch persisted earlier: its fold sequence, declared schemas and the
+	 * digest of the memory it embeds.
 	 */
 	#recordCommittedHead(
 		wire: WireTools | undefined,
 		activeToolNames: readonly string[],
 		sent: boolean,
-		restored?: { foldedAtSeq: number; parameterHashes: Readonly<Record<string, string>> | undefined },
+		restored?: {
+			foldedAtSeq: number;
+			parameterHashes: Readonly<Record<string, string>> | undefined;
+			memoryDigest: string;
+		},
 	): CommittedHead | undefined {
 		const model = this.#host.model();
 		if (!model) return undefined;
@@ -2280,6 +2320,7 @@ export class SessionTools {
 				: this.#liveParameterHashes(),
 			foldedAtSeq: restored?.foldedAtSeq ?? this.#host.forcedSeq(),
 			sent,
+			memoryDigest: restored?.memoryDigest ?? this.#memoryDigest,
 			...headHashes(this.#baseSystemPrompt, wire),
 		};
 		this.#heads.set(head.modelKey, head);
@@ -2292,6 +2333,7 @@ export class SessionTools {
 	/**
 	 * Makes a head the branch persisted for the current model its committed head, bytes unchanged:
 	 * the transcript was sent with it, and the first allowed fold absorbs whatever live state changed.
+	 * Only for a head that embeds the published memory ({@link #persistedHeadCurrent}).
 	 */
 	#adoptPersistedHead(restored: PersistedHead): void {
 		this.#baseSystemPrompt = restored.systemPrompt;
@@ -2301,9 +2343,21 @@ export class SessionTools {
 			restored.wire,
 			restored.wire?.tools.map(tool => tool.name) ?? this.getActiveToolNames(),
 			true,
-			{ foldedAtSeq: this.#persistedFoldedAtSeq(restored), parameterHashes: restored.parameterHashes },
+			{
+				foldedAtSeq: this.#persistedFoldedAtSeq(restored),
+				parameterHashes: restored.parameterHashes,
+				memoryDigest: this.#memoryDigest,
+			},
 		);
 		this.#headDrift = true;
+	}
+
+	/**
+	 * Whether a persisted head embeds the memory published now. Adopting any other would serve memory a clear
+	 * withdrew (or another process changed) while the publication reads current, so that head is rendered anew.
+	 */
+	#persistedHeadCurrent(persisted: PersistedHead): boolean {
+		return persisted.memoryDigest === this.#memoryDigest;
 	}
 
 	/**
@@ -2401,6 +2455,7 @@ export class SessionTools {
 			promptHash,
 			toolsHash,
 			parameterHashes: Object.fromEntries(parameterHashes),
+			memoryDigest: head.memoryDigest,
 		};
 	}
 
@@ -2449,14 +2504,15 @@ export class SessionTools {
 	/**
 	 * Forgets every model's head after the transcript changed underneath (new session, reset,
 	 * switch, branch move): heads describe what a transcript was sent with. `restored` is the new
-	 * transcript's persisted head for the current model; it stays committed until a fold is allowed.
+	 * transcript's persisted head for the current model; it stays committed until a fold is allowed,
+	 * when it embeds the published memory, else the next reconcile renders the head anew.
 	 */
 	restartHeads(restored: PersistedHead | undefined): void {
 		this.#heads.clear();
 		this.#headDrift = true;
 		this.#restartSeq = this.#host.forcedSeq();
 		const model = this.#host.model();
-		if (!restored || !model || restored.modelKey !== wireModelKey(model)) {
+		if (!restored || !model || restored.modelKey !== wireModelKey(model) || !this.#persistedHeadCurrent(restored)) {
 			this.#headModelKey = undefined;
 			return;
 		}
@@ -2465,21 +2521,25 @@ export class SessionTools {
 
 	/**
 	 * Makes the current model's head current after a model change: its own head when one is kept
-	 * (folded in this process, else persisted on the branch before a resume) and still warm, so a
-	 * round trip back to it reads its cache; otherwise the next reconcile folds one for it (first
-	 * use, cold cache, or a forced event since its fold).
+	 * (folded in this process, else persisted on the branch before a resume), still warm, and embedding
+	 * the published memory, so a round trip back to it reads its cache; otherwise the next reconcile
+	 * folds one for it (first use, cold cache, a forced event, or memory changed since).
 	 */
 	#switchHead(model: Model): void {
 		const key = wireModelKey(model);
 		const kept = this.#heads.get(key);
 		if (kept) {
-			if (!this.#host.headFoldAllowed(key, kept.foldedAtSeq)) {
+			if (kept.memoryDigest === this.#memoryDigest && !this.#host.headFoldAllowed(key, kept.foldedAtSeq)) {
 				this.#restoreCommittedHead(kept);
 				return;
 			}
 		} else {
 			const persisted = this.#host.persistedHead(model);
-			if (persisted && !this.#host.headFoldAllowed(key, this.#persistedFoldedAtSeq(persisted))) {
+			if (
+				persisted &&
+				this.#persistedHeadCurrent(persisted) &&
+				!this.#host.headFoldAllowed(key, this.#persistedFoldedAtSeq(persisted))
+			) {
 				this.#adoptPersistedHead(persisted);
 				return;
 			}
@@ -3538,6 +3598,8 @@ export class SessionTools {
 					const currentBase = this.#baseSystemPrompt;
 					this.#host.captureMemoryPromotionSnapshot(currentBase);
 					this.#baseSystemPrompt = currentBase === preparedBase ? stablePrompt : [...currentBase, injected];
+					// The promoted recall is memory the head embeds too: its digest names both blocks.
+					this.#memoryDigest = memoryContentDigest(JSON.stringify([this.#memoryDigest, injected]));
 					this.#commitHead(undefined, "memory");
 					return true;
 				},

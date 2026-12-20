@@ -7,9 +7,12 @@ import {
 	resolveAwsCredentials,
 	tokenizeCredentialProcessCommand,
 } from "@oh-my-pi/pi-ai/providers/aws-credentials";
+import { createAwsAuthenticatedFetch } from "@oh-my-pi/pi-ai/providers/aws-fetch";
 import type { FetchImpl } from "@oh-my-pi/pi-ai/types";
+import { transportFetch } from "@oh-my-pi/pi-ai/utils/transport-fetch";
 import { removeWithRetries } from "../../utils/src/temp";
 import { waitForDelayOrAbort } from "./helpers";
+import { modelFixture } from "./helpers/uai9";
 
 const ENV_KEYS = [
 	"AWS_ACCESS_KEY_ID",
@@ -243,6 +246,38 @@ describe("resolveAwsCredentials", () => {
 			else await expect(pending).rejects.toThrow(/missing or invalid Expiration/);
 		},
 	);
+
+	// Failure mode: a signed Bedrock request's dispatch admission runs at its web identity exchange too, refusing or
+	// billing a credential lookup as a model payload.
+	test("leaves a signed request's web identity exchange outside its dispatch admission", async () => {
+		Bun.env.AWS_WEB_IDENTITY_TOKEN_FILE = await writeFixture("identity", "signed-identity-token\n");
+		Bun.env.AWS_ROLE_ARN = "arn:aws:iam::123456789012:role/test-role";
+		const sent: string[] = [];
+		const send: FetchImpl = async input => {
+			const url = String(input instanceof Request ? input.url : input);
+			sent.push(url);
+			return url.startsWith("https://sts.")
+				? stsResponse("AssumeRoleWithWebIdentity", "AKIAWEB")
+				: Response.json({});
+		};
+		const model = modelFixture({
+			id: "mantle-admission",
+			api: "openai-responses",
+			provider: "bedrock-mantle",
+			baseUrl: "https://bedrock-mantle.us-east-1.api.aws/v1",
+		});
+		const admitted: string[] = [];
+		const transport = transportFetch(model, send, () => {
+			admitted.push(sent.at(-1) ?? "before any send");
+		});
+		const signed = createAwsAuthenticatedFetch({ service: "bedrock-mantle", region: "us-east-1", fetch: transport });
+		const target = "https://bedrock-mantle.us-east-1.api.aws/v1/responses";
+
+		await signed(target, { method: "POST", body: "{}", headers: { "content-type": "application/json" } });
+
+		expect(sent).toEqual(["https://sts.us-east-1.amazonaws.com/", target]);
+		expect(admitted).toEqual(["https://sts.us-east-1.amazonaws.com/"]);
+	});
 
 	test("chains role_arn + source_profile through web identity then AssumeRole", async () => {
 		const tokenPath = path.join(tmp, "sa-token");

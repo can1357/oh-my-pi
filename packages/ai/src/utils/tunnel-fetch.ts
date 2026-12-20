@@ -26,6 +26,19 @@ const TEXT_ENCODER = new TextEncoder();
 
 const processSessions = new DeltaTunnelSessions();
 
+/**
+ * A {@link FetchImpl} that takes the send's admission: `admit` runs again right before each attempt the call makes, its
+ * socket's first send, a full resend, a send on the next socket and the HTTP fallback, and a throw ends the call with
+ * nothing more sent.
+ */
+export type TunnelFetch = ((
+	input: string | URL | Request,
+	init?: RequestInit,
+	admit?: () => void,
+) => Promise<Response>) & {
+	preconnect?: FetchImpl["preconnect"];
+};
+
 /** Where a wrapped fetch tunnels to. */
 export interface TunnelFetchTarget {
 	/** The tunnel route (`https://host/v1/tunnel`); only POSTs to its origin ride it. */
@@ -53,13 +66,13 @@ export function tunnelFetch(
 	base: FetchImpl,
 	target: TunnelFetchTarget,
 	sessions: DeltaTunnelSessions = processSessions,
-): FetchImpl {
+): TunnelFetch {
 	if (!tunnelZstdSupported()) return base;
 	const tunnelUrl = new URL(target.url);
 	const socketUrl = toWebSocketUrl(tunnelUrl.href);
 	// A `REQ` names its route as the server sees it, after a proxy in front strips the mount.
 	const mount = tunnelUrl.pathname.endsWith(TUNNEL_ROUTE) ? tunnelUrl.pathname.slice(0, -TUNNEL_ROUTE.length) : "";
-	const fetch: FetchImpl = async (input, init) => {
+	const fetch: TunnelFetch = async (input, init, admit) => {
 		if (input instanceof Request || init?.method !== "POST" || (init !== undefined && "tls" in init)) {
 			return base(input, init);
 		}
@@ -99,8 +112,12 @@ export function tunnelFetch(
 			headers: turnHeaders,
 			body,
 			signal: init.signal ?? undefined,
+			admit,
 		});
-		if (!response) return base(input, init);
+		if (!response) {
+			admit?.();
+			return base(input, init);
+		}
 		const bodiless = response.status === 204 || response.status === 205 || response.status === 304;
 		// The turn still ends with RES_END; reading it out frees the socket without a CANCEL.
 		if (bodiless) void new Response(response.body).arrayBuffer().catch(() => {});

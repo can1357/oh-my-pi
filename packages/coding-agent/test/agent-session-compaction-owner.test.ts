@@ -54,6 +54,8 @@ class Provider {
 	readonly sideStarts: SideStart[] = [];
 	readonly events: ProviderEvent[] = [];
 	refuseNext = false;
+	/** The next request starts its stream, resolves this, and ends only when its run is aborted. */
+	streamUntilAbortedNext: PromiseWithResolvers<void> | undefined;
 	readonly #ownStop: OwnStop;
 	#ownAnswered = false;
 	#liveRuns = 0;
@@ -77,11 +79,24 @@ class Provider {
 		this.requests.push(input);
 		const refused = this.refuseNext;
 		this.refuseNext = false;
+		const streaming = this.streamUntilAbortedNext;
+		this.streamUntilAbortedNext = undefined;
 		const stream = new AssistantMessageEventStream();
 		queueMicrotask(() => {
 			if (refused) {
 				options?.onDispatchRefusal?.(REFUSAL);
 				stream.fail(REFUSAL);
+				return;
+			}
+			if (streaming) {
+				const message = reply(model);
+				stream.push({ type: "start", partial: message });
+				options?.signal?.addEventListener(
+					"abort",
+					() => stream.push({ type: "error", reason: "aborted", error: { ...message, stopReason: "aborted" } }),
+					{ once: true },
+				);
+				streaming.resolve();
 				return;
 			}
 			const own = !this.#ownAnswered && input.includes(OWN);
@@ -324,11 +339,15 @@ describe("compaction ownership under a standing refusal hold", () => {
 			});
 			if (point === "memory") {
 				const original = SessionMemory.prototype.prepareMemoryRequest;
+				let gated = false;
 				vi.spyOn(SessionMemory.prototype, "prepareMemoryRequest").mockImplementation(async function (
 					this: SessionMemory,
 					...args
 				) {
-					if (args[1] === "base") {
+					// The handoff admits the live prompt as the run's own requests do, so the first preparation after the
+					// own request reached the provider is its compaction's.
+					if (!gated && h.provider.requests.some(request => request.includes(OWN))) {
+						gated = true;
 						reached.resolve();
 						await release.promise;
 					}
@@ -388,5 +407,29 @@ describe("compaction ownership under a standing refusal hold", () => {
 		expectNoHeldInput(h.provider.sideStarts.map(start => start.input));
 		expect(h.sessionManager.getEntries().filter(entry => entry.type === "compaction")).toHaveLength(1);
 		await expectHoldThenExplicitCarry(h);
+	});
+
+	// Failure mode: the pass a queued explicit submission owes before its request (the pre-prompt maintenance a typed
+	// prompt gets) runs under the queue drain's maintenance owner, which a standing hold denies, so the oversized
+	// submission goes out uncompacted although its own authority allows the pass.
+	it("lets a queued explicit submission's pre-prompt pass compact while a standing hold stands", async () => {
+		const h = await createHarness("stop");
+		const streaming = Promise.withResolvers<void>();
+		h.provider.streamUntilAbortedNext = streaming;
+		const own = h.session.sendUserMessage(OWN, PERSON);
+		await streaming.promise;
+		// The person types while the own run works, then stops it: the queue drain delivers the submission.
+		await h.session.followUp(`${EXPLICIT}: ${"queued setup budget ".repeat(12_000)}`, undefined, PERSON);
+		const before = h.provider.requests.length;
+		await h.session.abort();
+		await own;
+		await h.session.waitForIdle();
+
+		const requests = h.provider.requests.slice(before).filter(request => request.includes(EXPLICIT));
+		expect(requests).toHaveLength(1);
+		const passes = h.provider.sideStarts.filter(start => start.liveRuns === 0 && !start.input.includes(EXPLICIT));
+		expect(passes).toHaveLength(1);
+		expectNoHeldInput(passes.map(start => start.input));
+		expect(requests[0]).toContain(HANDOFF.replaceAll("\n", "\\n"));
 	});
 });

@@ -508,7 +508,7 @@ describe("advisor memory context", () => {
 		expect(rebuiltAdvisorPrompt(advised)).toContain(adopted);
 
 		// A later rebuild, for anything else, renders the memory the session's builds read from then on.
-		await advised.refreshBaseSystemPrompt();
+		await advised.proposeHeadRefresh();
 		expect(rebuiltAdvisorPrompt(advised)).toContain(adopted);
 		expect(
 			await buildMemoryToolDeveloperInstructions(tempDir.path(), tempDir.path(), advised.settings, advised),
@@ -542,7 +542,7 @@ describe("advisor memory context", () => {
 		// Precondition: the refused rebuild rendered the summary.
 		expect(active).toBe(false);
 
-		await advised.refreshBaseSystemPrompt();
+		await advised.proposeHeadRefresh();
 		expect(rebuiltAdvisorPrompt(advised)).not.toContain(refused);
 		expect(
 			await buildMemoryToolDeveloperInstructions(tempDir.path(), tempDir.path(), advised.settings, advised),
@@ -649,7 +649,7 @@ describe("advisor memory context", () => {
 			expect(requests).toHaveLength(2);
 			expect(requests[1]).not.toContain(own);
 			expect(requests[1]).not.toContain(target);
-			await advised.refreshBaseSystemPrompt();
+			await advised.proposeHeadRefresh();
 			const view = await backend.buildDeveloperInstructions(
 				tempDir.path(),
 				tempDir.path(),
@@ -887,7 +887,7 @@ describe("advisor memory context", () => {
 			await expect(advised.switchSession(target)).rejects.toThrow("no-clear switch failure");
 			expect(advised.systemPrompt).toEqual(before);
 			expect(rebuiltAdvisorPrompt(advised)).toBe(beforeAdvisor);
-			await advised.refreshBaseSystemPrompt();
+			await advised.proposeHeadRefresh();
 			expect(advised.systemPrompt).toEqual(before);
 			const view = await buildMemoryToolDeveloperInstructions(
 				tempDir.path(),
@@ -998,6 +998,63 @@ describe("advisor memory context", () => {
 			expect(requests[0]).not.toContain("KEEP-OVERRIDE");
 		},
 	);
+
+	// Failure mode: a mid-run handoff is admitted against the repaired base prompt but sends the live prompt, the turn's
+	// override, which still carries the memory a clear withdrew during the turn.
+	it("refuses a mid-run handoff whose installed override still carries memory cleared during the turn", async () => {
+		tempDir = TempDir.createSync("pi-memory-handoff-override-");
+		const notes = tempDir.join("notes.txt");
+		await Bun.write(notes, "Tool output.");
+		const live: { session?: AgentSession } = {};
+		let armed = false;
+		const requests = captureMemoryRequests({
+			respond: async () => {
+				const advised = live.session;
+				if (!armed || !advised) return undefined;
+				armed = false;
+				// Cleared while the turn's own request streams; the repair that follows succeeds.
+				await localBackend.clear(tempDir.path(), tempDir.path(), advised);
+				return {
+					content: [{ type: "toolCall", name: "read", arguments: { path: notes } }],
+					usage: { input: 25_000 },
+				};
+			},
+		});
+		vi.spyOn(localBackend, "start").mockImplementation(() => {});
+		await Bun.write(summaryFile(), "CLEARED-HANDOFF-MEMORY");
+		const override: ExtensionFactory = pi => {
+			pi.on("before_agent_start", async event => ({ systemPrompt: [...event.systemPrompt, "HANDOFF-OVERRIDE"] }));
+		};
+		const { session: advised } = await startAdvised("local", {
+			inMemory: true,
+			extensions: [override],
+			overrides: {
+				"compaction.enabled": true,
+				"compaction.asyncEnabled": false,
+				"compaction.thresholdTokens": 20_000,
+				"compaction.keepRecentTokens": 1,
+				"compaction.autoContinue": false,
+				"compaction.methodOrder": ["handoff"],
+				"compaction.handoffSaveToDisk": false,
+				"retry.enabled": false,
+			},
+		});
+		live.session = advised;
+		advised.setAdvisorEnabled(false);
+		await advised.prompt("First turn to compact.");
+		const before = requests.length;
+		armed = true;
+
+		await advised.prompt("A tool turn past the threshold.");
+		await advised.waitForIdle();
+
+		// The turn's own request carried the override and the memory before the clear; nothing after it may send them.
+		const sent = requests.slice(before);
+		expect(sent[0]).toContain("HANDOFF-OVERRIDE");
+		expect(sent[0]).toContain("CLEARED-HANDOFF-MEMORY");
+		for (const request of sent.slice(1)) expect(request).not.toContain("CLEARED-HANDOFF-MEMORY");
+		expect(advised.sessionManager.getBranch().filter(entry => entry.type === "compaction")).toHaveLength(0);
+	});
 
 	it.each(["primary", "wake", "ephemeral", "continuation", "handoff", "compaction"] as const)(
 		"refuses a %s request while memory repair fails, then sends only the repaired prompt",
@@ -1899,7 +1956,7 @@ describe("advisor memory context", () => {
 			await advised.prompt("Where is the deploy host?");
 			expect(requests[0]).toContain(recalled);
 			if (backendName === "hindsight") expect(requests[0]).toContain(mentalModel);
-			await advised.refreshBaseSystemPrompt();
+			await advised.proposeHeadRefresh();
 			const previousPrompt = [...advised.systemPrompt];
 			const target = await targetSessionFile();
 			let clearing: Promise<void> | undefined;
@@ -1914,7 +1971,7 @@ describe("advisor memory context", () => {
 			await clearing;
 			requests.length = 0;
 			await advised.runEphemeralTurn({ promptText: "Continue after the clear.", tools: false });
-			await advised.refreshBaseSystemPrompt();
+			await advised.proposeHeadRefresh();
 			const view = await backend.buildDeveloperInstructions(
 				tempDir.path(),
 				tempDir.path(),
@@ -1972,7 +2029,7 @@ describe("advisor memory context", () => {
 		const id = advised.sessionManager.getSessionId();
 		if (!file) throw new Error("Expected a persisted session");
 		await localBackend.clear(tempDir.path(), tempDir.path(), advised);
-		await advised.refreshBaseSystemPrompt();
+		await advised.proposeHeadRefresh();
 		await advised.prompt("After the clear.");
 		expect(advised.systemPrompt.join("\n")).not.toContain("SELECTED-BRANCH-SNAPSHOT");
 		await advised.navigateTree(firstReply.id, { summarize: false });
@@ -2424,10 +2481,18 @@ describe("advisor memory context", () => {
 			await Bun.write(summaryFile(), "OPTIONAL-SUMMARY-MEMORY");
 			let summarizing = false;
 			let initialTurns = 0;
+			let summaryRequests = 0;
 			captureMemoryRequests({
 				respond: async () => {
 					if (!summarizing)
 						return { content: [++initialTurns === 1 ? "old answer ".repeat(4_000) : "retained answer"] };
+					// The soft summary's full primary is the first request the session's side transport sends, admitted
+					// and sent. Clear before its response returns, so only the subsequent display-only request is
+					// refused by the captured send fence.
+					if (++summaryRequests === 1) {
+						await localBackend.clear(tempDir.path(), tempDir.path(), advised);
+						return { content: ["inflated summary ".repeat(20_000)] };
+					}
 					if (lane === "failed handoff then remote") return { throw: "handoff primary failed for itself" };
 					return undefined;
 				},
@@ -2459,17 +2524,11 @@ describe("advisor memory context", () => {
 					remoteBudgets.push(body.maxTokens);
 					return Response.json({ summary: "A compact remote summary." });
 				}
-				if (!String(input).startsWith("https://api.anthropic.com/")) {
-					throw new Error(`Unexpected compaction provider: ${String(input)}`);
-				}
-				// The full primary was admitted and sent. Clear before its response returns, so only the
-				// subsequent display-only request is refused by the captured send fence.
-				await localBackend.clear(tempDir.path(), tempDir.path(), advised);
-				return anthropicAnswer("inflated summary ".repeat(20_000));
+				throw new Error(`Unexpected compaction provider: ${String(input)}`);
 			});
 			const compact = compactionModule.compact;
-			// The Anthropic cowork transport is not global fetch. Inject the existing fetch option into
-			// the real engine so the real provider, all admissions and the optional request still run.
+			// The remote summary endpoint is not reached through global fetch. Inject the existing fetch option into the
+			// real engine so the remote primary, all admissions and its optional request still run.
 			vi.spyOn(compactionModule, "compact").mockImplementation(
 				(preparation, candidate, apiKey, instructions, signal, options) =>
 					compact(preparation, candidate, apiKey, instructions, signal, { ...options, fetch }),
@@ -2503,7 +2562,9 @@ describe("advisor memory context", () => {
 				expect(remoteBudgets[0]).toBeGreaterThan(512);
 				expect(remoteBudgets[1]).toBe(512);
 			} else {
-				expect(requests).toHaveLength(1);
+				// The soft primary and the handoff reached the side transport; the refused display-only request did not.
+				expect(summaryRequests).toBe(2);
+				expect(requests).toHaveLength(0);
 			}
 			expect(advised.sessionManager.getBranch().filter(entry => entry.type === "compaction")).toHaveLength(1);
 		},

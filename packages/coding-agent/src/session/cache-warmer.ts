@@ -980,7 +980,7 @@ export class CacheWarmer {
 		run.refreshSentAt = undefined;
 		if (this.refusalInForce?.()) {
 			this.#stop("agent run refused");
-			return false;
+			return;
 		}
 		const refresh: CacheWarmingRefreshStart = {
 			phase: run.phase,

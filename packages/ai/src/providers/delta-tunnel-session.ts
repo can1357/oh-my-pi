@@ -68,6 +68,8 @@ export interface DeltaTunnelRequest {
 	/** Owned by the session once the server accepted it: kept as the anchor and zeroed when that is dropped. */
 	body: Uint8Array;
 	signal?: AbortSignal;
+	/** Runs right before each send of the request's frames; a throw ends the request with nothing more sent. */
+	admit?: () => void;
 }
 
 export interface DeltaTunnelResponse {
@@ -292,6 +294,8 @@ export class DeltaTunnelSession {
 					if (frame.type === "req") wireBytes += tunnelRequestOverhead(seq, frame.header) + frame.chunk.length;
 					else if (frame.type === "req_more") wireBytes += tunnelRequestOverhead(seq) + frame.chunk.length;
 				}
+				// Connecting and a refused anchor both await after the send was admitted: admitted again, right before it.
+				request.admit?.();
 				options.onSend?.(wireBytes);
 				const [head, ...more] = frames as unknown as Record<string, unknown>[];
 				const events = this.connection.streamRequest({ send: head, more }, {});

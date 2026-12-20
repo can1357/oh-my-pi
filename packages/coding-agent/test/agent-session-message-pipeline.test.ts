@@ -1541,7 +1541,7 @@ describe("AgentSession message pipeline", () => {
 		expect(targetPrompt).not.toContain(injected);
 		expect(session.systemPrompt.join("\n")).toContain(injected);
 		// A rebuild after the rollback renders the restored memory state, not the target's reset one.
-		await session.refreshBaseSystemPrompt();
+		await session.proposeHeadRefresh();
 		expect(session.systemPrompt.join("\n")).toContain(injected);
 		await session.sendUserMessage("second");
 		expect(contexts).toHaveLength(2);

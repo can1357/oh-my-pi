@@ -1275,6 +1275,53 @@ describe("stencil provider delta tunnel", () => {
 		expect(await send("stencil", {})).toBe("tunnel");
 		expect(server.upgrades).toBe(1);
 	});
+
+	// Failure mode: a refusal that lands while one admitted send is inside the tunnel (connecting, or answered with a
+	// stale anchor) is not checked again, so the tunnel's full resend or its HTTP fallback puts the refused request on
+	// the wire.
+	it.each([
+		{ attempt: "the full resend after a stale anchor", upgradeStatus: undefined },
+		{ attempt: "the HTTP fallback after a refused upgrade", upgradeStatus: 404 },
+	])(
+		"runs the send's admission again before $attempt and sends nothing once it refuses",
+		async ({ upgradeStatus }) => {
+			const refusal = new Error("memory withdrawn while the send was in the tunnel");
+			let refusing = false;
+			const server = startScripted(
+				(ws, seq, header) => {
+					if (header.base !== 0) {
+						// The refusal lands while the server answers the delta.
+						refusing = true;
+						return refuse(ws, seq, "base_unknown");
+					}
+					answer(ws, seq, "tunnel");
+				},
+				upgradeStatus === undefined ? {} : { upgradeStatus },
+			);
+			const model = stencilModel(server.url, "vendor/chat-test", "openai-completions");
+			let admissions = 0;
+			const fetch = transportFetch(
+				model,
+				undefined,
+				() => {
+					admissions++;
+					if (refusing) throw refusal;
+					// Before the fallback the refusal lands during the refused upgrade, after the send's own admission.
+					if (upgradeStatus !== undefined) refusing = true;
+				},
+				{},
+			);
+
+			if (upgradeStatus === undefined) expect(await (await post(fetch, server.url, "{}")).text()).toBe("tunnel");
+			const before = server.requests.length;
+			await expect(post(fetch, server.url, JSON.stringify({ next: true }))).rejects.toBe(refusal);
+
+			expect(server.httpCalls).toBe(0);
+			// Only the delta the server refused went out; no full resend followed it.
+			expect(server.requests.length - before).toBe(upgradeStatus === undefined ? 1 : 0);
+			expect(admissions).toBeGreaterThan(1);
+		},
+	);
 });
 
 describe("auth-gateway tunnel route", () => {

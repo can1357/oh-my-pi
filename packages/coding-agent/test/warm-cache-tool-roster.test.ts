@@ -1,17 +1,19 @@
 import { afterEach, describe, expect, it, type Mock, setSystemTime, vi } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
 import { Agent, type AgentTool } from "@oh-my-pi/pi-agent-core";
-import type { Message, Model } from "@oh-my-pi/pi-ai";
+import type { Message, Model, SimpleStreamOptions } from "@oh-my-pi/pi-ai";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { cfgApplyToolChangesImmediately } from "@oh-my-pi/pi-coding-agent/session/context-settings";
 import type { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
+import { memoryContentDigest, runMemoryClear } from "@oh-my-pi/pi-coding-agent/memory-backend/publication";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionMaintenance } from "@oh-my-pi/pi-coding-agent/session/session-maintenance";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { isRecord } from "@oh-my-pi/pi-utils";
 
 const ADDED_NOTICE = "Enabled, callable once the next context refresh declares them: bash.";
 const REMOVED_NOTICE = "No longer available; calls are refused: bash.";
@@ -57,13 +59,15 @@ interface TestSession {
 	rebuild: Mock<(toolNames: string[]) => Promise<string>>;
 	/** Changes a non-roster prompt input, so the next fold renders different bytes anyway. */
 	changePromptInputs: (inputs?: string) => void;
+	/** Changes the memory block the next render embeds, as a memory read after a clear does. */
+	setMemory: (memory: string) => void;
 }
 
 interface SessionOptions {
 	beforeAgentStartSystemPrompt?: string[];
 	sessionManager?: SessionManager;
 	/** Runs after a request captured its prompt, before its reply starts. */
-	beforeRequest?: () => Promise<void>;
+	beforeRequest?: (options: SimpleStreamOptions | undefined) => Promise<void>;
 	/** Prompt-cache key inherited from the session a fork was taken from. */
 	forkPromptCacheKey?: string;
 	/** Replies report prompt-cache usage, so the model's cache is warm after them. Default true. */
@@ -74,6 +78,8 @@ interface SessionOptions {
 	model?: Model;
 	/** The live `read` tool's schema (a tool reshaped since an earlier run). */
 	readParameters?: AgentTool["parameters"];
+	/** The memory block renders embed and the session publishes at startup, as a backend's instructions; none if absent. */
+	memory?: string;
 }
 
 const FIRST_MODEL = createModel();
@@ -108,9 +114,10 @@ function newSession(options: SessionOptions = {}): TestSession {
 	const wireSchemas: Record<string, unknown>[] = [];
 	const promptCacheKeys: (string | undefined)[] = [];
 	let promptInputs = "";
+	let memory = options.memory;
 	const rebuilder = {
 		async rebuildSystemPrompt(toolNames: string[]): Promise<string> {
-			return `tools:${toolNames.join(",")}${promptInputs}`;
+			return `tools:${toolNames.join(",")}${promptInputs}${memory === undefined ? "" : `;memory=${memory}`}`;
 		},
 	};
 	const rebuild = vi.spyOn(rebuilder, "rebuildSystemPrompt");
@@ -131,7 +138,7 @@ function newSession(options: SessionOptions = {}): TestSession {
 			wireTools.push((context.tools ?? []).map(tool => tool.name));
 			wireSchemas.push(Object.fromEntries((context.tools ?? []).map(tool => [tool.name, tool.parameters])));
 			promptCacheKeys.push(streamOptions?.promptCacheKey);
-			await options.beforeRequest?.();
+			await options.beforeRequest?.(streamOptions);
 			return mocks.get(requestModel.id)!.stream(requestModel, context, streamOptions);
 		},
 	});
@@ -139,6 +146,7 @@ function newSession(options: SessionOptions = {}): TestSession {
 		agent,
 		sessionManager: options.sessionManager ?? SessionManager.inMemory(),
 		settings: Settings.isolated({ "compaction.enabled": false }),
+		memoryDigest: options.memory === undefined ? undefined : memoryContentDigest(options.memory),
 		agentKind: options.agentKind,
 		modelRegistry: {
 			getApiKey: async () => "test-key",
@@ -155,9 +163,13 @@ function newSession(options: SessionOptions = {}): TestSession {
 					emit: async () => undefined,
 				} as unknown as ExtensionRunner)
 			: undefined,
-		rebuildSystemPrompt: async toolNames => ({
-			systemPrompt: [await rebuilder.rebuildSystemPrompt(toolNames)],
-		}),
+		rebuildSystemPrompt: async toolNames => {
+			const embedded = memory;
+			const systemPrompt = [await rebuilder.rebuildSystemPrompt(toolNames)];
+			return embedded === undefined
+				? { systemPrompt }
+				: { systemPrompt, advisorMemory: { prompt: undefined, digest: memoryContentDigest(embedded) } };
+		},
 	});
 	return {
 		session,
@@ -169,6 +181,9 @@ function newSession(options: SessionOptions = {}): TestSession {
 		rebuild,
 		changePromptInputs: (inputs = ";changed") => {
 			promptInputs = inputs;
+		},
+		setMemory: next => {
+			memory = next;
 		},
 	};
 }
@@ -259,14 +274,17 @@ describe("tool roster changes against a warm prompt cache", () => {
 	);
 
 	describe("after a resume", () => {
-		/** Transcript of a process that sent its first turn with `toolNames` active. */
-		async function liveTranscript(toolNames = ["read", "bash"]): Promise<{
+		/** Transcript of a process that sent its first turn with `toolNames` active and `memory` in its prompt. */
+		async function liveTranscript(
+			toolNames = ["read", "bash"],
+			memory?: string,
+		): Promise<{
 			sessionManager: SessionManager;
 			replyEntryId: string;
 			systemPrompt: string[];
 		}> {
 			const sessionManager = SessionManager.inMemory();
-			const live = fixture({ sessionManager });
+			const live = fixture({ sessionManager, memory });
 			await roster(live, toolNames);
 			await live.session.prompt("first");
 			const reply = sessionManager
@@ -433,6 +451,89 @@ describe("tool roster changes against a warm prompt cache", () => {
 				Bun.gc(true);
 			}
 			expect(reply.deref()).toBeUndefined();
+		});
+
+		// Failure mode: a branch move after a memory clear adopts the branch's head rendered before the clear while the
+		// memory publication reads current, so the next request serves memory the clear withdrew.
+		it("renders the head anew when /tree returns to a reply sent before a memory clear", async () => {
+			const harness = fixture({ memory: "before-clear" });
+			await roster(harness, READ);
+			await harness.session.prompt("first");
+			const reply = harness.session.sessionManager
+				.getEntries()
+				.findLast(entry => entry.type === "message" && entry.message.role === "assistant");
+			if (!reply) throw new Error("first turn persisted no reply");
+			await runMemoryClear(harness.session, async () => {});
+			harness.setMemory("after-clear");
+			// The clear's repair renders the head again for this request, which persists it on its own branch.
+			await harness.session.prompt("second");
+			await harness.session.navigateTree(reply.id);
+
+			await harness.session.prompt("third");
+
+			expect(harness.systemPrompts).toEqual([
+				["tools:read;memory=before-clear"],
+				["tools:read;memory=after-clear"],
+				["tools:read;memory=after-clear"],
+			]);
+		});
+
+		// Failure mode: a resume in a new process reuses a head that embeds memory other than the memory it publishes now
+		// (cleared in the earlier process, or not recorded by an older entry), or renders anew a head whose memory is
+		// unchanged and so loses the cached prefix.
+		it.each([
+			{ head: "embedding the published memory", memory: "kept", recorded: true, reused: true },
+			{ head: "embedding memory cleared since", memory: "after-clear", recorded: true, reused: false },
+			{ head: "without a recorded memory digest", memory: "kept", recorded: false, reused: false },
+		] as const)(
+			"reuses a head $head in a new process only while it embeds the published memory",
+			async ({ memory, recorded, reused }) => {
+				const transcript = await liveTranscript(READ, "kept");
+				// Another process reopens the transcript with a session manager of its own.
+				const sessionManager = SessionManager.inMemory();
+				for (const entry of transcript.sessionManager.getEntries()) {
+					if (entry.type === "message") sessionManager.appendMessage(entry.message);
+					else if (entry.type === "custom" && entry.customType === "committed-head" && isRecord(entry.data)) {
+						const { memoryDigest, ...older } = entry.data;
+						sessionManager.appendCustomEntry(entry.customType, recorded ? { ...older, memoryDigest } : older);
+					}
+				}
+				const resumed = fixture({ sessionManager, memory });
+				resumed.changePromptInputs();
+				await roster(resumed, READ);
+
+				await resumed.session.prompt("second");
+
+				expect(transcript.systemPrompt).toEqual(["tools:read;memory=kept"]);
+				expect(resumed.systemPrompts[0]).toEqual(
+					reused ? transcript.systemPrompt : [`tools:read;changed;memory=${memory}`],
+				);
+			},
+		);
+
+		// Failure mode: a head rendered anew from an older entry reproduces its bytes, but the branch keeps only the entry
+		// without a memory digest, so every later resume renders the head anew instead of reusing it.
+		it("records the memory digest of an older head it reproduces, so the next resume reuses the head", async () => {
+			const transcript = await liveTranscript(READ, "kept");
+			for (const entry of transcript.sessionManager.getEntries()) {
+				if (entry.type === "custom" && entry.customType === "committed-head" && isRecord(entry.data)) {
+					Reflect.deleteProperty(entry.data, "memoryDigest");
+				}
+			}
+			const first = fixture({ sessionManager: transcript.sessionManager, memory: "kept" });
+			await roster(first, READ);
+			await first.session.prompt("second");
+			// Back on the older entry's branch, the head is rendered anew and reproduces that entry's bytes.
+			await first.session.navigateTree(transcript.replyEntryId);
+			await first.session.prompt("third");
+
+			const second = fixture({ sessionManager: transcript.sessionManager, memory: "kept" });
+			second.changePromptInputs();
+			await roster(second, READ);
+			await second.session.prompt("fourth");
+
+			expect(first.systemPrompts).toEqual([transcript.systemPrompt, transcript.systemPrompt]);
+			expect(second.systemPrompts[0]).toEqual(transcript.systemPrompt);
 		});
 	});
 
@@ -834,6 +935,27 @@ describe("tool roster changes against a warm prompt cache", () => {
 		expect(requestText(harness, 2)).toContain(ADDED_NOTICE);
 	});
 
+	// Failure mode: a send refused at its admission still counts as writing the cache, so a roster change that landed
+	// while it was handed to the provider stays held for a cache nothing warms.
+	it("folds a change that landed while a send its admission then refused was handed over", async () => {
+		const refusal = new Error("send refused at its admission");
+		let during: ((options: SimpleStreamOptions | undefined) => Promise<void>) | undefined;
+		const harness = await firstTurn({ beforeRequest: options => during?.(options) ?? Promise.resolve() });
+		// The first reply's cache lapsed: only the reply in flight would warm it again.
+		setSystemTime(new Date(Date.now() + 60 * 60_000));
+		during = async options => {
+			during = undefined;
+			await roster(harness);
+			options?.onDispatchRefusal?.(refusal);
+			throw refusal;
+		};
+		await harness.session.prompt("second");
+		await harness.session.prompt("third", { origin: "outside" });
+
+		expect(harness.wireTools[2]).toEqual(BOTH);
+		expect(requestText(harness, 2)).not.toContain(NOTICE_HEADER);
+	});
+
 	it("lets a change land during the session's first request fold into the next", async () => {
 		let during: (() => Promise<void>) | undefined;
 		const harness = fixture({ beforeRequest: () => during?.() ?? Promise.resolve() });
@@ -883,6 +1005,26 @@ describe("tool roster changes against a warm prompt cache", () => {
 		expect(harness.systemPrompts[2]).toEqual(harness.systemPrompts[0]);
 		expect(harness.wireTools[2]).toEqual(READ);
 		expect(requestText(harness, 2)).toContain(ADDED_NOTICE);
+	});
+
+	// Failure mode: switching back to a model whose kept head embeds memory cleared since restores that head, or holds
+	// the switch for that model's warm cache, so no head is declared for it and the change stays held.
+	it("renders a second model's kept head anew when memory was cleared since its last request", async () => {
+		const harness = fixture({ memory: "before-clear" });
+		await roster(harness, READ);
+		await harness.session.prompt("first");
+		harness.session.agent.setModel(SECOND_MODEL);
+		await harness.session.prompt("on the second model");
+		harness.session.agent.setModel(FIRST_MODEL);
+		await runMemoryClear(harness.session, async () => {});
+		harness.setMemory("after-clear");
+		await harness.session.prompt("back on the first");
+
+		harness.session.agent.setModel(SECOND_MODEL);
+		await harness.session.prompt("again on the second model");
+
+		expect(harness.systemPrompts.at(-1)).toEqual(["tools:read;memory=after-clear"]);
+		expect(harness.session.headChangeHeld).toBe(false);
 	});
 
 	describe("after a resume, switching models", () => {

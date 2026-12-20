@@ -4684,12 +4684,14 @@ describe("tool starts owned by a refused run", () => {
 	);
 
 	it.each(refusalDisplayRows().slice(1))(
-		"retains ordinary %s aside conversion failure without a refusal fallback",
-		async (_, failure, _text, conversionError) => {
-			let discarded = false;
-			const aside = Object.assign(createUserMessage("ready before an ordinary thunk error"), {
+		"retains an ordinary %s aside failure without a refusal fallback",
+		async (_, failure) => {
+			// The ready aside was drained from its source; its discard hook is the route that gives it back.
+			const source: AgentMessage[] = [];
+			const drained = createUserMessage("ready before an ordinary thunk error");
+			const aside = Object.assign(drained, {
 				[ASIDE_MESSAGE_DISCARD]: () => {
-					discarded = true;
+					source.push(drained);
 				},
 			});
 			const loop = startLoop({
@@ -4704,9 +4706,11 @@ describe("tool starts owned by a refused run", () => {
 			const settled = await settleOutcome(Array.fromAsync(loop.stream));
 
 			expect(settled.rejected).toBe(true);
-			if (conversionError) expect(settled.error).toBe(conversionError);
-			else expect(settled.error).toBeInstanceOf(TypeError);
-			expect(discarded).toBe(false);
+			// Converting an unprintable failure never throws, so the failure itself ends the run, not a refusal, and the
+			// ready aside is discarded like any aside the failure strands: back to its source once, nothing lost.
+			expect(settled.error).toBe(failure);
+			expect(source).toHaveLength(1);
+			expect(source[0]).toBe(drained);
 			expect(loop.mock.calls).toHaveLength(1);
 		},
 	);
