@@ -20,6 +20,7 @@ import { shortenPath } from "../utils/render-utils";
 import { ToolAbortError, throwIfAborted } from "../tools/tool-errors";
 import { ToolError } from "../tools/tool-errors";
 import { clampTimeout, resolveLspTimeouts, TOOL_TIMEOUTS } from "../tools/tool-timeouts";
+import { CALL_HIERARCHY_PROVIDER, CALL_METHODS, expandCallHierarchy } from "./call-hierarchy";
 import {
 	applyWorkspaceEditWithLsp,
 	clearInitializationFailure,
@@ -83,6 +84,7 @@ import {
 	reloadServer,
 } from "./servers";
 import {
+	type CallHierarchyItem,
 	type CodeAction,
 	type CodeActionContext,
 	type Command,
@@ -227,6 +229,8 @@ const ACTION_PROVIDERS: Readonly<Record<string, { capability: string; method: st
 	type_definition: { capability: "typeDefinitionProvider", method: "textDocument/typeDefinition" },
 	implementation: { capability: "implementationProvider", method: "textDocument/implementation" },
 	references: { capability: "referencesProvider", method: "textDocument/references" },
+	callers: CALL_HIERARCHY_PROVIDER,
+	callees: CALL_HIERARCHY_PROVIDER,
 	hover: { capability: "hoverProvider", method: "textDocument/hover" },
 	code_actions: { capability: "codeActionProvider", method: "textDocument/codeAction" },
 	symbols: { capability: "documentSymbolProvider", method: "textDocument/documentSymbol" },
@@ -388,7 +392,7 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 	};
 	readonly label = "LSP";
 	readonly loadMode = "discoverable";
-	readonly summary = "Query LSP (language server) for diagnostics, hover info, and references";
+	readonly summary = "Query LSP (language server) for diagnostics, hover info, references, callers and callees";
 	readonly parameters = lspSchema;
 	readonly strict = true;
 
@@ -1519,6 +1523,7 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 		let [serverName, serverConfig] = candidates[0]!;
 		// Candidates passed over for not advertising the action; reported if the one used lacks it too.
 		let unsupportedNotes: string[] = [];
+		let requestMethod = ACTION_PROVIDERS[action]?.method;
 
 		if (action === "reload") clearInitializationFailure(serverConfig, this.session.cwd);
 
@@ -1567,7 +1572,11 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 				targetFile &&
 				line !== undefined &&
 				!symbol &&
-				(action === "references" || action === "rename" || action === "definition") &&
+				(action === "references" ||
+					action === "rename" ||
+					action === "definition" ||
+					action === "callers" ||
+					action === "callees") &&
 				isProjectAwareLspServer(serverConfig)
 			) {
 				throw new ToolError(
@@ -1693,6 +1702,34 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 					}
 					break;
 				}
+				case "callers":
+				case "callees": {
+					const roots = (await sendRequest(
+						client,
+						CALL_HIERARCHY_PROVIDER.method,
+						{ textDocument: { uri }, position },
+						signal,
+					)) as CallHierarchyItem[] | null;
+					if (!roots?.length) {
+						output = "No call hierarchy item found at this position";
+						useless = true;
+						break;
+					}
+					requestMethod = CALL_METHODS[action];
+					const result = await expandCallHierarchy(
+						client,
+						roots,
+						action,
+						params.depth ?? 1,
+						this.session.cwd,
+						signal,
+					);
+					output = result.output;
+					answer = result.locations;
+					useless = !result.truncated && result.locations.length === 0;
+					break;
+				}
+
 				case "references": {
 					let result: Location[] | null = null;
 					for (let attempt = 0; attempt <= REFERENCES_RETRY_COUNT; attempt++) {
@@ -2026,10 +2063,9 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 			if (err instanceof ToolError) throw err;
 			rethrowAbort(err, serverName);
 			// An applied code action also sends resolve/executeCommand, whose method-not-found is not the action's.
-			const provider = action === "code_actions" && apply === true ? undefined : ACTION_PROVIDERS[action];
-			if (provider && isMethodNotFoundError(err)) {
+			if (requestMethod && !(action === "code_actions" && apply === true) && isMethodNotFoundError(err)) {
 				const ext = path.extname(resolvedFile!) || path.basename(resolvedFile!);
-				const notes = [...unsupportedNotes, `${serverName}: does not implement ${provider.method}`];
+				const notes = [...unsupportedNotes, `${serverName}: does not implement ${requestMethod}`];
 				const uniqueNotes = [...new Set(notes)].map(note => `  ${note}`).join("\n");
 				return {
 					content: [
