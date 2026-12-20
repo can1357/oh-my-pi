@@ -6,6 +6,12 @@
 
 - `/guided-goal`, `/goal`, a resumed goal and RPC goal mode make the `goal` tool callable right away, even mid-conversation on a model whose prompt cache is warm; before, it was enabled but not declared until the next context refresh, so the interview could not finish with `goal create` ([#23504](https://github.com/can1357/oh-my-pi/issues/23504))
 - Spotlight no longer rewrites `read`, `bash`, or `eval` results that a program consumes through Eval or a shell tool command, so those calls receive their full output ([#23491](https://github.com/can1357/oh-my-pi/pull/23491) by [@eggpeat](https://github.com/eggpeat)).
+## [19.8.6] - 2026-12-20
+
+### Fixed
+
+- Images dropped to fit a provider's image count or size limit stay dropped for the rest of the session while that model's prompt cache stays warm, so pruning a result or removing an attachment no longer brings an old image back and rewrites the whole cached prompt.
+- Snapcompact no longer switches an already-sent tool result between frames and text when an earlier image is pruned or a new one arrives, so the provider prompt cache stays warm until the session rewrites its prefix anyway
 
 ## [19.8.5] - 2026-12-20
 
