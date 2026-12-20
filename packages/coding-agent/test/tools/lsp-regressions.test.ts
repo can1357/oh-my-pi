@@ -30,6 +30,7 @@ import {
 	type RenameFile,
 	type ServerConfig,
 	type SymbolInformation,
+	type TextEdit,
 	type WorkspaceEdit,
 } from "@oh-my-pi/pi-coding-agent/lsp/types";
 import type { LspParams, LspToolDetails } from "@oh-my-pi/pi-coding-agent/tools/details/lsp";
@@ -2412,6 +2413,43 @@ describe("lsp regressions", () => {
 		const references = await runLsp({ action: "references", file: definition, line: 1, symbol: "target" });
 		expect(references).toContain("consumer.py:6");
 		expect(references).not.toContain("consumer.py:4");
+	});
+
+	it("renames an unopened consumer edited outside OMP at its disk lines, not the server's stale index (#23553)", async () => {
+		const definition = path.join(cwd, "api.py");
+		const consumerPath = path.join(cwd, "consumer.py");
+		const api = "def record_task():\n    return 1\n";
+		const consumer = "from api import record_task\nvalue = record_task()\n";
+		await writeTree(cwd, { "api.py": api, "consumer.py": consumer });
+		const overlays = new Map<string, string>();
+		// What the server indexed from disk for files it does not have open; never refreshed.
+		const index = new Map([
+			[fileToUri(definition), api],
+			[fileToUri(consumerPath), consumer],
+		]);
+		overlayServer({ renameProvider: true }, overlays, message => {
+			if (message.method !== "textDocument/rename") return null;
+			const { newName } = message.params as { newName: string };
+			const changes: Record<string, TextEdit[]> = {};
+			for (const [uri, indexed] of index) {
+				changes[uri] = (overlays.get(uri) ?? indexed).split("\n").flatMap((lineText, line) =>
+					[...lineText.matchAll(/\brecord_task\b/g)].map(match => ({
+						range: { start: { line, character: match.index }, end: { line, character: match.index + 11 } },
+						newText: newName,
+					})),
+				);
+			}
+			return { changes };
+		});
+		useServers({ "fake-pyls": { ...FAKE_TS, fileTypes: [".py"] } });
+		vi.spyOn(lspClient, "waitForProjectLoaded").mockResolvedValue(undefined);
+
+		const comments = "# 0123456789012345678901234567890123456789\n".repeat(4);
+		await Bun.write(consumerPath, comments + consumer);
+		await runLsp({ action: "rename", file: definition, line: 1, symbol: "record_task", new_name: "save_task" });
+
+		expect(await Bun.file(consumerPath).text()).toBe(`${comments}from api import save_task\nvalue = save_task()\n`);
+		expect(await Bun.file(definition).text()).toBe("def save_task():\n    return 1\n");
 	});
 
 	describe("files in another checkout", () => {

@@ -347,7 +347,8 @@ describe("snapcompact archive read by another model", () => {
 			await session.prompt(prompt);
 			return requestContent(mock.calls.at(-1)?.context.messages).text.match(/up to \d+ rows tall/g);
 		};
-		expect(await statedRows("Warm.")).toEqual(["up to 93 rows tall", "up to 128 rows tall"]);
+		// The unbudgeted host's 5-image budget leaves the archive 2 frames: the dense middle carries the overflow.
+		expect(await statedRows("Warm.")).toContain("up to 128 rows tall");
 		return { session, statedRows, base };
 	}
 

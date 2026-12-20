@@ -571,9 +571,14 @@ export function providerImageBudget(model: Model | undefined): number {
 	);
 }
 
-/** Archive frame cap for `model`: its image budget, never above {@link MAX_FRAMES_DEFAULT}. */
+/**
+ * Archive frame cap for `model`: half its image budget (at least one frame), never above {@link MAX_FRAMES_DEFAULT}.
+ * Archive frames are a request's oldest images, so an archive that filled the budget would lose a frame to the
+ * eviction of every later screenshot, each loss rewriting the cached prompt from message 0. Half leaves live images
+ * the other half.
+ */
 export function providerFrameBudget(model: Model | undefined): number {
-	return Math.min(providerImageBudget(model), MAX_FRAMES_DEFAULT);
+	return Math.min(Math.max(1, Math.floor(providerImageBudget(model) / 2)), MAX_FRAMES_DEFAULT);
 }
 
 /** Whether `model` may get a fresh `read` result as frames (catalog `snapcompact-image-reads`, opt-in). */
