@@ -2,9 +2,9 @@
 
 ## [Unreleased]
 
-### Changed
+### Fixed
 
-- Bash and Eval keep tracking file changes during daemon upgrades. On Unix, a new build can start serving while earlier tool calls finish. Shared MCP servers keep their stdio, HTTP and SSE sessions.
+- On Unix, daemon upgrades no longer wait for running tools. Bash and Eval keep tracking writes, and MCP calls finish on their original server sessions.
 
 ## [19.8.5] - 2026-12-20
 

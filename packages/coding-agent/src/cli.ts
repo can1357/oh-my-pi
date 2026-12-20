@@ -61,7 +61,10 @@ import {
 } from "./cli/worker-selectors";
 import type * as JsProcessEntry from "./eval/js/process-entry";
 import type { WorkerInbound as JsWorkerInbound, WorkerOutbound as JsWorkerOutbound } from "./eval/js/worker-protocol";
+import type * as DaemonGeneration from "./daemon/generation-worker";
 import { DAEMON_WORKER_ARG } from "./daemon/protocol";
+import type * as RemoteHost from "./mcp/host/remote-host";
+import type * as RemoteWorker from "./mcp/host/remote-worker";
 import { MNEMOPI_EMBED_WORKER_ARG } from "./mnemopi/embed-protocol";
 import { listenForPerfWindows } from "./perf/thread-listener";
 import { prepareAcpTerminalAuthArgs } from "./modes/acp/terminal-auth";
@@ -214,6 +217,10 @@ async function runSmokeTest(): Promise<void> {
 		await smokeTestMnemopiEmbedWorker();
 		await smokeTestMnemopiStoreWorker();
 		await smokeTestDaemon();
+		if (process.platform !== "win32") {
+			const { smokeTestRemoteMcpWorker }: typeof RemoteHost = require("./mcp/host/remote-host");
+			await smokeTestRemoteMcpWorker();
+		}
 		const leasePeer = await probeDaemon({ strict: true });
 		if (!leasePeer) throw new Error("Session lease worker smoke: isolated daemon did not answer");
 		try {
@@ -365,13 +372,13 @@ async function runWorkerEntrypoint(arg: string | undefined): Promise<boolean> {
 	}
 	if (arg === MCP_REMOTE_WORKER_ARG) {
 		// Only this worker selector should load the remote transport graph during bootstrap.
-		const { runMcpRemoteWorker } = await import("./mcp/host/remote-worker");
+		const { runMcpRemoteWorker }: typeof RemoteWorker = require("./mcp/host/remote-worker");
 		await runMcpRemoteWorker();
 		return true;
 	}
 	if (arg === DAEMON_GENERATION_ARG) {
 		// Dispatch only the private application runtime, never a second public listener.
-		const { runDaemonGeneration } = await import("./daemon/generation-worker");
+		const { runDaemonGeneration }: typeof DaemonGeneration = require("./daemon/generation-worker");
 		await runDaemonGeneration();
 		return true;
 	}

@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- Fixed Unix daemon upgrades leaving a worker running after its last session closed when another server started after the upgrade.
+- Fixed Unix subprocesses staying open after a daemon upgrade because a later process inherited their pipes.
 
 ## [19.8.5] - 2026-12-20
 

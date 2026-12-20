@@ -1,6 +1,7 @@
 /** Daemon end of the shared HTTP/SSE worker's inherited pipes. */
 import { withTimeout } from "@oh-my-pi/pi-utils";
 import { MCP_REMOTE_WORKER_ARG } from "../../cli/worker-selectors";
+import { spawnManagedChild } from "../../daemon/children";
 import type { ManagedChild, ManagedChildState, ModuleContext } from "../../daemon/module";
 import { decodeMessage, encodeMessage, FrameDecoder, FrameWriter } from "../../daemon/modules/speech-frames";
 import { resolveCliEntryCmd } from "../../subprocess/worker-client";
@@ -222,6 +223,29 @@ class RemoteConnection {
 interface RemoteUnit {
 	spec: McpRemoteSpec;
 	worker?: RemoteConnection;
+}
+
+/** Exercise the installed CLI and its framed pipes without contacting an MCP server. */
+export async function smokeTestRemoteMcpWorker(): Promise<void> {
+	const [application, ...args] = resolveCliEntryCmd();
+	const child = spawnManagedChild({
+		application: application!,
+		args: [...args, MCP_REMOTE_WORKER_ARG],
+		env: { PATH: process.env.PATH ?? "" },
+		cwd: process.cwd(),
+	});
+	try {
+		const worker = new RemoteConnection(child);
+		await worker.park([], new AbortController().signal);
+	} finally {
+		child.closeInput();
+		try {
+			await withTimeout(child.exited, CONTROL_TIMEOUT_MS, "MCP worker did not exit after EOF");
+		} catch (error) {
+			child.kill("SIGKILL");
+			throw error;
+		}
+	}
 }
 
 /** Share one worker per daemon generation. Inherited workers only serve their existing peers. */
