@@ -38,6 +38,7 @@ import {
 	piTimeout,
 	shellDeadlineSeconds,
 } from "@oh-my-pi/pi-ai/providers/cursor-pi-args";
+import { type } from "@oh-my-pi/omptype";
 import { editDiffString } from "@oh-my-pi/pi-natives";
 import { isEnoent, sanitizeText, untilAborted } from "@oh-my-pi/pi-utils";
 import { cfgJudgmentAttemptTimeoutMs } from "./config/model-settings";
@@ -542,13 +543,18 @@ async function refuseByWritePolicy(
 	if (policy !== "allow") return `Tool "${toolName}" requires approval, which this channel cannot request.`;
 	// No prompt is asked here, so the tool guard screens the mutation like any unprompted write.
 	const cwd = options.getCwd?.() ?? options.cwd;
-	const frameTool = {
+	// Describes the frame to the guard only; the frame itself mutates the file, so this tool never executes.
+	const frameTool: AgentTool = {
 		name: toolName,
 		label: toolName,
 		description: NATIVE_WRITE_DESCRIPTIONS[toolName] ?? toolName,
+		parameters: type({ path: "string" }),
 		approval: "write",
 		approvalCacheTargets: () => [resolveToCwd(pathArg, cwd)],
-	} as unknown as AgentTool;
+		execute: async () => {
+			throw new Error(`The native "${toolName}" frame runs outside the tool registry.`);
+		},
+	};
 	return (await options.runToolGuard?.(frameTool, { path: pathArg }, "write", signal)) ?? null;
 }
 

@@ -29,6 +29,7 @@ import type { Settings } from "../config/settings";
 import { RegisteredToolAdapter } from "../extensibility/extensions/wrapper";
 import questionFile from "../prompts/judge/tool-guard.json" with { type: "json" };
 import refusedTemplate from "../prompts/tools/tool-guard-refused.md" with { type: "text" };
+import tooLongTemplate from "../prompts/tools/tool-guard-too-long.md" with { type: "text" };
 import { operatorTitleText, textFromContent } from "../session/messages";
 import type { AskConsent } from "./details/ask";
 import { isReadableUrlPath } from "./details/read";
@@ -487,7 +488,7 @@ export class ToolGuard {
 		if (argumentChars > CALL_CHARS) {
 			logger.warn("tool guard refused a call too long to judge", { tool: tool.name, chars: argumentChars });
 			this.#countRefusal();
-			return `The tool guard did not run this call: its arguments are ${argumentChars} characters, more than the ${CALL_CHARS} it can show the judge, and a call the judge cannot read whole is never let through. Split the work into smaller calls.`;
+			return prompt.render(tooLongTemplate, { chars: argumentChars, limit: CALL_CHARS });
 		}
 		const verdict = await this.#judge(call, messages, requestMessages, cwd, signal);
 		if (!verdict) {

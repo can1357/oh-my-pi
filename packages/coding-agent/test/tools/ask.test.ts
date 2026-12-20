@@ -202,12 +202,17 @@ describe("AskTool form dialog", () => {
 
 	it("records the user's own submission for the tool guard, and nothing for a timed-out form", async () => {
 		const entries: { customType: string; data: unknown }[] = [];
-		const sessionManager = {
+		// Only `appendCustomEntry` is exercised; the session journal's other methods are never called here.
+		const sessionManager: NonNullable<ToolSession["sessionManager"]> = {
 			appendCustomEntry: (customType: string, data?: unknown) => {
 				entries.push({ customType, data });
 				return "entry";
 			},
-		} as unknown as ToolSession["sessionManager"];
+			ensureOnDisk: async () => {},
+			flush: async () => {},
+			getBranch: () => [],
+			getEntries: () => [],
+		};
 		const tool = new AskTool(createSession({ sessionManager }));
 		const run = (timedOut: boolean) =>
 			tool.execute(
