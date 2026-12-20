@@ -4,19 +4,22 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { Agent, type AgentMessage } from "@oh-my-pi/pi-agent-core";
 import { type Args, parseArgs } from "@oh-my-pi/pi-coding-agent/cli/args";
+import * as supervisor from "@oh-my-pi/pi-coding-agent/cli/restart-supervisor";
 import { applyStartupCwd } from "@oh-my-pi/pi-coding-agent/cli/startup-cwd";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { createSessionManager } from "@oh-my-pi/pi-coding-agent/main";
+import { createSessionManager, runInteractiveInputLoop } from "@oh-my-pi/pi-coding-agent/main";
 import { InteractiveMode } from "@oh-my-pi/pi-coding-agent/modes/interactive-mode";
+import { cfgSettingsAutoRestartOnUpdate } from "@oh-my-pi/pi-coding-agent/modes/settings";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { resolveRestartCmd } from "@oh-my-pi/pi-coding-agent/subprocess/worker-client";
+import * as workerClient from "@oh-my-pi/pi-coding-agent/subprocess/worker-client";
 import * as natives from "@oh-my-pi/pi-natives";
 import { getProjectDir, postmortem, setProjectDir, TempDir } from "@oh-my-pi/pi-utils";
 import { initTheme } from "../src/ui/theme/service";
 import { createModeTerminal } from "./helpers/mode-terminal";
+import { createTestSession, disposeTestSessions, onDispose, type TestSessionOptions } from "./helpers/t-agent-session-7";
 
 describe("InteractiveMode restart", () => {
 	let tempDir: TempDir;
@@ -42,6 +45,7 @@ describe("InteractiveMode restart", () => {
 		process.argv = originalArgv;
 		await session?.dispose();
 		session = undefined;
+		await disposeTestSessions();
 		await sessionManager.close();
 		authStorage.close();
 		setProjectDir(originalProjectDir);
@@ -91,7 +95,7 @@ describe("InteractiveMode restart", () => {
 		const command = process.platform === "win32" ? spawn.mock.calls[0]?.[0] : exec.mock.calls[0]?.[1];
 		if (!Array.isArray(command)) throw new Error("expected replacement command");
 		relaunch = command;
-		return parseArgs(command.slice(resolveRestartCmd().length));
+		return parseArgs(command.slice(workerClient.resolveRestartCmd().length));
 	}
 
 	/** Open what the restarted process would resume and check it is the journal `file`/`id` with `messages`. */
@@ -106,6 +110,132 @@ describe("InteractiveMode restart", () => {
 			await resumed.close();
 		}
 	}
+
+	async function openMode(manager: SessionManager, responses?: TestSessionOptions["responses"]) {
+		const { session } = createTestSession({ responses, sessionManager: manager });
+		const terminal = createModeTerminal();
+		const mode = new InteractiveMode(session, "test", undefined, undefined, undefined, undefined, terminal.frame);
+		onDispose(async () => {
+			mode.stop();
+			await mode.shell.stop();
+			terminal.dispose();
+		});
+		await mode.init({ suppressWelcomeIntro: true });
+		return { session, mode, terminal };
+	}
+
+	async function autoRestartFixture(responses?: TestSessionOptions["responses"]) {
+		const launcher = tempDir.join("omp");
+		await Bun.write(launcher, "original");
+		await fs.chmod(launcher, 0o755);
+		vi.spyOn(workerClient, "resolveRestartCmd").mockReturnValue([launcher]);
+		process.argv = originalArgv.slice(0, 2);
+		const handoff = vi.spyOn(supervisor, "requestSupervisedRestart").mockReturnValue(Promise.resolve());
+		vi.spyOn(postmortem, "cleanup").mockResolvedValue();
+		vi.spyOn(postmortem, "drainStdout").mockResolvedValue();
+		vi.spyOn(postmortem, "quit").mockResolvedValue();
+		const { session, mode, terminal } = await openMode(sessionManager, responses);
+		cfgSettingsAutoRestartOnUpdate.set(session.settings, true);
+		const monitor = mode.createAutoRestartMonitor();
+		if (!monitor) throw new Error("Expected a monitor for the allocated journal");
+		onDispose(() => monitor.stop());
+		await monitor.prime();
+		const update = async () => {
+			await Bun.write(launcher, "replacement");
+			await monitor.poll();
+			await monitor.poll();
+		};
+		return { session, mode, monitor, launcher, handoff, terminal, update };
+	}
+
+	it("finishes a scheduled turn before restarting with the same journal and unsent draft", async () => {
+		const admitted = Promise.withResolvers<void>();
+		const load = Promise.withResolvers<void>();
+		const streaming = Promise.withResolvers<void>();
+		const answer = Promise.withResolvers<void>();
+		const { session, mode, monitor, launcher, handoff, terminal, update } = await autoRestartFixture([
+			async () => {
+				streaming.resolve();
+				await answer.promise;
+				return { content: ["scheduled answer"] };
+			},
+		]);
+		onDispose(() => {
+			load.resolve();
+			answer.resolve();
+		});
+		const journal = await persist();
+		const loop = runInteractiveInputLoop(mode, monitor);
+		session.setDeferredExtensionLoader(() => {
+			admitted.resolve();
+			return load.promise;
+		});
+		session.scheduledPrompts.add("scheduled request", Date.now() - 1);
+		session.scheduledPrompts.start();
+		await admitted.promise;
+		await update();
+		expect(session.hasAdmittedSubmission).toBe(true);
+		expect(monitor.updatePending).toBe(false);
+		expect(handoff).not.toHaveBeenCalled();
+
+		load.resolve();
+		await streaming.promise;
+		terminal.type("unsent draft");
+		await terminal.waitFor(rows => rows.some(row => row.includes("unsent draft")));
+		await monitor.poll();
+		expect(session.isStreaming).toBe(true);
+		expect(monitor.updatePending).toBe(false);
+		expect(handoff).not.toHaveBeenCalled();
+
+		answer.resolve();
+		await session.waitForAdmittedSubmissions();
+		await session.waitForRunEnd();
+		await monitor.poll();
+		await loop;
+		expect(handoff).toHaveBeenCalledTimes(1);
+		const [cmd] = handoff.mock.calls[0];
+		expect(cmd.slice(0, 3)).toEqual([launcher, "--restore", path.resolve(journal.file)]);
+		const resumed = await createSessionManager(parseArgs(cmd.slice(1)), tempDir.path(), Settings.isolated());
+		if (!resumed) throw new Error("Expected the replacement to reopen the journal");
+		onDispose(() => resumed.close());
+		expect(resumed.getSessionId()).toBe(journal.id);
+		expect(resumed.buildSessionContext().messages).toContainEqual(
+			expect.objectContaining({
+				role: "assistant",
+				content: [expect.objectContaining({ text: "scheduled answer" })],
+			}),
+		);
+		const replacement = await openMode(resumed);
+		expect(replacement.mode.composer.text()).toBe("unsent draft");
+		await replacement.terminal.waitFor(rows => rows.some(row => row.includes("unsent draft")));
+	});
+
+	it("keeps an update through lazy persistence and waiter installation, then honors opt-out", async () => {
+		const { session, mode, monitor, handoff, update } = await autoRestartFixture();
+		await update();
+		expect(sessionManager.isSessionOnDisk()).toBe(false);
+		expect(monitor.updatePending).toBe(false);
+		await persist();
+		await monitor.poll();
+		expect((await mode.getUserInput(monitor)).cancelled).toBe(true);
+		cfgSettingsAutoRestartOnUpdate.set(session.settings, false);
+		await mode.restart(monitor);
+		expect(handoff).not.toHaveBeenCalled();
+		expect(session.isDisposed).toBe(false);
+		expect(monitor.updatePending).toBe(false);
+	});
+
+	it("keeps the session running if the confirmed launcher disappears", async () => {
+		const { session, mode, monitor, launcher, handoff, update } = await autoRestartFixture();
+		await persist();
+		await update();
+		expect(monitor.updatePending).toBe(true);
+		await fs.unlink(launcher);
+		await mode.restart(monitor);
+		expect(handoff).not.toHaveBeenCalled();
+		expect(session.isDisposed).toBe(false);
+		expect(monitor.updatePending).toBe(false);
+	});
 
 	it("resumes an explicitly opened persona journal without rediscovering its ID", async () => {
 		sessionManager.appendMessage({ role: "user", content: "initial request", timestamp: 1 });

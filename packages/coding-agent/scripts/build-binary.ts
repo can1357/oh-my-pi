@@ -52,14 +52,19 @@ async function runCommand(command: string[]): Promise<void> {
 	}
 }
 
+export function binaryOutputPaths(crossTarget: string | undefined, host: NodeJS.Platform = process.platform) {
+	const crossBuild = resolveCrossBuild(crossTarget);
+	const suffix = (crossBuild?.platform ?? host) === "win32" ? ".exe" : "";
+	const base = path.join(packageDir, "dist", crossBuild ? `omp-${crossBuild.id}` : "omp");
+	return { crossBuild, outputPath: `${base}${suffix}`, stagePath: `${base}.tmp${suffix}` };
+}
+
 async function main(): Promise<void> {
-	const crossBuild = resolveCrossBuild(Bun.env.CROSS_TARGET);
+	const { crossBuild, outputPath, stagePath } = binaryOutputPaths(Bun.env.CROSS_TARGET);
 	const shouldAdhocSign =
 		process.platform === "darwin" &&
 		(!crossBuild || crossBuild.platform === "darwin") &&
 		Bun.env.BUN_NO_CODESIGN_MACHO_BINARY !== "1";
-	const outName = crossBuild ? `omp-${crossBuild.id}` : "omp";
-	const outputPath = path.join(packageDir, "dist", outName);
 	// Generate inside the try so the finally always restores the empty checked-in
 	// placeholders (stats client archive, docs index) even on failure.
 	try {
@@ -70,7 +75,6 @@ async function main(): Promise<void> {
 		// Compile and sign a sibling, then rename it over the target. The output
 		// path is never absent or partial, so a running session's update monitor
 		// sees one atomic replacement instead of a missing executable.
-		const stagePath = `${outputPath}.tmp`;
 		try {
 			await compileCodingAgent({
 				repoRoot,

@@ -123,7 +123,7 @@ import {
 	discoverSessionAuthStorage as discoverAuthStorage,
 } from "./session/auth-broker-config";
 import type { AuthStorage } from "./session/auth-storage";
-import { defaultAutoRestartWatchPaths, ExecutableUpdateMonitor } from "./session/auto-restart";
+import type { ExecutableUpdateMonitor } from "./session/auto-restart";
 import { describePendingToolCalls, recordSessionActivation } from "./session/exit-diagnostics";
 import { SessionModelRestoreError } from "./session/model-restore-error";
 import { resolvePrewalkTarget } from "./session/prewalk-target";
@@ -179,7 +179,6 @@ import {
 	cfgImagesNoAutoResize,
 	cfgMarketplaceAutoUpdate,
 	cfgMotionResolved,
-	cfgSettingsAutoRestartOnUpdate,
 	cfgSetupVersion,
 	cfgStartupChangelogMode,
 	cfgStartupCheckUpdate,
@@ -905,23 +904,9 @@ async function runInteractiveMode(
 		throw error;
 	}
 
-	let autoRestart: ExecutableUpdateMonitor | undefined;
-	if (session.sessionManager.getSessionFile()) {
-		autoRestart = new ExecutableUpdateMonitor({
-			paths: defaultAutoRestartWatchPaths({
-				argv: process.argv,
-				execPath: process.execPath,
-				env: process.env,
-			}),
-			isEnabled: () => cfgSettingsAutoRestartOnUpdate.get(session.settings),
-			onUpdate: () => {
-				mode.showStatus("OMP update detected. Restarting this session…");
-				mode.interruptIdleInputForAutoRestart();
-			},
-		});
-		await autoRestart.prime();
-		autoRestart.start();
-	}
+	const autoRestart = mode.createAutoRestartMonitor();
+	await autoRestart?.prime();
+	autoRestart?.start();
 
 	const reportErrors = async (run: () => Promise<unknown>): Promise<void> => {
 		try {
@@ -959,17 +944,22 @@ async function runInteractiveMode(
 		await reportErrors(() => submitCliPrompt(cliPromptHost, message, { streamingBehavior: "steer" }));
 	}
 	mode.settleStartupRun();
+	await runInteractiveInputLoop(mode, autoRestart);
+}
 
+export async function runInteractiveInputLoop(
+	mode: InteractiveMode,
+	autoRestart?: ExecutableUpdateMonitor,
+): Promise<void> {
 	try {
 		while (true) {
-			if (autoRestart?.updatePending) {
-				autoRestart = undefined;
-				await mode.restart();
+			const input = await mode.getUserInput(autoRestart);
+			if (input.cancelled && autoRestart?.updatePending) {
+				await mode.restart(autoRestart);
 				if (mode.isShuttingDown) return;
+				continue;
 			}
-			const input = await mode.getUserInput();
-			if (autoRestart?.updatePending && input.cancelled) continue;
-			await submitInteractiveInput(mode, session, input);
+			await submitInteractiveInput(mode, mode.session, input);
 		}
 	} finally {
 		autoRestart?.stop();

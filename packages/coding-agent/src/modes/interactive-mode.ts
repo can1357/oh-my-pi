@@ -130,6 +130,7 @@ import {
 	isLocalAgentSession,
 } from "../session/agent-session-handle";
 import { type AiuTotals, sessionAiu } from "../session/aiu-billing";
+import { AUTO_RESTART_WATCH_PATH_ENV, ExecutableUpdateMonitor } from "../session/auto-restart";
 import { formatScheduledStatus, scheduledStatusRefreshMs } from "../session/scheduled-prompts";
 import type { TranscriptEntryLike } from "../session/transcript/transcript-entry";
 import {
@@ -344,6 +345,7 @@ import {
 	cfgLoopMode,
 	cfgRecapEnabled,
 	cfgRecapIdleSeconds,
+	cfgSettingsAutoRestartOnUpdate,
 	cfgShowHardwareCursor,
 	cfgSpellingAutocomplete,
 	cfgSpellingAutocorrect,
@@ -795,6 +797,17 @@ type PlanPreModelState = {
 	identity?: string;
 	thinkingLevel?: ConfiguredThinkingLevel;
 };
+
+function settledForClose(mode: InteractiveMode): boolean {
+	return (
+		!mode.isShuttingDown &&
+		!mode.hasPendingSubmission() &&
+		!mode.session.hasAdmittedSubmission &&
+		!mode.session.isStreaming &&
+		mode.session.queuedMessageCount === 0 &&
+		!mode.session.isRunActive
+	);
+}
 
 export class InteractiveMode implements InteractiveModeContext {
 	#ownsStartedUi: boolean;
@@ -3025,7 +3038,23 @@ export class InteractiveMode implements InteractiveModeContext {
 		return true;
 	}
 
-	async getUserInput(): Promise<SubmittedUserInput> {
+	createAutoRestartMonitor(): ExecutableUpdateMonitor | undefined {
+		if (!this.sessionManager.getSessionFile()) return undefined;
+		return new ExecutableUpdateMonitor({
+			watchPath: process.env[AUTO_RESTART_WATCH_PATH_ENV],
+			isEnabled: () => cfgSettingsAutoRestartOnUpdate.get(this.session.settings),
+			canRestart: () =>
+				settledForClose(this) &&
+				!this.shutdownRequested &&
+				!this.session.isDisposed &&
+				!this.session.isCompacting &&
+				!this.session.hasPostPromptWork &&
+				this.sessionManager.isSessionConfirmedOnDisk(),
+			onUpdate: () => this.#interruptIdleInputForAutoRestart(),
+		});
+	}
+
+	async getUserInput(autoRestart?: ExecutableUpdateMonitor): Promise<SubmittedUserInput> {
 		if (this.session.getGoalModeState()?.mode === "exiting") {
 			await this.#exitGoalMode({ reason: "completed", silent: true });
 		}
@@ -3034,13 +3063,17 @@ export class InteractiveMode implements InteractiveModeContext {
 			this.onInputCallback = undefined;
 			resolve(input);
 		};
-		this.#scheduleLoopAutoSubmit();
-		this.#scheduleGoalContinuation();
+		// An update may have arrived while goal exit was awaiting cleanup.
+		if (autoRestart?.updatePending) this.#interruptIdleInputForAutoRestart();
+		else {
+			this.#scheduleLoopAutoSubmit();
+			this.#scheduleGoalContinuation();
+		}
 
 		return await promise;
 	}
 
-	interruptIdleInputForAutoRestart(): void {
+	#interruptIdleInputForAutoRestart(): void {
 		this.onInputCallback?.({ text: "", cancelled: true, started: false });
 	}
 
@@ -6876,7 +6909,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	 * with them through `--restore` exactly as after a crash.
 	 * POSIX replaces the process image; the Windows launcher waits for this runtime to exit before relaunching.
 	 */
-	async restart(): Promise<void> {
+	async restart(autoRestart?: ExecutableUpdateMonitor): Promise<void> {
 		if (this.#isShuttingDown) return;
 		try {
 			// Bun can return a cached process.cwd() after the directory is unlinked. Linux fails
@@ -6885,13 +6918,25 @@ export class InteractiveMode implements InteractiveModeContext {
 		} catch (error) {
 			if (!isEnoent(error)) throw error;
 			if (!this.#isShuttingDown) {
+				autoRestart?.defer();
 				this.showError("Could not restart: the working directory no longer exists. Run /move <dir> first.");
 			}
 			return;
 		}
+		if (autoRestart) {
+			await this.session.waitForIdle();
+			if (!(await autoRestart.revalidate()) || !autoRestart.ready) {
+				autoRestart.defer();
+				return;
+			}
+		}
 		if (this.#isShuttingDown) return;
 		this.#beginClose();
 		try {
+			if (autoRestart) {
+				this.session.beginDispose();
+				this.showStatus("OMP update detected. Restarting this session…");
+			}
 			await this.#teardown({ reason: postmortem.Reason.EXIT });
 		} catch (error) {
 			this.#handleTeardownError("restart", error);
@@ -6899,7 +6944,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		}
 
 		const sessionFile = this.sessionManager.isSessionOnDisk() ? this.sessionManager.getSessionFile() : undefined;
-		const cmd = buildResumeArgv(sessionFile, this.sessionManager.getCwd());
+		const cmd = buildResumeArgv(sessionFile, this.sessionManager.getCwd(), { baseCmd: autoRestart?.command });
 		const resumeToken = getProgramResumeToken();
 		await postmortem.cleanup();
 		await postmortem.drainStdout();
@@ -7036,16 +7081,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			await this.session.waitForAdmittedSubmissions();
 		}
 		// No await between this check and shutdown(): nothing can be admitted in between.
-		if (
-			this.isShuttingDown ||
-			this.hasPendingSubmission() ||
-			this.session.hasAdmittedSubmission ||
-			this.session.isStreaming ||
-			this.session.queuedMessageCount > 0 ||
-			this.session.isRunActive
-		) {
-			return;
-		}
+		if (!settledForClose(this)) return;
 		await this.shutdown({ cancellable: false });
 	}
 

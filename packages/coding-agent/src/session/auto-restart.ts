@@ -1,56 +1,37 @@
-import * as fs from "node:fs";
+import * as fs from "node:fs/promises";
 import * as path from "node:path";
+import { isExecutable } from "@oh-my-pi/pi-utils";
+import { resolveRestartCmd } from "../subprocess/worker-client";
 
 /** Optional additional artifact path for a wrapper or package manager to monitor. */
 export const AUTO_RESTART_WATCH_PATH_ENV = "OMP_AUTO_RESTART_WATCH_PATH";
 
-/** The parts of the running process that identify the artifacts worth watching. */
-export interface AutoRestartProcess {
-	argv: readonly string[];
-	execPath: string;
-	env: Readonly<Record<string, string | undefined>>;
-}
-
-/**
- * Return real on-disk artifacts whose replacement means the current process is
- * stale. Virtual Bun entrypoints have no host file and are intentionally omitted.
- */
-export function defaultAutoRestartWatchPaths(processInfo: AutoRestartProcess): string[] {
-	const candidates = [processInfo.execPath, processInfo.argv[1], processInfo.env[AUTO_RESTART_WATCH_PATH_ENV]];
-	return [
-		...new Set(
-			candidates.filter((candidate): candidate is string => Boolean(candidate && path.isAbsolute(candidate))),
-		),
-	].filter(candidate => !candidate.startsWith("/$bunfs/"));
-}
-
 export async function fingerprintExecutable(pathname: string): Promise<string | undefined> {
 	try {
-		const stat = await fs.promises.stat(pathname);
-		if (!stat.isFile()) return undefined;
-		return `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeMs}`;
+		const stat = await fs.stat(pathname);
+		if (!stat.isFile() || stat.size === 0) return undefined;
+		return `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeMs}:${stat.mode}`;
 	} catch {
 		return undefined;
 	}
 }
 
 export interface ExecutableUpdateMonitorOptions {
-	paths: readonly string[];
+	command?: string[];
+	watchPath?: string;
 	isEnabled: () => boolean;
+	canRestart: () => boolean;
 	onUpdate: () => void;
 	snapshot?: (pathname: string) => Promise<string | undefined>;
 	intervalMs?: number;
 }
 
-/**
- * Detect a completed replacement of the process image or entrypoint. A changed
- * fingerprint must appear twice before it is accepted, so an in-place build
- * cannot restart a session against a partially written executable, and a
- * watched artifact that has vanished is never accepted at all.
- */
+/** Wait for two matching snapshots and a quiet session before waking the input loop. */
 export class ExecutableUpdateMonitor {
+	readonly command: string[];
 	readonly #paths: readonly string[];
 	readonly #isEnabled: () => boolean;
+	readonly #canRestart: () => boolean;
 	readonly #onUpdate: () => void;
 	readonly #snapshot: (pathname: string) => Promise<string | undefined>;
 	readonly #intervalMs: number;
@@ -61,8 +42,13 @@ export class ExecutableUpdateMonitor {
 	#updatePending = false;
 
 	constructor(options: ExecutableUpdateMonitorOptions) {
-		this.#paths = [...new Set(options.paths)];
+		// Keep the launcher's spelling. Its old symlink target may disappear during an upgrade.
+		this.command = options.command ?? resolveRestartCmd();
+		const extra = options.watchPath;
+		this.#paths =
+			extra && path.isAbsolute(extra) && !this.command.includes(extra) ? [...this.command, extra] : this.command;
 		this.#isEnabled = options.isEnabled;
+		this.#canRestart = options.canRestart;
 		this.#onUpdate = options.onUpdate;
 		this.#snapshot = options.snapshot ?? fingerprintExecutable;
 		this.#intervalMs = options.intervalMs ?? 1_000;
@@ -104,12 +90,11 @@ export class ExecutableUpdateMonitor {
 				this.#baseline = next;
 				return;
 			}
-			if (sameFingerprintSet(next, baseline)) {
-				this.#candidate = undefined;
-				return;
-			}
-			// Moved-aside or mid-build: the replacement has not landed yet.
-			if (next.some((value, index) => value === undefined && baseline[index] !== undefined)) {
+			// Only the command is required. Removing an optional watch file alone is not an update.
+			if (
+				this.command.some((_, i) => next[i] === undefined) ||
+				!next.some((value, i) => value !== undefined && value !== baseline[i])
+			) {
 				this.#candidate = undefined;
 				return;
 			}
@@ -117,12 +102,29 @@ export class ExecutableUpdateMonitor {
 				this.#candidate = next;
 				return;
 			}
+			if (!this.ready) return;
 			this.#updatePending = true;
 			this.stop();
 			this.#onUpdate();
 		} finally {
 			this.#polling = false;
 		}
+	}
+
+	/** Check synchronously before claiming the close, so no new submission can slip in. */
+	get ready(): boolean {
+		return this.#isEnabled() && this.#canRestart() && isExecutable(this.command[0]);
+	}
+
+	async revalidate(): Promise<boolean> {
+		return this.#updatePending && sameFingerprintSet(await this.#capture(), this.#candidate);
+	}
+
+	defer(): void {
+		this.#updatePending = false;
+		this.#candidate = undefined;
+		if (!this.#isEnabled()) this.#baseline = undefined;
+		this.start();
 	}
 
 	async #capture(): Promise<readonly (string | undefined)[]> {
