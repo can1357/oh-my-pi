@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- Stopped splitting Jev judgments into batches of 32 on TypeSafe, OpenRouter Decisions, and Stencil Cloud, so larger requests no longer resend the same state for each batch.
+- Stopped splitting Jev judgments into batches of 32 on TypeSafe, OpenRouter Decisions, and Stencil Cloud, so larger requests no longer resend the same state for each batch ([#23591](https://github.com/can1357/oh-my-pi/pull/23591) by [@xiyihan0](https://github.com/xiyihan0)).
 
 ## [19.8.5] - 2026-12-20
 
