@@ -5,10 +5,10 @@
  */
 
 import * as fs from "node:fs/promises";
-import * as os from "node:os";
 import * as path from "node:path";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import { isEnoent, logger, renameWithRetries } from "@oh-my-pi/pi-utils";
+import { expandTildeSlash } from "@oh-my-pi/pi-utils/path";
 
 import {
 	isBarePluginSourceName,
@@ -91,7 +91,9 @@ export function classifySource(source: string): MarketplaceSourceType {
 		return "github";
 	}
 
-	// Rule 4: Explicit relative or home-relative paths
+	// Rule 4: Explicit relative or home-relative paths. A `~name` form (bare
+	// or `~user/...`) stays unrecognized: another user's home is never guessed,
+	// so the error below still guides toward './' or 'owner/repo'.
 	if (source.startsWith("./") || source.startsWith("~/")) {
 		return "local";
 	}
@@ -254,17 +256,6 @@ async function readMarketplaceCatalog(
 }
 
 /**
- * Expand a `~/...` path to an absolute path using os.homedir().
- * Other paths are returned unchanged.
- */
-function expandHome(p: string): string {
-	if (p.startsWith("~/")) {
-		return path.join(os.homedir(), p.slice(2));
-	}
-	return p;
-}
-
-/**
  * Fetch a marketplace catalog from a source.
  *
  * Dispatches on the source type: local filesystem paths are read directly;
@@ -277,7 +268,7 @@ export async function fetchMarketplace(source: string, cacheDir: string): Promis
 	const type = classifySource(source);
 
 	if (type === "local") {
-		const resolved = path.resolve(expandHome(source));
+		const resolved = path.resolve(expandTildeSlash(source));
 		const { catalogPath, content } = await readMarketplaceCatalog(resolved);
 		const catalog = parseMarketplaceCatalog(content, catalogPath);
 		return { catalog };

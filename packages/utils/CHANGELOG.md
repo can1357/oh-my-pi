@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- `PI_CONFIG_DIR` now accepts an absolute path (used as-is, e.g. `$XDG_CONFIG_HOME/omp`) and `~`-prefixed paths (expanded via the shared `expandTilde`; a `~name` value stays literal); relative values still resolve against home. The uninstaller `--purge` and the native crash reporter honor the same root ([#21000](https://github.com/can1357/oh-my-pi/pull/21000) by [@HaleTom](https://github.com/HaleTom)).
+
 ## [19.8.3] - 2026-12-19
 
 ### Added
@@ -83,7 +87,6 @@
 - Added `getAgentCacheDir()` to locate the cache directory for regenerable per-agent files. It returns `$XDG_CACHE_HOME/omp/cache` when XDG caching is enabled ([#22145](https://github.com/can1357/oh-my-pi/pull/22145) by [@Parsifa1](https://github.com/Parsifa1)).
 
 ### Fixed
-
 - `fetchWithRetry` now retries connection resets and related socket errors even when the error message omits the error code ([#21799](https://github.com/can1357/oh-my-pi/pull/21799) by [@asuffield](https://github.com/asuffield)).
 - `parseHTML` now preserves the case of SVG element names such as `linearGradient` and `clipPath`, so gradients, clip paths, and filters render correctly after serialization.
 

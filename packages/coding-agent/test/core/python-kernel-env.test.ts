@@ -100,6 +100,16 @@ describe("enumeratePythonRuntimes", () => {
 		]);
 	});
 
+	it("normalizes dot segments in a home-relative explicit interpreter", () => {
+		const home = path.join(path.sep, "home", "tester");
+		vi.spyOn(os, "homedir").mockReturnValue(home);
+		vi.spyOn(fs, "existsSync").mockReturnValue(false);
+
+		const runtime = resolveExplicitPythonRuntime("~/missing/../venvs/py", path.join(path.sep, "work"), {});
+
+		expect(runtime.pythonPath).toBe(path.join(home, "venvs", "py"));
+	});
+
 	it.skipIf(process.platform !== "win32")("tries WindowsApps aliases after every other interpreter on PATH", () => {
 		const storePy = "C:\\Users\\u\\AppData\\Local\\Microsoft\\WindowsApps\\python3.exe";
 		const storePyExe = "C:\\Users\\u\\AppData\\Local\\Microsoft\\WindowsApps\\python.exe";

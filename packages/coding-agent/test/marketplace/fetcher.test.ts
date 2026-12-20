@@ -30,10 +30,15 @@ describe("classifySource", () => {
 		expect(classifySource(source)).toBe(expected);
 	});
 
+	// url, git, and github shapes are pinned in the it.each table above.
+
+	// ── errors ────────────────────────────────────────────────────────
 	it("throws on bare name with suggestion", () => {
 		expect(() => classifySource("just-a-name")).toThrow(
 			"Unrecognized source format. Did you mean './just-a-name' (local) or 'owner/repo' (GitHub)?",
 		);
+		// Another user's home is never guessed: ~user/ stays unrecognized.
+		expect(() => classifySource("~bob/my-marketplace")).toThrow("Unrecognized source format");
 	});
 });
 
