@@ -166,6 +166,59 @@ describe("openai-completions reasoning_details", () => {
 		expect(replayed.reasoning_details).toEqual([text("Check the city. Call the tool.")]);
 	});
 
+	it.each<[string, Record<string, unknown>[]]>([
+		[
+			"whitespace",
+			[
+				{ reasoning: "Review", reasoning_details: [text("Re")] },
+				{ reasoning_details: [text("view ")] },
+				{ reasoning: " inputs before publishing.", reasoning_details: [text("inputs before publishing.")] },
+			],
+		],
+		[
+			"text",
+			[
+				{ reasoning: "Review", reasoning_details: [text("Review inputs")] },
+				{ reasoning: " inputs before", reasoning_details: [text(" before")] },
+				{ reasoning: " publishing.", reasoning_details: [text(" publishing.")] },
+			],
+		],
+		[
+			"text after an identical frame",
+			[
+				mirrored("Review"),
+				{ reasoning: " inputs", reasoning_details: [text(" inputs before")] },
+				{ reasoning: " before publishing.", reasoning_details: [text(" publishing.")] },
+			],
+		],
+	])("assembles a mirror once when reasoning_details runs ahead by %s", async (_name, deltas) => {
+		const { assistant, thinkingDeltas } = await replay(openrouter(), turn(...deltas, call(0, "call_1")));
+
+		expect(thinkingDeltas.join("")).toBe("Review inputs before publishing.");
+		expect(assistant.content.filter(block => block.type === "thinking")).toMatchObject([
+			{ thinking: "Review inputs before publishing." },
+		]);
+	});
+
+	it("keeps a mirror's pending space while a third reasoning channel takes the lead", async () => {
+		const { assistant, thinkingDeltas } = await replay(
+			openrouter(),
+			turn(
+				{ reasoning_content: "Review" },
+				{ reasoning: "Review " },
+				{ reasoning_details: [text("Review inputs")] },
+				{ reasoning_content: " inputs" },
+				{ reasoning: "inputs" },
+				call(0, "call_1"),
+			),
+		);
+
+		expect(thinkingDeltas.join("")).toBe("Review inputs");
+		expect(assistant.content.filter(block => block.type === "thinking")).toMatchObject([
+			{ thinking: "Review inputs" },
+		]);
+	});
+
 	it("replays only encrypted and signed entries when the request drops the model's own thinking", () => {
 		const target = bifrost("gemini/gemini-2.5-flash");
 		const unsigned = { type: "reasoning.text", text: "Plain.", index: 0 };
