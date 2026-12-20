@@ -4,6 +4,7 @@ import * as path from "node:path";
 import { untilAborted } from "@oh-my-pi/pi-utils";
 import type { HTTPRequest, HTTPResponse, Page } from "puppeteer-core";
 import { ToolError } from "../tool-errors";
+import { LocalHtmlCharset } from "./local-html-charset";
 
 /** Maximum number of request records retained per tab; the oldest are evicted first. */
 export const REQUEST_LOG_LIMIT = 200;
@@ -162,10 +163,14 @@ interface HarSession {
 	startedAt: number;
 }
 
-/** Persistent per-tab routing, request logging, HAR capture, and host allowlisting. */
+/**
+ * Persistent per-tab routing, request logging, HAR capture, host allowlisting, and UTF-8 for local HTML that names no
+ * encoding ({@link LocalHtmlCharset}).
+ */
 export class BrowserNetworkManager {
 	readonly #page: Page;
 	readonly #allowedDomains: string[];
+	readonly #localHtml: LocalHtmlCharset;
 	readonly #routes: StoredRoute[] = [];
 	readonly #records: StoredRequest[] = [];
 	readonly #recordsById = new Map<string, StoredRequest>();
@@ -256,6 +261,7 @@ export class BrowserNetworkManager {
 	constructor(page: Page, allowedDomains: readonly string[] = []) {
 		this.#page = page;
 		this.#allowedDomains = normalizeAllowedDomains(allowedDomains);
+		this.#localHtml = new LocalHtmlCharset(page);
 	}
 
 	/** Install request/response observers and any required interception. */
@@ -266,6 +272,7 @@ export class BrowserNetworkManager {
 		this.#page.on("response", this.#onResponse);
 		this.#page.on("requestfinished", this.#onRequestFinished);
 		this.#page.on("requestfailed", this.#onRequestFailed);
+		await this.#localHtml.start();
 		if (this.hasPersistentInterception()) await this.#setInterception(true, signal);
 	}
 
@@ -283,6 +290,7 @@ export class BrowserNetworkManager {
 			await this.#page.setRequestInterception(false).catch(() => undefined);
 		}
 		this.#interceptionEnabled = false;
+		await this.#localHtml.stop();
 	}
 
 	/** Whether routes or allowed domains require interception to remain enabled between runs. */
@@ -410,6 +418,7 @@ export class BrowserNetworkManager {
 		if (!force && this.#interceptionEnabled === enabled) return;
 		await untilAborted(signal, () => this.#page.setRequestInterception(enabled));
 		this.#interceptionEnabled = enabled;
+		if (!enabled) await this.#localHtml.rearm();
 	}
 
 	#rememberRequest(request: HTTPRequest): StoredRequest {
