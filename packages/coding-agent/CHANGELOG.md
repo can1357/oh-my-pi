@@ -5,7 +5,7 @@
 ### Added
 
 - Added `task.capEffortAtParent` (default on): turn it off to let subagents think at their own configured level, above the agent that spawned them, so a lead at `medium` can run a worker whose role is set to `:xhigh` ([#23614](https://github.com/can1357/oh-my-pi/pull/23614) by [@turgaybulut](https://github.com/turgaybulut)).
-- Added the built-in `antigravity` provider backed by the official `agy` CLI, with isolated multi-account sign-in, quota-aware rotation, native tool cards, and Agent Hub subagent transcripts ([#23629](https://github.com/can1357/oh-my-pi/pull/23629) by [@itskaism](https://github.com/itskaism)).
+- Added the built-in `antigravity` provider backed by the official `agy` CLI, with isolated multi-account sign-in, quota-aware rotation, standard OMP tool cards, and Agent Hub subagent rows ([#23629](https://github.com/can1357/oh-my-pi/pull/23629) by [@itskaism](https://github.com/itskaism)).
 
 ## [19.8.6] - 2026-12-20
 
