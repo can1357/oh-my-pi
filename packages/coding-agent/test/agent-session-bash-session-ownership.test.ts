@@ -559,6 +559,36 @@ describe("AgentSession bash session ownership", () => {
 		expect(await Bun.file((await session.sessionManager.getArtifactPath(laterId))!).text()).toBe(later);
 	});
 
+	it("keeps a fork's copied spill ids for minimized output saved mid-fork", async () => {
+		await createSeededSession();
+		const earlier = "earlier\n".repeat(8_000);
+		await Bun.write(path.join(tempDir.path(), "earlier.txt"), earlier);
+		const { artifactId: earlierId } = await session.executeBash("cat earlier.txt");
+		if (!earlierId) throw new Error("Truncated bash result has no artifact ID");
+
+		const raw = "minimized original";
+		let minimizedRun: Promise<bashExecutor.BashResult> | undefined;
+		// Session-end reaping runs after the fork adopts the new session and before it copies the spills.
+		vi.spyOn(LeftoverProcessTracker.prototype, "reap").mockImplementation(async () => {
+			vi.spyOn(bashExecutor, "executeBash").mockImplementationOnce(async (_command, options) => {
+				const artifactId = await options?.onMinimizedSave?.(raw, {
+					filter: "test",
+					inputBytes: raw.length,
+					outputBytes: 9,
+				});
+				return { ...bashResult, output: `[raw output: local://${artifactId}.log]` };
+			});
+			minimizedRun = session.executeBash("minimized-command");
+		});
+		expect(await session.fork()).toBe(true);
+		const minimizedId = (await minimizedRun!).output.match(/local:\/\/(\d+)\.log/)?.[1];
+		if (!minimizedId) throw new Error("Minimized output was not saved");
+
+		expect(minimizedId).not.toBe(earlierId);
+		expect(await Bun.file((await session.sessionManager.getArtifactPath(earlierId))!).text()).toBe(earlier);
+		expect(await Bun.file((await session.sessionManager.getArtifactPath(minimizedId))!).text()).toBe(raw);
+	});
+
 	it("reports a spill it could not open instead of dropping the output silently", async () => {
 		await createSeededSession();
 		vi.spyOn(session.sessionManager, "allocateArtifactPath").mockRejectedValue(new Error("EACCES"));

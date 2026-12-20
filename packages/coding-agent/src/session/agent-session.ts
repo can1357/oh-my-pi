@@ -18298,17 +18298,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#queuedMessageDrainBlocked = false;
 		this.#usagePreflightReadyForNextModelCall = false;
 
-		// A branch that copies this session's spills holds bash spill claims until it has, as fork() does.
+		// A branch that copies this session's spills holds bash artifact writes until its background
+		// copy is done, so no spill lands in the source mid-copy and arrives half-written.
 		const resumeSpillClaims = leafId && options.copyArtifacts ? this.#bash.pauseSpillClaims() : undefined;
-		const bashTransition = this.#bash.beginSessionTransition();
-		this.#cancelOwnAsyncJobs();
-		this.#maintenance.cancelSpeculation();
-		this.#abortAutolearnCapture();
-		await this.#drainAutolearnCapture();
-
 		let sessionTransitioned = false;
 		let advisorRecordersDetached = false;
 		try {
+			const bashTransition = this.#bash.beginSessionTransition();
+			this.#cancelOwnAsyncJobs();
+			this.#maintenance.cancelSpeculation();
+			this.#abortAutolearnCapture();
+			await this.#drainAutolearnCapture();
 			advisorRecordersDetached = true;
 			await this.#advisors.drainAndDetachRecorders();
 			try {
