@@ -155,6 +155,58 @@ async function promptLarge(overrides: Record<string, unknown>, repeats: number) 
 	return { session, noticed, promptTokens, first };
 }
 
+/**
+ * A 200-turn session of short `decision i` prompts beside long replies at a 100k trigger, with kept turns large
+ * enough that the 60% target, not the archive share, bounds the room: frames sized first would fill it and leave
+ * the ~6k tokens of prompts a cut remainder.
+ */
+function createDecisionSession(
+	model: Model = OPUS_200K,
+	overrides: Record<string, unknown> = {},
+	body: (i: number) => string = () => FILLER.repeat(2),
+): AgentSession {
+	const sessionManager = SessionManager.inMemory();
+	const turns = 200;
+	for (let i = 0; i < turns; i++) {
+		const timestamp = Date.now() - (turns - i) * 1000;
+		sessionManager.appendMessage({
+			role: "user",
+			content: [{ type: "text", text: `decision ${i}: keep rule ${i}. ${body(i)}` }],
+			timestamp,
+		});
+		sessionManager.appendMessage({
+			...assistant(model, `reply ${i}: ${FILLER.repeat(64)}`, 1000, 1000),
+			timestamp: timestamp + 100,
+		});
+	}
+	return harness.create(
+		model,
+		{
+			"compaction.methodOrder": ["snapcompact", "soft"],
+			"compaction.autoContinue": false,
+			"compaction.keepRecentTokens": 8_000,
+			"compaction.thresholdTokens": 100_000,
+			...overrides,
+		},
+		{ sessionManager },
+	);
+}
+
+/** The retained-prompt text beside the session's archive, or "" when it keeps none. */
+function retainedPromptText(session: AgentSession): string {
+	const summary = session.messages.find(message => message.role === "compactionSummary");
+	const prompts = summary?.role === "compactionSummary" ? summary.retainedPrompts?.[0] : undefined;
+	return prompts?.type === "text" ? prompts.text : "";
+}
+
+/** The oldest summarized prompt survives beside the archive, uncut, and the context stays under the 60% target. */
+function expectEveryDecisionRetained(session: AgentSession): void {
+	const retained = retainedPromptText(session);
+	expect(retained).toContain("decision 0: keep rule 0");
+	expect(retained).not.toContain("The retained budget ran out");
+	expect(storedContextTokens(session)).toBeLessThanOrEqual(TARGET * 100_000);
+}
+
 /** A manual snapcompact pass at a 100k trigger lands between 40% and the 60% target. */
 function expectInTargetBand(session: AgentSession): void {
 	const stored = storedContextTokens(session);
@@ -211,42 +263,11 @@ describe("snapcompact archive sized by the compaction trigger", () => {
 	});
 
 	it("keeps every summarized user prompt beside an archive whose frames would fill the target", async () => {
-		// ~6k tokens of prompts beside long replies, with kept turns large enough that the 60% target, not the
-		// archive share, bounds the room: frames sized first would fill it and leave the prompts a cut remainder.
-		const sessionManager = SessionManager.inMemory();
-		const turns = 200;
-		for (let i = 0; i < turns; i++) {
-			const timestamp = Date.now() - (turns - i) * 1000;
-			sessionManager.appendMessage({
-				role: "user",
-				content: [{ type: "text", text: `decision ${i}: keep rule ${i}. ${FILLER.repeat(2)}` }],
-				timestamp,
-			});
-			sessionManager.appendMessage({
-				...assistant(OPUS_200K, `reply ${i}: ${FILLER.repeat(64)}`, 1000, 1000),
-				timestamp: timestamp + 100,
-			});
-		}
-		const session = harness.create(
-			OPUS_200K,
-			{
-				"compaction.methodOrder": ["snapcompact", "soft"],
-				"compaction.autoContinue": false,
-				"compaction.keepRecentTokens": 8_000,
-				"compaction.thresholdTokens": 100_000,
-			},
-			{ sessionManager },
-		);
+		const session = createDecisionSession();
 		await session.compact(undefined, { mode: "snapcompact" });
 
 		expect(latestArchive(session)?.frames.length).toBeGreaterThan(1);
-		const summary = session.messages.find(message => message.role === "compactionSummary");
-		const prompts = summary?.role === "compactionSummary" ? summary.retainedPrompts?.[0] : undefined;
-		const retained = prompts?.type === "text" ? prompts.text : "";
-		// The oldest summarized prompt survives, uncut: the frames were sized around the prompts.
-		expect(retained).toContain("decision 0: keep rule 0");
-		expect(retained).not.toContain("The retained budget ran out");
-		expect(storedContextTokens(session)).toBeLessThanOrEqual(TARGET * 100_000);
+		expectEveryDecisionRetained(session);
 	});
 
 	it("sizes the trigger room without the kept turns' opaque reasoning replay bytes", async () => {
@@ -445,6 +466,56 @@ describe("snapcompact archive sized by the compaction trigger", () => {
 		expect(last).toBeLessThan(30);
 		expect(latestArchive(session)?.frames.length).toBe(last);
 		expectInTargetBand(session);
+	});
+
+	it.skipIf(!CJK_DRAWABLE)("keeps the newest token-dense prompts when the block outgrows its reserve", async () => {
+		// ~60k tokens of CJK prompts, ~3x their ~4 chars a token budget: past half the archive room, so the reserve caps them.
+		const session = createDecisionSession(OPUS_200K, {}, () => CJK_FILLER.repeat(16));
+		await session.compact(undefined, { mode: "snapcompact" });
+
+		expect(latestArchive(session)).toBeDefined();
+		const retained = retainedPromptText(session);
+		// Cut to the reserve, by the prompts' real token count rather than their ~4 chars a token budget.
+		expect(retained).toContain("The retained budget ran out");
+		const firstKeptEntryId = compactions(session).at(-1)?.firstKeptEntryId ?? "";
+		const newest = pendingRetainedPromptsBlock(session.sessionManager.getModelBranch(), firstKeptEntryId, 200)?.text;
+		const newestDecision = newest?.match(/decision \d+: keep rule \d+\. \S+/g)?.at(-1);
+		expect(newestDecision).toBeDefined();
+		expect(retained).toContain(newestDecision ?? "");
+		expect(storedContextTokens(session)).toBeLessThanOrEqual(TARGET * 100_000);
+	});
+
+	it("fits the retained prompts under a window whose reserve sits below the trigger's target", async () => {
+		// The window less its 55k reserve (45k) holds less than 60% of the 99k trigger (59.4k), and ~23k tokens of
+		// prompts would fill the trigger's room past it.
+		const session = createDecisionSession(
+			pinnedModel("anthropic", "claude-opus-5-5", 100_000),
+			{ "compaction.thresholdTokens": 99_000, "compaction.reserveTokens": 55_000 },
+			() => FILLER.repeat(10),
+		);
+		await session.compact(undefined, { mode: "snapcompact" });
+
+		expect(latestArchive(session)).toBeDefined();
+		expect(retainedPromptText(session)).toContain("decision");
+		expect(storedContextTokens(session)).toBeLessThanOrEqual(100_000 - 55_000);
+	});
+
+	it("keeps the retained prompts' reserve when it re-renders an overshooting archive", async () => {
+		const session = createDecisionSession();
+		const compact = snapcompact.compact;
+		const calls: number[] = [];
+		vi.spyOn(snapcompact, "compact").mockImplementation((preparation, options) => {
+			calls.push(options?.maxFrames ?? -1);
+			// First render ignores the budget, as if the text estimate had run short.
+			return compact(preparation, calls.length === 1 ? { ...options, maxFrames: 30 } : options);
+		});
+
+		await session.compact(undefined, { mode: "snapcompact" });
+
+		// The cut-back fits the frames under the target less the prompts' reserve, not the whole target.
+		expect(calls.length).toBeGreaterThanOrEqual(2);
+		expect(latestArchive(session)?.frames.length).toBeGreaterThan(1);
+		expectEveryDecisionRetained(session);
 	});
 
 	it.each(

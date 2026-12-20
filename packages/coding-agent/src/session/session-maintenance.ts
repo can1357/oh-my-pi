@@ -538,6 +538,11 @@ function withoutRetainedPromptBudget(
 	return undefined;
 }
 
+/** `result` with a zero retained-prompt budget: its rebuild keeps no user prompts beside the archive. */
+function withoutRetainedPrompts(result: snapcompact.CompactionResult): snapcompact.CompactionResult {
+	return { ...result, preserveData: { ...result.preserveData, [RETAINED_PROMPT_BUDGET_KEY]: 0 } };
+}
+
 function mergeLlmCompactionPreserveData(
 	hookPreserveData: Record<string, unknown> | undefined,
 	resultPreserveData: Record<string, unknown> | undefined,
@@ -2080,9 +2085,12 @@ export class SessionMaintenance {
 					// drops them lets an inflating result pass the guard (#10716). The
 					// window-fit check below keeps the full `projected`, which charges the
 					// replayed reasoning the reader bills.
-					const projectedForReduction = this.#projectSnapcompactContextTokens(preparation, snapcompactResult, {
-						excludeEncryptedReasoning: true,
-					});
+					// The archive alone against the history it replaces; the window fit counts the prompts beside it.
+					const projectedForReduction = this.#projectSnapcompactContextTokens(
+						preparation,
+						withoutRetainedPrompts(snapcompactResult),
+						{ excludeEncryptedReasoning: true },
+					);
 					const reductionBaseline = this.#projectPreSnapcompactContextTokens(preparation);
 					if (projectedForReduction >= reductionBaseline) {
 						logger.warn("Snapcompact projection would not reduce context", {
@@ -5159,16 +5167,41 @@ export class SessionMaintenance {
 	 */
 	#retainedPromptReserve(firstKeptEntryId: string, archiveRoom: number): number {
 		if (archiveRoom <= 0) return 0;
-		const block = pendingRetainedPromptsBlock(
+		return this.#fitRetainedPrompts(
 			this.#host.sessionManager.getModelBranch(),
 			firstKeptEntryId,
-			cfgCompactionV2RetainedMessageBudget.get(this.#host.settings),
-		);
-		if (!block) return 0;
-		return Math.min(
-			this.#tokenizer.countTokens(block.text),
-			Math.floor(SNAPCOMPACT_RETAINED_PROMPT_SHARE * archiveRoom),
-		);
+			SNAPCOMPACT_RETAINED_PROMPT_SHARE * archiveRoom,
+		).tokens;
+	}
+
+	/**
+	 * The largest retained-prompt budget, at most `compaction.v2RetainedMessageBudget`, whose block beside an
+	 * archive keeping entries from `firstKeptEntryId` (as {@link pendingRetainedPromptsBlock} renders it) fits
+	 * `roomTokens`, with the block's tokens. The budget counts ~4 chars a token while token-dense text (e.g. CJK)
+	 * bills several times that, so the fit searches the budget against the block's real count.
+	 */
+	#fitRetainedPrompts(
+		path: readonly SessionEntry[],
+		firstKeptEntryId: string,
+		roomTokens: number,
+	): { budget: number; tokens: number } {
+		const room = Math.floor(roomTokens);
+		const blockTokens = (budget: number): number => {
+			const block = pendingRetainedPromptsBlock(path, firstKeptEntryId, budget);
+			return block ? this.#tokenizer.countTokens(block.text) : 0;
+		};
+		const configured = cfgCompactionV2RetainedMessageBudget.get(this.#host.settings);
+		const full = blockTokens(configured);
+		if (full <= room) return { budget: configured, tokens: full };
+		let fit = { budget: 0, tokens: 0 };
+		let over = configured;
+		while (over - fit.budget > 1) {
+			const budget = Math.floor((fit.budget + over) / 2);
+			const tokens = blockTokens(budget);
+			if (tokens <= room) fit = { budget, tokens };
+			else over = budget;
+		}
+		return fit;
 	}
 
 	/**
@@ -5266,8 +5299,9 @@ export class SessionMaintenance {
 				maxFrames = Math.floor((frames * frameByteBudget) / framePayloadBytes);
 			}
 			const projected =
-				this.#projectSnapcompactContextTokens(preparation, result, { excludeEncryptedReasoning: true }) +
-				pendingTokens;
+				this.#projectSnapcompactContextTokens(preparation, withoutRetainedPrompts(result), {
+					excludeEncryptedReasoning: true,
+				}) + pendingTokens;
 			if (projected > frameTarget && frames > 1) {
 				const fit = readsFrames
 					? frames - Math.ceil((projected - frameTarget) / (this.#snapcompactArchiveFrameTokens(archive) / frames))
@@ -5287,17 +5321,22 @@ export class SessionMaintenance {
 			framePayloadBytes = this.#snapcompactFramePayloadBytes(result);
 		}
 		// The rebuild puts the summarized span's user prompts beside the archive; they
-		// get the room the frames leave under the target, which holds at least their
-		// reserve unless the render could not shrink. An unknown window leaves the
+		// get the room the frames leave under both the target (which holds at least
+		// their reserve unless the render could not shrink) and the window less its
+		// reserve, counted as the window fit counts it. An unknown window leaves the
 		// configured budget.
 		if (Number.isFinite(targetTokens)) {
-			const projected =
-				this.#projectSnapcompactContextTokens(preparation, result, { excludeEncryptedReasoning: true }) +
-				pendingTokens;
+			const archiveOnly = withoutRetainedPrompts(result);
+			const triggerRoom =
+				targetTokens -
+				pendingTokens -
+				this.#projectSnapcompactContextTokens(preparation, archiveOnly, { excludeEncryptedReasoning: true });
+			const windowRoom =
+				this.#contextTokenBudget(settings) - this.#projectSnapcompactContextTokens(preparation, archiveOnly);
 			result = this.#withRetainedPromptBudget(
 				result,
 				this.#host.sessionManager.getModelBranch(),
-				targetTokens - projected,
+				Math.min(triggerRoom, windowRoom),
 			);
 		} else {
 			// A budget carried from the previous archive was sized for another trigger.
@@ -5388,6 +5427,16 @@ export class SessionMaintenance {
 		const blocks = archive
 			? snapcompact.historyBlocks(archive, { maxFrameDataBytes: snapcompact.frameDataBytesBudget(model) })
 			: undefined;
+		// The rebuild keeps the summarized span's user prompts beside an archive, at its saved budget.
+		const configuredBudget = cfgCompactionV2RetainedMessageBudget.get(this.#host.settings);
+		const savedBudget = result.preserveData?.[RETAINED_PROMPT_BUDGET_KEY];
+		const retainedPrompts = blocks
+			? pendingRetainedPromptsBlock(
+					this.#host.sessionManager.getModelBranch(),
+					result.firstKeptEntryId,
+					typeof savedBudget === "number" ? Math.min(savedBudget, configuredBudget) : configuredBudget,
+				)
+			: undefined;
 		const summaryMessage = createCompactionSummaryMessage(
 			view?.summary ?? result.summary,
 			result.tokensBefore,
@@ -5395,6 +5444,7 @@ export class SessionMaintenance {
 			{
 				shortSummary: result.shortSummary,
 				blocks,
+				retainedPrompts: retainedPrompts && [retainedPrompts],
 			},
 		);
 		let tokens =
@@ -5920,25 +5970,10 @@ export class SessionMaintenance {
 		path: readonly SessionEntry[],
 		roomTokens: number,
 	): snapcompact.CompactionResult {
-		const room = Math.floor(roomTokens);
-		const configured = cfgCompactionV2RetainedMessageBudget.get(this.#host.settings);
-		const fits = (budget: number): boolean => {
-			const block = pendingRetainedPromptsBlock(path, result.firstKeptEntryId, budget);
-			return !block || this.#tokenizer.countTokens(block.text) <= room;
-		};
+		const { budget } = this.#fitRetainedPrompts(path, result.firstKeptEntryId, roomTokens);
 		// The configured budget fits: nothing to save, and no budget carried from the previous archive either.
-		if (room >= 0 && fits(configured)) {
+		if (budget === cfgCompactionV2RetainedMessageBudget.get(this.#host.settings)) {
 			return { ...result, preserveData: withoutRetainedPromptBudget(result.preserveData) };
-		}
-		let budget = Math.max(0, Math.min(configured, room));
-		// The block's real token count drifts from its ~4 chars/token budget and adds
-		// the retained-prompts template; shrink by the overshoot until it fits.
-		for (let attempt = 0; budget > 0; attempt++) {
-			const block = pendingRetainedPromptsBlock(path, result.firstKeptEntryId, budget);
-			if (!block) break;
-			const overshoot = this.#tokenizer.countTokens(block.text) - room;
-			if (overshoot <= 0) break;
-			budget = attempt < 3 ? Math.max(0, budget - overshoot) : 0;
 		}
 		return { ...result, preserveData: { ...result.preserveData, [RETAINED_PROMPT_BUDGET_KEY]: budget } };
 	}
@@ -7353,12 +7388,11 @@ export class SessionMaintenance {
 							// replay signatures cannot inflate the removable baseline (#10716);
 							// `triggerContextTokens` is already an encrypted-excluded stored
 							// estimate, and `#projectPreSnapcompactContextTokens` now matches it.
+							// The archive alone against the history it replaces; the window fit counts the prompts beside it.
 							const projectedForReduction = this.#projectSnapcompactContextTokens(
 								preparation,
-								snapcompactResult,
-								{
-									excludeEncryptedReasoning: true,
-								},
+								withoutRetainedPrompts(snapcompactResult),
+								{ excludeEncryptedReasoning: true },
 							);
 							// A stored trigger estimate counts the whole standing summary; take
 							// back one a new archive cannot replace, as the local baseline does
