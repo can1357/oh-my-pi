@@ -81,6 +81,13 @@ export interface SearchParams {
 	/** Whether the selected model came from an explicit role-chain entry. */
 	explicit?: boolean;
 	/**
+	 * Whether a keyless path ({@link SearchProvider.isKeyless}) may serve this
+	 * search: `providers.webKeyless`, or a one-shot CLI selector. A provider
+	 * whose configured route fails MUST NOT fall back to a keyless one without
+	 * it. Omitted means allowed.
+	 */
+	keylessAllowed?: boolean;
+	/**
 	 * Optional session id used as the round-robin / sticky key when selecting
 	 * among multiple credentials for the same provider. Pass through from the
 	 * caller's agent session when available; otherwise omit.
