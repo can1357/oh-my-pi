@@ -1114,6 +1114,39 @@ describe("BtwController while working", () => {
 		expect(transcriptCards(ctx, "also add new arrivals")).toEqual([card]);
 	});
 
+	it("with steeringAsideHold answer, places the card where it was sent once it finished and its request reached main", async () => {
+		const pending = Promise.withResolvers<TurnResult>();
+		const turn = vi.fn((_args: SpanTurnArgs) => pending.promise);
+		const session = fakeSession(turn as unknown as Turn, { prompt: mainPrompt(), isStreaming: true });
+		const ctx = makeCtx(session, { steeringAsideHold: "answer" });
+		const controller = track(new BtwController(ctx));
+		const mainSays = (text: string) => ctx.present(() => jsx("md", { text }));
+
+		mainSays("main before");
+		expect(await controller.askWhileWorking(said("also add new arrivals"))).toBe(true);
+		await until(() => turn.mock.calls.length === 1);
+		turn.mock.calls[0]![0].onTextDelta?.("<inject>Also add the new arrivals.</inject>");
+		// Passed to main, but its answer still streams: it stays held.
+		await until(() => heldTone(ctx) === "success");
+		expect(heldCard(ctx)).toContain("also add new arrivals");
+		pending.resolve(reply("<inject>Also add the new arrivals.</inject> Passing it on."));
+		await controller.flush();
+		await drain();
+
+		expect(heldCard(ctx)).toBe("");
+		const [card] = transcriptCards(ctx, "also add new arrivals");
+		expect(card).toContain("Passed to the agent");
+		mainSays("main after");
+		const order = ctx.shell.transcript.blocks().map(block => {
+			const text = nodeText(block.node);
+			return ["main before", "also add new arrivals", "main after"].find(part => text.includes(part));
+		});
+		expect(order).toEqual(["main before", "also add new arrivals", "main after"]);
+		// The run's end places nothing twice.
+		controller.endWorkingSpan("finished");
+		expect(transcriptCards(ctx, "also add new arrivals")).toHaveLength(1);
+	});
+
 	it("places each answer back where its message was sent, in send order, ahead of what main said after", async () => {
 		const turn = vi.fn((_args: SpanTurnArgs) => Promise.resolve(reply("On it.")));
 		const session = fakeSession(turn as unknown as Turn, { prompt: mainPrompt(), isStreaming: true });

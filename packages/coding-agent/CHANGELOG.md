@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Set `steeringAsideHold` to `answer` to move an aside's card back where you sent it once its answer finishes and its request reached the agent, instead of keeping it at the end of the transcript until the agent yields.
+
 ## [19.8.6] - 2026-12-20
 
 ### Fixed

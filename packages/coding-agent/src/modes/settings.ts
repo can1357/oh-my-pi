@@ -1274,6 +1274,20 @@ export const cfgSteeringTarget = register({
 	},
 });
 
+export const cfgSteeringAsideHold = register({
+	id: "steeringAsideHold",
+	type: "enum",
+	values: ["run", "answer"] as const,
+	default: "run",
+	ui: {
+		tab: "interaction",
+		group: "Input",
+		label: "Aside Card Hold",
+		description:
+			"How long an aside's card stays at the transcript's end while the agent works: run holds it until the agent yields; answer moves it back where you sent it once its answer finishes and any request it passed reached the agent",
+	},
+});
+
 export const cfgTuiVimMode = register({
 	id: "tui.vimMode",
 	prepaint: true,

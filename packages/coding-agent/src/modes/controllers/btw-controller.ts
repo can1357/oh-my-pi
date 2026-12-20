@@ -43,7 +43,7 @@ import { type BtwNoteAction, type BtwNoteHost } from "../view-model/overlays/btw
 import { sanitizeErrorLine } from "../view-model/chrome/error-block";
 import type { AgentViewSession, AgentViewSessionManager } from "../../session/agent-session-handle";
 import type { DroppedPrompt } from "../../session/agent-session-types";
-import { cfgBtwInject } from "../settings";
+import { cfgBtwInject, cfgSteeringAsideHold } from "../settings";
 import type { InteractiveModeContext } from "../types";
 import { feedback } from "../view-model/chrome/status-notice";
 
@@ -593,6 +593,16 @@ export class BtwController {
 		this.#asideBlocks.add(view.block);
 	}
 
+	/**
+	 * With `steeringAsideHold: answer`, places the held card in the transcript once it has nothing left to show:
+	 * its answer stopped streaming and no request it holds is still on its way to main.
+	 */
+	#releaseSettledAside(view: BtwAsideView): void {
+		if (view !== this.#heldAside || cfgSteeringAsideHold.get(this.ctx.settings) !== "answer") return;
+		if (view.turn.peek().status === "running" || view.delivery.peek() === "sending") return;
+		this.#placeHeldAside();
+	}
+
 	/** Whether `view` is on screen: held at the transcript's end, or placed in a block the transcript still shows. */
 	#cardShown(view: BtwAsideView, shown?: ReadonlySet<TranscriptBlock>): boolean {
 		if (view === this.#heldAside) return true;
@@ -711,11 +721,13 @@ export class BtwController {
 				this.#injects.set(key, sent ? "sent" : "ready");
 				aside?.delivery.set(sent ? "sent" : "failed");
 				this.#injectsChanged(request.record);
+				if (aside) this.#releaseSettledAside(aside);
 				if (!sent) this.#error(`Aside could not steer the agent: ${reason ?? "dropped"}`);
 			},
 			() => {
 				this.#injects.set(key, "ready");
 				aside?.delivery.set("failed");
+				if (aside) this.#releaseSettledAside(aside);
 			},
 			undefined,
 			// The question's images reach main with the request they belong to.
@@ -1318,6 +1330,7 @@ export class BtwController {
 		if (aside) {
 			const { answer, status, error } = getBtwLatestTurn(request.record);
 			aside.turn.set({ question: aside.turn.peek().question, answer, status, ...(error ? { error } : {}) });
+			this.#releaseSettledAside(aside);
 		}
 	}
 
