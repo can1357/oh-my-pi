@@ -48,6 +48,8 @@ export interface CopySelectorProps {
 	readonly entries: readonly TranscriptEntryLike[];
 	/** The last frames of jobs that settled after their calls returned, by call id (`jobResults`). */
 	readonly jobResults?: ReadonlyMap<string, JobResultData>;
+	/** The `display.requestWarnings` preference for the turns' settled request notes; unset shows them. */
+	readonly showRequestWarnings?: boolean;
 	/** Replaces the "Copy" heading when the picker serves another purpose. */
 	readonly title?: string;
 	/** The pick verb (default "copy"). */
@@ -416,7 +418,7 @@ export function CopySelector(props: CopySelectorProps): JSXNode {
 		return blocks;
 	};
 	const target = (): Target | undefined => targets()[selected()];
-	const views = new TurnViews(props.jobResults);
+	const views = new TurnViews(props.jobResults, props.showRequestWarnings);
 	const messagesOf = (t: Target): AgentMessage[] => t.entries.flatMap(entry => transcriptEntryMessage(entry) ?? []);
 	const action = props.actionLabel ?? "copy";
 

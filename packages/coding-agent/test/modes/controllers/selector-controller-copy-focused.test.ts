@@ -1,6 +1,6 @@
 /** The `/copy` picker lists the transcript on screen: a focused subagent's branch, not the main session's. */
 import { afterEach, beforeEach, describe, expect, it, spyOn, vi } from "bun:test";
-import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { resetSettingsForTest, Settings, settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { SelectorController } from "@oh-my-pi/pi-coding-agent/modes/controllers/selector-controller";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import type { SessionMessageEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
@@ -67,6 +67,7 @@ describe("SelectorController.showCopySelector", () => {
 			sessionManager: main.sessionManager,
 			viewSession: sessionWithReply("worker reply"),
 			showStatus: vi.fn(),
+			settings,
 		} as unknown as InteractiveModeContext;
 
 		await new SelectorController(ctx).showCopySelector();

@@ -7,6 +7,7 @@ import { paintNode, staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
 import { stripEscapes } from "@oh-my-pi/pi-tui/text/ansi";
 import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
 import { RequestTrace } from "../../../../src/session/request-trace";
+import { TurnViews } from "../../../../src/ui/overlays/pickers/transcript-turns";
 import {
 	AssistantMessageBlock,
 	type AssistantMessageModel,
@@ -170,8 +171,43 @@ describe("the settled request note", () => {
 		expect(rows({ message: signal(retried), finalized: true })).toContain(
 			"1 provider retry (529) · stream silent 1m35s",
 		);
+		expect(rows({ message: signal(retried), finalized: true, showRequestWarnings: false })).not.toContain(
+			"1 provider retry",
+		);
 		expect(rows({ message: signal(healthy), finalized: true })).not.toMatch(
 			/provider retr|stream silent|first token/,
 		);
+	});
+
+	test("a served-model divider follows the same request warnings preference", () => {
+		const message = signal(reply([{ type: "text", text: "done" }]));
+		const servedModelMismatch = signal({
+			requested: "claude-sonnet-4-5",
+			served: "claude-haiku-4-5",
+			provider: "anthropic",
+		});
+		expect(rows({ message, finalized: true, servedModelMismatch })).toContain("served claude-haiku-4-5");
+		expect(rows({ message, finalized: true, servedModelMismatch, showRequestWarnings: false })).not.toContain(
+			"served claude-haiku-4-5",
+		);
+	});
+});
+
+describe("the settled request note in transcript selector turns", () => {
+	const retried = () =>
+		reply([{ type: "text", text: "done" }], {
+			providerRetries: [{ at: T, attempt: 1, maxAttempts: 11, status: 529, delayMs: 8_000 }],
+		});
+	const painted = (views: TurnViews) =>
+		stripEscapes(
+			paintNode(staticEnvironment(loadThemeSync("dark")), views.blocks("turn", [retried()])[0]!, 120).rows.join(
+				"\n",
+			),
+		);
+
+	test("a turn keeps its note unless the preference hides it", () => {
+		expect(painted(new TurnViews())).toContain("1 provider retry (529)");
+		expect(painted(new TurnViews(undefined, true))).toContain("1 provider retry (529)");
+		expect(painted(new TurnViews(undefined, false))).not.toContain("1 provider retry");
 	});
 });

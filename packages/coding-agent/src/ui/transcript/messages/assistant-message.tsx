@@ -115,6 +115,8 @@ export interface AssistantMessageModel {
 	readonly transient?: Reactive<boolean>;
 	/** The block is settled: nothing streams any more. */
 	readonly finalized?: Reactive<boolean>;
+	/** Show the settled request note (retries, slow/stalled stream); default true. */
+	readonly showRequestWarnings?: Reactive<boolean>;
 	/** Thinking hidden (Ctrl+T): only the live head shows. */
 	readonly hideThinking?: Reactive<boolean>;
 	/** Keep finished thinking expanded. */
@@ -678,6 +680,7 @@ export function AssistantMessageBlock(props: { model: AssistantMessageModel }): 
 	const note = computed(() => {
 		const message = reply()?.raw;
 		if (!message || !flag(model.finalized, false) || (model.contentOffset ?? 0) > 0) return undefined;
+		if (!flag(model.showRequestWarnings, true)) return undefined;
 		return requestNote(message);
 	});
 	const rewound = (): boolean => flag(model.rewound, false);
@@ -777,7 +780,8 @@ export function AssistantMessageBlock(props: { model: AssistantMessageModel }): 
 			/>
 			{() => {
 				const info = read(model.servedModelMismatch);
-				return info && <ServedModelMarker info={info} />;
+				if (!info || !flag(model.showRequestWarnings, true)) return undefined;
+				return <ServedModelMarker info={info} />;
 			}}
 			{() => {
 				const info = read(model.cacheInvalidation);

@@ -332,6 +332,7 @@ import {
 	cfgDisplayCacheMissMarker,
 	cfgDisplayCollapseCompacted,
 	cfgDisplayPinnedAgents,
+	cfgDisplayRequestWarnings,
 	cfgDisplayRequestStatusDelaySeconds,
 	cfgDisplayShellVisualization,
 	cfgDisplayStepSummaries,
@@ -567,6 +568,7 @@ const cfgLiveUiSettings = combine({
 	"compaction.modelThresholds": cfgCompactionModelThresholds,
 	"compaction.modelThresholdsEnabled": cfgCompactionModelThresholdsEnabled,
 	"display.toolActivity": cfgDisplayToolActivity,
+	"display.requestWarnings": cfgDisplayRequestWarnings,
 	"display.shellVisualization": cfgDisplayShellVisualization,
 	"terminal.showImages": cfgTerminalShowImages,
 	"terminal.programStatus": cfgTerminalProgramStatus,
@@ -851,6 +853,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		// Set with the terminal's rows (see `init`): a signal, so a resize that keeps the share redraws nothing.
 		figureRows: signal<number | undefined>(undefined),
 		tableCharts: () => this.tableChartsVisible,
+		requestWarnings: signal(true),
 		shellVisualization: signal(true),
 		mcpMarkdown: signal(false),
 		readPreview: signal(true),
@@ -3824,6 +3827,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		display.showImages.set(cfgTerminalShowImages.get(this.settings));
 		display.renderSvg.set(cfgTuiRenderSvg.get(this.settings));
 		display.renderEmbeds.set(cfgTuiRenderEmbeds.get(this.settings));
+		display.requestWarnings.set(cfgDisplayRequestWarnings.get(this.settings));
 		display.shellVisualization.set(cfgDisplayShellVisualization.get(this.settings));
 		display.mcpMarkdown.set(cfgMcpRenderMarkdownResults.get(this.settings));
 		display.readPreview.set(cfgReadToolResultPreview.get(this.settings));
@@ -3901,6 +3905,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		if (
 			any(
 				"terminal.showImages",
+				"display.requestWarnings",
 				"display.shellVisualization",
 				"display.usage.enabled",
 				"display.usage.items",
@@ -3914,6 +3919,8 @@ export class InteractiveMode implements InteractiveModeContext {
 			rebuildChat = true;
 		}
 		if (any("terminal.showImages")) resetDisplay = true;
+		// Notes under replies already in scrollback keep their old visibility until the replay redraws them.
+		if (any("display.requestWarnings")) resetDisplay = true;
 		// Images in scrollback were committed under the old budget; the replay redraws them under the new one.
 		if (any("tui.maxInlineImages")) {
 			this.shell.host?.driver.images.setBudget(next["tui.maxInlineImages"]);

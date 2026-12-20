@@ -39,6 +39,8 @@ function TurnBlocks(props: {
 	readonly expanded: Accessor<boolean>;
 	/** Takes each tool card and read group created. */
 	readonly onExpandable: (item: Expandable) => void;
+	/** Settled request notes under replies (`display.requestWarnings`); unset shows them. */
+	readonly showRequestWarnings?: boolean;
 }): JSXNode {
 	const [message, ...results] = props.messages;
 	if (message?.role === "user") {
@@ -48,7 +50,14 @@ function TurnBlocks(props: {
 	if (message?.role !== "assistant") return null;
 	const expanded = untrack(props.expanded);
 	const blocks: JSXNode[] = [
-		<AssistantMessageBlock model={{ message, finalized: true, expandThinking: props.expanded }} />,
+		<AssistantMessageBlock
+			model={{
+				message,
+				finalized: true,
+				expandThinking: props.expanded,
+				showRequestWarnings: props.showRequestWarnings,
+			}}
+		/>,
 	];
 	let reads: ReadGroup | undefined;
 	for (const part of message.content) {
@@ -104,10 +113,15 @@ export class TurnViews {
 	readonly #expanded = signal(false);
 	readonly #expandables: Expandable[] = [];
 	readonly #jobResults: ReadonlyMap<string, JobResultData> | undefined;
+	readonly #showRequestWarnings: boolean | undefined;
 
-	/** `jobResults`: the last frames of jobs that settled after their calls returned (`jobResults` of the session's entries). */
-	constructor(jobResults?: ReadonlyMap<string, JobResultData>) {
+	/**
+	 * `jobResults`: the last frames of jobs that settled after their calls returned (`jobResults` of the session's entries).
+	 * `showRequestWarnings`: the `display.requestWarnings` preference; unset shows the notes.
+	 */
+	constructor(jobResults?: ReadonlyMap<string, JobResultData>, showRequestWarnings?: boolean) {
 		this.#jobResults = jobResults;
+		this.#showRequestWarnings = showRequestWarnings;
 	}
 
 	/** The blocks of the turn keyed `key` drawing `messages`. */
@@ -118,6 +132,7 @@ export class TurnViews {
 				jobResults={this.#jobResults}
 				expanded={this.#expanded}
 				onExpandable={item => this.#expandables.push(item)}
+				showRequestWarnings={this.#showRequestWarnings}
 			/>
 		));
 	}
