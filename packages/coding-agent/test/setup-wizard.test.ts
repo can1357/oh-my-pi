@@ -16,10 +16,12 @@ import {
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { jsx, signal } from "@oh-my-pi/pi-tui";
 import * as terminalSession from "@oh-my-pi/pi-tui/driver/session";
+import { stripEscapes } from "@oh-my-pi/pi-tui/text/ansi";
 import type { SceneResult, SetupHost } from "../src/ui/setup/types";
 import { SetupWizard, type SetupWizardModel } from "../src/ui/setup/wizard";
 import type { SetupSceneSelectionOptions } from "../src/modes/view-model/setup/wizard";
-import { type LayerTerminal, mountLayer } from "./helpers/layer-terminal";
+import { firstOfKind, type LayerTerminal, mountLayer } from "./helpers/layer-terminal";
+import { fakeHost } from "./ui/setup/host";
 
 function fakeContextWithConfiguredModel(): InteractiveModeContext {
 	return {
@@ -269,6 +271,37 @@ describe("setup wizard glyph scene", () => {
 			term.handleInput("\r");
 			expect(await finished).toBe("done");
 			expect(cfgSymbolPreset.get(settings)).toBe("nerd");
+		});
+	});
+});
+
+describe("setup wizard composer scene", () => {
+	it("moves the sample status from above the Status Band prompt to below the Borderless prompt", async () => {
+		await withScene("composer-shape", fakeHost({ composerShape: "band" }), async term => {
+			const terminalPreview = () => {
+				const lines = term.lines();
+				const heading = lines.findIndex(line => line.trim() === "Preview:");
+				expect(heading).toBeGreaterThanOrEqual(0);
+				return lines.slice(heading + 1);
+			};
+			const nativePreview = () => {
+				const root = term.term.surface.layer()[0];
+				const props = root && firstOfKind(root, "ansi")?.props();
+				const text = props && "text" in props ? props.text : undefined;
+				if (typeof text !== "string") throw new Error("Missing native composer preview");
+				return stripEscapes(text).split("\n");
+			};
+
+			for (const rows of [terminalPreview(), nativePreview()]) {
+				expect(rows[0]).toContain("Example Model");
+				expect(rows[1]).toContain("╰─ Ask anything");
+			}
+
+			term.handleInput("5");
+			for (const rows of [terminalPreview(), nativePreview()]) {
+				expect(rows[0]).toContain("Ask anything");
+				expect(rows[1]).toContain("Example Model");
+			}
 		});
 	});
 });

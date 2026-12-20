@@ -92,7 +92,7 @@ export function composerShapePreviewRows(theme: Theme, id: string, width: number
 	return rows;
 }
 
-function paintPreview(node: UiNode, cx: PaintContext): Block {
+function paintChrome(node: UiNode, cx: PaintContext): Block {
 	const props = node.props() as { term?: ComposerShapePreviewLook };
 	const look = props.term;
 	const chrome = look?.status;
@@ -100,8 +100,12 @@ function paintPreview(node: UiNode, cx: PaintContext): Block {
 		top: (attachment, width) => chrome.composerStatus(cx, attachment, width),
 		bottom: (groups, width) => chrome.bottomBar(cx, groups, width),
 	};
-	const rows = look ? composerShapePreviewRows(cx.theme, look.shape, cx.width, status) : [];
-	return { rows: ["", cx.theme.style("muted", "Preview:"), ...rows] };
+	return { rows: look ? composerShapePreviewRows(cx.theme, look.shape, cx.width, status) : [] };
+}
+
+function paintPreview(node: UiNode, cx: PaintContext): Block {
+	return { rows: ["", cx.theme.style("muted", "Preview:"), ...paintChrome(node, cx).rows] };
 }
 
 defineRolePainter("col", "omp.preview.composer-shape", paintPreview);
+defineRolePainter("col", "omp.preview.composer-shape.chrome", paintChrome);
