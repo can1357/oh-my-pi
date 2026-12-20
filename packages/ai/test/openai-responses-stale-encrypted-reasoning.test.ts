@@ -13,6 +13,9 @@ const META_REFUSAL = "reasoning `encrypted_content` was not issued to this calle
 const GATEWAY_REFUSAL = `Upstream request failed: [invalid_request_error] ${META_REFUSAL}`;
 // A gateway in front of Bedrock refuses a blob from another account without naming `encrypted_content`.
 const BEDROCK_REFUSAL = "Bedrock us-east-1: encrypted reasoning was created for a different account or provider";
+// Bedrock Mantle's gateway refuses a blob issued under the same live, unchanged
+// model with "account or model" instead of "account or provider".
+const MANTLE_REFUSAL = "encrypted reasoning was created for a different account or model";
 
 const model: Model<"openai-responses"> = buildModel(
 	seedModels<"openai-responses">("meta").find(spec => spec.id === "muse-spark-1.3")!,
@@ -84,6 +87,7 @@ function assistantTexts(input: WireItem[]): string[] {
 
 const recovered = () => sse(answer("Summary.", "fresh-blob", "resp_recovered"));
 const bedrockRefusal = () => refusal(BEDROCK_REFUSAL, "validation_error");
+const mantleRefusal = () => refusal(MANTLE_REFUSAL, "validation_error");
 
 describe("Responses replay of refused encrypted reasoning", () => {
 	test("retries once without the refused blobs and keeps visible text and tool history", async () => {
@@ -114,6 +118,21 @@ describe("Responses replay of refused encrypted reasoning", () => {
 
 	test("drops the refused blobs on the retry after a Bedrock gateway's refusal", async () => {
 		const { result, inputs } = await run(staleHistory(), bedrockRefusal, recovered);
+		expect(result.stopReason).toBe("stop");
+		expect(inputs).toHaveLength(2);
+		expect(blobs(inputs[0])).toEqual(["dead-blob-1", "dead-blob-2"]);
+		expect(blobs(inputs[1])).toEqual([]);
+	});
+
+	test("treats a same-model account-bound refusal as refused encrypted reasoning", async () => {
+		const { result, inputs } = await run(staleHistory(), mantleRefusal, mantleRefusal);
+		expect(inputs).toHaveLength(2);
+		expect(result.stopReason).toBe("error");
+		expect(result.errorMessage).toContain("different account or model");
+	});
+
+	test("drops the refused blobs on the retry after a same-model account-bound refusal", async () => {
+		const { result, inputs } = await run(staleHistory(), mantleRefusal, recovered);
 		expect(result.stopReason).toBe("stop");
 		expect(inputs).toHaveLength(2);
 		expect(blobs(inputs[0])).toEqual(["dead-blob-1", "dead-blob-2"]);
