@@ -1947,6 +1947,7 @@ impl Shell {
 		vp.lineage.clone_from(&parent.lineage);
 		let mut route = lineage.unwrap_or(*parent.lineage);
 		route.unit = parent.lineage.unit;
+		route.background |= parent.lineage.background;
 		let root_run = if parent.parent.is_none() {
 			parent.runs.front().map_or(id, |r| r.id)
 		} else {

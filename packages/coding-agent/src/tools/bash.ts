@@ -794,29 +794,43 @@ function isToolCommandLine(command: string, names: ReadonlySet<string>): boolean
 
 /** A run's tool-command lifetime ({@link toolCommandSignal}). */
 interface ToolCommandLifetime {
-	/** Aborts with the run's signal or once the run settled. */
+	/** Foreground commands: the run's signal, plus abort once the run returns for any reason. */
 	readonly signal: AbortSignal;
-	/** The run's own signal: what a background job's commands run under once the run settled. */
-	readonly jobSignal: AbortSignal | undefined;
+	/** Background commands: the run's signal, plus abort only when the run fails, times out or is cancelled. */
+	readonly jobSignal: AbortSignal;
 	/** Whether the run settled: later dispatches come from the background jobs it left. */
 	readonly settled: () => boolean;
+	/** The run completed normally: foreground leftovers stop; background commands keep running. */
+	readonly settle: () => void;
+	/** The run was cancelled, timed out or failed: foreground and background commands still waiting on it end. */
 	readonly end: () => void;
 }
 
 /**
- * The signals a run's tool commands get. Until the run settles they abort with the run's `signal` or
- * once `end` runs as it settles, so an approval a timed-out run left open closes and a late answer runs
- * nothing (#22214). A background job the run left keeps its commands (the shell ends them with the
- * run's last job); those run under `signal` alone and never ask for approval
- * ({@link backgroundJobToolContext}).
+ * The signals a run's tool commands get. Foreground commands abort when the run returns, so an
+ * approval a finished or timed-out command left open closes and a late answer runs nothing (#22214).
+ * Background commands abort only when the run itself fails, times out or is cancelled: a normal
+ * return leaves them running (the shell ends one of them when that job is stopped). They never ask
+ * for approval ({@link backgroundJobToolContext}).
  */
 function toolCommandSignal(signal: AbortSignal | undefined): ToolCommandLifetime {
-	const ended = new AbortController();
+	const foregroundEnded = new AbortController();
+	const runFailed = new AbortController();
+	let settled = false;
+	const withRun = (extra: AbortSignal) => (signal ? AbortSignal.any([signal, extra]) : extra);
 	return {
-		signal: signal ? AbortSignal.any([signal, ended.signal]) : ended.signal,
-		jobSignal: signal,
-		settled: () => ended.signal.aborted,
-		end: () => ended.abort(),
+		signal: withRun(foregroundEnded.signal),
+		jobSignal: withRun(runFailed.signal),
+		settled: () => settled,
+		settle: () => {
+			settled = true;
+			foregroundEnded.abort();
+		},
+		end: () => {
+			settled = true;
+			foregroundEnded.abort();
+			runFailed.abort();
+		},
 	};
 }
 
@@ -1238,8 +1252,10 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 	 * while services can be managed or the session has MCP; undefined when there are none. Every tool
 	 * dispatch runs as a child of `toolCallId` (its `parentToolCallId`). Until the run settles, dispatches
 	 * run under `lifetime.signal`, land in `recorder`, after which `onChange` re-emits the run's frame, and
-	 * may ask for approval. After it, a job's dispatches run under `lifetime.jobSignal`, stay off the
-	 * settled run's card, and a tool needing approval fails instead of prompting.
+	 * may ask for approval. A background job's dispatches reach the handler from its start
+	 * (`ShellCommandRequest.backgroundJob`): they run under `lifetime.jobSignal`, stay off the run's
+	 * card, and a tool needing approval fails instead of prompting. After the run settled, every
+	 * dispatch is a job's. Each command's own `signal` also aborts that command when its job is stopped.
 	 */
 	#shellCommands(
 		names: readonly string[],
@@ -1285,7 +1301,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		if (!live || !job) return undefined;
 		return {
 			names: live.names,
-			handler: request => (lifetime.settled() ? job : live).handler(request),
+			handler: request => (request.backgroundJob || lifetime.settled() ? job : live).handler(request),
 		};
 	}
 
@@ -1908,16 +1924,29 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 						onStart: probe => {
 							pids = probe;
 						},
-					}).finally(() => {
-						commandSignal.end();
-						pids = NO_PIDS;
-						liveTrace = undefined;
-						journal.end();
-						outputTap.close();
-						if (notifyTap !== outputTap) notifyTap.close();
-						// The result that follows carries the job's last output, matches included.
-						notifier?.stop();
-					});
+					})
+						.then(
+							result => {
+								// A run that completed normally leaves its background jobs' commands running; a
+								// cancelled or timed-out one ends the commands still waiting on it.
+								if (result.cancelled) commandSignal.end();
+								else commandSignal.settle();
+								return result;
+							},
+							error => {
+								commandSignal.end();
+								throw error;
+							},
+						)
+						.finally(() => {
+							pids = NO_PIDS;
+							liveTrace = undefined;
+							journal.end();
+							outputTap.close();
+							if (notifyTap !== outputTap) notifyTap.close();
+							// The result that follows carries the job's last output, matches included.
+							notifier?.stop();
+						});
 					if (result.artifactError) latestProgressDetails = { meta: { artifactError: result.artifactError } };
 					const wallTimeMs = performance.now() - wallTimeStart;
 					const rawResult = await this.#buildCompletedResult(result, options.timeoutSec, {
@@ -2828,7 +2857,19 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 							: undefined,
 					onMinimizedSave: originalText =>
 						saveOutputArtifact(this.session, sanitizeOutput?.(originalText) ?? originalText),
-				}).finally(commandSignal.end);
+				}).then(
+					result => {
+						// A run that completed normally leaves its background jobs' commands running; a
+						// cancelled or timed-out one ends the commands still waiting on it.
+						if (result.cancelled) commandSignal.end();
+						else commandSignal.settle();
+						return result;
+					},
+					error => {
+						commandSignal.end();
+						throw error;
+					},
+				);
 		const wallTimeMs = performance.now() - wallTimeStart;
 		if (result.cancelled) {
 			// A cancelled result is either a timeout (the command's deadline fired)

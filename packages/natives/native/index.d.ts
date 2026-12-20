@@ -5260,6 +5260,19 @@ export interface ShellCommandRequest {
    * absent when no argument is one.
    */
   jobs?: Record<string, number>
+  /**
+   * Whether the command runs in a background job (or a process it left):
+   * nobody waits on the call that started the job, so the handler must not
+   * prompt or tie the call to that run.
+   */
+  backgroundJob: boolean
+  /**
+   * Aborted when this command is cancelled (a job stop, a child deadline,
+   * `timeout`) or abandoned before the handler replies. A reply is not a
+   * cancellation, even though the shell drops the finished task. Sibling
+   * commands keep their own.
+   */
+  signal: AbortSignal
 }
 
 /** Shell-composable response of a session command. */

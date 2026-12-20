@@ -170,6 +170,59 @@ describe("Shell session commands", () => {
 		expect(after.output).toBe("after");
 	});
 
+	it("does not abort a command signal after the handler returns successfully", async () => {
+		const shell = new Shell();
+		let aborted = false;
+		const second = Promise.withResolvers<boolean>();
+		const { result, output } = await run(shell, "{ probe one; probe two; } & echo started", {
+			names: ["probe"],
+			handler: async request => {
+				if (request.argv[0] === "one") {
+					request.signal.addEventListener("abort", () => {
+						aborted = true;
+					});
+					return ok("one\n");
+				}
+				// The first command's task has been dropped. Give its cancel notice a turn to arrive.
+				await new Promise(resolve => setImmediate(resolve));
+				await new Promise(resolve => setImmediate(resolve));
+				second.resolve(aborted);
+				return ok("two\n");
+			},
+		});
+		expect(result.exitCode).toBe(0);
+		expect(output).toContain("started");
+		expect(await second.promise).toBe(false);
+		await new Promise(resolve => setImmediate(resolve));
+		expect(aborted).toBe(false);
+	});
+
+	it("aborts a command signal when the shell abandons the call", async () => {
+		const started = Promise.withResolvers<void>();
+		let aborted = false;
+		const active = run(
+			new Shell(),
+			"probe pending",
+			{
+				names: ["probe"],
+				handler: request => {
+					request.signal.addEventListener("abort", () => {
+						aborted = true;
+					});
+					started.resolve();
+					return never();
+				},
+			},
+			{ timeoutMs: 50 },
+		);
+		await started.promise;
+		const { result } = await active;
+		expect(result.timedOut).toBeTrue();
+		await new Promise(resolve => setImmediate(resolve));
+		await new Promise(resolve => setImmediate(resolve));
+		expect(aborted).toBe(true);
+	});
+
 	it("cancels a pending call when the run's signal aborts", async () => {
 		const controller = new AbortController();
 		const started = Promise.withResolvers<void>();

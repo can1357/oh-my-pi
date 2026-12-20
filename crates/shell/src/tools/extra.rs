@@ -210,7 +210,7 @@ impl Extra {
 						(id, label)
 					});
 					let label = own.map_or(self.child.label, |(_, label)| label);
-					let lineage = Lineage { label, detached: false, unit: None };
+					let lineage = Lineage { label, detached: false, unit: None, background: false };
 					let builtin = matches!(program, Program::Builtin);
 					let (script, lone_program) = script(*command, &program, &running.env_names);
 					// A held job passes to the subshell of a command that is one
@@ -782,7 +782,11 @@ mod tests {
 
 		struct Quiet;
 		impl SessionCommandHandler for Quiet {
-			fn call(&self, _request: SessionCommandRequest) -> SessionCommandFuture {
+			fn call(
+				&self,
+				_request: SessionCommandRequest,
+				_cancel: CancellationToken,
+			) -> SessionCommandFuture {
 				Box::pin(async {
 					Ok(SessionCommandResult {
 						stdout:    String::new(),

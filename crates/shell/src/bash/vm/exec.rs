@@ -4197,6 +4197,11 @@ fn spawn(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, unit: &Arc<Unit>, op: 
 						.units
 						.get(&vp.vpid)
 						.map_or_else(|| vp.lineage.run(), |u| u.run);
+					// Mark the job whether or not the host tracks it: a session
+					// command it runs must not wait on the call that started it.
+					child
+						.lineage
+						.set(crate::bash::Lineage { background: true, ..*child.lineage }, run);
 					let admission = cx.host.unit_started(&UnitStart {
 						parent: vp.lineage.unit,
 						run,
@@ -4602,6 +4607,11 @@ fn start_coproc(
 	if !job_control(k, cx, vp) {
 		ignore_async_signals(k, cx, &mut child);
 	}
+	// A coprocess is a background job of its own, tracked or not.
+	let run = child.lineage.run();
+	child
+		.lineage
+		.set(crate::bash::Lineage { background: true, ..*child.lineage }, run);
 	// A job of its own under job control (never in the foreground).
 	super::jobctl::own_job(k, child.vpid);
 	let vpid = child.vpid;

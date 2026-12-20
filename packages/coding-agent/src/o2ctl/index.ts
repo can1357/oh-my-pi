@@ -40,10 +40,12 @@ export function shellCommandsWithO2ctl(
 	if (names.length === 0 && !o2ctl) return undefined;
 	return {
 		names: o2ctl ? [...names, O2CTL_COMMAND] : [...names],
-		handler: request =>
-			o2ctl && request.name === O2CTL_COMMAND
-				? runO2ctlCommand(session, request, namespaces, signal)
-				: tools(request),
+		handler: request => {
+			const stop = request.signal ? (signal ? AbortSignal.any([signal, request.signal]) : request.signal) : signal;
+			return o2ctl && request.name === O2CTL_COMMAND
+				? runO2ctlCommand(session, request, namespaces, stop)
+				: tools(request);
+		},
 	};
 }
 

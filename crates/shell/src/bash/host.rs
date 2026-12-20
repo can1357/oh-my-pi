@@ -366,25 +366,30 @@ crate::bash::packed_names::packed_names!(Via);
 /// Arguments of [`Host::start`].
 pub struct Invocation<'a> {
 	/// Command name and arguments, after expansion.
-	pub argv:      &'a [BString],
+	pub argv:           &'a [BString],
 	/// Environment of the command.
-	pub env:       &'a EnvView,
+	pub env:            &'a EnvView,
 	/// Working directory.
-	pub cwd:       &'a BStr,
+	pub cwd:            &'a BStr,
 	/// fds 0, 1, 2.
-	pub stdio:     [FdRef; 3],
+	pub stdio:          [FdRef; 3],
 	/// Further fds (`3>file cmd`).
-	pub extra_fds: &'a [(i32, FdRef)],
+	pub extra_fds:      &'a [(i32, FdRef)],
 	/// Output tag of this execution.
-	pub tag:       CmdTag,
+	pub tag:            CmdTag,
 	/// Virtual process running it.
-	pub vpid:      Vpid,
+	pub vpid:           Vpid,
 	/// File-creation mask: the shell's `umask`.
-	pub umask:     u32,
+	pub umask:          u32,
 	/// Arguments that are job specs (`%1`, `%%`, `%name`) naming a job of the
 	/// invoking shell that runs a program, each with that program's OS pid:
 	/// what `jobs -x` would put in their place. Empty when none is.
-	pub jobs:      &'a [(BString, u32)],
+	pub jobs:           &'a [(BString, u32)],
+	/// Whether the command runs in a background job (or a process it left),
+	/// including one the host does not track: no call waits on it, so its
+	/// session commands must not prompt for approval or end with the run
+	/// that started it.
+	pub background_job: bool,
 }
 
 /// A native command running on host threads or inline.
@@ -530,18 +535,23 @@ pub enum ChildRedir {
 pub struct Lineage {
 	/// Host-chosen label of the innermost labeled subshell tree; 0 outside
 	/// any. A labeled subshell inside another replaces its parent's label.
-	pub label:    u32,
+	pub label:      u32,
 	/// The tree is detached (`nohup`): once set, every descendant keeps it.
 	/// [`ControlHandle::cancel`](crate::bash::ControlHandle::cancel) leaves
 	/// detached vprocs and their externals running, and a host must not
 	/// signal or kill a detached external when its [`ExtProc`] is dropped
 	/// (shell teardown); it still delivers [`ExtProc::signal`], which the
 	/// engine sends only for signals aimed at the tree (`kill`).
-	pub detached: bool,
+	pub detached:   bool,
 	/// Nearest observed background command. Never part of a restored shell
 	/// image.
 	#[serde(skip)]
-	pub unit:     Option<JobToken>,
+	pub unit:       Option<JobToken>,
+	/// The vproc was launched as a background job (`&`, a coprocess) or
+	/// descended from one, whether or not the host tracks that job. A fresh
+	/// lineage a callout builds still keeps it.
+	#[serde(default)]
+	pub background: bool,
 }
 
 /// A background command about to start.
