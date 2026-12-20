@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Native view: `md` nodes carry the routed link schemes as `links`, and Tern's `link` action on one arrives as a `select` of the href, as the terminal painter sends it ([#23683](https://github.com/can1357/oh-my-pi/pull/23683) by [@materemias](https://github.com/materemias))
+
 ## [19.8.5] - 2026-12-20
 
 ### Changed

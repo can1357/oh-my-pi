@@ -22,6 +22,7 @@ import { NativeBackend, RESYNC_INTERVAL_MS, STALLED_ACK_MS } from "@oh-my-pi/pi-
 import { registerBlob } from "@oh-my-pi/pi-tui/native/blobs";
 import { installNativeStylesheet } from "@oh-my-pi/pi-tui/native/stylesheets";
 import { BLOB_REPLY_MS, TspConnection } from "@oh-my-pi/pi-tui/native/connection";
+import { setLinkSchemes } from "@oh-my-pi/pi-tui/term/painters/md";
 import type { TspEvent, TspOp } from "@oh-my-pi/pi-wire";
 import { FakeTern, type FakeTernOptions, ManualClock, type ModelDocument, sha256 } from "./fake-tern";
 
@@ -1139,6 +1140,38 @@ describe("native pacing and transport", () => {
 		h.fire({ ev: "action", sf: "s:t", id: "main/form/submit", act: "click" });
 		// Held behind the credit, the form would stay on screen: further clicks would name a node already let go of.
 		expect(h.doc().nodes.has("main/form")).toBe(false);
+	});
+
+	it("sends an md the link schemes routed here and hands a click on one back as the href's select", async () => {
+		try {
+			const picked: string[] = [];
+			const acts: string[] = [];
+			const h = await mount(() => ({
+				main: (
+					<col key="reply" onSelect={href => picked.push(href)} onAction={act => acts.push(act)}>
+						<md key="text" text="[grow this](cc-stretch:open/1/0/2)" />
+						<md key="thought" text="[aside](cc-stretch:open/1/0/3)" links={[]} />
+						<button key="b" text="Link" />
+					</col>
+				),
+			}));
+			expect(h.doc().nodes.get("main/reply/text")?.p.links).toBeUndefined();
+			// Schemes routed after the reply is on screen reach it, and leave it once no longer routed.
+			h.run(() => setLinkSchemes(["cc-stretch"]));
+			expect(h.doc().nodes.get("main/reply/text")?.p.links).toEqual(["cc-stretch"]);
+			expect(h.doc().nodes.get("main/reply/thought")?.p.links).toEqual([]);
+			h.fire({ ev: "action", sf: "s:t", id: "main/reply/text", act: "link", value: "cc-stretch:open/1/0/2" });
+			expect(picked).toEqual(["cc-stretch:open/1/0/2"]);
+			// Another node's own `link` action stays an action.
+			h.fire({ ev: "action", sf: "s:t", id: "main/reply/b", act: "link", value: "x" });
+			expect(acts).toEqual(["link"]);
+			h.run(() => setLinkSchemes([]));
+			expect(h.doc().nodes.get("main/reply/text")?.p.links).toBeUndefined();
+			// Nothing routed: a node's own `links` are not sent either.
+			expect(h.doc().nodes.get("main/reply/thought")?.p.links).toBeUndefined();
+		} finally {
+			setLinkSchemes([]);
+		}
 	});
 
 	it("echoes a key typed while a split redraw is in flight once the split is out", async () => {
