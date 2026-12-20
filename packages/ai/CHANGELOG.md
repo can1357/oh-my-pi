@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed Claude subscription requests to newly released models failing once with `claude_code_version_too_old`; the current Claude Code version is now looked up from npm. Set `PI_AI_CLAUDE_CODE_VERSION` to pin it ([#19913](https://github.com/can1357/oh-my-pi/pull/19913) by [@Xytronix](https://github.com/Xytronix))
+
 ## [19.8.5] - 2026-12-20
 
 ### Changed
