@@ -36,7 +36,7 @@ import {
 	cfgProvidersAnthropicCacheKeepalive,
 	cfgProvidersAnthropicDumpRefusals,
 	cfgProvidersAnthropicSlowMode,
-	cfgProvidersCacheRetention,
+	configuredCacheRetention,
 	cfgProvidersDeltaTunnel,
 	cfgProvidersGeminiStreamToolArguments,
 	cfgProvidersKimiApiFormat,
@@ -150,12 +150,9 @@ export function createSettingsAwareStreamFn(
 			model.api === "openai-codex-responses" || model.api === "openai-responses"
 				? cfgTextVerbosity.get(settings)
 				: undefined;
-		// "auto" leaves the option unset so provider defaults and the
-		// PI_CACHE_RETENTION env override keep working; anything else is an
-		// explicit per-request retention (long restores 1h Anthropic TTLs and
+		// An explicit per-request retention (long restores 1h Anthropic TTLs and
 		// implicitly disables the short-entry keep-alive refresh loop).
-		const cacheRetentionSetting = cfgProvidersCacheRetention.get(settings);
-		const cacheRetention = cacheRetentionSetting === "auto" ? undefined : cacheRetentionSetting;
+		const cacheRetention = configuredCacheRetention(settings);
 		const streamFirstEventTimeoutMs = timeoutSecondsToMs(cfgProvidersStreamFirstEventTimeoutSeconds.get(settings));
 		const streamIdleTimeoutMs = timeoutSecondsToMs(cfgProvidersStreamIdleTimeoutSeconds.get(settings));
 		// Server-side fallback (opt-in): when the user enables it, inject the

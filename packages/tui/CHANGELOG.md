@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [19.8.5] - 2026-12-20
+
 ### Changed
 
 - Updated the working spinner to a three-dot snake around the full Braille cell, so it is vertically centered instead of sitting high.

@@ -57,6 +57,7 @@ pub mod vfs;
 mod suites;
 
 pub mod approval;
+mod ascii;
 pub mod cancel;
 mod child_session;
 mod cmd_dialect;
