@@ -97,6 +97,11 @@ export function countNewlines(text: string): number {
 	return count;
 }
 
+/** Every whitespace run (line breaks and tabs included) collapsed to one space, trimmed. */
+export function flattenLine(text: string): string {
+	return text.replace(/\s+/g, " ").trim();
+}
+
 /**
  * Truncate a string to maxLen characters, appending an ellipsis if truncated.
  * For display-width-aware truncation (terminals), use `truncate` from @oh-my-pi/pi-tui/text/width.

@@ -865,3 +865,34 @@ describe("In-band arg spill healing", () => {
 		expect(() => run(todoSchema, { op })).toThrow('Validation failed for tool "t"');
 	});
 });
+
+// Object.prototype members (`toString`, `constructor`, `valueOf`) are absent unless the call sends them.
+describe("property names shadowing Object.prototype", () => {
+	passes([
+		[
+			"an omitted optional toString is not validated",
+			open({ to: str, toString: str }, ["to"]),
+			{ to: "now" },
+			{ to: "now" },
+		],
+		[
+			"an absent inherited key does not trigger dependentRequired or dependentSchemas",
+			{
+				...open({ valueOf: str, to: str }, []),
+				dependentRequired: { valueOf: ["to"] },
+				dependentSchemas: { valueOf: { required: ["to"] } },
+			},
+			{},
+			{},
+		],
+	]);
+
+	it("rejects a missing required constructor", () => {
+		expect(errorOf(() => run(open({ constructor: str }), {}))).toContain("constructor: is required");
+	});
+
+	it("rejects a present key whose dependency is an absent inherited name", () => {
+		const schema = { ...open({ to: str }, []), dependentRequired: { to: ["toString"] } };
+		expect(errorOf(() => run(schema, { to: "now" }))).toContain('toString: is required when "to" is present');
+	});
+});
