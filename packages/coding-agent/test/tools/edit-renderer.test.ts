@@ -1,5 +1,6 @@
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
+import * as os from "node:os";
 import * as path from "node:path";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import { createCheckoutNotice } from "../../src/edit/checkout-notice";
@@ -426,6 +427,37 @@ describe("edit tool card", () => {
 		expect(rendered).toContain("No changes were made");
 		expect(rendered).toContain("scripts/real.ts");
 		expect(rendered).not.toContain("WRONG");
+	});
+
+	it("shortens home paths in preview and final error displays", () => {
+		const home = path.join(os.tmpdir(), "omp-edit-home");
+		const target = path.join(home, "repo", "a.txt");
+		const spy = vi.spyOn(os, "homedir").mockReturnValue(home);
+		try {
+			const previewError = callText(
+				{ file_path: target },
+				{ editMode: "replace", context: { editDiffPreview: { error: `No changes would be made to ${target}.` } } },
+			);
+			expect(previewError).toContain("~/repo/a.txt");
+			expect(previewError).not.toContain(home);
+
+			const error = `Update operation requires diff (hunks): ${target} has no diff. Add @@ hunks to the entry's diff, or use op=delete to remove the file. Put \`diff\` first in the entry, before \`op\`. No file was changed.`;
+			const finalError = plain(
+				resultRows(
+					{
+						content: [{ type: "text", text: error }],
+						details: { diff: "", op: "update", path: target },
+						isError: true,
+					},
+					{ file_path: target },
+					{ editMode: "patch" },
+				),
+			).join("\n");
+			expect(finalError).toContain("~/repo/a.txt");
+			expect(finalError).not.toContain(home);
+		} finally {
+			spy.mockRestore();
+		}
 	});
 });
 
