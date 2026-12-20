@@ -4,6 +4,7 @@
 
 ### Added
 
+- Added `task.capEffortAtParent` (default on): turn it off to let subagents think at their own configured level, above the agent that spawned them, so a lead at `medium` can run a worker whose role is set to `:xhigh` ([#23614](https://github.com/can1357/oh-my-pi/pull/23614) by [@turgaybulut](https://github.com/turgaybulut)).
 - `display.compactionHistoryLimit` limits the live transcript to the last N compactions when `display.collapseCompacted` is off ([#23007](https://github.com/can1357/oh-my-pi/pull/23007) by [@nikimagic](https://github.com/nikimagic)).
 
 ## [19.8.6] - 2026-12-20
