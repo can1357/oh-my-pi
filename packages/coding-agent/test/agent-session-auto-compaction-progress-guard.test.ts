@@ -487,7 +487,7 @@ describe("AgentSession auto-compaction progress guard", () => {
 				seedPriorTurns();
 			}
 			if (window) {
-				session.agent.setModel({ ...session.agent.state.model, contextWindow: window, maxTokens: 1024 });
+				session.agent.setModel({ ...session.agent.requireModel(), contextWindow: window, maxTokens: 1024 });
 				cfgContextPromotionEnabled.set(session.settings, false);
 			}
 			if (reserve) cfgCompactionReserveTokens.set(session.settings, reserve);

@@ -12,13 +12,14 @@ import { summarizeUsageResetCredits } from "../../session/usage-display";
 
 const CODEX_PROVIDER_ID = "openai-codex";
 const CLAUDE_PROVIDER_ID = "anthropic";
+const STENCIL_PROVIDER_ID = "stencil";
 
 /** Strip control characters and fold line breaks so stored or provider text stays on one line. */
 export function oneLine(value: string): string {
 	return sanitizeText(value.replace(/[\r\n\t]+/g, " "));
 }
 
-/** Provider id a saved-reset target names; `claude` and `codex` are aliases. */
+/** Provider id a saved-reset target names; `claude`, `codex`, `omp` and `pass` are aliases. */
 export function normalizeResetProvider(value: string): string | undefined {
 	switch (value.trim().toLowerCase()) {
 		case "anthropic":
@@ -27,6 +28,10 @@ export function normalizeResetProvider(value: string): string | undefined {
 		case "openai-codex":
 		case "codex":
 			return CODEX_PROVIDER_ID;
+		case "stencil":
+		case "omp":
+		case "pass":
+			return STENCIL_PROVIDER_ID;
 		default:
 			return undefined;
 	}
@@ -43,10 +48,15 @@ export interface ResetUsageTarget {
 export function parseResetUsageTarget(arg: string, command: string): ResetUsageTarget | { error: string } {
 	const text = arg.trim();
 	const slash = text.indexOf("/");
-	if (slash <= 0) return { error: `Choose an account with \`${command} <provider>/<credential id>\`.` };
+	if (slash <= 0)
+		return {
+			error: `Choose an account with \`${command} <provider>/<credential id>\`.`,
+		};
 	const provider = normalizeResetProvider(text.slice(0, slash));
 	if (!provider) {
-		return { error: `Unknown reset provider "${oneLine(text.slice(0, slash))}". Use anthropic or openai-codex.` };
+		return {
+			error: `Unknown reset provider "${oneLine(text.slice(0, slash))}". Use anthropic, openai-codex or stencil.`,
+		};
 	}
 	return {
 		provider,
@@ -75,7 +85,9 @@ export function resolveResetUsageTarget(
 		return credentialId !== undefined && candidate.target.credentialId === credentialId;
 	});
 	if (!account) {
-		return { error: `No stored account matches "${oneLine(arg.trim())}". List choices with \`${command}\`.` };
+		return {
+			error: `No stored account matches "${oneLine(arg.trim())}". List choices with \`${command}\`.`,
+		};
 	}
 	if (account.error) {
 		return {
@@ -186,6 +198,10 @@ export function describeRedeemOutcome(outcome: ResetCreditRedeemOutcome, label: 
 			return `${label}${provider}: couldn't load this account's saved resets (network/auth) — nothing was spent, try again.`;
 		case "nothing_to_reset":
 			return `${label}${provider}: nothing to reset right now — your covered limits aren't constrained, so no credit was spent.`;
+		case "plan_inactive":
+			return `${label}${provider}: the omp pass plan is not active, so no reset was spent.`;
+		case "reset_requires_login":
+			return `${label}${provider}: saved resets need an omp login, not an API key — run /login stencil.`;
 		case "no_account":
 			return `Could not find the stored account ${label}${provider}.`;
 		case "account_unavailable":

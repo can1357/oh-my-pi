@@ -458,6 +458,7 @@ function overlayInputOf(method: string, params: Record<string, unknown> | undefi
 	const y = params?.y;
 	if (!kind || typeof x !== "number" || typeof y !== "number") return null;
 	if (x === CANCELLED_RELEASE_POINT && y === CANCELLED_RELEASE_POINT) return null;
+	if (kind === "move" && typeof params?.buttons === "number") return { kind, x, y, buttons: params.buttons };
 	if (kind !== "press") return { kind, x, y };
 	const button = isOverlayButton(params?.button) ? params.button : "none";
 	const clickCount = typeof params?.clickCount === "number" ? params.clickCount : 1;
@@ -1598,6 +1599,13 @@ export class RelayBridge {
 			msg.method === "Target.activateTarget"
 		) {
 			await this.#handleBrowserCommand(conn, msg, tab);
+			return true;
+		}
+		// Sent raw, Chrome activates the tab's window, which on macOS takes the front from the user's app.
+		// Selecting the tab in its window is all omp needs of it (a front tab, e.g. for a folder upload).
+		if (msg.method === "Page.bringToFront") {
+			await this.#rpc({ op: "activateTab", tabId: tab.tabId }, inst);
+			this.#reply(conn, msg, {});
 			return true;
 		}
 		if (this.#readFrontApp && canOpenWindow(msg.method, msg.params)) {

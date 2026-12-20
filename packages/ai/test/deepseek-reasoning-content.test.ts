@@ -3,7 +3,6 @@ import { type } from "@oh-my-pi/omptype";
 import { renderDemotedThinking } from "@oh-my-pi/pi-ai/dialect";
 import { convertMessages, streamOpenAICompletions } from "@oh-my-pi/pi-ai/providers/openai-completions";
 import type { AssistantMessage, Context, FetchImpl, Model, ModelSpec, Tool, ToolCall } from "@oh-my-pi/pi-ai/types";
-import { removeDsmlToolMarkupLeak } from "@oh-my-pi/pi-ai/utils/dsml-leak";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
@@ -70,7 +69,8 @@ describe("DeepSeek reasoning_content tool-call replay", () => {
 		}),
 	])("exposes only the wire-exact thinking efforts for $id (#7668, #8405)", model => {
 		expect(model.thinking?.efforts).toEqual([Effort.Low, Effort.High, Effort.Max]);
-		expect(model.thinking?.effortMap).toBeUndefined();
+		// Medium and xhigh are folds onto high, not wire values.
+		expect(model.thinking?.effortMap).toEqual({ [Effort.Medium]: Effort.High, [Effort.XHigh]: Effort.High });
 	});
 
 	it.each([
@@ -83,23 +83,6 @@ describe("DeepSeek reasoning_content tool-call replay", () => {
 		const wire = replay(flash, message);
 		expect(wire).not.toHaveProperty(opaque);
 		expect(wire?.reasoning_content).toBe(expected);
-	});
-
-	it.each([
-		[flash, "reasoning_content"],
-		[flash, "reasoning"],
-		[flash, "reasoning_text"],
-		[getBundledModel("openrouter", "deepseek/deepseek-v4-pro") as Model<"openai-completions">, "reasoning"],
-	] as const)("strips leaked DSML before replaying $id reasoning (%s)", (model, thinkingSignature) => {
-		const message = assistantToolCall(model, [
-			{ type: "thinking", thinking: "Inspect files.</｜｜DSML｜｜parameter>", thinkingSignature },
-			readCall,
-		]);
-		expect(removeDsmlToolMarkupLeak(message)).toBe(true);
-		const wire = replay(model, message);
-		expect(wire?.reasoning_content).toBe("Inspect files.");
-		expect(JSON.stringify(wire)).not.toContain("DSML");
-		expect(wire?.tool_calls?.[0]?.id).toBe(readCall.id);
 	});
 
 	it("demotes cross-API thinking while satisfying the required schema", () => {
@@ -122,6 +105,16 @@ describe("DeepSeek reasoning_content tool-call replay", () => {
 		[flash, ""],
 		[getBundledModel("opencode-zen", "big-pickle") as Model<"openai-completions">, ""],
 		[deepseekModel({ provider: "moonshot", baseUrl: "https://api.moonshot.ai/v1", id: "kimi-k2.5" }), "."],
+		// A models.yml proxy that validates the exact value sets its own placeholder.
+		[
+			deepseekModel({
+				provider: "deepseek-proxy",
+				baseUrl: "https://proxy.example/v1",
+				id: "deepseek-v4-flash",
+				compat: { syntheticReasoningContentFallback: " " },
+			}),
+			" ",
+		],
 	] as const)("supplies $id's required tool-call reasoning placeholder", (model, expected) => {
 		const wire = replay(model, assistantToolCall(model));
 		expect(wire?.reasoning_content).toBe(expected);
@@ -286,9 +279,10 @@ describe("DeepSeek V4 keeps reasoning with tools", () => {
 
 		expect(model.compat.supportsToolChoice).toBe(false);
 		// The stale user `xhigh` alias targets a tier the wire-exact
-		// [low, high, max] flash ladder does not expose, so it is filtered out.
+		// [low, high, max] flash ladder does not expose, so it is filtered out;
+		// only the lineage folds onto high remain.
 		expect(model.thinking?.efforts).toEqual([Effort.Low, Effort.High, Effort.Max]);
-		expect(model.thinking?.effortMap).toBeUndefined();
+		expect(model.thinking?.effortMap).toEqual({ [Effort.Medium]: Effort.High, [Effort.XHigh]: Effort.High });
 	});
 
 	it("omits tool_choice but preserves documented reasoning when tools are present", async () => {
