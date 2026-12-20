@@ -324,7 +324,7 @@ import {
 import { type ConfiguredThinkingLevel } from "../utils/render-utils";
 import { isAttachmentOnlyTitleInput, isLowSignalTitleInput } from "../tiny/text";
 import type { ImageAttachmentEntry, ToolSession } from "../tools";
-import { resolveApproval } from "../tools/approval";
+import { resolveApproval, resolveApprovalForExecution } from "../tools/approval";
 import { type AskToolDetails } from "../tools/details/ask";
 import { recoverAskHtml } from "../tools/ask";
 import {
@@ -814,7 +814,6 @@ import {
 	cfgTodoBackend,
 	cfgTodoEnabled,
 	NATIVE_TODO_BACKEND,
-	cfgToolsApproval,
 } from "../tools/settings";
 import { cfgTtsrJudge } from "../export/ttsr-settings";
 
@@ -7377,7 +7376,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// call never reaches extensions. Deny is mode-independent (tool decision
 		// or user policy), so resolving under the most permissive mode is exact;
 		// the wrapper still enforces the mode-accurate gate before execution.
-		const userPolicies: Record<string, unknown> = cfgToolsApproval.get(this.settings);
+		const { userPolicies } = await resolveApprovalForExecution({ settings: this.settings });
 		const approvalArgs = computer ? { actions: computer.actions } : ctx.args;
 		if (resolveApproval(ctx.tool, approvalArgs, "yolo", userPolicies).policy === "deny") {
 			return undefined;
@@ -16021,9 +16020,22 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	async #queueRoleModelRebind(atModelBoundary: boolean): Promise<RoleModelRebindOutcome> {
 		const previous = this.#roleModelRebindInFlight;
-		const run = (async () => {
-			if (previous) await previous.catch(() => {});
-			return this.#applyDefaultRoleModel(atModelBoundary);
+		const run = (async (): Promise<RoleModelRebindOutcome> => {
+			if (previous) await previous;
+			const owned = this.#roleBoundModel;
+			if (!owned || this.#isDisposed) return "declined";
+			try {
+				return await this.#applyDefaultRoleModel(owned, atModelBoundary);
+			} catch (error) {
+				if (!this.#isDisposed && this.#roleBoundModel === owned) {
+					this.emitNotice(
+						"warning",
+						`Could not apply modelRoles.default: ${toError(error).message}`,
+						"model-roles",
+					);
+				}
+				return "declined";
+			}
 		})();
 		this.#roleModelRebindInFlight = run;
 		try {
@@ -16035,26 +16047,26 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/** These hooks are awaited by agent-core before it starts another request. */
 	async #flushPendingRoleModelRebind(): Promise<void> {
-		try {
-			if (this.#roleModelRebindInFlight) await this.#roleModelRebindInFlight;
-			if (this.#pendingRoleModelRebind) await this.#queueRoleModelRebind(true);
-		} catch (error) {
-			logger.warn("Failed to apply deferred role model rebind", { error: String(error) });
-		}
+		if (this.#roleModelRebindInFlight) await this.#roleModelRebindInFlight;
+		if (this.#pendingRoleModelRebind) await this.#queueRoleModelRebind(true);
 	}
 
-	async #applyDefaultRoleModel(atModelBoundary: boolean): Promise<RoleModelRebindOutcome> {
-		const ownedModel = this.#roleBoundModel;
-		if (this.#isDisposed || !ownedModel) return "declined";
+	async #applyDefaultRoleModel(ownedModel: Model, atModelBoundary: boolean): Promise<RoleModelRebindOutcome> {
 		if (this.#planModeState?.enabled === true) {
 			this.#pendingRoleModelRebind = true;
 			return "deferred-plan-mode";
 		}
+		this.#pendingRoleModelRebind = false;
+		const selector = this.settings.getModelRole("default");
+		if (!selector || selector.trim() === "default") return "declined";
 		const resolved = this.#models.resolveRoleModelWithThinking("default");
 		const target = resolved.model;
-		this.#pendingRoleModelRebind = false;
-		if (!target) return "declined";
+		if (!target) throw new Error(resolved.warning ?? `No available model matches ${selector}.`);
 		const desiredThinking = resolved.explicitThinkingLevel ? resolved.thinkingLevel : target.thinking?.defaultLevel;
+		if (this.#prewalk.retargetRestoreModel(ownedModel, target, desiredThinking)) {
+			this.#roleBoundModel = target;
+			return "prewalk-retargeted";
+		}
 		if (this.#recovery.retryFallbackRestoreSelector) {
 			if (!this.#recovery.retargetActiveRetryFallbackPrimary(ownedModel, target, desiredThinking)) return "declined";
 			this.#roleBoundModel = target;
@@ -16077,7 +16089,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			return "thinking-applied";
 		}
 		const result = await this.#models.setModel(target, "default");
-		if (!result.switched || this.#isDisposed || this.#roleBoundModel !== ownedModel) return "declined";
+		if (this.#isDisposed || this.#roleBoundModel !== ownedModel) return "declined";
+		if (!result.switched) throw new Error(`Could not switch to ${formatModelStringWithRouting(target)}.`);
 		this.#roleBoundModel = target;
 		// ModelControls applies the model's default effort; a role suffix takes precedence.
 		if (desiredThinking !== undefined && desiredThinking !== this.configuredThinkingLevel()) {
@@ -18359,6 +18372,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#pendingRewindReport = previousPendingRewindReport;
 			this.#lastCompletedRewind = previousLastCompletedRewind;
 			this.#rewoundToolResultIds = previousRewoundToolResultIds;
+			this.#roleBoundModel = previousRoleBoundModel;
+			this.#pendingRoleModelRebind = previousPendingRoleModelRebind;
 			// The try block may have already reached #setModelWithProviderSessionReset
 			// for the target session's model, which emits `model_changed` for it.
 			// Restoring here bypasses that method (it also resets provider-session
@@ -18371,8 +18386,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// here — before the target session's thinking level is unwound —
 			// would push a { previousModel, target-session-thinking } config that
 			// was never a real session state.
-			this.#roleBoundModel = previousRoleBoundModel;
-			this.#pendingRoleModelRebind = previousPendingRoleModelRebind;
 			const rolledBackModel = this.model;
 			const modelRolledBack =
 				rolledBackModel !== previousModel && !routedModelsAreEqual(rolledBackModel, previousModel);

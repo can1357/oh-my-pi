@@ -319,6 +319,11 @@ class FakeAgentSession {
 		if (thinkingLevel !== undefined) this.setThinkingLevel(thinkingLevel);
 	}
 
+	async reapplyDefaultRoleModel() {
+		const { model, thinkingLevel } = this.resolveRoleModelWithThinking("default");
+		if (model) await this.setModelTemporary(model, thinkingLevel);
+	}
+
 	async retry(): Promise<boolean> {
 		this.retryCalls++;
 		return this.retryResult;

@@ -210,6 +210,7 @@ export interface SettingsOptions {
 	/** Extra config.yml-style overlays loaded after global/project settings */
 	configFiles?: string[];
 }
+
 // ═══════════════════════════════════════════════════════════════════════════
 // Path Utilities
 // ═══════════════════════════════════════════════════════════════════════════
@@ -911,7 +912,8 @@ export class Settings {
 	/** Changes whenever a live API mutates a persisted layer. */
 	#persistedMutationGeneration = 0;
 	/** Config-source stat stamp at the last disk load, used by approval preflight. */
-	#approvalSourceStamp: string | undefined;
+	#approvalSourceStamp: Map<string, string> | undefined;
+	#queuedApprovalRefresh: Promise<void> | undefined;
 	/**
 	 * Original process-wide model-role overrides captured before a project edit
 	 * temporarily replaced them via `#updateRuntimeModelRoleOverride`. Restored
@@ -1774,30 +1776,43 @@ export class Settings {
 		}
 	}
 
-	/** Close the watcher's debounce window before resolving a tool's approval policy. */
+	/** Batch callers only until the first stat or RPC starts. Later calls may follow a new deny. */
 	refreshForToolApproval(): Promise<void> | undefined {
 		if (this.#parent) return this.#parent.refreshForToolApproval();
-		if (this.#mirror) return this.#forwardRefresh(this.#mirror, { op: "refreshForToolApproval" });
-		if (!this.#persist) return;
-		return this.#exclusive("keep-last-good", async () => {
-			if ((await this.#readApprovalSourceStamp()) === this.#approvalSourceStamp) return;
-			await this.#reloadPersistedLayers("keep-last-good");
-		});
+		if (!this.#persist && !this.#mirror) return;
+		return (this.#queuedApprovalRefresh ??= Promise.resolve().then(() => {
+			if (this.#mirror) {
+				this.#queuedApprovalRefresh = undefined;
+				return this.#forwardRefresh(this.#mirror, { op: "refreshForToolApproval" });
+			}
+			return this.#exclusive("keep-last-good", async () => {
+				this.#queuedApprovalRefresh = undefined;
+				if (Bun.deepEquals(await this.#readApprovalSourceStamp(), this.#approvalSourceStamp)) return;
+				await this.#reloadPersistedLayers("keep-last-good");
+			});
+		}));
 	}
 
-	async #readApprovalSourceStamp(): Promise<string> {
-		const parts: string[] = [];
-		for (const file of this.#configWatchPaths()) {
-			try {
-				// stat follows symlinks, so target edits and atomic replacements both count.
-				const stat = await fs.promises.stat(file, { bigint: true });
-				parts.push(`${file}:${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`);
-			} catch (error) {
-				if (!isEnoent(error)) throw error;
-				parts.push(`${file}:absent`);
-			}
-		}
-		return parts.join("\n");
+	async #readApprovalSourceStamp(inherited?: ReadonlyMap<string, string>): Promise<Map<string, string>> {
+		const stamp = new Map<string, string>();
+		await Promise.all(
+			Array.from(this.#configWatchPaths(), async file => {
+				const previous = inherited?.get(file);
+				if (previous !== undefined) {
+					stamp.set(file, previous);
+					return;
+				}
+				try {
+					// Follow symlinks so both target edits and atomic replacements count.
+					const stat = await fs.promises.stat(file, { bigint: true });
+					stamp.set(file, `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`);
+				} catch (error) {
+					if (!isEnoent(error)) throw error;
+					stamp.set(file, "absent");
+				}
+			}),
+		);
+		return stamp;
 	}
 
 	/**
@@ -1822,6 +1837,11 @@ export class Settings {
 			cloned.#storage = this.#storage;
 			cloned.#configPath = this.#configPath;
 			cloned.#loadedGlobalSettings = this.#loadedGlobalSettings;
+			cloned.#configFiles = [...this.#configFiles];
+			// Inherited layers may already lag disk. Only sample new project paths before reading them.
+			if (this.#persist) {
+				cloned.#approvalSourceStamp = await cloned.#readApprovalSourceStamp(this.#approvalSourceStamp);
+			}
 			cloned.#project = this.#persist
 				? cloned.#adoptProjectRead(await cloned.#readProjectSettings(true), {
 						global: this.#global,
@@ -1830,7 +1850,6 @@ export class Settings {
 					})
 				: structuredClone(this.#project);
 			if (!this.#persist) cloned.#projectShellPathSource = this.#projectShellPathSource;
-			cloned.#configFiles = [...this.#configFiles];
 			cloned.#overlayShellPathSource = this.#overlayShellPathSource;
 		}
 		cloned.#global = structuredClone(this.#global);

@@ -7,7 +7,7 @@ import {
 	extensionAnswerable,
 	requestApproval,
 	resolveApproval,
-	resolveApprovalFromContext,
+	resolveApprovalForExecution,
 } from "../tools/approval";
 
 /** Host context supplied when an eval prelude calls back out of its language VM. */
@@ -190,12 +190,11 @@ async function approvePreludeInvocation(
 	context: EvalPreludeContext,
 ): Promise<void> {
 	context.signal?.throwIfAborted();
-	// Fourth execute-time site: same helper as wrapper/cursor/mcp so a missing
-	// context cannot silently yolo. Empty `context.context` fail-closes;
-	// omitting it inherits the live session settings (schema default yolo).
+	// An omitted context inherits session settings. An empty context still requires approval.
 	const settings = context.context?.settings ?? context.session.settings;
-	const { approvalMode: mode, userPolicies: policies } = resolveApprovalFromContext(
-		context.context ?? (settings ? { settings } : undefined),
+	const { approvalMode: mode, userPolicies: policies } = await resolveApprovalForExecution(
+		context.context ?? { settings },
+		settings,
 	);
 	const subject: { name: string; approval?: ToolApproval } = { name: definition.name };
 	if (definition.approval !== undefined) subject.approval = definition.approval;

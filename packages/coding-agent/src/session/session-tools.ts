@@ -71,7 +71,7 @@ import {
 	approvalRestrictions,
 	denyError,
 	resolveApproval,
-	resolveApprovalFromContext,
+	resolveApprovalForExecution,
 	restrictedFolderReason,
 } from "../tools/approval";
 import { getApprovalGrants } from "../tools/approval-cache";
@@ -126,7 +126,6 @@ import {
 	cfgSecurityEnabled,
 	cfgToolInterceptorEnabled,
 	cfgToolInterceptorRules,
-	cfgToolsApproval,
 	cfgToolsApprovalMode,
 	cfgToolsCommandDocs,
 	cfgToolsCommandInline,
@@ -1557,13 +1556,6 @@ export class SessionTools {
 		// Match the capability+method gating pattern used by read/write/bash.
 		if (!bridge?.capabilities.requestPermission || !bridge.requestPermission) return tool;
 		if (PERMISSION_REQUIRED_TOOLS[tool.name] !== true) return tool;
-		// Default-config ACP sessions still ask for executable calls even though
-		// the schema defaults to yolo; explicit yolo is an intentional opt-in.
-		if (tool.name !== "bash" && this.#isExplicitAutoApproveMode()) {
-			const userPolicies: Record<string, unknown> = cfgToolsApproval.get(this.#host.settings);
-			const toolPolicy = userPolicies[tool.name];
-			if (!toolPolicy || toolPolicy === "allow") return tool;
-		}
 		return new Proxy(tool, {
 			get: (target, prop) => {
 				if (prop !== "execute") return target[prop as keyof T];
@@ -1574,14 +1566,14 @@ export class SessionTools {
 					onUpdate: never,
 					ctx: AgentToolContext | undefined,
 				) => {
-					const restrictions = approvalRestrictions(this.#host.settings, this.#host.sessionManager.getCwd());
-					// A restricted call is approved per call: a remembered ACP answer never covers it.
-					let cacheable = restrictedFolderReason(target, args, restrictions) === undefined;
-					const explicitAutoApprove = this.#isExplicitAutoApproveMode();
-					const { approvalMode, userPolicies } = resolveApprovalFromContext({
+					const { approvalMode, userPolicies } = await resolveApprovalForExecution({
 						autoApprove: this.#autoApprove,
 						settings: this.#host.settings,
 					});
+					const explicitAutoApprove = this.#isExplicitAutoApproveMode();
+					const restrictions = approvalRestrictions(this.#host.settings, this.#host.sessionManager.getCwd());
+					// A restricted call is approved per call: a remembered ACP answer never covers it.
+					let cacheable = restrictedFolderReason(target, args, restrictions) === undefined;
 					const mode = approvalMode === "yolo" && !explicitAutoApprove ? "always-ask" : approvalMode;
 					const acpResolved = resolveApproval(
 						target,
@@ -1593,10 +1585,10 @@ export class SessionTools {
 						ctx,
 					);
 					if (acpResolved.policy === "deny") throw denyError(acpResolved, target.name);
+					if (acpResolved.policy === "allow" && (target.name === "bash" || explicitAutoApprove)) {
+						return await target.execute(toolCallId, args as never, signal, onUpdate, ctx as never);
+					}
 					if (target.name === "bash") {
-						if (acpResolved.policy === "allow") {
-							return await target.execute(toolCallId, args as never, signal, onUpdate, ctx as never);
-						}
 						// A prompt forced by a critical command or an explicit pattern
 						// remains per-call, even after the client selects Always allow.
 						cacheable = !acpResolved.override;

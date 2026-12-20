@@ -10,7 +10,7 @@ import {
 } from "@oh-my-pi/pi-agent-core";
 import type { ComputerSafetyCheck, Static, TSchema, UserContentBlock } from "@oh-my-pi/pi-ai";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
-import { logger, prompt, sanitizeText, toError, untilAborted } from "@oh-my-pi/pi-utils";
+import { prompt, sanitizeText, toError, untilAborted } from "@oh-my-pi/pi-utils";
 import type { Settings } from "../../config/settings";
 import { extensionTheme } from "../../ui/extensions/render-output";
 import nativeDelegationTemplate from "../../prompts/tools/native-delegation.md" with { type: "text" };
@@ -23,7 +23,7 @@ import {
 	recordApprovalGrant,
 	buildApprovalPrompt,
 	resolveApproval,
-	resolveApprovalFromContext,
+	resolveApprovalForExecution,
 	sessionApprovalScope,
 	truncateForPrompt,
 } from "../../tools/approval";
@@ -258,15 +258,6 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 		return target.restartForModeChange();
 	}
 
-	#refreshApprovalSettings(settings: Settings | undefined): Promise<void> | undefined {
-		return settings?.refreshForToolApproval()?.catch(error => {
-			logger.warn("Settings reload before tool approval failed", {
-				tool: this.tool.name,
-				error: String(error),
-			});
-		});
-	}
-
 	async execute(
 		toolCallId: string,
 		params: Static<TParameters>,
@@ -336,8 +327,6 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 		onCardOpened?: (finish: (status: "completed" | "failed") => void) => void,
 	): Promise<AgentToolResult<TDetails, TParameters>> {
 		const approvalSettings: Settings | undefined = context?.settings ?? this.runner.sessionSettings;
-		const initialRefresh = this.#refreshApprovalSettings(approvalSettings);
-		if (initialRefresh) await initialRefresh;
 		// The agent loop emits `tool_call` at arg-prep time (session
 		// `beforeToolCall` wiring) so a handler revision lands before access
 		// scheduling and `tool_execution_start`. Consume the marker
@@ -356,14 +345,8 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 		// re-resolves against the (possibly revised) input so a handler cannot rewrite into a denied or
 		// newly prompt-gated command and have it run unapproved.
 		const approvalContext = context ?? (approvalSettings ? { settings: approvalSettings } : undefined);
-		let { approvalMode, userPolicies } = resolveApprovalFromContext(approvalContext);
-		// `always-ask-cached` grants for this conversation, shared by the pre-check, the full gate,
-		// and the record after an approval.
-		let approvalGrants =
-			approvalMode === "always-ask-cached"
-				? getApprovalGrants(approvalSettings?.getAgentDir(), this.runner.sessionId)
-				: undefined;
-		const restrictions = approvalRestrictions(approvalSettings, this.runner.cwd);
+		let policy = resolveApprovalForExecution(approvalContext, approvalSettings);
+		if (policy instanceof Promise) policy = await policy;
 		const secrets = context?.toolSecrets;
 		const toolName = this.tool.name;
 		const prepare = (input: typeof params): typeof params =>
@@ -372,10 +355,10 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 		const preResolved = resolveApproval(
 			this.tool,
 			approvalArgs(originalPrivateParams, context),
-			approvalMode,
-			userPolicies,
-			originalPrivateParams === params ? approvalGrants : undefined,
-			restrictions,
+			policy.approvalMode,
+			policy.userPolicies,
+			undefined,
+			undefined,
 			context,
 		);
 		if (preResolved.policy === "deny") {
@@ -438,8 +421,9 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 				throw new Error(`Extension failed, blocking execution: ${String(err)}`);
 			}
 		}
-		if (!loopDispatchedToolCall) {
-			const preflight = await this.runner.runToolCallPreflightBefore?.(
+		const runPreflight = !loopDispatchedToolCall && this.runner.runToolCallPreflightBefore !== undefined;
+		if (runPreflight) {
+			const preflight = await this.runner.runToolCallPreflightBefore(
 				toolCallId,
 				this.tool,
 				secrets?.sanitizeArguments(effectiveParams as Record<string, unknown>, toolName) ?? effectiveParams,
@@ -454,10 +438,13 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 		// policy and prompts on `effectiveParams`, so the user approves exactly what executes. A revised
 		// input that newly resolves to `deny` is caught here even though the original passed the
 		// short-circuit above.
-		const finalRefresh = this.#refreshApprovalSettings(approvalSettings);
-		if (finalRefresh) await finalRefresh;
-		({ approvalMode, userPolicies } = resolveApprovalFromContext(approvalContext));
-		approvalGrants =
+		if (emitsLocalToolCall || runPreflight) {
+			policy = resolveApprovalForExecution(approvalContext, approvalSettings);
+			if (policy instanceof Promise) policy = await policy;
+		}
+		const { approvalMode, userPolicies } = policy;
+		const restrictions = approvalRestrictions(approvalSettings, this.runner.cwd);
+		const approvalGrants =
 			approvalMode === "always-ask-cached"
 				? getApprovalGrants(approvalSettings?.getAgentDir(), this.runner.sessionId)
 				: undefined;

@@ -200,6 +200,7 @@ export type RoleModelRebindOutcome =
 	| "deferred-turn"
 	| "deferred-plan-mode"
 	| "fallback-retargeted"
+	| "prewalk-retargeted"
 	| "declined";
 
 /** Identifies a retry fallback chain already entered during startup model resolution. */

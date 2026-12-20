@@ -44,6 +44,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/tools/settings";
 import * as clipboard from "@oh-my-pi/pi-coding-agent/utils/clipboard";
 import { DesktopKeyboardReturn } from "@oh-my-pi/pi-natives";
+import { TempDir } from "@oh-my-pi/pi-utils";
 import type {
 	Application,
 	ApplicationOpenOptions,
@@ -3038,6 +3039,22 @@ describe("expanded computer APIs", () => {
 		await expect(pending).rejects.toThrow();
 		expect(native.acquireCount).toBe(0);
 		expect(native.controlActive).toBe(false);
+	});
+
+	it("vetoes control without asking when a deny lands before the worker request", async () => {
+		using dir = TempDir.createSync("computer-control-policy-");
+		const settings = await Settings.loadIsolated({ cwd: dir.path(), agentDir: dir.join("agent") });
+		const native = new FakeNativeSession();
+		const host = supervisor(() => liveWorker(native), { session: { ...toolSession(), settings } });
+		await Bun.write(dir.join("agent", "config.yml"), "tools: { approval: { computer.control: deny } }\n");
+		const confirm = vi.fn(async () => true);
+		const context = { ...confirmationContext(confirm), settings };
+		expect((await host.run(acquire("Policy"), 2_000, snapshot(), undefined, context)).returnValue).toEqual({
+			active: false,
+			reason: "denied",
+		});
+		expect(confirm).not.toHaveBeenCalled();
+		expect(native.acquireCount).toBe(0);
 	});
 
 	const yolo = { "tools.approvalMode": "yolo", "tools.approval": { computer: "allow" } };

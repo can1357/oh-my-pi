@@ -6,7 +6,7 @@
  * - compare a tool capability tier against the active approval mode,
  * - format the generic approval prompt body.
  */
-import { isRecord, prompt, relativePathWithinNormalizedRoot, sanitizeText, toError } from "@oh-my-pi/pi-utils";
+import { isRecord, logger, prompt, relativePathWithinNormalizedRoot, sanitizeText, toError } from "@oh-my-pi/pi-utils";
 import { AbortError, untilAborted } from "@oh-my-pi/pi-utils/abortable";
 import { replaceTabs } from "../utils/text-width";
 import { shortenPath } from "../utils/render-utils";
@@ -101,11 +101,7 @@ function asPolicyMap(value: unknown): Record<string, unknown> {
  * settings are present, the configured `tools.approvalMode` is used (schema
  * default remains `yolo`). `--auto-approve` still forces `yolo`.
  *
- * Shared by `ExtensionToolWrapper.execute`, `refuseByWritePolicy`,
- * `mcpApprovalPreflight`, and eval prelude host calls so those sites cannot
- * drift. `ExtensionToolWrapper.execute` still inherits the runner's session
- * settings when the caller omits context, so a live session keeps its
- * configured (schema-default `yolo`) grant.
+ * This reads the current snapshot. Use `resolveApprovalForExecution` before running a tool.
  */
 export function resolveApprovalFromContext(context?: ApprovalContextSource | null): ResolvedExecuteTimeApproval {
 	if (context?.autoApprove === true) {
@@ -123,6 +119,20 @@ export function resolveApprovalFromContext(context?: ApprovalContextSource | nul
 		approvalMode: isApprovalMode(configured) ? configured : "yolo",
 		userPolicies: asPolicyMap(cfgToolsApproval.get(settings)),
 	};
+}
+
+/** Refresh before the watcher polls. Keep in-memory approval synchronous for tool preview ordering. */
+export function resolveApprovalForExecution(
+	context?: ApprovalContextSource | null,
+	settings = context?.settings,
+): ResolvedExecuteTimeApproval | Promise<ResolvedExecuteTimeApproval> {
+	const refresh = settings?.refreshForToolApproval();
+	if (!refresh) return resolveApprovalFromContext(context);
+	return refresh
+		.catch(error => {
+			logger.warn("Settings reload before tool approval failed", { error: String(error) });
+		})
+		.then(() => resolveApprovalFromContext(context));
 }
 
 /**

@@ -48,7 +48,7 @@ import type { MCPResourceReadResult } from "./mcp/types";
 import {
 	approvalRestrictions,
 	resolveApproval,
-	resolveApprovalFromContext,
+	resolveApprovalForExecution,
 	restrictedFolderReason,
 } from "./tools/approval";
 import { approvalTargetKey } from "./tools/approval-targets";
@@ -493,7 +493,7 @@ async function refuseByWritePolicy(
 	signal?: AbortSignal,
 ): Promise<string | null> {
 	const context = options.getToolContext?.();
-	const { approvalMode, userPolicies } = resolveApprovalFromContext(context);
+	const { approvalMode, userPolicies } = await resolveApprovalForExecution(context);
 	const approval = resolveApproval(
 		{ name: toolName, approval: "write" },
 		{ path: pathArg },
@@ -1307,7 +1307,7 @@ export class CursorExecHandlers implements ICursorExecHandlers {
 		const { tool, preferReplace } = resolveMcpTool(this.options, toolName, args);
 		if (!tool) return false;
 		const context = this.options.getToolContext?.();
-		const { approvalMode, userPolicies } = resolveApprovalFromContext(context);
+		const { approvalMode, userPolicies } = await resolveApprovalForExecution(context);
 		const normalizedArgs = preferReplace ? normalizeCursorReplaceArgs(args) : args;
 		const approval = resolveApproval(
 			tool,

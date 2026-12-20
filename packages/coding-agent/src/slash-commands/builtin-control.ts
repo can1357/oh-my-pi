@@ -1,24 +1,24 @@
-import { agentPauseGate } from "@oh-my-pi/pi-agent-core";
-import { signal } from "@oh-my-pi/pi-tui";
 import { errorMessage } from "@oh-my-pi/pi-utils";
 import { all as allSettings, settingValuesEqual } from "../config/registry";
 import type { Settings } from "../config/settings";
-import type { InteractiveModeContext } from "../modes/types";
 import { sanitizeErrorLine } from "../modes/view-model/chrome/error-block";
-import { formatCoarseDuration } from "../modes/view-model/chrome/format";
-import type { PauseWorkStatus } from "../modes/view-model/overlays/pause-screen";
 import { AgentRegistry } from "../registry/agent-registry";
 import type { AgentSession } from "../session/agent-session";
 import type { AgentSessionHandle } from "../session/agent-session-handle";
 import { clearApprovalGrants } from "../tools/approval-cache";
-import { presentFullscreen } from "../ui/apps/fullscreen";
-import { PAUSE_SHEET, PauseScreen } from "../ui/overlays/panels/pause-screen";
 import { PREVIEW_LIMITS } from "../utils/render-utils";
 import { VibeSessionRegistry } from "../vibe/runtime";
-import { shutdownHandlerTui } from "./builtin-lifecycle";
 import { clearSubmittedText } from "./helpers/draft";
+import { shutdownHandlerTui } from "./builtin-lifecycle";
 import { commandConsumed, usage } from "./helpers/parse";
 import type { SlashCommandSpec } from "./types";
+import { agentPauseGate } from "@oh-my-pi/pi-agent-core";
+import { signal } from "@oh-my-pi/pi-tui";
+import type { InteractiveModeContext } from "../modes/types";
+import { formatCoarseDuration } from "../modes/view-model/chrome/format";
+import type { PauseWorkStatus } from "../modes/view-model/overlays/pause-screen";
+import { presentFullscreen } from "../ui/apps/fullscreen";
+import { PAUSE_SHEET, PauseScreen } from "../ui/overlays/panels/pause-screen";
 
 /** Advisors with review work they can still run (not parked, yielded, or quota-paused). */
 function advisorUnsettledCount(session: AgentSessionHandle): number {

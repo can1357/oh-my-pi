@@ -7,11 +7,14 @@ import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { AcpAgent } from "@oh-my-pi/pi-coding-agent/modes/acp/acp-agent";
+import { cfgPlanEnabled } from "@oh-my-pi/pi-coding-agent/plan-mode/settings";
 import { AgentSession, type AgentSessionConfig } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { initTheme } from "@oh-my-pi/pi-coding-agent/ui/theme/service";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import type { AgentSideConnection } from "@oh-my-pi/pi-utils/acp";
 import { YAML } from "bun";
 
 type SessionOptions = Pick<
@@ -143,6 +146,39 @@ describe("AgentSession default-role setting changes", () => {
 
 		await live.prompt("use the edited default");
 		expect(requestedModels).toEqual([selectorOf(otherModel)]);
+	});
+
+	it("warns on an unresolved default and follows a later valid edit", async () => {
+		const live = createSession();
+		const warnings: string[] = [];
+		live.subscribe(event => {
+			if (event.type === "notice" && event.level === "warning") warnings.push(event.message);
+		});
+		settings.setModelRole("default", "missing-provider/nonexistent-model");
+		await waitFor(() => warnings.some(message => message.includes("modelRoles.default")));
+		expect(selectorOf(live.model!)).toBe(selectorOf(roleModel));
+		settings.setModelRole("default", selectorOf(otherModel));
+		await waitFor(() => selectorOf(live.model!) === selectorOf(otherModel));
+	});
+
+	it.each(["idle", "streaming"])("reports missing auth once for a failed %s rebind", async phase => {
+		const mock = createMockModel({
+			handler: async () => {
+				if (phase === "streaming") settings.setModelRole("default", selectorOf(otherModel));
+				return { content: ["ok"] };
+			},
+		});
+		const live = createSession(roleModel, { streamFn: mock.stream });
+		const warnings: string[] = [];
+		live.subscribe(event => {
+			if (event.type === "notice" && event.level === "warning") warnings.push(event.message);
+		});
+		vi.spyOn(modelRegistry, "hasConfiguredAuth").mockImplementation(model => model.id !== otherModel.id);
+		if (phase === "idle") settings.setModelRole("default", selectorOf(otherModel));
+		else await live.prompt("edit during the turn");
+		await waitFor(() => warnings.some(message => message.includes("No API key")));
+		expect(warnings.filter(message => message.includes(selectorOf(otherModel)))).toHaveLength(1);
+		expect(selectorOf(live.model!)).toBe(selectorOf(roleModel));
 	});
 
 	it("does not reapply the default's effort when another role changes", async () => {
@@ -405,6 +441,35 @@ describe("AgentSession default-role setting changes", () => {
 		await waitFor(() => live.retryFallbackRestoreSelector === selectorOf(manualModel));
 
 		expect(selectorOf(live.model!)).toBe(selectorOf(otherModel));
+	});
+
+	it("follows default edits during and after an ACP plan without changing the active planner", async () => {
+		cfgPlanEnabled.set(settings, true);
+		settings.setModelRole("plan", selectorOf(manualModel));
+		const live = createSession(roleModel, {
+			sessionManager: SessionManager.create(tempDir.path(), tempDir.join("sessions")),
+		});
+		const connection = {
+			sessionUpdate: async () => {},
+			extNotification: async () => {},
+			signal: new AbortController().signal,
+			closed: Promise.withResolvers<void>().promise,
+		} as unknown as AgentSideConnection;
+		const acp = new AcpAgent(connection, async () => live);
+		try {
+			const { sessionId } = await acp.newSession({ cwd: tempDir.path(), mcpServers: [] });
+			await acp.setSessionMode({ sessionId, modeId: "plan" });
+			settings.setModelRole("default", selectorOf(otherModel));
+			await scheduler.wait(0);
+			expect(selectorOf(live.model!)).toBe(selectorOf(manualModel));
+			await acp.setSessionMode({ sessionId, modeId: "default" });
+			expect(selectorOf(live.model!)).toBe(selectorOf(otherModel));
+			settings.setModelRole("default", selectorOf(roleModel));
+			await waitFor(() => selectorOf(live.model!) === selectorOf(roleModel));
+		} finally {
+			await acp.dispose();
+			session = undefined;
+		}
 	});
 
 	it("preserves role ownership across plan entry and restores the edited default on exit", async () => {

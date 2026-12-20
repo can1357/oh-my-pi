@@ -3,19 +3,13 @@ import type {
 	SpeculativeExecutionHost,
 	SpeculativeLaunchContext,
 	SpeculativeToolExecutionConfig,
-	SpeculativeToolReference,
 } from "@oh-my-pi/pi-agent-core";
 import type { Settings } from "../config/settings";
 import { cfgTaskSpeculativeLaunch } from "../task/settings";
 import type { ToolSession } from "../tools";
-import { approvalRestrictions, resolveApproval } from "../tools/approval";
+import { approvalRestrictions, resolveApproval, resolveApprovalForExecution } from "../tools/approval";
 import { getApprovalGrants } from "../tools/approval-cache";
-import {
-	cfgToolInterceptorEnabled,
-	cfgToolInterceptorRules,
-	cfgToolsApproval,
-	cfgToolsApprovalMode,
-} from "../tools/settings";
+import { cfgToolInterceptorEnabled, cfgToolInterceptorRules } from "../tools/settings";
 import { hasApplicableToolInterceptorRules } from "../tools/tool-interceptor";
 
 export interface SpeculationLifecycle {
@@ -48,20 +42,16 @@ export class CodingAgentSpeculativeExecutionHost implements SpeculativeExecution
 	 * items) pass the lifecycle and approval gate: work that a handler could
 	 * block or a user must approve never starts early.
 	 */
-	authorizeLaunch(context: SpeculativeLaunchContext): SpeculativeAuthorization {
-		return this.#policyGate(context.tool, context.args);
-	}
-
-	/** Extension lifecycle handlers, tool interceptor rules, and non-auto-allow approval all veto early execution. */
-	#policyGate(tool: SpeculativeToolReference, args: unknown): SpeculativeAuthorization {
+	async authorizeLaunch({ tool, args }: SpeculativeLaunchContext): Promise<SpeculativeAuthorization> {
 		if (hasLifecycleHandlers(this.extensionRunner)) {
 			return { allowed: false, reason: "active extension lifecycle handler" };
 		}
+		const { approvalMode, userPolicies } = await resolveApprovalForExecution({ settings: this.settings });
 		const approval = resolveApproval(
 			tool,
 			args,
-			cfgToolsApprovalMode.get(this.settings),
-			cfgToolsApproval.get(this.settings),
+			approvalMode,
+			userPolicies,
 			getApprovalGrants(this.settings.getAgentDir(), this.toolSession.sessionManager?.getSessionId?.()),
 			approvalRestrictions(this.settings, this.toolSession.cwd),
 		);
