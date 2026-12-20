@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+## [19.8.6] - 2026-12-20
+
+### Fixed
+
+- Stencil Cloud requests now carry up to 90 images instead of 5, and inline images stay under Cloud's 64 MiB request limit. Long sessions with screenshots no longer drop an early image on every new one and pay to re-cache the whole conversation.
+
+## [19.8.5] - 2026-12-20
+
 ### Fixed
 
 - Fixed DeepSeek V4 thinking-level mapping on hosts that use the low/high/max effort scale: Medium now runs at `high` instead of `low`, and XHigh runs at `high`. Hosts that publish their own medium or xhigh levels keep them.

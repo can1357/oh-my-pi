@@ -618,16 +618,17 @@ export interface OpenAIPromptCacheOptions {
 	/** `explicit` disables OpenAI's automatic latest-message breakpoint. */
 	mode: "implicit" | "explicit";
 	/**
-	 * Minimum cache lifetime. `30m` is OpenAI's default; `12h` (Responses API only)
-	 * bills writes at 2.5× input instead of 1.25×. Defaults to `12h` when
-	 * `cacheRetention` resolves to `long`, otherwise `30m`.
+	 * Request-wide minimum cache lifetime, default `30m`; `12h` (Responses API only)
+	 * bills every write at 2.5× input instead of 1.25×. Without it, `cacheRetention:
+	 * "long"` gives only the system prompt and tools head a `12h` lifetime.
 	 */
 	ttl?: "30m" | "12h";
 	/**
-	 * Explicit-mode marker placement. `message-boundaries` (default) marks the end
-	 * of the leading instructions, each user message, and each run of tool
-	 * outputs, so every request reads the prefix the previous one wrote; `none`
-	 * places no markers, leaving caching to markers the payload already carries.
+	 * Marker placement. `message-boundaries` (default) marks the system prompt and
+	 * tools head and, in explicit mode, the end of the leading instructions, each
+	 * user message, and each run of tool outputs, so every request reads the
+	 * prefix the previous one wrote; `none` places no markers, leaving caching to
+	 * markers the payload already carries.
 	 */
 	breakpoint?: "message-boundaries" | "none";
 }
@@ -676,8 +677,8 @@ export interface StreamOptions {
 	estimatedPromptTokens?: number;
 	signal?: AbortSignal;
 	/**
-	 * OpenAI chat-completions HTTP attempt budget. When set, transient provider
-	 * errors are not replayed above the transport, so retries share this limit.
+	 * HTTP attempt budget for Chat Completions, Responses SSE and Anthropic Messages.
+	 * Set to one when the caller owns transient retries and model fallback.
 	 */
 	maxHttpAttempts?: number;
 	apiKey?: string;
