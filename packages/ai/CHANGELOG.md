@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed Chat Completions thinking repeating word fragments when `reasoning_content`/`reasoning` and `reasoning_details` stream the same reasoning split at different chunk boundaries ([#23600](https://github.com/can1357/oh-my-pi/issues/23600))
+
 ## [19.8.5] - 2026-12-20
 
 ### Changed

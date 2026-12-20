@@ -1393,10 +1393,11 @@ const streamOpenAICompletionsOnce = (
 				}
 				thinkingStream.push(field, held);
 			};
-			const pushReasoningField = (field: ReasoningField, delta: string): void => {
-				if (explicitReasoningDeltasMayBeCumulative || !encryptedReasoningTrace) {
+			// A `reasoning.text` mirror carrying the same delta proves it is plaintext, not a trace.
+			const pushReasoningField = (field: ReasoningField, delta: string, mirror?: "details"): void => {
+				if (mirror || explicitReasoningDeltasMayBeCumulative || !encryptedReasoningTrace) {
 					flushHeldEncryptedReasoning();
-					thinkingStream.push(field, delta);
+					thinkingStream.push(field, delta, mirror);
 					return;
 				}
 				const next = (heldEncryptedReasoning ?? "") + delta;
@@ -1717,11 +1718,10 @@ const streamOpenAICompletionsOnce = (
 							}
 							if (!delta) continue;
 							mirroredReasoningField ??= field;
-							if (delta === reasoningDetailsText) {
-								if (thinkingStream.source === "details") continue;
-								reasoningDetailsText = "";
-							}
-							pushReasoningField(field, delta);
+							// The same text in both fields is emitted once while both stay aligned.
+							const mirror = delta === reasoningDetailsText ? "details" : undefined;
+							if (mirror) reasoningDetailsText = "";
+							pushReasoningField(field, delta, mirror);
 						}
 						if (reasoningDetailsText) {
 							flushHeldEncryptedReasoning();
