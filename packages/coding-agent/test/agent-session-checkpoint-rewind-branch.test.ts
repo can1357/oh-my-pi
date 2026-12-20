@@ -9,6 +9,7 @@ import {
 	type MockResponse,
 	type MockResponseSource,
 } from "@oh-my-pi/pi-ai/providers/mock";
+import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { ExtensionRuntime, loadExtensionFromFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
@@ -311,19 +312,26 @@ describe("AgentSession checkpoint rewind branch context", () => {
 	it("activates the checkpoint with a transient reminder that the rewind branch-cuts away", async () => {
 		const report = "findings: transient reminder";
 		const proceed = Promise.withResolvers<void>();
-		const [first, ...rest] = cycle(report);
-		const { session, mock } = await createHarness(
-			(async function* () {
-				yield first;
-				await proceed.promise;
-				yield* rest;
-			})() as MockResponseSource,
-		);
+		const { session, mock } = await createHarness(cycle(report));
+		// Queued steering reaches the transcript only once its request is accepted (the provider's first event), so the
+		// rewind request pauses after its stream starts.
+		session.agent.streamFn = (model, context, options) => {
+			const source = mock.stream(model, context, options);
+			if (mock.calls.length !== 2) return source;
+			const paused = new AssistantMessageEventStream();
+			void (async () => {
+				for await (const event of source) {
+					paused.push(event);
+					if (event.type === "start") await proceed.promise;
+				}
+			})().catch(error => paused.fail(error));
+			return paused;
+		};
 		const isReminder = (message: AgentMessage) =>
 			message.role === "custom" && message.customType === "checkpoint-active-reminder";
 
 		const promptPromise = session.prompt("investigate with a checkpoint");
-		// Paused between the checkpoint and rewind calls: the transient notice is on the active path.
+		// Paused while the accepted rewind request streams: the transient notice is on the active path.
 		while (!session.messages.some(isReminder) || mock.calls.length < 2) await Bun.sleep(10);
 		expect(session.getCheckpointState()).toBeDefined();
 		const reminder = session.messages.find(isReminder);

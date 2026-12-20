@@ -3337,11 +3337,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			preciseModeEnabled: () => this.#preciseModeState?.enabled === true,
 			agentKind: () => this.#agentKind,
 			// Input a refused request holds waits for an explicit request: it is no work a precise continuation defers to.
-			hasQueuedMessages: () => {
-				if (this.agent.hasDeliverableQueuedMessages()) return true;
-				const held = this.#heldNextTurnMarks();
-				return this.#pendingNextTurnMessages.some(message => !held.has(message));
-			},
+			hasQueuedMessages: () => this.agent.hasDeliverableQueuedMessages() || this.#hasDeliverableNextTurnMessages(),
 			runEphemeralTurn: args => this.runEphemeralTurn(args),
 			ephemeralMaxTokensPreservesRequest: () => this.ephemeralMaxTokensPreservesRequest(),
 			emitNotice: (level, message, source) => this.emitNotice(level, message, source),
@@ -4052,7 +4048,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.#pendingNextTurnMessages = this.#pendingNextTurnMessages.filter(message => !isAdvisorCard(message));
 			},
 			preserveAdvisorCard: card => this.#preserveAdvisorCard(card),
-			hasPendingNextTurnMessages: () => this.#pendingNextTurnMessages.length > 0,
+			hasDeliverableNextTurnMessages: () => this.#hasDeliverableNextTurnMessages(),
 			convertToLlmForSideRequest: (messages, reader) =>
 				this.#providerBoundary.convertToLlmForSideRequest(this.#withoutWithheldRecords(messages), reader),
 			effectiveServiceTier: model => this.#models.effectiveServiceTier(model),
@@ -10321,6 +10317,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (heldUnder !== undefined) held.set(message, heldUnder);
 		}
 		return held;
+	}
+
+	/** Whether a pending next-turn message waits that no refusal holds ({@link #heldNextTurnMarks}). */
+	#hasDeliverableNextTurnMessages(): boolean {
+		const held = this.#heldNextTurnMarks();
+		return this.#pendingNextTurnMessages.some(message => !held.has(message));
 	}
 
 	/**

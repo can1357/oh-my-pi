@@ -18,7 +18,7 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import { Snowflake, TempDir } from "@oh-my-pi/pi-utils";
 import { fixedAdvisorTools } from "./helpers/agent-session-setup";
 import { refuseFirstPreparation } from "../../agent/test/helpers";
-import { hold, recordedUserMessages } from "./helpers/queued-message-fixtures";
+import { hold, recordedUserMessages, requestsCarrying } from "./helpers/queued-message-fixtures";
 
 const ADVISOR_TYPE = "advisor";
 const BACKGROUND_TYPE = "test-background";
@@ -897,6 +897,79 @@ describe("AgentSession advisor auto-resume suppression", () => {
 			expect(recordedUserMessages(session.messages, "eligible advisor input")).toBe(1);
 		}
 		expect(session.agent.hasQueuedMessages()).toBe(false);
+	});
+
+	// Failure mode: a next-turn item that stays held after its hold ended counts as queued work, so an advisor note
+	// against the primary's final answer is routed as if work waited: one at `advisor.continueSeverity` wakes nothing
+	// and one below it wakes the primary. While the hold stands, its gate keeps the wake from starting a run.
+	it.each([
+		{
+			name: "a note at continueSeverity wakes the primary once the hold ended",
+			severity: "nit",
+			continueSeverity: "nit",
+			holdStands: false,
+			wakes: true,
+		},
+		{
+			name: "a note below continueSeverity stays a card once the hold ended",
+			severity: "concern",
+			continueSeverity: "blocker",
+			holdStands: false,
+			wakes: false,
+		},
+		{
+			name: "a note at continueSeverity starts no run while the hold stands",
+			severity: "nit",
+			continueSeverity: "nit",
+			holdStands: true,
+			wakes: false,
+		},
+	] as const)("routes an advisor note beside a held next-turn item: $name", async row => {
+		const note = "Advisor note on the final answer";
+		const heldContext = "next-turn context a refusal holds";
+		let kept: Promise<boolean> | undefined;
+		const keepContext = () => {
+			kept = session.promptCustomMessage({ customType: "held-next-turn", content: heldContext, display: false });
+		};
+		const { mock, persisted } = await createSession({
+			mock: {
+				responses: [
+					{ content: ["EXACT VERDICT"], stopReason: "stop" },
+					() => {
+						// The release's request already took the held input it carries, and until the provider accepts it the
+						// refusal still holds input without authority: this context stays held after the hold ends.
+						keepContext();
+						return { content: ["released answer"], stopReason: "stop" };
+					},
+				],
+				handler: { content: ["acted on the advice"], stopReason: "stop" },
+			},
+			advisor: { responses: [{ content: [adviseCall(note, row.severity)] }], handler: () => SILENT },
+			settings: { "advisor.continueSeverity": row.continueSeverity, "advisor.syncBacklog": "off" },
+		});
+		await session.prompt("seed");
+		refuseFirstPreparation(session.agent, new RangeError("preparation refused"));
+		await session.followUp("withheld follow-up", undefined, { origin: "outside" });
+		await session.waitForIdle();
+		if (row.holdStands) keepContext();
+		else {
+			await session.followUp("explicit release", undefined, { origin: "outside" });
+			await session.waitForIdle();
+			expect(recordedUserMessages(session.messages, "withheld follow-up")).toBe(1);
+		}
+		expect(await kept).toBe(false);
+		const sent = mock.calls.map(call => call.context);
+		expect(requestsCarrying(sent, heldContext)).toBe(0);
+
+		expect(session.setAdvisorEnabled(true)).toBe(true);
+		await session.getAdvisorAgent()!.prompt("review the final answer");
+		await session.waitForIdle();
+
+		const after = mock.calls.slice(sent.length).map(call => call.context);
+		expect({ requests: after.length, carrying: requestsCarrying(after, note) }).toEqual(
+			row.wakes ? { requests: 1, carrying: 1 } : { requests: 0, carrying: 0 },
+		);
+		expect(persisted.some(card => card.includes(note))).toBe(!row.holdStands);
 	});
 
 	// Failure mode: an advisor review is a model call; the advisor reviews the work of a run whose next request was

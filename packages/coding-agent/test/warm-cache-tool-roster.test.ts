@@ -492,8 +492,11 @@ describe("tool roster changes against a warm prompt cache", () => {
 				// Another process reopens the transcript with a session manager of its own.
 				const sessionManager = SessionManager.inMemory();
 				for (const entry of transcript.sessionManager.getEntries()) {
-					if (entry.type === "message") sessionManager.appendMessage(entry.message);
-					else if (entry.type === "custom" && entry.customType === "committed-head" && isRecord(entry.data)) {
+					if (entry.type === "message") {
+						if (entry.message.role === "branchSummary" || entry.message.role === "compactionSummary")
+							throw new Error("live transcript holds a summary entry");
+						sessionManager.appendMessage(entry.message);
+					} else if (entry.type === "custom" && entry.customType === "committed-head" && isRecord(entry.data)) {
 						const { memoryDigest, ...older } = entry.data;
 						sessionManager.appendCustomEntry(entry.customType, recorded ? { ...older, memoryDigest } : older);
 					}

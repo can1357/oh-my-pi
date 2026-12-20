@@ -575,7 +575,8 @@ export interface SessionAdvisorsHost {
 	extractQueuedAdvisorCards(): CustomMessage[];
 	dropPendingAdvisorCards(): void;
 	preserveAdvisorCard(card: CustomMessage): void;
-	hasPendingNextTurnMessages(): boolean;
+	/** Whether a pending next-turn message waits that no refusal holds: held ones wait for an explicit request. */
+	hasDeliverableNextTurnMessages(): boolean;
 	convertToLlmForSideRequest(messages: AgentMessage[], reader: Model): Message[];
 	effectiveServiceTier(model: Model): ServiceTier | undefined;
 	resolveContextPromotionTarget(
@@ -1929,8 +1930,8 @@ export class SessionAdvisors {
 
 	/** Whether the primary's tail (past advisor cards) is a terminal text answer with no deliverable work behind it. */
 	#hasTerminalTextAnswerWithoutQueuedWork(): boolean {
-		// Input a refused request withheld stays queued but is no work a continuation would take.
-		if (this.#host.agent.hasDeliverableQueuedMessages() || this.#host.hasPendingNextTurnMessages()) return false;
+		// Input a refusal holds stays queued or pending but is no work a continuation would take.
+		if (this.#host.agent.hasDeliverableQueuedMessages() || this.#host.hasDeliverableNextTurnMessages()) return false;
 		const messages = this.#host.agent.state.messages;
 		let tail = messages.length - 1;
 		while (tail >= 0 && isAdvisorCard(messages[tail])) tail--;

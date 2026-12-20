@@ -666,7 +666,13 @@ export class InputController {
 			const forwarded = await this.ctx.withLocalSubmission(
 				text,
 				() =>
-					this.ctx.session.prompt(text, { streamingBehavior: "steer", images, audios, richText, origin: "outside" }),
+					this.ctx.session.prompt(text, {
+						streamingBehavior: "steer",
+						images,
+						audios,
+						richText,
+						origin: "outside",
+					}),
 				{ imageCount: images?.length ?? 0, richText },
 			);
 			onForwarded(forwarded);
