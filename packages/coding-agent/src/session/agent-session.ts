@@ -646,6 +646,7 @@ import {
 	type SamplingParameter,
 	type SessionEntry,
 	type SessionForkTrigger,
+	type SessionMessageEntry,
 } from "./session-entries";
 import {
 	type CompactionMethod,
@@ -1710,7 +1711,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#turnIndex = 0;
 	#messageEndPersistenceTail: Promise<void> = Promise.resolve();
 	#pendingMessageEndPersistence = new Map<string, Promise<void>>();
-	#persistedMessageKeys: { anchor: string; keys: Set<string> } | undefined;
+	/** {@link #branchMessagesByKey}'s index of `branch` up to `scanned`, valid for one body revision. */
+	#branchMessageIndex:
+		| {
+				branch: readonly SessionEntry[];
+				revision: number;
+				scanned: number;
+				byKey: Map<string, SessionMessageEntry[]>;
+		  }
+		| undefined;
 	readonly #promptPreludes = new WeakMap<AgentMessage, boolean>();
 
 	// Custom commands (TypeScript slash commands)
@@ -3470,6 +3479,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			ensureGoalRegistered: config.ensureGoalRegistered,
 			reconcileSettingsGatedTools: config.reconcileSettingsGatedTools,
 			rebuildSystemPrompt: config.rebuildSystemPrompt,
+			modelInstructions: config.modelInstructions,
 			getMcpServerInstructions: config.getMcpServerInstructions,
 			bindsMcpToEval: config.bindsMcpToEval,
 			mcpNamespaceThreshold: config.mcpNamespaceThreshold,
@@ -5708,61 +5718,36 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
-	 * Index every message entry on the current branch by persistence key, so
-	 * the mid-run-compaction planner can ask "is this turn message already on
-	 * the branch?" in O(1). The set is memoized through the current leaf path
-	 * and validated at use time against a (session file, leaf id) anchor.
-	 *
-	 * The mid-run ordering check uses key identity alone: same-key content
-	 * variants are one logical message at this boundary, because otherwise a
-	 * display-side rewrite can make the assistant look missing after its tool
-	 * results have already persisted.
-	 *
-	 * Coherency is anchor-based, not invalidation-based: every branch mutation
-	 * (rewind, branch switch, new session, custom-entry append) changes the
-	 * session manager's leaf id or session file, so `#ensurePersistedMessageKeys`
-	 * detects staleness itself and rebuilds. No mutation call site has to
-	 * remember to invalidate anything.
-	 *
-	 * Pre-#3629 the equivalent was `sessionManager.getBranch()` called twice
-	 * per turn message, each call rebuilding the path via O(n²) `unshift` and
-	 * structurally JSON-comparing every entry — seconds of synchronous work
-	 * per `onTurnEnd` on a long session and the load-bearing source of the
-	 * `ui.loop-blocked` warnings in the bug report.
+	 * The active branch's message entries by persistence key. SessionManager
+	 * extends its branch view in place only for children of the leaf, so a grown
+	 * view indexes just its new entries; a rewind, switch or reload hands out a
+	 * new view and an in-place rewrite bumps `bodyRevision`, and either reindexes.
+	 * Entries hold live messages, so a persisted message's key fields must not
+	 * change without `rewriteEntries()`.
 	 */
-	#indexPersistedMessageKeys(): Set<string> {
-		return this.#ensurePersistedMessageKeys();
-	}
-
-	#persistedMessageKeysAnchor(): string {
-		return `${this.sessionManager.getSessionFile() ?? ""}\u0000${this.sessionManager.getLeafId() ?? ""}`;
-	}
-
-	#ensurePersistedMessageKeys(): Set<string> {
-		const anchor = this.#persistedMessageKeysAnchor();
-		let cache = this.#persistedMessageKeys;
-		if (cache === undefined || cache.anchor !== anchor) {
-			cache = { anchor, keys: this.#buildPersistedMessageKeySet() };
-			this.#persistedMessageKeys = cache;
+	#branchMessagesByKey(): ReadonlyMap<string, readonly SessionMessageEntry[]> {
+		const branch = this.sessionManager.getBranchView();
+		const revision = this.sessionManager.bodyRevision;
+		let index = this.#branchMessageIndex;
+		if (index?.branch !== branch || index.revision !== revision) {
+			index = this.#branchMessageIndex = { branch, revision, scanned: 0, byKey: new Map() };
 		}
-		return cache.keys;
-	}
-
-	#buildPersistedMessageKeySet(): Set<string> {
-		const keys = new Set<string>();
-		for (const entry of this.sessionManager.getBranchView()) {
+		for (; index.scanned < branch.length; index.scanned++) {
+			const entry = branch[index.scanned]!;
 			if (entry.type !== "message") continue;
 			const key = sessionMessagePersistenceKey(entry.message);
-			if (key !== undefined) keys.add(key);
+			if (key === undefined) continue;
+			const entries = index.byKey.get(key);
+			if (entries) entries.push(entry);
+			else index.byKey.set(key, [entry]);
 		}
-		return keys;
+		return index.byKey;
 	}
 
 	/**
 	 * True when {@link message} is structurally identical to a message already
-	 * appended to the current branch. Uses the current branch's memoized
-	 * persistence-key cache for the common missing-key case, and only walks the
-	 * branch to verify content when a key hit could be a rare collision.
+	 * appended to the current branch. Only entries sharing its persistence key
+	 * are compared, since a key can collide across content variants.
 	 *
 	 * Error turns need one extra discriminator. An empty error turn carries no
 	 * content at all, so every failed attempt of one retry saga serializes to the
@@ -5777,24 +5762,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#sessionMessageAlreadyPersisted(message: AgentMessage): boolean {
 		const key = sessionMessagePersistenceKey(message);
 		if (key === undefined) return false;
-		const keys = this.#ensurePersistedMessageKeys();
-		if (!keys.has(key)) return false;
-		const branch = this.sessionManager.getBranchView();
-		for (let index = branch.length - 1; index >= 0; index--) {
-			const entry = branch[index];
-			if (entry.type !== "message") continue;
-			if (sessionMessagePersistenceKey(entry.message) !== key) continue;
-			if (!sameMessageContent(entry.message, message)) continue;
-			if (
-				entry.message.role === "assistant" &&
-				message.role === "assistant" &&
-				entry.message.errorMessage !== message.errorMessage
-			) {
-				continue;
-			}
-			return true;
-		}
-		return false;
+		const entries = this.#branchMessagesByKey().get(key);
+		return (
+			entries?.some(
+				({ message: persisted }) =>
+					sameMessageContent(persisted, message) &&
+					(persisted.role !== "assistant" ||
+						message.role !== "assistant" ||
+						persisted.errorMessage === message.errorMessage),
+			) ?? false
+		);
 	}
 
 	#appendSessionMessage(
@@ -5806,16 +5783,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			| PythonExecutionMessage
 			| FileMentionMessage,
 	): string {
-		const cache = this.#persistedMessageKeys;
-		const wasFresh = cache !== undefined && cache.anchor === this.#persistedMessageKeysAnchor();
 		const entryId = this.sessionManager.appendMessage(message);
 		if (message.role === "assistant") {
 			(message as PersistedAssistantMessage)[kPersistedSessionEntryId] = entryId;
-		}
-		const key = sessionMessagePersistenceKey(message);
-		if (wasFresh && cache && key) {
-			cache.keys.add(key);
-			cache.anchor = this.#persistedMessageKeysAnchor();
 		}
 		return entryId;
 	}
@@ -6035,12 +6005,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		for (const message of turnMessages) {
 			await this.#waitForSessionMessagePersistence(message);
 		}
-		// One branch snapshot + one persistence-key index drives the entire
-		// planning pass. Pre-#3629 this re-walked the branch and structurally
+		// The incremental persistence-key index drives the whole planning
+		// pass. Pre-#3629 this re-walked the branch and structurally
 		// JSON-compared every entry per turn message, which on long sessions
 		// turned each `onTurnEnd` into a seconds-long sync block (the
 		// `ui.loop-blocked` warnings tagged `subagent:*` in the bug report).
-		const branchKeys = this.#indexPersistedMessageKeys();
+		const branchKeys = this.#branchMessagesByKey();
 		const turnKeys = turnMessages.map(sessionMessagePersistenceKey);
 		const persistedKeys = new Set<string>();
 		for (let index = 0; index < turnMessages.length; index++) {
@@ -9350,6 +9320,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	get servingModel(): ServingModel | undefined {
 		return this.#recovery.servingModel;
+	}
+
+	/** The primary model an active retry fallback stands in for; undefined outside a fallback. */
+	retryFallbackPrimary(): Model | undefined {
+		return this.#recovery.retryFallbackPrimary();
 	}
 
 	/** Install the interactive decision surface for reserve-triggered model changes; it waits for the user mid-turn. */
