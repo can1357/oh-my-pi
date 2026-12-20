@@ -473,7 +473,8 @@ describe("advisor memory context", () => {
 				);
 				return;
 			}
-			for (let attempt = 0; !session.getMnemopiSessionState() && attempt < 100; attempt++) await Bun.sleep(10);
+			await session.settleMemoryBackend();
+			expect(session.getMnemopiSessionState()).toBeDefined();
 			const id = await session.getMnemopiSessionState()?.rememberInScope("Advisor scoped memory marker.");
 			const marker = "Advisor scoped memory marker";
 			for (const result of [
