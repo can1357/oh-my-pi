@@ -5,6 +5,10 @@
 ### Changed
 
 - Frontier chart price axes are labeled "List $/M (3:1 blend)" so the blended list price is no longer mistaken for the subscription cost ([#22685](https://github.com/can1357/oh-my-pi/issues/22685), [#23124](https://github.com/can1357/oh-my-pi/pull/23124) by [@PohpeDJH](https://github.com/PohpeDJH)).
+### Added
+
+- Added `task.capEffortAtParent` (default on): turn it off to let subagents think at their own configured level, above the agent that spawned them, so a lead at `medium` can run a worker whose role is set to `:xhigh` ([#23614](https://github.com/can1357/oh-my-pi/pull/23614) by [@turgaybulut](https://github.com/turgaybulut)).
+
 ## [19.8.6] - 2026-12-20
 
 ### Fixed
