@@ -3,7 +3,8 @@
  * (`rules/runtime/behavior.kdl`): provider/model heuristics that run before
  * or outside exact bundled-model lookup — responses routing, API routing,
  * quota tiers, plan requirements, model limits, roster and discovery-mode
- * exclusions, hosted defaults, pricing peers, and per-role default models.
+ * exclusions, the LiteLLM gateway list's chat policy, hosted defaults,
+ * pricing peers, and per-role default models.
  */
 import { globMatch } from "./cascade";
 import rules from "./rules.json";
@@ -157,6 +158,25 @@ export function isExcludedDiscoveryMode(provider: string, mode: string): boolean
  */
 export function isGatewayChatId(provider: string, id: string): boolean {
 	return behavior.gatewayChatIds.some(rule => rule.provider === provider && rule.ids.includes(id));
+}
+
+/**
+ * Whether a LiteLLM gateway entry of `mode` is a chat model of `provider`'s own gateway API
+ * (`gateway-chat-modes`): an exact, case-sensitive match. A missing or non-string mode never is.
+ */
+export function isGatewayChatMode(provider: string, mode: unknown): boolean {
+	return (
+		typeof mode === "string" &&
+		behavior.gatewayChatModes.some(rule => rule.provider === provider && rule.modes.includes(mode))
+	);
+}
+
+/**
+ * Whether a LiteLLM gateway lists `provider`'s models under `namespace/` besides its own id
+ * (`gateway-namespace`): Google's `vertex_ai/…`.
+ */
+export function isGatewayNamespace(provider: string, namespace: string): boolean {
+	return behavior.gatewayNamespaces.some(rule => rule.provider === provider && rule.namespaces.includes(namespace));
 }
 
 /**

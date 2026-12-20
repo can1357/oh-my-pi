@@ -6,7 +6,12 @@
  */
 import type { FetchImpl } from "@oh-my-pi/pi-ai";
 import type { Api, Model, ModelSpec } from "@oh-my-pi/pi-ai/types";
-import { isGatewayChatId, isLikelyOpenAIResponsesId } from "@oh-my-pi/pi-catalog/compat/behavior";
+import {
+	isGatewayChatId,
+	isGatewayChatMode,
+	isGatewayNamespace,
+	isLikelyOpenAIResponsesId,
+} from "@oh-my-pi/pi-catalog/compat/behavior";
 import { providerOwnsModelId } from "@oh-my-pi/pi-catalog/compat/catalog-endpoint";
 import {
 	DEFAULT_OPENAI_COMPATIBLE_DISCOVERY_TIMEOUT_MS,
@@ -88,28 +93,27 @@ export async function fetchGatewayModelList(request: GatewayModelListRequest): P
 
 /**
  * Whether the gateway lists `listedId` for `providerId`. A namespaced entry counts only under the
- * provider's own id (`openai/…`), or `vertex_ai/…` for Google; another namespace (`team-a/…`)
- * never does. A bare entry counts when the provider's catalog lists the id or
- * its family.
+ * provider's own id (`openai/…`) or a namespace its `gateway-namespace` rule names (`vertex_ai/…`
+ * for Google); another namespace (`team-a/…`) never does. A bare entry counts when the provider's
+ * catalog lists the id or its family.
  */
 function ownsGatewayListing(providerId: string, listedId: string): boolean {
 	const slash = listedId.indexOf("/");
 	if (slash < 0) return providerOwnsModelId(providerId, listedId);
 	const namespace = listedId.slice(0, slash);
-	return namespace === providerId || (providerId === "google" && namespace === "vertex_ai");
+	return namespace === providerId || isGatewayNamespace(providerId, namespace);
 }
 
 /**
- * Whether an entry is a chat model of the provider's gateway API, by its own `mode` only: `"chat"`
- * for Anthropic and Google; for OpenAI (Responses) `"responses"`, or `"chat"` for an id OpenAI's
- * Responses rule admits (a bundled OpenAI model, a name the Responses rule recognises, or an exact
- * `gateway-chat-ids` id such as `chat-latest`). A missing or other mode (`"embedding"`, `"realtime"`)
- * is not chat.
+ * Whether an entry is a chat model of the provider's gateway API, by its own `mode` only: a mode the
+ * provider's `gateway-chat-modes` rule names (`"chat"` for Anthropic and Google, `"responses"` for
+ * OpenAI), or, for OpenAI, `"chat"` for an id OpenAI's Responses rule admits (a bundled OpenAI
+ * model, a name the Responses rule recognises, or an exact `gateway-chat-ids` id such as
+ * `chat-latest`). A missing or other mode (`"embedding"`, `"realtime"`) is not chat.
  */
 function isGatewayChatListing(providerId: string, id: string, mode: unknown): boolean {
-	if (providerId !== "openai") return mode === "chat";
-	if (mode === "responses") return true;
-	if (mode !== "chat") return false;
+	if (isGatewayChatMode(providerId, mode)) return true;
+	if (providerId !== "openai" || mode !== "chat") return false;
 	const trimmed = id.trim();
 	return (
 		trimmed !== "" &&

@@ -153,10 +153,18 @@ behavior {
 		"image_edit" "image_generation" "moderation" "ocr" "rerank" "search" "vector_store" \
 		"video_generation" provider="litellm"
 	// A built-in provider at a LiteLLM gateway (`gateway: litellm`) offers an entry the gateway lists
-	// with `mode: chat` when the provider's id rule admits it, or when these exact ids name it.
-	// `chat-latest` is the rolling ChatGPT alias a gateway lists without the `gpt-` prefix; it rides
-	// Responses. Only the gateway list reads this rule.
+	// with one of these modes for its own gateway API: chat for Anthropic and Google, Responses for
+	// OpenAI. Any other mode, and an entry without one, is not a chat model there.
+	gateway-chat-modes "chat" provider="anthropic"
+	gateway-chat-modes "chat" provider="google"
+	gateway-chat-modes "responses" provider="openai"
+	// OpenAI also serves an entry listed with `mode: chat` on Responses when its id rule admits it,
+	// or when these exact ids name it. `chat-latest` is the rolling ChatGPT alias a gateway lists
+	// without the `gpt-` prefix. Only the gateway list reads this rule.
 	gateway-chat-ids "chat-latest" provider="openai"
+	// A gateway lists a provider's models under its own id (`openai/…`) and under these namespaces;
+	// a LiteLLM gateway names its Vertex AI deployments of Google's models `vertex_ai/…`.
+	gateway-namespace "vertex_ai" provider="google"
 	// models.dev rows OMP cannot route successfully: AWS does not document
 	// the jp. Opus 5 profile, and the openai.gpt-5.x rows are Mantle-only
 	// ids that Bedrock rejects or misroutes.
