@@ -134,6 +134,8 @@ export interface DisplayFlags {
 	readonly readPreview: Signal<boolean>;
 	/** The usage facts replies show (`display.usage.*`). */
 	readonly usageItems: Signal<ReadonlySet<UsageItem>>;
+	/** Wait (ms) before a reply's connection line shows (`display.requestStatusDelaySeconds`). */
+	readonly requestDelayMs: Signal<number>;
 }
 
 /** What the presenter needs from the interactive mode. */
@@ -498,6 +500,7 @@ export class TranscriptPresenter {
 			rewound: signals.rewound,
 			request: signals.request,
 			requestExpanded: display.toolOutputExpanded,
+			requestDelayMs: display.requestDelayMs,
 			thinkingRate,
 			...(this.#host.fleet ? { fleet: this.#host.fleet } : {}),
 			actions: this.#host.onAssistantAction !== undefined,
