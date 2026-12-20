@@ -11,7 +11,7 @@ import {
 import { effect, register } from "../config/registry";
 import type { Settings } from "../config/settings";
 import { type ServiceTierInheritSettingValue, validateAgentServiceTierOverrides } from "../config/service-tier";
-import { THINKING_EFFORTS } from "@oh-my-pi/pi-catalog/effort";
+import { Effort, STANDARD_EFFORTS } from "@oh-my-pi/pi-catalog/effort";
 import { $which, isRecord, logger, setWorktreesDir } from "@oh-my-pi/pi-utils";
 import { getThinkingLevelMetadata, parseEffort, type ThinkingLevelCeiling } from "../thinking/levels";
 import { compileModelPatterns, matchModelPattern } from "../utils/model-patterns";
@@ -713,15 +713,28 @@ export const cfgTaskSoftRequestBudgetNotice = register({
 export const cfgTaskMaxEffort = register({
 	id: "task.maxEffort",
 	type: "enum",
-	values: THINKING_EFFORTS,
+	values: STANDARD_EFFORTS,
 	default: "max",
 	ui: {
 		tab: "tasks",
 		group: "Subagents",
 		label: "Maximum Per-Spawn Effort",
 		description:
-			"Maximum reasoning effort allowed for the task tool's per-spawn effort hint or a per-call model. An explicit `:level` is clamped to the highest supported effort at or below this ceiling, and an omitted `:level` inherits the agent's thinking level capped at this value; cold revival re-applies the cap. Unset, `:inherit` and `:off` keep their existing meaning. A per-call model must support an effort at or below this ceiling; the default preserves the model's full range.",
-		options: THINKING_EFFORTS.map(getThinkingLevelMetadata),
+			"Maximum reasoning effort allowed for the task tool's per-spawn effort hint or a per-call model. An explicit `:level` is clamped to the highest supported effort at or below this ceiling, and an omitted `:level` inherits the agent's thinking level capped at this value; cold revival re-applies the cap. Unset, `:inherit` and `:off` keep their existing meaning. A per-call model must support an effort at or below this ceiling; even `max` excludes persistent mode.",
+		options: STANDARD_EFFORTS.map(getThinkingLevelMetadata),
+	},
+});
+
+export const cfgTaskCapEffortAtParent = register({
+	id: "task.capEffortAtParent",
+	type: "boolean",
+	default: true,
+	ui: {
+		tab: "tasks",
+		group: "Subagents",
+		label: "Cap Subagent Effort at Parent",
+		description:
+			"Keep subagents from thinking harder than the session that spawned them: the parent's thinking level caps the child's own level, `effort` hints and later effort changes, also after a revive, and a parent thinking `off` spawns its subagents with thinking off. Disable to let each subagent think at its own configured level. A user's `^model:level` tag is never capped.",
 	},
 });
 
@@ -732,8 +745,13 @@ export const cfgTaskMaxEffortByModel = register({
 	default: EMPTY_EFFORT_RECORD,
 });
 
-/** {@link cfgTaskMaxEffortByModel} compiled for `matchModelPattern`; entries naming an unknown effort are dropped. */
-const taskMaxEffortByModel = cfgTaskMaxEffortByModel.map(ceilings => compileModelPatterns(ceilings, parseEffort));
+/** Only reasoning depths can cap a spawn; persistent is a separate, opt-in mode. */
+const taskMaxEffortByModel = cfgTaskMaxEffortByModel.map(ceilings =>
+	compileModelPatterns(ceilings, value => {
+		const effort = parseEffort(value);
+		return effort === Effort.Persistent ? undefined : effort;
+	}),
+);
 
 /**
  * Effort ceiling for a task spawn: `task.maxEffort`, lowered on each model by the longest
@@ -745,7 +763,7 @@ export function taskEffortCeiling(settings: Settings): ThinkingLevelCeiling {
 	if (patterns.length === 0) return maxEffort;
 	return model => {
 		const modelMax = model && matchModelPattern(patterns, `${model.provider}/${model.id}`);
-		return modelMax && THINKING_EFFORTS.indexOf(modelMax) < THINKING_EFFORTS.indexOf(maxEffort)
+		return modelMax && STANDARD_EFFORTS.indexOf(modelMax) < STANDARD_EFFORTS.indexOf(maxEffort)
 			? modelMax
 			: maxEffort;
 	};
@@ -787,6 +805,19 @@ export const cfgTaskAgentCacheRetentionOverrides = register({
 	type: "record",
 	default: EMPTY_AGENT_CACHE_RETENTION_OVERRIDES,
 	validate: validateAgentCacheRetentionOverrides,
+});
+
+export const cfgTaskPromptCacheFanout = register({
+	id: "task.promptCacheFanout",
+	type: "boolean",
+	default: false,
+	ui: {
+		tab: "tasks",
+		group: "Subagents",
+		label: "Share Subagent Prompt Cache Head",
+		description:
+			"Subagents started together on OpenAI GPT-5.6+ let the first one write their shared system prompt to the prompt cache; the others wait for its first output, then read it",
+	},
 });
 
 export const cfgTaskAgentAccountPools = register({

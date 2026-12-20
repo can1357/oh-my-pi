@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, expect, it } from "bun:test";
+import { afterEach, beforeEach, expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -23,6 +23,7 @@ import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import type { LspParams } from "@oh-my-pi/pi-coding-agent/tools/details/lsp";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import type { FakeLspOptions } from "../fixtures/fake-lsp-server";
+import { SYMLINKS_USABLE } from "../helpers/symlink-support";
 
 const EXT = ".lsp-checkout";
 const FILE = `target${EXT}`;
@@ -248,6 +249,34 @@ it("keeps the checkout note for code actions that only return commands", async (
 	expect(output).toContain("cannot load the checkout");
 });
 
+it.each(["a linked worktree", "a copy borrowing the repository's objects"] as const)(
+	"serves %s of the session's repository from a server rooted there",
+	async kind => {
+		const gitDir = path.join(cwd, ".git");
+		await Bun.write(path.join(gitDir, "HEAD"), "ref: refs/heads/main\n");
+		await fs.mkdir(path.join(gitDir, "objects"), { recursive: true });
+		await fs.mkdir(path.join(gitDir, "refs", "heads"), { recursive: true });
+		if (kind === "a linked worktree") {
+			await Bun.write(path.join(gitDir, "worktrees", "feature", "HEAD"), "ref: refs/heads/feature\n");
+			await Bun.write(path.join(gitDir, "worktrees", "feature", "commondir"), "../..\n");
+		} else {
+			const copyGitDir = path.join(checkout, ".git");
+			await fs.rm(copyGitDir);
+			await Bun.write(path.join(copyGitDir, "HEAD"), "ref: refs/heads/main\n");
+			await fs.mkdir(path.join(copyGitDir, "refs", "heads"), { recursive: true });
+			await Bun.write(path.join(copyGitDir, "objects", "info", "alternates"), `${path.join(gitDir, "objects")}\n`);
+		}
+
+		const output = await references([location(queriedFile, 0, 4)], false);
+		expect(output).toContain(`${FILE}:1:5`);
+		expect(output).not.toContain("cannot load the checkout");
+		const checkoutClient = await getOrCreateClient(getConfig(cwd).servers[SERVER_NAME]!, checkout);
+		const state = (await sendRequest(checkoutClient, "test/state", {})) as { didOpen: Record<string, number> };
+		expect(Object.keys(state.didOpen)).toEqual([fileToUri(path.join(checkout, "src", FILE))]);
+		expect(Object.keys((await serverState()).didOpen)).toEqual([]);
+	},
+);
+
 it("opens a file reached through a symlink inside a folder the server was told about", async () => {
 	await references([]);
 	const state = await serverState();
@@ -322,4 +351,68 @@ it.each(["file", "directory"] as const)("uses resolved rename URIs for a %s in a
 	expect(state.didClose).toEqual([oldUri]);
 	expect(await Bun.file(newPath).text()).toBe(SOURCE);
 	expect(await Bun.file(opened).exists()).toBe(false);
+});
+
+it.skipIf(process.platform === "win32" || !SYMLINKS_USABLE)(
+	"follows a raw rename reference through a directory symlink before traversing its parent",
+	async () => {
+		const targetDir = path.join(checkout, "other", "child");
+		const intended = path.join(checkout, "other", `ref${EXT}`);
+		const lexical = path.join(checkout, "src", `ref${EXT}`);
+		const symlink = path.join(checkout, "src", "link");
+		await fs.mkdir(targetDir, { recursive: true });
+		await fs.symlink(targetDir, symlink, "dir");
+		await Bun.write(intended, "target()\n");
+		await Bun.write(lexical, "target()\n");
+		await configureServer({
+			capabilities: FOLDER_CHANGES,
+			responses: {
+				"workspace/willRenameFiles": {
+					changes: {
+						[`${symlink}/../ref${EXT}`]: [{ range: location(intended, 0, 0).range, newText: "renamed" }],
+					},
+				},
+			},
+		});
+
+		const output = await executeConfigured({ action: "rename_file", new_name: `renamed${EXT}` });
+		expect(output).toContain("Renamed");
+		expect(await Bun.file(intended).text()).toBe("renamed()\n");
+		expect(await Bun.file(lexical).text()).toBe("target()\n");
+	},
+);
+
+it("includes the write error and failed restore path and reason in a rename tool failure", async () => {
+	await configureServer({
+		capabilities: FOLDER_CHANGES,
+		responses: {
+			"workspace/willRenameFiles": {
+				changes: { [fileToUri(otherFile)]: [{ range: location(otherFile, 0, 0).range, newText: "renamed" }] },
+			},
+		},
+	});
+	const realWrite = Bun.write.bind(Bun);
+	let attempted = false;
+	const writeSpy = spyOn(Bun, "write").mockImplementation(async (target, content) => {
+		if (typeof content !== "string" && !(content instanceof Uint8Array)) throw new TypeError("Expected file data");
+		if (target === otherFile) {
+			if (attempted) throw new Error("reference restoration failed");
+			attempted = true;
+			await realWrite(otherFile, "partial");
+			throw new Error("reference write failed");
+		}
+		return realWrite(target, content);
+	});
+	try {
+		const error: unknown = await executeConfigured({ action: "rename_file", new_name: `renamed${EXT}` }).catch(
+			error => error,
+		);
+		if (!(error instanceof Error)) throw new Error(`Expected rename_file to fail, got ${error}`);
+		expect(error.message).toContain("reference write failed");
+		expect(error.message).toContain(otherFile);
+		expect(error.message).toContain("reference restoration failed");
+		expect(await Bun.file(queriedFile).text()).toBe(SOURCE);
+	} finally {
+		writeSpy.mockRestore();
+	}
 });

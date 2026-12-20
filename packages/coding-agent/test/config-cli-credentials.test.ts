@@ -20,12 +20,7 @@ describe("credential settings", () => {
 			expect(def && "secret" in def ? def.secret : undefined).toBe(true);
 		}
 		// Token-budget settings read like credentials by name but are plain values; the Hindsight URL is an endpoint.
-		for (const key of [
-			"compaction.thresholdTokens",
-			"display.showTokenUsage",
-			"autoResume",
-			"hindsight.apiUrl",
-		] as const) {
+		for (const key of ["compaction.thresholdTokens", "autoResume", "hindsight.apiUrl"] as const) {
 			expect(lookup(key)?.isCredential).toBe(false);
 		}
 		for (const setting of all()) if (setting.isCredential) expect(["string", "record"]).toContain(setting.type);

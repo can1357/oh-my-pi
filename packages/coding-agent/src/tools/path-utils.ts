@@ -206,7 +206,7 @@ export function isLineInRanges(lineNumber: number, ranges: readonly LineRange[])
  * Kind of a non-regular, non-directory file, or undefined. Reading one in-process can block
  * forever (a FIFO, `/dev/stdin` on the TUI's terminal) or never end (`/dev/zero`).
  */
-export function specialFileKind(stat: fs.Stats): string | undefined {
+export function specialFileKind(stat: fs.Stats | fs.BigIntStats): string | undefined {
 	if (stat.isFile() || stat.isDirectory()) return undefined;
 	if (stat.isCharacterDevice()) return "character device";
 	if (stat.isBlockDevice()) return "block device";

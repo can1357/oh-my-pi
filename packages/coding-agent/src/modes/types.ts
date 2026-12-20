@@ -1,9 +1,9 @@
 import type { AgentMessage, AgentTool } from "@oh-my-pi/pi-agent-core";
 import type { CompactionOutcome } from "@oh-my-pi/pi-agent-core/compaction";
-import type { AssistantMessage, ImageContent, Model, Usage, UsageReport } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, AudioContent, ImageContent, Model, Usage, UsageReport } from "@oh-my-pi/pi-ai";
 import type { Accessor, JSXNode, KeyEvent, Signal, UiNode } from "@oh-my-pi/pi-tui";
 
-import type { RichTextPart, TspText, TspTone } from "@oh-my-pi/pi-wire";
+import type { RichTextPart, TspText } from "@oh-my-pi/pi-wire";
 import type { CollabController } from "../collab/controller";
 import type { CollabGuestLink } from "../collab/guest";
 import type { CollabHost } from "../collab/host";
@@ -35,6 +35,7 @@ import type {
 } from "../extensibility/extensions/types";
 import type { Skill } from "../extensibility/skills";
 import type { DialogVim } from "../ui/composer/vim-editor";
+import type { SecretPasteAnswer, SecretPasteQuestion } from "../ui/overlays/panels/secret-paste-prompt";
 import type { MCPManager } from "../mcp";
 import type { PlanApprovalDetails } from "../plan-mode/approved-plan";
 import type { AgentSession } from "../session/agent-session";
@@ -92,10 +93,12 @@ import type { ConfiguredThinkingLevel } from "../utils/render-utils";
 import type { DialogKind } from "../utils/run-status";
 import type { TokenRateReading } from "../utils/token-rate";
 import type { TranscriptReplica } from "./interactive/transcript-replica";
+import type { BtwSpanMessage } from "./controllers/btw-controller";
 import type { EventController } from "./controllers/event-controller";
 import type { OAuthManualInputManager } from "./oauth-manual-input";
+import type { TanDispatch } from "./tangents";
 import type { ConversationPosition } from "./utils/conversation-position";
-import type { StatusNoticeAction } from "./view-model/chrome/status-notice";
+import type { ShowStatusOptions } from "./view-model/chrome/status-notice";
 import type { TrackSegment } from "./view-model/chrome/segment-track";
 import type { TurnUsageSummary } from "./view-model/overlays/usage-row";
 import type { LoopConditionConfig, LoopLimitRuntime } from "./view-model/status-line/loop";
@@ -130,6 +133,7 @@ export type SubmittedUserInput = {
 	submittedAt?: number;
 	images?: ImageContent[];
 	imageLinks?: (string | undefined)[];
+	audios?: AudioContent[];
 	customType?: string;
 	/** The `.`/`c` continue shortcut: dispatch through `session.resume()` instead of
 	 *  prompting with `text`, so no visible user turn is added. */
@@ -305,14 +309,12 @@ export interface ExecRunPresentation {
 export interface PresentAssistantOptions {
 	/** Destinations of relative links (default: the viewed session's resolved targets). */
 	readonly linkTargets?: ReadonlyMap<string, string>;
-	/** Provenance of a synthetic reply carried by a recorded tool result. */
-	readonly resultReplyKey?: string;
 	/** Index in the full reply of the segment's first block (a segment drawn after a tool call). */
 	readonly contentOffset?: number;
 	/** Mount before this block instead of at the transcript's end. */
 	readonly before?: TranscriptBlock;
-	/** Tone of the reply's prose (`/live`'s spoken reply: accent). */
-	readonly tone?: TspTone;
+	/** The voice model's spoken words, rather than a written reply. */
+	readonly spoken?: boolean;
 }
 
 /** A tool call about to get its transcript block. */
@@ -332,16 +334,14 @@ export interface ToolCallSpec {
 
 /**
  * A tool call's live transcript entry, the value of {@link InteractiveModeContext.pendingTools}.
- * One handle routes events to whichever view draws the call: a tool card ({@link call}), a read
- * group shared by consecutive reads ({@link group}; several ids map to one handle), or a built-in
- * `write` to a reply URL drawn as assistant prose ({@link reply}). Methods taking `toolCallId`
- * address one read of a group; cards and replies ignore it.
+ * One handle routes events to whichever view draws the call: a tool card ({@link call}) or a read
+ * group shared by consecutive reads ({@link group}; several ids map to one handle). Methods taking
+ * `toolCallId` address one read of a group; cards ignore it.
  */
 export interface PendingTool {
 	readonly block: TranscriptBlock;
 	readonly call?: ToolCall;
 	readonly group?: ReadGroup;
-	readonly reply?: AssistantView;
 	/** Streamed (or final) args; `timestamp` dates a read joining a group (wall-clock ms, default now). */
 	updateArgs(args: unknown, toolCallId: string, timestamp?: number): void;
 	/** The edit preview a streaming edit-like call pushes. */
@@ -445,29 +445,6 @@ export interface RenderInitialMessagesOptions {
 	onCommit?: (context: SessionContext) => void;
 }
 
-/** How {@link InteractiveModeContext.showStatus} shows a notice. */
-export interface ShowStatusOptions {
-	/** Dims the ANSI line (default true). */
-	dim?: boolean;
-	/** Toasts it on a native terminal (default true); false keeps it to the ANSI transcript. */
-	toast?: boolean;
-	/** A button on the native toast (Undo); the ANSI line has none. */
-	action?: StatusNoticeAction;
-	/**
-	 * Names a status that updates in place (the MCP startup line): a later status with the same key rewrites
-	 * that line while it is still mutable and only notices sit below it. Otherwise it appends a fresh line,
-	 * preserving both unrelated notices and status updates after the original line enters scrollback.
-	 * Keyed statuses never collapse with unkeyed ones.
-	 */
-	key?: string;
-	/**
-	 * Whether the status collapses into the status line directly above it and lets the next one collapse into it
-	 * (default true). False gives it a line of its own: an extension's notice, which must not overwrite or be
-	 * overwritten by another source's status.
-	 */
-	collapse?: boolean;
-}
-
 export interface AgentHubOpenOptions {
 	requireContent?: boolean;
 	armCloseTap?: boolean;
@@ -537,7 +514,8 @@ export interface InteractiveModeContext {
 	setTerminalProgress(busy: boolean): void;
 	/**
 	 * Mount `factory` in the composer's place (an extension select/input/editor/custom view, an
-	 * approval or login prompt); focus moves into it unless `options.focus` is false. Closing the
+	 * approval or login prompt); focus moves into it unless `options.focus` is false, and a focus
+	 * selector keeps following its pick as in `Overlays.show`. Closing the
 	 * handle puts the composer back and returns focus to it. A newer call closes the older one.
 	 * Replaces `editorContainer.clear(); editorContainer.addChild(dialog); ui.setFocus(dialog)`.
 	 */
@@ -560,6 +538,13 @@ export interface InteractiveModeContext {
 	readonly sessionName: string | undefined;
 	/** Session the transcript/editor/status are attached to: the focused agent's, else `session`. */
 	readonly viewSession: AgentViewSession;
+	/**
+	 * The session a session-scoped command (`/session`, `/context`, `/tools`, `/dump`, …) acts on:
+	 * {@link viewSession} when it is homed on this thread (main, or a focused in-process subagent), so a
+	 * focused view runs the same command against the agent it shows. Warns and returns undefined while a
+	 * worker-homed subagent is focused: its full session lives on that worker.
+	 */
+	commandSession(): AgentSession | undefined;
 	/** Bind idle maintenance to the given view (default: the current one), or release the UI activity binding on null. */
 	syncIdleMaintenanceView(target?: AgentViewSession | null): void;
 	/** Id of the focused agent, undefined when the main session is attached. */
@@ -693,6 +678,7 @@ export interface InteractiveModeContext {
 	todoExpanded: boolean;
 	planModeEnabled: boolean;
 	vibeModeEnabled: boolean;
+	preciseModeEnabled: boolean;
 	goalModeEnabled: boolean;
 	goalModePaused: boolean;
 	loopModeEnabled: boolean;
@@ -832,8 +818,7 @@ export interface InteractiveModeContext {
 	 */
 	createTranscriptReplica(entries: readonly TranscriptEntryLike[], clipped: boolean): TranscriptReplica;
 	/**
-	 * Mount a tool call's block: a tool card, or a reply block for a built-in `write` to a reply
-	 * URL (`out://`). Wired to the display flags; registers nothing in {@link pendingTools}.
+	 * Mount a tool call's block: a tool card. Wired to the display flags; registers nothing in {@link pendingTools}.
 	 */
 	presentToolCall(spec: ToolCallSpec, options?: { readonly before?: TranscriptBlock }): PendingTool;
 	/**
@@ -931,6 +916,7 @@ export interface InteractiveModeContext {
 			richText?: readonly RichTextPart[];
 			images?: ImageContent[];
 			imageLinks?: (string | undefined)[];
+			audios?: AudioContent[];
 			customType?: string;
 			display?: boolean;
 			streamingBehavior?: "steer" | "followUp";
@@ -1033,6 +1019,14 @@ export interface InteractiveModeContext {
 	 * `renderInitialMessages({ clearTerminalHistory: true })` replay.
 	 */
 	truncateTranscriptFromMessage(message: AgentMessage): boolean;
+	/** The view session's transcript messages, as a replay draws them. */
+	transcriptMessages(): readonly AgentMessage[];
+	/**
+	 * After a fork onto a prefix of `shown` (the {@link transcriptMessages} from before it), keep
+	 * the transcript in place, dropping only the blocks past the prefix. Returns false when the
+	 * caller must fall back to a destructive `renderInitialMessages({ clearTerminalHistory: true })` replay.
+	 */
+	keepTranscriptPrefix(shown: readonly AgentMessage[]): boolean;
 	findLastAssistantMessage(): AssistantMessage | undefined;
 	extractAssistantText(message: AssistantMessage): string;
 	/** Refresh the running-subagents status badge from the active local or collab registry. */
@@ -1060,7 +1054,7 @@ export interface InteractiveModeContext {
 	handleDumpCommand(): Promise<void>;
 	handleDumpAllCommand(): Promise<void>;
 	handleDumpAnonCommand(): Promise<void>;
-	handleAdvisorDumpCommand(isRaw?: boolean): void;
+	handleAdvisorDumpCommand(isRaw?: boolean): Promise<void>;
 	handleDebugTranscriptCommand(): Promise<void>;
 	handleClearCommand(): Promise<void>;
 	/** User-initiated `/new`: {@link handleClearCommand} plus the `plan.defaultOnStartup` default. */
@@ -1090,7 +1084,7 @@ export interface InteractiveModeContext {
 	/** Space-bar push-to-talk into `target`: a recognized hold starts dictation and its release stops
 	 *  it. Gated on `stt.enabled`, so a disabled STT leaves the space bar typing normally. */
 	dictationSpaceHold(target: DictationTarget): SpaceHoldHandler;
-	/** Start or stop the Codex-backed realtime voice session. */
+	/** Start or stop the realtime voice session. */
 	handleLiveCommand(): Promise<void>;
 	/** Start a live session whose audio runs on an extension's own WebRTC peer (`ctx.startLive`). */
 	startRemoteLive(options: ExtensionLiveStartOptions): Promise<ExtensionLiveSession>;
@@ -1134,7 +1128,13 @@ export interface InteractiveModeContext {
 	showSessionPinSelector(): Promise<void>;
 	showResetUsageSelector(): Promise<void>;
 	showProviderSetup(): Promise<void>;
-	showHookConfirm(title: string, message: string, dialogOptions?: InteractiveSelectorDialogOptions): Promise<boolean>;
+	/** A yes/no question; it reports a `permission` (blocked) unless `extra.kind` says otherwise (`user`: the user asked for it). */
+	showHookConfirm(
+		title: string,
+		message: string,
+		dialogOptions?: InteractiveSelectorDialogOptions,
+		extra?: { kind?: DialogKind },
+	): Promise<boolean>;
 	showDebugSelector(): Promise<void>;
 	/** Run debug tool `id` directly (`/debug <tool>`); warns when no tool has that id. */
 	runDebugTool(id: string): Promise<void>;
@@ -1175,12 +1175,16 @@ export interface InteractiveModeContext {
 	readonly isBtwFocused: boolean;
 	/** Sends a draft to the focused `/btw` note's topic; false when no follow-up started. */
 	submitBtwFollowUp(question: string, images?: ImageContent[]): Promise<boolean>;
+	/** Answers a message sent while main works in its run's /btw side conversation; false when none took it. */
+	askBtwWhileWorking(message: BtwSpanMessage): Promise<boolean>;
 	/** The `/tan` tangent the composer talks to (Tern): plain drafts go to it as the user's messages. */
 	readonly tangentFocus: string | undefined;
 	/** Sends a draft to the tangent the composer talks to; its reply lands as a card. */
 	submitTangentMessage(text: string, images?: ImageContent[], richText?: readonly RichTextPart[]): Promise<void>;
 	/** Esc while the composer talks to a tangent: back to Main; false when it talks to none. */
 	handleTangentEscape(): boolean;
+	/** Draws a `/tan` dispatch's card (Tern) before its agent is named; see {@link TanDispatch}. */
+	dispatchTangent(work: string, start: number): TanDispatch;
 	handleBtwBranchKey(): Promise<boolean>;
 	canBranchBtw(): boolean;
 	handlesBtwBranchKey(): boolean;
@@ -1231,6 +1235,10 @@ export interface InteractiveModeContext {
 		input?: Pick<SubmittedUserInput, "richText" | "images" | "imageLinks">,
 	): Promise<boolean>;
 	handleVibeModeCommand(
+		initialPrompt?: string,
+		input?: Pick<SubmittedUserInput, "richText" | "images" | "imageLinks">,
+	): Promise<boolean>;
+	handlePreciseModeCommand(
 		initialPrompt?: string,
 		input?: Pick<SubmittedUserInput, "richText" | "images" | "imageLinks">,
 	): Promise<boolean>;
@@ -1285,6 +1293,8 @@ export interface InteractiveModeContext {
 		dialogOptions?: ExtensionUIDialogOptions,
 		extra?: { kind?: DialogKind },
 	): Promise<string | undefined>;
+	/** Ask how to keep a pasted secret: protect it (named or for this session) or paste it as text. */
+	showSecretPastePrompt(question: SecretPasteQuestion): Promise<SecretPasteAnswer | undefined>;
 	invalidateSecretsAutocomplete(): void;
 	hideHookInput(): void;
 	showHookEditor(

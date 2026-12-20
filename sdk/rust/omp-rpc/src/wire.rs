@@ -339,6 +339,81 @@ impl<'de> Deserialize<'de> for ImageContent {
 	}
 }
 
+/// Inline audio attachment carried in user or tool-result messages.
+///
+/// Open record: declared fields are decoded leniently (a value that does not fit stays
+/// in `extra`) and every other key is kept in `extra`.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct AudioContent {
+	pub r#type: Option<LitAudio>,
+	/// Base64-encoded audio bytes.
+	pub data: Option<String>,
+	pub mime_type: Option<String>,
+	pub format: Option<String>,
+	pub sample_rate: Option<f64>,
+	pub duration_seconds: Option<f64>,
+	pub source_path: Option<String>,
+	/// Every key not decoded into a declared field.
+	pub extra: Map<String, Value>,
+}
+
+impl Serialize for AudioContent {
+	fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+		let mut map = serializer.serialize_map(None)?;
+		if let Some(value) = &self.r#type {
+			map.serialize_entry("type", value)?;
+		}
+		if let Some(value) = &self.data {
+			map.serialize_entry("data", value)?;
+		}
+		if let Some(value) = &self.mime_type {
+			map.serialize_entry("mimeType", value)?;
+		}
+		if let Some(value) = &self.format {
+			map.serialize_entry("format", value)?;
+		}
+		if let Some(value) = &self.sample_rate {
+			map.serialize_entry("sampleRate", value)?;
+		}
+		if let Some(value) = &self.duration_seconds {
+			map.serialize_entry("durationSeconds", value)?;
+		}
+		if let Some(value) = &self.source_path {
+			map.serialize_entry("sourcePath", value)?;
+		}
+		for (key, value) in &self.extra {
+			match key.as_str() {
+				"type" if self.r#type.is_some() => continue,
+				"data" if self.data.is_some() => continue,
+				"mimeType" if self.mime_type.is_some() => continue,
+				"format" if self.format.is_some() => continue,
+				"sampleRate" if self.sample_rate.is_some() => continue,
+				"durationSeconds" if self.duration_seconds.is_some() => continue,
+				"sourcePath" if self.source_path.is_some() => continue,
+				_ => {}
+			}
+			map.serialize_entry(key, value)?;
+		}
+		map.end()
+	}
+}
+
+impl<'de> Deserialize<'de> for AudioContent {
+	fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+		let mut extra = Map::<String, Value>::deserialize(deserializer)?;
+		Ok(Self {
+			r#type: take(&mut extra, "type"),
+			data: take(&mut extra, "data"),
+			mime_type: take(&mut extra, "mimeType"),
+			format: take(&mut extra, "format"),
+			sample_rate: take(&mut extra, "sampleRate"),
+			duration_seconds: take(&mut extra, "durationSeconds"),
+			source_path: take(&mut extra, "sourcePath"),
+			extra,
+		})
+	}
+}
+
 ///
 /// Open record: declared fields are decoded leniently (a value that does not fit stays
 /// in `extra`) and every other key is kept in `extra`.
@@ -510,6 +585,8 @@ pub enum UserContent {
 	Text(TextContent),
 	/// Inline image; also the shape hosts send with prompts.
 	Image(ImageContent),
+	/// Inline audio attachment carried in user or tool-result messages.
+	Audio(AudioContent),
 }
 
 impl UserContent {
@@ -518,6 +595,7 @@ impl UserContent {
 		let decode: fn(Value) -> Result<Self, serde_json::Error> = match value.get("type").and_then(Value::as_str) {
 			Some("text") => |value| serde_json::from_value(value).map(Self::Text),
 			Some("image") => |value| serde_json::from_value(value).map(Self::Image),
+			Some("audio") => |value| serde_json::from_value(value).map(Self::Audio),
 			other => {
 				return Err(serde_json::Error::custom(format!("unknown UserContent type {other:?}")));
 			}
@@ -531,6 +609,7 @@ impl Serialize for UserContent {
 		match self {
 			Self::Text(member) => serialize_tagged(member, &[("type", "text")], serializer),
 			Self::Image(member) => serialize_tagged(member, &[("type", "image")], serializer),
+			Self::Audio(member) => serialize_tagged(member, &[("type", "audio")], serializer),
 		}
 	}
 }
@@ -2510,6 +2589,8 @@ pub enum Effort {
 	Xhigh,
 	#[serde(rename = "max")]
 	Max,
+	#[serde(rename = "persistent")]
+	Persistent,
 }
 
 impl Effort {
@@ -2522,6 +2603,7 @@ impl Effort {
 			Self::High => "high",
 			Self::Xhigh => "xhigh",
 			Self::Max => "max",
+			Self::Persistent => "persistent",
 		}
 	}
 }
@@ -2545,6 +2627,8 @@ pub enum ThinkingLevel {
 	Xhigh,
 	#[serde(rename = "max")]
 	Max,
+	#[serde(rename = "persistent")]
+	Persistent,
 }
 
 impl ThinkingLevel {
@@ -2559,6 +2643,7 @@ impl ThinkingLevel {
 			Self::High => "high",
 			Self::Xhigh => "xhigh",
 			Self::Max => "max",
+			Self::Persistent => "persistent",
 		}
 	}
 }
@@ -2584,6 +2669,8 @@ pub enum ConfiguredThinkingLevel {
 	Xhigh,
 	#[serde(rename = "max")]
 	Max,
+	#[serde(rename = "persistent")]
+	Persistent,
 }
 
 impl ConfiguredThinkingLevel {
@@ -2599,6 +2686,7 @@ impl ConfiguredThinkingLevel {
 			Self::High => "high",
 			Self::Xhigh => "xhigh",
 			Self::Max => "max",
+			Self::Persistent => "persistent",
 		}
 	}
 }
@@ -3122,6 +3210,51 @@ impl<'de> Deserialize<'de> for UsageLimitState {
 	}
 }
 
+/// `paused`: turned off in the advisor roster (`enabled: false`). The process-wide `/pause` gate is not an advisor status.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum AdvisorStatus {
+	#[serde(rename = "running")]
+	Running,
+	#[serde(rename = "paused")]
+	Paused,
+	#[serde(rename = "quota_exhausted")]
+	QuotaExhausted,
+	#[serde(rename = "error")]
+	Error,
+	#[serde(rename = "no_model")]
+	NoModel,
+}
+
+impl AdvisorStatus {
+	/// Wire value.
+	pub fn as_str(self) -> &'static str {
+		match self {
+			Self::Running => "running",
+			Self::Paused => "paused",
+			Self::QuotaExhausted => "quota_exhausted",
+			Self::Error => "error",
+			Self::NoModel => "no_model",
+		}
+	}
+}
+
+/// The model an advisor runs on, by provider and id only; transport fields such as headers are never sent.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AdvisorModel {
+	pub provider: String,
+	pub id: String,
+}
+
+/// One configured advisor: its name, runtime status, and resolved model.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AdvisorInfo {
+	pub name: String,
+	pub status: AdvisorStatus,
+	/// The model that reviews the turns. Present exactly when a live runtime is attached, including while `status` is `error` or `quota_exhausted`, where the advisor cannot review; absent when no runtime is attached.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub model: Option<AdvisorModel>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SessionState {
 	#[serde(rename = "sessionId")]
@@ -3159,6 +3292,21 @@ pub struct SessionState {
 	pub fast_mode_enabled: bool,
 	#[serde(rename = "fastModeActive", default = "default_session_state_fast_mode_active")]
 	pub fast_mode_active: bool,
+	/// Plan mode is on; `/plan on` and `/plan off` switch it.
+	#[serde(rename = "planModeEnabled", default = "default_session_state_plan_mode_enabled")]
+	pub plan_mode_enabled: bool,
+	/// Turning Fast on for the active model changes its requests, otherwise `set_fast_mode` refuses to enable it. An Anthropic-compatible host supports it when its resolved compat marks it first-party (`firstPartyProvider`); a model whose compat forces Fast (`fastMode`) sends it on every request, so it reports no support. Turning Fast off does not depend on it: `fastModeEnabled` can stay true on a model without support. Absent from hosts that predate it, where support is unknown.
+	#[serde(rename = "fastModeSupported", default, skip_serializing_if = "Option::is_none")]
+	pub fast_mode_supported: Option<bool>,
+	/// Larger context windows are on (`/extended-context`).
+	#[serde(rename = "extendedContextEnabled", default = "default_session_state_extended_context_enabled")]
+	pub extended_context_enabled: bool,
+	/// Computer use is loaded in this session (`/computer`).
+	#[serde(rename = "computerActive", default = "default_session_state_computer_active")]
+	pub computer_active: bool,
+	/// `dictation_start` can start: speech-to-text is on (`stt.enabled`) and, in offline mode, a `modelRoles.dictation` model matches the session provider.
+	#[serde(rename = "dictationAvailable", default = "default_session_state_dictation_available")]
+	pub dictation_available: bool,
 	/// `/slow` applies to the active model.
 	#[serde(rename = "slowModeSupported", default = "default_session_state_slow_mode_supported")]
 	pub slow_mode_supported: bool,
@@ -3171,6 +3319,12 @@ pub struct SessionState {
 	/// Usage-limit stage of the active model's account; absent outside wrap-up and low priority.
 	#[serde(rename = "usageLimit", default, skip_serializing_if = "Option::is_none")]
 	pub usage_limit: Option<UsageLimitState>,
+	/// The advisor setting is on for this session, even when no advisor model resolved.
+	#[serde(rename = "advisorEnabled", default = "default_session_state_advisor_enabled")]
+	pub advisor_enabled: bool,
+	/// Every configured advisor, including ones without a live runtime; empty while `advisorEnabled` is false.
+	#[serde(default = "default_session_state_advisors")]
+	pub advisors: Vec<AdvisorInfo>,
 	#[serde(rename = "tokensPerSecond", default = "default_session_state_tokens_per_second")]
 	pub tokens_per_second: Option<f64>,
 	#[serde(rename = "messageCount", default = "default_session_state_message_count")]
@@ -3420,6 +3574,8 @@ pub struct RestoredQueuedMessage {
 	pub rich_text: Option<Value>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub images: Option<Vec<ImageContent>>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub audios: Option<Vec<AudioContent>>,
 }
 
 /// User-authored queued input withdrawn before the abort, oldest first.
@@ -4757,6 +4913,15 @@ pub struct SelectUiRequest {
 	/// The select asks for a permission (such as a tool approval), not an answer. Omitted otherwise.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub approval: Option<bool>,
+	/// On a tool approval: the id of the tool call it gates.
+	#[serde(rename = "toolCallId", default, skip_serializing_if = "Option::is_none")]
+	pub tool_call_id: Option<String>,
+	/// On a tool approval of a call dispatched from an eval cell or `bash` tool command: the id of that enclosing call.
+	#[serde(rename = "parentToolCallId", default, skip_serializing_if = "Option::is_none")]
+	pub parent_tool_call_id: Option<String>,
+	/// Absolute path of the plan a plan approval asks about; hosts can open it for review. Omitted otherwise.
+	#[serde(rename = "planFilePath", default, skip_serializing_if = "Option::is_none")]
+	pub plan_file_path: Option<String>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub timeout: Option<i64>,
 }
@@ -5697,7 +5862,8 @@ pub struct LiveStartParams {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LiveStartResult {
-	pub voice: String,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub voice: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -5712,9 +5878,10 @@ pub struct LiveConnectParams {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LiveConnectResult {
-	pub voice: String,
 	#[serde(rename = "sdpAnswer")]
 	pub sdp_answer: String,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub voice: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -5913,6 +6080,8 @@ pub struct SetSessionNameParams {
 pub struct HandoffParams {
 	#[serde(rename = "customInstructions", default, skip_serializing_if = "Option::is_none")]
 	pub custom_instructions: Option<String>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub local: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -5997,7 +6166,7 @@ pub struct BtwParams {
 	pub question: String,
 	#[serde(rename = "recordId", default, skip_serializing_if = "Option::is_none")]
 	pub record_id: Option<String>,
-	/// Ask for a steering prompt for the main session in an `<inject>` block (the TUI's `btw.inject`); applies to this turn.
+	/// Ask for a steering prompt for the main session in an `<inject>` block (the TUI's `btw.inject`); applies to this turn. Defaults to the `btw.inject` setting.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub inject: Option<bool>,
 }
@@ -6064,6 +6233,27 @@ impl ImageContentDetail {
 			Self::Low => "low",
 			Self::High => "high",
 			Self::Original => "original",
+		}
+	}
+}
+
+/// The constant `"audio"`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct LitAudio;
+
+impl Serialize for LitAudio {
+	fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+		serializer.serialize_str("audio")
+	}
+}
+
+impl<'de> Deserialize<'de> for LitAudio {
+	fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+		let value = Value::deserialize(deserializer)?;
+		if value.as_str() == Some("audio") {
+			Ok(Self)
+		} else {
+			Err(D::Error::custom(format!("expected \"audio\", got {value}")))
 		}
 	}
 }
@@ -6404,12 +6594,36 @@ fn default_session_state_fast_mode_active() -> bool {
 	serde_json::from_str("false").expect("valid wire default")
 }
 
+fn default_session_state_plan_mode_enabled() -> bool {
+	serde_json::from_str("false").expect("valid wire default")
+}
+
+fn default_session_state_extended_context_enabled() -> bool {
+	serde_json::from_str("false").expect("valid wire default")
+}
+
+fn default_session_state_computer_active() -> bool {
+	serde_json::from_str("false").expect("valid wire default")
+}
+
+fn default_session_state_dictation_available() -> bool {
+	serde_json::from_str("false").expect("valid wire default")
+}
+
 fn default_session_state_slow_mode_supported() -> bool {
 	serde_json::from_str("false").expect("valid wire default")
 }
 
 fn default_session_state_slow_mode_enabled() -> bool {
 	serde_json::from_str("false").expect("valid wire default")
+}
+
+fn default_session_state_advisor_enabled() -> bool {
+	serde_json::from_str("false").expect("valid wire default")
+}
+
+fn default_session_state_advisors() -> Vec<AdvisorInfo> {
+	serde_json::from_str("[]").expect("valid wire default")
 }
 
 fn default_session_state_tokens_per_second() -> Option<f64> {
@@ -6998,7 +7212,7 @@ impl Command for SteerSubagentCommand {
 	}
 }
 
-/// Start a live voice session bound to this session; returns the voice in use.
+/// Start a live voice session bound to this session; returns the voice requested, absent when the account's selected voice is used.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct LiveStartCommand {
 	#[serde(default, skip_serializing_if = "Option::is_none")]
@@ -7010,7 +7224,7 @@ pub struct LiveStartCommand {
 impl Command for LiveStartCommand {
 	const NAME: &'static str = "live_start";
 	const TIMEOUT_MS: Option<u64> = None;
-	type Output = String;
+	type Output = Option<String>;
 
 	fn decode(data: Option<Value>) -> Result<Self::Output, serde_json::Error> {
 		serde_json::from_value::<LiveStartResult>(data.unwrap_or_else(|| Value::Object(Map::new()))).map(|result| result.voice)
@@ -7601,11 +7815,13 @@ impl Command for SetSessionNameCommand {
 	}
 }
 
-/// Hand the conversation off to a fresh session; null when no handoff was produced.
+/// Hand the conversation off to a fresh session, or with `local` save a model-free brief and keep the session; null when no handoff was produced.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct HandoffCommand {
 	#[serde(rename = "customInstructions", default, skip_serializing_if = "Option::is_none")]
 	pub custom_instructions: Option<String>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub local: Option<bool>,
 }
 
 impl Command for HandoffCommand {
@@ -7764,7 +7980,7 @@ pub struct BtwCommand {
 	pub question: String,
 	#[serde(rename = "recordId", default, skip_serializing_if = "Option::is_none")]
 	pub record_id: Option<String>,
-	/// Ask for a steering prompt for the main session in an `<inject>` block (the TUI's `btw.inject`); applies to this turn.
+	/// Ask for a steering prompt for the main session in an `<inject>` block (the TUI's `btw.inject`); applies to this turn. Defaults to the `btw.inject` setting.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub inject: Option<bool>,
 }

@@ -6,6 +6,7 @@ import {
 	type BlobStore,
 	externalizeImageDataSync,
 	externalizeImageDataUrlSync,
+	isAudioDataUrl,
 	isBlobRef,
 	isImageDataUrl,
 } from "./blob-store";
@@ -54,8 +55,23 @@ export function isImageBlock(value: unknown): value is { type: "image"; data: st
 	);
 }
 
+function isAudioBlock(value: unknown): value is { type: "audio"; data: string; mimeType?: string } {
+	return (
+		typeof value === "object" &&
+		value !== null &&
+		"type" in value &&
+		(value as { type?: string }).type === "audio" &&
+		"data" in value &&
+		typeof (value as { data?: string }).data === "string"
+	);
+}
+
 function isImageMimeType(value: unknown): value is string {
 	return typeof value === "string" && value.toLowerCase().startsWith("image/");
+}
+
+function isAudioMimeType(value: unknown): value is string {
+	return typeof value === "string" && value.toLowerCase().startsWith("audio/");
 }
 
 export function isImageDataPayload(value: unknown): value is { data: string; mimeType?: string } {
@@ -64,23 +80,34 @@ export function isImageDataPayload(value: unknown): value is { data: string; mim
 		value !== null &&
 		"data" in value &&
 		typeof (value as { data?: string }).data === "string" &&
-		(isImageBlock(value) || ("mimeType" in value && isImageMimeType((value as { mimeType?: unknown }).mimeType)))
+		(isImageBlock(value) ||
+			isAudioBlock(value) ||
+			("mimeType" in value &&
+				(isImageMimeType((value as { mimeType?: unknown }).mimeType) ||
+					isAudioMimeType((value as { mimeType?: unknown }).mimeType))))
 	);
 }
 
 /**
- * True when an image payload sits in a persistence position whose base64 is
+ * True when an image or audio payload sits in a persistence position whose base64 is
  * externalized to the blob store instead of truncated as a generic string: a
- * `content` image block, an `images[]` entry, or a snapcompact frame under
- * `frames[]`. The eager load path uses the same position check but deliberately
- * leaves snapcompact frames as references for lazy context rebuilding.
+ * `content` image/audio block, a `VideoContent.preview` block, an `images[]`/`audios[]`
+ * entry, or a snapcompact frame under `frames[]`. The eager load path uses the same
+ * position check but deliberately leaves snapcompact frames as references for lazy
+ * context rebuilding.
  */
 export function isExternalizableImagePosition(
 	value: unknown,
 	key: string | undefined,
 ): value is { data: string; mimeType?: string } {
 	if (!isImageDataPayload(value)) return false;
-	return (key === TEXT_CONTENT_KEY && isImageBlock(value)) || key === "images" || key === SNAPCOMPACT_FRAMES_KEY;
+	return (
+		(key === TEXT_CONTENT_KEY && (isImageBlock(value) || isAudioBlock(value))) ||
+		(key === "preview" && isImageBlock(value)) ||
+		key === "images" ||
+		key === "audios" ||
+		key === SNAPCOMPACT_FRAMES_KEY
+	);
 }
 
 function shouldExternalizeImagePayload(
@@ -331,13 +358,11 @@ function truncateForPersistence(obj: unknown, blobStore: BlobStore, key?: string
 	// message `providerPayload` (`type: "anthropicCompaction"`) and under the
 	// preserveData slot, whose object carries no `type` marker of its own.
 	// Cursor server records are addressed by the SHA-256 of their bytes and carry
-	// signed reasoning, and Gemini native content replays its signed parts
-	// byte-for-byte, so both persist atomically too.
+	// signed reasoning, so they persist atomically too.
 	if (
 		typeof obj === "object" &&
 		obj !== null &&
-		(("type" in obj &&
-			(obj.type === "anthropicCompaction" || obj.type === "cursorHistory" || obj.type === "geminiNativeContent")) ||
+		(("type" in obj && (obj.type === "anthropicCompaction" || obj.type === "cursorHistory")) ||
 			(key === "anthropicCompaction" && "content" in obj && typeof obj.content === "string"))
 	) {
 		return obj;
@@ -356,7 +381,7 @@ function truncateForPersistence(obj: unknown, blobStore: BlobStore, key?: string
 	}
 
 	if (typeof obj === "string") {
-		if (key === "image_url" && isImageDataUrl(obj)) {
+		if ((key === "image_url" && isImageDataUrl(obj)) || (key === "audio_url" && isAudioDataUrl(obj))) {
 			return externalizeImageDataUrlSync(blobStore, obj);
 		}
 		if (obj.length > MAX_PERSIST_CHARS) {
@@ -448,7 +473,7 @@ function persistenceNodeNeedsRewrite(obj: unknown, key?: string): boolean {
 			key !== "textSignature"
 		)
 			return true;
-		if (key === "image_url" && isImageDataUrl(obj)) return true;
+		if ((key === "image_url" && isImageDataUrl(obj)) || (key === "audio_url" && isAudioDataUrl(obj))) return true;
 		return false;
 	}
 	if (Array.isArray(obj)) {
@@ -536,7 +561,6 @@ function isAtomicPersistenceNode(obj: object, key?: string): boolean {
 		if (
 			typed.type === "anthropicCompaction" ||
 			typed.type === "cursorHistory" ||
-			typed.type === "geminiNativeContent" ||
 			(key === "anthropicCompaction" && "content" in typed && typeof typed.content === "string")
 		)
 			return true;

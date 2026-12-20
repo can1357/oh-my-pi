@@ -4,6 +4,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { applyEditsThenRename } from "@oh-my-pi/pi-coding-agent/lsp/edits";
 import type { TextEdit } from "@oh-my-pi/pi-coding-agent/lsp/types";
+import { SYMLINKS_USABLE } from "../helpers/symlink-support";
 
 // Rewrite `./moved` → `./renamed` on line 0 of the reference file below.
 const importEdit: TextEdit[] = [
@@ -17,7 +18,7 @@ describe("applyEditsThenRename", () => {
 	const refBefore = 'import { x } from "./moved";\n';
 
 	beforeEach(async () => {
-		dir = await fs.mkdtemp(path.join(os.tmpdir(), "edits-rename-"));
+		dir = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "edits-rename-")));
 		source = path.join(dir, "moved.ts");
 		ref = path.join(dir, "ref.ts");
 		await Bun.write(source, "export const x = 1;\n");
@@ -37,19 +38,18 @@ describe("applyEditsThenRename", () => {
 		expect(await Bun.file(ref).text()).toBe('import { x } from "./renamed";\n');
 	});
 
-	it("rolls back reference edits when the move fails", async () => {
-		// A regular file stands where a dest-parent directory must be, so the
-		// recursive mkdir throws ENOTDIR before the rename runs.
-		const blocker = path.join(dir, "blocker");
-		await Bun.write(blocker, "not a dir");
-		const dest = path.join(blocker, "sub", "renamed.ts");
+	it("restores the exact reference bytes when the move fails", async () => {
+		const original = new TextEncoder().encode(`\uFEFF${refBefore}`);
+		await Bun.write(ref, original);
+		const dest = path.join(dir, "occupied");
+		const occupant = path.join(dest, "keep.txt");
+		await Bun.write(occupant, "keep");
 
 		await expect(applyEditsThenRename([{ filePath: ref, edits: importEdit }], source, dest)).rejects.toThrow();
 
-		// Failed move must leave source, destination, and reference files untouched.
-		expect(await Bun.file(ref).text()).toBe(refBefore);
+		expect(await Bun.file(ref).bytes()).toEqual(original);
 		expect(await Bun.file(source).exists()).toBe(true);
-		expect(await Bun.file(dest).exists()).toBe(false);
+		expect(await Bun.file(occupant).text()).toBe("keep");
 	});
 
 	it("does not rewrite earlier references when a later reference cannot be read", async () => {
@@ -78,7 +78,7 @@ describe("applyEditsThenRename", () => {
 				applyEditsThenRename(
 					[
 						{ filePath: ref, edits: importEdit },
-						{ filePath: "/dev/null", edits: [] },
+						{ filePath: "/dev/null", edits: importEdit },
 					],
 					source,
 					dest,
@@ -117,7 +117,7 @@ describe("applyEditsThenRename", () => {
 		const realWrite = Bun.write.bind(Bun);
 		let failed = false;
 		const writeSpy = spyOn(Bun, "write").mockImplementation(async (target, content) => {
-			if (typeof content !== "string") throw new TypeError("Expected a text write");
+			if (typeof content !== "string" && !(content instanceof Uint8Array)) throw new TypeError("Expected file data");
 			if (target === second && !failed) {
 				failed = true;
 				await realWrite(second, "partial");
@@ -154,7 +154,7 @@ describe("applyEditsThenRename", () => {
 		const realWrite = Bun.write.bind(Bun);
 		let failed = false;
 		const writeSpy = spyOn(Bun, "write").mockImplementation(async (target, content) => {
-			if (typeof content !== "string") throw new TypeError("Expected a text write");
+			if (typeof content !== "string" && !(content instanceof Uint8Array)) throw new TypeError("Expected file data");
 			if (target === second) {
 				if (failed) throw rollbackFailure;
 				failed = true;
@@ -201,6 +201,31 @@ describe("applyEditsThenRename", () => {
 		expect(await Bun.file(dest).text()).toBe("export const x = 1;\n");
 	});
 
+	it("keeps separate reference files with no reported inode", async () => {
+		const second = path.join(dir, "second.ts");
+		const dest = path.join(dir, "renamed.ts");
+		await Bun.write(second, refBefore);
+		const firstStat = await fs.stat(ref, { bigint: true });
+		const secondStat = await fs.stat(second, { bigint: true });
+		const statSpy = spyOn(fs, "stat")
+			.mockResolvedValueOnce(Object.assign(firstStat, { dev: 0n, ino: 0n }))
+			.mockResolvedValueOnce(Object.assign(secondStat, { dev: 0n, ino: 0n }));
+		try {
+			await applyEditsThenRename(
+				[
+					{ filePath: ref, edits: importEdit },
+					{ filePath: second, edits: importEdit },
+				],
+				source,
+				dest,
+			);
+			expect(await Bun.file(ref).text()).toBe('import { x } from "./renamed";\n');
+			expect(await Bun.file(second).text()).toBe('import { x } from "./renamed";\n');
+		} finally {
+			statSpy.mockRestore();
+		}
+	});
+
 	it("restores the original snapshot for duplicate paths when rename fails", async () => {
 		const dest = path.join(dir, "occupied");
 		await fs.mkdir(dest);
@@ -221,30 +246,37 @@ describe("applyEditsThenRename", () => {
 		expect(await Bun.file(path.join(dest, "keep.txt")).text()).toBe("keep");
 	});
 
-	it.each(["symlink", "hard link"])("preserves distinct reference edits through a %s alias", async aliasKind => {
-		const alias = path.join(dir, "alias.ts");
-		if (aliasKind === "symlink") await fs.symlink(ref, alias);
-		else await fs.link(ref, alias);
-		const dest = path.join(dir, "renamed.ts");
-		await applyEditsThenRename(
-			[
-				{ filePath: alias, edits: importEdit },
-				{
-					filePath: ref,
-					edits: [{ range: { start: { line: 0, character: 9 }, end: { line: 0, character: 10 } }, newText: "y" }],
-				},
-			],
-			source,
-			dest,
+	for (const aliasKind of ["symlink", "hard link"]) {
+		it.skipIf(aliasKind === "symlink" && !SYMLINKS_USABLE)(
+			`preserves distinct reference edits through a ${aliasKind} alias`,
+			async () => {
+				const alias = path.join(dir, "alias.ts");
+				if (aliasKind === "symlink") await fs.symlink(ref, alias);
+				else await fs.link(ref, alias);
+				const dest = path.join(dir, "renamed.ts");
+				await applyEditsThenRename(
+					[
+						{ filePath: alias, edits: importEdit },
+						{
+							filePath: ref,
+							edits: [
+								{ range: { start: { line: 0, character: 9 }, end: { line: 0, character: 10 } }, newText: "y" },
+							],
+						},
+					],
+					source,
+					dest,
+				);
+
+				expect(await Bun.file(ref).text()).toBe('import { y } from "./renamed";\n');
+				expect(await Bun.file(alias).text()).toBe('import { y } from "./renamed";\n');
+				expect(await Bun.file(dest).text()).toBe("export const x = 1;\n");
+				expect(await Bun.file(source).exists()).toBe(false);
+			},
 		);
+	}
 
-		expect(await Bun.file(ref).text()).toBe('import { y } from "./renamed";\n');
-		expect(await Bun.file(alias).text()).toBe('import { y } from "./renamed";\n');
-		expect(await Bun.file(dest).text()).toBe("export const x = 1;\n");
-		expect(await Bun.file(source).exists()).toBe(false);
-	});
-
-	it("rejects conflicting edits through a symlink alias before changing files", async () => {
+	it.skipIf(!SYMLINKS_USABLE)("rejects conflicting edits through a symlink alias before changing files", async () => {
 		const alias = path.join(dir, "alias.ts");
 		await fs.symlink(ref, alias);
 		const dest = path.join(dir, "renamed.ts");

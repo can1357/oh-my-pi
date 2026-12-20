@@ -4,6 +4,7 @@ import {
 	convertCodexResponsesMessages,
 	convertOpenAICodexResponsesTools,
 } from "@oh-my-pi/pi-ai/providers/openai-codex-responses";
+import { buildParams } from "@oh-my-pi/pi-ai/providers/openai-responses";
 import { encodeResponse, encodeStream, parseRequest } from "@oh-my-pi/pi-ai/providers/openai-responses-server";
 import { buildResponsesInput } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import type { ResponseInput } from "@oh-my-pi/pi-ai/providers/openai-responses-wire";
@@ -143,6 +144,33 @@ describe("openai-responses parseRequest", () => {
 		// Only summary "none" hides thinking; `store`/`previous_response_id` are not plumbed through.
 		expect(parsed.options.hideThinkingSummary).toBeUndefined();
 		expect(parsed.options.extra).toBeUndefined();
+	});
+
+	it.each(["off", "none"])("forwards effort %s as Codex none", async effort => {
+		const { context, options } = parseRequest({ model: "gpt-6-astra", input: "hi", reasoning: { effort } });
+		const body = await buildTransformedCodexRequestBody(astra(), context, {
+			forceReasoningOff: options.forceReasoningOff,
+		});
+		expect(body.reasoning?.effort).toBe("none");
+	});
+
+	it("requests a summary without overriding the provider's default effort", async () => {
+		const { context, options } = parseRequest({ model: "gpt-6-astra", input: "hi", reasoning: { summary: "auto" } });
+		const body = await buildTransformedCodexRequestBody(astra(), context, {
+			reasoningSummary: options.reasoningSummary,
+		});
+		expect(body.reasoning).toEqual({ summary: "auto" });
+	});
+
+	it("requests a summary without forcing an effort on OpenAI Responses hosts", () => {
+		const { context, options } = parseRequest({ model: "gpt-5.2", input: "hi", reasoning: { summary: "detailed" } });
+		const { params } = buildParams(
+			responsesModel("gpt-5.2"),
+			context,
+			{ reasoningSummary: options.reasoningSummary },
+			undefined,
+		);
+		expect(params.reasoning).toEqual({ summary: "detailed" });
 	});
 
 	it("treats documented null controls as omitted and rejects null in non-nullable fields", () => {
@@ -802,12 +830,13 @@ describe("openai-responses encodeStream", () => {
 			status: "completed",
 			content: [{ type: "output_text", text: "Hi!", annotations: [] }],
 		});
-		// Argument frames use the fc_* wire id, not the call id.
+		// Argument deltas stream under a minted fc_* wire id, neither the call id nor the signature.
 		expect(first("response.function_call_arguments.delta")).toMatchObject({
-			item_id: "fc_x",
+			item_id: expect.stringMatching(/^fc_/),
 			output_index: 2,
 			delta: '{"a":1}',
 		});
+		expect(first("response.function_call_arguments.delta").item_id).not.toBe("fc_x");
 		expect(first("response.function_call_arguments.done")).toMatchObject({
 			item_id: "fc_x",
 			arguments: '{"a":1}',
@@ -932,9 +961,105 @@ describe("openai-responses encodeStream", () => {
 			args.map(({ output_index, arguments: delta }) => ({ output_index, delta })),
 		);
 		expect(framesOf(frames, "response.function_call_arguments.done")).toMatchObject(args);
-		expect(framesOf(frames, "response.output_item.done").map(data => data.item)).toMatchObject([
+		const done = framesOf(frames, "response.output_item.done").map(data => data.item);
+		expect(framesOf(frames, "response.completed")).toMatchObject([{ response: { output: done } }]);
+		expect(done).toMatchObject([
 			{ call_id: "call_a", name: "edit", arguments: '{"input":"first"}' },
 			{ call_id: "call_b", name: "read", arguments: '{"path":"second"}' },
+		]);
+	});
+
+	it("streams a signed tool call's argument deltas without repeating its signature", async () => {
+		// Gemini thought signatures run to tens of KB; one per delta multiplied a streamed call's size.
+		const signature = `sig_${"A".repeat(20_000)}`;
+		const call: ToolCall = {
+			type: "toolCall",
+			id: "call_s",
+			name: "edit",
+			arguments: {},
+			thoughtSignature: signature,
+		};
+		const message = responsesAssistant([call], { stopReason: "toolUse" });
+		const frames = await encodeFrames(message, [
+			{ type: "start", partial: message },
+			{ type: "toolcall_start", contentIndex: 0, partial: message },
+			...['{"path":', '"a.ts",', '"text":"x"}'].map(delta => ({
+				type: "toolcall_delta" as const,
+				contentIndex: 0,
+				delta,
+				partial: message,
+			})),
+			{ type: "toolcall_end", contentIndex: 0, toolCall: call, partial: message },
+			{ type: "done", reason: "toolUse", message },
+		]);
+		const [added] = framesOf(frames, "response.output_item.added").map(data => data.item as ResponsesItem);
+		expect(added.id).toEqual(expect.stringMatching(/^fc_/));
+		expect(framesOf(frames, "response.function_call_arguments.delta").map(data => data.item_id)).toEqual([
+			added.id,
+			added.id,
+			added.id,
+		]);
+		// The finished item still carries the signature, so a client's replay restores it.
+		const [done] = framesOf(frames, "response.output_item.done").map(data => data.item as ResponsesItem);
+		expect(done.id).toBe(signature);
+		const replayed = parseRequest({ model: "m", input: [done] });
+		const replayedCall = replayed.context.messages
+			.flatMap(entry => (entry.role === "assistant" ? entry.content : []))
+			.find(block => block.type === "toolCall");
+		expect(replayedCall?.thoughtSignature).toBe(signature);
+	});
+
+	it("carries a tool-call signature that arrives at toolcall_end into the item ID", async () => {
+		const early: ToolCall = { type: "toolCall", id: "call_a", name: "edit", arguments: {} };
+		const late: ToolCall = { ...early, thoughtSignature: "sig_late" };
+		const partial = responsesAssistant([early], { stopReason: "toolUse" });
+		const final = responsesAssistant([late], { stopReason: "toolUse" });
+		const frames = await encodeFrames(final, [
+			{ type: "start", partial },
+			{ type: "toolcall_start", contentIndex: 0, partial },
+			{ type: "toolcall_end", contentIndex: 0, toolCall: late, partial },
+			{ type: "done", reason: "toolUse", message: final },
+		]);
+		expect(framesOf(frames, "response.output_item.done")).toMatchObject([{ item: { id: "sig_late" } }]);
+		expect(framesOf(frames, "response.completed")).toMatchObject([{ response: { output: [{ id: "sig_late" }] } }]);
+	});
+
+	it("keeps a streamed tool call's item ID when the final message adds parts ahead of it", async () => {
+		const call: ToolCall = { type: "toolCall", id: "call_d", name: "math", arguments: { a: 1 } };
+		const partial = responsesAssistant([call], { stopReason: "toolUse" });
+		const final = responsesAssistant([{ type: "thinking", thinking: "late" }, call], { stopReason: "toolUse" });
+		const frames = await encodeFrames(final, [
+			{ type: "start", partial },
+			{ type: "toolcall_start", contentIndex: 0, partial },
+			{ type: "toolcall_delta", contentIndex: 0, delta: '{"a":1}', partial },
+			{ type: "toolcall_end", contentIndex: 0, toolCall: call, partial },
+			{ type: "done", reason: "toolUse", message: final },
+		]);
+		const [done] = framesOf(frames, "response.output_item.done").map(data => data.item as ResponsesItem);
+		expect(framesOf(frames, "response.completed")).toMatchObject([
+			{ response: { output: [{ type: "reasoning" }, { type: "function_call", call_id: "call_d", id: done.id }] } },
+		]);
+	});
+
+	it("does not reuse a streamed item ID for a final item of another type", async () => {
+		const text = { type: "text" as const, text: "hi", textSignature: JSON.stringify({ v: 1, id: "msg_1" }) };
+		const partial = responsesAssistant([text]);
+		const final = responsesAssistant([{ type: "thinking", thinking: "t" }, text]);
+		const frames = await encodeFrames(final, [
+			{ type: "start", partial },
+			{ type: "text_start", contentIndex: 0, partial },
+			{ type: "text_end", contentIndex: 0, content: "hi", partial },
+			{ type: "done", reason: "stop", message: final },
+		]);
+		expect(framesOf(frames, "response.completed")).toMatchObject([
+			{
+				response: {
+					output: [
+						{ type: "reasoning", id: expect.stringMatching(/^rs_/) },
+						{ type: "message", id: "msg_1" },
+					],
+				},
+			},
 		]);
 	});
 

@@ -258,6 +258,25 @@ describe("AgentSession shake", () => {
 			expect(rewrite).not.toHaveBeenCalled();
 		});
 
+		it("elides history behind an OpenAI remote compaction that the active model reads instead of replaying", async () => {
+			seedToolResult("X".repeat(4000));
+			const keptId = sessionManager.appendMessage(userText("kept", Date.now()));
+			const compactionItem = { type: "compaction", encrypted_content: "opaque-native-state" };
+			sessionManager.appendCompaction("Remote compaction placeholder", "Remote compaction", keptId, 10_000, {
+				method: "remote",
+				preserveData: {
+					openaiRemoteCompaction: { provider: "openai", replacementHistory: [compactionItem], compactionItem },
+				},
+			});
+			appendRecentProtectedTail();
+			syncAgent();
+
+			const result = await session.shake("elide");
+
+			expect(result).toMatchObject({ mode: "elide", toolResultsDropped: 1 });
+			expect(branchToolResults()[0]!.prunedAt).toBeGreaterThan(0);
+		});
+
 		it("does not commit an asynchronous shake to a different branch", async () => {
 			seedToolResult("X".repeat(4_000));
 			appendRecentProtectedTail();
@@ -796,7 +815,7 @@ describe("AgentSession shake", () => {
 			const conversationId = crypto.randomUUID();
 			const prompts: ContentBlock[][] = [];
 			const stopped = Promise.withResolvers<number>();
-			const host = new AgyHost(tempDir.path(), {
+			const host = new AgyHost({
 				startTransport: async options => {
 					const connection: AgyConnection = {
 						signal: new AbortController().signal,
@@ -822,11 +841,11 @@ describe("AgentSession shake", () => {
 					return { connection, exited: stopped.promise, close: () => stopped.resolve(0) };
 				},
 			});
-			session.agent.providerSessionState?.set(`antigravity-acp:test:${session.sessionId}`, host);
+			session.agent.providerSessionState?.set(`antigravity-acp:${session.sessionId}`, host);
 			const step = async () => {
 				const writer = new StepWriter(model, new AssistantMessageEventStream());
 				const messages = convertToLlm(sessionManager.buildSessionContext().messages, model);
-				await host.step(model, { messages }, {}, writer);
+				await host.step(model, { messages }, { geminiDir: tempDir.path() }, writer);
 				return writer.output;
 			};
 			try {

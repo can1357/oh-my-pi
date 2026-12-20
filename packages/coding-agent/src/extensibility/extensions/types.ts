@@ -182,9 +182,16 @@ export type { AgentToolResult, AgentToolUpdateCallback };
 export interface ExtensionUISelectOption {
 	label: string;
 	description?: string;
+	/**
+	 * Icon before the label (`file`, `lock`, `eye`): Tern draws its icon of that name, the terminal the
+	 * symbol preset's `icon.<name>` glyph. A name either lacks is left out there.
+	 */
+	icon?: string;
 }
 
 export type ExtensionUISelectItem = string | ExtensionUISelectOption;
+
+import type { ExtensionUISearchSource } from "./search-select";
 
 import type {
 	ExtensionAskDialogQuestion,
@@ -294,6 +301,13 @@ export interface ExtensionUIDialogOptions {
 	 * answer, so hosts can render it as one. Forwarded on RPC `select` requests as `approval: true`.
 	 */
 	approval?: boolean;
+	/**
+	 * Approval dialogs: the tool call the prompt gates, so hosts can show it on that call.
+	 * Forwarded on RPC `select` requests.
+	 */
+	toolCallId?: string;
+	/** Approval dialogs: the eval or `bash` call that dispatched the gated call, when there is one. Forwarded on RPC `select` requests. */
+	parentToolCallId?: string;
 }
 
 /** Raw terminal input listener for extensions. */
@@ -381,6 +395,8 @@ export type AutocompleteProviderFactory = (current: AutocompleteProvider) => Aut
 export interface ExtensionApprovalPrompt {
 	full: string;
 	compact: string;
+	/** A `bash` call's command, untruncated (redacted as the prompts are), for a host that draws it as shell. */
+	shellCommand?: string;
 	/** Label of the "approve for this session" choice; absent when the call must be approved each time. */
 	session?: string;
 	/**
@@ -430,6 +446,18 @@ export interface ExtensionUIContext {
 		options: ExtensionUISelectItem[],
 		dialogOptions?: ExtensionUIDialogOptions,
 	): Promise<string | undefined>;
+
+	/**
+	 * Show a selector over options `source` fetches as the user types, with paging, and resolve the picked
+	 * item's value. Absent on hosts that cannot redraw an open list; call {@link searchSelect} from
+	 * `./search-select`, which falls back to `select` and `input` there. A countdown (`timeout`) is not honored:
+	 * the selector waits for the user.
+	 */
+	searchSelect?<T>(
+		title: string,
+		source: ExtensionUISearchSource<T>,
+		dialogOptions?: ExtensionUIDialogOptions,
+	): Promise<T | undefined>;
 
 	/** Show a confirmation dialog. */
 	confirm(title: string, message: string, dialogOptions?: ExtensionUIDialogOptions): Promise<boolean>;
@@ -498,11 +526,12 @@ export interface ExtensionUIContext {
 
 	/**
 	 * True while a link whose scheme an extension registered can be picked to raise `link_activate`:
-	 * interactive mode in a plain terminal with `extensionRenderers.assistantText` on, and either the
-	 * link-hint key (`app.links.hint`, Alt+O by default) bound or `tui.mouse` on. Changing the setting,
-	 * or `tui.mouse` while the hint key is unbound, redraws the transcript and re-runs the assistant
-	 * text renderers, so a renderer can read this on each call, e.g. to show content inline instead of
-	 * behind a link nobody can pick. False everywhere else.
+	 * interactive mode with `extensionRenderers.assistantText` on, and either a Tern that routes link
+	 * clicks back (its `links` feature; the link-hint key then works there too) or, in a plain
+	 * terminal, the link-hint key (`app.links.hint`, Alt+O by default) bound or `tui.mouse` on. Any of
+	 * these changing redraws the transcript and re-runs the assistant text renderers, so a renderer
+	 * can read this on each call, e.g. to show content inline instead of behind a link nobody can
+	 * pick. False everywhere else.
 	 */
 	getLinkClicksAvailable(): boolean;
 
@@ -971,8 +1000,8 @@ export interface ExtensionLiveStartOptions {
 export interface ExtensionLiveSession {
 	/** SDP answer to apply to the extension's peer. */
 	sdpAnswer: string;
-	/** Voice in use. */
-	voice: string;
+	/** Voice requested (`live.voice` or the start option); absent uses the account's selected voice. */
+	voice?: string;
 	/**
 	 * Ends the session; resolves once it has stopped. Safe to call repeatedly. The host has no media
 	 * peer, so it never sees the extension's peer go away: call this when that peer disconnects
@@ -1112,7 +1141,7 @@ export interface ExtensionContext {
 	 */
 	runEphemeralTurn?(options: EphemeralTurnOptions): Promise<EphemeralTurnResult>;
 	/**
-	 * Start a Codex live voice session bound to this session, like `/live`, but with audio on the
+	 * Start a live voice session (`live.provider`) bound to this session, like `/live`, but with audio on the
 	 * extension's own WebRTC peer (for example a browser on another device). Delegated work runs as
 	 * normal turns of this session. Rejects while another live session is active.
 	 * Optional: present only in hosts that run live sessions (currently interactive mode).
@@ -1796,7 +1825,7 @@ export interface PlanReviewResolvedEvent {
  * loop it replaces that text, and on a paused loop `enter` resumes it.
  */
 export type SessionModeRequest =
-	| { mode: "plan" | "vibe"; action: "enter" | "exit" }
+	| { mode: "plan" | "vibe" | "precise"; action: "enter" | "exit" }
 	| { mode: "goal"; action: "enter"; objective: string; tokenBudget?: number }
 	| { mode: "goal"; action: "pause" | "resume" | "drop" }
 	| { mode: "loop"; action: "enter"; prompt?: string; limit?: LoopLimitConfig; condition?: LoopConditionConfig }
@@ -1806,6 +1835,7 @@ export type SessionModeRequest =
 export interface SessionModeState {
 	plan: { status: "inactive" | "active"; planFilePath?: string };
 	vibe: { status: "inactive" | "active" };
+	precise: { status: "inactive" | "active" };
 	goal: { status: "inactive" | "active" | "paused"; objective?: string; tokenBudget?: number };
 	loop: { status: "inactive" | "active" | "paused" };
 }
@@ -2439,8 +2469,8 @@ export interface ExtensionAPI {
 	 * Claim a link scheme (e.g. `"cc-stretch"` for `cc-stretch:…` links). In a plain terminal,
 	 * Markdown links using it draw without the ` (url)` suffix and are never handed to the terminal
 	 * or browser to open; picking one (its `app.links.hint` tag, or a click with `tui.mouse` on)
-	 * raises `link_activate` for this extension. Tern's native view draws them as its own links and
-	 * does not route their clicks back. Interactive mode only, and only while the
+	 * raises `link_activate` for this extension. In Tern (with its `links` feature) a click on one
+	 * does the same. Interactive mode only, and only while the
 	 * `extensionRenderers.assistantText` setting is on. Throws for an invalid scheme (fewer than two
 	 * characters, or not URL scheme syntax) or a reserved one (`http`, `https`, `file`, `mailto`, …).
 	 */
@@ -2689,7 +2719,7 @@ export interface ProviderModelConfig {
 	/** Optional canonical thinking capability metadata for per-model effort support. */
 	thinking?: Model["thinking"];
 	/** Supported input types. */
-	input: ("text" | "image")[];
+	input: ("text" | "image" | "audio")[];
 	/** Snapcompact frame shape for this model, replacing the model line's default (see `Model.snapcompactShape`). */
 	snapcompactShape?: Model["snapcompactShape"];
 	/** Cost per million tokens. */

@@ -20,6 +20,7 @@ import {
 	BACKGROUND_TAN_DISPATCH_MESSAGE_TYPE,
 	LSP_LATE_DIAGNOSTIC_MESSAGE_TYPE,
 	SKILL_PROMPT_MESSAGE_TYPE,
+	BTW_INJECT_MESSAGE_TYPE,
 	type SkillPromptDetails,
 	TAN_RESULT_MESSAGE_TYPE,
 	type TanResultDetails,
@@ -34,6 +35,7 @@ import {
 import { imageContent, textContent } from "../../session/transcript/transcript-entry";
 import { extensionTheme, isCompactOutput, renderExtension } from "../../ui/extensions/render-output";
 import { CollabPrompt } from "../../ui/transcript/figures/collab";
+import { BtwToMain, shownInAsideCard } from "../../ui/transcript/btw-aside";
 import { AdvisorMessage } from "../../ui/transcript/messages/advisor-message";
 import {
 	AsyncNotify,
@@ -83,6 +85,8 @@ export interface MessageFaceEnv {
 	onRenderError(customType: string, error: unknown): void;
 	/** Files of a prompt's attached images (chips and thumbnails open them). */
 	imageLinks(message: AgentMessage, images: readonly ImageContent[]): (string | undefined)[] | undefined;
+	/** File of a prompt's attached recording, from its stored source (the session's `local://` copy). */
+	audioFile(sourcePath: string): string | undefined;
 	/** Whether a prompt's attached images show as pictures (`terminal.showImages`); shown when absent. */
 	readonly showImages?: Accessor<boolean>;
 	/** SKILL.md of a skill chip. */
@@ -202,6 +206,12 @@ function customFace(
 		const prompt = message as CustomMessage<{ from?: string }>;
 		return { face: () => <CollabPrompt message={prompt} /> };
 	}
+	if (customType === BTW_INJECT_MESSAGE_TYPE) {
+		// Its aside card already shows it while on screen; once a rebuild dropped the card, it draws here.
+		if (shownInAsideCard(message)) return undefined;
+		const content = message.content;
+		return { face: () => <BtwToMain content={content} /> };
+	}
 	if (customType === SKILL_PROMPT_MESSAGE_TYPE) {
 		const skill = message as CustomMessage<SkillPromptDetails>;
 		const images = imageContent(skill.content);
@@ -212,6 +222,7 @@ function customFace(
 					content={skill.content}
 					details={skill.details}
 					imageLinks={imageLinks}
+					magicKeywords={env.magicKeywords}
 					{...(fold ?? { expanded: env.expanded })}
 				/>
 			),
@@ -332,6 +343,12 @@ function promptFace(
 		});
 	if (richText.length === 0 && images.length === 0) return undefined;
 	const imageLinks = options?.imageLinks ?? env.imageLinks(message, images);
+	const audioFiles =
+		typeof message.content === "string"
+			? []
+			: message.content.flatMap(block =>
+					block.type === "audio" ? [block.sourcePath ? env.audioFile(block.sourcePath) : undefined] : [],
+				);
 	const reaction = signal<string | undefined>(undefined);
 	const synthetic = message.synthetic ?? false;
 	const liveSteered = message.liveSteered === true;
@@ -342,6 +359,7 @@ function promptFace(
 					richText,
 					images,
 					...(imageLinks ? { imageLinks } : {}),
+					...(audioFiles.length > 0 ? { audioFiles } : {}),
 					showImages: env.showImages,
 					synthetic,
 					liveSteered,

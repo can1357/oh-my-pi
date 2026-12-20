@@ -1,7 +1,7 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { isEexist, isEnoent, logger } from "@oh-my-pi/pi-utils";
-import { formatPathRelativeToCwd } from "../tools/path-utils";
+import { isEexist, isEnoent, logger, toError } from "@oh-my-pi/pi-utils";
+import { formatPathRelativeToCwd, specialFileKind } from "../tools/path-utils";
 import { ToolError } from "../tools/tool-errors";
 import type {
 	CreateFile,
@@ -190,17 +190,21 @@ export async function applyEditsThenRename(
 ): Promise<void> {
 	const editsByFile = new Map<string, RenameReferenceEdit>();
 	for (const { filePath, edits } of references) {
-		const resolved = path.resolve(filePath);
+		if (edits.length === 0) continue;
+		const resolved = await fs.realpath(filePath);
 		const stat = await fs.stat(resolved, { bigint: true });
-		const identity = `${stat.dev}:${stat.ino}`;
+		const kind = specialFileKind(stat);
+		if (kind) throw new Error(`Cannot open '${filePath}': it is a ${kind}, not a regular file or directory.`);
+		const identity = stat.ino === 0n ? `path:${resolved}` : `${stat.dev}:${stat.ino}`;
 		const pending = editsByFile.get(identity);
 		if (pending) pending.edits.push(...edits);
 		else editsByFile.set(identity, { filePath: resolved, edits: [...edits] });
 	}
-	const prepared: Array<{ filePath: string; original: string; updated: string }> = [];
+	const prepared: Array<{ filePath: string; original: Uint8Array; updated: string }> = [];
+	const decoder = new TextDecoder();
 	for (const { filePath, edits } of editsByFile.values()) {
-		const original = await readTextFromDisk(filePath);
-		prepared.push({ filePath, original, updated: applyTextEditsToString(original, edits) });
+		const original = await Bun.file(filePath).bytes();
+		prepared.push({ filePath, original, updated: applyTextEditsToString(decoder.decode(original), edits) });
 	}
 	let attempted = 0;
 	try {
@@ -217,13 +221,22 @@ export async function applyEditsThenRename(
 			try {
 				await Bun.write(filePath, original);
 			} catch (rollbackError) {
-				rollbackErrors.push(new Error(`Failed to restore reference file ${filePath}`, { cause: rollbackError }));
+				rollbackErrors.push(
+					new Error(`Failed to restore reference file ${filePath}: ${toError(rollbackError).message}`, {
+						cause: rollbackError,
+					}),
+				);
 			}
 		}
 		if (rollbackErrors.length > 0) {
-			throw new AggregateError([err, ...rollbackErrors], "LSP rename failed and reference rollback failed", {
-				cause: err,
-			});
+			const details = [toError(err).message, ...rollbackErrors.map(error => error.message)].join("\n");
+			throw new AggregateError(
+				[err, ...rollbackErrors],
+				`LSP rename failed and reference rollback failed:\n${details}`,
+				{
+					cause: err,
+				},
+			);
 		}
 		throw err;
 	}

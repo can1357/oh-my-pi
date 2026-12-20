@@ -6,7 +6,7 @@
  * - `omp --mode json "prompt"` - JSON event stream
  */
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
-import type { ImageContent } from "@oh-my-pi/pi-ai";
+import type { AudioContent, ImageContent } from "@oh-my-pi/pi-ai";
 import { presentNarrationAsAnswer } from "@oh-my-pi/pi-ai/utils/narration";
 import { $flag, isRecord, logger, postmortem, sanitizeText, stringifyJsonLine } from "@oh-my-pi/pi-utils";
 import { getSkillSlashCommandName } from "../extensibility/skills";
@@ -25,17 +25,15 @@ import { parseSlashCommand, parseSubcommand } from "../slash-commands/helpers/pa
 import type { SlashCommandRuntime } from "../slash-commands/types";
 import { SPOTLIGHT_NOTICE_SOURCE } from "../spotlight/session";
 import { finalizeSubprocessOutput } from "../task/executor";
-import { subprocessToolRegistry } from "../task/subprocess-tool-registry";
 import type { StructuredSubagentSchemaMode, YieldItem } from "../task/task-details";
 import {
 	endedByDeliberateStop,
-	endsRunOnYield,
-	isYieldItem,
 	MAX_YIELD_TOOL_ERRORS,
 	remindUntilYield,
 	supersedesYield,
 	toolResultText,
 } from "../task/yield-driver";
+import { endsRunOnYield, yieldItem } from "../task/yield-sections";
 import { resetYieldTurnState } from "../tools/yield";
 import { reconnectMcpManagerServer } from "../mcp/oauth-reauth";
 import {
@@ -62,6 +60,8 @@ export interface PrintModeOptions {
 	initialMessage?: string;
 	/** Images to attach to the initial message */
 	initialImages?: ImageContent[];
+	/** Audio recordings to attach to the initial message */
+	initialAudios?: AudioContent[];
 	/** Offset in `initialMessage` where the positional prompt starts, after stdin and `@file` text. */
 	initialCommandStart?: number;
 	/** If true, include thinking blocks in text output */
@@ -235,6 +235,7 @@ async function runPrintModeCore(
 		messages = [],
 		initialMessage,
 		initialImages,
+		initialAudios,
 		initialCommandStart,
 		printThoughts,
 		planYolo = false,
@@ -309,7 +310,7 @@ async function runPrintModeCore(
 		cwd: session.sessionManager.getCwd(),
 		output: writeStderrLine,
 		refreshCommands: () => {},
-		reloadPlugins: () => Promise.resolve(),
+		reloadPlugins: () => session.refreshSkillsAndCommands(),
 		mcpManager,
 		reconnectMcpServer: mcpManager
 			? async (name, selected) => {
@@ -347,7 +348,7 @@ async function runPrintModeCore(
 	// are real in the headless runtime belong here: each runs a session API
 	// (`/mcp reauth` engine, `session.compact`,
 	// `session.retry`). Commands whose hooks would be stubs
-	// (`/reload-plugins` and friends) stay undispatched, and so does
+	// (`/reload keep` and friends) stay undispatched, and so does
 	// `/stats`: its dashboard server is in-process (`Bun.serve` inside this
 	// one-shot run), so launching it would open a browser tab that dies with
 	// the process and report a success the run cannot deliver. Keeping the
@@ -430,7 +431,6 @@ async function runPrintModeCore(
 		yieldOutdated = false;
 		resetYieldTurnState(session.getToolByName("yield"));
 	};
-	const yieldHandler = subprocessToolRegistry.getHandler("yield");
 	/** Set once the model has had {@link MAX_YIELD_TOOL_ERRORS} yield calls in a row rejected; the run is stopped. */
 	let invalidYieldLoop: string | undefined;
 	let consecutiveYieldErrors = 0;
@@ -474,13 +474,8 @@ async function runPrintModeCore(
 				// A user-interrupt abort also folds a background result into context instead of waking a paid turn.
 				session.abort({ reason: USER_INTERRUPT_LABEL }).catch(() => {});
 			}
-			const item = yieldHandler?.extractData?.({
-				toolName: event.toolName,
-				toolCallId: event.toolCallId,
-				result: event.result,
-				isError: event.isError,
-			});
-			if (isYieldItem(item)) {
+			const item = event.isError ? undefined : yieldItem(event.result?.details);
+			if (item) {
 				const ends = endsRunOnYield(item, session.forcedFinalYield);
 				// The forced last reminder's yield ended the run: a section a later loop sends cannot replace it.
 				if (!ends && yielded && yieldedForced) return;
@@ -580,8 +575,10 @@ async function runPrintModeCore(
 	/**
 	 * Pre-turn prep shared by `promptTurn` and the dispatched
 	 * turn-scheduling commands (`/retry`): readiness binding, the strict
-	 * gate, the working indicator, and the uncommitted text output. Returns
-	 * whether the turn may run.
+	 * gate, the working indicator, and the text output sink. Returns whether
+	 * the turn may run. Text mode prints nothing until the run settles; JSON
+	 * mode streams live, and its consumer drops an attempt whose error
+	 * `message_end` is followed by `auto_retry_start`.
 	 */
 	const prepareAgentTurn = async (): Promise<boolean> => {
 		await ensureReadiness();
@@ -590,7 +587,7 @@ async function runPrintModeCore(
 			return false;
 		}
 		writeTextWorkingIndicator();
-		if (mode === "text") session.setTextOutputCommitted(false);
+		session.setTextOutput(mode === "text" ? "buffered" : "discardable");
 		return true;
 	};
 	// Read only once a prompt parses as `/skill:<name>`.
@@ -612,6 +609,7 @@ async function runPrintModeCore(
 		text: string,
 		images?: PrintModeOptions["initialImages"],
 		commandStart?: number,
+		audios?: PrintModeOptions["initialAudios"],
 	): Promise<void> => {
 		if (!(await prepareAgentTurn())) return;
 		admittedAgentTurn = true;
@@ -621,13 +619,13 @@ async function runPrintModeCore(
 			forgetYield();
 			consecutiveYieldErrors = 0;
 		}
-		await logger.time("print:prompt", () => submitCliPrompt(cliPromptHost, text, { images, commandStart }));
+		await logger.time("print:prompt", () => submitCliPrompt(cliPromptHost, text, { images, audios, commandStart }));
 	};
 
 	// Inputs run in order. The merged stdin/@file message is never dispatched
 	// (see dispatchCliMessage): it always prompts the model with its text.
 	if (initialMessage !== undefined) {
-		await promptTurn(initialMessage, initialImages, initialCommandStart);
+		await promptTurn(initialMessage, initialImages, initialCommandStart, initialAudios);
 	}
 	// Remaining messages are CLI-authored: dispatch the recovery command as
 	// reached, prompt everything else.
@@ -825,7 +823,7 @@ async function runPrintModeCore(
 			}
 		}
 		if (schemaResult !== undefined) stdout.writeLine(`${schemaResult}\n`);
-		session.setTextOutputCommitted(true);
+		session.setTextOutput("committed");
 	}
 
 	// A turn-fatal exit cannot hold automation for the full normal drain budget. A run
