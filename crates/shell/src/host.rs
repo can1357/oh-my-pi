@@ -1052,9 +1052,15 @@ impl crate::bash::Host for PiHost {
 			// Preserve the inherited route through the parent pipe, including
 			// when the foreground run has already returned.
 			let parent = unit.parent.filter(|_| inherited.unit_output().is_some());
-			let sink = (parent.is_some() || self.observing.is_some_and(|a| a.run == origin.run))
-				.then(|| inherited.dup())
-				.transpose()?;
+			let sink = if parent.is_some() {
+				Some(inherited.dup()?)
+			} else if self.observing.is_some_and(|a| a.run == origin.run) {
+				// Forward to the run without attributing the job's output to
+				// the command that spawned it.
+				Some(FdRef::from_file(self.streams().file(fd, self.events.clone(), self.start)))
+			} else {
+				None
+			};
 			let file = StdFile::new(writer);
 			let key = Arc::as_ptr(&drain).addr();
 			let requests = sink.as_ref().map(|_| {
