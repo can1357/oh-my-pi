@@ -3919,6 +3919,8 @@ export class InteractiveMode implements InteractiveModeContext {
 			rebuildChat = true;
 		}
 		if (any("terminal.showImages")) resetDisplay = true;
+		// Notes under replies already in scrollback keep their old visibility until the replay redraws them.
+		if (any("display.requestWarnings")) resetDisplay = true;
 		// Images in scrollback were committed under the old budget; the replay redraws them under the new one.
 		if (any("tui.maxInlineImages")) {
 			this.shell.host?.driver.images.setBudget(next["tui.maxInlineImages"]);

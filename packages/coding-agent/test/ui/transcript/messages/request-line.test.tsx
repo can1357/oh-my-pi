@@ -7,6 +7,7 @@ import { paintNode, staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
 import { stripEscapes } from "@oh-my-pi/pi-tui/text/ansi";
 import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
 import { RequestTrace } from "../../../../src/session/request-trace";
+import { TurnViews } from "../../../../src/ui/overlays/pickers/transcript-turns";
 import {
 	AssistantMessageBlock,
 	type AssistantMessageModel,
@@ -176,5 +177,24 @@ describe("the settled request note", () => {
 		expect(rows({ message: signal(healthy), finalized: true })).not.toMatch(
 			/provider retr|stream silent|first token/,
 		);
+	});
+});
+
+describe("the settled request note in transcript selector turns", () => {
+	const retried = () =>
+		reply([{ type: "text", text: "done" }], {
+			providerRetries: [{ at: T, attempt: 1, maxAttempts: 11, status: 529, delayMs: 8_000 }],
+		});
+	const painted = (views: TurnViews) =>
+		stripEscapes(
+			paintNode(staticEnvironment(loadThemeSync("dark")), views.blocks("turn", [retried()])[0]!, 120).rows.join(
+				"\n",
+			),
+		);
+
+	test("a turn keeps its note unless the preference hides it", () => {
+		expect(painted(new TurnViews())).toContain("1 provider retry (529)");
+		expect(painted(new TurnViews(undefined, true))).toContain("1 provider retry (529)");
+		expect(painted(new TurnViews(undefined, false))).not.toContain("1 provider retry");
 	});
 });
