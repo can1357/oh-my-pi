@@ -125,11 +125,7 @@ pub(crate) fn program_name(program: &str) -> &str {
 		return program.rsplit('/').next().unwrap_or(program);
 	}
 	let name = program.rsplit(['/', '\\']).next().unwrap_or(program);
-	name
-		.len()
-		.checked_sub(4)
-		.filter(|&stem| name.is_char_boundary(stem) && name[stem..].eq_ignore_ascii_case(".exe"))
-		.map_or(name, |stem| &name[..stem])
+	crate::ascii::strip_suffix_ignore_case(name, ".exe").unwrap_or(name)
 }
 
 fn normalize_program(name: &str) -> Option<String> {
