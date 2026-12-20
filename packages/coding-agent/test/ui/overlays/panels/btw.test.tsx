@@ -4,7 +4,8 @@ import type { ImageContent } from "@oh-my-pi/pi-ai";
 import { createRoot, resolveChildren, signal } from "@oh-my-pi/pi-tui";
 import type { BtwInjectState } from "../../../../src/modes/view-model/overlays/btw-inject";
 import type { BtwNoteHost } from "../../../../src/modes/view-model/overlays/btw-note";
-import { type BtwHistoryRecord, splitBtwInject } from "../../../../src/session/btw-history-model";
+import type { BtwHistoryRecord } from "../../../../src/session/btw-history-model";
+import { splitBtwInject } from "../../../../src/session/btw-inject";
 import { patchLatestBtwTurn } from "../../../../src/session/btw-turn";
 import { BtwInjectAnswer } from "../../../../src/ui/overlays/panels/btw-answer";
 import { BtwNote } from "../../../../src/ui/overlays/panels/btw-note";
@@ -71,6 +72,7 @@ panelSuite({
 				...(env.menuExtra ? [{ id: "btw-copy", label: `Copy ${record.id}` }] : []),
 			],
 			injectState: () => env.inject,
+			canSteer: () => false,
 			run: (record, action) => env.runs.push(`${record.id}:${action}`),
 		};
 		const record = signal(caseName === "open" ? NOTE_BASE : NOTE_RUNNING);
@@ -116,7 +118,7 @@ test("streaming a follow-up keeps both turns' pictures", () => {
 		images: [picture(2)],
 		followUps: [{ ...NOTE_RUNNING, images: [picture(3)] }],
 	});
-	const host: BtwNoteHost = { menu: () => [], injectState: () => undefined, run: () => {} };
+	const host: BtwNoteHost = { menu: () => [], injectState: () => undefined, canSteer: () => false, run: () => {} };
 	createRoot(dispose => {
 		try {
 			const nodes = resolveChildren(() => <BtwNote record={record} folded={() => false} host={host} />);

@@ -1514,7 +1514,8 @@ export class TermBackend {
 		}
 		// Once the viewport reached the bottom of the screen it keeps its height there when its content
 		// shrinks: blank rows between the live main rows and the dock (no live rows: retirement and
-		// allocation never count them) hold the dock at the bottom.
+		// allocation never count them) hold the dock at the bottom. A surface that stops holding its dock
+		// (`holdDock`) lets it rise instead: the viewport keeps its top and the rows below it go blank.
 		/** Screen rows under the viewport and its dock: a sheet anchors to the screen, so it may draw there. */
 		let free = 0;
 		if (!flush) {
@@ -1533,7 +1534,8 @@ export class TermBackend {
 			const pinned = !resized && pin.bottom && (!replay || (dockRows > 0 && !this.#unpin));
 			const bottom = pinned || below + written + natural >= height;
 			// History written under a viewport at the bottom scrolls it: the rows it covered shrink by as much.
-			const hold = pinned ? Math.min(height, (replay ? height : pin.rows) - written) : 0;
+			const holding = this.#surface.holdDock?.() ?? true;
+			const hold = pinned && holding ? Math.min(height, (replay ? height : pin.rows) - written) : 0;
 			if (bottom && dockRows > 0) {
 				// Rows a dismissed panel vacated would stay blank until something grows into them:
 				// replaying history moves the dock up against the transcript instead.
@@ -1544,10 +1546,12 @@ export class TermBackend {
 				}
 				while (viewport.length + dockRows < hold) viewport.push("");
 			}
-			if (!bottom) free = Math.max(0, height - (below + written) - (viewport.length + dockRows));
-			// The rows from the viewport's top down: a shrunk viewport keeps its top (only a dock pads it down).
+			// The rows from the viewport's top down: a shrunk viewport keeps its top (only a held dock pads it down).
 			const held = !fresh && pin.bottom ? Math.min(height, pin.span - written) : 0;
 			const span = Math.max(viewport.length + dockRows, held);
+			free = bottom
+				? span - (viewport.length + dockRows)
+				: Math.max(0, height - (below + written) - (viewport.length + dockRows));
 			this.#nextPin = {
 				width,
 				height,
@@ -1802,13 +1806,18 @@ export class TermBackend {
 			// A focus-in can arrive over a page or during a live screen-mode switch.
 			this.#pointerFocused = event.focused;
 			if (!event.focused && this.#window) this.clearHover();
-		} else if (
-			event.type === "mouse" &&
-			this.#window &&
-			(!this.#pointerFocused || this.#options.screen?.() !== "fullscreen")
-		)
-			return;
+		} else if (event.type === "mouse" && this.#window && !this.#acceptsMouse(event.mouse)) return;
 		if (!this.#searchInput(event) && !(intercept && this.#options.intercept?.(event))) this.#onInput(event);
+	}
+
+	/**
+	 * Fullscreen takes pointer input only while focused, except the wheel: terminals and multiplexers
+	 * (e.g. Herdr) deliver it to the pane under the pointer regardless of keyboard focus, and it
+	 * carries no gesture state a lost release could strand.
+	 */
+	#acceptsMouse(mouse: MouseEvent): boolean {
+		if (this.#options.screen?.() !== "fullscreen") return false;
+		return this.#pointerFocused || (mouse.action === "press" && mouse.button.startsWith("wheel-"));
 	}
 
 	#onInput(event: InputEvent): void {
@@ -1865,7 +1874,8 @@ export class TermBackend {
 					viewportRow >= rect.top && viewportRow < rect.bottom && mouse.col >= rect.left && mouse.col < rect.right,
 			);
 		const firstHit = cover ? cover.firstHit : 0;
-		this.#trackHover(viewportRow, mouse.col, firstHit);
+		// Unfocused, only wheel reports reach here and no motion follows, so a hover they set would stick.
+		if (this.#pointerFocused || !this.#window) this.#trackHover(viewportRow, mouse.col, firstHit);
 		for (let i = this.#hits.length - 1; i >= firstHit; i--) {
 			const { hit, top, left } = this.#hits[i]!;
 			const row = viewportRow - top - hit.row;

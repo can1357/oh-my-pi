@@ -18,7 +18,7 @@ import {
 } from "@oh-my-pi/pi-tui";
 import { CONPTY_CHUNK_BYTES } from "@oh-my-pi/pi-tui/driver/output/sink";
 import { parseTspApc } from "@oh-my-pi/pi-tui/native/apc";
-import { NativeBackend, RESYNC_INTERVAL_MS } from "@oh-my-pi/pi-tui/native/backend";
+import { NativeBackend, RESYNC_INTERVAL_MS, STALLED_ACK_MS } from "@oh-my-pi/pi-tui/native/backend";
 import { registerBlob } from "@oh-my-pi/pi-tui/native/blobs";
 import { installNativeStylesheet } from "@oh-my-pi/pi-tui/native/stylesheets";
 import { BLOB_REPLY_MS, TspConnection } from "@oh-my-pi/pi-tui/native/connection";
@@ -545,6 +545,83 @@ describe("native reconciler", () => {
 		expectResettled(ops, "main/call");
 	});
 
+	it("sends a settled block again on request even when it describes the same", async () => {
+		let inner!: UiNode;
+		const h = await mount(() => ({
+			main: [
+				<card key="call">
+					<text key="view" ref={node => (inner = node)} text="same" />
+				</card>,
+				<text key="after">Following message</text>,
+			],
+		}));
+		h.run(() => settle(h.surface.main()[0]!));
+		const ops = h.run(() => h.backend.redescribe(inner));
+		expect(ops.some(op => op[0] === "add" && op[1] === "main/call")).toBe(true);
+		expectResettled(ops, "main/call");
+		expect(h.doc().nodes.get("main/call/view")?.p.text).toBe("same");
+	});
+
+	it("leaves a block that streamed, then settled, alone when rebuilt with the same description", async () => {
+		const version = signal(0);
+		const output = signal("partial");
+		const h = await mount(() => ({
+			main: () => {
+				version();
+				return [
+					<card key="call" title="Run">
+						<text key="out" text={output()} />
+					</card>,
+					<text key="after">Following message</text>,
+				];
+			},
+		}));
+		// Streams while live, then settles with its final text.
+		h.run(() => output.set("final"));
+		h.run(() => settle(h.surface.main()[0]!));
+		expect(h.doc().nodes.get("main/call/out")?.p.text).toBe("final");
+		// A rebuild (fork, transcript replay) describes it identically: Tern keeps what it holds.
+		const ops = h.run(() => {
+			version.update(n => n + 1);
+			settle(h.surface.main()[0]!);
+		});
+		expect(ops.filter(op => op[1] === "main/call" || op[1]?.startsWith("main/call/"))).toEqual([]);
+		expect(h.doc().settled.has("main/call")).toBe(true);
+	});
+
+	it("leaves a settled block rebuilt in place alone unless its description changed", async () => {
+		const version = signal(0);
+		let output = "a";
+		const h = await mount(() => ({
+			main: () => {
+				version();
+				return [
+					<card key="call" title="Run">
+						<text key="out" text={output} />
+					</card>,
+					<text key="after">Following message</text>,
+				];
+			},
+		}));
+		const rebuild = (): TspOp[] =>
+			h.run(() => {
+				version.update(n => n + 1);
+				for (const node of h.surface.main()) settle(node);
+			});
+		rebuild();
+		// The transcript rebuilt with the same history: Tern keeps the blocks it holds.
+		expect(rebuild()).toEqual([]);
+		output = "b";
+		const ops = rebuild();
+		expect(ops.map(op => op.slice(0, 2))).toEqual([
+			["del", "main/call"],
+			["add", "main/call"],
+			["settle", "main/call"],
+		]);
+		expect(h.doc().nodes.get("main/call/out")?.p.text).toBe("b");
+		expect(h.doc().settled.has("main/call")).toBe(true);
+	});
+
 	it("forgets a retention-evicted row without deleting it twice or using it as a live sibling", async () => {
 		const prepend = signal(false);
 		const keep = signal(true);
@@ -814,6 +891,44 @@ describe("native reconciler", () => {
 		expect(doc.tree("layer/0/popup").p).toBeUndefined();
 	});
 
+	it("sends an overlay's child keyed `end` as its `end` id, following one added or removed later", async () => {
+		const pen = signal(false);
+		const h = await mount(() => ({
+			layer: (
+				<overlay key="popup" head="Preview">
+					{() => (pen() ? <button key="end" icon="pen" aria="Edit" /> : null)}
+					<text key="body" text="body" />
+				</overlay>
+			),
+		}));
+		const doc = h.doc();
+		const popup = () => doc.tree("layer").c![0]!;
+		expect(popup().p).toEqual({ head: "Preview" });
+		// Only the children changed, not the overlay's props: the `end` id still goes out.
+		h.run(() => pen.set(true));
+		const end = popup().c!.find(child => child.k === "button")?.id;
+		expect(end).toBeDefined();
+		expect(popup().p).toEqual({ head: "Preview", end });
+		h.run(() => pen.set(false));
+		expect(popup().p).toEqual({ head: "Preview" });
+	});
+
+	it("anchors a layer overlay to a node in another region by the node itself, once that node is placed", async () => {
+		const shown = signal(false);
+		const chip = (<card key="chip" />) as UiNode;
+		const h = await mount(() => ({
+			dock: <row key="chips">{() => (shown() ? chip : null)}</row>,
+			layer: <overlay key="preview" anchor={{ node: chip, side: "above" }} />,
+		}));
+		const doc = h.doc();
+		const popup = () => doc.tree("layer").c![0]!;
+		// Not drawn yet: no anchor goes out (nor the node object).
+		expect(popup().p).toBeUndefined();
+		h.run(() => shown.set(true));
+		const id = doc.tree("dock/chips").c![0]!.id;
+		expect(popup().p).toEqual({ anchor: { node: id, side: "above" } });
+	});
+
 	it("translates a list's selected key and a section's `head` child to wire ids, following a replaced head", async () => {
 		const selected = signal("b");
 		const live = signal(true);
@@ -1028,7 +1143,7 @@ describe("native pacing and transport", () => {
 
 	it("echoes a key typed while a split redraw is in flight once the split is out", async () => {
 		const replace = signal(false);
-		const block = "界".repeat(3 * 1024 * 1024);
+		const block = "界".repeat(72 * 1024);
 		const big = ["a", "b", "c"].map(key => <text key={key}>{block}</text>);
 		const { h } = await stalled(() => (replace() ? big : []));
 		const sent = h.frames();
@@ -1043,6 +1158,56 @@ describe("native pacing and transport", () => {
 		h.settle();
 		expect(h.frames()).toBe(sent + 3);
 		expect(h.doc().shape("dock")).toEqual([{ k: "editor", p: { text: "h" } }]);
+	});
+
+	it("holds an ordinary update behind stalled output even when the outstanding ack times out", async () => {
+		const text = signal("before");
+		const h = await mount(() => ({ main: <text>{text}</text> }), { credits: 1, autoAck: false });
+		h.tern.ackAll();
+		h.run(() => text.set("unacknowledged"));
+		const sent = h.frames();
+		h.run(() => text.set("held"));
+		expect(h.frames()).toBe(sent);
+		const resumes: (() => void)[] = [];
+		h.connection.driver.deferOutput = resume => {
+			resumes.push(resume);
+			return true;
+		};
+		h.clock.advance(STALLED_ACK_MS);
+		h.run(() => text.set("latest"));
+		expect(h.frames()).toBe(sent);
+		expect(resumes).toHaveLength(1);
+		delete h.connection.driver.deferOutput;
+		resumes[0]!();
+		h.settle();
+		expect(h.frames()).toBe(sent + 1);
+		expect(h.doc().tree("main/0").p).toEqual({ text: "latest" });
+	});
+
+	it("coalesces lost chunks and new transcript updates behind a slow output queue", async () => {
+		const text = signal("before");
+		const h = await mount(() => ({ main: <text>{text}</text> }), { credits: 1 });
+		const sent = h.frames();
+		const resumes: (() => void)[] = [];
+		h.connection.driver.deferOutput = resume => {
+			resumes.push(resume);
+			return true;
+		};
+		const lost = { ev: "error", msg: "chunked f message dropped: timed out" } as const;
+		h.fire(lost);
+		h.run(() => text.set("during"));
+		h.clock.advance(6000);
+		h.fire(lost);
+		h.run(() => text.set("latest"));
+		expect(h.frames()).toBe(sent);
+		expect(resumes).toHaveLength(1);
+		delete h.connection.driver.deferOutput;
+		resumes[0]!();
+		h.settle();
+		h.clock.advance(RESYNC_INTERVAL_MS);
+		h.settle();
+		expect(h.frames()).toBe(sent + 1);
+		expect(h.doc().shape("main")).toEqual([{ k: "text", p: { text: "latest" } }]);
 	});
 
 	it("describes the surface again in place when the terminal loses a frame, at most once an interval", async () => {
@@ -1109,7 +1274,7 @@ describe("native pacing and transport", () => {
 
 	it("redraws a large replacement transcript in UTF-8-bounded frames", async () => {
 		const replace = signal(false);
-		const block = "界".repeat(3 * 1024 * 1024);
+		const block = "界".repeat(72 * 1024);
 		const old = (
 			<card key="old" ref={settle}>
 				<text>Old chat</text>
@@ -1134,7 +1299,7 @@ describe("native pacing and transport", () => {
 		h.tern.ackAll();
 		h.run(() => replace.set(true));
 		expect(frameSizes()).toHaveLength(1);
-		expect(Math.max(...frameSizes())).toBeLessThanOrEqual(24 * 1024 * 1024);
+		expect(Math.max(...frameSizes())).toBeLessThanOrEqual(512 * 1024);
 
 		// Retention can remove both a queued insertion anchor and a row about to be deleted.
 		const doc = h.doc();
@@ -1148,7 +1313,7 @@ describe("native pacing and transport", () => {
 		h.tern.ackAll();
 		h.settle();
 		expect(frameSizes()).toHaveLength(2);
-		expect(Math.max(...frameSizes())).toBeLessThanOrEqual(24 * 1024 * 1024);
+		expect(Math.max(...frameSizes())).toBeLessThanOrEqual(512 * 1024);
 		expect(doc.tree("main").c?.map(node => node.id)).toEqual(["main/a", "main/b", "main/c"]);
 	});
 
@@ -1231,6 +1396,18 @@ describe("native blobs", () => {
 		const plain = await mount(() => ({ main: <image blob={bare.id} /> }), { features: [] });
 		expect(plain.tern.sent("q")).toHaveLength(1);
 		expect(plain.tern.sent("b")).toHaveLength(1);
+	});
+
+	it("asks about the blobs of a transcript built after the surface opened", async () => {
+		const pic = image();
+		const resumed = signal(false);
+		const h = await mount(() => ({ main: () => (resumed() ? <image blob={pic.id} /> : null) }), {
+			heldBlobs: [pic.bytes],
+		});
+		h.run(() => resumed.set(true));
+		expect(h.tern.sent("q").slice(1)).toEqual([{ q: "blobs", ids: [pic.id] }]);
+		expect(h.tern.sent("b")).toEqual([]);
+		expect(h.doc().shape("main")).toEqual([{ k: "image", p: { blob: pic.id } }]);
 	});
 
 	it("uploads anyway when the blobs query goes unanswered", async () => {
@@ -1379,6 +1556,22 @@ describe("native events", () => {
 		send("composer", "late");
 		h.run(() => ready.set(false));
 		expect(prompts).toEqual(["first"]);
+	});
+
+	it("delivers a key hold to the field's onHold with the key as its hold prop lists it", async () => {
+		const holds: UiEvent[] = [];
+		const h = await mount(() => ({
+			dock: <input key="composer" hold={["ctrl+space"]} onHold={e => holds.push(e)} />,
+		}));
+		const route = { sf: "s:t", id: "dock/composer" };
+		h.fire(
+			{ ev: "hold", ...route, key: "ctrl+space", on: true },
+			{ ev: "hold", ...route, key: "ctrl+space", on: false },
+		);
+		expect(holds).toEqual([
+			{ type: "hold", key: "", held: "ctrl+space", on: true },
+			{ type: "hold", key: "", held: "ctrl+space", on: false },
+		]);
 	});
 
 	it("routes document editing, source and comment events to their distinct UI events", async () => {

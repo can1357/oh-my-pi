@@ -316,6 +316,36 @@ describe.skipIf(process.platform === "win32")("tool commands in the bash tool", 
 		expect(executed).toEqual([{ flag: "v" }]);
 	});
 
+	it("keeps a background job's tool commands after its call returned, where they never prompt", async () => {
+		const prompts: (string | undefined)[] = [];
+		const tool: AgentTool<typeof flagSchema> = {
+			...flagTool("fake"),
+			async execute(_id, args, _signal, _update, context) {
+				prompts.push(context?.approvalUnavailable);
+				return { content: [{ type: "text", text: `fake:${args.flag}` }] };
+			},
+		};
+		const bash = new BashTool(bashSession([tool]));
+		const out = path.join(cwd, "job-out");
+		const go = path.join(cwd, "go");
+
+		const { text } = await run(
+			bash,
+			`fake --flag live; { while [ ! -e '${go}' ]; do sleep 0.01; done; fake --flag job > '${out}' 2>&1; echo "s=$?" >> '${out}'; } &`,
+			agentContext(),
+		);
+		expect(text).toContain("fake:live");
+		await fs.writeFile(go, "");
+		await waitFor(
+			async () => (await Bun.file(out).exists()) && (await Bun.file(out).text()).includes("s="),
+			"the background job's tool command",
+			5_000,
+		);
+
+		expect(await Bun.file(out).text()).toBe("fake:job\ns=0\n");
+		expect(prompts).toEqual([undefined, expect.stringContaining("background job")]);
+	});
+
 	it("refuses pty for a line naming a tool command before running anything", async () => {
 		const executed: unknown[] = [];
 		const tool = new BashTool(bashSession([flagTool("fake", executed)]));
@@ -327,6 +357,17 @@ describe.skipIf(process.platform === "win32")("tool commands in the bash tool", 
 
 		expect(executed).toEqual([]);
 		expect(await Bun.file(marker).exists()).toBe(false);
+	});
+
+	it.each([
+		{ kind: "service", params: { name: "svc" } },
+		{ kind: "pty", params: { pty: true } },
+	])("refuses o2ctl in a $kind, whose shell has no o2ctl", async ({ params }) => {
+		const tool = new BashTool(bashSession([]));
+
+		await expect(
+			tool.execute("bash-tool-commands-o2ctl", { command: "sleep 0; o2ctl services list", ...params }),
+		).rejects.toThrow("runs only in the embedded shell");
 	});
 
 	it("keeps a tool-command line on the embedded engine when the client advertises a terminal", async () => {
@@ -475,6 +516,13 @@ describe.skipIf(process.platform === "win32")("tool commands in eval sh()", () =
 		expect(result.output).toContain("fake:v");
 		expect(executed).toEqual([{ flag: "v" }]);
 		expect(statuses).toContainEqual(expect.objectContaining({ op: "fake", mode: "execute", code: 0 }));
+	});
+
+	it("serves o2ctl like the bash tool does", async () => {
+		const result = await runEvalShell({ command: "o2ctl help" }, { session: bashSession([]) });
+
+		expect(result.exitCode).toBe(0);
+		expect(result.output).toContain("o2ctl services list");
 	});
 });
 
