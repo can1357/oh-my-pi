@@ -235,7 +235,11 @@ function artifactsDirectoryFor(sessionFile: string | undefined): string | null {
  * (a session that already moved and kept working) wins over the source's copy.
  * Failures are logged, never thrown.
  */
-export async function copySessionArtifacts(sourceSessionFile: string, destinationSessionFile: string): Promise<void> {
+export async function copySessionArtifacts(
+	sourceSessionFile: string,
+	destinationSessionFile: string,
+	skip?: ReadonlySet<string>,
+): Promise<void> {
 	// Artifacts sit beside the journal's real name: a session reached through a
 	// symlink keeps them next to the link's target, not next to the link.
 	let realSource = sourceSessionFile;
@@ -248,6 +252,10 @@ export async function copySessionArtifacts(sourceSessionFile: string, destinatio
 	if (path.resolve(sourceArtifactsDir) === path.resolve(destinationArtifactsDir)) return;
 	try {
 		if ((await fs.promises.stat(sourceArtifactsDir)).isDirectory()) {
+			// The copy walks real paths, so compare skipped files by theirs.
+			const skipped = skip?.size
+				? new Set(await Promise.all(Array.from(skip, file => fs.promises.realpath(file).catch(() => file))))
+				: undefined;
 			// Create the destination first and merge into it: Bun's `cp` fails with
 			// EEXIST when another writer (the moved session's artifact manager,
 			// `local://`) creates the directory while the copy is starting.
@@ -256,6 +264,7 @@ export async function copySessionArtifacts(sourceSessionFile: string, destinatio
 				recursive: true,
 				force: false,
 				errorOnExist: false,
+				...(skipped && { filter: (source: string) => !skipped.has(source) }),
 			});
 		}
 	} catch (error) {

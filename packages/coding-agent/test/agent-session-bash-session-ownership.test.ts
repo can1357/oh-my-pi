@@ -481,6 +481,44 @@ describe("AgentSession bash session ownership", () => {
 		});
 	});
 
+	it("keeps the spill of a command a fork interrupts out of the fork", async () => {
+		const oldSessionFile = await createSeededSession();
+		const head = "head\n".repeat(12_000);
+		await Bun.write(path.join(tempDir.path(), "output.txt"), head);
+		const spilling = Promise.withResolvers<void>();
+		let streamed = 0;
+		const running = session.executeBash(
+			"cat output.txt; while [ ! -e release ]; do sleep 0.02; done; printf tail",
+			chunk => {
+				streamed += chunk.length;
+				if (streamed >= head.length) spilling.resolve();
+			},
+		);
+		await spilling.promise;
+		expect(await session.fork()).toBe(true);
+		await Bun.write(path.join(tempDir.path(), "release"), "");
+		const { artifactId } = await running;
+		if (!artifactId) throw new Error("Truncated bash result has no artifact ID");
+
+		const oldSession = await openSession(oldSessionFile);
+		expect(await Bun.file((await oldSession.getArtifactPath(artifactId))!).text()).toBe(`${head}tail`);
+		expect(await session.sessionManager.getArtifactPath(artifactId)).toBeNull();
+	});
+
+	it("reports a spill it could not open instead of dropping the output silently", async () => {
+		await createSeededSession();
+		vi.spyOn(session.sessionManager, "allocateArtifactPath").mockRejectedValue(new Error("EACCES"));
+		await Bun.write(path.join(tempDir.path(), "output.txt"), "row\n".repeat(20_000));
+		const command = "cat output.txt";
+		const result = await session.executeBash(command);
+
+		expect(result).toMatchObject({ truncated: true, artifactError: "open" });
+		expect(result.artifactId).toBeUndefined();
+		expect(findBashEntry(session.sessionManager.getBranch(), command)).toMatchObject({
+			message: { meta: { artifactError: "open" } },
+		});
+	});
+
 	it("does not recreate a dropped session for a late bash result or artifact", async () => {
 		const oldSessionFile = await createSeededSession();
 		const oldArtifactsDir = oldSessionFile.slice(0, -6);

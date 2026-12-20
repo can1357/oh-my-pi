@@ -74,6 +74,10 @@ export class BashRunner {
 	#cancelledSessionIds = new Set<string>();
 	#pendingMessages: PendingBashMessage[] = [];
 	#sessionTarget: BashSessionTarget;
+	/** Spill files running commands are still writing. */
+	#openSpills = new Set<string>();
+	#spillClaims = new Set<Promise<unknown>>();
+	#spillGate: Promise<void> | undefined;
 
 	constructor(host: BashRunnerHost) {
 		this.#host = host;
@@ -130,6 +134,7 @@ export class BashRunner {
 					: undefined;
 
 			let result: BashResult;
+			const spills: string[] = [];
 			try {
 				result = await executeBashCommand(command, {
 					onChunk,
@@ -140,10 +145,8 @@ export class BashRunner {
 					isSessionCurrent: () => this.#host.sessionManager.getSessionId() === target.sessionId,
 					cwd,
 					timeout: clampTimeout("bash", undefined, cfgToolsMaxTimeout.get(this.#host.settings)) * 1000,
-					allocateArtifact: async () =>
-						(await this.#withTargetManager(target, manager => manager.allocateArtifactPath())) ?? {},
-					onMinimizedSave: originalText =>
-						this.#withTargetManager(target, manager => manager.saveArtifact(originalText)),
+					allocateArtifact: () => this.#claimSpill(target, spills),
+					onMinimizedSave: originalText => this.#saveOriginalArtifact(target, originalText),
 					env: {
 						...shellEnv,
 						...sessionShellEnv({ id: target.sessionId, file: this.#host.sessionManager.getSessionFile() }),
@@ -153,6 +156,7 @@ export class BashRunner {
 				});
 			} finally {
 				this.#abortControllers.delete(abortController);
+				for (const spill of spills) this.#openSpills.delete(spill);
 			}
 			if (result.cancelled) this.#cancelledSessionIds.add(target.sessionId);
 			targetTransferred = true;
@@ -305,14 +309,46 @@ export class BashRunner {
 		}
 	}
 
-	/** Runs `use` with the session that records the command's result, even after a fork or switch. */
-	async #withTargetManager<T>(
-		target: BashSessionTarget,
-		use: (manager: SessionManager) => Promise<T>,
-	): Promise<T | undefined> {
+	/** Runs `copy` once no spill claim is in flight, with the spills running commands are still writing. */
+	async withSpillsSettled(copy: (openSpills: ReadonlySet<string>) => Promise<void>): Promise<void> {
+		const gate = Promise.withResolvers<void>();
+		this.#spillGate = gate.promise;
 		try {
-			const destination = target.destination ?? (await target.pending);
-			return destination ? await use(destination.manager) : undefined;
+			await Promise.allSettled(this.#spillClaims);
+			await copy(this.#openSpills);
+		} finally {
+			this.#spillGate = undefined;
+			gate.resolve();
+		}
+	}
+
+	/** The session that records the command's result, even after a fork or switch. */
+	async #targetManager(target: BashSessionTarget): Promise<SessionManager | undefined> {
+		return (target.destination ?? (await target.pending))?.manager;
+	}
+
+	/** Claims an overflow log in the session that records the result; a failed claim reaches the sink. */
+	#claimSpill(target: BashSessionTarget, spills: string[]): Promise<{ id?: string; path?: string }> {
+		const claim = (async () => {
+			while (this.#spillGate) await this.#spillGate;
+			const manager = await this.#targetManager(target);
+			if (!manager) return {};
+			const spill = await manager.allocateArtifactPath();
+			if (spill.path) {
+				this.#openSpills.add(spill.path);
+				spills.push(spill.path);
+			}
+			return spill;
+		})();
+		const settle = () => this.#spillClaims.delete(claim);
+		this.#spillClaims.add(claim);
+		claim.then(settle, settle);
+		return claim;
+	}
+
+	async #saveOriginalArtifact(target: BashSessionTarget, originalText: string): Promise<string | undefined> {
+		try {
+			return await (await this.#targetManager(target))?.saveArtifact(originalText);
 		} catch {
 			return undefined;
 		}

@@ -15597,7 +15597,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#recovery.reanchorServedAttribution(previousSessionId);
 			this.#carrySubagentTree(previousSessionId);
 
-			await copySessionArtifacts(forkResult.oldSessionFile, forkResult.newSessionFile);
+			const { oldSessionFile, newSessionFile } = forkResult;
+			// A running command's spill belongs to the session that records its result, not the fork.
+			await this.#bash.withSpillsSettled(openSpills =>
+				copySessionArtifacts(oldSessionFile, newSessionFile, openSpills),
+			);
 
 			// Update agent session ID
 			this.#freshProviderSessionId = undefined;
