@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- Stopped Claude prompt-cache keepalive timers when a session closes or switches, when keepalive is disabled mid-session, or after a stream fails or is aborted, including unsettled streams after an hour without activity ([#N](https://github.com/can1357/oh-my-pi/pull/N) by [@eggpeat](https://github.com/eggpeat)).
+- Stopped Claude prompt-cache keepalive timers when a session closes or switches, when keepalive is disabled mid-session, or after a stream fails or is aborted, including unsettled streams after an hour without activity ([#23608](https://github.com/can1357/oh-my-pi/pull/23608) by [@eggpeat](https://github.com/eggpeat)).
 
 ## [19.8.5] - 2026-12-20
 
