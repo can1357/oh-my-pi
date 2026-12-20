@@ -252,7 +252,8 @@ export function buildProviderCards(
 				!resetCredits &&
 				daybreak.length === 0 &&
 				windows.every(
-					window => window.status !== "exhausted" && window.fraction !== undefined && window.fraction < IDLE_FRACTION,
+					window =>
+						window.status !== "exhausted" && window.fraction !== undefined && window.fraction < IDLE_FRACTION,
 				),
 			resetCredits,
 			...(daybreak.length > 0 ? { daybreakAccounts: daybreak } : {}),
