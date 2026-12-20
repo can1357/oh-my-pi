@@ -5,7 +5,10 @@
 
 use std::fmt::NumBuffer;
 
-use crate::minimizer::{MinimizerCtx, MinimizerOutput, primitives};
+use crate::{
+	ascii::starts_with_ignore_case,
+	minimizer::{MinimizerCtx, MinimizerOutput, primitives},
+};
 
 const SUPPORTED_TOOLS: &[&str] = &["next", "prettier", "prisma"];
 const NPX_ROUTABLE_TOOLS: &[&str] = &["tsc", "eslint", "prisma", "prettier", "next"];
@@ -118,7 +121,6 @@ fn filter_next(input: &str, exit_code: i32) -> String {
 }
 
 fn is_next_noise(line: &str) -> bool {
-	use primitives::starts_with_ignore_ascii_case as starts_with;
 	line.starts_with('▲')
 		|| line.starts_with('-')
 		|| line.starts_with('✓')
@@ -128,13 +130,13 @@ fn is_next_noise(line: &str) -> bool {
 		|| line.starts_with('○') && line.contains("Static")
 		|| line.starts_with('●') && (line.contains("SSG") || line.contains("Dynamic"))
 		|| line.starts_with('ƒ') && line.contains("Dynamic")
-		|| starts_with(line, "creating an optimized")
-		|| starts_with(line, "compiling")
-		|| starts_with(line, "collecting page data")
-		|| starts_with(line, "generating static pages")
-		|| starts_with(line, "finalizing page optimization")
-		|| starts_with(line, "collecting build traces")
-		|| starts_with(line, "linting and checking")
+		|| starts_with_ignore_case(line, "creating an optimized")
+		|| starts_with_ignore_case(line, "compiling")
+		|| starts_with_ignore_case(line, "collecting page data")
+		|| starts_with_ignore_case(line, "generating static pages")
+		|| starts_with_ignore_case(line, "finalizing page optimization")
+		|| starts_with_ignore_case(line, "collecting build traces")
+		|| starts_with_ignore_case(line, "linting and checking")
 		|| is_spinner_frame(line)
 }
 
@@ -177,16 +179,14 @@ fn filter_prettier(input: &str, exit_code: i32) -> String {
 	let mut saw_check = false;
 	let mut saw_write = false;
 	let mut all_matched = false;
-	let mut lower = String::new();
+	let mut lower_buf = String::new();
 
 	for line in input.lines() {
 		let trimmed = line.trim();
 		if trimmed.is_empty() {
 			continue;
 		}
-		lower.clear();
-		lower.push_str(trimmed);
-		lower.make_ascii_lowercase();
+		let lower = primitives::lower_into(&mut lower_buf, trimmed);
 		if lower.contains("checking formatting") {
 			saw_check = true;
 			continue;

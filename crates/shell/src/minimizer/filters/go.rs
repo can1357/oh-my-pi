@@ -2,7 +2,10 @@
 
 use std::fmt::{NumBuffer, Write as _};
 
-use crate::minimizer::{MinimizerCtx, MinimizerOutput, primitives};
+use crate::{
+	ascii::{contains_ignore_case, starts_with_ignore_case},
+	minimizer::{MinimizerCtx, MinimizerOutput, primitives},
+};
 
 #[must_use]
 pub fn supports(program: &str, subcommand: Option<&str>) -> bool {
@@ -134,7 +137,7 @@ fn aggregate_go_test_success(input: &str) -> String {
 
 		let candidate = render_go_test_json_line(trimmed);
 		let line_to_count = candidate.as_deref().unwrap_or(trimmed).trim();
-		let starts_with = |prefix| primitives::starts_with_ignore_ascii_case(line_to_count, prefix);
+		let starts_with = |prefix| starts_with_ignore_case(line_to_count, prefix);
 
 		if starts_with("ok\t") || starts_with("ok  ") {
 			packages_ok += 1;
@@ -193,15 +196,14 @@ fn render_go_test_json_line(line: &str) -> Option<String> {
 }
 
 fn should_keep_go_test_line(line: &str, exit_code: i32) -> bool {
-	use primitives::starts_with_ignore_ascii_case as starts_with;
 	let trimmed = line.trim();
 
 	if exit_code == 0 {
 		return trimmed.starts_with("--- PASS")
 			|| trimmed.starts_with("--- SKIP")
-			|| starts_with(trimmed, "ok\t")
-			|| starts_with(trimmed, "ok  ")
-			|| starts_with(trimmed, "?\t");
+			|| starts_with_ignore_case(trimmed, "ok\t")
+			|| starts_with_ignore_case(trimmed, "ok  ")
+			|| starts_with_ignore_case(trimmed, "?\t");
 	}
 
 	trimmed.starts_with("FAIL")
@@ -369,56 +371,54 @@ fn is_go_location_line(line: &str) -> bool {
 }
 
 fn looks_like_go_error(line: &str) -> bool {
-	let lower = line.to_ascii_lowercase();
-	lower.starts_with("undefined: ")
-		|| lower.starts_with("cannot use ")
-		|| lower.starts_with("cannot find package ")
-		|| lower.starts_with("no required module provides package ")
-		|| lower.starts_with("missing go.sum entry")
-		|| lower.starts_with("found packages ")
-		|| lower.starts_with("pattern ")
-		|| lower.starts_with("no go files in ")
-		|| lower.starts_with("go: cannot load module ")
-		|| lower.starts_with("go: updates to go.mod needed")
-		|| lower.starts_with("go: inconsistent vendoring")
-		|| lower.starts_with("go: ")
-			&& (lower.contains("error") || lower.contains("failed") || lower.contains("not found"))
-		|| lower.contains("import cycle not allowed")
-		|| lower.contains("build constraints exclude all go files")
-		|| lower.contains("function main is undeclared in the main package")
+	primitives::with_ascii_lowercase(line, |lower| {
+		lower.starts_with("undefined: ")
+			|| lower.starts_with("cannot use ")
+			|| lower.starts_with("cannot find package ")
+			|| lower.starts_with("no required module provides package ")
+			|| lower.starts_with("missing go.sum entry")
+			|| lower.starts_with("found packages ")
+			|| lower.starts_with("pattern ")
+			|| lower.starts_with("no go files in ")
+			|| lower.starts_with("go: cannot load module ")
+			|| lower.starts_with("go: updates to go.mod needed")
+			|| lower.starts_with("go: inconsistent vendoring")
+			|| lower.starts_with("go: ")
+				&& (lower.contains("error") || lower.contains("failed") || lower.contains("not found"))
+			|| lower.contains("import cycle not allowed")
+			|| lower.contains("build constraints exclude all go files")
+			|| lower.contains("function main is undeclared in the main package")
+	})
 }
 
 fn is_go_noise(line: &str) -> bool {
-	use primitives::starts_with_ignore_ascii_case as starts_with;
 	let line = line.trim_start();
-	starts_with(line, "go: downloading ")
-		|| starts_with(line, "go: finding ")
-		|| starts_with(line, "go: extracting ")
-		|| starts_with(line, "go: upgraded ")
-		|| starts_with(line, "go: added ")
+	starts_with_ignore_case(line, "go: downloading ")
+		|| starts_with_ignore_case(line, "go: finding ")
+		|| starts_with_ignore_case(line, "go: extracting ")
+		|| starts_with_ignore_case(line, "go: upgraded ")
+		|| starts_with_ignore_case(line, "go: added ")
 }
 
 fn is_golangci_noise(line: &str) -> bool {
-	use primitives::starts_with_ignore_ascii_case as starts_with;
 	// Strip runner-log info/warn chatter (snip strips `^level=` wholesale), but
 	// DELIBERATELY KEEP `level=error` — those lines carry config/typecheck
 	// failures that would otherwise vanish silently.
 	// `level=error` carries config/typecheck failures (incl. the canonical
 	// `level=error msg="[linters_context]…"` typecheck headline) — never strip
 	// it, even when it routes through the linters_context component.
-	if starts_with(line, "level=error") {
+	if starts_with_ignore_case(line, "level=error") {
 		return false;
 	}
-	starts_with(line, "level=info")
-		|| starts_with(line, "level=warning")
-		|| starts_with(line, "level=warn")
-		|| starts_with(line, "level=")
+	starts_with_ignore_case(line, "level=info")
+		|| starts_with_ignore_case(line, "level=warning")
+		|| starts_with_ignore_case(line, "level=warn")
+		|| starts_with_ignore_case(line, "level=")
 			&& primitives::with_ascii_lowercase(line, |lower| {
 				lower.contains("msg=\"[linters_context]")
 			})
-		|| starts_with(line, "golangci-lint has version")
-		|| starts_with(line, "running ")
-			&& primitives::with_ascii_lowercase(line, |lower| lower.contains("linters"))
+		|| starts_with_ignore_case(line, "golangci-lint has version")
+		|| starts_with_ignore_case(line, "running ") && contains_ignore_case(line, "linters")
 }
 
 #[cfg(test)]

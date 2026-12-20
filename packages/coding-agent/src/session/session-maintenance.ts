@@ -2639,7 +2639,7 @@ export class SessionMaintenance {
 			);
 			if (!safeToContinue) {
 				const warning = this.#compactionDeadEndWarning("clear large tool output");
-				const entry = getLatestCompactionEntry(this.#host.sessionManager.getBranch());
+				const entry = this.#host.sessionManager.getLatestCompaction();
 				if (entry) {
 					entry.warning = warning;
 					await this.#host.sessionManager.rewriteEntries();
@@ -3028,7 +3028,7 @@ export class SessionMaintenance {
 	 */
 	bridgeCompactionEstimate(promptTokens: number): CacheBridgeEstimate | undefined {
 		if (!this.#bridgeMethod()) return undefined;
-		const latest = getLatestCompactionEntry(this.#host.sessionManager.getBranch());
+		const latest = this.#host.sessionManager.getLatestCompaction();
 		const keptTokens = latest?.tokensAfter ?? this.#compactionSettings.keepRecentTokens + BRIDGE_SUMMARY_TOKENS;
 		return { summaryTokens: BRIDGE_SUMMARY_TOKENS, keptTokens: Math.min(keptTokens, promptTokens) };
 	}
@@ -4123,7 +4123,7 @@ export class SessionMaintenance {
 		// The error shouldn't trigger another compaction since we already compacted.
 		// Example: opus fails -> switch to codex -> compact -> switch back to opus -> opus error
 		// is still in context but shouldn't trigger compaction again.
-		const compactionEntry = getLatestCompactionEntry(this.#host.sessionManager.getBranch());
+		const compactionEntry = this.#host.sessionManager.getLatestCompaction();
 		const errorIsFromBeforeCompaction =
 			compactionEntry !== null && assistantMessage.timestamp < new Date(compactionEntry.timestamp).getTime();
 		const payloadRejection =
@@ -5632,9 +5632,7 @@ export class SessionMaintenance {
 	 * ({@link keepsFrames}), measures persisted history and frames as on main.
 	 */
 	#readsArchiveText(
-		archive = snapcompact.getPreservedArchive(
-			getLatestCompactionEntry(this.#host.sessionManager.getBranchView())?.preserveData,
-		),
+		archive = snapcompact.getPreservedArchive(this.#host.sessionManager.getLatestCompaction()?.preserveData),
 	): boolean {
 		const reader = this.#model && archiveReader(this.#model);
 		return (
@@ -7074,7 +7072,7 @@ export class SessionMaintenance {
 					// immediately, so a later stamp would not appear until some
 					// unrelated rebuild.
 					if (deadEndWarning && frameRescueResult) {
-						const stampEntry = getLatestCompactionEntry(this.#host.sessionManager.getBranch());
+						const stampEntry = this.#host.sessionManager.getLatestCompaction();
 						if (stampEntry) {
 							stampEntry.warning = deadEndWarning;
 							await this.#host.sessionManager.rewriteEntries();
@@ -7971,7 +7969,7 @@ export class SessionMaintenance {
 		if (
 			rescueRan &&
 			savedCompactionEntry &&
-			getLatestCompactionEntry(this.#host.sessionManager.getBranch())?.id === savedCompactionEntry.id
+			this.#host.sessionManager.getLatestCompaction()?.id === savedCompactionEntry.id
 		) {
 			// Count the committed branch itself: projecting a second compaction on top of it would cut off the
 			// eval state note appended after the entry when the compaction keeps no tail.
@@ -7989,7 +7987,7 @@ export class SessionMaintenance {
 			// the branch's LATEST compaction entry — a frame rescue may have
 			// superseded `savedCompactionEntry` with a rebuilt one, and the
 			// collapsed transcript badges only the active entry.
-			const stampEntry = getLatestCompactionEntry(this.#host.sessionManager.getBranch()) ?? savedCompactionEntry;
+			const stampEntry = this.#host.sessionManager.getLatestCompaction() ?? savedCompactionEntry;
 			if (stampEntry) {
 				stampEntry.warning = deadEndWarning;
 				await this.#host.sessionManager.rewriteEntries();

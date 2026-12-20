@@ -25,6 +25,7 @@ import { openaiCodexUsageProvider } from "@oh-my-pi/pi-ai/usage/openai-codex";
 import { opencodeGoUsageProvider } from "@oh-my-pi/pi-ai/usage/opencode-go";
 import { kCursorExecResolved, kStreamingPartialJson } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
+import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import type { Model } from "@oh-my-pi/pi-catalog/types";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -33,6 +34,7 @@ import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { AgentSessionConfig } from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
 import { AuthStorage, SqliteAuthCredentialStore } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { createSettingsAwareStreamFn } from "@oh-my-pi/pi-coding-agent/session/settings-stream-fn";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { mockSchedulerWaitWithClock } from "./helpers/mock-scheduler-clock";
 import {
@@ -1903,6 +1905,57 @@ describe("AgentSession retry delay cap", () => {
 		expect(events("auto_retry_start")).toEqual([expect.objectContaining({ attempt: 1, maxAttempts: 1 })]);
 		expect(events("auto_retry_end")).toEqual([expect.objectContaining({ success: false, attempt: 1 })]);
 		expect(lastAssistant(session).errorMessage).toBe(`Retry budget exhausted after 1 retry: ${errorMessage}`);
+		expect(session.isRetrying).toBe(false);
+	});
+
+	it.each([
+		{ api: "openai-completions", failure: "503" },
+		{ api: "openai-completions", failure: "interrupted" },
+		{ api: "openai-responses", failure: "503" },
+		{ api: "anthropic-messages", failure: "503" },
+	])("shares one Stencil retry across session and $api transport on $failure", async ({ api, failure }) => {
+		let posts = 0;
+		using gateway = Bun.serve({
+			port: 0,
+			hostname: "127.0.0.1",
+			fetch() {
+				posts++;
+				if (failure === "interrupted") {
+					return new Response(
+						'data: {"choices":[{"index":0,"delta":{"reasoning_content":"Thinking"}}]}\n\n' +
+							'data: {"error":{"type":"server_error","code":"stream_interrupted","message":"Stream interrupted"}}\n\n',
+						{ headers: { "content-type": "text/event-stream" } },
+					);
+				}
+				return Response.json(
+					{ error: { type: "server_error", code: "upstream_unavailable", message: "Temporarily unavailable" } },
+					{ status: 503, headers: { "retry-after": "0" } },
+				);
+			},
+		});
+		const model = buildModel({
+			provider: "stencil",
+			api,
+			id: "vendor/retry-test",
+			name: "Retry test",
+			baseUrl: `http://127.0.0.1:${gateway.port}/v1`,
+			reasoning: true,
+			input: ["text"],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: 200_000,
+			maxTokens: 1024,
+		});
+		const settings = { "retry.baseDelayMs": 5, "retry.modelFallback": false, "providers.deltaTunnel": false };
+		const stream = createSettingsAwareStreamFn(Settings.isolated(settings));
+		const { session, requested } = await run({
+			model,
+			settings,
+			clock: false,
+			replies: call => stream(call.model, call.context, { ...call.options, apiKey: "sk-omp-test" }),
+		});
+		expect(posts).toBe(2);
+		expect(requested).toHaveLength(2);
+		expect(lastAssistant(session).stopReason).toBe("error");
 		expect(session.isRetrying).toBe(false);
 	});
 

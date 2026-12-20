@@ -114,7 +114,6 @@ import {
 	type RetryFallbackCause,
 } from "./retry-fallback-reason";
 import { demotedReasoningRefusals } from "./provider-refusal";
-import { getLatestCompactionEntry } from "./session-context";
 import { type CustomMessageEntry, EPHEMERAL_MODEL_CHANGE_ROLE, type SessionEntry } from "./session-entries";
 import type { SessionManager } from "./session-manager";
 import { isUserQueuedMessage } from "./queued-messages";
@@ -531,11 +530,8 @@ export class TurnRecovery {
 	// to served does not by itself move attribution — only a settled turn does.
 	/**
 	 * Attribution of the newest turn that produced output, tagged with the
-	 * session it belongs to. Anchoring rather than resetting follows
-	 * `#ensurePersistedMessageKeys`: every real switch mints a new session id, so
-	 * stale attribution drops itself and no mutation call site has to remember to
-	 * clear it. The id — not the file — is the anchor because an unpersisted
-	 * session has no file, and comparing two `undefined`s would never invalidate.
+	 * session it belongs to. A switch changes the session id even when both
+	 * sessions are unsaved and their file paths are `undefined`.
 	 */
 	#lastServed: { attribution: ServingModel; sessionId: string } | undefined;
 	/**
@@ -1837,7 +1833,7 @@ export class TurnRecovery {
 		assistantMessage: AssistantMessage,
 		options: { autoContinue: boolean; triggerContextTokens?: number; excludeMediaMethods?: boolean },
 	): Promise<RecoveryCompactionResult> {
-		const compactionEntryBefore = getLatestCompactionEntry(this.#host.sessionManager.getBranch());
+		const compactionEntryBefore = this.#host.sessionManager.getLatestCompaction();
 		await this.dropPersistedAssistantTurn(assistantMessage);
 		const result = await this.#host.runAutoCompaction(reason, true, {
 			autoContinue: options.autoContinue,
@@ -1845,7 +1841,7 @@ export class TurnRecovery {
 			phase: "mid_turn",
 			excludeMediaMethods: options.excludeMediaMethods,
 		});
-		const compactionEntryAfter = getLatestCompactionEntry(this.#host.sessionManager.getBranch());
+		const compactionEntryAfter = this.#host.sessionManager.getLatestCompaction();
 		if (result.historyRewritten !== true && compactionEntryAfter === compactionEntryBefore) {
 			this.#restoreFailedAssistantTurn(assistantMessage);
 		}
@@ -3292,11 +3288,19 @@ export class TurnRecovery {
 		// (every rotation sets switchedCredential and skips it), so without
 		// this last resort a provider-wide usage cap never fails over to the
 		// configured chain.
-		const maxRetries = this.#isBoundedThinkingStreamClose(message)
-			? Math.min(retrySettings.maxRetries, 1)
-			: retrySettings.maxRetries;
 		const errorMessage = message.errorMessage || "Unknown error";
 		const id = this.#classifyRetryMessage(message);
+		// Stencil has already tried the upstream chain. Allow one fresh generation, not ten
+		// repeats of a multi-minute wait. Rate limits keep their own reset and rotation policy.
+		const stencilFailure =
+			message.provider === "stencil" &&
+			message.errorStatus !== 429 &&
+			!AIError.is(id, AIError.Flag.UsageLimit) &&
+			(AIError.is(id, AIError.Flag.Transient) || AIError.is(id, AIError.Flag.Timeout));
+		const maxRetries =
+			stencilFailure || this.#isBoundedThinkingStreamClose(message)
+				? Math.min(retrySettings.maxRetries, 1)
+				: retrySettings.maxRetries;
 		// The transport already spent this model's retry budget on the status:
 		// no same-model replay, but the fallback chain still gets its turn.
 		const transportRetriesExhausted = AIError.is(id, AIError.Flag.RetriesExhausted);

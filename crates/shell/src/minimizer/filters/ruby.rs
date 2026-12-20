@@ -3,7 +3,10 @@
 use std::fmt::NumBuffer;
 
 use super::lint;
-use crate::minimizer::{MinimizerCtx, MinimizerOutput, primitives};
+use crate::{
+	ascii::starts_with_ignore_case,
+	minimizer::{MinimizerCtx, MinimizerOutput, primitives},
+};
 
 #[must_use]
 pub fn supports(program: &str, subcommand: Option<&str>) -> bool {
@@ -204,13 +207,11 @@ fn strip_rspec_noise(input: &str) -> String {
 	// Gate the strip to OUTSIDE the `Failures:` section so failure diagnostics
 	// survive.
 	let mut in_failures = false;
-	let mut lower = String::new();
+	let mut lower_buf = String::new();
 
 	for line in input.lines() {
 		let trimmed = line.trim();
-		lower.clear();
-		lower.push_str(trimmed);
-		lower.make_ascii_lowercase();
+		let lower = primitives::lower_into(&mut lower_buf, trimmed);
 
 		if trimmed == "Failures:" {
 			in_failures = true;
@@ -241,7 +242,7 @@ fn strip_rspec_noise(input: &str) -> String {
 		// so a failure-detail line asserting on a `coverage/`-prefixed artifact
 		// path is not mistaken for the banner.
 		if !in_failures
-			&& (is_coverage_banner(&lower)
+			&& (is_coverage_banner(lower)
 				|| lower.contains("simplecov")
 				|| lower.contains(".simplecov"))
 		{
@@ -585,7 +586,7 @@ fn is_rake_keep_line(trimmed: &str) -> bool {
 		return true;
 	}
 	// warning: lines from asset compilation, migrations, etc. are signal
-	if primitives::starts_with_ignore_ascii_case(trimmed, "warning:") {
+	if starts_with_ignore_case(trimmed, "warning:") {
 		return true;
 	}
 	primitives::with_ascii_lowercase(trimmed, |lower| {
