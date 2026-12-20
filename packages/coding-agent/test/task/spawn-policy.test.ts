@@ -1,6 +1,6 @@
 import { afterEach, expect, it, vi } from "bun:test";
 import { TaskTool } from "../../src/task/index";
-import { isScoutSpawnable } from "../../src/task/spawn-policy";
+import { isScoutSpawnable, resolveSpawnPolicy } from "../../src/task/spawn-policy";
 import { getTaskSchema } from "../../src/task/types";
 import { mockDiscovery, taskSession, testAgent } from "../helpers/Ucodingagen10";
 
@@ -14,6 +14,32 @@ it("uses the first allowed spawn as the schema default", () => {
 		agent: "fact-finder",
 		task: "check",
 		solutionSpace: "c",
+	});
+});
+
+it("keeps a required `agent` apart from a default agent named `null`", () => {
+	const named = getTaskSchema({ isolationEnabled: false, batchEnabled: false, defaultAgent: "null" });
+	const required = getTaskSchema({ isolationEnabled: false, batchEnabled: false, defaultAgent: null });
+	expect(named({ task: "check", solutionSpace: "c" })).toMatchObject({ agent: "null" });
+	expect(String(required({ task: "check", solutionSpace: "c" }))).toContain("agent");
+});
+
+it.each([
+	{ spawns: "*", disabled: [], expected: "task" },
+	{ spawns: "*", disabled: ["task"], expected: null },
+	{ spawns: "task,reviewer", disabled: ["task"], expected: "reviewer" },
+	{ spawns: "task", disabled: ["task"], expected: null },
+])("never defaults to a disabled agent (spawns=$spawns, disabled=$disabled)", ({ spawns, disabled, expected }) => {
+	expect(resolveSpawnPolicy(spawns, disabled).defaultAgent).toBe(expected);
+});
+
+it("requires `agent` when the default agent is disabled", async () => {
+	mockDiscovery([testAgent("task"), { ...testAgent("builder"), description: "Builds." }]);
+	const tool = await TaskTool.create(taskSession({ ...settings, "task.disabledAgents": ["task"] }));
+	const schema = tool.parameters as (input: unknown) => unknown;
+	expect(String(schema({ tasks: [{ task: "check", solutionSpace: "c" }], context: "x" }))).toContain("agent");
+	expect(schema({ tasks: [{ agent: "builder", task: "check", solutionSpace: "c" }], context: "x" })).toMatchObject({
+		tasks: [{ agent: "builder" }],
 	});
 });
 

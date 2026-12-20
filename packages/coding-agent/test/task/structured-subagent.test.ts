@@ -39,6 +39,7 @@ import {
 	StructuredSubagentError,
 	type StructuredSubagentRequest,
 } from "@oh-my-pi/pi-coding-agent/task/structured-subagent";
+import { MISSING_AGENT_ERROR } from "@oh-my-pi/pi-coding-agent/task/spawn-policy";
 import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
 import type { SingleResult } from "@oh-my-pi/pi-coding-agent/task/task-details";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
@@ -331,6 +332,20 @@ describe("structured subagent policy", () => {
 		} finally {
 			setDisabledProviders(previouslyDisabled);
 		}
+	});
+
+	it("rejects an agent-less eval call when the default agent is disabled", async () => {
+		const discover = vi.spyOn(discoveryModule, "discoverAgents");
+		const error = await resolveEffectiveSubagentPolicy(
+			request({
+				invocationKind: "eval",
+				agent: undefined,
+				session: session({ config: { "task.disabledAgents": ["task"] } }),
+			}),
+		).catch((e: unknown) => e);
+		expect(error).toBeInstanceOf(StructuredSubagentError);
+		expect((error as Error).message).toBe(MISSING_AGENT_ERROR);
+		expect(discover).not.toHaveBeenCalled();
 	});
 
 	it("rejects recursion, plan-mode isolation controls, and plan-mode eval tools before discovery", async () => {

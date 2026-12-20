@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Subagent calls no longer fall back to an agent listed in `task.disabledAgents`. When the default `task` agent is disabled, `task` and eval `agent()` require an explicit `agent`, and their descriptions say so, instead of defaulting to `task` and failing preflight. A `spawns` list defaults to its first enabled agent ([#22944](https://github.com/can1357/oh-my-pi/pull/22944) by [@connect-kai](https://github.com/connect-kai)).
+
 ## [19.8.5] - 2026-12-20
 
 ### Added
