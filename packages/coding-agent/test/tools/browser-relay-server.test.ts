@@ -1,7 +1,10 @@
 import { afterEach, describe, expect, it } from "bun:test";
 import { findFreeCdpPort } from "@oh-my-pi/pi-coding-agent/tools/browser/attach";
+import * as path from "node:path";
+import { extensionIdForPath } from "@oh-my-pi/pi-coding-agent/tools/browser/relay/extension-files";
 import { relayCdpClientsOf } from "@oh-my-pi/pi-coding-agent/tools/browser/relay/probe";
 import { type RelayServer, startRelayServer } from "@oh-my-pi/pi-coding-agent/tools/browser/relay/server";
+import { TempDir } from "@oh-my-pi/pi-utils";
 
 const EXTENSION_HELLO = {
 	t: "hello",
@@ -154,5 +157,36 @@ describe("browser relay discovery endpoint", () => {
 		let after = await discovery();
 		while (after.clients !== 0 && Date.now() < deadline) after = await discovery();
 		expect(after).toEqual({ status: 200, clients: 0 });
+	});
+});
+
+describe("browser relay extension origin", () => {
+	it("lets only a registered omp install connect from an extension origin", async () => {
+		using tmp = TempDir.createSync("omp-relay-origin-");
+		const installDir = path.join(tmp.path(), "extension-copy");
+		const registryFile = path.join(tmp.path(), "installs.json");
+		await Bun.write(
+			registryFile,
+			JSON.stringify({ installs: [{ dir: installDir, ompVersion: null, writtenAt: 1 }] }),
+		);
+		const port = await findFreeCdpPort();
+		const relay = startRelayServer({ port, installRegistryFile: registryFile });
+		const opens = (origin: string): Promise<boolean> => {
+			const opened = Promise.withResolvers<boolean>();
+			const ws = new WebSocket(`ws://127.0.0.1:${port}/ext`, { headers: { Origin: origin } });
+			ws.addEventListener("open", () => {
+				opened.resolve(true);
+				ws.close();
+			});
+			ws.addEventListener("error", () => opened.resolve(false));
+			return opened.promise;
+		};
+		try {
+			expect(await opens(`chrome-extension://${"a".repeat(32)}`)).toBe(false);
+			expect(await opens("chrome-extension://not-an-id")).toBe(false);
+			expect(await opens(`chrome-extension://${extensionIdForPath(installDir)}`)).toBe(true);
+		} finally {
+			relay.stop();
+		}
 	});
 });
