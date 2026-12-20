@@ -2,6 +2,7 @@ import { afterAll, afterEach, beforeAll, describe, expect, it, spyOn } from "bun
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { Agent, type AgentMessage } from "@oh-my-pi/pi-agent-core";
+import { sessionEntryIdOf } from "@oh-my-pi/pi-agent-core/compaction";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { ExtensionRuntime, loadExtensionFromFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
@@ -324,7 +325,7 @@ describe("AgentSession.newSession boundary", () => {
 	it("waits through full switch rollback before exposing the restored session", async () => {
 		const { session, sessionManager, agent } = await createHarness();
 		const target = await createHarness();
-		sessionManager.appendMessage({ role: "user", content: "source", timestamp: 1 });
+		const sourceEntryId = sessionManager.appendMessage({ role: "user", content: "source", timestamp: 1 });
 		agent.replaceMessages(sessionManager.buildSessionContext().messages);
 		const originalId = sessionManager.getSessionId();
 		target.sessionManager.appendMessage({ role: "user", content: "target", timestamp: 2 });
@@ -359,7 +360,9 @@ describe("AgentSession.newSession boundary", () => {
 			},
 		);
 		expect(outcome).toBe(failure);
-		expect(session.messages).toEqual([{ role: "user", content: "source", timestamp: 1 }]);
+		// The restored transcript is the source session's own messages, each still tagged with its journal entry.
+		expect(session.messages).toMatchObject([{ role: "user", content: "source", timestamp: 1 }]);
+		expect(session.messages.map(message => sessionEntryIdOf(message))).toEqual([sourceEntryId]);
 	});
 
 	it("keeps the outer transition pending after an awaited reset finishes inside its hook", async () => {

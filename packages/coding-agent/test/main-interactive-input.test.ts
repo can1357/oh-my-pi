@@ -238,19 +238,18 @@ describe("submitInteractiveInput", () => {
 						refuseFirstPreparation(session.agent, new RangeError("queued task refused"));
 						await session.followUp("retained before main dispatch");
 						await session.waitForIdle();
-						const before = session.getSessionStatsWithoutAiu().userMessages;
 						if (route === "streaming") {
-							waking = session.sendCustomMessage(
-								{
-									customType: "unrelated-wake",
-									content: "background wake",
-									display: false,
-									attribution: "agent",
-								},
-								{ triggerTurn: true },
-							);
+							// A host turn has its own authority under the standing refusal, so a run is live when the
+							// submission arrives, and it carries none of the held input.
+							waking = session.prompt("background wake", {
+								synthetic: true,
+								attribution: "agent",
+								expandPromptTemplates: false,
+								hostTurn: true,
+							});
 							await wake.reached;
 						}
+						const before = session.getSessionStatsWithoutAiu().userMessages;
 						const marker = kind === "skill" ? "SKILL-ORIGIN-BODY-MARKER" : "MAIN-ORIGIN-BODY-MARKER";
 						const input = mode.startPendingSubmission({
 							text: kind === "skill" ? "/skill:origin retain provenance" : marker,
@@ -262,20 +261,37 @@ describe("submitInteractiveInput", () => {
 						await waking;
 						await session.waitForIdle();
 
-						expect(mock.calls.some(call => JSON.stringify(call.context.messages).includes(marker))).toBe(true);
-						expect(recordedUserMessages(session.messages, "retained before main dispatch")).toBe(
-							releases ? 1 : 0,
-						);
-						const delivered = session.messages.filter(
-							message => "content" in message && JSON.stringify(message.content).includes(marker),
-						);
-						expect(delivered).toHaveLength(1);
-						expect(delivered[0]).toMatchObject({ attribution: kind === "custom" ? "agent" : "user" });
-						expect(session.getSessionStatsWithoutAiu().userMessages).toBe(
-							before + (kind === "plain" ? 1 : 0) + (releases ? 1 : 0),
-						);
+						const carries = (messages: unknown) => JSON.stringify(messages).includes(marker);
+						const delivered = () =>
+							session.messages.filter(message => "content" in message && carries(message.content));
+						if (releases) {
+							expect(mock.calls.some(call => carries(call.context.messages))).toBe(true);
+							expect(recordedUserMessages(session.messages, "retained before main dispatch")).toBe(1);
+							expect(delivered()).toHaveLength(1);
+							expect(delivered()[0]).toMatchObject({ attribution: kind === "custom" ? "agent" : "user" });
+							expect(session.getSessionStatsWithoutAiu().userMessages).toBe(
+								before + (kind === "plain" ? 1 : 0) + 1,
+							);
+						} else {
+							// Inside or unflagged input is automatic: the standing refusal holds it with the retained input.
+							expect(mock.calls.some(call => carries(call.context.messages))).toBe(false);
+							expect(recordedUserMessages(session.messages, "retained before main dispatch")).toBe(0);
+						}
+						const callsBefore = mock.calls.length;
 						await session.followUp("later explicit request", undefined, { origin: "outside" });
 						await session.waitForIdle();
+						if (!releases) {
+							// The explicit request carries the held submission exactly once, behind the held input.
+							const carriers = mock.calls.slice(callsBefore).filter(call => carries(call.context.messages));
+							expect(carriers).toHaveLength(1);
+							const sent = JSON.stringify(carriers[0]!.context.messages);
+							expect(sent.split(marker).length - 1).toBe(1);
+							const retainedAt = sent.indexOf("retained before main dispatch");
+							expect(retainedAt).toBeGreaterThanOrEqual(0);
+							expect(retainedAt).toBeLessThan(sent.indexOf(marker));
+							expect(delivered()).toHaveLength(1);
+							expect(delivered()[0]).toMatchObject({ attribution: kind === "custom" ? "agent" : "user" });
+						}
 						expect(recordedUserMessages(session.messages, "retained before main dispatch")).toBe(1);
 						expect(session.agent.hasQueuedMessages()).toBe(false);
 					} finally {
