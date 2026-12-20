@@ -8,7 +8,7 @@
 
 ### Fixed
 
-- GitHub code search labels file object IDs as blob SHAs rather than commits ([#23571](https://github.com/can1357/oh-my-pi/issues/23571)).
+- GitHub code search labels file object IDs as blob SHAs rather than commits ([#23571](https://github.com/can1357/oh-my-pi/issues/23571), [#23643](https://github.com/can1357/oh-my-pi/pull/23643) by [@holny](https://github.com/holny)).
 
 ## [19.8.6] - 2026-12-20
 
