@@ -69,7 +69,8 @@ describe("DeepSeek reasoning_content tool-call replay", () => {
 		}),
 	])("exposes only the wire-exact thinking efforts for $id (#7668, #8405)", model => {
 		expect(model.thinking?.efforts).toEqual([Effort.Low, Effort.High, Effort.Max]);
-		expect(model.thinking?.effortMap).toBeUndefined();
+		// Medium and xhigh are folds onto high, not wire values.
+		expect(model.thinking?.effortMap).toEqual({ [Effort.Medium]: Effort.High, [Effort.XHigh]: Effort.High });
 	});
 
 	it.each([
@@ -278,9 +279,10 @@ describe("DeepSeek V4 keeps reasoning with tools", () => {
 
 		expect(model.compat.supportsToolChoice).toBe(false);
 		// The stale user `xhigh` alias targets a tier the wire-exact
-		// [low, high, max] flash ladder does not expose, so it is filtered out.
+		// [low, high, max] flash ladder does not expose, so it is filtered out;
+		// only the lineage folds onto high remain.
 		expect(model.thinking?.efforts).toEqual([Effort.Low, Effort.High, Effort.Max]);
-		expect(model.thinking?.effortMap).toBeUndefined();
+		expect(model.thinking?.effortMap).toEqual({ [Effort.Medium]: Effort.High, [Effort.XHigh]: Effort.High });
 	});
 
 	it("omits tool_choice but preserves documented reasoning when tools are present", async () => {
