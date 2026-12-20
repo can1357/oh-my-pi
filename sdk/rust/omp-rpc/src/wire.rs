@@ -3210,6 +3210,51 @@ impl<'de> Deserialize<'de> for UsageLimitState {
 	}
 }
 
+/// `paused`: turned off in the advisor roster (`enabled: false`). The process-wide `/pause` gate is not an advisor status.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum AdvisorStatus {
+	#[serde(rename = "running")]
+	Running,
+	#[serde(rename = "paused")]
+	Paused,
+	#[serde(rename = "quota_exhausted")]
+	QuotaExhausted,
+	#[serde(rename = "error")]
+	Error,
+	#[serde(rename = "no_model")]
+	NoModel,
+}
+
+impl AdvisorStatus {
+	/// Wire value.
+	pub fn as_str(self) -> &'static str {
+		match self {
+			Self::Running => "running",
+			Self::Paused => "paused",
+			Self::QuotaExhausted => "quota_exhausted",
+			Self::Error => "error",
+			Self::NoModel => "no_model",
+		}
+	}
+}
+
+/// The model an advisor runs on, by provider and id only; transport fields such as headers are never sent.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AdvisorModel {
+	pub provider: String,
+	pub id: String,
+}
+
+/// One configured advisor: its name, runtime status, and resolved model.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AdvisorInfo {
+	pub name: String,
+	pub status: AdvisorStatus,
+	/// The model that reviews the turns. Present exactly when a live runtime is attached, including while `status` is `error` or `quota_exhausted`, where the advisor cannot review; absent when no runtime is attached.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub model: Option<AdvisorModel>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SessionState {
 	#[serde(rename = "sessionId")]
@@ -3247,6 +3292,21 @@ pub struct SessionState {
 	pub fast_mode_enabled: bool,
 	#[serde(rename = "fastModeActive", default = "default_session_state_fast_mode_active")]
 	pub fast_mode_active: bool,
+	/// Plan mode is on; `/plan on` and `/plan off` switch it.
+	#[serde(rename = "planModeEnabled", default = "default_session_state_plan_mode_enabled")]
+	pub plan_mode_enabled: bool,
+	/// Turning Fast on for the active model changes its requests, otherwise `set_fast_mode` refuses to enable it. An Anthropic-compatible host supports it when its resolved compat marks it first-party (`firstPartyProvider`); a model whose compat forces Fast (`fastMode`) sends it on every request, so it reports no support. Turning Fast off does not depend on it: `fastModeEnabled` can stay true on a model without support. Absent from hosts that predate it, where support is unknown.
+	#[serde(rename = "fastModeSupported", default, skip_serializing_if = "Option::is_none")]
+	pub fast_mode_supported: Option<bool>,
+	/// Larger context windows are on (`/extended-context`).
+	#[serde(rename = "extendedContextEnabled", default = "default_session_state_extended_context_enabled")]
+	pub extended_context_enabled: bool,
+	/// Computer use is loaded in this session (`/computer`).
+	#[serde(rename = "computerActive", default = "default_session_state_computer_active")]
+	pub computer_active: bool,
+	/// `dictation_start` can start: speech-to-text is on (`stt.enabled`) and, in offline mode, a `modelRoles.dictation` model matches the session provider.
+	#[serde(rename = "dictationAvailable", default = "default_session_state_dictation_available")]
+	pub dictation_available: bool,
 	/// `/slow` applies to the active model.
 	#[serde(rename = "slowModeSupported", default = "default_session_state_slow_mode_supported")]
 	pub slow_mode_supported: bool,
@@ -3259,6 +3319,12 @@ pub struct SessionState {
 	/// Usage-limit stage of the active model's account; absent outside wrap-up and low priority.
 	#[serde(rename = "usageLimit", default, skip_serializing_if = "Option::is_none")]
 	pub usage_limit: Option<UsageLimitState>,
+	/// The advisor setting is on for this session, even when no advisor model resolved.
+	#[serde(rename = "advisorEnabled", default = "default_session_state_advisor_enabled")]
+	pub advisor_enabled: bool,
+	/// Every configured advisor, including ones without a live runtime; empty while `advisorEnabled` is false.
+	#[serde(default = "default_session_state_advisors")]
+	pub advisors: Vec<AdvisorInfo>,
 	#[serde(rename = "tokensPerSecond", default = "default_session_state_tokens_per_second")]
 	pub tokens_per_second: Option<f64>,
 	#[serde(rename = "messageCount", default = "default_session_state_message_count")]
@@ -4847,6 +4913,15 @@ pub struct SelectUiRequest {
 	/// The select asks for a permission (such as a tool approval), not an answer. Omitted otherwise.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub approval: Option<bool>,
+	/// On a tool approval: the id of the tool call it gates.
+	#[serde(rename = "toolCallId", default, skip_serializing_if = "Option::is_none")]
+	pub tool_call_id: Option<String>,
+	/// On a tool approval of a call dispatched from an eval cell or `bash` tool command: the id of that enclosing call.
+	#[serde(rename = "parentToolCallId", default, skip_serializing_if = "Option::is_none")]
+	pub parent_tool_call_id: Option<String>,
+	/// Absolute path of the plan a plan approval asks about; hosts can open it for review. Omitted otherwise.
+	#[serde(rename = "planFilePath", default, skip_serializing_if = "Option::is_none")]
+	pub plan_file_path: Option<String>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub timeout: Option<i64>,
 }
@@ -6005,6 +6080,8 @@ pub struct SetSessionNameParams {
 pub struct HandoffParams {
 	#[serde(rename = "customInstructions", default, skip_serializing_if = "Option::is_none")]
 	pub custom_instructions: Option<String>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub local: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -6089,7 +6166,7 @@ pub struct BtwParams {
 	pub question: String,
 	#[serde(rename = "recordId", default, skip_serializing_if = "Option::is_none")]
 	pub record_id: Option<String>,
-	/// Ask for a steering prompt for the main session in an `<inject>` block (the TUI's `btw.inject`); applies to this turn.
+	/// Ask for a steering prompt for the main session in an `<inject>` block (the TUI's `btw.inject`); applies to this turn. Defaults to the `btw.inject` setting.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub inject: Option<bool>,
 }
@@ -6517,12 +6594,36 @@ fn default_session_state_fast_mode_active() -> bool {
 	serde_json::from_str("false").expect("valid wire default")
 }
 
+fn default_session_state_plan_mode_enabled() -> bool {
+	serde_json::from_str("false").expect("valid wire default")
+}
+
+fn default_session_state_extended_context_enabled() -> bool {
+	serde_json::from_str("false").expect("valid wire default")
+}
+
+fn default_session_state_computer_active() -> bool {
+	serde_json::from_str("false").expect("valid wire default")
+}
+
+fn default_session_state_dictation_available() -> bool {
+	serde_json::from_str("false").expect("valid wire default")
+}
+
 fn default_session_state_slow_mode_supported() -> bool {
 	serde_json::from_str("false").expect("valid wire default")
 }
 
 fn default_session_state_slow_mode_enabled() -> bool {
 	serde_json::from_str("false").expect("valid wire default")
+}
+
+fn default_session_state_advisor_enabled() -> bool {
+	serde_json::from_str("false").expect("valid wire default")
+}
+
+fn default_session_state_advisors() -> Vec<AdvisorInfo> {
+	serde_json::from_str("[]").expect("valid wire default")
 }
 
 fn default_session_state_tokens_per_second() -> Option<f64> {
@@ -7714,11 +7815,13 @@ impl Command for SetSessionNameCommand {
 	}
 }
 
-/// Hand the conversation off to a fresh session; null when no handoff was produced.
+/// Hand the conversation off to a fresh session, or with `local` save a model-free brief and keep the session; null when no handoff was produced.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct HandoffCommand {
 	#[serde(rename = "customInstructions", default, skip_serializing_if = "Option::is_none")]
 	pub custom_instructions: Option<String>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub local: Option<bool>,
 }
 
 impl Command for HandoffCommand {
@@ -7877,7 +7980,7 @@ pub struct BtwCommand {
 	pub question: String,
 	#[serde(rename = "recordId", default, skip_serializing_if = "Option::is_none")]
 	pub record_id: Option<String>,
-	/// Ask for a steering prompt for the main session in an `<inject>` block (the TUI's `btw.inject`); applies to this turn.
+	/// Ask for a steering prompt for the main session in an `<inject>` block (the TUI's `btw.inject`); applies to this turn. Defaults to the `btw.inject` setting.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub inject: Option<bool>,
 }
