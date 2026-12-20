@@ -22,8 +22,8 @@ import {
 	reasoningDetailsWithoutThinkingText,
 	signatureReasoningField,
 	isEncryptedReasoningTrace,
-	isEncryptedReasoningTracePrefix,
 } from "../utils/reasoning-source";
+import { EncryptedTraceHold, type HeldReasoningRelease } from "../utils/encrypted-trace-hold";
 import { StreamingReasoning } from "../utils/streaming-reasoning";
 import { getKimiCommonHeaders } from "../registry/oauth/kimi";
 import { getEnvApiKey } from "../env-api-key";
@@ -1318,6 +1318,7 @@ const streamOpenAICompletionsOnce = (
 			let liteLLMThinkingBlock: ThinkingContent | undefined;
 			const appendLiteLLMThinkingBlock = (entry: unknown): void => {
 				if (typeof entry !== "object" || entry === null) return;
+				flushHeldEncryptedReasoning();
 				const type = Reflect.get(entry, "type");
 				if (type === "redacted_thinking") {
 					const data = Reflect.get(entry, "data");
@@ -1355,7 +1356,7 @@ const streamOpenAICompletionsOnce = (
 
 			const appendTextDelta = (text: string): void => {
 				if (!text) return;
-				thinkingStream.boundary(text);
+				boundaryReasoning(text);
 				if (!firstTokenTime) firstTokenTime = performance.now();
 				appendText(text);
 			};
@@ -1372,43 +1373,42 @@ const streamOpenAICompletionsOnce = (
 				: ["reasoning_content", "reasoning", "reasoning_text"];
 			// Encrypted reasoning traces (SubQ's `rt1...` scheme) arrive in the
 			// plain reasoning fields but are opaque ciphertext, not thinking
-			// text. Hold deltas while they can still be a trace so no fragment
-			// renders; a held trace becomes a `redactedThinking` block (the
-			// encoder replays its data), and held plain text flushes as
-			// thinking the moment it stops matching.
-			let heldEncryptedReasoning: string | undefined;
-			let heldEncryptedReasoningField: ReasoningField | undefined;
-			const flushHeldEncryptedReasoning = (): void => {
-				const held = heldEncryptedReasoning;
-				const field = heldEncryptedReasoningField;
-				if (held === undefined || field === undefined) return;
-				heldEncryptedReasoning = undefined;
-				heldEncryptedReasoningField = undefined;
-				if (isEncryptedReasoningTrace(held)) {
+			// text. `encryptedTraceHold` holds deltas while they can still be a
+			// trace so no fragment renders; a sealed trace becomes a
+			// `redactedThinking` block (the encoder replays its data) and text
+			// that is not a trace is released as thinking unchanged.
+			// `heldReasoningMirror` first merges a trace repeated on several
+			// reasoning fields, the way `thinkingStream` merges plain reasoning.
+			const encryptedTraceHold = new EncryptedTraceHold();
+			const applyHeldReasoning = (released: readonly HeldReasoningRelease[]): void => {
+				for (const item of released) {
+					if (item.type === "thinking") {
+						thinkingStream.push(item.field, item.text);
+						continue;
+					}
 					thinkingStream.boundary();
 					if (currentBlock?.type !== "toolCall") finishCurrentBlock(currentBlock);
 					currentBlock = undefined;
-					output.content.push({ type: "redactedThinking", data: held });
-					return;
+					output.content.push({ type: "redactedThinking", data: item.data });
 				}
-				thinkingStream.push(field, held);
 			};
+			const heldReasoningMirror = new StreamingReasoning((text, previous, source) => {
+				if (!firstTokenTime) firstTokenTime = performance.now();
+				const block = previous ?? { type: "thinking", thinking: "" };
+				block.thinking += text;
+				if (isReasoningField(source)) applyHeldReasoning(encryptedTraceHold.push(source, text));
+				return block;
+			});
+			const flushHeldEncryptedReasoning = (): void => applyHeldReasoning(encryptedTraceHold.flush());
 			const pushReasoningField = (field: ReasoningField, delta: string): void => {
-				if (explicitReasoningDeltasMayBeCumulative || !encryptedReasoningTrace) {
-					flushHeldEncryptedReasoning();
-					thinkingStream.push(field, delta);
-					return;
-				}
-				const next = (heldEncryptedReasoning ?? "") + delta;
-				if (isEncryptedReasoningTracePrefix(next)) {
-					if (!firstTokenTime) firstTokenTime = performance.now();
-					heldEncryptedReasoning = next;
-					heldEncryptedReasoningField = field;
-					return;
-				}
-				heldEncryptedReasoning = undefined;
-				heldEncryptedReasoningField = undefined;
-				thinkingStream.push(field, next);
+				if (encryptedReasoningTrace) heldReasoningMirror.push(field, delta);
+				else thinkingStream.push(field, delta);
+			};
+			// A visible answer or tool call ends the reasoning run, held text included.
+			const boundaryReasoning = (text?: string): void => {
+				flushHeldEncryptedReasoning();
+				heldReasoningMirror.boundary(text);
+				thinkingStream.boundary(text);
 			};
 
 			const appendProcessedText = (processedText: string): void => {
@@ -1433,7 +1433,7 @@ const streamOpenAICompletionsOnce = (
 			const receivedReasoningDetails: ReasoningDetail[] = [];
 			let healedToolCallEmitted = false;
 			const emitHealedToolCall = (name: string, args: Record<string, unknown>): void => {
-				thinkingStream.boundary();
+				boundaryReasoning();
 				finishCurrentBlock(currentBlock);
 				const partialArgs = JSON.stringify(args);
 				const block: ToolCall & { partialArgs: string } = {
@@ -1464,8 +1464,10 @@ const streamOpenAICompletionsOnce = (
 			const applyHealing = (events: readonly InbandScanEvent[], chunkHasToolCalls = false): void => {
 				for (const event of events) {
 					if (event.type === "text") appendProcessedText(event.text);
-					else if (event.type === "thinkingDelta") thinkingStream.push("inline", event.delta);
-					else if (event.type === "thinkingEnd") thinkingStream.endInline();
+					else if (event.type === "thinkingDelta") {
+						flushHeldEncryptedReasoning();
+						thinkingStream.push("inline", event.delta);
+					} else if (event.type === "thinkingEnd") thinkingStream.endInline();
 					else if (event.type === "toolEnd" && !chunkHasToolCalls) emitHealedToolCall(event.name, event.arguments);
 				}
 			};
@@ -1762,7 +1764,7 @@ const streamOpenAICompletionsOnce = (
 					}
 
 					if (choice?.delta?.tool_calls && choice.delta.tool_calls.length > 0) {
-						thinkingStream.boundary();
+						boundaryReasoning();
 						const toolCalls = choice.delta.tool_calls;
 						// Pure tool-call responses never emit a text/thinking delta, so
 						// without this stamp TTFT stays undefined for every turn that
@@ -1985,7 +1987,7 @@ const streamOpenAICompletionsOnce = (
 			if (
 				streamFinishedAt === undefined &&
 				!sawDoneSentinel &&
-				(output.content.length > 0 || heldEncryptedReasoning !== undefined)
+				(output.content.length > 0 || encryptedTraceHold.holding)
 			) {
 				throw new AIError.ProviderResponseError(
 					"OpenAI completions stream closed before a finish_reason was received",
@@ -3035,13 +3037,16 @@ export function convertMessages(
 			// Replay encrypted traces on the configured reasoning field: the
 			// endpoint decrypts them back into its prompt. They are stored as
 			// redacted thinking, never as visible thinking text, and are
-			// excluded from LiteLLM `thinking_blocks` above.
-			const encryptedReasoningTraces = msg.content.flatMap(block =>
+			// excluded from LiteLLM `thinking_blocks` above. Only the first trace
+			// replays: SubQ decrypts one trace per field and silently ignores the
+			// field when two are joined (live: prompt tokens grew by the one trace
+			// reasoning-token count, and by zero for `rt1…\nrt1…`).
+			const [encryptedTrace] = msg.content.flatMap(block =>
 				block.type === "redactedThinking" && isEncryptedReasoningTrace(block.data) ? [block.data] : [],
 			);
-			if (compat.encryptedReasoningTrace && encryptedReasoningTraces.length > 0) {
+			if (compat.encryptedReasoningTrace && encryptedTrace !== undefined) {
 				const reasoningField = compat.reasoningContentField ?? "reasoning_content";
-				if (!assistantMsg[reasoningField]) assistantMsg[reasoningField] = encryptedReasoningTraces.join("\n");
+				if (!assistantMsg[reasoningField]) assistantMsg[reasoningField] = encryptedTrace;
 			}
 
 			const toolCalls = msg.content.filter(b => b.type === "toolCall") as ToolCall[];
