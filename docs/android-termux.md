@@ -149,7 +149,7 @@ What `install-termux.sh` does:
      -> ~/.omp/natives/<version>/pi_natives.android-arm64.node
    ```
    *(Required in non-compiled JS bundle mode because `resolveLoaderCandidates()` searches `nativeDir` and `execDir` rather than `PI_NATIVES_DIR/<version>`.)*
-6. Installs `~/.omp/app/restore-cwd.js` and `~/.local/bin/omp`, which launches Bun from the clean `~/.omp/.dev-cwd` directory (preventing unrelated project `bunfig.toml` preloads) and immediately restores the caller's working directory via `--preload ~/.omp/app/restore-cwd.js`.
+6. Installs `~/.local/bin/omp`, which launches Bun from the clean `~/.omp/.dev-cwd` directory (preventing unrelated project `bunfig.toml` preloads) and immediately restores the caller's working directory via `--preload ~/.omp/app/current/packages/coding-agent/scripts/omp.js` (emitted from the canonical `packages/coding-agent/scripts/omp.ts`).
 7. Runs smoke tests (`bun --version`, `omp --version`, `omp bash -c ...`, and a direct `require(...)` export count check).
 
 Make sure `~/.local/bin` is on your `$PATH`:

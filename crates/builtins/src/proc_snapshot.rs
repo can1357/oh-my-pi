@@ -258,6 +258,25 @@ pub mod sys {
 		stat_field(pid, 19)
 	}
 
+	/// Status of the process identified by `(pid, start_time)` from
+	/// `/proc/<pid>/stat`: `Running` only when `pid` still has `start_time` and
+	/// is not a zombie (`Z`), otherwise `Exited`.
+	pub fn process_status(pid: i32, start_time: u64) -> super::ProcessStatus {
+		let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) else {
+			return super::ProcessStatus::Exited;
+		};
+		let Some(mut fields) = stat_fields(&stat) else {
+			return super::ProcessStatus::Exited;
+		};
+		let state = fields.next().and_then(|value| value.chars().next());
+		let current_start_time = fields.nth(18).and_then(|value| value.parse::<u64>().ok());
+		if current_start_time == Some(start_time) && state != Some('Z') {
+			super::ProcessStatus::Running
+		} else {
+			super::ProcessStatus::Exited
+		}
+	}
+
 	/// The recorded parent pid (`ppid`, field 4).
 	pub fn parent_pid(pid: i32) -> Option<i32> {
 		stat_field(pid, 1)
@@ -469,12 +488,14 @@ mod proc_snapshot {
 		}
 
 		pub fn status(&self) -> ProcessStatus {
-			match read_stat(self.pid) {
-				Some(stat) if stat.start_time == self.stat.start_time && stat.state != 'Z' => {
-					ProcessStatus::Running
-				},
-				_ => ProcessStatus::Exited,
-			}
+			sys::process_status(self.pid, self.stat.start_time)
+		}
+
+		#[cfg(test)]
+		pub(super) fn with_start_time_for_test(&self, start_time: u64) -> Self {
+			let mut copy = self.clone();
+			copy.stat.start_time = start_time;
+			copy
 		}
 
 		pub fn signal(&self, signal: i32, queue: Option<i32>) -> bool {
@@ -2652,7 +2673,7 @@ mod tests {
 	fn signal_falls_back_without_pidfd_and_checks_start_time() {
 		use std::process::{Command, Stdio};
 
-		use super::sys;
+		use super::{ProcessStatus, sys};
 
 		struct NoPidfdGuard;
 		impl Drop for NoPidfdGuard {
@@ -2678,13 +2699,15 @@ mod tests {
 			.find(|process| process.pid() == pid)
 			.expect("snapshot contains live child");
 
-		let mut stale = proc_info.clone();
-		stale.stat.start_time = stale.stat.start_time.wrapping_add(1);
+		let stale = proc_info.with_start_time_for_test(proc_info.start_time().wrapping_add(1));
+		assert_eq!(stale.status(), ProcessStatus::Exited);
 		assert!(!stale.signal(libc::SIGTERM, None), "mismatched start_time must not be signaled");
 		assert!(child.0.try_wait().unwrap().is_none(), "child must still be alive");
 
+		assert_eq!(proc_info.status(), ProcessStatus::Running);
 		assert!(proc_info.signal(libc::SIGTERM, None), "live child must be signaled without pidfd");
 		let status = child.0.wait().expect("wait for terminated child");
 		assert_eq!(std::os::unix::process::ExitStatusExt::signal(&status), Some(libc::SIGTERM));
+		assert_eq!(proc_info.status(), ProcessStatus::Exited);
 	}
 }

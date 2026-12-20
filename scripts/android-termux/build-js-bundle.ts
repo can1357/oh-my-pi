@@ -9,29 +9,19 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { isRecord } from "@oh-my-pi/pi-utils/type-guards";
-import { embeddedRelayExtensionFiles } from "../../packages/coding-agent/scripts/embed-relay-extension.ts";
-import { buildDocsIndexPayload } from "../../packages/coding-agent/scripts/generate-docs-index.ts";
-import { createJsonParsePlugin } from "../../packages/coding-agent/scripts/json-parse-plugin.ts";
-import { createLegacyPiVirtualModulePlugin } from "../../packages/coding-agent/scripts/legacy-pi-virtual-module.ts";
-import { updateReleaseChecksums } from "../ci-release-checksums.ts";
+import { embeddedRelayExtensionFiles } from "../../packages/coding-agent/scripts/embed-relay-extension";
+import { buildDocsIndexPayload } from "../../packages/coding-agent/scripts/generate-docs-index";
+import { createJsonParsePlugin } from "../../packages/coding-agent/scripts/json-parse-plugin";
+import { createLegacyPiVirtualModulePlugin } from "../../packages/coding-agent/scripts/legacy-pi-virtual-module";
+import { createNativeNoticesPlugin } from "../../packages/coding-agent/scripts/native-notices-plugin";
+import { runCommand } from "../../packages/coding-agent/scripts/run-command";
+import { updateReleaseChecksums } from "../ci-release-checksums";
 
 function parsePackageVersion(value: unknown, filePath: string): string {
 	if (!isRecord(value) || typeof value.version !== "string" || value.version.trim().length === 0) {
 		throw new Error(`Invalid package manifest (missing non-empty version): ${filePath}`);
 	}
 	return value.version.trim();
-}
-
-async function runCommand(command: string[], cwd: string): Promise<void> {
-	const proc = Bun.spawn(command, {
-		cwd,
-		stdout: "inherit",
-		stderr: "inherit",
-	});
-	const exitCode = await proc.exited;
-	if (exitCode !== 0) {
-		throw new Error(`Command failed with exit code ${exitCode}: ${command.join(" ")}`);
-	}
 }
 
 const compress = process.argv.includes("--compress");
@@ -44,19 +34,6 @@ const bundleDir = path.join(stageRoot, "omp_js_bundle");
 
 const pkgPath = path.join(codingAgentDir, "package.json");
 const version = parsePackageVersion(await Bun.file(pkgPath).json(), pkgPath);
-
-/**
- * Mirror `packages/coding-agent/scripts/bundle-dist.ts` so `omp --license`
- * reads the bundled notices without pulling in a workspace-relative import.
- */
-const inlineNativeNoticesPlugin: Bun.BunPlugin = {
-	name: "inline-native-notices",
-	setup(build) {
-		build.onResolve({ filter: /^@oh-my-pi\/pi-natives\/THIRD-PARTY-NOTICES\.txt$/ }, () => ({
-			path: path.join(repoRoot, "packages", "natives", "THIRD-PARTY-NOTICES.txt"),
-		}));
-	},
-};
 
 await fs.rm(bundleDir, { recursive: true, force: true });
 await fs.mkdir(bundleDir, { recursive: true });
@@ -84,7 +61,7 @@ try {
 		files: {
 			...(await embeddedRelayExtensionFiles()),
 		},
-		plugins: [createJsonParsePlugin(), await createLegacyPiVirtualModulePlugin(), inlineNativeNoticesPlugin],
+		plugins: [createJsonParsePlugin(), await createLegacyPiVirtualModulePlugin(), createNativeNoticesPlugin()],
 	});
 } finally {
 	await runCommand(["bun", "run", "gen:stats:reset"], statsDir);
@@ -92,6 +69,21 @@ try {
 
 if (!output.success) {
 	console.error("BUILD FAILED:", output.logs);
+	process.exit(1);
+}
+
+// Emit the canonical launch-CWD preload (`packages/coding-agent/scripts/omp.ts`)
+// as a standalone module inside the bundle so `install-termux.sh` never maintains
+// a duplicate preload copy.
+const preloadOutput: Bun.BuildOutput = await Bun.build({
+	entrypoints: [path.join(codingAgentDir, "scripts", "omp.ts")],
+	outdir: bundleDir,
+	root: repoRoot,
+	target: "bun",
+	format: "esm",
+});
+if (!preloadOutput.success) {
+	console.error("PRELOAD BUILD FAILED:", preloadOutput.logs);
 	process.exit(1);
 }
 
@@ -111,28 +103,18 @@ if (!nativeDirRel || nativeDirRel.startsWith("..")) {
 	throw new Error("Could not determine emitted native loader chunk directory inside omp_js_bundle");
 }
 await Bun.write(path.join(bundleDir, ".termux-native-dir"), `${nativeDirRel}\n`);
-console.log(`BUNDLE_OK outputs=${output.outputs.length} dir=${bundleDir} nativeDir=${nativeDirRel}`);
+console.log(`BUNDLE_OK outputs=${output.outputs.length + preloadOutput.outputs.length} dir=${bundleDir} nativeDir=${nativeDirRel}`);
 
 if (compress) {
 	const archiveName = `omp-js-bundle-${version}.tar.xz`;
 	const archivePath = path.join(outDir, archiveName);
 	const tmpTar = path.join(stageRoot, `omp-js-bundle-${version}.tar`);
 
-	const tarProc = Bun.spawnSync(["tar", "-C", stageRoot, "-cf", tmpTar, "omp_js_bundle"], {
-		stdout: "inherit",
-		stderr: "inherit",
-	});
-	if (tarProc.exitCode !== 0) {
-		throw new Error(`tar failed with exit code ${tarProc.exitCode}`);
-	}
-
-	const xzProc = Bun.spawnSync(["sh", "-c", `xz -T0 -6 -f -c "$1" > "$2" && xz -t "$2"`, "_", tmpTar, archivePath], {
-		stdout: "inherit",
-		stderr: "inherit",
-	});
-	await fs.rm(tmpTar, { force: true });
-	if (xzProc.exitCode !== 0) {
-		throw new Error(`xz failed with exit code ${xzProc.exitCode}`);
+	await runCommand(["tar", "-C", stageRoot, "-cf", tmpTar, "omp_js_bundle"], stageRoot);
+	try {
+		await runCommand(["sh", "-c", `xz -T0 -6 -f -c "$1" > "$2" && xz -t "$2"`, "_", tmpTar, archivePath], stageRoot);
+	} finally {
+		await fs.rm(tmpTar, { force: true });
 	}
 
 	const entries = await updateReleaseChecksums(

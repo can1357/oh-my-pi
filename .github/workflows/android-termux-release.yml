@@ -195,6 +195,7 @@ jobs:
           tar -xf "${OUT_DIR}/omp-js-bundle-${OMP_VERSION}.tar.xz" -C "$WORK"
           BUNDLE_DIR="${WORK}/omp_js_bundle"
           test -f "${BUNDLE_DIR}/packages/coding-agent/src/cli.js"
+          test -f "${BUNDLE_DIR}/packages/coding-agent/scripts/omp.js"
           test -f "${BUNDLE_DIR}/.termux-native-dir"
           NATIVE_DIR_REL="$(tr -d '\r\n' < "${BUNDLE_DIR}/.termux-native-dir")"
           echo "Declared bundle nativeDir: ${NATIVE_DIR_REL}"
@@ -260,6 +261,7 @@ jobs:
               esac
               ;;
             --preload)
+              test -f "${2:-}"
               shift 3
               case "${1:-}" in
                 --version) echo "fixture-omp" ;;

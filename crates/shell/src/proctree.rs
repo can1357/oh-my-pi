@@ -43,7 +43,7 @@ mod platform {
 			if pid <= 0 {
 				return None;
 			}
-			let pidfd = sys::try_open_pidfd(pid).ok()?.map(Arc::new);
+			let pidfd = try_open_pidfd(pid).ok()?.map(Arc::new);
 			let start_time = sys::start_time(pid)?;
 			Some(Self { pid, pidfd, start_time })
 		}
@@ -221,19 +221,7 @@ mod platform {
 
 		pub fn status(&self) -> ProcessStatus {
 			let Some(pidfd) = &self.pidfd else {
-				let Ok(stat) = fs::read_to_string(format!("/proc/{}/stat", self.pid)) else {
-					return ProcessStatus::Exited;
-				};
-				let Some(mut fields) = sys::stat_fields(&stat) else {
-					return ProcessStatus::Exited;
-				};
-				let state = fields.next().and_then(|s| s.chars().next());
-				let start_time = fields.nth(18).and_then(|s| s.parse::<u64>().ok());
-				return if start_time == Some(self.start_time) && state != Some('Z') {
-					ProcessStatus::Running
-				} else {
-					ProcessStatus::Exited
-				};
+				return sys::process_status(self.pid, self.start_time);
 			};
 			loop {
 				let mut pollfd =
@@ -329,6 +317,10 @@ mod platform {
 		/// thread list and the read.
 		pub static FAIL_CHILDREN_READS: std::cell::RefCell<Vec<(i32, i32)>> =
 			const { std::cell::RefCell::new(Vec::new()) };
+
+		/// When true on the current thread, [`try_open_pidfd`] behaves as if the
+		/// kernel returned `ENOSYS` (pre-5.3 Android kernels without `pidfd_open`).
+		pub static FORCE_NO_PIDFD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 	}
 
 	/// `Err` with the `errno` a test hook pairs with `id` in `fails`.
@@ -341,6 +333,15 @@ mod platform {
 			Some(&(_, errno)) => Err(io::Error::from_raw_os_error(errno)),
 			None => Ok(()),
 		})
+	}
+
+	/// Open a pidfd, or return `Ok(None)` when `pidfd_open` is unsupported (`ENOSYS`).
+	fn try_open_pidfd(pid: i32) -> io::Result<Option<OwnedFd>> {
+		#[cfg(test)]
+		if FORCE_NO_PIDFD.with(std::cell::Cell::get) {
+			return Ok(None);
+		}
+		sys::try_open_pidfd(pid)
 	}
 
 	/// The entries of `/proc/<pid>/task`.
@@ -1663,25 +1664,18 @@ mod tests {
 		(root, line.trim().parse().unwrap())
 	}
 
-	/// gVisor answers a listing of `/proc/<pid>/task` with `ENOENT` from the
-	/// moment the process's leader thread exits, while the process, and so
-	/// its pidfd, runs on until its last thread exits
-	/// (`fsimpl/proc/subtasks.go`, `kernel/pidfd.go`). The walk found none
-	/// of the process's children then, so a kill left them running. Here
-	/// the root's thread list gives that answer while the root runs: the
-	/// walk finds the root's child by its parent, so `kill_tree` kills both.
+	/// On pre-5.3 Android kernels without `pidfd_open` (`ENOSYS`), `Process`
+	/// must still pin, observe, and signal a live child via `(pid, start_time)`.
 	#[cfg(any(target_os = "linux", target_os = "android"))]
 	#[test]
-	fn from_pid_and_kill_fall_back_without_pidfd() {
-		use omp_builtins::proc_sys as sys;
-
+	fn from_pid_and_signal_fall_back_without_pidfd() {
 		struct NoPidfdGuard;
 		impl Drop for NoPidfdGuard {
 			fn drop(&mut self) {
-				sys::FORCE_NO_PIDFD.set(false);
+				platform::FORCE_NO_PIDFD.set(false);
 			}
 		}
-		sys::FORCE_NO_PIDFD.set(true);
+		platform::FORCE_NO_PIDFD.set(true);
 		let _guard = NoPidfdGuard;
 
 		let mut child = std::process::Command::new("sleep")
@@ -1691,12 +1685,19 @@ mod tests {
 		let pid = i32::try_from(child.id()).expect("pid fits in i32");
 		let proc_handle = Process::from_pid(pid).expect("pin live child without pidfd");
 		assert_eq!(proc_handle.status(), ProcessStatus::Running);
-		assert!(proc_handle.kill(KILL_SIGNAL), "kill live child without pidfd");
+		assert!(proc_handle.signal(KILL_SIGNAL), "signal live child without pidfd");
 		let status = child.wait().expect("wait for killed child");
 		assert_eq!(std::os::unix::process::ExitStatusExt::signal(&status), Some(KILL_SIGNAL));
 		assert_eq!(proc_handle.status(), ProcessStatus::Exited);
 	}
 
+	/// gVisor answers a listing of `/proc/<pid>/task` with `ENOENT` from the
+	/// moment the process's leader thread exits, while the process, and so
+	/// its pidfd, runs on until its last thread exits
+	/// (`fsimpl/proc/subtasks.go`, `kernel/pidfd.go`). The walk found none
+	/// of the process's children then, so a kill left them running. Here
+	/// the root's thread list gives that answer while the root runs: the
+	/// walk finds the root's child by its parent, so `kill_tree` kills both.
 	#[cfg(any(target_os = "linux", target_os = "android"))]
 	#[test]
 	fn a_thread_list_gone_from_proc_finds_the_children_by_their_parent() {

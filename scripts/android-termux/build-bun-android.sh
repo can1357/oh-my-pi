@@ -106,8 +106,25 @@ rustup run "$BUN_RUST_TOOLCHAIN" rustc --version
 echo "=== [5/5] Cloning & building oven-sh/bun ${BUN_TAG} (--profile=android-release) ==="
 if [ ! -d "${BUN_SRC}/.git" ]; then
   git clone --depth 1 --branch "$BUN_TAG" https://github.com/oven-sh/bun.git "$BUN_SRC"
+else
+  if ! git -C "$BUN_SRC" rev-parse --verify --quiet "refs/tags/${BUN_TAG}^{commit}" >/dev/null \
+    || [ "$(git -C "$BUN_SRC" rev-parse HEAD)" != "$(git -C "$BUN_SRC" rev-parse "refs/tags/${BUN_TAG}^{commit}")" ]; then
+    echo "Existing checkout in ${BUN_SRC} does not match ${BUN_TAG}; fetching and checking out ${BUN_TAG}..."
+    if [ -n "$(git -C "$BUN_SRC" status --porcelain)" ]; then
+      echo "ERROR: ${BUN_SRC} has uncommitted changes and does not match ${BUN_TAG}; clean or remove ${BUN_SRC} before rebuilding." >&2
+      exit 1
+    fi
+    git -C "$BUN_SRC" fetch --depth 1 origin "refs/tags/${BUN_TAG}:refs/tags/${BUN_TAG}"
+    git -C "$BUN_SRC" checkout --detach "refs/tags/${BUN_TAG}"
+  fi
 fi
 cd "$BUN_SRC"
+EXPECTED_BUN_COMMIT="$(git rev-parse "refs/tags/${BUN_TAG}^{commit}")"
+ACTUAL_BUN_COMMIT="$(git rev-parse HEAD)"
+if [ "$ACTUAL_BUN_COMMIT" != "$EXPECTED_BUN_COMMIT" ]; then
+  echo "ERROR: ${BUN_SRC} HEAD (${ACTUAL_BUN_COMMIT}) does not match ${BUN_TAG} (${EXPECTED_BUN_COMMIT})" >&2
+  exit 1
+fi
 export BUN_TOOLCHAIN_LLVM="$LLVM_DIR"
 export PATH="${LLVM_DIR}/bin:$PATH"
 

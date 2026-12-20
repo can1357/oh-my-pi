@@ -3,6 +3,7 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { COMPILED_EXTERNAL_DEPENDENCIES, compileCodingAgent } from "../packages/coding-agent/scripts/compile-binary";
+import { runCommand } from "../packages/coding-agent/scripts/run-command";
 
 interface BinaryTarget {
 	id: string;
@@ -97,18 +98,6 @@ function parseRequestedTargets(): Set<string> | null {
 
 function shouldAdhocSignDarwinBinary(target: BinaryTarget): boolean {
 	return target.platform === "darwin" && process.platform === "darwin";
-}
-
-async function runCommand(command: string[], cwd: string): Promise<void> {
-	const proc = Bun.spawn(command, {
-		cwd,
-		stdout: "inherit",
-		stderr: "inherit",
-	});
-	const exitCode = await proc.exited;
-	if (exitCode !== 0) {
-		throw new Error(`Command failed with exit code ${exitCode}: ${command.join(" ")}`);
-	}
 }
 
 async function buildBinary(target: BinaryTarget): Promise<void> {

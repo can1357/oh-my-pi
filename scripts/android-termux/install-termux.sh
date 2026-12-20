@@ -222,14 +222,12 @@ mkdir -p "$BIN_DIR" "$APP_DIR" "$RELEASES_DIR" "$LAUNCH_DIR" "$NATIVES_VERSION_D
 STAGE_BUN=""
 STAGE_NODE=""
 STAGE_RELEASE_DIR=""
-STAGE_RESTORE=""
 STAGE_OMP=""
 STAGE_CURRENT_LINK=""
 
 cleanup() {
   [ -n "$STAGE_BUN" ] && rm -f "$STAGE_BUN"
   [ -n "$STAGE_NODE" ] && rm -f "$STAGE_NODE"
-  [ -n "$STAGE_RESTORE" ] && rm -f "$STAGE_RESTORE"
   [ -n "$STAGE_OMP" ] && rm -f "$STAGE_OMP"
   [ -n "$STAGE_CURRENT_LINK" ] && rm -f "$STAGE_CURRENT_LINK"
   [ -n "$STAGE_RELEASE_DIR" ] && rm -rf "$STAGE_RELEASE_DIR"
@@ -295,16 +293,12 @@ BUNDLE_NATIVE_DIR="${STAGE_BUNDLE_DIR}/${NATIVE_DIR_REL}"
 mkdir -p "$BUNDLE_NATIVE_DIR"
 ln -sfn "$STAGE_NODE" "${BUNDLE_NATIVE_DIR}/pi_natives.android-arm64.node"
 
-echo "=== [4/6] Staging restore-cwd.js and launcher ==="
-STAGE_RESTORE="${APP_DIR}/.restore-cwd.js.tmp.$$"
-cat > "$STAGE_RESTORE" << 'EOF'
-if (process.env.OMP_LAUNCH_CWD) {
-  try {
-    process.chdir(process.env.OMP_LAUNCH_CWD);
-  } catch {}
-  delete process.env.OMP_LAUNCH_CWD;
-}
-EOF
+echo "=== [4/6] Staging launcher (using packaged launch-CWD preload) ==="
+PRELOAD_REL="packages/coding-agent/scripts/omp.js"
+if [ ! -f "${STAGE_BUNDLE_DIR}/${PRELOAD_REL}" ]; then
+  echo "ERROR: Could not locate canonical launch-CWD preload (${PRELOAD_REL}) inside unpacked bundle" >&2
+  exit 1
+fi
 
 STAGE_OMP="${BIN_DIR}/.omp.tmp.$$"
 cat > "$STAGE_OMP" << EOF
@@ -317,7 +311,7 @@ export PI_NATIVES_DIR="\${HOME}/.omp/natives"
 LAUNCH_DIR="\${OMP_DEV_LAUNCH_DIR:-\${HOME}/.omp/.dev-cwd}"
 [ -d "\$LAUNCH_DIR" ] || mkdir -p "\$LAUNCH_DIR"
 cd "\$LAUNCH_DIR"
-exec "\${HOME}/.local/bin/bun" --preload "\${HOME}/.omp/app/restore-cwd.js" "\${HOME}/.omp/app/current/${ENTRY_REL}" "\$@"
+exec "\${HOME}/.local/bin/bun" --preload "\${HOME}/.omp/app/current/${PRELOAD_REL}" "\${HOME}/.omp/app/current/${ENTRY_REL}" "\$@"
 EOF
 chmod 755 "$STAGE_OMP"
 
@@ -329,8 +323,8 @@ echo "=== [5/6] Running staged smoke tests before activation ==="
   export OMP_STAGE_NODE="$STAGE_NODE"
   cd "$LAUNCH_DIR"
   "$STAGE_BUN" --version
-  "$STAGE_BUN" --preload "$STAGE_RESTORE" "${STAGE_BUNDLE_DIR}/${ENTRY_REL}" --version
-  "$STAGE_BUN" --preload "$STAGE_RESTORE" "${STAGE_BUNDLE_DIR}/${ENTRY_REL}" bash -c 'echo "omp-shell OK on $(uname -m)"'
+  "$STAGE_BUN" --preload "${STAGE_BUNDLE_DIR}/${PRELOAD_REL}" "${STAGE_BUNDLE_DIR}/${ENTRY_REL}" --version
+  "$STAGE_BUN" --preload "${STAGE_BUNDLE_DIR}/${PRELOAD_REL}" "${STAGE_BUNDLE_DIR}/${ENTRY_REL}" bash -c 'echo "omp-shell OK on $(uname -m)"'
   "$STAGE_BUN" -e 'const m = require(process.env.OMP_STAGE_NODE); const n = Object.keys(m).length; if (n <= 0) { console.error("ERROR: staged native addon exported 0 symbols"); process.exit(1); } console.log("NAPI_EXPORTS=" + n);'
 )
 
@@ -343,9 +337,6 @@ ln -s "$STAGE_BUNDLE_DIR" "$STAGE_CURRENT_LINK"
 
 mv -f "$STAGE_NODE" "${NATIVES_VERSION_DIR}/pi_natives.android-arm64.node"
 STAGE_NODE=""
-
-mv -f "$STAGE_RESTORE" "${APP_DIR}/restore-cwd.js"
-STAGE_RESTORE=""
 
 mv -f "$STAGE_BUN" "${BIN_DIR}/bun"
 STAGE_BUN=""
