@@ -121,6 +121,8 @@ export const RENDERER_PRIORITY_ARGS: readonly string[] =
 	process.platform === "darwin" ? ["--disable-features=MacAllowBackgroundingRenderProcesses"] : [];
 
 const STEALTH_ACCEPT_LANGUAGE = "en-US,en";
+/** The language the stealth override claims first, which `Intl` must agree with. */
+const STEALTH_LOCALE = STEALTH_ACCEPT_LANGUAGE.split(",")[0]!;
 
 const USER_AGENT_TARGET_TIMEOUT_MS = 5_000;
 // Dedicated workers inherit their page's override; shared and service workers are targets of their own.
@@ -1449,6 +1451,30 @@ function wrapSession(session: CDPSession): PuppeteerCdpClient {
 	};
 }
 
+/**
+ * Pin the ICU locale (`Intl`, `toLocaleString`) of the renderer behind `session` to `locale`, and
+ * of every out-of-process frame that attaches under it, which the page's override does not reach.
+ * Chromium no longer derives it from `--lang` on every host, and the user-agent override's accept
+ * language never touches it.
+ */
+async function pinLocale(session: CDPSession, locale: string): Promise<void> {
+	session.on("Target.attachedToTarget", event => {
+		if (event.targetInfo.type !== "iframe") return;
+		const frame = session.connection()?.session(event.sessionId);
+		// Sent before Puppeteer resumes the paused frame, so its first script already sees the locale.
+		if (frame) void pinLocale(frame, locale);
+	});
+	try {
+		await session.send("Emulation.setLocaleOverride", { locale });
+	} catch (error) {
+		// Chromium allows one locale override per renderer process: a session that already pinned
+		// this renderer (another tab's, say) keeps it, which leaves the same locale in effect.
+		logger.debug("Failed to apply locale override", {
+			error: error instanceof Error ? error.message : String(error),
+		});
+	}
+}
+
 async function sendUserAgentOverride(client: PuppeteerCdpClient, override: UserAgentOverride): Promise<void> {
 	// This command redirects to Emulation in CDP; it does not require subscribing to Network events.
 	try {
@@ -1769,6 +1795,7 @@ const STEALTH_PROBE = `(() => {
 		plugins: navigator.plugins?.length ?? 0,
 		cores: navigator.hardwareConcurrency,
 		language: navigator.languages?.[0] ?? navigator.language,
+		locale: Intl.DateTimeFormat().resolvedOptions().locale,
 		h264: video.canPlayType('video/mp4; codecs="avc1.42E01E"'),
 		webdriver: navigator.webdriver,
 		focused: document.hasFocus(),
@@ -1787,6 +1814,8 @@ interface StealthProbe {
 	plugins: number;
 	cores: number;
 	language: string;
+	/** `Intl`'s default locale: the host's, whatever `navigator.languages` claims. */
+	locale: string;
 	h264: string;
 	webdriver: boolean;
 	focused: boolean;
@@ -1819,8 +1848,7 @@ function stealthScriptsFor(probe: StealthProbe, platform: string): readonly stri
 	if (probe.plugins === 0) scripts.push(stealthPluginsScript);
 	// A single-core report is the usual headless tell; the worker needs the same answer.
 	if (probe.cores > 0 && probe.cores < 4) scripts.push(stealthHardwareScript, stealthWorkerScript);
-	const language = STEALTH_ACCEPT_LANGUAGE.split(",")[0];
-	if (probe.language !== language) scripts.push(stealthLocaleScript, stealthWorkerScript);
+	if (probe.language !== STEALTH_LOCALE) scripts.push(stealthLocaleScript, stealthWorkerScript);
 	if (!probe.h264) scripts.push(stealthCodecsScript);
 	if (
 		probe.outerHeight <= probe.innerHeight ||
@@ -1847,6 +1875,12 @@ export interface StealthState {
 	stealthScripts?: readonly string[];
 	/** Bootstrap replayed into cross-origin (out-of-process) frames, which page-level injection misses. */
 	stealthSource?: string;
+	/**
+	 * Locale pinned through `Emulation.setLocaleOverride` so `Intl` agrees with the claimed
+	 * languages; `null` when the browser's own `Intl` locale already does. A tab's emulation
+	 * controller restores it when `tab.emulate({ locale: null })` clears a custom locale.
+	 */
+	locale?: string | null;
 }
 
 /** Apply stealth patches + UA override to a headless page. Idempotent within a tab. */
@@ -1860,8 +1894,16 @@ export async function applyStealthPatches(browser: Browser, page: Page, state: S
 	if (client) {
 		await sendUserAgentOverride(client, state.override);
 	}
-	state.stealthScripts ??= stealthScriptsFor(await probeStealth(page), state.override.platform);
-	const scripts = state.stealthScripts ?? [];
+	if (!state.stealthScripts || state.locale === undefined) {
+		const probe = await probeStealth(page);
+		state.stealthScripts ??= stealthScriptsFor(probe, state.override.platform);
+		// The host's ICU locale leaks through `Intl` beside the claimed `navigator.languages`.
+		state.locale ??= probe.locale && probe.locale !== STEALTH_LOCALE ? STEALTH_LOCALE : null;
+	}
+	// Through the page's own client, which `tab.emulate({ locale })` uses too: Chromium refuses a
+	// second session's locale override in the same renderer, but lets the owner replace it.
+	if (state.locale) await pinLocale(page.mainFrame().client, state.locale);
+	const scripts = state.stealthScripts;
 	state.stealthSource = scripts.length > 0 ? buildStealthInjectionScript(scripts) : undefined;
 	const targetState = {
 		browserSession: state.browserSession,
@@ -1870,7 +1912,6 @@ export async function applyStealthPatches(browser: Browser, page: Page, state: S
 	};
 	await configureUserAgentTargets(browser, targetState);
 	state.browserSession = targetState.browserSession;
-	state.stealthScripts ??= stealthScriptsFor(await probeStealth(page), state.override.platform);
 	// No patch needed means no bootstrap at all: every native the page can inspect stays native.
 	if (state.stealthScripts.length > 0) {
 		await page.evaluateOnNewDocument(buildStealthInjectionScript(state.stealthScripts));

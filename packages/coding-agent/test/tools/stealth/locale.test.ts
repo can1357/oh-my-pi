@@ -1,8 +1,10 @@
 import { describe, expect, it } from "bun:test";
+import { BrowserEmulationController } from "@oh-my-pi/pi-coding-agent/tools/browser/emulation";
 import {
 	applyStealthPatches,
 	buildStealthInjectionScriptForTest,
 	closeLaunchedBrowser,
+	type LaunchHeadlessResult,
 	launchHeadlessBrowser,
 	STEALTH_SCRIPTS,
 	type StealthState,
@@ -195,6 +197,22 @@ const fixture = browserFixture({
 
 const probe = (scripts: string) => fixture.probe<LocaleReport>(PROBE, [scripts]);
 
+/** Launches Chromium as a host whose locale is `locale` (Linux reads it from the environment). */
+async function launchUnderHostLocale(locale: string): Promise<LaunchHeadlessResult> {
+	const names = ["LC_ALL", "LANG"] as const;
+	const saved = names.map(name => process.env[name]);
+	for (const name of names) process.env[name] = locale;
+	try {
+		return await launchHeadlessBrowser({ headless: true, args: [...HOST_ARGS] });
+	} finally {
+		names.forEach((name, index) => {
+			const value = saved[index];
+			if (value === undefined) delete process.env[name];
+			else process.env[name] = value;
+		});
+	}
+}
+
 describe.skipIf(!fixture.available)("stealth locale patch", () => {
 	it("changes page locale without shadowing the navigator or altering other realms", async () => {
 		const native = await probe(CONTROL);
@@ -244,33 +262,71 @@ describe.skipIf(!fixture.available)("stealth locale patch", () => {
 		});
 	}, 30_000);
 
-	it("is redundant under the launcher override, which keeps the header and navigator in step", async () => {
-		const browser = await launchHeadlessBrowser({ headless: true, args: [...HOST_ARGS] });
+	it("is redundant under the launcher override, which keeps the header, navigator and Intl in step", async () => {
+		// Chromium takes its ICU locale from the host (the environment on Linux) and no longer from
+		// `--lang`, so launch under a French host: only the launcher's own override can pin `Intl`.
+		const browser = await launchUnderHostLocale("fr_FR.UTF-8");
 		try {
 			const state: StealthState = { browserSession: null, override: null };
 			const page = await browser.browser.newPage();
 			await applyStealthPatches(browser.browser, page, state);
 			await page.goto(fixture.url);
 			const first = (await page.evaluate(PROBE)) as LocaleReport;
+			// `localhost` is another site than the fixture's `127.0.0.1`: an out-of-process frame.
+			const crossUrl = fixture.url.replace("127.0.0.1", "localhost");
+			const pending = page.waitForFrame(frame => frame.url() === crossUrl);
+			await page.evaluate(
+				`document.body.append(Object.assign(document.createElement("iframe"), { src: ${JSON.stringify(crossUrl)} }))`,
+			);
+			const crossFrame = await pending;
+			expect(crossFrame.client).not.toBe(page.mainFrame().client);
+			expect(await crossFrame.evaluate("Intl.DateTimeFormat().resolvedOptions().locale")).toBe("en-US");
 			await page.reload();
 			const reloaded = (await page.evaluate(PROBE)) as LocaleReport;
 			const other = await browser.browser.newPage();
 			await other.goto(fixture.url);
 			const secondTab = (await other.evaluate(PROBE)) as LocaleReport;
 			await other.close();
+			// Every managed tab gets its own patches, as a tab worker applies them.
+			const managed = await browser.browser.newPage();
+			await applyStealthPatches(browser.browser, managed, { browserSession: null, override: null });
+			await managed.goto(fixture.url);
+			const managedTab = (await managed.evaluate(PROBE)) as LocaleReport;
+			await managed.close();
 
 			// `Network.setUserAgentOverride` already moved `navigator.language` before the selection
 			// probe ran, so modern Chromium never selects the locale patch for this browser.
 			expect(state.stealthScripts ?? []).not.toContain(STEALTH_SCRIPTS.locale);
 
-			for (const report of [first, reloaded, secondTab]) {
+			for (const report of [first, reloaded, secondTab, managedTab]) {
 				expect(report.language).toBe("en-US");
 				expect(report.languages).toEqual(CLAIMED_LANGUAGES);
 				// Whatever the host's accept language was, the header the server saw carries the
 				// same list the page reports, and a reload or a second tab does not desync them.
 				expect(report.headerLanguages).toEqual(report.languages);
-				expect(report.intl.dateTimeLocale).toBe("en-US");
 			}
+			for (const report of [first, reloaded, managedTab]) {
+				expect(report.intl).toMatchObject({ dateTimeLocale: "en-US", numberLocale: "en-US", number: "1,234.5" });
+			}
+		} finally {
+			await closeLaunchedBrowser(browser);
+		}
+	}, 60_000);
+
+	it("restores the pinned locale when a tab clears its emulated one", async () => {
+		const browser = await launchUnderHostLocale("fr_FR.UTF-8");
+		try {
+			const state: StealthState = { browserSession: null, override: null };
+			const page = await browser.browser.newPage();
+			await applyStealthPatches(browser.browser, page, state);
+			await page.goto(fixture.url);
+			const emulation = new BrowserEmulationController(page, {}, {}, "", state.locale ?? undefined);
+			const locale = "Intl.DateTimeFormat().resolvedOptions().locale";
+
+			await emulation.emulate({ locale: "de-DE" });
+			expect(await page.evaluate(locale)).toBe("de-DE");
+			await emulation.emulate({ locale: null });
+			expect(await page.evaluate(locale)).toBe("en-US");
 		} finally {
 			await closeLaunchedBrowser(browser);
 		}
