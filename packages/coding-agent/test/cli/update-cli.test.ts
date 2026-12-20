@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
+import { $ } from "bun";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -165,6 +166,7 @@ describe("runUpdateCommand version source", () => {
 		["installs/oh-my-pi/latest", "oh-my-pi"],
 		["installs/github-can1357-oh-my-pi/latest", "github:can1357/oh-my-pi"],
 		["shims", "oh-my-pi"],
+		["shims", "github:can1357/oh-my-pi"],
 	])("updates %s/omp through mise using %s", async (dir, tool) => {
 		const root = await isolatePath();
 		const bin = path.join(root, dir);
@@ -178,7 +180,7 @@ describe("runUpdateCommand version source", () => {
 case "$*" in
 	"bin-paths oh-my-pi") echo "${root}/installs/oh-my-pi/latest" ;;
 	"bin-paths github:can1357/oh-my-pi") echo "${root}/installs/github-can1357-oh-my-pi/latest" ;;
-	"which omp --plugin") echo oh-my-pi ;;
+	"which omp --plugin") echo "${dir === "shims" ? tool : "oh-my-pi"}" ;;
 	"upgrade --help") echo --before ;;
 	"upgrade ${tool} --bump --before 0s") ;;
 	"install --force ${tool}@999.0.0") printf '#!/bin/sh\\necho omp/999.0.0\\n' > "${omp}" ;;
@@ -195,6 +197,7 @@ esac
 		const outcome = await runUpdateCommand({ force: true, check: false });
 
 		expect(outcome).toEqual({ kind: "installed", version: "999.0.0" });
+		expect((await $`${omp} --version`.quiet()).text().trim()).toBe("omp/999.0.0");
 		expect(requests.some(request => request.url.startsWith("https://build.test/"))).toBe(false);
 	});
 });
