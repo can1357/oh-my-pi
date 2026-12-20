@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed SubQ encrypted reasoning traces repeated on two reasoning fields being stored twice or shown as thinking text, and long traces taking quadratic time to stream ([#23108](https://github.com/can1357/oh-my-pi/pull/23108) by [@RONNCC](https://github.com/RONNCC)).
+
 ## [19.8.5] - 2026-12-20
 
 ### Changed

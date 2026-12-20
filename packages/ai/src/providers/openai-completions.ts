@@ -21,6 +21,7 @@ import {
 	type ReasoningField,
 	reasoningDetailsWithoutThinkingText,
 	signatureReasoningField,
+	encryptedReasoningTraces,
 	isEncryptedReasoningTrace,
 	isEncryptedReasoningTracePrefix,
 } from "../utils/reasoning-source";
@@ -1374,16 +1375,38 @@ const streamOpenAICompletionsOnce = (
 			// plain reasoning fields but are opaque ciphertext, not thinking
 			// text. Hold deltas while they can still be a trace so no fragment
 			// renders; a held trace becomes a `redactedThinking` block (the
-			// encoder replays its data), and held plain text flushes as
-			// thinking the moment it stops matching.
-			let heldEncryptedReasoning: string | undefined;
-			let heldEncryptedReasoningField: ReasoningField | undefined;
+			// encoder replays its data). A hold that stops matching replays the
+			// raw pushes it absorbed, so the thinking stream ends up exactly as it
+			// would have without the hold. `heldReasoning` merges the pushes with
+			// the same mirror reconciliation as `thinkingStream`, so a host that
+			// repeats the trace on two reasoning fields yields it once.
+			let heldPushes: Array<readonly [ReasoningField, string]> = [];
+			let heldReasoningBlock: ThinkingContent = { type: "thinking", thinking: "" };
+			let heldAdded = "";
+			// Set once the `rt1.<digits>.` header is complete; later deltas need
+			// only the base64 check, so a long trace is not rescanned per delta.
+			let heldHeaderDone = false;
+			const traceHeader = /^rt1\.\d+\./;
+			const traceBody = /^[A-Za-z0-9+/=]*$/;
+			const newHeldReasoning = (): StreamingReasoning =>
+				new StreamingReasoning(text => {
+					heldReasoningBlock.thinking += text;
+					heldAdded += text;
+					return heldReasoningBlock;
+				});
+			let heldReasoning = newHeldReasoning();
+			const clearHeldEncryptedReasoning = (): void => {
+				heldPushes = [];
+				heldReasoningBlock = { type: "thinking", thinking: "" };
+				heldAdded = "";
+				heldHeaderDone = false;
+				heldReasoning = newHeldReasoning();
+			};
 			const flushHeldEncryptedReasoning = (): void => {
-				const held = heldEncryptedReasoning;
-				const field = heldEncryptedReasoningField;
-				if (held === undefined || field === undefined) return;
-				heldEncryptedReasoning = undefined;
-				heldEncryptedReasoningField = undefined;
+				if (heldPushes.length === 0) return;
+				const pushes = heldPushes;
+				const held = heldReasoningBlock.thinking;
+				clearHeldEncryptedReasoning();
 				if (isEncryptedReasoningTrace(held)) {
 					thinkingStream.boundary();
 					if (currentBlock?.type !== "toolCall") finishCurrentBlock(currentBlock);
@@ -1391,7 +1414,7 @@ const streamOpenAICompletionsOnce = (
 					output.content.push({ type: "redactedThinking", data: held });
 					return;
 				}
-				thinkingStream.push(field, held);
+				for (const [field, delta] of pushes) thinkingStream.push(field, delta);
 			};
 			const pushReasoningField = (field: ReasoningField, delta: string): void => {
 				if (explicitReasoningDeltasMayBeCumulative || !encryptedReasoningTrace) {
@@ -1399,16 +1422,18 @@ const streamOpenAICompletionsOnce = (
 					thinkingStream.push(field, delta);
 					return;
 				}
-				const next = (heldEncryptedReasoning ?? "") + delta;
-				if (isEncryptedReasoningTracePrefix(next)) {
-					if (!firstTokenTime) firstTokenTime = performance.now();
-					heldEncryptedReasoning = next;
-					heldEncryptedReasoningField = field;
+				heldPushes.push([field, delta]);
+				heldAdded = "";
+				heldReasoning.push(field, delta);
+				const stillTrace = heldHeaderDone
+					? traceBody.test(heldAdded)
+					: isEncryptedReasoningTracePrefix(heldReasoningBlock.thinking);
+				if (!stillTrace) {
+					flushHeldEncryptedReasoning();
 					return;
 				}
-				heldEncryptedReasoning = undefined;
-				heldEncryptedReasoningField = undefined;
-				thinkingStream.push(field, next);
+				heldHeaderDone ||= traceHeader.test(heldReasoningBlock.thinking);
+				if (!firstTokenTime) firstTokenTime = performance.now();
 			};
 
 			const appendProcessedText = (processedText: string): void => {
@@ -1985,7 +2010,7 @@ const streamOpenAICompletionsOnce = (
 			if (
 				streamFinishedAt === undefined &&
 				!sawDoneSentinel &&
-				(output.content.length > 0 || heldEncryptedReasoning !== undefined)
+				(output.content.length > 0 || heldPushes.length > 0)
 			) {
 				throw new AIError.ProviderResponseError(
 					"OpenAI completions stream closed before a finish_reason was received",
@@ -3036,12 +3061,10 @@ export function convertMessages(
 			// endpoint decrypts them back into its prompt. They are stored as
 			// redacted thinking, never as visible thinking text, and are
 			// excluded from LiteLLM `thinking_blocks` above.
-			const encryptedReasoningTraces = msg.content.flatMap(block =>
-				block.type === "redactedThinking" && isEncryptedReasoningTrace(block.data) ? [block.data] : [],
-			);
-			if (compat.encryptedReasoningTrace && encryptedReasoningTraces.length > 0) {
+			const traces = encryptedReasoningTraces(msg.content);
+			if (compat.encryptedReasoningTrace && traces.length > 0) {
 				const reasoningField = compat.reasoningContentField ?? "reasoning_content";
-				if (!assistantMsg[reasoningField]) assistantMsg[reasoningField] = encryptedReasoningTraces.join("\n");
+				if (!assistantMsg[reasoningField]) assistantMsg[reasoningField] = traces.join("\n");
 			}
 
 			const toolCalls = msg.content.filter(b => b.type === "toolCall") as ToolCall[];

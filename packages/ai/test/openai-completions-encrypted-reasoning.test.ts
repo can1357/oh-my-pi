@@ -153,3 +153,60 @@ it("reports a truncated trace-only stream as incomplete instead of completing", 
 	expect(result.stopReason).toBe("error");
 	expect(result.errorMessage).toContain("finish_reason");
 });
+
+// Hosts that mirror one reasoning stream on two fields must yield the trace once.
+it("stores a trace mirrored on two reasoning fields once", async () => {
+	const { result } = await scriptedChat(model, { reasoning: "low" }, [
+		{ reasoning: "rt1.0.QUJD", reasoning_content: "rt1.0.QUJD" },
+		{ reasoning: "REVGRw==", reasoning_content: "REVGRw==" },
+		{ content: "done" },
+	]);
+	expect(result.content).toEqual([
+		{ type: "redactedThinking", data: trace },
+		{ type: "text", text: "done" },
+	]);
+});
+
+it("stores a trace once when a mirror field catches up in a later frame", async () => {
+	const { result } = await scriptedChat(model, { reasoning: "low" }, [
+		{ reasoning: "rt1.0.QUJD" },
+		{ reasoning: "REVGRw==" },
+		{ reasoning_content: trace },
+		{ content: "done" },
+	]);
+	expect(result.content).toEqual([
+		{ type: "redactedThinking", data: trace },
+		{ type: "text", text: "done" },
+	]);
+});
+
+it("renders mirrored plain reasoning once after a held prefix turns out not to be a trace", async () => {
+	const { result } = await scriptedChat(model, { reasoning: "low" }, [
+		{ reasoning: "rt", reasoning_content: "rt" },
+		{ reasoning: "1.5 hours", reasoning_content: "1.5 hours" },
+		{ content: "90" },
+	]);
+	const thinking = result.content.filter(block => block.type === "thinking");
+	expect(thinking).toHaveLength(1);
+	expect(thinking[0]).toMatchObject({ thinking: "rt1.5 hours" });
+});
+
+it("applies the trace policy to any host that opts in through compat", async () => {
+	const optedIn = testModel({
+		id: "savant-proxy",
+		api: "openai-completions",
+		provider: "other",
+		baseUrl: "https://other.example/v1",
+		reasoning: true,
+		compat: { reasoningContentField: "reasoning", encryptedReasoningTrace: true },
+	});
+	const { result } = await scriptedChat(optedIn, { reasoning: "low" }, [
+		{ reasoning: "rt1.0.QUJD" },
+		{ reasoning: "REVGRw==" },
+		{ content: "done" },
+	]);
+	expect(result.content).toEqual([
+		{ type: "redactedThinking", data: trace },
+		{ type: "text", text: "done" },
+	]);
+});

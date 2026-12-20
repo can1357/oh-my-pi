@@ -72,6 +72,13 @@ export function isEncryptedReasoningTracePrefix(text: string): boolean {
 	return text === "" || text === "r" || text === "rt" || ENCRYPTED_REASONING_TRACE_PREFIX.test(text);
 }
 
+/** The encrypted traces among `content`'s redacted blocks, in order. */
+export function encryptedReasoningTraces(content: AssistantMessage["content"]): string[] {
+	return content.flatMap(block =>
+		block.type === "redactedThinking" && isEncryptedReasoningTrace(block.data) ? [block.data] : [],
+	);
+}
+
 /** Whether `signature` names the thinking text's source rather than signing it. */
 export function isReasoningSourceSignature(signature: string): boolean {
 	return isReasoningField(signature) || signature === MISTRAL_CONTENT_PARTS_SIGNATURE;
