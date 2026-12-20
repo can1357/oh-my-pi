@@ -136,6 +136,13 @@ export type AgentBeforeModelCall = (
 	signal?: AbortSignal,
 ) => AgentPreModelCallResult | void | Promise<AgentPreModelCallResult | void>;
 
+/** Inputs not yet journaled and a way to settle routing before rewriting the live request. */
+export interface AgentRequestBoundary {
+	readonly inputs: readonly AgentMessage[];
+	/** Select this call's account once. Does not expose credentials to the hook. */
+	selectAccount(): Promise<void>;
+}
+
 /** The tool-call shape a {@link SoftToolRequirement} inspects. */
 export type SoftToolCall = { name: string; arguments?: Record<string, unknown> };
 
@@ -543,7 +550,11 @@ export interface AgentLoopConfig extends SimpleStreamOptions, AgentToolCallingOp
 	 * Mutate the agent context here; use `beforeModelCall` to inspect the
 	 * provider-bound context.
 	 */
-	syncContextBeforeModelCall?: (context: AgentContext, signal?: AbortSignal) => void | Promise<void>;
+	syncContextBeforeModelCall?: (
+		context: AgentContext,
+		signal?: AbortSignal,
+		request?: AgentRequestBoundary,
+	) => void | Promise<void>;
 
 	/**
 	 * Asked after the complete provider context has been built, including

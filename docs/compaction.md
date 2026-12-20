@@ -159,6 +159,26 @@ The automatic paths are intentionally different:
    - Uses `reason: "idle"` and does not auto-continue afterward.
    - Methods that do not need a warm prefix (`spotlight`, `shake`, `smolscan`, `snapcompact`) run before a returning user's next submission, not on the timer. Switching models also checks these methods at the next user submission without waiting for the idle timeout, so a switch onto a model whose window cannot hold the context lands at once and compacts there, then falls through to the threshold pass if the context still does not fit. The idle threshold still applies, except that a switched submission the target's own threshold pass would compact runs from that lower trigger: that pass compacts anyway, and prefix-free methods suit the cold target better. Switching back before submitting cancels the switch trigger. A submission sent while the agent is still running counts too: the pass runs before the queued message goes out, at the next turn boundary or after an interrupt.
 
+### Choosing when to compact a cold request
+
+In **Settings → Context → Compaction**, the idle threshold is the minimum history worth rewriting. It is independent of the ordinary compaction threshold. For example:
+
+```yaml
+compaction:
+  idleThresholdTokens: 100000
+  idleOnAccountChange: true
+  idleAccountMethodOrder: [snapcompact, spotlight, shake]
+  idleBeforeRequest: true
+  idleCacheTtlSeconds:
+    openai-codex: 3600
+  handoffAboveTokens: 120000
+```
+
+- **Account change** compares the last serving OAuth account on this branch with the selected account, including its organization and project. A known change overrides a warm indicator even on a persistent provider. No previous account means no switch. The account order is independent of the ordinary idle order; only methods that can work without a warm prefix are eligible.
+- **Before each request** extends the check to tool loops, queued work and subagents, including headless sessions. It does not start a timer. A routine tool call does not trigger the user idle-timeout fallback. A retry internal to a provider transport cannot rewrite a request already in flight.
+- **Cache TTL** is a per-provider estimate in seconds, not a guarantee of a cache hit. For example, `openai-codex: 3600` makes a persistent Codex entry eligible after an hour. Omit the provider to keep its normal behavior. A reported refresh miss can trigger a pass sooner.
+- **Handoff cutoff** is a separate upper limit on the context left by automatic threshold or idle reduction. Above it, try a fresh handoff once rather than repeatedly carrying a large archive forward. This can cost a summarization request. The resulting context starts from the handoff and a safe recent tail; the session ID and transcript remain intact. A failed handoff is not a guarantee of reaching the limit. Set `0` to disable escalation.
+
 ### Payload-rejection guard
 
 HTTP 413 / payload rejections are not automatically treated as token overflow. A known window with at least 10% locally estimated headroom and provider input usage within that window, or explicit image-limit evidence without usage-backed overflow, blocks automatic continuation and emits a payload-budget warning rather than promoting or compacting.
@@ -576,6 +596,9 @@ Defined in `packages/coding-agent/src/session/context-settings.ts`:
 - `compaction.idleEnabled` = `true`
 - `compaction.idleThresholdTokens` = `200000`
 - `compaction.idleTimeoutSeconds` = `300` (fallback unless a confirmed 1h prompt-cache entry sets the timing)
+- `compaction.idleOnAccountChange` = `false`; `compaction.idleAccountMethodOrder` = `["snapcompact", "spotlight", "shake"]`
+- `compaction.idleBeforeRequest` = `false`; `compaction.idleCacheTtlSeconds` = `{}`
+- `compaction.handoffAboveTokens` = `0` (disabled)
 - `compaction.supersedeReads` = `true`
 - `compaction.dropUseless` = `true`
 - `snapcompact.systemPrompt` = `"none"` (`"agents-md"` and `"all"` opt into transient system-prompt imaging)

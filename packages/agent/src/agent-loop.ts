@@ -5,6 +5,8 @@
 import {
 	type AssistantMessage,
 	type AssistantMessageEvent,
+	type ApiKey,
+	type ServiceTier,
 	type ApiKeyResolution,
 	type AudioContent,
 	type ComputerAction,
@@ -1578,9 +1580,18 @@ async function runLoopBody(
 							: turnMessages,
 					);
 				};
+				let selected: SelectedAccount | undefined;
 				try {
 					if (config.syncContextBeforeModelCall) {
-						await config.syncContextBeforeModelCall(currentContext, signal);
+						await config.syncContextBeforeModelCall(currentContext, signal, {
+							inputs: turnMessages,
+							async selectAccount() {
+								const model = config.getModel?.() ?? config.model;
+								const tier = config.getServiceTier ? config.getServiceTier(model) : config.serviceTier;
+								if (selected?.model === model && selected.tier === tier) return;
+								selected = { model, tier, key: await selectRequestKey(config, model, tier, signal) };
+							},
+						});
 					}
 					prep.laps.lap("syncContextMs");
 					if (signal?.aborted && (await endAbortedBeforeModel(turnMessages, turnOpen))) return;
@@ -1613,6 +1624,7 @@ async function runLoopBody(
 					}
 
 					preparedProviderCall = await prepareProviderCall(currentContext, config, signal, prep.laps);
+					preparedProviderCall.selected = selected;
 					if (signal?.aborted && (await endAbortedBeforeModel(turnMessages, turnOpen))) return;
 					preparedProviderCall.liveSteering = openLiveSteering(config, signal, preparedProviderCall);
 					gateResult = (await config.beforeModelCall?.(preparedProviderCall.context, signal)) || undefined;
@@ -2145,8 +2157,34 @@ async function emitHarmonyAudit(
 	);
 }
 
+interface SelectedAccount {
+	model: Model;
+	tier: ServiceTier | undefined;
+	key: ApiKey | undefined;
+}
+
+/** Seed only this call. A later provider retry still goes through the normal resolver. */
+async function selectRequestKey(
+	config: AgentLoopConfig,
+	model: Model,
+	tier: ServiceTier | undefined,
+	signal: AbortSignal | undefined,
+): Promise<ApiKey | undefined> {
+	const key = withRequestServiceTier(
+		(config.getApiKey ? await config.getApiKey(model) : undefined) ?? config.apiKey,
+		tier,
+	);
+	if (!isApiKeyResolver(key)) return key;
+	let credential: ApiKeyResolution;
+	const bearer = await resolveApiKeyOnce(key, signal, resolved => {
+		credential = resolved;
+	});
+	return seedApiKeyResolver(credential ?? bearer, key);
+}
+
 interface PreparedProviderCall {
 	model: Model;
+	selected?: SelectedAccount;
 	context: Context;
 	promptToolWireTools: Context["tools"];
 	ownedDialect: Dialect | undefined;
@@ -2381,19 +2419,13 @@ async function streamAssistantResponse(
 			: providerAbortSignals.length === 1
 				? providerAbortSignals[0]!
 				: AbortSignal.any(providerAbortSignals);
-	// The credential is chosen for the tier this request will ask for.
-	const requestApiKey = withRequestServiceTier(
-		(config.getApiKey ? await config.getApiKey(model) : undefined) ?? config.apiKey,
-		effectiveServiceTier,
-	);
-	let resolvedCredential: ApiKeyResolution;
-	const resolvedApiKey = await resolveApiKeyOnce(requestApiKey, finalRequestSignal, resolved => {
-		resolvedCredential = resolved;
-	});
+	const selected = providerCall.selected;
+	providerCall.selected = undefined;
+	const apiKey =
+		selected?.model === model && selected.tier === effectiveServiceTier
+			? selected.key
+			: await selectRequestKey(config, model, effectiveServiceTier, finalRequestSignal);
 	providerCall.laps?.lap("apiKeyMs");
-	const apiKey = isApiKeyResolver(requestApiKey)
-		? seedApiKeyResolver(resolvedCredential ?? resolvedApiKey, requestApiKey)
-		: requestApiKey;
 
 	// Re-resolve metadata after credential selection so the per-request value
 	// reflects the credential actually used, not the snapshot from AgentLoopConfig construction.

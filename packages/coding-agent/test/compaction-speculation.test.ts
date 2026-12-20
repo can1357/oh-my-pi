@@ -1,4 +1,5 @@
 import { asGlobalFetch } from "./helpers/fetch-mock";
+import { archiveResult } from "./helpers/t-agent-session-6";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, type Mock, vi } from "bun:test";
 import { Agent, type AgentMessage } from "@oh-my-pi/pi-agent-core";
 import * as compactionModule from "@oh-my-pi/pi-agent-core/compaction";
@@ -19,6 +20,7 @@ import * as snapcompactModule from "@oh-my-pi/snapcompact";
 import {
 	cfgCompaction,
 	cfgCompactionAsyncEnabled,
+	cfgCompactionHandoffAboveTokens,
 	cfgCompactionKeepRecentTokens,
 	cfgCompactionMethodOrder,
 	cfgCompactionRemoteEndpoint,
@@ -87,6 +89,8 @@ describe("async speculative compaction", () => {
 			| "convertToLlmForSideRequest"
 			| "persistTurnMessagesForMidRunCompaction"
 			| "generateHandoffDocument"
+			| "shake"
+			| "isSpotlightCompactionAvailable"
 			| "extensionRunner"
 		>
 	>;
@@ -887,6 +891,159 @@ describe("async speculative compaction", () => {
 		await maintenance.speculationCompletion();
 		expect(endpointCalls()).toBe(2);
 		expect(generateHandoffDocument).not.toHaveBeenCalled();
+	});
+
+	describe("fresh automatic handoff", () => {
+		it("replaces an oversized idle archive in one commit without replaying its frames or splitting a tool group", async () => {
+			sessionManager.appendMessage(userMessage("recent context ".repeat(1_000)));
+			const callId = sessionManager.appendMessage({
+				...assistantMessage("", model),
+				content: [{ type: "toolCall", id: "read-1", name: "read", arguments: {} }],
+				stopReason: "toolUse",
+			});
+			sessionManager.appendMessage({
+				role: "toolResult",
+				toolCallId: "read-1",
+				toolName: "read",
+				content: [{ type: "text", text: "current result" }],
+				isError: false,
+				timestamp: Date.now(),
+			});
+			const generateHandoffDocument = vi.fn(async () => "## Goal\nFinish the read.");
+			maintenance = createMaintenance({ generateHandoffDocument });
+			cfgCompactionKeepRecentTokens.override(maintenanceSettings, 5_000);
+			cfgCompactionHandoffAboveTokens.override(maintenanceSettings, 1_000);
+			const archive = vi
+				.spyOn(snapcompactModule, "compact")
+				.mockImplementation(async preparation => archiveResult(preparation.firstKeptEntryId, 1));
+			const soft = stubCompact();
+
+			await maintenance.runAutoCompaction("idle", false, {
+				methodsOverride: ["snapcompact", "soft"],
+				idleTrigger: "cold-resume",
+				triggerContextTokens: THRESHOLD,
+			});
+
+			expect(archive).toHaveBeenCalledTimes(1);
+			expect(soft).not.toHaveBeenCalled();
+			expect(generateHandoffDocument).toHaveBeenCalledTimes(1);
+			expect(compactions()).toMatchObject([
+				{
+					method: "handoff",
+					firstKeptEntryId: callId,
+					idle: { trigger: "cold-resume", fallbackFrom: "snapcompact" },
+				},
+			]);
+			expect(agent.state.messages.map(message => message.role)).toEqual([
+				"compactionSummary",
+				"assistant",
+				"toolResult",
+			]);
+			expect(lastCompaction()?.preserveData).toBeUndefined();
+			expect(lastCompaction()?.tokensAfter).toBeLessThan(1_000);
+		});
+
+		it("counts the pending prompt against an armed result, not just the stored summary", async () => {
+			const generateHandoffDocument = vi.fn(async () => "## Goal\nContinue.");
+			maintenance = createMaintenance({ generateHandoffDocument });
+			const soft = stubCompact(() => ({ summary: "medium ".repeat(800) }));
+			await arm();
+			cfgCompactionHandoffAboveTokens.override(maintenanceSettings, 2_000);
+			await runThreshold(THRESHOLD, 1_800);
+
+			expect(soft).toHaveBeenCalledTimes(1);
+			expect(generateHandoffDocument).toHaveBeenCalledTimes(1);
+			expect(compactions()).toMatchObject([{ method: "handoff" }]);
+		});
+
+		it.each(["failed", "larger"])("keeps the reducing summary when the fresh handoff is %s", async outcome => {
+			const generateHandoffDocument = vi.fn(async () => {
+				if (outcome === "failed") throw new Error("provider unavailable");
+				return `## Goal\n${"much longer ".repeat(2_000)}`;
+			});
+			maintenance = createMaintenance({ methodOrder: ["soft", "handoff"], generateHandoffDocument });
+			cfgCompactionHandoffAboveTokens.override(maintenanceSettings, 500);
+			const summary = "useful ".repeat(1_000);
+			stubCompact(() => ({ summary }));
+
+			await runThreshold();
+
+			expect(generateHandoffDocument).toHaveBeenCalledTimes(1);
+			expect(compactions()).toMatchObject([{ method: "soft", summary }]);
+		});
+
+		it("uses handoff after the last configured method fails, without retrying an empty document", async () => {
+			const generateHandoffDocument = vi.fn(async () => undefined);
+			maintenance = createMaintenance({ methodOrder: ["snapcompact"], generateHandoffDocument });
+			cfgCompactionHandoffAboveTokens.override(maintenanceSettings, 1_000);
+			vi.spyOn(snapcompactModule, "compact").mockRejectedValue(new Error("render failed"));
+
+			const result = await runThreshold();
+
+			expect(generateHandoffDocument).toHaveBeenCalledTimes(1);
+			expect(compactions()).toHaveLength(0);
+			expect(result.automaticContinuationBlocked).toBe(true);
+		});
+
+		it("does not try an earlier failed handoff again when its fallback is still large", async () => {
+			const generateHandoffDocument = vi.fn(async () => undefined);
+			maintenance = createMaintenance({ methodOrder: ["handoff", "soft"], generateHandoffDocument });
+			cfgCompactionHandoffAboveTokens.override(maintenanceSettings, 500);
+			stubCompact(() => ({ summary: "partial ".repeat(1_000) }));
+
+			await runThreshold();
+
+			expect(generateHandoffDocument).toHaveBeenCalledTimes(1);
+			expect(compactions()).toMatchObject([{ method: "soft" }]);
+		});
+
+		it("debits both inline trims and accepts exactly the cutoff without paying for a summary", async () => {
+			// The billed trigger includes opaque reasoning. The rebuilt transcript alone fits the cutoff.
+			sessionManager = SessionManager.inMemory();
+			sessionManager.appendMessage(userMessage("continue"));
+			sessionManager.appendMessage(assistantMessage("working", model));
+			const generateHandoffDocument = vi.fn(async () => "## Goal\nContinue.");
+			maintenance = createMaintenance({
+				methodOrder: ["shake", "spotlight", "soft"],
+				generateHandoffDocument,
+				isSpotlightCompactionAvailable: () => true,
+				shake: async (mode, options) => ({
+					mode,
+					toolResultsDropped: 1,
+					blocksDropped: 0,
+					usedSpotlight: options?.useSpotlight,
+					tokensFreed: options?.useSpotlight ? 5_000 : 10_000,
+				}),
+			});
+			cfgCompactionHandoffAboveTokens.override(maintenanceSettings, 45_000);
+			const soft = stubCompact();
+
+			const result = await runThreshold(55_000);
+
+			expect(result.historyRewritten).toBe(true);
+			expect(generateHandoffDocument).not.toHaveBeenCalled();
+			expect(soft).not.toHaveBeenCalled();
+		});
+
+		it("goes straight from an insufficient idle shake to handoff and retains the trim on failure", async () => {
+			const generateHandoffDocument = vi.fn(async () => undefined);
+			maintenance = createMaintenance({
+				generateHandoffDocument,
+				shake: async mode => ({ mode, toolResultsDropped: 1, blocksDropped: 0, tokensFreed: 5_000 }),
+			});
+			cfgCompactionHandoffAboveTokens.override(maintenanceSettings, 40_000);
+			const soft = stubCompact();
+
+			const result = await maintenance.runAutoCompaction("idle", false, {
+				methodsOverride: ["shake", "soft"],
+				triggerContextTokens: THRESHOLD,
+			});
+
+			expect(result.historyRewritten).toBe(true);
+			expect(generateHandoffDocument).toHaveBeenCalledTimes(1);
+			expect(soft).not.toHaveBeenCalled();
+			expect(compactions()).toHaveLength(0);
+		});
 	});
 
 	describe("handoff speculation", () => {

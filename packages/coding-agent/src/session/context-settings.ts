@@ -1,3 +1,4 @@
+import { isRecord } from "@oh-my-pi/pi-utils";
 import {
 	type AgentCompactionThresholdOverride,
 	validateModelCompactionThresholds,
@@ -6,11 +7,14 @@ import { combine, register, type SettingValueOf } from "../config/registry";
 import {
 	COMPACTION_METHOD_CHOICES,
 	DEFAULT_COMPACTION_METHOD_ORDER,
+	DEFAULT_IDLE_ACCOUNT_METHOD_ORDER,
 	DEFAULT_IDLE_COMPACTION_METHOD_ORDER,
+	requiresWarmPrefix,
 } from "./compaction/registry";
 import { SHAPE_VARIANT_NAMES } from "@oh-my-pi/snapcompact";
 
 const EMPTY_STRING_ARRAY: string[] = [];
+const EMPTY_NUMBER_RECORD: Record<string, number> = {};
 const EMPTY_MODEL_COMPACTION_THRESHOLDS: Record<string, AgentCompactionThresholdOverride> = {};
 
 export const cfgWorkspaceAdditionalDirectories = register({
@@ -247,6 +251,36 @@ export const cfgCompactionModelThresholdsEnabled = register({
 	default: true,
 });
 
+export const cfgCompactionHandoffAboveTokens = register({
+	id: "compaction.handoffAboveTokens",
+	type: "number",
+	default: 0,
+	validate: raw => {
+		if (raw !== undefined && (typeof raw !== "number" || !Number.isSafeInteger(raw) || raw < 0))
+			throw new Error("compaction.handoffAboveTokens must be a non-negative integer");
+	},
+	ui: {
+		tab: "context",
+		group: "Compaction",
+		label: "Fresh Handoff Above",
+		description:
+			"Start a fresh context with a handoff if automatic compaction leaves more than this many tokens; 0 disables the handoff",
+		options: [
+			{ value: "0", label: "Off" },
+			{ value: "64000", label: "64K tokens" },
+			{ value: "80000", label: "80K tokens" },
+			{ value: "96000", label: "96K tokens" },
+			{ value: "100000", label: "100K tokens" },
+			{ value: "120000", label: "120K tokens" },
+			{ value: "128000", label: "128K tokens" },
+			{ value: "150000", label: "150K tokens" },
+			{ value: "200000", label: "200K tokens" },
+			{ value: "300000", label: "300K tokens" },
+			{ value: "500000", label: "500K tokens" },
+		],
+	},
+});
+
 export const cfgCompactionHandoffSaveToDisk = register({
 	id: "compaction.handoffSaveToDisk",
 	type: "boolean",
@@ -376,6 +410,70 @@ export const cfgCompactionIdleMethodOrder = register({
 	},
 });
 
+export const cfgCompactionIdleOnAccountChange = register({
+	id: "compaction.idleOnAccountChange",
+	type: "boolean",
+	default: false,
+	ui: {
+		tab: "context",
+		group: "Compaction",
+		label: "Compact on Account Change",
+		description:
+			"Run idle compaction when the active account changes, even if the previous account's prompt cache is warm",
+	},
+});
+
+export const cfgCompactionIdleAccountMethodOrder = register({
+	id: "compaction.idleAccountMethodOrder",
+	type: "array",
+	default: [...DEFAULT_IDLE_ACCOUNT_METHOD_ORDER],
+	ui: {
+		tab: "context",
+		group: "Compaction",
+		label: "Account Change Method Order",
+		description: "Methods to try after an account switch, in order. Only methods that need no warm prefix can run.",
+		options: COMPACTION_METHOD_CHOICES.filter(choice => !requiresWarmPrefix(choice.value)),
+		ordered: true,
+	},
+});
+
+export const cfgCompactionIdleBeforeRequest = register({
+	id: "compaction.idleBeforeRequest",
+	type: "boolean",
+	default: false,
+	ui: {
+		tab: "context",
+		group: "Compaction",
+		label: "Check Cache Before Each Request",
+		description:
+			"Also check for cache expiry, missed refreshes and enabled account changes between tool calls, without waiting for a user turn",
+	},
+});
+
+export const cfgCompactionIdleCacheTtlSeconds = register({
+	id: "compaction.idleCacheTtlSeconds",
+	type: "record",
+	default: EMPTY_NUMBER_RECORD,
+	validate: raw => {
+		if (raw === undefined) return;
+		if (!isRecord(raw)) throw new Error("compaction.idleCacheTtlSeconds must map provider IDs to seconds");
+		for (const provider in raw) {
+			if (!provider.trim() || provider !== provider.trim())
+				throw new Error(`Invalid compaction.idleCacheTtlSeconds provider ID: "${provider}"`);
+			const seconds = raw[provider];
+			if (typeof seconds !== "number" || !Number.isFinite(seconds) || seconds <= 0)
+				throw new Error(`compaction.idleCacheTtlSeconds.${provider} must be a positive number of seconds`);
+		}
+	},
+	ui: {
+		tab: "context",
+		group: "Compaction",
+		label: "Idle Cache TTL by Provider",
+		description:
+			'Seconds since the last cache touch before idle compaction treats a provider as cold, even on persistent caches. Enter JSON, e.g. {"openai-codex":3600} for one hour, or {} for provider defaults.',
+	},
+});
+
 export const cfgCompactionIdleThresholdTokens = register({
 	id: "compaction.idleThresholdTokens",
 	type: "number",
@@ -454,7 +552,6 @@ export const cfgCompactionSpotlightTargetTokens = register({
 		group: "Compaction",
 		label: "Spotlight Target Tokens",
 		description: "Target token budget for Spotlight contextual compaction and progressive trimming",
-		condition: "spotlightEnabled",
 		options: [
 			{ value: "32000", label: "32K tokens" },
 			{ value: "48000", label: "48K tokens" },
@@ -477,6 +574,7 @@ export const cfgCompaction = combine({
 	keepRecentTokens: cfgCompactionKeepRecentTokens,
 	midTurnEnabled: cfgCompactionMidTurnEnabled,
 	asyncEnabled: cfgCompactionAsyncEnabled,
+	handoffAboveTokens: cfgCompactionHandoffAboveTokens,
 	handoffSaveToDisk: cfgCompactionHandoffSaveToDisk,
 	handoffTimeoutSeconds: cfgCompactionHandoffTimeoutSeconds,
 	autoContinue: cfgCompactionAutoContinue,
@@ -485,6 +583,10 @@ export const cfgCompaction = combine({
 	v2RetainedMessageBudget: cfgCompactionV2RetainedMessageBudget,
 	idleEnabled: cfgCompactionIdleEnabled,
 	idleMethodOrder: cfgCompactionIdleMethodOrder,
+	idleOnAccountChange: cfgCompactionIdleOnAccountChange,
+	idleAccountMethodOrder: cfgCompactionIdleAccountMethodOrder,
+	idleBeforeRequest: cfgCompactionIdleBeforeRequest,
+	idleCacheTtlSeconds: cfgCompactionIdleCacheTtlSeconds,
 	idleThresholdTokens: cfgCompactionIdleThresholdTokens,
 	idleTimeoutSeconds: cfgCompactionIdleTimeoutSeconds,
 	supersedeReads: cfgCompactionSupersedeReads,

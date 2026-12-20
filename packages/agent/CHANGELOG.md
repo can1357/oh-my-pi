@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Before-model-call hooks can settle account selection before rewriting history and preserve pending inputs without resolving the same request twice.
+
 ## [19.8.5] - 2026-12-20
 
 ### Added

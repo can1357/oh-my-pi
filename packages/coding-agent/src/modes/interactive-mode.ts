@@ -437,6 +437,9 @@ import { combine, type SettingValueOf } from "../config/registry";
 import { cfgAdvisorEnabled, cfgAdvisorMaxNotesPerUpdate } from "../advisor/settings";
 import {
 	cfgCompactionEnabled,
+	cfgCompactionIdleAccountMethodOrder,
+	cfgCompactionIdleCacheTtlSeconds,
+	cfgCompactionIdleOnAccountChange,
 	cfgCompactionIdleEnabled,
 	cfgCompactionIdleMethodOrder,
 	cfgCompactionIdleThresholdTokens,
@@ -551,6 +554,9 @@ const cfgLiveUiSettings = combine({
 	"display.pinnedAgents": cfgDisplayPinnedAgents,
 	"display.subagentLivePreview": cfgDisplaySubagentLivePreview,
 	"compaction.idleEnabled": cfgCompactionIdleEnabled,
+	"compaction.idleAccountMethodOrder": cfgCompactionIdleAccountMethodOrder,
+	"compaction.idleCacheTtlSeconds": cfgCompactionIdleCacheTtlSeconds,
+	"compaction.idleOnAccountChange": cfgCompactionIdleOnAccountChange,
 	"compaction.idleThresholdTokens": cfgCompactionIdleThresholdTokens,
 	"compaction.idleMethodOrder": cfgCompactionIdleMethodOrder,
 	"compaction.idleTimeoutSeconds": cfgCompactionIdleTimeoutSeconds,
@@ -3874,6 +3880,10 @@ export class InteractiveMode implements InteractiveModeContext {
 		if (
 			any(
 				"compaction.idleEnabled",
+				"compaction.idleAccountMethodOrder",
+				"compaction.idleCacheTtlSeconds",
+				"compaction.idleOnAccountChange",
+				"compaction.idleTimeoutSeconds",
 				"compaction.idleThresholdTokens",
 				"compaction.idleMethodOrder",
 				"compaction.spotlightTargetTokens",

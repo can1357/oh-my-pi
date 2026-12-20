@@ -4,6 +4,8 @@
 
 ### Added
 
+- Compaction settings can now trim cold requests after an account change or cache expiry, including tool continuations. Set **Fresh Handoff Above** to start a fresh context if automatic compaction leaves too much history.
+
 - Added `task.capEffortAtParent` (default on): turn it off to let subagents think at their own configured level, above the agent that spawned them, so a lead at `medium` can run a worker whose role is set to `:xhigh` ([#23614](https://github.com/can1357/oh-my-pi/pull/23614) by [@turgaybulut](https://github.com/turgaybulut)).
 
 ## [19.8.6] - 2026-12-20

@@ -1022,6 +1022,8 @@ interface BranchPromptCacheScan {
 	observation: BranchPromptCacheObservation | undefined;
 	/** Newest observation per model ({@link cacheModelKey}), for models other than the current one. */
 	byModel: Map<string, BranchPromptCacheObservation>;
+	/** Last serving OAuth scope, never the active account a future request may select. */
+	pins: Map<string, string>;
 }
 
 /** Folds `scan.branch`'s unscanned entries into what the newest reply that read or wrote the prompt cache left. */
@@ -1030,6 +1032,10 @@ function scanBranchPromptCache(scan: BranchPromptCacheScan): void {
 	for (let index = scan.scanned; index < branch.length; index++) {
 		const entry = branch[index]!;
 		const observation = scan.observation;
+		if (entry.type === "credential_pin") {
+			scan.pins.set(entry.provider, entry.hash);
+			continue;
+		}
 		// History rewrites: no earlier cached prefix is a prefix of the next request, for any model.
 		if (entry.type === "compaction" || (entry.type === "custom" && entry.customType === SHAKE_DELTA_TYPE)) {
 			for (const observed of scan.byModel.values()) observed.compacted = true;
@@ -1039,6 +1045,7 @@ function scanBranchPromptCache(scan: BranchPromptCacheScan): void {
 		if (entry.type === "reset_boundary") {
 			scan.observation = undefined;
 			scan.byModel.clear();
+			scan.pins.clear();
 			continue;
 		}
 		// Failed, replaced and outdated refreshes carry no outcome: they say nothing about this entry.
@@ -3875,6 +3882,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			getContextBreakdown: options => this.getContextBreakdown(options),
 			getContextUsage: options => this.getContextUsage(options),
 			getPromptCacheStatus: nowMs => this.getPromptCacheStatus(nowMs),
+			lastCredentialPin: provider => this.#branchPromptCacheScanned().pins.get(provider),
 			isSpotlightCompactionAvailable: () => this.isSpotlightCompactionAvailable(),
 			offersSpotlightCompaction: () => this.offersSpotlightCompaction(),
 			shake: (mode, options) => this.shake(mode, options),
@@ -3896,6 +3904,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			abort: options => this.abort(options),
 		};
 		this.#maintenance = new SessionMaintenance(maintenanceHost);
+		this.addDisposer(
+			this.agent.addBeforeModelCallHook((signal, context, request) => {
+				if (request) return this.#maintenance.maintainBeforeRequest(context.messages, request, signal);
+			}),
+		);
 		this.addDisposer(
 			this.agent.addBeforeModelCallHook((_signal, context) =>
 				this.#maintenance.renderArchiveForModel(context.messages),
@@ -6414,6 +6427,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					this.#skippedPostTurnSpeculationCompletion = speculativeHandoff;
 				}
 				await this.#recovery.onAssistantSettledSuccessfully(assistantMsg);
+				this.#maintenance.noteCacheRequestCompleted();
 				// Broker deployments: report this request's burn so the broker can
 				// attribute token usage per install. No-op with a local auth store.
 				this.#modelRegistry.authStorage.usage.observe({
@@ -7942,7 +7956,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const branch = this.sessionManager.getBranchView();
 		let scan = this.#branchPromptCacheScan;
 		if (scan?.branch !== branch) {
-			scan = { branch, scanned: 0, observation: undefined, byModel: new Map() };
+			scan = { branch, scanned: 0, observation: undefined, byModel: new Map(), pins: new Map() };
 			this.#branchPromptCacheScan = scan;
 		}
 		if (scan.scanned < branch.length) scanBranchPromptCache(scan);

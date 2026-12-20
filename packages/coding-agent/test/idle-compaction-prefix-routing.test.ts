@@ -10,6 +10,7 @@ import {
 	resolveIdleCompactionPlan,
 } from "@oh-my-pi/pi-coding-agent/session/compaction";
 import { cfgCompaction } from "@oh-my-pi/pi-coding-agent/session/context-settings";
+import { credentialPinHash } from "@oh-my-pi/pi-coding-agent/session/credential-pin";
 import { IdleMaintenance } from "@oh-my-pi/pi-coding-agent/session/idle-maintenance";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { SHAKE_DELTA_TYPE } from "@oh-my-pi/pi-coding-agent/session/shake-delta";
@@ -21,7 +22,14 @@ import * as spotlightAccess from "@oh-my-pi/pi-coding-agent/spotlight/access";
 import { type SpotlightSessionAccess, spotlightSessionAccess } from "@oh-my-pi/pi-coding-agent/spotlight/access";
 import { SpotlightClient } from "@oh-my-pi/pi-coding-agent/spotlight/client";
 import { withTimeout } from "@oh-my-pi/pi-utils";
-import { assistantMessage, useSessionHarness, userMessage } from "./helpers/agent-session-8";
+import {
+	assistantMessage,
+	messageTexts,
+	stubTool,
+	toolCallResponse,
+	useSessionHarness,
+	userMessage,
+} from "./helpers/agent-session-8";
 
 const IDLE_TIMEOUT_MS = 60_000;
 function flushSettlingCheck(): Promise<void> {
@@ -104,6 +112,95 @@ describe("prefix-aware idle compaction routing", () => {
 		} finally {
 			m1.dispose();
 			m2.dispose();
+		}
+	});
+
+	describe("account-scoped cold requests", () => {
+		const settings = {
+			"compaction.idleOnAccountChange": true,
+			"compaction.idleBeforeRequest": true,
+			"compaction.idleThresholdTokens": 500,
+			"compaction.idleMethodOrder": ["shake"],
+			"compaction.idleAccountMethodOrder": ["snapcompact", "shake"],
+			"compaction.spotlightTargetTokens": 200,
+		};
+
+		function history() {
+			const manager = SessionManager.inMemory(harness.cwd);
+			manager.appendMessage(userMessage("investigate"));
+			manager.appendMessage(
+				assistantMessage([{ type: "toolCall", id: "old", name: "search", arguments: {} }], {
+					stopReason: "toolUse",
+				}),
+			);
+			manager.appendMessage({
+				role: "toolResult",
+				toolCallId: "old",
+				toolName: "search",
+				isError: false,
+				timestamp: Date.now(),
+				content: [{ type: "text", text: "old search output ".repeat(4500) }],
+			});
+			manager.appendMessage(assistantMessage("Search finished."));
+			manager.appendMessage(userMessage("important recent context ".repeat(3500)));
+			manager.appendMessage(assistantMessage("Acknowledged."));
+			manager.appendCredentialPin("anthropic", credentialPinHash("anthropic", { accountId: "first" })!);
+			return manager;
+		}
+
+		it("previews a warm account switch with Snapcompact first and honors cancellation through dispatch", async () => {
+			const { session, agent, mock } = harness.create({
+				sessionManager: history(),
+				settings,
+				mock: { responses: [{ content: ["done"] }] },
+			});
+			agent.replaceMessages(session.buildDisplaySessionContext().messages);
+			vi.spyOn(session.modelRegistry.authStorage.oauth, "identity").mockReturnValue({ accountId: "second" });
+			vi.spyOn(session, "getPromptCacheStatus").mockReturnValue({
+				state: "warm",
+				inferred: false,
+				tier: "long",
+				touchedAt: Date.now(),
+				cachedTokens: 15000,
+				nextTokens: 16000,
+			});
+			expect(session.getPendingColdCompaction()).toMatchObject({ reason: "account-switch", method: "snapcompact" });
+			expect(session.cancelPendingColdCompaction()).toBe(true);
+			await session.prompt("send unchanged");
+			expect(messageTexts(mock.calls[0]!.context.messages).join(" ")).toContain("old search output");
+		});
+
+		for (const midTurn of [false, true]) {
+			it(`rewrites the actual ${midTurn ? "tool continuation" : "pending prompt"} on late rotation without losing input or selecting twice`, async () => {
+				let accountId = "first";
+				let resolutions = 0;
+				const { session, agent, mock } = harness.create({
+					sessionManager: history(),
+					settings: { ...settings, "compaction.idleAccountMethodOrder": ["shake"] },
+					tools: [stubTool("lookup")],
+					agent: {
+						getApiKey: () => () => {
+							if (++resolutions === (midTurn ? 2 : 1)) accountId = "second";
+							return { apiKey: "test-key", credentialId: accountId === "first" ? 1 : 2 };
+						},
+					},
+					mock: { responses: [...(midTurn ? [toolCallResponse("lookup")] : []), { content: ["done"] }] },
+				});
+				agent.replaceMessages(session.buildDisplaySessionContext().messages);
+				vi.spyOn(session.modelRegistry.authStorage.oauth, "identity").mockImplementation(() => ({ accountId }));
+				await session.prompt("keep this request");
+				const sent = mock.calls[midTurn ? 1 : 0]!.context.messages;
+				const texts = messageTexts(sent);
+				expect(texts.join(" ")).not.toContain("old search output");
+				expect(texts.filter(text => text.includes("keep this request"))).toHaveLength(1);
+				if (midTurn) {
+					expect(messageTexts(mock.calls[0]!.context.messages).join(" ")).toContain("old search output");
+					expect(sent.some(message => message.role === "toolResult" && message.toolCallId === "lookup-call")).toBe(
+						true,
+					);
+				}
+				expect(resolutions).toBe(midTurn ? 2 : 1);
+			});
 		}
 	});
 
