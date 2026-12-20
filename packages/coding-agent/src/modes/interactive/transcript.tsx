@@ -233,6 +233,9 @@ export class TranscriptPresenter {
 	// Main can be parked and restored. Child scopes live only as long as their blocks.
 	readonly #mainScope = new PresentationScope();
 	#scope = this.#mainScope;
+	// Extension refreshes don't identify a session. Defer matching main invalidations
+	// until return: the parked blocks can be reused without another presentation pass.
+	readonly #pendingMainRefresh = new Set<Signal<number>>();
 	/** Bumped when the extensions' assistant renderers change. */
 	readonly #rendererRevision = signal(0);
 	/** A history replay asked for and not yet drawn (one per frame however many retired blocks changed). */
@@ -285,16 +288,25 @@ export class TranscriptPresenter {
 		return isLocalAgentSession(session) ? session.obfuscator : undefined;
 	};
 
-	/** Select the scope for new blocks; only a registration change invalidates existing ones. */
+	/** Select the scope for new blocks and catch up parked main cards before they become visible. */
 	setPresenters(presenters: readonly PresenterFn[], subagentSessionId?: string): boolean {
 		if (this.#scope.subagentSessionId !== subagentSessionId) {
 			this.#scope = subagentSessionId === undefined ? this.#mainScope : new PresentationScope(subagentSessionId);
 		}
 		const current = this.#scope.presenters.peek();
-		if (current.length === presenters.length && current.every((presenter, i) => presenter === presenters[i]))
-			return false;
-		this.#scope.presenters.set(presenters);
-		return true;
+		const changed =
+			current.length !== presenters.length || current.some((presenter, i) => presenter !== presenters[i]);
+		if (this.#scope === this.#mainScope && this.#pendingMainRefresh.size) {
+			// Replacing the presenter list already invalidates every mounted card.
+			if (!changed) {
+				batch(() => {
+					for (const revision of this.#pendingMainRefresh) revision.update(n => n + 1);
+				});
+			}
+			this.#pendingMainRefresh.clear();
+		}
+		if (changed) this.#scope.presenters.set(presenters);
+		return changed;
 	}
 
 	/**
@@ -311,12 +323,22 @@ export class TranscriptPresenter {
 	 */
 	refreshPresentation(ids?: Iterable<string>): void {
 		const { revision, idRevisions } = this.#scope;
+		const parked = this.#scope !== this.#mainScope;
 		if (!ids) {
+			if (parked) {
+				this.#pendingMainRefresh.clear();
+				this.#pendingMainRefresh.add(this.#mainScope.revision);
+			}
 			revision.update(n => n + 1);
 			return;
 		}
+		const defer = parked && !this.#pendingMainRefresh.has(this.#mainScope.revision);
 		batch(() => {
 			for (const id of ids) {
+				if (defer) {
+					const main = this.#mainScope.idRevisions.get(id);
+					if (main) this.#pendingMainRefresh.add(main);
+				}
 				idRevisions.get(id)?.update(n => n + 1);
 			}
 		});

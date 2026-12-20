@@ -534,6 +534,72 @@ describe("extension transcript presenters", () => {
 		}
 	});
 
+	function spawnPresenterChild(id: string): AgentSession {
+		const dir = path.join(tempDir.path(), id);
+		const child = new AgentSession({
+			agent: new Agent({
+				initialState: { model: session.model!, systemPrompt: ["Test"], tools: [], messages: [] },
+			}),
+			sessionManager: SessionManager.create(dir, dir),
+			settings: Settings.isolated(),
+			modelRegistry,
+		});
+		AgentRegistry.global().register({
+			id,
+			displayName: id,
+			kind: "sub",
+			parentId: "Main",
+			session: child,
+			status: "running",
+		});
+		return child;
+	}
+
+	it.each(["targeted", "full"])("applies a %s refresh to retained main cards on return", async kind => {
+		let state = "pending";
+		const asked: string[] = [];
+		const { runner } = await installExtensions(
+			presenter(block => {
+				if (block.type !== "toolCall") return;
+				asked.push(block.id);
+				return { compact: { label: `${block.id}-${state}` } };
+			}),
+		);
+		appendToolCall("shared", 10);
+		appendToolCall("other", 20);
+		await startRendered();
+		expectText(chat(), ["shared-pending", "other-pending"]);
+		const retained = toolCards()[0]!;
+		const child = spawnPresenterChild("PresenterRefresh");
+		try {
+			appendToolCall("shared", 10, child);
+			await mode.focusAgentSession("PresenterRefresh");
+			asked.length = 0;
+			state = "done";
+			const ui = runner.getUIContext();
+			ui.refreshTranscript(["shared", "unknown"]);
+			if (kind === "full") mode.refreshTranscriptPresentation();
+			ui.refreshTranscript(["shared"]);
+			expectText(chat(), ["OUTPUT-shared"], ["shared-done"]);
+			expect(asked).toEqual([]);
+
+			await mode.unfocusSession();
+			expect(toolCards()[0]).toBe(retained);
+			expectText(chat(), ["shared-done", kind === "full" ? "other-done" : "other-pending"], ["shared-pending"]);
+			expect(asked.sort()).toEqual(kind === "full" ? ["other", "shared"] : ["shared"]);
+
+			// A second visit with no new refresh should not replay previously queued work.
+			asked.length = 0;
+			await mode.focusAgentSession("PresenterRefresh");
+			await mode.unfocusSession();
+			expect(chat()).toContain("shared-done");
+			expect(asked).toEqual([]);
+		} finally {
+			AgentRegistry.global().unregister("PresenterRefresh");
+			await child.dispose();
+		}
+	});
+
 	it("keeps each block's presenter scope across real focus switches and unrelated registrations", async () => {
 		const seen: Array<[string, string | undefined]> = [];
 		let readLabel = "Focused read";
@@ -555,21 +621,8 @@ describe("extension transcript presenters", () => {
 		expect(chat()).toContain("ROW-main1");
 
 		const registry = AgentRegistry.global();
-		const spawn = (id: string) => {
-			const dir = path.join(tempDir.path(), id);
-			const child = new AgentSession({
-				agent: new Agent({
-					initialState: { model: session.model!, systemPrompt: ["Test"], tools: [], messages: [] },
-				}),
-				sessionManager: SessionManager.create(dir, dir),
-				settings: Settings.isolated(),
-				modelRegistry,
-			});
-			registry.register({ id, displayName: id, kind: "sub", parentId: "Main", session: child, status: "running" });
-			return child;
-		};
-		const first = spawn("PresenterFirst");
-		const second = spawn("PresenterSecond");
+		const first = spawnPresenterChild("PresenterFirst");
+		const second = spawnPresenterChild("PresenterSecond");
 		try {
 			await installExtensionsOn(
 				first,
