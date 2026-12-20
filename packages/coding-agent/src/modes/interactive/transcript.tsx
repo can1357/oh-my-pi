@@ -15,6 +15,7 @@
  * completed tasks stays live while their strike plays.
  */
 import type { AgentMessage, AgentTool } from "@oh-my-pi/pi-agent-core";
+import { equalsIgnoringSessionEntry } from "@oh-my-pi/pi-agent-core/compaction/messages";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import {
 	type Accessor,
@@ -603,7 +604,7 @@ export class TranscriptPresenter {
 				const entry = this.transcriptEntry(candidate);
 				return (
 					entry?.kind === "message" &&
-					Bun.deepEquals(entry.message, message, true) &&
+					equalsIgnoringSessionEntry(entry.message, message) &&
 					((candidate as EntryTagged)[kMessageFace]?.matches?.(options) ?? true)
 				);
 			});

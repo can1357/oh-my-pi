@@ -11,6 +11,7 @@
  */
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "bun:test";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
+import { markSessionEntry } from "@oh-my-pi/pi-agent-core/compaction";
 import type { AssistantMessage, ToolCall, ToolResultMessage } from "@oh-my-pi/pi-ai";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { EventController } from "@oh-my-pi/pi-coding-agent/modes/controllers/event-controller";
@@ -27,6 +28,7 @@ import type { AgentProgress, TaskToolDetails } from "@oh-my-pi/pi-coding-agent/t
 import { createInteractiveModeContext, renderTranscript } from "./helpers/interactive-mode-context";
 import { nativeShell } from "./helpers/native-shell";
 import { testModel } from "./helpers/t-model-3";
+import { blockText } from "./helpers/transcript-text";
 
 type ToolUpdate = Extract<AgentSessionEvent, { type: "tool_execution_update" }>;
 
@@ -421,6 +423,32 @@ describe("focus blackout and task progress across a focus rebuild", () => {
 		expect(rendered(ctx)).not.toContain("MAIN_PROMPT");
 		expect(count(ctx, "REPLACED_PROMPT")).toBe(1);
 		expect(ctx.transcriptBlocks.get(messages[1]!)).toBe(later);
+	});
+
+	it("a focus switch keeps the block of a message drawn live whose saved copy carries its entry tag", async () => {
+		const live = note("LIVE_NOTE", 2);
+		// The saved copy is rebuilt from its entry as a new object, tagged with the entry it came from.
+		const saved = { ...live };
+		markSessionEntry(saved, "note-entry");
+		const messages = [user("MAIN_PROMPT", 1)];
+		const main = makeSession(messages, false);
+		const { ctx, focus } = createFixture(main, makeSession([user("WORKER_PROMPT", 3)], false));
+		await ctx.renderInitialMessages();
+		await Promise.all(startEnd(main, live));
+		messages.push(saved);
+		const rows = () => ctx.shell.transcript.blocks().filter(block => blockText(block).includes("LIVE_NOTE"));
+		const [drawn] = rows();
+		expect(drawn).toBeDefined();
+
+		await focus.focusAgent("Worker");
+		// A replaced earlier prompt makes the return repair the transcript rather than resume the parked one.
+		messages[0] = user("REPLACED_PROMPT", 1);
+		await focus.unfocus();
+
+		expect(count(ctx, "REPLACED_PROMPT")).toBe(1);
+		expect(rows()).toHaveLength(1);
+		expect(rows()[0]).toBe(drawn);
+		expect(drawn!.node.disposed).toBe(false);
 	});
 
 	it("drains a lost completion into the transcript before rebuilding the main session", async () => {

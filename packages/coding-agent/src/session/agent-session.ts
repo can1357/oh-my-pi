@@ -5568,13 +5568,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				if (isPromise(result)) {
 					result.catch(err => {
 						logger.warn("AgentSession listener rejected", {
-							error: err,
+							error: callbackFailureText(err),
 						});
 					});
 				}
 			} catch (err) {
 				logger.warn("AgentSession listener threw", {
-					error: err,
+					error: callbackFailureText(err),
 				});
 			}
 		}
@@ -5588,7 +5588,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				listener(state);
 			} catch (error) {
 				logger.warn("AgentSession run-state listener threw", {
-					error,
+					error: callbackFailureText(error),
 				});
 			}
 		}
@@ -5600,7 +5600,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				listener();
 			} catch (error) {
 				logger.warn("AgentSession speculation listener threw", {
-					error,
+					error: callbackFailureText(error),
 				});
 			}
 		}

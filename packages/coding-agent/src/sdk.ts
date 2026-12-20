@@ -5769,14 +5769,14 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			getToolContext: tc => toolContextStore.getContext(tc, true),
 			getApiKey: effectiveGetApiKey,
 			streamFn: (streamModel, context, streamOptions) => {
+				mainRequestProvider = undefined;
+				// A collab guest's replica sends nothing: continue, retry and queued input reach the loop without a prompt.
+				if (session.isCollabReplica) return Promise.reject(new CollabReplicaTurnError());
 				// A refusal here comes before the stream installs its refusal callback: the capture records it first.
 				const memoryReady = session.capturePublishedMemoryRequest(
 					streamOptions?.signal,
 					streamOptions?.onDispatchRefusal,
 				);
-				mainRequestProvider = undefined;
-				// A collab guest's replica sends nothing: continue, retry and queued input reach the loop without a prompt.
-				if (session.isCollabReplica) return Promise.reject(new CollabReplicaTurnError());
 				options.assertDispatchModel?.(streamModel);
 				// The loop checks the cap before each request, but a side request can finish
 				// in between: refuse here, as this run's refusal, before announcing a dispatch.

@@ -29,6 +29,17 @@ export function markSessionEntry(message: AgentMessage, entryId: string): void {
 	(message as EntryTagged)[SESSION_ENTRY_ID] = entryId;
 }
 
+/**
+ * @internal Strict deep equality of two messages, ignoring the session entry each is tagged with: a message shown
+ * live and its copy rebuilt from the saved entry hold the same content, though only one of them may carry the tag.
+ */
+export function equalsIgnoringSessionEntry(a: AgentMessage, b: AgentMessage): boolean {
+	if (sessionEntryIdOf(a) === sessionEntryIdOf(b)) return Bun.deepEquals(a, b, true);
+	const { [SESSION_ENTRY_ID]: _a, ...untaggedA } = a as AgentMessage & EntryTagged;
+	const { [SESSION_ENTRY_ID]: _b, ...untaggedB } = b as AgentMessage & EntryTagged;
+	return Bun.deepEquals(untaggedA, untaggedB, true);
+}
+
 export interface CustomMessage<T = unknown> {
 	role: "custom";
 	customType: string;

@@ -852,9 +852,9 @@ export class SessionMaintenance {
 	 */
 	readonly #midTurnCompactionDeadEnds = new WeakMap<AgentMessage[], string | null>();
 	/**
-	 * Carries a mid-turn dead end across the loop's final answer to the next
-	 * pre-prompt check. That check must not warn again for the same oversized
-	 * persisted turn, but a new agent loop still gets its own live-array guard.
+	 * Carries a dead end to the next pre-prompt check: a mid-turn one across the loop's final answer, or one whose
+	 * pass found nothing to summarize and scheduled a queued drain. That check must not warn or compact again for
+	 * the same persisted cut point, but a new agent loop still gets its own live-array guard.
 	 */
 	#midTurnDeadEndPendingPrePrompt: string | null | undefined = undefined;
 	/** Suppress repeated fixed-context notices only within the transcript that received one. */
@@ -7451,6 +7451,8 @@ export class SessionMaintenance {
 							terminalTextAnswer,
 							suppressContinuation,
 						});
+						// The drain's pre-prompt pass would find nothing to summarize either and start a second pass.
+						if (continuationScheduled) this.#midTurnDeadEndPendingPrePrompt = null;
 					}
 					if (deadEndWarning) {
 						this.#host.emitNotice("warning", deadEndWarning, "compaction");
