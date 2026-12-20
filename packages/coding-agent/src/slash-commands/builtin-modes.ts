@@ -137,6 +137,26 @@ function modelAutocompleteDescription(runtime: TuiSlashCommandRuntime): string {
 	return model ? `Model: ${model.provider}/${model.id}` : "Model: none selected";
 }
 
+const PLAN_YOLO_REFUSAL = "Plan mode is unavailable in a --plan-yolo session.";
+
+/**
+ * Why a text-mode host cannot enter plan mode now, or `undefined` when it can.
+ *
+ * @param session the session that would enter plan mode
+ * @returns the refusal shown to the user, if any
+ */
+function planModeRefusal(
+	session: Pick<AgentSession, "settings" | "restrictToolNames" | "getGoalModeState" | "planYoloConfigured">,
+): string | undefined {
+	if (!cfgPlanEnabled.get(session.settings)) return "Plan mode is disabled. Enable it in settings (plan.enabled).";
+	// `--plan-yolo` approves its own plan; explicit plan mode would lose its approval to it.
+	if (session.planYoloConfigured) return PLAN_YOLO_REFUSAL;
+	// Plan mode ends with `propose`, which a --no-tools session does not register.
+	if (session.restrictToolNames) return "Plan mode is unavailable in a --no-tools session.";
+	if (session.getGoalModeState()) return "Exit goal mode first.";
+	return undefined;
+}
+
 /** TUI handler for a mode command that takes its whole draft as the mode's prompt. */
 function draftModeHandler(
 	run: (
@@ -332,6 +352,7 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 		icon: "plan",
 		description: "Toggle plan mode (agent plans before executing)",
 		inlineHint: "[prompt]",
+		acpInputHint: "[on|off|prompt]",
 		allowArgs: true,
 		getTuiAutocompleteDescription: runtime => {
 			if (!cfgPlanEnabled.get(runtime.ctx.settings)) return "Plan: disabled in settings";
@@ -343,6 +364,33 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 			if (runtime.ctx.preciseModeEnabled) return "Plan: blocked by precise mode";
 			if (runtime.ctx.goalModeEnabled || runtime.ctx.goalModePaused) return "Plan: blocked by goal mode";
 			return "Plan: off";
+		},
+		handle: async (command, runtime) => {
+			const { session, setPlanMode } = runtime;
+			if (!setPlanMode) return usage("Plan mode is not available in this mode.", runtime);
+
+			// `on` and `off` set the mode, so a repeated request never flips it back; a bare `/plan` toggles.
+			const args = command.args.trim();
+			const verb = args.toLowerCase();
+			const planning = session.getPlanModeState()?.enabled === true;
+			let enable = true;
+			if (verb === "off") enable = false;
+			else if (args === "") enable = !planning;
+
+			// Entering checks what the TUI checks; leaving works unless `--plan-yolo` owns the plan mode.
+			if (enable && !planning) {
+				const refusal = planModeRefusal(session);
+				if (refusal) return usage(refusal, runtime);
+				await setPlanMode(true);
+			} else if (!enable && planning) {
+				// `--plan-yolo` leaves plan mode on its own approval and restores the tools it saved.
+				if (session.planYoloConfigured) return usage(PLAN_YOLO_REFUSAL, runtime);
+				await setPlanMode(false);
+			}
+
+			// `/plan <task>` plans that task once plan mode is on.
+			if (args !== "" && verb !== "on" && verb !== "off") return { prompt: args };
+			await runtime.output(enable ? "Plan mode on." : "Plan mode off.");
 		},
 		handleTui: draftModeHandler((ctx, prompt, input) => ctx.handlePlanModeCommand(prompt, input)),
 	},

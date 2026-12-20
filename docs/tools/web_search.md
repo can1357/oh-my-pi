@@ -183,6 +183,7 @@ Each provider search transport receives a hard timeout from `providers.webSearch
    - **OpenRouter** — `packages/coding-agent/src/web/search/providers/openrouter.ts`
       - Availability: credentials for the selected model provider.
       - Querying: POST `<model.baseUrl>/chat/completions` with `plugins: [{ id: "web", max_results }]`. `num_search_results` sets `max_results` (default `5`); `limit`, `recency`, `max_tokens`, and `temperature` are not used.
+      - Uses omp's OpenRouter app headers unless overridden by configured headers. Response caching is opt-in. `compat.extraBody.provider` replaces the entire `compat.openRouterRouting` object. Web search ignores all other `extraBody` fields.
       - Parses answer and URL-citation annotations into sources/citations. Grounded responses without sources/citations are rejected by the orchestrator.
    - **Groq**: `packages/coding-agent/src/web/search/providers/groq.ts`
       - Availability: credentials for the selected model provider. Groq's GPT-OSS models (`gpt-oss` class) declare this grounding; `browser_search` is not offered on other Groq models. Groq's regional and sovereign endpoints do not offer the tool either, so a model whose `baseUrl` is a `*.groq.com` host other than the catalog's Groq endpoint (`api.groq.com`, or a `groq` `endpoint-hosts` entry) is skipped by the automatic chain, and an explicit pick fails with a 400 before any request; omp does not reroute it to the global endpoint. Other hosts (proxies, gateways) are assumed to forward to the global endpoint.
