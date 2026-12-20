@@ -17,6 +17,7 @@
  */
 
 import * as path from "node:path";
+import { isEnoent, pathExists } from "@oh-my-pi/pi-utils/fs-error";
 import { writeFileAtomically } from "../packages/coding-agent/src/utils/atomic-file.ts";
 
 export interface ChecksumEntry {
@@ -61,9 +62,13 @@ export async function updateReleaseChecksums(
 	const matchers = replaceGlobs.map(pattern => new Bun.Glob(pattern));
 
 	const merged = new Map<string, ChecksumEntry>();
-	const existingFile = Bun.file(outFile);
-	if (await existingFile.exists()) {
-		const text = await existingFile.text();
+	let text: string | null = null;
+	try {
+		text = await Bun.file(outFile).text();
+	} catch (err) {
+		if (!isEnoent(err)) throw err;
+	}
+	if (text !== null) {
 		for (const rawLine of text.split(/\r?\n/)) {
 			const line = rawLine.trim();
 			if (!line || line.startsWith("#")) continue;
@@ -73,7 +78,7 @@ export async function updateReleaseChecksums(
 			if (!sha256 || !name) continue;
 			if (replacedNames.has(name)) continue;
 			if (matchers.some(glob => glob.match(name))) continue;
-			if (!(await Bun.file(path.join(outDir, name)).exists())) continue;
+			if (!(await pathExists(path.join(outDir, name)))) continue;
 			merged.set(name, { name, sha256: sha256.toLowerCase() });
 		}
 	}

@@ -197,13 +197,7 @@ mod platform {
 		pub fn kill(&self, signal: i32) -> bool {
 			match &self.pidfd {
 				Some(pidfd) => sys::pidfd_send_signal(pidfd.as_fd(), signal),
-				None => {
-					if !self.live_identity() {
-						return false;
-					}
-					// SAFETY: plain syscall without pointer arguments.
-					unsafe { libc::kill(self.pid, signal) == 0 }
-				},
+				None => sys::signal_pid_checked(self.pid, self.start_time, signal).unwrap_or(false),
 			}
 		}
 

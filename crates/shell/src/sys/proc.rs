@@ -254,7 +254,6 @@ mod sys {
 	use std::{
 		fs,
 		io::{self, Read},
-		os::fd::{AsRawFd, FromRawFd, OwnedFd},
 	};
 
 	use super::{ProcInfo, parse_stat};
@@ -306,53 +305,8 @@ mod sys {
 		Ok((ns * hz / 1_000_000_000) as u64)
 	}
 
-	fn pidfd_open(pid: i32) -> io::Result<OwnedFd> {
-		// SAFETY: pidfd_open takes scalar arguments and returns a new fd.
-		let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
-		if fd < 0 {
-			return Err(io::Error::last_os_error());
-		}
-		// SAFETY: a successful pidfd_open returned a descriptor we now own.
-		Ok(unsafe { OwnedFd::from_raw_fd(fd as i32) })
-	}
-
 	pub fn signal_pinned(p: &ProcInfo, sig: i32) -> io::Result<bool> {
-		let pidfd = match pidfd_open(p.pid) {
-			Ok(fd) => Some(fd),
-			Err(e) if e.raw_os_error() == Some(libc::ESRCH) => return Ok(false),
-			// Kernels before 5.3: fall back to a start-time recheck.
-			Err(e) if e.raw_os_error() == Some(libc::ENOSYS) => None,
-			Err(e) => return Err(e),
-		};
-		// With the pidfd open the pid cannot be reused for another process
-		// while we check that it still names the scanned one.
-		if info(p.pid).is_none_or(|now| now.start != p.start) {
-			return Ok(false);
-		}
-		let rc = match &pidfd {
-			// SAFETY: the pidfd is open for the call; a null siginfo makes the
-			// kernel fill in what kill(2) would.
-			Some(fd) => unsafe {
-				libc::syscall(
-					libc::SYS_pidfd_send_signal,
-					fd.as_raw_fd(),
-					sig,
-					std::ptr::null::<libc::siginfo_t>(),
-					0,
-				) as i32
-			},
-			// SAFETY: plain syscall without pointer arguments.
-			None => unsafe { libc::kill(p.pid, sig) },
-		};
-		if rc == 0 {
-			return Ok(true);
-		}
-		let e = io::Error::last_os_error();
-		if e.raw_os_error() == Some(libc::ESRCH) {
-			Ok(false)
-		} else {
-			Err(e)
-		}
+		omp_builtins::proc_sys::signal_pinned(p.pid, p.start, sig)
 	}
 }
 

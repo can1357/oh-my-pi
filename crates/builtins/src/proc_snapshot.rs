@@ -176,7 +176,7 @@ fn procargs2_strings(buffer: &[u8]) -> Option<(usize, impl Iterator<Item = &[u8]
 pub mod sys {
 	use std::{
 		fs,
-		os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd},
+		os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd},
 		str::{FromStr, SplitWhitespace},
 	};
 
@@ -223,19 +223,74 @@ pub mod sys {
 		try_open_pidfd(pid).ok().flatten()
 	}
 
-	/// Sends `signal` through `pidfd`, which can never reach a recycled pid.
-	pub fn pidfd_send_signal(pidfd: BorrowedFd<'_>, signal: i32) -> bool {
+	fn pidfd_send_signal_result(pidfd: BorrowedFd<'_>, signal: i32) -> std::io::Result<bool> {
 		// SAFETY: pidfd is open for the call. A null siginfo makes the kernel
 		// fill in what kill(2) would, and zero flags is the default behavior.
-		unsafe {
+		let rc = unsafe {
 			libc::syscall(
 				libc::SYS_pidfd_send_signal,
 				pidfd.as_raw_fd(),
 				signal,
 				std::ptr::null::<libc::siginfo_t>(),
 				0,
-			) == 0
+			)
+		};
+		if rc == 0 {
+			return Ok(true);
 		}
+		let err = std::io::Error::last_os_error();
+		if err.raw_os_error() == Some(libc::ESRCH) {
+			Ok(false)
+		} else {
+			Err(err)
+		}
+	}
+
+	/// Sends `signal` through `pidfd`, which can never reach a recycled pid.
+	pub fn pidfd_send_signal(pidfd: BorrowedFd<'_>, signal: i32) -> bool {
+		pidfd_send_signal_result(pidfd, signal).unwrap_or(false)
+	}
+
+	/// Sends `signal` to `pid` via `kill(2)` after verifying `(pid, start_time)`
+	/// still names a live process. Used as the single fallback policy when
+	/// `pidfd_open` is unavailable (`ENOSYS`, e.g. pre-5.3 Android kernels).
+	pub fn signal_pid_checked(pid: i32, start_time: u64, signal: i32) -> std::io::Result<bool> {
+		if process_status(pid, start_time) != super::ProcessStatus::Running {
+			return Ok(false);
+		}
+		// SAFETY: plain syscall without pointer arguments.
+		if unsafe { libc::kill(pid, signal) } == 0 {
+			return Ok(true);
+		}
+		let err = std::io::Error::last_os_error();
+		if err.raw_os_error() == Some(libc::ESRCH) {
+			Ok(false)
+		} else {
+			Err(err)
+		}
+	}
+
+	/// Pins `(pid, start_time)` with a pidfd when supported and delivers `signal`,
+	/// falling back to [`signal_pid_checked`] on kernels without `pidfd_open`
+	/// (`ENOSYS`).
+	///
+	/// Returns `Ok(true)` on delivery, `Ok(false)` when the process has exited
+	/// (`ESRCH`) or the pid now names another process, and `Err` otherwise.
+	pub fn signal_pinned(pid: i32, start_time: u64, signal: i32) -> std::io::Result<bool> {
+		let pidfd = match try_open_pidfd(pid) {
+			Ok(fd) => fd,
+			Err(err) if err.raw_os_error() == Some(libc::ESRCH) => return Ok(false),
+			Err(err) => return Err(err),
+		};
+		let Some(pidfd) = pidfd else {
+			return signal_pid_checked(pid, start_time, signal);
+		};
+		// With the pidfd open the pid cannot be reused for another process while
+		// we check that it still names the scanned one.
+		if self::start_time(pid) != Some(start_time) {
+			return Ok(false);
+		}
+		pidfd_send_signal_result(pidfd.as_fd(), signal)
 	}
 
 	/// The fields of a `/proc/<pid>/stat` line from `state` (field 3) on. The
@@ -258,19 +313,61 @@ pub mod sys {
 		stat_field(pid, 19)
 	}
 
+	fn parse_state_and_start_time(stat: &str) -> Option<(char, u64)> {
+		let mut fields = stat_fields(stat)?;
+		let state = fields.next()?.chars().next()?;
+		let start_time = fields.nth(18)?.parse().ok()?;
+		Some((state, start_time))
+	}
+
+	/// Whether any non-leader task in `/proc/<pid>/task` is still alive for the
+	/// process identified by `(pid, start_time)`. Needed when the main thread
+	/// exits via `pthread_exit()` (turning `/proc/<pid>/stat` to `Z`) while
+	/// another thread in the thread group keeps running.
+	fn has_live_task(pid: i32, start_time: u64) -> bool {
+		let Ok(entries) = fs::read_dir(format!("/proc/{pid}/task")) else {
+			return false;
+		};
+		for entry in entries.flatten() {
+			let Some(tid) = entry
+				.file_name()
+				.to_str()
+				.and_then(|name| name.parse::<i32>().ok())
+			else {
+				continue;
+			};
+			if tid == pid {
+				continue;
+			}
+			let Ok(task_stat) = fs::read_to_string(entry.path().join("stat")) else {
+				continue;
+			};
+			let Some((task_state, _)) = parse_state_and_start_time(&task_stat) else {
+				continue;
+			};
+			if !matches!(task_state, 'Z' | 'X' | 'x') {
+				// Re-verify process identity in case the pid was recycled while scanning tasks.
+				return self::start_time(pid) == Some(start_time);
+			}
+		}
+		false
+	}
+
 	/// Status of the process identified by `(pid, start_time)` from
-	/// `/proc/<pid>/stat`: `Running` only when `pid` still has `start_time` and
-	/// is not a zombie (`Z`), otherwise `Exited`.
+	/// `/proc/<pid>/stat` (checking `/proc/<pid>/task` when the leader is a
+	/// zombie so `pthread_exit()` on the main thread does not report a live
+	/// multithreaded process as exited).
 	pub fn process_status(pid: i32, start_time: u64) -> super::ProcessStatus {
 		let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) else {
 			return super::ProcessStatus::Exited;
 		};
-		let Some(mut fields) = stat_fields(&stat) else {
+		let Some((state, current_start_time)) = parse_state_and_start_time(&stat) else {
 			return super::ProcessStatus::Exited;
 		};
-		let state = fields.next().and_then(|value| value.chars().next());
-		let current_start_time = fields.nth(18).and_then(|value| value.parse::<u64>().ok());
-		if current_start_time == Some(start_time) && state != Some('Z') {
+		if current_start_time != start_time {
+			return super::ProcessStatus::Exited;
+		}
+		if !matches!(state, 'Z' | 'X' | 'x') || has_live_task(pid, start_time) {
 			super::ProcessStatus::Running
 		} else {
 			super::ProcessStatus::Exited
@@ -331,7 +428,7 @@ pub mod sys {
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
 mod proc_snapshot {
-	use std::{collections::HashMap, fs, os::fd::AsFd, time::Duration};
+	use std::{collections::HashMap, fs, time::Duration};
 
 	use super::{CpuTimes, ProcessStatus, ThreadInfo, sys};
 
@@ -499,17 +596,16 @@ mod proc_snapshot {
 		}
 
 		pub fn signal(&self, signal: i32, queue: Option<i32>) -> bool {
-			let alive = || sys::start_time(self.pid) == Some(self.stat.start_time);
 			if signal == 0 {
-				return alive();
-			}
-			let Ok(pidfd) = sys::try_open_pidfd(self.pid) else {
-				return false;
-			};
-			if !alive() {
-				return false;
+				return sys::start_time(self.pid) == Some(self.stat.start_time);
 			}
 			if let Some(value) = queue {
+				let Ok(_pidfd) = sys::try_open_pidfd(self.pid) else {
+					return false;
+				};
+				if sys::start_time(self.pid) != Some(self.stat.start_time) {
+					return false;
+				}
 				let mut value_arg = libc::sigval { sival_ptr: std::ptr::null_mut() };
 				// SAFETY: sigval is a C union; writing its integer member initializes
 				// the bytes consumed by sigqueue while the remaining bytes stay zero.
@@ -518,12 +614,7 @@ mod proc_snapshot {
 					return libc::sigqueue(self.pid, signal, value_arg) == 0;
 				}
 			}
-			match pidfd {
-				Some(pidfd) => sys::pidfd_send_signal(pidfd.as_fd(), signal),
-				// Kernels without pidfd_open (ENOSYS): start_time was re-checked above.
-				// SAFETY: plain syscall without pointer arguments.
-				None => unsafe { libc::kill(self.pid, signal) == 0 },
-			}
+			sys::signal_pinned(self.pid, self.stat.start_time, signal).unwrap_or(false)
 		}
 
 		pub fn cpu_times(&self) -> Option<CpuTimes> {
@@ -2709,5 +2800,89 @@ mod tests {
 		let status = child.0.wait().expect("wait for terminated child");
 		assert_eq!(std::os::unix::process::ExitStatusExt::signal(&status), Some(libc::SIGTERM));
 		assert_eq!(proc_info.status(), ProcessStatus::Exited);
+	}
+
+	#[cfg(any(target_os = "linux", target_os = "android"))]
+	const ZOMBIE_LEADER: &str = "OMP_PROC_SYS_TEST_ZOMBIE_LEADER";
+	#[cfg(any(target_os = "linux", target_os = "android"))]
+	const ZOMBIE_LEADER_TEST: &str = "proc_snapshot::tests::zombie_leader_helper";
+
+	#[cfg(any(target_os = "linux", target_os = "android"))]
+	#[test]
+	#[ignore = "spawned by process_status_reports_running_when_leader_exits_with_surviving_thread"]
+	fn zombie_leader_helper() {
+		if std::env::var_os(ZOMBIE_LEADER).is_none() {
+			return;
+		}
+		std::thread::spawn(|| {
+			std::thread::sleep(std::time::Duration::from_secs(60));
+		});
+		// Give the worker thread a moment to enter the kernel task list before
+		// the leader exits into zombie state.
+		std::thread::sleep(std::time::Duration::from_millis(50));
+		// SAFETY: exits only the calling (leader) thread while the worker thread
+		// keeps the thread group alive.
+		unsafe { libc::pthread_exit(std::ptr::null_mut()) };
+	}
+
+	/// When a process's leader thread calls `pthread_exit()` while another
+	/// thread survives, `/proc/<pid>/stat` shows state `Z` even though the
+	/// process is still running. `process_status` and `signal_pid_checked` must
+	/// treat it as running until the last thread exits.
+	#[cfg(any(target_os = "linux", target_os = "android"))]
+	#[test]
+	fn process_status_reports_running_when_leader_exits_with_surviving_thread() {
+		use std::{
+			fs,
+			process::{Command, Stdio},
+			time::{Duration, Instant},
+		};
+
+		use super::{ProcessStatus, sys};
+
+		let mut child = Reap(
+			Command::new(std::env::current_exe().expect("test binary path"))
+				.args([ZOMBIE_LEADER_TEST, "--exact", "--ignored", "--test-threads=1"])
+				.env(ZOMBIE_LEADER, "1")
+				.stdin(Stdio::null())
+				.stdout(Stdio::null())
+				.stderr(Stdio::null())
+				.spawn()
+				.expect("spawn zombie_leader_helper"),
+		);
+		let pid = i32::try_from(child.0.id()).expect("pid fits in i32");
+		let start_time = sys::start_time(pid).expect("child start_time");
+
+		let deadline = Instant::now() + Duration::from_secs(5);
+		let mut leader_zombied = false;
+		while Instant::now() < deadline {
+			if let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat"))
+				&& let Some(mut fields) = sys::stat_fields(&stat)
+				&& fields.next() == Some("Z")
+			{
+				leader_zombied = true;
+				break;
+			}
+			std::thread::sleep(Duration::from_millis(10));
+		}
+		assert!(leader_zombied, "leader thread did not enter zombie state");
+
+		// On gVisor `/proc/<pid>/task` returns ENOENT once the leader exits.
+		if fs::read_dir(format!("/proc/{pid}/task")).is_err() {
+			return;
+		}
+
+		assert_eq!(
+			sys::process_status(pid, start_time),
+			ProcessStatus::Running,
+			"surviving worker thread must keep process_status Running"
+		);
+		assert_eq!(
+			sys::signal_pid_checked(pid, start_time, libc::SIGTERM).expect("signal zombie leader"),
+			true
+		);
+		let status = child.0.wait().expect("wait for terminated child");
+		assert_eq!(std::os::unix::process::ExitStatusExt::signal(&status), Some(libc::SIGTERM));
+		assert_eq!(sys::process_status(pid, start_time), ProcessStatus::Exited);
 	}
 }
