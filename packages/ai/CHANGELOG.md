@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed Kiro Builder ID logins failing model discovery and usage with `HTTP 400` ("Invalid profileArn"); run `/login kiro` again to store the Builder ID profile ([#23637](https://github.com/can1357/oh-my-pi/issues/23637)).
+
 ## [19.8.5] - 2026-12-20
 
 ### Changed

@@ -45,9 +45,11 @@ const MAX_ATTEMPTS = 3;
 /** Access-token lifetime assumed when a token response names none (the social service omits it). */
 const DEFAULT_TOKEN_LIFETIME_MS = 3_600_000;
 const SCOPES = ["codewhisperer:completions", "codewhisperer:analysis", "codewhisperer:conversations"];
-/** Builder ID: the public Builder portal in us-east-1, with no organization and so no profile. */
+/** Builder ID: the public Builder portal in us-east-1, with no organization and so no profiles to list. */
 const BUILDER_ID_START_URL = "https://view.awsapps.com/start";
 const BUILDER_ID_REGION = "us-east-1";
+/** The fixed profile every Builder ID login uses; the control plane rejects a bearer without one ("Invalid profileArn"). */
+const BUILDER_ID_PROFILE_ARN = "arn:aws:codewhisperer:us-east-1:638616132270:profile/AAAACCCCXXXX";
 /** Kiro's auth service behind Google/GitHub sign-in; it needs no client registration. */
 const SOCIAL_AUTH_URL = "https://prod.us-east-1.auth.desktop.kiro.dev";
 /** The profile the Kiro CLI assigns a social account that lists none; the runtime rejects a bearer without one. */
@@ -222,7 +224,7 @@ async function pickProfile(
 	return profileRow(profile.arn, profileLabel(profile, fallbackLabel));
 }
 
-/** IAM Identity Center or Builder ID: register an OIDC client, run the device grant, then pick a profile. */
+/** IAM Identity Center or Builder ID: register an OIDC client, run the device grant, then pick (or, for Builder ID, assign) a profile. */
 async function loginDevice(ctrl: OAuthController, startUrl: string, oidcRegion: string): Promise<OAuthCredentials> {
 	const oidc = `https://oidc.${oidcRegion}.amazonaws.com`;
 	const registration = { clientName: "Kiro CLI", clientType: "public", scopes: SCOPES };
@@ -264,7 +266,7 @@ async function loginDevice(ctrl: OAuthController, startUrl: string, oidcRegion: 
 		kiroClientSecret: clientSecret,
 		kiroOidcRegion: oidcRegion,
 	};
-	if (startUrl === BUILDER_ID_START_URL) return { ...login, region: BUILDER_ID_REGION };
+	if (startUrl === BUILDER_ID_START_URL) return { ...login, ...profileRow(BUILDER_ID_PROFILE_ARN, "Builder ID") };
 	const profiles = await listProfiles(ctrl, tokens.access, kiroProfileRegions(oidcRegion));
 	if (profiles.length === 0) throw oauthError("No Kiro profiles are available", { kind: "discovery" });
 	return { ...login, ...(await pickProfile(ctrl, profiles)) };
