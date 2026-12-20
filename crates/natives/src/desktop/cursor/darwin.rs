@@ -230,8 +230,8 @@ mod tests {
 			.unwrap();
 		let mut crop = vec![0; 30 * 26 * 4];
 		helper.socket.read_exact(&mut crop).unwrap();
-		for (y, row) in crop.chunks_exact(30 * 4).enumerate() {
-			for (x, pixel) in row.chunks_exact(4).enumerate() {
+		for (y, row) in crop.as_chunks::<{ 30 * 4 }>().0.iter().enumerate() {
+			for (x, pixel) in row.as_chunks::<4>().0.iter().enumerate() {
 				let start = ((y + 18) * 2 * side + (x + 14) * 2) * 4;
 				// A fractional ring can have four different samples. Nearest
 				// must choose one of them, never blur adjoining cells together.
