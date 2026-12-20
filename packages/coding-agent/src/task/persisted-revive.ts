@@ -5,7 +5,7 @@ import { MAIN_AGENT_RULE_NAME, SUB_AGENT_RULE_NAME } from "../capability/rule";
 import type { EffectiveExtensionRoots } from "../capability/types";
 import { validateAgentAccountPools } from "../config/account-pools";
 import type { Model } from "@oh-my-pi/pi-ai";
-import { assertModelFitsTaskEffortCeiling } from "../thinking/levels";
+import { assertModelFitsTaskEffortCeiling, capEffortCeilingAtParent } from "../thinking/levels";
 import type { ModelRegistry } from "../config/model-registry";
 import {
 	formatModelStringWithRouting,
@@ -218,7 +218,7 @@ export function createPersistedSubagentReviverFactory(
 			taskDepth++;
 			parentId = registry.get(parentId)?.parentId;
 		}
-		return async expectedRef => {
+		return async (expectedRef, wait) => {
 			// Live root state is read per revive, so a later `/new` or cwd move is followed.
 			const root = ctx.session;
 			const spec: PersistedReviveSpec = {
@@ -249,7 +249,7 @@ export function createPersistedSubagentReviverFactory(
 			// Worker mode: a revival is placed like a fresh spawn (main thread or a worker).
 			const pool = subagentWorkerPool(ctx.settings);
 			return pool
-				? revivePersistedPlaced(pool, spec, expectedRef, revivePersistedSubagent)
+				? revivePersistedPlaced(pool, spec, expectedRef, revivePersistedSubagent, wait)
 				: revivePersistedSubagent(spec, expectedRef);
 		};
 	};
@@ -466,6 +466,13 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 			})
 		: undefined;
 	const mcpProxyTools = mcpFollower?.proxyTools() ?? [];
+	// A spawn whose `effort` hint was held to task.maxEffort / task.maxEffortByModel, and a per-call worker, keep the
+	// live ceiling, so a later level change or retry fallback stops there as before the revive; the parent's effort
+	// caps it again on top. Older files carry neither mark.
+	const taskCeiling = init.taskEffortCeiling || assertApprovedModel ? taskEffortCeiling(spec.settings) : undefined;
+	const thinkingLevelCeiling = init.parentEffortCeiling
+		? capEffortCeilingAtParent(taskCeiling, init.parentEffortCeiling)
+		: taskCeiling;
 
 	let session: AgentSession;
 	try {
@@ -502,14 +509,10 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 			parentAgentId: ref.parentId,
 			rootSessionId: spec.rootSessionId,
 			oauthAccountPools,
-			// A spawn whose `effort` hint was held to task.maxEffort / task.maxEffortByModel keeps the live ceiling,
-			// so a later level change or retry fallback stops there, as before the revive. Older files carry no mark.
-			...(init.taskEffortCeiling ? { thinkingLevelCeiling: taskEffortCeiling(spec.settings) } : {}),
-			// A per-call model is held to the operator's current grants, not the transcript's,
-			// never switches models, and keeps the live task.maxEffort / task.maxEffortByModel ceiling the spawn ran under.
+			...(thinkingLevelCeiling !== undefined ? { thinkingLevelCeiling } : {}),
+			// A per-call model is held to the operator's current grants, not the transcript's, and never switches models.
 			...(assertApprovedModel
 				? {
-						thinkingLevelCeiling: taskEffortCeiling(spec.settings),
 						disableModelFallback: true,
 						disableServerSideFallback: true,
 						assertDispatchModel: (model: Model) => {

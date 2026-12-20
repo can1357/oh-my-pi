@@ -71,7 +71,7 @@ function createCloneStub(overrides: CloneOptions = {}) {
 	const listeners = new Set<(event: TanSessionEvent) => void>();
 	const activeToolNames = overrides.activeToolNames ?? ["read", "bash"];
 	const clone = {
-		agent: { appendMessage, state: { messages }, inheritToolDescriptions: vi.fn() },
+		agent: { appendMessage, state: { messages } },
 		sessionManager: overrides.sessionManager,
 		setTodoPhases: vi.fn(),
 		getTodoPhases: vi.fn(() => overrides.todoPhases ?? []),
@@ -176,6 +176,7 @@ function createContext(overrides: ContextOptions = {}) {
 	};
 	const getArtifactsDir = vi.fn(() => parentArtifactsDir);
 	const getSessionId = vi.fn(() => "parent-local-session");
+	const parentArtifactManager = { dir: path.join(parentArtifactsDir, "local"), sessionDir: parentArtifactsDir };
 	const sessionManager = {
 		getHeader: vi.fn(() => undefined),
 		getSessionFile: vi.fn(() => parentFile),
@@ -183,6 +184,7 @@ function createContext(overrides: ContextOptions = {}) {
 		getSessionDir: vi.fn(() => tempDir.path()),
 		getArtifactsDir,
 		getSessionId,
+		getArtifactManager: vi.fn(() => parentArtifactManager),
 		ensureOnDisk: vi.fn(async () => {}),
 		flush: vi.fn(async () => {}),
 	};
@@ -190,6 +192,7 @@ function createContext(overrides: ContextOptions = {}) {
 		getSessionId: vi.fn(() => "tan-clone-session"),
 		getSessionFile: vi.fn(() => path.join(parentArtifactsDir, "clone.jsonl")),
 		appendCustomEntry: vi.fn(),
+		adoptArtifactManager: vi.fn(),
 	} as unknown as SessionManager;
 	const eventBus = new EventBus();
 	const ctx = {
@@ -201,6 +204,7 @@ function createContext(overrides: ContextOptions = {}) {
 		showWarning: vi.fn(),
 		showError: vi.fn(),
 		rebuildChatFromMessages: vi.fn(),
+		dispatchTangent: vi.fn(() => ({ start: vi.fn(), [Symbol.dispose]: vi.fn() })),
 	} as unknown as InteractiveModeContext;
 	const fork = vi.spyOn(SessionManager, "forkFrom").mockResolvedValue(cloneManager);
 	return {
@@ -291,16 +295,19 @@ describe("TanCommandController", () => {
 			ownerId: MAIN_AGENT_ID,
 			agentId: expect.any(String) as unknown as string,
 			request: "write the release note",
+			startTime: expect.any(Number) as unknown as number,
 		});
 		expect(harness.sequence).toEqual(["register", "sendCustomMessage"]);
 		expect(harness.session.sendCustomMessage).toHaveBeenCalledWith(
 			expect.objectContaining({
 				customType: "background-tan-dispatch",
 				excludeFromContext: true,
-				details: { jobId: "job-123", work: "write the release note", sessionFile },
+				details: { jobId: "job-123", agentId: harness.agentId, work: "write the release note", sessionFile },
 			}),
 		);
-		expect(harness.ctx.showStatus).toHaveBeenCalledWith("Dispatched background tan job-123");
+		expect(harness.ctx.showStatus).toHaveBeenCalledWith(`Dispatched background tan ${harness.agentId}`, {
+			kind: "state",
+		});
 	});
 
 	it("names the clone from the small model's title of its request and the parent's latest turns", async () => {

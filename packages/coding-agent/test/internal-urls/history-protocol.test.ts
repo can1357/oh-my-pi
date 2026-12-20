@@ -17,6 +17,7 @@ import {
 import { AgentRegistry, agentTranscriptStorage } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { getAgentTombstonePath } from "@oh-my-pi/pi-coding-agent/registry/agent-tombstone";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { buildSessionContext } from "@oh-my-pi/pi-coding-agent/session/session-context";
 import { type SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { MemorySessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
@@ -260,6 +261,83 @@ describe("history:// protocol", () => {
 		await expect(InternalUrlRouter.instance().resolve("history://HubAgent?detail=loud")).rejects.toThrow(
 			"history:// detail takes",
 		);
+		await expect(InternalUrlRouter.instance().resolve("history://HubAgent?detail=tool:none")).rejects.toThrow(
+			"kinds user, assistant, thinking, call, result",
+		);
+	});
+
+	it("history://<id> numbers every turn of a compacted session, live or parked", async () => {
+		using tmp = TempDir.createSync("history-compacted-");
+		// The compaction keeps only agent work: the model context holds no user turn.
+		const raw = [
+			{ type: "message", id: "u1", message: userMessage("first ask", 1) },
+			{ type: "message", id: "a1", message: assistant([{ type: "text", text: "first reply" }]) },
+			{ type: "message", id: "u2", message: userMessage("second ask", 3) },
+			{ type: "message", id: "a2", message: assistant([{ type: "text", text: "second reply" }]) },
+			{ type: "compaction", id: "c1", summary: "earlier work", firstKeptEntryId: "a2", tokensBefore: 100 },
+			{ type: "message", id: "a3", message: assistant([{ type: "text", text: "reply after compaction" }]) },
+		];
+		const entries = journalEntries(raw) as unknown as SessionEntry[];
+		AgentRegistry.global().register({
+			id: "Live",
+			displayName: "task",
+			kind: "sub",
+			session: {
+				messages: buildSessionContext(entries).messages,
+				activeToolExecutionUpdates: () => [],
+				buildTranscriptSessionContext: () =>
+					buildSessionContext(entries, undefined, undefined, { transcript: true }),
+			} as unknown as AgentSession,
+			status: "running",
+		});
+		const sessionFile = path.join(tmp.path(), "parked.jsonl");
+		await Bun.write(sessionFile, sessionJsonl("compacted", raw));
+		AgentRegistry.global().register({
+			id: "Parked",
+			displayName: "task",
+			kind: "sub",
+			session: null,
+			sessionFile,
+			status: "parked",
+		});
+
+		for (const id of ["Live", "Parked"]) {
+			const read = async (query: string) =>
+				(await InternalUrlRouter.instance().resolve(`history://${id}?${query}`)).content;
+			const first = await read("turns=1");
+			expect(first).toContain("turn 1 of 2");
+			expect(first).toContain("first ask");
+			expect(first).not.toContain("second ask");
+			const last = await read("turns=-1");
+			expect(last).toContain("turn 2 of 2");
+			expect(last).toContain("second ask");
+			expect(last).toContain("reply after compaction");
+			expect(last).not.toContain("first ask");
+		}
+	});
+
+	it("history://<id> overrides a global detail level with named kinds", async () => {
+		registerLive("Worker", [
+			userMessage("Implement the overlay engine"),
+			assistant([
+				{ type: "thinking", thinking: "private implementation plan" },
+				{ type: "text", text: "read the headers" },
+			]),
+		]);
+		const read = async (query: string) =>
+			(await InternalUrlRouter.instance().resolve(`history://Worker?${query}`)).content;
+
+		const userOnly = await read("detail=omit,user:full");
+		expect(userOnly).toContain("Implement the overlay engine");
+		expect(userOnly).not.toContain("read the headers");
+
+		const withoutUser = await read("detail=user:omit,full");
+		expect(withoutUser).not.toContain("Implement the overlay engine");
+		expect(withoutUser).toContain("read the headers");
+		// A global level still leaves thinking out.
+		expect(withoutUser).not.toContain("private implementation plan");
+
+		await expect(read("detail=brief,full")).rejects.toThrow("history:// detail takes one level");
 	});
 
 	it("history query options don't opt into thinking implicitly", async () => {
@@ -306,12 +384,85 @@ describe("history:// protocol", () => {
 		expect(readText(result)).not.toContain("private implementation plan");
 	});
 
+	it("shows an attachment's path only in the turn that supplied the image", async () => {
+		registerLive("HubAgent", [
+			userMessage("first ask"),
+			{
+				role: "custom",
+				customType: "image-attachment",
+				content: "attachment",
+				details: { path: "second.png", index: 1 },
+				display: false,
+				attribution: "user",
+				timestamp: 2,
+			},
+			{ role: "custom", customType: "tool-roster", content: "catalog", display: false, timestamp: 2 },
+			{
+				role: "custom",
+				customType: "fleet",
+				content: "status",
+				display: true,
+				excludeFromContext: true,
+				timestamp: 2,
+			},
+			userMessage("second ask", 3),
+		]);
+		const router = InternalUrlRouter.instance();
+		expect((await router.resolve("history://HubAgent?turns=1")).content).not.toContain("second.png");
+		expect((await router.resolve("history://HubAgent?turns=2")).content).toContain("Image #1: second.png");
+	});
+
+	it("does not pull a post-batch catch-up session-agent-notice and trailing row into the next turn", async () => {
+		registerLive("HubAgent", [
+			userMessage("first ask", 1),
+			{
+				role: "custom",
+				customType: "session-agent-notice",
+				content: "catch-up alias",
+				details: { added: ["m1"], removed: [] },
+				display: false,
+				attribution: "agent",
+				timestamp: 2,
+			},
+			{
+				role: "custom",
+				customType: "plan-mode-reference",
+				content: "turn-one-plan",
+				display: false,
+				attribution: "agent",
+				timestamp: 2,
+			},
+			userMessage("second ask", 3),
+		]);
+		const router = InternalUrlRouter.instance();
+		expect((await router.resolve("history://HubAgent?turns=1")).content).toContain("turn-one-plan");
+	});
+
 	it("preserves the existing bare history://current named-agent route", async () => {
 		registerLive("current", [userMessage("named current transcript")]);
 
 		const resource = await InternalUrlRouter.instance().resolve("history://current");
 
 		expect(resource.content).toContain("named current transcript");
+	});
+
+	it("exposes the provider request id but not the refused partial response in restricted full history", () => {
+		const entries = journalEntries([
+			{
+				type: "custom" as const,
+				id: "refused",
+				customType: "provider_refusal",
+				data: {
+					category: "reasoning_extraction",
+					requestId: "req_support",
+					content: [{ type: "thinking", thinking: "private archived fragment", thinkingSignature: "opaque-data" }],
+				},
+			},
+		]);
+		const view = formatCurrentBranchFullHistory(entries, { includeThinking: false });
+		expect(view).toContain("req_support");
+		expect(view).not.toContain("private archived fragment");
+		expect(view).not.toContain("opaque-data");
 	});
 
 	it("renders full execution output and metadata in current-branch history", () => {
@@ -444,17 +595,20 @@ describe("history:// protocol", () => {
 
 	it("renders the caller-bound branch's full pre-compaction transcript without a disk source", async () => {
 		const branch = currentBranchFixture();
-		const resource = await InternalUrlRouter.instance().resolve("history://current/full", {
-			experimentalContextManagement: true,
-			getSessionBranch: () => branch,
-		});
+		// A query option `history://<id>` does not take is ignored, not read as a transcript view.
+		for (const route of ["history://current/full", "history://current/full?unexpected=true"]) {
+			const resource = await InternalUrlRouter.instance().resolve(route, {
+				experimentalContextManagement: true,
+				getSessionBranch: () => branch,
+			});
 
-		expect(resource.content).toContain("oldest raw request survives");
-		expect(resource.content).toContain("middle raw request survives");
-		expect(resource.content).toContain("latest raw request survives");
-		expect(resource.content).toContain("Entry first-compaction · compaction");
-		expect(resource.content).toContain("Entry window-reset · reset_boundary");
-		expect(resource.sourcePath).toBeUndefined();
+			expect(resource.content).toContain("oldest raw request survives");
+			expect(resource.content).toContain("middle raw request survives");
+			expect(resource.content).toContain("latest raw request survives");
+			expect(resource.content).toContain("Entry first-compaction · compaction");
+			expect(resource.content).toContain("Entry window-reset · reset_boundary");
+			expect(resource.sourcePath).toBeUndefined();
+		}
 	});
 
 	it("reads bare history://current as the caller's own branch when no agent is named current", async () => {
@@ -466,6 +620,96 @@ describe("history:// protocol", () => {
 		await expect(InternalUrlRouter.instance().resolve("history://current")).rejects.toThrow(
 			"experimentalContextManagement",
 		);
+	});
+
+	it("narrows current-branch history with the query options of history://<id>", async () => {
+		const read = (route: string) =>
+			InternalUrlRouter.instance().resolve(route, {
+				experimentalContextManagement: true,
+				getSessionBranch: currentBranchFixture,
+			});
+		for (const route of ["history://current/full?turns=-1", "history://current?turns=-1"]) {
+			const latest = await read(route);
+			expect(latest.content).toContain("latest raw request survives");
+			expect(latest.content).not.toContain("oldest raw request survives");
+		}
+		// Turns compacted away stay readable.
+		const first = await read("history://current/full?turns=1&budget=4000");
+		expect(first.content).toContain("oldest raw request survives");
+		expect(first.content).not.toContain("middle raw request survives");
+	});
+
+	it("keeps every entry of the selected branch in queried current history", async () => {
+		const entries = journalEntries([
+			{ type: "message", id: "ask", message: userMessage("run the pending check") },
+			{
+				type: "compaction",
+				id: "compacted",
+				summary: "¶user: earlier ask\n¶think: archived private plan\n¶ai: visible summary reply",
+				firstKeptEntryId: "pending-call",
+				tokensBefore: 100,
+			},
+			{
+				type: "message",
+				id: "pending-call",
+				// A late entry naming an earlier sibling as the leaf; the branch is already selected.
+				activeLeafId: "ask",
+				message: assistant([
+					{ type: "toolCall", id: "call-1", name: "bash", arguments: { command: "echo still-running" } },
+				]),
+			},
+		]) as unknown as SessionEntry[];
+		const read = (route: string) =>
+			InternalUrlRouter.instance().resolve(route, {
+				experimentalContextManagement: true,
+				getSessionBranch: () => entries,
+				session: {
+					getActiveModel: () => getBundledModel("anthropic", "claude-sonnet-4-5"),
+				} as unknown as ToolSession,
+			});
+
+		const call = await read("history://current/full?turns=-1&detail=call:full");
+		expect(call.content).toContain("echo still-running");
+
+		// Claude refuses its own reasoning, archived in a summary or not.
+		const summary = await read("history://current/full?detail=thinking:full,result:full");
+		expect(summary.content).toContain("visible summary reply");
+		expect(summary.content).not.toContain("archived private plan");
+	});
+
+	it("drops archived summary reasoning when a budget settles thinking on omit", async () => {
+		const entries = journalEntries([
+			{
+				type: "compaction",
+				id: "compacted",
+				summary: "¶user: earlier ask\n¶think: archived private plan\n¶ai: visible summary reply",
+				firstKeptEntryId: "ask",
+				tokensBefore: 100,
+			},
+			{ type: "message", id: "ask", message: userMessage("next ask") },
+			{
+				type: "message",
+				id: "reply",
+				message: assistant([
+					{ type: "thinking", thinking: "deliberating ".repeat(60) },
+					{ type: "text", text: "live reply" },
+				]),
+			},
+		]) as unknown as SessionEntry[];
+		// A reader that takes reasoning back, so only the budget decides.
+		const read = (route: string) =>
+			InternalUrlRouter.instance().resolve(route, {
+				experimentalContextManagement: true,
+				getSessionBranch: () => entries,
+				session: { getActiveModel: () => getBundledModel("openai", "gpt-4o-mini") } as unknown as ToolSession,
+			});
+
+		const roomy = await read("history://current/full?detail=thinking:auto");
+		expect(roomy.content).toContain("archived private plan");
+		const tight = await read("history://current/full?detail=thinking:auto&budget=500");
+		expect(tight.content).toContain("thinking omit");
+		expect(tight.content).toContain("visible summary reply");
+		expect(tight.content).not.toContain("archived private plan");
 	});
 
 	it("rejects current/full when disabled or without a caller-bound branch", async () => {
@@ -483,7 +727,7 @@ describe("history:// protocol", () => {
 	});
 
 	it("rejects malformed current history routes without consulting agent history", async () => {
-		for (const route of ["history://current/full?unexpected=true", "history://current/extra"]) {
+		for (const route of ["history://current/full/", "history://current/extra", "history://current/full#entry"]) {
 			await expect(
 				InternalUrlRouter.instance().resolve(route, {
 					experimentalContextManagement: true,
@@ -657,6 +901,21 @@ describe("history:// protocol", () => {
 		const values = completions.map(c => c.value);
 		expect(values).toContain("Sub1");
 		expect(values).not.toContain("__advisor");
+	});
+
+	it("does not list, complete or resolve the change journal as an agent", async () => {
+		using tmp = TempDir.createSync("history-protocol-");
+		const artifacts = await diskRoot(tmp, "Sub1");
+		await Bun.write(path.join(artifacts, "changes.jsonl"), '{"type":"change","agent":"Main","tool":"write"}\n');
+
+		const router = InternalUrlRouter.instance();
+		const index = await router.resolve("history://");
+		expect(index.content).toContain("| Sub1 | on disk |");
+		expect(index.content).not.toContain("| changes |");
+		const values = (await new HistoryProtocolHandler().complete()).map(entry => entry.value);
+		expect(values).toContain("Sub1");
+		expect(values).not.toContain("changes");
+		await expect(router.resolve("history://changes")).rejects.toThrow("Unknown agent");
 	});
 
 	it("resolves a nested child transcript one level deeper on disk", async () => {

@@ -3,10 +3,10 @@ import type {
 	AssistantMessageEvent,
 	Context,
 	CursorExecHandlers,
-	ImageContent,
 	Message,
 	TextContent,
 	ToolCall,
+	UserContentBlock,
 } from "../types";
 import { getStreamingPartialJson, setStreamingPartialJson } from "./block-symbols";
 import { AssistantMessageEventStream } from "./event-stream";
@@ -169,7 +169,8 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
 	return prototype === Object.prototype || prototype === null;
 }
 
-function transformValue(value: unknown, transform: GlyphTextTransform): unknown {
+/** `value` with every string in it (keys included) mapped by `transform`; `value` itself when nothing changed. */
+export function transformValue(value: unknown, transform: GlyphTextTransform): unknown {
 	if (typeof value === "string") return transform(value);
 	if (Array.isArray(value)) {
 		const input: readonly unknown[] = value;
@@ -226,10 +227,7 @@ function transformTextBlock(block: TextContent, transform: GlyphTextTransform): 
 	return text === block.text ? block : { ...block, text };
 }
 
-function transformTextBlocks(
-	content: Array<TextContent | ImageContent>,
-	transform: GlyphTextTransform,
-): Array<TextContent | ImageContent> {
+function transformTextBlocks(content: UserContentBlock[], transform: GlyphTextTransform): UserContentBlock[] {
 	return mapChangedBlocks(content, block => (block.type === "text" ? transformTextBlock(block, transform) : block));
 }
 

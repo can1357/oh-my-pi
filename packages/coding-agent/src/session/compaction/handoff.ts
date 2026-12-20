@@ -21,8 +21,10 @@ import {
 	generateHandoffFromContext,
 	renderHandoffPrompt,
 } from "@oh-my-pi/pi-agent-core/compaction";
-import type { AssistantMessage, Message, Model, ServiceTier, SimpleStreamOptions } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, Context, Message, Model, SimpleStreamOptions } from "@oh-my-pi/pi-ai";
+import { markSideRequestStart } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import type { DispatchRefusalRecord } from "@oh-my-pi/pi-ai/utils/transport-fetch";
+import { modelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import { logger, Snowflake } from "@oh-my-pi/pi-utils";
 import type { ModelRegistry } from "../../config/model-registry";
 import type { Settings } from "../../config/settings";
@@ -75,19 +77,25 @@ export interface SessionHandoffHost {
 	modelRegistry: ModelRegistry;
 	sideStreamFn: StreamFn;
 	/**
-	 * Admits the handoff against the base prompt it sends; a stale per-turn override does not refuse it. A refusal,
-	 * the returned send-time check's included, is recorded through `onRefusal` before it is thrown.
+	 * Admits the handoff against the live prompt it sends, a per-turn override included. A refusal, the returned
+	 * send-time check's included, is recorded through `onRefusal` before it is thrown.
 	 */
 	prepareMemoryRequest(signal?: AbortSignal, onRefusal?: (error: unknown) => void): Promise<() => void>;
 	obfuscator(): SecretObfuscator | undefined;
 	thinkingLevel(): ThinkingLevel | undefined;
 	sessionId(): string;
-	getPromptCacheKeyForModel(model: Model): string | undefined;
-	baseSystemPrompt(): string[];
 	obfuscateTextForProvider(text: string | undefined): string | undefined;
 	convertMessagesToLlm(messages: AgentMessage[], signal: AbortSignal | undefined, model: Model): Promise<Message[]>;
-	prepareSimpleStreamOptions(options: SimpleStreamOptions, provider?: string): SimpleStreamOptions;
-	effectiveServiceTier(model: Model | undefined): ServiceTier | undefined;
+	/** See `AgentSession.sideRequestOptions`. */
+	sideRequestOptions(model: Model, sessionId: string, request?: SimpleStreamOptions): SimpleStreamOptions;
+	/** See `AgentSession.prepareConversationRequest`. */
+	prepareConversationRequest(
+		model: Model,
+		context: Context,
+		options: SimpleStreamOptions,
+	): { context: Context; options: SimpleStreamOptions };
+	/** See `AgentSession.releaseSideSession`. */
+	releaseSideSession(sessionId: string): void;
 }
 
 /** Generates handoff documents with a cache-friendly oneshot LLM call. */
@@ -132,19 +140,17 @@ export class SessionHandoff {
 			assertOwned();
 
 			const cacheSessionId = this.#host.sessionId();
-			const handoffPromptCacheKey = this.#host.getPromptCacheKeyForModel(model) ?? this.#host.agent.sessionId;
 			const handoffPromptText = renderHandoffPrompt(this.#host.obfuscateTextForProvider(customInstructions));
 			const memoryReady = await this.#host.prepareMemoryRequest(signal, memoryRefusal.refuse);
 			assertOwned();
-			const handoffSnapshot: AgentMessage[] = [
-				...(messages ?? this.#host.agent.state.messages),
-				{
-					role: "user",
-					content: [{ type: "text", text: handoffPromptText }],
-					attribution: "agent",
-					timestamp: Date.now(),
-				},
-			];
+			const handoffPrompt: AgentMessage = {
+				role: "user",
+				content: [{ type: "text", text: handoffPromptText }],
+				attribution: "agent",
+				timestamp: Date.now(),
+			};
+			markSideRequestStart(handoffPrompt);
+			const handoffSnapshot: AgentMessage[] = [...(messages ?? this.#host.agent.state.messages), handoffPrompt];
 			const journal = journalCompletion(this.#host.sessionManager, {
 				purpose: "compaction:handoff",
 				usageOnly: true,
@@ -154,49 +160,51 @@ export class SessionHandoff {
 			if (!apiKey) throw new Error(`No API key for ${model.provider}`);
 			const handoffLlmMessages = await this.#host.convertMessagesToLlm(handoffSnapshot, signal, model);
 			assertOwned();
-			const handoffContext = await this.#host.agent.buildSideRequestContext(
-				handoffLlmMessages,
-				this.#host.baseSystemPrompt(),
-				signal,
-			);
+			// The live system prompt and request shaping, as the main turn sends them: the handoff is one
+			// more turn over the same prefix.
+			const sideSessionId = `${cacheSessionId}:side:${Snowflake.next()}`;
+			const handoffContext = await this.#host.agent.buildSideRequestContext(handoffLlmMessages, undefined, signal);
 			assertOwned();
 			memoryReady();
 			const admit = (): void => {
 				assertOwned();
 				memoryReady();
 			};
-			const handoffStreamOptions = this.#host.prepareSimpleStreamOptions(
-				{
-					apiKey: this.#host.modelRegistry.resolver(model, cacheSessionId),
-					sessionId: `${cacheSessionId}:side:${Snowflake.next()}`,
-					promptCacheKey: handoffPromptCacheKey,
+			const handoffRequest = this.#host.prepareConversationRequest(
+				model,
+				handoffContext,
+				this.#host.sideRequestOptions(model, sideSessionId, {
 					preferWebsockets: false,
-					serviceTier: this.#host.effectiveServiceTier(model),
-					hideThinkingSummary: this.#host.agent.hideThinkingSummary,
 					initiatorOverride: "agent",
 					signal,
 					beforeDispatch: admit,
-				},
-				model.provider,
+				}),
 			);
 			assertOwned();
-			const handoffText = await generateHandoffFromContext(
-				obfuscateProviderContext(this.#host.obfuscator(), handoffContext),
-				model,
-				{
-					streamOptions: handoffStreamOptions,
-					completeImpl: async (requestModel, requestContext, requestOptions) => {
-						admit();
-						const stream = await this.#host.sideStreamFn(requestModel, requestContext, requestOptions);
-						const message = await stream.result();
-						journal?.(message);
-						onAttempt?.(message);
-						return message;
+			let handoffText: string;
+			try {
+				handoffText = await generateHandoffFromContext(
+					obfuscateProviderContext(this.#host.obfuscator(), handoffRequest.context),
+					model,
+					{
+						streamOptions: handoffRequest.options,
+						completeImpl: async (requestModel, requestContext, requestOptions) => {
+							admit();
+							const stream = await this.#host.sideStreamFn(requestModel, requestContext, requestOptions);
+							const message = await stream.result();
+							journal?.(message);
+							onAttempt?.(message);
+							return message;
+						},
+						telemetry: resolveTelemetry(this.#host.agent.telemetry, cacheSessionId),
+						thinkingLevel: this.#host.thinkingLevel(),
+						// One more turn over the live conversation: keep its reasoning.
+						conversationShaped: modelsAreEqual(model, this.#host.agent.state.model),
 					},
-					telemetry: resolveTelemetry(this.#host.agent.telemetry, cacheSessionId),
-					thinkingLevel: this.#host.thinkingLevel(),
-				},
-			);
+				);
+			} finally {
+				this.#host.releaseSideSession(sideSessionId);
+			}
 
 			assertOwned();
 			throwIfHandoffTimedOut(deadline, timeoutSeconds);

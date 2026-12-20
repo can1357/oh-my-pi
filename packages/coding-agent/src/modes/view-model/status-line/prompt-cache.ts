@@ -105,7 +105,7 @@ export function promptCacheBrief(status: PromptCacheStatus, nowMs: number): read
 		return [`Not cached${why}`, `Next message ${resendText(status)}`];
 	}
 	const cached = status.inferred ? "Likely cached" : "Cached";
-	const until = status.ttlMs === undefined ? ", no expiry" : ` until ${when(status.touchedAt + status.ttlMs, nowMs)}`;
+	const until = status.expiresAt === undefined ? ", no expiry" : ` until ${when(status.expiresAt, nowMs)}`;
 	return [`${cached}${until}`, `Next message reads ~${formatNumber(cachedReads(status))} from cache`];
 }
 
@@ -129,7 +129,7 @@ export function promptCacheDetails(status: PromptCacheStatus, nowMs: number): Pr
 			{ label: "Next message", value: `${resendText(status)} uncached` },
 		];
 	}
-	const expiresAt = status.ttlMs === undefined ? undefined : status.touchedAt + status.ttlMs;
+	const { expiresAt } = status;
 	const reads = cachedReads(status);
 	return [
 		{ label: "State", value: status.inferred ? "Likely cached" : "Cached" },

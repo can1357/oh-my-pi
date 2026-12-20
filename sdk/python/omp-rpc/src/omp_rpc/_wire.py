@@ -45,20 +45,20 @@ _STOP_REASON_VALUES: Final[frozenset[str]] = frozenset({"stop", "length", "toolU
 _decode_stop_reason = cast("Decoder[StopReason]", literal(_STOP_REASON_VALUES))
 
 
-Effort: TypeAlias = Literal["minimal", "low", "medium", "high", "xhigh", "max"]
-_EFFORT_VALUES: Final[frozenset[str]] = frozenset({"minimal", "low", "medium", "high", "xhigh", "max"})
+Effort: TypeAlias = Literal["minimal", "low", "medium", "high", "xhigh", "max", "persistent"]
+_EFFORT_VALUES: Final[frozenset[str]] = frozenset({"minimal", "low", "medium", "high", "xhigh", "max", "persistent"})
 _decode_effort = cast("Decoder[Effort]", literal(_EFFORT_VALUES))
 
 
-ThinkingLevel: TypeAlias = Literal["inherit", "off", "minimal", "low", "medium", "high", "xhigh", "max"]
+ThinkingLevel: TypeAlias = Literal["inherit", "off", "minimal", "low", "medium", "high", "xhigh", "max", "persistent"]
 """Thinking selector; `inherit` defers to a higher-level selector."""
-_THINKING_LEVEL_VALUES: Final[frozenset[str]] = frozenset({"inherit", "off", "minimal", "low", "medium", "high", "xhigh", "max"})
+_THINKING_LEVEL_VALUES: Final[frozenset[str]] = frozenset({"inherit", "off", "minimal", "low", "medium", "high", "xhigh", "max", "persistent"})
 _decode_thinking_level = cast("Decoder[ThinkingLevel]", literal(_THINKING_LEVEL_VALUES))
 
 
-ConfiguredThinkingLevel: TypeAlias = Literal["auto", "inherit", "off", "minimal", "low", "medium", "high", "xhigh", "max"]
+ConfiguredThinkingLevel: TypeAlias = Literal["auto", "inherit", "off", "minimal", "low", "medium", "high", "xhigh", "max", "persistent"]
 """User-configured thinking selector, including automatic selection."""
-_CONFIGURED_THINKING_LEVEL_VALUES: Final[frozenset[str]] = frozenset({"auto", "inherit", "off", "minimal", "low", "medium", "high", "xhigh", "max"})
+_CONFIGURED_THINKING_LEVEL_VALUES: Final[frozenset[str]] = frozenset({"auto", "inherit", "off", "minimal", "low", "medium", "high", "xhigh", "max", "persistent"})
 _decode_configured_thinking_level = cast("Decoder[ConfiguredThinkingLevel]", literal(_CONFIGURED_THINKING_LEVEL_VALUES))
 
 
@@ -133,6 +133,12 @@ SlowModeScope: TypeAlias = Literal["session", "global"]
 """Where `/slow` lives: persisted config shared by every session, or this session's flex tier."""
 _SLOW_MODE_SCOPE_VALUES: Final[frozenset[str]] = frozenset({"session", "global"})
 _decode_slow_mode_scope = cast("Decoder[SlowModeScope]", literal(_SLOW_MODE_SCOPE_VALUES))
+
+
+AdvisorStatus: TypeAlias = Literal["running", "paused", "quota_exhausted", "error", "no_model"]
+"""`paused`: turned off in the advisor roster (`enabled: false`). The process-wide `/pause` gate is not an advisor status."""
+_ADVISOR_STATUS_VALUES: Final[frozenset[str]] = frozenset({"running", "paused", "quota_exhausted", "error", "no_model"})
+_decode_advisor_status = cast("Decoder[AdvisorStatus]", literal(_ADVISOR_STATUS_VALUES))
 
 
 BtwStatus: TypeAlias = Literal["running", "complete", "cancelled", "error", "interrupted"]
@@ -235,6 +241,18 @@ class ImageContent(TypedDict):
     detail: NotRequired[Literal["auto", "low", "high", "original"]]
     url: NotRequired[str]
     providerFile: NotRequired[JsonObject]
+
+
+class AudioContent(TypedDict):
+    """Inline audio attachment carried in user or tool-result messages."""
+    type: Literal["audio"]
+    data: str
+    """Base64-encoded audio bytes."""
+    mimeType: str
+    format: NotRequired[str]
+    sampleRate: NotRequired[float]
+    durationSeconds: NotRequired[float]
+    sourcePath: NotRequired[str]
 
 
 class ToolCall(TypedDict):
@@ -653,6 +671,22 @@ class UsageLimitWrapUp:
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
+class AdvisorModel:
+    """The model an advisor runs on, by provider and id only; transport fields such as headers are never sent."""
+    provider: str
+    id: str
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
+class AdvisorInfo:
+    """One configured advisor: its name, runtime status, and resolved model."""
+    name: str
+    status: AdvisorStatus
+    model: AdvisorModel | None = None
+    """The model that reviews the turns. Present exactly when a live runtime is attached, including while `status` is `error` or `quota_exhausted`, where the advisor cannot review; absent when no runtime is attached."""
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
 class SessionState:
     session_id: str
     model: ModelInfo | None = None
@@ -673,6 +707,16 @@ class SessionState:
     auto_compaction_enabled: bool = False
     fast_mode_enabled: bool = False
     fast_mode_active: bool = False
+    plan_mode_enabled: bool = False
+    """Plan mode is on; `/plan on` and `/plan off` switch it."""
+    fast_mode_supported: bool | None = None
+    """Turning Fast on for the active model changes its requests, otherwise `set_fast_mode` refuses to enable it. An Anthropic-compatible host supports it when its resolved compat marks it first-party (`firstPartyProvider`); a model whose compat forces Fast (`fastMode`) sends it on every request, so it reports no support. Turning Fast off does not depend on it: `fastModeEnabled` can stay true on a model without support. Absent from hosts that predate it, where support is unknown."""
+    extended_context_enabled: bool = False
+    """Larger context windows are on (`/extended-context`)."""
+    computer_active: bool = False
+    """Computer use is loaded in this session (`/computer`)."""
+    dictation_available: bool = False
+    """`dictation_start` can start: speech-to-text is on (`stt.enabled`) and, in offline mode, a `modelRoles.dictation` model matches the session provider."""
     slow_mode_supported: bool = False
     """`/slow` applies to the active model."""
     slow_mode_enabled: bool = False
@@ -681,6 +725,10 @@ class SessionState:
     """Where the active model's `/slow` lives; absent when unsupported."""
     usage_limit: UsageLimitState | None = None
     """Usage-limit stage of the active model's account; absent outside wrap-up and low priority."""
+    advisor_enabled: bool = False
+    """The advisor setting is on for this session, even when no advisor model resolved."""
+    advisors: tuple[AdvisorInfo, ...] = ()
+    """Every configured advisor, including ones without a live runtime; empty while `advisorEnabled` is false."""
     tokens_per_second: float | None = None
     message_count: int = 0
     queued_message_count: int = 0
@@ -870,6 +918,7 @@ class RestoredQueuedMessage:
     text: str
     rich_text: JsonValue | None = None
     images: tuple[ImageContent, ...] | None = None
+    audios: tuple[AudioContent, ...] | None = None
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
@@ -1647,6 +1696,14 @@ class SelectUiRequest:
     """For `checkbox`: indices into `options` currently checked. Authoritative; hosts render it per option."""
     markable_count: int | None = None
     """Leading options that get a marker; trailing ones are actions. Defaults to all options when `selectionMarker` is set."""
+    approval: bool | None = None
+    """The select asks for a permission (such as a tool approval), not an answer. Omitted otherwise."""
+    tool_call_id: str | None = None
+    """On a tool approval: the id of the tool call it gates."""
+    parent_tool_call_id: str | None = None
+    """On a tool approval of a call dispatched from an eval cell or `bash` tool command: the id of that enclosing call."""
+    plan_file_path: str | None = None
+    """Absolute path of the plan a plan approval asks about; hosts can open it for review. Omitted otherwise."""
     timeout: int | None = None
 
 
@@ -1782,6 +1839,14 @@ class ExtensionUiRequest(ExtensionUiRequestMixin):
     """For `checkbox`: indices into `options` currently checked. Authoritative; hosts render it per option."""
     markable_count: int | None = None
     """Leading options that get a marker; trailing ones are actions. Defaults to all options when `selectionMarker` is set."""
+    approval: bool | None = None
+    """The select asks for a permission (such as a tool approval), not an answer. Omitted otherwise."""
+    tool_call_id: str | None = None
+    """On a tool approval: the id of the tool call it gates."""
+    parent_tool_call_id: str | None = None
+    """On a tool approval of a call dispatched from an eval cell or `bash` tool command: the id of that enclosing call."""
+    plan_file_path: str | None = None
+    """Absolute path of the plan a plan approval asks about; hosts can open it for review. Omitted otherwise."""
     timeout: int | None = None
     message: str | None = None
     placeholder: str | None = None
@@ -1848,8 +1913,8 @@ class ClearContextResult:
 
 @dataclass(slots=True, frozen=True, kw_only=True)
 class LiveConnectResult:
-    voice: str
     sdp_answer: str
+    voice: str | None = None
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
@@ -1864,7 +1929,7 @@ class LogoutResult:
     sign_out_error: str | None = None
 
 
-UserContent: TypeAlias = TextContent | ImageContent
+UserContent: TypeAlias = TextContent | ImageContent | AudioContent
 
 
 AssistantContent: TypeAlias = TextContent | ThinkingContent | RedactedThinkingContent | FallbackContent | AnthropicServerToolContent | ImageContent | ToolCall
@@ -1908,6 +1973,10 @@ parse_redacted_thinking_content = cast("Decoder[RedactedThinkingContent]", open_
 
 parse_image_content = cast("Decoder[ImageContent]", open_record("type", frozenset({"image"})))
 """Decodes a `ImageContent` open record: checks the discriminator and keeps every key."""
+
+
+parse_audio_content = cast("Decoder[AudioContent]", open_record("type", frozenset({"audio"})))
+"""Decodes a `AudioContent` open record: checks the discriminator and keeps every key."""
 
 
 parse_tool_call = cast("Decoder[ToolCall]", open_record("type", frozenset({"toolCall"})))
@@ -2038,7 +2107,7 @@ parse_select_option_detail = cast("Decoder[SelectOptionDetail]", open_record(Non
 """Decodes a `SelectOptionDetail` open record: checks the discriminator and keeps every key."""
 
 
-parse_user_content = cast("Decoder[UserContent]", open_record("type", frozenset({"text", "image"})))
+parse_user_content = cast("Decoder[UserContent]", open_record("type", frozenset({"text", "image", "audio"})))
 """Decodes a `UserContent` open record: checks the discriminator and keeps every key."""
 
 
@@ -2199,6 +2268,23 @@ def parse_usage_limit_wrap_up(value: object, path: str = "UsageLimitWrapUp") -> 
     )
 
 
+def parse_advisor_model(value: object, path: str = "AdvisorModel") -> AdvisorModel:
+    payload = expect_object(value, path)
+    return AdvisorModel(
+        provider=required(payload, "provider", decode_str, path),
+        id=required(payload, "id", decode_str, path),
+    )
+
+
+def parse_advisor_info(value: object, path: str = "AdvisorInfo") -> AdvisorInfo:
+    payload = expect_object(value, path)
+    return AdvisorInfo(
+        name=required(payload, "name", decode_str, path),
+        status=required(payload, "status", _decode_advisor_status, path),
+        model=optional(payload, "model", parse_advisor_model, path),
+    )
+
+
 def parse_session_state(value: object, path: str = "SessionState") -> SessionState:
     payload = expect_object(value, path)
     return SessionState(
@@ -2218,10 +2304,17 @@ def parse_session_state(value: object, path: str = "SessionState") -> SessionSta
         auto_compaction_enabled=defaulted(payload, "autoCompactionEnabled", decode_bool, path, False),
         fast_mode_enabled=defaulted(payload, "fastModeEnabled", decode_bool, path, False),
         fast_mode_active=defaulted(payload, "fastModeActive", decode_bool, path, False),
+        plan_mode_enabled=defaulted(payload, "planModeEnabled", decode_bool, path, False),
+        fast_mode_supported=optional(payload, "fastModeSupported", decode_bool, path),
+        extended_context_enabled=defaulted(payload, "extendedContextEnabled", decode_bool, path, False),
+        computer_active=defaulted(payload, "computerActive", decode_bool, path, False),
+        dictation_available=defaulted(payload, "dictationAvailable", decode_bool, path, False),
         slow_mode_supported=defaulted(payload, "slowModeSupported", decode_bool, path, False),
         slow_mode_enabled=defaulted(payload, "slowModeEnabled", decode_bool, path, False),
         slow_mode_scope=optional(payload, "slowModeScope", _decode_slow_mode_scope, path),
         usage_limit=optional(payload, "usageLimit", parse_usage_limit_state, path),
+        advisor_enabled=defaulted(payload, "advisorEnabled", decode_bool, path, False),
+        advisors=defaulted(payload, "advisors", array(parse_advisor_info), path, ()),
         tokens_per_second=defaulted(payload, "tokensPerSecond", nullable(decode_float), path, None),
         message_count=defaulted(payload, "messageCount", decode_int, path, 0),
         queued_message_count=defaulted(payload, "queuedMessageCount", decode_int, path, 0),
@@ -2408,6 +2501,7 @@ def parse_restored_queued_message(value: object, path: str = "RestoredQueuedMess
         text=required(payload, "text", decode_str, path),
         rich_text=optional(payload, "richText", decode_json, path),
         images=optional(payload, "images", array(parse_image_content), path),
+        audios=optional(payload, "audios", array(parse_audio_content), path),
     )
 
 
@@ -3269,6 +3363,10 @@ def parse_select_ui_request(value: object, path: str = "SelectUiRequest") -> Sel
         selection_marker=optional(payload, "selectionMarker", cast('Decoder[Literal["radio", "checkbox"]]', literal(frozenset({"radio", "checkbox"}))), path),
         checked_indices=optional(payload, "checkedIndices", array(decode_int), path),
         markable_count=optional(payload, "markableCount", decode_int, path),
+        approval=optional(payload, "approval", decode_bool, path),
+        tool_call_id=optional(payload, "toolCallId", decode_str, path),
+        parent_tool_call_id=optional(payload, "parentToolCallId", decode_str, path),
+        plan_file_path=optional(payload, "planFilePath", decode_str, path),
         timeout=optional(payload, "timeout", decode_int, path),
     )
 
@@ -3421,6 +3519,10 @@ def parse_extension_ui_request(value: object, path: str = "ExtensionUiRequest") 
         selection_marker=optional(payload, "selectionMarker", cast('Decoder[Literal["radio", "checkbox"]]', literal(frozenset({"radio", "checkbox"}))), path),
         checked_indices=optional(payload, "checkedIndices", array(decode_int), path),
         markable_count=optional(payload, "markableCount", decode_int, path),
+        approval=optional(payload, "approval", decode_bool, path),
+        tool_call_id=optional(payload, "toolCallId", decode_str, path),
+        parent_tool_call_id=optional(payload, "parentToolCallId", decode_str, path),
+        plan_file_path=optional(payload, "planFilePath", decode_str, path),
         timeout=optional(payload, "timeout", decode_int, path),
         message=optional(payload, "message", decode_str, path),
         placeholder=optional(payload, "placeholder", decode_str, path),
@@ -3499,8 +3601,8 @@ def parse_clear_context_result(value: object, path: str = "ClearContextResult") 
 def parse_live_connect_result(value: object, path: str = "LiveConnectResult") -> LiveConnectResult:
     payload = expect_object(value, path)
     return LiveConnectResult(
-        voice=required(payload, "voice", decode_str, path),
         sdp_answer=required(payload, "sdpAnswer", decode_str, path),
+        voice=optional(payload, "voice", decode_str, path),
     )
 
 
@@ -3822,7 +3924,7 @@ class WireClient:
         self._command("steer_subagent", params)
 
     def live_start(self, *, voice: str | None = None, instructions: str | None = None) -> str:
-        """Start a live voice session bound to this session; returns the voice in use."""
+        """Start a live voice session bound to this session; returns the voice requested, absent when the account's selected voice is used."""
         params: dict[str, object] = {}
         if voice is not None:
             params["voice"] = voice
@@ -4055,11 +4157,13 @@ class WireClient:
         params["name"] = name
         self._command("set_session_name", params)
 
-    def handoff(self, custom_instructions: str | None = None) -> HandoffResult | None:
-        """Hand the conversation off to a fresh session; null when no handoff was produced."""
+    def handoff(self, *, custom_instructions: str | None = None, local: bool | None = None) -> HandoffResult | None:
+        """Hand the conversation off to a fresh session, or with `local` save a model-free brief and keep the session; null when no handoff was produced."""
         params: dict[str, object] = {}
         if custom_instructions is not None:
             params["customInstructions"] = custom_instructions
+        if local is not None:
+            params["local"] = local
         data = self._command("handoff", params)
         return None if data is None else parse_handoff_result(data, "handoff")
 
@@ -4369,6 +4473,9 @@ __all__ = [
     "AdvisorCatchupEndEvent",
     "AdvisorCatchupStartEvent",
     "AdvisorCostChangedEvent",
+    "AdvisorInfo",
+    "AdvisorModel",
+    "AdvisorStatus",
     "AdvisorYieldedEvent",
     "AgentEndEvent",
     "AgentMessage",
@@ -4396,6 +4503,7 @@ __all__ = [
     "AssistantToolCallEndEvent",
     "AssistantToolCallStartEvent",
     "Attribution",
+    "AudioContent",
     "AutoCompactionAction",
     "AutoCompactionEndEvent",
     "AutoCompactionReason",
@@ -4585,6 +4693,8 @@ __all__ = [
     "parse_advisor_catchup_end_event",
     "parse_advisor_catchup_start_event",
     "parse_advisor_cost_changed_event",
+    "parse_advisor_info",
+    "parse_advisor_model",
     "parse_advisor_yielded_event",
     "parse_agent_end_event",
     "parse_agent_message",
@@ -4610,6 +4720,7 @@ __all__ = [
     "parse_assistant_tool_call_delta_event",
     "parse_assistant_tool_call_end_event",
     "parse_assistant_tool_call_start_event",
+    "parse_audio_content",
     "parse_auto_compaction_end_event",
     "parse_auto_compaction_start_event",
     "parse_auto_retry_end_event",

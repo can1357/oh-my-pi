@@ -17,14 +17,13 @@ import type { LocalProtocolOptions } from "../internal-urls";
 import { resolveApprovedPlan } from "../plan-mode/approved-plan";
 import { autosaveApprovedPlan } from "../plan-mode/plan-autosave";
 import { listPlanFiles, readPlanFile } from "../plan-mode/plan-files";
-import type { PlanModeState } from "../plan-mode/state";
+import { enterPlanTools, leavePlanTools, type PlanToolHost, type PlanToolSnapshot } from "../plan-mode/plan-tools";
 import planYoloHandoffPrompt from "../prompts/system/plan-yolo-handoff.md" with { type: "text" };
 import prewalkChecklistPrompt from "../prompts/system/prewalk-checklist.md" with { type: "text" };
 import prewalkContinuePrompt from "../prompts/system/prewalk-continue.md" with { type: "text" };
 import prewalkPlanPrompt from "../prompts/system/prewalk-plan.md" with { type: "text" };
 import { type ConfiguredThinkingLevel } from "../utils/render-utils";
 import { prewalkWouldBeNoop } from "../thinking/levels";
-import { isMCPToolName } from "../tools/builtin-names";
 import { replaceTabs, truncateToWidth } from "../utils/text-width";
 import { shortenEmbeddedPaths, shortenPath, TRUNCATE_LENGTHS } from "../utils/render-utils";
 import type { PlanProposalHandler } from "../tools/resolve";
@@ -90,7 +89,7 @@ export function canArmPrewalkHandoff(toolNames: readonly string[]): boolean {
 }
 
 /** Capabilities the prewalk coordinator borrows from its owning session. */
-export interface PrewalkCoordinatorHost {
+export interface PrewalkCoordinatorHost extends PlanToolHost {
 	agent: Agent;
 	sessionManager: SessionManager;
 	settings: Settings;
@@ -119,21 +118,9 @@ export interface PrewalkCoordinatorHost {
 	): Promise<boolean>;
 	/** An automatic effort change: recorded and published, without taking ownership like a user selection. */
 	setThinkingLevel(level: ConfiguredThinkingLevel | undefined): void;
-	setActiveToolsByName(names: string[]): Promise<void>;
 	/** Re-resolves settings-gated built-ins, so `todo` follows {@link PrewalkCoordinator.ownsTodo}. */
 	reconcileBuiltinTools(): Promise<void>;
-	restoreNonMCPToolPresentation(
-		nonMCPToolNames: string[],
-		nonMCPMountedToolNames: string[],
-		registeredToolNames: readonly string[],
-	): Promise<void>;
-	getAllToolNames(): string[];
 	getActiveToolNames(): string[];
-	getEnabledToolNames(): string[];
-	getMountedToolCommandNames(): string[];
-	hasBuiltInTool(name: string): boolean;
-	getPlanModeState(): PlanModeState | undefined;
-	setPlanModeState(state: PlanModeState | undefined): void;
 	getPlanReferencePath(): string;
 	setPlanProposalHandler(handler: PlanProposalHandler | null): void;
 	waitForSessionMessagePersistence(message: AgentMessage): Promise<void>;
@@ -172,7 +159,7 @@ export class PrewalkCoordinator {
 	#todoSeen = false;
 	#ownsTodo: boolean;
 	#planYolo: PlanYolo | undefined;
-	#planYoloPreviousNonMCPPresentation: { enabled: string[]; mounted: string[]; registered: string[] } | undefined;
+	#planYoloPreviousNonMCPPresentation: PlanToolSnapshot | undefined;
 	#planYoloArmed = false;
 	#handoff: PrewalkHandoff | undefined;
 	#selectionEpoch = 0;
@@ -221,6 +208,11 @@ export class PrewalkCoordinator {
 	 */
 	get ownsTodo(): boolean {
 		return this.#ownsTodo;
+	}
+
+	/** Whether the session runs with `--plan-yolo`. */
+	get planYoloConfigured(): boolean {
+		return this.#planYolo !== undefined;
 	}
 
 	/** Whether the armed prewalk would perform a model or thinking-level handoff. */
@@ -772,38 +764,17 @@ export class PrewalkCoordinator {
 	async armPlanYoloIfNeeded(): Promise<void> {
 		if (!this.#planYolo || this.#planYoloArmed) return;
 		this.#planYoloArmed = true;
-		const previousEnabledTools = this.#host.getEnabledToolNames();
-		const previousMountedTools = this.#host.getMountedToolCommandNames();
-		const previousRegisteredTools = this.#host.getAllToolNames();
-		const previousPlanModeState = this.#host.getPlanModeState();
-		const planModeState: PlanModeState = {
-			enabled: true,
-			planFilePath: this.#host.getPlanReferencePath() || "local://PLAN.md",
-			workflow: "parallel",
-		};
 		// PlanYolo's injected write drafts the plan file; it is not a user grant.
-		// Publish plan mode before applying the tool set: plan mode confines that
-		// write to the plan file, and SessionTools presents `propose` top-level from
-		// it when `propose` cannot run as a `bash` command.
-		this.#host.setPlanModeState(planModeState);
-		// Only the built-in write enforces plan mode's plan-file guard. A shadowing
-		// extension `write` would let the plan phase mutate the workspace, so it is
-		// left out of the plan tool set.
-		const planTools = this.#host.hasBuiltInTool("write")
-			? [...previousEnabledTools, "write"]
-			: previousEnabledTools.filter(name => name !== "write");
 		try {
-			await this.#host.setActiveToolsByName([...new Set(planTools)]);
+			this.#planYoloPreviousNonMCPPresentation = await enterPlanTools(this.#host, {
+				enabled: true,
+				planFilePath: this.#host.getPlanReferencePath() || "local://PLAN.md",
+				workflow: "parallel",
+			});
 		} catch (error) {
-			this.#host.setPlanModeState(previousPlanModeState);
 			this.#planYoloArmed = false;
 			throw error;
 		}
-		this.#planYoloPreviousNonMCPPresentation = {
-			enabled: previousEnabledTools.filter(name => !isMCPToolName(name)),
-			mounted: previousMountedTools.filter(name => !isMCPToolName(name)),
-			registered: previousRegisteredTools,
-		};
 		this.#host.setPlanProposalHandler(title => this.#finalizePlanYoloProposal(title));
 	}
 
@@ -881,20 +852,9 @@ export class PrewalkCoordinator {
 				"plan-yolo",
 			);
 		}
-		this.#host.setPlanModeState(undefined);
 		const previousPresentation = this.#planYoloPreviousNonMCPPresentation;
-		try {
-			if (previousPresentation) {
-				await this.#host.restoreNonMCPToolPresentation(
-					previousPresentation.enabled,
-					previousPresentation.mounted,
-					previousPresentation.registered,
-				);
-			}
-		} catch (error) {
-			this.#host.setPlanModeState(state);
-			throw error;
-		}
+		if (previousPresentation) await leavePlanTools(this.#host, previousPresentation);
+		else this.#host.setPlanModeState(undefined);
 		this.#host.setPlanProposalHandler(null);
 		this.#planYolo = undefined;
 		this.#planYoloPreviousNonMCPPresentation = undefined;

@@ -14,7 +14,12 @@ import type { ExecutorBackend, ExecutorBackendResult } from "../eval/backend";
 import type { EvalDisplayOutput } from "../eval/types";
 import { EVAL_TIMEOUT_PAUSE_OP, EVAL_TIMEOUT_RESUME_OP } from "../eval/bridge-timeout";
 import { IdleTimeout } from "../eval/idle-timeout";
-import { evalPreludeSummary, getEnabledEvalPreludes, noteEvalPreludesNamed } from "../eval/preludes";
+import {
+	evalPreludeSummary,
+	getEnabledEvalPreludes,
+	hasEvalPreludeGuide,
+	noteEvalPreludesNamed,
+} from "../eval/preludes";
 import { type PreparedEvalSource, prepareEvalSource } from "../eval/input";
 import type { BackendProbeOptions } from "../eval/probe";
 import { defaultEvalSessionId } from "../eval/session-id";
@@ -46,7 +51,12 @@ import type { ToolSession } from ".";
 import { truncateForPrompt } from "./approval";
 import { resolveAdvertisedEvalBackends, resolveEvalBackends } from "./eval-backends";
 import { formatOutputNotice } from "./output-meta-format";
-import { resolveOutputMaxColumns, resolveOutputSinkArtifactMaxBytes, resolveOutputSinkHeadBytes } from "./output-meta";
+import {
+	resolveArtifactSpillThreshold,
+	resolveOutputMaxColumns,
+	resolveOutputSinkArtifactMaxBytes,
+	resolveOutputSinkWindows,
+} from "./output-meta";
 import { ToolAbortError, ToolError, throwIfAborted } from "./tool-errors";
 import { hasWaitTool } from "./wait";
 import { toolResult } from "./tool-result";
@@ -127,29 +137,27 @@ const LIVE_UPDATE_INTERVAL_MS = 50;
 export function getEvalToolDescription(options: EvalToolDescriptionOptions = {}): string {
 	const preludes: { name: string; summary: string }[] = [];
 	const firstCallPreludes: { name: string; summary: string }[] = [];
-	const inlinePreludes: { name: string; documentation: string }[] = [];
-	for (const prelude of options.preludes ?? []) {
-		if (prelude.inlineDocumentation && !options.inlineTopics) {
-			const documentation = prelude.documentation.trim();
-			if (documentation) inlinePreludes.push({ name: prelude.name, documentation });
-			continue;
-		}
+	// An inline listing needs both each summary and its full topic. Read live documentation
+	// (e.g. computer's act helpers) once, not separately for the two render paths.
+	const definitions: EvalToolDescriptionOptions["preludes"] = options.inlineTopics
+		? options.preludes?.map(({ name, documentation, summary, topics }) => ({ name, documentation, summary, topics }))
+		: options.preludes;
+	for (const prelude of definitions ?? []) {
 		const summary = evalPreludeSummary(prelude);
 		if (summary === undefined) continue;
 		// Without `read` every topic is inlined in full, so a first-call guide changes nothing there.
-		const firstCall = prelude.firstCallDocumentation?.trim() && options.firstCallGuides && !options.inlineTopics;
+		const firstCall = options.firstCallGuides && !options.inlineTopics && hasEvalPreludeGuide(prelude);
 		(firstCall ? firstCallPreludes : preludes).push({ name: prelude.name, summary });
 	}
-	const inlineTopics = options.inlineTopics ? Object.values(getEvalDocTopics(options)) : [];
+	const inlineTopics = options.inlineTopics ? getEvalDocTopics({ ...options, preludes: definitions }) : undefined;
 	const description = prompt.doc(evalDescription, {
 		...evalTemplateContext(options),
 		preludes,
 		firstCallPreludes: firstCallPreludes.length > 0 ? firstCallPreludes : undefined,
 		toolNames: options.toolNames,
-		inlinePreludes,
-		inlineTopics: inlineTopics.length > 0,
+		inlineTopics: inlineTopics !== undefined,
 	});
-	for (const topic of inlineTopics) description.block("inlineTopics").append(topic);
+	for (const name in inlineTopics) description.block("inlineTopics").append(inlineTopics[name]);
 	return description.render();
 }
 
@@ -433,17 +441,16 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 		const run = (
 			runSignal: AbortSignal | undefined,
 			emitUpdate: EmitUpdate | undefined,
-			foreground: () => boolean,
 			journal?: LineJournal,
 		): Promise<AgentToolResult<EvalToolDetails | undefined>> => {
-			const execution = this.#runCell(session, cell, runSignal, emitUpdate, foreground, journal);
+			const execution = this.#runCell(session, cell, runSignal, emitUpdate, journal);
 			return session.trackEvalExecution?.(execution, sessionAbortController) ?? execution;
 		};
 
 		const autoBgManager = session.asyncJobManager;
 		// At the running-job cap, run in the foreground instead of failing until a slot frees up.
 		if (!autoBgManager || autoBgManager.atCapacity) {
-			return await run(signal, emitToolUpdate, () => true);
+			return await run(signal, emitToolUpdate);
 		}
 
 		// The cell budget pauses across bridge calls, so a cell may outlive it in wall time.
@@ -467,9 +474,9 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 			label,
 			async ({ jobId, signal: runSignal, reportProgress }) => {
 				const asyncState = (state: JobFrameState) => ({ state, jobId, type: "eval" }) as const;
-				// Backgrounded frames carry `details.async` and omit replies (the call already drew them).
+				// Backgrounded frames carry `details.async`.
 				const showJobFrame = (text: string, details: EvalToolDetails | undefined, state: JobFrameState) => {
-					if (backgrounded) emitToolUpdate?.(text, { ...details, replies: undefined, async: asyncState(state) });
+					if (backgrounded) emitToolUpdate?.(text, { ...details, async: asyncState(state) });
 				};
 				try {
 					const result = await run(
@@ -481,7 +488,6 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 							if (backgrounded) showJobFrame(text, details, "running");
 							else emitToolUpdate?.(text, details);
 						},
-						() => !backgrounded,
 						journal,
 					);
 					const finalText =
@@ -524,6 +530,7 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 				ownerId: session.getAgentId?.() ?? undefined,
 				foreground: true,
 				intent: session.getToolCallIntent?.(toolCallId),
+				toolCallId,
 			},
 		);
 
@@ -570,8 +577,6 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 		cell: ResolvedEvalCell,
 		signal: AbortSignal | undefined,
 		emitUpdate: EmitUpdate | undefined,
-		/** Whether the call still waits on the cell; `out://` replies are drawn only then. */
-		foreground: () => boolean,
 		journal?: LineJournal,
 	): Promise<AgentToolResult<EvalToolDetails | undefined>> {
 		const { backend, notice, excludeWebP } = cell;
@@ -582,7 +587,6 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 		const tailBuffer = new TailBuffer(DEFAULT_MAX_BYTES * 2);
 		const shellNotices: string[] = [];
 		const images: ImageContent[] = [];
-		const replies: string[] = [];
 		const cellResult: EvalCellResult = {
 			index: 0,
 			title: cell.title,
@@ -608,7 +612,6 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 				],
 			};
 			if (live && images.length > 0) details.images = images;
-			if (replies.length > 0) details.replies = live ? [...replies] : replies;
 			if (notice) details.notice = notice;
 			return details;
 		};
@@ -631,7 +634,7 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 
 		const outputSink = new OutputSink({
 			allocateArtifact: session.allocateOutputArtifact,
-			headBytes: resolveOutputSinkHeadBytes(session.settings),
+			...resolveOutputSinkWindows(session.settings),
 			artifactMaxBytes: resolveOutputSinkArtifactMaxBytes(session.settings),
 			maxColumns: resolveOutputMaxColumns(session.settings),
 			onChunk: chunk => {
@@ -669,18 +672,6 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 					packages: cell.packages,
 					environment: cell.environment,
 					onChunk: chunk => outputSink.push(chunk),
-					// `out://` writes from bridged calls; nothing draws them once the call has returned.
-					onReply: text => {
-						if (!foreground()) {
-							throw new ToolError(
-								"out:// replies reach the user only while the eval cell runs in the foreground.",
-							);
-						}
-						replies.push(text);
-						// Publish now rather than on the timer, so a cell backgrounded right after still carries it.
-						pushUpdate();
-						flushUpdate();
-					},
 					onFileChange: change => changes.add(change),
 					onStatus: event => {
 						if (event.op === EVAL_TIMEOUT_PAUSE_OP) return idle?.pause();
@@ -760,7 +751,7 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 					? formatLogLines(
 							cellStatus.statusEvents ?? [],
 							loggedLines,
-							DEFAULT_MAX_BYTES -
+							resolveArtifactSpillThreshold(session.settings) -
 								(notice ? Buffer.byteLength(notice, "utf-8") + 2 : 0) -
 								(leading ? Buffer.byteLength(leading, "utf-8") + 2 : 0) -
 								(trailing ? Buffer.byteLength(trailing, "utf-8") + 2 : 0),

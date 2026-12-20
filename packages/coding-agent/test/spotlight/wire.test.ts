@@ -11,6 +11,7 @@ import { resolveToolCallIntent } from "@oh-my-pi/pi-coding-agent/job-widgets/int
 import type { CustomEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import type { AgentStorageApi } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
+import { createSpotlightClient } from "@oh-my-pi/pi-coding-agent/spotlight/access";
 import { SpotlightClient, spotlightAccess } from "@oh-my-pi/pi-coding-agent/spotlight/client";
 import { type CalledToolResult, shapeCalledTool } from "@oh-my-pi/pi-coding-agent/spotlight/index";
 import { buildCallContext, callSummary } from "@oh-my-pi/pi-coding-agent/spotlight/context";
@@ -30,7 +31,7 @@ import { wrapToolWithMetaNotice } from "@oh-my-pi/pi-coding-agent/tools/output-m
 import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
 import { reasonShows, type SpotlightReason, spotlightDetails } from "@oh-my-pi/pi-coding-agent/tools/details/spotlight";
 import { formatOutputNotice } from "@oh-my-pi/pi-coding-agent/tools/output-meta-format";
-import { removeWithRetries } from "@oh-my-pi/pi-utils";
+import { CLIENT_IDENTITY, removeWithRetries } from "@oh-my-pi/pi-utils";
 import { asGlobalFetch, mockFetch } from "../helpers/fetch-mock";
 
 const tmpDirs: string[] = [];
@@ -56,8 +57,7 @@ afterEach(async () => {
 });
 
 /**
- * A Spotlight endpoint stand-in: `score` rates each item, or `hang` never answers (the request runs into its
- * timeout). Warm-up requests are refused at once so none outlives a test.
+ * A ranking endpoint stand-in: `score` rates each item, or `hang` lets the request run into its timeout.
  */
 function fakeSpotlight(options: {
 	score?: (item: string) => number;
@@ -71,7 +71,6 @@ function fakeSpotlight(options: {
 			questions: Record<string, unknown>;
 			source: string;
 		};
-		if (body.items.length === 1 && body.items[0] === "ok") throw new Error("warm-up refused");
 		options.onSource?.(body.source);
 		if (options.hang) {
 			const aborted = Promise.withResolvers<never>();
@@ -334,7 +333,7 @@ describe("spotlight shaping hooks", () => {
 		expect(entry.error).toBeUndefined();
 	});
 
-	it("reports a lost Stencil credential once per loss, not on warm-up, and again after a re-sign-in", async () => {
+	it("reports a lost Stencil credential once per loss, not on access checks, and again after a re-sign-in", async () => {
 		const credential = new StencilCredential();
 		const tokens: (string | null)[] = [null, null, null, "test-token", null];
 		vi.spyOn(credential, "resolve").mockImplementation(async () => tokens.shift() ?? null);
@@ -348,8 +347,9 @@ describe("spotlight shaping hooks", () => {
 		client.onCredentialMissing = () => missing++;
 		const score = () => scoreOnce(client);
 
-		// The warm-up finds no credential too, but leaves it to the first ranking: one report below, not two.
-		client.warm();
+		// A background check leaves it to the first ranking to report a missing credential.
+		await client.probeAccess();
+		expect(missing).toBe(0);
 		const unsigned = await score();
 		expect(unsigned.scores).toBeNull();
 		expect(unsigned.usage.failureCauses).toEqual({ no_credential: 1 });
@@ -363,6 +363,25 @@ describe("spotlight shaping hooks", () => {
 });
 
 describe("Spotlight request transport", () => {
+	it.each([undefined, "whiskers-1.0.0", "local-ranker"])("sends the configured Spotlight model %s", async model => {
+		const url = "http://spotlight.test/v1/spotlight";
+		const settings = Settings.isolated({
+			"spotlight.experiment.enabled": true,
+			"spotlight.url": url,
+			...(model && { "spotlight.model": model }),
+		});
+		const credential = new StencilCredential();
+		vi.spyOn(credential, "resolve").mockResolvedValue("test-token");
+		vi.spyOn(globalThis, "fetch").mockImplementation(
+			asGlobalFetch((input, init) => {
+				expect(String(input)).toBe(url);
+				expect(JSON.parse(requestBodyText(init)!).model).toBe(model ?? "whiskers-latest");
+				return Response.json({ answers: { q: { scores: [1] } }, usage: { input_tokens: 1 } });
+			}),
+		);
+		const client = createSpotlightClient(settings, { credential });
+		await client.rank({ state: {}, source: "read", items: ["x"], questions: { q: "?" } });
+	});
 	it.each([
 		{ name: "plain", item: "🔭", encoding: null },
 		{ name: "zstd", item: "🔭\t星\n".repeat(130_000), encoding: "zstd" },
@@ -383,6 +402,35 @@ describe("Spotlight request transport", () => {
 		expect((await client.rank({ state: {}, source: "read", items: [item], questions: { q: "?" } })).scores).toEqual({
 			q: [1],
 		});
+	});
+
+	it("names omp and the live session on each ranking, and no session outside one", async () => {
+		const sent: Headers[] = [];
+		const credential = new StencilCredential();
+		vi.spyOn(credential, "resolve").mockResolvedValue("test-token");
+		let sessionId: string | undefined = "session-1";
+		const client = new SpotlightClient({
+			url: "http://spotlight.test/v1/spotlight",
+			timeoutMs: 2_000,
+			credential,
+			sessionId: () => sessionId,
+			fetch: asGlobalFetch((_url, init) => {
+				sent.push(new Headers(init?.headers));
+				return Response.json({ answers: { q: { scores: [1] } }, usage: { input_tokens: 1 } });
+			}),
+		});
+		const rank = () => client.rank({ state: {}, source: "read", items: ["x"], questions: { q: "?" } });
+		await rank();
+		sessionId = "session-2";
+		await rank();
+		sessionId = undefined;
+		await rank();
+		expect(sent.map(headers => headers.get("x-stencil-client"))).toEqual([
+			CLIENT_IDENTITY,
+			CLIENT_IDENTITY,
+			CLIENT_IDENTITY,
+		]);
+		expect(sent.map(headers => headers.get("x-session-id"))).toEqual(["session-1", "session-2", null]);
 	});
 
 	it("does not upload a large request after caller cancellation", async () => {
@@ -408,126 +456,180 @@ describe("Spotlight request transport", () => {
 	});
 });
 
+/** Cloud's refusals of an account that omp must not meet again on every ranking. */
+const ACCOUNT_REFUSALS = [
+	{ status: 403, error: "waitlisted", message: "This Stencil account does not have Stencil Cloud access yet." },
+	{ status: 402, error: "plan_required", message: "An active omp pass plan is required to use this endpoint." },
+];
+
 describe("spotlight access denial", () => {
-	it("stops asking for a waitlisted account, says so once, and asks again for another account", async () => {
-		const credential = new StencilCredential();
-		let token = "waitlisted-account";
-		const resolve = vi.spyOn(credential, "resolve").mockImplementation(async () => token);
-		const sent: (string | null)[] = [];
-		const denying = (async (_url: string | URL | Request, init?: RequestInit) => {
-			const headers = new Headers(init?.headers);
-			sent.push(headers.get("user-agent"));
-			if (headers.get("authorization") === "Bearer waitlisted-account") {
-				return Response.json(
-					{ error: "waitlisted", message: "This Stencil account does not have Stencil Cloud access yet." },
-					{ status: 403 },
-				);
+	it.each(ACCOUNT_REFUSALS)(
+		"stops asking after a $status $error, says so once, and asks again for another account",
+		async refusal => {
+			const credential = new StencilCredential();
+			let token = "refused-account";
+			vi.spyOn(credential, "resolve").mockImplementation(async () => token);
+			const sent: (string | null)[] = [];
+			const denying = (async (_url: string | URL | Request, init?: RequestInit) => {
+				const headers = new Headers(init?.headers);
+				sent.push(headers.get("user-agent"));
+				if (headers.get("authorization") === "Bearer refused-account") {
+					return Response.json({ error: refusal.error, message: refusal.message }, { status: refusal.status });
+				}
+				return Response.json({ answers: { line: { scores: [0.5] } }, usage: { input_tokens: 1 } });
+			}) as typeof fetch;
+			const client = new SpotlightClient({
+				url: `http://refused-${refusal.status}.test/v1/spotlight`,
+				timeoutMs: 2_000,
+				credential,
+				fetch: denying,
+			});
+			const denied: string[] = [];
+			client.onAccessDenied = reason => denied.push(reason);
+			const score = () => scoreOnce(client);
+
+			for (let call = 0; call < 3; call++) {
+				const result = await score();
+				expect(result.scores).toBeNull();
+				expect(result.usage.failureCauses).toEqual({ [refusal.error]: 1 });
 			}
-			return Response.json({ answers: { line: { scores: [0.5] } }, usage: { input_tokens: 1 } });
-		}) as typeof fetch;
-		const client = new SpotlightClient({
-			url: "http://waitlisted.test/v1/spotlight",
-			timeoutMs: 2_000,
-			credential,
-			fetch: denying,
-		});
-		const denied: string[] = [];
-		client.onAccessDenied = reason => denied.push(reason);
-		const score = () => scoreOnce(client);
+			await client.probeAccess();
+			expect(sent).toHaveLength(1);
+			expect(sent[0]).toStartWith("omp/");
+			expect(denied).toEqual([refusal.message]);
 
-		for (let call = 0; call < 3; call++) {
-			const result = await score();
-			expect(result.scores).toBeNull();
-			expect(result.usage.failureCauses).toEqual({ waitlisted: 1 });
-		}
-		// The warm-up stays quiet too: it would send right after its credential lookup settles.
-		client.warm();
-		await resolve.mock.results.at(-1)?.value;
-		expect(sent).toHaveLength(1);
-		expect(sent[0]).toStartWith("omp/");
-		expect(denied).toEqual(["This Stencil account does not have Stencil Cloud access yet."]);
-
-		token = "admitted-account";
-		expect((await score()).scores).toEqual([0.5]);
-		expect(sent).toHaveLength(2);
-	});
+			token = "admitted-account";
+			expect((await score()).scores).toEqual([0.5]);
+			expect(sent).toHaveLength(2);
+		},
+	);
 });
 
 describe("spotlight access verdicts in agent.db", () => {
 	/** agent.db's cache table as another omp process sees it: rows expire at their `expiresAtSec`. */
 	const agentDb = () => {
 		const rows = new Map<string, { value: string; expiresAtSec: number }>();
-		const storage = {
-			getCache: (key: string) => {
-				const row = rows.get(key);
-				return row && row.expiresAtSec * 1000 > Date.now() ? row.value : null;
-			},
-			setCache: (key: string, value: string, expiresAtSec: number) => rows.set(key, { value, expiresAtSec }),
-		} as unknown as AgentStorageApi;
-		return { rows, storage };
+		const open = () =>
+			({
+				getCache: (key: string) => {
+					const row = rows.get(key);
+					return row && row.expiresAtSec * 1000 > Date.now() ? row.value : null;
+				},
+				setCache: (key: string, value: string, expiresAtSec: number) => rows.set(key, { value, expiresAtSec }),
+			}) as unknown as AgentStorageApi;
+		return { rows, storage: open(), open };
 	};
 	const jwt = (claims: Record<string, unknown>) =>
 		`e30.${Buffer.from(JSON.stringify(claims)).toString("base64url")}.sig`;
-	const client = (url: string, token: string, storage: AgentStorageApi | undefined, fetchImpl: typeof fetch) =>
-		new SpotlightClient({
-			url,
-			timeoutMs: 2_000,
-			credential: { resolve: async () => token, close() {} } as never,
-			fetch: fetchImpl,
-			storage,
-		});
+	const client = (
+		url: string,
+		token: string,
+		storage: AgentStorageApi,
+		fetchImpl: typeof fetch,
+		probeLockPath?: string,
+	) => {
+		const credential = new StencilCredential();
+		vi.spyOn(credential, "resolve").mockResolvedValue(token);
+		return new SpotlightClient({ url, timeoutMs: 2_000, credential, fetch: fetchImpl, storage, probeLockPath });
+	};
 
 	it("grants a login token's account until the token expires, and a probe asks only while unknown", async () => {
 		const url = "http://granted-db.test/v1/spotlight";
 		const exp = Math.floor(Date.now() / 1000) + 3_600;
 		const token = jwt({ sub: "account-1", exp });
-		const { rows, storage } = agentDb();
-		const answer = vi.fn(async () =>
-			Response.json({ answers: { q: { scores: [0.5] } }, usage: { input_tokens: 1 } }),
-		);
+		const { rows, storage, open } = agentDb();
+		const answer = vi.fn((input: unknown, init?: RequestInit) => {
+			expect(input).toBe(url);
+			expect(init?.method).toBe("GET");
+			expect(init?.body).toBeUndefined();
+			expect(new Headers(init?.headers).get("authorization")).toBe(`Bearer ${token}`);
+			return new Response(null, { status: 204 });
+		});
 		expect(spotlightAccess(url, token, storage)).toBe("unknown");
 
-		await client(url, token, storage, answer as unknown as typeof fetch).probeAccess();
+		await client(url, token, storage, asGlobalFetch(answer)).probeAccess();
 		expect(answer).toHaveBeenCalledTimes(1);
 		expect([...rows.values()].map(row => row.expiresAtSec)).toEqual([exp]);
-		// A refreshed token of the same account, in another process: the verdict stands, nothing is sent.
+		// A refreshed token and a separately opened handle reuse the stored verdict.
 		const refreshed = jwt({ sub: "account-1", exp: exp + 60 });
-		expect(spotlightAccess(url, refreshed, storage)).toBe("granted");
-		await client(url, refreshed, storage, answer as unknown as typeof fetch).probeAccess();
+		const reopened = open();
+		expect(spotlightAccess(url, refreshed, reopened)).toBe("granted");
+		await client(url, refreshed, reopened, asGlobalFetch(answer)).probeAccess();
 		expect(answer).toHaveBeenCalledTimes(1);
 		// This process holds no verdict of its own: without agent.db the account is still unknown.
 		expect(spotlightAccess(url, refreshed)).toBe("unknown");
 	});
 
-	it("keeps a denial another process met from being sent again, without storing the API key", async () => {
-		const url = "http://denied-db.test/v1/spotlight";
-		const apiKey = "sk-stencil-denied-db";
-		const { rows, storage } = agentDb();
-		const deny = vi.fn(async () =>
-			Response.json({ error: "waitlisted", message: "No Spotlight access yet." }, { status: 403 }),
-		);
-		await expect(
-			client(url, apiKey, storage, deny as unknown as typeof fetch).rank({
-				state: {},
-				source: "test",
-				items: ["line"],
-				questions: { q: "probe" },
-			}),
-		).rejects.toMatchObject({ status: 403, code: "waitlisted" });
-		expect([...rows.keys()].join(" ")).not.toContain(apiKey);
-
-		const unsent = vi.fn(deny);
-		await expect(
-			client(url, apiKey, storage, unsent as unknown as typeof fetch).rank({
-				state: {},
-				source: "test",
-				items: ["line"],
-				questions: { q: "probe" },
-			}),
-		).rejects.toMatchObject({ status: 403, code: "waitlisted" });
-		expect(unsent).not.toHaveBeenCalled();
-		expect(spotlightAccess(url, apiKey, storage)).toBe("denied");
+	it("coalesces concurrent cold checks across clients with separate cache handles", async () => {
+		const url = "http://concurrent-db.test/v1/spotlight";
+		const token = "shared-key";
+		const { storage, open } = agentDb();
+		const other = open();
+		const lockPath = path.join(await tmpDir(), "spotlight-access");
+		const started = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const answer = vi.fn(async () => {
+			started.resolve();
+			await release.promise;
+			return new Response(null, { status: 204 });
+		});
+		const fetch = asGlobalFetch(answer);
+		const first = client(url, token, storage, fetch, lockPath).probeAccess();
+		await started.promise;
+		const sameHandle = client(url, token, storage, fetch, lockPath).probeAccess();
+		const separateHandle = client(url, token, other, fetch, lockPath).probeAccess();
+		await Promise.resolve();
+		release.resolve();
+		await Promise.all([first, sameHandle, separateHandle]);
+		expect(answer).toHaveBeenCalledTimes(1);
+		expect(spotlightAccess(url, token, other)).toBe("granted");
 	});
+
+	it("caches a ranking-only endpoint's inconclusive response without granting or blocking real ranks", async () => {
+		const url = "http://legacy-db.test/v1/spotlight";
+		const token = "legacy-key";
+		const { storage, open } = agentDb();
+		const response = vi.fn((_url: unknown, init?: RequestInit) =>
+			init?.method === "GET"
+				? new Response("OK")
+				: Response.json({ answers: { line: { scores: [0.5] } }, usage: { input_tokens: 1 } }),
+		);
+		const fetch = asGlobalFetch(response);
+		await client(url, token, storage, fetch).probeAccess();
+		const second = open();
+		expect(spotlightAccess(url, token, second)).toBe("unknown");
+		await client(url, token, second, fetch).probeAccess();
+		expect(response).toHaveBeenCalledTimes(1);
+		expect((await scoreOnce(client(url, token, second, fetch))).scores).toEqual([0.5]);
+		expect(response).toHaveBeenCalledTimes(2);
+	});
+
+	it.each(ACCOUNT_REFUSALS)(
+		"keeps a $status $error another process met from being sent again, without storing the API key",
+		async refusal => {
+			const url = `http://denied-db-${refusal.status}.test/v1/spotlight`;
+			const apiKey = "sk-stencil-denied-db";
+			const { rows, storage, open } = agentDb();
+			const deny = vi.fn(async () =>
+				Response.json({ error: refusal.error, message: refusal.message }, { status: refusal.status }),
+			);
+			await client(url, apiKey, storage, asGlobalFetch(deny)).probeAccess();
+			expect(deny).toHaveBeenCalledTimes(1);
+			expect([...rows.keys()].join(" ")).not.toContain(apiKey);
+
+			const other = open();
+			await expect(
+				client(url, apiKey, other, asGlobalFetch(deny)).rank({
+					state: {},
+					source: "test",
+					items: ["line"],
+					questions: { q: "probe" },
+				}),
+			).rejects.toMatchObject({ status: refusal.status, code: refusal.error });
+			expect(deny).toHaveBeenCalledTimes(1);
+			expect(spotlightAccess(url, apiKey, other)).toBe("denied");
+		},
+	);
 });
 
 describe("spotlight refusals from in front of Cloud", () => {
@@ -663,7 +765,7 @@ describe("spotlight holdout", () => {
 });
 
 describe("spotlight whole reads", () => {
-	it("shows short Markdown, instruction docs, and bounded/raw ranges up to ~3k chars whole, but cuts wider ranges, wide :raw, and long docs", async () => {
+	it("shows short Markdown, instruction docs, bounded ranges up to ~3k chars and :raw up to ~12k whole, but cuts wider ranges and long docs", async () => {
 		const shaped = await experimentSession(undefined, {}, { scoreFree: 1 });
 		const plain = await plainSession();
 		// Every line is past the 400-character cap a cut read applies; any range of a few of them is past ~3k.
@@ -687,18 +789,12 @@ describe("spotlight whole reads", () => {
 			"narrow.ts:1-10,20-30",
 			"narrow.ts:raw:5-40",
 			"wide.ts:raw:5-5",
+			"wide.ts:raw:5-15",
 			"narrow.ts:-20",
 		]) {
 			expect(await read(shaped, target)).toBe(await read(plain, target));
 		}
-		for (const target of [
-			"wide.md",
-			"wide.ts:5-40",
-			"wide.ts:1-10,20-30",
-			"wide.ts:raw:5-40",
-			"wide.ts:-20",
-			"wide.ts:5-",
-		]) {
+		for (const target of ["wide.md", "wide.ts:5-40", "wide.ts:1-10,20-30", "wide.ts:-20", "wide.ts:5-"]) {
 			expect(await read(shaped, target)).not.toBe(await read(plain, target));
 		}
 	});
@@ -734,31 +830,33 @@ describe("spotlight raw reads and path lists", () => {
 		return { shaped, plain };
 	}
 
-	it("returns short and single-line `:raw` reads verbatim, but shapes wide multi-line local `:raw` without capping line width", async () => {
+	it("returns `:raw` reads exactly up to ~12k chars and single-line ones at any size, and a wider multi-line one as its verbatim head", async () => {
 		const { shaped, plain } = await sessions();
 		const tool = new ReadTool(shaped.session);
+		const plainRead = async (path: string) => resultText(await new ReadTool(plain.session).execute("p", { path }));
 
-		// Short `:raw` (≤3k) and single-line wide `:raw:N-N` bypass shaping completely.
-		const shortRaw = await tool.execute("r1", { path: "narrow.ts:5-40:raw" });
-		const plainShort = await new ReadTool(plain.session).execute("r1", { path: "narrow.ts:5-40:raw" });
-		expect(resultText(shortRaw)).toBe(resultText(plainShort));
+		// Short, mid-size (11 rows of ~620 chars) and single-line wide `:raw` reads come back exactly as read.
+		for (const [id, path] of [
+			["r1", "narrow.ts:5-40:raw"],
+			["r2", "wide.ts:raw:5-15"],
+			["r3", "wide.ts:raw:5-5"],
+		]) {
+			expect(resultText(await tool.execute(id, { path }))).toBe(await plainRead(path));
+		}
 
-		const oneLine = await tool.execute("r2", { path: "wide.ts:raw:5-5" });
-		const plainOneLine = await new ReadTool(plain.session).execute("r2", { path: "wide.ts:raw:5-5" });
-		expect(resultText(oneLine)).toBe(resultText(plainOneLine));
-
-		// Wide multi-line local `:raw` (>3k) is windowed (not outlined or column-capped).
-		const wideRaw = await tool.execute("r3", { path: "wide.ts:raw" });
-		const wideText = resultText(wideRaw);
-		expect(wideText.length).toBeLessThan(WIDE.length);
-		expect(wideText).toContain(`const row0 = "${"0".repeat(600)}";`);
-		expect(wideText).not.toContain("chars: line");
+		// Multi-line local `:raw` past ~12k shows its first 14 rows verbatim (6,169 chars for rows 0-9, 1,218 each
+		// after) out of the 46 the read's page held, and names the next range that fits; that range comes back exact.
+		const wideText = resultText(await tool.execute("r4", { path: "wide.ts:raw" }));
+		expect(wideText.trimEnd()).toBe(
+			`${WIDE.split("\n").slice(0, 14).join("\n")}\n[:raw truncated at 12000 chars: lines 1-14 of 1-46 shown verbatim. Read on with wide.ts:15-23:raw.]`,
+		);
+		expect(resultText(await tool.execute("r5", { path: "wide.ts:15-23:raw" }))).toBe(
+			await plainRead("wide.ts:15-23:raw"),
+		);
 
 		const journal = entries(shaped.manager, SPOTLIGHT_ENTRY.shape);
-		expect(journal.map(entry => (entry.stats as Record<string, number>).rawReads ?? 0)).toEqual([1, 1, 0]);
-		expect(journal[2]?.steps).toContain("window");
-		expect(journal[2]?.steps).not.toContain("lines");
-		expect(journal[2]?.steps).not.toContain("outline");
+		expect(journal.map(entry => (entry.stats as Record<string, number>).rawReads ?? 0)).toEqual([1, 1, 1, 1, 1]);
+		expect(journal.map(entry => entry.steps)).toEqual([["none"], ["none"], ["none"], ["raw-truncated"], ["none"]]);
 	});
 
 	it("returns a URL `:raw` read's fetched bytes", async () => {
@@ -1323,6 +1421,30 @@ describe("spotlight shaping of any tool", () => {
 		expect(resultText(result).length).toBeLessThan(text.length / 2);
 	});
 
+	it("collapses what a call wrote only in its own result: a later view of the written file comes back whole", async () => {
+		const run = await experimentSession(ranked());
+		const plan = Array.from({ length: 20 }, (_, i) => `- step ${i + 1}: move ledger shard ${i} behind the edit gate`);
+		const write = { command: `cat > plan.md <<'EOF'\n${plan.join("\n")}\nEOF\ncat plan.md` };
+		const view = { command: "cat plan.md" };
+		const context: Message[] = [
+			{ role: "user", content: "write the plan", timestamp: 0 },
+			{ role: "assistant", content: [{ type: "toolCall", id: "b1", name: "bash", arguments: write }], timestamp: 0 },
+		] as unknown as Message[];
+		run.session.getContextMessages = () => context;
+		vi.spyOn(bashExecutor, "executeBash").mockResolvedValue(bashOutput(plan.join("\n")));
+		const bash = new BashTool(run.session);
+
+		const echo = await bash.execute("b1", write);
+		expect(resultText(echo)).toContain("↺ :");
+
+		context.push(shown("b1", echo), {
+			role: "assistant",
+			content: [{ type: "toolCall", id: "b2", name: "bash", arguments: view }],
+			timestamp: 0,
+		} as unknown as Message);
+		expect(resultText(await bash.execute("b2", view))).toBe(plan.join("\n"));
+	});
+
 	it("collapses a repeated command after an intervening edit, even when the edit echoed the same rows", async () => {
 		const run = await experimentSession(ranked());
 		await agentCall(fakeTool("board", BOARD.join("\n")), run, "t1");
@@ -1385,6 +1507,18 @@ describe("spotlight shaping of any tool", () => {
 		const afterCompaction = await agentCall(next, run, "t3");
 
 		expect(resultText(afterCompaction)).toBe(NEXT_BOARD);
+	});
+
+	it("does not collapse rows from a pruned result when the rest of the context stays in place", async () => {
+		const run = await experimentSession(ranked());
+		const context: Message[] = [{ role: "user", content: "triage the board", timestamp: 0 }, call("t1")];
+		run.session.getContextMessages = () => context;
+		context.push(shown("t1", await agentCall(fakeTool("board", BOARD.join("\n")), run, "t1")), call("t2"));
+		const status = await agentCall(fakeTool("board", "status unavailable"), run, "t2");
+
+		context[2] = shown("t1", { content: [{ type: "text", text: "[result pruned]" }] });
+		context.push(shown("t2", status), call("t3"));
+		expect(resultText(await agentCall(fakeTool("board", NEXT_BOARD), run, "t3"))).toBe(NEXT_BOARD);
 	});
 
 	it("counts a sibling call's result of the same turn as seen before it lands in the context", async () => {

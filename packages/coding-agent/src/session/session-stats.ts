@@ -1,4 +1,4 @@
-import type { Agent, AgentMessage, Tokenizer } from "@oh-my-pi/pi-agent-core";
+import { type Agent, type AgentMessage, type Tokenizer, tokenizerEncodingForModel } from "@oh-my-pi/pi-agent-core";
 import {
 	calculatePromptTokens,
 	findTranscriptUsageAnchor,
@@ -12,6 +12,7 @@ import type { ModelRegistry } from "../config/model-registry";
 import type { Settings } from "../config/settings";
 
 import type { ContextUsage } from "../extensibility/extensions/types";
+import { RemoteUsage } from "../thread/services/auth-remote";
 import {
 	computeNonMessageBreakdown,
 	computeNonMessageTokens,
@@ -114,6 +115,20 @@ export class SessionStatsTracker {
 			sourceRevision: session.settings?.revision,
 			pruneDescriptions: session.agent?.prunesToolDescriptions?.(session.model),
 		});
+	}
+
+	/**
+	 * Whether `assistant`'s provider-reported prompt tokens are in `tokenizer`'s
+	 * units. A turn billed under another encoding (o200k before a switch to a
+	 * Claude model) measures the same history in different tokens, often 1.5×
+	 * apart on code, so usage counts locally until the new model reports its own.
+	 * An unresolvable billing model keeps the anchor: unknown is not different.
+	 */
+	#sharesEncoding(assistant: AssistantMessage, tokenizer: Tokenizer): boolean {
+		const active = this.#host.agent.state.model;
+		if (assistant.provider === active?.provider && assistant.model === active.id) return true;
+		const billed = this.#host.modelRegistry.find(assistant.provider, assistant.model);
+		return billed === undefined || tokenizerEncodingForModel(billed) === tokenizer.encoding;
 	}
 
 	/**
@@ -310,20 +325,23 @@ export class SessionStatsTracker {
 		let anchorAssistant: AssistantMessage | undefined;
 		if (anchorEntry?.message.role === "assistant") {
 			const assistant = anchorEntry.message;
-			anchorAssistant = assistant;
 			anchorIndex = activeMessages.indexOf(assistant);
 			if (anchorIndex === -1) {
 				anchorIndex = activeMessages.findIndex(
 					message => message.role === "assistant" && message.timestamp === assistant.timestamp,
 				);
 			}
+			// A branch-local shake may have credited this anchor without altering the journal row.
+			const projected = activeMessages[anchorIndex];
+			if (projected?.role === "assistant") anchorAssistant = projected;
 		}
 
 		const anchorEpoch = anchorAssistant?.contextSnapshot?.compactionEpoch ?? 0;
 		const useAnchor =
 			anchorAssistant !== undefined &&
 			anchorIndex !== -1 &&
-			(!pending || (anchorIndex >= pending.cutoffCount && anchorEpoch >= pending.epoch));
+			(!pending || (anchorIndex >= pending.cutoffCount && anchorEpoch >= pending.epoch)) &&
+			this.#sharesEncoding(anchorAssistant, tokenizer);
 		if (useAnchor && anchorAssistant) {
 			anchored = true;
 			usedTokens = this.#anchoredUsedTokens(
@@ -350,7 +368,7 @@ export class SessionStatsTracker {
 
 		if (!anchored && !pending && branchEntries.length === 0) {
 			const liveAnchor = findTranscriptUsageAnchor(activeMessages);
-			if (liveAnchor) {
+			if (liveAnchor && this.#sharesEncoding(liveAnchor.message, tokenizer)) {
 				usedTokens = this.#anchoredUsedTokens(
 					correctedPromptTokens(liveAnchor.message),
 					liveAnchor.message.contextSnapshot ?? current,
@@ -449,38 +467,20 @@ export class SessionStatsTracker {
 		};
 	}
 
-	/**
-	 * Apply an estimated prompt-prefix reduction to the current provider anchor.
-	 *
-	 * History after the anchor is estimated live by {@link getContextBreakdown};
-	 * callers must pass only savings from entries already included in the
-	 * anchor's provider-reported prompt. Persisting the correction on the
-	 * assistant snapshot keeps reloads accurate, and the next successful
-	 * assistant response naturally replaces it with a fresh provider anchor.
-	 */
-	recordAnchoredHistoryRewrite(tokensRemoved: number): void {
-		if (!Number.isFinite(tokensRemoved) || tokensRemoved <= 0) return;
-
-		const branchEntries = this.#host.sessionManager.getBranchView();
-		const latestCompaction = getLatestCompactionEntry(branchEntries);
-		const compactionIndex = latestCompaction ? branchEntries.lastIndexOf(latestCompaction) : -1;
-		for (let index = branchEntries.length - 1; index > compactionIndex; index--) {
-			const entry = branchEntries[index];
-			if (entry.type !== "message" || !isTranscriptUsageAnchor(entry.message)) continue;
-			const assistant = entry.message;
-
-			if (!assistant.contextSnapshot) {
-				assistant.contextSnapshot = {
-					promptTokens: calculatePromptTokens(assistant.usage),
-					...this.#currentNonMessageSnapshot(),
-					compactionEpoch: this.#compactionEpoch,
-				};
-			}
-			const snapshot = assistant.contextSnapshot;
-			snapshot.historyRewriteTokensRemoved = (snapshot.historyRewriteTokensRemoved ?? 0) + Math.floor(tokensRemoved);
-			this.#contextUsageRevision++;
-			return;
-		}
+	/** Copy the projected anchor snapshot and credit the prefix that the provider previously billed. */
+	shakeAnchorSnapshot(
+		assistant: AssistantMessage,
+		tokensRemoved: number,
+	): NonNullable<AssistantMessage["contextSnapshot"]> {
+		const snapshot = assistant.contextSnapshot ?? {
+			promptTokens: calculatePromptTokens(assistant.usage),
+			...this.#currentNonMessageSnapshot(),
+			compactionEpoch: this.#compactionEpoch,
+		};
+		return {
+			...snapshot,
+			historyRewriteTokensRemoved: (snapshot.historyRewriteTokensRemoved ?? 0) + Math.floor(tokensRemoved),
+		};
 	}
 
 	/** Sets or clears the in-flight context snapshot. */
@@ -513,11 +513,14 @@ export class SessionStatsTracker {
 	ingestProviderUsageHeaders(response: ProviderResponseMetadata, model?: Model): void {
 		const provider = model?.provider;
 		if (!provider) return;
-		this.#host.modelRegistry.authStorage.usage.ingestHeaders(provider, response.headers, {
+		const { usage } = this.#host.modelRegistry.authStorage;
+		const options = {
 			sessionId: this.#host.agent.sessionId,
 			baseUrl: this.#host.modelRegistry.getProviderBaseUrl?.(provider),
 			responseStatus: response.status,
-		});
+		};
+		if (usage instanceof RemoteUsage) usage.recordHeaders(provider, response.headers, options);
+		else usage.ingestHeaders(provider, response.headers, options);
 	}
 }
 

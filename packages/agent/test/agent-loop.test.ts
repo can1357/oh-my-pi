@@ -373,152 +373,66 @@ describe("agentLoop with AgentMessage", () => {
 		expect(messages.at(-1)?.role).toBe("assistant");
 	});
 
-	// DeepSeek dropping the DSML envelope openers: the healer cannot recover a
-	// call, so the turn ends as plain text with no tool call.
-	const strayDsml =
-		'bash\n<｜DSML｜parameter name="command" string="true">moon check --target native</｜DSML｜parameter>\n</｜DSML｜invoke>\n</｜DSML｜tool_calls>';
-	// DSML leak recovery applies only to DSML-speaking (DeepSeek-class) models.
-	const deepseek = (responses: MockResponseSource, id = "deepseek-v4-flash") => createMockModel({ id, responses });
-
-	it("tells the model its tool call failed when a turn ends with leaked DSML markup", async () => {
-		let retryContext: Message[] = [];
-		const { messages, mock } = await runLoop({
-			mock: deepseek([
-				{ content: [`Checking the build.\n${strayDsml}`] },
-				context => {
-					retryContext = context.messages;
-					return { content: ["All done."] };
+	it.each<{ name: string; setup: () => LoopSetup; continuesTurn: boolean }>([
+		{
+			name: "a completed tool batch",
+			setup: () => ({ tools: [echoTool()], responses: [{ content: [call("echo", { value: "x" })] }, DONE] }),
+			continuesTurn: false,
+		},
+		{
+			name: "a pause_turn re-sample",
+			setup: () => ({ responses: [{ content: ["Scanning first."], stopDetails: { type: "pause_turn" } }, DONE] }),
+			continuesTurn: true,
+		},
+		{
+			name: "a pause_turn reply whose tool call ran",
+			setup: () => ({
+				tools: [echoTool()],
+				responses: [
+					{ content: [call("echo", { value: "x" })], stopReason: "stop", stopDetails: { type: "pause_turn" } },
+					DONE,
+				],
+			}),
+			continuesTurn: true,
+		},
+		{
+			name: "the rest of a tool call cut at the output limit",
+			setup: () => ({
+				tools: [echoTool()],
+				responses: [{ content: [call("echo", { value: "x" })], stopReason: "length" }, DONE],
+			}),
+			continuesTurn: true,
+		},
+		{
+			name: "the forced call of a soft tool requirement",
+			setup: () => {
+				const executed: string[] = [];
+				const reminder = createUserMessage("resolve the pending preview");
+				return {
+					tools: [echoTool(executed)],
+					responses: [{ content: [call("other")] }, { content: [call("echo", { value: "x" })] }, DONE],
+					getToolChoice: () =>
+						executed.length === 0
+							? { soft: true as const, id: "preview-1", toolName: "echo", reminder: [reminder] }
+							: undefined,
+				};
+			},
+			continuesTurn: true,
+		},
+	])(
+		"tells the turn-end hook whether the next request continues the turn after $name",
+		async ({ setup, continuesTurn }) => {
+			const ends: Array<{ willContinue: boolean | undefined; continuesTurn: boolean | undefined }> = [];
+			await runLoop({
+				...setup(),
+				onTurnEnd: (_messages, _signal, context) => {
+					ends.push({ willContinue: context?.willContinue, continuesTurn: context?.continuesTurn });
 				},
-			]),
-			convertToLlm: messages => messages.filter(m => m.role !== "custom") as Message[],
-		});
+			});
 
-		expect(mock.calls).toHaveLength(2);
-		expect(messages.map(m => m.role)).toEqual(["user", "assistant", "developer", "assistant"]);
-		expect(retryContext.map(m => m.role)).toEqual(["user", "assistant", "developer"]);
-		// The broken call (tool-name line included) never reaches history.
-		expect((messages[1] as AssistantMessage).content).toEqual([{ type: "text", text: "Checking the build." }]);
-		expect(JSON.stringify(retryContext[1])).not.toContain("DSML");
-		const nudgeText = JSON.stringify(retryContext.at(-1));
-		expect(nudgeText).toContain("Tool call failed");
-		// The correction teaches the complete envelope the model must emit.
-		expect(nudgeText).toContain('<｜DSML｜invoke name=\\"TOOL_NAME\\">');
-	});
-
-	it("removes doubled-pipe residue from committed thinking and text before retrying", async () => {
-		const { messages } = await runLoop({
-			mock: deepseek([
-				{
-					content: [
-						{ type: "thinking", thinking: "Plan.</｜｜DSML｜｜parameter>" },
-						{ type: "thinking", thinking: "Signed.</｜｜DSML｜｜parameter>", thinkingSignature: "signed" },
-						"Checking the build.</｜｜DSML｜｜invoke>",
-					],
-				},
-				DONE,
-			]),
-		});
-
-		expect((messages[1] as AssistantMessage).content).toEqual([
-			{ type: "thinking", thinking: "Plan.", duration: expect.any(Number) },
-			{ type: "text", text: "Checking the build." },
-		]);
-		expect(messages.map(message => message.role)).toEqual(["user", "assistant", "developer", "assistant"]);
-	});
-
-	it("removes doubled-pipe wrapper residue alongside an executed tool call", async () => {
-		const executed: string[] = [];
-		const { messages } = await runLoop({
-			tools: [echoTool(executed)],
-			mock: deepseek([
-				{
-					content: [
-						{
-							type: "thinking",
-							thinking: "Ready.</｜｜DSML｜｜parameter>",
-							thinkingSignature: "reasoning_content",
-						},
-						call("echo", { value: "build passed" }),
-						"Reported.</｜｜DSML｜｜ calls>",
-					],
-				},
-				DONE,
-			]),
-		});
-
-		expect(executed).toEqual(["build passed"]);
-		expect((messages[1] as AssistantMessage).content).toEqual([
-			expect.objectContaining({ type: "toolCall", name: "echo" }),
-			{ type: "text", text: "Reported." },
-		]);
-		expect(messages.some(message => message.role === "developer")).toBe(false);
-	});
-
-	it("cuts leaked DSML off structured tool-call arguments before they run", async () => {
-		const executed: string[] = [];
-		// Verbatim shape from a DeepSeek-on-OpenRouter session: the closer (with a
-		// stray space) and the next parameter's opener landed inside the JSON value.
-		const leaked = "rg -n 'metadata' src/dict.rs</｜DSML｜ parameter>|<parameter name=";
-		const quoted = "rg -n '</｜DSML｜parameter>' src";
-		const { messages } = await runLoop({
-			tools: [echoTool(executed)],
-			mock: deepseek([{ content: [call("echo", { value: leaked }), call("echo", { value: quoted })] }, DONE]),
-		});
-
-		// Deliberately quoted DSML (a grep pattern) is an argument, not a leak.
-		expect(executed).toEqual(["rg -n 'metadata' src/dict.rs", quoted]);
-		expect((messages[1] as AssistantMessage).content).toEqual([
-			expect.objectContaining({ type: "toolCall", arguments: { value: "rg -n 'metadata' src/dict.rs" } }),
-			expect.objectContaining({ type: "toolCall", arguments: { value: quoted } }),
-		]);
-		expect(messages.some(message => message.role === "developer")).toBe(false);
-	});
-
-	it.each([
-		["prose that follows a removed DSML call", `Checking the build.\n${strayDsml}\nThe build passed.`],
-		[
-			"a leaked call whose closers never arrived, ending it at the next blank line",
-			'Checking the build.\nbash\n<｜DSML｜parameter name="command" string="true">moon check --target native\n\nThe build passed.',
-		],
-	])("keeps %s", async (_label, leak) => {
-		const { messages, mock } = await runLoop({ mock: deepseek([{ content: [leak] }, DONE]) });
-
-		expect((messages[1] as AssistantMessage).content).toEqual([
-			{ type: "text", text: "Checking the build.\n\nThe build passed." },
-		]);
-		expect(mock.calls).toHaveLength(2);
-	});
-
-	it("stops nudging after repeated DSML leaks", async () => {
-		function* leakForever(): Generator<MockResponse> {
-			while (true) yield { content: [strayDsml] };
-		}
-		const { messages, mock } = await runLoop({ mock: deepseek(leakForever()) });
-
-		// Initial sample + MAX_DSML_LEAK_NUDGES (2) corrections, then the loop yields.
-		expect(mock.calls).toHaveLength(3);
-		expect(messages.at(-1)?.role).toBe("assistant");
-		// Even the turn past the nudge cap is committed without the markup.
-		expect(JSON.stringify(messages)).not.toContain("moon check");
-	});
-
-	it.each([
-		[
-			"DSML quoted in a code fence",
-			"deepseek-v4-flash",
-			`The envelope looks like:\n\`\`\`text\n${strayDsml}\n\`\`\``,
-		],
-		[
-			"DSML in a non-DeepSeek model's prose",
-			"claude-sonnet-4-6",
-			'The literal token <｜DSML｜parameter name="x"> is part of the specification.',
-		],
-	])("leaves %s untouched", async (_label, id, prose) => {
-		const { messages, mock } = await runLoop({ mock: deepseek([{ content: [prose] }], id) });
-
-		expect(mock.calls).toHaveLength(1);
-		expect((messages.at(-1) as AssistantMessage).content).toEqual([{ type: "text", text: prose }]);
-	});
+			expect(ends[0]).toEqual({ willContinue: true, continuesTurn });
+		},
+	);
 
 	it("retries when harmony leakage reaches the committed assistant message (openai-codex)", async () => {
 		// Mitigation only engages for openai-codex.
@@ -2023,6 +1937,61 @@ describe("agentLoop with AgentMessage", () => {
 			).rejects.toThrow("follow-up preparation aborted");
 			expect(delivered).toBe(true);
 			expect(committed).toBe(false);
+			expect(discarded).toBeInstanceOf(Error);
+		});
+
+		it("discards stop-boundary asides and rethrows the original value when the follow-up rejection cannot be stringified", async () => {
+			let committed = false;
+			let discarded: Error | undefined;
+			const aside = hookedAside("completion", {
+				commit: () => (committed = true),
+				discard: error => (discarded = error),
+			});
+			const thrown = {
+				toString(): string {
+					throw new Error("unstringifiable");
+				},
+			};
+			let delivered = false;
+
+			await expect(
+				runLoop({
+					responses: [DONE],
+					getAsideMessages: async boundary => {
+						if (delivered || boundary !== "stop") return [];
+						delivered = true;
+						return [() => aside];
+					},
+					getFollowUpMessages: async () => {
+						throw thrown;
+					},
+				}),
+			).rejects.toBe(thrown);
+			expect(committed).toBe(false);
+			expect(discarded).toBeInstanceOf(Error);
+		});
+
+		it("discards resolved asides and rethrows the original value when an aside thunk throws an unstringifiable value", async () => {
+			let discarded: Error | undefined;
+			const aside = hookedAside("completion", { discard: error => (discarded = error) });
+			const thrown: object = Object.create(null);
+			let delivered = false;
+
+			await expect(
+				runLoop({
+					responses: [DONE],
+					getAsideMessages: async () => {
+						if (delivered) return [];
+						delivered = true;
+						return [
+							() => aside,
+							() => {
+								throw thrown;
+							},
+						];
+					},
+				}),
+			).rejects.toBe(thrown);
 			expect(discarded).toBeInstanceOf(Error);
 		});
 

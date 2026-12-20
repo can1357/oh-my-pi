@@ -193,7 +193,7 @@ interface MemoryInstructionSession {
  * rebuilds, and tells whether a request has bound its prompt.
  */
 type MemoryStartupSession = MemoryInstructionSession &
-	Pick<AgentSession, "runToolRegistryMutation" | "refreshBaseSystemPrompt" | "promptUnanswered" | "isStreaming">;
+	Pick<AgentSession, "runToolRegistryMutation" | "proposeHeadRefresh" | "promptUnanswered" | "isStreaming">;
 
 interface MemoryToolDeveloperInstructionsSnapshot {
 	summary: string;
@@ -414,7 +414,7 @@ export async function refreshMemoryToolDeveloperInstructionsCacheAfterStartup(
 		const staged = cacheMemoryToolDeveloperInstructions(session, sessionFile, root, snapshot, settings);
 		let published = false;
 		try {
-			await session.refreshBaseSystemPrompt(() => cache.get(owner) === staged && adoptable(), {
+			await session.proposeHeadRefresh(() => cache.get(owner) === staged && adoptable(), {
 				onPublished: () => {
 					published = true;
 					// Record only a change: the first build may have recorded this snapshot already.

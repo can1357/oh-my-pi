@@ -70,6 +70,8 @@ export class StandardResponsesWebSocketSession {
 			onChainResult?: (accepted: boolean) => void;
 			/** Synchronous admission run right before each `response.create` is sent; a throw leaves it unsent. */
 			beforeSend?: () => void;
+			/** Receives the input each frame actually sends: a chained frame sends only its delta. */
+			onSend?: (input: ResponseCreateParamsBase["input"]) => void;
 		},
 	): AsyncGenerator<ResponseStreamEvent> {
 		this.#completed = false;
@@ -96,6 +98,7 @@ export class StandardResponsesWebSocketSession {
 			try {
 				const closedError = this.connection.closedError;
 				if (closedError) throw closedError;
+				options.onSend?.(wireRequest.input);
 				for await (const raw of this.connection.streamRequest(
 					{ send: wireRequest },
 					{},

@@ -1,6 +1,9 @@
+import { resolveCatalogPolicy } from "@oh-my-pi/pi-catalog/compat/catalog-policy";
+import { stencilCloudTunnelUrl } from "@oh-my-pi/pi-catalog/wire/stencil-cloud";
 import { logger, resolveExtraCa, withExtraCaInit } from "@oh-my-pi/pi-utils";
 import type * as CoworkFetchModule from "../providers/cowork-fetch";
 import { withInferenceUserAgent } from "../providers/inference-headers";
+import { piNativeTunnelUrl } from "../providers/pi-native-client";
 
 // Lazy loader: keeps cowork-fetch (node:https, internal:http, node:tls, node:zlib)
 // off CLI startup until an Anthropic Messages request actually runs.
@@ -8,6 +11,20 @@ let coworkFetchPromise: Promise<typeof CoworkFetchModule.coworkFetch> | undefine
 import type { Api, FetchImpl, Model, StreamOptions } from "../types";
 import { getProxyForProvider, withProxyInit } from "./proxy";
 import { createFetchRequestDebugSession, isRequestDebugEnabled } from "./request-debug";
+import type * as TunnelFetchModule from "./tunnel-fetch";
+
+// Lazy loader: the delta tunnel brings node:zlib and the WebSocket channel, which only an
+// opted-in request needs.
+let tunnelFetchPromise: Promise<typeof TunnelFetchModule.tunnelFetch> | undefined;
+
+/**
+ * The delta tunnel `model`'s inference POSTs may ride: the `omp auth-gateway` a pi-native provider
+ * streams through, or Stencil Cloud for a provider whose catalog rule marks one; else none.
+ */
+function deltaTunnelUrl(model: Model<Api>): string | undefined {
+	if (model.transport === "pi-native") return piNativeTunnelUrl(model);
+	return resolveCatalogPolicy(model).supportsDeltaTunnel === true ? stencilCloudTunnelUrl(model.baseUrl) : undefined;
+}
 
 /** Stamped on a fetch already built by {@link transportFetch} ({@link TransportStamp}): rebuilds that transport. */
 const TRANSPORT_FETCH = Symbol("omp.transportFetch");
@@ -377,13 +394,19 @@ export function withoutDispatchAdmission(fetchImpl: FetchImpl): FetchImpl {
  * a refusal by any of them is the request's refusal, which ends its retries,
  * and a throw once the caller cancelled is that cancellation, which no
  * refusal observer hears. A later pass with a plain callback keeps the root.
+ *
+ * `deltaTunnel` (the request's `deltaTunnel` option, with its session id) sends
+ * the provider's inference POSTs through its WebSocket delta tunnel when it has
+ * one ({@link deltaTunnelUrl}); without it no socket is ever opened. A rebuild
+ * keeps the tunnel of the first build.
  */
 export function transportFetch(
 	model: Model<Api>,
 	fetchImpl: FetchImpl | undefined,
 	beforeDispatch?: () => void,
+	deltaTunnel?: { sessionId?: string },
 ): FetchImpl {
-	return transportFetchWithRefusal(model, fetchImpl, beforeDispatch, undefined);
+	return transportFetchWithRefusal(model, fetchImpl, beforeDispatch, undefined, deltaTunnel);
 }
 
 /**
@@ -398,6 +421,7 @@ export function transportFetchWithRefusal(
 	fetchImpl: FetchImpl | undefined,
 	beforeDispatch: (() => void) | undefined,
 	onDispatchRefusal: ((error: unknown) => void) | undefined,
+	deltaTunnel?: { sessionId?: string },
 ): FetchImpl {
 	const stamp = transportStamp(fetchImpl);
 	if (fetchImpl && stamp) {
@@ -405,10 +429,16 @@ export function transportFetchWithRefusal(
 	}
 	// With no fetch of its own, an Anthropic Messages request goes out through the Cowork transport, loaded on first use.
 	const cowork = !fetchImpl && model.provider === "anthropic" && model.api === "anthropic-messages";
-	const base: FetchImpl | undefined = fetchImpl ?? (cowork ? undefined : globalThis.fetch);
+	const direct: FetchImpl | undefined = fetchImpl ?? (cowork ? undefined : globalThis.fetch);
 	const proxyUrl = getProxyForProvider(model.provider);
 	// Cowork uses node:https, which does not read the standard proxy variables.
 	const proxyFallback = cowork ? "standard" : undefined;
+	// The tunnel sits below the debug recorder: PI_REQ_DEBUG still sees whole requests and responses.
+	const tunnelUrl = deltaTunnel ? deltaTunnelUrl(model) : undefined;
+	const tunnel: TunnelFetchModule.TunnelFetchTarget | undefined =
+		deltaTunnel && tunnelUrl ? { url: tunnelUrl, sessionId: deltaTunnel.sessionId } : undefined;
+	// Built on first send and shared by every rebuild of this transport, as the one base they all send through.
+	let tunneled: FetchImpl | undefined;
 	// The same transport without admissions, built once on first use for traffic that is not a model payload.
 	let unheld: TransportFetch | undefined;
 
@@ -429,12 +459,22 @@ export function transportFetchWithRefusal(
 			// Recording the request awaits a file write, so admission waits for it and decides the send itself.
 			const session = isRequestDebugEnabled() ? await createFetchRequestDebugSession(input, init) : undefined;
 			if (session) signal?.throwIfAborted();
-			let send = base;
+			let send = direct;
 			if (!send) {
 				// Loaded before admission, so nothing awaits between the admission and the send.
 				coworkFetchPromise ??= import("../providers/cowork-fetch").then(m => m.coworkFetch);
 				send = await coworkFetchPromise;
 				signal?.throwIfAborted();
+			}
+			if (tunnel) {
+				if (!tunneled) {
+					// Loaded before admission too, so nothing awaits between the admission and the send.
+					tunnelFetchPromise ??= import("./tunnel-fetch").then(m => m.tunnelFetch);
+					const tunnelFetch = await tunnelFetchPromise;
+					tunneled ??= tunnelFetch(send, tunnel);
+					signal?.throwIfAborted();
+				}
+				send = tunneled;
 			}
 			if ((init?.method ?? (input instanceof Request ? input.method : "GET")) === "POST") {
 				for (const admit of admissions) admitThrough(root, admit, onRefusal);
@@ -443,7 +483,7 @@ export function transportFetchWithRefusal(
 			if (!session) return send(input, init);
 			return session.wrapResponse(await send(input, init));
 		};
-		if (base?.preconnect) fetch.preconnect = base.preconnect;
+		if (direct?.preconnect) fetch.preconnect = direct.preconnect;
 		fetch[TRANSPORT_FETCH] = {
 			admits: admissions.length > 0,
 			withoutDispatchAdmission: () => {
@@ -512,7 +552,15 @@ export function resetDispatchOriginsForTesting(): void {
 }
 
 /** Options-bag form of {@link transportFetch}; returns `options` untouched when its fetch is already built. */
-export function withTransportFetch<T extends { fetch?: FetchImpl }>(model: Model<Api>, options: T): T {
-	const fetch = transportFetch(model, options.fetch);
+export function withTransportFetch<T extends { fetch?: FetchImpl; deltaTunnel?: boolean; sessionId?: string }>(
+	model: Model<Api>,
+	options: T,
+): T {
+	const fetch = transportFetch(
+		model,
+		options.fetch,
+		undefined,
+		options.deltaTunnel === true ? { sessionId: options.sessionId } : undefined,
+	);
 	return fetch === options.fetch ? options : { ...options, fetch };
 }

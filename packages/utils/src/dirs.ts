@@ -14,8 +14,9 @@
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { isMainThread } from "node:worker_threads";
 import { expandWindowsLongPath } from "@oh-my-pi/pi-natives/path";
-import { engines, version } from "../package.json" with { type: "json" };
+import packageJson from "../package.json" with { type: "json" };
 import { isEnoent, isEnotdir } from "./fs-error";
 import { isBunTestRuntime } from "./test-runtime";
 
@@ -32,13 +33,19 @@ export const CONFIG_DIR_NAME: string = ".omp";
 export const MAIN_CONFIG_FILENAMES = ["config.yml", "config.yaml"] as const;
 
 /** Version (e.g. "1.0.0") */
-export const VERSION: string = version;
+export const VERSION: string = packageJson.version;
 
 /** Default User-Agent header string (e.g. "omp/17.2.12") */
 export const USER_AGENT = `omp/${VERSION}`;
 
+/**
+ * omp's identity with its platform in release-asset naming, `omp/<version> (<os>-<arch>)`
+ * (e.g. "omp/17.2.12 (darwin-arm64)", "omp/17.2.12 (windows-x64)").
+ */
+export const CLIENT_IDENTITY = `${USER_AGENT} (${process.platform === "win32" ? "windows" : process.platform}-${process.arch})`;
+
 /** Minimum Bun version */
-export const MIN_BUN_VERSION: string = engines.bun.replace(/[^0-9.]/g, "");
+export const MIN_BUN_VERSION: string = packageJson.engines.bun.replace(/[^0-9.]/g, "");
 
 const PROFILE_NAME_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/;
 const PROFILE_ENV_KEYS = ["OMP_PROFILE", "PI_PROFILE"] as const;
@@ -310,10 +317,10 @@ export function getProjectDir(): string {
 	return projectDir;
 }
 
-/** Set the project directory. */
+/** Set the project directory. Only the main thread may change the process's OS cwd. */
 export function setProjectDir(dir: string): void {
 	const resolved = standardizeProjectPath(path.resolve(dir));
-	process.chdir(resolved);
+	if (isMainThread) process.chdir(resolved);
 	projectDir = resolved;
 }
 
@@ -831,7 +838,7 @@ export function getTestTempDir(prefix: string): string {
 /**
  * Get the logs directory (~/.omp/logs). `bun test` processes get
  * `<tmpdir>/omp-test-logs-<uid>` instead, so suites never write into the
- * developer's real logs; the uid suffix (as for the test session-owners dir)
+ * developer's real logs; the uid suffix
  * keeps users of a shared `/tmp` from owning each other's directory.
  */
 export function getLogsDir(): string {
@@ -1214,6 +1221,11 @@ export function getAgentCacheDir(agentDir?: string): string {
 	return dirs.agentSubdir(agentDir, "cache", "cache");
 }
 
+/** Get the models catalog copy kept between sessions (~/.omp/agent/cache/models-catalog.bin; XDG default: $XDG_CACHE_HOME/omp/cache/models-catalog.bin). */
+export function getModelCatalogCachePath(agentDir?: string): string {
+	return path.join(getAgentCacheDir(agentDir), "models-catalog.bin");
+}
+
 /** Get the tiny title model cache directory (~/.omp/agent/cache/tiny-models; XDG default: $XDG_CACHE_HOME/omp/cache/tiny-models). */
 export function getTinyModelsCacheDir(agentDir?: string): string {
 	return path.join(getAgentCacheDir(agentDir), "tiny-models");
@@ -1363,15 +1375,6 @@ export function getDaemonDir(): string {
 export function getDaemonRuntimeDir(projectDir: string): string {
 	const key = Bun.hash.wyhash(path.resolve(projectDir)).toString(16).padStart(16, "0");
 	return path.join(dirs.rootSubdir(path.join("run", "daemons"), "state"), key);
-}
-
-/**
- * Directory naming session ownership leases (~/.omp/run/session-owners; XDG
- * default: $XDG_STATE_HOME/omp/run/session-owners). Shared across profiles:
- * every omp process that opens a session must meet the same lease.
- */
-export function getSessionOwnersDir(): string {
-	return dirs.baseRootSubdir(path.join("run", "session-owners"), "state");
 }
 
 /** Get the marketplaces registry path (~/.omp/marketplaces.json; XDG default: $XDG_DATA_HOME/omp/marketplaces.json). Adopts a legacy registry on first XDG resolution. */

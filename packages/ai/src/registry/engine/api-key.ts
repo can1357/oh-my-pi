@@ -9,6 +9,7 @@ import {
 	validateAnthropicCompatibleApiKey,
 	validateApiKeyAgainstModelsEndpoint,
 	validateOpenAICompatibleApiKey,
+	validateSystemOneApiKey,
 } from "../api-key-validation";
 import type { OAuthController } from "../oauth/types";
 import { loadHeadersHook } from "./common";
@@ -57,11 +58,23 @@ async function runValidation(
 				provider,
 				apiKey,
 				modelsUrl,
+				model: validate.model,
 				headers,
 				signal: options.signal,
 				fetch: options.fetch,
 			});
+			return;
 		}
+		case "systemone":
+			await validateSystemOneApiKey({
+				provider,
+				apiKey,
+				url: validate.url,
+				model: validate.model,
+				signal: options.signal,
+				fetch: options.fetch,
+			});
+			return;
 	}
 }
 

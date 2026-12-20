@@ -146,7 +146,7 @@ describe("Cursor → Claude unsigned thinking replay (#21933)", () => {
 		expect(JSON.stringify(wire)).toContain("Non-Claude foreign reasoning.");
 	});
 
-	it("preserves unclassified direct-API structured reasoning in tool_result on official Claude targets", () => {
+	it("omits unclassified direct-API reasoning from replay on official Claude targets", () => {
 		const claudeTarget = testModel("anthropic-messages", "anthropic", "claude-opus-5-5", {
 			baseUrl: "https://api.anthropic.com",
 		});
@@ -171,7 +171,7 @@ describe("Cursor → Claude unsigned thinking replay (#21933)", () => {
 			{ role: "user", content: "Next", timestamp: 3 },
 		];
 
-		const wireMessages = convertAnthropicMessages(messages, claudeTarget, false, { relocateDemotedReasoning: true });
+		const wireMessages = convertAnthropicMessages(messages, claudeTarget, false);
 		const [assistantWire] = wireMessages
 			.filter(param => param.role === "assistant")
 			.map(param => param.content as WireBlock[]);
@@ -184,7 +184,7 @@ describe("Cursor → Claude unsigned thinking replay (#21933)", () => {
 				Array.isArray(param.content) &&
 				(param.content as Array<{ type?: string }>).some(b => b.type === "tool_result"),
 		);
-		expect(JSON.stringify(toolResultUser)).toContain(note);
+		expect(JSON.stringify(toolResultUser)).not.toContain(note);
 	});
 
 	it("converts narration thinking blocks to plain text when filtering cross-wire Claude thinking", () => {

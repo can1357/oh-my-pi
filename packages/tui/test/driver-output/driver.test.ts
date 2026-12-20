@@ -8,6 +8,7 @@ import type { ScreenSwitch, TerminalIdentity, TerminalInput, TerminalPort } from
 import { ALT_LEAVE, AUTOWRAP_ON, CURSOR_SHOW, STREAM_RESET } from "@oh-my-pi/pi-tui/driver/output/ansi";
 import { streamSink, type StreamSink } from "@oh-my-pi/pi-tui/driver/output/sink";
 import { jamoWidth, setJamoWidth } from "@oh-my-pi/pi-tui/text/width";
+import { KittyTerminal } from "kitty-vt-wasm";
 
 import { terminalCapabilities } from "../helpers/Utui1";
 
@@ -262,6 +263,55 @@ describe("createTerminalDriver terminal quirks", () => {
 		}
 	});
 
+	it("does not deliver a superseded ConPTY frame after widening back to 144 columns", async () => {
+		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "tui-conpty-resize-"));
+		const output = path.join(dir, "frames.bin");
+		const fd = fs.openSync(output, "w");
+		vi.useFakeTimers();
+		try {
+			const sink = streamSink({ write: () => true, once: () => {}, isTTY: true, fd }, { conpty: () => true });
+			const term = KittyTerminal.createSync({ columns: 144, rows: 6, scrollback: 0 });
+			const { driver, input } = await setup({ conpty: true }, sink, { HC_TERMINAL_ID: "t7" }, (_, input) => {
+				input.resize(144, 6);
+			});
+			try {
+				const present = (row: string) => driver.present({ viewport: [row], cursor: null });
+				await sink.flush();
+				present("a".repeat(144));
+				await sink.flush();
+				const beforeResize = await Bun.file(output).text();
+				term.write(beforeResize);
+				term.resize(102, 6);
+				input.resize(102, 6);
+				vi.advanceTimersByTime(100);
+
+				// Neither fd callback can run before the geometry changes again.
+				present("b".repeat(102));
+				const superseded = "c".repeat(102);
+				present(superseded);
+				term.resize(144, 6);
+				input.resize(144, 6);
+				const restored = "d".repeat(144);
+				driver.onResize(() => present(restored));
+				vi.advanceTimersByTime(100);
+				await sink.flush();
+				await sink.flush(); // The first drain can submit the current-width repaint.
+
+				const delivered = (await Bun.file(output).text()).slice(beforeResize.length);
+				expect(delivered).not.toContain(superseded);
+				term.write(delivered);
+				expect(term.line(0)).toBe(restored);
+			} finally {
+				await driver.stop();
+				term.dispose();
+			}
+		} finally {
+			vi.useRealTimers();
+			fs.closeSync(fd);
+			fs.rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
 	// Herdr toggles its scrollbar gutter on an alternate-screen switch, resizing the pane again (#8433).
 	it("repaints a settled resize in place inside Herdr instead of replaying history", async () => {
 		const cases: Record<string, [Partial<TerminalIdentity>, Record<string, string>]> = {
@@ -327,6 +377,57 @@ describe("createTerminalDriver terminal quirks", () => {
 			expect(reasons).toEqual([]);
 			vi.advanceTimersByTime(2_000);
 			expect(reasons).toEqual(["output stalled"]);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it("declares a terminal stalled when deferOutput holds output below the 64 MiB threshold without progress", async () => {
+		vi.useFakeTimers();
+		try {
+			const pending = 2 * 1024 * 1024;
+			const { driver } = await setup({}, { pending: () => pending, onDrain: () => {} });
+
+			const reasons: string[] = [];
+			driver.onDisconnect(reason => reasons.push(reason));
+			expect(driver.deferOutput?.(() => {})).toBe(true);
+			vi.advanceTimersByTime(59_000);
+			expect(reasons).toEqual([]);
+			vi.advanceTimersByTime(2_000);
+			expect(reasons).toEqual(["output stalled"]);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it("keeps waiting while a deferred terminal makes progress and resumes on drain", async () => {
+		vi.useFakeTimers();
+		try {
+			let pending = 2 * 1024 * 1024;
+			let drain: (() => void) | undefined;
+			const { driver } = await setup(
+				{},
+				{
+					pending: () => pending,
+					onDrain: cb => {
+						drain = cb;
+					},
+				},
+			);
+
+			const reasons: string[] = [];
+			let resumed = 0;
+			driver.onDisconnect(reason => reasons.push(reason));
+			expect(driver.deferOutput?.(() => resumed++)).toBe(true);
+			vi.advanceTimersByTime(40_000);
+			pending -= 256 * 1024;
+			vi.advanceTimersByTime(40_000);
+			expect(reasons).toEqual([]);
+			pending = 0;
+			drain?.();
+			expect(resumed).toBe(1);
+			vi.advanceTimersByTime(120_000);
+			expect(reasons).toEqual([]);
 		} finally {
 			vi.useRealTimers();
 		}

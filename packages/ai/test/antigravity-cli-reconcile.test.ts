@@ -1,5 +1,11 @@
 import { describe, expect, it } from "bun:test";
-import { ledgerEntries, planTurn, toolResultDelivery } from "@oh-my-pi/pi-ai/providers/antigravity-cli/reconcile";
+import * as AIError from "@oh-my-pi/pi-ai/error";
+import {
+	ledgerEntries,
+	planTurn,
+	replayPrompt,
+	toolResultDelivery,
+} from "@oh-my-pi/pi-ai/providers/antigravity-cli/reconcile";
 import type { ImageContent, Message, TextContent, UserMessage } from "@oh-my-pi/pi-ai/types";
 import { assistantMessage, toolResultMessage } from "./helpers/uai2";
 
@@ -202,5 +208,44 @@ describe("antigravity-cli toolResultDelivery", () => {
 			{ type: "text", text: '[Images delivered in the matching <tool_result id="agy_1" name="read"> prompt block]' },
 		]);
 		expect(delivery.prompt.slice(1)).toEqual([image, { type: "text", text: "</tool_result>" }]);
+	});
+});
+
+describe("antigravity-cli replayPrompt", () => {
+	it("resumes the running turn when a mid-turn transcript ends in a tool result", () => {
+		const blocks = replayPrompt(turn().slice(0, 3));
+		const last = blocks.at(-1);
+
+		expect(blocks).toContainEqual({ type: "text", text: "check foo" });
+		expect(blocks.at(-2)).toEqual({ type: "text", text: "</conversation-checkpoint>" });
+		expect(last?.type === "text" && last.text).toContain("latest user request in the checkpoint");
+	});
+
+	it("sends trailing input after the checkpoint without a resume instruction", () => {
+		const blocks = replayPrompt([...turn(), user("commit and push the changes")]);
+
+		expect(blocks.at(-2)).toEqual({ type: "text", text: "</conversation-checkpoint>" });
+		expect(blocks.at(-1)).toEqual({ type: "text", text: "commit and push the changes" });
+	});
+
+	it("classifies an oversized replay as a context overflow", async () => {
+		const error = (() => {
+			try {
+				replayPrompt([user("x".repeat(150_001))]);
+			} catch (error) {
+				return error;
+			}
+			throw new Error("replayPrompt accepted a transcript above the replay limit");
+		})();
+		const finalized = await AIError.finalize(error, { api: "antigravity-acp", provider: "antigravity-cli" });
+
+		expect(AIError.is(finalized.id, AIError.Flag.ContextOverflow)).toBe(true);
+		expect(
+			AIError.isContextOverflow({
+				stopReason: finalized.stopReason,
+				errorId: finalized.id,
+				errorMessage: finalized.message,
+			}),
+		).toBe(true);
 	});
 });

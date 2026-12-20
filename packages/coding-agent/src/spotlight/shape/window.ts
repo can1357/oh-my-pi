@@ -9,27 +9,35 @@ import type { SourcePeak } from "./view";
 import type { Seen } from "./state";
 
 /**
- * Runs of ≥ `run` already-seen lines in the order the context holds them: each line came right after the one before
- * it in one text there (short lines inside a run count only so), and a run starts and ends on a seen line. A line
- * dropped, moved or changed between two passages splits them. A line `keep` marks never counts as seen and ends any
- * run it is in. Neighbouring qualified runs share a marker, including an isolated brace or short block opener
- * between them; novel text such as a changed status stays visible.
+ * Runs of ≥ `run` lines already seen in any of `seen`, in the order a text there holds them: each line came right
+ * after the one before it in one text (short lines inside a run count only so), and a run starts and ends on a seen
+ * line. A line dropped, moved or changed between two passages splits them. A line `keep` marks never counts as seen
+ * and ends any run it is in. Neighbouring qualified runs share a marker, including an isolated brace or short block
+ * opener between them; novel text such as a changed status stays visible.
  */
-export function witnessedRuns(lines: readonly string[], seen: Seen, run: number, keep?: readonly boolean[]): boolean[] {
+export function witnessedRuns(
+	lines: readonly string[],
+	seen: readonly Seen[],
+	run: number,
+	keep?: readonly boolean[],
+): boolean[] {
 	const mask = Array.from<boolean>({ length: lines.length }).fill(false);
-	if (!seen.lines.size) return mask;
+	if (!seen.some(s => s.lines.size)) return mask;
 	const keys = lines.map(norm);
+	const seenLine = (key: string) => seen.some(s => s.lines.has(key));
+	const seenPair = (pair: string) => seen.some(s => s.pairs.has(pair));
 	const open = (i: number) => !keep?.[i] && !MARKER.test(lines[i]);
 	for (let i = 0; i < lines.length;) {
-		if (!open(i) || !seen.lines.has(keys[i])) {
+		if (!open(i) || !seenLine(keys[i])) {
 			i++;
 			continue;
 		}
 		let last = i;
 		let count = 1;
-		// A pair names two lines of the context, so a line it reaches is seen or short.
-		for (let j = i + 1; j < lines.length && open(j) && seen.pairs.has(pairKey(keys[j - 1], keys[j])); j++) {
-			if (!seen.lines.has(keys[j])) continue;
+		// A pair names two lines of a seen text, so a line it reaches is seen or short.
+		for (let j = i + 1; j < lines.length && open(j); j++) {
+			if (!seenPair(pairKey(keys[j - 1], keys[j]))) break;
+			if (!seenLine(keys[j])) continue;
 			count++;
 			last = j;
 		}
@@ -57,6 +65,8 @@ export interface WindowKnobs {
 	/** First and last lines always shown. */
 	head: number;
 	tail: number;
+	/** Per line, its pipe table ({@link tableOf}): a row is priced and shown with the table's structure. */
+	table: readonly number[];
 	/** Lines that may be chosen on their score (default: every open line); the frame and neighbours still show. */
 	pick?: readonly boolean[];
 	/** Peaks ranked in the original file, paired with their enclosing signature rows in this view. */
@@ -127,8 +137,89 @@ function footprint(width: readonly number[], why: readonly SpotlightReason[]): n
 }
 
 /**
+ * Price of showing the hidden (`b`) lines of `unit` (ascending): their text plus the change in gap markers, as
+ * {@link footprint} counts them. With `source`, only the lines it shows are priced.
+ */
+function marginal(
+	width: readonly number[],
+	why: readonly SpotlightReason[],
+	unit: readonly number[],
+	source?: readonly SpotlightReason[],
+): number {
+	const n = why.length;
+	let cost = 0;
+	let previous = -2;
+	for (const j of unit) {
+		if (why[j] !== "b" || (source && !reasonShows(source[j]))) continue;
+		const left = j === 0 || previous === j - 1 || reasonShows(why[j - 1]);
+		const right = j === n - 1 || reasonShows(why[j + 1]);
+		cost += width[j] + 1 + (left === right ? (left ? -FRAME_MARKER : FRAME_MARKER) : 0);
+		previous = j;
+	}
+	return cost;
+}
+
+/** A Markdown-style heading line (`# dir/`, `## file.ts`, `### Section`) and its level. */
+const HEADING = /^(#{1,6}) \S/;
+/** A pipe table's rule, under its column names (`| --- | ---: |`). */
+const TABLE_RULE = /^\|(?:\s*:?---+:?\s*\|)+$/;
+
+/**
+ * Per line, the column-names line of the pipe table it belongs to; -1 outside tables. A table is its rows and its
+ * structure: a Markdown heading right over it (blank lines between) that titles it, its column names and the rule
+ * under them. Column names with no rows under them make no table.
+ */
+export function tableOf(lines: readonly string[]): number[] {
+	const table = Array.from<number>({ length: lines.length }).fill(-1);
+	let names = -1;
+	for (let i = 0; i < lines.length; i++) {
+		const row = lines[i].trim();
+		if (!row.startsWith("|")) names = -1;
+		else if (i && TABLE_RULE.test(row) && lines[i - 1].trimStart().startsWith("|")) names = i - 1;
+		else if (names >= 0) {
+			// The first row claims the structure over it.
+			if (table[names + 1] !== names) {
+				let title = names - 1;
+				while (title >= 0 && !lines[title].trim()) title--;
+				table.fill(names, title >= 0 && HEADING.test(lines[title]) ? title : names, names + 2);
+			}
+			table[i] = names;
+		}
+	}
+	return table;
+}
+
+/**
+ * Whether line `i` is a table's structure ({@link tableOf}): its title, the blank lines under it, column names or rule.
+ * Structure says what the rows hold, so it is never chosen on its own: it shows, and is charged, with a row.
+ */
+export function tableStructure(table: readonly number[], i: number): boolean {
+	const names = table[i];
+	return names >= 0 && i <= names + 1;
+}
+
+/**
+ * The lines showing `lo..hi` takes, ascending: the structure of the table a row in it belongs to, as far as the range
+ * does not reach it ({@link tableOf}), then the range.
+ */
+function passage(table: readonly number[], lo: number, hi: number): number[] {
+	const unit: number[] = [];
+	for (let j = lo; j <= hi; j++) {
+		const names = table[j];
+		if (names < 0 || j <= names + 1) continue;
+		let top = names;
+		while (top > 0 && table[top - 1] === names) top--;
+		for (let s = top; s < lo && s <= names + 1; s++) unit.push(s);
+		break;
+	}
+	for (let j = lo; j <= hi; j++) unit.push(j);
+	return unit;
+}
+
+/**
  * The valve's frame within `budget`. `width[i]` is line i's shown size; lines with `skip` set (already seen) are never
- * chosen. The first and last open lines first, then best-first by `scores` with neighbours.
+ * chosen. The first and last open lines first, then best-first by `scores` with neighbours; a table row brings its
+ * table's structure, charged with it.
  */
 export function frameLines(
 	width: readonly number[],
@@ -147,22 +238,27 @@ export function frameLines(
 		why[i] = reason;
 		used += width[i] + 1;
 	};
-	for (const i of open.slice(0, k.head)) take(i, "s");
-	for (const i of open.slice(-k.tail)) take(i, "s");
+	const hidden = (unit: readonly number[]) => {
+		let chars = 0;
+		for (const j of unit) if (why[j] === "b") chars += width[j] + 1;
+		return chars;
+	};
+	for (const i of [...open.slice(0, k.head), ...open.slice(-k.tail)]) {
+		for (const j of passage(k.table, i, i)) take(j, "s");
+	}
 	const order = open
-		.filter(i => why[i] === "b" && lines[i].trim() && k.pick?.[i] !== false)
+		.filter(i => why[i] === "b" && lines[i].trim() && k.pick?.[i] !== false && !tableStructure(k.table, i))
 		.sort((a, b) => scores[b] - scores[a] || a - b);
 	for (const i of order) {
 		if (why[i] !== "b") continue;
-		let [lo, hi] = neighborhood(lines, i, k.ctx);
-		let cost = FRAME_MARKER;
-		for (let j = lo; j <= hi; j++) if (why[j] === "b") cost += width[j] + 1;
+		let unit = passage(k.table, ...neighborhood(lines, i, k.ctx));
+		let cost = FRAME_MARKER + hidden(unit);
 		if (used + cost > k.budget) {
-			cost = width[i] + 1 + FRAME_MARKER;
+			unit = passage(k.table, i, i);
+			cost = FRAME_MARKER + hidden(unit);
 			if (used + cost > k.budget) continue;
-			lo = hi = i;
 		}
-		for (let j = lo; j <= hi; j++) take(j, j === i ? "a" : "c");
+		for (const j of unit) take(j, j === i ? "a" : tableStructure(k.table, j) ? "s" : "c");
 		used += FRAME_MARKER;
 		last = { item: i, chars: cost };
 		if (used >= k.budget) break;
@@ -171,9 +267,13 @@ export function frameLines(
 	const compact: Window = { why, used, last, budget: k.budget };
 	let chosen = compact;
 	if (k.passages?.peaks.length) {
-		const { peaks, named, previewChars } = k.passages;
-		if (previewChars !== undefined && coverHotPassages(compact, lines, width, peaks, previewChars)) return compact;
-		chosen = exchangePassages(compact, lines, width, scores, peaks, named);
+		const { named, previewChars } = k.passages;
+		// A table's structure shows with its rows, never as a passage of its own.
+		const peaks = k.passages.peaks.filter(i => !tableStructure(k.table, i));
+		if (previewChars !== undefined && coverHotPassages(compact, lines, width, k.table, peaks, previewChars)) {
+			return compact;
+		}
+		chosen = exchangePassages(compact, lines, width, k.table, scores, peaks, named);
 	}
 	if (k.source?.length) chosen = sourcePassages(chosen, lines, width, scores, k.source, k.passages?.peaks);
 	if (chosen !== compact) {
@@ -286,12 +386,14 @@ function sourcePassages(
 /**
  * Complete missing peak passages by trading out ordinary text, not by growing the window. Keep the prior frame,
  * visible targets and already-shown context of visible peaks. At most half the priced window pays for new text;
- * any leftover space goes back to the compact selection, not unrelated new lines.
+ * any leftover space goes back to the compact selection, not unrelated new lines. A table's structure stays only
+ * with a row that needs it.
  */
 function exchangePassages(
 	initial: Window,
 	lines: readonly string[],
 	width: readonly number[],
+	table: readonly number[],
 	scores: readonly number[],
 	peaks: readonly number[],
 	named: (line: number) => boolean,
@@ -299,58 +401,44 @@ function exchangePassages(
 	const prior = initial.why;
 	const n = lines.length;
 	const why = prior.map((reason): SpotlightReason => (reason === "r" ? "r" : "b"));
-	const restore = (lo: number, hi: number) => {
-		for (let j = lo; j <= hi; j++) if (reasonShows(prior[j])) why[j] = prior[j];
+	const restore = (unit: readonly number[]) => {
+		for (const j of unit) if (reasonShows(prior[j])) why[j] = prior[j];
 	};
 	const retained: number[] = [];
 	for (let i = 0; i < n; i++) {
-		if (!reasonShows(prior[i])) continue;
+		if (!reasonShows(prior[i]) || tableStructure(table, i)) continue;
 		retained.push(i);
-		if (named(i)) {
-			why[i] = prior[i];
-			if (prior[i] === "a") restore(...neighborhood(lines, i));
-		} else if (prior[i] === "s") why[i] = "s";
+		if (named(i)) restore(passage(table, ...neighborhood(lines, i, prior[i] === "a" ? 1 : 0)));
+		else if (prior[i] === "s") restore(passage(table, i, i));
 	}
-	const bids: { line: number; lo: number; hi: number; priority: number }[] = [];
+	const bids: { line: number; unit: number[]; priority: number }[] = [];
 	for (const line of peaks) {
-		const [lo, hi] = neighborhood(lines, line);
-		if (reasonShows(prior[line])) restore(lo, hi);
+		const unit = passage(table, ...neighborhood(lines, line));
+		if (reasonShows(prior[line])) restore(unit);
 		let missing = 0;
-		for (let j = lo; j <= hi; j++) if (prior[j] === "b") missing += width[j] + 1;
+		for (const j of unit) if (prior[j] === "b") missing += width[j] + 1;
 		// Give the highest-ranked missing passage first refusal; then prefer cheap completions, breaking ties by rank.
-		if (missing) bids.push({ line, lo, hi, priority: bids.length ? missing : 0 });
+		if (missing) bids.push({ line, unit, priority: bids.length ? missing : 0 });
 	}
 	if (!bids.length) return initial;
 	const limit = Math.min(footprint(width, prior), initial.budget);
 	let used = footprint(width, why);
 	if (used >= limit) return initial;
 
-	// Price just the new rows and the marker delta: splitting an omission adds one, closing one refunds it.
-	const marginal = (lo: number, hi: number, source?: readonly SpotlightReason[]) => {
-		let cost = 0;
-		let previous = -2;
-		for (let j = lo; j <= hi; j++) {
-			if (why[j] !== "b" || (source && !reasonShows(source[j]))) continue;
-			const left = j === 0 || previous === j - 1 || reasonShows(why[j - 1]);
-			const right = j === n - 1 || reasonShows(why[j + 1]);
-			cost += width[j] + 1 + (left === right ? (left ? -FRAME_MARKER : FRAME_MARKER) : 0);
-			previous = j;
-		}
-		return cost;
-	};
 	let newChars = 0;
 	let last = initial.last;
-	for (const { line, lo, hi } of bids.sort((a, b) => a.priority - b.priority)) {
+	for (const { line, unit } of bids.sort((a, b) => a.priority - b.priority)) {
 		let fresh = 0;
-		for (let j = lo; j <= hi; j++) if (why[j] === "b" && prior[j] === "b") fresh += width[j] + 1;
+		for (const j of unit) if (why[j] === "b" && prior[j] === "b") fresh += width[j] + 1;
 		if (!fresh || newChars + fresh > limit / 2) continue;
-		const cost = marginal(lo, hi);
+		const cost = marginal(width, why, unit);
 		if (used + cost > limit) continue;
 		newChars += fresh;
 		used += cost;
 		if (why[line] === "b") last = { item: line, chars: Math.max(width[line] + 1, cost) };
-		for (let j = lo; j <= hi; j++) {
-			if (why[j] === "b") why[j] = reasonShows(prior[j]) ? prior[j] : j === line ? "a" : "c";
+		for (const j of unit) {
+			if (why[j] !== "b") continue;
+			why[j] = reasonShows(prior[j]) ? prior[j] : j === line ? "a" : tableStructure(table, j) ? "s" : "c";
 		}
 	}
 	if (!newChars) return initial;
@@ -359,14 +447,14 @@ function exchangePassages(
 		if (reasonShows(why[i])) continue;
 		// A context line whose whole passage is gone need not start a new island.
 		if (prior[i] === "c" && !(i > 0 && reasonShows(why[i - 1])) && !(i + 1 < n && reasonShows(why[i + 1]))) continue;
-		let [lo, hi] = neighborhood(lines, i, prior[i] === "a" ? 1 : 0);
-		let cost = marginal(lo, hi, prior);
+		let unit = passage(table, ...neighborhood(lines, i, prior[i] === "a" ? 1 : 0));
+		let cost = marginal(width, why, unit, prior);
 		if (used + cost > limit) {
-			lo = hi = i;
-			cost = marginal(i, i, prior);
+			unit = passage(table, i, i);
+			cost = marginal(width, why, unit, prior);
 			if (used + cost > limit) continue;
 		}
-		restore(lo, hi);
+		restore(unit);
 		used += cost;
 	}
 	return { why, used, budget: initial.budget, last: last && why[last.item] === "a" ? last : undefined };
@@ -430,6 +518,7 @@ function coverHotPassages(
 	window: Window,
 	lines: readonly string[],
 	width: readonly number[],
+	table: readonly number[],
 	peaks: readonly number[],
 	previewChars: number,
 ): boolean {
@@ -440,20 +529,18 @@ function coverHotPassages(
 	const added: number[] = [];
 	let last = window.last;
 	for (const i of peaks) {
-		const [lo, hi] = neighborhood(lines, i);
-		let cost = 0;
-		for (let j = lo; j <= hi; j++) if (window.why[j] === "b") cost += width[j] + 1;
-		if (!cost) continue;
-		if (lo && !reasonShows(window.why[lo - 1])) cost += FRAME_MARKER;
+		const unit = passage(table, ...neighborhood(lines, i));
+		if (!unit.some(j => window.why[j] === "b")) continue;
+		const cost = marginal(width, window.why, unit);
 		if (used + cost > ceiling) {
 			for (const j of added) window.why[j] = "b";
 			return false;
 		}
-		if (window.why[i] === "b") last = { item: i, chars: cost };
-		for (let j = lo; j <= hi; j++) {
+		if (window.why[i] === "b") last = { item: i, chars: Math.max(width[i] + 1, cost) };
+		for (const j of unit) {
 			if (window.why[j] !== "b") continue;
 			added.push(j);
-			window.why[j] = j === i ? "a" : "c";
+			window.why[j] = j === i ? "a" : tableStructure(table, j) ? "s" : "c";
 		}
 		used += cost;
 	}
@@ -487,15 +574,11 @@ export function fillSmallGaps(width: readonly number[], why: (SpotlightReason | 
 	}
 }
 
-/** A Markdown-style heading line (`# dir/`, `## file.ts`, `### Section`) and its level. */
-const HEADING = /^(#{1,6}) \S/;
-const TABLE_RULE = /^\|(?:\s*:?---+:?\s*\|)+$/;
-
 /**
- * Shows the headings and pipe-table column names for kept lines, as structure (`s`): `grep` and `glob` group their lines under
- * `# dir/` and `## file` headings, and a Markdown result its paragraphs under sections, so a line shown without them
- * names nothing. Blank lines pull no heading. Only lines hidden by rank or budget (`b`) are shown; `undefined` counts
- * as shown.
+ * Shows the headings for kept lines, as structure (`s`): `grep` and `glob` group their lines under `# dir/` and
+ * `## file` headings, and a Markdown result its paragraphs under sections, so a line shown without them names nothing.
+ * Blank lines pull no heading. Only lines hidden by rank or budget (`b`) are shown; `undefined` counts as shown. A
+ * table row's title and column names come with it from the window ({@link frameLines}).
  */
 export function keepHeadings(lines: readonly string[], why: (SpotlightReason | undefined)[]): void {
 	const shows = (i: number) => {
@@ -504,16 +587,8 @@ export function keepHeadings(lines: readonly string[], why: (SpotlightReason | u
 	};
 	// The headings open above the current line, outermost first.
 	const open: { line: number; level: number }[] = [];
-	let table = -1;
 	for (let i = 0; i < lines.length; i++) {
 		const heading = HEADING.exec(lines[i]);
-		const row = lines[i].trim();
-		if (!row.startsWith("|")) table = -1;
-		else if (i && TABLE_RULE.test(row) && lines[i - 1].trimStart().startsWith("|")) table = i - 1;
-		else if (table >= 0 && shows(i)) {
-			if (why[table] === "b") why[table] = "s";
-			if (why[table + 1] === "b") why[table + 1] = "s";
-		}
 		if (heading) {
 			const level = heading[1].length;
 			while (open.length && open[open.length - 1].level >= level) open.pop();

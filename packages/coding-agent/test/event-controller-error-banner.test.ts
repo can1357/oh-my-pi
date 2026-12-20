@@ -4,7 +4,7 @@ import * as AIError from "@oh-my-pi/pi-ai/error";
 import { EventController } from "@oh-my-pi/pi-coding-agent/modes/controllers/event-controller";
 import { COST_GATE_NOTICE_SOURCE } from "@oh-my-pi/pi-coding-agent/session/cost-gate";
 import { PREVIEW_LIMITS, TRUNCATE_LENGTHS } from "@oh-my-pi/pi-coding-agent/utils/render-utils";
-import { workingMessage, type WorkingSpec } from "../src/ui/dock/working";
+import { workingLabel, workingMessage, type WorkingSpec } from "../src/ui/dock/working";
 import { createInteractiveModeContext } from "./helpers/interactive-mode-context";
 import { assistant, emit, thinkingTracker, useEventControllerEnv } from "./helpers/t-coding-agen-1";
 import { blockText } from "./helpers/transcript-text";
@@ -139,10 +139,16 @@ describe("EventController error banner", () => {
 			errorMessage,
 			errorId: message.errorId,
 		});
+		const now = Date.now();
 		expect(ctx.showWorking).toHaveBeenCalledWith(
 			"retry",
-			expect.objectContaining({ variant: expect.objectContaining({ reason: label }) }),
+			expect.objectContaining({
+				variant: expect.objectContaining({ reason: "Zai account usage limit reached", resetAt: now + 3_600_000 }),
+			}),
 		);
+		const showWorking = ctx.showWorking as unknown as { mock: { calls: [string, WorkingSpec][] } };
+		const spec = showWorking.mock.calls.at(-1)![1];
+		expect(workingLabel(spec, now)).toBe(`Retrying · attempt 1 of 3 · ${label}`);
 	});
 
 	it("suppresses a recoverable empty-output error while session continuation starts", async () => {
@@ -170,6 +176,37 @@ describe("EventController error banner", () => {
 		expect(clearPinnedError).not.toHaveBeenCalled();
 		expect(showError).not.toHaveBeenCalled();
 		expect(showPinnedError).toHaveBeenCalledWith(finalError);
+	});
+
+	it("pins the retry failure when the spent budget rewrites the turn's error", async () => {
+		const message = transientError("500 upstream overloaded");
+		const { controller, showPinnedError, showError } = await endedOn(message);
+		showPinnedError.mockClear();
+		message.errorMessage = "Retry budget exhausted after 2 retries: 500 upstream overloaded";
+
+		await emit(controller, "auto_retry_end", { success: false, attempt: 2, finalError: "500 upstream overloaded" });
+
+		expect(showError).not.toHaveBeenCalled();
+		expect(showPinnedError).toHaveBeenCalledWith("Retry failed after 2 attempts: 500 upstream overloaded");
+	});
+
+	it("pins no banner in Tern over a reply's own error card, only over a reply that made tool calls", async () => {
+		/** Whether ending a native turn on `message`, then failing its retries when `retried`, pins a banner. */
+		const pins = async (message: AssistantMessage, retried = false) => {
+			const { controller, ctx, showPinnedError, showError } = createFixture(message);
+			vi.spyOn(ctx.shell, "native").mockReturnValue(true);
+			await emit(controller, "message_end", { message });
+			if (retried) {
+				await emit(controller, "auto_retry_end", { success: false, attempt: 3, finalError: message.errorMessage });
+				expect(showError).not.toHaveBeenCalled();
+			}
+			return showPinnedError.mock.calls.length > 0;
+		};
+		const toolCall = { type: "toolCall", id: "call_1", name: "read", arguments: { path: "a.ts" } } as const;
+
+		expect(await pins(errorReply("Refusal (reasoning_extraction)"))).toBe(false);
+		expect(await pins(transientError("Service unavailable"), true)).toBe(false);
+		expect(await pins(errorReply("Refusal (reasoning_extraction)", { content: [toolCall] }))).toBe(true);
 	});
 
 	it("keeps retry-attempt context when a terminal provider error is pinned", async () => {

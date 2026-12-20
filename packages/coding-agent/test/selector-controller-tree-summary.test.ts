@@ -78,7 +78,7 @@ function createHarness(summaryChoice: string): TreeSummaryHarness {
 			appendLabelChange: vi.fn(),
 			getSessionName: () => undefined,
 		},
-		shell: { size: () => ({ columns: 120, rows: 40 }) },
+		shell: { size: () => ({ columns: 120, rows: 40 }), focused: () => null },
 		showEditorAreaDialog: vi.fn((factory: () => JSXNode) => {
 			view = createRoot(() => factory() as UiNode);
 			return { node: view, closed: false, close: vi.fn() };

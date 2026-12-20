@@ -12,7 +12,8 @@
  * only AWS's own regional host is re-pointed at the resolved region. SigV4 unaffected.
  */
 
-import type { Effort } from "@oh-my-pi/pi-catalog/effort";
+import { outputFitHeadway } from "@oh-my-pi/pi-catalog/compat/output-limits";
+import type { StandardEffort } from "@oh-my-pi/pi-catalog/effort";
 import { mapEffortToAnthropicAdaptiveEffort, requireSupportedEffort } from "@oh-my-pi/pi-catalog/model-thinking";
 import { calculateCost } from "@oh-my-pi/pi-catalog/models";
 import { $flag, fetchWithRetry, logger, USER_AGENT } from "@oh-my-pi/pi-utils";
@@ -26,6 +27,7 @@ import type {
 	CacheRetention,
 	Context,
 	Model,
+	ReasoningSummary,
 	RedactedThinkingContent,
 	StopReason,
 	StreamFunction,
@@ -62,7 +64,8 @@ import type { MessageCreateParams, MessageCreateParamsStreaming, RawMessageStrea
 import { parseAnthropicInputTransformations, THINKING_BINDING_CONTROLS_BETA } from "./anthropic-wire";
 import { fitBedrockAnthropicPayload } from "./bedrock-anthropic";
 import { isBedrockRequestMetadataValue } from "./bedrock-request-metadata";
-import { type DemotedReasoningOptions, transformMessages } from "./transform-messages";
+import { transformMessages } from "./transform-messages";
+import { flattenFallbackMediaBlocks } from "./vision-guard";
 import { failStream, finishStream } from "./assistant-stream";
 
 /**
@@ -118,9 +121,6 @@ export function bedrockStreamExceptionStatus(code: string): number {
 
 export type BedrockThinkingDisplay = "summarized" | "omitted";
 
-/** Converse `reasoning.summary` levels for models that expose reasoning summaries. */
-export type BedrockReasoningSummary = "auto" | "concise" | "detailed";
-
 /** Bedrock guardrail trace verbosity, mirrors the Converse `guardrailConfig.trace` values. */
 export type BedrockGuardrailTrace = "enabled" | "disabled" | "enabled_full";
 
@@ -141,7 +141,7 @@ export interface BedrockOptions extends StreamOptions {
 	guardrailTrace?: BedrockGuardrailTrace;
 	toolChoice?: "auto" | "any" | "none" | { type: "tool"; name: string };
 	/* See https://docs.aws.amazon.com/bedrock/latest/userguide/inference-reasoning.html for supported models. */
-	reasoning?: Effort;
+	reasoning?: StandardEffort;
 	/* Custom token budgets per thinking level. Overrides default budgets. */
 	thinkingBudgets?: ThinkingBudgets;
 	/* Only supported by Claude 4.x models, see https://docs.aws.amazon.com/bedrock/latest/userguide/claude-messages-extended-thinking.html#claude-messages-extended-thinking-tool-use-interleaved */
@@ -164,7 +164,7 @@ export interface BedrockOptions extends StreamOptions {
 	 * Controls `reasoning.summary` for models that support it (e.g. Amazon Ergo).
 	 * `null` suppresses the field; otherwise the catalog default (`"auto"`) applies.
 	 */
-	reasoningSummary?: BedrockReasoningSummary | null;
+	reasoningSummary?: ReasoningSummary | null;
 	/**
 	 * Per-request Bedrock invocation-log tags. Merged over `model.requestMetadata`
 	 * (per-call entries win on key collision). AWS caps the result at 16 entries;
@@ -836,6 +836,19 @@ function createBedrockAnthropicCompactionClient(
 	};
 }
 
+const OPAQUE_MODEL_VALIDATION_MESSAGE = "The model returned the following errors: The provided request is not valid";
+
+function isOpaqueModelValidationError(error: unknown): boolean {
+	if (!(error instanceof AIError.BedrockApiError) || error.status !== 400) return false;
+	if (error.code !== undefined) {
+		return (
+			error.code.toLowerCase() === "validationexception" &&
+			error.message === `${error.code}: ${OPAQUE_MODEL_VALIDATION_MESSAGE}`
+		);
+	}
+	return AIError.parseJsonBody(error.message)?.message === OPAQUE_MODEL_VALIDATION_MESSAGE;
+}
+
 export const streamBedrock: StreamFunction<"bedrock-converse-stream"> = (
 	model: Model<"bedrock-converse-stream">,
 	context: Context,
@@ -864,13 +877,13 @@ export const streamBedrock: StreamFunction<"bedrock-converse-stream"> = (
 			},
 			anthropicOptions => {
 				const reasoning = options.reasoning;
-				const reasoningLevel = reasoning === undefined ? undefined : requireSupportedEffort(model, reasoning);
+				if (reasoning !== undefined) requireSupportedEffort(model, reasoning);
 				const effort = reasoning === undefined ? undefined : mapEffortToAnthropicAdaptiveEffort(model, reasoning);
 				const thinkingBudgetTokens =
-					reasoningLevel !== undefined &&
+					reasoning !== undefined &&
 					model.thinking?.mode !== "anthropic-adaptive" &&
 					model.thinking?.mode !== "effort"
-						? (options.thinkingBudgets?.[reasoningLevel] ?? DEFAULT_BEDROCK_THINKING_BUDGETS[reasoningLevel])
+						? (options.thinkingBudgets?.[reasoning] ?? DEFAULT_BEDROCK_THINKING_BUDGETS[reasoning])
 						: undefined;
 				return {
 					...anthropicOptions,
@@ -909,6 +922,7 @@ export const streamBedrock: StreamFunction<"bedrock-converse-stream"> = (
 		const blocks = output.content as Block[];
 		const contentIndexByBlockIndex = new Map<number, number>();
 		let rawRequestDump: RawHttpRequestDump | undefined;
+		let sentMaxTokens: number | undefined;
 		const region = resolveBedrockRegion(model, options);
 
 		try {
@@ -917,10 +931,7 @@ export const streamBedrock: StreamFunction<"bedrock-converse-stream"> = (
 
 			const cacheRetention = resolveCacheRetention(options.cacheRetention);
 			const promptCachePolicy = resolvePromptCachePolicy(model, cacheRetention);
-			const convertedMessages = convertMessages(context, model, promptCachePolicy, {
-				omitDemotedReasoning: options.omitDemotedReasoning,
-				relocateDemotedReasoning: options.relocateDemotedReasoning,
-			});
+			const convertedMessages = convertMessages(context, model, promptCachePolicy);
 			const toolPlan = planToolConfig(context.tools, options.toolChoice, convertedMessages);
 			let toolConfig = toolPlan.toolConfig;
 			const sentinelInjected = toolPlan.sentinelInjected;
@@ -974,6 +985,7 @@ export const streamBedrock: StreamFunction<"bedrock-converse-stream"> = (
 			// After the hook so extension-injected tags are validated too, and before the
 			// raw dump so the inspector shows exactly what was sent.
 			commandInput = { ...commandInput, requestMetadata: sanitizeRequestMetadata(commandInput.requestMetadata) };
+			sentMaxTokens = commandInput.inferenceConfig?.maxTokens;
 
 			let prefixBindingRetryAttempted = false;
 			let response: Response;
@@ -1196,6 +1208,23 @@ export const streamBedrock: StreamFunction<"bedrock-converse-stream"> = (
 				}
 			}
 			const result = await AIError.finalize(error, { api: model.api, signal: options.signal, rawRequestDump });
+			const contextWindow = model.contextWindow ?? 0;
+			// Converse uses the same diagnostic for unrelated validation failures. Only
+			// turn it into a compaction signal on an opted-in model near its effective window.
+			if (
+				result.stopReason === "error" &&
+				firstTokenTime === undefined &&
+				contextWindow > 0 &&
+				options.estimatedPromptTokens !== undefined &&
+				sentMaxTokens !== undefined &&
+				isOpaqueModelValidationError(error)
+			) {
+				const headway = outputFitHeadway(model);
+				// Include requests just below the fitted cap: the same estimation error can affect them.
+				if (headway !== undefined && options.estimatedPromptTokens + sentMaxTokens >= contextWindow - headway * 2) {
+					result.id = AIError.addFlag(result.id, AIError.Flag.ContextOverflow);
+				}
+			}
 			failStream(stream, output, { ...result, message: result.message + diagnostics }, startTime, firstTokenTime);
 		}
 	})();
@@ -1478,7 +1507,7 @@ function buildToolResultBlock(
 	// rule sets it). Mirrors anthropic.ts buildToolResultBlock. Re-serializing a
 	// previously-persisted poisoned result on a later turn repairs it in place.
 	const hoistImages = message.isError || model.requiresToolResultImageHoisting;
-	for (const block of message.content) {
+	for (const block of flattenFallbackMediaBlocks(message.content)) {
 		if (block.type === "image") {
 			const image: ImageBlockWire = { image: createImageBlock(block.mimeType, block.data) };
 			if (hoistImages) {
@@ -1504,10 +1533,9 @@ function convertMessages(
 	context: Context,
 	model: Model<"bedrock-converse-stream">,
 	promptCachePolicy: BedrockPromptCachePolicy,
-	options?: DemotedReasoningOptions,
 ): WireMessage[] {
 	const result: WireMessage[] = [];
-	const transformedMessages = transformMessages(context.messages, model, id => normalizeToolCallId(id), options);
+	const transformedMessages = transformMessages(context.messages, model, id => normalizeToolCallId(id));
 
 	for (let i = 0; i < transformedMessages.length; i++) {
 		const m = transformedMessages[i];
@@ -1521,7 +1549,7 @@ function convertMessages(
 					result.push({ role: "user", content: [{ text: m.content.toWellFormed() }] });
 				} else {
 					const contentBlocks: UserContent[] = [];
-					for (const c of m.content) {
+					for (const c of flattenFallbackMediaBlocks(m.content)) {
 						switch (c.type) {
 							case "text": {
 								const text = c.text.toWellFormed();
@@ -1767,7 +1795,7 @@ function applyBedrockThinkingBinding(
 	return result;
 }
 
-const DEFAULT_BEDROCK_THINKING_BUDGETS: Record<Effort, number> = {
+const DEFAULT_BEDROCK_THINKING_BUDGETS: Record<StandardEffort, number> = {
 	minimal: 1024,
 	low: 2048,
 	medium: 8192,
@@ -1815,7 +1843,7 @@ function buildAdditionalModelRequestFields(
 		// `supportsReasoningSummary` (Amazon Ergo) also take `reasoning.summary`;
 		// without it Ergo returns only encrypted reasoning.
 		const level = requireSupportedEffort(model, reasoning);
-		const result: { reasoning: { effort: string; summary?: BedrockReasoningSummary } } = {
+		const result: { reasoning: { effort: string; summary?: ReasoningSummary } } = {
 			reasoning: { effort: model.thinking?.effortMap?.[level] ?? level },
 		};
 		const summary =
@@ -1828,8 +1856,8 @@ function buildAdditionalModelRequestFields(
 		return result;
 	}
 
-	const level = requireSupportedEffort(model, reasoning);
-	const budget = options.thinkingBudgets?.[level] ?? DEFAULT_BEDROCK_THINKING_BUDGETS[level];
+	requireSupportedEffort(model, reasoning);
+	const budget = options.thinkingBudgets?.[reasoning] ?? DEFAULT_BEDROCK_THINKING_BUDGETS[reasoning];
 
 	const result: Record<string, unknown> = {
 		thinking: {

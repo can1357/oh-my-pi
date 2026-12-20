@@ -24,10 +24,12 @@ const OPTION_TIERS = {
 	stopSequences: "client",
 	maxTokens: "client",
 	prewarm: "client",
+	cacheReplay: "client",
 	reasoning: "client",
 	disableReasoning: "client",
 	forceReasoningOff: "client",
 	hideThinkingSummary: "client",
+	reasoningSummary: "client",
 	thinkingProgressUpdates: "client",
 	thinkingBudgets: "client",
 	toolChoice: "client",
@@ -45,7 +47,6 @@ const OPTION_TIERS = {
 	// A session that learned to leave other models' reasoning out of Claude
 	// requests must keep doing so through the gateway.
 	omitDemotedReasoning: "client",
-	relocateDemotedReasoning: "client",
 
 	// Attribution.
 	headers: "gateway",
@@ -69,6 +70,8 @@ const OPTION_TIERS = {
 	kimiApiFormat: "gateway",
 	syntheticApiFormat: "gateway",
 	preferWebsockets: "gateway",
+	deltaTunnel: "gateway",
+	streamFunctionCallArguments: "gateway",
 	maxHttpAttempts: "gateway",
 	maxRetryDelayMs: "gateway",
 	streamFirstEventTimeoutMs: "gateway",
@@ -78,6 +81,7 @@ const OPTION_TIERS = {
 	apiKey: "server",
 	credentialId: "server",
 	oauthIdentity: "server",
+	estimatedPromptTokens: "server",
 	fetch: "server",
 	cwd: "server",
 	providerOptions: "server",
@@ -86,6 +90,7 @@ const OPTION_TIERS = {
 	providerRetryWait: "server",
 	onDiscardedAttempt: "server",
 	parentSessionId: "server",
+	parentProviderSessionState: "server",
 	forkEffortControls: "server",
 	minimizeEffort: "server",
 	liveSteering: "server",
@@ -97,6 +102,7 @@ const OPTION_TIERS = {
 	onResponse: "server",
 	onSseEvent: "server",
 	onProviderRetry: "server",
+	onProviderLatch: "server",
 	stallSignal: "server",
 	execHandlers: "server",
 	cursorExecHandlers: "server",
@@ -107,8 +113,11 @@ const OPTION_TIERS = {
 	fallbackCreditRedemption: "server",
 	anthropicSlowMode: "server",
 	fallbacks: "server",
-	disableServerSideFallback: "server",
 	textVerbosity: "server",
+	// Writes request bodies to the gateway host's disk.
+	dumpRefusals: "server",
+	// Lets text the model writes run as a tool call: the host's decision, never a caller's.
+	textToolCalls: "server",
 } as const satisfies Record<keyof SimpleStreamOptions, OptionTier>;
 
 const TIERED_KEYS = Object.entries(OPTION_TIERS) as [keyof SimpleStreamOptions, OptionTier][];

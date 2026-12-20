@@ -7,7 +7,7 @@ import { parseArgs } from "@oh-my-pi/pi-coding-agent/cli/args";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { buildSkillPromptMessage, type Skill } from "@oh-my-pi/pi-coding-agent/extensibility/skills";
-import { buildSessionOptions, readPipedInput, submitInteractiveInput } from "@oh-my-pi/pi-coding-agent/main";
+import { readPipedInput, submitInteractiveInput } from "@oh-my-pi/pi-coding-agent/main";
 import type { SubmittedUserInput } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { convertToLlm, SKILL_PROMPT_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/messages";
@@ -48,27 +48,6 @@ it("readPipedInput reads redirected stdin when Bun reports isTTY as undefined", 
 		expect(readText).toHaveBeenCalledTimes(1);
 	} finally {
 		Object.defineProperty(process.stdin, "isTTY", { value: originalIsTTY, configurable: true });
-	}
-});
-
-it("system prompt CLI resolution keeps a discovered SYSTEM_TEMPLATE.md raw unless a literal prompt overrides it", async () => {
-	const dir = await projectWith("SYSTEM_TEMPLATE.md", "Hello {{model}}");
-	const authStorage = await AuthStorage.create(":memory:");
-	const build = (args: string[]) =>
-		buildSessionOptions(
-			parseArgs(["--cwd", dir, ...args]),
-			[],
-			SessionManager.inMemory(),
-			new ModelRegistry(authStorage),
-			Settings.isolated(),
-		);
-	try {
-		const discovered = await build([]);
-		expect([discovered.systemPromptTemplate, discovered.customSystemPrompt]).toEqual(["Hello {{model}}", undefined]);
-		const literal = await build(["--system-prompt", "inline literal"]);
-		expect([literal.systemPromptTemplate, literal.customSystemPrompt]).toEqual([undefined, "inline literal"]);
-	} finally {
-		authStorage.close();
 	}
 });
 

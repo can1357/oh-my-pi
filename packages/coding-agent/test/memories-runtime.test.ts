@@ -74,7 +74,7 @@ async function createFixture(overrides?: Record<string, unknown>) {
 		modelRegistry,
 		// The startup adopts its summary in the session's registry mutation queue while no request bound the prompt.
 		...memoryStartupSession(),
-		refreshBaseSystemPrompt: vi.fn(async () => settled.resolve()),
+		proposeHeadRefresh: vi.fn(async () => settled.resolve()),
 	};
 	const start = (taskDepth = 0) =>
 		startMemoryStartupTask({
@@ -109,7 +109,7 @@ function answer(payload: object): AssistantMessage {
 // Resolve any already-scheduled microtasks/macrotasks without a fixed wall delay.
 const flushAsync = (): Promise<void> => new Promise<void>(resolve => setTimeout(resolve, 0));
 
-// Await the pipeline's completion signal (its final `refreshBaseSystemPrompt`)
+// Await the pipeline's completion signal (its final `proposeHeadRefresh`)
 // instead of polling, racing a generous timeout so a stalled regression fails
 // loudly rather than hanging.
 async function settle(promise: Promise<void>, label: string, timeoutMs = 3000): Promise<void> {
@@ -306,7 +306,7 @@ describe("memories runtime", () => {
 		for (const [file, expected] of Object.entries(files)) {
 			expect((await Bun.file(path.join(fx.root, file)).text()).trim()).toBe(expected);
 		}
-		expect(fx.session.refreshBaseSystemPrompt).toHaveBeenCalledTimes(1);
+		expect(fx.session.proposeHeadRefresh).toHaveBeenCalledTimes(1);
 		expect(complete.mock.calls.map(call => [call[2]?.reasoning, call[2]?.cacheRetention])).toEqual([
 			[Effort.High, "none"],
 			[Effort.High, "none"],

@@ -8,6 +8,7 @@ import {
 	streamSimple,
 	unregisterCustomApis,
 } from "@oh-my-pi/pi-ai";
+import * as AIError from "@oh-my-pi/pi-ai/error";
 import { createMockModel, type MockModel, type MockResponse, registerMockApi } from "@oh-my-pi/pi-ai/providers/mock";
 import * as envApiKey from "@oh-my-pi/pi-ai/env-api-key";
 import * as AIError from "@oh-my-pi/pi-ai/error";
@@ -32,6 +33,8 @@ const SOCKET_CLOSE_MID_STREAM =
 const RETRIABLE_SERVER_ERROR = "503 service unavailable: overloaded_error";
 const CODEX_STEER_REJECTION =
 	"Codex error event: The experimental native turn lane cannot accept stateful WebSocket messages while a native turn is running. Start a new independent response.create turn instead. (code=unsupported_native_inflight_message)";
+const CODEX_UPSTREAM_TRUNCATION =
+	"Codex error event: upstream stream ended before a completion event; this turn may be incomplete (code=upstream_stream_truncated)";
 const CREDENTIAL_NOTE = "rate-limited; switched account; retried";
 
 function resolveInitialApiKey(apiKey: ApiKey | undefined): string {
@@ -477,12 +480,19 @@ describe("AgentSession retry recovery", () => {
 	const drop: MockResponse = { content: thinking, stopReason: "error", errorMessage: SOCKET_CLOSE_MID_STREAM };
 	const bareDrop: MockResponse = { stopReason: "error", errorMessage: SOCKET_CLOSE_MID_STREAM };
 	const steer: MockResponse = { content: thinking, stopReason: "error", errorMessage: CODEX_STEER_REJECTION };
+	// The Codex provider classifies the in-band truncation frame as transient.
+	const truncation = (content?: MockResponse["content"]): MockResponse => ({
+		content,
+		stopReason: "error",
+		errorMessage: CODEX_UPSTREAM_TRUNCATION,
+		errorId: AIError.create(AIError.Flag.Transient),
+	});
 	type Route = "primary" | "fallback";
 
-	// A transport drop or Codex steering rejection after streamed reasoning says nothing about
-	// model health, so the first attempt replays the primary; the chain applies once that
-	// same-model retry is spent or unavailable (`maxRetries: 0`). A drop with no streamed
-	// progress switches routes immediately.
+	// A transport drop, gateway truncation, or Codex steering rejection after streamed reasoning
+	// says nothing about model health, so the first attempt replays the primary; the chain
+	// applies once that same-model retry is spent or unavailable (`maxRetries: 0`). A drop with
+	// no streamed progress switches routes immediately.
 	it.each<[string, typeof codex, MockResponse[], number, Route[]]>([
 		["socket drop after reasoning retries the same model", sonnetToGpt, [drop], 2, ["primary"]],
 		["second socket drop falls through to the chain", sonnetToGpt, [drop, drop], 2, ["primary", "fallback"]],
@@ -490,6 +500,27 @@ describe("AgentSession retry recovery", () => {
 		["socket drop with no streamed content falls back immediately", sonnetToGpt, [bareDrop], 2, ["fallback"]],
 		["Codex steering rejection retries the same model", codex, [steer], 2, ["primary"]],
 		["Codex steering rejection with no same-model budget uses the chain", codex, [steer], 0, ["fallback"]],
+		[
+			"Codex gateway truncation after reasoning retries the same model",
+			codex,
+			[truncation(thinking)],
+			2,
+			["primary"],
+		],
+		[
+			"second Codex gateway truncation falls through to the chain",
+			codex,
+			[truncation(thinking), truncation(thinking)],
+			2,
+			["primary", "fallback"],
+		],
+		[
+			"Codex gateway truncation with no streamed content falls back immediately",
+			codex,
+			[truncation()],
+			2,
+			["fallback"],
+		],
 	])("%s", async (_title, models, failures, maxRetries, retryRoutes) => {
 		const routes: Record<Route, string> = {
 			primary: `${models.primary.provider}/${models.primary.id}`,
@@ -545,6 +576,35 @@ describe("AgentSession retry recovery", () => {
 			isError: false,
 			...(retryRoutes.at(-1) === "fallback" && { text: expect.stringMatching(recoveredOn) }),
 		});
+	});
+
+	it("does not replay a Codex gateway truncation after visible text", async () => {
+		const routes = [codex.primary, codex.fallback].map(model => `${model.provider}/${model.id}`);
+		harness.auth.keys.setRuntime(codex.primary.provider, "primary-test-key");
+		const mock = createMockModel({
+			id: codex.primary.id,
+			provider: codex.primary.provider,
+			responses: [truncation(["The answer is"]), { content: ["replayed"] }],
+		});
+		const requestedModels: string[] = [];
+		const { sessionManager, prompt } = start({
+			model: codex.primary,
+			streamFn: (model, context, options) => {
+				requestedModels.push(`${model.provider}/${model.id}`);
+				return mock.stream(model, context, options);
+			},
+			retry: {
+				"retry.maxRetries": 2,
+				"retry.modelFallback": true,
+				"retry.fallbackChains": { default: [routes[1]] },
+			},
+		});
+		await prompt("Trigger a truncation after text");
+
+		expect(requestedModels).toEqual([routes[0]]);
+		const errors = errorEntries(sessionManager).map(candidate => candidate.message);
+		expect(errors).toHaveLength(1);
+		expect(errors[0].content).toEqual([expect.objectContaining({ type: "text", text: "The answer is" })]);
 	});
 
 	const recovered = (note: string, model?: string): AssistantRetryRecovery => ({

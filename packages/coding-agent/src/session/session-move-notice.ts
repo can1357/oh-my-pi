@@ -14,7 +14,12 @@ import type { AgentSession } from "./agent-session";
 /** `customType` of the transcript entries that record a session's working-directory move. */
 export const SESSION_MOVE_MESSAGE_TYPE = "session-move";
 
-/** Where a session moved from and to; both are absolute, resolved directories. */
+/**
+ * Where a session moved from and to; both are absolute, resolved directories.
+ *
+ * A type alias, not an interface: installed copies of this package type `move.md` as a plain string,
+ * so the render context must satisfy `prompt.TemplateContext`'s index signature.
+ */
 export type SessionMoveDetails = {
 	/** Directory the session left. */
 	readonly fromCwd: string;

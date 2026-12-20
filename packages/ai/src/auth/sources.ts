@@ -483,6 +483,7 @@ export class SourcedCredentialStore implements AuthCredentialStore {
 	readonly prepareForRequest?: CredentialUpstream["prepareForRequest"];
 	readonly fetchUsageReports?: CredentialUpstream["fetchUsageReports"];
 	readonly getUsageReport?: CredentialUpstream["getUsageReport"];
+	readonly knownUsageReport?: CredentialUpstream["knownUsageReport"];
 	readonly localUsageProviders?: CredentialUpstream["localUsageProviders"];
 	readonly ingestUsageReport?: CredentialUpstream["ingestUsageReport"];
 	readonly markCredentialSuspect?: CredentialUpstream["markCredentialSuspect"];
@@ -590,6 +591,7 @@ export class SourcedCredentialStore implements AuthCredentialStore {
 		}
 		// `coversUsage` keeps lent logins away from the usage hooks.
 		if (has(base, "getUsageReport")) this.getUsageReport = (...args) => base.getUsageReport(...args);
+		if (has(base, "knownUsageReport")) this.knownUsageReport = (...args) => base.knownUsageReport(...args);
 		if (has(base, "ingestUsageReport")) this.ingestUsageReport = (...args) => base.ingestUsageReport(...args);
 		if (has(base, "markCredentialSuspect")) {
 			this.markCredentialSuspect = (id, opts) =>

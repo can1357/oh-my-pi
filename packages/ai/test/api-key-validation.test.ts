@@ -6,6 +6,7 @@ import {
 	validateAnthropicCompatibleApiKey,
 	validateApiKeyAgainstModelsEndpoint,
 	validateOpenAICompatibleApiKey,
+	validateSystemOneApiKey,
 } from "../src/registry/api-key-validation";
 import { getProviderDefinition } from "../src/registry/registry";
 import type { FetchImpl } from "../src/types";
@@ -24,6 +25,16 @@ const validators: ReadonlyArray<readonly [string, Validator]> = [
 	[
 		"models endpoint",
 		fetch => validateApiKeyAgainstModelsEndpoint({ ...common, modelsUrl: "https://example.test/v1/models", fetch }),
+	],
+	[
+		"System One decisions",
+		fetch =>
+			validateSystemOneApiKey({
+				...common,
+				url: "https://example.test/v1/systemone",
+				model: "subq-snap-latest",
+				fetch,
+			}),
 	],
 ];
 
@@ -87,6 +98,58 @@ describe("API key validation HTTP errors", () => {
 	});
 });
 
+describe("System One key validation", () => {
+	it("posts one noul question with the key as a bearer token", async () => {
+		let sentUrl: string | undefined;
+		let sentInit: RequestInit | undefined;
+		const fetchMock: FetchImpl = async (input, init) => {
+			sentUrl = String(input);
+			sentInit = init;
+			return Response.json({ answers: { valid: { type: "noul", noul: 0.99 } } });
+		};
+
+		await validateSystemOneApiKey({
+			provider: "SubQ",
+			apiKey: "subq_sk_test",
+			url: "https://api.subq.ai/v1/systemone",
+			model: "subq-snap-latest",
+			fetch: fetchMock,
+		});
+
+		expect(sentUrl).toBe("https://api.subq.ai/v1/systemone");
+		expect(new Headers(sentInit?.headers).get("authorization")).toBe("Bearer subq_sk_test");
+		expect(JSON.parse(String(sentInit?.body))).toEqual({
+			model: "subq-snap-latest",
+			state: "API key validation.",
+			questions: {
+				valid: { type: "noul", instructions: "Is this a connectivity test?" },
+			},
+		});
+	});
+
+	it("preserves SubQ's detail.error_type as the error code", async () => {
+		const fetchMock: FetchImpl = async () =>
+			Response.json(
+				{ detail: { error_type: "authentication_error", message: "Missing API key." } },
+				{ status: 401 },
+			);
+
+		const error = await captureError(() =>
+			validateSystemOneApiKey({
+				provider: "SubQ",
+				apiKey: "bad",
+				url: "https://api.subq.ai/v1/systemone",
+				model: "subq-snap-latest",
+				fetch: fetchMock,
+			}),
+		);
+
+		expect(error).toBeInstanceOf(ProviderHttpError);
+		expect(error).toMatchObject({ status: 401, code: "authentication_error" });
+		expect(error.message).toContain("SubQ API key validation failed (401)");
+	});
+});
+
 describe("model-denied 401 triage", () => {
 	const denied = "The model does not exist or you do not have access to it.";
 	const rejection =
@@ -125,4 +188,77 @@ describe("model-denied 401 triage", () => {
 			expect(error.message).toContain(message);
 		},
 	);
+});
+
+describe("models-endpoint required model roster", () => {
+	const requiredModel = "deepseek-v4.1-flash-value";
+	const rosterFetch =
+		(body: string): FetchImpl =>
+		async () =>
+			new Response(body, { status: 200, headers: { "content-type": "application/json" } });
+	const validateRoster = (fetch: FetchImpl, model?: string) =>
+		validateApiKeyAgainstModelsEndpoint({
+			provider: "CoralBricks",
+			apiKey: "cb-test",
+			modelsUrl: "https://example.test/v1/models",
+			model,
+			fetch,
+		});
+
+	it("accepts a key whose roster lists the required model, with the bearer sent", async () => {
+		const seen: string[] = [];
+		const fetchMock: FetchImpl = async (_input, init) => {
+			seen.push(new Headers(init?.headers).get("authorization") ?? "");
+			return Response.json({ data: [{ id: "deepseek-v4.1-flash-fast" }, { id: requiredModel }] });
+		};
+		await validateRoster(fetchMock, requiredModel);
+		expect(seen).toEqual(["Bearer cb-test"]);
+	});
+
+	it("rejects a valid key for another plan whose roster lacks the required model", async () => {
+		const error = await captureError(() =>
+			validateRoster(rosterFetch('{"data":[{"id":"deepseek-v4.1-flash-fast"}]}'), requiredModel),
+		);
+		expect(error).toBeInstanceOf(ProviderHttpError);
+		expect((error as ProviderHttpError).status).toBe(403);
+		expect(error.message).toContain(`does not list required model "${requiredModel}"`);
+		expect(error.message).toContain("not entitled to this login");
+	});
+
+	it.each([
+		["unparseable body", "not json"],
+		["non-array data", '{"data":{"id":"deepseek-v4.1-flash-value"}}'],
+		["rows without id", '{"data":[{"name":"x"}]}'],
+	])("fails closed on a %s that cannot prove entitlement", async (_label, body) => {
+		const error = await captureError(() => validateRoster(rosterFetch(body), requiredModel));
+		expect(error).toBeInstanceOf(ProviderHttpError);
+		expect((error as ProviderHttpError).status).toBe(403);
+	});
+
+	it("leaves the HTTP error path untouched when the endpoint itself refuses the key", async () => {
+		const fetchMock: FetchImpl = async () => new Response("bad key", { status: 401 });
+		const error = await captureError(() => validateRoster(fetchMock, requiredModel));
+		expect((error as ProviderHttpError).status).toBe(401);
+		expect(error.message).not.toContain("not entitled");
+	});
+
+	it("does not gate rosters when no model is required", async () => {
+		await validateRoster(rosterFetch('{"data":[{"id":"anything"}]}'));
+		await validateRoster(rosterFetch("not json"));
+	});
+
+	it("propagates body-read failures instead of reporting entitlement", async () => {
+		const failure = new Error("connection reset during body read");
+		const fetchMock: FetchImpl = async () =>
+			({
+				ok: true,
+				status: 200,
+				headers: new Headers(),
+				text: async () => {
+					throw failure;
+				},
+			}) as unknown as Response;
+		const error = await captureError(() => validateRoster(fetchMock, requiredModel));
+		expect(error).toBe(failure);
+	});
 });

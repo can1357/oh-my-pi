@@ -15,6 +15,7 @@ async function build(session: Record<string, unknown>, fileCommands: FileCommand
 			skills: [],
 			sessionManager: { getCwd: () => process.cwd() },
 			setSlashCommands: (commands: FileCommand[]) => loaded.push(commands),
+			isSpotlightCompactionAvailable: () => false,
 			...session,
 		} as never,
 		async () => fileCommands,
@@ -84,6 +85,16 @@ describe("buildAvailableSlashCommands", () => {
 			legacy: "custom",
 			notes: "file",
 		});
+	});
+
+	test("advertises /compact spotlight only where Spotlight may serve the session", async () => {
+		const off = (await build({ isSpotlightCompactionAvailable: () => false })).byName.compact;
+		expect(off.input?.hint).not.toContain("spotlight");
+		expect(off.input?.hint).toContain("shake");
+		expect(off.subcommands?.map(mode => mode.name)).not.toContain("spotlight");
+		const on = (await build({ isSpotlightCompactionAvailable: () => true })).byName.compact;
+		expect(on.input?.hint).toContain("spotlight");
+		expect(on.subcommands?.map(mode => mode.name)).toContain("spotlight");
 	});
 
 	test("does not advertise custom or file commands shadowed by a builtin alias", async () => {

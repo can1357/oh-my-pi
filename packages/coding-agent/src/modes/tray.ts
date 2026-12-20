@@ -41,10 +41,11 @@ import {
 } from "../ui/dock";
 import { formatCost } from "./view-model/overlays/agent-hub-renderer";
 import { type AgentRecordLike, MAIN_AGENT_ID } from "../registry/agent-hub-types";
-import { stripInlineMarkdown } from "../plan-mode/plan-toc";
 import type { ObservableSession } from "../task/session-observer-registry";
 import {
+	cardLine,
 	HomeTextMemo,
+	plainLine,
 	previewLine,
 	shortenEmbeddedPaths,
 	shortenToolArgumentPaths,
@@ -298,44 +299,14 @@ function memoFor<K>(memos: Map<K, HomeTextMemo>, key: K, derive: (source: string
 /** {@link line}'s memos, by width. */
 const lineMemos = new Map<number, HomeTextMemo>();
 
-function deriveLine(value: string, width: number): string {
-	return previewLine(shortenEmbeddedPaths(replaceTabs(sanitizeText(value))), width);
-}
-
 /** One line of model-written or tool text, sanitised for a card. */
 function line(value: string, width: number = TRUNCATE_LENGTHS.CONTENT): string {
-	return memoFor(lineMemos, width, deriveLine).get(value);
+	return memoFor(lineMemos, width, cardLine).get(value);
 }
 
 /** The first non-blank line of `value`. */
 function firstLine(value: string): string {
 	return value.split("\n").find(part => part.trim().length > 0) ?? "";
-}
-
-/** A code fence's opening or closing line. */
-const FENCE_LINE = /^\s{0,3}(`{3,}|~{3,})/;
-/** A thematic break (`---`, `***`, `___`). */
-const RULE_LINE = /^\s{0,3}([-*_])(\s*\1){2,}\s*$/;
-
-/**
- * The first line of model-written markdown that says something, as plain
- * text: fences and rules skipped, quote, heading and list markers dropped,
- * inline markup stripped. Empty when no line has text. The tray's outcome
- * lines and the fleet's receipts ({@link FleetThreads}) read through it.
- */
-export function plainLine(lines: readonly string[]): string {
-	for (const raw of lines) {
-		if (FENCE_LINE.test(raw) || RULE_LINE.test(raw)) continue;
-		const text = raw
-			.trim()
-			.replace(/^(>\s?)+/, "")
-			.replace(/^#{1,6}(\s+|$)/, "")
-			.replace(/^([-*+]|\d+[.)])(\s+|$)/, "")
-			.replace(/^\[[ xX]\](\s+|$)/, "");
-		const plain = stripInlineMarkdown(text, { keepIntrawordUnderscores: true });
-		if (plain) return line(plain);
-	}
-	return "";
 }
 
 /** {@link plainLine} of multi-line `text`, memoised by it. */
@@ -498,7 +469,10 @@ function agentModel(session: ObservableSession | undefined, ref: AgentRecordLike
 	return servedModel(session, ref);
 }
 
-/** `sonnet-5.5 · low`: the model that produced the agent's work, whatever its session points at now. */
+/**
+ * `sonnet-5.5 · low`: the model that produced the agent's work, whatever its session points at now;
+ * after an explicit pick that has not answered yet, the pick and that model (`gpt-5.6-sol · high (was sonnet-5.5)`).
+ */
 function servedModel(session: ObservableSession | undefined, ref: AgentRecordLike | undefined): string {
 	// An agent only the observer knows gets a stand-in ref, so its badge resolves the same way.
 	const record: AgentRecordLike | undefined =
@@ -516,9 +490,11 @@ function servedModel(session: ObservableSession | undefined, ref: AgentRecordLik
 	const chip = record && hubModel(record, session);
 	if (!chip) return "";
 	// The level it ran at, not the one its session holds now (the chip's fallback for a selector without one).
-	const served = session?.progress?.resolvedThinkingLevel;
+	// A pick that has not answered yet runs at the level its session holds.
+	const served = chip.was === undefined ? session?.progress?.resolvedThinkingLevel : undefined;
 	const level = served ? (served !== "off" && served !== "inherit" ? served : undefined) : chip.level;
-	return line(level ? `${chip.text} · ${level}` : chip.text, TRUNCATE_LENGTHS.TITLE);
+	const text = level ? `${chip.text} · ${level}` : chip.text;
+	return line(chip.was === undefined ? text : `${text} (was ${chip.was})`, TRUNCATE_LENGTHS.TITLE);
 }
 
 /**
@@ -1102,9 +1078,11 @@ export interface TrayBuild {
  * The tray's cards in wire order, most urgent first: what failed, what is
  * under way (queued, running), what is done, what was stopped — settled cards only while still waiting to be delivered
  * or dismissed — then the done card. Within each state the agents stand in
- * their pinned places (see {@link TrayMemory.places}), never by activity; so a
- * new card only appends after the last of its state, and a change of state
- * moves a card once, into its place in its new group. Background jobs get no
+ * their pinned places (see {@link TrayMemory.places}), never by activity; the
+ * live group (queued, running) stands newest first so a new agent is the first
+ * live card, the other groups oldest first. So a card only enters at its
+ * group's edge, and a change of state moves a card once, into its place in its
+ * new group. Background jobs get no
  * card. While anything is live the done card stands for every finished
  * agent without a card. While nothing is (quiet) finished agents are not grouped: the newest
  * {@link TRAY_QUIET_CARD_LIMIT} each get a settled card, and the done card
@@ -1149,7 +1127,7 @@ function buildCards(input: TrayInput, memory: TrayMemory): Pick<TrayBuild, "item
 	for (const id of memory.agents.keys()) if (!seen.has(id)) memory.agents.delete(id);
 	const quiet = !agents.some(item => isActive(item.status) || item.status === "failed");
 	if (!input.showAgents) return { items: [], quiet };
-	const grouped: TrayItem[] = byUrgency(agents);
+	const grouped: TrayItem[] = byUrgency(agents, true);
 	if (!quiet) {
 		const done = doneItem(input, memory, finishedRefs(input, memory, carded), sessions, false);
 		return { items: done ? [...grouped, done] : grouped, quiet };
@@ -1182,9 +1160,17 @@ const URGENCY: Readonly<Record<TspTrayStatus, number>> = {
 	stopped: 3,
 };
 
-/** `cards` (or the Tape's lanes) in urgency order; within a state they keep their order. */
-function byUrgency<T extends { readonly status: TspTrayStatus }>(cards: readonly T[]): T[] {
-	return cards.toSorted((a, b) => URGENCY[a.status] - URGENCY[b.status]);
+/**
+ * `cards` (or the Tape's lanes) in urgency order; within a state they keep their order, except
+ * that `newestLiveFirst` reverses the live group (cards in place order, so the newest agent leads).
+ */
+function byUrgency<T extends { readonly status: TspTrayStatus }>(cards: readonly T[], newestLiveFirst = false): T[] {
+	const index = new Map(cards.map((card, i) => [card, i]));
+	return cards.toSorted((a, b) => {
+		const group = URGENCY[a.status] - URGENCY[b.status];
+		if (group !== 0 || !newestLiveFirst || URGENCY[a.status] !== URGENCY.running) return group;
+		return index.get(b)! - index.get(a)!;
+	});
 }
 
 /** Whether two flat faces (cards, done entries) show the same, compared field by field. */
@@ -1261,7 +1247,7 @@ export function trayAgentDetail(session: ObservableSession | undefined, now: num
 
 /**
  * The Tape for `items` and the session's background jobs, in urgency order (within a state the
- * agents in glance order, then the jobs by start), the done card's agents after them: each agent's
+ * agents in the tray's order, then the jobs by start), the done card's agents after them: each agent's
  * recorded spans with its open call and wait closed at the live edge, each job's lifetime.
  */
 export function buildTape(input: TrayInput, memory: TrayMemory, items: readonly TrayItem[]): TapeView {
@@ -1510,6 +1496,10 @@ export class TrayFeed {
 	#tapeTimer: NodeJS.Timeout | undefined;
 	/** The last build's input, for a Tape opened between builds; dropped when the tray is released. */
 	#input: TrayInput | undefined;
+	/** Click targets are immutable faces: rebuild the lookup only when refresh publishes different items. */
+	#indexedItems: readonly TrayItem[] | undefined;
+	readonly #itemsByRef = new Map<string, TrayItem>();
+	readonly #doneById = new Map<string, TrayDoneEntry>();
 
 	constructor(host: TrayHost, model: TrayModel) {
 		this.#host = host;
@@ -1612,11 +1602,12 @@ export class TrayFeed {
 	 * agent (`fleet.open`): `act` with its value (a card's ref; `on`/`off` for `fleet.tape`).
 	 */
 	act(act: string, ref: string): void {
-		const item = ref ? this.items.find(candidate => candidate.ref === ref) : undefined;
+		this.#indexItems();
+		const item = ref ? this.#itemsByRef.get(ref) : undefined;
 		switch (act) {
 			case "tray.retry": {
 				const job = item ? undefined : this.#job(ref);
-				const status = item?.status ?? (job ? jobStatus(job) : this.#doneEntry(ref)?.status);
+				const status = item?.status ?? (job ? jobStatus(job) : this.#doneById.get(ref)?.status);
 				if (status !== "failed") return;
 				if (job) this.#host.retryJob(ref);
 				else this.#host.retryAgent(ref, item?.item === "agent" ? item.why : "");
@@ -1626,7 +1617,7 @@ export class TrayFeed {
 				const job = item ? undefined : this.#job(ref);
 				if (job) {
 					if (isActive(jobStatus(job))) this.#host.cancelJob(ref);
-				} else if (ref && ref !== "done" && (item || this.#doneEntry(ref))) {
+				} else if (ref && ref !== "done" && (item || this.#doneById.get(ref))) {
 					this.#host.killAgent(ref);
 				}
 				return;
@@ -1676,7 +1667,7 @@ export class TrayFeed {
 					if (!item.openable) return;
 					this.#model.peek.set(undefined);
 					this.#host.focusAgent(item.ref);
-				} else if (ref && this.#doneEntry(ref)?.openable) {
+				} else if (ref && this.#doneById.get(ref)?.openable) {
 					this.#model.peek.set(undefined);
 					this.#host.focusAgent(ref);
 				} else if (this.#job(ref)) {
@@ -1699,6 +1690,17 @@ export class TrayFeed {
 				this.#memory.dismissed.add(item.key);
 				this.refresh();
 				return;
+			case "tray.dismiss_all": {
+				// Every settled card at once; live ones stay.
+				let any = false;
+				for (const card of this.items) {
+					if (card.item === "done" || isActive(card.status)) continue;
+					this.#memory.dismissed.add(card.key);
+					any = true;
+				}
+				if (any) this.refresh();
+				return;
+			}
 			case "jobs.open":
 				this.#host.showJobsSheet();
 				return;
@@ -1730,9 +1732,16 @@ export class TrayFeed {
 		return ref ? (this.#input ?? this.#host.input()).jobs.find(job => job.id === ref) : undefined;
 	}
 
-	#doneEntry(id: string): TrayDoneEntry | undefined {
-		for (const item of this.items) if (item.item === "done") return item.entries.find(entry => entry.id === id);
-		return undefined;
+	#indexItems(): void {
+		const items = this.items;
+		if (items === this.#indexedItems) return;
+		this.#indexedItems = items;
+		this.#itemsByRef.clear();
+		this.#doneById.clear();
+		for (const item of items) {
+			this.#itemsByRef.set(item.ref, item);
+			if (item.item === "done") for (const entry of item.entries) this.#doneById.set(entry.id, entry);
+		}
 	}
 
 	/**
@@ -1744,9 +1753,10 @@ export class TrayFeed {
 	openableMentions(refs: Iterable<string>, canOpenThread: (ref: string) => boolean): Set<string> {
 		const sheetJobs = lazySheetJobs(this.#host);
 		const out = new Set<string>();
+		this.#indexItems();
 		for (const ref of refs) {
 			if (!ref || ref === "done") continue;
-			const item = this.items.find(candidate => candidate.ref === ref);
+			const item = this.#itemsByRef.get(ref);
 			if (this.#mentionTarget(ref, item, sheetJobs, canOpenThread)) out.add(ref);
 		}
 		return out;
@@ -1762,7 +1772,7 @@ export class TrayFeed {
 		sheetJobs: () => ReadonlySet<string>,
 		canOpenThread: (ref: string) => boolean,
 	): TrayTarget | undefined {
-		const openable = item ? item.item === "agent" && item.openable : this.#doneEntry(ref)?.openable;
+		const openable = item ? item.item === "agent" && item.openable : this.#doneById.get(ref)?.openable;
 		return openable ? "focus" : this.#threadTarget(ref, item, sheetJobs, canOpenThread);
 	}
 
@@ -1778,7 +1788,7 @@ export class TrayFeed {
 	): TrayTarget | undefined {
 		if (canOpenThread(ref)) return "thread";
 		if (item?.look) return "peek";
-		if (item?.item === "agent" ? item.openable : this.#doneEntry(ref)?.openable) return "focus";
+		if (item?.item === "agent" ? item.openable : this.#doneById.get(ref)?.openable) return "focus";
 		if (sheetJobs().has(ref)) return "sheet";
 		return undefined;
 	}

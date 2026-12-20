@@ -34,6 +34,7 @@ import { clampThinkingLevelForModel, getSupportedEfforts } from "@oh-my-pi/pi-ca
 import { type PiNativeModelsResponse, toPiNativeModelSpec } from "@oh-my-pi/pi-catalog/discovery/pi-native";
 import { type ModelKind, modelKind } from "@oh-my-pi/pi-catalog/types";
 import { logger } from "@oh-my-pi/pi-utils";
+import { STENCIL_SPEED_HEADER } from "@oh-my-pi/pi-wire";
 import * as AIError from "../error";
 import { classifyGatewayError } from "../error/gateway";
 import * as anthropicMessages from "../providers/anthropic-messages-server";
@@ -47,6 +48,7 @@ import type { ClientUsageIdentity } from "../usage";
 import { deterministicUuid } from "../utils/deterministic-id";
 import { parseBind } from "../utils/parse-bind";
 import { resolvePeer } from "../utils/resolve-peer";
+import { TUNNEL_SUBPROTOCOL } from "../providers/delta-tunnel-frame";
 import { applyCallerTrust } from "./caller-options";
 import { type AuthGatewayClientScope, AuthGatewayClientTable } from "./clients";
 import {
@@ -78,6 +80,7 @@ import { handleSpeech } from "./routes/speech";
 import { handleSpotlight } from "./routes/spotlight";
 import { handleSystemOne } from "./routes/systemone";
 import { handleTranscriptions } from "./routes/transcriptions";
+import { AuthGatewayTunnel, AuthGatewayTunnelSocket } from "./tunnel";
 import { handleVideoContent, handleVideoPoll, handleVideoSubmit } from "./routes/video";
 import { type AuthGatewaySessionStateLease, AuthGatewaySessionStateStore } from "./session-state";
 import type {
@@ -255,6 +258,7 @@ function buildStreamOptions(parsed: ParsedFormatRequest, model: Model<Api>, sign
 		opts.forceReasoningOff = options.forceReasoningOff;
 	}
 	if (options.hideThinkingSummary !== undefined) opts.hideThinkingSummary = options.hideThinkingSummary;
+	if (options.reasoningSummary !== undefined) opts.reasoningSummary = options.reasoningSummary;
 	if (options.taskBudget !== undefined) opts.taskBudget = options.taskBudget;
 	if (options.anthropicPrefixMismatchBehavior !== undefined) {
 		opts.anthropicPrefixMismatchBehavior = options.anthropicPrefixMismatchBehavior;
@@ -273,7 +277,7 @@ function buildStreamOptions(parsed: ParsedFormatRequest, model: Model<Api>, sign
 		opts.thinkingBudgets = { ...opts.thinkingBudgets, ...options.thinkingBudgets };
 	}
 	normalizeGatewayThinking(model, opts);
-	if (options.explicitThinkingBudgetTokens !== undefined) {
+	if (options.explicitThinkingBudgetTokens !== undefined && opts.reasoning !== Effort.Persistent) {
 		// Mirror Rust's `resolve_thinking_budget`: explicit budget pins onto
 		// whichever effort the client requested (or High when unspecified) and
 		// ALSO sets the effort so providers that gate on `reasoning` actually
@@ -531,6 +535,19 @@ async function handleFormatEndpoint(
 		return route.module.formatError(400, "invalid_request_error", message);
 	}
 	if (controller.signal.aborted) return clientClosedResponse(route);
+	if (model.provider === "stencil") {
+		// Native body fields never opt a caller into a paid Cloud route. Like a pi-native
+		// serviceTier option, only an unscoped gateway credential can select it.
+		const speed = req.headers.get(STENCIL_SPEED_HEADER);
+		const tier = speed === "fast" ? "priority" : speed === "ultrafast" ? "ultrafast" : undefined;
+		if (speed !== null && bootOpts.client !== undefined) {
+			return route.module.formatError(403, "permission_error", "This client cannot select a Stencil speed");
+		}
+		if (speed !== null && (!tier || !model.serviceTiers?.includes(tier))) {
+			return route.module.formatError(400, "invalid_request_error", "Unsupported Stencil speed for this model");
+		}
+		parsed.options.serviceTier = tier;
+	}
 	if (model.api !== "openai-completions" && structuredResponseFormat(parsed.options.responseFormat) !== undefined) {
 		return route.module.formatError(400, "invalid_request_error", responseFormatUnsupported(model));
 	}
@@ -818,7 +835,7 @@ interface ModelListRow {
 	display_name: string;
 	context_length?: number;
 	max_output_tokens?: number;
-	input_modalities: ("text" | "image")[];
+	input_modalities: ("text" | "image" | "audio")[];
 	supports_tools?: boolean;
 }
 
@@ -865,6 +882,7 @@ const VIDEO_JOB_PATH = /^\/v1\/videos\/([^/]+)(\/content)?$/;
 // Only exact static routes are safe to include in unauthorized request logs.
 // Dynamic video IDs and unknown paths may carry credentials.
 const LOGGABLE_PATHS: Record<string, true> = {
+	"/v1/tunnel": true,
 	"/v1/usage": true,
 	"/v1/credentials/check": true,
 	"/v1/pi/stream": true,
@@ -882,6 +900,20 @@ const LOGGABLE_PATHS: Record<string, true> = {
 	"/v1/models": true,
 	"/v1/pi/models": true,
 };
+
+/**
+ * Upgrade headers a tunnel socket's virtual requests carry, as the caller's HTTP requests would;
+ * `x-omp-*` keeps a pi-native client's usage attribution (`resolveClientIdentity` in `http.ts`).
+ */
+const TUNNEL_CALLER_HEADERS = [
+	"authorization",
+	"x-api-key",
+	"user-agent",
+	"x-stencil-client",
+	"x-omp-install-id",
+	"x-omp-hostname",
+	"x-omp-app",
+];
 
 /** Only static routes reach logs verbatim; dynamic or unknown paths may carry caller-supplied secrets. */
 function loggablePath(pathname: string): string {
@@ -1002,9 +1034,8 @@ export function createAuthGatewayRouter(hostOpts: AuthGatewayRouteOptions): Auth
 				return await handleRerank(opts, req, peer);
 			}
 
-			// Stencil Spotlight ranking: no catalog model, forwarded to Stencil Cloud
-			// under the gateway's stencil.so credential.
-			if (req.method === "POST" && pathname === "/v1/spotlight") {
+			// Spotlight ranking and access checks use the gateway's Stencil Cloud credential.
+			if (pathname === "/v1/spotlight" && (req.method === "POST" || req.method === "GET")) {
 				return await handleSpotlight(opts, req, peer);
 			}
 
@@ -1054,11 +1085,13 @@ export function startAuthGateway(opts: AuthGatewayBootOptions): AuthGatewayServe
 	let requireBearer = tokens.size > 0 || opts.clients !== undefined;
 	const version = opts.version;
 	const router = createAuthGatewayRouter(opts);
+	const tunnel = new AuthGatewayTunnel(router.route, [...Object.keys(FORMAT_ROUTES), "/v1/pi/stream"], opts.tunnel);
 
-	const server = Bun.serve({
+	const server = Bun.serve<AuthGatewayTunnelSocket>({
 		hostname: bind.hostname,
 		port: bind.port,
-		fetch: async (req, server): Promise<Response> => {
+		websocket: tunnel.websocket,
+		fetch: async (req, server): Promise<Response | undefined> => {
 			const url = new URL(req.url);
 			const pathname = url.pathname;
 			const socketPeer = server.requestIP(req)?.address ?? "unknown";
@@ -1091,6 +1124,35 @@ export function startAuthGateway(opts: AuthGatewayBootOptions): AuthGatewayServe
 				return withCors(json(400, { error: "gateway bearer token outside Authorization" }), req);
 			}
 			const peer = resolvePeer(req, socketPeer, opts.trustProxyHeaders);
+			// The delta tunnel: every REQ on the socket is routed below as if it had been POSTed.
+			if (req.method === "GET" && pathname === "/v1/tunnel") {
+				if (!AuthGatewayTunnel.accepts(req)) {
+					return withCors(json(426, { error: `WebSocket upgrade to ${TUNNEL_SUBPROTOCOL} required` }), req);
+				}
+				const bearer = readBearerToken(req);
+				const gatewayToken = tokens.size > 0 && isAuthorized(req, tokens);
+				const headers: Record<string, string> = {};
+				for (const name of TUNNEL_CALLER_HEADERS) {
+					const value = req.headers.get(name);
+					if (value !== null) headers[name] = value;
+				}
+				const socket = new AuthGatewayTunnelSocket({
+					peer,
+					origin: url.origin,
+					headers,
+					// Checked again each turn, as each HTTP request is: a client removed mid-socket is refused next turn.
+					admit: () => {
+						if (!requireBearer || gatewayToken) return { release: () => {} };
+						const current = bearer === undefined ? undefined : clients.authenticate(bearer);
+						return current && { client: current, release: current.retain() };
+					},
+				});
+				const upgraded = server.upgrade(req, {
+					data: socket,
+					headers: { "Sec-WebSocket-Protocol": TUNNEL_SUBPROTOCOL },
+				});
+				return upgraded ? undefined : withCors(json(400, { error: "WebSocket upgrade failed" }), req);
+			}
 			if (!client) return withCors(await router.route(req, peer), req);
 			// Taken in the tick `authenticate` ran, so a reload cannot lift the restriction first.
 			const release = client.retain();
@@ -1112,6 +1174,7 @@ export function startAuthGateway(opts: AuthGatewayBootOptions): AuthGatewayServe
 		port: boundPort,
 		hostname: boundHost,
 		close: async () => {
+			tunnel.close();
 			server.stop(true);
 			// Drain after the listener is down: the retained provider states own
 			// sockets and timers (Codex WebSockets, GitLab Duo workflows), so the
