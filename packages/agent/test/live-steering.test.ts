@@ -250,22 +250,242 @@ describe("agent loop live steering", () => {
 		expect(agent.peekSteeringQueue()).toEqual([steer]);
 	});
 
-	it("drops withdrawn live steering from the aborted run", async () => {
-		// Esc hands the steer back to the editor: the abort must neither requeue nor record it.
+	it("keeps a steer the provider claimed live with its aborted run when a withdrawal comes", async () => {
+		// The provider holds the steer for the streaming response, so it may have reached the model already: Esc leaves
+		// it with the run, which records it like an aborted prompt and neither hands it back nor requeues it.
 		const { agent, steer, running } = await startLiveSteeredRun();
 
-		expect(agent.withdrawUndeliveredQueuedMessages()).toEqual({ steering: [steer], followUp: [] });
+		expect(agent.withdrawUndeliveredQueuedMessages()).toEqual({ steering: [], followUp: [] });
 		agent.abort();
 		await running;
 
 		expect(agent.peekSteeringQueue()).toEqual([]);
 		expect(agent.peekUndeliveredQueuedMessages()).toEqual([]);
-		expect(agent.state.messages).not.toContain(steer);
+		expect(agent.state.messages.filter(message => message === steer)).toHaveLength(1);
 	});
 
-	it("drops the prepared context of withdrawn live steering carried into the next turn", async () => {
-		// The steer was taken live by a response that ended normally, so the next turn carries it
-		// with its prepared context; Esc before that turn's model call must withdraw both.
+	it("hands back a steer taken live that the provider never held, and the aborted run drops it", async () => {
+		// Its provider view is no user message, so no live frame carried it: Esc may hand it back, and the aborted run
+		// neither records nor requeues it.
+		const deferred = Promise.withResolvers<void>();
+		const agent = new Agent({
+			convertToLlm,
+			streamFn: async (_model, _context, options) => {
+				const live = options?.liveSteering;
+				const signal = options?.signal;
+				if (!live || !signal) throw new Error("live steering was not offered");
+				const stream = new AssistantMessageEventStream();
+				signal.addEventListener("abort", () => stream.fail(new Error("aborted")), { once: true });
+				await live.wait(signal);
+				if (await live.claim(signal)) throw new Error("the card was claimed");
+				deferred.resolve();
+				return stream;
+			},
+		});
+		const running = agent.prompt("start");
+		const card: AgentMessage = {
+			role: "custom",
+			customType: "note",
+			content: "heads up",
+			display: true,
+			timestamp: Date.now(),
+		};
+		agent.steer(card);
+		await deferred.promise;
+
+		expect(agent.withdrawUndeliveredQueuedMessages()).toEqual({ steering: [card], followUp: [] });
+		agent.abort();
+		await running;
+
+		expect(agent.peekSteeringQueue()).toEqual([]);
+		expect(agent.peekUndeliveredQueuedMessages()).toEqual([]);
+		expect(agent.state.messages).not.toContain(card);
+	});
+
+	it("records a claimed steer a withdrawal left with its run once when the provider call rejects on the abort", async () => {
+		// No aborted response streams: the run ends from its failure path, which records the kept steer the same way.
+		const claimed = Promise.withResolvers<void>();
+		const agent = new Agent({
+			streamFn: async (_model, _context, options) => {
+				const live = options?.liveSteering;
+				const signal = options?.signal;
+				if (!live || !signal) throw new Error("live steering was not offered");
+				await live.wait(signal);
+				if (!(await live.claim(signal))) throw new Error("steer was not claimed");
+				claimed.resolve();
+				const aborted = Promise.withResolvers<never>();
+				signal.addEventListener("abort", () => aborted.reject(new Error("aborted")), { once: true });
+				return aborted.promise;
+			},
+		});
+		const running = agent.prompt("start");
+		const steer = createUserMessage("use tabs");
+		agent.steer(steer);
+		await claimed.promise;
+
+		const withdrawn = agent.withdrawUndeliveredQueuedMessages();
+		agent.abort();
+		await running;
+
+		expect({
+			withdrawn,
+			recorded: agent.state.messages.filter(message => message === steer).length,
+			queued: [...agent.peekSteeringQueue(), ...agent.peekUndeliveredQueuedMessages()],
+		}).toEqual({ withdrawn: { steering: [], followUp: [] }, recorded: 1, queued: [] });
+	});
+
+	it("hands nothing over live for a steer a withdrawal took back while its claim converted it", async () => {
+		// The withdrawal lands before the claim hands the steer to the provider: the claim offers nothing, and no later
+		// request carries the steer.
+		const converting = gate();
+		const claimed = Promise.withResolvers<LiveSteerClaim | undefined>();
+		const mock = createMockModel({ responses: [{ content: ["first"] }, { content: ["second"] }] });
+		const contexts: string[][] = [];
+		const agent = new Agent({
+			initialState: { model: mock.model },
+			convertToLlm,
+			transformContext: async messages => {
+				// Only the live claim converts the steer alone.
+				if (messages.length === 1 && textOf(messages[0] as Message) === "use tabs") await converting.wait();
+				return messages;
+			},
+			streamFn: async (model, context, options) => {
+				contexts.push(context.messages.map(textOf));
+				if (contexts.length === 1) {
+					const live = options?.liveSteering;
+					const signal = options?.signal;
+					if (!live || !signal) throw new Error("live steering was not offered");
+					await live.wait(signal);
+					claimed.resolve(await live.claim(signal));
+				}
+				return mock.stream(model, context, options);
+			},
+		});
+		const running = agent.prompt(createUserMessage("start"));
+		const steer = createUserMessage("use tabs");
+		agent.steer(steer);
+		await converting.entered;
+
+		const withdrawn = agent.withdrawUndeliveredQueuedMessages();
+		converting.release();
+		const claim = await claimed.promise;
+		await running;
+
+		expect({
+			withdrawn,
+			claimed: claim !== undefined,
+			contexts,
+			recorded: agent.state.messages.filter(message => message === steer).length,
+			queued: [...agent.peekSteeringQueue(), ...agent.peekUndeliveredQueuedMessages()],
+		}).toEqual({
+			withdrawn: { steering: [steer], followUp: [] },
+			claimed: false,
+			contexts: [["<user>start</user>"]],
+			recorded: 0,
+			queued: [],
+		});
+	});
+
+	/**
+	 * An `Agent` whose first provider call claims one steer live and then runs `settle` with that claim before it
+	 * answers; later calls answer. `claimed` resolves once the claim is held. `contexts` keeps each call's texts.
+	 */
+	function claimingAgent(settle: (claim: LiveSteerClaim) => Promise<void>) {
+		const claimed = Promise.withResolvers<void>();
+		const mock = createMockModel({ responses: [{ content: ["first"] }, { content: ["second"] }] });
+		const contexts: string[][] = [];
+		const agent = new Agent({
+			initialState: { model: mock.model },
+			convertToLlm,
+			streamFn: async (model, context, options) => {
+				contexts.push(context.messages.map(textOf));
+				if (contexts.length === 1) {
+					const live = options?.liveSteering;
+					const signal = options?.signal;
+					if (!live || !signal) throw new Error("live steering was not offered");
+					await live.wait(signal);
+					const claim = await live.claim(signal);
+					if (!claim) throw new Error("steer was not claimed");
+					claimed.resolve();
+					await settle(claim);
+				}
+				return mock.stream(model, context, options);
+			},
+		});
+		const running = agent.prompt(createUserMessage("start"));
+		const steer = createUserMessage("use tabs");
+		agent.steer(steer);
+		return { agent, steer, contexts, running, claimed: claimed.promise };
+	}
+
+	it("hands back a steer whose live claim the provider declined before the withdrawal, and no request carries it", async () => {
+		// Declined, the steer is no longer written: the withdrawal takes it back, and the next request drops it.
+		const declined = Promise.withResolvers<void>();
+		const finish = Promise.withResolvers<void>();
+		const { agent, steer, contexts, running } = claimingAgent(async claim => {
+			claim.reject();
+			declined.resolve();
+			await finish.promise;
+		});
+		await declined.promise;
+
+		const withdrawn = agent.withdrawUndeliveredQueuedMessages();
+		finish.resolve();
+		await running;
+
+		expect({
+			withdrawn,
+			contexts,
+			recorded: agent.state.messages.filter(message => message === steer).length,
+			queued: [...agent.peekSteeringQueue(), ...agent.peekUndeliveredQueuedMessages()],
+		}).toEqual({
+			withdrawn: { steering: [steer], followUp: [] },
+			contexts: [["<user>start</user>"]],
+			recorded: 0,
+			queued: [],
+		});
+	});
+
+	it("keeps a steer whose live claim was pending at the withdrawal with its run, which records it once the provider declines it", async () => {
+		// Pending, the claim may still deliver the steer: it stays with the run, and neither the decline nor a second
+		// withdrawal after it changes that; the next request carries it once.
+		const decline = Promise.withResolvers<void>();
+		const declined = Promise.withResolvers<void>();
+		const finish = Promise.withResolvers<void>();
+		const { agent, steer, contexts, running, claimed } = claimingAgent(async claim => {
+			await decline.promise;
+			claim.reject();
+			declined.resolve();
+			await finish.promise;
+		});
+		await claimed;
+
+		const first = agent.withdrawUndeliveredQueuedMessages();
+		decline.resolve();
+		await declined.promise;
+		const second = agent.withdrawUndeliveredQueuedMessages();
+		finish.resolve();
+		await running;
+
+		expect({
+			withdrawn: [first, second],
+			contexts,
+			recorded: agent.state.messages.filter(message => message === steer).length,
+			queued: [...agent.peekSteeringQueue(), ...agent.peekUndeliveredQueuedMessages()],
+		}).toEqual({
+			withdrawn: [
+				{ steering: [], followUp: [] },
+				{ steering: [], followUp: [] },
+			],
+			contexts: [["<user>start</user>"], ["<user>start</user>", "first", "<user>use tabs</user>"]],
+			recorded: 1,
+			queued: [],
+		});
+	});
+
+	it("keeps a steer the provider accepted live with its run, which records it with its prepared context", async () => {
+		// The steer was taken live by a response that accepted it and ended normally, so the next turn carries it with its
+		// prepared context; Esc before that turn's model call leaves both with the run, which records them once.
 		const mock = createMockModel({ responses: [{ content: ["first"] }, { content: ["second"] }] });
 		let calls = 0;
 		const agent = new Agent({
@@ -304,15 +524,16 @@ describe("agent loop live steering", () => {
 		agent.steer(steer);
 		await held.promise;
 
-		expect(agent.withdrawUndeliveredQueuedMessages()).toEqual({ steering: [steer], followUp: [] });
+		expect(agent.withdrawUndeliveredQueuedMessages()).toEqual({ steering: [], followUp: [] });
 		agent.abort();
 		await running;
 
 		const userTexts = (messages: AgentMessage[]) =>
 			messages.filter(m => m.role === "user").map(m => textOf(m as Message));
-		expect(userTexts(agent.state.messages)).toEqual(["start"]);
-		expect(userTexts(started)).toEqual(["start"]);
-		expect(ended.flatMap(userTexts)).toEqual(["start"]);
+		const recorded = ["start", "use tabs", "context for use tabs"];
+		expect(userTexts(agent.state.messages)).toEqual(recorded);
+		expect(userTexts(started)).toEqual(recorded);
+		expect(ended.flatMap(userTexts)).toEqual(recorded);
 		expect(agent.peekSteeringQueue()).toEqual([]);
 	});
 
@@ -494,6 +715,39 @@ describe("live steering a refused request touched", () => {
 		expect(mock.calls).toHaveLength(1);
 		await expectWithheld(agent, mock, steer, "publication withdrawn");
 		await expectTakenOnce(agent, mock, steer);
+	});
+
+	// Failure mode: the refused run withholds again the steer a live claim gave the provider before a withdrawal, so input
+	// the model may have seen leaves history and a later request sends it a second time.
+	it("records a claimed steer a withdrawal left with its run once when a refusal ends that run", async () => {
+		const claimed = Promise.withResolvers<void>();
+		const refuse = Promise.withResolvers<void>();
+		const refusal = new RangeError("publication withdrawn");
+		const { agent, running, opened } = steeredAgent(async (live, signal, options) => {
+			await live.wait(signal);
+			const claim = await live.claim(signal);
+			if (!claim) throw new Error("steer was not claimed");
+			claimed.resolve();
+			await refuse.promise;
+			options.onDispatchRefusal?.(refusal);
+			claim.reject();
+			throw refusal;
+		});
+		await opened;
+		const steer = createUserMessage("use tabs");
+		agent.steer(steer);
+		await claimed.promise;
+
+		const withdrawn = agent.withdrawUndeliveredQueuedMessages();
+		refuse.resolve();
+		await running;
+
+		expect({
+			withdrawn,
+			refused: refusedTurns(agent.state.messages).length,
+			recorded: agent.state.messages.filter(message => message === steer).length,
+			queued: [...agent.peekSteeringQueue(), ...agent.peekUndeliveredQueuedMessages()],
+		}).toEqual({ withdrawn: { steering: [], followUp: [] }, refused: 1, recorded: 1, queued: [] });
 	});
 
 	// Failure mode: the steer's preparation refuses during the live claim, the queue restores it, and the provider's

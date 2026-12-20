@@ -189,6 +189,21 @@ const RUN_REFUSAL: unique symbol = Symbol.for("@oh-my-pi/pi-agent-core/loop-run-
  * the refusal was delivered, and its owner records it.
  */
 const LIVE_STEERING_ACCEPTED: unique symbol = Symbol.for("@oh-my-pi/pi-agent-core/loop-live-steering-accepted");
+/**
+ * Called when a live claim hands taken steering to the provider for the response being streamed, before the provider
+ * accepts or declines it: from here until a decline the provider may deliver it, so nothing can take it back.
+ */
+const LIVE_STEERING_WRITTEN: unique symbol = Symbol.for("@oh-my-pi/pi-agent-core/loop-live-steering-written");
+/**
+ * Called when the provider declines live steering a claim handed it: it did not reach the model, so it is no longer
+ * written.
+ */
+const LIVE_STEERING_DECLINED: unique symbol = Symbol.for("@oh-my-pi/pi-agent-core/loop-live-steering-declined");
+/**
+ * Whether a withdrawal took the message back from this run. Such input is never written: each written seam (a request
+ * handed to the stream function, a live claim handed to the provider) drops it.
+ */
+const WITHDRAWN_INPUT: unique symbol = Symbol.for("@oh-my-pi/pi-agent-core/loop-withdrawn-input");
 /** Dequeues steering for a live frame of the response being streamed, in place of `getSteeringMessages`. */
 const LIVE_TAKE: unique symbol = Symbol.for("@oh-my-pi/pi-agent-core/loop-live-take");
 /**
@@ -298,6 +313,14 @@ class HarmonyLeakInterruption extends Error {
 	) {
 		super(`Detected GPT-5 Harmony protocol leakage (${signalListLabel(detection.signals)})`);
 		this.name = "HarmonyLeakInterruption";
+	}
+}
+
+/** Thrown at a request's written seam when it carries input a withdrawal took back; nothing was sent. */
+class WithdrawnInputInterruption extends Error {
+	constructor() {
+		super("The request carries withdrawn input");
+		this.name = "WithdrawnInputInterruption";
 	}
 }
 export function resolveOwnedDialectFromEnv(value: string | undefined): Dialect | undefined {
@@ -1538,6 +1561,7 @@ async function runLoopBody(
 		runRefusal = Object.assign(fallback, { refusalSignal: refused.signal });
 	}
 	const record = runRefusal;
+	const withdrawn = loopOption<(message: AgentMessage) => boolean>(config, WITHDRAWN_INPUT);
 	const operationSignal = signal ? AbortSignal.any([signal, record.refusalSignal]) : record.refusalSignal;
 	let active = true;
 	// One captured authority governs final outcomes and starts. Already-running ordinary tools keep their own signals.
@@ -1615,6 +1639,10 @@ async function runLoopBody(
 		let softSatisfies: SoftToolRequirement["satisfies"];
 		let softUnsatisfiedNotice: SoftToolRequirement["unsatisfiedNotice"];
 		let directiveResolvedForTurn = false;
+		// The reminder this turn's directive injected, and the requirement state before it, so a request a withdrawal
+		// leaves with nothing but that reminder stops as if it was never prepared.
+		let turnReminders: readonly AgentMessage[] = [];
+		let softStateBeforeTurn = { ...softRequirementState };
 		let turnOpen = false;
 		// A trailing assistant message with unpaired tool calls: the harness
 		// stripped the failed/aborted results so this run re-executes the calls
@@ -1665,6 +1693,9 @@ async function runLoopBody(
 			}
 		}
 
+		// Whether the next request answers the context (tool results, a continued turn, a continuation run), not only
+		// new input: dropping withdrawn input from it still leaves it something to send.
+		let answersContext = initialMessages.length === 0 || resumeTail !== undefined;
 		// Outer loop: continues when queued follow-up messages arrive after agent would stop
 		while (true) {
 			let hasMoreToolCalls = true;
@@ -1723,6 +1754,8 @@ async function runLoopBody(
 					if (signal?.aborted && (await endAbortedBeforeModel(turnMessages, turnOpen))) return;
 
 					if (!directiveResolvedForTurn) {
+						softStateBeforeTurn = { ...softRequirementState };
+						turnReminders = [];
 						const directive = signal?.aborted ? undefined : config.getToolChoice?.();
 						const softReq = isSoftToolRequirement(directive) ? directive : undefined;
 						hostToolChoice = directive === undefined || isSoftToolRequirement(directive) ? undefined : directive;
@@ -1740,6 +1773,7 @@ async function runLoopBody(
 									newMessages.push(reminder);
 									turnMessages.push(reminder);
 								}
+								turnReminders = softReq.reminder;
 							}
 						} else {
 							softRequirementState.id = undefined;
@@ -1844,6 +1878,7 @@ async function runLoopBody(
 						preparedProviderCall,
 						() => {
 							if (config.isUndeliveredQueuedMessage) signal?.throwIfAborted();
+							if (withdrawn && turnMessages.some(withdrawn)) throw new WithdrawnInputInterruption();
 							prep.laps.lap("requestSetupMs");
 							prep.end("sent", turnMessages.length);
 							emitTurnInputs();
@@ -1880,6 +1915,54 @@ async function runLoopBody(
 					harmonyRetryAttempt = 0;
 					harmonyTruncateResumeCount = 0;
 				} catch (err) {
+					if (err instanceof WithdrawnInputInterruption && !signal?.aborted && record.refusal === undefined) {
+						for (const list of [currentContext.messages, newMessages, turnMessages]) {
+							for (let i = list.length - 1; i >= 0; i--) {
+								if (withdrawn?.(list[i])) list.splice(i, 1);
+							}
+						}
+						if (turnMessages.some(message => !turnReminders.includes(message)) || answersContext) {
+							// The request is prepared again without it, in the turn already open.
+							messagesToEmit = turnMessages;
+							hasMoreToolCalls = true;
+							continue;
+						}
+						// Nothing the request was for is left, at most the reminder derived for it: it stops as a gate stop
+						// does, as if it was never prepared, so the next request takes its directive and reminder afresh.
+						for (const list of [currentContext.messages, newMessages]) {
+							for (let i = list.length - 1; i >= 0; i--) {
+								if (turnMessages.includes(list[i])) list.splice(i, 1);
+							}
+						}
+						softRequirementState.id = softStateBeforeTurn.id;
+						softRequirementState.forcedToolChoice = softStateBeforeTurn.forcedToolChoice;
+						softRequirementState.escalations = softStateBeforeTurn.escalations;
+						config.onToolChoiceRejected?.();
+						prep.end("stopped", 0);
+						const stopMessage = createGateStopMessage(
+							preparedProviderCall.model,
+							"Stopped before model call: its input was withdrawn",
+						);
+						currentContext.messages.push(stopMessage);
+						newMessages.push(stopMessage);
+						stream.push({ type: "message_start", message: stopMessage });
+						stream.push({ type: "message_end", message: stopMessage });
+						await emitTurnEnd(
+							stream,
+							currentContext,
+							stopMessage,
+							[],
+							config,
+							owner,
+							signal,
+							{ willContinue: false },
+							true,
+						);
+						turnOpen = false;
+						preserveSoftRequirementState = true;
+						endAgentStream(stream, newMessages, telemetry, stepCounter.count, owner);
+						return;
+					}
 					if (!inputsEmitted) {
 						if (signal?.aborted && (await endAbortedBeforeModel(turnMessages, turnOpen))) return;
 						prep.end("failed", turnMessages.length);
@@ -2182,6 +2265,7 @@ async function runLoopBody(
 					continuesTurn,
 				});
 				turnOpen = false;
+				answersContext = hasMoreToolCalls;
 
 				if (isDeadlineExceeded(config.deadline)) {
 					endAgentStream(stream, newMessages, telemetry, stepCounter.count, owner);
@@ -2417,6 +2501,14 @@ function openLiveSteering(
 			if (messages.length > 0) config.onLiveSteeringTaken?.(messages);
 			return messages;
 		},
+		// A withdrawal takes a live batch whole, so a claim holding withdrawn input hands nothing over.
+		write: messages => {
+			const withdrawn = loopOption<(message: AgentMessage) => boolean>(config, WITHDRAWN_INPUT);
+			if (withdrawn && messages.some(withdrawn)) return false;
+			loopOption<(messages: AgentMessage[]) => void>(config, LIVE_STEERING_WRITTEN)?.(messages);
+			return true;
+		},
+		declined: messages => loopOption<(messages: AgentMessage[]) => void>(config, LIVE_STEERING_DECLINED)?.(messages),
 		accepted: messages => loopOption<(messages: AgentMessage[]) => void>(config, LIVE_STEERING_ACCEPTED)?.(messages),
 		toProvider: async (messages, signal) => {
 			const transformed = config.transformContext

@@ -27,6 +27,17 @@ export interface LiveSteeringQueue {
 	 */
 	toProvider(messages: AgentMessage[], signal: AbortSignal): Promise<UserMessage[] | undefined>;
 	/**
+	 * @internal Called as a claim is about to hand `messages` to the provider for the in-flight response. False when a
+	 * withdrawal took them back: the claim hands nothing over. Otherwise they are written from here, until the provider
+	 * declines them. Only the agent loop implements it.
+	 */
+	write?(messages: AgentMessage[]): boolean;
+	/**
+	 * @internal Told of steering the provider declined for the in-flight response: it did not reach the model. Only the
+	 * agent loop implements it.
+	 */
+	declined?(messages: AgentMessage[]): void;
+	/**
 	 * @internal Told of steering the provider delivered into the in-flight response, as it accepts it. Only the agent
 	 * loop implements it.
 	 */
@@ -80,6 +91,7 @@ export class LiveSteeringChannel implements LiveSteering {
 			this.deferred.push(...messages);
 			return undefined;
 		}
+		if (this.#queue.write?.(messages) === false) return undefined;
 		let settled = false;
 		return {
 			messages: providerMessages,
@@ -93,6 +105,7 @@ export class LiveSteeringChannel implements LiveSteering {
 				if (settled) return;
 				settled = true;
 				this.deferred.push(...messages);
+				this.#queue.declined?.(messages);
 			},
 		};
 	}

@@ -86,6 +86,9 @@ import { isSoftToolRequirement } from "./types";
 const LOOP_INPUT_SENT: unique symbol = Symbol.for("@oh-my-pi/pi-agent-core/loop-input-sent");
 const LOOP_RUN_REFUSAL: unique symbol = Symbol.for("@oh-my-pi/pi-agent-core/loop-run-refusal");
 const LOOP_LIVE_STEERING_ACCEPTED: unique symbol = Symbol.for("@oh-my-pi/pi-agent-core/loop-live-steering-accepted");
+const LOOP_LIVE_STEERING_WRITTEN: unique symbol = Symbol.for("@oh-my-pi/pi-agent-core/loop-live-steering-written");
+const LOOP_LIVE_STEERING_DECLINED: unique symbol = Symbol.for("@oh-my-pi/pi-agent-core/loop-live-steering-declined");
+const LOOP_WITHDRAWN_INPUT: unique symbol = Symbol.for("@oh-my-pi/pi-agent-core/loop-withdrawn-input");
 const LOOP_LIVE_TAKE: unique symbol = Symbol.for("@oh-my-pi/pi-agent-core/loop-live-take");
 const LOOP_LIVE_CARRY: unique symbol = Symbol.for("@oh-my-pi/pi-agent-core/loop-live-carry");
 
@@ -471,6 +474,13 @@ interface LiveSteeredEntry {
 	additional?: readonly AgentMessage[];
 	/** The provider accepted it into the in-flight response, so it reached the model: a refused run still records it. */
 	accepted?: true;
+	/**
+	 * A live claim handed it to the provider and the provider has not declined it, or a request carrying it went to the
+	 * stream function: it may reach the model, so a withdrawal cannot take it back.
+	 */
+	written?: true;
+	/** A withdrawal found it written and left it with its run, which records it however that run ends. */
+	kept?: true;
 }
 
 interface QueuedMessageClaim {
@@ -523,8 +533,9 @@ export class Agent {
 	 * Steering live steering took for the in-flight response (`onLiveSteeringTaken`) that the
 	 * transcript has not recorded yet, whether or not the provider accepted it. Kept apart from
 	 * {@link #queuedMessageDeliveries}: the loop drops it on abort instead of recording it, so queue
-	 * replacement must not drop it too; the run's end requeues whatever it did not record, and
-	 * {@link withdrawUndeliveredQueuedMessages} takes it back ahead of an abort.
+	 * replacement must not drop it too; the run's end records what a withdrawal kept with it and
+	 * requeues whatever else it did not record, and {@link withdrawUndeliveredQueuedMessages} takes
+	 * back what no live claim or request has written, ahead of an abort.
 	 */
 	#liveSteered: LiveSteeredEntry[] = [];
 	/**
@@ -542,6 +553,10 @@ export class Agent {
 		next: number;
 		additional: readonly AgentMessage[];
 		replaced?: boolean;
+		/** The request carrying it went to the stream function, so a withdrawal cannot take it back. */
+		written?: boolean;
+		/** A withdrawal found it written and left it with its run, which records it however that run ends. */
+		kept?: boolean;
 		/** The queue each held companion in `messages` came from, so the run's end puts it back there. */
 		lanes?: ReadonlyMap<AgentMessage, QueuedMessageQueue>;
 	}>();
@@ -1648,15 +1663,19 @@ export class Agent {
 	}
 
 	/**
-	 * Record the steering `controller`'s refused run had live-steered into a response that accepted it, after that
-	 * response's error message: it reached the model before the refusal, so it was delivered, not touched by the refused
-	 * request. The refused and undelivered steering stays for restoration. Returns what it recorded.
+	 * Record, after the run's last message, the live steering `controller`'s ending run must not put back: what a
+	 * withdrawal kept with the run, and, when a refusal ended the run, what a response accepted before it, which reached
+	 * the model, so it was delivered, not touched by the refused request. The refused and undelivered steering stays for
+	 * restoration. Returns what it recorded.
 	 */
-	#recordAcceptedLiveSteering(controller: AbortController): AgentMessage[] {
+	#recordRunLiveSteering(controller: AbortController, refused: boolean): AgentMessage[] {
 		const recorded: AgentMessage[] = [];
-		for (const entry of this.#liveSteered.filter(entry => entry.controller === controller && entry.accepted)) {
+		const owed = this.#liveSteered.filter(
+			entry => entry.controller === controller && (entry.kept || (refused && entry.accepted)),
+		);
+		for (const entry of owed) {
 			for (const message of [entry.message, ...(entry.additional ?? [])]) {
-				if (message.role === "user") message.liveSteered = true;
+				if (entry.accepted && message.role === "user") message.liveSteered = true;
 				this.#recordMessage(message);
 				recorded.push(message);
 			}
@@ -1694,27 +1713,38 @@ export class Agent {
 	}
 
 	/**
-	 * Take back dequeued input the transcript has not recorded yet, ahead of an abort (Esc restores
-	 * it to the editor): steering live steering took for the in-flight response, then each batch
-	 * dequeued for the next model call, oldest first. The aborted run then neither records it (or
-	 * the context prepared for it) nor requeues it.
+	 * Take back dequeued input the transcript has not recorded yet, ahead of an abort (Esc restores it to the editor):
+	 * steering live steering took for the in-flight response, then each batch dequeued for the next model call, oldest
+	 * first. The run then neither records it (or the context prepared for it) nor requeues it, and drops it from any
+	 * request or live claim it has not written yet, also when no abort follows. Input already written (a live claim the
+	 * provider has not declined, or a request that went to the stream function) may reach the model, so it stays with
+	 * its run: the run records it once, whether the provider accepts it or the run is aborted or refused first.
 	 */
 	withdrawUndeliveredQueuedMessages(): { steering: AgentMessage[]; followUp: AgentMessage[] } {
 		const withdrawn: Record<QueuedMessageQueue, AgentMessage[]> = { steering: [], followUp: [] };
 		const suppress = (message: AgentMessage, controller: AbortController | undefined) => {
 			if (controller) this.#withdrawnMessages.set(message, controller);
 		};
-		for (const { message, controller, additional } of this.#liveSteered) {
-			withdrawn.steering.push(message);
-			suppress(message, controller);
-			for (const context of additional ?? []) suppress(context, controller);
-		}
 		// Every snapshot counts live-steered and delivering messages as pending, so clearing
 		// them is a queue change even when the caller re-queues them right after.
-		let hadUndelivered = this.#liveSteered.length > 0;
-		this.#liveSteered = [];
+		let hadUndelivered = false;
+		this.#liveSteered = this.#liveSteered.filter(entry => {
+			if (entry.written) {
+				entry.kept = true;
+				return true;
+			}
+			hadUndelivered = true;
+			withdrawn.steering.push(entry.message);
+			suppress(entry.message, entry.controller);
+			for (const context of entry.additional ?? []) suppress(context, entry.controller);
+			return false;
+		});
 		for (const delivery of this.#queuedMessageDeliveries) {
 			if (delivery.replaced) continue;
+			if (delivery.written) {
+				delivery.kept = true;
+				continue;
+			}
 			hadUndelivered = true;
 			const pending = delivery.messages.slice(delivery.next);
 			withdrawn[delivery.queue].push(...pending);
@@ -2323,7 +2353,8 @@ export class Agent {
 	 * request ended. Accepted, or ended by a stop or a failure, ordinary input is recorded. Full-replaced input records
 	 * only after acceptance. Refused or aborted queued input stays unrecorded for restoration; context prepared for that
 	 * input leaves with it. A refusal also drops content derived for its turn, while an abort records that content.
-	 * Input withdrawn for this run ({@link withdrawUndeliveredQueuedMessages}) is never recorded.
+	 * Input a withdrawal took back ({@link withdrawUndeliveredQueuedMessages}) is never recorded: a listener this settle
+	 * emits to may withdraw, and that hands back the input of an unwritten request still among these events.
 	 */
 	#settleInputEvents(outcome: "accepted" | "ended" | "refused" | "aborted"): void {
 		const events = this.#pendingInputEvents;
@@ -2424,11 +2455,17 @@ export class Agent {
 		return claim ? [...claim.messages, ...this.#steeringQueue] : this.#steeringQueue;
 	}
 
+	/**
+	 * Whether `message` is dequeued input a run has not recorded and may still put back. Input a withdrawal kept with its
+	 * run is not: it is that run's own input, recorded however the run ends.
+	 */
 	#isUndeliveredQueuedMessage(message: AgentMessage): boolean {
 		for (const entry of this.#liveSteered) {
+			if (entry.kept) continue;
 			if (entry.message === message || entry.additional?.includes(message)) return true;
 		}
 		for (const delivery of this.#queuedMessageDeliveries) {
+			if (delivery.kept) continue;
 			if (delivery.additional.includes(message)) return true;
 			for (let i = delivery.next; i < delivery.messages.length; i++) {
 				if (delivery.messages[i] === message) return true;
@@ -2451,7 +2488,8 @@ export class Agent {
 	/** Dequeued messages not yet in the transcript: steering a provider took into its
 	 *  in-flight response via live steering ({@link peekLiveSteeredMessages}), and messages
 	 *  on their way into the next request ({@link peekDeliveringMessages}). Aborting the run
-	 *  requeues them, though {@link peekSteeringQueue} no longer lists them. */
+	 *  requeues them, though {@link peekSteeringQueue} no longer lists them, except what a
+	 *  withdrawal kept with the run, which the run records. */
 	peekUndeliveredQueuedMessages(): AgentMessage[] {
 		return [...this.peekLiveSteeredMessages(), ...this.peekDeliveringMessages()];
 	}
@@ -3018,6 +3056,9 @@ export class Agent {
 			readonly [LOOP_INPUT_SENT]: (messages: readonly AgentMessage[]) => void;
 			readonly [LOOP_RUN_REFUSAL]: AgentRunRefusal;
 			readonly [LOOP_LIVE_STEERING_ACCEPTED]: (messages: AgentMessage[]) => void;
+			readonly [LOOP_LIVE_STEERING_WRITTEN]: (messages: AgentMessage[]) => void;
+			readonly [LOOP_LIVE_STEERING_DECLINED]: (messages: AgentMessage[]) => void;
+			readonly [LOOP_WITHDRAWN_INPUT]: (message: AgentMessage) => boolean;
 			readonly [LOOP_LIVE_TAKE]: (signal: AbortSignal) => Promise<AgentMessage[]>;
 			readonly [LOOP_LIVE_CARRY]: (
 				signal: AbortSignal | undefined,
@@ -3094,7 +3135,16 @@ export class Agent {
 			intentDescription: this.#intentDescription,
 			pruneToolDescriptions: this.#pruneToolDescriptions,
 			getPruneToolDescriptions: () => this.#pruneToolDescriptions,
-			onModelCallHandoff: () => this.#onModelCallHandoff?.(),
+			onModelCallHandoff: () => {
+				// The request goes to the stream function carrying all this run took and has not recorded.
+				for (const delivery of this.#queuedMessageDeliveries) {
+					if (delivery.controller === loopAbortController) delivery.written = true;
+				}
+				for (const entry of this.#liveSteered) {
+					if (entry.controller === loopAbortController) entry.written = true;
+				}
+				this.#onModelCallHandoff?.();
+			},
 			onModelCallDispatch: context => {
 				this.#noteDispatchedContext(context);
 				this.#onModelCallDispatch?.();
@@ -3178,6 +3228,20 @@ export class Agent {
 				if (carrySignal.aborted) return [];
 				return this.#prepareQueuedMessageBatch("steering", carrySignal, runRefusal, false, true, deferred);
 			},
+			[LOOP_LIVE_STEERING_WRITTEN]: messages => {
+				for (const entry of this.#liveSteered) {
+					if (entry.controller === loopAbortController && messages.includes(entry.message)) entry.written = true;
+				}
+			},
+			[LOOP_LIVE_STEERING_DECLINED]: messages => {
+				// Declined, it did not reach the model; what a withdrawal kept before the decline stays kept.
+				for (const entry of this.#liveSteered) {
+					if (entry.controller === loopAbortController && !entry.kept && messages.includes(entry.message)) {
+						delete entry.written;
+					}
+				}
+			},
+			[LOOP_WITHDRAWN_INPUT]: message => this.#withdrawnMessages.get(message) === loopAbortController,
 			[LOOP_LIVE_STEERING_ACCEPTED]: messages => {
 				if (!(LIVE_FRAME in messages)) Object.defineProperty(messages, LIVE_FRAME, { value: true });
 				for (const entry of this.#liveSteered) {
@@ -3244,7 +3308,11 @@ export class Agent {
 							!this.#isHeldInput(m) &&
 							!this.#droppedInput.has(m),
 					);
-					if (messages.length < event.messages.length) event = { ...event, messages };
+					// Live steering a withdrawal kept with this run and no request recorded is recorded last.
+					const kept = this.#recordRunLiveSteering(loopAbortController, false);
+					if (messages.length < event.messages.length || kept.length > 0) {
+						event = { ...event, messages: [...messages, ...kept] };
+					}
 				}
 				if (
 					(event.type === "message_start" || event.type === "message_end") &&
@@ -3460,9 +3528,8 @@ export class Agent {
 					this.#recordMessage(toolResult);
 					toolResults.push(toolResult);
 				}
-				// What the refused response had accepted reached the model before the refusal: it stands.
-				const acceptedSteering = dispatchRefused ? this.#recordAcceptedLiveSteering(loopAbortController) : [];
-				const agentEndMessages: AgentMessage[] = [errorMsg, ...toolResults, ...acceptedSteering];
+				const liveSteering = this.#recordRunLiveSteering(loopAbortController, dispatchRefused === true);
+				const agentEndMessages: AgentMessage[] = [errorMsg, ...toolResults, ...liveSteering];
 				if (bufferedCursorContext !== undefined) {
 					agentEndMessages.push(this.#emitCursorAdditionalContext(bufferedCursorContext));
 				}
@@ -3475,8 +3542,9 @@ export class Agent {
 				// persist it and recover the interrupted turn after a reload.
 				if (!turnOpen) this.#emit({ type: "turn_start" });
 				this.#publishRunErrorMessage(errorMsg, errorMessage, hadAssistantStart);
+				const kept = this.#recordRunLiveSteering(loopAbortController, false);
 				this.#emit({ type: "turn_end", message: errorMsg, toolResults: [] });
-				this.#emit({ type: "agent_end", messages: [errorMsg] });
+				this.#emit({ type: "agent_end", messages: [errorMsg, ...kept] });
 			}
 		} finally {
 			this.#isPaused = false;

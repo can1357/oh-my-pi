@@ -80,6 +80,24 @@ function parkFirstRequest(start: boolean) {
 	return { ...createTestSession({ agent: { streamFn, convertToLlm } }), written: written.promise, requests };
 }
 
+/**
+ * Holds the session's first model call before its request is written, until the run is aborted; later calls pass.
+ * Resolves once that call waits.
+ */
+function holdFirstModelCall(session: AgentSession) {
+	const held = Promise.withResolvers<void>();
+	let calls = 0;
+	session.agent.addBeforeModelCallHook(async signal => {
+		if (calls++ > 0) return;
+		held.resolve();
+		if (signal?.aborted) return;
+		const aborted = Promise.withResolvers<void>();
+		signal?.addEventListener("abort", () => aborted.resolve(), { once: true });
+		await aborted.promise;
+	});
+	return held.promise;
+}
+
 /** Interrupt the parked turn; nothing stays queued and no further model call starts. */
 async function interrupt(session: AgentSession, mock: MockModel, running: Promise<unknown>) {
 	const restored = session.clearQueue({ forInterrupt: true });
@@ -114,6 +132,9 @@ function expectInOrder(value: unknown, ...needles: string[]) {
 		at = next;
 	}
 }
+
+/** How many times `text` appears in the serialized `value`. */
+const copies = (value: unknown, text: string) => JSON.stringify(value).split(text).length - 1;
 
 const peerCard = (content: string) => ({ customType: "peer-card", content, display: true });
 
@@ -287,9 +308,10 @@ describe("AgentSession editor-restoring interrupt", () => {
 		expect(JSON.stringify(session.agent.state.messages)).not.toMatch(/hidden (context|directive)/);
 	});
 
-	// Failure mode: the person's follow-up goes back to the editor, and the stopped run records it too, so the next
-	// request sends it as history and resubmitting the restored text sends it twice.
-	it("hands back a follow-up whose request was written but not accepted, and neither records nor sends it", async () => {
+	// Failure mode: the interrupt hands the follow-up back to the editor while the provider may already hold its request,
+	// and the stopped run drops it: the model can have seen input the transcript lacks, and resubmitting the restored text
+	// sends it twice.
+	it("keeps a follow-up whose request was written with its stopped run: recorded once, not handed back, not sent again", async () => {
 		const { session, sessionManager, written, requests } = parkFirstRequest(false);
 		await session.followUp("typed follow-up", undefined, PERSON);
 		await written;
@@ -303,9 +325,33 @@ describe("AgentSession editor-restoring interrupt", () => {
 		expect({
 			restored: restored.followUp.map(message => message.text),
 			recorded: transcript(sessionManager),
-			sentAfterInterrupt: requests.slice(1).filter(request => JSON.stringify(request).includes("typed follow-up"))
-				.length,
-		}).toEqual({ restored: ["typed follow-up"], recorded: ["user: next prompt"], sentAfterInterrupt: 0 });
+			copiesSentAfterInterrupt: requests.slice(1).map(request => copies(request, "typed follow-up")),
+		}).toEqual({
+			restored: [],
+			recorded: ["user: typed follow-up", "user: next prompt"],
+			copiesSentAfterInterrupt: [1],
+		});
+	});
+
+	// Failure mode: a follow-up the interrupt hands back still goes out with a later request, or stays in history, so
+	// resubmitting the restored text sends it twice.
+	it("hands back a follow-up dequeued for a request not yet written, and neither records nor sends it", async () => {
+		const { session, sessionManager, mock } = createSession([{ content: ["answered"] }]);
+		const held = holdFirstModelCall(session);
+		await session.followUp("typed follow-up", undefined, PERSON);
+		await held;
+
+		const restored = session.clearQueue({ forInterrupt: true });
+		await session.abort({ reason: USER_INTERRUPT_LABEL });
+		await session.waitForIdle();
+		await session.prompt("next prompt");
+		await session.waitForIdle();
+
+		expect({
+			restored: restored.followUp.map(message => message.text),
+			recorded: transcript(sessionManager),
+			copiesSent: mock.calls.map(call => copies(call.context, "typed follow-up")),
+		}).toEqual({ restored: ["typed follow-up"], recorded: ["user: next prompt"], copiesSent: [0] });
 	});
 
 	// Failure mode: a follow-up the provider already took is handed back to the editor as unsent, or dropped from the
@@ -325,10 +371,31 @@ describe("AgentSession editor-restoring interrupt", () => {
 		});
 	});
 
-	// Failure mode: a peer's IRC message that arrives while the follow-up's request is written wakes a run after the
+	// Failure mode: a peer's IRC message that arrives while the follow-up waits for its request wakes a run after the
 	// interrupt, and that run sends the follow-up the interrupt handed back to the editor.
 	it("keeps a follow-up it hands back out of the run an IRC message wakes after the interrupt", async () => {
-		const { session, written, requests } = parkFirstRequest(false);
+		const { session, mock } = createSession([{ content: ["answered"] }]);
+		const held = holdFirstModelCall(session);
+		await session.followUp("typed follow-up", undefined, PERSON);
+		await held;
+		await session.deliverIrcMessage({ id: "peer-1", from: "peer", to: "main", body: "peer message", ts: Date.now() });
+
+		const restored = session.clearQueue({ forInterrupt: true });
+		await session.abort({ reason: USER_INTERRUPT_LABEL });
+		await session.waitForIdle();
+
+		const woken = mock.calls.map(call => call.context);
+		expect({
+			restored: restored.followUp.map(message => message.text),
+			wakes: woken.filter(request => JSON.stringify(request).includes("peer message")).length,
+			wakesSendingFollowUp: woken.filter(request => JSON.stringify(request).includes("typed follow-up")).length,
+		}).toEqual({ restored: ["typed follow-up"], wakes: 1, wakesSendingFollowUp: 0 });
+	});
+
+	// Failure mode: the interrupt hands back a follow-up whose written request the provider may hold, and the run the IRC
+	// message wakes sends a history that lacks it.
+	it("keeps a written follow-up with its stopped run, and the run an IRC message wakes carries it once as history", async () => {
+		const { session, sessionManager, written, requests } = parkFirstRequest(false);
 		await session.followUp("typed follow-up", undefined, PERSON);
 		await written;
 		await session.deliverIrcMessage({ id: "peer-1", from: "peer", to: "main", body: "peer message", ts: Date.now() });
@@ -340,8 +407,9 @@ describe("AgentSession editor-restoring interrupt", () => {
 		const woken = requests.slice(1);
 		expect({
 			restored: restored.followUp.map(message => message.text),
+			recorded: transcript(sessionManager).filter(line => line.includes("typed follow-up")),
 			wakes: woken.filter(request => JSON.stringify(request).includes("peer message")).length,
-			wakesSendingFollowUp: woken.filter(request => JSON.stringify(request).includes("typed follow-up")).length,
-		}).toEqual({ restored: ["typed follow-up"], wakes: 1, wakesSendingFollowUp: 0 });
+			followUpCopiesPerWake: woken.map(request => copies(request, "typed follow-up")),
+		}).toEqual({ restored: [], recorded: ["user: typed follow-up"], wakes: 1, followUpCopiesPerWake: [1] });
 	});
 });

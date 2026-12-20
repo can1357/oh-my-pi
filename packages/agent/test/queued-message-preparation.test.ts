@@ -1,8 +1,16 @@
 import { describe, expect, it } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
-import { Agent, AgentBusyError, type AgentMessage, type AgentOptions, type AgentTool } from "@oh-my-pi/pi-agent-core";
-import type { LiveSteering } from "@oh-my-pi/pi-ai";
+import {
+	Agent,
+	AgentBusyError,
+	type AgentMessage,
+	type AgentOptions,
+	type AgentTool,
+	type StreamFn,
+} from "@oh-my-pi/pi-agent-core";
+import type { LiveSteering, ToolChoice } from "@oh-my-pi/pi-ai";
 import { createMockModel, type MockHandler, type MockModel } from "@oh-my-pi/pi-ai/providers/mock";
+import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { refusalRows } from "../../ai/test/helpers/refusing-admission";
 import {
 	createAssistantMessage,
@@ -38,6 +46,44 @@ function readySetup(options: AgentOptions = {}) {
 	const ready = setup(options);
 	ready.agent.replaceMessages([createAssistantMessage([{ type: "text", text: "ready" }])]);
 	return ready;
+}
+
+/**
+ * A ready agent whose first request reaches its stream function and waits there, written but unanswered, until
+ * `accept()` starts and ends its response or `refuse()` refuses it from its dispatch; later requests are answered at
+ * once. `requests` keeps each request's user texts.
+ */
+function parkFirstRequest() {
+	const written = Promise.withResolvers<void>();
+	const outcome = Promise.withResolvers<{ refusal: Error } | undefined>();
+	const requests: string[][] = [];
+	const streamFn: StreamFn = (_model, context, options) => {
+		const first = requests.length === 0;
+		requests.push(userTexts(context.messages));
+		const stream = new AssistantMessageEventStream();
+		const answer = () => {
+			const message = createAssistantMessage([{ type: "text", text: "answered" }]);
+			stream.push({ type: "start", partial: message });
+			stream.push({ type: "done", reason: "stop", message });
+		};
+		if (first) {
+			written.resolve();
+			void outcome.promise.then(refused => {
+				if (!refused) return answer();
+				options?.onDispatchRefusal?.(refused.refusal);
+				stream.fail(refused.refusal);
+			});
+		} else queueMicrotask(answer);
+		return stream;
+	};
+	const { agent } = readySetup({ streamFn });
+	return {
+		agent,
+		written: written.promise,
+		accept: () => outcome.resolve(undefined),
+		refuse: () => outcome.resolve({ refusal: new Error("request refused") }),
+		requests,
+	};
 }
 
 /** Drops preparation and delivers what is still queued; returns the request's user texts. */
@@ -830,6 +876,286 @@ describe("queued message preparation", () => {
 		await agent.continue();
 		expect(userTexts(agent.state.messages)).toEqual(["ordinary", "first steer"]);
 		expect(ends[1]).toContain(first);
+	});
+
+	// Failure mode: a withdrawal hands back a follow-up its written request carries, the provider then accepts that
+	// request, and the run drops the follow-up: the model saw input that neither the transcript nor a queue holds.
+	it("keeps a follow-up whose request was written with its run, which records it once the provider accepts it", async () => {
+		const { agent, written, accept } = parkFirstRequest();
+		const followUp = user("written follow-up");
+		const inputSent: string[] = [];
+		agent.onInputSent = messages => inputSent.push(...userTexts(messages));
+		agent.followUp(followUp);
+		const running = agent.continue();
+		await written;
+
+		const withdrawn = agent.withdrawUndeliveredQueuedMessages();
+		accept();
+		await running;
+
+		expect({
+			withdrawn,
+			inputSent,
+			recorded: occurrences(agent, followUp),
+			queued: [...agent.peekFollowUpQueue(), ...agent.peekUndeliveredQueuedMessages()],
+		}).toEqual({
+			withdrawn: { steering: [], followUp: [] },
+			inputSent: ["written follow-up"],
+			recorded: 1,
+			queued: [],
+		});
+	});
+
+	// Failure mode: the next request still carries the follow-up from the run's context while the transcript lacks it,
+	// so history and what the model saw part.
+	it("records a follow-up kept with its written request once, ahead of the queued input the run sends next", async () => {
+		const { agent, written, accept, requests } = parkFirstRequest();
+		agent.followUp(user("written follow-up"));
+		const running = agent.continue();
+		await written;
+		agent.followUp(user("next follow-up"));
+
+		const withdrawn = agent.withdrawUndeliveredQueuedMessages();
+		accept();
+		await running;
+
+		expect({ withdrawn, recorded: userTexts(agent.state.messages), requests }).toEqual({
+			withdrawn: { steering: [], followUp: [] },
+			recorded: ["written follow-up", "next follow-up"],
+			requests: [["written follow-up"], ["written follow-up", "next follow-up"]],
+		});
+	});
+
+	// Failure mode: the refused run withholds the follow-up again for a later request, so input the provider may already
+	// hold leaves history and goes out a second time.
+	it("records a follow-up kept with its written request once when a refusal ends its run first", async () => {
+		const { agent, written, refuse, requests } = parkFirstRequest();
+		const followUp = user("written follow-up");
+		agent.followUp(followUp);
+		const running = agent.continue();
+		await written;
+
+		const withdrawn = agent.withdrawUndeliveredQueuedMessages();
+		refuse();
+		await running;
+		agent.releaseWithheldQueuedMessages();
+		await agent.prompt("next");
+
+		expect({
+			withdrawn,
+			recorded: occurrences(agent, followUp),
+			queued: [...agent.peekFollowUpQueue(), ...agent.peekUndeliveredQueuedMessages()],
+			requests,
+		}).toEqual({
+			withdrawn: { steering: [], followUp: [] },
+			recorded: 1,
+			queued: [],
+			requests: [["written follow-up"], ["written follow-up", "next"]],
+		});
+	});
+
+	// Failure mode: no abort follows the withdrawal, and the request still carries the input handed back, so the model
+	// receives input its caller holds as unsent.
+	it("drops input a withdrawal took back from the request it was dequeued for when no abort follows", async () => {
+		const { mock, agent } = setup();
+		const steer = user("withdrawn steer");
+		const hold = gate();
+		let calls = 0;
+		agent.addBeforeModelCallHook(() => (calls++ === 0 ? hold.wait() : undefined));
+		agent.steer(steer);
+		const running = agent.prompt("prompt");
+		await hold.entered;
+
+		const withdrawn = agent.withdrawUndeliveredQueuedMessages();
+		hold.release();
+		await running;
+
+		expect({
+			withdrawn,
+			sent: sent(mock),
+			recorded: userTexts(agent.state.messages),
+			queued: [...agent.peekSteeringQueue(), ...agent.peekUndeliveredQueuedMessages()],
+		}).toEqual({
+			withdrawn: { steering: [steer], followUp: [] },
+			sent: [["prompt"]],
+			recorded: ["prompt"],
+			queued: [],
+		});
+	});
+
+	// Failure mode: no abort follows the withdrawal, and the run sends the follow-up it handed back as its request's only
+	// input.
+	it("makes no model call for a request whose only input a withdrawal took back, and no later request carries it", async () => {
+		const { mock, agent } = readySetup();
+		const followUp = user("withdrawn follow-up");
+		const hold = gate();
+		let calls = 0;
+		agent.addBeforeModelCallHook(() => (calls++ === 0 ? hold.wait() : undefined));
+		agent.followUp(followUp);
+		const running = agent.continue();
+		await hold.entered;
+
+		const withdrawn = agent.withdrawUndeliveredQueuedMessages();
+		hold.release();
+		await running;
+		await agent.prompt("next");
+
+		expect({
+			withdrawn,
+			sent: sent(mock),
+			recorded: userTexts(agent.state.messages),
+			queued: [...agent.peekFollowUpQueue(), ...agent.peekUndeliveredQueuedMessages()],
+		}).toEqual({
+			withdrawn: { steering: [], followUp: [followUp] },
+			sent: [["next"]],
+			recorded: ["next"],
+			queued: [],
+		});
+	});
+
+	// Failure mode: dropping the withdrawn steer also drops the request that answers the tool results, so the run ends on
+	// results the model never saw.
+	it("still answers tool results in a request whose new input a withdrawal took back", async () => {
+		const parameters = type({});
+		const steer = user("withdrawn steer");
+		const tool: AgentTool<typeof parameters> = {
+			name: "work",
+			label: "Work",
+			description: "Queues a steer while it runs",
+			parameters,
+			async execute() {
+				agent.steer(steer);
+				return { content: [{ type: "text", text: "worked" }], details: {} };
+			},
+		};
+		const mock = createMockModel({
+			responses: [
+				{ content: [{ type: "toolCall", id: "work-1", name: "work", arguments: {} }] },
+				{ content: ["done"] },
+			],
+		});
+		const agent = new Agent({ streamFn: mock.stream, initialState: { model: mock.model, tools: [tool] } });
+		const hold = gate();
+		let calls = 0;
+		agent.addBeforeModelCallHook(() => (calls++ === 1 ? hold.wait() : undefined));
+		const running = agent.prompt("start");
+		await hold.entered;
+
+		const withdrawn = agent.withdrawUndeliveredQueuedMessages();
+		hold.release();
+		await running;
+
+		expect({
+			withdrawn,
+			sent: sent(mock),
+			answersResults: mock.calls[1]?.context.messages.some(message => message.role === "toolResult"),
+		}).toEqual({
+			withdrawn: { steering: [steer], followUp: [] },
+			sent: [["start"], ["start"]],
+			answersResults: true,
+		});
+	});
+
+	// Failure mode: with the follow-up withdrawn, the request still goes out carrying only the reminder derived for it,
+	// a model turn nobody asked for, and the reminder is spent before any real request carries it.
+	it("sends no request left with only a reminder after a withdrawal, and the next request carries the reminder", async () => {
+		const parameters = type({});
+		let pending = true;
+		const resolve: AgentTool<typeof parameters> = {
+			name: "resolve",
+			label: "Resolve",
+			description: "Resolves the preview",
+			parameters,
+			async execute() {
+				pending = false;
+				return { content: [{ type: "text", text: "resolved" }], details: {} };
+			},
+		};
+		const reminder = user("resolve the preview");
+		const mock = createMockModel({
+			responses: [{ content: [{ type: "toolCall", id: "resolve-1", name: "resolve", arguments: {} }] }],
+			handler: { content: ["done"] },
+		});
+		const agent = new Agent({
+			streamFn: mock.stream,
+			initialState: { model: mock.model, tools: [resolve] },
+			getToolChoice: () =>
+				pending ? { soft: true, id: "preview-1", toolName: "resolve", reminder: [reminder] } : undefined,
+		});
+		agent.replaceMessages([createAssistantMessage([{ type: "text", text: "ready" }])]);
+		const followUp = user("withdrawn follow-up");
+		const hold = gate();
+		let calls = 0;
+		agent.addBeforeModelCallHook(() => (calls++ === 0 ? hold.wait() : undefined));
+		agent.followUp(followUp);
+		const running = agent.continue();
+		await hold.entered;
+
+		const withdrawn = agent.withdrawUndeliveredQueuedMessages();
+		hold.release();
+		await running;
+		await agent.prompt("next");
+
+		expect({ withdrawn, sent: sent(mock), recorded: userTexts(agent.state.messages) }).toEqual({
+			withdrawn: { steering: [], followUp: [followUp] },
+			sent: [
+				["next", "resolve the preview"],
+				["next", "resolve the preview"],
+			],
+			recorded: ["next", "resolve the preview"],
+		});
+	});
+
+	// Failure mode: the request a withdrawal emptied took the host's forced tool choice and never served it, so the next
+	// request runs without the choice the host asked for.
+	it("gives the forced tool choice of a request a withdrawal emptied to the next request", async () => {
+		const parameters = type({});
+		const resolve: AgentTool<typeof parameters> = {
+			name: "resolve",
+			label: "Resolve",
+			description: "Resolves the preview",
+			parameters,
+			async execute() {
+				return { content: [{ type: "text", text: "resolved" }], details: {} };
+			},
+		};
+		let forced: ToolChoice | undefined = { type: "tool", name: "resolve" };
+		const mock = createMockModel({
+			responses: [{ content: [{ type: "toolCall", id: "resolve-1", name: "resolve", arguments: {} }] }],
+			handler: { content: ["done"] },
+		});
+		const agent = new Agent({
+			streamFn: mock.stream,
+			initialState: { model: mock.model, tools: [resolve] },
+			getToolChoice: () => {
+				const choice = forced;
+				forced = undefined;
+				return choice;
+			},
+		});
+		agent.replaceMessages([createAssistantMessage([{ type: "text", text: "ready" }])]);
+		const followUp = user("withdrawn follow-up");
+		const hold = gate();
+		let calls = 0;
+		agent.addBeforeModelCallHook(() => (calls++ === 0 ? hold.wait() : undefined));
+		agent.followUp(followUp);
+		const running = agent.continue();
+		await hold.entered;
+
+		const withdrawn = agent.withdrawUndeliveredQueuedMessages();
+		hold.release();
+		await running;
+		await agent.prompt("next");
+
+		expect({
+			withdrawn,
+			sent: sent(mock),
+			toolChoices: mock.calls.map(call => call.options?.toolChoice),
+		}).toEqual({
+			withdrawn: { steering: [], followUp: [followUp] },
+			sent: [["next"], ["next"]],
+			toolChoices: [{ type: "tool", name: "resolve" }, undefined],
+		});
 	});
 });
 
