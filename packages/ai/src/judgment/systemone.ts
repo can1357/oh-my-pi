@@ -203,6 +203,8 @@ export const openrouterDecisionsWire: JudgmentWire = {
 /** Stencil Cloud's System One route: the OpenRouter Decisions dialect posted to `/v1/systemone`. */
 export const stencilSystemOneWire: JudgmentWire = {
 	...openrouterDecisionsWire,
+	label: "Stencil SystemOne",
+	path: "/v1/systemone",
 	target: (baseUrl, _model, key) => ({ url: `${normalizeStencilCloudOrigin(baseUrl)}/v1/systemone`, token: key }),
 };
 
@@ -315,6 +317,8 @@ export const naceWire: JudgmentWire = {
  * https://docs.subq.ai/endpoints/decisions-api
  */
 export const subqWire: JudgmentWire = {
+	label: "SubQ SystemOne",
+	path: "/v1/systemone",
 	// A provider base URL override names the chat endpoint, which Snap rows
 	// inherit: post beside its `/v1`, not under it.
 	target: (baseUrl, _model, key) => ({ url: `${subqSystemOneBaseUrl(baseUrl)}/v1/systemone`, token: key }),

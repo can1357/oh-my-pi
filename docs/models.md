@@ -537,6 +537,8 @@ Open `/models` → **Roles** → **Judge** to declare native judge routes withou
 | Workers AI SystemOne | `workers-ai-systemone` | `/{model}` (root `https://api.cloudflare.com/client/v4/accounts/<account>/ai/run`) |
 | Liquid SystemOne | `liquid-systemone` | `/decisions/v1/systemone` |
 | Nace SystemOne | `nace-systemone` | `/v1/systemone` |
+| SubQ SystemOne | `subq-systemone` | `/v1/systemone` (root `https://api.subq.ai`) |
+| Stencil SystemOne | `stencil-systemone` | `/v1/systemone` (root `https://cloud.stencil.so`) |
 
 omp proposes what it already knows, and Enter accepts it (the field stays editable and says where the value came from). The protocol is preselected from the model's current judgment API, else the provider's only judgment API in the catalog. The root is prefilled from, in order: the model's own root when it already speaks the chosen protocol; the catalog's root for that provider and protocol (OpenRouter, Liquid, Nace, TypeSafe, Workers AI with its `<account>` placeholder, …); and, for OpenAI Decisions, the `baseUrl` of one of the provider's OpenAI-compatible chat models (e.g. a gateway's `…/v1`). `Ctrl+N` derives the same defaults for an existing or catalog provider; a new provider ID gets none.
 
