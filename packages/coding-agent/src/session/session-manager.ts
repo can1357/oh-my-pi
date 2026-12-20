@@ -6164,8 +6164,11 @@ export class SessionManager {
 	}
 
 	/** Picker-facing cross-project listing, same rules and passes as {@link listForPicker}. */
-	static async listAllForPicker(storage: SessionStorage = new FileSessionStorage()): Promise<PickerListing> {
-		return listAllSessionsForPicker(storage, await loadPinnedSessionIds());
+	static async listAllForPicker(
+		storage: SessionStorage = new FileSessionStorage(),
+		sessionsRoot?: string,
+	): Promise<PickerListing> {
+		return listAllSessionsForPicker(storage, await loadPinnedSessionIds(), sessionsRoot);
 	}
 }
 

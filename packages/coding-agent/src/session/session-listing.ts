@@ -1055,15 +1055,33 @@ export async function listIndexedSessions(sessionDir: string): Promise<SessionIn
 export async function listAllSessionsForPicker(
 	storage: SessionStorage,
 	pinnedIds: ReadonlySet<string>,
-	sessionsRoot: string = getSessionsDir(),
+	sessionsRoot?: string,
 ): Promise<PickerListing> {
+	// A custom `--session-dir` acts as its own sessions root: its project buckets
+	// sit beside loose top-level transcripts, and both belong to the listing. The
+	// default store has no loose transcripts, so only the buckets are scanned.
+	const customRoot = sessionsRoot !== undefined;
+	const root = sessionsRoot ?? getSessionsDir();
 	let files: string[];
 	try {
-		files = await scanBucketFiles(sessionsRoot, "*.jsonl");
+		const loose = customRoot
+			? await Array.fromAsync(new Bun.Glob("*.jsonl").scan({ cwd: root, absolute: true, followSymlinks: true }))
+			: [];
+		files = [...(await scanBucketFiles(root, "*.jsonl")), ...loose];
 	} catch {
 		return settledListing([]);
 	}
 	return pickerListing(files, storage, pinnedIds, true);
+}
+
+/**
+ * The sessions root an all-projects listing of `sessionDir` should scan. A
+ * terminal session inside the default store stays scoped to that whole store
+ * (`undefined`); anything else is a custom `--session-dir` acting as its own root.
+ */
+export function allProjectsRootFor(sessionDir: string): string | undefined {
+	if (sessionDir === getSessionsDir()) return undefined;
+	return path.dirname(sessionDir) === getSessionsDir() ? undefined : sessionDir;
 }
 
 function settledListing(sessions: SessionInfo[]): PickerListing {
