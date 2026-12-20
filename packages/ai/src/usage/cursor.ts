@@ -82,9 +82,8 @@ async function fetchCursorPlanInfo(
  * get a stale `membershipType: "premium"` monthly payload from `/api/usage-summary` that always
  * reads 0%; the live weekly pool percentages are only reported here, under `planUsage`.
  */
-export function parseCursorCurrentPeriodUsage(payload: unknown, fallbackResetsAt?: number): UsageLimit[] {
+function parseCursorCurrentPeriodUsage(payload: unknown, fallbackResetsAt?: number): UsageLimit[] {
 	if (!isRecord(payload) || payload.enabled === false || !isRecord(payload.planUsage)) return [];
-	const planUsage = payload.planUsage;
 	const resetsAt = parseTimestamp(payload.billingCycleEnd) ?? fallbackResetsAt;
 	const weekly: UsageWindow = {
 		id: "weekly",
@@ -92,36 +91,8 @@ export function parseCursorCurrentPeriodUsage(payload: unknown, fallbackResetsAt
 		durationMs: 7 * DAY_MS,
 		...(resetsAt !== undefined ? { resetsAt } : {}),
 	};
-	const percentAmount = (pct: number): UsageAmount => {
-		const used = Math.max(0, pct);
-		return { used, usedFraction: used / 100, unit: "percent" };
-	};
-
 	const limits: UsageLimit[] = [];
-	const autoPct = toNumber(planUsage.autoPercentUsed) ?? toNumber(planUsage.totalPercentUsed);
-	if (autoPct !== undefined) {
-		const amount = percentAmount(autoPct);
-		limits.push({
-			id: "cursor:usd:individual-auto",
-			label: "Cursor Models",
-			scope: { provider: "cursor", windowId: weekly.id },
-			window: weekly,
-			amount,
-			status: usageStatus(amount.usedFraction ?? 0),
-		});
-	}
-	const apiPct = toNumber(planUsage.apiPercentUsed);
-	if (apiPct !== undefined) {
-		const amount = percentAmount(apiPct);
-		limits.push({
-			id: "cursor:usd:individual-api",
-			label: "Other Models",
-			scope: { provider: "cursor", windowId: weekly.id },
-			window: weekly,
-			amount,
-			status: usageStatus(amount.usedFraction ?? 0),
-		});
-	}
+	pushCursorPlanRails(limits, payload.planUsage, weekly);
 	return limits;
 }
 

@@ -54,6 +54,57 @@ function cursorScopeLimits() {
 	return scopeLimits;
 }
 
+const WEEKLY_PLAN_TOKEN = createCursorAccessToken("grok|user_456");
+
+/**
+ * Fetch for a merged Grok/Cursor weekly-plan account (e.g. a Grok Build login): usage-summary answers a
+ * stale monthly "premium" payload at 0%, GetPlanInfo reports a weekly included-usage period, and
+ * `currentPeriod` answers GetCurrentPeriodUsage.
+ */
+function weeklyPlanFetch(options: {
+	weekEnd: number;
+	currentPeriod: () => Response;
+	onDemand?: Record<string, unknown>;
+}): { fetch: FetchImpl; seenUrls: string[] } {
+	const seenUrls: string[] = [];
+	const fetch = routeFetch((url, init) => {
+		seenUrls.push(url);
+		if (url === AUTH_USAGE) return Response.json({ "gpt-4": { numRequests: 0, maxRequestUsage: null } });
+		if (url === SUMMARY) {
+			return Response.json({
+				billingCycleEnd: new Date(Date.now() + 11 * DAY).toISOString(),
+				membershipType: "premium",
+				individualUsage: {
+					plan: {
+						enabled: true,
+						used: 0,
+						limit: 4615,
+						autoPercentUsed: 0,
+						apiPercentUsed: 0,
+						totalPercentUsed: 0,
+					},
+					onDemand: options.onDemand ?? { enabled: false, used: 0, limit: null, remaining: null },
+				},
+			});
+		}
+		if (url === GET_PLAN_INFO) {
+			return Response.json({
+				planInfo: {
+					planName: "Premium",
+					includedUsagePeriod: "INCLUDED_USAGE_PERIOD_WEEKLY",
+					includedUsageResetsAt: String(options.weekEnd),
+				},
+			});
+		}
+		if (url === GET_CURRENT_PERIOD_USAGE) {
+			expect(new Headers(init?.headers).get("Authorization")).toBe(`Bearer ${WEEKLY_PLAN_TOKEN}`);
+			return options.currentPeriod();
+		}
+		return Response.json({ authId: "grok|user_456", email: "person@example.com" });
+	});
+	return { fetch, seenUrls };
+}
+
 /** A Cursor X Subscription (`unified_ultra`) report with the weekly pool at `poolPercentUsed`. */
 function xSubscriptionReport(poolPercentUsed: number, onDemand: Record<string, unknown>, weeklyResetsAt?: number) {
 	return individualReport(
@@ -628,61 +679,66 @@ describe("cursorUsageProvider", () => {
 	it("reads a weekly merged plan's pool from the current-period meter, not the stale summary", async () => {
 		// Grok Build logins: usage-summary answers a monthly "premium" payload stuck at 0%,
 		// while GetCurrentPeriodUsage carries the dashboard's live weekly percentage.
-		const accessToken = createCursorAccessToken("grok|user_456");
 		const weekEnd = Date.now() + 4 * DAY;
-		const seenUrls: string[] = [];
-		const fetch = routeFetch((url, init) => {
-			seenUrls.push(url);
-			if (url === AUTH_USAGE) return Response.json({ "gpt-4": { numRequests: 0, maxRequestUsage: null } });
-			if (url === SUMMARY) {
-				return Response.json({
-					billingCycleEnd: new Date(Date.now() + 11 * DAY).toISOString(),
-					membershipType: "premium",
-					individualUsage: {
-						plan: {
-							enabled: true,
-							used: 0,
-							limit: 4615,
-							autoPercentUsed: 0,
-							apiPercentUsed: 0,
-							totalPercentUsed: 0,
-						},
-						onDemand: { enabled: false, used: 0, limit: null, remaining: null },
-					},
-				});
-			}
-			if (url === GET_PLAN_INFO) {
-				return Response.json({
-					planInfo: {
-						planName: "Premium",
-						includedUsagePeriod: "INCLUDED_USAGE_PERIOD_WEEKLY",
-						includedUsageResetsAt: String(weekEnd),
-					},
-				});
-			}
-			if (url === GET_CURRENT_PERIOD_USAGE) {
-				expect(new Headers(init?.headers).get("Authorization")).toBe(`Bearer ${accessToken}`);
-				return Response.json({
+		const { fetch, seenUrls } = weeklyPlanFetch({
+			weekEnd,
+			currentPeriod: () =>
+				Response.json({
 					billingCycleStart: String(weekEnd - 7 * DAY),
 					billingCycleEnd: String(weekEnd),
 					planUsage: { autoPercentUsed: 26.28, totalPercentUsed: 26.28 },
 					enabled: true,
-				});
-			}
-			return Response.json({ authId: "grok|user_456", email: "person@example.com" });
+				}),
 		});
 
-		const report = await fetchCursorUsage(fetch, { type: "oauth", accessToken });
+		const report = await fetchCursorUsage(fetch, { type: "oauth", accessToken: WEEKLY_PLAN_TOKEN });
 
 		expect(seenUrls).toContain(GET_CURRENT_PERIOD_USAGE);
 		expect(report?.limits).toMatchObject([
 			{
 				id: "cursor:usd:individual-auto",
 				window: { id: "weekly", resetsAt: weekEnd },
-				amount: { used: 26.28, unit: "percent" },
+				amount: { unit: "percent" },
 			},
 		]);
+		expect(report?.limits[0]?.amount.used).toBeCloseTo(26.28);
 		expect(report?.limits[0]?.amount.usedFraction).toBeCloseTo(0.2628);
+	});
+
+	it("falls back to the summary when the weekly plan's current-period meter is unavailable", async () => {
+		const { fetch, seenUrls } = weeklyPlanFetch({
+			weekEnd: Date.now() + 4 * DAY,
+			currentPeriod: () => new Response("Unavailable", { status: 503 }),
+		});
+
+		const report = await fetchCursorUsage(fetch, { type: "oauth", accessToken: WEEKLY_PLAN_TOKEN });
+
+		expect(seenUrls).toContain(GET_CURRENT_PERIOD_USAGE);
+		expect(report?.limits).toMatchObject([
+			{ id: "cursor:usd:individual-auto", window: { id: "monthly" }, amount: { used: 0 } },
+			{ id: "cursor:usd:individual-api", window: { id: "monthly" }, amount: { used: 0 } },
+		]);
+	});
+
+	it("keeps the summary's on-demand meter beside a weekly plan's pool", async () => {
+		const weekEnd = Date.now() + 4 * DAY;
+		const { fetch } = weeklyPlanFetch({
+			weekEnd,
+			onDemand: { enabled: true, used: 1500, limit: 5000, remaining: 3500 },
+			currentPeriod: () =>
+				Response.json({ billingCycleEnd: String(weekEnd), planUsage: { autoPercentUsed: 40 }, enabled: true }),
+		});
+
+		const report = await fetchCursorUsage(fetch, { type: "oauth", accessToken: WEEKLY_PLAN_TOKEN });
+
+		expect(report?.limits).toMatchObject([
+			{ id: "cursor:usd:individual-auto", window: { id: "weekly" }, amount: { used: 40, unit: "percent" } },
+			{
+				id: "cursor:usd:individual-ondemand",
+				window: { id: "monthly" },
+				amount: { used: 15, limit: 50, unit: "usd" },
+			},
+		]);
 	});
 
 	it("keeps the summary's monthly rails when the plan's included usage is not weekly", async () => {
