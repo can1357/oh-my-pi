@@ -202,6 +202,44 @@ it("keeps the last bend of a sparse drag through an immediate drop but never ref
 	}
 });
 
+it("keeps the trail's dark edge under the color where it crosses itself", () => {
+	const pixels = new Map<number, string>();
+	const ink = "#1c1523";
+	let overlaps = 0;
+	const restore = mountDom(canvas => {
+		if (canvas.className !== "grip" && canvas.className !== "comet") return null;
+		return {
+			canvas,
+			fillStyle: "",
+			clearRect() {
+				if (canvas.className !== "comet") return;
+				pixels.clear();
+				overlaps = 0;
+			},
+			fillRect(this: { fillStyle: string }, x: number, y: number) {
+				if (canvas.className !== "comet") return;
+				const at = y * canvas.width + x;
+				const previous = pixels.get(at);
+				if (previous === ink && this.fillStyle !== ink) overlaps++;
+				if (previous && this.fillStyle === ink) expect(previous).toBe(ink);
+				pixels.set(at, this.fillStyle);
+			},
+		};
+	});
+	try {
+		const pointer = new Pointer(() => {});
+		pointer.input({ kind: "press", x: 100, y: 100, button: "left", clickCount: 1 });
+		// Out, back over the top and down through the first leg, all within the ribbon's reach.
+		pointer.input({ kind: "move", x: 110, y: 100 });
+		pointer.input({ kind: "move", x: 105, y: 95 });
+		pointer.input({ kind: "move", x: 105, y: 105 });
+		vi.advanceTimersByTime(10);
+		expect(overlaps).toBeGreaterThan(0);
+	} finally {
+		restore();
+	}
+});
+
 it("paints the arrow and each ring in the appearance of the input that drew them", () => {
 	/** Every color each canvas was painted with, one list per paint. */
 	const paints = new Map<HTMLCanvasElement, string[][]>();
