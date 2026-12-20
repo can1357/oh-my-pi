@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- `prompt.blocks(source)` lists the `{% block %}` and `{% slot %}` anchor names a template declares
+
 ## [19.8.3] - 2026-12-19
 
 ### Added
