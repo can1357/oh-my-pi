@@ -17,7 +17,7 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: "GitHub Release tag to publish to"
+        description: "GitHub Release tag to publish to (must start with termux-)"
         required: false
         type: string
         default: "termux-latest"
@@ -54,8 +54,21 @@ jobs:
 
       - name: Resolve release tag
         id: tag
+        env:
+          INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
         run: |
-          TAG="${{ inputs.release_tag || 'termux-latest' }}"
+          TAG="${INPUT_RELEASE_TAG:-termux-latest}"
+          case "$TAG" in
+            termux-*) ;;
+            *)
+              echo "::error::release_tag must start with 'termux-' (got: ${TAG})"
+              exit 1
+              ;;
+          esac
+          if [[ ! "$TAG" =~ ^termux-[A-Za-z0-9._-]+$ ]]; then
+            echo "::error::release_tag contains invalid characters: ${TAG}"
+            exit 1
+          fi
           echo "release_tag=${TAG}" >> "$GITHUB_OUTPUT"
 
       - name: Install host build dependencies
@@ -128,19 +141,24 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release download "bun-v${BUN_VERSION}" \
-            --repo "${{ github.repository }}" \
+            --repo "$GITHUB_REPOSITORY" \
             -p "bun-v${BUN_VERSION}-android-arm64.xz" \
             --dir "$OUT_DIR" \
             --clobber
 
       - name: Finalize SHA256SUMS.txt
+        env:
+          OMP_VERSION: ${{ steps.version.outputs.omp_version }}
         run: |
           cd "$OUT_DIR"
           {
-            echo "# version: ${{ steps.version.outputs.omp_version }}"
-            echo "# commit: ${{ github.sha }}"
+            echo "# version: ${OMP_VERSION}"
+            echo "# commit: ${GITHUB_SHA}"
             echo "# target: aarch64-linux-android (API ${ANDROID_API}, NDK r27d, -C target-cpu=generic, profile=${CARGO_PROFILE})"
-            sha256sum *.xz *.node 2>/dev/null || sha256sum *.xz
+            sha256sum \
+              "bun-v${BUN_VERSION}-android-arm64.xz" \
+              "omp-js-bundle-${OMP_VERSION}.tar.xz" \
+              "pi_natives.android-arm64.node.xz"
           } > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
@@ -161,41 +179,71 @@ jobs:
           TAG: ${{ steps.tag.outputs.release_tag }}
           OMP_VERSION: ${{ steps.version.outputs.omp_version }}
         run: |
+          BUN_ASSET="bun-v${BUN_VERSION}-android-arm64.xz"
+          BUNDLE_ASSET="omp-js-bundle-${OMP_VERSION}.tar.xz"
+          NODE_ASSET="pi_natives.android-arm64.node.xz"
+
           NOTES="$(cat <<EOF
           Automated Android ARM64 (Termux / Bionic, API ${ANDROID_API}, NDK r27d) build for \`oh-my-pi\` **v${OMP_VERSION}**.
 
-          - **Commit:** \`${{ github.sha }}\`
+          - **Commit:** \`${GITHUB_SHA}\`
           - **Artifacts:**
-            - \`bun-v${BUN_VERSION}-android-arm64.xz\` (fetched from \`bun-v${BUN_VERSION}\` release)
-            - \`omp-js-bundle-${OMP_VERSION}.tar.xz\`
-            - \`pi_natives.android-arm64.node.xz\`
+            - \`${BUN_ASSET}\` (fetched from \`bun-v${BUN_VERSION}\` release)
+            - \`${BUNDLE_ASSET}\`
+            - \`${NODE_ASSET}\`
             - \`SHA256SUMS.txt\`
 
           To install or update locally in Termux:
           \`\`\`sh
-          gh release download ${TAG} --repo ${{ github.repository }} --dir ~/downloads/oh-my-pi-android-arm64 --clobber
+          gh release download ${TAG} --repo ${GITHUB_REPOSITORY} --dir ~/downloads/oh-my-pi-android-arm64 --clobber
           sh scripts/android-termux/install-termux.sh ~/downloads/oh-my-pi-android-arm64
           \`\`\`
           EOF
           )"
 
-          if gh release view "$TAG" >/dev/null 2>&1; then
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release upload "$TAG" \
-              "$OUT_DIR"/bun-v*-android-arm64.xz \
-              "$OUT_DIR"/omp-js-bundle-*.tar.xz \
-              "$OUT_DIR"/pi_natives.android-arm64.node.xz \
-              "$OUT_DIR"/SHA256SUMS.txt \
+              --repo "$GITHUB_REPOSITORY" \
+              "${OUT_DIR}/${BUN_ASSET}" \
+              "${OUT_DIR}/${BUNDLE_ASSET}" \
+              "${OUT_DIR}/${NODE_ASSET}" \
+              "${OUT_DIR}/SHA256SUMS.txt" \
               --clobber
+
+            # Prune obsolete versioned bundles or Bun archives left behind by --clobber
+            gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name' \
+              | while IFS= read -r asset_name; do
+                  case "$asset_name" in
+                    omp-js-bundle-*.tar.xz)
+                      if [ "$asset_name" != "$BUNDLE_ASSET" ]; then
+                        echo "Pruning obsolete bundle asset: ${asset_name}"
+                        gh release delete-asset "$TAG" "$asset_name" --repo "$GITHUB_REPOSITORY" --yes
+                      fi
+                      ;;
+                    bun-v*-android-arm64.xz)
+                      if [ "$asset_name" != "$BUN_ASSET" ]; then
+                        echo "Pruning obsolete bun asset: ${asset_name}"
+                        gh release delete-asset "$TAG" "$asset_name" --repo "$GITHUB_REPOSITORY" --yes
+                      fi
+                      ;;
+                  esac
+                done
+
             gh release edit "$TAG" \
-              --title "Android Termux v${OMP_VERSION} (${{ github.sha }})" \
-              --notes "$NOTES"
+              --repo "$GITHUB_REPOSITORY" \
+              --title "Android Termux v${OMP_VERSION} (${GITHUB_SHA})" \
+              --notes "$NOTES" \
+              --latest=false \
+              --prerelease
           else
             gh release create "$TAG" \
-              "$OUT_DIR"/bun-v*-android-arm64.xz \
-              "$OUT_DIR"/omp-js-bundle-*.tar.xz \
-              "$OUT_DIR"/pi_natives.android-arm64.node.xz \
-              "$OUT_DIR"/SHA256SUMS.txt \
-              --title "Android Termux v${OMP_VERSION} (${{ github.sha }})" \
+              --repo "$GITHUB_REPOSITORY" \
+              "${OUT_DIR}/${BUN_ASSET}" \
+              "${OUT_DIR}/${BUNDLE_ASSET}" \
+              "${OUT_DIR}/${NODE_ASSET}" \
+              "${OUT_DIR}/SHA256SUMS.txt" \
+              --title "Android Termux v${OMP_VERSION} (${GITHUB_SHA})" \
               --notes "$NOTES" \
-              --latest
+              --latest=false \
+              --prerelease
           fi
