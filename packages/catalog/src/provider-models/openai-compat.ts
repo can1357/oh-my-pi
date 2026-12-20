@@ -27,9 +27,9 @@ import {
 import { isListedUnderOwnPrefix, isSentUnderOwnPrefix } from "../discovery/listed-wire-id";
 import {
 	ListingRoster,
-	listedOnlySeedIds,
 	listingName,
 	listingRowName,
+	seedsSentToEndpoint,
 	seedsServedAt,
 	vendorSeedIds,
 } from "../discovery/own-prefix";
@@ -1070,14 +1070,15 @@ export function openaiModelManagerOptions(config?: OpenAIModelManagerConfig): Mo
 	});
 	const fetchDiscovered = options.fetchDynamicModels;
 	const apis = config?.baseUrlApis;
-	const listedOnlyModelIds = listedOnlySeedIds("openai", configured, apis);
-	if (!fetchDiscovered) return { ...options, listedOnlyModelIds };
 	// A seed a scoped override leaves at the vendor keeps its bundled row there: a proxy's
-	// same-id row would host it at the proxy or send it under the proxy's spelling.
+	// same-id row would host it at the proxy or send it under the proxy's spelling, and a row
+	// cached under an earlier scope may hold the proxy root.
 	const vendorSeeds = vendorSeedIds("openai", configured, apis);
+	if (!fetchDiscovered) return { ...options, vendorRootSeedIds: vendorSeeds };
+	const endpointSeeds = seedsSentToEndpoint("openai", configured, apis);
 	return {
 		...options,
-		listedOnlyModelIds,
+		vendorRootSeedIds: vendorSeeds,
 		fetchDynamicModels: async signal => {
 			const listed = await fetchDiscovered(signal);
 			if (!listed) return null;
@@ -1085,10 +1086,10 @@ export function openaiModelManagerOptions(config?: OpenAIModelManagerConfig): Mo
 			const known = new Set(discovered.map(model => model.id));
 			// The static catalog already supplies each bundled seed served without a listing: every
 			// one at the vendor, and at a proxy the ones a scoped override leaves at the vendor. A
-			// seed whose requests go to a proxy needs listing evidence even when bundled: its local
-			// selector need not appear when the actual request target does.
+			// seed whose requests go to a proxy is sent there only under an id that proxy lists, so
+			// it stays out of `known` and `seedsServedAt` maps it to its listed target.
 			for (const model of getBundledModels("openai")) {
-				if (!listedOnlyModelIds?.has(model.id)) known.add(model.id);
+				if (!endpointSeeds?.has(model.id)) known.add(model.id);
 			}
 			const seeds = seedsServedAt(
 				"openai",
@@ -2448,10 +2449,9 @@ function openCodeModelManagerOptions(
 		providerId,
 		cacheProviderId: resolveModelCacheProviderId(providerId, { apiKey, baseUrl: discoveryBaseUrl }),
 		dynamicModelsAuthoritative: true,
-		// A proxy serves only the seeds it lists: a bundled seed row alone is not offered there.
-		// A seed a scoped override leaves at the vendor, or one hosted apart from the gateway
-		// (Go's Jev, on the Console's System One endpoint), is served there, listed or not.
-		listedOnlyModelIds: listedOnlySeedIds(providerId, discoveryBaseUrl, config?.baseUrlApis),
+		// A seed a scoped override leaves at the vendor takes its bundled row, not one cached
+		// under an earlier scope.
+		vendorRootSeedIds: vendorSeedIds(providerId, discoveryBaseUrl, config?.baseUrlApis),
 		// Route pins and capability migrations are cache identity (#8957, #9960, #10543).
 		dropCachedModelIdsOnStaticMismatch: [
 			...apiRouteExactModelIds(providerId),
@@ -5949,9 +5949,9 @@ export function commandCodeModelManagerOptions(config?: CommandCodeModelManagerC
 			baseUrl,
 		}),
 		dynamicModelsAuthoritative: true,
-		// A proxy serves only the seeds it lists: a bundled seed row alone is not offered there.
-		// A seed a scoped override leaves at the vendor is served there, listed or not.
-		listedOnlyModelIds: listedOnlySeedIds("commandcode", baseUrl, config?.baseUrlApis),
+		// A seed a scoped override leaves at the vendor takes its bundled row, not one cached
+		// under an earlier scope.
+		vendorRootSeedIds: vendorSeedIds("commandcode", baseUrl, config?.baseUrlApis),
 		fetchDynamicModels: async () => {
 			const discovered = await fetchOpenAICompatibleModels<Api>({
 				api: "openai-completions",

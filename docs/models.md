@@ -145,15 +145,15 @@ Speech (`openai-speech`/`xai-tts`/`xiaomi-tts`) models take `voice`, sent when t
 
 ```yaml
 providers:
-  my-gateway:
-    baseUrl: https://gateway.example.com/v1
-    api: openai-completions
-    apiKey: GATEWAY_API_KEY
-    models:
-      - id: gemini/gemini-2.5-flash-preview-tts
-        api: openai-speech
-        voice: kore
-        speechFormats: [wav]
+   my-gateway:
+      baseUrl: https://gateway.example.com/v1
+      api: openai-completions
+      apiKey: GATEWAY_API_KEY
+      models:
+         - id: gemini/gemini-2.5-flash-preview-tts
+           api: openai-speech
+           voice: kore
+           speechFormats: [wav]
 ```
 
 `compat.base64SkipThoughtSignature` (Google APIs, default `false`): sends the unsigned-tool-call bypass sentinel base64-encoded. Set it on a `google-generative-ai` model behind a gateway that decodes `thoughtSignature` as base64 and answers the raw `skip_thought_signature_validator` literal with a 400, for example when Gemini replays another model's tool-call history:
@@ -275,7 +275,7 @@ endpoint. To opt in from OMP, set this in `config.yml`:
 
 ```yaml
 providers:
-  openaiResponsesWebsockets: true
+   openaiResponsesWebsockets: true
 ```
 
 The catalog's `supports-websockets` KDL rule marks capability, not enablement.
@@ -294,12 +294,12 @@ and disable WS for the affected model:
 
 ```yaml
 providers:
-  openai:
-    api: openai-responses
-    baseUrl: https://gateway.example.com/v1
-    modelOverrides:
-      gpt-5:
-        preferWebsockets: false
+   openai:
+      api: openai-responses
+      baseUrl: https://gateway.example.com/v1
+      modelOverrides:
+         gpt-5:
+            preferWebsockets: false
 ```
 
 Custom `models` entries accept the same boolean. WS uses the existing `/responses`
@@ -672,36 +672,36 @@ this list:
 - For a listed model, each field below that the endpoint gives wins over the catalog, and a field
   it omits keeps the catalog's value:
 
-  | Field          | Read from                                                                                                                                                                                |
-  | -------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-  | Context window | `context_length`, else `max_input_tokens` (Gemini: `inputTokenLimit`)                                                                                                                    |
-  | Maximum output | `max_completion_tokens`, else `top_provider.max_completion_tokens`, else `max_tokens` (Gemini: `outputTokenLimit`)                                                                       |
-  | Input types    | `architecture.input_modalities`, else `input_modalities`                                                                                                                                 |
-  | Reasoning      | a `reasoning: false` on the row (under `metadata` when the row puts `reasoning` there, else top level), else `supports_reasoning`, else whether `supported_parameters` lists `reasoning` |
-  | Effort levels  | the row's effort ladder, unless the model does not reason (below)                                                                                                                        |
+   | Field          | Read from                                                                                                                                                                                |
+   | -------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+   | Context window | `context_length`, else `max_input_tokens` (Gemini: `inputTokenLimit`)                                                                                                                    |
+   | Maximum output | `max_completion_tokens`, else `top_provider.max_completion_tokens`, else `max_tokens` (Gemini: `outputTokenLimit`)                                                                       |
+   | Input types    | `architecture.input_modalities`, else `input_modalities`                                                                                                                                 |
+   | Reasoning      | a `reasoning: false` on the row (under `metadata` when the row puts `reasoning` there, else top level), else `supports_reasoning`, else whether `supported_parameters` lists `reasoning` |
+   | Effort levels  | the row's effort ladder, unless the model does not reason (below)                                                                                                                        |
 
-  The wire protocol stays the provider's own. A model the provider serves over the Anthropic
-  Messages API, a Gemini API or Bedrock Converse keeps the catalog's thinking mode and ignores a
-  listed `none`; it takes the rest of the endpoint's ladder.
+   The wire protocol stays the provider's own. A model the provider serves over the Anthropic
+   Messages API, a Gemini API or Bedrock Converse keeps the catalog's thinking mode and ignores a
+   listed `none`; it takes the rest of the endpoint's ladder.
 
-  The effort ladder is `supported_reasoning_levels` (strings or `{ effort }` records) with
-  `default_reasoning_level`, else the `reasoning` object's `supported_efforts` with `default_effort`
-  and `mandatory`. The object is read whole: `metadata.reasoning` when that is an object, else the
-  top-level `reasoning`. Every other field is read under `metadata` when the row puts it there,
-  else at the top level. Either ladder also takes `reasoning_effort_map` (requested to served
-  aliases) and `reasoning_required`, the effort lock, which outranks `mandatory: true`. With
-  neither `reasoning_required` nor `mandatory: true`, a model served over any other API that lists
-  `none` sends it as the thinking-off value and is unlocked, whatever lock the catalog keeps; any
-  other model keeps the catalog's lock. A default must be on the ladder; else the catalog's
-  default is used if it is on the ladder, else the lowest tier.
+   The effort ladder is `supported_reasoning_levels` (strings or `{ effort }` records) with
+   `default_reasoning_level`, else the `reasoning` object's `supported_efforts` with `default_effort`
+   and `mandatory`. The object is read whole: `metadata.reasoning` when that is an object, else the
+   top-level `reasoning`. Every other field is read under `metadata` when the row puts it there,
+   else at the top level. Either ladder also takes `reasoning_effort_map` (requested to served
+   aliases) and `reasoning_required`, the effort lock, which outranks `mandatory: true`. With
+   neither `reasoning_required` nor `mandatory: true`, a model served over any other API that lists
+   `none` sends it as the thinking-off value and is unlocked, whatever lock the catalog keeps; any
+   other model keeps the catalog's lock. A default must be on the ladder; else the catalog's
+   default is used if it is on the ladder, else the lowest tier.
 
-  The table applies to every built-in provider that takes its roster from such an endpoint. A
-  provider whose list names a field its own way reads that name too, ahead of the table's:
-  vLLM's `max_model_len`; NanoGPT's `max_output_tokens`; Vercel AI Gateway's `context_window`,
-  `max_tokens` and `tags` (a row without the `reasoning` or `vision` tag does not reason or take
-  images); ZenMux's `capabilities.reasoning`; Wafer's `wafer` envelope; Fireworks' `contextLength`
-  and `supportsImageInput`; and the context length and capabilities that Ollama's `/api/show`
-  reports. A listed model offered as any kind other than chat does not reason.
+   The table applies to every built-in provider that takes its roster from such an endpoint. A
+   provider whose list names a field its own way reads that name too, ahead of the table's:
+   vLLM's `max_model_len`; NanoGPT's `max_output_tokens`; Vercel AI Gateway's `context_window`,
+   `max_tokens` and `tags` (a row without the `reasoning` or `vision` tag does not reason or take
+   images); ZenMux's `capabilities.reasoning`; Wafer's `wafer` envelope; Fireworks' `contextLength`
+   and `supportsImageInput`; and the context length and capabilities that Ollama's `/api/show`
+   reports. A listed model offered as any kind other than chat does not reason.
 
 - The roster is cached per endpoint and configured key, so it never answers for the vendor or
   for another endpoint. A first start with no cache and no answer offers the catalog. Once the
@@ -751,10 +751,10 @@ refresh and updates the active model in place, as for a built-in provider at ano
 
 ```yaml
 providers:
-  claude-team:
-    api: anthropic-messages
-    baseUrl: https://gateway.example/teams/claude
-    apiKey: CLAUDE_TEAM_GATEWAY_KEY
+   claude-team:
+      api: anthropic-messages
+      baseUrl: https://gateway.example/teams/claude
+      apiKey: CLAUDE_TEAM_GATEWAY_KEY
 ```
 
 Entries that declare `models` or `discovery` keep their own rules.
@@ -767,10 +767,10 @@ catalog model the gateway does not list:
 
 ```yaml
 providers:
-  openai:
-    baseUrl: https://gateway.example/v1
-    apiKey: GATEWAY_TOKEN # the environment variable that holds the gateway's key
-    gateway: litellm
+   openai:
+      baseUrl: https://gateway.example/v1
+      apiKey: GATEWAY_TOKEN # the environment variable that holds the gateway's key
+      gateway: litellm
 ```
 
 - **The list request.** omp asks `GET {baseUrl}/models` (Anthropic: `{baseUrl}/v1/models`, unless
@@ -847,10 +847,6 @@ and must be restored from trusted local metadata or configuration.
 array's current contents, not stored on the array. When a fresh authoritative cache matches and no
 headers remain unresolved, `resolveProviderModels` can skip the full merge. Additive shared-catalog
 caches still reapply static rows, and returned models pass through variant collapsing.
-At an endpoint redirected away from the provider's own, the fingerprint ends with a listing tag
-that records which seed models the endpoint's listing gated. The static match ignores that tag. A
-seed whose recorded endpoint differs from its current one loses its cached row, and the full merge
-runs.
 The model-manager default cache TTL is two hours (individual providers can override it);
 non-authoritative snapshots use a five-minute retry interval.
 
@@ -903,9 +899,10 @@ A proxy can serve an authored seed such as the Decisions judge by listing its re
 (`gpt-6-luna` or `openai/gpt-6-luna`), without listing the local selector `gpt-6-luna-decisions`.
 If the URL override applies only to a particular API, only seeds using that API need a proxy
 listing. A judge that still calls the vendor keeps its vendor URL and target, regardless of
-the proxy's listing. A provider-wide `pi-native` override still redirects all APIs. When the
-scope changes, a seed still sent to the same endpoint keeps its cached listing. A seed moved to
-the proxy waits for a proxy listing, and a seed moved to the vendor uses its bundled row.
+the proxy's listing. A provider-wide `pi-native` override still redirects all APIs. Until an
+endpoint lists its models, a provider pointed at that endpoint offers its bundled models, judges
+included; once a list lands, the list decides. When the scope changes, a seed still sent to the
+same endpoint keeps its cached row, and a seed moved to the vendor uses its bundled row.
 
 If discovery removes all routed efforts, the base model offers no reasoning by default. A
 `modelOverrides` entry can still enable reasoning or set `thinking` for that model. Use this

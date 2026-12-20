@@ -37,7 +37,6 @@ async function observe(descriptor: ProviderDescriptor, baseUrl: string | undefin
 		urls: urls.sort(),
 		writeKey: options.cacheProviderId ?? descriptor.providerId,
 		readKey: resolveModelCacheProviderId(descriptor.providerId, config),
-		listedOnly: [...(options.listedOnlyModelIds ?? [])],
 		rows: models?.map(model => [model.id, model.baseUrl, model.requestModelId]),
 	};
 }

@@ -59,20 +59,20 @@ Removed in the unified-flow refactor:
 
 ## Dispatcher mapping
 
-| Provider transport(s)                                                       | Dispatcher                                                                   |
-| --------------------------------------------------------------------------- | ---------------------------------------------------------------------------- |
-| `openai-completions`                                                        | `adaptSchemaForStrict` (sanitize + enforce when strict mode is enabled)      |
-| `openai-responses`, `openai-codex-responses`                                | `sanitizeSchemaForOpenAIResponses` before strict-mode adaptation             |
-| `azure-openai-responses`                                                    | `sanitizeSchemaForOpenAIResponses`; emits `strict: false` without adaptation |
-| Moonshot/Kimi native hosts using MFJS (`toolSchemaFlavor: "moonshot-mfjs"`) | `normalizeSchemaForMoonshot`                                                 |
-| Grammar-flavored OpenAI-compatible hosts (`toolSchemaFlavor: "grammar"`)    | `sanitizeSchemaForGrammar`                                                   |
-| Gemini behind an OpenAI-compatible host (`toolSchemaFlavor: "google"`, GitHub Copilot) | `normalizeSchemaForGoogle`                                     |
-| `ollama-chat` (`ollama` / `ollama-cloud`) tool parameters                   | `toolWireSchema` → `sanitizeSchemaForOllama`                                 |
-| `cursor-agent` with `requiresCursorToolSchemaProjection: true`              | `toolWireSchema` → `sanitizeSchemaForCursor`                                 |
-| `google-generative-ai`, `google-vertex`                         | `normalizeSchemaForGoogle`                                                   |
-| `apple-foundation-models`                                                   | `toolWireSchema` → `toFoundationModelsSchema`; argument decoding afterward   |
-| MCP `inputSchema` ingestion                                                 | `normalizeSchemaForMCP`                                                      |
-| `anthropic-messages`                                                        | per-provider whitelist in `anthropic.ts`                                     |
+| Provider transport(s)                                                                  | Dispatcher                                                                   |
+| -------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------- |
+| `openai-completions`                                                                   | `adaptSchemaForStrict` (sanitize + enforce when strict mode is enabled)      |
+| `openai-responses`, `openai-codex-responses`                                           | `sanitizeSchemaForOpenAIResponses` before strict-mode adaptation             |
+| `azure-openai-responses`                                                               | `sanitizeSchemaForOpenAIResponses`; emits `strict: false` without adaptation |
+| Moonshot/Kimi native hosts using MFJS (`toolSchemaFlavor: "moonshot-mfjs"`)            | `normalizeSchemaForMoonshot`                                                 |
+| Grammar-flavored OpenAI-compatible hosts (`toolSchemaFlavor: "grammar"`)               | `sanitizeSchemaForGrammar`                                                   |
+| Gemini behind an OpenAI-compatible host (`toolSchemaFlavor: "google"`, GitHub Copilot) | `normalizeSchemaForGoogle`                                                   |
+| `ollama-chat` (`ollama` / `ollama-cloud`) tool parameters                              | `toolWireSchema` → `sanitizeSchemaForOllama`                                 |
+| `cursor-agent` with `requiresCursorToolSchemaProjection: true`                         | `toolWireSchema` → `sanitizeSchemaForCursor`                                 |
+| `google-generative-ai`, `google-vertex`                                                | `normalizeSchemaForGoogle`                                                   |
+| `apple-foundation-models`                                                              | `toolWireSchema` → `toFoundationModelsSchema`; argument decoding afterward   |
+| MCP `inputSchema` ingestion                                                            | `normalizeSchemaForMCP`                                                      |
+| `anthropic-messages`                                                                   | per-provider whitelist in `anthropic.ts`                                     |
 
 ## Walk semantics
 
@@ -167,14 +167,12 @@ table (current cache schema version 13).
   the current static catalog slice (`Bun.hash(JSON.stringify(models))` in
   base36) on every call. It prefixes the merge format, package version, and
   authoritative mode; it does not tag or memoize caller-owned arrays.
-  Endpoint-migration drop IDs are also folded into cache identity. At an
-  endpoint redirected away from the provider's own, a listing tag at the end
-  records which seed models that endpoint's listing gated; the static match
-  ignores it.
+  Endpoint-migration drop IDs are also folded into cache identity.
 - When network fetching is skipped, the cache is fresh and authoritative,
-  restored headers are complete, the static fingerprint matches, and no seed's
-  endpoint differs from the one its listing tag records,
-  `resolveProviderModels` can reuse the restored merge. Additive static
+  restored headers are complete, and the static fingerprint matches,
+  `resolveProviderModels` can reuse the restored merge. A seed that a scoped
+  override leaves at the vendor root (`vendorRootSeedIds`) takes its static
+  row there and in the full merge, never its cached one. Additive static
   catalogs still remove same-id cached contributions and merge their metrics;
   returned models also pass through variant collapsing.
 - `mergeModelSources` and `mergeDynamicModels` short-circuit empty-source

@@ -54,7 +54,7 @@ import {
 	resolveMaxContextWindow,
 } from "@oh-my-pi/pi-catalog/compat/context-window";
 import { isFoundryEnabled } from "@oh-my-pi/pi-ai/utils/foundry";
-import { listedOnlySeedIds } from "@oh-my-pi/pi-catalog/discovery/own-prefix";
+import { vendorSeedIds } from "@oh-my-pi/pi-catalog/discovery/own-prefix";
 import { hasVertexUrlTemplate, vertexUrlTemplateValues } from "@oh-my-pi/pi-catalog/hosts";
 import { classifyModel } from "@oh-my-pi/pi-catalog/identity";
 import { getBundledModelReferenceIndex } from "@oh-my-pi/pi-catalog/identity/bundled";
@@ -77,13 +77,11 @@ import {
 	createModelManager,
 	DEFAULT_CACHE_TTL_MS,
 	fingerprintStaticModels,
-	incompatibleSeedIds,
 	type ModelManagerOptions,
 	type ModelRefreshStrategy,
 	type ModelResolutionResult,
 	resolveProviderModels,
 	shouldFetchRemoteSources,
-	withoutListedModelCacheTag,
 } from "@oh-my-pi/pi-catalog/model-manager";
 import {
 	getBundledCatalogHash,
@@ -2793,32 +2791,11 @@ export class ModelRegistry {
 		const now = Date.now();
 		return getBundledProviders().flatMap(provider => {
 			if (providerFilter && !providerFilter.has(provider)) return [];
-			let models = getBundledModels(provider as Parameters<typeof getBundledModels>[0]) as Model<Api>[];
+			const models = getBundledModels(provider as Parameters<typeof getBundledModels>[0]) as Model<Api>[];
 			const providerOverride = overrides.get(provider);
-			const listedOnly = this.#listedOnlySeedIds(provider, providerOverride);
-			if (listedOnly) models = models.filter(model => !listedOnly.has(model.id));
 			if (!providerOverride) return models;
 			return models.map(model => this.#overriddenBuiltInModel(model, providerOverride, now));
 		});
-	}
-
-	/**
-	 * The seeds only `providerId`'s endpoint may offer (`listedOnlySeedIds`). A pi-native gateway
-	 * keeps them listed-only too: its list names every row it routes, a judge included. A
-	 * `discovery:` entry and an extension's own fetcher supply their own rows and keep every seed.
-	 */
-	#listedOnlySeedIds(
-		providerId: string,
-		providerOverride = this.#providerOverrides.get(providerId),
-	): ReadonlySet<string> | undefined {
-		const runtime = this.#runtimeProviderOverrides.get(providerId);
-		if (this.#runtimeModelManagers.has(providerId)) return undefined;
-		if (this.#discoverableProviders.some(discovery => discovery.provider === providerId)) return undefined;
-		return listedOnlySeedIds(
-			providerId,
-			runtime?.baseUrl ?? providerOverride?.baseUrl,
-			this.#endpointApis(providerId, providerOverride),
-		);
 	}
 
 	/** `model`, a bundled row, rebuilt under its provider's models.yml override; memoized on the row. */
@@ -2919,6 +2896,21 @@ export class ModelRegistry {
 	#endpointApis(provider: string, override: ProviderOverride | undefined): readonly Api[] | undefined {
 		if (this.#runtimeProviderOverrides.get(provider)?.baseUrl !== undefined) return undefined;
 		return override?.transport === "pi-native" ? undefined : override?.baseUrlApis;
+	}
+
+	/**
+	 * The authored seeds `providerId`'s current scope leaves at their vendor root while its
+	 * configured URL moves other APIs to another endpoint (`vendorSeedIds`). A scope change alone
+	 * does not change the cache key, so a row cached while that API went to the endpoint still
+	 * holds the endpoint's root: the bundled vendor row wins over it until a list lands.
+	 */
+	#vendorRootSeedIds(providerId: string): ReadonlySet<string> | undefined {
+		const providerOverride = this.#providerOverrides.get(providerId);
+		return vendorSeedIds(
+			providerId,
+			this.#runtimeProviderOverrides.get(providerId)?.baseUrl ?? providerOverride?.baseUrl,
+			this.#endpointApis(providerId, providerOverride),
+		);
 	}
 
 	/**
@@ -3351,12 +3343,8 @@ export class ModelRegistry {
 			const unrestorableHeaderIds = new Set(cache.unrestorableHeaderModelIds);
 			const bundledModels =
 				omittedHeaderIds.size > 0 || sharedCatalogProvider ? getBundledModelSlice(providerId) : undefined;
-			// A pi-native gateway's row is its own namespace's authoritative list, written without a listing
-			// tag (`piNativeModelManagerOptions`): it is the seeds' listing, and no seed check applies.
-			const listedOnly = piNativeGateway ? undefined : this.#listedOnlySeedIds(providerId);
-			const incompatibleSeeds = incompatibleSeedIds(providerId, listedOnly, cache.staticFingerprint);
-			// The listing tag records where seeds were sent, not the bundled catalog.
-			const cacheStaticFingerprint = withoutListedModelCacheTag(cache.staticFingerprint);
+			// The fingerprint is read as it was written: no part of it records where a seed's requests went.
+			const vendorRootSeeds = this.#vendorRootSeedIds(providerId);
 			// Mirror the writer's cache policy: a direct shared-catalog manager
 			// layers the catalog additively (`#collectBuiltInModelManagerOptions`),
 			// authoritative or not; a pi-native gateway manager is authoritative
@@ -3375,15 +3363,17 @@ export class ModelRegistry {
 			const additiveCacheStaticMismatch =
 				additiveSharedCatalogProvider &&
 				bundledFingerprint !== undefined &&
-				cacheStaticFingerprint !== bundledFingerprint &&
-				!cacheStaticFingerprint.startsWith(`${bundledFingerprint}:drop:`);
+				cache.staticFingerprint !== bundledFingerprint &&
+				!cache.staticFingerprint.startsWith(`${bundledFingerprint}:drop:`);
 			const bundledById =
 				bundledModels && (omittedHeaderIds.size > 0 || additiveSharedCatalogProvider)
 					? new Map(bundledModels.map(bundledModel => [bundledModel.id, bundledModel]))
 					: undefined;
 			const models: Model<Api>[] = [];
 			for (const cachedModel of cache.models) {
-				if (incompatibleSeeds?.has(cachedModel.id)) continue;
+				// A seed whose API this provider's scope no longer sends to the endpoint is served at its
+				// vendor root, while its cached row still holds the endpoint's: the bundled row wins.
+				if (vendorRootSeeds?.has(cachedModel.id)) continue;
 				// Shared catalog rows can be projected under another provider id.
 				// That changes policy inputs, so only this projection is rebuilt;
 				// same-provider materialized cache rows stay on the zero-build path.
@@ -3430,8 +3420,8 @@ export class ModelRegistry {
 				} else {
 					const cacheMatchesBundledFingerprint =
 						bundledFingerprint !== undefined &&
-						(cacheStaticFingerprint === bundledFingerprint ||
-							cacheStaticFingerprint.startsWith(`${bundledFingerprint}:drop:`));
+						(cache.staticFingerprint === bundledFingerprint ||
+							cache.staticFingerprint.startsWith(`${bundledFingerprint}:drop:`));
 					const cachedSnapshotMatchesBundled =
 						cacheMatchesBundledFingerprint &&
 						bundledModels !== undefined &&

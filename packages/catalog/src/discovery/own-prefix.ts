@@ -37,7 +37,6 @@ const listedSeedProviders: Record<string, true> = {
 	"opencode-zen": true,
 	"opencode-go": true,
 };
-const seedIdSets = new Map<string, ReadonlySet<string>>();
 
 /** Whether `baseUrl` is an endpoint redirected away from the provider's own. */
 function isRedirected(provider: string, baseUrl: string | undefined): baseUrl is string {
@@ -64,35 +63,30 @@ function servedAtEndpoint(provider: string, seed: ModelSpec<Api>, apis: readonly
 }
 
 /**
- * Seed rows that only the endpoint (not the bundle or the shared catalog) may offer: at an
- * endpoint redirected away from the provider's own, each seed whose requests go there
- * ({@link servedAtEndpoint}). A seed the redirect leaves at its authored root is served there,
- * listed or not.
+ * The seeds a redirect of `provider` sends to `baseUrl`, an endpoint redirected away from the
+ * provider's own ({@link servedAtEndpoint}); undefined at the provider's own endpoint, or when
+ * no seed goes there. It tells the OpenAI mapper which bundled seeds this endpoint serves:
+ * `openaiModelManagerOptions` (`provider-models/openai-compat.ts`) computes it, and its discovery
+ * leaves those ids out of `known`, so that {@link seedsServedAt} can map a seed the proxy hosts to
+ * its listed target. It is not a gate: nothing uses it to decide what a provider offers before a
+ * list lands, and until then the bundled rows are offered.
  */
-export function listedOnlySeedIds(
+export function seedsSentToEndpoint(
 	provider: string,
 	baseUrl: string | undefined,
-	apis?: readonly Api[],
+	apis: readonly Api[] | undefined,
 ): ReadonlySet<string> | undefined {
 	if (listedSeedProviders[provider] !== true || !isRedirected(provider, baseUrl)) return undefined;
-	// Even an empty subset is recorded in the cache tag: a previous scope may have sent these
-	// seeds to the gateway, whereas the current one sends all of them to the vendor.
-	if (apis !== undefined && seedModels(provider).length) {
-		return seedIds(provider, seed => servedAtEndpoint(provider, seed, apis));
-	}
-	let ids = seedIdSets.get(provider);
-	if (ids === undefined) {
-		ids = seedIds(provider, seed => servedAtEndpoint(provider, seed, undefined));
-		seedIdSets.set(provider, ids);
-	}
-	return ids.size === 0 ? undefined : ids;
+	const ids = seedIds(provider, seed => servedAtEndpoint(provider, seed, apis));
+	return ids.size ? ids : undefined;
 }
 
 /**
  * The seeds an override scoped to `apis` leaves at their authored vendor root while discovery
  * reads `baseUrl`, an endpoint redirected away from the provider's own. The vendor serves them as
  * authored, so a row that endpoint lists under one of their ids neither hosts one nor renames its
- * wire id.
+ * wire id, and a cached row for one of them gives way to its bundled row (the model manager's
+ * `vendorRootSeedIds`).
  */
 export function vendorSeedIds(
 	provider: string,

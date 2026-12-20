@@ -2,7 +2,7 @@ import { type } from "@oh-my-pi/omptype";
 import { logger, VERSION } from "@oh-my-pi/pi-utils";
 import { buildModel } from "./build";
 import { collapseBuiltVariants } from "./compat/collapse";
-import { isRosterManagedModel, seedModels } from "./compat/providers";
+import { isRosterManagedModel } from "./compat/providers";
 import { applyCatalogMetrics, CatalogMetricsIndex } from "./identity/metrics";
 import { type CacheEntry, forEachInSlices, readCacheForHeaderRestore, writeModelCacheAsync } from "./model-cache";
 import {
@@ -110,13 +110,11 @@ export interface ModelManagerOptions<TApi extends Api = Api, TModelsDevPayload =
 	/** Cached model ids whose presence forces refresh when the static or migration-policy fingerprint changes. */
 	dropCachedModelIdsOnStaticMismatch?: readonly string[];
 	/**
-	 * Ids offered only when the endpoint lists them: authored seeds whose API is routed to
-	 * the redirected endpoint (`listedOnlySeedIds`). After the static, cache and
-	 * dynamic merge such a row stays only when this cycle's listing holds it or, with no
-	 * successful fetch, a cached row written while its requests went to that endpoint does
-	 * (`incompatibleSeedIds`); the static catalog alone never keeps it.
+	 * The authored seeds a scoped override leaves at the vendor root. A cached row for one of them
+	 * is not used, so the static (bundled) row wins: the cache key does not record the scope, and
+	 * a row cached under an earlier scope may hold the proxy root.
 	 */
-	listedOnlyModelIds?: ReadonlySet<string>;
+	vendorRootSeedIds?: ReadonlySet<string>;
 	/**
 	 * Trusted, provider-wide request headers that can be safely re-derived at
 	 * cache-read time. The cache never persists their values. Models whose live
@@ -334,7 +332,6 @@ export async function resolveProviderModels<TApi extends Api = Api, TModelsDevPa
 	const additiveStatic =
 		Boolean(options.modelsDev?.additiveOnly) && (bundledHash !== undefined || cacheStaticModels.length > 0);
 	const dynamicModelsAuthoritative = options.dynamicModelsAuthoritative ?? false;
-	const listingTag = listedModelCacheTag(options.providerId, options.listedOnlyModelIds);
 	const isAuthoritativeDynamicCache = dynamicModelsAuthoritative && (cache?.payloadAuthoritative ?? false);
 	const restoredCache = restoreCachedModelHeaders(
 		cache?.models ?? [],
@@ -346,17 +343,12 @@ export async function resolveProviderModels<TApi extends Api = Api, TModelsDevPa
 		options.restoreCachedHeaders,
 	);
 	const cacheHasUnresolvedHeaders = restoredCache.unresolvedModelIds.size > 0;
-	const incompatibleSeeds = incompatibleSeedIds(
-		options.providerId,
-		options.listedOnlyModelIds,
-		cache?.staticFingerprint,
-	);
-	const usableCachedModels =
-		cacheHasUnresolvedHeaders || incompatibleSeeds
-			? restoredCache.models.filter(
-					model => !restoredCache.unresolvedModelIds.has(model.id) && !incompatibleSeeds?.has(model.id),
-				)
-			: restoredCache.models;
+	const usableCachedModels = cacheHasUnresolvedHeaders
+		? restoredCache.models.filter(model => !restoredCache.unresolvedModelIds.has(model.id))
+		: restoredCache.models;
+	// A seed a scoped override leaves at the vendor root takes its static row on every path below,
+	// the fast path included; its id still counts toward a retained roster.
+	const vendorRootSeeds = options.vendorRootSeedIds;
 	const cacheDropIds = options.dropCachedModelIdsOnStaticMismatch;
 	// Additive mode is cache identity: a snapshot written while shared-catalog
 	// rows could replace bundled metadata must not match an additive resolver.
@@ -367,17 +359,11 @@ export async function resolveProviderModels<TApi extends Api = Api, TModelsDevPa
 			: staticFingerprintForHash(bundledHash, policy);
 	// Endpoint-migration policy is cache identity: adding an id must invalidate
 	// matching-static-catalog caches written by the prior resolver.
-	const staticPolicyFingerprint =
+	const staticFingerprint =
 		cacheDropIds && cacheDropIds.length > 0
 			? `${staticCatalogFingerprint}:drop:${Bun.hash(cacheDropIds.join("\0")).toString(36)}`
 			: staticCatalogFingerprint;
-	// The listing tag records where seeds were sent, not the static catalog: a snapshot from
-	// another API scope still matches it, and `incompatibleSeeds` names the seeds it leaves
-	// unproven.
-	const staticFingerprint = staticPolicyFingerprint + listingTag;
-	const cacheFingerprintMatches =
-		withoutListedModelCacheTag(cache?.staticFingerprint ?? "") === staticPolicyFingerprint &&
-		staticPolicyFingerprint.length > 0;
+	const cacheFingerprintMatches = cache?.staticFingerprint === staticFingerprint && staticFingerprint.length > 0;
 	const cacheNeedsModelMigration =
 		!cacheFingerprintMatches &&
 		cacheDropIds !== undefined &&
@@ -385,7 +371,6 @@ export async function resolveProviderModels<TApi extends Api = Api, TModelsDevPa
 	const hasUsableFreshCache =
 		(cache?.fresh ?? false) &&
 		!cacheHasUnresolvedHeaders &&
-		!incompatibleSeeds &&
 		!cacheNeedsModelMigration &&
 		(!dynamicModelsAuthoritative || cacheFingerprintMatches);
 	const dynamicFetcher = options.fetchDynamicModels;
@@ -407,12 +392,17 @@ export async function resolveProviderModels<TApi extends Api = Api, TModelsDevPa
 		cache?.fresh &&
 		hasAuthoritativeCache &&
 		cacheFingerprintMatches &&
-		!cacheHasUnresolvedHeaders &&
-		!incompatibleSeeds
+		!cacheHasUnresolvedHeaders
 	) {
 		const source: ModelResolutionSource = restoredCache.models.length > 0 ? "cache" : "bundled";
 		return {
-			models: collapseBuiltVariants(restoredCache.models),
+			models: collapseBuiltVariants(
+				withStaticRows(restoredCache.models, vendorRootSeeds, () =>
+					bundledHash === undefined
+						? cacheStaticModels
+						: (getBundledModelSlice(options.providerId) as readonly Model<TApi>[]),
+				),
+			),
 			stale: false,
 			source,
 			...(source === "cache" ? { updatedAt: cache.updatedAt } : {}),
@@ -464,7 +454,7 @@ export async function resolveProviderModels<TApi extends Api = Api, TModelsDevPa
 	const preparedCacheModels = remoteResolutionComplete
 		? []
 		: prepareCacheModelsForStaticMismatch(
-				usableCachedModels,
+				vendorRootSeeds ? usableCachedModels.filter(model => !vendorRootSeeds.has(model.id)) : usableCachedModels,
 				staticModels,
 				cacheFingerprintMatches,
 				options.dropCachedModelIdsOnStaticMismatch,
@@ -512,19 +502,12 @@ export async function resolveProviderModels<TApi extends Api = Api, TModelsDevPa
 				fetchedDynamicModels ?? undefined,
 				true,
 			);
-	// A listed-only row (a seed at a redirected endpoint) stays only when this cycle's listing,
-	// or with no successful fetch the cache, holds it; a static or shared-catalog row does not.
-	const offeredModels = withoutUnlistedModels(
-		mergedModels,
-		dynamicFetchSucceeded ? dynamicModels : preparedCacheModels,
-		options.listedOnlyModelIds,
-	);
 	const models = collapseBuiltVariants(
 		authoritativeDynamicFetchSucceeded
-			? retainModelIds(offeredModels, dynamicModels, options.dynamicKindsAuthoritative)
+			? retainModelIds(mergedModels, dynamicModels, options.dynamicKindsAuthoritative)
 			: retainedRoster
-				? retainModelIds(offeredModels, usableCachedModels, options.dynamicKindsAuthoritative)
-				: offeredModels,
+				? retainModelIds(mergedModels, usableCachedModels, options.dynamicKindsAuthoritative)
+				: mergedModels,
 	);
 	const resolutionAuthoritative = !hasRemoteFetcher || remoteResolutionComplete || shouldUseFreshCacheAsAuthoritative;
 	const remoteUpdatedAt = anyRemoteFetchSucceeded ? now() : undefined;
@@ -578,17 +561,14 @@ export async function resolveProviderModels<TApi extends Api = Api, TModelsDevPa
 						options.restoreCachedHeaders,
 					)
 				: restoredCache;
-			const latestIncompatibleSeeds = incompatibleSeedIds(
-				options.providerId,
-				options.listedOnlyModelIds,
-				(latestCache ?? cache)?.staticFingerprint,
-			);
 			const latestUsableCacheModels = latestRestoredCache.models.filter(
-				model => !latestRestoredCache.unresolvedModelIds.has(model.id) && !latestIncompatibleSeeds?.has(model.id),
+				model => !latestRestoredCache.unresolvedModelIds.has(model.id),
 			);
 			const retainsLatestRoster = isAuthoritativeDynamicCache && latestUsableCacheModels.length > 0;
 			const preparedLatestCacheModels = prepareCacheModelsForStaticMismatch(
-				latestUsableCacheModels,
+				vendorRootSeeds
+					? latestUsableCacheModels.filter(model => !vendorRootSeeds.has(model.id))
+					: latestUsableCacheModels,
 				staticModels,
 				cacheFingerprintMatches,
 				options.dropCachedModelIdsOnStaticMismatch,
@@ -605,15 +585,10 @@ export async function resolveProviderModels<TApi extends Api = Api, TModelsDevPa
 				modelsDevModels,
 				mergeAuthority,
 			);
-			const offeredFallbackModels = withoutUnlistedModels(
-				mergedFallbackModels,
-				preparedLatestCacheModels,
-				options.listedOnlyModelIds,
-			);
 			const fallbackSnapshotModels = collapseBuiltVariants(
 				retainsLatestRoster
-					? retainModelIds(offeredFallbackModels, latestUsableCacheModels, options.dynamicKindsAuthoritative)
-					: offeredFallbackModels,
+					? retainModelIds(mergedFallbackModels, latestUsableCacheModels, options.dynamicKindsAuthoritative)
+					: mergedFallbackModels,
 			);
 			if (
 				latestRestoredCache.unresolvedModelIds.size === 0 &&
@@ -876,82 +851,21 @@ function retainModelIds<TApi extends Api>(
 }
 
 /**
- * `models` without each row `listedOnlyIds` names that `listedModels`, the endpoint's
- * listing or the cached snapshot of one, does not hold.
+ * `models` with the row of each id in `ids` taken from `staticModels`, or left out where it has
+ * none. `staticModels` is read only when `models` holds such a row.
  */
-function withoutUnlistedModels<TApi extends Api>(
+function withStaticRows<TApi extends Api>(
 	models: readonly Model<TApi>[],
-	listedModels: readonly Model<TApi>[],
-	listedOnlyIds: ReadonlySet<string> | undefined,
+	ids: ReadonlySet<string> | undefined,
+	staticModels: () => readonly Model<TApi>[],
 ): readonly Model<TApi>[] {
-	if (!listedOnlyIds?.size || models.length === 0) return models;
-	const listedIds = new Set(listedModels.map(model => model.id));
-	return models.filter(model => !listedOnlyIds.has(model.id) || listedIds.has(model.id));
-}
-
-const LISTED_MODEL_CACHE_TAG = ":listed:";
-
-/** The listing tag's prefix for these seeds, the list whose indices a scoped tag counts. */
-function seedListingTagPrefix(seeds: readonly ModelSpec<Api>[]): string {
-	return `${LISTED_MODEL_CACHE_TAG}${Bun.hash(seeds.map(seed => seed.id).join("\0")).toString(36)}`;
-}
-
-/**
- * The cache tag of a snapshot written under the listing gate, at an endpoint redirected away from
- * the provider's own (where `required` is defined, also when empty). It records the seeds whose
- * requests went to that endpoint, so that its listing gated them: every seed, or the indices of
- * those an API-scoped override sent there. An untagged snapshot predates the gate.
- */
-export function listedModelCacheTag(provider: string, required: ReadonlySet<string> | undefined): string {
-	if (!required) return "";
-	const seeds = seedModels(provider);
-	const prefix = seedListingTagPrefix(seeds);
-	if (seeds.every(seed => required.has(seed.id))) return prefix;
-	const sent = seeds.flatMap((seed, index) => (required.has(seed.id) ? [index.toString(36)] : []));
-	return `${prefix}:${sent.join(".")}`;
-}
-
-/** `fingerprint` without its listing tag: the static catalog and merge policy it was written against. */
-export function withoutListedModelCacheTag(fingerprint: string): string {
-	const at = fingerprint.indexOf(LISTED_MODEL_CACHE_TAG);
-	return at < 0 ? fingerprint : fingerprint.slice(0, at);
-}
-
-/** The seeds a snapshot's listing tag records as sent to its endpoint; undefined without a record of these seeds. */
-function taggedSeedIds(seeds: readonly ModelSpec<Api>[], fingerprint: string): ReadonlySet<string> | undefined {
-	const prefix = seedListingTagPrefix(seeds);
-	const at = fingerprint.indexOf(LISTED_MODEL_CACHE_TAG);
-	if (at < 0 || !fingerprint.startsWith(prefix, at)) return undefined;
-	const indices = fingerprint.slice(at + prefix.length);
-	if (indices === "") return new Set(seeds.map(seed => seed.id));
-	if (!indices.startsWith(":")) return undefined;
-	const ids = new Set<string>();
-	if (indices === ":") return ids;
-	for (const index of indices.slice(1).split(".")) {
-		const seed = /^[0-9a-z]+$/.test(index) ? seeds[Number.parseInt(index, 36)] : undefined;
-		if (!seed) return undefined;
-		ids.add(seed.id);
-	}
-	return ids;
-}
-
-/**
- * The seeds whose cached rows prove nothing where their requests go now. A seed whose requests
- * still go where the snapshot's tag records keeps its row, also after an API-scope change. One
- * the change moved does not: a vendor row does not show that the endpoint lists the seed, and an
- * endpoint row does not show how the vendor serves it. A snapshot with no record of the current
- * seeds (untagged, or tagged for another seed list) proves no seed's listing.
- */
-export function incompatibleSeedIds(
-	provider: string,
-	required: ReadonlySet<string> | undefined,
-	fingerprint: string | undefined,
-): ReadonlySet<string> | undefined {
-	if (!required || fingerprint === undefined) return undefined;
-	const seeds = seedModels(provider);
-	const sent = taggedSeedIds(seeds, fingerprint);
-	const moved = seeds.filter(seed => !sent || sent.has(seed.id) !== required.has(seed.id));
-	return moved.length ? new Set(moved.map(seed => seed.id)) : undefined;
+	if (!ids?.size || !models.some(model => ids.has(model.id))) return models;
+	const staticRows = new Map(staticModels().map(model => [model.id, model]));
+	return models.flatMap(model => {
+		if (!ids.has(model.id)) return [model];
+		const row = staticRows.get(model.id);
+		return row ? [row] : [];
+	});
 }
 
 const MODEL_CACHE_FINGERPRINT_VERSION = `merge-v5:${VERSION}`;

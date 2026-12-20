@@ -223,7 +223,6 @@ describe("Command Code provider support", () => {
 			"deepseek/deepseek-v4-flash",
 		]);
 
-		// A proxy serves the seed only when it lists it, rebased onto the configured base.
 		const proxied = await discoverAll(
 			["deepseek/deepseek-v4-flash", { id: "typesafe/jev", context_length: 32_000 }],
 			{
@@ -234,12 +233,6 @@ describe("Command Code provider support", () => {
 		const jevRows = proxied.models.filter(model => model.id === "typesafe/jev");
 		expect(jevRows).toHaveLength(1);
 		expect(jevRows[0]).toMatchObject({ api: "typesafe", kind: "judge", baseUrl: "https://proxy.example/provider" });
-		const userKey = "user_test";
-		const unlisted = await discoverAll(["deepseek/deepseek-v4-flash"], {
-			apiKey: userKey,
-			baseUrl: "https://proxy.example/provider/v1",
-		});
-		expect(unlisted.models.map(model => model.id)).toEqual(["deepseek/deepseek-v4-flash"]);
 	});
 
 	test("returns null from a failed discovery instead of the jev seed alone", async () => {

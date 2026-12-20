@@ -26,12 +26,10 @@ import {
 import { ollamaCloudModelManagerOptions } from "@oh-my-pi/pi-catalog/provider-models/ollama";
 import {
 	aimlApiModelManagerOptions,
-	commandCodeModelManagerOptions,
 	fireworksModelManagerOptions,
 	gmiCloudModelManagerOptions,
 	litellmModelManagerOptions,
 	nanoGptModelManagerOptions,
-	opencodeZenModelManagerOptions,
 	openaiModelManagerOptions,
 	yoloAutoModelManagerOptions,
 } from "@oh-my-pi/pi-catalog/provider-models/openai-compat";
@@ -404,61 +402,4 @@ describe("a bundled reference from another provider lends no wire ids", () => {
 			}).toEqual({ wire: listed, routes: undefined, reasoning: true, efforts: FIVE_EFFORTS });
 		},
 	);
-});
-
-describe("an authored seed row at a redirected endpoint is offered only when listed", () => {
-	const commandcode = (baseUrl: string | undefined, fetch: FetchImpl) =>
-		commandCodeModelManagerOptions({ baseUrl, fetch }).fetchDynamicModels?.() ?? Promise.resolve(undefined);
-	const opencodeZen = (baseUrl: string | undefined, fetch: FetchImpl) =>
-		opencodeZenModelManagerOptions({ apiKey: "k", baseUrl, fetch }).fetchDynamicModels?.() ??
-		Promise.resolve(undefined);
-	/** Each offered row's id and the id it is sent under. */
-	const wires = async (
-		discover: (baseUrl: string | undefined, fetch: FetchImpl) => Promise<readonly ModelSpec[] | null | undefined>,
-		baseUrl: string | undefined,
-		listing: readonly string[],
-	): Promise<Record<string, string | undefined>> => {
-		const fetch: FetchImpl = async () => Response.json({ data: listing.map(id => ({ id })) });
-		const rows = (await discover(baseUrl, fetch)) ?? [];
-		return Object.fromEntries(rows.map(row => [row.id, row.requestModelId ?? row.id]));
-	};
-
-	test.each([
-		{
-			name: "Command Code's typesafe/jev, unlisted",
-			discover: commandcode,
-			listing: ["glm-5"],
-			expected: { "glm-5": "glm-5" },
-		},
-		{
-			name: "OpenCode Zen's jev-1.13, listed bare",
-			discover: opencodeZen,
-			listing: ["glm-5", "jev-1.13"],
-			expected: { "glm-5": "glm-5", "jev-1.13": "jev-1.13" },
-		},
-		{
-			name: "OpenCode Zen's jev-1.13, listed under the provider's prefix",
-			discover: opencodeZen,
-			listing: ["opencode-zen/jev-1.13"],
-			expected: { "jev-1.13": "opencode-zen/jev-1.13" },
-		},
-	])("$name", async ({ discover, listing, expected }) => {
-		expect(await wires(discover, "https://gateway.example", listing)).toEqual(expected);
-	});
-
-	test("every seed stays offered at the provider's own endpoint, listed or not", async () => {
-		// Control: the vendor serves its seeds whether its `/models` lists them or not.
-		expect(await wires(commandcode, undefined, ["glm-5"])).toEqual({
-			"glm-5": "glm-5",
-			"typesafe/jev": "typesafe/jev",
-		});
-		expect(await wires(opencodeZen, undefined, ["glm-5"])).toEqual({
-			"glm-5": "glm-5",
-			"jev-1.13": "jev-1.13",
-			"jev-1.13-free": "jev-1.13-free",
-			"jev-1.14": "jev-1.14",
-			"gemini-decision-1": "gemini-decision-1",
-			"gpt-6-luna-decision": "gpt-6-luna-decision",
-		});
-	});
 });
