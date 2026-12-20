@@ -47,7 +47,8 @@ use webrtc::{
 	},
 	peer_connection::{
 		MediaEngine, PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler,
-		RTCPeerConnectionState, RTCSessionDescription, Registry, register_default_interceptors,
+		RTCConfigurationBuilder, RTCIceGatheringState, RTCIceServer, RTCPeerConnectionState,
+		RTCSessionDescription, Registry, register_default_interceptors,
 	},
 	rtp_transceiver::RtpSender,
 };
@@ -585,14 +586,31 @@ impl LivePeerCore {
 		let registry = register_default_interceptors(Registry::new(), &mut media_engine)
 			.map_err(|error| format!("Failed to configure live WebRTC interceptors: {error}"))?;
 		let (input_tx, input_rx) = flume::unbounded();
+		let gathering_complete = Arc::new(AtomicBool::new(false));
 		let events = PeerEvents {
 			core:     Arc::downgrade(self),
 			input_tx: input_tx.clone(),
 			output:   Mutex::new(Some(OutputSink { playback: playback_tx, dump: decoded_dump })),
 			state:    Arc::new(Mutex::new(RTCPeerConnectionState::New)),
+			gathering_complete: Arc::clone(&gathering_complete),
 			stats:    Arc::clone(&self.stats),
 		};
+		// Without ICE servers the peer only gathers host candidates. STUN
+		// discovers a public mapping for those candidates, but does not
+		// guarantee a usable direct path (firewalls and symmetric NAT can
+		// still block it); TURN would be needed for those cases.
 		let build = PeerConnectionBuilder::new()
+			.with_configuration(
+				RTCConfigurationBuilder::default()
+					.with_ice_servers(vec![RTCIceServer {
+						urls: vec![
+							"stun:stun.l.google.com:19302".to_owned(),
+							"stun:stun1.l.google.com:3478".to_owned(),
+						],
+						..Default::default()
+					}])
+					.build(),
+			)
 			.with_media_engine(media_engine)
 			.with_interceptor_registry(registry)
 			.with_handler(Arc::new(events))
@@ -655,11 +673,25 @@ impl LivePeerCore {
 				return Err(format!("Failed to create the live SDP offer: {error}"));
 			},
 		};
-		let sdp = offer.sdp.clone();
 		if let Err(error) = peer.set_local_description(offer).await {
 			let _ = peer.close().await;
 			return Err(format!("Failed to install the live SDP offer: {error}"));
 		}
+		// The signaling exchange is one-shot: candidates gathered after
+		// `set_local_description` would never be sent, so wait for ICE
+		// gathering to finish and return the local description, which
+		// carries the gathered candidates.
+		if let Err(error) =
+			self.wait_for_ice_gathering(Arc::clone(&gathering_complete)).await
+		{
+			let _ = peer.close().await;
+			return Err(error);
+		}
+		let Some(gathered) = peer.local_description().await else {
+			let _ = peer.close().await;
+			return Err("Failed to read the live SDP offer after ICE gathering".to_owned());
+		};
+		let sdp = gathered.sdp;
 		let microphone = match self.await_microphone(microphone).await {
 			Ok(microphone) => microphone,
 			Err(error) => {
@@ -720,6 +752,36 @@ impl LivePeerCore {
 		};
 		*resources_slot = Some(resources);
 		Ok(sdp)
+	}
+
+	/// Wait until the handler reports ICE gathering complete, bounded so a
+	/// peer that never finishes gathering cannot hang `create_offer`
+	/// forever, and interruptible by `close()`. The caller closes the peer
+	/// on error, since it is not yet in `self.resources`.
+	///
+	/// The bound must cover a silent STUN transaction: rtc-stun retries
+	/// with waits of (attempt + 1) × 300 ms over 7 attempts (about 10.8 s),
+	/// plus the 5 s DNS resolution budget and scheduling margin.
+	async fn wait_for_ice_gathering(
+		&self,
+		gathering_complete: Arc<AtomicBool>,
+	) -> VoiceResult<()> {
+		// Check the flag first: the driver may already have reported
+		// `Complete` before this wait starts. Then poll on a 50 ms tick
+		// until the flag, close, or deadline wins.
+		let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+		loop {
+			if gathering_complete.load(Ordering::Acquire) {
+				return Ok(());
+			}
+			if self.closing.load(Ordering::Acquire) {
+				return Err("Native live WebRTC peer was closed while starting".to_owned());
+			}
+			if tokio::time::Instant::now() >= deadline {
+				return Err("Timed out waiting for ICE candidate gathering".to_owned());
+			}
+			tokio::time::sleep(Duration::from_millis(50)).await;
+		}
 	}
 
 	/// Wait for the microphone to open, giving up when the peer closes.
@@ -880,11 +942,21 @@ struct PeerEvents {
 	output:   Mutex<Option<OutputSink>>,
 	/// Latest connection state, re-checked after the disconnect grace period.
 	state:    Arc<Mutex<RTCPeerConnectionState>>,
+	/// Set when ICE gathering reaches `Complete`, so `create_offer` can
+	/// return the gathered local description instead of the pre-gathering
+	/// offer. Tracks the initial gathering cycle only.
+	gathering_complete: Arc<AtomicBool>,
 	stats:    Arc<LiveStatsShared>,
 }
 
 #[async_trait::async_trait]
 impl PeerConnectionEventHandler for PeerEvents {
+	async fn on_ice_gathering_state_change(&self, state: RTCIceGatheringState) {
+		if state == RTCIceGatheringState::Complete {
+			self.gathering_complete.store(true, Ordering::Release);
+		}
+	}
+
 	async fn on_connection_state_change(&self, state: RTCPeerConnectionState) {
 		*self.state.lock() = state;
 		let Some(core) = self.core.upgrade() else {
