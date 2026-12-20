@@ -16,6 +16,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/extensibility/legacy-pi-coding-agent-shim";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import { LeftoverProcessTracker } from "@oh-my-pi/pi-coding-agent/session/leftover-processes";
 import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { $which, TempDir } from "@oh-my-pi/pi-utils";
@@ -503,6 +504,35 @@ describe("AgentSession bash session ownership", () => {
 		const oldSession = await openSession(oldSessionFile);
 		expect(await Bun.file((await oldSession.getArtifactPath(artifactId))!).text()).toBe(`${head}tail`);
 		expect(await session.sessionManager.getArtifactPath(artifactId)).toBeNull();
+	});
+
+	it("keeps a fork's copied spill ids for spills that commands started mid-fork claim", async () => {
+		await createSeededSession();
+		const earlier = "earlier\n".repeat(8_000);
+		const later = "later\n".repeat(10_000);
+		await Bun.write(path.join(tempDir.path(), "earlier.txt"), earlier);
+		await Bun.write(path.join(tempDir.path(), "later.txt"), later);
+		const { artifactId: earlierId } = await session.executeBash("cat earlier.txt");
+		if (!earlierId) throw new Error("Truncated bash result has no artifact ID");
+
+		// Session-end reaping runs after the fork adopts the new session and before it copies the spills.
+		let laterRun: Promise<bashExecutor.BashResult> | undefined;
+		vi.spyOn(LeftoverProcessTracker.prototype, "reap").mockImplementation(async () => {
+			const spilling = Promise.withResolvers<void>();
+			let streamed = 0;
+			laterRun = session.executeBash("cat later.txt", chunk => {
+				streamed += chunk.length;
+				if (streamed >= later.length) spilling.resolve();
+			});
+			await spilling.promise;
+		});
+		expect(await session.fork()).toBe(true);
+		const { artifactId: laterId } = await laterRun!;
+		if (!laterId) throw new Error("Truncated bash result has no artifact ID");
+
+		expect(laterId).not.toBe(earlierId);
+		expect(await Bun.file((await session.sessionManager.getArtifactPath(earlierId))!).text()).toBe(earlier);
+		expect(await Bun.file((await session.sessionManager.getArtifactPath(laterId))!).text()).toBe(later);
 	});
 
 	it("reports a spill it could not open instead of dropping the output silently", async () => {

@@ -76,8 +76,9 @@ export class BashRunner {
 	#sessionTarget: BashSessionTarget;
 	/** Spill files running commands are still writing. */
 	#openSpills = new Set<string>();
+	/** Spill claims admitted before a pause; a fork copy waits them out. */
 	#spillClaims = new Set<Promise<unknown>>();
-	#spillGate: Promise<void> | undefined;
+	#spillPause: Promise<void> | undefined;
 
 	constructor(host: BashRunnerHost) {
 		this.#host = host;
@@ -309,17 +310,20 @@ export class BashRunner {
 		}
 	}
 
-	/** Runs `copy` once no spill claim is in flight, with the spills running commands are still writing. */
-	async withSpillsSettled(copy: (openSpills: ReadonlySet<string>) => Promise<void>): Promise<void> {
-		const gate = Promise.withResolvers<void>();
-		this.#spillGate = gate.promise;
-		try {
-			await Promise.allSettled(this.#spillClaims);
-			await copy(this.#openSpills);
-		} finally {
-			this.#spillGate = undefined;
-			gate.resolve();
-		}
+	/** Holds new spill claims until the returned resume runs, so a fork's artifact copy never races one. */
+	pauseSpillClaims(): () => void {
+		const pause = Promise.withResolvers<void>();
+		this.#spillPause = pause.promise;
+		return () => {
+			this.#spillPause = undefined;
+			pause.resolve();
+		};
+	}
+
+	/** Spills running commands are still writing, once every claim admitted before the pause has settled. */
+	async settledOpenSpills(): Promise<ReadonlySet<string>> {
+		await Promise.allSettled(this.#spillClaims);
+		return this.#openSpills;
 	}
 
 	/** The session that records the command's result, even after a fork or switch. */
@@ -328,9 +332,9 @@ export class BashRunner {
 	}
 
 	/** Claims an overflow log in the session that records the result; a failed claim reaches the sink. */
-	#claimSpill(target: BashSessionTarget, spills: string[]): Promise<{ id?: string; path?: string }> {
+	async #claimSpill(target: BashSessionTarget, spills: string[]): Promise<{ id?: string; path?: string }> {
+		while (this.#spillPause) await this.#spillPause;
 		const claim = (async () => {
-			while (this.#spillGate) await this.#spillGate;
 			const manager = await this.#targetManager(target);
 			if (!manager) return {};
 			const spill = await manager.allocateArtifactPath();
@@ -343,7 +347,7 @@ export class BashRunner {
 		const settle = () => this.#spillClaims.delete(claim);
 		this.#spillClaims.add(claim);
 		claim.then(settle, settle);
-		return claim;
+		return await claim;
 	}
 
 	async #saveOriginalArtifact(target: BashSessionTarget, originalText: string): Promise<string | undefined> {
