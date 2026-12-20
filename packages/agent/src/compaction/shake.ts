@@ -953,15 +953,18 @@ function slotKey(entryIndex: number, blockIndex: number): string {
  *
  * When `config.targetTokens` is set, escalates in ascending relevance order and
  * stops the instant estimated context `<= config.targetTokens`:
- * - Stage 1: Dead-weight elision (`useless`, `superseded` file reads).
+ * - Stage 1: Dead-weight elision (`useless`, `superseded` file reads), then
+ *   thinking, whatever its relevance score: it cannot be compacted, and the
+ *   turn's visible reply and tool calls already carry its outcome, so stale
+ *   reasoning never costs the working set its files.
  * - Stage 2a → 3a: Low-relevance (`score < 0.55`) tool results and blocks
  *   compacted then elided.
  * - Stage 3.5a: Low-relevance paired `(toolCall, toolResult)` exchanges
  *   collapsed atomically so placeholder framing never starves relevant turns.
  * - Stage 2b → 3b → 3.5b: Only if still over budget, compact/elide/collapse
  *   high-relevance regions in ascending score order.
- * - Stage 4: Older long prose and soft protect-tail trimming (still preserving
- *   the newest user message and latest assistant reply).
+ * - Stage 4: Older long prose and soft protect-tail trimming (tail thinking
+ *   first; still preserving the newest user message and latest assistant reply).
  *
  * When `config.targetTokens` is unset:
  * - If `config.compactStage === false` (e.g. overflow rescue), elides all
@@ -1192,14 +1195,21 @@ export function planProgressiveShake(
 			(!region.inProtectTail || (region.kind === "toolResult" && region.useless && !region.isError)),
 	);
 	const deadWeight = contentRegionsOutsideTail.filter(isDeadWeight).sort(byShedOrder);
-	const regular = contentRegionsOutsideTail.filter(region => !isDeadWeight(region)).sort(byShedOrder);
+	const thinking = contentRegionsOutsideTail.filter(region => region.kind === "thinking").sort(byShedOrder);
+	const regular = contentRegionsOutsideTail
+		.filter(region => region.kind !== "thinking" && !isDeadWeight(region))
+		.sort(byShedOrder);
 	const exchangesOutsideTail = candidates
 		.filter((region): region is ToolExchangeCollapseRegion => region.kind === "toolExchange" && !region.inProtectTail)
 		.sort(byShedOrder);
 
 	if (targetTokens !== undefined) {
-		// Stage 1: Dead weight (always shed first).
+		// Stage 1: Dead weight (always shed first), then thinking before any working-set region.
 		for (const region of deadWeight) applyElide(region, 1);
+		for (const region of thinking) {
+			if (currentTokens <= targetTokens) break;
+			applyElide(region, 1);
+		}
 
 		const lowRel = regular.filter(region => scoreOf(region) < HIGH_RELEVANCE_THRESHOLD);
 		const highRel = regular.filter(region => scoreOf(region) >= HIGH_RELEVANCE_THRESHOLD).sort(byHighRelDensity);
@@ -1288,6 +1298,10 @@ export function planProgressiveShake(
 						!decisions.has(region),
 				)
 				.sort(byShedOrder);
+			for (const region of tailCandidates) {
+				if (currentTokens <= targetTokens) break;
+				if (region.kind === "thinking") applyElide(region, 4);
+			}
 			if (allowCompactStage) {
 				for (const region of tailCandidates) {
 					if (currentTokens <= targetTokens) break;
@@ -1315,18 +1329,14 @@ export function planProgressiveShake(
 	} else {
 		// Unbudgeted `/shake elide` or rescue pass.
 		for (const region of deadWeight) applyElide(region, 1);
+		// Thinking cannot be compacted, so it is always elided and the kept share ranks only the rest.
+		for (const region of thinking) applyElide(region, 3);
 		if (!allowCompactStage) {
 			for (const region of regular) applyElide(region, 3);
 		} else {
-			// Thinking cannot be compacted, so it is always elided and the kept share ranks only the rest.
 			// Oversized-input exchanges rank alongside: the shed share collapses them, the kept share
 			// leaves them verbatim (a call's arguments are never compacted).
-			const ranked: ShakeRegion[] = [...exchangesOutsideTail];
-			for (const region of regular) {
-				if (region.kind === "thinking") applyElide(region, 3);
-				else ranked.push(region);
-			}
-			ranked.sort(byShedOrder);
+			const ranked: ShakeRegion[] = [...exchangesOutsideTail, ...regular].sort(byShedOrder);
 			const keepCompactCount =
 				ranked.length >= 3 ? Math.max(1, Math.round(ranked.length * UNBUDGETED_COMPACT_TOP_FRACTION)) : 0;
 			const elideCount = Math.max(0, ranked.length - keepCompactCount);
