@@ -8,10 +8,15 @@ import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { parseArgs } from "@oh-my-pi/pi-coding-agent/cli/args";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { buildSessionOptions } from "@oh-my-pi/pi-coding-agent/main";
-import { createAgentSession, type ExtensionFactory } from "@oh-my-pi/pi-coding-agent/sdk";
+import { clearOmpExtensionCliRoots } from "@oh-my-pi/pi-coding-agent/discovery/omp-extension-roots";
+import { buildSessionOptions, runRootCommand } from "@oh-my-pi/pi-coding-agent/main";
+import {
+	type CreateAgentSessionResult,
+	createAgentSession,
+	type ExtensionFactory,
+} from "@oh-my-pi/pi-coding-agent/sdk";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { Snowflake, TempDir } from "@oh-my-pi/pi-utils";
+import { __resetDirsFromEnvForTests, postmortem, Snowflake, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 import { mockSchedulerWaitWithClock } from "./helpers/mock-scheduler-clock";
 
@@ -31,6 +36,15 @@ const providerCredentialEnv = new Set<string>([
 	]),
 	...listProvidersWithEnvKey().flatMap(provider => getEnvApiKeyName(provider) ?? []),
 ]);
+
+/** A `process.exit` the test stops at, with its code. */
+class ProcessExit extends Error {
+	readonly code: number;
+	constructor(code: number) {
+		super(`process.exit(${code})`);
+		this.code = code;
+	}
+}
 
 // `--model review`, where every model of `review` is on a provider that `disabledProviders` turns off, never starts on
 // another provider's model, and never sends a request to the disabled provider. The provider comes from models.yml
@@ -198,6 +212,102 @@ describe("--model naming a role whose provider is disabled", () => {
 		}
 	}
 
+	/**
+	 * `omp -p hi --model review` through `runRootCommand`, with `review = <review>`, `chains` as
+	 * `retry.fallbackChains`, anthropic keyed and openai not, and `litprov` from the agent dir's models.yml, turned off.
+	 * The run's exit code (`process.exit`, or `postmortem.quit` after the answer), its stderr and stdout, the model each
+	 * session it created started on (none where the launch exited first), and each request the session sent; every
+	 * request answers "ok".
+	 */
+	async function printLaunch(setup: { review: string; chains: Record<string, string[]> }) {
+		const name = `print-${Snowflake.next()}`;
+		const agentDir = tempDir.join(name);
+		await fs.mkdir(agentDir, { recursive: true });
+		await Bun.write(tempDir.join(name, "models.yml"), Bun.YAML.stringify({ providers: { litprov: provider } }));
+		const savedAgentDir = process.env.PI_CODING_AGENT_DIR;
+		setAgentDir(agentDir);
+		const auth = createInMemoryAuthStorage();
+		auth.keys.setRuntime("anthropic", "test-key");
+		const raw = ["-p", "hi", "--model", "review"];
+		const parsed = parseArgs(raw);
+		// Keep startup in memory and small: no session file, extensions, skills, rules, tools or LSP.
+		Object.assign(parsed, {
+			noSession: true,
+			noExtensions: true,
+			noSkills: true,
+			noRules: true,
+			noTools: true,
+			noLsp: true,
+		});
+		const stderr: string[] = [];
+		const stdout: string[] = [];
+		const requests: string[] = [];
+		const sessions: CreateAgentSessionResult["session"][] = [];
+		const started: (string | null)[] = [];
+		let code: number | undefined;
+		vi.spyOn(process.stderr, "write").mockImplementation(chunk => {
+			stderr.push(String(chunk));
+			return true;
+		});
+		vi.spyOn(process.stdout, "write").mockImplementation(((chunk: unknown, ...rest: unknown[]) => {
+			stdout.push(String(chunk));
+			const done = rest.find(arg => typeof arg === "function") as ((error?: Error | null) => void) | undefined;
+			done?.();
+			return true;
+		}) as typeof process.stdout.write);
+		vi.spyOn(process, "exit").mockImplementation((exitCode?: number | string | null) => {
+			throw new ProcessExit(Number(exitCode ?? 0));
+		});
+		vi.spyOn(postmortem, "quit").mockImplementation(async exitCode => {
+			code = exitCode ?? 0;
+		});
+		vi.spyOn(ModelRegistry.prototype, "refreshInBackground").mockImplementation(() => {});
+		try {
+			await runRootCommand(parsed, raw, {
+				discoverAuthStorage: async () => auth,
+				settings: Settings.isolated({
+					"marketplace.autoUpdate": "off",
+					modelRoles: { review: setup.review },
+					"retry.fallbackChains": setup.chains,
+					disabledProviders: ["litprov"],
+				}),
+				createAgentSession: async (options = {}) => {
+					const result = await createAgentSession({
+						...options,
+						disableExtensionDiscovery: true,
+						skills: [],
+						contextFiles: [],
+						enableMCP: false,
+						enableLsp: false,
+						skipPythonPreflight: true,
+					});
+					sessions.push(result.session);
+					const startModel = result.session.model;
+					started.push(startModel ? `${startModel.provider}/${startModel.id}` : null);
+					const mock = createMockModel();
+					result.session.agent.streamFn = (model, context, streamOptions) => {
+						requests.push(`${model.provider}/${model.id}`);
+						mock.push({ content: ["ok"] });
+						return mock.stream(model, context, streamOptions);
+					};
+					return result;
+				},
+			});
+		} catch (thrown) {
+			if (!(thrown instanceof ProcessExit)) throw thrown;
+			code = thrown.code;
+		} finally {
+			vi.restoreAllMocks();
+			for (const session of sessions) await session.dispose().catch(() => undefined);
+			clearOmpExtensionCliRoots();
+			auth.close();
+			if (savedAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+			else process.env.PI_CODING_AGENT_DIR = savedAgentDir;
+			__resetDirsFromEnvForTests();
+		}
+		return { code, stderr: stderr.join(""), stdout: stdout.join(""), started, requests };
+	}
+
 	const refusal = (selector: string) =>
 		`Provider "litprov" is disabled. Remove "litprov" from disabledProviders to use "${selector}".`;
 	const served = (entry: string, chainKey: string, selector = "review") =>
@@ -301,6 +411,29 @@ describe("--model naming a role whose provider is disabled", () => {
 				chains: { review: ["litprov/lit-router", gpt4o] },
 			}),
 		).toEqual(refused);
+	});
+
+	// Non-interactive: `-p` with the same role. The launch defers it, as its chain names an enabled provider; the session
+	// starts with no model, and the run exits 1 with the refusal on stderr, without a request or an answer.
+	test("-p, a chain whose enabled entry has no key: exits 1 with the refusal, without a request", async () => {
+		expect(await printLaunch({ review: "lit-router", chains: { review: ["litprov/lit-router", gpt4o] } })).toEqual({
+			code: 1,
+			stderr: expect.stringContaining(refusal("review")),
+			stdout: "",
+			started: [null],
+			requests: [],
+		});
+	});
+
+	// Control: the same `-p` launch with a usable chain answers on the chain's entry, and stderr carries its notice.
+	test("-p, with a usable chain: answers on the chain's entry (control)", async () => {
+		expect(await printLaunch({ review: "lit-router", chains: { review: [sonnet], default: [sonnet] } })).toEqual({
+			code: 0,
+			stderr: expect.stringContaining(served(sonnet, "review")),
+			stdout: expect.stringContaining("ok"),
+			started: [sonnet],
+			requests: [sonnet],
+		});
 	});
 
 	// Control: a direct pin of the disabled model is refused whatever its chain says, as before: the models.yml case
