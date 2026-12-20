@@ -83,6 +83,7 @@ test("Tokenlane preserves inherited tiers for missing or pass-through efforts bu
 		{ ...chat, id: "moonshotai/kimi-k3.1-pro", reasoning: { supported_efforts: [] } },
 		{ ...chat, id: "moonshotai/kimi-k3", reasoning: { mandatory: true } },
 		{ ...chat, id: "openai/gpt-oss-120b", reasoning: { supported_efforts: null, default_effort: "low" } },
+		{ ...chat, id: "openai/gpt-oss-20b", reasoning: { supported_efforts: null } },
 		{ ...chat, id: "org/optional", reasoning: { supported_efforts: ["low", "high"], default_enabled: false } },
 	]);
 	await withTempDir(async dir => {
@@ -99,6 +100,10 @@ test("Tokenlane preserves inherited tiers for missing or pass-through efforts bu
 				efforts: [Effort.Low, Effort.Medium, Effort.High],
 				defaultLevel: Effort.Low,
 			});
+			// A synthetic Low default would override the user's High or Off setting on session start.
+			const inherited = byId.get("openai/gpt-oss-20b")?.thinking;
+			expect(inherited?.efforts).toEqual([Effort.Low, Effort.Medium, Effort.High]);
+			expect(inherited?.defaultLevel).toBeUndefined();
 			expect(byId.get("org/optional")?.thinking?.defaultOff).toBe(true);
 		}
 	});

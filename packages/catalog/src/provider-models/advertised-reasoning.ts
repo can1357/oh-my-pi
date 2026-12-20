@@ -64,18 +64,21 @@ export function withAdvertisedEfforts(
 	// `fillExplicitThinking` from backfilling an excluded level.
 	const inheritedDefault = spec.thinking?.defaultLevel ?? resolveModelPolicy(spec).thinking?.defaultLevel;
 	const preferredDefault = advertised.defaultLevel ?? inheritedDefault;
-	const defaultLevel =
-		preferredDefault !== undefined && advertised.efforts.includes(preferredDefault)
-			? preferredDefault
-			: advertised.efforts[0];
 	// The alias map and the thinking-off lock are wire facts of this row too.
 	const thinking: ThinkingConfig = {
 		mode: "effort",
 		efforts: advertised.efforts,
-		...(advertised.defaultOff && !advertised.requiresEffort ? { defaultOff: true } : { defaultLevel }),
 		...(advertised.effortMap !== undefined ? { effortMap: advertised.effortMap } : {}),
 		...(advertised.requiresEffort !== undefined ? { requiresEffort: advertised.requiresEffort } : {}),
 	};
+	if (advertised.defaultOff && !advertised.requiresEffort) {
+		thinking.defaultOff = true;
+	} else if (preferredDefault !== undefined && advertised.efforts.includes(preferredDefault)) {
+		thinking.defaultLevel = preferredDefault;
+	} else if (preferredDefault !== undefined || advertised.wireLevels !== "inherited") {
+		// Only pick a tier for a new ladder or an excluded default. Otherwise keep the session setting.
+		thinking.defaultLevel = advertised.efforts[0];
+	}
 	if (isAnthropic) {
 		const mode = resolveModelPolicy({ ...spec, reasoning: true }).thinking?.mode ?? "budget";
 		return { ...spec, reasoning: true, thinking: { ...thinking, mode } };
