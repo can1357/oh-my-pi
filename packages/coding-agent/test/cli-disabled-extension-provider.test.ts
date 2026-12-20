@@ -112,7 +112,8 @@ describe("--model naming a role whose provider is disabled", () => {
 	 * `litprov` (with the literal id `lit-router:max` under `literalMax`) from models.yml or from an extension, turned
 	 * off where `disabled`; `altprov`, and `myrouter` with the flat id it names, from models.yml where asked. With
 	 * `spawn`, a task spawn of that model, whose parent runs on Sonnet, instead of the launch: the child session's
-	 * options are supplied directly, as the task executor builds them. The registry reads the session's settings, as a
+	 * options are supplied directly, as the task executor builds them. With `sdk`, an SDK caller's `modelPattern`
+	 * instead of the launch, and the session's config warnings too. The registry reads the session's settings, as a
 	 * real launch's does, unless `unbound`, as an SDK caller's registry built without them. The launch's exit and its
 	 * stderr, or whether the launch deferred, the session's model (with `level`, its thinking level, the default level
 	 * being `low`), its notice, and each request of one prompt over a mocked transport: a `litprov` model answers 429,
@@ -123,9 +124,10 @@ describe("--model naming a role whose provider is disabled", () => {
 		disabled: boolean;
 		review: string;
 		model?: string;
-		chains?: Record<string, string[]>;
+		chains?: Record<string, unknown[]>;
 		level?: boolean;
 		spawn?: string;
+		sdk?: string;
 		unbound?: boolean;
 		openaiKey?: boolean;
 		literalMax?: boolean;
@@ -184,16 +186,18 @@ describe("--model naming a role whose provider is disabled", () => {
 							sessionManager: SessionManager.inMemory(),
 						},
 					}
-				: await buildSessionOptions(
-						parseArgs(["--model", setup.model ?? "review"]),
-						[],
-						SessionManager.inMemory(),
-						registry,
-						settings,
-					).then(
-						options => ({ options }),
-						(error: unknown) => ({ exit: error instanceof Error ? error.message : String(error) }),
-					);
+				: setup.sdk
+					? { options: { modelPattern: setup.sdk, sessionManager: SessionManager.inMemory() } }
+					: await buildSessionOptions(
+							parseArgs(["--model", setup.model ?? "review"]),
+							[],
+							SessionManager.inMemory(),
+							registry,
+							settings,
+						).then(
+							options => ({ options }),
+							(error: unknown) => ({ exit: error instanceof Error ? error.message : String(error) }),
+						);
 			vi.restoreAllMocks();
 			if ("exit" in launched) return { exit: launched.exit, stderr: stderr.join("") };
 			if (setup.usage) {
@@ -245,6 +249,7 @@ describe("--model naming a role whose provider is disabled", () => {
 					...(notice === undefined ? {} : { notice }),
 					requests,
 					...(error === undefined ? {} : { error }),
+					...(setup.sdk ? { warnings: session.configWarnings } : {}),
 				};
 			} finally {
 				await session.dispose();
@@ -596,9 +601,9 @@ describe("--model naming a role whose provider is disabled", () => {
 	);
 
 	// The restore never reaches the recorded primary's disabled provider, whether the registry reads the session's
-	// settings or, as an SDK caller may build it, not: the guard reads the recorded primary before any lookup, so the
-	// lookup cannot rebind it to `myrouter`'s flat id `litprov/lit-router` either. The role names the model by its display
-	// name, so it is the disabled model, not `myrouter`'s, that the role resolves to.
+	// settings or, as an SDK caller may build it, not: the guard reads the recorded primary's provider before resolving a
+	// replacement model, so that resolution cannot rebind it to `myrouter`'s flat id `litprov/lit-router` either. The role
+	// names the model by its display name, so it is the disabled model, not `myrouter`'s, that the role resolves to.
 	test.each([
 		{ registry: "reads the session's settings", unbound: false },
 		{ registry: "does not read the session's settings", unbound: true },
@@ -726,6 +731,29 @@ describe("--model naming a role whose provider is disabled", () => {
 				startModel: sonnet,
 				notice: `${refusal(spawn).replace(/\.$/, "")}. Using parent model ${sonnet}`,
 				requests: [sonnet],
+			});
+		},
+	);
+
+	// A non-string entry in the role's chain is skipped, and the chain validation reports it, as on main; it does not
+	// stop the session from being created. An SDK caller's `@review` then starts on the chain's next entry.
+	test.each(["ext", "yml"] as const)(
+		"%s, SDK @review with a non-string chain entry: skipped and reported",
+		async source => {
+			expect(
+				await launch({
+					source,
+					disabled: true,
+					review: "lit-router",
+					sdk: "@review",
+					chains: { review: [null, sonnet] },
+				}),
+			).toEqual({
+				deferred: true,
+				startModel: sonnet,
+				notice: served(sonnet, "review", "@review"),
+				requests: [sonnet],
+				warnings: expect.arrayContaining(["Fallback chain for role 'review' contains a non-string selector."]),
 			});
 		},
 	);

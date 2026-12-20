@@ -788,6 +788,8 @@ export function resolveDisabledRoleStartupFallback(
 	const seen = new Set<string>([`${primary.provider}/${primary.id}:${primary.thinkingLevel ?? ""}`]);
 	const candidates: RetryFallbackSelector[] = [];
 	for (const entry of entries) {
+		// A non-string entry is skipped before any parsing; the chain validation reports it, as on main.
+		if (typeof entry !== "string") continue;
 		const parsed = parseRetryFallbackChainEntry(context, entry, primary);
 		if (!parsed) continue;
 		const provider = canonicalProvider(parsed.provider);

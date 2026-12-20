@@ -1636,9 +1636,10 @@ export async function buildSessionOptions(
 			});
 		if (resolved.warning) warn(resolved.warning);
 		// Deferring a disabled pin to post-extension resolution would let it through (#13079). A role whose every model
-		// is on a disabled provider is deferred only when its fallback chain has an entry on an enabled provider: the
-		// session's deferred selection starts on the first one with credentials and names the disabled provider, or
-		// starts with no model and the refusal. Nothing is sent to the disabled provider.
+		// is on a disabled provider is deferred only when its fallback chain has an entry on a provider that is not
+		// disabled (it may not be registered yet): the session's deferred selection starts on the first one it can start
+		// and names the disabled provider, or starts with no model and the refusal. Nothing is sent to the disabled
+		// provider.
 		if (resolved.disabledProvider !== undefined) {
 			const fallback = resolved.disabledRole
 				? resolveDisabledRoleStartupFallback(activeSettings, modelRegistry, resolved.disabledRole)

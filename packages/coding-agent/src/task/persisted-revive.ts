@@ -494,8 +494,8 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 			subagentEventBus: spec.subagentEventBus,
 			modelRegistry: spec.modelRegistry,
 			...(perCallModel ? { model: perCallModel, thinkingLevel: init.perCallThinkingLevel ?? undefined } : {}),
-			// A task's role on a disabled provider runs on its parent's model; its own chain serves only an explicit
-			// role selection, as at the spawn.
+			// A task's role on a disabled provider does not start on the role's chain, as at the spawn. The revive runs
+			// on the parent's model the spawn recorded; with none recorded it starts with no model, as on main.
 			...(persistedModelPattern
 				? { modelPattern: persistedModelPattern, modelPatternDisabledRoleChain: false }
 				: {}),

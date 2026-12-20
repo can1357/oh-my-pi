@@ -3168,9 +3168,10 @@ export class TurnRecovery {
 			return false;
 		}
 		if (this.isRetryFallbackSelectorSuppressed(originalSelector)) return false;
-		// A primary on a provider the session's settings disable is never restored, checked on the recorded primary
-		// before any lookup: a lookup could rebind it to another provider's flat id spelled the same way
-		// (`myrouter`'s `litprov/lit-router`). Nothing is sent to that provider until the user enables it again.
+		// A primary on a provider the session's settings disable is never restored, checked on the recorded primary's
+		// provider before resolving a replacement model: that resolution could rebind it to another provider's flat id
+		// spelled the same way (`myrouter`'s `litprov/lit-router`). Nothing is sent to that provider until the user
+		// enables it again.
 		if (disabledProviderIds(this.#host.settings).has(originalSelector.provider)) return false;
 
 		const resolvedPrimary = resolveModelOverride(

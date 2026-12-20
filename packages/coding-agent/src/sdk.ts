@@ -797,7 +797,7 @@ export interface CreateAgentSessionOptions {
 	/**
 	 * Whether a `modelPattern` that names a role whose every model is on a disabled provider may start on that role's
 	 * own fallback chain. On unless `false`: `--models` scope deferral passes `false`, so the scope stays closed, and so
-	 * do task spawns and their revives, which then run on the parent's model.
+	 * do task spawns and their revives, which then do not start on the role's chain.
 	 */
 	modelPatternDisabledRoleChain?: boolean;
 	/**
@@ -3867,16 +3867,17 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 						preferences: matchPreferences,
 					});
 					// Every model the selector names is on a disabled provider. main.ts refuses such a selector at launch
-					// unless it is a role whose chain has an entry on an enabled provider, but one reaches this point
-					// unrefused when its provider registers after the launch (an extension), or when no launch resolved it
-					// (an SDK caller's `modelPattern`, models.yml providers included). `resolveCliModel` has already tried
-					// every enabled match, so the selector itself names nothing more to try: read as a plain pattern, a
-					// role's bare name would substring-match another provider's id (`review` in a `…-preview-…` id). For an
-					// explicit role selection (`--model <role>`, or an SDK caller's role), the role's own chain serves in its
-					// place: entries on a disabled provider are dropped, and each entry matches only its own provider's
-					// models, so nothing is sent to a disabled provider. `--models` scope deferral and task spawns opt out
-					// (`modelPatternDisabledRoleChain: false`), as does a role with no usable entry: the notice below names
-					// the provider, and a task still runs on its parent's model (`modelPatternParentFallback`).
+					// unless it is a role whose chain has an entry on a provider that is not disabled, but one reaches this
+					// point unrefused when its provider registers after the launch (an extension), or when no launch
+					// resolved it (an SDK caller's `modelPattern`, models.yml providers included). `resolveCliModel` has
+					// already tried every match on a provider that is not disabled, so the selector itself names nothing
+					// more to try: read as a plain pattern, a role's bare name would substring-match another provider's id
+					// (`review` in a `…-preview-…` id). For an explicit role selection (`--model <role>`, or an SDK
+					// caller's role), the role's own chain serves in its place: entries on a disabled provider are dropped,
+					// and each entry matches only its own provider's models, so nothing is sent to a disabled provider.
+					// `--models` scope deferral, task spawns and their revives opt out (`modelPatternDisabledRoleChain:
+					// false`), as does a role with no usable entry: the notice below names the provider, and a task falls
+					// back to its parent's model when it has one (`modelPatternParentFallback`).
 					if (resolved.disabledProvider !== undefined) {
 						const refusal = resolved.error ?? `Provider "${resolved.disabledProvider}" is disabled.`;
 						disabledRefusal ??= refusal;
