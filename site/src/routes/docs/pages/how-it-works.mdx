@@ -71,7 +71,7 @@ omp does not lock you to one provider or one model. You can sign in to multiple 
 - `commit` handles commit generation; `advisor` powers the inline reviewer model.
 - Specialized roles (`web`, `image`, `speech`, `dictation`, `judge`, `memory`) route non-chat capabilities.
 
-Use `/model` to assign models to roles or `/switch` to change the active model without reassigning a role. Both affect only the current session by default. Adjust reasoning effort with `/effort` or `Shift+Tab`, save role combinations with `/modelpreset`, and configure fallback chains so rate limits or outages do not break a run.
+Switch models anytime with `/model` (persisted default) or `/switch` (current session only), adjust reasoning effort with `/effort` or `Shift+Tab`, save role combinations with `/modelpreset`, and configure fallback chains so rate limits or outages do not break a run.
 
 See [Providers](/docs/providers), [Models & roles](/docs/roles), [Speed, usage & cost](/docs/usage), and [Prewalk](/docs/prewalk).
 

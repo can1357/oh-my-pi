@@ -122,7 +122,7 @@ describe("SelectorController model selector writes", () => {
 
 	const modelChanges = () => session!.sessionManager.getBranch().filter(entry => entry.type === "model_change");
 
-	/** Settings over the given project config. */
+	/** The global settings instance (the hub's status text reads it) over a project config of `project`. */
 	async function projectSettings(project?: Record<string, unknown>, configFiles?: string[]): Promise<Settings> {
 		if (project) await Bun.write(tempDir.join(".omp", "config.yml"), YAML.stringify(project));
 		return Settings.init({ agentDir: tempDir.join("agent"), cwd: tempDir.path(), configFiles });
@@ -254,10 +254,7 @@ describe("SelectorController model selector writes", () => {
 	it.each([false, true])(
 		"switches the session to the project default when its already-assigned chip is picked (stale scope: %p)",
 		async staleScope => {
-			const settings = await projectSettings({
-				modelRoleStorage: "global",
-				modelRoles: { default: "anthropic/claude-opus-4-5" },
-			});
+			const settings = await projectSettings({ modelRoles: { default: "anthropic/claude-opus-4-5" } });
 			const sonnet = model("claude-sonnet-4-5");
 			const { controller, showError } = start(
 				settings,
@@ -275,7 +272,6 @@ describe("SelectorController model selector writes", () => {
 		const base = "openrouter/z-ai/glm-4.7";
 		const allowed = `${base}@cerebras`;
 		const settings = await projectSettings({
-			modelRoleStorage: "global",
 			modelRoles: { default: `${base}@sambanova` },
 			enabledModels: scope === "settings" ? [allowed] : [],
 		});
@@ -297,7 +293,7 @@ describe("SelectorController model selector writes", () => {
 		authStorage.keys.setRuntime("openrouter", "test-key");
 		const base = "openrouter/z-ai/glm-4.7";
 		const fallback = `${base}@sambanova`;
-		const settings = await projectSettings({ modelRoleStorage: "global", modelRoles: { default: fallback } });
+		const settings = await projectSettings({ modelRoles: { default: fallback } });
 		const { model: initial } = parseModelPattern(`${base}@cerebras`, [
 			getBundledModel("openrouter", "z-ai/glm-4.7") as Model,
 		]);

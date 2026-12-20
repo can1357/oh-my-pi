@@ -167,19 +167,14 @@ export const cfgDisabledProviders = register({
 export const cfgModelRoleStorage = register({
 	id: "modelRoleStorage",
 	type: "enum",
-	values: ["session", "global", "project"] as const,
-	default: "session",
+	values: ["global", "project", "session"] as const,
+	default: "global",
 	ui: {
 		tab: "model",
 		group: "Prompt",
 		label: "Model Role Storage",
 		description: "Where model role edits apply and whether preset switches change the startup preset",
 		options: [
-			{
-				value: "session",
-				label: "Session only",
-				description: "Keep role edits and preset switches in this session without changing config",
-			},
 			{
 				value: "global",
 				label: "Global",
@@ -189,6 +184,11 @@ export const cfgModelRoleStorage = register({
 				value: "project",
 				label: "Per-project",
 				description: "Choose project or global roles; save the startup preset globally",
+			},
+			{
+				value: "session",
+				label: "Session only",
+				description: "Keep role edits and preset switches in this session without changing config",
 			},
 		],
 	},

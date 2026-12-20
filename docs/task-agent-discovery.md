@@ -94,7 +94,7 @@ With the default batched task schema, supply shared `context` and per-item `task
 }
 ```
 
-Use `/model` → **Roles** to assign custom roles such as `review`, `fast`, and `good` for the current session. To reuse them in new sessions, configure `modelRoles` or change [modelRoleStorage](./settings.md#models). Changing only the active or default session selection does not remap those roles.
+`/model`'s Roles view can assign and persist custom role mappings such as `review`, `fast`, and `good`. Changing only the active or default session selection does not remap those roles.
 
 ## User-tagged model agents
 

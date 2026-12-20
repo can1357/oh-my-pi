@@ -71,15 +71,13 @@ To hide thinking blocks in the transcript without turning reasoning off, pass `-
 
 ## Assign built-in roles
 
-Open `/model` (alias `/models`, shortcut `Alt+M`) and open **Roles** to view both your explicit assignments and omp's automatic selections.
+Open `/model` (or press `Alt+M`) and open **Roles** to view both your explicit assignments and omp's automatic selections.
 
 1. Select a role.
 2. Pick a model from the available catalog (locked providers start `/login`).
 3. Optionally pick a thinking level for that role.
 
-Clear an explicit assignment to return that role to automatic selection. By default (`modelRoleStorage: session`), model, role, and effort changes affect only this session. `/new` uses your configured defaults. Setup, saved presets, cycle order, and fallback chains still write to config.
-
-To save role changes from the hub, set `modelRoleStorage: global` for the active profile or `modelRoleStorage: project` to choose between the profile and the project's `.omp/config.yml` for each change. Roles omitted from the project file inherit the global assignment. While a preset is active, role changes stay in the session until you save a preset.
+Clear an explicit assignment to return that role to automatic selection. By default, changes save globally to `~/.omp/agent/config.yml`. Set `modelRoleStorage: project` to let the hub ask whether each change should save globally or to the current project's `.omp/config.yml` (roles omitted from the project file inherit the global assignment).
 
 You can also edit `modelRoles` directly in YAML:
 
@@ -156,12 +154,9 @@ Switch presets in a session (or run `/modelpreset` with no arguments to pick fro
 
 ```text
 /modelpreset switch deep
-/modelpreset clear
 /modelpreset list
 /modelpreset delete deep
 ```
-
-`/modelpreset clear` returns to the configured roles. By default, switching or clearing a preset leaves `modelPreset` unchanged. For example, set `modelPreset: deep` in `config.yml` to start each new session on `deep`, even after you switch to another preset or clear it. With `modelRoleStorage: global` or `project`, switching also sets `modelPreset` and clearing unsets it.
 
 To launch one session on a preset without modifying your saved config, pass `--preset`:
 
@@ -207,11 +202,10 @@ By default, omp switches on any provider error (`retry.fallbackOn: any`) and ret
 | Setting | Default | What it does |
 |---|---|---|
 | `modelRoles` | `{}` | Map of role names to model selectors, comma lists, or `@role` aliases. |
-| `modelRoleStorage` | `session` | Keep model, role, effort, and preset selections in this session. Use `global` to save role changes to the active profile or `project` to choose global or project scope. |
+| `modelRoleStorage` | `global` | `global` saves hub edits to the active profile; `project` prompts between global and `.omp/config.yml`; `session` keeps role edits and preset switches local to the session. |
 | `defaultThinkingLevel` | `high` | Default reasoning effort (`off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, `persistent`, `auto`). |
 | `cycleOrder` | `[smol, default, slow]` | Role order for `Ctrl+P` / `Shift+Ctrl+P`. |
 | `modelPresets` | `{}` | Named snapshots of `modelRoles` and `defaultThinkingLevel`, managed by `/modelpreset`. |
-| `modelPreset` | unset | Preset to use for new sessions, including `/new`. |
 | `modelTags` | `{}` | Display metadata (`name`, `color`, `hidden`) for built-in or custom roles. |
 | `modelProviderOrder` | `[]` | Preferred provider tie-breaking order when a bare model ID exists on multiple providers. |
 | `enabledModels` | `[]` | Allow-list of models (supports path-scoped entries). |
@@ -235,7 +229,7 @@ By default, omp switches on any provider error (`retry.fallbackOn: any`) and ret
 | A fallback chain never triggers | Confirm `retry.modelFallback` is `true`, check `retry.fallbackOn`, verify the key matches the active role or `provider/model-id`, and confirm the fallback provider has valid credentials. |
 | `Unknown model` when switching or launching | Run `omp models find <name>` to see exact available `provider/model-id` selectors, or `omp models refresh` for newly released models. |
 | Image inspection reports no vision model | Assign `modelRoles.vision` to a model that supports image input; assigning a text-only model does not enable vision. |
-| Role changes disappear in a new session | Check `modelRoleStorage`. The default, `session`, leaves saved roles unchanged. With `project`, assignments saved to `.omp/config.yml` apply only inside that repo. |
+| Role changes disappear in another repository | Check `modelRoleStorage`. With `project`, assignments saved to `.omp/config.yml` apply only inside that repo. |
 
 ## Related
 

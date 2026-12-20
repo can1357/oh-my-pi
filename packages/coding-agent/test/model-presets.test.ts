@@ -156,7 +156,7 @@ describe("model presets", () => {
 	}
 
 	it("switching applies the preset to this session without changing startup roles or preset", async () => {
-		const settings = isolated({ default: OPUS, plan: SONNET_46 });
+		const settings = isolated({ default: OPUS, plan: SONNET_46 }, { modelRoleStorage: "session" });
 		cfgDefaultThinkingLevel.set(settings, Effort.Low);
 		saveModelPreset(settings, "p");
 
@@ -416,7 +416,7 @@ describe("model presets", () => {
 		};
 		const opusFile = await writeSession({ preset: "opus" });
 		const legacyFile = await writeSession();
-		const settings = isolated();
+		const settings = isolated(undefined, { modelRoleStorage: "session" });
 		cfgModelPresets.setEntry(settings, "opus", { modelRoles: { default: OPUS } });
 		cfgModelPresets.setEntry(settings, "other", { modelRoles: { default: SONNET_46 } });
 		cfgModelPreset.set(settings, "other");
@@ -752,7 +752,6 @@ describe("model presets", () => {
 
 		it("another instance's switch changes the preset new sessions start on, not a running session's roles", async () => {
 			await writeYaml(box.configPath, {
-				modelRoleStorage: "global",
 				modelRoles: { default: SONNET },
 				modelPresets: {
 					opus: { modelRoles: { default: OPUS } },
@@ -901,7 +900,7 @@ describe("model presets", () => {
 	});
 
 	it("clearing leaves the preset for this session and its resume without changing the startup preset", async () => {
-		const settings = isolated({ default: SONNET });
+		const settings = isolated({ default: SONNET }, { modelRoleStorage: "session" });
 		cfgModelPreset.set(settings, "p");
 		const { session } = await applyPreset(settings, { modelRoles: { default: OPUS } });
 		expect(session.model?.id).toBe("claude-opus-4-5");
