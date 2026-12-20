@@ -243,15 +243,35 @@ describe("compaction.numberCheck", () => {
 		expect(unchecked.details).not.toHaveProperty("numberCheck");
 	});
 
-	test("checks signed numbers by sign on both sides, not identifier hyphens", () => {
+	test("catches a made-up sign on a summary number, not identifier hyphens", () => {
 		const seen = numbersSeenIn(["temperature dropped to -12, then rose by 3", "range 7-9 on claude-sonnet-4-5"]);
 
 		expect(unseenNumbers("dropped to -12, rose by 3", seen)).toEqual([]);
-		expect(unseenNumbers("dropped to 12", seen)).toEqual(["12"]);
 		expect(unseenNumbers("dropped to -13; range 7-9", seen)).toEqual(["-13"]);
 		expect(unseenNumbers("rose by -3", seen)).toEqual(["-3"]);
 		expect(blankUnseenNumbers("now -13 degrees", seen)).toBe("now ? degrees");
 		expect(unseenNumbers("on claude-sonnet-4-5, range 9", seen)).toEqual([]);
+	});
+
+	test("keeps a number the input showed right after a flag or offset minus", () => {
+		const seen = numbersSeenIn([
+			JSON.stringify({ command: "tail -50 build.log" }),
+			JSON.stringify({ command: "kill -9 4242" }),
+			"@@ -40,3 +39,0 @@",
+			JSON.stringify({ path: "notes.txt:-60" }),
+		]);
+		const summary = [
+			"- Checked the last 50 lines of build.log",
+			"- Killed pid 4242 with signal 9",
+			"- Removed lines 40 to 42 (hunk 40,3)",
+			"- Read the last 60 lines of notes.txt",
+		].join("\n");
+
+		expect(unseenNumbers(summary, seen)).toEqual(["42"]);
+		expect(blankUnseenNumbers(summary, seen)).toBe(summary.replace("to 42", "to ?"));
+		// The signed form still counts, and a minus the input never showed is still caught.
+		expect(unseenNumbers("offset -60, hunk -40,3", seen)).toEqual([]);
+		expect(unseenNumbers("pid -4242, signal -9", seen)).toEqual(["-4242"]);
 	});
 
 	test("reads a packed list of any digit count as seen only when one input list holds every item", () => {

@@ -30,8 +30,9 @@ const SIGN = String.raw`(?:(?<![\p{L}\p{N}_./\-])-(?=\d))`;
 /**
  * A number as the input may show it, anywhere: `1,234,567.8`, `1234.5` or `-12`. A comma only groups
  * thousands, so `538791,481979` is two numbers. Deliberately loose (digits inside identifiers
- * count too): a wider seen set can only make the check keep more. A sign is kept, so a summary
- * that turns `-12` into `12` is caught.
+ * count too): a wider seen set can only make the check keep more. A signed number is seen with
+ * and without its sign, as an input minus is often a flag or offset (`tail -50`, `@@ -40,3`) whose
+ * number a summary states plainly; the summary keeps its sign, so a made-up `-13` is still caught.
  */
 const NUMBER = new RegExp(String.raw`${SIGN}?(?:\d{1,3}(?:,\d{3})+(?!\d)(?:\.\d+)?|\d+(?:\.\d+)?)`, "gu");
 /**
@@ -119,16 +120,24 @@ function numberValue(number: string): string {
 	return negative && plain !== "0" ? `-${plain}` : plain;
 }
 
+/** Adds `value` and, when it is negative, the same number without its sign (see {@link NUMBER}). */
+function addValue(values: Set<string>, value: string): void {
+	values.add(value);
+	if (value.startsWith("-")) values.add(value.slice(1));
+}
+
 /** The numbers an input shows, and its lists of numbers, to tell whether a number in a summary was shown. */
 export class SeenNumbers {
 	readonly #values = new Set<string>();
 	readonly #lists: Set<string>[] = [];
 
 	add(text: string): void {
-		for (const match of text.matchAll(NUMBER)) this.#values.add(numberValue(match[0]));
+		for (const match of text.matchAll(NUMBER)) addValue(this.#values, numberValue(match[0]));
 		for (const match of text.matchAll(VERSION)) this.#values.add(numberValue(match[0]));
 		for (const match of text.matchAll(NUMBER_LIST)) {
-			this.#lists.push(new Set(match[0].split(",").map(item => numberValue(item.trim()))));
+			const list = new Set<string>();
+			for (const item of match[0].split(",")) addValue(list, numberValue(item.trim()));
+			this.#lists.push(list);
 		}
 	}
 
