@@ -5,6 +5,7 @@
 ### Added
 
 - Set `display.requestWarnings: false` to hide provider retry, slow-response, and model-routing notes below completed replies while keeping request diagnostics in `/debug request` ([#23125](https://github.com/can1357/oh-my-pi/pull/23125) by [@PohpeDJH](https://github.com/PohpeDJH), for [#22759](https://github.com/can1357/oh-my-pi/issues/22759)).
+- Added `task.capEffortAtParent` (default on): turn it off to let subagents think at their own configured level, above the agent that spawned them, so a lead at `medium` can run a worker whose role is set to `:xhigh` ([#23614](https://github.com/can1357/oh-my-pi/pull/23614) by [@turgaybulut](https://github.com/turgaybulut)).
 
 ## [19.8.6] - 2026-12-20
 
