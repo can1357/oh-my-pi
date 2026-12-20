@@ -8,10 +8,11 @@
  * "shell run"))`, `runs.clear()` at settle); this is their ordered stack.
  */
 import type { JSXNode } from "@oh-my-pi/pi-tui";
+import "../styles/dock";
 import type { ViewList } from "../shell/views";
 
 /** See the module docs. */
 export function PendingShellRuns(props: { readonly runs: ViewList }): JSXNode {
 	const runs = props.runs;
-	return () => (runs.entries().length > 0 ? <col>{runs.nodes}</col> : undefined);
+	return () => (runs.entries().length > 0 ? <col role="omp.pending-shell">{runs.nodes}</col> : undefined);
 }
