@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from robomp import pr_status
 from robomp.config import Settings
 from robomp.db import Database
 from robomp.github_backend import GitHubBackend
@@ -14,6 +15,9 @@ class PausedPool:
         self.started = False
         self.stopped = False
         self.inflight = list(inflight or [])
+        # server.py._build_state reads pool.status_tracker unconditionally, so
+        # the paused pool must mirror the real WorkerPool's attribute.
+        self.status_tracker = pr_status.StatusTracker()
 
     async def start(self) -> None:
         self.started = True
