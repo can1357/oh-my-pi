@@ -4,7 +4,26 @@
 
 ### Added
 
+- `prompt.blocks(source)` lists the `{% block %}` and `{% slot %}` anchor names a template declares
 - Added `formatElapsed` to format a running duration as `12.3s`, `4m 05s` or `1h 02m` ([#21509](https://github.com/can1357/oh-my-pi/pull/21509) by [@Xytronix](https://github.com/Xytronix)).
+
+## [19.8.3] - 2026-12-19
+
+### Added
+
+- The utils package now exports `flattenLine`, previously available from `@oh-my-pi/pi-tui/text/sanitize`. It collapses consecutive whitespace into a single space and trims leading and trailing whitespace ([#23299](https://github.com/can1357/oh-my-pi/pull/23299) by [@pasquale95](https://github.com/pasquale95)).
+
+## [19.8.1] - 2026-12-18
+
+### Fixed
+
+- Fixed `readBoundedBody` hanging on a stalled body when its abort signal was already aborted ([#23297](https://github.com/can1357/oh-my-pi/pull/23297) by [@brixtonpham](https://github.com/brixtonpham))
+
+## [19.8.0] - 2026-12-17
+
+### Changed
+
+- `browsers.install()` now resumes an interrupted browser download instead of starting over.
 
 ## [19.7.0] - 2026-12-15
 

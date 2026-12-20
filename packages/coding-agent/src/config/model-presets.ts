@@ -11,8 +11,10 @@
  * `modelRoles` from config, so a preset edit reaches the session while a switch
  * in another session does not. A role or `defaultThinkingLevel` edit made while
  * on it (the model hub, `/settings`, `cfg://`) stays the session's own until
- * `/modelpreset save` writes it back. `modelPreset` in config names the preset
- * new sessions start on: the last one switched to, until `/modelpreset clear`.
+ * `/modelpreset save` writes it back. With `modelRoleStorage: session` every
+ * model hub role edit is the session's own this way, over config roles when it
+ * is on no preset. `modelPreset` in config names the preset new sessions start
+ * on; only global and project storage update it on switch.
  */
 import type { Model } from "@oh-my-pi/pi-ai";
 import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
@@ -28,6 +30,7 @@ import {
 	cfgModelPreset,
 	cfgModelPresets,
 	cfgModelRoles,
+	cfgModelRoleStorage,
 	hasSessionModelPresetEdits,
 	type ModelPreset,
 	type SessionModelPreset,
@@ -107,7 +110,10 @@ export function startupSessionModelPreset(
 export function sessionModelPresetInEffect(settings: Settings): SessionModelPreset | undefined {
 	const current = settings.sessionModelPreset;
 	if (!current) return undefined;
-	return hasSessionModelPresetEdits(current) || settings.getOwnedModelPreset(current.preset) ? current : undefined;
+	return hasSessionModelPresetEdits(current) ||
+		(current.preset !== undefined && settings.getOwnedModelPreset(current.preset))
+		? current
+		: undefined;
 }
 
 /**
@@ -118,6 +124,7 @@ export function sessionModelPresetThinkingLevel(settings: Settings): ConfiguredT
 	const current = settings.sessionModelPreset;
 	if (!current) return undefined;
 	if (current.defaultThinkingLevel === undefined) {
+		if (current.preset === undefined) return undefined;
 		const lookup = getModelPreset(settings, current.preset);
 		if (lookup.kind !== "found" || lookup.preset.defaultThinkingLevel === undefined) return undefined;
 	}
@@ -143,22 +150,20 @@ export function sameSessionModelPreset(
 }
 
 /**
- * Apply a model hub role edit to a session on a preset: `role` becomes `value` for this session
- * alone (unset when undefined, even where the preset or config assigns it), replacing a launch-flag
- * override of the role, until `/modelpreset save` writes it back. False when no preset is in effect
- * ({@link sessionModelPresetInEffect}): the edit then goes to config.
+ * Apply a model hub role edit to the session alone: `role` becomes `value` (unset when undefined,
+ * even where the preset or config assigns it) over the session's preset, or over config roles when
+ * it is on none, replacing a launch-flag override of the role. The edit is recorded in the session
+ * file, so a resume keeps it, until `/modelpreset save` writes it back.
  */
 export function editSessionModelRole(
 	settings: Settings,
 	session: Pick<AgentSession, "setModelPreset">,
 	role: string,
 	value: string | undefined,
-): boolean {
+): void {
 	const current = sessionModelPresetInEffect(settings);
-	if (!current) return false;
 	settings.clearModelRoleOverride(role);
-	session.setModelPreset({ ...current, roles: { ...current.roles, [role]: value ?? null } });
-	return true;
+	session.setModelPreset({ ...current, roles: { ...current?.roles, [role]: value ?? null } });
 }
 
 /** Saved preset names, sorted; names a `--config`/runtime `null` tombstone hides are left out. */
@@ -171,7 +176,7 @@ export function getModelPresetNames(settings: Settings): string[] {
 /** The saved preset the session is on without role edits of its own; undefined when on none, edited, or gone. */
 export function findActiveModelPreset(settings: Settings): string | undefined {
 	const current = settings.sessionModelPreset;
-	if (!current || hasSessionModelPresetEdits(current)) return undefined;
+	if (current?.preset === undefined || hasSessionModelPresetEdits(current)) return undefined;
 	return getModelPreset(settings, current.preset).kind === "found" ? current.preset : undefined;
 }
 
@@ -212,10 +217,14 @@ export function saveSessionModelPreset(
 
 function sessionModelPresetToSave(settings: Settings): ModelPreset {
 	const current = sessionModelPresetInEffect(settings);
-	if (!current) {
-		const modelRoles: Record<string, string> = {};
+	if (current?.preset === undefined) {
+		// The effective roles; a role the session cleared stays `null`, so the preset unsets it over config too.
+		const modelRoles: Record<string, string | null> = {};
 		for (const [role, selector] of Object.entries(settings.getModelRoles())) {
 			if (selector) modelRoles[role] = selector;
+		}
+		for (const [role, value] of Object.entries(current?.roles ?? {})) {
+			if (value === null) modelRoles[role] = null;
 		}
 		return { modelRoles, defaultThinkingLevel: cfgDefaultThinkingLevel.get(settings) };
 	}
@@ -368,10 +377,8 @@ function resolvePresetDefault(
 
 /**
  * Switch the session to preset `name`: record it as the session's preset (dropping
- * `--model`/`--smol` role overrides and the session's own edits), make it the preset
- * new sessions start on, then switch the live model and thinking level to its default.
- * With `name` undefined (`/modelpreset clear`), the session leaves its preset for config
- * `modelRoles` alone and new sessions start on none.
+ * `--model`/`--smol` role overrides and the session's own edits), then switch the live
+ * model and thinking level. `clear` leaves the preset for config roles alone.
  *
  * The default is checked against the scope the switched roles yield before anything
  * changes. A live switch that still fails afterwards is reported as `failed`, never as
@@ -408,8 +415,10 @@ async function applyModelPresetLocked(
 
 	cfgModelRoles.clearOverride(settings);
 	session.setModelPreset(target);
-	if (name === undefined) cfgModelPreset.unset(settings);
-	else cfgModelPreset.set(settings, name);
+	if (cfgModelRoleStorage.get(settings) !== "session") {
+		if (name === undefined) cfgModelPreset.unset(settings);
+		else cfgModelPreset.set(settings, name);
+	}
 	if (session.scopedModelsFromSettings) await session.refreshScopedModels();
 	try {
 		await session.setModel(live.model, "default", { persist: false });
@@ -430,7 +439,8 @@ async function applyModelPresetLocked(
  */
 export function unsavedModelPresetWarning(settings: Settings): string | undefined {
 	const current = settings.sessionModelPreset;
-	if (!current || !hasSessionModelPresetEdits(current)) return undefined;
+	// Edits on no preset are the session's by design (`modelRoleStorage: session`), not a preset left unsaved.
+	if (current?.preset === undefined || !hasSessionModelPresetEdits(current)) return undefined;
 	// The name comes from a session file, which may hold any config key or be written elsewhere.
 	const preset = sanitizeText(current.preset);
 	return `Session is on unsaved edits to model preset "${preset}": /modelpreset save ${preset} keeps them, /modelpreset switch ${preset} drops them`;
