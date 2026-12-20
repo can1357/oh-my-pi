@@ -171,6 +171,8 @@ export interface StatusFacts {
 	/** Wall clock (ms since epoch) for the `time` segment. */
 	readonly now: number;
 	readonly plan?: boolean;
+	/** Plan mode drafts a subagent orchestration (`/plan-orchestrate`). */
+	readonly planOrchestrate?: boolean;
 	readonly prewalk?: boolean;
 	readonly goal?: {
 		readonly enabled: boolean;

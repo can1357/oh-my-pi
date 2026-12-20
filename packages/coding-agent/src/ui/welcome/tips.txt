@@ -14,6 +14,7 @@ Did you know? Each kitty/tmux/cmux/zellij/wezterm split keeps its own session �
 Drop the word `ultrathink` in your message for harder multi-step reasoning — watch it glow rainbow as you type
 Agent overthinking? Say `chillax` — on models with per-message effort, thinking drops to the lowest level, even mid-turn — watch it glow as you type
 Say `orchestrate` in your message to drive a multi-phase task with parallel subagents — watch it glow as you type
+Run `/plan-orchestrate <task>` to plan the work as parallel subagent phases — approve it and omp orchestrates the build for you [NEW]
 Say `workflowz` in your message to drive the task with parallel subagents in eval — watch it glow as you type
 Bulk data to classify or triage? Say `jevify` in your message — the eval kernel's `judge()` processes the batch and you read only what it flags — watch it glow as you type
 Log in to several accounts of the same provider — `/login` again — and omp load-balances across them automatically

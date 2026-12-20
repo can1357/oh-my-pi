@@ -5,10 +5,18 @@ Plan approved.
 
 <instruction>
 Full plan inlined below; durable copy at `{{planFilePath}}` (identical content).
+{% if orchestrateNotice %}
+Execute as orchestrator under the contract after the plan:
+- Run the plan's `## Orchestration` phases in order; dispatch each phase's units in parallel with their listed `name`, `agent`, owned files, shared `context`, and acceptance.
+- Pass each phase's gates before starting the next.
+- Long shared detail: point units at `{{planFilePath}}`; NEVER inline it.
+- No `## Orchestration` section → derive phases and units from **Approach** first.
+{% else %}
 Execute plan step-by-step with full tool access; MUST verify each step before next.
+{% endif %}
 NEVER re-read `{{planFilePath}}` while the inline plan is intact; the path is for subagent handoff and recovery only.
 {% if "todo" in tools %}
-Before execution: initialize todo tracking with `todo`.
+Before execution: initialize todo tracking with `todo`{% if orchestrateNotice %}: one phase per orchestration phase{% endif %}.
 After each completed step: immediately update `todo`.
 If `todo` fails: fix payload; retry before continuing.
 {% endif %}
@@ -17,6 +25,10 @@ If `todo` fails: fix payload; retry before continuing.
 <plan path="{{planFilePath}}">
 {{planContent}}
 </plan>
+{% if orchestrateNotice %}
+
+{{orchestrateNotice}}
+{% endif %}
 
 <critical>
 Inline plan compressed, expired, or unrecoverable: NEVER stop; read `{{planFilePath}}`.

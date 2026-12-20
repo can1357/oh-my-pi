@@ -105,6 +105,8 @@ interface ActiveMeter {
 /** Modes and badges the interactive mode pushes. */
 export interface StatusModes {
 	plan?: boolean;
+	/** Plan mode drafts a subagent orchestration (`/plan-orchestrate`). */
+	planOrchestrate?: boolean;
 	goal?: { enabled: boolean; paused: boolean };
 	vibe?: boolean;
 	precise?: boolean;
@@ -804,7 +806,7 @@ export class SessionStatusLine implements StatusLineModel {
 			...vcsFacts,
 			...(segments.includes("hostname") ? { hostname: (shortHostname ??= os.hostname().split(".")[0]) } : {}),
 			now,
-			...(modes.plan ? { plan: true } : {}),
+			...(modes.plan ? { plan: true, ...(modes.planOrchestrate ? { planOrchestrate: true } : {}) } : {}),
 			...(session.getPrewalkState() ? { prewalk: true } : {}),
 			...(modes.goal
 				? {

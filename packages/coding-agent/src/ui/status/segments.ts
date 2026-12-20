@@ -299,12 +299,13 @@ function modeSeg(input: SegInput): SegView | null {
 	const { facts } = input;
 	const accent = lookAccent(input, "accent");
 	if (facts.plan) {
+		const label = facts.planOrchestrate ? "Plan · orchestrate" : "Plan";
 		return view(
 			input,
-			[span("Plan", nativeAccent(input, "accent"))],
+			[span(label, nativeAccent(input, "accent"))],
 			[
 				{ icon: "plan", s: accent },
-				{ t: "Plan", s: accent },
+				{ t: label, s: accent },
 			],
 			"plan",
 		);

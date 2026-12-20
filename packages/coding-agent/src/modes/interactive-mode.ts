@@ -676,6 +676,8 @@ const GOAL_ALREADY_ACTIVE = "Goal mode is already active. Use /goal to manage it
 const GOAL_RESUME_FIRST = "Resume the current goal first, or drop it before setting a new objective.";
 const PLAN_KEEP_CONTEXT_DISABLE_THRESHOLD_PERCENT = 95;
 const PLAN_SAVE_TITLE_LINE_LIMIT = 6;
+const PLAN_ORCHESTRATE_NEEDS_TASK =
+	"/plan-orchestrate needs the task tool to spawn subagents, which this session has disabled. Use /plan instead.";
 
 const CFG_APPROVE_SESSION = "Always for this session";
 const CFG_APPROVE_ONCE = "Allow once";
@@ -4550,7 +4552,8 @@ export class InteractiveMode implements InteractiveModeContext {
 	}
 
 	#updatePlanModeStatus(): void {
-		this.statusLine.setModes({ plan: this.planModeEnabled });
+		const planOrchestrate = this.planModeEnabled && this.session.getPlanModeState()?.orchestrate === true;
+		this.statusLine.setModes({ plan: this.planModeEnabled, planOrchestrate });
 		this.#notifyModeChanged();
 	}
 
@@ -4862,6 +4865,7 @@ export class InteractiveMode implements InteractiveModeContext {
 				: undefined;
 			await this.#enterPlanMode({
 				planFilePath,
+				orchestrate: sessionContext.modeData?.planOrchestrate === true,
 				preserveRestoredModel: true,
 				previousModelState: prePlan
 					? {
@@ -4886,6 +4890,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		workflow?: "parallel" | "iterative";
 		preserveRestoredModel?: boolean;
 		previousModelState?: PlanPreModelState;
+		orchestrate?: boolean;
 	}): Promise<void> {
 		if (this.planModeEnabled) return;
 		if (this.goalModeEnabled || this.goalModePaused) return this.showWarning("Exit goal mode first.");
@@ -4918,6 +4923,7 @@ export class InteractiveMode implements InteractiveModeContext {
 					planFilePath,
 					workflow: options?.workflow ?? "parallel",
 					reentry: this.#planModeHasEntered,
+					...(options?.orchestrate ? { orchestrate: true } : {}),
 				},
 				snapshot,
 			);
@@ -4934,7 +4940,10 @@ export class InteractiveMode implements InteractiveModeContext {
 		if (!options?.preserveRestoredModel) await this.#applyPlanModeModel();
 		this.#updatePlanModeStatus();
 		this.sessionManager.appendModeChange("plan", this.#planModeJournalData(planFilePath));
-		this.showStatus(`Plan mode enabled. Plan file: ${planFilePath}`, feedback.state);
+		this.showStatus(
+			`${options?.orchestrate ? "Orchestrated plan mode" : "Plan mode"} enabled. Plan file: ${planFilePath}`,
+			feedback.state,
+		);
 	}
 
 	#planModeJournalData(planFilePath: string): Record<string, unknown> {
@@ -4943,6 +4952,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			previous?.identity ?? (previous?.model ? formatModelStringWithRouting(previous.model) : undefined);
 		return {
 			planFilePath,
+			...(this.session.getPlanModeState()?.orchestrate ? { planOrchestrate: true } : {}),
 			...prePlanJournalData(identity ? { identity, thinkingLevel: previous?.thinkingLevel } : undefined),
 		};
 	}
@@ -5561,6 +5571,8 @@ export class InteractiveMode implements InteractiveModeContext {
 			reviewOwner: object;
 		},
 	): Promise<boolean> {
+		// Read before `#tearDownPlanMode` clears the plan mode state.
+		const orchestrate = this.session.getPlanModeState()?.orchestrate === true;
 		const previousPresentation = this.#planModePreviousToolPresentation ?? snapshotPlanTools(this.session);
 
 		// Silence the abort the compaction transition raises; the `finally` clears the flag on every outcome.
@@ -5595,7 +5607,7 @@ export class InteractiveMode implements InteractiveModeContext {
 					planFilePath: options.planFilePath,
 				});
 				// Pinned before compaction so messages queued during it see the approved plan.
-				this.session.setPlanReferencePath(options.planFilePath);
+				this.session.setPlanReferencePath(options.planFilePath, { orchestrate });
 				// `internalGuidance`, not `customInstructions`, which extensions read as user focus (#4359).
 				const readerModel =
 					options.executionModel?.model ?? this.#planModePreviousModelState?.model ?? this.session.model;
@@ -5617,8 +5629,11 @@ export class InteractiveMode implements InteractiveModeContext {
 			previousPresentation.mounted,
 			previousPresentation.registered,
 		);
-		this.session.setPlanReferencePath(options.planFilePath);
-		this.sessionManager.appendModeChange("none", { approvedPlanFilePath: options.planFilePath });
+		this.session.setPlanReferencePath(options.planFilePath, { orchestrate });
+		this.sessionManager.appendModeChange("none", {
+			approvedPlanFilePath: options.planFilePath,
+			...(orchestrate ? { approvedPlanOrchestrate: true } : {}),
+		});
 		try {
 			const autosaved = await autosaveApprovedPlan({
 				settings: this.session.settings,
@@ -5670,6 +5685,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			planContent,
 			contextPreserved: options.preserveContext === true,
 			tools: this.session.getEnabledToolNames(),
+			orchestrateNotice: orchestrate ? this.session.renderPlanOrchestrateNotice() : undefined,
 		});
 		// Hide right before the execution turn queues (#5688): the prompt blocks for the whole run, and earlier
 		// restored focus could let keystrokes submit ahead of it. The owner-bound hide is idempotent.
@@ -5696,7 +5712,12 @@ export class InteractiveMode implements InteractiveModeContext {
 		}
 	}
 
-	async handlePlanModeCommand(initialPrompt?: string, input?: ModePromptInput): Promise<boolean> {
+	async handlePlanModeCommand(
+		initialPrompt?: string,
+		input?: ModePromptInput,
+		options?: { orchestrate?: boolean },
+	): Promise<boolean> {
+		const orchestrate = options?.orchestrate === true;
 		if (this.goalModeEnabled || this.goalModePaused) {
 			this.showWarning("Exit goal mode first.");
 			return false;
@@ -5710,6 +5731,11 @@ export class InteractiveMode implements InteractiveModeContext {
 			return false;
 		}
 		if (this.planModeEnabled) {
+			// `/plan-orchestrate` upgrades a plain plan in place; on an orchestrated plan it toggles off like `/plan`.
+			if (orchestrate && this.session.getPlanModeState()?.orchestrate !== true) {
+				if (!(await this.#enablePlanOrchestration())) return false;
+				return this.#submitPlanModePrompt(initialPrompt, input);
+			}
 			const planFilePath = this.planModePlanFilePath ?? (await this.#getPlanFilePath());
 			if (await this.#hasPlanModeDraftContent(planFilePath)) {
 				const confirmed = await this.showHookConfirm(
@@ -5727,7 +5753,35 @@ export class InteractiveMode implements InteractiveModeContext {
 			this.showWarning("Plan mode is disabled. Enable it in settings (plan.enabled).");
 			return false;
 		}
-		await this.#enterPlanMode();
+		if (orchestrate && !this.#canOrchestratePlan()) return false;
+		await this.#enterPlanMode({ orchestrate });
+		return this.#submitPlanModePrompt(initialPrompt, input);
+	}
+
+	/** `/plan-orchestrate` dispatches `task` subagents; false (warned) when the session has no `task` tool. */
+	#canOrchestratePlan(): boolean {
+		if (this.session.getEnabledToolNames().includes("task")) return true;
+		this.showWarning(PLAN_ORCHESTRATE_NEEDS_TASK);
+		return false;
+	}
+
+	/** Turn the active plan mode into an orchestrated one; the next planning turn adds the Orchestration section. */
+	async #enablePlanOrchestration(): Promise<boolean> {
+		const state = this.session.getPlanModeState();
+		if (!state?.enabled || !this.#canOrchestratePlan()) return false;
+		this.session.setPlanModeState({ ...state, orchestrate: true });
+		if (this.session.isStreaming) await this.session.sendPlanModeContext({ deliverAs: "steer" });
+		this.#updatePlanModeStatus();
+		this.sessionManager.appendModeChange("plan", this.#planModeJournalData(state.planFilePath));
+		this.showStatus("Plan mode: orchestration on. The next planning turn adds subagent phases.", feedback.state);
+		return true;
+	}
+
+	/** Submit a plan-mode command's prompt once plan mode is on: an inline `/skill:` steers, anything else is a mode prompt. */
+	async #submitPlanModePrompt(
+		initialPrompt: string | undefined,
+		input: ModePromptInput | undefined,
+	): Promise<boolean> {
 		if (!initialPrompt && !input?.richText?.length) return false;
 		const text = initialPrompt ?? "";
 		if (isKnownSkillCommand(this, text)) {
@@ -6515,7 +6569,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		const requestDelivered = Promise.withResolvers<void>();
 		const choicePromise = this.showPlanReview(
 			planContent,
-			"Plan mode - next step",
+			this.session.getPlanModeState()?.orchestrate ? "Orchestrated plan - next step" : "Plan mode - next step",
 			initialChoices.choices,
 			{
 				helpText,

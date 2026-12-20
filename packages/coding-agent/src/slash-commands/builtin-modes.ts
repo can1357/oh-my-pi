@@ -303,6 +303,14 @@ const SAMPLING_PARAMETERS = [
 	accepts: (value: number) => boolean;
 }>;
 
+/** Why plan mode cannot be entered now, for `/plan` and `/plan-orchestrate` autocomplete; undefined when it can. */
+function planModeBlocker(ctx: InteractiveModeContext): string | undefined {
+	if (ctx.vibeModeEnabled) return "Plan: blocked by vibe mode";
+	if (ctx.preciseModeEnabled) return "Plan: blocked by precise mode";
+	if (ctx.goalModeEnabled || ctx.goalModePaused) return "Plan: blocked by goal mode";
+	return undefined;
+}
+
 export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 	{
 		name: "security",
@@ -358,12 +366,10 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 			if (!cfgPlanEnabled.get(runtime.ctx.settings)) return "Plan: disabled in settings";
 			if (runtime.ctx.planModeEnabled) {
 				const planFile = runtime.ctx.planModePlanFilePath;
-				return `Plan: on${planFile ? ` (${path.basename(planFile)})` : ""}`;
+				const orchestrated = runtime.ctx.session.getPlanModeState()?.orchestrate ? ", orchestrated" : "";
+				return `Plan: on${orchestrated}${planFile ? ` (${path.basename(planFile)})` : ""}`;
 			}
-			if (runtime.ctx.vibeModeEnabled) return "Plan: blocked by vibe mode";
-			if (runtime.ctx.preciseModeEnabled) return "Plan: blocked by precise mode";
-			if (runtime.ctx.goalModeEnabled || runtime.ctx.goalModePaused) return "Plan: blocked by goal mode";
-			return "Plan: off";
+			return planModeBlocker(runtime.ctx) ?? "Plan: off";
 		},
 		handle: async (command, runtime) => {
 			const { session, setPlanMode } = runtime;
@@ -393,6 +399,31 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 			await runtime.output(enable ? "Plan mode on." : "Plan mode off.");
 		},
 		handleTui: draftModeHandler((ctx, prompt, input) => ctx.handlePlanModeCommand(prompt, input)),
+	},
+	{
+		name: "plan-orchestrate",
+		icon: "plan",
+		description: "Toggle orchestrated plan mode (plans subagent phases; approval runs them as an orchestrator)",
+		inlineHint: "[prompt]",
+		allowArgs: true,
+		getTuiAutocompleteDescription: runtime => {
+			const { ctx } = runtime;
+			if (!cfgPlanEnabled.get(ctx.settings)) return "Orchestrated plan: disabled in settings";
+			if (ctx.planModeEnabled) {
+				if (!ctx.session.getPlanModeState()?.orchestrate)
+					return "Orchestrated plan: adds orchestration to the active plan";
+				const planFile = ctx.planModePlanFilePath;
+				return `Orchestrated plan: on${planFile ? ` (${path.basename(planFile)})` : ""}`;
+			}
+			const blocker = planModeBlocker(ctx);
+			if (blocker) return blocker;
+			return ctx.session.getEnabledToolNames().includes("task")
+				? "Orchestrated plan: off"
+				: "Orchestrated plan: needs the task tool";
+		},
+		handleTui: draftModeHandler((ctx, prompt, input) =>
+			ctx.handlePlanModeCommand(prompt, input, { orchestrate: true }),
+		),
 	},
 	{
 		name: "plan-review",
