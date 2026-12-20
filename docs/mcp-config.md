@@ -208,6 +208,23 @@ Example:
 
 This matches GitHub's hosted GitHub MCP server endpoint.
 
+For a keyless remote Streamable HTTP server (such as [Health Vietnam](https://github.com/healthvietnam/healthvietnam.com), exposing read-only medical guides and clinical calculators; pass only de-identified queries/inputs, never PII/PHI):
+
+```json
+{
+	"$schema": "https://raw.githubusercontent.com/can1357/oh-my-pi/main/packages/coding-agent/src/config/mcp-schema.json",
+	"mcpServers": {
+		"health-vietnam": {
+			"type": "http",
+			"url": "https://healthvietnam.com/mcp",
+			"headers": {
+				"User-Agent": "omp/mcp"
+			}
+		}
+	}
+}
+```
+
 ### `sse` transport
 
 Required:
