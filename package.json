@@ -36,7 +36,7 @@
 			"@opentelemetry/sdk-metrics": "3.1.1",
 			"@opentelemetry/sdk-trace": "3.1.1",
 			"@tailwindcss/vite": "^4.3.5",
-			"@types/bun": "^1.4.5",
+			"@types/bun": "^1.5.0",
 			"@types/react": "^19.3.1",
 			"@types/react-dom": "^19.2.3",
 			"fastembed": "3.0.0",
