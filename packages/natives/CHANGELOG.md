@@ -9,12 +9,12 @@
 - Fixed `renderHtml` and `Reader` crashing or dropping text when emphasis tags are nested around a symbol, such as `Core<i><b>™</b></i> i9` ([#23479](https://github.com/can1357/oh-my-pi/issues/23479)).
 ### Added
 
-- Shell session command handlers now receive `backgroundJob`, which marks a command running in a background job that outlives the call that started it ([#N](https://github.com/can1357/oh-my-pi/pull/N) by [@eggpeat](https://github.com/eggpeat))
-- A shell session command request now includes `signal`, aborted when that command is cancelled, so one stopped job does not leave its tool running or stop a sibling ([#N](https://github.com/can1357/oh-my-pi/pull/N) by [@eggpeat](https://github.com/eggpeat))
+- Shell session command handlers now receive `backgroundJob`, which marks a command running in a background job that outlives the call that started it ([#23588](https://github.com/can1357/oh-my-pi/pull/23588) by [@eggpeat](https://github.com/eggpeat))
+- A shell session command request now includes `signal`, aborted when that command is cancelled, so one stopped job does not leave its tool running or stop a sibling ([#23588](https://github.com/can1357/oh-my-pi/pull/23588) by [@eggpeat](https://github.com/eggpeat))
 
 ### Fixed
 
-- A shell command that finishes successfully no longer reports that it was cancelled ([#N](https://github.com/can1357/oh-my-pi/pull/N) by [@eggpeat](https://github.com/eggpeat))
+- A shell command that finishes successfully no longer reports that it was cancelled ([#23588](https://github.com/can1357/oh-my-pi/pull/23588) by [@eggpeat](https://github.com/eggpeat))
 
 ## [19.8.3] - 2026-12-19
 
