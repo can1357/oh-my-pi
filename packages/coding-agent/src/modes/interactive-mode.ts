@@ -678,6 +678,10 @@ const PLAN_KEEP_CONTEXT_DISABLE_THRESHOLD_PERCENT = 95;
 const PLAN_SAVE_TITLE_LINE_LIMIT = 6;
 const PLAN_ORCHESTRATE_NEEDS_TASK =
 	"/plan-orchestrate needs the task tool to spawn subagents, which this session has disabled. Use /plan instead.";
+const PLAN_ORCHESTRATE_UPGRADE_NEEDS_TASK =
+	"/plan-orchestrate needs the task tool to spawn subagents, which this session has disabled. Staying in plain plan mode.";
+const PLAN_ORCHESTRATE_RESUME_NEEDS_TASK =
+	"This plan was started with /plan-orchestrate, but this session has disabled the task tool. Continuing as a plain plan.";
 
 const CFG_APPROVE_SESSION = "Always for this session";
 const CFG_APPROVE_ONCE = "Allow once";
@@ -4552,7 +4556,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	}
 
 	#updatePlanModeStatus(): void {
-		const planOrchestrate = this.planModeEnabled && this.session.getPlanModeState()?.orchestrate === true;
+		const planOrchestrate = this.planModeEnabled && this.session.isPlanOrchestrateActive();
 		this.statusLine.setModes({ plan: this.planModeEnabled, planOrchestrate });
 		this.#notifyModeChanged();
 	}
@@ -4863,9 +4867,10 @@ export class InteractiveMode implements InteractiveModeContext {
 			const previousModel = prePlan
 				? resolveExactModelIdentity(prePlan.identity, this.session.modelRegistry)
 				: undefined;
+			const orchestrate = sessionContext.modeData?.planOrchestrate === true;
 			await this.#enterPlanMode({
 				planFilePath,
-				orchestrate: sessionContext.modeData?.planOrchestrate === true,
+				orchestrate,
 				preserveRestoredModel: true,
 				previousModelState: prePlan
 					? {
@@ -4875,6 +4880,10 @@ export class InteractiveMode implements InteractiveModeContext {
 						}
 					: undefined,
 			});
+			// The stored flag stays, so a later resume with `task` is orchestrated again; this one plans plain.
+			if (orchestrate && this.planModeEnabled && !this.session.isPlanOrchestrateActive()) {
+				this.showWarning(PLAN_ORCHESTRATE_RESUME_NEEDS_TASK);
+			}
 		}
 	}
 
@@ -4941,7 +4950,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#updatePlanModeStatus();
 		this.sessionManager.appendModeChange("plan", this.#planModeJournalData(planFilePath));
 		this.showStatus(
-			`${options?.orchestrate ? "Orchestrated plan mode" : "Plan mode"} enabled. Plan file: ${planFilePath}`,
+			`${this.session.isPlanOrchestrateActive() ? "Orchestrated plan mode" : "Plan mode"} enabled. Plan file: ${planFilePath}`,
 			feedback.state,
 		);
 	}
@@ -5571,8 +5580,9 @@ export class InteractiveMode implements InteractiveModeContext {
 			reviewOwner: object;
 		},
 	): Promise<boolean> {
-		// Read before `#tearDownPlanMode` clears the plan mode state.
-		const orchestrate = this.session.getPlanModeState()?.orchestrate === true;
+		// Read before `#tearDownPlanMode` clears the plan mode state. Effective, not stored: the journal entry and the
+		// reference must match the contract this approval delivers.
+		const orchestrate = this.session.isPlanOrchestrateActive();
 		const previousPresentation = this.#planModePreviousToolPresentation ?? snapshotPlanTools(this.session);
 
 		// Silence the abort the compaction transition raises; the `finally` clears the flag on every outcome.
@@ -5731,8 +5741,9 @@ export class InteractiveMode implements InteractiveModeContext {
 			return false;
 		}
 		if (this.planModeEnabled) {
-			// `/plan-orchestrate` upgrades a plain plan in place; on an orchestrated plan it toggles off like `/plan`.
-			if (orchestrate && this.session.getPlanModeState()?.orchestrate !== true) {
+			// `/plan-orchestrate` upgrades a plan that is not orchestrated (in effect); on an orchestrated plan it
+			// toggles off like `/plan`.
+			if (orchestrate && !this.session.isPlanOrchestrateActive()) {
 				if (!(await this.#enablePlanOrchestration())) return false;
 				return this.#submitPlanModePrompt(initialPrompt, input);
 			}
@@ -5753,22 +5764,22 @@ export class InteractiveMode implements InteractiveModeContext {
 			this.showWarning("Plan mode is disabled. Enable it in settings (plan.enabled).");
 			return false;
 		}
-		if (orchestrate && !this.#canOrchestratePlan()) return false;
+		if (orchestrate && !this.#canOrchestratePlan(PLAN_ORCHESTRATE_NEEDS_TASK)) return false;
 		await this.#enterPlanMode({ orchestrate });
 		return this.#submitPlanModePrompt(initialPrompt, input);
 	}
 
-	/** `/plan-orchestrate` dispatches `task` subagents; false (warned) when the session has no `task` tool. */
-	#canOrchestratePlan(): boolean {
+	/** `/plan-orchestrate` dispatches `task` subagents; warns with `refusal` and returns false without that tool. */
+	#canOrchestratePlan(refusal: string): boolean {
 		if (this.session.getEnabledToolNames().includes("task")) return true;
-		this.showWarning(PLAN_ORCHESTRATE_NEEDS_TASK);
+		this.showWarning(refusal);
 		return false;
 	}
 
 	/** Turn the active plan mode into an orchestrated one; the next planning turn adds the Orchestration section. */
 	async #enablePlanOrchestration(): Promise<boolean> {
 		const state = this.session.getPlanModeState();
-		if (!state?.enabled || !this.#canOrchestratePlan()) return false;
+		if (!state?.enabled || !this.#canOrchestratePlan(PLAN_ORCHESTRATE_UPGRADE_NEEDS_TASK)) return false;
 		this.session.setPlanModeState({ ...state, orchestrate: true });
 		if (this.session.isStreaming) await this.session.sendPlanModeContext({ deliverAs: "steer" });
 		this.#updatePlanModeStatus();
@@ -6569,7 +6580,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		const requestDelivered = Promise.withResolvers<void>();
 		const choicePromise = this.showPlanReview(
 			planContent,
-			this.session.getPlanModeState()?.orchestrate ? "Orchestrated plan - next step" : "Plan mode - next step",
+			this.session.isPlanOrchestrateActive() ? "Orchestrated plan - next step" : "Plan mode - next step",
 			initialChoices.choices,
 			{
 				helpText,

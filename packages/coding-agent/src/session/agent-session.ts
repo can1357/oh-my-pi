@@ -10655,6 +10655,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return tools.includes("task") ? renderOrchestrateNotice({ tools }) : undefined;
 	}
 
+	/**
+	 * Plan mode is orchestrated and can act on it: `/plan-orchestrate` set the flag and `task`, the tool it
+	 * dispatches through, is enabled. The planning prompt, status label, review title and approval all read this.
+	 */
+	isPlanOrchestrateActive(): boolean {
+		const state = this.#planModeState;
+		return state?.enabled === true && state.orchestrate === true && this.getEnabledToolNames().includes("task");
+	}
+
 	getPlanReferencePath(): string {
 		return this.#planReferencePath;
 	}
@@ -10915,7 +10924,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			reentry: state.reentry ?? false,
 			iterative: state.workflow === "iterative",
 			scoutAvailable: this.#isScoutAvailable(),
-			orchestrate: state.orchestrate === true && capableToolNames.includes("task"),
+			orchestrate: this.isPlanOrchestrateActive(),
 		});
 
 		return {

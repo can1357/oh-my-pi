@@ -366,7 +366,7 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 			if (!cfgPlanEnabled.get(runtime.ctx.settings)) return "Plan: disabled in settings";
 			if (runtime.ctx.planModeEnabled) {
 				const planFile = runtime.ctx.planModePlanFilePath;
-				const orchestrated = runtime.ctx.session.getPlanModeState()?.orchestrate ? ", orchestrated" : "";
+				const orchestrated = runtime.ctx.session.isPlanOrchestrateActive() ? ", orchestrated" : "";
 				return `Plan: on${orchestrated}${planFile ? ` (${path.basename(planFile)})` : ""}`;
 			}
 			return planModeBlocker(runtime.ctx) ?? "Plan: off";
@@ -410,8 +410,10 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 			const { ctx } = runtime;
 			if (!cfgPlanEnabled.get(ctx.settings)) return "Orchestrated plan: disabled in settings";
 			if (ctx.planModeEnabled) {
-				if (!ctx.session.getPlanModeState()?.orchestrate)
-					return "Orchestrated plan: adds orchestration to the active plan";
+				if (!ctx.session.isPlanOrchestrateActive())
+					return ctx.session.getEnabledToolNames().includes("task")
+						? "Orchestrated plan: adds orchestration to the active plan"
+						: "Orchestrated plan: needs the task tool";
 				const planFile = ctx.planModePlanFilePath;
 				return `Orchestrated plan: on${planFile ? ` (${path.basename(planFile)})` : ""}`;
 			}

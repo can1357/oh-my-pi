@@ -5,7 +5,7 @@
  */
 import { describe, expect, it } from "bun:test";
 import { renderOrchestrateNotice } from "../src/modes/magic-keywords";
-import { convertToLlm } from "../src/session/messages";
+import { convertToLlm, PLAN_MODE_CONTEXT_MESSAGE_TYPE } from "../src/session/messages";
 import { SessionManager } from "../src/session/session-manager";
 import { messageTexts, stubTool, type TestSession, useSessionHarness, writeLocalUrl } from "./helpers/agent-session-8";
 
@@ -47,6 +47,12 @@ describe("AgentSession /plan-orchestrate", () => {
 
 		const texts = await promptOnce(created, "plan the build");
 
+		// Control: the plan-mode message was injected, so an absent block is the gate's doing, not a missing message.
+		expect(
+			created.session.agent.state.messages.some(
+				message => message.role === "custom" && message.customType === PLAN_MODE_CONTEXT_MESSAGE_TYPE,
+			),
+		).toBe(true);
 		expect(texts.some(text => text.includes("## Orchestrated execution"))).toBe(expected);
 	});
 

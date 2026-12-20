@@ -7,7 +7,8 @@ Plan approved.
 Full plan inlined below; durable copy at `{{planFilePath}}` (identical content).
 {% if orchestrateNotice %}
 Execute as orchestrator under the contract after the plan:
-- Run the plan's `## Orchestration` phases in order; dispatch each phase's units in parallel with their listed `name`, `agent`, owned files, shared `context`, and acceptance.
+- Run the plan's `## Orchestration` phases in order; dispatch each phase's units in parallel, copying each unit's listed fields (`name`, `agent`, `effort`, `solutionSpace`, owned files, Approach steps, acceptance) and the phase's shared `context`.
+- Make the plan's **Inline edits** yourself.
 - Pass each phase's gates before starting the next.
 - Long shared detail: point units at `{{planFilePath}}`; NEVER inline it.
 - No `## Orchestration` section → derive phases and units from **Approach** first.

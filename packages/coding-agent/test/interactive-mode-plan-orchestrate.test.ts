@@ -56,7 +56,31 @@ describe("InteractiveMode /plan-orchestrate", () => {
 		({ mode, session } = harness);
 	}
 
-	async function approvePlan(): Promise<string> {
+	/** The latest `mode_change` journal entry. */
+	function lastModeChange() {
+		const entry = session.sessionManager
+			.getEntries()
+			.filter(candidate => candidate.type === "mode_change")
+			.at(-1);
+		if (entry?.type !== "mode_change") throw new Error("expected a mode_change entry");
+		return entry;
+	}
+
+	/** A second `InteractiveMode` over the same session, as resuming a persisted session builds one. */
+	function resumeMode(): InteractiveMode {
+		mode.stop();
+		return new InteractiveMode(
+			session,
+			"test",
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			createModeTerminal().frame,
+		);
+	}
+
+	async function approvePlan(target: InteractiveMode = mode): Promise<string> {
 		const planFilePath = "local://PLAN.md";
 		const resolved = resolveLocalUrlToPath(planFilePath, {
 			getArtifactsDir: () => session.sessionManager.getArtifactsDir(),
@@ -64,9 +88,9 @@ describe("InteractiveMode /plan-orchestrate", () => {
 		});
 		await Bun.write(resolved, "# Plan\n\nBuild it.");
 		vi.spyOn(session, "getContextUsage").mockReturnValue(undefined);
-		vi.spyOn(mode, "showPlanReview").mockResolvedValue("keep");
+		vi.spyOn(target, "showPlanReview").mockResolvedValue("keep");
 		const prompt = vi.spyOn(session, "prompt").mockResolvedValue(undefined as never);
-		await mode.handlePlanApproval({ planFilePath, planExists: true, title: "PLAN" });
+		await target.handlePlanApproval({ planFilePath, planExists: true, title: "PLAN" });
 		return prompt.mock.calls[0]![0] as string;
 	}
 
@@ -93,15 +117,9 @@ describe("InteractiveMode /plan-orchestrate", () => {
 			expect(prompt).toContain("Build it.");
 			expect(prompt.includes(CONTRACT)).toBe(contract);
 
-			const lastModeChange = session.sessionManager
-				.getEntries()
-				.filter(entry => entry.type === "mode_change")
-				.at(-1);
-			expect(lastModeChange?.type).toBe("mode_change");
-			if (lastModeChange?.type !== "mode_change") throw new Error("expected a mode_change entry");
-			expect(lastModeChange.mode).toBe("none");
-			expect(lastModeChange.data?.approvedPlanFilePath).toBe("local://PLAN.md");
-			expect(lastModeChange.data?.approvedPlanOrchestrate === true).toBe(contract);
+			const approval = lastModeChange();
+			expect(approval.mode).toBe("none");
+			expect(approval.data?.approvedPlanOrchestrate === true).toBe(contract);
 		},
 	);
 
@@ -120,25 +138,67 @@ describe("InteractiveMode /plan-orchestrate", () => {
 		expect(mode.planModeEnabled).toBe(false);
 	});
 
+	it("journals the in-place upgrade as a plan entry that carries the flag", async () => {
+		await createHarness(["read", "task"]);
+		await mode.handlePlanModeCommand();
+		expect(lastModeChange().data?.planOrchestrate).toBeUndefined();
+
+		await mode.handlePlanModeCommand(undefined, undefined, { orchestrate: true });
+
+		const upgrade = lastModeChange();
+		expect(upgrade.mode).toBe("plan");
+		expect(upgrade.data?.planOrchestrate).toBe(true);
+	});
+
+	it("refuses the in-place upgrade without the task tool and keeps the plain plan", async () => {
+		await createHarness(["read"]);
+		await mode.handlePlanModeCommand();
+		expect(mode.planModeEnabled).toBe(true);
+		const showWarning = vi.spyOn(mode, "showWarning").mockImplementation(() => {});
+
+		expect(await mode.handlePlanModeCommand(undefined, undefined, { orchestrate: true })).toBe(false);
+		expect(mode.planModeEnabled).toBe(true);
+		expect(session.getPlanModeState()?.orchestrate).not.toBe(true);
+		expect(showWarning).toHaveBeenCalledTimes(1);
+		// Inside plan mode `/plan` toggles it off, so the refusal must not send the user there.
+		expect(showWarning.mock.calls[0]![0]).not.toContain("Use /plan");
+	});
+
 	it("restores orchestrated plan mode on resume from the session journal", async () => {
 		await createHarness(["read", "task"]);
 		await mode.handlePlanModeCommand(undefined, undefined, { orchestrate: true });
 		expect(session.getPlanModeState()?.orchestrate).toBe(true);
 
-		mode.stop();
-		const resumed = new InteractiveMode(
-			session,
-			"test",
-			undefined,
-			undefined,
-			undefined,
-			undefined,
-			createModeTerminal().frame,
-		);
+		const resumed = resumeMode();
 		try {
 			await resumed.init({ suppressWelcomeIntro: true });
 			expect(resumed.planModeEnabled).toBe(true);
 			expect(session.getPlanModeState()?.orchestrate).toBe(true);
+			expect(resumed.statusLine.facts().planOrchestrate).toBe(true);
+		} finally {
+			resumed.stop();
+		}
+	});
+
+	it("resumes an orchestrated plan as a plain plan without the task tool and approves it without the contract", async () => {
+		await createHarness(["read", "task"]);
+		await mode.handlePlanModeCommand(undefined, undefined, { orchestrate: true });
+		await session.setActiveToolsByName(["read"]);
+
+		const resumed = resumeMode();
+		const showWarning = vi.spyOn(resumed, "showWarning").mockImplementation(() => {});
+		try {
+			await resumed.init({ suppressWelcomeIntro: true });
+			expect(resumed.planModeEnabled).toBe(true);
+			expect(showWarning).toHaveBeenCalledTimes(1);
+			// The stored flag survives for a later resume with `task`; this session plans and approves plain.
+			expect(session.getPlanModeState()?.orchestrate).toBe(true);
+			expect(session.isPlanOrchestrateActive()).toBe(false);
+			expect(resumed.statusLine.facts().plan).toBe(true);
+			expect(resumed.statusLine.facts().planOrchestrate).toBeUndefined();
+
+			expect(await approvePlan(resumed)).not.toContain(CONTRACT);
+			expect(lastModeChange().data?.approvedPlanOrchestrate).toBeUndefined();
 		} finally {
 			resumed.stop();
 		}
