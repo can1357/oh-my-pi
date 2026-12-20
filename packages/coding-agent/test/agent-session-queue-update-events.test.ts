@@ -24,7 +24,12 @@ import { convertToLlm, USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/se
 import { SessionMemory } from "@oh-my-pi/pi-coding-agent/session/session-memory";
 import { TurnRecovery } from "@oh-my-pi/pi-coding-agent/session/turn-recovery";
 import { createExtensionSession, createTestSession, disposeTestSessions } from "./helpers/t-agent-session-7";
-import { refusedTurns, refuseFirstPreparation, refusalDisplayRows } from "../../agent/test/helpers";
+import {
+	createAssistantMessage,
+	refusedTurns,
+	refuseFirstPreparation,
+	refusalDisplayRows,
+} from "../../agent/test/helpers";
 import { refusalRows, refusingAdmission } from "../../ai/test/helpers/refusing-admission";
 import {
 	hold,
@@ -42,6 +47,16 @@ interface QueueSnapshot {
 const EMPTY: QueueSnapshot = { steering: [], followUp: [], liveSteered: 0 };
 
 afterEach(disposeTestSessions);
+
+/** How often `first` and each of `held` occur in `call`'s request, and whether every one of `held` follows `first`. */
+function carriedBehind(call: MockCall | undefined, first: string, held: readonly string[]) {
+	const sent = JSON.stringify(call?.context.messages ?? []);
+	const at = sent.indexOf(first);
+	return {
+		counts: [first, ...held].map(text => sent.split(text).length - 1),
+		behind: at >= 0 && held.every(text => sent.indexOf(text) > at),
+	};
+}
 
 function create(responses: MockHandler[], followUpMode: "all" | "one-at-a-time" = "one-at-a-time") {
 	const { session } = createTestSession({ responses, agent: { convertToLlm, followUpMode } });
@@ -93,6 +108,50 @@ async function claimLiveSteer(finish: boolean) {
 }
 
 describe("AgentSession queue_update events", () => {
+	it("restores a committed original when a selective pop removes only newer pending input before an abort", async () => {
+		const first = "committed original not yet sent";
+		const second = "newer pending input to remove";
+		const h = createTestSession({ messages: [createAssistantMessage([{ type: "text", text: "ready" }])] });
+		h.session.setClientBridge({ capabilities: {}, deferAgentInitiatedTurns: true });
+		const reached = Promise.withResolvers<void>();
+		const proceed = Promise.withResolvers<void>();
+		const detach = h.agent.addBeforeModelCallHook(async () => {
+			reached.resolve();
+			await proceed.promise;
+		});
+		let running: Promise<void> | undefined;
+		try {
+			await h.session.steer(first, undefined, { origin: "outside" });
+			running = h.agent.continue(undefined, { queuedOnly: true });
+			await reached.promise;
+			expect(h.agent.peekSteeringQueue()).toEqual([]);
+			expect(recordedUserMessages(h.agent.peekUndeliveredQueuedMessages(), first)).toBe(1);
+			expect(h.mock.calls).toHaveLength(0);
+			await h.session.steer(second, undefined, { origin: "outside" });
+			expect(h.session.popLastQueuedMessage()).toMatchObject({ text: second, queue: "steering" });
+			h.agent.abort();
+			proceed.resolve();
+			await running;
+			detach();
+
+			expect(recordedUserMessages(h.agent.state.messages, first)).toBe(0);
+			expect(recordedUserMessages(h.agent.peekSteeringQueue(), first)).toBe(1);
+			expect(h.mock.calls).toHaveLength(0);
+			await h.agent.continue(undefined, { queuedOnly: true });
+			expect(h.mock.calls).toHaveLength(1);
+			expect(recordedUserMessages(h.mock.calls[0]!.context.messages, first)).toBe(1);
+			expect(recordedUserMessages(h.agent.state.messages, first)).toBe(1);
+			expect(recordedUserMessages(h.agent.state.messages, second)).toBe(0);
+			expect(h.agent.hasQueuedMessages()).toBe(false);
+		} finally {
+			proceed.resolve();
+			h.agent.abort();
+			await running;
+			detach();
+			await disposeTestSessions();
+		}
+	});
+
 	it("shows both queued follow-ups, then one after removal, then empty after delivery", async () => {
 		const { target, updates } = create([{ content: ["turn one"] }, { content: ["turn two"] }], "all");
 		let streamingAtInject: boolean | undefined;
@@ -195,16 +254,27 @@ describe("AgentSession queue_update events", () => {
 		await target.promptCustomMessage(custom("FOLLOW_CUSTOM"), { streamingBehavior: "followUp" });
 		expect(updates.at(-1)).toEqual({ steering: ["STEER_CUSTOM"], followUp: ["FOLLOW_CUSTOM"], liveSteered: 0 });
 
-		const steerCleared = Promise.withResolvers<void>();
-		target.subscribe(event => event.type === "queue_update" && !event.steering.length && steerCleared.resolve());
+		const steerRecorded = { steering: [], followUp: ["FOLLOW_CUSTOM"], liveSteered: 0 };
+		const steerCleared = Promise.withResolvers<{ recorded: boolean; update: QueueSnapshot | undefined }>();
+		target.subscribe(event => {
+			if (event.type !== "queue_update" || event.steering.length) return;
+			steerCleared.resolve({
+				recorded: JSON.stringify(target.messages).includes("STEER_CUSTOM"),
+				update: updates.at(-1),
+			});
+		});
 		prepare.release();
 		await secondCall.reached;
-		await steerCleared.promise;
-		const steerRecorded = { steering: [], followUp: ["FOLLOW_CUSTOM"], liveSteered: 0 };
-		expect(target.getQueuedMessages()).toMatchObject(steerRecorded);
-		expect(updates.at(-1)).toEqual(steerRecorded);
+		// Its request is written, but the provider has not accepted it, so the transcript has not recorded the steer: it
+		// stays listed, counted as on its way.
+		expect(target.getQueuedMessages()).toMatchObject({
+			steering: ["STEER_CUSTOM"],
+			followUp: ["FOLLOW_CUSTOM"],
+			liveSteered: 1,
+		});
 
 		secondCall.release();
+		expect(await steerCleared.promise).toEqual({ recorded: true, update: steerRecorded });
 		await running;
 		expect(target.getQueuedMessages()).toMatchObject(EMPTY);
 		expect(updates.at(-1)).toEqual(EMPTY);
@@ -439,17 +509,32 @@ describe("AgentSession live steering a refused request touched", () => {
 	});
 
 	// Failure mode: the refused request is a queue drain's own run; once it ends, the drain's settle schedules another
-	// that sends the steer the refused request restored.
-	it("keeps a steer the refused request of a scheduled queue drain claimed queued for a later explicit request", async () => {
+	// that sends the steer the refused request restored. The drain's own steer was never accepted (the refusal came
+	// before its provider started), so it goes back to steering in its place, withheld like the live steer.
+	it("puts back the steer a scheduled queue drain's refused request carried, beside the live steer, for a later explicit request", async () => {
 		const { target, provider, opened } = admittedSession(refuseAfterClaim, {
 			error: new RangeError("publication withdrawn"),
 		});
 		await target.steer("first", undefined, PERSON);
 		await opened;
 		await target.steer("use tabs", undefined, PERSON);
+		await target.waitForIdle();
 
-		await expectRetainedUntilExplicitRequest(target, provider, "publication withdrawn");
-		expect(sentCount(provider.calls[1], "first")).toBe(1);
+		expect(refusedTurns(target.agent.state.messages)).toHaveLength(1);
+		expect(provider.calls).toHaveLength(1);
+		expect(target.getQueuedMessages()).toMatchObject({
+			steering: ["first", "use tabs"],
+			followUp: [],
+			liveSteered: 0,
+		});
+		await target.prompt("next", PERSON);
+		await target.waitForIdle();
+		expect(provider.calls).toHaveLength(2);
+		expect(carriedBehind(provider.calls[1], "next", ["first", "use tabs"])).toEqual({
+			counts: [1, 1, 1],
+			behind: true,
+		});
+		expect(target.getQueuedMessages()).toMatchObject(EMPTY);
 	});
 
 	it("still gives new input its own request after a refused one", async () => {
@@ -835,7 +920,7 @@ describe("AgentSession cohort release ownership", () => {
 
 		it(`drains a parked refused follow-up when explicit input releases ${order} IRC restoration`, async () => {
 			const wake = hold();
-			const { session: target } = createTestSession({
+			const { session: target, mock } = createTestSession({
 				responses: [{ content: ["seeded"] }, wake.response],
 				mock: { handler: { content: ["answered"] } },
 			});
@@ -869,15 +954,33 @@ describe("AgentSession cohort release ownership", () => {
 			if (releaseFirst) await target.followUp(EXPLICIT, undefined, PERSON);
 			wake.release();
 			await target.waitForIdle();
-			if (!releaseFirst) {
+			if (releaseFirst) {
+				// Parked during EXPLICIT's request, RETAINED was not ready for it: it stays held for a later explicit request.
+				expect(target.getQueuedMessages()).toMatchObject({ followUp: [RETAINED] });
+				expect(target.agent.hasDeliverableQueuedMessages()).toBe(false);
+				expect(
+					countRequestsCarrying(
+						mock.calls.map(call => call.context),
+						RETAINED,
+						true,
+					),
+				).toBe(0);
+				expect(recordedUserMessages(target.messages, EXPLICIT)).toBe(1);
+				const later = "later explicit task";
+				await target.followUp(later, undefined, PERSON);
+				await target.waitForIdle();
+				expect([
+					recordedUserMessages(target.messages, RETAINED),
+					recordedUserMessages(target.messages, later),
+				]).toEqual([1, 1]);
+			} else {
 				await target.followUp(EXPLICIT, undefined, PERSON);
 				await target.waitForIdle();
+				expect([
+					recordedUserMessages(target.messages, RETAINED),
+					recordedUserMessages(target.messages, EXPLICIT),
+				]).toEqual([1, 1]);
 			}
-
-			expect([
-				recordedUserMessages(target.messages, RETAINED),
-				recordedUserMessages(target.messages, EXPLICIT),
-			]).toEqual([1, 1]);
 			expect(target.getQueuedMessages()).toMatchObject(EMPTY);
 		});
 	}
@@ -903,6 +1006,8 @@ describe("AgentSession cohort release ownership", () => {
 		expect(target.getQueuedMessages()).toMatchObject(EMPTY);
 	});
 
+	// An inside steer is automatic: after the refusal it is held with the refused follow-up, and the next explicit
+	// request carries both once, behind its own item. An outside steer is the person's request and carries them itself.
 	it.each([
 		{ label: "inside user-attributed", origin: "inside", attribution: "user", releases: false },
 		{ label: "outside agent-attributed", origin: "outside", attribution: "agent", releases: true },
@@ -925,51 +1030,62 @@ describe("AgentSession cohort release ownership", () => {
 				instruction,
 				true,
 			),
-		).toBeGreaterThan(0);
+		).toBe(row.releases ? 1 : 0);
+		expect(target.getSessionStatsWithoutAiu().userMessages).toBe(before + (row.releases ? 2 : 0));
+
+		await target.followUp(EXPLICIT, undefined, PERSON);
+		await target.waitForIdle();
+		if (!row.releases) {
+			expect(carriedBehind(mock.calls.at(-1), EXPLICIT, [RETAINED, instruction])).toEqual({
+				counts: [1, 1, 1],
+				behind: true,
+			});
+		}
 		expect(
 			target.messages.filter(
 				message => message.role === "user" && JSON.stringify(message.content).includes(instruction),
 			),
 		).toMatchObject([{ attribution: row.attribution }]);
-		expect(target.getSessionStatsWithoutAiu().userMessages).toBe(before + 1 + (row.releases ? 1 : 0));
-		expect(target.getQueuedMessages()).toMatchObject({ followUp: row.releases ? [] : [RETAINED] });
-
-		await target.followUp(EXPLICIT, undefined, PERSON);
-		await target.waitForIdle();
 		expect(recordedUserMessages(target.messages, RETAINED)).toBe(1);
 		expect(recordedUserMessages(target.messages, EXPLICIT)).toBe(1);
 		expect(target.getSessionStatsWithoutAiu().userMessages).toBe(before + 3);
 		expect(target.getQueuedMessages()).toMatchObject(EMPTY);
 	});
 
-	it("delivers a synthetic follow-up without releasing the older refused follow-up", async () => {
-		const { session: target } = createTestSession({ mock: { handler: { content: ["answered"] } } });
+	// Failure mode: a synthetic follow-up after the refusal reaches the model on its own, or releases the follow-up the
+	// refusal withheld. It is automatic: held with that follow-up, the next explicit request carries both once.
+	it("holds a synthetic follow-up with the older refused follow-up for the next explicit request", async () => {
+		const { session: target, mock } = createTestSession({ mock: { handler: { content: ["answered"] } } });
 		await target.prompt("seed");
 		refuseFirstPreparation(target.agent, new RangeError("old drain refused"));
 		await target.followUp(RETAINED, undefined, PERSON);
 		await target.waitForIdle();
-		await target.followUp("automatic execution directive", undefined, { synthetic: true, attribution: "agent" });
+		const directive = "automatic execution directive";
+		await target.followUp(directive, undefined, { synthetic: true, attribution: "agent" });
 		await target.waitForIdle();
 
-		expect(recordedUserMessages(target.messages, RETAINED)).toBe(0);
 		expect(
-			target.messages.filter(
-				message =>
-					message.role === "developer" &&
-					JSON.stringify(message.content).includes("automatic execution directive"),
+			countRequestsCarrying(
+				mock.calls.map(call => call.context),
+				directive,
 			),
-		).toHaveLength(1);
-		expect(target.getQueuedMessages()).toMatchObject({ followUp: [RETAINED] });
+		).toBe(0);
+		expect(recordedUserMessages(target.messages, RETAINED)).toBe(0);
 		await target.followUp(EXPLICIT, undefined, PERSON);
 		await target.waitForIdle();
+		expect(carriedBehind(mock.calls.at(-1), EXPLICIT, [RETAINED, directive])).toEqual({
+			counts: [1, 1, 1],
+			behind: true,
+		});
 		expect(recordedUserMessages(target.messages, RETAINED)).toBe(1);
 		expect(target.getQueuedMessages()).toMatchObject(EMPTY);
 	});
 
-	// Failure mode: a synthetic prompt its caller marks as no deliberate user action (`userInitiated: false`) releases
-	// the cohort a refusal withheld, on the idle route as a prompt and on the streaming route as queued input.
+	// Failure mode: a synthetic prompt its caller marks as no deliberate user action (`userInitiated: false`) reaches
+	// the model while the refusal holds, or releases the cohort the refusal withheld, on the idle route as a prompt and
+	// on the streaming route as queued input. It is automatic: held, the next explicit request carries it once.
 	it.each([{ route: "idle" }, { route: "streaming" }])(
-		"delivers an automatic synthetic prompt on the $route route without releasing the older refused follow-up",
+		"holds an automatic synthetic prompt on the $route route with the older refused follow-up for the next explicit request",
 		async ({ route }) => {
 			const AUTOMATIC = "automatic synthetic directive";
 			const wake = hold();
@@ -986,7 +1102,7 @@ describe("AgentSession cohort release ownership", () => {
 			if (route === "idle") {
 				await target.prompt(AUTOMATIC, automatic);
 			} else {
-				// An agent-started run takes the prompt as queued input; it releases nothing itself.
+				// A run of the session's own input takes no automatic input while the refusal holds it.
 				const { inFlight: waking } = await holdUnrelatedWake(target, wake);
 				await target.prompt(AUTOMATIC, { ...automatic, streamingBehavior: "followUp" });
 				wake.release();
@@ -994,11 +1110,14 @@ describe("AgentSession cohort release ownership", () => {
 			}
 			await target.waitForIdle();
 
-			expect(mock.calls.some(call => JSON.stringify(call.context.messages).includes(AUTOMATIC))).toBe(true);
+			expect(mock.calls.some(call => JSON.stringify(call.context.messages).includes(AUTOMATIC))).toBe(false);
 			expect(recordedUserMessages(target.messages, RETAINED)).toBe(0);
-			expect(target.getQueuedMessages()).toMatchObject({ followUp: [RETAINED] });
 			await target.followUp(EXPLICIT, undefined, PERSON);
 			await target.waitForIdle();
+			expect(carriedBehind(mock.calls.at(-1), EXPLICIT, [RETAINED, AUTOMATIC])).toEqual({
+				counts: [1, 1, 1],
+				behind: true,
+			});
 			expect([
 				recordedUserMessages(target.messages, RETAINED),
 				recordedUserMessages(target.messages, EXPLICIT),
@@ -1046,7 +1165,7 @@ describe("AgentSession cohort release ownership", () => {
 		},
 	);
 
-	it("delivers automatic input queued after a refusal before its old scheduled drain settles", async () => {
+	it("holds automatic input queued after a refusal before its old scheduled drain settles, for the next explicit request", async () => {
 		const automatic = "automatic input during refused settlement";
 		const { session: target, mock } = createTestSession({
 			mock: { handler: { content: ["answered"] } },
@@ -1072,11 +1191,14 @@ describe("AgentSession cohort release ownership", () => {
 			settlement.release();
 			await target.waitForIdle();
 
-			expect(mock.calls.some(call => JSON.stringify(call.context.messages).includes(automatic))).toBe(true);
+			expect(mock.calls.some(call => JSON.stringify(call.context.messages).includes(automatic))).toBe(false);
 			expect(recordedUserMessages(target.messages, RETAINED)).toBe(0);
-			expect(target.getQueuedMessages()).toMatchObject({ followUp: [RETAINED] });
 			await target.followUp(EXPLICIT, undefined, PERSON);
 			await target.waitForIdle();
+			expect(carriedBehind(mock.calls.at(-1), EXPLICIT, [RETAINED, automatic])).toEqual({
+				counts: [1, 1, 1],
+				behind: true,
+			});
 			expect([
 				recordedUserMessages(target.messages, RETAINED),
 				recordedUserMessages(target.messages, EXPLICIT),
@@ -1090,7 +1212,7 @@ describe("AgentSession cohort release ownership", () => {
 
 	for (const caller of ["commit reminder", "task notice"]) {
 		it.each([{ route: "idle" }, { route: "streaming" }])(
-			`delivers an unflagged automatic ${caller} on the $route route without releasing refused input`,
+			`holds an unflagged automatic ${caller} on the $route route with refused input for the next explicit request`,
 			async ({ route }) => {
 				const automatic = `automatic ${caller} input`;
 				const wake = hold();
@@ -1117,8 +1239,16 @@ describe("AgentSession cohort release ownership", () => {
 				}
 				await target.waitForIdle();
 
-				expect(mock.calls.some(call => JSON.stringify(call.context.messages).includes(automatic))).toBe(true);
+				expect(mock.calls.some(call => JSON.stringify(call.context.messages).includes(automatic))).toBe(false);
 				expect(recordedUserMessages(target.messages, RETAINED)).toBe(0);
+				// Held, the automatic input is not recorded: the seed is the only user message.
+				expect(target.getSessionStatsWithoutAiu().userMessages).toBe(1);
+				await target.followUp(EXPLICIT, undefined, PERSON);
+				await target.waitForIdle();
+				expect(carriedBehind(mock.calls.at(-1), EXPLICIT, [RETAINED, automatic])).toEqual({
+					counts: [1, 1, 1],
+					behind: true,
+				});
 				const delivered = target.messages.filter(
 					message =>
 						(message.role === "user" || message.role === "developer") &&
@@ -1126,10 +1256,6 @@ describe("AgentSession cohort release ownership", () => {
 				);
 				expect(delivered).toHaveLength(1);
 				expect(delivered[0]).toMatchObject({ attribution: "agent" });
-				expect(target.getSessionStatsWithoutAiu().userMessages).toBe(route === "idle" ? 1 : 2);
-				expect(target.getQueuedMessages()).toMatchObject({ followUp: [RETAINED] });
-				await target.followUp(EXPLICIT, undefined, PERSON);
-				await target.waitForIdle();
 				expect(recordedUserMessages(target.messages, RETAINED)).toBe(1);
 				expect(target.getQueuedMessages()).toMatchObject(EMPTY);
 			},
@@ -1145,7 +1271,8 @@ describe("AgentSession cohort release ownership", () => {
 		"streaming extension user message",
 	]) {
 		// Outside input through the extension send API starts a run of its own and releases nothing; through a
-		// prompt-family entry it is a person's request.
+		// prompt-family entry it is a person's request. Unflagged and inside input is automatic: the refusal holds it,
+		// and the next explicit request carries it once, behind its own item.
 		it.each([
 			{
 				label: "outside agent-written",
@@ -1189,16 +1316,23 @@ describe("AgentSession cohort release ownership", () => {
 					await waking;
 					await target.waitForIdle();
 
-					expect(mock.calls.some(call => JSON.stringify(call.context.messages).includes(automatic))).toBe(true);
+					const held = origin !== "outside";
+					expect(mock.calls.some(call => JSON.stringify(call.context.messages).includes(automatic))).toBe(!held);
 					expect(recordedUserMessages(target.messages, RETAINED)).toBe(releases ? 1 : 0);
+					expect(target.agent.hasQueuedMessages()).toBe(!releases);
+					await target.followUp(EXPLICIT, undefined, PERSON);
+					await target.waitForIdle();
+					if (held) {
+						expect(carriedBehind(mock.calls.at(-1), EXPLICIT, [RETAINED, automatic])).toEqual({
+							counts: [1, 1, 1],
+							behind: true,
+						});
+					}
 					const delivered = target.messages.filter(
 						message => "content" in message && JSON.stringify(message.content).includes(automatic),
 					);
 					expect(delivered).toHaveLength(1);
 					expect(delivered[0]).toMatchObject({ attribution });
-					expect(target.agent.hasQueuedMessages()).toBe(!releases);
-					await target.followUp(EXPLICIT, undefined, PERSON);
-					await target.waitForIdle();
 					expect(recordedUserMessages(target.messages, RETAINED)).toBe(1);
 					expect(target.getQueuedMessages()).toMatchObject(EMPTY);
 				} finally {
@@ -1259,12 +1393,16 @@ describe("AgentSession cohort release ownership", () => {
 		await target.runIdleCompaction();
 		await target.waitForIdle();
 
-		expect(ends).toEqual([true]);
+		// Idle compaction is automatic side work: the hold keeps it from starting at all.
+		expect(ends).toEqual([]);
 		expect(mock.calls).toHaveLength(1);
 		expect(recordedUserMessages(target.messages, RETAINED)).toBe(0);
 		expect(target.getQueuedMessages()).toMatchObject({ followUp: [RETAINED] });
 		await target.followUp(EXPLICIT, undefined, PERSON);
 		await target.waitForIdle();
+		// The usage denial refused the person's own follow-up, which stays the person's request: the next request
+		// carries it and the new follow-up once each, in the order they were queued.
+		expect(carriedBehind(mock.calls.at(-1), RETAINED, [EXPLICIT])).toEqual({ counts: [1, 1], behind: true });
 		expect(recordedUserMessages(target.messages, RETAINED)).toBe(1);
 		expect(recordedUserMessages(target.messages, EXPLICIT)).toBe(1);
 		expect(target.getQueuedMessages()).toMatchObject(EMPTY);
@@ -1389,7 +1527,7 @@ describe("AgentSession closure input release boundaries", () => {
 		await target.waitForIdle();
 		const waking = target.sendCustomMessage(
 			{ customType: "closure-wake", content: "unrelated wake", display: false },
-			{ triggerTurn: true },
+			{ triggerTurn: true, origin: "outside" },
 		);
 		try {
 			await wake.reached;
@@ -1411,7 +1549,8 @@ describe("AgentSession closure input release boundaries", () => {
 	});
 
 	// Through a prompt-family entry outside input is a person's request, so its aside releases; through the extension
-	// send API it starts its own delivery and releases nothing. Unflagged input is automatic and releases nothing.
+	// send API it starts its own delivery and releases nothing. Inside and unflagged input is automatic: the refusal
+	// holds the aside, and the next explicit request carries it once, behind its own item.
 	for (const route of ["prompt", "custom prompt", "extension user send"] as const) {
 		it.each([
 			{ label: "outside", origin: "outside", releases: route !== "extension user send" },
@@ -1432,7 +1571,7 @@ describe("AgentSession closure input release boundaries", () => {
 				await target.waitForIdle();
 				const waking = target.sendCustomMessage(
 					{ customType: "closure-wake", content: "unrelated wake", display: false },
-					{ triggerTurn: true },
+					{ triggerTurn: true, origin: "outside" },
 				);
 				const aside = "closure noninterrupting instruction";
 				try {
@@ -1451,16 +1590,24 @@ describe("AgentSession closure input release boundaries", () => {
 					await waking;
 					await target.waitForIdle();
 
+					const held = row.origin !== "outside";
 					expect(recordedUserMessages(target.messages, retained)).toBe(row.releases ? 1 : 0);
 					expect(
 						countRequestsCarrying(
 							mock.calls.map(call => call.context),
 							aside,
-						),
-					).toBeGreaterThan(0);
-					expect(target.getQueuedMessages()).toMatchObject({ followUp: row.releases ? [] : [retained] });
+						) > 0,
+					).toBe(!held);
+					if (!held)
+						expect(target.getQueuedMessages()).toMatchObject({ followUp: row.releases ? [] : [retained] });
 					await target.prompt("later outside release", { origin: "outside" });
 					await target.waitForIdle();
+					if (held) {
+						expect(carriedBehind(mock.calls.at(-1), "later outside release", [retained, aside])).toEqual({
+							counts: [1, 1, 1],
+							behind: true,
+						});
+					}
 					expect(recordedUserMessages(target.messages, retained)).toBe(1);
 				} finally {
 					wake.release();
@@ -1520,16 +1667,25 @@ describe("AgentSession closure input release boundaries", () => {
 		}
 		await target.waitForIdle();
 
+		// An inside or unflagged leading prompt is automatic: the refusal holds it and its follow-up batch, and the next
+		// explicit request carries them once, behind its own item.
+		const held = row.origin !== "outside";
 		expect(recordedUserMessages(target.messages, retained)).toBe(row.releases ? 1 : 0);
 		expect(
 			countRequestsCarrying(
 				mock.calls.map(call => call.context),
 				leading,
-			),
-		).toBeGreaterThan(0);
-		expect(recordedUserMessages(target.messages, next)).toBe(1);
+			) > 0,
+		).toBe(!held);
+		expect(recordedUserMessages(target.messages, next)).toBe(held ? 0 : 1);
 		await target.prompt("later outside release", { origin: "outside" });
 		await target.waitForIdle();
+		if (held) {
+			expect(carriedBehind(mock.calls.at(-1), "later outside release", [retained, leading, next])).toEqual({
+				counts: [1, 1, 1, 1],
+				behind: true,
+			});
+		}
 		expect(recordedUserMessages(target.messages, retained)).toBe(1);
 		expect(recordedUserMessages(target.messages, next)).toBe(1);
 	});

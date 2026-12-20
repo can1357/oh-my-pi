@@ -123,7 +123,7 @@ export type YieldCompaction = ConversationPosition & {
 
 export type SubmittedUserInput = {
 	text: string;
-	/** Preserved from the actual producer through pending-input and main-loop dispatch. */
+	/** @internal Preserved from the actual producer through pending-input and main-loop dispatch. */
 	origin?: InputOrigin;
 	richText?: readonly RichTextPart[];
 	/** Submission time shared by the optimistic prompt bubble and its persisted turn. */
@@ -919,6 +919,7 @@ export interface InteractiveModeContext {
 			display?: boolean;
 			streamingBehavior?: "steer" | "followUp";
 			followUps?: PromptFollowUp[];
+			/** @internal */
 			origin?: InputOrigin;
 		},
 		options?: { preserveDraft?: boolean; clearEditor?: boolean },

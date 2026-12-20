@@ -442,6 +442,101 @@ describe("cost gate in a running session", () => {
 		expect(session.costCapRefusal?.spent).toBe(1.2);
 	});
 
+	// Failure mode: a request sent after an abort skips the cap check, so retrying the interrupted turn is billed past
+	// the cap.
+	it("refuses the request a retry sends after an abort once the cap is reached", async () => {
+		let calls = 0;
+		const streaming = Promise.withResolvers<void>();
+		registerCustomApi(api, (_model, _context, options) => {
+			if (calls++ > 0) return streamOf(response(0.1));
+			const stream = new AssistantMessageEventStream();
+			const partial = createAssistantMessage("");
+			queueMicrotask(() => {
+				stream.push({ type: "start", partial });
+				streaming.resolve();
+			});
+			options?.signal?.addEventListener(
+				"abort",
+				() => stream.push({ type: "error", reason: "aborted", error: { ...partial, stopReason: "aborted" } }),
+				{ once: true },
+			);
+			return stream;
+		});
+		const session = await createSession();
+		const running = session.prompt("first");
+		await streaming.promise;
+		session.costGate.record(1.2);
+		await session.abort();
+		await running;
+		await session.waitForIdle();
+
+		expect(await session.retry()).toBe(true);
+		await session.waitForIdle();
+
+		expect(calls).toBe(1);
+		expect(session.costCapRefusal?.spent).toBe(1.2);
+	});
+
+	// Failure mode: a compaction past the cap still sends its summary request, or tries another model or method, and is
+	// billed past the cap the person set.
+	it("sends no compaction request once a response reaches the cap", async () => {
+		let sent = 0;
+		registerCustomApi(api, (_model, _context, options) => {
+			const stream = new AssistantMessageEventStream();
+			try {
+				// A provider admits its request right before it sends it.
+				options?.beforeDispatch?.();
+			} catch (error) {
+				queueMicrotask(() => stream.fail(error));
+				return stream;
+			}
+			const message = response(sent++ === 0 ? 1.2 : 0.1);
+			// Past the compaction threshold, half of the 200k-token window.
+			message.usage.input = 150_000;
+			message.usage.totalTokens = 150_000;
+			queueMicrotask(() => stream.push({ type: "done", reason: "stop", message }));
+			return stream;
+		});
+		// The 4096-token test model is too small for automatic maintenance to make room in.
+		const spec = { ...costModelSpec, contextWindow: 200_000 };
+		const session = await createSession(
+			{
+				"session.maxCost": 1,
+				"compaction.enabled": true,
+				"compaction.asyncEnabled": false,
+				"compaction.thresholdPercent": 50,
+				"compaction.keepRecentTokens": 1,
+				"compaction.autoContinue": false,
+				"compaction.methodOrder": ["soft"],
+			},
+			{
+				model: buildModel({
+					...spec,
+					api,
+					provider: "llama.cpp",
+					baseUrl: "http://127.0.0.1:8080/v1",
+				} as ModelSpec<Api>) as Model<Api>,
+			},
+		);
+		session.modelRegistry.registerProvider("llama.cpp", {
+			api,
+			baseUrl: "http://127.0.0.1:8080/v1",
+			apiKey: "test-key",
+			models: [spec],
+		});
+		const compacted = Promise.withResolvers<Extract<AgentSessionEvent, { type: "auto_compaction_end" }>>();
+		session.subscribe(event => {
+			if (event.type === "auto_compaction_end") compacted.resolve(event);
+		});
+
+		await prompt(session, "first");
+		const end = await compacted.promise;
+		await session.waitForIdle();
+
+		expect(sent).toBe(1);
+		expect(end.errorMessage).toContain("Cost cap reached");
+	});
+
 	it("sends no title request once the session is at its cap", async () => {
 		const provider = scriptedProvider(response(1.2));
 		const session = await createSession({

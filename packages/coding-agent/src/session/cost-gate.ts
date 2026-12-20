@@ -1,5 +1,6 @@
 import type { StreamFn } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessageEventStream } from "@oh-my-pi/pi-ai";
+import { admitWithinRequest } from "@oh-my-pi/pi-ai/utils/transport-fetch";
 import type { Settings } from "../config/settings";
 import { cfgSessionMaxCost, cfgSessionWarnCost } from "./settings";
 
@@ -140,13 +141,19 @@ export class CostGate implements CostGateApi {
  * sent, and adds its cost to that gate. Wrap the function that sends one
  * provider attempt (inside concurrency slots and retry loops), so a request
  * that waited for a slot or retries is checked when it actually goes out.
+ * A refusal is the request's admission refusal: the request's root records it,
+ * so no retry, fallback method or candidate model of that request sends, or
+ * else its owner is told through `onDispatchRefusal`, before it fails with it.
  */
 export function guardStreamFn(streamFn: StreamFn, currentGate: () => CostGateApi | undefined): StreamFn {
 	return (model, context, options) => {
 		const gate = currentGate();
 		if (!gate) return streamFn(model, context, options);
-		const refusal = gate.check();
-		if (refusal) return Promise.reject(new CostCapError(refusal));
+		try {
+			admitWithinRequest(options, () => admitThroughGate(gate));
+		} catch (error) {
+			return Promise.reject(error);
+		}
 		const stream = streamFn(model, context, options);
 		return stream instanceof Promise ? stream.then(sent => gate.meter(sent)) : gate.meter(stream);
 	};

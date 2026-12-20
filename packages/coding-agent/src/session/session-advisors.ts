@@ -541,7 +541,7 @@ export interface AdvisorMessageDeliveryOptions {
 	acceptTerminalEmptyStop?: boolean;
 }
 
-/** Session capabilities borrowed by the advisor controller. */
+/** @internal Session capabilities borrowed by the advisor controller; only AgentSession implements it. */
 export interface SessionAdvisorsHost {
 	agent: Agent;
 	sessionManager: SessionManager;
@@ -2290,6 +2290,9 @@ export class SessionAdvisors {
 		);
 		const assistantFailure = failedMessage?.stopReason === "error" ? failedMessage : undefined;
 		if (assistantFailure?.content.some(block => block.type === "toolCall")) return false;
+		// A request its admission refused (the session's cost cap, the only admission on advisor requests) ends the turn:
+		// another model would be refused the same way, and the refusal says nothing about this model's health.
+		if (assistantFailure?.errorDispatchRefused) return false;
 
 		const currentModel = advisor.agent.state.model;
 		const message = assistantFailure?.errorMessage ?? (error instanceof Error ? error.message : String(error));
@@ -3197,7 +3200,7 @@ export class SessionAdvisors {
 		this.#advisorMemoryPrompt = memoryPrompt;
 	}
 
-	/** The memory block advisor runtimes build their system prompts with ({@link setMemoryPrompt}). */
+	/** @internal The memory block advisor runtimes build their system prompts with ({@link setMemoryPrompt}). */
 	get memoryPrompt(): string | undefined {
 		return this.#advisorMemoryPrompt;
 	}

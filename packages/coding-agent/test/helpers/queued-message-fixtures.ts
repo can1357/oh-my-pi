@@ -37,14 +37,17 @@ export function collectRetries(session: AgentSession): string[] {
 	return retries;
 }
 
-/** Starts an unrelated automatic wake, waits until it is held, and leaves its send in flight. */
+/**
+ * Starts an unrelated wake of the session's own input (outside input an extension relays), waits until it is held,
+ * and leaves its send in flight. Its own input starts a run while a refusal's hold stands; automatic input would not.
+ */
 export async function holdUnrelatedWake(
 	session: AgentSession,
 	wake: { reached: Promise<void> },
 ): Promise<{ inFlight: Promise<boolean> }> {
 	const inFlight = session.sendCustomMessage(
 		{ customType: "unrelated-wake", content: "background wake", display: false, attribution: "agent" },
-		{ triggerTurn: true },
+		{ triggerTurn: true, origin: "outside" },
 	);
 	await wake.reached;
 	return { inFlight };

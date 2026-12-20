@@ -1959,19 +1959,22 @@ describe("AgentSession automatic continuations after an accepted refusal", () =>
 		expect(calls.count).toBe(afterExplicit + 1);
 	});
 
-	// Failure mode: the hold outlives the transcript that holds the refused turn, so a new session still keeps inside
-	// input from running.
-	it("starts a run for inside input once a new session replaces the refused transcript", async () => {
-		const { agent, calls } = scriptedAgent([refusedTurn, finish()]);
+	// Failure mode: a new session ends the hold, so inside input sent after it runs although no explicit request has
+	// carried what the refusal held. A reset never ends a hold: the next explicit request does, carrying it once.
+	it("keeps inside input held after a new session until the next explicit request", async () => {
+		const contexts: Context[] = [];
+		const { agent, calls } = scriptedAgent([refusedTurn, recorded(contexts, finish())]);
 		const s = start({ agent });
 
 		await run(s, "First request");
 		await s.abort();
 		await s.newSession();
-		expect(await s.prompt(INSIDE_WORK, { origin: "inside" })).toBe(true);
+		expect(await s.prompt(INSIDE_WORK, { origin: "inside" })).toBe(false);
 		await s.waitForIdle();
+		expect(calls.count).toBe(1);
 
-		expect(calls.count).toBe(2);
+		await run(s, "Next request");
+		expect(lastRequestCarries(contexts, [INSIDE_WORK]).counts).toEqual([1]);
 	});
 
 	const HELD_WORK = "Held inside work";
@@ -2648,7 +2651,7 @@ describe("AgentSession automatic continuations after an accepted refusal", () =>
 		const { s, accepted, unwind } = startUsageRefusedRun({ sideStreamFn: side.sideStreamFn });
 		const running = s.prompt("First request", PERSON);
 		await accepted;
-		expect(s.agent.runRefused).toBe(true);
+		expect(s.agent.refusalGeneration).toBe(1);
 		expect(s.isStreaming).toBe(true);
 
 		const result = await s
@@ -2828,7 +2831,8 @@ describe("AgentSession automatic continuations after an accepted refusal", () =>
 			const taken = contexts.findIndex(context => mentions(context.messages, BLOCKED_ENTRY));
 			expect(taken).toBeGreaterThanOrEqual(0);
 			for (const held of [AGENT_NOTICE, MCP_MARKER]) {
-				expect(contexts.slice(0, taken + 1).some(context => mentions(context.messages, held))).toBe(false);
+				expect(contexts.slice(0, taken).some(context => mentions(context.messages, held))).toBe(false);
+				expect(lastRequestCarries([contexts[taken]!], [BLOCKED_ENTRY, held]).ordered).toBe(true);
 			}
 			expect(lastRequestCarries(contexts, [BLOCKED_ENTRY, AGENT_NOTICE, MCP_MARKER]).counts).toEqual([1, 1, 1]);
 			return;
@@ -3021,10 +3025,10 @@ describe("AgentSession automatic continuations after an accepted refusal", () =>
 		expect(contexts.some(context => mentions(context.messages, JOB_RESULT))).toBe(true);
 	});
 
-	// Failure mode: a resume releases what was held for the drain its abort starts, but no drain starts while queue
-	// drains are paused; the released input waits deliverable, and the run a peer's IRC message starts takes it. The
-	// drain that starts once the pause ends releases and carries it.
-	it("keeps input a resume left for its drain out of a peer's run while queue drains are paused", async () => {
+	// Failure mode: a resume's release waits for a queue drain, and no drain starts while queue drains are paused; the
+	// released input waits deliverable, and the run a peer's IRC message starts takes it. A resume is an explicit request
+	// of its own: its continuation, not a drain, carries what was held once, and the peer's run carries none of it.
+	it("sends held input in a resume's own run while queue drains are paused, not a peer's", async () => {
 		const contexts: Context[] = [];
 		const s = await startStreamingWithHeldInput(contexts);
 
@@ -3032,9 +3036,14 @@ describe("AgentSession automatic continuations after an accepted refusal", () =>
 			await s.resume();
 			await s.deliverIrcMessage(peerMessage("peer-while-paused"));
 			await s.waitForIdle();
-			for (const held of [KEPT_PROMPT, AGENT_NOTICE, MCP_MARKER]) {
-				expect(contexts.some(context => mentions(context.messages, held))).toBe(false);
+			const resumed = contexts.findIndex(context => mentions(context.messages, KEPT_PROMPT));
+			expect(resumed).toBe(1);
+			for (const held of [AGENT_NOTICE, MCP_MARKER]) {
+				expect(contexts.slice(0, resumed).some(context => mentions(context.messages, held))).toBe(false);
 			}
+			expect(lastRequestCarries([contexts[resumed]!], [KEPT_PROMPT, AGENT_NOTICE, MCP_MARKER]).counts).toEqual([
+				1, 1, 1,
+			]);
 		});
 		await s.waitForIdle();
 
@@ -3135,7 +3144,8 @@ describe("AgentSession automatic continuations after an accepted refusal", () =>
 		const taken = contexts.findIndex(context => mentions(context.messages, EXPLICIT_FOLLOW_UP));
 		expect(taken).toBeGreaterThan(0);
 		for (const held of [HELD_USER_TEXT, AGENT_NOTICE, MCP_MARKER]) {
-			expect(contexts.slice(0, taken + 1).some(context => mentions(context.messages, held))).toBe(false);
+			expect(contexts.slice(0, taken).some(context => mentions(context.messages, held))).toBe(false);
+			expect(lastRequestCarries([contexts[taken]!], [EXPLICIT_FOLLOW_UP, held]).ordered).toBe(true);
 		}
 		expect(
 			lastRequestCarries(contexts, [EXPLICIT_FOLLOW_UP, HELD_USER_TEXT, AGENT_NOTICE, MCP_MARKER]).counts,
@@ -3228,7 +3238,8 @@ describe("AgentSession automatic continuations after an accepted refusal", () =>
 		const taken = contexts.findIndex(context => mentions(context.messages, EXPLICIT_FOLLOW_UP));
 		expect(taken).toBeGreaterThan(0);
 		for (const held of [HELD_USER_TEXT, AGENT_NOTICE, MCP_MARKER]) {
-			expect(contexts.slice(0, taken + 1).some(context => mentions(context.messages, held))).toBe(false);
+			expect(contexts.slice(0, taken).some(context => mentions(context.messages, held))).toBe(false);
+			expect(lastRequestCarries([contexts[taken]!], [EXPLICIT_FOLLOW_UP, held]).ordered).toBe(true);
 		}
 		expect(
 			lastRequestCarries(contexts, [OWN_FOLLOW_UP, EXPLICIT_FOLLOW_UP, HELD_USER_TEXT, AGENT_NOTICE, MCP_MARKER])
@@ -3377,12 +3388,12 @@ describe("AgentSession automatic continuations after an accepted refusal", () =>
 	const REFUSED_FOLLOW_UP = "Follow-up the person typed whose drain's memory check then refuses it";
 	const LATER_INPUT = "Input the person sent while that memory check waited";
 
-	// Failure mode: the person's next input (a follow-up, or an aside) arrives while the first follow-up's drain has
-	// claimed the agent and its memory check waits; that check then refuses the first one's batch, so the claim starts
-	// no run, and the later input, joined to that claim, loses its release with it: it waits withheld, and nothing sends
-	// it. It keeps its own release: its own run (its drain, or for the aside its IRC wake) sends it with the refused
-	// follow-up and the held MCP notice, each once. The held notice is a yield entry, so the drain's first batch is the
-	// follow-up whose memory check refuses it.
+	// Failure mode: the person's next input B (a follow-up, or an aside) arrives while the first follow-up A's drain has
+	// claimed the agent and its memory check waits; that check then refuses A's batch, so the claim starts no run, and B,
+	// joined to that claim, loses its release with it: it waits withheld, and nothing sends it. B keeps its own release:
+	// its own run (its drain, or for the aside its IRC wake) sends it with the input held before it entered (the MCP
+	// notice, a yield entry) once, but not A, which the refusal accepted after B entered holds; the next explicit request
+	// after that refusal carries A once.
 	it.each<{ name: string; send: (s: AgentSession) => Promise<unknown> }>([
 		{ name: "a follow-up", send: s => s.followUp(LATER_INPUT, undefined, PERSON) },
 		{ name: "an aside", send: s => s.prompt(LATER_INPUT, { ...PERSON, streamingBehavior: "aside" }) },
@@ -3390,7 +3401,12 @@ describe("AgentSession automatic continuations after an accepted refusal", () =>
 		"sends $name sent during a claim that its own dequeue then refuses in its own run, with the held input once",
 		async ({ send }) => {
 			const contexts: Context[] = [];
-			const { agent, calls } = scriptedAgent([refusedTurn, recorded(contexts, finish())]);
+			const { agent, calls } = scriptedAgent([
+				refusedTurn,
+				recorded(contexts, finish()),
+				recorded(contexts, finish()),
+				recorded(contexts, finish()),
+			]);
 			const s = start({ agent });
 			registerYieldKind(s, MCP_KIND);
 			await run(s, "First request");
@@ -3413,6 +3429,9 @@ describe("AgentSession automatic continuations after an accepted refusal", () =>
 			await s.waitForIdle();
 
 			expect(calls.count).toBeGreaterThan(1);
+			expect(lastRequestCarries(contexts, [REFUSED_FOLLOW_UP, LATER_INPUT, MCP_MARKER]).counts).toEqual([0, 1, 1]);
+
+			await run(s, "Request after the refusal of the first follow-up");
 			expect(lastRequestCarries(contexts, [REFUSED_FOLLOW_UP, LATER_INPUT, MCP_MARKER]).counts).toEqual([1, 1, 1]);
 		},
 	);
@@ -3681,7 +3700,8 @@ describe("AgentSession automatic continuations after an accepted refusal", () =>
 		expect(taken).toBeGreaterThan(0);
 		const held = [HELD_USER_TEXT, AGENT_NOTICE, MCP_MARKER, HELD_NEXT_TURN];
 		for (const text of held) {
-			expect(contexts.slice(0, taken + 1).some(context => mentions(context.messages, text))).toBe(false);
+			expect(contexts.slice(0, taken).some(context => mentions(context.messages, text))).toBe(false);
+			expect(lastRequestCarries([contexts[taken]!], [PEER_RUN_FOLLOW_UP, text]).ordered).toBe(true);
 		}
 		expect(lastRequestCarries(contexts, [PEER_RUN_FOLLOW_UP, ...held]).counts).toEqual([1, 1, 1, 1, 1]);
 	});
@@ -3753,7 +3773,8 @@ describe("AgentSession automatic continuations after an accepted refusal", () =>
 		const taken = contexts.findIndex(context => mentions(context.messages, FOLLOW_UP_BEHIND_STEER));
 		expect(taken).toBeGreaterThan(0);
 		for (const held of [HELD_USER_TEXT, AGENT_NOTICE, MCP_MARKER]) {
-			expect(contexts.slice(0, taken + 1).some(context => mentions(context.messages, held))).toBe(false);
+			expect(contexts.slice(0, taken).some(context => mentions(context.messages, held))).toBe(false);
+			expect(lastRequestCarries([contexts[taken]!], [FOLLOW_UP_BEHIND_STEER, held]).ordered).toBe(true);
 		}
 		expect(
 			lastRequestCarries(contexts, [FOLLOW_UP_BEHIND_STEER, HELD_USER_TEXT, AGENT_NOTICE, MCP_MARKER]).counts,

@@ -1,23 +1,28 @@
 import { untilAborted } from "@oh-my-pi/pi-utils";
 
-// The session's branch records the snapshot its prompt was built from, so a resumed
-// process reuses it instead of rereading files another session may have changed.
+/**
+ * @internal The session's branch records the snapshot its prompt was built from, so a resumed process reuses it
+ * instead of rereading files another session may have changed.
+ */
 export const MEMORY_SNAPSHOT_ENTRY_TYPE = "memory-snapshot";
 
 /** The canonical manager owns clear admission, including reads made before AgentSession exists. */
-export interface MemoryPublicationOwner {
+interface MemoryPublicationOwner {
 	sessionManager: object;
 }
 
+/** @internal The session a memory clear withdraws published memory from. */
 export interface MemoryClearSession extends MemoryPublicationOwner {
 	sessionManager: { appendCustomEntry(type: string): unknown };
 	invalidatePublishedMemory?(): void;
 }
 
+/** @internal The memory generation a read was made under; a later clear makes it stale. */
 export interface MemoryPublicationStamp {
 	readonly generation: number | undefined;
 }
 
+/** @internal The memory prompt built for advisor sessions, with the generation it was read under. */
 export interface AdvisorMemoryBuild {
 	prompt: string | undefined;
 	stamp?: MemoryPublicationStamp;
@@ -40,16 +45,18 @@ function clearState(session: MemoryPublicationOwner): MemoryClearState {
 	return state;
 }
 
-/** Undefined excludes reads made while deletion can expose a partially cleared bank. */
+/** @internal Undefined excludes reads made while deletion can expose a partially cleared bank. */
 export function memoryReadGeneration(session: MemoryPublicationOwner): number | undefined {
 	const state = clearsByManager.get(session.sessionManager);
 	return state && state.running > 0 ? undefined : (state?.started ?? 0);
 }
 
+/** @internal The stamp of a memory read made now. */
 export function memoryPublicationStamp(session: MemoryPublicationOwner): MemoryPublicationStamp {
 	return { generation: memoryReadGeneration(session) };
 }
 
+/** @internal Whether `stamp` was taken under the current memory generation. */
 export function isPublishedMemoryCurrent(
 	session: MemoryPublicationOwner,
 	stamp: MemoryPublicationStamp | undefined,
@@ -58,8 +65,8 @@ export function isPublishedMemoryCurrent(
 }
 
 /**
- * Withdraws what the session published from its memory: bumps the memory generation, so reads in flight and stamps
- * already taken are stale, withdraws the session's published memory, and appends an empty snapshot that ends the
+ * @internal Withdraws what the session published from its memory: bumps the memory generation, so reads in flight and
+ * stamps already taken are stale, withdraws the session's published memory, and appends an empty snapshot that ends the
  * recorded one on the selected branch, so a reopen rereads the files.
  */
 export function withdrawPublishedMemory(session: MemoryClearSession): void {
@@ -89,8 +96,8 @@ function beginMemoryClear(session: MemoryClearSession | undefined): () => void {
 }
 
 /**
- * Runs a backend's clear `work` inside the clear fence. The fence opens synchronously at the call, never behind a
- * session or registry queue, and closes when `work` settles.
+ * @internal Runs a backend's clear `work` inside the clear fence. The fence opens synchronously at the call, never
+ * behind a session or registry queue, and closes when `work` settles.
  */
 export async function runMemoryClear<T>(session: MemoryClearSession | undefined, work: () => Promise<T>): Promise<T> {
 	const finishClear = beginMemoryClear(session);
@@ -101,20 +108,23 @@ export async function runMemoryClear<T>(session: MemoryClearSession | undefined,
 	}
 }
 
-/** Wait outside mutation/transition scopes. A subsequent clear invalidates the one repair attempt. */
+/** @internal Wait outside mutation/transition scopes. A subsequent clear invalidates the one repair attempt. */
 export async function waitForMemoryClears(session: MemoryPublicationOwner, signal?: AbortSignal): Promise<void> {
 	const pending = clearsByManager.get(session.sessionManager)?.settled;
 	if (pending) await untilAborted(signal, pending.promise);
 	else signal?.throwIfAborted();
 }
 
-/** What every memory refusal says. The words are not its provenance: its producer records the refusal it throws. */
+/**
+ * @internal What every memory refusal says. The words are not its provenance: its producer records the refusal it
+ * throws.
+ */
 export const MEMORY_PUBLICATION_REFUSAL =
 	"Memory changed before this request could be sent. Retry after memory refresh succeeds.";
 
 /**
- * The value a memory refusal throws. Its class is no provenance either: an owner ends a refused request only on the
- * refusal its request's record holds, which the memory check writes before it throws this.
+ * @internal The value a memory refusal throws. Its class is no provenance either: an owner ends a refused request only
+ * on the refusal its request's record holds, which the memory check writes before it throws this.
  */
 export class MemoryPublicationError extends Error {
 	constructor(message = MEMORY_PUBLICATION_REFUSAL, options?: ErrorOptions) {
@@ -124,8 +134,9 @@ export class MemoryPublicationError extends Error {
 }
 
 /**
- * A new memory refusal, recorded through `onRefusal` (the refused request's record, `DispatchRefusalRecord.refuse`)
- * before the caller throws it: the request's owner ends it on that record, never on the error's type or text.
+ * @internal A new memory refusal, recorded through `onRefusal` (the refused request's record,
+ * `DispatchRefusalRecord.refuse`) before the caller throws it: the request's owner ends it on that record, never on the
+ * error's type or text.
  */
 export function refuseMemoryRequest(onRefusal: ((error: unknown) => void) | undefined): MemoryPublicationError {
 	const refusal = new MemoryPublicationError();

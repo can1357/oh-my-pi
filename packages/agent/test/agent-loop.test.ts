@@ -62,6 +62,9 @@ import {
 	withToolCall,
 } from "./helpers";
 
+/** The loop's internal key for a run's refusal authority, the one `Agent` sets. */
+const RUN_REFUSAL = Symbol.for("@oh-my-pi/pi-agent-core/loop-run-refusal");
+
 declare module "@oh-my-pi/pi-agent-core/types" {
 	interface CustomAgentMessages {
 		advisor: {
@@ -3958,7 +3961,7 @@ describe("tool starts owned by a refused run", () => {
 					throw cleanupError;
 				};
 				const loop = startLoop({
-					runRefusal,
+					[RUN_REFUSAL]: runRefusal,
 					signal: controller.signal,
 					...(hook === "opening steering" ? { getSteeringMessages: reject } : { beforeModelCall: reject }),
 				});
@@ -3988,7 +3991,7 @@ describe("tool starts owned by a refused run", () => {
 				throw new Error(`${hook} cleanup failed after cancellation`);
 			};
 			const loop = startLoop({
-				runRefusal,
+				[RUN_REFUSAL]: runRefusal,
 				signal: controller.signal,
 				isUndeliveredQueuedMessage: () => true,
 				...(hook === "opening steering" ? { getSteeringMessages: reject } : { beforeModelCall: reject }),
@@ -4067,7 +4070,7 @@ describe("tool starts owned by a refused run", () => {
 			{
 				model: mock.model,
 				convertToLlm: identityConverter,
-				runRefusal,
+				[RUN_REFUSAL]: runRefusal,
 				beforeModelCall: () => ({ stop: true }),
 				onToolChoiceRejected: () => {
 					runRefusal.refuse(refusal);
@@ -4107,7 +4110,7 @@ describe("tool starts owned by a refused run", () => {
 			{
 				model: mock.model,
 				convertToLlm: identityConverter,
-				runRefusal,
+				[RUN_REFUSAL]: runRefusal,
 				onPauseChange: paused => {
 					if (paused) parked.resolve();
 				},
@@ -4154,7 +4157,7 @@ describe("tool starts owned by a refused run", () => {
 		const loop = startLoop({
 			responses: [{ content: [call("echo", { value: "not started" }, "context-1")] }],
 			tools: [echoTool(executed)],
-			runRefusal,
+			[RUN_REFUSAL]: runRefusal,
 			getToolContext: () => {
 				runRefusal.refuse(refusal);
 				return {};
@@ -4196,7 +4199,7 @@ describe("tool starts owned by a refused run", () => {
 					const config: AgentLoopConfig = {
 						model: mock.model,
 						convertToLlm: identityConverter,
-						runRefusal,
+						[RUN_REFUSAL]: runRefusal,
 						...(hook === "turn end" ? { onTurnEnd: reject } : {}),
 						...(hook === "before yield" ? { onBeforeYield: reject } : {}),
 						...(hook === "follow-up" ? { getFollowUpMessages: reject } : {}),
@@ -4251,7 +4254,7 @@ describe("tool starts owned by a refused run", () => {
 			});
 			try {
 				const loop = startLoop({
-					runRefusal,
+					[RUN_REFUSAL]: runRefusal,
 					responses: [DONE],
 					speculativeToolExecution: { enabled: true },
 					transformAssistantMessage: transforming.wait,
@@ -4286,7 +4289,7 @@ describe("tool starts owned by a refused run", () => {
 				const config: AgentLoopConfig = {
 					model: mock.model,
 					convertToLlm: identityConverter,
-					runRefusal,
+					[RUN_REFUSAL]: runRefusal,
 					syncContextBeforeModelCall: async () => {
 						preparations++;
 					},
@@ -4353,7 +4356,7 @@ describe("tool starts owned by a refused run", () => {
 					const loop = startLoop({
 						mock,
 						model: harmonyMitigationModel,
-						runRefusal,
+						[RUN_REFUSAL]: runRefusal,
 						tools: [
 							tool({
 								name: "edit",
@@ -4417,7 +4420,7 @@ describe("tool starts owned by a refused run", () => {
 				const laterEffects: string[] = [];
 				let steeringPolls = 0;
 				const loop = startLoop({
-					runRefusal,
+					[RUN_REFUSAL]: runRefusal,
 					responses: [DONE],
 					onBeforeYield: async () => {
 						if (boundary === "yield") await settling.wait();
@@ -4473,7 +4476,7 @@ describe("tool starts owned by a refused run", () => {
 				},
 			});
 			const loop = startLoop({
-				runRefusal,
+				[RUN_REFUSAL]: runRefusal,
 				tools: [probe],
 				responses: [
 					{
@@ -4569,7 +4572,7 @@ describe("tool starts owned by a refused run", () => {
 				const config: AgentLoopConfig = {
 					model: mock.model,
 					convertToLlm: identityConverter,
-					runRefusal,
+					[RUN_REFUSAL]: runRefusal,
 					getAsideMessages: async at => {
 						if (at !== boundary) return [];
 						await returning.wait();
@@ -4638,7 +4641,7 @@ describe("tool starts owned by a refused run", () => {
 					throw cleanupError;
 				});
 				const loop = startLoop({
-					runRefusal,
+					[RUN_REFUSAL]: runRefusal,
 					deadline: Date.now() + 60_000,
 					softToolRequirementState: softState,
 					getSteeringMessages: async () => {
@@ -4687,7 +4690,7 @@ describe("tool starts owned by a refused run", () => {
 				},
 			});
 			const loop = startLoop({
-				runRefusal,
+				[RUN_REFUSAL]: runRefusal,
 				responses: [DONE],
 				getAsideMessages: async () => [aside],
 				getFollowUpMessages: async () => {

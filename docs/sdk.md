@@ -280,13 +280,15 @@ Related APIs:
 
 `deliverAs: "aside"` (both APIs) delivers at the next agent step boundary without interrupting the current tool batch, instead of steering (which skips remaining tools) or waiting for the run to finish. The one exception is a running interruptible `wait` or `vibe_wait`, which an aside ends so the message is not delayed behind it. When the session is idle both start a turn instead (in plan mode the custom message is folded into context without a turn).
 
-`origin` says where input entered the session. It changes neither attribution nor turn accounting. It decides what input may do while a refusal is in force: from the moment a running turn accepts a refusal (memory admission, transport admission or a usage-preflight denial; `Agent.runRefused`) through the ended refused run, until explicit input:
+`origin` says where input entered the session. It changes neither attribution nor turn accounting. It decides what input may do once the session accepts a refusal (memory, cost-cap, usage-preflight, queued-preparation or send-time admission). From then on nothing automatic starts a model call, and the input the refusal held back stays held until an explicit request carries it:
 
-- `origin: "outside"` on `prompt()`, `steer()`, `followUp()`, `joinActiveTurn()` or `promptCustomMessage()` is explicit, as `resume()` and `retry()` are: it starts a run that carries the input the refusal held back, once.
-- `origin: "outside"` on `sendUserMessage()` or `sendCustomMessage()` relays outside input: it starts a run with its own input only.
-- `"inside"` and unflagged input wait for the next explicit request, whatever their attribution or delivery mode.
+- `origin: "outside"` on `prompt()`, `steer()`, `followUp()`, `joinActiveTurn()` or `promptCustomMessage()` is explicit, as `resume()` and `retry()` are. The carrying request places held queued input after its explicit input, while held transcript records retain their original positions. Live steering carries nothing held.
+- `origin: "outside"` on `sendUserMessage()` or `sendCustomMessage()` relays outside input: it starts work with its own input only, and the held input stays held.
+- `"inside"` and unflagged input are held for the next explicit request too, whatever their attribution or delivery mode.
 
-[Non-compaction auto-retry policy](./non-compaction-retry-policy.md) covers the rest of the rule: the host turns, IRC messages and job results that also start a run of their own, side requests, and background work.
+A request refused or stopped before the provider accepts it carries nothing, and the input it took stays held. Within the same live `AgentSession`, an abort, history change or compaction does not end the hold. Held transcript records stay displayed but are excluded from provider history until carried. `Agent.refusalGeneration` counts the refusals the agent accepted. `Agent.onInputSent` reports input once the provider accepts the request that carries it; `AgentSession` sets it on its own agent, so do not replace it there. A late acceptance after that run's own refusal is ignored.
+
+[Non-compaction auto-retry policy](./non-compaction-retry-policy.md) covers the rest of the rule: live steering's next-full-request requirement, the host turns, IRC messages and job results that also send only their own input, side requests, background work, and the loss of held state across process restarts.
 
 ## Idle maintenance
 
@@ -296,13 +298,15 @@ A session starts no autonomous idle work until its owner opts in with `session.e
 
 Call `await session.dispose()` when the embedder is completely done with a session. `dispose()` starts disposal itself and is idempotent: repeated or concurrent calls receive the same teardown promise, so shutdown events and owned resources are not drained twice.
 
-`beginDispose()` is the synchronous admission barrier for wrappers that must await their own teardown before calling `dispose()`. Call it before the wrapper's first `await`; otherwise deferred work can enter the gap. It immediately marks the session disposed, cancels memory startup, title generation, and auto-learn capture, clears queued yield/asides, stops advisor runtime, detaches aside delivery, and rejects new eval executions. Deferred session work checks the disposed state and is dropped or skipped. `beginDispose()` is also idempotent, and the later `dispose()` call remains required to finish asynchronous cleanup.
+`beginDispose()` is the synchronous teardown boundary for wrappers that must await their own teardown before calling `dispose()`. Call it before the wrapper's first `await`; otherwise deferred work can enter the gap. It immediately marks the session disposed, cancels memory startup, title generation, and auto-learn capture, clears queued yield/asides, stops advisor runtime, detaches aside delivery, and rejects new eval executions. Deferred session work admitted before this boundary checks the disposed state and is dropped or skipped. `beginDispose()` is also idempotent, and the later `dispose()` call remains required to finish asynchronous cleanup.
+
+Disposal discards in-memory history and queues and stops work admitted before it. It does not erase an accepted refusal. A prompt of any authority admitted afterward is new input under the [refusal-hold rules](./non-compaction-retry-policy.md), so automatic input stays held while the hold stands.
 
 ```ts
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent";
 
 async function closeEmbeddedSession(session: AgentSession, closeHostInputAndUi: () => Promise<void>): Promise<void> {
-	session.beginDispose(); // no new deferred work may enter after this point
+	session.beginDispose();
 	await closeHostInputAndUi();
 	await session.dispose();
 }

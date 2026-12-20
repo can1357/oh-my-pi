@@ -218,7 +218,7 @@ describe("refusal while a tool is paused", () => {
 			{
 				model: mock.model,
 				convertToLlm: messages => messages as Message[],
-				runRefusal,
+				[Symbol.for("@oh-my-pi/pi-agent-core/loop-run-refusal")]: runRefusal,
 				onPauseChange: paused => {
 					if (!paused) return;
 					parked = true;

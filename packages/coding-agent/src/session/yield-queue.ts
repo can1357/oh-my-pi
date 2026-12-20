@@ -1,5 +1,12 @@
-import { type AgentMessage, ASIDE_MESSAGE_COMMIT, ASIDE_MESSAGE_DISCARD } from "@oh-my-pi/pi-agent-core";
+import {
+	type AgentMessage,
+	AgentBusyError,
+	ASIDE_MESSAGE_COMMIT,
+	ASIDE_MESSAGE_DISCARD,
+	type AsideThunk,
+} from "@oh-my-pi/pi-agent-core";
 import { logger } from "@oh-my-pi/pi-utils";
+import { restoreHeldAt } from "./refusal-hold";
 
 function dispatcherFailureText(value: unknown): string {
 	try {
@@ -22,10 +29,18 @@ export interface YieldDispatcher<P> {
 	/** If true, entries for this kind are drained only by {@link drainLazy} and never trigger the idle flush. */
 	skipIdleFlush?: boolean;
 	/**
-	 * Entries are outside input (a background job's result or notice): a refusal's hold ({@link YieldQueue.hold})
-	 * never holds them, so they still start a turn of their own after a refused run.
+	 * Entries are outside input (a background job's result or notice): a refusal's hold never holds them, so they still
+	 * start a turn of their own after a refused run.
 	 */
 	outside?: boolean;
+}
+
+/** Refusal generations as the host counts them: each accepted refusal is one more. */
+interface YieldRefusals {
+	/** The latest accepted refusal. */
+	readonly latest: number;
+	/** The latest refusal whose hold stands, if any: no accepted explicit request after it has ended it yet. */
+	readonly holding: number | undefined;
 }
 
 export interface YieldQueueOptions {
@@ -33,6 +48,8 @@ export interface YieldQueueOptions {
 	injectStreaming?(msg: AgentMessage): void;
 	injectIdle(messages: AgentMessage[]): Promise<void>;
 	scheduleIdleFlush(run: () => Promise<void>): void;
+	/** @internal The host's refusals; without it nothing is held. Only AgentSession passes it. */
+	refusals?(): YieldRefusals;
 }
 
 type YieldFlushMode = "streaming" | "idle";
@@ -48,8 +65,13 @@ interface StoredEntry {
 	value: unknown;
 	resolve?: () => void;
 	reject?: (error: Error) => void;
-	/** Held by a refusal ({@link YieldQueue.hold}): no flush or drain delivers it until {@link YieldQueue.release}. */
-	held?: boolean;
+	/**
+	 * The refusal generation whose hold holds it: no flush or drain delivers it; a request carrying an explicit item
+	 * stamped at or after it takes it ({@link YieldQueue.takeHeld}).
+	 */
+	heldUnder?: number;
+	/** The latest refusal accepted when it last became deliverable: only a later refusal's hold holds it. */
+	deliverableSince?: number;
 }
 
 interface BuiltMessage {
@@ -65,9 +87,16 @@ interface Settlement {
 /**
  * Messages {@link YieldQueue.takeIdle} built for a turn about to start. The agent loop settles
  * their entries as it commits the messages; `commit` and `discard` settle them when no loop does.
+ * For a turn that never started, `restore` puts every entry back at the head of its kind's queue,
+ * unsettled, in order; `restoreReceiptless` puts back only entries without a receipt and rejects
+ * each receipt with `error`, so its sender decides whether to send again.
  */
 export interface IdleDelivery extends Settlement {
 	readonly messages: AgentMessage[];
+	/** @internal */
+	restore(): void;
+	/** @internal */
+	restoreReceiptless(error: Error): void;
 }
 
 export class YieldQueue {
@@ -75,18 +104,30 @@ export class YieldQueue {
 	readonly #dispatchers = new Map<string, StoredDispatcher>();
 	readonly #entries = new Map<string, StoredEntry[]>();
 	#idleFlushPending = false;
-	/** A refusal's hold stands: entries of kinds that are not outside are held as they are queued. */
-	#holding = false;
-	/** The refusal whose hold explicit input released ({@link release}); that refusal holds nothing again. */
-	#released: number | undefined;
 
 	constructor(options: YieldQueueOptions) {
 		this.#options = options;
 	}
 
-	/** Whether a refusal's hold stands: from {@link hold} until explicit input ends it ({@link release}). */
+	/**
+	 * Whether a refusal holds entries: one is held, or a refusal's hold stands for entries queued from now, until an
+	 * explicit request after that refusal ends it.
+	 * @internal Only AgentSession reads it.
+	 */
 	get holding(): boolean {
-		return this.#holding;
+		return this.#standingHold() !== undefined || this.holdsEntries;
+	}
+
+	/**
+	 * @internal Whether a refusal holds a queued entry; such notices outlive a transcript discard and keep its hold
+	 * standing.
+	 */
+	get holdsEntries(): boolean {
+		this.#syncHold();
+		for (const entries of this.#entries.values()) {
+			if (entries.some(entry => entry.heldUnder !== undefined)) return true;
+		}
+		return false;
 	}
 
 	register<P>(kind: string, dispatcher: YieldDispatcher<P>): () => void {
@@ -128,9 +169,12 @@ export class YieldQueue {
 			this.#entries.set(kind, entries);
 		}
 		const dispatcher = this.#dispatchers.get(kind)!;
-		if (this.#holding && !dispatcher.outside) entry.held = true;
+		this.#syncHold();
+		const holding = this.#standingHold();
+		entry.deliverableSince = this.#options.refusals?.().latest ?? 0;
+		if (holding !== undefined && !dispatcher.outside) entry.heldUnder = holding;
 		entries.push(entry);
-		if (!entry.held && !this.#options.isStreaming() && !dispatcher.skipIdleFlush) {
+		if (entry.heldUnder === undefined && !this.#options.isStreaming() && !dispatcher.skipIdleFlush) {
 			this.#scheduleIdleFlush();
 		}
 		return true;
@@ -150,11 +194,12 @@ export class YieldQueue {
 	 * dispatcher reports stale, since the drain drops those without a message.
 	 */
 	hasDeliverable(kind: string): boolean {
+		this.#syncHold();
 		const entries = this.#entries.get(kind);
 		if (!entries) return false;
 		const isStale = this.#dispatchers.get(kind)?.isStale;
 		return entries.some(entry => {
-			if (entry.held) return false;
+			if (entry.heldUnder !== undefined) return false;
 			if (!isStale) return true;
 			try {
 				return !isStale(entry.value);
@@ -165,50 +210,33 @@ export class YieldQueue {
 		});
 	}
 
-	/**
-	 * Hold every queued entry of a kind that is not {@link YieldDispatcher.outside}, and each one queued until
-	 * {@link release}: `refusal` (the refused run) was accepted, so no flush or drain delivers them before the next
-	 * explicit request. A refusal whose hold explicit input already released holds nothing.
-	 */
-	hold(refusal: number): void {
-		if (refusal === this.#released) return;
-		this.#holding = true;
-		this.#holdQueued();
+	/** The refusal whose hold stands for entries queued now, if any. */
+	#standingHold(): number | undefined {
+		return this.#options.refusals?.().holding;
 	}
 
 	/**
-	 * End the hold for explicit input: every held entry becomes deliverable to the next run. `refusal` is the refusal
-	 * in force when the input came, if any; a later {@link hold} for it (its run still unwinding) holds nothing.
-	 * Returns how to put the hold back, for a request that stops before its run starts: the entries it released and
-	 * those queued since are held again.
+	 * Hold the entries a refusal accepted since they became deliverable holds, under the first such refusal, the one
+	 * that came while they waited. Read before every delivery decision, since a refusal can be accepted where the host
+	 * runs no code (a dequeue before any run).
 	 */
-	release(refusal: number | undefined): () => void {
-		const holding = this.#holding;
-		const released = this.#released;
-		this.#holding = false;
-		this.#released = refusal;
-		for (const entries of this.#entries.values()) {
-			for (const entry of entries) entry.held = false;
-		}
-		return () => {
-			this.#holding = holding;
-			this.#released = released;
-			if (holding) this.#holdQueued();
-		};
-	}
-
-	/** Hold every queued entry of a kind that is not {@link YieldDispatcher.outside}. */
-	#holdQueued(): void {
+	#syncHold(): void {
+		const holding = this.#standingHold();
+		if (holding === undefined) return;
 		for (const [kind, entries] of this.#entries) {
 			if (this.#dispatchers.get(kind)?.outside) continue;
-			for (const entry of entries) entry.held = true;
+			for (const entry of entries) {
+				const since = entry.deliverableSince ?? 0;
+				if (entry.heldUnder === undefined && since < holding) entry.heldUnder = since + 1;
+			}
 		}
 	}
 
 	/** Arrange an idle flush for entries queued near the end of a streaming run. */
 	requestIdleFlush(): void {
+		this.#syncHold();
 		for (const [kind, dispatcher] of this.#dispatchers) {
-			if (!dispatcher.skipIdleFlush && this.#entries.get(kind)?.some(entry => !entry.held)) {
+			if (!dispatcher.skipIdleFlush && this.#entries.get(kind)?.some(entry => entry.heldUnder === undefined)) {
 				this.#scheduleIdleFlush();
 				return;
 			}
@@ -224,7 +252,14 @@ export class YieldQueue {
 				await this.#options.injectIdle(delivery.messages);
 				delivery.commit();
 			} catch (error) {
-				delivery.discard(error instanceof Error ? error : new Error(dispatcherFailureText(error)));
+				const failure = error instanceof Error ? error : new Error(dispatcherFailureText(error));
+				if (error instanceof AgentBusyError) {
+					// Lost the race for the agent before its run started, so nothing was sent.
+					delivery.restoreReceiptless(failure);
+					this.requestIdleFlush();
+				} else {
+					delivery.discard(failure);
+				}
 				logger.warn("Yield queue idle dispatch failed", { error });
 			}
 			return;
@@ -253,7 +288,7 @@ export class YieldQueue {
 	 */
 	takeIdle(): IdleDelivery {
 		const messages: AgentMessage[] = [];
-		const settlements: Settlement[] = [];
+		const taken: Array<{ kind: string; settlement: Settlement & { take(): StoredEntry[] | undefined } }> = [];
 		for (const [kind, dispatcher] of this.#dispatchers) {
 			if (dispatcher.skipIdleFlush) continue;
 			const entries = this.#drain(kind);
@@ -261,17 +296,72 @@ export class YieldQueue {
 			const built = this.#build(kind, dispatcher, entries);
 			if (!built) continue;
 			messages.push(built.message);
-			settlements.push(this.#attachEntrySettlement(built));
+			taken.push({ kind, settlement: this.#attachEntrySettlement(built) });
 		}
 		return {
 			messages,
 			commit: () => {
-				for (const settlement of settlements) settlement.commit();
+				for (const { settlement } of taken) settlement.commit();
 			},
 			discard: error => {
-				for (const settlement of settlements) settlement.discard(error);
+				for (const { settlement } of taken) settlement.discard(error);
+			},
+			restore: () => {
+				for (const { kind, settlement } of taken) this.#putBack(kind, settlement.take() ?? []);
+			},
+			restoreReceiptless: error => {
+				for (const { kind, settlement } of taken) {
+					const entries = settlement.take() ?? [];
+					this.#putBack(
+						kind,
+						entries.filter(entry => !entry.reject),
+					);
+					this.#rejectEntries(
+						entries.filter(entry => entry.reject),
+						error,
+					);
+				}
 			},
 		};
+	}
+
+	/** Puts `entries` back at the head of `kind`'s queue, in order. */
+	#putBack(kind: string, entries: StoredEntry[]): void {
+		if (entries.length > 0) this.#entries.set(kind, [...entries, ...(this.#entries.get(kind) ?? [])]);
+	}
+
+	/**
+	 * Removes and builds the entries refusals up to `generation` hold, for the request about to carry the explicit
+	 * input stamped at `generation`: one message per kind. `commit` settles its entries once that request is accepted;
+	 * `restore` puts them back where they were, held as they were, when it is not.
+	 * @internal Only AgentSession calls it.
+	 */
+	takeHeld(generation: number): Array<{ message: AgentMessage; commit(): void; restore(): void }> {
+		this.#syncHold();
+		const taken: Array<{ message: AgentMessage; commit(): void; restore(): void }> = [];
+		for (const [kind, dispatcher] of this.#dispatchers) {
+			if (dispatcher.outside) continue;
+			const entries = this.#entries.get(kind);
+			if (!entries) continue;
+			const carried = entries.filter(entry => entry.heldUnder !== undefined && entry.heldUnder <= generation);
+			if (carried.length === 0) continue;
+			const kept = entries.filter(entry => !carried.includes(entry));
+			if (kept.length === 0) this.#entries.delete(kind);
+			else this.#entries.set(kind, kept);
+			const built = this.#build(kind, dispatcher, carried);
+			if (!built) continue;
+			const survivors = built.entries;
+			taken.push({
+				message: built.message,
+				commit: () => this.#resolveEntries(survivors),
+				restore: () => {
+					let restored = this.#entries.get(kind) ?? [];
+					for (const entry of survivors) restored = restoreHeldAt(restored, entries, entry);
+					this.#entries.set(kind, restored);
+				},
+			});
+		}
+		return taken;
 	}
 
 	/**
@@ -280,19 +370,29 @@ export class YieldQueue {
 	 * message only when called — so the consumer (the agent loop) decides, at the
 	 * moment it injects, whether the message is still worth delivering (a thunk may
 	 * return null to skip). Background-job completions and late diagnostics reach
-	 * the model between requests without the agent having to stop.
+	 * the model between requests without the agent having to stop. A thunk the loop
+	 * drops unbuilt puts its entries back at the head of their queue, unchanged, as
+	 * if never drained.
 	 */
-	drainLazy(): Array<() => AgentMessage | null> {
-		const thunks: Array<() => AgentMessage | null> = [];
+	drainLazy(): AsideThunk[] {
+		const thunks: AsideThunk[] = [];
 		for (const [kind, dispatcher] of this.#dispatchers) {
 			const entries = this.#drain(kind);
 			if (entries.length === 0) continue;
-			thunks.push(() => {
+			let taken = false;
+			const build = () => {
+				taken = true;
 				const built = this.#build(kind, dispatcher, entries);
 				if (!built) return null;
 				this.#attachEntrySettlement(built);
 				return built.message;
-			});
+			};
+			const putBack = () => {
+				if (taken) return;
+				taken = true;
+				this.#putBack(kind, entries);
+			};
+			thunks.push(Object.assign(build, { [ASIDE_MESSAGE_DISCARD]: putBack }));
 		}
 		return thunks;
 	}
@@ -333,15 +433,16 @@ export class YieldQueue {
 
 	/** Remove and return `kind`'s entries no refusal holds; held ones keep their place. */
 	#drain(kind: string): StoredEntry[] {
+		this.#syncHold();
 		const entries = this.#entries.get(kind);
 		if (!entries || entries.length === 0) return [];
-		const held = entries.filter(entry => entry.held);
+		const held = entries.filter(entry => entry.heldUnder !== undefined);
 		if (held.length === 0) {
 			this.#entries.delete(kind);
 			return entries;
 		}
 		this.#entries.set(kind, held);
-		return entries.filter(entry => !entry.held);
+		return entries.filter(entry => entry.heldUnder === undefined);
 	}
 
 	#build(kind: string, dispatcher: StoredDispatcher, entries: StoredEntry[]): BuiltMessage | null {
@@ -380,7 +481,7 @@ export class YieldQueue {
 		}
 	}
 
-	#attachEntrySettlement(built: BuiltMessage): Settlement {
+	#attachEntrySettlement(built: BuiltMessage): Settlement & { take(): StoredEntry[] | undefined } {
 		const { message } = built;
 		// The message stays in the agent's context for the session's life, and an idle flush holds
 		// `built` until the whole turn its injection started has ended. Once the message settles, the
@@ -398,15 +499,17 @@ export class YieldQueue {
 			Reflect.deleteProperty(message, ASIDE_MESSAGE_DISCARD);
 			return entries;
 		};
-		const settlement: Settlement = {
+		const settlement = {
 			commit: () => {
 				const entries = settle();
 				if (entries) this.#resolveEntries(entries);
 			},
-			discard: error => {
+			discard: (error: Error) => {
 				const entries = settle();
 				if (entries) this.#rejectEntries(entries, error);
 			},
+			/** Detaches the entries unsettled, for a delivery no turn took. */
+			take: settle,
 		};
 		Object.defineProperties(message, {
 			[ASIDE_MESSAGE_COMMIT]: { configurable: true, value: settlement.commit },

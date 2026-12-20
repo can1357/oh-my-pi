@@ -13,6 +13,19 @@ import branchSummaryContextPrompt from "./prompts/branch-summary-context.md" wit
 import compactionSummaryContextPrompt from "./prompts/compaction-summary-context.md" with { type: "text" };
 import handoffSummaryContextPrompt from "./prompts/handoff-summary-context.md" with { type: "text" };
 
+const SESSION_ENTRY_ID: unique symbol = Symbol("sessionEntryId");
+type EntryTagged = { [SESSION_ENTRY_ID]?: string };
+
+/** @internal The session entry a message was recorded as or rebuilt from, if known. */
+export function sessionEntryIdOf(message: AgentMessage): string | undefined {
+	return (message as EntryTagged)[SESSION_ENTRY_ID];
+}
+
+/** @internal Keep the entry identity when persisted custom fields are rebuilt as a new message object. */
+export function markSessionEntry(message: AgentMessage, entryId: string): void {
+	(message as EntryTagged)[SESSION_ENTRY_ID] = entryId;
+}
+
 export interface CustomMessage<T = unknown> {
 	role: "custom";
 	customType: string;
@@ -327,10 +340,11 @@ export function defaultConvertToLlm(messages: AgentMessage[]): Message[] {
  */
 export function getMessageFromEntry(entry: SessionEntry): AgentMessage | undefined {
 	if (entry.type === "message") {
+		markSessionEntry(entry.message, entry.id);
 		return entry.message;
 	}
 	if (entry.type === "custom_message" && !entry.excludeFromContext) {
-		return createCustomMessage(
+		const message = createCustomMessage(
 			entry.customType,
 			entry.content,
 			entry.display,
@@ -338,6 +352,8 @@ export function getMessageFromEntry(entry: SessionEntry): AgentMessage | undefin
 			entry.timestamp,
 			entry.attribution,
 		);
+		markSessionEntry(message, entry.id);
+		return message;
 	}
 	if (entry.type === "branch_summary") {
 		return createBranchSummaryMessage(entry.summary, entry.fromId, entry.timestamp);

@@ -90,7 +90,14 @@ export type CommittableAsideMessage = AgentMessage & {
  * let the producer make the final inject-or-drop decision against current state
  * (e.g. dropping late diagnostics a newer edit superseded).
  */
-export type AsideMessage = CommittableAsideMessage | (() => CommittableAsideMessage | null);
+export type AsideMessage = CommittableAsideMessage | AsideThunk;
+
+/**
+ * A lazily built aside. If the loop leaves it uncalled after a refusal or an earlier thunk throws, its discard hook
+ * returns drained input. Calling a thunk transfers ownership: even if it throws, its hook is not called. A message
+ * it returns settles through that message's own commit or discard hook.
+ */
+export type AsideThunk = (() => CommittableAsideMessage | null) & { [ASIDE_MESSAGE_DISCARD]?: (error: Error) => void };
 
 /** Where the loop polls asides: after a tool batch (`"work"`) or after a turn without tool calls (`"stop"`). */
 export type AsideBoundary = "work" | "stop";
@@ -283,9 +290,9 @@ export interface AgentToolCallingOptions {
 }
 
 /**
- * A run's refusal record ({@link DispatchRefusalRecord}) and the signal its active model call stops on. `refuse` accepts
- * a refusal only while the run still owns its work and no cancellation came first; the first refusal it accepts stays
- * the run's outcome, whatever cancellation follows.
+ * @internal A run's refusal record ({@link DispatchRefusalRecord}) and the signal its active model call stops on, shared
+ * by `Agent` with its own loop. `refuse` accepts a refusal only while the run still owns its work and no cancellation
+ * came first; the first refusal it accepts stays the run's outcome, whatever cancellation follows.
  */
 export interface AgentRunRefusal extends DispatchRefusalRecord {
 	/** Aborted once the record holds a refusal, never by cancellation: it stops the active call's private work. */
@@ -307,14 +314,6 @@ export interface AgentOperationOwner {
  * Configuration for the agent loop.
  */
 export interface AgentLoopConfig extends SimpleStreamOptions, AgentToolCallingOptions {
-	/**
-	 * The run's refusal authority, when an owner above the loop keeps one ({@link Agent} does). Each model call of the
-	 * run shares it as its own refusal record: a refusal the run accepts from any channel (a live claim's dequeue or
-	 * preparation, a queue or model-call hook, a send's admission) ends the active call before any later result of that
-	 * call is projected, and the loop reads it before each later dequeue, preparation and abort-before-model ending.
-	 * Without it, the loop creates a shared run record that reports to `onDispatchRefusal`.
-	 */
-	runRefusal?: AgentRunRefusal;
 	/** Resolve the host bridge only when dispatching to the Cursor transport. */
 	loadCursorExecHandlers?: () => Promise<CursorExecHandlers>;
 	model: Model;
@@ -477,13 +476,6 @@ export interface AgentLoopConfig extends SimpleStreamOptions, AgentToolCallingOp
 	 * unrecorded for the host to requeue.
 	 */
 	onLiveSteeringTaken?: (messages: AgentMessage[]) => void;
-
-	/**
-	 * Called when the provider accepts taken live steering into the response being streamed: it reached the model. A
-	 * call that then ends refused ends without projecting anything else of its response, but the steering it accepted
-	 * before the refusal was delivered, and its owner records it.
-	 */
-	onLiveSteeringAccepted?: (messages: AgentMessage[]) => void;
 
 	/**
 	 * Peeks whether a queued IRC message should interrupt the running batch.

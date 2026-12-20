@@ -31,7 +31,7 @@ export async function sendOperatorMessage<S extends OperatorPromptTarget>(
 	return "session";
 }
 
-/** What the default operator prompt steers. */
+/** @internal What the default operator prompt steers: input that enters as the person's (`origin: "outside"`). */
 export interface OperatorPromptTarget {
 	prompt(text: string, options: { streamingBehavior: "steer"; origin: "outside" }): Promise<unknown>;
 }

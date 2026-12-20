@@ -93,6 +93,8 @@ export interface OneshotRetryOptions {
 	 * The completion's `fetch`. One built by `transportFetch` with admissions retained from an earlier pass roots the
 	 * request as `beforeDispatch` does: `run` receives the root's admission even with no `beforeDispatch`, and a refusal
 	 * by a retained admission ends the request, unretried, with its value.
+	 *
+	 * @internal Only transports built by this repository's packages retain admissions; not part of the SDK surface.
 	 */
 	fetch?: FetchImpl;
 }

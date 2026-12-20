@@ -92,9 +92,36 @@ function tellRefusal(onRefusal: ((error: unknown) => void) | undefined, error: u
  * Runs a caller's synchronous admission. A refusal is reported to `onRefusal`, whose own failure is only logged, and
  * rethrown: the caller's refusal is always the outcome. A request root's admission runs through its root, so
  * `onRefusal` hears only a refusal the root accepted, never a throw the root ends as the caller's cancellation.
+ *
+ * @internal Used by this package's providers; not part of the SDK surface.
  */
 export function admitDispatch(admit: () => void, onRefusal?: (error: unknown) => void): void {
 	admitThrough(rootOf(admit), admit, onRefusal);
+}
+
+/**
+ * Runs `admit`, a check a layer above the provider adds to a request's own admission (a cost cap), as that request's
+ * admission: a request with a root ({@link rootDispatchOptions}) runs it through the root, which records the refusal
+ * and ends the request with it; otherwise the request's `onDispatchRefusal` hears the refusal, unless the request
+ * was already cancelled. The refusal is rethrown either way.
+ *
+ * @internal Shared with this repository's coding-agent package (the cost gate); not part of the SDK surface.
+ */
+export function admitWithinRequest(
+	options: Pick<StreamOptions, "beforeDispatch" | "onDispatchRefusal" | "signal"> | undefined,
+	admit: () => void,
+): void {
+	const root = rootOf(options?.beforeDispatch);
+	if (root) {
+		root(admit, options?.onDispatchRefusal);
+		return;
+	}
+	try {
+		admit();
+	} catch (error) {
+		if (!options?.signal?.aborted) tellRefusal(options?.onDispatchRefusal, error);
+		throw error;
+	}
 }
 
 /**
@@ -121,6 +148,8 @@ function admitThrough(
 /**
  * One logical request's record of the refusal that ended it ({@link createDispatchRefusalRecord}): the request's
  * credential, protocol and retry attempts, and every automatic recovery of it, share this one terminal state.
+ *
+ * @internal Shared with this repository's agent and coding-agent packages; not part of the SDK surface.
  */
 export interface DispatchRefusalRecord {
 	/** The first refusal recorded, whatever value the admission refused with (`undefined` included). */
@@ -140,6 +169,8 @@ export interface DispatchRefusalRecord {
  * A record of one logical request's refusal, kept by the value it holds so a primitive (which no mark can carry) is
  * a refusal as an Error is. `onRefusal` is told the first refusal, before anything converts it; its own failure is
  * only logged.
+ *
+ * @internal Shared with this repository's agent and coding-agent packages; not part of the SDK surface.
  */
 export function createDispatchRefusalRecord(onRefusal?: (error: unknown) => void): DispatchRefusalRecord {
 	let refusal: { error: unknown } | undefined;
@@ -159,7 +190,11 @@ export function createDispatchRefusalRecord(onRefusal?: (error: unknown) => void
 	};
 }
 
-/** A logical request's root: its refusal record and the fence that enforces it ({@link createDispatchRefusalFence}). */
+/**
+ * A logical request's root: its refusal record and the fence that enforces it ({@link createDispatchRefusalFence}).
+ *
+ * @internal Shared with this repository's agent and coding-agent packages; not part of the SDK surface.
+ */
 export interface DispatchRefusalFence extends DispatchRefusalRecord {
 	/**
 	 * Runs the admission; a refusal is recorded, aborts {@link signal} and is rethrown. Once the request is refused it
@@ -192,6 +227,8 @@ export interface DispatchRefusalFence extends DispatchRefusalRecord {
  * The refusal observers that transport kept hear the refusal the root recorded, each time the root throws it, and
  * never that cancellation. A root over another root's admission (a lower owner's fence over its owner's) records
  * the ancestor's accepted refusal before interpreting cancellation, for its own admission and retained admissions.
+ *
+ * @internal Shared with this repository's agent and coding-agent packages; not part of the SDK surface.
  */
 export function createDispatchRefusalFence(
 	admit: () => void,
@@ -256,6 +293,8 @@ const admitEverySend = (): void => {};
  * the root tells the caller's once. Their `fetch` runs the retained admissions through the root at every send, whether
  * the request is admitted at its send or at entry, as does the caller's fetch once a lower owner rebuilds it with the
  * root's admission. Otherwise there is no root, and the options are returned as given.
+ *
+ * @internal Shared with this repository's agent package (compaction); not part of the SDK surface.
  */
 export function rootDispatchOptions<
 	T extends Pick<StreamOptions, "beforeDispatch" | "onDispatchRefusal" | "fetch"> | undefined,
@@ -275,6 +314,8 @@ export function rootDispatchOptions<
  * transport built by {@link transportFetch} is rebuilt with it, so it runs at each POST; any other fetch, a plain
  * caller fetch, is called as it is, the admission running right before each call. A provider fetch that works
  * asynchronously before its send (Bedrock's request signing) takes the admission in the transport beneath it instead.
+ *
+ * @internal Shared with this repository's agent package (compaction); not part of the SDK surface.
  */
 export function admittedFetch(
 	model: Model<Api> | undefined,
@@ -283,7 +324,8 @@ export function admittedFetch(
 	onRefusal?: (error: unknown) => void,
 ): FetchImpl {
 	if (!beforeDispatch && !onRefusal) return fetchImpl;
-	if (model && isTransportFetch(fetchImpl)) return transportFetch(model, fetchImpl, beforeDispatch, onRefusal);
+	if (model && isTransportFetch(fetchImpl))
+		return transportFetchWithRefusal(model, fetchImpl, beforeDispatch, onRefusal);
 	const admitted: FetchImpl = (input, init) => {
 		if (beforeDispatch) admitDispatch(beforeDispatch, onRefusal);
 		return fetchImpl(input, init);
@@ -295,6 +337,8 @@ export function admittedFetch(
  * The transport {@link transportFetch} built `fetchImpl` from, without its admissions or refusal observers: for a
  * request's prerequisite traffic (a credential lookup, a token exchange), which is not a model payload, so it neither
  * spends nor is refused by an admission of the payload. A fetch that admits nothing is returned as it is.
+ *
+ * @internal Used by this package's providers; not part of the SDK surface.
  */
 export function withoutDispatchAdmission(fetchImpl: FetchImpl): FetchImpl {
 	const stamp = transportStamp(fetchImpl);
@@ -315,9 +359,7 @@ export function withoutDispatchAdmission(fetchImpl: FetchImpl): FetchImpl {
  * the default Anthropic transport, and before dispatch bookkeeping; nothing
  * awaits between it and the send. A thrown refusal prevents that attempt.
  * Other methods (result polls, generation lookups) carry no payload and are
- * not admitted. `onDispatchRefusal` observes only that refusal, before it is
- * rethrown; a caller with a retrying transport can stop its request without
- * wrapping the admission callback or changing its identity.
+ * not admitted.
  *
  * Idempotent: the built fetch is stamped and returned as-is on later passes
  * that supply no callback or its own. `streamSimple` re-enters `stream`, and
@@ -340,7 +382,22 @@ export function transportFetch(
 	model: Model<Api>,
 	fetchImpl: FetchImpl | undefined,
 	beforeDispatch?: () => void,
-	onDispatchRefusal?: (error: unknown) => void,
+): FetchImpl {
+	return transportFetchWithRefusal(model, fetchImpl, beforeDispatch, undefined);
+}
+
+/**
+ * {@link transportFetch} with a refusal observer: `onDispatchRefusal` hears the refusal of an admission the transport
+ * runs, before it is rethrown, so a caller with a retrying transport can stop its request without wrapping the
+ * admission callback or changing its identity.
+ *
+ * @internal Shared with this repository's agent package; not part of the SDK surface.
+ */
+export function transportFetchWithRefusal(
+	model: Model<Api>,
+	fetchImpl: FetchImpl | undefined,
+	beforeDispatch: (() => void) | undefined,
+	onDispatchRefusal: ((error: unknown) => void) | undefined,
 ): FetchImpl {
 	const stamp = transportStamp(fetchImpl);
 	if (fetchImpl && stamp) {

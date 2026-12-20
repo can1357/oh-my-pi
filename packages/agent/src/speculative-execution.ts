@@ -108,6 +108,7 @@ export class SpeculativeOperationCoordinator {
 
 	constructor(
 		readonly config: SpeculativeToolExecutionConfig,
+		/** @internal */
 		readonly owner?: AgentOperationOwner,
 	) {}
 

@@ -28,7 +28,11 @@ import type {
 	Model,
 	SimpleStreamOptions,
 } from "@oh-my-pi/pi-ai/types";
-import { createDispatchRefusalFence, transportFetch } from "@oh-my-pi/pi-ai/utils/transport-fetch";
+import {
+	createDispatchRefusalFence,
+	transportFetch,
+	transportFetchWithRefusal,
+} from "@oh-my-pi/pi-ai/utils/transport-fetch";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
@@ -390,9 +394,9 @@ describe("compact() Anthropic native lane", () => {
 			ancestorNotices.push(error);
 			if (order === "refusal before cancellation") controller.abort(cancellation);
 		});
-		const fetch = transportFetch(
+		const fetch = transportFetchWithRefusal(
 			model,
-			transportFetch(model, send, retained, error => {
+			transportFetchWithRefusal(model, send, retained, error => {
 				throwingNotices.push(error);
 				throw new Error("retained compaction observer failed");
 			}),
@@ -687,6 +691,30 @@ describe("compact() Anthropic native lane", () => {
 		);
 		expect(none.firstKeptEntryId).toBe("");
 		expect(sent()).toEqual(["long history", "no safe boundary"]);
+	});
+
+	// A provider-specific safe cut must not consume a withheld entry merely to alternate wire roles.
+	test("keeps a protected same-role tail instead of moving the native cut across it", async () => {
+		const model = makeModel();
+		const held = user("record waiting for explicit input", 2);
+		const { calls, run } = signedLane(model);
+
+		const outcome = await run(
+			makePreparation({
+				recentMessages: [
+					held,
+					assistantMessage(model, { content: [{ type: "text", text: "later reply" }], timestamp: 3 }),
+				],
+				recentEntryIds: ["kept-1", "kept-2"],
+				preserveRecentMessages: true,
+			}),
+		).then(
+			() => "compacted",
+			error => (error instanceof Error ? error.message : String(error)),
+		);
+
+		expect(calls).toHaveLength(0);
+		expect(outcome).toContain("retained");
 	});
 
 	test("leads a follow-up compaction with a legacy replay block and replaces it with a signature", async () => {

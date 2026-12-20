@@ -1494,6 +1494,8 @@ export interface CompactionPreparation {
 	recentEntryIds?: string[];
 	/** Last entry before the kept tail; a remote compaction that cannot fit the tail covers history through it. */
 	lastSummarizedEntryId?: string;
+	/** @internal The retained tail contains protected entries: native compaction must not absorb or replace it. */
+	preserveRecentMessages?: boolean;
 	/** Whether this is a split turn (cut point in middle of turn) */
 	isSplitTurn: boolean;
 	tokensBefore: number;
@@ -1597,9 +1599,11 @@ export function prepareCompaction(
 	settings: CompactionSettings,
 	activeModel?: Model,
 	tokenizer: Tokenizer = new Tokenizer(activeModel),
+	/** @internal Entries the summary must not take: the cut precedes them, leaving them in the retained tail. */
+	keepUnsummarized?: (entry: SessionEntry) => boolean,
 ): CompactionPreparation | undefined {
 	return withLoopPhase("compaction.prepare", () =>
-		prepareCompactionUnlabeled(pathEntries, settings, activeModel, tokenizer),
+		prepareCompactionUnlabeled(pathEntries, settings, activeModel, tokenizer, keepUnsummarized),
 	);
 }
 
@@ -1608,6 +1612,7 @@ function prepareCompactionUnlabeled(
 	settings: CompactionSettings,
 	activeModel: Model | undefined,
 	tokenizer: Tokenizer,
+	keepUnsummarized: ((entry: SessionEntry) => boolean) | undefined,
 ): CompactionPreparation | undefined {
 	const lastEntry = pathEntries[pathEntries.length - 1];
 	// A speculative native record may leave uncovered messages before the record.
@@ -1715,7 +1720,12 @@ function prepareCompactionUnlabeled(
 		}
 	}
 
-	const cutPoint = findCutPoint(compactionEntries, tokenizer, 0, compactionEntries.length, keepRecentTokens);
+	let cutPoint = findCutPoint(compactionEntries, tokenizer, 0, compactionEntries.length, keepRecentTokens);
+	const firstKept = keepUnsummarized ? compactionEntries.findIndex(keepUnsummarized) : -1;
+	if (firstKept >= 0 && cutPoint.firstKeptEntryIndex > firstKept) {
+		// The latest valid cut at or before that entry: nothing after it is summarized.
+		cutPoint = findCutPoint(compactionEntries, tokenizer, 0, firstKept + 1, 0);
+	}
 
 	// Get ID of first kept entry
 	const firstKeptEntry = compactionEntries[cutPoint.firstKeptEntryIndex];
@@ -1758,6 +1768,7 @@ function prepareCompactionUnlabeled(
 		recentMessages,
 		recentEntryIds,
 		lastSummarizedEntryId: compactionEntries[cutPoint.firstKeptEntryIndex - 1]?.id,
+		...(firstKept >= 0 ? { preserveRecentMessages: true } : {}),
 		isSplitTurn: cutPoint.isSplitTurn,
 		tokensBefore,
 		previousSummary: previousCompaction?.summary,
@@ -1915,6 +1926,7 @@ export async function compact(
 		recentMessages,
 		recentEntryIds,
 		lastSummarizedEntryId,
+		preserveRecentMessages,
 		isSplitTurn,
 		tokensBefore,
 		previousSummary,
@@ -2292,10 +2304,10 @@ export async function compact(
 		};
 		// The input build awaits the host's live context: a failure there falls back too.
 		try {
-			const whole = await buildV2Input(true);
+			const whole = await buildV2Input(!preserveRecentMessages);
 			if (whole.hasHistory) {
 				await sendRemoteCompaction(
-					() => sendV2(whole, !canCompactBeforeTail),
+					() => sendV2(whole, preserveRecentMessages === true || !canCompactBeforeTail),
 					async () => {
 						const prefix = await buildV2Input(false);
 						if (!prefix.hasHistory) return false;
@@ -2304,6 +2316,7 @@ export async function compact(
 					},
 				);
 				usedRemoteCompaction = true;
+				if (preserveRecentMessages) remoteReplayThroughEntryId = lastSummarizedEntryId;
 			}
 		} catch (err) {
 			root?.throwIfRefused();
@@ -2383,10 +2396,11 @@ export async function compact(
 		};
 		// The input build awaits the host's live context: a failure there falls back too.
 		try {
-			const whole = await buildV1Input(true);
+			const whole = await buildV1Input(!preserveRecentMessages);
 			if (whole.history.length > 0) {
 				await sendRemoteCompaction(
-					() => sendV1(whole.history, whole.instructions, !canCompactBeforeTail),
+					() =>
+						sendV1(whole.history, whole.instructions, preserveRecentMessages === true || !canCompactBeforeTail),
 					async () => {
 						const prefix = await buildV1Input(false);
 						if (prefix.history.length === 0) return false;
@@ -2395,6 +2409,7 @@ export async function compact(
 					},
 				);
 				usedRemoteCompaction = true;
+				if (preserveRecentMessages) remoteReplayThroughEntryId = lastSummarizedEntryId;
 			}
 		} catch (err) {
 			root?.throwIfRefused();
@@ -2450,6 +2465,9 @@ export async function compact(
 			nativeCut > originalCut && nativeCut < allMessages.length && !recentEntryIds?.[nativeCut - originalCut]
 				? allMessages.length
 				: nativeCut;
+		if (preserveRecentMessages && safeCut > originalCut) {
+			throw new Error("Native compaction cannot move its boundary across the protected retained tail");
+		}
 		nativeFirstKeptEntryId =
 			safeCut === allMessages.length
 				? ""

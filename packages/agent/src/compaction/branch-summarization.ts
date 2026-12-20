@@ -21,6 +21,7 @@ import {
 	createCompactionSummaryMessage,
 	createCustomMessage,
 	defaultConvertToLlm,
+	markSessionEntry,
 } from "./messages";
 import branchSummaryPrompt from "./prompts/branch-summary.md" with { type: "text" };
 import branchSummaryPreamble from "./prompts/branch-summary-preamble.md" with { type: "text" };
@@ -173,12 +174,13 @@ function getMessageFromEntry(entry: SessionEntry): AgentMessage | undefined {
 			if (entry.message.role === "toolResult" && entry.message.useless === true && entry.message.isError !== true) {
 				return undefined;
 			}
+			markSessionEntry(entry.message, entry.id);
 			return entry.message;
 
-		case "custom_message":
+		case "custom_message": {
 			// A row kept out of context is not conversation: it must not use the summary's budget.
 			if (entry.excludeFromContext) return undefined;
-			return createCustomMessage(
+			const message = createCustomMessage(
 				entry.customType,
 				entry.content,
 				entry.display,
@@ -186,6 +188,9 @@ function getMessageFromEntry(entry: SessionEntry): AgentMessage | undefined {
 				entry.timestamp,
 				entry.attribution,
 			);
+			markSessionEntry(message, entry.id);
+			return message;
+		}
 
 		case "branch_summary":
 			return createBranchSummaryMessage(entry.summary, entry.fromId, entry.timestamp);

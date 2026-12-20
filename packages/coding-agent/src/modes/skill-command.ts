@@ -38,7 +38,7 @@ type SkillPromptOptions = {
 
 interface InvokeSkillCommandOptions {
 	propagateErrors?: boolean;
-	/** Where the invocation came from; a person's (or the CLI's) is `"outside"`, unset is automatic. */
+	/** @internal Where the invocation came from; a person's (or the CLI's) is `"outside"`, unset is automatic. */
 	origin?: InputOrigin;
 	queueOnly?: boolean;
 	images?: ImageContent[];

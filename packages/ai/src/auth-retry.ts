@@ -395,6 +395,8 @@ export type WithAuthOptions = {
 	/**
 	 * The record of the logical request `attempt` sends for. A failure after it recorded a refusal is that refusal,
 	 * rethrown as the refused value: it is never read as an auth failure, so no other key is resolved for it.
+	 *
+	 * @internal Shared with this repository's agent package (compaction); not part of the SDK surface.
 	 */
 	dispatchRefusal?: DispatchRefusalRecord;
 };

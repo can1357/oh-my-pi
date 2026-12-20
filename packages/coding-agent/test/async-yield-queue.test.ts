@@ -263,3 +263,44 @@ test.each(refusalDisplayRows())(
 		await receipt;
 	},
 );
+
+// Failure mode: a request that took part of what refusals held is not accepted, and the entries it took go back at the
+// head of their kind's queue, ahead of the entry a later refusal held before them; the request that later carries them
+// all delivers them out of the order they were held in.
+test("puts held entries an unaccepted request took back at their own positions around the entry it left", () => {
+	let refusals: { latest: number; holding: number | undefined } = { latest: 1, holding: 1 };
+	const queue = new YieldQueue({
+		isStreaming: () => false,
+		injectIdle: async () => {},
+		scheduleIdleFlush: () => {},
+		refusals: () => refusals,
+	});
+	queue.register<string>("notice", {
+		build: notices => ({
+			role: "custom",
+			customType: "notice",
+			content: notices.join("\n"),
+			display: false,
+			attribution: "agent",
+			timestamp: 0,
+		}),
+	});
+	const contents = (taken: Array<{ message: AgentMessage }>) =>
+		taken.map(({ message }) => (message as CustomMessage).content);
+	// Queued while the first refusal's hold stands, so held by it.
+	queue.enqueue("notice", "first held");
+	queue.enqueue("notice", "second held");
+	// Queued once that hold ended, taken for a turn that never started and put back after a second refusal: it heads
+	// the queue, held by that refusal.
+	refusals = { latest: 1, holding: undefined };
+	queue.enqueue("notice", "held later");
+	const idle = queue.takeIdle();
+	refusals = { latest: 2, holding: 2 };
+	idle.restore();
+
+	const taken = queue.takeHeld(1);
+	expect(contents(taken)).toEqual(["first held\nsecond held"]);
+	for (const entry of taken) entry.restore();
+
+	expect(contents(queue.takeHeld(2))).toEqual(["held later\nfirst held\nsecond held"]);
+});

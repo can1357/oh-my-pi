@@ -540,13 +540,6 @@ const SEND_ADMITTED_APIS: Partial<Record<Api, true>> = {
 	"ollama-chat": true,
 };
 
-export const __sendAdmissionForTesting = {
-	/** The APIs whose streams admit `beforeDispatch` at the send rather than at entry. */
-	apis(): Api[] {
-		return Object.keys(SEND_ADMITTED_APIS) as Api[];
-	},
-};
-
 /**
  * Admits the request at its actual send, through its root: the transport fetch runs the root's admission for each
  * model-payload POST after the request is built and recorded, and a WebSocket transport right before it sends; once

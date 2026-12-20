@@ -26,7 +26,10 @@ export interface LiveSteeringQueue {
 	 * `undefined` when that view is not purely user messages.
 	 */
 	toProvider(messages: AgentMessage[], signal: AbortSignal): Promise<UserMessage[] | undefined>;
-	/** Told of steering the provider delivered into the in-flight response, as it accepts it. */
+	/**
+	 * @internal Told of steering the provider delivered into the in-flight response, as it accepts it. Only the agent
+	 * loop implements it.
+	 */
 	accepted?(messages: AgentMessage[]): void;
 }
 

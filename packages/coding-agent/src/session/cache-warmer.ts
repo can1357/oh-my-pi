@@ -533,8 +533,8 @@ export class CacheWarmer {
 	/** Called exactly once after each onRefreshStart, unless the host cleared it (dispose) while the refresh was in flight. */
 	onRefreshEnd?: (refresh: CacheWarmingRefreshEnd) => void;
 	/**
-	 * Whether an accepted refusal of the host's run holds every automatic model call: a refresh due meanwhile is not
-	 * sent, and warming stops as `agent run refused`.
+	 * @internal Whether an accepted refusal of the host's run holds every automatic model call: a refresh due meanwhile
+	 * is not sent, and warming stops as `agent run refused`. Only AgentSession sets it.
 	 */
 	refusalInForce?: () => boolean;
 
@@ -758,7 +758,7 @@ export class CacheWarmer {
 		this.#stop("inactive");
 	}
 
-	/** Stop warming the armed request, keeping the confirmed entry its replies left. */
+	/** @internal Stop warming the armed request, keeping the confirmed entry its replies left. */
 	stop(reason: string): void {
 		this.#stop(reason);
 	}

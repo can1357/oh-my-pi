@@ -5562,7 +5562,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				const refusal = currentCostGate()?.check();
 				if (refusal) {
 					session.reportCostCapRefusal(refusal);
-					return Promise.reject(new CostCapError(refusal));
+					const error = new CostCapError(refusal);
+					streamOptions?.onDispatchRefusal?.(error);
+					return Promise.reject(error);
 				}
 				if (notifyFirstChatDispatch) {
 					const cb = notifyFirstChatDispatch;

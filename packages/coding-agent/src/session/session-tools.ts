@@ -128,7 +128,7 @@ export function standbyTools(registry: ReadonlyMap<string, AgentTool>, active: r
 	return goal ? [goal] : [];
 }
 
-/** Capabilities borrowed from the owning AgentSession. */
+/** @internal Capabilities borrowed from the owning AgentSession; only AgentSession implements it. */
 export interface SessionToolsHost {
 	agent: Agent;
 	sessionManager: SessionManager;
@@ -220,7 +220,12 @@ export type SystemPromptRebuilder = (
 	toolNames: string[],
 	tools: Map<string, AgentTool>,
 	toolCommands: ToolCommandState | undefined,
-) => Promise<BuildSystemPromptResult & { advisorMemory?: AdvisorMemoryBuild }>;
+) => Promise<
+	BuildSystemPromptResult & {
+		/** @internal */
+		advisorMemory?: AdvisorMemoryBuild;
+	}
+>;
 
 interface SessionToolsOptions {
 	autoApprove?: boolean;
@@ -274,7 +279,7 @@ interface SystemPromptPreparation {
 }
 
 /** How a base-prompt rebuild publishes ({@link SessionTools.refreshBaseSystemPrompt}). */
-export interface BaseSystemPromptRefreshOptions {
+interface BaseSystemPromptRefreshOptions {
 	onPublished?: () => void;
 	memoryRepair?: boolean;
 }
@@ -560,6 +565,8 @@ export class SessionTools {
 	 */
 	#announcedMounts = new Set<string>();
 	#announcedMountsSeeded = false;
+	/** How to put back the pending delta a roster or mount notice consumed, until its request settles. */
+	readonly #noticeRestores = new WeakMap<AgentMessage, () => void>();
 	#presentationPinnedToolNames: ReadonlySet<string> | undefined;
 	#runtimeSelectedToolNames: ReadonlySet<string> | undefined;
 	#baseSystemPrompt: string[];
@@ -767,11 +774,12 @@ export class SessionTools {
 		return this.#baseSystemPrompt;
 	}
 
+	/** @internal The memory generation the base prompt was published under. */
 	get memoryPublication(): MemoryPublicationStamp {
 		return this.#memoryPublication;
 	}
 
-	/** An installed override must belong to the same live memory generation as the canonical base. */
+	/** @internal An installed override must belong to the same live memory generation as the canonical base. */
 	get requestMemoryPublication(): MemoryPublicationStamp | undefined {
 		if (
 			this.#turnSystemPromptOverride &&
@@ -785,6 +793,7 @@ export class SessionTools {
 	 * Replaces the controller-owned base prompt and its sources without applying them to the agent.
 	 * Pass the sources built with `prompt`; a prompt built before an appended memory promotion keeps
 	 * the current sources, since promotion only appends a block.
+	 * @internal Only AgentSession calls it.
 	 */
 	restoreBaseSystemPrompt(
 		prompt: string[],
@@ -2222,6 +2231,7 @@ export class SessionTools {
 	 * Whether nothing binds the prompt yet, on any model: the transcript holds no reply, and no primary model call has
 	 * captured the prompt ({@link recordPrimaryModelCall}). A rebuild in the background that must not change a prompt a
 	 * request was built from commits only while this holds.
+	 * @internal Only AgentSession calls it.
 	 */
 	promptUnanswered(): boolean {
 		return this.#promptUnanswered(this.#latestReply());
@@ -2405,15 +2415,47 @@ export class SessionTools {
 	takePendingToolRosterNotice(options: {
 		baseDelivered: boolean;
 	}): CustomMessage<ToolRosterNoticeDetails> | undefined {
-		const pending =
-			options.baseDelivered && this.#basePromptReflectsRosterDelta
-				? this.#pendingToolRosterDeltaAfterBase
-				: this.#pendingToolRosterDelta;
+		const consumed = {
+			delta: this.#pendingToolRosterDelta,
+			afterBase: this.#pendingToolRosterDeltaAfterBase,
+			reflectsBase: this.#basePromptReflectsRosterDelta,
+		};
+		const pending = options.baseDelivered && consumed.reflectsBase ? consumed.afterBase : consumed.delta;
 		const notice = this.#buildPendingToolRosterNotice(pending);
 		this.#pendingToolRosterDelta = undefined;
 		this.#pendingToolRosterDeltaAfterBase = undefined;
 		this.#basePromptReflectsRosterDelta = false;
+		if (notice) {
+			this.#noticeRestores.set(notice, () => {
+				const later = this.#pendingToolRosterDelta;
+				this.#pendingToolRosterDelta = this.#replayToolRosterDelta(consumed.delta, later);
+				// A base rebuilt since the take reflects the live roster: changes after it stay as they are.
+				if (consumed.reflectsBase && !this.#basePromptReflectsRosterDelta) {
+					this.#basePromptReflectsRosterDelta = true;
+					this.#pendingToolRosterDeltaAfterBase = this.#replayToolRosterDelta(consumed.afterBase, later);
+				}
+			});
+		}
 		return notice;
+	}
+
+	/** `first`, then the changes in `later`, coalesced as {@link #coalesceToolRosterDelta} does. */
+	#replayToolRosterDelta(
+		first: { added: Set<string>; removed: Set<string> } | undefined,
+		later: { added: Set<string>; removed: Set<string> } | undefined,
+	): { added: Set<string>; removed: Set<string> } | undefined {
+		const start = first && { added: new Set(first.added), removed: new Set(first.removed) };
+		return this.#coalesceToolRosterDelta(start, [...(later?.added ?? [])], [...(later?.removed ?? [])]);
+	}
+
+	/**
+	 * @internal Takes how to put back what `notice` (a roster or mount notice) consumed, for a request that does not
+	 * deliver it; undefined for any other message, or once taken.
+	 */
+	takeNoticeRestore(notice: AgentMessage): (() => void) | undefined {
+		const restore = this.#noticeRestores.get(notice);
+		this.#noticeRestores.delete(notice);
+		return restore;
 	}
 
 	#buildPendingToolRosterNotice(
@@ -2774,10 +2816,23 @@ export class SessionTools {
 		return projection.notice;
 	}
 
-	/** Marks a projected mount delta delivered: the pending delta clears and its mounts count as announced. */
+	/**
+	 * Marks a projected mount delta delivered: the pending delta clears and its mounts count as announced. Until its
+	 * request settles, the notice keeps how to undo that ({@link takeNoticeRestore}).
+	 */
 	#consumeToolCommandMountProjection(projection: ToolCommandMountNoticeProjection): void {
+		const delta = this.#pendingToolCommandMountDelta;
+		const before = this.#announcedMounts;
 		this.#pendingToolCommandMountDelta = undefined;
 		this.#announcedMounts = projection.announcedMounts;
+		if (!projection.notice) return;
+		this.#noticeRestores.set(projection.notice, () => {
+			this.#pendingToolCommandMountDelta = this.#replayToolRosterDelta(delta, this.#pendingToolCommandMountDelta);
+			const announced = new Set(this.#announcedMounts);
+			for (const name of projection.announcedMounts) if (!before.has(name)) announced.delete(name);
+			for (const name of before) if (!projection.announcedMounts.has(name)) announced.add(name);
+			this.#announcedMounts = announced;
+		});
 	}
 
 	/** Stable fingerprint of a mount notice's rendered text, ignoring its timestamp. */
@@ -3122,6 +3177,7 @@ export class SessionTools {
 	 * without a rebuilder it publishes the live clear generation, since nothing
 	 * renders memory into a fixed prompt. An active per-turn override the repair
 	 * cannot vouch for stays as it is, and its turn stays refused.
+	 * @internal `options` are AgentSession's own.
 	 */
 	refreshBaseSystemPrompt(commitIf?: () => boolean, options?: BaseSystemPromptRefreshOptions): Promise<void> {
 		return this.runToolRegistryMutation(async () => {

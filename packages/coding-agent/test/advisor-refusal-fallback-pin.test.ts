@@ -9,6 +9,7 @@ import { ExtensionRuntime, loadExtensionFromFactory } from "@oh-my-pi/pi-coding-
 import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import { CostCapError } from "@oh-my-pi/pi-coding-agent/session/cost-gate";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { TempDir } from "@oh-my-pi/pi-utils";
@@ -179,5 +180,45 @@ describe("advisor classifier-refusal fallback", () => {
 
 		expect(advisorRequests.filter(id => id === advisorPrimary.id)).toHaveLength(refusals + 1);
 		expect(s.getAdvisorAgent()?.state.model.id).toBe(advisorPrimary.id);
+	});
+
+	// Failure mode: the session's cost cap refuses an advisor request, and the advisor moves to a fallback model, which
+	// the cap refuses the same way, and marks its own model as cooling down, though that model never failed.
+	it("stops at the cost cap without switching model or marking its model cooling down", async () => {
+		const advisorRequests: string[] = [];
+		const agent = new Agent({
+			initialState: { model: advisorPrimary, systemPrompt: ["Test"], tools: [], messages: [] },
+			streamFn: createMockModel({ handler: { content: ["primary complete"] } }).stream,
+		});
+		const settings = Settings.isolated({
+			"compaction.enabled": false,
+			"advisor.syncBacklog": "1",
+			"retry.baseDelayMs": 5,
+			"retry.fallbackChains": { advisor: [`${advisorFallback.provider}/${advisorFallback.id}`] },
+		});
+		settings.setModelRole("advisor", `${advisorPrimary.provider}/${advisorPrimary.id}`);
+		session = new AgentSession({
+			agent,
+			sessionManager: SessionManager.inMemory(tempDir.path()),
+			settings,
+			modelRegistry,
+			advisorStreamFn: (model, _context, options) => {
+				advisorRequests.push(model.id);
+				// The session's cost gate refuses the request at its admission, as `guardStreamFn` does.
+				const error = new CostCapError({ spent: 1.2, cap: 1, message: "Cost cap reached" });
+				options?.onDispatchRefusal?.(error);
+				return Promise.reject(error);
+			},
+		});
+		const suppressSelector = vi.spyOn(modelRegistry, "suppressSelector");
+		expect(session.setAdvisorEnabled(true)).toBe(true);
+
+		await session.prompt("turn the capped advisor reviews");
+		await session.waitForIdle();
+		await session.waitForAdvisorCatchup(5000);
+
+		expect(advisorRequests).toEqual([advisorPrimary.id]);
+		expect(session.getAdvisorAgent()?.state.model.id).toBe(advisorPrimary.id);
+		expect(suppressSelector).not.toHaveBeenCalled();
 	});
 });

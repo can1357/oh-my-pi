@@ -667,15 +667,28 @@ describe("AgentSession auto-prewalk", () => {
 
 					await f.session.prompt("release the retained tasks", { origin: "outside" });
 					await f.session.waitForIdle();
-					expect(asked(calls).find(call => call.state.request.includes("inspect sync"))?.state.request).toContain(
-						"fix cursor",
-					);
+					// The held steer and follow-up ride the explicit request that carries them, once each, behind its own item.
+					const release = f.contexts.find(context => context.includes("release the retained tasks")) ?? "";
+					const at = release.indexOf("release the retained tasks");
+					expect(
+						["use tabs", "inspect sync", "fix cursor"].map(text => ({
+							text,
+							count: release.split(text).length - 1,
+							behind: release.indexOf(text) > at,
+						})),
+					).toEqual([
+						{ text: "use tabs", count: 1, behind: true },
+						{ text: "inspect sync", count: 1, behind: true },
+						{ text: "fix cursor", count: 1, behind: true },
+					]);
 					expect(f.contexts.find(context => context.includes("release the retained tasks"))).toContain("use tabs");
 					expect(f.contexts.at(-1)).toContain("inspect sync");
 					expect(f.contexts.at(-1)).toContain("fix cursor");
+					// The retained follow-up rides the release request: no request of its own follows.
+					expect(f.requested).toHaveLength(2);
 					expect(f.session.messages.at(-1)).toMatchObject({
 						role: "assistant",
-						content: [{ type: "text", text: "done released" }],
+						content: [{ type: "text", text: "done recovered" }],
 						stopReason: "stop",
 					});
 					expect(recordedUserMessages(f.session.messages, "use tabs")).toBe(1);

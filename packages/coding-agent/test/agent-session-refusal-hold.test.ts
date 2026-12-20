@@ -1,0 +1,3491 @@
+/**
+ * Contract: in the same session instance, a refusal holds queued input out of the transcript until an authorized
+ * request sends it once after its explicit input. Already-recorded input stays displayed but out of provider history
+ * until an accepted full request carries it at its original position. Unaccepted requests and same-instance resets
+ * preserve those holds. Requests are inspected where they reach the provider.
+ */
+import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
+import { scheduler } from "node:timers/promises";
+import { type } from "@oh-my-pi/omptype";
+import { Agent, AgentBusyError, type AgentTool, type StreamFn } from "@oh-my-pi/pi-agent-core";
+import type {
+	AssistantMessage,
+	Context,
+	ImageContent,
+	LiveSteerClaim,
+	SimpleStreamOptions,
+	ToolCall,
+} from "@oh-my-pi/pi-ai";
+import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import type { CustomTool } from "@oh-my-pi/pi-coding-agent/extensibility/custom-tools/types";
+import { MEMORY_RECALL_CHANGES_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/memory-backend/recall-entry";
+import { ULTRATHINK_NOTICE } from "@oh-my-pi/pi-coding-agent/modes/magic-keywords";
+import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { convertToLlm, USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
+import { SessionMaintenance } from "@oh-my-pi/pi-coding-agent/session/session-maintenance";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { SessionMemory } from "@oh-my-pi/pi-coding-agent/session/session-memory";
+import { SessionTools } from "@oh-my-pi/pi-coding-agent/session/session-tools";
+import { cfgSessionMaxCost } from "@oh-my-pi/pi-coding-agent/session/settings";
+import { TurnRecovery } from "@oh-my-pi/pi-coding-agent/session/turn-recovery";
+import { TodoTool } from "@oh-my-pi/pi-coding-agent/tools";
+import type { ToolCommandState } from "@oh-my-pi/pi-coding-agent/tools/tool-commands";
+import * as imageLoading from "@oh-my-pi/pi-coding-agent/utils/image-loading";
+import { tagImageAttachmentSource } from "@oh-my-pi/pi-coding-agent/utils/image-source";
+import { createPrefixBindingModel } from "./helpers/Ucodingagen19";
+import { hold, requestsCarrying } from "./helpers/queued-message-fixtures";
+import { turn as fallbackTurn, MINI, SONNET, sel, useRetryFallbackHarness } from "./helpers/retry-fallback-harness";
+import {
+	createTestSession,
+	disposeTestSessions,
+	harnessDir,
+	type TestSession,
+	type TestSessionOptions,
+} from "./helpers/t-agent-session-7";
+
+const REFUSAL = new RangeError("memory withdrawn before the request");
+const DENIAL = new Error("usage limit reached for every candidate model");
+const PERSON = { origin: "outside" } as const;
+const ZERO_USAGE = {
+	input: 0,
+	output: 0,
+	cacheRead: 0,
+	cacheWrite: 0,
+	totalTokens: 0,
+	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+};
+const PNG = {
+	type: "image",
+	mimeType: "image/png",
+	data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jJTcAAAAASUVORK5CYII=",
+} as const;
+
+const EARLIER = "Earlier request the person typed";
+const FIRST = "First request the person typed";
+const EXPLICIT = "Follow-up the person typed after the refusal";
+const NEXT = "Next request the person typed";
+const AUTOMATIC = "Prompt the session sent on its own";
+const SIDE_QUESTION = "Side question the session asked on its own";
+const HELD_USER_TEXT = "User text an extension sent after the refusal";
+const MCP_KIND = "hold-mcp";
+const MCP_MARKER = "Notice an MCP server queued after the refusal";
+const HELD_NEXT_TURN = "Next-turn context an extension sent after the refusal";
+const HELD_CARD = "Card an extension showed after the refusal";
+const HELD_ASIDE = "Aside an extension sent after the refusal";
+const NOTICE_AFTER_SECOND_REFUSAL = "Notice an MCP server queued after the second refusal";
+const PEER_MESSAGE = "Peer message for this session";
+const JOB_KIND = "hold-job-result";
+const JOB_RESULT = "Result of a background job";
+const OWN_FOLLOW_UP = "Follow-up an extension relayed for an outside caller";
+const HELD = [HELD_USER_TEXT, MCP_MARKER, HELD_NEXT_TURN];
+/** The opening of the notice an `ultrathink` prompt derives, as it appears serialized in a request or transcript. */
+const ULTRATHINK_TEXT = JSON.stringify(ULTRATHINK_NOTICE).slice(1, 61);
+
+// Scheduled continuations wait out 50-100ms settle delays through `scheduler.wait`; one macrotask hop keeps their order.
+const originalSchedulerWait = scheduler.wait.bind(scheduler);
+
+beforeEach(() => {
+	vi.spyOn(scheduler, "wait").mockImplementation((_delayMs, options) => originalSchedulerWait(0, options));
+});
+
+afterEach(async () => {
+	await disposeTestSessions();
+	vi.restoreAllMocks();
+	AsyncJobManager.resetForTests();
+});
+
+interface ProviderCall {
+	context: Context;
+	options?: SimpleStreamOptions;
+}
+
+/** How one provider request plays out. */
+type Turn = (stream: AssistantMessageEventStream, call: ProviderCall) => unknown;
+
+function reply(content: AssistantMessage["content"], stopReason: AssistantMessage["stopReason"]): AssistantMessage {
+	return {
+		role: "assistant",
+		content,
+		api: "anthropic-messages",
+		provider: "anthropic",
+		model: "mock",
+		usage: ZERO_USAGE,
+		stopReason,
+		timestamp: Date.now(),
+	};
+}
+
+const text = (value: string, stopReason: AssistantMessage["stopReason"] = "stop") =>
+	reply([{ type: "text", text: value }], stopReason);
+
+const answer: Turn = stream => {
+	const message = text("ok");
+	stream.push({ type: "start", partial: message });
+	stream.push({ type: "done", reason: "stop", message });
+};
+
+/** Ends a stream that already started with a plain answer. */
+const stop: Turn = stream => stream.push({ type: "done", reason: "stop", message: text("ok") });
+
+/** The request's admission refuses it before its stream starts: the refusal is recorded, then the request fails. */
+const refuse: Turn = (stream, { options }) => {
+	options?.onDispatchRefusal?.(REFUSAL);
+	stream.fail(REFUSAL);
+};
+
+const failBeforeStart: Turn = stream => stream.fail(new Error("provider overloaded before the stream started"));
+
+function finishWithToolCall(stream: AssistantMessageEventStream): void {
+	const toolCall: ToolCall = { type: "toolCall", id: `probe-${Date.now()}`, name: "probe", arguments: {} };
+	const message = reply([toolCall], "toolUse");
+	stream.push({ type: "toolcall_start", contentIndex: 0, partial: message });
+	stream.push({ type: "toolcall_end", contentIndex: 0, toolCall, partial: message });
+	stream.push({ type: "done", reason: "toolUse", message });
+}
+
+/**
+ * Signals `reached` once the request reaches the provider, which starts its stream unless `start` is false, and ends
+ * only when the run is aborted.
+ */
+const streamUntilAborted =
+	(reached: PromiseWithResolvers<void>, start = true): Turn =>
+	(stream, { options }) => {
+		if (start) stream.push({ type: "start", partial: text("") });
+		options?.signal?.addEventListener(
+			"abort",
+			() => stream.push({ type: "error", reason: "aborted", error: text("", "aborted") }),
+			{ once: true },
+		);
+		reached.resolve();
+	};
+
+/** Starts its stream, signals `started`, waits for `proceed`, then plays `then`. */
+const streamThen =
+	(started: PromiseWithResolvers<void>, proceed: Promise<unknown>, then: Turn): Turn =>
+	(stream, call) => {
+		stream.push({ type: "start", partial: text("") });
+		started.resolve();
+		void proceed.then(() => then(stream, call));
+	};
+
+/** A gate `hold()` makes: `wait()` signals `reached`, then blocks until `release()`. */
+interface SetupGate {
+	reached: Promise<void>;
+	release(): void;
+	wait(): Promise<void>;
+}
+
+/** Waits at `gate` once the request reaches the provider, then answers, or ends as aborted when its run was aborted. */
+const writtenThenAborted =
+	(gate: SetupGate): Turn =>
+	async (stream, call) => {
+		await gate.wait();
+		if (call.options?.signal?.aborted) stream.push({ type: "error", reason: "aborted", error: text("", "aborted") });
+		else answer(stream, call);
+	};
+
+/**
+ * One provider for the session's primary stream function and its side stream function. Every primary request plays
+ * the next of `turns` (the last repeats); every side request is answered.
+ */
+class Provider {
+	readonly requests: Context[] = [];
+	readonly sideRequests: Context[] = [];
+	readonly #turns: Turn[];
+
+	constructor(turns: Turn[]) {
+		this.#turns = turns;
+	}
+
+	readonly stream: StreamFn = (_model, context, options) => {
+		const turn = this.#turns[Math.min(this.requests.length, this.#turns.length - 1)]!;
+		this.requests.push(context);
+		const stream = new AssistantMessageEventStream();
+		queueMicrotask(() => void turn(stream, { context, options }));
+		return stream;
+	};
+
+	readonly side: StreamFn = (_model, context) => {
+		this.sideRequests.push(context);
+		const stream = new AssistantMessageEventStream();
+		queueMicrotask(() => answer(stream, { context }));
+		return stream;
+	};
+}
+
+const probeTool: AgentTool = {
+	name: "probe",
+	label: "probe",
+	description: "probe",
+	parameters: type({}),
+	execute: async () => ({ content: [{ type: "text", text: "probed" }] }),
+};
+
+interface Harness extends TestSession {
+	s: AgentSession;
+	provider: Provider;
+}
+
+function startSession(turns: Turn[], options: TestSessionOptions = {}): Harness {
+	const provider = new Provider(turns);
+	const test = createTestSession({
+		tools: [probeTool],
+		...options,
+		agent: { streamFn: provider.stream, convertToLlm, ...options.agent },
+		config: { sideStreamFn: provider.side, ...options.config },
+	});
+	registerYieldKind(test.session, MCP_KIND);
+	return { ...test, s: test.session, provider };
+}
+
+/** Registers `kind` on the session's yield queue; an `outside` kind stands for a background job's result. */
+function registerYieldKind(s: AgentSession, kind: string, outside = false): void {
+	s.yieldQueue.register<string>(kind, {
+		build: entries => ({
+			role: "custom",
+			customType: kind,
+			content: entries.join("\n"),
+			display: false,
+			attribution: "agent",
+			timestamp: Date.now(),
+		}),
+		...(outside ? { outside: true } : {}),
+	});
+}
+
+const peerMessage = (id: string) => ({ id, from: "peer", to: "main", body: PEER_MESSAGE, ts: Date.now() });
+
+/** The person's typed prompt, settled. */
+async function explicit(s: AgentSession, value: string): Promise<void> {
+	await s.prompt(value, PERSON);
+	await s.waitForIdle();
+}
+
+/** The person's first prompt, which the provider refuses. */
+async function refusedRun(h: Harness): Promise<void> {
+	await explicit(h.s, FIRST);
+	expect(h.s.getLastAssistantMessage()).toMatchObject({ stopReason: "error", errorDispatchRefused: true });
+}
+
+/** Input that arrives without authority after the refusal: extension user text, an MCP notice, next-turn context. */
+async function holdInput(s: AgentSession, nextTurn = true): Promise<void> {
+	await s.sendUserMessage(HELD_USER_TEXT);
+	s.yieldQueue.enqueue(MCP_KIND, MCP_MARKER);
+	if (nextTurn) {
+		await s.sendCustomMessage(
+			{ customType: "held-next-turn", content: HELD_NEXT_TURN, display: false },
+			{ deliverAs: "nextTurn", triggerTurn: true },
+		);
+	}
+}
+
+const serialized = (context: Context | undefined): string => JSON.stringify(context?.messages ?? []);
+const occurrences = (context: Context | undefined, value: string): number =>
+	serialized(context).split(value).length - 1;
+
+/** How often `first` and each of `held` occur in `context`, and whether every one of `held` follows `first`. */
+function behind(context: Context | undefined, first: string, held: readonly string[]) {
+	const sent = serialized(context);
+	const at = sent.indexOf(first);
+	return {
+		counts: [first, ...held].map(value => sent.split(value).length - 1),
+		behind: at >= 0 && held.every(value => sent.indexOf(value) > at),
+	};
+}
+
+const firstCarrying = (h: Harness, value: string): Context | undefined =>
+	h.provider.requests.find(context => serialized(context).includes(value));
+
+/** The saved user entry whose content holds `value`, a branch or navigation target. */
+function userEntryId(s: AgentSession, value: string): string {
+	const entry = s.sessionManager
+		.getBranch()
+		.find(
+			candidate =>
+				candidate.type === "message" &&
+				candidate.message.role === "user" &&
+				JSON.stringify(candidate.message.content).includes(value),
+		);
+	if (!entry) throw new Error(`Expected a user entry holding ${value}`);
+	return entry.id;
+}
+
+/** Each of `values` is absent from the transcript the next request is built from and from the saved session. */
+function expectOutOfTranscript(s: AgentSession, values: readonly string[]): void {
+	const transcript = JSON.stringify(s.messages);
+	const saved = JSON.stringify(s.sessionManager.getEntries());
+	for (const value of values) {
+		expect({ value, recorded: transcript.includes(value) || saved.includes(value) }).toEqual({
+			value,
+			recorded: false,
+		});
+	}
+}
+
+/** A peer's IRC message, settled; returns the requests its run sent. */
+async function peerRun(h: Harness, id: string): Promise<Context[]> {
+	const from = h.provider.requests.length;
+	await h.s.deliverIrcMessage(peerMessage(id));
+	await h.s.waitForIdle();
+	const sent = h.provider.requests.slice(from);
+	expect(requestsCarrying(sent, PEER_MESSAGE)).toBeGreaterThan(0);
+	return sent;
+}
+
+/**
+ * Starts a side call whose memory preparation the provider refuses: the refusal is recorded, then thrown. Returns
+ * once the refusal is recorded, with the side call's own settlement.
+ */
+async function refusedSideCall(h: Harness): Promise<{ settled: Promise<unknown> }> {
+	const refused = Promise.withResolvers<void>();
+	const spy = vi.spyOn(SessionMemory.prototype, "prepareMemoryRequest").mockImplementation(async (...args) => {
+		spy.mockRestore();
+		args[2]?.(REFUSAL);
+		refused.resolve();
+		throw REFUSAL;
+	});
+	const settled = h.s.runEphemeralTurn({ promptText: SIDE_QUESTION, tools: false }).catch(() => undefined);
+	expect(await Promise.race([refused.promise.then(() => true), settled.then(() => false)])).toBe(true);
+	return { settled };
+}
+
+function expectCarriesNone(requests: readonly Context[], held: readonly string[]): void {
+	for (const value of held) {
+		expect({ value, requests: requestsCarrying(requests, value) }).toEqual({ value, requests: 0 });
+	}
+}
+
+/** A request's new input, serialized: the messages after its last assistant turn. */
+function newInput(request: Context): string {
+	const lastReply = request.messages.findLastIndex(message => message.role === "assistant");
+	return JSON.stringify(request.messages.slice(lastReply + 1));
+}
+
+/**
+ * Each of `held` that `requests` carry rides behind `explicit` among that request's new input; a stopped request may
+ * requeue `explicit`, and the request that sends it again carries them. Returns the held values carried that way,
+ * which the transcript may then hold.
+ */
+function expectHeldOnlyBehindNewInput(
+	requests: readonly Context[],
+	explicit: string,
+	held: readonly string[],
+): Set<string> {
+	const carried = new Set<string>();
+	for (const request of requests) {
+		const fresh = newInput(request);
+		const at = fresh.indexOf(explicit);
+		for (const value of held) {
+			if (carried.has(value) || !serialized(request).includes(value)) continue;
+			const behindNew = at >= 0 && fresh.indexOf(value) > at;
+			expect({ value, behindNew }).toEqual({ value, behindNew: true });
+			carried.add(value);
+		}
+	}
+	return carried;
+}
+
+/** A usage check the test can make deny the next model call it guards: the denial is recorded, then thrown. */
+function usageGate(): { denyNext(): void } {
+	let deny = false;
+	vi.spyOn(TurnRecovery.prototype, "maybeApplyUsageAwareFallback").mockImplementation(
+		async (_signal, _confirmer, onDenial) => {
+			if (!deny) return false;
+			deny = false;
+			onDenial?.(DENIAL);
+			throw DENIAL;
+		},
+	);
+	return { denyNext: () => (deny = true) };
+}
+
+describe("request-bound carry of held input", () => {
+	// Failure mode: the person's follow-up goes out alone, and what the refusal held follows in a later request of its
+	// run or ahead of it, so the model answers held input the person never sent along.
+	it("carries held input in the explicit follow-up's own request, behind it", async () => {
+		const h = startSession([refuse, answer]);
+		await refusedRun(h);
+		await holdInput(h.s);
+		const from = h.provider.requests.length;
+
+		await h.s.followUp(EXPLICIT, undefined, PERSON);
+		await h.s.waitForIdle();
+
+		expect(behind(h.provider.requests[from], EXPLICIT, HELD)).toEqual({ counts: [1, 1, 1, 1], behind: true });
+	});
+
+	const UNSENT_EXITS: Array<{ name: string; turns: Turn[]; arm: (h: Harness) => () => void }> = [
+		{
+			name: "a before-model stop gate",
+			turns: [refuse, answer],
+			arm: h => h.agent.addBeforeModelCall(() => ({ stop: true, reason: "no request" })),
+		},
+		{
+			name: "a provider failure before its stream starts",
+			turns: [refuse, failBeforeStart, answer],
+			arm: () => () => {},
+		},
+		{ name: "a refusal before its stream starts", turns: [refuse, refuse, answer], arm: () => () => {} },
+	];
+
+	// Failure mode: the person's request ends before the provider starts it, and what it was to carry lands in the
+	// transcript, where every later request repeats it, or goes out with the next run that holds no explicit request.
+	it.each(UNSENT_EXITS)("keeps held input held when $name ends the explicit follow-up's request", async row => {
+		const h = startSession(row.turns);
+		await refusedRun(h);
+		await holdInput(h.s);
+		const disarm = row.arm(h);
+
+		await h.s.followUp(EXPLICIT, undefined, PERSON);
+		await h.s.waitForIdle();
+		disarm();
+
+		expectOutOfTranscript(h.s, HELD);
+		expectCarriesNone(await peerRun(h, "peer-after-unsent-request"), HELD);
+		await explicit(h.s, NEXT);
+		expect(behind(h.provider.requests.at(-1), NEXT, HELD).counts).toEqual([1, 1, 1, 1]);
+	});
+
+	// Failure mode: the person aborts while their follow-up's request waits for the provider to start it, and what that
+	// request was to carry is written into the transcript or goes out with the next run that holds no explicit request.
+	it("keeps held input held when an abort stops the explicit follow-up's request before its provider starts", async () => {
+		const written = Promise.withResolvers<void>();
+		const h = startSession([refuse, streamUntilAborted(written, false), answer]);
+		await refusedRun(h);
+		await holdInput(h.s);
+		const from = h.provider.requests.length + 1;
+
+		await h.s.followUp(EXPLICIT, undefined, PERSON);
+		await written.promise;
+		await h.s.abort();
+		await h.s.waitForIdle();
+		await peerRun(h, "peer-after-aborted-request");
+
+		const carried = expectHeldOnlyBehindNewInput(h.provider.requests.slice(from), EXPLICIT, HELD);
+		expectOutOfTranscript(
+			h.s,
+			HELD.filter(value => !carried.has(value)),
+		);
+		await explicit(h.s, NEXT);
+		expect(behind(h.provider.requests.at(-1), NEXT, HELD).counts).toEqual([1, 1, 1, 1]);
+	});
+
+	// Failure mode: an abort before the provider starts the person's follow-up request puts the follow-up back without
+	// its standing: it never goes out again, or its next request no longer carries the held input behind it, or carries
+	// it twice.
+	it("keeps a follow-up an abort puts back explicit, so its next request carries the held input once", async () => {
+		const written = Promise.withResolvers<void>();
+		const h = startSession([refuse, streamUntilAborted(written, false), answer]);
+		await refusedRun(h);
+		await holdInput(h.s);
+		const from = h.provider.requests.length + 1;
+
+		await h.s.followUp(EXPLICIT, undefined, PERSON);
+		await written.promise;
+		await h.s.abort();
+		await h.s.waitForIdle();
+		await peerRun(h, "peer-after-put-back-follow-up");
+
+		const resent = h.provider.requests.slice(from).filter(request => newInput(request).includes(EXPLICIT));
+		expect(resent).toHaveLength(1);
+		expect(behind(resent[0], EXPLICIT, HELD)).toEqual({ counts: [1, 1, 1, 1], behind: true });
+		const transcript = JSON.stringify(h.s.messages);
+		expect([EXPLICIT, ...HELD].map(value => transcript.split(value).length - 1)).toEqual([1, 1, 1, 1]);
+	});
+
+	// Failure mode: a refusal of the person's follow-up's own preparation leaves the follow-up claiming on its own, so a
+	// peer's run sends it and the held input; or the person's next request carries it twice, ahead of them, or not at all.
+	it("holds a follow-up whose own preparation is refused until the person's next request carries it behind them", async () => {
+		const h = startSession([refuse, answer]);
+		await refusedRun(h);
+		await holdInput(h.s);
+		const prepare = h.agent.prepareQueuedMessages!;
+		h.agent.prepareQueuedMessages = async (...args) => {
+			h.agent.prepareQueuedMessages = prepare;
+			args[3]?.(REFUSAL);
+			throw REFUSAL;
+		};
+		await h.s.followUp(EXPLICIT, undefined, PERSON);
+		await h.s.waitForIdle();
+
+		expectCarriesNone(await peerRun(h, "peer-after-refused-preparation"), [EXPLICIT, ...HELD]);
+		await explicit(h.s, NEXT);
+		expect(behind(h.provider.requests.at(-1), NEXT, [EXPLICIT, ...HELD])).toEqual({
+			counts: [1, 1, 1, 1, 1],
+			behind: true,
+		});
+	});
+
+	// Failure mode: a background job's result run takes the person's follow-up at its end, and the held input goes out
+	// in a later request of that run instead of in the follow-up's own request, or before it.
+	it("carries held input in the follow-up's own request when a job result's run takes it at its end", async () => {
+		const streaming = Promise.withResolvers<void>();
+		const proceed = Promise.withResolvers<void>();
+		const h = startSession([refuse, streamThen(streaming, proceed.promise, stop), answer]);
+		registerYieldKind(h.s, JOB_KIND, true);
+		await refusedRun(h);
+		await holdInput(h.s);
+
+		const receipt = h.s.yieldQueue.enqueueWithReceipt(JOB_KIND, JOB_RESULT);
+		await streaming.promise;
+		await h.s.followUp(EXPLICIT, undefined, PERSON);
+		proceed.resolve();
+		await receipt;
+		await h.s.waitForIdle();
+
+		const take = h.provider.requests.findIndex(context => serialized(context).includes(EXPLICIT));
+		expect(take).toBeGreaterThan(0);
+		expectCarriesNone(h.provider.requests.slice(0, take), HELD);
+		expect(behind(h.provider.requests[take], EXPLICIT, HELD)).toEqual({ counts: [1, 1, 1, 1], behind: true });
+	});
+
+	const LATER_VIAS = ["followUp", "steer", "custom", "aside"] as const;
+
+	async function enterLater(s: AgentSession, via: (typeof LATER_VIAS)[number], value: string): Promise<void> {
+		if (via === "custom") {
+			await s.promptCustomMessage(
+				{ customType: "explicit-custom", content: value, display: false },
+				{ ...PERSON, streamingBehavior: "followUp" },
+			);
+		} else if (via === "aside") await s.prompt(value, { ...PERSON, streamingBehavior: "aside" });
+		else await s[via](value, undefined, PERSON);
+	}
+
+	// Failure mode: the person's input entered while an own follow-up's drain had claimed the agent survives that
+	// claim's end, and the run that later takes it sends the held input in a later request, ahead of it, or not at all.
+	it.each((["throw", "withdraw", "abort"] as const).flatMap(exit => LATER_VIAS.map(via => ({ exit, via }))))(
+		"carries held input behind surviving $via input once an own claim ends by $exit",
+		async ({ exit, via }) => {
+			const entered = Promise.withResolvers<void>();
+			const proceed = Promise.withResolvers<void>();
+			const h = startSession([refuse, answer]);
+			await refusedRun(h);
+			await holdInput(h.s);
+			let waiting = true;
+			h.agent.addBeforeQueuedMessageDequeueHook(async () => {
+				if (!waiting) return;
+				waiting = false;
+				entered.resolve();
+				await proceed.promise;
+				if (exit === "throw") throw new Error("own claim failed");
+				if (exit === "withdraw") h.s.removeQueuedMessage(OWN_FOLLOW_UP, "followUp");
+			});
+			await h.s.sendUserMessage(OWN_FOLLOW_UP, { origin: "outside", deliverAs: "followUp" });
+			await entered.promise;
+			const later = `Surviving ${via} the person entered before the claim ended by ${exit}`;
+
+			await enterLater(h.s, via, later);
+			const aborting = exit === "abort" ? h.s.abort() : undefined;
+			proceed.resolve();
+			await aborting;
+			await h.s.waitForIdle();
+			await peerRun(h, `peer-after-${exit}-${via}`);
+
+			const take = h.provider.requests.findIndex(context => serialized(context).includes(later));
+			expect(take).toBeGreaterThan(0);
+			expectCarriesNone(h.provider.requests.slice(0, take), HELD);
+			expect(behind(h.provider.requests[take], later, HELD)).toEqual({ counts: [1, 1, 1, 1], behind: true });
+		},
+	);
+
+	// Failure mode: an abort stops the person's queued run at a setup await, and the held input then goes out ahead of
+	// the follow-up, without it, or twice, once a later run takes the follow-up.
+	it.each(["restore", "preflight", "prepare"] as const)(
+		"carries held input behind a follow-up whose queued run an abort stopped at its %s await",
+		async point => {
+			const reached = Promise.withResolvers<void>();
+			const proceed = Promise.withResolvers<void>();
+			const h = startSession([refuse, answer], {
+				settings: { "retry.usageAwareFallback": point === "preflight" },
+			});
+			await refusedRun(h);
+			await holdInput(h.s, false);
+			const pause = async () => {
+				reached.resolve();
+				await proceed.promise;
+			};
+			if (point === "restore") {
+				const original = TurnRecovery.prototype.maybeRestoreRetryFallbackPrimary;
+				vi.spyOn(TurnRecovery.prototype, "maybeRestoreRetryFallbackPrimary").mockImplementationOnce(async function (
+					this: TurnRecovery,
+					...args
+				) {
+					await pause();
+					return original.apply(this, args);
+				});
+			} else if (point === "preflight") {
+				vi.spyOn(TurnRecovery.prototype, "maybeApplyUsageAwareFallback").mockImplementationOnce(async () => {
+					await pause();
+					return false;
+				});
+			} else {
+				const original = h.agent.prepareQueuedMessages!;
+				h.agent.prepareQueuedMessages = async (...args) => {
+					h.agent.prepareQueuedMessages = original;
+					await pause();
+					return original(...args);
+				};
+			}
+
+			await h.s.followUp(EXPLICIT, undefined, PERSON);
+			await reached.promise;
+			const aborting = h.s.abort();
+			proceed.resolve();
+			await aborting;
+			await h.s.waitForIdle();
+			await peerRun(h, `peer-after-abort-at-${point}`);
+
+			const take = h.provider.requests.findIndex(context => serialized(context).includes(EXPLICIT));
+			expect(take).toBeGreaterThan(0);
+			expectCarriesNone(h.provider.requests.slice(0, take), [HELD_USER_TEXT, MCP_MARKER]);
+			expect(behind(h.provider.requests[take], EXPLICIT, [HELD_USER_TEXT, MCP_MARKER])).toEqual({
+				counts: [1, 1, 1],
+				behind: true,
+			});
+		},
+	);
+
+	const REFUSED_FOLLOW_UP = "Follow-up the person typed whose drain's memory check then refuses it";
+	const LATER_INPUT = "Input the person entered while that memory check waited";
+
+	// Failure mode: input the person entered while the first follow-up's memory check waited goes out with that
+	// follow-up, which the check's later refusal holds, so it carries input its entry came before.
+	it.each<{ name: string; send: (s: AgentSession) => Promise<unknown> }>([
+		{ name: "a follow-up", send: s => s.followUp(LATER_INPUT, undefined, PERSON) },
+		{ name: "an aside", send: s => s.prompt(LATER_INPUT, { ...PERSON, streamingBehavior: "aside" }) },
+	])(
+		"keeps the follow-up a claim's own dequeue refuses out of $name entered before that refusal",
+		async ({ send }) => {
+			const h = startSession([refuse, answer]);
+			await refusedRun(h);
+			h.s.yieldQueue.enqueue(MCP_KIND, MCP_MARKER);
+			const checking = Promise.withResolvers<void>();
+			const refusing = Promise.withResolvers<void>();
+			vi.spyOn(SessionMemory.prototype, "ensurePublishedMemory").mockImplementationOnce(
+				async (_signal, _prompt, onRefusal) => {
+					checking.resolve();
+					await refusing.promise;
+					onRefusal?.(REFUSAL);
+					throw REFUSAL;
+				},
+			);
+
+			await h.s.followUp(REFUSED_FOLLOW_UP, undefined, PERSON);
+			await checking.promise;
+			await send(h.s);
+			refusing.resolve();
+			await h.s.waitForIdle();
+
+			expectCarriesNone(h.provider.requests, [REFUSED_FOLLOW_UP]);
+			expect(behind(firstCarrying(h, LATER_INPUT), LATER_INPUT, [MCP_MARKER])).toEqual({
+				counts: [1, 1],
+				behind: true,
+			});
+			await explicit(h.s, NEXT);
+			expect(occurrences(h.provider.requests.at(-1), REFUSED_FOLLOW_UP)).toBe(1);
+		},
+	);
+
+	const REFUSED_ITEM = "Follow-up a dequeue hook refused before any run";
+	const AFTER_HOOK_REFUSAL = "Input the person entered after the hook accepted the refusal";
+
+	// Failure mode: input the person enters after a dequeue hook accepted a refusal of their earlier follow-up goes out
+	// without that follow-up, or behind it.
+	it.each(["followUp", "steer"] as const)(
+		"carries a follow-up a dequeue hook refused behind a %s entered after the refusal",
+		async mode => {
+			const accepted = Promise.withResolvers<void>();
+			const proceed = Promise.withResolvers<void>();
+			const h = startSession([answer]);
+			await explicit(h.s, FIRST);
+			let first = true;
+			h.agent.addBeforeQueuedMessageDequeueHook(async (_signal, onRefusal) => {
+				if (!first) return;
+				first = false;
+				onRefusal?.(REFUSAL);
+				accepted.resolve();
+				await proceed.promise;
+				throw REFUSAL;
+			});
+
+			await h.s.followUp(REFUSED_ITEM, undefined, PERSON);
+			await accepted.promise;
+			await h.s[mode](AFTER_HOOK_REFUSAL, undefined, PERSON);
+			proceed.resolve();
+			await h.s.waitForIdle();
+
+			expect(behind(h.provider.requests.at(-1), AFTER_HOOK_REFUSAL, [REFUSED_ITEM])).toEqual({
+				counts: [1, 1],
+				behind: true,
+			});
+		},
+	);
+
+	const FOLLOW_UP_BEFORE_REFUSAL = "Follow-up the person typed while a peer's run streamed, before its refusal";
+
+	// Failure mode: a follow-up entered before a second refusal carries what that refusal held into a peer's run.
+	it("keeps what a second refusal holds out of the run that takes a follow-up entered before it", async () => {
+		const streaming = Promise.withResolvers<void>();
+		const proceed = Promise.withResolvers<void>();
+		const h = startSession([refuse, streamThen(streaming, proceed.promise, refuse), answer]);
+		await refusedRun(h);
+		h.s.yieldQueue.enqueue(MCP_KIND, MCP_MARKER);
+		void h.s.deliverIrcMessage(peerMessage("peer-refused-again"));
+		await streaming.promise;
+		await h.s.followUp(FOLLOW_UP_BEFORE_REFUSAL, undefined, PERSON);
+		proceed.resolve();
+		await h.s.waitForIdle();
+		h.s.yieldQueue.enqueue(MCP_KIND, NOTICE_AFTER_SECOND_REFUSAL);
+
+		await peerRun(h, "peer-after-second-refusal");
+
+		expectCarriesNone(h.provider.requests, [NOTICE_AFTER_SECOND_REFUSAL]);
+		expect(behind(firstCarrying(h, FOLLOW_UP_BEFORE_REFUSAL), FOLLOW_UP_BEFORE_REFUSAL, [MCP_MARKER])).toEqual({
+			counts: [1, 1],
+			behind: true,
+		});
+		await explicit(h.s, NEXT);
+		expect(occurrences(h.provider.requests.at(-1), NOTICE_AFTER_SECOND_REFUSAL)).toBe(1);
+	});
+
+	it("keeps a later run refusal distinct after repeated setup refusals", async () => {
+		const streaming = Promise.withResolvers<void>();
+		const proceed = Promise.withResolvers<void>();
+		const h = startSession(
+			[
+				streamThen(streaming, proceed.promise, (stream, call) => {
+					h.agent.followUp({ role: "user", content: HELD_USER_TEXT, timestamp: Date.now() });
+					refuse(stream, call);
+				}),
+				answer,
+			],
+			{
+				settings: { "retry.usageAwareFallback": true },
+			},
+		);
+		const usage = usageGate();
+		for (let attempt = 0; attempt < 60; attempt++) {
+			usage.denyNext();
+			await h.s.prompt(FIRST, PERSON).catch(() => undefined);
+		}
+		expect(h.provider.requests).toHaveLength(0);
+		expect(h.agent.refusalGeneration).toBe(0);
+		void h.s.deliverIrcMessage(peerMessage("peer-after-setup-refusals"));
+		await streaming.promise;
+		const normalize = imageLoading.normalizeModelContextImages;
+		const normalizing = Promise.withResolvers<void>();
+		const normalized = Promise.withResolvers<void>();
+		vi.spyOn(imageLoading, "normalizeModelContextImages").mockImplementationOnce(async (images, options) => {
+			normalizing.resolve();
+			await normalized.promise;
+			return normalize(images, options);
+		});
+		const entering = h.s.followUp(FOLLOW_UP_BEFORE_REFUSAL, [PNG], PERSON);
+		await normalizing.promise;
+		proceed.resolve();
+		await h.s.waitForIdle();
+		expect(h.agent.refusalGeneration).toBe(1);
+		const afterRefusal = h.provider.requests.length;
+		normalized.resolve();
+		await entering;
+		await h.s.waitForIdle();
+		const sent = h.provider.requests.slice(afterRefusal);
+		expect(requestsCarrying(sent, FOLLOW_UP_BEFORE_REFUSAL)).toBeGreaterThan(0);
+		expectCarriesNone(sent, [HELD_USER_TEXT]);
+		await explicit(h.s, NEXT);
+		expect(behind(h.provider.requests.at(-1), NEXT, [HELD_USER_TEXT])).toEqual({
+			counts: [1, 1],
+			behind: true,
+		});
+	});
+
+	const PREPROCESSED = "Follow-up the person submitted before the refusal, its image still being prepared";
+
+	// Failure mode: input submitted before a refusal finishes its preparation after it and carries what that refusal
+	// held, as if the person had entered it afterwards.
+	it("keeps input submitted before a refusal from carrying what that refusal held", async () => {
+		const streaming = Promise.withResolvers<void>();
+		const refusing = Promise.withResolvers<void>();
+		const normalizing = Promise.withResolvers<void>();
+		const normalized = Promise.withResolvers<void>();
+		const h = startSession([streamThen(streaming, refusing.promise, refuse), answer]);
+		const running = h.s.prompt(FIRST, PERSON);
+		await streaming.promise;
+		const normalize = imageLoading.normalizeModelContextImages;
+		let delay = true;
+		vi.spyOn(imageLoading, "normalizeModelContextImages").mockImplementation(async (images, options) => {
+			if (delay && images?.some(image => image.data === PNG.data)) {
+				delay = false;
+				normalizing.resolve();
+				await normalized.promise;
+			}
+			return normalize(images, options);
+		});
+
+		const entering = h.s.followUp(PREPROCESSED, [PNG], PERSON);
+		await normalizing.promise;
+		refusing.resolve();
+		await running;
+		h.s.yieldQueue.enqueue(MCP_KIND, MCP_MARKER);
+		normalized.resolve();
+		await entering;
+		await h.s.waitForIdle();
+
+		expect(requestsCarrying(h.provider.requests, PREPROCESSED)).toBeGreaterThan(0);
+		expectCarriesNone(h.provider.requests, [MCP_MARKER]);
+		await explicit(h.s, NEXT);
+		expect(occurrences(h.provider.requests.at(-1), MCP_MARKER)).toBe(1);
+	});
+
+	const PEER_HELD_FIRST = "Peer note the first refusal held first";
+	const PEER_HELD_SECOND = "Peer note the first refusal held second";
+	const PEER_HELD_LATER = "Peer note the second refusal held";
+	const NEXT_TURN_UNMARKED = "Next-turn context sent while the first refused run streamed";
+	const NEXT_TURN_FIRST = "Next-turn context the first refusal held first";
+	const NEXT_TURN_SECOND = "Next-turn context the first refusal held second";
+
+	/** `values` that `context` carries, in the order it first carries them. */
+	function carriedOrder(context: Context | undefined, values: readonly string[]): string[] {
+		const sent = serialized(context);
+		return values.filter(value => sent.includes(value)).sort((a, b) => sent.indexOf(a) - sent.indexOf(b));
+	}
+
+	// Failure mode: a request that takes part of what refusals held is not accepted, and the records it took go back at
+	// the head of their source, ahead of the record a later refusal held before them, or reversed; the request that
+	// later carries them all sends them out of the order they were held in.
+	it("puts records an unaccepted request took back at their own positions around the held records it left", async () => {
+		const streaming = Promise.withResolvers<void>();
+		const proceed = Promise.withResolvers<void>();
+		const peerStreaming = Promise.withResolvers<void>();
+		const peerProceed = Promise.withResolvers<void>();
+		const h = startSession([
+			streamThen(streaming, proceed.promise, stop),
+			refuse,
+			streamThen(peerStreaming, peerProceed.promise, finishWithToolCall),
+			refuse,
+			refuse,
+			answer,
+		]);
+		const deliver = (id: string, body: string) => h.s.deliverIrcMessage({ ...peerMessage(id), body });
+		const sendNextTurn = (content: string) =>
+			h.s.sendCustomMessage({ customType: "held-next-turn", content, display: false }, { deliverAs: "nextTurn" });
+
+		// The person's run: the request that takes two peer notes is refused. Context sent before that refusal waits
+		// unmarked, which counts it as held by the latest refusal, so the second refusal below holds it ahead of the rest.
+		const running = h.s.prompt(FIRST, PERSON);
+		await streaming.promise;
+		await deliver("held-first", PEER_HELD_FIRST);
+		await deliver("held-second", PEER_HELD_SECOND);
+		await sendNextTurn(NEXT_TURN_UNMARKED);
+		proceed.resolve();
+		await running;
+		await h.s.waitForIdle();
+		await sendNextTurn(NEXT_TURN_FIRST);
+		await sendNextTurn(NEXT_TURN_SECOND);
+
+		// A peer's run: the request that takes a third note is refused, while a follow-up the person typed before that
+		// refusal waits. Its request carries only what the first refusal held, and is refused too.
+		void h.s.deliverIrcMessage(peerMessage("peer-refused-again"));
+		await peerStreaming.promise;
+		await deliver("held-later", PEER_HELD_LATER);
+		await h.s.followUp(FOLLOW_UP_BEFORE_REFUSAL, undefined, PERSON);
+		peerProceed.resolve();
+		await h.s.waitForIdle();
+		const take = h.provider.requests[4];
+		expect(
+			behind(take, FOLLOW_UP_BEFORE_REFUSAL, [PEER_HELD_FIRST, PEER_HELD_SECOND, NEXT_TURN_FIRST, NEXT_TURN_SECOND]),
+		).toEqual({ counts: [1, 1, 1, 1, 1], behind: true });
+		expectCarriesNone([take!], [PEER_HELD_LATER, NEXT_TURN_UNMARKED]);
+
+		await explicit(h.s, NEXT);
+		const peer = [PEER_HELD_LATER, PEER_HELD_FIRST, PEER_HELD_SECOND];
+		const nextTurn = [NEXT_TURN_UNMARKED, NEXT_TURN_FIRST, NEXT_TURN_SECOND];
+		const last = h.provider.requests.at(-1);
+		expect(behind(last, NEXT, [...peer, ...nextTurn])).toEqual({ counts: [1, 1, 1, 1, 1, 1, 1], behind: true });
+		expect({ peer: carriedOrder(last, peer), nextTurn: carriedOrder(last, nextTurn) }).toEqual({ peer, nextTurn });
+	});
+});
+
+describe("textless controls", () => {
+	const CONTROLS = [
+		{ name: "a retry", press: (s: AgentSession) => s.retry() },
+		{ name: "a continue", press: (s: AgentSession) => s.resume() },
+	];
+
+	// Failure mode: a continue or a retry with only held input queued sends its request without that input, so the
+	// person's control answers nothing they were shown waiting.
+	it.each(CONTROLS)("carries held input in the first request of $name with only held input queued", async row => {
+		const h = startSession([refuse, answer]);
+		await refusedRun(h);
+		await holdInput(h.s);
+		const from = h.provider.requests.length;
+
+		await row.press(h.s);
+		await h.s.waitForIdle();
+
+		expect(HELD.map(value => occurrences(h.provider.requests[from], value))).toEqual([1, 1, 1]);
+	});
+
+	/** Each value of `held` occurs once in `context`, after `own`; then the hold has ended: the session's own prompt goes
+	 *  out, with `held` as history, sent once. */
+	async function expectCarriedThenReleased(h: Harness, context: Context | undefined, own: string, held: string[]) {
+		expect(behind(context, own, held)).toEqual({ counts: [1, ...held.map(() => 1)], behind: true });
+		expect(await h.s.prompt(AUTOMATIC)).toBe(true);
+		await h.s.waitForIdle();
+		expect(behind(h.provider.requests.at(-1), AUTOMATIC, held).counts).toEqual([1, ...held.map(() => 1)]);
+	}
+
+	// Failure mode: a retry with nothing queued but a held notice never takes that notice: its request goes out without
+	// it, and that request's acceptance still ends the hold, so the notice stays held with no request left to carry it.
+	it("carries a held notice in the first request of a retry of a refused reply, with nothing queued", async () => {
+		const h = startSession([refuse, answer]);
+		await refusedRun(h);
+		h.s.yieldQueue.enqueue(MCP_KIND, MCP_MARKER);
+		const from = h.provider.requests.length;
+
+		await h.s.retry();
+		await h.s.waitForIdle();
+
+		await expectCarriedThenReleased(h, h.provider.requests[from], FIRST, [MCP_MARKER]);
+	});
+
+	// Failure mode: a continue of a prompt an abort cut off before any output resumes that prompt with no input of its
+	// own, so with nothing queued it never takes the held notice; its acceptance still ends the hold.
+	it("carries a held notice in the first request of a continue of a reply an abort cut off, with nothing queued", async () => {
+		const reached = Promise.withResolvers<void>();
+		// The provider never starts the request: only the abort ends it, with nothing of the reply shown.
+		const h = startSession([refuse, () => reached.resolve(), answer]);
+		await refusedRun(h);
+		h.s.yieldQueue.enqueue(MCP_KIND, MCP_MARKER);
+		const prompting = h.s.prompt(EXPLICIT, PERSON).catch(() => undefined);
+		await reached.promise;
+		await h.s.abort();
+		await prompting;
+		await h.s.waitForIdle();
+		const from = h.provider.requests.length;
+
+		await h.s.resume();
+		await h.s.waitForIdle();
+
+		await expectCarriedThenReleased(h, h.provider.requests[from], EXPLICIT, [MCP_MARKER]);
+	});
+
+	// Failure mode: the control's request is refused and the held input it carried lands in the transcript or goes
+	// out with the next run that holds no explicit request.
+	it.each(CONTROLS)("keeps held input held when the first request of $name is refused", async row => {
+		const h = startSession([refuse, refuse, answer]);
+		await refusedRun(h);
+		await holdInput(h.s);
+
+		await row.press(h.s);
+		await h.s.waitForIdle();
+
+		expectOutOfTranscript(h.s, HELD);
+		expectCarriesNone(await peerRun(h, "peer-after-refused-control"), HELD);
+		await explicit(h.s, NEXT);
+		expect(behind(h.provider.requests.at(-1), NEXT, HELD).counts).toEqual([1, 1, 1, 1]);
+	});
+
+	// Failure mode: once the claim of the person's continue or retry is refused, their next prompt cannot claim: it is
+	// held instead of sent, goes out without the held input or with it twice, or the refused control sends again.
+	it.each(CONTROLS)(
+		"lets the person's next prompt claim and carry held input once after $name is refused",
+		async row => {
+			const h = startSession([refuse, refuse, answer]);
+			await refusedRun(h);
+			await holdInput(h.s);
+			await row.press(h.s);
+			await h.s.waitForIdle();
+			const from = h.provider.requests.length;
+
+			expect(await h.s.prompt(NEXT, PERSON)).toBe(true);
+			await h.s.waitForIdle();
+
+			const sent = h.provider.requests.slice(from);
+			expect(sent).toHaveLength(1);
+			expect(behind(sent[0], NEXT, HELD)).toEqual({ counts: [1, 1, 1, 1], behind: true });
+			const transcript = JSON.stringify(h.s.messages);
+			expect(HELD.map(value => transcript.split(value).length - 1)).toEqual([1, 1, 1]);
+		},
+	);
+
+	// Failure mode: a continue pressed while the retry's request waits for its provider start records the held input
+	// twice, with the stopped retry and with the continue's own request, so the model reads it repeated.
+	it("sends held input once when a continue interrupts a retry whose request waits for its provider start", async () => {
+		const written = Promise.withResolvers<void>();
+		const h = startSession([refuse, streamUntilAborted(written, false), answer]);
+		await refusedRun(h);
+		await holdInput(h.s);
+
+		await h.s.retry();
+		await written.promise;
+		await h.s.resume();
+		await h.s.waitForIdle();
+
+		const transcript = JSON.stringify(h.s.messages);
+		expect(HELD.map(value => transcript.split(value).length - 1)).toEqual([1, 1, 1]);
+		expect(HELD.map(value => occurrences(h.provider.requests.at(-1), value))).toEqual([1, 1, 1]);
+	});
+});
+
+describe("folds without a turn", () => {
+	// Failure mode: the person interrupts an idle session and the card the refusal held is recorded into the
+	// transcript, so every later request carries it without an explicit request.
+	it("keeps held input queued when the person interrupts an idle session", async () => {
+		const h = startSession([refuse, answer]);
+		await refusedRun(h);
+		await h.s.sendCustomMessage(
+			{ customType: "held-card", content: HELD_CARD, display: true, attribution: "agent" },
+			{ deliverAs: "followUp" },
+		);
+		h.s.yieldQueue.enqueue(MCP_KIND, MCP_MARKER);
+
+		h.s.clearQueue({ forInterrupt: true });
+		await h.s.abort({ reason: USER_INTERRUPT_LABEL });
+		await h.s.waitForIdle();
+
+		expectOutOfTranscript(h.s, [HELD_CARD, MCP_MARKER]);
+		expectCarriesNone(await peerRun(h, "peer-after-idle-interrupt"), [HELD_CARD, MCP_MARKER]);
+		await explicit(h.s, NEXT);
+		expect(behind(h.provider.requests.at(-1), NEXT, [HELD_CARD, MCP_MARKER]).counts).toEqual([1, 1, 1]);
+	});
+
+	const EXPLICIT_ASIDE = "Aside the person queued in plan mode";
+
+	// Failure mode: the person's aside folded into the transcript in plan mode releases what the refusal held, so a
+	// peer's run sends it.
+	it("releases nothing when plan mode folds the person's aside without a turn", async () => {
+		const h = startSession([refuse, answer]);
+		await refusedRun(h);
+		await holdInput(h.s, false);
+		h.s.setPlanModeState({ enabled: true, planFilePath: "local://PLAN.md" });
+
+		await h.s.promptCustomMessage(
+			{ customType: "plan-aside", content: EXPLICIT_ASIDE, display: false },
+			{ ...PERSON, streamingBehavior: "aside", queueOnly: true },
+		);
+		await h.s.waitForIdle();
+
+		expect(h.provider.requests).toHaveLength(1);
+		h.s.setPlanModeState({ enabled: false });
+		expectCarriesNone(await peerRun(h, "peer-after-plan-fold"), [HELD_USER_TEXT, MCP_MARKER]);
+		await explicit(h.s, NEXT);
+		expect(behind(h.provider.requests.at(-1), NEXT, [HELD_USER_TEXT, MCP_MARKER]).counts).toEqual([1, 1, 1]);
+	});
+
+	// Failure mode: after a peer's run, plan mode folds an aside an extension sent into the transcript, though the
+	// refusal's hold still stands, so every later request carries it without an explicit request.
+	it("keeps a held aside out of the transcript when plan mode folds asides after a peer's run", async () => {
+		const h = startSession([refuse, answer]);
+		await refusedRun(h);
+		await holdInput(h.s, false);
+		await peerRun(h, "peer-before-plan-fold");
+		h.s.setPlanModeState({ enabled: true, planFilePath: "local://PLAN.md" });
+
+		await h.s.sendUserMessage(HELD_ASIDE, { deliverAs: "aside" });
+		await h.s.promptCustomMessage(
+			{ customType: "plan-aside", content: EXPLICIT_ASIDE, display: false },
+			{ ...PERSON, streamingBehavior: "aside", queueOnly: true },
+		);
+		await h.s.waitForIdle();
+
+		expectOutOfTranscript(h.s, [HELD_USER_TEXT, MCP_MARKER, HELD_ASIDE]);
+		h.s.setPlanModeState({ enabled: false });
+		await explicit(h.s, NEXT);
+		expect(behind(h.provider.requests.at(-1), NEXT, [HELD_USER_TEXT, MCP_MARKER, HELD_ASIDE]).counts).toEqual([
+			1, 1, 1, 1,
+		]);
+	});
+
+	// Failure mode: the person interrupts a peer's run, and the aside an extension sent during it, which the refusal
+	// holds, is folded into the transcript with what that run left, so every later request carries it.
+	it("keeps a held aside out of the transcript when the person interrupts a peer's run", async () => {
+		const streaming = Promise.withResolvers<void>();
+		const h = startSession([refuse, streamUntilAborted(streaming), answer]);
+		await refusedRun(h);
+		await holdInput(h.s, false);
+		void h.s.deliverIrcMessage(peerMessage("peer-interrupted"));
+		await streaming.promise;
+
+		await h.s.sendUserMessage(HELD_ASIDE, { deliverAs: "aside" });
+		await h.s.abort({ reason: USER_INTERRUPT_LABEL });
+		await h.s.waitForIdle();
+
+		expectOutOfTranscript(h.s, [HELD_USER_TEXT, MCP_MARKER, HELD_ASIDE]);
+		await explicit(h.s, NEXT);
+		expect(behind(h.provider.requests.at(-1), NEXT, [HELD_USER_TEXT, MCP_MARKER, HELD_ASIDE]).counts).toEqual([
+			1, 1, 1, 1,
+		]);
+	});
+
+	// Failure mode: an aside folded while a job keeps the session's run paused releases what the refusal held, so the
+	// peer's and the job's runs send it.
+	it("releases nothing when an aside folds into a run a pending job keeps paused", async () => {
+		const jobs = new AsyncJobManager({});
+		const jobEnd = Promise.withResolvers<string>();
+		const h = startSession([refuse, answer], { config: { agentId: "Main", asyncJobManager: jobs } });
+		await refusedRun(h);
+		await holdInput(h.s, false);
+		jobs.register("bash", "keeps the session's run paused", () => jobEnd.promise, { ownerId: "Main" });
+		await peerRun(h, "peer-with-pending-job");
+		expect(h.s.isRunActive).toBe(true);
+		const from = h.provider.requests.length;
+		h.s.setPlanModeState({ enabled: true, planFilePath: "local://PLAN.md" });
+
+		await h.s.promptCustomMessage(
+			{ customType: "paused-aside", content: "Aside the person folded while the run paused", display: false },
+			{ ...PERSON, streamingBehavior: "aside", queueOnly: true },
+		);
+		await h.s.waitForIdle();
+		h.s.setPlanModeState({ enabled: false });
+		await peerRun(h, "peer-after-paused-fold");
+		jobEnd.resolve("job done");
+		await jobs.waitForAll();
+		await jobs.drainDeliveries({ filter: { ownerId: "Main" } });
+		await h.s.waitForIdle();
+
+		expectCarriesNone(h.provider.requests.slice(from), [HELD_USER_TEXT, MCP_MARKER]);
+		expectOutOfTranscript(h.s, [HELD_USER_TEXT, MCP_MARKER]);
+		await explicit(h.s, NEXT);
+		expect(behind(h.provider.requests.at(-1), NEXT, [HELD_USER_TEXT, MCP_MARKER]).counts).toEqual([1, 1, 1]);
+	});
+});
+
+/** A saved session on disk with one user entry, a target to switch to. */
+async function targetSessionFile(): Promise<string> {
+	const target = SessionManager.create(harnessDir().path(), harnessDir().join("sessions"));
+	target.appendMessage({ role: "user", content: "target", timestamp: Date.now() });
+	await target.ensureOnDisk();
+	const file = target.getSessionFile();
+	if (!file) throw new Error("Expected a target session file");
+	await target.close();
+	return file;
+}
+
+describe("transcript resets", () => {
+	const RESETS: Array<{ name: string; reset: (s: AgentSession) => Promise<unknown> }> = [
+		{ name: "a new session", reset: s => s.newSession() },
+		{ name: "a switch to another session", reset: async s => s.switchSession(await targetSessionFile()) },
+		{ name: "a branch from an earlier prompt", reset: s => s.branch(userEntryId(s, EARLIER)) },
+		{ name: "a tree navigation to an earlier prompt", reset: s => s.navigateTree(userEntryId(s, EARLIER), {}) },
+	];
+
+	// Failure mode: a new transcript ends the refusal's hold, so the session's own work starts a model call before any
+	// explicit request.
+	it.each(RESETS)("holds automatic work after $name until an explicit request", async row => {
+		const h = startSession([answer, refuse, answer], { sessionManager: "persisted" });
+		await explicit(h.s, EARLIER);
+		await refusedRun(h);
+		await row.reset(h.s);
+		await h.s.waitForIdle();
+		const from = h.provider.requests.length;
+
+		expect(await h.s.prompt(AUTOMATIC)).toBe(false);
+		await h.s.waitForIdle();
+		expect(h.provider.requests).toHaveLength(from);
+
+		await explicit(h.s, NEXT);
+		expect(requestsCarrying(h.provider.requests.slice(from), NEXT)).toBeGreaterThan(0);
+		expect(occurrences(h.provider.requests.at(-1), AUTOMATIC)).toBe(1);
+	});
+
+	const BRANCH_A = "Prompt the person typed on the branch they return to";
+	const BRANCH_B = "Prompt the person typed on the branch they leave";
+
+	// Failure mode: a tree navigation after a refusal loads the wrong history, sends a reloaded message twice, counts it
+	// as explicit input that ends the hold, or drops the input the refusal held in the queues.
+	it("loads the shared prefix and the target branch on a tree navigation and keeps held input queued", async () => {
+		const h = startSession([answer, answer, answer, refuse, answer], { sessionManager: "persisted" });
+		await explicit(h.s, EARLIER);
+		await explicit(h.s, BRANCH_A);
+		const branchA = h.s.sessionManager.getLeafId()!;
+		await h.s.navigateTree(userEntryId(h.s, BRANCH_A), {});
+		await explicit(h.s, BRANCH_B);
+		await refusedRun(h);
+		await holdInput(h.s, false);
+
+		await h.s.navigateTree(branchA, {});
+		const from = h.provider.requests.length;
+		expect(await h.s.prompt(AUTOMATIC)).toBe(false);
+		await h.s.waitForIdle();
+		expect(h.provider.requests).toHaveLength(from);
+		await explicit(h.s, NEXT);
+
+		const last = h.provider.requests.at(-1);
+		expect([EARLIER, BRANCH_A, BRANCH_B, FIRST].map(value => occurrences(last, value))).toEqual([1, 1, 0, 0]);
+		expect(behind(last, NEXT, [HELD_USER_TEXT, MCP_MARKER, AUTOMATIC])).toEqual({
+			counts: [1, 1, 1, 1],
+			behind: true,
+		});
+	});
+
+	// Failure mode: a tree navigation while the person's run streams drops the follow-up the person queued in that run,
+	// sends it with the branch the navigation left, or sends it twice.
+	it("keeps the person's queued follow-up across a tree navigation and sends it once", async () => {
+		const started = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const streamsUntilReleased: Turn = async (stream, call) => {
+			stream.push({ type: "start", partial: text("") });
+			started.resolve();
+			const signal = call.options?.signal;
+			const aborted = new Promise<void>(resolve =>
+				signal?.addEventListener("abort", () => resolve(), { once: true }),
+			);
+			await Promise.race([release.promise, aborted]);
+			if (signal?.aborted) stream.push({ type: "error", reason: "aborted", error: text("", "aborted") });
+			else stream.push({ type: "done", reason: "stop", message: text("ok") });
+		};
+		const h = startSession([answer, answer, streamsUntilReleased, answer], { sessionManager: "persisted" });
+		await explicit(h.s, EARLIER);
+		await explicit(h.s, BRANCH_A);
+		const running = h.s.prompt(FIRST, PERSON).catch(() => undefined);
+		await started.promise;
+		await h.s.followUp(EXPLICIT, undefined, PERSON);
+
+		await h.s.navigateTree(userEntryId(h.s, BRANCH_A), {});
+		const from = h.provider.requests.length;
+		release.resolve();
+		await running;
+		await h.s.waitForIdle();
+		expect(h.s.getQueuedMessages().followUp.filter(value => value.includes(EXPLICIT))).toHaveLength(1);
+		await explicit(h.s, NEXT);
+
+		const sent = h.provider.requests.slice(from);
+		expectCarriesNone(sent, [BRANCH_A, FIRST]);
+		expect(JSON.stringify(h.s.messages).split(EXPLICIT).length - 1).toBe(1);
+		expect(sent.some(request => newInput(request).includes(EXPLICIT))).toBe(true);
+	});
+
+	// Failure mode: a yield notice the person's refused request carried comes back as ordinary queued input, so a new
+	// session drops it and the next explicit request never sends it.
+	it("keeps a yield notice a refused request carried through a new session", async () => {
+		const h = startSession([refuse, refuse, answer], { sessionManager: "persisted" });
+		await refusedRun(h);
+		h.s.yieldQueue.enqueue(MCP_KIND, MCP_MARKER);
+		await h.s.followUp(EXPLICIT, undefined, PERSON);
+		await h.s.waitForIdle();
+
+		await h.s.newSession();
+		await explicit(h.s, NEXT);
+
+		expect(occurrences(h.provider.requests.at(-1), MCP_MARKER)).toBe(1);
+	});
+
+	const HELD_STEER = "Steer the session queued while the refused request streamed";
+
+	// Failure mode: a held steer the person's refused request carried comes back as a follow-up, so the queue the person
+	// sees has moved it and it no longer steers the next run.
+	it("returns a held steer a refused request carried to the steering queue", async () => {
+		const streaming = Promise.withResolvers<void>();
+		const proceed = Promise.withResolvers<void>();
+		const h = startSession([streamThen(streaming, proceed.promise, refuse), refuse, answer]);
+		const running = h.s.prompt(FIRST, PERSON);
+		await streaming.promise;
+		await h.s.steer(HELD_STEER);
+		proceed.resolve();
+		await running;
+		await h.s.waitForIdle();
+
+		await h.s.followUp(EXPLICIT, undefined, PERSON);
+		await h.s.waitForIdle();
+
+		const queued = h.s.getQueuedMessages();
+		expect({
+			steering: queued.steering.filter(value => value.includes(HELD_STEER)).length,
+			followUp: queued.followUp.filter(value => value.includes(HELD_STEER)).length,
+		}).toEqual({ steering: 1, followUp: 0 });
+	});
+});
+
+describe("recorded refusal history", () => {
+	const RECORDED_CUSTOM = "Custom request refused before its provider accepted it";
+	const RELOAD_ANCHOR = "Later automatic request used as a branch target";
+	const SUMMARY_PREFIX = "Earlier material that the compaction must summarize";
+
+	async function refuseCustom(h: Harness): Promise<void> {
+		await h.s.promptCustomMessage(
+			{ customType: "held-custom-request", content: RECORDED_CUSTOM, display: true, attribution: "user" },
+			PERSON,
+		);
+		await h.s.waitForIdle();
+		expect(h.s.getLastAssistantMessage()).toMatchObject({ errorDispatchRefused: true });
+	}
+
+	async function checkHeldUntilNextRequest(h: Harness, id: string): Promise<void> {
+		const from = h.provider.requests.length;
+		const sideFrom = h.provider.sideRequests.length;
+		await peerRun(h, id);
+		await h.s.runEphemeralTurn({ promptText: SIDE_QUESTION, tools: false, origin: "outside" });
+		expect(h.provider.sideRequests.length).toBeGreaterThan(sideFrom);
+		expectCarriesNone([...h.provider.requests.slice(from), ...h.provider.sideRequests], [RECORDED_CUSTOM]);
+		const beforeAuto = h.provider.requests.length;
+		expect(await h.s.prompt(AUTOMATIC)).toBe(false);
+		expect(h.provider.requests).toHaveLength(beforeAuto);
+		await explicit(h.s, NEXT);
+		expect(occurrences(h.provider.requests.at(-1), RECORDED_CUSTOM)).toBe(1);
+		expect(h.s.messages.filter(message => JSON.stringify(message).includes(RECORDED_CUSTOM))).toHaveLength(1);
+	}
+
+	// Failure mode: rebuilding or reloading a session changes a custom request's message object and forgets its refusal,
+	// so an automatic run or a side request sends it before the person authorizes it again.
+	it.each<{ name: string; reload: (h: Harness) => Promise<void> }>([
+		{
+			name: "branching after it",
+			reload: async h => {
+				await h.s.sendUserMessage(RELOAD_ANCHOR, { origin: "outside" });
+				await h.s.waitForIdle();
+				await h.s.branch(userEntryId(h.s, RELOAD_ANCHOR));
+			},
+		},
+		{
+			name: "navigating away and back",
+			reload: async h => {
+				const leaf = h.s.sessionManager.getLeafId();
+				if (!leaf) throw new Error("Expected the refused custom request's reply");
+				await h.s.navigateTree(userEntryId(h.s, EARLIER), {});
+				await h.s.navigateTree(leaf, {});
+			},
+		},
+		{
+			name: "switching to another file and reloading the original",
+			reload: async h => {
+				await h.s.sessionManager.flush();
+				const file = h.s.sessionManager.getSessionFile();
+				if (!file) throw new Error("Expected a persisted session");
+				await h.s.switchSession(await targetSessionFile());
+				await h.s.switchSession(file);
+			},
+		},
+		{
+			name: "promoting a side answer",
+			reload: async h => {
+				const side = await h.s.runEphemeralTurn({
+					promptText: SIDE_QUESTION,
+					tools: false,
+					origin: "outside",
+				});
+				const leaf = h.s.sessionManager.getLeafId();
+				if (!leaf) throw new Error("Expected the refused custom request's reply");
+				await h.s.branchFromBtw(SIDE_QUESTION, side.assistantMessage, leaf, h.s.sessionManager.getSessionId());
+			},
+		},
+	])("keeps a refused custom request out of provider history after $name", async row => {
+		const h = startSession([answer, refuse, answer], { sessionManager: "persisted" });
+		await explicit(h.s, EARLIER);
+		await refuseCustom(h);
+		const original = h.s.messages.find(message => JSON.stringify(message).includes(RECORDED_CUSTOM));
+
+		await row.reload(h);
+
+		const rebuilt = h.s.messages.find(message => JSON.stringify(message).includes(RECORDED_CUSTOM));
+		expect(rebuilt).toBeDefined();
+		expect(rebuilt).not.toBe(original);
+		await checkHeldUntilNextRequest(h, `peer-after-custom-${row.name}`);
+	});
+
+	// Failure mode: compaction sends a refused custom request to its summarizer or removes it from the retained tail,
+	// so an automatic call leaks it or the person's next request can no longer carry the original request.
+	it("keeps a refused custom request unsummarized in the retained tail and withheld after compaction", async () => {
+		const h = startSession([answer, answer, refuse, answer], {
+			sessionManager: "persisted",
+			settings: {
+				"compaction.methodOrder": ["soft"],
+				"compaction.idleMethodOrder": ["soft"],
+				"compaction.keepRecentTokens": 1,
+				"compaction.autoContinue": false,
+			},
+		});
+		await explicit(h.s, `${SUMMARY_PREFIX}: ${"previous work ".repeat(400)}`);
+		await explicit(h.s, EARLIER);
+		await refuseCustom(h);
+		await peerRun(h, "peer-before-compaction-one");
+		await peerRun(h, "peer-before-compaction-two");
+		const sideFrom = h.provider.sideRequests.length;
+
+		const result = await h.s.compact(undefined, { origin: "outside", suppressContinuation: true });
+
+		const summaries = h.provider.sideRequests.slice(sideFrom);
+		expect(requestsCarrying(summaries, SUMMARY_PREFIX)).toBeGreaterThan(0);
+		expectCarriesNone(summaries, [RECORDED_CUSTOM]);
+		const branch = h.s.sessionManager.getBranch();
+		const customAt = branch.findIndex(entry => entry.type === "custom_message" && entry.content === RECORDED_CUSTOM);
+		const retainedAt = branch.findIndex(entry => entry.id === result.firstKeptEntryId);
+		expect(customAt).toBeGreaterThanOrEqual(0);
+		expect(retainedAt).toBeGreaterThanOrEqual(0);
+		expect(retainedAt).toBeLessThanOrEqual(customAt);
+		await checkHeldUntilNextRequest(h, "peer-after-custom-compaction");
+	});
+
+	// Failure mode: a peer run drops withheld history from its first context and never restores it when an explicit
+	// input arrives mid-run, or appends the old record after that input instead of restoring its transcript position.
+	it.each(["a boundary steer", "an explicit aside"] as const)(
+		"restores a refused custom record before %s in the very next full request",
+		async via => {
+			const toolStarted = Promise.withResolvers<void>();
+			const releaseTool = Promise.withResolvers<void>();
+			const carrierPrepared = Promise.withResolvers<void>();
+			const releaseCarrier = Promise.withResolvers<void>();
+			const tool: AgentTool = {
+				...probeTool,
+				execute: async () => {
+					toolStarted.resolve();
+					await releaseTool.promise;
+					return { content: [{ type: "text", text: "probed" }] };
+				},
+			};
+			const callsProbe: Turn = stream => {
+				stream.push({ type: "start", partial: text("") });
+				finishWithToolCall(stream);
+			};
+			const h = startSession([refuse, callsProbe, answer], { tools: [tool] });
+			await refuseCustom(h);
+			const from = h.provider.requests.length;
+			let waitingForCarrier = true;
+			h.agent.addBeforeModelCallHook(async (_signal, context) => {
+				if (!waitingForCarrier || !JSON.stringify(context.messages).includes(EXPLICIT)) return;
+				waitingForCarrier = false;
+				carrierPrepared.resolve();
+				await releaseCarrier.promise;
+			});
+			const peering = h.s.deliverIrcMessage(peerMessage(`peer-before-${via}`));
+			await toolStarted.promise;
+			if (via === "a boundary steer") await h.s.steer(EXPLICIT, undefined, PERSON);
+			else {
+				await h.s.promptCustomMessage(
+					{ customType: "explicit-record-carrier", content: EXPLICIT, display: true, attribution: "user" },
+					{ ...PERSON, streamingBehavior: "aside" },
+				);
+			}
+			releaseTool.resolve();
+			await carrierPrepared.promise;
+			const sideFrom = h.provider.sideRequests.length;
+			try {
+				await h.s.runEphemeralTurn({ promptText: SIDE_QUESTION, tools: false, origin: "outside" });
+			} finally {
+				releaseCarrier.resolve();
+			}
+			await peering;
+			await h.s.waitForIdle();
+
+			expectCarriesNone([h.provider.requests[from]!], [RECORDED_CUSTOM]);
+			expect(h.provider.sideRequests.length).toBeGreaterThan(sideFrom);
+			expectCarriesNone(h.provider.sideRequests.slice(sideFrom), [RECORDED_CUSTOM]);
+			const next = h.provider.requests[from + 1];
+			expect(behind(next, RECORDED_CUSTOM, [EXPLICIT])).toEqual({ counts: [1, 1], behind: true });
+			expect(behind(next, RECORDED_CUSTOM, [PEER_MESSAGE]).behind).toBe(true);
+		},
+	);
+
+	// Failure mode: accepting a live steer clears a historical record's hold before a full request carries it, or fails
+	// to restore that record to the full request that follows the live frame.
+	it.each([
+		{ name: "is accepted", stopped: false, refused: false },
+		{ name: "is stopped before sending", stopped: true, refused: false },
+		{ name: "is refused before another request", stopped: false, refused: true },
+	])("carries a refused custom record only in the full request after a live steer that $name", async row => {
+		const ready = Promise.withResolvers<void>();
+		const liveAccepted = Promise.withResolvers<void>();
+		const finishLive = Promise.withResolvers<void>();
+		let frame = "";
+		const takesLive: Turn = async (stream, call) => {
+			stream.push({ type: "start", partial: text("") });
+			ready.resolve();
+			const live = call.options?.liveSteering;
+			const signal = call.options?.signal;
+			if (!live || !signal) throw new Error("Expected a live steering channel");
+			await live.wait(signal);
+			const claim = await live.claim(signal);
+			if (!claim) throw new Error("Expected the explicit steer");
+			frame = JSON.stringify(claim.messages);
+			claim.accept();
+			liveAccepted.resolve();
+			await finishLive.promise;
+			if (row.refused) refuse(stream, call);
+			else finishWithToolCall(stream);
+		};
+		const h = startSession([refuse, takesLive, answer]);
+		await refuseCustom(h);
+		const from = h.provider.requests.length;
+		const removeGate = row.stopped
+			? h.agent.addBeforeModelCall(context =>
+					newInput(context).includes(EXPLICIT) ? { stop: true, reason: "end after live steering" } : undefined,
+				)
+			: undefined;
+		const peering = h.s.deliverIrcMessage(peerMessage("peer-taking-record-carrier-live"));
+		await ready.promise;
+		await h.s.steer(EXPLICIT, undefined, PERSON);
+		await liveAccepted.promise;
+		const sideFrom = h.provider.sideRequests.length;
+		try {
+			await h.s.runEphemeralTurn({ promptText: SIDE_QUESTION, tools: false, origin: "outside" });
+		} finally {
+			finishLive.resolve();
+		}
+		await peering;
+		await h.s.waitForIdle();
+		removeGate?.();
+
+		expectCarriesNone([h.provider.requests[from]!], [RECORDED_CUSTOM]);
+		expect(h.provider.sideRequests.length).toBeGreaterThan(sideFrom);
+		expectCarriesNone(h.provider.sideRequests.slice(sideFrom), [RECORDED_CUSTOM]);
+		expect(frame).toContain(EXPLICIT);
+		expect(frame).not.toContain(RECORDED_CUSTOM);
+		if (row.stopped || row.refused) {
+			expect(h.provider.requests).toHaveLength(from + 1);
+			await checkHeldUntilNextRequest(h, "peer-after-last-live-carrier");
+		} else {
+			expect(behind(h.provider.requests[from + 1], RECORDED_CUSTOM, [EXPLICIT])).toEqual({
+				counts: [1, 1],
+				behind: true,
+			});
+		}
+	});
+});
+
+describe("derived content", () => {
+	// Failure mode: a refusal writes the notice derived from the prompt it refused into the transcript, so every later
+	// request carries context made from a prompt the refusal holds.
+	it("keeps the notice derived from a refused prompt out of the transcript", async () => {
+		const h = startSession([refuse, answer]);
+
+		await explicit(h.s, `${FIRST}, ultrathink`);
+
+		expect(requestsCarrying(h.provider.requests, ULTRATHINK_TEXT)).toBe(1);
+		expectOutOfTranscript(h.s, [ULTRATHINK_TEXT]);
+	});
+
+	// Failure mode: the person's prompt is refused and taken out of the history, but the notice derived from it stays
+	// behind, so a peer's run or the person's next request carries context made from a prompt that never went through.
+	it("drops a refused prompt's derived notice from every later request", async () => {
+		const h = startSession([refuse, answer]);
+		await explicit(h.s, `${FIRST}, ultrathink`);
+		const from = h.provider.requests.length;
+
+		await peerRun(h, "peer-after-refused-prompt");
+		await explicit(h.s, NEXT);
+
+		expectCarriesNone(h.provider.requests.slice(from), [ULTRATHINK_TEXT]);
+		expectOutOfTranscript(h.s, [ULTRATHINK_TEXT]);
+	});
+
+	/** Runs the person's prompt with `arm`'s gate or hook in place, then removes it. */
+	async function promptArmed(h: Harness, text: string, arm: () => () => void): Promise<void> {
+		const disarm = arm();
+		await h.s.prompt(text, PERSON).catch(() => undefined);
+		await h.s.waitForIdle();
+		disarm();
+	}
+
+	// Failure mode: a before-model failure, a stop gate or an abort ends the person's prompt before any request, and
+	// its turn records the prompt without the notice derived from it, records that notice twice, or drops the prompt.
+	it.each<{ name: string; end: (h: Harness, text: string) => Promise<void> }>([
+		{
+			name: "a before-model stop gate",
+			end: (h, text) =>
+				promptArmed(h, text, () => h.agent.addBeforeModelCall(() => ({ stop: true, reason: "no request" }))),
+		},
+		{
+			name: "a before-model failure",
+			end: (h, text) =>
+				promptArmed(h, text, () =>
+					h.agent.addBeforeModelCallHook(() => {
+						throw new Error("before-model failure");
+					}),
+				),
+		},
+		{
+			name: "an abort",
+			end: async (h, text) => {
+				const setup = hold();
+				const disarm = h.agent.addBeforeModelCallHook(() => setup.wait());
+				const prompting = h.s.prompt(text, PERSON).catch(() => undefined);
+				await setup.reached;
+				const aborting = h.s.abort();
+				setup.release();
+				await aborting;
+				await prompting;
+				await h.s.waitForIdle();
+				disarm();
+			},
+		},
+	])("records a prompt with its derived notice when $name ends its run before any request", async row => {
+		const h = startSession([answer]);
+
+		await row.end(h, `${FIRST}, ultrathink`);
+
+		expect(h.provider.requests).toHaveLength(0);
+		const transcript = JSON.stringify(h.s.messages);
+		expect([FIRST, ULTRATHINK_TEXT].map(value => transcript.split(value).length - 1)).toEqual([1, 1]);
+	});
+
+	// Failure mode: a side call refused while the person's prompt waits for its provider costs the prompt its derived
+	// notice, writes that notice into the transcript before the prompt's turn ends or twice, or lets the refused side
+	// call's own question reach a request or the transcript.
+	it("keeps a prompt's derived notice, recorded with its turn end, when a side call is refused meanwhile", async () => {
+		const written = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const waitsForRelease: Turn = async (stream, call) => {
+			written.resolve();
+			await release.promise;
+			if (!call.options?.signal?.aborted) answer(stream, call);
+			else stream.push({ type: "error", reason: "aborted", error: text("", "aborted") });
+		};
+		const h = startSession([waitsForRelease, answer]);
+		const running = h.s.prompt(`${FIRST}, ultrathink`, PERSON);
+		await written.promise;
+
+		const side = await refusedSideCall(h);
+		await originalSchedulerWait(0);
+		expectOutOfTranscript(h.s, [ULTRATHINK_TEXT]);
+		release.resolve();
+		await running.catch(() => undefined);
+		await side.settled;
+		await h.s.waitForIdle();
+
+		const answered = h.s.messages.some(message => message.role === "assistant" && message.stopReason === "stop");
+		expect({ answered, notices: JSON.stringify(h.s.messages).split(ULTRATHINK_TEXT).length - 1 }).toEqual({
+			answered: true,
+			notices: 1,
+		});
+		expectCarriesNone([...h.provider.requests, ...h.provider.sideRequests], [SIDE_QUESTION]);
+		expectOutOfTranscript(h.s, [SIDE_QUESTION]);
+	});
+
+	const SETUP_PROMPT = "Prompt the person typed while a side call was refused, ultrathink";
+	const PROMPT_RECALL = "Memory recall changes prepared for the person's prompt";
+
+	// Failure mode: a side call refused while the person's prompt is still in its setup records the prompt's derived
+	// notice before the prompt has an outcome, or strips the prompt of the recall notice its setup prepares afterwards,
+	// so the prompt's request goes out without it or its turn never records it.
+	it("keeps a prompt's notices for its own turn when a side call is refused during the prompt's setup", async () => {
+		const reached = Promise.withResolvers<void>();
+		const proceed = Promise.withResolvers<void>();
+		const restore = TurnRecovery.prototype.maybeRestoreRetryFallbackPrimary;
+		vi.spyOn(TurnRecovery.prototype, "maybeRestoreRetryFallbackPrimary").mockImplementationOnce(async function (
+			this: TurnRecovery,
+			...args
+		) {
+			reached.resolve();
+			await proceed.promise;
+			return restore.apply(this, args);
+		});
+		const build = SessionTools.prototype.buildSystemPromptForAgentStart;
+		vi.spyOn(SessionTools.prototype, "buildSystemPromptForAgentStart").mockImplementation(async function (
+			this: SessionTools,
+			...args
+		) {
+			const prepared = await build.apply(this, args);
+			if (!args[0].includes(SETUP_PROMPT)) return prepared;
+			return { ...prepared, memoryNotice: { content: PROMPT_RECALL, details: undefined } };
+		});
+		const h = startSession([answer]);
+		const prompting = h.s.prompt(SETUP_PROMPT, PERSON);
+		await reached.promise;
+
+		const side = await refusedSideCall(h);
+		await originalSchedulerWait(0);
+		expectOutOfTranscript(h.s, [ULTRATHINK_TEXT]);
+		proceed.resolve();
+		await prompting;
+		await side.settled;
+		await h.s.waitForIdle();
+
+		expect(behind(firstCarrying(h, SETUP_PROMPT), SETUP_PROMPT, [ULTRATHINK_TEXT, PROMPT_RECALL]).counts).toEqual([
+			1, 1, 1,
+		]);
+		const transcript = JSON.stringify(h.s.messages);
+		expect([SETUP_PROMPT, ULTRATHINK_TEXT, PROMPT_RECALL].map(value => transcript.split(value).length - 1)).toEqual([
+			1, 1, 1,
+		]);
+		expectCarriesNone([...h.provider.requests, ...h.provider.sideRequests], [SIDE_QUESTION]);
+	});
+
+	const PROMPT_DURING_PEER = "Prompt the person typed while a peer's run streamed, ultrathink";
+
+	// Failure mode: a refusal of a peer's run the person's prompt took no part in ends that prompt's authority, so the
+	// prompt entered before it no longer sends its own request, or sends it without the notice derived from it or
+	// without what was held before it entered.
+	it("sends a prompt entered before an unrelated refusal with its derived notice and earlier held input", async () => {
+		const streaming = Promise.withResolvers<void>();
+		const proceed = Promise.withResolvers<void>();
+		const h = startSession([refuse, streamThen(streaming, proceed.promise, refuse), answer]);
+		await refusedRun(h);
+		h.s.yieldQueue.enqueue(MCP_KIND, MCP_MARKER);
+		void h.s.deliverIrcMessage(peerMessage("peer-refused-while-prompt-waits"));
+		await streaming.promise;
+
+		const prompting = h.s.prompt(PROMPT_DURING_PEER, PERSON);
+		proceed.resolve();
+		await prompting;
+		await h.s.waitForIdle();
+
+		const own = firstCarrying(h, PROMPT_DURING_PEER);
+		expect(occurrences(own, ULTRATHINK_TEXT)).toBe(1);
+		expect(behind(own, PROMPT_DURING_PEER, [MCP_MARKER])).toEqual({ counts: [1, 1], behind: true });
+	});
+
+	const NUDGE = "still open. If you finished a task since last";
+	const twelveWrites: Turn = stream => {
+		const calls: ToolCall[] = Array.from({ length: 12 }, (_, index) => ({
+			type: "toolCall",
+			id: `write-${index}`,
+			name: "write",
+			arguments: {},
+		}));
+		const message = reply(calls, "toolUse");
+		stream.push({ type: "start", partial: message });
+		stream.push({ type: "done", reason: "toolUse", message });
+	};
+	const writeTool: AgentTool = {
+		name: "write",
+		label: "write",
+		description: "write",
+		parameters: type({}),
+		execute: async () => ({ content: [{ type: "text", text: "written" }] }),
+	};
+
+	/**
+	 * The run keeps calling a tool until a request carries the nudge, refuses that request, and answers every request
+	 * after it; after five tool calls without the nudge it answers.
+	 */
+	function refuseTheNudgedRequest(): Turn {
+		let probes = 0;
+		let refused = false;
+		return (stream, call) => {
+			if (!refused && serialized(call.context).includes(NUDGE)) {
+				refused = true;
+				refuse(stream, call);
+			} else if (refused || ++probes > 5) answer(stream, call);
+			else {
+				stream.push({ type: "start", partial: text("") });
+				finishWithToolCall(stream);
+			}
+		};
+	}
+
+	/** A session with a pending todo: a run whose response calls `write` twelve times gets the todo nudge next. */
+	function startTodoSession(turns: Turn[], write = writeTool): Harness {
+		const settings = Settings.isolated({
+			"compaction.enabled": false,
+			"retry.enabled": false,
+			"todo.enabled": true,
+			"todo.reminders": true,
+			"todo.remindersMax": 0,
+		});
+		const todo = new TodoTool({
+			cwd: harnessDir().path(),
+			hasUI: false,
+			getSessionFile: () => null,
+			getSessionSpawns: () => "*",
+			settings,
+		}) as unknown as AgentTool;
+		const h = startSession(turns, {
+			settings,
+			tools: [todo, write, probeTool],
+			config: { toolRegistry: new Map([["todo", todo]]) },
+		});
+		h.s.setTodoPhases([{ name: "Work", tasks: [{ content: "Finish the work", status: "pending" }] }]);
+		return h;
+	}
+
+	// Failure mode: the todo nudge a run made from its own work for the person's follow-up is written into the
+	// transcript, or sent later, after the request it joined was refused.
+	it("drops a run's todo nudge for the person's follow-up when the request it joined is refused", async () => {
+		const h = startTodoSession([answer, twelveWrites, refuseTheNudgedRequest()]);
+		await explicit(h.s, FIRST);
+
+		await h.s.followUp(EXPLICIT, undefined, PERSON);
+		await h.s.waitForIdle();
+
+		expect(requestsCarrying(h.provider.requests, NUDGE)).toBe(1);
+		expectOutOfTranscript(h.s, [NUDGE]);
+		const from = h.provider.requests.length;
+		await peerRun(h, "peer-after-refused-nudge");
+		await explicit(h.s, NEXT);
+		expectCarriesNone(h.provider.requests.slice(from), [NUDGE]);
+	});
+
+	// Failure mode: a side call refused while the person's run works stops that run's later step notices, so the todo
+	// nudge its own work earns is never sent or never recorded.
+	it("sends a run's later todo nudge after a side call during that run is refused", async () => {
+		let side: { settled: Promise<unknown> } | undefined;
+		let refusing: Promise<void> | undefined;
+		const write: AgentTool = {
+			...writeTool,
+			execute: async () => {
+				refusing ??= refusedSideCall(h).then(started => {
+					side = started;
+				});
+				await refusing;
+				return { content: [{ type: "text", text: "written" }] };
+			},
+		};
+		const h = startTodoSession([answer, twelveWrites, answer], write);
+		await explicit(h.s, FIRST);
+
+		await h.s.followUp(EXPLICIT, undefined, PERSON);
+		await h.s.waitForIdle();
+		await side?.settled;
+
+		expect(requestsCarrying(h.provider.requests, NUDGE)).toBe(1);
+		expect(JSON.stringify(h.s.messages).split(NUDGE).length - 1).toBe(1);
+		expectCarriesNone([...h.provider.requests, ...h.provider.sideRequests], [SIDE_QUESTION]);
+	});
+
+	// Failure mode: the run a retry or continue starts after a refusal loses what it produces, as if the spent control
+	// had vanished: its todo nudge is never sent or never recorded, unlike the same run started by a prompt.
+	it.each<{ name: string; start: (s: AgentSession) => Promise<unknown> }>([
+		{ name: "the person's prompt", start: s => s.prompt(NEXT, PERSON) },
+		{ name: "a retry", start: s => s.retry() },
+		{ name: "a continue", start: s => s.resume() },
+	])("records the todo nudge of a run $name starts after a refusal", async row => {
+		const h = startTodoSession([refuse, twelveWrites, answer]);
+		await refusedRun(h);
+
+		await row.start(h.s);
+		await h.s.waitForIdle();
+
+		expect(requestsCarrying(h.provider.requests, NUDGE)).toBe(1);
+		expect(JSON.stringify(h.s.messages).split(NUDGE).length - 1).toBe(1);
+		expect(h.s.getLastAssistantMessage()?.stopReason).toBe("stop");
+	});
+
+	const NUDGE_ENDINGS: Array<{ ending: string; turn: Turn; arm?: (h: Harness) => () => void }> = [
+		{ ending: "ends with its answer", turn: answer },
+		{ ending: "fails before its stream starts", turn: failBeforeStart },
+		{
+			ending: "is stopped by a before-model gate",
+			turn: answer,
+			arm: h =>
+				h.agent.addBeforeModelCall(context =>
+					serialized(context).includes(NUDGE) ? { stop: true, reason: "no request" } : undefined,
+				),
+		},
+	];
+
+	/** Where a run's todo nudge went: how many gates saw it, how many requests sent it, how often it was recorded. */
+	async function nudgeFate(row: (typeof NUDGE_ENDINGS)[number], start: (s: AgentSession) => Promise<unknown>) {
+		const h = startTodoSession([refuse, twelveWrites, answer, row.turn]);
+		let made = 0;
+		h.agent.addBeforeModelCall(context => {
+			if (serialized(context).includes(NUDGE)) made++;
+		});
+		const disarm = row.arm?.(h);
+		await refusedRun(h);
+		await start(h.s);
+		await h.s.waitForIdle();
+		disarm?.();
+		return {
+			made,
+			sent: requestsCarrying(h.provider.requests, NUDGE),
+			recorded: JSON.stringify(h.s.messages).split(NUDGE).length - 1,
+		};
+	}
+
+	// Failure mode: the todo nudge of a run a retry started after a refusal meets another fate than the same nudge of a
+	// run the person's prompt started, when the request carrying it ends with an answer, a failure or a stop.
+	it.each(NUDGE_ENDINGS)("gives a retry run's todo nudge a prompt run's fate when its request $ending", async row => {
+		const prompted = await nudgeFate(row, s => s.prompt(NEXT, PERSON));
+		const retried = await nudgeFate(row, s => s.retry());
+
+		expect(prompted.made).toBe(1);
+		expect(retried).toEqual(prompted);
+	});
+
+	const RECALL = "Memory recall changes prepared for the person's follow-up";
+
+	/**
+	 * Wraps the session's queued preparation so the next batch it prepares also carries a memory-recall notice; with
+	 * `everyBatch`, every batch it prepares does.
+	 */
+	function addRecallNotice(h: Harness, everyBatch = false): void {
+		const prepare = h.agent.prepareQueuedMessages!;
+		let added = false;
+		h.agent.prepareQueuedMessages = async (messages, signal, queue, onRefusal) => {
+			const prepared = await prepare(messages, signal, queue, onRefusal);
+			return {
+				commit: () => {
+					const additions = prepared ? prepared.commit() : [];
+					if (!additions || (added && !everyBatch)) return additions;
+					added = true;
+					return [
+						...additions,
+						{
+							role: "custom",
+							customType: MEMORY_RECALL_CHANGES_MESSAGE_TYPE,
+							content: RECALL,
+							display: false,
+							attribution: "agent",
+							timestamp: Date.now(),
+						},
+					];
+				},
+			};
+		};
+	}
+
+	const RECALL_FATES: Array<{
+		name: string;
+		turn: Turn;
+		arm?: (h: Harness, setup: SetupGate) => () => void;
+		end?: (h: Harness, setup: SetupGate) => Promise<void>;
+		writes: number;
+		recorded: boolean;
+	}> = [
+		{ name: "a refusal of its request", turn: refuse, writes: 1, recorded: false },
+		{
+			name: "an abort before its request is written",
+			turn: answer,
+			arm: (h, setup) => h.agent.addBeforeModelCallHook(() => setup.wait()),
+			end: async (h, setup) => {
+				await setup.reached;
+				const aborting = h.s.abort();
+				setup.release();
+				await aborting;
+			},
+			writes: 0,
+			recorded: false,
+		},
+		{ name: "a provider failure of its request", turn: failBeforeStart, writes: 1, recorded: true },
+		{
+			name: "a before-model stop gate",
+			turn: answer,
+			arm: h => h.agent.addBeforeModelCall(() => ({ stop: true, reason: "no request" })),
+			writes: 0,
+			recorded: true,
+		},
+	];
+
+	// Failure mode: the memory-recall notice of the person's queued follow-up is written into the transcript after a
+	// refusal of that follow-up's request, or reaches a later request; or it is lost when an abort, a failure or a stop
+	// ends that request without a refusal.
+	it.each(RECALL_FATES)("gives a queued follow-up's memory-recall notice its fate after $name", async row => {
+		const setup = hold();
+		const h = startSession([answer, row.turn, answer]);
+		await explicit(h.s, FIRST);
+		addRecallNotice(h);
+		const disarm = row.arm?.(h, setup);
+
+		await h.s.followUp(EXPLICIT, undefined, PERSON);
+		await row.end?.(h, setup);
+		await h.s.waitForIdle();
+		disarm?.();
+
+		expect(requestsCarrying(h.provider.requests, RECALL)).toBe(row.writes);
+		expect(JSON.stringify(h.s.messages).includes(RECALL)).toBe(row.recorded);
+		if (row.recorded) return;
+		const from = h.provider.requests.length;
+		await peerRun(h, "peer-after-dropped-recall");
+		await explicit(h.s, NEXT);
+		expectCarriesNone(h.provider.requests.slice(from), [RECALL]);
+	});
+
+	// Failure mode: an abort after the person's follow-up request is written puts the follow-up back, but the
+	// memory-recall notice made for that request is recorded with the aborted turn, or the resent follow-up goes out
+	// without a notice of its own, or the transcript records the notice twice.
+	it("drops a queued follow-up's recall notice when an abort after the write puts it back, keeping the resent turn's own", async () => {
+		const setup = hold();
+		const h = startSession([answer, writtenThenAborted(setup), answer]);
+		await explicit(h.s, FIRST);
+		addRecallNotice(h, true);
+		const aborted = h.provider.requests.length;
+		await h.s.followUp(EXPLICIT, undefined, PERSON);
+		await setup.reached;
+		const aborting = h.s.abort();
+		setup.release();
+		await aborting;
+		await h.s.waitForIdle();
+		await explicit(h.s, NEXT);
+
+		expect(newInput(h.provider.requests[aborted]!).includes(RECALL)).toBe(true);
+		const resent = h.provider.requests.slice(aborted + 1).filter(request => newInput(request).includes(RECALL));
+		expect(resent.map(request => newInput(request).includes(EXPLICIT))).toEqual([true]);
+		const transcript = JSON.stringify(h.s.messages);
+		expect([EXPLICIT, RECALL].map(value => transcript.split(value).length - 1)).toEqual([1, 1]);
+	});
+
+	const ATTACHED = "/tmp/refusal-hold-attachment.png";
+	const ATTACHMENT_NOTICE = `Source path: \`${ATTACHED}\``;
+
+	// Failure mode: an abort after the person's follow-up request is written puts the follow-up back, but the notice
+	// naming its image's source file is recorded with the aborted turn, or the resent follow-up goes out without it, or
+	// the transcript records it twice.
+	it("drops a queued follow-up's attachment notice when an abort after the write puts it back, keeping the resent turn's", async () => {
+		const setup = hold();
+		const h = startSession([answer, writtenThenAborted(setup), answer]);
+		await explicit(h.s, FIRST);
+		const aborted = h.provider.requests.length;
+		await h.s.followUp(EXPLICIT, [tagImageAttachmentSource(PNG, ATTACHED, "image")], PERSON);
+		await setup.reached;
+		const aborting = h.s.abort();
+		setup.release();
+		await aborting;
+		await h.s.waitForIdle();
+		await explicit(h.s, NEXT);
+
+		expect(newInput(h.provider.requests[aborted]!).includes(ATTACHMENT_NOTICE)).toBe(true);
+		const resent = h.provider.requests
+			.slice(aborted + 1)
+			.filter(request => newInput(request).includes(ATTACHMENT_NOTICE));
+		expect(resent.map(request => newInput(request).includes(EXPLICIT))).toEqual([true]);
+		const transcript = JSON.stringify(h.s.messages);
+		expect([EXPLICIT, ATTACHMENT_NOTICE].map(value => transcript.split(value).length - 1)).toEqual([1, 1]);
+	});
+
+	// Failure mode: a provider failure or a stop gate ends the person's follow-up request, and its turn records the
+	// follow-up without the notice naming its image's source file, or records that notice twice.
+	it.each<{ name: string; turn: Turn; arm?: (h: Harness) => () => void }>([
+		{ name: "a provider failure of its request", turn: failBeforeStart },
+		{
+			name: "a before-model stop gate",
+			turn: answer,
+			arm: h => h.agent.addBeforeModelCall(() => ({ stop: true, reason: "no request" })),
+		},
+	])("records a queued follow-up's attachment notice with its turn after $name", async row => {
+		const h = startSession([answer, row.turn, answer]);
+		await explicit(h.s, FIRST);
+		const disarm = row.arm?.(h);
+		await h.s.followUp(EXPLICIT, [tagImageAttachmentSource(PNG, ATTACHED, "image")], PERSON);
+		await h.s.waitForIdle();
+		disarm?.();
+
+		const transcript = JSON.stringify(h.s.messages);
+		expect([EXPLICIT, ATTACHMENT_NOTICE].map(value => transcript.split(value).length - 1)).toEqual([1, 1]);
+	});
+});
+
+describe("live steering", () => {
+	/**
+	 * A peer's run whose response takes the person's steer live, records the frame's content in `frames`, accepts it,
+	 * and then ends with a tool call, a plain stop, or a refusal. With `again`, it signals `again` after the first
+	 * accept and takes one more steer live the same way before it ends.
+	 */
+	const liveSteered =
+		(
+			ready: PromiseWithResolvers<void>,
+			frames: string[],
+			end: "tool call" | "stop" | "refusal",
+			again?: PromiseWithResolvers<void>,
+		): Turn =>
+		async (stream, call) => {
+			stream.push({ type: "start", partial: text("") });
+			ready.resolve();
+			const live = call.options?.liveSteering;
+			const signal = call.options?.signal;
+			if (!live || !signal) throw new Error("live steering was not offered");
+			for (let steers = again ? 2 : 1; steers > 0; steers--) {
+				await live.wait(signal);
+				const claim = await live.claim(signal);
+				if (!claim) throw new Error("the steer was not claimed");
+				frames.push(JSON.stringify(claim.messages));
+				claim.accept();
+				if (steers === 2) again?.resolve();
+			}
+			if (end === "refusal") refuse(stream, call);
+			else if (end === "tool call") finishWithToolCall(stream);
+			else stream.push({ type: "done", reason: "stop", message: text("ok") });
+		};
+
+	async function steerLive(h: Harness, ready: PromiseWithResolvers<void>, images?: ImageContent[]): Promise<number> {
+		const from = h.provider.requests.length;
+		void h.s.deliverIrcMessage(peerMessage("peer-takes-live-steer"));
+		await ready.promise;
+		await h.s.steer(EXPLICIT, images, PERSON);
+		await h.s.waitForIdle();
+		return from;
+	}
+
+	const HELD_LIVE = [HELD_USER_TEXT, MCP_MARKER];
+
+	// Failure mode: held input rides the live frame of a peer's response, or its run's next request goes out without it,
+	// so the steer the person sent is answered without what it was to carry.
+	it("carries held input in the run's next request after a live-accepted steer, never in the live frame", async () => {
+		const ready = Promise.withResolvers<void>();
+		const frames: string[] = [];
+		const h = startSession([refuse, liveSteered(ready, frames, "tool call"), answer]);
+		await refusedRun(h);
+		await holdInput(h.s, false);
+
+		const from = await steerLive(h, ready);
+
+		expect(frames).toHaveLength(1);
+		expect(frames[0]).toContain(EXPLICIT);
+		for (const value of HELD_LIVE) expect(frames[0]).not.toContain(value);
+		expectCarriesNone([h.provider.requests[from]!], HELD_LIVE);
+		expect(behind(h.provider.requests[from + 1], EXPLICIT, HELD_LIVE)).toEqual({ counts: [1, 1, 1], behind: true });
+	});
+
+	const OWN_STEER = "Steer an extension relayed for an outside caller after the person's steer";
+
+	// Failure mode: an own steer taken live after the person's steer carries the held input the person's steer deferred
+	// to its next request, so held input rides a live frame the person never sent.
+	it("takes an own steer live after a live-accepted explicit steer with only itself", async () => {
+		const ready = Promise.withResolvers<void>();
+		const again = Promise.withResolvers<void>();
+		const frames: string[] = [];
+		const h = startSession([refuse, liveSteered(ready, frames, "tool call", again), answer]);
+		await refusedRun(h);
+		await holdInput(h.s, false);
+		const from = h.provider.requests.length;
+		void h.s.deliverIrcMessage(peerMessage("peer-takes-two-live-steers"));
+		await ready.promise;
+
+		await h.s.steer(EXPLICIT, undefined, PERSON);
+		await again.promise;
+		await h.s.sendUserMessage(OWN_STEER, { origin: "outside", deliverAs: "steer" });
+		await h.s.waitForIdle();
+
+		expect(frames).toHaveLength(2);
+		expect(frames[1]).toContain(OWN_STEER);
+		for (const value of [...HELD_LIVE, EXPLICIT]) expect(frames[1]).not.toContain(value);
+		expect(behind(h.provider.requests[from + 1], EXPLICIT, HELD_LIVE)).toEqual({ counts: [1, 1, 1], behind: true });
+	});
+
+	// Failure mode: a response that accepted the person's steer live ends at a plain stop, and the request the run sends
+	// after it goes out without the held input, carries it ahead of the steer, or the live frame carries it.
+	it("carries held input in the request a run sends after a live-accepted steer at a plain stop", async () => {
+		const ready = Promise.withResolvers<void>();
+		const frames: string[] = [];
+		const h = startSession([refuse, liveSteered(ready, frames, "stop"), answer]);
+		await refusedRun(h);
+		await holdInput(h.s, false);
+
+		const from = await steerLive(h, ready);
+
+		expect(frames).toHaveLength(1);
+		for (const value of HELD_LIVE) expect(frames[0]).not.toContain(value);
+		expectCarriesNone([h.provider.requests[from]!], HELD_LIVE);
+		expect(behind(h.provider.requests[from + 1], EXPLICIT, HELD_LIVE)).toEqual({ counts: [1, 1, 1], behind: true });
+	});
+
+	// Failure mode: a refusal after the person's live-accepted steer leaves what that steer was to carry released, so a
+	// peer's run sends it, or loses it, so the next explicit request does not.
+	it.each<{ name: string; turns: (ready: PromiseWithResolvers<void>, frames: string[]) => Turn[] }>([
+		{
+			name: "the steered response is refused after it accepted the steer",
+			turns: (ready, frames) => [refuse, liveSteered(ready, frames, "refusal"), answer],
+		},
+		{
+			name: "the run's next request is refused",
+			turns: (ready, frames) => [refuse, liveSteered(ready, frames, "tool call"), refuse, answer],
+		},
+	])("holds again what a live-accepted steer was to carry when $name", async row => {
+		const ready = Promise.withResolvers<void>();
+		const frames: string[] = [];
+		const h = startSession(row.turns(ready, frames));
+		await refusedRun(h);
+		await holdInput(h.s, false);
+
+		await steerLive(h, ready);
+		h.s.yieldQueue.enqueue(MCP_KIND, NOTICE_AFTER_SECOND_REFUSAL);
+
+		expect(frames).toHaveLength(1);
+		expectOutOfTranscript(h.s, HELD_LIVE);
+		expectCarriesNone(await peerRun(h, "peer-after-steer-refusal"), [...HELD_LIVE, NOTICE_AFTER_SECOND_REFUSAL]);
+		await explicit(h.s, NEXT);
+		expect(behind(h.provider.requests.at(-1), NEXT, [...HELD_LIVE, NOTICE_AFTER_SECOND_REFUSAL]).counts).toEqual([
+			1, 1, 1, 1,
+		]);
+	});
+
+	// Failure mode: the provider declines the person's steer live, since its image cannot join the streaming response,
+	// and the request that sends it at the next boundary carries none of the held input; that request's acceptance still
+	// ends the hold, so the held input stays held with no request left to carry it.
+	it("carries held input behind an explicit steer the provider declined live, in the request that sends it", async () => {
+		const ready = Promise.withResolvers<void>();
+		let declined = "";
+		const h = startSession([
+			refuse,
+			async (stream, call) => {
+				stream.push({ type: "start", partial: text("") });
+				ready.resolve();
+				const live = call.options?.liveSteering;
+				const signal = call.options?.signal;
+				if (!live || !signal) throw new Error("live steering was not offered");
+				await live.wait(signal);
+				// A declined claim leaves the steer it took with the run, for the run's next request.
+				if (!(await live.claim(signal))) declined = JSON.stringify(h.agent.peekLiveSteeredMessages());
+				stream.push({ type: "done", reason: "stop", message: text("ok") });
+			},
+			answer,
+		]);
+		await refusedRun(h);
+		await holdInput(h.s, false);
+
+		const from = await steerLive(h, ready, [PNG]);
+
+		expect(declined).toContain(EXPLICIT);
+		expectCarriesNone([h.provider.requests[from]!], HELD_LIVE);
+		expect(behind(h.provider.requests[from + 1], EXPLICIT, HELD_LIVE)).toEqual({ counts: [1, 1, 1], behind: true });
+		// That request ended the hold: the session's own prompt goes out, with the held input as history, sent once.
+		expect(await h.s.prompt(AUTOMATIC)).toBe(true);
+		await h.s.waitForIdle();
+		expect(behind(h.provider.requests.at(-1), AUTOMATIC, HELD_LIVE).counts).toEqual([1, 1, 1]);
+	});
+});
+
+describe("refusals outside a run", () => {
+	const REFUSED_PROMPT = "Prompt the person typed whose setup is refused";
+
+	const SETUP_REFUSALS: Array<{
+		name: string;
+		turns: Turn[];
+		settings?: Record<string, unknown>;
+		refuse: (h: Harness, usage: { denyNext(): void }) => Promise<unknown>;
+	}> = [
+		{
+			name: "the prompt's usage preflight",
+			turns: [answer],
+			settings: { "retry.usageAwareFallback": true },
+			refuse: async (h, usage) => {
+				usage.denyNext();
+				await h.s.prompt(REFUSED_PROMPT, PERSON).catch(() => undefined);
+			},
+		},
+		{
+			name: "a scheduled continue's usage preflight",
+			turns: [failBeforeStart, answer],
+			settings: { "retry.usageAwareFallback": true },
+			refuse: async (h, usage) => {
+				usage.denyNext();
+				expect(await h.s.retry()).toBe(true);
+			},
+		},
+		{
+			name: "the direct prompt's memory publication",
+			turns: [answer],
+			refuse: async h => {
+				vi.spyOn(SessionMemory.prototype, "ensurePublishedMemory").mockImplementationOnce(
+					async (_signal, _prompt, onRefusal) => {
+						onRefusal?.(REFUSAL);
+						throw REFUSAL;
+					},
+				);
+				await h.s.prompt(REFUSED_PROMPT, PERSON).catch(() => undefined);
+			},
+		},
+		{
+			name: "the cost cap",
+			turns: [answer],
+			settings: { "session.maxCost": 1 },
+			refuse: async h => {
+				h.s.costGate.record(1.2);
+				await h.s.prompt(REFUSED_PROMPT, PERSON).catch(() => undefined);
+				cfgSessionMaxCost.override(h.s.settings, 100);
+			},
+		},
+	];
+
+	// Failure mode: a refusal accepted before any request leaves no hold, so the session's own prompt and side call
+	// reach the model right after it.
+	it.each(SETUP_REFUSALS)("holds automatic work after a refusal from $name", async row => {
+		const h = startSession(row.turns, { settings: row.settings });
+		const usage = usageGate();
+		await explicit(h.s, FIRST);
+		const from = h.provider.requests.length;
+		await row.refuse(h, usage);
+		await h.s.waitForIdle();
+		expect(h.provider.requests).toHaveLength(from);
+
+		expect(await h.s.prompt(AUTOMATIC)).toBe(false);
+		await h.s.runEphemeralTurn({ promptText: SIDE_QUESTION, tools: false }).catch(() => undefined);
+		await h.s.waitForIdle();
+
+		expect(h.provider.requests).toHaveLength(from);
+		expect(h.provider.sideRequests).toHaveLength(0);
+	});
+
+	// Failure mode: the session's cost cap is reached while a refusal hold stands, and a model call is stopped with the
+	// hold's reason instead, so the session reports no cost-cap refusal and the person is never told the cap was hit.
+	it("refuses a model call with the cost-cap reason when the cap is reached while a hold stands", async () => {
+		const h = startSession([refuse, answer]);
+		await refusedRun(h);
+		cfgSessionMaxCost.override(h.s.settings, 1);
+		h.s.costGate.record(1.2);
+		const from = h.provider.requests.length;
+
+		// The agent's own prompt: the order of the session's gates matters only for a model call without authority, and
+		// every public prompt route either carries authority or is held before any gate.
+		await h.agent
+			.prompt({ role: "user", content: "direct agent prompt", timestamp: Date.now() })
+			.catch(() => undefined);
+
+		expect(h.s.costCapRefusal).toBeDefined();
+		expect(h.provider.requests).toHaveLength(from);
+	});
+
+	// Failure mode: the cost cap stops the request that took the person's follow-up, and the follow-up is recorded as
+	// if sent, so a peer's run or a side call sends it later; or it leaves the queue the person sees; or their next
+	// request leaves it out or sends it twice.
+	it("holds a follow-up whose request the cost cap refuses until the person's next request carries it", async () => {
+		const streaming = Promise.withResolvers<void>();
+		const proceed = Promise.withResolvers<void>();
+		const h = startSession([streamThen(streaming, proceed.promise, answer), answer], {
+			settings: { "session.maxCost": 1 },
+		});
+		const running = h.s.prompt(FIRST, PERSON);
+		await streaming.promise;
+		await h.s.followUp(EXPLICIT, undefined, PERSON);
+		h.s.costGate.record(1.2);
+		proceed.resolve();
+		await running;
+		await h.s.waitForIdle();
+		expect(h.s.costCapRefusal).toBeDefined();
+
+		cfgSessionMaxCost.override(h.s.settings, 100);
+		const from = h.provider.requests.length;
+		await peerRun(h, "peer-after-cost-cap");
+		await h.s.runEphemeralTurn({ promptText: SIDE_QUESTION, tools: false }).catch(() => undefined);
+		await h.s.waitForIdle();
+
+		expectCarriesNone([...h.provider.requests.slice(from), ...h.provider.sideRequests], [EXPLICIT]);
+		expect(h.s.getQueuedMessages().followUp.filter(value => value.includes(EXPLICIT))).toHaveLength(1);
+		await explicit(h.s, NEXT);
+		expect(behind(h.provider.requests.at(-1), NEXT, [EXPLICIT])).toEqual({ counts: [1, 1], behind: true });
+	});
+
+	// Failure mode: a dequeue hook or the queued preparation accepts the first refusal before any run, and the
+	// session's own prompt and side call reach the model right after it.
+	it.each(["a dequeue hook", "the queued preparation"] as const)(
+		"holds automatic work after %s refuses the first follow-up before any run",
+		async source => {
+			const h = startSession([answer]);
+			await explicit(h.s, FIRST);
+			if (source === "a dequeue hook") {
+				let first = true;
+				h.agent.addBeforeQueuedMessageDequeueHook((_signal, onRefusal) => {
+					if (!first) return;
+					first = false;
+					onRefusal?.(REFUSAL);
+					throw REFUSAL;
+				});
+			} else {
+				const prepare = h.agent.prepareQueuedMessages!;
+				h.agent.prepareQueuedMessages = async (...args) => {
+					h.agent.prepareQueuedMessages = prepare;
+					args[3]?.(REFUSAL);
+					throw REFUSAL;
+				};
+			}
+			await h.s.followUp("Follow-up refused before its run", undefined, PERSON);
+			await h.s.waitForIdle();
+			const from = h.provider.requests.length;
+
+			expect(await h.s.prompt(AUTOMATIC)).toBe(false);
+			await h.s.runEphemeralTurn({ promptText: SIDE_QUESTION, tools: false }).catch(() => undefined);
+			await h.s.waitForIdle();
+
+			expect(h.provider.requests).toHaveLength(from);
+			expect(h.provider.sideRequests).toHaveLength(0);
+		},
+	);
+});
+
+describe("runs of the session's own input", () => {
+	// Failure mode: a peer's run ends the refusal's hold, so a side call the session makes on its own reaches the
+	// model while the held input still waits.
+	it("holds an automatic side call after a peer's run", async () => {
+		const h = startSession([refuse, answer]);
+		await refusedRun(h);
+		h.s.yieldQueue.enqueue(MCP_KIND, MCP_MARKER);
+		await peerRun(h, "peer-before-side-call");
+
+		await h.s.runEphemeralTurn({ promptText: SIDE_QUESTION, tools: false }).catch(() => undefined);
+
+		expect(h.provider.sideRequests).toHaveLength(0);
+	});
+
+	// Failure mode: the session's own prompt passes the hold check before its setup; a peer's or a job's run accepts a
+	// refusal while that setup waits, and the prompt then sends once that run ends.
+	it.each<{ name: string; start: (s: AgentSession) => void }>([
+		{ name: "a peer's IRC message", start: s => void s.deliverIrcMessage(peerMessage("peer-during-setup")) },
+		{
+			name: "a job result",
+			start: s => {
+				registerYieldKind(s, JOB_KIND, true);
+				s.yieldQueue.enqueueWithReceipt(JOB_KIND, JOB_RESULT).catch(() => undefined);
+			},
+		},
+	])("sends nothing for an automatic prompt whose setup outlasts $name refused meanwhile", async row => {
+		const streaming = Promise.withResolvers<void>();
+		const accepting = Promise.withResolvers<void>();
+		const accepted = Promise.withResolvers<void>();
+		const ending = Promise.withResolvers<void>();
+		const own: Turn = async (stream, { options }) => {
+			stream.push({ type: "start", partial: text("") });
+			streaming.resolve();
+			await accepting.promise;
+			options?.onDispatchRefusal?.(REFUSAL);
+			accepted.resolve();
+			await ending.promise;
+			stream.fail(REFUSAL);
+		};
+		const h = startSession([answer, own, answer]);
+		await explicit(h.s, FIRST);
+		row.start(h.s);
+		await streaming.promise;
+		const setup = Promise.withResolvers<void>();
+		const proceed = Promise.withResolvers<void>();
+		const cleanup = SessionMaintenance.prototype.waitForMaintenanceCleanup;
+		vi.spyOn(SessionMaintenance.prototype, "waitForMaintenanceCleanup").mockImplementationOnce(async function (
+			this: SessionMaintenance,
+			...args
+		) {
+			setup.resolve();
+			await proceed.promise;
+			return cleanup.apply(this, args);
+		});
+
+		const automatic = h.s.prompt(AUTOMATIC).catch(() => undefined);
+		await setup.promise;
+		accepting.resolve();
+		await accepted.promise;
+		const waiting = Promise.withResolvers<void>();
+		const waitForIdle = h.agent.waitForIdle.bind(h.agent);
+		vi.spyOn(h.agent, "waitForIdle").mockImplementation(() => {
+			waiting.resolve();
+			return waitForIdle();
+		});
+		proceed.resolve();
+		await Promise.race([waiting.promise, automatic]);
+		ending.resolve();
+		await automatic;
+		await h.s.waitForIdle();
+
+		expectCarriesNone(h.provider.requests, [AUTOMATIC]);
+		await explicit(h.s, NEXT);
+		expect(occurrences(h.provider.requests.at(-1), AUTOMATIC)).toBe(1);
+	});
+
+	const OUTSIDE_A = "Hidden context an outside caller sent first";
+	const OUTSIDE_B = "Hidden context an outside caller sent second";
+	const INSIDE_HIDDEN = "Hidden context the session sent on its own";
+
+	// Failure mode: one run of an outside caller's own input carries the session's own hidden context or held user text
+	// with it.
+	it("coalesces outside callers' own hidden input without inside or held input", async () => {
+		const accepted = Promise.withResolvers<void>();
+		const unwind = Promise.withResolvers<void>();
+		const h = startSession([
+			(stream, { options }) => {
+				options?.onDispatchRefusal?.(REFUSAL);
+				accepted.resolve();
+				void unwind.promise.then(() => stream.fail(REFUSAL));
+			},
+			answer,
+		]);
+		const running = h.s.prompt(FIRST, PERSON);
+		await accepted.promise;
+		for (const value of [OUTSIDE_A, OUTSIDE_B]) {
+			await h.s.sendCustomMessage(
+				{ customType: "outside-hidden", content: value, display: false },
+				{ origin: "outside", deliverAs: "nextTurn", triggerTurn: true },
+			);
+		}
+		await h.s.sendCustomMessage(
+			{ customType: "inside-hidden", content: INSIDE_HIDDEN, display: false },
+			{ origin: "inside", deliverAs: "nextTurn", triggerTurn: true },
+		);
+		await h.s.sendUserMessage(HELD_USER_TEXT);
+		unwind.resolve();
+		await running;
+		await h.s.waitForIdle();
+
+		const own = h.provider.requests[1];
+		expect([occurrences(own, OUTSIDE_A), occurrences(own, OUTSIDE_B)]).toEqual([1, 1]);
+		expectCarriesNone(h.provider.requests, [HELD_USER_TEXT, INSIDE_HIDDEN]);
+		await explicit(h.s, NEXT);
+		expect(behind(h.provider.requests.at(-1), NEXT, [HELD_USER_TEXT, INSIDE_HIDDEN]).counts).toEqual([1, 1, 1]);
+	});
+
+	// Failure mode: the person's prompt is aborted at a setup await and releases what the refusal held, so a peer's run
+	// sends it, or it is lost.
+	it.each(["restore", "usage", "memory", "compaction", "key"] as const)(
+		"releases nothing when an abort stops an explicit prompt at its %s setup await",
+		async point => {
+			const reached = Promise.withResolvers<void>();
+			const proceed = Promise.withResolvers<void>();
+			const h = startSession([refuse, answer]);
+			await refusedRun(h);
+			await holdInput(h.s);
+			const pause = async () => {
+				reached.resolve();
+				await proceed.promise;
+			};
+			if (point === "restore") {
+				const original = TurnRecovery.prototype.maybeRestoreRetryFallbackPrimary;
+				vi.spyOn(TurnRecovery.prototype, "maybeRestoreRetryFallbackPrimary").mockImplementationOnce(async function (
+					this: TurnRecovery,
+					...args
+				) {
+					await pause();
+					return original.apply(this, args);
+				});
+			} else if (point === "usage") {
+				const original = TurnRecovery.prototype.maybeApplyUsageAwareFallback;
+				vi.spyOn(TurnRecovery.prototype, "maybeApplyUsageAwareFallback").mockImplementationOnce(async function (
+					this: TurnRecovery,
+					...args
+				) {
+					await pause();
+					return original.apply(this, args);
+				});
+			} else if (point === "memory") {
+				const original = SessionMemory.prototype.ensurePublishedMemory;
+				vi.spyOn(SessionMemory.prototype, "ensurePublishedMemory").mockImplementationOnce(async function (
+					this: SessionMemory,
+					...args
+				) {
+					await pause();
+					return original.apply(this, args);
+				});
+			} else if (point === "compaction") {
+				const original = SessionMaintenance.prototype.runPrePromptCompactionIfNeeded;
+				vi.spyOn(SessionMaintenance.prototype, "runPrePromptCompactionIfNeeded").mockImplementationOnce(
+					async function (this: SessionMaintenance, ...args) {
+						await pause();
+						return original.apply(this, args);
+					},
+				);
+			} else {
+				const original = h.modelRegistry.getApiKey.bind(h.modelRegistry);
+				vi.spyOn(h.modelRegistry, "getApiKey").mockImplementationOnce(async (...args) => {
+					await pause();
+					return original(...args);
+				});
+			}
+
+			const prompting = h.s.prompt(`Explicit prompt stopped at its ${point} await`, PERSON).catch(() => undefined);
+			await reached.promise;
+			const aborting = h.s.abort();
+			proceed.resolve();
+			await aborting;
+			await prompting;
+
+			expectCarriesNone(await peerRun(h, `peer-after-setup-${point}`), HELD);
+			await explicit(h.s, NEXT);
+			expect(behind(h.provider.requests.at(-1), NEXT, HELD).counts).toEqual([1, 1, 1, 1]);
+		},
+	);
+});
+
+describe("request settlement and provider history", () => {
+	/** Pauses the next fallback restoration, a scheduled continue's first await, until `release()`. */
+	function gateContinueSetup() {
+		const reached = Promise.withResolvers<void>();
+		const proceed = Promise.withResolvers<void>();
+		const settled = Promise.withResolvers<void>();
+		const original = TurnRecovery.prototype.maybeRestoreRetryFallbackPrimary;
+		vi.spyOn(TurnRecovery.prototype, "maybeRestoreRetryFallbackPrimary").mockImplementationOnce(async function (
+			this: TurnRecovery,
+			...args
+		) {
+			reached.resolve();
+			await proceed.promise;
+			try {
+				return await original.apply(this, args);
+			} finally {
+				settled.resolve();
+			}
+		});
+		return { reached: reached.promise, release: () => proceed.resolve(), settled: settled.promise };
+	}
+
+	const BETWEEN_REPORTS = "Follow-up the person typed between two reports of one refusal";
+
+	// Failure mode: a provider that reports one refusal twice has it counted twice, so the follow-up the person entered
+	// between the reports can no longer carry what the refused request held, or carries it twice.
+	it("settles a request whose refusal the provider reports twice as one refusal", async () => {
+		const reported = Promise.withResolvers<void>();
+		const again = Promise.withResolvers<void>();
+		const refusedTwice: Turn = async (stream, { options }) => {
+			options?.onDispatchRefusal?.(REFUSAL);
+			reported.resolve();
+			await again.promise;
+			options?.onDispatchRefusal?.(REFUSAL);
+			stream.fail(REFUSAL);
+		};
+		const h = startSession([refuse, refusedTwice, answer]);
+		await refusedRun(h);
+		await holdInput(h.s, false);
+
+		await h.s.followUp(EXPLICIT, undefined, PERSON);
+		await reported.promise;
+		await h.s.followUp(BETWEEN_REPORTS, undefined, PERSON);
+		again.resolve();
+		await h.s.waitForIdle();
+
+		const take = firstCarrying(h, BETWEEN_REPORTS);
+		expect(behind(take, BETWEEN_REPORTS, [HELD_USER_TEXT, MCP_MARKER])).toEqual({ counts: [1, 1, 1], behind: true });
+		expect(occurrences(take, EXPLICIT)).toBe(1);
+	});
+
+	const EXPLICIT_SIDE = "Side question the person asked";
+
+	// Failure mode: the person's follow-up, recorded with the request a refusal ended before the provider started it,
+	// stays in provider history, so the next model call of any kind sends it without an explicit request; or the
+	// refusal also drops the untouched earlier record or the notice derived from it.
+	it.each<{ name: string; next: (h: Harness) => Promise<Context | undefined> }>([
+		{ name: "a peer's request", next: async h => (await peerRun(h, "peer-after-withdrawn-batch"))[0] },
+		{
+			name: "an explicit side call",
+			next: async h => {
+				await h.s.runEphemeralTurn({ promptText: EXPLICIT_SIDE, tools: false, origin: "outside" });
+				return h.provider.sideRequests.at(-1);
+			},
+		},
+	])("withdraws a refused follow-up from provider history before $name and keeps the earlier record", async row => {
+		const h = startSession([answer, refuse, answer]);
+		await explicit(h.s, `${EARLIER}, ultrathink`);
+		await h.s.followUp(EXPLICIT, undefined, PERSON);
+		await h.s.waitForIdle();
+
+		const next = await row.next(h);
+
+		expect({
+			earlier: occurrences(next, EARLIER),
+			notice: occurrences(next, ULTRATHINK_TEXT),
+			refused: occurrences(next, EXPLICIT),
+		}).toEqual({ earlier: 1, notice: 1, refused: 0 });
+		await explicit(h.s, NEXT);
+		expect(behind(h.provider.requests.at(-1), NEXT, [EXPLICIT])).toEqual({ counts: [1, 1], behind: true });
+	});
+
+	/** The saved branch shows `value` once, and the next message after it is the refused reply. */
+	function expectShownOnceBeforeRefusedReply(s: AgentSession, value: string): void {
+		const branch = s.sessionManager.getBranch();
+		expect(branch.filter(entry => JSON.stringify(entry).includes(value))).toHaveLength(1);
+		const at = branch.findIndex(entry => JSON.stringify(entry).includes(value));
+		expect(branch.slice(at + 1).find(entry => entry.type === "message")).toMatchObject({
+			message: { role: "assistant", errorDispatchRefused: true },
+		});
+	}
+
+	// Failure mode: the person's refused prompt stays in the provider history, so a peer's run sends it without the
+	// person; or it drops out of the transcript the person sees; or their next request sends it twice or not at all.
+	it("keeps a refused prompt in the transcript but out of provider history until the person's next request", async () => {
+		const h = startSession([refuse, answer]);
+		await refusedRun(h);
+
+		expectCarriesNone(await peerRun(h, "peer-after-refused-prompt"), [FIRST]);
+		await explicit(h.s, NEXT);
+
+		expect(occurrences(h.provider.requests.at(-1), FIRST)).toBe(1);
+		expectShownOnceBeforeRefusedReply(h.s, FIRST);
+	});
+
+	// Failure mode: the session's own prompt, refused while no hold stood, stays in the provider history, so a peer's
+	// run sends it; or it drops out of the transcript; or the person's next request sends it twice or not at all.
+	it("keeps a refused automatic prompt out of provider history until the person's next request", async () => {
+		const h = startSession([refuse, answer]);
+		await h.s.prompt(AUTOMATIC).catch(() => undefined);
+		await h.s.waitForIdle();
+		expect(h.provider.requests).toHaveLength(1);
+
+		expectCarriesNone(await peerRun(h, "peer-after-refused-automatic-prompt"), [AUTOMATIC]);
+		await explicit(h.s, NEXT);
+
+		expect(occurrences(h.provider.requests.at(-1), AUTOMATIC)).toBe(1);
+		expectShownOnceBeforeRefusedReply(h.s, AUTOMATIC);
+	});
+
+	const AGENT_PROMPT = "Prompt sent through the agent past the session's checks";
+
+	// Failure mode: a prompt sent straight through the agent while a hold stands reaches the provider, or a peer's run
+	// sends it later, or the person's next request leaves it out or sends it twice.
+	it("holds a prompt sent straight through the agent until the person's next request carries it once", async () => {
+		const h = startSession([refuse, answer]);
+		await refusedRun(h);
+		const from = h.provider.requests.length;
+
+		await h.agent.prompt({ role: "user", content: AGENT_PROMPT, timestamp: Date.now() }).catch(() => undefined);
+		await h.s.waitForIdle();
+		expect(h.provider.requests).toHaveLength(from);
+
+		expectCarriesNone(await peerRun(h, "peer-after-agent-prompt"), [AGENT_PROMPT]);
+		await explicit(h.s, NEXT);
+		expect(occurrences(h.provider.requests.at(-1), AGENT_PROMPT)).toBe(1);
+	});
+
+	// Failure mode: a background job's result reaches a request that is refused, and stays in the provider history, so
+	// a peer's run sends it again; or the person's next request leaves it out or sends it twice.
+	it.each<{
+		name: string;
+		turns: (streaming: PromiseWithResolvers<void>, proceed: Promise<void>) => Turn[];
+		deliver: (
+			h: Harness,
+			streaming: PromiseWithResolvers<void>,
+			proceed: PromiseWithResolvers<void>,
+		) => Promise<void>;
+	}>([
+		{
+			name: "its own wake",
+			turns: () => [refuse, answer],
+			deliver: async h => {
+				void h.s.yieldQueue.enqueueWithReceipt(JOB_KIND, JOB_RESULT).catch(() => undefined);
+				await h.s.waitForIdle();
+			},
+		},
+		{
+			name: "a streaming peer run's next step",
+			turns: (streaming, proceed) => [streamThen(streaming, proceed, finishWithToolCall), refuse, answer],
+			deliver: async (h, streaming, proceed) => {
+				const peering = h.s.deliverIrcMessage(peerMessage("peer-streaming-before-job"));
+				await streaming.promise;
+				void h.s.yieldQueue.enqueueWithReceipt(JOB_KIND, JOB_RESULT).catch(() => undefined);
+				proceed.resolve();
+				await peering;
+				await h.s.waitForIdle();
+			},
+		},
+	])("keeps a job result a refused request took out of provider history when $name took it", async row => {
+		const streaming = Promise.withResolvers<void>();
+		const proceed = Promise.withResolvers<void>();
+		const h = startSession(row.turns(streaming, proceed.promise));
+		registerYieldKind(h.s, JOB_KIND, true);
+
+		await row.deliver(h, streaming, proceed);
+		expect(h.s.getLastAssistantMessage()).toMatchObject({ errorDispatchRefused: true });
+		expect(requestsCarrying(h.provider.requests, JOB_RESULT)).toBe(1);
+
+		expectCarriesNone(await peerRun(h, "peer-after-refused-job-result"), [JOB_RESULT]);
+		await explicit(h.s, NEXT);
+		expect(occurrences(h.provider.requests.at(-1), JOB_RESULT)).toBe(1);
+	});
+
+	const BACKGROUND_NOTE = "Background notice queued without a delivery receipt";
+
+	// Failure mode: an IRC wake takes a background notice queued without a receipt and then loses its race for the
+	// agent, and the notice is dropped for good, or later goes out twice.
+	it("sends a receiptless background notice once after the wake that took it loses its race for the agent", async () => {
+		const h = startSession([answer]);
+		h.s.yieldQueue.enqueue(MCP_KIND, BACKGROUND_NOTE);
+		vi.spyOn(h.agent, "prompt").mockImplementationOnce(async () => {
+			throw new AgentBusyError();
+		});
+
+		await h.s.deliverIrcMessage(peerMessage("peer-losing-the-race"));
+		await h.s.waitForIdle();
+
+		expect(requestsCarrying(h.provider.requests, BACKGROUND_NOTE)).toBe(1);
+		expect(JSON.stringify(h.s.messages).split(BACKGROUND_NOTE).length - 1).toBe(1);
+	});
+
+	// Failure mode: the idle flush loses its race for the agent, and a background notice queued without a receipt is
+	// dropped for good or sent twice; or one queued with a receipt is sent anyway instead of failing back to its sender.
+	it.each([
+		{ name: "without a receipt", receipt: false, sent: 1 },
+		{ name: "with a receipt", receipt: true, sent: 0 },
+	])("settles a background notice queued $name once the idle flush loses its race for the agent", async row => {
+		const h = startSession([answer]);
+		const lost = Promise.withResolvers<void>();
+		vi.spyOn(h.agent, "prompt").mockImplementationOnce(async () => {
+			lost.resolve();
+			throw new AgentBusyError();
+		});
+		const receipt = row.receipt
+			? h.s.yieldQueue.enqueueWithReceipt(MCP_KIND, BACKGROUND_NOTE).then(
+					() => "delivered",
+					(error: unknown) => error,
+				)
+			: undefined;
+		if (!row.receipt) h.s.yieldQueue.enqueue(MCP_KIND, BACKGROUND_NOTE);
+		await lost.promise;
+		await h.s.waitForIdle();
+		await peerRun(h, "peer-after-the-lost-idle-flush");
+
+		expect(h.provider.requests.filter(request => newInput(request).includes(BACKGROUND_NOTE))).toHaveLength(row.sent);
+		expect(JSON.stringify(h.s.messages).split(BACKGROUND_NOTE).length - 1).toBe(row.sent);
+		if (receipt) expect(await receipt).toBeInstanceOf(AgentBusyError);
+	});
+
+	const ASIDE_NOTE = "Notice an MCP server queued while the run worked";
+
+	// Failure mode: a refusal accepted between the run's aside drain and its next request drops the asides that drain
+	// took and never built, so the peer's message and the background notice are lost, or later sent twice.
+	it("puts back the asides a refused run drained but never built, each sent once later", async () => {
+		let refuseRun: ((error: unknown) => void) | undefined;
+		const setProvider = Agent.prototype.setAsideMessageProvider;
+		vi.spyOn(Agent.prototype, "setAsideMessageProvider").mockImplementation(function (this: Agent, provider) {
+			setProvider.call(
+				this,
+				provider &&
+					(async boundary => {
+						const asides = await provider(boundary);
+						if (boundary === "work") refuseRun?.(REFUSAL);
+						return asides;
+					}),
+			);
+		});
+		const streaming = Promise.withResolvers<void>();
+		const proceed = Promise.withResolvers<void>();
+		const h = startSession([streamThen(streaming, proceed.promise, finishWithToolCall), answer]);
+		// The run's own refusal callback, which a refusal accepted between its aside drain and their build goes through.
+		h.agent.addBeforeModelCallHook((_signal, _context, onRefusal) => {
+			refuseRun ??= onRefusal;
+		});
+		const running = h.s.prompt(FIRST, PERSON).catch(() => undefined);
+		await streaming.promise;
+		await h.s.deliverIrcMessage(peerMessage("peer-aside-during-work"));
+		h.s.yieldQueue.enqueue(MCP_KIND, ASIDE_NOTE);
+		proceed.resolve();
+		await running;
+		await h.s.waitForIdle();
+		await explicit(h.s, NEXT);
+
+		const later = h.provider.requests.slice(1);
+		expect(
+			[PEER_MESSAGE, ASIDE_NOTE].map(value => later.filter(request => newInput(request).includes(value)).length),
+		).toEqual([1, 1]);
+		expect(
+			[PEER_MESSAGE, ASIDE_NOTE].map(
+				value => h.s.messages.filter(message => JSON.stringify(message).includes(value)).length,
+			),
+		).toEqual([1, 1]);
+	});
+
+	const IDLE_ASIDE = "Aside an extension sent while the refused session sat idle";
+
+	// Failure mode: the person's prompt folds an aside sent without authority under a refusal into the transcript at its
+	// setup, so after that prompt's own refusal a peer's run or a side call sends the aside; or the person's next
+	// request leaves it out or sends it twice.
+	it("holds an idle aside a refused prompt's setup folds in until the person's next request carries it", async () => {
+		let nextRefused = false;
+		const refusesNext: Turn = (stream, call) => {
+			if (nextRefused || !newInput(call.context).includes(NEXT)) return answer(stream, call);
+			nextRefused = true;
+			refuse(stream, call);
+		};
+		const h = startSession([refuse, refusesNext]);
+		await refusedRun(h);
+		await h.s.sendUserMessage(IDLE_ASIDE, { deliverAs: "aside" });
+		await explicit(h.s, NEXT);
+		expect(nextRefused).toBe(true);
+		const from = h.provider.requests.length;
+
+		await peerRun(h, "peer-after-idle-aside");
+		await h.s.runEphemeralTurn({ promptText: SIDE_QUESTION, tools: false }).catch(() => undefined);
+		await h.s.waitForIdle();
+
+		expectCarriesNone([...h.provider.requests.slice(from), ...h.provider.sideRequests], [IDLE_ASIDE]);
+		await explicit(h.s, EXPLICIT);
+		expect(occurrences(h.provider.requests.at(-1), IDLE_ASIDE)).toBe(1);
+	});
+
+	const ADVISOR_CARD = "Concern an advisor queued after the refusal";
+
+	// Failure mode: a user interrupt records a queued advisor card without authority under a refusal into provider
+	// history, so a peer's run sends it; or the person's next request leaves it out or sends it twice.
+	it("keeps an advisor card a user interrupt records under a hold out of provider history until the next request", async () => {
+		const h = startSession([refuse, answer]);
+		await refusedRun(h);
+		h.agent.followUp({
+			role: "custom",
+			customType: "advisor",
+			content: ADVISOR_CARD,
+			display: true,
+			attribution: "agent",
+			timestamp: Date.now(),
+		});
+		await h.s.abort({ reason: USER_INTERRUPT_LABEL });
+		await h.s.waitForIdle();
+		expect(JSON.stringify(h.s.messages).split(ADVISOR_CARD).length - 1).toBe(1);
+		const from = h.provider.requests.length;
+
+		await peerRun(h, "peer-after-advisor-card");
+		await h.s.runEphemeralTurn({ promptText: SIDE_QUESTION, tools: false }).catch(() => undefined);
+		await h.s.waitForIdle();
+
+		expectCarriesNone([...h.provider.requests.slice(from), ...h.provider.sideRequests], [ADVISOR_CARD]);
+		await explicit(h.s, NEXT);
+		expect(occurrences(h.provider.requests.at(-1), ADVISOR_CARD)).toBe(1);
+	});
+
+	const USER_WAKE = "Message the person wrote that an extension sent to wake the session";
+
+	// Failure mode: a user-authored wake whose own preparation the provider refuses is recorded as sent, so a peer's run
+	// or a side call sends it; or the person's next request leaves it out or sends it twice.
+	it("holds a user-authored wake refused in its own preparation until the person's next request carries it", async () => {
+		const h = startSession([answer]);
+		vi.spyOn(SessionMemory.prototype, "ensurePublishedMemory").mockImplementationOnce(
+			async (_signal, _prompt, onRefusal) => {
+				onRefusal?.(REFUSAL);
+				throw REFUSAL;
+			},
+		);
+		await h.s
+			.sendCustomMessage(
+				{ customType: "user-wake", content: USER_WAKE, display: true, attribution: "user" },
+				{ triggerTurn: true },
+			)
+			.catch(() => undefined);
+		await h.s.waitForIdle();
+		expect(h.provider.requests).toHaveLength(0);
+
+		expectCarriesNone(await peerRun(h, "peer-after-refused-wake"), [USER_WAKE]);
+		await h.s.runEphemeralTurn({ promptText: SIDE_QUESTION, tools: false }).catch(() => undefined);
+		await h.s.waitForIdle();
+		expectCarriesNone(h.provider.sideRequests, [USER_WAKE]);
+		await explicit(h.s, NEXT);
+		expect(occurrences(h.provider.requests.at(-1), USER_WAKE)).toBe(1);
+	});
+
+	// Failure mode: the session's title is generated from context that includes the person's refused prompt, so the
+	// title names work the provider never accepted.
+	it("leaves a refused prompt out of the context a title is generated from", async () => {
+		const h = startSession([answer, refuse, answer]);
+		await explicit(h.s, EARLIER);
+		await refusedRun(h);
+		const generate = vi.spyOn(h.s, "generateTitle").mockResolvedValue("Earlier work");
+
+		await h.s.renameTitle();
+
+		const context = String(generate.mock.calls[0]?.[0]);
+		expect({ earlier: context.includes(EARLIER), refused: context.includes(FIRST) }).toEqual({
+			earlier: true,
+			refused: false,
+		});
+	});
+
+	// Failure mode: the person removes their refused follow-up from the queue, and it comes back: a later request, or the
+	// transcript, still holds the input the person took back.
+	it("keeps a refused follow-up the person removed out of every later request and the transcript", async () => {
+		const h = startSession([answer, refuse, answer]);
+		await explicit(h.s, EARLIER);
+		await h.s.followUp(EXPLICIT, undefined, PERSON);
+		await h.s.waitForIdle();
+		const from = h.provider.requests.length;
+
+		expect(h.s.removeQueuedMessage(EXPLICIT, "followUp")).toBe(true);
+		await peerRun(h, "peer-after-removed-follow-up");
+		await explicit(h.s, NEXT);
+
+		expectCarriesNone(h.provider.requests.slice(from), [EXPLICIT]);
+		expect(JSON.stringify(h.s.messages).includes(EXPLICIT)).toBe(false);
+	});
+
+	const AFTER_HOLD = "User text an extension sent once the hold ended";
+
+	// Failure mode: the held input the person's next request would carry is withdrawn while that request claims the
+	// agent; the request goes out and is accepted, but the hold still stands, so later automatic input never goes out,
+	// or the withdrawn input is sent anyway.
+	it("ends the hold at the person's next request when the held input it would carry is withdrawn during its claim", async () => {
+		const h = startSession([answer, refuse, answer]);
+		await explicit(h.s, EARLIER);
+		await refusedRun(h);
+		await h.s.sendUserMessage(HELD_USER_TEXT);
+		await h.s.waitForIdle();
+		let withdrawn = false;
+		h.agent.addBeforeQueuedMessageDequeueHook(async () => {
+			if (withdrawn) return;
+			withdrawn =
+				h.s.removeQueuedMessage(HELD_USER_TEXT, "followUp") || h.s.removeQueuedMessage(HELD_USER_TEXT, "steering");
+		});
+		const from = h.provider.requests.length;
+		await explicit(h.s, NEXT);
+
+		expect({ withdrawn, carried: requestsCarrying(h.provider.requests.slice(from), HELD_USER_TEXT) }).toEqual({
+			withdrawn: true,
+			carried: 0,
+		});
+		const after = h.provider.requests.length;
+		await h.s.sendUserMessage(AFTER_HOLD);
+		await h.s.waitForIdle();
+		expect(requestsCarrying(h.provider.requests.slice(after), AFTER_HOLD)).toBe(1);
+	});
+
+	// Failure mode: a retry whose claim ends without a request keeps its authority, so the next run of the session's own
+	// input sends what the refusal held.
+	it.each<{ name: string; spend: (h: Harness) => Promise<void> }>([
+		{
+			name: "an abort stops it before its run writes a request",
+			spend: async h => {
+				const setup = gateContinueSetup();
+				expect(await h.s.retry()).toBe(true);
+				await setup.reached;
+				const aborting = h.s.abort();
+				setup.release();
+				await aborting;
+			},
+		},
+		{
+			name: "a before-model stop gate ends its run",
+			spend: async h => {
+				const disarm = h.agent.addBeforeModelCall(() => ({ stop: true, reason: "no request" }));
+				expect(await h.s.retry()).toBe(true);
+				await h.s.waitForIdle();
+				disarm();
+			},
+		},
+	])("spends a retry when $name", async row => {
+		const h = startSession([refuse, answer]);
+		await refusedRun(h);
+		await holdInput(h.s, false);
+		const from = h.provider.requests.length;
+
+		await row.spend(h);
+		await h.s.waitForIdle();
+		expect(h.provider.requests).toHaveLength(from);
+		await h.s.sendUserMessage(OWN_FOLLOW_UP, { origin: "outside", deliverAs: "followUp" });
+		await h.s.waitForIdle();
+
+		const own = h.provider.requests.slice(from);
+		expect(requestsCarrying(own, OWN_FOLLOW_UP)).toBeGreaterThan(0);
+		expectCarriesNone(own, [HELD_USER_TEXT, MCP_MARKER]);
+		await explicit(h.s, NEXT);
+		expect(behind(h.provider.requests.at(-1), NEXT, [HELD_USER_TEXT, MCP_MARKER]).counts).toEqual([1, 1, 1]);
+	});
+
+	// Failure mode: a disposed session sends what was admitted before the disposal (a pending retry, the held input, a
+	// queued follow-up or the old history) or refuses the person's new prompt, which owns its own request.
+	it("sends a prompt after dispose as a new owner, with nothing admitted before the disposal", async () => {
+		const h = startSession([refuse, answer]);
+		await refusedRun(h);
+		await holdInput(h.s, false);
+		const setup = gateContinueSetup();
+		expect(await h.s.retry()).toBe(true);
+		await setup.reached;
+		await h.s.followUp(EXPLICIT, undefined, PERSON);
+		const from = h.provider.requests.length;
+
+		await h.s.dispose();
+		setup.release();
+		await setup.settled;
+		await originalSchedulerWait(0);
+		await h.agent.waitForIdle();
+		await h.s.prompt(NEXT, PERSON).catch(() => undefined);
+		await h.s.waitForIdle();
+
+		const sent = h.provider.requests.slice(from);
+		expect(sent.map(request => newInput(request).includes(NEXT))).toEqual([true]);
+		expectCarriesNone(sent, [FIRST, HELD_USER_TEXT, MCP_MARKER, EXPLICIT]);
+	});
+
+	/** A peer's response that takes the person's steer live and holds the claim without settling it. */
+	const claimsAndWaits =
+		(ready: PromiseWithResolvers<void>, claimed: PromiseWithResolvers<LiveSteerClaim>): Turn =>
+		async (stream, { options }) => {
+			stream.push({ type: "start", partial: text("") });
+			const live = options?.liveSteering;
+			const signal = options?.signal;
+			if (!live || !signal) throw new Error("live steering was not offered");
+			signal.addEventListener(
+				"abort",
+				() => stream.push({ type: "error", reason: "aborted", error: text("", "aborted") }),
+				{ once: true },
+			);
+			ready.resolve();
+			await live.wait(signal);
+			const claim = await live.claim(signal);
+			if (!claim) throw new Error("the steer was not claimed");
+			claimed.resolve(claim);
+		};
+
+	// Failure mode: the provider accepts the person's live steer after the person aborted the run that claimed it, and
+	// that late acceptance counts: the steer is recorded twice, or marked sent and never sent again.
+	it("counts no live acceptance the provider reports after the person aborted its run", async () => {
+		const ready = Promise.withResolvers<void>();
+		const claimed = Promise.withResolvers<LiveSteerClaim>();
+		const h = startSession([answer, claimsAndWaits(ready, claimed), answer]);
+		await explicit(h.s, FIRST);
+		void h.s.deliverIrcMessage(peerMessage("peer-whose-run-is-aborted"));
+		await ready.promise;
+		await h.s.steer(EXPLICIT, undefined, PERSON);
+		const claim = await claimed.promise;
+
+		await h.s.abort();
+		claim.accept();
+		await h.s.waitForIdle();
+		await explicit(h.s, NEXT);
+
+		expect(JSON.stringify(h.s.messages).split(EXPLICIT).length - 1).toBe(1);
+		expect(occurrences(h.provider.requests.at(-1), EXPLICIT)).toBe(1);
+	});
+
+	// Failure mode: the provider accepts the person's live steer after a new session or a switch discarded the run that
+	// claimed it, and that late acceptance counts: the steer, or the discarded transcript, reaches the new transcript.
+	it.each<{ name: string; reset: (s: AgentSession) => Promise<unknown> }>([
+		{ name: "a new session", reset: s => s.newSession() },
+		{ name: "a switch to another session", reset: async s => s.switchSession(await targetSessionFile()) },
+	])("counts no live acceptance the provider reports after $name", async row => {
+		const ready = Promise.withResolvers<void>();
+		const claimed = Promise.withResolvers<LiveSteerClaim>();
+		const h = startSession([answer, claimsAndWaits(ready, claimed), answer], { sessionManager: "persisted" });
+		await explicit(h.s, EARLIER);
+		void h.s.deliverIrcMessage(peerMessage("peer-whose-transcript-is-reset"));
+		await ready.promise;
+		await h.s.steer(EXPLICIT, undefined, PERSON);
+		const claim = await claimed.promise;
+
+		await row.reset(h.s);
+		const from = h.provider.requests.length;
+		claim.accept();
+		await h.s.waitForIdle();
+		await explicit(h.s, NEXT);
+
+		expectCarriesNone(h.provider.requests.slice(from), [EARLIER, PEER_MESSAGE, EXPLICIT]);
+		expectOutOfTranscript(h.s, [EARLIER, PEER_MESSAGE, EXPLICIT]);
+	});
+
+	const LATE_REPLY = "Reply the provider started only after the reset";
+
+	// Failure mode: a branch or tree navigation while the person's follow-up waits for its provider start leaves that
+	// request open; once the provider starts it, the reply and what the request carried land in the new transcript, the
+	// old run sends the discarded transcript again, or the follow-up the reset kept never goes out again.
+	it.each<{ name: string; reset: (s: AgentSession) => Promise<unknown> }>([
+		{ name: "a branch from an earlier prompt", reset: s => s.branch(userEntryId(s, EARLIER)) },
+		{ name: "a tree navigation to an earlier prompt", reset: s => s.navigateTree(userEntryId(s, EARLIER), {}) },
+	])("counts nothing for a request whose provider starts only after $name", async row => {
+		const written = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const startsLate: Turn = async stream => {
+			written.resolve();
+			await release.promise;
+			const message = text(LATE_REPLY);
+			stream.push({ type: "start", partial: message });
+			stream.push({ type: "done", reason: "stop", message });
+		};
+		const h = startSession([answer, refuse, startsLate, answer], { sessionManager: "persisted" });
+		await explicit(h.s, EARLIER);
+		await refusedRun(h);
+		await holdInput(h.s, false);
+		await h.s.followUp(EXPLICIT, undefined, PERSON);
+		await written.promise;
+
+		await row.reset(h.s);
+		const from = h.provider.requests.length;
+		release.resolve();
+		await h.s.waitForIdle();
+		await explicit(h.s, NEXT);
+
+		const sent = h.provider.requests.slice(from);
+		expectCarriesNone(sent, [LATE_REPLY, EARLIER, FIRST]);
+		const transcript = JSON.stringify(h.s.messages);
+		expect([LATE_REPLY, EXPLICIT].map(value => transcript.split(value).length - 1)).toEqual([0, 1]);
+		expect(sent.some(request => newInput(request).includes(EXPLICIT))).toBe(true);
+	});
+
+	const HARMONY_LEAK = "<|channel|>analysis ";
+	const RETRY_REPLY = "Reply to the request the run sent again";
+
+	// Failure mode: a branch while a response streams leaves its run open, and the run's Harmony retry sends the
+	// discarded transcript to the provider again and records what comes back in the new transcript.
+	it("sends nothing from the discarded transcript when a run's Harmony retry follows a branch", async () => {
+		const started = Promise.withResolvers<void>();
+		const leakNow = Promise.withResolvers<void>();
+		const leaks: Turn = async stream => {
+			stream.push({ type: "start", partial: text("") });
+			started.resolve();
+			await leakNow.promise;
+			stream.push({ type: "text_delta", contentIndex: 0, delta: HARMONY_LEAK, partial: text(HARMONY_LEAK) });
+			stream.push({ type: "done", reason: "stop", message: text(`${HARMONY_LEAK}more`) });
+		};
+		const retried: Turn = stream => {
+			const message = text(RETRY_REPLY);
+			stream.push({ type: "start", partial: message });
+			stream.push({ type: "done", reason: "stop", message });
+		};
+		const h = startSession([answer, leaks, retried], {
+			sessionManager: "persisted",
+			model: getBundledModel("openai-codex", "gpt-5.6-sol")!,
+		});
+		await explicit(h.s, EARLIER);
+		const prompting = h.s.prompt(FIRST, PERSON);
+		await started.promise;
+
+		await h.s.branch(userEntryId(h.s, EARLIER));
+		const from = h.provider.requests.length;
+		leakNow.resolve();
+		await prompting.catch(() => undefined);
+		await h.s.waitForIdle();
+
+		expectCarriesNone(h.provider.requests.slice(from), [EARLIER]);
+		const transcript = JSON.stringify(h.s.messages);
+		expect({ leak: transcript.includes(HARMONY_LEAK.trim()), retry: transcript.includes(RETRY_REPLY) }).toEqual({
+			leak: false,
+			retry: false,
+		});
+	});
+
+	const LATE_TEXT = "User text an extension sent while the request waited at the hold gate";
+	const LATE_MCP = "Notice an MCP server queued while the request waited at the hold gate";
+
+	// Failure mode: the provider receives other held input, or the same input in another order, than the session's hold
+	// gate permitted for the request: input that arrives while the request waits at that gate joins it afterwards, or
+	// one held item takes the place of another.
+	it("sends the provider exactly the held input the session's hold gate permitted", async () => {
+		const reached = Promise.withResolvers<void>();
+		const proceed = Promise.withResolvers<void>();
+		const h = startSession([refuse, answer, answer]);
+		let armed = true;
+		let permitted: string | undefined;
+		const addGate = h.agent.addBeforeModelCall.bind(h.agent);
+		vi.spyOn(h.agent, "addBeforeModelCall").mockImplementation(gate =>
+			addGate(async (context, signal) => {
+				const watched = armed && serialized(context).includes(NEXT);
+				if (watched) {
+					armed = false;
+					reached.resolve();
+					await proceed.promise;
+				}
+				const result = await gate(context, signal);
+				if (watched) permitted = serialized(context);
+				return result;
+			}),
+		);
+		await refusedRun(h);
+		await holdInput(h.s, false);
+		const prompting = h.s.prompt(NEXT, PERSON);
+		expect(await Promise.race([reached.promise.then(() => true), prompting.then(() => false)])).toBe(true);
+
+		const sending = h.s.sendUserMessage(LATE_TEXT);
+		h.s.yieldQueue.enqueue(MCP_KIND, LATE_MCP);
+		await originalSchedulerWait(0);
+		proceed.resolve();
+		await prompting;
+		await sending;
+		await h.s.waitForIdle();
+
+		const markers = [NEXT, HELD_USER_TEXT, MCP_MARKER, LATE_TEXT, LATE_MCP];
+		const inOrder = (sent: string) =>
+			markers.filter(value => sent.includes(value)).sort((a, b) => sent.indexOf(a) - sent.indexOf(b));
+		const own = firstCarrying(h, NEXT);
+		expect(inOrder(serialized(own))).toEqual(inOrder(permitted ?? ""));
+		expect(behind(own, NEXT, [HELD_USER_TEXT, MCP_MARKER])).toEqual({ counts: [1, 1, 1], behind: true });
+		expectCarriesNone(own ? [own] : [], [LATE_TEXT, LATE_MCP]);
+		await explicit(h.s, EXPLICIT);
+		expect(behind(h.provider.requests.at(-1), EXPLICIT, [LATE_TEXT, LATE_MCP]).counts).toEqual([1, 1, 1]);
+	});
+});
+
+describe("pending notices", () => {
+	const ROSTER_NOTICE = "Now available: bash.";
+	const MCP_INSTRUCTIONS = "Read the docs server's index before searching it";
+	/** The notice's heading: unlike the instructions, which its details repeat, it occurs once per recorded notice. */
+	const MCP_NOTICE = "MCP server instructions changed.";
+	const MOUNT_NOTICE = "Tool command inventory changed.";
+
+	/** A session on a prefix-bound model, so a roster change waits as a pending notice instead of a prompt rebuild. */
+	function startRosterSession(turns: Turn[]): Harness {
+		const read: AgentTool = { ...probeTool, name: "read", label: "read", description: "read" };
+		const bash: AgentTool = { ...probeTool, name: "bash", label: "bash", description: "bash" };
+		return startSession(turns, {
+			model: createPrefixBindingModel(),
+			tools: [read],
+			config: {
+				toolRegistry: new Map([
+					[read.name, read],
+					[bash.name, bash],
+				]),
+				builtInToolNames: [read.name, bash.name],
+				rebuildSystemPrompt: async toolNames => ({ systemPrompt: [`tools:${toolNames.join(",")}`] }),
+			},
+		});
+	}
+
+	/** An MCP tool `mcp__docs_<tool>`, which a tool-command session mounts as a command route. */
+	function mcpTool(tool: string): CustomTool {
+		return {
+			...probeTool,
+			name: `mcp__docs_${tool}`,
+			label: `docs/${tool}`,
+			description: `${tool} docs`,
+			mcpServerName: "docs",
+			mcpToolName: tool,
+		} as CustomTool;
+	}
+
+	const SEARCH = mcpTool("search");
+	const FETCH = mcpTool("fetch");
+
+	/** A session whose MCP tools mount as tool commands, so a mount added mid-request waits as a pending notice. */
+	function startMountSession(turns: Turn[]): Harness {
+		const read: AgentTool = { ...probeTool, name: "read", label: "read", description: "read" };
+		const bash: AgentTool = { ...probeTool, name: "bash", label: "bash", description: "bash" };
+		const search = SEARCH as unknown as AgentTool;
+		const toolCommands: ToolCommandState = {
+			tools: new Map([
+				[read.name, read],
+				[bash.name, bash],
+				[search.name, search],
+			]),
+			mountedNames: new Set(),
+			builtInNames: new Set(["read", "write", "bash"]),
+			isActive: () => true,
+		};
+		return startSession(turns, {
+			tools: [read, bash, search],
+			config: {
+				toolRegistry: toolCommands.tools,
+				toolCommands,
+				builtInToolNames: [read.name, bash.name],
+				rebuildSystemPrompt: async toolNames => ({ systemPrompt: [`tools:${toolNames.join(",")}`] }),
+			},
+		});
+	}
+
+	const NOTICES: Array<{ notice: string; text: string; start: (turns: Turn[]) => Promise<Harness> }> = [
+		{
+			notice: "a tool roster notice",
+			text: ROSTER_NOTICE,
+			start: async turns => {
+				const h = startRosterSession(turns);
+				await h.s.setActiveToolPresentation(["read"], []);
+				await explicit(h.s, EARLIER);
+				await h.s.setActiveToolPresentation(["read", "bash"], []);
+				return h;
+			},
+		},
+		{
+			notice: "an MCP instructions notice",
+			text: MCP_NOTICE,
+			start: async turns => {
+				const instructions = new Map<string, string>();
+				const h = startSession(turns, { config: { getMcpServerInstructions: () => instructions } });
+				await explicit(h.s, EARLIER);
+				instructions.set("docs", MCP_INSTRUCTIONS);
+				return h;
+			},
+		},
+		{
+			notice: "a tool command mount notice",
+			text: MOUNT_NOTICE,
+			start: async ([first, ...rest]) => {
+				const started = Promise.withResolvers<void>();
+				const proceed = Promise.withResolvers<void>();
+				const h = startMountSession([streamThen(started, proceed.promise, first!), ...rest]);
+				const prompting = h.s.prompt(EARLIER, PERSON);
+				await started.promise;
+				await h.s.refreshMCPTools([SEARCH]);
+				await h.s.refreshMCPTools([SEARCH, FETCH]);
+				proceed.resolve();
+				await prompting;
+				await h.s.waitForIdle();
+				return h;
+			},
+		},
+	];
+
+	const ENDS: Array<{
+		end: string;
+		turn: (gate: SetupGate) => Turn;
+		settle: (h: Harness, gate: SetupGate) => Promise<void>;
+	}> = [
+		{ end: "a refusal", turn: () => refuse, settle: h => refusedRun(h) },
+		{
+			end: "an abort after the request is written",
+			turn: gate => writtenThenAborted(gate),
+			settle: async (h, gate) => {
+				const prompting = h.s.prompt(FIRST, PERSON).catch(() => undefined);
+				await gate.reached;
+				const aborting = h.s.abort();
+				gate.release();
+				await aborting;
+				await prompting;
+				await h.s.waitForIdle();
+			},
+		},
+	];
+
+	// Failure mode: a pending notice the person's prompt took is lost when that prompt's request ends unaccepted, is
+	// recorded although that request was never accepted, or goes out twice afterwards.
+	it.each(NOTICES.flatMap(notice => ENDS.map(end => ({ ...notice, ...end }))))(
+		"puts $notice back after $end and sends it once with the next request",
+		async row => {
+			const gate = hold();
+			const h = await row.start([answer, row.turn(gate), answer]);
+			await row.settle(h, gate);
+			const from = h.provider.requests.length;
+
+			expect({
+				carried: requestsCarrying(h.provider.requests, row.text),
+				recorded: JSON.stringify(h.s.messages).includes(row.text),
+			}).toEqual({ carried: 1, recorded: false });
+			await explicit(h.s, NEXT);
+
+			expect(requestsCarrying(h.provider.requests.slice(from), row.text)).toBe(1);
+			expect(newInput(h.provider.requests.at(-1)!).includes(row.text)).toBe(true);
+			expect(JSON.stringify(h.s.messages).split(row.text).length - 1).toBe(1);
+		},
+	);
+});
+
+describe("retry fallback restore", () => {
+	const fallback = useRetryFallbackHarness();
+
+	// Failure mode: dispose lets a parked fallback restore finish, so the closed session switches back to its primary
+	// model after it was disposed.
+	it.each<{ name: string; afterFailure: boolean; start: (session: AgentSession) => Promise<unknown> }>([
+		{
+			name: "a retry",
+			afterFailure: true,
+			start: async session => {
+				expect(await session.retry()).toBe(true);
+			},
+		},
+		{ name: "a continue after a failed turn", afterFailure: true, start: session => session.resume() },
+		{ name: "a continue after a finished turn", afterFailure: false, start: session => session.resume() },
+	])("switches no model back when dispose ends the fallback restore $name parked", async row => {
+		let primaryDown = true;
+		let fallbackFails = false;
+		const { session } = fallback.fallback({
+			chains: [MINI],
+			settings: { "retry.fallbackRevertPolicy": "cooldown-expiry" },
+			respond: model => {
+				if (sel(model) === SONNET) {
+					return primaryDown
+						? { throw: "rate limit exceeded retry-after-ms=200" }
+						: { content: [`served by ${model.id}`] };
+				}
+				return fallbackFails ? { throw: "unrecoverable model quirk" } : { content: [`served by ${model.id}`] };
+			},
+		});
+		let now = Date.now();
+		vi.spyOn(Date, "now").mockImplementation(() => now);
+		await fallbackTurn(session, "Fail over to the fallback");
+		if (row.afterFailure) {
+			fallbackFails = true;
+			await fallbackTurn(session, "Fail on the fallback, leaving a turn to retry");
+			fallbackFails = false;
+		}
+		expect(sel(session.model!)).toBe(MINI);
+		primaryDown = false;
+		now += 240;
+
+		const reached = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const restored = Promise.withResolvers<void>();
+		let signal: AbortSignal | undefined;
+		const restore = TurnRecovery.prototype.maybeRestoreRetryFallbackPrimary;
+		vi.spyOn(TurnRecovery.prototype, "maybeRestoreRetryFallbackPrimary").mockImplementationOnce(async function (
+			this: TurnRecovery,
+			...args
+		) {
+			signal = args[0];
+			reached.resolve();
+			const aborted = new Promise<void>(resolve =>
+				signal?.addEventListener("abort", () => resolve(), { once: true }),
+			);
+			await Promise.race([release.promise, aborted]);
+			try {
+				return await restore.apply(this, args);
+			} finally {
+				restored.resolve();
+			}
+		});
+		const starting = row.start(session);
+		starting.catch(error => reached.reject(error));
+		await reached.promise;
+
+		await session.dispose();
+		const abortedAtDispose = signal?.aborted === true;
+		release.resolve();
+		await restored.promise;
+		await starting.catch(() => undefined);
+
+		expect({ model: sel(session.model!), abortedAtDispose }).toEqual({ model: MINI, abortedAtDispose: true });
+	});
+});

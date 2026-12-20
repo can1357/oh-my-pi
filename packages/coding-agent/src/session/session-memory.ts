@@ -42,7 +42,7 @@ function memorySettingsValue(): Derived<Record<string, unknown>> {
 }
 
 /** The prompt's published memory state, never a candidate or a restorable generation history. */
-export interface ConversationTracking {
+interface ConversationTracking {
 	/** The memory generation the tracked state was read under; a later clear makes it stale. */
 	readonly publication: MemoryPublicationStamp;
 	readonly promotionSnapshot: string[] | undefined;
@@ -51,9 +51,9 @@ export interface ConversationTracking {
 }
 
 /** The prompt a request sends: the installed one (a per-turn override when one is active) or only the base. */
-export type MemoryRequestPrompt = "installed" | "base";
+type MemoryRequestPrompt = "installed" | "base";
 
-/** Capabilities borrowed from the owning AgentSession. */
+/** @internal Capabilities borrowed from the owning AgentSession; only AgentSession implements it. */
 export interface SessionMemoryHost {
 	agent: Agent;
 	settings: Settings;
@@ -196,6 +196,7 @@ export class SessionMemory {
 	 * Clear waits happen here, outside both lifecycle queues. A render gets one attempt, never a stale fallback.
 	 * A refusal is recorded through `onRefusal`, the refused request's record, before it is thrown; a cancelled wait
 	 * records nothing and throws its cancellation.
+	 * @internal Only AgentSession calls it.
 	 */
 	async ensurePublishedMemory(
 		signal?: AbortSignal,
@@ -223,6 +224,7 @@ export class SessionMemory {
 	 * Capture admission before reading an installed prompt, then reject clears during asynchronous request building.
 	 * Every refusal, the returned send-time check's included, is recorded through `onRefusal`, captured here, so a check
 	 * that runs late reports only to the request it admitted.
+	 * @internal Only AgentSession calls it.
 	 */
 	async prepareMemoryRequest(
 		signal?: AbortSignal,
@@ -266,7 +268,7 @@ export class SessionMemory {
 		this.#baseSystemPromptBeforeMemoryPromotion ??= prompt;
 	}
 
-	/** Capture all memory that a failed switch may restore, under the backend-independent clear fence. */
+	/** @internal Capture all memory that a failed switch may restore, under the backend-independent clear fence. */
 	conversationTracking(): ConversationTracking {
 		const hindsight = this.#host.getHindsightSessionState();
 		const mnemopi = this.#host.getMnemopiSessionState();
@@ -278,7 +280,7 @@ export class SessionMemory {
 		};
 	}
 
-	/** A concurrent clear wins without waiting for its deletion in the rollback catch. */
+	/** @internal A concurrent clear wins without waiting for its deletion in the rollback catch. */
 	restoreConversationTracking(tracking: ConversationTracking): boolean {
 		const kept = isPublishedMemoryCurrent(this.#host.memoryBackendSession(), tracking.publication);
 		this.#baseSystemPromptBeforeMemoryPromotion = kept ? tracking.promotionSnapshot : undefined;

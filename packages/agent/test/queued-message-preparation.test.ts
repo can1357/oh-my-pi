@@ -1,7 +1,8 @@
 import { describe, expect, it } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
 import { Agent, AgentBusyError, type AgentMessage, type AgentOptions, type AgentTool } from "@oh-my-pi/pi-agent-core";
-import { createMockModel, type MockModel } from "@oh-my-pi/pi-ai/providers/mock";
+import type { LiveSteering } from "@oh-my-pi/pi-ai";
+import { createMockModel, type MockHandler, type MockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { refusalRows } from "../../ai/test/helpers/refusing-admission";
 import {
 	createAssistantMessage,
@@ -334,6 +335,150 @@ describe("queued message preparation", () => {
 			expectDrained(agent, tracked.latest());
 		},
 	);
+
+	it.each(["accepted", "failed"] as const)(
+		"settles a fully replaced written request as %s without restoring its original",
+		async outcome => {
+			const entered = gate();
+			let firstRequest = true;
+			const mock = createMockModel({
+				handler: async () => {
+					if (firstRequest) {
+						firstRequest = false;
+						await entered.wait();
+						if (outcome === "failed") throw new Error("provider failed before acceptance");
+					}
+					return { content: ["done"] };
+				},
+			});
+			const agent = new Agent({
+				streamFn: mock.stream,
+				initialState: {
+					model: mock.model,
+					messages: [createAssistantMessage([{ type: "text", text: "ready" }])],
+				},
+			});
+			const original = user("written original replaced while provider starts");
+			const context = user("prepared context of replaced original");
+			const ended: AgentMessage[][] = [];
+			agent.subscribe(event => {
+				if (event.type === "agent_end") ended.push(event.messages);
+			});
+			agent.prepareQueuedMessages = () => ({ commit: () => [context] });
+			agent.steer(original);
+			const running = agent.continue(undefined, { queuedOnly: true });
+			try {
+				await entered.entered;
+				expect(mock.calls).toHaveLength(1);
+				expect(userTexts(mock.calls[0]!.context.messages)).toEqual([
+					"written original replaced while provider starts",
+					"prepared context of replaced original",
+				]);
+				agent.replaceQueues([], []);
+				expect(agent.peekDeliveringMessages()).toEqual([]);
+				expect(agent.peekUndeliveredQueuedMessages()).toEqual([]);
+				expect(agent.hasQueuedMessages()).toBe(false);
+				expect(agent.hasDeliverableQueuedMessages()).toBe(false);
+				expect(agent.withdrawUndeliveredQueuedMessages()).toEqual({ steering: [], followUp: [] });
+				entered.release();
+				await running;
+
+				expect(occurrences(agent, original)).toBe(outcome === "accepted" ? 1 : 0);
+				expect(occurrences(agent, context)).toBe(outcome === "accepted" ? 1 : 0);
+				expect(ended.flat().filter(message => message === original)).toHaveLength(outcome === "accepted" ? 1 : 0);
+				expect(agent.peekSteeringQueue()).toEqual([]);
+				expect(agent.peekFollowUpQueue()).toEqual([]);
+				agent.prepareQueuedMessages = undefined;
+				await agent.prompt("next legal request");
+				const next = userTexts(mock.calls.at(-1)!.context.messages);
+				expect(next.filter(value => value === "written original replaced while provider starts")).toHaveLength(
+					outcome === "accepted" ? 1 : 0,
+				);
+			} finally {
+				entered.release();
+				agent.abort();
+				await running;
+			}
+		},
+	);
+
+	it.each(["replaceQueue", "moveFollowUpsToSteering"] as const)(
+		"preserves committed follow-up custody when %s edits only pending input",
+		async edit => {
+			const { agent, mock } = readySetup();
+			const original = user("committed follow-up");
+			const pending = user("pending follow-up");
+			const reached = gate();
+			const detach = agent.addBeforeModelCallHook(reached.wait);
+			agent.followUp(original);
+			const running = agent.continue(undefined, { queuedOnly: true });
+			try {
+				await reached.entered;
+				agent.followUp(pending);
+				if (edit === "replaceQueue") agent.replaceQueue("followUp", [], "pending");
+				else agent.moveFollowUpsToSteering([], [pending], "pending");
+				expect(agent.peekDeliveringMessages("followUp")).toEqual([original]);
+				agent.abort();
+				reached.release();
+				await running;
+				detach();
+
+				expect(occurrences(agent, original)).toBe(0);
+				expect(agent.peekFollowUpQueue()).toEqual([original]);
+				expect(agent.peekSteeringQueue()).toEqual(edit === "replaceQueue" ? [] : [pending]);
+				await agent.continue(undefined, { queuedOnly: true });
+				expect(occurrences(agent, original)).toBe(1);
+				expect(occurrences(agent, pending)).toBe(edit === "replaceQueue" ? 0 : 1);
+				expect(
+					sent(mock)
+						.flat()
+						.filter(value => value === "committed follow-up"),
+				).toHaveLength(1);
+			} finally {
+				reached.release();
+				agent.abort();
+				await running;
+				detach();
+			}
+		},
+	);
+
+	it("cancels the stale claim during a pending-only edit without duplicating its surviving prefix", async () => {
+		const { agent, mock } = readySetup({ followUpMode: "all" });
+		const first = user("surviving claimed prefix");
+		const removed = user("removed claimed suffix");
+		const reached = gate();
+		let commits = 0;
+		agent.prepareQueuedMessages = async () => {
+			await reached.wait();
+			return {
+				commit: () => {
+					commits++;
+					return [];
+				},
+			};
+		};
+		agent.followUp(first);
+		agent.followUp(removed);
+		const running = agent.continue(undefined, { queuedOnly: true });
+		try {
+			await reached.entered;
+			agent.replaceQueue("followUp", [first], "pending");
+			reached.release();
+			await running;
+			expect(commits).toBe(0);
+			expect(mock.calls).toHaveLength(0);
+			agent.prepareQueuedMessages = undefined;
+			await agent.continue(undefined, { queuedOnly: true });
+			expect(sent(mock)).toEqual([["surviving claimed prefix"]]);
+			expect(occurrences(agent, first)).toBe(1);
+			expect(occurrences(agent, removed)).toBe(0);
+		} finally {
+			reached.release();
+			agent.abort();
+			await running;
+		}
+	});
 
 	it("restores an aborted idle claim ahead of new enqueues without committing stale context", async () => {
 		const { mock, agent } = setup({ followUpMode: "all" });
@@ -1190,5 +1335,178 @@ describe("queued input the host withholds", () => {
 		expect(occurrences(agent, steer)).toBe(1);
 		expect(occurrences(agent, notice)).toBe(1);
 		expect(agent.hasQueuedMessages()).toBe(false);
+	});
+
+	it.each(["standalone", "public with session custody", "session custody"] as const)(
+		"keeps refusal order and original generations through a rollback with %s",
+		async mode => {
+			const { mock, agent } = readySetup();
+			if (mode !== "standalone") {
+				agent.queuedMessageCustody = {
+					toSession: generation => generation + 60,
+					toAgent: generation => generation - 60,
+				};
+			}
+			const refusal = new Error("dequeue denied");
+			const detach = agent.addBeforeQueuedMessageDequeueHook(async (_signal, onRefusal) => {
+				onRefusal?.(refusal);
+				throw refusal;
+			});
+			const first = user("held by first refusal");
+			const second = user("held by second refusal");
+			agent.followUp(first);
+			await expect(agent.continue(undefined, { queuedOnly: true })).rejects.toBe(refusal);
+			expect(agent.refusalGeneration).toBe(1);
+			agent.followUp(second);
+			await expect(agent.continue(undefined, { queuedOnly: true })).rejects.toBe(refusal);
+			expect(agent.refusalGeneration).toBe(2);
+			detach();
+
+			const release = (generation: number) =>
+				mode === "session custody"
+					? agent.releaseSessionQueuedMessages(generation)
+					: agent.releaseWithheldQueuedMessages(generation);
+			const generation = mode === "session custody" ? 61 : 1;
+			expect(release(Number.NaN).size).toBe(0);
+			expect([...release(generation)]).toEqual([[first, generation]]);
+			const detachAbort = agent.addBeforeModelCallHook(() => {
+				agent.abort();
+				return undefined;
+			});
+			await agent.continue(undefined, { queuedOnly: true });
+			expect(mock.calls).toHaveLength(0);
+			detachAbort();
+			expect([...release(generation)]).toEqual([[first, generation]]);
+			await agent.continue(undefined, { queuedOnly: true });
+			expect(sent(mock)).toEqual([["held by first refusal"]]);
+			expect(agent.peekFollowUpQueue()).toEqual([second]);
+			expect([...release(generation + 1)]).toEqual([[second, generation + 1]]);
+			await agent.continue(undefined, { queuedOnly: true });
+			expect(sent(mock).at(-1)).toContain("held by second refusal");
+		},
+	);
+
+	// Failure mode: a release after the withheld input left the queues still starts a new release epoch, so a host's hold
+	// on queued delivery taken in the current epoch reads as owned by a newer release and is dropped.
+	it("starts no release epoch for a release that releases nothing", () => {
+		const { agent } = readySetup();
+		const notice = user("agent notice");
+		agent.followUp(notice);
+		agent.withholdQueuedMessages([notice]);
+		agent.replaceQueues([], []);
+		const epoch = agent.queuedMessageReleaseEpoch;
+
+		expect(agent.releaseWithheldQueuedMessages().size).toBe(0);
+		expect(agent.queuedMessageReleaseEpoch).toBe(epoch);
+	});
+});
+
+describe("queue order a request that was not accepted restores", () => {
+	/**
+	 * An agent whose first response runs `steer` against the live steering it was offered, then answers; its second
+	 * provider call plays `second`. `opened` resolves once the first response streams. `requests` records the user
+	 * texts of each model call as its before-model-call hooks see them.
+	 */
+	function liveSteeringAgent(
+		steer: (live: LiveSteering, signal: AbortSignal) => Promise<void>,
+		second: MockHandler = { content: ["answered"] },
+	) {
+		const opened = Promise.withResolvers<void>();
+		const mock = createMockModel({
+			responses: [
+				async (_context, options) => {
+					const live = options?.liveSteering;
+					const signal = options?.signal;
+					if (!live || !signal) throw new Error("live steering was not offered");
+					opened.resolve();
+					await steer(live, signal);
+					return { content: ["first"] };
+				},
+				second,
+			],
+			handler: { content: ["answered"] },
+		});
+		const agent = new Agent({ streamFn: mock.stream, initialState: { model: mock.model } });
+		const requests: string[][] = [];
+		agent.addBeforeModelCallHook((_signal, context) => {
+			requests.push(userTexts(context.messages));
+		});
+		return { agent, mock, requests, opened: opened.promise };
+	}
+
+	// Failure mode: the request that sends a deferred live steer and the steer queued after it ends before the provider
+	// accepts it, and the queue gets the two back swapped, so the next request sends the person's messages out of order.
+	it.each(["a before-model-call hook's refusal", "an abort after the request was written"])(
+		"restores a deferred live steer ahead of the steer queued after it when %s ends their request",
+		async ending => {
+			const deferred = gate();
+			const written = Promise.withResolvers<void>();
+			const { agent, requests, opened } = liveSteeringAgent(
+				async (live, signal) => {
+					await live.wait(signal);
+					(await live.claim(signal))?.reject();
+					await deferred.wait();
+				},
+				async (_context, options) => {
+					written.resolve();
+					const aborted = Promise.withResolvers<void>();
+					options?.signal?.addEventListener("abort", () => aborted.resolve());
+					await aborted.promise;
+					return { stopReason: "aborted", errorMessage: "aborted" };
+				},
+			);
+			const refused = ending === "a before-model-call hook's refusal";
+			if (refused) {
+				const refusal = new RangeError("usage denied");
+				agent.addBeforeModelCallHook((_signal, _context, onRefusal) => {
+					if (requests.length < 2) return;
+					onRefusal(refusal);
+					throw refusal;
+				});
+			}
+			const live = user("deferred live steer");
+			const queued = user("steer queued after it");
+			const running = agent.prompt("start");
+			await opened;
+			agent.steer(live);
+			await deferred.entered;
+			agent.steer(queued);
+			deferred.release();
+			if (!refused) {
+				await written.promise;
+				agent.abort();
+			}
+			await running;
+
+			expect(requests).toEqual([["start"], ["start", "deferred live steer", "steer queued after it"]]);
+			expect(refusedTurns(agent.state.messages)).toHaveLength(refused ? 1 : 0);
+			expect(agent.peekSteeringQueue()).toEqual([live, queued]);
+		},
+	);
+
+	// Failure mode: an abort stops the request that sends an accepted live steer and the held companion carried behind
+	// it before that request is written, and the queue gets the companion back behind the steer it was queued before.
+	it("restores a carried held companion ahead of the accepted live steer queued after it when an abort lands before their request is written", async () => {
+		const { agent, mock, requests, opened } = liveSteeringAgent(async (live, signal) => {
+			await live.wait(signal);
+			(await live.claim(signal))?.accept();
+		});
+		agent.addBeforeModelCallHook(() => {
+			if (requests.length === 2) agent.abort();
+		});
+		const companion = user("held companion");
+		const live = user("accepted live steer");
+		agent.steer(companion);
+		agent.withholdQueuedMessages([companion]);
+		const running = agent.prompt("start");
+		await opened;
+		// Released while the response streams, the companion joins no live frame: the live steer's next request carries it.
+		agent.releaseWithheldQueuedMessages();
+		agent.steer(live);
+		await running;
+
+		expect(requests).toEqual([["start"], ["start", "accepted live steer", "held companion"]]);
+		expect(mock.calls).toHaveLength(1);
+		expect(agent.peekSteeringQueue()).toEqual([companion, live]);
 	});
 });

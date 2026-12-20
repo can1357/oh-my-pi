@@ -109,7 +109,10 @@ export interface AdvisorRuntimeHost {
 	watchQuotaRecovery?(resume: () => void): () => void;
 	/** Stable identity for the live advisor model. Used to restore full transcript rendering after a model switch. */
 	getModelIdentity?(): string;
-	/** Whether a review would start a model call the primary's accepted refusal holds back; its batch waits queued. */
+	/**
+	 * @internal Whether a review would start a model call the primary's accepted refusal holds back; its batch waits
+	 * queued. Only AgentSession sets it.
+	 */
 	reviewHeld?(): boolean;
 	/** Called once the runtime finishes draining its review backlog (or
 	 *  hard-stops), so the host can repaint UI that reflects whether the

@@ -254,6 +254,23 @@ steering until the current turn completes.
 Hosts can use `setQueuedMessageGrouping((previous, next) => boolean)` to keep adjacent companion
 records and their prompt together in `one-at-a-time` mode. Without a grouping predicate, records
 remain separate. `replaceQueue("steering" | "followUp", messages)` replaces only the selected queue.
+Full queue replacement also discards input taken from that queue for an unaccepted
+request, but leaves live-steered input alone. A request already written to the
+provider can still be accepted; its input is then recorded once as sent. If it
+ends without acceptance, replaced input is neither recorded nor restored.
+
+### Lazy aside settlement
+
+`setAsideMessageProvider()` and `AgentLoopConfig.getAsideMessages` accept `AsideThunk`
+entries alongside ready messages. A thunk builds its message synchronously at the
+boundary, or returns `null` to omit it.
+
+When a refusal or an earlier thunk's error stops the boundary before a thunk is
+invoked, the loop calls that thunk's optional `[ASIDE_MESSAGE_DISCARD](error)` hook.
+A host that drained input from its own queue can use this hook to restore it.
+Once invoked, a thunk is not automatically given back, even if it throws.
+A returned message settles through the message's own `ASIDE_MESSAGE_COMMIT` or
+`ASIDE_MESSAGE_DISCARD` hook; the thunk's hook is not inherited by the message.
 
 ## Custom Message Types
 

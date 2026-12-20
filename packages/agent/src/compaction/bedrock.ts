@@ -1,6 +1,6 @@
 import { getProviderDefinition } from "@oh-my-pi/pi-ai/registry";
 import type { FetchImpl, Model } from "@oh-my-pi/pi-ai/types";
-import { transportFetch } from "@oh-my-pi/pi-ai/utils/transport-fetch";
+import { transportFetchWithRefusal } from "@oh-my-pi/pi-ai/utils/transport-fetch";
 
 export interface BedrockCompactionRequest {
 	model: Model;
@@ -34,7 +34,7 @@ export async function prepareBedrockCompactionRequest(
 	beforeDispatch?: () => void,
 	onDispatchRefusal?: (error: unknown) => void,
 ): Promise<BedrockCompactionRequest> {
-	const baseFetch = transportFetch(model, fetch, beforeDispatch, onDispatchRefusal);
+	const baseFetch = transportFetchWithRefusal(model, fetch, beforeDispatch, onDispatchRefusal);
 	const provider = getProviderDefinition(model.provider);
 	const providerModel = provider?.prepareModel?.(model) ?? model;
 	const prepared = provider?.prepareRequest?.(providerModel, { apiKey, fetch: baseFetch, signal }) ?? {

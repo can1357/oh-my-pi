@@ -9,7 +9,6 @@ import {
 	stream,
 	streamSimple,
 } from "@oh-my-pi/pi-ai";
-import * as streamModule from "@oh-my-pi/pi-ai/stream";
 import {
 	admitDispatch,
 	admittedFetch,
@@ -18,6 +17,7 @@ import {
 	lastDispatchOrigin,
 	rootDispatchOptions,
 	transportFetch,
+	transportFetchWithRefusal,
 } from "@oh-my-pi/pi-ai/utils/transport-fetch";
 import { createCodexTestToken, createSseTestModel } from "./helpers/tai5";
 import { chatSse } from "./helpers/tai12";
@@ -133,7 +133,12 @@ it("preserves the caller refusal when a refusal observer throws, without sending
 	const observe = () => {
 		throw new Error("observer failed");
 	};
-	const fetch = transportFetch(model, transportFetch(model, send, admit, observe), admit, observe);
+	const fetch = transportFetchWithRefusal(
+		model,
+		transportFetchWithRefusal(model, send, admit, observe),
+		admit,
+		observe,
+	);
 	const url = `${model.baseUrl}/chat/completions`;
 	const outcome = await fetch(url, { method: "POST", body: "WITHDRAWN MEMORY" }).catch(error => error);
 	expect(send).not.toHaveBeenCalled();
@@ -238,9 +243,9 @@ function nestedRootRequest(
 	const keptNotices: unknown[] = [];
 	const rootNotices: unknown[][] = Array.from({ length: depth }, () => []);
 	const retries: ProviderRetry[] = [];
-	const fetch = transportFetch(
+	const fetch = transportFetchWithRefusal(
 		model,
-		transportFetch(model, send, retained, error => {
+		transportFetchWithRefusal(model, send, retained, error => {
 			throwingNotices.push(error);
 			throw new Error("retained observer failed");
 		}),
@@ -549,7 +554,7 @@ it.each([
 	},
 );
 
-/** The APIs whose streams admit at the send, as `stream.ts` routes them (checked below). */
+/** The APIs whose streams admit at the send, as `stream.ts` routes them. */
 const SEND_ADMITTED_APIS = [
 	"anthropic-messages",
 	"openai-completions",
@@ -611,12 +616,6 @@ it.each(SEND_ADMITTED_APIS)(
 	},
 );
 
-// Failure mode: an API added to (or dropped from) the send-admitted set in `stream.ts` goes untested by the
-// per-API test above, whose list no longer matches the routing.
-it("lists exactly the APIs whose streams admit at the send", () => {
-	expect(streamModule.__sendAdmissionForTesting?.apis().toSorted()).toEqual([...SEND_ADMITTED_APIS].sort());
-});
-
 /** Where a request's transport keeps an observer an earlier pass stamped on it beside the admission it retained. */
 const KEPT_OBSERVER_COMPOSITIONS: readonly (readonly [string, boolean])[] = [
 	["beside the request's own admission", true],
@@ -640,7 +639,7 @@ it.each(KEPT_OBSERVER_COMPOSITIONS)(
 		const told: unknown[] = [];
 		const outcome = await stream(model, context, {
 			apiKey: TEST_KEY,
-			fetch: transportFetch(model, send, retained, error => kept.push(error)),
+			fetch: transportFetchWithRefusal(model, send, retained, error => kept.push(error)),
 			beforeDispatch: owned ? () => {} : undefined,
 			signal: controller.signal,
 			onDispatchRefusal: error => told.push(error),
@@ -700,7 +699,9 @@ it.each(
 		const outcome = await settleOutcome(
 			stream(model, context, {
 				apiKey: TEST_KEY,
-				fetch: transportFetch(model, send, refusingAdmission(refusal).beforeDispatch, error => kept.push(error)),
+				fetch: transportFetchWithRefusal(model, send, refusingAdmission(refusal).beforeDispatch, error =>
+					kept.push(error),
+				),
 				beforeDispatch: owned ? () => {} : undefined,
 				onDispatchRefusal: error => told.push(error),
 			}).result(),
@@ -725,12 +726,12 @@ it("tells every other owner a refusal the root accepted when one kept observer t
 	const refusal = new RangeError("publication withdrawn");
 	const second: unknown[] = [];
 	const told: unknown[] = [];
-	const throwing = transportFetch(model, send, refusingAdmission(refusal).beforeDispatch, () => {
+	const throwing = transportFetchWithRefusal(model, send, refusingAdmission(refusal).beforeDispatch, () => {
 		throw new Error("observer failed");
 	});
 	const outcome = await stream(model, context, {
 		apiKey: TEST_KEY,
-		fetch: transportFetch(model, throwing, undefined, error => second.push(error)),
+		fetch: transportFetchWithRefusal(model, throwing, undefined, error => second.push(error)),
 		onDispatchRefusal: error => told.push(error),
 	})
 		.result()
@@ -748,7 +749,7 @@ it("tells no observer of a genuine provider failure of an admitted send", async 
 	const told: unknown[] = [];
 	const result = await stream(model, context, {
 		apiKey: TEST_KEY,
-		fetch: transportFetch(
+		fetch: transportFetchWithRefusal(
 			model,
 			send,
 			() => {},
@@ -774,7 +775,9 @@ it("keeps a refusal the root accepted when the caller cancels right after it", a
 	const told: unknown[] = [];
 	const { root, options } = rootDispatchOptions(
 		{
-			fetch: transportFetch(model, send, refusingAdmission(refusal).beforeDispatch, error => kept.push(error)),
+			fetch: transportFetchWithRefusal(model, send, refusingAdmission(refusal).beforeDispatch, error =>
+				kept.push(error),
+			),
 			onDispatchRefusal: (error: unknown) => {
 				told.push(error);
 				controller.abort(cancellation);
@@ -874,13 +877,13 @@ describe("unprintable refusal observer failures", () => {
 			const refusal = new RangeError("request admission refused");
 			const send = mock(async () => chatSse());
 			const observed: unknown[][] = [[], [], []];
-			const throwing = transportFetch(model, send, refusingAdmission(refusal).beforeDispatch, error => {
+			const throwing = transportFetchWithRefusal(model, send, refusingAdmission(refusal).beforeDispatch, error => {
 				observed[0].push(error);
 				throw failure;
 			});
 			const { root, options } = rootDispatchOptions(
 				{
-					fetch: transportFetch(model, throwing, undefined, error => observed[1].push(error)),
+					fetch: transportFetchWithRefusal(model, throwing, undefined, error => observed[1].push(error)),
 					onDispatchRefusal: (error: unknown) => {
 						observed[2].push(error);
 						throw failure;

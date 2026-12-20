@@ -468,7 +468,7 @@ export interface AgentSessionConfig {
 	advisorContextPrompt?: string;
 	/** Memory backend developer instructions rendered for advisor sessions. */
 	advisorMemoryPrompt?: string;
-	/** Clear generation read before the SDK's first memory instruction read. */
+	/** @internal Clear generation read before the SDK's first memory instruction read; set by `createAgentSession`. */
 	memoryPublication?: MemoryPublicationStamp;
 	/** Advisors discovered from WATCHDOG.yml. */
 	advisorConfigs?: AdvisorConfig[];
@@ -543,7 +543,7 @@ export interface PromptOptions {
 	/** Where this input came from; unflagged input is automatic. See {@link InputOrigin}. */
 	origin?: InputOrigin;
 	/**
-	 * Internal: a turn the host sends on the session's own behalf (the task executor's assignment to its subagent, an
+	 * @internal A turn the host sends on the session's own behalf (the task executor's assignment to its subagent, an
 	 * omp compress round, a `/schedule` prompt its timer fires). After a refused run it starts a fresh run with its own
 	 * input only; it carries and releases nothing a refused request held back.
 	 */
@@ -792,7 +792,7 @@ export interface EphemeralTurnOptions {
 	 */
 	origin?: InputOrigin;
 	/**
-	 * Internal: a side turn that starts no turn and serves no held continuation (a session title, a subagent completion
+	 * @internal A side turn that starts no turn and serves no held continuation (a session title, a subagent completion
 	 * probe), so a refusal does not hold it. Extension bindings drop it.
 	 */
 	offPath?: boolean;

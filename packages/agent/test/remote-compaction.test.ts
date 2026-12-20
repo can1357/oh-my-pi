@@ -2207,6 +2207,25 @@ function compactedBranch(summary: string, preserveData: CompactionPreparation["p
 }
 
 describe("compact() remote compaction", () => {
+	// A withheld record must remain in the raw retained tail, not disappear into provider replacement history.
+	test.each(["v1", "v2", "codex-v2"])("compacts only before a protected retained tail (%s)", async protocol => {
+		const { model, preparation } = protocolCase(protocol, {
+			lastSummarizedEntryId: "last-before-held",
+			preserveRecentMessages: true,
+			recentMessages: [{ role: "user", content: "record waiting for explicit input", timestamp: 2 }],
+		});
+		const { fetch, requests } = recordFetch();
+
+		const result = await runCompact(preparation, model, { fetch });
+
+		expect(requests).toHaveLength(1);
+		const input = JSON.stringify(requests[0]?.body.input);
+		expect(input).toContain("long history");
+		expect(input).not.toContain("record waiting for explicit input");
+		expect(result.firstKeptEntryId).toBe("kept-1");
+		expect(result.providerReplayThroughEntryId).toBe("last-before-held");
+	});
+
 	test.each(["v1", "v2", "codex-v2"])(
 		"keeps caller admission refusal out of prefix and protocol fallback (%s)",
 		async protocol => {

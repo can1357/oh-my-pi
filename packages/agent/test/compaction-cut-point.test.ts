@@ -73,6 +73,29 @@ describe("findCutPoint backward scan boundaries", () => {
 		expect(preparation?.recentMessages).toHaveLength(2);
 	});
 
+	// Keeping a withheld record cannot depend on the token budget retaining it by chance.
+	test("keeps a protected custom entry and everything after it outside the summary", () => {
+		const old = assistantEntry("history before refusal");
+		const held = customMessageEntry("unaccepted custom prompt");
+		const reply = assistantEntry("refused");
+		const later = message(createUserMessage("newer automatic work"));
+		const entries = [old, held, reply, later];
+
+		const preparation = prepareCompaction(
+			entries,
+			{ ...DEFAULT_COMPACTION_SETTINGS, keepRecentTokens: 1 },
+			undefined,
+			tokenizer,
+			entry => entry.id === held.id,
+		);
+
+		expect(preparation?.firstKeptEntryId).toBe(held.id);
+		expect(preparation?.messagesToSummarize).toEqual([old.message]);
+		expect(preparation?.turnPrefixMessages).toEqual([]);
+		expect(preparation?.recentEntryIds).toEqual([held.id, reply.id, later.id]);
+		expect(preparation?.preserveRecentMessages).toBe(true);
+	});
+
 	describe("counts the reasoning the latest turn replays when its tool calls were abandoned", () => {
 		// The replay keeps the latest assistant turn byte-for-byte, so a turn
 		// whose tool calls ended on max_tokens still sends its 30,000 tokens of

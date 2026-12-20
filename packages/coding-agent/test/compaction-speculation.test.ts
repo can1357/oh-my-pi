@@ -113,6 +113,7 @@ describe("async speculative compaction", () => {
 			agent,
 			sessionManager,
 			settings: maintenanceSettings,
+			refusalInForce: () => false,
 			prepareMemoryRequest: async (signal?: AbortSignal) => () => signal?.throwIfAborted(),
 			modelRegistry,
 			extensionRunner: undefined,

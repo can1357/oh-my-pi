@@ -38,7 +38,7 @@ const STREAMING_EDIT_NOTICE_SOURCE = "streaming-edit";
 // because the Rust messages append the path and mode-specific suffixes.
 const NO_CHANGES_PREVIEW_PREFIX = "No changes would be made";
 
-/** Capabilities borrowed by the session's streaming and loop guards. */
+/** @internal Capabilities borrowed by the session's streaming and loop guards; only AgentSession implements it. */
 export interface StreamGuardsHost {
 	agent: Agent;
 	settings: Settings;

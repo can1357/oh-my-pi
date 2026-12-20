@@ -233,7 +233,9 @@ export class HindsightRetainQueue {
 	}
 }
 
-/** The outgoing transcript's recall, mental models and retention cache. No numeric generation is restored. */
+/**
+ * @internal The outgoing transcript's recall, mental models and retention cache. No numeric generation is restored.
+ */
 export interface HindsightConversationTracking {
 	readonly lastRetainedTurn: number;
 	readonly hasRecalledForFirstTurn: boolean;
@@ -351,6 +353,7 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 		this.#lastRetainedPrefixKey = "";
 	}
 
+	/** @internal The tracking a failed session switch restores ({@link restoreConversationTracking}). */
 	conversationTracking(): HindsightConversationTracking {
 		return {
 			lastRetainedTurn: this.lastRetainedTurn,
@@ -365,6 +368,7 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 		};
 	}
 
+	/** @internal Restores what {@link conversationTracking} captured. */
 	restoreConversationTracking(tracking: HindsightConversationTracking): void {
 		this.#recallGeneration++;
 		this.#mentalModelsLoadGeneration++;
