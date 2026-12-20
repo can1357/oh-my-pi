@@ -170,34 +170,26 @@ function renderUsageReports(
  * session exposes `fetchUsageReports`; otherwise falls back to the local
  * session-manager tallies.
  */
-export async function buildUsageReportText(runtime: SlashCommandRuntime): Promise<string> {
-	const sessionAiuLines = formatSessionAiuLines(runtime.session.getSessionStats().aiu);
-	const provider = runtime.session as SlashCommandRuntime["session"] & {
-		fetchUsageReports?: () => Promise<UsageReport[] | null>;
-		getUsageReportingModelSelectors?: (reports: readonly UsageReport[]) => string[];
-	};
-	if (provider.fetchUsageReports) {
-		const reports = await requestUsageReports({
-			settings: runtime.session.settings,
-			modelRegistry: runtime.session.modelRegistry,
-			fetchUsageReports: provider.fetchUsageReports.bind(provider),
-		});
-		const currentProvider = runtime.session.model?.provider;
+export async function buildUsageReportText({ session }: Pick<SlashCommandRuntime, "session">): Promise<string> {
+	const sessionAiuLines = formatSessionAiuLines(session.getSessionStats().aiu);
+	if (typeof session.fetchUsageReports === "function") {
+		const reports = await requestUsageReports(session);
+		const currentProvider = session.model?.provider;
 		const unavailable =
 			currentProvider === "google-ai-ultra" && !reports?.some(report => report.provider === currentProvider)
 				? `${providerDisplayName(currentProvider)}: ${usageUnavailable(currentProvider)}`
 				: undefined;
 		if (reports && reports.length > 0) {
 			const activeAccount = currentProvider
-				? runtime.session.modelRegistry.authStorage.oauth.identity(currentProvider, runtime.session.sessionId)
+				? session.modelRegistry.authStorage.oauth.identity(currentProvider, session.sessionId)
 				: undefined;
 			const displayReports = filterUsageReportsForDisplay(collapseSharedUsageReports(reports), {
-				showZeroUsageMeters: cfgDisplayShowZeroUsageMeters.get(runtime.session.settings),
+				showZeroUsageMeters: cfgDisplayShowZeroUsageMeters.get(session.settings),
 			});
 			const usageModelSelectors = resolveUsageModelSelectors(
-				displayReports,
-				runtime.session.settings,
-				next => provider.getUsageReportingModelSelectors?.(next) ?? [],
+				reports,
+				session.settings,
+				next => session.getUsageReportingModelSelectors?.(next) ?? [],
 			);
 			const report = renderUsageReports(
 				displayReports,
@@ -211,7 +203,7 @@ export async function buildUsageReportText(runtime: SlashCommandRuntime): Promis
 		if (unavailable) return unavailable;
 	}
 
-	const stats = runtime.session.sessionManager.getUsageStatistics();
+	const stats = session.sessionManager.getUsageStatistics();
 	const orchestrationTokens = stats.orchestrationInput + stats.orchestrationOutput + stats.orchestrationCacheRead;
 	return [
 		"Usage",

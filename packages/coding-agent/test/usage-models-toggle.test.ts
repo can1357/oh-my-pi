@@ -1,125 +1,115 @@
-/**
- * Coverage for the `display.showUsageModels` opt-out.
- *
- * The setting defaults to `true`, so `/usage` keeps listing every model mapped
- * to a provider's live usage data. Turning it off must drop the "Models with
- * usage data" heading and its indented selector lines, and change nothing else
- * in the report.
- *
- * Both `/usage` surfaces resolve the list through `resolveUsageModelSelectors`:
- * the fullscreen TUI dashboard (`selector-controller.showUsageDashboard`, whose
- * detail pane is `renderUsageReports`) and the ACP text builder in
- * `usage-report.ts`.
- */
-
-import { afterEach, beforeAll, describe, expect, it, vi } from "bun:test";
-import { stripVTControlCharacters } from "node:util";
+import { afterEach, beforeAll, describe, expect, it, spyOn, vi } from "bun:test";
 import type { UsageReport } from "@oh-my-pi/pi-ai";
-import { renderUsageReports } from "@oh-my-pi/pi-coding-agent/modes/controllers/command-controller";
-import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
-import { buildUsageReportText } from "@oh-my-pi/pi-coding-agent/slash-commands/helpers/usage-report";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { resolveUsageModelSelectors } from "@oh-my-pi/pi-coding-agent/utils/usage-display";
+import { SelectorController } from "@oh-my-pi/pi-coding-agent/modes/controllers/selector-controller";
+import { buildUsageReportText } from "@oh-my-pi/pi-coding-agent/slash-commands/helpers/usage-report";
+import * as activityClient from "@oh-my-pi/pi-coding-agent/stats/activity-client";
+import * as usageDashboard from "../src/ui/overlays/panels/usage-dashboard";
 import { initTheme } from "../src/ui/theme/service";
+import { createInteractiveModeContext } from "./helpers/interactive-mode-context";
+import { nativeShell } from "./helpers/native-shell";
+import { createTestSession, disposeTestSessions, sonnet } from "./helpers/t-agent-session-7";
 
-const SELECTORS = ["test-provider/gpt-5.6", "test-provider/claude-sonnet-4.6"];
-/** Fixed clock for the enabled/disabled byte comparison; 30s after usageReport().fetchedAt. */
-const FIXED_NOW = 1_700_000_030_000;
+const provider = "test-provider";
+const modelIds = ["alpha", "beta", "gamma", "idle"];
 
-function settingsDouble(showUsageModels: boolean): Settings {
-	return Settings.isolated({ display: { showUsageModels } });
-}
-
-function usageReport(): UsageReport {
-	return {
-		provider: "test-provider",
-		fetchedAt: 1_700_000_000_000,
-		limits: [
-			{
-				id: "daily",
-				label: "Daily",
-				scope: { provider: "test-provider", accountId: "acct-1" },
-				window: { id: "daily", label: "daily" },
-				amount: { used: 1, usedFraction: 0.1, unit: "requests" },
-				status: "ok",
-			},
-		],
-		metadata: { email: "user@example.test" },
-	};
-}
-
-async function buildAcpText(showUsageModels: boolean): Promise<string> {
-	return await buildUsageReportText({
-		session: {
-			settings: settingsDouble(showUsageModels),
-			model: undefined,
-			getSessionStats: () => ({}),
-			fetchUsageReports: async () => [usageReport()],
-			getUsageReportingModelSelectors: () => SELECTORS,
+function reports(second: string, extraUsed = 0): UsageReport[] {
+	return [
+		{
+			provider,
+			fetchedAt: 0,
+			limits: [
+				{ id: "base", label: "Base quota", scope: { provider }, amount: { usedFraction: 0.2, unit: "percent" } },
+				...["alpha", second].map(modelId => ({
+					id: modelId,
+					label: "Shared quota",
+					scope: { provider, modelId, sharedGroup: "daily" },
+					amount: { usedFraction: 0.1, unit: "percent" as const },
+				})),
+				{
+					id: "idle",
+					label: "Extra quota",
+					scope: { provider, modelId: "idle" },
+					amount: { usedFraction: extraUsed, unit: "percent" },
+				},
+			],
 		},
-	} as never);
+	];
 }
 
-/** The dashboard detail pane: same resolver call as `showUsageDashboard`. */
-async function buildTuiText(showUsageModels: boolean): Promise<string> {
-	const reports = [usageReport()];
-	const usageModelSelectors = resolveUsageModelSelectors(reports, settingsDouble(showUsageModels), () => SELECTORS);
-	return stripVTControlCharacters(
-		renderUsageReports(reports, currentTheme(), Date.now(), 120, undefined, usageModelSelectors),
-	);
+function usageSession(display: { showUsageModels?: boolean; showZeroUsageMeters?: boolean }) {
+	const settings = Settings.isolated({ display, "usage.refreshInterval": "off" });
+	const { session, modelRegistry } = createTestSession({ settings });
+	spyOn(modelRegistry, "getAvailable").mockReturnValue(modelIds.map(id => ({ ...sonnet(), provider, id })));
+	return session;
 }
 
 describe("display.showUsageModels", () => {
-	beforeAll(() => {
-		initTheme();
-	});
-
-	afterEach(() => {
+	beforeAll(() => initTheme());
+	afterEach(async () => {
 		vi.restoreAllMocks();
+		await disposeTestSessions();
 	});
 
-	for (const [label, build] of [
-		["ACP text", buildAcpText],
-		["TUI dashboard detail", buildTuiText],
-	] as const) {
-		it(`${label}: enabled lists every model mapped to live usage data`, async () => {
-			const text = await build(true);
-			expect(text).toContain("Models with usage data");
-			for (const selector of SELECTORS) expect(text).toContain(selector);
-		});
-
-		it(`${label}: disabled drops the block and nothing else`, async () => {
-			// Each build stamps the report header with its own Date.now(); freeze the
-			// clock so the two renders cannot differ on a coarse-duration rounding tick.
-			vi.spyOn(Date, "now").mockReturnValue(FIXED_NOW);
-			const enabled = await build(true);
-			const disabled = await build(false);
-
-			expect(disabled).not.toContain("Models with usage data");
-			for (const selector of SELECTORS) expect(disabled).not.toContain(selector);
-
-			// Everything the opt-out removed is exactly the heading plus one line per
-			// selector; the surrounding report survives line-for-line.
-			const removed = enabled
+	it("ACP lists both models for one shared quota and removes only the list on opt-out", async () => {
+		const build = (display: { showUsageModels?: boolean }) => {
+			const session = usageSession(display);
+			spyOn(session, "fetchUsageReports").mockResolvedValue(reports("beta"));
+			return buildUsageReportText({ session });
+		};
+		const enabled = await build({});
+		expect(enabled.match(/Shared quota/g)).toHaveLength(1);
+		expect(enabled).toContain("Models with usage data");
+		for (const id of ["alpha", "beta", "idle"]) expect(enabled).toContain(`${provider}/${id}`);
+		expect(enabled).not.toContain(`${provider}/gamma`);
+		const disabled = await build({ showUsageModels: false });
+		expect(disabled).toBe(
+			enabled
 				.split("\n")
-				.filter(line => line.includes("Models with usage data") || SELECTORS.some(s => line.includes(s)));
-			expect(removed).toHaveLength(SELECTORS.length + 1);
-			expect(
-				enabled
-					.split("\n")
-					.filter(line => !removed.includes(line))
-					.join("\n"),
-			).toBe(disabled);
+				.filter(line => !line.includes("Models with usage data") && !line.includes(`${provider}/`))
+				.join("\n"),
+		);
+	});
+
+	for (const [label, display] of [
+		["default settings", {}],
+		["models hidden", { showUsageModels: false }],
+		["zero meters hidden", { showZeroUsageMeters: false }],
+		["models and zero meters hidden", { showUsageModels: false, showZeroUsageMeters: false }],
+	] as const) {
+		it(`refreshes native and terminal Details with ${label}`, async () => {
+			const session = usageSession(display);
+			spyOn(session, "fetchUsageReports").mockResolvedValue(reports("gamma", 0.5));
+			const selectors = spyOn(session, "getUsageReportingModelSelectors");
+			const ctx = createInteractiveModeContext({ settings: session.settings, session });
+			await using ui = await nativeShell(ctx.shell);
+			spyOn(activityClient, "loadDailyActivity").mockResolvedValue(undefined);
+			const dashboards = spyOn(usageDashboard, "UsageDashboard");
+			new SelectorController(ctx).showUsageDashboard(reports("beta"));
+			ui.send({ ev: "select", sf: ui.sf, id: ui.node("tabs", "tabs").id, item: "detail" });
+			const { model } = dashboards.mock.calls[0]![0];
+			const refresh = spyOn(model, "refresh");
+			const showModels = !("showUsageModels" in display);
+
+			function checkDetails(current: string, absent: string, extraVisible: boolean) {
+				const native = JSON.stringify(ui.tree(ui.node("col", "detail").id));
+				for (const detail of [native, model.detailLines(120).join("\n")]) {
+					expect(detail.match(/Shared quota/g)).toHaveLength(1);
+					expect(detail.includes("Extra quota")).toBe(extraVisible);
+					expect(detail.includes("Models with usage data")).toBe(showModels);
+					for (const id of ["alpha", current, "idle"]) {
+						expect(detail.includes(`${provider}/${id}`)).toBe(showModels);
+					}
+					expect(detail).not.toContain(`${provider}/${absent}`);
+				}
+			}
+
+			checkDetails("beta", "gamma", !("showZeroUsageMeters" in display));
+			ui.click("button", "refresh");
+			expect(refresh).toHaveBeenCalledTimes(1);
+			await refresh.mock.results[0]!.value;
+			checkDetails("gamma", "beta", true);
+			if (!showModels) expect(selectors).not.toHaveBeenCalled();
 		});
 	}
-
-	it("skips the registry walk entirely when opted out", () => {
-		let walks = 0;
-		const selectors = resolveUsageModelSelectors([usageReport()], settingsDouble(false), () => {
-			walks++;
-			return SELECTORS;
-		});
-		expect(selectors).toEqual([]);
-		expect(walks).toBe(0);
-	});
 });

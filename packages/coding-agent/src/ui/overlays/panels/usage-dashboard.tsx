@@ -655,6 +655,10 @@ function DetailReport(props: { readonly model: UsageDashboardModel; readonly car
 	);
 	const unavailable = card.unavailableAccounts;
 	const facts: { k: TspText; v: TspText }[] = [];
+	const selectors = model.data.usageModelSelectors?.filter(selector => selector.startsWith(`${card.provider}/`));
+	if (selectors?.length) {
+		facts.push({ k: dim("Models with usage data"), v: sanitizeDisplayLine(selectors.join(", ")) });
+	}
 	const notes = [...new Set(reports.flatMap(report => report.notes ?? []))];
 	if (notes.length > 0)
 		facts.push({

@@ -1,9 +1,8 @@
-import { beforeAll, describe, expect, it, spyOn } from "bun:test";
+import { afterEach, beforeAll, describe, expect, it, spyOn, vi } from "bun:test";
 import { stripVTControlCharacters } from "node:util";
 import type { UsageLimit, UsageReport } from "@oh-my-pi/pi-ai";
 import { renderUsageReports } from "@oh-my-pi/pi-coding-agent/modes/controllers/command-controller";
 import { SelectorController } from "@oh-my-pi/pi-coding-agent/modes/controllers/selector-controller";
-import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import * as activityClient from "@oh-my-pi/pi-coding-agent/stats/activity-client";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -11,7 +10,9 @@ import { buildUsageReportText } from "@oh-my-pi/pi-coding-agent/slash-commands/h
 import { filterUsageReportsForDisplay } from "@oh-my-pi/pi-coding-agent/utils/usage-display";
 import { UsageDashboardModel } from "../src/ui/overlays/panels/usage-dashboard-model";
 import { initTheme } from "../src/ui/theme/service";
+import { createInteractiveModeContext } from "./helpers/interactive-mode-context";
 import { nativeShell } from "./helpers/native-shell";
+import { createTestSession, disposeTestSessions } from "./helpers/t-agent-session-7";
 
 function limit(id: string, label: string, usedFraction: number | undefined, scope: UsageLimit["scope"]): UsageLimit {
 	return {
@@ -44,20 +45,32 @@ function usageReports(): UsageReport[] {
 	];
 }
 
-function settingsDouble(showZeroUsageMeters: boolean): Settings {
-	return Settings.isolated({ display: { showZeroUsageMeters } });
+function exhaustedCap(): UsageReport[] {
+	const provider = "openai-codex";
+	return [
+		{
+			provider,
+			fetchedAt: 1_700_000_000_000,
+			limits: [
+				limit("primary", "Plan quota", 0, { provider }),
+				{
+					...limit("spend-cap", "Spend cap", 0, { provider, tier: "credits", shared: true }),
+					status: "exhausted",
+				},
+			],
+		},
+	];
 }
 
-async function buildAcpText(showZeroUsageMeters: boolean, reports = usageReports()): Promise<string> {
-	return await buildUsageReportText({
-		session: {
-			settings: settingsDouble(showZeroUsageMeters),
-			model: undefined,
-			getSessionStats: () => ({}),
-			fetchUsageReports: async () => reports,
-			getUsageReportingModelSelectors: () => [],
-		},
-	} as never);
+function usageSession(showZeroUsageMeters: boolean, reports: UsageReport[]) {
+	const settings = Settings.isolated({ display: { showZeroUsageMeters }, "usage.refreshInterval": "off" });
+	const { session } = createTestSession({ settings });
+	spyOn(session, "fetchUsageReports").mockResolvedValue(reports);
+	return session;
+}
+
+function buildAcpText(showZeroUsageMeters: boolean, reports = usageReports()): Promise<string> {
+	return buildUsageReportText({ session: usageSession(showZeroUsageMeters, reports) });
 }
 
 /** Mirrors `showUsageDashboard`: the detail view renders the filtered reports. */
@@ -68,6 +81,10 @@ function buildTuiText(showZeroUsageMeters: boolean, reports = usageReports()): s
 
 describe("display.showZeroUsageMeters", () => {
 	beforeAll(() => initTheme());
+	afterEach(async () => {
+		vi.restoreAllMocks();
+		await disposeTestSessions();
+	});
 
 	for (const [label, build] of [
 		["ACP text", buildAcpText],
@@ -90,6 +107,10 @@ describe("display.showZeroUsageMeters", () => {
 			expect(text).toContain("Unused tier");
 		});
 
+		it(`${label}: keeps an exhausted spend cap when Codex reports zero percent used`, async () => {
+			expect(await build(false, exhaustedCap())).toContain("Spend cap");
+		});
+
 		it(`${label}: disabled preserves a provider's sole scoped meter`, async () => {
 			const provider = "scoped-provider";
 			const reports: UsageReport[] = [
@@ -102,46 +123,23 @@ describe("display.showZeroUsageMeters", () => {
 			expect(await build(false, reports)).toContain("Only quota");
 		});
 	}
-	it("native dashboard detail filters zero meters on open and after refresh", async () => {
-		await using ui = await nativeShell();
-		const fresh = usageReports();
-		const provider = fresh[0]!.provider;
-		fresh[0]!.limits = [
-			limit("fresh-base", "Fresh base", 0.3, { provider }),
-			limit("fresh-zero", "Fresh unused", 0, { provider, modelId: "fresh-unused" }),
-			limit("fresh-active", "Fresh active", 0.4, { provider, modelId: "fresh-active" }),
-		];
-		const ctx = {
-			settings: settingsDouble(false),
-			session: {
-				settings: Settings.isolated(),
-				model: undefined,
-				modelRegistry: {
-					authStorage: { credentials: { snapshot: () => ({ credentials: [] }) } },
-				},
-				getUsageReportingModelSelectors: () => [],
-				fetchUsageReports: async () => fresh,
-			},
-			shell: ui.shell,
-		} as unknown as InteractiveModeContext;
-		const history = spyOn(activityClient, "loadDailyActivity").mockResolvedValue(undefined);
+
+	it("keeps an exhausted provider out of Untouched and filters unused meters after Refresh", async () => {
+		const session = usageSession(false, usageReports());
+		const ctx = createInteractiveModeContext({ settings: session.settings, session });
+		await using ui = await nativeShell(ctx.shell);
+		spyOn(activityClient, "loadDailyActivity").mockResolvedValue(undefined);
 		const refresh = spyOn(UsageDashboardModel.prototype, "refresh");
-		try {
-			new SelectorController(ctx).showUsageDashboard(usageReports());
-			ui.send({ ev: "select", sf: ui.sf, id: ui.node("tabs", "tabs").id, item: "detail" });
-			const initialLimits = JSON.stringify(ui.node("table", "limits").p.rows);
-			expect(initialLimits).toContain("Base quota");
-			expect(initialLimits).not.toContain("Unused model short");
-			expect(initialLimits).not.toContain("Unused tier");
-			ui.click("button", "refresh");
-			expect(refresh).toHaveBeenCalledTimes(1);
-			await refresh.mock.results[0]?.value;
-			const refreshedLimits = JSON.stringify(ui.node("table", "limits").p.rows);
-			expect(refreshedLimits).toContain("Fresh active");
-			expect(refreshedLimits).not.toContain("Fresh unused");
-		} finally {
-			refresh.mockRestore();
-			history.mockRestore();
-		}
+		new SelectorController(ctx).showUsageDashboard(exhaustedCap());
+		expect(JSON.stringify(ui.tree(ui.node("col", "overview").id))).toContain("Spend cap");
+		ui.send({ ev: "select", sf: ui.sf, id: ui.node("tabs", "tabs").id, item: "detail" });
+		expect(JSON.stringify(ui.node("table", "limits").p.rows)).toContain("Spend cap");
+		ui.click("button", "refresh");
+		await refresh.mock.results[0]?.value;
+		const refreshed = JSON.stringify(ui.node("table", "limits").p.rows);
+		expect(refreshed).toContain("Base quota");
+		expect(refreshed).toContain("Active model");
+		expect(refreshed).not.toContain("Unused model short");
+		expect(refreshed).not.toContain("Unused tier");
 	});
 });

@@ -39,7 +39,7 @@ export function filterUsageReportsForDisplay(reports: UsageReport[], options: Us
 			const key = meterKey(report, limit);
 			if (!key) continue;
 			const state = meters.get(key) ?? { allZero: true, supplemental: true };
-			state.allZero &&= resolveUsedFraction(limit) === 0;
+			state.allZero &&= limit.status !== "exhausted" && resolveUsedFraction(limit) === 0;
 			state.supplemental &&= hasBaseLimit;
 			meters.set(key, state);
 		}

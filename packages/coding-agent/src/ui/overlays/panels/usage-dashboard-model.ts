@@ -251,7 +251,9 @@ export function buildProviderCards(
 				missing.length === 0 &&
 				!resetCredits &&
 				daybreak.length === 0 &&
-				windows.every(window => window.fraction !== undefined && window.fraction < IDLE_FRACTION),
+				windows.every(
+					window => window.status !== "exhausted" && window.fraction !== undefined && window.fraction < IDLE_FRACTION,
+				),
 			resetCredits,
 			...(daybreak.length > 0 ? { daybreakAccounts: daybreak } : {}),
 		};
@@ -453,6 +455,7 @@ export type UsageView = "overview" | "detail";
 
 export interface UsageDashboardData {
 	readonly reports: UsageReport[];
+	readonly usageModelSelectors?: readonly string[];
 	readonly sessionAiu?: AiuTotals;
 	readonly unavailableAccounts?: readonly UnavailableUsageAccount[];
 }
@@ -502,6 +505,7 @@ export class UsageDashboardModel {
 	constructor(readonly options: UsageDashboardOptions) {
 		this.data = {
 			reports: options.reports,
+			usageModelSelectors: options.usageModelSelectors,
 			unavailableAccounts: options.unavailableAccounts,
 		};
 		this.#setData(this.data);
