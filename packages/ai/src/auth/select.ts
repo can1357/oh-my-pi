@@ -424,8 +424,9 @@ export class CredentialSelector {
 		selection: OAuthSelection,
 		usage: UsageReport | null,
 		tier: ServiceTierPreference,
+		credentialIndex: number,
 	): boolean | undefined {
-		if (this.#deps.blocks.isScopeBlocked(provider, providerKey, selection.index, tier.blockScope)) return false;
+		if (this.#deps.blocks.isScopeBlocked(provider, providerKey, credentialIndex, tier.blockScope)) return false;
 		const accountKey = oauthAccountKey(selection.credential);
 		const verdict = accountKey === undefined ? undefined : tier.accounts?.[accountKey];
 		return verdict ?? tier.gate?.(usage);
@@ -505,11 +506,13 @@ export class CredentialSelector {
 	async #knownOAuthSelectionUsage(
 		provider: string,
 		providerKey: string,
-		credentialId: number,
+		credentialIds: readonly number[],
 		selection: OAuthSelection,
 		blockScopes: string | readonly string[] | undefined,
 		options?: KnownUsageOptions,
 	): Promise<UsageRankingResult<OAuthCredential> | null> {
+		const credentialId = credentialIds[selection.index];
+		if (credentialId === undefined) return null;
 		const initialIndex = this.#credentialIndexById(provider, credentialId, selection.index);
 		if (initialIndex === -1) return null;
 		const blockedUntil = this.#deps.blocks.blockedUntil(provider, providerKey, initialIndex, blockScopes);
@@ -517,7 +520,9 @@ export class CredentialSelector {
 			return { selection, usage: null, usageChecked: false, blockedUntil };
 		}
 		const usage = await this.#deps.usage.known(provider, selection.credential, options);
-		if (blockedUntil === undefined) return { selection, usage, usageChecked: true, blockedUntil };
+		// The await can lift a healable block or record a new one, and the row may
+		// have moved. Re-read at the current position so a Fast wait and the usage
+		// gate see this account, not a neighbor or a block that is already gone.
 		const currentIndex = this.#credentialIndexById(provider, credentialId, initialIndex);
 		if (currentIndex === -1) return null;
 		return {
@@ -617,12 +622,11 @@ export class CredentialSelector {
 		const usageResults = await Promise.all(
 			args.order.map(idx => {
 				const selection = args.credentials[idx];
-				const credentialId = selection ? args.credentialIds[selection.index] : undefined;
-				return selection && credentialId !== undefined
+				return selection
 					? this.#knownOAuthSelectionUsage(
 							args.provider,
 							args.providerKey,
-							credentialId,
+							args.credentialIds,
 							selection,
 							args.blockScopes ?? args.blockScope,
 							args.options,
@@ -639,9 +643,11 @@ export class CredentialSelector {
 			let pending: number[] | undefined;
 			for (const [index, result] of usageResults.entries()) {
 				if (!result || result.blockedUntil !== undefined) continue;
-				const credentialId = args.credentialIds[result.selection.index];
-				if (credentialId === undefined) continue;
-				const currentIndex = this.#credentialIndexById(args.provider, credentialId, result.selection.index);
+				const currentIndex = this.#currentCredentialIndex(
+					args.provider,
+					args.credentialIds,
+					result.selection.index,
+				);
 				if (currentIndex === -1) continue;
 				const plan = planGate ? planGate(result.usage) : true;
 				if (plan === false) continue;
@@ -651,6 +657,7 @@ export class CredentialSelector {
 					result.selection,
 					result.usage,
 					tier,
+					currentIndex,
 				);
 				if (offers === false) continue;
 				if (this.#gateOnUsage(args, result, strategy, nowMs, currentIndex).blockedUntil !== undefined) continue;
@@ -665,15 +672,10 @@ export class CredentialSelector {
 				await Promise.all(
 					pending.map(async index => {
 						const selection = usageResults[index]!.selection;
-						const credentialId = args.credentialIds[selection.index];
-						if (credentialId === undefined) {
-							usageResults[index] = null;
-							return;
-						}
 						usageResults[index] = await this.#knownOAuthSelectionUsage(
 							args.provider,
 							args.providerKey,
-							credentialId,
+							args.credentialIds,
 							selection,
 							args.blockScopes ?? args.blockScope,
 							options,
@@ -687,9 +689,7 @@ export class CredentialSelector {
 			const result = usageResults[orderPos];
 			if (!result) continue;
 			const { selection, usage, usageChecked } = result;
-			const credentialId = args.credentialIds[selection.index];
-			if (credentialId === undefined) continue;
-			const currentIndex = this.#credentialIndexById(args.provider, credentialId, selection.index);
+			const currentIndex = this.#currentCredentialIndex(args.provider, args.credentialIds, selection.index);
 			if (currentIndex === -1) continue;
 			const { blockedUntil, primary, secondary } = this.#gateOnUsage(args, result, strategy, nowMs, currentIndex);
 			const blocked = blockedUntil !== undefined;
@@ -704,7 +704,7 @@ export class CredentialSelector {
 					? undefined
 					: Math.max(0, Math.min(1, reservePct / 100));
 			const serviceTierOffered = args.tier
-				? this.#offersServiceTier(args.provider, args.providerKey, selection, usage, args.tier)
+				? this.#offersServiceTier(args.provider, args.providerKey, selection, usage, args.tier, currentIndex)
 				: undefined;
 			ranked.push({
 				selection,
@@ -907,13 +907,15 @@ export class CredentialSelector {
 					.filter((selection): selection is { credential: OAuthCredential; index: number } => Boolean(selection))
 					.map((selection): OAuthCandidate => {
 						const usage = selection.index === sessionPreferredIndex ? (sessionPreferredUsage ?? null) : null;
+						const currentIndex = this.#currentCredentialIndex(provider, credentialIds, selection.index);
 						return {
 							selection,
 							usage,
 							usageChecked: selection.index === sessionPreferredIndex && sessionPreferredUsage !== undefined,
-							serviceTierOffered: tier
-								? this.#offersServiceTier(provider, providerKey, selection, usage, tier)
-								: undefined,
+							serviceTierOffered:
+								tier && currentIndex !== -1
+									? this.#offersServiceTier(provider, providerKey, selection, usage, tier, currentIndex)
+									: undefined,
 						};
 					});
 		// Keep the candidate object: preflight may rebind its positional index
@@ -931,10 +933,21 @@ export class CredentialSelector {
 			if (AIError.retriable(AIError.classify(error))) transientRefreshFailure = error;
 		};
 
+		// Ranking awaits usage reads before preflight rebinds `selection.index`.
+		// Remember the snapshot id so a block read finds the same account either way.
+		const selectionIds = new Map<OAuthSelection, number>();
+		for (const candidate of candidates) {
+			const credentialId = credentialIds[candidate.selection.index];
+			if (credentialId !== undefined) selectionIds.set(candidate.selection, credentialId);
+		}
+		const blockedNow = (selection: OAuthSelection): boolean => {
+			const credentialId = selectionIds.get(selection);
+			if (credentialId === undefined) return true;
+			const index = this.#credentialIndexById(provider, credentialId, selection.index);
+			return index === -1 || this.#deps.blocks.isBlocked(provider, providerKey, index, blockScopes);
+		};
 		const sessionPreferredCandidate = candidates.findIndex(
-			candidate =>
-				!this.#deps.blocks.isBlocked(provider, providerKey, candidate.selection.index, blockScopes) &&
-				candidate.selection.index === sessionPreferredIndex,
+			candidate => candidate.selection.index === sessionPreferredIndex && !blockedNow(candidate.selection),
 		);
 		const preferredCandidate = sessionPreferredCandidate === -1 ? undefined : candidates[sessionPreferredCandidate];
 		// A warm automatic pin normally wins. Four policies may evict it, each only
@@ -951,7 +964,7 @@ export class CredentialSelector {
 				candidate =>
 					candidate !== preferredCandidate &&
 					!(excludePreflightFailures && preflightFailures.has(candidate)) &&
-					!this.#deps.blocks.isBlocked(provider, providerKey, candidate.selection.index, blockScopes),
+					!blockedNow(candidate.selection),
 			);
 			const pinOffersTier = preferredCandidate.serviceTierOffered === true;
 			if (
@@ -966,10 +979,7 @@ export class CredentialSelector {
 				if (excludePreflightFailures && preflightFailures.has(candidate)) return false;
 				if (candidate.serviceTierOffered !== true) {
 					if (pinOffersTier) return false;
-				} else if (
-					!pinOffersTier &&
-					!this.#deps.blocks.isBlocked(provider, providerKey, candidate.selection.index, blockScopes)
-				) {
+				} else if (!pinOffersTier && !blockedNow(candidate.selection)) {
 					return true;
 				}
 				if (
@@ -983,7 +993,7 @@ export class CredentialSelector {
 					preferredCandidate.allowanceSpent === true &&
 					candidate.usage !== null &&
 					candidate.allowanceSpent === false &&
-					!this.#deps.blocks.isBlocked(provider, providerKey, candidate.selection.index, blockScopes)
+					!blockedNow(candidate.selection)
 				);
 			});
 		};
@@ -1284,6 +1294,12 @@ export class CredentialSelector {
 		return entries[savedIndex]?.id === credentialId
 			? savedIndex
 			: entries.findIndex(entry => entry.id === credentialId);
+	}
+
+	/** Current pool index of the snapshot row at `savedIndex`, or -1 when that account is gone. */
+	#currentCredentialIndex(provider: Provider, credentialIds: readonly number[], savedIndex: number): number {
+		const credentialId = credentialIds[savedIndex];
+		return credentialId === undefined ? -1 : this.#credentialIndexById(provider, credentialId, savedIndex);
 	}
 
 	async #prepareOAuthCredentialForRequest(

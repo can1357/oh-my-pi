@@ -6,7 +6,8 @@ import {
 	type StoredAuthCredential,
 } from "@oh-my-pi/pi-ai/auth-storage";
 import { ProviderHttpError } from "@oh-my-pi/pi-ai/error";
-import type { CredentialRankingStrategy, UsageLimit, UsageProvider, UsageReport } from "@oh-my-pi/pi-ai/usage";
+import { AUTH_BLOCK_SCOPE, serviceTierBlockScope } from "@oh-my-pi/pi-ai/auth/blocks";
+import type { UsageLimit, UsageProvider, UsageReport } from "@oh-my-pi/pi-ai/usage";
 import { claudeRankingStrategy, parseClaudeUsagePayload } from "@oh-my-pi/pi-ai/usage/claude";
 import { claudeResetClearedBlockScopes } from "@oh-my-pi/pi-ai/usage/claude-reset";
 
@@ -109,9 +110,7 @@ type HarnessOptions = {
 	blockedCredentialId?: number;
 	blockedUntilMs?: number;
 	seedBlock?: boolean;
-	rankingStrategy?: CredentialRankingStrategy;
 	restrictTo?: readonly string[];
-	onBlockRead?: () => void;
 	onUsage?: (accessToken: string | undefined) => void | Promise<void>;
 };
 
@@ -139,15 +138,6 @@ function makeHarness(report: UsageReport, blockScope = "tier:fable", options?: H
 		replaceAuthCredentials: async () => rows,
 		upsertAuthCredential: async () => rows,
 		async deleteAuthCredentials() {},
-		getCredentialBlockScopes: (credentialId: number, _providerKey: string) => {
-			options?.onBlockRead?.();
-			const scopes = new Map<string, number>();
-			const prefix = `${credentialId}:`;
-			for (const [key, blockedUntil] of blocks) {
-				if (key.startsWith(prefix)) scopes.set(key.slice(prefix.length), blockedUntil);
-			}
-			return scopes;
-		},
 		getCredentialBlock: (credentialId: number, _providerKey: string, scope: string) =>
 			blocks.get(`${credentialId}:${scope}`),
 		upsertCredentialBlock: block => {
@@ -186,8 +176,7 @@ function makeHarness(report: UsageReport, blockScope = "tier:fable", options?: H
 	};
 	const storage = new AuthStorage(store, {
 		usageProviderResolver: provider => (provider === "anthropic" ? usageProvider : undefined),
-		rankingStrategyResolver: provider =>
-			provider === "anthropic" ? (options?.rankingStrategy ?? claudeRankingStrategy) : undefined,
+		rankingStrategyResolver: provider => (provider === "anthropic" ? claudeRankingStrategy : undefined),
 		configValueResolver: async value => value,
 	});
 	return {
@@ -211,6 +200,10 @@ const mythos = "claude-mythos-5-2";
 const fableScope = "tier:fable";
 const healthyReport = () => claudeReport(usage(0.1, 0.2, 0));
 
+function withFast(report: UsageReport, fastMode: boolean): UsageReport {
+	return { ...report, metadata: { ...report.metadata, fastMode } };
+}
+
 afterEach(() => {
 	for (const storage of storages.splice(0)) storage.close();
 });
@@ -223,7 +216,8 @@ async function fixture(report: UsageReport, scope?: string, options?: HarnessOpt
 	if (options?.restrictTo) storage.sessions.restrict("anthropic", "session", options.restrictTo);
 	return {
 		...h,
-		key: (modelId = fable, sessionId = "session") => storage.keys.get("anthropic", sessionId, { modelId }),
+		key: (modelId = fable, sessionId = "session", extra?: { serviceTier?: "priority" }) =>
+			storage.keys.get("anthropic", sessionId, { modelId, ...extra }),
 		health: (modelId = fable) => storage.health.model("anthropic", { modelId, reserveFraction: 0.1 }),
 	};
 }
@@ -283,33 +277,56 @@ describe("claude usage-block healing", () => {
 		expect(h.blocks.has(`2:${fableScope}`)).toBe(true);
 	});
 
-	it("does not re-read blocks for unblocked accounts after a cached usage read", async () => {
-		let blockReads = 0;
-		let readsAtRanking = -1;
-		let ranked = false;
-		const rankingStrategy: CredentialRankingStrategy = {
-			...claudeRankingStrategy,
-			findWindowLimits(report, context) {
-				if (!ranked) {
-					ranked = true;
-					readsAtRanking = blockReads;
-				}
-				return claudeRankingStrategy.findWindowLimits(report, context);
-			},
-		};
+	it("waits for another Fast account when the only confirmed one is blocked during its usage read", async () => {
+		const fast = { serviceTier: "priority" } as const;
 		const h = await fixture(healthyReport(), fableScope, {
+			reports: [withFast(healthyReport(), true), healthyReport(), withFast(healthyReport(), true)],
 			seedBlock: false,
-			rankingStrategy,
-			onBlockRead: () => {
-				blockReads += 1;
+			onUsage: async access => {
+				if (access === "access-1") h.blocks.set(`1:${AUTH_BLOCK_SCOPE}`, Date.now() + 60 * 60_000);
+				// Stay pending past the first non-waiting usage read so selection must
+				// choose to wait before this account's Fast entitlement is known.
+				if (access === "access-3") await Bun.sleep(25);
 			},
 		});
-		await h.storage.keys.prefetchUsage("anthropic", "session", { modelId: fable });
-		blockReads = 0;
 
-		expect(await h.key()).toBe("access-1");
-		// One initial read per account; only a healable block needs a post-usage re-read.
-		expect(readsAtRanking).toBe(2);
+		expect(await h.key(fable, "session", fast)).toBe("access-3");
+	});
+
+	it("does not treat a neighbor's Fast refusal as this account's after a removal", async () => {
+		const fastScope = serviceTierBlockScope("priority", fable);
+		if (fastScope === undefined) throw new Error("expected a Fast block scope");
+		const h = await fixture(healthyReport(), fableScope, {
+			reports: [withFast(healthyReport(), false), withFast(healthyReport(), true), withFast(healthyReport(), true)],
+			seedBlock: false,
+			onUsage: async access => {
+				if (access === "access-2") await h.removeCredential(1);
+			},
+		});
+		h.blocks.set(`3:${fastScope}`, Date.now() + 60 * 60_000);
+
+		expect(await h.key(fable, "session", { serviceTier: "priority" })).toBe("access-2");
+		expect(h.blocks.has(`2:${fastScope}`)).toBe(false);
+		expect(h.blocks.has(`3:${fastScope}`)).toBe(true);
+	});
+
+	it("keeps a warm session on its account when a blocked account slides into the old slot", async () => {
+		const h = await fixture(healthyReport(), fableScope, {
+			reports: [
+				healthyReport(),
+				claudeReport(usage(0.8, 0.2, 0)),
+				healthyReport(),
+				claudeReport(usage(0.1, 0.2, 0)),
+			],
+			seedBlock: false,
+			onUsage: async access => {
+				if (access === "access-2") await h.removeCredential(1);
+			},
+		});
+		h.blocks.set(`3:${AUTH_BLOCK_SCOPE}`, Date.now() + 60 * 60_000);
+		expect(h.storage.sessions.pin("anthropic", "session", 2, { restoredAtMs: Date.now() })).toBe(true);
+
+		expect(await h.key(fable, "session", { serviceTier: "priority" })).toBe("access-2");
 	});
 
 	it.each([

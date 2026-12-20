@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- Claude accounts with immediately available healthy usage can rejoin credential selection on the same request instead of staying blocked until a later request. ([#23578](https://github.com/can1357/oh-my-pi/pull/23578) by [@eggpeat](https://github.com/eggpeat))
+- Removing a Claude account during credential selection no longer applies another account's quota block or Fast refusal to a healthy account, and a Fast request still checks the other accounts when the only confirmed Fast account is blocked while its usage is read. ([#23578](https://github.com/can1357/oh-my-pi/pull/23578) by [@eggpeat](https://github.com/eggpeat))
 
 ## [19.8.5] - 2026-12-20
 
