@@ -12,14 +12,20 @@ import {
 	cfgSpotlightExperimentHoldout,
 	cfgSpotlightExperimentScoreFree,
 	cfgSpotlightExperimentTools,
+	cfgSpotlightRanker,
 	cfgSpotlightThinking,
+	cfgSpotlightTimeoutMs,
 } from "./settings";
+import { type SpotlightScorerSession, judgeScorerFor } from "./judge-scorer";
+import { RecordingScorer } from "./scorer";
 import { newShapeState, type ShapeState } from "./shape";
 import { ArtifactShapeSink, readArtifactText } from "./sink";
 import {
 	ALL_TOOLS,
 	SPOTLIGHT_ENTRY,
+	type ScoringScorer,
 	type SpotlightEntryType,
+	type SpotlightRanker,
 	type SpotlightSession,
 	type SpotlightThinking,
 } from "./types";
@@ -42,8 +48,10 @@ export interface SpotlightSessionEntry extends SpotlightShares {
 	tools: string[];
 	model: string;
 	thinking: SpotlightThinking;
-	/** Host of the Spotlight endpoint. */
+	/** Host of the Spotlight endpoint; empty when the judge ranks and no client exists. */
 	urlHost: string;
+	/** Which service ranked this session: `spotlight`, or the `judge` role. */
+	ranker: SpotlightRanker;
 	piVersion: string;
 }
 
@@ -65,6 +73,8 @@ export interface SpotlightCoins {
 export interface SpotlightExperimentOptions extends Partial<SpotlightShares> {
 	/** Tool names whose results are shaped (`*`: every tool); default every tool. */
 	tools?: readonly string[];
+	/** The service that ranks shaped output; default `spotlight` when a client was given, else `judge`. */
+	ranker?: SpotlightRanker;
 }
 
 /** The `source` of the experiment's session notices. */
@@ -84,7 +94,8 @@ export function accessDeniedNotice(reason: string): string {
  * (lines already shown, cuts made) shaping reads and updates.
  */
 export class SpotlightExperiment implements SpotlightSession {
-	readonly client: SpotlightClient;
+	readonly client: SpotlightClient | undefined;
+	readonly ranker: SpotlightRanker;
 	readonly thinking: SpotlightThinking;
 	readonly sink: ArtifactShapeSink;
 	shapeState: ShapeState = newShapeState();
@@ -99,13 +110,14 @@ export class SpotlightExperiment implements SpotlightSession {
 	readonly #random: () => number;
 
 	constructor(
-		client: SpotlightClient,
+		client: SpotlightClient | undefined,
 		thinking: SpotlightThinking,
 		sessionManager: SessionManager,
 		options: SpotlightExperimentOptions = {},
 		random: () => number = Math.random,
 	) {
 		this.client = client;
+		this.ranker = options.ranker ?? (client ? "spotlight" : "judge");
 		this.thinking = thinking;
 		this.shares = {
 			holdout: Math.min(1, Math.max(0, options.holdout ?? 0)),
@@ -156,20 +168,32 @@ export class SpotlightExperiment implements SpotlightSession {
 
 	/** The `spotlight:session` entry this session writes. */
 	sessionEntry(): SpotlightSessionEntry {
-		let urlHost = this.client.url;
+		let urlHost = this.client?.url ?? "";
 		try {
-			urlHost = new URL(this.client.url).host;
+			urlHost = new URL(urlHost).host;
 		} catch {
-			// A malformed URL keeps its text; ranking reports the transport failure.
+			// A malformed URL keeps its text; ranking reports the transport failure. No client leaves it empty.
 		}
 		return {
 			...this.shares,
 			tools: [...this.tools],
-			model: this.client.model,
+			model: this.client?.model ?? "",
 			thinking: this.thinking,
 			urlHost,
+			ranker: this.ranker,
 			piVersion: VERSION,
 		};
+	}
+
+	/**
+	 * The scorer one tool result is shaped with: a client-backed {@link RecordingScorer}, or a {@link JudgeScorer}
+	 * over this session's `judge` role. Construction is per call: the judge chain resolves lazily and the usage
+	 * lands on the result's own journal entry.
+	 */
+	makeScorer(session: SpotlightScorerSession): ScoringScorer {
+		if (this.ranker === "judge") return judgeScorerFor(session, cfgSpotlightTimeoutMs.get(session.settings));
+		if (!this.client) throw new Error("spotlight: no client to rank with");
+		return new RecordingScorer(this.client, this.thinking);
 	}
 
 	/** Text of a session artifact (a tool's full output), or null when it is gone or unreadable. */
@@ -188,6 +212,7 @@ export class SpotlightExperiment implements SpotlightSession {
 		if (
 			last?.holdout === this.shares.holdout &&
 			last.scoreFree === this.shares.scoreFree &&
+			last.ranker === this.ranker &&
 			last.tools?.join(",") === this.tools.join(",")
 		) {
 			return;
@@ -205,25 +230,32 @@ export function startSpotlightExperiment(
 	getSessionProvider?: () => string | undefined,
 ): SpotlightExperiment | undefined {
 	if (!cfgSpotlightExperimentEnabled.get(settings)) return undefined;
-	const client = createSpotlightClient(settings, {
-		sessionProvider: getSessionProvider,
-		sessionId: () => sessionManager.getSessionId(),
-	});
+	const ranker = cfgSpotlightRanker.get(settings);
+	const client =
+		ranker === "spotlight"
+			? createSpotlightClient(settings, {
+					sessionProvider: getSessionProvider,
+					sessionId: () => sessionManager.getSessionId(),
+				})
+			: undefined;
 	const experiment = new SpotlightExperiment(client, cfgSpotlightThinking.get(settings), sessionManager, {
 		holdout: cfgSpotlightExperimentHoldout.get(settings),
 		scoreFree: cfgSpotlightExperimentScoreFree.get(settings),
 		tools: cfgSpotlightExperimentTools.get(settings),
+		ranker,
 	});
 	experiment.log(SPOTLIGHT_ENTRY.session, { ...experiment.sessionEntry() });
 	return experiment;
 }
 
 /**
- * How `omp find` ranks filenames outside a session: Spotlight's handle when {@link spotlightAllowed}, else undefined
- * (the judge ranks). Nothing is journaled, since no session exists.
+ * How `omp find` ranks filenames outside a session: Spotlight's handle under the `spotlight` ranker when
+ * {@link spotlightAllowed}, else undefined (the judge ranks). Nothing is journaled, since no session exists.
  */
-export function standaloneFindSpotlight(settings: Settings): Pick<SpotlightSession, "client" | "thinking"> | undefined {
-	if (!spotlightAllowed(settings)) return undefined;
+export function standaloneFindSpotlight(
+	settings: Settings,
+): { client: SpotlightClient; thinking: SpotlightThinking } | undefined {
+	if (cfgSpotlightRanker.get(settings) !== "spotlight" || !spotlightAllowed(settings)) return undefined;
 	return { client: createSpotlightClient(settings), thinking: cfgSpotlightThinking.get(settings) };
 }
 

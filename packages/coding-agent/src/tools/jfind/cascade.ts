@@ -172,7 +172,8 @@ function noul(outcome: Outcome, key: string): number | undefined {
 	return p !== undefined && Number.isFinite(p) && p >= 0 && p <= 1 ? p : undefined;
 }
 
-function chunks<T>(items: readonly T[], size: number): T[][] {
+/** `items` in consecutive slices of at most `size`. */
+export function chunks<T>(items: readonly T[], size: number): T[][] {
 	const out: T[][] = [];
 	for (let start = 0; start < items.length; start += size) out.push(items.slice(start, start + size));
 	return out;
