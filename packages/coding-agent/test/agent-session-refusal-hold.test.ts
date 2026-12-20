@@ -8,7 +8,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
 import { scheduler } from "node:timers/promises";
 import { type } from "@oh-my-pi/omptype";
-import { Agent, AgentBusyError, type AgentTool, type StreamFn } from "@oh-my-pi/pi-agent-core";
+import { Agent, AgentBusyError, type AgentMessage, type AgentTool, type StreamFn } from "@oh-my-pi/pi-agent-core";
 import type {
 	AssistantMessage,
 	Context,
@@ -21,11 +21,22 @@ import type {
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import type { LoadedCustomCommand } from "@oh-my-pi/pi-coding-agent/extensibility/custom-commands/types";
 import type { CustomTool } from "@oh-my-pi/pi-coding-agent/extensibility/custom-tools/types";
+import type { ExtensionFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import { MEMORY_RECALL_CHANGES_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/memory-backend/recall-entry";
 import { ULTRATHINK_NOTICE } from "@oh-my-pi/pi-coding-agent/modes/magic-keywords";
-import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
-import { convertToLlm, USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
+import { initializeExtensions } from "@oh-my-pi/pi-coding-agent/modes/runtime-init";
+import {
+	type AgentSession,
+	PromptDroppedError,
+	type PromptOptions,
+} from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import {
+	convertToLlm,
+	SKILL_PROMPT_MESSAGE_TYPE,
+	USER_INTERRUPT_LABEL,
+} from "@oh-my-pi/pi-coding-agent/session/messages";
 import * as preciseStopClassifier from "@oh-my-pi/pi-coding-agent/session/precise-stop-classifier";
 import { SessionMaintenance } from "@oh-my-pi/pi-coding-agent/session/session-maintenance";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -34,6 +45,8 @@ import { SessionTools } from "@oh-my-pi/pi-coding-agent/session/session-tools";
 import { cfgSessionMaxCost } from "@oh-my-pi/pi-coding-agent/session/settings";
 import { TurnRecovery } from "@oh-my-pi/pi-coding-agent/session/turn-recovery";
 import * as unexpectedStopClassifier from "@oh-my-pi/pi-coding-agent/session/unexpected-stop-classifier";
+import { SUBAGENT_COMMAND_OUTPUT_TYPE } from "@oh-my-pi/pi-coding-agent/slash-commands/subagent-commands";
+import { remindUntilYield } from "@oh-my-pi/pi-coding-agent/task/yield-driver";
 import { TodoTool } from "@oh-my-pi/pi-coding-agent/tools";
 import type { ToolCommandState } from "@oh-my-pi/pi-coding-agent/tools/tool-commands";
 import * as imageLoading from "@oh-my-pi/pi-coding-agent/utils/image-loading";
@@ -41,6 +54,7 @@ import { tagImageAttachmentSource } from "@oh-my-pi/pi-coding-agent/utils/image-
 import { hold, requestsCarrying } from "./helpers/queued-message-fixtures";
 import { turn as fallbackTurn, MINI, SONNET, sel, useRetryFallbackHarness } from "./helpers/retry-fallback-harness";
 import {
+	createExtensionSession,
 	createTestSession,
 	disposeTestSessions,
 	harnessDir,
@@ -3876,5 +3890,514 @@ describe("retry fallback restore", () => {
 		await starting.catch(() => undefined);
 
 		expect({ model: sel(session.model!), abortedAtDispose }).toEqual({ model: MINI, abortedAtDispose: true });
+	});
+});
+
+describe("held input form", () => {
+	const FORM = "Input the session kept for the person's next request";
+	const TEMPLATE = "held-form";
+	const WAV = {
+		type: "audio",
+		mimeType: "audio/wav",
+		data: "UklGRiQAAABXQVZFZm10IBAAAAABAAEAQB8AAIA+AAACABAAZGF0YQAAAAA=",
+	} as const;
+	const config = { promptTemplates: [{ name: TEMPLATE, description: "", content: `${FORM} $1`, source: "(test)" }] };
+
+	const FOLLOW_UP = { streamingBehavior: "followUp" } as const;
+	/** The reminder the yield ladder sent last, with its options: its queued copy sends the same reminder. */
+	let reminder: { text: string; options: PromptOptions } | undefined;
+
+	const customKind = (name: string, attribution: "agent" | "user", display: boolean) => ({
+		name,
+		send: async (s: AgentSession, queued: boolean) => {
+			await s.promptCustomMessage(
+				{ customType: "held-form", content: FORM, display, details: { kind: "held-form" }, attribution },
+				queued ? FOLLOW_UP : undefined,
+			);
+			return [FORM];
+		},
+	});
+
+	/**
+	 * One kind of input the hold keeps. `send` sends it, or with `queued` the same input queued as a follow-up while a
+	 * run streams, and returns the serialized text that marks the messages it makes.
+	 */
+	const KINDS: Array<{ name: string; send: (s: AgentSession, queued: boolean) => Promise<readonly string[]> }> = [
+		{
+			name: "a user-initiated synthetic prompt",
+			send: async (s, queued) => {
+				await s.prompt(FORM, { synthetic: true, userInitiated: true, ...(queued && FOLLOW_UP) });
+				return [FORM];
+			},
+		},
+		{
+			name: "a print-mode yield reminder",
+			send: async (s, queued) => {
+				if (queued) {
+					if (!reminder) throw new Error("The yield ladder sent no reminder to queue again");
+					await s.prompt(reminder.text, { ...reminder.options, runCommands: false, ...FOLLOW_UP });
+					return [JSON.stringify(reminder.text).slice(1, -1)];
+				}
+				let sent = "";
+				await remindUntilYield({
+					session: s,
+					structured: true,
+					yielded: () => false,
+					stopped: () => sent !== "",
+					// The send print mode gives the ladder.
+					send: async (text, options) => {
+						sent = text;
+						reminder = { text, options };
+						await s.prompt(text, { ...options, runCommands: false });
+					},
+				});
+				return [JSON.stringify(sent).slice(1, -1)];
+			},
+		},
+		{
+			name: "an agent-attributed prompt with a magic keyword",
+			send: async (s, queued) => {
+				await s.prompt(`${FORM}, ultrathink`, { attribution: "agent", ...(queued && FOLLOW_UP) });
+				return [FORM, ULTRATHINK_TEXT];
+			},
+		},
+		{
+			name: "a prompt with an image and audio",
+			send: async (s, queued) => {
+				const image = tagImageAttachmentSource(PNG, `/tmp/${FORM}.png`, "image");
+				await s.prompt(FORM, { images: [image], audios: [WAV], ...(queued && FOLLOW_UP) });
+				return [FORM];
+			},
+		},
+		{
+			name: "a prompt template with a templated follow-up",
+			send: async (s, queued) => {
+				await s.prompt(`/${TEMPLATE} first`, { followUps: [`/${TEMPLATE} second`], ...(queued && FOLLOW_UP) });
+				return [FORM];
+			},
+		},
+		{
+			name: "an extension's user text with a magic keyword",
+			send: async (s, queued) => {
+				await s.sendUserMessage(`${FORM}, ultrathink`, queued ? { deliverAs: "followUp" } : undefined);
+				return [FORM, ULTRATHINK_TEXT];
+			},
+		},
+		{
+			name: "an extension's steer",
+			send: async s => {
+				await s.sendUserMessage(FORM, { deliverAs: "steer" });
+				return [FORM];
+			},
+		},
+		customKind("an agent's custom message", "agent", true),
+		customKind("a user-attributed custom message", "user", true),
+		customKind("a hidden user-attributed custom message", "user", false),
+		{
+			name: "a user skill prompt with a magic keyword and an image",
+			send: async (s, queued) => {
+				await s.promptCustomMessage(
+					{
+						customType: SKILL_PROMPT_MESSAGE_TYPE,
+						content: [{ type: "text", text: FORM }, PNG],
+						display: true,
+						details: { args: "ultrathink" },
+						attribution: "user",
+					},
+					queued ? FOLLOW_UP : undefined,
+				);
+				return [FORM, ULTRATHINK_TEXT];
+			},
+		},
+	];
+
+	const userMessages = (s: AgentSession): number => s.getSessionStatsWithoutAiu().userMessages;
+
+	/** `message` as serialized, without its timestamp. */
+	const serializedForm = (message: unknown): object => {
+		const { timestamp: _timestamp, ...form } = JSON.parse(JSON.stringify(message));
+		return form;
+	};
+
+	/**
+	 * The messages marked by `marks` that requests from `from` on sent, each once and in the order they were first
+	 * sent, and the marked messages the transcript recorded, both as serialized and without timestamps; and `added`
+	 * user messages.
+	 */
+	function formOf(h: Harness, from: number, marks: readonly string[], added: number) {
+		const marked = (message: unknown): boolean => marks.some(mark => JSON.stringify(message).includes(mark));
+		const sent = new Map<string, object>();
+		for (const request of h.provider.requests.slice(from)) {
+			for (const message of request.messages.filter(marked)) {
+				const form = serializedForm(message);
+				sent.set(JSON.stringify(form), form);
+			}
+		}
+		return {
+			sent: [...sent.values()],
+			recorded: h.s.messages.filter(marked).map(serializedForm),
+			userMessages: added,
+		};
+	}
+
+	/**
+	 * The queue the person sees after `act`: the chips `getQueuedMessages` lists, and each `queue_update` event `act`
+	 * emits that changes what the queue shows. A session that never emitted one re-sends an unchanged queue once.
+	 */
+	async function queueShown(s: AgentSession, act: () => Promise<unknown>) {
+		const { steering, followUp, liveSteered } = s.getQueuedMessages();
+		let shown = JSON.stringify({ steering, followUp, liveSteered });
+		const updates: unknown[] = [];
+		const unsubscribe = s.subscribe(event => {
+			if (event.type !== "queue_update") return;
+			const update = { steering: event.steering, followUp: event.followUp, liveSteered: event.liveSteered };
+			if (JSON.stringify(update) === shown) return;
+			shown = JSON.stringify(update);
+			updates.push(update);
+		});
+		try {
+			await act();
+		} finally {
+			unsubscribe();
+		}
+		return { queued: s.getQueuedMessages(), updates };
+	}
+
+	// Failure mode: input a refusal held reaches the model, the transcript or the person's user-message count in another
+	// form than the same input takes without a hold: a synthetic prompt as the person's turn, or input without its
+	// expansion, its derived notices, its attachments or its steering. Or the queue shows held input otherwise than the
+	// same input queued without a hold: a held skill without its chip, or a chip for input that never shows one.
+	it.each(KINDS)("carries $name in the form it takes without a hold", async kind => {
+		const unheld = startSession([answer], { config });
+		await explicit(unheld.s, FIRST);
+		const unheldFrom = unheld.provider.requests.length;
+		const unheldUsers = userMessages(unheld.s);
+		const unheldMarks = await kind.send(unheld.s, false);
+		await unheld.s.waitForIdle();
+		const expected = formOf(unheld, unheldFrom, unheldMarks, userMessages(unheld.s) - unheldUsers);
+		expect(expected.sent).not.toHaveLength(0);
+
+		const streaming = Promise.withResolvers<void>();
+		const proceed = Promise.withResolvers<void>();
+		const queuing = startSession([streamThen(streaming, proceed.promise, stop), answer], { config });
+		const running = queuing.s.prompt(FIRST, PERSON);
+		await streaming.promise;
+		const queuedShown = await queueShown(queuing.s, () => kind.send(queuing.s, true));
+		proceed.resolve();
+		await running;
+		await queuing.s.waitForIdle();
+
+		const h = startSession([refuse, answer], { config });
+		await refusedRun(h);
+		// A run after the refusal ends on a plain stop, which the yield ladder needs before it reminds.
+		await peerRun(h, "peer-before-held-input");
+		const users = userMessages(h.s);
+		let marks: readonly string[] = [];
+		const heldShown = await queueShown(h.s, async () => {
+			marks = await kind.send(h.s, false);
+			await h.s.waitForIdle();
+		});
+		expectCarriesNone(h.provider.requests, marks);
+		const from = h.provider.requests.length;
+		await h.s.followUp(EXPLICIT, undefined, PERSON);
+		await h.s.waitForIdle();
+
+		expect({ shown: heldShown, ...formOf(h, from, marks, userMessages(h.s) - users - 1) }).toEqual({
+			shown: queuedShown,
+			...expected,
+		});
+	});
+
+	/** A session whose first request streams until `proceed` settles, with that request under way. */
+	async function streamingSession(proceed: Promise<void>, options: TestSessionOptions = {}): Promise<Harness> {
+		const streaming = Promise.withResolvers<void>();
+		const h = startSession([streamThen(streaming, proceed, stop), answer], options);
+		void h.s.prompt(FIRST, PERSON);
+		await streaming.promise;
+		return h;
+	}
+
+	// Failure mode: a caller tracking its prompt through onPromptQueued never learns the messages the hold put on the
+	// follow-up queue, or is told the prompt was admitted though no run of its own takes it.
+	it("reports a held prompt's queued messages to its caller as the same prompt queued without a hold", async () => {
+		const send = async (s: AgentSession, queued: boolean) => {
+			const reported: object[][] = [];
+			let admitted = 0;
+			const callbacks = {
+				onPromptQueued: (messages: readonly AgentMessage[]) => reported.push(messages.map(serializedForm)),
+				onPromptAdmitted: () => admitted++,
+				...(queued && FOLLOW_UP),
+			};
+			await s.prompt(`${FORM}, ultrathink`, callbacks);
+			await s.promptCustomMessage(
+				{
+					customType: SKILL_PROMPT_MESSAGE_TYPE,
+					content: FORM,
+					display: true,
+					details: { args: "ultrathink" },
+					attribution: "user",
+				},
+				callbacks,
+			);
+			return { reported, admitted };
+		};
+		const proceed = Promise.withResolvers<void>();
+		const queuing = await streamingSession(proceed.promise);
+		const expected = await send(queuing.s, true);
+		proceed.resolve();
+		await queuing.s.waitForIdle();
+		expect(expected.admitted).toBe(2);
+
+		const h = startSession([refuse, answer]);
+		await refusedRun(h);
+		expect(await send(h.s, false)).toEqual({ reported: expected.reported, admitted: 0 });
+	});
+
+	// Failure mode: a held prompt whose session changes while it is prepared rejects a caller that never asked a drop to
+	// reject, or is not handed back, unlike the same prompt dropped without a hold.
+	it.each([false, true])(
+		"drops a held prompt as the same prompt drops without a hold, throwOnDrop %p",
+		async throwOnDrop => {
+			const dropOf = async (s: AgentSession) => {
+				const dropped: string[] = [];
+				s.setPromptDropped(prompt => dropped.push(prompt.text));
+				const normalize = imageLoading.normalizeModelContextImages;
+				const normalizing = Promise.withResolvers<void>();
+				const normalized = Promise.withResolvers<void>();
+				vi.spyOn(imageLoading, "normalizeModelContextImages").mockImplementationOnce(async (images, options) => {
+					normalizing.resolve();
+					await normalized.promise;
+					return normalize(images, options);
+				});
+				const outcome = s.prompt(AUTOMATIC, { images: [PNG], throwOnDrop }).then(
+					sent => ({ sent }),
+					(error: unknown) => ({ rejected: error instanceof PromptDroppedError }),
+				);
+				await normalizing.promise;
+				const switching = s.newSession();
+				normalized.resolve();
+				await switching;
+				return { outcome: await outcome, dropped };
+			};
+			const unheld = startSession([answer]);
+			await explicit(unheld.s, FIRST);
+			const expected = await dropOf(unheld.s);
+			expect(expected.dropped).toEqual([AUTOMATIC]);
+
+			const h = startSession([refuse, answer]);
+			await refusedRun(h);
+			expect(await dropOf(h.s)).toEqual(expected);
+		},
+	);
+
+	const SKILL_FOLLOW_UP = "Follow-up queued behind the skill";
+
+	// Failure mode: a held skill prompt whose session changes while its images are prepared lands in the new session or
+	// resolves without handing back its follow-ups, or rejects a caller that never asked a drop to reject, unlike the
+	// same prompt dropped without a hold.
+	it.each([false, true])(
+		"drops a held custom prompt as the same prompt drops without a hold, throwOnDrop %p",
+		async throwOnDrop => {
+			const dropOf = async (s: AgentSession) => {
+				const dropped: Array<{ text: string; followUps: unknown }> = [];
+				s.setPromptDropped(prompt => dropped.push({ text: prompt.text, followUps: prompt.followUps }));
+				const normalize = imageLoading.normalizeModelContextImages;
+				const normalizing = Promise.withResolvers<void>();
+				const normalized = Promise.withResolvers<void>();
+				// Follow-up preparation normalizes no images; only the skill's own image waits.
+				const spy = vi
+					.spyOn(imageLoading, "normalizeModelContextImages")
+					.mockImplementation(async (images, options) => {
+						if (images?.length) {
+							normalizing.resolve();
+							await normalized.promise;
+						}
+						return normalize(images, options);
+					});
+				const outcome = s
+					.promptCustomMessage(
+						{
+							customType: SKILL_PROMPT_MESSAGE_TYPE,
+							content: [{ type: "text", text: FORM }, PNG],
+							display: true,
+							details: {},
+							attribution: "user",
+						},
+						{ followUps: [SKILL_FOLLOW_UP], throwOnDrop },
+					)
+					.then(
+						sent => ({ sent }),
+						(error: unknown) => ({ rejected: error instanceof PromptDroppedError }),
+					);
+				await normalizing.promise;
+				const switching = s.newSession();
+				normalized.resolve();
+				await switching;
+				const settled = await outcome;
+				spy.mockRestore();
+				return { outcome: settled, dropped, queued: s.getQueuedMessages() };
+			};
+			const unheld = startSession([answer]);
+			await explicit(unheld.s, FIRST);
+			const expected = await dropOf(unheld.s);
+			expect(expected.dropped).toEqual([{ text: FORM, followUps: [SKILL_FOLLOW_UP] }]);
+
+			const h = startSession([refuse, answer]);
+			await refusedRun(h);
+			expect(await dropOf(h.s)).toEqual(expected);
+		},
+	);
+
+	/** A session for a command kind: what its command ran, and a wait for what its extension sent to settle. */
+	interface CommandSession {
+		h: Harness;
+		ran: string[];
+		sent(): Promise<void>;
+	}
+
+	async function commandSession(
+		turns: Turn[],
+		ran: string[],
+		options: TestSessionOptions,
+		extension?: ExtensionFactory,
+	): Promise<CommandSession> {
+		const provider = new Provider(turns);
+		const sessionOptions = {
+			tools: [probeTool],
+			...options,
+			agent: { streamFn: provider.stream, convertToLlm },
+			config: { sideStreamFn: provider.side, ...options.config },
+		};
+		const test = extension
+			? await createExtensionSession(extension, sessionOptions)
+			: createTestSession(sessionOptions);
+		const sends: Promise<unknown>[] = [];
+		await initializeExtensions(test.session, {
+			reportSendError: () => {},
+			reportRuntimeError: () => {},
+			trackExtensionSend: task => sends.push(task),
+		});
+		return {
+			h: { ...test, s: test.session, provider },
+			ran,
+			sent: async () => {
+				await Promise.allSettled(sends);
+			},
+		};
+	}
+
+	const customCommand = (ran: string[]): LoadedCustomCommand => ({
+		path: "held-custom",
+		resolvedPath: "held-custom",
+		source: "bundled",
+		command: {
+			name: "held-custom",
+			description: "",
+			execute: args => {
+				ran.push(args.join(" "));
+				return `${FORM}, rewritten from ${args.join(" ")}`;
+			},
+		},
+	});
+
+	/** One kind of slash command a held prompt can name; `marks` mark what it runs, sends or leaves as literal text. */
+	const COMMANDS: Array<{
+		name: string;
+		text: string;
+		marks: readonly string[];
+		start: (turns: Turn[], ran: string[]) => Promise<CommandSession>;
+	}> = [
+		{
+			name: "an extension command",
+			text: "/held-extension go",
+			marks: [FORM, "/held-"],
+			start: (turns, ran) =>
+				commandSession(turns, ran, {}, pi => {
+					pi.registerCommand("held-extension", {
+						handler: async args => {
+							ran.push(args);
+							void pi.sendUserMessage(`${FORM}, sent by the command`, { deliverAs: "followUp" });
+						},
+					});
+				}),
+		},
+		{
+			name: "a custom TS command",
+			text: "/held-custom go",
+			marks: [FORM, "/held-"],
+			start: (turns, ran) => commandSession(turns, ran, { config: { customCommands: [customCommand(ran)] } }),
+		},
+		{
+			name: "a subagent built-in command",
+			text: "/todo",
+			marks: [SUBAGENT_COMMAND_OUTPUT_TYPE, "/todo"],
+			start: (turns, ran) => commandSession(turns, ran, { config: { agentKind: "sub" } }),
+		},
+		{
+			name: "a file command",
+			text: "/held-file go",
+			marks: [FORM, "/held-"],
+			start: (turns, ran) =>
+				commandSession(turns, ran, {
+					config: {
+						slashCommands: [
+							{
+								name: "held-file",
+								description: "",
+								content: `${FORM}, from a file: $ARGUMENTS`,
+								source: "(test)",
+							},
+						],
+					},
+				}),
+		},
+	];
+
+	// Failure mode: a held prompt naming a command sends its literal text to the model instead of running the command
+	// as the same prompt does without a hold, or what the command sends escapes the hold, or reaches the model, the
+	// transcript or the queue in another form than without a hold.
+	it.each(COMMANDS)("runs $name as without a hold, holding only what it leaves to send", async kind => {
+		const unheld = await kind.start([answer], []);
+		await explicit(unheld.h.s, FIRST);
+		const unheldFrom = unheld.h.provider.requests.length;
+		const unheldUsers = userMessages(unheld.h.s);
+		await unheld.h.s.prompt(kind.text);
+		await unheld.sent();
+		await unheld.h.s.waitForIdle();
+		const expected = {
+			ran: unheld.ran,
+			...formOf(unheld.h, unheldFrom, kind.marks, userMessages(unheld.h.s) - unheldUsers),
+		};
+
+		const streaming = Promise.withResolvers<void>();
+		const proceed = Promise.withResolvers<void>();
+		const queuing = await kind.start([streamThen(streaming, proceed.promise, stop), answer], []);
+		void queuing.h.s.prompt(FIRST, PERSON);
+		await streaming.promise;
+		const queuedShown = await queueShown(queuing.h.s, async () => {
+			await queuing.h.s.prompt(kind.text, FOLLOW_UP);
+			await queuing.sent();
+		});
+		proceed.resolve();
+		await queuing.h.s.waitForIdle();
+
+		const held = await kind.start([refuse, answer], []);
+		await refusedRun(held.h);
+		const users = userMessages(held.h.s);
+		const heldShown = await queueShown(held.h.s, async () => {
+			await held.h.s.prompt(kind.text);
+			await held.sent();
+			await held.h.s.waitForIdle();
+		});
+		expectCarriesNone(held.h.provider.requests, kind.marks);
+		const from = held.h.provider.requests.length;
+		await held.h.s.followUp(EXPLICIT, undefined, PERSON);
+		await held.h.s.waitForIdle();
+
+		expect({
+			shown: heldShown,
+			ran: held.ran,
+			...formOf(held.h, from, kind.marks, userMessages(held.h.s) - users - 1),
+		}).toEqual({ shown: queuedShown, ...expected });
 	});
 });

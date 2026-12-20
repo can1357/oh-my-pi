@@ -1203,7 +1203,13 @@ describe("AgentSession cohort release ownership", () => {
 				recordedUserMessages(target.messages, RETAINED),
 				recordedUserMessages(target.messages, EXPLICIT),
 				recordedUserMessages(target.messages, automatic),
-			]).toEqual([1, 1, 1]);
+				target.messages.filter(
+					message =>
+						message.role === "developer" &&
+						message.synthetic === true &&
+						JSON.stringify(message.content).includes(automatic),
+				).length,
+			]).toEqual([1, 1, 0, 1]);
 			expect(target.getQueuedMessages()).toMatchObject(EMPTY);
 		} finally {
 			settlement.release();

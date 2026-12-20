@@ -1333,6 +1333,24 @@ interface ToolCommandPromptDelivery {
 	routes: boolean;
 }
 
+/** A prompt's text prepared for its message ({@link AgentSession.prompt}): what the transcript shows and what the model reads. */
+interface PreparedUserInput {
+	richText?: readonly RichTextPart[];
+	display: string;
+	model: string;
+	imageRefs?: number[];
+	audioRefs?: number[];
+}
+
+/** Whether a user-invoked skill prompt carries images, which its own request sends normalized for the model. */
+function hasUserSkillImages(message: CustomMessage): boolean {
+	return (
+		isUserInvokedSkillPrompt(message) &&
+		Array.isArray(message.content) &&
+		message.content.some(part => part.type === "image")
+	);
+}
+
 /**
  * What a `before_agent_start` system prompt keeps of the base's tool-command guidance, so mount and
  * roster notices repeat only what it dropped. A block counts as kept when the override holds it as
@@ -12299,10 +12317,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	): Promise<boolean> {
 		if (this.#refusalKeepsInput(authority)) {
 			this.#rejectQueuedExtensionCommands(options?.followUps);
-			const attribution = options?.attribution ?? (options?.synthetic ? "agent" : "user");
-			await this.#keepForExplicitRequest(text, options?.images, attribution);
-			await this.#keepFollowUpsForExplicitRequest(options?.followUps);
-			return false;
+			return this.#admitSubmission(() => this.#keepPromptForExplicitRequest(text, options));
 		}
 		return this.#admitSubmission(() => this.#prompt(text, options, authority, entryGeneration));
 	}
@@ -12315,31 +12330,89 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return authority === undefined && this.#refusalInForce();
 	}
 
-	/** Keep text as a follow-up, withheld until an explicit request releases it and its run delivers it. */
+	/**
+	 * Keep a prompt for the next explicit request in the form its own dispatch gives it ({@link #dispatchPrompt}): its
+	 * command runs now, as without a hold, and the text it leaves to send is kept with the same expansion, derived
+	 * notices and role, queued as a follow-up with the prompt's own follow-ups behind it. Resolves as the dispatch does:
+	 * `false` for a prompt kept or handled by its command, `true` for one dropped without `throwOnDrop`.
+	 */
+	async #keepPromptForExplicitRequest(text: string, options: PromptOptions | undefined): Promise<boolean> {
+		const timestamp = options?.submittedAt ?? Date.now();
+		const followUps = this.#createPromptFollowUps(options?.followUps, undefined, this.#hold.stamp());
+		try {
+			if (followUps) await this.#preparePromptFollowUps(followUps);
+			const commandText = await this.#runPromptCommand(text, options, followUps, undefined);
+			if (commandText !== undefined) {
+				const expanded = this.#expandPrompt(commandText, text, options);
+				const input = await this.#prepareUserInput(
+					expanded.text,
+					expanded.richText,
+					!options?.synthetic && options?.attribution !== "agent",
+					{ images: options?.images, audios: options?.audios },
+				);
+				const keywordNotices = options?.synthetic ? [] : this.#createMagicKeywordNotices(input.model);
+				const agentNotice = options?.synthetic
+					? undefined
+					: this.#takeQueuedSessionAgentNotice(input.model, "followUp");
+				const kept = await this.#keepForExplicitRequest(input.model, options?.images, "followUp", {
+					timestamp,
+					attribution: options?.attribution ?? (options?.synthetic ? "agent" : "user"),
+					prependMessages: agentNotice ? [...keywordNotices, agentNotice] : keywordNotices,
+					rawText: text,
+					audios: options?.audios,
+					preparedInput: input,
+					synthetic: options?.synthetic,
+					userInitiated: options?.userInitiated,
+					onPromptQueued: options?.onPromptQueued,
+				});
+				if (!kept) {
+					this.#reportDroppedPrompt(text, options, followUps);
+					if (options?.throwOnDrop) throw new PromptDroppedError();
+					return true;
+				}
+				followUps?.release();
+			}
+			// What the command sent and the follow-ups it released have no authority: they wait with the held input.
+			this.#withholdUnauthorizedQueuedInput();
+			return false;
+		} catch (error) {
+			// Setup threw before the prompt was kept: its follow-ups go back with it.
+			if (followUps?.held) this.#reportDroppedPrompt(text, options, followUps);
+			throw error;
+		}
+	}
+
+	/**
+	 * Queue input as {@link #queueUserMessage} does, withheld until an explicit request releases it and its run delivers
+	 * it. Returns false when the input was dropped instead (its session changed while it was prepared).
+	 */
 	async #keepForExplicitRequest(
 		text: string,
 		images: ImageContent[] | undefined,
-		attribution: MessageAttribution | undefined,
-		richText?: readonly RichTextPart[],
-	): Promise<void> {
-		const kept = await this.#queueUserMessage(text, images, "followUp", {
-			attribution,
-			rawText: text,
-			richText,
+		mode: "steer" | "followUp",
+		options: {
+			timestamp?: number;
+			attribution?: MessageAttribution;
+			prependMessages?: readonly CustomMessage[];
+			rawText: string;
+			audios?: AudioContent[];
+			preparedInput?: PreparedUserInput;
+			preprocessed?: { images?: ImageContent[] };
+			synthetic?: boolean;
+			userInitiated?: boolean;
+			onPromptQueued?: (queued: readonly AgentMessage[]) => void;
+		},
+	): Promise<boolean> {
+		return this.#queueUserMessage(text, images, mode, {
+			...options,
 			authority: undefined,
 			entryGeneration: this.#hold.stamp(),
 			skipIdleDrain: true,
-			onPromptQueued: queued => this.agent.withholdSessionQueuedMessages(queued, this.#hold.generation),
+			onPromptQueued: queued => {
+				this.agent.withholdSessionQueuedMessages(queued, this.#hold.generation);
+				options.onPromptQueued?.(queued);
+			},
 		});
-		if (!kept) throw new PromptDroppedError();
-	}
-
-	/** Keep a held prompt's {@link PromptOptions.followUps} behind it, in order, for the same explicit request. */
-	async #keepFollowUpsForExplicitRequest(followUps: readonly PromptFollowUp[] | undefined): Promise<void> {
-		for (const followUp of followUps ?? []) {
-			if (typeof followUp === "string") await this.#keepForExplicitRequest(followUp, undefined, "user");
-			else await this.#keepForExplicitRequest(followUp.text, followUp.images, "user", followUp.richText);
-		}
 	}
 
 	/**
@@ -12636,6 +12709,65 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return { text: richTextToLlmText(parts), richText: parts };
 	}
 
+	/** `text` expanded as a prompt's own dispatch expands it: file-based slash commands, then prompt templates. */
+	#expandPrompt(
+		text: string,
+		typed: string,
+		options: PromptOptions | undefined,
+	): { text: string; richText: readonly RichTextPart[] | undefined } {
+		return this.#expandKeepingAtoms(text, typed, options?.synthetic ? undefined : options?.richText, value => {
+			if (options?.expandPromptTemplates === false) return value;
+			const command = value.startsWith("/") ? expandSlashCommand(value, this.#slashCommands) : value;
+			return expandPromptTemplate(command, [...this.#promptTemplates]);
+		});
+	}
+
+	/**
+	 * A prompt's command step, run the same way whether or not a refusal holds the prompt: a subagent built-in, an
+	 * extension or a custom TS command named by `text` runs as local code, and anything it sends passes its own hold
+	 * check. Returns undefined when the command consumed the prompt (its follow-ups released, or handed back with it
+	 * when the command failed), else the text the prompt sends: a custom command's rewrite, or `text`.
+	 */
+	async #runPromptCommand(
+		text: string,
+		options: PromptOptions | undefined,
+		followUps: PromptFollowUps | undefined,
+		authority: InputAuthority | undefined,
+	): Promise<string | undefined> {
+		if (options?.expandPromptTemplates === false || !text.startsWith("/")) return text;
+		// A subagent owns a local command surface: a user-authored slash command runs
+		// against its own session (output lands in its transcript) instead of being
+		// sent to the model. Agent-attributed prompts (the task executor's assignment
+		// and yield reminders), synthetic turns, and `runCommands: false` callers are
+		// excluded — none of them are the subagent's own command.
+		if (
+			this.#agentKind === "sub" &&
+			options?.runCommands !== false &&
+			!options?.synthetic &&
+			options?.attribution !== "agent" &&
+			(await this.#tryExecuteSubagentBuiltinCommand(text))
+		) {
+			followUps?.release();
+			return undefined;
+		}
+		if (options?.runCommands === false) return text;
+		// Extension commands run first, even during streaming.
+		const command = await this.#tryExecuteExtensionCommand(text, options?.onPromptAdmitted, authority !== undefined);
+		if (command) {
+			// Queued only now, so whatever the command sent runs before them. A failed
+			// command hands them back with itself instead of letting them run without it.
+			if (command === "ran") followUps?.release();
+			else if (followUps) this.#reportDroppedPrompt(text, options, followUps);
+			return undefined;
+		}
+		const customResult = await this.#tryExecuteCustomCommand(text, authority !== undefined);
+		if (customResult === "") {
+			followUps?.release();
+			return undefined;
+		}
+		return customResult ?? text;
+	}
+
 	async #prepareUserInput(
 		text: string,
 		document: RichText | undefined,
@@ -12684,7 +12816,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		authority: InputAuthority | undefined,
 		entryGeneration: number,
 	): Promise<boolean> {
-		const expandPromptTemplates = options?.expandPromptTemplates ?? true;
 		// Slash/custom-command handling below rewrites `text`; keep the original
 		// so a dropped prompt is handed back exactly as the user typed it.
 		const typedText = text;
@@ -12695,64 +12826,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					options?.onPromptAdmitted?.();
 				}
 			: options?.onPromptAdmitted;
-		// A subagent owns a local command surface: a user-authored slash command runs
-		// against its own session (output lands in its transcript) instead of being
-		// sent to the model. Agent-attributed prompts (the task executor's assignment
-		// and yield reminders), synthetic turns, and `runCommands: false` callers are
-		// excluded — none of them are the subagent's own command.
-		if (
-			expandPromptTemplates &&
-			text.startsWith("/") &&
-			this.#agentKind === "sub" &&
-			options?.runCommands !== false &&
-			!options?.synthetic &&
-			options?.attribution !== "agent" &&
-			(await this.#tryExecuteSubagentBuiltinCommand(text))
-		) {
-			followUps?.release();
-			return false;
-		}
-
-		// Handle extension commands first (execute immediately, even during streaming)
-		if (expandPromptTemplates && text.startsWith("/")) {
-			if (options?.runCommands !== false) {
-				const command = await this.#tryExecuteExtensionCommand(
-					text,
-					options?.onPromptAdmitted,
-					authority !== undefined,
-				);
-				if (command) {
-					// Queued only now, so whatever the command sent runs before them. A failed
-					// command hands them back with itself instead of letting them run without it.
-					if (command === "ran") followUps?.release();
-					else if (followUps) this.#reportDroppedPrompt(typedText, options, followUps);
-					return false;
-				}
-
-				// Try custom commands (TypeScript slash commands)
-				const customResult = await this.#tryExecuteCustomCommand(text, authority !== undefined);
-				if (customResult !== null) {
-					if (customResult === "") {
-						followUps?.release();
-						return false;
-					}
-					text = customResult;
-				}
-			}
-		}
+		const commandText = await this.#runPromptCommand(text, options, followUps, authority);
+		if (commandText === undefined) return false;
+		text = commandText;
 
 		// File-based slash commands (markdown files from commands/ directories), only while the text
 		// still starts with "/" (not transformed away by a custom command), then prompt templates.
-		const expanded = this.#expandKeepingAtoms(
-			text,
-			typedText,
-			options?.synthetic ? undefined : options?.richText,
-			value => {
-				if (!expandPromptTemplates) return value;
-				const command = value.startsWith("/") ? expandSlashCommand(value, this.#slashCommands) : value;
-				return expandPromptTemplate(command, [...this.#promptTemplates]);
-			},
-		);
+		const expanded = this.#expandPrompt(text, typedText, options);
 		const preflightGeneration = this.#promptGeneration;
 		const input = await this.#prepareUserInput(
 			expanded.text,
@@ -12913,24 +12993,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				now: true,
 			});
 		}
-		const message = options?.synthetic
-			? {
-					role: "developer" as const,
-					content: userContent,
-					attribution: promptAttribution,
-					timestamp: submittedAt,
-					synthetic: true,
-					userInitiated: options?.userInitiated === true ? true : undefined,
-				}
-			: {
-					role: "user" as const,
-					content: userContent,
-					...(input.richText && { richText: input.richText }),
-					attribution: promptAttribution,
-					timestamp: submittedAt,
-				};
-
-		if (this.activeVoiceCall) markDuringLiveCall(message);
+		const message = this.#promptMessage(userContent, promptAttribution, submittedAt, {
+			richText: input.richText,
+			synthetic: options?.synthetic,
+			userInitiated: options?.userInitiated,
+		});
 
 		const preludeMessages: AgentMessage[] = [];
 		if (eagerTodoPrelude) {
@@ -12984,8 +13051,24 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			void this.#finishTurnObservation(observation, turnError);
 		}
 		if (dispatchResult === "held") {
-			// A refusal accepted during the setup waits above leaves this prompt to the next explicit request.
-			await this.#keepForExplicitRequest(typedText, options?.images, promptAttribution, options?.richText);
+			// A refusal accepted during the setup waits above leaves this prompt, as built, to the next explicit request.
+			const kept = await this.#keepForExplicitRequest(expandedText, imagesWithKeptVideos, "followUp", {
+				timestamp: submittedAt,
+				attribution: promptAttribution,
+				prependMessages: prependNotices,
+				rawText: typedText,
+				audios: options?.audios,
+				preprocessed: { images: normalizedImages },
+				preparedInput: input,
+				synthetic: options?.synthetic,
+				userInitiated: options?.userInitiated,
+				onPromptQueued: options?.onPromptQueued,
+			});
+			if (!kept) {
+				this.#reportDroppedPrompt(typedText, options, followUps);
+				if (options?.throwOnDrop) throw new PromptDroppedError();
+				return true;
+			}
 			followUps?.release();
 			this.#withholdUnauthorizedQueuedInput();
 			return false;
@@ -13023,32 +13106,122 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	): Promise<boolean> {
 		const authority = this.#entryAuthority("prompt", options);
 		const entryGeneration = this.#hold.stamp();
-		// After a refused run custom input without authority waits as a next-turn message for the next explicit prompt.
+		// After a refused run custom input without authority waits, queued as a follow-up, for the next explicit prompt.
 		if (this.#refusalKeepsInput(authority)) {
 			this.#rejectQueuedExtensionCommands(options?.followUps);
-			this.#keepCustomForExplicitRequest(message);
-			await this.#keepFollowUpsForExplicitRequest(options?.followUps);
-			return false;
+			return this.#admitSubmission(() => this.#keepCustomPromptForExplicitRequest(message, options));
 		}
 		return this.#admitSubmission(() => this.#promptCustomMessage(message, options, authority, entryGeneration));
 	}
 
-	/** Keep a custom prompt as a pending next-turn message, which only an explicit request carries. */
-	#keepCustomForExplicitRequest<T>(
+	/**
+	 * Keep a custom prompt for the next explicit request: its message as its own dispatch builds it
+	 * ({@link #dispatchCustomPrompt}), with the notices derived from it, queued as the same prompt queues as a follow-up,
+	 * so the queue shows it the same way, and its own follow-ups behind it. Resolves as the dispatch does: `false` once
+	 * kept, `true` for one dropped without `throwOnDrop`.
+	 */
+	async #keepCustomPromptForExplicitRequest<T>(
 		message: Pick<CustomMessage<T>, "customType" | "content" | "display" | "details" | "attribution">,
-	): void {
-		const payload = normalizeCustomMessagePayload<T>(message);
-		const pending: CustomMessage = {
+		options:
+			| (Pick<PromptOptions, "followUps" | "throwOnDrop" | "onPromptQueued"> & { queueChipText?: string })
+			| undefined,
+	): Promise<boolean> {
+		const followUps = this.#createPromptFollowUps(options?.followUps, undefined, this.#hold.stamp());
+		try {
+			if (followUps) await this.#preparePromptFollowUps(followUps);
+			const skillDetails =
+				message.customType === SKILL_PROMPT_MESSAGE_TYPE && message.attribution === "user"
+					? readSkillPromptDetails(message.details)
+					: undefined;
+			let notices: CustomMessage[] = [];
+			if (skillDetails) {
+				const keywordNotices = this.#createMagicKeywordNotices(skillDetails.args ?? "");
+				const textContent = projectSkillPromptText(message.content, skillDetails, this.#obfuscator);
+				const agentNotice = this.#takeQueuedSessionAgentNotice(textContent, "followUp");
+				notices = agentNotice ? [...keywordNotices, agentNotice] : keywordNotices;
+			}
+			const customMessage = this.#customPromptMessage(message);
+			const hasSkillImages = hasUserSkillImages(customMessage);
+			const preparationGeneration = this.#promptGeneration;
+			const prepared = hasSkillImages ? await this.#normalizeAgentMessageImages(customMessage) : customMessage;
+			// Same drop as the dispatch: abort(), a reset or dispose during normalization drops the prompt.
+			const dropped = hasSkillImages && (this.#promptGeneration !== preparationGeneration || this.#isDisposed);
+			const kept =
+				!dropped &&
+				(await this.#keepCustomForExplicitRequest(message, {
+					queueChipText: options?.queueChipText,
+					preprocessed: { content: prepared.content },
+					prependMessages: notices,
+					onPromptQueued: options?.onPromptQueued,
+				}));
+			return this.#settleHeldCustomPrompt(kept, message, options, followUps);
+		} catch (error) {
+			// Setup threw before the prompt was kept: its follow-ups go back with it.
+			this.#reportDroppedCustomPrompt(message, options, followUps);
+			throw error;
+		}
+	}
+
+	/**
+	 * Queue a custom prompt as {@link #queueCustomMessage} queues a follow-up, withheld until an explicit request
+	 * releases it and its run delivers it. Returns false when the prompt was dropped instead.
+	 */
+	async #keepCustomForExplicitRequest<T>(
+		message: Pick<CustomMessage<T>, "customType" | "content" | "display" | "details" | "attribution">,
+		options: {
+			queueChipText?: string;
+			preprocessed: { content: CustomMessage<T>["content"] };
+			prependMessages: readonly CustomMessage[];
+			onPromptQueued?: PromptOptions["onPromptQueued"];
+		},
+	): Promise<boolean> {
+		return this.#queueCustomMessage(message, "followUp", {
+			...options,
+			authority: undefined,
+			entryGeneration: this.#hold.stamp(),
+			skipIdleDrain: true,
+			onPromptQueued: queued => {
+				this.agent.withholdSessionQueuedMessages(queued, this.#hold.generation);
+				options.onPromptQueued?.(queued);
+			},
+		});
+	}
+
+	/**
+	 * Settle a held custom prompt as its dispatch settles a queued one: kept, its follow-ups released behind it to wait
+	 * with it; or dropped, handed back with them, rejecting only under `throwOnDrop`.
+	 */
+	#settleHeldCustomPrompt<T>(
+		kept: boolean,
+		message: Pick<CustomMessage<T>, "customType" | "content" | "details" | "attribution">,
+		options: { queueChipText?: string; throwOnDrop?: boolean } | undefined,
+		followUps: PromptFollowUps | undefined,
+	): boolean {
+		if (!kept) {
+			this.#reportDroppedCustomPrompt(message, options, followUps);
+			if (options?.throwOnDrop) throw new PromptDroppedError();
+			return true;
+		}
+		followUps?.release();
+		this.#withholdUnauthorizedQueuedInput();
+		return false;
+	}
+
+	/** The message a custom prompt's own run sends. */
+	#customPromptMessage<T>(
+		message: Pick<CustomMessage<T>, "customType" | "content" | "display" | "details" | "attribution">,
+	): CustomMessage<T> {
+		const customMessage: CustomMessage<T> = {
 			role: "custom",
-			customType: payload.customType,
-			content: payload.content,
-			display: payload.display,
-			details: payload.details,
-			attribution: payload.attribution,
+			customType: message.customType,
+			content: message.content,
+			display: message.display,
+			details: message.details,
+			attribution: message.attribution ?? "agent",
 			timestamp: Date.now(),
 		};
-		this.#heldNextTurnMessages.set(pending, this.#hold.generation);
-		this.#queueHiddenNextTurnMessage(pending, false);
+		if (this.activeVoiceCall) markDuringLiveCall(customMessage);
+		return customMessage;
 	}
 
 	async #promptCustomMessage<T = unknown>(
@@ -13185,20 +13358,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			return true;
 		}
 
-		const customMessage: CustomMessage<T> = {
-			role: "custom",
-			customType: message.customType,
-			content: message.content,
-			display: message.display,
-			details: message.details,
-			attribution: message.attribution ?? "agent",
-			timestamp: Date.now(),
-		};
-		if (this.activeVoiceCall) markDuringLiveCall(customMessage);
-		const hasSkillImages =
-			isUserInvokedSkillPrompt(customMessage) &&
-			Array.isArray(customMessage.content) &&
-			customMessage.content.some(part => part.type === "image");
+		const customMessage = this.#customPromptMessage(message);
+		const hasSkillImages = hasUserSkillImages(customMessage);
 		const preparationGeneration = this.#promptGeneration;
 		const preparedMessage = hasSkillImages ? await this.#normalizeAgentMessageImages(customMessage) : customMessage;
 		// Same drop as #dispatchPrompt: abort() during normalization must not publish
@@ -13247,11 +13408,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			prependMessages: keywordNotices.length > 0 ? keywordNotices : undefined,
 		});
 		if (dispatchResult === "held") {
-			// A refusal accepted during the setup waits above leaves this prompt to the next explicit request.
-			this.#keepCustomForExplicitRequest(message);
-			followUps?.release();
-			this.#withholdUnauthorizedQueuedInput();
-			return false;
+			// A refusal accepted during the setup waits above leaves this prompt, as built, to the next explicit request.
+			const kept = await this.#keepCustomForExplicitRequest(message, {
+				queueChipText: options?.queueChipText,
+				preprocessed: { content: preparedMessage.content },
+				prependMessages: queuedNotices,
+				onPromptQueued: options?.onPromptQueued,
+			});
+			return this.#settleHeldCustomPrompt(kept, message, options, followUps);
 		}
 		outcome.sessionClaimed = dispatchResult === true;
 		if (dispatchResult !== true) {
@@ -14579,15 +14743,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			/** Original structured prompt for raw queue admission, or a previously prepared input. */
 			richText?: readonly RichTextPart[];
 			audios?: AudioContent[];
-			preparedInput?: {
-				richText?: readonly RichTextPart[];
-				display: string;
-				model: string;
-				imageRefs?: number[];
-				audioRefs?: number[];
-			};
+			preparedInput?: PreparedUserInput;
 			/** Set only when image normalization already ran for this prompt; its presence suppresses it here. */
 			preprocessed?: { images?: ImageContent[] };
+			/** Queue the developer message a synthetic prompt sends ({@link PromptOptions.synthetic}). */
+			synthetic?: boolean;
+			/** {@link PromptOptions.userInitiated} of the queued prompt. */
+			userInitiated?: boolean;
 			/** Called synchronously once the message is pushed onto its queue. See {@link PromptOptions.onPromptAdmitted}. */
 			onPromptAdmitted?: () => void;
 			/** Called synchronously with the messages pushed onto the queue. See {@link PromptOptions.onPromptQueued}. */
@@ -14626,8 +14788,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		while (this.#projectMoveInput) await this.#projectMoveInput.promise;
 		using _writer = this.#independentMoveWriter.enter();
 		const attribution = options.attribution ?? "user";
+		// As in prompt(), a synthetic prompt is a user turn only when the user initiated it.
+		const userTurn = options.userInitiated ?? !options.synthetic;
 		// A user's steer or follow-up is the feedback a refused plan waits for.
-		if (attribution === "user" && mode !== "aside") this.#planDecisionAwaitsUser = false;
+		if (attribution === "user" && userTurn && mode !== "aside") this.#planDecisionAwaitsUser = false;
 		const timestamp = options.timestamp;
 		const raw = options.rawText ?? text;
 		const rawText = this.#providerBoundary.obfuscateText(raw) ?? raw;
@@ -14657,7 +14821,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// user-driven (folds into context via #resumeStrandedIrcAsides's post-interrupt
 		// branch) until the next deliberate steer/follow-up/prompt, matching the
 		// sendCustomMessage aside path (queueAside), which never touches this flag.
-		if (mode !== "aside") this.#advisors.autoResumeSuppressed = false;
+		if (mode !== "aside" && userTurn) this.#advisors.autoResumeSuppressed = false;
 		// The pre-dispatch re-check in prompt() arrives with normalization already done.
 		const imagesWithKeptVideos = preprocessed ? images : await this.#ensureKeptVideoFiles(images);
 		const attachmentSourceNotices = this.#createAttachmentSourceNotices(
@@ -14670,7 +14834,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const normalizedImages = preprocessed
 			? preprocessed.images
 			: await this.#normalizeImagesForModel(imagesWithKeptVideos);
-		const content: UserContentBlock[] = [{ type: "text", text: input.display }];
+		const content: UserContentBlock[] = [{ type: "text", text: options.synthetic ? input.model : input.display }];
 		if (normalizedImages?.length) {
 			content.push(...normalizedImages);
 		}
@@ -14732,6 +14896,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			timestamp ?? Date.now(),
 			rawText,
 			richText,
+			{ synthetic: options.synthetic, userInitiated: options.userInitiated },
 		);
 		if (authority) for (const message of queued) this.#authorizedInput.add(message);
 		this.#hold.enqueue(queued, authority, options.entryGeneration);
@@ -14747,7 +14912,38 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
-	 * Publish a user message after its hidden companions on the steering or follow-up queue,
+	 * The message a prompt sends: a synthetic prompt ({@link PromptOptions.synthetic}) is a developer message, anything
+	 * else a user turn.
+	 */
+	#promptMessage(
+		content: UserContentBlock[],
+		attribution: MessageAttribution,
+		timestamp: number,
+		form: { richText?: readonly RichTextPart[]; steering?: boolean; synthetic?: boolean; userInitiated?: boolean },
+	): AgentMessage {
+		const message: AgentMessage = form.synthetic
+			? {
+					role: "developer",
+					content,
+					attribution,
+					timestamp,
+					synthetic: true,
+					userInitiated: form.userInitiated === true ? true : undefined,
+				}
+			: {
+					role: "user",
+					content,
+					...(form.richText && { richText: form.richText }),
+					...(form.steering && { steering: true }),
+					attribution,
+					timestamp,
+				};
+		if (this.activeVoiceCall) markDuringLiveCall(message);
+		return message;
+	}
+
+	/**
+	 * Publish a prompt's message after its hidden companions on the steering or follow-up queue,
 	 * without yielding: removal owns contiguous companions. Returns the published group.
 	 */
 	#pushQueuedUserMessage(
@@ -14758,19 +14954,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		timestamp: number,
 		rawText: string,
 		richText?: readonly RichTextPart[],
+		prompt?: Pick<PromptOptions, "synthetic" | "userInitiated">,
 	): AgentMessage[] {
 		// The caller decides the release origin before it publishes: see #queueUserMessage.
-		const userMessage: AgentMessage = {
-			role: "user",
-			content,
-			...(richText && { richText }),
-			...(mode === "steer" && { steering: true }),
-			attribution,
-			timestamp,
-		};
-		if (this.activeVoiceCall) markDuringLiveCall(userMessage);
-		this.#queuedMessageRawText.set(userMessage, rawText);
-		const group = [...companions, userMessage];
+		const prompted = this.#promptMessage(content, attribution, timestamp, {
+			...prompt,
+			richText,
+			steering: mode === "steer",
+		});
+		this.#queuedMessageRawText.set(prompted, rawText);
+		const group = [...companions, prompted];
 		if (mode === "followUp") {
 			for (const message of group) this.agent.followUp(message);
 			return group;
@@ -15355,6 +15548,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			onPromptAdmitted?: () => void;
 			/** Called synchronously with the messages pushed onto the queue. See {@link PromptOptions.onPromptQueued}. */
 			onPromptQueued?: (queued: readonly AgentMessage[]) => void;
+			/** Schedule no idle queue drain: the input waits for a request that releases it. */
+			skipIdleDrain?: boolean;
 			/** What the message may do after a refused run, decided at its entry ({@link InputAuthority}). */
 			authority: InputAuthority | undefined;
 			/** The refusal generation stamped at the public entry, before any await ({@link RefusalHold.stamp}). */
@@ -15422,7 +15617,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#hold.enqueue(group, authority, options.entryGeneration);
 		onPromptQueued?.([...prependMessages, normalizedAppMessage]);
 		onPromptAdmitted?.();
-		this.#scheduleIdleQueueDrain();
+		if (!options.skipIdleDrain) this.#scheduleIdleQueueDrain();
 		return true;
 	}
 
@@ -15761,14 +15956,36 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const origin = options?.origin ?? "inside";
 		const authority = this.#entryAuthority("send", options);
 		const entryGeneration = this.#hold.stamp();
-		// After a refused run, text an extension sends to the idle session on its own waits for the next explicit prompt,
-		// in every delivery mode.
+		const deliverAs = options?.deliverAs;
+		const queueMode =
+			deliverAs === "followUp" || deliverAs === "steer" || (deliverAs === "aside" && this.isStreaming)
+				? deliverAs
+				: undefined;
+		// After a refused run, text an extension sends on its own waits for the next explicit prompt in every delivery
+		// mode, in the form that mode gives it: a queued message, or the prompt it starts.
 		if (this.#refusalKeepsInput(authority)) {
-			await this.#keepForExplicitRequest(text, images, options?.attribution);
+			if (queueMode) {
+				const kept = await this.#keepForExplicitRequest(
+					text,
+					images,
+					queueMode === "steer" ? "steer" : "followUp",
+					{
+						attribution: options?.attribution,
+						rawText: text,
+					},
+				);
+				if (!kept) throw new PromptDroppedError();
+			} else {
+				await this.#keepPromptForExplicitRequest(text, {
+					attribution: options?.attribution,
+					expandPromptTemplates: false,
+					images,
+					throwOnDrop: true,
+				});
+			}
 			return;
 		}
-		const queueMode = options?.deliverAs;
-		if (queueMode === "followUp" || queueMode === "steer" || (queueMode === "aside" && this.isStreaming)) {
+		if (queueMode) {
 			if (
 				!(await this.#queueUserMessage(text, images, queueMode, {
 					attribution: options?.attribution,
@@ -15783,7 +16000,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 		// Idle aside: fall through to the prompt flow below (starts a turn, like an omitted
 		// deliverAs) — there is no live run to inject an aside into.
-		const deliveredAsAside = queueMode === "aside";
+		const deliveredAsAside = deliverAs === "aside";
 
 		// Use prompt() with expandPromptTemplates: false to skip command handling and template
 		// expansion. prompt() awaits manual-compaction cleanup and (on the non-streaming path)
