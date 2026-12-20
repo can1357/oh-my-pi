@@ -210,6 +210,8 @@ interface ReplayUsage {
 
 export interface SessionContext {
 	messages: AgentMessage[];
+	/** User and assistant messages the live limit hid since the last reset, excluding pinned rows. */
+	hiddenTranscriptMessages?: number;
 	/** Canonical events consumed by a focus replay but absent from its displayed rows. */
 	replaySources?: {
 		readonly original: ReadonlyMap<number, AgentMessage>;
@@ -493,16 +495,28 @@ export function getReadableCompactionEntry(
 	return null;
 }
 
-/** A frame rescue immediately supersedes its snapcompact marker. Count only the visible one. */
-function replacedSnapcompact(entry: CompactionEntry, next: SessionEntry | undefined): boolean {
-	return (
-		next?.type === "compaction" &&
-		entry.method === "snapcompact" &&
-		next.method === "snapcompact" &&
-		next.parentId === entry.id &&
-		next.firstKeptEntryId === entry.firstKeptEntryId &&
-		next.tokensBefore === entry.tokensBefore
-	);
+/** The live window treats hidden eval snapshots written at compaction as part of the same
+ * rescue. Full transcripts keep their original rule that the two markers must be adjacent. */
+function replacedSnapcompact(path: readonly SessionEntry[], index: number, bounded: boolean): boolean {
+	const entry = path[index];
+	if (entry.type !== "compaction" || entry.method !== "snapcompact") return false;
+	let parent = entry.id;
+	for (let i = index + 1; i < path.length; i++) {
+		const next = path[i];
+		if (next.parentId !== parent) return false;
+		if (next.type === "compaction") {
+			return (
+				next.method === "snapcompact" &&
+				next.firstKeptEntryId === entry.firstKeptEntryId &&
+				next.tokensBefore === entry.tokensBefore
+			);
+		}
+		if (!bounded || !isTranscriptEntry(next)) return false;
+		const snapshot = transcriptEntryMessage(next);
+		if (!isEvalStateContext(snapshot) || snapshot.display) return false;
+		parent = next.id;
+	}
+	return false;
 }
 
 /** Match only live starts on this branch. Forward order lets a later completion
@@ -550,15 +564,15 @@ function transcriptWindow(
 	path: readonly SessionEntry[],
 	options: BuildSessionContextOptions,
 	reset: number,
-): { start: number; pinned: Map<number, SessionEntry>; terminal?: boolean } {
+): { start: number; pinned: Map<number, SessionEntry>; terminal?: boolean } | undefined {
 	let remaining = options.compactionHistoryLimit ?? 0;
+	if (!Number.isSafeInteger(remaining) || remaining <= 0) return undefined;
 	const pinned = new Map<number, SessionEntry>();
-	if (!Number.isSafeInteger(remaining) || remaining <= 0) return { start: 0, pinned };
 	const floor = reset + 1;
 	let start = floor;
 	for (let i = path.length - 1; i >= floor; i--) {
 		const entry = path[i];
-		if (entry.type !== "compaction" || replacedSnapcompact(entry, path[i + 1])) continue;
+		if (entry.type !== "compaction" || replacedSnapcompact(path, i, true)) continue;
 		if (--remaining === 0) {
 			start = i;
 			break;
@@ -571,23 +585,22 @@ function transcriptWindow(
 	let first: "request" | "continuation" | undefined;
 	for (let i = path.length - 1; i >= start; i--) {
 		const entry = path[i];
-		if (entry.type === "custom_message") {
-			const message = customMessageEntryMessage(entry);
-			if (message) first = transcriptTurn(message) ?? first;
-		} else if (entry.type === "message") {
-			const message = entry.message;
-			first = transcriptTurn(message) ?? first;
-			if (message.role === "toolResult") {
-				needed.add(message.toolCallId);
-			} else if (message.role === "assistant") {
-				for (const block of message.content) if (block.type === "toolCall") needed.delete(block.id);
-			}
+		if (!isTranscriptEntry(entry)) continue;
+		const message = transcriptEntryMessage(entry);
+		if (!message) continue;
+		first = transcriptTurn(message) ?? first;
+		if (message.role === "toolResult") {
+			needed.add(message.toolCallId);
+		} else if (message.role === "assistant") {
+			for (const block of message.content) if (block.type === "toolCall") needed.delete(block.id);
 		}
 	}
 
 	let needRequest = first !== "request";
 	let terminal = first === undefined;
 	let keepLastAnswer = terminal;
+	// Walking backwards, a steer can precede discovery of the late call it belongs to.
+	const deferredSteers: number[] = [];
 	// A detached call has already returned. Only retain its running snapshot
 	// when there is a matching call on this branch and the job is still active.
 	const background = activeBackgroundResults(path, floor, start, options.keepBackgroundResult);
@@ -597,10 +610,15 @@ function transcriptWindow(
 			entry.type === "custom_message" ||
 			(entry.type === "message" && (entry.message.role === "user" || entry.message.role === "custom"))
 		) {
-			if (!needRequest) continue;
+			if (!needRequest && !needed.size) continue;
 			const message = transcriptEntryMessage(entry);
 			const request = message && transcriptTurn(message);
 			if (!request) continue;
+			if (!needRequest) {
+				if (request === "continuation") deferredSteers.push(i);
+				else deferredSteers.length = 0;
+				continue;
+			}
 			pinned.set(i, entry);
 			needRequest = request === "continuation";
 			keepLastAnswer = false;
@@ -629,6 +647,8 @@ function transcriptWindow(
 				content.length === message.content.length ? entry : { ...entry, message: { ...message, content } },
 			);
 			if (needed.size < before) {
+				for (const steer of deferredSteers) pinned.set(steer, path[steer]);
+				deferredSteers.length = 0;
 				terminal = false;
 				needRequest = true;
 			}
@@ -799,6 +819,7 @@ export function buildBranchContext(
 	// 3. Emit messages after compaction
 	const messages: AgentMessage[] = [];
 	const cacheMissExplainedAt: boolean[] = [];
+	let hiddenTranscriptMessages = 0;
 	let terminalPinCount: number | undefined;
 	let replaySources: { original: Map<number, AgentMessage>; hidden: AgentMessage[] } | undefined;
 	let usageBefore: Map<number, ReplayUsage> | undefined;
@@ -915,8 +936,9 @@ export function buildBranchContext(
 	if (options?.transcript && !options.collapseCompactedHistory) {
 		// Emit pinned rows and then the visible suffix in journal order. Full exports
 		// omit the live limit and retain all history, including entries before /clear.
-		const { start, pinned, terminal } = transcriptWindow(path, options, resetBoundaryIdx);
-		if (options.collectReplaySources && !options.diagnosticTranscript && options.compactionHistoryLimit) {
+		const bounded = transcriptWindow(path, options, resetBoundaryIdx);
+		const start = bounded?.start ?? 0;
+		if (bounded && options.collectReplaySources && !options.diagnosticTranscript) {
 			replaySources = { original: new Map(), hidden: [] };
 		}
 		// Replay the same clock, reset and billing rules as the renderer, even across
@@ -932,13 +954,16 @@ export function buildBranchContext(
 		// Hidden entries still determine whether the next assistant row reports a cache reset.
 		for (let i = 0; i < start; i++) {
 			const entry = path[i];
-			const pin = pinned.get(i);
+			const pin = bounded?.pinned.get(i);
 			if (pin) checkpoint();
 			// A queued prompt before /clear is hidden too, but cannot contribute to this turn.
 			const active = i > resetBoundaryIdx ? tally : undefined;
-			if ((active || replaySources) && (entry.type === "message" || entry.type === "custom_message")) {
+			if ((active || replaySources) && isTranscriptEntry(entry)) {
 				const message = transcriptEntryMessage(entry);
-				if (message && !pin) replaySources?.hidden.push(message);
+				if (message && !pin) {
+					replaySources?.hidden.push(message);
+					if (active && (message.role === "user" || message.role === "assistant")) hiddenTranscriptMessages++;
+				}
 				if (active && message?.role === "assistant") {
 					if (pin && pin !== entry) replaySources?.original.set(messages.length, message);
 					active.add(message);
@@ -955,12 +980,12 @@ export function buildBranchContext(
 			if (entry.type === "message") trackMessageCacheState(entry.message);
 		}
 		checkpoint();
-		if (terminal && messages.length) terminalPinCount = messages.length;
+		if (bounded?.terminal && messages.length) terminalPinCount = messages.length;
 		for (let index = start; index < path.length; index++) {
 			const entry = path[index];
 			handleEntryResetTracking(entry);
 			if (entry.type === "compaction") {
-				if (replacedSnapcompact(entry, path[index + 1])) continue;
+				if (replacedSnapcompact(path, index, !!bounded)) continue;
 				const active = entry.id === compaction?.id;
 				const snapcompactArchive = active ? snapcompact.getPreservedArchive(entry.preserveData) : undefined;
 				pushMessage(
@@ -1328,6 +1353,7 @@ export function buildBranchContext(
 		messages:
 			options?.transcript && options.diagnosticTranscript ? messages.map(diagnosticTranscriptMessage) : messages,
 		cacheMissExplainedAt: options?.transcript ? cacheMissExplainedAt : undefined,
+		...(hiddenTranscriptMessages && { hiddenTranscriptMessages }),
 		...(terminalPinCount && { terminalPinCount }),
 		...(replaySources && { replaySources }),
 		...(usageBefore && { usageBefore }),

@@ -68,9 +68,9 @@ import {
 } from "../../session/foreign-session-import";
 import type { ForeignSessionInfo, ForeignSessionSource } from "../../session/foreign-session-store";
 import { previewModelCompactionPoint, setModelCompactionPoint } from "../../session/model-compaction-threshold";
-import { isTranscriptEntry, type TranscriptEntry } from "../../session/session-context";
+import { isTranscriptEntry } from "../../session/session-context";
 import { isUserRequestEntry } from "../../session/transcript/transcript-entry";
-import { jobResults } from "../../session/transcript/tool-execution";
+import { branchJobResults, JOB_RESULT_CUSTOM_TYPE, jobResults } from "../../session/transcript/tool-execution";
 import type { TurnAct, TurnMessage } from "../../session/transcript/transcript-actions";
 import type { SessionEntry, SessionTreeNode } from "../../session/session-entries";
 import {
@@ -232,6 +232,8 @@ interface BranchIndex {
 	readonly byId: ReadonlyMap<string, SessionTreeNode>;
 	/** The nodes with a transcript entry at or under them. */
 	readonly carries: ReadonlySet<SessionTreeNode>;
+	/** Metadata-only tails with a job completion, after the last selectable turn. */
+	readonly settles: ReadonlySet<SessionTreeNode>;
 }
 
 function indexBranches(roots: readonly SessionTreeNode[]): BranchIndex {
@@ -247,11 +249,17 @@ function indexBranches(roots: readonly SessionTreeNode[]): BranchIndex {
 	// Children before parents. A usage record journaled after the turn that goes on is a newer child, yet no
 	// continuation.
 	const carries = new Set<SessionTreeNode>();
+	const settles = new Set<SessionTreeNode>();
 	for (let index = order.length - 1; index >= 0; index--) {
 		const node = order[index]!;
 		if (isTranscriptEntry(node.entry) || node.children.some(child => carries.has(child))) carries.add(node);
+		else if (
+			(node.entry.type === "custom" && node.entry.customType === JOB_RESULT_CUSTOM_TYPE) ||
+			node.children.some(child => settles.has(child))
+		)
+			settles.add(node);
 	}
-	return { roots, byId, carries };
+	return { roots, byId, carries, settles };
 }
 
 /**
@@ -280,13 +288,19 @@ function forkSiblings(index: BranchIndex, entryId: string): SessionTreeNode[] {
  */
 function siblingBranchPaths(index: BranchIndex, entryId: string): BranchVariantPath[] {
 	return forkSiblings(index, entryId).map(sibling => {
-		const entries: TranscriptEntry[] = [];
+		const path: SessionEntry[] = [];
 		let node: SessionTreeNode | undefined = sibling;
 		while (node) {
-			if (isTranscriptEntry(node.entry)) entries.push(node.entry);
-			node = node.children.findLast(child => index.carries.has(child));
+			path.push(node.entry);
+			node =
+				node.children.findLast(child => index.carries.has(child)) ??
+				node.children.findLast(child => index.settles.has(child));
 		}
-		return { rootId: sibling.entry.id, entries };
+		return {
+			rootId: sibling.entry.id,
+			entries: path.filter(isTranscriptEntry),
+			history: { path, jobResults: jobResults(path) },
+		};
 	});
 }
 
@@ -1615,7 +1629,8 @@ export class SelectorController {
 
 	/** The rewind selector (Esc Esc), its outline on the latest turn, or on entry `startAt` (a turn's Rewind to here…). */
 	async showUserMessageSelector(options?: RewindOpen): Promise<void> {
-		const entries = this.ctx.sessionManager.getBranch().filter(isTranscriptEntry);
+		const branch = this.ctx.sessionManager.getBranch();
+		const entries = branch.filter(isTranscriptEntry);
 		if (!hasRewindPoint(entries)) {
 			this.ctx.showStatus("No messages to branch from");
 			return;
@@ -1636,22 +1651,23 @@ export class SelectorController {
 			// transcript, and the normal screen stays untouched until the rewind
 			// itself rewrites it.
 			const native = this.ctx.shell.native();
+			const history = { path: branch, jobResults: branchJobResults(sessionManager.getEntries(), branch) };
 			const overlay = this.#showScreen(
 				() =>
 					fullscreenMenuView(
 						"rewind",
 						RewindSelector({
 							entries,
-							jobResults: jobResults(sessionManager.getEntries()),
+							jobResults: history.jobResults,
 							siblingPaths: entryId => siblingBranchPaths(branchIndex(), entryId),
 							branchesAt: entryId => forkSiblings(branchIndex(), entryId).length + 1,
 							branchCount: entryId =>
 								(leavesUnder ??= sessionLeafCounts(forest, sessionManager.getLeafId())).get(entryId) ?? 1,
 							...options,
 							terminalRows: () => this.ctx.shell.size().rows,
-							...(native
-								? { replica: (turns, clipped) => this.ctx.createTranscriptReplica(turns, clipped) }
-								: {}),
+							replica: native
+								? (turns, clipped, lane = history) => this.ctx.createTranscriptReplica(turns, clipped, lane)
+								: undefined,
 							onSelect: (entryId, part) =>
 								void this.#rewindTo(entryId, {
 									done,
@@ -1984,7 +2000,8 @@ export class SelectorController {
 	async showCopySelector(): Promise<void> {
 		// The session on screen: a focused subagent's transcript, else the main one.
 		const session = this.ctx.viewSession;
-		const entries = session.sessionManager.getBranch().filter(isTranscriptEntry);
+		const branch = session.sessionManager.getBranch();
+		const entries = branch.filter(isTranscriptEntry);
 		if (entries.length === 0) {
 			this.ctx.showStatus("Nothing to copy yet.");
 			return;
@@ -1998,7 +2015,7 @@ export class SelectorController {
 						"copy",
 						CopySelector({
 							entries,
-							jobResults: jobResults(session.sessionManager.getEntries()),
+							jobResults: branchJobResults(session.sessionManager.getEntries(), branch),
 							onPick: (content, label) => {
 								done();
 								if (!content.trim()) {

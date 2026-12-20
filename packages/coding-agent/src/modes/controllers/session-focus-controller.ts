@@ -19,10 +19,12 @@ import { sameMessageContent, sessionMessagePersistenceKey } from "../../session/
 import {
 	asyncJobState,
 	backgroundJobIds,
+	branchToolUpdates,
 	isSettledJobFrame,
 	matchesJobFrame,
+	newerTaskFrame,
 } from "../../session/transcript/tool-execution";
-import type { InteractiveModeContext } from "../types";
+import type { InteractiveModeContext, PendingTool } from "../types";
 
 /** Cached terminal frames can present file changes even without a card. AgentSession
  * caches one frame per call ID. Index those frames so a long hidden history is
@@ -31,6 +33,7 @@ function replayableUpdates(
 	updates: readonly ToolExecutionUpdateEvent[],
 	hidden: readonly AgentMessage[] | undefined,
 	visibleResults: ReadonlyMap<string, ToolResultMessage>,
+	pendingTools: ReadonlyMap<string, PendingTool>,
 ): readonly ToolExecutionUpdateEvent[] {
 	if (!hidden?.length) return updates;
 	const candidates = new Map<string, { toolName: string; ids: Set<string> }>();
@@ -57,11 +60,15 @@ function replayableUpdates(
 		if (!isSettledJobFrame(event.partialResult.details)) return true;
 		const visible = visibleResults.get(event.toolCallId);
 		if (!visible) return candidates.has(event.toolCallId);
-		return (
-			visible.toolName === event.toolName &&
-			asyncJobState(visible.details) === "running" &&
-			matchesJobFrame(backgroundJobIds(visible.details), event.partialResult.details)
-		);
+		if (visible.toolName !== event.toolName) return false;
+		if (asyncJobState(visible.details) === "running")
+			return matchesJobFrame(backgroundJobIds(visible.details), event.partialResult.details);
+		// A returned task can wake and finish between restoring its card and reading the live cache.
+		const card = pendingTools.get(event.toolCallId);
+		const ids = card?.backgroundJobIds;
+		const details = card?.call?.facts.result()?.details;
+		if (!ids || asyncJobState(details) !== "running") return false;
+		return !!newerTaskFrame(visible.toolName, visible.details, event, { ids, details });
 	});
 }
 
@@ -610,7 +617,12 @@ export class SessionFocusController {
 		const liveRead = queue.length;
 		const consumed = hidden?.length ? hiddenReplayEvents(queue, hidden, target, attachedAt) : undefined;
 		const live = target.agent.state.streamMessage;
-		const running = replayableUpdates(target.activeToolExecutionUpdates(), hidden, resultTools);
+		const running = replayableUpdates(
+			branchToolUpdates(target.sessionManager, target.activeToolExecutionUpdates()),
+			hidden,
+			resultTools,
+			this.ctx.pendingTools,
+		);
 		const restored = this.#runSerialized(generation, async () => {
 			// The queued events have drained. Do not retain the hidden history in the subscription.
 			hidden = undefined;

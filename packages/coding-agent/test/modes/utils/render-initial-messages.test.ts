@@ -13,7 +13,11 @@ import { legacyTextToRichText } from "@oh-my-pi/pi-coding-agent/atoms/legacy";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { ExtensionActions, ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
 import { ExtensionUiController } from "@oh-my-pi/pi-coding-agent/modes/controllers/extension-ui-controller";
-import type { ToolActivityMode } from "@oh-my-pi/pi-coding-agent/modes/settings";
+import {
+	cfgDisplayCollapseCompacted,
+	cfgDisplayCompactionHistoryLimit,
+	type ToolActivityMode,
+} from "@oh-my-pi/pi-coding-agent/modes/settings";
 import { UiHelpers } from "@oh-my-pi/pi-coding-agent/modes/utils/ui-helpers";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import {
@@ -35,6 +39,8 @@ import { TempDir } from "@oh-my-pi/pi-utils";
 import { ZERO_USAGE } from "../../helpers/agent-session-9";
 import { contextDisplay, createInteractiveModeContext, renderTranscript } from "../../helpers/interactive-mode-context";
 import { writeJsonl } from "../../helpers/session-dirs-3";
+import { useModeHarness } from "../../helpers/tcodingagen19";
+import { transcriptText } from "../../helpers/transcript-text";
 
 const restoreTheme = currentTheme();
 
@@ -88,7 +94,7 @@ function toolResult(
 	} as AgentMessage;
 }
 
-const users = (prefix: string, length: number): AgentMessage[] =>
+const users = (prefix: string, length: number): Message[] =>
 	Array.from({ length }, (_, index) => ({ role: "user", content: `${prefix}${index}`, timestamp: index }));
 
 function transcriptWith(messages: AgentMessage[] = []): SessionContext {
@@ -149,6 +155,22 @@ async function rendered(messages: AgentMessage[], options?: RenderOptions) {
 }
 
 describe("UiHelpers.renderInitialMessages", () => {
+	it.each(["focused", "guest"])("omits the unavailable /tree action from a %s history notice", async kind => {
+		const journal = SessionManager.inMemory();
+		const old = journal.appendMessage({ role: "user", content: "hidden question", timestamp: 1 });
+		journal.appendCompaction("boundary", undefined, old, 500);
+		journal.appendMessage({ role: "user", content: "visible question", timestamp: 2 });
+		const h = makeRenderCtx(journal.buildSessionContext({ transcript: true, compactionHistoryLimit: 1 }));
+		Object.defineProperty(h.ctx, kind === "focused" ? "focusedAgentId" : "collabGuest", {
+			configurable: true,
+			value: kind === "focused" ? "Worker" : {},
+		});
+		await h.helpers.renderInitialMessages();
+		expect(h.text()).toContain("1 earlier message hidden");
+		expect(h.text()).not.toContain("/tree");
+		expect(h.text()).toContain("visible question");
+	});
+
 	it("restores the previous exchange on a rewind to a terminal compaction instead of leaving just a divider", async () => {
 		resetSettingsForTest();
 		await Settings.init({
@@ -421,6 +443,102 @@ describe("UiHelpers.renderInitialMessages", () => {
 	});
 });
 
+describe("InteractiveMode history changes during replay", () => {
+	const h = useModeHarness({
+		sessionManager: dir => SessionManager.inMemory(dir),
+		session: () => ({ settings: Settings.instance }),
+	});
+
+	it("commits just the new focus window when the limit changes between chunks", async () => {
+		const { mode, session } = h;
+		cfgDisplayCollapseCompacted.set(session.settings, false);
+		await mode.init({ suppressWelcomeIntro: true });
+		const journal = session.sessionManager;
+		const first = journal.appendMessage({ role: "user", content: "OLD_PROMPT", timestamp: 1 });
+		for (const prompt of users("OLDER_", 96)) journal.appendMessage(prompt);
+		journal.appendCompaction("summary", undefined, first, 9000);
+		journal.appendMessage({ role: "user", content: "LATEST_PROMPT", timestamp: 2 });
+		const render = mode.renderSessionContextIncrementally.bind(mode);
+		let changed = false;
+		mode.renderSessionContextIncrementally = (context, options) =>
+			render(context, options, () => {
+				if (changed) return;
+				changed = true;
+				cfgDisplayCompactionHistoryLimit.set(session.settings, 1);
+			});
+		const committed: string[][] = [];
+		await mode.renderInitialMessages({
+			focus: true,
+			onCommit: context => committed.push(context.messages.map(message => message.role)),
+		});
+		expect(committed).toEqual([["compactionSummary", "user"]]);
+		const text = transcriptText(mode.shell);
+		expect(text).not.toMatch(/OLD_PROMPT|OLDER_/);
+		expect(count(text, "LATEST_PROMPT")).toBe(1);
+		expect(text.match(/\b97\b.*\/tree/g)).toHaveLength(1);
+	});
+
+	async function startWithEarlierReply() {
+		const { mode, session } = h;
+		cfgDisplayCollapseCompacted.set(session.settings, false);
+		cfgDisplayCompactionHistoryLimit.set(session.settings, 1);
+		await mode.init({ suppressWelcomeIntro: true });
+		const journal = session.sessionManager;
+		const first = journal.appendMessage({ role: "user", content: "OLD_PROMPT", timestamp: 1 });
+		journal.appendMessage(assistant([{ type: "text", text: "[Earlier reply](earlier.md)" }]));
+		journal.appendCompaction("summary", undefined, first, 9000);
+		journal.appendMessage({ role: "user", content: "Next request", timestamp: 2 });
+		journal.appendMessage(assistant([{ type: "text", text: "[Latest reply](latest.md)" }]));
+	}
+
+	const visibleLinks = () =>
+		h.mode.shell.transcript.blocks().flatMap(block => {
+			const entry = h.mode.transcriptEntry(block);
+			return entry?.kind === "assistant" ? [...entry.view.linkTargets().values()] : [];
+		});
+
+	it("resolves newly visible links when the window expands during link resolution", async () => {
+		await startWithEarlierReply();
+		const { mode, session } = h;
+		mode.resolveAssistantMessageLinkHrefs = async hrefs => {
+			cfgDisplayCompactionHistoryLimit.set(session.settings, 0);
+			return new Map(hrefs.map(href => [href, `file:///test/${href}`]));
+		};
+		await mode.renderInitialMessages({ preserveExistingChat: true });
+		expect(visibleLinks()).toEqual(["file:///test/earlier.md", "file:///test/latest.md"]);
+	});
+
+	it("leaves transient rows in place when only the inactive limit changes", async () => {
+		const { mode, session } = h;
+		cfgDisplayCollapseCompacted.set(session.settings, true);
+		await mode.init({ suppressWelcomeIntro: true });
+		await mode.renderInitialMessages();
+		mode.showStatus("TRANSIENT_STATUS");
+		expect(transcriptText(mode.shell)).toContain("TRANSIENT_STATUS");
+		cfgDisplayCompactionHistoryLimit.set(session.settings, 3);
+		await h.term.settle();
+		expect(transcriptText(mode.shell)).toContain("TRANSIENT_STATUS");
+	});
+
+	it("keeps a prompt submitted while the newly expanded history resolves a link", async () => {
+		await startWithEarlierReply();
+		const { mode, session, term } = h;
+		await mode.renderInitialMessages();
+		mode.resolveAssistantMessageLinkHrefs = async () => {
+			mode.startPendingSubmission({ text: "NEW_SUBMISSION" });
+			return new Map([["earlier.md", "file:///test/earlier.md"]]);
+		};
+		cfgDisplayCompactionHistoryLimit.set(session.settings, 0);
+		await term.settle();
+		const text = transcriptText(mode.shell);
+		expect(text).toContain("OLD_PROMPT");
+		expect(visibleLinks()).toContain("file:///test/earlier.md");
+		expect(count(text, "NEW_SUBMISSION")).toBe(1);
+		expect(mode.cancelPendingSubmission()).toBe(true);
+		expect(transcriptText(mode.shell)).not.toContain("NEW_SUBMISSION");
+	});
+});
+
 describe("UiHelpers.renderInitialMessages — responsiveness", () => {
 	/** Chunk boundaries an idle rebuild yields to the event loop at. */
 	async function countRebuildChunks(messages: AgentMessage[]): Promise<number> {
@@ -510,7 +628,7 @@ describe("UiHelpers.renderInitialMessages — responsiveness", () => {
 	])("replay convergence $name", async ({ lengthAt, passes }) => {
 		const harness = makeRenderCtx(transcriptWith());
 		let call = 0;
-		spyOn(harness.ctx.viewSession.sessionManager, "getEntries").mockImplementation(
+		spyOn(harness.ctx.viewSession.sessionManager, "getEntriesView").mockImplementation(
 			() => Array.from({ length: lengthAt(call++) }, () => ({ type: "message" })) as never,
 		);
 		await harness.helpers.renderInitialMessages();

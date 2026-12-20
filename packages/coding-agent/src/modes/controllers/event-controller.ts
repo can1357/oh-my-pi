@@ -93,7 +93,7 @@ import { closeOpenWait, displaceableBy, joinNotify, settleOpenWait } from "../ut
 import { requestUsage, TurnUsageTally } from "../view-model/overlays/usage-row";
 import { isWarpCliAgentProtocolActive } from "../warp-events";
 import { ComposerPredictionController } from "./composer-prediction-controller";
-import { presentKeyedRow, presentUsageRow, recapBlock } from "./event-blocks";
+import { hiddenHistoryLabel, hiddenHistoryRow, presentKeyedRow, presentUsageRow, recapBlock } from "./event-blocks";
 import { usageMetrics } from "../../ui/overlays/panels/usage-row";
 import type { WaitRun } from "../../ui/tools/wait";
 import { StreamingRevealController } from "./streaming-reveal";
@@ -367,6 +367,9 @@ export class EventController {
 		{
 			all: ReadonlySet<TranscriptBlock>;
 			prompts: ReadonlySet<TranscriptBlock>;
+			divider: AgentMessage;
+			onRequest: number;
+			onSteer: number;
 		}
 	>();
 	/** When the last completed run ended; stale turn clocks are dropped against it. */
@@ -1931,8 +1934,12 @@ export class EventController {
 		reportProgramResume();
 	}
 
-	inheritTerminalPins(all: ReadonlySet<TranscriptBlock>, prompts: ReadonlySet<TranscriptBlock>): void {
-		this.#terminalPins.set(this.ctx.transcriptBlocks, { all, prompts });
+	inheritTerminalPins(
+		all: ReadonlySet<TranscriptBlock>,
+		prompts: ReadonlySet<TranscriptBlock>,
+		notice: { divider: AgentMessage; onRequest: number; onSteer: number },
+	): void {
+		this.#terminalPins.set(this.ctx.transcriptBlocks, { all, prompts, ...notice });
 	}
 
 	hasTerminalPins(): boolean {
@@ -1946,6 +1953,12 @@ export class EventController {
 		const turn = transcriptTurn(message);
 		if (!turn) return;
 		this.#terminalPins.delete(transcriptBlocks);
+		const divider = transcriptBlocks.get(pins.divider);
+		const hidden = turn === "continuation" ? pins.onSteer : pins.onRequest;
+		if (hidden && divider && !divider.node.disposed) {
+			const label = hiddenHistoryLabel(this.ctx, hidden);
+			this.ctx.present(() => hiddenHistoryRow(label), { before: divider });
+		}
 		// A continuation still needs its initiating prompt and steers, just as on replay.
 		const keep = shell.transcript
 			.blocks()

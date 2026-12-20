@@ -8,6 +8,7 @@ import { batch, jsx } from "@oh-my-pi/pi-tui";
 import { logger } from "@oh-my-pi/pi-utils";
 import type { RichText, RichTextPart } from "@oh-my-pi/pi-wire";
 import { legacyTextToRichText, richTextToLlmText, richTextToPlainCopy } from "../../atoms";
+import { combine } from "../../config/registry";
 import { settings } from "../../config/settings";
 import { logoIcon } from "../../config/provider-icons";
 import { InternalUrlRouter } from "../../internal-urls";
@@ -35,6 +36,10 @@ import { TranscriptReplayPrefix } from "../../session/transcript/replay-prefix";
 import { ServedModelTracker } from "../../session/transcript/served-model-marker";
 import {
 	asyncJobState,
+	branchJobResults,
+	branchToolUpdates,
+	canFollowTaskWake,
+	canParkAsBackground,
 	followsViewportOnly,
 	isSettledJobFrame,
 	matchingJobResult,
@@ -44,6 +49,7 @@ import {
 	parksAsBackground,
 	readMediaPath,
 	settleWithJobFrame,
+	sharesBackgroundJob,
 	toolRenderName,
 } from "../../session/transcript/tool-execution";
 import {
@@ -68,7 +74,13 @@ import { imageAttachmentSource } from "../../utils/image-source";
 import { previewLine, TRUNCATE_LENGTHS } from "../../utils/render-utils";
 import type { IrcExpiryReplay, ParkedAnchors, ParkedIrcExpiry } from "../controllers/event-controller";
 import { decodeStreamedToolArgs, streamingStringKeysForTool } from "../controllers/tool-args-reveal";
-import { presentKeyedRow, presentUsageRow, recapBlock } from "../controllers/event-blocks";
+import {
+	hiddenHistoryLabel,
+	hiddenHistoryRow,
+	presentKeyedRow,
+	presentUsageRow,
+	recapBlock,
+} from "../controllers/event-blocks";
 import { usageMetrics } from "../../ui/overlays/panels/usage-row";
 import { extractVisibleAssistantText } from "../rpc/rpc-live";
 import {
@@ -90,6 +102,7 @@ import type {
 	RenderSessionContextOptions,
 } from "../types";
 import { type ShowStatusOptions, statusDelivery } from "../view-model/chrome/status-notice";
+import type { RewindHistory } from "../view-model/overlays/rewind-selector";
 import { type RequestUsage, requestUsage, showsUsage, TurnUsageTally } from "../view-model/overlays/usage-row";
 import {
 	materializeImageReferenceLinks,
@@ -129,13 +142,19 @@ export type ReplayTarget = Pick<
 /** What a history replay reads of a session context. */
 export type ReplayContext = Pick<
 	SessionContext,
-	"messages" | "cacheMissExplainedAt" | "nextCacheMissExplained" | "terminalPinCount" | "usageBefore"
+	| "messages"
+	| "cacheMissExplainedAt"
+	| "nextCacheMissExplained"
+	| "terminalPinCount"
+	| "usageBefore"
+	| "hiddenTranscriptMessages"
 > & {
 	/**
 	 * The messages are a later part of the session (a branch's tail, a sibling branch below its
 	 * fork): the run they open in may have started above them.
 	 */
 	readonly clipped?: boolean;
+	readonly rewind?: RewindHistory;
 };
 
 const NO_BLOCKS: ReadonlySet<TranscriptBlock> = new Set();
@@ -167,6 +186,12 @@ function waitForImmediate(): Promise<void> {
 	const { promise, resolve } = Promise.withResolvers<void>();
 	setImmediate(resolve);
 	return promise;
+}
+
+function renderInOneBatch(steps: Generator<void, void, void>): void {
+	batch(() => {
+		while (!steps.next().done) {}
+	});
 }
 
 type AddMessageOptions = {
@@ -240,6 +265,12 @@ interface NoticeSession extends AgentViewSession {
 	[kActiveModelNotice]?: { sessionId: string; provider: string; id: string };
 }
 
+/** Undefined is the collapsed view. A saved inline limit is dormant until that view is turned off. */
+export const cfgInlineHistoryLimit = combine(
+	{ collapsed: cfgDisplayCollapseCompacted, limit: cfgDisplayCompactionHistoryLimit },
+	({ collapsed, limit }) => (collapsed ? undefined : limit),
+);
+
 /** What a replay of a session draws from: a parked view of it still shows the same while this is unchanged. */
 interface ViewKey {
 	readonly sessionId: string;
@@ -249,8 +280,7 @@ interface ViewKey {
 	readonly navigation: number;
 	readonly streaming: boolean;
 	readonly runStartedAt: number | undefined;
-	readonly collapsed: boolean;
-	readonly compactionHistoryLimit: number;
+	readonly inlineHistoryLimit: number | undefined;
 }
 
 function viewKey(session: AgentSession): ViewKey {
@@ -263,8 +293,7 @@ function viewKey(session: AgentSession): ViewKey {
 		navigation: manager.branchNavigationRevision,
 		streaming: session.isStreaming,
 		runStartedAt: session.runStartedAt,
-		collapsed: cfgDisplayCollapseCompacted.get(settings),
-		compactionHistoryLimit: cfgDisplayCompactionHistoryLimit.get(settings),
+		inlineHistoryLimit: cfgInlineHistoryLimit.get(settings),
 	};
 }
 
@@ -274,8 +303,7 @@ function canExtendView(a: ViewKey, b: ViewKey): boolean {
 		a.sessionId === b.sessionId &&
 		a.navigation === b.navigation &&
 		a.revision === b.revision &&
-		a.collapsed === b.collapsed &&
-		a.compactionHistoryLimit === b.compactionHistoryLimit &&
+		a.inlineHistoryLimit === b.inlineHistoryLimit &&
 		(a.entries < b.entries || (a.entries === b.entries && a.leaf === b.leaf))
 	);
 }
@@ -289,8 +317,7 @@ function sameViewKey(a: ViewKey, b: ViewKey): boolean {
 		a.navigation === b.navigation &&
 		a.streaming === b.streaming &&
 		a.runStartedAt === b.runStartedAt &&
-		a.collapsed === b.collapsed &&
-		a.compactionHistoryLimit === b.compactionHistoryLimit
+		a.inlineHistoryLimit === b.inlineHistoryLimit
 	);
 }
 
@@ -363,7 +390,7 @@ function hasRunningJob(details: unknown, running: ReadonlySet<string>): boolean 
  * Its ordinary progress must never replace that job's recorded result. */
 function liveJobFrame(message: ToolResultMessage, ids: readonly string[], event: ToolExecutionUpdateEvent | undefined) {
 	if (!event || event.toolName !== message.toolName) return;
-	if (ids.length && !backgroundJobIds(event.partialResult.details).some(id => ids.includes(id))) return;
+	if (ids.length && !sharesBackgroundJob(ids, event.partialResult.details)) return;
 	return event.partialResult;
 }
 
@@ -380,10 +407,8 @@ export class UiHelpers {
 	#replaysInFlight = 0;
 	/** `initialChatRendered` to restore when the latest replay ends without committing. */
 	#chatRenderedBeforeReplay = false;
-	/** Bumped by {@link restartTranscriptReplay}; a replay pass that saw it move rebuilds again. */
-	#textRendererSetVersion = 0;
-	/** The text renderer set changed while a replay was in flight; the commit retires stale scrollback. */
-	#textRendererSetChangedDuringReplay = false;
+	/** A synchronous redraw requested during a queued replay invalidates the stage, not the caller's onCommit. */
+	#rebuildRevision = 0;
 	/** The session whose transcript the last commit showed. */
 	#shown: AgentViewSession | undefined;
 	/** Main's view as {@link parkView} took it, for the next focus commit to park. */
@@ -542,9 +567,33 @@ export class UiHelpers {
 	 * @param options.updateFooter Update footer state
 	 */
 	renderSessionContext(sessionContext: SessionContext, options: RenderSessionContextOptions = {}): void {
-		const steps = this.#renderSessionContextSteps(sessionContext, options);
+		renderInOneBatch(this.#renderSessionContextSteps(sessionContext, options));
+	}
+
+	/** Update newly revealed links in place: a prompt or live reply can arrive during resolution. */
+	async refreshVisibleLinks(): Promise<void> {
+		const ctx = this.ctx;
+		const { viewSession, transcriptBlocks } = ctx;
+		const replies = new Set<AssistantMessage>();
+		for (const block of ctx.shell.transcript.shownBlocks()) {
+			const entry = ctx.transcriptEntry(block);
+			if (entry?.kind !== "assistant" || entry.view.model.spoken || !entry.view.finalized.peek()) continue;
+			const message = entry.view.message.peek();
+			if (message) replies.add(message);
+		}
+		const before = getAssistantMessageLinkTargets(ctx);
+		const targets = await refreshAssistantMessageLinkTargets(ctx, [...replies]);
+		if (before === targets || viewSession !== ctx.viewSession || transcriptBlocks !== ctx.transcriptBlocks) return;
 		batch(() => {
-			while (!steps.next().done) {}
+			ctx.redrawTranscriptBlocks(ctx.shell.transcript.shownBlocks(), (_block, entry) => {
+				if (entry?.kind !== "assistant") return false;
+				const message = entry.view.message.peek();
+				if (!message || !replies.has(message)) return false;
+				const selected = assistantMessageLinkTargets(message, targets);
+				if (Bun.deepEquals(selected, entry.view.linkTargets.peek())) return false;
+				entry.view.linkTargets.set(selected);
+				return true;
+			});
 		});
 	}
 
@@ -559,6 +608,7 @@ export class UiHelpers {
 
 	async #renderChunks(steps: Generator<void, void, void>, renderChunk?: () => void): Promise<void> {
 		const session = this.ctx.viewSession;
+		const revision = this.#rebuildRevision;
 		const buildChunk = (): boolean => {
 			const start = performance.now();
 			for (let i = 0; i < TRANSCRIPT_RENDER_CHUNK_MESSAGES; i++) {
@@ -571,7 +621,7 @@ export class UiHelpers {
 		while (!batch(buildChunk)) {
 			renderChunk?.();
 			await waitForImmediate();
-			if (session !== this.ctx.viewSession) return;
+			if (session !== this.ctx.viewSession || revision !== this.#rebuildRevision) return;
 		}
 	}
 
@@ -591,10 +641,12 @@ export class UiHelpers {
 		const transcript = ctx.shell.transcript;
 		// Preserved: message_start handler owns this lifecycle (see #783)
 		if (!resume) ctx.pendingTools.clear();
-		const activeFrames = new Map(
-			ctx.viewSession.activeToolExecutionUpdates?.().map(event => [event.toolCallId, event]),
+		// Each rewind column is a snapshot. Live frames belong to the viewed session, not its siblings.
+		const { rewind } = sessionContext;
+		let updates = rewind ? [] : (ctx.viewSession.activeToolExecutionUpdates?.() ?? []);
+		const runningAsyncJobs = new Set(
+			rewind ? [] : ctx.viewSession.getAsyncJobSnapshot?.()?.running.map(job => job.id),
 		);
-		const runningAsyncJobs = new Set(ctx.viewSession.getAsyncJobSnapshot?.()?.running.map(job => job.id));
 		// Reseed the cache-invalidation baseline: this rebuild re-derives every
 		// turn's marker from usage, and the last turn becomes the live baseline.
 		if (!resume) {
@@ -609,7 +661,7 @@ export class UiHelpers {
 
 		const linkTargets = getAssistantMessageLinkTargets(ctx);
 		// When each replayed call began running: with its result's time it dates the card's run, as live.
-		const entries = resume?.addedEntries ?? ctx.viewSession.sessionManager.getEntries();
+		const entries = rewind?.path ?? resume?.addedEntries ?? ctx.viewSession.sessionManager.getEntries();
 		// A subagent's view opens with its spawn's shared context; a replica shows history only.
 		const sharedContext = replica || resume ? undefined : extractSessionInit(entries)?.context;
 		if (sharedContext) {
@@ -619,7 +671,15 @@ export class UiHelpers {
 		}
 		const toolStarts = toolExecutionStartTimes(entries);
 		// The last frames of jobs that settled after their calls returned: the calls' results predate them.
-		const settledJobs = jobResults(entries);
+		const manager = ctx.viewSession.sessionManager;
+		const branch = resume || replica ? undefined : (manager.getBranchView?.() ?? manager.getBranch?.());
+		let settledJobs = rewind?.jobResults;
+		if (!settledJobs) {
+			const all = jobResults(entries);
+			settledJobs = branch?.length ? branchJobResults(entries, branch, all) : all;
+			if (settledJobs !== all) updates = branchToolUpdates(manager, updates, { all, selected: settledJobs });
+		}
+		const activeFrames = new Map(updates.map(event => [event.toolCallId, event]));
 		let readGroup: PendingTool | null = null;
 		const sealReadGroup = (): void => {
 			readGroup?.seal();
@@ -645,7 +705,7 @@ export class UiHelpers {
 		const obfuscator = isLocalAgentSession(viewSession) ? viewSession.obfuscator : undefined;
 		const stepSummaries = cfgDisplayStepSummaries.get(ctx.settings)
 			? stepSummariesFromUsage(
-					viewSession.sessionManager.getBranch(),
+					rewind?.path ?? branch ?? viewSession.sessionManager.getBranch(),
 					entries,
 					text => obfuscator?.deobfuscate(text) ?? text,
 				)
@@ -758,6 +818,7 @@ export class UiHelpers {
 				}
 			}
 		}
+		let hidden = !resume && !replica ? sessionContext.hiddenTranscriptMessages : undefined;
 		const beforePins =
 			!resume && !replica && sessionContext.terminalPinCount ? new Set(transcript.blocks()) : undefined;
 		for (let i = from; i < count; i++) {
@@ -786,10 +847,22 @@ export class UiHelpers {
 				turnUsage.restore(totals.turn);
 				ctx.lastAssistantUsage = totals.previous;
 			}
+			if (hidden && message.role === "compactionSummary") {
+				const label = hiddenHistoryLabel(this.ctx, hidden);
+				presentKeyedRow(ctx, `hidden-history:${label}`, () => hiddenHistoryRow(label));
+				hidden = undefined;
+			}
 			if (beforePins && i === sessionContext.terminalPinCount) {
-				// Include usage rows, but never the divider, welcome block or retained live tools.
+				// Retire the earlier notice with the temporary exchange and refresh its count before the divider.
 				const prompts = new Set<TranscriptBlock>();
+				let onRequest = sessionContext.hiddenTranscriptMessages ?? 0;
+				let onSteer = onRequest;
 				for (const pin of messages.slice(0, i)) {
+					if (pin.role === "user") onRequest++;
+					if (pin.role === "assistant" && pin.stopReason === "stop") {
+						onRequest++;
+						onSteer++;
+					}
 					const block = ctx.transcriptBlocks.get(pin);
 					if (block && pin.role !== "assistant") prompts.add(block);
 				}
@@ -801,6 +874,7 @@ export class UiHelpers {
 				ctx.eventController?.inheritTerminalPins(
 					new Set(transcript.blocks().filter(block => !beforePins.has(block))),
 					prompts,
+					{ divider: message, onRequest, onSteer },
 				);
 			}
 			if (message.role === "assistant") {
@@ -989,7 +1063,7 @@ export class UiHelpers {
 				const ids = backgroundJobIds(message.details);
 				// A detached task may have finished by the time its mixed call
 				// returned, then woken again without a second tool result.
-				const wakeable = message.toolName === "task" && ids.length > 0 && isSettledJobFrame(message.details);
+				const wakeable = canFollowTaskWake(message.toolName, ids, message.details);
 				const saved =
 					asyncJobState(message.details) === "running" || wakeable
 						? settledJobs.get(message.toolCallId)
@@ -1152,8 +1226,7 @@ export class UiHelpers {
 	truncateTranscriptFromMessage(message: AgentMessage): boolean {
 		if (!this.#editableInPlace()) return false;
 		// A rewind can expose earlier pinned rows. Truncating the old blocks cannot restore them.
-		if (!cfgDisplayCollapseCompacted.get(settings) && cfgDisplayCompactionHistoryLimit.get(settings) > 0)
-			return false;
+		if (cfgInlineHistoryLimit.get(settings)) return false;
 		const context = this.transcriptContext();
 		// The cut message still present means the session was not actually rewound past it.
 		if (context.messages.includes(message)) return false;
@@ -1217,16 +1290,15 @@ export class UiHelpers {
 		keepInFlight = false,
 		focus = false,
 	): SessionContext {
-		const collapseCompactedHistory = cfgDisplayCollapseCompacted.get(settings);
-		const compactionHistoryLimit = cfgDisplayCompactionHistoryLimit.get(settings);
+		const compactionHistoryLimit = cfgInlineHistoryLimit.get(settings);
 		const options = {
-			collapseCompactedHistory,
+			collapseCompactedHistory: compactionHistoryLimit === undefined,
 			includeLiveTranscript: true,
 			compactionHistoryLimit,
 			...(focus && { collectReplaySources: true }),
 			...(keepInFlight && { keepInFlightToolCalls: true }),
 		};
-		if (collapseCompactedHistory || !compactionHistoryLimit) return session.buildTranscriptSessionContext(options);
+		if (!compactionHistoryLimit) return session.buildTranscriptSessionContext(options);
 		const jobs = new Set(session.getAsyncJobSnapshot?.({ recentLimit: 0 })?.running.map(job => job.id));
 		const frames = new Map(session.activeToolExecutionUpdates?.().map(event => [event.toolCallId, event]));
 		if (!jobs.size && !frames.size) return session.buildTranscriptSessionContext(options);
@@ -1234,7 +1306,9 @@ export class UiHelpers {
 		return session.buildTranscriptSessionContext({
 			...options,
 			keepBackgroundResult: (message, recorded) => {
-				const parked = parksAsBackground(message.toolName, message.details, native);
+				// Accessing details rehydrates stowed results. Most tools can never own a live card.
+				if (!canParkAsBackground(message.toolName, native)) return false;
+				const parked = asyncJobState(message.details) === "running";
 				if (!parked && !(message.toolName === "task" && isSettledJobFrame(message.details))) return false;
 				const ids = backgroundJobIds(message.details);
 				const live = liveJobFrame(message, ids, frames.get(message.toolCallId));
@@ -1415,6 +1489,14 @@ export class UiHelpers {
 		this.ctx.shell.transcript.dropParked();
 	}
 
+	/** A direct rebuild would splice the new transcript into the middle of an unfinished pass. */
+	deferTranscriptRebuild(): boolean {
+		if (!this.#replaysInFlight || this.ctx.initialChatRendered) return false;
+		this.#rebuildRevision++;
+		this.discardParkedView();
+		return true;
+	}
+
 	/**
 	 * Rebuild the transcript from the view session. Calls run one at a time; a call
 	 * superseded by a newer one before or during its replay rolls back without
@@ -1448,6 +1530,10 @@ export class UiHelpers {
 		const transcript = ctx.shell.transcript;
 		const session = ctx.viewSession;
 		const superseded = () => generation !== this.#replayGeneration || ctx.viewSession !== session;
+		const initialRevision = this.#rebuildRevision;
+		let revision = initialRevision;
+		let limit = cfgInlineHistoryLimit.get(settings);
+		const stale = () => revision !== this.#rebuildRevision || limit !== cfgInlineHistoryLimit.get(settings);
 		// Collapsed replay keeps in-flight calls so pending tools remain routable during mid-turn rebuilds.
 		const buildContext = (): SessionContext =>
 			this.transcriptContext(ctx.viewSession, ctx.viewSession.isStreaming, options.focus);
@@ -1483,10 +1569,10 @@ export class UiHelpers {
 					this.#restoreMaps(cursor);
 					resumed = !sameViewKey(cursor.key, key) || cursor.prefix.length !== context.messages.length;
 					const ready = resumed
-						? await this.#catchUp(cursor, context, key, buildContext, superseded)
+						? await this.#catchUp(cursor, context, key, buildContext, () => superseded() || stale())
 						: { context, anchors: cursor.anchors };
 					if (superseded()) return;
-					if (ready) {
+					if (ready && !stale()) {
 						this.#unpark(ready.anchors, options);
 						committed = true;
 						options.onCommit?.(ready.context);
@@ -1496,36 +1582,43 @@ export class UiHelpers {
 					context = buildContext();
 				}
 			}
-			let replayEntryCount = session.sessionManager.getEntries().length;
-			// Resolve before replacing live block maps: streaming events may arrive during filesystem I/O.
-			await refreshAssistantMessageLinkTargets(ctx, assistantMessages(context));
-			if (superseded()) return;
-
-			const stage = () => {
+			let irc: IrcExpiryReplay | undefined;
+			let started = false;
+			while (true) {
+				revision = this.#rebuildRevision;
+				limit = cfgInlineHistoryLimit.get(settings);
+				const replayEntryCount = session.sessionManager.getEntriesView().length;
+				// Resolve before replacing live block maps: streaming events may arrive during filesystem I/O.
+				// Under continuous setting changes, finish one fresh pass synchronously with cached links.
+				const atomic = replayAttempts >= TRANSCRIPT_REPLAY_MAX_ATTEMPTS;
+				if (!atomic) {
+					await refreshAssistantMessageLinkTargets(ctx, assistantMessages(context));
+					if (superseded()) return;
+					if (stale()) {
+						replayAttempts++;
+						context = buildContext();
+						continue;
+					}
+				}
 				// Only borrow within one session and presentation configuration. Branch edits still
 				// match by actual display inputs, never by position in a possibly replaced transcript.
 				if (
 					parked &&
 					this.#parked === parked &&
 					parked.key.sessionId === ctx.session.sessionManager.getSessionId() &&
-					parked.key.collapsed === cfgDisplayCollapseCompacted.get(settings) &&
-					parked.key.compactionHistoryLimit === cfgDisplayCompactionHistoryLimit.get(settings)
+					parked.key.inlineHistoryLimit === limit
 				) {
 					parked.cursor = undefined;
 					transcript.stageRepair();
 				} else transcript.stage();
-			};
-			stage();
-			ctx.transcriptBlocks = new WeakMap();
-			ctx.pendingTools = new Map();
-			// Drops deferred `!`/`$` runs with the old transcript, then repaints the queued-message
-			// bar from the live session queue: a mid-turn rebuild (rewind, /tree) keeps the queue,
-			// so it must stay visible and editable.
-			ctx.clearPendingExecRuns();
-			ctx.updatePendingMessagesDisplay();
-			let irc: IrcExpiryReplay | undefined;
-			while (true) {
-				const passRendererSetVersion = this.#textRendererSetVersion;
+				ctx.transcriptBlocks = new WeakMap();
+				ctx.pendingTools = new Map();
+				if (!started) {
+					started = true;
+					// Drop deferred exec runs once, keeping the live message queue editable across retries.
+					ctx.clearPendingExecRuns();
+					ctx.updatePendingMessagesDisplay();
+				}
 				irc =
 					parked?.irc && parked.key.sessionId === ctx.session.sessionManager.getSessionId()
 						? parked.irc.beginReplay()
@@ -1534,47 +1627,36 @@ export class UiHelpers {
 				// halfway through rebuilding its pending tool block. A focus change queues the
 				// view's events behind its rebuild, so its replay may yield to input.
 				if (transcript.repairing || irc) {
-					await this.#renderChunks(
-						this.#renderSessionContextSteps(context, renderOptions, ctx, false, undefined, irc),
-					);
-				} else if (ctx.viewSession.isStreaming && !options.focus) {
+					const steps = this.#renderSessionContextSteps(context, renderOptions, ctx, false, undefined, irc);
+					if (atomic) renderInOneBatch(steps);
+					else await this.#renderChunks(steps);
+				} else if (atomic || (ctx.viewSession.isStreaming && !options.focus)) {
 					ctx.renderSessionContext(context, renderOptions);
 				} else {
 					await ctx.renderSessionContextIncrementally(context, renderOptions);
 				}
 				if (superseded()) return;
-				const entriesChanged = ctx.viewSession.sessionManager.getEntries().length !== replayEntryCount;
-				if (!entriesChanged && passRendererSetVersion === this.#textRendererSetVersion) break;
+				const currentEntryCount = session.sessionManager.getEntriesView().length;
+				const invalidated = stale();
+				if (atomic || (!invalidated && currentEntryCount === replayEntryCount)) break;
 				replayAttempts++;
-				if (replayAttempts >= TRANSCRIPT_REPLAY_MAX_ATTEMPTS) {
+				if (!invalidated && replayAttempts >= TRANSCRIPT_REPLAY_MAX_ATTEMPTS) {
 					// A source keeps persisting entries faster than a full replay pass
 					// completes. Accept the transcript just replayed instead of
 					// restarting forever (see TRANSCRIPT_REPLAY_MAX_ATTEMPTS).
 					logger.warn("renderInitialMessages: transcript replay did not converge; accepting current replay", {
 						attempts: replayAttempts,
 						replayEntryCount,
-						currentEntryCount: ctx.viewSession.sessionManager.getEntries().length,
+						currentEntryCount,
 					});
 					break;
 				}
-				// An extension persisted a display message, or the extension text renderer set
-				// changed, while the transcript replay yielded. The display callback stayed gated by
-				// initialChatRendered; discard the stale partial tree and replay the current session
-				// once more instead of letting a reentrant synchronous rebuild interleave.
-				context = buildContext();
-				replayEntryCount = ctx.viewSession.sessionManager.getEntries().length;
-				await refreshAssistantMessageLinkTargets(ctx, assistantMessages(context));
-				if (superseded()) return;
+				// Keep the original focus callback and display gate through the replacement pass.
 				transcript.abort();
-				stage();
-				ctx.transcriptBlocks = new WeakMap();
-				ctx.pendingTools.clear();
+				context = buildContext();
 			}
 
-			// Rows drawn with the old text renderer set are already in scrollback; retire them as
-			// the direct renderer-change rebuild does.
-			const staleRendererRows = this.#textRendererSetChangedDuringReplay && this.#chatRenderedBeforeReplay;
-			this.#textRendererSetChangedDuringReplay = false;
+			const staleRendererRows = initialRevision !== this.#rebuildRevision && this.#chatRenderedBeforeReplay;
 			// A focus change away from the view `parkView` took parks its blocks; any other replay
 			// but a focus change between other sessions drops the parked view.
 			const parking = options.focus && this.#parking?.session !== ctx.viewSession ? this.#parking : undefined;

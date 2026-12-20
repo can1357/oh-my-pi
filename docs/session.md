@@ -642,9 +642,17 @@ answer remain visible until a new turn starts. Any positive limit stops at
 the last `/clear`, even when fewer than N compactions have occurred since.
 A replacement of a snapcompact marker counts once.
 
-The default limit of 0 keeps full inline history. With `display.collapseCompacted`
-enabled the existing collapsed view takes precedence. The limit affects only
-live presentation. It leaves the session file, model context and full export intact.
+With `display.collapseCompacted` enabled, the existing collapsed view takes
+precedence. Turn it off and set the limit to 0 for full inline history,
+including history before `/clear`. The limit counts compactions. One window
+can contain many more messages than another. When the window hides earlier
+user or assistant messages, a notice above the first visible divider gives
+their count and points to `/tree`. It excludes tool results, pinned messages
+and entries before the last `/clear`.
+
+The limit affects live presentation. It leaves the session file, model context
+and HTML export intact. `omp render` always shows the full selected branch,
+regardless of the two live display settings.
 
 Algorithm:
 

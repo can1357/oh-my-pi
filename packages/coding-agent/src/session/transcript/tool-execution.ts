@@ -1,6 +1,7 @@
 import type { AgentTool } from "@oh-my-pi/pi-agent-core";
 import { isRecord } from "@oh-my-pi/pi-utils";
-import type { ToolExecutionUpdateEvent } from "../agent-session-handle";
+import type { AgentViewSessionManager, ToolExecutionUpdateEvent } from "../agent-session-handle";
+import type { SessionEntry } from "../session-entries";
 
 /** Resolves the canonical renderer key while retaining the provider's wire name in message history. */
 export function toolRenderName(wireName: string, tool: AgentTool | undefined): string {
@@ -31,8 +32,12 @@ export function backgroundJobIds(details: unknown): string[] {
 /** A single revived child reports its new jobId with the original ID in
  * jobIds. Multiple siblings can report an aggregate through any sibling. */
 export function runningTaskWakeId(frame: ToolExecutionUpdateEvent | undefined): string | undefined {
-	if (frame?.toolName !== "task" || asyncJobState(frame.partialResult.details) !== "running") return;
-	const ids = backgroundJobIds(frame.partialResult.details);
+	if (frame?.toolName === "task") return singleWakeId(frame.partialResult.details);
+}
+
+function singleWakeId(details: unknown): string | undefined {
+	if (asyncJobState(details) !== "running") return;
+	const ids = backgroundJobIds(details);
 	if (ids.length === 2 && ids[0] !== ids[1]) return ids[0];
 }
 
@@ -48,19 +53,32 @@ export function newerTaskFrame(
 	toolName: string,
 	details: unknown,
 	frame: ToolExecutionUpdateEvent | undefined,
+	restored?: { ids: readonly string[]; details: unknown },
 ): ToolExecutionUpdateEvent | undefined {
 	if (toolName !== "task" || frame?.toolName !== toolName) return;
 	if (asyncJobState(details) !== "running" && !isSettledJobFrame(details)) return;
 	const next = frame.partialResult.details;
 	const ids = backgroundJobIds(details);
-	const actual = backgroundJobIds(next);
-	if (!ids.length || !actual.some(id => ids.includes(id))) return;
+	const expected = restored ? ids.filter(id => restored.ids.includes(id)) : ids;
+	if (!sharesBackgroundJob(expected, next)) return;
 	if (asyncJobState(next) !== "running" && !isSettledJobFrame(next)) return;
 	const revision = wakeRevision(next);
-	const returned = wakeRevision(details);
-	if (revision || returned) return revision > returned ? frame : undefined;
+	// A restored card may already show a later wake than the persisted return.
+	const shown = Math.max(wakeRevision(details), wakeRevision(restored?.details));
+	if (revision || shown) return revision > shown ? frame : undefined;
+	if (restored && isSettledJobFrame(next)) {
+		// Legacy siblings can settle through any child, but two single wakes share their original ID.
+		const wakeId = singleWakeId(restored.details);
+		if (!wakeId || backgroundJobIds(next).includes(wakeId)) return frame;
+		return;
+	}
 	// Older single-child wakes carry the original ID alongside the wake ID.
-	if (isSettledJobFrame(details) && runningTaskWakeId(frame) && ids.includes(actual[1])) return frame;
+	if (isSettledJobFrame(details) && runningTaskWakeId(frame) && ids.includes(backgroundJobIds(next)[1])) return frame;
+}
+
+/** Reviving a completed task requires an explicit job match, including its original ID after a wake. */
+export function sharesBackgroundJob(expected: readonly string[], details: unknown): boolean {
+	return expected.length > 0 && backgroundJobIds(details).some(id => expected.includes(id));
 }
 
 /** Older frames may have only a call ID. When both sides identify jobs, reject
@@ -114,14 +132,18 @@ const JOB_CARD_TOOLS: Record<string, "always" | "native" | "viewport"> = {
 	eval: "native",
 };
 
+/** Check the card policy before touching a result's potentially stowed details. */
+export function canParkAsBackground(toolName: string, native: boolean): boolean {
+	const mode = JOB_CARD_TOOLS[toolName];
+	return mode === "always" || mode === "viewport" || (mode === "native" && native);
+}
+
 /**
  * Whether a call that returned with `details.async.state === "running"` keeps its card subscribed
  * to job frames. Shared by the live event path and the rebuild.
  */
 export function parksAsBackground(toolName: string, details: unknown, native: boolean): boolean {
-	const mode = JOB_CARD_TOOLS[toolName];
-	if (mode === undefined || (mode === "native" && !native)) return false;
-	return asyncJobState(details) === "running";
+	return canParkAsBackground(toolName, native) && asyncJobState(details) === "running";
 }
 
 /**
@@ -212,6 +234,11 @@ export function jobResultOf(entry: {
 	};
 }
 
+/** A tool name and call ID alone cannot distinguish a fresh foreground call from an older job. */
+export function canFollowTaskWake(toolName: string, ids: readonly string[], details: unknown): boolean {
+	return toolName === "task" && ids.length > 0 && isSettledJobFrame(details);
+}
+
 /** A reused call ID can have several final frames in the journal. Keep the
  * collision chain in the replay index only, never on a persisted entry. */
 interface IndexedJobResult extends JobResultData {
@@ -241,6 +268,69 @@ export function jobResults(
 		recorded.set(data.toolCallId, earlier ? { ...data, earlier } : data);
 	}
 	return recorded;
+}
+
+/** Prefer outcomes on the selected path. A job started before a fork can finish after a switch:
+ * keep a sole off-path outcome only for an unambiguous returned call with an explicit matching job. */
+export function branchJobResults(
+	entries: readonly SessionEntry[],
+	branch: readonly SessionEntry[],
+	all = jobResults(entries),
+) {
+	if (entries.length === branch.length || !all.size) return all;
+	const selected = jobResults(branch);
+	if (selected.size === all.size) return selected;
+	const owners = new Map<string, SessionEntry | null>();
+	for (const entry of entries) {
+		if (entry.type !== "message" || entry.message.role !== "toolResult") continue;
+		const id = entry.message.toolCallId;
+		if (selected.has(id) || !all.has(id)) continue;
+		owners.set(id, owners.has(id) ? null : entry);
+	}
+	for (const entry of branch) {
+		if (entry.type !== "message" || entry.message.role !== "toolResult") continue;
+		const { toolCallId, toolName } = entry.message;
+		if (owners.get(toolCallId) !== entry) continue;
+		const frame = all.get(toolCallId);
+		if (!frame || frame.earlier || frame.toolName !== toolName) continue;
+		if (sharesBackgroundJob(backgroundJobIds(frame.result.details), entry.message.details))
+			selected.set(toolCallId, frame);
+	}
+	return selected;
+}
+
+/** Only a terminal frame recorded exclusively off the active path is stale. A fresh completion
+ * during the handoff still has to reach the restored card, including a wake of a returned task. */
+export function branchToolUpdates(
+	manager: AgentViewSessionManager,
+	updates: readonly ToolExecutionUpdateEvent[],
+	index?: { all: ReadonlyMap<string, IndexedJobResult>; selected: ReadonlyMap<string, IndexedJobResult> },
+): readonly ToolExecutionUpdateEvent[] {
+	if (!updates.some(event => isSettledJobFrame(event.partialResult.details))) return updates;
+	if (!index) {
+		const branch = manager.getBranchView?.() ?? manager.getBranch?.();
+		if (!branch?.length) return updates;
+		const entries = manager.getEntriesView();
+		if (entries.length === branch.length) return updates;
+		const all = jobResults(entries);
+		index = { all, selected: branchJobResults(entries, branch, all) };
+	}
+	const { all, selected } = index;
+	if (selected === all) return updates;
+	return updates.filter(event => {
+		const { toolCallId, toolName, partialResult } = event;
+		if (!isSettledJobFrame(partialResult.details)) return true;
+		const ids = backgroundJobIds(partialResult.details);
+		const belongs = (job: JobResultData) =>
+			job.toolName === toolName &&
+			matchesJobFrame(ids, job.result.details) &&
+			Bun.deepEquals(job.result.details, partialResult.details) &&
+			Bun.deepEquals(job.result.content, partialResult.content);
+		const chosen = matchingJobResult(selected.get(toolCallId), ids, toolName);
+		if (chosen && belongs(chosen)) return true;
+		for (let job = all.get(toolCallId); job; job = job.earlier) if (belongs(job)) return false;
+		return true;
+	});
 }
 
 /** The disk file a tool result's image was read from (`read` details `mediaPath`), when it has one. */

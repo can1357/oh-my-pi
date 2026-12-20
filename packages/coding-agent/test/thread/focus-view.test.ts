@@ -26,6 +26,7 @@ import { AgentRegistry } from "../../src/registry/agent-registry";
 import type { AgentSessionEvent } from "../../src/session/agent-session-events";
 import type { AgentViewSession } from "../../src/session/agent-session-handle";
 import { AuthStorage } from "../../src/session/auth-storage";
+import { SessionManager } from "../../src/session/session-manager";
 import type { RestoredQueuedMessage } from "../../src/session/agent-session-types";
 import type { SessionEntriesDelta, SessionRestorableQueue } from "../../src/thread/session-mirror";
 import type { RemoteAgentSession } from "../../src/thread/remote-agent-session";
@@ -398,6 +399,32 @@ describe("focused view of a worker-homed agent session", () => {
 		expect(live).toContain("RETAINED_PROMPT");
 		expect(live).not.toMatch(/HIDDEN_PROMPT|HIDDEN_PATTERN|HIDDEN_OUTPUT/);
 		expect(ctx.pendingTools.has("hidden-call")).toBe(false);
+	}, 60_000);
+
+	it("follows the mirrored leaf across branches and distinguishes a cleared leaf from a missing one", async () => {
+		const probe = await startWorker();
+		await probe.open("W1", await mainRegistry(), {});
+		const remote = mirrorOf("W1");
+		const source = SessionManager.inMemory();
+		const prompt = (content: string) => source.appendMessage({ role: "user", content, timestamp: 1 });
+		const root = prompt("shared");
+		source.appendCompaction("summary", undefined, root, 9000);
+		const left = prompt("left");
+		source.branch(root);
+		const right = prompt("right");
+		// The last journal entry belongs to the other branch. A missing leaf must replay the saved selection.
+		source.appendMessageToBranch({ role: "user", content: "late", timestamp: 2 }, left);
+		remote.applyEntries({ kind: "replace", entries: source.getEntries() });
+		const shown = (leafId: string | null) => {
+			remote.applyViewPatch({ leafId });
+			return remote
+				.buildTranscriptSessionContext({ compactionHistoryLimit: 1 })
+				.messages.map(message => (message.role === "compactionSummary" ? message.summary : textOf(message)));
+		};
+		expect(shown(left)).toEqual(["summary", "left"]);
+		expect(shown(right)).toEqual(["shared", "right"]);
+		expect(shown(null)).toEqual([]);
+		expect(shown("missing")).toEqual(["shared", "right"]);
 	}, 60_000);
 
 	it("attaches, rebuilds the transcript, streams deltas in order, and steers from the composer", async () => {

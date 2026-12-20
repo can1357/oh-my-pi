@@ -50,6 +50,14 @@ describe("TranscriptReplayPrefix", () => {
 		expect(prefix.matches(context([summary(), custom()]))).toBe(false);
 	});
 
+	it("replaces a parked history notice when the hidden count changes but the visible rows do not", () => {
+		const visible = context([summary(), user("tail")]);
+		const parked = new TranscriptReplayPrefix({ ...visible, hiddenTranscriptMessages: 2 });
+		expect(parked.matches({ ...visible, hiddenTranscriptMessages: 2 })).toBe(true);
+		expect(parked.matches({ ...visible, hiddenTranscriptMessages: 3 })).toBe(false);
+		expect(parked.matches(visible)).toBe(false);
+	});
+
 	it("rejects revised display metadata even when the content and message identity fields match", () => {
 		const prefix = new TranscriptReplayPrefix(context([custom(), rewritten()]));
 		expect(prefix.matches(context([custom(false), rewritten()]))).toBe(false);

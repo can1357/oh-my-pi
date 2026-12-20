@@ -254,9 +254,17 @@ Automatic maintenance checks that the rewritten context creates real headroom (n
 Compaction rewrites only the LLM context; the session journal keeps every entry. How much of that history the interactive transcript shows depends on `display.collapseCompacted` (**Collapse Compacted History** in `/settings`, Appearance tab), which defaults to `true`:
 
 - `true` (default): after a compaction the transcript is rebuilt to show only the kept tail and the compaction divider — `── 📷 compacted · ctrl+o ──`. Earlier prompts and replies disappear from the transcript, including after session resume.
-- `false`: the TUI renders the full **display transcript** (`buildSessionContext({ transcript: true })` / `AgentSession.buildTranscriptSessionContext()`): every path entry in chronological order, with each compaction shown inline as a divider at the point it fired. The scrollback above the divider stays intact, including across session resume.
+- `false`: the TUI keeps compactions inline. With the default `display.compactionHistoryLimit` of `0`, the full display transcript stays available across resume. A positive limit shows the most recent N compactions on the selected branch and stops at the last `/clear`.
 
-Expanding a divider (ctrl+o) reveals the summary in either mode. The setting only changes display, so turning it off restores the full history for compactions made while it was on.
+To keep three compactions in view, choose **Appearance → Display** in `/settings`, turn off **Collapse Compacted History** and set **Compaction History Limit** to **3**. The equivalent configuration is
+
+```yaml
+display:
+  collapseCompacted: false
+  compactionHistoryLimit: 3
+```
+
+Expand a divider with Ctrl+O to read its summary. The [live history window](session.md#context-reconstruction-buildsessioncontext) keeps the request and active tools needed to understand the first visible turn. Use `/tree` to browse earlier turns. Neither display setting changes the saved journal or the model's context. `omp render` prints the full selected branch.
 
 ### Pre-compaction pruning
 

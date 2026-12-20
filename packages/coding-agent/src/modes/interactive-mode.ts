@@ -244,7 +244,7 @@ import {
 
 import type { VersionUpdate } from "./view-model/prompt/welcome";
 import type { HookSelectorSlider } from "./view-model/overlays/hook-selector";
-import type { RewindOpen } from "./view-model/overlays/rewind-selector";
+import type { RewindHistory, RewindOpen } from "./view-model/overlays/rewind-selector";
 import {
 	type PlanReviewAnnotationState,
 	type PlanReviewOverlayChoice,
@@ -317,7 +317,7 @@ import { DEFAULT_FIGURE_CELL, type FigureCell, figureMaxRows } from "../ui/trans
 import { setImageBlobWriter } from "../ui/transcript/image-links";
 import { followInlineImageLimits } from "../ui/transcript/messages/image";
 import type { SentPrompt } from "../ui/transcript/messages/user-message";
-import { imageLinksForMessage, UiHelpers } from "./utils/ui-helpers";
+import { cfgInlineHistoryLimit, imageLinksForMessage, UiHelpers } from "./utils/ui-helpers";
 
 import {
 	askTimeoutMs,
@@ -330,8 +330,6 @@ import {
 	cfgComposerBar,
 	cfgDisplayAdvisorCollapsedLines,
 	cfgDisplayCacheMissMarker,
-	cfgDisplayCollapseCompacted,
-	cfgDisplayCompactionHistoryLimit,
 	cfgDisplayPinnedAgents,
 	cfgDisplayRequestStatusDelaySeconds,
 	cfgDisplayShellVisualization,
@@ -576,8 +574,7 @@ const cfgLiveUiSettings = combine({
 	expandThinkingBlocks: cfgExpandThinkingBlocks,
 	"display.advisorCollapsedLines": cfgDisplayAdvisorCollapsedLines,
 	"display.cacheMissMarker": cfgDisplayCacheMissMarker,
-	"display.collapseCompacted": cfgDisplayCollapseCompacted,
-	"display.compactionHistoryLimit": cfgDisplayCompactionHistoryLimit,
+	inlineHistoryLimit: cfgInlineHistoryLimit,
 	"display.stepSummaries": cfgDisplayStepSummaries,
 	"display.usage.enabled": cfgDisplayUsageEnabled,
 	"display.usage.items": cfgDisplayUsageItems,
@@ -3840,7 +3837,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	}
 
 	/** Live UI side effects for settings changed through any path; a bulk reload rebuilds the transcript at most once. */
-	#applyUiSettingChanges(next: LiveUiSettings, previous: LiveUiSettings): void {
+	#applyUiSettingChanges(next: LiveUiSettings, previous: LiveUiSettings): void | Promise<void> {
 		const any = (...ids: (keyof LiveUiSettings)[]) => ids.some(id => !Bun.deepEquals(next[id], previous[id]));
 		const anyPrefixed = (prefix: string): boolean => {
 			for (const id in next) if (id.startsWith(prefix) && any(id as keyof LiveUiSettings)) return true;
@@ -3935,8 +3932,6 @@ export class InteractiveMode implements InteractiveModeContext {
 				"display.advisorCollapsedLines",
 				"display.shellVisualization",
 				"display.cacheMissMarker",
-				"display.collapseCompacted",
-				"display.compactionHistoryLimit",
 				"display.stepSummaries",
 				"display.usage.enabled",
 				"display.usage.items",
@@ -3997,8 +3992,12 @@ export class InteractiveMode implements InteractiveModeContext {
 		// Advisor runtime start/stop has no session event; repaint its status segment.
 		if (any("advisor.enabled", "advisor.maxNotesPerUpdate", "tier.advisor")) this.statusLine.refresh();
 
-		if (rebuildChat) this.rebuildChatFromMessages();
-		else if (resetDisplay) this.shell.host?.replayHistory();
+		const historyChanged = any("inlineHistoryLimit");
+		if (rebuildChat || historyChanged) {
+			this.rebuildChatFromMessages();
+			// A queued replay resolves links on its own. A direct rebuild can uncover new replies.
+			if (historyChanged && this.initialChatRendered) return this.#uiHelpers.refreshVisibleLinks();
+		} else if (resetDisplay) this.shell.host?.replayHistory();
 	}
 
 	syncComposerShape(): void {
@@ -4305,6 +4304,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	}
 
 	rebuildChatFromMessages(): void {
+		if (this.#uiHelpers.deferTranscriptRebuild()) return;
 		this.#uiHelpers.discardParkedView();
 		// Mid-stream rebuilds replay committed messages only: the in-flight reply and its pending tool calls keep
 		// their live blocks in place, the replay lands above them (#3656).
@@ -7065,14 +7065,18 @@ export class InteractiveMode implements InteractiveModeContext {
 		return this.#presenter.presentAssistant(message, options);
 	}
 
-	createTranscriptReplica(entries: readonly TranscriptEntryLike[], clipped: boolean): TranscriptReplica {
+	createTranscriptReplica(
+		entries: readonly TranscriptEntryLike[],
+		clipped: boolean,
+		history: RewindHistory,
+	): TranscriptReplica {
 		return new TranscriptReplica(
 			{
 				mode: this,
 				shell: this.shell,
 				display: this.#display,
 				messages: this.#messageEnv,
-				replaySteps: (target, context) => this.#uiHelpers.replaySteps(target, context),
+				replaySteps: (target, context) => this.#uiHelpers.replaySteps(target, { ...context, rewind: history }),
 			},
 			entries,
 			clipped,
