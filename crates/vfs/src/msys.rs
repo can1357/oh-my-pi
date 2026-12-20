@@ -93,10 +93,11 @@ pub fn native_in(path: &[u8], temp: impl FnOnce() -> PathBuf, git: &[GitRoot]) -
 /// The path under `temp` the POSIX alias `/tmp/x` names, or `None` otherwise.
 ///
 /// `.` and `..` resolve as POSIX would, so `/tmp/../x` is no alias; neither
-/// is a UNC path nor one with a name holding a colon (a drive or an NTFS
+/// is a UNC path, a drive alias (`/c/../tmp` stays on drive C, as in
+/// [`native_in`]), nor one with a name holding a colon (a drive or an NTFS
 /// stream). `temp` is asked only for a `/tmp` path.
 pub fn tmp_alias_in(path: &[u8], temp: impl FnOnce() -> PathBuf) -> Option<PathBuf> {
-	if is_unc(path) {
+	if is_unc(path) || msys_drive(path).is_some() {
 		return None;
 	}
 	let names = posix_names(std::str::from_utf8(path).ok()?.strip_prefix('/')?)?;
@@ -318,6 +319,16 @@ mod tests {
 		assert_eq!(tmp_alias_in(b"/\\tmp/f", || PathBuf::from("T")), None);
 		assert_eq!(tmp_alias_in(b"/tmp/f", || PathBuf::from("T")), Some(Path::new("T").join("f")));
 		assert_eq!(tmp_alias_in(b"/usr/bin", || PathBuf::from("T")), None);
+	}
+
+	#[test]
+	fn a_drive_alias_wins_over_tmp() {
+		assert_eq!(tmp_alias_in(b"/c/../tmp/f", || PathBuf::from("T")), None);
+		assert_eq!(tmp_alias_in(b"/mnt/c/../tmp/f", || PathBuf::from("T")), None);
+		assert_eq!(
+			translate("/c/../tmp/f"),
+			Some(Path::new("C:\\").join("..").join("tmp").join("f"))
+		);
 	}
 
 	#[test]
