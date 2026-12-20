@@ -216,6 +216,20 @@ describe("GrepTool internal URL resolution", () => {
 		expect((await grep("pre-compaction needle", "history://current/full", session)).text).toContain(
 			"searchable pre-compaction needle",
 		);
+		branch.push(
+			{ ...branch[0]!, id: "keep" } as SessionEntry,
+			{
+				type: "compaction",
+				id: "cut",
+				firstKeptEntryId: "keep",
+				summary: "omitted",
+				tokensBefore: 1000,
+			} as SessionEntry,
+		);
+		cfgCompactionExperimentalContextManagement.set(settings, false);
+		expect((await grep("pre-compaction needle", "history://current/archive", session)).text).toContain(
+			"searchable pre-compaction needle",
+		);
 	});
 
 	it("searches every spill named in a semicolon-delimited local:// list (issue #14091)", async () => {

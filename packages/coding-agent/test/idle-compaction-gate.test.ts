@@ -316,6 +316,18 @@ describe("idle compaction gate", () => {
 		expect(() => Settings.isolated({ "compaction.handoffAboveTokens": -1 })).toThrow("compaction.handoffAboveTokens");
 	});
 
+	it("rejects invalid handoff budgets, percentages and counts instead of silently changing the policy", () => {
+		for (const [id, value] of [
+			["compaction.handoffKeepRecentTokens", 0],
+			["compaction.handoffKeepRecentTokens", Number.MAX_SAFE_INTEGER + 1],
+			["compaction.handoffWeakReductionPercent", 101],
+			["compaction.handoffWeakReductionCount", 1.5],
+			["compaction.handoffRecentInstructions", -1],
+		] as const) {
+			expect(() => Settings.isolated({ [id]: value })).toThrow(id);
+		}
+	});
+
 	const modelSwitch: PromptCacheStatus = { ...warm, state: "cold", reason: { kind: "model", from: "old", to: "new" } };
 	for (const promptCacheStatus of [modelSwitch, undefined]) {
 		it(`${promptCacheStatus ? "a stale model cache mismatch" : "an unknown cache status"} alone requires a full idle interval`, () => {

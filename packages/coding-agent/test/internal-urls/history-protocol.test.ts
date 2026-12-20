@@ -593,6 +593,58 @@ describe("history:// protocol", () => {
 		expect(gpt.content).toContain("private chain of thought");
 	});
 
+	it("recovers only compacted dialogue on the caller's branch without enabling notebook history", async () => {
+		const branch = journalEntries([
+			{ type: "message", id: "prior", message: userMessage("previous task before reset") },
+			{ type: "reset_boundary", id: "reset" },
+			{ type: "message", id: "old", message: userMessage("keep the amber toggle") },
+			{
+				type: "message",
+				id: "decision",
+				message: assistant([
+					{ type: "thinking", thinking: "hidden reasoning" },
+					{ type: "text", text: "Amber is enabled by default." },
+					{ type: "toolCall", id: "t", name: "read", arguments: { path: "unrelated-file" } },
+				]),
+			},
+			{ type: "message", id: "internal", message: { ...userMessage("agent steering"), attribution: "agent" } },
+			{ type: "message", id: "kept", message: userMessage("live question") },
+			{
+				type: "compaction",
+				id: "cut",
+				method: "snapcompact",
+				summary: "omitted",
+				firstKeptEntryId: "kept",
+				tokensBefore: 100000,
+			},
+		]) as unknown as SessionEntry[];
+		const session = makeToolSession(os.tmpdir(), undefined, {
+			getSessionId: () => "owner",
+			sessionManager: { getBranch: () => branch, getSessionId: () => "owner" } as unknown as NonNullable<
+				ToolSession["sessionManager"]
+			>,
+		});
+		const result = await new ReadTool(session).execute("archive", {
+			path: "history://current/archive?turns=-1&detail=thinking:full,call:full",
+		});
+		const text = readText(result);
+		expect(text).toContain("keep the amber toggle");
+		expect(text).toContain("Amber is enabled by default.");
+		expect(text).not.toMatch(/previous task|live question|hidden reasoning|agent steering|unrelated-file/);
+		const router = InternalUrlRouter.instance();
+		await expect(
+			router.resolve("history://current/archive", { session: { ...session, getSessionId: () => "advisor" } }),
+		).rejects.toThrow("own live session");
+		await expect(
+			router.resolve("history://current/archive", { session: { ...session, isDisposed: () => true } }),
+		).rejects.toThrow("own live session");
+		await expect(router.resolve("history://current/full", { session })).rejects.toThrow(
+			"experimentalContextManagement",
+		);
+		branch.push({ type: "reset_boundary", id: "reset-again" } as SessionEntry);
+		await expect(router.resolve("history://current/archive", { session })).rejects.toThrow("last reset");
+	});
+
 	it("renders the caller-bound branch's full pre-compaction transcript without a disk source", async () => {
 		const branch = currentBranchFixture();
 		// A query option `history://<id>` does not take is ignored, not read as a transcript view.
