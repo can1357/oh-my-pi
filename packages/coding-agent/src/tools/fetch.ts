@@ -25,6 +25,7 @@ import { URL_SEARCH_DIR } from "../session/artifacts-dir-entries";
 import { DEFAULT_MAX_BYTES, truncateHead, truncateHeadBytes } from "./streaming-output";
 import { webpExclusionForModel } from "../utils/image-input";
 import { formatDimensionNote, resizeImage } from "../utils/image-resize";
+import { resolveGitlabApiToken } from "../utils/gitlab";
 import { CONVERTIBLE_EXTENSIONS } from "../utils/markit";
 import { configuredFirecrawlBaseUrl, findFirecrawlApiKey } from "../web/firecrawl";
 import { findParallelApiKey } from "../web/parallel";
@@ -254,16 +255,30 @@ async function remoteReaderOptions(settings: Settings) {
 	return { remote, preferRemote: provider !== "auto" && provider !== "local" };
 }
 
+/** Matches the hosts the native reader's GitLab handler serves (`crates/web/src/sites/gitlab.rs`). */
+function isGitlabComUrl(url: string): boolean {
+	try {
+		return new URL(url).hostname === "gitlab.com";
+	} catch {
+		return false;
+	}
+}
+
 /**
- * Settings and credentials the native reader's site handlers read: the GitHub token, the
- * `providers.fetch` preference (YouTube prefers Parallel under `auto`/`parallel`; `steel` reaches
- * them as `auto`, since Steel only adds a refusal fallback), and for X URLs the resolved Grok
- * request target.
+ * Settings and credentials the native reader's site handlers read: the GitHub token, the GitLab token for
+ * gitlab.com URLs, the `providers.fetch` preference (YouTube prefers Parallel under `auto`/`parallel`; `steel`
+ * reaches them as `auto`, since Steel only adds a refusal fallback), and for X URLs the resolved Grok request target.
  */
-async function siteReaderOptions(url: string, { session, signal }: RenderContext) {
+async function siteReaderOptions(url: string, { session, signal, timeout }: RenderContext) {
 	const siteCredentials: { site: string; token: string }[] = [];
 	const githubToken = $env.GITHUB_TOKEN || $env.GH_TOKEN;
 	if (githubToken) siteCredentials.push({ site: "github", token: githubToken });
+	// The GitLab handler calls gitlab.com's API; without a token every read spends the per-IP unauthenticated budget
+	// (HTTP 429 `unauthenticated_traffic_per_ip`) and private projects read as missing.
+	if (isGitlabComUrl(url)) {
+		const gitlabToken = await resolveGitlabApiToken("gitlab.com", { signal, timeoutMs: timeout * 1000 });
+		if (gitlabToken) siteCredentials.push({ site: "gitlab", token: gitlabToken });
+	}
 	const provider = cfgProvidersFetch.get(session.settings);
 	const siteSettings: { key: string; value: string }[] = [
 		{ key: "providers.fetch", value: provider === "steel" ? "auto" : provider },
