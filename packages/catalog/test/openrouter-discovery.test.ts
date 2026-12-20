@@ -1,11 +1,10 @@
 import { expect, it } from "bun:test";
-import * as path from "node:path";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { seedModels } from "@oh-my-pi/pi-catalog/compat/providers";
 import { resolveProviderModels } from "@oh-my-pi/pi-catalog/model-manager";
 import { openrouterModelManagerOptions } from "@oh-my-pi/pi-catalog/provider-models/openai-compat";
 import { type FetchImpl, modelKind } from "@oh-my-pi/pi-catalog/types";
-import { withTempDir } from "./helpers/ucatalog1";
+import { retainModelCacheConnection } from "@oh-my-pi/pi-catalog/model-cache";
 
 const baseUrl = "https://openrouter.ai/api/v1";
 const images = "/images/models";
@@ -189,23 +188,22 @@ it("uses the keyed chat roster, but keeps bundled chat rows on chat endpoint fai
 });
 
 it("never serves one key's cached roster to another key", async () => {
-	await withTempDir(async dir => {
-		const cacheDbPath = path.join(dir, "models.db");
-		const chatIds = async (key: string | undefined, ids: string[]) => {
-			const { options } = host({ [chat]: ids.map(id => chatRow(id)) }, key);
-			const { models } = await resolveProviderModels(
-				{ ...options, staticModels: [], cacheDbPath },
-				"online-if-uncached",
-			);
-			return models
-				.filter(model => modelKind(model) === "chat")
-				.map(model => model.id)
-				.sort();
-		};
-		const publicIds = ["a/one", "b/two", "c/three"];
-		expect(await chatIds(undefined, publicIds)).toEqual(publicIds);
-		expect(await chatIds("sk-or-narrow", ["a/one"])).toEqual(["a/one"]);
-		expect(await chatIds("sk-or-wide", ["a/one", "b/two"])).toEqual(["a/one", "b/two"]);
-		expect(await chatIds("sk-or-narrow", publicIds)).toEqual(["a/one"]);
-	});
+	using _cache = retainModelCacheConnection(":memory:");
+	const cacheDbPath = ":memory:";
+	const chatIds = async (key: string | undefined, ids: string[]) => {
+		const { options } = host({ [chat]: ids.map(id => chatRow(id)) }, key);
+		const { models } = await resolveProviderModels(
+			{ ...options, staticModels: [], cacheDbPath },
+			"online-if-uncached",
+		);
+		return models
+			.filter(model => modelKind(model) === "chat")
+			.map(model => model.id)
+			.sort();
+	};
+	const publicIds = ["a/one", "b/two", "c/three"];
+	expect(await chatIds(undefined, publicIds)).toEqual(publicIds);
+	expect(await chatIds("sk-or-narrow", ["a/one"])).toEqual(["a/one"]);
+	expect(await chatIds("sk-or-wide", ["a/one", "b/two"])).toEqual(["a/one", "b/two"]);
+	expect(await chatIds("sk-or-narrow", publicIds)).toEqual(["a/one"]);
 });

@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, test, vi } from "bun:test";
 import { AuthStorage, SqliteAuthCredentialStore } from "@oh-my-pi/pi-ai";
 import { AuthBrokerRefresher } from "@oh-my-pi/pi-ai/auth-broker";
 import * as oauthUtils from "@oh-my-pi/pi-ai/registry/oauth";
-import { logger, TempDir } from "@oh-my-pi/pi-utils";
+import { logger } from "@oh-my-pi/pi-utils";
 
 const NOW = 1_700_000_000_000;
 const SKEW = 5 * 60_000;
@@ -10,7 +10,6 @@ const ENV_KEYS = ["ANTHROPIC_API_KEY", "ANTHROPIC_OAUTH_TOKEN"] as const;
 const FRESH = { access: "fresh", refresh: "fresh-refresh", expires: NOW + 2 * 60 * 60_000, accountId: "a" };
 
 describe("AuthBrokerRefresher", () => {
-	let temp: TempDir;
 	let store: SqliteAuthCredentialStore;
 	let storage: AuthStorage | undefined;
 	let savedEnv: (string | undefined)[] = [];
@@ -18,8 +17,7 @@ describe("AuthBrokerRefresher", () => {
 	beforeEach(async () => {
 		savedEnv = ENV_KEYS.map(key => Bun.env[key]);
 		for (const key of ENV_KEYS) delete Bun.env[key];
-		temp = await TempDir.create("auth-broker-refresher-");
-		store = await SqliteAuthCredentialStore.open(temp.join("agent.db"));
+		store = await SqliteAuthCredentialStore.open(":memory:");
 	});
 
 	afterEach(async () => {
@@ -27,7 +25,6 @@ describe("AuthBrokerRefresher", () => {
 		storage?.close();
 		storage = undefined;
 		store.close();
-		await temp.remove();
 		for (const [index, key] of ENV_KEYS.entries()) {
 			if (savedEnv[index] === undefined) delete Bun.env[key];
 			else Bun.env[key] = savedEnv[index];

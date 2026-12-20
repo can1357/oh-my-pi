@@ -39,7 +39,7 @@ describe("AcpAgent.dispose under a running turn", () => {
 		tempDir = TempDir.createSync("pi-acp-dispose-");
 		authStorage = await AuthStorage.create(":memory:");
 		authStorage.keys.setRuntime("anthropic", "test-key");
-		modelRegistry = new ModelRegistry(authStorage, tempDir.join("models.yml"));
+		modelRegistry = new ModelRegistry(authStorage, tempDir.join("models.yml"), { cacheDbPath: ":memory:" });
 	});
 
 	afterAll(() => {

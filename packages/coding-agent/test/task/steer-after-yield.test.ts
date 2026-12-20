@@ -70,7 +70,7 @@ async function runSteered(
 ) {
 	const authStorage = createInMemoryAuthStorage();
 	authStorage.keys.setRuntime("mock", "test-key");
-	const modelRegistry = new ModelRegistry(authStorage);
+	const modelRegistry = new ModelRegistry(authStorage, undefined, { cacheDbPath: ":memory:" });
 	const yields: string[] = [];
 	let steeringStarted = false;
 	let steeredCalls = 0;

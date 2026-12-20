@@ -119,7 +119,7 @@ db.close();`,
 	});
 
 	test("retries through a transient SQLITE_BUSY_RECOVERY and eventually succeeds", async () => {
-		const dbPath = path.join(tempDir, "retry.db");
+		const dbPath = ":memory:";
 		let throws = 2;
 		// Synthesize the WAL-recovery race: the first two `db.run` calls in
 		// `#initializeSchema` (the first being `PRAGMA busy_timeout = 5000`)
@@ -147,7 +147,7 @@ db.close();`,
 	});
 
 	test("non-BUSY errors short-circuit retries", async () => {
-		const dbPath = path.join(tempDir, "fatal.db");
+		const dbPath = ":memory:";
 		const realRun = Database.prototype.run;
 		let runCalls = 0;
 		// SQLITE_IOERR is neither BUSY (retried) nor CORRUPT (quarantined and
@@ -172,7 +172,7 @@ db.close();`,
 	});
 
 	test("exhausts retries and surfaces an error that includes the DB path", async () => {
-		const dbPath = path.join(tempDir, "stuck.db");
+		const dbPath = ":memory:";
 		vi.spyOn(Database.prototype, "run").mockImplementation(function (this: Database) {
 			// Always-busy: every attempt fails until the retry budget runs out.
 			throw makeBusyError("SQLITE_BUSY_RECOVERY", 261);

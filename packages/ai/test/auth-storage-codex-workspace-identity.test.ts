@@ -17,7 +17,7 @@ import { afterEach, describe, expect, it, vi } from "bun:test";
 import { type AuthCredential, AuthStorage, type StoredAuthCredential } from "@oh-my-pi/pi-ai/auth-storage";
 import type { UsageReport } from "@oh-my-pi/pi-ai/usage";
 import * as codexUsage from "@oh-my-pi/pi-ai/usage/openai-codex";
-import { diskAuthFixture, seededAuthStore } from "./helpers/uai1";
+import { authFixture, seededAuthStore } from "./helpers/uai1";
 
 const EMAIL = "shared@example.com";
 const PERSONAL_WS = "ws-personal-1111";
@@ -55,7 +55,8 @@ function readIdentityRows(dbPath: string): Array<{ identity_key: string | null; 
 }
 
 describe("openai-codex workspace-scoped credential identity", () => {
-	const fixture = diskAuthFixture();
+	// Each test reads identity rows through a second, read-only connection, so these tests keep the store in a file.
+	const fixture = authFixture({ disk: true });
 
 	it("stores a personal plan and an enterprise seat of one email side by side and updates same-workspace logins in place", async () => {
 		await fixture.store.upsertAuthCredential(
@@ -145,27 +146,6 @@ describe("openai-codex workspace-scoped credential identity", () => {
 		expect(await fixture.store.listDisabledCredentials("openai-codex")).toHaveLength(0);
 	});
 
-	it("keeps a disabled row of a different member of the same workspace after a workspace-scoped login", async () => {
-		// Alice's org-scoped row is disabled (tombstone). Bob, a different member
-		// of the SAME workspace, logs in. The shared-workspace guard must keep
-		// Alice's tombstone — it is not Bob's subscription.
-		await fixture.store.upsertAuthCredential(
-			"openai-codex",
-			codexCredential({ suffix: "alice", accountId: TEAM_WS, orgId: TEAM_WS, email: "alice@example.com" }),
-		);
-		const aliceId = fixture.store.listAuthCredentials("openai-codex")[0].id;
-		await fixture.store.deleteAuthCredential(
-			aliceId,
-			"oauth refresh failed: OAuthError: 401 refresh_token_invalidated",
-		);
-
-		await fixture.store.upsertAuthCredential(
-			"openai-codex",
-			codexCredential({ suffix: "bob", accountId: TEAM_WS, orgId: TEAM_WS, email: "bob@example.com" }),
-		);
-		expect(await fixture.store.listDisabledCredentials("openai-codex")).toHaveLength(1);
-	});
-
 	it("never clobbers workspace-scoped rows with a workspace-less credential", async () => {
 		await fixture.store.upsertAuthCredential(
 			"openai-codex",
@@ -185,6 +165,31 @@ describe("openai-codex workspace-scoped credential identity", () => {
 			{ identity_key: `email:${EMAIL}|org:${TEAM_WS}`, disabled_cause: null },
 			{ identity_key: `email:${EMAIL}`, disabled_cause: null },
 		]);
+	});
+});
+
+describe("openai-codex workspace-scoped credential tombstones", () => {
+	const fixture = authFixture();
+
+	it("keeps a disabled row of a different member of the same workspace after a workspace-scoped login", async () => {
+		// Alice's org-scoped row is disabled (tombstone). Bob, a different member
+		// of the SAME workspace, logs in. The shared-workspace guard must keep
+		// Alice's tombstone — it is not Bob's subscription.
+		await fixture.store.upsertAuthCredential(
+			"openai-codex",
+			codexCredential({ suffix: "alice", accountId: TEAM_WS, orgId: TEAM_WS, email: "alice@example.com" }),
+		);
+		const aliceId = fixture.store.listAuthCredentials("openai-codex")[0].id;
+		await fixture.store.deleteAuthCredential(
+			aliceId,
+			"oauth refresh failed: OAuthError: 401 refresh_token_invalidated",
+		);
+
+		await fixture.store.upsertAuthCredential(
+			"openai-codex",
+			codexCredential({ suffix: "bob", accountId: TEAM_WS, orgId: TEAM_WS, email: "bob@example.com" }),
+		);
+		expect(await fixture.store.listDisabledCredentials("openai-codex")).toHaveLength(1);
 	});
 });
 

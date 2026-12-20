@@ -60,7 +60,7 @@ describe("ModelRegistry LiteLLM usage registration", () => {
 		fs.utimesSync(fx.dir.join("models.yml"), mtime, mtime);
 	}
 	const createRegistry = (storage = fx.auth, settings = Settings.isolated()) =>
-		new ModelRegistry(storage, fx.dir.join("models.yml"), { settings, cacheDbPath: fx.dir.join("models.db") });
+		new ModelRegistry(storage, fx.dir.join("models.yml"), { settings, cacheDbPath: ":memory:" });
 
 	async function budgets(registry: ModelRegistry, storage = fx.auth): Promise<string[]> {
 		const reports = await storage.usage.reports({ baseUrlResolver: id => registry.getProviderBaseUrl(id) });

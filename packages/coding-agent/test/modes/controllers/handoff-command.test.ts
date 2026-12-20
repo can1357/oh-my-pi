@@ -1,5 +1,4 @@
 import { afterEach, beforeAll, expect, it } from "bun:test";
-import * as path from "node:path";
 import { Agent } from "@oh-my-pi/pi-agent-core";
 import { createMockModel, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
@@ -25,8 +24,8 @@ async function startHarness() {
 	const dir = TempDir.createSync("pi-background-handoff-");
 	resetSettingsForTest();
 	await Settings.init({ inMemory: true, cwd: dir.path() });
-	const auth = await AuthStorage.create(path.join(dir.path(), "auth.db"));
-	const modelRegistry = new ModelRegistry(auth);
+	const auth = await AuthStorage.create(":memory:");
+	const modelRegistry = new ModelRegistry(auth, undefined, { cacheDbPath: ":memory:" });
 	const model = modelRegistry.find("anthropic", "claude-sonnet-4-5")!;
 	auth.keys.setRuntime(model.provider, "test-key");
 	const liveStarted = Promise.withResolvers<void>();

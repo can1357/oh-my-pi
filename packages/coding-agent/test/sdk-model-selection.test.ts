@@ -4,7 +4,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { type Api, Effort, type FetchImpl, type Model } from "@oh-my-pi/pi-ai";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
-import { writeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
+import { retainModelCacheConnection, writeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { resolveModelCacheProviderId } from "@oh-my-pi/pi-catalog/provider-models";
 import { DEFAULT_MODEL_PER_PROVIDER } from "@oh-my-pi/pi-catalog/provider-models/descriptors";
@@ -137,23 +137,29 @@ describe("createAgentSession deferred model pattern resolution", () => {
 	let fixtureModelRegistry: ModelRegistry;
 	const authStoragesToClose: AuthStorage[] = [];
 	const sessions: AgentSession[] = [];
+	let cacheHold: Disposable;
 
 	beforeAll(() => {
 		fixtureDir = path.join(os.tmpdir(), `pi-sdk-model-selection-fixture-${Snowflake.next()}`);
 		fs.mkdirSync(fixtureDir, { recursive: true });
 		fixtureAuthStorage = createInMemoryAuthStorage();
-		fixtureModelRegistry = new ModelRegistry(fixtureAuthStorage, path.join(fixtureDir, "models.yml"));
+		fixtureModelRegistry = new ModelRegistry(fixtureAuthStorage, path.join(fixtureDir, "models.yml"), {
+			cacheDbPath: ":memory:",
+		});
 	});
 
 	beforeEach(() => {
 		tempDir = path.join(os.tmpdir(), `pi-sdk-model-selection-${Snowflake.next()}`);
 		fs.mkdirSync(tempDir, { recursive: true });
+		// One in-memory cache per test, held open so registries read the rows `writeCache` seeds.
+		cacheHold = retainModelCacheConnection(":memory:");
 	});
 
 	afterEach(async () => {
 		for (const session of sessions.splice(0)) await session.dispose();
 		vi.restoreAllMocks();
 		for (const authStorage of authStoragesToClose.splice(0)) authStorage.close();
+		cacheHold[Symbol.dispose]();
 		// Sessions without explicit settings run `Settings.init({ agentDir: tempDir })`, which
 		// opens `<tempDir>/agent.db` process-wide; release it so Windows can delete tempDir.
 		resetSettingsForTest();
@@ -200,7 +206,10 @@ describe("createAgentSession deferred model pattern resolution", () => {
 		registryOptions?: { settings?: Settings; fetch?: FetchImpl },
 	) {
 		const authStorage = auth(...keyedProviders);
-		return { authStorage, modelRegistry: new ModelRegistry(authStorage, modelsPath(), registryOptions) };
+		return {
+			authStorage,
+			modelRegistry: new ModelRegistry(authStorage, modelsPath(), { ...registryOptions, cacheDbPath: ":memory:" }),
+		};
 	}
 
 	/** Starts a bare session (disposed after the test); `base` sits under the bare defaults, `overrides` over them. */
@@ -246,7 +255,7 @@ describe("createAgentSession deferred model pattern resolution", () => {
 	}
 
 	const writeCache = (cacheId: string, models: Model<Api>[], staticModels?: Model<Api>[]) =>
-		writeModelCache(cacheId, Date.now(), models, true, "", path.join(tempDir, "models.db"), staticModels);
+		writeModelCache(cacheId, Date.now(), models, true, "", ":memory:", staticModels);
 
 	/** Writes models.yml with `openai-models-list` providers; the fetch serves one model per provider. */
 	async function discoveryProviders(providers: Record<string, [baseUrl: string, modelId: string]>, write = true) {
@@ -570,12 +579,12 @@ describe("createAgentSession deferred model pattern resolution", () => {
 
 	test("resolves explicit dynamic-only modelPattern from fresh runtime cache", async () => {
 		const authStorage = auth();
-		const primer = new ModelRegistry(authStorage, modelsPath());
+		const primer = new ModelRegistry(authStorage, modelsPath(), { cacheDbPath: ":memory:" });
 		primer.registerProvider("runtime-provider", dynamicOnlyProviderConfig, "ext://runtime");
 		await primer.refreshRuntimeProviders("online");
 		const { session, modelFallbackMessage } = await start({
 			authStorage,
-			modelRegistry: new ModelRegistry(authStorage, modelsPath()),
+			modelRegistry: new ModelRegistry(authStorage, modelsPath(), { cacheDbPath: ":memory:" }),
 			extensions: [dynamicOnlyProviderExtension],
 			modelPattern: "runtime-provider/cached-runtime-model",
 		});
@@ -646,7 +655,7 @@ describe("createAgentSession deferred model pattern resolution", () => {
 		}
 		const { session } = await start({
 			authStorage,
-			modelRegistry: new ModelRegistry(authStorage, modelsPath()),
+			modelRegistry: new ModelRegistry(authStorage, modelsPath(), { cacheDbPath: ":memory:" }),
 			settings: Settings.isolated({
 				"retry.fallbackChains": { default: providers.map(([provider]) => `${provider}/discovered-only-model`) },
 			}),
@@ -957,7 +966,7 @@ describe("createAgentSession deferred model pattern resolution", () => {
 					[bundledJudge],
 				);
 			}
-			const modelRegistry = new ModelRegistry(authStorage, modelsPath(), { settings });
+			const modelRegistry = new ModelRegistry(authStorage, modelsPath(), { settings, cacheDbPath: ":memory:" });
 			expect(modelRegistry.find("opencode-go", judgeId)).toBeUndefined();
 			const eventBus = new EventBus();
 			const preloadedExtensions = await loadSessionExtensions(
@@ -1056,7 +1065,7 @@ describe("createAgentSession deferred model pattern resolution", () => {
 				[cached],
 			);
 		}
-		const modelRegistry = new ModelRegistry(authStorage, modelsPath(), { settings });
+		const modelRegistry = new ModelRegistry(authStorage, modelsPath(), { settings, cacheDbPath: ":memory:" });
 		const hydrate = modelRegistry.createStartupModelCacheHydrator();
 		const broad = vi.spyOn(modelRegistry, "getAvailable");
 		let broadReadsAtSelection: number | undefined;
@@ -1182,7 +1191,7 @@ describe("createAgentSession deferred model pattern resolution", () => {
 			]);
 			const selector = selection === "raw default selector" ? id : `${provider}/${id}`;
 			const settings = Settings.isolated(selection === "resume" ? {} : { modelRoles: { default: selector } });
-			const modelRegistry = new ModelRegistry(authStorage, modelsPath(), { settings });
+			const modelRegistry = new ModelRegistry(authStorage, modelsPath(), { settings, cacheDbPath: ":memory:" });
 			expect(modelRegistry.find(provider, id)).toBeUndefined();
 			const sessionManager = SessionManager.inMemory();
 			if (selection === "resume") sessionManager.appendModelChange(selector);
@@ -1455,7 +1464,11 @@ describe("createAgentSession deferred model pattern resolution", () => {
 
 	test("a compaction point edit switches the bound window before the next prompt can start", async () => {
 		const settings = Settings.isolated();
-		const { session } = await start({ authStorage: auth("openai"), settings, modelPattern: "openai/gpt-5.6-terra" });
+		const { session } = await start({
+			...authed(["openai"], { settings }),
+			settings,
+			modelPattern: "openai/gpt-5.6-terra",
+		});
 		expect(session.model?.contextWindow).toBe(272_000);
 		// Setting listeners run one microtask after the write; no catalog rebuild
 		// may be awaited before the bound row carries the new tier.

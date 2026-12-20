@@ -22,7 +22,7 @@ beforeEach(async () => {
 	auth = await AuthStorage.create(":memory:");
 	context = {
 		sessionManager: SessionManager.inMemory(),
-		modelRegistry: new ModelRegistry(auth),
+		modelRegistry: new ModelRegistry(auth, undefined, { cacheDbPath: ":memory:" }),
 		model: undefined,
 		isIdle: () => true,
 		hasQueuedMessages: () => false,

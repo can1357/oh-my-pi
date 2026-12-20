@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { withEnv } from "./helpers";
-import { diskAuthFixture } from "./helpers/uai1";
+import { authFixture } from "./helpers/uai1";
 
 const SUPPRESS_ANTHROPIC_ENV = {
 	ANTHROPIC_API_KEY: undefined,
@@ -8,7 +8,7 @@ const SUPPRESS_ANTHROPIC_ENV = {
 } as const;
 
 describe("AuthStorage config-override apiKey", () => {
-	const fixture = diskAuthFixture();
+	const fixture = authFixture();
 
 	async function seedOAuth(provider: string, access: string): Promise<void> {
 		await fixture.auth.credentials.set(provider, [

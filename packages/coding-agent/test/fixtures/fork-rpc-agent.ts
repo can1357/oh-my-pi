@@ -23,9 +23,9 @@ if (!root || root.startsWith("-")) throw new Error("fork-rpc-agent: expected the
 const defaultOn = new Set((process.argv[3] ?? "").split(",").filter(Boolean));
 process.chdir(root);
 const cwd = process.cwd();
-const authStorage = await AuthStorage.create(path.join(cwd, "auth.db"));
+const authStorage = await AuthStorage.create(":memory:");
 authStorage.keys.setRuntime("anthropic", "test-key");
-const modelRegistry = new ModelRegistry(authStorage, path.join(cwd, "models.yml"));
+const modelRegistry = new ModelRegistry(authStorage, path.join(cwd, "models.yml"), { cacheDbPath: ":memory:" });
 const askHtml =
 	'<form><p>Where?</p><label><input type="radio" name="target" value="staging" checked> staging</label><label><input type="radio" name="target" value="prod"> prod</label></form>';
 const mock = createMockModel({

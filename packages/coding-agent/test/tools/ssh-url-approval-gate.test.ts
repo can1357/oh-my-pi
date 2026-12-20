@@ -4,9 +4,11 @@ import * as os from "node:os";
 import * as path from "node:path";
 import type { AgentToolContext } from "@oh-my-pi/pi-agent-core";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { Snowflake } from "@oh-my-pi/pi-utils";
 
@@ -23,6 +25,7 @@ const APPROVAL_RE = /requires approval but no interactive UI available/;
 describe("ssh:// tools are exec-gated through the production approval wrapper", () => {
 	let tempDir: string;
 	let session: AgentSession;
+	let authStorage: AuthStorage;
 
 	beforeAll(async () => {
 		tempDir = fs.mkdtempSync(path.join(os.tmpdir(), `pi-ssh-approval-${Snowflake.next()}-`));
@@ -30,11 +33,18 @@ describe("ssh:// tools are exec-gated through the production approval wrapper", 
 		fs.mkdirSync(cwd, { recursive: true });
 		fs.writeFileSync(path.join(cwd, "local.txt"), "hello-local\n");
 		const sessionManager = SessionManager.create(cwd, path.join(tempDir, "sessions"));
+		authStorage = await AuthStorage.create(":memory:");
+		const settings = Settings.isolated(BASE_SETTINGS);
 		const created = await createAgentSession({
 			cwd,
 			agentDir: tempDir,
+			authStorage,
+			modelRegistry: new ModelRegistry(authStorage, path.join(tempDir, "models.yml"), {
+				settings,
+				cacheDbPath: ":memory:",
+			}),
 			sessionManager,
-			settings: Settings.isolated(BASE_SETTINGS),
+			settings,
 			model: getBundledModel("openai", "gpt-4o-mini"),
 			disableExtensionDiscovery: true,
 			skills: [],
@@ -51,6 +61,7 @@ describe("ssh:// tools are exec-gated through the production approval wrapper", 
 
 	afterAll(async () => {
 		await session.dispose();
+		authStorage.close();
 		try {
 			fs.rmSync(tempDir, { recursive: true, force: true });
 		} catch {

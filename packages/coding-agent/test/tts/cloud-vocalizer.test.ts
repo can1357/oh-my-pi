@@ -46,7 +46,7 @@ function gatewayRegistry(settings: Settings): ModelRegistry {
 			},
 		}),
 	);
-	return new ModelRegistry(authStorage, modelsPath, { settings });
+	return new ModelRegistry(authStorage, modelsPath, { settings, cacheDbPath: ":memory:" });
 }
 
 function cloudSettings(fallbacks: string[] = []): Settings {

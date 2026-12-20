@@ -1,11 +1,11 @@
 import { afterEach, describe, expect, test, vi } from "bun:test";
 import * as oauthUtils from "@oh-my-pi/pi-ai/registry/oauth";
-import { diskAuthFixture, oauthCredential } from "./helpers/uai1";
+import { authFixture, oauthCredential } from "./helpers/uai1";
 
 const PROVIDER = "unit-oauth-identity";
 
 describe("AuthStorage.oauth.identity", () => {
-	const fixture = diskAuthFixture();
+	const fixture = authFixture();
 	afterEach(() => vi.restoreAllMocks());
 
 	test("returns undefined without OAuth credentials", () => {

@@ -68,7 +68,7 @@ describe("issue #11820 prewalk into a models.yml discovery provider target", () 
 			parseArgs(argv),
 			[],
 			SessionManager.inMemory(),
-			new ModelRegistry(authStorage, modelsPath, { fetch }),
+			new ModelRegistry(authStorage, modelsPath, { fetch, cacheDbPath: ":memory:" }),
 			settings,
 		);
 		const target = options.prewalk?.target;

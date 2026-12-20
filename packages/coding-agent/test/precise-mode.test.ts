@@ -106,7 +106,9 @@ function createHarness(
 ) {
 	const tempDir = TempDir.createSync("pi-precise-mode-");
 	const mock = createMockModel({ responses });
-	const modelRegistry = new ModelRegistry(sharedAuthStorage, "/nonexistent/precise-mode-models.yml");
+	const modelRegistry = new ModelRegistry(sharedAuthStorage, "/nonexistent/precise-mode-models.yml", {
+		cacheDbPath: ":memory:",
+	});
 	const getAvailable = modelRegistry.getAvailable.bind(modelRegistry);
 	vi.spyOn(modelRegistry, "getAvailable").mockImplementation(kind => (kind === "all" ? [mock] : getAvailable(kind)));
 	const modelSelector = `${mock.provider}/${mock.id}`;
@@ -392,7 +394,9 @@ describe("AgentSession /precise mode stop handling", () => {
 				{ content: ["Applied fix and verified."], stopReason: "stop" },
 			],
 		});
-		const modelRegistry = new ModelRegistry(sharedAuthStorage, "/nonexistent/precise-hook-models.yml");
+		const modelRegistry = new ModelRegistry(sharedAuthStorage, "/nonexistent/precise-hook-models.yml", {
+			cacheDbPath: ":memory:",
+		});
 		const getAvailable = modelRegistry.getAvailable.bind(modelRegistry);
 		vi.spyOn(modelRegistry, "getAvailable").mockImplementation(kind =>
 			kind === "all" ? [mock] : getAvailable(kind),

@@ -18,7 +18,10 @@ function search(fetch: FetchImpl, compat?: OpenAICompat, headers?: Record<string
 	const authStorage = createInMemoryAuthStorage();
 	storages.push(authStorage);
 	authStorage.keys.setRuntime("openrouter", KEY);
-	const modelRegistry = new ModelRegistry(authStorage, undefined, { ignoreLocalModelConfig: true });
+	const modelRegistry = new ModelRegistry(authStorage, undefined, {
+		ignoreLocalModelConfig: true,
+		cacheDbPath: ":memory:",
+	});
 	const model = buildModel({
 		id: "vendor/selected-grounding-model",
 		name: "Selected OpenRouter Grounding",

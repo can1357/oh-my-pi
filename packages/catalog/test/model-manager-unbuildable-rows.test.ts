@@ -3,11 +3,11 @@
  * build's rule tree) costs only that row, not the whole source.
  */
 import { afterEach, expect, it, vi } from "bun:test";
-import * as path from "node:path";
 import type { Api, Model, ModelSpec } from "@oh-my-pi/pi-ai/types";
 import * as buildModule from "@oh-my-pi/pi-catalog/build";
 import { resolveProviderModels } from "@oh-my-pi/pi-catalog/model-manager";
-import { spec, withTempDir } from "./helpers/ucatalog2";
+import { spec } from "./helpers/ucatalog2";
+import { retainModelCacheConnection } from "@oh-my-pi/pi-catalog/model-cache";
 
 const UNBUILDABLE = "unbuildable-model";
 const row = (id: string) => spec("openai-completions", "synthetic", id);
@@ -40,11 +40,10 @@ it.each([
 			return build(candidate);
 		},
 	);
-	await withTempDir(async dir => {
-		const result = await resolveProviderModels(
-			{ providerId: "synthetic", ...source, cacheDbPath: path.join(dir, "models.db") },
-			"online",
-		);
-		expect(result.models.map(model => model.id)).toEqual(ids);
-	});
+	using _cache = retainModelCacheConnection(":memory:");
+	const result = await resolveProviderModels(
+		{ providerId: "synthetic", ...source, cacheDbPath: ":memory:" },
+		"online",
+	);
+	expect(result.models.map(model => model.id)).toEqual(ids);
 });

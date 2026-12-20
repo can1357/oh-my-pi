@@ -83,7 +83,7 @@ async function startSession(options: StartOptions = {}) {
 	const settings = options.settings ?? Settings.isolated();
 	const sessionManager = options.sessionManager ?? SessionManager.inMemory();
 	// The registry shares the session's isolated settings: the process-global Settings may disable anthropic.
-	const modelRegistry = new ModelRegistry(authStorage, undefined, { settings });
+	const modelRegistry = new ModelRegistry(authStorage, undefined, { settings, cacheDbPath: ":memory:" });
 	let extensionRunner: ExtensionRunner | undefined;
 	if (options.extension) {
 		const register = options.extension;

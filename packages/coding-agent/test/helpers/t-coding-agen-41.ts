@@ -8,13 +8,12 @@ export interface TestBroker extends AsyncDisposable {
 	url: string;
 }
 
-/** A live auth broker over the SQLite store at `dbPath`, seeded by `seed`; dispose with `await using`. */
+/** A live auth broker over an in-memory SQLite store, seeded by `seed`; dispose with `await using`. */
 export async function startTestBroker(
-	dbPath: string,
 	token: string,
 	seed?: (store: SqliteAuthCredentialStore) => Promise<unknown>,
 ): Promise<TestBroker> {
-	const store = await SqliteAuthCredentialStore.open(dbPath);
+	const store = await SqliteAuthCredentialStore.open(":memory:");
 	await seed?.(store);
 	const storage = new AuthStorage(store);
 	await storage.credentials.reload();

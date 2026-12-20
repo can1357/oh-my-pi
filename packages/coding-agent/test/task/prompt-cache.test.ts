@@ -88,7 +88,7 @@ describe("task sibling prompt-cache routing", () => {
 	async function createHarness(options: { keys: string[]; online?: [string, string]; agentModel?: string }) {
 		const directory = TempDir.createSync("omp-task-cache-");
 		vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("Network is disabled in this test"));
-		const authStorage = await AuthStorage.create(directory.join("auth.db"));
+		const authStorage = await AuthStorage.create(":memory:");
 		cleanups.push(() => directory.remove().catch(() => {}));
 		cleanups.push(() => authStorage.close());
 		for (const provider of options.keys) {
@@ -103,6 +103,7 @@ describe("task sibling prompt-cache routing", () => {
 		const modelRegistry = new ModelRegistry(authStorage, directory.join("models.yml"), {
 			fetch: async () =>
 				Response.json({ data: [{ id: online?.[1], object: "model", created: 0, owned_by: "meta" }] }),
+			cacheDbPath: ":memory:",
 		});
 		if (online) await modelRegistry.refreshProvider(online[0], "online");
 		const settings = Settings.isolated({
@@ -234,7 +235,18 @@ describe("task sibling prompt-cache routing", () => {
 			}
 			return { after, headers };
 		}
-		return { directory, requests, find, createSession, createParent, runTask, childFor, forkAndReopen };
+		return {
+			directory,
+			authStorage,
+			settings,
+			requests,
+			find,
+			createSession,
+			createParent,
+			runTask,
+			childFor,
+			forkAndReopen,
+		};
 	}
 
 	function registryRef(child: AgentSession) {
@@ -438,7 +450,11 @@ describe("task sibling prompt-cache routing", () => {
 		async (requested, provider, modelId, expected) => {
 			const h = await createHarness({ keys: [provider] });
 			const session = await h.createSession({
-				modelRegistry: undefined,
+				// The registry the SDK would build itself (no discovery fetch), over an in-memory cache.
+				modelRegistry: new ModelRegistry(h.authStorage, h.directory.join("models.yml"), {
+					settings: h.settings,
+					cacheDbPath: ":memory:",
+				}),
 				modelPattern: requested,
 				modelPatternParentFallback: `${provider}/${modelId}`,
 				taskPromptCacheKey: "parent:task",

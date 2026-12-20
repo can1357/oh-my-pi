@@ -34,8 +34,8 @@ if (process.argv[2] === "receive") {
 	setProfile("restart-work");
 	initTheme();
 	await Settings.init({ inMemory: true, cwd: process.cwd() });
-	const authStorage = await AuthStorage.create(path.join(process.cwd(), "auth.db"));
-	const modelRegistry = new ModelRegistry(authStorage);
+	const authStorage = await AuthStorage.create(":memory:");
+	const modelRegistry = new ModelRegistry(authStorage, undefined, { cacheDbPath: ":memory:" });
 	const model = modelRegistry.find("anthropic", "claude-sonnet-4-5");
 	if (!model) throw new Error("expected bundled model");
 	const sessionManager = SessionManager.create(process.cwd());

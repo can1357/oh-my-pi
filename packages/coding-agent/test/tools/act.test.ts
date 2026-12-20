@@ -380,7 +380,10 @@ describe("act gating", () => {
 			"models.noJudge": true,
 		});
 		const auth = createInMemoryAuthStorage();
-		const registry = new ModelRegistry(auth, "/nonexistent/act-gate-models.yml", { settings });
+		const registry = new ModelRegistry(auth, "/nonexistent/act-gate-models.yml", {
+			settings,
+			cacheDbPath: ":memory:",
+		});
 		const source = `ext://${provider}`;
 		const register = (api: "typesafe" | "openai-completions") =>
 			registry.registerProvider(

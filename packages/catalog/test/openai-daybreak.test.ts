@@ -1,5 +1,4 @@
 import { describe, expect, test } from "bun:test";
-import * as path from "node:path";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { resolveProviderModels } from "@oh-my-pi/pi-catalog/model-manager";
@@ -9,7 +8,8 @@ import { seedModels } from "@oh-my-pi/pi-catalog/compat/providers";
 import { openaiModelManagerOptions } from "@oh-my-pi/pi-catalog/provider-models/openai-compat";
 import type { Api, ModelSpec } from "@oh-my-pi/pi-catalog/types";
 import { applyGeneratedModelPolicies } from "../scripts/generated-policies";
-import { listFetch, withTempDir } from "./helpers/ucatalog2";
+import { listFetch } from "./helpers/ucatalog2";
+import { retainModelCacheConnection } from "@oh-my-pi/pi-catalog/model-cache";
 
 const DAYBREAK_EFFORTS = [Effort.Low, Effort.Medium, Effort.High, Effort.XHigh, Effort.Max];
 // Only the openai seed's Responses rows are Daybreak/GPT-5.6 chat models.
@@ -72,31 +72,30 @@ describe("OpenAI Decisions judge row", () => {
 	});
 
 	test("joins successful discovery while bundled seeds and discovered chat rows resolve unchanged", async () => {
-		await withTempDir(async dir => {
-			const { fetch } = listFetch([{ id: "gpt-5.5", object: "model", owned_by: "openai" }]);
-			const options = openaiModelManagerOptions({ apiKey: "sk-test", fetch });
-			const discovered = (await options.fetchDynamicModels?.()) ?? [];
-			const bundledIds = new Set(getBundledModels("openai").map(model => model.id));
-			const appended = discovered.filter(model => model.id !== "gpt-5.5");
-			// Only seeds the bundle lacks ride discovery; bundled seeds keep their bundled materialization.
-			expect(appended.every(model => !bundledIds.has(model.id))).toBe(true);
-			if (!bundledIds.has("gpt-6-luna-decisions")) {
-				expect(appended.map(model => model.id)).toEqual(["gpt-6-luna-decisions"]);
-			}
+		using _cache = retainModelCacheConnection(":memory:");
+		const { fetch } = listFetch([{ id: "gpt-5.5", object: "model", owned_by: "openai" }]);
+		const options = openaiModelManagerOptions({ apiKey: "sk-test", fetch });
+		const discovered = (await options.fetchDynamicModels?.()) ?? [];
+		const bundledIds = new Set(getBundledModels("openai").map(model => model.id));
+		const appended = discovered.filter(model => model.id !== "gpt-5.5");
+		// Only seeds the bundle lacks ride discovery; bundled seeds keep their bundled materialization.
+		expect(appended.every(model => !bundledIds.has(model.id))).toBe(true);
+		if (!bundledIds.has("gpt-6-luna-decisions")) {
+			expect(appended.map(model => model.id)).toEqual(["gpt-6-luna-decisions"]);
+		}
 
-			const result = await resolveProviderModels({ ...options, cacheDbPath: path.join(dir, "models.db") }, "online");
-			expect(result.source).toBe("provider");
-			const rows = result.models.filter(model => model.id === "gpt-6-luna-decisions");
-			expect(rows).toMatchObject([DECISIONS_ROW]);
-			expect(result.models.find(model => model.id === "gpt-6-luna")?.kind).toBeUndefined();
-			expect(result.models.find(model => model.id === "whisper-1")).toEqual(getBundledModel("openai", "whisper-1"));
+		const result = await resolveProviderModels({ ...options, cacheDbPath: ":memory:" }, "online");
+		expect(result.source).toBe("provider");
+		const rows = result.models.filter(model => model.id === "gpt-6-luna-decisions");
+		expect(rows).toMatchObject([DECISIONS_ROW]);
+		expect(result.models.find(model => model.id === "gpt-6-luna")?.kind).toBeUndefined();
+		expect(result.models.find(model => model.id === "whisper-1")).toEqual(getBundledModel("openai", "whisper-1"));
 
-			const failed = openaiModelManagerOptions({
-				apiKey: "sk-test",
-				fetch: async () => new Response("", { status: 503 }),
-			});
-			expect(await failed.fetchDynamicModels?.()).toBeNull();
-			expect(openaiModelManagerOptions().fetchDynamicModels).toBeUndefined();
+		const failed = openaiModelManagerOptions({
+			apiKey: "sk-test",
+			fetch: async () => new Response("", { status: 503 }),
 		});
+		expect(await failed.fetchDynamicModels?.()).toBeNull();
+		expect(openaiModelManagerOptions().fetchDynamicModels).toBeUndefined();
 	});
 });

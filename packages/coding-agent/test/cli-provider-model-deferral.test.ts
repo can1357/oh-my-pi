@@ -14,7 +14,7 @@ describe("--provider with a model the startup catalog lacks", () => {
 	const tempDir = TempDir.createSync("pi-cli-provider-deferral-");
 	const authStorage = createInMemoryAuthStorage();
 	authStorage.keys.setRuntime("anthropic", "test-key");
-	const modelRegistry = new ModelRegistry(authStorage, tempDir.join("models.yml"));
+	const modelRegistry = new ModelRegistry(authStorage, tempDir.join("models.yml"), { cacheDbPath: ":memory:" });
 	afterAll(() => {
 		authStorage.close();
 		tempDir.removeSync();
@@ -53,7 +53,7 @@ describe("--provider with a model the startup catalog lacks", () => {
 describe("--model with a colon in a model id the startup catalog lacks", () => {
 	const tempDir = TempDir.createSync("pi-cli-colon-deferral-");
 	const authStorage = createInMemoryAuthStorage();
-	const modelRegistry = new ModelRegistry(authStorage, tempDir.join("models.yml"));
+	const modelRegistry = new ModelRegistry(authStorage, tempDir.join("models.yml"), { cacheDbPath: ":memory:" });
 	afterAll(() => {
 		authStorage.close();
 		tempDir.removeSync();

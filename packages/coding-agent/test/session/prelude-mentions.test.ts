@@ -42,7 +42,7 @@ let cleanups: Array<() => Promise<void>>;
 
 beforeEach(async () => {
 	auth = await AuthStorage.create(":memory:");
-	registry = new ModelRegistry(auth, "/nonexistent/prelude-mentions/models.yml");
+	registry = new ModelRegistry(auth, "/nonexistent/prelude-mentions/models.yml", { cacheDbPath: ":memory:" });
 	vi.spyOn(registry, "getAvailable").mockReturnValue([model]);
 	vi.spyOn(registry, "getApiKey").mockResolvedValue("test-key");
 	cleanups = [];

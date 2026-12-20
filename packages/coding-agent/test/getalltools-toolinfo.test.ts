@@ -50,7 +50,7 @@ describe("AgentSession.getAllToolInfos", () => {
 			}),
 			sessionManager: SessionManager.inMemory(tempDir.path()),
 			settings: Settings.isolated({ "compaction.enabled": false }),
-			modelRegistry: new ModelRegistry(authStorage, tempDir.join("models.yml")),
+			modelRegistry: new ModelRegistry(authStorage, tempDir.join("models.yml"), { cacheDbPath: ":memory:" }),
 			toolRegistry: new Map(tools.map(tool => [tool.name, tool])),
 			builtInToolNames: [read.name],
 			extensionRunner: {
@@ -102,7 +102,7 @@ describe("AgentSession.getAllToolInfos", () => {
 				cwd: tempDir.path(),
 				agentDir: tempDir.path(),
 				authStorage,
-				modelRegistry: new ModelRegistry(authStorage, tempDir.join("models.yml")),
+				modelRegistry: new ModelRegistry(authStorage, tempDir.join("models.yml"), { cacheDbPath: ":memory:" }),
 				settings: Settings.isolated({ "tools.commands": commands }),
 				sessionManager: SessionManager.inMemory(tempDir.path()),
 				disableExtensionDiscovery: true,

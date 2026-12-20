@@ -74,7 +74,7 @@ describe("--output-schema session options", () => {
 			parseArgs([...argv, "-p", "hi"]),
 			[],
 			SessionManager.inMemory(tempDir.path()),
-			new ModelRegistry(authStorage, tempDir.join("models.yml")),
+			new ModelRegistry(authStorage, tempDir.join("models.yml"), { cacheDbPath: ":memory:" }),
 			Settings.isolated(),
 			undefined,
 			undefined,

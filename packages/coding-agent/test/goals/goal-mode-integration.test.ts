@@ -53,7 +53,7 @@ describe("InteractiveMode goal mode integration", () => {
 		authStorage = createInMemoryAuthStorage();
 		// The real prompt path gates on a resolvable key; never rely on ambient env.
 		authStorage.keys.setRuntime("anthropic", "test-key");
-		modelRegistry = new ModelRegistry(authStorage);
+		modelRegistry = new ModelRegistry(authStorage, undefined, { cacheDbPath: ":memory:" });
 	});
 
 	afterAll(() => {

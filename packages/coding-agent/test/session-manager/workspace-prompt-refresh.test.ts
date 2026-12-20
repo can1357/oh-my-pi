@@ -16,7 +16,7 @@ registerMockApi();
 // <workspace-roots> block only changes on the next proposeHeadRefresh / settings watch rebuild.
 it("lists /add-dir and live workspace.additionalDirectories roots in the system prompt", async () => {
 	using dir = TempDir.createSync("ws-prompt-");
-	const auth = await AuthStorage.create(path.join(dir.path(), "auth.db"));
+	const auth = await AuthStorage.create(":memory:");
 	try {
 		auth.keys.setRuntime("mock", "test-key");
 		const [cliDir, addedDir, settingDir] = ["cli", "added", "setting"].map(name => path.join(dir.path(), name));
@@ -33,7 +33,7 @@ it("lists /add-dir and live workspace.additionalDirectories roots in the system 
 			agentDir: dir.path(),
 			additionalDirectories: [cliDir],
 			authStorage: auth,
-			modelRegistry: new ModelRegistry(auth, path.join(dir.path(), "models.yml")),
+			modelRegistry: new ModelRegistry(auth, path.join(dir.path(), "models.yml"), { cacheDbPath: ":memory:" }),
 			model,
 			settings,
 			sessionManager,

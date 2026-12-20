@@ -121,7 +121,10 @@ async function cloudHost(provider: string, role: string, chain: string[] = []) {
 	const settings = Settings.isolated({ modelRoles: { speech: role }, "retry.fallbackChains": { speech: chain } });
 	return createHost({
 		settings,
-		modelRegistry: new ModelRegistry(authStorage, path.join(tempDir, "models.yml"), { settings }),
+		modelRegistry: new ModelRegistry(authStorage, path.join(tempDir, "models.yml"), {
+			settings,
+			cacheDbPath: ":memory:",
+		}),
 	});
 }
 

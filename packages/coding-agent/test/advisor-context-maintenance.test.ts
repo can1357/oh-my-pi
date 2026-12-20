@@ -121,7 +121,7 @@ describe("AgentSession advisor context maintenance", () => {
 		overrides: Record<string, unknown>,
 		primaryMock = createMockModel({ provider: "anthropic", responses: [{ content: ["primary complete"] }] }),
 	) {
-		const modelRegistry = new ModelRegistry(authStorage, tempDir.join("models.yml"));
+		const modelRegistry = new ModelRegistry(authStorage, tempDir.join("models.yml"), { cacheDbPath: ":memory:" });
 		const settings = Settings.isolated({
 			"advisor.syncBacklog": "1",
 			"compaction.enabled": true,

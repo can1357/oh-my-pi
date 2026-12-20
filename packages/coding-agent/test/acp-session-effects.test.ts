@@ -16,7 +16,7 @@ import { TempDir } from "@oh-my-pi/pi-utils";
 import { createAssistantMessage, createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 
 const authStorage = createInMemoryAuthStorage();
-const modelRegistry = new ModelRegistry(authStorage);
+const modelRegistry = new ModelRegistry(authStorage, undefined, { cacheDbPath: ":memory:" });
 const GITHUB_TOKEN = `ghp_${"aB1".repeat(12)}`;
 const API = "test-acp-session-redaction";
 const model = buildModel({
