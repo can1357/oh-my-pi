@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- Cursor usage for Grok Build / weekly-plan accounts now shows the live weekly pool percentage instead of a stale 0% monthly meter.
+- Cursor usage for Grok Build / weekly-plan accounts now shows the live weekly pool percentage instead of a stale 0% monthly meter ([#23680](https://github.com/can1357/oh-my-pi/pull/23680) by [@bowe0145](https://github.com/bowe0145)).
 
 ## [19.8.5] - 2026-12-20
 
