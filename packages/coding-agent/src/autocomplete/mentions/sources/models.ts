@@ -14,6 +14,7 @@ import {
 	buildSessionModelScope,
 	compactModelSearchText,
 	type ModelBrowserItem,
+	type ModelBrowserRoleInfo,
 	type ModelBrowserSource,
 	ModelItemRanker,
 	ModelSearchIndex,
@@ -31,7 +32,7 @@ import {
 	withMentionModifiers,
 } from "../../../session/model-mention-syntax";
 import { AUTO_THINKING } from "../../../thinking/levels";
-import { type DiscoveryRetryRegistry, modelSuffixCompletions } from "../../model-mention";
+import { type DiscoveryRetryRegistry, modelSuffixCompletions, resolveRoleMentionTarget } from "../../model-mention";
 import {
 	bestMatchTier,
 	MATCH_TIER,
@@ -186,6 +187,44 @@ function buildModelItem(
 }
 
 /**
+ * A `^@role` row: inserts the role mention itself (`^@swe`), which the mention registry
+ * resolves to the role's configured model at its configured effort. The row shows the role
+ * name with the concrete target so the user sees both the alias and what it currently means.
+ */
+function buildRoleMentionItem(
+	role: string,
+	info: ModelBrowserRoleInfo,
+	browserItem: ModelBrowserItem,
+	typedSuffix?: string,
+): MentionItem {
+	const displayName = modelMentionDisplayName(browserItem.model);
+	const mention = `@${role}`;
+	// Modifier suffixes ride the insertion canonically (`^@swe:h` completes to `@swe:high`):
+	// the engine replaces the whole live token, so the row must carry the full completed
+	// form or accepting it would drop the override and tag the configured effort instead.
+	const insertion = typedSuffix ? `${mention}${typedSuffix}` : mention;
+	const ctx = formatContextShort(browserItem.model.contextWindow);
+	return {
+		category: "models",
+		tier: MATCH_TIER.Exact,
+		value: insertion,
+		insertText: `^${insertion}`,
+		label: insertion,
+		description: `${info.name} → ${browserItem.selector}`,
+		nativeDetail: browserItem.provider,
+		icon: currentTheme().symbols.symbol("mention.model"),
+		iconName: "model",
+		pickerItem: {
+			id: `model-role:${insertion}`,
+			label: `${insertion} · ${displayName}`,
+			detail: browserItem.selector,
+			mark: providerMark(browserItem.provider),
+			...(ctx ? { facts: { meta: ctx } } : {}),
+		},
+	};
+}
+
+/**
  * Unified model + thinking mention source backed by the session's model browser scope
  * and `ModelItemRanker`. Exposes {@link hasProviderPrefix} for slash disambiguation.
  */
@@ -278,7 +317,7 @@ export class ModelsMentionSource implements MentionSource {
 		// Handle typed `:effort`/`:speed` suffixes (e.g. `@opus:h`, `^anthropic/claude-opus-4-6:high:f`),
 		// keeping literal colon model ids (`qwen3:8b`, `glm-4.7:max`) ahead of modifier rows.
 		const suffix = q.modelSuffix;
-		if (suffix !== undefined) {
+		if (suffix !== undefined && !(q.trigger === "^" && trimmed.startsWith("@"))) {
 			const available = this.#availableIds();
 			const baseCandidates = trimmed ? ranker.rank(trimmed, this.#searchIndex) : scope.items;
 			const levelItems: MentionItem[] = [];
@@ -334,22 +373,77 @@ export class ModelsMentionSource implements MentionSource {
 		const roleItems: MentionItem[] = [];
 		const itemBySelector = new Map<string, ModelBrowserItem>();
 		for (const item of scope.items) itemBySelector.set(item.selector, item);
+		const scoped = this.#host.scopedModels();
+		const roleModels = scoped.length > 0 ? scoped : this.#host.registry.getAvailable();
+		const roleItemBySelector = new Map<string, ModelBrowserItem>();
+		for (const model of roleModels) {
+			const selector = `${model.provider}/${model.id}`;
+			if (!roleItemBySelector.has(selector)) {
+				roleItemBySelector.set(selector, { provider: model.provider, id: model.id, model, selector });
+			}
+		}
 
 		for (const role of this.#host.source.knownRoleIds) {
-			const assignment = scope.roles[role];
-			if (!assignment) continue;
 			const info = this.#host.source.getRoleInfo(role);
 			if (info.hidden) continue;
 			const tag = (info.tag ?? role).toLowerCase();
-			if (role.toLowerCase() === lowerQuery || tag === lowerQuery) {
-				const selector = `${assignment.model.provider}/${assignment.model.id}`;
-				const browserItem = itemBySelector.get(selector);
-				if (browserItem && !roleMatchedSelectors.has(selector)) {
-					roleMatchedSelectors.add(selector);
-					// The role names the model only: like every default mention it inherits thinking,
-					// so `@opus` with `opus: claude-opus-5-5:high` inserts the bare model.
-					roleItems.push(buildModelItem(browserItem, MATCH_TIER.Exact, scope.roles, this.#host.source));
+			const roleName = role.toLowerCase();
+			// The `^` trigger narrows roles by prefix (`^@sw` → `@swe`); the unlocked `@` palette
+			// keeps exact-only matching so role rows never crowd out workspace files.
+			const matches =
+				q.trigger === "^" && trimmed.startsWith("@")
+					? roleName.startsWith(lowerQuery.slice(1))
+					: roleName === lowerQuery || tag === lowerQuery;
+			if (!matches) continue;
+			const roleMention = q.trigger === "^" && trimmed.startsWith("@");
+			const configured = roleMention ? this.#host.source.getModelRole(role) : undefined;
+			const assignment = roleMention ? undefined : scope.roles[role];
+			const resolved = roleMention
+				? configured &&
+					resolveRoleMentionTarget(role, this.#host.source, selector => roleItemBySelector.get(selector))
+				: undefined;
+			const browserItem = roleMention
+				? resolved && resolved.target
+				: assignment && itemBySelector.get(`${assignment.model.provider}/${assignment.model.id}`);
+			if (!browserItem) continue;
+			const selector = browserItem.selector;
+			// `@`-trigger rows keep the legacy contract: the role names the model only, the
+			// mention inherits session thinking, and one shared row covers roles pointing at the
+			// same model. `^@role` rows insert the role mention itself, which resolves through
+			// ModelMentionRegistry to the role's configured model AND its configured effort —
+			// the point of naming the role rather than the model — so each role is its own row:
+			// `@swe` at xhigh and `@terra` at high may share a model yet mean different work.
+			if (roleMention) {
+				roleMatchedSelectors.add(selector);
+				// Modifier fragments complete canonically against the role's target model:
+				// `^@worker:h` offers `@worker:high`, never the unresolvable partial the user
+				// typed. When nothing completes the fragment, the bare role row remains so
+				// accepting always inserts a mention the registry can resolve.
+				const suffixCompletions = q.modelSuffix
+					? modelSuffixCompletions(
+							browserItem.model,
+							`@${role}`,
+							q.modelSuffix,
+							this.#availableIds(),
+							true,
+							browserItem.selector,
+							resolved ? resolved.inherited : undefined,
+						)
+					: [];
+				if (q.modelSuffix && suffixCompletions.length > 0) {
+					for (const completion of suffixCompletions) {
+						roleItems.push(
+							buildRoleMentionItem(role, info, browserItem, completion.selector.slice(role.length + 1)),
+						);
+					}
+				} else {
+					// No completable fragment: a garbage or absent suffix inserts the bare role,
+					// so accepting always produces a mention the registry can resolve.
+					roleItems.push(buildRoleMentionItem(role, info, browserItem));
 				}
+			} else if (!roleMatchedSelectors.has(selector)) {
+				roleMatchedSelectors.add(selector);
+				roleItems.push(buildModelItem(browserItem, MATCH_TIER.Exact, scope.roles, this.#host.source));
 			}
 		}
 
