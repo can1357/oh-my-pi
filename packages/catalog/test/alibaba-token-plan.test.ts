@@ -122,10 +122,10 @@ describe("QwenCloud Token Plan provider", () => {
 		for (const id of ids) {
 			expect(buildModel(models.get(id)!)).toMatchObject({ contextWindow: 1_000_000, maxTokens: 393_216 });
 		}
-		// The V4.0 generation is outside the revision filter: its dated snapshots
-		// the exact-id table never saw stay null rather than inheriting V4.1 values.
-		const legacy = await discover([{ id: "deepseek-v4-flash-9999" }]).models;
-		expect(buildModel(legacy.get("deepseek-v4-flash-9999")!)).toMatchObject({ contextWindow: null, maxTokens: null });
+		// The V4.0 generation is outside the revision filter and keeps its own
+		// documented contract rather than inheriting the V4.1 values.
+		const legacy = await discover([{ id: "deepseek-v4-flash-0731" }]).models;
+		expect(buildModel(legacy.get("deepseek-v4-flash-0731")!)).toMatchObject({ contextWindow: 1_000_000, maxTokens: 384_000 });
 	});
 
 	test("routes discovery to the credential's region when it is China (Beijing)", async () => {
