@@ -1079,8 +1079,29 @@ describe("resolveCliModel", () => {
 			});
 			expect(result).toMatchObject({ model: undefined, disabledProvider: "openai-codex" });
 			expect(result.configuredPatterns).toBeUndefined();
-			// The role and its patterns, apart from `configuredPatterns`, so a caller may serve the role's chain.
-			expect(result.disabledRole).toEqual({ role: "task", patterns: ["openai-codex/gpt-5.5"] });
+			// The role and the disabled model it resolves to, apart from `configuredPatterns`, so a caller may serve the
+			// role's chain under that model even when the role's value names no provider.
+			expect(result.disabledRole).toMatchObject({
+				role: "task",
+				model: { provider: "openai-codex", id: "gpt-5.5" },
+			});
+			expect(result.disabledRole?.thinkingLevel).toBeUndefined();
+		});
+
+		test("carries the effort of a configured role refused for a disabled provider", () => {
+			const result = cli("task:high", {
+				modelRegistry,
+				settings: Settings.isolated({
+					disabledProviders: ["openai-codex"],
+					modelRoles: { task: "openai-codex/gpt-5.5" },
+				}),
+			});
+			expect(result).toMatchObject({ model: undefined, disabledProvider: "openai-codex" });
+			expect(result.disabledRole).toMatchObject({
+				role: "task",
+				model: { provider: "openai-codex", id: "gpt-5.5" },
+				thinkingLevel: "high",
+			});
 		});
 	});
 });

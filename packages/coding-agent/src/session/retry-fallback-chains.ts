@@ -1,7 +1,7 @@
 import type { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { Model } from "@oh-my-pi/pi-ai";
 import type { ModelRegistry } from "../config/model-registry";
-import { cfgModelRoles } from "../config/model-settings";
+import { cfgDisabledProviders, cfgModelRoles } from "../config/model-settings";
 import { formatModelSelectorValue, parseModelString } from "../config/model-selector";
 import { formatModelString, formatModelStringWithRouting } from "../config/model-resolver";
 import type { Settings } from "../config/settings";
@@ -743,4 +743,30 @@ export function resolveRoleStartupFallback(
 			allowMissingPrimary: true,
 		}),
 	};
+}
+
+/**
+ * The startup chain for a role whose every model is on a disabled provider (`resolveCliModel`'s `disabledRole`). It is
+ * read under the concrete disabled model and the role's effort, not the role's raw value, so a value with no provider
+ * (`review: lit-router`, or a display name) keeps its wildcard entries and its effort, and the retry-fallback state
+ * names a primary the runtime walk and the restore can parse. `[]` under the role stops it, whatever a key for that
+ * model says. Entries on a disabled provider are dropped: none may stand in for the role.
+ */
+export function resolveDisabledRoleStartupFallback(
+	settings: Settings,
+	modelLookup: RetryFallbackModelLookup,
+	disabledRole: { role: string; model: Model; thinkingLevel?: ConfiguredThinkingLevel },
+): { retryFallback: InitialRetryFallbackState; candidates: RetryFallbackSelector[] } | undefined {
+	const ownChain = cfgRetryFallbackChains.get(settings)[disabledRole.role];
+	if (Array.isArray(ownChain) && ownChain.length === 0) return undefined;
+	const fallback = resolveRoleStartupFallback(
+		settings,
+		modelLookup,
+		disabledRole.role,
+		formatModelSelectorValue(formatModelStringWithRouting(disabledRole.model), disabledRole.thinkingLevel),
+		disabledRole.model,
+	);
+	if (!fallback) return undefined;
+	const disabled = new Set(cfgDisabledProviders.get(settings));
+	return { ...fallback, candidates: fallback.candidates.filter(candidate => !disabled.has(candidate.provider)) };
 }

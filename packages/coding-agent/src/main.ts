@@ -117,7 +117,7 @@ import { createWarpEventBridgeExtension } from "./modes/warp-events";
 import { AgentLifecycleManager, type PersistedSubagentReviverFactory } from "./registry/agent-lifecycle";
 import type { CreateAgentSessionOptions, CreateAgentSessionResult, createAgentSession } from "./sdk";
 import type { AgentSession } from "./session/agent-session";
-import { resolveRoleStartupFallback } from "./session/retry-fallback-chains";
+import { resolveDisabledRoleStartupFallback } from "./session/retry-fallback-chains";
 import {
 	createAuthStorageSettingsSync,
 	describeAuthBrokerStartupError,
@@ -1638,11 +1638,10 @@ export async function buildSessionOptions(
 		// session's deferred selection starts on the first one with credentials and names the disabled provider, or
 		// starts with no model and the refusal. Nothing is sent to the disabled provider.
 		if (resolved.disabledProvider !== undefined) {
-			const role = resolved.disabledRole;
-			const fallback = role
-				? resolveRoleStartupFallback(activeSettings, modelRegistry, role.role, role.patterns[0])
+			const fallback = resolved.disabledRole
+				? resolveDisabledRoleStartupFallback(activeSettings, modelRegistry, resolved.disabledRole)
 				: undefined;
-			if (!fallback?.candidates.some(candidate => !disabledProviders.has(candidate.provider))) {
+			if (!fallback?.candidates.length) {
 				exitWithError(resolved.error ?? `Provider "${resolved.disabledProvider}" is disabled.`);
 			}
 			options.modelPattern = selector;

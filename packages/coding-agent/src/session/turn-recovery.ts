@@ -2322,11 +2322,30 @@ export class TurnRecovery {
 	}
 
 	#getRetryFallbackResolutionContext(): RetryFallbackResolutionContext {
+		const active = this.#activeRetryFallback;
 		return {
 			chains: this.#getRetryFallbackChains(),
-			getModelRole: role => this.#host.settings.getModelRole(role),
+			getModelRole: role => {
+				const configured = this.#host.settings.getModelRole(role);
+				// A walk that stands in for a role whose value names no provider (`review: lit-router`, which startup
+				// records for a role whose models are all on a disabled provider) reads that role's chain from the
+				// concrete primary it stands in for: the value alone parses to no selector, so no chain.
+				if (
+					active?.role === role &&
+					configured !== undefined &&
+					!parseRetryFallbackSelector(configured, this.#host.modelRegistry)
+				) {
+					return active.originalSelector;
+				}
+				return configured;
+			},
 			modelLookup: this.#host.modelRegistry,
 		};
+	}
+
+	/** Whether the session's settings disable `provider`, whatever the registry's own settings say. */
+	#isProviderDisabled(provider: string): boolean {
+		return disabledProviderIds(this.#host.settings).has(provider);
 	}
 	#getRetryFallbackChains(): RetryFallbackChains {
 		return getRetryFallbackChains(this.#host.settings);
@@ -2501,7 +2520,10 @@ export class TurnRecovery {
 		return resolved.model && routedModelsAreEqual(resolved.model, currentModel) ? role : undefined;
 	}
 
-	/** Finds fallback candidates that follow the active selector. */
+	/**
+	 * Finds fallback candidates that follow the active selector. Entries on a provider the session's settings disable
+	 * are left out: an SDK caller's registry may read other settings, where the provider is still enabled.
+	 */
 	findRetryFallbackCandidates(
 		role: string,
 		currentSelector: string,
@@ -2514,7 +2536,7 @@ export class TurnRecovery {
 			currentSelector,
 			currentModel,
 			options,
-		);
+		).filter(candidate => !this.#isProviderDisabled(candidate.provider));
 		if (!cfgOffline.get(this.#host.settings)) return candidates;
 		const provider = this.#host.model()?.provider;
 		return candidates.filter(candidate => provider !== undefined && candidate.provider === provider);
@@ -2655,6 +2677,7 @@ export class TurnRecovery {
 				const resolved = resolveModelOverride([candidate.raw], this.#host.modelRegistry, this.#host.settings);
 				const candidateModel = resolved.model ?? this.#host.modelRegistry.find(candidate.provider, candidate.id);
 				if (!candidateModel || !this.#host.modelRegistry.hasConfiguredAuth(candidateModel)) continue;
+				if (this.#isProviderDisabled(candidateModel.provider)) continue;
 				if (cfgOffline.get(this.#host.settings) && candidateModel.provider !== currentModel.provider) continue;
 				const ceiling = this.#host.thinkingLevelCeiling(candidateModel);
 				if (ceiling !== undefined && !modelSupportsEffortCeiling(candidateModel, ceiling)) continue;
@@ -2757,6 +2780,7 @@ export class TurnRecovery {
 			throw new Error(`Retry fallback model not found: ${selector.raw}`);
 		}
 		if (cfgOffline.get(this.#host.settings) && candidate.provider !== this.#host.model()?.provider) return false;
+		if (this.#isProviderDisabled(candidate.provider)) return false;
 		const apiKey =
 			options.apiKey ??
 			(await this.#host.modelRegistry.getApiKey(candidate, this.#host.sessionId(), { signal: options.signal }));
@@ -2889,6 +2913,7 @@ export class TurnRecovery {
 				const resolved = resolveModelOverride([selector.raw], this.#host.modelRegistry, this.#host.settings);
 				const candidate = resolved.model ?? this.#host.modelRegistry.find(selector.provider, selector.id);
 				if (!candidate) continue;
+				if (this.#isProviderDisabled(candidate.provider)) continue;
 				if (cfgOffline.get(this.#host.settings) && candidate.provider !== sourceModel?.provider) continue;
 				// A candidate that would leave the request exactly as it is — same
 				// routed model, same effective thinking level — is not a switch, and
@@ -3178,9 +3203,9 @@ export class TurnRecovery {
 			resolvedPrimary.model ?? this.#host.modelRegistry.find(originalSelector.provider, originalSelector.id);
 		if (!primaryModel) return false;
 		if (cfgOffline.get(this.#host.settings) && primaryModel.provider !== currentModel.provider) return false;
-		// A primary on a disabled provider is never restored: a role whose models are all on one starts on its chain,
-		// and nothing is sent to that provider until the user enables it again.
-		if (disabledProviderIds(this.#host.settings).has(primaryModel.provider)) return false;
+		// A primary on a provider the session's settings disable is never restored, whatever the registry's own settings
+		// say: an SDK caller's registry may read other settings. Nothing is sent to that provider until it is enabled.
+		if (this.#isProviderDisabled(primaryModel.provider)) return false;
 		// The run's abort cancels the lookup; a lookup it rejects ends the turn as that abort.
 		const apiKey = await this.#host.modelRegistry.getApiKey(primaryModel, this.#host.sessionId(), { signal });
 		if (!apiKey) return false;

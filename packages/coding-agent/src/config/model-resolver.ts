@@ -2450,12 +2450,12 @@ export interface ResolveCliModelResult {
 	 */
 	disabledProvider?: string;
 	/**
-	 * With `disabledProvider`, when the selector is a role: the role and its
-	 * patterns, so a caller may serve the role's fallback chain in place of its
-	 * disabled models. Kept apart from `configuredPatterns`, which callers read
-	 * as a reason to defer the selector.
+	 * With `disabledProvider`, when the selector is a role: the role, the disabled model it resolves to and the effort
+	 * of the role pattern that matched, so a caller may serve the role's fallback chain in place of its disabled models,
+	 * read under that model even when the role's value names no provider. Kept apart from `configuredPatterns`, which
+	 * callers read as a reason to defer the selector.
 	 */
-	disabledRole?: { role: string; patterns: string[] };
+	disabledRole?: { role: string; model: Model<Api>; thinkingLevel?: ConfiguredThinkingLevel };
 }
 
 /** Inputs accepted by {@link resolveCliModel}. */
@@ -2555,8 +2555,18 @@ export function resolveCliModel(options: CliModelOptions): ResolveCliModelResult
 		warning: enabled.warning,
 		error: `Provider "${blocked}" is disabled. Remove "${blocked}" from disabledProviders to use "${cliModel.trim()}".`,
 		disabledProvider: blocked,
-		...(unfiltered?.configuredRole && unfiltered.configuredPatterns?.length
-			? { disabledRole: { role: unfiltered.configuredRole, patterns: unfiltered.configuredPatterns } }
+		...(unfiltered?.configuredRole && unfiltered.model && unfiltered.configuredPatterns?.length
+			? {
+					disabledRole: {
+						role: unfiltered.configuredRole,
+						model: unfiltered.model,
+						thinkingLevel: splitThinkingSuffix(
+							unfiltered.configuredPatterns[unfiltered.configuredPatternIndex ?? 0] ?? "",
+							-1,
+							MAX_THINKING_SUFFIX_OPTIONS,
+						).level,
+					},
+				}
 			: {}),
 	};
 }
