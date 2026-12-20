@@ -4,7 +4,7 @@
 
 ### Added
 
-- `omp usage` lists configured per-window usage caps (`auth.accountPolicies[].maxUsedPct`) in the policy line and marks accounts that reached a cap (with when it lifts); `--json` carries `maxUsedPct` and `capped` ([#23177](https://github.com/can1357/oh-my-pi/pull/23177) by [@mttzzz](https://github.com/mttzzz))
+- `omp usage` lists configured per-window usage thresholds (`auth.accountPolicies[].maxUsedPct`) in the policy line and notes accounts whose latest report is at or above one, with the reset time the provider reports; routing is unaffected. `--json` carries `maxUsedPct`, `capsEnforced: false` and `capsReached` ([#23177](https://github.com/can1357/oh-my-pi/pull/23177) by [@mttzzz](https://github.com/mttzzz))
 
 ## [19.8.11] - 2026-12-23
 

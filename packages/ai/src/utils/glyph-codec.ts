@@ -1,3 +1,4 @@
+import { isPlainRecord } from "@oh-my-pi/pi-utils";
 import type {
 	AssistantMessage,
 	AssistantMessageEvent,
@@ -162,12 +163,6 @@ function isGlyphEncodedContext(context: Context): context is GlyphEncodedContext
 }
 
 type GlyphTextTransform = (text: string) => string;
-
-function isPlainRecord(value: unknown): value is Record<string, unknown> {
-	if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
-	const prototype = Object.getPrototypeOf(value);
-	return prototype === Object.prototype || prototype === null;
-}
 
 /** `value` with every string in it (keys included) mapped by `transform`; `value` itself when nothing changed. */
 export function transformValue(value: unknown, transform: GlyphTextTransform): unknown {

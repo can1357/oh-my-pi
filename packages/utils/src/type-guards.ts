@@ -2,6 +2,13 @@ export function isRecord(value: unknown): value is Record<string, unknown> {
 	return !!value && typeof value === "object" && !Array.isArray(value);
 }
 
+/** An object literal or null-prototype record: not an array, `Map`, `Set`, or class instance. */
+export function isPlainRecord(value: unknown): value is Record<string, unknown> {
+	if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
+	const prototype = Object.getPrototypeOf(value);
+	return prototype === Object.prototype || prototype === null;
+}
+
 /** Reads an own string-valued property without invoking accessors. */
 export function stringProperty(value: object, key: string): string | undefined {
 	const field = Object.getOwnPropertyDescriptor(value, key)?.value;

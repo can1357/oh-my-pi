@@ -4,7 +4,7 @@
 
 ### Added
 
-- Added `maxUsedPct` to `auth.accountPolicies`: hard per-window usage caps (`"7d": 60`), validated on load and evaluated by `evaluateUsageCaps`; an account counts as capped once a window is at or above its percentage and before it resets ([#23177](https://github.com/can1357/oh-my-pi/pull/23177) by [@mttzzz](https://github.com/mttzzz))
+- Added `maxUsedPct` to `auth.accountPolicies`: report-only per-window usage thresholds (`"7d": 60`), validated on load and evaluated by `evaluateUsageCaps`; credential selection does not read them, so routing is unaffected ([#23177](https://github.com/can1357/oh-my-pi/pull/23177) by [@mttzzz](https://github.com/mttzzz))
 
 ## [19.8.11] - 2026-12-23
 

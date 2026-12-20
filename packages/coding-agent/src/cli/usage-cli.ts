@@ -24,7 +24,7 @@ import {
 	type UsageLimit,
 	type UsageReport,
 	type UsageUnit,
-	usageCapLiftsAt,
+	usageCapReportedResetAt,
 	usageSubscriptionPlan,
 } from "@oh-my-pi/pi-ai";
 import { AuthBrokerClient } from "@oh-my-pi/pi-ai/auth-broker";
@@ -355,6 +355,11 @@ function reportAccountLabel(report: UsageReport, index: number): string {
 	return `account ${index + 1}`;
 }
 
+/** Untrusted text as one terminal-safe display line: line breaks and tabs become a space, control sequences go. */
+function singleLine(text: string): string {
+	return sanitizeText(text.replace(/[\r\n\t]+/g, " "));
+}
+
 /** Bold identity plus the dim same-email qualifier and plan the main view shows. */
 function formatQualifiedIdentity(
 	report: UsageReport,
@@ -362,7 +367,7 @@ function formatQualifiedIdentity(
 	label: string,
 	redaction?: Map<string, string>,
 ): string {
-	const identity = sanitizeText((redaction?.get(label) ?? label).replace(/[\r\n\t]+/g, " "));
+	const identity = singleLine(redaction?.get(label) ?? label);
 	const rendered = formatCodexUsageReportLabel(report, peers, label, redaction, true, "inline");
 	return `${chalk.bold(identity)}${chalk.dim(rendered.slice(identity.length))}`;
 }
@@ -387,17 +392,20 @@ function formatReportIdentity(
 }
 
 /**
- * `capped 7d 61.0% >= 60% until 2026-11-09 12:00 (in 2d4h)`. The account is back once every capped window has
- * reset; the lift time is left out while any capped window reports no reset.
+ * `at/above cap 7d 61.0% >= 60% (reported reset 2026-11-09 12:00, in 2d4h; routing unaffected)`. A threshold
+ * observation: credential selection does not read caps. The time is the latest reset the provider reports for the
+ * windows listed, and is left out while any of them reports none.
  */
 function describeCaps(breaches: readonly UsageCapBreach[], nowMs: number): string {
-	const parts = breaches.map(breach => `${breach.window} ${formatPercent(breach.usedFraction)} >= ${breach.capPct}%`);
-	const liftsAt = usageCapLiftsAt(breaches);
-	let until = "";
-	if (liftsAt !== undefined) {
-		until = ` until ${format(liftsAt, "yyyy-MM-dd HH:mm")} (${liftsAt > nowMs ? `in ${formatDuration(liftsAt - nowMs)}` : "now"})`;
+	const parts = breaches.map(
+		breach => `${singleLine(breach.window)} ${formatPercent(breach.usedFraction)} >= ${breach.capPct}%`,
+	);
+	const resetAt = usageCapReportedResetAt(breaches);
+	let reset = "";
+	if (resetAt !== undefined) {
+		reset = `reported reset ${format(resetAt, "yyyy-MM-dd HH:mm")}, ${resetAt > nowMs ? `in ${formatDuration(resetAt - nowMs)}` : "now"}; `;
 	}
-	return `capped ${parts.join(", ")}${until}`;
+	return `at/above cap ${parts.join(", ")} (${reset}routing unaffected)`;
 }
 
 function formatAccountHeader(
@@ -435,7 +443,7 @@ function formatAccountHeader(
 			}
 		}
 		if (resets.redeemableCount === 0 && resets.unavailableReason) {
-			const reason = sanitizeText(resets.unavailableReason.replace(/[\r\n\t]+/g, " "));
+			const reason = singleLine(resets.unavailableReason);
 			header += chalk.dim(` · unavailable: ${reason}`);
 		}
 	}
@@ -756,10 +764,12 @@ export type UsagePolicyDiagnostics = {
 	reservePct: number;
 	reserveSource: "global" | "override";
 	reclaimAbovePct?: number;
-	/** Hard per-window caps in percent used (`auth.accountPolicies[].maxUsedPct`). */
+	/** Per-window thresholds in percent used (`auth.accountPolicies[].maxUsedPct`). Report-only. */
 	maxUsedPct?: Readonly<Record<string, number>>;
-	/** Caps the account has reached right now, with when each window resets; absent when none. */
-	capped?: UsageCapBreach[];
+	/** Credential selection does not read `maxUsedPct`; present with it so consumers need not guess. */
+	capsEnforced?: false;
+	/** Thresholds the latest report is at or above, with the reset time the report gives each window; absent when none. */
+	capsReached?: UsageCapBreach[];
 	/** Ids of exhausted limits outside the shared pool (a model-scoped weekly row); they gate only their own requests. */
 	scopedExhausted?: string[];
 } & (
@@ -804,15 +814,15 @@ function computePolicyDiagnostics(
 		.filter((fraction): fraction is number => fraction !== undefined && Number.isFinite(fraction));
 	// Caps the account's latest report has reached right now, evaluated on the uncollapsed report
 	// when shared quota copies were collapsed for display.
-	const capped =
+	const capsReached =
 		capReport && policy?.maxUsedPct ? evaluateUsageCaps(provider, policy.maxUsedPct, capReport, nowMs) : [];
 	const base = {
 		priority: policy?.priority ?? 0,
 		reservePct,
 		reserveSource: configuredReservePct === undefined ? "global" : "override",
 		...(policy?.reclaimAbovePct === undefined ? {} : { reclaimAbovePct: policy.reclaimAbovePct }),
-		...(policy?.maxUsedPct === undefined ? {} : { maxUsedPct: policy.maxUsedPct }),
-		...(capped.length === 0 ? {} : { capped }),
+		...(policy?.maxUsedPct === undefined ? {} : { maxUsedPct: policy.maxUsedPct, capsEnforced: false as const }),
+		...(capsReached.length === 0 ? {} : { capsReached }),
 		...(scopedExhausted.length === 0 ? {} : { scopedExhausted }),
 	} as const;
 	if (usedFractions.length === 0) return { ...base, state: exhausted ? "exhausted" : "unknown" };
@@ -834,9 +844,9 @@ function computePolicyDiagnostics(
 function formatPolicyLine(policy: UsagePolicyDiagnostics, limits?: UsageLimit[]): string {
 	const reclaimLabel = policy.reclaimAbovePct === undefined ? "" : ` · reclaim above ${policy.reclaimAbovePct}%`;
 	const caps = Object.entries(policy.maxUsedPct ?? {})
-		.map(([window, pct]) => `${window}≤${pct}%`)
-		.join(" ");
-	const capsLabel = caps ? ` · caps ${caps}` : "";
+		.map(([window, pct]) => `${singleLine(window)} ${pct}%`)
+		.join(", ");
+	const capsLabel = caps ? ` · usage thresholds ${caps} (report-only, routing unaffected)` : "";
 	const prefix = `policy: priority ${policy.priority} · reserve ${policy.reservePct}% (${policy.reserveSource})${reclaimLabel}${capsLabel}`;
 	const scopedLabel = (limits ?? [])
 		.filter(limit => policy.scopedExhausted?.includes(limit.id))
@@ -1054,8 +1064,8 @@ export function formatUsageBreakdown(
 							capReports?.get(report) ?? report,
 						)
 					: undefined;
-			const badges = diagnostics?.capped?.length
-				? chalk.red(` · ⛔ ${describeCaps(diagnostics.capped, nowMs)}`)
+			const badges = diagnostics?.capsReached?.length
+				? chalk.yellow(` · ${describeCaps(diagnostics.capsReached, nowMs)}`)
 				: "";
 			lines.push(`  ${formatAccountHeader(report, providerReports, index, nowMs, redaction, badges)}`);
 			if (diagnostics) lines.push(`      ${chalk.dim(formatPolicyLine(diagnostics, report.limits))}`);
@@ -1530,7 +1540,7 @@ function formatOAuthIdentityKeys(rows: readonly OAuthIdentityKeyRow[]): string {
 			lines.push(chalk.dim("  (no identity key: no pool can name this account)"));
 			continue;
 		}
-		const orgName = row.orgName ? sanitizeText(row.orgName.replace(/[\r\n\t]+/g, " ")) : undefined;
+		const orgName = row.orgName ? singleLine(row.orgName) : undefined;
 		lines.push(orgName ? `  ${row.identityKey.padEnd(width)}  ${chalk.dim(orgName)}` : `  ${row.identityKey}`);
 	}
 	return lines.join("\n");
@@ -1972,6 +1982,7 @@ export async function runUsageCommand(cmd: UsageCommandArgs): Promise<void> {
 				collectUnreportedAccounts(filteredReports, accounts),
 				accounts,
 				policyOptions,
+				nowMs,
 			);
 			let trimmed = annotated.reports.map(({ raw: _raw, ...rest }) => rest);
 			let unreportedAccounts = annotated.accountsWithoutUsage;

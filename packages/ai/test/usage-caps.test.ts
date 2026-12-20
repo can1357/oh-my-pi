@@ -1,5 +1,5 @@
 import { describe, expect, it } from "bun:test";
-import { evaluateUsageCaps, findUsageCap, usageCapLiftsAt } from "@oh-my-pi/pi-ai/auth-storage";
+import { evaluateUsageCaps, findUsageCap, usageCapReportedResetAt } from "@oh-my-pi/pi-ai/auth-storage";
 import type { UsageLimit, UsageReport } from "@oh-my-pi/pi-ai/usage";
 
 const NOW = 1_800_000_000_000;
@@ -51,8 +51,20 @@ describe("evaluateUsageCaps", () => {
 		expect(below).toEqual([]);
 	});
 
+	it("keeps the boundary slack proportional: a tiny cap is reached exactly and never by zero usage", () => {
+		const tiny = { "7d": 0.00000005 };
+		const at = evaluateUsageCaps("anthropic", tiny, report(limit("anthropic:7d", 5e-10)), NOW);
+		const zero = evaluateUsageCaps("anthropic", tiny, report(limit("anthropic:7d", 0)), NOW);
+		expect(at).toHaveLength(1);
+		expect(zero).toEqual([]);
+		// A used fraction derived by division that lands one float step under the cap still counts as at it.
+		const justUnder = evaluateUsageCaps("anthropic", { "7d": 30 }, report(limit("anthropic:7d", 0.3 - 5.5e-17)), NOW);
+		expect(justUnder).toHaveLength(1);
+		expect(evaluateUsageCaps("anthropic", { "7d": 30 }, report(limit("anthropic:7d", 0.3 - 1e-9)), NOW)).toEqual([]);
+	});
+
 	it.each(["regen", "tick"])(
-		"keeps an incremental %s window capped past its tick and advertises no lift time",
+		"keeps an incremental %s window reached past its tick and advertises no reset time",
 		resetLabel => {
 			const incremental: UsageLimit = {
 				...limit("synthetic:usd:7d", 0.98),
@@ -64,7 +76,7 @@ describe("evaluateUsageCaps", () => {
 				expect(breaches).toEqual([
 					{ window: "synthetic:usd:7d", limitId: "synthetic:usd:7d", usedFraction: 0.98, capPct: 90 },
 				]);
-				expect(usageCapLiftsAt(breaches)).toBeUndefined();
+				expect(usageCapReportedResetAt(breaches)).toBeUndefined();
 			}
 		},
 	);
@@ -120,18 +132,18 @@ describe("findUsageCap", () => {
 	});
 });
 
-describe("usageCapLiftsAt", () => {
-	it("is the latest reset once every breach reports one, and unknown otherwise", () => {
+describe("usageCapReportedResetAt", () => {
+	it("is the latest reported reset once every breach reports one, and unknown otherwise", () => {
 		const base = { limitId: "x", usedFraction: 0.9, capPct: 60 };
-		expect(usageCapLiftsAt([])).toBeUndefined();
+		expect(usageCapReportedResetAt([])).toBeUndefined();
 		expect(
-			usageCapLiftsAt([
+			usageCapReportedResetAt([
 				{ ...base, window: "5h", resetsAt: NOW + HOUR },
 				{ ...base, window: "7d", resetsAt: NOW + 40 * HOUR },
 			]),
 		).toBe(NOW + 40 * HOUR);
 		expect(
-			usageCapLiftsAt([
+			usageCapReportedResetAt([
 				{ ...base, window: "5h", resetsAt: NOW + HOUR },
 				{ ...base, window: "7d" },
 			]),
