@@ -111,6 +111,12 @@ export const AXES: Readonly<Record<string, AxisDef>> = {
 	"filter-reasoning-history": wire("filterReasoningHistory", OAI),
 	"include-encrypted-reasoning": wire("includeEncryptedReasoning", OAI),
 	"kimi-api-format": wire("kimiApiFormat", ["openai"], "scalar", ["openai", "anthropic"]),
+	"aimlapi-client-headers": {
+		key: "aimlapiClientHeaders",
+		set: "catalog",
+		shape: "scalar",
+		values: [true, false],
+	},
 	"kimi-code-endpoint": {
 		key: "kimiCodeEndpoint",
 		set: "catalog",

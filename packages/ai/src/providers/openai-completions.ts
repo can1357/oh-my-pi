@@ -1,5 +1,6 @@
 import { resolveModelPolicy, resolveOpenAISamplingParameters } from "@oh-my-pi/pi-catalog/compat/resolve";
 import { resolveCatalogPolicy } from "@oh-my-pi/pi-catalog/compat/catalog-policy";
+import { usesAimlapiClientHeaders } from "@oh-my-pi/pi-catalog/compat/aimlapi";
 import { isKimiCodeEndpoint } from "@oh-my-pi/pi-catalog/compat/kimi-code";
 import type { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { resolveWireModelId } from "@oh-my-pi/pi-catalog/model-thinking";
@@ -2174,7 +2175,7 @@ export const streamOpenAICompletions: StreamFunction<"openai-completions"> = (mo
  * its own origin; the platform would carry them across a redirect to any host.
  */
 function lockAimlapiClientHeaders(fetchImpl: FetchImpl, model: Model<"openai-completions">): FetchImpl {
-	if (model.provider !== "aimlapi" || !isAimlapiOrigin(model.baseUrl)) return fetchImpl;
+	if (!usesAimlapiClientHeaders(model) || !isAimlapiOrigin(model.baseUrl)) return fetchImpl;
 	return wrapFetchForOriginLockedHeaders(fetchImpl, { origin: AIMLAPI_ORIGIN, names: AIMLAPI_CLIENT_HEADER_NAMES });
 }
 
@@ -2208,11 +2209,12 @@ function createRequestSetup(
 		// headers. Kept here (not in the shared helper) because it is
 		// provider-specific request setup.
 		// ClinePass sends the mirrored Cline CLI identity; documented in wire/cline-pass.ts.
+		// AI/ML API opts in via the `aimlapi-client-headers` axis; wire/aimlapi.ts owns the headers.
 		prependHeaders: isKimiCodeEndpoint(model)
 			? getKimiCommonHeaders
 			: model.provider === "cline-pass"
 				? () => clinePassClientHeaders(promptCacheSessionId)
-				: model.provider === "aimlapi"
+				: usesAimlapiClientHeaders(model)
 					? () => aimlapiClientHeaders(model.baseUrl)
 					: undefined,
 		alibabaCodingPlanAuth: true,

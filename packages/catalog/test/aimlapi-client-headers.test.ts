@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { usesAimlapiClientHeaders } from "@oh-my-pi/pi-catalog/compat/aimlapi";
 import { aimlapiClientHeaders, AIMLAPI_API_BASE_URL, isAimlapiOrigin } from "@oh-my-pi/pi-catalog/wire/aimlapi";
 
 describe("aimlapi client headers", () => {
@@ -21,5 +22,11 @@ describe("aimlapi client headers", () => {
 	test("the source header matches the gateway's documented shape", () => {
 		const headers = aimlapiClientHeaders(AIMLAPI_API_BASE_URL);
 		expect(headers["X-AIMLAPI-Source"]).toMatch(/^(web|agent|mcp)\/[a-z0-9-]{1,32}$/);
+	});
+
+	test("the opt-in is declared for the aimlapi provider only", () => {
+		const model = { id: "openai/gpt-4o-mini", api: "openai-completions" as const, reasoning: false };
+		expect(usesAimlapiClientHeaders({ ...model, provider: "aimlapi" })).toBe(true);
+		expect(usesAimlapiClientHeaders({ ...model, provider: "openrouter" })).toBe(false);
 	});
 });

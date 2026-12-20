@@ -8,12 +8,12 @@ import { buildModel } from "@oh-my-pi/pi-catalog/build";
  * roster. `baseUrl` is the variable under test: the client headers are
  * scoped to the provider's own origin, not merely to its id.
  */
-function aimlapiModel(baseUrl: string): Model<"openai-completions"> {
+function aimlapiModel(baseUrl: string, provider = "aimlapi"): Model<"openai-completions"> {
 	return buildModel<"openai-completions">({
 		id: "openai/gpt-4o-mini",
 		name: "GPT-4o mini",
 		api: "openai-completions",
-		provider: "aimlapi",
+		provider,
 		baseUrl,
 		reasoning: false,
 		input: ["text"],
@@ -67,9 +67,9 @@ interface CapturedRequest {
  */
 async function captureRequests(
 	baseUrl: string,
-	options: { headers?: Record<string, string>; redirects?: Record<string, string> } = {},
+	options: { headers?: Record<string, string>; redirects?: Record<string, string>; provider?: string } = {},
 ): Promise<CapturedRequest[]> {
-	const model = aimlapiModel(baseUrl);
+	const model = aimlapiModel(baseUrl, options.provider);
 	const requests: CapturedRequest[] = [];
 	const network = (url: string, headers: Headers): Response => {
 		requests.push({ url, headers: Object.fromEntries(headers.entries()) });
@@ -128,6 +128,17 @@ describe("AI/ML API OpenAI transport", () => {
 			expect(headers["x-title"]).toBeUndefined();
 			expect(headers["http-referer"]).toBeUndefined();
 		}
+	});
+
+	it("sends no client identity for a provider without the catalog opt-in", async () => {
+		// The `aimlapi-client-headers` axis in providers/aimlapi.kdl gates the
+		// headers; the origin alone does not.
+		const requests = await captureRequests("https://api.aimlapi.com/v1", { provider: "groq" });
+		expect(requests).toHaveLength(1);
+		const headers = requests[0]!.headers;
+		expect(headers["x-aimlapi-source"]).toBeUndefined();
+		expect(headers["x-title"]).toBeUndefined();
+		expect(headers["http-referer"]).toBeUndefined();
 	});
 
 	it("lets a caller header replace a default spelled in another case", async () => {
