@@ -6,20 +6,31 @@ import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
+import { getBundledAgent } from "@oh-my-pi/pi-coding-agent/task/agents";
 import { createPersistedSubagentReviverFactory } from "@oh-my-pi/pi-coding-agent/task/persisted-revive";
+import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
+import { isRecord } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import { localSession } from "../helpers/local-session";
 import { mockDiscovery, quietWorkerSettings, useMockWorkspace } from "../helpers/Ucodingagen10";
 
 const workspace = useMockWorkspace("omp-effort-above-parent-", "test/effort-above-parent", { jobs: true });
 const CHILD = "Deeper";
+const HIGH_BY_DEFINITION = { thinkingLevel: Effort.High } as const;
+const HIGH_BY_TASK_ROLE = { taskRole: "mock/mock-model:high" } as const;
 const cleanups: (() => Promise<void> | void)[] = [];
 
 afterEach(async () => {
 	for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
 });
 
-async function spawnHighChildUnderLowParent() {
+interface Spawn {
+	parent: ThinkingLevel;
+	thinkingLevel?: AgentDefinition["thinkingLevel"];
+	taskRole?: string;
+}
+
+async function spawnTaskAgent({ parent: parentLevel, thinkingLevel, taskRole }: Spawn) {
 	const cwd = workspace.join("home", "work");
 	const authStorage = createInMemoryAuthStorage();
 	authStorage.keys.setRuntime("mock", "test-key");
@@ -29,27 +40,21 @@ async function spawnHighChildUnderLowParent() {
 	});
 	const modelRegistry = new ModelRegistry(authStorage);
 	vi.spyOn(modelRegistry, "getAvailable").mockReturnValue([model]);
-	mockDiscovery([
-		{
-			name: "task",
-			description: "Test task",
-			systemPrompt: "Reply directly.",
-			source: "bundled",
-			thinkingLevel: Effort.High,
-		},
-	]);
+	const bundledTask = getBundledAgent("task");
+	if (!bundledTask) throw new Error("Missing bundled task agent");
+	mockDiscovery([thinkingLevel === undefined ? bundledTask : { ...bundledTask, thinkingLevel }]);
 	const settings = quietWorkerSettings({
 		"task.batch": true,
 		"task.isolation.enabled": false,
 		"todo.enabled": false,
-		modelRoles: { default: "mock/mock-model" },
+		modelRoles: { default: "mock/mock-model", ...(taskRole ? { task: taskRole } : {}) },
 	});
 	const { session: parent } = await createAgentSession({
 		cwd,
 		authStorage,
 		modelRegistry,
 		model,
-		thinkingLevel: Effort.Low,
+		thinkingLevel: parentLevel,
 		settings,
 		toolNames: ["task"],
 		enableMCP: false,
@@ -57,7 +62,7 @@ async function spawnHighChildUnderLowParent() {
 		disableExtensionDiscovery: true,
 	});
 	cleanups.push(() => parent.dispose());
-	expect(parent.thinkingLevel).toBe(Effort.Low);
+	expect(parent.thinkingLevel).toBe(parentLevel);
 
 	const tool = parent.getToolByName("task");
 	if (!tool) throw new Error("Missing task tool");
@@ -72,30 +77,45 @@ async function spawnHighChildUnderLowParent() {
 	return { parent, model, authStorage, modelRegistry, settings, ref, sessionFile: ref.sessionFile };
 }
 
-async function storeParentEffortCap(sessionFile: string, cap: Effort): Promise<number> {
-	let inits = 0;
-	const lines = (await Bun.file(sessionFile).text()).split("\n").map(line => {
-		if (!line.trim()) return line;
-		const entry = JSON.parse(line) as Record<string, unknown>;
-		if (entry.type !== "session_init") return line;
-		inits++;
-		return JSON.stringify({ ...entry, parentEffortCeiling: cap });
+async function rewriteAsStoredUnderParentCap(sessionFile: string, cap: Effort): Promise<string[]> {
+	const entries: unknown[] = Bun.JSONL.parse(await Bun.file(sessionFile).text());
+	const rewrittenTypes: string[] = [];
+	const rewritten = entries.map(entry => {
+		if (!isRecord(entry)) return entry;
+		if (entry.type === "session_init") {
+			rewrittenTypes.push(entry.type);
+			return { ...entry, resolvedModel: `mock/mock-model:${cap}`, parentEffortCeiling: cap };
+		}
+		if (entry.type === "thinking_level_change") {
+			rewrittenTypes.push(entry.type);
+			return { ...entry, thinkingLevel: cap };
+		}
+		return entry;
 	});
-	await Bun.write(sessionFile, lines.join("\n"));
-	return inits;
+	await Bun.write(sessionFile, `${rewritten.map(entry => JSON.stringify(entry)).join("\n")}\n`);
+	return rewrittenTypes;
 }
 
-it("runs a subagent at its own configured effort above the parent's", async () => {
-	const run = await spawnHighChildUnderLowParent();
+it.each([
+	["its agent definition's level under a parent at low", { parent: ThinkingLevel.Low, ...HIGH_BY_DEFINITION }],
+	["its task role selector's level under a parent at low", { parent: ThinkingLevel.Low, ...HIGH_BY_TASK_ROLE }],
+	["its agent definition's level under a parent thinking off", { parent: ThinkingLevel.Off, ...HIGH_BY_DEFINITION }],
+] as const)(
+	"sends a subagent's requests at %s",
+	async (_case, spawn) => {
+		const run = await spawnTaskAgent(spawn);
 
-	expect(localSession(run.ref.session).thinkingLevel).toBe(Effort.High);
-	expect(run.model.calls.at(-1)?.options?.reasoning).toBe(Effort.High);
-}, 30_000);
+		expect(localSession(run.ref.session).thinkingLevel).toBe(Effort.High);
+		expect(run.model.calls.at(-1)?.options?.reasoning).toBe(Effort.High);
+	},
+	30_000,
+);
 
-it("lifts the parent cap a 19.8.5 record stored when the subagent revives", async () => {
-	const run = await spawnHighChildUnderLowParent();
+it("revives a subagent 19.8.5 stored under the parent cap at its saved level and lets it be raised", async () => {
+	const run = await spawnTaskAgent({ parent: ThinkingLevel.Low, ...HIGH_BY_TASK_ROLE });
 	await AgentLifecycleManager.global().park(CHILD);
-	expect(await storeParentEffortCap(run.sessionFile, Effort.Low)).toBeGreaterThan(0);
+	const rewritten = await rewriteAsStoredUnderParentCap(run.sessionFile, Effort.Low);
+	expect(rewritten).toEqual(expect.arrayContaining(["session_init", "thinking_level_change"]));
 	const reviver = await createPersistedSubagentReviverFactory({
 		session: run.parent,
 		authStorage: run.authStorage,
@@ -106,6 +126,7 @@ it("lifts the parent cap a 19.8.5 record stored when the subagent revives", asyn
 	if (typeof reviver !== "function") throw new Error("Expected a persisted reviver");
 	const revived = localSession(await reviver(run.ref));
 	cleanups.push(() => revived.dispose());
+	expect(revived.thinkingLevel).toBe(Effort.Low);
 
 	const applied = await revived.applyAgentModelChange({ effort: ThinkingLevel.High });
 
