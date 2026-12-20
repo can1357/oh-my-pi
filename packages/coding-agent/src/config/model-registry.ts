@@ -919,6 +919,12 @@ export class ModelRegistry {
 	// `fallback` ranks the key below stored login credentials (see registerProvider).
 	#runtimeProviderApiKeys: Map<string, { keyConfig: string; fallback: boolean }> = new Map();
 	#runtimeProviderOverrides: Map<string, ProviderOverride> = new Map();
+	/**
+	 * Per provider, the address its runtime registrations set and the headers registered **for that
+	 * address**, merged across registrations that keep it. A list request to that address carries these
+	 * and no header a registration set for an address the provider has left (`#headersForAddress`).
+	 */
+	#runtimeAddressHeaders = new Map<string, { baseUrl: string; headers: Record<string, string> }>();
 	// An endpoint override registered without models survives replacement of the
 	// fixed models; a gateway URL supplied by those models' registration does not.
 	#independentRuntimeRoutes = new Map<string, Pick<ProviderOverride, "baseUrl" | "transport">>();
@@ -5068,11 +5074,14 @@ export class ModelRegistry {
 	}
 
 	/**
-	 * `#discoveryFetch`, adding `providerId`'s configured headers to each request bound
-	 * for the origin of `baseUrl`, its redirected endpoint: that endpoint may
-	 * answer its model list by them (an account tag), as it answers the model
-	 * requests that carry them. A header the request sets itself (its
-	 * credential) wins, and no other host (the shared catalog) gets them.
+	 * `#discoveryFetch`, adding to each request bound for the origin of `baseUrl` the headers
+	 * configured **for that address**: that endpoint may answer its model list by them (an account
+	 * tag), as it answers the model requests that carry them. A layer configured for another address,
+	 * such as a models.yml entry a runtime registration moved away from, contributes none of its
+	 * headers. A header the request sets itself (its credential) wins.
+	 *
+	 * The chain is followed here, so a redirect to another origin carries neither those headers nor any
+	 * credential header, as fetch's own boundary strips a bearer off-origin.
 	 */
 	#withEndpointHeaders(providerId: string, baseUrl: string | undefined): FetchImpl {
 		const origin = baseUrl ? URL.parse(baseUrl)?.origin : undefined;
@@ -5080,16 +5089,73 @@ export class ModelRegistry {
 		if (!origin) return fetchImpl;
 		const withHeaders = async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
 			const url = input instanceof Request ? input.url : String(input);
-			const configured = URL.parse(url)?.origin === origin ? await this.getProviderHeaders(providerId) : undefined;
+			const configured =
+				URL.parse(url)?.origin === origin ? await this.#headersForAddress(providerId, origin) : undefined;
 			if (!configured) return fetchImpl(input, init);
 			const headers = new Headers(input instanceof Request ? input.headers : undefined);
 			for (const [name, value] of new Headers(init?.headers)) headers.set(name, value);
 			for (const [name, value] of Object.entries(configured)) {
 				if (!headers.has(name)) headers.set(name, value);
 			}
-			return fetchImpl(input, { ...init, headers });
+			return await this.#followKeepingCredentialBoundary(fetchImpl, input, { ...init, headers }, origin, configured);
 		};
 		return Object.assign(withHeaders, { preconnect: fetchImpl.preconnect });
+	}
+
+	/**
+	 * The configured headers of every layer whose address is `origin`: the models.yml entry's when it
+	 * names that address, the runtime registration's when it does, and both when both do. A runtime
+	 * registration that sets no address of its own adds its headers to the entry's, as before.
+	 */
+	async #headersForAddress(providerId: string, origin: string): Promise<Record<string, string> | undefined> {
+		const fileOverride = this.#providerOverrides.get(providerId);
+		const runtimeOverride = this.#runtimeProviderOverrides.get(providerId);
+		const at = (candidate: string | undefined): boolean =>
+			candidate !== undefined && URL.parse(candidate)?.origin === origin;
+		const recorded = this.#runtimeAddressHeaders.get(providerId);
+		const runtimeAddress = runtimeOverride?.baseUrl;
+		const sources =
+			runtimeAddress === undefined
+				? [fileOverride?.headers, runtimeOverride?.headers]
+				: [
+						at(fileOverride?.baseUrl) ? fileOverride?.headers : undefined,
+						at(runtimeAddress) && at(recorded?.baseUrl) ? recorded?.headers : undefined,
+					];
+		return await createConfigHeaderResolver(sources)?.();
+	}
+
+	/**
+	 * Sends `init` through `fetchImpl`, following the redirect chain itself (up to fetch's own limit of
+	 * 20 hops). A hop that stays on `origin` keeps every header; from the first hop to another origin
+	 * onward the request carries neither the configured headers nor any credential header, even if a
+	 * later hop returns.
+	 */
+	async #followKeepingCredentialBoundary(
+		fetchImpl: FetchImpl,
+		input: string | URL | Request,
+		init: RequestInit,
+		origin: string,
+		configured: Record<string, string>,
+	): Promise<Response> {
+		let target = input instanceof Request ? input.url : String(input);
+		let options: RequestInit = { ...init, redirect: "manual" };
+		let left = false;
+		for (let hop = 0; hop <= 20; hop++) {
+			const response = await fetchImpl(target, options);
+			const location = response.status >= 300 && response.status < 400 ? response.headers.get("location") : null;
+			if (!location) return response;
+			const next = URL.parse(location, target);
+			if (!next) return response;
+			if (!left && next.origin !== origin) {
+				left = true;
+				const stripped = new Headers(options.headers);
+				for (const name of ["authorization", "x-api-key", "x-goog-api-key", "cookie"]) stripped.delete(name);
+				for (const name of Object.keys(configured)) stripped.delete(name);
+				options = { ...options, headers: stripped };
+			}
+			target = next.toString();
+		}
+		throw new Error("too many redirects");
 	}
 
 	async #collectBuiltInModelManagerOptions(
@@ -6777,6 +6843,7 @@ export class ModelRegistry {
 		const owner = this.#discoveryOwner(providerName);
 		this.#runtimeProviderApiKeys.delete(providerName);
 		this.#runtimeProviderOverrides.delete(providerName);
+		this.#runtimeAddressHeaders.delete(providerName);
 		this.#independentRuntimeRoutes.delete(providerName);
 		this.#runtimeCommandConfigsByProvider.delete(providerName);
 		this.#runtimeModelOverlays = this.#runtimeModelOverlays.filter(overlay => overlay.provider !== providerName);
@@ -7371,6 +7438,20 @@ export class ModelRegistry {
 				transportOverride,
 			);
 			this.#runtimeProviderOverrides.set(providerName, nextRuntimeOverride);
+			// Headers belong to the address they were registered with. A registration that changes the
+			// address starts a new record, so a list sent there carries none of the headers an earlier
+			// registration set for the address it left; one at the same address merges into it.
+			if (nextRuntimeOverride.baseUrl !== undefined) {
+				const recorded = this.#runtimeAddressHeaders.get(providerName);
+				const sameAddress = recorded?.baseUrl === nextRuntimeOverride.baseUrl;
+				this.#runtimeAddressHeaders.set(providerName, {
+					baseUrl: nextRuntimeOverride.baseUrl,
+					headers:
+						sameAddress && recorded
+							? { ...recorded.headers, ...(config.headers ?? {}) }
+							: { ...(config.headers ?? {}) },
+				});
+			}
 			if (this.#hasFullSnapshot) {
 				this.#unprojectedModels = this.#applyDiscoveryPolicies(
 					this.#unprojectedModels.map(model => {
