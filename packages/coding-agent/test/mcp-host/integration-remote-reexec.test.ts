@@ -1,16 +1,27 @@
 import { describe, expect, it } from "bun:test";
 import * as path from "node:path";
+import { MCP_REMOTE_WORKER_ARG } from "@oh-my-pi/pi-coding-agent/cli/worker-selectors";
+import { spawnManagedChild } from "@oh-my-pi/pi-coding-agent/daemon/children";
 import { daemonClient, probeDaemon } from "@oh-my-pi/pi-coding-agent/daemon/client";
+import { decodeMessage, encodeMessage, FrameDecoder } from "@oh-my-pi/pi-coding-agent/daemon/modules/speech-frames";
 import { daemonDbPath } from "@oh-my-pi/pi-coding-agent/daemon/paths";
+import { DAEMON_RESUME_LEASE_GRACE_ENV } from "@oh-my-pi/pi-coding-agent/daemon/protocol";
 import { readStoredUnits } from "@oh-my-pi/pi-coding-agent/daemon/store";
 import { holdSharedMcp } from "@oh-my-pi/pi-coding-agent/mcp/host/access";
-import { MCP_DRAIN_METHOD, MCP_MODULE_KIND } from "@oh-my-pi/pi-coding-agent/mcp/host/contract";
+import {
+	MCP_DRAIN_METHOD,
+	MCP_MODULE_KIND,
+	MCP_REMOTE_PROTOCOL,
+	mcpUnitPolicy,
+} from "@oh-my-pi/pi-coding-agent/mcp/host/contract";
 import { disposeLocalMcpHost } from "@oh-my-pi/pi-coding-agent/mcp/host/local";
 import { MCPManager } from "@oh-my-pi/pi-coding-agent/mcp/manager";
 import { MCP_PROTOCOL_VERSION } from "@oh-my-pi/pi-coding-agent/mcp/protocol";
 import type { MCPTool } from "@oh-my-pi/pi-coding-agent/mcp/tool-bridge";
+import { resolveCliEntryCmd } from "@oh-my-pi/pi-coding-agent/subprocess/worker-client";
 import { isRecord } from "@oh-my-pi/pi-utils";
-import { IsolatedDaemon, waitFor } from "../fixtures/daemon-harness";
+import { isAlive, IsolatedDaemon, waitFor } from "../fixtures/daemon-harness";
+import { withEnv } from "../helpers/Ucodingagen4";
 import { forceDaemonReexec } from "./reexec-support";
 import { linkOver } from "./scripted";
 
@@ -109,9 +120,9 @@ function serve() {
 	return { server, configs, token, urlKey, calls, initializes, deleted, hold, running, roots };
 }
 
-function workerPid(): number {
+function workerPids(): Set<number> {
 	const units = readStoredUnits(daemonDbPath()).filter(unit => unit.kind === MCP_MODULE_KIND);
-	const workers = new Set(
+	return new Set(
 		units.map(({ moduleState }) => {
 			if (!isRecord(moduleState) || !isRecord(moduleState.remote) || typeof moduleState.remote.pid !== "number") {
 				throw new Error("No remote worker in the private daemon's snapshot");
@@ -119,11 +130,142 @@ function workerPid(): number {
 			return moduleState.remote.pid;
 		}),
 	);
+}
+
+function workerPid(): number {
+	const workers = workerPids();
 	expect(workers.size).toBe(1);
 	return [...workers][0]!;
 }
 
+it("never asks an older daemon to persist remote credentials", () => {
+	for (const transport of ["http", "sse"] as const) {
+		const spec = { transport, url: "https://example.invalid", headers: { Authorization: "private" }, timeoutMs: 0 };
+		expect(mcpUnitPolicy(spec, "legacy", 0).survive).toBe("none");
+		expect(mcpUnitPolicy(spec, "modern", 100).survive).toBe("none");
+	}
+});
+
 describe.skipIf(process.platform === "win32")("remote MCP across a daemon re-exec", () => {
+	it("refuses an incompatible resume without returning parked credentials", async () => {
+		const [application, ...args] = resolveCliEntryCmd();
+		const child = spawnManagedChild({
+			application: application!,
+			args: [...args, MCP_REMOTE_WORKER_ARG],
+			env: { PATH: process.env.PATH! },
+			cwd: import.meta.dir,
+		});
+		const decoder = new FrameDecoder();
+		const events: unknown[] = [];
+		child.onStdout(chunk => decoder.push(chunk, frame => events.push(decodeMessage(frame))));
+		child.onStderr(() => {});
+		try {
+			const secret = crypto.randomUUID();
+			child.write(encodeMessage({ type: "park", id: "p", specs: [["id", { url: secret }]] }));
+			expect(await waitFor(() => events.shift(), "park acknowledgement")).toMatchObject({ type: "result", id: "p" });
+			child.write(encodeMessage({ type: "resume", id: "r", protocol: MCP_REMOTE_PROTOCOL + 1 }));
+			const refused = await waitFor(() => events.shift(), "protocol rejection");
+			expect(refused).toMatchObject({ type: "error", id: "r" });
+			expect(JSON.stringify(refused)).not.toContain(secret);
+		} finally {
+			child.closeInput();
+			await child.exited;
+		}
+	});
+
+	it("uses the daemon's proxy for both discovery and tool calls", async () => {
+		const fixture = serve();
+		try {
+			const env = {
+				ALL_PROXY: `http://127.0.0.1:${fixture.server.port}`,
+				all_proxy: undefined,
+				HTTP_PROXY: undefined,
+				http_proxy: undefined,
+				HTTPS_PROXY: undefined,
+				https_proxy: undefined,
+				NO_PROXY: undefined,
+				no_proxy: undefined,
+			};
+			await using harness = await withEnv(env, () => IsolatedDaemon.running());
+			const shared = holdSharedMcp(true);
+			const manager = new MCPManager(harness.dir);
+			try {
+				const config = { ...fixture.configs.modern, url: "http://mcp.invalid/modern" };
+				await manager.connectServers({ proxy: config }, {});
+				expect((await manager.waitForStartup(0)).connected).toEqual(["proxy"]);
+				harness.track(workerPid());
+				const count = manager.getTools().find(tool => tool.mcpToolName === "count")!;
+				await count.execute("proxy", {}, () => {}, noCtx);
+				expect(fixture.calls).toEqual(["/modern"]);
+			} finally {
+				await manager.disconnectAll();
+				shared.release();
+				await disposeLocalMcpHost();
+			}
+		} finally {
+			await fixture.server.stop(true);
+		}
+	}, 30_000);
+
+	it("starts new connections on the new build and retires inherited workers independently", async () => {
+		await using harness = await withEnv({ [DAEMON_RESUME_LEASE_GRACE_ENV]: "1000" }, () => IsolatedDaemon.running());
+		const fixture = serve();
+		fixture.hold.resolve();
+		const shared = holdSharedMcp(true);
+		const first = new MCPManager(harness.dir);
+		const second = new MCPManager(harness.dir);
+		async function count(manager: MCPManager): Promise<string> {
+			const tool = manager.getTools().find(tool => tool.mcpToolName === "count")!;
+			const result = await tool.execute(crypto.randomUUID(), {}, () => {}, noCtx);
+			const content = result.content[0];
+			if (content?.type !== "text" || result.details?.isError) throw new Error("Remote count failed");
+			return content.text;
+		}
+		async function replace(expected: number) {
+			expect(await forceDaemonReexec()).toBe(true);
+			await waitFor(async () => {
+				const client = await probeDaemon();
+				if (!client) return false;
+				try {
+					const { units } = await client.request({ op: "list", kind: MCP_MODULE_KIND });
+					return units.length === expected && units.every(unit => unit.leases === 1);
+				} finally {
+					client.close();
+				}
+			}, "remote leases after replacement");
+		}
+		try {
+			await first.connectServers({ http: fixture.configs.http }, {});
+			expect((await first.waitForStartup(0)).connected).toEqual(["http"]);
+			const http = await count(first);
+			const original = workerPid();
+			harness.track(original);
+			await replace(1);
+			await second.connectServers({ sse: fixture.configs.sse }, {});
+			expect((await second.waitForStartup(0)).connected).toEqual(["sse"]);
+			const sse = await count(second);
+			const workers = workerPids();
+			expect(workers.delete(original)).toBe(true);
+			expect(workers.size).toBe(1);
+			const [next] = workers;
+			harness.track(next!);
+			await replace(2);
+			expect(await count(first)).toBe(http);
+			expect(await count(second)).toBe(sse);
+			await first.disconnectAll();
+			await waitFor(() => fixture.deleted.includes(http), "the first unit closing its HTTP session");
+			await waitFor(() => !isAlive(original), "last unit releasing the old worker");
+			expect(workerPid()).toBe(next!);
+			expect(await count(second)).toBe(sse);
+		} finally {
+			await first.disconnectAll();
+			await second.disconnectAll();
+			shared.release();
+			await disposeLocalMcpHost();
+			await fixture.server.stop(true);
+		}
+	}, 90_000);
+
 	it("does not replay a possibly executed request when the worker dies, but starts a new session for the next call", async () => {
 		await using harness = await IsolatedDaemon.running();
 		const fixture = serve();
@@ -189,6 +331,7 @@ describe.skipIf(process.platform === "win32")("remote MCP across a daemon re-exe
 			const { units } = await daemon.request({ op: "list", kind: MCP_MODULE_KIND });
 			const ids = units.map(unit => unit.id).sort();
 			expect(ids).toHaveLength(3);
+			expect(units.every(unit => unit.policy.survive === "exec")).toBe(true);
 			async function reattached() {
 				const after = await waitFor(() => probeDaemon(), "the daemon to answer");
 				try {

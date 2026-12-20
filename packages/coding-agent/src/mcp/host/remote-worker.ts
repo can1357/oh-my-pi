@@ -7,7 +7,7 @@ import { runFramedStdioWorker } from "../../daemon/modules/speech-frames";
 import { normalizeMCPTransportError } from "../errors";
 import type { MCPSubscriptionFilter } from "../protocol";
 import type { JsonRpcError } from "../types";
-import { encodeHostError, type McpEra, type McpRemoteSpec } from "./contract";
+import { encodeHostError, MCP_REMOTE_PROTOCOL, type McpEra, type McpRemoteSpec } from "./contract";
 import type { McpPeer, McpPeerSubscription, McpRoot } from "./peer";
 import { mcpUpstreams } from "./peers";
 
@@ -17,7 +17,7 @@ export type RemoteCommand =
 	| { type: "request"; peer: string; method: string; params: Record<string, unknown>; progress: boolean }
 	| { type: "listen"; peer: string; filter: MCPSubscriptionFilter; meta: Record<string, unknown> }
 	| { type: "park"; specs: [string, McpRemoteSpec][] }
-	| { type: "resume" };
+	| { type: "resume"; protocol: number };
 
 export type RemoteInput =
 	| (RemoteCommand & { id: string })
@@ -26,7 +26,7 @@ export type RemoteInput =
 	| { type: "rollback" };
 
 export type RemoteEvent =
-	| { type: "resumed"; id: string; specs: [string, McpRemoteSpec][]; peers: string[] }
+	| { type: "resumed"; id: string; protocol: number; specs: [string, McpRemoteSpec][]; peers: string[] }
 	| { type: "result"; id: string; result: unknown }
 	| { type: "error"; id: string; error: JsonRpcError }
 	| { type: "progress"; id: string; progress: Record<string, unknown> }
@@ -84,6 +84,7 @@ export async function runMcpRemoteWorker(): Promise<void> {
 				return;
 			}
 			if (command.type === "resume") {
+				if (command.protocol !== MCP_REMOTE_PROTOCOL) throw new Error("Incompatible MCP worker protocol");
 				// The old image drained calls. Its subscriptions and roots belong to
 				// links which no longer exist; the new image opens its own.
 				for (const [request, controller] of requests) if (request !== id) controller.abort();
@@ -91,7 +92,13 @@ export async function runMcpRemoteWorker(): Promise<void> {
 				for (const resolve of roots.values()) resolve([]);
 				roots.clear();
 				if (!parked) throw new Error("MCP worker was not prepared for handoff");
-				channel.send({ type: "resumed", id, specs: parked.specs, peers: [...peers.keys()] });
+				channel.send({
+					type: "resumed",
+					id,
+					protocol: MCP_REMOTE_PROTOCOL,
+					specs: parked.specs,
+					peers: [...peers.keys()],
+				});
 				parked = undefined;
 				return;
 			}
@@ -159,7 +166,9 @@ export async function runMcpRemoteWorker(): Promise<void> {
 				error => {
 					requests.delete(id);
 					const failure = normalizeMCPTransportError(error, { transport: "http", stage: "receive" });
-					send({ type: "error", id, error: encodeHostError(failure) });
+					const event: RemoteEvent = { type: "error", id, error: encodeHostError(failure) };
+					if (command.type === "resume") channel.send(event);
+					else send(event);
 				},
 			);
 		});

@@ -6,7 +6,13 @@ import { decodeMessage, encodeMessage, FrameDecoder, FrameWriter } from "../../d
 import { resolveCliEntryCmd } from "../../subprocess/worker-client";
 import { createMCPJsonRpcError, MCPTransportError } from "../errors";
 import type { MCPSubscriptionFilter } from "../protocol";
-import { decodeHostError, type McpEra, type McpRemoteSpec, type McpUpstreamExit } from "./contract";
+import {
+	decodeHostError,
+	MCP_REMOTE_PROTOCOL,
+	type McpEra,
+	type McpRemoteSpec,
+	type McpUpstreamExit,
+} from "./contract";
 import type { McpPeer, McpPeerDeps, McpPeerRequestOptions, McpUpstreams } from "./peer";
 import { mcpUpstreams } from "./peers";
 import type { RemoteCommand, RemoteEvent, RemoteInput } from "./remote-worker";
@@ -81,6 +87,10 @@ class RemoteConnection {
 				break;
 			}
 			case "resumed":
+				if (event.protocol !== MCP_REMOTE_PROTOCOL) {
+					this.#pending.get(event.id)?.answer.reject(new Error("Incompatible MCP worker protocol"));
+					break;
+				}
 				for (const peer of event.peers) this.#inherited.add(peer);
 				this.#pending.get(event.id)?.answer.resolve(event.specs);
 				break;
@@ -147,7 +157,7 @@ class RemoteConnection {
 	async resume(): Promise<[string, McpRemoteSpec][]> {
 		try {
 			return await withTimeout(
-				this.#call<[string, McpRemoteSpec][]>({ type: "resume" }),
+				this.#call<[string, McpRemoteSpec][]>({ type: "resume", protocol: MCP_REMOTE_PROTOCOL }),
 				CONTROL_TIMEOUT_MS,
 				"MCP worker did not resume",
 			);
@@ -209,11 +219,17 @@ class RemoteConnection {
 	}
 }
 
-/** One worker for every remote unit, created only when the daemon opens the first one. */
-export class RemoteMcpHost implements McpUpstreams {
+interface RemoteUnit {
+	spec: McpRemoteSpec;
+	worker?: RemoteConnection;
+}
+
+/** Share one worker per daemon generation. Inherited workers only serve their existing peers. */
+export class RemoteMcpHost {
 	readonly #context: ModuleContext;
-	readonly #specs = new Map<string, McpRemoteSpec>();
-	#connection: RemoteConnection | undefined;
+	readonly #units = new Map<string, RemoteUnit>();
+	readonly #workers = new Set<RemoteConnection>();
+	#current: RemoteConnection | undefined;
 
 	constructor(context: ModuleContext) {
 		this.#context = context;
@@ -221,23 +237,31 @@ export class RemoteMcpHost implements McpUpstreams {
 
 	#bind(child: ManagedChild): RemoteConnection {
 		const connection = new RemoteConnection(child);
-		this.#connection = connection;
+		this.#workers.add(connection);
 		void child.exited.then(() => {
-			if (this.#connection === connection) this.#connection = undefined;
+			this.#workers.delete(connection);
+			if (this.#current === connection) this.#current = undefined;
+			for (const unit of this.#units.values()) {
+				if (unit.worker === connection) unit.worker = undefined;
+			}
 		});
 		return connection;
 	}
 
 	#ensure(): RemoteConnection {
-		if (this.#connection) return this.#connection;
+		if (this.#current) return this.#current;
 		const [application, ...args] = resolveCliEntryCmd();
 		const env: Record<string, string> = {};
 		for (const name of [
 			"HOME",
 			"PATH",
 			"NODE_EXTRA_CA_CERTS",
+			"NODE_TLS_REJECT_UNAUTHORIZED",
+			"NODE_USE_SYSTEM_CA",
 			"SSL_CERT_FILE",
 			"SSL_CERT_DIR",
+			"ALL_PROXY",
+			"all_proxy",
 			"HTTP_PROXY",
 			"HTTPS_PROXY",
 			"NO_PROXY",
@@ -248,7 +272,7 @@ export class RemoteMcpHost implements McpUpstreams {
 			const value = process.env[name];
 			if (value !== undefined) env[name] = value;
 		}
-		return this.#bind(
+		this.#current = this.#bind(
 			this.#context.spawn({
 				application: application!,
 				args: [...args, MCP_REMOTE_WORKER_ARG],
@@ -256,51 +280,72 @@ export class RemoteMcpHost implements McpUpstreams {
 				cwd: this.#context.stateDir,
 			}),
 		);
+		return this.#current;
 	}
 
-	register(unitId: string, spec: McpRemoteSpec, exited: Promise<unknown>): void {
-		this.#ensure();
-		this.#specs.set(unitId, spec);
-		void exited.then(() => {
-			this.#specs.delete(unitId);
-			if (this.#specs.size === 0) this.close();
-		});
+	#retire(worker: RemoteConnection | undefined): void {
+		if (!worker) return;
+		for (const unit of this.#units.values()) if (unit.worker === worker) return;
+		if (this.#current === worker) this.#current = undefined;
+		this.#workers.delete(worker);
+		worker.child.closeInput();
 	}
 
-	remoteChild(): ManagedChildState | undefined {
-		return this.#connection?.child.state();
+	release(unitId: string): void {
+		const unit = this.#units.get(unitId);
+		this.#units.delete(unitId);
+		this.#retire(unit?.worker);
 	}
 
-	readonly probe = mcpUpstreams.probe;
-
-	start(spec: McpRemoteSpec, era: McpEra, deps: McpPeerDeps, signal?: AbortSignal): Promise<McpPeer> {
-		return this.#ensure().start(spec, era, deps, signal);
+	forUnit(unitId: string, spec: McpRemoteSpec): McpUpstreams {
+		const unit = this.#units.get(unitId) ?? { spec, worker: this.#ensure() };
+		this.#units.set(unitId, unit);
+		return {
+			probe: mcpUpstreams.probe,
+			remoteChild: () => unit.worker?.child.state(),
+			restore: (_spec, era, { state }, _adopt, deps) =>
+				typeof state === "string" ? unit.worker?.restore(state, era, deps) : undefined,
+			start: (_spec, era, deps, signal) => {
+				const previous = unit.worker;
+				unit.worker = this.#ensure();
+				if (previous !== unit.worker) this.#retire(previous);
+				return unit.worker.start(spec, era, deps, signal);
+			},
+		};
 	}
-
-	readonly restore: McpUpstreams["restore"] = (_spec, era, { state }, _adopt, deps) => {
-		return typeof state === "string" ? this.#connection?.restore(state, era, deps) : undefined;
-	};
 
 	async park(signal: AbortSignal): Promise<void> {
-		if (this.#specs.size > 0) await this.#ensure().park([...this.#specs], signal);
+		const groups = new Map<RemoteConnection, [string, McpRemoteSpec][]>();
+		for (const [id, unit] of this.#units) {
+			// A worker may have crashed while the unit was idle. Its spec still
+			// needs a live pipe to cross exec, even without a connected peer.
+			const worker = (unit.worker ??= this.#ensure());
+			const specs = groups.get(worker);
+			if (specs) specs.push([id, unit.spec]);
+			else groups.set(worker, [[id, unit.spec]]);
+		}
+		await Promise.all(Array.from(groups, ([worker, specs]) => worker.park(specs, signal)));
 	}
 
 	rollback(): void {
-		this.#connection?.rollback();
+		for (const worker of this.#workers) worker.rollback();
 	}
 
 	async adopt(unitId: string, state: ManagedChildState): Promise<McpRemoteSpec | undefined> {
-		if (!this.#connection) {
+		if (!this.#units.has(unitId)) {
 			const child = this.#context.adoptChild(state);
 			if (!child) return undefined;
-			const connection = this.#bind(child);
-			for (const [id, spec] of await connection.resume()) this.#specs.set(id, spec);
+			const worker = this.#bind(child);
+			for (const [id, spec] of await worker.resume()) this.#units.set(id, { spec, worker });
 		}
-		return this.#specs.get(unitId);
+		const unit = this.#units.get(unitId);
+		return unit?.worker?.child.pid === state.pid ? unit.spec : undefined;
 	}
 
 	close(): void {
-		this.#connection?.child.closeInput();
-		this.#connection = undefined;
+		for (const worker of this.#workers) worker.child.closeInput();
+		this.#workers.clear();
+		this.#units.clear();
+		this.#current = undefined;
 	}
 }

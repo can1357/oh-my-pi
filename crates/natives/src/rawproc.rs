@@ -491,6 +491,12 @@ impl FdIo {
 		let raw = i32::try_from(fd).map_err(|_| io::Error::from_raw_os_error(libc::EBADF))?;
 		// SAFETY: the caller hands over ownership of `raw`.
 		let owned = unsafe { OwnedFd::from_raw_fd(raw) };
+		// execReplace clears CLOEXEC for the handoff only. A later child must
+		// not inherit another worker's pipes and keep its stdin alive.
+		// SAFETY: `owned` holds this descriptor until registration below.
+		if unsafe { libc::fcntl(raw, libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
+			return Err(io::Error::last_os_error());
+		}
 		set_nonblocking(raw)?;
 		napi::bindgen_prelude::within_runtime_if_available(|| {
 			// SAFETY: the `OwnedFd` keeps its descriptor open and unchanged for

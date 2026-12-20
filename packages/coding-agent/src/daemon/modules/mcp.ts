@@ -81,13 +81,16 @@ function endpoint(context: ModuleContext, unitId: string, params: McpUnitParams,
 		era,
 		name,
 		store,
-		upstreams: spec.transport === "stdio" ? mcpUpstreams : (remote ?? mcpUpstreams),
+		upstreams: spec.transport === "stdio" || !remote ? mcpUpstreams : remote.forUnit(unitId, spec),
 		deps: { spawn: spec => context.spawn(spec) },
 		idleMs,
 		changed: unitId => context.changed(unitId),
 		restore: peer && { peer, adopt: child => context.adoptChild(child) },
 	});
-	if (spec.transport !== "stdio") remote?.register(unitId, spec, unit.exited);
+	if (spec.transport !== "stdio" && remote) {
+		const host = remote;
+		void unit.exited.then(() => host.release(unitId));
+	}
 	return unit;
 }
 
@@ -95,7 +98,7 @@ function endpoint(context: ModuleContext, unitId: string, params: McpUnitParams,
 export const mcpModule: DaemonModule = {
 	kind: MCP_MODULE_KIND,
 	version: MCP_MODULE_VERSION,
-	handoff: "exec",
+	handoff: process.platform === "win32" ? undefined : "exec",
 	policy(params) {
 		const unit = parseUnitParams(params);
 		return mcpUnitPolicy(unit.spec, unit.era, unit.idleMs);

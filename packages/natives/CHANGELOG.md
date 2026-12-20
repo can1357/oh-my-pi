@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed Unix daemon upgrades leaving a worker running after its last session closed when another server started after the upgrade.
+
 ## [19.8.5] - 2026-12-20
 
 ### Fixed

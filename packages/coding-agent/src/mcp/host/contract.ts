@@ -30,6 +30,8 @@ import type { JsonRpcError, MCPRequestIdFormat } from "../types";
 export const MCP_MODULE_KIND = "mcp";
 /** `mcp` module protocol version advertised in the daemon's caps. */
 export const MCP_MODULE_VERSION = 1;
+/** Private pipe protocol. Bump for incompatible worker commands, events or parked specs. */
+export const MCP_REMOTE_PROTOCOL = 1;
 
 /**
  * `call("mcp", MCP_RESOLVE_METHOD, McpServerSpec)`: the server's era, probing
@@ -170,8 +172,8 @@ export function mcpUnitKey(spec: McpServerSpec, era: McpEra, instance: string): 
 /**
  * Lifetime policy of a unit. `idleMs` is how long an unleased modern unit
  * lingers for the next session; a handshake-era unit stops with its last
- * lease, since nothing else can adopt the session inside it. On Unix, both
- * subprocess servers and the remote transport worker keep their pipes across exec.
+ * lease, since nothing else can adopt the session inside it. Only the host
+ * can opt remote units into exec: older daemons would persist URLs and headers.
  */
 export function mcpUnitPolicy(spec: McpServerSpec, era: McpEra, idleMs: number): UnitPolicy {
 	return {
@@ -179,7 +181,7 @@ export function mcpUnitPolicy(spec: McpServerSpec, era: McpEra, idleMs: number):
 		idleMs: era === "legacy" ? 0 : idleMs,
 		onIdle: "stop",
 		restart: "no",
-		survive: spec.transport === "stdio" || process.platform !== "win32" ? "exec" : "none",
+		survive: spec.transport === "stdio" ? "exec" : "none",
 	};
 }
 
