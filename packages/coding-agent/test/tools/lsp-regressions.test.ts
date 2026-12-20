@@ -20,6 +20,7 @@ import {
 	type ExecutedWorkspaceChange,
 } from "@oh-my-pi/pi-coding-agent/lsp/edits";
 import {
+	type CallHierarchyItem,
 	type CodeAction,
 	type CreateFile,
 	type DeleteFile,
@@ -3294,6 +3295,143 @@ describe("lsp regressions", () => {
 		}
 	});
 
+	describe("call hierarchy", () => {
+		const prepare = "textDocument/prepareCallHierarchy";
+		const incoming = "callHierarchy/incomingCalls";
+		const outgoing = "callHierarchy/outgoingCalls";
+		const query = { file: "api.ts", line: 2, symbol: "target#2" };
+		const source = 'const prefix = "𐐀"; target(); target();';
+
+		function item(name: string, line: number, file = "api.ts"): CallHierarchyItem {
+			return {
+				name,
+				kind: 12,
+				uri: fileToUri(path.join(cwd, file)),
+				range: { start: { line: line - 1, character: 0 }, end: { line: line + 8, character: 1 } },
+				selectionRange: { start: { line, character: 3 }, end: { line, character: 3 + name.length } },
+				data: { opaque: [false, line, { file }] },
+			};
+		}
+
+		beforeEach(async () => {
+			await Bun.write(path.join(cwd, query.file), `// example\n${source}\n`);
+			useServers({ fake: FAKE_TS });
+			vi.spyOn(lspClient, "waitForProjectLoaded").mockResolvedValue(undefined);
+		});
+
+		it("resolves the selected UTF-16 occurrence and returns direct callers with their call sites in read-only sessions", async () => {
+			const root = item("target", 1);
+			const from = item("entry", 4, "lib/a #1.ts");
+			const server = fakeServer({ callHierarchyProvider: {} }, (message, srv) => {
+				if (message.method === prepare) srv.reply(message, [root]);
+				if (message.method === incoming)
+					srv.reply(message, [{ from, fromRanges: [item("target", 7).selectionRange] }]);
+			});
+			const tool = new LspTool({ ...makeLspSession(cwd), lspReadOnly: true });
+			const result = await tool.execute("lsp", { ...query, action: "callers" });
+			expect(server.messages("initialize")[0]?.params).toMatchObject({
+				capabilities: { textDocument: { callHierarchy: {} } },
+			});
+			expect(server.messages(prepare)[0]?.params).toEqual({
+				textDocument: { uri: root.uri },
+				position: { line: 1, character: source.lastIndexOf("target") },
+			});
+			expect(server.messages(incoming).map(m => m.params)).toEqual([{ item: root }]);
+			expect(textResult(result)).toContain("entry (lib/a #1.ts:5:4) at lib/a #1.ts:8:4");
+			expect(textResult(result)).not.toContain("opaque");
+		});
+
+		it("keeps outgoing sites in the caller, carries nested item data across files and stops recursive expansion", async () => {
+			const root = item("target", 1);
+			const next = item("step", 8, "lib.rs");
+			const server = fakeServer({ callHierarchyProvider: true }, (message, srv) => {
+				if (message.method === prepare) srv.reply(message, [root]);
+				if (message.method !== outgoing) return;
+				const { item: current } = message.params as { item: CallHierarchyItem };
+				const edge =
+					current.name === "target"
+						? { to: next, fromRanges: [item("step", 3).selectionRange, item("step", 4).selectionRange] }
+						: { to: { ...root, data: "different handle" }, fromRanges: [] };
+				srv.reply(message, [edge]);
+			});
+			const text = await runLsp({ ...query, action: "callees", depth: 5 });
+			expect(server.messages(outgoing).map(m => m.params)).toEqual([{ item: root }, { item: next }]);
+			expect(text).toContain("step (lib.rs:9:4) at api.ts:4:4 (+1 more)");
+			expect(text).toContain("Callees of step (lib.rs:9:4):\n  target (api.ts:2:4)");
+		});
+
+		it("walks all prepared roots before the next hop and stops at the requested depth", async () => {
+			const roots = [item("target", 1), item("target", 12)];
+			const shared = item("shared", 25);
+			const server = fakeServer({ callHierarchyProvider: true }, (message, srv) => {
+				if (message.method === prepare) srv.reply(message, roots);
+				if (message.method !== incoming) return;
+				const { item: current } = message.params as { item: CallHierarchyItem };
+				srv.reply(message, [{ from: current.name === "shared" ? item("top", 36) : shared, fromRanges: [] }]);
+			});
+			expect(await runLsp({ ...query, action: "callers", depth: 2 })).toContain("top (api.ts:37:4)");
+			expect(server.messages(incoming).map(m => m.params)).toEqual([...roots, shared].map(item => ({ item })));
+		});
+
+		it("bounds broad results without claiming a complete hierarchy", async () => {
+			const calls = Array.from({ length: 101 }, (_, i) => ({ to: item(`fn${i}`, i + 2), fromRanges: [] }));
+			fakeServer({ callHierarchyProvider: true }, (message, srv) => {
+				if (message.method === prepare) srv.reply(message, [item("target", 1)]);
+				if (message.method === outgoing) srv.reply(message, calls);
+			});
+			const text = await runLsp({ ...query, action: "callees" });
+			expect(text).toContain("truncated");
+			expect(text).toContain("fn99 (");
+			expect(text).not.toContain("fn100 (");
+		});
+
+		it("distinguishes no prepared symbol, no callers and unsupported outgoing calls", async () => {
+			let roots: CallHierarchyItem[] | null = null;
+			const server = fakeServer({ callHierarchyProvider: true }, (message, srv) => {
+				if (message.method === prepare) srv.reply(message, roots);
+				if (message.method === incoming) srv.reply(message, null);
+				if (message.method === outgoing)
+					srv.send({ id: message.id, error: { code: -32601, message: "Unknown request" } });
+			});
+			const tool = new LspTool(makeLspSession(cwd));
+			const absent = await tool.execute("lsp", { ...query, action: "callers" });
+			expect(textResult(absent)).toContain("No call hierarchy item");
+			expect(server.messages(incoming)).toHaveLength(0);
+			roots = [item("target", 1)];
+			const empty = await tool.execute("lsp", { ...query, action: "callers" });
+			expect(empty.details?.success).toBe(true);
+			expect(empty.useless).toBe(true);
+			expect(textResult(empty)).toContain("No callers");
+			const unsupported = await tool.execute("lsp", { ...query, action: "callees" });
+			expect(unsupported.details?.success).toBe(false);
+			expect(textResult(unsupported)).toContain(`does not implement ${outgoing}`);
+		});
+
+		it("limits follow-up requests even when every expanded declaration is a leaf", async () => {
+			const roots = Array.from({ length: 51 }, (_, i) => item("target", i + 1));
+			const server = fakeServer({ callHierarchyProvider: true }, (message, srv) => {
+				if (message.method === prepare) srv.reply(message, roots);
+				if (message.method === incoming) srv.reply(message, []);
+			});
+			const result = await runLsp({ ...query, action: "callers" });
+			expect(result).toContain("truncated");
+			expect(result).not.toContain("No callers");
+			expect(server.messages(incoming)).toHaveLength(50);
+		});
+
+		it("cancels the outstanding follow-up request", async () => {
+			const server = fakeServer({ callHierarchyProvider: true }, (message, srv) => {
+				if (message.method === prepare) srv.reply(message, [item("target", 1)]);
+			});
+			const controller = new AbortController();
+			const tool = new LspTool(makeLspSession(cwd));
+			const pending = tool.execute("lsp", { ...query, action: "callers" }, controller.signal);
+			await server.waitFor(incoming);
+			controller.abort();
+			await expect(pending).rejects.toBeInstanceOf(ToolAbortError);
+		});
+	});
+
 	it("routes position actions to a server that advertises them and explains when none does", async () => {
 		const file = path.join(cwd, "app.py");
 		await Bun.write(file, "def target():\n    return 1\n");
@@ -3303,7 +3441,7 @@ describe("lsp regressions", () => {
 			({ name: config.command, cwd, config, openFiles: new Map(), serverCapabilities }) as unknown as LspClient;
 		const clients = new Map([
 			[ruff, client(ruff, { codeActionProvider: true })],
-			[pyright, client(pyright, { referencesProvider: true })],
+			[pyright, client(pyright, { referencesProvider: true, callHierarchyProvider: true })],
 		]);
 		vi.spyOn(lspClient, "getOrCreateClient").mockImplementation(async config => clients.get(config)!);
 		vi.spyOn(lspClient, "reconcileFileFromDisk").mockResolvedValue(false);
@@ -3318,6 +3456,9 @@ describe("lsp regressions", () => {
 		useServers({ ruff, pyright });
 		await runLsp(references);
 		expect(requests).toContain("pyright textDocument/references");
+		await runLsp({ ...references, action: "callers" });
+		expect(requests).toContain("pyright textDocument/prepareCallHierarchy");
+		expect(requests).not.toContain("ruff textDocument/prepareCallHierarchy");
 		expect(requests).not.toContain("ruff textDocument/references");
 
 		useServers({ ruff });

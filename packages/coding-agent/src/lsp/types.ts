@@ -9,10 +9,11 @@ import type { WatchedFilesForwarder } from "./watched-files";
 
 export const lspSchema = type({
 	action:
-		"'diagnostics' | 'definition' | 'references' | 'hover' | 'symbols' | 'rename' | 'rename_file' | 'code_actions' | 'type_definition' | 'implementation' | 'status' | 'reload' | 'capabilities' | 'request'",
+		"'diagnostics' | 'definition' | 'references' | 'callers' | 'callees' | 'hover' | 'symbols' | 'rename' | 'rename_file' | 'code_actions' | 'type_definition' | 'implementation' | 'status' | 'reload' | 'capabilities' | 'request'",
 	file: "string?",
 	line: "number?",
 	symbol: "string?",
+	"depth?": type("1 <= number.integer <= 5").describe("Call hierarchy hops for callers or callees (default 1)."),
 	query: "string?",
 	new_name: "string?",
 	apply: "boolean?",
@@ -241,6 +242,15 @@ export interface DocumentSymbol {
 	children?: DocumentSymbol[];
 }
 
+export interface CallHierarchyItem extends Location {
+	name: string;
+	kind: SymbolKind;
+	tags?: number[];
+	detail?: string;
+	selectionRange: Range;
+	data?: unknown;
+}
+
 export interface SymbolInformation {
 	name: string;
 	kind: SymbolKind;
@@ -412,6 +422,7 @@ export interface LspServerCapabilities {
 	hoverProvider?: boolean;
 	definitionProvider?: boolean;
 	referencesProvider?: boolean;
+	callHierarchyProvider?: boolean | Record<string, unknown>;
 	documentSymbolProvider?: boolean;
 	workspaceSymbolProvider?: boolean;
 	diagnosticProvider?: boolean | Record<string, unknown>;
