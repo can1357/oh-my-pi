@@ -1,7 +1,7 @@
 import * as os from "node:os";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
-import { logger, prompt, toError } from "@oh-my-pi/pi-utils";
+import { logger, MAX_TIMER_DELAY_MS, prompt, toError } from "@oh-my-pi/pi-utils";
 import { cfgOffline } from "../config/auxiliary-model-policy";
 import type { AgentSession } from "../session/agent-session";
 import type { AgentSessionEvent } from "../session/agent-session-events";
@@ -28,12 +28,12 @@ import {
 	type LiveClientMessage,
 	type LiveServerEvent,
 } from "./protocol";
-import { OutputActivity } from "./output-activity";
+import { OUTPUT_RELEASE_MS, OutputActivity } from "./output-activity";
 import { listHostAudioDevices } from "./devices";
 import { type RemoteAudioEndpoints, remoteAudioEndpoints } from "./remote-audio";
 import { defaultLiveRoute, describeLiveRoute, type HostAudioDevices, type LiveRoute } from "./routes";
 import { STENCIL_LIVE_MODEL } from "./public-protocol";
-import { cfgLiveProvider, liveAudioProcessing, liveHostDeviceChoice } from "./settings";
+import { cfgLiveIdleStopMinutes, cfgLiveProvider, liveAudioProcessing, liveHostDeviceChoice } from "./settings";
 import {
 	type LiveEndpoint,
 	type LiveProvider,
@@ -59,6 +59,36 @@ const RECONNECT_MAX_TURNS = 40;
 const RECONNECT_MAX_CHARS = 12_000;
 /** This call's voice turns kept for a route switch. */
 const CALL_TURNS_KEPT = 64;
+
+/**
+ * Idle periods an open agent run may hold a quiet call. A run blocked on a prompt nobody answers never
+ * ends, so past this the call ends anyway; the run keeps going and its answer lands in the transcript.
+ */
+const IDLE_WORK_HOLD_PERIODS = 3;
+/** Longest sound the microphone hears may hold a call past the moment it would end without becoming a transcript. */
+const IDLE_SPEECH_GRACE_MS = 15_000;
+
+/**
+ * Whether a server event shows the call in use: speech or a reply with words, a barge-in, assistant
+ * audio, a request, or a control action. Empty transcripts and turns are not use.
+ */
+function isCallActivity(event: LiveServerEvent): boolean {
+	switch (event.type) {
+		case "input_transcript.added":
+		case "output_transcript.added":
+			return event.item.text.trim() !== "";
+		case "turn.done":
+			return event.turn.transcript.trim() !== "";
+		case "output_audio.delta":
+			return event.audio !== "";
+		case "turn.interrupted":
+		case "delegation.created":
+		case "control.requested":
+			return true;
+		default:
+			return false;
+	}
+}
 
 /** Incremental or final transcript for one realtime conversational turn. */
 export interface LiveTranscript {
@@ -259,9 +289,24 @@ export class LiveSessionController {
 	#userTranscriptTurn = 0;
 	#assistantTranscriptTurn = 0;
 	#lastTranscript: LiveTranscript | undefined;
+	/** `live.idleStopMinutes` for this call; 0 until it connects, and for a caller-owned peer. */
+	#idleMinutes = 0;
+	/** `performance.now()` of the last sign of use; the call idles out one period after it. */
+	#lastActivityAt = 0;
+	/** Wakes at {@link #idleWakeAt} to check for idleness. */
+	#idleTimer: NodeJS.Timeout | undefined;
+	/** `performance.now()` {@link #idleTimer} wakes at; `Infinity` while unarmed. */
+	#idleWakeAt = Number.POSITIVE_INFINITY;
+	/** Stops following changes to `live.idleStopMinutes`. */
+	#unlistenIdleStop: (() => void) | undefined;
+	/** Minutes of quiet after which the idle stop ended the call. */
+	#endedIdleAfterMinutes: number | undefined;
+	/** The microphone hearing sound, so an idle deadline does not cut off words not transcribed yet. */
+	readonly #inputActivity = new OutputActivity(() => {});
 	readonly #outputActivity = new OutputActivity(() =>
 		this.#guardEvent(() => {
 			if (this.#pendingDelegations.length === 0) this.#refreshAudioPhase();
+			this.#noteActivity();
 		}),
 	);
 
@@ -290,6 +335,11 @@ export class LiveSessionController {
 	/** Whether microphone input is currently muted. */
 	get muted(): boolean {
 		return this.#muted;
+	}
+
+	/** Minutes of quiet after which `live.idleStopMinutes` ended the call; undefined when anything else ended it. */
+	get endedIdleAfterMinutes(): number | undefined {
+		return this.#endedIdleAfterMinutes;
 	}
 
 	/**
@@ -352,6 +402,7 @@ export class LiveSessionController {
 			});
 			if (route) this.#recordRoute(route, "default");
 			this.#refreshAudioPhase();
+			this.#startIdleStop();
 		} catch (cause) {
 			const error = toError(cause);
 			// A stop during startup owns the terminal callback; it is not a failure of the start.
@@ -371,6 +422,7 @@ export class LiveSessionController {
 			this.#emitLevels();
 		}
 		this.#refreshAudioPhase();
+		this.#noteActivity();
 		const remoteCall = this.#remoteCall;
 		if (remoteCall) {
 			void this.#remoteAudio.mute(remoteCall, this.#muted).catch(cause => {
@@ -437,6 +489,7 @@ export class LiveSessionController {
 		} finally {
 			this.#switchingRoute = false;
 			this.#refreshAudioPhase();
+			this.#noteActivity();
 		}
 	}
 
@@ -590,6 +643,7 @@ export class LiveSessionController {
 		this.#inputLevel = this.#muted ? 0 : clampLevel(input);
 		this.#outputLevel = clampLevel(output);
 		this.#outputActivity.observe(this.#outputLevel);
+		this.#inputActivity.observe(this.#inputLevel);
 		this.#emitLevels();
 		if (this.#pendingDelegations.length === 0) this.#refreshAudioPhase();
 	}
@@ -627,6 +681,10 @@ export class LiveSessionController {
 			this.#transportAbort.abort();
 		}
 		this.#outputActivity.dispose();
+		this.#inputActivity.dispose();
+		this.#clearIdleTimer();
+		this.#unlistenIdleStop?.();
+		this.#unlistenIdleStop = undefined;
 		this.#unsubscribeSession?.();
 		this.#unsubscribeSession = undefined;
 		await this.#sendChain;
@@ -635,7 +693,8 @@ export class LiveSessionController {
 		this.#transportAbort.abort();
 
 		const error = this.#failure ?? cleanupError;
-		logger.info("Live call stopped", { reason: error ? "error" : "ended", error: error?.message });
+		const reason = error ? "error" : this.#endedIdleAfterMinutes !== undefined ? "idle" : "ended";
+		logger.info("Live call stopped", { reason, error: error?.message });
 		if (this.#callRecorded) {
 			try {
 				this.#persist(LIVE_CALL_ENTRY_TYPE, {
@@ -644,6 +703,7 @@ export class LiveSessionController {
 					voice: this.#voiceInUse,
 					model: this.#model(),
 					...(error ? { error: error.message } : {}),
+					...(reason === "idle" ? { reason } : {}),
 				});
 			} catch (cause) {
 				cleanupError ??= toError(cause);
@@ -697,6 +757,7 @@ export class LiveSessionController {
 	}
 
 	#handleLiveEvent(event: LiveServerEvent): void {
+		if (isCallActivity(event)) this.#noteActivity();
 		switch (event.type) {
 			case "session.started":
 				// Mute wins over server-driven phases: a remote peer treats any other phase as unmuted.
@@ -957,6 +1018,7 @@ export class LiveSessionController {
 			this.#activeTools.clear();
 			this.#pushLiveState();
 			this.#deliverAtEnd(event.messages);
+			this.#noteActivity();
 		}
 	}
 
@@ -1146,6 +1208,93 @@ export class LiveSessionController {
 				await transport.send(message);
 			})
 			.catch(cause => this.#reportFailure(toError(cause)));
+	}
+
+	/**
+	 * Starts the idle stop once the call connects. Only a call whose audio omp hosts or relays counts down: a
+	 * caller-owned peer's playback is invisible here, so ending it could cut off a reply. A changed
+	 * `live.idleStopMinutes` restarts the countdown with the new value; `0` turns it off.
+	 */
+	#startIdleStop(): void {
+		// A callback during startup may already have stopped the call, leaving nothing to unsubscribe this.
+		if (this.#stopped || this.#sdpOffer !== undefined) return;
+		const settings = this.#session.settings;
+		this.#idleMinutes = cfgLiveIdleStopMinutes.get(settings);
+		this.#unlistenIdleStop = cfgLiveIdleStopMinutes.listen(settings, minutes =>
+			this.#guardEvent(() => {
+				this.#idleMinutes = minutes;
+				this.#clearIdleTimer();
+				this.#noteActivity();
+			}),
+		);
+		this.#noteActivity();
+	}
+
+	/**
+	 * Records a sign of use: the call stays up at least one idle period from now. Cheap enough for every audio
+	 * delta: the timer is re-armed only when it would wake after the new deadline.
+	 */
+	#noteActivity(): void {
+		if (this.#stopped || !(this.#idleMinutes > 0)) return;
+		const now = performance.now();
+		this.#lastActivityAt = now;
+		const deadline = now + this.#idleMinutes * 60_000;
+		if (this.#idleWakeAt > deadline) this.#armIdleTimer(deadline);
+	}
+
+	/** Wakes at `at` (`performance.now()` time), in steps `setTimeout` can hold. */
+	#armIdleTimer(at: number): void {
+		clearTimeout(this.#idleTimer);
+		this.#idleWakeAt = at;
+		const delay = Math.min(Math.max(0, at - performance.now()), MAX_TIMER_DELAY_MS);
+		this.#idleTimer = setTimeout(() => this.#guardEvent(() => this.#idleWake()), delay);
+		this.#idleTimer.unref?.();
+	}
+
+	#clearIdleTimer(): void {
+		clearTimeout(this.#idleTimer);
+		this.#idleTimer = undefined;
+		this.#idleWakeAt = Number.POSITIVE_INFINITY;
+	}
+
+	/** The idle timer woke: wait on, or end the call unless audio, agent work or speech holds it. */
+	#idleWake(): void {
+		this.#idleTimer = undefined;
+		this.#idleWakeAt = Number.POSITIVE_INFINITY;
+		const now = performance.now();
+		const period = this.#idleMinutes * 60_000;
+		const deadline = this.#lastActivityAt + period;
+		// Activity since arming, a step that woke early, or one of several past `setTimeout`'s limit.
+		if (now < deadline) {
+			this.#armIdleTimer(deadline);
+			return;
+		}
+		// Playback and a route switch always end with a sign of use, which re-arms the timer.
+		if (this.#outputActivity.active || this.#switchingRoute) return;
+		// When the call would end: one period after the last sign of use, or later while agent work holds it.
+		let endsAt = deadline;
+		if (
+			this.#pendingDelegations.length > 0 ||
+			// `isRunActive` covers a run paused on a background job or subagent, which `isStreaming` does not.
+			this.#session.isStreaming ||
+			this.#session.isRunActive
+		) {
+			// The run's end is a sign of use; a run that never ends holds the call only so long.
+			endsAt = this.#lastActivityAt + IDLE_WORK_HOLD_PERIODS * period;
+			if (now < endsAt) {
+				this.#armIdleTimer(endsAt);
+				return;
+			}
+		}
+		// Words heard now may not be transcribed yet, whichever hold ran out; their transcript is a sign of use.
+		// Noise that never becomes one holds the call only for the grace.
+		if (this.#inputActivity.active && now < endsAt + IDLE_SPEECH_GRACE_MS) {
+			this.#armIdleTimer(now + OUTPUT_RELEASE_MS);
+			return;
+		}
+		this.#endedIdleAfterMinutes = this.#idleMinutes;
+		logger.info("Live call idle; ending it", { minutes: this.#idleMinutes });
+		void this.stop();
 	}
 
 	#refreshAudioPhase(): void {

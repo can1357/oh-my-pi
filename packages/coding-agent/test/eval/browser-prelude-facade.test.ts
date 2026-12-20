@@ -165,6 +165,27 @@ describe("browser JavaScript facade", () => {
 		]);
 	});
 
+	it("sends page data shaped like a marker as a literal, so the host never compiles it", async () => {
+		const { calls, context } = recordingFacade();
+		const run = (code: string) => runInContext(code, context);
+		await run('globalThis.tab = browser.tab("docs")');
+		await run('tab.evaluate(value => value, { __omp_fn: "() => 1" }, { nested: { __omp_re: { source: "x" } } })');
+		expect(calls.at(-1)).toEqual({
+			action: "call",
+			name: "docs",
+			chain: [
+				{
+					method: "evaluate",
+					args: [
+						{ __omp_fn: "value => value" },
+						{ __omp_lit: { __omp_fn: "() => 1" } },
+						{ nested: { __omp_lit: { __omp_re: { source: "x" } } } },
+					],
+				},
+			],
+		});
+	});
+
 	it.each([
 		["browser.open(null)", "browser.open() expects an options object"],
 		[
