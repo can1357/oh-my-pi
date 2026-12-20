@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed LiteLLM discovery sending OpenAI-backed models that the Responses API refuses, such as `gpt-5-search-api`, to the Responses API ([#23603](https://github.com/can1357/oh-my-pi/pull/23603) by [@sjawhar](https://github.com/sjawhar)).
+
 ## [19.8.5] - 2026-12-20
 
 ### Fixed

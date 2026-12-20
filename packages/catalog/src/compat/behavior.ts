@@ -24,15 +24,29 @@ function matchesList(match: CompiledMatchList, model: string, modelLower: string
 }
 
 /**
+ * Whether the OpenAI Responses heuristic excludes a normalized, lowercase
+ * model id: an OpenAI surface that the Responses API refuses.
+ */
+export function isExcludedOpenAIResponsesId(model: string): boolean {
+	const rule = behavior.openaiResponsesHeuristic;
+	if (!rule) return false;
+	return (
+		rule.excludePrefixes.some(prefix => model.startsWith(prefix)) ||
+		rule.excludeSubstrings.some(sub => model.includes(sub))
+	);
+}
+
+/** Whether a normalized, lowercase model id names an OpenAI model family the Responses heuristic covers. */
+export function isOpenAIModelFamilyId(model: string): boolean {
+	return behavior.openaiResponsesHeuristic?.includePrefixes.some(prefix => model.startsWith(prefix)) ?? false;
+}
+
+/**
  * Conservative heuristic for a normalized, lowercase discovered model id with
  * no exact bundled record: whether it likely rides the OpenAI Responses API.
  */
 export function isLikelyOpenAIResponsesId(model: string): boolean {
-	const rule = behavior.openaiResponsesHeuristic;
-	if (!rule) return false;
-	if (rule.excludePrefixes.some(prefix => model.startsWith(prefix))) return false;
-	if (rule.excludeSubstrings.some(sub => model.includes(sub))) return false;
-	return rule.includePrefixes.some(prefix => model.startsWith(prefix));
+	return !isExcludedOpenAIResponsesId(model) && isOpenAIModelFamilyId(model);
 }
 
 /** Fixed Cursor `requestedModel` parameters declared for an exact wire model. */

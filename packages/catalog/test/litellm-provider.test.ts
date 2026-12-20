@@ -312,8 +312,19 @@ describe("LiteLLM provider discovery", () => {
 		name: string;
 		group: Record<string, unknown>[];
 		v2?: Record<string, unknown>[];
+		info?: Record<string, unknown>[];
 		apis: Record<string, Api>;
 	}
+	/** A complete `/model_group/info` row of an OpenAI-backed group. */
+	const openAIGroup = (id: string) => ({
+		model_group: id,
+		providers: ["openai"],
+		mode: "chat",
+		supports_vision: false,
+	});
+	/** `/v2/model/info` rows for a group's deployments, one per `litellm_params.model`. */
+	const deployments = (id: string, models: readonly string[]) =>
+		models.map(model => ({ model_name: id, litellm_params: { model }, model_info: { supports_vision: false } }));
 	const openaiParams = { custom_llm_provider: "openai", model: "internal-model-name" };
 	const routingCases: RoutingCase[] = [
 		{
@@ -360,18 +371,193 @@ describe("LiteLLM provider discovery", () => {
 			].map(row => ({ ...row, supports_vision: false })),
 			apis: { "openai-last": "openai-completions", "openai-first": "openai-completions" },
 		},
+		{
+			// OpenAI answers Responses for these with 400 "not supported with the Responses API". The aliases name their
+			// deployments only on the per-deployment endpoint, after their group rows already looked complete.
+			name: "OpenAI-backed models the Responses heuristic excludes",
+			group: [
+				{ model_group: "gpt-5-search-api", providers: ["openai"] },
+				{ model_group: "base-search", model_info: { base_model: "openai/gpt-5-search-api" } },
+				{ model_group: "search-alias", providers: ["openai"], mode: "chat" },
+				{ model_group: "bare-search-alias", providers: ["openai"], mode: "chat" },
+			].map(row => ({ ...row, supports_vision: false })),
+			v2: [
+				{
+					model_name: "search-alias",
+					litellm_params: { model: "openai/gpt-5-search-api" },
+					model_info: { supports_vision: false },
+				},
+				// The deployment names its model without the provider its group declares.
+				{
+					model_name: "bare-search-alias",
+					litellm_params: { model: "gpt-5-search-api" },
+					model_info: { supports_vision: false },
+				},
+			],
+			apis: {
+				"gpt-5-search-api": "openai-completions",
+				"base-search": "openai-completions",
+				"search-alias": "openai-completions",
+				"bare-search-alias": "openai-completions",
+			},
+		},
+		{
+			name: "an alias whose deployment only the last model-info endpoint names",
+			group: [{ model_group: "late-search-alias", providers: ["openai"], mode: "chat", supports_vision: false }],
+			v2: [{ model_name: "late-search-alias", model_info: { supports_vision: false } }],
+			info: [{ model_name: "late-search-alias", litellm_params: { model: "openai/gpt-5-search-api" } }],
+			apis: { "late-search-alias": "openai-completions" },
+		},
+		{
+			// LiteLLM may send any call to any deployment of a group, in whatever order the proxy lists them.
+			name: "a group with one deployment Responses serves and one it refuses",
+			group: ["split-alias", "split-bare-alias", "bare-split-alias", "bare-split", "bare-split-reversed"].map(
+				openAIGroup,
+			),
+			v2: [
+				...deployments("split-alias", ["openai/gpt-5.4", "openai/gpt-5-search-api"]),
+				...deployments("split-bare-alias", ["openai/gpt-5-search-api", "gpt-5.4"]),
+				...deployments("bare-split-alias", ["gpt-5.4", "openai/gpt-5-search-api"]),
+				...deployments("bare-split", ["gpt-5-search-api", "gpt-5.4"]),
+				...deployments("bare-split-reversed", ["gpt-5.4", "gpt-5-search-api"]),
+			],
+			apis: {
+				"split-alias": "openai-completions",
+				"split-bare-alias": "openai-completions",
+				"bare-split-alias": "openai-completions",
+				"bare-split": "openai-completions",
+				"bare-split-reversed": "openai-completions",
+			},
+		},
+		{
+			// A group id is only a guess at its model: the deployment's own model decides.
+			name: "an alias named like one model whose deployment serves another",
+			group: ["team-search-api", "gpt-5-search-api-team", "gpt-5.4-team"].map(openAIGroup),
+			v2: [
+				...deployments("team-search-api", ["openai/gpt-5.4"]),
+				...deployments("gpt-5-search-api-team", ["gpt-5.4"]),
+				...deployments("gpt-5.4-team", ["gpt-5-search-api"]),
+			],
+			apis: {
+				"team-search-api": "openai-responses",
+				"gpt-5-search-api-team": "openai-responses",
+				"gpt-5.4-team": "openai-completions",
+			},
+		},
 	];
 	test.each(routingCases)(
 		"routes only OpenAI-backed rich models through Responses: $name",
-		async ({ group, v2, apis }) => {
+		async ({ group, v2, info, apis }) => {
 			const { models } = await discover({
 				[MODELS]: ids(...Object.keys(apis)),
 				[GROUP]: { data: group },
 				[V2]: v2 && { data: v2 },
+				[INFO]: info && { data: info },
 			});
 			expect(Object.fromEntries(models?.map(model => [model.id, model.api]) ?? [])).toEqual(apis);
 		},
 	);
+
+	test("keeps a model the Responses heuristic excludes off a configured Responses fallback", async () => {
+		const { models } = await rich(
+			{
+				[GROUP]: rows(
+					...[
+						{ model_group: "gpt-5-search-api", providers: ["openai"] },
+						{ model_group: "claude-proxy", providers: ["anthropic"] },
+					].map(row => ({ ...row, mode: "chat", supports_vision: false })),
+				),
+			},
+			{ resolveApi: (entry, id) => resolveLiteLLMApi(entry, id, "openai-responses") },
+		);
+		expect(routesOf(models)).toEqual([
+			{ id: "claude-proxy", api: "openai-responses", kind: undefined },
+			{ id: "gpt-5-search-api", api: "openai-completions", kind: undefined },
+		]);
+		// A `/v1/models` row carries only its id: an OpenAI model the heuristic excludes still stays off Responses.
+		const listed = ["openai/gpt-5-search-api", "gpt-5-search-api", "openai/gpt-5.4", "team-alias"];
+		expect(listed.map(id => resolveLiteLLMApi({ id }, id, "openai-responses"))).toEqual([
+			"openai-completions",
+			"openai-completions",
+			"openai-responses",
+			"openai-responses",
+		]);
+	});
+
+	test("lets a deployment's named provider replace a route guessed from the group id", async () => {
+		const { models } = await rich(
+			{
+				[GROUP]: rows({ model_group: "gpt-5-search-api", mode: "chat", supports_vision: false }),
+				[V2]: rows(...deployments("gpt-5-search-api", ["anthropic/claude-sonnet-4-5"])),
+			},
+			{ resolveApi: (entry, id) => resolveLiteLLMApi(entry, id, "openai-responses") },
+		);
+		expect(routesOf(models)).toEqual([{ id: "gpt-5-search-api", api: "openai-responses", kind: undefined }]);
+	});
+
+	test.each([
+		{ order: ["azure/gpt-5.4", "gpt-5-search-api", "openai/gpt-5.4"] },
+		{ order: ["gpt-5-search-api", "openai/gpt-5.4", "azure/gpt-5.4"] },
+		// With no other OpenAI row, the group's provider list still names OpenAI for the bare deployment.
+		{ order: ["azure/gpt-5.4", "gpt-5-search-api"] },
+		{ order: ["gpt-5-search-api", "azure/gpt-5.4"] },
+	])("keeps a mixed-provider group with a refused deployment off Responses: $order", async ({ order }) => {
+		const { models } = await rich(
+			{
+				[GROUP]: rows({ ...openAIGroup("mixed-team"), providers: ["openai", "azure"] }),
+				[V2]: rows(...deployments("mixed-team", order)),
+			},
+			{ resolveApi: (entry, id) => resolveLiteLLMApi(entry, id, "openai-responses") },
+		);
+		expect(routesOf(models)).toEqual([{ id: "mixed-team", api: "openai-completions", kind: undefined }]);
+	});
+
+	test.each([{ order: ["azure/gpt-5.4", "gpt-5.4"] }, { order: ["gpt-5.4", "azure/gpt-5.4"] }])(
+		"keeps a mixed-provider group with a served bare deployment on its fallback API: $order",
+		async ({ order }) => {
+			const { models } = await rich(
+				{
+					[GROUP]: rows({ ...openAIGroup("mixed-team"), providers: ["openai", "azure"] }),
+					[V2]: rows(...deployments("mixed-team", order)),
+				},
+				{ resolveApi: (entry, id) => resolveLiteLLMApi(entry, id) },
+			);
+			expect(routesOf(models)).toEqual([{ id: "mixed-team", api: "openai-completions", kind: undefined }]);
+		},
+	);
+
+	test.each([
+		{ model: "gpt-5-search-api", api: "openai-completions" },
+		{ model: "gpt-5.4", api: "openai-responses" },
+	])("reads a later endpoint for an OpenAI group's unnamed deployment: $model", async ({ model, api }) => {
+		const { models } = await rich(
+			{
+				[GROUP]: rows(openAIGroup("openai-team")),
+				[V2]: rows(...deployments("openai-team", ["openai/gpt-5.4"]), {
+					model_name: "openai-team",
+					model_info: { supports_vision: false },
+				}),
+				[INFO]: rows(...deployments("openai-team", ["openai/gpt-5.4", model])),
+			},
+			{ resolveApi: (entry, id) => resolveLiteLLMApi(entry, id, "openai-responses") },
+		);
+		expect(routesOf(models)).toEqual([{ id: "openai-team", api, kind: undefined }]);
+	});
+
+	test("reads a later endpoint for the model of a mixed-provider group's deployment", async () => {
+		const { models } = await rich(
+			{
+				[GROUP]: rows({ ...openAIGroup("mixed-team"), providers: ["openai", "azure"] }),
+				[V2]: rows(...deployments("mixed-team", ["azure/gpt-5.4"]), {
+					model_name: "mixed-team",
+					model_info: { supports_vision: false },
+				}),
+				[INFO]: rows(...deployments("mixed-team", ["azure/gpt-5.4", "gpt-5-search-api"])),
+			},
+			{ resolveApi: (entry, id) => resolveLiteLLMApi(entry, id, "openai-responses") },
+		);
+		expect(routesOf(models)).toEqual([{ id: "mixed-team", api: "openai-completions", kind: undefined }]);
+	});
 
 	test("takes the effort ladder from deployment model_info past complete group metadata (#11353)", async () => {
 		// Complete group metadata that claims no reasoning: only the deployment's declared levels reveal the effort surface.
@@ -709,6 +895,24 @@ describe("LiteLLM provider discovery", () => {
 			{ id: "luna", api: "openai-decisions", kind: "judge" },
 			{ id: "typesafe/jev-1.14", api: "openai-decisions", kind: "judge" },
 		]);
+	});
+
+	test.each([
+		["last", [undefined, "decisions"]],
+		["first", ["decisions", undefined]],
+	])("keeps a decisions mode the %s of two bare deployments reports", async (_, modes) => {
+		const { models } = await discover({
+			[MODELS]: ids("judge-team"),
+			[GROUP]: rows({ model_group: "judge-team", providers: ["openai"], supports_vision: false }),
+			[V2]: rows(
+				...modes.map(mode => ({
+					model_name: "judge-team",
+					litellm_params: { model: "gpt-5.4" },
+					model_info: mode ? { mode } : {},
+				})),
+			),
+		});
+		expect(routesOf(models)).toEqual([{ id: "judge-team", api: "openai-decisions", kind: "judge" }]);
 	});
 
 	test("keeps probing for a decisions mode that only a later endpoint reports (#16939)", async () => {

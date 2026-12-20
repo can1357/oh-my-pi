@@ -3781,6 +3781,8 @@ export class ModelRegistry {
 			return `${providerConfig.provider}:lm-studio-${reasoning}context-v2`;
 		}
 		if (providerConfig.discovery.type === "litellm") {
+			// rich-v12 invalidates rows that could send a model the Responses API
+			// refuses to the Responses API.
 			// rich-v11 invalidates rows that borrowed another provider's
 			// reasoning-effort pin, and `/v1/models` fallback rows cached before a
 			// flat `context_window` was read or that borrowed its effort map.
@@ -3796,7 +3798,7 @@ export class ModelRegistry {
 			// runner; rich-v5 filtered known non-conversational modes. Bump this
 			// namespace alongside the catalog package's `litellm:rich-vN` when
 			// discovery behavior changes.
-			return `${providerConfig.provider}:litellm-rich-v11`;
+			return `${providerConfig.provider}:litellm-rich-v12`;
 		}
 		return providerConfig.provider;
 	}

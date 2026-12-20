@@ -7,7 +7,9 @@ import {
 	isBareIdReferenceProvider,
 	isExcludedDiscoveryMode,
 	isExcludedModel,
+	isExcludedOpenAIResponsesId,
 	isLikelyOpenAIResponsesId,
+	isOpenAIModelFamilyId,
 	modelLimitsFor,
 } from "../compat/behavior";
 import { resolveAnthropicApiVersion } from "../compat/anthropic";
@@ -3780,11 +3782,23 @@ export interface FetchLiteLLMRichModelsOptions<TApi extends Api> {
 }
 
 type LiteLLMRichModelEntry = Record<string, unknown>;
-type LiteLLMApiRoute = "openai" | "other" | "unknown";
+/**
+ * A LiteLLM row's backend: OpenAI on Responses, OpenAI with a model the OpenAI Responses heuristic excludes (kept off
+ * Responses), another provider, or no evidence.
+ */
+type LiteLLMApiRoute = "openai" | "openai-chat" | "other" | "unknown";
+/** A row's route, and whether an OpenAI route rests on the deployment's own model rather than the group id. */
+type LiteLLMRouteEvidence = { apiRoute: LiteLLMApiRoute; apiRouteFromDeployment: boolean };
 /** A management-endpoint row as a model plus which axes the endpoint actually reported. */
-type LiteLLMRichEndpointModel<TApi extends Api> = {
+type LiteLLMRichEndpointModel<TApi extends Api> = LiteLLMRouteEvidence & {
 	model: ModelSpec<TApi>;
-	apiRoute: LiteLLMApiRoute;
+	/** Whether a row of the group names OpenAI among its providers in its own metadata. */
+	openAIProvider: boolean;
+	/**
+	 * For a group no row of which names a provider yet: the strongest route and API a row's deployment model gives
+	 * under the OpenAI provider, which a row on another endpoint may name.
+	 */
+	asOpenAI: (LiteLLMRouteEvidence & { api: TApi }) | undefined;
 	supportsVision: unknown;
 	supportsReasoning: unknown;
 	hasContextWindow: boolean;
@@ -3795,6 +3809,8 @@ type LiteLLMRichEndpointModel<TApi extends Api> = {
 	hasMode: boolean;
 	/** Whether a per-deployment endpoint (`/model/info` family) answered; `/model_group/info` omits `reasoning_effort_levels`. */
 	hasDeploymentModelInfo: boolean;
+	/** Whether some per-deployment row of the group named no model. */
+	deploymentModelUnknown: boolean;
 	effortLevels: LiteLLMEffortLevels | undefined;
 	reportedCost: Partial<ModelSpec<Api>["cost"]>;
 };
@@ -3977,27 +3993,108 @@ function liteLLMModelProviderPrefix(value: unknown): string | undefined {
 	return model && separator > 0 ? model.slice(0, separator).toLowerCase() : undefined;
 }
 
-function classifyLiteLLMApiRoute(entry: LiteLLMRichModelEntry | undefined, id: string): LiteLLMApiRoute {
+/** The model a LiteLLM row's deployment serves: its `litellm_params.model`, else its `base_model`. */
+function liteLLMDeploymentModel(entry: LiteLLMRichModelEntry): string | undefined {
+	return (
+		toNonEmptyString(getLiteLLMParams(entry)?.model) ?? toNonEmptyString(getLiteLLMMetadataValue(entry, "base_model"))
+	);
+}
+
+/** A row's route, and the provider its own metadata names, if any. */
+function classifyLiteLLMApiRoute(
+	entry: LiteLLMRichModelEntry | undefined,
+	id: string,
+): LiteLLMRouteEvidence & { provider: "openai" | "other" | undefined } {
 	if (entry) {
+		const params = getLiteLLMParams(entry);
+		// The OpenAI model a row reaches is its deployment's model, else the group id, which is only a guess. The
+		// Responses API refuses a model the Responses heuristic excludes.
+		const deploymentModel = liteLLMDeploymentModel(entry);
+		const openAIModel = (deploymentModel ?? id)
+			.trim()
+			.toLowerCase()
+			.replace(/^openai\//, "");
+		const openAI = {
+			apiRoute: isExcludedOpenAIResponsesId(openAIModel) ? "openai-chat" : "openai",
+			apiRouteFromDeployment: deploymentModel !== undefined,
+			provider: "openai",
+		} as const;
+		const other = { apiRoute: "other", apiRouteFromDeployment: false, provider: "other" } as const;
 		const providers = Array.isArray(entry.providers)
 			? entry.providers.flatMap(provider => toNonEmptyString(provider)?.toLowerCase() ?? [])
 			: [];
-		if (providers.length > 0) return providers.every(provider => provider === "openai") ? "openai" : "other";
-		const params = getLiteLLMParams(entry);
+		if (providers.length > 0) return providers.every(provider => provider === "openai") ? openAI : other;
 		const provider =
 			toNonEmptyString(params?.custom_llm_provider)?.toLowerCase() ??
 			liteLLMModelProviderPrefix(params?.model) ??
 			liteLLMModelProviderPrefix(getLiteLLMMetadataValue(entry, "base_model"));
-		if (provider) return provider === "openai" ? "openai" : "other";
+		if (provider) return provider === "openai" ? openAI : other;
 	}
-	const modelId = id.toLowerCase().startsWith("openai/") ? id.slice("openai/".length) : id;
-	return isLikelyOpenAIResponsesModelId(modelId) ? "openai" : "unknown";
+	const openAIPrefixed = id.toLowerCase().startsWith("openai/");
+	const modelId = openAIPrefixed ? id.slice("openai/".length) : id;
+	if (isLikelyOpenAIResponsesModelId(modelId)) {
+		return { apiRoute: "openai", apiRouteFromDeployment: false, provider: undefined };
+	}
+	// With no other metadata, an id that names OpenAI or an OpenAI model family is OpenAI's.
+	const normalized = modelId.trim().toLowerCase();
+	const excludedOpenAIModel =
+		(openAIPrefixed || isOpenAIModelFamilyId(normalized)) && isExcludedOpenAIResponsesId(normalized);
+	return {
+		apiRoute: excludedOpenAIModel ? "openai-chat" : "unknown",
+		apiRouteFromDeployment: false,
+		provider: undefined,
+	};
+}
+
+/**
+ * How strongly a row's route decides its group's API when endpoints merge. A deployment's own model outranks a guess
+ * from the group id, and a deployment with a model the Responses API refuses keeps the whole group off Responses:
+ * LiteLLM may send any call to any deployment of the group.
+ */
+function liteLLMRouteRank(evidence: LiteLLMRouteEvidence): number {
+	switch (evidence.apiRoute) {
+		case "unknown":
+			return 0;
+		case "openai":
+			return evidence.apiRouteFromDeployment ? 3 : 1;
+		case "openai-chat":
+			return evidence.apiRouteFromDeployment ? 5 : 2;
+		case "other":
+			return 4;
+	}
+}
+
+/** The stronger of two pending OpenAI routes (`liteLLMRouteRank`). */
+function strongerLiteLLMOpenAIRoute<T extends LiteLLMRouteEvidence>(a: T | undefined, b: T | undefined): T | undefined {
+	if (!a || !b) return a ?? b;
+	return liteLLMRouteRank(b) > liteLLMRouteRank(a) ? b : a;
+}
+
+/** `row`, under the OpenAI provider another row of its group names, when `row` names only deployment models. */
+function withLiteLLMGroupProvider<TApi extends Api>(
+	row: LiteLLMRichEndpointModel<TApi>,
+	group: LiteLLMRichEndpointModel<TApi>,
+): LiteLLMRichEndpointModel<TApi> {
+	if (!row.asOpenAI || !group.openAIProvider) return row;
+	const { api, ...evidence } = row.asOpenAI;
+	const resolved = { ...row, openAIProvider: true, asOpenAI: undefined };
+	// A merged row's other provider outranks a deployment Responses serves (`liteLLMRouteRank`).
+	if (liteLLMRouteRank(evidence) < liteLLMRouteRank(row)) return resolved;
+	// Only a group's `mode` selects a runner api, and no route replaces one.
+	const model = runnerApiKind(row.model.api) === undefined ? { ...row.model, api } : row.model;
+	return { ...resolved, ...evidence, model };
+}
+
+/** Whether a row's route rests on a provider its own metadata names, rather than a guess from the group id. */
+function hasLiteLLMProviderEvidence<TApi extends Api>(row: LiteLLMRichEndpointModel<TApi>): boolean {
+	return row.openAIProvider || row.apiRoute === "other";
 }
 
 /**
  * Transport for a LiteLLM model group: `mode: "decisions"` answers only on the
- * proxy's `/v1/decisions` route, OpenAI-backed groups use Responses, and every
- * other group uses `fallbackApi`.
+ * proxy's `/v1/decisions` route, OpenAI-backed groups use Responses, OpenAI models
+ * the Responses heuristic excludes use Chat Completions, and every other group
+ * uses `fallbackApi`.
  */
 export function resolveLiteLLMApi(
 	entry: Record<string, unknown> | undefined,
@@ -4005,7 +4102,10 @@ export function resolveLiteLLMApi(
 	fallbackApi: Api = "openai-completions",
 ): Api {
 	if (entry && getLiteLLMMetadataValue(entry, "mode") === "decisions") return "openai-decisions";
-	return classifyLiteLLMApiRoute(entry, id) === "openai" ? "openai-responses" : fallbackApi;
+	const { apiRoute } = classifyLiteLLMApiRoute(entry, id);
+	if (apiRoute === "openai") return "openai-responses";
+	// The Responses API refuses these models whatever API the provider is configured with.
+	return apiRoute === "openai-chat" ? "openai-completions" : fallbackApi;
 }
 
 /** `kind` a LiteLLM row takes on `api`: runner apis (Decisions → judge) leave the chat roster; chat transports add nothing. */
@@ -4088,6 +4188,23 @@ function mapLiteLLMRichEntry<TApi extends Api>(
 		...(supportsVision === true ? { stripImageInput: false } : {}),
 	};
 	const api = options.resolveApi?.(entry, id) ?? options.api;
+	const { provider, apiRoute, apiRouteFromDeployment } = classifyLiteLLMApiRoute(entry, id);
+	// A row that names its deployment's model but no provider takes the OpenAI provider another row of its group
+	// names, when the endpoints merge.
+	const openAIEntry = { ...entry, providers: ["openai"] };
+	const openAIRoute = classifyLiteLLMApiRoute(openAIEntry, id);
+	const asOpenAI =
+		provider === undefined && liteLLMDeploymentModel(entry) !== undefined
+			? {
+					apiRoute: openAIRoute.apiRoute,
+					apiRouteFromDeployment: openAIRoute.apiRouteFromDeployment,
+					api: options.resolveApi?.(openAIEntry, id) ?? options.api,
+				}
+			: undefined;
+	// A mixed `providers` list still names OpenAI for a deployment of the group that names only its model.
+	const listsOpenAI =
+		Array.isArray(entry.providers) &&
+		entry.providers.some(listed => toNonEmptyString(listed)?.toLowerCase() === "openai");
 	return {
 		model: {
 			id,
@@ -4116,7 +4233,10 @@ function mapLiteLLMRichEntry<TApi extends Api>(
 			...(supportsTools !== undefined ? { supportsTools } : {}),
 			compat: compat as ModelSpec<TApi>["compat"],
 		},
-		apiRoute: classifyLiteLLMApiRoute(entry, id),
+		apiRoute,
+		apiRouteFromDeployment,
+		openAIProvider: provider === "openai" || listsOpenAI,
+		asOpenAI,
 		supportsVision,
 		supportsReasoning,
 		hasContextWindow: reportedContextWindow !== null,
@@ -4125,6 +4245,7 @@ function mapLiteLLMRichEntry<TApi extends Api>(
 		hasSupportedOpenAIParams: supportedOpenAIParams !== undefined,
 		hasMode: typeof getLiteLLMMetadataValue(entry, "mode") === "string",
 		hasDeploymentModelInfo: endpoint !== "/model_group/info",
+		deploymentModelUnknown: endpoint !== "/model_group/info" && liteLLMDeploymentModel(entry) === undefined,
 		effortLevels: getLiteLLMEffortLevels(entry),
 		reportedCost,
 	};
@@ -4157,18 +4278,16 @@ function mergeLiteLLMCompat<TApi extends Api>(
 }
 
 function mergeLiteLLMRichEndpointModels<TApi extends Api>(
-	existing: LiteLLMRichEndpointModel<TApi>,
-	next: LiteLLMRichEndpointModel<TApi>,
+	existingRow: LiteLLMRichEndpointModel<TApi>,
+	nextRow: LiteLLMRichEndpointModel<TApi>,
 ): LiteLLMRichEndpointModel<TApi> {
-	const apiRoute =
-		existing.apiRoute === "other" || next.apiRoute === "other"
-			? "other"
-			: existing.apiRoute === "openai" || next.apiRoute === "openai"
-				? "openai"
-				: "unknown";
+	const next = withLiteLLMGroupProvider(nextRow, existingRow);
+	const existing = withLiteLLMGroupProvider(existingRow, next);
+	const routeWinner = liteLLMRouteRank(next) >= liteLLMRouteRank(existing) ? next : existing;
+	const openAIProvider = existing.openAIProvider || next.openAIProvider;
 	// Only a group's `mode` selects a runner api, so a runner api reported by either side wins.
 	const runnerApi = [next.model.api, existing.model.api].find(api => runnerApiKind(api) !== undefined);
-	const api = runnerApi ?? (next.apiRoute === apiRoute ? next.model.api : existing.model.api);
+	const api = runnerApi ?? routeWinner.model.api;
 	const model: ModelSpec<TApi> = {
 		...existing.model,
 		api,
@@ -4184,10 +4303,15 @@ function mergeLiteLLMRichEndpointModels<TApi extends Api>(
 	if (next.hasToolMetadata) model.supportsTools = next.model.supportsTools;
 	return {
 		...next,
-		apiRoute,
+		apiRoute: routeWinner.apiRoute,
+		apiRouteFromDeployment: routeWinner.apiRouteFromDeployment,
+		openAIProvider,
+		// A deployment route waits until a row names the OpenAI provider; the strongest is kept.
+		asOpenAI: openAIProvider ? undefined : strongerLiteLLMOpenAIRoute(existing.asOpenAI, next.asOpenAI),
 		model,
 		effortLevels: next.effortLevels ?? existing.effortLevels,
 		hasDeploymentModelInfo: existing.hasDeploymentModelInfo || next.hasDeploymentModelInfo,
+		deploymentModelUnknown: existing.deploymentModelUnknown || next.deploymentModelUnknown,
 		reportedCost: { ...existing.reportedCost, ...next.reportedCost },
 		hasContextWindow: existing.hasContextWindow || next.hasContextWindow,
 		hasMaxTokens: existing.hasMaxTokens || next.hasMaxTokens,
@@ -4211,19 +4335,44 @@ function liteLLMEntryNeedsMetadata<TApi extends Api>(
 }
 
 /**
- * Take only a per-deployment endpoint's effort declaration. Used for groups
- * whose other axes earlier endpoints already answered: `/model/info` lists one
+ * Take only a per-deployment endpoint's effort declaration, and its route when the
+ * deployment's own model, or a provider the row names over a guess from the group id,
+ * outranks the group's evidence (`liteLLMRouteRank`). Used for
+ * groups whose other axes earlier endpoints already answered: `/model/info` lists one
  * row per deployment, and those rows must not overwrite the group's aggregate
  * limits, vision, cost, or mode.
  */
 function mergeLiteLLMEffortLevels<TApi extends Api>(
-	existing: LiteLLMRichEndpointModel<TApi>,
-	next: LiteLLMRichEndpointModel<TApi>,
+	existingRow: LiteLLMRichEndpointModel<TApi>,
+	nextRow: LiteLLMRichEndpointModel<TApi>,
 ): LiteLLMRichEndpointModel<TApi> {
-	return {
+	const next = withLiteLLMGroupProvider(nextRow, existingRow);
+	const existing = withLiteLLMGroupProvider(existingRow, next);
+	const openAIProvider = existing.openAIProvider || next.openAIProvider;
+	const merged = {
 		...existing,
+		openAIProvider,
+		asOpenAI: openAIProvider ? undefined : strongerLiteLLMOpenAIRoute(existing.asOpenAI, next.asOpenAI),
 		effortLevels: next.effortLevels ?? existing.effortLevels,
 		hasDeploymentModelInfo: existing.hasDeploymentModelInfo || next.hasDeploymentModelInfo,
+		deploymentModelUnknown: existing.deploymentModelUnknown || next.deploymentModelUnknown,
+	};
+	// A route from a deployment's own model, or from a provider a row names over a guess from the group id.
+	const decides =
+		next.apiRouteFromDeployment || (hasLiteLLMProviderEvidence(next) && !hasLiteLLMProviderEvidence(existing));
+	if (
+		!decides ||
+		liteLLMRouteRank(next) <= liteLLMRouteRank(existing) ||
+		runnerApiKind(existing.model.api) !== undefined ||
+		runnerApiKind(next.model.api) !== undefined
+	) {
+		return merged;
+	}
+	return {
+		...merged,
+		apiRoute: next.apiRoute,
+		apiRouteFromDeployment: next.apiRouteFromDeployment,
+		model: { ...existing.model, api: next.model.api },
 	};
 }
 
@@ -4407,12 +4556,19 @@ async function fetchLiteLLMRichModelsInternal<TApi extends Api>(
 				}
 			}
 			// Effort levels live only in per-deployment `model_info`, and a
-			// declaration is itself reasoning evidence, so every group needs it.
+			// declaration is itself reasoning evidence, so every group needs it. A
+			// group that names OpenAI, or whose OpenAI route rests on the group id,
+			// waits for an OpenAI route from a deployment's model; a Responses route
+			// waits while a deployment's model is unknown.
 			let needsMoreMetadata = deduped.size === 0;
 			for (const entry of deduped.values()) {
 				if (
 					liteLLMEntryNeedsMetadata(entry, options) ||
-					(!entry.hasDeploymentModelInfo && entry.effortLevels === undefined)
+					(!entry.hasDeploymentModelInfo && entry.effortLevels === undefined) ||
+					(options.resolveApi !== undefined &&
+						(entry.openAIProvider || entry.apiRoute === "openai" || entry.apiRoute === "openai-chat") &&
+						!entry.apiRouteFromDeployment) ||
+					(options.resolveApi !== undefined && entry.apiRoute === "openai" && entry.deploymentModelUnknown)
 				) {
 					needsMoreMetadata = true;
 					break;
