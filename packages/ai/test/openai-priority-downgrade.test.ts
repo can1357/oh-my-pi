@@ -50,23 +50,26 @@ it.each([
 	["priority", undefined, false],
 	["priority", "flex", false],
 	["default", "priority", true],
-] as const)("checks the default echo against the body after a hook replaces %s with %s", async (requested, sent, denied) => {
-	const { fetch, bodies } = bodyFetch(() => responsesSse("ok", "default"));
-	const result = await streamOpenAIResponses(
-		openai,
-		{ messages: [{ role: "user", content: "Hi", timestamp: 0 }] },
-		{
-			apiKey: "test-key",
-			preferWebsockets: false,
-			fetch,
-			serviceTier: requested,
-			onPayload: payload => ({ ...(payload as object), service_tier: sent }),
-		},
-	).result();
-	expect(result.stopReason).toBe("stop");
-	expect(bodies.map(body => body.service_tier)).toEqual([sent]);
-	expect(result.disabledFeatures?.includes("priority") ?? false).toBe(denied);
-});
+] as const)(
+	"checks the default echo against the body after a hook replaces %s with %s",
+	async (requested, sent, denied) => {
+		const { fetch, bodies } = bodyFetch(() => responsesSse("ok", "default"));
+		const result = await streamOpenAIResponses(
+			openai,
+			{ messages: [{ role: "user", content: "Hi", timestamp: 0 }] },
+			{
+				apiKey: "test-key",
+				preferWebsockets: false,
+				fetch,
+				serviceTier: requested,
+				onPayload: payload => ({ ...(payload as object), service_tier: sent }),
+			},
+		).result();
+		expect(result.stopReason).toBe("stop");
+		expect(bodies.map(body => body.service_tier)).toEqual([sent]);
+		expect(result.disabledFeatures?.includes("priority") ?? false).toBe(denied);
+	},
+);
 
 describe("markOpenAIPriorityDowngrade", () => {
 	it("marks a priority request served at a lower tier", () => {

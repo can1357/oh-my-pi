@@ -705,7 +705,9 @@ describe("/fast targets the current model's service-tier family", () => {
 								{ type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 1 } },
 								{ type: "message_stop" },
 							];
-							const body = events.map(event => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join("");
+							const body = events
+								.map(event => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`)
+								.join("");
 							return new Response(body, { headers: { "content-type": "text/event-stream" } });
 						},
 					}),

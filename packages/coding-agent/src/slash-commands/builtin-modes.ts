@@ -194,7 +194,8 @@ function speedTierEnabled(
 ): boolean {
 	return ultra
 		? session.isUltrafastModeEnabled()
-		: !session.isUltrafastModeEnabled() && (session.isFastModeEnabled() || session.autoFastModeExpiresAt !== undefined);
+		: !session.isUltrafastModeEnabled() &&
+				(session.isFastModeEnabled() || session.autoFastModeExpiresAt !== undefined);
 }
 
 const completeToggle = buildArgumentCompletions(subcommands({ on: "Enable this mode", off: "Disable this mode" }));
