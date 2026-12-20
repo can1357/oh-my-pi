@@ -1,6 +1,6 @@
 import { asRecord } from "@oh-my-pi/pi-utils";
 import { extractRetryHint } from "@oh-my-pi/pi-utils/fetch-retry";
-import { isConcurrencyAdmissionText } from "../utils/concurrency-admission";
+import { isConcurrencyAdmissionText, stripConcurrencyAdmissionNotice } from "../utils/concurrency-admission";
 import { stripRetryAfterHint } from "../utils/retry-after";
 import { isPromptPolicyRefusal } from "./prompt-policy";
 
@@ -287,6 +287,7 @@ export function parseRateLimitReason(errorMessage: string): RateLimitReason {
 	const structuredReason = parseGoogleRpcRateLimitReason(errorMessage);
 	if (structuredReason !== undefined) return structuredReason;
 	const hasConcurrencyAdmission = isConcurrencyAdmissionText(errorMessage);
+	const concurrencyMessage = hasConcurrencyAdmission ? stripConcurrencyAdmissionNotice(errorMessage) : errorMessage;
 	const lowerWithStatus = errorMessage.toLowerCase();
 	const lower = lowerWithStatus.replace(RESOURCE_EXHAUSTED_PATTERN, "");
 	const hasResourceExhaustedStatus = lower !== lowerWithStatus;
@@ -311,7 +312,7 @@ export function parseRateLimitReason(errorMessage: string): RateLimitReason {
 		return "RATE_LIMIT_EXCEEDED";
 	}
 
-	if (!hasConcurrencyAdmission && CONCURRENT_LIMIT_PATTERN.test(errorMessage)) {
+	if (CONCURRENT_LIMIT_PATTERN.test(concurrencyMessage)) {
 		return "CONCURRENT_LIMIT";
 	}
 
@@ -403,12 +404,14 @@ export function parseRateLimitReason(errorMessage: string): RateLimitReason {
 	return "UNKNOWN";
 }
 /**
- * True for a 429 that is a transient rate/concurrency/capacity rejection rather
- * than an explicit account/quota/billing state, an opaque status-only response,
- * or a zero-allowance plan wall. An ambiguous but informative 429 (e.g. a bare
- * `rate_limit_error`, `Please retry in 5s`, or a gateway's concurrency marker)
- * is transient: retrying it with a bounded class backoff is safer than either
- * failing fast or sleeping for the gateway's accounting window.
+ * True for a marker-bearing 429 that is not an explicit account/quota/billing
+ * state, a prompt-policy refusal, or a zero-allowance plan wall. Explicit
+ * verdicts stay authoritative even when the admission marker is present.
+ *
+ * Callers check the admission marker before calling this. An opaque 429 whose
+ * header carried the marker is no longer opaque after error capture appends the
+ * admission notice, so it is bounded like any other marker-bearing 429; an
+ * unmarked opaque 429 never reaches this helper.
  *
  * Classification ignores the trailing `retry-after-ms=` hint that
  * {@link appendRetryAfterHint} persists into error text: a hint is timing, not
@@ -423,32 +426,13 @@ function isTransient429Cause(status: number | undefined, cause: string | undefin
 }
 
 /**
- * Bounded backoff for a transient 429. A gateway's `Retry-After` may describe
- * its limiter/accounting window rather than when capacity returns, so callers
- * cap the provider hint at this class bound instead of sleeping for hours.
- * Unknown transient 429 wording gets the ordinary rate-limit window, never the
- * 30-minute quota heuristic.
- */
-function calculateTransient429BackoffForCause(cause: string): number {
-	switch (parseRateLimitReason(cause)) {
-		case "CONCURRENT_LIMIT":
-			return CONCURRENT_LIMIT_BACKOFF_MS;
-		case "MODEL_CAPACITY_EXHAUSTED":
-			// The hintless wait keeps the jittered 45-75s class window from
-			// calculateRateLimitBackoffMs. The cap/defer decision needs a
-			// deterministic ceiling, so use the window's upper bound here.
-			return MODEL_CAPACITY_BASE_MS + MODEL_CAPACITY_JITTER_MS;
-		default:
-			return RATE_LIMIT_EXCEEDED_BACKOFF_MS;
-	}
-}
-
-/**
- * Cap a transient 429's provider hint at its class backoff. A short hint still
- * wins; a long one is replaced by the class bound so a gateway cannot turn a
- * short rejection into an hour-long sleep or a fail-fast on every retry layer.
- * Non-429 failures and explicit quota/billing/opaque 429s are returned
- * unchanged. A `0` hint is a retry-now signal and stays `0`.
+ * Bound a gateway concurrency-admission 429's provider hint at the 5s
+ * concurrency backoff. Only the `max_parallel_requests` marker is bounded:
+ * a gateway may report its limiter/accounting window as `Retry-After` even
+ * though the slot frees as soon as an in-flight request settles. Other
+ * providers' 429 hints, explicit quota/billing/opaque 429s without the marker,
+ * and prompt-policy refusals are returned unchanged. A `0` hint is a retry-now
+ * signal and stays `0`.
  */
 export function capTransient429RetryHint(
 	status: number | undefined,
@@ -456,9 +440,25 @@ export function capTransient429RetryHint(
 	hintMs: number | undefined,
 ): number | undefined {
 	if (hintMs === undefined || hintMs <= 0 || message === undefined || status !== 429) return hintMs;
+	if (!isConcurrencyAdmissionText(message)) return hintMs;
 	const cause = stripRetryAfterHint(message);
+	if (!isConcurrencyAdmissionText(cause)) return hintMs;
 	if (!isTransient429Cause(status, cause)) return hintMs;
-	return Math.min(hintMs, calculateTransient429BackoffForCause(cause));
+	return Math.min(hintMs, CONCURRENT_LIMIT_BACKOFF_MS);
+}
+
+/**
+ * Resolve a failed turn's provider retry hint: explicit usage/quota failures
+ * (including structurally classified ones with generic text) keep their
+ * provider timing, while transient 429s go through the shared marker cap.
+ */
+export function capRetryHintUnlessUsageLimit(
+	status: number | undefined,
+	message: string | undefined,
+	hintMs: number | undefined,
+	usageLimit = false,
+): number | undefined {
+	return usageLimit ? hintMs : capTransient429RetryHint(status, message, hintMs);
 }
 /**
  * Calculate backoff delay in ms for a given rate limit reason.

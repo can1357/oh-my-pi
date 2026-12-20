@@ -2698,11 +2698,15 @@ describe("advisor", () => {
 			expect(times[2] - times[1]).toBeGreaterThanOrEqual(58);
 		});
 
-		it("bounds a window-sized transient 429 hint to the shared class backoff", async () => {
+		it("bounds a window-sized retry hint by the marker cap or advisor ceiling", async () => {
 			const cases: Array<[message: string, expectedWaitMs: number]> = [
 				["429 Rate limit exceeded, too many requests retry-after-ms=18000000", 30_000],
 				["429 Rate limit exceeded. Limit type: max_parallel_requests retry-after-ms=18000000", 5_000],
-				["429 Service overloaded (529) retry-after-ms=18000000", 75_000],
+				["429 Rate limit exceeded. Limit type: max_parallel_requests retry-after-ms=3000", 3_000],
+				["429 Rate limit exceeded. Limit type: max_parallel_requests retry-after-ms=60000", 5_000],
+				["429 Service overloaded (529) retry-after-ms=60000", 30_000],
+				["429 Service overloaded (529) retry-after-ms=100000", 30_000],
+				["503 service unavailable: overloaded_error retry-after-ms=18000000", 30_000],
 			];
 			for (const [message, expectedWaitMs] of cases) {
 				const sleeps: number[] = [];

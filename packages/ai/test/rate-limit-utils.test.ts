@@ -193,6 +193,16 @@ describe("parseRateLimitReason", () => {
 			"QUOTA_EXHAUSTED",
 		],
 		["429 rate_limit_type: max_parallel_requests usage_limit_reached", "QUOTA_EXHAUSTED"],
+		[`429 ${VERTEX_CONCURRENT} (rate_limit_type: max_parallel_requests)`, "CONCURRENT_LIMIT"],
+		[`429 ${VERTEX_CONCURRENT} ${formatConcurrencyAdmissionNotice()}`, "CONCURRENT_LIMIT"],
+		[
+			`429 Rate limit exceeded. Limit type: max_parallel_requests. quota exceeded for this account ${formatConcurrencyAdmissionNotice()}`,
+			"QUOTA_EXHAUSTED",
+		],
+		[
+			`429 rate_limit_type: max_parallel_requests usage_limit_reached ${formatConcurrencyAdmissionNotice()}`,
+			"QUOTA_EXHAUSTED",
+		],
 		[`429 Rate limit exceeded ${formatConcurrencyAdmissionNotice()}`, "CONCURRENT_LIMIT"],
 		[`429 quota exceeded for this account ${formatConcurrencyAdmissionNotice()}`, "QUOTA_EXHAUSTED"],
 		["Service overloaded 529", "MODEL_CAPACITY_EXHAUSTED"],
@@ -249,6 +259,16 @@ describe("parseRateLimitReason", () => {
 		expect(isUsageLimitOutcome(429, usage)).toBe(true);
 		expect(isConcurrencyCapExclusion(429, `429 ${marker}`)).toBe(true);
 		expect(isUsageLimitOutcome(429, `429 ${marker}`)).toBe(false);
+		expect(parseRateLimitReason(`429 ${VERTEX_CONCURRENT} rate_limit_type: max_parallel_requests`)).toBe(
+			"CONCURRENT_LIMIT",
+		);
+		expect(parseRateLimitReason(`429 ${VERTEX_CONCURRENT} ${formatConcurrencyAdmissionNotice()}`)).toBe(
+			"CONCURRENT_LIMIT",
+		);
+		expect(isUsageLimitOutcome(429, `429 ${VERTEX_CONCURRENT} rate_limit_type: max_parallel_requests`)).toBe(false);
+		expect(isUsageLimitOutcome(429, `429 ${VERTEX_CONCURRENT} ${formatConcurrencyAdmissionNotice()}`)).toBe(false);
+		expect(isUsageLimitOutcome(429, `${quota} ${formatConcurrencyAdmissionNotice()}`)).toBe(true);
+		expect(isUsageLimitOutcome(429, `${usage} ${formatConcurrencyAdmissionNotice()}`)).toBe(true);
 	});
 
 	it("does not classify bare concurrency feature rejections or usage-credit diagnostics as caps", () => {
@@ -509,6 +529,15 @@ describe("isUsageLimitOutcome", () => {
 		[403, KIMI_TERMINATED, true],
 		[403, KIMI_TERMINATED_BARE, true],
 		[429, VERTEX_CONCURRENT, false],
+		[429, `429 ${VERTEX_CONCURRENT} rate_limit_type: max_parallel_requests`, false],
+		[429, `429 ${VERTEX_CONCURRENT} ${formatConcurrencyAdmissionNotice()}`, false],
+		[429, "429 Rate limit exceeded. Limit type: max_parallel_requests. quota exceeded for this account", true],
+		[
+			429,
+			`429 Rate limit exceeded. Limit type: max_parallel_requests. quota exceeded for this account ${formatConcurrencyAdmissionNotice()}`,
+			true,
+		],
+		[429, "429 rate_limit_type: max_parallel_requests usage_limit_reached", true],
 		[402, CONCURRENT_REACHED, true],
 		[429, CONCURRENT_REACHED, false],
 		[429, CREDITS_REQUIRED, true],

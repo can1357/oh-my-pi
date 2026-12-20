@@ -418,10 +418,22 @@ describe("AgentSession retry delay cap", () => {
 			lastError: "rate_limit_error",
 		},
 		{
-			name: "a transient 429 whose class-bounded retry still exceeds retry.maxDelayMs",
+			name: "a transient 429 whose unmarked long retry hint exceeds retry.maxDelayMs",
 			error: () => "429 Rate limit exceeded, too many requests retry-after-ms=18000000",
 			settings: CAP,
-			finalError: ["exceeds retry.maxDelayMs", "Provider requested 30000ms wait"],
+			finalError: ["exceeds retry.maxDelayMs", "Provider requested 18000000ms wait"],
+			lastError: "Rate limit exceeded",
+		},
+		{
+			name: "a transient 429 whose window-sized retry hint exceeds a larger retry.maxDelayMs",
+			error: () => "429 Rate limit exceeded, too many requests retry-after-ms=18000000",
+			settings: {
+				"retry.baseDelayMs": 5,
+				"retry.maxDelayMs": 60_000,
+				"retry.maxRetries": 1,
+				"retry.modelFallback": false,
+			},
+			finalError: ["exceeds retry.maxDelayMs", "Provider requested 18000000ms wait"],
 			lastError: "Rate limit exceeded",
 		},
 		{
@@ -551,17 +563,6 @@ describe("AgentSession retry delay cap", () => {
 		{
 			name: "the reason backoff for a transient rate-limit 429 without a provider hint",
 			error: () => "429 Rate limit exceeded, too many requests",
-			settings: {
-				"retry.baseDelayMs": 5,
-				"retry.maxDelayMs": 60_000,
-				"retry.maxRetries": 1,
-				"retry.modelFallback": false,
-			},
-			delay: 30_000,
-		},
-		{
-			name: "the 30s rate-limit class bound for a transient 429 despite a window-sized retry hint",
-			error: () => "429 Rate limit exceeded, too many requests retry-after-ms=18000000",
 			settings: {
 				"retry.baseDelayMs": 5,
 				"retry.maxDelayMs": 60_000,

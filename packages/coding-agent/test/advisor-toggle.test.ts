@@ -6,7 +6,6 @@ import { Agent, type AgentMessage, type StreamFn } from "@oh-my-pi/pi-agent-core
 import * as compactionModule from "@oh-my-pi/pi-agent-core/compaction";
 import { type AssistantMessage, AuthStorage, type FetchImpl, type Model, streamSimple } from "@oh-my-pi/pi-ai";
 import { resolveApiKeyOnce } from "@oh-my-pi/pi-ai/auth-retry";
-import * as AIError from "@oh-my-pi/pi-ai/error";
 import { createMockModel, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { cfgAdvisorEnabled, cfgAdvisorMaxNotesPerUpdate } from "@oh-my-pi/pi-coding-agent/advisor/settings";
@@ -857,49 +856,42 @@ describe("AgentSession advisor toggle", () => {
 		}
 	});
 
-	/** An in-memory session whose primary plays `responses`, with an advisor whose prompt fails on quota first. */
-	function quotaSession(responses: MockResponse[], overrides: Record<string, unknown> = {}) {
-		const mock = createMockModel({ responses });
-		const settings = Settings.isolated({ "compaction.enabled": false, ...overrides });
-		settings.setModelRole("advisor", advisorRole);
-		const live = newSession({ sessionManager: SessionManager.inMemory(), settings, streamFn: mock.stream });
-		expect(live.setAdvisorEnabled(true)).toBe(true);
-		const advisorAgent = live.getAdvisorAgent()!;
-		const quotaError = () =>
-			new AIError.ProviderHttpError("Generic provider failure", 429, { code: "insufficient_quota" });
-		const yielded = Promise.withResolvers<void>();
-		live.subscribe(event => {
-			if (event.type === "advisor_yielded") yielded.resolve();
-		});
-		return { live, mock, advisorAgent, quotaError, yielded: yielded.promise };
-	}
-
 	it("retries an advisor after a short authoritative usage-limit block", async () => {
-		const { live, advisorAgent, quotaError, yielded } = quotaSession([{ content: ["primary complete"] }], {
-			"retry.enabled": true,
-			"retry.baseDelayMs": 0,
-			"retry.maxDelayMs": 100,
-			"retry.maxRetries": 1,
-			"retry.modelFallback": false,
-		});
-		const prompt = vi.spyOn(advisorAgent, "prompt").mockRejectedValueOnce(quotaError()).mockResolvedValue(undefined);
-		const markUsageLimitReached = vi.spyOn(authStorage.limits, "markReached").mockImplementation(async () => {
-			const deadline = Date.now() + 20;
-			return {
-				switched: false,
-				blockedUntilMs: deadline,
-				requestedBlockedUntilMs: deadline,
-				reportResetAtMs: deadline,
-			};
-		});
+		let calls = 0;
+		const providerFetch = mockFetch(() =>
+			++calls === 1
+				? anthropicErrorResponse(
+						429,
+						{ type: "insufficient_quota", message: "Generic provider failure" },
+						{ "retry-after-ms": "20" },
+					)
+				: anthropicTextResponse("reviewed"),
+		);
+		const { auth, live } = await realProviderAdvisorSession(
+			{
+				"retry.enabled": true,
+				"retry.baseDelayMs": 0,
+				"retry.maxDelayMs": 100,
+				"retry.maxRetries": 1,
+				"retry.modelFallback": false,
+			},
+			providerAdvisorStreamFn(providerFetch, "advisor-quota-key"),
+		);
+		const markUsageLimitReached = vi.spyOn(auth.limits, "markReached");
+		const yielded = nextAdvisorYield(live);
+		try {
+			await live.prompt("Trigger advisor");
+			await live.waitForIdle();
+			await yielded;
 
-		await live.prompt("Trigger advisor");
-		await live.waitForIdle();
-		await yielded;
-
-		expect(markUsageLimitReached).toHaveBeenCalledTimes(1);
-		expect(prompt).toHaveBeenCalledTimes(2);
-		expect(live.getAdvisorStatusOverview().advisors[0]).toMatchObject({ status: "running", yielded: true });
+			expect(markUsageLimitReached).toHaveBeenCalledTimes(1);
+			expect(calls).toBe(2);
+			expect(live.getAdvisorStatusOverview().advisors[0]).toMatchObject({ status: "running", yielded: true });
+		} finally {
+			markUsageLimitReached.mockRestore();
+			await live.dispose();
+			auth.close();
+		}
 	});
 
 	function anthropicTextResponse(text: string): Response {
@@ -946,10 +938,16 @@ describe("AgentSession advisor toggle", () => {
 	 * Advisor over the real Anthropic stream with an isolated stored credential,
 	 * so credential limits record the block and the primary stays scripted.
 	 */
-	async function realProviderAdvisorSession(overrides: Record<string, unknown> = {}, advisorStreamFn?: StreamFn) {
+	async function realProviderAdvisorSession(
+		overrides: Record<string, unknown> = {},
+		advisorStreamFn?: StreamFn,
+		primaryResponses?: MockResponse[],
+	) {
 		const auth = createInMemoryAuthStorage();
 		await auth.credentials.upsert(model.provider, { type: "api_key", key: "advisor-quota-key", source: "login" });
-		const primary = createMockModel({ handler: { content: ["primary complete"] } });
+		const primary = primaryResponses
+			? createMockModel({ responses: primaryResponses })
+			: createMockModel({ handler: { content: ["primary complete"] } });
 		const settings = Settings.isolated({ "compaction.enabled": false, ...overrides });
 		settings.setModelRole("advisor", advisorRole);
 		const modelRegistry = new ModelRegistry(auth);
@@ -965,9 +963,13 @@ describe("AgentSession advisor toggle", () => {
 		return { auth, live, primary, advisorAgent, advisorModel: advisorAgent.state.model };
 	}
 
-	function providerAdvisorStreamFn(fetchImpl: FetchImpl): StreamFn {
+	function providerAdvisorStreamFn(fetchImpl: FetchImpl, apiKey?: string): StreamFn {
 		return (requestModel, context, streamOptions) =>
-			streamSimple(requestModel, context, { ...streamOptions, fetch: fetchImpl });
+			streamSimple(requestModel, context, {
+				...streamOptions,
+				...(apiKey === undefined ? {} : { apiKey }),
+				fetch: fetchImpl,
+			});
 	}
 
 	it("preserves a structured usage-limit hint instead of capping it as transient", async () => {
@@ -1090,133 +1092,210 @@ describe("AgentSession advisor toggle", () => {
 		}
 	});
 
-	it.each([
-		["429 Rate limit exceeded, too many requests retry-after-ms=18000000", 30_000],
-		["429 Service overloaded (529) retry-after-ms=18000000", 75_000],
-	])("waits out a class-bounded transient 429 in the session-advisor layer (%s)", async (message, expectedWaitMs) => {
-		const { live, advisorAgent, yielded } = quotaSession([{ content: ["primary complete"] }], {
-			"retry.enabled": true,
-			"retry.baseDelayMs": 0,
-			"retry.maxDelayMs": 90_000,
-			"retry.maxRetries": 1,
-			"retry.modelFallback": false,
-		});
+	it("waits 5s for a marked concurrency-admission 429 in the session-advisor layer", async () => {
+		let calls = 0;
+		const providerFetch = mockFetch(() =>
+			++calls === 1
+				? anthropicErrorResponse(
+						429,
+						{
+							type: "rate_limit_error",
+							message: "Rate limit exceeded. Limit type: max_parallel_requests. Current limit: 4, Remaining: 0.",
+						},
+						{ "retry-after-ms": "18000000" },
+					)
+				: anthropicTextResponse("reviewed"),
+		);
+		const { auth, live } = await realProviderAdvisorSession(
+			{
+				"retry.enabled": true,
+				"retry.baseDelayMs": 0,
+				"retry.maxDelayMs": 90_000,
+				"retry.maxRetries": 1,
+				"retry.modelFallback": false,
+			},
+			providerAdvisorStreamFn(providerFetch),
+		);
 		const waits: number[] = [];
 		const waitSpy = vi.spyOn(scheduler, "wait").mockImplementation(async (delayMs, options) => {
 			waits.push(delayMs);
 			options?.signal?.throwIfAborted();
 		});
-		const prompt = vi
-			.spyOn(advisorAgent, "prompt")
-			.mockRejectedValueOnce(new AIError.ProviderHttpError(message, 429))
-			.mockResolvedValue(undefined);
+		const yielded = nextAdvisorYield(live);
+		try {
+			await live.prompt("Trigger advisor");
+			await live.waitForIdle();
+			await yielded;
 
-		await live.prompt("Trigger advisor");
-		await live.waitForIdle();
-		await yielded;
-
-		expect(prompt).toHaveBeenCalledTimes(2);
-		expect(waits).toEqual([expectedWaitMs]);
-		expect(live.getAdvisorStatusOverview().advisors[0]).toMatchObject({ status: "running", yielded: true });
-		waitSpy.mockRestore();
+			expect(calls).toBe(2);
+			expect(waits).toEqual([5_000]);
+			expect(live.getAdvisorStatusOverview().advisors[0]).toMatchObject({ status: "running", yielded: true });
+		} finally {
+			waitSpy.mockRestore();
+			await live.dispose();
+			auth.close();
+		}
 	});
 
-	it("drops a session-advisor batch when a capped transient 429 wait exceeds retry.maxDelayMs", async () => {
-		const { live, advisorAgent } = quotaSession([{ content: ["first"] }, { content: ["second"] }], {
-			"retry.enabled": true,
-			"retry.baseDelayMs": 0,
-			"retry.maxDelayMs": 100,
-			"retry.maxRetries": 1,
-			"retry.modelFallback": false,
-		});
-		const waitSpy = vi.spyOn(scheduler, "wait").mockResolvedValue(undefined);
-		const sleeps: Array<number | Date | undefined> = [];
-		const sleepSpy = vi.spyOn(Bun, "sleep").mockImplementation(async (duration?: number | Date) => {
-			sleeps.push(duration);
-		});
+	it("drops a session-advisor batch when a timed 429 wait exceeds retry.maxDelayMs", async () => {
 		let calls = 0;
-		const prompt = vi.spyOn(advisorAgent, "prompt").mockImplementation(async () => {
-			calls++;
-			if (calls === 2) {
-				throw new AIError.ProviderHttpError(
-					"429 Rate limit exceeded, too many requests retry-after-ms=18000000",
-					429,
-				);
-			}
-		});
+		const providerFetch = mockFetch(() =>
+			++calls === 1
+				? anthropicTextResponse("reviewed")
+				: anthropicErrorResponse(
+						429,
+						{ type: "rate_limit_error", message: "Rate limit exceeded, too many requests" },
+						{ "retry-after-ms": "18000000" },
+					),
+		);
+		const { auth, live } = await realProviderAdvisorSession(
+			{
+				"retry.enabled": true,
+				"retry.baseDelayMs": 0,
+				"retry.maxDelayMs": 100,
+				"retry.maxRetries": 1,
+				"retry.modelFallback": false,
+			},
+			providerAdvisorStreamFn(providerFetch),
+		);
+		const waitSpy = vi.spyOn(scheduler, "wait").mockResolvedValue(undefined);
+		try {
+			let yielded = nextAdvisorYield(live);
+			await live.prompt("First turn");
+			await live.waitForIdle();
+			await yielded;
 
-		const firstYielded = nextAdvisorYield(live);
-		await live.prompt("First turn");
-		await live.waitForIdle();
-		await firstYielded;
-		const secondYielded = nextAdvisorYield(live);
-		await live.prompt("Second turn");
-		await live.waitForIdle();
-		await secondYielded;
+			yielded = nextAdvisorYield(live);
+			await live.prompt("Second turn");
+			await live.waitForIdle();
+			await yielded;
 
-		expect(prompt).toHaveBeenCalledTimes(2);
-		expect(waitSpy).not.toHaveBeenCalled();
-		// Only zero-delay scheduling sleeps from the session are allowed; no retry delay.
-		expect(sleeps.filter(duration => duration !== 0)).toEqual([]);
-		expect(live.getAdvisorStatusOverview().advisors[0]).toMatchObject({
-			status: "error",
-			yielded: true,
-			backlog: 0,
-		});
-		sleepSpy.mockRestore();
-		waitSpy.mockRestore();
+			expect(calls).toBe(2);
+			expect(waitSpy).not.toHaveBeenCalled();
+			expect(live.getAdvisorStatusOverview().advisors[0]).toMatchObject({
+				status: "error",
+				yielded: true,
+				backlog: 0,
+			});
+		} finally {
+			waitSpy.mockRestore();
+			await live.dispose();
+			auth.close();
+		}
+	});
+
+	it("does not drop a session-advisor batch for a long Retry-After on a 503", async () => {
+		let calls = 0;
+		const providerFetch = mockFetch(() =>
+			++calls === 1
+				? anthropicTextResponse("reviewed")
+				: ++calls === 2
+					? anthropicErrorResponse(
+							503,
+							{ type: "overloaded_error", message: "Service overloaded" },
+							{ "retry-after-ms": "18000000" },
+						)
+					: anthropicTextResponse("reviewed after retry"),
+		);
+		const { auth, live } = await realProviderAdvisorSession(
+			{
+				"retry.enabled": true,
+				"retry.baseDelayMs": 0,
+				"retry.maxDelayMs": 90_000,
+				"retry.maxRetries": 1,
+				"retry.modelFallback": false,
+			},
+			providerAdvisorStreamFn(providerFetch),
+		);
+		const waitSpy = vi.spyOn(scheduler, "wait").mockResolvedValue(undefined);
+		const sleepSpy = vi.spyOn(Bun, "sleep").mockImplementation(async () => {});
+		try {
+			let yielded = nextAdvisorYield(live);
+			await live.prompt("First turn");
+			await live.waitForIdle();
+			await yielded;
+
+			yielded = nextAdvisorYield(live);
+			await live.prompt("Second turn");
+			await live.waitForIdle();
+			await yielded;
+
+			expect(calls).toBe(3);
+			expect(waitSpy).not.toHaveBeenCalled();
+			expect(live.getAdvisorStatusOverview().advisors[0]).toMatchObject({
+				status: "running",
+				yielded: true,
+				backlog: 0,
+			});
+		} finally {
+			sleepSpy.mockRestore();
+			waitSpy.mockRestore();
+			await live.dispose();
+			auth.close();
+		}
 	});
 
 	it("marks structurally classified advisor usage limits", async () => {
 		const note = "The final result still needs a regression test.";
-		const { live, mock, advisorAgent, quotaError, yielded } = quotaSession([
-			{ content: ["primary complete"] },
-			{
-				content: [{ type: "toolCall", id: "continuing-turn", name: "missing-tool", arguments: {} }],
-				stopReason: "toolUse",
-			},
-			{ content: ["primary still complete"] },
-		]);
-		vi.spyOn(advisorAgent, "prompt").mockRejectedValue(quotaError());
-		const markUsageLimitReached = vi.spyOn(authStorage.limits, "markReached").mockResolvedValue({ switched: false });
+		const providerFetch = mockFetch(() =>
+			anthropicErrorResponse(429, { type: "insufficient_quota", message: "Generic provider failure" }),
+		);
+		const { auth, live, primary, advisorAgent } = await realProviderAdvisorSession(
+			{},
+			providerAdvisorStreamFn(providerFetch, "advisor-quota-key"),
+			[
+				{ content: ["primary complete"] },
+				{
+					content: [{ type: "toolCall", id: "continuing-turn", name: "missing-tool", arguments: {} }],
+					stopReason: "toolUse",
+				},
+				{ content: ["primary still complete"] },
+			],
+		);
+		const markUsageLimitReached = vi.spyOn(auth.limits, "markReached");
+		const yielded = nextAdvisorYield(live);
+		try {
+			await live.prompt("Trigger advisor");
+			await live.waitForIdle();
+			await yielded;
 
-		await live.prompt("Trigger advisor");
-		await live.waitForIdle();
+			expect(markUsageLimitReached).toHaveBeenCalledTimes(1);
+			expect(markUsageLimitReached.mock.calls[0]?.[0]).toBe(model.provider);
+			const quotaStatus = live.getAdvisorStatusOverview().advisors[0];
+			expect(quotaStatus).toMatchObject({ yielded: true });
+			expect(quotaStatus?.backlog).toBeGreaterThan(0);
+			// A quota-paused runtime cannot accept work: the streaming mask must not reopen its eye.
+			live.agent.state.isStreaming = true;
+			expect(live.getAdvisorStatusOverview().advisors[0]?.yielded).toBe(true);
+			live.agent.state.isStreaming = false;
 
-		expect(markUsageLimitReached).toHaveBeenCalledTimes(1);
-		expect(markUsageLimitReached.mock.calls[0]?.[0]).toBe(model.provider);
-		const quotaStatus = live.getAdvisorStatusOverview().advisors[0];
-		expect(quotaStatus).toMatchObject({ yielded: true });
-		expect(quotaStatus?.backlog).toBeGreaterThan(0);
-		// A quota-paused runtime cannot accept work: the streaming mask must not reopen its eye.
-		live.agent.state.isStreaming = true;
-		expect(live.getAdvisorStatusOverview().advisors[0]?.yielded).toBe(true);
-		live.agent.state.isStreaming = false;
-		// Repaint contract: advisor_yielded fires even though the failed batch stays requeued.
-		await yielded;
+			const adviseTool = advisorAgent.state.tools.find(tool => tool.name === "advise");
+			if (!(adviseTool instanceof advisorModule.AdviseTool)) throw new Error("Expected advisor advise tool");
+			adviseTool.beginUpdate(true);
+			const deferred = await adviseTool.execute("deferred-before-quota", { note, severity: "nit" });
+			expect(deferred.content.length).toBeGreaterThan(0);
+			// A note deferred behind an in-progress turn holds only a reservation:
+			// out of the primary transcript until the terminal-boundary flush.
+			const mentions = (messages: readonly unknown[]) =>
+				messages.some(message => JSON.stringify(message).includes(note));
+			expect(mentions(live.messages)).toBe(false);
 
-		const adviseTool = advisorAgent.state.tools.find(tool => tool.name === "advise");
-		if (!(adviseTool instanceof advisorModule.AdviseTool)) throw new Error("Expected advisor advise tool");
-		adviseTool.beginUpdate(true);
-		const deferred = await adviseTool.execute("deferred-before-quota", { note, severity: "nit" });
-		expect(deferred.content.length).toBeGreaterThan(0);
-		// A note deferred behind an in-progress turn holds only a reservation:
-		// out of the primary transcript until the terminal-boundary flush.
-		const mentions = (messages: readonly unknown[]) =>
-			messages.some(message => JSON.stringify(message).includes(note));
-		expect(mentions(live.messages)).toBe(false);
-
-		// The tool boundary keeps the note out of the continuing model request;
-		// terminal completion then releases it into the primary transcript.
-		await live.prompt("Complete another primary turn");
-		await live.waitForIdle();
-		expect(mentions(mock.calls[2]!.context.messages)).toBe(false);
-		expect(
-			live.messages.some(
-				message =>
-					message.role === "custom" && typeof message.content === "string" && message.content.includes(note),
-			),
-		).toBe(true);
+			// The tool boundary keeps the note out of the continuing model request;
+			// terminal completion then releases it into the primary transcript.
+			await live.prompt("Complete another primary turn");
+			await live.waitForIdle();
+			expect(mentions(primary.calls[2]!.context.messages)).toBe(false);
+			expect(
+				live.messages.some(
+					message =>
+						message.role === "custom" && typeof message.content === "string" && message.content.includes(note),
+				),
+			).toBe(true);
+		} finally {
+			markUsageLimitReached.mockRestore();
+			await live.dispose();
+			auth.close();
+		}
 	});
 
 	function nextAdvisorYield(live: AgentSession): Promise<void> {

@@ -1,4 +1,5 @@
-import { expect, test } from "bun:test";
+import { expect, test, vi } from "bun:test";
+import { scheduler } from "node:timers/promises";
 import * as AIError from "../src/error";
 import { OpenAIHttpError, postOpenAIStream } from "../src/utils/openai-http";
 import { mockFetch } from "./helpers/fetch-mock";
@@ -69,16 +70,32 @@ test.each(["header", "body"] as const)("surfaces a %s-marked concurrency 429 imm
 	expect(error).toHaveProperty("status", 429);
 });
 
-test("defers a generic transient 429 with a window-sized retry hint to recovery", async () => {
-	const { attempts, error } = await post(() =>
-		Response.json(
-			{ error: { message: "Rate limit exceeded, too many requests" } },
-			{ status: 429, headers: { "retry-after": "18000" } },
-		),
-	);
-	expect(attempts).toBe(1);
-	expect(error).toBeInstanceOf(OpenAIHttpError);
-	expect(error).toHaveProperty("status", 429);
+test("retries a generic 429 with a sub-60s first-party hint in the transport", async () => {
+	const waitSpy = vi.spyOn(scheduler, "wait").mockResolvedValue(undefined);
+	const delays: number[] = [];
+	let attempts = 0;
+	try {
+		const handle = await postOpenAIStream({
+			url: "http://gateway.local/v1/chat/completions",
+			headers: {},
+			body: {},
+			signal: new AbortController().signal,
+			fetch: mockFetch(() =>
+				++attempts === 1
+					? Response.json(
+							{ error: { message: "Rate limit exceeded, too many requests" } },
+							{ status: 429, headers: { "retry-after-ms": "45000" } },
+						)
+					: new Response("data: [DONE]\n\n", { headers: { "content-type": "text/event-stream" } }),
+			),
+			onRetry: retry => delays.push(retry.delayMs),
+		});
+		expect(attempts).toBe(2);
+		expect(delays).toEqual([45_000]);
+		expect(handle.response.status).toBe(200);
+	} finally {
+		waitSpy.mockRestore();
+	}
 });
 
 test("retries a generic 429 without the admission marker", async () => {

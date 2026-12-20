@@ -9,13 +9,17 @@
  * in-flight request finishes, even when the gateway reports its limiter window
  * as `Retry-After`/`Reset_at`.
  *
- * This module only recognizes the marker. Retry policy is shared with every
- * other transient 429 in `error/rate-limit.ts`.
+ * This module only recognizes the marker. Retry policy lives in
+ * `error/rate-limit.ts`; only this marker shortens a 429 retry hint.
  */
 export const CONCURRENCY_ADMISSION_LIMITER = "max_parallel_requests";
 
-const CONCURRENCY_ADMISSION_TEXT_PATTERN =
-	/(?:"rate_limit_type"|\brate_limit_type\b|\blimit\s+type)\s*[:=]\s*["']?max_parallel_requests\b/i;
+const CONCURRENCY_ADMISSION_NOTICE = `(rate_limit_type: ${CONCURRENCY_ADMISSION_LIMITER} — concurrency admission limit reached; retry after active requests settle)`;
+
+const CONCURRENCY_ADMISSION_TEXT_PATTERN = new RegExp(
+	`(?:"rate_limit_type"|\\brate_limit_type\\b|\\blimit\\s+type)\\s*[:=]\\s*["']?${CONCURRENCY_ADMISSION_LIMITER}\\b`,
+	"i",
+);
 
 /** True when a header value names the concurrency-admission limiter. */
 export function isConcurrencyAdmissionHeaderValue(value: string | null | undefined): boolean {
@@ -48,5 +52,13 @@ export function isConcurrencyAdmissionText(text: string | undefined): boolean {
  * explicit billing/zero-allowance verdict when this notice is appended.
  */
 export function formatConcurrencyAdmissionNotice(): string {
-	return `(rate_limit_type: ${CONCURRENCY_ADMISSION_LIMITER} — concurrency admission limit reached; retry after active requests settle)`;
+	return CONCURRENCY_ADMISSION_NOTICE;
+}
+
+/**
+ * Remove every exact occurrence of the appended admission notice, so body
+ * classifiers see the proxy's own wording without the notice's marker text.
+ */
+export function stripConcurrencyAdmissionNotice(text: string): string {
+	return text.replaceAll(CONCURRENCY_ADMISSION_NOTICE, "");
 }

@@ -1,5 +1,5 @@
 import * as AIError from "./error";
-import { capTransient429RetryHint } from "./error/rate-limit";
+import { capRetryHintUnlessUsageLimit } from "./error/rate-limit";
 import type { AssistantMessage } from "./types";
 import {
 	extractProviderRetryHint,
@@ -205,7 +205,7 @@ export async function retryTransientCompletion(
 					? thrown.message
 					: String(thrown)
 				: ((message as AssistantMessage).errorMessage ?? "unknown error");
-		const errorStatus = thrown !== undefined ? AIError.status(thrown) : AIError.status(message);
+		const errorStatus = AIError.status(thrown ?? message);
 		// Headers first: a real Anthropic 429/529 carries `retry-after` /
 		// `x-ratelimit-reset*` in the response, and the resolved AssistantMessage
 		// has none — the caller supplies them via `getResponseHeaders`. Thrown
@@ -236,9 +236,12 @@ export async function retryTransientCompletion(
 		// Usage/quota failures keep their provider timing: shortening a structurally
 		// classified quota hint (e.g. OpenAI `code: insufficient_quota` with generic
 		// wording) would replay an exhausted account instead of surfacing it.
-		const hintMs = AIError.is(errorId, AIError.Flag.UsageLimit)
-			? rawHintMs
-			: capTransient429RetryHint(errorStatus, errorMessage, rawHintMs);
+		const hintMs = capRetryHintUnlessUsageLimit(
+			errorStatus,
+			errorMessage,
+			rawHintMs,
+			AIError.is(errorId, AIError.Flag.UsageLimit),
+		);
 		// An over-cap hint means "come back much later"; parking a oneshot that
 		// long is worse than surfacing the failure to the caller.
 		if (hintMs !== undefined && hintMs > maxDelayMs) {

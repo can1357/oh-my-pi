@@ -11,6 +11,7 @@ export * from "./gateway";
 export * from "./html-body";
 export * from "./network-cause";
 export * from "./oauth";
+export * from "./prompt-policy";
 export * from "./provider";
 export * from "./rate-limit";
 export * from "./retryable";

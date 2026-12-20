@@ -704,8 +704,6 @@ function isProviderFinishErrorText(text: string): boolean {
 	return PROVIDER_FINISH_ERROR_PATTERN.test(text);
 }
 
-export { isPromptPolicyRefusal };
-
 function isContentBlockedText(text: string): boolean {
 	return CONTENT_FILTER_PATTERN.test(text) || isPromptPolicyRefusal(text);
 }

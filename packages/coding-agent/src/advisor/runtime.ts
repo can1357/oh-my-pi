@@ -393,12 +393,6 @@ export class AdvisorRuntime {
 		this.#includeThinking = this.#configuredIncludeThinking;
 	}
 
-	/**
-	 * Sleep before re-prompting after consecutive failure `attempt` (1-based): `retryDelayMs`
-	 * doubled per failure with downward jitter, raised to a provider retry hint
-	 * (`Retry-After`, `retry-after-ms=…`) carried in the error text. A fixed 1 s retry kept a
-	 * rate-limited router saturated while several sessions retried in lockstep.
-	 */
 	/** Drop a failed bounded batch and clear replay-only state so queued deltas re-expand. */
 	#dropFailedBatch(err: unknown): void {
 		this.#notifyFailureOnce(err);
@@ -408,6 +402,12 @@ export class AdvisorRuntime {
 		this.#noteDroppedBacklog(err);
 	}
 
+	/**
+	 * Sleep before re-prompting after consecutive failure `attempt` (1-based): `retryDelayMs`
+	 * doubled per failure with downward jitter, raised to a provider retry hint
+	 * (`Retry-After`, `retry-after-ms=…`) carried in the error text. A fixed 1 s retry kept a
+	 * rate-limited router saturated while several sessions retried in lockstep.
+	 */
 	#retryDelayFor(attempt: number, failureText: string, errorStatus?: number): number {
 		if (this.retryDelayMs <= 0) return 0;
 		const backoff = Math.min(this.retryDelayMs * 2 ** (attempt - 1), ADVISOR_RETRY_MAX_DELAY_MS);
@@ -415,9 +415,9 @@ export class AdvisorRuntime {
 		const rawHint = extractRetryHint(undefined, failureText);
 		if (rawHint === undefined) return jittered;
 		const capped = capTransient429RetryHint(errorStatus, failureText, rawHint);
-		// Class-bounded transient 429s may exceed the advisor's own 30s ceiling
-		// (capacity is 45-75s); other provider hints stay under it.
-		const hint = capped !== undefined && capped < rawHint ? capped : Math.min(rawHint, ADVISOR_RETRY_MAX_DELAY_MS);
+		// Concurrency-admission marker 429 hints cap at 5s via the shared cap;
+		// all other provider hints keep the advisor's 30s ceiling.
+		const hint = Math.min(capped ?? rawHint, ADVISOR_RETRY_MAX_DELAY_MS);
 		return Math.max(jittered, hint);
 	}
 
@@ -1821,14 +1821,17 @@ export class AdvisorRuntime {
 								wip,
 								overflowRecovery: recoveringOverflow || undefined,
 							});
-							const failureMessage = `${errorMessage(err)} ${terminalFailure?.errorMessage ?? ""}`;
-							const retryDelayMs = this.#retryDelayFor(
-								this.#consecutiveFailures,
-								failureMessage,
-								terminalFailure?.errorStatus ??
-									AIError.status(err) ??
-									AIError.status({ message: failureMessage }),
-							);
+							let retryDelayMs = 0;
+							if (this.retryDelayMs > 0) {
+								const failureMessage = `${errorMessage(err)} ${terminalFailure?.errorMessage ?? ""}`;
+								retryDelayMs = this.#retryDelayFor(
+									this.#consecutiveFailures,
+									failureMessage,
+									terminalFailure?.errorStatus ??
+										AIError.status(err) ??
+										AIError.status({ message: failureMessage }),
+								);
+							}
 							if (retryDelayMs <= 0) {
 								await Bun.sleep(0);
 							} else {

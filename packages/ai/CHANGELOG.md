@@ -7,7 +7,7 @@
 - Fixed Google AI Ultra showing an upgrade-your-subscription error when Google requires account verification; the error now keeps Google's verification link ([#23483](https://github.com/can1357/oh-my-pi/issues/23483)).
 - Fixed relay errors reading `upstream_http2_stream_error: Upstream HTTP/2 stream failed` ending the turn; they now auto-retry. Codex turns cut by a gateway's `upstream_stream_truncated` error event now retry instead of failing outright ([#23444](https://github.com/can1357/oh-my-pi/issues/23444), [#23487](https://github.com/can1357/oh-my-pi/issues/23487)).
 - Fixed in-band tool calls stopping after one is refused as incomplete. The refused call and its parse error are now shown to the model as written, without a zero-width space after `<` that the model previously copied into later calls ([#23472](https://github.com/can1357/oh-my-pi/issues/23472)).
-- Fixed transient HTTP 429s retrying after a bounded delay instead of sleeping for hours; quota, billing, and terminal 429s keep their existing behavior ([#8854](https://github.com/can1357/oh-my-pi/issues/8854)).
+- Fixed gateway concurrency-admission 429s (`rate_limit_type: max_parallel_requests`, e.g. LiteLLM's `max_parallel_requests` limiter, or concurrency-quota wording such as Vertex/Gemini's concurrent-request quota) being treated as long rate/quota waits; they now keep their transient `CONCURRENT_LIMIT` classification and, when marked, use the 5s concurrency backoff, while other providers' `Retry-After` hints and explicit quota/billing/terminal 429s keep their existing behavior ([#8854](https://github.com/can1357/oh-my-pi/issues/8854)).
 
 ## [19.8.3] - 2026-12-19
 

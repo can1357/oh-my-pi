@@ -176,13 +176,13 @@ describe("retryTransientCompletion", () => {
 		else expect(outcome.stopReason).toBe("stop");
 	});
 
-	it("retries a transient 429 with a window-sized hint at the class bound", async () => {
+	it("retries a marker-bearing 429 with a window-sized hint at the 5s concurrency bound", async () => {
 		vi.useFakeTimers();
 		try {
 			const failure = message({
 				stopReason: "error",
 				errorStatus: 429,
-				errorMessage: "rate_limit_error: too many requests",
+				errorMessage: "rate_limit_error: too many requests. Limit type: max_parallel_requests",
 			});
 			let calls = 0;
 			const waits: number[] = [];
@@ -197,14 +197,33 @@ describe("retryTransientCompletion", () => {
 				for (let turn = 0; turn < 20; turn++) await Promise.resolve();
 			};
 			await flush();
-			expect(waits).toEqual([30_000]);
-			vi.advanceTimersByTime(30_000);
+			expect(waits).toEqual([5_000]);
+			vi.advanceTimersByTime(5_000);
 			await flush();
 			expect((await outcome).stopReason).toBe("stop");
 			expect(calls).toBe(2);
 		} finally {
 			vi.useRealTimers();
 		}
+	});
+
+	it("surfaces a generic 429 with a window-sized hint over maxDelayMs immediately", async () => {
+		const failure = message({
+			stopReason: "error",
+			errorStatus: 429,
+			errorMessage: "rate_limit_error: too many requests",
+		});
+		let calls = 0;
+		const waits: number[] = [];
+		const outcome = await retryTransientCompletion(async () => (++calls === 1 ? failure : message()), {
+			baseDelayMs: 1,
+			maxAttempts: 3,
+			getResponseHeaders: () => ({ "retry-after": "18000" }),
+			onRetry: info => waits.push(info.delayMs),
+		});
+		expect(calls).toBe(1);
+		expect(waits).toEqual([]);
+		expect(outcome).toBe(failure);
 	});
 
 	it("does not retry a finalized 429 that carries a retry veto despite a capped hint", async () => {

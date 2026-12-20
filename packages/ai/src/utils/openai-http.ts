@@ -20,12 +20,9 @@ import {
 	isRecord,
 	readSseJsonOrText,
 	type SseEventObserver,
-	tryParseJson,
 } from "@oh-my-pi/pi-utils";
-import { extractRetryHint } from "@oh-my-pi/pi-utils/fetch-retry";
 import * as AIError from "../error";
 import { OpenAIHttpError } from "../error";
-import { capTransient429RetryHint } from "../error/rate-limit";
 
 export { OpenAIHttpError };
 
@@ -55,34 +52,18 @@ const MAX_DETAIL_CHARS = 4096;
  * max_parallel_requests`) are a transient gauge: the slot frees as soon as an
  * in-flight request finishes, even when the gateway reports its limiter window
  * as `Retry-After`. They must reach session recovery promptly rather than
- * being slept-and-retried inside the transport (issue #8854).
+ * being slept-and-retried inside the transport (issues #8854, #8973).
  *
- * The same applies to any transient 429 whose provider hint exceeds its class
- * backoff: a gateway may report an accounting window rather than when capacity
- * returns, so transport surfaces it and the recovery layer retries at the
- * bounded class delay. Short transient hints keep the existing transport retry.
- */
-function isConcurrencyAdmissionRejection(response: Response, bodyText: string): boolean {
-	return (
-		isConcurrencyAdmissionHeaderValue(response.headers.get("rate_limit_type")) || isConcurrencyAdmissionText(bodyText)
-	);
-}
-
-/**
- * True when a transient 429 should surface to the recovery layer instead of
- * being retried in the transport: a concurrency-admission rejection, or a
- * provider hint the shared cap would shorten.
+ * Only the admission marker (header or body text) defers: every other 429
+ * (including sub-60s first-party hints) keeps the existing transport retry
+ * behavior.
  */
 function shouldDeferTransient429(response: Response, bodyText: string): boolean {
-	if (response.status !== 429) return false;
-	// The admission marker is authoritative even when the body wording alone
-	// would look like an account cap (e.g. "limit reached").
-	if (isConcurrencyAdmissionRejection(response, bodyText)) return true;
-	const hintMs = extractRetryHint(response, bodyText);
-	if (hintMs === undefined || hintMs <= 0) return false;
-	const { detail } = OpenAIHttpError.parseEnvelope(tryParseJson(bodyText), bodyText);
-	const capped = capTransient429RetryHint(response.status, detail ?? bodyText, hintMs);
-	return capped !== undefined && capped < hintMs;
+	return (
+		response.status === 429 &&
+		(isConcurrencyAdmissionHeaderValue(response.headers.get("rate_limit_type")) ||
+			isConcurrencyAdmissionText(bodyText))
+	);
 }
 
 export interface OpenAIStreamRequestInit {
@@ -136,10 +117,10 @@ export async function postOpenAIStream<TEvent>(init: OpenAIStreamRequestInit): P
 			onRetry: init.onRetry,
 			// A server/gateway `x-should-retry: false` verdict is terminal, as it was
 			// under the removed SDK client. A zero-allowance 429 is a plan wall, so
-			// no replay succeeds (#19300). Transient 429s whose provider hint
-			// exceeds their class bound (including the concurrency-admission marker)
-			// surface to session recovery instead of being slept-and-retried here;
-			// recovery owns the bounded class backoff and model fallback.
+			// no replay succeeds (#19300). A concurrency-admission 429 (marker
+			// `rate_limit_type: max_parallel_requests`) surfaces to session recovery
+			// instead of being slept-and-retried here; recovery owns the bounded
+			// concurrency backoff and model fallback (#8854, #8973).
 			shouldRetryResponse: async (response, bodyText) =>
 				getShouldRetryFromHeaders(response.headers) !== false &&
 				!(response.status === 429 && getZeroRateLimitHeader(response.headers) !== undefined) &&
@@ -277,8 +258,7 @@ export async function captureOpenAIHttpError(response: Response): Promise<AIErro
 	if (zeroLimitHeader) message += ` ${AIError.formatZeroAllowanceNotice(zeroLimitHeader)}`;
 	// Headers do not survive into persisted turns, so carry the marker in the
 	// text for the generic transient-429 classifier and hint policy.
-	const concurrencyAdmission =
-		response.status === 429 && isConcurrencyAdmissionRejection(response, sanitizedBodyText ?? "");
+	const concurrencyAdmission = shouldDeferTransient429(response, sanitizedBodyText ?? "");
 	if (concurrencyAdmission) message += ` ${formatConcurrencyAdmissionNotice()}`;
 	return new AIError.OpenAIHttpError(message, captured, code);
 }

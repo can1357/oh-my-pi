@@ -1,5 +1,9 @@
 import { describe, expect, it } from "bun:test";
-import { capTransient429RetryHint, isBillingCapUsageLimit } from "@oh-my-pi/pi-ai/error/rate-limit";
+import {
+	capRetryHintUnlessUsageLimit,
+	capTransient429RetryHint,
+	isBillingCapUsageLimit,
+} from "@oh-my-pi/pi-ai/error/rate-limit";
 import { formatConcurrencyAdmissionNotice } from "../src/utils/concurrency-admission";
 
 const LONG_HINT = 18_000_000;
@@ -7,6 +11,7 @@ const GENERIC_429 = "429 Rate limit reached for this model";
 const RATE_LIMIT_429 = "429 Rate limit exceeded, too many requests";
 const CONCURRENCY_429 = "429 Rate limit exceeded. Limit type: max_parallel_requests. Current limit: 4, Remaining: 0.";
 const CAPACITY_429 = "429 Service overloaded (529)";
+const VERTEX_CONCURRENT = "Online prediction concurrent requests quota exceeded";
 const QUOTA_429 = "429 You exceeded your current quota, please check your plan and billing details.";
 const BILLING_429 = "429 Usage credits are required for this model.";
 const OPAQUE_429 = "429 status code (no body)";
@@ -21,12 +26,10 @@ const MARKER_BILLING_429 = `429 ${MARKER} usage credits are required for this mo
 const MARKER_ZERO_ALLOWANCE_429 = `429 ${MARKER} ${ZERO_ALLOWANCE_429}`;
 
 describe("transient 429 policy", () => {
-	it("caps transient 429 hints to the existing reason-class bounds", () => {
-		expect(capTransient429RetryHint(429, GENERIC_429, LONG_HINT)).toBe(30_000);
-		expect(capTransient429RetryHint(429, RATE_LIMIT_429, LONG_HINT)).toBe(30_000);
-		expect(capTransient429RetryHint(429, CONCURRENCY_429, LONG_HINT)).toBe(5_000);
-		// Capacity uses the deterministic ceiling of its jittered 45-75s window.
-		expect(capTransient429RetryHint(429, CAPACITY_429, LONG_HINT)).toBe(75_000);
+	it("leaves non-marker transient 429 hints unchanged", () => {
+		for (const message of [GENERIC_429, RATE_LIMIT_429, CAPACITY_429, `429 ${VERTEX_CONCURRENT}`]) {
+			expect(capTransient429RetryHint(429, message, LONG_HINT)).toBe(LONG_HINT);
+		}
 	});
 
 	it("leaves explicit quota, billing, opaque, zero-allowance, and prompt-policy 429s unchanged", () => {
@@ -47,10 +50,17 @@ describe("transient 429 policy", () => {
 		}
 	});
 
-	it("keeps marker-only and marker + generic rate-limit wording in the 5s concurrency class", () => {
-		expect(capTransient429RetryHint(429, `429 ${MARKER}`, LONG_HINT)).toBe(5_000);
-		expect(capTransient429RetryHint(429, CONCURRENCY_429, LONG_HINT)).toBe(5_000);
-		expect(capTransient429RetryHint(429, `429 Rate limit exceeded. ${MARKER}`, LONG_HINT)).toBe(5_000);
+	it("caps marker-bearing concurrency-admission 429 hints to the 5s concurrency backoff", () => {
+		for (const message of [
+			`429 ${MARKER}`,
+			CONCURRENCY_429,
+			`429 Rate limit exceeded. ${MARKER}`,
+			`429 Rate limit exceeded ${MARKER_NOTICE}`,
+			`429 ${MARKER} ${VERTEX_CONCURRENT}`,
+			`429 ${VERTEX_CONCURRENT} ${MARKER_NOTICE}`,
+		]) {
+			expect(capTransient429RetryHint(429, message, LONG_HINT)).toBe(5_000);
+		}
 	});
 
 	it("does not let the transport-appended marker notice mask the underlying response", () => {
@@ -69,9 +79,16 @@ describe("transient 429 policy", () => {
 		expect(capTransient429RetryHint(429, zeroAllowanceWithNotice, LONG_HINT)).toBe(LONG_HINT);
 	});
 
+	it("preserves structurally classified usage-limit hints while capping transient markers", () => {
+		expect(capRetryHintUnlessUsageLimit(429, `429 ${MARKER}`, LONG_HINT, true)).toBe(LONG_HINT);
+		expect(capRetryHintUnlessUsageLimit(429, `429 ${MARKER}`, LONG_HINT)).toBe(5_000);
+	});
+
 	it("leaves short hints and retry-now signals unchanged", () => {
 		expect(capTransient429RetryHint(429, GENERIC_429, 1_000)).toBe(1_000);
 		expect(capTransient429RetryHint(429, GENERIC_429, 0)).toBe(0);
 		expect(capTransient429RetryHint(429, GENERIC_429, undefined)).toBeUndefined();
+		expect(capTransient429RetryHint(429, CONCURRENCY_429, 1_000)).toBe(1_000);
+		expect(capTransient429RetryHint(429, CONCURRENCY_429, 0)).toBe(0);
 	});
 });
