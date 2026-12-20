@@ -87,6 +87,27 @@ describe("LiveCommandController", () => {
 		expect(controller.active).toBe(false);
 	});
 
+	it("ignores a live toggle in the same key burst as the hang-up, but starts a call on a later press", async () => {
+		const { ctx, dialogs } = createContext();
+		let now = 5_000;
+		vi.spyOn(performance, "now").mockImplementation(() => now);
+		const { controller, created } = stubbed(ctx);
+		await controller.handleCommand();
+
+		// Ctrl+L ends the call from the visualizer; a double tap or key repeat delivers the next one globally.
+		dialogs[0]!.node.handlers.onKey?.(keyEvent("ctrl+l"));
+		await drainUntil(() => dialogs[0]!.closed);
+		now += 300;
+		await controller.handleCommand();
+		expect(created).toHaveLength(1);
+		expect(dialogs).toHaveLength(1);
+
+		now += 1_000;
+		await controller.handleCommand();
+		expect(created).toHaveLength(2);
+		await controller.stop();
+	});
+
 	it("gives an extension session its SDP answer, its events, and one end when `/live` stops it", async () => {
 		const { ctx } = createContext();
 		let ended = false;

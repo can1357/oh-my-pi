@@ -31,6 +31,8 @@ import { bottomSheetView, firstOfKind } from "./selector-views";
 import { type PowerAssertionHandle, startPowerAssertion } from "../../session/power-assertion-backend";
 
 const ANIMATION_INTERVAL_MS = 80;
+/** A double-tapped or auto-repeating toggle key must not dial again right after hanging up. */
+const RESTART_GUARD_MS = 1000;
 type LiveSessionFactory = (options: LiveSessionControllerOptions) => LiveSessionController;
 /** A started session, or the connect failure `#finish` has already shown and cleaned up. */
 type LiveStartOutcome = { session: LiveSessionController } | { error: Error };
@@ -59,6 +61,8 @@ export class LiveCommandController {
 
 	#session: LiveSessionController | undefined;
 	#settling: Promise<void> | undefined;
+	/** `performance.now()` when the last call ended; not 0, which a fresh process is already near. */
+	#endedAt = Number.NEGATIVE_INFINITY;
 	#visualizer: LiveCallModel | undefined;
 	/** The visualizer in the composer's place; closing it brings the composer back. */
 	#visualizerHandle: OverlayHandle | undefined;
@@ -82,12 +86,13 @@ export class LiveCommandController {
 		return this.#session !== undefined || this.#settling !== undefined;
 	}
 
-	/** Start live mode, or stop the currently active session. */
+	/** Start live mode, or stop the currently active session. A start within `RESTART_GUARD_MS` of the last call ending is ignored. */
 	async handleCommand(): Promise<void> {
 		if (this.#session) {
 			await this.stop();
 			return;
 		}
+		if (performance.now() - this.#endedAt < RESTART_GUARD_MS) return;
 		while (this.#settling) await this.#settling;
 		// Another start may have claimed the slot while the previous session finished closing.
 		if (this.#session) return;
@@ -341,6 +346,7 @@ export class LiveCommandController {
 	#finish(session: LiveSessionController, error?: Error): void {
 		if (this.#session !== session) return;
 		this.#session = undefined;
+		this.#endedAt = performance.now();
 		this.#releasePowerAssertion();
 		this.#restoreEditor();
 		if (error) {

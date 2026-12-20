@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Double-tapping or holding Ctrl+L (`app.live.toggle`) to end a `/live` call no longer starts a new call right after it ([#23616](https://github.com/can1357/oh-my-pi/issues/23616))
+
 ## [19.8.6] - 2026-12-20
 
 ### Fixed
