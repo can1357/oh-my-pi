@@ -466,6 +466,11 @@ export interface TspMarkdownProps {
 	 * of `text` when given, else wherever its literal run occurs in prose. Ranged marks never overlap.
 	 */
 	marks?: readonly TspSpan[];
+	/**
+	 * Link schemes the program handles itself (Tern's `links` feature): Markdown links of them stay links, and
+	 * a click sends `action` `link` with the href as `value` instead of opening it.
+	 */
+	links?: readonly string[];
 }
 /** A comment drawn on a {@link TspDocProps} document, anchored to a quote of its source. */
 export interface TspDocComment {

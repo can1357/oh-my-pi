@@ -2308,9 +2308,10 @@ export class InteractiveMode implements InteractiveModeContext {
 			untrack(() => this.shell.host?.replayHistory());
 		});
 		this.shell.setInlineMouse(this.#mouseCapture ? "any" : "off");
-		// Tern routes link clicks itself: follow it as it comes and goes.
+		// Tern routes link clicks back once it lists `links`: follow it as it comes and goes.
 		this.#effect(() => {
 			this.shell.native();
+			this.shell.host?.feature("links");
 			untrack(() => this.syncExtensionLinks());
 		});
 		// Tern draws the tray itself, and drops `tray` from its features while it cannot (its Agents tray
@@ -4018,10 +4019,14 @@ export class InteractiveMode implements InteractiveModeContext {
 		return changed;
 	}
 
-	/** Schemes are registered, Tern does not route clicks itself, and a hint key or `tui.mouse` can pick links. */
+	/**
+	 * Schemes are registered, and either Tern routes their clicks back (its `links` feature) or, in a
+	 * plain terminal, a hint key or `tui.mouse` can pick links.
+	 */
 	#extensionLinkClicksAvailable(): boolean {
 		const schemes = this.viewSession.extensionRunner?.getLinkSchemes() ?? [];
-		if (schemes.length === 0 || this.shell.native()) return false;
+		if (schemes.length === 0) return false;
+		if (this.shell.native()) return this.shell.host?.feature("links") === true;
 		return this.#mouseCapture || this.keybindings.keysFor("app.links.hint").length > 0;
 	}
 
