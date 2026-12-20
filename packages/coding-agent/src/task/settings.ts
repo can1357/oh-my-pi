@@ -794,6 +794,19 @@ export const cfgTaskAgentCacheRetentionOverrides = register({
 	validate: validateAgentCacheRetentionOverrides,
 });
 
+export const cfgTaskPromptCacheFanout = register({
+	id: "task.promptCacheFanout",
+	type: "boolean",
+	default: false,
+	ui: {
+		tab: "tasks",
+		group: "Subagents",
+		label: "Share Subagent Prompt Cache Head",
+		description:
+			"Subagents started together on OpenAI GPT-5.6+ let the first one write their shared system prompt to the prompt cache; the others wait for its first output, then read it",
+	},
+});
+
 export const cfgTaskAgentAccountPools = register({
 	id: "task.agentAccountPools",
 	protocolDefault: ["rpc", "acp"],

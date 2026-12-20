@@ -2,6 +2,28 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- `PI_CONFIG_DIR` now accepts an absolute path (used as-is, e.g. `$XDG_CONFIG_HOME/omp`) and `~`-prefixed paths (expanded via the shared `expandTilde`; a `~name` value stays literal); relative values still resolve against home. The uninstaller `--purge` and the native crash reporter honor the same root ([#21000](https://github.com/can1357/oh-my-pi/pull/21000) by [@HaleTom](https://github.com/HaleTom)).
+
+## [19.8.3] - 2026-12-19
+
+### Added
+
+- The utils package now exports `flattenLine`, previously available from `@oh-my-pi/pi-tui/text/sanitize`. It collapses consecutive whitespace into a single space and trims leading and trailing whitespace ([#23299](https://github.com/can1357/oh-my-pi/pull/23299) by [@pasquale95](https://github.com/pasquale95)).
+
+## [19.8.1] - 2026-12-18
+
+### Fixed
+
+- Fixed `readBoundedBody` hanging on a stalled body when its abort signal was already aborted ([#23297](https://github.com/can1357/oh-my-pi/pull/23297) by [@brixtonpham](https://github.com/brixtonpham))
+
+## [19.8.0] - 2026-12-17
+
+### Changed
+
+- `browsers.install()` now resumes an interrupted browser download instead of starting over.
+
 ## [19.7.0] - 2026-12-15
 
 ### Fixed
@@ -65,16 +87,6 @@
 - Added `getAgentCacheDir()` to locate the cache directory for regenerable per-agent files. It returns `$XDG_CACHE_HOME/omp/cache` when XDG caching is enabled ([#22145](https://github.com/can1357/oh-my-pi/pull/22145) by [@Parsifa1](https://github.com/Parsifa1)).
 
 ### Fixed
-
-- `PI_CONFIG_DIR` now accepts an absolute path (used as-is, e.g. `$XDG_CONFIG_HOME/omp`) and `~`-prefixed paths (expanded via the shared `expandTilde`; a `~name` value stays literal); relative values still resolve against home. The uninstaller `--purge` and the native crash reporter honor the same root ([#21000](https://github.com/can1357/oh-my-pi/pull/21000) by [@HaleTom](https://github.com/HaleTom)).
-
-### Breaking Changes
-
-- Replaced the Handlebars-style prompt template engine with a strict Jinja2-subset engine: `{% if %}`, `{% for %}`, `{{ value | filter }}`; `prompt.registerHelper`, partials and `{{{ }}}` are gone, a value that is `undefined` throws unless the render is lenient, and interpolated values are no longer reformatted.
-
-### Fixed
-
-- Retry `ECONNRESET` and related socket errno errors in `fetchWithRetry` even when the error message omits the errno name ([#21799](https://github.com/can1357/oh-my-pi/pull/21799) by [@asuffield](https://github.com/asuffield))
 - `fetchWithRetry` now retries connection resets and related socket errors even when the error message omits the error code ([#21799](https://github.com/can1357/oh-my-pi/pull/21799) by [@asuffield](https://github.com/asuffield)).
 - `parseHTML` now preserves the case of SVG element names such as `linearGradient` and `clipPath`, so gradients, clip paths, and filters render correctly after serialization.
 
