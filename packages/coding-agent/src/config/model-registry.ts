@@ -887,8 +887,6 @@ export class ModelRegistry {
 	#disposed = false;
 	/** Stops following the auth store's logins ({@link dispose}). */
 	#unsubscribeCredentials?: () => void;
-	/** Called after each discovery pass lands; see {@link onDiscoveryLanded}. */
-	readonly #discoveryLandedListeners = new Set<() => void>();
 	/**
 	 * Per provider, how many times the discovery that answers for its roster changed
 	 * (`#discoveryOwner`); a pass from before asks, writes and lands nothing.
@@ -1404,7 +1402,6 @@ export class ModelRegistry {
 		if (!restore && catalog === previous?.catalog) {
 			if (gatewayMoved) {
 				this.#deferMirrorComposition();
-				this.#notifyDiscoveryLanded();
 			}
 			return;
 		}
@@ -1425,7 +1422,6 @@ export class ModelRegistry {
 			this.#catalogMetricRows = catalog.metricRows;
 		}
 		this.#deferMirrorComposition();
-		this.#notifyDiscoveryLanded();
 	}
 
 	/**
@@ -2181,7 +2177,7 @@ export class ModelRegistry {
 	 * After a static load: each provider whose roster owner changed (another endpoint, key reference
 	 * or gateway) moves to a new discovery generation, so a pass still running for the old owner asks,
 	 * writes and lands nothing, and forgets the roster it held, the preserved one included, so the new
-	 * owner's row is read. A session bound to a model whose route the load changed follows it at once.
+	 * owner's row is read. A session already running keeps the route its model was picked with.
 	 */
 	#supersedeMovedOwners(before: ReadonlyMap<string, DiscoveryOwner>): void {
 		for (const [providerId, owner] of before) {
@@ -2189,7 +2185,6 @@ export class ModelRegistry {
 		}
 		this.#abortMovedConfiguredPasses();
 		this.#resumeEndpointRosterRefresh();
-		this.#notifyDiscoveryLanded();
 	}
 
 	/**
@@ -3243,30 +3238,6 @@ export class ModelRegistry {
 	}
 
 	/**
-	 * Call `listener` after each discovery pass lands in this catalog (on a
-	 * mirror, after each owner's pass it applies), so a holder of a model can
-	 * re-read its description. Returns the unsubscribe function.
-	 */
-	onDiscoveryLanded(listener: () => void): () => void {
-		this.#discoveryLandedListeners.add(listener);
-		return () => {
-			this.#discoveryLandedListeners.delete(listener);
-		};
-	}
-
-	#notifyDiscoveryLanded(): void {
-		for (const listener of this.#discoveryLandedListeners) {
-			try {
-				listener();
-			} catch (error) {
-				logger.warn("model registry discovery listener failed", {
-					error: error instanceof Error ? error.message : String(error),
-				});
-			}
-		}
-	}
-
-	/**
 	 * The auth gateway `providerId` rides under `transport: "pi-native"`, with its
 	 * configured (unresolved) bearer; undefined for a provider called directly.
 	 */
@@ -4310,7 +4281,6 @@ export class ModelRegistry {
 		}
 		if (!this.#hasFullSnapshot) {
 			this.#rememberStartupCacheHits(startup);
-			this.#notifyDiscoveryLanded();
 			return;
 		}
 
@@ -4328,7 +4298,6 @@ export class ModelRegistry {
 		this.#unprojectedModels = this.#projectBaseModels(this.#baseModels);
 		this.#models = this.#finalizeModels(this.#applyRuntimeModelModifiers(this.#unprojectedModels));
 		this.#rememberStartupCacheHits(startup);
-		this.#notifyDiscoveryLanded();
 	}
 
 	/**
@@ -6635,7 +6604,8 @@ export class ModelRegistry {
 	 * through their judge rows.
 	 */
 	getProviderBaseUrl(provider: string): string | undefined {
-		const override = this.getConfiguredProviderBaseUrl(provider);
+		const override =
+			this.#runtimeProviderOverrides.get(provider)?.baseUrl ?? this.#providerOverrides.get(provider)?.baseUrl;
 		if (override !== undefined) return override;
 		let fallback: string | undefined;
 		for (const model of this.#modelsForProviderLookup(provider)) {
@@ -6644,11 +6614,6 @@ export class ModelRegistry {
 			fallback ??= model.baseUrl;
 		}
 		return fallback;
-	}
-
-	/** The address `provider` is configured at, by a registration or models.yml; none for its vendor's own. */
-	getConfiguredProviderBaseUrl(provider: string): string | undefined {
-		return this.#runtimeProviderOverrides.get(provider)?.baseUrl ?? this.#providerOverrides.get(provider)?.baseUrl;
 	}
 
 	/**
@@ -7003,8 +6968,6 @@ export class ModelRegistry {
 			this.#models = this.#finalizeModels(this.#applyRuntimeModelModifiers(this.#unprojectedModels));
 		}
 		this.#invalidateProviderModelCache(providerName);
-		// A session bound to the provider's model follows its new route at once.
-		this.#notifyDiscoveryLanded();
 	}
 
 	/**
