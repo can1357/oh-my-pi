@@ -987,6 +987,24 @@ describe("TrayFeed", () => {
 		);
 	});
 
+	it("keeps transcript actions on agents after the host withdraws the tray", () => {
+		const f = seeded();
+		f.jobs.push(job("Scout"));
+		const { host, tray } = setup(f);
+		tray.feed.refresh();
+		tray.feed.release();
+		tray.act("tray.open", "Scout");
+		tray.act("tray.stop", "Scout");
+		tray.act("tray.open", "Review");
+		expect(host.focusAgent.mock.calls).toEqual([["Scout"], ["Review"]]);
+		expect(host.stopTurn.mock.calls).toEqual([["Scout"]]);
+		expect(host.showJobsSheet).not.toHaveBeenCalled();
+		expect(host.cancelJob).not.toHaveBeenCalled();
+		tray.act("tray.stop", "bg_1");
+		expect(host.cancelJob.mock.calls).toEqual([["bg_1"]]);
+		expect(tray.feed.items).toEqual([]);
+	});
+
 	it("routes each event: open, stop, dismiss, the jobs sheet and the hub; the done card opens nothing", () => {
 		const { host, tray } = setup(seeded());
 		tray.describe();

@@ -1608,6 +1608,29 @@ export class TrayFeed {
 	act(act: string, ref: string): void {
 		this.#indexItems();
 		const item = ref ? this.#itemsByRef.get(ref) : undefined;
+		// Threads and receipts outlive the dock. Resolve their actions against the
+		// current session without rebuilding cards or retaining an old observer frame.
+		if (
+			!this.#input &&
+			ref &&
+			ref !== "done" &&
+			(act === "tray.open" || act === "tray.stop" || act === "tray.kill" || act === "tray.retry")
+		) {
+			const input = this.#host.input();
+			const agent = input.refs.find(record => record.id === ref && record.kind === "sub");
+			const session = input.sessions.find(row => row.id === ref && row.kind === "subagent");
+			if (agent || session) {
+				const status = agentStatus(session, registryRunning(input, agent));
+				if (act === "tray.open" && agent && input.canOpen(agent)) this.#host.focusAgent(ref);
+				if (act === "tray.stop" && status && isActive(status)) this.#host.stopTurn(ref);
+				if (act === "tray.kill") this.#host.killAgent(ref);
+				if (act === "tray.retry" && status === "failed") {
+					this.#host.retryAgent(ref, agentFailure(session, input.agentJob(ref)));
+				}
+				return;
+			}
+		}
+
 		switch (act) {
 			case "tray.retry": {
 				const job = item ? undefined : this.#job(ref);
