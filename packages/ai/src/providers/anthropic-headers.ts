@@ -23,8 +23,6 @@ export type AnthropicHeaderOptions = {
 	claudeCodeTurn?: ClaudeCodeTurn;
 	/** Allow explicit fingerprint headers to replace OAuth defaults on non-official endpoints. */
 	allowAnthropicHeaderOverrides?: boolean;
-	/** Leave Claude Code's `x-app` and browser-access headers off API-key requests. */
-	omitClaudeCodeAppHeaders?: boolean;
 };
 
 // Build deduplicated beta header string
@@ -155,14 +153,10 @@ function isClaudeCodeClientUserAgent(userAgent: string | undefined): userAgent i
 	return userAgent.toLowerCase().startsWith("claude-cli");
 }
 
-const transportHeaders = {
+const sharedHeaders = {
 	"Accept-Encoding": "gzip, deflate, br, zstd",
 	Connection: "keep-alive",
 	"Content-Type": "application/json",
-};
-
-const sharedHeaders = {
-	...transportHeaders,
 	"anthropic-dangerous-direct-browser-access": "true",
 	"x-app": "cli",
 };
@@ -171,7 +165,6 @@ export function buildAnthropicHeaders(options: AnthropicHeaderOptions): Record<s
 	const oauthToken = options.isOAuth ?? isAnthropicOAuthToken(options.apiKey);
 	const extraBetas = options.extraBetas ?? [];
 	const stream = options.stream ?? false;
-	const apiKeyHeaders = options.omitClaudeCodeAppHeaders ? transportHeaders : sharedHeaders;
 	// `enforcedHeaderKeys` strips User-Agent / X-Api-Key / Authorization out of
 	// modelHeaders so a case-insensitive spread can't produce duplicate keys; each
 	// branch re-adds the caller's value explicitly. User-Agent and X-Api-Key are
@@ -239,7 +232,7 @@ export function buildAnthropicHeaders(options: AnthropicHeaderOptions): Record<s
 		return {
 			...modelHeaders,
 			Accept: acceptHeader,
-			...apiKeyHeaders,
+			...sharedHeaders,
 			"anthropic-version": apiVersion,
 			...(incomingUserAgent ? { "User-Agent": incomingUserAgent } : {}),
 			...(betaHeader ? { "anthropic-beta": betaHeader } : {}),
@@ -279,7 +272,7 @@ export function buildAnthropicHeaders(options: AnthropicHeaderOptions): Record<s
 			...modelHeaders,
 			Accept: acceptHeader,
 			...(bearer ? { Authorization: bearer } : {}),
-			...apiKeyHeaders,
+			...sharedHeaders,
 			"anthropic-version": apiVersion,
 			...(incomingUserAgent ? { "User-Agent": incomingUserAgent } : {}),
 			...(betaHeader ? { "anthropic-beta": betaHeader } : {}),
@@ -289,7 +282,7 @@ export function buildAnthropicHeaders(options: AnthropicHeaderOptions): Record<s
 		return {
 			...modelHeaders,
 			Accept: acceptHeader,
-			...apiKeyHeaders,
+			...sharedHeaders,
 			"anthropic-version": apiVersion,
 			...(incomingUserAgent ? { "User-Agent": incomingUserAgent } : {}),
 			...(betaHeader ? { "anthropic-beta": betaHeader } : {}),

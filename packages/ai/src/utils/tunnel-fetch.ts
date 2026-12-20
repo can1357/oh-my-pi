@@ -5,8 +5,22 @@ import { toWebSocketUrl } from "./websocket";
 
 /** Routes whose POST bodies ride the tunnel. */
 const TUNNELED_SUFFIXES = ["/messages", "/responses", "/chat/completions", "/pi/stream"];
-/** Headers that identify the caller; they travel on the upgrade and a change opens a new socket. */
-const SOCKET_HEADERS = ["authorization", "x-api-key", "stencil-workspace", "x-stencil-client", "user-agent"];
+/**
+ * Headers that identify the caller; they travel on the upgrade and a change opens a new socket.
+ * `x-omp-*` is the pi-native client's usage attribution (see `auth-gateway/http.ts`).
+ */
+const SOCKET_HEADERS = [
+	"authorization",
+	"x-api-key",
+	"stencil-workspace",
+	"x-stencil-client",
+	"user-agent",
+	"x-omp-install-id",
+	"x-omp-hostname",
+	"x-omp-app",
+];
+/** The tunnel's route beside the server's others; what precedes it in a tunnel URL is a proxy's mount prefix. */
+const TUNNEL_ROUTE = "/v1/tunnel";
 const CONNECT_TIMEOUT_MS = 10_000;
 const TEXT_ENCODER = new TextEncoder();
 
@@ -43,13 +57,15 @@ export function tunnelFetch(
 	if (!tunnelZstdSupported()) return base;
 	const tunnelUrl = new URL(target.url);
 	const socketUrl = toWebSocketUrl(tunnelUrl.href);
+	// A `REQ` names its route as the server sees it, after a proxy in front strips the mount.
+	const mount = tunnelUrl.pathname.endsWith(TUNNEL_ROUTE) ? tunnelUrl.pathname.slice(0, -TUNNEL_ROUTE.length) : "";
 	const fetch: FetchImpl = async (input, init) => {
 		if (input instanceof Request || init?.method !== "POST" || (init !== undefined && "tls" in init)) {
 			return base(input, init);
 		}
 		const url = new URL(input);
 		const suffix =
-			url.origin === tunnelUrl.origin
+			url.origin === tunnelUrl.origin && url.pathname.startsWith(mount)
 				? TUNNELED_SUFFIXES.find(candidate => url.pathname.endsWith(candidate))
 				: undefined;
 		const rawBody = init.body;
@@ -79,7 +95,7 @@ export function tunnelFetch(
 			connectTimeoutMs: CONNECT_TIMEOUT_MS,
 		};
 		const response = await sessions.fetch(scope, {
-			path: url.pathname + url.search,
+			path: url.pathname.slice(mount.length) + url.search,
 			headers: turnHeaders,
 			body,
 			signal: init.signal ?? undefined,

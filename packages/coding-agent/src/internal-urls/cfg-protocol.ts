@@ -460,14 +460,18 @@ export class CfgProtocolHandler implements ProtocolHandler {
 		const finish = (
 			outcome: CfgWriteOutcome,
 			shadow?: { layer: SettingProvenance; scope: Settings },
-			diverted?: { preset: string; entries: true | string[] },
+			diverted?: { preset: string | undefined; entries: true | string[] },
 		): InternalWriteResult => {
 			const effective = shadow ? shown(leaf.get(shadow.scope)) : undefined;
 			const details: CfgWriteDetails = {
 				...request,
 				outcome,
 				...(effective !== undefined ? { effective } : {}),
-				...(diverted ? { presetEdit: diverted.preset } : {}),
+				...(diverted
+					? diverted.preset !== undefined
+						? { presetEdit: diverted.preset }
+						: { sessionEdit: true as const }
+					: {}),
 			};
 			const text = prompt
 				.render(cfgWriteResultTemplate, {
@@ -552,11 +556,11 @@ export class CfgProtocolHandler implements ProtocolHandler {
 		}
 		const persistent = host.persistentSettings;
 		// Judged before writing: the write itself may edit the preset it asks about.
-		const presetName = persistent.sessionModelPreset?.preset;
-		const entries = presetName === undefined ? [] : presetDiverted(leaf, persistent, patch);
+		const sessionPreset = persistent.sessionModelPreset;
+		const entries = sessionPreset === undefined ? [] : presetDiverted(leaf, persistent, patch);
 		const diverted =
-			presetName !== undefined && (entries === true || entries.length > 0)
-				? { preset: presetName, entries }
+			sessionPreset !== undefined && (entries === true || entries.length > 0)
+				? { preset: sessionPreset.preset, entries }
 				: undefined;
 		if (patch) {
 			// A patch keeps the global record's other entries. Entry by entry, so a model role the session's

@@ -3,6 +3,7 @@ import { stencilCloudTunnelUrl } from "@oh-my-pi/pi-catalog/wire/stencil-cloud";
 import { resolveExtraCa, withExtraCaInit } from "@oh-my-pi/pi-utils";
 import type * as CoworkFetchModule from "../providers/cowork-fetch";
 import { withInferenceUserAgent } from "../providers/inference-headers";
+import { piNativeTunnelUrl } from "../providers/pi-native-client";
 
 // Lazy loader: keeps cowork-fetch (node:https, internal:http, node:tls, node:zlib)
 // off CLI startup until an Anthropic Messages request actually runs.
@@ -33,6 +34,15 @@ function lazyTunnelFetch(direct: FetchImpl, target: TunnelFetchModule.TunnelFetc
 	return fetch;
 }
 
+/**
+ * The delta tunnel `model`'s inference POSTs may ride: the `omp auth-gateway` a pi-native provider
+ * streams through, or Stencil Cloud for a provider whose catalog rule marks one; else none.
+ */
+function deltaTunnelUrl(model: Model<Api>): string | undefined {
+	if (model.transport === "pi-native") return piNativeTunnelUrl(model);
+	return resolveCatalogPolicy(model).supportsDeltaTunnel === true ? stencilCloudTunnelUrl(model.baseUrl) : undefined;
+}
+
 /** Stamped on a fetch already built by {@link transportFetch}. */
 const TRANSPORT_FETCH = Symbol("omp.transportFetch");
 
@@ -50,8 +60,8 @@ type TransportFetch = FetchImpl & { [TRANSPORT_FETCH]?: true };
  * retries, before dispatch bookkeeping; a thrown refusal prevents that attempt.
  *
  * `deltaTunnel` (the request's `deltaTunnel` option, with its session id) sends
- * the provider's inference POSTs through its WebSocket delta tunnel when the
- * catalog marks one; without it no socket is ever opened.
+ * the provider's inference POSTs through its WebSocket delta tunnel when it has
+ * one ({@link deltaTunnelUrl}); without it no socket is ever opened.
  *
  * Idempotent: the built fetch is stamped and returned as-is on later passes.
  * `streamSimple` re-enters `stream`, and `streamSimpleRequest` re-enters itself
@@ -72,12 +82,10 @@ export function transportFetch(
 	const proxyUrl = getProxyForProvider(model.provider);
 	// Cowork uses node:https, which does not read the standard proxy variables.
 	const proxyFallback = direct === lazyCoworkFetch ? "standard" : undefined;
-	// Only Stencil Cloud's rule marks a tunnel, so its wire module names the route. The tunnel sits
-	// below the debug recorder: PI_REQ_DEBUG still sees whole requests and responses.
+	// The tunnel sits below the debug recorder: PI_REQ_DEBUG still sees whole requests and responses.
+	const tunnelUrl = deltaTunnel ? deltaTunnelUrl(model) : undefined;
 	const base =
-		deltaTunnel && resolveCatalogPolicy(model).supportsDeltaTunnel === true
-			? lazyTunnelFetch(direct, { url: stencilCloudTunnelUrl(model.baseUrl), sessionId: deltaTunnel.sessionId })
-			: direct;
+		deltaTunnel && tunnelUrl ? lazyTunnelFetch(direct, { url: tunnelUrl, sessionId: deltaTunnel.sessionId }) : direct;
 
 	const fetch: TransportFetch = async (input, init) => {
 		// A wrapper above the transport (body compression) can still be preparing
