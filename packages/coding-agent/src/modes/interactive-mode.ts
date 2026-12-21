@@ -329,6 +329,7 @@ import {
 	cfgComposerProviderIcon,
 	cfgComposerBar,
 	cfgDisplayAdvisorCollapsedLines,
+	cfgDisplayAutoCollapseToolActivity,
 	cfgDisplayCacheMissMarker,
 	cfgDisplayCollapseCompacted,
 	cfgDisplayPinnedAgents,
@@ -568,6 +569,7 @@ const cfgLiveUiSettings = combine({
 	"compaction.modelThresholds": cfgCompactionModelThresholds,
 	"compaction.modelThresholdsEnabled": cfgCompactionModelThresholdsEnabled,
 	"display.toolActivity": cfgDisplayToolActivity,
+	"display.autoCollapseToolActivity": cfgDisplayAutoCollapseToolActivity,
 	"display.shellVisualization": cfgDisplayShellVisualization,
 	"terminal.showImages": cfgTerminalShowImages,
 	"terminal.programStatus": cfgTerminalProgramStatus,
@@ -855,6 +857,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		shellVisualization: signal(true),
 		mcpMarkdown: signal(false),
 		readPreview: signal(true),
+		autoCollapseOlder: signal(false),
 		usageItems: signal<ReadonlySet<UsageItem>>(new Set(DEFAULT_USAGE_ITEMS)),
 		requestDelayMs: signal(cfgDisplayRequestStatusDelaySeconds.default * 1000),
 	};
@@ -867,6 +870,8 @@ export class InteractiveMode implements InteractiveModeContext {
 	}
 	set toolOutputExpanded(expanded: boolean) {
 		this.#display.toolOutputExpanded.set(expanded);
+		// Expanding opens every fold group's span too; folding back leaves the rows closed.
+		if (expanded) this.#presenter.expandFoldGroups();
 	}
 	get toolActivity(): ToolActivityMode {
 		return this.#display.toolActivity();
@@ -3850,6 +3855,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		display.shellVisualization.set(cfgDisplayShellVisualization.get(this.settings));
 		display.mcpMarkdown.set(cfgMcpRenderMarkdownResults.get(this.settings));
 		display.readPreview.set(cfgReadToolResultPreview.get(this.settings));
+		display.autoCollapseOlder.set(cfgDisplayAutoCollapseToolActivity.get(this.settings));
 		display.usageItems.set(usageItems(this.settings));
 		display.requestDelayMs.set(cfgDisplayRequestStatusDelaySeconds.get(this.settings) * 1000);
 		setMarkdownLook({
@@ -3925,6 +3931,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			any(
 				"terminal.showImages",
 				"display.shellVisualization",
+				"display.autoCollapseToolActivity",
 				"display.usage.enabled",
 				"display.usage.items",
 				"display.requestStatusDelaySeconds",
@@ -8344,6 +8351,10 @@ export class InteractiveMode implements InteractiveModeContext {
 
 	toggleToolOutputExpansion(): void {
 		this.#inputController.toggleToolOutputExpansion();
+	}
+
+	collapseOlderToolActivity(): number {
+		return this.#presenter.collapseOlder(true);
 	}
 
 	setToolsExpanded(expanded: boolean): void {
