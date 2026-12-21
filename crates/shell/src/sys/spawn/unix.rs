@@ -672,6 +672,9 @@ pub(super) fn spawn(
 		}
 		fds.push((fd, child_fd(shared, s, Dir::Probe, &mut pumps, &mut feeds)?));
 	}
+	// Reserve the program's layout first. The tracking socket can then use
+	// slots the lift freed instead of consuming one above the highest target.
+	lift(&mut fds)?;
 	// A setuid program would refuse (or escape) the filter: untracked. A
 	// failed setup only loses the tracking, never the spawn.
 	#[cfg(target_os = "linux")]
@@ -719,20 +722,15 @@ pub(super) fn spawn(
 		_ => None,
 	};
 	#[cfg(target_os = "linux")]
-	let (report, track) = match lift(&mut fds) {
-		Ok(()) => (report, track),
-		// The helper's extra targets can leave too few slots below RLIMIT_NOFILE.
-		// Sources already moved are still valid above the program's lower floor.
-		Err(_) if fds.len() > direct_len => {
-			fds.truncate(direct_len);
-			drop((report, track));
-			lift(&mut fds)?;
-			(None, None)
-		},
-		Err(error) => return Err(error),
+	let (report, track) = if fds.len() > direct_len && lift(&mut fds).is_err() {
+		// Sources moved before the helper ran out of slots still satisfy the
+		// program's lower floor. Only the helper's ends need to go.
+		fds.truncate(direct_len);
+		drop((report, track));
+		(None, None)
+	} else {
+		(report, track)
 	};
-	#[cfg(not(target_os = "linux"))]
-	lift(&mut fds)?;
 	let tracker = Tracker::new(pumps.iter().map(Pump::outputs).sum());
 	// Polled by the `ExtProc`; dropped (stopping every pump) on any failure
 	// below.
@@ -1041,6 +1039,15 @@ fn fork_exec(
 		.filter(|(t, _)| *t > 2)
 		.map(|(t, fd)| (*t, fd.as_raw_fd()))
 		.collect();
+	// The stdio copies, exec pipe and extra targets can fill the child's
+	// descriptor table. Once installed, an owned source can make room for
+	// the listener. Never close an inherited host handle.
+	let spare = seccomp.as_ref().and_then(|_| {
+		fds.iter().find_map(|(_, source)| match source {
+			Source::Owned(fd) => Some(fd.as_raw_fd()),
+			Source::Host(_) => None,
+		})
+	});
 	let closed = prog.closed.to_vec();
 	let ignore = ignored(prog.ign);
 	let mask = prog.umask as libc::mode_t;
@@ -1091,6 +1098,9 @@ fn fork_exec(
 			}
 			// Last: the filter must not see the setup above.
 			if let Some(setup) = &seccomp {
+				if let Some(fd) = spare {
+					libc::close(fd);
+				}
 				setup.install_in_child();
 			}
 			libc::execve(exec.path(), exec.argv.as_ptr().cast(), exec.env.ptrs.as_ptr().cast());

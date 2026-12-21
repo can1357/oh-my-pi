@@ -813,7 +813,7 @@ mod tests {
 		io::{self, Write as _},
 		iter, mem,
 		os::{
-			fd::{AsRawFd as _, OwnedFd},
+			fd::{AsFd as _, AsRawFd as _, OwnedFd},
 			unix::{ffi::OsStrExt as _, fs::PermissionsExt as _, process::CommandExt as _},
 		},
 		path::{Path, PathBuf},
@@ -830,17 +830,19 @@ mod tests {
 
 	use super::{
 		super::{
+			dup_from,
 			tests::{NEW, argv, pgid, spec, until, wait},
 			track,
 		},
 		ChildSetup, supported,
 	};
-	#[cfg(all(target_arch = "x86_64", target_env = "gnu"))]
-	use crate::{bash::Rlimit, sys::rlimit};
 	use crate::{
-		bash::{ChildRedir, ChildRedirs, EnvView, ExitStatus, ExtProc, OpenFlags, Signal, StdioSpec},
+		bash::{
+			ChildRedir, ChildRedirs, EnvView, ExitStatus, ExtProc, OpenFlags, OsHandle, Rlimit,
+			Signal, StdioSpec,
+		},
 		sys::{
-			StdFile,
+			StdFile, rlimit,
 			spawn::{NativeSpawner, SpawnChanges},
 		},
 	};
@@ -1170,16 +1172,70 @@ mod tests {
 		let Some(tracked) = Tracked::new(&[]) else {
 			return;
 		};
-		// The measuring pipe gets the target immediately above the extra fd.
-		let extra = socket_after(4) - 1;
+		// Keep every source above the pipe's target so lifting the program
+		// leaves the socket pair exactly at (extra, extra + 1).
+		let null = fs::File::options()
+			.read(true)
+			.write(true)
+			.open("/dev/null")
+			.unwrap();
+		let socket = socket_after(0);
+		let source = dup_from(null.as_fd(), socket + 1).unwrap();
+		let inherited = || StdioSpec::Inherit(OsHandle(source.as_raw_fd() as u64));
+		let extra = socket - 1;
 		let script = require_null(extra, "echo ok > out");
 		let argv = argv(&["/bin/sh", "-c", &script]);
 		let env = EnvView::default();
 		let mut spec = spec(&argv, &env, NEW);
 		spec.cwd = tracked.log.root.as_os_str().as_bytes().into();
-		spec.extra_fds.push((extra, StdioSpec::Null));
+		spec.stdio = [inherited(), inherited(), inherited()];
+		spec.extra_fds.push((extra, inherited()));
 		let mut child = NativeSpawner::default()
 			.spawn_measured_tracked(spec, Some(SpawnChanges::Shared(tracked.collector.clone())))
+			.unwrap();
+		assert_eq!(wait(&mut child), ExitStatus::Exited(0));
+		assert_eq!(tracked.changes(), [change("out", None, Some("ok\n"))]);
+	}
+
+	fn constrain_nofile() -> i32 {
+		let (soft, hard) = rlimit::get(Rlimit::Nofile).unwrap();
+		let limit =
+			libc::rlimit { rlim_cur: rlimit::to_raw(soft).min(64), rlim_max: rlimit::to_raw(hard) };
+		// SAFETY: only the isolated test process lowers its soft limit.
+		assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &raw const limit) }, 0);
+		i32::try_from(limit.rlim_cur).unwrap()
+	}
+
+	#[test]
+	fn a_socket_collision_does_not_take_the_last_program_slot() {
+		if !alone("a_socket_collision_does_not_take_the_last_program_slot") {
+			return;
+		}
+		let Some(tracked) = Tracked::new(&[]) else {
+			return;
+		};
+		// At a limit of 64, hold 0..49. Six null streams occupy 50..55.
+		// A socket pair made now would put its child end on target 57 and
+		// moving it to 58 would leave only five slots for six sources.
+		let limit = constrain_nofile();
+		let first = limit - 14;
+		let _held: Vec<_> = iter::repeat_with(|| fs::File::open("/dev/zero").unwrap())
+			.take_while(|file| file.as_raw_fd() < first)
+			.collect();
+		let extra = limit - 7;
+		assert_eq!(socket_after(6), extra);
+		let script = format!(
+			"for fd in 10 11 {extra}; do test /proc/$$/fd/$fd -ef /dev/null || exit 1; done; echo ok \
+			 > out"
+		);
+		let argv = argv(&["/bin/sh", "-c", &script]);
+		let env = EnvView::default();
+		let mut spec = spec(&argv, &env, NEW);
+		spec.cwd = tracked.log.root.as_os_str().as_bytes().into();
+		spec.umask ^= 0o002;
+		spec.extra_fds = [10, 11, extra].map(|fd| (fd, StdioSpec::Null)).into();
+		let mut child = NativeSpawner::default()
+			.spawn_tracked(spec, Some(SpawnChanges::Shared(tracked.collector.clone())))
 			.unwrap();
 		assert_eq!(wait(&mut child), ExitStatus::Exited(0));
 		assert_eq!(tracked.changes(), [change("out", None, Some("ok\n"))]);
@@ -1196,12 +1252,7 @@ mod tests {
 		};
 		// Leave five slots above the target. The program needs four, but
 		// neither helper can fit its own targets and sources there too.
-		let (soft, hard) = rlimit::get(Rlimit::Nofile).unwrap();
-		let limit =
-			libc::rlimit { rlim_cur: rlimit::to_raw(soft).min(64), rlim_max: rlimit::to_raw(hard) };
-		// SAFETY: only the isolated test process lowers its soft limit.
-		assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &raw const limit) }, 0);
-		let extra = i32::try_from(limit.rlim_cur).unwrap() - 6;
+		let extra = constrain_nofile() - 6;
 		let env = EnvView::default();
 		let spawner = NativeSpawner::default();
 		for (measured, name) in [(false, "plain"), (true, "measured")] {
@@ -1418,7 +1469,7 @@ mod tests {
 		let setup = Arc::new(ChildSetup::new().unwrap().0);
 		drop(track::Track::attach(&mut Vec::new(), &setup).unwrap());
 		drop(setup);
-		let extra = socket_after(4);
+		let extra = socket_after(0);
 		let script = require_null(extra, "echo one > one.txt");
 		let unrefuse = Unrefuse;
 		track::REFUSING.set(true);
@@ -1454,7 +1505,7 @@ mod tests {
 		let Some(tracked) = Tracked::new(&[]) else {
 			return;
 		};
-		let extra = socket_after(4);
+		let extra = socket_after(0);
 		let script = require_null(extra, "echo x > x.txt");
 		let argv = argv(&["/bin/sh", "-c", &script]);
 		let env = EnvView::default();
