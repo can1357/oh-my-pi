@@ -47,6 +47,9 @@
 
 - Images dropped to fit a provider's image count or size limit stay dropped for the rest of the session while that model's prompt cache stays warm, so pruning a result or removing an attachment no longer brings an old image back and rewrites the whole cached prompt.
 - Snapcompact no longer switches an already-sent tool result between frames and text when an earlier image is pruned or a new one arrives, so the provider prompt cache stays warm until the session rewrites its prefix anyway
+### Changed
+
+- Spotlight turned off by a missing or unpaid plan (HTTP 402) turns back on within a minute of the account subscribing, instead of after several hours
 
 ## [19.8.5] - 2026-12-20
 
