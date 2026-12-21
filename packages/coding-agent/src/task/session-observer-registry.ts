@@ -82,7 +82,7 @@ const STATUS_MAP: Record<string, ObservableSession["status"]> = {
 };
 
 /**
- * The progress a row keeps once its run has ended: a copy without the executor's `extractedToolData` (every `yield`
+ * The progress a row keeps once its run has ended or been dropped by a session reset: a copy without the executor's `extractedToolData` (every `yield`
  * payload and nested `task` result of the run), `currentToolArgs`, and `inflightTaskDetails`, the live snapshot of a
  * nested `task` call (its subagents' progress and results), which stays set when the call's end never reaches the
  * run monitor, as when a run's abort cleanup outruns its grace. No reader of an ended row shows any of them. It keeps
@@ -192,6 +192,11 @@ export class SessionObserverRegistry {
 
 	/** Clear all tracked sessions (e.g. on session switch). Keeps EventBus subscriptions and listeners. */
 	resetSessions(): void {
+		// A dropped row lets go of its run data, as an ended run's does: whatever still holds the row (a
+		// renderer's last input) must not keep the run's yield payloads and nested results alive.
+		for (const session of this.#sessions.values()) {
+			if (session.progress) session.progress = endedProgress(session.progress);
+		}
 		this.#sessions.clear();
 		this.#sortOrderById.clear();
 		this.#parentSortOrderById.clear();

@@ -1,13 +1,16 @@
 import type { MCPPromptArgument } from "./types";
 
+const ARGUMENT_NAME_RE = /^[A-Za-z_][A-Za-z0-9_-]*$/;
+
 /**
  * Build a `prompts/get` argument map from the tokens a user typed after a prompt command.
  *
- * A `key=value` token lands under its own name, as before. The remaining positional tokens fill the
- * prompt's declared arguments in declaration order, skipping any name a `key=value` token already
- * set, so a prompt that declares `arguments: [{ name: "path" }]` receives `/server:prompt src/app.ts`
- * as `{ path: "src/app.ts" }` instead of nothing. Positionals past the last free declared argument
- * are ignored, as they were before.
+ * A `key=value` token lands under its own name when `key` is a declared argument name or looks
+ * like a valid argument identifier (preserving unknown-name forwarding so typos such as
+ * `pth=src/app.ts` stay visible instead of silently filling a positional slot). Tokens containing
+ * `=` whose prefix cannot be an argument name (e.g. paths `/tmp/a=b/app` or URLs) fall through as
+ * positional values and fill declared arguments in declaration order, skipping any name already
+ * set. Positionals past the last free declared argument are ignored, as they were before.
  *
  * The map is accumulated on a null prototype: a declared argument named `toString`, `constructor` or
  * `__proto__` is a plain key, not an inherited property and not a prototype write.
@@ -16,18 +19,20 @@ export function mapPromptArguments(
 	declared: readonly MCPPromptArgument[] | undefined,
 	tokens: readonly string[],
 ): Record<string, string> {
+	const slots = (declared ?? []).map(argument => argument.name);
+	const declaredNames = new Set(slots);
 	const named: Record<string, string> = Object.create(null);
 	const positional: string[] = [];
 	for (const token of tokens) {
 		const eqIdx = token.indexOf("=");
-		if (eqIdx > 0) {
-			named[token.slice(0, eqIdx)] = token.slice(eqIdx + 1);
+		const key = eqIdx > 0 ? token.slice(0, eqIdx) : undefined;
+		if (key !== undefined && (declaredNames.has(key) || ARGUMENT_NAME_RE.test(key))) {
+			named[key] = token.slice(eqIdx + 1);
 		} else if (token) {
 			positional.push(token);
 		}
 	}
 
-	const slots = (declared ?? []).map(argument => argument.name);
 	let slot = 0;
 	for (const value of positional) {
 		let name = slots[slot];
@@ -40,4 +45,15 @@ export function mapPromptArguments(
 		slot += 1;
 	}
 	return { ...named };
+}
+
+/** Declared required arguments that `args` does not supply with a non-empty value. */
+export function missingRequiredPromptArguments(
+	declared: readonly MCPPromptArgument[] | undefined,
+	args: Record<string, string>,
+): string[] {
+	if (!declared) return [];
+	return declared
+		.filter(argument => argument.required && !(Object.hasOwn(args, argument.name) && args[argument.name].length > 0))
+		.map(argument => argument.name);
 }

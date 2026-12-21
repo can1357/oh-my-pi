@@ -962,6 +962,254 @@ describe("spotlight shaping", () => {
 		expect((await run("git diff master -- quickjs.c", diff(500))).text).not.toBe(diff(500));
 	});
 
+	it("traces capped output even when a NumPy scalar in the omitted text was shortened", async () => {
+		const lines = rows(6).map(row => `${row}${"1.2, ".repeat(100)}np.float64(3.4)`);
+		const out = await shape(bash("python simulation.py", lines.join("\n")));
+		expect(out.text).not.toContain("np.float64");
+		expect(out.lines?.map.slice(0, lines.length)).toEqual([1, 2, 3, 4, 5, 6]);
+	});
+
+	it("keeps a cut diff's selected changes under their own file, including both paths of a rename", async () => {
+		const changes = rows(90);
+		const lines = ["cache", "queue", "worker"].flatMap(name => {
+			const old = name === "queue" ? "jobs" : name;
+			return [
+				`diff --git a/${old}.ts b/${name}.ts`,
+				...(old === name ? [] : ["similarity index 80%", "rename from jobs.ts", "rename to queue.ts"]),
+				"index 1234567..abcdef0 100644",
+				`--- a/${old}.ts`,
+				`+++ b/${name}.ts`,
+				"@@ -1 +1,91 @@",
+				"", // Blank context with diff.suppressBlankEmpty.
+				...changes.map(row => `+${name} ${row}`),
+			];
+		});
+		const hot = `+queue ${changes[45]}`;
+		const out = await shape(bash("git diff", lines.join("\n")), { rank: item => (item === hot ? 1 : 0.1) });
+		const trace = traceOf(out, lines);
+		expect(trace.pairs).toEqual(hiddenRuns(trace.kept));
+		expect(out.text.length).toBeLessThan(3_200);
+		expect(out.text).toContain(hot);
+		expect(out.text).toContain("rename from jobs.ts\nrename to queue.ts");
+		expect(out.text).toContain("--- a/jobs.ts\n+++ b/queue.ts");
+		let file = "";
+		for (const line of out.text.split("\n")) {
+			if (line.startsWith("diff --git ")) file = line;
+			const row = /^\+(\w+) row /.exec(line);
+			if (row) expect(file).toEndWith(` b/${row[1]}.ts`);
+		}
+	});
+
+	it("keeps shortened bash lines under the label printed above their section", async () => {
+		const lines = ["cache", "queue", "worker"].flatMap(name => [
+			`==> config/${name}.yaml <==`,
+			...Array.from({ length: 90 }, (_, i) => `${name}: ${"x".repeat(i + 1)}`),
+		]);
+		const hot = lines[140];
+		const out = await shape(bash("./print-config", lines.join("\n")), {
+			rank: item => (item === hot ? 1 : item.startsWith("==") ? 0 : 0.1),
+		});
+		expect(out.text.length).toBeLessThan(3_200);
+		expect(out.text).toContain(hot);
+		let section = "";
+		for (const line of out.text.split("\n")) {
+			if (line.startsWith("==> ")) section = line;
+			const row = /^(\w+): /.exec(line);
+			if (row) expect(section).toBe(`==> config/${row[1]}.yaml <==`);
+		}
+	});
+
+	it("leaves room for the line the call asks for when long section labels fill the window's frame", async () => {
+		const wide = (name: string) => name.padEnd(399, "x");
+		const words = (name: string) => Array.from({ length: 40 }, (_, i) => `${name} ${"x".repeat(i + 60)}`);
+		const last = wide("done ");
+		const lines = [
+			...[1, 2, 3].map(i => wide(`start ${i} `)),
+			wide("== config "),
+			...words("config"),
+			"retryBackoff: 30",
+			...words("config"),
+			wide("== tests "),
+			...words("tests"),
+			...[1, 2, 3].map(i => wide(`test ${i} `)),
+			last,
+		];
+		const ctx = context({ intent: "Find retryBackoff" });
+		const out = await shape(bash("./report", lines.join("\n")), { ctx, rank: 0.1 });
+		expect(out.lines?.rank?.used).toBeLessThanOrEqual(out.lines?.rank?.budget ?? 0);
+		expect(out.text.split(wide("== config "))[1]).toContain("\nretryBackoff: 30\n");
+		expect(out.text.split(wide("== tests "))[1]).toContain(last);
+	});
+
+	it("does not show a git log's last commit under the label of the section before the log", async () => {
+		const words = (name: string) => Array.from({ length: 90 }, (_, i) => `${name} ${"x".repeat(i + 1)}`);
+		const commits = Array.from({ length: 8 }, (_, i) => [
+			`commit ${String(i).repeat(40)}`,
+			"Author: Ada <ada@example.com>",
+			"",
+			`    fix: change ${i}`,
+			"",
+		]).flat();
+		const lines = ["== status", ...words("status"), "== log", ...commits, "== tests", ...words("tests")];
+		const out = await shape(bash("./report", lines.join("\n")), {
+			rank: item => (/^(?:status|tests) x{40,60}$/.test(item) ? 1 : 0),
+		});
+		expect(out.text).toContain(`tests ${"x".repeat(50)}`);
+		const [status] = out.text.split(/^== (?:log|tests)$/m);
+		expect(status).toContain(`status ${"x".repeat(50)}`);
+		expect(status).not.toContain("commit ");
+	});
+
+	it("keeps labels above the passages of several printed source files", async () => {
+		await using temp = await TempDir.create("spotlight-labels");
+		const names = ["cache", "queue", "worker"];
+		const parts: string[] = [];
+		for (const name of names) {
+			const steps = Array.from({ length: 60 }, (_, f) => {
+				const body = Array.from({ length: 12 }, (_, i) => `\tconst ${name}_${f}_${i} = input * ${i};`);
+				return [`export function ${name}_${f}(input: number): number {`, ...body, "\treturn input;", "}"].join(
+					"\n",
+				);
+			});
+			await Bun.write(temp.join(`${name}.ts`), steps.join("\n"));
+			parts.push(`== ${name}`, ...steps);
+		}
+		const command = names.map(name => `echo "== ${name}"; cat ${name}.ts`).join("; ");
+		const out = await shape(
+			{ ...bash(command, parts.join("\n")), cwd: temp.path() },
+			{ rank: item => (/_[159]_7 /.test(item) ? 1 : item.startsWith("==") ? 0 : 0.2) },
+		);
+		expect(out.steps).toEqual(["outline", "window"]);
+		let section = "";
+		for (const line of out.text.split("\n")) {
+			if (line.startsWith("== ")) section = line;
+			const row = /\b(cache|queue|worker)_\d/.exec(line);
+			if (row) expect(section).toBe(`== ${row[1]}`);
+		}
+		expect(out.text).toContain("queue_5_7");
+	});
+
+	it("shows an already-seen section label again over a new line in that section", async () => {
+		const state = newShapeState();
+		const print = (last: string) =>
+			["cache", "queue"].flatMap(name => [`== ${name}`, ...rows(12).map(row => `${name} ${row}`)]).join("\n") + last;
+		await shape(bash("./status", print("")), { state });
+		const out = await shape(bash("./status", print("\nqueue is now draining")), { state });
+		expect(out.text).toContain("↺");
+		expect(out.text.split("== queue\n")[1]).toContain("queue is now draining");
+	});
+
+	it("keeps ordinary index rows after a mode change out of the Git header", async () => {
+		const lines = [
+			"diff --git a/run b/run",
+			"old mode 100644",
+			"new mode 100755",
+			...rows(300).map(row => `index ${row}`),
+		];
+		const out = await shape(bash("git diff; cat report", lines.join("\n")), { rank: 0.1 });
+		expect(out.text).toContain("new mode 100755");
+		expect(out.text).toContain(lines.at(-1)!);
+	});
+
+	it("shows a selected rename with both paths even in a patch without hunks", async () => {
+		const lines = rows(150).flatMap((_, i) => [
+			`diff --git a/old${i} b/new${i}`,
+			"similarity index 100%",
+			`rename from old${i}`,
+			`rename to new${i}`,
+		]);
+		const out = await shape(bash("git diff", lines.join("\n")), {
+			rank: line => (line === "rename to new75" ? 1 : 0.1),
+		});
+		expect(out.text).toContain(
+			"diff --git a/old75 b/new75\nsimilarity index 100%\nrename from old75\nrename to new75",
+		);
+	});
+
+	it("keeps a selected binary patch payload under its own file header", async () => {
+		const lines = rows(100).flatMap((_, i) => [
+			`diff --git a/${i}.dat b/${i}.dat`,
+			"index 1111111..2222222 100644",
+			"GIT binary patch",
+			"literal 6",
+			"Fkcm1(_>BMn",
+			"",
+			"delta 5",
+			`Fkcm1(_${String(i).padStart(4, "0")}`,
+			"",
+		]);
+		const hot = "Fkcm1(_0050";
+		const out = await shape(bash("git diff --binary", lines.join("\n")), { rank: item => (item === hot ? 1 : 0.1) });
+		expect(out.text).toContain(hot);
+		const file = out.text.split(hot)[0].split("diff --git ").at(-1);
+		expect(file).toStartWith("a/50.dat b/50.dat\n");
+		expect(file).toContain("GIT binary patch");
+	});
+
+	it("reserves the following command's output before fitting complete rename headers", async () => {
+		const patch = (path: string) => [
+			`diff --git a/${path}old b/${path}new`,
+			"similarity index 80%",
+			`rename from ${path}old`,
+			`rename to ${path}new`,
+			`--- a/${path}old`,
+			`+++ b/${path}new`,
+			"@@ -0,0 +1,300 @@",
+			...rows(300).map(row => `+${row.slice(0, 48)}`),
+		];
+		const first = patch("nested/".repeat(60));
+		for (const [path, status] of [
+			["second/".repeat(60), " M unrelated.ts"],
+			["second/".repeat(30) + "x/", "STATUS: clean"],
+		]) {
+			const lines = [...first, ...patch(path), status];
+			const out = await shape(bash("git diff; git status --short", lines.join("\n")), { rank: 0.1 });
+			expect(out.text).toContain(status);
+			expect(out.text).toMatch(/^rename from nested\/.*\/old$/m);
+			expect(out.text).toMatch(/^rename to nested\/.*\/new$/m);
+			expect(out.lines?.map.slice(0, 6)).toEqual([1, 2, 3, 4, 5, 6]);
+			const rank = out.lines?.rank;
+			if (!rank) throw new Error("expected a windowed diff");
+			expect(rank.used).toBeLessThanOrEqual(rank.budget ?? 0);
+		}
+	});
+
+	it("shows the directory that changed when a long rename keeps the same basename", async () => {
+		const path = (dir: string) => `packages/${"shared/".repeat(40)}${dir}/${"implementation/".repeat(28)}queue.ts`;
+		const from = path("old-module");
+		const to = path("new-module");
+		const lines = [
+			`diff --git a/${from} b/${to}`,
+			"similarity index 99%",
+			`rename from ${from}`,
+			`rename to ${to}`,
+			`--- a/${from}`,
+			`+++ b/${to}`,
+			"@@ -1,300 +1,300 @@",
+			...rows(299).map(row => ` ${row}`),
+			"-return base;",
+			"+return delay;",
+		];
+		const out = await shape(bash("git diff -M", lines.join("\n")));
+		expect(out.text).toContain("+return delay;");
+		expect(out.text).toMatch(/^rename from .*old-module.*\/queue\.ts$/m);
+		expect(out.text).toMatch(/^rename to .*new-module.*\/queue\.ts$/m);
+		expect(out.lines?.map.slice(2, 4)).toEqual([3, 4]);
+	});
+
+	it("keeps a previously seen file header above a new change while collapsing the repeated hunk", async () => {
+		const header = ["diff --git a/queue.ts b/queue.ts", "--- a/queue.ts", "+++ b/queue.ts"];
+		const first = [...header, "@@ -1,0 +2,40 @@", ...rows(40).map(row => `+${row}`)];
+		const state = await sawDryRun(first);
+		const change = "+  return Math.min(base, remaining);";
+		const lines = [...first, "@@ -71 +111 @@", "-  return base;", change];
+		const out = await shape(bash("git diff", lines.join("\n")), { state });
+
+		expect(out.text).toContain(header.join("\n"));
+		expect(out.text).toContain(change);
+		expect(traceOf(out, lines).pairs).toEqual([[header.length + 1, first.length]]);
+	});
+
 	it("shows the signature above a C function's lone opening brace when a cut keeps the brace", async () => {
 		const lines: string[] = [];
 		for (let k = 0; k < 120; k++) {
@@ -1158,6 +1406,24 @@ describe("spotlight shaping", () => {
 		const hidden = (store.saved.get(url) ?? "").split("\n").slice(Number(a) - 1, Number(b));
 		expect(hidden).toHaveLength(Number(count));
 		expect(hidden.every(l => l.endsWith(" PASSED"))).toBe(true);
+	});
+
+	it("keeps tsc errors and Bun's counts when a compound run buries them in passing output", async () => {
+		const progress = Array.from({ length: 25 }, (_, i) => `(pass) checks package ${i}`);
+		const log = [
+			...progress,
+			"src/api.ts(4,3): error TS2304: Cannot find name 'fetchUser'.",
+			...progress,
+			" 47 pass",
+			" 1 skip",
+			" 2 fail",
+			"Ran 50 tests across 7 files.",
+			...progress,
+			"[exit code 0]",
+		].join("\n");
+		const { text } = await shape(bash("bunx tsc --noEmit; bun test; bun test packages/extra", log));
+		expect(text).toContain("src/api.ts(4,3): error TS2304");
+		expect(text).toContain(" 47 pass\n 1 skip\n 2 fail\nRan 50 tests");
 	});
 
 	it("compacts a JSON dump to a table and cuts it, hidden rows readable from the saved view", async () => {

@@ -20,6 +20,10 @@ type DeltaEvent = Extract<AssistantMessageEvent, { delta: string }>;
 
 const projectedStreams = new WeakSet<AssistantMessageEventStream>();
 
+// Each partial revisits completed blocks. Remember only the absence of readable details,
+// never a redaction decision: later events can reveal new secrets or replace a signature.
+const signaturesWithoutDetails = new WeakMap<Extract<Block, { type: "thinking" }>, string>();
+
 /**
  * Source growth that advances a streaming block's cut: at least this many
  * characters and a 64th of the block so far, so re-redacting the growing
@@ -141,6 +145,7 @@ class StreamProjector {
 	readonly #complete = new Map<number, Block>();
 	readonly #pending = new Map<number, DeltaEvent["type"]>();
 	readonly #live = new Map<number, LiveBlock>();
+	readonly #normalize: (text: string) => string;
 	readonly #redact: (text: string) => string;
 	#lastIndex = -1;
 
@@ -149,8 +154,17 @@ class StreamProjector {
 		readonly out: AssistantMessageEventStream,
 		readonly canonicalize?: (text: string) => string,
 	) {
-		const normalize = canonicalize ?? ((text: string) => canonicalizeSecretWireReferences(obfuscator, text));
-		this.#redact = text => obfuscator.obfuscate(normalize(text));
+		this.#normalize = canonicalize ?? (text => canonicalizeSecretWireReferences(obfuscator, text));
+		this.#redact = text => obfuscator.obfuscate(this.#normalize(text));
+	}
+
+	/**
+	 * What a redacted block's deltas spell out. A thinking signature arrives after
+	 * the text, so thinking deltas always spell secret aliases canonically, even
+	 * where the signed block keeps them as received.
+	 */
+	#deltaText(block: Block | undefined): string | undefined {
+		return block?.type === "thinking" ? this.#normalize(block.thinking) : deltaSource(block);
 	}
 
 	push(event: Extract<AssistantMessageEvent, { partial: AssistantMessage }>): void {
@@ -247,7 +261,7 @@ class StreamProjector {
 		if (settled === undefined) return;
 		live.block = settled.block;
 		const partial = this.#partial(message);
-		const shown = settled.json ?? deltaSource(partial.content[index]);
+		const shown = settled.json ?? this.#deltaText(partial.content[index]);
 		if (shown === undefined || !shown.startsWith(live.sent)) {
 			live.held = true;
 			return;
@@ -403,7 +417,7 @@ class StreamProjector {
 	): void {
 		const block = partial.content[contentIndex];
 		if (block?.type === "toolCall" && !complete) return;
-		const shown = deltaSource(block);
+		const shown = this.#deltaText(block);
 		if (shown !== undefined && shown.length > sent.length && shown.startsWith(sent)) {
 			this.#send(type, contentIndex, partial, shown, sent);
 		}
@@ -546,9 +560,10 @@ export function maskAssistantMessage(
 	if (!Array.isArray(raw.content)) raw = { ...raw, content: [] };
 	return obfuscator.batch(() => {
 		const normalize = canonicalize ?? ((text: string) => canonicalizeSecretWireReferences(obfuscator, text));
-		const content = transformAssistantReplayText(raw.content, normalize);
+		const content = transformAssistantReplayText(raw.content, normalize, { keepSignedThinking: true });
 		const canonical = transformNativeReplayText(content === raw.content ? raw : { ...raw, content }, normalize);
 		const message = obfuscateMessages(obfuscator, [canonical])[0] as AssistantMessage;
+		const mask = (text: string): string => obfuscator.obfuscate(text);
 		const redact = (text: string): string => obfuscator.obfuscate(normalize(text));
 		const redactData = <T>(value: T): T => mapJsonStrings(value as JsonValue, redact) as T;
 		let result = message;
@@ -557,12 +572,19 @@ export function maskAssistantMessage(
 			let projected = block;
 			switch (block.type) {
 				case "thinking": {
-					const envelope = parseReasoningDetailsSignature(block.thinkingSignature);
+					const signature = block.thinkingSignature;
+					if (!signature || signaturesWithoutDetails.get(block) === signature) break;
+					const envelope = parseReasoningDetailsSignature(signature);
+					if (!envelope?.reasoningDetails) {
+						signaturesWithoutDetails.set(block, signature);
+						break;
+					}
+					// Signed bytes: an alias in them is already redacted, so only a real secret voids the envelope.
 					if (
-						envelope?.reasoningDetails?.some(detail =>
+						envelope.reasoningDetails.some(detail =>
 							detail.type === "reasoning.text"
-								? maskTextFields(detail, ["text"], redact) !== detail
-								: detail.type === "reasoning.summary" && maskTextFields(detail, ["summary"], redact) !== detail,
+								? maskTextFields(detail, ["text"], mask) !== detail
+								: detail.type === "reasoning.summary" && maskTextFields(detail, ["summary"], mask) !== detail,
 						)
 					) {
 						projected = { ...block, thinkingSignature: envelope.field };

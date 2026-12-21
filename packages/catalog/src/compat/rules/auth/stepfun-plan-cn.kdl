@@ -1,0 +1,10 @@
+auth "stepfun-plan-cn" {
+	name "StepFun Step Plan (China)"
+	logo "stepfun"
+	login "api-key" {
+		auth-url "https://platform.stepfun.com/interface-key"
+		instructions "Subscribe to Step Plan on platform.stepfun.com, then copy your China API key from the Open Platform"
+		prompt "Paste your StepFun Step Plan China API key" placeholder="..."
+		validate "models-endpoint" label="StepFun Step Plan (China)" url="https://api.stepfun.com/step_plan/v1/models" optional=#true
+	}
+}
