@@ -772,7 +772,17 @@ await Promise.withResolvers().promise;`;
 			await open({ name: secondTab, url: `${server.url.href}?tab=second`, downloads: second });
 			gateOpened.resolve();
 			await firstDownload;
-			expect(await fs.readdir(second)).toEqual([]);
+			// Google Chrome also saves models it downloads for itself into the download folder for a while, under GUID
+			// names, so the folder need not be empty: none of its files may be the first tab's. One Chrome moved away
+			// in between reads as empty.
+			const firstContent = "tab first, download 1\n";
+			const strays: string[] = [];
+			for (const name of await fs.readdir(second)) {
+				const file = Bun.file(path.join(second, name));
+				if (file.size !== firstContent.length) continue;
+				if ((await file.text().catch(() => "")) === firstContent) strays.push(name);
+			}
+			expect(strays).toEqual([]);
 
 			await expectSaved(secondTab, second, "tab second, download 2\n");
 			await invoke({ action: "close", name: secondTab });
