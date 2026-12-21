@@ -12,6 +12,7 @@ import {
 } from "@oh-my-pi/pi-tui";
 import { bubblePaste, pathTo } from "@oh-my-pi/pi-tui/dispatch";
 import { decodeInput } from "@oh-my-pi/pi-tui/driver/input/decoder";
+import { keepNativeFocusOn } from "@oh-my-pi/pi-tui/native/reconcile";
 import { widgetContext, widgetFor } from "@oh-my-pi/pi-tui/term/widgets";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { errorMessage, logger } from "@oh-my-pi/pi-utils";
@@ -1772,8 +1773,11 @@ export class ExtensionUiController {
 				const native = this.ctx.shell.native();
 				let node: UiNode | undefined;
 				handle = this.ctx.shell.overlays.show(() => extensionOverlay((node = view()), fullscreen, native), {
-					// A view that is its own sheet takes the keys on the screen inside it.
-					focus: root => (node && node !== root ? node : (root.children()[0] ?? root)),
+					focus: root => {
+						// A view that is its own sheet takes the keys on the screen inside it.
+						const target = node && node !== root ? node : (root.children()[0] ?? root);
+						return native ? keepNativeFocusOn(target) : target;
+					},
 					blockUnderlyingFocus: fullscreen && !native,
 					mouse: options.mouse,
 				});

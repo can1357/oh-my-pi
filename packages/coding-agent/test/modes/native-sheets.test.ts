@@ -5,7 +5,16 @@ import type { ExtensionCustomFactory } from "@oh-my-pi/pi-coding-agent/extensibi
 import { resolveLocalUrlToPath } from "@oh-my-pi/pi-coding-agent/internal-urls";
 import { executeBuiltinSlashCommand } from "@oh-my-pi/pi-coding-agent/slash-commands/builtin-registry";
 import type { SpotlightDetails, SpotlightOriginal } from "@oh-my-pi/pi-coding-agent/tools/details/spotlight";
-import { createRoot, effect, type JSXNode, nativeRendering, signal } from "@oh-my-pi/pi-tui";
+import {
+	createRoot,
+	effect,
+	type JSXNode,
+	type KeyEvent,
+	nativeRendering,
+	signal,
+	type TextEdit,
+} from "@oh-my-pi/pi-tui";
+import { jsx } from "@oh-my-pi/pi-tui/jsx-runtime";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { withTimeout } from "@oh-my-pi/pi-utils";
 import { createDashboardController } from "../../src/autoresearch/dashboard";
@@ -363,6 +372,41 @@ describe("sheets Tern draws", () => {
 		finish?.();
 		await shown;
 		closed();
+	});
+
+	it("lets clicking a nested extension search field take focus from the sheet shortcuts", async () => {
+		await using ui = await nativeShell(mode.shell);
+		const query = signal("");
+		const shortcut = vi.fn();
+		await openCustom(() =>
+			jsx("col", {
+				onKey: (key: KeyEvent) => {
+					if (key.text !== "A" || mode.shell.focused()?.kind === "input") return false;
+					shortcut();
+					return true;
+				},
+				children: jsx("row", {
+					children: jsx("input", {
+						key: "search",
+						text: query,
+						onEdit: ({ from, to, text }: TextEdit) =>
+							query.update(value => value.slice(0, from) + text + value.slice(to)),
+					}),
+				}),
+			}),
+		);
+
+		const field = ui.node("input", "search");
+		const initialFocus = ui.surface().focus;
+		ui.type("A");
+		// Tern only emits a focus event on a pointer click if its focused node changes.
+		if (initialFocus !== field.id) ui.send({ ev: "focus", sf: ui.sf, id: field.id });
+		ui.type("ADR-0001");
+
+		expect(ui.node("input", "search").p.text).toBe("ADR-0001");
+		expect(shortcut).toHaveBeenCalledTimes(1);
+		expect(initialFocus).toBeNull();
+		expect(ui.surface().focus).toBe(field.id);
 	});
 
 	it("opens a fullscreen extension overlay as a page of its own", async () => {

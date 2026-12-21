@@ -7,6 +7,10 @@
 - Native view: `md` nodes carry the routed link schemes as `links`, and Tern's `link` action on one arrives as a `select` of the href, as the terminal painter sends it ([#23683](https://github.com/can1357/oh-my-pi/pull/23683) by [@materemias](https://github.com/materemias))
 - Added `holdFirstFrame` to `startHost` and `Host.releaseFirstFrame()`: a native surface opens at once but sends its document only once the app releases it (at most 10 s later), so Tern keeps showing what it shows until the document is whole.
 
+### Fixed
+
+- Tern no longer shows a caret in an extension sheet’s text field while the sheet owns the keys. Clicking the field takes keyboard focus ([#23804](https://github.com/can1357/oh-my-pi/issues/23804)).
+
 ## [19.8.5] - 2026-12-20
 
 ### Changed

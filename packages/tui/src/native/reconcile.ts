@@ -325,13 +325,19 @@ export const NARROW_SHEET_COLS = 100;
 /** The share of the viewport's rows a sheet's content must reach to fill a narrow pane. */
 const SHEET_FILL_FRACTION = 0.5;
 
-/**
- * The first `editor`/`input` at or under `node`: the terminal's keyboard focus is a text field's
- * (it edits and selects there natively); any other focused node keeps the keys in the program.
- */
+const exactFocus = new WeakSet<UiNode>();
+
+/** When `node` owns the keys, don't show native focus on a text field under it. */
+export function keepNativeFocusOn(node: UiNode): UiNode {
+	exactFocus.add(node);
+	return node;
+}
+
+/** Find the text field whose caret represents the program's focus. */
 function firstField(node: UiNode, depth: number): UiNode | undefined {
 	if (node.kind === "editor" || node.kind === "input") return node;
-	if (depth > 64) return undefined;
+	// Built-in views that delegate text editing may keep keyboard focus on a container.
+	if (depth > 64 || (depth === 0 && exactFocus.has(node))) return undefined;
 	for (const child of node.children()) {
 		const found = firstField(child, depth + 1);
 		if (found) return found;
