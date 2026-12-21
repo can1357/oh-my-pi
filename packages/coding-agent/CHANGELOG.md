@@ -23,6 +23,7 @@
 
 ### Fixed
 
+- Pressing F5 after a failed session switch retries the failed turn instead of restarting a request that is no longer running ([#22228](https://github.com/can1357/oh-my-pi/pull/22228) by [@sjawhar](https://github.com/sjawhar))
 - Closing a session while a retry is switching back to the primary model no longer waits five seconds, and no longer switches the model afterwards ([#22228](https://github.com/can1357/oh-my-pi/pull/22228) by [@sjawhar](https://github.com/sjawhar))
 - Late diagnostics and advisor notes no longer disappear when they arrive while the agent is busy ([#22228](https://github.com/can1357/oh-my-pi/pull/22228) by [@sjawhar](https://github.com/sjawhar))
 - Removing, editing or moving a queued message while an earlier queued message is on its way to the model no longer records that earlier message as sent when the turn is then interrupted; it goes back to the queue and is sent once later ([#22228](https://github.com/can1357/oh-my-pi/pull/22228) by [@sjawhar](https://github.com/sjawhar))

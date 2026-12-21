@@ -32,6 +32,7 @@ import type { LoadedCustomCommand } from "@oh-my-pi/pi-coding-agent/extensibilit
 import type { CustomTool } from "@oh-my-pi/pi-coding-agent/extensibility/custom-tools/types";
 import type { ExtensionFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import { MEMORY_RECALL_CHANGES_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/memory-backend/recall-entry";
+import { InputController } from "@oh-my-pi/pi-coding-agent/modes/controllers/input-controller";
 import { InteractiveMode } from "@oh-my-pi/pi-coding-agent/modes/interactive-mode";
 import { ULTRATHINK_NOTICE } from "@oh-my-pi/pi-coding-agent/modes/magic-keywords";
 import { initializeExtensions } from "@oh-my-pi/pi-coding-agent/modes/runtime-init";
@@ -63,6 +64,7 @@ import { initTheme } from "@oh-my-pi/pi-coding-agent/ui/theme/service";
 import * as imageLoading from "@oh-my-pi/pi-coding-agent/utils/image-loading";
 import { tagImageAttachmentSource } from "@oh-my-pi/pi-coding-agent/utils/image-source";
 import { getPreservedArchive } from "@oh-my-pi/snapcompact";
+import { createInteractiveModeContext } from "./helpers/interactive-mode-context";
 import { createModeTerminal } from "./helpers/mode-terminal";
 import { hold, requestsCarrying } from "./helpers/queued-message-fixtures";
 import { turn as fallbackTurn, MINI, SONNET, sel, useRetryFallbackHarness } from "./helpers/retry-fallback-harness";
@@ -3722,6 +3724,100 @@ describe("request settlement and provider history", () => {
 		);
 		expect(behind(sent[0], lead, kept)).toEqual({ counts: [1, ...kept.map(() => 1)], behind: true });
 		expectCarriesNone(sent, row.restored ? [] : [...held.filter(value => value !== MCP_MARKER), EXPLICIT]);
+	});
+
+	const STOPPED_PROMPT = "Prompt the person typed whose request was stopped while it waited for its provider";
+	const CAPPED_FOLLOW_UP = "Follow-up the person typed after that prompt was stopped";
+	/** Ends the person's request that waits for its provider: an abort, or a failed switch that aborts it disconnected. */
+	const STOPS: Array<{ name: string; stop: (s: AgentSession) => Promise<unknown> }> = [
+		{ name: "an abort", stop: s => s.abort() },
+		{
+			name: "a session switch that fails",
+			stop: async s => expect(await s.switchSession(await foreignSessionFile())).toBe(false),
+		},
+	];
+
+	// Failure mode: a refusal of a later run holds the person's prompt that a failed session switch stopped, though no
+	// request of that run carried it, so the next automatic request leaves it out of the history it sends.
+	it.each([...STOPS.map(row => ({ ...row, capped: true })), { ...STOPS[1], capped: false }])(
+		"sends a prompt $name stopped in the next automatic request after a later follow-up's run (capped: $capped)",
+		async row => {
+			const written = Promise.withResolvers<void>();
+			const h = startSession([streamUntilAborted(written, false), answer], {
+				sessionManager: "persisted",
+				settings: { "session.maxCost": 1 },
+			});
+			const running = h.s.prompt(STOPPED_PROMPT, PERSON).catch(() => undefined);
+			await written.promise;
+			await row.stop(h.s);
+			await running;
+			await h.s.waitForIdle();
+			if (row.capped) h.s.costGate.record(1.2);
+			await h.s.followUp(CAPPED_FOLLOW_UP, undefined, PERSON);
+			await h.s.waitForIdle();
+			expect(h.s.costCapRefusal !== undefined).toBe(row.capped);
+			cfgSessionMaxCost.override(h.s.settings, 100);
+
+			const peer = await peerRun(h, "peer-after-the-follow-up");
+			expect([STOPPED_PROMPT, CAPPED_FOLLOW_UP].map(value => occurrences(peer[0], value))).toEqual([
+				1,
+				row.capped ? 0 : 1,
+			]);
+			await explicit(h.s, NEXT);
+			expect(behind(h.provider.requests.at(-1), NEXT, [CAPPED_FOLLOW_UP])).toEqual({
+				counts: [1, 1],
+				behind: row.capped,
+			});
+		},
+	);
+
+	// Failure mode: the authority of the person's request that a failed session switch stopped outlives its run, so a
+	// prompt sent straight through the agent reaches the provider while the refusal's hold stands.
+	it.each(STOPS)(
+		"holds a prompt sent straight through the agent after $name stopped the person's request",
+		async row => {
+			const written = Promise.withResolvers<void>();
+			const h = startSession([refuse, streamUntilAborted(written, false), answer], { sessionManager: "persisted" });
+			await refusedRun(h);
+			const running = h.s.prompt(NEXT, PERSON).catch(() => undefined);
+			await written.promise;
+			await row.stop(h.s);
+			await running;
+			await h.s.waitForIdle();
+			const from = h.provider.requests.length;
+
+			await h.agent.prompt({ role: "user", content: AGENT_PROMPT, timestamp: Date.now() }).catch(() => undefined);
+			await h.s.waitForIdle();
+
+			expect(h.provider.requests).toHaveLength(from);
+		},
+	);
+
+	// Failure mode: F5 after a failed session switch restarts the connection line's trace of the request the switch
+	// stopped, which no longer runs, instead of retrying the turn it cut off, so nothing is sent again.
+	it.each(STOPS)("retries the turn on F5 after $name stopped its request", async row => {
+		const written = Promise.withResolvers<void>();
+		// Each request opens the connection line's trace, as the session's own stream function does.
+		const traced =
+			(turn: Turn): Turn =>
+			(stream, call) => {
+				h.s.requests.begin(call.model);
+				return turn(stream, call);
+			};
+		const h = startSession([traced(streamUntilAborted(written, false)), traced(answer)], {
+			sessionManager: "persisted",
+		});
+		const running = h.s.prompt(STOPPED_PROMPT, PERSON).catch(() => undefined);
+		await written.promise;
+		await row.stop(h.s);
+		await running;
+		await h.s.waitForIdle();
+		const from = h.provider.requests.length;
+
+		await new InputController(createInteractiveModeContext({ session: h.s })).handleRetry();
+		await h.s.waitForIdle();
+
+		expect(h.provider.requests.slice(from).map(request => occurrences(request, STOPPED_PROMPT))).toEqual([1]);
 	});
 
 	const LATE_TEXT = "User text an extension sent while the request waited at the hold gate";

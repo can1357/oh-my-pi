@@ -7042,6 +7042,24 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#todo.onToolResult(result.toolName, result.isError);
 	}
 
+	/** The reconnect settles every state-only field the run's own end would settle, and no action. */
+	#settleRunState(): void {
+		this.#unacceptedPromptInput = new Set();
+		this.#holdStoppedRun = false;
+		this.#runAdmittedAfterDispose = false;
+		this.#runAuthority = false;
+		this.#requestAuthority = false;
+		this.#runChain = undefined;
+		this.#modelRequest = undefined;
+		this.requests.release();
+		if (this.#replyPendingFor !== undefined) {
+			this.#replyPendingFor = undefined;
+			this.#replySettled = true;
+		}
+		// A model call the run captured but never sent leaves its head as it was.
+		this.#tools.clearHeadInFlight();
+	}
+
 	/**
 	 * Synchronous bookkeeping for an agent event, run by {@link #processAgentEvent} before its first await.
 	 * Returns the hidden thinking a user interrupt demoted off an assistant `message_end`, to persist.
@@ -7058,12 +7076,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#holdCarryAgain();
 			this.#withholdRefusedPromptInput(event.messages);
 			this.#withholdStoppedRunInput(event.messages);
-			this.#runAdmittedAfterDispose = false;
 			for (const [message, notice] of this.#pendingNotices) if (notice.run) this.#settlePendingNotice(message);
-			this.#runAuthority = false;
-			this.#requestAuthority = false;
-			this.#runChain = undefined;
-			this.#modelRequest = undefined;
+			this.#settleRunState();
 		}
 		// A fresh run supersedes the previously settled (and pruned) refusal
 		// turn: state-based lookups take over again.
@@ -7214,13 +7228,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#replySettled = true;
 		}
 		if (event.type === "agent_end") {
-			this.requests.release();
-			if (this.#replyPendingFor !== undefined) {
-				this.#replyPendingFor = undefined;
-				this.#replySettled = true;
-			}
-			// A model call the run captured but never sent leaves its head and fold as they were.
-			this.#tools.clearHeadInFlight();
+			// A model call the run captured but never sent leaves its fold as it was.
 			this.#inFlightFold = undefined;
 		}
 		if (event.type === "turn_start") {
@@ -8038,7 +8046,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	#withholdStoppedRunInput(runMessages: readonly AgentMessage[]): void {
 		if (!this.#holdStoppedRun) return;
-		this.#holdStoppedRun = false;
 		// The stop message ends a call whose turn was already open; the stopped call's input runs back to the reply before it.
 		let index = runMessages.length - 1;
 		if (runMessages[index]?.role === "assistant") index--;
@@ -9681,9 +9688,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (disconnectGeneration !== undefined && disconnectGeneration !== this.#agentDisconnectGeneration) return;
 		if (this.#unsubscribeAgent) return; // Already connected
 		this.#disconnectedMessageCount = undefined;
-		// The loop the disconnect cut off ended unseen: its records leave the run chain.
-		this.#runChain = undefined;
-		this.#modelRequest = undefined;
+		// The loop the disconnect cut off ended unseen: its run's state ends here, before a later run's end reads it. The
+		// abort that cut it off already put back what its request took from the hold ({@link #abortDisconnected}).
+		this.#settleRunState();
 		this.#unsubscribeAgent = this.agent.subscribe(this.#handleAgentEvent);
 		this.#unsubscribeQueueChange = this.agent.onQueueChange(() => this.#handleAgentQueueChange());
 		this.#wakeQueueDrainWaiters();
@@ -10633,7 +10640,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	#withholdRefusedPromptInput(runMessages: readonly AgentMessage[]): void {
 		const unaccepted = this.#unacceptedPromptInput;
-		this.#unacceptedPromptInput = new Set();
 		if (unaccepted.size === 0) return;
 		const last = runMessages.findLast(message => message.role === "assistant");
 		if (last?.role !== "assistant" || !this.#recovery.isTerminalRefusal(last)) return;
