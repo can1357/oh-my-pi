@@ -725,6 +725,19 @@ export const cfgTaskMaxEffort = register({
 	},
 });
 
+export const cfgTaskCapEffortAtParent = register({
+	id: "task.capEffortAtParent",
+	type: "boolean",
+	default: true,
+	ui: {
+		tab: "tasks",
+		group: "Subagents",
+		label: "Cap Subagent Effort at Parent",
+		description:
+			"Keep subagents from thinking harder than the session that spawned them: the parent's thinking level caps the child's own level, `effort` hints and later effort changes, also after a revive, and a parent thinking `off` spawns its subagents with thinking off. Disable to let each subagent think at its own configured level. A user's `^model:level` tag is never capped.",
+	},
+});
+
 /** Per-model effort ceiling: model-selector substring (case-insensitive) → effort. Config-file only. */
 export const cfgTaskMaxEffortByModel = register({
 	id: "task.maxEffortByModel",
