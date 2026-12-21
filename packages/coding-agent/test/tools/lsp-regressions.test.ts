@@ -3166,6 +3166,64 @@ describe("lsp regressions", () => {
 		expect(output).toContain("Reloaded fake-lsp");
 	});
 
+	it("file reload switches from a removed local binary to PATH without stopping another checkout's server", async () => {
+		const root = path.join(cwd, "session");
+		const project = path.join(root, "nested");
+		const external = path.join(cwd, "external");
+		const file = path.join(project, "src", "a.ts");
+		const externalFile = path.join(external, "b.example");
+		const command = "reload-test-lsp";
+		const externalCommand = "other-test-lsp";
+		const local = path.join(project, "node_modules", ".bin", command);
+		const fallback = path.join(cwd, "bin", command);
+		const server = { ...FAKE_TS, command, rootMarkers: ["package.json"] };
+		await Bun.write(
+			path.join(root, ".omp", "lsp.json"),
+			JSON.stringify({
+				servers: {
+					[command]: server,
+					[externalCommand]: { command: externalCommand, fileTypes: [".example"], rootMarkers: [".example-root"] },
+				},
+			}),
+		);
+		await Bun.write(path.join(project, "package.json"), "{}");
+		await Bun.write(path.join(external, ".example-root"), "");
+		await Bun.write(local, "");
+		await Bun.write(file, "export const a = 1;\n");
+		await Bun.write(externalFile, "");
+		let onPath: string | null = fallback;
+		vi.spyOn(piUtils, "$which").mockImplementation(name => {
+			if (name === command) return onPath;
+			return name === externalCommand ? path.join(cwd, "bin", name) : null;
+		});
+		const serve = (version: string) =>
+			fakeServer({}, (message, peer) => {
+				if (message.method !== "test/version") return false;
+				peer.reply(message, version);
+				return true;
+			});
+		const versionOf = (file: string) => runLsp({ action: "request", file, query: "test/version" }, root);
+		const reload = () => runLsp({ action: "reload", file }, root);
+
+		const old = serve("project-local");
+		expect(await versionOf(file)).toContain("project-local");
+		const unrelated = serve("other-checkout");
+		expect(await versionOf(externalFile)).toContain("other-checkout");
+
+		await fsp.unlink(local);
+		const replacement = serve("on-PATH");
+		await reload();
+		expect(old.messages("exit")).toHaveLength(1);
+		expect(await lspClient.getActiveOrPendingClient({ ...server, resolvedCommand: fallback }, root)).toBeDefined();
+		expect(await versionOf(file)).toContain("on-PATH");
+
+		onPath = null;
+		expect(await reload()).toContain(`\`${command}\` not found on PATH`);
+		expect(replacement.messages("exit")).toHaveLength(1);
+		expect(await versionOf(externalFile)).toContain("other-checkout");
+		expect(unrelated.messages("shutdown")).toEqual([]);
+	});
+
 	it("workspace reload blocks fresh client creation until stale teardown finishes", async () => {
 		// Old server holds its shutdown reply until the test releases it.
 		const oldServer = fakeServer({}, message => message.method === "shutdown");

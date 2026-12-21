@@ -49,7 +49,7 @@ import {
 } from "./client";
 import { getLinterClient } from "./clients";
 import { locationsNotMentioning, missingOccurrencesNote } from "./completeness";
-import { configCache, describeMissingServers, getConfig, getServersForFile } from "./config";
+import { describeMissingServers, getConfig, getServersForFile, refreshConfig, resolvedServerConfigs } from "./config";
 import {
 	formatLocationWithContext,
 	hasRustWorkspaceAncestor,
@@ -451,7 +451,10 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 		};
 
 		const sourcePolicy = cfgOperatorLspSources.get(this.session.settings);
-		const config = getConfig(this.session.cwd, sourcePolicy);
+		const config =
+			action === "reload"
+				? refreshConfig(this.session.cwd, sourcePolicy)
+				: getConfig(this.session.cwd, sourcePolicy);
 
 		// Status action doesn't need a file
 		if (action === "status") {
@@ -1447,25 +1450,16 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 			};
 		}
 
-		if (action === "reload" && (isWorkspace || !resolvedFile)) {
-			// `reload *` is the user's explicit request to re-read config from
-			// disk. Drop the per-cwd cache entry so `.omp/lsp.json`, root markers,
-			// and plugin configs added after the first LSP call become visible —
-			// otherwise `getConfig` returns the first observation for the rest of
-			// the process lifetime (#3546).
-			configCache.delete(this.session.cwd);
-			const refreshedConfig = getConfig(this.session.cwd, sourcePolicy);
+		// File routing can discover a project absent from the workspace config.
+		// Resolve it before deciding which client identities are stale.
+		const candidates = resolvedFile ? getLspServersForFile(config, resolvedFile) : [];
+		let stopped: string[] | undefined;
+		if (action === "reload") {
 			reconcileIdleChecker();
-			const servers = getLspServers(refreshedConfig);
-			// Identity-aware client keys make a changed server resolve to a fresh
-			// client below, but the process spawned from the superseded config
-			// would stay registered and running otherwise (#8384). This also
-			// clears every old client when the refreshed config removes all servers.
-			const stopped = await shutdownStaleClients(
-				this.session.cwd,
-				servers.map(([, serverConfig]) => serverConfig),
-				signal,
-			);
+			stopped = await shutdownStaleClients(this.session.cwd, resolvedServerConfigs(config), signal);
+		}
+		if (stopped && !resolvedFile) {
+			const servers = getLspServers(config);
 			if (servers.length === 0) {
 				return {
 					content: [{ type: "text", text: "No language server found for this action" }],
@@ -1501,7 +1495,6 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 			};
 		}
 
-		const candidates = resolvedFile ? getLspServersForFile(config, resolvedFile) : [];
 		if (candidates.length === 0) {
 			return {
 				content: [
