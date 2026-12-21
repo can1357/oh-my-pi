@@ -29,6 +29,7 @@
 - On Windows, eval `commit` stores symlink targets with `/` separators as Git for Windows does, so committed links no longer break on Linux and macOS or show as changed when untouched
 - Retry recovery logs which fallback models could not fit the conversation, even when it waits for a usage-limit reset instead of ending the turn ([#23761](https://github.com/can1357/oh-my-pi/issues/23761)).
 - Fixed opening or closing a session failing with `Session lease daemon connection was lost` when the shared daemon restarted or upgraded mid-request; the session now keeps writing and claims its lease again from the next daemon ([#23736](https://github.com/can1357/oh-my-pi/issues/23736))
+- LSP `references`, `rename` previews and other read-only queries no longer fail with `content modified` when another file changes while the language server is answering; the query is retried once within its timeout ([#23572](https://github.com/can1357/oh-my-pi/issues/23572))
 - A snapcompact archive redrawn for another model now sends every frame that model's request budget allows, instead of dropping frames past 3 MB ([#23689](https://github.com/can1357/oh-my-pi/pull/23689) by [@materemias](https://github.com/materemias))
 - Fixed new sessions failing to start on Bun 1.5.0 with a missing `streamSimple` export from the legacy Pi compatibility module.
 - On Bun 1.5, an npm-installed omp no longer exits mid-startup when an extension imports `@oh-my-pi/pi-natives` ([#23748](https://github.com/can1357/oh-my-pi/pull/23748) by [@H4vC](https://github.com/H4vC)).
