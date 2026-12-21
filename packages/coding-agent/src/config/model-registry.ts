@@ -356,10 +356,11 @@ function endpointAddress(baseUrl: string): string {
 }
 
 /**
- * The built-in providers that, at another endpoint, keep only their own model families. Every other
- * provider offers what its manager lists, as before.
+ * Built-in providers whose endpoint list passes through at another endpoint with no model-family
+ * filter, as before: Ollama Cloud serves many vendors' models under tags of its own, and a proxy in
+ * front of it lists a team's private tags (`claude-acme:latest`) that no family rule owns.
  */
-const FAMILY_FILTERED_PROVIDERS: ReadonlySet<string> = new Set(["anthropic", "openai", "google"]);
+const FAMILY_UNFILTERED_PROVIDERS: ReadonlySet<string> = new Set(["ollama-cloud"]);
 
 /**
  * `next`'s configured headers over `base`'s, by name whatever its case. Values stay as configured (a
@@ -5156,11 +5157,11 @@ export class ModelRegistry {
 		// A redirected built-in caches under the endpoint-scoped id the startup read names
 		// (`#resolveStartupModelCacheProviderId`), whether its rows come from a dynamic fetch
 		// or only from the shared catalog. Managers with an explicit namespace (aggregators and
-		// local servers) keep their own. At another endpoint, `anthropic`, `openai` and `google`
-		// keep only their own model classes, by the endpoint test the roster uses
+		// local servers) keep their own. A redirected vendor that lists the endpoint's models
+		// keeps only its own model classes, by the endpoint test the roster uses
 		// (`isVendorEndpoint`); an endpoint whose list is the provider's roster
-		// (`#takesRosterFromEndpoint`) also keeps an id in no known class. Every other provider
-		// keeps what its manager lists, as before (an Ollama Cloud proxy's private tags).
+		// (`#takesRosterFromEndpoint`) also keeps an id in no known class. Ollama Cloud keeps
+		// what its manager lists, as before (`FAMILY_UNFILTERED_PROVIDERS`).
 		const ownsCacheScope =
 			providerBaseUrl !== undefined &&
 			managerOptions.cacheProviderId === undefined &&
@@ -5169,7 +5170,7 @@ export class ModelRegistry {
 		const endpointUrl = providerBaseUrl !== undefined ? URL.parse(providerBaseUrl) : null;
 		const filtersFamilies =
 			ownsCacheScope &&
-			FAMILY_FILTERED_PROVIDERS.has(descriptor.providerId) &&
+			!FAMILY_UNFILTERED_PROVIDERS.has(descriptor.providerId) &&
 			fetchVendorModels !== undefined &&
 			descriptor.listsEndpointModels !== false &&
 			endpointUrl !== null &&
