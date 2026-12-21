@@ -282,6 +282,7 @@ describe("LiveSessionController with a caller-owned peer", () => {
 				settings: Settings.isolated(),
 				sessionId: "s1",
 				messages: [],
+				peekPendingInvoker: () => undefined,
 				sessionManager: { getSessionId: () => "s1", appendCustomEntry: () => "" },
 				subscribe: (listener: (event: AgentSessionEvent) => void) => {
 					emit = listener;
