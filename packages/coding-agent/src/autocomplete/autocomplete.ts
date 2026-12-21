@@ -1169,12 +1169,8 @@ export class CombinedAutocompleteProvider implements AutocompleteProvider {
 		const start = findLeadingSlashCommandStart(textBeforeCursor);
 		if (start === null || hasPromptTextBeforeSlash(lines, cursorLine, textBeforeCursor, start)) return true;
 		const name = slashCommandName(textBeforeCursor.slice(start));
-		return (
-			name === undefined ||
-			!this.#commands.some(
-				cmd => "allowFileArgs" in cmd && cmd.allowFileArgs === false && commandMatchesNameOrAlias(cmd, name),
-			)
-		);
+		const command = name === undefined ? undefined : this.#commands.find(cmd => commandMatchesNameOrAlias(cmd, name));
+		return !command || !("allowFileArgs" in command) || command.allowFileArgs !== false;
 	}
 
 	/** Get inline hint text for slash commands with subcommand hints */
