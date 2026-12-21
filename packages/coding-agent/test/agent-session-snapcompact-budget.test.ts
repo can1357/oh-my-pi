@@ -166,7 +166,7 @@ describe("AgentSession snapcompact frame-budget sizing", () => {
 		expect(await compactMaxFrames()).toBe(Math.floor(snapcompact.DEFAULT_PROVIDER_IMAGE_BUDGET / 2));
 	});
 
-	it("allows 80 Gemini frames on Devin's own host when they fit the byte budget", async () => {
+	it("leaves half of Devin's 80 Gemini images for live turns", async () => {
 		const model = buildModel({
 			id: "gemini-4-carbon",
 			name: "Gemini 4 Carbon",
@@ -179,10 +179,9 @@ describe("AgentSession snapcompact frame-budget sizing", () => {
 			contextWindow: 1_048_576,
 			maxTokens: 64_000,
 		});
-		// At 2048px the byte budget binds before the image count.
 		session.agent.setModel({ ...model, snapcompactShape: { variant: "8on22-bw", frameSize: 1568 } });
 
-		expect(await compactMaxFrames()).toBe(80);
+		expect(await compactMaxFrames()).toBe(40);
 	});
 
 	it.each([
