@@ -722,19 +722,41 @@ export function resolveOpenAIOutputTokenParam(
 }
 
 const OPENROUTER_AFFORDABLE_MAX_TOKENS_PATTERN = /\bcan only afford (\d+)\b/i;
+/** Below this a reasoning model spends the cap on reasoning and stops on `length`; the "add credits" 402 is clearer. */
+const OPENROUTER_MIN_AFFORDABLE_MAX_TOKENS = 4096;
 
 /**
  * Output cap to retry with after OpenRouter's credit pre-check refused the
  * request. With no cap sent (the routing omission above) OpenRouter reserves
  * the model's default output and rejects a low-balance account with
  * `402 ... You requested up to N tokens, but can only afford M`; a request
- * capped at M fits the balance.
+ * capped at M fits the balance. Only the uncapped request is retried: an
+ * explicit caller cap keeps its meaning, and an M below
+ * {@link OPENROUTER_MIN_AFFORDABLE_MAX_TOKENS} surfaces the original 402.
  */
-export function resolveOpenRouterAffordableMaxTokens(error: unknown, isOpenRouterHost: boolean): number | undefined {
-	if (!isOpenRouterHost || !(error instanceof AIError.ProviderHttpError) || error.status !== 402) return undefined;
+export function resolveOpenRouterAffordableMaxTokens(
+	error: unknown,
+	model: { id: string; maxTokens: number | null; compat: { isOpenRouterHost: boolean } },
+	options: { maxTokens?: number; maxTokensExplicit?: boolean } | undefined,
+): number | undefined {
+	if (!model.compat.isOpenRouterHost || !(error instanceof AIError.ProviderHttpError) || error.status !== 402) {
+		return undefined;
+	}
+	if (options?.maxTokensExplicit ?? options?.maxTokens !== undefined) return undefined;
 	const match = OPENROUTER_AFFORDABLE_MAX_TOKENS_PATTERN.exec(error.message);
-	const affordable = match ? Number(match[1]) : 0;
-	return affordable > 0 ? affordable : undefined;
+	if (!match) return undefined;
+	const affordable = Number(match[1]);
+	const floor = Math.min(
+		OPENROUTER_MIN_AFFORDABLE_MAX_TOKENS,
+		model.maxTokens ?? OPENROUTER_MIN_AFFORDABLE_MAX_TOKENS,
+	);
+	if (!(affordable >= floor)) return undefined;
+	logger.debug("OpenRouter refused the uncapped request on credits; retrying with the affordable cap", {
+		model: model.id,
+		affordable,
+		error: error.message,
+	});
+	return affordable;
 }
 
 export interface OpenAIGatewayRoutingParams {

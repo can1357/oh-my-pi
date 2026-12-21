@@ -1155,7 +1155,7 @@ const streamOpenAIResponsesOnce = (
 							if (await prepareEncryptedReasoningRetry(error)) continue;
 							const affordableMaxTokens =
 								requestOptions === options && !requestSignal.aborted
-									? resolveOpenRouterAffordableMaxTokens(error, model.compat.isOpenRouterHost)
+									? resolveOpenRouterAffordableMaxTokens(error, model, options)
 									: undefined;
 							if (affordableMaxTokens !== undefined) {
 								requestOptions = { ...options, maxTokens: affordableMaxTokens, maxTokensExplicit: true };

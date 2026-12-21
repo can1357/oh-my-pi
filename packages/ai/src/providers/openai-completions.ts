@@ -1094,7 +1094,7 @@ const streamOpenAICompletionsOnce = (
 						: undefined;
 				const affordable =
 					affordableMaxTokens === undefined && !requestSignal.aborted
-						? resolveOpenRouterAffordableMaxTokens(error, model.compat.isOpenRouterHost)
+						? resolveOpenRouterAffordableMaxTokens(error, model, options)
 						: undefined;
 				if (affordable !== undefined) {
 					affordableMaxTokens = affordable;
