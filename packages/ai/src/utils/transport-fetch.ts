@@ -84,21 +84,22 @@ export function transportFetch(
 		given ??
 		(model.provider === "anthropic" && model.api === "anthropic-messages" ? lazyCoworkFetch : globalThis.fetch);
 	// coworkFetch needs the body whole and reports upload progress itself; a caller's fetch is left as given.
-	const send: FetchImpl =
-		given || base === lazyCoworkFetch ? base : (input, init) => fetchWithUploadProgress(base, input, init);
+	const http: FetchImpl =
+		given || direct === lazyCoworkFetch ? direct : (input, init) => fetchWithUploadProgress(direct, input, init);
 	const proxyUrl = getProxyForProvider(model.provider);
 	// Cowork uses node:https, which does not read the standard proxy variables.
 	const proxyFallback = direct === lazyCoworkFetch ? "standard" : undefined;
 	// The tunnel sits below the debug recorder: PI_REQ_DEBUG still sees whole requests and responses.
 	const tunnelUrl = deltaTunnel ? deltaTunnelUrl(model) : undefined;
-	const base =
+	// Keep the original bytes available to the tunnel. Only its HTTP fallback streams the upload.
+	const send =
 		deltaTunnel && tunnelUrl
-			? lazyTunnelFetch(direct, {
+			? lazyTunnelFetch(http, {
 					url: tunnelUrl,
 					sessionId: deltaTunnel.sessionId,
 					lane: model.transport === "pi-native" ? model.provider : undefined,
 				})
-			: direct;
+			: http;
 
 	const fetch: TransportFetch = async (input, init) => {
 		// A wrapper above the transport (body compression) can still be preparing
@@ -117,7 +118,7 @@ export function transportFetch(
 		const session = await createFetchRequestDebugSession(input, init);
 		return session.wrapResponse(await send(input, init));
 	};
-	if (base.preconnect) fetch.preconnect = base.preconnect;
+	if (direct.preconnect) fetch.preconnect = direct.preconnect;
 	fetch[TRANSPORT_FETCH] = true;
 	return fetch;
 }
