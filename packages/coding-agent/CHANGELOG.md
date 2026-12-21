@@ -42,6 +42,9 @@
 ### Fixed
 
 - Models that cannot turn thinking off no longer offer Off as a thinking level; choosing it applies their lowest effort
+### Added
+
+- `wait.maxMs` sets the `wait` safety cap (default 30 minutes); `0` makes a wait on long background work return only on a result, a message, or a steering interrupt instead of a still-running snapshot every 30 minutes ([#14223](https://github.com/can1357/oh-my-pi/pull/14223) by [@nick-maderight](https://github.com/nick-maderight))
 
 ## [19.8.7] - 2026-12-21
 
@@ -1495,7 +1498,6 @@ Older entries are archived in [packages/coding-agent/CHANGELOG.md@a9d7650434f5](
 - The shell's `rg` refuses grep-style `-rn`/`-nr` with a usage error explaining that `-r` is `--replace` and rg already recurses, instead of printing every match as `n`
 - Bash cards say whether a call read files, wrote them, or ran an outside program, and show each file the shell changed under the output: an edit diff for a file that existed, the new content for one it created
 - models.yml `compat.promptCacheSessionHeader` and `compat.sessionHeader` name the request header that carries the session id, e.g. `x-fal-runner-hint` so KV-cache-aware fal apps keep a conversation on one runner
-- `wait.maxMs` sets the `wait` safety cap (default 30 minutes); `0` makes a wait on long background work return only on a result, a message, or a steering interrupt instead of a still-running snapshot every 30 minutes ([#14223](https://github.com/can1357/oh-my-pi/pull/14223) by [@nick-maderight](https://github.com/nick-maderight))
 
 ### Changed
 
