@@ -12,6 +12,7 @@
 - Markdown files in `~/.omp/agent/model-instructions/` or `.omp/model-instructions/` add their text to the system prompt only for models matching the globs in their frontmatter, at a named section (for example the end of Tool Policy › General), without forking the whole prompt ([#23546](https://github.com/can1357/oh-my-pi/pull/23546) by [@wolfiesch](https://github.com/wolfiesch))
 - Connect Sarvam Token Factory models with `/login sarvam` or `SARVAM_API_KEY` ([#22986](https://github.com/can1357/oh-my-pi/pull/22986) by [@vikashmaddi-sarvam](https://github.com/vikashmaddi-sarvam))
 - Desktop and Chrome relay cursors now show the acting agent's colors. Choose a light or dark arrow with `tools.agentCursorStyle` ([#23503](https://github.com/can1357/oh-my-pi/pull/23503) by [@will-bogusz](https://github.com/will-bogusz))
+- Added fullscreen terminal mouse click and hover interactions for status bar segments (model, thinking level, context usage, CWD copy, subagents, background jobs), the running `[stop]` control, TODO HUD, queued messages, `/btw` inline overlay, and composer focus recovery ([#22334](https://github.com/can1357/oh-my-pi/pull/22334) by [@ltlly](https://github.com/ltlly))
 
 ### Changed
 

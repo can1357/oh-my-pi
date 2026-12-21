@@ -50,7 +50,7 @@ import {
 import { executeBuiltinSlashCommand, lookupBuiltinSlashCommand } from "../../slash-commands/builtin-registry";
 import { parseSlashCommand } from "../../slash-commands/helpers/parse";
 import { STEP_SUMMARY_PURPOSE, stepSummariesFromUsage } from "../../step-summary/step-summarizer";
-import type { QueuedMessageGroup } from "../../ui/dock/queue";
+import { type QueuedItemActions, type QueuedMessageGroup, queuedEntryId } from "../../ui/dock/queue";
 import type { Shell, TranscriptBlock } from "../../ui/shell";
 import { SpokenTurnBlock } from "../../ui/transcript/messages/frame";
 import { NoticeLine, StatusBlock, StatusNotice, StrippedToolCalls } from "../../ui/transcript/messages/notices";
@@ -1580,26 +1580,108 @@ export class UiHelpers {
 
 	/** Feed the queued-message band: the session's steering and follow-ups, plus the compaction queue. */
 	updatePendingMessagesDisplay(): void {
-		const queued: QueueSnapshot = this.ctx.viewSession.getQueuedMessages();
+		const view = this.ctx.viewSession;
+		const local = isLocalAgentSession(view);
+		const queued: QueueSnapshot = view.getQueuedMessages();
 		const steering = queued.richText?.steering ?? queued.steering.map(text => legacyTextToRichText(text));
 		const followUp = queued.richText?.followUp ?? queued.followUp.map(text => legacyTextToRichText(text));
+		const deliveringFollowUp = queued.deliveringFollowUp ?? 0;
+		const steeringIds: string[] = steering.map((_, index) =>
+			index < queued.liveSteered ? "" : (queued.ids?.steering[index] ?? ""),
+		);
+		const followUpIds: string[] = followUp.map((_, index) =>
+			index < deliveringFollowUp ? "" : (queued.ids?.followUp[index] ?? ""),
+		);
 		let steeringMessages: RichText[] | undefined;
 		let followUpMessages: RichText[] | undefined;
+		const hasYieldCompaction = !this.ctx.focusedAgentId && this.ctx.yieldCompaction !== undefined;
 		if (!this.ctx.focusedAgentId) {
-			if (this.ctx.yieldCompaction) followUpMessages = [...followUp, this.ctx.yieldCompaction.text];
+			if (this.ctx.yieldCompaction) {
+				followUpMessages = [...followUp, this.ctx.yieldCompaction.text];
+				followUpIds.push(queuedEntryId("yield", this.ctx.yieldCompaction));
+			}
 			for (const entry of this.ctx.compactionQueuedMessages) {
 				const richText = entry.richText ?? entry.text;
-				if (entry.mode === "steer") (steeringMessages ??= [...steering]).push(richText);
-				else (followUpMessages ??= [...followUp]).push(richText);
+				const id = queuedEntryId("compact", entry);
+				if (entry.mode === "steer") {
+					(steeringMessages ??= [...steering]).push(richText);
+					steeringIds.push(id);
+				} else {
+					(followUpMessages ??= [...followUp]).push(richText);
+					followUpIds.push(id);
+				}
 			}
 		}
 		const queue = this.ctx.hud.queue;
 		queue.dequeueKey.set(this.ctx.keybindings.keysFor("app.message.dequeue")[0] ?? "alt+up");
-		queue.onEdit = () => this.ctx.handleDequeue();
+		queue.onEdit ??= () => {
+			if (!this.ctx.chromeBlocked()) this.ctx.handleDequeue();
+		};
+		queue.onEditItem ??= (kind, id) => {
+			if (!this.ctx.chromeBlocked()) this.ctx.handleEditQueuedMessage?.(kind, id);
+		};
+		queue.onSendItem ??= (kind, id) => {
+			if (!this.ctx.chromeBlocked()) void this.ctx.handleSendQueuedMessage?.(kind, id);
+		};
+		queue.onDeleteItem ??= (kind, id) => {
+			if (!this.ctx.chromeBlocked()) this.ctx.handleDeleteQueuedMessage?.(kind, id);
+		};
+		const finalSteering = steeringMessages ?? steering;
+		const finalFollowUp = followUpMessages ?? followUp;
+		const canTakeRemote = !local && typeof view.takeQueuedMessageById === "function";
+		const canSendLocalSteering =
+			local && (view.steeringMode === "one-at-a-time" || (queued.steering.length === 1 && queued.liveSteered === 0));
+
+		let steeringActions: QueuedItemActions[] | undefined;
+		if (finalSteering.length > 0) {
+			const actions = finalSteering.map((_, index): QueuedItemActions => {
+				if (index < queued.liveSteered) return { edit: false, send: false, delete: false };
+				if (index < queued.steering.length) {
+					if (local) return { edit: true, send: canSendLocalSteering, delete: true };
+					const canTake = canTakeRemote && steeringIds[index] !== "";
+					return { edit: canTake, send: false, delete: canTake };
+				}
+				// Compaction-held steering rows cannot interrupt compaction; keep edit/delete only.
+				return { edit: true, send: false, delete: true };
+			});
+			if (actions.some((item, index) => index >= queued.liveSteered && (!item.edit || !item.send || !item.delete))) {
+				steeringActions = actions;
+			}
+		}
+
+		let followUpActions: QueuedItemActions[] | undefined;
+		if ((!local || hasYieldCompaction) && finalFollowUp.length > 0) {
+			const actions = finalFollowUp.map((_, index): QueuedItemActions => {
+				if (index < deliveringFollowUp) return { edit: false, send: false, delete: false };
+				if (index < queued.followUp.length) {
+					if (local) return { edit: true, send: true, delete: true };
+					const canTake = canTakeRemote && followUpIds[index] !== "";
+					return { edit: canTake, send: false, delete: canTake };
+				}
+				if (hasYieldCompaction && index === queued.followUp.length) {
+					return { edit: true, send: false, delete: true };
+				}
+				return { edit: true, send: true, delete: true };
+			});
+			if (actions.some((item, index) => index >= deliveringFollowUp && (!item.edit || !item.send || !item.delete))) {
+				followUpActions = actions;
+			}
+		}
+
 		const groups: QueuedMessageGroup[] = [
-			{ kind: "steering", messages: steeringMessages ?? steering },
-			{ kind: "follow-up", messages: followUpMessages ?? followUp },
+			{
+				kind: "steering",
+				messages: finalSteering,
+				...(queued.liveSteered > 0 ? { lockedCount: queued.liveSteered } : {}),
+			},
+			{
+				kind: "follow-up",
+				messages: finalFollowUp,
+				...(deliveringFollowUp > 0 ? { lockedCount: deliveringFollowUp } : {}),
+			},
 		];
+		queue.itemIds.set({ steering: steeringIds, "follow-up": followUpIds });
+		queue.itemActions.set({ steering: steeringActions, "follow-up": followUpActions });
 		queue.groups.set(groups.filter(group => group.messages.length > 0));
 	}
 

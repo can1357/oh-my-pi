@@ -62,6 +62,7 @@ function contextFor(
 		compactionQueuedMessages: options?.compactionQueuedMessages ?? [],
 		keybindings: { keysFor: () => ["alt+up"] },
 		hud: { queue },
+		chromeBlocked: () => false,
 		handleDequeue: () => {
 			dequeued++;
 		},

@@ -4,15 +4,16 @@
  * footer of status and key hints. Capability checks (`canFollowUp`, …) are asked when the state changes.
  */
 import type { ImageContent } from "@oh-my-pi/pi-ai";
-import { type Accessor, type JSXNode, type Signal, signal, untrack } from "@oh-my-pi/pi-tui";
+import { type Accessor, isUiNode, type JSXNode, type Signal, signal, type UiNode, untrack } from "@oh-my-pi/pi-tui";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import type { TspSpan } from "@oh-my-pi/pi-wire";
 import { BtwAnswerBody } from "./btw-answer";
 import { BtwImages } from "./btw-question";
 import { Hints, type KeyHint } from "./common";
+import { getKeybindings } from "../../../config/keybindings/keybindings";
 import { matchesAppInterrupt } from "../../../config/keybindings/matchers";
 import { sanitizeErrorLine } from "../../../modes/view-model/chrome/error-block";
-import { interruptKbd } from "../../keys/hints";
+import { interruptKbd, kbdOf } from "../../keys/hints";
 
 export type BtwPanelStatus = "streaming" | "complete" | "branching" | "aborted" | "error";
 
@@ -65,12 +66,13 @@ export interface BtwPanelProps {
 	canBranch?(): boolean;
 	/** Absent: the panel never shows `<inject>` blocks apart. */
 	canInject?(): boolean;
-	onCancel?(): void;
-	onClose?(): void;
-	onCopy?(): void;
-	onBranch?(): void;
-	onInject?(): void;
-	onFollowUp?(): void;
+	onCancel?(source?: "key" | "action"): void;
+	onClose?(source?: "key" | "action"): void;
+	onFocus?(node: UiNode): void;
+	onCopy?(source?: "key" | "action"): void;
+	onBranch?(source?: "key" | "action"): void;
+	onInject?(source?: "key" | "action"): void;
+	onFollowUp?(source?: "key" | "action"): void;
 }
 
 /** What the footer says beside its hints; `note` replaces both (branching). */
@@ -80,12 +82,11 @@ interface Footer {
 	readonly note?: TspSpan;
 }
 
-/** Keys that act on a complete answer. */
-const COMPLETE_KEYS: Readonly<Record<string, "onCopy" | "onBranch" | "onFollowUp" | "onInject">> = {
+/** Keys that act on a complete answer (`app.btw.inject` follows the keybindings manager). */
+const COMPLETE_KEYS: Readonly<Record<string, "onCopy" | "onBranch" | "onFollowUp">> = {
 	c: "onCopy",
 	b: "onBranch",
 	f: "onFollowUp",
-	"alt+i": "onInject",
 };
 
 function footerOf(props: BtwPanelProps): Footer {
@@ -108,7 +109,10 @@ function footerOf(props: BtwPanelProps): Footer {
 		}
 		if (!hasText) return { hints: [close] };
 		const hints: KeyHint[] = [];
-		if (props.canInject?.()) hints.push({ keys: ["alt", "i"], label: "to inject" });
+		if (props.canInject?.()) {
+			const injectKey = getKeybindings().keysFor("app.btw.inject")[0];
+			if (injectKey !== undefined) hints.push({ keys: kbdOf(injectKey), label: "to inject" });
+		}
 		hints.push({ keys: ["c"], label: copied ? "to copy again" : "to copy" });
 		if (props.canBranch?.() ?? true) hints.push({ keys: ["b"], label: "to branch" });
 		if (props.canFollowUp()) hints.push({ keys: ["f"], label: "to follow up" });
@@ -144,7 +148,8 @@ export function BtwPanel(props: BtwPanelProps): JSXNode {
 		const inject = props.canInject ? (state.injected() ? "sent" : "pending") : undefined;
 		return <BtwAnswerBody answer={answer} inject={inject} stream={status === "streaming"} />;
 	};
-	return (
+	let panelNode: UiNode | undefined;
+	const view = (
 		<col
 			role="omp.overlay.btw"
 			gap="sm"
@@ -155,17 +160,47 @@ export function BtwPanel(props: BtwPanelProps): JSXNode {
 				const copied = title === undefined && state.copied() && state.status() === "complete";
 				return { title: title ?? `/btw ${props.question}`, copied };
 			}}
+			{...(props.onFocus
+				? {
+						onFocus: () => {
+							if (panelNode) props.onFocus?.(panelNode);
+						},
+					}
+				: {})}
 			onKey={key => {
+				if (key.kind === "release") return false;
 				const status = untrack(state.status);
 				if (matchesAppInterrupt(key)) {
-					if (status === "streaming") props.onCancel?.();
-					else props.onClose?.();
+					if (status === "streaming") props.onCancel?.("key");
+					else props.onClose?.("key");
+					return true;
+				}
+				if (status !== "complete") return false;
+				if (getKeybindings().matches(key, "app.btw.inject")) {
+					props.onInject?.("key");
 					return true;
 				}
 				const hook = COMPLETE_KEYS[key.id];
-				if (!hook || status !== "complete") return false;
-				props[hook]?.();
+				if (!hook) return false;
+				props[hook]?.("key");
 				return true;
+			}}
+			onAction={act => {
+				const status = untrack(state.status);
+				if (act === "btw.close") {
+					if (status === "streaming") props.onCancel?.("action");
+					props.onClose?.("action");
+					return;
+				}
+				if (act === "btw.cancel") {
+					if (status === "streaming") props.onCancel?.("action");
+					return;
+				}
+				if (status !== "complete") return;
+				if (act === "btw.copy") props.onCopy?.("action");
+				else if (act === "btw.branch") props.onBranch?.("action");
+				else if (act === "btw.followUp") props.onFollowUp?.("action");
+				else if (act === "btw.inject") props.onInject?.("action");
 			}}
 		>
 			<row role="omp.sheet.head" align="center" gap="sm">
@@ -187,4 +222,6 @@ export function BtwPanel(props: BtwPanelProps): JSXNode {
 			}}
 		</col>
 	);
+	if (isUiNode(view)) panelNode = view;
+	return view;
 }

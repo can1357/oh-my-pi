@@ -28,6 +28,7 @@ interface PointerHost {
 	wheelLines(): number;
 	copyOnSelect(): boolean;
 	copy?: (text: string) => void;
+	requestRender(): void;
 }
 
 /** A span on a painted block row, independent of the window and of any nodes inserted above it. */
@@ -335,12 +336,14 @@ export class TranscriptPointer {
 	capture(mouse: MouseEvent, row: number): boolean {
 		if (!this.#view || (!this.#press && this.#grab === undefined)) return false;
 		if (mouse.action === "press" && !mouse.button.startsWith("wheel-")) {
+			const changed = this.#active || this.#grab !== undefined;
 			this.reset(); // A new press without a release supersedes the previous gesture.
+			if (changed) this.host.requestRender();
 			return false;
 		}
 		if ((mouse.button !== "left" && mouse.button !== "none") || mouse.action === "press") return false;
 		if (mouse.action === "move" && mouse.button === "none") {
-			this.blur(); // All-motion report after a lost release.
+			if (this.blur()) this.host.requestRender(); // All-motion report after a lost release.
 			return false;
 		}
 		if (this.#grab !== undefined) {
@@ -364,17 +367,17 @@ export class TranscriptPointer {
 		return true;
 	}
 
-	/** A report not consumed by a widget or layer. Only unmodified left presses start a drag. */
-	input(mouse: MouseEvent, row: number): void {
+	/** A report not consumed by a widget or layer. Only unmodified left presses start a drag. Returns true when state changed. */
+	input(mouse: MouseEvent, row: number): boolean {
 		const view = this.#view;
-		if (!view || mouse.action !== "press") return;
+		if (!view || mouse.action !== "press") return false;
 		if (mouse.button === "wheel-up" || mouse.button === "wheel-down") {
 			const direction = mouse.button === "wheel-up" ? -1 : 1;
 			const lines = this.#wheel.lines(direction, this.host.now(), this.host.wheelLines());
 			this.host.scroll(direction * lines * (mouse.mods.includes("alt") ? 5 : 1));
-			return;
+			return true;
 		}
-		if (mouse.button !== "left" || mouse.mods.length) return;
+		if (mouse.button !== "left" || mouse.mods.length) return false;
 		if (view.scrollbar && mouse.col === view.width && row >= 0 && row < view.rows) {
 			this.reset();
 			const { start, size } = thumb(view);
@@ -382,22 +385,23 @@ export class TranscriptPointer {
 			this.#grab = grabbed ? row - start : Math.floor(size / 2);
 			this.#thumbRow = row;
 			if (!grabbed) this.#scrollThumb(row);
-			return;
+			return true;
 		}
 		// The indicator is an explicit jump to the live tail, not selectable transcript text.
 		if (!view.scrollbar && view.rows > 1 && view.top + view.rows < view.doc.rows && row === view.rows - 1) {
 			this.reset();
 			this.host.scrollTo(view.doc.rows - view.rows);
-			return;
+			return true;
 		}
 		if (row < 0 || row >= view.content || mouse.col < 0 || mouse.col >= view.width) {
+			const changed = this.#active || this.#grab !== undefined;
 			this.reset();
-			return;
+			return changed;
 		}
 		this.#preferredColumn = undefined;
 		const pointer = { row, col: mouse.col };
 		const word = spanAt(view, pointer, "word");
-		if (!word) return;
+		if (!word) return false;
 		const previous = this.#lastClick;
 		const time = this.host.now();
 		const count =
@@ -407,5 +411,6 @@ export class TranscriptPointer {
 		this.#origin = this.#focus = this.#unit === "word" ? word : spanAt(view, pointer, this.#unit);
 		this.#press = pointer;
 		this.#active = count > 1;
+		return true;
 	}
 }

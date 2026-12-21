@@ -428,6 +428,8 @@ export interface AgentViewSession extends AgentSessionHandle {
 	getQueuedMessages(): QueueSnapshot;
 	/** Remove and return the newest queued message with the queue it came from. */
 	popLastQueuedMessage(): DequeuedMessage | undefined;
+	/** Remove and return one unclaimed queued message by its snapshot identity; undefined if claimed or gone. */
+	takeQueuedMessageById?(queue: "steering" | "followUp", id: string): DequeuedMessage | undefined;
 	/** Resume an interrupted turn. */
 	resume(): Promise<void>;
 	/** Retry the last failed turn. */

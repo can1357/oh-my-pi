@@ -46,8 +46,16 @@ export class TodoHudModel {
 	readonly hidden = signal(false);
 	/** The terminal is shorter than {@link TODO_COMPACT_ROWS}: the status row carries the plan. */
 	readonly compact = signal(false);
+	/** Pointer-driven expansion while the terminal is short (kept separate from keyboard `/todo expand`). */
+	readonly compactExpanded = signal(false);
+	/** Whether the terminal folds the HUD into the status row (short terminal unless unfolded via pointer). */
+	readonly folded: Accessor<boolean> = () => this.compact() && !this.compactExpanded();
 	/** Descriptions of the running subagents: a pending task they match lights up. */
 	readonly descriptions = signal<readonly string[]>([]);
+	/** Toggle expanded/collapsed view (`/todo expand` / `/todo collapse`). */
+	onToggle: (() => void) | undefined;
+	/** Dismiss the TODO HUD without deleting tasks. */
+	onClose: (() => void) | undefined;
 
 	/** The window to show, or undefined while hidden or empty (reactive). */
 	readonly window: Accessor<TodoWindow | undefined> = computed(() =>
@@ -236,7 +244,15 @@ export function TodoHud(props: { readonly model: TodoHudModel }): JSXNode {
 		const view = model.window();
 		if (!view) return undefined;
 		return (
-			<col key="todo" role="omp.hud.todo" term={{ todo: model }}>
+			<col
+				key="todo"
+				role="omp.hud.todo"
+				term={{ todo: model }}
+				onAction={act => {
+					if (act === "todo.toggle") model.onToggle?.();
+					else if (act === "todo.close") model.onClose?.();
+				}}
+			>
 				<row gap="sm" align="center">
 					<text spans={[{ t: "TODO", s: "accent strong" }]} />
 					<progress value={view.closed / view.total} label={`${view.closed}/${view.total}`} />

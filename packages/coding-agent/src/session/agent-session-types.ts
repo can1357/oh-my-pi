@@ -761,6 +761,10 @@ export interface QueueSnapshot {
 	steering: readonly string[];
 	followUp: readonly string[];
 	liveSteered: number;
+	/** Leading follow-up entries currently being delivered to the next turn. */
+	deliveringFollowUp?: number;
+	/** Stable per-entry identities aligned with `steering` / `followUp` (empty string when non-actionable). */
+	ids?: { steering: readonly string[]; followUp: readonly string[] };
 	richText?: { steering: readonly RichText[]; followUp: readonly RichText[] };
 }
 

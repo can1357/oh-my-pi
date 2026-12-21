@@ -39,6 +39,8 @@ import { InternalUrlRouter, resolveLocalRoot } from "../../internal-urls";
 import { agentMesh } from "../../irc/mesh";
 import { invokeSkillCommandFromText, isKnownSkillCommand } from "../../modes/skill-command";
 import type { InteractiveModeContext, SubmittedUserInput } from "../../modes/types";
+import type { AgentSession } from "../../session/agent-session";
+import { isLocalAgentSession } from "../../session/agent-session-handle";
 import type { DequeuedMessage, PromptFollowUp, RestoredQueuedMessage } from "../../session/agent-session-types";
 import { USER_INTERRUPT_LABEL } from "../../session/messages";
 import { cfgHideThinkingBlock } from "../../session/settings";
@@ -59,6 +61,7 @@ import { enabledMagicKeywords, magicKeywordDecorator } from "../../ui/composer/m
 import { attachQueueShorthand } from "../../ui/composer/queue-shorthand";
 import { addressPrefix, draftAddress, stripAddress } from "../../ui/composer/address";
 import { CANCEL_COMPACTION_ACTION, FOCUS_ACTION } from "../../ui/composer/composer";
+import { queuedEntryId } from "../../ui/dock/queue";
 import { getSkillSlashCommandName } from "../../extensibility/skills";
 import { attachSpelling } from "../../ui/composer/spelling";
 import { feedback } from "../view-model/chrome/status-notice";
@@ -2545,6 +2548,164 @@ export class InputController {
 		this.ctx.locallySubmittedUserSignatures.delete(`${popped.text}\u0000${popped.images?.length ?? 0}`);
 		this.#restoreEntriesToEditor([popped], { queued: this.#restoresAsQueued(popped) });
 		this.ctx.showStatus("Restored last queued message to editor", feedback.state);
+	}
+
+	/** Restore one queued message (chosen from the queue HUD by identity) into the editor. */
+	handleEditQueuedMessage(kind: "steering" | "follow-up", id: string): void {
+		const taken = this.#takeQueuedMessageById(kind, id);
+		if (!taken) {
+			this.ctx.updatePendingMessagesDisplay();
+			return;
+		}
+		this.ctx.locallySubmittedUserSignatures.delete(`${taken.text}\u0000${taken.images?.length ?? 0}`);
+		this.#restoreEntriesToEditor([taken], { queued: this.#restoresAsQueued(taken) });
+		this.ctx.shell.focus(null);
+		this.ctx.showStatus("Restored queued message to editor");
+	}
+
+	/** Remove one queued message (chosen from the queue HUD by identity) without restoring it to the editor. */
+	handleDeleteQueuedMessage(kind: "steering" | "follow-up", id: string): void {
+		const taken = this.#takeQueuedMessageById(kind, id);
+		if (!taken) {
+			this.ctx.updatePendingMessagesDisplay();
+			return;
+		}
+		this.ctx.locallySubmittedUserSignatures.delete(`${taken.text}\u0000${taken.images?.length ?? 0}`);
+		this.ctx.updatePendingMessagesDisplay();
+		this.ctx.showStatus("Removed queued message", { dim: true });
+	}
+
+	/** Send one queued message immediately: promote follow-ups to steering, or interrupt and deliver that steering entry. */
+	async handleSendQueuedMessage(kind: "steering" | "follow-up", id: string): Promise<void> {
+		if (!id) return;
+		const view = this.ctx.viewSession;
+		if (kind === "follow-up") {
+			if (isLocalAgentSession(view) && view.promoteQueuedMessageById(id)) {
+				this.ctx.updatePendingMessagesDisplay();
+				this.ctx.showStatus("Promoted queued message to steering", { dim: true });
+				return;
+			}
+			if (!this.ctx.focusedAgentId) {
+				const index = this.ctx.compactionQueuedMessages.findIndex(
+					entry => entry.mode === "followUp" && queuedEntryId("compact", entry) === id,
+				);
+				if (index >= 0) {
+					const target = this.ctx.compactionQueuedMessages[index]!;
+					this.ctx.compactionQueuedMessages = [
+						...this.ctx.compactionQueuedMessages.slice(0, index),
+						{ ...target, mode: "steer" as const },
+						...this.ctx.compactionQueuedMessages.slice(index + 1),
+					];
+					this.ctx.updatePendingMessagesDisplay();
+					this.ctx.showStatus("Promoted queued message to steering", { dim: true });
+				}
+			}
+			return;
+		}
+		if (isLocalAgentSession(view) && (await view.sendQueuedSteeringMessageById(id))) {
+			this.ctx.updatePendingMessagesDisplay();
+		}
+	}
+
+	/** Remove and return the exact queued message identified by `id` within `kind`; undefined if claimed or gone. */
+	#takeQueuedMessageById(kind: "steering" | "follow-up", id: string): DequeuedMessage | undefined {
+		if (!id) return undefined;
+		const view = this.ctx.viewSession;
+		if (kind === "steering") {
+			const taken = view.takeQueuedMessageById?.("steering", id);
+			if (taken) return taken;
+			if (!this.ctx.focusedAgentId) {
+				const index = this.ctx.compactionQueuedMessages.findIndex(
+					entry => entry.mode === "steer" && queuedEntryId("compact", entry) === id,
+				);
+				if (index >= 0) {
+					const entry = this.ctx.compactionQueuedMessages[index]!;
+					this.ctx.compactionQueuedMessages = [
+						...this.ctx.compactionQueuedMessages.slice(0, index),
+						...this.ctx.compactionQueuedMessages.slice(index + 1),
+					];
+					return { text: entry.text, richText: entry.richText, images: entry.images, queue: "steering" };
+				}
+			}
+			return undefined;
+		}
+		const taken = view.takeQueuedMessageById?.("followUp", id);
+		if (taken) return taken;
+		if (!this.ctx.focusedAgentId) {
+			if (this.ctx.yieldCompaction && queuedEntryId("yield", this.ctx.yieldCompaction) === id) {
+				const yieldCompaction = this.ctx.yieldCompaction;
+				this.ctx.yieldCompaction = undefined;
+				this.#releaseHeldCompactionMessages(yieldCompaction);
+				return {
+					text: yieldCompaction.text,
+					richText: yieldCompaction.richText,
+					images: yieldCompaction.images,
+					queue: "followUp",
+				};
+			}
+			const index = this.ctx.compactionQueuedMessages.findIndex(
+				entry => entry.mode === "followUp" && queuedEntryId("compact", entry) === id,
+			);
+			if (index >= 0) {
+				const entry = this.ctx.compactionQueuedMessages[index]!;
+				this.ctx.compactionQueuedMessages = [
+					...this.ctx.compactionQueuedMessages.slice(0, index),
+					...this.ctx.compactionQueuedMessages.slice(index + 1),
+				];
+				return { text: entry.text, richText: entry.richText, images: entry.images, queue: "followUp" };
+			}
+		}
+		return undefined;
+	}
+
+	/** Release follow-ups/steers held behind a removed yield `/compact` so they stay deliverable in original order. */
+	#releaseHeldCompactionMessages(origin: { readonly sessionId?: string; readonly leafId?: string | null }): void {
+		if (this.ctx.session.isCompacting || this.ctx.compactionQueuedMessages.length === 0) return;
+		if (origin.sessionId !== undefined) {
+			this.ctx.compactionQueueOrigin = { sessionId: origin.sessionId, leafId: origin.leafId ?? null };
+		}
+		const session = this.ctx.session;
+		const busy = session.isStreaming || session.isRetrying;
+		if (!busy) {
+			void this.ctx.flushCompactionQueue({ willRetry: false });
+			return;
+		}
+		const needsIdle = this.ctx.compactionQueuedMessages.some(entry => {
+			const text = entry.richText ? richTextToLlmText(entry.richText) : entry.text;
+			return (
+				!this.#matchesBuiltinSlashCommand(text) &&
+				!isKnownSkillCommand(this.ctx, text, entry.richText) &&
+				this.ctx.isKnownSlashCommand(text)
+			);
+		});
+		if (!needsIdle) {
+			void this.ctx.flushCompactionQueue({ willRetry: true });
+			return;
+		}
+		void this.#flushHeldCompactionWhenIdle(session);
+	}
+
+	async #flushHeldCompactionWhenIdle(session: AgentSession): Promise<void> {
+		while (
+			this.ctx.session === session &&
+			!this.ctx.yieldCompaction &&
+			!session.isCompacting &&
+			this.ctx.compactionQueuedMessages.length > 0 &&
+			(session.isStreaming || session.isRetrying || session.isRunActive)
+		) {
+			await session.waitForIdle();
+			await session.waitForRunEnd();
+			if (session.isStreaming || session.isRetrying || session.isRunActive) await Bun.sleep(10);
+		}
+		if (
+			this.ctx.session !== session ||
+			this.ctx.yieldCompaction ||
+			session.isCompacting ||
+			this.ctx.compactionQueuedMessages.length === 0
+		) {
+			return;
+		}
+		await this.ctx.flushCompactionQueue({ willRetry: false });
 	}
 
 	/**

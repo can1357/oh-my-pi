@@ -332,7 +332,7 @@ function layerAnchor(node: UiNode): string {
 	return typeof props.anchor === "string" ? props.anchor : "center";
 }
 
-/** Overlay `block` onto `rows` at (`top`, `left`), cutting the rows underneath. */
+/** Overlay `block` onto `rows` at (`top`, `left`), cutting the rows underneath; returns each row's painted width. */
 function composite(
 	rows: string[],
 	block: Block,
@@ -340,13 +340,19 @@ function composite(
 	left: number,
 	width: number,
 	fullscreenSession: boolean,
-): void {
+): number[] {
+	const paintedWidths: number[] = [];
+	const maxWidth = Math.max(0, width - left);
 	for (let i = 0; i < block.rows.length; i++) {
 		const target = top + i;
-		if (target < 0 || target >= rows.length) continue;
+		if (target < 0 || target >= rows.length) {
+			paintedWidths.push(0);
+			continue;
+		}
 		const base = padTo(rows[target] ?? "", width);
 		const cell = block.rows[i]!;
 		const cellWidth = visibleWidth(cell);
+		paintedWidths.push(Math.min(maxWidth, cellWidth));
 		const before = padTo(base, left);
 		const afterStart = left + cellWidth;
 		// The tail keeps the base row's cells right of the overlay.
@@ -361,6 +367,7 @@ function composite(
 		}
 		rows[target] = `${before}\x1b[0m${cell}\x1b[0m${after}`;
 	}
+	return paintedWidths;
 }
 
 function sliceAfter(text: string, column: number): string {
@@ -509,6 +516,8 @@ export class TermBackend {
 	readonly #clock: Signal<number> = signal(Date.now(), { equals: false });
 	/** The hit under the pointer, from the last mouse report. */
 	readonly #hover: Signal<PointerHover | null> = signal<PointerHover | null>(null);
+	/** Whether terminal pointer tracking is active (synced from `Host.setMouse`). */
+	readonly #pointerActive: Signal<boolean> = signal(false);
 	readonly #hyperlinks: Signal<boolean>;
 	readonly #textSizing: Signal<boolean>;
 	#tick: Timer | undefined;
@@ -564,8 +573,13 @@ export class TermBackend {
 	#index: TranscriptIndex | undefined;
 	#pointer: TranscriptPointer | undefined;
 	#pointerFocused = true;
-	/** Nonmodal sheets and toasts cover transcript cells even where they have no widget hit. */
-	readonly #pointerCovers: { top: number; bottom: number; left: number; right: number; firstHit: number }[] = [];
+	/** Nonmodal sheets and toasts cover the cells each row actually paints, even without a widget hit. */
+	readonly #pointerCovers: {
+		readonly top: number;
+		readonly left: number;
+		readonly rowWidths: readonly number[];
+		readonly firstHit: number;
+	}[] = [];
 	/** Indices of the unsettled `main` nodes, ascending (recomputed when `main` or a settle mark changes). */
 	readonly #unsettled: Accessor<readonly number[]>;
 	#unsubscribe: (() => void)[] = [];
@@ -603,6 +617,7 @@ export class TermBackend {
 			reduceMotion: options.reduceMotion ?? (() => false),
 			spinnerInterval: () => read(options.spinnerInterval ?? DEFAULT_SPINNER_INTERVAL_MS),
 			hover: this.#hover,
+			pointer: this.#pointerActive,
 			hyperlinks,
 			...(allowTextSizing ? { textSizing: () => allowTextSizing() && terminalTextSizing() } : {}),
 			...(options.images ? { images: options.images } : {}),
@@ -1122,21 +1137,17 @@ export class TermBackend {
 						? Math.max(0, rows.length - block.rows.length)
 						: Math.max(0, Math.floor((rows.length - block.rows.length) / 2));
 			const left = Math.max(0, Math.floor((width - overlayCols) / 2));
-			if (this.#window)
-				this.#pointerCovers.push({
-					top,
-					bottom: top + block.rows.length,
-					left,
-					right: left + overlayCols,
-					firstHit: hits.length,
-				});
+			const firstHit = hits.length;
 			const fullscreenSession = !flush && screen === "fullscreen";
 			const restore =
 				fullscreenSession && this.#options.images
 					? maskOverlayImages(rows, top, block.rows.length, left, overlayCols, this.#options.images.rasterCell().w)
 					: undefined;
-			composite(rows, block, top, left, width, fullscreenSession);
+			const rowWidths = composite(rows, block, top, left, width, fullscreenSession);
 			restore?.();
+			if (rowWidths.some(rowWidth => rowWidth > 0)) {
+				this.#pointerCovers.push({ top, left, rowWidths, firstHit });
+			}
 			if (block.cursor) cursor = { row: top + block.cursor.row, col: left + block.cursor.col };
 			for (const hit of block.hits ?? []) hits.push({ hit, top, left });
 		};
@@ -1631,6 +1642,7 @@ export class TermBackend {
 			wheelLines: options.wheelLines ?? (() => 0),
 			copyOnSelect: options.copyOnSelect ?? (() => true),
 			copy: options.copySelection,
+			requestRender: () => this.requestRender(),
 		}));
 	}
 
@@ -1821,6 +1833,7 @@ export class TermBackend {
 	}
 
 	#onInput(event: InputEvent): void {
+		let render = true;
 		batch(() => {
 			switch (event.type) {
 				case "key":
@@ -1834,13 +1847,13 @@ export class TermBackend {
 					break;
 				}
 				case "mouse":
-					this.#onMouse(event.mouse);
+					render = this.#onMouse(event.mouse);
 					break;
 				default:
 					break;
 			}
 		});
-		this.requestRender();
+		if (render) this.requestRender();
 	}
 
 	#onKey(key: KeyEvent): void {
@@ -1854,25 +1867,25 @@ export class TermBackend {
 		this.#options.onKey?.(key);
 	}
 
-	#onMouse(mouse: MouseEvent): void {
+	#onMouse(mouse: MouseEvent): boolean {
 		if (this.#surface.layer() !== this.#hitLayer) {
 			this.clearHover();
-			return;
+			return false;
 		}
 		const viewportRow = this.#driver.viewportRow ? this.#driver.viewportRow(mouse.row) : mouse.row;
 		if (viewportRow === null) {
 			this.clearHover();
-			return;
+			return false;
 		}
 		const pointer =
 			this.#window?.wheel && (!this.#hitLayer?.length || this.#searchable()) ? this.#pointer : undefined;
-		if (pointer?.capture(mouse, viewportRow)) return;
-		const cover =
-			pointer &&
-			this.#pointerCovers.findLast(
-				rect =>
-					viewportRow >= rect.top && viewportRow < rect.bottom && mouse.col >= rect.left && mouse.col < rect.right,
-			);
+		if (pointer?.capture(mouse, viewportRow)) return true;
+		const cover = this.#pointerCovers.findLast(rect => {
+			const rowIndex = viewportRow - rect.top;
+			if (rowIndex < 0 || rowIndex >= rect.rowWidths.length) return false;
+			const rowWidth = rect.rowWidths[rowIndex]!;
+			return rowWidth > 0 && mouse.col >= rect.left && mouse.col < rect.left + rowWidth;
+		});
 		const firstHit = cover ? cover.firstHit : 0;
 		// Unfocused, only wheel reports reach here and no motion follows, so a hover they set would stick.
 		if (this.#pointerFocused || !this.#window) this.#trackHover(viewportRow, mouse.col, firstHit);
@@ -1886,22 +1899,23 @@ export class TermBackend {
 			const widget = widgetFor(hit.node);
 			if (widget?.mouse?.(hit.node, mouse, { row, col }, this.#widgetContext(path), hit)) {
 				if (mouse.action === "press" && mouse.button === "left") pointer?.reset();
-				return;
+				return true;
 			}
 			if (mouse.action === "press" && mouse.button === "left" && hit.act) {
 				pointer?.reset();
 				bubbleEvent(path, { type: "action", key: keypathOf(path), act: hit.act, mods: mouse.mods });
-				return;
+				return true;
 			}
 			if (mouse.action === "press" && mouse.button === "left" && hit.item !== undefined) {
 				pointer?.reset();
 				bubbleEvent(path, { type: "select", key: keypathOf(path), item: hit.item });
-				return;
+				return true;
 			}
 		}
 		if (pointer && !cover) {
-			pointer.input(mouse, viewportRow);
+			return pointer.input(mouse, viewportRow);
 		}
+		return false;
 	}
 
 	/** Point the hover state at the topmost hit under the pointer (painters band it via `cx.hovered`). */
@@ -1922,6 +1936,12 @@ export class TermBackend {
 		const current = this.#hover.peek();
 		if (current?.node === next?.node && current?.item === next?.item && current?.act === next?.act) return;
 		this.#hover.set(next);
+	}
+
+	/** Record whether terminal pointer tracking is enabled; disabling it also clears hover. */
+	setPointerActive(active: boolean): void {
+		this.#pointerActive.set(active);
+		if (!active) this.clearHover();
 	}
 
 	/** Forget the hit under the pointer (pointer tracking went off: no report would ever clear it). */

@@ -508,4 +508,22 @@ describe("queued messages of a focused worker-homed session", () => {
 		await running;
 		expect((await probe.report("W1")).userTexts).toEqual(["[hold] working"]);
 	});
+
+	it("takeQueuedMessageById refuses a claimed remote steering entry without falling back to a follow-up", async () => {
+		const { probe, remote, running } = await followUpBehindHeldTurn("keep this follow-up");
+		await remote.steer("steer to claim");
+		await waitFor(() => remote.getQueuedMessages().steering.includes("steer to claim"));
+		const snap = remote.getQueuedMessages();
+		const steerId = snap.ids?.steering.at(-1) ?? "";
+		expect(steerId).not.toBe("");
+
+		// The worker claims the steering entry before the mirror patch removes its chip.
+		expect(remote.claimQueued([steerId])).toEqual([]);
+		expect(remote.takeQueuedMessageById("steering", steerId)).toBeUndefined();
+		// Unrelated follow-up must remain completely untouched.
+		expect(remote.getQueuedMessages().followUp).toEqual(["keep this follow-up"]);
+
+		await probe.release();
+		await running;
+	});
 });

@@ -783,7 +783,85 @@ export class RemoteAgentSession implements AgentViewSession {
 	}
 
 	getQueuedMessages(): QueueSnapshot {
-		return this.#view.queuedMessages;
+		const chips = this.#view.queuedMessages;
+		const restorable = this.#view.restorableQueue;
+		const mapIds = (len: number, entries: readonly SessionQueuedEntry[]): string[] => {
+			const ids = Array.from({ length: len }, () => "");
+			const offset = len - entries.length;
+			for (let i = 0; i < entries.length; i++) {
+				const entry = entries[i]!;
+				const chipIndex = offset + i;
+				if (
+					chipIndex >= 0 &&
+					chipIndex < len &&
+					!entry.claimed &&
+					!this.#settledQueued.has(entry.id) &&
+					!this.#withdrawnQueued.has(entry.id)
+				) {
+					ids[chipIndex] = entry.id;
+				}
+			}
+			return ids;
+		};
+		return {
+			...chips,
+			ids: {
+				steering: mapIds(chips.steering.length, restorable.steering),
+				followUp: mapIds(chips.followUp.length, restorable.followUp),
+			},
+		};
+	}
+
+	/**
+	 * Restore one specific user-authored queued entry identified by `id` in `queue`,
+	 * returning undefined if the home already claimed, settled, or withdrew it.
+	 * Never falls back to another entry or queue.
+	 */
+	takeQueuedMessageById(queue: "steering" | "followUp", id: string): DequeuedMessage | undefined {
+		if (!id) return undefined;
+		const restorable = this.#view.restorableQueue;
+		const entries = queue === "steering" ? restorable.steering : restorable.followUp;
+		const index = entries.findIndex(
+			entry =>
+				entry.id === id &&
+				!entry.claimed &&
+				!this.#settledQueued.has(entry.id) &&
+				!this.#withdrawnQueued.has(entry.id),
+		);
+		if (index < 0) return undefined;
+		const popped = entries[index]!;
+		const chips = this.#view.queuedMessages;
+		if (queue === "steering") {
+			const chip = chips.steering.length - (entries.length - index);
+			this.#view = {
+				...this.#view,
+				restorableQueue: { steering: withoutIndex(entries, index), followUp: restorable.followUp },
+				queuedMessages: {
+					...chips,
+					steering: chip >= 0 ? withoutIndex(chips.steering, chip) : chips.steering,
+					richText: chips.richText && {
+						...chips.richText,
+						steering: chip >= 0 ? withoutIndex(chips.richText.steering, chip) : chips.richText.steering,
+					},
+				},
+			};
+		} else {
+			const chip = chips.followUp.length - (entries.length - index);
+			this.#view = {
+				...this.#view,
+				restorableQueue: { steering: restorable.steering, followUp: withoutIndex(entries, index) },
+				queuedMessages: {
+					...chips,
+					followUp: chip >= 0 ? withoutIndex(chips.followUp, chip) : chips.followUp,
+					richText: chips.richText && {
+						...chips.richText,
+						followUp: chip >= 0 ? withoutIndex(chips.richText.followUp, chip) : chips.richText.followUp,
+					},
+				},
+			};
+		}
+		this.#withdraw(popped.id);
+		return { ...popped.message, queue };
 	}
 
 	/**
