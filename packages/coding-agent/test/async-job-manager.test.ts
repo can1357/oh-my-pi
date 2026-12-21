@@ -571,7 +571,7 @@ describe("AsyncJobManager", () => {
 			await settle(manager);
 			const job = manager.getJob(jobId);
 			if (!job) throw new Error("expected job row");
-			job.resultTail = { streamId: 0, uri: "local://7.log", from: 281, lines: ["281"] };
+			job.resultTail = { streamId: 0, uri: "local://7.log", from: 281, lines: ["281"], spilled: true };
 
 			expect(manager.consumeJobResults([jobId])).toBe(1);
 			vi.advanceTimersByTime(25);

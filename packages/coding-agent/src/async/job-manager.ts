@@ -1495,11 +1495,10 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		return jobsSettled && drained;
 	}
 
-	/** Whether a consumed result's row can take the short grace: a spilled (non-`proc://`) tail, or no tail at all. */
+	/** Whether a consumed result's row can take the short grace: no tail, or a tail spilled out of `proc://`. */
 	#consumedResultMayShorten(job: AsyncJob): boolean {
-		if (job.origin !== "shellChild") return true;
-		const uri = job.resultTail?.uri;
-		return uri === undefined || !uri.startsWith("proc://");
+		if (job.origin !== "shellChild" || !job.resultTail) return true;
+		return job.resultTail.spilled === true;
 	}
 
 	#consumeJobResult(jobId: string): boolean {
