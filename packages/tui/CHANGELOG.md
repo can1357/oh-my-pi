@@ -6,6 +6,23 @@
 
 - Test harnesses can observe input held by the terminal tokenizer through `TokenizerOptions.observePending` without changing key delivery or timers ([#23928](https://github.com/can1357/oh-my-pi/pull/23928) by [@sjawhar](https://github.com/sjawhar)).
 
+## [19.8.15] - 2026-12-27
+
+### Fixed
+
+- Fixed dropped scroll requests when Tern rebuilds a pane in the same update ([#24211](https://github.com/can1357/oh-my-pi/issues/24211)).
+- Fixed inline images disappearing when displayed again or lingering after being moved or removed in terminals that support Kitty graphics without placeholders, such as Konsole ([#24556](https://github.com/can1357/oh-my-pi/issues/24556)).
+- Fixed deleted text remaining visible in the Tern prompt after inserting, deleting, or replacing an emoji next to another emoji ([#24128](https://github.com/can1357/oh-my-pi/pull/24128) by [@jefgen](https://github.com/jefgen)).
+
+## [19.8.13] - 2026-12-24
+
+### Fixed
+
+- Terminal Markdown displays punctuation in `marks` labels literally and applies marks with a `from`/`to` range only to that range, even when the same text appears elsewhere. Use `shieldLiteral` to preserve punctuation in labels you style yourself ([#23975](https://github.com/can1357/oh-my-pi/pull/23975) by [@Xytronix](https://github.com/Xytronix)).
+- In Tern extension views opened with `ctx.ui.custom`, text fields no longer show a caret while the view handles keyboard input. Clicking a field gives it keyboard focus ([#23804](https://github.com/can1357/oh-my-pi/issues/23804)).
+- Code previews now syntax-highlight GLSL shader files, including `.comp`, `.vert`, and `.frag` ([#23853](https://github.com/can1357/oh-my-pi/issues/23853)).
+- Fixed an issue where Tern agent views could open blank when the main chat was very long ([#24032](https://github.com/can1357/oh-my-pi/pull/24032) by [@Xytronix](https://github.com/Xytronix)).
+
 ## [19.8.7] - 2026-12-21
 
 ### Added

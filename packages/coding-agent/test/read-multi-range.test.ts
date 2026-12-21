@@ -6,14 +6,18 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { EditTool } from "@oh-my-pi/pi-coding-agent/edit";
 import type { ClientBridge } from "@oh-my-pi/pi-coding-agent/session/client-bridge";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
-import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
+import { ReadTool, SNAPSHOT_MAX_BYTES } from "@oh-my-pi/pi-coding-agent/tools/read";
 import { removeWithRetries } from "@oh-my-pi/pi-utils";
 
 import { fileToolSession, textOutput } from "./helpers/Ucodingagen26";
 
 function createSession(cwd: string, bridge?: ClientBridge): ToolSession {
 	return fileToolSession(cwd, {
-		settings: Settings.isolated({ "edit.mode": "hashline", "read.summarize.enabled": false }),
+		settings: Settings.isolated({
+			"edit.mode": "hashline",
+			"read.defaultLimit": 300,
+			"read.summarize.enabled": false,
+		}),
 		getClientBridge: bridge ? () => bridge : undefined,
 	});
 }
@@ -91,6 +95,52 @@ describe("read tool multi-range selector", () => {
 		expect(text).toContain("3:line 3");
 		expect(text).toContain("5:line 5");
 		expect(text).toContain("Range 999-1000 is beyond end of file (10 lines total); skipped");
+	});
+
+	it("reports the continuation for only the open range that hits the line limit", async () => {
+		const text = await readFile("numbered.txt", makeNumberedContent(700), "1-5,151-");
+		expect(text).toContain("5:line 5");
+		expect(text).toContain("450:line 450");
+		expect(text).not.toContain("451:line 451");
+		expect(text.match(/^\[Range .*$/gm)).toEqual([
+			"[Range 151- stopped before line 451 at the 300-line limit (700 lines total). Use :451- to continue]",
+		]);
+	});
+
+	it.each([449, 450])("does not report a line limit when the open range reaches line %i at EOF", async last => {
+		const text = await readFile("numbered.txt", makeNumberedContent(last), "1-5,151-");
+		expect(text).toContain(`${last}:line ${last}`);
+		expect(text).not.toContain("to continue");
+	});
+
+	it.each([3300, 3001])("continues a bounded range only when needed, with requested end %i", async end => {
+		const cwd = await fs.realpath(tmpDir);
+		await Bun.write(path.join(cwd, "artifacts", "local", "0.log"), makeNumberedContent(3600));
+		const result = await new ReadTool(createSession(cwd)).execute("read", {
+			path: `local://0.log:2-${end},3500-3501`,
+		});
+		const text = textOutput(result);
+		expect(text).toContain("3001:line 3001");
+		expect(text).not.toContain("3002:line 3002");
+		expect(text).toContain("3501:line 3501");
+		if (end === 3300) {
+			expect(text).toContain(
+				"[Range 2-3300 stopped before line 3002 at the 3000-line limit (3600 lines total). Use local://0.log:3002-3300 to continue]",
+			);
+		} else {
+			expect(text).not.toContain("to continue");
+		}
+	});
+
+	it("keeps the selected bytes of a capped streamed raw read and continues it without a scan to EOF", async () => {
+		const lines = makeNumberedContent(700).split("\n");
+		lines[450] = "x".repeat(SNAPSHOT_MAX_BYTES);
+		await Bun.write(path.join(tmpDir, "streamed.txt"), `${lines.join("\r\n")}\r\n`);
+		const result = await new ReadTool(createSession(tmpDir)).execute("read", { path: "streamed.txt:raw:1-5,151-" });
+		expect(textOutput(result)).toBe(`${lines.slice(0, 5).concat(lines.slice(150, 450)).join("\r\n")}\r\n`);
+		expect(result.details?.notes ?? []).toContain(
+			"[Range 151- stopped before line 451 at the 300-line limit (4.0MB total; not scanned to EOF). Use :raw:451- to continue]",
+		);
 	});
 
 	it("supports +count in each range", async () => {

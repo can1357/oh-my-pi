@@ -104,6 +104,7 @@ import snapcompactArchiveContextPrompt from "./prompts/snapcompact-archive-conte
 
 import {
 	addSummaryFileOps,
+	collectToolResultsByCallId,
 	escapeSummaryBoundaryTags,
 	extractFileOpsFromMessage,
 	incompleteOutputError,
@@ -122,10 +123,11 @@ export interface CompactionDetails {
 }
 
 /**
- * Extract file operations from messages and previous compaction entries.
+ * Extract file operations from the first `end` messages and the previous compaction entry.
  */
 function extractFileOperations(
 	messages: AgentMessage[],
+	end: number,
 	entries: SessionEntry[],
 	prevCompactionIndex: number,
 ): snapcompact.FileOperations {
@@ -139,10 +141,8 @@ function extractFileOperations(
 		}
 	}
 
-	// Extract from tool calls in messages
-	for (const msg of messages) {
-		extractFileOpsFromMessage(msg, fileOps);
-	}
+	const toolResults = collectToolResultsByCallId(messages);
+	for (let i = 0; i < end; i++) extractFileOpsFromMessage(messages[i], fileOps, toolResults);
 
 	return fileOps;
 }
@@ -786,9 +786,15 @@ export interface SummaryOptions {
 	 * Prompt-cache key for remote compaction requests, gated against the request
 	 * they send (`remoteCompaction.api`/`model` override, see
 	 * `remoteCompactionPolicyModel`). Defaults to {@link promptCacheKey} only when
-	 * omitted; an explicit `undefined` means the remote target gets no key.
+	 * omitted; an explicit `undefined` means the remote target gets no explicit
+	 * prompt-cache key (falling back to `sessionId`, never `promptCacheKey`).
 	 */
 	remotePromptCacheKey?: string;
+	/**
+	 * Codex cache route the live turns of a fork use (`StreamOptions.cacheAffinitySessionId`).
+	 * Without it a compaction routes away from the cached prefix and replaces the session's socket.
+	 */
+	cacheAffinitySessionId?: string;
 	/** Mutable provider state used to keep Codex compaction on the live session identity. */
 	providerSessionState?: Map<string, ProviderSessionState>;
 	/** Whether Codex remote compaction should prefer the provider WebSocket transport. */
@@ -1053,6 +1059,7 @@ export async function generateSummary(
 			inputBudget = carriedTokens + Math.max(minSummaryInputTokens(model), Math.floor(sent / 2));
 			continue;
 		}
+		if (!carriedSummary.trim()) throw new Error("Summarization failed: empty summary");
 		start = end;
 	} while (start < llmMessages.length);
 	return carriedSummary ?? "";
@@ -1108,6 +1115,7 @@ function completeSummaryPrompt(
 			fetch: options?.fetch,
 			sessionId: options?.sessionId,
 			promptCacheKey: options?.promptCacheKey,
+			cacheAffinitySessionId: options?.cacheAffinitySessionId,
 			providerSessionState: options?.providerSessionState,
 			cursorRole: "fork",
 			...(options?.isolateCompactionTransport ? { preferWebsockets: false } : {}),
@@ -1240,6 +1248,12 @@ export interface HandoffFromContextOptions {
 	 * instead of resolving the effort from {@link thinkingLevel}.
 	 */
 	conversationShaped?: boolean;
+	/**
+	 * The request runs on the conversation's own provider session, so it is sent once. After a failed
+	 * attempt that session may already hold the handoff turn: a resend would no longer match it and replay
+	 * cold, and the auto-`tool_choice` retry could call tools inside the live conversation.
+	 */
+	liveSession?: boolean;
 }
 
 /**
@@ -1281,9 +1295,9 @@ export async function generateHandoffFromContext(
 		telemetry: options.telemetry,
 		oneshotKind: "handoff",
 		completeImpl: options.completeImpl,
-		retry: {},
+		retry: options.liveSession ? undefined : {},
 	});
-	if (response.stopReason === "error" && shouldRetryHandoffWithAutoToolChoice(response)) {
+	if (response.stopReason === "error" && !options.liveSession && shouldRetryHandoffWithAutoToolChoice(response)) {
 		response = await instrumentedCompleteSimple(
 			model,
 			context,
@@ -1353,6 +1367,8 @@ async function generateShortSummary(
 	signal?: AbortSignal,
 	options?: SummaryOptions,
 ): Promise<string | undefined> {
+	// Cancellation ends before any request: no short summary starts on an aborted signal.
+	if (signal?.aborted) throw new AIError.AbortError("Short summary aborted", { cause: signal?.reason });
 	const maxTokens = Math.min(512, Math.floor(0.2 * reserveTokens));
 	const llmMessages = (options?.convertToLlm ?? defaultConvertToLlm)(recentMessages);
 	const conversationText = serializeConversationForSummary(
@@ -1400,6 +1416,7 @@ async function generateShortSummary(
 					fetch: options?.fetch,
 					sessionId: options?.sessionId,
 					promptCacheKey: options?.promptCacheKey,
+					cacheAffinitySessionId: options?.cacheAffinitySessionId,
 					providerSessionState: options?.providerSessionState,
 					cursorRole: "fork",
 					...(options?.isolateCompactionTransport ? { preferWebsockets: false } : {}),
@@ -1728,15 +1745,13 @@ function prepareCompactionUnlabeled(
 		recentEntryIds.push(compactionEntries[i].id);
 	}
 
-	// Extract file operations from messages and previous compaction
-	const fileOps = extractFileOperations(messagesToSummarize, pathEntries, prevCompactionIndex);
-
-	// Also extract file ops from turn prefix if splitting
-	if (cutPoint.isSplitTurn) {
-		for (const msg of turnPrefixMessages) {
-			extractFileOpsFromMessage(msg, fileOps);
-		}
-	}
+	// Everything before the first kept entry: the messages to summarize, then a split turn's prefix.
+	const fileOps = extractFileOperations(
+		compactionMessages,
+		cutPoint.firstKeptEntryIndex,
+		pathEntries,
+		prevCompactionIndex,
+	);
 
 	return {
 		firstKeptEntryId,
@@ -1834,6 +1849,30 @@ function compactionV2NativeInput(input: unknown, keepItemStatus: boolean): Array
 		items.push(item);
 	}
 	return degradeUnresolvedBlobHistoryItems(stripOpenAIResponsesOutputOnlyStatusesForReplay(items, { keepItemStatus }));
+}
+
+/**
+ * Apply the remote-gated `prompt_cache_key` onto a body that inherited a frozen
+ * live wire root. Uses the serializer-resolved key (`remotePromptCacheKey ?? sessionId`,
+ * normalized and breakpoint-model-gated) so normal sessions keep their `sessionId`
+ * fallback while an explicit `remotePromptCacheKey: undefined` never leaks a live
+ * turn's shared family key. Keeps the field omitted when the live root itself sent
+ * no key (e.g. `cacheRetention: "none"`) and no explicit remote key was supplied.
+ */
+function applyInheritedCompactionPromptCacheKey(
+	body: OpenAICodexCompactionBody,
+	liveRoot: Readonly<Record<string, unknown>>,
+	serializedKey: unknown,
+	remotePromptCacheKey: string | undefined,
+): void {
+	const resolvedKey = typeof serializedKey === "string" ? serializedKey : undefined;
+	const effectiveKey =
+		liveRoot.prompt_cache_key === undefined && remotePromptCacheKey === undefined ? undefined : resolvedKey;
+	if (effectiveKey !== undefined) {
+		body.prompt_cache_key = effectiveKey;
+	} else {
+		delete body.prompt_cache_key;
+	}
 }
 
 /** One native protocol's failure, and whether its transport already retried transient errors. */
@@ -2085,6 +2124,7 @@ export async function compact(
 			const baseRequestOptions = {
 				sessionId: summaryOptions.sessionId,
 				promptCacheKey: summaryOptions.remotePromptCacheKey,
+				cacheAffinitySessionId: summaryOptions.cacheAffinitySessionId,
 				retainedMessageBudget: settings.v2RetainedMessageBudget,
 			};
 			const live = await buildLiveRemoteContext(includeTail, previousReplacementHistory);
@@ -2144,7 +2184,13 @@ export async function compact(
 				const responsesLite = liveCodex?.responsesLite ?? compactionUsesResponsesLite(model);
 				const codexBody = await buildTransformedCodexRequestBody(
 					model,
-					{ systemPrompt, messages, tools: requestTools, inactiveTools: live?.inactiveTools },
+					{
+						systemPrompt,
+						messages,
+						tools: requestTools,
+						inactiveTools: live?.inactiveTools,
+						supersededTools: live?.supersededTools,
+					},
 					{
 						reasoning: nativeCompactionEffort(model, summaryOptions),
 						forceReasoningOff:
@@ -2168,11 +2214,12 @@ export async function compact(
 					? { ...liveCodex.root, model: codexBody.model, input: nativeInput }
 					: { ...codexBody, input: nativeInput };
 				if (liveCodex) {
-					if (summaryOptions.remotePromptCacheKey !== undefined) {
-						turnBody.prompt_cache_key = summaryOptions.remotePromptCacheKey;
-					} else {
-						delete turnBody.prompt_cache_key;
-					}
+					applyInheritedCompactionPromptCacheKey(
+						turnBody,
+						liveCodex.root,
+						codexBody.prompt_cache_key,
+						summaryOptions.remotePromptCacheKey,
+					);
 				}
 				for (const message of userMessages) {
 					const userBody = await buildTransformedCodexRequestBody(
@@ -2200,7 +2247,13 @@ export async function compact(
 			};
 			const turnBody = await buildCompactionV2TurnBody(
 				model,
-				{ systemPrompt, messages, tools: requestTools, inactiveTools: live?.inactiveTools },
+				{
+					systemPrompt,
+					messages,
+					tools: requestTools,
+					inactiveTools: live?.inactiveTools,
+					supersededTools: live?.supersededTools,
+				},
 				turnOptions,
 				summaryOptions.providerSessionState,
 			);
@@ -2235,11 +2288,12 @@ export async function compact(
 					model: turnBody.model,
 					input: nativeInput,
 				};
-				if (summaryOptions.remotePromptCacheKey !== undefined) {
-					resolvedBody.prompt_cache_key = summaryOptions.remotePromptCacheKey;
-				} else {
-					delete resolvedBody.prompt_cache_key;
-				}
+				applyInheritedCompactionPromptCacheKey(
+					resolvedBody,
+					liveResponsesRoot,
+					turnBody.prompt_cache_key,
+					summaryOptions.remotePromptCacheKey,
+				);
 			} else {
 				if (summaryOptions.thinkingLevel === ThinkingLevel.Off) {
 					// Off sends no reasoning: a normal turn retries an effort the host
@@ -2366,6 +2420,7 @@ export async function compact(
 						fetch: summaryOptions.fetch,
 						sessionId: summaryOptions.sessionId,
 						promptCacheKey: summaryOptions.remotePromptCacheKey,
+						cacheAffinitySessionId: summaryOptions.cacheAffinitySessionId,
 						providerSessionState: summaryOptions.providerSessionState,
 						codexCompaction: summaryOptions.codexCompaction,
 						rewriteOutputs,
@@ -2468,7 +2523,10 @@ export async function compact(
 				: safeCut === originalCut
 					? firstKeptEntryId
 					: (recentEntryIds?.[safeCut - originalCut] ?? "");
-		for (let i = originalCut; i < safeCut; i++) extractFileOpsFromMessage(allMessages[i], fileOps);
+		if (safeCut > originalCut) {
+			const toolResults = collectToolResultsByCallId(allMessages);
+			for (let i = originalCut; i < safeCut; i++) extractFileOpsFromMessage(allMessages[i], fileOps, toolResults);
+		}
 		const summarizedMessages = [
 			...(previousSummaryMessage ? [previousSummaryMessage] : []),
 			...allMessages.slice(0, safeCut),
@@ -2701,6 +2759,8 @@ async function generateTurnPrefixSummary(
 	signal?: AbortSignal,
 	options?: SummaryOptions,
 ): Promise<string> {
+	// Cancellation ends before any request: no turn prefix starts on an aborted signal.
+	if (signal?.aborted) throw new AIError.AbortError("Turn prefix summarization aborted", { cause: signal?.reason });
 	const maxTokens = Math.min(Math.floor(0.5 * reserveTokens), MAX_SUMMARY_TOKENS); // Smaller budget for turn prefix
 
 	const llmMessages = (options?.convertToLlm ?? defaultConvertToLlm)(messages);
@@ -2720,6 +2780,9 @@ async function generateTurnPrefixSummary(
 		"compaction_turn_prefix",
 	);
 
+	if (response.stopReason === "aborted") {
+		throw new AIError.AbortError("Turn prefix summarization aborted", { cause: signal?.reason });
+	}
 	if (response.stopReason === "error") {
 		throw createSummarizationError("Turn prefix summarization failed", response);
 	}
@@ -2727,5 +2790,7 @@ async function generateTurnPrefixSummary(
 		throw new Error(incompleteOutputError("Turn prefix summarization failed"));
 	}
 
-	return joinTextContent(response.content);
+	const summary = joinTextContent(response.content);
+	if (!summary.trim()) throw new Error("Turn prefix summarization failed: empty summary");
+	return summary;
 }

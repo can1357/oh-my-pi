@@ -1012,6 +1012,8 @@ export interface ExtensionLiveSession {
 }
 
 export interface ExtensionContext {
+	/** Effective session mode (ACP reports `always-ask` for the implicit `yolo` default), not a decision for a particular call; `undefined` without a session. */
+	getApprovalMode(): ApprovalMode | undefined;
 	/** UI methods for user interaction */
 	ui: ExtensionUIContext;
 	/** Current run mode. Use `"tui"` to guard terminal-only UI such as custom components. */
@@ -1883,6 +1885,15 @@ export interface AgentViewChangedEvent {
 	sessionId: string;
 }
 
+/** Veto only, after rewrites and approval. Each handler gets its own sanitized copy. */
+export interface FinalToolCallEvent extends ToolEventIdentity {
+	type: "tool_call_final";
+	toolName: string;
+	input: Record<string, unknown>;
+	/** The tool runs with named secrets that `input` shows as placeholders. */
+	masked: boolean;
+}
+
 interface ToolCallEventBase extends ToolEventIdentity {
 	type: "tool_call";
 }
@@ -2015,6 +2026,7 @@ export type ExtensionEvent =
 	| UserPythonEvent
 	| InputEvent
 	| ToolCallEvent
+	| FinalToolCallEvent
 	| ToolResultEvent
 	| ToolApprovalRequestedEvent
 	| ToolApprovalResolvedEvent
@@ -2208,6 +2220,9 @@ export type ShortcutConflict =
  * Methods retain their extension binding when destructured or passed as callbacks.
  */
 export interface ExtensionAPI {
+	/** Feature detection for extensions that must fall back to tool_call on older hosts. */
+	readonly supportsFinalToolCall?: true;
+
 	// =========================================================================
 	// Module Access
 	// =========================================================================
@@ -2305,6 +2320,7 @@ export interface ExtensionAPI {
 	on(event: "mode_changed", handler: ExtensionHandler<ModeChangedEvent>): void;
 	on(event: "agent_view_changed", handler: ExtensionHandler<AgentViewChangedEvent>): void;
 	on(event: "tool_call", handler: ExtensionHandler<ToolCallEvent, ToolCallEventResult>): void;
+	on(event: "tool_call_final", handler: ExtensionHandler<FinalToolCallEvent, { block: true; reason: string }>): void;
 	on(event: "tool_result", handler: ExtensionHandler<ToolResultEvent, ToolResultEventResult>): void;
 	on(event: "user_bash", handler: ExtensionHandler<UserBashEvent, UserBashEventResult>): void;
 	on(event: "user_python", handler: ExtensionHandler<UserPythonEvent, UserPythonEventResult>): void;
@@ -2633,6 +2649,12 @@ export interface ExtensionAPI {
 	 */
 	unregisterProvider(name: string): void;
 
+	/**
+	 * Whether this omp knows the rule directive `name`, for {@link ProviderConfig.rules}. Absent on
+	 * versions before it: call it as `pi.supportsCatalogRule?.(name)`.
+	 */
+	supportsCatalogRule(name: string): boolean;
+
 	/** Shared event bus for extension communication. */
 	events: EventBus;
 }
@@ -2644,16 +2666,17 @@ export interface ExtensionAPI {
 /**
  * Configuration for registering a provider via pi.registerProvider().
  *
- * `stream`, `generateImage`, `webSearch`, `discoverModels`, and `rules` take
- * over a built-in provider without redefining its models: they replace its
- * request adapter, image generation, grounded web search request, and roster
- * fetch, and set KDL rule directives for its models. `credentials` lends its
+ * `stream`, `generateImage`, `webSearch`, `discoverModels`, and the rule fields
+ * (`rules`, `optionalRules`) take over a built-in provider
+ * without redefining its models: they replace its request adapter, image
+ * generation, grounded web search request, and roster fetch, and set KDL rule
+ * directives for its models. `credentials` lends its
  * pool OAuth logins kept fresh elsewhere, beside the stored ones. Removed again
  * when the extension unloads.
  */
 export interface ProviderConfig extends Pick<
 	ProviderConfigInput,
-	"stream" | "generateImage" | "webSearch" | "discoverModels" | "rules" | "credentials"
+	"stream" | "generateImage" | "webSearch" | "discoverModels" | "rules" | "optionalRules" | "credentials"
 > {
 	/** Base URL for the API endpoint. Required when defining models. */
 	baseUrl?: string;
@@ -2719,7 +2742,7 @@ export interface ProviderModelConfig {
 	/** Optional canonical thinking capability metadata for per-model effort support. */
 	thinking?: Model["thinking"];
 	/** Supported input types. */
-	input: ("text" | "image" | "audio")[];
+	input: Model["input"];
 	/** Snapcompact frame shape for this model, replacing the model line's default (see `Model.snapcompactShape`). */
 	snapcompactShape?: Model["snapcompactShape"];
 	/** Cost per million tokens. */
@@ -2732,6 +2755,10 @@ export interface ProviderModelConfig {
 	maxContextWindow?: number;
 	/** Maximum output tokens. */
 	maxTokens: number;
+	/** Never send an output cap for this model; overrides an `omit-max-output-tokens` rule either way. */
+	omitMaxOutputTokens?: boolean;
+	/** When forked side turns share this model's prompt cache; overrides a `side-turn-cache` rule. */
+	sideTurnCache?: Model["sideTurnCache"];
 	/** WebSocket preference within catalog policy; explicit false disables transport selection. */
 	preferWebsockets?: boolean;
 	/** Custom headers for this model. */
@@ -2902,6 +2929,9 @@ export interface ExtensionRuntime extends ExtensionRuntimeState, ExtensionAction
 export interface Extension {
 	path: string;
 	resolvedPath: string;
+	/** Inline factories can be rebound without importing a source file. */
+	factory?: ExtensionFactory;
+	disposeEvents?: () => void;
 	label?: string;
 	handlers: Map<string, HandlerFn[]>;
 	tools: Map<string, RegisteredTool<any, any>>;

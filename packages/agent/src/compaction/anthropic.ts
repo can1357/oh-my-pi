@@ -297,6 +297,7 @@ export async function requestAnthropicNativeCompaction(
 			promptCacheKey: options.promptCacheKey,
 			providerSessionState: options.providerSessionState,
 			maxInFlightRequests: options.maxInFlightRequests,
+			cursorRole: "fork",
 			forceReasoningOff: options.forceReasoningOff,
 			omitDemotedReasoning: options.omitDemotedReasoning,
 			anthropicCompaction: { instructions: request.instructions, filesDueBefore: request.filesDueBefore },

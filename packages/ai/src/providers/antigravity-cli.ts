@@ -92,12 +92,24 @@ async function runStep(
 		signal: options.signal,
 		credentialVersion: agyCredentialVersion(options.apiKey),
 	};
+	if (options.oneOff) {
+		const host = new AgyHost();
+		try {
+			await host.step(model, context, stepOptions, writer);
+		} finally {
+			await host.dispose();
+		}
+		return;
+	}
 	const sessions = options.providerSessionState;
 	const sessionId = options.sessionId ?? "default";
 	const key = sessionKey(sessionId);
 	if (sessions) {
 		const existing = sessions.get(key);
-		const host = existing instanceof AgyHost ? existing : new AgyHost({}, { id: sessionId, key, states: sessions });
+		const host =
+			existing instanceof AgyHost
+				? existing
+				: new AgyHost({}, { id: sessionId, key, states: sessions, ownerId: options.sessionId });
 		if (host !== existing) sessions.set(key, host);
 		await host.step(model, context, stepOptions, writer);
 		return;
