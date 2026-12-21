@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added `anthropic/claude-voice-stream` (`kind "stt"`, `anthropic-voice-stream` runner API): Claude subscription speech-to-text over Claude Code's `/voice` socket, OAuth only ([#19187](https://github.com/can1357/oh-my-pi/pull/19187) by [@Xytronix](https://github.com/Xytronix))
+
 ## [19.8.6] - 2026-12-20
 
 ### Fixed
