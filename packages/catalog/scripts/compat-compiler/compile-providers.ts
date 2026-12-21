@@ -25,6 +25,8 @@ import type {
 	SeedBundlePolicy,
 } from "../../src/compat/types";
 import {
+	INPUT_MODALITIES,
+	type InputModality,
 	KIND_API_KINDS,
 	RUNNER_APIS,
 	type Api,
@@ -63,7 +65,6 @@ const KNOWN_APIS = [
 	"cursor-agent",
 	"gitlab-duo-agent",
 	"devin-agent",
-	"factory-droid-agent",
 	"antigravity-acp",
 	"apple-foundation-models",
 ] as const satisfies readonly KnownApi[];
@@ -150,8 +151,8 @@ function propNumber(node: KdlNodeView, name: string): number | undefined {
 	return prop.value;
 }
 
-function singleBoolean(node: KdlNodeView): boolean {
-	validateProps(node, []);
+function singleBoolean(node: KdlNodeView, props: readonly string[] = []): boolean {
+	validateProps(node, props);
 	if (node.args.length !== 1 || typeof node.args[0] !== "boolean" || node.children) malformed(node);
 	return node.args[0];
 }
@@ -190,11 +191,12 @@ function parseCost(node: KdlNodeView): TokenCost {
 	return { input, output, cacheRead, cacheWrite };
 }
 
-function parseInput(node: KdlNodeView): ("text" | "image" | "audio")[] {
-	const input: ("text" | "image" | "audio")[] = [];
+function parseInput(node: KdlNodeView): InputModality[] {
+	const input: InputModality[] = [];
 	for (const value of stringList(node)) {
-		if ((value !== "text" && value !== "image" && value !== "audio") || input.includes(value)) malformed(node);
-		input.push(value);
+		const modality = INPUT_MODALITIES.find(candidate => candidate === value);
+		if (!modality || input.includes(modality)) malformed(node);
+		input.push(modality);
 	}
 	return input;
 }
@@ -212,7 +214,7 @@ function parseModel(node: KdlNodeView, provider: string, defaults: SeedDefaults)
 	const records = API_COMPAT_RECORDS[api] ?? [];
 
 	let reasoning: boolean | undefined;
-	let input: ("text" | "image" | "audio")[] | undefined;
+	let input: InputModality[] | undefined;
 	let cost: TokenCost | undefined;
 	let limits: { contextWindow: number | null; maxTokens: number | null } | undefined;
 	let supportsTools: boolean | undefined;
@@ -437,7 +439,11 @@ function parseProvider(node: KdlNodeView): ParsedProvider | undefined {
 			}
 			case "dynamic-models-authoritative":
 				if (provider.dynamicModelsAuthoritative !== undefined) malformed(child);
-				provider.dynamicModelsAuthoritative = singleBoolean(child);
+				provider.dynamicModelsAuthoritative = singleBoolean(child, ["runners"]);
+				if (propBool(child, "runners")) {
+					if (!provider.dynamicModelsAuthoritative) malformed(child);
+					provider.dynamicRunnersAuthoritative = true;
+				}
 				break;
 			case "skip-cross-provider-reference-fills":
 				if (provider.skipCrossProviderReferenceFills !== undefined) malformed(child);

@@ -88,12 +88,14 @@ describe("auth-gateway /v1/spotlight", () => {
 			"X-Session-ID": "session-1",
 		});
 		await harness.post("/v1/spotlight", REQUEST);
+		await harness.post("/v1/spotlight", REQUEST, { "X-Stencil-Client": "", "X-Session-ID": "" });
 
 		expect(harness.calls.map(call => call.headers.get("x-stencil-client"))).toEqual([
 			"tern/2.1.0 (darwin-arm64)",
 			CLIENT_IDENTITY,
+			CLIENT_IDENTITY,
 		]);
-		expect(harness.calls.map(call => call.headers.get("x-session-id"))).toEqual(["session-1", null]);
+		expect(harness.calls.map(call => call.headers.get("x-session-id"))).toEqual(["session-1", null, null]);
 	});
 
 	it("relays Cloud's refusal with its status, error code and backoff hint", async () => {

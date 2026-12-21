@@ -3,6 +3,7 @@ import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { resolveCatalogPolicy } from "@oh-my-pi/pi-catalog/compat/catalog-policy";
 import { providerEntry } from "@oh-my-pi/pi-catalog/compat/providers";
 import { resolveProviderModels } from "@oh-my-pi/pi-catalog/model-manager";
+import { getModelPricingStatus } from "@oh-my-pi/pi-catalog/models";
 import { stencilModelManagerOptions } from "@oh-my-pi/pi-catalog/provider-models/stencil";
 import type { FetchImpl } from "@oh-my-pi/pi-catalog/types";
 import {
@@ -126,7 +127,49 @@ describe("Stencil Cloud model discovery", () => {
 		expect(byId.get("anthropic/claude-opus-5-5")).toMatchObject({ api: "anthropic-messages", baseUrl: origin });
 		expect(byId.get("openai/gpt-6.2-sol")).toMatchObject({ api: "openai-responses", baseUrl: `${origin}/v1` });
 		expect(byId.get("openai/gpt-6.3-astra")?.input).toEqual(["text", "image", "audio"]);
-		expect(byId.get("jev-latest")).toMatchObject({ api: "stencil-systemone", kind: "judge", baseUrl: origin });
+		for (const id of ["jev-latest", "gemini-decision-2"])
+			expect(byId.get(id)).toMatchObject({ api: "stencil-systemone", kind: "judge", baseUrl: origin });
+		expect(byId.get("xai/grok-imagine-image-2.0")).toMatchObject({
+			api: "openai-images",
+			kind: "image",
+			baseUrl: `${origin}/v1`,
+		});
+	});
+
+	test("the live pool overrides bundled prices in both directions, independently of list price", async () => {
+		const glimmer = "meta/muse-glimmer-1.5";
+		const flash = "deepseek/deepseek-v4.1-flash";
+		const options = stencilModelManagerOptions({
+			fetch: async () =>
+				Response.json({
+					data: [
+						{ id: flash, capabilities, poolTier: "free", listPrice: roster.data[0].listPrice },
+						{ id: glimmer, capabilities, listPrice: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } },
+					],
+				}),
+		});
+		const { models } = await resolveProviderModels({ ...options, cacheDbPath: ":memory:" }, "online", new Map());
+		const byId = new Map(models.map(model => [model.id, model]));
+		expect(getModelPricingStatus(byId.get(flash)!)).toBe("free");
+		expect(getModelPricingStatus(byId.get(glimmer)!)).toBe("included");
+		expect(byId.get("jev-latest")?.kind).toBe("judge");
+	});
+
+	test("the unlisted image models survive a roster without pass models, and System One does not", async () => {
+		const options = stencilModelManagerOptions({
+			fetch: async () => Response.json({ data: [{ id: "meta/muse-glimmer-1.5", capabilities, poolTier: "free" }] }),
+		});
+		const { models } = await resolveProviderModels({ ...options, cacheDbPath: ":memory:" }, "online");
+		expect(models.map(model => [model.id, model.kind ?? "chat", model.baseUrl]).sort()).toEqual([
+			["meta/muse-glimmer-1.5", "chat", "https://cloud.stencil.so/v1"],
+			["xai/grok-imagine-image", "image", "https://cloud.stencil.so/v1"],
+			["xai/grok-imagine-image-2.0", "image", "https://cloud.stencil.so/v1"],
+		]);
+	});
+
+	test("an empty roster is not passed off as a complete one by the image models", async () => {
+		const options = stencilModelManagerOptions({ fetch: async () => Response.json({ data: [] }) });
+		expect(await options.fetchDynamicModels?.()).toEqual([]);
 	});
 
 	test("a fresh roster replaces every speed on the previous row, including when none remain", async () => {
@@ -189,12 +232,20 @@ describe("Stencil Cloud model discovery", () => {
 
 		expect(requests).toEqual([{ url: "https://cloud.example.test/v1/models", authorization: "Bearer sk-omp-test" }]);
 		const byId = new Map(models.map(model => [model.id, model]));
-		expect([...byId.keys()].filter(id => !id.startsWith("jev-")).sort()).toEqual([
+		const chat = models.filter(model => model.kind !== "judge").map(model => model.id);
+		expect(chat.sort()).toEqual([
 			"anthropic/claude-sonnet-5-5",
 			"deepseek/deepseek-v4.1-flash",
 			"google/gemini-4-neon",
 			"openai/gpt-6.3-astra",
+			"xai/grok-imagine-image",
+			"xai/grok-imagine-image-2.0",
 		]);
+		expect(byId.get("xai/grok-imagine-image-2.0")).toMatchObject({
+			api: "openai-images",
+			kind: "image",
+			baseUrl: "https://cloud.example.test/v1",
+		});
 		expect(byId.get("anthropic/claude-sonnet-5-5")).toMatchObject({
 			api: "anthropic-messages",
 			baseUrl: "https://cloud.example.test",

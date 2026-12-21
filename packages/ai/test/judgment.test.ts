@@ -108,6 +108,8 @@ const proxiedClef = model(
 );
 const d1 = model("d1.1", "liquid-systemone", "liquid", "https://api.liquid.ai");
 const drex = model("drex-max-v1.1", "nace-systemone", "nace", "https://console.nace.ai");
+const subq = model("subq-snap-1.3", "subq-systemone", "subq", "https://api.subq.ai");
+const ollamaClef = model("clef-2:35b-a3b", "ollama-systemone", "ollama-cloud", "https://ollama.com");
 
 const request = {
 	state: "Help! My payouts have been failing for 3 days.",
@@ -731,7 +733,57 @@ describe("NativeJudge", () => {
 		});
 	});
 
-	it("preserves OpenRouter state roots and appends validated image data URLs to state", async () => {
+	it("sends OpenRouter question ids no model may refuse by position and answers under the caller's ids", async () => {
+		const noul = (instructions: string) => ({ type: "noul" as const, instructions });
+		const { sent, fetch } = recorder(body => {
+			const answers: Record<string, unknown> = {};
+			let score = 0;
+			for (const key in body.questions) answers[key] = { type: "noul", noul: (score += 0.25) };
+			return Response.json({ model: "google/gemini-decision-2", answers, usage: { input_tokens: 1 } });
+		});
+		const judge = native({
+			api: "stencil-systemone",
+			provider: "stencil",
+			baseUrl: "https://cloud.example.test",
+			model: "gemini-decision-2",
+			fetch,
+		});
+
+		const mixed = await judge.judge({
+			state: "x",
+			questions: { "src/a.ts: ok?": noul("first"), plain: noul("second"), ["k".repeat(65)]: noul("third") },
+		});
+		expect(sent[0].body.questions).toEqual({ q0: noul("first"), q1: noul("second"), q2: noul("third") });
+		expect(mixed.answers).toMatchObject({
+			"src/a.ts: ok?": { noul: 0.25 },
+			plain: { noul: 0.5 },
+			["k".repeat(65)]: { noul: 0.75 },
+		});
+
+		const portable = { ["k".repeat(64)]: noul("first"), "a_B-9": noul("second") };
+		await judge.judge({ state: "x", questions: portable });
+		expect(sent[1].body.questions).toEqual(portable);
+	});
+
+	it("reports a declined System One question as a refusal naming the caller's id", async () => {
+		for (const id of ["plain", "src/a.ts: ok?"]) {
+			const judge = openrouter({
+				model: "google/gemini-decision-2",
+				fetch: async (_url, init) => {
+					const [key] = Object.keys(JSON.parse(String(init?.body)).questions);
+					return Response.json({
+						model: "m",
+						answers: { [key]: { type: "refusal" } },
+						usage: { input_tokens: 0 },
+					});
+				},
+			});
+			const judged = judge.judge({ state: "x", questions: { [id]: { type: "noul", instructions: "ok?" } } });
+			await expect(judged).rejects.toThrow(`refused to answer question "${id}"`);
+		}
+	});
+
+	it("keeps an OpenRouter state whole and appends validated image data URLs to it as array parts", async () => {
 		const details = ["auto", "low", "high", "original"] as const;
 		const images = details.map(detail => ({ type: "image" as const, data: JEV_PNG, mimeType: "image/png", detail }));
 		const parts = details.map(detail => ({
@@ -751,7 +803,7 @@ describe("NativeJudge", () => {
 			await judge.judge({ ...request, state, images });
 
 		expect(sent.map(call => call.body.state)).toEqual([
-			{ ...objectState, __omp_judgment_images_2: parts },
+			[objectState, ...parts],
 			[...arrayState, ...parts],
 			["Inspect this image.", ...parts],
 		]);
@@ -1422,6 +1474,112 @@ describe("NativeJudge Workers AI, Liquid AI and Nace Drex dialects", () => {
 			await expect(judge.judge(request)).rejects.toBeInstanceOf(ConfigurationError);
 		});
 		expect(sent).toHaveLength(0);
+	});
+
+	it("posts SubQ Snap with its mediaType/base64 image objects and decodes System One answers", async () => {
+		const { sent, fetch } = recorder(() => Response.json(jsonAnswer));
+
+		const result = await createNativeJudge(subq, { apiKey: "subq_sk_test", fetch }).judge({
+			state,
+			questions: URGENT,
+			images: IMAGE_REFS,
+		});
+
+		expect(sent[0].url).toBe("https://api.subq.ai/v1/systemone");
+		expect(sent[0].headers.get("authorization")).toBe("Bearer subq_sk_test");
+		expect(sent[0].body).toEqual({
+			state,
+			model: "subq-snap-1.3",
+			questions: URGENT,
+			images: [
+				{ mediaType: "image/png", base64: "AQID" },
+				{ mediaType: "image/jpeg", base64: "BAUG" },
+			],
+		});
+		expect(result.answers.urgent.noul).toBe(0.98);
+		expect(result.usage).toMatchObject({ input: 12, totalTokens: 12 });
+	});
+
+	it("posts Ollama decision models with padded bare base64 images", async () => {
+		const { sent, fetch } = recorder(() => Response.json(jsonAnswer));
+
+		const result = await createNativeJudge(ollamaClef, { apiKey: "ollama-key", fetch }).judge({
+			state,
+			questions: URGENT,
+			images: [...IMAGE_REFS, { type: "image", data: "AQ", mimeType: "image/webp" }],
+		});
+
+		expect(sent[0].url).toBe("https://ollama.com/v1/systemone");
+		expect(sent[0].headers.get("authorization")).toBe("Bearer ollama-key");
+		expect(sent[0].body).toEqual({
+			state,
+			model: "clef-2:35b-a3b",
+			questions: URGENT,
+			images: ["AQID", "BAUG", "AQ=="],
+		});
+		expect(result.answers.urgent.noul).toBe(0.98);
+	});
+
+	it("sends Ollama question ids its cloud refuses by position and answers under the caller's ids", async () => {
+		const { sent, fetch } = recorder(() => answered({ q0: { type: "noul", noul: 0.7 } }));
+
+		const result = await createNativeJudge(ollamaClef, { apiKey: "ollama-key", fetch }).judge({
+			state,
+			questions: { "src/a.ts: ok?": URGENT.urgent },
+		});
+
+		expect(sent[0].body).toEqual({ state, model: "clef-2:35b-a3b", questions: { q0: URGENT.urgent } });
+		expect(result.answers["src/a.ts: ok?"].noul).toBe(0.7);
+	});
+
+	it.each(["http://127.0.0.1:11434/v1", "https://ollama.com/api/", "https://ollama.com"])(
+		"posts an Ollama judge with base URL %s to the server root's System One route",
+		async baseUrl => {
+			const { sent, fetch } = recorder(() => Response.json(jsonAnswer));
+			const judge = model("clef", "ollama-systemone", "ollama", baseUrl);
+
+			await createNativeJudge(judge, { apiKey: "k", fetch }).judge({ state, questions: URGENT });
+
+			expect(sent[0].url).toBe(`${new URL(baseUrl).origin}/v1/systemone`);
+		},
+	);
+
+	it("omits the SubQ images field for a text-only judgment", async () => {
+		const { sent, fetch } = recorder(() => Response.json(jsonAnswer));
+
+		await createNativeJudge(subq, { apiKey: "subq_sk_test", fetch }).judge({ state, questions: URGENT });
+
+		expect(sent[0].body).toEqual({ state, model: "subq-snap-1.3", questions: URGENT });
+	});
+
+	it("strips a merged chat /v1 suffix before posting SubQ Snap", async () => {
+		const { sent, fetch } = recorder(() => Response.json(jsonAnswer));
+		const proxied = model("subq-snap-1.3", "subq-systemone", "subq", "https://proxy.example/subq/v1/");
+
+		await createNativeJudge(proxied, { apiKey: "subq_sk_test", fetch }).judge({ state, questions: URGENT });
+
+		expect(sent[0].url).toBe("https://proxy.example/subq/v1/systemone");
+	});
+
+	it("rejects a seventeenth SubQ image before fetching", async () => {
+		const { sent, fetch } = recorder();
+		const images = Array.from({ length: 17 }, () => IMAGE_REFS[0]);
+
+		await expectInvalid(
+			createNativeJudge(subq, { apiKey: "subq_sk_test", fetch }).judge({ state, questions: URGENT, images }),
+		);
+
+		expect(sent).toHaveLength(0);
+	});
+
+	it("accepts a SubQ image batch above the retired 8 MiB total cap", async () => {
+		const { sent, fetch } = recorder(() => Response.json(jsonAnswer));
+		const images = [png(3 * 1024 * 1024), png(3 * 1024 * 1024), png(3 * 1024 * 1024)];
+
+		await createNativeJudge(subq, { apiKey: "subq_sk_test", fetch }).judge({ state, questions: URGENT, images });
+
+		expect(sent).toHaveLength(1);
+		expect(sent[0].url).toBe("https://api.subq.ai/v1/systemone");
 	});
 
 	it("posts Workers AI to a base URL without <account> with no account id, decoding the bare System One body", async () => {

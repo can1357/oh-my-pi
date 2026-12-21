@@ -45,7 +45,7 @@ export function reachesOfficialEndpoint(model: Model<Api>): boolean {
 /**
  * Whether the catalog's host request budgets (inline image bytes, official image count) apply to a request to
  * `model`: it reaches the official endpoint ({@link reachesOfficialEndpoint}), or its rules set
- * `catalog-endpoint-budgets` (Factory Droid's hosted API) and it reaches the provider's own catalog endpoint
+ * `catalog-endpoint-budgets` (a provider's hosted API) and it reaches the provider's own catalog endpoint
  * (unset `baseUrl`, or an `endpoint-hosts` host). A custom gateway keeps its own limits.
  */
 export function reachesBudgetedHost(model: Model<Api>): boolean {

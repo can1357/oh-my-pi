@@ -270,15 +270,20 @@ describe("daemon lsp module", () => {
 		expect(state.ppid).toBe(client.welcome.daemon.pid);
 		expect(state.env).toEqual({ mark: "from-client", daemonDir: null });
 
-		const request = encodeMessageFrame({ jsonrpc: "2.0", id: 70, method: "fake/echo", params: { value: "joined" } });
-		const cut = request.indexOf("\r\n\r\n") + 7;
-		// Real pauses: the daemon must read each slice as its own socket chunk.
-		session.send(request.subarray(0, 9));
-		await Bun.sleep(30);
-		session.send(request.subarray(9, cut));
-		await Bun.sleep(30);
-		session.send(request.subarray(cut));
-		expect((await session.response(70)).result).toEqual({ value: "joined" });
+		const echo = (id: number, value: string) =>
+			encodeMessageFrame({ jsonrpc: "2.0", id, method: "fake/echo", params: { value } });
+		const whole = echo(70, "whole");
+		const splitHeader = echo(71, "split in header");
+		const splitBody = echo(72, "split in body");
+		const cut = splitBody.indexOf("\r\n\r\n") + 7;
+		// Each send completes one request and starts the next. Its answer proves the daemon read that chunk, so the
+		// rest of the started frame arrives in a later one.
+		session.send(Buffer.concat([whole, splitHeader.subarray(0, 9)]));
+		expect((await session.response(70)).result).toEqual({ value: "whole" });
+		session.send(Buffer.concat([splitHeader.subarray(9), splitBody.subarray(0, cut)]));
+		expect((await session.response(71)).result).toEqual({ value: "split in header" });
+		session.send(splitBody.subarray(cut));
+		expect((await session.response(72)).result).toEqual({ value: "split in body" });
 		expect(await session.request("fake/split", { value: "server-split" })).toEqual({ value: "server-split" });
 	});
 });
@@ -312,6 +317,17 @@ describe("lsp client shared-server connector", () => {
 		// The connector keys the server exactly like this: no lspmux env, `{}` initialization options.
 		const server: LspServerParams = { command: missing, args: [], cwd, initializationOptions: {} };
 		expect((await acquireIdle(client, server)).key).toBe(muxServerKey(server));
+	});
+
+	test("a startup cancelled while attaching to the shared server does not fail later acquisitions", async () => {
+		const client = await daemon();
+		const cancelled = new AbortController();
+		cancelled.abort(new Error("cancelled by caller"));
+		await expect(getOrCreateClient(fixtureConfig, cwd, 20_000, cancelled.signal)).rejects.toBe(
+			cancelled.signal.reason,
+		);
+
+		expect(await fixtureServerParent()).toBe(client.welcome.daemon.pid);
 	});
 
 	test.each([true, false])("a timed-out LSP startup (shared: %p) reaps its launcher and descendant", async shared => {

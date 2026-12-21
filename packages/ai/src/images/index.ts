@@ -2,9 +2,7 @@ import { type Api, IMAGE_GENERATION_APIS, type ImageGenerationApi, type Model } 
 import * as AIError from "../error";
 import { getProviderHooks } from "../provider-hooks";
 import { assertProviderEnabled } from "../registry/oauth";
-import { isFactoryDroidModel } from "../providers/factory-droid";
 import { generateAntigravityCliImage } from "./antigravity-cli";
-import { generateFactoryDroidImage } from "./factory-droid";
 import { generateGoogleImage } from "./google-generative-ai";
 import { generateOpenAIImage } from "./openai-images";
 import { generateHostedImage } from "./openai-hosted";
@@ -12,7 +10,6 @@ import { generateOpenRouterImage } from "./openrouter-images";
 import type { ImageGenerationOptions, ImageGenerationRequest, ImageGenerationResult } from "./types";
 
 export * from "./antigravity-cli";
-export * from "./factory-droid";
 export * from "./google-generative-ai";
 export * from "./openai-hosted";
 export * from "./openai-images";
@@ -36,7 +33,6 @@ export async function generateImage(
 	assertProviderEnabled(model.provider);
 	const hooks = getProviderHooks(model.provider);
 	if (hooks?.generateImage) return hooks.generateImage(model, request, options);
-	if (isFactoryDroidModel(model)) return generateFactoryDroidImage(model, request, options);
 	switch (model.api) {
 		case "openai-images":
 			return generateOpenAIImage(model, request, options);

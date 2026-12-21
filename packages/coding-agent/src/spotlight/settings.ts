@@ -20,8 +20,16 @@ export const cfgSpotlightExperimentEnabled = register({
 		group: "Developer",
 		label: "Spotlight Experiment",
 		description:
-			"Shape tool output and rank find results with Stencil Spotlight, and log each shaped result to the session",
+			"Shape tool output, rank find results, and compact context with Stencil Spotlight, logging each shaped result to the session. Off, nothing calls Spotlight",
 	},
+});
+
+/** Whether `find` ranks candidate files with Spotlight when the experiment is on. */
+export const cfgSpotlightExperimentFind = register({
+	id: "spotlight.experiment.find",
+	env: "PI_SPOTLIGHT_FIND",
+	type: "boolean",
+	default: true,
 });
 
 /**
@@ -98,6 +106,7 @@ export const cfgSpotlightModel = register({
 		group: "Developer",
 		label: "Spotlight Model",
 		description: "Ranker used by Spotlight. For a custom endpoint, set its model ID in spotlight.model.",
+		condition: "spotlightEnabled",
 		options: STENCIL_SPOTLIGHT_MODELS.map(id => ({ value: id, label: id })),
 	},
 });

@@ -262,7 +262,7 @@ describe("buildModel", () => {
 			["google-generative-ai", "google", 32_768],
 			["google-vertex", "google-vertex", 65_536],
 		] as const;
-		for (const id of ["gemini-4-argon", "gemini-4-carbon", "gemini-4-hydrogen"]) {
+		for (const id of ["gemini-4-argon", "gemini-4-carbon", "gemini-4-hydrogen", "gemini-helium", "gemini-4-helium"]) {
 			for (const [api, provider, maxTokens] of surfaces) {
 				expect(buildModel(spec(api, { id, provider, maxTokens, baseUrl: "" })).maxTokens).toBe(262_144);
 			}
@@ -345,7 +345,7 @@ describe("resolved compat detection", () => {
 	const thinkingHealer = { streamMarkupHealingPattern: "thinking" };
 	const clamp = { clampOutputToModelMax: true };
 	const noClamp = { clampOutputToModelMax: false };
-	const localStreams = { ...clamp, streamFirstEventTimeoutMs: 0, streamIdleTimeoutMs: 300_000 };
+	const localStreams = { ...clamp, streamFirstEventTimeoutMs: undefined, streamIdleTimeoutMs: 300_000 };
 	const localQwen = { replayReasoningContent: true, qwenPreserveThinking: true, toolSchemaFlavor: "grammar" };
 	const qwenTemplate = {
 		id: "qwen3.8-27b",
@@ -394,10 +394,35 @@ describe("resolved compat detection", () => {
 			},
 		],
 		[respSpec(), { promptCacheSessionHeader: undefined }],
-		[chatSpec({ provider: "firepass" }), { wireModelIdMode: "firepass" }],
-		[chatSpec(hosts.fireworks), { wireModelIdMode: "fireworks", dropThinkingWhenReasoningEffort: true }],
+		[
+			chatSpec({ provider: "firepass", id: "kimi-k3-fast", reasoning: true }),
+			{
+				wireModelIdMode: "firepass",
+				supportsPromptCacheKey: true,
+				replayReasoningContent: true,
+				requiresAssistantContentForToolCalls: false,
+				requiresReasoningContentForToolCalls: false,
+			},
+		],
+		[
+			chatSpec(hosts.fireworks),
+			{
+				wireModelIdMode: "fireworks",
+				dropThinkingWhenReasoningEffort: true,
+				supportsPromptCacheKey: true,
+				replayReasoningContent: true,
+			},
+		],
 		// Fireworks "Fast" variants route through the router namespace (like Fire Pass).
-		[chatSpec({ ...hosts.fireworks, id: "kimi-k2.6-fast" }), { wireModelIdMode: "firepass" }],
+		[
+			chatSpec({ ...hosts.fireworks, id: "kimi-k2.6-fast", reasoning: true }),
+			{
+				wireModelIdMode: "firepass",
+				requiresAssistantContentForToolCalls: false,
+				requiresReasoningContentForToolCalls: false,
+				replayReasoningContent: true,
+			},
+		],
 		[chatSpec(hosts.openrouter), { wireModelIdMode: "openrouter", ...thinkingHealer }],
 		// DeepSeek V4.1 Flash is image-text-to-text although its id carries no `vision` token.
 		[visionOn("vllm", "deepseek-v4.1-flash"), { stripImageInput: false }],
@@ -700,6 +725,7 @@ describe("OpenRouter model discovery", () => {
 		expect(model("deepseek/deepseek-v4-flash-0731").thinking).toEqual({
 			mode: "effort",
 			efforts: [Effort.Low, Effort.High, Effort.Max],
+			effortMap: { [Effort.Medium]: Effort.High, [Effort.XHigh]: Effort.High },
 			defaultLevel: Effort.High,
 			requiresEffort: true,
 		});

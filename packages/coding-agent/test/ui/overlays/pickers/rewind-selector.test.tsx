@@ -4,7 +4,7 @@ import { bubbleKey } from "@oh-my-pi/pi-tui/dispatch";
 import type { TranscriptEntryLike } from "../../../../src/session/transcript/transcript-entry";
 import { RewindSelector } from "../../../../src/ui/overlays/pickers/rewind-selector";
 import { withPainted } from "../../../helpers/codingagen-11";
-import { keyFromRaw, pickerSuite } from "./harness";
+import { keyFromRaw } from "../harness";
 
 const e = (id: string, parentId: string | null, message: unknown): TranscriptEntryLike =>
 	({ type: "message", id, parentId, timestamp: "2024-01-01T00:00:00Z", message }) as unknown as TranscriptEntryLike;
@@ -41,7 +41,6 @@ const ENTRIES = [
 	e("a2", "u2", asst("done with a long answer ".repeat(8))),
 	e("u3", "a2", user("third prompt")),
 ];
-const LONG = Array.from({ length: 120 }, (_, i) => e(`u${i}`, i ? `u${i - 1}` : null, user(`prompt ${i}`)));
 const noop = (): void => {};
 
 const rewind =
@@ -60,6 +59,26 @@ test("the terminal look opens a long branch on its recent turns", () => {
 	const screen = withPainted(rewind(entries), paint => paint(160).join("\n"));
 	expect(screen).toContain("600/600");
 	expect(screen).toContain("a earlier turns");
+});
+
+test("the filter rests on the match nearest where typing began, not where a half-typed word led", () => {
+	const picked = (contents: string[], ...keys: string[]): string[] => {
+		const entries = contents.map((t, i) => e(`u${i}`, i === 0 ? null : `u${i - 1}`, user(t)));
+		const ids: string[] = [];
+		const view = () => (
+			<RewindSelector entries={entries} terminalRows={() => 30} onSelect={id => ids.push(id)} onCancel={noop} />
+		);
+		withPainted(view, (_paint, node) => {
+			for (const raw of keys) bubbleKey([node], keyFromRaw(raw));
+		});
+		return ids;
+	};
+	const turns = ["target old", "targ", "target new", "latest"];
+	expect(picked(turns, "f", ..."target", "\r")).toEqual(["u2"]);
+	expect(picked(turns, "f", ..."target", "\x1b[A", " ", "\r")).toEqual(["u0"]);
+	// Above the recent tail: a leading space edits the query before the whole branch is loaded.
+	const long = [...turns.slice(0, 3), ...Array.from({ length: 800 }, (_, i) => `filler ${i}`)];
+	expect(picked(long, "f", " ", ..."target", "\r")).toEqual(["u2"]);
 });
 
 test("a long selected turn stays in place when the rewind filter opens and closes", () => {
@@ -87,39 +106,4 @@ test("a long selected turn stays in place when the rewind filter opens and close
 		press("\x1b[B");
 		expect(body()).toBe(latest);
 	});
-});
-
-pickerSuite({
-	dir: "overlays/rewind-selector",
-	mount(caseName) {
-		const entries = caseName === "long" ? LONG : ENTRIES;
-		const siblingPaths =
-			caseName === "strip"
-				? (id: string) =>
-						id === "u2"
-							? [
-									{
-										rootId: "alt",
-										entries: [e("alt", "t1", user("alternate path")), e("alt2", "alt", asst("alt answer"))],
-									},
-								]
-							: []
-				: undefined;
-		return {
-			view: () => (
-				<RewindSelector
-					entries={entries}
-					siblingPaths={siblingPaths as never}
-					terminalRows={() => 30}
-					onSelect={noop}
-					onCancel={noop}
-				/>
-			),
-			focus: d => d.root,
-			steps: {
-				"native rewind": d => void d.emit({ type: "action", key: "", act: "rewind", mods: [] }),
-				screen: noop,
-			},
-		};
-	},
 });

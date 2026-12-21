@@ -4,14 +4,16 @@ import { getVariantAliasSources, resolveVariantSelector } from "@oh-my-pi/pi-cat
 import {
 	costReference,
 	getBundledModelReferenceIndex,
+	inheritReferenceInput,
 	inheritReferenceThinking,
 	resolveModelReference,
 } from "@oh-my-pi/pi-catalog/identity";
-import { runnerApiKind } from "@oh-my-pi/pi-catalog/types";
+import { type InputModality, runnerApiKind } from "@oh-my-pi/pi-catalog/types";
 import { logger } from "@oh-my-pi/pi-utils";
 import { type ConfigHeaderResolver, type ConfigHeaderSource, createConfigHeaderResolver } from "./resolve-config-value";
 import { authoredPatchCompat, type ModelPatch, mergeCompat, mergeRemoteCompactionConfig } from "./model-patch";
 import { parseModelString } from "./model-selector";
+import { matchesModelOverrideKey } from "./models-config";
 import type { ModelOverride, ProviderAuthMode } from "./models-config-schema";
 export interface CustomModelDefinitionLike extends ModelPatch {
 	id: string;
@@ -102,6 +104,7 @@ export function buildCustomModelOverlay(
 		maxContextWindow: modelDef.maxContextWindow,
 		maxTokens: modelDef.maxTokens,
 		omitMaxOutputTokens: modelDef.omitMaxOutputTokens,
+		sideTurnCache: modelDef.sideTurnCache,
 		preferWebsockets: modelDef.preferWebsockets,
 		resolveHeaders: mergeCustomModelHeaders(providerHeaders, modelDef.headers, authHeader, providerApiKey),
 		compat: mergeCompat(providerCompat, authoredPatchCompat(modelDef)),
@@ -143,7 +146,11 @@ export function finalizeCustomModel(resolvedModel: CustomModelOverlay, options: 
 		resolvedModel.cost ??
 		costReference(resolvedModel.id, reference)?.cost ??
 		(options.useDefaults ? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } : undefined);
-	const input = resolvedModel.input ?? reference?.input ?? (options.useDefaults ? ["text"] : undefined);
+	const provider = resolvedModel.providerType ?? resolvedModel.provider;
+	const input =
+		resolvedModel.input ??
+		(reference && inheritReferenceInput(reference, provider)) ??
+		(options.useDefaults ? ["text"] : undefined);
 	const supportsTools = resolvedModel.supportsTools ?? reference?.supportsTools;
 	const built = buildModel({
 		id: resolvedModel.id,
@@ -159,7 +166,8 @@ export function finalizeCustomModel(resolvedModel: CustomModelOverlay, options: 
 			reference,
 			resolvedModel.providerType ?? resolvedModel.provider,
 		),
-		input: input as ("text" | "image" | "audio")[],
+		input: input as InputModality[],
+		inputConfig: resolvedModel.input,
 		imageInputDecoder: resolvedModel.imageInputDecoder,
 		imageCountBudget: resolvedModel.imageCountBudget,
 		snapcompactShape: resolvedModel.snapcompactShape,
@@ -173,6 +181,8 @@ export function finalizeCustomModel(resolvedModel: CustomModelOverlay, options: 
 		headers: resolvedModel.headers,
 		resolveHeaders: resolvedModel.resolveHeaders,
 		omitMaxOutputTokens: resolvedModel.omitMaxOutputTokens ?? reference?.omitMaxOutputTokens,
+		// The host decides fork caching, not the model id: never lent by a reference.
+		sideTurnCache: resolvedModel.sideTurnCache,
 		preferWebsockets: resolvedModel.preferWebsockets,
 		compat: mergeCompat(
 			referenceCompatForProvider(reference, resolvedModel.providerType ?? resolvedModel.provider),
@@ -218,11 +228,45 @@ export function normalizeSuppressedSelector(
 }
 
 /**
- * Look up a model's override, falling back to entries keyed by retired
- * effort-tier variant ids (models.yml authored before collapsing). A raw key
- * only re-binds when no live model holds that id.
+ * Layers `top` over `base` without mutating either. Settings maps (`compat`,
+ * `headers`, `cost`, `promptCache`, `remoteCompaction`) merge per field; every
+ * other field, including self-contained units like `thinking`, replaces.
+ */
+function layerOverride(base: ModelOverride, top: ModelOverride): ModelOverride {
+	const layered: ModelOverride = { ...base, ...top };
+	if (base.compat && top.compat) layered.compat = mergeCompat(base.compat, top.compat);
+	if (base.headers && top.headers) layered.headers = { ...base.headers, ...top.headers };
+	if (base.cost && top.cost) layered.cost = { ...base.cost, ...top.cost };
+	if (base.promptCache && top.promptCache) layered.promptCache = { ...base.promptCache, ...top.promptCache };
+	if (base.remoteCompaction && top.remoteCompaction) {
+		layered.remoteCompaction = { ...base.remoteCompaction, ...top.remoteCompaction };
+	}
+	return layered;
+}
+
+/**
+ * Look up a model's override. Every `*` wildcard key matching the id applies,
+ * layered in file order, with the model's own key on top. The own key falls
+ * back to entries keyed by retired effort-tier variant ids (models.yml
+ * authored before collapsing); a raw key only re-binds when no live model
+ * holds that id.
  */
 export function resolveModelOverrideWithAliases(
+	overrides: Map<string, ModelOverride>,
+	model: Model<Api>,
+	hasLiveModel: (provider: string, id: string) => boolean,
+): ModelOverride | undefined {
+	let layered: ModelOverride | undefined;
+	for (const [key, override] of overrides) {
+		if (!key.includes("*") || !matchesModelOverrideKey(key, model.id)) continue;
+		layered = layered ? layerOverride(layered, override) : override;
+	}
+	const own = findOwnModelOverride(overrides, model, hasLiveModel);
+	if (!own) return layered;
+	return layered ? layerOverride(layered, own) : own;
+}
+
+function findOwnModelOverride(
 	overrides: Map<string, ModelOverride>,
 	model: Model<Api>,
 	hasLiveModel: (provider: string, id: string) => boolean,

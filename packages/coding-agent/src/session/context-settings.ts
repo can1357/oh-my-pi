@@ -284,6 +284,19 @@ export const cfgCompactionHandoffTimeoutSeconds = register({
 	},
 });
 
+export const cfgCompactionSnapcompactReminder = register({
+	id: "compaction.snapcompactReminder",
+	type: "boolean",
+	default: false,
+	ui: {
+		tab: "context",
+		group: "Compaction",
+		label: "Snapcompact Recovery Reminder",
+		description:
+			"After SnapCompact, remind the model that it can grep and read earlier tool calls and output at history://current/archive",
+	},
+});
+
 export const cfgCompactionRemoteStreamingV2Enabled = register({
 	id: "compaction.remoteStreamingV2Enabled",
 	type: "boolean",
@@ -370,7 +383,7 @@ export const cfgCompactionIdleMethodOrder = register({
 		group: "Compaction",
 		label: "Idle Compaction Method Order",
 		description:
-			"Preferred fallback order for idle compaction; prefix-free methods (spotlight, shake, smolscan, snapcompact) defer to cold resumption while warm-prefix methods (remote, handoff, soft) run on the idle timer",
+			"Preferred fallback order for idle compaction; prefix-free methods (such as shake, smolscan, snapcompact) defer to cold resumption while warm-prefix methods (remote, handoff, soft) run on the idle timer",
 		options: COMPACTION_METHOD_CHOICES,
 		ordered: true,
 	},
@@ -454,6 +467,7 @@ export const cfgCompactionSpotlightTargetTokens = register({
 		group: "Compaction",
 		label: "Spotlight Target Tokens",
 		description: "Target token budget for Spotlight contextual compaction and progressive trimming",
+		condition: "spotlightEnabled",
 		options: [
 			{ value: "32000", label: "32K tokens" },
 			{ value: "48000", label: "48K tokens" },
@@ -539,16 +553,26 @@ export const cfgSnapcompactToolResults = register({
 	},
 });
 
+const EMPTY_TEXT_TOOL_CALL_MODELS: Readonly<Record<string, boolean>> = {};
+
+/** Per `provider/model-id`: whether calls it writes as text run, over `tools.textToolCalls`. Written by the consent prompt. */
+export const cfgToolsTextToolCallModels = register({
+	id: "tools.textToolCallModels",
+	type: "record",
+	default: EMPTY_TEXT_TOOL_CALL_MODELS,
+});
+
 export const cfgToolsTextToolCalls = register({
 	id: "tools.textToolCalls",
 	type: "boolean",
-	default: true,
+	default: false,
 	ui: {
 		tab: "context",
 		group: "Experimental",
-		label: "Run Tool Calls Written As Text",
+		label: "Dangerously Enable In-Band Text Tool Calls",
+		condition: "textToolCallsNotProject",
 		description:
-			"Recover tool calls a model writes as text instead of calling the tool: DeepSeek, Kimi K2 and Qwen-on-Ollama calls, tool calling for models without tool support (see Tool Calling Mode), and edit payloads written in a reply. Warning: this recovery is not sound. A call the model repeats from a file, a web page or an image cannot always be told from one it meant, and may run. Turn it off to have such calls reported as failed instead; only the models above are affected",
+			"Run tool calls a model writes as text instead of calling the tool: DeepSeek, Kimi K2 and Qwen-on-Ollama calls, tool calling for models without tool support (see Tool Calling Mode), and edit payloads written in a reply. Danger: a file, web page or image can get the model to write out a call, and omp cannot tell it from one the model meant. Off, such calls are reported as failed and the first one asks whether to enable them for that model, unless it has made a regular tool call before; set this to false yourself to never be asked. /text-tools switches the current model. A call without the intent its tool asks for is refused even if this is on. Project settings cannot set this",
 	},
 });
 

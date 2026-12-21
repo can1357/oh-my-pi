@@ -15,6 +15,7 @@
 import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import { providerDisplayName } from "@oh-my-pi/pi-catalog/compat/auth";
 import { For, type JSXNode } from "@oh-my-pi/pi-tui";
+import { joinText } from "@oh-my-pi/pi-tui/text/spans";
 import { sanitizeText } from "@oh-my-pi/pi-utils";
 import type { TspSpan, TspText } from "@oh-my-pi/pi-wire";
 import {
@@ -22,7 +23,6 @@ import {
 	heldRoles,
 	isFreeModel,
 	type ModelBrowserItem,
-	nextCreditRateNote,
 	previewPrice,
 	type RoleAssignment,
 	roleChipLabel,
@@ -73,22 +73,25 @@ function itemLabel(browser: ModelBrowserState, item: ModelBrowserItem, showProvi
 function ModelItem(props: { browser: ModelBrowserState; item: ModelBrowserItem }): JSXNode {
 	const { browser, item } = props;
 	const row = () => browser.rowView(item);
-	const metrics = (): string => {
+	const metrics = (): TspSpan[] => {
 		const view = row();
-		return [
+		const facts: TspText[] = [
 			view.intelligence === undefined ? "" : `${glyph("icon.intelligence")} ${view.intelligence}`,
 			view.perf.full,
 			view.ctx === undefined ? "" : `${view.ctx} ${glyph("icon.context")}`,
 			view.cost,
-		]
-			.filter(Boolean)
-			.join("  ");
+		];
+		return joinText(
+			facts.filter(fact => fact.length > 0),
+			"  ",
+			"dim",
+		);
 	};
 	return (
 		<item
 			key={item.selector}
 			label={() => itemLabel(browser, item, browser.showProvider)}
-			value={() => [{ s: "dim", t: metrics() }]}
+			value={metrics}
 			detail={() => {
 				const over = row().overContext;
 				return over ? [{ s: "warning", t: `${glyph("status.disabled")} context>${over}` }] : undefined;
@@ -111,7 +114,7 @@ function detailChildren(browser: ModelBrowserState): JSXNode[] {
 			{model.isRecommended ? <badge text="recommended" tone="success" /> : null}
 		</row>,
 		<text
-			spans={[{ s: "muted", t: browser.detailFacts(selected, { badges: false, description: false }).join(" · ") }]}
+			spans={joinText(browser.detailFacts(selected, { badges: false, description: false }), " · ", "muted")}
 			wrap="word"
 		/>,
 	];
@@ -226,8 +229,6 @@ export function modelPreview(
 		if (ctx > 0) facts.push({ k: "ctx", v: tokenCount(ctx) });
 		if (out > 0) facts.push({ k: "out", v: tokenCount(out) });
 		facts.push({ k: "price", v: isFreeModel(model) ? "free" : formatCostDetail(model) });
-		const credits = nextCreditRateNote(model);
-		if (credits) facts.push({ k: "then", v: credits });
 		facts.push({ k: "reasoning", v: model.reasoning ? "yes" : "no" });
 		const chips: JSXNode[] = [];
 		if (item.selector === current) chips.push(<badge text="current" tone="success" />);
@@ -259,8 +260,8 @@ export function modelPreview(
 		speed.push(`~${formatTps(model.tps).replace("t/s", " t/s")} (catalog)`);
 	}
 	const facts: { k: TspText; v: TspText }[] = [];
-	const fact = (k: string, v: string | undefined): void => {
-		if (v) facts.push({ k: [{ s: "muted", t: k }], v: [{ s: "mono", t: v }] });
+	const fact = (k: string, v: TspText | undefined): void => {
+		if (v) facts.push({ k: [{ s: "muted", t: k }], v: joinText([v], "", "mono") });
 	};
 	fact("Context", ctx > 0 ? ctx.toLocaleString("en-US") : undefined);
 	const compaction = browser.source.compactionPointFor?.(model);

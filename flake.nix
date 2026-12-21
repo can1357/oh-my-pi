@@ -80,7 +80,7 @@
         in
         {
           bun = pkgs.callPackage (nix-bun.outPath + "/package.nix") {
-            sourcesFile = nix-bun.outPath + "/versions/1.4.5.json";
+            sourcesFile = nix-bun.outPath + "/versions/1.5.0.json";
           };
           bun2nix = bun2nixFor system;
           rustToolchain = rustToolchainFor system;

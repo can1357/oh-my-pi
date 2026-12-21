@@ -1,7 +1,7 @@
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import type { DailyActivityPoint, WrappedReport } from "@oh-my-pi/omp-stats/shared-types";
+import type { DailyActivityPoint } from "@oh-my-pi/omp-stats/shared-types";
 import { TempDir } from "@oh-my-pi/pi-utils/temp";
 import { workerHostEntry } from "@oh-my-pi/pi-utils/worker-host";
 import { CURRENT_SESSION_VERSION, type ModelUsageEntry, type SessionHeader } from "../session/session-entries";
@@ -67,64 +67,34 @@ async function loadActivity(
 	signal?: AbortSignal,
 	env?: Record<string, string>,
 ): Promise<void> {
+	if (signal?.aborted) return;
+	const { promise, resolve, reject } = Promise.withResolvers<void>();
 	const requestId = "load";
-	await runStatsWorkerRequest<void>(
-		{ type: "load", id: requestId },
-		(message, resolve) => {
-			if (message.type === "activity" && message.id === requestId) push(message.points);
-			else if (message.type === "done") resolve();
-		},
-		undefined,
-		signal,
-		env,
-	);
-}
-
-/**
- * Sync sessions, then compute the Wrapped recap for `year` on a one-shot worker thread.
- * Resolves null when the year has no prompts or `signal` aborts (the worker is terminated
- * mid-sync); rejects when the worker cannot start, fails, or dies.
- */
-export async function loadWrappedReport(year: number, signal?: AbortSignal): Promise<WrappedReport | null> {
-	const requestId = "wrapped";
-	return runStatsWorkerRequest<WrappedReport | null>(
-		{ type: "wrapped", id: requestId, year },
-		(message, resolve) => {
-			if (message.type === "wrapped" && message.id === requestId) resolve(message.report);
-		},
-		null,
-		signal,
-	);
-}
-
-/**
- * Send one request to a fresh stats worker and settle on what `onMessage` resolves, an
- * `error` reply, or the worker's failure; aborting `signal` resolves `aborted`. The worker is
- * terminated either way.
- */
-async function runStatsWorkerRequest<T>(
-	request: StatsActivityWorkerInbound,
-	onMessage: (message: StatsActivityWorkerOutbound, resolve: (value: T) => void) => void,
-	aborted: T,
-	signal?: AbortSignal,
-	env?: Record<string, string>,
-): Promise<T> {
-	if (signal?.aborted) return aborted;
-	const { promise, resolve, reject } = Promise.withResolvers<T>();
 	const worker = spawnStatsActivityWorker(
 		message => {
-			if (message.type === "error") reject(new Error(message.error));
-			else if (message.type === "log") logWorkerMessage(message);
-			else onMessage(message, resolve);
+			switch (message.type) {
+				case "activity":
+					if (message.id === requestId) push(message.points);
+					return;
+				case "done":
+					resolve();
+					return;
+				case "error":
+					reject(new Error(message.error));
+					return;
+				case "log":
+					logWorkerMessage(message);
+					return;
+			}
 		},
 		reject,
 		env,
 	);
-	const onAbort = (): void => resolve(aborted);
+	const onAbort = (): void => resolve();
 	signal?.addEventListener("abort", onAbort, { once: true });
-	worker.send(request);
+	worker.send({ type: "load", id: requestId });
 	try {
-		return await promise;
+		await promise;
 	} finally {
 		signal?.removeEventListener("abort", onAbort);
 		worker.terminate();

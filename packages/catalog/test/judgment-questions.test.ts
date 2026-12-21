@@ -28,6 +28,14 @@ test.each<[string, Api, string, number | undefined]>([
 	["cloudflare/clef-flash", "openrouter-decisions", "openrouter", 64],
 	["cloudflare/clef", "typesafe", "my-judge", undefined],
 	["gemini-decision-1", "google-decisions", "google", 1000],
+	["gemini-decision-2", "stencil-systemone", "stencil", 1000],
+	["google/gemini-decision-2", "openrouter-decisions", "openrouter", 1000],
+	["nimble:latest", "ollama-systemone", "my-ollama", 64],
+	["subq-snap-1.3", "subq-systemone", "subq", 256],
+	["subq-snap-latest", "subq-systemone", "subq", 256],
+	["subq-snap-1.2", "subq-systemone", "subq", 128],
+	["subq-snap-1.1", "subq-systemone", "subq", 128],
+	["subq-snap-preview", "subq-systemone", "subq", 128],
 ])("%s via %s on %s caps at %p questions", (id, api, provider, max) => {
 	expect(resolveJudgmentQuestionsMax(buildModel(spec(api, provider, id)))).toBe(max);
 });

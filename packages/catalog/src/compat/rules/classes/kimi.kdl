@@ -32,6 +32,11 @@ class "kimi" {
 	}
 	family "k3" {
 		thinking-default-level "max"
+		// K3.2 Flash overthinks at `max`; Moonshot recommends low/high for everyday use.
+		// https://www.kimi.ai/blog/kimi-k3-2-flash
+		revision ">=3.2" {
+			thinking-default-level "high"
+		}
 		thinking-efforts "low" "high" "max"
 		thinking-requires-effort #true
 		// K3 drives reasoning through OpenAI-style reasoning_effort with a
@@ -130,9 +135,9 @@ class "kimi" {
 	}
 	// K3 reasoning reaches omp as its plaintext trace on every host, and K3 was
 	// trained to read all of its earlier reasoning back (preserved thinking).
-	// A recall probe showed the reasoning slot of moonshot, factory-droid,
-	// openrouter and devin reaches the model, so K3 reasoning moves between
-	// those hosts natively instead of as visible `<think>` text.
+	// A recall probe showed the reasoning slot of moonshot, openrouter and devin
+	// reaches the model, so K3 reasoning moves between those hosts natively
+	// instead of as visible `<think>` text.
 	family "k3" {
 		portable-reasoning #true
 	}

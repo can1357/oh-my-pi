@@ -69,7 +69,8 @@ describe("DeepSeek reasoning_content tool-call replay", () => {
 		}),
 	])("exposes only the wire-exact thinking efforts for $id (#7668, #8405)", model => {
 		expect(model.thinking?.efforts).toEqual([Effort.Low, Effort.High, Effort.Max]);
-		expect(model.thinking?.effortMap).toBeUndefined();
+		// Medium and xhigh are folds onto high, not wire values.
+		expect(model.thinking?.effortMap).toEqual({ [Effort.Medium]: Effort.High, [Effort.XHigh]: Effort.High });
 	});
 
 	it.each([
@@ -104,6 +105,16 @@ describe("DeepSeek reasoning_content tool-call replay", () => {
 		[flash, ""],
 		[getBundledModel("opencode-zen", "big-pickle") as Model<"openai-completions">, ""],
 		[deepseekModel({ provider: "moonshot", baseUrl: "https://api.moonshot.ai/v1", id: "kimi-k2.5" }), "."],
+		// A models.yml proxy that validates the exact value sets its own placeholder.
+		[
+			deepseekModel({
+				provider: "deepseek-proxy",
+				baseUrl: "https://proxy.example/v1",
+				id: "deepseek-v4-flash",
+				compat: { syntheticReasoningContentFallback: " " },
+			}),
+			" ",
+		],
 	] as const)("supplies $id's required tool-call reasoning placeholder", (model, expected) => {
 		const wire = replay(model, assistantToolCall(model));
 		expect(wire?.reasoning_content).toBe(expected);
@@ -206,6 +217,28 @@ describe("DeepSeek reasoning_content tool-call replay", () => {
 				expect(turn).not.toHaveProperty("reasoning_text");
 			}
 		});
+
+		it("merges every thinking block into one leading ThinkChunk (#23096)", () => {
+			// Loop-guard continuations store [cut thinking, continuation thinking, text];
+			// Mistral answers 400 "Expected at most one leading ThinkChunk" for two chunks.
+			const turn = assistantToolCall(model, [
+				{ type: "thinking", thinking: "first" },
+				{ type: "text", text: "Partial." },
+				{ type: "thinking", thinking: "second", thinkingSignature: "mistral-content-parts" },
+				{ type: "text", text: "Done." },
+			]);
+			expect(replay(model, turn)?.content).toEqual([
+				{
+					type: "thinking",
+					thinking: [
+						{ type: "text", text: "first" },
+						{ type: "text", text: "second" },
+					],
+				},
+				{ type: "text", text: "Partial." },
+				{ type: "text", text: "Done." },
+			]);
+		});
 	});
 });
 
@@ -268,9 +301,10 @@ describe("DeepSeek V4 keeps reasoning with tools", () => {
 
 		expect(model.compat.supportsToolChoice).toBe(false);
 		// The stale user `xhigh` alias targets a tier the wire-exact
-		// [low, high, max] flash ladder does not expose, so it is filtered out.
+		// [low, high, max] flash ladder does not expose, so it is filtered out;
+		// only the lineage folds onto high remain.
 		expect(model.thinking?.efforts).toEqual([Effort.Low, Effort.High, Effort.Max]);
-		expect(model.thinking?.effortMap).toBeUndefined();
+		expect(model.thinking?.effortMap).toEqual({ [Effort.Medium]: Effort.High, [Effort.XHigh]: Effort.High });
 	});
 
 	it("omits tool_choice but preserves documented reasoning when tools are present", async () => {

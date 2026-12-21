@@ -1,6 +1,5 @@
 import type { Api, AssistantMessage, ImageContent, Model } from "@oh-my-pi/pi-ai";
 import { renderDemotedThinking } from "@oh-my-pi/pi-ai/dialect/demotion";
-import { isFactoryDroidGeminiWire, keepsFactoryGeminiReasoning } from "@oh-my-pi/pi-ai/providers/factory-droid/gemini";
 import { ollamaChatDropsOwnThinking } from "@oh-my-pi/pi-ai/providers/ollama";
 import {
 	completionsDropsOwnThinking,
@@ -17,6 +16,12 @@ import {
 	isSameModelTurn,
 	shouldDropTruncatedThinkingOnlyAssistant,
 } from "@oh-my-pi/pi-ai/providers/transform-messages";
+import {
+	base64Length,
+	inlineMediaBudget,
+	sendsAudioInputOnWire,
+	sendsVideoInputOnWire,
+} from "@oh-my-pi/pi-ai/providers/vision-guard";
 import { parseReasoningDetailsSignature, replaysSignedReasoningText } from "@oh-my-pi/pi-ai/utils/reasoning-source";
 import { resolveThinkingReplayTokens, type ThinkingReplayTokens } from "@oh-my-pi/pi-catalog/compat/thinking-replay";
 import type { ModelTokenizer } from "@oh-my-pi/pi-catalog/types";
@@ -26,6 +31,7 @@ import { LRUCache } from "@oh-my-pi/pi-utils/lru";
 import * as snapcompact from "@oh-my-pi/snapcompact";
 import { isEstimateCacheable, messageEstimateVersion } from "./compaction/message-cache";
 import { base64ImageSize, estimateImageTokens, type ImageDetail, type ImageSize } from "./image-tokens";
+import { isExcludedFromContext } from "./message-context";
 import type { AgentMessage } from "./types";
 
 const testEnv = Bun.env.NODE_ENV === "test";
@@ -61,7 +67,16 @@ type TokenizerModel = Pick<Model, "tokenizer"> &
 		thinking?: Model["thinking"];
 		reasoning?: boolean;
 		requestModelId?: string;
+		input?: Model["input"];
 	};
+
+function sendsAudio(model: TokenizerModel | null | undefined): boolean {
+	return Boolean(model?.input && sendsAudioInputOnWire(model as Model));
+}
+
+function videoBudget(model: TokenizerModel | null | undefined): number {
+	return model?.input && sendsVideoInputOnWire(model as Model) ? inlineMediaBudget(model as Model) : 0;
+}
 
 /** The api/provider/model a {@link Tokenizer} counts for. */
 interface ModelIdentity {
@@ -103,10 +118,11 @@ function rebuiltThinkingTurns(model: TokenizerModel | null | undefined): Rebuilt
 	// `buildParams` gates both reconstructions on a requested reasoning effort,
 	// which a per-message count cannot see; a model that cannot reason never
 	// reconstructs, and one that can counts the text it may send.
-	if (model?.reasoning !== true || !filtersReasoningHistory(model) || compat === undefined) return null;
+	if (model?.reasoning !== true || compat === undefined) return null;
 	if (
-		!("allowsSyntheticReasoningContentForToolCalls" in compat) ||
-		compat.allowsSyntheticReasoningContentForToolCalls !== true
+		filtersReasoningHistory(model) &&
+		(!("allowsSyntheticReasoningContentForToolCalls" in compat) ||
+			compat.allowsSyntheticReasoningContentForToolCalls !== true)
 	) {
 		return null;
 	}
@@ -218,6 +234,12 @@ function sumFragments(text: string | string[], perFragment: (t: string) => numbe
 function isImageBlock(value: unknown): value is ImageContent {
 	return isRecord(value) && value.type === "image" && typeof value.data === "string";
 }
+
+/** What Gemini charges for a second of audio, and of video on top of its soundtrack. */
+const AUDIO_TOKENS_PER_SECOND = 32;
+const VIDEO_TOKENS_PER_SECOND = 263;
+/** 128 kbps: prices a recording whose length nobody probed. */
+const AUDIO_BYTES_PER_SECOND = 16_000;
 
 interface NativeTokenCount {
 	tokens: number;
@@ -371,6 +393,9 @@ export class Tokenizer {
 	readonly #reasoningReader: ModelIdentity | undefined;
 	/** The counted model's identity, set even when filtering leaves no reasoning reader. */
 	readonly #model: ModelIdentity | undefined;
+	readonly #sendsAudio: boolean;
+	/** Most base64 characters of video the reader is sent in one request; 0 when it takes none. */
+	readonly #videoBudget: number;
 	/** Whether the reader strips native reasoning items out of its Responses requests. */
 	readonly #filtersReasoningHistory: boolean;
 	/** Which turns the reader's encoder rebuilds a stripped reasoning item for, carrying the thinking text. */
@@ -380,8 +405,6 @@ export class Tokenizer {
 	readonly #opaqueReplayPolicy: "none" | "optional" | "always";
 	/** Claude's own API and prefix-bound hosts keep another model's signature from their deployment. */
 	readonly #readsDeploymentSignatures: boolean;
-	/** Factory's Gemini generate wire, whose replay pass keeps only Google-origin reasoning. */
-	readonly #factoryGeminiWire: boolean;
 	readonly reasoningReplayKey: string;
 	/** How the reader bills replayed signed thinking (catalog `thinking-replay-tokens`). */
 	readonly thinkingReplayTokens: ThinkingReplayTokens;
@@ -421,6 +444,8 @@ export class Tokenizer {
 		this.frameBillingKey = snapcompact.frameBillingKey(this.#frameBilling);
 		this.#reasoningReader = reasoningReplayReader(model);
 		this.#model = modelIdentity(model);
+		this.#sendsAudio = sendsAudio(model);
+		this.#videoBudget = videoBudget(model);
 		this.#filtersReasoningHistory = filtersReasoningHistory(model);
 		this.#rebuiltThinkingTurns = rebuiltThinkingTurns(model);
 		this.#dropsOllamaThinking = ollamaChatDropsOwnThinking(model);
@@ -431,10 +456,6 @@ export class Tokenizer {
 			model?.api === "anthropic-messages" &&
 			((compat !== undefined && "officialEndpoint" in compat && compat.officialEndpoint) ||
 				model.thinking?.prefixBinding === true);
-		this.#factoryGeminiWire =
-			model?.api === "factory-droid-agent" &&
-			model.id !== undefined &&
-			isFactoryDroidGeminiWire({ id: model.id, requestModelId: model.requestModelId });
 		this.reasoningReplayKey = reasoningReplayKey(model);
 		this.thinkingReplayTokens = resolveThinkingReplayTokens(model ?? {});
 		this.nativeHistoryReplay = options?.nativeHistoryReplay ?? true;
@@ -549,15 +570,13 @@ export class Tokenizer {
 	/**
 	 * Whether `message`'s opaque reasoning payload (thinking signatures, redacted
 	 * thinking) may reach this reader: everything except what `transformMessages`
-	 * certainly strips from another model's turn, or what Factory's Gemini wire
-	 * drops from a turn not of Google origin. Without a replay reader (no
+	 * certainly strips from another model's turn. Without a replay reader (no
 	 * model, or a `filterReasoningHistory` target) every payload is charged,
 	 * which overcounts a filtering reader's foreign turns.
 	 */
 	#receivesReasoningPayload(message: AssistantMessage): boolean {
 		const reader = this.#reasoningReader;
 		if (reader === undefined) return true;
-		if (this.#factoryGeminiWire) return keepsFactoryGeminiReasoning(message);
 		return !dropsForeignReasoningPayload(message, reader);
 	}
 
@@ -580,6 +599,22 @@ export class Tokenizer {
 		return total;
 	}
 
+	/** Audio and video the reader is sent, priced by length; the native counter knows only text and images. */
+	#clipTokens(message: AgentMessage): number {
+		if (!(this.#sendsAudio || this.#videoBudget) || !("content" in message) || !Array.isArray(message.content))
+			return 0;
+		let tokens = 0;
+		for (const block of message.content) {
+			if (block.type === "audio" && this.#sendsAudio) {
+				const seconds = block.durationSeconds ?? (block.data.length * 3) / 4 / AUDIO_BYTES_PER_SECOND;
+				tokens += seconds * AUDIO_TOKENS_PER_SECOND;
+			} else if (block.type === "video" && base64Length(block.metadata?.fileSize ?? 0) < this.#videoBudget) {
+				tokens += (block.metadata?.durationSeconds ?? 0) * (VIDEO_TOKENS_PER_SECOND + AUDIO_TOKENS_PER_SECOND);
+			}
+		}
+		return Math.ceil(tokens);
+	}
+
 	#measureMessage(
 		message: AgentMessage,
 		excludeEncryptedReasoning: boolean,
@@ -587,10 +622,27 @@ export class Tokenizer {
 		payload = reasoningPayload(message),
 	): number {
 		if (message.role === "toolResult" && message.collapsedAt !== undefined) return 0;
-		if (message.role !== "assistant") return this.#counter.count(message);
-		const plan = this.#replayPlan(message, excludeEncryptedReasoning, latestTurn);
-		if (payload !== "opaque") return this.#counter.count(message, plan);
-		return this.#countAssistantWithOpaqueReplay(message, plan, excludeEncryptedReasoning, latestTurn);
+		// A row kept out of context (a `!!` run, an excluded custom message) is in no
+		// request, so it costs nothing however large it is; the native counter's own
+		// execution guard covers `!!`/`$$` only.
+		if (isExcludedFromContext(message)) return 0;
+		if (message.role !== "assistant") return this.#counter.count(message) + this.#clipTokens(message);
+		const replayed = this.#replayedReasoningTokens(message);
+		const plan = this.#replayPlan(message, excludeEncryptedReasoning, latestTurn, replayed);
+		// Unreported reasoning prices its signature; clear thinking text so the summary is not counted twice.
+		const target =
+			replayed === null &&
+			plan.signatures &&
+			message.content.some(block => block.type === "thinking" && block.thinking)
+				? {
+						...message,
+						content: message.content.map(block =>
+							block.type === "thinking" && block.thinking ? { ...block, thinking: "" } : block,
+						),
+					}
+				: message;
+		if (payload !== "opaque") return this.#counter.count(target, plan);
+		return this.#countAssistantWithOpaqueReplay(target, plan, excludeEncryptedReasoning, latestTurn);
 	}
 
 	/** Count the replayed summary once and strip opaque bytes before handing the turn to MessageCounter. */
@@ -655,13 +707,17 @@ export class Tokenizer {
 	 * How `message` reaches this reader under pi-ai's replay rules, for the
 	 * native count to apply block by block.
 	 */
-	#replayPlan(message: AssistantMessage, excludeEncryptedReasoning: boolean, latestTurn: boolean): natives.ReplayPlan {
+	#replayPlan(
+		message: AssistantMessage,
+		excludeEncryptedReasoning: boolean,
+		latestTurn: boolean,
+		replayed: number | null | undefined,
+	): natives.ReplayPlan {
 		// Replayed native Responses reasoning is billed as input at the turn's
 		// reported reasoning tokens, not at its ~3x larger ciphertext size, so it
 		// is a token price and counts in both arms. Its thinking signature never
 		// reaches the wire then (the payload items replay instead); a turn whose
 		// backend reported no reasoning tokens keeps the signature as its price.
-		const replayed = this.#replayedReasoningTokens(message);
 		const replaysPayload = typeof replayed === "number";
 		const signaturesPriced = this.thinkingReplayTokens === "signature";
 		// Providers charge for the opaque payload that rides alongside the
@@ -673,9 +729,16 @@ export class Tokenizer {
 		// native server-tool blocks with it: their local byte size diverges
 		// from provider billing.
 		const chargesPayload = !excludeEncryptedReasoning && signaturesPriced && this.#receivesReasoningPayload(message);
+		const signatures = chargesPayload && !replaysPayload;
+		const nativeResponsesThinking =
+			replayed === undefined || signatures
+				? undefined
+				: replayed === 0 && this.#rebuildsColdNativeResponsesThinking(message)
+					? natives.ThinkingReplay.Text
+					: natives.ThinkingReplay.Dropped;
 		return {
-			thinking: this.#thinkingReplay(message),
-			signatures: chargesPayload && !replaysPayload,
+			thinking: this.#thinkingReplay(message, nativeResponsesThinking),
+			signatures,
 			redacted: chargesPayload,
 			serverTools: !excludeEncryptedReasoning,
 			reasoningTokens: replaysPayload ? replayed : 0,
@@ -697,26 +760,16 @@ export class Tokenizer {
 	}
 
 	/** What this reader receives of `message`'s thinking blocks. */
-	#thinkingReplay(message: AssistantMessage): natives.ThinkingReplay {
+	#thinkingReplay(
+		message: AssistantMessage,
+		nativeResponsesThinking?: natives.ThinkingReplay,
+	): natives.ThinkingReplay {
 		const model = this.#model;
 		if (this.#filtersReasoningHistory && model !== undefined) {
-			// A filtering Responses reader replays no reasoning item. Another
-			// model's thinking has no native slot there; the transform demotes it
-			// to visible text, which is sent.
 			if (!isSameModelTurn(message, model)) return natives.ThinkingReplay.Demoted;
-			// The encoder drops the turn's own thinking blocks, but rebuilds a
-			// reasoning item carrying their text for targets that require
-			// reasoning content and accept a synthetic item — only on a turn
-			// that emits another item.
-			const turns = this.#rebuiltThinkingTurns;
-			const content = message.content;
-			const rebuilt =
-				turns !== null &&
-				message.stopReason !== "error" &&
-				(turns === "all-turns" || content.some(block => block.type === "toolCall")) &&
-				content.some(block => block.type === "text" || block.type === "toolCall");
-			return rebuilt ? natives.ThinkingReplay.Text : natives.ThinkingReplay.Dropped;
+			return this.#rebuildsThinking(message) ? natives.ThinkingReplay.Text : natives.ThinkingReplay.Dropped;
 		}
+		if (nativeResponsesThinking !== undefined) return nativeResponsesThinking;
 		const reader = this.#reasoningReader;
 		if (reader?.api === "ollama-chat") {
 			// `transformMessages` drops another model's empty thinking and demotes
@@ -730,6 +783,23 @@ export class Tokenizer {
 			return natives.ThinkingReplay.SignatureGated;
 		}
 		return natives.ThinkingReplay.Native;
+	}
+
+	#rebuildsThinking(message: AssistantMessage): boolean {
+		const turns = this.#rebuiltThinkingTurns;
+		const content = message.content;
+		return (
+			turns !== null &&
+			message.stopReason !== "error" &&
+			(turns === "all-turns" || content.some(block => block.type === "toolCall")) &&
+			content.some(block => block.type === "text" || block.type === "toolCall")
+		);
+	}
+
+	#rebuildsColdNativeResponsesThinking(message: AssistantMessage): boolean {
+		if (this.nativeHistoryReplay || !this.#rebuildsThinking(message)) return false;
+		const replay = getReplayableNativeResponsesHistoryItems(message, this.#reasoningReader);
+		return replay !== undefined && !replaysNativeResponsesTurn(replay, false);
 	}
 
 	/**
@@ -764,6 +834,8 @@ export class Tokenizer {
 	countsAlike(model: TokenizerModel | null | undefined, options?: TokenizerOptions): boolean {
 		return (
 			tokenizerEncodingForModel(model) === this.#encoding &&
+			sendsAudio(model) === this.#sendsAudio &&
+			videoBudget(model) === this.#videoBudget &&
 			snapcompact.frameBillingKey(snapcompact.frameBilling(model ?? undefined)) === this.frameBillingKey &&
 			reasoningReplayKey(model) === this.reasoningReplayKey &&
 			filtersReasoningHistory(model) === this.#filtersReasoningHistory &&

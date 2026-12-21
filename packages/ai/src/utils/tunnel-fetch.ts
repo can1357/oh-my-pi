@@ -5,8 +5,44 @@ import { toWebSocketUrl } from "./websocket";
 
 /** Routes whose POST bodies ride the tunnel. */
 const TUNNELED_SUFFIXES = ["/messages", "/responses", "/chat/completions", "/pi/stream"];
-/** Headers that identify the caller; they travel on the upgrade and a change opens a new socket. */
-const SOCKET_HEADERS = ["authorization", "x-api-key", "stencil-workspace", "x-stencil-client", "user-agent"];
+/**
+ * Headers that identify the caller; they travel on the upgrade and a change opens a new socket.
+ * `x-omp-*` is the pi-native client's usage attribution (see `auth-gateway/http.ts`).
+ */
+const SOCKET_HEADERS = [
+	"authorization",
+	"x-api-key",
+	"stencil-workspace",
+	"x-stencil-client",
+	"user-agent",
+	"x-omp-install-id",
+	"x-omp-hostname",
+	"x-omp-app",
+];
+const TUNNEL_TURN_HEADER_NAMES: Record<string, true> = Object.fromEntries(
+	TUNNEL_TURN_HEADERS.map(name => [name, true as const]),
+);
+/**
+ * HTTP hop-by-hop and WebSocket handshake headers that must never be copied from a POST request
+ * onto the tunnel's WebSocket upgrade (RFC 9110 / RFC 6455).
+ */
+const RESERVED_UPGRADE_HEADERS: Record<string, true> = {
+	connection: true,
+	"content-encoding": true,
+	"content-length": true,
+	expect: true,
+	host: true,
+	"keep-alive": true,
+	"proxy-authenticate": true,
+	"proxy-authorization": true,
+	"proxy-connection": true,
+	te: true,
+	trailer: true,
+	"transfer-encoding": true,
+	upgrade: true,
+};
+/** The tunnel's route beside the server's others; what precedes it in a tunnel URL is a proxy's mount prefix. */
+const TUNNEL_ROUTE = "/v1/tunnel";
 const CONNECT_TIMEOUT_MS = 10_000;
 const TEXT_ENCODER = new TextEncoder();
 
@@ -18,6 +54,10 @@ export interface TunnelFetchTarget {
 	url: string;
 	/** Keys the socket and its anchor when a request carries no `x-session-id`. */
 	sessionId?: string;
+	/**
+	 * Optional sub-pool key within `(url, sessionId)` (see {@link DeltaTunnelScope.lane}).
+	 */
+	lane?: string;
 }
 
 /**
@@ -43,45 +83,67 @@ export function tunnelFetch(
 	if (!tunnelZstdSupported()) return base;
 	const tunnelUrl = new URL(target.url);
 	const socketUrl = toWebSocketUrl(tunnelUrl.href);
+	// A `REQ` names its route as the server sees it, after a proxy in front strips the mount.
+	const mount = tunnelUrl.pathname.endsWith(TUNNEL_ROUTE) ? tunnelUrl.pathname.slice(0, -TUNNEL_ROUTE.length) : "";
 	const fetch: FetchImpl = async (input, init) => {
 		if (input instanceof Request || init?.method !== "POST" || (init !== undefined && "tls" in init)) {
 			return base(input, init);
 		}
 		const url = new URL(input);
 		const suffix =
-			url.origin === tunnelUrl.origin
+			url.origin === tunnelUrl.origin && url.pathname.startsWith(mount)
 				? TUNNELED_SUFFIXES.find(candidate => url.pathname.endsWith(candidate))
 				: undefined;
 		const rawBody = init.body;
-		let body: Uint8Array | undefined;
-		// The session keeps these bytes as its anchor and zeroes them later, so they must be its own.
-		if (typeof rawBody === "string") body = TEXT_ENCODER.encode(rawBody);
-		else if (rawBody instanceof Uint8Array) body = rawBody.slice();
+		if (!suffix || !(typeof rawBody === "string" || rawBody instanceof Uint8Array)) return base(input, init);
 		const headers = new Headers(init.headers);
 		const sessionId = headers.get("x-session-id") ?? target.sessionId;
-		if (!suffix || !body || !sessionId) return base(input, init);
+		if (!sessionId) return base(input, init);
 
 		const socketHeaders: Record<string, string> = {};
-		for (const name of SOCKET_HEADERS) {
-			const value = headers.get(name);
-			if (value !== null) socketHeaders[name] = value;
-		}
 		const turnHeaders: Record<string, string> = {};
+		let hopFields: string[] | undefined;
+		if (suffix === "/pi/stream") {
+			// Fields `Connection` names are hop-by-hop too (RFC 9110 §7.6.1).
+			hopFields = headers
+				.get("connection")
+				?.toLowerCase()
+				.split(",")
+				.map(field => field.trim());
+			headers.forEach((value, name) => {
+				if (
+					Object.hasOwn(TUNNEL_TURN_HEADER_NAMES, name) ||
+					Object.hasOwn(RESERVED_UPGRADE_HEADERS, name) ||
+					hopFields?.includes(name) ||
+					name.startsWith("sec-websocket-")
+				) {
+					return;
+				}
+				socketHeaders[name] = value;
+			});
+		} else {
+			for (const name of SOCKET_HEADERS) {
+				const value = headers.get(name);
+				if (value !== null) socketHeaders[name] = value;
+			}
+		}
 		for (const name of TUNNEL_TURN_HEADERS) {
 			const value = headers.get(name);
-			if (value !== null) turnHeaders[name] = value;
+			if (value !== null && !hopFields?.includes(name)) turnHeaders[name] = value;
 		}
 		const scope: DeltaTunnelScope = {
 			url: socketUrl,
 			sessionId,
+			lane: target.lane,
 			headers: socketHeaders,
 			proxy: "proxy" in init && typeof init.proxy === "string" ? init.proxy : undefined,
 			connectTimeoutMs: CONNECT_TIMEOUT_MS,
 		};
 		const response = await sessions.fetch(scope, {
-			path: url.pathname + url.search,
+			path: url.pathname.slice(mount.length) + url.search,
 			headers: turnHeaders,
-			body,
+			// The session keeps these bytes as its anchor and zeroes them later, so they must be its own.
+			body: typeof rawBody === "string" ? TEXT_ENCODER.encode(rawBody) : rawBody.slice(),
 			signal: init.signal ?? undefined,
 		});
 		if (!response) return base(input, init);

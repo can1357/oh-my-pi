@@ -1,6 +1,5 @@
 import type { ModelIdentity } from "./compat/types";
 import type { Effort } from "./effort";
-import type { DatedCostCard } from "./pricing";
 
 // Re-exported from @oh-my-pi/pi-utils so the whole workspace shares one
 // `fetch`-compatible signature (tls-fetch's wrappers produce/accept it).
@@ -20,7 +19,6 @@ export type KnownApi =
 	| "kiro-api"
 	| "ollama-chat"
 	| "cursor-agent"
-	| "factory-droid-agent"
 	| "gitlab-duo-agent"
 	| "devin-agent"
 	| "antigravity-acp"
@@ -42,6 +40,9 @@ export const MODEL_KINDS = [
 ] as const;
 /** Technical capability of a catalog model; absent model kinds mean chat. */
 export type ModelKind = (typeof MODEL_KINDS)[number];
+/** What a chat model takes as input. */
+export const INPUT_MODALITIES = ["text", "image", "audio", "video"] as const;
+export type InputModality = (typeof INPUT_MODALITIES)[number];
 /** Kinds a provider maps to a runner transport through `kind-apis` in its KDL; discovery drops rows of these kinds when the provider declares no API. */
 export const KIND_API_KINDS = ["image", "tts", "stt", "embedding", "rerank", "video"] as const;
 export type KindApiKind = (typeof KIND_API_KINDS)[number];
@@ -58,6 +59,8 @@ export const RUNNER_APIS = [
 	"workers-ai-systemone",
 	"liquid-systemone",
 	"nace-systemone",
+	"ollama-systemone",
+	"subq-systemone",
 	"stencil-systemone",
 	"openai-images",
 	"openrouter-images",
@@ -80,6 +83,8 @@ export const RUNNER_API_KINDS: Record<Exclude<(typeof RUNNER_APIS)[number], "loc
 	"workers-ai-systemone": "judge",
 	"liquid-systemone": "judge",
 	"nace-systemone": "judge",
+	"ollama-systemone": "judge",
+	"subq-systemone": "judge",
 	"stencil-systemone": "judge",
 	"openai-images": "image",
 	"openrouter-images": "image",
@@ -111,7 +116,6 @@ export const IMAGE_GENERATION_APIS = [
 	"google-generative-ai",
 	"openai-responses",
 	"openai-codex-responses",
-	"factory-droid-agent",
 	"antigravity-acp",
 ] as const;
 export type ImageGenerationApi = (typeof IMAGE_GENERATION_APIS)[number];
@@ -122,7 +126,7 @@ const IMAGE_CHAT_TRANSPORT_KINDS: readonly ModelKind[] = ["chat", "tiny", "image
 /**
  * Kinds a model on `api` may declare: a runner api serves its own kind; a chat
  * transport serves `chat` and `tiny`, plus `image` when `generate_image` runs it
- * (hosted Responses image tool, Gemini and Factory Droid image models). `undefined` for
+ * (hosted Responses image tool and Gemini image models). `undefined` for
  * `local-inference`, which hosts several kinds chosen by the model itself.
  */
 export function servedKinds(api: Api): readonly ModelKind[] | undefined {
@@ -238,12 +242,16 @@ export interface Usage {
 	output: number;
 	/** Conversation tokens read from the prompt cache. */
 	cacheRead: number;
+	/** The provider omitted its cache counter; `cacheRead` is zero for accounting, not an observed miss. */
+	cacheReadMissing?: boolean;
 	/** Conversation tokens written to the prompt cache (cache creation). */
 	cacheWrite: number;
 	/** Sum of input + output + cacheRead + cacheWrite plus provider-side orchestration tokens when reported. */
 	totalTokens: number;
-	/** Provider-reported occupied context tokens when the value is authoritative but not a billable input/output bucket. */
+	/** Occupied context tokens, independent of the billable input/output buckets. */
 	contextTokens?: number;
+	/** Whether `contextTokens` was reported by the server (the default when omitted) or estimated locally. */
+	contextTokensSource?: "server" | "estimate";
 	/** Provider-side orchestration tokens, billed but not part of the conversation prompt/cache buckets. */
 	orchestration?: {
 		/** Non-cached orchestration input tokens. */
@@ -426,8 +434,7 @@ export interface OpenAICompat {
 	/**
 	 * Value emitted for the reasoning field on tool-call turns when the provider
 	 * requires it (`requiresReasoningContentForToolCalls`) but no reasoning was
-	 * captured. Default: "". Some upstreams validate the exact value — the droid
-	 * proxy's DeepSeek family requires a single space.
+	 * captured. Default: "". For upstreams that validate the exact value.
 	 */
 	syntheticReasoningContentFallback?: string;
 	/**
@@ -529,6 +536,8 @@ export interface OpenAICompat {
 	wireModelIdMode?: "raw" | "cline-pass" | "firepass" | "fireworks" | "openrouter";
 	/** Extra fields to include in request body (e.g. gateway routing hints for OpenClaw-style proxies). */
 	extraBody?: Record<string, unknown>;
+	/** Named neuron doses `/dose` offers for the model, each in its text form (`L43N1087+0.2`). */
+	dosePresets?: Record<string, string>;
 	/**
 	 * Request header carrying the normalized prompt-cache key, so the host keeps a conversation on the
 	 * worker holding its cached prefix (xAI `x-grok-conv-id`). Not sent when prompt caching is off.
@@ -575,17 +584,23 @@ export interface OpenAICompat {
 	 * keywords) for Gemini models behind an OpenAI-compatible host (GitHub
 	 * Copilot), which 400s on JSON Schema `type` arrays.
 	 *
+	 * `"typed-root"` declares `type: "object"` on a root that omits it (a bare
+	 * `anyOf` of objects) and sends that tool non-strict, because Stencil's DeepSeek
+	 * route 400s with `schema must be a JSON Schema of 'type: "object"'` (issue #24278).
+	 * Chat completions only. xAI must not use it: it rejects a typed root union.
+	 *
 	 * Default: auto-detected — `"moonshot-mfjs"` on Moonshot native hosts
 	 * (api.moonshot.ai / api.kimi.com) and Kimi-family model ids on any host,
 	 * since proxies (OpenRouter, custom gateways) forward schemas to Moonshot
 	 * verbatim; `"grammar"` on local OpenAI-compatible backends. Set `"none"`
 	 * to opt a host out.
 	 */
-	toolSchemaFlavor?: "moonshot-mfjs" | "grammar" | "google" | "none";
+	toolSchemaFlavor?: "moonshot-mfjs" | "grammar" | "google" | "typed-root" | "none";
 	/**
 	 * Stream-watchdog first-event timeout in ms.
 	 * Set to `0` to allow unbounded prompt processing. Default: auto-detected
-	 * (disabled for local OpenAI-compatible backends).
+	 * (disabled for local serving engines; a loopback base URL alone keeps
+	 * the transport default).
 	 */
 	streamFirstEventTimeoutMs?: number;
 	/**
@@ -601,6 +616,8 @@ export interface OpenAICompat {
 	supportsReasoningParams?: boolean;
 	/** Capture and replay `reasoning_opaque` with its summary on chat completions. Default: false unless enabled by provider policy. */
 	reasoningOpaqueReplay?: boolean;
+	/** Treat `rt1.…` reasoning-field payloads as encrypted traces: hold them out of thinking text, store as redacted thinking, replay on the reasoning field. Default: false unless enabled by provider policy. */
+	encryptedReasoningTrace?: boolean;
 	/** Whether Responses requests may include `reasoning.summary`. Default: true except on known incompatible hosts. */
 	supportsReasoningSummary?: boolean;
 	/** Whether to chain OpenAI Responses turns using stored response ids. Unset uses the official-endpoint default; env and call options take precedence. */
@@ -663,6 +680,12 @@ export interface OpenAICompat {
 	 * guard) nor parses them as token IDs. Rule-owned: the DeepSeek class.
 	 */
 	neutralizeDeepseekSpecialTokens?: boolean;
+	/**
+	 * The host holds a tool's string argument to the grammar in its schema's `x-grammar`
+	 * (`{ syntax: "lark" | "regex", definition }`) and hides it from the model. Chat completions
+	 * only: Responses has custom tools for this. Default: false.
+	 */
+	supportsArgumentGrammars?: boolean;
 	/** Drop assistant thinking blocks from replayed chat-completions history. Default: false. */
 	stripThinkingHistory?: boolean;
 	/** Heal leaked chat-template/tool-call/thinking markup from visible content deltas. Default: auto-detected. */
@@ -691,6 +714,8 @@ export interface OpenAICompat {
 	clampOutputToModelMax?: boolean;
 	/** Strip image inputs before encoding (text-only serving of a multimodal id). */
 	stripImageInput?: boolean;
+	/** Server-side router: the response `model` names the model that served the turn. Default: false. */
+	modelRouter?: boolean;
 }
 
 /**
@@ -771,8 +796,6 @@ export interface AnthropicCompat {
 	supportsEagerToolInputStreaming?: boolean;
 	/** Whether long prompt-cache retention (`ttl: "1h"`) is supported. Default: true for canonical Anthropic API. */
 	supportsLongCacheRetention?: boolean;
-	/** Whether a `ttl: "1h"` breakpoint on API-key requests adds the `extended-cache-ttl-2025-04-11` beta. Unset: true (Vertex rawPredict URLs never send it). */
-	extendedCacheTtlBeta?: boolean;
 	/**
 	 * Whether mid-conversation `role: "system"` messages are accepted in the
 	 * `messages` array. When unset, auto-detected from model and deployment policy.
@@ -782,6 +805,12 @@ export interface AnthropicCompat {
 	supportsTurnScopedSystem?: boolean;
 	/** Whether tool availability can change through system-message tool references. */
 	supportsMidConversationToolChanges?: boolean;
+	/**
+	 * Which tools a mid-conversation tool change may define again under the same name: any, or only
+	 * those an earlier change `added` (the model ignores a new definition of a top-level one). Unset:
+	 * none, so a declared tool keeps its definition until the head folds.
+	 */
+	toolRedefinition?: "any" | "added";
 	/** Whether effort can change through a per-message `output_config`. */
 	supportsPerMessageEffort?: boolean;
 	/**
@@ -791,6 +820,23 @@ export interface AnthropicCompat {
 	 * text while keeping reasoning omitted.
 	 */
 	supportsThinkingDisplayUpdates?: boolean;
+	/**
+	 * Whether the endpoint accepts `thinking.display: "titles"` (beta
+	 * `thinking-display-titles-2026-12-01`), which streams short status titles
+	 * in place of each thinking block's summary.
+	 */
+	supportsThinkingDisplayTitles?: boolean;
+	/**
+	 * Whether the model withholds each thinking summary until that block's
+	 * reasoning ends and sends empty `thinking_delta` events meanwhile. The
+	 * stream watchdog then counts those events as progress.
+	 */
+	sendsThinkingHeartbeat?: boolean;
+	/**
+	 * Whether strict tool schemas have no limit on optional and union-typed
+	 * parameters (Claude models later than 5.5).
+	 */
+	uncappedStrictSchemas?: boolean;
 	/**
 	 * Whether the endpoint accepts `thinking.block_binding` and reports
 	 * `input_transformations` under the thinking-binding-controls beta.
@@ -920,21 +966,12 @@ export interface AnthropicCompat {
 	 */
 	stripThinkingHistory?: boolean;
 	/**
-	 * Send the `effort-2025-11-24` beta exactly when `output_config.effort`
-	 * rides the request. Unset keeps the transport's legacy heuristic.
-	 */
-	effortBeta?: boolean;
-	/**
 	 * Wire form of a disabled-thinking turn: omit the field, send
-	 * `{ type: "disabled" }`, keep adaptive thinking, or send
-	 * `{ type: "between_tools" }`. Unset keeps the direct-provider behavior.
+	 * `{ type: "disabled" }`, keep adaptive thinking, send
+	 * `{ type: "between_tools" }`, or omit the field and pin effort to `low` for a
+	 * model that always thinks. Unset keeps the direct-provider behavior.
 	 */
-	disabledThinking?: "omit" | "disabled" | "adaptive" | "between-tools";
-	/**
-	 * `output_config.effort` pinned on a `between_tools` turn. Unset leaves
-	 * the turn's effort untouched.
-	 */
-	betweenToolsEffort?: "low" | "medium" | "high";
+	disabledThinking?: "omit" | "disabled" | "adaptive" | "between-tools" | "low-effort";
 	/** The model is a fast-mode SKU: send `speed: "fast"` with the fast-mode beta. Default: false. */
 	fastMode?: boolean;
 	/**
@@ -1210,10 +1247,12 @@ export type ResolvedOpenAICompat = ResolvedOpenAISharedCompat &
 			| "requiresAssistantAfterToolResult"
 			| "requiresAssistantContentForToolCalls"
 			| "stripThinkingHistory"
+			| "supportsArgumentGrammars"
 			| "streamMarkupHealingPattern"
 			| "reasoningDeltasMayBeCumulative"
 			| "emptyLengthFinishIsContextError"
 			| "usesOpenAIToolCallIdLimit"
+			| "dosePresets"
 			| "promptCacheSessionHeader"
 			| "sessionHeader"
 			| "supportsPromptCacheBreakpoints"
@@ -1241,15 +1280,20 @@ export type ResolvedOpenAICompat = ResolvedOpenAISharedCompat &
 			| "supportsSteering"
 			| "uncachedInstructions"
 			| "stripImageInput"
+			| "modelRouter"
 			| "whenThinking"
 		>
 	> & {
+		/** Present when true (`model-router #true`); unset for non-router models to keep bundled rows unchanged. */
+		modelRouter?: boolean;
 		vercelGatewayRouting?: OpenAICompat["vercelGatewayRouting"];
 		extraBody?: OpenAICompat["extraBody"];
 		cacheControlFormat?: OpenAICompat["cacheControlFormat"];
 		thinkingKeep?: OpenAICompat["thinkingKeep"];
 		streamIdleTimeoutMs?: number;
 		stripThinkingHistory?: boolean;
+		supportsArgumentGrammars?: boolean;
+		dosePresets?: OpenAICompat["dosePresets"];
 		/** The configured `baseUrl` is the official OpenAI API (provider `openai`); unset otherwise. */
 		officialEndpoint?: boolean;
 		toolStrictMode: ResolvedToolStrictMode;
@@ -1302,6 +1346,8 @@ export interface ResolvedOpenAIResponsesCompat extends ResolvedOpenAISharedCompa
 	 * endpoints only.
 	 */
 	supportsAdditionalTools: boolean;
+	/** Which tools an `additional_tools` item may define again; see {@link AnthropicCompat.toolRedefinition}. */
+	toolRedefinition?: AnthropicCompat["toolRedefinition"];
 	/** Inject the `# Juice: 0 !important` developer item when reasoning is forced off (gpt-5.6+). */
 	requiresReasoningOffJuiceInstruction: boolean;
 	/**
@@ -1374,10 +1420,8 @@ export type ResolvedAnthropicCompat = Required<
 		AnthropicCompat,
 		| "streamIdleTimeoutMs"
 		| "bedrockMessagesApi"
-		| "effortBeta"
-		| "extendedCacheTtlBeta"
 		| "disabledThinking"
-		| "betweenToolsEffort"
+		| "toolRedefinition"
 		| "stripThinkingHistory"
 		| "fastMode"
 		| "additiveSessionHeader"
@@ -1386,14 +1430,10 @@ export type ResolvedAnthropicCompat = Required<
 		| "supportsNoneToolChoice"
 	>
 > & {
-	/** Effort-beta override; undefined keeps the transport's legacy heuristic. */
-	effortBeta?: AnthropicCompat["effortBeta"];
-	/** Extended-cache-ttl beta opt-out; undefined sends it where a 1h breakpoint needs it. */
-	extendedCacheTtlBeta?: AnthropicCompat["extendedCacheTtlBeta"];
 	/** Disabled-thinking wire form; undefined keeps the direct-provider behavior. */
 	disabledThinking?: AnthropicCompat["disabledThinking"];
-	/** Effort pinned on `between_tools` turns; undefined leaves effort untouched. */
-	betweenToolsEffort?: AnthropicCompat["betweenToolsEffort"];
+	/** Which declared tools a mid-conversation change may define again; undefined means none. */
+	toolRedefinition?: AnthropicCompat["toolRedefinition"];
 	/** Strip thinking history on non-thinking-led and disabled-thinking turns; undefined behaves as false. */
 	stripThinkingHistory?: AnthropicCompat["stripThinkingHistory"];
 	/** Fast-mode SKU; undefined behaves as false. */
@@ -1786,6 +1826,8 @@ export interface Model<TApi extends Api = Api> {
 	 * rebuild, so a configured runner keeps its role.
 	 */
 	kindConfig?: ModelKind;
+	/** Input modalities the user configured; they outrank catalog `input-modalities` rules in every rebuild. */
+	inputConfig?: InputModality[];
 	/** Grounding transport supported by this chat model. */
 	webSearch?: WebSearchGrounding;
 	/** Cheaper same-provider model to run hosted web search in this model's place (model id or provider/id). */
@@ -1861,7 +1903,7 @@ export interface Model<TApi extends Api = Api> {
 	 * the consumer's fallback policy.
 	 */
 	tokenizer?: ModelTokenizer;
-	input: ("text" | "image" | "audio")[];
+	input: InputModality[];
 	/**
 	 * Decoder family used for image inputs when it has narrower format support
 	 * than OMP's general image pipeline. `stb` local backends reject WebP.
@@ -1888,6 +1930,8 @@ export interface Model<TApi extends Api = Api> {
 	 * reports that native tool calling is unsupported.
 	 */
 	supportsTools?: boolean;
+	/** Whether a request may dose the model's MLP neurons, as its host's model list reports. */
+	supportsDoses?: boolean;
 	/** Whether this model accepts the GA OpenAI Responses `{ type: "computer" }` native tool. */
 	supportsComputerUse?: boolean;
 	/** Verbatim explicit computer-use support from the spec; undefined when `buildModel` inferred the runtime value. */
@@ -1928,18 +1972,6 @@ export interface Model<TApi extends Api = Api> {
 	cursorSupportsAgent?: boolean;
 	/** Cursor explicitly reports support for sandboxed execution. */
 	cursorSupportsSandboxing?: boolean;
-	/** Factory Droid: account-resolved upstream rotation (first entry is the default `x-api-provider`). */
-	factoryDroidApiProviders?: string[];
-	/** Factory Droid: `configured_order` when live routing chose the rotation; absent means registry order. */
-	factoryDroidRoutingSource?: "configured_order";
-	/** Factory Droid: server-side refusal fallbacks the account can run; absent when none are named. */
-	factoryDroidRefusalFallbacks?: string[];
-	/** Factory Droid Standard Credits base rate (relative per-token weight, not dollars). */
-	factoryDroidCredits?: number;
-	/** Factory Droid dated `credit-rates` cards, ascending; `getFactoryDroidCreditRate` picks the one due now. */
-	factoryDroidCreditCards?: readonly DatedCostCard[];
-	/** Canonical organization resolved during Factory discovery. */
-	factoryDroidOrgId?: string;
 	cost: ModelCost;
 	/**
 	 * Prompt-cache entry lifetime per retention tier, in seconds. Populated only
@@ -1986,6 +2018,13 @@ export interface Model<TApi extends Api = Api> {
 	 * from the upstream provider.
 	 */
 	omitMaxOutputTokens?: boolean;
+	/**
+	 * `side-turn-cache` of this model as its gateway, extension, or `models.yml`
+	 * states it, ahead of the rules. Read through `compat/side-turn-cache.ts`.
+	 */
+	sideTurnCache?: "always" | "turn-end" | "never";
+	/** `handoff-session` as the gateway serving this row reports it, ahead of the local rules. */
+	handoffSession?: "fork" | "live";
 	headers?: Record<string, string>;
 	/**
 	 * Materialize config-backed headers immediately before a request. Catalog

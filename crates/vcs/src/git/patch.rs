@@ -2348,16 +2348,58 @@ fn write_worktree_entry(
 	entry: &FileEntry,
 ) -> Result<()> {
 	validate_repo_path(path).map_err(ApplyFailure::into_error)?;
-	let absolute = repo.root().join(path);
-	if let Some(parent) = absolute.parent() {
-		fs::create_dir_all(parent)?;
-	}
 	let bytes = blob_bytes(gix_repo, entry.id)?;
-	if entry.mode == Mode::SYMLINK {
-		let _ = fs::remove_file(&absolute);
+	write_worktree_blob(repo.root(), filter, path, entry.mode, bytes)
+}
+
+/// Write blob `bytes` of `mode` at repo-relative `path` under `root`. A symlink
+/// at the leaf or any parent is replaced rather than followed, so the write
+/// stays inside the worktree; symlink targets bypass the smudge filters.
+pub(super) fn write_worktree_blob(
+	root: &Path,
+	filter: &mut WorktreeFilter<'_>,
+	path: &str,
+	mode: Mode,
+	bytes: Vec<u8>,
+) -> Result<()> {
+	let mut absolute = root.to_path_buf();
+	let mut components = Path::new(path).components().peekable();
+	while let Some(component) = components.next() {
+		absolute.push(component);
+		let exists = match fs::symlink_metadata(&absolute) {
+			Ok(metadata) if metadata.file_type().is_symlink() => {
+				// Windows directory symlinks are removed as directories.
+				#[cfg(windows)]
+				let is_dir_link =
+					std::os::windows::fs::FileTypeExt::is_symlink_dir(&metadata.file_type());
+				#[cfg(not(windows))]
+				let is_dir_link = false;
+				if is_dir_link {
+					fs::remove_dir(&absolute)?;
+				} else {
+					fs::remove_file(&absolute)?;
+				}
+				false
+			},
+			Ok(_) => true,
+			Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+			Err(err) => return Err(err.into()),
+		};
+		if !exists && components.peek().is_some() {
+			fs::create_dir(&absolute)?;
+		}
+	}
+	if mode == Mode::SYMLINK {
 		#[cfg(unix)]
 		{
 			use std::os::unix::{ffi::OsStrExt, fs::symlink};
+			// A regular file at the leaf (a file -> symlink typechange) would make
+			// symlink() fail.
+			match fs::remove_file(&absolute) {
+				Ok(()) => {},
+				Err(err) if err.kind() == std::io::ErrorKind::NotFound => {},
+				Err(err) => return Err(err.into()),
+			}
 			symlink(std::ffi::OsStr::from_bytes(&bytes), &absolute)?;
 		}
 		#[cfg(not(unix))]
@@ -2368,7 +2410,7 @@ fn write_worktree_entry(
 	#[cfg(unix)]
 	{
 		use std::os::unix::fs::PermissionsExt;
-		let permissions = fs::Permissions::from_mode(if entry.mode == Mode::FILE_EXECUTABLE {
+		let permissions = fs::Permissions::from_mode(if mode == Mode::FILE_EXECUTABLE {
 			0o755
 		} else {
 			0o644
@@ -2383,7 +2425,9 @@ fn write_worktree_entry(
 /// removed, a checked-out submodule stays.
 fn remove_worktree_path(repo: &GitRepo, path: &str) -> Result<()> {
 	validate_repo_path(path).map_err(ApplyFailure::into_error)?;
-	let absolute = repo.root().join(path);
+	let Some(absolute) = worktree_leaf(repo.root(), path)? else {
+		return Ok(());
+	};
 	if fs::symlink_metadata(&absolute).is_ok_and(|metadata| metadata.is_dir()) {
 		if fs::remove_dir(&absolute).is_err() {
 			return Ok(());
@@ -2406,6 +2450,26 @@ fn remove_worktree_path(repo: &GitRepo, path: &str) -> Result<()> {
 		}
 	}
 	Ok(())
+}
+
+/// `root.join(path)` when every parent of `path` is a real directory; `None`
+/// when one is missing or not a directory (e.g. a symlink), so nothing inside
+/// the worktree exists there to remove.
+pub(super) fn worktree_leaf(root: &Path, path: &str) -> Result<Option<PathBuf>> {
+	let absolute = root.join(path);
+	let mut parent = root.to_path_buf();
+	let mut components = Path::new(path).components();
+	components.next_back();
+	for component in components {
+		parent.push(component);
+		match fs::symlink_metadata(&parent) {
+			Ok(metadata) if metadata.is_dir() => {},
+			Ok(_) => return Ok(None),
+			Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+			Err(err) => return Err(err.into()),
+		}
+	}
+	Ok(Some(absolute))
 }
 
 fn validate_repo_path(path: &str) -> std::result::Result<(), ApplyFailure> {
