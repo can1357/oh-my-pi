@@ -1,5 +1,6 @@
 /** The run status `EventController` publishes (title separator + OSC 7501): the main session's run, what a settled turn leaves behind. */
 import { afterEach, beforeEach, describe, expect, it, type Mock, vi } from "bun:test";
+import { type } from "@oh-my-pi/omptype";
 import type { AgentTool } from "@oh-my-pi/pi-agent-core";
 import { EventController } from "@oh-my-pi/pi-coding-agent/modes/controllers/event-controller";
 import { cfgTerminalShowProgress } from "@oh-my-pi/pi-coding-agent/modes/settings";
@@ -201,6 +202,15 @@ describe("EventController run status at turn end", () => {
 
 describe("EventController run activity (the working record's msg)", () => {
 	const RESULT = { content: [] };
+	const lspParameters = type({ action: "string" });
+	const lspTool: AgentTool<typeof lspParameters> = {
+		name: "lsp",
+		label: "LSP",
+		description: "Language server queries",
+		parameters: lspParameters,
+		intent: args => `Querying ${args.action}`,
+		execute: async () => RESULT,
+	};
 	/** What the record would say after each activity change, a live label read as the terminal gets it. */
 	const shown = (activity: Mock<typeof runStatus.setRunActivity>) =>
 		activity.mock.calls.map(([value]) => (typeof value === "function" ? value() : value));
@@ -208,14 +218,7 @@ describe("EventController run activity (the working record's msg)", () => {
 	it("names the newest running call, keeps it past the call's end, and drops it when a reply ends the work", () => {
 		vi.spyOn(runStatus, "setRunStatus").mockImplementation(() => {});
 		const activity = vi.spyOn(runStatus, "setRunActivity").mockImplementation(() => {});
-		const { emit } = subscribedController({
-			getToolByName: name =>
-				name === "lsp"
-					? ({
-							intent: (args: { action: string }) => `Querying ${args.action}`,
-						} as Partial<AgentTool> as AgentTool)
-					: undefined,
-		});
+		const { emit } = subscribedController({ getToolByName: name => (name === "lsp" ? lspTool : undefined) });
 
 		emit(AGENT_START);
 		emit(toolStart("read-1", "read", {}, "Reading the config."));
