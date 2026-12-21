@@ -6,16 +6,16 @@ afterEach(() => {
 	vi.restoreAllMocks();
 });
 
-/** Best-of-5 wall time to lex `units` copies of `unit` as one string, `runs` times. */
-function lexCost(unit: string, units: number, runs: number): number {
-	const src = `"${unit.repeat(units)}"`;
-	let best = Number.POSITIVE_INFINITY;
-	for (let trial = 0; trial < 5; trial++) {
-		const start = performance.now();
-		for (let run = 0; run < runs; run++) new JsonLexer(src, "strict").string(QUOTE);
-		best = Math.min(best, performance.now() - start);
-	}
-	return best;
+/** Characters `indexOf` scanned in `src` while running `fn`: from each call's start to its hit, or to the end. */
+function searchedSpan(src: string, fn: () => void): number {
+	const indexOf = vi.spyOn(String.prototype, "indexOf");
+	fn();
+	const span = indexOf.mock.calls.reduce((sum, [, from], call) => {
+		const at = indexOf.mock.results[call]?.value as number;
+		return sum + (at === -1 ? src.length : at) - Number(from ?? 0);
+	}, 0);
+	indexOf.mockRestore();
+	return span;
 }
 
 /** `indexOf` calls made while running `fn`, by searched needle. */
@@ -62,8 +62,15 @@ describe("JsonLexer string scan", () => {
 	});
 
 	it("keeps escape-dense strings linear", () => {
-		// Equal total input; rescanning the remaining string per unit would scale with its length.
-		expect(lexCost("a\\\\", 16_384, 8) / lexCost("a\\\\", 2_048, 64)).toBeLessThan(3);
+		// Each kind of search covers the string at most once; rescanning the rest of it for the closing quote after
+		// every escape would search a span that grows with the square of its length.
+		const src = `"${"a\\\\".repeat(16_384)}"`;
+		let complete = false;
+		const span = searchedSpan(src, () => {
+			complete = new JsonLexer(src, "strict").string(QUOTE).complete;
+		});
+		expect(complete).toBe(true);
+		expect(span).toBeLessThan(3 * src.length);
 	});
 
 	it("shares one backslash search across escape-free sibling strings", () => {
