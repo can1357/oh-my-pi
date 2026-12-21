@@ -5,7 +5,7 @@
 ### Changed
 
 - On macOS, Windows and X11, the agent cursor is now a pixel arrow that fills on press and leaves a short trail during drags. Its rim stays lit until release ([#23503](https://github.com/can1357/oh-my-pi/pull/23503) by [@will-bogusz](https://github.com/will-bogusz))
-- Patch edits find exact and whitespace-only hunk matches faster on large files ([#23025](https://github.com/can1357/oh-my-pi/pull/23025) by [@itskaism](https://github.com/itskaism)).
+- Patch edits find exact and whitespace-only hunk matches faster on large files ([#23025](https://github.com/can1357/oh-my-pi/pull/23025) by [@itskaism](https://github.com/itskaism))
 
 ### Fixed
 
