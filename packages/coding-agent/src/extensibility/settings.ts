@@ -162,6 +162,18 @@ export const cfgExtensionHandlersToolCallTimeoutMs = register({
 	},
 });
 
+export const cfgExtensionHandlersSessionStopTimeoutMs = register({
+	id: "extensionHandlers.sessionStopTimeoutMs",
+	type: "number",
+	default: 30_000,
+	ui: {
+		tab: "tools",
+		group: "Extensions",
+		label: "Session Stop Handler Timeout (ms)",
+		description: "Timeout for session_stop handlers in milliseconds. Invalid values fall back to 30 seconds.",
+	},
+});
+
 export const cfgExtensionHandlersModeControl = register({
 	id: "extensionHandlers.modeControl",
 	type: "boolean",

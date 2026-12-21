@@ -373,8 +373,9 @@ not an extension sandbox. Existing per-module load-failure handling is unchanged
 
 When events run through `ExtensionRunner`, handler exceptions are caught and
 emitted as extension errors instead of crashing the runner loop. Most dispatched
-handlers have a 30-second budget; `session_shutdown` handlers run concurrently
-with a 2-second budget. `tool_call` uses
+handlers have a 30-second budget; `session_stop` uses
+`extensionHandlers.sessionStopTimeoutMs` (default 30,000 ms); `session_shutdown`
+handlers run concurrently with a 2-second budget. `tool_call` uses
 `extensionHandlers.toolCallTimeoutMs` (default 30,000 ms), pauses that budget while
 waiting for extension UI dialogs, and fails closed on an error or timeout.
 Raw detached callbacks remain outside this isolation; use the managed timers

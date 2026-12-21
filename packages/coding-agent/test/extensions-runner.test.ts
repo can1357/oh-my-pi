@@ -288,6 +288,16 @@ describe("ExtensionRunner", () => {
 		return { runner, loaded, errors: collectErrors(runner) };
 	};
 
+	type StopEvent = Omit<SessionStopEvent, "type">;
+	const stopEvent = (overrides: Partial<StopEvent> = {}): StopEvent => ({
+		messages: [],
+		turn_id: 0,
+		session_id: "session-123",
+		stop_hook_active: false,
+		signal: new AbortController().signal,
+		...overrides,
+	});
+
 	const bareRunner = (extensions: Extension[] = []) =>
 		new ExtensionRunner(extensions, new ExtensionRuntime(), tempDir.path(), sessionManager, modelRegistry);
 
@@ -798,16 +808,6 @@ describe("ExtensionRunner", () => {
 	});
 
 	describe("session_stop", () => {
-		type StopEvent = Omit<SessionStopEvent, "type">;
-		const stopEvent = (overrides: Partial<StopEvent> = {}): StopEvent => ({
-			messages: [],
-			turn_id: 0,
-			session_id: "session-123",
-			stop_hook_active: false,
-			signal: new AbortController().signal,
-			...overrides,
-		});
-
 		it("invokes handlers with completed main-session messages and returns continuation feedback", async () => {
 			const { runner } = await setup({
 				"stop.ts": ext(`pi.on("session_stop", e => {
@@ -1263,6 +1263,102 @@ describe("ExtensionRunner", () => {
 				});
 				vi.useRealTimers();
 			}
+		});
+
+		it("uses the configured session_stop timeout so a hung handler cannot stall settle", async () => {
+			const { runner, errors } = await setup(
+				{ "hang.ts": hang("session_stop") },
+				{ settings: Settings.isolated({ "extensionHandlers.sessionStopTimeoutMs": 10 }) },
+			);
+
+			const startedAt = performance.now();
+			expect(await runner.emitSessionStop(stopEvent())).toBeUndefined();
+			const elapsedMs = performance.now() - startedAt;
+
+			expect(elapsedMs).toBeGreaterThanOrEqual(8);
+			expect(elapsedMs).toBeLessThan(500);
+			expect(errors).toEqual([timedOut(extPath("hang.ts"), "session_stop", 10)]);
+		});
+
+		it("lets a session_stop handler finish when the configured timeout is longer than the generic cap", async () => {
+			const { promise, resolve } = Promise.withResolvers<void>();
+			const runner = new ExtensionRunner(
+				[
+					inlineExtension("slow-stop", {
+						session_stop: async () => {
+							rec.push("started");
+							await promise;
+							return { continue: true, additionalContext: "finished after the generic cap" };
+						},
+					}),
+				],
+				new ExtensionRuntime(),
+				tempDir.path(),
+				sessionManager,
+				modelRegistry,
+				undefined,
+				Settings.isolated({ "extensionHandlers.sessionStopTimeoutMs": 200 }),
+			);
+			const errors = collectErrors(runner);
+			testSetExtensionHandlerTimeoutMs(10);
+			vi.useFakeTimers();
+
+			const emission = runner.emitSessionStop(stopEvent());
+			expect(rec).toEqual(["started"]);
+
+			vi.advanceTimersByTime(50);
+			await Promise.resolve();
+			expect(errors).toEqual([]);
+
+			resolve();
+			expect(await emission).toEqual({ continue: true, additionalContext: "finished after the generic cap" });
+			expect(errors).toEqual([]);
+		});
+
+		it("falls back to the default session_stop timeout for invalid configured values", async () => {
+			const { loaded } = await setup({ "hang.ts": hang("session_stop") });
+			for (const [index, yamlValue] of ["0", "-1", ".nan", ".inf"].entries()) {
+				const overlayPath = path.join(tempDir.path(), `invalid-session-stop-timeout-${index}.yml`);
+				fs.writeFileSync(overlayPath, `extensionHandlers:\n  sessionStopTimeoutMs: ${yamlValue}\n`);
+				const settings = await Settings.loadIsolated({
+					inMemory: true,
+					cwd: tempDir.path(),
+					configFiles: [overlayPath],
+				});
+				const runner = makeRunner(loaded, { settings });
+				const errors = collectErrors(runner);
+				vi.useFakeTimers();
+				let settled = false;
+				const emission = runner.emitSessionStop(stopEvent()).then(result => {
+					settled = true;
+					return result;
+				});
+				vi.advanceTimersByTime(EXTENSION_HANDLER_TIMEOUT_MS - 1);
+				expect(settled).toBe(false);
+				vi.advanceTimersByTime(1);
+				await Promise.resolve();
+				await Promise.resolve();
+				vi.advanceTimersByTime(0);
+				expect(await emission).toBeUndefined();
+				expect(errors).toEqual([timedOut(extPath("hang.ts"), "session_stop", EXTENSION_HANDLER_TIMEOUT_MS)]);
+				vi.useRealTimers();
+			}
+		});
+
+		it("does not apply the session_stop timeout to session_shutdown", async () => {
+			const { runner, errors } = await setup(
+				{ "hang.ts": hang("session_shutdown") },
+				{ settings: Settings.isolated({ "extensionHandlers.sessionStopTimeoutMs": 10_000 }) },
+			);
+			testSetSessionShutdownHandlerTimeoutMs(50);
+
+			const startedAt = performance.now();
+			await runner.emit({ type: "session_shutdown" });
+			const elapsedMs = performance.now() - startedAt;
+
+			expect(elapsedMs).toBeGreaterThanOrEqual(40);
+			expect(elapsedMs).toBeLessThan(350);
+			expect(errors).toEqual([timedOut(extPath("hang.ts"), "session_shutdown", 50)]);
 		});
 
 		it("fails closed when a tool_call handler registration cannot activate", async () => {
