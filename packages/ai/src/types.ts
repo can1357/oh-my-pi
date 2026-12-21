@@ -1096,6 +1096,13 @@ export interface SimpleStreamOptions extends Omit<StreamOptions, "apiKey"> {
 	 * {@link hideThinkingSummary} wins.
 	 */
 	thinkingProgressUpdates?: boolean;
+	/**
+	 * Show short live titles of what the model is working on instead of
+	 * reasoning summaries, where the endpoint writes them (Anthropic
+	 * `thinking.display: "titles"`). Elsewhere summaries are unchanged. Wins over
+	 * {@link thinkingProgressUpdates}; {@link hideThinkingSummary} wins over both.
+	 */
+	thinkingTitles?: boolean;
 	/** OpenAI Responses/Codex `text.verbosity` response detail level. */
 	textVerbosity?: "low" | "medium" | "high";
 	/** Custom token budgets for thinking levels (token-based providers only) */
@@ -1220,6 +1227,12 @@ export interface ThinkingContent {
 	 * replay; user-facing surfaces present it as answer text.
 	 */
 	narration?: boolean;
+	/**
+	 * `true`: `thinking` holds short status titles, one per line, that the provider
+	 * wrote in place of a summary (Anthropic `thinking.display: "titles"`). They
+	 * describe the reasoning without carrying it, so only the signed block replays.
+	 */
+	titles?: boolean;
 	/**
 	 * How long the model spent on this block (ms), from its `thinking_start` to its
 	 * `thinking_end` on the stream ({@link AssistantMessageEventStream} stamps it), so a

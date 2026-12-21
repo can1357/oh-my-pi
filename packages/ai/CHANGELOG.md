@@ -2,6 +2,19 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added `thinkingTitles` to show short live titles of what Claude is working on instead of thinking summaries.
+
+### Changed
+
+- Strict tools on Claude Opus 5.6 and Sonnet 5.6 are no longer held to the optional and union parameter limits of earlier models.
+
+### Fixed
+
+- Fixed Claude Opus 5.6 and Sonnet 5.6 requests timing out during long thinking.
+- Fixed Claude Opus 5.6 and Sonnet 5.6 on Amazon Bedrock running at medium effort with thinking off.
+
 ## [19.8.8] - 2026-12-21
 
 ### Fixed

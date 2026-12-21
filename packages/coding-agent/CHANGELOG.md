@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added the "Thinking titles instead of summaries" setting (`thinkingTitles`), which shows what Claude is working on in the thinking block and the working line while it thinks.
+
+### Changed
+
+- Claude Opus 5.6 and Sonnet 5.6 turns that fail schema enforcement are now discarded and retried at most three times.
+
 ## [19.8.8] - 2026-12-21
 
 ### Fixed

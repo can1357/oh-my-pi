@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Refused Claude Sonnet 5.6 requests can now also use fallback credit when retried on Claude Sonnet 5.
+
 ## [19.8.8] - 2026-12-21
 
 ### Fixed
