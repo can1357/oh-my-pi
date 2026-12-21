@@ -29,6 +29,29 @@ export function backgroundJobIds(details: unknown): string[] {
 	return ids;
 }
 
+// Key by the current accessor. Materializing, overwriting or re-stowing a field
+// automatically invalidates its old summary, even if the spill slot is reused.
+const stowedJobs = new WeakMap<() => unknown, { state?: string; ids: readonly string[] }>();
+const noJob = { ids: [] };
+
+export function indexStowedJob(get: () => unknown, json: string): void {
+	// Match the serialized snapshot, including details supplied by extension hooks.
+	if (!json.includes('"async"') && !json.includes('"progress"')) {
+		stowedJobs.set(get, noJob);
+		return;
+	}
+	const details: unknown = JSON.parse(json);
+	stowedJobs.set(get, { state: asyncJobState(details), ids: backgroundJobIds(details) });
+}
+
+export function replayJob(message: { details?: unknown }): { state?: string; ids: readonly string[] } {
+	const get = Object.getOwnPropertyDescriptor(message, "details")?.get;
+	const stored = get && stowedJobs.get(get);
+	if (stored) return stored;
+	const details = message.details;
+	return { state: asyncJobState(details), ids: backgroundJobIds(details) };
+}
+
 /** A single revived child reports its new jobId with the original ID in
  * jobIds. Multiple siblings can report an aggregate through any sibling. */
 export function runningTaskWakeId(frame: ToolExecutionUpdateEvent | undefined): string | undefined {
@@ -293,8 +316,7 @@ export function branchJobResults(
 		if (owners.get(toolCallId) !== entry) continue;
 		const frame = all.get(toolCallId);
 		if (!frame || frame.earlier || frame.toolName !== toolName) continue;
-		if (sharesBackgroundJob(backgroundJobIds(frame.result.details), entry.message.details))
-			selected.set(toolCallId, frame);
+		if (sharesBackgroundJob(replayJob(entry.message).ids, frame.result.details)) selected.set(toolCallId, frame);
 	}
 	return selected;
 }

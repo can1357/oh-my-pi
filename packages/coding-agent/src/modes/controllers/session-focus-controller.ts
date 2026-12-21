@@ -15,6 +15,7 @@ import {
 	type ToolExecutionUpdateEvent,
 } from "../../session/agent-session-handle";
 import type { AgentSessionEvent } from "../../session/agent-session";
+import { readColdTransiently } from "../../session/cold-store";
 import { sameMessageContent, sessionMessagePersistenceKey } from "../../session/turn-persistence";
 import {
 	asyncJobState,
@@ -23,6 +24,7 @@ import {
 	isSettledJobFrame,
 	matchesJobFrame,
 	newerTaskFrame,
+	replayJob,
 } from "../../session/transcript/tool-execution";
 import type { InteractiveModeContext, PendingTool } from "../types";
 
@@ -48,9 +50,10 @@ function replayableUpdates(
 		for (const source of hidden) {
 			if (source.role !== "toolResult") continue;
 			const frame = candidates.get(source.toolCallId);
-			if (!frame || frame.toolName !== source.toolName || asyncJobState(source.details) !== "running") continue;
+			if (!frame || frame.toolName !== source.toolName) continue;
+			const { state, ids } = replayJob(source);
+			if (state !== "running") continue;
 			// As in matchesJobFrame, a missing ID on either side is a wildcard.
-			const ids = backgroundJobIds(source.details);
 			if (frame.ids.size && ids.length && !ids.some(id => frame.ids.has(id))) continue;
 			candidates.delete(source.toolCallId);
 			if (!candidates.size) break;
@@ -615,7 +618,9 @@ export class SessionFocusController {
 		// Read and queued in one tick: every event up to `liveRead` runs before the restore, every
 		// later one after it.
 		const liveRead = queue.length;
-		const consumed = hidden?.length ? hiddenReplayEvents(queue, hidden, target, attachedAt) : undefined;
+		const consumed = readColdTransiently(() =>
+			hidden?.length ? hiddenReplayEvents(queue, hidden, target, attachedAt) : undefined,
+		);
 		const live = target.agent.state.streamMessage;
 		const running = replayableUpdates(
 			branchToolUpdates(target.sessionManager, target.activeToolExecutionUpdates()),

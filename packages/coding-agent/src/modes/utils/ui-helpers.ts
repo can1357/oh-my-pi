@@ -38,6 +38,7 @@ import {
 	asyncJobState,
 	branchJobResults,
 	branchToolUpdates,
+	replayJob,
 	canFollowTaskWake,
 	canParkAsBackground,
 	followsViewportOnly,
@@ -1300,22 +1301,25 @@ export class UiHelpers {
 		};
 		if (!compactionHistoryLimit) return session.buildTranscriptSessionContext(options);
 		const jobs = new Set(session.getAsyncJobSnapshot?.({ recentLimit: 0 })?.running.map(job => job.id));
-		const frames = new Map(session.activeToolExecutionUpdates?.().map(event => [event.toolCallId, event]));
-		if (!jobs.size && !frames.size) return session.buildTranscriptSessionContext(options);
+		const updates = session.activeToolExecutionUpdates?.() ?? [];
+		if (!jobs.size && !updates.some(event => asyncJobState(event.partialResult.details) === "running"))
+			return session.buildTranscriptSessionContext(options);
+		// Once a scan is needed, terminal frames still supersede older running snapshots.
+		const frames = new Map(updates.map(event => [event.toolCallId, event]));
 		const native = this.ctx.shell.native();
 		return session.buildTranscriptSessionContext({
 			...options,
 			keepBackgroundResult: (message, recorded) => {
 				// Accessing details rehydrates stowed results. Most tools can never own a live card.
 				if (!canParkAsBackground(message.toolName, native)) return false;
-				const parked = asyncJobState(message.details) === "running";
+				const { state, ids } = replayJob(message);
+				const parked = state === "running";
 				if (!parked && !(message.toolName === "task" && isSettledJobFrame(message.details))) return false;
-				const ids = backgroundJobIds(message.details);
 				const live = liveJobFrame(message, ids, frames.get(message.toolCallId));
 				if (asyncJobState(live?.details) === "running")
 					return (parked && !recorded) || (message.toolName === "task" && ids.length > 0);
 				if (isSettledJobFrame(live?.details)) return false;
-				return parked && !recorded && hasRunningJob(message.details, jobs);
+				return parked && !recorded && ids.some(id => jobs.has(id));
 			},
 		});
 	}

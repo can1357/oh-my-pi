@@ -9,7 +9,9 @@
  * focus blackout is authoritative in the rebuilt transcript; a later event is
  * delivered through the newly installed subscription.
  */
-import { afterAll, afterEach, beforeAll, describe, expect, it } from "bun:test";
+import { afterAll, afterEach, beforeAll, describe, expect, it, spyOn } from "bun:test";
+import * as fs from "node:fs";
+import { tmpdir } from "node:os";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, ToolCall, ToolResultMessage } from "@oh-my-pi/pi-ai";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -26,6 +28,7 @@ import { collected, COLLECT_DEADLINE_MS, liveAfterGc } from "./helpers/gc";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { AgentRegistry, MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import type { AgentSession, AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { ColdStore } from "@oh-my-pi/pi-coding-agent/session/cold-store";
 import { RequestMonitor } from "@oh-my-pi/pi-coding-agent/session/request-trace";
 import type { SessionContext } from "@oh-my-pi/pi-coding-agent/session/session-context";
 import type { SessionInitEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
@@ -849,6 +852,52 @@ describe("bounded inline history", () => {
 		expect(rendered(ctx)).toContain("after cut");
 		expect(reads).toBe(0);
 	});
+
+	it.each(["completed", "snapshot", "unrelated", "frame"])(
+		"keeps hidden shell output cold during %s replay",
+		async mode => {
+			const jobs = mode === "snapshot" ? ["job-bg", "job-shell"] : mode === "unrelated" ? ["other-job"] : [];
+			const { journal, main, ctx } = bounded(false, jobs);
+			const first = journal.appendMessage({ role: "user", content: "old", timestamp: 1 });
+			const shell = { ...hiddenResult("cold"), toolName: "bash", details: { output: "x".repeat(4096) } };
+			journal.appendMessage(shell);
+			journal.appendMessage(toolCallMessage("shell-bg", "bash", { command: "sleep 30" }));
+			const running = {
+				...hiddenResult("shell-bg"),
+				toolName: "bash",
+				details: { async: { state: "running", jobId: "job-shell" }, output: "x".repeat(4096) },
+			};
+			journal.appendMessage(running);
+			journal.appendMessage(backgroundTaskCall);
+			journal.appendMessage(backgroundTaskRunningResult);
+			journal.appendCompaction("cut", undefined, first, 9000);
+			journal.appendMessage({ role: "user", content: "after cut", timestamp: 2 });
+			if (!jobs.length) {
+				await main.emitToolUpdate(backgroundProgressUpdate("progress", mode === "frame" ? "running" : "completed"));
+			}
+			const store = ColdStore.open(tmpdir());
+			expect(store?.stow(shell, "details")).toBe(true);
+			expect(store?.stow(running, "details")).toBe(true);
+			const helpers = new UiHelpers(ctx);
+			const reads = spyOn(fs, "readSync");
+			try {
+				const context = helpers.transcriptContext(main.session, false, true);
+				const visible = context.messages.flatMap(message =>
+					message.role === "toolResult" ? [message.toolCallId] : [],
+				);
+				expect(visible).toEqual(
+					mode === "frame" ? ["task-bg"] : mode === "snapshot" ? ["shell-bg", "task-bg"] : [],
+				);
+				if (mode !== "snapshot") expect(reads).not.toHaveBeenCalled();
+				expect(Object.getOwnPropertyDescriptor(shell, "details")?.get).toBeDefined();
+				reads.mockClear();
+				expect(shell.details.output).toHaveLength(4096);
+				expect(reads).toHaveBeenCalled();
+			} finally {
+				reads.mockRestore();
+			}
+		},
+	);
 
 	it.each(["selected", "cached sibling", "shared", "wake", "ambiguous"])(
 		"uses the job outcome of the selected branch on replay (%s)",

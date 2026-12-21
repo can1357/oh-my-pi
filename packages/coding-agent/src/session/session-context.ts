@@ -7,7 +7,8 @@ import {
 	transcriptEntryMessage,
 } from "./transcript/transcript-entry";
 import { TurnUsageTally, type TurnUsageState } from "../modes/view-model/overlays/usage-row";
-import { backgroundJobIds, jobResultOf, matchesJobFrame } from "./transcript/tool-execution";
+import { readColdTransiently } from "./cold-store";
+import { jobResultOf, matchesJobFrame, replayJob } from "./transcript/tool-execution";
 import { LIVE_DELEGATION_MESSAGE_TYPE, LIVE_TRANSCRIPT_ENTRY_TYPE } from "./transcript/messages";
 import { titleTextFromSkillPrompt } from "./transcript/skill-title-input";
 import { diagnosticTranscriptMessage } from "./diagnostic-transcript";
@@ -548,7 +549,7 @@ function activeBackgroundResults(
 				call?.type === "message" &&
 				call.message.role === "toolResult" &&
 				call.message.toolName === job.toolName &&
-				matchesJobFrame(backgroundJobIds(call.message.details), job.result.details) &&
+				matchesJobFrame(replayJob(call.message).ids, job.result.details) &&
 				!keep(call.message, true)
 			) {
 				active.delete(job.toolCallId);
@@ -633,7 +634,8 @@ function transcriptWindow(
 			if (!keepText && !needed.size && !background.size) continue;
 			// A final answer can share its row with both completed and pending calls.
 			const before = needed.size;
-			const content = message.content.filter(block => {
+			const original = message.content;
+			const content = original.filter(block => {
 				if (block.type !== "toolCall") return keepText;
 				const result = background.get(block.id);
 				if (result === undefined) return needed.delete(block.id);
@@ -642,10 +644,7 @@ function transcriptWindow(
 				return true;
 			});
 			if (!content.length) continue;
-			pinned.set(
-				i,
-				content.length === message.content.length ? entry : { ...entry, message: { ...message, content } },
-			);
+			pinned.set(i, content.length === original.length ? entry : { ...entry, message: { ...message, content } });
 			if (needed.size < before) {
 				for (const steer of deferredSteers) pinned.set(steer, path[steer]);
 				deferredSteers.length = 0;
@@ -936,7 +935,7 @@ export function buildBranchContext(
 	if (options?.transcript && !options.collapseCompactedHistory) {
 		// Emit pinned rows and then the visible suffix in journal order. Full exports
 		// omit the live limit and retain all history, including entries before /clear.
-		const bounded = transcriptWindow(path, options, resetBoundaryIdx);
+		const bounded = readColdTransiently(() => transcriptWindow(path, options, resetBoundaryIdx));
 		const start = bounded?.start ?? 0;
 		if (bounded && options.collectReplaySources && !options.diagnosticTranscript) {
 			replaySources = { original: new Map(), hidden: [] };
