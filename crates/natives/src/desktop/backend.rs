@@ -280,10 +280,10 @@ pub fn locate_element_click<B: Backend + ?Sized>(
 	// Desktop refs and parent traversal can leave the snapshot's original
 	// window; only the live element can establish ownership.
 	let ax = backend.ax().ok_or_else(DesktopError::ax_unsupported)?;
-	let target = Target::Window(ax.window_id(element, &windows)?);
+	let id = ax.window_id(element, &windows)?;
 	let event = click.at(x, y);
-	super::cursor::announce_element_click(&event);
-	Ok((target, event))
+	super::cursor::announce_element_click(&event, windows.iter().find(|w| w.id == id));
+	Ok((Target::Window(id), event))
 }
 
 pub trait Backend: Send {
@@ -578,6 +578,15 @@ pub trait Backend: Send {
 		window: &DesktopWindow,
 		path: &[String],
 	) -> CoreResult<Vec<DesktopMenuItem>>;
+	/// Lists exposed descendants in one window context on macOS.
+	fn menu_tree(
+		&mut self,
+		_window: &DesktopWindow,
+		_path: &[String],
+		_limit: u32,
+	) -> CoreResult<Vec<DesktopMenuItem>> {
+		Err(DesktopError::unsupported("single-context menu trees are available only on macOS"))
+	}
 	fn menu_select(
 		&mut self,
 		window: &DesktopWindow,

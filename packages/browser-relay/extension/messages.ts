@@ -9,15 +9,20 @@
  */
 import type { ImageContent } from "@oh-my-pi/pi-wire";
 import type {
+	OverlayAppearance,
 	OverlayInput,
 	PanelCollabHost,
 	PanelInstall,
 	PanelPastSession,
 } from "../../coding-agent/src/tools/browser/relay/protocol";
 
-export { NATIVE_HOST, OVERLAY_HOST_TAG } from "../../coding-agent/src/tools/browser/relay/protocol";
+export {
+	MAIN_OVERLAY_APPEARANCE,
+	NATIVE_HOST,
+	OVERLAY_HOST_TAG,
+} from "../../coding-agent/src/tools/browser/relay/protocol";
 export type { FromNativeHost, ToNativeHost } from "../../coding-agent/src/tools/browser/relay/protocol";
-export type { OverlayInput, PanelCollabHost, PanelInstall, PanelPastSession };
+export type { OverlayAppearance, OverlayInput, PanelCollabHost, PanelInstall, PanelPastSession };
 
 // ---- shared shapes -------------------------------------------------------------
 
@@ -78,7 +83,7 @@ export interface Capture {
 	caption?: string;
 }
 
-/** What a panel conversation is doing in a tab; drives the page overlay's edge, tag and favicon. */
+/** What a panel conversation is doing in a tab; drives the page overlay's edge and tag. */
 export type TabActivity =
 	| { state: "idle" }
 	/** `label` is the live verb shown in the tag (“Clicking”); `canStop` shows the Stop control. */
@@ -274,7 +279,7 @@ export type OverlayCommand =
 	| { omp: "overlay"; op: "mount" }
 	| { omp: "overlay"; op: "unmount" }
 	| { omp: "overlay"; op: "input"; input: OverlayInput }
-	/** `role: "main"` draws edge, tag and favicon; `"secondary"` draws the group pill. */
+	/** `role: "main"` draws edge and tag; `"secondary"` draws the group pill. */
 	| { omp: "overlay"; op: "activity"; activity: TabActivity; role: "main" | "secondary" }
 	| { omp: "overlay"; op: "hide" }
 	| { omp: "overlay"; op: "show" }

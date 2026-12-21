@@ -7,6 +7,33 @@ import { AUTO_THINKING, parseEffort } from "../thinking/levels";
 /** Whitespace-delimited token; groups are leading delimiter and selector. Reset lastIndex before reuse. */
 export const MODEL_MENTION_RE = /(^|\s)\^([^\s^]+)(?=\s|$)/g;
 
+/** Trailing prose punctuation and closing delimiters a token may carry, e.g. `(use ^a/b)`. */
+export const TOKEN_TRAILING_PUNCTUATION = ".,;:!?)]}\"'`";
+const CLOSER_OPENERS: Record<string, string> = { ")": "(", "]": "[", "}": "{" };
+
+/**
+ * `token` without its trailing `TOKEN_TRAILING_PUNCTUATION`. A closer the token itself opened
+ * stays: `git://diff/stash@{0}` and `ssh://[::1]` keep their brackets, `dev]` loses its own.
+ */
+export function trimTokenPunctuation(token: string): string {
+	let end = token.length;
+	while (end > 0 && TOKEN_TRAILING_PUNCTUATION.includes(token[end - 1]!)) {
+		const opener = CLOSER_OPENERS[token[end - 1]!];
+		if (opener) {
+			let depth = 0;
+			for (let i = 0; i < end; i++) {
+				if (token[i] === opener) depth++;
+				else if (token[i] === token[end - 1]) depth--;
+			}
+			if (depth >= 0) break;
+		}
+		end--;
+	}
+	return token.slice(0, end);
+}
+/** Opening delimiters a token may follow directly, e.g. `(^a/b`. */
+export const TOKEN_OPENING_DELIMITERS = "([{\"'`<=";
+
 /**
  * Resolve a whitespace-delimited mention while preserving prose punctuation.
  * Full selectors win, including ids that themselves end in punctuation.
@@ -22,7 +49,7 @@ export function resolveModelMentionToken<T>(
 	// stripping punctuation here would collapse a different model's chip.
 	if (isKnown?.(token)) return undefined;
 	let end = token.length;
-	while (end > 0 && ".,;:!?".includes(token[end - 1]!)) {
+	while (end > 0 && TOKEN_TRAILING_PUNCTUATION.includes(token[end - 1]!)) {
 		end--;
 		const selector = token.slice(0, end);
 		const resolved = resolve(selector);
@@ -50,6 +77,41 @@ export function parseModelMentionModifier(segment: string): ModelMentionModifier
 	if (effort) return { kind: "effort", effort };
 	const speed = parseModelSpeed(segment);
 	return speed ? { kind: "speed", speed } : undefined;
+}
+
+export interface ModelMentionSelectorParts {
+	base: string;
+	thinkingLevel?: Effort | typeof AUTO_THINKING;
+	speed?: ModelSpeed;
+}
+
+/**
+ * Peel at most one effort and one speed in either order. The whole selector
+ * and every intermediate literal model id win over further interpretation.
+ * The remainder can be a model search query rather than an exact id.
+ */
+export function splitModelMentionModifiers(
+	selector: string,
+	isLiteral: (selector: string) => boolean,
+): ModelMentionSelectorParts {
+	let base = selector;
+	let thinkingLevel: Effort | typeof AUTO_THINKING | undefined;
+	let speed: ModelSpeed | undefined;
+	for (let round = 0; round < 2; round++) {
+		const colon = base.lastIndexOf(":");
+		if (colon <= 0) break;
+		const modifier = parseModelMentionModifier(base.slice(colon + 1));
+		if (!modifier || isLiteral(base)) break;
+		if (modifier.kind === "effort") {
+			if (thinkingLevel !== undefined) return { base: selector };
+			thinkingLevel = modifier.effort ?? AUTO_THINKING;
+		} else {
+			if (speed !== undefined) return { base: selector };
+			speed = modifier.speed;
+		}
+		base = base.slice(0, colon);
+	}
+	return { base, thinkingLevel, speed };
 }
 
 /** Append modifiers in canonical order: `provider/id[:<effort>][:<speed>]`. */

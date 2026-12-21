@@ -39,7 +39,6 @@ import type {
 	ProviderSessionState,
 	RawSseEvent,
 	ReasoningSummary,
-	ResponsesToolControls,
 	ServiceTier,
 	StreamFunction,
 	StreamOptions,
@@ -70,6 +69,7 @@ import { hasVisibleAssistantContent } from "../utils/empty-completion-retry";
 import { rawSseEvent } from "../utils/sse-debug";
 import { AssistantMessageEventStream } from "../utils/event-stream";
 import { escapeHarmonyControlTokens, isHarmonyDialectModel } from "../utils/harmony-leak";
+import { ToolInputLoopDetector } from "../utils/tool-input-loop";
 import type { RawHttpRequestDump } from "../utils/http-inspector";
 import {
 	armPreResponseTimeout,
@@ -84,9 +84,7 @@ import { getHeadersFromError, getRetryAfterMsFromHeaders, type HeadersLike } fro
 import { adaptSchemaForStrict, NO_STRICT, sanitizeSchemaForOpenAIResponses, toolWireSchema } from "../utils/schema";
 import { toWebSocketHeaders, toWebSocketUrl } from "../utils/websocket";
 import { notifyProviderRetry } from "../utils/retry-wait";
-import { reportProviderLatch } from "../utils/provider-latch";
-import { sendsAdditionalTools } from "../utils/tool-carry";
-import { compactGrammarDefinition } from "./grammar";
+import { customToolInput, wireGrammarDefinition } from "./grammar";
 import {
 	type CodexLiteShapedBody,
 	type CodexReasoningContext,
@@ -127,7 +125,6 @@ import {
 	resolveOpenAIEffortControlState,
 } from "./openai-configuration-update";
 import type {
-	Tool as OpenAITool,
 	ResponseComputerToolCall,
 	ResponseCustomToolCall,
 	ResponseFunctionToolCall,
@@ -198,12 +195,6 @@ import {
 	ResponsesWebSocketTransportError,
 } from "./responses-websocket-connection";
 import { normalizeToolCallId, redactSensitiveInObject, transformMessages } from "./transform-messages";
-import {
-	additionalToolsScopeKey,
-	isAdditionalToolsRejection,
-	planResponsesRequestTools,
-	recordResponsesToolControls,
-} from "./responses-tool-controls";
 
 export interface OpenAICodexResponsesOptions extends StreamOptions {
 	reasoning?: CodexRequestOptions["reasoningEffort"];
@@ -330,11 +321,14 @@ const CODEX_WEBSOCKET_RETRY_BUDGET = Number($env.PI_CODEX_WEBSOCKET_RETRY_BUDGET
 const CODEX_WEBSOCKET_RETRY_DELAY_MS = Number($env.PI_CODEX_WEBSOCKET_RETRY_DELAY_MS || CODEX_RETRY_DELAY_MS);
 const CODEX_WEBSOCKET_TRANSPORT_ERROR_PREFIX = "Codex websocket transport error";
 // The native-lane steering rejection is replayable: the session stops steering
-// first, so the replay cannot trip it again.
+// first, so the replay cannot trip it again. `upstream_stream_truncated` is a
+// gateway's in-band stand-in for a cut upstream stream — the same failure as an
+// EOF before the terminal event, which already retries.
 const CODEX_RETRYABLE_EVENT_CODES = new Set([
 	"model_error",
 	"server_error",
 	"internal_error",
+	"upstream_stream_truncated",
 	AIError.CODEX_NATIVE_LANE_STEER_REJECTED_CODE,
 ]);
 /**
@@ -356,14 +350,16 @@ const CODEX_MODERATION_METADATA_KEY = "openai_chatgpt_moderation_metadata";
 const CODEX_WEBSOCKET_FATAL_PATTERNS = ["websocket error:", "websocket closed before open", "connection timeout"];
 /** Max total time to spend retrying 429s with server-provided delays (5 minutes). */
 const CODEX_RATE_LIMIT_BUDGET_MS = 5 * 60 * 1000;
-// Provider/model failure mode: Codex can keep a response alive by streaming
-// whitespace-only function-call argument deltas forever. Those frames count as
-// transport activity, so idle timers never fire; cap the run before raw debug
-// buffers and partial JSON grow without semantic progress.
+// Provider/model failure modes: Codex can keep a response alive by streaming
+// tool-call input forever without progress — whitespace-only argument deltas,
+// or one block of lines repeated back to back (a model stuck where its custom
+// tool grammar masks every way to finish; see ToolInputLoopDetector). Those
+// frames count as transport activity, so idle timers never fire; cap the run
+// before raw debug buffers and partial input grow without semantic progress.
 const CODEX_WHITESPACE_TOOL_CALL_ARGUMENT_DELTA_EVENT_LIMIT = 256;
 const CODEX_WHITESPACE_TOOL_CALL_ARGUMENT_DELTA_CHAR_LIMIT = 16 * 1024;
-const CODEX_WHITESPACE_LOOP_RETRY_LIMIT = 2;
-const CODEX_WHITESPACE_LOOP_RETRY_DELAY_MS = 250;
+const CODEX_DEGENERATE_TOOL_CALL_RETRY_LIMIT = 2;
+const CODEX_DEGENERATE_TOOL_CALL_RETRY_DELAY_MS = 250;
 
 export type CodexTransport = "sse" | "websocket";
 type CodexEventItem =
@@ -492,8 +488,6 @@ export interface CodexProviderSessionState extends ProviderSessionState {
 	metadataSessions: Map<string, CodexMetadataSessionState>;
 	/** `configuration_update` effort baselines, keyed by model + session. */
 	effortControls: Map<string, OpenAIEffortControlState<ReasoningConfig["effort"]>>;
-	/** Model scopes whose endpoint rejected `additional_tools` carry items: they redeclare their tools instead. */
-	additionalToolsRejected: Set<string>;
 }
 
 /** Request classification encoded in Codex turn metadata. */
@@ -771,18 +765,6 @@ interface CodexRequestContext {
 	requestMetadata?: CodexRequestMetadata;
 	transformedBody: RequestBody;
 	rawRequestDump: RawHttpRequestDump;
-	/** The tool declaration the request keeps stable, recorded on the turn's response. */
-	responsesToolControls?: ResponsesToolControls;
-	/**
-	 * Set while the body carries `additional_tools` items for tools enabled mid-conversation:
-	 * rebuilds it declaring the tools as-is, for the one retry after the endpoint rejects them.
-	 */
-	additionalToolsFallback?: CodexAdditionalToolsFallback;
-}
-
-interface CodexAdditionalToolsFallback {
-	scopeKey: string;
-	rebuild: () => Promise<{ body: RequestBody; responsesToolControls: ResponsesToolControls | undefined }>;
 }
 
 interface CodexRequestSetup {
@@ -840,8 +822,8 @@ class CodexStreamRuntime {
 	providerRetryAttempt = 0;
 	sawTerminalEvent = false;
 	canSafelyReplayWebsocketOverSse = true;
-	whitespaceToolCallArgumentsDelta?: CodexWhitespaceToolCallArgumentsDeltaState;
-	whitespaceLoopRetries = 0;
+	toolInputGuard?: CodexToolInputGuard;
+	degenerateToolCallRetries = 0;
 
 	constructor(initial: {
 		eventStream: AsyncGenerator<Record<string, unknown>>;
@@ -928,15 +910,17 @@ class CodexStreamRuntime {
 		}
 	}
 
-	observeWhitespaceToolCallArgumentsDelta(
+	/**
+	 * Watch one tool-input delta for the shapes that keep a call streaming without
+	 * progress: a run of whitespace-only deltas, or a block of lines repeated back to
+	 * back ({@link ToolInputLoopDetector}). Returns the interruption once either
+	 * passes its limit.
+	 */
+	observeToolInputDelta(
 		rawEvent: Record<string, unknown>,
+		itemType: "function_call" | "custom_tool_call",
 		delta: string,
-	): CodexWhitespaceToolCallArgumentsDeltaInterruption | undefined {
-		if (!isJsonWhitespaceOnly(delta)) {
-			this.whitespaceToolCallArgumentsDelta = undefined;
-			return undefined;
-		}
-
+	): CodexDegenerateToolCallInterruption | undefined {
 		const itemId =
 			typeof rawEvent.item_id === "string" && rawEvent.item_id.length > 0
 				? rawEvent.item_id
@@ -949,51 +933,66 @@ class CodexStreamRuntime {
 			typeof rawEvent.sequence_number === "number" && Number.isFinite(rawEvent.sequence_number)
 				? Math.trunc(rawEvent.sequence_number)
 				: undefined;
-		let state = this.whitespaceToolCallArgumentsDelta;
-		if (!state || state.itemId !== itemId || state.outputIndex !== outputIndex) {
-			state = {
+		let guard = this.toolInputGuard;
+		if (!guard || guard.itemId !== itemId || guard.outputIndex !== outputIndex) {
+			guard = {
 				itemId,
 				outputIndex,
-				consecutiveEvents: 0,
-				consecutiveChars: 0,
-				firstSequenceNumber: sequenceNumber,
+				whitespaceEvents: 0,
+				whitespaceChars: 0,
+				// Raw custom-tool input breaks lines on LF; function-call JSON escapes them.
+				lines: new ToolInputLoopDetector(itemType === "custom_tool_call" ? "\n" : "\\n"),
 			};
-			this.whitespaceToolCallArgumentsDelta = state;
+			this.toolInputGuard = guard;
 		}
 
-		state.consecutiveEvents += 1;
-		state.consecutiveChars += delta.length;
-		state.lastSequenceNumber = sequenceNumber;
+		const itemLabel = itemId ? ` for item ${itemId}` : "";
+		const loop = guard.lines.push(delta);
+		if (loop) {
+			return {
+				message: `Interrupted OpenAI Codex response after its tool-call input repeated a ${loop.period}-line block ${loop.repeats} times back to back (${loop.lines} lines)${itemLabel}.`,
+			};
+		}
+		if (!isJsonWhitespaceOnly(delta)) {
+			guard.whitespaceEvents = 0;
+			guard.whitespaceChars = 0;
+			return undefined;
+		}
+
+		if (guard.whitespaceEvents === 0) guard.firstSequenceNumber = sequenceNumber;
+		guard.whitespaceEvents += 1;
+		guard.whitespaceChars += delta.length;
+		guard.lastSequenceNumber = sequenceNumber;
 		if (
-			state.consecutiveEvents < CODEX_WHITESPACE_TOOL_CALL_ARGUMENT_DELTA_EVENT_LIMIT &&
-			state.consecutiveChars < CODEX_WHITESPACE_TOOL_CALL_ARGUMENT_DELTA_CHAR_LIMIT
+			guard.whitespaceEvents < CODEX_WHITESPACE_TOOL_CALL_ARGUMENT_DELTA_EVENT_LIMIT &&
+			guard.whitespaceChars < CODEX_WHITESPACE_TOOL_CALL_ARGUMENT_DELTA_CHAR_LIMIT
 		) {
 			return undefined;
 		}
 
-		const itemLabel = itemId ? ` for item ${itemId}` : "";
 		const sequenceLabel =
-			state.firstSequenceNumber === undefined || state.lastSequenceNumber === undefined
+			guard.firstSequenceNumber === undefined || guard.lastSequenceNumber === undefined
 				? ""
-				: `, sequence ${state.firstSequenceNumber}..${state.lastSequenceNumber}`;
+				: `, sequence ${guard.firstSequenceNumber}..${guard.lastSequenceNumber}`;
 		return {
-			message: `Interrupted OpenAI Codex response after ${state.consecutiveEvents} consecutive whitespace-only tool-call argument delta events (${state.consecutiveChars} chars${sequenceLabel})${itemLabel}.`,
+			message: `Interrupted OpenAI Codex response after ${guard.whitespaceEvents} consecutive whitespace-only tool-call argument delta events (${guard.whitespaceChars} chars${sequenceLabel})${itemLabel}.`,
 		};
 	}
 
-	/** A function-call arguments or custom-tool input delta: fed to the whitespace breaker, then streamed into its open call. */
+	/** A function-call arguments or custom-tool input delta: fed to the degenerate-input breaker, then streamed into its open call. */
 	handleToolInputDelta(
 		rawEvent: Record<string, unknown>,
 		itemType: "function_call" | "custom_tool_call",
 		stream: AssistantMessageEventStream,
 		output: AssistantMessage,
-	): CodexWhitespaceToolCallArgumentsDeltaInterruption | undefined {
+		tools: readonly Tool[] | undefined,
+	): CodexDegenerateToolCallInterruption | undefined {
 		const delta = (rawEvent as { delta?: string }).delta || "";
-		// Observe BEFORE the item/block guard: degenerate whitespace frames can keep
+		// Observe BEFORE the item/block guard: degenerate frames can keep
 		// arriving after the item closed (entry detached) and still count as
 		// progress for the idle watchdogs — dropping them unobserved would reopen
 		// the infinite-loop hole the breaker exists for.
-		const interruption = this.observeWhitespaceToolCallArgumentsDelta(rawEvent, delta);
+		const interruption = this.observeToolInputDelta(rawEvent, itemType, delta);
 		if (interruption) return interruption;
 		// Route to the entry the event keys to; a delta whose item already closed
 		// is dropped instead of leaking into a sibling tool call (#2619).
@@ -1003,7 +1002,7 @@ class CodexStreamRuntime {
 		if (itemType === "function_call") {
 			accumulateToolCallArgumentsDelta(entry.block, delta, stream, output, entry.contentIndex);
 		} else {
-			accumulateCustomToolCallInputDelta(entry.block, delta, stream, output, entry.contentIndex);
+			accumulateCustomToolCallInputDelta(entry.block, delta, stream, output, entry.contentIndex, tools);
 		}
 		return undefined;
 	}
@@ -1015,24 +1014,27 @@ class CodexStreamRuntime {
 		if (typeof args === "string") finalizeToolCallArgumentsDone(entry.block, args);
 	}
 
-	handleCustomToolCallInputDone(rawEvent: Record<string, unknown>): void {
+	handleCustomToolCallInputDone(rawEvent: Record<string, unknown>, tools: readonly Tool[] | undefined): void {
 		const entry = this.openItemForEvent(rawEvent);
 		if (entry?.item.type !== "custom_tool_call" || entry.block?.type !== "toolCall") return;
 		const input = (rawEvent as { input?: string }).input;
-		if (typeof input === "string") finalizeCustomToolCallInputDone(entry.block, input);
+		if (typeof input === "string") finalizeCustomToolCallInputDone(entry.block, input, tools);
 	}
 }
 
-interface CodexWhitespaceToolCallArgumentsDeltaState {
+/** Degenerate-input tracking for the tool call currently streaming; see `observeToolInputDelta`. */
+interface CodexToolInputGuard {
 	itemId: string;
 	outputIndex?: number;
-	consecutiveEvents: number;
-	consecutiveChars: number;
+	/** The current run of whitespace-only deltas. */
+	whitespaceEvents: number;
+	whitespaceChars: number;
 	firstSequenceNumber?: number;
 	lastSequenceNumber?: number;
+	lines: ToolInputLoopDetector;
 }
 
-interface CodexWhitespaceToolCallArgumentsDeltaInterruption {
+interface CodexDegenerateToolCallInterruption {
 	message: string;
 }
 
@@ -1416,104 +1418,12 @@ async function buildCodexRequestContext(
 	context: Context,
 	options: OpenAICodexResponsesOptions | undefined,
 ): Promise<CodexRequestContext> {
-	const promptCacheKey = getOpenAIPromptCacheKey(options);
-	const built = await buildCodexRequestBody(model, context, options, promptCacheKey);
-	const requestContext = createCodexRequestContext(model, built.body, options, {
+	const body = await buildCodexRequestBody(model, context, options, getOpenAIPromptCacheKey(options));
+	return createCodexRequestContext(model, body, options, {
 		isolateCompactionTransport: true,
 		startNewTurn: options?.codexCompaction ? undefined : !isCodexWithinTurnContinuation(context),
 		turnStartedAtUnixMs: options?.codexCompaction ? undefined : getCodexTurnStartedAtUnixMs(context),
 	});
-	requestContext.responsesToolControls = built.responsesToolControls;
-	if (built.carriesAdditionalTools) {
-		requestContext.additionalToolsFallback = {
-			scopeKey: codexAdditionalToolsScopeKey(model),
-			rebuild: async () => {
-				const rebuilt = await buildCodexRequestBody(model, context, options, promptCacheKey, undefined, true);
-				// Re-apply what `createCodexRequestContext` layers onto a fresh body.
-				applyCodexAccessPrograms(rebuilt.body, model, requestContext.accountId, options?.codexAccessPrograms);
-				dropUnofferedServiceTier(rebuilt.body, model, requestContext.accountId);
-				rebuilt.body.client_metadata = requestContext.transformedBody.client_metadata;
-				return { body: rebuilt.body, responsesToolControls: rebuilt.responsesToolControls };
-			},
-		};
-	}
-	return requestContext;
-}
-
-function codexAdditionalToolsScopeKey(model: Model<"openai-codex-responses">): string {
-	return additionalToolsScopeKey({
-		provider: model.provider,
-		baseUrl: model.baseUrl || CODEX_BASE_URL,
-		modelId: model.id,
-	});
-}
-
-/**
- * Whether `error` is the endpoint rejecting the `additional_tools` items `requestContext` carries.
- * Positions resolve against the input actually sent (a chained WebSocket frame sends only its
- * delta); the Responses Lite leading item declares the top-level tools and never counts. HTTP
- * errors keep their status and body; WebSocket failure events carry no HTTP status, so their
- * `invalid_request_error` type stands for the validation status and their `param` names the field.
- */
-function isCodexAdditionalToolsRejection(requestContext: CodexRequestContext, error: unknown): boolean {
-	if (!requestContext.additionalToolsFallback) return false;
-	const sent = requestContext.rawRequestDump.body;
-	const input =
-		typeof sent === "object" && sent !== null && "input" in sent && Array.isArray(sent.input)
-			? sent.input
-			: undefined;
-	const leadingItem = requestContext.responsesLite ? requestContext.transformedBody.input?.[0] : undefined;
-	// A stream error's `param` names the rejected field; read it as the validator's body text.
-	const captured =
-		error instanceof CodexApiError
-			? { status: error.info.status, bodyText: error.info.raw }
-			: error instanceof CodexProviderStreamError && (error.errorType ?? error.code) === "invalid_request_error"
-				? { status: 400, bodyText: error.param }
-				: undefined;
-	return isAdditionalToolsRejection(error, captured, input, leadingItem);
-}
-
-/**
- * Rebuild the request in place without `additional_tools` carry items after the endpoint rejected
- * them, latching the scope so the provider session's later requests declare their tools as-is.
- * A rejection arrives before any output, so the replay is safe.
- */
-async function dropRejectedCodexAdditionalTools(
-	model: Model<"openai-codex-responses">,
-	options: OpenAICodexResponsesOptions | undefined,
-	requestContext: CodexRequestContext,
-	error: unknown,
-	output: AssistantMessage | undefined,
-): Promise<boolean> {
-	const fallback = requestContext.additionalToolsFallback;
-	if (!fallback || !isCodexAdditionalToolsRejection(requestContext, error)) return false;
-	requestContext.additionalToolsFallback = undefined;
-	const rejected = getCodexProviderSessionState(options?.providerSessionState)?.additionalToolsRejected;
-	if (rejected && !rejected.has(fallback.scopeKey)) {
-		rejected.add(fallback.scopeKey);
-		reportProviderLatch(options, model, "additional-tools");
-	}
-	logger.warn("Codex rejected additional_tools items; retrying with tools declared as-is", {
-		model: model.id,
-		error: error instanceof Error ? error.message : String(error),
-	});
-	const rebuilt = await fallback.rebuild();
-	// Replace in place: transports and the request dump hold this object.
-	const body = requestContext.transformedBody as Record<string, unknown>;
-	for (const key of Object.keys(body)) delete body[key];
-	Object.assign(body, rebuilt.body);
-	requestContext.responsesToolControls = rebuilt.responsesToolControls;
-	if (output) recordCodexTurnToolControls(output, options, requestContext);
-	return true;
-}
-
-/** Record the request's tool declaration on its reply; a compaction response is not a transcript turn. */
-function recordCodexTurnToolControls(
-	output: AssistantMessage,
-	options: OpenAICodexResponsesOptions | undefined,
-	requestContext: CodexRequestContext,
-): void {
-	if (!options?.codexCompaction) recordResponsesToolControls(output, requestContext.responsesToolControls);
 }
 
 /**
@@ -1540,45 +1450,20 @@ export async function buildTransformedCodexRequestBody(
 	promptCacheKey = getOpenAIPromptCacheKey(options),
 	inputPrefix?: InputItem[],
 ): Promise<RequestBody> {
-	return (await buildCodexRequestBody(model, context, options, promptCacheKey, inputPrefix)).body;
+	return buildCodexRequestBody(model, context, options, promptCacheKey, inputPrefix);
 }
 
 /**
- * Plan the tool declaration (`planResponsesToolControls`) and serialize the request. Normal turns
- * and V2 compaction plan the same transcript identically, so their prefixes stay byte-equal.
+ * Serialize the request. Normal turns and V2 compaction serialize the same transcript identically,
+ * so their prefixes stay byte-equal.
  */
 async function buildCodexRequestBody(
 	model: Model<"openai-codex-responses">,
-	sourceContext: Context,
+	context: Context,
 	options: OpenAICodexResponsesOptions | undefined,
 	promptCacheKey: string | undefined,
 	inputPrefix?: InputItem[],
-	disableAdditionalTools = false,
-): Promise<{
-	body: RequestBody;
-	responsesToolControls: ResponsesToolControls | undefined;
-	carriesAdditionalTools: boolean;
-}> {
-	const carryEnabled =
-		!disableAdditionalTools &&
-		sendsAdditionalTools(model) &&
-		getCodexProviderSessionState(options?.providerSessionState)?.additionalToolsRejected.has(
-			codexAdditionalToolsScopeKey(model),
-		) !== true;
-	const toolPlan = planResponsesRequestTools(
-		sourceContext,
-		carryEnabled,
-		options?.toolChoice,
-		// `tool_choice` may only name a top-level tool. Lite isolates the chosen tool in its leading
-		// item and forces "required", so carried tools would stay callable next to it.
-		planned =>
-			normalizeCodexToolChoice(options?.toolChoice, planned.tools ?? [], model) !== undefined &&
-			!(resolveCodexResponsesLite(options?.responsesLite) && planned.messages !== sourceContext.messages),
-	);
-	const context = toolPlan.context;
-	const carriesAdditionalTools = context.messages.some(
-		message => message.role === "developer" && message.additionalTools !== undefined,
-	);
+): Promise<RequestBody> {
 	const input = convertMessages(model, context);
 	const params: RequestBody = {
 		model: model.requestModelId ?? model.id,
@@ -1632,7 +1517,7 @@ async function buildCodexRequestBody(
 
 	const body = await transformRequestBody(params, model, codexOptions, { developerMessages });
 	applyCodexStableEffort(model, body, options);
-	return { body, responsesToolControls: toolPlan.record, carriesAdditionalTools };
+	return body;
 }
 
 /**
@@ -1676,7 +1561,6 @@ async function openInitialCodexEventStream(
 	options: OpenAICodexResponsesOptions | undefined,
 	requestSetup: CodexRequestSetup,
 	requestContext: CodexRequestContext,
-	output?: AssistantMessage,
 ): Promise<{
 	eventStream: AsyncGenerator<Record<string, unknown>>;
 	requestBodyForState: RequestBody;
@@ -1731,10 +1615,7 @@ async function openInitialCodexEventStream(
 	try {
 		return await openCodexSseTransport(model, requestContext, requestSetup, options, websocketState, transformedBody);
 	} catch (error) {
-		if (
-			!(await dropRejectedCodexAdditionalTools(model, options, requestContext, error, output)) &&
-			!dropRejectedCodexAccessPrograms(transformedBody, model, requestContext.accountId, error)
-		) {
+		if (!dropRejectedCodexAccessPrograms(transformedBody, model, requestContext.accountId, error)) {
 			throw error;
 		}
 		return openCodexSseTransport(model, requestContext, requestSetup, options, websocketState, transformedBody);
@@ -2256,6 +2137,8 @@ class CodexStreamProcessor {
 	requestSetup: CodexRequestSetup;
 	requestContext: CodexRequestContext;
 	startTime: number;
+	/** The request's tools: a custom tool call's input is read through its format ({@link customToolInput}). */
+	tools: readonly Tool[] | undefined;
 	firstTokenTime?: number;
 	/** Submits caller steering to the response currently streaming. */
 	#steerPump?: CodexSteerPump;
@@ -2273,6 +2156,7 @@ class CodexStreamProcessor {
 		requestSetup: CodexRequestSetup;
 		requestContext: CodexRequestContext;
 		startTime: number;
+		tools: readonly Tool[] | undefined;
 	}) {
 		this.runtime = init.runtime;
 		this.model = init.model;
@@ -2282,6 +2166,7 @@ class CodexStreamProcessor {
 		this.requestSetup = init.requestSetup;
 		this.requestContext = init.requestContext;
 		this.startTime = init.startTime;
+		this.tools = init.tools;
 	}
 
 	/**
@@ -2344,7 +2229,7 @@ class CodexStreamProcessor {
 		}
 
 		if (eventType === "response.output_item.added") {
-			this.runtime.whitespaceToolCallArgumentsDelta = undefined;
+			this.runtime.toolInputGuard = undefined;
 			if (!firstTokenTime) firstTokenTime = performance.now();
 			const item = rawEvent.item as CodexEventItem;
 			this.runtime.currentItem = item;
@@ -2488,28 +2373,28 @@ class CodexStreamProcessor {
 			eventType === "response.custom_tool_call_input.delta"
 		) {
 			const itemType = eventType === "response.function_call_arguments.delta" ? "function_call" : "custom_tool_call";
-			const interruption = this.runtime.handleToolInputDelta(rawEvent, itemType, stream, output);
+			const interruption = this.runtime.handleToolInputDelta(rawEvent, itemType, stream, output, this.tools);
 			if (interruption) {
 				this.runtime.websocketState?.connection?.close("degenerate-tool-call");
-				throw new CodexWhitespaceToolCallLoopError(interruption.message);
+				throw new CodexDegenerateToolCallError(interruption.message);
 			}
 			return firstTokenTime;
 		}
 
 		if (eventType === "response.function_call_arguments.done") {
-			this.runtime.whitespaceToolCallArgumentsDelta = undefined;
+			this.runtime.toolInputGuard = undefined;
 			this.runtime.handleToolCallArgumentsDone(rawEvent);
 			return firstTokenTime;
 		}
 
 		if (eventType === "response.custom_tool_call_input.done") {
-			this.runtime.whitespaceToolCallArgumentsDelta = undefined;
-			this.runtime.handleCustomToolCallInputDone(rawEvent);
+			this.runtime.toolInputGuard = undefined;
+			this.runtime.handleCustomToolCallInputDone(rawEvent, this.tools);
 			return firstTokenTime;
 		}
 
 		if (eventType === "response.output_item.done") {
-			this.runtime.whitespaceToolCallArgumentsDelta = undefined;
+			this.runtime.toolInputGuard = undefined;
 			this.#handleOutputItemDone(rawEvent);
 			return firstTokenTime;
 		}
@@ -2795,16 +2680,18 @@ class CodexStreamProcessor {
 		if (item.type === "custom_tool_call") {
 			const partial = block?.type === "toolCall" ? block[kStreamingPartialJson] : undefined;
 			const rawInput = partial && partial.length > 0 ? partial : (item.input ?? "");
+			const format = this.tools?.find(tool => (tool.customWireName ?? tool.name) === item.name)?.customFormat;
+			const input = format ? customToolInput(format, rawInput) : rawInput;
 			const toolCall: ToolCall = {
 				type: "toolCall",
 				id: encodeResponsesToolCallId(item.call_id, item.id),
 				name: item.name,
-				arguments: { input: rawInput },
+				arguments: { input },
 				customWireName: item.name,
 				...(item.namespace ? { namespace: item.namespace } : {}),
 			};
 			if (block?.type === "toolCall") {
-				block.arguments = { input: rawInput };
+				block.arguments = { input };
 				if (item.namespace) block.namespace = item.namespace;
 				clearStreamingPartialJson(block);
 			}
@@ -2931,13 +2818,10 @@ class CodexStreamProcessor {
 			await this.#reopenWebSocketStream(this.runtime.websocketState);
 			return true;
 		}
-		if (await this.#tryDropRejectedAdditionalTools(error)) {
-			return true;
-		}
 		if (await this.#tryDropRejectedAccessPrograms(error)) {
 			return true;
 		}
-		if (await this.#tryRecoverWhitespaceToolCallLoop(error)) {
+		if (await this.#tryRecoverDegenerateToolCall(error)) {
 			return true;
 		}
 		if (await this.#tryReconnectWebSocketOnConnectionLimit(error)) {
@@ -2959,10 +2843,10 @@ class CodexStreamProcessor {
 	}
 
 	/**
-	 * Recover from the degenerate whitespace-only tool-call argument loop
-	 * ({@link CodexWhitespaceToolCallLoopError}). The interrupted function call has
-	 * no usable arguments, so drop the partial turn and replay the request from
-	 * scratch — bounded by {@link CODEX_WHITESPACE_LOOP_RETRY_LIMIT}. Sampling
+	 * Recover from a degenerate tool-call input loop ({@link CodexDegenerateToolCallError}):
+	 * whitespace-only deltas or a repeating block of lines. The interrupted call has
+	 * no usable input, so drop the partial turn and replay the request from
+	 * scratch — bounded by {@link CODEX_DEGENERATE_TOOL_CALL_RETRY_LIMIT}. Sampling
 	 * nondeterminism usually breaks the loop on a fresh attempt; once the budget is
 	 * exhausted the original error is surfaced (now without the junk tool call
 	 * polluting the message). Replay is refused once any visible content was already
@@ -2970,15 +2854,15 @@ class CodexStreamProcessor {
 	 * or any streamed text/commentary block still in `output.content` after the degenerate
 	 * tool call is dropped — because replaying re-emits already-streamed deltas.
 	 */
-	async #tryRecoverWhitespaceToolCallLoop(error: unknown): Promise<boolean> {
-		if (!(error instanceof CodexWhitespaceToolCallLoopError)) {
+	async #tryRecoverDegenerateToolCall(error: unknown): Promise<boolean> {
+		if (!(error instanceof CodexDegenerateToolCallError)) {
 			return false;
 		}
 		// Drop the half-built degenerate tool call whether or not we retry, so it
 		// never reaches the caller's message.
 		this.#dropTrailingDegenerateToolCall();
 		if (
-			this.runtime.whitespaceLoopRetries >= CODEX_WHITESPACE_LOOP_RETRY_LIMIT ||
+			this.runtime.degenerateToolCallRetries >= CODEX_DEGENERATE_TOOL_CALL_RETRY_LIMIT ||
 			!this.runtime.canSafelyReplayWebsocketOverSse ||
 			this.output.content.some(block => block.type !== "thinking") ||
 			this.options?.signal?.aborted
@@ -2986,7 +2870,7 @@ class CodexStreamProcessor {
 			return false;
 		}
 
-		this.runtime.whitespaceLoopRetries += 1;
+		this.runtime.degenerateToolCallRetries += 1;
 		const websocketState = this.requestContext.websocketState;
 		if (websocketState) {
 			resetCodexWebSocketAppendState(websocketState);
@@ -2994,18 +2878,18 @@ class CodexStreamProcessor {
 		}
 
 		CODEX_DEBUG &&
-			logger.debug("[codex] retrying codex turn after whitespace-only tool-call argument loop", {
-				retry: this.runtime.whitespaceLoopRetries,
-				retryBudget: CODEX_WHITESPACE_LOOP_RETRY_LIMIT,
+			logger.debug("[codex] retrying codex turn after a degenerate tool-call input loop", {
+				retry: this.runtime.degenerateToolCallRetries,
+				retryBudget: CODEX_DEGENERATE_TOOL_CALL_RETRY_LIMIT,
 				transport: this.runtime.transport,
 			});
 
 		this.runtime.resetAccumulators();
 		this.runtime.sawTerminalEvent = false;
-		this.runtime.whitespaceToolCallArgumentsDelta = undefined;
+		this.runtime.toolInputGuard = undefined;
 		resetOutputState(this.output);
 		this.firstTokenTime = undefined;
-		await scheduler.wait(CODEX_WHITESPACE_LOOP_RETRY_DELAY_MS * this.runtime.whitespaceLoopRetries, {
+		await scheduler.wait(CODEX_DEGENERATE_TOOL_CALL_RETRY_DELAY_MS * this.runtime.degenerateToolCallRetries, {
 			signal: this.requestSetup.requestSignal,
 		});
 
@@ -3094,19 +2978,6 @@ class CodexStreamProcessor {
 			signal: this.requestSetup.requestSignal,
 		});
 		await this.#reopenWebSocketStream(websocketState);
-		return true;
-	}
-
-	/** Replay the request with its tools declared as-is after the backend rejected its `additional_tools` items. */
-	async #tryDropRejectedAdditionalTools(error: unknown): Promise<boolean> {
-		if (
-			hasVisibleAssistantContent(this.output) ||
-			this.options?.signal?.aborted ||
-			!(await dropRejectedCodexAdditionalTools(this.model, this.options, this.requestContext, error, this.output))
-		) {
-			return false;
-		}
-		await this.#replayRebuiltRequest();
 		return true;
 	}
 
@@ -3470,14 +3341,7 @@ export const streamOpenAICodexResponses: StreamFunction<"openai-codex-responses"
 
 		try {
 			requestContext = await buildCodexRequestContext(model, context, options);
-			recordCodexTurnToolControls(output, options, requestContext);
-			const initialTransport = await openInitialCodexEventStream(
-				model,
-				options,
-				requestSetup,
-				requestContext,
-				output,
-			);
+			const initialTransport = await openInitialCodexEventStream(model, options, requestSetup, requestContext);
 			const runtime = new CodexStreamRuntime({
 				...initialTransport,
 				websocketState: requestContext.websocketState,
@@ -3495,6 +3359,7 @@ export const streamOpenAICodexResponses: StreamFunction<"openai-codex-responses"
 				requestSetup,
 				requestContext,
 				startTime,
+				tools: context.tools,
 			});
 
 			const completion = await processingContext.process();
@@ -4651,8 +4516,6 @@ function convertMessages(model: Model<"openai-codex-responses">, context: Contex
 	const computerCallIds = new Set<string>();
 	const videoCallIds: ResponsesVideoCallIds = { metadata: new Set<string>(), read: new Set<string>() };
 	const pendingToolResultMedia: ResponseInputContent[] = [];
-	// Carried items declaring `video_read`, re-converted once the input is known to hold video.
-	const videoReadCarriers: { item: { tools: OpenAITool[] }; tools: Tool[] }[] = [];
 	const flushPendingToolResultMedia = (): void => {
 		if (pendingToolResultMedia.length === 0) return;
 		messages.push({ role: "user", content: pendingToolResultMedia.splice(0) });
@@ -4680,19 +4543,6 @@ function convertMessages(model: Model<"openai-codex-responses">, context: Contex
 
 	for (const msg of transformedMessages) {
 		if (msg.role !== "toolResult") flushPendingToolResultMedia();
-		if (msg.role === "developer" && msg.additionalTools) {
-			// Same payloads as top-level `tools`; the wire type only spells `strict` as `boolean | null`.
-			const item = {
-				type: "additional_tools" as const,
-				role: "developer" as const,
-				tools: convertOpenAICodexResponsesTools(msg.additionalTools, model) as OpenAITool[],
-			};
-			if (msg.additionalTools.some(tool => tool.native?.type === "video_read")) {
-				videoReadCarriers.push({ item, tools: msg.additionalTools });
-			}
-			messages.push(item);
-			continue;
-		}
 		if (msg.role === "user" || msg.role === "developer") {
 			const providerPayload = (msg as { providerPayload?: AssistantMessage["providerPayload"] }).providerPayload;
 			const historyItems = getOpenAIResponsesHistoryItems(providerPayload, model.provider) as
@@ -4824,13 +4674,6 @@ function convertMessages(model: Model<"openai-codex-responses">, context: Contex
 		msgIndex += 1;
 	}
 	flushPendingToolResultMedia();
-	// `video_read` is declared only when the input holds video, which is known once it is built:
-	// a carried `video_read` must still reach the model then.
-	if (videoReadCarriers.length > 0 && hasResponsesVideoItems(messages)) {
-		for (const carrier of videoReadCarriers) {
-			carrier.item.tools = convertOpenAICodexResponsesTools(carrier.tools, model, true) as OpenAITool[];
-		}
-	}
 
 	return messages;
 }
@@ -4912,7 +4755,7 @@ export function convertOpenAICodexResponsesTools(
 				format: {
 					type: "grammar",
 					syntax: tool.customFormat.syntax,
-					definition: compactGrammarDefinition(tool.customFormat.syntax, tool.customFormat.definition),
+					definition: wireGrammarDefinition(tool.customFormat),
 				},
 			});
 			continue;
@@ -4952,10 +4795,11 @@ class CodexSteerCommitError extends Error {
 		this.name = "CodexSteerCommitError";
 	}
 }
-class CodexWhitespaceToolCallLoopError extends Error {
+/** A tool call's input stopped making progress (whitespace flood or repeating lines); the call is unusable. */
+class CodexDegenerateToolCallError extends Error {
 	constructor(message: string) {
 		super(message);
-		this.name = "CodexWhitespaceToolCallLoopError";
+		this.name = "CodexDegenerateToolCallError";
 	}
 }
 
@@ -4996,6 +4840,7 @@ const innerErrorDetailSchema = type({
 	"type?": optionalCodexString,
 	"message?": optionalCodexString,
 	"param?": optionalCodexString,
+	"resets_at?": "unknown",
 });
 
 const codexErrorDetailSchema = type("unknown").pipe(raw => {
@@ -5060,10 +4905,17 @@ export function createCodexProviderStreamError(rawEvent: Record<string, unknown>
 	const nestedError = event.error ?? event.response?.error;
 	const code = nestedError?.code ?? nestedError?.type ?? event.code ?? "";
 	const message = event.message ?? "";
-	const formattedMessage =
+	let formattedMessage =
 		event.type === "error"
 			? formatCodexErrorEvent(rawEvent, code, message)
 			: (formatCodexFailure(rawEvent) ?? "Codex response failed");
+	const resetsAt = nestedError?.resets_at;
+	if (code === "usage_limit_reached" && typeof resetsAt === "number" && resetsAt * 1000 > Date.now()) {
+		// Recovery compares all retry-after values, even when the message already names a reset.
+		// Keep the absolute deadline so stream cleanup doesn't extend the wait.
+		const deadline = new Date(resetsAt * 1000).toJSON();
+		if (deadline) formattedMessage += ` retry-after=${deadline}`;
+	}
 	// The nested error's headers are the specific source; the event's own apply when they carry no retry hint.
 	const nestedHeaders = getHeadersFromError(nestedError);
 	const headers =

@@ -158,6 +158,9 @@ export function createInputContext<C extends object = object, S extends object =
 		working: undefined as string | undefined,
 		session,
 		viewSession: session,
+		commandSession() {
+			return this.viewSession;
+		},
 		eventController: {
 			isAwaitingAsyncWork: vi.fn(() => false),
 			stopAwaitingAsyncWork: vi.fn(async () => {}),

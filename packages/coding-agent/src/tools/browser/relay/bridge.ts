@@ -29,10 +29,12 @@ import { redactUrlForLog } from "../../../utils/redact-url";
 import { DOWNLOAD_ARM_GRACE_MS, DownloadAttributor, type DownloadOwner } from "./download-attribution";
 import { readRelayInstalls } from "./installs";
 import { listPanelPastSessions } from "./panel-sessions";
+import cursorPalettes from "../../cursor-palettes.generated.json" with { type: "json" };
 import type {
 	ExtToRelayMessage,
 	HiddenFrame,
 	OverlayAction,
+	OverlayAppearance,
 	OverlayInput,
 	PanelCall,
 	PanelCollabHost,
@@ -56,6 +58,7 @@ import {
 	isOlderOmpVersion,
 	isOmpVersion,
 	isTabWideSwitch,
+	MAIN_OVERLAY_APPEARANCE,
 	OVERLAY_PROTOCOL_VERSION,
 	TAB_WIDE_SWITCHES,
 } from "./protocol";
@@ -121,6 +124,10 @@ class CdpConnection {
 	/** Real child session id → the session it was announced on; its events and detach go there. */
 	readonly childParents = new Map<string, string>();
 	readonly explicitChildren = new Set<string>();
+	/** The same tab can receive input from several chat bridges, each numbering connections from 1. */
+	readonly cursorDriver = crypto.randomUUID();
+	/** How the overlay draws this connection's input (`OMP.setCursorAppearance`); unset draws Main's light arrow. */
+	cursor?: { appearance: OverlayAppearance; slot?: number };
 
 	constructor(
 		readonly id: number,
@@ -447,9 +454,13 @@ function isOverlayButton(value: unknown): value is OverlayButton {
 
 /**
  * What the overlay draws for a root-session CDP input command, or null for one it draws nothing for: a mouse event of
- * another type, one at {@link CANCELLED_RELEASE_POINT}, or any other method. Key events and inserted text are typing.
+ * another type, off-page movement, or any other method. Off-page releases cancel a hold without moving the tip.
  */
-function overlayInputOf(method: string, params: Record<string, unknown> | undefined): OverlayInput | null {
+function overlayInputOf(
+	method: string,
+	params: Record<string, unknown> | undefined,
+	driver: string,
+): OverlayInput | null {
 	if (method === "Input.dispatchKeyEvent" || method === "Input.insertText") return { kind: "key" };
 	if (method !== "Input.dispatchMouseEvent") return null;
 	const type = params?.type;
@@ -457,11 +468,24 @@ function overlayInputOf(method: string, params: Record<string, unknown> | undefi
 	const x = params?.x;
 	const y = params?.y;
 	if (!kind || typeof x !== "number" || typeof y !== "number") return null;
-	if (x === CANCELLED_RELEASE_POINT && y === CANCELLED_RELEASE_POINT) return null;
+	if (x === CANCELLED_RELEASE_POINT && y === CANCELLED_RELEASE_POINT) {
+		return kind === "release" ? { kind: "cancel", driver } : null;
+	}
+	if (kind === "move" && typeof params?.buttons === "number") return { kind, x, y, buttons: params.buttons };
 	if (kind !== "press") return { kind, x, y };
 	const button = isOverlayButton(params?.button) ? params.button : "none";
 	const clickCount = typeof params?.clickCount === "number" ? params.clickCount : 1;
 	return { kind, x, y, button, clickCount };
+}
+
+/** The appearance an `OMP.setCursorAppearance` names, or undefined (Main's light arrow) for none or a malformed one. */
+function overlayAppearanceOf(value: unknown): OverlayAppearance | undefined {
+	if (!isRecord(value) || typeof value.dark !== "boolean") return undefined;
+	const { dark, palette } = value;
+	if (typeof palette !== "number" || !Number.isInteger(palette) || palette < 0 || palette >= cursorPalettes.length) {
+		return undefined;
+	}
+	return { dark, palette };
 }
 
 /** How long after a tab's document response says PDF Chrome may still turn it into a download by itself. */
@@ -1289,6 +1313,7 @@ export class RelayBridge {
 			if (tab) this.#syncTabGrouping(tab);
 			// The last claim on the tab went: nobody drives it, so nothing draws on it.
 			if (tab && !this.#claimed(tab.tabKey)) this.#unmountOverlay(tab);
+			else if (tab?.overlayMounted) this.#cancelOverlayInput(tab, conn.cursorDriver);
 		}
 		conn.claims.clear();
 		for (const tab of this.#tabs.values()) this.#endScreencasts(tab, key => key.startsWith(`${conn.id} `));
@@ -1600,9 +1625,18 @@ export class RelayBridge {
 			await this.#handleBrowserCommand(conn, msg, tab);
 			return true;
 		}
+		// Sent raw, Chrome activates the tab's window, which on macOS takes the front from the user's app.
+		// Selecting the tab in its window is all omp needs of it (a front tab, e.g. for a folder upload).
+		if (msg.method === "Page.bringToFront") {
+			await this.#rpc({ op: "activateTab", tabId: tab.tabId }, inst);
+			this.#reply(conn, msg, {});
+			return true;
+		}
 		if (this.#readFrontApp && canOpenWindow(msg.method, msg.params)) {
 			tab.frontAtInput = Date.now() < this.#keepingFrontUntil ? null : this.#readFrontAtInput(this.#readFrontApp);
 		}
+		// The appearance as the input was sent: a later run of the client must not recolor it once Chrome acknowledges.
+		const cursor = conn.cursor;
 		try {
 			const result = await this.#sendAroundOverlay(conn, msg, tab, inst, realSessionId);
 			const response = (result as Record<string, unknown> | undefined) ?? {};
@@ -1616,15 +1650,22 @@ export class RelayBridge {
 			// Chrome acknowledged the input, so the overlay may draw it; only the client driving the tab moves omp's
 			// pointer, never one that merely holds a session on it (the registry connection, another tool).
 			if (realSessionId === undefined && tab.overlayMounted && conn.claims.has(tabKey)) {
-				const input = overlayInputOf(msg.method, msg.params);
-				if (input)
+				const input = overlayInputOf(msg.method, msg.params, conn.cursorDriver);
+				if (input?.kind === "cancel") this.#cancelOverlayInput(tab, input.driver);
+				else if (input) {
 					inst.socket?.send(
 						JSON.stringify({
 							t: "input",
 							tabId: tab.tabId,
-							input,
+							input: {
+								...input,
+								driver: conn.cursorDriver,
+								slot: cursor?.slot,
+								appearance: cursor?.appearance ?? MAIN_OVERLAY_APPEARANCE,
+							},
 						} satisfies RelayToExtMessage),
 					);
+				}
 			}
 			return true;
 		} catch (err) {
@@ -1748,6 +1789,12 @@ export class RelayBridge {
 		tab.overlayMounted = true;
 		void this.#overlayRpc(tab, "mount");
 		if (tab.overlayCaptures > 0 || tab.screencasts.size > 0) tab.overlayHidden = this.#overlayRpc(tab, "hide");
+	}
+
+	#cancelOverlayInput(tab: TabState, driver: string): void {
+		this.#instances
+			.get(tab.instanceId)
+			?.socket?.send(JSON.stringify({ t: "cancelInput", tabId: tab.tabId, driver } satisfies RelayToExtMessage));
 	}
 
 	/** Take the page overlay out of a tab nobody drives any more, or whose debugger attachment Chrome ended. */
@@ -2122,6 +2169,20 @@ export class RelayBridge {
 			case "OMP.allowDownloads":
 				await this.#allowDownloads(conn, msg);
 				return;
+			// Relay-private, from the omp tab worker as a run starts: how the overlay draws the input this connection
+			// sends from now on. Set before anything yields, so input the worker sends after it is drawn that way.
+			case "OMP.setCursorAppearance": {
+				const appearance = overlayAppearanceOf(msg.params?.appearance);
+				const slot = msg.params?.slot;
+				conn.cursor = appearance
+					? {
+							appearance,
+							slot: typeof slot === "number" && Number.isSafeInteger(slot) && slot >= 0 ? slot : undefined,
+						}
+					: undefined;
+				this.#reply(conn, msg, {});
+				return;
+			}
 			case "Browser.setDownloadBehavior":
 				this.#reply(conn, msg, {});
 				return;
