@@ -103,10 +103,11 @@ function rebuiltThinkingTurns(model: TokenizerModel | null | undefined): Rebuilt
 	// `buildParams` gates both reconstructions on a requested reasoning effort,
 	// which a per-message count cannot see; a model that cannot reason never
 	// reconstructs, and one that can counts the text it may send.
-	if (model?.reasoning !== true || !filtersReasoningHistory(model) || compat === undefined) return null;
+	if (model?.reasoning !== true || compat === undefined) return null;
 	if (
-		!("allowsSyntheticReasoningContentForToolCalls" in compat) ||
-		compat.allowsSyntheticReasoningContentForToolCalls !== true
+		filtersReasoningHistory(model) &&
+		(!("allowsSyntheticReasoningContentForToolCalls" in compat) ||
+			compat.allowsSyntheticReasoningContentForToolCalls !== true)
 	) {
 		return null;
 	}
@@ -687,8 +688,14 @@ export class Tokenizer {
 		// from provider billing.
 		const chargesPayload = !excludeEncryptedReasoning && signaturesPriced && this.#receivesReasoningPayload(message);
 		const signatures = chargesPayload && !replaysPayload;
+		const nativeResponsesThinking =
+			replayed === undefined || signatures
+				? undefined
+				: replayed === 0 && this.#rebuildsColdNativeResponsesThinking(message)
+					? natives.ThinkingReplay.Text
+					: natives.ThinkingReplay.Dropped;
 		return {
-			thinking: this.#thinkingReplay(message, replayed !== undefined && !signatures),
+			thinking: this.#thinkingReplay(message, nativeResponsesThinking),
 			signatures,
 			redacted: chargesPayload,
 			serverTools: !excludeEncryptedReasoning,
@@ -711,27 +718,16 @@ export class Tokenizer {
 	}
 
 	/** What this reader receives of `message`'s thinking blocks. */
-	#thinkingReplay(message: AssistantMessage, dropsNativeResponsesThinking: boolean): natives.ThinkingReplay {
+	#thinkingReplay(
+		message: AssistantMessage,
+		nativeResponsesThinking?: natives.ThinkingReplay,
+	): natives.ThinkingReplay {
 		const model = this.#model;
 		if (this.#filtersReasoningHistory && model !== undefined) {
-			// A filtering Responses reader replays no reasoning item. Another
-			// model's thinking has no native slot there; the transform demotes it
-			// to visible text, which is sent.
 			if (!isSameModelTurn(message, model)) return natives.ThinkingReplay.Demoted;
-			// The encoder drops the turn's own thinking blocks, but rebuilds a
-			// reasoning item carrying their text for targets that require
-			// reasoning content and accept a synthetic item — only on a turn
-			// that emits another item.
-			const turns = this.#rebuiltThinkingTurns;
-			const content = message.content;
-			const rebuilt =
-				turns !== null &&
-				message.stopReason !== "error" &&
-				(turns === "all-turns" || content.some(block => block.type === "toolCall")) &&
-				content.some(block => block.type === "text" || block.type === "toolCall");
-			return rebuilt ? natives.ThinkingReplay.Text : natives.ThinkingReplay.Dropped;
+			return this.#rebuildsThinking(message) ? natives.ThinkingReplay.Text : natives.ThinkingReplay.Dropped;
 		}
-		if (dropsNativeResponsesThinking) return natives.ThinkingReplay.Dropped;
+		if (nativeResponsesThinking !== undefined) return nativeResponsesThinking;
 		const reader = this.#reasoningReader;
 		if (reader?.api === "ollama-chat") {
 			// `transformMessages` drops another model's empty thinking and demotes
@@ -745,6 +741,23 @@ export class Tokenizer {
 			return natives.ThinkingReplay.SignatureGated;
 		}
 		return natives.ThinkingReplay.Native;
+	}
+
+	#rebuildsThinking(message: AssistantMessage): boolean {
+		const turns = this.#rebuiltThinkingTurns;
+		const content = message.content;
+		return (
+			turns !== null &&
+			message.stopReason !== "error" &&
+			(turns === "all-turns" || content.some(block => block.type === "toolCall")) &&
+			content.some(block => block.type === "text" || block.type === "toolCall")
+		);
+	}
+
+	#rebuildsColdNativeResponsesThinking(message: AssistantMessage): boolean {
+		if (this.nativeHistoryReplay || !this.#rebuildsThinking(message)) return false;
+		const replay = getReplayableNativeResponsesHistoryItems(message, this.#reasoningReader);
+		return replay !== undefined && !replaysNativeResponsesTurn(replay, false);
 	}
 
 	/**

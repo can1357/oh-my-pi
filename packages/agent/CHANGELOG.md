@@ -6,6 +6,10 @@
 
 - `AgentState.model` is now typed `Model | undefined` (an agent can start or be put on no model), `Agent.setModel` accepts `undefined`, and `Agent.requireModel()` returns the model or throws `No model configured` ([#23675](https://github.com/can1357/oh-my-pi/pull/23675) by [@brymko](https://github.com/brymko))
 
+### Fixed
+
+- Fixed token counting for owned OpenAI Responses turns so plaintext thinking text is no longer double-counted on top of replayed reasoning tokens or signatures, while keeping synthesized thinking on cold reasoning-required rebuilds ([#23771](https://github.com/can1357/oh-my-pi/pull/23771) by [@SlimeSB](https://github.com/SlimeSB)).
+
 ## [19.8.5] - 2026-12-20
 
 ### Added

@@ -840,10 +840,13 @@ describe("replayed Responses reasoning", () => {
 		expect(other.countMessage(replayed(), floored)).toBe(visibleTokens(other));
 	});
 
-	test("does not count plaintext thinking on top of replayed Responses history", () => {
+	test("does not count plaintext thinking on top of replayed Responses history", async () => {
 		const thinking = { type: "thinking", thinking: THINKING } as const;
 		const turn = responsesTurn(openai, history(openai.provider), [thinking, toolCall]);
 		const tokenizer = new Tokenizer(openai);
+		const warmInput = await responsesWireInput(openai, turn);
+		expect(warmInput.filter(item => isRecord(item) && item.type === "reasoning")).toHaveLength(1);
+		expect(assistantWireText(warmInput)).toEqual(["read", '{"path":"a.ts"}']);
 		const expected = visibleTokens(tokenizer, openai) + REASONING_TOKENS;
 		expect(tokenizer.countMessage(turn)).toBe(expected);
 		expect(tokenizer.countMessage(turn, floored)).toBe(expected);
@@ -855,9 +858,10 @@ describe("replayed Responses reasoning", () => {
 			[thinking, { type: "text", text: "answer" }],
 			"stop",
 		);
-		delete answerOnly.usage.reasoningTokens;
-		expect(tokenizer.countMessage(answerOnly)).toBe(tokenizer.countTokens("answer"));
-		expect(tokenizer.countMessage(answerOnly, floored)).toBe(tokenizer.countTokens("answer"));
+		const answerWire = assistantWireText(await responsesWireInput(openai, answerOnly));
+		expect(answerWire).toEqual(["answer"]);
+		expect(tokenizer.countMessage(answerOnly)).toBe(tokenizer.countTokens(answerWire));
+		expect(tokenizer.countMessage(answerOnly, floored)).toBe(tokenizer.countTokens(answerWire));
 
 		const truncated = responsesTurn(
 			openai,
@@ -865,17 +869,52 @@ describe("replayed Responses reasoning", () => {
 			[thinking],
 			"aborted",
 		);
-		delete truncated.usage.reasoningTokens;
+		expect(assistantWireText(await responsesWireInput(openai, truncated))).toEqual([]);
 		expect(tokenizer.countMessage(truncated)).toBe(0);
 		expect(tokenizer.countMessage(truncated, floored)).toBe(0);
 
 		const reasoningOnly = responsesTurn(openai, history(openai.provider, [reasoningItem]), [thinking], "stop");
+		expect(assistantWireText(await responsesWireInput(openai, reasoningOnly))).toEqual([]);
 		expect(tokenizer.countMessage(reasoningOnly)).toBe(0);
 		expect(tokenizer.countMessage(reasoningOnly, floored)).toBe(0);
 
+		const coldWire = async (model: Model<"openai-responses">, message: AssistantMessage) => {
+			const state = new Map<string, ProviderSessionState>();
+			try {
+				await responsesWireInput(model, message, state, { reasoning: "high" });
+				for (const entry of state.values()) entry.close();
+				return await responsesWireInput(model, message, state, { reasoning: "high" });
+			} finally {
+				for (const entry of state.values()) entry.close();
+			}
+		};
+
 		const cold = new Tokenizer(openai, { nativeHistoryReplay: false });
+		const coldOpenaiInput = await coldWire(openai, turn);
+		expect(coldOpenaiInput.filter(item => isRecord(item) && item.type === "reasoning")).toHaveLength(0);
+		expect(assistantWireText(coldOpenaiInput)).toEqual(["read", '{"path":"a.ts"}']);
 		expect(cold.countMessage(turn)).toBe(visibleTokens(cold, openai));
 		expect(cold.countMessage(turn, floored)).toBe(visibleTokens(cold, openai));
+
+		// Cold rebuild on a reasoning-required Responses target synthesizes a reasoning_text item from thinking.
+		const deepseekGo = bundled<"openai-responses">("opencode-go", "deepseek-v4-flash");
+		const deepseekTurn = responsesTurn(deepseekGo, history(deepseekGo.provider), [
+			{ type: "thinking", thinking: THINKING, thinkingSignature: JSON.stringify(reasoningItem) },
+			toolCall,
+		]);
+		const coldDeepseek = new Tokenizer(deepseekGo, { nativeHistoryReplay: false });
+		const coldDeepseekInput = await coldWire(deepseekGo, deepseekTurn);
+		expect(coldDeepseekInput.filter(item => isRecord(item) && item.type === "reasoning")).toHaveLength(1);
+		expect(assistantWireText(coldDeepseekInput)).toEqual([THINKING, "read", '{"path":"a.ts"}']);
+		expect(coldDeepseek.countMessage(deepseekTurn)).toBe(
+			visibleTokens(coldDeepseek, deepseekGo) + coldDeepseek.countTokens(THINKING),
+		);
+		expect(coldDeepseek.countMessage(deepseekTurn, floored)).toBe(
+			visibleTokens(coldDeepseek, deepseekGo) + coldDeepseek.countTokens(THINKING),
+		);
+
+		const warmDeepseek = new Tokenizer(deepseekGo);
+		expect(warmDeepseek.countMessage(deepseekTurn)).toBe(visibleTokens(warmDeepseek, deepseekGo) + REASONING_TOKENS);
 	});
 
 	test("charges nothing to a reader that filters reasoning history, and never shares its tokenizer", () => {
