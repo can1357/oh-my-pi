@@ -583,6 +583,7 @@ describe("ProcessTerminalInput input, resize, title and mouse", () => {
 describe("ProcessTerminalInput terminal quirks", () => {
 	it("rearms paste for input in tmux without marking the pane active on focus loss", async () => {
 		const h = await started({ env: TMUX });
+		expect(h.input.rearmsPaste).toBe(true);
 		h.writes.length = 0;
 		h.feed("\x1b[", "O", DA1);
 		expect(h.received).toEqual([{ type: "focus", focused: false }]);
@@ -596,6 +597,7 @@ describe("ProcessTerminalInput terminal quirks", () => {
 		h.feed("\x1b[201~");
 		expect(h.received.at(-1)).toEqual({ type: "paste", paste: { text: "one two" } });
 		h.input.stop();
+		expect(h.input.rearmsPaste).toBe(false);
 	});
 
 	it("re-asserts bracketed paste once the terminal confirms it, outside multiplexers too", async () => {
