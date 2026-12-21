@@ -651,9 +651,9 @@ describe("lsp regressions", () => {
 				const file = path.join(workspace, "src", "file.omp-root-probe");
 				fs.writeFileSync(file, "probe\n");
 
-				const root = lspConfig.resolveLspRoot(cwd, file);
+				const root = await lspConfig.resolveLspRoot(cwd, file);
 				expect(root).toBe(workspace);
-				expect(lspConfig.resolveLspRoot(cwd, path.join(workspace, "src", "missing.omp-root-probe"))).toBe(
+				expect(await lspConfig.resolveLspRoot(cwd, path.join(workspace, "src", "missing.omp-root-probe"))).toBe(
 					workspace,
 				);
 				const server = fakeServer();
@@ -716,6 +716,36 @@ describe("lsp regressions", () => {
 			expect(textResult(status)).toContain("file-scoped-linter");
 		});
 
+		it("reports write-time diagnostics from the file's project when cwd is a shared root", async () => {
+			const file = path.join(project, "file.omp-root-probe");
+			const write = createLspWritethrough(os.tmpdir(), { enableDiagnostics: true });
+			const { diagnostics } = await write(file, "probe\n");
+			expect(diagnostics?.server).toBe("probe");
+			// Paths stay relative to the session cwd, not to the project the server is rooted at.
+			expect(diagnostics?.messages.join("\n")).toContain(path.relative(os.tmpdir(), file));
+			const client = await lspClient.getOrCreateClient(loadConfig(project).servers.probe, project, 1_000);
+			expect(client.openFiles.has(fileToUri(file))).toBe(true);
+		});
+
+		it("still writes a file that belongs to no project when cwd is a shared root", async () => {
+			const file = path.join(fixture.path(), "loose.omp-root-probe");
+			const server = fakeServer();
+			const write = createLspWritethrough(os.tmpdir(), { enableFormat: true, enableDiagnostics: true });
+			expect((await write(file, "probe\n")).diagnostics).toBeUndefined();
+			expect(fs.readFileSync(file, "utf8")).toBe("probe\n");
+			expect(server.spawnCount).toBe(0);
+		});
+
+		it("announces a deletion to the project's server when cwd is a shared root", async () => {
+			const server = fakeServer();
+			await lspClient.getOrCreateClient(probeConfig, project, 1_000);
+			const file = path.join(project, "gone.omp-root-probe");
+			await lspClient.notifyWorkspaceWatchedFiles(os.tmpdir(), [{ filePath: file, type: FileChangeType.Deleted }]);
+			expect(server.messages("workspace/didChangeWatchedFiles").map(message => message.params)).toEqual([
+				{ changes: [{ uri: fileToUri(file), type: FileChangeType.Deleted }] },
+			]);
+		});
+
 		it("refuses workspace-wide calls and files outside a project from a shared cwd", async () => {
 			const tool = new LspTool(makeLspSession(os.tmpdir()));
 			await expect(
@@ -738,13 +768,13 @@ describe("lsp regressions", () => {
 			expect(lspConfig.hasRootMarkerAncestor(path.join(shared, "src", "file.ts"), ["project.marker"])).toBe(false);
 		});
 
-		it("does not select a symlinked shared root as the file's project", () => {
+		it("does not select a symlinked shared root as the file's project", async () => {
 			const alias = path.join(fixture.path(), "project-alias");
 			fs.symlinkSync(project, alias, "junction");
 			process.env.TEMP = project;
-			expect(() => lspConfig.resolveLspRoot(os.tmpdir(), path.join(alias, "missing.omp-root-probe"))).toThrow(
-				"Refusing LSP workspace root",
-			);
+			await expect(
+				lspConfig.resolveLspRoot(os.tmpdir(), path.join(alias, "missing.omp-root-probe")),
+			).rejects.toThrow("Refusing LSP workspace root");
 			expect(lspConfig.hasRootMarkerAncestor(path.join(alias, "missing.omp-root-probe"), [".git"])).toBe(false);
 		});
 

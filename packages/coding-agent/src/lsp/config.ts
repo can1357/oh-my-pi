@@ -3,7 +3,6 @@ import * as os from "node:os";
 import * as path from "node:path";
 import {
 	$which,
-	isEnoent,
 	isRecord,
 	logger,
 	normalizePathForComparison,
@@ -14,7 +13,7 @@ import {
 } from "@oh-my-pi/pi-utils";
 import { YAML } from "bun";
 import { getConfigDirPaths } from "../config";
-import { type ClaudePluginRoot, getProjectDiscoveryCeilings } from "../discovery/helpers";
+import type { ClaudePluginRoot } from "../discovery/helpers";
 import {
 	type ConfigFileAdapter,
 	type ConfigFileSource,
@@ -256,9 +255,24 @@ export class UnsafeLspRootError extends Error {
 	}
 }
 
+let broadRootsCache: { key: string; roots: ReadonlySet<string> } | undefined;
+
+/**
+ * Canonical directories too broad to index. Resolving them costs a realpath each, so the set is
+ * kept until one of its inputs changes (`~/.git` can appear while a daemon runs).
+ */
 function broadLspRoots(): ReadonlySet<string> {
+	const candidates = [os.tmpdir(), process.env.TMPDIR, process.env.TMP, process.env.TEMP];
+	if (process.platform !== "win32") candidates.push("/tmp", "/private/tmp", "/var/tmp", "/private/var/tmp");
 	// Dotfiles repositories may legitimately use the home directory as their root.
-	return getProjectDiscoveryCeilings({ includeHome: !fs.existsSync(path.join(os.homedir(), ".git")) });
+	const home = os.homedir();
+	if (!fs.existsSync(path.join(home, ".git"))) candidates.push(home);
+	const roots = candidates.filter((root): root is string => Boolean(root));
+	const key = roots.join("\0");
+	if (broadRootsCache?.key !== key) {
+		broadRootsCache = { key, roots: new Set(roots.map(normalizePathForComparison)) };
+	}
+	return broadRootsCache.roots;
 }
 
 function isBroadLspRoot(root: string, broadRoots: ReadonlySet<string>): boolean {
@@ -269,9 +283,14 @@ function isBroadLspRoot(root: string, broadRoots: ReadonlySet<string>): boolean 
 	);
 }
 
+/** Whether `cwd`, or the directory it links to, is too broad to be a language server's workspace. */
+export function isUnsafeLspRoot(cwd: string): boolean {
+	return isBroadLspRoot(cwd, broadLspRoots());
+}
+
 /** Check lexical paths and their realpaths, including symlink aliases. */
 export function assertSafeLspRoot(cwd: string): string {
-	if (isBroadLspRoot(cwd, broadLspRoots())) throw new UnsafeLspRootError(cwd);
+	if (isUnsafeLspRoot(cwd)) throw new UnsafeLspRootError(cwd);
 	return path.resolve(cwd);
 }
 
@@ -322,23 +341,17 @@ const PROJECT_ROOT_MARKERS = [".git", ...new Set(Object.values(DEFAULTS).flatMap
  * Preserve ordinary session roots. From an unsafe cwd, a concrete file can
  * instead select its nearest project without searching descendants or siblings.
  */
-export function resolveLspRoot(
+export async function resolveLspRoot(
 	cwd: string,
 	targetPath?: string,
 	policy: LspSourcePolicy = DEFAULT_LSP_SOURCE_POLICY,
-): string {
-	try {
-		return assertSafeLspRoot(cwd);
-	} catch (error) {
-		if (!(error instanceof UnsafeLspRootError) || targetPath === undefined) throw error;
-	}
+): Promise<string> {
+	if (!isUnsafeLspRoot(cwd)) return path.resolve(cwd);
+	if (targetPath === undefined) throw new UnsafeLspRootError(cwd);
 	const target = path.resolve(cwd, targetPath);
-	let start = path.dirname(target);
-	try {
-		if (fs.statSync(target).isDirectory()) start = target;
-	} catch (error) {
-		if (!isEnoent(error)) throw error;
-	}
+	// A target that is missing or cannot be inspected is treated as a file.
+	const stat = await fs.promises.stat(target).catch(() => undefined);
+	const start = stat?.isDirectory() ? target : path.dirname(target);
 	const targetMarkers = getServersForFile(loadConfigCandidates(start, policy), target).flatMap(([, config]) =>
 		config.disabled ? [] : config.rootMarkers.filter(marker => marker !== "."),
 	);
@@ -654,7 +667,7 @@ export function loadConfig(cwd: string, policy: LspSourcePolicy = DEFAULT_LSP_SO
 	const servers: Record<string, ServerConfig> = {};
 	const nested: Record<string, ServerConfig> = {};
 	const unresolved: Record<string, ServerConfig> = {};
-	const unsafeWorkspace = isBroadLspRoot(cwd, broadLspRoots());
+	const unsafeWorkspace = isUnsafeLspRoot(cwd);
 	for (const name in candidates) {
 		const config = candidates[name];
 		if (config.disabled) continue;

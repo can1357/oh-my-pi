@@ -17,7 +17,7 @@ import { encodeMessageFrame, readFramedMessages } from "../jsonrpc/message-frami
 import { ToolAbortError, ToolError, throwIfAborted } from "../tools/tool-errors";
 import { resolveSyscallTarget } from "../tools/path-utils";
 import { findRepoRoot } from "../capability/fs";
-import { assertSafeLspRoot, assertSafeLspWorkspaceMessage, getIdleTimeoutMs, UnsafeLspRootError } from "./config";
+import { assertSafeLspRoot, assertSafeLspWorkspaceMessage, getIdleTimeoutMs, isUnsafeLspRoot } from "./config";
 import { applyWorkspaceEdit, type ExecutedWorkspaceChange } from "./edits";
 import { getLspmuxCommand, isLspmuxSupported } from "./lspmux";
 import { daemonClient } from "../daemon/client";
@@ -890,7 +890,6 @@ function workspaceFolder(folder: string): { uri: string; name: string } {
  * `workspace/workspaceFolders` server requests.
  */
 function currentWorkspaceFolders(client: LspClient): Array<{ uri: string; name: string }> {
-	assertSafeLspRoot(client.cwd);
 	return [client.cwd, ...(workspaceFolderStates.get(client)?.added.keys() ?? [])].map(workspaceFolder);
 }
 
@@ -999,13 +998,7 @@ async function foreignCheckoutForRealPath(cwd: string, realFilePath: string): Pr
 	// server index everything under it.
 	if (isPathInsideWorkspace(await realPathOf(os.homedir()), checkout)) return undefined;
 	// Filesystem and shared temporary-directory roots are not workspaces either.
-	try {
-		assertSafeLspRoot(checkout);
-	} catch (error) {
-		if (error instanceof UnsafeLspRootError) return undefined;
-		throw error;
-	}
-	return checkout;
+	return isUnsafeLspRoot(checkout) ? undefined : checkout;
 }
 
 /**
@@ -2469,7 +2462,8 @@ function isPathInsideWorkspace(filePath: string, workspace: string): boolean {
 const WATCHED_FILES_NOTIFY_TIMEOUT_MS = 2_000;
 
 /**
- * Announce harness-authored filesystem changes to active LSP clients for `cwd`.
+ * Announce harness-authored filesystem changes to active LSP clients for `cwd`. A `cwd` too broad
+ * to host a server has its clients at the changed files' projects, so those are told instead.
  *
  * Created or deleted files can change module resolution for otherwise untouched
  * open documents, so those overlays are refreshed after the watcher notification.
@@ -2489,17 +2483,20 @@ export async function notifyWorkspaceWatchedFiles(
 	if (changes.length === 0) return;
 
 	const workspace = path.resolve(cwd);
+	const unsafeCwd = isUnsafeLspRoot(workspace);
 	const activeClients = Array.from(clients.values()).filter(
-		client => client.status === "ready" && path.resolve(client.cwd) === workspace,
+		client => client.status === "ready" && (unsafeCwd || path.resolve(client.cwd) === workspace),
 	);
 	if (activeClients.length === 0) return;
 
-	// Name a file in another checkout the way its documents are opened.
-	const documentPaths = await Promise.all(changes.map(change => workspaceDocumentPath(cwd, change.filePath)));
 	const timeoutSignal = AbortSignal.timeout(WATCHED_FILES_NOTIFY_TIMEOUT_MS);
 	const sendSignal = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
 	const results = await Promise.allSettled(
 		activeClients.map(async client => {
+			// Name a file in another checkout the way its documents are opened.
+			const documentPaths = await Promise.all(
+				changes.map(change => workspaceDocumentPath(client.cwd, change.filePath)),
+			);
 			const served = await Promise.all(documentPaths.map(filePath => clientServesPath(client, filePath)));
 			const clientChanges = changes
 				.map((change, index) => ({ change, filePath: documentPaths[index], served: served[index] }))

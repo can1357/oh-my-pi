@@ -461,10 +461,18 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 		// A real path may contain glob characters (e.g. Next.js `app/[slug]/page.tsx`).
 		const candidatePath = file && file !== "*" ? resolveToCwd(file, this.session.cwd) : undefined;
 		const targetPath =
-			file && candidatePath && (!hasGlobPattern(file) || fs.existsSync(candidatePath)) ? candidatePath : undefined;
+			file &&
+			candidatePath &&
+			(!hasGlobPattern(file) ||
+				(await fs.promises.access(candidatePath).then(
+					() => true,
+					() => false,
+				)))
+				? candidatePath
+				: undefined;
 		let workspaceRoot: string;
 		try {
-			workspaceRoot = resolveLspRoot(this.session.cwd, targetPath, sourcePolicy);
+			workspaceRoot = await resolveLspRoot(this.session.cwd, targetPath, sourcePolicy);
 		} catch (error) {
 			if (!(error instanceof UnsafeLspRootError)) throw error;
 			// Independent linters do not initialize or index an LSP workspace.
