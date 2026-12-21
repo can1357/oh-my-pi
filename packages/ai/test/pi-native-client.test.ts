@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, mock } from "bun:test";
+import { setImmediate } from "node:timers/promises";
 import type { BodyInit } from "bun";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { streamPiNative } from "@oh-my-pi/pi-ai/providers/pi-native-client";
@@ -7,7 +8,6 @@ import { streamSimple } from "@oh-my-pi/pi-ai/stream";
 import type {
 	AssistantMessage,
 	AssistantMessageEvent,
-	AssistantMessageEventStream,
 	Context,
 	FetchImpl,
 	Model,
@@ -15,8 +15,11 @@ import type {
 	OptionsForApi,
 	ProviderResponseMetadata,
 } from "@oh-my-pi/pi-ai/types";
+import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { streamOf } from "./helpers/tai7";
+import { sseResponse } from "./helpers/tai12";
 
 function sseEventBytes(event: AssistantMessageEvent): Uint8Array {
 	return new TextEncoder().encode(`data: ${JSON.stringify(event)}\n\n`);
@@ -196,8 +199,10 @@ describe("streamPiNative request shape", () => {
 			modelId: "anthropic/claude-sonnet-4-5",
 			context: baseContext,
 			stream: true,
+			compactTextDeltas: true,
 			options: { temperature: 0.7 },
 		});
+		expect(body()).not.toHaveProperty("compactDeltas");
 	});
 
 	it("omits unsupported OpenAI sampling overrides from the gateway envelope", async () => {
@@ -421,5 +426,175 @@ describe("streamPiNative event flow", () => {
 		const result = await stream.result();
 		expect(signal?.aborted).toBe(true);
 		expect(result.stopReason).toBe("aborted");
+	});
+});
+
+describe("pi-native delta round trips", () => {
+	async function queuedBlocks(source: AssistantMessageEventStream, compactTextDeltas: boolean) {
+		const body = encodeStream(source, undefined, undefined, undefined, { compactTextDeltas });
+		const stream = native(async () => sse(body));
+		await stream.result();
+		const blocks = [];
+		for await (const event of stream) {
+			if ("delta" in event) blocks.push(event.partial.content[event.contentIndex]);
+		}
+		return blocks;
+	}
+
+	for (const compact of [false, true]) {
+		it.each(["same step", "one microtask", "three microtasks", "macrotask"])(
+			`does not duplicate live text or thinking after %s (compact: ${compact})`,
+			async gap => {
+				const source = new AssistantMessageEventStream();
+				const result = queuedBlocks(source, compact);
+				const text = { type: "text" as const, text: "" };
+				const thought = { type: "thinking" as const, thinking: "" };
+				const partial = baseAssistant({ content: [text, thought] });
+				source.push({ type: "start", partial });
+				source.push({ type: "text_start", contentIndex: 0, partial });
+				if (gap === "one microtask") await Promise.resolve();
+				if (gap === "three microtasks") {
+					await Promise.resolve();
+					await Promise.resolve();
+					await Promise.resolve();
+				}
+				if (gap === "macrotask") await setImmediate();
+				text.text += "hello";
+				source.push({ type: "text_delta", contentIndex: 0, delta: "hello", partial });
+				source.push({ type: "thinking_start", contentIndex: 1, partial });
+				thought.thinking += "plan";
+				source.push({ type: "thinking_delta", contentIndex: 1, delta: "plan", partial });
+				source.push({ type: "done", reason: "stop", message: partial });
+				expect(await result).toEqual([text, thought]);
+			},
+		);
+
+		it(`preserves interleaved arguments and raw custom input (compact: ${compact})`, async () => {
+			const call = (path: string) => ({ type: "toolCall" as const, id: "a", name: "read", arguments: { path } });
+			const patch = "*** Begin Patch\n*** Delete File: old.ts\n*** End Patch";
+			const custom = { type: "toolCall" as const, id: "b", name: "apply_patch", arguments: { input: patch } };
+			const first = call("src/");
+			const last = call("src/a.ts");
+			const empty = { ...custom, arguments: {} };
+			const message = baseAssistant({ content: [last, custom] });
+			const source = streamOf([
+				{
+					type: "toolcall_start",
+					contentIndex: 0,
+					partial: baseAssistant({ content: [{ ...first, arguments: {} }] }),
+				},
+				{
+					type: "toolcall_delta",
+					contentIndex: 0,
+					delta: '{"path":"src/',
+					partial: baseAssistant({ content: [first] }),
+				},
+				{ type: "toolcall_start", contentIndex: 1, partial: baseAssistant({ content: [first, empty] }) },
+				{
+					type: "toolcall_delta",
+					contentIndex: 0,
+					delta: 'a.ts"}',
+					partial: baseAssistant({ content: [last, empty] }),
+				},
+				{ type: "toolcall_delta", contentIndex: 1, delta: patch, partial: message },
+				{ type: "done", reason: "toolUse", message },
+			]);
+			expect(await queuedBlocks(source, compact)).toEqual([first, last, custom]);
+		});
+	}
+
+	it("rejects an unsolicited legacy tool delta instead of emitting an event with no partial", async () => {
+		const frame = { type: "toolcall_delta", contentIndex: 0, delta: "raw patch" };
+		const stream = native(async () => sse(`data: ${JSON.stringify(frame)}\n\ndata: [DONE]\n\n`));
+		await expect(collectEvents(stream)).rejects.toMatchObject({ kind: "envelope" });
+	});
+
+	it("preserves seeded text and mid-block rewrites, including the next delta after a correction", async () => {
+		const text = (value: string) => baseAssistant({ content: [{ type: "text", text: value }] });
+		const thought = (value: string) => baseAssistant({ content: [{ type: "thinking", thinking: value }] });
+		const source = streamOf([
+			{ type: "text_start", contentIndex: 0, partial: text("PRE:") },
+			{ type: "text_delta", contentIndex: 0, delta: "abc", partial: text("PRE:abc") },
+			{ type: "text_end", contentIndex: 0, content: "PRE:abc", partial: text("PRE:abc") },
+			{ type: "thinking_start", contentIndex: 0, partial: thought("") },
+			{ type: "thinking_delta", contentIndex: 0, delta: "old", partial: thought("old") },
+			{ type: "thinking_delta", contentIndex: 0, delta: "!", partial: thought("new!") },
+			{ type: "thinking_delta", contentIndex: 0, delta: "?", partial: thought("new!?") },
+			{ type: "done", reason: "stop", message: thought("new!?") },
+		]);
+		expect(await queuedBlocks(source, true)).toEqual([
+			{ type: "text", text: "PRE:abc" },
+			{ type: "thinking", thinking: "old" },
+			{ type: "thinking", thinking: "new!" },
+			{ type: "thinking", thinking: "new!?" },
+		]);
+	});
+
+	it("starts fresh when the provider reuses a content index", async () => {
+		const first = baseAssistant({ content: [{ type: "text", text: "first" }] });
+		const second = baseAssistant({ content: [{ type: "text", text: "second" }] });
+		const source = streamOf([
+			{ type: "text_start", contentIndex: 0, partial: first },
+			{ type: "text_delta", contentIndex: 0, delta: "first", partial: first },
+			{ type: "text_end", contentIndex: 0, content: "first", partial: first },
+			{ type: "text_start", contentIndex: 0, partial: second },
+			{ type: "text_delta", contentIndex: 0, delta: "second", partial: second },
+			{ type: "done", reason: "stop", message: second },
+		]);
+		expect(await queuedBlocks(source, true)).toEqual([first.content[0], second.content[0]]);
+	});
+
+	it("keeps queued deltas distinct across interleaved blocks even when full snapshots are ahead", async () => {
+		const partial = baseAssistant({
+			content: [
+				{ type: "thinking", thinking: "plan", thinkingSignature: "sig" },
+				{ type: "text", text: "haha" },
+			],
+		});
+		const source = streamOf([
+			{ type: "thinking_start", contentIndex: 0, partial },
+			{ type: "thinking_delta", contentIndex: 0, delta: "pl", partial },
+			{ type: "text_start", contentIndex: 1, partial },
+			{ type: "text_delta", contentIndex: 1, delta: "ha", partial },
+			{ type: "thinking_delta", contentIndex: 0, delta: "an", partial },
+			{ type: "text_delta", contentIndex: 1, delta: "ha", partial },
+			{ type: "done", reason: "stop", message: partial },
+		]);
+		expect(await queuedBlocks(source, true)).toEqual([
+			{ type: "thinking", thinking: "pl", thinkingSignature: "sig" },
+			{ type: "text", text: "ha" },
+			{ type: "thinking", thinking: "plan", thinkingSignature: "sig" },
+			{ type: "text", text: "haha" },
+		]);
+	});
+
+	it("preserves a Responses correction when another part appends to the same text block", async () => {
+		const model = { ...getBundledModel("openai", "gpt-4o-mini"), api: "openai-responses" as const };
+		const item = { type: "message", id: "msg", role: "assistant" };
+		const part = { output_index: 0, item_id: item.id, content_index: 0 };
+		const source = streamSimple(model, baseContext, {
+			...key,
+			fetch: async () =>
+				sseResponse([
+					{ type: "response.output_item.added", output_index: 0, item: { ...item, content: [] } },
+					{ type: "response.output_text.delta", ...part, delta: "old" },
+					{ type: "response.output_text.done", ...part, text: "new" },
+					{
+						type: "response.content_part.added",
+						...part,
+						content_index: 1,
+						part: { type: "output_text", text: "" },
+					},
+					{ type: "response.output_text.delta", ...part, content_index: 1, delta: "!" },
+					{
+						type: "response.output_item.done",
+						output_index: 0,
+						item: { ...item, content: [{ type: "output_text", text: "new!" }] },
+					},
+					{ type: "response.completed", response: { id: "resp", status: "completed" } },
+				]),
+		});
+		const blocks = await queuedBlocks(source, true);
+		expect(blocks.at(-1)).toMatchObject({ type: "text", text: "new!" });
 	});
 });

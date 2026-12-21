@@ -10,17 +10,14 @@
  * translations impose on first-class pi-ai fields (service tier, cache
  * markers, thinking budgets, tool-choice variants, …).
  *
- * The streaming wire is {@link AssistantMessageEvent} serialized verbatim and
- * SSE-framed. Same type pi-ai already produces internally; the client feeds
- * each parsed event straight into `AssistantMessageEventStream.push()` with
- * no translation. Including `partial: AssistantMessage` on every delta is
- * O(N²) in turn length on the wire — acceptable for the loopback / sidecar
- * topology this transport is designed for; provider latency dominates the
- * actual cost.
+ * SSE carries canonical {@link AssistantMessageEvent}s. Clients opting into
+ * `compactTextDeltas` rebuild append-only text and thinking from deltas rather
+ * than receiving the growing message on each chunk. Tool arguments and
+ * corrections are provider-owned and always travel in full.
  *
  * Endpoint contract:
  *   POST /v1/pi/stream
- *   body:    { modelId, context, options?, stream? }   // `stream` defaults to true
+ *   body:    { modelId, context, options?, stream?, compactTextDeltas? }   // `stream` defaults to true
  *   200 SSE: stream of `AssistantMessageEvent` (terminated by `data: [DONE]`),
  *            interleaved with `: keepalive` comment frames
  *   200 JSON (stream=false): { message: AssistantMessage }
@@ -30,13 +27,19 @@
 import { WIRE_OPTION_KEYS } from "../auth-gateway/caller-options";
 import type { AuthGatewayStreamControl } from "../auth-gateway/types";
 import * as AIError from "../error";
-import type { AssistantMessageEventStream, Context, SimpleStreamOptions } from "../types";
+import type { AssistantMessageEvent, AssistantMessageEventStream, Context, SimpleStreamOptions } from "../types";
 
 export interface PiNativeParsedRequest {
 	modelId: string;
 	context: Context;
 	options: SimpleStreamOptions;
 	stream: boolean;
+	compactTextDeltas?: boolean;
+}
+
+export interface PiNativeEncodeStreamOptions {
+	/** Omit `partial` on append-only text and thinking deltas. */
+	compactTextDeltas?: boolean;
 }
 
 // ---------------------------------------------------------------------------
@@ -108,6 +111,7 @@ export function parseRequest(body: unknown, _headers?: Headers): PiNativeParsedR
 		context: context as Context,
 		options,
 		stream,
+		...(obj.compactTextDeltas === true ? { compactTextDeltas: true } : {}),
 	};
 }
 // ---------------------------------------------------------------------------
@@ -124,24 +128,50 @@ const SSE_DONE = SSE_ENCODER.encode("data: [DONE]\n\n");
 const SSE_KEEPALIVE = SSE_ENCODER.encode(": keepalive\n\n");
 const STREAM_KEEPALIVE_INTERVAL_MS = 15_000;
 
-/**
- * Ship every {@link AssistantMessageEvent} verbatim, SSE-framed.
- *
- * No per-event re-shaping: the pi-native client is pi-ai itself, so the
- * canonical event type IS the wire type. Including the rolling
- * `partial: AssistantMessage` on every delta is quadratic in turn length
- * on the wire, but for the loopback / sidecar topology this transport
- * targets (containerized omp → host gateway, robomp slot → omp-auth-gateway
- * sidecar) the bandwidth cost is negligible compared to provider latency —
- * and the client gets to feed the events straight into its existing
- * `AssistantMessageEventStream.push()` plumbing with zero translation.
- */
+interface OpenBlock {
+	snapshot: string;
+	applied: number;
+}
+
+function serializeWireEvent(event: AssistantMessageEvent, open: Map<number, OpenBlock> | undefined): string {
+	if (open) {
+		switch (event.type) {
+			case "text_start":
+			case "thinking_start":
+				open.set(event.contentIndex, { snapshot: "", applied: 0 });
+				break;
+			case "text_end":
+			case "thinking_end":
+				open.delete(event.contentIndex);
+				break;
+			case "text_delta":
+			case "thinking_delta": {
+				const index = event.contentIndex;
+				const state = open.get(index);
+				if (!state) break;
+				const block = event.partial.content[index];
+				const value = block?.type === "text" ? block.text : block?.type === "thinking" ? block.thinking : undefined;
+				if (!value?.startsWith(state.snapshot) || !value.startsWith(event.delta, state.applied)) {
+					open.delete(index);
+					break;
+				}
+				state.snapshot = value;
+				state.applied += event.delta.length;
+				return JSON.stringify({ type: event.type, contentIndex: index, delta: event.delta });
+			}
+		}
+	}
+	return JSON.stringify(event);
+}
+
 export function encodeStream(
 	events: AssistantMessageEventStream,
 	_requestedModelId?: string,
 	_options?: SimpleStreamOptions,
 	control?: AuthGatewayStreamControl,
+	wireOptions?: PiNativeEncodeStreamOptions,
 ): ReadableStream<Uint8Array> {
+	const open = wireOptions?.compactTextDeltas === true ? new Map<number, OpenBlock>() : undefined;
 	let cancelled = control?.signal?.aborted === true;
 	let keepaliveTimer: NodeJS.Timeout | undefined;
 	const stopKeepalive = () => {
@@ -177,7 +207,7 @@ export function encodeStream(
 				}, STREAM_KEEPALIVE_INTERVAL_MS);
 				for await (const event of events) {
 					if (cancelled) return;
-					controller.enqueue(SSE_ENCODER.encode(`data: ${JSON.stringify(event)}\n\n`));
+					controller.enqueue(SSE_ENCODER.encode(`data: ${serializeWireEvent(event, open)}\n\n`));
 					if (event.type === "done" || event.type === "error") break;
 				}
 				if (!cancelled) {

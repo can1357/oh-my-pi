@@ -21,6 +21,7 @@ import { WIRE_OPTION_KEYS } from "../auth-gateway/caller-options";
 import * as AIError from "../error";
 import type {
 	Api,
+	AssistantMessage,
 	AssistantMessageEvent,
 	AssistantMessageEventStream as AssistantMessageEventStreamType,
 	Context,
@@ -144,8 +145,8 @@ function buildHeaders(model: Model<Api>, apiKey: string | undefined): Record<str
 /**
  * Stream a turn through an `omp auth-gateway` over the pi-native protocol.
  *
- * The returned {@link AssistantMessageEventStream} receives each parsed
- * `AssistantMessageEvent` verbatim from the gateway; the terminal `done` /
+ * The returned {@link AssistantMessageEventStream} receives canonical
+ * events, expanding compact deltas when supported. The terminal `done` /
  * `error` event resolves `.result()` automatically via the base class's
  * completion check. Non-streaming consumers just call `.result()` and pay
  * for SSE framing they don't use — that overhead is dominated by provider
@@ -194,6 +195,7 @@ export function streamPiNative<TApi extends Api>(
 				context,
 				options: buildWireOptions(options),
 				stream: true,
+				compactTextDeltas: true,
 			});
 
 			const idleTimeoutMs = options?.streamIdleTimeoutMs ?? getStreamIdleTimeoutMs();
@@ -252,8 +254,11 @@ export function streamPiNative<TApi extends Api>(
 				isProgressItem: isPiNativeProgressEvent,
 			});
 			let sawTerminal = false;
+			const streamedText: string[] = [];
+			let currentPartial: AssistantMessage | undefined;
 			for await (const frame of watchedSource) {
-				const event = isGatewayFailureFrame(frame) ? gatewayFailureEvent(model as Model<Api>, frame) : frame;
+				const event = materializeWireEvent(model as Model<Api>, frame, currentPartial, streamedText);
+				if ("partial" in event) currentPartial = event.partial;
 				if (event.type === "done" || event.type === "error") sawTerminal = true;
 				stream.push(event);
 				// `stream.push` resolves `.result()` on `done`/`error`; subsequent
@@ -305,11 +310,61 @@ interface GatewayFailureFrame {
 	error?: undefined;
 }
 
+type CompactDeltaFrame =
+	| { type: "text_delta"; contentIndex: number; delta: string; partial?: undefined }
+	| { type: "thinking_delta"; contentIndex: number; delta: string; partial?: undefined };
+
 /** Frames a gateway can put on the `/v1/pi/stream` wire. */
-type PiNativeWireEvent = AssistantMessageEvent | GatewayFailureFrame;
+type PiNativeWireEvent = AssistantMessageEvent | CompactDeltaFrame | GatewayFailureFrame;
 
 function isGatewayFailureFrame(frame: PiNativeWireEvent): frame is GatewayFailureFrame {
 	return frame.type === "error" && frame.error === undefined;
+}
+
+function materializeWireEvent(
+	model: Model<Api>,
+	frame: PiNativeWireEvent,
+	currentPartial: AssistantMessage | undefined,
+	streamedText: string[],
+): AssistantMessageEvent {
+	if (isGatewayFailureFrame(frame)) return gatewayFailureEvent(model, frame);
+	switch (frame.type) {
+		case "toolcall_delta":
+			if (!frame.partial) {
+				throw new AIError.ProviderResponseError("pi-native toolcall_delta missing provider arguments", {
+					provider: model.provider,
+					kind: "envelope",
+				});
+			}
+			return frame;
+		case "text_start":
+		case "thinking_start":
+		case "text_end":
+		case "thinking_end":
+			streamedText[frame.contentIndex] = "";
+			return frame;
+		case "text_delta":
+		case "thinking_delta":
+			if (frame.partial !== undefined) return frame;
+			break;
+		default:
+			return frame;
+	}
+
+	// A live snapshot can already include later deltas: https://github.com/can1357/oh-my-pi/pull/23803#discussion_r5005189677
+	const index = frame.contentIndex;
+	const value = (streamedText[index] ?? "") + frame.delta;
+	streamedText[index] = value;
+	const partial = currentPartial ?? createInitialAssistantMessage(model.api, model.provider, model.id);
+	const content = partial.content.slice();
+	const block = content[index];
+	if (frame.type === "text_delta") {
+		content[index] = block?.type === "text" ? { ...block, text: value } : { type: "text", text: value };
+	} else {
+		content[index] =
+			block?.type === "thinking" ? { ...block, thinking: value } : { type: "thinking", thinking: value };
+	}
+	return { ...frame, partial: { ...partial, content } };
 }
 
 /** Canonical `error` event for a {@link GatewayFailureFrame}, attributed to the requested model. */

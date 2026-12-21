@@ -77,7 +77,8 @@ Accept: text/event-stream
     "tools": []
   },
   "options": {},
-  "stream": true
+  "stream": true,
+  "compactTextDeltas": true
 }
 ```
 
@@ -130,13 +131,14 @@ rather than trying to serialize the client's `providerSessionState` map.
 
 ## Streaming response
 
-Each canonical `AssistantMessageEvent` is JSON-serialized without reshaping
-and SSE-framed:
+The gateway sends JSON `AssistantMessageEvent` frames over SSE. By default
+each frame is a complete event. Only `compactTextDeltas: true` lets the
+gateway omit `partial` from append-only text and thinking deltas:
 
 ```text
 data: {"type":"start",...}
 
-data: {"type":"text_delta",...}
+data: {"type":"text_delta","contentIndex":0,"delta":"hello"}
 
 data: {"type":"done","reason":"stop","message":{...}}
 
@@ -149,9 +151,15 @@ The server stops after a canonical `done` or `error` event and then writes
 `{"type":"error","reason":"error","errorMessage":"..."}` followed by `[DONE]`.
 Cancelling the HTTP body propagates cancellation to the gateway request.
 
-The client parses every event and pushes it verbatim into
-`AssistantMessageEventStream`; there is no partial-content reconstruction or
-tool conversion. A caller abort cancels the response body. First-event and
+The client builds each open block's text from its own deltas, starting at
+`text_start` or `thinking_start`. A full snapshot can already include queued
+deltas, so it is not an append position. Tool deltas always include the
+provider's arguments, even for raw custom input. If a block's text no longer
+matches the streamed prefix, the rest of that block travels in full. Clients
+and gateways that only know the older `compactDeltas` flag exchange full
+events with this version.
+
+A caller abort cancels the response body. First-event and
 idle watchdogs use request options when supplied, otherwise the standard
 `PI_STREAM_FIRST_EVENT_TIMEOUT_MS` / `PI_STREAM_IDLE_TIMEOUT_MS` policy.
 The initial `start` event is not considered progress for the idle watchdog.

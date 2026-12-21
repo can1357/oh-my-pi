@@ -21,6 +21,7 @@ import {
 	readSse,
 	startGateway,
 	startMockGateway,
+	streamOf,
 	usage,
 } from "./helpers/tai7";
 
@@ -298,13 +299,46 @@ describe("pi-native gateway route", () => {
 });
 
 describe("pi-native encodeStream", () => {
-	it("ships every AssistantMessageEvent verbatim, terminated by [DONE]", async () => {
-		// The client feeds parsed events straight into its own event stream, so
-		// the wire IS the canonical event type: no partial-stripping or re-shaping.
+	it("ships every AssistantMessageEvent verbatim by default, terminated by [DONE]", async () => {
 		const events = eventsFor(
 			assistant([{ type: "text", text: "hi" }], { usage: usage({ input: 4, output: 2, totalTokens: 6 }) }),
 		);
 		expect(await wire(replay(events, assistant()))).toEqual([...JSON.parse(JSON.stringify(events)), "[DONE]"]);
+	});
+
+	it("compacts only text and thinking deltas, keeping provider tool arguments and boundaries", async () => {
+		const events = eventsFor(
+			assistant([
+				{ type: "thinking", thinking: "plan", thinkingSignature: "sig-1" },
+				{ type: "text", text: "hello" },
+				{ type: "toolCall", id: "c1", name: "read", arguments: { path: "a.ts" } },
+			]),
+		);
+		const body = encodeStream(streamOf(events), undefined, undefined, undefined, { compactTextDeltas: true });
+		const frames = (await readSse(body)).map(frame => (frame.raw === "[DONE]" ? "[DONE]" : frame.data));
+		expect(frames).toEqual([
+			...events.map(event => {
+				if (event.type === "thinking_delta" || event.type === "text_delta") {
+					return { type: event.type, contentIndex: event.contentIndex, delta: event.delta };
+				}
+				return event;
+			}),
+			"[DONE]",
+		]);
+	});
+
+	it("enables compact streaming on the gateway route only for an explicit opt-in", async () => {
+		await using gw = await startMockGateway({ provider: "openrouter", id: "pi-native-compact" });
+		for (const flags of [{}, { compactDeltas: true }, { compactTextDeltas: "true" }, { compactTextDeltas: true }]) {
+			gw.mock.push({ content: ["ok"] });
+			const response = await gw.post("/v1/pi/stream", { modelId: "pi-native-compact", context, ...flags });
+			expect(response.status).toBe(200);
+			const frames = await readSse(response.body!);
+			const delta = frames.find(frame => frame.data.type === "text_delta")?.data;
+			expect(delta).toMatchObject({ type: "text_delta", delta: "ok" });
+			if (flags.compactTextDeltas === true) expect(delta).not.toHaveProperty("partial");
+			else expect(delta).toMatchObject({ partial: { content: [{ type: "text", text: "ok" }] } });
+		}
 	});
 
 	it.each([

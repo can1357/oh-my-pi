@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Pi-native clients and gateways can opt into `compactTextDeltas` to reduce bandwidth for long replies and reasoning. Tool arguments still travel in full.
+
 ### Fixed
 
 - Fixed SubQ encrypted reasoning traces showing as thinking text or stored twice when a trace is repeated on two reasoning fields (mirrors ahead or behind) or the host streams cumulative snapshots. A reasoning run counts as a trace only when its whole text is one, as in SubQ's own SDK. Long traces now stream in linear time, and only the first trace of a turn is replayed, because SubQ ignores two traces joined in one field; on a turn with both a trace and plain reasoning, the trace wins the reasoning field ([#23704](https://github.com/can1357/oh-my-pi/pull/23704) by [@RONNCC](https://github.com/RONNCC)).
