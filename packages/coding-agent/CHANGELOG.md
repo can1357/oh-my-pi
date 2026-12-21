@@ -36,16 +36,19 @@
 - Enabling an MCP server now respects disabled project MCP configuration: it neither loads project server definitions nor sends the project’s Exa key ([#23768](https://github.com/can1357/oh-my-pi/pull/23768) by [@eggpeat](https://github.com/eggpeat)).
 - Configured Exa MCP servers now stay connected when native Exa is disabled or when `web_search` cannot use Exa because `providers.webKeyless` is off and no Exa key is configured ([#23768](https://github.com/can1357/oh-my-pi/pull/23768) by [@eggpeat](https://github.com/eggpeat)).
 - Resuming an idle chat no longer incurs duplicate prompt-cache charges when an MCP server connects during the first request.
+- Fixed thinking titles appearing cut off or unmarked when secret obfuscation is enabled; each title now arrives whole with secrets masked
+- Tern shows the live `Thinking…` row with Hide Thinking Blocks on, without showing reasoning text or leaving a row in history ([#23830](https://github.com/can1357/oh-my-pi/issues/23830)).
+- In Tern, a `/btw` question asked after a mid-turn aside now appears below it instead of above
+### Fixed
+
+- The daemon client waits up to 2 seconds for one dial attempt instead of 250 ms. A loaded host no longer makes a probe or an attach report the daemon as lost. The budget also applies to the startup spawn loop and daemon handoffs, while immediate connection errors are unchanged ([#23054](https://github.com/can1357/oh-my-pi/pull/23054) by [@nick-maderight](https://github.com/nick-maderight)).
+- The browser relay keeps a PDF it saved for the tab's next `tab.waitForDownload()` when Chrome reattaches the tab before the save ends. The save no longer goes to a connection that does not take downloads ([#23054](https://github.com/can1357/oh-my-pi/pull/23054) by [@nick-maderight](https://github.com/nick-maderight)).
 
 ## [19.8.8] - 2026-12-21
 
 ### Fixed
 
 - Models that cannot turn thinking off no longer offer Off as a thinking level; choosing it applies their lowest effort
-### Fixed
-
-- The daemon client waits up to 2 seconds for one dial attempt instead of 250 ms. A loaded host no longer makes a probe or an attach report the daemon as lost. The budget also applies to the startup spawn loop and daemon handoffs, while immediate connection errors are unchanged ([#23054](https://github.com/can1357/oh-my-pi/pull/23054) by [@nick-maderight](https://github.com/nick-maderight)).
-- The browser relay keeps a PDF it saved for the tab's next `tab.waitForDownload()` when Chrome reattaches the tab before the save ends. The save no longer goes to a connection that does not take downloads ([#23054](https://github.com/can1357/oh-my-pi/pull/23054) by [@nick-maderight](https://github.com/nick-maderight)).
 
 ## [19.8.7] - 2026-12-21
 
