@@ -4,7 +4,7 @@
 
 ### Added
 
-- Pi-native clients and gateways can opt into `compactTextDeltas` to reduce bandwidth for long replies and reasoning. Tool arguments still travel in full ([#23820](https://github.com/can1357/oh-my-pi/pull/23820) by [@joshrzemien](https://github.com/joshrzemien)).
+- The built-in pi-native client now automatically requests compact text and thinking deltas to reduce bandwidth. Raw HTTP callers can opt in with `compactTextDeltas: true`. Tool arguments still travel in full ([#23820](https://github.com/can1357/oh-my-pi/pull/23820) by [@joshrzemien](https://github.com/joshrzemien)).
 
 ### Fixed
 

@@ -131,9 +131,10 @@ rather than trying to serialize the client's `providerSessionState` map.
 
 ## Streaming response
 
-The gateway sends JSON `AssistantMessageEvent` frames over SSE. By default
-each frame is a complete event. Only `compactTextDeltas: true` lets the
-gateway omit `partial` from append-only text and thinking deltas:
+The gateway sends JSON `AssistantMessageEvent` frames over SSE. The built-in
+pi-native client sends `compactTextDeltas: true` automatically. Raw HTTP
+callers receive complete events unless they set the same flag. With the flag
+set, the gateway can omit `partial` from append-only text and thinking deltas:
 
 ```text
 data: {"type":"start",...}
