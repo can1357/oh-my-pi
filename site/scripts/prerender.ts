@@ -61,6 +61,8 @@ function fill(head: string, body: string): string {
 
 const routes = server.siteRoutes();
 const emitted: string[] = [];
+/** Prerendered docs-route markup, reused for the search index (anchors + section text). */
+const docsHtml = new Map<string, string>();
 for (const url of routes) {
 	const { html, head } = await server.renderRoute(url);
 	if (!head.includes("<title>") || !head.includes('rel="canonical"')) {
@@ -72,6 +74,7 @@ for (const url of routes) {
 	await mkdir(dirname(out), { recursive: true });
 	await writeFile(out, fill(head, html));
 	emitted.push(url);
+	if (url === "/docs" || url.startsWith("/docs/")) docsHtml.set(url, html);
 }
 
 /* Unknown paths (including /docs/<typo>) serve 404.html with status 404. The
@@ -125,6 +128,46 @@ for (const page of server.docsPages()) {
 }
 await writeFile(join(DIST, "llms.txt"), `${llms.join("\n")}\n`);
 await writeFile(join(DIST, "llms-full.txt"), llmsFull.join("\n---\n\n"));
+
+/* Docs search index: one JSON file the palette fetches on first open. Sections
+   are cut at the h2/h3 anchors the rehype headingIds plugin emitted into the
+   same prerendered markup, so every result deep-links to the exact heading. */
+/** Prerendered markup with tags stripped; entity decode covers the head-adjacent set. */
+function htmlToText(fragment: string): string {
+	return fragment
+		.replace(/<(script|style)\b[\s\S]*?<\/\1>/g, " ")
+		.replace(/<[^>]+>/g, " ")
+		.replaceAll("&amp;", "&")
+		.replaceAll("&lt;", "<")
+		.replaceAll("&gt;", ">")
+		.replaceAll("&quot;", '"')
+		.replaceAll("&#39;", "'")
+		.replace(/\s+/g, " ")
+		.trim();
+}
+
+type SearchRecord = { p: string; g: string; t: string; h?: string; a?: string; x?: string };
+
+const searchIndex: SearchRecord[] = [];
+for (const page of server.docsPages()) {
+	const html = docsHtml.get(`/docs${page.path && `/${page.path}`}`);
+	if (!html) throw new Error(`no prerendered markup for /docs${page.path && `/${page.path}`}`);
+	/* page-level record keeps the lede so title matches rank first */
+	searchIndex.push({ p: page.path, g: page.group, t: page.title, x: page.lede });
+	const headings: Array<{ start: number; end: number; heading: string; anchor: string }> = [];
+	const headingRe = /<h[23]\b[^>]*\bid="([^"]+)"[^>]*>([\s\S]*?)<\/h[23]>/g;
+	for (let m = headingRe.exec(html); m; m = headingRe.exec(html)) {
+		headings.push({ start: m.index, end: m.index + m[0].length, heading: htmlToText(m[2]), anchor: m[1] });
+	}
+	headings.forEach((h, i) => {
+		const bodyEnd = i + 1 < headings.length ? headings[i + 1].start : html.length;
+		const text = htmlToText(html.slice(h.end, bodyEnd));
+		if (!text) return;
+		searchIndex.push({ p: page.path, g: page.group, t: page.title, h: h.heading, a: h.anchor, x: text });
+	});
+}
+await Bun.write(join(DIST, "docs-search.json"), `${JSON.stringify(searchIndex)}\n`);
+
 if (headerRules.length > MAX_HEADER_RULES) {
 	throw new Error(`_headers needs ${headerRules.length} rules; Cloudflare Pages honours ${MAX_HEADER_RULES}`);
 }
@@ -133,6 +176,6 @@ await writeFile(join(DIST, "_headers"), `${headerRules.join("\n\n")}\n`);
 await rm(join(ROOT, "dist-server"), { recursive: true, force: true });
 
 console.log(
-	`prerendered ${emitted.length} routes + 404.html + sitemap.xml (${urls.length} urls) + llms.txt, docs Markdown copies and _headers`,
+	`prerendered ${emitted.length} routes + 404.html + sitemap.xml (${urls.length} urls) + llms.txt, docs Markdown copies, docs-search.json (${searchIndex.length} records) and _headers`,
 );
 for (const url of emitted) console.log(`  ${url}`);
