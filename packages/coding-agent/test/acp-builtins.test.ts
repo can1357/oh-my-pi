@@ -63,6 +63,7 @@ function createRuntime() {
 		isStreaming: false,
 		sessionFile: undefined as string | undefined,
 		sessionId: "fake-session-id",
+		sessionName: undefined as string | undefined,
 		titleGenerationSignal: new AbortController().signal,
 		// A typed title passes through uncarded; a bare /rename has nothing to generate from.
 		renameTitle: async (title?: string) => title || null,
@@ -146,6 +147,7 @@ function createRuntime() {
 interface Fake {
 	session: {
 		isStreaming: boolean;
+		sessionName: string | undefined;
 		model: FakeModel | undefined;
 		_todoPhases: TodoPhase[];
 		exportToHtml(): Promise<string>;
@@ -187,10 +189,23 @@ const emptySnapshot = () => ({
 });
 
 /** Commands whose observable effect is their result and the text they print. */
-const outputCases: Array<{ cmd: string; failed?: boolean; out: Array<string | RegExp>; setup?: (t: Fake) => void }> = [
+const outputCases: Array<{
+	cmd: string;
+	failed?: boolean;
+	out: Array<string | RegExp>;
+	/** Substrings the output must not contain. */
+	absent?: string[];
+	setup?: (t: Fake) => void;
+}> = [
 	{
 		cmd: "/session info",
 		out: ["Session: fake-session-id", "Fast tier: off", "Slow mode: off", "Computer use: disabled"],
+		absent: ["Title:"],
+	},
+	{
+		cmd: "/session info",
+		out: ["Session: fake-session-id\nTitle: Release notes\nCWD: /tmp/project"],
+		setup: t => (t.session.sessionName = "Release notes"),
 	},
 	{ cmd: "/jobs", out: ["background jobs"] },
 	{ cmd: "/jobs", out: ["background jobs"], setup: t => (t.runtime.session.getAsyncJobSnapshot = emptySnapshot) },
@@ -275,11 +290,12 @@ describe("ACP builtin slash commands", () => {
 		initTheme();
 	});
 
-	it.each(outputCases)("$cmd prints $out", async ({ cmd, failed, out, setup }) => {
+	it.each(outputCases)("$cmd prints $out", async ({ cmd, failed, out, absent = [], setup }) => {
 		const t = createRuntime();
 		setup?.(t);
 		expect(await run(cmd, t.runtime)).toEqual(failed ? FAILED : CONSUMED);
 		for (const text of out) expect(t.output[0]).toMatch(text);
+		for (const text of absent) expect(t.output[0]).not.toContain(text);
 	});
 
 	// Unknown, legacy, and TUI-only commands fall through to the model.

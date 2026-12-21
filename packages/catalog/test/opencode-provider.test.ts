@@ -526,6 +526,24 @@ describe("OpenCode provider discovery", () => {
 		expect(models.find(model => model.id === "gpt-5.6-sol")?.kind).not.toBe("judge");
 	});
 
+	test("drops non-chat roster rows instead of offering them as chat models (#23523)", async () => {
+		const media = ["video", "image", "speech", "transcription", "embedding", "realtime"].map(type => ({
+			id: `${type}-row`,
+			name: `${type} row`,
+			type,
+		}));
+		for (const provider of ["opencode-zen", "opencode-go"] as const) {
+			const { byId } = await discover(provider, [
+				{ id: "gpt-5.6-sol", name: "GPT-5.6 Sol", type: "chat" },
+				{ id: "kimi-k3", name: "Kimi K3" },
+				...media,
+			]);
+			expect(media.filter(row => byId.has(row.id))).toEqual([]);
+			expect(byId.has("gpt-5.6-sol")).toBe(true);
+			expect(byId.has("kimi-k3")).toBe(true);
+		}
+	});
+
 	test("returns null from a failed Zen discovery instead of the jev seed alone", async () => {
 		const options = opencodeZenModelManagerOptions({
 			apiKey: "user_test",
