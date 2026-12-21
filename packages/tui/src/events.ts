@@ -91,6 +91,8 @@ export interface TextEdit {
 	readonly len: number;
 	/** The edit types a bracketed paste: content, not typing (no completion opens for it). */
 	readonly paste?: boolean;
+	/** The edit came from a terminal pointer click or drag (not keyboard or native/Tern host). */
+	readonly mouse?: boolean;
 }
 
 /**

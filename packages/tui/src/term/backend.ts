@@ -76,6 +76,7 @@ import {
 import { TranscriptSearch } from "./transcript-search";
 import { TranscriptPointer } from "./transcript-pointer";
 import { type WidgetContext, widgetContext, widgetFor } from "./widgets";
+import { recordPaintedField } from "./painters/editor";
 import "./painters";
 
 /** Tick of a block drawing smooth motion (a shimmer sweep), ms. */
@@ -274,6 +275,14 @@ interface Placed {
 	readonly top: number;
 	/** Viewport column of the block's first column. */
 	readonly left: number;
+}
+
+/** Active widget-owned pointer drag capture (e.g. editor drag-select). */
+interface PointerCapture {
+	readonly node: UiNode;
+	readonly item?: string;
+	readonly act?: string;
+	readonly onCancel?: () => void;
 }
 
 /**
@@ -564,6 +573,8 @@ export class TermBackend {
 	#index: TranscriptIndex | undefined;
 	#pointer: TranscriptPointer | undefined;
 	#pointerFocused = true;
+	/** Active widget-owned pointer drag capture (e.g. editor drag-select). */
+	#captured: PointerCapture | undefined;
 	/** Nonmodal sheets and toasts cover transcript cells even where they have no widget hit. */
 	readonly #pointerCovers: { top: number; bottom: number; left: number; right: number; firstHit: number }[] = [];
 	/** Indices of the unsettled `main` nodes, ascending (recomputed when `main` or a settle mark changes). */
@@ -645,6 +656,7 @@ export class TermBackend {
 	stop(): void {
 		if (!this.#running) return;
 		this.#running = false;
+		this.#cancelCapture();
 		this.#leavePointerWindow();
 		this.#closeSearch();
 		clearTimeout(this.#frame);
@@ -753,6 +765,7 @@ export class TermBackend {
 	openSearch(): boolean {
 		if (!this.#running || !this.#window || !this.#searchable()) return false;
 		if (!this.#search) {
+			this.#cancelCapture();
 			this.#pointer?.reset();
 			this.#search = new TranscriptSearch(this.#anchor, this.#surface.focused(), this.#env, field =>
 				this.#widgetContext([field]),
@@ -1104,7 +1117,10 @@ export class TermBackend {
 
 		// The shutdown flush writes the transcript inline: transient layers are no part of it.
 		const layer = flush ? [] : this.#surface.layer();
-		if (this.#hitLayer !== layer) this.#pointer?.blur();
+		if (this.#hitLayer !== layer) {
+			this.#pointer?.blur();
+			this.#cancelCapture();
+		}
 		this.#pointerCovers.length = 0;
 		this.#hitLayer = layer;
 		/** Draw a layer node over `rows` (centered, or at its `top`/`bottom` anchor). */
@@ -1152,7 +1168,7 @@ export class TermBackend {
 			for (const hit of block.hits ?? []) hits.push({ hit, top: 0, left: 0 });
 			// Sheets opened over a fullscreen layer (a help sheet over an app) draw on top of it.
 			for (const node of layer.slice(fullscreenAt + 1)) place(rows, node);
-			this.#hits = hits;
+			this.#setHits(hits);
 			// The normal screen stays as it was under the alternate one: the viewport keeps its place.
 			this.#nextPin = this.#pin;
 			return { viewport: [], cursor, fullscreen: rows };
@@ -1165,7 +1181,7 @@ export class TermBackend {
 			const session = this.#composeSession(width, height, hits, !modal);
 			cursor = session.cursor;
 			for (const node of layer) place(session.rows, node);
-			this.#hits = hits;
+			this.#setHits(hits);
 			// The normal screen stays as it was under the alternate one.
 			this.#nextPin = this.#pin;
 			return { viewport: [], cursor, fullscreen: session.rows };
@@ -1581,7 +1597,7 @@ export class TermBackend {
 
 		if (layer.length > 0) for (; free > 0; free--) viewport.push("");
 		for (const node of layer) place(viewport, node);
-		this.#hits = hits;
+		this.#setHits(hits);
 		return { ...(history ? { history } : {}), viewport, cursor };
 	}
 
@@ -1788,11 +1804,59 @@ export class TermBackend {
 		return [...this.#surface.layer(), ...this.#surface.dock(), ...this.#surface.main()];
 	}
 
-	#widgetContext(path: readonly UiNode[]): WidgetContext {
+	#widgetContext(path: readonly UiNode[], capturePointer?: (onCancel?: () => void) => void): WidgetContext {
 		return widgetContext(path, {
 			focus: next => this.#surface.focus(next),
 			pageRows: Math.max(1, this.#driver.rows - 2),
+			...(capturePointer ? { capturePointer } : {}),
+			now: this.#options.clock ?? (() => performance.now()),
 		});
+	}
+
+	#setHits(hits: { readonly hit: Hit; readonly top: number; readonly left: number }[]): void {
+		this.#hits = hits;
+		for (const entry of hits) {
+			if (entry.hit.field) recordPaintedField(entry.hit.node, entry.hit.field);
+		}
+		const captured = this.#captured;
+		if (
+			captured &&
+			!hits.some(
+				entry =>
+					entry.hit.node === captured.node && entry.hit.item === captured.item && entry.hit.act === captured.act,
+			)
+		) {
+			this.#cancelCapture();
+		}
+	}
+
+	#cancelCapture(): void {
+		const captured = this.#captured;
+		if (!captured) return;
+		this.#captured = undefined;
+		captured.onCancel?.();
+	}
+
+	/** Locate the active hit placement of a captured node in the latest frame (closest vertically if split across hits). */
+	#capturedPlacement(
+		captured: PointerCapture,
+		viewportRow: number,
+	): { readonly hit: Hit; readonly top: number; readonly left: number } | undefined {
+		let best: { readonly hit: Hit; readonly top: number; readonly left: number } | undefined;
+		let bestDistance = Number.POSITIVE_INFINITY;
+		for (const entry of this.#hits) {
+			if (entry.hit.node !== captured.node || entry.hit.item !== captured.item || entry.hit.act !== captured.act)
+				continue;
+			const start = entry.top + entry.hit.row;
+			const end = start + entry.hit.height - 1;
+			const distance = viewportRow < start ? start - viewportRow : viewportRow > end ? viewportRow - end : 0;
+			if (distance < bestDistance) {
+				bestDistance = distance;
+				best = entry;
+				if (distance === 0) break;
+			}
+		}
+		return best;
 	}
 
 	/** Route `event` as if the terminal sent it (no interception). */
@@ -1805,8 +1869,11 @@ export class TermBackend {
 		if (event.type === "focus") {
 			// A focus-in can arrive over a page or during a live screen-mode switch.
 			this.#pointerFocused = event.focused;
-			if (!event.focused && this.#window) this.clearHover();
+			if (!event.focused) {
+				this.clearHover();
+			}
 		} else if (event.type === "mouse" && this.#window && !this.#acceptsMouse(event.mouse)) return;
+		if ((event.type === "key" && event.key.kind !== "release") || event.type === "paste") this.#cancelCapture();
 		if (!this.#searchInput(event) && !(intercept && this.#options.intercept?.(event))) this.#onInput(event);
 	}
 
@@ -1846,7 +1913,10 @@ export class TermBackend {
 	#onKey(key: KeyEvent): void {
 		const focused = this.#surface.focused();
 		const path = focused ? pathTo(this.#regions(), focused) : [];
-		if (bubbleKey(path, key)) return;
+		if (bubbleKey(path, key)) {
+			if (focused && key.kind !== "release") widgetFor(focused)?.onKeyHandled?.(focused, key);
+			return;
+		}
 		if (focused && path.length > 0) {
 			const widget = widgetFor(focused);
 			if (widget?.key?.(focused, key, this.#widgetContext(path))) return;
@@ -1874,8 +1944,49 @@ export class TermBackend {
 					viewportRow >= rect.top && viewportRow < rect.bottom && mouse.col >= rect.left && mouse.col < rect.right,
 			);
 		const firstHit = cover ? cover.firstHit : 0;
+		const captured = this.#captured;
+		if (captured) {
+			if (mouse.action === "press" && !mouse.button.startsWith("wheel-")) {
+				this.#cancelCapture();
+			} else if (mouse.action === "move" && mouse.button === "none") {
+				this.#cancelCapture();
+			} else if (mouse.action === "drag" || mouse.action === "release") {
+				if (mouse.button !== "left" && mouse.button !== "none") {
+					this.#cancelCapture();
+					if (mouse.action === "release") this.#trackHover(viewportRow, mouse.col, firstHit);
+					return;
+				}
+				const path = pathTo(this.#regions(), captured.node);
+				const placement = path.length > 0 ? this.#capturedPlacement(captured, viewportRow) : undefined;
+				if (!placement) {
+					this.#cancelCapture();
+					if (mouse.action === "release") this.#trackHover(viewportRow, mouse.col, firstHit);
+					return;
+				}
+				const row = viewportRow - placement.top - placement.hit.row;
+				const col = mouse.col - placement.left - placement.hit.col;
+				if (mouse.action === "release") this.#captured = undefined;
+				const handled =
+					widgetFor(captured.node)?.mouse?.(
+						captured.node,
+						mouse,
+						{ row, col },
+						this.#widgetContext(path),
+						placement.hit,
+					) ?? false;
+				if (!handled) {
+					if (mouse.action === "release") captured.onCancel?.();
+					else this.#cancelCapture();
+				}
+				if (mouse.action === "release" || !this.#captured) {
+					this.#trackHover(viewportRow, mouse.col, firstHit);
+				}
+				return;
+			}
+		}
 		// Unfocused, only wheel reports reach here and no motion follows, so a hover they set would stick.
-		if (this.#pointerFocused || !this.#window) this.#trackHover(viewportRow, mouse.col, firstHit);
+		if (!this.#captured && (this.#pointerFocused || !this.#window))
+			this.#trackHover(viewportRow, mouse.col, firstHit);
 		for (let i = this.#hits.length - 1; i >= firstHit; i--) {
 			const { hit, top, left } = this.#hits[i]!;
 			const row = viewportRow - top - hit.row;
@@ -1884,7 +1995,18 @@ export class TermBackend {
 			const path = pathTo(this.#regions(), hit.node);
 			if (path.length === 0) continue;
 			const widget = widgetFor(hit.node);
-			if (widget?.mouse?.(hit.node, mouse, { row, col }, this.#widgetContext(path), hit)) {
+			const capture =
+				mouse.action === "press" && mouse.button === "left"
+					? (onCancel?: () => void) => {
+							this.#captured = {
+								node: hit.node,
+								...(hit.item === undefined ? {} : { item: hit.item }),
+								...(hit.act === undefined ? {} : { act: hit.act }),
+								...(onCancel ? { onCancel } : {}),
+							};
+						}
+					: undefined;
+			if (widget?.mouse?.(hit.node, mouse, { row, col }, this.#widgetContext(path, capture), hit)) {
 				if (mouse.action === "press" && mouse.button === "left") pointer?.reset();
 				return;
 			}
@@ -1921,13 +2043,19 @@ export class TermBackend {
 		}
 		const current = this.#hover.peek();
 		if (current?.node === next?.node && current?.item === next?.item && current?.act === next?.act) return;
+		if (current && current.node !== next?.node) widgetFor(current.node)?.leave?.(current.node);
 		this.#hover.set(next);
 	}
 
 	/** Forget the hit under the pointer (pointer tracking went off: no report would ever clear it). */
 	clearHover(): void {
+		this.#cancelCapture();
 		if (this.#pointer?.blur()) this.requestRender();
-		if (this.#hover.peek() !== null) this.#hover.set(null);
+		const current = this.#hover.peek();
+		if (current !== null) {
+			widgetFor(current.node)?.leave?.(current.node);
+			this.#hover.set(null);
+		}
 	}
 
 	/** The paint environment (for previews rendering through the same caches). */

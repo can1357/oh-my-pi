@@ -8,7 +8,7 @@
  * Purely visual state the protocol leaves to the terminal (a list's scroll
  * offset, an editor's preferred column) lives in {@link WidgetContext.state}.
  */
-import { bubbleEvent, keypathOf } from "../dispatch";
+import { bubbleEvent, handlesEvent, keypathOf } from "../dispatch";
 import type { MouseEvent } from "../driver/contract";
 import type { KeyEvent, PasteEvent, UiEvent } from "../events";
 import type { UiKind, UiNode } from "../node";
@@ -19,6 +19,8 @@ import { byRole, type Cell, type Hit } from "./paint";
 export interface WidgetContext {
 	/** Deliver a UI event from `node` (bubbles to the nearest handler, like a Tern event). */
 	emit(event: UiEvent): void;
+	/** Whether any node on the bubble path handles `type` (specific handler or `onEvent`). */
+	handles?(type: UiEvent["type"]): boolean;
 	/** Per-node visual state the terminal owns (scroll offsets, preferred columns); `init` runs once per node. */
 	state<T>(name: string, init: () => T): Signal<T>;
 	/** The node's keypath in its region (what events carry as `key`). */
@@ -27,15 +29,28 @@ export interface WidgetContext {
 	focus(node: UiNode | null): void;
 	/** Rows of the screen the widget can use for paging. */
 	readonly pageRows: number;
+	/**
+	 * Keep delivering drag and release mouse reports to this node until release, a new press,
+	 * focus loss, or layer change, even if the pointer leaves its hit rectangle.
+	 */
+	capturePointer?(onCancel?: () => void): void;
+	/** Terminal clock in ms (scripted in tests), for multi-click timing. */
+	now?(): number;
+	/** Whether `node` or an ancestor handles `edit` events (absent: assume handled). */
+	readonly handlesEdit?: boolean;
 }
 
 /** A focusable kind's input behaviour. Each returns true when it consumed the input. */
 export interface Widget {
 	key?(node: UiNode, key: KeyEvent, cx: WidgetContext): boolean;
+	/** Called after a non-release key event was consumed by an `onKey` handler while `node` was focused. */
+	onKeyHandled?(node: UiNode, key: KeyEvent): void;
 	paste?(node: UiNode, paste: PasteEvent, cx: WidgetContext): boolean;
 	/** A mouse event inside the node's block, in block coordinates. */
 	/** `at` is relative to the hit rect; `hit` names the item (tab, row, option) under the pointer. */
 	mouse?(node: UiNode, mouse: MouseEvent, at: Cell, cx: WidgetContext, hit: Hit): boolean;
+	/** Called when the pointer leaves `node`'s hits (moves elsewhere or terminal loses focus). */
+	leave?(node: UiNode): void;
 }
 
 const widgets = new Map<UiKind, Widget>();
@@ -92,16 +107,25 @@ export function nodeState<T>(node: UiNode, name: string, init: () => T): Signal<
  */
 export function widgetContext(
 	path: readonly UiNode[],
-	host: { focus(node: UiNode | null): void; readonly pageRows: number },
+	host: {
+		focus(node: UiNode | null): void;
+		readonly pageRows: number;
+		capturePointer?(onCancel?: () => void): void;
+		now?(): number;
+	},
 ): WidgetContext {
 	const node = path[path.length - 1]!;
 	return {
 		emit: event => {
 			bubbleEvent(path, event);
 		},
+		handles: type => handlesEvent(path, type),
 		state: (name, init) => nodeState(node, name, init),
 		keypath: keypathOf(path),
 		focus: next => host.focus(next),
 		pageRows: host.pageRows,
+		...(host.capturePointer ? { capturePointer: host.capturePointer } : {}),
+		...(host.now ? { now: host.now } : {}),
+		handlesEdit: path.some(entry => Boolean(entry.handlers.onEdit || entry.handlers.onEvent)),
 	};
 }
