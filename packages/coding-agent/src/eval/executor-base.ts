@@ -196,6 +196,7 @@ export interface GenericKernel<TEnv> {
 		cancelled: boolean;
 		timedOut: boolean;
 		kernelKilled?: boolean;
+		requestWritten?: boolean;
 		stdinRequested?: boolean;
 	}>;
 }
@@ -661,7 +662,9 @@ export async function executeWithKernelBase<
 					? undefined
 					: abortShield.abortRequested
 						? "interrupted; kernel killed, state gone"
-						: "kernel died mid-cell; completion uncertain, not replayed";
+						: result.requestWritten === false
+							? "kernel died before cell ran; state gone"
+							: "kernel died mid-cell; completion uncertain, not replayed";
 			return kernelResultFromDump(await sink.dump(annotation), displayOutputs, {
 				exitCode: undefined,
 				cancelled: true,

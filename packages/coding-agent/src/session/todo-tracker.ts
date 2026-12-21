@@ -118,6 +118,7 @@ export class TodoTracker {
 	#reminderAwaitingProgress = false;
 	#mutationsSinceLastTouch = 0;
 	#midRunNudgeCount = 0;
+	#goalPaused = false;
 
 	constructor(host: TodoTrackerHost) {
 		this.#host = host;
@@ -154,6 +155,16 @@ export class TodoTracker {
 		this.#reminderAwaitingProgress = false;
 		this.#mutationsSinceLastTouch = 0;
 		this.#midRunNudgeCount = 0;
+		this.#goalPaused = false;
+	}
+
+	/**
+	 * Records the goal entering or leaving `paused`. A pause stops continuation while the agent is
+	 * blocked on the user, so stop-time reminders stay silent until a resume or the next prompt's
+	 * {@link resetCycle}; a goal left parked across prompts does not silence ordinary work.
+	 */
+	setGoalPaused(paused: boolean): void {
+		this.#goalPaused = paused;
 	}
 
 	/** Records a completed tool result before asynchronous event processing begins. */
@@ -257,7 +268,7 @@ export class TodoTracker {
 	/** Checks a terminal assistant turn and schedules continuation for incomplete todos. */
 	async checkCompletion(message: AssistantMessage): Promise<boolean> {
 		if (this.#host.consumeLastServedToolChoiceLabel() === "user-force") return false;
-		if (this.#host.planModeEnabled() || this.#host.goalBudgetLimited()) return false;
+		if (this.#host.planModeEnabled() || this.#host.goalBudgetLimited() || this.#goalPaused) return false;
 		if (this.#reminderAwaitingProgress) {
 			logger.debug("Todo completion: prior reminder still awaiting agent action; staying silent", {
 				attempt: this.#reminderCount,
