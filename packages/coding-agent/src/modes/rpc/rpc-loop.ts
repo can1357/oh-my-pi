@@ -125,9 +125,10 @@ export class RpcLoopController {
 	 * Runs `/loop` with its raw arguments, as the TUI does, plus an `off` keyword.
 	 *
 	 * @param args the text after `/loop`
+	 * @param options `queued`: the host prompt can queue behind a running turn (it has a streamingBehavior)
 	 * @returns a refusal, or a status line and the prompt that starts the loop
 	 */
-	command(args: string): LoopCommandResult {
+	command(args: string, options?: { queued?: boolean }): LoopCommandResult {
 		// `off` ends the loop whatever its state; hosts need a command that never turns it on.
 		if (args.trim().toLowerCase() === "off") {
 			if (!this.#enabled) return { message: "Loop mode is off." };
@@ -136,6 +137,11 @@ export class RpcLoopController {
 		}
 		const parsed = parseLoopArgs(args);
 		if (typeof parsed === "string") return { error: parsed };
+		// A busy session refuses a prompt it cannot queue; refuse before the loop changes, so it never waits for a
+		// prompt that was never sent.
+		if (parsed.prompt && this.#session.isStreaming && !options?.queued) {
+			return { error: "The agent is busy. Send the command with a streamingBehavior, or wait for the turn to end." };
+		}
 
 		// On an active loop a prompt replaces the loop prompt, and a bare `/loop` ends it.
 		// An inline prompt becomes the loop prompt through capturePrompt, once it reaches the agent.

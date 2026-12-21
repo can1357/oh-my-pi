@@ -148,9 +148,17 @@ export interface SlashCommandSpec extends BuiltinSlashCommand {
 	acpInputHint?: string;
 	/** Text/ACP-mode handler; the TUI adapts it when no `handleTui` is provided. */
 	handle?: SlashCommandHandler<SlashCommandRuntime>;
+	/**
+	 * Host feature `handle` needs. A host without it does not advertise the command; a direct
+	 * invocation still reaches `handle`, which reports the command unavailable.
+	 */
+	hostFeature?: SlashCommandHostFeature;
 	/** TUI-only handler that supersedes `handle` (selectors, wizards, dashboards). */
 	handleTui?: SlashCommandHandler<TuiSlashCommandRuntime>;
 }
+
+/** Text-mode host features a builtin can depend on (see {@link SlashCommandSpec.hostFeature}). */
+export type SlashCommandHostFeature = "plan" | "loop";
 
 /** Result returned by `executeAcpBuiltinSlashCommand`. */
 export type AcpBuiltinSlashCommandResult =

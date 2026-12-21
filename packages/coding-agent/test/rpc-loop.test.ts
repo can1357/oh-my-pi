@@ -260,6 +260,7 @@ describe("RPC /loop", () => {
 /** Mutable state of the fake session a unit-tested loop drives. */
 interface FakeLoopState {
 	sessionId: string;
+	isStreaming: boolean;
 	isCompacting: boolean;
 	hasAdmittedSubmission: boolean;
 	compactions: number;
@@ -301,6 +302,7 @@ describe("RpcLoopController", () => {
 		cfgLoopMode.set(settings, options.mode);
 		const state: FakeLoopState = {
 			sessionId: "first",
+			isStreaming: false,
 			isCompacting: false,
 			hasAdmittedSubmission: false,
 			compactions: 0,
@@ -315,7 +317,9 @@ describe("RpcLoopController", () => {
 				getSessionFile: () => undefined,
 			},
 			isDisposed: false,
-			isStreaming: false,
+			get isStreaming() {
+				return state.isStreaming;
+			},
 			isRunActive: false,
 			get isCompacting() {
 				return state.isCompacting;
@@ -485,6 +489,16 @@ describe("RpcLoopController", () => {
 		const { controller } = await fakeLoop({ mode: "reset" });
 		expect(controller.command("3 go")).toEqual({ error: expect.stringContaining("reset") });
 		expect(controller.state).toBeNull();
+	});
+
+	test("a turn that cannot queue the inline prompt refuses /loop before turning it on", async () => {
+		const { controller, state } = await fakeLoop({ mode: "prompt" });
+		state.isStreaming = true;
+		expect(controller.command("3 go")).toEqual({ error: expect.stringContaining("busy") });
+		expect(controller.state).toBeNull();
+		// Without a prompt nothing is sent, and a queueable prompt waits behind the running turn.
+		expect(controller.command("3")).toEqual({ message: "Loop mode enabled.", prompt: undefined });
+		expect(controller.command("go", { queued: true })).toEqual({ prompt: "go" });
 	});
 
 	test("switching loop.mode to reset while a loop runs ends it before its next iteration", async () => {

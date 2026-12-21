@@ -43,6 +43,7 @@
 - Running tangent notes now disappear when their jobs finish even with the Agents tray off ([#23627](https://github.com/can1357/oh-my-pi/pull/23627) by [@Xytronix](https://github.com/Xytronix)).
 ### Fixed
 
+- RPC hosts started with `--no-ui` no longer list `/plan`, which they cannot run.
 - `omp update` now updates through mise under the tool name your mise config uses (such as the `oh-my-pi` shorthand) instead of overwriting the binary ([#23624](https://github.com/can1357/oh-my-pi/pull/23624) by [@a-glapinski](https://github.com/a-glapinski)).
 
 ## [19.8.6] - 2026-12-20

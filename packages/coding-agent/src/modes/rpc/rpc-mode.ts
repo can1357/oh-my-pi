@@ -82,6 +82,7 @@ import { USER_INTERRUPT_LABEL } from "../../session/messages";
 import { createSkillPromptMessage } from "../skill-command";
 import { executeAcpBuiltinSlashCommand } from "../../slash-commands/acp-builtins";
 import { buildAvailableSlashCommands } from "../../slash-commands/available-commands";
+import type { SlashCommandHostFeature } from "../../slash-commands/types";
 import { listLogoutAccounts, logoutCredential } from "../../slash-commands/helpers/logout";
 import { cfgSttEnabled } from "../../stt/settings";
 import { isDictationAvailable } from "../../stt/stt-controller";
@@ -2302,7 +2303,9 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 		process.exit(0);
 	};
 
-	const getAvailableCommands = async () => buildAvailableSlashCommands(session);
+	// `--no-ui` hosts show no dialogs, so they cannot approve a plan (see `setPlanMode` below).
+	const hostFeatures: Record<SlashCommandHostFeature, boolean> = { plan: !options.headless, loop: true };
+	const getAvailableCommands = async () => buildAvailableSlashCommands(session, hostFeatures);
 	const reloadPluginState = async () => {
 		const cwd = session.sessionManager.getCwd();
 		const projectPath = await resolveActiveProjectRegistryPath(cwd);
@@ -2415,7 +2418,8 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 						signal: builtinAbort.signal,
 						// `--no-ui` hosts show no dialogs, so they cannot approve a plan.
 						setPlanMode: options.headless ? undefined : enabled => planController.setEnabled(enabled),
-						runLoopCommand: args => loopController.command(args),
+						runLoopCommand: args =>
+							loopController.command(args, { queued: command.streamingBehavior !== undefined }),
 						runCommandInBackground: task => {
 							backgroundedBuiltin = true;
 							shutdownCoordinator.track(task().finally(() => builtinCommandAborts.delete(builtinAbort)));
