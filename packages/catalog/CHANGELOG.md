@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed Mistral 5 Nano and Flash side requests failing with HTTP 400 when they sent a temperature alongside reasoning effort ([#23711](https://github.com/can1357/oh-my-pi/issues/23711)).
+- Fixed OpenCode Console (Zen) and OpenCode Go listing their video, image, speech, transcription, embedding, and realtime models as chat models that failed on first use ([#23523](https://github.com/can1357/oh-my-pi/issues/23523))
+
 ### Added
 
 - Added Tokenlane as a provider with API key sign-in and automatic discovery of chat models that support tools ([#23028](https://github.com/can1357/oh-my-pi/pull/23028) by [@jannikhst](https://github.com/jannikhst))

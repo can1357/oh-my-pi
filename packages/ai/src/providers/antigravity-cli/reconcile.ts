@@ -142,6 +142,7 @@ function holds(entry: LedgerEntry, message: Message): boolean {
 		if (!result || message.toolCallId !== result.id) return false;
 		if (message.prunedAt !== undefined) return true;
 		if (message.toolName !== result.name || message.isError !== result.isError) return false;
+		if (message.compactedAt !== undefined) return true;
 	}
 	if (entry.digest === transcriptDigest([message])) return true;
 	if (!entry.parts) return false;

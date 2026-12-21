@@ -2268,6 +2268,8 @@ function openCodeModelManagerOptions(
 								supportsTools: false,
 							};
 						}
+						// Media, speech, embedding, and realtime rows answer only on their own endpoints.
+						if (typeof entry.type === "string" && entry.type !== "chat") return null;
 						const api = resolveApi(defaults.id, defaults.api);
 						const baseUrl = openCodeBaseUrlForApi(api, basePath);
 						const lineage = museSparkLineageSpec(defaults.id);
