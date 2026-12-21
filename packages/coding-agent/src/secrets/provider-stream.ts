@@ -52,17 +52,27 @@ interface LiveBlock {
 /**
  * Mask a raw provider frame for diagnostics. Each line is masked on its own,
  * so a secret split across frames or JSON-escaped in one can survive.
+ *
+ * With `payload: false`, for consumers that keep only `event` and the `raw`
+ * lines, `data` comes back blanked (not masked) and `comment` is omitted: the
+ * payload is already in `raw` as its `data:` line, so masking it separately
+ * would scan every payload twice.
  */
-export function obfuscateRawSseEvent(obfuscator: SecretObfuscator, event: RawSseEvent): RawSseEvent {
+export function obfuscateRawSseEvent(
+	obfuscator: SecretObfuscator,
+	event: RawSseEvent,
+	options?: { payload?: boolean },
+): RawSseEvent {
+	const payload = options?.payload ?? true;
 	return obfuscator.withOutputRedaction(() =>
 		obfuscator.batch(() => {
 			const masked: RawSseEvent = {
 				event: event.event === null ? null : obfuscator.obfuscate(event.event),
-				data: obfuscator.obfuscate(event.data),
+				data: payload ? obfuscator.obfuscate(event.data) : "",
 				raw: event.raw.map(line => obfuscator.obfuscate(line)),
 			};
 			if (event.requestId !== undefined) masked.requestId = event.requestId;
-			if (event.comment !== undefined) masked.comment = obfuscator.obfuscate(event.comment);
+			if (payload && event.comment !== undefined) masked.comment = obfuscator.obfuscate(event.comment);
 			return masked;
 		}),
 	);
@@ -153,12 +163,14 @@ class StreamProjector {
 			return;
 		}
 		const { contentIndex, partial } = event;
-		this.#lastIndex = Math.max(this.#lastIndex, contentIndex);
+		this.#discardFrom(partial.content.length);
+		this.#lastIndex = Math.max(this.#lastIndex, Math.min(contentIndex, partial.content.length - 1));
 		const source = partial.content[contentIndex];
 		switch (event.type) {
 			case "text_delta":
 			case "thinking_delta":
 			case "toolcall_delta":
+				if (source === undefined) return;
 				this.#pending.set(contentIndex, event.type);
 				this.#stream(event.type, contentIndex, partial);
 				return;
@@ -168,35 +180,51 @@ class StreamProjector {
 				this.out.push({ ...event, partial: this.#partial(partial) });
 				return;
 			case "text_end": {
-				const view = this.#completeBlock(partial, contentIndex, {
+				const { view, block } = this.#completeBlock(partial, contentIndex, {
 					...(source?.type === "text" ? source : undefined),
 					type: "text",
 					text: event.content,
 				});
-				const block = view.content[contentIndex] as Extract<Block, { type: "text" }>;
-				this.out.push({ ...event, content: block.text, partial: view });
+				this.out.push({ ...event, content: (block as Extract<Block, { type: "text" }>).text, partial: view });
 				return;
 			}
 			case "thinking_end": {
-				const view = this.#completeBlock(partial, contentIndex, {
+				const { view, block } = this.#completeBlock(partial, contentIndex, {
 					...(source?.type === "thinking" ? source : undefined),
 					type: "thinking",
 					thinking: event.content,
 				});
-				const block = view.content[contentIndex] as Extract<Block, { type: "thinking" }>;
-				this.out.push({ ...event, content: block.thinking, partial: view });
+				this.out.push({
+					...event,
+					content: (block as Extract<Block, { type: "thinking" }>).thinking,
+					partial: view,
+				});
 				return;
 			}
 			case "toolcall_end": {
-				const view = this.#completeBlock(partial, contentIndex, { ...event.toolCall });
-				this.out.push({ ...event, toolCall: view.content[contentIndex] as ToolCall, partial: view });
+				const { view, block } = this.#completeBlock(partial, contentIndex, { ...event.toolCall });
+				this.out.push({ ...event, toolCall: block as ToolCall, partial: view });
 				return;
 			}
 			case "image_end": {
-				const view = this.#completeBlock(partial, contentIndex, event.content);
-				this.out.push({ ...event, content: view.content[contentIndex] as typeof event.content, partial: view });
+				const { view, block } = this.#completeBlock(partial, contentIndex, event.content);
+				this.out.push({ ...event, content: block as typeof event.content, partial: view });
 			}
 		}
+	}
+
+	/**
+	 * Forget blocks past `length`. A provider that retries in place (Codex)
+	 * balances the abandoned attempt's open blocks, then truncates its live
+	 * message before this projector reads those events; the replay reuses the
+	 * indexes, so state kept for the abandoned blocks would shadow it.
+	 */
+	#discardFrom(length: number): void {
+		if (this.#lastIndex < length) return;
+		for (const map of [this.#complete, this.#pending, this.#live]) {
+			for (const index of map.keys()) if (index >= length) map.delete(index);
+		}
+		this.#lastIndex = length - 1;
 	}
 
 	/** Send the part of a streaming block that later text can no longer redact differently. */
@@ -294,13 +322,7 @@ class StreamProjector {
 					content.push(block);
 			}
 		}
-		const masked = this.obfuscator.withOutputRedaction(() =>
-			maskAssistantMessage(
-				this.obfuscator,
-				{ ...message, content, providerPayload: undefined, fallbackCreditHandle: undefined },
-				this.canonicalize,
-			),
-		);
+		const masked = this.#mask(message, content);
 		// Masking drops a call's raw streamed JSON. A call still streaming carries the redacted prefix
 		// sent so far instead: consumers read a call without one as holding its final arguments.
 		let streaming: Block[] | undefined;
@@ -314,17 +336,37 @@ class StreamProjector {
 		return streaming ? { ...masked, content: streaming } : masked;
 	}
 
-	#completeBlock(message: AssistantMessage, index: number, block: Block): AssistantMessage {
-		this.#complete.set(index, block);
+	/** Mask `content` as the content of `message`, without its byte-exact replay copies. */
+	#mask(message: AssistantMessage, content: Block[]): AssistantMessage {
+		return this.obfuscator.withOutputRedaction(() =>
+			maskAssistantMessage(
+				this.obfuscator,
+				{ ...message, content, providerPayload: undefined, fallbackCreditHandle: undefined },
+				this.canonicalize,
+			),
+		);
+	}
+
+	/**
+	 * Settle a block at its end event: the projected message and the block's
+	 * masked form. A block past the end of `message` belongs to an attempt the
+	 * provider already discarded; it is masked on its own and leaves no state.
+	 */
+	#completeBlock(message: AssistantMessage, index: number, block: Block): { view: AssistantMessage; block: Block } {
 		const sent = this.#live.get(index)?.sent ?? "";
 		this.#live.delete(index);
-		const partial = this.#partial(message);
+		if (index >= message.content.length) {
+			this.#pending.delete(index);
+			return { view: this.#partial(message), block: this.#mask(message, [block]).content[0] };
+		}
+		this.#complete.set(index, block);
+		const view = this.#partial(message);
 		const deltaType =
 			this.#pending.get(index) ??
 			(block.type === "text" ? "text_delta" : block.type === "thinking" ? "thinking_delta" : undefined);
 		this.#pending.delete(index);
-		if (deltaType !== undefined) this.#emitDelta(deltaType, index, partial, true, sent);
-		return partial;
+		if (deltaType !== undefined) this.#emitDelta(deltaType, index, view, true, sent);
+		return { view, block: view.content[index] };
 	}
 
 	/**
@@ -575,11 +617,6 @@ export function maskAssistantMessage(
 					providerPayload = undefined;
 				}
 				break;
-			case "geminiNativeContent":
-				if (providerPayload.content.parts.some(part => geminiPartHasSecret(part, hasSecret))) {
-					providerPayload = undefined;
-				}
-				break;
 			case "anthropicCompaction":
 				if (hasSecret(providerPayload.content)) providerPayload = undefined;
 				break;
@@ -679,16 +716,5 @@ function cursorRecordHasSecret(record: string, hasSecret: (value: unknown) => bo
 					return false;
 			}
 		})
-	);
-}
-
-function geminiPartHasSecret(part: Record<string, unknown>, hasSecret: (value: unknown) => boolean): boolean {
-	return (
-		hasSecret(part.text) ||
-		(isRecord(part.functionCall) && hasSecret(part.functionCall.args)) ||
-		(isRecord(part.functionResponse) && hasSecret(part.functionResponse.response)) ||
-		(isRecord(part.executableCode) && hasSecret(part.executableCode.code)) ||
-		(isRecord(part.codeExecutionResult) && hasSecret(part.codeExecutionResult.output)) ||
-		(isRecord(part.fileData) && hasSecret(part.fileData.fileUri))
 	);
 }

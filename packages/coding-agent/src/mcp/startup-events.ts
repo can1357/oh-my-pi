@@ -14,7 +14,8 @@ export type McpConnectionFailure = {
 export type McpConnectionStatusEvent =
 	| { type: "connecting"; serverNames: string[] }
 	| { type: "reconnecting"; serverName: string }
-	| { type: "connected"; serverName: string }
+	/** `warning`: why the server was connected without credentials (its stored login could not authorize). */
+	| { type: "connected"; serverName: string; warning?: string }
 	| { type: "disconnected"; serverName: string }
 	| ({ type: "failed" } & McpConnectionFailure);
 
@@ -46,6 +47,10 @@ function formatServerCount(count: number): string {
 }
 function sanitizeMcpStatusError(error: string): string {
 	return sanitizeMcpStatusText(error, TRUNCATE_LENGTHS.CONTENT);
+}
+
+export function formatMCPLoginWarning(serverName: string, warning: string): string {
+	return `MCP ${sanitizeMcpServerName(serverName)} connected without credentials: ${sanitizeMcpStatusError(warning)} (/mcp reauth ${sanitizeMcpServerName(serverName)})`;
 }
 
 export function formatMCPConnectingMessage(serverNames: readonly string[]): string {
@@ -89,7 +94,8 @@ export function formatMCPConnectionStatusMessage(snapshot: McpConnectionStatusSn
 }
 
 const McpConnectionStatusEventShape = type({ type: "'connecting'", serverNames: "string[]" })
-	.or({ type: "'reconnecting' | 'connected' | 'disconnected'", serverName: "string" })
+	.or({ type: "'reconnecting' | 'disconnected'", serverName: "string" })
+	.or({ type: "'connected'", serverName: "string", "warning?": "string | undefined" })
 	.or({ type: "'failed'", serverName: "string", error: "string", "sourcePath?": "string | undefined" });
 
 /**
