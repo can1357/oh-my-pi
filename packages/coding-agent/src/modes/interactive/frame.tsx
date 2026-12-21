@@ -32,6 +32,7 @@ import { renderBlock } from "@oh-my-pi/pi-tui/term/render";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { getBlobsDir } from "@oh-my-pi/pi-utils";
 import { BlobStore, terminalBlobFiles } from "../../session/blob-store";
+import { takeHibernationWake } from "../../utils/hibernation-wake";
 import { setTerminalSymbolPreset } from "../../ui/theme/service";
 import type { Keybinding } from "../../config/keybindings/app-keybindings";
 import { getKeybindings } from "../../config/keybindings/keybindings";
@@ -320,6 +321,8 @@ export class AppFrame {
 			...(this.#terminal?.clock ? { clock: this.#terminal.clock } : {}),
 			// A fresh screen is an inline concern: the fullscreen session leaves the shell's scrollback alone.
 			...(options.clearHistory && this.screen.peek() === "inline" ? { clear: true } : {}),
+			// Tern shows a woken pane's frozen transcript until the resumed one is drawn (main.ts releases it).
+			...(takeHibernationWake() ? { holdFirstFrame: true } : {}),
 		});
 		// Tern draws omp's icons with its own Nerd Font: a native surface uses those symbols whatever the
 		// setting (startup re-applying it must not undo that), and a fallback to rows hands the setting back.
