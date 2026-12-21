@@ -717,10 +717,11 @@ export class Agent {
 	queuedMessageGate?: QueuedMessageGate;
 	/**
 	 * Called synchronously when queued or prompted input reaches the model: with a request's input messages when that
-	 * request is accepted (its provider stream starts or, with no start, its reply is recorded as a non-error answer),
-	 * after the input of earlier requests of the run that were never accepted and that it sends again; and with live
-	 * steering when the provider accepts it into the response it streams. Never for a request whose reply is
-	 * re-sampled, or that a gate, a failure, an error, a refusal or an abort ends first.
+	 * request is accepted (its provider stream starts or, with no start, the loop takes a provider reply that is no error
+	 * or abort as its answer, before recording it), after the input of earlier requests of the run that were never
+	 * accepted and that it sends again; and with live steering when the provider accepts it into the response it streams.
+	 * A request whose reply is re-sampled before its stream starts is not accepted: the re-sample, once accepted, reports
+	 * its input. Never for a request that a gate, a failure, an error, a refusal or an abort ends before it is accepted.
 	 */
 	onInputSent?: (messages: readonly AgentMessage[]) => void;
 	/**

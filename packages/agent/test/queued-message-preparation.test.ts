@@ -2306,4 +2306,83 @@ describe("queued input of a request answered without a start", () => {
 		expect(refusedTurns(agent.state.messages)).toHaveLength(1);
 		expect(agent.peekSteeringQueue()).toEqual([]);
 	});
+
+	// Failure mode: the host aborts as the provider's no-start reply arrives, and that reply is recorded while the steer
+	// it answers goes back to the queue to be sent again.
+	it.each([
+		["opens no stream", false],
+		["opens its stream", true],
+	] as const)(
+		"ends aborted with the steer requeued when the host aborts as a reply that %s arrives",
+		async (_, starts) => {
+			const { agent, answer } = answerFirstLater(stream => {
+				const message = firstReply();
+				if (starts) stream.push({ type: "start", partial: message });
+				stream.push({ type: "done", reason: "stop", message });
+			});
+			agent.setOnModelCallDispatch(() => agent.abort());
+			const steer = user("queued steer");
+			agent.steer(steer);
+			answer();
+			await agent.continue(undefined, { queuedOnly: true });
+
+			expect(
+				agent.state.messages.map(message => (message.role === "assistant" ? message.stopReason : message.role)),
+			).toEqual(["stop", "aborted"]);
+			expect(agent.peekSteeringQueue()).toEqual([steer]);
+		},
+	);
+
+	/**
+	 * Aborts the run `depth` microtasks after `end` ends the first request's stream with a no-start reply, for each depth
+	 * from 0 to 30. Returns the depths at which that reply (`replied`) and the steer it answers did not settle together,
+	 * and the outcomes seen, so a sweep that never reaches the reply shows as such.
+	 */
+	async function sweepAborts(end: (stream: AssistantMessageEventStream) => void, replied: (agent: Agent) => boolean) {
+		const split: number[] = [];
+		const outcomes = new Set<string>();
+		for (let depth = 0; depth <= 30; depth++) {
+			const { agent, answer } = answerFirstLater(stream => {
+				end(stream);
+				let left = depth;
+				const tick = () => (left-- > 0 ? queueMicrotask(tick) : agent.abort());
+				tick();
+			});
+			agent.setTools([edit]);
+			const steer = user("queued steer");
+			agent.steer(steer);
+			answer();
+			await agent.continue(undefined, { queuedOnly: true });
+			vi.restoreAllMocks();
+			const answered = replied(agent);
+			const recorded = occurrences(agent, steer) === 1 && agent.state.messages.indexOf(steer) === 1;
+			const requeued = agent.peekSteeringQueue().includes(steer);
+			outcomes.add(answered ? "replied" : "aborted");
+			if (answered ? !recorded || requeued : recorded || !requeued) split.push(depth);
+		}
+		return { split, outcomes: [...outcomes].sort() };
+	}
+
+	// Failure mode: an abort a few ticks after a no-start reply arrives records that reply but queues the steer it answers
+	// to be sent again.
+	it.each([
+		{
+			reply: "reply the stream ends with, no terminal event",
+			end: (stream: AssistantMessageEventStream) => stream.end(firstReply()),
+			replied: (agent: Agent) =>
+				agent.state.messages.some(
+					message =>
+						message.role === "assistant" &&
+						message.content.some(block => block.type === "text" && block.text === "first reply"),
+				),
+		},
+		{
+			reply: "tool call recovered from leaked Harmony output",
+			end: recoveredEditEnding,
+			replied: (agent: Agent) =>
+				agent.state.messages.some(message => message.role === "assistant" && message.stopReason === "toolUse"),
+		},
+	])("settles a no-start $reply and its steer together whenever an abort lands", async ({ end, replied }) => {
+		expect(await sweepAborts(end, replied)).toEqual({ split: [], outcomes: ["aborted", "replied"] });
+	});
 });

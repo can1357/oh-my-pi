@@ -171,10 +171,11 @@ const ABORTED: unique symbol = Symbol("agent-loop-aborted");
 // registered symbol.
 /**
  * Called synchronously when a request is accepted: its provider stream starts (its first `start` event), or, with no
- * start, the loop takes a provider reply that is no error or abort as its answer. It gets the input the run wrote
- * since the last acceptance: earlier requests' input, which this request sends again in its context, then its own. A
- * request whose reply is re-sampled, or that a gate, a failure, an error, a refusal or an abort ends first, never calls
- * it, also when its start or reply arrives after the abort.
+ * start, the loop takes a provider reply that is no error or abort as its answer, once no re-sample can replace it and
+ * before it records it. It gets the input the run wrote since the last acceptance: earlier requests' input, which this
+ * request sends again in its context, then its own. A request whose reply is re-sampled before its stream starts is
+ * not accepted, and the re-sample carries its input; one that a gate, a failure, an error, a refusal or an abort ends
+ * before it is accepted never calls it, also when its start or reply arrives after that abort or refusal.
  */
 const INPUT_SENT: unique symbol = Symbol.for("@oh-my-pi/pi-agent-core/loop-input-sent");
 /**
@@ -1978,7 +1979,9 @@ async function runLoopBody(
 					// A refused call ended its request: no Harmony retry sends it again, whatever the failure reads as.
 					record.throwIfRefused();
 					if (!(err instanceof HarmonyLeakInterruption)) throw err;
-					if (err.recovered) {
+					if (err.recovered && unreportedInput && signal?.aborted) {
+						message = emitAbortedAssistantMessage(null, false, new Set(), currentContext, config, stream, signal);
+					} else if (err.recovered) {
 						if (harmonyTruncateResumeCount >= 2) {
 							await emitHarmonyAudit(config, err, "escalated", harmonyRetryAttempt);
 							throw new Error(
@@ -2983,7 +2986,10 @@ async function streamAssistantResponse(
 								throw new HarmonyLeakInterruption(detection, removed, recovered);
 							}
 						}
-						if (event.type === "done" && !addedPartial) onAccepted?.();
+						if (event.type === "done" && !addedPartial) {
+							if (raceSignal?.aborted) return await finishAbortedStream();
+							onAccepted?.();
+						}
 						finalMessage = snapshotAssistantMessage(finalMessage);
 						// Expand inline macros (and any other registered rewrite) on the
 						// finalized message before it reaches the context, the UI, or tool
@@ -3278,7 +3284,10 @@ async function streamAssistantResponse(
 						throw new HarmonyLeakInterruption(detection, removed, recovered);
 					}
 				}
-				if (!addedPartial && trailing.stopReason !== "error" && trailing.stopReason !== "aborted") onAccepted?.();
+				if (!addedPartial && trailing.stopReason !== "error" && trailing.stopReason !== "aborted") {
+					if (raceSignal?.aborted) return await finishAbortedStream();
+					onAccepted?.();
+				}
 				if (config.transformAssistantMessage) {
 					await config.transformAssistantMessage(trailing, requestSignal, {
 						model,
