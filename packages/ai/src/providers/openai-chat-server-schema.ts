@@ -87,6 +87,12 @@ export const toolCallSchema = type({
 	},
 });
 
+/** One opaque reasoning block, as the gateway serializes it in `thinking_blocks`. */
+export const thinkingBlockSchema = type({
+	type: "string",
+	"data?": "string",
+});
+
 export const toolSchema = type({
 	type: "'function'",
 	function: {
@@ -139,6 +145,9 @@ export const assistantMessageSchema = type({
 	// continuations replay the model's actual reasoning instead of a
 	// synthesized placeholder.
 	"reasoning_content?": "string | null",
+	// Opaque reasoning blocks the gateway emits (encrypted `rt1` traces as
+	// `redacted_thinking`); accept them back for replay.
+	"thinking_blocks?": thinkingBlockSchema.array(),
 });
 
 export const toolMessageSchema = type({
@@ -229,7 +238,8 @@ export const openaiChatRequestSchema = type({
 	"web_search_options?": "unknown",
 });
 
-export type OpenAIChatMessage = ChatCompletionMessageParam;
+export type OpenAIChatMessage = ChatCompletionMessageParam & { thinking_blocks?: OpenAIChatThinkingBlock[] };
+export type OpenAIChatThinkingBlock = typeof thinkingBlockSchema.infer;
 export type OpenAIChatToolCall = ChatCompletionMessageToolCall;
 export type OpenAIChatTool = ChatCompletionTool;
 export type OpenAIChatToolChoice = ChatCompletionToolChoiceOption;

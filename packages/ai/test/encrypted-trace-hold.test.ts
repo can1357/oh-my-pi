@@ -50,12 +50,50 @@ describe("EncryptedTraceHold", () => {
 		expect(run("rt1.0.")).toEqual([thinking("rt1.0.")]);
 	});
 
-	it("keeps a trace whole when it continues on another field", () => {
+	it("releases the held text unchanged when the field switches", () => {
 		const hold = new EncryptedTraceHold();
 		expect(hold.push("reasoning", "rt1.0.QUJD")).toEqual([]);
-		expect(hold.push("reasoning_content", "REVGRw==")).toEqual([]);
-		expect(hold.flush()).toEqual([sealed(trace)]);
+		expect(hold.push("reasoning_content", "Separate thought")).toEqual([
+			thinking("rt1.0.QUJD"),
+			{ type: "thinking", field: "reasoning_content", text: "Separate thought" },
+		]);
+		expect(hold.push("reasoning", "REVGRw==")).toEqual([{ type: "thinking", field: "reasoning", text: "REVGRw==" }]);
 		expect(hold.holding).toBe(false);
+	});
+
+	it("seals both traces of one delta separated by a newline", () => {
+		const second = "rt1.1.WFlaWQ==";
+		expect(run(`${trace}\n${second}`)).toEqual([sealed(trace), thinking("\n"), sealed(second)]);
+	});
+
+	it("gives the same output for one delta and per-character deltas", () => {
+		const text = `${trace}\n${"rt1.1.WFlaWQ=="} tail`;
+		const whole = run(text);
+		const perCharacter = run(...text.split(""));
+		const flatten = (released: HeldReasoningRelease[]) => {
+			const merged: string[] = [];
+			for (const item of released) {
+				const label = item.type === "trace" ? `T:${item.data}` : `K:${item.field}:${item.text}`;
+				const last = merged.at(-1);
+				if (last?.startsWith(`K:${item.type === "thinking" ? item.field : ""}:`) && item.type === "thinking") {
+					merged[merged.length - 1] = last + item.text;
+				} else merged.push(label);
+			}
+			return merged;
+		};
+		expect(flatten(perCharacter)).toEqual(flatten(whole));
+		expect(whole.some(item => item.type === "thinking" && item.text.includes("rt1"))).toBe(false);
+	});
+
+	it("releases an over-long version header instead of holding it", () => {
+		const started = performance.now();
+		const released = run(`rt1.${"9".repeat(20_000)}`);
+		expect(performance.now() - started).toBeLessThan(1_000);
+		expect(released).toEqual([thinking(`rt1.${"9".repeat(20_000)}`)]);
+	});
+
+	it("pins that an unpadded trace absorbs base64 characters that follow it", () => {
+		expect(run("rt1.0.QUJD", "Hello world")).toEqual([sealed("rt1.0.QUJDHello"), thinking(" world")]);
 	});
 
 	it("releases a false start under the field each piece arrived on", () => {

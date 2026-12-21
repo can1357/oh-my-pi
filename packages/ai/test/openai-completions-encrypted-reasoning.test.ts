@@ -295,7 +295,46 @@ it("replays only the first trace of a turn", () => {
 	expect(JSON.stringify(assistant)).not.toContain(second);
 });
 
-// Hosts that mirror one reasoning stream on two fields must yield the trace once.
+const replayModel = testModel({
+	id: "trace-replay",
+	api: "openai-completions",
+	provider: "custom",
+	baseUrl: "https://example.com/v1",
+	reasoning: true,
+	compat: { reasoningContentField: "reasoning", encryptedReasoningTrace: true, replayReasoningContent: true },
+});
+
+it("replays the trace, not the plain reasoning, on a mixed turn", () => {
+	const turn = assistantMessage(
+		[
+			{ type: "thinking", thinking: "plain thought", thinkingSignature: "reasoning" },
+			{ type: "redactedThinking", data: trace },
+			{ type: "text", text: "ready" },
+		],
+		{ api: replayModel.api, provider: replayModel.provider, model: replayModel.id },
+	);
+	const assistant = convertMessages(replayModel, { messages: [turn] }, replayModel.compat).find(
+		message => message.role === "assistant",
+	);
+	expect(assistant).toMatchObject({ reasoning: trace, content: "ready" });
+	expect(JSON.stringify(assistant)).not.toContain("plain thought");
+});
+
+// Independent reasoning fields never advance or seal another field's trace.
+it("releases an interleaved plain reasoning field instead of extending the held trace", async () => {
+	const { result } = await scriptedChat(model, { reasoning: "low" }, [
+		{ reasoning: "rt1.0.QUJD" },
+		{ reasoning_content: "Separate thought" },
+		{ reasoning: "REVGRw==" },
+		{ content: "done" },
+	]);
+	const joined = result.content.flatMap(block => (block.type === "thinking" ? [block.thinking] : [])).join("|");
+	expect(joined).not.toContain("rt1.0.QUJDSeparate");
+	expect(result.content).toContainEqual(
+		expect.objectContaining({ type: "thinking", thinking: expect.stringContaining("Separate thought") }),
+	);
+});
+
 it("stores a trace mirrored on two reasoning fields once", async () => {
 	const { result } = await scriptedChat(model, { reasoning: "low" }, [
 		{ reasoning: "rt1.0.QUJD", reasoning_content: "rt1.0.QUJD" },
@@ -330,24 +369,4 @@ it("renders mirrored plain reasoning once after a held prefix turns out not to b
 	const thinking = result.content.filter(block => block.type === "thinking");
 	expect(thinking).toHaveLength(1);
 	expect(thinking[0]).toMatchObject({ thinking: "rt1.5 hours" });
-});
-
-it("applies the trace policy to any host that opts in through compat", async () => {
-	const optedIn = testModel({
-		id: "savant-proxy",
-		api: "openai-completions",
-		provider: "other",
-		baseUrl: "https://other.example/v1",
-		reasoning: true,
-		compat: { reasoningContentField: "reasoning", encryptedReasoningTrace: true },
-	});
-	const { result } = await scriptedChat(optedIn, { reasoning: "low" }, [
-		{ reasoning: "rt1.0.QUJD" },
-		{ reasoning: "REVGRw==" },
-		{ content: "done" },
-	]);
-	expect(result.content).toEqual([
-		{ type: "redactedThinking", data: trace },
-		{ type: "text", text: "done" },
-	]);
 });

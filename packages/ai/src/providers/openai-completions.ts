@@ -1261,12 +1261,12 @@ const streamOpenAICompletionsOnce = (
 				finishToolCallBlock(block);
 			};
 			finishOpenBlocksOnError = () => {
-				flushHeldEncryptedReasoning();
+				applyHeldReasoning(encryptedTraceHold.flush());
 				if (currentBlock?.type !== "toolCall") finishCurrentBlock(currentBlock);
 				finishPendingToolCallBlocks();
 			};
 			const appendText = (text: string): void => {
-				flushHeldEncryptedReasoning();
+				applyHeldReasoning(encryptedTraceHold.flush());
 				if (currentBlock?.type !== "text") {
 					// Leave toolCall blocks pending across text transitions: chunks after
 					// the first typically carry only `index`, so a finished (de-registered)
@@ -1318,7 +1318,7 @@ const streamOpenAICompletionsOnce = (
 			let liteLLMThinkingBlock: ThinkingContent | undefined;
 			const appendLiteLLMThinkingBlock = (entry: unknown): void => {
 				if (typeof entry !== "object" || entry === null) return;
-				flushHeldEncryptedReasoning();
+				applyHeldReasoning(encryptedTraceHold.flush());
 				const type = Reflect.get(entry, "type");
 				if (type === "redacted_thinking") {
 					const data = Reflect.get(entry, "data");
@@ -1399,14 +1399,13 @@ const streamOpenAICompletionsOnce = (
 				if (isReasoningField(source)) applyHeldReasoning(encryptedTraceHold.push(source, text));
 				return block;
 			});
-			const flushHeldEncryptedReasoning = (): void => applyHeldReasoning(encryptedTraceHold.flush());
 			const pushReasoningField = (field: ReasoningField, delta: string): void => {
 				if (encryptedReasoningTrace) heldReasoningMirror.push(field, delta);
 				else thinkingStream.push(field, delta);
 			};
 			// A visible answer or tool call ends the reasoning run, held text included.
 			const boundaryReasoning = (text?: string): void => {
-				flushHeldEncryptedReasoning();
+				applyHeldReasoning(encryptedTraceHold.flush());
 				heldReasoningMirror.boundary(text);
 				thinkingStream.boundary(text);
 			};
@@ -1465,7 +1464,7 @@ const streamOpenAICompletionsOnce = (
 				for (const event of events) {
 					if (event.type === "text") appendProcessedText(event.text);
 					else if (event.type === "thinkingDelta") {
-						flushHeldEncryptedReasoning();
+						applyHeldReasoning(encryptedTraceHold.flush());
 						thinkingStream.push("inline", event.delta);
 					} else if (event.type === "thinkingEnd") thinkingStream.endInline();
 					else if (event.type === "toolEnd" && !chunkHasToolCalls) emitHealedToolCall(event.name, event.arguments);
@@ -1726,7 +1725,7 @@ const streamOpenAICompletionsOnce = (
 							pushReasoningField(field, delta);
 						}
 						if (reasoningDetailsText) {
-							flushHeldEncryptedReasoning();
+							applyHeldReasoning(encryptedTraceHold.flush());
 							thinkingStream.push("details", reasoningDetailsText);
 						}
 					}
@@ -1808,7 +1807,7 @@ const streamOpenAICompletionsOnce = (
 
 							if (!block) {
 								if (currentBlock?.type !== "toolCall") {
-									flushHeldEncryptedReasoning();
+									applyHeldReasoning(encryptedTraceHold.flush());
 									finishCurrentBlock(currentBlock);
 								}
 								block = {
@@ -2005,7 +2004,7 @@ const streamOpenAICompletionsOnce = (
 				abortTracker.getLocalAbortReason() !== undefined ||
 				abortTracker.wasCallerAbort();
 			const persistReasoningOpaque = failedTurn ? undefined : reasoningOpaque;
-			flushHeldEncryptedReasoning();
+			applyHeldReasoning(encryptedTraceHold.flush());
 			if (receivedReasoningDetails.length > 0 || persistReasoningOpaque !== undefined) {
 				// Bind replay state to the actual reasoning field, not an earlier
 				// inline block that came through the markup healer.
@@ -3046,7 +3045,13 @@ export function convertMessages(
 			);
 			if (compat.encryptedReasoningTrace && encryptedTrace !== undefined) {
 				const reasoningField = compat.reasoningContentField ?? "reasoning_content";
-				if (!assistantMsg[reasoningField]) assistantMsg[reasoningField] = encryptedTrace;
+				// The trace wins over replayed plain reasoning on the same field:
+				// two payloads joined there would corrupt the trace, and the
+				// endpoint decrypts only the trace. Plain-only turns are unchanged.
+				assistantMsg[reasoningField] = encryptedTrace;
+				for (const field of ["reasoning_content", "reasoning", "reasoning_text"] as const) {
+					if (field !== reasoningField) delete assistantMsg[field];
+				}
 			}
 
 			const toolCalls = msg.content.filter(b => b.type === "toolCall") as ToolCall[];

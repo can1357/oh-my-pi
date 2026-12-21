@@ -195,6 +195,23 @@ describe("auth-gateway openai-chat: parseRequest", () => {
 		expect(wire).not.toHaveProperty("thinking_blocks");
 	});
 
+	it("never adopts an rt1 trace as another model's own reasoning", () => {
+		const trace = "rt1.0.QUJDREVGRw==";
+		const claude = getBundledModel("anthropic", "claude-sonnet-4-5");
+		if (!claude) throw new Error("expected a bundled Claude model");
+		const { context } = parseRequest({
+			model: claude.id,
+			messages: [
+				{ role: "user", content: "hi" },
+				{ role: "assistant", content: "done", thinking_blocks: [{ type: "redacted_thinking", data: trace }] },
+				{ role: "user", content: "again" },
+			],
+		});
+		adoptReplayedOpaqueReasoning(context, claude);
+		const replayed = transformMessages(context.messages, claude);
+		expect(JSON.stringify(replayed)).not.toContain(trace);
+	});
+
 	it("coerces content:null to empty content, except on the legacy function role (Codex #10956)", () => {
 		const parsed = parseRequest({
 			model: "gpt-5.2",
@@ -230,6 +247,24 @@ describe("auth-gateway openai-chat: parseRequest", () => {
 		const parsed = parseRequest({ model: "m", messages: [], max_tokens: 256 });
 		expect(parsed.options.maxOutputTokens).toBe(256);
 		expect(parsed.stream).toBe(false);
+	});
+
+	it("validates thinking_blocks instead of accepting any shape", () => {
+		const message = (thinking_blocks: unknown) => ({
+			model: "m",
+			messages: [{ role: "assistant", content: "done", thinking_blocks }],
+		});
+		expect(() => parseRequest(message([{ type: "redacted_thinking", data: 42 }]))).toThrow();
+		expect(() => parseRequest(message("redacted"))).toThrow();
+		const parsed = parseRequest(message([{ type: "redacted_thinking", data: "rt1.0.QUJDREVGRw==" }]));
+		expect(parsed.context.messages).toMatchObject([
+			{ role: "assistant", content: [{ type: "redactedThinking", data: "rt1.0.QUJDREVGRw==" }, { type: "text" }] },
+		]);
+		// A non-trace redacted block has no reasoning field to replay on, so it is not stored.
+		const nonTrace = parseRequest(message([{ type: "redacted_thinking", data: "QUJDREVGRw==" }]));
+		expect(nonTrace.context.messages).toMatchObject([
+			{ role: "assistant", content: [{ type: "text", text: "done" }] },
+		]);
 	});
 
 	it("accepts assistant null content when replaying tool calls", () => {

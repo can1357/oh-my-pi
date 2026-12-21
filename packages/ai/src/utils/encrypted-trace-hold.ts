@@ -1,29 +1,37 @@
-import { isEncryptedReasoningTracePrefix, type ReasoningField } from "./reasoning-source";
+import type { ReasoningField } from "./reasoning-source";
 
 /** What a hold releases, in arrival order. */
 export type HeldReasoningRelease =
 	| { type: "trace"; data: string }
 	| { type: "thinking"; field: ReasoningField; text: string };
 
-const TRACE_HEADER = /^rt1\.\d+\.$/;
+/** The characters each header part accepts. */
+const HEADER_CHARS = { fixed: "rt1.", version: "0123456789", tail: "0123456789." } as const;
 const NON_BASE64 = /[^A-Za-z0-9+/]/;
+/** A new trace can start anywhere after a released character. */
+const TRACE_START = /rt1\.\d+\./g;
 
 /**
  * Holds reasoning text while it can still be an encrypted `rt1.<version>.<base64>`
  * trace, so no fragment of ciphertext renders as thinking. Input is already
  * de-duplicated across mirrored fields. A trace ends at its base64 padding
  * (`==` after 2 mod 4 characters, `=` after 3 mod 4) or at the first character
- * that cannot extend it; the rest of the delta is then fresh input, so prose or
- * a second trace right behind a trace is not absorbed. Base64 characters right
- * after an unpadded trace cannot be told from more ciphertext and are absorbed.
- * Text that turns out not to be a trace is released unchanged, per field.
+ * that cannot extend it; the rest of the delta is then scanned for the next
+ * trace, so prose or a second trace right behind a trace is not absorbed.
+ * Base64 characters right after an unpadded trace cannot be told from more
+ * ciphertext and are absorbed. Text that turns out not to be a trace is
+ * released unchanged, per field, and a switch to another reasoning field
+ * releases the hold: independent fields never advance or seal another field's
+ * trace.
  *
  * Only new text is validated, so a long trace fragmented into many deltas
  * costs linear time.
  */
 export class EncryptedTraceHold {
 	#pieces: Array<readonly [ReasoningField, string]> = [];
-	#header = "";
+	/** The field the held text arrived on; a different field ends the hold. */
+	#field: ReasoningField | undefined;
+	#headerLength = 0;
 	#headerDone = false;
 	#bodyChars = 0;
 	/** `=` still owed once padding has started; 0 closes the trace. */
@@ -35,18 +43,27 @@ export class EncryptedTraceHold {
 
 	push(field: ReasoningField, text: string): HeldReasoningRelease[] {
 		const released: HeldReasoningRelease[] = [];
+		if (this.holding && field !== this.#field) released.push(...this.#release());
 		let rest = text;
 		while (rest) {
 			const taken = this.#take(rest);
-			if (taken > 0) this.#pieces.push([field, rest.slice(0, taken)]);
+			if (taken > 0) {
+				this.#field = field;
+				this.#pieces.push([field, rest.slice(0, taken)]);
+			}
 			if (taken === rest.length) break;
 			rest = rest.slice(taken);
-			if (this.#isTrace()) {
+			if (this.#headerDone && this.#bodyChars > 0) {
 				released.push(this.#seal());
 				continue;
 			}
-			released.push(...this.#release(), { type: "thinking", field, text: rest });
-			break;
+			released.push(...this.#release());
+			// Not a trace: release up to the next possible trace start and rescan from there.
+			const next = TRACE_START.exec(rest);
+			const end = next ? next.index : rest.length;
+			TRACE_START.lastIndex = 0;
+			if (end > 0) released.push({ type: "thinking", field, text: rest.slice(0, end) });
+			rest = rest.slice(end);
 		}
 		return released;
 	}
@@ -54,16 +71,13 @@ export class EncryptedTraceHold {
 	/** Releases whatever is held: a complete trace seals, anything else replays as thinking. */
 	flush(): HeldReasoningRelease[] {
 		if (!this.holding) return [];
-		return this.#isTrace() ? [this.#seal()] : this.#release();
-	}
-
-	#isTrace(): boolean {
-		return this.#headerDone && this.#bodyChars > 0;
+		return this.#headerDone && this.#bodyChars > 0 ? [this.#seal()] : this.#release();
 	}
 
 	#reset(): void {
 		this.#pieces = [];
-		this.#header = "";
+		this.#field = undefined;
+		this.#headerLength = 0;
 		this.#headerDone = false;
 		this.#bodyChars = 0;
 		this.#padRemaining = undefined;
@@ -84,14 +98,23 @@ export class EncryptedTraceHold {
 	/** Length of the longest prefix of `text` that keeps the held text a trace or the start of one. */
 	#take(text: string): number {
 		let taken = 0;
+		// Validated one character at a time against the header's length, never by
+		// re-testing the whole header, so a long version number stays linear.
 		while (!this.#headerDone && taken < text.length) {
-			const next = this.#header + text[taken];
-			if (!isEncryptedReasoningTracePrefix(next)) return taken;
-			this.#header = next;
+			const character = text[taken];
+			if (!this.#accepts(character)) return taken;
+			this.#headerLength++;
 			taken++;
-			this.#headerDone = TRACE_HEADER.test(next);
+			this.#headerDone = this.#headerLength > 4 && character === ".";
 		}
 		return this.#headerDone ? taken + this.#takeBody(text.slice(taken)) : taken;
+	}
+
+	/** Whether `character` extends the header: the fixed `rt1.` in order, then digits and one `.`. */
+	#accepts(character: string): boolean {
+		if (this.#headerLength < 4) return HEADER_CHARS.fixed[this.#headerLength] === character;
+		if (this.#headerLength === 4) return HEADER_CHARS.version.includes(character);
+		return HEADER_CHARS.tail.includes(character);
 	}
 
 	#takeBody(text: string): number {

@@ -30,6 +30,7 @@ import { encryptedReasoningTraces, isEncryptedReasoningTrace } from "../utils/re
 import {
 	type OpenAIChatContentPart,
 	type OpenAIChatMessage,
+	type OpenAIChatThinkingBlock,
 	type OpenAIChatTool,
 	type OpenAIChatToolCall,
 	type OpenAIChatToolChoice,
@@ -132,7 +133,7 @@ export function parseRequest(body: unknown, headers?: Headers): ParsedRequest {
 						(m.content ?? undefined) as string | OpenAIChatContentPart[] | undefined,
 						m.tool_calls,
 						(m as { reasoning_content?: string | null }).reasoning_content ?? undefined,
-						(m as { thinking_blocks?: unknown }).thinking_blocks,
+						m.thinking_blocks,
 						data.model,
 						now,
 					),
@@ -260,7 +261,7 @@ function buildAssistantMessage(
 	content: string | OpenAIChatContentPart[] | undefined,
 	toolCalls: OpenAIChatToolCall[] | undefined,
 	reasoningContent: string | undefined,
-	thinkingBlocks: unknown,
+	thinkingBlocks: OpenAIChatThinkingBlock[] | undefined,
 	modelId: string,
 	now: number,
 ): AssistantMessage {
@@ -274,13 +275,13 @@ function buildAssistantMessage(
 	// Echoed opaque `thinking_blocks` (an encrypted trace serialized by
 	// `encodeStream` or `encodeResponse`) become redacted thinking, like the
 	// LiteLLM inbound decode in openai-completions. Replay picks the field.
-	if (Array.isArray(thinkingBlocks)) {
+	if (thinkingBlocks) {
 		for (const entry of thinkingBlocks) {
-			if (typeof entry !== "object" || entry === null) continue;
-			if (Reflect.get(entry, "type") !== "redacted_thinking") continue;
-			const data = Reflect.get(entry, "data");
-			if (typeof data !== "string" || data.length === 0) continue;
-			parts.push({ type: "redactedThinking", data });
+			if (entry.type !== "redacted_thinking" || !entry.data) continue;
+			// Only traces the trace policy can replay are stored; other opaque
+			// payloads have no reasoning field to return on.
+			if (!isEncryptedReasoningTrace(entry.data)) continue;
+			parts.push({ type: "redactedThinking", data: entry.data });
 		}
 	}
 	const text = stringifyContent(content);
@@ -336,15 +337,30 @@ function buildAssistantMessage(
 /**
  * Stamp the replayed turns that carry a Gemini signature or an encrypted reasoning trace as `model`'s own: they
  * came from this gateway model, and a turn labeled as a foreign model loses both in `transformMessages`. Native
- * Gemini transports replay the raw signature; every other transport keeps the stored envelope.
+ * Gemini transports replay the raw signature; every other transport keeps the stored envelope. A trace is adopted
+ * only when `model` can replay it (the trace policy on an OpenAI-compatible host); any other target loses it here,
+ * since a foreign model would forward the ciphertext as its own native reasoning.
  */
 export function adoptReplayedOpaqueReasoning(context: Context, model: Model): void {
 	const nativeGemini =
 		model.api === "google-generative-ai" || model.api === "google-vertex" || model.api === "google-interactions";
+	const replaysTraces =
+		model.api === "openai-completions" &&
+		model.compat !== undefined &&
+		"encryptedReasoningTrace" in model.compat &&
+		model.compat.encryptedReasoningTrace === true;
 	for (const message of context.messages) {
 		if (message.role !== "assistant") continue;
+		const traces = encryptedReasoningTraces(message.content);
+		if (traces.length > 0 && !replaysTraces) {
+			// Keep the turn's own other blocks: only the foreign ciphertext goes.
+			const content = message.content.filter(
+				block => !(block.type === "redactedThinking" && isEncryptedReasoningTrace(block.data)),
+			);
+			message.content = content;
+		}
 		const carriesSignature = message.content.some(block => block.type === "toolCall" && block.thoughtSignature);
-		if (!carriesSignature && encryptedReasoningTraces(message.content).length === 0) continue;
+		if (!carriesSignature && (traces.length === 0 || !replaysTraces)) continue;
 		message.provider = model.provider;
 		message.api = model.api;
 		message.model = model.id;
