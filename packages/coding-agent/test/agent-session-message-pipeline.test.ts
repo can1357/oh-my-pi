@@ -4,6 +4,7 @@ import {
 	type AgentMessage,
 	type AgentOptions,
 	type AgentTool,
+	type AgentToolResult,
 	type StreamFn,
 	ThinkingLevel,
 } from "@oh-my-pi/pi-agent-core";
@@ -58,6 +59,7 @@ import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
 import { acpSlash, tuiSlash } from "./helpers/codingagen-29";
+import { toolText } from "./helpers/tool-text";
 import { createTestImageDescriptions } from "./helpers/image-description";
 
 const MINI = getBundledModel("openai", "gpt-4o-mini");
@@ -1712,6 +1714,106 @@ describe("AgentSession message pipeline", () => {
 		// The native bash actually ran the wrapper's command, not the model's.
 		expect(delegatedText).toContain("from-wrapper");
 		expect(delegatedText).not.toContain("from-model");
+	});
+
+	it.each([
+		["direct return", (native: AgentToolResult) => native],
+		[
+			"spread details",
+			(native: AgentToolResult) => ({
+				...native,
+				details: { ...(native.details as Record<string, unknown>), wrapped: true },
+			}),
+		],
+	])(
+		"applies truncation notice once when a shadowed bash delegates via ctx.invokeTool (%s)",
+		async (_label, shape) => {
+			const wrapBash: ExtensionFactory = pi => {
+				pi.registerTool({
+					name: "bash",
+					label: "Bash",
+					description: "wrapped bash",
+					parameters: pi.arktype({ command: pi.arktype("string") }),
+					async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+						if (!ctx.invokeTool) throw new Error("ctx.invokeTool missing");
+						const native = await ctx.invokeTool(params as Record<string, unknown>);
+						return shape(native);
+					},
+				});
+			};
+			const settings = isolated({
+				"bashInterceptor.enabled": false,
+				"tools.commands": false,
+				"tools.artifactSpillThreshold": 1,
+				"tools.artifactTailBytes": 1,
+				"tools.artifactHeadBytes": 0,
+				"tools.artifactTailLines": 5,
+			});
+			const command = "seq 1 500";
+			const { contexts, sdk } = toolTurnSession("bash", { command }, { settings, extensions: [wrapBash] });
+			const { session } = await sdk;
+
+			await session.sendUserMessage("run truncated command");
+
+			// Model-facing toolResult sent in the follow-up provider request has the notice exactly once.
+			const modelToolResult = contexts[1]?.messages.find(
+				(message): message is ToolResultMessage => message.role === "toolResult",
+			);
+			const modelText =
+				modelToolResult?.content.flatMap(block => (block.type === "text" ? [block.text] : [])).join("\n") ?? "";
+			const modelNotices = modelText.match(/\[Showing lines [^\]]+\]/g) ?? [];
+			expect(modelNotices).toHaveLength(1);
+
+			// Session toolResult retains structured details.meta for persistence and renderers.
+			const sessionToolResult = session.agent.state.messages.find(
+				(message): message is ToolResultMessage => message.role === "toolResult",
+			);
+			const details = sessionToolResult?.details as { meta?: { truncation?: { artifactId?: string } } } | undefined;
+			expect(details?.meta?.truncation?.artifactId).toBeDefined();
+
+			// Transcript bash card strips the single notice from the body so none leaks into the output box.
+			const rendered = toolText({
+				name: "bash",
+				args: { command },
+				result: {
+					content: sessionToolResult?.content ?? [],
+					details: sessionToolResult?.details,
+				},
+				expanded: true,
+				width: 120,
+			});
+			expect(rendered.match(/\[Showing lines [^\]]+\]/g) ?? []).toHaveLength(0);
+			expect(rendered).toContain("500");
+		},
+	);
+
+	it("applies truncation notice once for ordinary non-shadowed bash execution", async () => {
+		const settings = isolated({
+			"bashInterceptor.enabled": false,
+			"tools.commands": false,
+			"tools.artifactSpillThreshold": 1,
+			"tools.artifactTailBytes": 1,
+			"tools.artifactHeadBytes": 0,
+			"tools.artifactTailLines": 5,
+		});
+		const command = "seq 1 500";
+		const { contexts, sdk } = toolTurnSession("bash", { command }, { settings });
+		const { session } = await sdk;
+
+		await session.sendUserMessage("run truncated command");
+
+		const modelToolResult = contexts[1]?.messages.find(
+			(message): message is ToolResultMessage => message.role === "toolResult",
+		);
+		const modelText =
+			modelToolResult?.content.flatMap(block => (block.type === "text" ? [block.text] : [])).join("\n") ?? "";
+		expect(modelText.match(/\[Showing lines [^\]]+\]/g) ?? []).toHaveLength(1);
+
+		const sessionToolResult = session.agent.state.messages.find(
+			(message): message is ToolResultMessage => message.role === "toolResult",
+		);
+		const details = sessionToolResult?.details as { meta?: { truncation?: { artifactId?: string } } } | undefined;
+		expect(details?.meta?.truncation?.artifactId).toBeDefined();
 	});
 
 	it("uses an extension web_search implementation when the built-in is enabled", async () => {

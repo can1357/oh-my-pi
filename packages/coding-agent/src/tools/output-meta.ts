@@ -423,24 +423,89 @@ export function outputMeta(): OutputMetaBuilder {
 // Tool wrapper
 // =============================================================================
 
-/**
- * Append output notice to tool result content if meta is present.
- */
-function appendOutputNotice(content: UserContentBlock[], meta: OutputMeta | undefined): UserContentBlock[] {
-	const notice = formatOutputNotice(meta);
-	if (!notice) return content;
+const noticeAppliedMeta = new WeakMap<OutputMeta, string>();
+const noticeAppliedBlocks = new WeakMap<UserContentBlock, string>();
 
-	const result = [...content];
-	for (let i = result.length - 1; i >= 0; i--) {
-		const item = result[i];
-		if (item.type === "text") {
-			result[i] = { ...item, text: item.text + notice };
-			return result;
+function extractOutputMeta(result: AgentToolResult): OutputMeta | undefined {
+	return isRecord(result.details) && isRecord(result.details.meta) ? (result.details.meta as OutputMeta) : undefined;
+}
+
+/**
+ * Whether `result` still carries the formatted `details.meta` notice from an
+ * earlier {@link applyOutputNotice} pass (e.g. a delegated `ctx.invokeTool`
+ * call or {@link postProcessToolResult}). Checks surviving notice-bearing
+ * content blocks, or that content rebuilt around a previously noticed
+ * `details.meta` still contains that notice.
+ */
+function hasAppliedOutputNotice(result: AgentToolResult): boolean {
+	const meta = extractOutputMeta(result);
+	if (!meta) return false;
+
+	const appliedForMeta = noticeAppliedMeta.get(meta);
+	let formatted: string | undefined;
+	for (let i = result.content.length - 1; i >= 0; i--) {
+		const item = result.content[i];
+		if (item.type !== "text") continue;
+		const applied = noticeAppliedBlocks.get(item);
+		if (applied !== undefined) {
+			formatted ??= formatOutputNotice(meta);
+			if (applied === formatted) return true;
+		}
+		if (appliedForMeta !== undefined) {
+			formatted ??= formatOutputNotice(meta);
+			if (appliedForMeta === formatted && item.text.includes(appliedForMeta.trim())) return true;
 		}
 	}
+	return false;
+}
 
-	result.push({ type: "text", text: notice.trim() });
-	return result;
+/** Carry notice-applied tracking onto a result cloned by secret redaction. */
+function markNoticeApplied(result: AgentToolResult): void {
+	const meta = extractOutputMeta(result);
+	if (!meta) return;
+	const notice = formatOutputNotice(meta);
+	if (!notice) return;
+	noticeAppliedMeta.set(meta, notice);
+	for (let i = result.content.length - 1; i >= 0; i--) {
+		const item = result.content[i];
+		if (item.type === "text") {
+			noticeAppliedBlocks.set(item, notice);
+			return;
+		}
+	}
+}
+
+/**
+ * Append output notice to tool result content if meta is present and has not
+ * already been applied to the surviving content. Preserves `result.details.meta`
+ * for downstream transcript renderers and session persistence.
+ */
+function applyOutputNotice<T extends AgentToolResult>(result: T): T {
+	const meta = extractOutputMeta(result);
+	if (!meta) return result;
+	if (hasAppliedOutputNotice(result)) return result;
+
+	const notice = formatOutputNotice(meta);
+	if (!notice) return result;
+
+	const nextContent = [...result.content];
+	let updatedBlock: UserContentBlock | undefined;
+	for (let i = nextContent.length - 1; i >= 0; i--) {
+		const item = nextContent[i];
+		if (item.type === "text") {
+			updatedBlock = { ...item, text: item.text + notice };
+			nextContent[i] = updatedBlock;
+			break;
+		}
+	}
+	if (!updatedBlock) {
+		updatedBlock = { type: "text", text: notice.trim() };
+		nextContent.push(updatedBlock);
+	}
+
+	noticeAppliedMeta.set(meta, notice);
+	noticeAppliedBlocks.set(updatedBlock, notice);
+	return { ...result, content: nextContent };
 }
 
 const kUnwrappedExecute = Symbol("OutputMeta.UnwrappedExecute");
@@ -715,10 +780,11 @@ export async function postProcessToolResult(
 	toolName: string,
 	context?: AgentToolContext,
 ): Promise<AgentToolResult> {
+	const alreadyNoticed = hasAppliedOutputNotice(result);
 	const safe = context?.toolSecrets?.transformResult(result, toolName) ?? result;
+	if (alreadyNoticed) markNoticeApplied(safe);
 	const processed = await spillLargeResultToArtifact(safe, toolName, context);
-	const meta: OutputMeta | undefined = processed.details?.meta;
-	return meta ? { ...processed, content: appendOutputNotice(processed.content, meta) } : processed;
+	return applyOutputNotice(processed);
 }
 
 async function wrappedExecute(
@@ -735,7 +801,9 @@ async function wrappedExecute(
 	let result: AgentToolResult;
 	try {
 		const raw = await originalExecute.call(this, toolCallId, params, signal, onUpdate, context);
+		const alreadyNoticed = hasAppliedOutputNotice(raw);
 		own = context?.toolSecrets?.transformResult(raw, this.name) ?? raw;
+		if (alreadyNoticed) markNoticeApplied(own);
 		// A program parses the result: elision markers and notices would corrupt its payload, so it
 		// gets the tool's own result with truncation left structured in `details.meta`.
 		if (context?.programmatic) return own;
@@ -743,14 +811,8 @@ async function wrappedExecute(
 		// Spill large results to artifact, truncate to tail
 		result = await spillLargeResultToArtifact(own, this.name, context);
 
-		// Append notices from meta
-		const meta: OutputMeta | undefined = result.details?.meta;
-		if (meta) {
-			result = {
-				...result,
-				content: appendOutputNotice(result.content, meta),
-			};
-		}
+		// Append notices from meta (idempotent when already applied by a delegated call)
+		result = applyOutputNotice(result);
 	} catch (e) {
 		// Re-throw with formatted message so agent-loop sets isError flag
 		throw new Error(renderError(e));
