@@ -37,17 +37,16 @@ import {
 	caretOf,
 	type EditorProps,
 	fieldCaretRevision,
-	fieldHitRow,
 	type FieldScroll,
 	fieldScrollState,
 	graphemes,
+	inputScrollState,
 	lastLayout,
 	lastPaintedField,
 	layoutField,
 	offsetAt,
 	offsetAtRow,
 	type PaintedField,
-	paintedFieldOf,
 	recordPaintedField,
 	rowOf,
 } from "../painters/editor";
@@ -307,14 +306,14 @@ function openField(node: UiNode, cx: WidgetContext): Field {
 	return { node, cx, props, text, cursor, state, selection: node.fieldSelection!, multiline: node.kind === "editor" };
 }
 
-/** Emit an edit replacing `[from, to)` with `insert`, caret to `cursor`; `origin` marks a paste. */
+/** Emit an edit replacing `[from, to)` with `insert`, caret to `cursor`; `origin` marks a paste or pointer move. */
 function emitEdit(
 	field: Field,
 	from: number,
 	to: number,
 	insert: string,
 	cursor: number,
-	origin: Pick<TextEdit, "paste"> = {},
+	origin: Pick<TextEdit, "paste" | "mouse"> = {},
 ): void {
 	field.cx.emit({
 		type: "edit",
@@ -328,10 +327,17 @@ function emitEdit(
 	});
 }
 
-function moveTo(field: Field, cursor: number, anchor: number | null): number {
+function moveTo(field: Field, cursor: number, anchor: number | null): void {
+	const target = Math.max(0, Math.min(field.text.length, cursor));
+	if (target !== field.cursor) emitEdit(field, field.cursor, field.cursor, "", target);
+	const clampedAnchor = anchor === null ? null : Math.max(0, Math.min(field.text.length, anchor));
+	field.selection.anchor = clampedAnchor === target ? null : clampedAnchor;
+}
+
+function moveToPointer(field: Field, cursor: number, anchor: number | null): number {
 	const target = Math.max(0, Math.min(field.text.length, cursor));
 	const moved = target !== field.cursor;
-	if (moved) emitEdit(field, field.cursor, field.cursor, "", target);
+	if (moved) emitEdit(field, field.cursor, field.cursor, "", target, { mouse: true });
 	const after = field.node.props() as EditorProps;
 	const actual = caretOf(after);
 	const maxOffset = Math.min(field.text.length, (after.text ?? "").length);
@@ -576,16 +582,37 @@ function setFieldScroll(node: UiNode, next: FieldScroll): void {
 	scroll.set(next);
 }
 
+function setInputScrollPin(node: UiNode, left: number, width: number, text: string): void {
+	const pin = inputScrollState(node);
+	const prev = pin.peek();
+	if (left <= 0 || width <= 0) {
+		if (prev !== null) pin.set(null);
+		return;
+	}
+	if (prev && prev.left === left && prev.width === width && prev.text === text) return;
+	pin.set({ left, width, text });
+}
+
+function clearInputScrollPin(node: UiNode): void {
+	const pin = inputScrollState(node);
+	if (pin.peek() !== null) pin.set(null);
+}
+
 function currentScrollTop(node: UiNode, painted: PaintedField | undefined, text: string, maxTop: number): number {
 	const stored = fieldScrollState(node).peek();
-	if (painted && painted.text === text && stored === painted.scroll) {
+	if (
+		painted &&
+		painted.text === text &&
+		stored.top === painted.scrollTop &&
+		stored.pinRevision === painted.scrollPinRevision
+	) {
 		return Math.max(0, Math.min(painted.top, maxTop));
 	}
 	return Math.max(0, Math.min(stored.top, maxTop));
 }
 
 function visualRowOf(hit: Hit, at: Cell, visibleRows: number): number {
-	const baseRow = fieldHitRow(hit);
+	const baseRow = hit.field?.hitRow;
 	if (baseRow === undefined) return at.row;
 	if ((baseRow === 0 && at.row < 0) || (baseRow === visibleRows - 1 && at.row > 0)) return baseRow + at.row;
 	return baseRow;
@@ -628,7 +655,7 @@ function resolvePointer(
 	readonly offset: number;
 	readonly painted: PaintedField | undefined;
 } {
-	const painted = paintedFieldOf(hit) ?? lastPaintedField(field.node);
+	const painted = hit.field ?? lastPaintedField(field.node);
 	if (painted) recordPaintedField(field.node, painted);
 	const rows = painted ? layoutField(field.node, field.text, painted.wrapWidth) : lastLayout(field.node);
 	const sameText = painted !== undefined && painted.text === field.text;
@@ -698,7 +725,7 @@ function snapWholeDragOffset(field: Field, offset: number, origin: number): numb
 
 /** Extend an active drag (char, word, or line unit) to `(rowIndex, textCol, offset)`. */
 function extendDrag(field: Field, drag: DragState, at: Cell, hit: Hit, phase: "drag" | "release"): void {
-	const painted = paintedFieldOf(hit) ?? lastPaintedField(field.node);
+	const painted = hit.field ?? lastPaintedField(field.node);
 	const visibleRows = painted && painted.text === field.text ? painted.visibleRows : lastLayout(field.node).length;
 	const visualRow = visualRowOf(hit, at, visibleRows);
 	if (visualRow !== drag.pressVisualRow || at.col !== drag.pressAtCol) {
@@ -710,17 +737,19 @@ function extendDrag(field: Field, drag: DragState, at: Cell, hit: Hit, phase: "d
 	drag.lastVisualRow = visualRow;
 	drag.lastAtCol = at.col;
 	const { offset, painted: resolvedPainted } = resolvePointer(field, at, hit, phase);
+	if (!field.multiline && resolvedPainted)
+		setInputScrollPin(field.node, resolvedPainted.scrollCol, hit.width, field.text);
 	if (drag.unit === "char") {
-		moveTo(field, snapWholeDragOffset(field, offset, drag.originFrom), drag.originFrom);
+		moveToPointer(field, snapWholeDragOffset(field, offset, drag.originFrom), drag.originFrom);
 	} else if (drag.unit === "word") {
 		const [wFrom, wTo] = wordSelectionRange(field, offset);
-		if (wFrom < drag.originFrom) moveTo(field, wFrom, drag.originTo);
-		else moveTo(field, Math.max(drag.originTo, wTo), drag.originFrom);
+		if (wFrom < drag.originFrom) moveToPointer(field, wFrom, drag.originTo);
+		else moveToPointer(field, Math.max(drag.originTo, wTo), drag.originFrom);
 	} else {
 		const lFrom = lineStart(field.text, offset);
 		const lTo = lineEnd(field.text, offset);
-		if (lFrom < drag.originFrom) moveTo(field, lFrom, drag.originTo);
-		else moveTo(field, Math.max(drag.originTo, lTo), drag.originFrom);
+		if (lFrom < drag.originFrom) moveToPointer(field, lFrom, drag.originTo);
+		else moveToPointer(field, Math.max(drag.originTo, lTo), drag.originFrom);
 	}
 	settleField(field, "other", resolvedPainted);
 }
@@ -734,6 +763,7 @@ export const fieldWidget: Widget = {
 		field.state.lastClick = null;
 		const action = handleKey(field, key);
 		if (action === null) return false;
+		if (!field.multiline) clearInputScrollPin(node);
 		settleField(field, action);
 		return true;
 	},
@@ -745,6 +775,7 @@ export const fieldWidget: Widget = {
 		// Controls (escapes included) other than tab and newline would reach the terminal as-is.
 		const normalized = stripControl(paste.text.replace(/\r\n?/g, "\n"));
 		insertText(field, field.multiline ? normalized : normalized.replace(/\n/g, " "), { paste: true });
+		if (!field.multiline) clearInputScrollPin(node);
 		settleField(field, "other");
 		return true;
 	},
@@ -761,20 +792,13 @@ export const fieldWidget: Widget = {
 				return false;
 			}
 			extendDrag(field, drag, at, hit, mouse.action);
-			if (mouse.action === "release") {
-				field.state.drag = null;
-				const latest = caretOf(node.props() as EditorProps);
-				const range = field.selection.range(latest);
-				if (range && range.to > range.from && cx.copy && cx.copyOnSelect?.() !== false) {
-					cx.copy(field.text.slice(range.from, range.to));
-				}
-			}
+			if (mouse.action === "release") field.state.drag = null;
 			return true;
 		}
 		if (mouse.action !== "press") return false;
 		if (mouse.button === "wheel-up" || mouse.button === "wheel-down") {
 			if (!field.multiline) return false;
-			const painted = paintedFieldOf(hit) ?? lastPaintedField(node);
+			const painted = hit.field ?? lastPaintedField(node);
 			if (painted) recordPaintedField(node, painted);
 			const rows = painted ? layoutField(node, field.text, painted.wrapWidth) : lastLayout(node);
 			const limit = painted && Number.isFinite(painted.limit) ? painted.limit : field.props.maxLines;
@@ -798,24 +822,19 @@ export const fieldWidget: Widget = {
 		}
 		cx.emit({ type: "focus", key: cx.keypath });
 		const { rowIndex, visualRow, textCol, offset: target, painted } = resolvePointer(field, at, hit, "press");
+		if (!field.multiline && painted) setInputScrollPin(node, painted.scrollCol, hit.width, field.text);
 		const modal = Boolean(field.props.mode);
 		if (modal) {
 			field.state.drag = null;
 			field.state.lastClick = null;
-			let clickTarget = target;
-			if (field.props.mode === "NORMAL") {
-				const ls = lineStart(field.text, clickTarget);
-				const le = lineEnd(field.text, clickTarget);
-				if (le > ls && clickTarget >= le) clickTarget = previousBoundary(field.text, le);
-			}
-			moveTo(field, clickTarget, null);
+			moveToPointer(field, target, null);
 			settleField(field, "other", painted);
 			return true;
 		}
 		if (shiftOnly) {
 			const anchor = field.selection.anchor ?? field.cursor;
 			field.state.lastClick = null;
-			const landed = moveTo(field, target, anchor);
+			const landed = moveToPointer(field, target, anchor);
 			const activeAnchor = field.selection.anchor;
 			const afterText = (node.props() as EditorProps).text ?? "";
 			field.state.drag = {
@@ -851,19 +870,19 @@ export const fieldWidget: Widget = {
 		let originTo: number;
 		if (count === 2) {
 			const [from, to] = wordSelectionRange(field, target);
-			landed = moveTo(field, to, from);
+			landed = moveToPointer(field, to, from);
 			unit = "word";
 			originFrom = from;
 			originTo = to;
 		} else if (count === 3) {
 			const from = lineStart(field.text, target);
 			const to = lineEnd(field.text, target);
-			landed = moveTo(field, to, from);
+			landed = moveToPointer(field, to, from);
 			unit = "line";
 			originFrom = from;
 			originTo = to;
 		} else {
-			landed = moveTo(field, target, null);
+			landed = moveToPointer(field, target, null);
 			unit = "char";
 			originFrom = landed;
 			originTo = landed;

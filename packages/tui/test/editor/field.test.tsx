@@ -2,7 +2,14 @@
 import { describe, expect, test } from "bun:test";
 import { createRoot, type KeyEvent, signal, type UiEvent, type UiNode } from "../../src";
 import type { MouseEvent } from "../../src/driver/contract";
-import { type EditorProps, fieldScrollState, lastLayout, layoutText, rowOf } from "../../src/term/painters/editor";
+import {
+	type EditorProps,
+	fieldScrollState,
+	lastLayout,
+	lastPaintedField,
+	layoutText,
+	rowOf,
+} from "../../src/term/painters/editor";
 import { paintNode, staticEnvironment } from "../../src/term/paint";
 import { setWidgetKeymap } from "../../src/term/keymap";
 import { widgetContext, widgetFor } from "../../src/term/widgets";
@@ -357,12 +364,17 @@ describe("mouse", () => {
 		const wheel = (row: number, col: number, button: "wheel-up" | "wheel-down", mods: MouseEvent["mods"] = []) => {
 			term.mouse({ action: "press", button, row, col, mods });
 		};
+		const selected = (): string | undefined => {
+			const range = node.fieldSelection?.range(cursor());
+			return range ? text().slice(range.from, range.to) : undefined;
+		};
 		return {
 			term,
 			node,
 			text,
 			cursor,
 			copied,
+			selected,
 			click,
 			wheel,
 			focusCount: () => focusEvents,
@@ -442,7 +454,8 @@ describe("mouse", () => {
 			// Shift+click on the left half of "Queueing " selects [0, 5) and keeps it intact on in-place release
 			// even though repaint collapses the label back to ">> ".
 			m.click(0, 1, ["shift"]);
-			expect(m.copied.at(-1)).toBe(">> he");
+			expect(m.selected()).toBe(">> he");
+			expect(m.copied).toEqual([]);
 			// Clicking offset 5 in raw ">> hello" restores the "Queueing " label, then Shift+click replaces "llo".
 			m.click(0, 5);
 			expect(m.cursor()).toBe(5);
@@ -454,15 +467,38 @@ describe("mouse", () => {
 		}
 	});
 
-	test("horizontally scrolled input keeps viewport steady on click, drag, double-click, Shift+click, and width round-trip", () => {
+	test("horizontally scrolled input keeps viewport steady on click, drag, double-click, Shift+click, and width round-trip while plain inputs match main", () => {
+		// Plain (never-clicked) exact-width input with caret mid-text never reserves a trailing cell or scrolls early.
+		const plain = mountField("input", "012345", { columns: 6, rows: 2 });
+		try {
+			expect(plain.term.screen()[0]).toBe("12345▏");
+			plain.term.press("left");
+			expect(plain.cursor()).toBe(5);
+			expect(plain.term.screen()[0]).toBe("012345");
+		} finally {
+			plain.term.dispose();
+		}
+
+		// Plain (never-clicked) overflowing input follows the caret on keyboard left-arrow without sticky scroll.
+		const plainOverflow = mountField("input", "0123456789abcdef", { columns: 6, rows: 2 });
+		try {
+			expect(plainOverflow.term.screen()[0]).toBe("bcdef▏");
+			plainOverflow.term.press("left");
+			expect(plainOverflow.cursor()).toBe(15);
+			expect(plainOverflow.term.screen()[0]).toBe("abcdef");
+		} finally {
+			plainOverflow.term.dispose();
+		}
+
 		const m = mountField("input", "0123456789abcdef", { columns: 6, rows: 2 });
 		try {
 			// Displayed slice shows "bcdef▏" starting at column 11 ("b").
 			expect(m.term.screen()[0]).toBe("bcdef▏");
-			// Shift+click at col 0 selects "bcdef" and preserves it on in-place release.
+			// Shift+click at col 0 selects "bcdef" and preserves it on in-place release without copying to clipboard.
 			m.click(0, 0, ["shift"]);
 			expect(m.cursor()).toBe(11);
-			expect(m.copied.at(-1)).toBe("bcdef");
+			expect(m.selected()).toBe("bcdef");
+			expect(m.copied).toEqual([]);
 			expect(m.term.screen()[0]).toBe("bcdef");
 			// Plain click at col 0 keeps the viewport steady rather than jumping left.
 			m.click(0, 0);
@@ -477,19 +513,27 @@ describe("mouse", () => {
 			m.term.mouse({ action: "drag", button: "left", row: 0, col: 2, mods: [] });
 			m.term.mouse({ action: "drag", button: "left", row: 0, col: 3, mods: [] });
 			m.term.mouse({ action: "release", button: "left", row: 0, col: 3, mods: [] });
-			expect(m.copied.at(-1)).toBe("bcd");
+			expect(m.selected()).toBe("bcd");
 			expect(m.term.screen()[0]).toBe("bcdef");
 			// Double-clicking col 0 recognizes the repeated click at the same text column.
 			m.term.tick(600);
 			m.click(0, 0);
 			m.click(0, 0);
-			expect(m.copied.at(-1)).toBe("0123456789abcdef");
-			// Moving the caret left past 'b' scrolls the window left on demand.
+			expect(m.selected()).toBe("0123456789abcdef");
+			// Dragging left past col 0 shifts the pinned window left by 1 cell to reveal 'a'.
+			m.term.tick(600);
+			m.term.mouse({ action: "press", button: "left", row: 0, col: 2, mods: [] });
+			m.term.mouse({ action: "drag", button: "left", row: 0, col: -1, mods: [] });
+			m.term.mouse({ action: "release", button: "left", row: 0, col: -1, mods: [] });
+			expect(m.cursor()).toBe(10);
+			expect(m.term.screen()[0]).toBe("abcdef");
+			// Resuming keyboard navigation clears the pointer pin and restores plain caret-following scroll.
 			m.term.tick(600);
 			m.click(0, 0);
 			m.term.press("left");
-			expect(m.cursor()).toBe(10);
-			expect(m.term.screen()[0]).toBe("abcdef");
+			expect(m.cursor()).toBe(9);
+			expect(m.term.screen()[0]).toBe("456789");
+			expect(m.copied).toEqual([]);
 		} finally {
 			m.term.dispose();
 		}
@@ -518,7 +562,7 @@ describe("mouse", () => {
 			expect(exact.term.screen()[0]).toBe("12345");
 			// Double-click at col 0 recognizes the repeated click at textCol=1 and selects the whole token.
 			exact.click(0, 0);
-			expect(exact.copied.at(-1)).toBe("012345");
+			expect(exact.selected()).toBe("012345");
 			expect(exact.term.screen()[0]).toBe("12345▏");
 			// Drag right from col 0 ('1') to col 3 ('4') selects "123" without shifting columns on press.
 			exact.term.tick(600);
@@ -528,15 +572,16 @@ describe("mouse", () => {
 			exact.term.mouse({ action: "drag", button: "left", row: 0, col: 2, mods: [] });
 			exact.term.mouse({ action: "drag", button: "left", row: 0, col: 3, mods: [] });
 			exact.term.mouse({ action: "release", button: "left", row: 0, col: 3, mods: [] });
-			expect(exact.copied.at(-1)).toBe("123");
+			expect(exact.selected()).toBe("123");
 			expect(exact.term.screen()[0]).toBe("12345");
-			// Moving caret left from col 0 ('1') scrolls cleanly back to col 0 ("012345").
+			// Moving caret left from col 0 ('1') clears the pointer pin and reveals "012345".
 			exact.term.tick(600);
 			exact.click(0, 0);
 			expect(exact.cursor()).toBe(1);
 			exact.term.press("left");
 			expect(exact.cursor()).toBe(0);
 			expect(exact.term.screen()[0]).toBe("012345");
+			expect(exact.copied).toEqual([]);
 		} finally {
 			exact.term.dispose();
 		}
@@ -631,14 +676,15 @@ describe("mouse", () => {
 		}
 	});
 
-	test("drag selects across wrapped lines, copies on release, and clears zero-width drags without eating Backspace", () => {
+	test("drag selects across wrapped lines without overwriting OS clipboard and clears zero-width drags without eating Backspace", () => {
 		const m = mountField("editor", "alpha beta\n中文cd", { columns: 20, rows: 4 });
 		try {
 			// Forward drag from 'b' in "beta" to 'c' after "中文".
 			m.term.mouse({ action: "press", button: "left", row: 0, col: 6, mods: [] });
 			m.term.mouse({ action: "drag", button: "left", row: 1, col: 4, mods: [] });
 			m.term.mouse({ action: "release", button: "none", row: 1, col: 4, mods: [] });
-			expect(m.copied).toEqual(["beta\n中文"]);
+			expect(m.selected()).toBe("beta\n中文");
+			expect(m.copied).toEqual([]);
 			m.term.type("X");
 			expect(m.text()).toBe("alpha Xcd");
 
@@ -646,7 +692,8 @@ describe("mouse", () => {
 			m.term.mouse({ action: "press", button: "left", row: 0, col: 6, mods: [] });
 			m.term.mouse({ action: "drag", button: "left", row: 0, col: 8, mods: [] });
 			m.term.mouse({ action: "release", button: "left", row: 0, col: 6, mods: [] });
-			expect(m.copied).toEqual(["beta\n中文"]);
+			expect(m.selected()).toBeUndefined();
+			expect(m.copied).toEqual([]);
 			m.term.press("backspace");
 			expect(m.text()).toBe("alphaXcd");
 		} finally {
@@ -660,10 +707,10 @@ describe("mouse", () => {
 			// Double-click inside "src/a-b.ts." (row 1 after soft wrap) selects "src/a-b.ts".
 			m.click(1, 2);
 			m.click(1, 2);
-			expect(m.copied).toEqual(["src/a-b.ts"]);
+			expect(m.selected()).toBe("src/a-b.ts");
 			// Triple-click within 500ms selects the entire wrapped logical line ("open src/a-b.ts.").
 			m.click(1, 2);
-			expect(m.copied).toEqual(["src/a-b.ts", "open src/a-b.ts."]);
+			expect(m.selected()).toBe("open src/a-b.ts.");
 			// After timeout, a double-click + reversed drag over "second line" keeps "line" selected too.
 			m.term.tick(501);
 			const secondRow = m.term.screen().findIndex(line => line.includes("second"));
@@ -672,7 +719,8 @@ describe("mouse", () => {
 			m.term.mouse({ action: "press", button: "left", row: lineRow, col: 1, mods: [] });
 			m.term.mouse({ action: "drag", button: "left", row: secondRow, col: 1, mods: [] });
 			m.term.mouse({ action: "release", button: "left", row: secondRow, col: 1, mods: [] });
-			expect(m.copied.at(-1)).toBe("second line");
+			expect(m.selected()).toBe("second line");
+			expect(m.copied).toEqual([]);
 			m.term.type("done");
 			expect(m.text()).toBe("open src/a-b.ts.\ndone");
 		} finally {
@@ -821,7 +869,7 @@ describe("mouse", () => {
 			m.term.mouse({ action: "drag", button: "left", row: 1, col: 2, mods: [] });
 			m.term.mouse({ action: "release", button: "left", row: 1, col: 2, mods: [] });
 			expect(m.cursor()).toBe(draft.indexOf("row-2") + 2);
-			expect(m.copied.at(-1)).toBe("w-2\n!! alpha\nro");
+			expect(m.selected()).toBe("w-2\n!! alpha\nro");
 		} finally {
 			m.term.dispose();
 		}
@@ -847,7 +895,7 @@ describe("mouse", () => {
 				for (const ch of line.slice(0, idx)) col += /[\u4e00-\u9fff]/.test(ch) ? 2 : 1;
 				m.click(0, col);
 				m.click(0, col);
-				return m.copied.at(-1);
+				return m.selected();
 			};
 			expect(dbl("~/foo/bar", 3)).toBe("~/foo/bar");
 			expect(dbl("/usr/local/bin", 5)).toBe("/usr/local/bin");
@@ -1161,29 +1209,57 @@ describe("mouse", () => {
 		}
 	});
 
-	test("modal NORMAL mode clamps past-end clicks to the last grapheme, and wheel pin never revives after an external cursor round-trip", () => {
+	test("modal click emits mouse: true without duplicating host modal clamping, and wheel pin never revives after an external cursor round-trip", () => {
 		const draft = Array.from({ length: 8 }, (_, i) => `row-${i}`).join("\n");
-		const m = mountField("editor", draft, {
-			columns: 12,
-			rows: 4,
-			extra: { maxLines: 3, mode: "NORMAL" },
-		});
+		const text = signal(draft);
+		const cursor = signal(draft.length);
+		const edits: Extract<UiEvent, { type: "edit" }>[] = [];
+		const term = createTestTerminal(
+			() => ({
+				dock: (
+					<editor
+						text={text}
+						cursor={cursor}
+						maxLines={3}
+						mode="NORMAL"
+						onEdit={event => {
+							edits.push(event);
+							cursor.set(event.cursor);
+						}}
+					/>
+				),
+			}),
+			{ columns: 12, rows: 4, theme },
+		);
 		try {
-			// Click past end of "row-7" in NORMAL mode clamps to '7' (offset length - 1), not length.
-			m.click(2, 10);
-			expect(m.cursor()).toBe(draft.length - 1);
+			const node = term.surface.dock()[0]!;
+			term.focus(node);
+			term.render();
+			// Click inside row-7 emits `mouse: true` without creating a raw fieldSelection.
+			term.mouse({ action: "press", button: "left", row: 2, col: 2, mods: [] });
+			term.mouse({ action: "release", button: "left", row: 2, col: 2, mods: [] });
+			expect(cursor()).toBe(draft.indexOf("row-7") + 2);
+			expect(edits.at(-1)?.mouse).toBe(true);
+			expect(node.fieldSelection?.anchor).toBeNull();
+			// Clicking past end delegates modal clamping to the host (emits raw end offset with mouse: true).
+			term.mouse({ action: "press", button: "left", row: 2, col: 10, mods: [] });
+			term.mouse({ action: "release", button: "left", row: 2, col: 10, mods: [] });
+			expect(cursor()).toBe(draft.length);
+			expect(edits.at(-1)?.mouse).toBe(true);
 			// Wheel up to top=0.
-			for (let i = 0; i < 4; i++) m.wheel(1, 1, "wheel-up");
-			expect(m.term.screen()[0]).toBe("row-0");
+			for (let i = 0; i < 4; i++) {
+				term.mouse({ action: "press", button: "wheel-up", row: 1, col: 1, mods: [] });
+			}
+			expect(term.screen()[0]).toBe("row-0");
 			// Externally move cursor away and back to the exact same value within one frame (simulating Vim k then j).
-			const saved = m.cursor();
-			m.cursor.set(saved - 6);
-			m.cursor.set(saved);
-			m.term.render();
+			const saved = cursor();
+			cursor.set(saved - 6);
+			cursor.set(saved);
+			term.render();
 			// Viewport must snap back to the caret at row-7 and never revive the old wheel pin.
-			expect(m.term.screen()[2]).toBe("row-7");
+			expect(term.screen()[2]).toBe("row-7▏");
 		} finally {
-			m.term.dispose();
+			term.dispose();
 		}
 	});
 
@@ -1193,7 +1269,7 @@ describe("mouse", () => {
 		["inline", "input"],
 		["inline", "editor"],
 	] as const)(
-		"%s mode supports drag selection, copy on release, and double-click copy inside a modal overlay %s",
+		"%s mode supports drag selection and double-click selection inside a modal overlay %s without copying to OS clipboard",
 		(screen, kind) => {
 			const text = signal("hello world");
 			const cursor = signal(text.peek().length);
@@ -1235,15 +1311,15 @@ describe("mouse", () => {
 				expect(row).toBeGreaterThan(-1);
 				const col0 = rows[row]!.indexOf("hello world");
 
-				// Drag selection and copy on release inside the modal overlay.
+				// Drag selection inside the modal overlay.
 				term.mouse({ action: "press", button: "left", row, col: col0, mods: [] });
 				term.mouse({ action: "drag", button: "left", row, col: col0 + 5, mods: [] });
 				term.mouse({ action: "release", button: "left", row, col: col0 + 5, mods: [] });
 				expect(cursor()).toBe(5);
 				expect(target.fieldSelection?.anchor).toBe(0);
-				expect(copied).toEqual(["hello"]);
+				expect(copied).toEqual([]);
 
-				// Double-click selection and copy on release inside the modal overlay.
+				// Double-click selection inside the modal overlay.
 				term.tick(600);
 				term.mouse({ action: "press", button: "left", row, col: col0 + 7, mods: [] });
 				term.mouse({ action: "release", button: "left", row, col: col0 + 7, mods: [] });
@@ -1251,7 +1327,7 @@ describe("mouse", () => {
 				term.mouse({ action: "release", button: "left", row, col: col0 + 7, mods: [] });
 				expect(cursor()).toBe(11);
 				expect(target.fieldSelection?.anchor).toBe(6);
-				expect(copied).toEqual(["hello", "world"]);
+				expect(copied).toEqual([]);
 			} finally {
 				term.dispose();
 			}
@@ -1293,7 +1369,7 @@ describe("mouse", () => {
 			// Double-clicking col 0 ('甲') selects the visible word "甲乙".
 			cjk.click(0, 0);
 			expect(cjk.cursor()).toBe(6);
-			expect(cjk.copied.at(-1)).toBe("甲乙");
+			expect(cjk.selected()).toBe("甲乙");
 			expect(cjk.term.screen()[0]).toBe("甲乙▏");
 			expect(cjk.term.cursor()).toEqual({ row: 0, col: 4 });
 
@@ -1303,17 +1379,29 @@ describe("mouse", () => {
 			cjk.term.mouse({ action: "drag", button: "left", row: 0, col: 2, mods: [] });
 			cjk.term.mouse({ action: "release", button: "left", row: 0, col: 2, mods: [] });
 			expect(cjk.cursor()).toBe(5);
-			expect(cjk.copied.at(-1)).toBe("甲");
+			expect(cjk.selected()).toBe("甲");
 			expect(cjk.term.screen()[0]).toBe("甲乙");
 
-			// Moving left from col 0 ('甲') scrolls left on demand to reveal '试'.
+			// Dragging left past col 0 ('甲') shifts the pinned window left to reveal '试'.
 			cjk.term.tick(600);
-			cjk.click(0, 0);
-			expect(cjk.cursor()).toBe(4);
-			cjk.term.press("left");
+			cjk.term.mouse({ action: "press", button: "left", row: 0, col: 2, mods: [] });
+			cjk.term.mouse({ action: "drag", button: "left", row: 0, col: -1, mods: [] });
+			cjk.term.mouse({ action: "release", button: "left", row: 0, col: -1, mods: [] });
 			expect(cjk.cursor()).toBe(3);
 			expect(cjk.term.screen()[0]).toBe("试甲乙");
 			expect(cjk.term.cursor()).toEqual({ row: 0, col: 0 });
+
+			// Pressing left arrow clears the pointer pin, collapses the selection to offset 3,
+			// and a second left arrow moves to offset 2 using plain caret-following scroll aligned to glyph edges.
+			cjk.term.press("left");
+			expect(cjk.cursor()).toBe(3);
+			expect(cjk.term.screen()[0]).toBe("文测试");
+			expect(cjk.term.cursor()).toEqual({ row: 0, col: 4 });
+			cjk.term.press("left");
+			expect(cjk.cursor()).toBe(2);
+			expect(cjk.term.screen()[0]).toBe("中文测");
+			expect(cjk.term.cursor()).toEqual({ row: 0, col: 4 });
+			expect(cjk.copied).toEqual([]);
 		} finally {
 			cjk.term.dispose();
 		}
@@ -1350,14 +1438,14 @@ describe("mouse", () => {
 
 			// Double-click col 0 ('文') selects "中文"; double-click col 2 ('a') selects "ab".
 			mixed.click(0, 0);
-			expect(mixed.copied.at(-1)).toBe("中文");
+			expect(mixed.selected()).toBe("中文");
 			expect(mixed.cursor()).toBe(2);
 			expect(mixed.term.cursor()).toEqual({ row: 0, col: 2 });
 
 			mixed.term.tick(600);
 			mixed.click(0, 2);
 			mixed.click(0, 2);
-			expect(mixed.copied.at(-1)).toBe("ab");
+			expect(mixed.selected()).toBe("ab");
 			expect(mixed.cursor()).toBe(4);
 			expect(mixed.term.cursor()).toEqual({ row: 0, col: 4 });
 
@@ -1367,11 +1455,11 @@ describe("mouse", () => {
 			mixed.term.mouse({ action: "drag", button: "left", row: 0, col: 2, mods: [] });
 			mixed.term.mouse({ action: "drag", button: "left", row: 0, col: 3, mods: [] });
 			mixed.term.mouse({ action: "release", button: "left", row: 0, col: 3, mods: [] });
-			expect(mixed.copied.at(-1)).toBe("文a");
+			expect(mixed.selected()).toBe("文a");
 			expect(mixed.cursor()).toBe(3);
 			expect(mixed.term.screen()[0]).toBe("文ab");
 
-			// Left arrow from col 0 ('文') scrolls back cleanly to reveal '中'.
+			// Left arrow from col 0 ('文') clears the pointer pin and reveals "中文ab".
 			mixed.term.tick(600);
 			mixed.click(0, 0);
 			expect(mixed.cursor()).toBe(1);
@@ -1379,6 +1467,7 @@ describe("mouse", () => {
 			expect(mixed.cursor()).toBe(0);
 			expect(mixed.term.screen()[0]).toBe("中文ab");
 			expect(mixed.term.cursor()).toEqual({ row: 0, col: 0 });
+			expect(mixed.copied).toEqual([]);
 		} finally {
 			mixed.term.dispose();
 		}
@@ -1479,6 +1568,77 @@ describe("mouse", () => {
 			term.press("shift+left");
 			expect(cursor()).toBe(0);
 			expect(editor.fieldSelection?.anchor).toBe(2);
+		} finally {
+			term.dispose();
+		}
+	});
+
+	test("sameBlock keeps ancestor blocks cached across unchanged editor repaints and measuring passes do not clobber presented geometry", () => {
+		const text = signal("alpha beta\ngamma delta");
+		const cursor = signal(text.peek().length);
+		const tag = signal("a");
+		const term = createTestTerminal(
+			() => ({
+				dock: (
+					<col>
+						<editor text={text} cursor={cursor} term={{ placeholder: tag() }} />
+					</col>
+				),
+			}),
+			{ columns: 30, rows: 4, theme },
+		);
+		try {
+			const container = term.surface.dock()[0]!;
+			const editor = container.children()[0]!;
+			const env = term.backend.environment;
+			term.focus(editor);
+			term.render();
+			const beforeContainer = paintNode(env, container, 30);
+			expect(lastPaintedField(editor)?.wrapWidth).toBe(30);
+
+			// Change a prop that triggers paintField recompute while leaving rows, cursor, and geometry identical
+			// (placeholder is unused when text is non-empty). Ancestor <col> block must short-circuit via sameBlock.
+			tag.set("b");
+			const afterContainer = paintNode(env, container, 30);
+			expect(afterContainer).toBe(beforeContainer);
+
+			// Measuring paintNode at another width must not overwrite the presented frame's lastPaintedField.
+			paintNode(env, editor, 8);
+			expect(lastPaintedField(editor)?.wrapWidth).toBe(30);
+		} finally {
+			term.dispose();
+		}
+	});
+
+	test("shift+arrow keyboard selection keeps its anchor on async onEdit hosts", () => {
+		const text = signal("hello world");
+		const cursor = signal(5);
+		const pending: Extract<UiEvent, { type: "edit" }>[] = [];
+		const term = createTestTerminal(
+			() => ({
+				dock: (
+					<editor
+						text={text}
+						cursor={cursor}
+						onEdit={event => {
+							// Defer applying the edit (simulates an async host whose props update after emitEdit returns).
+							pending.push(event);
+						}}
+					/>
+				),
+			}),
+			{ columns: 20, rows: 3, theme },
+		);
+		try {
+			const editor = term.surface.dock()[0]!;
+			term.focus(editor);
+			term.render();
+			term.press("shift+left");
+			expect(pending).toHaveLength(1);
+			expect(pending[0]?.cursor).toBe(4);
+			expect(pending[0]?.mouse).toBeUndefined();
+			// moveTo must not drop the keyboard selection anchor merely because props.cursor has not updated yet.
+			expect(editor.fieldSelection?.anchor).toBe(5);
 		} finally {
 			term.dispose();
 		}

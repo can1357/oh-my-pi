@@ -25,7 +25,17 @@ import { sgrPair } from "../../text/ansi";
 import { hyperlink } from "../../text/osc";
 import { TAB_WIDTH, truncate, visibleWidth, widthEpoch } from "../../text/width";
 import { nodeState } from "../widgets";
-import { type Block, type Cell, definePainter, type Hit, type PaintContext } from "../paint";
+import {
+	type Block,
+	type Cell,
+	definePainter,
+	type Hit,
+	type PaintContext,
+	type PaintedField,
+	type PaintedRowLabel,
+} from "../paint";
+
+export type { PaintedField, PaintedRowLabel };
 
 // ─── Graphemes ──────────────────────────────────────────────────────────────
 
@@ -249,13 +259,6 @@ export function caretCell(text: string, rows: readonly EditorRow[], offset: numb
 	return { row, col: columnOf(text, rows[row]!, offset) };
 }
 
-/** One labeled range drawn on a painted row (`from..to` rendered as `width` cells). */
-export interface PaintedRowLabel {
-	readonly from: number;
-	readonly to: number;
-	readonly width: number;
-}
-
 /**
  * The offset in `row` nearest cell column `col`, accounting for any labeled
  * ranges drawn in place of their characters. Past the text it is the text's
@@ -318,6 +321,18 @@ export function fieldScrollState(node: UiNode): Signal<FieldScroll> {
 	return nodeState<FieldScroll>(node, "scroll", () => ({ top: 0 }));
 }
 
+/** Pointer-active horizontal scroll pin for a single-line `input` (null for plain/keyboard-driven inputs). */
+export interface InputScrollPin {
+	readonly left: number;
+	readonly width: number;
+	readonly text: string;
+}
+
+/** Reactive horizontal scroll pin for a pointer-active `input` node. */
+export function inputScrollState(node: UiNode): Signal<InputScrollPin | null> {
+	return nodeState<InputScrollPin | null>(node, "inputScroll", () => null);
+}
+
 const kRevision = Symbol("pi-tui.editor.revision");
 
 interface RevisionHolder {
@@ -361,38 +376,12 @@ export function fieldCaretRevision(node: UiNode): number {
 	return entry.read();
 }
 
-/** Immutable viewport geometry from one paint of a field, carried on its hits for pointer and wheel handling. */
-export interface PaintedField {
-	readonly text: string;
-	readonly wrapWidth: number;
-	readonly top: number;
-	readonly limit: number;
-	readonly visibleRows: number;
-	readonly totalRows: number;
-	readonly promptWidth: number;
-	readonly scrollCol: number;
-	readonly rowLabels: readonly (readonly PaintedRowLabel[])[];
-	/** The `FieldScroll` signal snapshot observed when this block was painted. */
-	readonly scroll: FieldScroll;
-	/** Visible field row index when a container split the field into single-row hits (non-contiguous shapes). */
-	readonly hitRow?: number;
-}
-
 const kWrapWidth = Symbol("pi-tui.editor.wrap-width");
 const kPainted = Symbol("pi-tui.editor.painted");
-const kPaintedMeta = Symbol("pi-tui.editor.painted-meta");
-
-interface FieldHitMeta extends PaintedField {
-	readonly [kPaintedMeta]: true;
-}
 
 interface FieldPaintHolder {
 	[kWrapWidth]?: number;
 	[kPainted]?: PaintedField;
-}
-
-function isFieldHitMeta(value: unknown): value is FieldHitMeta {
-	return typeof value === "object" && value !== null && kPaintedMeta in value;
 }
 
 /**
@@ -404,42 +393,16 @@ export function lastWrapWidth(node: UiNode): number | undefined {
 	return (node as FieldPaintHolder)[kWrapWidth];
 }
 
-/** The geometry from `node`'s last paint, or undefined before the first paint. */
+/** The geometry from `node`'s last presented terminal frame, or undefined before presentation. */
 export function lastPaintedField(node: UiNode): PaintedField | undefined {
 	return (node as FieldPaintHolder)[kPainted];
 }
 
-/** Sync `node`'s fallback paint geometry from an active hit (e.g. after a `paintNode` size-cache hit). */
+/** Sync `node`'s fallback paint geometry from a presented viewport hit or active pointer hit. */
 export function recordPaintedField(node: UiNode, painted: PaintedField): void {
 	const holder = node as FieldPaintHolder;
 	holder[kWrapWidth] = painted.wrapWidth;
 	holder[kPainted] = painted;
-}
-
-/** The immutable `PaintedField` snapshot carried on `hit`, if any. */
-export function paintedFieldOf(hit: Hit | undefined): PaintedField | undefined {
-	return hit && isFieldHitMeta(hit.meta) ? hit.meta : undefined;
-}
-
-/** Return a copy of `hit` with horizontal column scroll `scrollCol` recorded in its painted geometry. */
-export function withFieldScrollCol(hit: Hit, scrollCol: number): Hit {
-	const painted = paintedFieldOf(hit);
-	if (!painted) return hit;
-	const meta: FieldHitMeta = { ...painted, scrollCol, [kPaintedMeta]: true };
-	return { ...hit, meta };
-}
-
-/** Return a copy of a single-row hit rect tagged with its visible field row index (for non-contiguous shapes). */
-export function withFieldHitRow(hit: Hit, row: number): Hit {
-	const painted = paintedFieldOf(hit);
-	if (!painted) return hit;
-	const meta: FieldHitMeta = { ...painted, hitRow: row, [kPaintedMeta]: true };
-	return { ...hit, meta };
-}
-
-/** Visible field row index recorded on `hit`, if any. */
-export function fieldHitRow(hit: Hit): number | undefined {
-	return paintedFieldOf(hit)?.hitRow;
 }
 
 /** The rows of `node`'s text as it was last painted (one row per logical line before any paint). */
@@ -845,7 +808,7 @@ export function paintField(node: UiNode, cx: PaintContext, options?: { wrap?: bo
 			cursor = { row: r - top, col };
 		}
 	}
-	const meta: FieldHitMeta = {
+	const field: PaintedField = {
 		text,
 		wrapWidth,
 		top,
@@ -855,13 +818,12 @@ export function paintField(node: UiNode, cx: PaintContext, options?: { wrap?: bo
 		promptWidth,
 		scrollCol: 0,
 		rowLabels: paintedLabels,
-		scroll: stored,
-		[kPaintedMeta]: true,
+		scrollTop: stored.top,
+		...(stored.pinRevision !== undefined ? { scrollPinRevision: stored.pinRevision } : {}),
 	};
-	(node as FieldPaintHolder)[kPainted] = meta;
 	const hits: Hit[] | undefined =
 		out.length > 0 && cx.width > 0
-			? [{ row: 0, col: 0, width: cx.width, height: out.length, node, meta }]
+			? [{ row: 0, col: 0, width: cx.width, height: out.length, node, field }]
 			: undefined;
 	return { rows: out, ...(cursor ? { cursor } : {}), ...(hits ? { hits } : {}) };
 }

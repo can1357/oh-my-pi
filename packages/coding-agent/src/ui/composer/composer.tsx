@@ -2489,15 +2489,15 @@ export class Composer {
 			if (event.cursor !== before.cursor) this.#closeCompletion();
 			this.#typingAt = -1;
 			this.#provisionalSpace = undefined;
-			const doc = this.#document.peek();
 			let next = this.#clampCaret(event.cursor, before.cursor);
-			if (this.#vim?.mode() === "normal") {
+			if (event.mouse && this.#vim?.mode() === "normal") {
+				const doc = this.#document.peek();
 				const ls = lineStart(text, next);
 				const le = lineEnd(text, next);
 				if (le > ls && next >= le) {
 					const last = previousBoundary(text, le);
 					const atom = doc.atoms.find(a => last >= a.from && last < a.to);
-					next = atom ? atom.from : last;
+					next = Math.max(this.#hiddenSigil(), atom ? atom.from : last);
 				}
 			}
 			this.#cursor.set(next);

@@ -19,7 +19,7 @@ import {
 	composerShape,
 	registerComposerShape,
 } from "../../../src/ui/composer";
-import { formatAtomChip } from "../../../src/atoms";
+import { formatAtomChip, richTextToPlainCopy } from "../../../src/atoms";
 import { composerShapePreviewRows } from "../../../src/ui/styles/overlays/composer-shape-preview";
 import { typeKeys, withKeybindings } from "../../helpers/tcodingagen30-composer";
 import { fixtureProvider, sendPaste, settle } from "./harness";
@@ -915,7 +915,8 @@ describe("composer mouse click and wheel", () => {
 		try {
 			term.focus(composer.field);
 			term.type("see ");
-			sendPaste(composer.node, composer.field, lines(12));
+			const pasteBody = lines(12);
+			sendPaste(composer.node, composer.field, pasteBody);
 			term.type(" end");
 			term.render();
 			const screen = term.screen();
@@ -925,12 +926,14 @@ describe("composer mouse click and wheel", () => {
 			term.mouse({ action: "press", button: "left", row, col: chipCol + 4, mods: [] });
 			term.mouse({ action: "release", button: "left", row, col: chipCol + 4, mods: [] });
 			expect(composer.cursor()).toBe(4);
-			// Double-clicking inside the paste chip selects and copies the complete chip, never a partial slice.
+			// Double-clicking inside the paste chip selects the complete chip without overwriting the OS clipboard,
+			// and Composer.copySelection() yields the full paste payload rather than the chip display label.
 			term.mouse({ action: "press", button: "left", row, col: chipCol + 4, mods: [] });
 			term.mouse({ action: "release", button: "left", row, col: chipCol + 4, mods: [] });
-			expect(copied).toEqual([PASTE_LABEL]);
+			expect(copied).toEqual([]);
+			expect(richTextToPlainCopy(composer.copySelection()!.richText)).toBe(pasteBody);
 			// Dragging from before the chip past it and back to its start clears the zero-width anchor
-			// so nothing copies and Right arrow is unblocked.
+			// so nothing stays selected and Right arrow is unblocked.
 			term.tick(600);
 			term.mouse({ action: "press", button: "left", row, col: chipCol, mods: [] });
 			term.mouse({ action: "drag", button: "left", row, col: chipCol + 6, mods: [] });
@@ -938,7 +941,8 @@ describe("composer mouse click and wheel", () => {
 			term.mouse({ action: "release", button: "left", row, col: chipCol, mods: [] });
 			expect(composer.cursor()).toBe(4);
 			expect(composer.field.fieldSelection?.anchor).toBeNull();
-			expect(copied).toEqual([PASTE_LABEL]);
+			expect(composer.copySelection()).toBeUndefined();
+			expect(copied).toEqual([]);
 			// Faint composer (ask holds keys) does not register clicks, and turning faint mid-drag cancels capture.
 			term.mouse({ action: "press", button: "left", row, col: chipCol - 4, mods: [] });
 			term.mouse({ action: "drag", button: "left", row, col: chipCol - 2, mods: [] });
@@ -947,7 +951,7 @@ describe("composer mouse click and wheel", () => {
 			term.mouse({ action: "drag", button: "left", row, col: chipCol - 1, mods: [] });
 			term.mouse({ action: "release", button: "left", row, col: chipCol - 1, mods: [] });
 			expect(composer.cursor()).toBe(2);
-			expect(copied).toEqual([PASTE_LABEL]);
+			expect(copied).toEqual([]);
 			term.mouse({ action: "press", button: "left", row, col: chipCol - 3, mods: [] });
 			expect(composer.cursor()).toBe(2);
 		} finally {
@@ -1041,7 +1045,8 @@ describe("composer mouse click and wheel", () => {
 			expect(term.screen()[firstRow]).toContain("row3");
 			term.mouse({ action: "drag", button: "left", row: secondRow, col: 4, mods: [] });
 			term.mouse({ action: "release", button: "left", row: secondRow, col: 4, mods: [] });
-			expect(copied.at(-1)).toBe("w3\nro");
+			expect(richTextToPlainCopy(composer.copySelection()!.richText)).toBe("w3\nro");
+			expect(copied).toEqual([]);
 			// Dragging above the top visible row auto-scrolls up through row2 -> row1 -> row0 and clamps to start.
 			term.tick(600);
 			term.mouse({ action: "press", button: "left", row: secondRow, col: 5, mods: [] });
@@ -1094,17 +1099,19 @@ describe("composer mouse click and wheel", () => {
 			term.mouse({ action: "press", button: "left", row: row0, col: col0 + 5, mods: [] });
 			term.mouse({ action: "drag", button: "left", row: row0, col: 0, mods: [] });
 			term.mouse({ action: "release", button: "left", row: row0, col: 0, mods: [] });
-			expect(copied).toEqual(["hello"]);
+			expect(richTextToPlainCopy(composer.copySelection()!.richText)).toBe("hello");
+			expect(copied).toEqual([]);
 			// Double-click selects "world"; triple-click selects full first line; typing replaces it.
 			term.tick(600);
 			term.mouse({ action: "press", button: "left", row: row0, col: col0 + 7, mods: [] });
 			term.mouse({ action: "release", button: "left", row: row0, col: col0 + 7, mods: [] });
 			term.mouse({ action: "press", button: "left", row: row0, col: col0 + 7, mods: [] });
 			term.mouse({ action: "release", button: "left", row: row0, col: col0 + 7, mods: [] });
-			expect(copied.at(-1)).toBe("world");
+			expect(richTextToPlainCopy(composer.copySelection()!.richText)).toBe("world");
 			term.mouse({ action: "press", button: "left", row: row0, col: col0 + 7, mods: [] });
 			term.mouse({ action: "release", button: "left", row: row0, col: col0 + 7, mods: [] });
-			expect(copied.at(-1)).toBe("hello world");
+			expect(richTextToPlainCopy(composer.copySelection()!.richText)).toBe("hello world");
+			expect(copied).toEqual([]);
 			term.type("replaced");
 			expect(composer.text()).toBe("replaced\nsecond line");
 
@@ -1234,6 +1241,19 @@ describe("composer mouse click and wheel", () => {
 			term.mouse({ action: "press", button: "left", row: chipRow, col: 25, mods: [] });
 			term.mouse({ action: "release", button: "left", row: chipRow, col: 25, mods: [] });
 			expect(composer.cursor()).toBe(4);
+
+			// Non-mouse cursor-only TextEdit (native/Tern or host caret move) is not rewritten by the mouse Normal clamp.
+			const plainDraft = composer.text();
+			composer.field.handlers.onEdit?.({
+				type: "edit",
+				key: "input",
+				from: 0,
+				to: 0,
+				text: "",
+				cursor: plainDraft.length,
+				len: plainDraft.length,
+			});
+			expect(composer.cursor()).toBe(plainDraft.length);
 		} finally {
 			term.dispose();
 		}
@@ -1302,7 +1322,8 @@ describe("composer mouse click and wheel", () => {
 		try {
 			term.focus(composer.field);
 			term.type("see ");
-			sendPaste(composer.node, composer.field, lines(12));
+			const pasteBody = lines(12);
+			sendPaste(composer.node, composer.field, pasteBody);
 			term.type("end");
 			term.render();
 			const draft = composer.text();
@@ -1314,6 +1335,7 @@ describe("composer mouse click and wheel", () => {
 			const startCol = screen[row]!.indexOf("see ");
 			const chipCol = screen[row]!.indexOf(PASTE_LABEL);
 			const endCol = chipCol + chipWidth + (draft.length - chipTo);
+			const fullLogical = `see ${pasteBody} end`;
 
 			// Drag rightward column-by-column from before "see " across the entire chip to the end.
 			term.mouse({ action: "press", button: "left", row, col: startCol, mods: [] });
@@ -1330,7 +1352,8 @@ describe("composer mouse click and wheel", () => {
 			for (let col = chipCol + 2; col < chipCol + chipWidth; col++) {
 				expect(rightCursors[col - startCol - 1]).toBe(chipTo);
 			}
-			expect(copied.at(-1)).toBe(draft);
+			expect(richTextToPlainCopy(composer.copySelection()!.richText)).toBe(fullLogical);
+			expect(copied).toEqual([]);
 
 			// Drag leftward column-by-column from the end back across the entire chip to startCol.
 			term.tick(600);
@@ -1348,16 +1371,17 @@ describe("composer mouse click and wheel", () => {
 			for (let col = chipCol + chipWidth - 1; col >= chipCol + 2; col--) {
 				expect(leftCursors[endCol - 1 - col]).toBe(chipFrom);
 			}
-			expect(copied.at(-1)).toBe(draft);
+			expect(richTextToPlainCopy(composer.copySelection()!.richText)).toBe(fullLogical);
+			expect(copied).toEqual([]);
 
-			// Stopping mid-chip on either direction copies the whole chip rather than an alternating slice.
+			// Stopping mid-chip on either direction selects the whole chip and Composer.copySelection() yields its payload.
 			term.tick(600);
 			term.mouse({ action: "press", button: "left", row, col: startCol, mods: [] });
 			for (let col = startCol + 1; col <= chipCol + 3; col++) {
 				term.mouse({ action: "drag", button: "left", row, col, mods: [] });
 			}
 			term.mouse({ action: "release", button: "left", row, col: chipCol + 3, mods: [] });
-			expect(copied.at(-1)).toBe(`see ${PASTE_LABEL}`);
+			expect(richTextToPlainCopy(composer.copySelection()!.richText)).toBe(`see ${pasteBody}`);
 
 			term.tick(600);
 			term.mouse({ action: "press", button: "left", row, col: endCol, mods: [] });
@@ -1365,7 +1389,8 @@ describe("composer mouse click and wheel", () => {
 				term.mouse({ action: "drag", button: "left", row, col, mods: [] });
 			}
 			term.mouse({ action: "release", button: "left", row, col: chipCol + 3, mods: [] });
-			expect(copied.at(-1)).toBe(draft.slice(chipFrom));
+			expect(richTextToPlainCopy(composer.copySelection()!.richText)).toBe(`${pasteBody} end`);
+			expect(copied).toEqual([]);
 		} finally {
 			term.dispose();
 		}

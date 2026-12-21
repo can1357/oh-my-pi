@@ -76,6 +76,7 @@ import {
 import { TranscriptSearch } from "./transcript-search";
 import { TranscriptPointer } from "./transcript-pointer";
 import { type WidgetContext, widgetContext, widgetFor } from "./widgets";
+import { recordPaintedField } from "./painters/editor";
 import "./painters";
 
 /** Tick of a block drawing smooth motion (a shimmer sweep), ms. */
@@ -1807,13 +1808,14 @@ export class TermBackend {
 			pageRows: Math.max(1, this.#driver.rows - 2),
 			...(capturePointer ? { capturePointer } : {}),
 			now: this.#options.clock ?? (() => performance.now()),
-			...(this.#options.copySelection ? { copy: this.#options.copySelection } : {}),
-			copyOnSelect: this.#options.copyOnSelect ?? (() => true),
 		});
 	}
 
 	#setHits(hits: { readonly hit: Hit; readonly top: number; readonly left: number }[]): void {
 		this.#hits = hits;
+		for (const entry of hits) {
+			if (entry.hit.field) recordPaintedField(entry.hit.node, entry.hit.field);
+		}
 		const captured = this.#captured;
 		if (captured && !hits.some(entry => entry.hit.node === captured.node)) this.#cancelCapture();
 	}
@@ -1882,7 +1884,6 @@ export class TermBackend {
 					this.#onKey(event.key);
 					break;
 				case "paste": {
-					this.#cancelCapture();
 					const focused = this.#surface.focused();
 					const path = focused ? pathTo(this.#regions(), focused) : [];
 					if (bubblePaste(path, event.paste)) break;
@@ -1900,7 +1901,6 @@ export class TermBackend {
 	}
 
 	#onKey(key: KeyEvent): void {
-		if (key.kind !== "release") this.#cancelCapture();
 		const focused = this.#surface.focused();
 		const path = focused ? pathTo(this.#regions(), focused) : [];
 		if (bubbleKey(path, key)) return;

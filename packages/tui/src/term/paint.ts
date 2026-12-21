@@ -24,6 +24,32 @@ export interface Cell {
 	readonly col: number;
 }
 
+/** One labeled range drawn on a painted editor/input row (`from..to` rendered as `width` cells). */
+export interface PaintedRowLabel {
+	readonly from: number;
+	readonly to: number;
+	readonly width: number;
+}
+
+/** Immutable viewport geometry from one paint of an `editor`/`input` field, carried on its hits. */
+export interface PaintedField {
+	readonly text: string;
+	readonly wrapWidth: number;
+	readonly top: number;
+	readonly limit: number;
+	readonly visibleRows: number;
+	readonly totalRows: number;
+	readonly promptWidth: number;
+	readonly scrollCol: number;
+	readonly rowLabels: readonly (readonly PaintedRowLabel[])[];
+	/** `FieldScroll.top` observed when this block was painted. */
+	readonly scrollTop: number;
+	/** `FieldScroll.pinRevision` observed when this block was painted. */
+	readonly scrollPinRevision?: number;
+	/** Visible field row index when a container split the field into single-row hits (non-contiguous shapes). */
+	readonly hitRow?: number;
+}
+
 /** A rectangle inside a block that a mouse event resolves to. */
 export interface Hit {
 	readonly row: number;
@@ -36,8 +62,8 @@ export interface Hit {
 	readonly item?: string;
 	/** The action a click runs (buttons). */
 	readonly act?: string;
-	/** Terminal-only painter payload carried with the hit across container offsets. */
-	readonly meta?: unknown;
+	/** Painted viewport geometry for an `editor`/`input` hit, preserved across container hit transforms. */
+	readonly field?: PaintedField;
 }
 
 /** What a painter returns: rows (none wider than the width it got), plus cursor and hit regions. */
@@ -76,6 +102,38 @@ export interface Block {
 	readonly heading?: number;
 }
 
+function samePaintedField(a: PaintedField | undefined, b: PaintedField | undefined): boolean {
+	if (a === b) return true;
+	if (!a || !b) return false;
+	if (
+		a.text !== b.text ||
+		a.wrapWidth !== b.wrapWidth ||
+		a.top !== b.top ||
+		a.limit !== b.limit ||
+		a.visibleRows !== b.visibleRows ||
+		a.totalRows !== b.totalRows ||
+		a.promptWidth !== b.promptWidth ||
+		a.scrollCol !== b.scrollCol ||
+		a.scrollTop !== b.scrollTop ||
+		a.scrollPinRevision !== b.scrollPinRevision ||
+		a.hitRow !== b.hitRow ||
+		a.rowLabels.length !== b.rowLabels.length
+	)
+		return false;
+	for (let i = 0; i < a.rowLabels.length; i++) {
+		const ra = a.rowLabels[i]!;
+		const rb = b.rowLabels[i]!;
+		if (ra === rb) continue;
+		if (ra.length !== rb.length) return false;
+		for (let j = 0; j < ra.length; j++) {
+			const la = ra[j]!;
+			const lb = rb[j]!;
+			if (la.from !== lb.from || la.to !== lb.to || la.width !== lb.width) return false;
+		}
+	}
+	return true;
+}
+
 /** Every observable part of the block counts, including pointer routing when no cell changed. */
 function sameBlock(a: Block, b: Block): boolean {
 	if (a === b) return true;
@@ -110,7 +168,7 @@ function sameBlock(a: Block, b: Block): boolean {
 					x.col !== y.col ||
 					x.width !== y.width ||
 					x.height !== y.height ||
-					x.meta !== y.meta)
+					!samePaintedField(x.field, y.field))
 			)
 				return false;
 		}

@@ -19,7 +19,6 @@ import {
 	type Hit,
 	type PaintContext,
 } from "@oh-my-pi/pi-tui/term/paint";
-import { withFieldHitRow } from "@oh-my-pi/pi-tui/term/painters/editor";
 import { sgrPair } from "@oh-my-pi/pi-tui/text/ansi";
 import { visibleWidth } from "@oh-my-pi/pi-tui/text/width";
 import { fgSgr } from "@oh-my-pi/pi-tui/theme/color";
@@ -141,9 +140,14 @@ function paintComposer(node: UiNode, cx: PaintContext): Block {
 			const contiguous = textRows.every((row, i) => row === textRows[0]! + i);
 			hits = contiguous
 				? [{ ...fieldHit, row: textRows[0]!, col: hitCol, width: hitWidth, height: textRows.length }]
-				: textRows.map((row, i) =>
-						withFieldHitRow({ ...fieldHit, row, col: hitCol, width: hitWidth, height: 1 }, i),
-					);
+				: textRows.map((row, i) => ({
+						...fieldHit,
+						row,
+						col: hitCol,
+						width: hitWidth,
+						height: 1,
+						...(fieldHit.field ? { field: { ...fieldHit.field, hitRow: i } } : {}),
+					}));
 		}
 	}
 

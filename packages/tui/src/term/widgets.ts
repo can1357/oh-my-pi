@@ -34,10 +34,6 @@ export interface WidgetContext {
 	capturePointer?(onCancel?: () => void): void;
 	/** Terminal clock in ms (scripted in tests), for multi-click timing. */
 	now?(): number;
-	/** Copy plain text through the host's clipboard service, if configured. */
-	copy?(text: string): void;
-	/** Whether mouse selection copies to the clipboard on release. */
-	copyOnSelect?(): boolean;
 	/** Whether `node` or an ancestor handles `edit` events (absent: assume handled). */
 	readonly handlesEdit?: boolean;
 }
@@ -110,8 +106,6 @@ export function widgetContext(
 		readonly pageRows: number;
 		capturePointer?(onCancel?: () => void): void;
 		now?(): number;
-		copy?(text: string): void;
-		copyOnSelect?(): boolean;
 	},
 ): WidgetContext {
 	const node = path[path.length - 1]!;
@@ -125,8 +119,6 @@ export function widgetContext(
 		pageRows: host.pageRows,
 		...(host.capturePointer ? { capturePointer: host.capturePointer } : {}),
 		...(host.now ? { now: host.now } : {}),
-		...(host.copy ? { copy: host.copy } : {}),
-		...(host.copyOnSelect ? { copyOnSelect: host.copyOnSelect } : {}),
 		handlesEdit: path.some(entry => Boolean(entry.handlers.onEdit || entry.handlers.onEvent)),
 	};
 }
