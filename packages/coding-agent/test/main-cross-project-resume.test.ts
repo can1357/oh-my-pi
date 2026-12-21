@@ -254,6 +254,57 @@ describe.each(PIN_CASES)("after the --cwd pin a session that %s", (_name, source
 	});
 });
 
+it("files /new in --cwd's session directory after a pinned session switches to one recorded there", async () => {
+	const root = await tempRoot("omp-xproj-pin-switch-");
+	const recordedProject = path.join(root, "recorded");
+	const pinnedProject = path.join(root, "pinned");
+	await Promise.all([fsp.mkdir(recordedProject), fsp.mkdir(pinnedProject)]);
+	const { manager } = await openForPinTest("opened", root, recordedProject);
+	try {
+		manager.setCwdWithoutRelocation(pinnedProject);
+		const target = path.join(root, "target.jsonl");
+		await Bun.write(
+			target,
+			`${JSON.stringify({ type: "session", id: "target", cwd: pinnedProject, timestamp: new Date(0).toISOString() })}\n`,
+		);
+		await manager.setSessionFile(target);
+		await manager.newSession();
+		expect(path.dirname(manager.getSessionFile() ?? "")).toBe(SessionManager.getDefaultSessionDir(pinnedProject));
+	} finally {
+		await manager.close();
+	}
+});
+
+it.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
+	"files /new in --cwd's bucket after a pinned session switches to one whose directory cannot be entered",
+	async () => {
+		const root = await tempRoot("omp-xproj-pin-blocked-");
+		const recordedProject = path.join(root, "recorded");
+		const pinnedProject = path.join(root, "pinned");
+		const blockedProject = path.join(root, "blocked");
+		await Promise.all([fsp.mkdir(recordedProject), fsp.mkdir(pinnedProject), fsp.mkdir(blockedProject)]);
+		const { manager, expectedRoot } = await openForPinTest("created-custom-root", root, recordedProject);
+		if (!expectedRoot) throw new Error("expected a custom sessions root");
+		await fsp.chmod(blockedProject, 0o000);
+		try {
+			manager.setCwdWithoutRelocation(pinnedProject);
+			const target = path.join(root, "target.jsonl");
+			await Bun.write(
+				target,
+				`${JSON.stringify({ type: "session", id: "target", cwd: blockedProject, timestamp: new Date(0).toISOString() })}\n`,
+			);
+			await manager.setSessionFile(target);
+			await manager.newSession();
+			expect(path.dirname(manager.getSessionFile() ?? "")).toBe(
+				path.join(expectedRoot, path.basename(SessionManager.getDefaultSessionDir(pinnedProject))),
+			);
+		} finally {
+			await fsp.chmod(blockedProject, 0o700);
+			await manager.close();
+		}
+	},
+);
+
 it.each([
 	["keeps a pinned session's custom sessions root", "created-custom-root"],
 	["takes no sessions root from a bucket-named backup folder", "opened-from-backup"],

@@ -11,7 +11,7 @@
 ### Changed
 
 - Claude Opus 5.6 and Sonnet 5.6 turns that fail schema enforcement are now discarded and retried at most three times.
-- `omp --resume <id> --cwd <dir>` now fails when the session was recorded in another directory omp can enter, instead of quietly working in that directory. The error suggests `--fork <id>` with the same `--cwd` to continue the conversation there; `--restore` resumes in `--cwd` instead. `--fork` is now listed in `omp --help` ([#22669](https://github.com/can1357/oh-my-pi/pull/22669) by [@Dangerboi](https://github.com/Dangerboi)).
+- `omp --resume <id> --cwd <dir>` now fails when the session was recorded in another directory omp can enter, instead of quietly working in that directory. The error suggests `--fork <id>` with the same `--cwd` to continue the conversation there; `--restore` resumes in `--cwd` instead ([#22669](https://github.com/can1357/oh-my-pi/pull/22669) by [@Dangerboi](https://github.com/Dangerboi)).
 
 ### Fixed
 

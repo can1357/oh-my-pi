@@ -3304,9 +3304,13 @@ export class SessionManager {
 			// Header cwd not enterable: keep runtime cwd but mark fallback
 			// so workspace changes stay runtime-only until the transcript
 			// is relocated.
+			// An earlier fallback or pin left the session folder on another
+			// project's: settle it while the header still names that project.
+			this.#reconcileSessionDirForFallback();
 			this.#fallbackRuntimeOnly = true;
 		} else {
-			this.#fallbackRuntimeOnly = false;
+			// Recorded in the runtime cwd: a fallback or pin left the session folder on another project's.
+			this.#reconcileSessionDirForFallback();
 		}
 
 		this.#applyEntries(header, fileEntries.slice(1) as SessionEntry[]);
