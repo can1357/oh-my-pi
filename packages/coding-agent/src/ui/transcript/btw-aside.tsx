@@ -90,7 +90,7 @@ export function BtwAside(props: BtwAsideProps): JSXNode {
 				const { prose, request } = answerParts(turn.answer);
 				const running = turn.status === "running";
 				const handBack = props.handBack();
-				const delivery = request === undefined ? undefined : props.delivery();
+				const delivery = request === undefined && !handBack ? undefined : props.delivery();
 				const out: JSXNode[] = [
 					<row key="head" role="omp.btw.aside.head" gap="sm" align="center">
 						<text
@@ -134,11 +134,12 @@ export function BtwAside(props: BtwAsideProps): JSXNode {
 							spans={[{ s: "error", t: sanitizeDisplayText(turn.error) }]}
 						/>,
 					);
-				const note = handBack
-					? { s: "dim", t: HAND_BACK_NOTE[handBack] }
-					: delivery
-						? DELIVERY_NOTE[delivery]
-						: undefined;
+				const note =
+					handBack && delivery !== "sending"
+						? { s: "dim", t: HAND_BACK_NOTE[handBack] }
+						: delivery
+							? DELIVERY_NOTE[delivery]
+							: undefined;
 				if (note) out.push(<text key="note" role="omp.btw.aside.note" spans={[note]} />);
 				return out;
 			}}

@@ -1226,11 +1226,14 @@ describe("BtwController while working", () => {
 		second.resolve(reply("Second done."));
 	});
 
-	it("keeps a placed handed-back card live on a finished run until its verbatim send is refused", async () => {
+	it("keeps a handed-back card live when an admitted idle prompt fails preflight", async () => {
 		const first = Promise.withResolvers<TurnResult>();
 		const turn = vi.fn((_args: SpanTurnArgs) => first.promise);
 		const fallback = Promise.withResolvers<boolean>();
-		const prompt = vi.fn((_text: string, _options?: object) => fallback.promise);
+		const prompt = vi.fn<MainPrompt>((_text, options) => {
+			options?.onPromptAdmitted?.();
+			return fallback.promise;
+		});
 		const session = fakeSession(turn as unknown as Turn, { prompt, isStreaming: true });
 		const ctx = makeCtx(session);
 		Object.assign(ctx, { composer: fakeComposer() });
@@ -1244,10 +1247,12 @@ describe("BtwController while working", () => {
 		expect(firstCard()).toBeDefined();
 		expect(isSettled(firstCard()!.node)).toBe(false);
 
+		Object.assign(session, { isStreaming: false });
 		controller.endWorkingSpan("finished");
 		await until(() => prompt.mock.calls.length === 1);
 		await drain();
 		expect(isSettled(firstCard()!.node)).toBe(false);
+		expect(nodeText(firstCard()!.node)).not.toContain("Sent to the agent");
 
 		fallback.reject(new Error("No model selected."));
 		await drain();
@@ -1256,6 +1261,49 @@ describe("BtwController while working", () => {
 		expect(card).toContain("Back in the editor");
 		expect(card).not.toContain("Passed to the agent");
 		expect(isSettled(firstCard()!.node)).toBe(true);
+	});
+
+	it("restores an idle hand-back cancelled during setup exactly once", async () => {
+		const pending = Promise.withResolvers<boolean>();
+		const prompt = vi.fn<MainPrompt>((_text, options) => {
+			options?.onPromptAdmitted?.();
+			return pending.promise;
+		});
+		const ctx = makeCtx(fakeSession(hanging(), { prompt }));
+		const composer = fakeComposer();
+		Object.assign(ctx, { composer });
+		const controller = track(new BtwController(ctx));
+		await controller.askWhileWorking(said("use blue"));
+		controller.endWorkingSpan("finished");
+		await until(() => prompt.mock.calls.length === 1);
+		expect(controller.reclaimDroppedPrompt({ text: "use blue" })).toBe(true);
+		pending.reject(new Error("cancelled"));
+		await drain();
+		expect(composer.text()).toBe("use blue");
+		expect(transcriptCards(ctx, "use blue")).toEqual([expect.stringContaining("Back in the editor")]);
+	});
+
+	it("waits for the idle request itself, not admission or another message, before releasing its card", async () => {
+		const run = Promise.withResolvers<boolean>();
+		const message = { role: "custom", customType: BTW_INJECT_MESSAGE_TYPE, content: "Use blue." };
+		const prompt = vi.fn(
+			(_text: string, options: { onPromptAdmitted(): void; onPromptDispatch(m: object): void }) => {
+				options.onPromptAdmitted();
+				options.onPromptDispatch(message);
+				return run.promise;
+			},
+		);
+		const session = fakeSession(answering("<inject>Use blue.</inject> Done."), { prompt });
+		const ctx = makeCtx(session, { steeringAsideHold: "answer" });
+		const controller = track(new BtwController(ctx));
+		await controller.askWhileWorking(said("change the color"));
+		await until(() => prompt.mock.calls.length === 1);
+		session.emitMessageEnd({ ...message });
+		expect(heldCard(ctx)).toContain("Passing to the agent");
+		session.emitMessageEnd(message);
+		expect(heldCard(ctx)).toBe("");
+		expect(transcriptCards(ctx, "change the color")).toEqual([expect.stringContaining("Passed to the agent")]);
+		run.resolve(true);
 	});
 
 	it("keeps a placed card live while the final reply's only request is still being delivered", async () => {
@@ -1421,6 +1469,26 @@ describe("BtwController while working", () => {
 		consumeQueued(session);
 		expect(heldCard(ctx)).toBe("");
 		expect(transcriptCards(ctx, "change the color")).toEqual([expect.stringContaining("Passed to the agent")]);
+	});
+
+	it("keeps watching a queued steer when /btw opens in a focused subagent", async () => {
+		const session = fakeSession(answering("<inject>Use blue.</inject> Done."), {
+			prompt: mainPrompt(),
+			isStreaming: true,
+		});
+		const ctx = makeCtx(session, { steeringAsideHold: "answer" });
+		const controller = track(new BtwController(ctx));
+		await controller.askWhileWorking(said("change the color"));
+		await until(() => session.queuedMessages.length === 1);
+		focus(ctx, focusedSession(answering()));
+		expect(await controller.start("")).toBe(true);
+		expect(heldCard(ctx)).toContain("change the color");
+
+		consumeQueued(session);
+		expect(heldCard(ctx)).toBe("");
+		const card = ctx.shell.transcript.blocks().find(block => nodeText(block.node).includes("change the color"));
+		expect(nodeText(card!.node)).toContain("Passed to the agent");
+		expect(isSettled(card!.node)).toBe(true);
 	});
 
 	it("with answer, releases a queued card after its verbatim fallback is admitted", async () => {

@@ -38,6 +38,27 @@ afterEach(async () => {
 });
 
 describe("AgentSession concurrent prompt dispatch", () => {
+	it.each(["user", "custom"])("identifies the %s message recorded after setup", async kind => {
+		const { session, modelRegistry } = create();
+		const gate = holdApiKey(modelRegistry);
+		const dispatched: unknown[] = [];
+		const recorded = new Set<unknown>();
+		session.subscribe(event => {
+			if (event.type === "message_end" && event.message.role === kind) recorded.add(event.message);
+		});
+		const options = { onPromptDispatch: (message: unknown) => dispatched.push(message) };
+		const run =
+			kind === "user"
+				? session.prompt("Use blue", options)
+				: session.promptCustomMessage({ customType: "btw-inject", content: "Use blue", display: true }, options);
+		await gate.reached;
+		expect(dispatched).toEqual([]);
+		gate.release();
+		await run;
+		expect(dispatched).toHaveLength(1);
+		expect(recorded.has(dispatched[0])).toBe(true);
+	});
+
 	it.each(["navigateTree", "branch", "fork", "branchFromBtw"] as const)(
 		"drops an admitted custom prompt when %s replaces its branch before dispatch",
 		async transition => {

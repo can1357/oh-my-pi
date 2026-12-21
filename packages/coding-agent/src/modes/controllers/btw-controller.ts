@@ -612,16 +612,14 @@ export class BtwController {
 		this.#asideBlocks.add(view.block);
 	}
 
-	/** Watches main's transcript for `aside`'s queued request, which can still be withdrawn until then. */
-	#watchAsideDelivery(aside: BtwAsideView): void {
+	/** Watch the exact message: other prompts can reach the transcript while this one waits. */
+	#watchAsideDelivery(aside: BtwAsideView, message: AgentMessage, delivered: () => void): void {
 		this.#stopWatchingAside(aside);
-		const stop = this.ctx.session.subscribe(event => {
-			if (event.type !== "message_end" || event.message !== aside.injected) return;
+		aside.stopWatchingDelivery = this.ctx.session.subscribe(event => {
+			if (event.type !== "message_end" || event.message !== message) return;
 			this.#stopWatchingAside(aside);
-			aside.delivery.set("sent");
-			this.#settleAsideOnceFinal(aside);
+			delivered();
 		});
-		aside.stopWatchingDelivery = stop;
 	}
 
 	#stopWatchingAside(aside: BtwAsideView | undefined): void {
@@ -664,7 +662,7 @@ export class BtwController {
 		restoreDetachedDraft(this.ctx.composer, draft.richText ?? draft.text, message.images, draft.imageLinks);
 	}
 
-	/** Sends messages to main as the user's own, each once the one before was admitted, so they keep their order. */
+	/** Send each message once the previous one reached main or was refused, preserving order. */
 	async #sendAllToMain(messages: readonly BtwSpanMessage[]): Promise<void> {
 		for (const message of messages) await this.#sendVerbatim(message);
 	}
@@ -727,7 +725,7 @@ export class BtwController {
 
 	/**
 	 * Sends the user's own message to main: a steer while it runs, a new turn when idle. Resolves once it was
-	 * admitted or refused, not when a turn it started ends; a refused one goes back to the composer.
+	 * queued, recorded or refused, not when a turn it started ends; a refused one goes back to the composer.
 	 */
 	async #sendVerbatim(message: BtwSpanMessage): Promise<void> {
 		const aside = message.aside;
@@ -753,7 +751,7 @@ export class BtwController {
 				this.#settleAsideOnceFinal(aside);
 				settled.resolve();
 			},
-			{ images: message.images, richText: message.draft.richText },
+			{ images: message.images, richText: message.draft.richText, aside },
 		);
 		await settled.promise;
 	}
@@ -763,7 +761,6 @@ export class BtwController {
 		const aside = request.spanMessage?.aside;
 		this.#injects.set(key, "sending");
 		aside?.delivery.set("sending");
-		if (aside) this.#watchAsideDelivery(aside);
 		this.#injectsChanged(request.record);
 		await this.#sendToMain(
 			text,
@@ -876,7 +873,8 @@ export class BtwController {
 	/**
 	 * Steers the main session with `text` (a new turn when idle). Text a side answer wrote goes as a
 	 * `btw → main` message (`BTW_INJECT_MESSAGE_TYPE`), never run as a command; the user's own submission
-	 * goes as their prompt, templates unexpanded. `settle` hears once whether it went: true once admitted; false when
+	 * goes as their prompt, templates unexpanded. Idle cards wait for transcript insertion, not setup admission.
+	 * `settle` hears whether it went: true once delivered or queued; false when
 	 * dropped or refused before reaching the transcript or steer queue, with the reason when there is one.
 	 * A later failure stays sent so it is never sent twice. While deferred extensions load, the send
 	 * waits under `key`, and `dispose()` runs `cancel` for it instead.
@@ -887,7 +885,7 @@ export class BtwController {
 		settle: (sent: boolean, reason?: string) => void,
 		cancel: () => void,
 		/** The user's own submission (a verbatim send): its images and rich text go with it. */
-		submission?: { images?: ImageContent[]; richText?: readonly RichTextPart[] },
+		submission?: { images?: ImageContent[]; richText?: readonly RichTextPart[]; aside?: BtwAsideView },
 		/**
 		 * A `btw → main` request's images (its question's), and the aside card already showing it: while that card
 		 * is on screen, main's transcript draws no `btw → main` block for it (one after a rebuild drops the card).
@@ -919,15 +917,21 @@ export class BtwController {
 				return;
 			}
 		}
+		const card = submission?.aside ?? inject?.aside;
 		let admitted = false;
 		let queued = false;
 		let reclaimed = false;
+		let delivered = false;
+		const confirm = (): void => {
+			delivered = true;
+			settle(true);
+		};
 		const lastUserMessage = () =>
 			session.messages.findLast(
 				message =>
 					message.role === "user" || (message.role === "custom" && message.customType === BTW_INJECT_MESSAGE_TYPE),
 			);
-		const userBefore = lastUserMessage();
+		const userBefore = card ? undefined : lastUserMessage();
 		const reclaim = (prompt: DroppedPrompt): void => {
 			reclaimed = true;
 			settle(false, prompt.reason);
@@ -943,10 +947,17 @@ export class BtwController {
 				if (!aside || !message) return;
 				aside.injected = message;
 				showInAsideCard(message, () => this.#cardShown(aside));
+				this.#watchAsideDelivery(aside, message, () => {
+					aside.delivery.set("sent");
+					this.#settleAsideOnceFinal(aside);
+				});
 			},
 			onPromptAdmitted: () => {
 				admitted = true;
-				settle(true);
+				if (!card || queued) confirm();
+			},
+			onPromptDispatch: (message: AgentMessage) => {
+				if (card) this.#watchAsideDelivery(card, message, confirm);
 			},
 		};
 		try {
@@ -969,15 +980,16 @@ export class BtwController {
 					{ ...delivery, queueChipText: text },
 				);
 			}
-			// A drop while queueing resolves without admission: nothing was sent.
-			if (!admitted && !reclaimed) settle(false);
+			// A local command may finish without a transcript event. A queue drop never admits.
+			if (!delivered && !reclaimed) settle(admitted);
 		} catch (error) {
 			if (reclaimed) return;
 			const message = toError(error).message;
 			// Already in the steer queue or the transcript: it was sent, so keep the mark.
-			if (queued || lastUserMessage() !== userBefore) this.#error(message);
+			if (queued || (card ? delivered : lastUserMessage() !== userBefore)) this.#error(message);
 			else settle(false, message);
 		} finally {
+			if (!queued) this.#stopWatchingAside(card);
 			if (this.#droppedSends.get(text) === reclaim) this.#droppedSends.delete(text);
 		}
 	}
@@ -995,7 +1007,6 @@ export class BtwController {
 
 	async dispose(): Promise<void> {
 		this.#generation++;
-		for (const view of this.#span?.asides ?? []) this.#stopWatchingAside(view);
 		for (const cancel of this.#awaitingExtensions.values()) cancel();
 		this.#awaitingExtensions.clear();
 		this.#transitionCount++;
@@ -1004,6 +1015,7 @@ export class BtwController {
 			// card goes away. The first history open disposes too, within the same session: the span stays.
 			const span = this.#span;
 			if (span && span.sessionId !== this.ctx.sessionManager.getSessionId()) {
+				for (const view of span.asides) this.#stopWatchingAside(view);
 				this.#span = undefined;
 				this.#closeSpan(span, "stopped");
 			}

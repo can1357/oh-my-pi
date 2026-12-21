@@ -594,6 +594,8 @@ export interface PromptOptions {
 	 * is queued as an aside.
 	 */
 	onPromptQueued?: (queued: readonly AgentMessage[]) => void;
+	/** The exact message starting an idle turn, before dispatch. Match it against `message_end` to confirm delivery. */
+	onPromptDispatch?: (message: AgentMessage) => void;
 	/**
 	 * Text prompts that must run after this one, in order. The session holds them off the
 	 * queue until this prompt reaches the agent (its run goes live, it lands on a queue, or an

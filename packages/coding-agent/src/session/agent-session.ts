@@ -11742,7 +11742,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		message: Pick<CustomMessage<T>, "customType" | "content" | "display" | "details" | "attribution">,
 		options?: Pick<
 			PromptOptions,
-			"streamingBehavior" | "toolChoice" | "onPromptAdmitted" | "followUps" | "throwOnDrop"
+			"streamingBehavior" | "toolChoice" | "onPromptAdmitted" | "onPromptDispatch" | "followUps" | "throwOnDrop"
 		> & {
 			queueChipText?: string;
 			queueOnly?: boolean;
@@ -11756,7 +11756,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		message: Pick<CustomMessage<T>, "customType" | "content" | "display" | "details" | "attribution">,
 		options?: Pick<
 			PromptOptions,
-			"streamingBehavior" | "toolChoice" | "onPromptAdmitted" | "followUps" | "throwOnDrop"
+			"streamingBehavior" | "toolChoice" | "onPromptAdmitted" | "onPromptDispatch" | "followUps" | "throwOnDrop"
 		> & {
 			queueChipText?: string;
 			queueOnly?: boolean;
@@ -11814,7 +11814,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		options:
 			| (Pick<
 					PromptOptions,
-					"streamingBehavior" | "toolChoice" | "onPromptAdmitted" | "followUps" | "throwOnDrop"
+					| "streamingBehavior"
+					| "toolChoice"
+					| "onPromptAdmitted"
+					| "onPromptDispatch"
+					| "followUps"
+					| "throwOnDrop"
 			  > & {
 					queueChipText?: string;
 					queueOnly?: boolean;
@@ -12211,7 +12216,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		expandedText: string,
 		options?: Pick<
 			PromptOptions,
-			"toolChoice" | "images" | "skipCompactionCheck" | "solutionSpace" | "onPromptAdmitted"
+			"toolChoice" | "images" | "skipCompactionCheck" | "solutionSpace" | "onPromptAdmitted" | "onPromptDispatch"
 		> & {
 			prependMessages?: AgentMessage[];
 			skipPostPromptRecoveryWait?: boolean;
@@ -12530,6 +12535,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				}
 			}
 			try {
+				options?.onPromptDispatch?.(message);
 				const run = this.#recovery.promptAgentWithIdleRetry(messages, agentPromptOptions, () => {
 					// `agent.prompt` claims streaming synchronously before its
 					// first await: this callback fires exactly when this run
