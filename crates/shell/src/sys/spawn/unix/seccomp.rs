@@ -32,6 +32,7 @@
 //! tracking: the install fails and the program runs untracked).
 
 use std::{
+	env,
 	ffi::OsStr,
 	io,
 	mem::offset_of,
@@ -161,6 +162,16 @@ const SECCOMP_IOCTL_NOTIF_SET_FLAGS: libc::Ioctl = NOTIF_SET_FLAGS as libc::Ioct
 /// an immediate run: the kernel takes that CPU only where the woken task's
 /// affinity allows it, and spares the cross-CPU wake-up of each stop then.
 const SECCOMP_USER_NOTIF_FD_SYNC_WAKE_UP: u64 = 1;
+
+// Concurrent writers in one directory can lose throughput with synchronous
+// wake-ups.
+static WAKE_FLAGS: LazyLock<u64> = LazyLock::new(|| {
+	if env::var_os("OMP_SHELL_SYNC_WAKEUP").as_deref() == Some(OsStr::new("1")) {
+		SECCOMP_USER_NOTIF_FD_SYNC_WAKE_UP
+	} else {
+		0
+	}
+});
 
 /// A path a traced call changes: the argument holding the directory
 /// descriptor it is relative to (`None`: the working directory), and the
@@ -471,7 +482,7 @@ impl ParentChannel {
 		self,
 		collector: ChangeCollector,
 	) -> Option<thread::JoinHandle<u64>> {
-		self.supervise(collector, SECCOMP_USER_NOTIF_FD_SYNC_WAKE_UP)
+		self.supervise(collector, *WAKE_FLAGS)
 	}
 
 	/// [`Self::start_supervisor`] asking each listener for `flags`
@@ -642,7 +653,7 @@ fn supervisor_loop(sock: OwnedFd, collector: ChangeCollector, flags: u64) -> u64
 				Received::Listener(listener) => {
 					// A stop costs two wake-ups; the flag asks for each on the
 					// waking CPU (a hint). Refused: the listener works as before.
-					if set_notify_flags(listener.as_raw_fd(), flags).is_err() {
+					if flags != 0 && set_notify_flags(listener.as_raw_fd(), flags).is_err() {
 						taken = 0;
 					}
 					listeners.push(listener);
@@ -1045,7 +1056,12 @@ mod tests {
 		let Some(synced) = Tracked::new(&[]) else {
 			return;
 		};
-		assert!(synced.run("/bin/sh", &["-c", script]).success());
+		let (status, supervisor) =
+			synced.run_supervised("/bin/sh", &["-c", script], |channel, collector| {
+				channel.supervise(collector, SECCOMP_USER_NOTIF_FD_SYNC_WAKE_UP)
+			});
+		assert!(status.success());
+		supervisor.join().unwrap();
 		assert_eq!(synced.changes(), expected);
 		let refused = Tracked::new(&[]).unwrap();
 		let (status, supervisor) =
@@ -1057,27 +1073,39 @@ mod tests {
 		assert_eq!(refused.changes(), expected);
 	}
 
-	/// The production supervisor asks its listener for the synchronous
-	/// wake-up, and has it wherever a listener of this process takes it.
 	#[test]
-	fn supervisor_takes_the_synchronous_wake_up_where_listeners_can() {
+	fn supervisor_uses_synchronous_wake_up_only_when_requested_and_supported() {
 		let Some(tracked) = Tracked::new(&[]) else {
 			return;
 		};
-		let expected = match listener_takes(SECCOMP_USER_NOTIF_FD_SYNC_WAKE_UP) {
-			Ok(()) => SECCOMP_USER_NOTIF_FD_SYNC_WAKE_UP,
-			Err(refused) => {
-				eprintln!("the synchronous wake-up is refused here ({refused}): fallback only");
-				0
-			},
-		};
-		let (status, supervisor) = tracked.run_supervised(
-			"/bin/sh",
-			&["-c", "echo x > a.txt"],
-			ParentChannel::start_supervisor,
-		);
-		assert!(status.success());
-		assert_eq!(supervisor.join().unwrap(), expected);
-		assert_eq!(tracked.changes(), [change("a.txt", None, Some("x\n"))]);
+		const CHILD: &str = "OMP_WAKE_TEST_CASE";
+		if let Some(case) = super::env::var_os(CHILD) {
+			let expected =
+				if case == "enabled" && listener_takes(SECCOMP_USER_NOTIF_FD_SYNC_WAKE_UP).is_ok() {
+					SECCOMP_USER_NOTIF_FD_SYNC_WAKE_UP
+				} else {
+					0
+				};
+			let (status, supervisor) = tracked.run_supervised(
+				"/bin/sh",
+				&["-c", "echo x > a.txt"],
+				ParentChannel::start_supervisor,
+			);
+			assert!(status.success());
+			assert_eq!(supervisor.join().unwrap(), expected);
+			assert_eq!(tracked.changes(), [change("a.txt", None, Some("x\n"))]);
+			return;
+		}
+		for (case, value) in [("unset", None), ("off", Some("0")), ("enabled", Some("1"))] {
+			let mut child = Command::new(super::env::current_exe().unwrap());
+			child
+				.arg("supervisor_uses_synchronous_wake_up_only_when_requested_and_supported")
+				.env(CHILD, case)
+				.env_remove("OMP_SHELL_SYNC_WAKEUP");
+			if let Some(value) = value {
+				child.env("OMP_SHELL_SYNC_WAKEUP", value);
+			}
+			assert!(child.status().unwrap().success(), "{case}");
+		}
 	}
 }
