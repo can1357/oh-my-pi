@@ -248,6 +248,26 @@ it.skipIf(process.platform === "win32")(
 	10_000,
 );
 
+it("spills a settled shell child with more than 20 lines to a local artifact", async () => {
+	const artifactPath = dir.join("artifacts", "7.log");
+	const tool = new BashTool({
+		...session(),
+		allocateOutputArtifact: async () => ({ id: "7", path: artifactPath }),
+	});
+	const result = await tool.execute("seq-child", { command: "seq 1 300 &" });
+	const child = result.details?.backgroundJobs?.[0];
+	if (!child) throw new Error("expected a published shell child");
+	await manager.waitForAll();
+	const job = manager.getJob(child.id);
+	if (!job) throw new Error("expected the settled child row");
+	expect(job.resultTail?.uri).toBe("local://7.log");
+	const spilled = await Bun.file(artifactPath).text();
+	expect(spilled.trimEnd().split("\n")).toHaveLength(300);
+	expect(spilled).toContain("1\n2\n");
+	expect(spilled.trimEnd().endsWith("300")).toBe(true);
+	await manager.dispose();
+});
+
 it.skipIf(process.platform === "win32")("gives a background job the session identity", async () => {
 	const sessionFile = dir.join("sessions", "bg.jsonl");
 	const result = await new BashTool(session(sessionFile)).execute("bg-env", {

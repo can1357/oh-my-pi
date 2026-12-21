@@ -1,5 +1,5 @@
 import type { Shell, ShellDeadline, ShellJobEvent, ShellJobExit, ShellJobInfo } from "@oh-my-pi/pi-natives";
-import { formatDuration, logger, prompt, sanitizeText } from "@oh-my-pi/pi-utils";
+import { formatDuration, logger, prompt, sanitizeText, spillUrl } from "@oh-my-pi/pi-utils";
 import {
 	AsyncJobError,
 	formatAsyncJobLabel,
@@ -38,6 +38,8 @@ export interface ShellJobLaunch {
 	openAsyncNotify?: ToolSession["openAsyncNotify"];
 	sanitize?: (text: string) => string;
 	parentJobId?: string;
+	/** Claims a session output artifact (`local://<id>.log`) for a settled child's full output. */
+	allocateOutputArtifact?: ToolSession["allocateOutputArtifact"];
 }
 
 export function validateShellJobTimeout(session: ToolSession, seconds: number | undefined, maxTimeout: number): void {
@@ -80,6 +82,7 @@ export function shellJobLaunch(
 		lifecycle: session.backgroundLifecycle ?? "externalHost",
 		waitShellJobs: session.waitShellJobs,
 		openAsyncNotify: session.openAsyncNotify?.bind(session),
+		allocateOutputArtifact: session.allocateOutputArtifact,
 	};
 }
 
@@ -321,8 +324,39 @@ export class ShellJobController {
 							primaryOutputSource(sources, () => 0) ?? sources.find(source => source.id === 0) ?? sources[0];
 						if (primary) {
 							const tail = await primary.readLines(1, RESULT_TAIL_LINES, { newest: true });
-							if (tail)
-								row.resultTail = { streamId: primary.id, uri: primary.uri, from: tail.from, lines: tail.lines };
+							if (tail) {
+								let uri = primary.uri;
+								// The inline tail is only the last 20 lines; anything the
+								// tail omits (or clipped) is only reachable via the
+								// native stream buffer, which eviction releases. Spill
+								// the full kept stream to a durable artifact so the
+								// advertised Output: handle outlives the job row.
+								const omitted = tail.from > 1 || tail.clipped.length > 0;
+								if (omitted && launch.allocateOutputArtifact) {
+									try {
+										const artifact = await launch.allocateOutputArtifact();
+										if (artifact?.id && artifact.path) {
+											const lines: string[] = [];
+											for (let from = 1; from <= tail.total;) {
+												const page = await primary.readLines(from, 1024);
+												if (!page || page.lines.length === 0) break;
+												lines.push(...page.lines);
+												from = page.from + page.lines.length;
+											}
+											if (lines.length) {
+												await Bun.write(artifact.path, `${lines.join("\n")}\n`);
+												uri = spillUrl(artifact.id);
+											}
+										}
+									} catch (spillError) {
+										logger.warn("Failed spilling terminal shell job output", {
+											jobId,
+											error: String(spillError),
+										});
+									}
+								}
+								row.resultTail = { streamId: primary.id, uri, from: tail.from, lines: tail.lines };
+							}
 						}
 					} catch (error) {
 						logger.warn("Failed reading terminal shell job output", { jobId, error: String(error) });
