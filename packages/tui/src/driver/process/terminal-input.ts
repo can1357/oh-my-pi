@@ -295,6 +295,8 @@ export class ProcessTerminalInput implements TerminalInput {
 	#savedConsoleMode: number | null = null;
 	/** Stops the native console reader that replaces `stdin` reads (see {@link ConsoleMode.read}). */
 	#stopConsoleReader: (() => void) | null = null;
+	/** The size the native console reader last reported; libuv never sees those resizes, so stdout keeps its startup size. */
+	#consoleSize: { columns: number; rows: number } | null = null;
 	#progress = false;
 	#cancelProgress: (() => void) | null = null;
 	/** The cursor shape last written; undefined until one is set (and after a stop restored the user's). */
@@ -451,7 +453,10 @@ export class ProcessTerminalInput implements TerminalInput {
 			this.#stopConsoleReader =
 				this.#consoleMode.read?.(
 					this.#onData,
-					(columns, rows) => this.#resize({ columns, rows }),
+					(columns, rows) => {
+						this.#consoleSize = { columns, rows };
+						this.#resize(this.#consoleSize);
+					},
 					() => this.#disconnected("stdin failed"),
 				) ?? null;
 		}
@@ -597,6 +602,7 @@ export class ProcessTerminalInput implements TerminalInput {
 			this.#decoder.clear();
 			this.#stopConsoleReader?.();
 			this.#stopConsoleReader = null;
+			this.#consoleSize = null;
 			this.#stdin.off("data", this.#onData);
 			this.#stdin.off("end", this.#onEnd);
 			this.#stdin.off("close", this.#onClose);
@@ -848,8 +854,9 @@ export class ProcessTerminalInput implements TerminalInput {
 		this.#resize(this.#osSize());
 	};
 
-	/** The pty size, keeping the current dimension where stdout reports none. */
+	/** The pty size: the native console reader's last report, else stdout's, keeping the current dimension where stdout reports none. */
 	#ptySize(): { columns: number; rows: number } {
+		if (this.#consoleSize) return this.#consoleSize;
 		const columns = this.#stdout.columns;
 		const rows = this.#stdout.rows;
 		return {

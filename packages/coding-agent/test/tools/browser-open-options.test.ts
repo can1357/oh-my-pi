@@ -19,6 +19,7 @@ import { resolveInitScriptSources } from "@oh-my-pi/pi-coding-agent/tools/browse
 import { getTab, releaseAllTabs } from "@oh-my-pi/pi-coding-agent/tools/browser/tab-supervisor";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools/index";
 import { ToolAbortError, ToolError } from "@oh-my-pi/pi-coding-agent/tools/tool-errors";
+import { isEnoent } from "@oh-my-pi/pi-utils";
 import type { Browser, Page } from "puppeteer-core";
 import { rejectionOf } from "../helpers/rejection";
 import { chromiumAvailable } from "./chromium-probe";
@@ -772,7 +773,21 @@ await Promise.withResolvers().promise;`;
 			await open({ name: secondTab, url: `${server.url.href}?tab=second`, downloads: second });
 			gateOpened.resolve();
 			await firstDownload;
-			expect(await fs.readdir(second)).toEqual([]);
+			// Google Chrome also saves models it downloads for itself into the download folder for a while, under GUID
+			// names, so the folder need not be empty: none of its files may be the first tab's. One Chrome moved away
+			// in between reads as empty.
+			const firstContent = "tab first, download 1\n";
+			const strays: string[] = [];
+			for (const name of await fs.readdir(second)) {
+				const file = Bun.file(path.join(second, name));
+				if (file.size !== firstContent.length) continue;
+				const text = await file.text().catch(error => {
+					if (isEnoent(error)) return "";
+					throw error;
+				});
+				if (text === firstContent) strays.push(name);
+			}
+			expect(strays).toEqual([]);
 
 			await expectSaved(secondTab, second, "tab second, download 2\n");
 			await invoke({ action: "close", name: secondTab });
