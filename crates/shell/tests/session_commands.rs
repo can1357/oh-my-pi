@@ -398,7 +398,14 @@ async fn cancelling_the_run_abandons_a_pending_call() {
 		}
 	});
 	let cancel = CancelToken::with_deadline(Some(limit));
-	let (result, _) = run_until(&shell, "probe pending", Some(pending), None, cancel).await;
+	// The limit stands still until the call begins, so nothing else ends a run
+	// that never makes it.
+	let (result, _) = tokio::time::timeout(
+		Duration::from_secs(30),
+		run_until(&shell, "probe pending", Some(pending), None, cancel),
+	)
+	.await
+	.expect("the run neither made its call nor ended");
 	let elapsed = began
 		.get()
 		.expect("the run ended before its call began")
