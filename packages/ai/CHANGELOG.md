@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added native judge route helpers to `judgment/native`, `timeoutMs` to `NativeJudgeConnection`, and `detail` to `JudgmentApiError` ([#19055](https://github.com/can1357/oh-my-pi/pull/19055) by [@Xytronix](https://github.com/Xytronix))
+
 ## [19.8.5] - 2026-12-20
 
 ### Changed
