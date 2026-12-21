@@ -153,6 +153,7 @@ import {
 	resolveOpenAICompletionsOutputClamp,
 	resolveOpenAIOutputTokenParam,
 	resolveOpenAIRequestSetup,
+	resolveOpenRouterAffordableMaxTokens,
 	shouldDropAutoToolChoiceForReasoning,
 	shouldRetryWithoutStrictTools,
 	withOpenAIPromptCacheBreakpoint,
@@ -1020,9 +1021,14 @@ const streamOpenAICompletionsOnce = (
 			const completionsUrl = query
 				? `${trimmedBaseUrl}/chat/completions?${new URLSearchParams(query)}`
 				: `${trimmedBaseUrl}/chat/completions`;
+			let affordableMaxTokens: number | undefined;
 			const createCompletionsStream = async (toolStrictModeOverride?: ToolStrictModeOverride) => {
 				const effectiveToolStrictModeOverride = disableStrictTools ? "none" : toolStrictModeOverride;
-				const builtParams = buildParams(model, context, options, effectiveToolStrictModeOverride);
+				const requestOptions =
+					affordableMaxTokens === undefined
+						? options
+						: { ...options, maxTokens: affordableMaxTokens, maxTokensExplicit: true };
+				const builtParams = buildParams(model, context, requestOptions, effectiveToolStrictModeOverride);
 				appliedStrictTools = builtParams.strictToolsApplied;
 				reasoningOpaqueReplay = builtParams.reasoningOpaqueReplay;
 				encryptedReasoningTrace = builtParams.encryptedReasoningTrace;
@@ -1124,7 +1130,14 @@ const streamOpenAICompletionsOnce = (
 								explicitDisable: isExplicitDisable,
 							})
 						: undefined;
-				if (reasoningEffortFallback !== undefined && activeReasoningEffortFallbackKey) {
+				const affordable =
+					affordableMaxTokens === undefined && !requestSignal.aborted
+						? resolveOpenRouterAffordableMaxTokens(error, model, options)
+						: undefined;
+				if (affordable !== undefined) {
+					affordableMaxTokens = affordable;
+					openaiStream = await createCompletionsStream();
+				} else if (reasoningEffortFallback !== undefined && activeReasoningEffortFallbackKey) {
 					const retryMarker = `${activeReasoningEffortFallbackKey}:${String(reasoningEffortFallback)}`;
 					if (attemptedReasoningEffortFallbacks.has(retryMarker)) throw error;
 					attemptedReasoningEffortFallbacks.add(retryMarker);

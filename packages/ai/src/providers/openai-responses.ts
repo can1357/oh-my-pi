@@ -140,6 +140,7 @@ import {
 	resolveOpenAIOutputTokenParam,
 	resolveOpenAIRequestSetup,
 	resolveOpenAIResponsesOutputClamp,
+	resolveOpenRouterAffordableMaxTokens,
 	resolveReasoningSummaryOption,
 	type ResponsesToolNaming,
 	shouldDropAutoToolChoiceForReasoning,
@@ -915,6 +916,8 @@ const streamOpenAIResponsesOnce = (
 			// Rebuilt with each request so the table reflects the tools that
 			// survived construction (schema quarantine, strict-mode retry).
 			let wireToolNames: ReadonlyMap<string, string> | undefined;
+			// Swapped once for a capped copy after OpenRouter's "can only afford N" 402.
+			let requestOptions = options;
 			// The endpoint rejected `additional_tools` items: this request and the scope's later ones
 			// redeclare their tools instead.
 			let additionalToolsRejected =
@@ -924,7 +927,7 @@ const streamOpenAIResponsesOnce = (
 				const builtParams = buildParams(
 					model,
 					context,
-					options,
+					requestOptions,
 					providerSessionState,
 					strictToolsScope,
 					disableStrictTools,
@@ -1192,6 +1195,20 @@ const streamOpenAIResponsesOnce = (
 								continue;
 							}
 							if (await prepareEncryptedReasoningRetry(error)) continue;
+							const affordableMaxTokens =
+								requestOptions === options && !requestSignal.aborted
+									? resolveOpenRouterAffordableMaxTokens(error, model, options)
+									: undefined;
+							if (affordableMaxTokens !== undefined) {
+								requestOptions = { ...options, maxTokens: affordableMaxTokens, maxTokensExplicit: true };
+								const retry = await prepareRequest(forceDisableStrictTools);
+								chained = retry.chained;
+								activeRawRequestDump.body = chained.params;
+								activeParams = retry.builtParams.params;
+								activeTrailingScaffoldingItems = retry.builtParams.trailingScaffoldingItems;
+								activeStrictToolsApplied = retry.builtParams.strictToolsApplied;
+								continue;
+							}
 							if (
 								!additionalToolsRejected &&
 								!requestSignal.aborted &&
@@ -1273,7 +1290,7 @@ const streamOpenAIResponsesOnce = (
 							const currentBuilt = buildParams(
 								model,
 								context,
-								options,
+								requestOptions,
 								providerSessionState,
 								strictToolsScope,
 								forceDisableStrictTools,

@@ -423,3 +423,68 @@ describe("OpenRouter Responses reasoning replay after a tool-call turn", () => {
 		if (reasoning.length > 0) expect(items.indexOf(reasoning[0]!)).toBeLessThan(callIndex);
 	});
 });
+
+describe("OpenRouter low-credit 402 recovery (#9569)", () => {
+	const transports = ["chat", "responses"] as const;
+
+	async function run(
+		transport: "chat" | "responses",
+		{
+			affordable = 30_104,
+			alwaysRefuse = false,
+			maxTokens,
+		}: { affordable?: number; alwaysRefuse?: boolean; maxTokens?: number } = {},
+	) {
+		const creditMessage = `This request requires more credits, or fewer max_tokens. You requested up to 65536 tokens, but can only afford ${affordable}. To increase, visit https://openrouter.ai/settings/credits and upgrade to a paid account`;
+		const caps: unknown[] = [];
+		const fetch: FetchImpl = async (_input, init) => {
+			const body = JSON.parse(String(init?.body)) as Body;
+			const cap = body.max_tokens ?? body.max_completion_tokens ?? body.max_output_tokens;
+			caps.push(cap);
+			if (alwaysRefuse || cap === undefined || Number(cap) > affordable) {
+				return Response.json({ error: { message: creditMessage, code: 402 } }, { status: 402 });
+			}
+			if (transport === "responses") return textResponse();
+			return sse([chatChunk({ content: "ok" }, null), chatChunk({}, "stop")], "data: [DONE]\n\n");
+		};
+		const model = transport === "chat" ? pseudoModel() : responsesModel();
+		const stream = (surfaces[transport] as typeof streamSimple)(model, context, {
+			apiKey: "test-key",
+			fetch,
+			maxTokens,
+		});
+		let last: AssistantMessage | undefined;
+		for await (const event of stream) {
+			if (event.type === "done") last = event.message;
+			if (event.type === "error") last = event.error;
+		}
+		return { caps, last };
+	}
+
+	for (const transport of transports) {
+		it(`retries an uncapped ${transport} request once with the affordable cap`, async () => {
+			const { caps, last } = await run(transport);
+			expect(caps).toEqual([undefined, 30_104]);
+			expect(last?.stopReason).toBe("stop");
+		});
+
+		it(`surfaces the ${transport} 402 when the capped retry is refused too`, async () => {
+			const { caps, last } = await run(transport, { alwaysRefuse: true });
+			expect(caps).toEqual([undefined, 30_104]);
+			expect(last?.stopReason).toBe("error");
+			expect(last?.errorMessage).toContain("can only afford");
+		});
+
+		it(`surfaces the ${transport} 402 when the affordable cap is too small to answer`, async () => {
+			const { caps, last } = await run(transport, { affordable: 40 });
+			expect(caps).toEqual([undefined]);
+			expect(last?.errorMessage).toContain("can only afford 40");
+		});
+
+		it(`keeps an explicit ${transport} maxTokens instead of lowering it`, async () => {
+			const { caps, last } = await run(transport, { maxTokens: 65_536 });
+			expect(caps).toHaveLength(1);
+			expect(last?.errorMessage).toContain("can only afford");
+		});
+	}
+});
