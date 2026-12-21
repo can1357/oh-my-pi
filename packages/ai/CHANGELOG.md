@@ -2,6 +2,16 @@
 
 ## [Unreleased]
 
+### Added
+
+- Anthropic usage reports include priority eligibility when available ([#15783](https://github.com/can1357/oh-my-pi/pull/15783) by [@mvid](https://github.com/mvid)).
+- OpenAI Responses reports priority downgrades when the official endpoint serves a lower tier ([#15783](https://github.com/can1357/oh-my-pi/pull/15783) by [@mvid](https://github.com/mvid)).
+
+### Fixed
+
+- Relay and Codex tier echoes no longer mark Fast mode as blocked ([#15783](https://github.com/can1357/oh-my-pi/pull/15783) by [@mvid](https://github.com/mvid)).
+- Malformed priority eligibility data no longer breaks Fast status ([#15783](https://github.com/can1357/oh-my-pi/pull/15783) by [@mvid](https://github.com/mvid)).
+
 ## [19.8.8] - 2026-12-21
 
 ### Fixed

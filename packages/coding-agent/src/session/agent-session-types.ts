@@ -561,8 +561,10 @@ export interface PromptOptions {
 	toolChoice?: ToolChoice;
 	/** Send as a developer/system message instead of user. */
 	synthetic?: boolean;
-	/** Whether this prompt is a deliberate user action. */
+	/** Whether this prompt starts a user turn. */
 	userInitiated?: boolean;
+	/** Scheduled user turns do not renew the operator's Fast lease. */
+	scheduled?: boolean;
 	/** Explicit billing/initiator attribution. */
 	attribution?: MessageAttribution;
 	/** Skip pre-send compaction checks for this prompt. */

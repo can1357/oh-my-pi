@@ -26,7 +26,7 @@ import {
 } from "@oh-my-pi/pi-catalog/wire/coreweave";
 import { parseGitHubCopilotApiKey, resolveCopilotTokenBilling } from "@oh-my-pi/pi-catalog/wire/github-copilot";
 import { resolveCatalogPolicy } from "@oh-my-pi/pi-catalog/compat/catalog-policy";
-import { resolveOpenAISamplingParameters } from "@oh-my-pi/pi-catalog/compat/resolve";
+import { isOfficialOpenAIEndpoint, resolveOpenAISamplingParameters } from "@oh-my-pi/pi-catalog/compat/resolve";
 import {
 	$env,
 	classifyJsonPrefix,
@@ -512,6 +512,31 @@ export function applyOpenAIResponsesServiceTierCost(
 	if (multiplier === 1) return served;
 	scaleUsageCost(usage, multiplier);
 	return served;
+}
+
+/**
+ * Record that a requested `priority` turn was served at a lower tier.
+ *
+ * Standard OpenAI Responses echoes the tier it actually ran in
+ * `response.service_tier`, so a downgrade (ineligible account, capacity) is
+ * observable instead of inferred. The marker reuses the `disabledFeatures`
+ * channel direct Anthropic uses for a rejected fast-mode turn, so sessions have
+ * one signal for "priority was asked for and not delivered".
+ *
+ * Only the official OpenAI Responses endpoint reports a served tier. Codex
+ * and relays can echo a tier unrelated to the one that served the request.
+ */
+export function markOpenAIPriorityDowngrade(
+	model: Pick<Model, "api" | "provider" | "baseUrl">,
+	output: AssistantMessage,
+	responseServiceTier: unknown,
+	requestServiceTier: unknown,
+): void {
+	if (requestServiceTier !== "priority") return;
+	if (model.api !== "openai-responses" || !isOfficialOpenAIEndpoint(model.provider, model.baseUrl)) return;
+	if (typeof responseServiceTier !== "string" || responseServiceTier === "priority") return;
+	if (output.disabledFeatures?.includes("priority")) return;
+	output.disabledFeatures = [...(output.disabledFeatures ?? []), "priority"];
 }
 
 /**
@@ -4801,6 +4826,7 @@ export async function processResponsesStream<TApi extends Api>(
 				options?.requestServiceTier,
 				output.serviceTier,
 			);
+			markOpenAIPriorityDowngrade(model, output, echo, options?.requestServiceTier);
 			output.stopReason = mapOpenAIResponsesStopReason(response?.status);
 			const nativeError = getNativeFinishReasonError(
 				(response as { native_finish_reason?: unknown } | undefined)?.native_finish_reason,

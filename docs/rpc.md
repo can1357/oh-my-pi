@@ -528,6 +528,12 @@ exposes the `goal` tool and prompts the interview that ends with the agent's
 
 `extendedContextEnabled` reports whether larger context windows are on, from settings or `/extended-context`. `computerActive` reports whether computer use is loaded in the session, from settings or `/computer`. Neither says whether the mode could be turned on; `/computer on` still reports when computer use is unavailable in the session. `dictationAvailable` reports whether `dictation_start` can start: `stt.enabled` is on and, in offline mode, a `modelRoles.dictation` model matches the session provider. A started capture can still fail, for example without a reachable microphone or when the speech model cannot load.
 
+When an activity lease supplies priority, `fastModeActive` can be `true`
+without a selected family tier. It is `false` if the provider withheld or
+refused priority, or if usage reports make the lease ineligible. The TUI
+shows a red fast-mode icon and `/fast status` reports `blocked` in those
+cases. An explicit `set_fast_mode` enable asks for priority again.
+
 `slowModeSupported` reports whether `/slow` applies to the active model: the
 `flex` service tier on OpenAI- and Google-family models, or the low-priority
 lane on direct Anthropic models. `slowModeEnabled` reports whether it is on for

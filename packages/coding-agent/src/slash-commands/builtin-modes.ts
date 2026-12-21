@@ -2,9 +2,8 @@ import { clearSubmittedText, runWithDetachedDraft } from "./helpers/draft";
 import { feedback } from "../modes/view-model/chrome/status-notice";
 import { stripDraftPrefix } from "../modes/view-model/prompt/queue-input";
 import * as path from "node:path";
-import type { Api, Model } from "@oh-my-pi/pi-ai";
-import { serviceTierFamily } from "@oh-my-pi/pi-ai/types";
 import { AgentBusyError } from "@oh-my-pi/pi-agent-core";
+import { type Api, type Model, serviceTierFamily } from "@oh-my-pi/pi-ai";
 import { errorMessage, prompt } from "@oh-my-pi/pi-utils";
 import {
 	formatModelString,
@@ -118,6 +117,15 @@ function resolveAuthedModel(selector: string, runtime: SlashCommandRuntime): Res
 	return { model, thinkingLevel };
 }
 
+/** `/fast status` label for the active model, including provider refusal. */
+function formatFastModeStatus(session: AgentSession): string {
+	const model = session.model;
+	if (!model || !serviceTierFamily(model)) return "off";
+	if (session.isUltrafastModeEnabled()) return "ultra";
+	const state = session.fastModeState();
+	return state === "active" ? "on" : state;
+}
+
 async function outputCurrentModel(runtime: SlashCommandRuntime): Promise<void> {
 	const model = runtime.session.model;
 	await runtime.output(model ? `Current model: ${model.provider}/${model.id}` : "No model is currently selected.");
@@ -179,12 +187,15 @@ function draftModeHandler(
 		});
 }
 
-/** Whether the session runs on the Ultrafast tier (`ultra`) or on Fast without Ultrafast, as `/fast` and `/ultrafast` report it. */
+/** Whether the tier is selected or a Fast activity lease is live. */
 function speedTierEnabled(
-	session: { isUltrafastModeEnabled(): boolean; isFastModeEnabled(): boolean },
+	session: Pick<AgentSession, "isUltrafastModeEnabled" | "isFastModeEnabled" | "autoFastModeExpiresAt">,
 	ultra: boolean,
 ): boolean {
-	return ultra ? session.isUltrafastModeEnabled() : !session.isUltrafastModeEnabled() && session.isFastModeEnabled();
+	return ultra
+		? session.isUltrafastModeEnabled()
+		: !session.isUltrafastModeEnabled() &&
+				(session.isFastModeEnabled() || session.autoFastModeExpiresAt !== undefined);
 }
 
 const completeToggle = buildArgumentCompletions(subcommands({ on: "Enable this mode", off: "Disable this mode" }));
@@ -208,9 +219,10 @@ function speedToggle(name: "fast" | "ultrafast", description: string): SlashComm
 			return `${label}: ${speedTierEnabled(session, name === "ultrafast") ? "on" : "off"}`;
 		},
 		...replyHandlers(
-			`Usage: /${name} [on|off]\nCheck status with /session info.`,
+			`Usage: /${name} ${name === "fast" ? "[on|off|status]" : "[on|off]"}\nCheck status with /session info.`,
 			(args, session) => {
-				const arg = args.toLowerCase();
+				const arg = args.trim().toLowerCase();
+				if (name === "fast" && arg === "status") return `Fast mode is ${formatFastModeStatus(session)}.`;
 				const legacyUltra = name === "fast" && arg === "ultra";
 				const ultra = name === "ultrafast" || legacyUltra;
 				const tier = legacyUltra ? "Ultrafast" : label;

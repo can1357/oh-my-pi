@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Added
+
+- Enable `tier.autoFastMode` for temporary priority after live prompts. Set the duration with `tier.autoFastModeDurationMinutes` ([#15783](https://github.com/can1357/oh-my-pi/pull/15783) by [@mvid](https://github.com/mvid)).
+- The status line and `/fast status` show when an account or provider blocks Fast mode ([#15783](https://github.com/can1357/oh-my-pi/pull/15783) by [@mvid](https://github.com/mvid)).
+
 ## [19.8.8] - 2026-12-21
 
 ### Fixed
