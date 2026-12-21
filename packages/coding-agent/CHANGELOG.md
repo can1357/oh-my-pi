@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Loaded shared skills, rules, prompts, commands, AGENTS.md and SYSTEM.md from `$XDG_CONFIG_HOME/agents` (default `~/.config/agents`) in addition to `~/.agents` ([#22770](https://github.com/can1357/oh-my-pi/issues/22770), [#22930](https://github.com/can1357/oh-my-pi/pull/22930) by [@Jorenar](https://github.com/Jorenar))
+
 ## [19.8.8] - 2026-12-21
 
 ### Fixed
