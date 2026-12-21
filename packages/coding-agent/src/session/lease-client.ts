@@ -105,10 +105,11 @@ class LeaseBridge {
 
 	/**
 	 * One synchronous request. A daemon that does not answer in time stalls the endpoint (see
-	 * {@link stalled}): the bridge closes, a probe throws, and anything else gets the offline answer.
+	 * {@link stalled}); a connection lost before or during the request does not. Either way the bridge
+	 * closes, a probe throws, and anything else gets the offline answer. A refusal on a live connection throws.
 	 */
 	request(request: LeaseRequest): boolean | boolean[] | null | undefined {
-		if (this.lost) throw new Error("Session lease daemon connection was lost");
+		if (this.lost) return this.#offline(request);
 		const seen = Atomics.load(this.#state, 0);
 		Atomics.store(this.#state, 2, 0);
 		this.#worker.postMessage({ type: "request", ...request } satisfies LeaseWorkerInput);
@@ -129,9 +130,20 @@ class LeaseBridge {
 		}
 		stalls.delete(this.endpoint);
 		const reply: LeaseReply | undefined = receiveMessageOnPort(this.#replies)?.message;
-		if (!reply) throw new Error("Session lease daemon connection was lost");
-		if ("error" in reply) throw new Error(reply.error);
-		return reply.result;
+		if (reply && !("error" in reply)) return reply.result;
+		// The worker flags a lost connection before it replies, so a failure on a live one is a refusal.
+		if (reply && !this.lost) throw new Error(reply.error);
+		return this.#offline(request);
+	}
+
+	/** Answer `request` without the daemon after its connection was lost; held claims go back to the offline queue. */
+	#offline(request: LeaseRequest): null {
+		this.close();
+		if (request.method === "probe") throw new Error("Session lease daemon connection was lost");
+		logger.warn("Session lease daemon connection was lost; continuing without the daemon", {
+			method: request.method,
+		});
+		return null;
 	}
 }
 
@@ -216,8 +228,6 @@ function enrollOffline(client: LeaseBridge): void {
 			if (!granted) throw new Error(`Another writer holds ${lease.key}; cannot enroll an offline session`);
 			lease.client = client;
 		} catch (error) {
-			// The connection went away mid-pass: nothing was refused, so the next bridge retries.
-			if (client.lost) return;
 			failEnrollment(lease, error);
 		}
 		offline.delete(lease);
