@@ -19,6 +19,7 @@ const LEGACY_ENV_KEYS: Record<string, KeyResolver> = {
 	keenable: "KEENABLE_API_KEY",
 	sofya: "SOFYA_API_KEY",
 	firecrawl: "FIRECRAWL_API_KEY",
+	steel: "STEEL_API_KEY",
 };
 
 /**

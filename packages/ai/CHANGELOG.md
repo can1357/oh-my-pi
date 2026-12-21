@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- `getEnvApiKey("steel")` resolves `STEEL_API_KEY` ([#22080](https://github.com/can1357/oh-my-pi/pull/22080) by [@Xytronix](https://github.com/Xytronix))
+
 ## [19.8.5] - 2026-12-20
 
 ### Changed

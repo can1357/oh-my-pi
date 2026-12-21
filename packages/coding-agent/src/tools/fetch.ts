@@ -230,15 +230,26 @@ async function remoteReaderOptions(settings: Settings) {
 	const storage = settings.getStorage();
 	const provider = cfgProvidersFetch.get(settings);
 	const remote: ReaderRemoteBackend[] = [];
-	const [parallelKey, firecrawlKey, jinaCredential] = await Promise.all([
+	const steel = provider === "steel";
+	const [parallelKey, firecrawlKey, jinaCredential, steelCredential] = await Promise.all([
 		findParallelApiKey(storage),
 		findFirecrawlApiKey(storage),
 		findCredential(storage, getEnvApiKey("jina"), "jina"),
+		steel ? findCredential(storage, getEnvApiKey("steel"), "steel") : null,
 	]);
 	if (parallelKey) remote.push({ kind: "parallel", apiKey: parallelKey });
 	if (firecrawlKey) remote.push({ kind: "firecrawl", apiKey: firecrawlKey, baseUrl: configuredFirecrawlBaseUrl() });
 	const jinaKey = jinaCredential?.trim() || undefined;
 	if (jinaKey || cfgProvidersWebKeyless.get(settings)) remote.push({ kind: "jina", apiKey: jinaKey });
+	// Steel is a hosted browser and the only reader that also gets pages the site refused, so it runs
+	// only when chosen, never from a discovered key. It is a fallback, not a reader for every page.
+	// A self-hosted Steel Browser (`STEEL_BASE_URL`) needs no key.
+	if (steel) {
+		const apiKey = steelCredential?.trim() || undefined;
+		const baseUrl = process.env.STEEL_BASE_URL?.trim() || undefined;
+		if (apiKey || baseUrl) remote.push({ kind: "steel", apiKey, baseUrl });
+		return { remote, preferRemote: false };
+	}
 	const preferredIndex = remote.findIndex(({ kind }) => kind === provider);
 	if (preferredIndex > 0) remote.unshift(...remote.splice(preferredIndex, 1));
 	return { remote, preferRemote: provider !== "auto" && provider !== "local" };
@@ -255,8 +266,8 @@ function isGitlabComUrl(url: string): boolean {
 
 /**
  * Settings and credentials the native reader's site handlers read: the GitHub token, the GitLab token for
- * gitlab.com URLs, the `providers.fetch` preference (YouTube prefers Parallel under `auto`/`parallel`), and for X URLs
- * the resolved Grok request target.
+ * gitlab.com URLs, the `providers.fetch` preference (YouTube prefers Parallel under `auto`/`parallel`; `steel`
+ * reaches them as `auto`, since Steel only adds a refusal fallback), and for X URLs the resolved Grok request target.
  */
 async function siteReaderOptions(url: string, { session, signal, timeout }: RenderContext) {
 	const siteCredentials: { site: string; token: string }[] = [];
@@ -268,8 +279,9 @@ async function siteReaderOptions(url: string, { session, signal, timeout }: Rend
 		const gitlabToken = await resolveGitlabApiToken("gitlab.com", { signal, timeoutMs: timeout * 1000 });
 		if (gitlabToken) siteCredentials.push({ site: "gitlab", token: gitlabToken });
 	}
+	const provider = cfgProvidersFetch.get(session.settings);
 	const siteSettings: { key: string; value: string }[] = [
-		{ key: "providers.fetch", value: cfgProvidersFetch.get(session.settings) },
+		{ key: "providers.fetch", value: provider === "steel" ? "auto" : provider },
 	];
 	const x = await resolveXReader(url, session, signal);
 	if (x) {

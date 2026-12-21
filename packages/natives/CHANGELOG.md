@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- The web reader accepts a `steel` remote backend (Steel `POST /v1/scrape`), the only remote reader that also gets a page the site refused ([#22080](https://github.com/can1357/oh-my-pi/pull/22080) by [@Xytronix](https://github.com/Xytronix))
+
 ### Fixed
 
 - Fixed live voice calls hanging on macOS, and ignoring cancel, while the microphone permission prompt is unanswered ([#23685](https://github.com/can1357/oh-my-pi/pull/23685) by [@bnivanov](https://github.com/bnivanov)).
