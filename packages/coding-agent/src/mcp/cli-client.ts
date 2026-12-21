@@ -6,7 +6,7 @@
  */
 import * as fs from "node:fs";
 import * as net from "node:net";
-import type { ToolCliResult } from "../exec/tool-cli";
+import { TOOL_CLI_INPUT_LIMIT_BYTES, type ToolCliResult, toolArgvReadsStdin } from "../exec/tool-cli";
 
 /** Wire version of a request line; a client of another build gets a clear error. */
 export const MCP_CLI_WIRE_VERSION = 1;
@@ -77,8 +77,13 @@ export async function runMcpCli(argv: string[]): Promise<never> {
 			exitCode: 2,
 		});
 	}
-	const readsStdin = rest.includes("-") || (op === "call" && rest.every(arg => !arg.startsWith("-")) && pipedStdin());
-	const stdin = readsStdin ? await Bun.stdin.text() : "";
+	// The session parses the args; stdin goes along for the same forms its parser reads, and as the whole
+	// arguments of a call with none (`<server> <tool>` or `<server.tool>` alone, JSON piped in).
+	const implicit = op === "call" && rest.length <= 2 && rest.every(arg => !arg.startsWith("-")) && pipedStdin();
+	const stdin = toolArgvReadsStdin(rest) || implicit ? await Bun.stdin.text() : "";
+	if (Buffer.byteLength(stdin) > TOOL_CLI_INPUT_LIMIT_BYTES) {
+		return exit({ stdout: "", stderr: `omp mcp: stdin exceeds ${TOOL_CLI_INPUT_LIMIT_BYTES} bytes\n`, exitCode: 2 });
+	}
 	try {
 		return exit(await exchange(sock, { v: MCP_CLI_WIRE_VERSION, argv, cwd: process.cwd(), stdin }));
 	} catch (error) {

@@ -143,6 +143,7 @@ describe("AgentSession refreshMCPTools rebuild skipping", () => {
 		| "skills"
 		| "reconcileSettingsGatedTools"
 		| "bindsMcpToEval"
+		| "bindsMcpToCli"
 		| "mcpNamespaceThreshold"
 	> {
 		/** Rebuild stub; defaults to `tools:<names>`. Every call is counted by `rebuilds()`. */
@@ -291,6 +292,7 @@ describe("AgentSession refreshMCPTools rebuild skipping", () => {
 			},
 			getMcpServerInstructions: options.getMcpServerInstructions,
 			bindsMcpToEval: options.bindsMcpToEval,
+			bindsMcpToCli: options.bindsMcpToCli,
 			mcpNamespaceThreshold: options.mcpNamespaceThreshold,
 			toolCommands,
 			skills: options.skills,
@@ -886,6 +888,34 @@ describe("AgentSession refreshMCPTools rebuild skipping", () => {
 			expect(session.getMountedToolCommandNames()).not.toContain(name);
 			expect(session.getActiveToolNames()).not.toContain(name);
 		}
+	});
+
+	it("keeps every server a shell command under mcp.cliShims, beside the eval namespace of one above the threshold", async () => {
+		const large = ["alpha", "beta", "gamma"].map(tool => mcp(tool, undefined, "big"));
+		const small = ["one", "two"].map(tool => mcp(tool, undefined, "tiny"));
+		const mcpNames = [...large, ...small].map(tool => tool.name).sort();
+		let exclusive = false;
+		const { session } = newSession({
+			toolCommands: true,
+			extraTools: [basicTool("eval", "Eval")],
+			mcpNamespaceThreshold: () => 2,
+			bindsMcpToEval: () => exclusive,
+			bindsMcpToCli: () => true,
+		});
+		await session.refreshMCPTools([...large, ...small]);
+		await session.setActiveToolsByName(["read", "bash", "eval", ...mcpNames]);
+
+		expect(session.getCliBoundToolNames().sort()).toEqual(mcpNames);
+		expect(session.getEvalBoundToolNames().sort()).toEqual(large.map(tool => tool.name).sort());
+		for (const name of mcpNames) {
+			expect(session.getMountedToolCommandNames()).not.toContain(name);
+			expect(session.getActiveToolNames()).not.toContain(name);
+		}
+
+		exclusive = true;
+		await session.setActiveToolsByName(["read", "bash", "eval", ...mcpNames]);
+		expect(session.getCliBoundToolNames()).toEqual([]);
+		expect(session.getEvalBoundToolNames().sort()).toEqual(mcpNames);
 	});
 
 	it("keeps a warm prompt and eval description fixed while a held MCP mount is announced", async () => {

@@ -401,6 +401,22 @@ describe("bash executor direnv wiring (end-to-end)", () => {
 		expect(result.output).toContain("fromdirenv|fromcaller");
 	});
 
+	it("keeps a shell layer's directory first on a PATH the .envrc sets", async () => {
+		const root = tmp();
+		await allowedEnvrc(root, 'export PATH="$PWD/envrc-bin:$PATH"\n');
+		const layer = path.join(root, "layer-bin");
+		const prefix = (env: Record<string, string>) =>
+			"PATH" in env ? { ...env, PATH: `${layer}${path.delimiter}${env.PATH}` } : env;
+		const result = await executeBash('printf "%s" "$PATH"', {
+			cwd: root,
+			sessionKey: `direnv-layer-${Date.now()}`,
+			shellLayer: { env: prefix, commandEnv: prefix, snapshot: shared => shared },
+		});
+		const entries = result.output.trim().split(path.delimiter);
+		expect(entries[0]).toBe(layer);
+		expect(entries).toContain(path.join(root, "envrc-bin"));
+	});
+
 	it("removes inherited variables the .envrc unsets from the command environment", async () => {
 		const root = tmp();
 		await allowedEnvrc(root, "unset PI_DIRENV_UNSET_E2E\n");

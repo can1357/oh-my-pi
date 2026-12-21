@@ -3321,7 +3321,12 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				const tool = toolRegistry.get(name);
 				return tool ? [tool] : [];
 			});
-		toolSession.mcpCli = new MCPCliBridge(sessionManager.getSessionId(), toolSession, cliBoundTools, bindsMcpToCli);
+		toolSession.mcpCli = new MCPCliBridge(
+			() => sessionManager.getSessionId(),
+			toolSession,
+			cliBoundTools,
+			bindsMcpToCli,
+		);
 		// SessionTools owns the advertised snapshot; before it exists the base
 		// prompt is built from, and therefore advertises, the live set.
 		toolSession.getAdvertisedEvalPreludes = () => session?.getAdvertisedEvalPreludes() ?? getEvalPreludes();
@@ -5387,9 +5392,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		const initialEvalBound = new Set(initialEvalBoundToolNames);
 		if (initialEvalExclusive) initialToolNames = initialToolNames.filter(name => !initialEvalBound.has(name));
 		if (initialToolNames.includes("bash") && bindsMcpToCli()) {
-			initialCliBoundToolNames = initialToolNames.filter(
-				name => !initialEvalBound.has(name) && isEvalNamespaceTool(toolRegistry.get(name)),
-			);
+			// Exclusive eval binding already took its tools out; servers above the threshold keep their command.
+			initialCliBoundToolNames = initialToolNames.filter(name => isEvalNamespaceTool(toolRegistry.get(name)));
 			const initialCliBound = new Set(initialCliBoundToolNames);
 			initialToolNames = initialToolNames.filter(name => !initialCliBound.has(name));
 		}
@@ -6439,6 +6443,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// dispose tears the advisor down.
 		session.addRetainedMemoryRelease(() => getEditStore(toolSession).close());
 		session.addDisposer(() => toolSession.mcpCli?.dispose());
+		// A session switch retires the old id's endpoint before anything can call through it; the next bash call binds the new one.
+		session.registerSessionChangeCallback(() => toolSession.mcpCli?.dispose());
 		if (hintStore) {
 			// Let in-flight compressions land before releasing the file, if a hint opened it.
 			session.addDisposer(() => {

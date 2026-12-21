@@ -80,6 +80,8 @@ export function sessionShellEnv(session: { id?: string | null; file?: string | n
 /** Derives a persistent shell's session env and the snapshot it sources from the shared ones. */
 export interface ShellLayer {
 	env(env: Record<string, string>): Record<string, string>;
+	/** One command's env override; a PATH it carries (a direnv `.envrc`'s) keeps the layer's directories. */
+	commandEnv(env: Record<string, string>): Record<string, string>;
 	snapshot(path: string | null): string | null;
 }
 
@@ -950,7 +952,8 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 		}),
 	]);
 	const snapshotPath = options?.shellLayer ? options.shellLayer.snapshot(sharedSnapshotPath) : sharedSnapshotPath;
-	const commandEnv = buildNonInteractiveEnv(preflight.env, { inheritLocale: options?.useUserShell === true });
+	const nonInteractiveEnv = buildNonInteractiveEnv(preflight.env, { inheritLocale: options?.useUserShell === true });
+	const commandEnv = options?.shellLayer?.commandEnv(nonInteractiveEnv) ?? nonInteractiveEnv;
 	const runCdInPersistentShell = options?.useUserShell === true && !prefix && isPersistentShellCdCommand(command);
 	// Never wrap in cmd.exe: it is only the Windows no-bash fallback for spawn
 	// paths, and the embedded shell runs the POSIX line better directly.

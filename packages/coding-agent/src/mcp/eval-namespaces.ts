@@ -388,6 +388,8 @@ export interface MCPNamespaceCall {
 	readonly tool: string;
 	readonly label: string;
 	readonly args: unknown;
+	/** Structured content over its text twin when both came without media (`mcp.cliShims`, for `jq`). */
+	readonly structured: boolean;
 }
 
 /** @throws {ToolError} when the kernel sent a malformed request. */
@@ -395,7 +397,7 @@ export function parseMCPNamespaceCall(args: unknown): MCPNamespaceCall {
 	if (!isRecord(args) || typeof args.tool !== "string" || typeof args.label !== "string") {
 		throw new ToolError("Invalid MCP namespace call");
 	}
-	return { tool: args.tool, label: args.label, args: args.args ?? {} };
+	return { tool: args.tool, label: args.label, args: args.args ?? {}, structured: args.structured === true };
 }
 
 /**
@@ -449,8 +451,9 @@ async function saveLocal(label: string, data: string, mimeType: unknown, local: 
 
 /**
  * Script value of one namespace call. Text-only and structured-only results
- * stay bare. Mixed text and structured data, or any media or resources, use
- * an envelope with media and binary resources saved under `local://mcp/`.
+ * stay bare, as does structured data beside text when `structured` is set.
+ * Mixed text and structured data, or any media or resources, use an envelope
+ * with media and binary resources saved under `local://mcp/`.
  *
  * @throws {ToolError} with the tool's error text when the call failed.
  */
@@ -458,6 +461,7 @@ export async function mcpNamespaceValue(
 	label: string,
 	result: AgentToolResult,
 	local: LocalProtocolOptions,
+	structured = false,
 ): Promise<MCPNamespaceValue> {
 	const details = isRecord(result.details) ? result.details : {};
 	if (result.isError === true || details.isError === true) {
@@ -489,12 +493,12 @@ export async function mcpNamespaceValue(
 		}
 	}
 	const text = contentText(content);
-	const structured = isRecord(details.structuredContent) ? details.structuredContent : undefined;
-	if (images.length === 0 && audio.length === 0 && resources.length === 0 && (!structured || !text)) {
-		return structured ?? text;
+	const data = isRecord(details.structuredContent) ? details.structuredContent : undefined;
+	if (images.length === 0 && audio.length === 0 && resources.length === 0 && (!data || !text || structured)) {
+		return data ?? text;
 	}
 	const value: MCPNamespaceResult = { text };
-	if (structured) value.structured = structured;
+	if (data) value.structured = data;
 	if (images.length > 0) value.images = images;
 	if (audio.length > 0) value.audio = audio;
 	if (resources.length > 0) value.resources = resources;

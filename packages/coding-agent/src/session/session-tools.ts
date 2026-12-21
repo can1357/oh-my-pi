@@ -1886,7 +1886,7 @@ export class SessionTools {
 		const cliBound = new Set(
 			selectedTools.some(({ name }) => name === "bash") && this.#bindsMcpToCli?.() === true
 				? selectedTools
-						.filter(({ name, tool }) => isEvalNamespaceTool(tool) && !evalBound.has(name))
+						.filter(({ name, tool }) => isEvalNamespaceTool(tool) && !(exclusive && evalBound.has(name)))
 						.map(({ name }) => name)
 				: [],
 		);
