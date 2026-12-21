@@ -4,7 +4,8 @@
  * and the user's streaming transcript.
  */
 import { type Accessor, batch, signal } from "@oh-my-pi/pi-tui";
-import { flattenLine, stripControl } from "@oh-my-pi/pi-tui/text/sanitize";
+import { stripControl } from "@oh-my-pi/pi-tui/text/sanitize";
+import { flattenLine } from "@oh-my-pi/pi-utils";
 import type { TspTone } from "@oh-my-pi/pi-wire";
 import type { LivePhase } from "../../../modes/view-model/apps/live-visualizer";
 

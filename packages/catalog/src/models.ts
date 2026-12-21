@@ -2,7 +2,7 @@ import { classifyModel } from "./compat/taxonomy";
 import { modelMatchesHost } from "./hosts";
 import { getCatalogProvider, getCatalogProviders, openModelCatalog } from "./model-catalog-format";
 import modelsData from "./models.json" with { type: "json" };
-import { dueDatedCard, dueEffectiveRate } from "./pricing";
+import { dueEffectiveRate } from "./pricing";
 import type {
 	Api,
 	EffectiveTokenCost,
@@ -157,40 +157,6 @@ export function pickCheapestModel<T extends Pick<Model<Api>, "cost" | "pricingSt
 		}
 	}
 	return cheapest ?? models[0];
-}
-
-/** Factory Droid credit rate in force at a time, and the next dated change to it. */
-export interface FactoryDroidCreditRate {
-	rate: number;
-	/** The earliest later `credit-rates` card that changes `rate`: the rate it sets and when (Unix ms). */
-	next?: { rate: number; at: number };
-}
-
-/**
- * Factory Droid Standard Credits rate at `timestamp` (Unix ms, default now):
- * the `input` of the `credit-rates` card due then (the latest at or before
- * it, as for cost cards), else the base rate. Undefined for models without a
- * credit rate.
- */
-export function getFactoryDroidCreditRate(
-	model: Pick<Model, "factoryDroidCredits" | "factoryDroidCreditCards">,
-	at?: number,
-): FactoryDroidCreditRate | undefined {
-	const base = model.factoryDroidCredits;
-	if (base === undefined) return undefined;
-	const cards = model.factoryDroidCreditCards ?? [];
-	// The clock only matters with dated cards: rows without any skip reading it.
-	if (cards.length === 0) return { rate: base };
-	const timestamp = at ?? Date.now();
-	const rate = dueDatedCard(cards, timestamp)?.input ?? base;
-	let next: FactoryDroidCreditRate["next"];
-	for (const card of cards) {
-		const cardRate = card.input ?? base;
-		if (card.effectiveFrom > timestamp && cardRate !== rate && !(next && next.at <= card.effectiveFrom)) {
-			next = { rate: cardRate, at: card.effectiveFrom };
-		}
-	}
-	return next ? { rate, next } : { rate };
 }
 
 /**

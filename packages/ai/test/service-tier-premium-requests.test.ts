@@ -1,5 +1,5 @@
 import { describe, expect, it } from "bun:test";
-import type { Api } from "@oh-my-pi/pi-ai/types";
+import type { Api, Model } from "@oh-my-pi/pi-ai/types";
 import {
 	coerceServiceTierByFamily,
 	getPremiumServiceTierRequests,
@@ -161,6 +161,25 @@ it.each([
 ] as const)("separates priority realization from billing for $provider/$id", (model, realized, billed) => {
 	expect(realizesPriorityServiceTier("priority", model)).toBe(realized);
 	expect(getPremiumServiceTierRequests("priority", model)).toBe(billed);
+});
+
+const proxy = m("claude-proxy", "anthropic-messages", "claude-opus-4-6");
+
+it.each([
+	["an explicit first-party opt-out", anthropic, { firstPartyProvider: false }, false],
+	["a first-party alias", proxy, { firstPartyProvider: true }, true],
+	["a third-party host", proxy, { firstPartyProvider: false }, false],
+	["a model that always sends Fast", proxy, { firstPartyProvider: false, fastMode: true }, false],
+	["a first-party model that always sends Fast", anthropic, { firstPartyProvider: true, fastMode: true }, false],
+] as const)("realizes priority by resolved Anthropic compat on %s", (_case, model, compat, realized) => {
+	expect(realizesPriorityServiceTier("priority", { ...model, compat: compat as Model["compat"] })).toBe(realized);
+});
+
+it.each([
+	[anthropic, true],
+	[proxy, false],
+])("falls back to the provider for Fast on $provider without compat", (model, realized) => {
+	expect(realizesPriorityServiceTier("priority", model)).toBe(realized);
 });
 
 it.each([
