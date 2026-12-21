@@ -1,5 +1,6 @@
 /** Regression for #15878: a symlinked transcript in a session dir must list, resume, and write like any other. */
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
+import * as nodeFs from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { CURRENT_SESSION_VERSION } from "@oh-my-pi/pi-coding-agent/session/session-entries";
@@ -84,6 +85,71 @@ describe.skipIf(!SYMLINKS_USABLE)("a transcript that is a symlink", () => {
 		expect(names).toHaveLength(2);
 		expect(names).toContain("hard.jsonl");
 		expect(names.filter(name => name.startsWith("alias-"))).toHaveLength(1);
+	});
+
+	it("resolves `..` in a symlink target after its directory symlink", async () => {
+		const bucket = path.join(sessionsDir, "project");
+		const other = path.join(sessionsDir, "other");
+		const unrelatedId = "0198aaaa-0000-7000-8000-000000000002";
+		await fs.mkdir(path.join(other, "sub"), { recursive: true });
+		await fs.mkdir(bucket, { recursive: true });
+		await fs.symlink("../other/sub", path.join(bucket, "dirlink"));
+		const entry = (id: string) => [
+			{ type: "session", version: CURRENT_SESSION_VERSION, id, timestamp: "2026-10-15", cwd: "/tmp" },
+			{
+				type: "message",
+				id: "u0",
+				parentId: null,
+				timestamp: "2026-10-15",
+				message: { role: "user", content: "ping", timestamp: 0 },
+			},
+		];
+		await writeJsonl(path.join(other, SESSION_NAME), entry(SESSION_ID));
+		await writeJsonl(path.join(bucket, SESSION_NAME), entry(unrelatedId));
+		const alias = path.join(bucket, "alias.jsonl");
+		await fs.symlink(`dirlink/../${SESSION_NAME}`, alias);
+
+		const listing = await listAllSessionsForPicker(storage, new Set(), sessionsDir);
+		const sessions = await listing.complete;
+		expect(sessions.map(session => session.id).sort()).toEqual([SESSION_ID, unrelatedId].sort());
+	});
+
+	it("keeps a symlinked transcript when its target parent disappears during resolution", async () => {
+		const bucket = path.join(sessionsDir, "project");
+		const target = root.join("target");
+		const unrelatedId = "0198aaaa-0000-7000-8000-000000000002";
+		await fs.mkdir(path.join(target, "sub"), { recursive: true });
+		await fs.mkdir(bucket, { recursive: true });
+		await fs.symlink(path.join(target, "sub"), path.join(bucket, "dirlink"));
+		const entry = (id: string) => [
+			{ type: "session", version: CURRENT_SESSION_VERSION, id, timestamp: "2026-10-15", cwd: "/tmp" },
+			{
+				type: "message",
+				id: "u0",
+				parentId: null,
+				timestamp: "2026-10-15",
+				message: { role: "user", content: "ping", timestamp: 0 },
+			},
+		];
+		await writeJsonl(path.join(target, SESSION_NAME), entry(SESSION_ID));
+		await writeJsonl(path.join(bucket, SESSION_NAME), entry(unrelatedId));
+		await fs.symlink(`dirlink/../${SESSION_NAME}`, path.join(bucket, "alias.jsonl"));
+
+		const realRealpath = fs.realpath;
+		const spy = vi.spyOn(nodeFs.promises, "realpath").mockImplementation((async (target: nodeFs.PathLike) => {
+			const targetPath = String(target);
+			if (targetPath.endsWith(`${path.sep}dirlink${path.sep}..`)) {
+				throw Object.assign(new Error("target parent vanished"), { code: "ENOENT" });
+			}
+			return realRealpath(targetPath);
+		}) as typeof nodeFs.promises.realpath);
+		try {
+			expect((await listAllSessions(storage, sessionsDir)).map(session => session.id).sort()).toEqual(
+				[SESSION_ID, unrelatedId].sort(),
+			);
+		} finally {
+			spy.mockRestore();
+		}
 	});
 
 	it("does not follow a bucket symlink out of the sessions root", async () => {

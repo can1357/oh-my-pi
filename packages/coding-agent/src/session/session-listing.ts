@@ -1701,6 +1701,16 @@ function sessionIdFromSessionPath(file: string): string | undefined {
 	return base.slice(sep + 1, -".jsonl".length) || undefined;
 }
 
+/** Resolve a directory once per listing and cache the promise for other names. */
+function realDirOf(dir: string, realDirs: Map<string, Promise<string>>): Promise<string> {
+	let realDir = realDirs.get(dir);
+	if (!realDir) {
+		realDir = fs.promises.realpath(dir);
+		realDirs.set(dir, realDir);
+	}
+	return realDir;
+}
+
 /**
  * The files with each physical file kept once, in first-seen order.
  *
@@ -1713,21 +1723,38 @@ function sessionIdFromSessionPath(file: string): string | undefined {
  * (removed between the scan and this call) is kept as it is: it was listed a
  * moment ago.
  */
-async function resolveStableRealPath(file: string, realDirs: Map<string, Promise<string>>): Promise<string> {
+async function resolveStableRealPath(
+	file: string,
+	realDirs: Map<string, Promise<string>>,
+	depth = 0,
+	original = file,
+): Promise<string> {
 	try {
 		const linkStat = await fs.promises.lstat(file);
-		if (linkStat.isSymbolicLink()) return await fs.promises.realpath(file);
+		if (linkStat.isSymbolicLink()) {
+			// realpath(3) on a multiply-linked inode can name any of its hardlinks on
+			// macOS, so resolve the link as text and give the target the same
+			// parent-directory treatment. Join without normalizing `..`: the recursive
+			// pass resolves the target's parent with realpath, following any directory
+			// symlink before applying the leading `..`. Depth-bounded: dedupeRealPaths
+			// also runs on files nobody has stat'ed, and a link loop could reach it.
+			if (depth >= 32) return path.resolve(original);
+			const linkDir = path.dirname(file);
+			const realLinkDir = await realDirOf(linkDir, realDirs);
+			const link = await fs.promises.readlink(file);
+			const target = path.isAbsolute(link) ? link : `${realLinkDir}${path.sep}${link}`;
+			return await resolveStableRealPath(target, realDirs, depth + 1, original);
+		}
 		// Resolve the parent directory, not the file itself: on macOS F_GETPATH on a
 		// hardlink can return a sibling hardlink's path when both are probed concurrently.
 		const dir = path.dirname(file);
-		let realDir = realDirs.get(dir);
-		if (!realDir) {
-			realDir = fs.promises.realpath(dir).catch(() => path.resolve(dir));
-			realDirs.set(dir, realDir);
-		}
-		return path.join(await realDir, path.basename(file));
+		const realDir = await realDirOf(dir, realDirs);
+		return path.join(realDir, path.basename(file));
 	} catch {
-		return path.resolve(file);
+		// A name that cannot be resolved (removed between the scan and this call) is
+		// kept as it is: it was listed a moment ago. Keeping the original, not the
+		// missing target, also stops two broken links to one file from merging.
+		return path.resolve(original);
 	}
 }
 
