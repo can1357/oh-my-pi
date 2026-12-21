@@ -303,13 +303,13 @@ describe("update-cli install target detection", () => {
 });
 
 describe("update-cli package manager commands", () => {
-	it("targets the Homebrew tap formula and the mise GitHub backend with release-age overrides", () => {
+	it("targets the Homebrew tap formula and the mise tool with release-age overrides", () => {
 		expect(updateCli.buildHomebrewUpdateArgs(false).join(" ")).toBe("upgrade can1357/tap/omp");
 		expect(updateCli.buildHomebrewUpdateArgs(true).join(" ")).toBe("reinstall can1357/tap/omp");
-		expect(updateCli.buildMiseUpgradeArgs().join(" ")).toBe("upgrade github:can1357/oh-my-pi --bump --before 0s");
-		expect(updateCli.buildMiseUpgradeArgs(false).join(" ")).toBe("upgrade github:can1357/oh-my-pi --bump");
-		expect(updateCli.buildMiseForceInstallArgs("15.10.5").join(" ")).toBe(
-			"install --force github:can1357/oh-my-pi@15.10.5",
+		expect(updateCli.buildMiseUpgradeArgs("oh-my-pi").join(" ")).toBe("upgrade oh-my-pi --bump --before 0s");
+		expect(updateCli.buildMiseUpgradeArgs("oh-my-pi", false).join(" ")).toBe("upgrade oh-my-pi --bump");
+		expect(updateCli.buildMiseForceInstallArgs("oh-my-pi", "15.10.5").join(" ")).toBe(
+			"install --force oh-my-pi@15.10.5",
 		);
 		const miseEnv = updateCli.buildMiseUpdateEnv({ PATH: "/bin", MISE_MINIMUM_RELEASE_AGE: "24h" });
 		expect(miseEnv).toEqual({ PATH: "/bin", MISE_MINIMUM_RELEASE_AGE: "0s" });
@@ -402,7 +402,7 @@ describe("update-cli package manager commands", () => {
 		const blocked = await run(["upgrade", "github:can1357/oh-my-pi", "--bump"]);
 		expect(blocked.exitCode).toBe(0);
 		expect(blocked.out).not.toContain(wouldInstall);
-		expect((await run(updateCli.buildMiseUpgradeArgs())).out).toContain(wouldInstall);
+		expect((await run(updateCli.buildMiseUpgradeArgs("github:can1357/oh-my-pi"))).out).toContain(wouldInstall);
 	});
 
 	it.skipIf(!npmBinary || !npmSupportsReleaseAge)(
