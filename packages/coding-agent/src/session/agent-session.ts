@@ -11998,6 +11998,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			dispatchResult = await this.#promptWithMessage(message, input.display, {
 				...options,
 				onPromptAdmitted: onPromptReachedAdmitted,
+				rearmTodoReminder: options?.userInitiated ?? !options?.synthetic,
 				followUpBatch: followUps,
 				clientOwned: true,
 				images: normalizedImages,
@@ -12232,6 +12233,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 		const dispatchResult = await this.#promptWithMessage(preparedMessage, textContent, {
 			...options,
+			rearmTodoReminder: options?.userInitiated ?? !options?.synthetic,
 			followUpBatch: followUps,
 			prependMessages: keywordNotices.length > 0 ? keywordNotices : undefined,
 		});
@@ -12521,6 +12523,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			followUpBatch?: PromptFollowUps;
 			/** The client prompt's own run (`#prompt`): its claim admits parked steers. */
 			clientOwned?: boolean;
+			/** A user turn re-arms an unchanged todo completion reminder; an agent prompt does not. */
+			rearmTodoReminder?: boolean;
 		},
 	): Promise<boolean | CostCapRefusal> {
 		// Returns true when dispatched, the prompt's own cost refusal when capped,
@@ -12567,7 +12571,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#ircAwaitingAssignment = false;
 			this.#foldIdleDeliveriesIntoPrompt();
 
-			this.#todo.resetCycle();
+			this.#todo.resetCycle(
+				options?.rearmTodoReminder ?? !("attribution" in message && message.attribution === "agent"),
+			);
 			this.#resetPromptMaintenanceState();
 			this.#recovery.setAcceptTerminalEmptyStop(options?.acceptTerminalEmptyStop === true);
 

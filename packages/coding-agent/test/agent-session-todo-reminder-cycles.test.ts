@@ -1,9 +1,10 @@
 /**
- * Every new prompt (a user turn or peer delivery) resets the stop-time
- * reminder cycle. An agent blocked on something outside its control used to get
- * the same reminder after every turn and restate the same blocker each time.
- * Contract: a reminder already delivered for an open set is not repeated in a
- * later cycle until that set changes.
+ * Every new prompt (a user turn or agent-initiated continuation) resets the
+ * stop-time reminder cycle. An agent blocked on something outside its control
+ * used to get the same reminder after every prompt and restate the same blocker
+ * each time. Contract: an agent-initiated prompt does not re-send a reminder for
+ * an open set it already answered, while a user prompt does — new user input can
+ * unblock unchanged work. Clearing or settling the list forgets the reminder.
  */
 
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "bun:test";
@@ -47,10 +48,10 @@ describe("AgentSession todo reminder across prompt cycles", () => {
 		}
 	});
 
-	it("does not repeat a delivered reminder on later prompts until the open set changes", async () => {
+	it("re-arms on user input, stays quiet for agent prompts, and forgets a cleared list", async () => {
 		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
 		if (!model) throw new Error("Expected bundled test model to exist");
-		const mock = createMockModel({ responses: Array.from({ length: 8 }, () => ({ content: [BLOCKED] })) });
+		const mock = createMockModel({ responses: Array.from({ length: 24 }, () => ({ content: [BLOCKED] })) });
 		const settings = Settings.isolated({
 			"compaction.enabled": false,
 			"retry.enabled": false,
@@ -80,21 +81,48 @@ describe("AgentSession todo reminder across prompt cycles", () => {
 		session.subscribe(event => {
 			if (event.type === "todo_reminder") reminders.push(event.attempt);
 		});
-		session.setTodoPhases([{ name: "Ship", tasks: [{ content: "Release", status: "pending" }] }]);
 
+		const open = [{ name: "Ship", tasks: [{ content: "Release", status: "pending" as const }] }];
+		session.setTodoPhases(open);
+
+		// A user prompt runs the guard.
 		await session.prompt("Ship the release");
 		await session.waitForIdle();
 		expect(reminders).toEqual([1]);
 
-		// A later prompt with nothing changed: the agent already answered this reminder.
-		await session.prompt("unrelated follow-up message");
+		// An agent-initiated prompt with the open set unchanged: the agent already answered this reminder.
+		await session.prompt("continue", { synthetic: true });
 		await session.waitForIdle();
 		expect(reminders).toEqual([1]);
 
-		// The open set changed, so the reminder is new information again.
-		session.setTodoPhases([{ name: "Ship", tasks: [{ content: "Release", status: "in_progress" }] }]);
-		await session.prompt("another follow-up message");
+		// New user input can unblock the task without touching the checklist, so it re-arms the reminder.
+		await session.prompt("The artifact is signed now, continue");
 		await session.waitForIdle();
 		expect(reminders).toEqual([1, 1]);
+
+		// Clearing the list at the write forgets the reminder even if the next list matches it.
+		session.setTodoPhases([]);
+		session.setTodoPhases(open);
+		await session.prompt("continue", { synthetic: true });
+		await session.waitForIdle();
+		expect(reminders).toEqual([1, 1, 1]);
+
+		// One multiline task cannot serialize like two separate tasks.
+		session.setTodoPhases([
+			{
+				name: "Ship",
+				tasks: [
+					{ content: "Build", status: "pending" },
+					{ content: "Test", status: "pending" },
+				],
+			},
+		]);
+		await session.prompt("continue", { synthetic: true });
+		await session.waitForIdle();
+		expect(reminders).toEqual([1, 1, 1, 1]);
+		session.setTodoPhases([{ name: "Ship", tasks: [{ content: "Build\npending:Test", status: "pending" }] }]);
+		await session.prompt("continue", { synthetic: true });
+		await session.waitForIdle();
+		expect(reminders).toEqual([1, 1, 1, 1, 1]);
 	});
 });
