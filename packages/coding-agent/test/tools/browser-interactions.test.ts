@@ -948,8 +948,8 @@ return { value: await tab.value("#msg"), text: await tab.text("#composer"), sent
 		// `#q` searches only on `keyup`, as CyberChef's operation search does, and its input spends the page's user
 		// activation on a popup; input in `#opens` and a keydown in `#hops` move focus to a button; a keydown in `#flip`
 		// makes it a checkbox; `#box` is a MathML element named like a text field. Chrome does not always spend the
-		// activation on the popup (a loaded host shows it still active right after `window.open`), so the keyup
-		// reports whether the key events renewed an activation the input handler had spent.
+		// activation on the popup (a loaded host shows it still active right after `window.open`), and with it intact
+		// a renewal would not show; such a fill is retried, so the keyup reports on one whose activation was spent.
 		const html = `<!doctype html><input id="q" value="old"><p id="results"></p><input id="opens"><input id="hops">
 <input id="flip"><button id="ok">OK</button><math><textarea id="box" tabindex="0"></textarea></math>
 <script>
@@ -964,7 +964,7 @@ q.addEventListener("input", () => {
   popup?.close();
 });
 q.addEventListener("keyup", () => {
-  results.textContent = q.value + " renewed:" + (spent && navigator.userActivation.isActive);
+  results.textContent = q.value + (spent ? " renewed:" + navigator.userActivation.isActive : " unspent");
 });
 opens.addEventListener("input", () => ok.focus());
 hops.addEventListener("keydown", () => ok.focus());
@@ -972,8 +972,12 @@ flip.addEventListener("keydown", () => { flip.type = "checkbox"; });
 </script>`;
 		const code = `await tab.fill("#box", "x");
 const boxKeys = await tab.evaluate(() => window.events.splice(0).filter(event => event.startsWith("key")));
-await tab.fill("#q", "to base64");
-const results = await tab.text("#results");
+let results = "";
+for (let attempt = 0; attempt < 5 && !results.includes("renewed:"); attempt++) {
+  if (attempt > 0) await tab.evaluate(() => void window.events.splice(0));
+  await tab.fill("#q", "to base64");
+  results = await tab.text("#results");
+}
 await tab.fill("#opens", " ");
 await tab.fill("#hops", "x");
 const flip = await tab.fill("#flip", "x").then(() => "", error => error.message);

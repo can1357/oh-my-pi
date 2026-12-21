@@ -11,8 +11,10 @@ function searchedSpan(src: string, fn: () => void): number {
 	const indexOf = vi.spyOn(String.prototype, "indexOf");
 	fn();
 	const span = indexOf.mock.calls.reduce((sum, [, from], call) => {
-		const at = indexOf.mock.results[call]?.value as number;
-		return sum + (at === -1 ? src.length : at) - Number(from ?? 0);
+		const result = indexOf.mock.results[call];
+		if (result?.type !== "return" || typeof result.value !== "number")
+			throw new Error(`indexOf call ${call} did not return`);
+		return sum + (result.value === -1 ? src.length : result.value) - Number(from ?? 0);
 	}, 0);
 	indexOf.mockRestore();
 	return span;
