@@ -342,6 +342,14 @@ async fn session_env_does_not_export_git_repo_location_overrides() {
 	assert_eq!(fs::read_to_string(&out).expect("probe output"), "unset|kept");
 }
 
+#[test]
+fn env_remove_follows_platform_case_rules_for_unicode_names() {
+	let names = ["OMP_ÉTÉ".to_owned()];
+	assert!(is_named_env_var(&names, "OMP_ÉTÉ"));
+	assert_eq!(is_named_env_var(&names, "omp_été"), cfg!(windows));
+	assert!(!is_named_env_var(&names, "OMP_ETE"));
+}
+
 /// A name in `env_remove` is absent from the environment the session starts
 /// from: the shell and a grandchild it starts see it unset, though the host
 /// process has it, while `session_env` can still set it. The probe name is

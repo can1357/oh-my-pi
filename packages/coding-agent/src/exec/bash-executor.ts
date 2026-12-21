@@ -1403,7 +1403,7 @@ function buildSessionKey(
 		prefix ?? "",
 		snapshotPath ?? "",
 		envSerialized,
-		envRemove.join(","),
+		JSON.stringify(envRemove),
 		minimizerSerialized,
 	].join("\n");
 }

@@ -19,6 +19,7 @@ import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage
 import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { $which, TempDir } from "@oh-my-pi/pi-utils";
+import type { ShellConfig } from "@oh-my-pi/pi-utils/procmgr";
 import { createAssistantMessage, createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 
 const bashResult = {
@@ -108,7 +109,7 @@ describe("AgentSession bash session ownership", () => {
 			env: { PATH: Bun.env.PATH ?? "", HOME: tempDir.path(), SHELL: shell },
 			envRemove: [],
 			prefix: undefined,
-		};
+		} satisfies ShellConfig;
 		vi.spyOn(Settings.prototype, "getShellConfig").mockReturnValue(shellConfig);
 		const definition = createBashTool(tempDir.path(), { spawnHook });
 		const getRegisteredTool = vi.fn((name: string) => (name === "bash" ? { definition } : undefined));

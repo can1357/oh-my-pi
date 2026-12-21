@@ -10,6 +10,7 @@ import {
 	filterProcessEnv,
 	getDbBusyTimeoutMs,
 	parseEnvFile,
+	removeEnvNames,
 	setInteractiveHost,
 	stripGitRepoLocationEnv,
 	withOmpOtelEnv,
@@ -198,6 +199,15 @@ describe("filterChildShellEnv", () => {
 		);
 		expect(child).toEqual({ UNCHANGED: "parent-value" });
 	});
+});
+
+it("removes case variants of Unicode environment names only on Windows", () => {
+	const key = "omp_été";
+	const env: Record<string, string> = { [key]: "sentinel", OMP_ETE: "keep" };
+	removeEnvNames(env, ["OMP_ÉTÉ"], "linux");
+	expect(env[key]).toBe("sentinel");
+	removeEnvNames(env, ["OMP_ÉTÉ"], "win32");
+	expect(env).toEqual({ OMP_ETE: "keep" });
 });
 
 it("stripGitRepoLocationEnv matches case-insensitively on win32 and exactly on POSIX", () => {

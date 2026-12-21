@@ -1103,7 +1103,10 @@ fn apply_session_env(vars: &mut HashMap<String, String>, session_env: &HashMap<S
 fn is_named_env_var(names: &[String], key: &str) -> bool {
 	names.iter().any(|name| {
 		if cfg!(windows) {
-			key.eq_ignore_ascii_case(name)
+			if key.is_ascii() && name.is_ascii() {
+				return key.eq_ignore_ascii_case(name);
+			}
+			key.to_lowercase() == name.to_lowercase()
 		} else {
 			name == key
 		}
