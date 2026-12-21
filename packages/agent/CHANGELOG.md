@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [19.8.8] - 2026-12-21
+
 ### Fixed
 
 - Anthropic server compaction at xhigh or max effort now leaves enough output room for the longer summaries Claude Opus 5.6 writes, so they are no longer cut off or missing

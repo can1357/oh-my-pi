@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [19.8.8] - 2026-12-21
+
 ### Fixed
 
 - Claude Opus 5.6 and Sonnet 5.6 replies that end with `schema_enforcement_failed` are now treated as failed and retried instead of being accepted with invalid tool input

@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [19.8.8] - 2026-12-21
+
 ### Fixed
 
 - Models that cannot turn thinking off no longer offer Off as a thinking level; choosing it applies their lowest effort
