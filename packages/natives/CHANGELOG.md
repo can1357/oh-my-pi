@@ -6,6 +6,10 @@
 
 - Added `LiveSocketAudio`: the microphone (echo cancellation, noise suppression, auto gain) and speaker of a live voice call whose Opus packets the host sends and receives over its own socket.
 
+### Fixed
+
+- Fixed an EXIT trap set at the start of a `;` / `&&` command list running before the rest of the list when shell output minimization is on ([#23554](https://github.com/can1357/oh-my-pi/issues/23554), [#23741](https://github.com/can1357/oh-my-pi/pull/23741) by [@woustachemaxd](https://github.com/woustachemaxd)).
+
 ## [19.8.7] - 2026-12-21
 
 ### Changed
