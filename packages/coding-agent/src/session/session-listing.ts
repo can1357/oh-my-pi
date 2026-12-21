@@ -1701,6 +1701,16 @@ function sessionIdFromSessionPath(file: string): string | undefined {
 	return base.slice(sep + 1, -".jsonl".length) || undefined;
 }
 
+/** Resolve a directory once per listing and cache the promise for other names. */
+function realDirOf(dir: string, realDirs: Map<string, Promise<string>>): Promise<string> {
+	let realDir = realDirs.get(dir);
+	if (!realDir) {
+		realDir = fs.promises.realpath(dir).catch(() => path.resolve(dir));
+		realDirs.set(dir, realDir);
+	}
+	return realDir;
+}
+
 /**
  * The files with each physical file kept once, in first-seen order.
  *
@@ -1724,29 +1734,22 @@ async function resolveStableRealPath(
 		if (linkStat.isSymbolicLink()) {
 			// realpath(3) on a multiply-linked inode can name any of its hardlinks on
 			// macOS, so resolve the link as text and give the target the same
-			// parent-directory treatment, resolved from the target's real directory so
-			// relative `..` segments follow the kernel's resolution. Depth-bounded:
+			// parent-directory treatment. Resolving the link's own directory first keeps
+			// leading `..` segments aligned with the kernel; `..` after a symlink
+			// component inside the target is still normalized lexically. Depth-bounded:
 			// dedupeRealPaths also runs on files nobody has stat'ed, and a link loop
 			// could reach it.
 			if (depth >= 32) return path.resolve(original);
 			const linkDir = path.dirname(file);
-			let realLinkDir = realDirs.get(linkDir);
-			if (!realLinkDir) {
-				realLinkDir = fs.promises.realpath(linkDir).catch(() => path.resolve(linkDir));
-				realDirs.set(linkDir, realLinkDir);
-			}
-			const target = path.resolve(await realLinkDir, await fs.promises.readlink(file));
+			const realLinkDir = await realDirOf(linkDir, realDirs);
+			const target = path.resolve(realLinkDir, await fs.promises.readlink(file));
 			return await resolveStableRealPath(target, realDirs, depth + 1, original);
 		}
 		// Resolve the parent directory, not the file itself: on macOS F_GETPATH on a
 		// hardlink can return a sibling hardlink's path when both are probed concurrently.
 		const dir = path.dirname(file);
-		let realDir = realDirs.get(dir);
-		if (!realDir) {
-			realDir = fs.promises.realpath(dir).catch(() => path.resolve(dir));
-			realDirs.set(dir, realDir);
-		}
-		return path.join(await realDir, path.basename(file));
+		const realDir = await realDirOf(dir, realDirs);
+		return path.join(realDir, path.basename(file));
 	} catch {
 		// A name that cannot be resolved (removed between the scan and this call) is
 		// kept as it is: it was listed a moment ago. Keeping the original, not the
