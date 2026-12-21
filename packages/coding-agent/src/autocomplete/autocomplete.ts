@@ -4,6 +4,7 @@ import * as path from "node:path";
 import { fuzzyFind } from "@oh-my-pi/pi-natives";
 import { getProjectDir } from "@oh-my-pi/pi-utils";
 import { slashCommandName } from "@oh-my-pi/pi-utils/slash-command";
+import type { TspText } from "@oh-my-pi/pi-wire";
 import { isOsJunkName } from "./os-junk";
 
 import {
@@ -133,7 +134,7 @@ export interface AutocompleteItem {
 	/** Native detail when it differs from {@link description} (static text, parent dir). */
 	nativeDetail?: string;
 	/** Live state drawn right-aligned natively ("demo/demo", "off"). */
-	state?: string;
+	state?: TspText;
 	/** Dim hint text shown inline after cursor when this item is selected */
 	hint?: string;
 	/**

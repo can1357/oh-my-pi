@@ -20,6 +20,7 @@ import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import { sanitizeText } from "@oh-my-pi/pi-utils";
 import type { EditBodyPart, EditCard, EditTerm } from "../../tools/edit";
 import { displayPath } from "../../tools/file-common";
+import { shortenEmbeddedPaths } from "../../../utils/render-utils";
 import { diagnosticsRows, fileLink } from "./file-common";
 import { edgeRow, expandHint, PREVIEW_WINDOW_ROWS, spinnerGlyph } from "./frame";
 import { defineToolLook, toolProps } from "./look";
@@ -336,7 +337,7 @@ function partRows(state: PaintState, part: EditBodyPart, inner: number, width: n
 				if (!file.diff && !file.error && !file.notice) continue;
 				// The rule's dim color opened on the blank rows before it: the rule itself reads plain.
 				rows.push(...(rows.length === 0 ? ["", ""] : [""]), `── ${headPath(file.path)} ──`);
-				if (file.error) rows.push(theme.fg("error", replaceTabs(file.error)));
+				if (file.error) rows.push(theme.fg("error", shortenEmbeddedPaths(replaceTabs(file.error))));
 				else if (file.notice) rows.push(theme.fg("dim", replaceTabs(file.notice)));
 				else rows.push(...streamRows(theme, file.diff!, file.path, state.expanded, inner).slice(1));
 			}
@@ -350,11 +351,11 @@ function partRows(state: PaintState, part: EditBodyPart, inner: number, width: n
 			return diffRows(theme, part.diff, part.path, state.expanded, inner);
 		case "error":
 			// Only the first line takes the error color (the old renderer colored the text before splitting it).
-			return replaceTabs(part.text)
+			return shortenEmbeddedPaths(replaceTabs(part.text))
 				.split("\n")
 				.map((line, index) => (index === 0 ? theme.fg("error", line) : line));
 		case "patchError":
-			return [theme.fg("error", truncate(replaceTabs(part.text), Math.max(1, width - 2)))];
+			return [theme.fg("error", truncate(shortenEmbeddedPaths(replaceTabs(part.text)), Math.max(1, width - 2)))];
 		case "note":
 			return [theme.fg("dim", part.text)];
 		case "diagnostics":
