@@ -42,6 +42,7 @@
 import {
 	TSP_TEXT_KINDS,
 	type TspKind,
+	type TspMarkdownProps,
 	type TspNode,
 	type TspOp,
 	type TspOverlayAnchor,
@@ -52,7 +53,7 @@ import type { CanvasProps, UiNode } from "../node";
 import type { NodeAnchor } from "../types";
 import { type Accessor, computed, createRoot, effect, untrack } from "../reactive";
 import { isSettled, type Surface } from "../surface";
-import { routedLinkSchemes } from "../term/painters/md";
+import { nodeLinkSchemes, routedLinkSchemes } from "../term/painters/md";
 import { holdPartialTableRow, speculativeStreamingSource } from "../text/markdown/stream";
 import { stringifyTspJson } from "./apc";
 import type { NativeEnvironment } from "./connection";
@@ -890,11 +891,10 @@ export class Reconciler {
 		}
 		if (rec.kind === "md") {
 			// The extension link schemes whose clicks route back here (Tern sends them as `link` actions),
-			// unless the node names its own (a thought's `links: []`, which the terminal routes none of either).
+			// narrowed by the node's own (a thought's `links: []`, which the terminal routes none of either).
 			// While none route here, a node's own `links` stay home too: an older Tern has no use for them.
-			const links = routedLinkSchemes();
-			if (links.length > 0) {
-				if (raw.links === undefined) raw = { ...raw, links };
+			if (routedLinkSchemes().length > 0) {
+				raw = { ...raw, links: nodeLinkSchemes((raw as TspMarkdownProps).links) };
 			} else if ("links" in raw) {
 				const { links: _links, ...rest } = raw;
 				raw = rest;
