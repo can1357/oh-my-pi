@@ -5,6 +5,19 @@
 ### Added
 
 - Added `qianfan-token-plan-personal` for Baidu Qianfan personal subscriptions. Choose the personal Token Plan in `/login` and use its subscription key; the existing `qianfan` provider still uses the general API ([#23107](https://github.com/can1357/oh-my-pi/pull/23107) by [@sincerefly](https://github.com/sincerefly))
+- Added the Grok Imagine Image 2.0 and Grok Imagine Image models to the Stencil provider.
+- Added Gemini Decision 2 as a judge model on Stencil Cloud, up to 1,000 questions per request.
+- Added Claude Opus 5.6 on OpenCode Console, and Claude Opus 5.6 and Sonnet 5.6 on Command Code, to the bundled catalog.
+
+### Changed
+
+- Changed the default model to Claude Opus 5.6 on Anthropic, Cursor, Kilo, Vercel AI Gateway, OpenCode Console, LiteLLM and Bifrost, and to Claude Sonnet 5.6 on Command Code. The `slow` role now tries Opus 5.6 before Opus 5.5.
+
+### Fixed
+
+- Refused Claude Sonnet 5.6 requests can now also use fallback credit when retried on Claude Sonnet 5.
+- Fixed Claude Opus 5.6 on Cursor being priced at $0.
+- Fixed Claude Opus 5.6 and Sonnet 5.6 on Kilo not accepting images.
 
 ## [19.8.8] - 2026-12-21
 
