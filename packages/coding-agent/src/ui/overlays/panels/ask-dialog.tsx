@@ -14,7 +14,7 @@
  * same column in a scrolling box ({@link AskDialogModel} is what it reads).
  */
 import type { ImageContent } from "@oh-my-pi/pi-ai";
-import { type Accessor, type JSXNode, onCleanup, signal, untrack } from "@oh-my-pi/pi-tui";
+import { type Accessor, type JSXNode, nativeSupports, onCleanup, signal, untrack } from "@oh-my-pi/pi-tui";
 import { replaceTabs, truncate } from "@oh-my-pi/pi-tui/text/width";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import type { TspSpan } from "@oh-my-pi/pi-wire";
@@ -504,6 +504,38 @@ export class AskDialogModel {
 		this.touch();
 	}
 
+	/** Move the open question's highlight to `item` (terminal pointer select / wheel). */
+	focusRow(index: number, item: string): void {
+		if (this.closed || this.#promptActive || index !== this.current) return;
+		this.options.claimKeys?.();
+		const question = this.questions[index];
+		const state = this.states[index];
+		if (!question || !state) return;
+		const at = this.rows(question).findIndex(row => row.key === item);
+		if (at < 0) return;
+		this.resetCountdown();
+		state.cursor = at;
+		this.pageOffset = undefined;
+		this.touch();
+	}
+
+	/** Choose `item` on the open question (terminal pointer activate: pick/advance, toggle multi, or prompt Other). */
+	chooseRow(index: number, item: string): void {
+		if (this.closed || this.#promptActive || index !== this.current) return;
+		this.options.claimKeys?.();
+		const question = this.questions[index];
+		const state = this.states[index];
+		if (!question || !state) return;
+		const rows = this.rows(question);
+		const at = rows.findIndex(row => row.key === item);
+		if (at < 0) return;
+		this.resetCountdown();
+		state.cursor = at;
+		this.pageOffset = undefined;
+		this.commit(rows[at]!, false);
+		this.touch();
+	}
+
 	#noteFromPointer(keypath: string): void {
 		const [list, rowKey] = keypath.split("/").slice(-2);
 		if (list && /^q\d+$/.test(list)) {
@@ -765,7 +797,17 @@ function OpenQuestion(props: { readonly model: AskDialogModel; readonly index: n
 		>
 			{header && <text role="omp.ask.header" spans={[{ s: "muted", t: replaceTabs(header) }]} />}
 			<md key="question" role="omp.ask.question" text={replaceTabs(sanitizeCarriageReturns(question.question))} />
-			<list key={`q${index}`} role="omp.ask.options" selected={highlighted?.key ?? null}>
+			<list
+				key={`q${index}`}
+				role="omp.ask.options"
+				selected={highlighted?.key ?? null}
+				onSelect={(item, event) =>
+					nativeSupports("button") ? model.rowEvent("select", event.key, item) : model.focusRow(index, item)
+				}
+				onActivate={(item, event) =>
+					nativeSupports("button") ? model.rowEvent("activate", event.key, item) : model.chooseRow(index, item)
+				}
+			>
 				{rows.map(row => {
 					const option = row.kind === "option" ? question.options[row.optionIndex ?? -1] : undefined;
 					const checked =

@@ -139,3 +139,10 @@ export function boxRows(
 	rows.push(edge(`${box.bottomLeft}${box.horizontal.repeat(Math.max(0, width - 2))}${box.bottomRight}`));
 	return rows;
 }
+
+/** A row padded to `width` on the hover band (`selectedBg`), surviving inner SGR resets. */
+export function hoverRow(theme: Theme, row: string, width: number): string {
+	const padded = padTo(truncate(row, width, ""), width);
+	const fill = (theme as { bgFill?: (color: string, text: string) => string }).bgFill;
+	return fill ? fill.call(theme, "selectedBg", padded) : theme.bg("selectedBg", padded);
+}

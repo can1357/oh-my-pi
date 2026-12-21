@@ -2,6 +2,7 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import { type Signal, signal } from "@oh-my-pi/pi-tui";
 import type { MouseEvent } from "@oh-my-pi/pi-tui/driver/contract";
+import { defineRolePainter } from "@oh-my-pi/pi-tui/term/paint";
 import { createTestTerminal, type TestTerminal, type TestTerminalOptions } from "@oh-my-pi/pi-tui/testing/terminal";
 import { TranscriptWheel } from "../../src/term/transcript-wheel";
 
@@ -223,5 +224,58 @@ describe("fullscreen transcript pointer", () => {
 		mouse("press", 0, 2);
 		mouse("release", 0, 5);
 		expect(copied).toEqual(["HiZ"]);
+	});
+
+	it("keeps wheel and drag over a pointer-owning dock block from scrolling or selecting the transcript while routing hits inside", () => {
+		defineRolePainter("rows", "test.own-dock", node => {
+			const lines = (node.props() as { lines: readonly string[] }).lines;
+			return {
+				rows: lines,
+				hits: [{ row: 1, col: 0, width: 10, height: 1, node, act: "inside" }],
+				pointer: "own",
+			};
+		});
+		const actions: string[] = [];
+		const open = signal(true);
+		copied = [];
+		term = createTestTerminal(
+			() => ({
+				main: <rows lines={many} />,
+				dock: () => (
+					<col>
+						{open() ? (
+							<rows role="test.own-dock" lines={["border", "button"]} onAction={act => actions.push(act)} />
+						) : undefined}
+						<rows lines={["composer"]} />
+					</col>
+				),
+			}),
+			{ columns: 20, rows: 8, screen: () => "fullscreen", copySelection: text => copied.push(text) },
+		);
+
+		const borderRow = term.screen().findIndex(line => line.includes("border"));
+		const buttonRow = term.screen().findIndex(line => line.includes("button"));
+		expect(borderRow).toBeGreaterThanOrEqual(0);
+		expect(term.backend.following).toBe(true);
+
+		// Wheel and drag on non-hit rows of a pointer:"own" dock block do not reach TranscriptPointer.
+		mouse("press", borderRow, 1, "wheel-up");
+		expect(term.backend.following).toBe(true);
+		mouse("press", borderRow, 0);
+		mouse("drag", borderRow, 5);
+		mouse("release", borderRow, 5);
+		expect(copied).toEqual([]);
+		expect(term.backend.copySelection()).toBe(false);
+
+		// Hits inside the block still route normally.
+		click(buttonRow, 1);
+		expect(actions).toEqual(["inside"]);
+
+		// Once the owning dialog closes, the unflagged composer dock block still wheel-scrolls the transcript.
+		open.set(false);
+		term.render();
+		const composerRow = term.screen().findIndex(line => line.includes("composer"));
+		mouse("press", composerRow, 0, "wheel-up");
+		expect(term.backend.following).toBe(false);
 	});
 });

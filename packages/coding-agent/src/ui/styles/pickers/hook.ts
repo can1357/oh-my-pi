@@ -8,11 +8,21 @@
  * `omp.overlay.hook-confirm`, whose options the terminal lists all the same).
  */
 import type { UiNode } from "@oh-my-pi/pi-tui";
-import { defineRolePainter, type Block, type PaintContext } from "@oh-my-pi/pi-tui/term/paint";
-import { boxBottom, boxRow, boxTop, definePickerLook, type PickerTerm } from "@oh-my-pi/pi-tui/term/painters/picker";
+import { defineRolePainter, type Block, type Hit, type PaintContext } from "@oh-my-pi/pi-tui/term/paint";
+import {
+	boxBottom,
+	boxRow,
+	boxTop,
+	definePickerLook,
+	pickerEntries,
+	type PickerTerm,
+	sheetHit,
+} from "@oh-my-pi/pi-tui/term/painters/picker";
 import { padTo, replaceTabs, truncate, visibleWidth, wrap } from "@oh-my-pi/pi-tui/text/width";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
-import { bindingGlyph, selectNavGlyphs } from "../panels/common";
+import type { TspPickerProps } from "@oh-my-pi/pi-wire";
+import { findNode } from "../../node-tree";
+import { bindingGlyph, hoverRow, roleOf, selectNavGlyphs } from "../panels/common";
 import { hangingWrap } from "../tools/frame";
 import { caretField, inlineMarkdown } from "./common";
 
@@ -194,8 +204,12 @@ function menuWindow(counts: readonly number[], selected: number, budget: number)
 	return { start, end };
 }
 
-function listRows(theme: Theme, term: HookLookTerm, width: number): { text: string; highlight: boolean }[] {
-	const rows: { text: string; highlight: boolean }[] = [];
+function listRows(
+	theme: Theme,
+	term: HookLookTerm,
+	width: number,
+): { text: string; highlight: boolean; optionIndex?: number }[] {
+	const rows: { text: string; highlight: boolean; optionIndex?: number }[] = [];
 	const options = term.options;
 	const count = (option: HookLookOption, selected: boolean, mode: number | "full"): number =>
 		optionLines(theme, option, selected, mode, width).reduce(
@@ -218,7 +232,7 @@ function listRows(theme: Theme, term: HookLookTerm, width: number): { text: stri
 		const selected = i === term.cursor;
 		const mode = compact ? (selected ? descRows : 0) : "full";
 		for (const text of optionLines(theme, option, selected, mode, width))
-			rows.push({ text, highlight: selected && !option.disabled });
+			rows.push({ text, highlight: selected && !option.disabled, optionIndex: i });
 	}
 	if (options.length === 0 && !term.status)
 		rows.push({ text: theme.style("dim", `  ${term.empty ?? "No matching options"}`), highlight: false });
@@ -240,27 +254,64 @@ function listRows(theme: Theme, term: HookLookTerm, width: number): { text: stri
 	return rows;
 }
 
-/** The panel at `width`. */
-export function paintHookPanel(theme: Theme, width: number, term: HookLookTerm, height?: number): string[] {
+interface HookPanelLayout {
+	readonly rows: string[];
+	readonly optionRanges: { index: number; start: number; end: number }[];
+	readonly hitCol: number;
+	readonly hitWidth: number;
+}
+
+function paintHookLayout(
+	theme: Theme,
+	width: number,
+	term: HookLookTerm,
+	height?: number,
+	hoveredIndex?: number,
+): HookPanelLayout {
 	const inner = Math.max(1, width - 4);
 	const body: string[] = [""];
 	if (term.slider) body.push(...sliderRows(theme, term.slider, inner), "");
 	const rows = listRows(theme, term, inner);
 	const band = (text: string, highlight: boolean): string => (highlight ? theme.style("selectedBg", text) : text);
+	const optionRanges: { index: number; start: number; end: number }[] = [];
+	const trackOption = (optionIndex: number | undefined, bodyRow: number): void => {
+		if (optionIndex === undefined) return;
+		const last = optionRanges.at(-1);
+		if (last && last.index === optionIndex && last.end === bodyRow) last.end = bodyRow + 1;
+		else optionRanges.push({ index: optionIndex, start: bodyRow, end: bodyRow + 1 });
+	};
 	if (term.outline) {
 		const rule = theme.style("border", theme.symbols.box.horizontal.repeat(inner));
 		const v = theme.style("border", theme.symbols.box.vertical);
+		const innerWidth = Math.max(1, inner - 2);
 		body.push(rule);
-		for (const row of rows)
-			for (const line of lineRows(row.text, inner, true))
-				body.push(`${v}${band(padTo(line, inner - 2), row.highlight)}${v}`);
+		for (const row of rows) {
+			const hovered = hoveredIndex !== undefined && row.optionIndex === hoveredIndex;
+			for (const line of lineRows(row.text, inner, true)) {
+				trackOption(row.optionIndex, body.length);
+				const cell =
+					hovered && !row.highlight
+						? hoverRow(theme, line, innerWidth)
+						: band(padTo(line, innerWidth), row.highlight);
+				body.push(`${v}${cell}${v}`);
+			}
+		}
 		body.push(rule);
 	} else {
-		for (const row of rows)
+		for (const row of rows) {
+			const hovered = hoveredIndex !== undefined && row.optionIndex === hoveredIndex;
 			for (const line of lineRows(row.text, inner, false)) {
+				trackOption(row.optionIndex, body.length);
 				const padded = ` ${padTo(line, inner - 2)} `;
-				body.push(row.highlight ? band(padded, true) : ` ${line}`);
+				body.push(
+					hovered && !row.highlight
+						? hoverRow(theme, ` ${line}`, inner)
+						: row.highlight
+							? band(padded, true)
+							: ` ${line}`,
+				);
 			}
+		}
 	}
 	body.push("");
 	const help =
@@ -282,13 +333,90 @@ export function paintHookPanel(theme: Theme, width: number, term: HookLookTerm, 
 		for (const line of term.details) details.push(...wrap(theme.style("accent", line), inner));
 	}
 	body.splice(1, 0, ...details, "");
-	return [boxTop(theme, width, term.title), ...body.map(row => boxRow(theme, width, row)), boxBottom(theme, width)];
+	const shift = details.length + 2;
+	for (const range of optionRanges) {
+		range.start += shift;
+		range.end += shift;
+	}
+	return {
+		rows: [boxTop(theme, width, term.title), ...body.map(row => boxRow(theme, width, row)), boxBottom(theme, width)],
+		optionRanges,
+		hitCol: term.outline ? 3 : 2,
+		hitWidth: term.outline ? Math.max(1, inner - 2) : inner,
+	};
+}
+
+/** The panel at `width`. */
+export function paintHookPanel(theme: Theme, width: number, term: HookLookTerm, height?: number): string[] {
+	return paintHookLayout(theme, width, term, height).rows;
 }
 
 function paintHook(node: UiNode, cx: PaintContext): Block {
 	const term = (node.props() as { term?: HookLookTerm }).term;
 	if (!term || cx.width < 4) return { rows: [] };
-	return { rows: paintHookPanel(cx.theme, cx.width, term, cx.height), fittable: term.detailWindow !== undefined };
+	let target: UiNode | undefined;
+	let keys: readonly string[] | undefined;
+	let isConfirm = false;
+	if (node.kind === "picker") {
+		target = node;
+		keys = pickerEntries(node.props() as TspPickerProps)
+			.filter(entry => entry.kind === "item")
+			.map(entry => entry.item.id);
+	} else {
+		const listNode = findNode(node, child => child.kind === "list");
+		if (listNode) {
+			const items = listNode
+				.children()
+				.filter(child => child.kind === "item")
+				.map(child => child.key());
+			if (items.length === term.options.length && items.every((key): key is string => key !== undefined)) {
+				target = listNode;
+				keys = items;
+			}
+		} else if (roleOf(node) === "omp.overlay.hook-confirm") {
+			target = node;
+			isConfirm = true;
+			keys = term.options.map((_, i) => String(i));
+		}
+	}
+	const hoveredItem = target ? cx.hovered(target)?.item : undefined;
+	const hoveredIndex = hoveredItem !== undefined && keys ? keys.indexOf(hoveredItem) : -1;
+	const layout = paintHookLayout(cx.theme, cx.width, term, cx.height, hoveredIndex >= 0 ? hoveredIndex : undefined);
+	const hits: Hit[] = [];
+	if (node.kind === "picker") hits.push(sheetHit(node, cx.width, layout.rows.length));
+	if (target && keys) {
+		for (const range of layout.optionRanges) {
+			const key = keys[range.index];
+			if (key === undefined) continue;
+			if (isConfirm) {
+				if (term.options[range.index]?.disabled) continue;
+				hits.push({
+					row: range.start,
+					col: layout.hitCol,
+					width: layout.hitWidth,
+					height: range.end - range.start,
+					node: target,
+					item: key,
+					act: `pick:${key}`,
+				});
+			} else {
+				hits.push({
+					row: range.start,
+					col: layout.hitCol,
+					width: layout.hitWidth,
+					height: range.end - range.start,
+					node: target,
+					item: key,
+				});
+			}
+		}
+	}
+	return {
+		rows: layout.rows,
+		...(hits.length > 0 ? { hits } : {}),
+		fittable: term.detailWindow !== undefined,
+		pointer: "own",
+	};
 }
 
 definePickerLook("omp.hook", paintHook);

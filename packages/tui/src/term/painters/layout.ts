@@ -55,9 +55,11 @@ export function stack(blocks: readonly Block[], gap: number): Block {
 	let stable = 0;
 	let open = true;
 	let covering = 0;
+	let pointer: Block["pointer"];
 	for (const block of blocks) {
 		if (block.rows.length === 0) continue;
 		covering += block.covering ?? 0;
+		if (block.pointer === "own") pointer = "own";
 		if (rows.length > 0) for (let i = 0; i < gap; i++) rows.push("");
 		const top = rows.length;
 		const shifted = offsetBlock(block, top, 0);
@@ -75,6 +77,7 @@ export function stack(blocks: readonly Block[], gap: number): Block {
 		rows,
 		...(stable > 0 ? { stable } : {}),
 		...(covering > 0 ? { covering } : {}),
+		...(pointer ? { pointer } : {}),
 		...(cursor ? { cursor } : {}),
 		...(hits ? { hits } : {}),
 	};

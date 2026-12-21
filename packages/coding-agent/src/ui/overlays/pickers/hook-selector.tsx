@@ -26,6 +26,7 @@ import {
 	For,
 	type JSXNode,
 	type KeyEvent,
+	nativeSupports,
 	onCleanup,
 	read,
 	type Reactive,
@@ -447,8 +448,8 @@ export function HookSelector(props: HookSelectorProps): JSXNode {
 					filter={() => search().text.trim() || undefined}
 					empty="No matching options"
 					max={{ lines: maxVisible }}
-					// A pointer pick on the card's list does what highlighting the option and pressing Enter does.
-					onSelect={id => focus(id, true)}
+					// Tern picks on single click; the terminal list splits highlight (`select`) from confirm (`activate`).
+					onSelect={id => focus(id, nativeSupports("button"))}
 					onActivate={id => focus(id, true)}
 				>
 					<For each={visible}>{index => <OptionItem index={index} />}</For>

@@ -5,6 +5,7 @@ import "./icon";
 import "./kbd";
 import "./kv";
 import "./list";
+import "../widgets/list";
 import "./table";
 import "./tree";
 import "./json";

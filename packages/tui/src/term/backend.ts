@@ -1767,8 +1767,17 @@ export class TermBackend {
 		}
 		const dockTop = rows.length;
 		for (const placed of dock) {
+			const start = rows.length;
 			for (let row = Math.max(0, -placed.top); row < placed.block.rows.length; row++)
 				rows.push(placed.block.rows[row]!);
+			if (this.#window && placed.block.pointer === "own" && rows.length > start)
+				this.#pointerCovers.push({
+					top: start,
+					bottom: rows.length,
+					left: 0,
+					right: screenWidth,
+					firstHit: hits.length,
+				});
 			if (placed.block.cursor)
 				cursor = { row: dockTop + placed.top + placed.block.cursor.row, col: placed.block.cursor.col };
 			for (const hit of placed.block.hits ?? []) hits.push({ hit, top: dockTop + placed.top, left: 0 });
@@ -1780,6 +1789,10 @@ export class TermBackend {
 			dropCutImages(rows, 0);
 			if (cursor) cursor = cursor.row >= over ? { row: cursor.row - over, col: cursor.col } : null;
 			for (const entry of hits) entry.top -= over;
+			for (const cover of this.#pointerCovers) {
+				cover.top -= over;
+				cover.bottom -= over;
+			}
 		}
 		return { rows, cursor };
 	}

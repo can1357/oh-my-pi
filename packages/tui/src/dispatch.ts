@@ -3,7 +3,7 @@
  * bubbling events up from it.
  */
 import type { KeyEvent, PasteEvent, UiEvent } from "./events";
-import type { UiNode } from "./node";
+import type { UiHandlers, UiNode } from "./node";
 
 /**
  * The nodes from a region root down to `target` (inclusive), searching
@@ -72,6 +72,30 @@ function deliver(node: UiNode, event: UiEvent): boolean {
 			break;
 	}
 	if (h.onEvent) return (h.onEvent(event), true);
+	return false;
+}
+
+const EVENT_HANDLER: Partial<Record<UiEvent["type"], keyof UiHandlers>> = {
+	toggle: "onToggle",
+	select: "onSelect",
+	activate: "onActivate",
+	range: "onRange",
+	action: "onAction",
+	change: "onChange",
+	edit: "onEdit",
+	undo: "onUndo",
+	send: "onSend",
+	hold: "onHold",
+	focus: "onFocus",
+};
+
+/** Whether any node on `path` has a handler for `eventType` (specific handler or `onEvent`). */
+export function handlesEvent(path: readonly UiNode[], eventType: UiEvent["type"]): boolean {
+	const name = EVENT_HANDLER[eventType];
+	for (let i = path.length - 1; i >= 0; i--) {
+		const h = path[i]!.handlers;
+		if (h.onEvent || (name && h[name])) return true;
+	}
 	return false;
 }
 
