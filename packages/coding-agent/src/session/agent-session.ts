@@ -6676,23 +6676,27 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const chain = this.#runChain;
 		if (!chain) return;
 		const generation = this.#recordGeneration();
-		this.#queuePersistence(input, () => this.#restoreRunChainAtAcceptance(request, chain, generation)).catch(
+		// Records that join the chain later save themselves behind this record. A later request can insert a carried
+		// record among these ({@link #extendRunChain}), so the record keeps a copy of them rather than their count.
+		const records = chain.records.slice();
+		this.#queuePersistence(input, () => this.#restoreRunChainAtAcceptance(request, records, generation)).catch(
 			(error: unknown) => logger.warn("Failed to record a moved request's input", { error: String(error) }),
 		);
 	}
 
 	/**
-	 * Records what the selected branch lacks of `chain`: the run's earlier records, the held records `request` carried in
-	 * place, then its input, once and in the chain's order, each consuming its mark, and every mark of the request's own
-	 * input goes. The transcript then holds the chain, from its first record the branch lacked or did not show, in the
-	 * chain's order right after the last saved record outside it, and one redraw follows the saves still queued. A new
-	 * session or switch since the acceptance, which changed the record `generation`, drops it.
+	 * Records what the selected branch lacks of `records`, the loop's chain at the acceptance of `request`: the run's
+	 * earlier records, the held records `request` carried in place, then its input, once and in the chain's order, each
+	 * consuming its mark, and every mark of the request's own input goes. The transcript then holds them, from the first
+	 * record the branch lacked or did not show, in the chain's order right after the last saved record outside them,
+	 * and one redraw follows the saves still queued. A new session or switch since the acceptance, which changed the
+	 * record `generation`, drops it.
 	 */
-	#restoreRunChainAtAcceptance(request: ModelRequest, chain: RunChain, generation: number): void {
+	#restoreRunChainAtAcceptance(request: ModelRequest, records: readonly AgentMessage[], generation: number): void {
 		if (this.#recordGeneration() !== generation) return;
-		const missing = new Set(this.#offSelectedBranch(chain.records, chain.records.length));
+		const missing = new Set(this.#offSelectedBranch(records, records.length));
 		for (const at of missing) {
-			const record = chain.records[at];
+			const record = records[at];
 			this.#movedInput.delete(record);
 			if (record.role === "custom" || record.role === "hookMessage") this.#persistCustomMessage(record);
 			else this.#persistSessionMessageIfMissing(record);
@@ -6704,14 +6708,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 		const shown = new Set(this.agent.state.messages.map(message => this.#heldRecordKey(message)));
 		const since = this.#entriesSinceHistoryRebuild();
-		const first = chain.records.findIndex((record, at) => {
+		const first = records.findIndex((record, at) => {
 			const entryId = sessionEntryIdOf(record);
 			return (
 				missing.has(at) || (entryId !== undefined && since.has(entryId) && !shown.has(this.#heldRecordKey(record)))
 			);
 		});
 		if (first < 0) return;
-		const span = chain.records.slice(first);
+		const span = records.slice(first);
 		const inSpan = new Set(span.map(record => this.#heldRecordKey(record)));
 		const transcript = this.agent.state.messages.filter(message => !inSpan.has(this.#heldRecordKey(message)));
 		transcript.splice(transcript.findLastIndex(message => sessionEntryIdOf(message) !== undefined) + 1, 0, ...span);
@@ -6808,8 +6812,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * ends without one adds nothing to the history the move selected and no later request carries it without its call.
 	 * The transcript then holds them where the branch does: those recorded here right before `record`, and a record a move
 	 * left out of the transcript it rebuilt before the record's save, and one that ended before that rebuild, in the
-	 * chain's order. Each change to the transcript here sends one `transcript_rewritten`, and no message events, since
-	 * views would draw those records at its tail.
+	 * chain's order. A change to the transcript here requests the one deferred redraw ({@link #requestTranscriptRedraw}),
+	 * and sends no message events, since views would draw those records at its tail.
 	 */
 	#recordInRunChain(record: AgentMessage, { chain, rebuild }: RunChainPlace, index: number): void {
 		const recorded: number[] = [];
@@ -6855,7 +6859,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			transcript.splice(later < 0 ? transcript.length : later, 0, chain.records[at]);
 		}
 		this.agent.replaceMessages(transcript);
-		void this.#emitSessionEvent({ type: "transcript_rewritten" });
+		this.#requestTranscriptRedraw();
 	}
 
 	#dropFromTranscript(message: AgentMessage): void {

@@ -5382,80 +5382,92 @@ describe("a live history edit that removes the running prompt", () => {
 
 	// Failure mode: the reply ends while a tree navigation awaits, and its save waits behind an earlier one until the
 	// navigation rebuilt the transcript: the file records the prompt again ahead of the reply, but the next request is
-	// built without either, and no event shows the person the prompt recorded again.
-	it("sends the running prompt ahead of a reply whose save waits past the navigation's rebuild", async () => {
-		const DECLINED = "Request the provider declines";
-		const LIVE_REPLY = "Answer the running prompt finished with";
-		const gate = hold();
-		const answersLive: Turn = async stream => {
-			stream.push({ type: "start", partial: text("") });
-			await gate.wait();
-			stream.push({ type: "done", reason: "stop", message: text(LIVE_REPLY) });
-		};
-		const h = startSession([answer, contentRefusal, answersLive, answer], {
-			sessionManager: "persisted",
-			settings: { "retry.enabled": false },
-		});
-		await explicit(h.s, EARLIER);
-		// Holds the write of the refusal's report, and every save queued behind it.
-		const reportDir = h.s.sessionManager.getArtifactsDir();
-		const writing = Promise.withResolvers<void>();
-		const written = Promise.withResolvers<void>();
-		const mkdir = fs.promises.mkdir;
-		vi.spyOn(fs.promises, "mkdir").mockImplementation(async function (this: typeof fs.promises, ...args) {
-			if (args[0] === reportDir) {
-				writing.resolve();
-				await written.promise;
-			}
-			await mkdir.apply(this, args);
-		});
-		await h.s.prompt(DECLINED, PERSON);
-		await writing.promise;
-		const target = replyBefore(h.s, DECLINED);
-		const shownBy: string[] = [];
-		h.s.subscribe(event => {
-			if (event.type === "transcript_rewritten") shownBy.push(event.type);
-			if (event.type !== "message_start" && event.type !== "message_end") return;
-			if (event.message.role === "user" && JSON.stringify(event.message.content).includes(FIRST)) {
-				shownBy.push(event.type);
-			}
-		});
-		const running = h.s.prompt(FIRST, PERSON);
-		await gate.reached;
-		const parked = Promise.withResolvers<void>();
-		const proceed = Promise.withResolvers<void>();
-		const load = SessionSecrets.prototype.load;
-		vi.spyOn(SessionSecrets.prototype, "load").mockImplementationOnce(async function (this: SessionSecrets, ...args) {
-			parked.resolve();
-			await proceed.promise;
-			return load.apply(this, args);
-		});
-		const navigating = h.s.navigateTree(target, {});
-		await parked.promise;
-		const replied = Promise.withResolvers<void>();
-		const unsubscribe = h.s.subscribe(event => {
-			if (event.type === "message_end" && event.message.role === "assistant") replied.resolve();
-		});
-		gate.release();
-		await replied.promise;
-		unsubscribe();
-		const shownBefore = shownBy.length;
-		proceed.resolve();
-		await navigating;
-		written.resolve();
-		await running;
-		await h.s.waitForIdle();
-		const from = h.provider.requests.length;
-		await explicit(h.s, NEXT);
-		const next = h.provider.requests[from];
-		const sent = serialized(next);
+	// built without either, and no event shows the person the prompt recorded again, or two events show it. The provider
+	// accepts the request before the navigation, or only after the navigation moved the history.
+	it.each(["before", "after"] as const)(
+		"sends the running prompt ahead of a reply whose save waits past the navigation's rebuild, accepted %s it",
+		async acceptance => {
+			const DECLINED = "Request the provider declines";
+			const LIVE_REPLY = "Answer the running prompt finished with";
+			const gate = hold();
+			const answersLive: Turn = async stream => {
+				if (acceptance === "before") stream.push({ type: "start", partial: text("") });
+				await gate.wait();
+				if (acceptance === "after") stream.push({ type: "start", partial: text("") });
+				stream.push({ type: "done", reason: "stop", message: text(LIVE_REPLY) });
+			};
+			const h = startSession([answer, contentRefusal, answersLive, answer], {
+				sessionManager: "persisted",
+				settings: { "retry.enabled": false },
+			});
+			await explicit(h.s, EARLIER);
+			// Holds the write of the refusal's report, and every save queued behind it.
+			const reportDir = h.s.sessionManager.getArtifactsDir();
+			const writing = Promise.withResolvers<void>();
+			const written = Promise.withResolvers<void>();
+			const mkdir = fs.promises.mkdir;
+			vi.spyOn(fs.promises, "mkdir").mockImplementation(async function (this: typeof fs.promises, ...args) {
+				if (args[0] === reportDir) {
+					writing.resolve();
+					await written.promise;
+				}
+				await mkdir.apply(this, args);
+			});
+			await h.s.prompt(DECLINED, PERSON);
+			await writing.promise;
+			const target = replyBefore(h.s, DECLINED);
+			const shownBy: string[] = [];
+			h.s.subscribe(event => {
+				if (event.type === "transcript_rewritten") shownBy.push(event.type);
+				if (event.type !== "message_start" && event.type !== "message_end") return;
+				if (event.message.role === "user" && JSON.stringify(event.message.content).includes(FIRST)) {
+					shownBy.push(event.type);
+				}
+			});
+			const accepted = streamed(h, "accepted");
+			const running = h.s.prompt(FIRST, PERSON);
+			await gate.reached;
+			// The loop hands the provider's start to the session later: only the session's own event shows the acceptance.
+			if (acceptance === "before") await accepted;
+			const parked = Promise.withResolvers<void>();
+			const proceed = Promise.withResolvers<void>();
+			const load = SessionSecrets.prototype.load;
+			vi.spyOn(SessionSecrets.prototype, "load").mockImplementationOnce(async function (
+				this: SessionSecrets,
+				...args
+			) {
+				parked.resolve();
+				await proceed.promise;
+				return load.apply(this, args);
+			});
+			// The navigation moves the history before this load, so a start pushed after the gate is accepted after the move.
+			const navigating = h.s.navigateTree(target, {});
+			await parked.promise;
+			const replied = Promise.withResolvers<void>();
+			const unsubscribe = h.s.subscribe(event => {
+				if (event.type === "message_end" && event.message.role === "assistant") replied.resolve();
+			});
+			gate.release();
+			await replied.promise;
+			unsubscribe();
+			const shownBefore = shownBy.length;
+			proceed.resolve();
+			await navigating;
+			written.resolve();
+			await running;
+			await h.s.waitForIdle();
+			const from = h.provider.requests.length;
+			await explicit(h.s, NEXT);
+			const next = h.provider.requests[from];
+			const sent = serialized(next);
 
-		expect({
-			counts: [FIRST, LIVE_REPLY].map(value => occurrences(next, value)),
-			ahead: sent.indexOf(FIRST) < sent.indexOf(LIVE_REPLY) && sent.indexOf(LIVE_REPLY) < sent.indexOf(NEXT),
-			shownBy: shownBy.slice(shownBefore),
-		}).toEqual({ counts: [1, 1], ahead: true, shownBy: ["transcript_rewritten"] });
-	});
+			expect({
+				counts: [FIRST, LIVE_REPLY].map(value => occurrences(next, value)),
+				ahead: sent.indexOf(FIRST) < sent.indexOf(LIVE_REPLY) && sent.indexOf(LIVE_REPLY) < sent.indexOf(NEXT),
+				shownBy: shownBy.slice(shownBefore),
+			}).toEqual({ counts: [1, 1], ahead: true, shownBy: ["transcript_rewritten"] });
+		},
+	);
 
 	/** A switch to a session recorded in another directory: it aborts the running prompt, then is refused and rolled back. */
 	async function rollBackSwitch(h: Harness, gate: SetupGate): Promise<void> {
@@ -7484,6 +7496,61 @@ describe("a live history edit that removes the running prompt", () => {
 
 		const chain = [EARLIER, "reply", FIRST, "call", "result", "result", "result", "reply"];
 		expect({ redraws, ...steps(h) }).toEqual({ redraws: [calls.length], transcript: chain, saved: chain });
+	});
+
+	// Failure mode: a live tree navigation lands before the provider accepts the person's request, the reply calls
+	// tools, and the run's next request carries a background notice queued during that batch, all while the saves wait
+	// behind an earlier write: the record of the first acceptance saves the notice too, so the saved branch holds it
+	// twice and a reload shows and sends it twice.
+	it("saves once a background notice a later request of the run carries while the record of an acceptance waits", async () => {
+		const calls = ["probe-1", "probe-2", "probe-3"];
+		const gate = hold();
+		const callsBatch: Turn = async stream => {
+			await gate.wait();
+			const toolCalls: ToolCall[] = calls.map(id => ({ type: "toolCall", id, name: "probe", arguments: {} }));
+			const message = reply(toolCalls, "toolUse");
+			stream.push({ type: "start", partial: message });
+			stream.push({ type: "done", reason: "toolUse", message });
+		};
+		const h = startSession([answer, answer, contentRefusal, callsBatch, answer, answer], {
+			sessionManager: "persisted",
+			settings: { "retry.enabled": false },
+		});
+		await explicit(h.s, EARLIER);
+		const earlierReply = h.s.sessionManager.getLeafId();
+		if (!earlierReply) throw new Error("Expected EARLIER's saved reply");
+		await explicit(h.s, EXPLICIT);
+		const { writing, written } = holdReportWrite(h);
+		await h.s.prompt(DECLINED, PERSON);
+		await writing.promise;
+		const running = h.s.prompt(FIRST, PERSON);
+		await gate.reached;
+		await h.s.navigateTree(earlierReply, {});
+		const answered = Promise.withResolvers<void>();
+		let queued = false;
+		h.s.subscribe(event => {
+			if (event.type === "tool_execution_start" && !queued) {
+				queued = true;
+				h.s.yieldQueue.enqueue(MCP_KIND, MCP_MARKER);
+			}
+			if (event.type === "message_end" && step(event.message) === "reply") answered.resolve();
+		});
+		gate.release();
+		await answered.promise;
+		written.resolve();
+		await running;
+		await h.s.waitForIdle();
+		await h.s.settleInFlightMessagePersistence();
+		const recorded = steps(h);
+		const next = h.provider.requests.length;
+		await explicit(h.s, NEXT);
+
+		const chain = [EARLIER, "reply", FIRST, "call", "result", "result", "result", "background", "reply"];
+		expect({
+			carried: occurrences(h.provider.requests[next - 1], MCP_MARKER),
+			...recorded,
+			next: occurrences(h.provider.requests[next], MCP_MARKER),
+		}).toEqual({ carried: 1, transcript: chain, saved: chain, next: 1 });
 	});
 
 	describe("drawn live", () => {
