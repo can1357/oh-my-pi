@@ -4,7 +4,7 @@
 
 ### Changed
 
-- Multiline grep searches run faster when many matches fall on the same long line ([#23132](https://github.com/can1357/oh-my-pi/pull/23132) by [@itskaism](https://github.com/itskaism)).
+- Multiline grep searches run faster when many matches fall on the same long line ([#23132](https://github.com/can1357/oh-my-pi/pull/23132) by [@itskaism](https://github.com/itskaism))
 - On macOS, Windows and X11, the agent cursor is now a pixel arrow that fills on press and leaves a short trail during drags. Its rim stays lit until release ([#23503](https://github.com/can1357/oh-my-pi/pull/23503) by [@will-bogusz](https://github.com/will-bogusz))
 
 ### Fixed
