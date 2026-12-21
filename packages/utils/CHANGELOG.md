@@ -5,6 +5,7 @@
 ### Added
 
 - Added `truncateUtf8Bytes` to keep the start or end of text within a byte limit without splitting a Unicode character ([#22689](https://github.com/can1357/oh-my-pi/pull/22689) by [@itskaism](https://github.com/itskaism))
+- `prompt.blocks(source)` lists the `{% block %}` and `{% slot %}` anchor names a template declares
 
 ## [19.8.3] - 2026-12-19
 
