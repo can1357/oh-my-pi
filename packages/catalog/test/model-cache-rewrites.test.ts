@@ -516,3 +516,26 @@ describe("model cache corruption self-heal", () => {
 		expect(readIds(Date.now(), ext)).toEqual(["discovered"]);
 	});
 });
+
+it("a refresh that loses its cache row while the write is queued leaves the stored row alone", async () => {
+	write(Date.now(), ["current-owner"]);
+	let owned = true;
+	const result = await resolveProviderModels(
+		{
+			providerId: P,
+			staticModels: [],
+			cacheDbPath: dbPath,
+			dynamicModelsAuthoritative: true,
+			fetchDynamicModels: async () => [spec("old-owner")],
+			// Owned when the write is called, lost by the time the row would land.
+			ownsCache: () => {
+				const current = owned;
+				owned = false;
+				return current;
+			},
+		},
+		"online",
+	);
+	expect(result.models.map(row => row.id)).toEqual(["old-owner"]);
+	expect(readModelCache(P, TTL_MS, Date.now, dbPath)?.models.map(row => row.id)).toEqual(["current-owner"]);
+});

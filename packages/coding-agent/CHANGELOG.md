@@ -7,6 +7,7 @@
 ### Fixed
 
 - Fixed extension-provided models briefly disappearing from the shared model catalog while a subagent starts, which could make a lookup at that moment (another subagent's model selection, RPC `get_available_models`) miss them ([#19918](https://github.com/can1357/oh-my-pi/pull/19918) by [@Xytronix](https://github.com/Xytronix))
+- Fixed models of a removed or replaced extension reappearing when its model discovery finished afterwards ([#19918](https://github.com/can1357/oh-my-pi/pull/19918) by [@Xytronix](https://github.com/Xytronix))
 - Models that cannot turn thinking off no longer offer Off as a thinking level; choosing it applies their lowest effort
 
 ## [19.8.7] - 2026-12-21

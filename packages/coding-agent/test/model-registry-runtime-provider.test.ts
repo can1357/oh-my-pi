@@ -716,6 +716,134 @@ describe("ModelRegistry runtime provider registration", () => {
 		expect(registry.find(providerName, baseModel.id)).toBeUndefined();
 	});
 
+	/** A config whose fetch reports when it starts, then holds until released. */
+	const heldFetch = (rows: ModelSpec[]) => {
+		const started = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const fetchDynamicModels = async () => {
+			started.resolve();
+			await release.promise;
+			return rows;
+		};
+		return { started: started.promise, release: release.resolve, fetchDynamicModels };
+	};
+
+	test("a provider handed to another source does not hydrate the discovery its old owner had in flight", async () => {
+		const provider = "handoff-cached-provider";
+		const old = heldFetch([spec("old-owner-model")]);
+		register(provider, runtime({ fetchDynamicModels: old.fetchDynamicModels }), "ext://old-owner");
+		const refresh = registry.refreshRuntimeProviders("online");
+		await old.started;
+		const fetchNew = vi.fn(async () => [spec("new-owner-model")]);
+		register(provider, runtime({ fetchDynamicModels: fetchNew }), "ext://new-owner");
+		old.release();
+		await refresh;
+
+		await registry.refreshRuntimeProviders("offline");
+		expect(ids(provider)).toEqual([]);
+		await registry.refreshRuntimeProviders();
+		expect(fetchNew).toHaveBeenCalledTimes(1);
+		expect(ids(provider)).toEqual(["new-owner-model"]);
+	});
+
+	for (const change of ["removed", "handed to another source"] as const) {
+		test(`an extension's discoverModels result is dropped once its provider is ${change}`, async () => {
+			const provider = "groq";
+			await authStorage.credentials.set(provider, { type: "api_key", key: "groq-key" });
+			const started = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			const discoverModels = async () => {
+				started.resolve();
+				await release.promise;
+				return [
+					{
+						...spec("old-hook-model"),
+						provider,
+						api: "openai-completions" as const,
+						baseUrl: runtimeUrl,
+					},
+				];
+			};
+			register(provider, { discoverModels }, "ext://old-owner");
+			const refresh = registry.refreshProvider(provider, "online");
+			await started.promise;
+			if (change === "removed") registry.clearSourceRegistrations("ext://old-owner");
+			else register(provider, { discoverModels: async () => null }, "ext://new-owner");
+			release.resolve();
+			await refresh;
+			expect(registry.find(provider, "old-hook-model")).toBeUndefined();
+			await registry.refreshProvider(provider, "offline");
+			expect(registry.find(provider, "old-hook-model")).toBeUndefined();
+		});
+	}
+
+	test("overlapping source replacements apply in call order", async () => {
+		const provider = "overlapping-provider";
+		const config = runtime({ fetchDynamicModels: async () => [baseModel] });
+		const older = registry.replaceSourceRegistrations(
+			["ext://runtime"],
+			[{ name: provider, config, sourceId: "ext://runtime" }],
+		);
+		const newer = registry.replaceSourceRegistrations([], []);
+		await Promise.all([older, newer]);
+		expect(registry.getDiscoveryProviderId(provider)).toBeUndefined();
+	});
+
+	test("a provider unregistered while a source replacement hydrates stays removed", async () => {
+		const provider = "unregistered-provider";
+		const config = runtime({ fetchDynamicModels: async () => [baseModel] });
+		const replacement = registry.replaceSourceRegistrations(
+			["ext://runtime"],
+			[{ name: provider, config, sourceId: "ext://runtime" }],
+		);
+		registry.unregisterProvider(provider);
+		await replacement;
+		expect(registry.getDiscoveryProviderId(provider)).toBeUndefined();
+	});
+
+	test("source replacement keeps live rows whose headers the cache cannot restore", async () => {
+		const provider = "header-bearing-provider";
+		// A child session runs the extension factory again: equal config, new closures.
+		const config = () =>
+			runtime({
+				fetchDynamicModels: async () => [spec("plain"), spec("with-headers", { headers: { "x-model": "secret" } })],
+			});
+		register(provider, config());
+		await registry.refreshRuntimeProviders("online");
+		const requestHeaders = async () => {
+			const model = registry.find(provider, "with-headers");
+			return model && (await registry.resolveModelHeaders(model));
+		};
+		expect(await requestHeaders()).toMatchObject({ "x-model": "secret" });
+		const replacement = registry.replaceSourceRegistrations(
+			["ext://runtime"],
+			[{ name: provider, config: config(), sourceId: "ext://runtime" }],
+		);
+		expect(ids(provider)).toEqual(["plain", "with-headers"]);
+		await replacement;
+		expect(ids(provider)).toEqual(["plain", "with-headers"]);
+		expect(await requestHeaders()).toMatchObject({ "x-model": "secret" });
+		expect(registry.getProviderDiscoveryState(provider)?.status).toBe("ok");
+	});
+
+	test("source replacement drops live rows built from a different endpoint", async () => {
+		const provider = "moved-provider";
+		const fetchDynamicModels = async () => [spec("with-headers", { headers: { "x-model": "secret" } })];
+		register(provider, runtime({ fetchDynamicModels }));
+		await registry.refreshRuntimeProviders("online");
+		await registry.replaceSourceRegistrations(
+			["ext://runtime"],
+			[
+				{
+					name: provider,
+					config: runtime({ baseUrl: "https://moved.example.com/v1", fetchDynamicModels }),
+					sourceId: "ext://runtime",
+				},
+			],
+		);
+		expect(ids(provider)).toEqual([]);
+	});
+
 	test("failed source preparation rejects its caller without rejecting catalog waiters", async () => {
 		registry.registerProvider(
 			"valid-runtime-provider",
