@@ -18,6 +18,7 @@ import * as path from "node:path";
 import type { VcsGitRepo } from "@oh-my-pi/pi-natives";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import { BINARY_SNIFF_BYTES, isEnoent, isProbablyBinaryHeader } from "@oh-my-pi/pi-utils";
+import { parseGitBool } from "../../utils/git-config";
 import { parseDirtyPathsWithStatus } from "../../autoresearch/git";
 import {
 	type Attribution,
@@ -46,6 +47,21 @@ import { formatTextPatch } from "./patch";
 const MAX_TEXT_BYTES = 4 * 1024 * 1024;
 /** Git mode of a symlink. */
 const SYMLINK_MODE = "120000";
+/** ASCII `\` and `/`; neither byte occurs inside a multi-byte UTF-8 sequence. */
+const BACKSLASH = 0x5c;
+const SLASH = 0x2f;
+
+/**
+ * A symlink target as git stores it. Windows reports targets with `\` separators; Git for
+ * Windows writes them with `/`, so a literal target would differ from HEAD's blob and break
+ * the link on every other platform.
+ */
+function linkTargetGitForm(target: Buffer): Buffer {
+	if (process.platform !== "win32") return target;
+	for (let i = 0; i < target.length; i++) if (target[i] === BACKSLASH) target[i] = SLASH;
+	return target;
+}
+
 /** Concurrent file reads while building a draft. */
 const READ_CONCURRENCY = 16;
 /** First-parent commits walked back from HEAD to find where it was when recording began. */
@@ -318,10 +334,12 @@ export async function createDraft(source: DraftSource): Promise<Draft> {
 		else byPath.set(rel, [record]);
 	}
 
-	const [statusText, staged] = await Promise.all([
+	const [statusText, staged, fileModeValue] = await Promise.all([
 		repo.statusPorcelain({ untracked: "all", nulTerminated: true }, source.signal),
 		repo.changedFiles({ cached: true }, source.signal),
+		repo.configGet("core.fileMode", source.signal),
 	]);
+	const worktree = { root, fileMode: parseGitBool(fileModeValue) ?? true };
 	const dirty = parseDirtyPathsWithStatus(statusText);
 	const tracked = dirty.filter(entry => !entry.untracked).map(entry => entry.path);
 	const headModes = new Map(
@@ -336,7 +354,7 @@ export async function createDraft(source: DraftSource): Promise<Draft> {
 	const load = (entry: { path: string }) =>
 		loadFile(
 			repo,
-			root,
+			worktree,
 			{ sha: head, mode: headModes.get(entry.path) ?? null, recent },
 			entry.path,
 			byPath.get(entry.path) ?? [],
@@ -506,12 +524,13 @@ function reachability(root: string): (file: string) => Promise<boolean> {
 
 /**
  * One changed path of the worktree against `head` (`sha: null` on an unborn HEAD; `mode: null`
- * when HEAD lacks the path). `"skip"` for submodules and other directories; a {@link PendingFile}
- * for content compared in its git form. A path `reachable` rejects is absent from the worktree.
+ * when HEAD lacks the path); `worktree.fileMode` is git's `core.fileMode`. `"skip"` for submodules
+ * and other directories; a {@link PendingFile} for content compared in its git form. A path
+ * `reachable` rejects is absent from the worktree.
  */
 async function loadFile(
 	repo: VcsGitRepo,
-	root: string,
+	worktree: { root: string; fileMode: boolean },
 	head: { sha: string | null; mode: string | null; recent: readonly RecentCommit[] },
 	file: string,
 	records: readonly ChangeRecord[],
@@ -519,7 +538,7 @@ async function loadFile(
 	reachable: (file: string) => Promise<boolean>,
 	signal?: AbortSignal,
 ): Promise<FileChange | PendingFile | "skip" | undefined> {
-	const absolute = path.join(root, file);
+	const absolute = path.join(worktree.root, file);
 	if (head.mode === "160000") {
 		const stat = await fs.lstat(absolute).catch(error => {
 			if (!isEnoent(error)) throw error;
@@ -551,10 +570,13 @@ async function loadFile(
 			const stat = await fs.lstat(absolute);
 			if (stat.isSymbolicLink()) {
 				mode = SYMLINK_MODE;
-				workBytes = await fs.readlink(absolute, { encoding: "buffer" });
+				workBytes = linkTargetGitForm(await fs.readlink(absolute, { encoding: "buffer" }));
 			} else if (!stat.isFile()) return "skip";
 			else {
-				mode = stat.mode & 0o111 ? "100755" : "100644";
+				// Without `core.fileMode` git ignores executable bits (Windows reports none) and keeps the
+				// indexed mode of a regular file; the draft builds on HEAD, so it keeps HEAD's.
+				if (worktree.fileMode) mode = stat.mode & 0o111 ? "100755" : "100644";
+				else mode = head.mode === "100755" ? "100755" : "100644";
 				workBytes = await fs.readFile(absolute);
 			}
 		} catch (error) {

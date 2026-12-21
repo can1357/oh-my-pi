@@ -2,6 +2,58 @@
 
 ## [Unreleased]
 
+### Added
+
+- Custom providers serving SubQ models can enable redacted `rt1` reasoning traces with the `encryptedReasoningTrace` compatibility override in `models.yml` ([#23704](https://github.com/can1357/oh-my-pi/pull/23704) by [@RONNCC](https://github.com/RONNCC)).
+- Tern supports model suffixes such as `:high:fast` and lets you steer, stop, kill, or switch models for multiple running or queued agents at once.
+- Turn off `task.capEffortAtParent` to let subagents use their configured reasoning effort even when it exceeds their parent's. The cap remains enabled by default ([#23614](https://github.com/can1357/oh-my-pi/pull/23614) by [@turgaybulut](https://github.com/turgaybulut)).
+- Set `modelRoleStorage: session` to keep `/models` role edits and preset switches in the current session. Resuming restores them without changing your config or new-session defaults ([#23675](https://github.com/can1357/oh-my-pi/pull/23675) by [@brymko](https://github.com/brymko)).
+- Tern's native view supports extension links when it advertises the `links` feature. Clicking a link registered with `pi.registerLinkScheme` emits `link_activate`, just as in the terminal ([#23683](https://github.com/can1357/oh-my-pi/pull/23683) by [@materemias](https://github.com/materemias)).
+- Add Markdown files to `~/.omp/agent/model-instructions/` or `.omp/model-instructions/` to insert instructions into a named system prompt section for models matching the globs in each file's frontmatter ([#23546](https://github.com/can1357/oh-my-pi/pull/23546) by [@wolfiesch](https://github.com/wolfiesch)).
+- Connect to Sarvam Token Factory models with `/login sarvam` or `SARVAM_API_KEY` ([#22986](https://github.com/can1357/oh-my-pi/pull/22986) by [@vikashmaddi-sarvam](https://github.com/vikashmaddi-sarvam)).
+- Desktop and Chrome relay cursors show the acting agent's colors. Use `tools.agentCursorStyle` to choose a light or dark arrow ([#23503](https://github.com/can1357/oh-my-pi/pull/23503) by [@will-bogusz](https://github.com/will-bogusz)).
+- RPC dictation emits `dictation_levels` events while recording, up to 10 times per second, so clients can display a live microphone meter ([#23476](https://github.com/can1357/oh-my-pi/pull/23476) by [@pasquale95](https://github.com/pasquale95)).
+- RPC clients receive `todo_updated` events when a todo list changes outside the `todo` tool, including in subagents. ACP clients receive the same changes as plan updates ([#23533](https://github.com/can1357/oh-my-pi/pull/23533) by [@pasquale95](https://github.com/pasquale95)).
+- RPC clients can run `/loop` with count or duration limits and `--while` or `--until` conditions. Prompt and compact modes are supported; reset is not. Clients can track loops through `get_state.loop` and `loop_updated`, pause them with `abort`, and end them by switching sessions ([#23610](https://github.com/can1357/oh-my-pi/pull/23610) by [@pasquale95](https://github.com/pasquale95)).
+- RPC clients can submit `/goal <objective>` to create a goal and run its first turn, manage it with `set`, `show`, `pause`, `resume`, `drop`, and `budget`, or start a goal interview with `/guided-goal` ([#23618](https://github.com/can1357/oh-my-pi/pull/23618) by [@pasquale95](https://github.com/pasquale95)).
+
+### Changed
+
+- An explicit agent address now takes precedence over the chat you're viewing, and you can address the focused agent directly from the composer.
+- Long sessions spend less time saving messages between tool calls and finding the latest compaction during turn checks and prompt-cache estimates ([#22680](https://github.com/can1357/oh-my-pi/pull/22680) by [@itskaism](https://github.com/itskaism), [#23024](https://github.com/can1357/oh-my-pi/pull/23024) by [@itskaism](https://github.com/itskaism)).
+- Concurrent omp sessions now share stdio MCP server processes by default, including servers that use a startup handshake, rather than starting a process for each session.
+- Spotlight now reactivates within a minute after an account subscribes if it was disabled because of a missing or unpaid plan (HTTP 402).
+
+### Fixed
+
+- Eval `commit` now writes portable symlink targets on Windows and preserves committed executable bits on text-only edits when `core.fileMode=false`, matching Git's behavior ([#22893](https://github.com/can1357/oh-my-pi/issues/22893)).
+- When a snapcompact archive is redrawn for another model, it includes as many frames as that model's request budget allows instead of stopping at 3 MB ([#23689](https://github.com/can1357/oh-my-pi/pull/23689) by [@materemias](https://github.com/materemias)).
+- Fixed Bun 1.5 startup failures caused by a missing `streamSimple` export in the legacy Pi compatibility module or by extensions importing `@oh-my-pi/pi-natives` in npm installations ([#23748](https://github.com/can1357/oh-my-pi/pull/23748) by [@H4vC](https://github.com/H4vC)).
+- Disposed sessions now release their conversation messages from memory ([#23748](https://github.com/can1357/oh-my-pi/pull/23748) by [@H4vC](https://github.com/H4vC)).
+- SDK model resolution no longer mutates the model lists passed by callers, so they continue to compare equal to their copies ([#23748](https://github.com/can1357/oh-my-pi/pull/23748) by [@H4vC](https://github.com/H4vC)).
+- Chrome relay's `tab.waitForDownload()` now returns completed files when downloads resume after an interruption or finish while omp is detached or the tab worker is shutting down. Later waits no longer pick up downloads older than five minutes ([#23760](https://github.com/can1357/oh-my-pi/pull/23760) by [@H4vC](https://github.com/H4vC), [#23160](https://github.com/can1357/oh-my-pi/pull/23160) by [@nick-maderight](https://github.com/nick-maderight)).
+- Session change tracking no longer misses files written by Node or Bun programs launched by omp.
+- Fixed intermittent Chromium timeouts when rendering PDF pages as images ([#23805](https://github.com/can1357/oh-my-pi/pull/23805) by [@H4vC](https://github.com/H4vC)).
+- Tern keeps the conversation visible while a hibernating chat wakes up.
+- Redirected and piped command output now appears live in bash cards and wait-card consoles. The jobs sheet also shows this output for completed background jobs.
+- Chromium-based browser sessions now display valid UTF-8 local HTML correctly when it doesn't declare a character encoding.
+- `omp --help` and shell completions now list `--session`, `--fork`, `--plugin-dir`, `--trusted-extension`, `--provider-session-id`, and `--prompt-cache-key` ([#23780](https://github.com/can1357/oh-my-pi/pull/23780) by [@eggpeat](https://github.com/eggpeat)).
+- Replacing `time.sleep` in a Python eval cell no longer causes sustained 100% CPU usage ([#23707](https://github.com/can1357/oh-my-pi/pull/23707) by [@mavliev](https://github.com/mavliev)).
+- `omp worktree clear` no longer deletes live PR checkouts created with Git's `worktree.useRelativePaths` option ([#23505](https://github.com/can1357/oh-my-pi/pull/23505) by [@camjac251](https://github.com/camjac251)).
+- Failed `@@:find` edits no longer suggest ready-to-apply replacements for unrelated text ([#23431](https://github.com/can1357/oh-my-pi/pull/23431) by [@will-bogusz](https://github.com/will-bogusz)).
+- Status line updates are faster in long sessions when the `tree` segment is disabled ([#22672](https://github.com/can1357/oh-my-pi/pull/22672) by [@itskaism](https://github.com/itskaism)).
+- `lsp diagnostics *` uses the project's TypeScript compiler or `tsc` on `PATH`. If neither is installed, it reports the check as skipped instead of downloading and running an unrelated npm package ([#23729](https://github.com/can1357/oh-my-pi/issues/23729)).
+- XLSX, PPTX, and EPUB files now open correctly when their XML uses non-default namespace prefixes ([#23567](https://github.com/can1357/oh-my-pi/issues/23567)).
+- Restarting, quitting, or receiving SIGTERM no longer hangs at 100% CPU when a subagent still has a tool call running ([#23596](https://github.com/can1357/oh-my-pi/issues/23596)).
+- `read` now displays shell scripts and configuration files served over HTTP as text rather than reporting them as binary ([#23109](https://github.com/can1357/oh-my-pi/issues/23109)).
+- `/session info` no longer displays `Title: undefined` for unnamed sessions in RPC, ACP, or a focused subagent view ([#22975](https://github.com/can1357/oh-my-pi/issues/22975)).
+- Extensions running in compiled binaries can now import `@oh-my-pi/pi-coding-agent/goals/guided-interview` and other `goals` modules ([#22268](https://github.com/can1357/oh-my-pi/issues/22268)).
+- Tern immediately hides cards when the Agents tray or Pinned Agents is turned off, without disabling agent mentions or the Show, Retry, Stop, and Open actions. Pinned-agent previews and model badges follow session settings, and completed tangent jobs clear their running notes even when the tray is off ([#23627](https://github.com/can1357/oh-my-pi/pull/23627) by [@Xytronix](https://github.com/Xytronix)).
+- RPC hosts started with `--no-ui` no longer advertise the unavailable `/plan` command.
+- `/goal budget` rejects values with suffixes such as `12k` instead of silently treating them as smaller token counts.
+- `omp update` now updates mise-managed installs through mise using the configured tool name, including aliases such as `oh-my-pi`, instead of overwriting the binary ([#23624](https://github.com/can1357/oh-my-pi/pull/23624) by [@a-glapinski](https://github.com/a-glapinski)).
+- Initial analysis in Ghidra, IDA, and Binary Ninja stops when the subagent or session that started it ends, or when omp exits.
+
 ## [19.8.6] - 2026-12-20
 
 ### Fixed

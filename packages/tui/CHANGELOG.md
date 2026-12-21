@@ -2,6 +2,17 @@
 
 ## [Unreleased]
 
+### Added
+
+- Native Markdown nodes now expose routed link schemes through `links`. In Tern, activating a routed link emits a `select` event with the link’s URL, matching terminal behavior ([#23683](https://github.com/can1357/oh-my-pi/pull/23683) by [@materemias](https://github.com/materemias)).
+- Use `startHost({ holdFirstFrame: true })` to open a native surface immediately while Tern keeps its current view visible. Call `Host.releaseFirstFrame()` when the first document is ready; the hold lasts at most 10 seconds.
+
+### Fixed
+
+- Switching away from an idle fullscreen omp window no longer triggers a false activity alert in tmux ([#23001](https://github.com/can1357/oh-my-pi/issues/23001)).
+- Fixed resize stalls in Kitty-compatible terminals with inline images and flashing in long transcripts. The visible screen redraws immediately, and another resize can interrupt scrollback restoration.
+- Fixed the terminal cursor disappearing when a focused dialog forwards edits to an editor. Set `EditorTerm.caretFocus` to the node whose focus should also keep the editor’s caret visible ([#22064](https://github.com/can1357/oh-my-pi/issues/22064), [#22115](https://github.com/can1357/oh-my-pi/pull/22115) by [@J4ck1e2000](https://github.com/J4ck1e2000)).
+
 ## [19.8.5] - 2026-12-20
 
 ### Changed
