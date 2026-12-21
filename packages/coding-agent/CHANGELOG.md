@@ -42,6 +42,8 @@
 - Local HTML files that declare no charset no longer show garbled text such as `Â·` for `·` in browser tabs driven through Chromium (omp's own Chromium, an attached Chrome, or the relay). A page that is valid UTF-8 now loads as UTF-8, while pages that name their own encoding or aren't UTF-8 load as before.
 - A Python eval cell that replaces `time.sleep` (for example with a no-op) no longer makes the kernel's parent watchdog spin at 100% CPU; it now waits on its own timer.
 - Fixed failed `@@:find` edits suggesting a copy-ready replacement for unrelated text such as a box border or a line of Chinese characters ([#23431](https://github.com/can1357/oh-my-pi/pull/23431) by [@will-bogusz](https://github.com/will-bogusz))
+- Fixed `changes.jsonl` being reported as a subagent by `--restore`, anonymized dumps, and `history://` ([#22953](https://github.com/can1357/oh-my-pi/issues/22953))
+- `/session info` no longer prints `Title: undefined` for an unnamed session in RPC, ACP, and a focused subagent view ([#22975](https://github.com/can1357/oh-my-pi/issues/22975))
 
 ### Fixed
 
