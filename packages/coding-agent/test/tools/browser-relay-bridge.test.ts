@@ -2253,6 +2253,53 @@ describe("RelayBridge downloads", () => {
 		expect(events(two, "OMP.download")).toEqual([]);
 	});
 
+	/** Item ids of the `OMP.download` changes `cdp` received, with their states. */
+	const received = (cdp: FakeCdpSocket) =>
+		events(cdp, "OMP.download").map(event => {
+			const { id, state } = (event.params as { download: { id: number; state: string } }).download;
+			return `${id}:${state}`;
+		});
+	const done = (id: number) => item(id, { state: "complete", filename: "/d/statement.pdf" });
+
+	it("keeps a download no armed worker took for the next worker that arms the tab", async () => {
+		const { bridge, ext } = relay([tab({ tabId: 1 })], {}, { downloadsProtocol: 2 });
+		const [idle] = await driveTab(bridge, ext, 1);
+		await fromExt(bridge, ext, { t: "download", download: done(9), tabId: 1 });
+		expect(received(idle)).toEqual(["9:complete"]);
+		const [next, nextConn] = await driveTab(bridge, ext, 1);
+		await arm(bridge, nextConn, 1, { armed: false });
+		expect(received(next)).toEqual([]);
+		await arm(bridge, nextConn, 1);
+		expect(received(next)).toEqual(["9:complete"]);
+	});
+
+	it("gives a download that ends after Chrome detached its armed worker to the worker that re-adopts the tab", async () => {
+		const { bridge, ext } = relay([tab({ tabId: 1 })], {}, { downloadsProtocol: 2 });
+		const [detached, detachedConn] = await driveTab(bridge, ext, 1);
+		await arm(bridge, detachedConn, 1);
+		// Chrome opened its PDF viewer; the old worker still claims the tab while it winds down.
+		await fromExt(bridge, ext, { t: "detached", tabId: 1, reason: "target_closed" });
+		await fromExt(bridge, ext, { t: "download", download: done(11), tabId: 1 });
+		const [next, nextConn] = await driveTab(bridge, ext, 1);
+		await arm(bridge, nextConn, 1);
+		expect(received(next)).toEqual(["11:complete"]);
+		expect(received(detached)).toEqual(["11:complete"]);
+	});
+
+	it("keeps a late change to a download an armed worker took from the next worker", async () => {
+		const { bridge, ext } = relay([tab({ tabId: 1 })], {}, { downloadsProtocol: 2 });
+		const [armed, armedConn] = await driveTab(bridge, ext, 1);
+		await arm(bridge, armedConn, 1);
+		await fromExt(bridge, ext, { t: "download", download: done(12), tabId: 1 });
+		expect(received(armed)).toEqual(["12:complete"]);
+		await arm(bridge, armedConn, 1, { armed: false });
+		// Chrome resends a finished download when its size or end time settles.
+		await fromExt(bridge, ext, { t: "download", download: { ...done(12), fileSize: 8 } });
+		const [next, nextConn] = await driveTab(bridge, ext, 1);
+		await arm(bridge, nextConn, 1);
+		expect(received(next)).toEqual([]);
+	});
+
 	it("gives an unreported download to the one armed tab its referrer belongs to, never to another tab", async () => {
 		const { bridge, ext } = relay(
 			[tab({ tabId: 1, url: "https://bank.example/statements" }), tab({ tabId: 2, url: "https://mail.example/" })],

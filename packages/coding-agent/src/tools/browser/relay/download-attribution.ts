@@ -52,7 +52,10 @@ export class DownloadAttributor {
 	readonly #now: () => number;
 	readonly #tabs = new Map<string, TabView>();
 	readonly #armed = new Map<string, Arming>();
-	readonly #owners = new Map<string, { owner: DownloadOwner; urls: string[]; finishedAt?: number }>();
+	readonly #owners = new Map<
+		string,
+		{ owner: DownloadOwner; urls: string[]; finishedAt?: number; handedOver?: boolean }
+	>();
 
 	constructor(now: () => number = Date.now) {
 		this.#now = now;
@@ -85,6 +88,11 @@ export class DownloadAttributor {
 		} else if (arming.holders.delete(holder) && arming.holders.size === 0) {
 			arming.idleSince = this.#now();
 		}
+	}
+
+	/** Whether `holder` keeps `tabKey` armed now: a wait or a run of its in flight. */
+	holds(tabKey: string, holder: number): boolean {
+		return this.#armed.get(tabKey)?.holders.has(holder) ?? false;
 	}
 
 	/** `holder` went away: it arms nothing any more. */
@@ -139,6 +147,17 @@ export class DownloadAttributor {
 			if (owner.kind === "tab" && owner.tabKey === tabKey && urls.includes(url)) return true;
 		}
 		return false;
+	}
+
+	/** Item `itemKey` reached a worker that armed its tab: that worker has it, and no later worker needs it. */
+	handOver(itemKey: string): void {
+		const entry = this.#owners.get(itemKey);
+		if (entry) entry.handedOver = true;
+	}
+
+	/** Whether item `itemKey` reached a worker that armed its tab. */
+	handedOver(itemKey: string): boolean {
+		return this.#owners.get(itemKey)?.handedOver === true;
 	}
 
 	/** Item `itemKey` stopped running; its owner is kept a while for Chrome's late changes. */
