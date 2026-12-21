@@ -1,14 +1,13 @@
 import { type } from "@oh-my-pi/omptype";
 import type { AgentToolResult, ToolApprovalDecision } from "@oh-my-pi/pi-agent-core";
 import type { ModelCost } from "@oh-my-pi/pi-catalog/types";
-import type { ExtensionAskDialogResult } from "@oh-my-pi/pi-tui/overlays/ask-dialog";
-import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
+import type { ExtensionAskDialogResult } from "../modes/view-model/overlays/ask-dialog";
+import { ToolError } from "../tools/tool-errors";
 import { untilAborted } from "@oh-my-pi/pi-utils";
 import type { EvalPreludeContext, HostEvalPreludeDefinition } from "../eval/preludes";
 import { cfgRatchetEnabled } from "../tools/settings";
 import ratchetDocumentation from "../prompts/tools/ratchet.md" with { type: "text" };
 import type { ToolSession } from "../tools";
-// @ts-expect-error Bun imports this JavaScript source as text instead of evaluating its module shape.
 import ratchetJavascript from "./prelude.js" with { type: "text" };
 import ratchetPython from "./prelude.py" with { type: "text" };
 import {

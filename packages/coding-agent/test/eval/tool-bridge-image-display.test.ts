@@ -1,46 +1,37 @@
-import { afterAll, beforeAll, describe, expect, it } from "bun:test";
-import { JsRuntime, type RuntimeHooks } from "@oh-my-pi/pi-coding-agent/eval/js/shared/runtime";
+import { describe, expect, it } from "bun:test";
 import type { EvalDisplayOutput } from "@oh-my-pi/pi-coding-agent/eval/types";
+import { collectHooks, sharedJsRuntime } from "../helpers/codingagen-11";
 
 const PNG_BASE64 = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]).toString("base64");
 
-function collect(callTool: RuntimeHooks["callTool"]): { hooks: RuntimeHooks; displays: EvalDisplayOutput[] } {
-	const displays: EvalDisplayOutput[] = [];
-	const hooks: RuntimeHooks = {
-		onText: () => {},
-		onDisplay: output => displays.push(output),
-		callTool,
-	};
-	return { hooks, displays };
-}
-
 describe("bridged tool image display", () => {
-	let runtime: JsRuntime;
+	const rt = sharedJsRuntime("tool-bridge-image-test");
 
-	beforeAll(() => {
-		runtime = new JsRuntime({ initialCwd: process.cwd(), sessionId: "tool-bridge-image-test" });
+	// A bridged `tool.read()` on an image must reach the model as a real image block, not a base64 blob in the value.
+	it.each<[unknown, EvalDisplayOutput[], unknown]>([
+		[
+			{ text: "1024x768 png", images: [{ mimeType: "image/png", data: PNG_BASE64 }] },
+			[{ type: "image", data: PNG_BASE64, mimeType: "image/png" }],
+			{ text: "1024x768 png", images: "(1 image displayed)" },
+		],
+		[{ text: "plain", details: { lines: 3 } }, [], { text: "plain", details: { lines: 3 } }],
+	])("displays bridged images and strips their payload from %j", async (reply, displayed, value) => {
+		const { hooks, displays } = collectHooks(async () => reply);
+		expect(await rt().run("await tool.read({ path: 'x' })", undefined, hooks)).toEqual(value);
+		expect(displays).toEqual(displayed);
 	});
+});
 
-	afterAll(() => {
-		runtime.dispose();
-	});
+describe("functions.<name> in JS cells", () => {
+	const rt = sharedJsRuntime("tool-bridge-functions-alias-test");
 
-	it("surfaces bridged image blocks as display outputs and strips the base64 payload", async () => {
-		// A bridged `tool.read()` on an image must reach the model as a real image
-		// content block, not as a base64 blob inside the returned value.
-		const { hooks, displays } = collect(async () => ({
-			text: "1024x768 png",
-			images: [{ mimeType: "image/png", data: PNG_BASE64 }],
-		}));
-		const value = await runtime.run("await tool.read({ path: 'img.png' })", undefined, hooks);
-		expect(displays).toEqual([{ type: "image", data: PNG_BASE64, mimeType: "image/png" }]);
-		expect(value).toEqual({ text: "1024x768 png", images: "(1 image displayed)" });
-	});
-
-	it("returns image-free bridge values untouched", async () => {
-		const { hooks, displays } = collect(async () => ({ text: "plain", details: { lines: 3 } }));
-		const value = await runtime.run("await tool.read({ path: 'file.txt' })", undefined, hooks);
-		expect(displays).toEqual([]);
-		expect(value).toEqual({ text: "plain", details: { lines: 3 } });
+	it("runs the same host tool call as tool.<name>", async () => {
+		const calls: [string, unknown][] = [];
+		const { hooks } = collectHooks(async (name, args) => {
+			calls.push([name, args]);
+			return "contents";
+		});
+		expect(await rt().run("await functions.read({ path: 'a.ts' })", undefined, hooks)).toBe("contents");
+		expect(calls).toEqual([["read", { path: "a.ts" }]]);
 	});
 });

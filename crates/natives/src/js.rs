@@ -5,8 +5,10 @@
 //! unavoidable, the *allocation* is not — [`utf16`] and [`utf8`] read into a
 //! fixed per-thread scratch arena and hand back a guard that derefs to the
 //! borrowed text, releasing its range on drop. Text that fits the arena costs
-//! zero allocations; longer text spills to one owned `Vec`. Several guards can
-//! be live at once (diff pairs, colour palettes) — each owns a disjoint range.
+//! zero allocations; longer text spills to a per-thread buffer that its guard
+//! hands back on drop, so a steady stream of long reads allocates only to grow
+//! it (up to [`SPILL_RETAIN`]). Several guards can be live at once (diff pairs,
+//! colour palettes) — each owns a disjoint range.
 //!
 //! [`utf16`] is the default: it is the JS string's own encoding, so it is the
 //! only accessor that never transcodes. [`utf8`] exists for algorithms that are
@@ -20,10 +22,11 @@
 
 use std::{
 	cell::{Cell, UnsafeCell},
-	fmt,
+	fmt, mem,
 	ops::{Deref, Range},
 	ptr::{self, NonNull},
 	slice, str,
+	thread::LocalKey,
 };
 
 use napi::{
@@ -55,6 +58,10 @@ struct Arena {
 	live:   Cell<usize>,
 }
 
+/// Largest spill buffer, in bytes, a dropped guard hands back for reuse.
+/// Longer text still reads fine; its buffer is freed instead of retained.
+pub const SPILL_RETAIN: usize = 4 << 20;
+
 thread_local! {
 	static ARENA: Arena = const {
 		Arena {
@@ -63,6 +70,50 @@ thread_local! {
 			live:   Cell::new(0),
 		}
 	};
+	static SPILL_U8: Cell<Vec<u8>> = const { Cell::new(Vec::new()) };
+	static SPILL_U16: Cell<Vec<u16>> = const { Cell::new(Vec::new()) };
+}
+
+/// Code-unit types with a recycled per-thread spill buffer.
+trait Spill: Sized + 'static {
+	fn pool() -> &'static LocalKey<Cell<Vec<Self>>>;
+
+	/// An empty buffer with room for `len` units: the recycled one when free
+	/// (a nested spill gets a fresh `Vec`).
+	fn take(len: usize) -> Vec<Self> {
+		let mut buf = Self::pool().take();
+		buf.reserve(len);
+		buf
+	}
+
+	/// Hand `buf` back for the next spill, keeping the larger of it and the
+	/// buffer already pooled.
+	fn recycle(mut buf: Vec<Self>) {
+		if buf.capacity() * size_of::<Self>() > SPILL_RETAIN {
+			return;
+		}
+		buf.clear();
+		Self::pool().with(|pool| {
+			let pooled = pool.take();
+			pool.set(if pooled.capacity() >= buf.capacity() {
+				pooled
+			} else {
+				buf
+			});
+		});
+	}
+}
+
+impl Spill for u8 {
+	fn pool() -> &'static LocalKey<Cell<Vec<Self>>> {
+		&SPILL_U8
+	}
+}
+
+impl Spill for u16 {
+	fn pool() -> &'static LocalKey<Cell<Vec<Self>>> {
+		&SPILL_U16
+	}
 }
 
 impl Arena {
@@ -97,16 +148,16 @@ impl Arena {
 }
 
 /// Text read from a JS string: borrowed from the thread's scratch arena when
-/// it fits, spilled to one owned `Vec` when it does not.
-enum TextRepr<T> {
+/// it fits, spilled to the thread's recycled buffer when it does not.
+enum TextRepr<T: Spill> {
 	/// Range inside [`ARENA`]; `Drop` releases it. `NonNull` keeps this
 	/// variant `!Send`, so the pointer can never outlive its thread's TLS.
 	Scratch { ptr: NonNull<T>, len: usize },
-	/// Heap spill for text longer than the arena's free tail.
+	/// Spill for text longer than the arena's free tail; `Drop` recycles it.
 	Owned(Vec<T>),
 }
 
-impl<T> TextRepr<T> {
+impl<T: Spill> TextRepr<T> {
 	#[inline]
 	fn as_slice(&self) -> &[T] {
 		match self {
@@ -118,13 +169,14 @@ impl<T> TextRepr<T> {
 	}
 }
 
-impl<T> Drop for TextRepr<T> {
+impl<T: Spill> Drop for TextRepr<T> {
 	fn drop(&mut self) {
-		if let Self::Scratch { ptr, len } = *self {
-			ARENA.with(|arena| {
+		match self {
+			Self::Scratch { ptr, len } => ARENA.with(|arena| {
 				let start = ptr.as_ptr().addr() - arena.base().addr();
-				arena.release(start, start + len * size_of::<T>());
-			});
+				arena.release(start, start + *len * size_of::<T>());
+			}),
+			Self::Owned(vec) => T::recycle(mem::take(vec)),
 		}
 	}
 }
@@ -160,10 +212,26 @@ impl Deref for Utf8 {
 /// Borrow `value` as UTF-16 code units using the thread's scratch arena.
 ///
 /// The happy path is a single N-API call into the arena's free tail; text
-/// that does not fit is measured and read into an owned spill buffer.
+/// that does not fit is measured and read into the recycled spill buffer.
 #[inline]
 pub fn utf16(value: JsString<'_>) -> Result<Utf16> {
 	let raw = value.value();
+	// SAFETY: a `JsString` is a live string handle of its callback's env.
+	unsafe { utf16_raw(raw.env, raw.value) }
+}
+
+/// [`utf16`] for a raw handle, for walkers reading values off JS objects.
+///
+/// # Errors
+///
+/// `napi_string_expected` when `value` is not a string.
+///
+/// # Safety
+///
+/// `value` must be a live handle of `env`, read on the JS thread during the
+/// callback that owns it.
+#[inline]
+pub unsafe fn utf16_raw(env: sys::napi_env, value: sys::napi_value) -> Result<Utf16> {
 	ARENA.with(|arena| {
 		let (start, avail_bytes) = arena.tail(2);
 		let avail = avail_bytes / 2;
@@ -172,11 +240,10 @@ pub fn utf16(value: JsString<'_>) -> Result<Utf16> {
 			// and the base is 2-aligned with `start` aligned up.
 			let ptr = unsafe { arena.base().add(start) }.cast::<u16>();
 			let mut written = 0;
-			// SAFETY: `raw` is a JS string owned by the live callback; Node-API
+			// SAFETY: `value` is a JS string owned by the live callback; Node-API
 			// writes at most `avail - 1` units plus a NUL into the free tail.
-			let status = unsafe {
-				sys::napi_get_value_string_utf16(raw.env, raw.value, ptr, avail, &mut written)
-			};
+			let status =
+				unsafe { sys::napi_get_value_string_utf16(env, value, ptr, avail, &mut written) };
 			napi::check_status!(status, "Failed to read JavaScript string")?;
 			if written < avail - 1 {
 				arena.commit(start, written * 2);
@@ -186,21 +253,15 @@ pub fn utf16(value: JsString<'_>) -> Result<Utf16> {
 
 		let mut len = 0;
 		// SAFETY: a null buffer asks Node-API for the code-unit length only.
-		let status = unsafe {
-			sys::napi_get_value_string_utf16(raw.env, raw.value, ptr::null_mut(), 0, &mut len)
-		};
+		let status =
+			unsafe { sys::napi_get_value_string_utf16(env, value, ptr::null_mut(), 0, &mut len) };
 		napi::check_status!(status, "Failed to measure JavaScript string")?;
-		let mut buf: Vec<u16> = Vec::with_capacity(len + 1);
+		let mut buf = u16::take(len + 1);
 		let mut written = 0;
-		// SAFETY: `buf` holds the measured length plus the NUL slot.
+		// SAFETY: `buf` is empty with room for the measured length plus the NUL
+		// slot.
 		let status = unsafe {
-			sys::napi_get_value_string_utf16(
-				raw.env,
-				raw.value,
-				buf.as_mut_ptr(),
-				len + 1,
-				&mut written,
-			)
+			sys::napi_get_value_string_utf16(env, value, buf.as_mut_ptr(), len + 1, &mut written)
 		};
 		napi::check_status!(status, "Failed to read JavaScript string")?;
 		// SAFETY: Node-API initialised `written` units.
@@ -247,9 +308,10 @@ pub fn utf8(value: JsString<'_>) -> Result<Utf8> {
 			sys::napi_get_value_string_utf8(raw.env, raw.value, ptr::null_mut(), 0, &mut len)
 		};
 		napi::check_status!(status, "Failed to measure JavaScript string")?;
-		let mut buf: Vec<u8> = Vec::with_capacity(len + 1);
+		let mut buf = u8::take(len + 1);
 		let mut written = 0;
-		// SAFETY: `buf` holds the measured length plus the NUL slot.
+		// SAFETY: `buf` is empty with room for the measured length plus the NUL
+		// slot.
 		let status = unsafe {
 			sys::napi_get_value_string_utf8(
 				raw.env,

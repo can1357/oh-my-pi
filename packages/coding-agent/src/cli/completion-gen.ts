@@ -1,18 +1,11 @@
 /**
  * Shell-completion generation (bash, zsh, fish).
  *
- * Single source of truth: the declarative `flags`/`args` descriptors carried by
- * each `Command` subclass plus the registered subcommand table. {@link buildSpec}
- * walks that metadata — the same data `renderCommandBody` renders for `--help` —
- * and {@link generateCompletion} emits a self-contained completion script. Adding
- * a flag to a command's static `flags` therefore propagates into completions with
- * no edits here.
- *
- * Static candidates (enum `options`, the builtin tool list) are baked into the
- * script. A small set of flags resolve dynamic candidates (the live model
- * catalog and on-disk sessions) by calling back into `<bin> __complete <kind>`
- * — see `commands/complete.ts`. The flag→source mapping below is the only manual
- * knob and is keyed by flag name so it stays stable as flags are added.
+ * {@link buildSpec} walks the declarative `flags`/`args` descriptors of each `Command` class (the
+ * same data `--help` renders), and {@link generateCompletion} emits a self-contained script, so new
+ * flags propagate with no edits here. Static candidates (enum `options`, the builtin tool list) are
+ * baked in; model and session flags call back into `<bin> __complete <kind>` (`commands/complete.ts`).
+ * {@link NAMED_SOURCES} is the only manual knob, keyed by flag name.
  */
 import type { ArgDescriptor, CliConfig, CommandMetadata, FlagDescriptor } from "@oh-my-pi/pi-utils/cli";
 import { BUILTIN_TOOL_NAMES } from "../tools/builtin-names";
@@ -41,11 +34,7 @@ export interface CompletionFlag {
 	repeatable: boolean;
 }
 
-export interface CompletionArg {
-	name: string;
-	description: string;
-	value: ValueSource;
-}
+export type CompletionArg = Pick<CompletionFlag, "name" | "description" | "value">;
 
 export interface CompletionCommand {
 	name: string;
@@ -62,30 +51,36 @@ export interface CompletionSpec {
 	commands: CompletionCommand[];
 }
 
-// --- Flag/arg value classification (the single manual mapping) ----------------
+const SINGLE_MODEL: ValueSource = { kind: "models", multiple: false };
+const SESSIONS: ValueSource = { kind: "sessions" };
+const DIR: ValueSource = { kind: "dir" };
 
-/** Single-value flags resolved against the live model catalog. */
-const MODEL_FLAGS: Record<string, true> = { model: true, smol: true, slow: true, plan: true };
-/** Single-value flags resolved against on-disk sessions. */
-const SESSION_FLAGS: Record<string, true> = { resume: true, restore: true, fork: true, session: true };
-/** Flags whose value is a directory path. */
-const DIR_FLAGS: Record<string, true> = { "session-dir": true, "plugin-dir": true };
+/** Value sources for option-less string flags, by flag name. */
+const NAMED_SOURCES: Record<string, ValueSource> = {
+	model: SINGLE_MODEL,
+	smol: SINGLE_MODEL,
+	slow: SINGLE_MODEL,
+	plan: SINGLE_MODEL,
+	models: { kind: "models", multiple: true },
+	resume: SESSIONS,
+	restore: SESSIONS,
+	fork: SESSIONS,
+	session: SESSIONS,
+	tools: { kind: "list", values: BUILTIN_TOOL_NAMES },
+	"session-dir": DIR,
+	"plugin-dir": DIR,
+};
+
+function optionsValue(desc: FlagDescriptor | ArgDescriptor): ValueSource | undefined {
+	return desc.options && desc.options.length > 0 ? { kind: "enum", values: desc.options } : undefined;
+}
 
 function flagValue(name: string, desc: FlagDescriptor): ValueSource {
 	if (desc.kind === "boolean") return { kind: "flag" };
-	if (desc.options && desc.options.length > 0) return { kind: "enum", values: desc.options };
-	if (MODEL_FLAGS[name]) return { kind: "models", multiple: false };
-	if (name === "models") return { kind: "models", multiple: true };
-	if (SESSION_FLAGS[name]) return { kind: "sessions" };
-	if (name === "tools") return { kind: "list", values: BUILTIN_TOOL_NAMES };
-	if (DIR_FLAGS[name]) return { kind: "dir" };
-	if (desc.kind === "integer") return { kind: "value" };
-	return { kind: "file" };
-}
-
-function argValue(desc: ArgDescriptor): ValueSource {
-	if (desc.options && desc.options.length > 0) return { kind: "enum", values: desc.options };
-	return { kind: "file" };
+	const options = optionsValue(desc);
+	if (options) return options;
+	if (Object.hasOwn(NAMED_SOURCES, name)) return NAMED_SOURCES[name];
+	return desc.kind === "integer" ? { kind: "value" } : { kind: "file" };
 }
 
 function buildFlags(command: CommandMetadata): CompletionFlag[] {
@@ -109,18 +104,14 @@ function buildArgs(command: CommandMetadata): CompletionArg[] {
 	const args = command.args ?? {};
 	for (const name in args) {
 		const desc = args[name];
-		out.push({ name, description: desc.description ?? "", value: argValue(desc) });
+		out.push({ name, description: desc.description ?? "", value: optionsValue(desc) ?? { kind: "file" } });
 	}
 	return out;
 }
 
 /**
- * Build a {@link CompletionSpec} from loaded command classes.
- *
- * @param rootName  Entry name of the default command (its flags become top-level
- *                  flags; it is excluded from the subcommand list).
- * @param aliasMap  Canonical-name → aliases (merged from the registration table
- *                  and the command class's static `aliases`).
+ * Build a {@link CompletionSpec} from loaded command classes. `rootName`'s flags become top-level
+ * flags (it is excluded from the subcommand list); `aliasMap` maps canonical name to aliases.
  */
 export function buildSpec(
 	config: CliConfig,
@@ -134,26 +125,12 @@ export function buildSpec(
 		const args = buildArgs(Cmd);
 		if (name === rootName) {
 			root = { flags, args };
-			continue;
+		} else if (!Cmd.hidden) {
+			commands.push({ name, aliases: aliasMap.get(name) ?? [], description: Cmd.description ?? "", flags, args });
 		}
-		if (Cmd.hidden) continue;
-		commands.push({
-			name,
-			aliases: aliasMap.get(name) ?? [],
-			description: Cmd.description ?? "",
-			flags,
-			args,
-		});
 	}
 	commands.sort((a, b) => a.name.localeCompare(b.name));
 	return { bin: config.bin, root, commands };
-}
-
-// --- Shared helpers -----------------------------------------------------------
-
-/** Every value source except a bare boolean flag consumes the following token. */
-function takesValue(v: ValueSource): boolean {
-	return v.kind !== "flag";
 }
 
 /** All token forms (`name` + aliases) under which a subcommand can be invoked. */
@@ -161,15 +138,88 @@ function commandTokens(c: CompletionCommand): string[] {
 	return [c.name, ...c.aliases];
 }
 
+/** `--name` plus `-c` when the flag has a short form. */
+function flagLabels(f: CompletionFlag): string[] {
+	return f.char ? [`--${f.name}`, `-${f.char}`] : [`--${f.name}`];
+}
+
+/** Sanitize a description for a single-quoted shell word. */
+function shellDesc(s: string): string {
+	return s
+		.replace(/'/g, "’")
+		.replace(/[\r\n]+/g, " ")
+		.trim();
+}
+
+function fnName(name: string): string {
+	return name.replace(/[^A-Za-z0-9]/g, "_");
+}
+
+/** Sections separated by a blank line, ending in one. */
+function script(sections: string[]): string {
+	return `${sections.join("\n\n")}\n\n`;
+}
+
+const GENERATORS: Record<Shell, (spec: CompletionSpec) => string> = {
+	bash: generateBash,
+	zsh: generateZsh,
+	fish: generateFish,
+};
+
 export function generateCompletion(shell: Shell, spec: CompletionSpec): string {
-	switch (shell) {
-		case "bash":
-			return generateBash(spec);
-		case "zsh":
-			return generateZsh(spec);
-		case "fish":
-			return generateFish(spec);
-	}
+	return GENERATORS[shell](spec);
+}
+
+/** How a value completes in each shell: bash `case` arm body, zsh `_arguments` action, fish `complete` options. */
+interface ShellCompletion {
+	bash: string;
+	zsh: string;
+	fish: string;
+}
+
+const bashDynamic = (bin: string, kind: string): string =>
+	`COMPREPLY=( $(compgen -W "$(command ${bin} __complete ${kind} -- "$cur" 2>/dev/null | cut -f1)" -- "$cur") ); return 0`;
+const fishDynamic = (bin: string, kind: string): string =>
+	`-x -a '(command ${bin} __complete ${kind} -- (commandline -ct))'`;
+
+const VALUE_COMPLETIONS: {
+	[K in ValueSource["kind"]]: (v: Extract<ValueSource, { kind: K }>, bin: string) => ShellCompletion;
+} = {
+	flag: () => ({ bash: "return 0", zsh: "", fish: "" }),
+	value: () => ({ bash: "return 0", zsh: ":value:", fish: "-x" }),
+	enum: v => ({
+		bash: `COMPREPLY=( $(compgen -W "${bashWords(v.values)}" -- "$cur") ); return 0`,
+		zsh: `:value:(${v.values.join(" ")})`,
+		fish: `-x -a '${v.values.join(" ")}'`,
+	}),
+	list: v => ({
+		bash: `_omp_comma "${bashWords(v.values)}"; return 0`,
+		zsh: ":value:_omp_tools",
+		fish: `-x -a '${v.values.join(" ")}'`,
+	}),
+	models: (v, bin) => ({
+		bash: v.multiple
+			? `_omp_comma "$(command ${bin} __complete models 2>/dev/null | cut -f1)"; return 0`
+			: bashDynamic(bin, "models"),
+		zsh: v.multiple ? ":models:_omp_models_list" : ":model:_omp_call models",
+		fish: fishDynamic(bin, "models"),
+	}),
+	sessions: (_v, bin) => ({
+		bash: bashDynamic(bin, "sessions"),
+		zsh: ":session:_omp_call sessions",
+		fish: fishDynamic(bin, "sessions"),
+	}),
+	file: () => ({ bash: "_omp_path -f; return 0", zsh: ":file:_files", fish: "-r -F" }),
+	dir: () => ({
+		bash: "_omp_path -d; return 0",
+		zsh: ":dir:_files -/",
+		fish: "-x -a '(__fish_complete_directories (commandline -ct))'",
+	}),
+};
+
+function completeValue(v: ValueSource, bin: string): ShellCompletion {
+	// The mapped table pairs each kind with its own source shape; TS cannot correlate the lookup.
+	return (VALUE_COMPLETIONS[v.kind] as (v: ValueSource, bin: string) => ShellCompletion)(v, bin);
 }
 
 // --- bash ---------------------------------------------------------------------
@@ -179,57 +229,44 @@ function bashWords(values: readonly string[]): string {
 	return values.join(" ").replace(/"/g, '\\"');
 }
 
-/** bash snippet that fills COMPREPLY for a flag value, then `return 0`. */
-function bashValueBranch(bin: string, v: ValueSource): string {
-	switch (v.kind) {
-		case "flag":
-		case "value":
-			return "return 0";
-		case "enum":
-			return `COMPREPLY=( $(compgen -W "${bashWords(v.values)}" -- "$cur") ); return 0`;
-		case "list":
-			return `_omp_comma "${bashWords(v.values)}"; return 0`;
-		case "models":
-			return v.multiple
-				? `_omp_comma "$(command ${bin} __complete models 2>/dev/null | cut -f1)"; return 0`
-				: `COMPREPLY=( $(compgen -W "$(command ${bin} __complete models -- "$cur" 2>/dev/null | cut -f1)" -- "$cur") ); return 0`;
-		case "sessions":
-			return `COMPREPLY=( $(compgen -W "$(command ${bin} __complete sessions -- "$cur" 2>/dev/null | cut -f1)" -- "$cur") ); return 0`;
-		case "file":
-			return `COMPREPLY=( $(compgen -f -- "$cur") ); compopt -o filenames; return 0`;
-		case "dir":
-			return `COMPREPLY=( $(compgen -d -- "$cur") ); compopt -o filenames; return 0`;
-	}
-}
-
-/** Build the `case "$prev" in …` arms for every value-taking flag in scope. */
-function bashFlagCase(bin: string, flags: CompletionFlag[]): string {
-	const lines: string[] = [];
-	for (const f of flags) {
-		if (!takesValue(f.value)) continue;
-		const labels = [`--${f.name}`, ...(f.char ? [`-${f.char}`] : [])];
-		lines.push(`\t\t${labels.join("|")})\n\t\t\t${bashValueBranch(bin, f.value)}\n\t\t\t;;`);
-	}
-	return lines.join("\n");
-}
-
-function bashFlagWords(flags: CompletionFlag[]): string {
-	const words: string[] = [];
-	for (const f of flags) {
-		words.push(`--${f.name}`);
-		if (f.char) words.push(`-${f.char}`);
-	}
-	return words.join(" ");
+/** Handler completing `flags` after `-`, `elseBranch` otherwise. */
+function bashHandler(bin: string, fn: string, flags: CompletionFlag[], elseBranch: (words: string) => string): string {
+	const arms = flags
+		.filter(f => f.value.kind !== "flag")
+		.map(f => `\t\t${flagLabels(f).join("|")})\n\t\t\t${completeValue(f.value, bin).bash}\n\t\t\t;;`);
+	const words = flags.flatMap(flagLabels).join(" ");
+	return `${fn}() {
+	case "$prev" in
+${arms.join("\n")}
+	esac
+	if [[ "$cur" == -* ]]; then
+		COMPREPLY=( $(compgen -W "${words}" -- "$cur") )
+	else
+		${elseBranch(words)}
+	fi
+}`;
 }
 
 function generateBash(spec: CompletionSpec): string {
 	const { bin } = spec;
-	const parts: string[] = [];
-	parts.push(`# bash completion for ${bin} — generated by \`${bin} completions bash\``);
-	parts.push("");
-
-	// Comma-aware static/dynamic list completion helper.
-	parts.push(`_omp_comma() {
+	const subWords = bashWords(spec.commands.flatMap(commandTokens).sort());
+	const commandHandlers = spec.commands.map(c => {
+		const argEnum = c.args.find(a => a.value.kind === "enum");
+		const argWords = argEnum?.value.kind === "enum" ? bashWords(argEnum.value.values) : "";
+		const elseBranch = argWords
+			? `COMPREPLY=( $(compgen -W "${argWords}" -- "$cur") )`
+			: c.args.some(a => a.value.kind === "file")
+				? "_omp_path -f"
+				: ":";
+		return bashHandler(bin, `_omp_cmd_${fnName(c.name)}`, c.flags, () => elseBranch);
+	});
+	const dispatch = spec.commands.map(
+		c => `\t\t${commandTokens(c).join("|")})\n\t\t\t_omp_cmd_${fnName(c.name)}\n\t\t\t;;`,
+	);
+	return script([
+		`# bash completion for ${bin} — generated by \`${bin} completions bash\``,
+		// Comma-aware static/dynamic list completion helper.
+		`_omp_comma() {
 	local words="$1" realcur prefix
 	realcur="\${cur##*,}"
 	prefix="\${cur%"$realcur"}"
@@ -239,52 +276,24 @@ function generateBash(spec: CompletionSpec): string {
 	for (( i=0; i < \${#matches[@]}; i++ )); do matches[i]="$prefix\${matches[i]}"; done
 	COMPREPLY=( "\${matches[@]}" )
 	compopt -o nospace 2>/dev/null
-}`);
-	parts.push("");
-
-	// Root handler: top-level flags + subcommand names.
-	const subTokens = spec.commands.flatMap(commandTokens).sort();
-	parts.push(`_omp_root() {
-	case "$prev" in
-${bashFlagCase(bin, spec.root.flags)}
-	esac
-	if [[ "$cur" == -* ]]; then
-		COMPREPLY=( $(compgen -W "${bashFlagWords(spec.root.flags)}" -- "$cur") )
-	else
-		COMPREPLY=( $(compgen -W "${bashWords(subTokens)} ${bashFlagWords(spec.root.flags)}" -- "$cur") )
-	fi
-}`);
-	parts.push("");
-
-	// Per-subcommand handlers.
-	for (const c of spec.commands) {
-		const argEnum = c.args.find(a => a.value.kind === "enum");
-		const argWords = argEnum && argEnum.value.kind === "enum" ? bashWords(argEnum.value.values) : "";
-		const fileArg = c.args.some(a => a.value.kind === "file");
-		const elseBranch = argWords
-			? `COMPREPLY=( $(compgen -W "${argWords}" -- "$cur") )`
-			: fileArg
-				? `COMPREPLY=( $(compgen -f -- "$cur") ); compopt -o filenames`
-				: ":";
-		parts.push(`_omp_cmd_${bashFn(c.name)}() {
-	case "$prev" in
-${bashFlagCase(bin, c.flags)}
-	esac
-	if [[ "$cur" == -* ]]; then
-		COMPREPLY=( $(compgen -W "${bashFlagWords(c.flags)}" -- "$cur") )
-	else
-		${elseBranch}
-	fi
-}`);
-		parts.push("");
-	}
-
-	// Dispatcher.
-	const dispatch: string[] = [];
-	for (const c of spec.commands) {
-		dispatch.push(`\t\t${commandTokens(c).join("|")})\n\t\t\t_omp_cmd_${bashFn(c.name)}\n\t\t\t;;`);
-	}
-	parts.push(`_omp() {
+}`,
+		// Keep each path intact without relying on Bash 4's mapfile.
+		`_omp_path() {
+	local candidate
+	COMPREPLY=()
+	while IFS= read -r candidate; do
+		COMPREPLY+=("$candidate")
+	done < <(compgen "$1" -- "$cur")
+	compopt -o filenames
+}`,
+		bashHandler(
+			bin,
+			"_omp_root",
+			spec.root.flags,
+			words => `COMPREPLY=( $(compgen -W "${subWords} ${words}" -- "$cur") )`,
+		),
+		...commandHandlers,
+		`_omp() {
 	local cur prev cmd i
 	cur="\${COMP_WORDS[COMP_CWORD]}"
 	prev="\${COMP_WORDS[COMP_CWORD-1]}"
@@ -300,80 +309,57 @@ ${dispatch.join("\n")}
 		*) _omp_root ;;
 	esac
 }
-complete -F _omp ${bin}`);
-	parts.push("");
-	return `${parts.join("\n")}\n`;
-}
-
-function bashFn(name: string): string {
-	return name.replace(/[^A-Za-z0-9]/g, "_");
+complete -F _omp ${bin}`,
+	]);
 }
 
 // --- zsh ----------------------------------------------------------------------
 
+const ZSH_HELP_SPEC = "'(-h --help)'{-h,--help}'[Show help]'";
+
 /** Sanitize a description for embedding in a single-quoted zsh `_arguments` spec. */
 function zshDesc(s: string): string {
-	return s
-		.replace(/'/g, "’")
-		.replace(/\[/g, "(")
-		.replace(/\]/g, ")")
-		.replace(/[\r\n]+/g, " ")
-		.replace(/:/g, " ")
-		.trim();
+	return shellDesc(s.replace(/\[/g, "(").replace(/\]/g, ")").replace(/:/g, " "));
 }
 
-function zshAction(v: ValueSource): string {
-	switch (v.kind) {
-		case "flag":
-			return "";
-		case "value":
-			return ":value:";
-		case "enum":
-			return `:value:(${v.values.join(" ")})`;
-		case "list":
-			return ":value:_omp_tools";
-		case "models":
-			return v.multiple ? ":models:_omp_models_list" : ":model:_omp_call models";
-		case "sessions":
-			return ":session:_omp_call sessions";
-		case "file":
-			return ":file:_files";
-		case "dir":
-			return ":dir:_files -/";
-	}
-}
-
-function zshFlagSpec(f: CompletionFlag): string {
-	const body = `[${zshDesc(f.description)}]${zshAction(f.value)}`;
+function zshFlagSpec(bin: string, f: CompletionFlag): string {
+	const body = `[${zshDesc(f.description)}]${completeValue(f.value, bin).zsh}`;
 	if (f.char && f.repeatable) return `'*'{-${f.char},--${f.name}}'${body}'`;
 	if (f.char) return `'(-${f.char} --${f.name})'{-${f.char},--${f.name}}'${body}'`;
-	if (f.repeatable) return `'*--${f.name}${body}'`;
-	return `'--${f.name}${body}'`;
+	return `'${f.repeatable ? "*" : ""}--${f.name}${body}'`;
 }
 
-function zshArgSpec(f: CompletionArg): string {
-	switch (f.value.kind) {
-		case "enum":
-			return `':${f.name}:(${f.value.values.join(" ")})'`;
-		default:
-			return `':${f.name}:_files'`;
-	}
+function zshArgSpec(a: CompletionArg): string {
+	return a.value.kind === "enum" ? `':${a.name}:(${a.value.values.join(" ")})'` : `':${a.name}:_files'`;
+}
+
+function zshArguments(opts: string, specs: string[]): string {
+	return `_arguments ${opts} \\\n\t\t${specs.join(" \\\n\t\t")}`;
 }
 
 function generateZsh(spec: CompletionSpec): string {
 	const { bin } = spec;
-	// The `:value:_omp_tools` action references this helper; bake its candidates
-	// from the spec's `list` flag so the generator stays a pure function of its
-	// input (bash/fish read `v.values` inline for the same reason).
+	// `_omp_tools` bakes the spec's `list` candidates so the generator stays a pure function of its input.
 	const listFlag = [...spec.root.flags, ...spec.commands.flatMap(c => c.flags)].find(f => f.value.kind === "list");
 	const toolNames = listFlag?.value.kind === "list" ? listFlag.value.values.join(" ") : "";
-	const parts: string[] = [];
-	parts.push(`#compdef ${bin}`);
-	parts.push(`# zsh completion for ${bin} — generated by \`${bin} completions zsh\``);
-	parts.push("");
-
-	// Dynamic helpers (single source: `<bin> __complete <kind>` → value<TAB>desc).
-	parts.push(`_omp_call() {
+	const cmdRows = spec.commands.map(c => `\t\t'${c.name}:${zshDesc(c.description)}'`);
+	const commandFns = spec.commands.map(
+		c => `_omp_cmd_${fnName(c.name)}() {
+	${zshArguments("-s", [ZSH_HELP_SPEC, ...c.flags.map(f => zshFlagSpec(bin, f)), ...c.args.map(zshArgSpec)])}
+}`,
+	);
+	const aliasArms = spec.commands.map(c => `\t\t\t${commandTokens(c).join("|")}) _omp_cmd_${fnName(c.name)} ;;`);
+	const rootSpecs = [
+		ZSH_HELP_SPEC,
+		"'(-v --version)'{-v,--version}'[Show version]'",
+		...spec.root.flags.map(f => zshFlagSpec(bin, f)),
+		"'1: :_omp_commands'",
+		"'*::arg:->args'",
+	];
+	return script([
+		`#compdef ${bin}\n# zsh completion for ${bin} — generated by \`${bin} completions zsh\``,
+		// Dynamic helpers (single source: `<bin> __complete <kind>` → value<TAB>desc).
+		`_omp_call() {
 	# zsh's _arguments invokes an action function with the compadd options it
 	# computed prepended ($subopts, then $expl — _arguments:465), so $1 is
 	# "-J" in a stock setup and the kind arrives last. Read it from the end:
@@ -396,50 +382,23 @@ _omp_models_list() {
 	done
 	_values -s , 'models' $items
 }
-_omp_tools() { _values -s , 'tools' ${toolNames} }`);
-	parts.push("");
-
-	// Subcommand description table.
-	const cmdRows = spec.commands.map(c => `\t\t'${c.name}:${zshDesc(c.description)}'`).join("\n");
-	parts.push(`_omp_commands() {
+_omp_tools() { _values -s , 'tools' ${toolNames} }`,
+		`_omp_commands() {
 	local -a commands
 	commands=(
-${cmdRows}
+${cmdRows.join("\n")}
 	)
 	_describe -t commands 'command' commands
-}`);
-	parts.push("");
-
-	// Per-subcommand argument functions.
-	for (const c of spec.commands) {
-		const specs = ["'(-h --help)'{-h,--help}'[Show help]'", ...c.flags.map(zshFlagSpec), ...c.args.map(zshArgSpec)];
-		parts.push(`_omp_cmd_${bashFn(c.name)}() {
-	_arguments -s \\
-		${specs.join(" \\\n\t\t")}
-}`);
-		parts.push("");
-	}
-
-	// Top-level dispatch.
-	const aliasArms = spec.commands
-		.map(c => `\t\t\t${commandTokens(c).join("|")}) _omp_cmd_${bashFn(c.name)} ;;`)
-		.join("\n");
-	const rootSpecs = [
-		"'(-h --help)'{-h,--help}'[Show help]'",
-		"'(-v --version)'{-v,--version}'[Show version]'",
-		...spec.root.flags.map(zshFlagSpec),
-		"'1: :_omp_commands'",
-		"'*::arg:->args'",
-	];
-	parts.push(`_omp() {
+}`,
+		...commandFns,
+		`_omp() {
 	local curcontext="$curcontext" state line
 	typeset -A opt_args
-	_arguments -C -s \\
-		${rootSpecs.join(" \\\n\t\t")}
+	${zshArguments("-C -s", rootSpecs)}
 	case $state in
 		args)
 			case $line[1] in
-${aliasArms}
+${aliasArms.join("\n")}
 			esac
 			;;
 	esac
@@ -451,101 +410,59 @@ if [ "$funcstack[1]" = "_omp" ]; then
 	_omp "$@"
 else
 	compdef _omp ${bin}
-fi`);
-	parts.push("");
-	return `${parts.join("\n")}\n`;
+fi`,
+	]);
 }
 
 // --- fish ---------------------------------------------------------------------
-
-function fishDesc(s: string): string {
-	return s
-		.replace(/'/g, "’")
-		.replace(/[\r\n]+/g, " ")
-		.trim();
-}
-
-function fishValue(bin: string, v: ValueSource): string {
-	switch (v.kind) {
-		case "flag":
-			return "";
-		case "value":
-			return "-x";
-		case "enum":
-		case "list":
-			return `-x -a '${v.values.join(" ")}'`;
-		case "models":
-			return `-x -a '(command ${bin} __complete models -- (commandline -ct))'`;
-		case "sessions":
-			return `-x -a '(command ${bin} __complete sessions -- (commandline -ct))'`;
-		case "file":
-			return "-r -F";
-		case "dir":
-			return "-x -a '(__fish_complete_directories (commandline -ct))'";
-	}
-}
 
 function fishFlagLine(bin: string, cond: string, f: CompletionFlag): string {
 	const segs = [`complete -c ${bin}`, `-n '${cond}'`];
 	if (f.char) segs.push(`-s ${f.char}`);
 	segs.push(`-l ${f.name}`);
-	if (f.description) segs.push(`-d '${fishDesc(f.description)}'`);
-	const val = fishValue(bin, f.value);
+	if (f.description) segs.push(`-d '${shellDesc(f.description)}'`);
+	const val = completeValue(f.value, bin).fish;
 	if (val) segs.push(val);
 	return segs.join(" ");
 }
 
 function generateFish(spec: CompletionSpec): string {
 	const { bin } = spec;
-	const lines: string[] = [];
-	lines.push(`# fish completion for ${bin} — generated by \`${bin} completions fish\``);
-	lines.push("");
-
-	const allTokens = spec.commands.flatMap(commandTokens);
-	lines.push(`function __fish_omp_no_subcommand`);
-	lines.push(`\tfor i in (commandline -opc)`);
-	lines.push(`\t\tif contains -- $i ${allTokens.join(" ")}`);
-	lines.push(`\t\t\treturn 1`);
-	lines.push(`\t\tend`);
-	lines.push(`\tend`);
-	lines.push(`\treturn 0`);
-	lines.push(`end`);
-	lines.push("");
-
 	const rootCond = "__fish_omp_no_subcommand";
-
-	// Subcommand names.
+	const lines = [
+		`# fish completion for ${bin} — generated by \`${bin} completions fish\``,
+		"",
+		`function ${rootCond}
+	for i in (commandline -opc)
+		if contains -- $i ${spec.commands.flatMap(commandTokens).join(" ")}
+			return 1
+		end
+	end
+	return 0
+end`,
+		"",
+	];
 	for (const c of spec.commands) {
 		for (const token of commandTokens(c)) {
-			lines.push(`complete -c ${bin} -f -n '${rootCond}' -a '${token}' -d '${fishDesc(c.description)}'`);
+			lines.push(`complete -c ${bin} -f -n '${rootCond}' -a '${token}' -d '${shellDesc(c.description)}'`);
 		}
 	}
 	lines.push("");
-
-	// Top-level flags.
-	for (const f of spec.root.flags) {
-		lines.push(fishFlagLine(bin, rootCond, f));
-	}
+	for (const f of spec.root.flags) lines.push(fishFlagLine(bin, rootCond, f));
 	lines.push("");
-
-	// Per-subcommand flags and positional args.
 	for (const c of spec.commands) {
 		const cond = `__fish_seen_subcommand_from ${commandTokens(c).join(" ")}`;
-		for (const f of c.flags) {
-			lines.push(fishFlagLine(bin, cond, f));
-		}
-		// Positionals: fish conditions can't gate on position, so emit enum
-		// candidates (if any) and otherwise a single file completion — never both,
-		// and never duplicated across multiple file-typed positionals.
+		for (const f of c.flags) lines.push(fishFlagLine(bin, cond, f));
+		// fish conditions can't gate on position: emit enum candidates if any, otherwise one file
+		// completion — never both, never duplicated across file-typed positionals.
 		const enumArgs = c.args.filter(a => a.value.kind === "enum");
-		if (enumArgs.length > 0) {
-			for (const a of enumArgs) {
-				if (a.value.kind !== "enum") continue;
-				lines.push(
-					`complete -c ${bin} -f -n '${cond}' -a '${a.value.values.join(" ")}' -d '${fishDesc(a.description)}'`,
-				);
-			}
-		} else if (c.args.some(a => a.value.kind === "file")) {
+		for (const a of enumArgs) {
+			if (a.value.kind !== "enum") continue;
+			lines.push(
+				`complete -c ${bin} -f -n '${cond}' -a '${a.value.values.join(" ")}' -d '${shellDesc(a.description)}'`,
+			);
+		}
+		if (enumArgs.length === 0 && c.args.some(a => a.value.kind === "file")) {
 			lines.push(`complete -c ${bin} -F -n '${cond}'`);
 		}
 	}

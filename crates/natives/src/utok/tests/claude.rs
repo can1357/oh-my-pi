@@ -40,7 +40,7 @@ fn matches_ctok_reference_counts() {
 			(Encoding::ClaudeV47, f.v4_7 - FRAME_V47),
 			(Encoding::ClaudeV5, f.v5 - FRAME_V5),
 		] {
-			assert_eq!(enc.count(&f.text), want, "encoding {enc:?} text {:?}", f.text);
+			assert_eq!(enc.count(f.text.as_str()), want, "encoding {enc:?} text {:?}", f.text);
 		}
 	}
 }
@@ -53,7 +53,7 @@ fn matches_live_sonnet5_counts() {
 	assert!(rows.len() >= 50, "live corpus unexpectedly small: {}", rows.len());
 	for row in &rows {
 		assert_eq!(
-			Encoding::ClaudeV5Sonnet.count(&row.text),
+			Encoding::ClaudeV5Sonnet.count(row.text.as_str()),
 			row.count - FRAME_V5,
 			"text {:?}",
 			row.text
@@ -93,9 +93,9 @@ fn count_routes_per_family() {
 	// ladder (tile(run) - 1), v4.7 pays full price — strict ordering at a
 	// long run where the tiling needs several pieces.
 	let tail = format!("hello{}", "\n".repeat(64));
-	let v5 = Encoding::ClaudeV5.count(&tail);
-	let s5 = Encoding::ClaudeV5Sonnet.count(&tail);
-	let v47 = Encoding::ClaudeV47.count(&tail);
+	let v5 = Encoding::ClaudeV5.count(tail.as_str());
+	let s5 = Encoding::ClaudeV5Sonnet.count(tail.as_str());
+	let v47 = Encoding::ClaudeV47.count(tail.as_str());
 	assert_eq!(v5, Encoding::ClaudeV5.count("hello"), "opus-5 tail is free");
 	assert!(s5 > v5, "sonnet-5 tail is not free");
 	assert!(s5 < v47, "sonnet-5 tail gets the ladder discount");
@@ -169,9 +169,9 @@ fn utf16_and_utf32_flavor_parity() {
 		let u32s: Vec<u32> = f.text.chars().map(u32::from).collect();
 		for enc in encodings {
 			let want = enc.count(f.text.as_str());
-			assert_eq!(enc.count(&u16s), want, "utf16 {enc:?} text {:?}", f.text);
-			assert_eq!(enc.count(&u32s), want, "utf32 {enc:?} text {:?}", f.text);
-			assert_eq!(enc.encode(&u16s), None, "{enc:?}");
+			assert_eq!(enc.count(&u16s[..]), want, "utf16 {enc:?} text {:?}", f.text);
+			assert_eq!(enc.count(&u32s[..]), want, "utf32 {enc:?} text {:?}", f.text);
+			assert_eq!(enc.encode(&u16s[..]), None, "{enc:?}");
 		}
 	}
 }

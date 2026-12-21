@@ -15,9 +15,11 @@ import { initializeExtensions } from "@oh-my-pi/pi-coding-agent/modes/runtime-in
 import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { initTheme } from "@oh-my-pi/pi-tui/theme";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
+import { initTheme } from "../src/ui/theme/service";
+import { createModeTerminal } from "./helpers/mode-terminal";
+import { bareSessionOptions } from "./helpers/sdk-bare-session";
 
 function refusal(result: SessionModeResult): string {
 	if (result.ok) throw new Error("Expected the transition to be refused");
@@ -74,15 +76,9 @@ describe("ctx.sessionModes in the interactive TUI", () => {
 				"compaction.enabled": false,
 				...settings,
 			}),
-			disableExtensionDiscovery: true,
+			...bareSessionOptions(),
 			extensions: [extension],
-			skills: [],
-			contextFiles: [],
-			promptTemplates: [],
-			slashCommands: [],
 			rules: [],
-			enableMCP: false,
-			enableLsp: false,
 			cacheWarming: "off",
 			workspaceTree: { rootPath: dir.path(), rendered: "", truncated: false, totalLines: 0, agentsMdFiles: [] },
 		});
@@ -93,7 +89,11 @@ describe("ctx.sessionModes in the interactive TUI", () => {
 	}
 
 	/** A real TUI over a loaded extension that records `mode_changed` and keeps a context. */
-	async function tui(extra?: ExtensionFactory, settings?: Record<string, unknown>) {
+	async function tui(
+		extra?: ExtensionFactory,
+		settings?: Record<string, unknown>,
+		beforeInit?: (session: AgentSession) => void,
+	) {
 		const events: ModeChangedEvent[] = [];
 		let ctx: ExtensionContext | undefined;
 		const { session, provider } = await createSession(pi => {
@@ -106,27 +106,54 @@ describe("ctx.sessionModes in the interactive TUI", () => {
 				events.push(event);
 			});
 		}, settings);
-		const mode = new InteractiveMode(session, "test");
-		vi.spyOn(mode.statusLine, "watchBranch").mockImplementation(() => {});
+		const mode = new InteractiveMode(
+			session,
+			"test",
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			createModeTerminal().frame,
+		);
 		cleanups.push(() => mode.stop());
+		beforeInit?.(session);
 		await mode.init();
 		const modes = ctx?.sessionModes;
 		if (!modes) throw new Error("TUI context must expose sessionModes");
 		return { session, provider, mode, modes, events };
 	}
 
-	it("a /mission command enters plan, sends its own prompt, and exits without approving or deleting the draft", async () => {
-		let planActiveDuringTurn: boolean | undefined;
-		const { session, provider, modes, events } = await tui(pi => {
-			pi.registerCommand("mission", {
-				description: "plan a mission",
+	function command(name: string, mode: "plan" | "loop"): ExtensionFactory {
+		return pi =>
+			pi.registerCommand(name, {
+				description: `Enter ${mode} and submit an extension prompt`,
 				handler: async (args, ctx) => {
-					const entered = await ctx.sessionModes!.set({ mode: "plan", action: "enter" });
+					const entered = await ctx.sessionModes!.set(
+						mode === "loop" ? { mode, action: "enter", prompt: args } : { mode, action: "enter" },
+					);
 					if (!entered.ok) throw new Error(entered.message);
 					pi.sendUserMessage(args);
 				},
 			});
+	}
+
+	async function observeGoal(onInactive?: () => void) {
+		const seen: Array<[string, boolean]> = [];
+		const live: { session?: AgentSession } = {};
+		const host = await tui(pi => {
+			pi.on("mode_changed", event => {
+				const status = event.state.goal.status;
+				seen.push([status, live.session!.getEnabledToolNames().includes("goal")]);
+				if (status === "inactive") onInactive?.();
+			});
 		});
+		live.session = host.session;
+		return { ...host, seen };
+	}
+
+	it("a /mission command enters plan, sends its own prompt, and exits without approving or deleting the draft", async () => {
+		let planActiveDuringTurn: boolean | undefined;
+		const { session, provider, modes, events } = await tui(command("mission", "plan"));
 		const turnEnded = Promise.withResolvers<void>();
 		provider.fallback = () => {
 			planActiveDuringTurn = session.getPlanModeState()?.enabled === true;
@@ -168,6 +195,7 @@ describe("ctx.sessionModes in the interactive TUI", () => {
 		expect(changed(await modes.set({ mode: "vibe", action: "enter" }))).toBe(true);
 		expect(changed(await modes.set({ mode: "vibe", action: "enter" }))).toBe(false);
 		expect(refusal(await modes.set({ mode: "plan", action: "enter" }))).toBe("conflict");
+		expect(refusal(await modes.set({ mode: "precise", action: "enter" }))).toBe("conflict");
 		expect(refusal(await modes.set({ mode: "goal", action: "enter", objective: "ship" }))).toBe("conflict");
 		expect(events).toHaveLength(1);
 		expect(changed(await modes.set({ mode: "vibe", action: "exit" }))).toBe(true);
@@ -175,6 +203,63 @@ describe("ctx.sessionModes in the interactive TUI", () => {
 		expect(session.getEnabledToolNames()).toEqual(tools);
 		expect(changed(await modes.set({ mode: "vibe", action: "exit" }))).toBe(false);
 		expect(events).toHaveLength(2);
+	});
+
+	it("toggles precise mode exclusively against plan, vibe, and goal, and restores on session resume", async () => {
+		const seen: Array<[string, string]> = [];
+		const exited = Promise.withResolvers<void>();
+		const { session, modes } = await tui(pi => {
+			pi.on("mode_changed", event => {
+				seen.push([event.previous.precise.status, event.state.precise.status]);
+				if (event.previous.precise.status === "active" && event.state.precise.status === "inactive") {
+					exited.resolve();
+				}
+			});
+		});
+
+		expect(changed(await modes.set({ mode: "precise", action: "enter" }))).toBe(true);
+		expect(session.getPreciseModeState()).toEqual({ enabled: true });
+		expect(changed(await modes.set({ mode: "precise", action: "enter" }))).toBe(false);
+		expect(refusal(await modes.set({ mode: "plan", action: "enter" }))).toBe("conflict");
+		expect(refusal(await modes.set({ mode: "vibe", action: "enter" }))).toBe("conflict");
+		expect(refusal(await modes.set({ mode: "goal", action: "enter", objective: "ship" }))).toBe("conflict");
+
+		expect(changed(await modes.set({ mode: "precise", action: "exit" }))).toBe(true);
+		expect(session.getPreciseModeState()).toBeUndefined();
+		expect(changed(await modes.set({ mode: "precise", action: "exit" }))).toBe(false);
+		await exited.promise;
+		expect(seen).toEqual([
+			["inactive", "active"],
+			["active", "inactive"],
+		]);
+
+		// Session with journaled precise mode restores it at InteractiveMode.init()
+		const restored = await tui(undefined, undefined, s => {
+			s.sessionManager.appendModeChange("precise");
+		});
+		expect(restored.modes.getState().precise).toEqual({ status: "active" });
+		expect(restored.session.getPreciseModeState()).toEqual({ enabled: true });
+	});
+
+	it.each(["vibe", "precise", "goal"] as const)("unblocks /%s after a single /plan exit", async target => {
+		const { mode, modes } = await tui();
+		// Use the slash path so the test covers both the mode transition and the slash command's guard.
+		const enter = () =>
+			target === "vibe"
+				? mode.handleVibeModeCommand()
+				: target === "precise"
+					? mode.handlePreciseModeCommand()
+					: mode.handleGoalModeCommand("set Ship the release");
+
+		await mode.handlePlanModeCommand();
+		await enter();
+		expect(modes.getState()[target].status).toBe("inactive");
+
+		await mode.handlePlanModeCommand();
+		await enter();
+
+		expect(modes.getState().plan.status).toBe("inactive");
+		expect(modes.getState()[target].status).toBe("active");
 	});
 
 	it("refuses a transition during a turn without touching it, then applies once idle", async () => {
@@ -238,20 +323,37 @@ describe("ctx.sessionModes in the interactive TUI", () => {
 	});
 
 	it("reports native /goal transitions only after the goal tool has been toggled", async () => {
-		const seen: Array<[string, boolean]> = [];
-		const live: { session?: AgentSession } = {};
-		const harness = await tui(pi => {
-			pi.on("mode_changed", event => {
-				seen.push([event.state.goal.status, live.session!.getEnabledToolNames().includes("goal")]);
-			});
-		});
-		live.session = harness.session;
-		await harness.mode.handleGoalModeCommand("set Ship gamma");
-		await harness.mode.handleGoalModeCommand("pause");
+		const { mode, seen } = await observeGoal();
+		await mode.handleGoalModeCommand("set Ship gamma");
+		await mode.handleGoalModeCommand("pause");
 		expect(seen).toEqual([
 			["active", true],
 			["paused", false],
 		]);
+	});
+
+	it("lets a mode_changed handler act on modes restored at startup", async () => {
+		const settled = Promise.withResolvers<string>();
+		await tui(
+			pi => {
+				pi.on("mode_changed", async (event, ctx) => {
+					if (event.state.plan.status !== "active") return;
+					const result = await ctx.sessionModes!.set({ mode: "plan", action: "exit" });
+					settled.resolve(result.ok ? "ok" : result.code);
+				});
+			},
+			undefined,
+			session => session.sessionManager.appendModeChange("plan"),
+		);
+		expect(await settled.promise).toBe("ok");
+	});
+
+	it("hides the main session's controls from contexts serving an advisor", async () => {
+		const { session } = await tui();
+		const runner = session.extensionRunner!;
+		const advisor = { kind: "sub" as const, id: "advisor", name: "advisor", depth: 0 };
+		expect(runner.createContext(undefined, undefined, advisor).sessionModes).toBeUndefined();
+		expect(runner.createContext().sessionModes).toBeDefined();
 	});
 
 	it("refuses transitions from session_start until saved modes are restored", async () => {
@@ -267,16 +369,8 @@ describe("ctx.sessionModes in the interactive TUI", () => {
 	});
 
 	it("reports automatic goal completion only once the goal tool is gone", async () => {
-		const seen: Array<[string, boolean]> = [];
-		const live: { session?: AgentSession } = {};
 		const completed = Promise.withResolvers<void>();
-		const { session, provider, modes } = await tui(pi => {
-			pi.on("mode_changed", event => {
-				seen.push([event.state.goal.status, live.session!.getEnabledToolNames().includes("goal")]);
-				if (event.state.goal.status === "inactive") completed.resolve();
-			});
-		});
-		live.session = session;
+		const { session, provider, modes, seen } = await observeGoal(completed.resolve);
 		let calls = 0;
 		provider.fallback = () =>
 			calls++ === 0
@@ -358,6 +452,7 @@ describe("ctx.sessionModes in the interactive TUI", () => {
 		expect(modes.getState()).toEqual({
 			plan: { status: "inactive" },
 			vibe: { status: "inactive" },
+			precise: { status: "inactive" },
 			goal: { status: "inactive" },
 			loop: { status: "inactive" },
 		});
@@ -412,16 +507,7 @@ describe("ctx.sessionModes in the interactive TUI", () => {
 	});
 
 	it("repeats an extension's loop prompt after the turn it sent, and resumes a paused loop", async () => {
-		const { session, mode, modes } = await tui(pi => {
-			pi.registerCommand("grind", {
-				description: "loop a prompt",
-				handler: async (args, ctx) => {
-					const entered = await ctx.sessionModes!.set({ mode: "loop", action: "enter", prompt: args });
-					if (!entered.ok) throw new Error(entered.message);
-					pi.sendUserMessage(args);
-				},
-			});
-		});
+		const { session, mode, modes } = await tui(command("grind", "loop"));
 		// The TUI sits idle waiting for input while the extension's turn runs.
 		const nextInput = mode.getUserInput();
 		await session.prompt("/grind polish the docs");
@@ -445,7 +531,7 @@ describe("ctx.sessionModes in the interactive TUI", () => {
 				ctx = context;
 			});
 		});
-		await initializeExtensions(session as AgentSession, {
+		await initializeExtensions(session, {
 			mode: "print",
 			reportSendError: (_action, error) => {
 				throw error;
@@ -454,7 +540,7 @@ describe("ctx.sessionModes in the interactive TUI", () => {
 				throw new Error(error.error);
 			},
 		});
-		expect(ctx).toBeDefined();
-		expect(ctx?.sessionModes).toBeUndefined();
+		if (!ctx) throw new Error("session_start did not run");
+		expect(ctx.sessionModes).toBeUndefined();
 	});
 });

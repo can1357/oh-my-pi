@@ -2,6 +2,7 @@ import { describe, expect, it } from "bun:test";
 import {
 	attribute,
 	buildContent,
+	changedRegions,
 	classify,
 	fromLines,
 	historySteps,
@@ -13,42 +14,80 @@ interface Edit {
 	actor: string;
 	before: string | null;
 	after: string | null;
-	gapHint?: string;
 }
 
 /** Content committed when only `scope`'s preselected ops are applied, plus the per-op verdicts. */
-function commitFor(
-	head: string | null,
-	edits: Edit[],
-	work: string | null,
-	scope: string[],
-	tailHint?: string,
-	headMoved = false,
-) {
+function commitFor(head: string | null, edits: Edit[], work: string | null, scope: string[], headMoved = false) {
 	const recorded: RecordedEdit[] = edits.map(edit => ({
 		actor: edit.actor,
 		before: toLines(edit.before),
 		after: toLines(edit.after),
-		gapHint: edit.gapHint,
 	}));
 	const headLines = toLines(head);
 	const workLines = toLines(work);
-	const attribution = attribute(
-		headLines,
-		historySteps(headLines, recorded, workLines, tailHint),
-		workLines,
-		headMoved,
-	);
+	const attribution = attribute(headLines, historySteps(headLines, recorded, workLines), workLines, headMoved);
 	const { status, reasons } = classify(attribution, new Set(scope));
 	const selected = new Set(attribution.ops.filter(op => status[op.id] === "own").map(op => op.id));
 	const verdicts = attribution.ops.map(op => `${status[op.id]} ${op.kind}${op.text}`);
 	return { content: fromLines(buildContent(attribution, selected)), verdicts, reasons };
 }
 
+/** Edits from space-separated snapshots: the first is the starting text, then `Actor: text` steps. */
+function chain(snapshots: readonly string[]): { edits: Edit[]; work: string } {
+	const edits: Edit[] = [];
+	let before = lines(snapshots[0]);
+	for (const step of snapshots.slice(1)) {
+		const [actor, after] = step.split(": ");
+		edits.push({ actor, before, after: lines(after) });
+		before = lines(after);
+	}
+	return { edits, work: before };
+}
+const lines = (text: string) => text.split(" ").join("\n");
+
 const CHANGELOG = "# Changelog\n## [Unreleased]\n### Fixed\n- old entry\n";
 const CODE = "def a():\n    return 1\n\n\ndef b():\n    return 2\n\n\ndef c():\n    return 3\n";
 
 describe("selective commit attribution", () => {
+	it("keeps exact duplicate-line ties at a shared suffix boundary", () => {
+		const before = ["header", "old", "repeat", "footer"];
+		const after = ["header", "repeat", "repeat", "footer"];
+		expect(changedRegions(before, after)).toEqual([
+			{ i1: 1, i2: 2, j1: 1, j2: 1 },
+			{ i1: 3, i2: 3, j1: 2, j2: 3 },
+		]);
+		expect(changedRegions(after, before)).toEqual([
+			{ i1: 1, i2: 1, j1: 1, j2: 2 },
+			{ i1: 2, i2: 3, j1: 3, j2: 3 },
+		]);
+	});
+
+	it("replaces a rewrite past the diff budget with one region instead of diffing it exactly", () => {
+		// Shared `}` lines would make the exact diff one region per changed line: thousands of
+		// Myers steps per line, which froze the session for minutes on a rewritten 190k-line file.
+		const rewrite = (tag: string, length: number) => Array.from({ length }, (_, i) => (i % 2 ? "}" : `${tag} ${i}`));
+		const before = ["header", ...rewrite("old", 6_000), "footer"];
+		const after = ["header", ...rewrite("new", 6_001), "footer"];
+		expect(changedRegions(before, after)).toEqual([{ i1: 1, i2: 6_001, j1: 1, j2: 6_002 }]);
+	});
+
+	it("keeps a large rewrite and a small later edit assigned to their own actors", () => {
+		const original = Array.from({ length: 400 }, (_, i) => `old line ${i}`);
+		const rewritten = Array.from({ length: 400 }, (_, i) => `new line ${i}`);
+		const footer = Array.from({ length: 1_000 }, (_, i) => `kept line ${i}`);
+		const head = ["header", ...original, ...footer].join("\n");
+		const after = ["header", ...rewritten, ...footer].join("\n");
+		const work = ["header", ...rewritten, "other edit", ...footer.slice(1)].join("\n");
+		const edits = [
+			{ actor: "Main", before: head, after },
+			{ actor: "Other", before: after, after: work },
+		];
+		expect(commitFor(head, edits, work, ["Main"]).content).toBe(after);
+		expect(commitFor(head, edits, work, ["Other"]).content).toBe(
+			["header", ...original, "other edit", ...footer.slice(1)].join("\n"),
+		);
+	});
+
 	it("keeps only the agent's changelog bullet when other agents added bullets next to it", () => {
 		const foreignFirst = CHANGELOG.replace("### Fixed\n", "### Fixed\n- Fixed theme flicker\n");
 		const own = foreignFirst.replace("### Fixed\n", "### Fixed\n- Fixed /commit picking foreign hunks\n");
@@ -128,7 +167,7 @@ describe("selective commit attribution", () => {
 		const head = "old";
 		const after = "first\nsecond";
 		const work = "first\ninserted\nsecond";
-		const { content } = commitFor(head, [{ actor: "Main", before: head, after }], work, ["Main"], "Main");
+		const { content } = commitFor(head, [{ actor: "Main", before: head, after }], work, ["Main"]);
 		expect(content).toBe(after);
 	});
 
@@ -152,15 +191,6 @@ describe("selective commit attribution", () => {
 		expect(verdicts).toContain("review -    return 1");
 		expect(verdicts).toContain("review +    return 10 ");
 		expect(content).toBe(CODE.replace("def b():\n    return 2", "def b():\n    log()\n    return 2"));
-	});
-
-	it("counts an unrecorded rewrite of the agent's lines as its own when its shell call explains it", () => {
-		const after = CODE.replace("return 1", "return  10");
-		const work = CODE.replace("return 1", "return 10");
-
-		const { content } = commitFor(CODE, [{ actor: "Main", before: CODE, after }], work, ["Main"], "Main");
-
-		expect(content).toBe(work);
 	});
 
 	describe("history that predates HEAD", () => {
@@ -243,19 +273,11 @@ describe("selective commit attribution", () => {
 		expect(content).toBe(CODE);
 	});
 
-	it("deletes a whole function when the agent removed it", () => {
+	it("deletes a whole function, and the file once every line's deletion is selected", () => {
 		const head = "a = 1\n\ndef f():\n    x = 1\n    return x\n\ndef g():\n    return 2\n";
 		const work = "a = 1\n\ndef g():\n    return 2\n";
-
-		const { content } = commitFor(head, [{ actor: "Main", before: head, after: work }], work, ["Main"]);
-
-		expect(content).toBe(work);
-	});
-
-	it("deletes the file only when every line's deletion is selected", () => {
-		const { content } = commitFor("x\n", [{ actor: "Main", before: "x\n", after: null }], null, ["Main"]);
-
-		expect(content).toBeNull();
+		expect(commitFor(head, [{ actor: "Main", before: head, after: work }], work, ["Main"]).content).toBe(work);
+		expect(commitFor("x\n", [{ actor: "Main", before: "x\n", after: null }], null, ["Main"]).content).toBeNull();
 	});
 
 	// HEAD advanced on its own, then writers reordered lines. Each case once preselected an
@@ -265,14 +287,7 @@ describe("selective commit attribution", () => {
 		["D B x x A", ["A B x x", "Main: B A x x", "Other: B A D x x", "Main: B D A x"]],
 	] as const) {
 		it(`never preselects a line the net change would then hold twice (HEAD ${head})`, () => {
-			const lines = (text: string) => text.split(" ").join("\n");
-			const edits: Edit[] = [];
-			let before = lines(steps[0]);
-			for (const step of steps.slice(1)) {
-				const [actor, after] = step.split(": ");
-				edits.push({ actor, before, after: lines(after) });
-				before = lines(after);
-			}
+			const { edits, work: before } = chain(steps);
 			const tally = (text: string | null) => {
 				const counts = new Map<string, number>();
 				for (const line of toLines(text)) counts.set(line, (counts.get(line) ?? 0) + 1);
@@ -281,7 +296,7 @@ describe("selective commit attribution", () => {
 			const headCounts = tally(lines(head));
 			const workCounts = tally(before);
 
-			const committed = tally(commitFor(lines(head), edits, before, ["Main"], undefined, true).content);
+			const committed = tally(commitFor(lines(head), edits, before, ["Main"], true).content);
 
 			for (const [line, count] of committed) {
 				expect(count).toBeLessThanOrEqual(Math.max(headCounts.get(line) ?? 0, workCounts.get(line) ?? 0));
@@ -290,24 +305,16 @@ describe("selective commit attribution", () => {
 	}
 
 	it("keeps an unrelated insertion preselected when only a reviewed reorder also adds its text", () => {
-		const lines = (text: string) => text.split(" ").join("\n");
-		const snapshots = [
+		const { edits, work } = chain([
 			"B x x A q q q q",
 			"Main: B A x x C q q q q",
 			"Other: A x x C D B q q q q",
 			"Main: A x C D B x q q q q",
 			// Unrelated to the reorder, though the reviewed hunks add a `C` as well.
 			"Main: A x C D B x q q C q q",
-		];
-		const edits: Edit[] = [];
-		let before = lines(snapshots[0]);
-		for (const step of snapshots.slice(1)) {
-			const [actor, after] = step.split(": ");
-			edits.push({ actor, before, after: lines(after) });
-			before = lines(after);
-		}
+		]);
 
-		const { verdicts } = commitFor(lines("x B x D A q q q q"), edits, before, ["Main"], undefined, true);
+		const { verdicts } = commitFor(lines("x B x D A q q q q"), edits, work, ["Main"], true);
 
 		expect(verdicts.at(-1)).toBe("own +C");
 		expect(verdicts.slice(0, -1).every(verdict => verdict.startsWith("review"))).toBe(true);
@@ -333,7 +340,7 @@ describe("selective commit attribution", () => {
 			{ actor: "Other", before: "A\nB", after: "B\nx" },
 		];
 
-		expect(commitFor("B", edits, "B\nx", ["Main"], undefined, true).content).toBe("B");
+		expect(commitFor("B", edits, "B\nx", ["Main"], true).content).toBe("B");
 	});
 
 	describe("subagents", () => {
@@ -344,11 +351,8 @@ describe("selective commit attribution", () => {
 			{ actor: "ParserFix", before: mainAfter, after: subAfter },
 		];
 
-		it("commits one subagent's lines without its parent's", () => {
+		it("commits one subagent's lines without its parent's, or both together when both are in scope", () => {
 			expect(commitFor(CODE, edits, subAfter, ["ParserFix"]).content).toBe(CODE.replace("return 2", "return 20"));
-		});
-
-		it("commits parent and subagent lines together when both are in scope", () => {
 			expect(commitFor(CODE, edits, subAfter, ["Main", "ParserFix"]).content).toBe(subAfter);
 		});
 

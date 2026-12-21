@@ -1,5 +1,5 @@
 import type { Api, AuthStorage, FetchImpl, Model } from "@oh-my-pi/pi-ai";
-import type { ConfiguredThinkingLevel } from "@oh-my-pi/pi-tui/thinking";
+import type { ConfiguredThinkingLevel } from "../../../utils/render-utils";
 import type { ModelRegistry } from "../../../config/model-registry";
 import type { StructuredQuery } from "../query";
 import type { SearchProviderId, SearchResponse } from "../types";
@@ -74,12 +74,18 @@ export interface SearchParams {
 	/** Whether the selected model came from an explicit role-chain entry. */
 	explicit?: boolean;
 	/**
+	 * Whether a keyless path ({@link SearchProvider.isKeyless}) may serve this
+	 * search: `providers.webKeyless`, or a one-shot CLI selector. A provider
+	 * whose configured route fails MUST NOT fall back to a keyless one without
+	 * it. Omitted means allowed.
+	 */
+	keylessAllowed?: boolean;
+	/**
 	 * Optional session id used as the round-robin / sticky key when selecting
 	 * among multiple credentials for the same provider. Pass through from the
 	 * caller's agent session when available; otherwise omit.
 	 */
 	sessionId?: string;
-	antigravityEndpointMode?: "auto" | "production" | "sandbox";
 }
 
 /** Base class for web search providers. */

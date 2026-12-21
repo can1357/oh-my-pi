@@ -8,9 +8,9 @@ import { AgentSession } from "../../src/session/agent-session";
 import { SessionManager } from "../../src/session/session-manager";
 import { buildSessionContextView } from "../../src/session/context-view";
 import { buildSystemPrompt } from "../../src/system-prompt";
-import { computeNonMessageBreakdown, type SystemPromptSources } from "@oh-my-pi/pi-tui/status-line/context-usage";
+import { computeNonMessageBreakdown, type SystemPromptSources } from "@oh-my-pi/pi-coding-agent/session/context-usage";
 import type { Skill } from "../../src/extensibility/skills";
-import type { ContextViewData } from "@oh-my-pi/pi-tui/chrome/context-view-model";
+import type { ContextViewData } from "@oh-my-pi/pi-coding-agent/session/context-view-model";
 
 const model = getBundledModel("anthropic", "claude-sonnet-4-5")!;
 const sessions: AgentSession[] = [];
@@ -261,11 +261,11 @@ describe("context snapshot prompt sources", () => {
 
 	it.each<{ listing: string; attributed: string[] }>([
 		{
-			listing: "{{#each skills}}\n* {{name}} — {{description}}\n{{/each}}",
+			listing: "{% for skill in skills %}\n* {{ skill.name }} — {{ skill.description }}\n{% endfor %}",
 			attributed: ["* fixture — Use <T> & {{literal}} without expansion"],
 		},
 		// Iterations that share a line cannot be isolated; the listing stays in System Prompt.
-		{ listing: "Skills: {{#each skills}}{{name}} {{/each}}", attributed: [] },
+		{ listing: "Skills: {% for skill in skills %}{{ skill.name }} {% endfor %}", attributed: [] },
 	])("attributes skills a custom template lists on their own lines: $listing", async ({ listing, attributed }) => {
 		const built = await buildSystemPrompt({
 			cwd: import.meta.dir,

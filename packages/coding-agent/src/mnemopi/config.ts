@@ -2,7 +2,7 @@ import { Database } from "bun:sqlite";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type { MnemopiOptions } from "@oh-my-pi/pi-mnemopi";
-import { getMemoriesDir, logger, withLoopPhase } from "@oh-my-pi/pi-utils";
+import { $envExact, getMemoriesDir, logger, withLoopPhase } from "@oh-my-pi/pi-utils";
 import type { Settings } from "../config/settings";
 import { expandTilde } from "../tools/path-utils";
 
@@ -12,6 +12,7 @@ import {
 	cfgMnemopiBank,
 	cfgMnemopiDbPath,
 	cfgMnemopiDebug,
+	cfgMnemopiDenseMinCosine,
 	cfgMnemopiEmbeddingApiKey,
 	cfgMnemopiEmbeddingApiUrl,
 	cfgMnemopiEmbeddingInputType,
@@ -113,24 +114,26 @@ export function loadMnemopiConfig(settings: Settings, agentDir: string): Mnemopi
 			debug: cfgMnemopiDebug.get(settings),
 			embeddingModel,
 			embeddingApiUrl: cfgMnemopiEmbeddingApiUrl.get(settings),
-			embeddingApiKey: cfgMnemopiEmbeddingApiKey.get(settings),
+			embeddingApiKey: resolveKeyReference(cfgMnemopiEmbeddingApiKey.get(settings)),
 			embeddings: {
 				// A blank prefix is unset; a set one keeps its whitespace (`query: `).
 				queryPrefix: cfgMnemopiEmbeddingQueryPrefix.get(settings) || undefined,
 				inputType: cfgMnemopiEmbeddingInputType.get(settings),
+				// Pass through as-is: mnemopi ignores a non-positive floor and falls back to the env or model default.
+				denseMinCosine: cfgMnemopiDenseMinCosine.get(settings),
 			},
 			llm:
 				llmMode === "remote"
 					? {
 							baseUrl: cfgMnemopiLlmBaseUrl.get(settings),
-							apiKey: cfgMnemopiLlmApiKey.get(settings),
+							apiKey: resolveKeyReference(cfgMnemopiLlmApiKey.get(settings)),
 							model: cfgMnemopiLlmModel.get(settings),
 						}
 					: false,
 		},
 		llmMode,
 		llmBaseUrl: cfgMnemopiLlmBaseUrl.get(settings),
-		llmApiKey: cfgMnemopiLlmApiKey.get(settings),
+		llmApiKey: resolveKeyReference(cfgMnemopiLlmApiKey.get(settings)),
 		llmModel: cfgMnemopiLlmModel.get(settings),
 	};
 }
@@ -263,9 +266,24 @@ export function extendRecallWithLegacyBanks(
 }
 
 function bankOnlyHasCwd(dbPath: string, cwd: string): boolean {
-	let db: Database | undefined;
 	try {
-		db = new Database(dbPath, { readonly: true });
+		try {
+			return probeBankCwd(dbPath, cwd, true);
+		} catch (error) {
+			if (!(error instanceof Error) || !("code" in error) || error.code !== "SQLITE_CANTOPEN") throw error;
+			// Recreate missing WAL sidecars without ignoring concurrent WAL rows or
+			// creating a database that has disappeared since directory enumeration.
+			return probeBankCwd(dbPath, cwd, false);
+		}
+	} catch (error) {
+		logger.debug("Mnemopi: legacy bank probe failed", { dbPath, error: String(error) });
+		return false;
+	}
+}
+
+function probeBankCwd(dbPath: string, cwd: string, readonly: boolean): boolean {
+	const db = new Database(dbPath, readonly ? { readonly: true } : { readwrite: true, create: false });
+	try {
 		// "Safe" = no row with a different/missing cwd AND at least one matching row. Both probes stop at
 		// the first hit, and CASE skips the matching probe once an unsafe row disqualifies the bank.
 		using statement = db.prepare<{ safe: number }, [string]>(`
@@ -276,15 +294,8 @@ function bankOnlyHasCwd(dbPath: string, cwd: string): boolean {
 		`);
 		const row = statement.get(cwd);
 		return row?.safe === 1;
-	} catch (error) {
-		logger.debug("Mnemopi: legacy bank probe failed", { dbPath, error: String(error) });
-		return false;
 	} finally {
-		try {
-			db?.close();
-		} catch {
-			// nothing to do — read-only handle.
-		}
+		db.close();
 	}
 }
 
@@ -307,4 +318,10 @@ export function truncateApproxTokens(text: string, tokenLimit: number): string {
 	const maxChars = Math.max(0, tokenLimit * 4);
 	if (text.length <= maxChars) return text;
 	return `${text.slice(0, Math.max(0, maxChars - 1)).trimEnd()}…`;
+}
+
+/** Resolve an API key setting that names an environment variable, like `models.yml` `apiKey`; literals pass through. */
+function resolveKeyReference(value: string | undefined): string | undefined {
+	if (!value) return value;
+	return $envExact(value) || value;
 }

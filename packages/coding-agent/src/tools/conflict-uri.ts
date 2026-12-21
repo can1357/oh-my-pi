@@ -4,9 +4,9 @@
  * file line numbers, and splicing replacement content over registered blocks.
  */
 import * as fs from "node:fs/promises";
-import { type ConflictEntry, renderConflictRegion } from "@oh-my-pi/pi-tui/tools/conflict-detect";
-import { PREVIEW_LIMITS } from "@oh-my-pi/pi-tui/render/render-utils";
-import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
+import { type ConflictEntry, renderConflictRegion } from "./conflict-region";
+import { PREVIEW_LIMITS } from "../utils/render-utils";
+import { ToolError } from "./tool-errors";
 import { stripBom } from "../edit/normalize";
 import type { InternalWriteResult } from "../internal-urls/types";
 import { writethroughNoop } from "../lsp/writethrough";
@@ -152,7 +152,8 @@ async function resolveConflict(
 	const splice = spliceConflict(originalText, entry, expanded);
 	const newContent = splice.text;
 
-	await writethroughNoop(absolutePath, bom + newContent, signal);
+	const failure = await commitResolution(absolutePath, bom + originalText, bom + newContent, signal);
+	if (failure) throw new ToolError(`Conflict #${entry.id} was not resolved: ${failure}`);
 	session.bumpFileMutationVersion?.(absolutePath);
 	session.recordFileChange?.({
 		path: absolutePath,
@@ -181,6 +182,27 @@ async function resolveConflict(
 		content: [{ type: "text", text: resultText }],
 		details: { resolvedPath: absolutePath },
 	};
+}
+
+/**
+ * Write a resolution and confirm the disk holds it, so a success report always means the bytes changed. Returns
+ * why the resolution did not land (the content reproduces the marker block, or another writer replaced the file
+ * between this write and its read-back), or `undefined` once it has.
+ */
+async function commitResolution(
+	absolutePath: string,
+	before: string,
+	after: string,
+	signal: AbortSignal | undefined,
+): Promise<string | undefined> {
+	if (after === before) {
+		return "the content reproduces the marker block, so the file would be left unchanged. Write the resolved text (or a token like @ours) without the conflict markers.";
+	}
+	await writethroughNoop(absolutePath, after, signal);
+	if ((await fs.readFile(absolutePath, "utf8")) !== after) {
+		return "the file on disk does not hold the resolution after the write; another write replaced it. Re-read the file to re-register its conflicts.";
+	}
+	return undefined;
 }
 
 /** `<id>: @side`, optionally behind a copied `LINE:` display prefix (`40:#4 = @ours`). */
@@ -395,6 +417,11 @@ async function resolveAllConflicts(
 			try {
 				const expanded = expandContentTokens(contentFor(entry), entry);
 				const splice = spliceConflict(text, entry, expanded);
+				if (splice.text === text) {
+					throw new Error(
+						`conflict #${entry.id}: the content reproduces its marker block, so the file would be left unchanged`,
+					);
+				}
 				text = splice.text;
 				totalEchoTrimmed += splice.trimmedLeading + splice.trimmedTrailing;
 				resolvedEntries.push(entry);
@@ -412,7 +439,11 @@ async function resolveAllConflicts(
 			continue;
 		}
 
-		await writethroughNoop(absolutePath, bom + text, signal);
+		const commitFailure = await commitResolution(absolutePath, bom + original, bom + text, signal);
+		if (commitFailure) {
+			failedFiles.push({ displayPath: sample.displayPath, count: fileEntries.length, error: commitFailure });
+			continue;
+		}
 		session.bumpFileMutationVersion?.(absolutePath);
 		session.recordFileChange?.({ path: absolutePath, tool: "edit", before: bom + original, after: bom + text });
 		for (const entry of resolvedEntries) history.invalidate(entry.id);

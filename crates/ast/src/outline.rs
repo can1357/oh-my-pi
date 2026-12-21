@@ -83,7 +83,8 @@ impl SymbolType {
 		Self::ORDER
 			.iter()
 			.copied()
-			.find(|symbol| symbol.name().to_lowercase() == normalized)
+			// `normalized` is already lowercased and every name is ASCII.
+			.find(|symbol| symbol.name().eq_ignore_ascii_case(&normalized))
 	}
 }
 
@@ -233,7 +234,7 @@ fn last_named_child(node: Node<'_>) -> Option<Node<'_>> {
 	node
 		.named_child_count()
 		.checked_sub(1)
-		.and_then(|index| node.named_child(index))
+		.and_then(|index| node.named_child(index as u32))
 }
 
 fn is_import_kind(kind: &str) -> bool {

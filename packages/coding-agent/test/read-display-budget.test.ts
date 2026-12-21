@@ -2,7 +2,6 @@ import { afterAll, beforeAll, describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { EditTool } from "@oh-my-pi/pi-coding-agent/edit";
 import { createTools, type ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
@@ -15,6 +14,8 @@ import {
 } from "@oh-my-pi/pi-coding-agent/tools/settings";
 import { hashlineFileHash } from "@oh-my-pi/pi-natives";
 import { removeWithRetries } from "@oh-my-pi/pi-utils";
+
+import { fileToolSession, textOutput } from "./helpers/Ucodingagen26";
 
 const WIDE_LINE = "H".repeat(80_000);
 const SMALL_LINES = Array.from({ length: 300 }, (_, i) => (i === 150 ? WIDE_LINE : `r${i + 1}`));
@@ -29,26 +30,10 @@ const STREAMED_WIDE_LINES = new Map([
 ]);
 const BIG_LINES = SMALL_LINES.map((line, i) => STREAMED_WIDE_LINES.get(i) ?? line);
 
-function textOutput(result: AgentToolResult<unknown>): string {
-	return result.content
-		.filter(c => c.type === "text")
-		.map(c => c.text)
-		.join("\n");
-}
-
 function createSession(cwd: string, maxColumns = 768): ToolSession {
 	const settings = Settings.isolated({ "edit.mode": "hashline", "read.summarize.enabled": false });
 	cfgToolsOutputMaxColumns.set(settings, maxColumns);
-	return {
-		cwd,
-		hasUI: false,
-		getSessionFile: () => path.join(cwd, "session.jsonl"),
-		getSessionSpawns: () => "*",
-		getArtifactsDir: () => path.join(cwd, "artifacts"),
-		allocateOutputArtifact: async () => ({ id: "artifact-1", path: path.join(cwd, "artifact-1.log") }),
-		settings,
-		enableLsp: false,
-	};
+	return fileToolSession(cwd, { settings });
 }
 
 async function read(session: ToolSession, target: string): Promise<string> {
@@ -96,6 +81,11 @@ describe("read charges column-cut lines their displayed width", () => {
 			expect(shown.get(299)).toBe("r299");
 			expect(text).toContain("truncated to 768");
 			expect(text).not.toContain("to continue");
+			// The streamed tag must hash the source, not the retained display heads.
+			if (file() === big) {
+				const tag = hashlineFileHash(await Bun.file(big).text());
+				expect(text.split("\n")[0]).toBe(`[big.txt#${tag}]`);
+			}
 		});
 
 		it(`pages through the wide line of ${label}`, async () => {
@@ -123,15 +113,6 @@ describe("read charges column-cut lines their displayed width", () => {
 		expect(shown.get(35)).toBe(`${records[34]!.slice(0, 768)}…`);
 	});
 
-	it("tags a streamed whole-file read with the whole file's hash, not its cut-line heads", async () => {
-		// Past the snapshot cap the collected lines hold only the heads of the cut lines;
-		// the tag hashes the file on disk.
-		const text = await read(createSession(dir), big);
-		expect(rows(text).size).toBe(300);
-		const tag = hashlineFileHash(await Bun.file(big).text());
-		expect(text.split("\n")[0]).toMatch(new RegExp(`^\\[[^\\]]*#${tag}\\]$`));
-	});
-
 	it("still refuses an edit anchored on the cut line", async () => {
 		const session = createSession(dir);
 		const header = (await read(session, small)).split("\n")[0]!;
@@ -156,41 +137,25 @@ describe("read charges column-cut lines their displayed width", () => {
 		expect(text).toContain(":151- to continue");
 	});
 
-	it("shows a first line whose cut display alone exceeds the budget, then pages on", async () => {
-		// Stray bytes decode to 3-byte U+FFFD: the 38.5 KB line shows as ~73 KB under a 30k-column cap.
+	function strayBytes(suffix: string) {
+		// Invalid UTF-8 expands to 3-byte U+FFFD, overflowing the display budget.
+		return Buffer.concat([Buffer.from("z".repeat(8_500)), Buffer.alloc(30_000, 0xff), Buffer.from(suffix)]);
+	}
+
+	it.each([false, true])("displays an oversized first row (has next row: %s)", async hasNext => {
 		const file = path.join(dir, "stray.txt");
-		await fs.writeFile(
-			file,
-			Buffer.concat([Buffer.from("z".repeat(8_500)), Buffer.alloc(30_000, 0xff), Buffer.from("\nnext\n")]),
-		);
+		await Bun.write(file, strayBytes(hasNext ? "\nnext\n" : "\n"));
 		const text = await read(createSession(dir, 30_000), file);
 		expect(rows(text).get(1)).toStartWith("z".repeat(8_500));
 		expect(text).not.toContain("Showing 0");
-		expect(text).toContain("Use :2- to continue");
-	});
-
-	it("ends a sole line whose cut display overflows the budget without a continuation", async () => {
-		const file = path.join(dir, "stray-sole.txt");
-		await fs.writeFile(
-			file,
-			Buffer.concat([Buffer.from("z".repeat(8_500)), Buffer.alloc(30_000, 0xff), Buffer.from("\n")]),
-		);
-		const text = await read(createSession(dir, 30_000), file);
-		expect(rows(text).get(1)).toStartWith("z".repeat(8_500));
-		expect(text).not.toContain("to continue");
+		if (hasNext) expect(text).toContain("Use :2- to continue");
+		else expect(text).not.toContain("to continue");
 	});
 
 	it("says where the budget stopped a range of a streamed multi-range read", async () => {
 		// Line 1's 38.5 KB source fits the range's 50 KB budget but its cut display does not, so range 1-2 ends after it.
 		const file = path.join(dir, "stray-ranges.txt");
-		await fs.writeFile(
-			file,
-			Buffer.concat([
-				Buffer.from("z".repeat(8_500)),
-				Buffer.alloc(30_000, 0xff),
-				Buffer.from(`\ntwo\nthree\nfour\n${HUGE_LAST_LINE}\n`),
-			]),
-		);
+		await Bun.write(file, strayBytes(`\ntwo\nthree\nfour\n${HUGE_LAST_LINE}\n`));
 		const text = await read(createSession(dir, 30_000), `${file}:1-2,4-4`);
 		expect([...rows(text).keys()]).toEqual([1, 4]);
 		expect(text).toContain("[Range 1-2 stopped before line 2 at the 50.0KB read budget. Use :2-2 to continue]");

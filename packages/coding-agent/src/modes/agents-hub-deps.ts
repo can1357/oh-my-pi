@@ -2,8 +2,7 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { Model, ServiceTier } from "@oh-my-pi/pi-ai";
-import type { AgentsHubDeps } from "@oh-my-pi/pi-tui/overlays/agents-hub";
-import { shortenPath } from "@oh-my-pi/pi-tui/render/render-utils";
+import { shortenPath } from "../utils/render-utils";
 import { isEnoent, prompt } from "@oh-my-pi/pi-utils";
 import { YAML } from "bun";
 import type { EffectiveExtensionRoots } from "../capability/types";
@@ -24,7 +23,6 @@ import { refreshAgentDiscovery } from "../task";
 import { discoverAgents } from "../task/discovery";
 import { resolveAgentPrewalkDefault } from "../task/prewalk";
 import { createModelBrowserSource } from "./model-browser-source";
-
 import {
 	cfgTaskAgentAdvisor,
 	cfgTaskAgentModelOverrides,
@@ -32,6 +30,7 @@ import {
 	cfgTaskDisabledAgents,
 	cfgTaskPrewalk,
 } from "../task/settings";
+import type { AgentsHubDeps } from "../ui/overlays/pickers/agents-hub";
 
 function extractAssistantText(messages: AgentMessage[]): string | null {
 	for (let i = messages.length - 1; i >= 0; i--) {
@@ -133,7 +132,7 @@ export function createAgentsHubDeps(
 			cfgTaskAgentModelOverrides.clearOverride(settings);
 			const persisted = cfgTaskAgentModelOverrides.get(settings);
 			const sessionPicks = Object.entries(active).filter(
-				([agent, pick]) => agent !== name && JSON.stringify(pick) !== JSON.stringify(persisted[agent]),
+				([agent, pick]) => agent !== name && !Bun.deepEquals(pick, persisted[agent]),
 			);
 			if (sessionPicks.length > 0) {
 				cfgTaskAgentModelOverrides.override(settings, { ...persisted, ...Object.fromEntries(sessionPicks) });

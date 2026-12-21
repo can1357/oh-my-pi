@@ -12,7 +12,7 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { isRecord, logger, Snowflake } from "@oh-my-pi/pi-utils";
 import type { ChildExit, ChildSpawn, ManagedChild, ManagedChildState } from "../../daemon/module";
-import { createMCPJsonRpcError, MCPTransportError, normalizeMCPTransportError } from "../errors";
+import { createMCPJsonRpcError, type MCPTransportKind, MCPTransportError, normalizeMCPTransportError } from "../errors";
 import { routeProgressNotification, withProgressToken } from "../progress";
 import type { JsonRpcError, MCPRequestOptions, MCPTransport } from "../types";
 import { toJsonRpcError } from "../types";
@@ -215,6 +215,51 @@ export function jsonRpcErrorOf(value: unknown): JsonRpcError | undefined {
 	return { code: value.code, message: value.message, data: value.data };
 }
 
+/**
+ * Settles a pending request with a JSON-RPC response: its `result`, or a rejection carrying the
+ * server's error (a decode error when the error member is malformed).
+ */
+export function settleJsonRpcResponse(
+	pending: { resolve(value: unknown): void; reject(error: Error): void },
+	message: Record<string, unknown>,
+	transport: MCPTransportKind,
+): void {
+	if (message.error === undefined) {
+		pending.resolve(message.result);
+		return;
+	}
+	const error = jsonRpcErrorOf(message.error);
+	pending.reject(
+		error
+			? createMCPJsonRpcError(transport, error)
+			: new MCPTransportError({
+					transport,
+					stage: "decode",
+					failure: "malformed_response",
+					message: "Malformed JSON-RPC error response",
+					retryable: false,
+				}),
+	);
+}
+
+/**
+ * The JSON-RPC response to a server-to-client request: `onRequest`'s result (`{}` when it returns
+ * nothing), or its thrown error; a missing handler answers "Method not found".
+ */
+export async function answerServerRequest(
+	onRequest: ((method: string, params: unknown) => Promise<unknown>) | undefined,
+	id: string | number,
+	method: string,
+	params: unknown,
+): Promise<Record<string, unknown>> {
+	try {
+		if (!onRequest) throw Object.assign(new Error("Method not found"), { code: -32601 });
+		return { jsonrpc: "2.0", id, result: (await onRequest(method, params)) ?? {} };
+	} catch (error) {
+		return { jsonrpc: "2.0", id, error: toJsonRpcError(error) };
+	}
+}
+
 /** What {@link StdioUpstream.adopt} needs besides the child to continue a stream across a daemon re-exec. */
 export interface StdioUpstreamState {
 	/** Stdout text received after the last complete line. */
@@ -390,23 +435,7 @@ export class StdioUpstream implements MCPTransport {
 		}
 		if (id === undefined) return;
 		const pending = this.#pending.get(id);
-		if (!pending) return;
-		if (message.error === undefined) {
-			pending.resolve(message.result);
-			return;
-		}
-		const error = jsonRpcErrorOf(message.error);
-		pending.reject(
-			error
-				? createMCPJsonRpcError("stdio", error)
-				: new MCPTransportError({
-						transport: "stdio",
-						stage: "decode",
-						failure: "malformed_response",
-						message: "Malformed JSON-RPC error response",
-						retryable: false,
-					}),
-		);
+		if (pending) settleJsonRpcResponse(pending, message, "stdio");
 	}
 
 	/**
@@ -420,12 +449,7 @@ export class StdioUpstream implements MCPTransport {
 			logger.debug("Ignored a server request on a modern MCP upstream", { method, command: this.#spec.command });
 			return;
 		}
-		let response: Record<string, unknown>;
-		try {
-			response = { jsonrpc: "2.0", id, result: (await onRequest(method, params)) ?? {} };
-		} catch (error) {
-			response = { jsonrpc: "2.0", id, error: toJsonRpcError(error) };
-		}
+		const response = await answerServerRequest(onRequest, id, method, params);
 		// A dead child has no use for the response.
 		if (this.#connected) this.#child?.write(encodeJsonLine(response));
 	}

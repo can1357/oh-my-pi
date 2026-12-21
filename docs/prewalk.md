@@ -19,7 +19,7 @@ prewalk:
    enabled: true
 ```
 
-`prewalk.into` (default `@smol`) sets the handoff target, and `prewalk.from` (default `@default`) sets the planning model `/prewalk restart` returns to. Both take a model pattern or role. For example, to plan on a slower model and hand off to your default model:
+`prewalk.into` (default `@smol`) sets the handoff target, and `prewalk.from` (default `@default`) sets the planning model: `/prewalk restart` returns to it, and auto-prewalk's `escalate` mode plans on it. Both take a model pattern or role. For example, to plan on a slower model and hand off to your default model:
 
 ```yaml
 prewalk:
@@ -55,11 +55,11 @@ A model or thinking-level selection made while the handoff is still switching wi
 
 ## Handoff trigger
 
-An armed prewalk injects a planning nudge. When the `todo` tool is active, any successful `todo` call—including the read-only `view` operation—opens the handoff gate. Without an active `todo` tool, the gate is already open.
+An armed prewalk injects a planning nudge after the first completed assistant turn, never into the task's first request, so the planning model can look at the code before it is asked for a plan. That nudge asks for a todo list, so prewalk adds the `todo` tool even when `todo.enabled` is `false`; it keeps it for the rest of the session, so the target can work through the list, until `/new`. Any successful `todo` call, including the read-only `view` operation, opens the handoff gate. A session limited to an exact tool list without `todo` has no gate.
 
 OMP switches at the completed assistant-turn boundary containing the first eligible `edit` or `write` result, after persisting that turn's assistant message and tool results. Unlike the todo gate, the edit/write trigger does not require a successful result.
 
-Calls to other tools do not trigger the handoff. Neither do `write` calls that change no files: messages to `agent://` peers, replies, and `proc://` stdin, mode, or kill writes. An `xd://` device request routed through `write` counts only when the device operation is classified as a workspace write; read-only requests such as LSP navigation, and execution-tier requests such as a test runner or remote command, do not, just as calling `bash` directly does not.
+Calls to other tools do not trigger the handoff. Neither do `write` calls that change no files: messages to `agent://` peers, replies, and `proc://` stdin, mode, or kill writes. A `bash` call that ran tool commands counts only when its dispatch records classify the run as a workspace write; a read-only dispatch such as LSP navigation or a `<tool> --help` lookup does not arm the handoff, and neither does an execution-tier dispatch such as a test runner or remote command.
 
 The switch is one-shot: after the handoff, prewalk disarms itself, removes the planning nudge, and steers the target with an implementation checklist. It changes the session's active model and optional thinking level without rewriting model-role assignments. A same-model handoff can still change thinking; when the model and effective thinking configuration already match, prewalk disarms without switching.
 
@@ -89,7 +89,7 @@ If prewalk is already armed, `/prewalk` leaves the existing target in place. `/p
 
 ## Auto-prewalk
 
-`prewalk.enabled` and `/prewalk` unconditionally arm a one-shot handoff. Auto-prewalk asks OMP's native judge, per task, whether prewalk is worthwhile, and arms the same handoff from the active model when it is. It is a prewalk-suitability check, not a difficulty rating or a general model router: it never picks a different planning model.
+`prewalk.enabled` and `/prewalk` unconditionally arm a one-shot handoff. Auto-prewalk asks OMP's native judge, per task, whether prewalk is worthwhile, and arms the same handoff from the active model when it is. It is a prewalk-suitability check, not a difficulty rating or a general model router: under `on` it never picks a different planning model, and under `escalate` the only other model it plans on is the one `prewalk.from` names.
 
 ```yaml
 prewalk:
@@ -105,8 +105,22 @@ prewalk:
 | `off` (default) | No classification. An earlier automatic handoff is still returned from at the next task.                                                                                                             |
 | `suggest`       | Classifies each new task and reports the decision only. Never arms prewalk; an earlier automatic handoff is still returned from at the next task.                                                    |
 | `on`            | Classifies each new task. When the judge is confident the task fits and the target resolves with a usable credential, arms a handoff from the active model to the target; otherwise nothing changes. |
+| `escalate`      | Like `on`, but a task the judge is confident about first moves to `prewalk.from` to plan, then hands off from it. When `prewalk.from` already is the active model and thinking level, this is `on`, except that `@initial` then has nothing to hand back to. |
 
-Run `suggest` for a while to see how it judges your prompts, then set `auto: on`. To plan on a stronger model, make it your active (`@default`) model; auto-prewalk hands off from whatever you are on.
+Run `suggest` for a while to see how it judges your prompts, then set `auto: on`. To plan on a stronger model, either make it your active (`@default`) model, or set it as `prewalk.from` and use `escalate`. The planning model does not have to be stronger; `escalate` plans on whatever `prewalk.from` names.
+
+### Plan on another model
+
+```yaml
+prewalk:
+   auto: escalate
+   from: "anthropic/claude-opus-4-5"
+   autoTarget: "@initial"
+```
+
+Under `escalate`, the judge runs on the model the task starts on. When it is confident, OMP switches to `prewalk.from` before the rest of setup, so memory recall, hooks, attachments, and auto thinking all run on the planner, and the switch shows as a model change in the session. The handoff then goes from the planner to `prewalk.autoTarget`. With `autoTarget: "@initial"`, it hands back to the model and thinking level the task started on; when the planner is the same model at a different thinking level, these moves only change the thinking level, which keeps the provider session. `@initial` needs a task `escalate` moved: under `on` it warns once and hands off to `@smol` instead, a task that stayed where it started (see below) is already there and is not armed, and subagents always use `@smol` for it.
+
+Only a task `escalate` can move waits for the judge before setup starts, so then the judge is capped at `prewalk.escalateTimeoutMs` (default 1000, in milliseconds) instead of 4 seconds, and the planner's metadata and credential load while it runs. Raise it for a judge that routinely answers in more than a second, such as one reached through a gateway; every task `escalate` can move then waits up to that long before setup. It caps the whole judgment, not each candidate: while a `retry.fallbackChains.judge` entry remains after a native judge, [`judgment.attemptTimeoutMs`](./settings.md) (default 3000) still cuts that judge off, so a budget above 3 seconds needs both raised. A model or thinking-level selection made while the judge runs keeps the task where you put it. When `prewalk.from` already is the active model and thinking level, or cannot be resolved, nothing waits and the judge keeps its usual budget, as under `on`. An unusable `prewalk.from` (unresolvable, or without a credential) warns once and leaves the task on the active model; it is then handled as under `on`, except that `@initial` has nothing to hand back to. `suggest` adds the planner `escalate` would move to, for example `Auto-prewalk: prewalk 0.84; escalate would plan on anthropic/claude-opus-4-5`.
 
 `prewalk.enabled` keeps its meaning: unconditional prewalk, independent of `prewalk.auto`.
 
@@ -135,11 +149,11 @@ Auto-prewalk: direct (prewalk 0.06)
 Auto-prewalk: prewalk 0.55 (below threshold)
 ```
 
-Under `on`, a confident decision shows the usual `Prewalk: armed for …` notice; other decisions are only logged. The plan nudge travels with the task's first request, and the existing handoff does the switching, with its todo gate and first `edit`/`write` trigger unchanged. Like a configured prewalk, an armed task skips the `todo.eager` reminder, since the plan nudge owns todo creation.
+Under `on`, a confident decision shows the usual `Prewalk: armed for …` notice; other decisions are only logged. The plan nudge follows the task's first completed turn, and the existing handoff does the switching, with its todo gate and first `edit`/`write` trigger unchanged. Like a configured prewalk, an armed task skips the `todo.eager` reminder, since the plan nudge owns todo creation.
 
 ### One task at a time
 
-An automatic handoff belongs to the task that armed it. When the next task starts, OMP returns to the model and thinking level that task planned on, then judges the new task, so a `primary` task is never left on the handoff target. `/new` does the same. This return happens whatever `prewalk.auto` is set to by then, including after `/prewalk off`. An auto arm that its task never used is dropped at the next task, which is judged on its own.
+An automatic handoff belongs to the task that armed it. When the next task starts, OMP returns to the model and thinking level that task started on (before an `escalate` switch to the planner, if it made one), then judges the new task, so a `primary` task is never left on the handoff target. `/new` does the same. This return happens whatever `prewalk.auto` is set to by then, including after `/prewalk off`. An auto arm that its task never used is dropped at the next task, which is judged on its own. An Esc while the task is still on the planner leaves the session there, and the next task returns to where the interrupted one started.
 
 An explicit model or thinking-level selection after the handoff takes ownership: the session stays where you put it. Such a selection also cancels a pending auto arm before it switches; this includes the switches plan mode makes on entry and exit, model presets, and extension or ACP selections. Pending arms made by `/prewalk`, `--prewalk`, or `prewalk.enabled` stay armed, and their handoffs are never restored by auto-prewalk.
 
@@ -159,7 +173,7 @@ A pending prewalk from `/prewalk`, `prewalk.enabled`, or `--prewalk` is never re
 
 ### Failure behavior
 
-Auto-prewalk is an optimization and fails open. A missing native judge, a judge error or malformed answer, the 4-second timeout, an abort, or a prompt superseded while the judge ran all leave the task exactly as it would be without auto-prewalk. Answers with invalid probabilities, an inconsistent winning route, or invalid confidence are rejected. Judge failures are logged rather than shown; an unusable target reports an `Auto-prewalk not armed: target …` warning. Judgments are journaled as model usage under the purpose `auto-prewalk`.
+Auto-prewalk is an optimization and fails open. A missing native judge, a judge error or malformed answer, the timeout (4 seconds, or `prewalk.escalateTimeoutMs` for a task `escalate` can move), an abort, or a prompt superseded while the judge ran all leave the task exactly as it would be without auto-prewalk. Answers with invalid probabilities, an inconsistent winning route, or invalid confidence are rejected. Judge failures, and how long each judgment took, are logged rather than shown; an unusable target reports an `Auto-prewalk not armed: target …` warning. Judgments are journaled as model usage under the purpose `auto-prewalk`.
 
 ## Subagent prewalk
 

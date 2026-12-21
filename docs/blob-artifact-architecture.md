@@ -81,7 +81,7 @@ Spills are ordinary `local://` files: writable, listed, and completed like any o
 
 ### Agent output IDs (`agent://`)
 
-`AgentOutputManager` allocates IDs from the requested name, used verbatim the first time and suffixed (`-2`, `-3`, …) only when repeated. Nested outputs use a dot-qualified parent prefix (for example `Parent.Child`). Initialization scans both `.md` outputs and `.jsonl` child-session files so resume cannot clobber either; the advisor transcript stem and pinned-HUD toggle sentinel are reserved.
+`AgentOutputManager` allocates IDs from the requested name, cleaned to `A-Za-z0-9_-` (a name that cleans to nothing gets a generated one), used as is the first time and suffixed (`-2`, `-3`, …) only when repeated; repeats are found without regard to letter case. Nested outputs use a dot-qualified parent prefix (for example `Parent.Child`). Initialization scans both `.md` outputs and `.jsonl` child-session files so resume cannot clobber either; a nested manager scans the folder of its parent's children (the parent's session file without `.jsonl`). The advisor transcript stem and pinned-HUD toggle sentinel are reserved, and for an ID without a parent prefix so is each fixed entry of the session folder (`local`, `btw-history`, `annotation-drafts`, `blobs`, `changes`, `mcp`, `url-search`, listed in `session/artifacts-dir-entries.ts`). An ID without a parent prefix also never takes a Windows device name such as `CON` or `NUL`, in any letter case (`isWindowsReservedBasename` in `@oh-my-pi/pi-utils`); such a request gets a numbered ID such as `CON-2`.
 
 ## Persistence dataflow
 
@@ -91,7 +91,7 @@ Before a session entry is written — incremental append (`#appendToSessionFile`
 
 Key behaviors:
 
-1. **Large string truncation**: ordinary strings exceeding 500,000 characters are cut and suffixed with `"[Session persistence truncated large content]"`. Signed blocks, signature fields, redacted/encrypted reasoning, Anthropic server-tool history, and Anthropic compaction carriers are preserved verbatim for valid provider replay.
+1. **Large string truncation**: ordinary strings exceeding 500,000 characters are cut and suffixed with `"[Session persistence truncated large content]"`. Signed blocks, signature fields, redacted/encrypted reasoning, Anthropic server-tool history, Anthropic compaction carriers, and OpenAI remote-compaction items under `preserveData.openaiRemoteCompaction` are preserved verbatim for valid provider replay. The OpenAI exemption covers `compactionItem` and `replacementHistory` items of type `compaction` or `compaction_summary` with non-empty `encrypted_content`, not ordinary compaction summaries or tool-result objects with the same shape.
 2. **Duplicate/transient field stripping**: `jsonlEvents` is removed. OpenAI Responses thinking signatures already covered by the native provider payload are omitted from the persisted copy, as is MCP `structuredContent` whose rendered output was spilled to an artifact. In-memory entries remain intact.
 3. **Image externalization to blobs**:
    - image blocks in `content`, image payloads in `images[]`, snapcompact `frames[]`, and `image_generation_call.result` are externalized when not already blob refs and base64 length is at least threshold (`BLOB_EXTERNALIZE_THRESHOLD = 1024`),
@@ -176,7 +176,8 @@ Handled by `AgentProtocolHandler` over registered active session artifact direct
 - `agent://<id>` returns markdown text; nested subagent outputs use the dotted id (`agent://Parent.Child` reads `Parent.Child.md`)
 - resolution refreshes persisted agent-roster references when a calling session file is available and searches that root session's artifact directory before process-global registry directories
 - `write agent://<id>` sends a peer message when IRC is available; `agent://all` is a write-only broadcast for the main agent (refused from subagents), not an output file
-- a slash path is always JSON extraction: `agent://<id>/<key>/<index>/…` walks object keys and array indexes (`agent://Parent.Child/reports/0/data`)
+- `write agent://<id>/model` selects the configured model of a permitted task agent kind, including user-tagged kinds such as `m1`. Add an optional effort suffix (`task:high`). `write agent://<id>/effort` changes only the current model's effort (`high`, `auto`, etc.). Both act only on the calling agent or one of its live direct children in the same instance. They report the applied selection, clamp unsupported effort to a viable level, and do not change user defaults.
+- a slash path on a read is JSON extraction: `agent://<id>/<key>/<index>/…` walks object keys and array indexes (`agent://Parent.Child/reports/0/data`)
 - extraction reads the `<id>.json` sidecar when present, else parses `<id>.md`; it requires valid JSON and returns `application/json` (a string leaf is returned as `text/markdown` prose)
 - an id with no `<id>.md` yet that is registered in the agent registry (the registry `write agent://<id>` delivers to) resolves to a progress document instead of an error: the agent's status, every accepted `yield` payload so far (non-terminal sections included), and its latest assistant text, read from the live session or else its retained session file. Once `<id>.md` exists it wins. JSON-path extraction on such an id throws `Output <id> is not published yet`
 
@@ -252,7 +253,7 @@ The two systems intersect only indirectly: both reduce session JSONL bloat, but 
 - [`src/session/blob-store.ts`](../packages/coding-agent/src/session/blob-store.ts) — blob reference format, hashing, put/get, externalize/resolve helpers.
 - [`src/session/artifacts.ts`](../packages/coding-agent/src/session/artifacts.ts) — spill storage at the `local://` root and numeric spill ID/path allocation.
 - [`src/internal-urls/local-root.ts`](../packages/coding-agent/src/internal-urls/local-root.ts) — where the session's `local://` root (and so its spills) lives.
-- [`packages/tui/src/tools/streaming-output.ts`](../packages/tui/src/tools/streaming-output.ts) — `OutputSink` truncation/spill-to-file behavior and summary metadata.
+- [`packages/coding-agent/src/tools/streaming-output.ts`](../packages/coding-agent/src/tools/streaming-output.ts) — `OutputSink` truncation/spill-to-file behavior and summary metadata.
 - [`src/session/session-manager.ts`](../packages/coding-agent/src/session/session-manager.ts) — `BlobStore`/`ArtifactManager` construction, persistence-transform and blob-rehydration call sites, session fork/move interactions.
 - [`src/session/session-persistence.ts`](../packages/coding-agent/src/session/session-persistence.ts) — `prepareEntryForPersistence()`: large-string truncation, transient-field stripping, and synchronous image-blob externalization.
 - [`src/session/session-loader.ts`](../packages/coding-agent/src/session/session-loader.ts) — `resolveBlobRefsInEntries()`: blob-ref rehydration to base64 / data URLs on load.

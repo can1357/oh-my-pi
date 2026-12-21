@@ -8,8 +8,8 @@ Classify the git diff into conventional commit format. Ground every choice in di
 ## 1. Scope
 
 Apply only when one component clearly dominates the semantic change or roughly 60%+ of line changes:
-- 150 lines in src/api/, 30 in src/lib.rs -> `api`
-- 50 lines in src/api/, 50 in src/types/ -> (none)
+- 150 lines in src/api/, 30 in src/lib.rs → `api`
+- 50 lines in src/api/, 50 in src/types/ → (none)
 
 Cross-cutting, evenly split, project-wide, or vague best scope → no scope.
 
@@ -73,16 +73,16 @@ Fixes: #123, #456
 </output_format>
 
 <!-- USER -->
-{{#if project_context}}
+{% if project_context %}
 <project_context>
 {{ project_context }}
 </project_context>
-{{/if}}
-{{#if types_description}}
+{% endif %}
+{% if types_description %}
 <commit_types>
 {{ types_description }}
 </commit_types>
-{{/if}}
+{% endif %}
 
 <diff_statistics>
 {{ stat }}
@@ -91,16 +91,16 @@ Fixes: #123, #456
 <scope_candidates>
 {{ scope_candidates }}
 </scope_candidates>
-{{#if common_scopes}}
+{% if common_scopes %}
 <common_scopes>
 {{ common_scopes }}
 </common_scopes>
-{{/if}}
-{{#if recent_commits}}
+{% endif %}
+{% if recent_commits %}
 <style_patterns>
 {{ recent_commits }}
 </style_patterns>
-{{/if}}
+{% endif %}
 
 <diff>
 {{ diff }}

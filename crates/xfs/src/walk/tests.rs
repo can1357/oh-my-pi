@@ -281,6 +281,47 @@ async fn ancestor_rules_covering_the_root_are_dropped() {
 	assert!(paths(repo.path(), &opts).await.is_empty());
 }
 
+/// A linked worktree's `.git` file names its git dir, whose `commondir`
+/// names the repository's: that `info/exclude` applies as it does in the
+/// main worktree. A submodule's git dir has no `commondir`; its own exclude
+/// file applies. Both hold for a walk rooted at the worktree and below it,
+/// and for the tree walker with and without read-ahead.
+#[tokio::test(flavor = "multi_thread")]
+async fn linked_worktrees_and_submodules_honour_their_git_dirs_exclude() {
+	let tmp = make_tree("linked", &[
+		"main/.git/info/exclude=/sub/excluded.md\n",
+		"main/.git/worktrees/wt/commondir=../..\n",
+		"main/.git/modules/m/info/exclude=dropped.txt\n",
+		"main/sub/excluded.md",
+		"main/sub/kept.md",
+		"main/m/.git=gitdir: ../.git/modules/m\n",
+		"main/m/dropped.txt",
+		"main/m/kept.txt",
+		"wt/sub/excluded.md",
+		"wt/sub/kept.md",
+	]);
+	let git_dir = tmp.path().join("main/.git/worktrees/wt");
+	std::fs::write(tmp.path().join("wt/.git"), format!("gitdir: {}\r\n", git_dir.display()))
+		.expect("write .git file");
+	let opts = Options { gitignore: true, ..Default::default() };
+	let tree = TreeOptions { gitignore: true, hidden: false, skip_git: true, ..Default::default() };
+	let cases = [
+		("main", vec!["m", "m/kept.txt", "sub", "sub/kept.md"]),
+		("wt", vec!["sub", "sub/kept.md"]),
+		("wt/sub", vec!["kept.md"]),
+		("main/m", vec!["kept.txt"]),
+	];
+	for (root, want) in cases {
+		let root = tmp.path().join(root);
+		let want = sorted(want);
+		assert_eq!(paths(&root, &opts).await, want, "{}", root.display());
+		for workers in [1, 4] {
+			let tree = TreeOptions { workers: Some(workers), ..tree.clone() };
+			assert_eq!(tree_paths(&root, &tree).await, want, "{} tree", root.display());
+		}
+	}
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn sorted_collect_matches_full_path_order() {
 	let tmp = make_tree("order", &["a/x", "a-b", "a.c", "B", "_", "a/y/z", "a0", "é"]);
@@ -313,6 +354,158 @@ async fn wide_trees_agree_on_every_worker_count() {
 		let opts = Options { workers: Some(workers), ..Default::default() };
 		assert_eq!(paths(tmp.path(), &opts).await, baseline, "workers={workers}");
 	}
+}
+
+/// Every walk ends, also when a waiting worker's wakeup is lost: flume
+/// 0.12's `recv_async` misses a message sent while it re-registers after
+/// another worker took the message it was woken for (zesterer/flume#177).
+/// Ending the walk with one stop message per worker left such a worker
+/// waiting forever, and its walk with it. The machine's CPU count caps the
+/// walk's workers and the runtime's threads, and with them the test's power:
+/// against the old stop it hung on 8 and 16 CPUs, and was not seen in 5 runs
+/// on 4. `stopping_a_walk_closes_its_job_queue` checks the same fix on any
+/// number of CPUs.
+#[tokio::test(flavor = "multi_thread")]
+async fn walks_end_when_a_waiting_worker_misses_a_wakeup() {
+	let tmp = make_tree("ends", &["a.txt", "d1/x", "d2/y", "d3/z", "d4/w", "d5/v/u"]);
+	let fs = Fs::native();
+	let opts = Options { workers: Some(8), ..Default::default() };
+	let (mut complete, mut root_failed, mut dir_failed) = (0, 0, 0);
+	for round in 0..20_000 {
+		let walked = drain(&fs, tmp.path(), &opts, |_, _, out: &mut Vec<()>| {
+			out.push(());
+			Action::Continue
+		});
+		let walked = tokio::time::timeout(Duration::from_secs(30), walked)
+			.await
+			.unwrap_or_else(|_| panic!("walk {round} did not end"));
+		// A walk that cannot open its root or a directory, as past the
+		// open-file limit while other tests in the process hold files, has
+		// still ended: it is counted and skipped.
+		let Ok((visited, errors)) = walked else {
+			root_failed += 1;
+			continue;
+		};
+		if !errors.is_empty() {
+			dir_failed += 1;
+			continue;
+		}
+		assert_eq!(visited.len(), 12, "walk {round}");
+		complete += 1;
+	}
+	// The 30 s limit catches the hang on every walk that runs; the floor
+	// fails a run in which more than 1,000 of the 20,000 walks could not open
+	// their root or a directory.
+	assert!(
+		complete >= 19_000,
+		"{complete} of 20,000 walks complete, fewer than 19,000; {root_failed} could not open the \
+		 root and {dir_failed} could not open a directory"
+	);
+}
+
+/// A visitor panic ends the walk on every worker: the panicking job never
+/// counts itself done, so only the queue's close (`Owned`'s drop) ends the
+/// other workers' waits.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_panicking_visitor_ends_the_walk_on_every_worker() {
+	let paths: Vec<String> = (0..24)
+		.flat_map(|d| (0..4).map(move |s| format!("mem://visitor-panics/dir/d{d:02}/s{s}/f")))
+		.collect();
+	let files: Vec<(&str, &str)> = paths.iter().map(|path| (path.as_str(), "")).collect();
+	let (_mem, blocking) = MemFs::with_files(&files);
+	let fs = Fs::Provider(blocking);
+	let opts = Options { workers: Some(8), ..Default::default() };
+	let run = tokio::spawn(async move {
+		drain(&fs, Path::new("mem://visitor-panics/dir"), &opts, |_, entry, out: &mut Vec<()>| {
+			assert_ne!(entry.path, b"d11/s2", "visitor boom");
+			out.push(());
+			Action::Continue
+		})
+		.await
+	});
+	let joined = tokio::time::timeout(Duration::from_secs(30), run)
+		.await
+		.expect("the walk did not end after a visitor panic");
+	let error = joined.expect_err("the visitor panic did not resume in the consumer");
+	assert!(error.is_panic(), "the walk task ended without the visitor's panic: {error:?}");
+}
+
+/// Stopping a walk closes its job queue, so every worker still waiting on it
+/// leaves, also one whose wakeup flume lost: flume 0.12's `recv_async` checks
+/// again for a closed queue after it re-registers to wait (`src/async.rs`,
+/// lines 432-446). One stop message per worker left the queue open, and such
+/// a worker waiting forever. Unlike the stress test, this needs no lost
+/// wakeup, so it fails against the old stop on any number of CPUs.
+#[tokio::test(flavor = "multi_thread")]
+async fn stopping_a_walk_closes_its_job_queue() {
+	let (_mem, blocking) = MemFs::with_files(&[
+		("mem://stop-closes/dir/a.txt", ""),
+		("mem://stop-closes/dir/sub/b.txt", ""),
+	]);
+	let fs = Fs::Provider(blocking);
+	let keep = parallel::CollectSink::new(|_: &mut Worker<'_>, _: &mut Entry<'_>| Action::Continue);
+	let started = parallel::start(
+		&fs,
+		Path::new("mem://stop-closes/dir"),
+		&Options::default(),
+		keep,
+		false,
+		None,
+		None,
+	)
+	.await
+	.expect("walk");
+	tokio::time::timeout(Duration::from_secs(30), started.finished())
+		.await
+		.expect("the walk ends");
+	assert!(
+		started.queue_closed(),
+		"the job queue was still open after the walk stopped; an open queue leaves a worker still \
+		 waiting on it waiting forever"
+	);
+}
+
+/// A walk dropped before its seed worker's first poll frees no path another
+/// worker is reading. The seed's arena holds the root's children, which the
+/// queued jobs name; when the seed's scratch went with its never-polled task,
+/// a worker listing one of those jobs read freed memory.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_walk_dropped_before_its_seed_runs_keeps_job_paths_alive() {
+	let fs = Fs::native();
+	let opts = Options { workers: Some(2), ..Default::default() };
+	// With one worker there is only the seed, and no other worker to read.
+	if opts.parallelism(&fs) < 2 {
+		return;
+	}
+	let tmp = make_tree("seed-held", &["seed-held-probe/x", "other/y"]);
+	let seed_dropped = parallel::seam::hold_seed(tmp.path());
+	let (paused, reached) = tokio::sync::oneshot::channel();
+	let (verdict, checked) = tokio::sync::oneshot::channel();
+	parallel::seam::before_listing("seed-held-probe", move |rel| {
+		let chunk = arena::seam::chunk_of(rel).expect("a job's path lives in an arena chunk");
+		let _ = paused.send(());
+		// Disconnects once the dropped walk's seed task is gone.
+		let _ = seed_dropped.recv();
+		let _ = verdict.send(arena::seam::is_live(chunk));
+	});
+	// Items for the root's entries make the seed settle the root, so every
+	// subdirectory job goes to the queue, for the other worker.
+	let walked = walk(&fs, tmp.path(), &opts, |_, _, out: &mut Vec<()>| {
+		out.push(());
+		Action::Continue
+	})
+	.await
+	.expect("walk");
+	tokio::time::timeout(Duration::from_secs(30), reached)
+		.await
+		.expect("a worker lists the probe directory")
+		.expect("the probe pauses");
+	drop(walked);
+	let live = tokio::time::timeout(Duration::from_secs(30), checked)
+		.await
+		.expect("the seed task is dropped")
+		.expect("the probe reports");
+	assert!(live, "a worker's job path was freed with the seed worker's task");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -370,6 +563,32 @@ async fn collect_filter_rewrites_kept_entries() {
 			.all(|entry| entry.size == Some(42) && entry.file_type == FileType::Symlink)
 	);
 	assert_eq!(got.len(), 2);
+}
+
+/// A collect holds memory for the entries it keeps, not for every entry it
+/// walks past (#21050).
+#[tokio::test(flavor = "multi_thread")]
+async fn collect_holds_no_path_the_filter_rejects() {
+	// Rejected paths that would fill two arena chunks if held.
+	let filler = "x".repeat(200);
+	let names: Vec<String> = (0..2 * arena::CHUNK / filler.len())
+		.map(|n| format!("d/{n}{filler}"))
+		.collect();
+	let mut specs: Vec<&str> = names.iter().map(String::as_str).collect();
+	specs.push("d/needle");
+	let tmp = make_tree("rejected-paths", &specs);
+	let got = collect(&Fs::native(), tmp.path(), &Options::default(), true, |_, entry| {
+		if entry.path.ends_with(b"needle") {
+			Action::Continue
+		} else {
+			Action::Skip
+		}
+	})
+	.await
+	.expect("collect");
+	assert_eq!(got.iter().map(|entry| lossy(&entry)).collect::<Vec<_>>(), ["d/needle"]);
+	let most = got._arenas.iter().map(arena::seam::chunks).max();
+	assert!(most <= Some(1), "an arena holds {most:?} chunks: rejected paths were kept");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -771,6 +990,28 @@ async fn cache_follows_tree_changes() {
 	}
 }
 
+/// A linked worktree's exclude file lives in the shared git dir, outside the
+/// cached directory; creating it must still invalidate the cached root.
+#[tokio::test(flavor = "multi_thread")]
+async fn cache_revalidates_a_linked_worktrees_exclude() {
+	let tmp = make_tree("cache-linked", &[
+		"main/.git/info/",
+		"main/.git/worktrees/wt/commondir=../..\n",
+		"wt/a.txt",
+		"wt/b.txt",
+	]);
+	let git_dir = tmp.path().join("main/.git/worktrees/wt");
+	std::fs::write(tmp.path().join("wt/.git"), format!("gitdir: {}\n", git_dir.display()))
+		.expect("write .git file");
+	let root = tmp.path().join("wt");
+	let cache = leaked_cache(1 << 20);
+	let opts = Options { gitignore: true, ..Default::default() };
+	settle();
+	cached_matches_fresh(&root, cache, &opts).await;
+	std::fs::write(tmp.path().join("main/.git/info/exclude"), "a.txt\n").expect("write exclude");
+	assert_eq!(cached_matches_fresh(&root, cache, &opts).await, ["b.txt"]);
+}
+
 /// A change in the same timestamp tick as a listing leaves the directory's
 /// stamp unchanged, so a just-modified directory must not be served from
 /// the cache.
@@ -968,6 +1209,49 @@ async fn ordered_walk_streams_the_sorted_collection() {
 	drop(walk);
 }
 
+/// An ordered walk's consumer gets entries while the walk still has
+/// directories to list, even when they share one worker thread: native
+/// listings never suspend, so a walker that never yields would hold the
+/// thread until the walk ended and `fd | head` waited for the whole tree
+/// (#21050).
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn ordered_walk_streams_while_listing_on_one_thread() {
+	// `a` is queued with `b`, ahead of `b`'s 1000 subdirectories, whatever
+	// order the filesystem lists them in.
+	let specs: Vec<String> = std::iter::once("a/f".to_owned())
+		.chain((0..1000).map(|i| format!("b/{i:04}/f")))
+		.collect();
+	let specs: Vec<&str> = specs.iter().map(String::as_str).collect();
+	let tmp = make_tree("ordered-one-thread", &specs);
+	let visited = Arc::new(AtomicUsize::new(0));
+	let counter = Arc::clone(&visited);
+	let opts = Options { workers: Some(1), ..Options::default() };
+	let root = tmp.path().to_path_buf();
+	// Spawned, so the consumer runs on the runtime's one worker thread.
+	let at_first = tokio::spawn(async move {
+		// Files only (`fd -t f`): the first match needs a worker to list `a`.
+		let filter = move |_: &mut Worker<'_>, entry: &mut Entry<'_>| {
+			counter.fetch_add(1, Ordering::Relaxed);
+			if entry.file_type == FileType::Dir {
+				Action::Skip
+			} else {
+				Action::Continue
+			}
+		};
+		let mut walk = ordered(&Fs::native(), &root, &opts, filter)
+			.await
+			.expect("ordered");
+		let first = walk.next().await.map(|entry| lossy(&entry));
+		assert_eq!(first.as_deref(), Some("a/f"));
+		visited.load(Ordering::Relaxed)
+	})
+	.await
+	.expect("consumer");
+	// Every entry: `a`, `b`, `a/f`, and `b`'s directories and their files.
+	let all = 3 + 2 * 1000;
+	assert!(at_first < all, "the first match came after all {at_first} visits");
+}
+
 /// Reading ahead changes how listings are obtained, never what the walk
 /// reports: every option set and `skip_dir` pruning yield the serial walk's
 /// events, in the serial walk's order.
@@ -994,9 +1278,6 @@ async fn tree_read_ahead_reports_what_the_serial_walk_reports() {
 		let mut cursor = Tree::new(&Fs::native(), tmp.path(), &opts)
 			.await
 			.expect("tree");
-		if ahead {
-			cursor.read_ahead_always();
-		}
 		let mut seen = Vec::new();
 		while let Some(event) = cursor.next().await {
 			match event {
@@ -1355,4 +1636,58 @@ async fn a_caller_held_stop_ends_the_record_loop() {
 	.await
 	.expect("collect");
 	assert_eq!(seen.load(Ordering::Acquire), 0, "a walk started stopped still examined entries");
+}
+
+/// A walk started under [`Stop::scope`] ends on that flag, set by something
+/// that neither drives nor drops the walk, and a walk ending on its own does
+/// not set it for the others in the scope.
+///
+/// This is how a native call's cancellation reaches its walks: the caller's
+/// aborts land only when a filesystem worker next polls the aborted task, and
+/// with several walks in flight every worker is busy in a walker's listing
+/// loop, so the walks ran on over the whole tree after their caller gave up.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_scope_stop_ends_walks_started_under_it() {
+	let names: Vec<String> = (0..512).map(|index| format!("f{index}")).collect();
+	let specs: Vec<&str> = names.iter().map(String::as_str).collect();
+	let tmp = make_tree("scope-stop", &specs);
+	let root = tmp.path().to_path_buf();
+
+	let scope = Stop::new();
+	let flag = scope.clone();
+	let (finished, stopped) = scope
+		.clone()
+		.scope(async move {
+			// Ends on its own: the scope must still be clear afterwards.
+			let finished = Arc::new(AtomicUsize::new(0));
+			let counted = Arc::clone(&finished);
+			collect(&Fs::native(), &root, &Options::default(), false, move |_, _| {
+				counted.fetch_add(1, Ordering::AcqRel);
+				Action::Stop
+			})
+			.await
+			.expect("collect");
+			assert!(!flag.stopped(), "a walk ending set the scope flag every other walk reads");
+
+			// The scope flag set partway, by neither the visitor's verdict nor
+			// this walk's own halt.
+			let stopped = Arc::new(AtomicUsize::new(0));
+			let counted = Arc::clone(&stopped);
+			collect(&Fs::native(), &root, &Options::default(), false, move |_, _| {
+				if counted.fetch_add(1, Ordering::AcqRel) == 0 {
+					flag.stop();
+				}
+				Action::Skip
+			})
+			.await
+			.expect("collect");
+			(finished.load(Ordering::Acquire), stopped.load(Ordering::Acquire))
+		})
+		.await;
+	assert_eq!(finished, 1, "a visitor's stop did not end its own walk");
+	assert_eq!(
+		stopped, 1,
+		"the walk examined further entries after its scope's flag was set, so cancelling a native \
+		 call leaves its walks running"
+	);
 }

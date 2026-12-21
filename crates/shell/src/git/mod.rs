@@ -88,10 +88,7 @@ pub fn flag_on(value: Option<&str>) -> bool {
 /// `worktree add` reads neither.
 pub fn env_redirected<'a>(mut exported: impl Iterator<Item = &'a str>) -> bool {
 	exported.any(|name| {
-		is_git_repo_location_var(name)
-			|| name
-				.get(..10)
-				.is_some_and(|prefix| prefix.eq_ignore_ascii_case("GIT_CONFIG"))
+		is_git_repo_location_var(name) || crate::ascii::starts_with_ignore_case(name, "GIT_CONFIG")
 	})
 }
 
@@ -745,8 +742,6 @@ mod tests {
 	/// `post-checkout` hook that records its arguments and directory.
 	#[cfg(unix)]
 	pub(super) fn fixture() -> (tempfile::TempDir, PathBuf) {
-		use std::os::unix::fs::PermissionsExt as _;
-
 		let temp = tempfile::tempdir().expect("tempdir");
 		let repo = std::fs::canonicalize(temp.path())
 			.expect("canonical tempdir")
@@ -776,9 +771,11 @@ mod tests {
 		std::fs::create_dir(repo.join("cache")).expect("create cache");
 		std::fs::write(repo.join("cache/blob"), "warm").expect("write cache");
 		let hook = hooks.join("post-checkout");
-		std::fs::write(&hook, "#!/bin/sh\necho \"$* $PWD\" > ../hook.log\necho hook-out\n")
-			.expect("write hook");
-		std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).expect("chmod hook");
+		crate::testkit::program::write(
+			&hook,
+			"#!/bin/sh\necho \"$* $PWD\" > ../hook.log\necho hook-out\n",
+			0o755,
+		);
 		(temp, repo)
 	}
 
@@ -823,6 +820,7 @@ mod tests {
 			fs: Box::new(crate::sys::StdFs::default()),
 			vfs: None,
 			runtime: tokio::runtime::Handle::current(),
+			extras: None,
 			output_decoding: None,
 		})
 		.expect("session");
@@ -967,9 +965,15 @@ mod tests {
 		let wt = repo.parent().expect("parent").join("bare-wt");
 		assert!(!wt.join("tracked.txt").exists(), "--no-checkout handled by git");
 
-		// Branch already checked out: git's own fatal error and status.
+		// Branch already checked out: git's own fatal error and status. Git
+		// 2.43 says "is already used by worktree at"; git 2.39 (Debian
+		// bookworm) says "is already checked out at".
 		let (code, output) = run(&repo, "git worktree add ../again main").await;
-		assert_eq!(code, Some(128));
-		assert!(output.contains("fatal: 'main' is already used by worktree"), "{output}");
+		assert_eq!(code, Some(128), "{output}");
+		assert!(
+			output.contains("fatal: 'main' is already used by worktree at")
+				|| output.contains("fatal: 'main' is already checked out at"),
+			"{output}"
+		);
 	}
 }

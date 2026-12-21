@@ -5,7 +5,7 @@ This document explains how MCP server definitions become callable `mcp__*` tools
 ## Architecture at a glance
 
 ```text
-Config sources (.omp/.claude/.cursor/.vscode/mcp.json, mcp.json, etc.)
+Config sources (.omp/.claude/.codex/opencode.json, mcp.json, etc.)
   -> discovery providers normalize to canonical MCPServer
   -> loadAllMCPConfigs supplies scope filters and user enablement suppression
   -> capability loader dedupes by server name and equivalent connection (higher priority wins)
@@ -224,7 +224,7 @@ the call's arguments in this order:
 3. For a property declared by the MCP schema but not listed in `required`, a
    value of `undefined`, an empty string, or an empty non-array object is
    omitted. Required properties, undeclared properties, `0`, `false`, `null`,
-   and arrays (including empty arrays) are preserved.
+   and arrays (including empty arrays) are preserved. By this point shared validation has already removed a `null` on an optional property whose schema does not accept `null`; a `null` the property's schema accepts (for example `type: ["string", "null"]`) reaches the server.
 4. String values are walked recursively through nested objects and arrays.
    Registered file-backed internal URLs (not only `local://`) are passed
    through `InternalUrlRouter.locate()` and become backing filesystem paths
@@ -280,8 +280,11 @@ Full reloads use `MCPCommandController.reloadServers()`:
 Some mutations reconnect or disconnect only the affected server and then refresh
 tools. `refreshMCPTools()` serializes registry mutations, reconciles
 manager-owned and extension-owned MCP tools, and enables connected manager
-tools immediately (mounted under `xd://` when applicable). Extension-owned MCP
-tools retain their prior selection. Changes take effect without restarting.
+tools immediately (mounted as a bash tool command when the `bash` tool is
+active, listed in the system-prompt catalog by its bare
+`mcp__<server>__<tool>` name with a one-line summary, and `<name> --help`
+prints schema-derived usage). Extension-owned MCP tools retain their prior
+selection. Changes take effect without restarting.
 
 ### Mode differences
 
@@ -329,7 +332,7 @@ OMP probes each server once: a server that answers `server/discover` is treated 
 - A 2026-07-28 server runs as **one process for all of a user's sessions** with the same configuration, is started on first use, and is stopped after `mcp.idleStopMinutes` idle. It must keep no per-connection state: return explicit handles from tools and accept them as arguments, as the specification requires. State kept in process memory is lost on an idle stop and is visible to every session sharing the process.
 - Declare honest `ttlMs` on `tools/list`, `prompts/list` and `resources/list`. OMP serves those lists from its store for that long without starting your server; `ttlMs: 0` makes every new session start it.
 - Send `notifications/tools/list_changed` on a `subscriptions/listen` stream when your tool set changes; OMP fans it out to every attached session.
-- A handshake-era server gets one process per session and is never idle-stopped, so in-process state keeps working, at the cost of one process per session that calls it.
+- A handshake-era `stdio` server is shared by sessions attached at the same time and stops when the last one disconnects; a handshake-era remote server gets one session per OMP session. Neither is idle-stopped while attached, so in-process state keeps working.
 
 ## Implementation files
 

@@ -13,31 +13,17 @@ const DAY = 24 * 60 * 60 * 1000;
 
 describe("client view models", () => {
 	it("keeps sparse model performance buckets in time order instead of dropping old points", () => {
-		const points: ModelPerformancePoint[] = [
-			{
-				timestamp: DAY * 10,
-				model: "gpt-5.5",
-				provider: "openai-codex",
-				requests: 2,
-				avgTtft: 500,
-				avgTokensPerSecond: 60,
-			},
-			{
-				timestamp: DAY,
-				model: "gpt-5.5",
-				provider: "openai-codex",
-				requests: 1,
-				avgTtft: 250,
-				avgTokensPerSecond: 40,
-			},
-			{
-				timestamp: DAY * 5,
-				model: "gpt-5.5",
-				provider: "openai",
-				requests: 3,
-				avgTtft: null,
-				avgTokensPerSecond: null,
-			},
+		const point = (
+			timestamp: number,
+			provider: string,
+			requests: number,
+			avgTtft: number | null,
+			avgTokensPerSecond: number | null,
+		): ModelPerformancePoint => ({ timestamp, model: "gpt-5.5", provider, requests, avgTtft, avgTokensPerSecond });
+		const points = [
+			point(DAY * 10, "openai-codex", 2, 500, 60),
+			point(DAY, "openai-codex", 1, 250, 40),
+			point(DAY * 5, "openai", 3, null, null),
 		];
 
 		const lookup = buildModelPerformanceLookup(points);
@@ -75,11 +61,7 @@ describe("buildCostSummary", () => {
 			costPoint(DAY * 3, "grok", "xai-oauth", { unpricedRequests: 4, requests: 4 }),
 		]);
 
-		expect(summary.totalCost).toBe(6);
-		expect(summary.activeDays).toBe(2);
-		expect(summary.avgDailyCost).toBe(3);
-		expect(summary.unpricedRequests).toBe(4);
-		expect(summary.requests).toBe(8);
+		expect(summary).toMatchObject({ totalCost: 6, activeDays: 2, avgDailyCost: 3, unpricedRequests: 4, requests: 8 });
 		expect([summary.costInput, summary.costOutput, summary.costCacheRead, summary.costCacheWrite]).toEqual([
 			1, 3, 0.5, 1.5,
 		]);
@@ -89,17 +71,11 @@ describe("buildCostSummary", () => {
 		expect(summary.topModel?.key).toBe("sonnet::anthropic");
 	});
 
-	it("reports no top model when every request is unpriced", () => {
+	it("reports no top model when every request is unpriced, formatted apart from a zero-dollar estimate", () => {
 		const summary = buildCostSummary([costPoint(DAY, "grok", "xai-oauth", { unpricedRequests: 2, requests: 2 })]);
 		expect(summary.topModel).toBeNull();
 		expect(summary.models[0].share).toBe(0);
 		expect(formatEstimatedCost(summary.totalCost, summary.unpricedRequests)).toBe("N/A");
-	});
-});
-
-describe("API-equivalent cost formatting", () => {
-	it("distinguishes unpriced subscription usage from a zero-dollar estimate", () => {
-		expect(formatEstimatedCost(0, 1)).toBe("N/A");
 		expect(formatEstimatedCost(0, 0)).toBe("$0");
 		expect(formatEstimatedCost(1.5, 1)).toBe("$1.50");
 	});
@@ -143,12 +119,8 @@ describe("buildUsageTokenShare", () => {
 
 	it("omits absent agent types and reports zero totals without dividing by zero", () => {
 		const present = buildUsageTokenShare([agentStats("main", { input: 5, output: 5 })], []);
-		expect(present.segments.map(s => s.key)).toEqual(["agent:main"]);
-		expect(present.segments[0].share).toBe(1);
-
-		const empty = buildUsageTokenShare([], []);
-		expect(empty.totalTokens).toBe(0);
-		expect(empty.segments).toEqual([]);
+		expect(present.segments.map(s => [s.key, s.share])).toEqual([["agent:main", 1]]);
+		expect(buildUsageTokenShare([], [])).toMatchObject({ totalTokens: 0, segments: [] });
 	});
 });
 

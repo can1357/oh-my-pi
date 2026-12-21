@@ -1,13 +1,9 @@
 import { describe, expect, it } from "bun:test";
-import {
-	type BlockState,
-	handleServerMessage,
-	processInteractionUpdate,
-	type ToolCallState,
-} from "@oh-my-pi/pi-ai/providers/cursor";
+import { type BlockState, handleServerMessage, processInteractionUpdate } from "@oh-my-pi/pi-ai/providers/cursor";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai/types";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import {
+	type AgentServerMessage,
 	AgentServerMessageSchema,
 	ConversationStateStructureSchema,
 	ConversationTokenDetailsSchema,
@@ -22,53 +18,53 @@ import { create, fromBinary } from "@oh-my-pi/pi-catalog/discovery/protobuf";
  */
 const CAPTURED_TURN_ENDED = Buffer.from("0a0d720b08b060102418002000281f", "hex");
 
-function cursorAssistantMessage(): AssistantMessage {
-	return {
+/** One Cursor turn: feeds interaction updates and server messages into a fresh assistant message. */
+function cursorTurn(sawTokenDelta = false) {
+	const zero = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
+	const output: AssistantMessage = {
 		role: "assistant",
 		content: [],
 		api: "cursor-agent",
 		provider: "cursor",
 		model: "cursor-composer-2.5",
-		usage: {
-			input: 0,
-			output: 0,
-			cacheRead: 0,
-			cacheWrite: 0,
-			totalTokens: 0,
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-		},
+		usage: { ...zero, totalTokens: 0, cost: { ...zero, total: 0 } },
 		stopReason: "stop",
 		timestamp: 0,
 	};
-}
-
-function newBlockState(): BlockState {
-	let textBlock: BlockState["currentTextBlock"] = null;
-	let thinkingBlock: BlockState["currentThinkingBlock"] = null;
-	let toolCall: ToolCallState | null = null;
-	return {
-		get currentTextBlock() {
-			return textBlock;
-		},
-		get currentThinkingBlock() {
-			return thinkingBlock;
-		},
-		get currentToolCall() {
-			return toolCall;
-		},
+	const stream = new AssistantMessageEventStream();
+	const state: BlockState = {
+		currentTextBlock: null,
+		currentThinkingBlock: null,
+		currentToolCall: null,
 		openToolCalls: new Map(),
 		resolvedMcpToolCallIds: new Set(),
 		firstTokenTime: undefined,
 		setTextBlock: b => {
-			textBlock = b;
+			state.currentTextBlock = b;
 		},
 		setThinkingBlock: b => {
-			thinkingBlock = b;
+			state.currentThinkingBlock = b;
 		},
 		setToolCall: t => {
-			toolCall = t;
+			state.currentToolCall = t;
 		},
 		setFirstTokenTime: () => {},
+	};
+	const usageState = { sawTokenDelta };
+	const h2Request = { write: () => {} };
+	return {
+		output,
+		update: (update: InteractionUpdate) => processInteractionUpdate(update, output, stream, state, usageState),
+		tokenDelta: (tokens: number) =>
+			processInteractionUpdate(
+				{ message: { case: "tokenDelta", value: { tokens } } },
+				output,
+				stream,
+				state,
+				usageState,
+			),
+		server: (msg: AgentServerMessage) =>
+			handleServerMessage(msg, output, stream, state, new Map(), h2Request, undefined, undefined, usageState, []),
 	};
 }
 
@@ -80,21 +76,10 @@ function capturedTurnEndedUpdate(): InteractionUpdate {
 
 describe("Cursor turn usage (issue #13082)", () => {
 	it("adopts the final per-turn counters over the streamed tokenDelta estimate", () => {
-		const output = cursorAssistantMessage();
-		const stream = new AssistantMessageEventStream();
-		const state = newBlockState();
-		const usageState = { sawTokenDelta: false };
-
-		processInteractionUpdate(
-			{ message: { case: "tokenDelta", value: { tokens: 22 } } },
-			output,
-			stream,
-			state,
-			usageState,
-		);
-		processInteractionUpdate(capturedTurnEndedUpdate(), output, stream, state, usageState);
-
-		expect(output.usage).toMatchObject({
+		const turn = cursorTurn();
+		turn.tokenDelta(22);
+		turn.update(capturedTurnEndedUpdate());
+		expect(turn.output.usage).toMatchObject({
 			input: 12336,
 			output: 36,
 			cacheRead: 0,
@@ -106,33 +91,21 @@ describe("Cursor turn usage (issue #13082)", () => {
 
 	it("excludes cache hits and writes from fresh input", () => {
 		// Cursor's `inputTokens` counts the whole prompt, cache hits and writes
-		// included. Recording it as-is next to `cacheRead` bills and counts every
-		// cached token twice.
-		const output = cursorAssistantMessage();
-		const stream = new AssistantMessageEventStream();
-		const state = newBlockState();
-		const usageState = { sawTokenDelta: true };
-
-		processInteractionUpdate(
-			{
-				message: {
-					case: "turnEnded",
-					value: {
-						inputTokens: 100n,
-						outputTokens: 7n,
-						cacheReadTokens: 60n,
-						cacheWriteTokens: 15n,
-						reasoningTokens: 2n,
-					},
+		// included; recording it as-is would count every cached token twice.
+		const turn = cursorTurn(true);
+		turn.update({
+			message: {
+				case: "turnEnded",
+				value: {
+					inputTokens: 100n,
+					outputTokens: 7n,
+					cacheReadTokens: 60n,
+					cacheWriteTokens: 15n,
+					reasoningTokens: 2n,
 				},
 			},
-			output,
-			stream,
-			state,
-			usageState,
-		);
-
-		expect(output.usage).toMatchObject({
+		});
+		expect(turn.output.usage).toMatchObject({
 			input: 25,
 			output: 7,
 			cacheRead: 60,
@@ -143,44 +116,19 @@ describe("Cursor turn usage (issue #13082)", () => {
 	});
 
 	it("keeps the streamed output when the final frame reports no counters", () => {
-		// Older Cursor builds end the turn with a bare `TurnEndedUpdate`. Reading
-		// its unset counters as zeros would erase the turn's only usage signal.
-		const output = cursorAssistantMessage();
-		const stream = new AssistantMessageEventStream();
-		const state = newBlockState();
-		const usageState = { sawTokenDelta: false };
-
-		processInteractionUpdate(
-			{ message: { case: "tokenDelta", value: { tokens: 22 } } },
-			output,
-			stream,
-			state,
-			usageState,
-		);
-		processInteractionUpdate({ message: { case: "turnEnded", value: {} } }, output, stream, state, usageState);
-
-		expect(output.usage).toMatchObject({ input: 0, output: 22, totalTokens: 22 });
-		expect(output.usage.reasoningTokens).toBeUndefined();
+		// Older Cursor builds end the turn with a bare `TurnEndedUpdate`.
+		const turn = cursorTurn();
+		turn.tokenDelta(22);
+		turn.update({ message: { case: "turnEnded", value: {} } });
+		expect(turn.output.usage).toMatchObject({ input: 0, output: 22, totalTokens: 22 });
+		expect(turn.output.usage.reasoningTokens).toBeUndefined();
 	});
 
 	it("records checkpoint context occupancy after the turn started streaming output", async () => {
-		// `tokenDetails.usedTokens` counts the whole conversation, not this
-		// turn's output: skipping it once a `tokenDelta` arrived left compaction
-		// and handoff sizing the context from output tokens alone.
-		const output = cursorAssistantMessage();
-		const stream = new AssistantMessageEventStream();
-		const state = newBlockState();
-		const usageState = { sawTokenDelta: false };
-		const h2Request = { write: () => true } as unknown as Parameters<typeof handleServerMessage>[5];
-
-		processInteractionUpdate(
-			{ message: { case: "tokenDelta", value: { tokens: 24_000 } } },
-			output,
-			stream,
-			state,
-			usageState,
-		);
-		await handleServerMessage(
+		// `tokenDetails.usedTokens` counts the whole conversation, not this turn's output.
+		const turn = cursorTurn();
+		turn.tokenDelta(24_000);
+		await turn.server(
 			create(AgentServerMessageSchema, {
 				message: {
 					case: "conversationCheckpointUpdate",
@@ -189,18 +137,8 @@ describe("Cursor turn usage (issue #13082)", () => {
 					}),
 				},
 			}),
-			output,
-			stream,
-			state,
-			new Map(),
-			h2Request,
-			undefined,
-			undefined,
-			usageState,
-			[],
 		);
-
-		expect(output.usage.contextTokens).toBe(89_000);
-		expect(output.usage.output).toBe(24_000);
+		expect(turn.output.usage.contextTokens).toBe(89_000);
+		expect(turn.output.usage.output).toBe(24_000);
 	});
 });

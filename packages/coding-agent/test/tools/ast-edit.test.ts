@@ -1,322 +1,211 @@
-import { describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { adaptSchemaForStrict, toolWireSchema } from "@oh-my-pi/pi-ai/utils/schema";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { resolveLocalUrlToPath } from "@oh-my-pi/pi-coding-agent/internal-urls";
 import { ToolChoiceQueue } from "@oh-my-pi/pi-coding-agent/session/tool-choice-queue";
 import { createTools, type ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { removeWithRetries } from "@oh-my-pi/pi-utils";
 
-type InvokedToolResult = {
-	content: Array<{ type: string; text?: string }>;
-	details?: unknown;
-	isError?: boolean;
+type InvokedToolResult = { content: Array<{ type: string; text?: string }>; details?: unknown; isError?: boolean };
+type PreviewDetails = {
+	applied?: boolean;
+	files?: string[];
+	fileReplacements?: Array<{ path: string; count: number }>;
+	totalReplacements?: number;
+	parseErrors?: string[];
 };
 
-function createTestSession(cwd = "/tmp/test", overrides: Partial<ToolSession> = {}): ToolSession {
+const LEGACY_OP = [{ pat: "legacyWrap($A, $B)", out: "modernWrap($A, $B)" }];
+const textOf = (result: { content: Array<{ type: string; text?: string }> }) =>
+	result.content.find(content => content.type === "text")?.text ?? "";
+const read = (file: string) => Bun.file(file).text();
+
+let tempDir: string;
+beforeEach(async () => {
+	tempDir = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "ast-edit-")));
+});
+afterEach(async () => {
+	await removeWithRetries(tempDir);
+});
+
+async function astEdit(overrides: Partial<ToolSession> = {}) {
+	const queue = new ToolChoiceQueue();
+	const tools = await createTools(
+		{
+			cwd: tempDir,
+			hasUI: true,
+			getSessionFile: () => null,
+			getSessionSpawns: () => "*",
+			// Tool command mounting (default-on) would turn ast_edit into a bash command.
+			settings: Settings.isolated({ "edit.mode": "hashline", "tools.commands": false }),
+			getToolChoiceQueue: () => queue,
+			buildToolChoice: () => ({ type: "tool" as const, name: "resolve" }),
+			steer: () => {},
+			...overrides,
+		},
+		["ast_edit"],
+	);
+	const tool = tools.find(entry => entry.name === "ast_edit")!;
 	return {
-		cwd,
-		hasUI: true,
-		getSessionFile: () => null,
-		getSessionSpawns: () => "*",
-		// xdev mounting (default-on) would unmount the discoverable ast_edit
-		// into xd://; these tests need it in the returned toolset.
-		settings: Settings.isolated({ "tools.xdev": false }),
-		...overrides,
+		tool,
+		preview: async (paths: string[], ops: Array<{ pat: string; out: string }> = LEGACY_OP) => {
+			const result = await tool.execute("ast-edit", { ops, paths });
+			return { text: textOf(result), details: result.details as PreviewDetails };
+		},
+		apply: async () =>
+			(await queue.peekPendingInvoker()!({ action: "apply", reason: "apply preview" })) as InvokedToolResult,
 	};
 }
 
-function asSchemaObject(value: unknown): Record<string, unknown> {
-	if (!value || typeof value !== "object" || Array.isArray(value)) {
-		throw new Error("Expected object schema");
-	}
-	return value as Record<string, unknown>;
-}
+const sourceTotal = (result: InvokedToolResult) =>
+	(result.details as { sourceResultDetails?: { totalReplacements?: number } }).sourceResultDetails?.totalReplacements;
 
-describe("ast_edit tool schema", () => {
-	it("uses op entries as [{ pat, out }]", async () => {
-		const tools = await createTools(createTestSession(), ["ast_edit"]);
-		const tool = tools.find(entry => entry.name === "ast_edit");
-		expect(tool).toBeDefined();
-		const schema = toolWireSchema(tool!);
-		const properties = asSchemaObject(schema.properties);
-		const ops = asSchemaObject(properties.ops);
-
-		expect(ops.type).toBe("array");
-		const items = asSchemaObject(ops.items);
-		expect(items.type).toBe("object");
-		expect(items.required).toEqual(["pat", "out"]);
-		const itemProperties = asSchemaObject(items.properties);
-		expect(asSchemaObject(itemProperties.pat).type).toBe("string");
-		expect(asSchemaObject(itemProperties.out).type).toBe("string");
+describe("ast_edit tool", () => {
+	it("exposes strict-representable op entries as [{ pat, out }]", async () => {
+		const schema = toolWireSchema((await astEdit()).tool);
+		const properties = schema.properties as Record<string, Record<string, unknown>>;
+		const items = properties.ops.items as Record<string, unknown>;
+		expect(properties.ops.type).toBe("array");
+		expect(items).toMatchObject({
+			type: "object",
+			required: ["pat", "out"],
+			properties: { pat: { type: "string" }, out: { type: "string" } },
+		});
 		expect(properties.preview).toBeUndefined();
+		expect(adaptSchemaForStrict(schema, true).strict).toBe(true);
 	});
 
-	it("remains strict-representable after strict adaptation", async () => {
-		const tools = await createTools(createTestSession(), ["ast_edit"]);
-		const tool = tools.find(entry => entry.name === "ast_edit");
-		expect(tool).toBeDefined();
-		const schema = toolWireSchema(tool!);
+	it("previews +/- hashline-numbered lines and applies the pending action", async () => {
+		const filePath = path.join(tempDir, "legacy.ts");
+		await Bun.write(filePath, "legacyWrap(x, value)\n");
+		const { preview, apply } = await astEdit();
+		const { text, details } = await preview([filePath]);
+		const lines = text.split("\n");
+		const removed = lines.find(line => line.startsWith("-"))!;
+		const added = lines.find(line => line.startsWith("+"))!;
+		expect(removed).toMatch(/^-\d+:/);
+		expect(added).toMatch(/^\+\d+:/);
+		expect(removed.split(":", 1)[0].length).toBe(added.split(":", 1)[0].length);
+		expect(details.applied).toBe(false);
 
-		const strict = adaptSchemaForStrict(schema, true);
-		expect(strict.strict).toBe(true);
+		const result = await apply();
+		expect(result.isError).toBeUndefined();
+		expect(textOf(result)).toContain("Applied 1 replacement in 1 file.");
+		expect(sourceTotal(result)).toBe(1);
+		expect(await read(filePath)).toContain("modernWrap(x, value)");
 	});
 
-	it("renders +/- lines with numbered hashline prefixes", async () => {
-		const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "ast-edit-render-"));
-		try {
-			const filePath = path.join(tempDir, "legacy.ts");
-			await Bun.write(filePath, "legacyWrap(x, value)\n");
-
-			const tools = await createTools(createTestSession(tempDir), ["ast_edit"]);
-			const tool = tools.find(entry => entry.name === "ast_edit");
-			expect(tool).toBeDefined();
-
-			const result = await tool!.execute("ast-edit-test", {
-				ops: [{ pat: "legacyWrap($A, $B)", out: "modernWrap($A, $B)" }],
-				paths: [filePath],
-			});
-			const text = result.content.find(content => content.type === "text")?.text ?? "";
-			const lines = text.split("\n");
-			const removedLine = lines.find(line => line.startsWith("-"));
-			const addedLine = lines.find(line => line.startsWith("+"));
-
-			expect(removedLine).toBeDefined();
-			expect(addedLine).toBeDefined();
-			expect(removedLine).toMatch(/^-\d+:/);
-			expect(addedLine).toMatch(/^\+\d+:/);
-			expect(removedLine?.split(":", 1)[0].length).toBe(addedLine?.split(":", 1)[0].length);
-		} finally {
-			await removeWithRetries(tempDir);
-		}
-	});
-
-	it("registers a pending action that apply writes changes", async () => {
-		const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "ast-edit-pending-"));
-		try {
-			const filePath = path.join(tempDir, "legacy.ts");
-			await Bun.write(filePath, "legacyWrap(x, value)\n");
-			const queue = new ToolChoiceQueue();
-
-			const tools = await createTools(
-				createTestSession(tempDir, {
-					getToolChoiceQueue: () => queue,
-					buildToolChoice: () => ({ type: "tool" as const, name: "resolve" }),
-					steer: () => {},
-				}),
-				["ast_edit"],
-			);
-			const tool = tools.find(entry => entry.name === "ast_edit");
-			expect(tool).toBeDefined();
-
-			const previewResult = await tool!.execute("ast-edit-preview", {
-				ops: [{ pat: "legacyWrap($A, $B)", out: "modernWrap($A, $B)" }],
-				paths: [filePath],
-			});
-			expect(previewResult.details).toBeDefined();
-			expect((previewResult.details as { applied?: boolean }).applied).toBe(false);
-
-			expect(queue.hasPendingInvoker).toBe(true);
-			const invoker = queue.peekPendingInvoker()!;
-			const applyResult = (await invoker({
-				action: "apply",
-				reason: "apply previewed AST edit",
-			})) as InvokedToolResult;
-			const applyText = applyResult.content.find(content => content.type === "text")?.text ?? "";
-			expect(applyResult.isError).toBeUndefined();
-			expect(applyText).toContain("Applied 1 replacement in 1 file.");
-			expect(
-				(applyResult.details as { sourceResultDetails?: { totalReplacements?: number } } | undefined)
-					?.sourceResultDetails?.totalReplacements,
-			).toBe(1);
-			const updated = await Bun.file(filePath).text();
-			expect(updated).toContain("modernWrap(x, value)");
-		} finally {
-			await removeWithRetries(tempDir);
-		}
-	});
-
-	it("reports and applies explicit file targets under their own paths", async () => {
-		const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "ast-edit-files-"));
-		try {
-			await fs.mkdir(path.join(tempDir, "server", "public"), { recursive: true });
-			const first = path.join(tempDir, "server", "public", "session.ts");
-			const second = path.join(tempDir, "client.ts");
-			await Bun.write(first, "legacyWrap(a, b)\n");
-			await Bun.write(second, "legacyWrap(c, d)\n");
-			const queue = new ToolChoiceQueue();
-			const tools = await createTools(
-				createTestSession(tempDir, {
-					getToolChoiceQueue: () => queue,
-					buildToolChoice: () => ({ type: "tool" as const, name: "resolve" }),
-					steer: () => {},
-				}),
-				["ast_edit"],
-			);
-			const tool = tools.find(entry => entry.name === "ast_edit")!;
-
-			const previewResult = await tool.execute("ast-edit-files", {
-				ops: [{ pat: "legacyWrap($A, $B)", out: "modernWrap($A, $B)" }],
-				paths: ["server/public/session.ts", "client.ts"],
-			});
-			const files = (previewResult.details as { files?: string[] }).files ?? [];
-			expect([...files].sort()).toEqual(["client.ts", "server/public/session.ts"]);
-
-			const applyResult = (await queue.peekPendingInvoker()!({
-				action: "apply",
-				reason: "apply previewed AST edit",
-			})) as InvokedToolResult;
-			expect(applyResult.isError).toBeUndefined();
-			expect(await Bun.file(first).text()).toBe("modernWrap(a, b)\n");
-			expect(await Bun.file(second).text()).toBe("modernWrap(c, d)\n");
-		} finally {
-			await removeWithRetries(tempDir);
-		}
+	it("reports and applies relative explicit file targets under their own paths", async () => {
+		const first = path.join(tempDir, "server", "public", "session.ts");
+		const second = path.join(tempDir, "client.ts");
+		await Bun.write(first, "legacyWrap(a, b)\n");
+		await Bun.write(second, "legacyWrap(c, d)\n");
+		const { preview, apply } = await astEdit();
+		const { details } = await preview(["server/public/session.ts", "client.ts"]);
+		expect([...details.files!].sort()).toEqual(["client.ts", "server/public/session.ts"]);
+		expect((await apply()).isError).toBeUndefined();
+		expect(await read(first)).toBe("modernWrap(a, b)\n");
+		expect(await read(second)).toBe("modernWrap(c, d)\n");
 	});
 
 	it("fails stale pending apply when preview no longer matches", async () => {
-		const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "ast-edit-stale-"));
-		try {
-			const filePath = path.join(tempDir, "legacy.ts");
-			await Bun.write(filePath, "legacyWrap(x, value)\n");
-			const queue = new ToolChoiceQueue();
+		const filePath = path.join(tempDir, "legacy.ts");
+		await Bun.write(filePath, "legacyWrap(x, value)\n");
+		const { preview, apply } = await astEdit();
+		expect((await preview([filePath])).details.totalReplacements).toBe(1);
+		await Bun.write(filePath, "otherWrap(x, value)\n");
 
-			const tools = await createTools(
-				createTestSession(tempDir, {
-					getToolChoiceQueue: () => queue,
-					buildToolChoice: () => ({ type: "tool" as const, name: "resolve" }),
-					steer: () => {},
-				}),
-				["ast_edit"],
-			);
-			const tool = tools.find(entry => entry.name === "ast_edit");
-			expect(tool).toBeDefined();
-
-			const previewResult = await tool!.execute("ast-edit-preview", {
-				ops: [{ pat: "legacyWrap($A, $B)", out: "modernWrap($A, $B)" }],
-				paths: [filePath],
-			});
-			expect((previewResult.details as { totalReplacements?: number } | undefined)?.totalReplacements).toBe(1);
-
-			const mutatedContent = "otherWrap(x, value)\n";
-			await Bun.write(filePath, mutatedContent);
-
-			const invoker = queue.peekPendingInvoker()!;
-			const applyResult = (await invoker({ action: "apply", reason: "apply stale preview" })) as InvokedToolResult;
-			const applyText = applyResult.content.find(content => content.type === "text")?.text ?? "";
-
-			expect(applyResult.isError).toBe(true);
-			expect(applyText).toContain("Preview is stale / no longer matches");
-			expect(applyText).toContain("no replacements were applied");
-			expect(
-				(applyResult.details as { sourceResultDetails?: { totalReplacements?: number } } | undefined)
-					?.sourceResultDetails?.totalReplacements,
-			).toBe(0);
-			expect(await Bun.file(filePath).text()).toBe(mutatedContent);
-		} finally {
-			await removeWithRetries(tempDir);
-		}
+		const result = await apply();
+		expect(result.isError).toBe(true);
+		expect(textOf(result)).toContain("Preview is stale / no longer matches");
+		expect(textOf(result)).toContain("no replacements were applied");
+		expect(sourceTotal(result)).toBe(0);
+		expect(await read(filePath)).toBe("otherWrap(x, value)\n");
 	});
 
 	it("combines globbing from path and glob parameters", async () => {
-		const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "ast-edit-glob-"));
-		try {
-			const packagesDir = path.join(tempDir, "packages");
-			const sourceDir = path.join(packagesDir, "pkg-123", "src");
-			const nestedDir = path.join(sourceDir, "nested");
-			await fs.mkdir(nestedDir, { recursive: true });
-			await Bun.write(path.join(sourceDir, "root.ts"), "legacyWrap(rootValue, rootArg)\n");
-			await Bun.write(path.join(nestedDir, "child.ts"), "legacyWrap(childValue, childArg)\n");
-			await Bun.write(path.join(sourceDir, "ignore.js"), "legacyWrap(ignoreValue, ignoreArg)\n");
-			await Bun.write(path.join(tempDir, "outside.ts"), "legacyWrap(outsideValue, outsideArg)\n");
-			const queue = new ToolChoiceQueue();
+		const sourceDir = path.join(tempDir, "packages", "pkg-123", "src");
+		const files = {
+			root: path.join(sourceDir, "root.ts"),
+			child: path.join(sourceDir, "nested", "child.ts"),
+			ignore: path.join(sourceDir, "ignore.js"),
+			outside: path.join(tempDir, "outside.ts"),
+		};
+		for (const name in files) await Bun.write(files[name as keyof typeof files], `legacyWrap(${name}, arg)\n`);
+		const { preview, apply } = await astEdit();
+		const { text, details } = await preview([`${tempDir}/packages/pkg-*/src/**/*.ts`]);
 
-			const tools = await createTools(
-				createTestSession(tempDir, {
-					getToolChoiceQueue: () => queue,
-					buildToolChoice: () => ({ type: "tool" as const, name: "resolve" }),
-					steer: () => {},
-				}),
-				["ast_edit"],
-			);
-			const tool = tools.find(entry => entry.name === "ast_edit");
-			expect(tool).toBeDefined();
+		// Multi-level tree output: `## root.ts#<hash>`, then `### child.ts#<hash>` under `## nested/`.
+		expect(text).toMatch(/^## root\.ts#[0-9A-F]{4} \(\d+ replacement[s]?\)$/m);
+		expect(text).toMatch(/^### child\.ts#[0-9A-F]{4} \(\d+ replacement[s]?\)$/m);
+		expect(text).not.toContain("ignore.js");
+		expect(text).not.toContain("outside.ts");
+		expect(details.totalReplacements).toBe(2);
+		expect(details.fileReplacements).toEqual(
+			expect.arrayContaining([
+				{ path: "packages/pkg-123/src/root.ts", count: 1 },
+				{ path: "packages/pkg-123/src/nested/child.ts", count: 1 },
+			]),
+		);
 
-			const previewResult = await tool!.execute("ast-edit-glob", {
-				ops: [{ pat: "legacyWrap($A, $B)", out: "modernWrap($A, $B)" }],
-				paths: [`${packagesDir}/pkg-*/src/**/*.ts`],
-			});
-
-			const text = previewResult.content.find(content => content.type === "text")?.text ?? "";
-			const details = previewResult.details as
-				| { totalReplacements?: number; fileReplacements?: Array<{ path: string; count: number }> }
-				| undefined;
-
-			// Multi-level tree output: `# packages/pkg-…/src/`, `## root.ts#<hash>`, then a
-			// nested `## nested/` directory with `### child.ts#<hash>` under it.
-			expect(text).toMatch(/^## root\.ts#[0-9A-F]{4} \(\d+ replacement[s]?\)$/m);
-			expect(text).toMatch(/^### child\.ts#[0-9A-F]{4} \(\d+ replacement[s]?\)$/m);
-			expect(text).not.toContain("ignore.js");
-			expect(text).not.toContain("outside.ts");
-			expect(details?.totalReplacements).toBe(2);
-			expect(details?.fileReplacements).toEqual(
-				expect.arrayContaining([
-					expect.objectContaining({ path: "packages/pkg-123/src/root.ts", count: 1 }),
-					expect.objectContaining({ path: "packages/pkg-123/src/nested/child.ts", count: 1 }),
-				]),
-			);
-
-			const invoker = queue.peekPendingInvoker()!;
-			await invoker({ action: "apply", reason: "apply previewed AST edit with combined globs" });
-
-			expect(await Bun.file(path.join(sourceDir, "root.ts")).text()).toContain("modernWrap(rootValue, rootArg)");
-			expect(await Bun.file(path.join(nestedDir, "child.ts")).text()).toContain("modernWrap(childValue, childArg)");
-			expect(await Bun.file(path.join(sourceDir, "ignore.js")).text()).toContain(
-				"legacyWrap(ignoreValue, ignoreArg)",
-			);
-			expect(await Bun.file(path.join(tempDir, "outside.ts")).text()).toContain(
-				"legacyWrap(outsideValue, outsideArg)",
-			);
-		} finally {
-			await removeWithRetries(tempDir);
-		}
+		await apply();
+		expect(await read(files.root)).toContain("modernWrap(root, arg)");
+		expect(await read(files.child)).toContain("modernWrap(child, arg)");
+		expect(await read(files.ignore)).toContain("legacyWrap(ignore, arg)");
+		expect(await read(files.outside)).toContain("legacyWrap(outside, arg)");
 	});
 
 	it("infers tlaplus from .tla files for AST edits", async () => {
-		const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "ast-edit-tlaplus-"));
-		try {
-			const filePath = path.join(tempDir, "Spec.tla");
-			await Bun.write(filePath, `---- MODULE Spec ----\nVARIABLE x\n\nInit == x = 0\n\nNext == x' = x + 1\n====\n`);
-			const queue = new ToolChoiceQueue();
+		const filePath = path.join(tempDir, "Spec.tla");
+		await Bun.write(filePath, `---- MODULE Spec ----\nVARIABLE x\n\nInit == x = 0\n\nNext == x' = x + 1\n====\n`);
+		const { preview, apply } = await astEdit();
+		const { text, details } = await preview([filePath], [{ pat: "Init", out: "Start" }]);
+		expect(text).toContain("Start");
+		expect(details.totalReplacements).toBe(1);
+		expect(details.parseErrors).toBeUndefined();
+		await apply();
+		expect(await read(filePath)).toContain("Start == x = 0");
+	});
 
-			const tools = await createTools(
-				createTestSession(tempDir, {
-					getToolChoiceQueue: () => queue,
-					buildToolChoice: () => ({ type: "tool" as const, name: "resolve" }),
-					steer: () => {},
-				}),
-				["ast_edit"],
-			);
-			const tool = tools.find(entry => entry.name === "ast_edit");
-			expect(tool).toBeDefined();
+	it("names explicit host and local:// file targets alongside directory targets", async () => {
+		const artifactsDir = path.join(tempDir, "artifacts");
+		const localOpts = { getArtifactsDir: () => artifactsDir, getSessionId: () => "ast-edit-files" };
+		const targets: Record<string, string> = {
+			"a/example.ts": path.join(tempDir, "a", "example.ts"),
+			"b/other.ts": path.join(tempDir, "b", "other.ts"),
+			"c/nested/child.ts": path.join(tempDir, "c", "nested", "child.ts"),
+			"local://scratch/note.ts": resolveLocalUrlToPath("local://scratch/note.ts", localOpts),
+			"local://dir/nested.ts": resolveLocalUrlToPath("local://dir/nested.ts", localOpts),
+		};
+		for (const file of Object.values(targets)) await Bun.write(file, "legacyWrap(value, other)\n");
+		const journaled: Array<{ path: string; before: string | null; after: string | null }> = [];
+		const { preview, apply } = await astEdit({
+			...localOpts,
+			recordFileChange: change => journaled.push({ path: change.path, before: change.before, after: change.after }),
+		});
+		const { details } = await preview([
+			targets["a/example.ts"],
+			targets["b/other.ts"],
+			"local://scratch/note.ts",
+			path.join(tempDir, "c"),
+			"local://dir",
+		]);
+		const expected = Object.keys(targets).sort();
+		expect(details.totalReplacements).toBe(5);
+		expect([...details.files!].sort()).toEqual(expected);
+		expect([...details.fileReplacements!].sort((a, b) => a.path.localeCompare(b.path))).toEqual(
+			expected.map(filePath => ({ path: filePath, count: 1 })),
+		);
 
-			const previewResult = await tool!.execute("ast-edit-tlaplus", {
-				ops: [{ pat: "Init", out: "Start" }],
-				paths: [filePath],
-			});
-
-			const text = previewResult.content.find(content => content.type === "text")?.text ?? "";
-			const details = previewResult.details as { totalReplacements?: number; parseErrors?: string[] } | undefined;
-			expect(text).toContain("Start");
-			expect(details?.totalReplacements).toBe(1);
-			expect(details?.parseErrors).toBeUndefined();
-
-			const invoker = queue.peekPendingInvoker()!;
-			await invoker({ action: "apply", reason: "apply tlaplus AST edit" });
-			expect(await Bun.file(filePath).text()).toContain("Start == x = 0");
-		} finally {
-			await removeWithRetries(tempDir);
+		expect((await apply()).isError).toBeUndefined();
+		expect(journaled.map(change => change.path).sort()).toEqual(Object.values(targets).sort());
+		for (const change of journaled) {
+			expect(change.before).toBe("legacyWrap(value, other)\n");
+			expect(change.after).toBe("modernWrap(value, other)\n");
 		}
+		for (const file of Object.values(targets)) expect(await read(file)).toBe("modernWrap(value, other)\n");
 	});
 });

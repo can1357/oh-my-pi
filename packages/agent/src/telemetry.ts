@@ -40,16 +40,30 @@ import {
 	type Usage,
 } from "@oh-my-pi/pi-ai";
 import { $otelEnv } from "@oh-my-pi/pi-utils";
-import {
-	type Attributes,
-	type AttributeValue,
-	context,
-	type Span,
+import type * as OtelApi from "@opentelemetry/api";
+import type {
+	Attributes,
+	AttributeValue,
+	Context as OtelContext,
+	Span,
+	SpanContext,
 	SpanKind,
 	SpanStatusCode,
-	type Tracer,
-	trace,
+	Tracer,
 } from "@opentelemetry/api";
+
+// Cached lazy loader: keeps @opentelemetry/api (~190ms of CJS require chains)
+// off CLI startup until telemetry is actually enabled or a consumer touches it.
+let otelApiCache: typeof OtelApi | undefined;
+function otelApi(): typeof OtelApi {
+	if (!otelApiCache) otelApiCache = require("@opentelemetry/api") as typeof OtelApi;
+	return otelApiCache;
+}
+
+// Numeric constants matching @opentelemetry/api's SpanKind and SpanStatusCode enums.
+const SPAN_KIND_INTERNAL = 0 as SpanKind;
+const SPAN_KIND_CLIENT = 2 as SpanKind;
+const SPAN_STATUS_ERROR = 2 as SpanStatusCode;
 import { AgentRunCollector, type AgentRunCoverage, type AgentRunSummary, type ToolStatus } from "./run-collector";
 import type { AgentTool } from "./types";
 
@@ -167,6 +181,14 @@ export const enum OmpGenAIAttr {
 	JudgmentQuestions = "omp.gen_ai.judgment.questions",
 	/** Questions answered from the local judgment cache instead of the provider. */
 	JudgmentCachedQuestions = "omp.gen_ai.judgment.cached_questions",
+}
+
+/** OTel general semconv keys stamped on every span. */
+export const enum SemconvAttr {
+	/** {@link AgentTelemetryConfig.userId}. */
+	UserId = "user.id",
+	/** {@link AgentTelemetry.sessionId}. */
+	SessionId = "session.id",
 }
 
 /** GenAI operation names — values for {@link GenAIAttr.OperationName}. */
@@ -318,6 +340,10 @@ export interface TelemetryAttributeContext {
 	readonly model: Model | undefined;
 	readonly agent: AgentIdentity | undefined;
 	readonly conversationId: string | undefined;
+	/** Trace-wide session ({@link AgentTelemetry.sessionId}). */
+	readonly sessionId?: string;
+	/** {@link AgentTelemetryConfig.userId}. */
+	readonly userId?: string;
 	/** Per-step number on chat spans (0-indexed); undefined on other kinds. */
 	readonly stepNumber?: number;
 	/** Tool call info on execute_tool spans. */
@@ -354,6 +380,15 @@ export interface AgentTelemetryConfig {
 	 * env var (`true`/`1`/`yes` => `"full"`, `"summary"` => `"summary"`).
 	 */
 	readonly captureMessageContent?: TelemetryContentCapture;
+	/** Who the spans belong to, stamped on every span as `user.id`. */
+	readonly userId?: string;
+	/**
+	 * Session the whole trace belongs to, stamped on every span as `session.id`.
+	 * Hosts set it to the root session so subagent and advisor spans, which keep
+	 * their own `gen_ai.conversation.id`, stay in one session. Defaults to the
+	 * resolved conversation id; see {@link telemetrySessionId}.
+	 */
+	readonly sessionId?: string;
 	/** Extra attributes merged onto every emitted span. */
 	readonly attributes?: Attributes;
 	/**
@@ -426,26 +461,42 @@ export interface AgentTelemetry {
 	readonly tracer: Tracer;
 	readonly captureMessageContent: boolean;
 	readonly contentCapture: ResolvedTelemetryContentCapture;
+	readonly userId: string | undefined;
+	readonly sessionId: string | undefined;
 	readonly conversationId: string | undefined;
 	readonly agent: AgentIdentity | undefined;
 	/** Per-invocation event collector. See {@link AgentRunCollector}. */
 	readonly collector: AgentRunCollector;
 }
 
+/**
+ * Trace-wide session for `config`: its explicit `sessionId`, else its
+ * `conversationId`, else `fallback` (the loop's own session id). Hosts deriving
+ * a child config pass the parent's live session as `fallback`.
+ */
+export function telemetrySessionId(
+	config: AgentTelemetryConfig | undefined,
+	fallback: string | undefined,
+): string | undefined {
+	return config?.sessionId ?? config?.conversationId ?? fallback;
+}
+
 /** Lazily resolve the {@link AgentTelemetry} handle. Returns `undefined` when disabled. */
 export function resolveTelemetry(
 	config: AgentTelemetryConfig | undefined,
-	sessionId: string | undefined,
+	loopSessionId: string | undefined,
 ): AgentTelemetry | undefined {
 	if (!config) return undefined;
-	const tracer = config.tracer ?? trace.getTracer(config.tracerName ?? DEFAULT_TRACER_NAME);
+	const tracer = config.tracer ?? otelApi().trace.getTracer(config.tracerName ?? DEFAULT_TRACER_NAME);
 	const contentCapture = resolveContentCapture(config.captureMessageContent);
 	return {
 		config,
 		tracer,
 		captureMessageContent: contentCapture === "full",
 		contentCapture,
-		conversationId: config.conversationId ?? sessionId,
+		userId: config.userId,
+		sessionId: telemetrySessionId(config, loopSessionId),
+		conversationId: config.conversationId ?? loopSessionId,
 		agent: config.agent,
 		collector: new AgentRunCollector(),
 	};
@@ -474,6 +525,34 @@ function resolveContentCapture(value: TelemetryContentCapture | undefined): Reso
 	if (capture === true || capture === "full") return "full";
 	if (capture === "summary") return "summary";
 	return "none";
+}
+
+/**
+ * Context a new span is parented to: the explicit `parent`, else the active
+ * span, else (for a root span) the W3C context in the `TRACEPARENT` env var set
+ * by a launching process that already owns a trace. A missing or invalid
+ * `TRACEPARENT` leaves the active context untouched. The header is parsed here
+ * rather than through the global propagator, so hosts that inject a tracer
+ * without registering a propagator get the same parent.
+ */
+function resolveParentContext(parent: Span | undefined): OtelContext {
+	const { context, trace } = otelApi();
+	const active = context.active();
+	if (parent) return trace.setSpan(active, parent);
+	if (trace.getSpan(active)) return active;
+	const remote = parseTraceparent(process.env.TRACEPARENT);
+	return remote ? trace.setSpanContext(active, remote) : active;
+}
+
+const TRACEPARENT_RE = /^00-([0-9a-f]{32})-([0-9a-f]{16})-([0-9a-f]{2})$/;
+
+/** W3C `traceparent` (version 00) to a remote span context; undefined when malformed. */
+function parseTraceparent(value: string | undefined): SpanContext | undefined {
+	const match = value ? TRACEPARENT_RE.exec(value.trim()) : null;
+	if (!match) return undefined;
+	const { isValidSpanId, isValidTraceId } = otelApi();
+	if (!isValidTraceId(match[1]) || !isValidSpanId(match[2])) return undefined;
+	return { traceId: match[1], spanId: match[2], traceFlags: Number.parseInt(match[3], 16), isRemote: true };
 }
 
 /**
@@ -511,12 +590,14 @@ function startSpan(
 		attrs[GenAIAttr.ConversationId] = telemetry.conversationId;
 	}
 	if (attrCtx.agent) applyAgentAttributes(attrs, attrCtx.agent);
+	if (telemetry.userId) attrs[SemconvAttr.UserId] = telemetry.userId;
+	if (telemetry.sessionId) attrs[SemconvAttr.SessionId] = telemetry.sessionId;
 	if (telemetry.config.attributes) Object.assign(attrs, telemetry.config.attributes);
 	const dynamicAttributes = resolveDynamicAttributes(telemetry, attrCtx);
 	if (dynamicAttributes) Object.assign(attrs, dynamicAttributes);
 	if (options.attributes) Object.assign(attrs, options.attributes);
 
-	const ctx = options.parent ? trace.setSpan(context.active(), options.parent) : context.active();
+	const ctx = resolveParentContext(options.parent);
 	const span = telemetry.tracer.startSpan(
 		name,
 		{ kind: options.spanKind, attributes: attrs, startTime: options.startTime },
@@ -541,6 +622,8 @@ function buildTelemetryAttributeContext(
 		model: options.model,
 		agent: normalizedTelemetryAgent(telemetry),
 		conversationId: telemetry.conversationId,
+		sessionId: telemetry.sessionId,
+		userId: telemetry.userId,
 		stepNumber: options.stepNumber,
 		toolCallId: options.toolCallId,
 		toolName: options.toolName,
@@ -610,8 +693,6 @@ function mapProviderNameToOtel(provider: string | undefined): string | undefined
 		case "amazon-bedrock":
 			return "aws.bedrock";
 		case "google":
-		case "google-antigravity":
-		case "google-gemini-cli":
 			return "gcp.gemini";
 		case "google-vertex":
 			return "gcp.vertex_ai";
@@ -703,7 +784,7 @@ function safeOnSpanEnd(telemetry: AgentTelemetry | undefined, ctx: TelemetryHook
 export function startInvokeAgentSpan(telemetry: AgentTelemetry | undefined, model: Model): Span | undefined {
 	const agentName = telemetry?.agent ? normalizeAgentIdentity(telemetry, telemetry.agent).name : undefined;
 	const name = agentName ? `invoke_agent ${agentName}` : "invoke_agent";
-	return startSpan(telemetry, "invoke_agent", name, { spanKind: SpanKind.INTERNAL, model });
+	return startSpan(telemetry, "invoke_agent", name, { spanKind: SPAN_KIND_INTERNAL, model });
 }
 
 /** Stamp the final step count on the `invoke_agent` span. */
@@ -726,7 +807,7 @@ export function startChatSpan(
 	},
 ): Span | undefined {
 	const span = startSpan(telemetry, "chat", `chat ${model.id}`, {
-		spanKind: SpanKind.CLIENT,
+		spanKind: SPAN_KIND_CLIENT,
 		model,
 		parent: options.parent,
 		stepNumber: options.stepNumber,
@@ -936,7 +1017,7 @@ function serializeFullOutputMessagesForTelemetry(message: AssistantMessage): str
 function messageToOtelInputMessage(message: Message): OtelInputMessage {
 	switch (message.role) {
 		case "assistant":
-			return { role: "assistant", parts: assistantContentToOtelParts(message.content) };
+			return { role: "assistant", parts: messageContentToOtelParts(message.content) };
 		case "toolResult":
 			return {
 				role: "tool",
@@ -946,7 +1027,7 @@ function messageToOtelInputMessage(message: Message): OtelInputMessage {
 						type: "tool_call_response",
 						id: message.toolCallId,
 						response: {
-							content: textOrImageContentToOtelParts(message.content),
+							content: messageContentToOtelParts(message.content),
 							details: message.details,
 							is_error: message.isError,
 						},
@@ -954,19 +1035,19 @@ function messageToOtelInputMessage(message: Message): OtelInputMessage {
 				],
 			};
 		default:
-			return { role: message.role, parts: textOrImageContentToOtelParts(message.content) };
+			return { role: message.role, parts: messageContentToOtelParts(message.content) };
 	}
 }
 
 function assistantMessageToOtelOutputMessage(message: AssistantMessage): OtelOutputMessage {
 	return {
 		role: "assistant",
-		parts: assistantContentToOtelParts(message.content),
+		parts: messageContentToOtelParts(message.content),
 		finish_reason: mapStopReason(message.stopReason) ?? message.stopReason ?? "stop",
 	};
 }
 
-function textOrImageContentToOtelParts(content: Message["content"]): OtelMessagePart[] {
+function messageContentToOtelParts(content: Message["content"]): OtelMessagePart[] {
 	if (typeof content === "string") return [{ type: "text", content }];
 	const parts: OtelMessagePart[] = [];
 	for (const part of content) {
@@ -987,30 +1068,6 @@ function textOrImageContentToOtelParts(content: Message["content"]): OtelMessage
 				parts.push({ type: "tool_call", id: part.id, name: part.name, arguments: part.arguments });
 				break;
 			default:
-				break;
-		}
-	}
-	return parts;
-}
-
-function assistantContentToOtelParts(content: AssistantMessage["content"]): OtelMessagePart[] {
-	const parts: OtelMessagePart[] = [];
-	for (const part of content) {
-		switch (part.type) {
-			case "text":
-				parts.push({ type: "text", content: part.text });
-				break;
-			case "image":
-				parts.push({ type: "blob", modality: "image", mime_type: part.mimeType, content: part.data });
-				break;
-			case "thinking":
-				parts.push({ type: "reasoning", content: part.thinking });
-				break;
-			case "redactedThinking":
-				parts.push({ type: "reasoning", content: part.data });
-				break;
-			case "toolCall":
-				parts.push({ type: "tool_call", id: part.id, name: part.name, arguments: part.arguments });
 				break;
 		}
 	}
@@ -1155,16 +1212,18 @@ export async function finishChatSpan(
 	},
 ): Promise<void> {
 	if (!span) return;
-	applyChatResponseAttributes(span, message);
+	applyChatResponseAttributes(span, message, options.modelId);
 	applyUsageAttributes(span, message.usage);
 	applyGatewayAttributes(span, options.responseHeaders, options.baseUrl);
-	const cost = applyCostEstimate(telemetry, span, message, options.serviceTier, options.stepNumber, options.modelId);
+	// A Stencil request opts into a maximum speed; a downgrade or missing echo must not be costed as that speed.
+	const usageTier = message.provider === "stencil" ? message.serviceTier : options.serviceTier;
+	const cost = applyCostEstimate(telemetry, span, message, usageTier, options.stepNumber, options.modelId);
 	if (telemetry) {
 		await emitChatUsage(telemetry, span, {
 			operation: GenAIOperation.Chat,
 			model: message.model,
 			provider: message.provider,
-			serviceTier: options.serviceTier,
+			serviceTier: usageTier,
 			stepNumber: options.stepNumber,
 			usage: message.usage,
 			applied: cost,
@@ -1186,6 +1245,8 @@ export async function finishChatSpan(
 		model: undefined,
 		agent: normalizedTelemetryAgent(telemetry),
 		conversationId: telemetry?.conversationId,
+		sessionId: telemetry?.sessionId,
+		userId: telemetry?.userId,
 		stepNumber: options.stepNumber,
 	});
 	applyTerminalStatus(span, message.stopReason, message.errorMessage);
@@ -1215,10 +1276,10 @@ export function failChatSpan(
 	if (err instanceof Error) {
 		span.recordException(err);
 		span.setAttribute(GenAIAttr.ErrorType, options.errorType ?? err.name ?? "Error");
-		span.setStatus({ code: SpanStatusCode.ERROR, message: err.message });
+		span.setStatus({ code: SPAN_STATUS_ERROR, message: err.message });
 	} else {
 		span.setAttribute(GenAIAttr.ErrorType, options.errorType ?? "Error");
-		span.setStatus({ code: SpanStatusCode.ERROR, message: String(err) });
+		span.setStatus({ code: SPAN_STATUS_ERROR, message: String(err) });
 	}
 	telemetry?.collector.failChat(span, {
 		errorType: options.errorType ?? (err instanceof Error ? err.name || "Error" : "Error"),
@@ -1226,8 +1287,11 @@ export function failChatSpan(
 	span.end();
 }
 
-function applyChatResponseAttributes(span: Span, message: AssistantMessage): void {
-	span.setAttribute(GenAIAttr.ResponseModel, message.model);
+function applyChatResponseAttributes(span: Span, message: AssistantMessage, requestedModelId?: string): void {
+	// A provider that promoted `model` to a served fallback has named the serving model;
+	// `upstreamModel` can still hold the declined primary's signed id.
+	const promoted = requestedModelId !== undefined && message.model !== requestedModelId;
+	span.setAttribute(GenAIAttr.ResponseModel, promoted ? message.model : (message.upstreamModel ?? message.model));
 	if (message.responseId) span.setAttribute(GenAIAttr.ResponseId, message.responseId);
 	if (message.upstreamProvider) {
 		span.setAttribute(OmpGenAIAttr.ResponseUpstreamProvider, message.upstreamProvider);
@@ -1585,7 +1649,7 @@ function mapStopReason(reason: StopReason | undefined): string | undefined {
 function applyTerminalStatus(span: Span, stopReason: StopReason | undefined, errorMessage: string | undefined): void {
 	if (stopReason === "error" || stopReason === "aborted") {
 		span.setAttribute(GenAIAttr.ErrorType, stopReason);
-		span.setStatus({ code: SpanStatusCode.ERROR, message: errorMessage ?? stopReason });
+		span.setStatus({ code: SPAN_STATUS_ERROR, message: errorMessage ?? stopReason });
 	}
 }
 
@@ -1619,7 +1683,7 @@ export async function recordManualChatTelemetry(
 	const span =
 		options.span ??
 		startSpan(telemetry, "chat", `chat ${options.model.id}`, {
-			spanKind: SpanKind.CLIENT,
+			spanKind: SPAN_KIND_CLIENT,
 			model: options.model,
 			parent: options.parent,
 			stepNumber: options.stepNumber,
@@ -1727,7 +1791,7 @@ export async function recordJudgmentTelemetry(
 		attributes[OmpGenAIAttr.JudgmentCachedQuestions] = options.cachedQuestions;
 	}
 	const span = startSpan(telemetry, "judgment", `judgment ${options.model}`, {
-		spanKind: SpanKind.CLIENT,
+		spanKind: SPAN_KIND_CLIENT,
 		attributes,
 		startTime: options.startTime,
 	});
@@ -1832,12 +1896,13 @@ export interface InstrumentedChatSpanOptions {
  * active span → `finishChatSpan` on success, `failChatSpan` on throw.
  *
  * Short-circuits when `telemetry` is `undefined` so cost / overhead stays at
- * zero for installations without an OTEL SDK.
+ * zero for installations without an OTEL SDK. `onAttempt` sees every
+ * completion, including failures a `retry` replaces, for billing.
  */
 export async function instrumentedCompleteSimple<TApi extends Api>(
 	model: Model<TApi>,
 	ctx: Context,
-	options: SimpleStreamOptions & { onAttempt?: (message: AssistantMessage) => void },
+	{ onAttempt, ...options }: SimpleStreamOptions & { onAttempt?: (message: AssistantMessage) => void },
 	span: InstrumentedChatSpanOptions,
 ): Promise<AssistantMessage> {
 	const { telemetry, parent, oneshotKind } = span;
@@ -1882,11 +1947,13 @@ export async function instrumentedCompleteSimple<TApi extends Api>(
 			// oneshots. `getResponseHeaders` hands the failed attempt's headers to
 			// the retry layer — an AssistantMessage carries none, so this is what
 			// makes `retry-after` on a real 429/529 actually honored.
-			const runOnce = () => {
+			const runOnce = async () => {
 				// Clear first so a previous attempt's `retry-after` can never be
 				// reused for a later failure that arrived without headers.
 				capturedHeaders = undefined;
-				return complete(model, ctx, { ...options, onResponse: captureOnResponse });
+				const message = await complete(model, ctx, { ...options, onResponse: captureOnResponse });
+				onAttempt?.(message);
+				return message;
 			};
 			const message = span.retry
 				? await retryTransientCompletion(runOnce, {
@@ -1940,7 +2007,7 @@ export function startExecuteToolSpan(
 	};
 	if (options.tool?.description) attrs[GenAIAttr.ToolDescription] = options.tool.description;
 	const span = startSpan(telemetry, "execute_tool", `execute_tool ${options.toolName}`, {
-		spanKind: SpanKind.INTERNAL,
+		spanKind: SPAN_KIND_INTERNAL,
 		parent: options.parent,
 		toolCallId: options.toolCallId,
 		toolName: options.toolName,
@@ -1972,6 +2039,7 @@ export function finishExecuteToolSpan(
 		readonly status?: ToolStatus;
 		readonly errorMessage?: string;
 		readonly errorObject?: unknown;
+		readonly sanitizeText?: (text: string) => string;
 		readonly toolCallId: string;
 		readonly toolName: string;
 	},
@@ -1987,10 +2055,16 @@ export function finishExecuteToolSpan(
 		model: undefined,
 		agent: normalizedTelemetryAgent(telemetry),
 		conversationId: telemetry?.conversationId,
+		sessionId: telemetry?.sessionId,
+		userId: telemetry?.userId,
 		toolCallId: options.toolCallId,
 		toolName: options.toolName,
 	});
 	const status: ToolStatus = options.status ?? (options.isError ? "error" : "ok");
+	const error = options.errorObject instanceof Error ? options.errorObject : undefined;
+	const sanitize = options.sanitizeText;
+	const errorName = error && (sanitize ? sanitize(error.name) : error.name);
+	const errorMessage = error && (sanitize ? sanitize(error.message) : error.message);
 	let errorType: string | undefined;
 	// `status` is the source of truth for the wire-level `error.type`. The
 	// underlying `errorObject` (if any) still gets a `recordException` so the
@@ -1998,20 +2072,25 @@ export function finishExecuteToolSpan(
 	// category (`tool_blocked`, `tool_aborted`, …) instead of the JS class
 	// name. This keeps dashboards groupable on one column.
 	if (status !== "ok") {
-		errorType =
-			status === "error" && options.errorObject instanceof Error
-				? options.errorObject.name || "Error"
-				: STATUS_ERROR_TYPE[status];
+		errorType = status === "error" && error ? errorName || "Error" : STATUS_ERROR_TYPE[status];
 		span.setAttribute(GenAIAttr.ErrorType, errorType);
 		span.setAttribute(EXECUTE_TOOL_STATUS_ATTR, status);
-		const msg =
-			options.errorObject instanceof Error ? options.errorObject.message : (options.errorMessage ?? errorType);
-		span.setStatus({ code: SpanStatusCode.ERROR, message: msg });
+		const msg = errorMessage ?? options.errorMessage ?? errorType;
+		span.setStatus({ code: SPAN_STATUS_ERROR, message: msg });
 	} else {
 		span.setAttribute(EXECUTE_TOOL_STATUS_ATTR, status);
 	}
-	if (options.errorObject instanceof Error) {
-		span.recordException(options.errorObject);
+	if (error) {
+		if (sanitize) {
+			const stack = error.stack;
+			span.recordException({
+				name: errorName ?? "Error",
+				message: errorMessage ?? "",
+				stack: stack && sanitize(stack),
+			});
+		} else {
+			span.recordException(error);
+		}
 	}
 	telemetry?.collector.endTool(span, { status, errorType });
 	span.end();
@@ -2076,6 +2155,8 @@ export function finishInvokeAgentSpan(
 		model: undefined,
 		agent: normalizedTelemetryAgent(telemetry),
 		conversationId: telemetry?.conversationId,
+		sessionId: telemetry?.sessionId,
+		userId: telemetry?.userId,
 	});
 	if (telemetry && snapshot && telemetry.collector.markRunEnded()) {
 		fireOnRunEnd(telemetry, snapshot.summary, snapshot.coverage);
@@ -2083,7 +2164,7 @@ export function finishInvokeAgentSpan(
 	if (options.errorObject instanceof Error) {
 		span.recordException(options.errorObject);
 		span.setAttribute(GenAIAttr.ErrorType, options.errorObject.name || "Error");
-		span.setStatus({ code: SpanStatusCode.ERROR, message: options.errorObject.message });
+		span.setStatus({ code: SPAN_STATUS_ERROR, message: options.errorObject.message });
 	}
 	span.end();
 	return snapshot;
@@ -2184,6 +2265,7 @@ function applyAggregateAttributes(span: Span, summary: AgentRunSummary, coverage
  */
 export function runInActiveSpan<T>(span: Span | undefined, fn: () => Promise<T>): Promise<T> {
 	if (!span) return fn();
+	const { context, trace } = otelApi();
 	return context.with(trace.setSpan(context.active(), span), fn);
 }
 
@@ -2215,7 +2297,7 @@ export function recordHandoff(
 			: `handoff to ${toAgent.name}`
 		: "handoff";
 	const span = startSpan(telemetry, "handoff", name, {
-		spanKind: SpanKind.INTERNAL,
+		spanKind: SPAN_KIND_INTERNAL,
 		parent: options.parent,
 		attributes: { ...attrs, ...options.attributes },
 	});
@@ -2226,6 +2308,8 @@ export function recordHandoff(
 		model: undefined,
 		agent: toAgent,
 		conversationId: telemetry.conversationId,
+		sessionId: telemetry.sessionId,
+		userId: telemetry.userId,
 	});
 	span.end();
 }
@@ -2240,7 +2324,7 @@ export function setSpanAttribute(span: Span | undefined, key: string, value: Att
 }
 
 /** Re-exports so consumers can write hooks without depending on @opentelemetry/api directly. */
-export { type Attributes, type Span, SpanKind, SpanStatusCode, type Tracer, trace };
+export type { Attributes, Span, SpanKind, SpanStatusCode, Tracer };
 
 function safeJson(value: unknown): string {
 	try {

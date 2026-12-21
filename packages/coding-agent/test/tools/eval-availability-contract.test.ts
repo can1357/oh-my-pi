@@ -9,6 +9,7 @@ import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { EvalTool } from "@oh-my-pi/pi-coding-agent/tools/eval";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { restoreEnvValue } from "../helpers/settings-test-state";
+import { toolSession } from "../helpers/ucodingagen7";
 
 function languages(tool: EvalTool): string[] {
 	const wire = toolWireSchema(tool) as { properties: { language: { enum?: string[]; const?: string } } };
@@ -22,7 +23,7 @@ describe("eval Python availability contract", () => {
 	let savedJs: string | undefined;
 
 	beforeEach(() => {
-		dir = TempDir.createSync("@eval-availability-contract-");
+		dir = TempDir.createSync("eval-availability-contract-");
 		savedPy = Bun.env.PI_PY;
 		savedJs = Bun.env.PI_JS;
 		delete Bun.env.PI_PY;
@@ -38,13 +39,7 @@ describe("eval Python availability contract", () => {
 	});
 
 	function session(overrides: Record<string, unknown> = {}): ToolSession {
-		return {
-			cwd: dir.path(),
-			hasUI: false,
-			getSessionFile: () => null,
-			getSessionSpawns: () => null,
-			settings: Settings.isolated(overrides),
-		};
+		return toolSession(dir.path(), { settings: Settings.isolated(overrides) });
 	}
 
 	it("publishes a failed probe before the next schema and prelude are requested", async () => {

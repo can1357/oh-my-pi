@@ -2,9 +2,9 @@
  * Project-local `tui` tool: run and debug pi-tui apps headlessly. Each session
  * spawns a TypeScript/JavaScript entry or executable on a real PTY: ConPTY on
  * Windows, Bun's controlling terminal on POSIX. `OMP_TUI_DEBUG` points at the
- * local IPC endpoint served by an omp/pi-tui host. Injected input
- * rides the app's own input path, while renderer and component queries inspect
- * the last painted frame.
+ * local IPC endpoint served by an omp/pi-ui host. Injected input
+ * rides the app's own input path, while renderer and surface queries inspect
+ * the last presented frame and the live surface tree.
  *
  * kitty's real terminal core (screen.c + vt-parser.c via kitty-vt-wasm)
  * tracks every PTY byte, so `screen` (and the socketless `text` fallback)
@@ -14,8 +14,10 @@
  * are written back to the child, so capability probes resolve as on a real
  * terminal instead of timing out.
  *
- * Sessions live in this module for the lifetime of the agent session; the
- * child and its terminal are torn down on `stop` or shutdown.
+ * Sessions belong to the tool instance that started them: the module is
+ * evaluated once per process, but each agent session (subagents included)
+ * calls the factory and gets its own session map. A session's child and
+ * terminal are torn down on `stop` or when its owning agent session shuts down.
  */
 
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -683,8 +685,6 @@ interface Session {
 	closed: boolean;
 }
 
-const sessions = new Map<string, Session>();
-
 /** Appends one PTY chunk to the session's capped raw capture. */
 function capture(session: Session, chunk: Uint8Array) {
 	if (session.closed) return;
@@ -773,16 +773,6 @@ function request(
 	return promise;
 }
 
-function need(session: string | undefined): Session {
-	const name = session ?? "main";
-	const found = sessions.get(name);
-	if (!found) {
-		const names = [...sessions.keys()].join(", ") || "none";
-		throw new Error(`no session "${name}" (running: ${names})`);
-	}
-	return found;
-}
-
 function sleep(ms: number): Promise<null> {
 	const { promise, resolve } = Promise.withResolvers<null>();
 	setTimeout(() => resolve(null), ms);
@@ -804,7 +794,6 @@ function disposeSession(session: Session) {
 	} finally {
 		session.screen.dispose();
 		rmSync(session.dir, { recursive: true, force: true });
-		sessions.delete(session.name);
 	}
 }
 
@@ -1089,6 +1078,19 @@ function bunRuntime(): string {
 }
 
 const factory = (omp: ToolHost) => {
+	// Per instance: with a process-wide map, one agent session's shutdown
+	// would kill every other session's terminals.
+	const sessions = new Map<string, Session>();
+
+	const need = (name = "main"): Session => {
+		const found = sessions.get(name);
+		if (!found) {
+			const names = [...sessions.keys()].join(", ") || "none";
+			throw new Error(`no session "${name}" (running: ${names})`);
+		}
+		return found;
+	};
+
 	const startSession = async (params: TuiParams): Promise<string> => {
 		const name = params.name ?? "main";
 		if (sessions.has(name)) {
@@ -1254,6 +1256,7 @@ const factory = (omp: ToolHost) => {
 			return text;
 		} catch (error) {
 			if (session) {
+				sessions.delete(name);
 				// Cleanup failures must not mask the launch error being reported.
 				await stopSession(session).catch(() => {});
 			} else {
@@ -1268,15 +1271,15 @@ const factory = (omp: ToolHost) => {
 		name: "tui",
 		label: "TUI Debug",
 		description:
-			"Run and debug omp/pi-tui apps headlessly on a real PTY plus the " +
+			"Run and debug omp/pi-ui apps headlessly on a real PTY plus the " +
 			"OMP_TUI_DEBUG socket. Start defaults to omp itself " +
 			"(packages/coding-agent/src/cli.ts); override with file (a TS/JS entry, e.g. " +
-			"file: \"packages/tui/examples/debug-demo.ts\") or bin (an executable name/path), plus optional rows/cols and args. Any omp/pi-tui app serves " +
+			"file: \"packages/tui/examples/debug-demo.tsx\") or bin (an executable name/path), plus optional rows/cols and args. Any omp/pi-ui app serves " +
 			"OMP_TUI_DEBUG. Ops: text (viewport screenshot as plain text), screen " +
 			"(plain-text screen from kitty's real terminal core — works for any app, no " +
 			"debug socket needed; peek=N prepends N scrollback lines), frame (full " +
-			"document), tree (component tree with ids/rects/focus), values (widget " +
-			"values JSON), info, keys (spec like \"tab C-c enter 'literal'\"), type " +
+			"document: history + screen), tree (surface node tree with keys/focus), values (props " +
+			"and widget state of interactive nodes as JSON), info, keys (spec like \"tab C-c enter 'literal'\"), type " +
 			"(literal text through the input decoder), paste (bracketed paste), mouse " +
 			"(x,y,action: click|right-click|middle-click|move|drag|release|wheel-up|" +
 			"wheel-down), send (raw bytes to the terminal, \\e/\\xNN escapes), resize " +
@@ -1380,6 +1383,7 @@ const factory = (omp: ToolHost) => {
 				}
 				case "stop": {
 					const session = need(params.name);
+					sessions.delete(session.name);
 					const code = await stopSession(session);
 					return reply(`stopped "${session.name}" (exit ${code})`);
 				}

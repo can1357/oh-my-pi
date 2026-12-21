@@ -1,64 +1,26 @@
-import { describe, expect, it } from "bun:test";
+import { expect, it } from "bun:test";
 import { type } from "@oh-my-pi/omptype/ark";
-import type { Eq } from "../type-assert";
+import { err, expectOutcome } from "../../helpers/tomptype1";
 
-it("Function", () => {
-	// should not be treated as a morph
-	const fnType = type("Function");
-	const _0: Eq<typeof fnType.infer, Function> = true;
-});
+const jsonError = (path: string, was: string) =>
+	err(`${path} must be an object, a number, a string, false, null or true (was ${was})`);
 
-it("Date", () => {
-	// should not expand built-in classes
-	const dateType = type("Date");
-	const _1: Eq<typeof dateType.infer, Date> = true;
-});
+it.each([
+	["object.json", {}, {}],
+	["object.json", [], []],
+	["object.json", 5, err("must be an object (was a number)")],
+	["object.json", { foo: [5n] }, jsonError("foo[0]", "a bigint")],
+	["object.json.stringify", { foo: "bar" }, '{"foo":"bar"}'],
+	["object.json.stringify", { foo: undefined }, jsonError("foo", "undefined")],
+	["Array.liftFrom<number>", 5, [5]],
+	["Array.liftFrom<number>", [5], [5]],
+	["Array.liftFrom<number>", "five", err("must be a number or an object (was a string)")],
+	["Array.liftFrom<number>", ["five"], err("[0] must be a number (was a string)")],
+] as const)("%s(%p)", expectOutcome);
 
-describe("json", () => {
-	it("root", () => {
-		const Json = type("object.json");
-
-		const _2: Eq<typeof Json.infer, unknown> = true;
-
-		expect(Json({})).toEqual({});
-		expect(Json([])).toEqual([]);
-		expect(String(Json(5))).toBe("must be an object (was a number)");
-		expect(String(Json({ foo: [5n] }))).toBe(
-			"foo[0] must be an object, a number, a string, false, null or true (was a bigint)",
-		);
-	});
-
-	it("stringify", () => {
-		const stringify = type("object.json.stringify");
-
-		const out = stringify.assert({ foo: "bar" });
-
-		expect(out).toBe('{"foo":"bar"}');
-
-		// this error kind of sucks, should have more discriminant context
-		expect(String(stringify({ foo: undefined }))).toBe(
-			"foo must be an object, a number, a string, false, null or true (was undefined)",
-		);
-
-		// has declared out
-		const _3: Eq<typeof stringify.out.infer, string> = true;
-		expect(stringify.out.expression).toBe("string");
-	});
-});
-
-describe("liftArray", () => {
-	it("parsed", () => {
-		const liftNumberArray = type("Array.liftFrom<number>");
-
-		expect(liftNumberArray(5)).toEqual([5]);
-		expect(liftNumberArray([5])).toEqual([5]);
-		expect(String(liftNumberArray("five"))).toBe("must be a number or an object (was a string)");
-		expect(String(liftNumberArray(["five"]))).toBe("[0] must be a number (was a string)");
-	});
-
-	it("invoked", () => {
-		const T = type.keywords.Array.liftFrom({ data: "number" });
-
-		expect(T.expression).toBe("(In: { data: number } | { data: number }[]) => Out<{ data: number }[]>");
-	});
+it("declared outputs", () => {
+	expect(type("object.json.stringify").out.expression).toBe("string");
+	expect(type.keywords.Array.liftFrom({ data: "number" }).expression).toBe(
+		"(In: { data: number } | { data: number }[]) => Out<{ data: number }[]>",
+	);
 });

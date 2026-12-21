@@ -1,6 +1,5 @@
 use std::time::Duration;
 
-use enigo::{Axis, Button, Direction, Enigo, Mouse, Settings};
 use windows_sys::Win32::{
 	Foundation::HWND,
 	UI::{
@@ -12,7 +11,7 @@ use windows_sys::Win32::{
 use super::{
 	super::{
 		backend::{DeliveryMode, ElementInput, Modifiers, MouseButton, PointerEvent},
-		control,
+		control, cursor,
 		error::{CoreResult, DesktopError},
 		keys::{KeyDirection, KeyName, hold_keys as with_held_keys},
 		types::Target,
@@ -21,12 +20,17 @@ use super::{
 	window,
 };
 
-pub(super) fn create_global_input() -> CoreResult<Enigo> {
+/// Puts the process and the desktop worker thread in per-monitor physical
+/// coordinates before input or capture observes desktop geometry.
+pub(super) fn init_global_input() -> CoreResult<()> {
 	use windows_sys::Win32::UI::HiDpi::{
-		DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE, SetThreadDpiAwarenessContext,
+		DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE, PROCESS_PER_MONITOR_DPI_AWARE,
+		SetProcessDpiAwareness, SetThreadDpiAwarenessContext,
 	};
 
-	let _ = enigo::set_dpi_awareness();
+	// SAFETY: a valid awareness value; fails harmlessly once the process
+	// already chose one.
+	let _ = unsafe { SetProcessDpiAwareness(PROCESS_PER_MONITOR_DPI_AWARE) };
 	// SAFETY: the constant is a valid DPI context. Backend initialization runs
 	// on the dedicated desktop worker, whose Win32 queries must stay physical
 	// even when the embedding process has already fixed a different DPI mode.
@@ -35,13 +39,7 @@ pub(super) fn create_global_input() -> CoreResult<Enigo> {
 			"cannot enable physical desktop coordinates on the input worker",
 		));
 	}
-	Enigo::new(&Settings { open_prompt_to_get_permissions: false, ..Settings::default() }).map_err(
-		|error| DesktopError::input_failed(format!("Win32 input initialization failed: {error}")),
-	)
-}
-
-fn enigo_error(error: impl std::fmt::Display) -> DesktopError {
-	DesktopError::input_failed(format!("Win32 global input failed: {error}"))
+	Ok(())
 }
 
 /// Retains cleanup failures even when delivery itself already failed.
@@ -54,14 +52,6 @@ fn completed(result: CoreResult<()>, cleanup: CoreResult<()>) -> CoreResult<()> 
 		},
 		(Err(error), _) | (_, Err(error)) => Err(error),
 		(Ok(()), Ok(())) => Ok(()),
-	}
-}
-
-const fn button_to_enigo(button: MouseButton) -> Button {
-	match button {
-		MouseButton::Left => Button::Left,
-		MouseButton::Right => Button::Right,
-		MouseButton::Middle => Button::Middle,
 	}
 }
 
@@ -93,25 +83,21 @@ fn keyboard_layout(target: Option<HWND>) -> HKL {
 	)
 }
 
-fn global_button(input: &mut Enigo, button: MouseButton, direction: Direction) -> CoreResult<()> {
+fn global_button(button: MouseButton, down: bool) -> CoreResult<()> {
 	control::check()?;
-	input
-		.button(button_to_enigo(button), direction)
-		.map_err(enigo_error)
+	foreground::button(button, down)
 }
 
 fn with_global_keys(
-	input: &mut Enigo,
 	keys: &[KeyName],
-	operation: impl FnOnce(&mut Enigo) -> CoreResult<()>,
+	operation: impl FnOnce() -> CoreResult<()>,
 ) -> CoreResult<()> {
-	foreground::with_desktop_keys(keys, || operation(input))
+	foreground::with_desktop_keys(keys, operation)
 }
 
 fn with_global_modifiers(
-	input: &mut Enigo,
 	modifiers: Modifiers,
-	operation: impl FnOnce(&mut Enigo) -> CoreResult<()>,
+	operation: impl FnOnce() -> CoreResult<()>,
 ) -> CoreResult<()> {
 	let mut keys = [KeyName::Shift; 4];
 	let mut count = 0;
@@ -119,94 +105,77 @@ fn with_global_modifiers(
 		keys[index] = key;
 		count = index + 1;
 	}
-	with_global_keys(input, &keys[..count], operation)
+	with_global_keys(&keys[..count], operation)
 }
 
-fn scroll_steps(delta: f64) -> i32 {
-	if delta.abs() < f64::EPSILON {
-		0
-	} else {
-		let magnitude = ((delta.abs() + 50.0) / 100.0).floor().max(1.0);
-		delta.signum() as i32 * magnitude.min(f64::from(i32::MAX)) as i32
-	}
+const WHEEL_DELTA: i32 = 120;
+/// Largest `background_wheel` notch count; `wheel_amount` reuses it as the UIA
+/// step cap.
+pub(super) const MAX_BACKGROUND_WHEEL_STEPS: u32 = (i16::MAX as i32 / WHEEL_DELTA) as u32;
+
+/// Both background routes accept only wheel steps that fit one posted message.
+pub(super) fn background_wheel(steps: i32) -> CoreResult<i16> {
+	let wheel = steps.saturating_mul(WHEEL_DELTA);
+	i16::try_from(wheel)
+		.map_err(|_| DesktopError::input_failed(format!("scroll delta {wheel} exceeds Win32 range")))
 }
 
-fn global_pointer(input: &mut Enigo, event: PointerEvent) -> CoreResult<()> {
+fn global_pointer(event: PointerEvent) -> CoreResult<()> {
 	match event {
 		PointerEvent::Click { x, y, button, count, modifiers } => {
-			with_global_modifiers(input, modifiers, |input| {
+			with_global_modifiers(modifiers, || {
 				foreground::move_pointer(x, y)?;
 				for _ in 0..count {
 					// A press is always released: a cancel stops the next press.
 					control::check()?;
-					let pressed = global_button(input, button, Direction::Press);
-					let released = control::cleanup(|| global_button(input, button, Direction::Release));
+					let pressed = global_button(button, true);
+					let released = control::cleanup(|| global_button(button, false));
 					completed(pressed, released)?;
 				}
 				Ok(())
 			})
 		},
-		PointerEvent::Hold { x, y, button, keys, duration } => {
-			with_global_keys(input, &keys, |input| {
-				foreground::move_pointer(x, y)?;
-				control::bounded_hold(duration, |down| {
-					global_button(
-						input,
-						button,
-						if down {
-							Direction::Press
-						} else {
-							Direction::Release
-						},
-					)
-				})
-			})
-		},
+		PointerEvent::Hold { x, y, button, keys, duration } => with_global_keys(&keys, || {
+			foreground::move_pointer(x, y)?;
+			control::bounded_hold(duration, |down| global_button(button, down))
+		}),
 		PointerEvent::Move { x, y } => foreground::move_pointer(x, y),
 		PointerEvent::Drag { path, button, modifiers, mut keys } => {
 			control::add_modifiers(&mut keys, modifiers);
 			let Some(&(start_x, start_y)) = path.first() else {
 				return Err(DesktopError::input_failed("drag path is empty"));
 			};
-			with_global_keys(input, &keys, |input| {
+			with_global_keys(&keys, || {
 				foreground::move_pointer(start_x, start_y)?;
 				control::check()?;
-				let movement = global_button(input, button, Direction::Press).and_then(|()| {
+				let mut held = cursor::Pressed::default();
+				let movement = global_button(button, true).and_then(|()| {
+					held = cursor::begin_drag((start_x, start_y));
 					path.iter().skip(1).try_for_each(|&(x, y)| {
 						control::wait(Duration::from_millis(16))?;
-						foreground::move_pointer(x, y)
+						foreground::move_pointer(x, y)?;
+						held.dragged((x, y));
+						Ok(())
 					})
 				});
-				let release = control::cleanup(|| global_button(input, button, Direction::Release));
+				let release = control::cleanup(|| global_button(button, false));
 				completed(movement, release)
 			})
 		},
 		PointerEvent::Scroll { x, y, dx, dy } => {
 			foreground::move_pointer(x, y)?;
-			let horizontal = scroll_steps(dx);
-			let vertical = scroll_steps(dy);
-			if horizontal != 0 {
-				control::check()?;
-				input
-					.scroll(horizontal, Axis::Horizontal)
-					.map_err(enigo_error)?;
-			}
-			if vertical != 0 {
-				control::check()?;
-				input
-					.scroll(vertical, Axis::Vertical)
-					.map_err(enigo_error)?;
-			}
-			Ok(())
+			foreground::wheel(dx, dy)
 		},
 	}
 }
 
 /// Presses `keys` and releases them. A shortcut fires on its last press, so a
 /// cancel once every key is down no longer fails the call.
-fn global_key_chord(input: &mut Enigo, keys: &[KeyName]) -> CoreResult<()> {
-	with_global_keys(input, keys, |_| Ok(()))
+fn global_key_chord(keys: &[KeyName]) -> CoreResult<()> {
+	with_global_keys(keys, || Ok(()))
 }
+
+pub(super) use background::gesture_route;
 
 mod background {
 	use std::{ffi::c_void, time::Duration};
@@ -235,21 +204,23 @@ mod background {
 
 	use super::{
 		CoreResult, DesktopError, KeyDirection, KeyName, Modifiers, MouseButton, PointerEvent,
-		control, with_held_keys,
+		control, cursor, with_held_keys,
 	};
 	use crate::desktop::win32::{
 		ax::Win32Ax,
 		delivery::{
-			EventKind, TargetTraits, TextUnit, is_chromium_class, non_client_drag_region,
-			posts_double_click, text_input_unsupported, text_units, would_be_silently_dropped,
+			EventKind, TargetTraits, TextUnit, is_chromium_class, is_wpf_class,
+			non_client_drag_region, posts_double_click, text_input_unsupported, text_units,
+			would_be_silently_dropped,
 		},
 		window,
 	};
 
+	include!("../gesture/windows.rs");
+
 	const MK_LBUTTON: usize = 0x0001;
 	const MK_RBUTTON: usize = 0x0002;
 	const MK_MBUTTON: usize = 0x0010;
-	const WHEEL_DELTA: i32 = 120;
 
 	/// Time between a posted button press and its release.
 	const CLICK_HOLD: Duration = Duration::from_millis(35);
@@ -407,22 +378,29 @@ mod background {
 		}
 	}
 
-	fn wheel_wparam(delta: i32) -> CoreResult<WPARAM> {
-		let delta = i16::try_from(delta).map_err(|_| {
-			DesktopError::input_failed(format!("scroll delta {delta} exceeds Win32 range"))
-		})?;
-		Ok(usize::from(u16::from_ne_bytes(delta.to_ne_bytes())) << 16)
+	const fn wheel_wparam(delta: i16) -> WPARAM {
+		(u16::from_ne_bytes(delta.to_ne_bytes()) as usize) << 16
 	}
 
 	/// Posts pointer input to the deepest child window under the point.
 	///
 	/// Toolkits that drop posted clicks still get a single unmodified left
 	/// click when UI Automation can invoke the control under the point, except
-	/// Chromium, whose Invoke reports success without acting.
+	/// Chromium, whose Invoke reports success without acting. While a WPF
+	/// window without a Chromium descendant holds the foreground, its scrolls
+	/// go to the UI Automation scroll container under the point; any other
+	/// WPF scroll is refused, as `main` refuses WPF pointer input.
 	pub(super) fn pointer(ax: &mut Win32Ax, id: &str, event: PointerEvent) -> CoreResult<()> {
 		control::check()?;
 		let root = hwnd(id)?;
 		ensure_integrity(id, root)?;
+		// A scroll with no wheel steps sends nothing, so no route can refuse it.
+		if let PointerEvent::Scroll { dx, dy, .. } = event
+			&& crate::desktop::backend::wheel_notches(dx) == 0
+			&& crate::desktop::backend::wheel_notches(dy) == 0
+		{
+			return Ok(());
+		}
 		let kind = match event {
 			PointerEvent::Click { .. } | PointerEvent::Hold { .. } => EventKind::MouseClick,
 			PointerEvent::Move { .. } => EventKind::MouseMove,
@@ -430,7 +408,10 @@ mod background {
 			PointerEvent::Scroll { .. } => EventKind::MouseScroll,
 		};
 		let class = window::class_name(root);
-		if let Some(reason) = drop_reason(root, &class, kind) {
+		let wpf_scroll = kind == EventKind::MouseScroll
+			&& is_wpf_class(&class)
+			&& !window::has_chromium_descendant(root);
+		if !wpf_scroll && let Some(reason) = drop_reason(root, &class, kind) {
 			if let PointerEvent::Click { x, y, button: MouseButton::Left, count: 1, modifiers } = event
 				&& modifiers == Modifiers::default()
 				&& !is_chromium_class(&class)
@@ -446,6 +427,14 @@ mod background {
 			PointerEvent::Click { x, y, button, count, modifiers } => {
 				let (target, point) = child_at(root, x, y)?;
 				ensure_delivery(id, target, kind)?;
+				if button == MouseButton::Left
+					&& count == 1
+					&& modifiers == Modifiers::default()
+					&& window::native_button(target) == Some(window::NativeButton::Enabled)
+					&& window::click_ignores_point(target)
+				{
+					return window::click_button(target, root);
+				}
 				let (down, up, double, button_flag) = mouse_messages(button);
 				ensure_unmodified(
 					target,
@@ -516,6 +505,7 @@ mod background {
 				with_keys(target, &keys, || {
 					post(target, WM_MOUSEMOVE, 0, start)?;
 					post(target, down, button_flag, start)?;
+					let held = cursor::begin_drag((x, y));
 					let mut end = start;
 					let movement = (|| {
 						control::wait(CLICK_HOLD)?;
@@ -528,6 +518,7 @@ mod background {
 								control::check()?;
 								let next = client_point(target, x, y)?;
 								post(target, WM_MOUSEMOVE, button_flag, next)?;
+								held.dragged((x, y));
 								end = next;
 								control::sent_gap_wait(DRAG_STEP, index == last)
 							})
@@ -537,22 +528,37 @@ mod background {
 				})
 			},
 			PointerEvent::Scroll { x, y, dx, dy } => {
+				let horizontal_steps = crate::desktop::backend::wheel_notches(dx);
+				let vertical_steps = crate::desktop::backend::wheel_notches(dy);
 				let point = screen_point(x, y);
 				// Wheel messages carry screen coordinates; unhandled wheel input
 				// bubbles from the child up its parent chain.
 				let (target, _) = child_under(root, point)?;
+				if wpf_scroll && (target == root || is_wpf_class(&window::class_name(target))) {
+					let (horizontal, vertical) = (horizontal_steps, vertical_steps);
+					if ax.scroll_at_point(root, point, horizontal, vertical)? {
+						return Ok(());
+					}
+					return Err(refusal(
+						id,
+						&class,
+						kind,
+						"WPF ignores posted wheels, and UI Automation scrolls it only through a scroll \
+						 container under the point while the window is in front",
+					));
+				}
 				ensure_delivery(id, target, kind)?;
 				let point = window::logical_screen_point(target, point).ok_or_else(|| {
 					DesktopError::input_failed("cannot map wheel coordinates to the target's DPI")
 				})?;
 				let location = packed_point(point.x, point.y)?;
-				let horizontal = super::scroll_steps(dx).saturating_mul(WHEEL_DELTA);
-				let vertical = super::scroll_steps(dy).saturating_mul(-WHEEL_DELTA);
+				let horizontal = super::background_wheel(horizontal_steps)?;
+				let vertical = super::background_wheel(vertical_steps)?;
 				if horizontal != 0 {
-					post(target, WM_MOUSEHWHEEL, wheel_wparam(horizontal)?, location)?;
+					post(target, WM_MOUSEHWHEEL, wheel_wparam(horizontal), location)?;
 				}
 				if vertical != 0 {
-					post(target, WM_MOUSEWHEEL, wheel_wparam(vertical)?, location)?;
+					post(target, WM_MOUSEWHEEL, wheel_wparam(-vertical), location)?;
 				}
 				Ok(())
 			},
@@ -866,10 +872,98 @@ mod background {
 		}
 		Ok(())
 	}
+
+	#[cfg(test)]
+	mod tests {
+		use windows_sys::Win32::{
+			Graphics::Gdi::ClientToScreen,
+			UI::{
+				HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext},
+				WindowsAndMessaging::{
+					BS_OWNERDRAW, BS_PUSHBUTTON, DestroyWindow, SW_SHOWNOACTIVATE, ShowWindow,
+					WS_VISIBLE,
+				},
+			},
+		};
+
+		use super::*;
+		use crate::desktop::win32::window::tests::{
+			ButtonThread, button, button_parent, click_messages, clicks, pressed_at, record,
+			winforms_button_class,
+		};
+
+		fn left_click_at(button: HWND, x: i32, y: i32) -> PointerEvent {
+			let mut point = POINT { x, y };
+			// SAFETY: the fixture keeps `button` alive; `point` is writable.
+			assert_ne!(unsafe { ClientToScreen(button, &raw mut point) }, 0);
+			PointerEvent::Click {
+				x:         f64::from(point.x),
+				y:         f64::from(point.y),
+				button:    MouseButton::Left,
+				count:     1,
+				modifiers: Modifiers::default(),
+			}
+		}
+
+		#[test]
+		fn left_clicks_send_buttons_their_click_except_owner_drawn_system_buttons() {
+			// Windows made per-monitor aware report physical screen points,
+			// the coordinates pointer input takes.
+			// SAFETY: changes only this test thread's DPI context.
+			unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+			let fixture = ButtonThread::new();
+			let parent_id = fixture.run(|| {
+				// SAFETY: changes only the fixture thread's DPI context.
+				unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+				let parent = button_parent();
+				// Point lookup skips windows that are not shown.
+				// SAFETY: this thread owns parent.
+				unsafe { ShowWindow(parent, SW_SHOWNOACTIVATE) };
+				parent as usize
+			});
+			let parent = parent_id as HWND;
+			let id = parent.expose_provenance().to_string();
+			let mut ax = Win32Ax::new();
+
+			// The button's own synchronous click must finish before pointer
+			// returns.
+			let forms_id = fixture.run(move || {
+				let forms = button(
+					parent_id as HWND,
+					winforms_button_class(),
+					WS_VISIBLE | BS_PUSHBUTTON as u32,
+				);
+				record(forms);
+				forms as usize
+			});
+			let forms = forms_id as HWND;
+			pointer(&mut ax, &id, left_click_at(forms, 10, 10)).unwrap();
+			assert_eq!(fixture.run(|| (clicks(), click_messages())), (1, 1));
+			// SAFETY: the fixture thread owns forms.
+			fixture.run(move || unsafe { DestroyWindow(forms_id as HWND) });
+
+			// A system owner-drawn button may give the point meaning: it is
+			// pressed at the requested point, never sent its click message.
+			let drawn_id = fixture.run(move || {
+				let drawn = button(parent_id as HWND, "BUTTON", WS_VISIBLE | BS_OWNERDRAW as u32);
+				record(drawn);
+				drawn as usize
+			});
+			let drawn = drawn_id as HWND;
+			pointer(&mut ax, &id, left_click_at(drawn, 70, 15)).unwrap();
+			// The queued fixture job follows the posted mouse messages on
+			// the fixture's message loop before reading the recorded result.
+			assert_eq!(fixture.run(pressed_at), Some((70, 15)));
+			assert_eq!(fixture.run(click_messages), 0);
+			// SAFETY: the fixture thread owns parent.
+			fixture.run(move || unsafe { DestroyWindow(parent_id as HWND) });
+		}
+	}
 }
 
 mod foreground {
 	use std::{
+		cell::Cell,
 		ptr::null_mut,
 		time::{Duration, Instant},
 	};
@@ -898,10 +992,12 @@ mod foreground {
 
 	use super::{
 		CoreResult, DesktopError, KeyName, Modifiers, MouseButton, PointerEvent, background, control,
+		cursor,
 	};
 	use crate::desktop::{
 		types::DesktopFocusReturn,
 		win32::{
+			activity,
 			delivery::{TextUnit, text_units},
 			window,
 		},
@@ -926,6 +1022,57 @@ mod foreground {
 	/// is handed back.
 	const DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 
+	/// What a send compares the session's newest input not OMP's
+	/// ([`activity::last_input`]) against.
+	#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+	enum UserBaseline {
+		/// No takeover is sending on this thread.
+		Outside,
+		/// The running takeover began sending when that input was this.
+		Since(Option<Duration>),
+	}
+
+	thread_local! {
+		static USER_BASELINE: Cell<UserBaseline> = const { Cell::new(UserBaseline::Outside) };
+	}
+
+	/// Keeps a takeover's user-input baseline current on this thread until
+	/// dropped, restoring the one it replaced.
+	struct UserWatch(UserBaseline);
+
+	impl UserWatch {
+		fn enter(baseline: Option<Duration>) -> Self {
+			Self(USER_BASELINE.replace(UserBaseline::Since(baseline)))
+		}
+	}
+
+	impl Drop for UserWatch {
+		fn drop(&mut self) {
+			USER_BASELINE.set(self.0);
+		}
+	}
+
+	/// Before each takeover send: refuses once the session has had input that
+	/// was not OMP's (a key, click or pointer move) since the takeover began
+	/// sending, so the user taking over the keyboard or pointer stops it at
+	/// once; releases of what was already pressed still go out. Outside a
+	/// takeover it reads nothing.
+	fn uninterrupted(
+		baseline: UserBaseline,
+		last_input: impl FnOnce() -> CoreResult<Option<Duration>>,
+	) -> CoreResult<()> {
+		match baseline {
+			UserBaseline::Since(baseline) if last_input()? != baseline => {
+				Err(DesktopError::user_intervened(
+					"the user pressed a key, clicked or moved the pointer during this takeover; input \
+					 sent before that may already have landed, nothing more was sent and held keys and \
+					 buttons were released; observe the window again before acting",
+				))
+			},
+			_ => Ok(()),
+		}
+	}
+
 	/// Activates the target for foreground input and hands the foreground back
 	/// to the user's window once the target has consumed it.
 	struct ForegroundGuard {
@@ -940,6 +1087,10 @@ mod foreground {
 			control::check()?;
 			let target = background::hwnd(id)?;
 			background::ensure_integrity(id, target)?;
+			// Finding an element's window can take a while after the lease's
+			// admission check: the session must still be quiet as it comes
+			// forward.
+			activity::activating()?;
 			// SAFETY: GetForegroundWindow has no preconditions.
 			let previous = unsafe { GetForegroundWindow() };
 			if previous.is_null() {
@@ -948,19 +1099,20 @@ mod foreground {
 				));
 			}
 			let mut guard = Self { previous, target, settle, armed: true };
-			if previous != target {
-				let activation = (|| {
+			let activation = activity::activated(|| {
+				if previous != target {
 					let _ = window::activate(target)?;
 					if !window::wait_for_foreground(target, ACTIVATION_TIMEOUT)? {
 						return Err(DesktopError::input_failed(format!(
 							"Windows refused to activate the exact target window {id}; no input was sent"
 						)));
 					}
-					control::wait(Duration::from_millis(20))
-				})();
-				if let Err(error) = activation {
-					return super::completed(Err(error), guard.restore()).map(|()| guard);
+					control::wait(Duration::from_millis(20))?;
 				}
+				Ok(())
+			});
+			if let Err(error) = activation {
+				return super::completed(Err(error), guard.restore()).map(|()| guard);
 			}
 			Ok(guard)
 		}
@@ -968,7 +1120,10 @@ mod foreground {
 		fn run(mut self, operation: impl FnOnce(HWND) -> CoreResult<()>) -> CoreResult<()> {
 			let result = control::check()
 				.and_then(|()| ensure_foreground(self.target))
-				.and_then(|()| operation(self.target));
+				.and_then(|()| {
+					let _watch = UserWatch::enter(activity::last_input()?);
+					operation(self.target)
+				});
 			// Preserve the target's consumption window after any delivery, even
 			// a partial one; a cancel during it leaves sent input reported sent.
 			control::settle(self.settle);
@@ -1083,6 +1238,7 @@ mod foreground {
 	/// newly opened sibling/modal windows never become silent input targets.
 	fn send_to(target: HWND, events: &[INPUT]) -> CoreResult<()> {
 		control::check()?;
+		uninterrupted(USER_BASELINE.get(), activity::last_input)?;
 		ensure_foreground(target)?;
 		send(events)
 	}
@@ -1104,10 +1260,12 @@ mod foreground {
 		if events.is_empty() {
 			return Ok(());
 		}
+		let sending = activity::sending();
 		// SAFETY: `events` is an initialized INPUT slice copied synchronously by
 		// Win32.
 		let sent =
 			unsafe { SendInput(events.len() as u32, events.as_ptr(), size_of::<INPUT>() as i32) };
+		sending.sent(sent != 0);
 		if sent as usize == events.len() {
 			Ok(())
 		} else {
@@ -1118,8 +1276,11 @@ mod foreground {
 			let cleanup = control::cleanup(|| {
 				let mut cleanup = Ok(());
 				for release in releases.iter().rev() {
+					let sending = activity::sending();
 					// SAFETY: release is one initialized INPUT copied synchronously.
-					if unsafe { SendInput(1, release, size_of::<INPUT>() as i32) } != 1 {
+					let released = unsafe { SendInput(1, release, size_of::<INPUT>() as i32) } == 1;
+					sending.sent(released);
+					if !released {
 						cleanup =
 							Err(DesktopError::input_failed("SendInput could not release inserted input"));
 					}
@@ -1221,10 +1382,32 @@ mod foreground {
 	}
 
 	/// Desktop-root input intentionally moves the real cursor without restoring
-	/// it. Enigo's Windows absolute move normalizes only to the primary display;
-	/// use the same virtual-desktop packet as window takeover on every monitor.
+	/// it, with the same virtual-desktop packet as window takeover on every
+	/// monitor.
 	pub(super) fn move_pointer(x: f64, y: f64) -> CoreResult<()> {
 		send(&[move_event(x, y)?])
+	}
+
+	/// Desktop-root press (`down`) or release of `button` at the cursor.
+	pub(super) fn button(button: MouseButton, down: bool) -> CoreResult<()> {
+		let (press, release) = button_flags(button);
+		send(&[mouse_event(if down { press } else { release }, 0)])
+	}
+
+	/// Desktop-root wheel turn under the cursor.
+	pub(super) fn wheel(dx: f64, dy: f64) -> CoreResult<()> {
+		wheel_events(dx, dy).try_for_each(|event| send(&[event]))
+	}
+
+	/// The horizontal then vertical wheel packets for `dx`/`dy` (one notch per
+	/// 100 units, rounded half up; positive `dy` scrolls down).
+	fn wheel_events(dx: f64, dy: f64) -> impl Iterator<Item = INPUT> {
+		let horizontal = crate::desktop::backend::wheel_notches(dx).saturating_mul(120);
+		let vertical = crate::desktop::backend::wheel_notches(dy).saturating_mul(-120);
+		[(MOUSEEVENTF_HWHEEL, horizontal), (MOUSEEVENTF_WHEEL, vertical)]
+			.into_iter()
+			.filter(|&(_, data)| data != 0)
+			.map(|(flags, data)| mouse_event(flags, data as u32))
 	}
 
 	/// Absolute move to a physical desktop coordinate across the virtual
@@ -1327,9 +1510,12 @@ mod foreground {
 				let (down, up) = button_flags(button);
 				with_keys(Some(target), &keys, || {
 					send_to(target, &[start, mouse_event(down, 0)])?;
+					let held = cursor::begin_drag((x, y));
 					let movement = path.iter().skip(1).try_for_each(|&(x, y)| {
 						control::wait(DRAG_STEP)?;
-						send_to(target, &[move_event(x, y)?])
+						send_to(target, &[move_event(x, y)?])?;
+						held.dragged((x, y));
+						Ok(())
 					});
 					// Releases must still reach the system input state when
 					// focus changed or the operation was cancelled during a drag.
@@ -1340,15 +1526,7 @@ mod foreground {
 			PointerEvent::Scroll { x, y, dx, dy } => {
 				// Windows routes the wheel to the window under the cursor.
 				send_to(target, &[move_event(x, y)?])?;
-				let horizontal = super::scroll_steps(dx).saturating_mul(120);
-				let vertical = super::scroll_steps(dy).saturating_mul(-120);
-				if horizontal != 0 {
-					send_to(target, &[mouse_event(MOUSEEVENTF_HWHEEL, horizontal as u32)])?;
-				}
-				if vertical != 0 {
-					send_to(target, &[mouse_event(MOUSEEVENTF_WHEEL, vertical as u32)])?;
-				}
-				Ok(())
+				wheel_events(dx, dy).try_for_each(|event| send_to(target, &[event]))
 			},
 		}
 	}
@@ -1619,9 +1797,11 @@ mod foreground {
 		let marker = [key_event(DRAIN_KEY, false, layout), key_event(DRAIN_KEY, true, layout)];
 		// The text is out, so the marker goes even after a cancel that came
 		// since; the wait below ends on it.
+		let sending = activity::sending();
 		// SAFETY: `marker` is an initialized INPUT slice copied synchronously.
 		let sent =
 			unsafe { SendInput(marker.len() as u32, marker.as_ptr(), size_of::<INPUT>() as i32) };
+		sending.sent(sent != 0);
 		let deadline = Instant::now() + DRAIN_TIMEOUT;
 		let unread = if sent as usize == marker.len() {
 			loop {
@@ -1685,6 +1865,44 @@ mod foreground {
 	#[cfg(test)]
 	mod tests {
 		use super::*;
+		use crate::desktop::error::ErrorCode;
+
+		#[test]
+		fn user_input_during_a_takeover_stops_its_next_send() {
+			let at = |ms| Some(Duration::from_millis(ms));
+			// Outside a takeover nothing is read, so nothing can refuse.
+			assert!(uninterrupted(UserBaseline::Outside, || unreachable!()).is_ok());
+			// Only OMP's own input since the takeover began: keep sending.
+			assert!(uninterrupted(UserBaseline::Since(at(5)), || Ok(at(5))).is_ok());
+			assert!(uninterrupted(UserBaseline::Since(None), || Ok(None)).is_ok());
+			// The user's key, click or pointer move since then stops it.
+			assert_eq!(
+				uninterrupted(UserBaseline::Since(at(5)), || Ok(at(9)))
+					.unwrap_err()
+					.code,
+				ErrorCode::UserIntervened
+			);
+			assert_eq!(
+				uninterrupted(UserBaseline::Since(None), || Ok(at(1)))
+					.unwrap_err()
+					.code,
+				ErrorCode::UserIntervened
+			);
+		}
+
+		#[test]
+		fn a_nested_takeover_watch_restores_the_outer_baseline() {
+			let outer = Some(Duration::from_millis(3));
+			{
+				let _outer = UserWatch::enter(outer);
+				{
+					let _inner = UserWatch::enter(None);
+					assert_eq!(USER_BASELINE.get(), UserBaseline::Since(None));
+				}
+				assert_eq!(USER_BASELINE.get(), UserBaseline::Since(outer));
+			}
+			assert_eq!(USER_BASELINE.get(), UserBaseline::Outside);
+		}
 
 		#[test]
 		fn foreground_loss_skips_activation_capable_callback() {
@@ -1793,7 +2011,6 @@ mod foreground {
 }
 
 pub(super) fn pointer(
-	global: &mut Enigo,
 	ax: &mut Win32Ax,
 	target: &Target,
 	event: PointerEvent,
@@ -1801,7 +2018,7 @@ pub(super) fn pointer(
 ) -> CoreResult<()> {
 	control::check()?;
 	match target {
-		Target::Desktop | Target::Display(_) => global_pointer(global, event),
+		Target::Desktop | Target::Display(_) => global_pointer(event),
 		Target::Window(id) if mode == DeliveryMode::Background => background::pointer(ax, id, event),
 		Target::Window(id) => foreground::pointer(id, event),
 	}
@@ -1818,18 +2035,13 @@ pub(super) fn type_text(target: &Target, text: &str, mode: DeliveryMode) -> Core
 	}
 }
 
-pub(super) fn key_chord(
-	global: &mut Enigo,
-	target: &Target,
-	keys: &[KeyName],
-	mode: DeliveryMode,
-) -> CoreResult<()> {
+pub(super) fn key_chord(target: &Target, keys: &[KeyName], mode: DeliveryMode) -> CoreResult<()> {
 	control::check()?;
 	if keys.is_empty() {
 		return Err(DesktopError::input_failed("key chord is empty"));
 	}
 	match target {
-		Target::Desktop | Target::Display(_) => global_key_chord(global, keys),
+		Target::Desktop | Target::Display(_) => global_key_chord(keys),
 		Target::Window(id) if mode == DeliveryMode::Background => {
 			background::key_chord(id, keys, None)
 		},
@@ -1869,7 +2081,6 @@ pub(super) fn element_foreground(
 }
 
 pub(super) fn hold_keys(
-	global: &mut Enigo,
 	target: &Target,
 	keys: &[KeyName],
 	duration: Duration,
@@ -1877,9 +2088,7 @@ pub(super) fn hold_keys(
 ) -> CoreResult<()> {
 	control::check()?;
 	match target {
-		Target::Desktop | Target::Display(_) => {
-			with_global_keys(global, keys, |_| control::wait(duration))
-		},
+		Target::Desktop | Target::Display(_) => with_global_keys(keys, || control::wait(duration)),
 		Target::Window(id) if mode == DeliveryMode::Background => {
 			background::hold_keys(id, keys, duration, None)
 		},
@@ -1903,4 +2112,23 @@ pub(super) fn raise_window(id: &str) -> CoreResult<()> {
 	window::wait_for_foreground(hwnd, Duration::from_millis(500))?.ok_or_else(|| {
 		DesktopError::input_failed(format!("Windows refused to raise window {id} (foreground lock)"))
 	})
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn background_scroll_keeps_the_posted_wheel_range() {
+		for (delta, expected) in
+			[(0.0, Some(0)), (27_300.0, Some(32_760)), (27_400.0, None), (f64::MAX, None)]
+		{
+			assert_eq!(
+				background_wheel(crate::desktop::backend::wheel_notches(delta))
+					.map_err(|error| error.code),
+				expected.ok_or(super::super::super::error::ErrorCode::InputFailed),
+				"{delta}"
+			);
+		}
+	}
 }

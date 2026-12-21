@@ -5,6 +5,7 @@ import {
 	RETRY_AFTER_MS,
 	shouldStartWorker,
 } from "@oh-my-pi/pi-coding-agent/cli/auto-update";
+import type { VersionUpdate } from "@oh-my-pi/pi-coding-agent/modes/view-model/prompt/welcome";
 import { VERSION } from "@oh-my-pi/pi-utils";
 
 /** A version newer than the running build. */
@@ -25,28 +26,30 @@ describe("auto-update retry hold-off", () => {
 });
 
 describe("auto-update banner status", () => {
-	it("maps worker phases to the version indicator", () => {
-		const at = Date.now();
-		expect(describeAutoUpdate({ phase: "checking", target: NEWER, at })).toEqual({
-			phase: "updating",
-			version: NEWER,
-		});
-		expect(describeAutoUpdate({ phase: "downloading", version: NEWER, received: 25, total: 100, at })).toEqual({
-			phase: "updating",
-			version: NEWER,
-			fraction: 0.25,
-		});
-		expect(describeAutoUpdate({ phase: "failed", target: NEWER, at })).toEqual({ phase: "failed", version: NEWER });
-		expect(describeAutoUpdate({ phase: "current", target: NEWER, at })).toBeNull();
-	});
-
-	it("calls an install ready only when it is newer than the running build", () => {
-		const at = Date.now();
-		expect(describeAutoUpdate({ phase: "done", version: NEWER, at })).toEqual({ phase: "ready", version: NEWER });
-		expect(describeAutoUpdate({ phase: "done", version: VERSION, at })).toBeNull();
-	});
-
-	it("shows nothing for a run that names no version", () => {
-		expect(describeAutoUpdate({ phase: "checking", at: Date.now() })).toBeNull();
+	const at = 1_000;
+	it.each<[AutoUpdateState, VersionUpdate | null]>([
+		[
+			{ phase: "checking", target: NEWER, at },
+			{ phase: "updating", version: NEWER },
+		],
+		[
+			{ phase: "downloading", version: NEWER, received: 25, total: 100, at },
+			{ phase: "updating", version: NEWER, fraction: 0.25 },
+		],
+		[
+			{ phase: "failed", target: NEWER, at },
+			{ phase: "failed", version: NEWER },
+		],
+		[{ phase: "current", target: NEWER, at }, null],
+		// An install is ready only when newer than the running build.
+		[
+			{ phase: "done", version: NEWER, at },
+			{ phase: "ready", version: NEWER },
+		],
+		[{ phase: "done", version: VERSION, at }, null],
+		// A run that names no version shows nothing.
+		[{ phase: "checking", at }, null],
+	])("maps %j to the version indicator %j", (state, expected) => {
+		expect(describeAutoUpdate(state)).toEqual(expected);
 	});
 });

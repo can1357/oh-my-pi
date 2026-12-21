@@ -1,16 +1,19 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
-import { replaceTabs, shortenPath, TRUNCATE_LENGTHS, truncateToWidth } from "@oh-my-pi/pi-tui/render/render-utils";
+import { replaceTabs, truncateToWidth } from "../../../../utils/text-width";
+import { shortenPath, TRUNCATE_LENGTHS } from "../../../../utils/render-utils";
 import { isRecord, prompt } from "@oh-my-pi/pi-utils";
 import { findScopedSettings } from "../../../../config/settings";
 import type { CustomCommand, CustomCommandAPI } from "../../../../extensibility/custom-commands/types";
 import type { HookCommandContext } from "../../../../extensibility/hooks/types";
+import { searchSelect } from "../../../../extensibility/extensions/search-select";
 import { parseMrUrl } from "../../../../internal-urls/mr-protocol";
 import { parseInternalUrl } from "../../../../internal-urls/parse";
 import reviewCustomRequestTemplate from "../../../../prompts/review-custom-request.md" with { type: "text" };
 import reviewHeadlessRequestTemplate from "../../../../prompts/review-headless-request.md" with { type: "text" };
 import * as gh from "../../../../tools/gh";
+import { ghApiHostArgs, parseRepoRef } from "../../../../tools/gh-common";
 import * as glab from "../../../../tools/glab-mr";
 import { resolveToCwd } from "../../../../tools/path-utils";
 import { listDirectChildRepos } from "../../../../utils/active-repo-context";
@@ -56,8 +59,10 @@ export type ReviewChoice = ReviewTargetChoice | { label: string; kind: "custom" 
 
 const REVIEW_CONTEXT_PR_LIMIT = 3;
 const PICK_PR_CHOICE_LABEL = "4. Review a specific PR/MR";
-/** `gh pr list` / `glab mr list` page size. 100 is the per-page maximum of both forges. */
-const PR_PICKER_LIMIT = 100;
+/** Open PRs/MRs fetched per picker page. */
+const PR_PICKER_PAGE_SIZE = 50;
+/** GitHub search serves no results past the first 1000. */
+const GITHUB_SEARCH_RESULT_CAP = 1000;
 const REPO_SEGMENT_PATTERN = /^[A-Za-z0-9_.-]+$/;
 const GITHUB_REF_PATTERN = /^([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)#([1-9]\d*)$/;
 /** `#N` (GitHub PR) or `!N` (GitLab MR) in the review checkout's repository. */
@@ -142,7 +147,7 @@ function parseMrSchemeRef(text: string): ReviewPrRef | undefined {
 	if (!text.startsWith("mr://")) return undefined;
 	try {
 		const parsed = parseMrUrl(parseInternalUrl(text));
-		if (!parsed.project) return undefined;
+		if (parsed.kind === "list" || !parsed.project) return undefined;
 		return { forge: "gitlab", repo: parsed.project, number: parsed.iid, raw: text, kind: "mr-url" };
 	} catch {
 		return undefined;
@@ -329,6 +334,15 @@ interface PrListItem {
 	url?: string;
 }
 
+/** A pull request as GitHub REST lists it (`/repos/…/pulls`) and finds it (`/search/issues` items). */
+interface GithubRestPr {
+	number?: number;
+	title?: string;
+	user?: { login?: string } | null;
+	draft?: boolean;
+	html_url?: string;
+}
+
 /** One row of `glab mr list -F json` (GitLab REST list-MRs shape). */
 interface GitlabMrListItem {
 	iid?: number;
@@ -368,14 +382,20 @@ function pickablePrs(items: PrListItem[]): PickablePr[] {
 	);
 }
 
+/** One page of open PRs/MRs and the number of the next page, absent on the last. */
+interface ChangeRequestPage {
+	items: PrListItem[];
+	next?: number;
+}
+
 /** The forge-specific half of the open PR/MR picker. */
 interface ChangeRequestSource {
 	repo: string;
 	plural: "pull requests" | "merge requests";
 	prefix: "#" | "!";
 	searchPrompt: string;
-	/** One page of open items, optionally narrowed by a server-side search; throws on CLI failure. */
-	fetch(search: string | undefined): Promise<PrListItem[]>;
+	/** Page `page` (1-based) of open items, narrowed by a server-side search when `search` is set; throws on CLI failure. */
+	fetch(search: string | undefined, page: number, signal: AbortSignal): Promise<ChangeRequestPage>;
 	refFor(item: PickablePr): ReviewPrRef;
 	refForNumber(number: number): ReviewPrRef;
 }
@@ -395,12 +415,35 @@ async function resolveChangeRequestSource(
 			repo,
 			plural: "pull requests",
 			prefix: "#",
-			searchPrompt: "Search open pull requests — title, author, or #123",
-			fetch: search => {
-				const args = ["pr", "list", "--repo", repo, "--state", "open", "--limit", String(PR_PICKER_LIMIT)];
-				args.push("--json", "number,title,author,isDraft,url");
-				if (search !== undefined) args.push("--search", search);
-				return github.json<PrListItem[]>(cwd, args, undefined, { repoProvided: true });
+			searchPrompt: "Search open pull requests — title, author:login, or #123",
+			fetch: async (search, page, signal) => {
+				// `gh pr list` pages by `--limit` alone; REST pages by number, listing and searching alike.
+				const ref = parseRepoRef(repo);
+				const args = ["api", ...ghApiHostArgs(ref), "--method", "GET"];
+				const paging = ["-f", `per_page=${PR_PICKER_PAGE_SIZE}`, "-f", `page=${page}`];
+				let rows: GithubRestPr[];
+				let more: boolean;
+				if (search === undefined) {
+					args.push(`/repos/${ref.slug}/pulls`, "-f", "state=open", ...paging);
+					rows = await github.json<GithubRestPr[]>(cwd, args, signal, { repoProvided: true });
+					more = rows.length === PR_PICKER_PAGE_SIZE;
+				} else {
+					args.push("/search/issues", "-f", `q=repo:${ref.slug} is:pr is:open ${search}`, ...paging);
+					const found = await github.json<{ total_count?: number; items?: GithubRestPr[] }>(cwd, args, signal, {
+						repoProvided: true,
+					});
+					rows = found.items ?? [];
+					// Search serves the first 1000 results only.
+					more = page * PR_PICKER_PAGE_SIZE < Math.min(found.total_count ?? 0, GITHUB_SEARCH_RESULT_CAP);
+				}
+				const items = rows.map(row => ({
+					number: row.number,
+					title: row.title,
+					author: { login: row.user?.login },
+					isDraft: row.draft,
+					url: row.html_url,
+				}));
+				return { items, next: more ? page + 1 : undefined };
 			},
 			refFor: item => (item.url ? parseGithubPrUrl(item.url) : undefined) ?? prNumberRef(repo, item.number),
 			refForNumber: number => prNumberRef(repo, number),
@@ -419,18 +462,19 @@ async function resolveChangeRequestSource(
 			plural: "merge requests",
 			prefix: "!",
 			searchPrompt: "Search open merge requests — title, description, or !123",
-			fetch: async search => {
+			fetch: async (search, page, signal) => {
 				const args = ["mr", "list", "-R", glab.formatGitlabProjectArg(project), "-F", "json"];
-				args.push("-P", String(PR_PICKER_LIMIT));
+				args.push("-P", String(PR_PICKER_PAGE_SIZE), "-p", String(page));
 				if (search !== undefined) args.push("--search", search);
-				const items = await gitlab.json<GitlabMrListItem[]>(cwd, args);
-				return items.map(item => ({
+				const rows = await gitlab.json<GitlabMrListItem[]>(cwd, args, signal);
+				const items = rows.map(item => ({
 					number: item.iid,
 					title: item.title,
 					author: { login: item.author?.username },
 					isDraft: item.draft,
 					url: item.web_url,
 				}));
+				return { items, next: rows.length === PR_PICKER_PAGE_SIZE ? page + 1 : undefined };
 			},
 			refFor: item => mrNumberRef(project, item.number),
 			refForNumber: iid => mrNumberRef(project, iid),
@@ -443,74 +487,45 @@ async function resolveChangeRequestSource(
 }
 
 /**
- * List the repository's open PRs/MRs with a server-side search row and a
- * `#123`/`!123` fast-path. Local type-to-filter only covers the fetched page;
- * the search row reaches items beyond it, and a number skips listing entirely
- * because the forge list search never matches item numbers.
+ * Pick one of the repository's open PRs/MRs: typing searches the forge, and
+ * pages load on demand. `#123`/`!123` or a pasted PR/MR reference is offered
+ * directly, because the forge search never matches item numbers.
  */
 async function selectPullRequestRef(cwd: string, ctx: HookCommandContext): Promise<ReviewPrRef | undefined> {
 	const source = await resolveChangeRequestSource(cwd, ctx);
 	if (!source) return undefined;
 	const { repo, plural, prefix } = source;
-	const searchEntry = `Search open ${plural}…`;
-	/** Notifies and resolves `undefined` on failure. */
-	const listOpen = async (search: string | undefined): Promise<PickablePr[] | undefined> => {
-		ctx.ui.setStatus("review", `Loading open ${plural}…`);
-		try {
-			return pickablePrs(await source.fetch(search));
-		} catch (error) {
-			const message = error instanceof Error ? error.message : String(error);
-			ctx.ui.notify(`Failed to list open ${plural} in ${repo}: ${message}`, "error");
-			return undefined;
-		} finally {
-			ctx.ui.setStatus("review", undefined);
-		}
-	};
-	const openPrs = await listOpen(undefined);
-	if (openPrs === undefined) return undefined;
-	if (openPrs.length === 0) {
-		ctx.ui.notify(`No open ${plural} in ${repo}`, "warning");
-		return undefined;
-	}
-	let activeQuery: string | undefined;
-	let currentPrs = openPrs;
-	for (;;) {
-		const rows = currentPrs.map(item => ({ label: formatPrPickerLabel(item, prefix), item }));
-		const title =
-			activeQuery === undefined
-				? `Open ${plural} in ${repo}`
-				: `Open ${plural} in ${repo} matching "${activeQuery}"`;
-		const selected = await ctx.ui.select(title, [...rows.map(row => row.label), searchEntry]);
-		if (selected === undefined) return undefined;
-		if (selected !== searchEntry) {
-			const match = rows.find(row => row.label === selected);
-			if (!match) return undefined;
-			return source.refFor(match.item);
-		}
-		// The hint rides in the title: `HookInputComponent` accepts a placeholder
-		// and never renders it, so a second argument would be invisible.
-		const input = await ctx.ui.input(source.searchPrompt);
-		if (input === undefined) continue;
-		const query = input.trim();
-		if (query === "") {
-			activeQuery = undefined;
-			currentPrs = openPrs;
-			continue;
-		}
-		const number = parsePositivePrNumber(query.startsWith(prefix) ? query.slice(1) : query);
-		if (number !== undefined) return source.refForNumber(number);
-		const matches = await listOpen(query);
-		// The failure was already reported; stay in the picker on the list shown before.
-		if (matches === undefined) continue;
-		if (matches.length === 0) {
-			ctx.ui.notify(`No open ${plural} matching "${query}" in ${repo}`, "warning");
-			activeQuery = undefined;
-			currentPrs = openPrs;
-			continue;
-		}
-		activeQuery = query;
-		currentPrs = matches;
-	}
+	return searchSelect(ctx.ui, `Open ${plural} in ${repo}`, {
+		noun: `open ${plural}`,
+		placeholder: source.searchPrompt,
+		// GitHub allows about 30 searches a minute: one-character queries would spend them on noise.
+		minQueryLength: 2,
+		search: async (query, cursor, signal) => {
+			let page: ChangeRequestPage;
+			try {
+				page = await source.fetch(query || undefined, cursor === undefined ? 1 : Number(cursor), signal);
+			} catch (error) {
+				const message = error instanceof Error ? error.message : String(error);
+				throw new Error(`Failed to list open ${plural} in ${repo}: ${message}`);
+			}
+			return {
+				items: pickablePrs(page.items).map(item => ({
+					label: formatPrPickerLabel(item, prefix),
+					value: source.refFor(item),
+				})),
+				next: page.next === undefined ? undefined : String(page.next),
+			};
+		},
+		direct: query => {
+			const number = parsePositivePrNumber(query.startsWith(prefix) ? query.slice(1) : query);
+			if (number !== undefined) {
+				const ref = source.refForNumber(number);
+				return [{ label: `${prefix}${number}`, description: `Review ${formatReviewRefLabel(ref)}`, value: ref }];
+			}
+			const ref = parseReviewPrRef(query);
+			return ref ? [{ label: `Review ${formatReviewRefLabel(ref)}`, value: ref }] : [];
+		},
+	});
 }
 
 type ReviewMenuChoice = ReviewChoice | { label: string; kind: "pick-pr" };

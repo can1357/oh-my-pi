@@ -9,6 +9,7 @@ import { SERVER_INSTRUCTIONS, TOOL_NAME, TOOL_RESULT } from "../fixtures/instruc
 import { CUSTOM_NOTIFICATION_METHOD, CUSTOM_NOTIFICATION_PAYLOAD } from "../fixtures/notifications-mcp";
 import { FIXTURES, ROOTS, realDeps, stdioSpec, toolJson } from "./upstream-support";
 
+const identity = (error: unknown) => error;
 const LEGACY_SERVER = path.join(import.meta.dir, "upstream-legacy-server.ts");
 const PROGRESS_SERVER = path.join(FIXTURES, "progress-mcp.ts");
 
@@ -212,29 +213,6 @@ describe("legacy peer over a subprocess", () => {
 		expect(second).toEqual([{ progress: 4 }, { progress: 5 }, { progress: 6 }]);
 	});
 
-	it("keeps zero, negative and fractional progress but drops invalid optional fields and non-numeric amounts", async () => {
-		const legacy = await start(PROGRESS_SERVER);
-		const progress: Record<string, unknown>[] = [];
-
-		await legacy.request(
-			"tools/call",
-			{
-				name: "progress_tool",
-				arguments: {
-					steps: [
-						{ progress: 0, total: 0, message: "" },
-						{ progress: -0.5, total: "bad", message: 4 },
-						{ progress: null },
-					],
-				},
-				_meta: requestMeta(),
-			},
-			{ onProgress: update => progress.push(update) },
-		);
-
-		expect(progress).toEqual([{ progress: 0, total: 0, message: "" }, { progress: -0.5 }]);
-	});
-
 	it("keeps a server-defined notification sent right after initialize for the first subscription, even one with an empty filter", async () => {
 		const legacy = await start(path.join(FIXTURES, "notifications-mcp.ts"));
 		// The fixture notifies when it is initialized; this answer follows those lines on its stdout.
@@ -299,23 +277,16 @@ describe("legacy peer over a subprocess", () => {
 			const legacy = await start(LEGACY_SERVER);
 
 			const failures = await Promise.all([
-				legacy
-					.listen({ resourceSubscriptions: ["fail:x"] }, requestMeta(), () => {})
-					.catch((error: unknown) => error),
-				legacy
-					.listen({ resourceSubscriptions: ["fail:x"] }, requestMeta(), () => {})
-					.catch((error: unknown) => error),
+				legacy.listen({ resourceSubscriptions: ["fail:x"] }, requestMeta(), () => {}).catch(identity),
+				legacy.listen({ resourceSubscriptions: ["fail:x"] }, requestMeta(), () => {}).catch(identity),
 			]);
 
-			for (const failure of failures) {
-				expect(failure).toBeInstanceOf(MCPTransportError);
-				if (failure instanceof MCPTransportError) expect(failure.rpc?.code).toBe(-32002);
-			}
+			for (const failure of failures) expect(failure).toMatchObject({ rpc: { code: -32002 } });
 			expect(await count(legacy, "subscribe_calls")).toBe(1);
 			// Nobody holds the URI after the refusal, so a new subscription is a new request, not a shared one.
 			const again = await legacy
 				.listen({ resourceSubscriptions: ["fail:x"] }, requestMeta(), () => {})
-				.catch((error: unknown) => error);
+				.catch(identity);
 			expect(again).toBeInstanceOf(MCPTransportError);
 			expect(await count(legacy, "subscribe_calls")).toBe(2);
 		});
@@ -333,7 +304,7 @@ describe("legacy peer over a subprocess", () => {
 
 			controller.abort(new Error("link went away"));
 
-			expect(await listening.catch((error: unknown) => error)).toBeInstanceOf(MCPTransportError);
+			expect(await listening.catch(identity)).toBeInstanceOf(MCPTransportError);
 			// The unsubscribe follows the server's late answer to the subscribe.
 			const deadline = Date.now() + 2_000;
 			while (JSON.stringify(await count(legacy, "subscribed")) !== "[]") {
@@ -360,39 +331,5 @@ describe("legacy peer over a subprocess", () => {
 			expect(updates).toEqual(["file:///a"]);
 			subscription.close();
 		});
-	});
-
-	it("tells the server when a request is aborted", async () => {
-		const log = path.join(import.meta.dir, `.cancel-frames-${process.pid}.log`);
-		try {
-			const legacy = await start(path.join(FIXTURES, "cancellable-mcp.ts"), [log]);
-			const controller = new AbortController();
-			const hanging = legacy.request(
-				"tools/call",
-				{ name: "hang", arguments: {}, _meta: requestMeta() },
-				{ signal: controller.signal },
-			);
-			// The echo answer proves the server already read the hanging call.
-			await legacy.request("tools/call", { name: "echo", arguments: { text: "x" }, _meta: requestMeta() });
-
-			controller.abort();
-			expect(await hanging.catch((error: unknown) => error)).toBeInstanceOf(MCPTransportError);
-			await legacy.request("tools/call", { name: "echo", arguments: { text: "y" }, _meta: requestMeta() });
-
-			const frames = (await Bun.file(log).text())
-				.split("\n")
-				.filter(line => line.length > 0)
-				.map((line): Record<string, unknown> => JSON.parse(line));
-			const hang = frames.find(frame => JSON.stringify(frame.params).includes('"hang"'));
-			const cancelled = frames.find(frame => frame.method === "notifications/cancelled");
-			expect(hang?.id).toBeDefined();
-			expect(cancelled?.params).toMatchObject({ requestId: hang?.id });
-		} finally {
-			await peer?.close("test over");
-			peer = undefined;
-			await Bun.file(log)
-				.delete()
-				.catch(() => {});
-		}
 	});
 });

@@ -1,51 +1,20 @@
 import type { Server } from "bun";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import * as path from "node:path";
-import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { disposeAllVmContexts } from "@oh-my-pi/pi-coding-agent/eval/js/context-manager";
-import { createBrowserPrelude } from "@oh-my-pi/pi-coding-agent/tools/browser";
-import { releaseAllTabs } from "@oh-my-pi/pi-coding-agent/tools/browser/tab-supervisor";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools/index";
 import { chromiumAvailable } from "./chromium-probe";
+import { browserInvoker, browserValue, cleanUpBrowser, managedChromiumSession } from "../helpers/ucodingagen7";
 
 const CHROMIUM_AVAILABLE = await chromiumAvailable();
 const fixtureDir = path.join(import.meta.dir, "../fixtures");
 const reactFixture = Bun.file(path.join(fixtureDir, "react-18.3.1.production.min.js"));
 const reactDomFixture = Bun.file(path.join(fixtureDir, "react-dom-18.3.1.production.min.js"));
 
-const session: ToolSession = {
-	cwd: process.cwd(),
-	hasUI: false,
-	getSessionFile: () => null,
-	getSessionSpawns: () => "*",
-	settings: Settings.isolated({
-		// Managed Chromium, whether or not omp's WebKit engine is installed on this machine.
-		"browser.webkit": false,
-		"browser.enabled": true,
-		"browser.headless": true,
-		"browser.cmux": false,
-		"browser.tern": false,
-		"tools.maxTimeout": 0,
-	}),
-};
-const prelude = createBrowserPrelude(session);
-let callId = 0;
-
-async function invoke(parameters: Record<string, unknown>) {
-	callId += 1;
-	return await prelude.invoke(parameters, { session, toolCallId: `browser-react-vitals-${callId}` });
-}
+const session: ToolSession = managedChromiumSession();
+const invoke = browserInvoker(session, "browser-react-vitals");
 
 function directCall(name: string, method: string, args: unknown[] = []) {
 	return invoke({ action: "call", name, chain: [{ method, args }] });
-}
-
-function valueFrom<T>(result: { details?: unknown }): T {
-	const details = result.details;
-	if (!details || typeof details !== "object" || !("value" in details)) {
-		throw new Error("Expected browser result details.value");
-	}
-	return details.value as T;
 }
 
 interface TreeNode {
@@ -102,8 +71,7 @@ ReactDOM.createRoot(document.getElementById("root")).render(React.createElement(
 
 afterAll(async () => {
 	server.stop(true);
-	await releaseAllTabs({ kill: true });
-	await disposeAllVmContexts();
+	await cleanUpBrowser();
 });
 
 describe.skipIf(!CHROMIUM_AVAILABLE)("browser React introspection and Web Vitals", () => {
@@ -124,7 +92,7 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("browser React introspection and Web Vitals
 			});`,
 		});
 		const response = await directCall("vitals", "vitals", [{ reload: false }]);
-		const value = valueFrom<Record<string, unknown>>(response);
+		const value = browserValue<Record<string, unknown>>(response);
 		expect(typeof value.fcp).toBe("number");
 		expect(typeof value.ttfb).toBe("number");
 		expect(typeof value.domContentLoaded).toBe("number");
@@ -145,13 +113,13 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("browser React introspection and Web Vitals
 				return { name: error.constructor.name, message: error.message };
 			}`,
 		});
-		expect(valueFrom<unknown>(missingHook)).toEqual({
+		expect(browserValue<unknown>(missingHook)).toEqual({
 			name: "ToolError",
 			message: "React DevTools hook not installed — call tab.reactEnable() first",
 		});
 
 		const enabled = await directCall("react", "reactEnable");
-		const enabledValue = valueFrom<{ installed: boolean; reactVersion?: string }>(enabled);
+		const enabledValue = browserValue<{ installed: boolean; reactVersion?: string }>(enabled);
 		expect(enabledValue.installed).toBe(true);
 		expect(enabledValue.reactVersion?.startsWith("18.3.1")).toBe(true);
 		await invoke({
@@ -161,16 +129,14 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("browser React introspection and Web Vitals
 		});
 
 		const treeResponse = await directCall("react", "reactTree");
-		const tree = valueFrom<TreeNode[]>(treeResponse);
+		const tree = browserValue<TreeNode[]>(treeResponse);
 		const app = findTreeNode(tree, "App");
 		const suspense = findTreeNode(app?.children ?? [], "Suspense");
 		const counter = findTreeNode(suspense?.children ?? [], "Counter");
-		expect(app).toBeDefined();
-		expect(suspense).toBeDefined();
-		expect(counter).toBeDefined();
+		if (!counter) throw new Error("Expected Counter nested under App and Suspense");
 
-		const inspected = await directCall("react", "reactInspect", [counter!.id]);
-		const inspection = valueFrom<{ state?: Array<{ index: number; kind: string; value: unknown }> }>(inspected);
+		const inspected = await directCall("react", "reactInspect", [counter.id]);
+		const inspection = browserValue<{ state?: Array<{ index: number; kind: string; value: unknown }> }>(inspected);
 		expect(inspection.state).toContainEqual({ index: 0, kind: "State", value: 0 });
 
 		await directCall("react", "reactRenders", [{ action: "start" }]);
@@ -181,7 +147,7 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("browser React introspection and Web Vitals
 			code: 'await page.waitForFunction(() => document.querySelector("#counter")?.textContent === "1");',
 		});
 		const rendersResponse = await directCall("react", "reactRenders", [{ action: "stop" }]);
-		const renders = valueFrom<{
+		const renders = browserValue<{
 			commits: number;
 			components: Array<{ name: string; renders: number; totalMs: number }>;
 		}>(rendersResponse);
@@ -191,7 +157,7 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("browser React introspection and Web Vitals
 		expect(counterRenders!.renders).toBeGreaterThanOrEqual(1);
 
 		const suspenseResponse = await directCall("react", "reactSuspense");
-		const boundaries = valueFrom<Array<{ state: string; classification: string }>>(suspenseResponse);
+		const boundaries = browserValue<Array<{ state: string; classification: string }>>(suspenseResponse);
 		expect(boundaries).toContainEqual(expect.objectContaining({ state: "resolved", classification: "static" }));
 	}, 30_000);
 });

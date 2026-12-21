@@ -19,7 +19,7 @@
  * const committed = fromLines(buildContent(attribution, new Set(attribution.ops.filter(op => status[op.id] === "own").map(op => op.id))));
  * ```
  */
-import { diffLineRuns } from "@oh-my-pi/pi-natives";
+import { type DiffRun, diffLineRunsWithin } from "@oh-my-pi/pi-natives";
 
 /** Lines already in the file (relative to HEAD) before its first recorded edit. */
 export const PRE = "~pre";
@@ -35,6 +35,13 @@ export const REORDERED = "~reordered";
 const HEAD = "~head";
 /** Largest HEAD-side × worktree-side item product a cancellation window aligns; larger ones stay as replayed. */
 const PAIRING_BUDGET = 250_000;
+/**
+ * Added plus removed lines up to which {@link changedRegions} diffs exactly. Myers takes
+ * `O((N + M) · D)` synchronously on the JS thread, so an unbounded diff of a rewritten
+ * generated file (≈190k lines) blocks input and timers for minutes; at this budget it
+ * gives up within ~100 ms and the differing middle becomes one replaced block.
+ */
+const MAX_DIFF_EDITS = 4096;
 
 /** True for the pseudo-actors that stand for "no recorded edit explains this". */
 export function isPseudoActor(actor: string): boolean {
@@ -57,8 +64,6 @@ export interface Step {
 	actor: string;
 	before: readonly string[];
 	after: readonly string[];
-	/** For pseudo-actor steps: agent whose shell/eval call window contains the change. */
-	hint?: string;
 }
 
 /** A change line of the file's HEAD → worktree difference. */
@@ -73,9 +78,6 @@ export interface ChangeOp {
 	over: readonly string[];
 	/** Actors whose replacement must be selected to locate this insertion. */
 	placementDependencies?: readonly string[];
-	/** Index of the step that produced the change. */
-	step: number;
-	hint?: string;
 }
 
 /** A contiguous region of change lines between unchanged HEAD lines. */
@@ -101,11 +103,7 @@ interface Item {
 	span?: { start?: number; end?: number; placementDependencies?: readonly string[] };
 	by: string;
 	over: readonly string[];
-	step: number;
-	hint?: string;
 	deletedBy?: string;
-	deletedStep?: number;
-	deletedHint?: string;
 	/** Op id once ops are derived. */
 	op?: number;
 }
@@ -126,7 +124,12 @@ export interface Region {
 }
 
 function linesEqual(a: readonly string[], b: readonly string[]): boolean {
-	return a.length === b.length && a.every((line, index) => line === b[index]);
+	if (a === b) return true;
+	if (a.length !== b.length) return false;
+	for (let i = 0; i < a.length; i++) {
+		if (a[i] !== b[i]) return false;
+	}
+	return true;
 }
 
 /** One recorded edit of a file, as content snapshots. */
@@ -134,8 +137,6 @@ export interface RecordedEdit {
 	actor: string;
 	before: readonly string[];
 	after: readonly string[];
-	/** Agent whose shell/eval call explains a change that landed between the previous edit and this one. */
-	gapHint?: string;
 }
 
 /**
@@ -144,29 +145,20 @@ export interface RecordedEdit {
  * with no edits becomes one {@link UNRECORDED} step. Edits up to the latest recorded snapshot
  * equal to `head` are skipped: HEAD already holds them (they were committed meanwhile).
  */
-export function historySteps(
-	head: readonly string[],
-	edits: readonly RecordedEdit[],
-	work: readonly string[],
-	tailHint?: string,
-): Step[] {
+export function historySteps(head: readonly string[], edits: readonly RecordedEdit[], work: readonly string[]): Step[] {
 	const steps: Step[] = [];
 	let current = head;
 	for (let index = firstUncommitted(head, edits); index < edits.length; index++) {
 		const edit = edits[index];
 		if (!linesEqual(current, edit.before)) {
-			steps.push(
-				index === 0
-					? { actor: PRE, before: current, after: edit.before }
-					: { actor: GAP, before: current, after: edit.before, hint: edit.gapHint },
-			);
+			steps.push({ actor: index === 0 ? PRE : GAP, before: current, after: edit.before });
 		}
 		if (!linesEqual(edit.before, edit.after))
 			steps.push({ actor: edit.actor, before: edit.before, after: edit.after });
 		current = edit.after;
 	}
 	if (!linesEqual(current, work)) {
-		steps.push({ actor: edits.length === 0 ? UNRECORDED : TAIL, before: current, after: work, hint: tailHint });
+		steps.push({ actor: edits.length === 0 ? UNRECORDED : TAIL, before: current, after: work });
 	}
 	return steps;
 }
@@ -180,16 +172,115 @@ function firstUncommitted(head: readonly string[], edits: readonly RecordedEdit[
 	return 0;
 }
 
-/** Changed regions between two line lists, in order (equal runs omitted). */
-export function changedRegions(a: readonly string[], b: readonly string[]): Region[] {
-	if (a.length === 0 || b.length === 0) {
-		return a.length === 0 && b.length === 0 ? [] : [{ i1: 0, i2: a.length, j1: 0, j2: b.length }];
-	}
+/**
+ * Distant replacements can leave nearly the entire file between the first and last edit.
+ * With d mismatches, replacing in place costs d deletions and d insertions. No shortest
+ * script can therefore match lines more than d positions apart. If none of the mismatches
+ * can match in that band, all other lines must pair in order, even among duplicates.
+ */
+function sparseReplacements(
+	a: readonly string[],
+	b: readonly string[],
+	start: number,
+	end: number,
+): Region[] | undefined {
 	const regions: Region[] = [];
-	let i = 0;
-	let j = 0;
+	let d = 0;
+	for (let i = start; i < end; i++) {
+		if (a[i] === b[i]) continue;
+		d++;
+		// Limit the band checks to linear work. Leave denser changes to the general diff.
+		if (d * d > end - start) return undefined;
+		const last = regions.at(-1);
+		if (last?.i2 === i) last.i2 = last.j2 = i + 1;
+		else regions.push({ i1: i, i2: i + 1, j1: i, j2: i + 1 });
+	}
+	for (const { i1, i2 } of regions) {
+		for (let i = i1; i < i2; i++) {
+			// Myers has consumed the prefix, but an ambiguous match can extend into the suffix.
+			const stop = Math.min(a.length, i + d + 1);
+			for (let j = Math.max(start, i - d); j < stop; j++) {
+				if (a[i] === b[j] || b[i] === a[j]) return undefined;
+			}
+		}
+	}
+	return regions;
+}
+
+/**
+ * Changed regions between two line lists, in order (equal runs omitted). A middle needing more
+ * than {@link MAX_DIFF_EDITS} added or removed lines is one region.
+ */
+export function changedRegions(a: readonly string[], b: readonly string[]): Region[] {
+	if (a === b) return [];
+	// Myers matches the common prefix before exploring any edits.
+	const shorter = Math.min(a.length, b.length);
+	let start = 0;
+	while (start < shorter && a[start] === b[start]) start++;
+	if (start === shorter) {
+		return a.length === b.length ? [] : [{ i1: start, i2: a.length, j1: start, j2: b.length }];
+	}
+
+	let i2 = a.length;
+	let j2 = b.length;
+	while (i2 > start && j2 > start && a[i2 - 1] === b[j2 - 1]) {
+		i2--;
+		j2--;
+	}
+	if (i2 === j2) {
+		const replacements = sparseReplacements(a, b, start, i2);
+		if (replacements) return replacements;
+	}
+	const seen = new Set<string>();
+	for (let i = start; i < i2; i++) seen.add(a[i]);
+	let shared = false;
+	for (let j = start; j < j2 && !shared; j++) shared = seen.has(b[j]);
+	if (i2 < a.length) {
+		for (let j = start; j < j2; j++) seen.add(b[j]);
+		// Trim the suffix only at a line absent from both middles. A match across that
+		// boundary must skip its first suffix line and cannot tie matching the whole suffix.
+		// Keep any ambiguous repeated lines in the diff so Myers still picks their positions.
+		while (i2 < a.length && seen.has(a[i2])) {
+			shared = true;
+			i2++;
+			j2++;
+		}
+	}
+	// Without a possible match in the middle, every edit script is one changed region.
+	if (!shared) return [{ i1: start, i2, j1: start, j2 }];
+	const old = (start === 0 && i2 === a.length ? a : a.slice(start, i2)).join("\n");
+	const now = (start === 0 && j2 === b.length ? b : b.slice(start, j2)).join("\n");
+	const runs = diffLineRunsWithin(old, now, MAX_DIFF_EDITS);
+	return runs ? runRegions(runs, start) : [{ i1: start, i2, j1: start, j2 }];
+}
+
+/**
+ * {@link changedRegions} when the lists differ by at most `maxEdits` added or removed lines;
+ * `undefined` for a larger rewrite, whose exact diff takes time quadratic in its size.
+ */
+export function changedRegionsWithin(
+	a: readonly string[],
+	b: readonly string[],
+	maxEdits: number,
+): Region[] | undefined {
+	const trivial = emptySideRegions(a, b);
+	if (trivial) return trivial;
+	const runs = diffLineRunsWithin(a.join("\n"), b.join("\n"), maxEdits);
+	return runs ? runRegions(runs) : undefined;
+}
+
+/** Regions when either list has no lines, which joined text cannot tell from one empty line. */
+function emptySideRegions(a: readonly string[], b: readonly string[]): Region[] | undefined {
+	if (a.length > 0 && b.length > 0) return undefined;
+	return a.length === 0 && b.length === 0 ? [] : [{ i1: 0, i2: a.length, j1: 0, j2: b.length }];
+}
+
+function runRegions(runs: readonly DiffRun[], start = 0): Region[] {
+	const regions: Region[] = [];
+	let i = start;
+	let j = start;
 	let open: Region | undefined;
-	for (const run of diffLineRuns(a.join("\n"), b.join("\n"))) {
+	for (const run of runs) {
 		if (!run.added && !run.removed) {
 			if (open) regions.push(open);
 			open = undefined;
@@ -238,20 +329,23 @@ function* replayRegions(
 				}
 			}
 			if (deleted.length && deleted.length * (region.j2 - next) <= PAIRING_BUDGET) {
-				const old = deleted.map(i => items[i].text).join("\n");
-				const inserted = step.after.slice(next, region.j2).join("\n");
+				const old = deleted.map(i => items[i].text);
+				const changes = changedRegions(old, step.after.slice(next, region.j2));
+				// The gaps between changes (including the trailing gap) restore committed lines.
 				let i = 0;
 				let j = next;
-				for (const run of diffLineRuns(old, inserted)) {
-					if (run.removed) i += run.count;
-					else if (run.added) j += run.count;
-					else {
+				for (let n = 0; n <= changes.length; n++) {
+					const change = changes[n];
+					const stop = change?.i1 ?? deleted.length;
+					if (i < stop) {
 						if (next < j) yield { ...region, j1: next, j2: j, leftAt, rightAt: deleted[i] };
-						const stop = i + run.count;
+						next = j + (stop - i);
 						while (i < stop) items[deleted[i++]].alive = true;
 						leftAt = deleted[i - 1];
-						j += run.count;
-						next = j;
+					}
+					if (change) {
+						i = change.i2;
+						j = region.j1 + change.j2;
 					}
 				}
 			}
@@ -281,16 +375,23 @@ export function attribute(
 	work: readonly string[],
 	headMoved = false,
 ): Attribution {
-	let items: Item[] = head.map((text, index) => ({ text, alive: true, head: index, by: HEAD, over: [], step: -1 }));
+	let items: Item[] = head.map((text, index) => ({ text, alive: true, head: index, by: HEAD, over: [] }));
+	const aliveAt: number[] = [];
 	steps.forEach((step, stepIndex) => {
-		const aliveAt: number[] = [];
-		items.forEach((item, index) => {
-			if (item.alive) aliveAt.push(index);
-		});
-		if (aliveAt.length !== step.before.length || aliveAt.some((index, n) => items[index].text !== step.before[n])) {
+		let live = 0;
+		let index = 0;
+		for (; index < items.length; index++) {
+			const item = items[index];
+			if (!item.alive) continue;
+			if (item.text !== step.before[live]) break;
+			aliveAt[live++] = index;
+		}
+		if (index !== items.length || live !== step.before.length) {
 			throw new Error(`attribution chain broken at step ${stepIndex} (${step.actor})`);
 		}
+		aliveAt.length = live;
 		const insertions: Array<{ at: number; items: Item[] }> = [];
+		let addedCount = 0;
 		for (const region of replayRegions(items, aliveAt, head.length, step)) {
 			const over = new Set<string>();
 			let dependencies: Set<string> | undefined;
@@ -304,8 +405,6 @@ export function attribute(
 				}
 				item.alive = false;
 				item.deletedBy = step.actor;
-				item.deletedStep = stepIndex;
-				item.deletedHint = step.hint;
 				over.add(item.by);
 			}
 			if (region.j2 === region.j1) continue;
@@ -364,13 +463,21 @@ export function attribute(
 				by: step.actor,
 				over: actors,
 				span,
-				step: stepIndex,
-				hint: step.hint,
 			}));
 			insertions.push({ at, items: added });
+			addedCount += added.length;
 		}
-		// Later regions sit at higher positions; splicing back to front keeps earlier positions valid.
-		for (let n = insertions.length - 1; n >= 0; n--) items.splice(insertions[n].at, 0, ...insertions[n].items);
+		// Shift each intervening run once, backwards so no unread items get overwritten.
+		// Spreading a large insertion into splice would overflow the argument stack.
+		let end = items.length;
+		items.length += addedCount;
+		for (let n = insertions.length - 1; n >= 0; n--) {
+			const { at, items: added } = insertions[n];
+			items.copyWithin(at + addedCount, at, end);
+			addedCount -= added.length;
+			for (let i = 0; i < added.length; i++) items[at + addedCount + i] = added[i];
+			end = at;
+		}
 		items = cancelReinsertions(items);
 	});
 	const alive = items.filter(item => item.alive).map(item => item.text);
@@ -425,7 +532,7 @@ function reconcileNetHunks(
 	}
 	const sources = replay.items.filter(item => item.op !== undefined);
 	const result: Item[] = [];
-	const base = { by: HEAD, over: [], step: -1 };
+	const base = { by: HEAD, over: [] };
 	let i = 0;
 	regions.forEach((r, n) => {
 		for (; i < r.i1; i++) result.push({ ...base, text: head[i], head: i, alive: true });
@@ -472,7 +579,7 @@ function cancelReinsertions(items: Item[]): Item[] {
 		const start = index;
 		let end = regionEnd(items, start);
 		const window = tally(items, start, end);
-		while (end < items.length) {
+		while (end < items.length && window.texts.has(items[end].text)) {
 			let next = end;
 			while (next < items.length && isAnchor(items[next])) next++;
 			if (next === items.length || isOrderedInsertion(items[next])) break;
@@ -480,7 +587,7 @@ function cancelReinsertions(items: Item[]): Item[] {
 			const region = tally(items, next, nextEnd);
 			// Pairing across the anchors shifts their first onto a line before it and their last onto
 			// one after them; without such lines every anchor keeps pairing with itself.
-			if (!window.texts.has(items[end].text) || !region.texts.has(items[next - 1].text)) break;
+			if (!region.texts.has(items[next - 1].text)) break;
 			const anchors = next - end;
 			const headCount = window.head + anchors + region.head;
 			const workCount = window.work + anchors + region.work;
@@ -491,7 +598,12 @@ function cancelReinsertions(items: Item[]): Item[] {
 			for (const text of region.texts) window.texts.add(text);
 			end = nextEnd;
 		}
-		settleWindow(items, start, end, out);
+		// Distinct texts cannot pair. Most replay windows are single-line replacements.
+		if (window.head && window.work && window.texts.size < window.head + window.work) {
+			settleWindow(items, start, end, out);
+		} else {
+			for (let i = start; i < end; i++) out.push(items[i]);
+		}
 		index = end;
 	}
 	return out;
@@ -639,8 +751,6 @@ function deriveOps(items: Item[]): Attribution {
 					text: item.text,
 					by: item.deletedBy ?? UNRECORDED,
 					over: [],
-					step: item.deletedStep ?? -1,
-					hint: item.deletedHint,
 				}
 			: {
 					id: ops.length,
@@ -649,8 +759,6 @@ function deriveOps(items: Item[]): Attribution {
 					by: item.by,
 					over: item.over,
 					placementDependencies: item.span?.placementDependencies,
-					step: item.step,
-					hint: item.hint,
 				};
 		item.op = op.id;
 		ops.push(op);
@@ -701,38 +809,22 @@ export interface Classification {
 	status: OpStatus[];
 	/** Set for every op whose status is `review`. */
 	reasons: Map<number, ReviewReason>;
-	/** Ops counted as own only because a scope agent's shell/eval call window explains them. */
-	likely: Set<number>;
 }
 
 /**
  * Decide which change ops belong to the agents in `scope`.
  *
- * - Own: inserted or deleted by a scope agent, or by an unrecorded change that rewrote scope lines
- *   while a scope agent's shell/eval call was running (formatters, codegen).
+ * - Own: inserted or deleted by a scope agent.
  * - Review: a scope agent rewrote or inserted inside uncommitted work outside the scope, or
- *   someone outside the scope rewrote scope lines. Any review op puts its whole hunk in review.
- * - Other: everything else.
+ *   someone outside the scope (another agent, or an unrecorded change such as a formatter) rewrote
+ *   scope lines. Any review op puts its whole hunk in review.
+ * - Other: everything else, including every change no recorded edit explains.
  */
 export function classify(attribution: Attribution, scope: ReadonlySet<string>): Classification {
 	const status: OpStatus[] = attribution.ops.map(() => "other");
 	const reasons = new Map<number, ReviewReason>();
-	const likely = new Set<number>();
 	const inScope = (actor: string) => scope.has(actor);
 	for (const hunk of attribution.hunks) {
-		// Unrecorded steps in this hunk that rewrote scope lines inside a scope agent's call window.
-		const likelySteps = new Set<number>();
-		for (const op of hunk.ops) {
-			if (
-				op.kind === "+" &&
-				isPseudoActor(op.by) &&
-				op.hint !== undefined &&
-				inScope(op.hint) &&
-				op.over.some(inScope)
-			) {
-				likelySteps.add(op.step);
-			}
-		}
 		let review = false;
 		for (const op of hunk.ops) {
 			if (op.by === REORDERED) {
@@ -741,8 +833,7 @@ export function classify(attribution: Attribution, scope: ReadonlySet<string>): 
 				review = true;
 				continue;
 			}
-			const inferred = likelySteps.has(op.step) && isPseudoActor(op.by);
-			if ((inScope(op.by) || inferred) && op.placementDependencies?.length) {
+			if (inScope(op.by) && op.placementDependencies?.length) {
 				const missing = op.placementDependencies.filter(actor => !inScope(actor));
 				if (missing.length > 0) {
 					status[op.id] = "review";
@@ -750,11 +841,6 @@ export function classify(attribution: Attribution, scope: ReadonlySet<string>): 
 					review = true;
 					continue;
 				}
-			}
-			if (inferred) {
-				status[op.id] = "own";
-				likely.add(op.id);
-				continue;
 			}
 			if (inScope(op.by)) {
 				const foreign = op.over.filter(actor => actor !== HEAD && !inScope(actor));
@@ -778,8 +864,7 @@ export function classify(attribution: Attribution, scope: ReadonlySet<string>): 
 			if (status[op.id] === "review") continue;
 			status[op.id] = "review";
 			reasons.set(op.id, { kind: "hunk" });
-			likely.delete(op.id);
 		}
 	}
-	return { status, reasons, likely };
+	return { status, reasons };
 }

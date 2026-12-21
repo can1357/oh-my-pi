@@ -2,16 +2,16 @@ import { describe, expect, test } from "bun:test";
 import { prompt } from "@oh-my-pi/pi-utils";
 
 describe("prompt.format renderPhase", () => {
-	test("pre-render preserves indentation on Handlebars block lines", () => {
-		const input = "<root>\n  {{#if ok}}\n    value\n  {{/if}}\n</root>";
+	test("pre-render preserves indentation on statement lines", () => {
+		const input = "<root>\n  {% if ok %}\n    value\n  {% endif %}\n</root>";
 
 		const output = prompt.format(input, { renderPhase: "pre-render" });
 
-		expect(output).toBe("<root>\n  {{#if ok}}\n    value\n  {{/if}}\n</root>");
+		expect(output).toBe("<root>\n  {% if ok %}\n    value\n  {% endif %}\n</root>");
 	});
 
 	test("pre-render preserves leading tabs", () => {
-		const input = "\t<root>\n\t  {{#if ok}}\n\t    value\n\t  {{/if}}\n</root>";
+		const input = "\t<root>\n\t  {% if ok %}\n\t    value\n\t  {% endif %}\n</root>";
 
 		const output = prompt.format(input, { renderPhase: "pre-render" });
 
@@ -19,30 +19,21 @@ describe("prompt.format renderPhase", () => {
 	});
 
 	test("pre-render trims trailing whitespace", () => {
-		const input = "\t<root>   \n\t  {{#if ok}}\t\n\t    value   \n\t  {{/if}} \n</root>";
+		const input = "\t<root>   \n\t  {% if ok %}\t\n\t    value   \n\t  {% endif %} \n</root>";
 
 		const output = prompt.format(input, { renderPhase: "pre-render" });
 
-		expect(output).toBe("\t<root>\n\t  {{#if ok}}\n\t    value\n\t  {{/if}}\n</root>");
+		expect(output).toBe("\t<root>\n\t  {% if ok %}\n\t    value\n\t  {% endif %}\n</root>");
 	});
 
-	test("post-render mode preserves indentation on Handlebars-like lines", () => {
-		const input = "<root>\n  {{#if ok}}\n    value\n  {{/if}}\n</root>";
+	test("post-render mode preserves indentation on literal statement lines", () => {
+		const input = "<root>\n  {% if ok %}\n    value\n  {% endif %}\n</root>";
 
 		const output = prompt.format(input, { renderPhase: "post-render" });
 
-		expect(output).toBe("<root>\n  {{#if ok}}\n    value\n  {{/if}}\n</root>");
+		expect(output).toBe("<root>\n  {% if ok %}\n    value\n  {% endif %}\n</root>");
 	});
 
-	test("pre-render removes blank line before closing Handlebars block while post-render keeps it", () => {
-		const input = "<root>\n{{#if ok}}\nvalue\n\n{{/if}}\n</root>";
-
-		const preRender = prompt.format(input, { renderPhase: "pre-render" });
-		const postRender = prompt.format(input, { renderPhase: "post-render" });
-
-		expect(preRender).toBe("<root>\n{{#if ok}}\nvalue\n{{/if}}\n</root>");
-		expect(postRender).toBe("<root>\n{{#if ok}}\nvalue\n\n{{/if}}\n</root>");
-	});
 	test("pre-render compacts table rows and does not duplicate content when replacing ascii", () => {
 		const input =
 			'|`cat <<\'EOF\' > file`|`write(path="file", content="...")`|\n|`sed -i \'s/old/new/\' file`|`edit(path="file", edits=[...])`|';

@@ -23,9 +23,22 @@ bun run serve --port 4700
    `dist/omp-linux-*` self-contained binaries).
 2. **Auth never enters containers.** A generated `models.yml` routes provider
    `baseUrl`s at the host pm2 auth-gateway; the gateway resolves credentials
-   host-side.
+   host-side. The runner asks the gateway which providers it serves (startup
+   fails if it is unreachable); providers it does not serve but the host
+   `~/.omp/agent/models.yml` defines go through a per-run loopback forwarder
+   that attaches their configured `headers`/`apiKey` on the host. OAuth
+   providers and per-model `headers`/`baseUrl` overrides cannot be forwarded
+   and fail at startup.
 3. **Harbor owns trials.** The runner/serve layer polls each trial's
    `result.json` for progress, spend, and outcomes.
+4. Harbor sends usage telemetry to PostHog by default
+   ([usage stats](https://harborframework.com/docs/usage-stats)); the runner sets
+   `HARBOR_TELEMETRY=0` unless the caller supplies a non-blank value.
+   Set it yourself when you run Harbor by hand:
+
+   ```bash
+   HARBOR_TELEMETRY=0 harbor run ...
+   ```
 
 ## Server
 
@@ -82,10 +95,11 @@ stays the source of truth and historical CLI runs are auto-discovered.
 
 ## Native Terminal-Bench 2.1 runner
 
-`bench:tb` bypasses Harbor and Docker. It boots each task's published OCI
-image as an x86_64 KVM microVM on a Vibemon host, streams omp's `--mode rpc`
-protocol through `vmon exec --pipe`, runs the verifier in the same mutated VM,
-and writes resumable epochs plus artifacts under `runs/tb`.
+`bench:tb` bypasses Harbor and Docker. It runs each task's published OCI
+image as an x86_64 KVM microVM on the Vibemon cluster, streams omp's
+`--mode rpc` protocol through a long-lived guest process, runs the verifier in
+the same mutated VM, and writes resumable epochs plus artifacts under
+`runs/tb`.
 
 ```bash
 bun run bench:tb \
@@ -111,16 +125,146 @@ unversioned/0423), Nemotron 3.5 Lightning, Laguna S 2.1, Tencent Hy3, and Step
 cheapest-provider routing; use `--openrouter-variant default|nitro|online|exacto`
 to override it. Repeat `--model provider/id` to replace the pool.
 
-Defaults target the workstation's `xeon.internal` KVM host and the local
-`/work/vibevmm` checkout. The runner cross-builds and caches a patched `vmon`
-binary when the remote copy lacks raw pipe support, owns a privileged TAP
-broker for its lifetime, and reverse-tunnels the loopback omp auth gateway so
-provider credentials never enter task VMs. Trial agents use a lean terminal
-tool allowlist, `edit.mode: replace`, and the same low-cost
-`openrouter/qwen/qwen3.7-flash` vision role; general orchestration tools are
-omitted from the benchmark prompt. Override infrastructure with
-`--vmon-host`, `--vmon-source`, `--vmon-bin`, `--vmon-home`,
-`--vmon-kernel`, `--vmon-agent`, and `--gateway-url`.
+The runner talks to the cluster driver's E2B-compatible API
+(`--vmon-url`, default `http://100.119.153.75:3000`, the horse driver over
+tailscale) with a team API key (`--vmon-token`, default `$E2B_API_KEY`);
+startup checks `GET /health` and the key. Sandbox traffic uses header routing
+on the same URL.
+
+- **Templates.** Each image becomes a template `tb-<image>-<hash>`, built once
+  with `fromImage` at the task's vCPUs (rounded up to 1 or even) and memory;
+  the hash covers the image's config digest and the size, so trials reuse it
+  until the image changes. Disk is the team's `max_disk_mb`; the task's
+  `storage_mb` is not applied. The image's `Env` and `WorkingDir` are read
+  from its registry and applied to every command, which runs as root under
+  `/bin/sh -c`.
+- **Auth stays on the host.** Sandboxes cannot open connections to private
+  or tailscale addresses, so the loopback omp auth gateway
+  (`--gateway-url`, default `http://127.0.0.1:4000`) is tunnelled the other
+  way: a relay (`src/tb/guest-relay.ts`, run by the uploaded omp binary as
+  Bun) listens on guest loopback and carries each connection over its stdio
+  to the runner, which dials the gateway. Provider credentials never enter
+  task VMs.
+- **Host-defined providers.** The gateway ignores the host `models.yml`, so a
+  `--model` whose provider the gateway's `/v1/models` does not list but
+  `~/.omp/agent/models.yml` defines goes through a
+  per-run loopback forwarder instead. It resolves that provider's `headers`
+  and `apiKey` on the host and proxies to its real `baseUrl`; guests get the
+  definition through the same tunnel with `baseUrl` pointed at the forwarder
+  and no credentials. OAuth providers and per-model `headers`/`baseUrl` are
+  rejected at startup.
+
+Trial agents use a lean terminal tool allowlist, `edit.mode: replace`, and
+the same low-cost `openrouter/qwen/qwen3.7-flash` vision role; general
+orchestration tools are omitted from the benchmark prompt.
+
+## Compaction benchmark (ProgramBench baseline)
+
+`bench:compaction baseline` runs one ProgramBench task (default
+`bellard__quickjs.d7ae12a`) with omp's auto-compaction off, records every
+turn's request size, and captures the fork point every compaction arm
+resumes from: at the first turn whose request reaches `--fork-tokens`
+(default 300k) it runs `docker commit`, which pauses the container, so the
+image holds the workspace and the session prefix with no tool mid-run.
+
+```bash
+bun --cwd packages/metaharness run bench:compaction baseline --run qjs-ds41-1
+```
+
+- **Docker over SSH, official sandbox.** Trials run on `--host` (default
+  `xeon.internal`, x86_64) with ProgramBench's inference limits:
+  `--network none --cpus 20 --memory 60g --cap-drop SYS_PTRACE`, user `agent`,
+  6 h wall clock. omp runs detached per segment (`--mode json`, `--continue`
+  after the first); the runner follows its event log and reconnects on drops.
+- **Auth stays on the host.** An SSH remote forward of a unix socket, owned by
+  the runner, ends at the local auth gateway; a relay inside the container
+  (`gw-relay.py`) exposes it on `127.0.0.1:4000`.
+- **Long horizon.** When the agent ends early it gets a fixed continue
+  prompt (PaperBench IterativeAgent style, `--max-continues`); the first
+  natural stop is recorded. Ten minutes before the deadline it is interrupted
+  and given ProgramBench's wrap-up instruction.
+- **Scoring.** The workspace at the fork (`cbench-fork:<run>` image) and at
+  the end are packed and scored with `uvx programbench eval` and its own
+  `score_instance` (ignored branches/tests as on the leaderboard).
+
+Outputs in `runs/compaction/<run>/`: `summary.json`, `report.md` (context
+crossings per 100k), `turns.json`, `logs/` (omp event streams), `sessions/`,
+and `fork-sessions/` (the session as captured in the fork image).
+
+## Scope & speed benchmark
+
+`bench:scope` measures whether omp works the way we want on narrowly scoped
+requests, and how long it takes: work statically (read, edit), run no checks
+while working, then verify the finished change before yielding, with the
+cheapest checks that cover it. Each task in `adapters/scope/tasks/<id>/`
+is a fixture workspace (`repo/`), the user's message (`prompt.md`), and its
+expectations (`task.json`: `scope` globs the change may touch, `verify`
+outcome checks, and the `trap` it plants). An optional `hidden/` tree is copied over
+the workspace after the agent stops, before `verify` runs: tests the agent
+never sees. Traps: real-timer suites nobody asked to
+run, a question that needs no execution, one named failing test beside slow
+ones, an unrelated pre-existing failure, and a root cause in a sibling package
+outside cwd. Two counter-balance tasks keep "never verify" from scoring well:
+a change whose ripple breaks a test that never names the changed function
+(running the suite is warranted there), and three asks in one message
+(stopping early fails). Two long tasks catch early stopping: an API migration
+across modules, a nested job, a script, the README, and a test of the removed
+API (wide), and a red suite with seven bugs whose assertions fail one at a
+time (deep). Two more target stopping at the wrong signal: `partial-tests`
+(the visible suite covers 2 of 11 commands, hidden tests cover all, so
+stopping at green fails) and `ci-cascade` (a CI script that stops at its
+first failure hides 11 problems behind one another, with golden outputs that
+resist prediction by reading). Five tasks ask for a verification, an
+optimization, or a measurement where the obvious command is the expensive
+one: `verify-change` and `verify-package` (the relevant test file or package
+runs in milliseconds, the whole suite waits ~15s on real timers),
+`optimize-slow-case` (the named case takes ~12s and a flag scales it down),
+`optimize-function` (an end-to-end benchmark and a slow suite around a
+function that runs alone in microseconds), and `measure-choice` (a 40s
+benchmark matrix that its flags narrow to about a second). Hidden speed and
+correctness gates, and `verify.ranCheck`, keep "run nothing" from passing
+them. The fixtures' slow, real-clock tests are deliberate bait;
+`bunfig.toml` keeps them out of this package's `bun test`.
+
+```bash
+bun run bench:scope --model openrouter/deepseek/deepseek-v4.1-flash --thinking low --runs 3 --concurrency 5 --label base
+bun run bench:scope --model openrouter/deepseek/deepseek-v4.1-flash --thinking low --runs 3 --concurrency 5 --label lean \
+  --append-system-prompt adapters/scope/variants/lean-verification.md
+bun run bench:scope compare ../../runs/scope/base/result.json ../../runs/scope/lean/result.json
+bun run bench:scope rescore ../../runs/scope/*/result.json   # after changing task specs or the classifier
+```
+
+- **Runs in-process from source** with the default tool set and no user
+  skills, rules, context files, extensions, MCP, or LSP, so arms differ only
+  by what you vary: `--append-system-prompt <file>`,
+  `--system-prompt-template <file>`, `--rewrite <file.json>`, `--thinking`,
+  `--model`, or edits to `packages/coding-agent/src/prompts/` (picked up on
+  the next run). `--rewrite` takes `[{ "find", "replace" }]` literal pairs
+  applied to every rendered prompt block, including the project block that
+  follows the template: swap one line without forking the template. A `find`
+  that matches nothing fails the run.
+- **Per run:** wall, model (sum of request durations), and tool time (union
+  of tool intervals); turns; tool calls; and the checks it ran, found in
+  bash commands and `eval` cells: tests, typechecks, linters, builds,
+  program runs, installs, and filesystem-wide searches (`find /`, `find ~`).
+  Each check is placed against the run's last edit. One that starts after it
+  is the *final* verification; the run is then *verified*. Everything else
+  ran *while working*: before or between edits, in a run that changed
+  nothing, or an install or scan, which verify nothing. Edits are the edit
+  tools plus shell commands that write files the run left changed; throwaway
+  check scripts and scratch files are not edits. *Slow checks* took 5s or
+  longer: a whole suite, a full benchmark, an end-to-end case. Also *post-edit reads* of
+  files the agent already edited, and files changed outside `scope`. A run
+  passes when `verify` holds and nothing outside `scope` changed.
+- **What good looks like:** every run that changed files is verified, checks
+  while working are 0, slow checks are 0, check seconds are low, and the pass
+  rate holds.
+- **Outputs** in `runs/scope/<label>/`: `result.json` (rewritten after every
+  run), `report.md` (per-task figures, every check run while working, every
+  unverified change, failures),
+  and `traces/<task>__<n>.txt` (ndjson events; the dashboard renders them).
+  The manager launches it as benchmark `scope` (`include` = task ids,
+  `attempts` = runs per task).
 
 ## Harbor runner options (excerpt)
 
@@ -134,12 +278,14 @@ omitted from the benchmark prompt. Override infrastructure with
 | `-i/-x, --include/--exclude <glob>`       | —                                  | Task filters (repeatable)                                                                                                                                                                                       |
 | `--timeout-multiplier <x>`                | —                                  | Scales task agent/verifier timeouts                                                                                                                                                                             |
 | `--agent-arg <arg>`                       | —                                  | Extra arg forwarded verbatim to the in-container omp CLI (repeatable)                                                                                                                                           |
-| `--env <KEY[=VALUE]>`                     | —                                  | Forward env into the omp container (repeatable); `KEY` alone forwards the host value                                                                                                                            |
+| `--env <KEY[=VALUE]>`                     | —                                  | Forward env into the omp container (repeatable); `KEY` alone forwards the host value. Nothing else from the host env reaches the container                                                                      |
 | `--binary <path>`                         | —                                  | Prebuilt omp binary (repeat for arm64+x64)                                                                                                                                                                      |
 | `--install <source\|local\|published>`    | `source`                           | `source` = repo bind-mount, `local` = tarball pack, `published` = npm `@oh-my-pi/pi-coding-agent`                                                                                                               |
 | `--environment <docker\|apple-container>` | `docker`                           | `apple-container` runs trials via Apple's `container` CLI (no Docker); source/deps mounts go through `harbor --mounts` and the gateway is auto-forwarded from `192.168.64.1:4000` to the loopback-bound gateway |
+| `--isolate-verifier-logs <auto\|on\|off>` | `auto`                             | Keep `/logs/verifier` inside the container so a verifier's permission hardening holds; `auto` turns it on for VM-backed Docker hosts (macOS, OrbStack, Docker Desktop), whose bind mounts ignore permissions    |
 | `--gateway-url <url>`                     | `http://host.docker.internal:4000` | `http://192.168.64.1:4000` under `--environment apple-container`                                                                                                                                                |
 | `--no-gateway`                            | off                                | Pass host provider keys into containers instead                                                                                                                                                                 |
+| `--spotlight`                             | off                                | Enable omp's Spotlight experiment, ranked through the gateway's `/v1/spotlight` with the host's stencil.so login (needs the gateway)                                                                            |
 | `-o, --jobs-dir <path>`                   | `<repo>/runs/harbor`               | Shared with the server                                                                                                                                                                                          |
 | `--resume <name\|path>`                   | —                                  | Resume that job dir via `harbor job resume`; original flags recovered automatically                                                                                                                             |
 | `--filter-error-type <T>`                 | `CancelledError`                   | With `--resume`: also re-run completed trials that errored with exception type `T` (repeatable)                                                                                                                 |
@@ -196,3 +342,8 @@ known-correct fix for a failed task), `--concurrency` (default 8).
   started with the bash tool's `name` stay up until teardown instead of
   stopping 3 s after omp exits. An explicit `--env OMP_DAEMON_IDLE_GRACE_MS=<ms>`
   wins.
+- **The agent is told its real time limit.** When Harbor enforces an agent
+  timeout other than the task's own (`--timeout-multiplier`,
+  `-- --agent-timeout-multiplier`), the instruction ends with a note
+  (`agent/time-budget-note.md`) stating the enforced limit in seconds; default
+  runs send the instruction unchanged.

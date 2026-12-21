@@ -1,6 +1,4 @@
-import { afterEach, describe, expect, it } from "bun:test";
-import * as os from "node:os";
-import * as path from "node:path";
+import { describe, expect, it } from "bun:test";
 import * as vm from "node:vm";
 import { type } from "@oh-my-pi/omptype";
 import type { AgentTool } from "@oh-my-pi/pi-agent-core";
@@ -13,8 +11,9 @@ import {
 	MCPEvalNamespaceCatalog,
 	mcpNamespaceValue,
 } from "@oh-my-pi/pi-coding-agent/mcp/eval-namespaces";
+import { getEvalDocTopics } from "@oh-my-pi/pi-coding-agent/tools/eval-doc-topics";
 import { createMCPToolName } from "@oh-my-pi/pi-coding-agent/mcp/tool-bridge";
-import { removeSyncWithRetries, Snowflake } from "@oh-my-pi/pi-utils";
+import { TempDir } from "@oh-my-pi/pi-utils";
 
 function mcpTool(server: string, tool: string, description = `${tool} on ${server}`): AgentTool {
 	// A registry entry carries its MCP route beside the AgentTool fields.
@@ -45,7 +44,7 @@ describe("groupMCPNamespaces", () => {
 				mcpTool("foo.bar", "a"),
 				mcpTool("foo_bar", "b"),
 			],
-			new Set(["linear"]),
+			{ taken: new Set(["linear"]), groupAbove: 0 },
 		);
 		expect(
 			namespaces.map(namespace => ({
@@ -65,15 +64,9 @@ describe("groupMCPNamespaces", () => {
 });
 
 describe("MCPEvalNamespaceCatalog", () => {
-	const dirs: string[] = [];
-	afterEach(() => {
-		for (const dir of dirs.splice(0)) removeSyncWithRetries(dir);
-	});
-
 	it("lists a namespace without a hint until generated, then reuses the cached hint", async () => {
-		const dir = path.join(os.tmpdir(), `mcp-eval-ns-${Snowflake.next()}`);
-		dirs.push(dir);
-		const store = SkillDescriptionStore.open(path.join(dir, "hints.db"));
+		using temp = TempDir.createSync("mcp-eval-ns-");
+		const store = SkillDescriptionStore.open(temp.join("hints.db"));
 		try {
 			const requests: string[] = [];
 			const compress = {
@@ -85,26 +78,29 @@ describe("MCPEvalNamespaceCatalog", () => {
 			};
 			const tools = [mcpTool("github", "search_issues", "Search issues by query.")];
 			const first = new MCPEvalNamespaceCatalog({ store, compress });
-			expect(first.preludes(tools, new Set()).map(prelude => prelude.summary)).toEqual([""]);
+			expect(first.preludes(tools, { taken: new Set(), groupAbove: 0 }).map(prelude => prelude.summary)).toEqual([
+				"",
+			]);
 			await first.waitForPending();
 			expect(requests).toHaveLength(1);
 			expect(requests[0]).toContain("search_issues: Search issues by query.");
 			// The session that asked keeps its rendered (empty) hint; the next one gets the answer.
-			expect(first.preludes(tools, new Set())[0].summary).toBe("");
+			expect(first.preludes(tools, { taken: new Set(), groupAbove: 0 })[0].summary).toBe("");
 			const second = new MCPEvalNamespaceCatalog({ store, compress });
-			expect(second.preludes(tools, new Set())[0].summary).toBe("GitHub issues and pull requests");
+			expect(second.preludes(tools, { taken: new Set(), groupAbove: 0 })[0].summary).toBe(
+				"GitHub issues and pull requests",
+			);
 			// A changed function listing is a new request.
 			const changed = [...tools, mcpTool("github", "create_issue", "Open an issue.")];
-			expect(second.preludes(changed, new Set())[0].summary).toBe("");
+			expect(second.preludes(changed, { taken: new Set(), groupAbove: 0 })[0].summary).toBe("");
 		} finally {
 			await store.close();
 		}
 	});
 
 	it("names the MCP server, not its namespace, in the activity shown while a hint is generated", async () => {
-		const dir = path.join(os.tmpdir(), `mcp-eval-ns-${Snowflake.next()}`);
-		dirs.push(dir);
-		const store = SkillDescriptionStore.open(path.join(dir, "hints.db"));
+		using temp = TempDir.createSync("mcp-eval-ns-");
+		const store = SkillDescriptionStore.open(temp.join("hints.db"));
 		const seen: DownloadActivity[] = [];
 		const stop = onDownloadActivity(activity => seen.push(activity));
 		try {
@@ -112,7 +108,9 @@ describe("MCPEvalNamespaceCatalog", () => {
 				store,
 				compress: { modelKey: () => "test/fast", compress: async () => "Fetch web pages by URL" },
 			});
-			expect(catalog.preludes([mcpTool("fetch", "get")], new Set())[0].name).toBe("fetch_mcp");
+			expect(catalog.preludes([mcpTool("fetch", "get")], { taken: new Set(), groupAbove: 0 })[0].name).toBe(
+				"fetch_mcp",
+			);
 			await catalog.waitForPending();
 
 			expect(seen.map(activity => [activity.label, activity.state])).toEqual([
@@ -126,7 +124,10 @@ describe("MCPEvalNamespaceCatalog", () => {
 	});
 
 	it("installs methods that send their tool and arguments to the __mcp__ bridge op", async () => {
-		const [prelude] = new MCPEvalNamespaceCatalog().preludes([mcpTool("github", "search_issues")], new Set());
+		const [prelude] = new MCPEvalNamespaceCatalog().preludes([mcpTool("github", "search_issues")], {
+			taken: new Set(),
+			groupAbove: 0,
+		});
 		const calls: Array<[string, unknown]> = [];
 		const context = vm.createContext({
 			__omp_call_tool__: async (name: string, args: unknown) => {
@@ -145,57 +146,91 @@ describe("MCPEvalNamespaceCatalog", () => {
 	});
 });
 
-describe("mcpNamespaceValue", () => {
-	const dirs: string[] = [];
-	afterEach(() => {
-		for (const dir of dirs.splice(0)) removeSyncWithRetries(dir);
-	});
-	const localOptions = () => {
-		const dir = path.join(os.tmpdir(), `mcp-eval-ns-local-${Snowflake.next()}`);
-		dirs.push(dir);
-		return { getArtifactsDir: () => dir, getSessionId: () => "session" };
-	};
+describe("grouped MCP namespaces", () => {
+	const grouped = [
+		...["get_user", "list_users", "import"].map(tool => mcpTool("admin", `auth_${tool}`)),
+		...["start", "status", "logs"].map(tool => mcpTool("admin", `build_${tool}`)),
+		mcpTool("admin", "ping"),
+	];
 
-	it("keeps text-only and structured-only results bare", async () => {
-		const local = localOptions();
-		expect(await mcpNamespaceValue("github.search", { content: [{ type: "text", text: "plain" }] }, local)).toBe(
-			"plain",
-		);
-		expect(
-			await mcpNamespaceValue(
-				"github.search",
-				{
-					content: [{ type: "text", text: '{"hits":2}' }],
-					details: { rawContent: [], structuredContent: { hits: 2 } },
-				},
-				local,
-			),
-		).toEqual({ hits: 2 });
+	it("splits a server above the threshold into prefix groups with escaped member names", () => {
+		const [namespace] = groupMCPNamespaces(grouped, { taken: new Set(), groupAbove: 3 });
+		expect({
+			methods: namespace.methods.map(method => method.name),
+			groups: namespace.groups.map(group => [group.name, group.methods.map(method => method.name)]),
+		}).toEqual({
+			methods: ["ping"],
+			groups: [
+				["auth", ["get_user", "import_", "list_users"]],
+				["build", ["logs", "start", "status"]],
+			],
+		});
 	});
 
-	it("preserves every server text block alongside a structured summary", async () => {
-		const value = await mcpNamespaceValue(
-			"roblox_studio.script_grep",
-			{
-				content: [{ type: "text", text: "model-facing summary" }],
-				details: {
-					rawContent: [
-						{ type: "text", text: "Player:4: local speed = 16" },
-						{ type: "text", text: "Camera:9: local speed = 8" },
-					],
-					structuredContent: { count: 2 },
-				},
+	it("installs group methods that send qualified labels to the __mcp__ bridge op", async () => {
+		const [prelude] = new MCPEvalNamespaceCatalog().preludes(grouped, { taken: new Set(), groupAbove: 3 });
+		const calls: Array<[string, unknown]> = [];
+		const context = vm.createContext({
+			__omp_call_tool__: async (name: string, args: unknown) => {
+				calls.push([name, args]);
+				return "ok";
 			},
-			localOptions(),
-		);
-		expect(value).toEqual({
-			text: "Player:4: local speed = 16\n\nCamera:9: local speed = 8",
-			structured: { count: 2 },
+		});
+		vm.runInContext(prelude.javascript, context);
+		expect(await vm.runInContext("admin.auth.get_user({ query: 'x' })", context)).toBe("ok");
+		expect(calls).toEqual([
+			[
+				EVAL_MCP_BRIDGE_NAME,
+				{ tool: "mcp__admin_auth_get_user", label: "admin.auth.get_user", args: { query: "x" } },
+			],
+		]);
+	});
+
+	it("serves an index topic and one topic per group", () => {
+		const preludes = new MCPEvalNamespaceCatalog().preludes(grouped, { taken: new Set(), groupAbove: 3 });
+		const topics = getEvalDocTopics({ preludes });
+		expect(topics.admin).toContain("help://eval/admin.auth");
+		expect(topics.admin).toContain("## admin.ping");
+		expect(topics.admin).not.toContain("## admin.auth.get_user");
+		expect(topics["admin.auth"]).toContain("## admin.auth.get_user (`mcp__admin_auth_get_user`)");
+		expect(topics["admin.auth"]).not.toContain("admin.build.start");
+		expect(topics["admin.build"]).toContain("## admin.build.start");
+	});
+
+	it("serves no extra topics for a flat namespace", () => {
+		const preludes = new MCPEvalNamespaceCatalog().preludes(grouped, { taken: new Set(), groupAbove: 0 });
+		const topics = getEvalDocTopics({ preludes });
+		expect(Object.keys(topics).filter(topic => topic.startsWith("admin"))).toEqual(["admin"]);
+	});
+});
+
+describe("mcpNamespaceValue", () => {
+	const localOptions = (dir: string) => ({ getArtifactsDir: () => dir, getSessionId: () => "session" });
+	const value = (result: Parameters<typeof mcpNamespaceValue>[1], local = localOptions("/tmp")) =>
+		mcpNamespaceValue("github.shot", result, local);
+
+	it("preserves raw text alongside structured data, leaving single-kind results bare", async () => {
+		const text = (text: string) => ({ type: "text" as const, text });
+		const structured = { hits: 2 };
+		expect(await value({ content: [text("plain")] })).toBe("plain");
+		expect(
+			await value({ content: [text('{"hits":2}')], details: { rawContent: [], structuredContent: structured } }),
+		).toEqual(structured);
+		const rawContent = [text("Player:4: local speed = 16"), text("Camera:9: local speed = 8")];
+		expect(
+			await value({
+				content: [text("model-facing summary")],
+				details: { rawContent, structuredContent: structured },
+			}),
+		).toEqual({
+			text: rawContent.map(block => block.text).join("\n\n"),
+			structured,
 		});
 	});
 
 	it("saves images and binary resources under local:// and maps resource links", async () => {
-		const local = localOptions();
+		using temp = TempDir.createSync("mcp-eval-ns-local-");
+		const local = localOptions(temp.path());
 		const png = Buffer.from([0x89, 0x50, 0x4e, 0x47]).toString("base64");
 		const value = await mcpNamespaceValue(
 			"github.shot",
@@ -233,7 +268,7 @@ describe("mcpNamespaceValue", () => {
 			mcpNamespaceValue(
 				"github.search",
 				{ content: [{ type: "text", text: "Error: rate limited" }], details: { isError: true }, isError: true },
-				localOptions(),
+				localOptions("/tmp"),
 			),
 		).rejects.toThrow("Error: rate limited");
 	});

@@ -45,6 +45,9 @@ pub struct Analysis {
 	pub branch_conditions: HashMap<NodeKey, Vec<NodeKey>>,
 	/// Actual engine-announced child units keyed by their proven invoking word.
 	pub children:          HashMap<NodeKey, Vec<u32>>,
+	/// Units of scripts a command ran that are not literal in it (`eval
+	/// "$x"`, `.`, a nested shell's file), by that command, in announce order.
+	pub scripts:           HashMap<NodeKey, Vec<u32>>,
 	/// Announced outer-script units, in original source order.
 	pub roots:             Vec<u32>,
 	pub tainted:           HashSet<String>,
@@ -117,6 +120,38 @@ fn append_tail(parts: Seq<'_, WordPart<'_>>, out: &mut Vec<u8>) {
 			Part::DQuote(parts) => append_tail(parts, out),
 			_ => out.clear(),
 		}
+	}
+}
+
+/// The color class of `word`, whose quote-removed text is `value` when it
+/// has no expansion: `flag` (`-n`, `--all`), `path` (holds a `/`), `str`
+/// (quoted), `num` (bare digits) or `var` (expands a parameter), else
+/// `fallback`. A command name stays `cmd`.
+pub(super) fn word_style<'s>(word: Word<'_>, value: Option<&str>, fallback: &'s str) -> &'s str {
+	if fallback == "cmd" {
+		return "cmd";
+	}
+	let Some(value) = value else {
+		return if contains_parameter(word.parts()) {
+			"var"
+		} else {
+			fallback
+		};
+	};
+	if value.starts_with('-') {
+		"flag"
+	} else if value.contains('/') {
+		"path"
+	} else if word
+		.parts()
+		.iter()
+		.any(|part| matches!(part.get(), Part::SQuote(_) | Part::DQuote(_) | Part::AnsiC(_)))
+	{
+		"str"
+	} else if !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()) {
+		"num"
+	} else {
+		fallback
 	}
 }
 
@@ -195,6 +230,16 @@ pub fn analyze(source: &impl VizSource) -> Analysis {
 				.result
 				.children
 				.entry(NodeKey::engine(parent.unit, NodeId(parent.node)))
+				.or_default()
+				.push(unit.index);
+		} else if unit.at.is_none()
+			&& !unit.callout
+			&& let Some(runner) = unit.runner
+		{
+			walker
+				.result
+				.scripts
+				.entry(runner)
 				.or_default()
 				.push(unit.index);
 		}
@@ -614,27 +659,7 @@ impl<'a> Walker<'a> {
 				self.result.source_slots.insert(self.key(word.id()), slot);
 			}
 		}
-		let style = if fallback == "cmd" {
-			"cmd"
-		} else if let Some(value) = value {
-			if value.starts_with('-') {
-				"flag"
-			} else if value.contains('/') {
-				"path"
-			} else if word
-				.parts()
-				.iter()
-				.any(|part| matches!(part.get(), Part::SQuote(_) | Part::DQuote(_) | Part::AnsiC(_)))
-			{
-				"str"
-			} else {
-				fallback
-			}
-		} else if contains_parameter(word.parts()) {
-			"var"
-		} else {
-			fallback
-		};
+		let style = word_style(word, value.as_deref(), fallback);
 		self.color(owner, word.span(), style);
 		self.parts(word.parts(), owner, context);
 	}

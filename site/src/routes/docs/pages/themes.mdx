@@ -1,0 +1,266 @@
+---
+group: Customize
+slug: themes
+title: Themes & status line
+lede: Pick a color theme, write your own palette, swap individual symbols, and choose what the status line shows.
+---
+
+A theme sets the colors of everything omp draws: text, borders, Markdown, syntax highlighting, diffs, and the status line. It can also change the symbols omp uses for icons and key hints. The status line is the row of segments next to the prompt that shows the model, the path, git state, context use, and cost.
+
+## Choose a theme
+
+Run `/settings`, open **Appearance**, and select **Dark Theme** or **Light Theme**. Moving through the list previews each theme. Press `Enter` to keep one or `Esc` to go back to the previous theme.
+
+omp keeps two theme slots and uses the one that matches your terminal background. When your terminal switches between dark and light, omp follows.
+
+| Setting | Default | What it does |
+|---|---|---|
+| `theme.dark` | `titanium` | Theme for dark terminal backgrounds. |
+| `theme.light` | `light` | Theme for light terminal backgrounds. |
+| `symbolPreset` | `unicode` | Symbol set: `unicode`, `nerd` (needs a Nerd Font), or `ascii`. |
+| `colorBlindMode` | `false` | Show diff additions in blue instead of green. |
+| `tui.colorfulMarkdown` | `true` | Color headings, bold, italics, and inline code from the terminal palette. |
+
+You can also set them in `~/.omp/agent/config.yml`:
+
+```yaml
+theme:
+  dark: dark-catppuccin
+  light: light-solarized
+```
+
+omp ships about a hundred themes, including `dark-dracula`, `dark-nord`, `dark-gruvbox`, `dark-tokyo-night`, `light-github`, and `dark-terminal`, which uses your terminal's own colors. The list in `/settings` is the full catalog.
+
+If omp cannot tell whether your terminal is dark or light, it uses the dark slot.
+
+## Write your own theme
+
+A custom theme is one JSON file in `~/.omp/agent/themes/`. The file name without `.json` is the theme's name. With a named profile, the folder is `~/.omp/profiles/<name>/agent/themes/`.
+
+Save this as `~/.omp/agent/themes/ink.json`:
+
+```json
+{
+  "name": "ink",
+  "vars": {
+    "fg": "#e6edf3",
+    "muted": "#8b949e",
+    "dim": "#6e7681",
+    "accent": "#79c0ff",
+    "green": "#56d364",
+    "red": "#ff7b72",
+    "yellow": "#e3b341",
+    "purple": "#d2a8ff",
+    "panel": "#161b22",
+    "selected": "#26364a",
+    "border": "#30363d"
+  },
+  "colors": {
+    "accent": "accent",
+    "border": "border",
+    "borderAccent": "accent",
+    "borderMuted": "border",
+    "success": "green",
+    "error": "red",
+    "warning": "yellow",
+    "muted": "muted",
+    "dim": "dim",
+    "text": "fg",
+    "thinkingText": "muted",
+
+    "selectedBg": "selected",
+    "userMessageBg": "panel",
+    "customMessageBg": "panel",
+    "toolPendingBg": "panel",
+    "toolSuccessBg": "#14251a",
+    "toolErrorBg": "#2d1719",
+    "statusLineBg": "panel",
+
+    "userMessageText": "fg",
+    "customMessageText": "fg",
+    "customMessageLabel": "accent",
+    "toolTitle": "fg",
+    "toolOutput": "muted",
+
+    "mdHeading": "accent",
+    "mdLink": "accent",
+    "mdLinkUrl": "muted",
+    "mdCode": "yellow",
+    "mdCodeBlock": "fg",
+    "mdCodeBlockBorder": "border",
+    "mdQuote": "muted",
+    "mdQuoteBorder": "border",
+    "mdHr": "border",
+    "mdListBullet": "accent",
+
+    "toolDiffAdded": "green",
+    "toolDiffRemoved": "red",
+    "toolDiffContext": "muted",
+
+    "syntaxComment": "muted",
+    "syntaxKeyword": "purple",
+    "syntaxFunction": "accent",
+    "syntaxVariable": "fg",
+    "syntaxString": "green",
+    "syntaxNumber": "yellow",
+    "syntaxType": "accent",
+    "syntaxOperator": "red",
+    "syntaxPunctuation": "muted",
+
+    "thinkingOff": "dim",
+    "thinkingMinimal": "muted",
+    "thinkingLow": "accent",
+    "thinkingMedium": "green",
+    "thinkingHigh": "yellow",
+    "thinkingXhigh": "purple",
+    "bashMode": "green",
+    "pythonMode": "yellow",
+
+    "statusLineSep": "dim",
+    "statusLineModel": "purple",
+    "statusLinePath": "accent",
+    "statusLineGitClean": "green",
+    "statusLineGitDirty": "yellow",
+    "statusLineContext": "accent",
+    "statusLineSpend": "muted",
+    "statusLineStaged": "green",
+    "statusLineDirty": "yellow",
+    "statusLineUntracked": "red",
+    "statusLineOutput": "fg",
+    "statusLineCost": "yellow",
+    "statusLineSubagents": "purple"
+  }
+}
+```
+
+Then open `/settings` and select `ink` under **Dark Theme**.
+
+While a custom theme is active, omp watches its file. Save a valid change and the screen repaints. If you save a broken file, omp keeps the last version that loaded.
+
+### Color values
+
+Every key in `colors` above is required. Each value is one of:
+
+| Value | Meaning |
+|---|---|
+| `"#RRGGBB"` | An RGB color. |
+| A number from `0` to `255` | A color from the terminal's 256-color palette. |
+| A name from `vars` | The value of that variable. Variables can point at other variables. |
+| `""` | The terminal's default foreground or background. |
+
+These keys are optional:
+
+| Key | When you leave it out |
+|---|---|
+| `assistantMessageText` | The assistant's prose uses the terminal's default text color. |
+| `mdExtensionLink` | omp derives a muted version of `mdLink`. |
+| `thinkingMax` | Uses `thinkingXhigh`. |
+| `btwMode` | Uses `accent`. |
+| `subagent1` to `subagent6` | omp picks subagent name colors that contrast with the theme. |
+
+A custom theme cannot reuse the name of a bundled theme. The bundled one wins.
+
+## Override symbols
+
+A theme can pick a symbol preset and replace individual symbols. Add a `symbols` block next to `colors`:
+
+```json
+{
+  "symbols": {
+    "preset": "unicode",
+    "overrides": {
+      "key.esc": "esc",
+      "key.enter": "↵",
+      "mention.file": "▪",
+      "status.success": "ok"
+    },
+    "spinnerFrames": [".", "o", "O", "o"]
+  }
+}
+```
+
+| Key group | What it changes |
+|---|---|
+| `key.*` | Glyphs in key hints: `key.esc`, `key.enter`, `key.tab`, `key.space`, `key.backspace`, `key.delete`, `key.up`, `key.down`, `key.left`, `key.right`, `key.ctrl`, `key.alt`, `key.shift`, `key.super`, and `key.joiner` between keys. |
+| `mention.*` | Icons in the `@` mention menu and mention chips: `mention.file`, `mention.folder`, `mention.model`, `mention.agent`, `mention.session`, `mention.git`, `mention.diff`, `mention.branch`, `mention.commit`, `mention.tag`, `mention.issue`, `mention.pr`, `mention.integration`, `mention.ssh`, `mention.peer`. |
+| `status.*`, `nav.*`, `tree.*`, `icon.*`, `tool.*` | Status marks, cursors, tree lines, and icons. |
+| `boxRound.*`, `boxSharp.*` | Border corners, edges, and junctions. |
+
+omp ignores keys it does not know. The `symbolPreset` setting, when you set it, overrides the theme's `preset`.
+
+## Configure the status line
+
+Run `/settings`, open **Appearance**, and choose a **Status Line Preset**:
+
+| Preset | Shows |
+|---|---|
+| `default` | Model, path, git, context, and cost. |
+| `minimal` | Path and git. |
+| `compact` | Model, git, cost, and context. |
+| `full` | Every common segment, including token counts, usage limits, and time. |
+| `nerd` | The most detail, with Nerd Font icons. |
+| `ascii` | No special characters. |
+| `custom` | The segments you list. |
+
+To build your own, set the preset to `custom` and list the segments for each side:
+
+```yaml
+statusLine:
+  preset: custom
+  leftSegments: [model, path, git, pr]
+  rightSegments: [session_name, usage, cost, context_pct]
+  segmentOptions:
+    model:
+      showProvider: true
+    path:
+      abbreviate: false
+```
+
+Available segments: `pi`, `status`, `model`, `mode`, `path`, `git`, `pr`, `subagents`, `token_in`, `token_out`, `token_total`, `token_rate`, `cost`, `context_pct`, `context_total`, `time_spent`, `time`, `session`, `session_name`, `hostname`, `cache_read`, `cache_write`, `cache_hit`, `cache`, `usage`, `collab`, `stream`, `vim`, `tree`.
+
+A few segments take options under `statusLine.segmentOptions`:
+
+| Option | Default | What it does |
+|---|---|---|
+| `model.showProvider` | `false` | Prefix the model with its provider, such as `anthropic/Opus 4.8`. |
+| `model.display` | `name` | `name` shows the display name, `id` the exact model ID, `full` both. |
+| `model.maxLength` | none | Cut longer model labels at this many columns. |
+| `path.abbreviate` | `true` | Shorten your home directory to `~`. |
+| `usage.showResetCredits` | `true` | Show the saved-resets badge next to your usage limits. |
+| `pi.showProfile` | `true` | Tag the omp mark with the active profile name. |
+
+Other status line settings:
+
+| Setting | Default | What it does |
+|---|---|---|
+| `statusLine.separator` | `powerline-thin` | Separator between segments: `powerline`, `powerline-thin`, `slash`, `pipe`, `block`, `none`, or `ascii`. The powerline styles need a Nerd Font. |
+| `statusLine.sessionAccent` | `true` | Tint the prompt border and status line with the session's color. |
+| `statusLine.transparent` | `false` | Use the terminal's background instead of the theme's `statusLineBg`. |
+| `statusLine.compactThinkingLevel` | `true` | Show the thinking level as an icon on the model name instead of text. |
+| `statusLine.showHookStatus` | `true` | Show status messages from extensions below the status line. |
+| `composer.shape` | `band` | Layout of the prompt and status line. Pick one under **Composer Shape** in `/settings`. |
+
+## When a theme fails to load
+
+If the selected theme is missing or invalid, omp uses the built-in `dark` theme and shows a warning with the reason:
+
+**Theme "ink" could not load; using "dark".** followed by the error.
+
+Fix the file, or pick another theme in `/settings`.
+
+## Troubleshooting
+
+| Symptom | Fix |
+|---|---|
+| Your theme is not in the list | Put the file directly in `~/.omp/agent/themes/` with a `.json` extension, then close and reopen `/settings`. omp does not read themes from a project folder. |
+| A different theme shows than the one you picked | You set the slot your terminal is not using. Set both **Dark Theme** and **Light Theme**. |
+| The warning lists missing colors | Add every required key from the example above. |
+| The warning reports a bad color or variable | Use `#RRGGBB`, a number from `0` to `255`, `""`, or a name defined in `vars`. Check for variables that point at each other. |
+| Saving the file does not repaint | Select the theme first. omp only watches the active custom theme. |
+| Separators or icons show as boxes | Your font lacks the glyphs. Set `symbolPreset` to `unicode` or `ascii`, and `statusLine.separator` to `slash` or `pipe`. |
+
+## Related
+
+- [Settings](/docs/settings): where `config.yml` lives and how to edit it.
+- [Using omp](/docs/using): the prompt and transcript the theme colors.
+- [Keybindings](/docs/keybindings): change the keys the `key.*` symbols label.

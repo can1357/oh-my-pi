@@ -26,7 +26,7 @@ import {
 	type RemoteOAuthCredential,
 	type SnapshotCredential,
 } from "../auth-storage";
-import { usageStatusSchema, usageUnitSchema } from "../usage";
+import { usageModelSharesSchema, usageStatusSchema, usageUnitSchema } from "../usage";
 import type {
 	ClientUsageReportRequest,
 	ClientUsageReportResponse,
@@ -36,6 +36,7 @@ import type {
 	CredentialBlockResponse,
 	CredentialBlockSnapshot,
 	CredentialBlocksDeleteResponse,
+	CredentialDisableIfMatchesRequest,
 	CredentialDisableResponse,
 	CredentialRefreshResponse,
 	CredentialUploadRequest,
@@ -59,6 +60,7 @@ import type {
 /** Real OAuth credential (broker-side) — refresh token is the actual upstream value. */
 export const oauthCredentialSchema: FluentType<OAuthCredential> = type({
 	"apiEndpoint?": "string",
+	"tokenBasedBilling?": "boolean",
 	type: "'oauth'",
 	refresh: type("string").narrow(
 		(value, ctx) =>
@@ -74,18 +76,21 @@ export const oauthCredentialSchema: FluentType<OAuthCredential> = type({
 	"orgId?": "string",
 	"orgName?": "string",
 	"region?": "string",
-	"inferenceRegion?": "'global' | 'eu' | 'us'",
-	"activeOrganizationId?": "string",
 	"authorizedAt?": "number",
+	"refreshExpires?": "number",
+	"scope?": "string",
 	"kiroClientId?": "string",
 	"kiroClientSecret?": "string",
 	"kiroOidcRegion?": "string",
 	"kiroProfileArn?": "string",
+	"dpopKey?": { kty: "'EC'", crv: "'P-256'", x: "string", y: "string", d: "string" },
+	"dpopNonce?": "string",
 });
 
 /** OAuth credential as it appears in broker snapshots — refresh replaced with sentinel. */
 export const remoteOauthCredentialSchema: FluentType<RemoteOAuthCredential> = type({
 	"apiEndpoint?": "string",
+	"tokenBasedBilling?": "boolean",
 	type: "'oauth'",
 	refresh: type.enumerated(REMOTE_REFRESH_SENTINEL),
 	access: type("string").atLeastLength(1),
@@ -97,14 +102,17 @@ export const remoteOauthCredentialSchema: FluentType<RemoteOAuthCredential> = ty
 	"orgId?": "string",
 	"orgName?": "string",
 	"region?": "string",
-	"inferenceRegion?": "'global' | 'eu' | 'us'",
-	"activeOrganizationId?": "string",
 	"authorizedAt?": "number",
+	"refreshExpires?": "number",
+	"scope?": "string",
 	"kiroClientId?": "string",
 	// Redacted by `redactCredentialForWire`; a snapshot carrying it is rejected.
 	"kiroClientSecret?": "undefined",
 	"kiroOidcRegion?": "string",
 	"kiroProfileArn?": "string",
+	// Redacted like the Kiro secret: the DPoP key can mint refreshes.
+	"dpopKey?": "undefined",
+	"dpopNonce?": "string",
 });
 
 export const apiKeyCredentialSchema: FluentType<ApiKeyCredential> = type({
@@ -250,6 +258,7 @@ const usageLimitSchema = type({
 	"window?": usageWindowSchema,
 	amount: usageAmountSchema,
 	"status?": readEnumOrUnknown(usageStatusSchema),
+	"modelUsages?": usageModelSharesSchema,
 	"notes?": "string[]",
 });
 
@@ -379,6 +388,12 @@ export const credentialDisableRequestSchema: FluentType<{ cause?: string }> = ty
 
 export const credentialDisableResponseSchema: FluentType<CredentialDisableResponse> = type({
 	ok: "boolean",
+});
+
+export const credentialDisableIfMatchesRequestSchema: FluentType<CredentialDisableIfMatchesRequest> = type({
+	"+": "reject",
+	"cause?": "string",
+	expectedData: "string",
 });
 
 /** One disabled-credential tombstone — identity + cause, never token material. */

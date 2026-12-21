@@ -1,16 +1,18 @@
 import { toModelSpec } from "../provider-models/bundled-references";
 import type { Model } from "../types";
 import { resolveCatalogPolicy } from "./catalog-policy";
+import { onCascadeRulesChange } from "./cascade";
 import { resolveCatalogAxes } from "./resolve";
 
 const imageBudgetCache = new Map<string, number | null>();
 const IMAGE_BUDGET_CACHE_MAX = 8192;
+onCascadeRulesChange(() => imageBudgetCache.clear());
 
 /**
  * Maximum encoded inline-image bytes retained per request for a deployment with a documented body-size limit.
  * The axis is a host contract: a rerouted endpoint (proxy, gateway) imposes its own limit, so the budget applies
  * only when `budgetedHost` says the request reaches the host the rules describe: pi-ai's `reachesBudgetedHost`
- * (the model's official endpoint, following request-time reroutes, or Factory's hosted API for a Factory Droid model).
+ * (the model's official endpoint, following request-time reroutes).
  */
 export function resolveInlineImageByteBudget(model: Model, budgetedHost: boolean): number | undefined {
 	if (!budgetedHost) return undefined;

@@ -1,28 +1,46 @@
 import { Database } from "bun:sqlite";
-import { afterEach, describe, expect, it } from "bun:test";
-import { mkdir, mkdtemp, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { afterEach, describe, expect, it, vi } from "bun:test";
+import * as fs from "node:fs";
+import * as os from "node:os";
 import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
-import * as AIError from "@oh-my-pi/pi-ai/error";
+import { streamAntigravityCli } from "@oh-my-pi/pi-ai/providers/antigravity-cli";
+import * as agyBinary from "@oh-my-pi/pi-ai/providers/antigravity-cli/binary";
 import { conversationStorePath } from "@oh-my-pi/pi-ai/providers/antigravity-cli/conversation-store";
+import * as agyCredentials from "@oh-my-pi/pi-ai/providers/antigravity-cli/credentials";
+import * as agyHostModule from "@oh-my-pi/pi-ai/providers/antigravity-cli/host";
 import {
 	AgyHost,
-	describeToolArguments,
 	type AgyConnection,
 	type AgyHostOptions,
 	type AgyScheduler,
-	type AgyStepOptions,
 	type AgyTransport,
 	type AgyTransportOptions,
 } from "@oh-my-pi/pi-ai/providers/antigravity-cli/host";
 import type { McpToolOutput } from "@oh-my-pi/pi-ai/providers/antigravity-cli/mcp-bridge";
 import { StepWriter } from "@oh-my-pi/pi-ai/providers/antigravity-cli/step-writer";
-import type { AssistantMessage, Context, Message, Tool, ToolResultMessage } from "@oh-my-pi/pi-ai/types";
+import type {
+	AssistantMessage,
+	Context,
+	Message,
+	Model,
+	ProviderSessionState,
+	Tool,
+	ToolResultMessage,
+} from "@oh-my-pi/pi-ai/types";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
-import { extractProviderRetryHint } from "@oh-my-pi/pi-ai/utils/retry-after";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
-import type { ContentBlock, PromptRequest, PromptResponse, SessionConfigOption } from "@oh-my-pi/pi-utils/acp";
+import { TempDir } from "@oh-my-pi/pi-utils";
+import type {
+	ContentBlock,
+	PromptRequest,
+	PromptResponse,
+	SessionConfigOption,
+	Usage as AgyUsage,
+} from "@oh-my-pi/pi-utils/acp";
+import { assistantMessage, testModel, toolResultMessage } from "./helpers/uai2";
+
+const IDLE_MS = 5 * 60_000;
 
 const model = buildModel({
 	api: "antigravity-acp",
@@ -66,14 +84,6 @@ class Clock {
 			},
 		};
 	};
-	fire(ms: number): void {
-		// Callbacks may schedule new timers; only fire the current matching batch.
-		const ready = [...this.timers].filter(([, timer]) => timer.ms === ms);
-		for (const [token, timer] of ready) {
-			this.timers.delete(token);
-			timer.callback();
-		}
-	}
 }
 
 interface FakePrompt {
@@ -84,37 +94,25 @@ interface FakePrompt {
 class FakeAgy implements AgyTransport {
 	readonly options: AgyTransportOptions;
 	readonly prompts = new Queue<FakePrompt>();
-	readonly cancellations = new Queue<void>();
-	readonly promptHistory: FakePrompt[] = [];
-	readonly loads: string[] = [];
-	readonly created: string[] = [];
-	readonly configurations: string[] = [];
 	readonly abort = new AbortController();
 	readonly exit = Promise.withResolvers<number>();
 	readonly exited = this.exit.promise;
 	readonly connection: AgyConnection;
 	closed = false;
-	cancelMode: "ack" | "hold" | "reject" = "ack";
-	autoSteer = true;
-	failLoad = false;
-	configureGate: Promise<void> | undefined;
 	currentId = "";
 	#pending = new Set<FakePrompt>();
 
-	constructor(options: AgyTransportOptions, roster: string[] = [model.id]) {
+	constructor(options: AgyTransportOptions) {
 		this.options = options;
-		// agy advertises either bare ids with a separate thought level or effort-suffixed ids (#19638).
 		const configOptions: SessionConfigOption[] = [
 			{
 				id: "model",
 				name: "Model",
 				type: "select",
-				currentValue: roster[0],
-				options: roster.map(value => ({ value, name: value })),
+				currentValue: model.id,
+				options: [{ value: model.id, name: model.id }],
 			},
-		];
-		if (roster.includes(model.id)) {
-			configOptions.push({
+			{
 				id: "thought_level",
 				name: "Reasoning",
 				type: "select",
@@ -123,37 +121,25 @@ class FakeAgy implements AgyTransport {
 					{ value: "medium", name: "Medium" },
 					{ value: "high", name: "High" },
 				],
-			});
-		}
+			},
+		];
 		this.connection = {
 			signal: this.abort.signal,
 			initialize: async () => ({ protocolVersion: 1 }),
 			newSession: async () => {
 				this.currentId = crypto.randomUUID();
-				this.created.push(this.currentId);
 				return { sessionId: this.currentId, configOptions };
 			},
 			loadSession: async params => {
-				if (this.failLoad) throw new Error("Store version is incompatible");
 				this.currentId = params.sessionId;
-				this.loads.push(params.sessionId);
-				this.text("replayed text must not leak");
 				return { configOptions };
 			},
 			closeSession: async () => ({}),
-			setSessionConfigOption: async params => {
-				await this.configureGate;
-				if (params.configId === "model" && !roster.includes(String(params.value))) {
-					throw new Error(`Unknown model ID: ${params.value}`);
-				}
-				this.configurations.push(`${params.configId}:${params.value}`);
-				return { configOptions };
-			},
+			setSessionConfigOption: async () => ({ configOptions }),
 			prompt: request => {
-				if (this.autoSteer) for (const old of this.#pending) old.response.resolve({ stopReason: "end_turn" });
+				for (const old of this.#pending) old.response.resolve({ stopReason: "end_turn" });
 				const prompt = { request, response: Promise.withResolvers<PromptResponse>() };
 				this.#pending.add(prompt);
-				this.promptHistory.push(prompt);
 				this.prompts.push(prompt);
 				void prompt.response.promise.then(
 					() => this.#pending.delete(prompt),
@@ -162,26 +148,15 @@ class FakeAgy implements AgyTransport {
 				return prompt.response.promise;
 			},
 			cancel: async () => {
-				this.cancellations.push(undefined);
-				if (this.cancelMode === "reject") throw new Error("cancel write failed");
-				if (this.cancelMode === "ack") this.acknowledgeCancel();
+				for (const prompt of this.#pending) prompt.response.resolve({ stopReason: "cancelled" });
 			},
 		};
 	}
 
-	acknowledgeCancel(): void {
-		for (const prompt of this.#pending) prompt.response.resolve({ stopReason: "cancelled" });
-	}
 	text(text: string): void {
 		this.options.onUpdate({
 			sessionId: this.currentId,
 			update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text } },
-		});
-	}
-	thought(text: string): void {
-		this.options.onUpdate({
-			sessionId: this.currentId,
-			update: { sessionUpdate: "agent_thought_chunk", content: { type: "text", text } },
 		});
 	}
 	call(name = "read", args: Record<string, unknown> = { path: "a.txt" }, id = this.currentId): Promise<McpToolOutput> {
@@ -207,22 +182,23 @@ class FakeAgy implements AgyTransport {
 
 const cleanup: (() => Promise<void>)[] = [];
 afterEach(async () => {
+	vi.useRealTimers();
+	vi.restoreAllMocks();
 	for (const dispose of cleanup.splice(0).reverse()) await dispose();
 });
 
-async function fixture(options: AgyHostOptions = {}, roster?: string[]) {
-	const dir = await mkdtemp(path.join(tmpdir(), "agy-host-test-"));
+async function fixture(options: AgyHostOptions = {}) {
+	const tempDir = await TempDir.create("agy-host-test-");
+	const dir = tempDir.path();
 	const started = new Queue<FakeAgy>();
 	const clock = new Clock();
-	const instances: FakeAgy[] = [];
-	const host = new AgyHost(dir, {
+	const host = new AgyHost({
 		startupTimeoutMs: 500,
 		cancelTimeoutMs: 60,
 		announcementTimeoutMs: 30,
 		schedule: clock.schedule,
 		startTransport: async input => {
-			const fake = new FakeAgy(input, roster);
-			instances.push(fake);
+			const fake = new FakeAgy(input);
 			started.push(fake);
 			return fake;
 		},
@@ -230,740 +206,984 @@ async function fixture(options: AgyHostOptions = {}, roster?: string[]) {
 	});
 	cleanup.push(async () => {
 		await host.dispose();
-		await rm(dir, { recursive: true, force: true });
+		await tempDir.remove();
 	});
-	return { host, started, instances, dir, clock };
+	return { host, started, dir };
 }
 
-function step(
-	host: AgyHost,
-	messages: Message[],
-	extra: Partial<Context> = {},
-	signal?: AbortSignal,
-	options: Omit<AgyStepOptions, "signal"> = {},
-) {
-	const stream = new AssistantMessageEventStream();
-	const writer = new StepWriter(model, stream);
-	const done = host.step(model, { messages, tools, ...extra }, { ...options, signal }, writer);
-	done.catch(() => undefined);
-	return { writer, done, stream };
+function mockImplicitHosts(root: () => string, ...hosts: AgyHost[]): void {
+	vi.spyOn(agyBinary, "agyGeminiDir").mockImplementation(root);
+	// "." keeps the fixture root itself as the host's account-scoped directory.
+	vi.spyOn(agyCredentials, "agyCredentialKey").mockReturnValue(".");
+	vi.spyOn(agyCredentials, "agyCredentialVersion").mockReturnValue("credential-version");
+	vi.spyOn(agyCredentials, "stageAgyCredentials").mockResolvedValue(undefined);
+	let next = 0;
+	vi.spyOn(agyHostModule, "AgyHost").mockImplementation((() => {
+		const host = hosts[next++];
+		if (!host) throw new Error("Unexpected implicit host construction");
+		return host;
+	}) as never);
 }
 
-function result(message: AssistantMessage, text = "actual file body"): ToolResultMessage {
-	const call = message.content.find(block => block.type === "toolCall");
-	if (!call || call.type !== "toolCall") throw new Error("Expected a tool call");
-	return {
-		role: "toolResult",
-		toolCallId: call.id,
-		toolName: call.name,
-		content: [{ type: "text", text }],
-		isError: false,
-		timestamp: 0,
-	};
+function implicitStep(messages: Message[], sessionId: string): AssistantMessageEventStream {
+	return streamAntigravityCli(model, { messages, tools }, { apiKey: "test", sessionId });
 }
 
-async function parked(options: AgyHostOptions = {}) {
-	const state = await fixture(options);
-	const messages = [user("read a.txt")];
-	const first = step(state.host, messages);
-	const fake = await state.started.next();
-	const prompt = await fake.prompts.next();
-	fake.text("Reading now.");
-	const output = fake.call();
-	await first.done;
-	return { ...state, fake, prompt, output, messages: [...messages, first.writer.output], first };
-}
-
-function textOf(blocks: ContentBlock[]): string {
-	return blocks.flatMap(block => (block.type === "text" ? [block.text] : [])).join("\n");
-}
-
-describe("AgyHost stateful steps", () => {
-	it("rejects an ACP end that contains no usable model response", async () => {
-		const state = await fixture();
-		const run = step(state.host, [user("hello")]);
-		const fake = await state.started.next();
-		const prompt = await fake.prompts.next();
-		prompt.response.resolve({ stopReason: "end_turn" });
-		await expect(run.done).rejects.toThrow("without a usable response");
-		expect(fake.closed).toBe(true);
-	});
-	it("selects the model and thought level agy advertises, including effort-suffixed rosters", async () => {
-		const turn = async (roster: string[], efforts: (string | undefined)[]) => {
-			const state = await fixture({}, roster);
-			let messages: Message[] = [];
-			let fake: FakeAgy | undefined;
-			for (const reasoning of efforts) {
-				messages = [...messages, user("hello")];
-				const run = step(state.host, messages, {}, undefined, { reasoning });
-				fake ??= await state.started.next();
-				const ended = run.done.then(() => Promise.reject(new Error("step ended without prompting")));
-				const prompt = await Promise.race([fake.prompts.next(), ended]);
-				fake.text("Done.");
-				prompt.response.resolve({ stopReason: "end_turn" });
-				await run.done;
-				messages = [...messages, run.writer.output];
-			}
-			return fake!.configurations;
-		};
-		expect(await turn([model.id], ["high", "medium"])).toEqual([
-			`model:${model.id}`,
-			"thought_level:high",
-			"thought_level:medium",
-		]);
-		const suffixed = ["low", "medium", "high"].map(level => `${model.id}-${level}`);
-		// No effort, or one the roster lacks (`xhigh`), takes the model's default level.
-		expect(await turn(suffixed, ["high", "xhigh", "low", undefined])).toEqual([
-			`model:${model.id}-high`,
-			`model:${model.id}-medium`,
-			`model:${model.id}-low`,
-			`model:${model.id}-medium`,
-		]);
-	});
-	it("publishes host tools with mixed-type unions without collapsing their properties", async () => {
-		// Shape of a typed `yield`: section variants make `data` an object|string union,
-		// which the CCA pipeline could only replace with an empty-object fallback (#19502).
-		const yieldTool: Tool = {
-			name: "yield",
-			description: "Submit result",
-			parameters: {
-				type: "object",
-				additionalProperties: false,
-				properties: {
-					type: { anyOf: [{ type: "string" }, { type: "array", minItems: 1, items: { type: "string" } }] },
-					data: {
-						anyOf: [
-							{ type: "object", properties: { status: { enum: ["ok", "fail"], type: "string" } } },
-							{ enum: ["ok", "fail"], type: "string" },
-						],
-					},
-					error: { type: "string" },
-				},
-				required: [],
-			},
-		};
-		const state = await fixture();
-		step(state.host, [user("finish")], { tools: [yieldTool] });
-		const fake = await state.started.next();
-		const [published] = fake.options.tools;
-		const props = published.inputSchema.properties;
-		expect(props && typeof props === "object" ? Object.keys(props) : []).toEqual(["type", "data", "error"]);
-		expect(published.inputSchema).toMatchObject({
-			additionalProperties: false,
-			properties: { data: { anyOf: [{ type: "object" }, { type: "string" }] } },
-		});
-	});
-	it("parks and resumes multiple serial tool steps under exactly one ACP prompt", async () => {
-		const state = await parked();
-		let released = false;
-		void state.output.then(() => {
-			released = true;
-		});
+async function waitForIdleTimer(
+	setTimeoutSpy: { mock: { calls: unknown[][] } },
+	expectedCount: number,
+	errorMessage: string,
+): Promise<void> {
+	for (let i = 0; i < 1000; i++) {
+		const armed = setTimeoutSpy.mock.calls.filter(call => call[1] === IDLE_MS).length;
+		if (armed >= expectedCount) return;
 		await Promise.resolve();
-		expect(released).toBe(false);
-		expect(state.host.hasPendingTurn).toBe(true);
-		const second = step(state.host, [...state.messages, result(state.first.writer.output)]);
-		expect(await state.output).toEqual({ content: [{ type: "text", text: "actual file body" }], isError: false });
-		state.fake.text("Next file.");
-		const nextOutput = state.fake.call("read", { path: "b.txt" });
-		await second.done;
-		const third = step(state.host, [
-			...state.messages,
-			result(state.first.writer.output),
-			second.writer.output,
-			result(second.writer.output, "second body"),
-		]);
-		await nextOutput;
-		state.fake.text("Finished.");
-		state.prompt.response.resolve({
-			stopReason: "end_turn",
-			usage: { inputTokens: 10, outputTokens: 7, totalTokens: 17 },
-		});
-		await third.done;
-		expect(state.fake.promptHistory).toHaveLength(1);
-		expect(third.writer.output.content).toEqual([{ type: "text", text: "Finished." }]);
-		expect(state.host.hasPendingTurn).toBe(false);
-	});
+	}
+	throw new Error(errorMessage);
+}
 
-	it("accepts steering before returning the held tool result and ignores the old prompt end", async () => {
-		const state = await parked();
-		state.fake.autoSteer = false;
-		let released = false;
-		void state.output.then(() => {
-			released = true;
-		});
-		const next = step(state.host, [...state.messages, result(state.first.writer.output), user("also check b.txt")]);
-		const steer = await state.fake.prompts.next();
-		expect(released).toBe(false);
-		expect(next.writer.done).toBe(false);
-		state.prompt.response.resolve({ stopReason: "end_turn" });
-		await state.output;
-		expect(textOf(steer.request.prompt)).toBe("also check b.txt");
-		state.fake.text("Steered response.");
-		steer.response.resolve({ stopReason: "end_turn" });
-		await next.done;
-		expect(next.writer.output.content).toEqual([{ type: "text", text: "Steered response." }]);
-	});
+describe("implicit host retention", () => {
+	it("closes a parked host, keeps its disk history, and replays a late tool result", async () => {
+		const parkedState = await fixture();
+		const replayState = await fixture();
+		let root = parkedState.dir;
+		mockImplicitHosts(() => root, parkedState.host, replayState.host);
+		vi.useFakeTimers();
+		const setTimeoutSpy = vi.spyOn(globalThis, "setTimeout");
+		const sessionId = crypto.randomUUID();
+		const first = implicitStep([user("read a.txt")], sessionId);
+		const fake = await parkedState.started.next();
+		await fake.prompts.next();
+		fake.text("Reading now.");
+		const heldCall = fake.call();
+		const assistant = await first.result();
+		expect(assistant.stopReason).toBe("toolUse");
 
-	it("waits for confirmed cancellation before releasing a deadline-held MCP call or sending its late result", async () => {
-		const state = await parked({ holdLimitMs: 20, cancelTimeoutMs: 300 });
-		state.fake.cancelMode = "hold";
-		let released = false;
-		void state.output.then(() => {
-			released = true;
-		});
-		state.clock.fire(20);
-		await state.fake.cancellations.next();
-		expect(released).toBe(false);
-		const next = step(state.host, [...state.messages, result(state.first.writer.output, "late actual body")]);
-		await Promise.resolve();
-		expect(state.fake.promptHistory).toHaveLength(1);
-		state.fake.acknowledgeCancel();
-		expect((await state.output).isError).toBe(true);
-		const late = await state.fake.prompts.next();
-		expect(textOf(late.request.prompt)).toContain("late actual body");
-		state.fake.text("Late result received.");
-		late.response.resolve({ stopReason: "end_turn" });
-		await next.done;
-	});
-
-	it("kills a turn when cancellation is not acknowledged, then reseeds instead of resuming it", async () => {
-		const state = await parked({ holdLimitMs: 10, cancelTimeoutMs: 15 });
-		state.fake.cancelMode = "hold";
-		state.clock.fire(10);
-		await state.fake.cancellations.next();
-		state.clock.fire(15);
-		await state.fake.exited;
-		expect(state.fake.closed).toBe(true);
-		expect((await state.output).isError).toBe(true);
-		const next = step(state.host, [...state.messages, result(state.first.writer.output, "result survives reseed")]);
-		const restarted = await state.started.next();
-		const prompt = await restarted.prompts.next();
-		expect(textOf(prompt.request.prompt)).toContain("result survives reseed");
-		restarted.text("Result received.");
-		prompt.response.resolve({ stopReason: "end_turn" });
-		await next.done;
-	});
-
-	it("does not treat an end_turn response as successful cancellation", async () => {
-		const state = await parked({ holdLimitMs: 10, cancelTimeoutMs: 100 });
-		state.fake.cancelMode = "hold";
-		state.clock.fire(10);
-		await state.fake.cancellations.next();
-		state.prompt.response.resolve({ stopReason: "end_turn" });
-		await state.fake.exited;
-		expect(state.fake.closed).toBe(true);
-		expect((await state.output).isError).toBe(true);
-	});
-
-	it("cancels and reseeds an edited assistant prefix instead of silently reusing history", async () => {
-		const state = await parked();
-		const edited = {
-			...state.first.writer.output,
-			content: state.first.writer.output.content.map(block =>
-				block.type === "text" ? { ...block, text: "Edited text" } : block,
-			),
-		};
-		const next = step(state.host, [state.messages[0]!, edited, result(edited)]);
-		await state.fake.cancellations.next();
-		const prompt = await state.fake.prompts.next();
-		expect((await state.output).isError).toBe(true);
-		expect(state.fake.created).toHaveLength(2);
-		expect(textOf(prompt.request.prompt)).toContain("Edited text");
-		state.fake.text("Edited history received.");
-		prompt.response.resolve({ stopReason: "end_turn" });
-		await next.done;
-	});
-
-	it("restarts on tool-set changes and carries the actual result and historical images into the reseed", async () => {
-		const state = await parked();
-		const image = { type: "image" as const, data: "aW1hZ2U=", mimeType: "image/png" };
-		const toolResult = result(state.first.writer.output);
-		toolResult.content.push(image);
-		const next = step(state.host, [...state.messages, toolResult], {
-			tools: [...tools, { name: "write", description: "Write", parameters: type({ text: "string" }) }],
-		});
-		const restarted = await state.started.next();
-		const prompt = await restarted.prompts.next();
-		expect(state.fake.closed).toBe(true);
-		expect(restarted.options.tools).toHaveLength(2);
-		expect(prompt.request.prompt).toContainEqual(image);
-		restarted.text("Image received.");
-		prompt.response.resolve({ stopReason: "end_turn" });
-		await next.done;
-	});
-
-	it("reloads completed conversation state on a tool-set change without leaking replay chunks", async () => {
-		const state = await fixture();
-		const first = step(state.host, [user("hello")]);
-		const fake = await state.started.next();
-		const prompt = await fake.prompts.next();
-		fake.text("Hello.");
-		prompt.response.resolve({ stopReason: "end_turn" });
-		await first.done;
-		const id = state.host.conversationId;
-		if (!id) throw new Error("Completed turn lost its conversation");
-		const second = step(state.host, [user("hello"), first.writer.output, user("continue")], { tools: [] });
-		const restarted = await state.started.next();
-		const continuation = await restarted.prompts.next();
-		expect(restarted.loads).toEqual([id]);
-		expect(continuation.request.prompt).toEqual([{ type: "text", text: "continue" }]);
-		expect(second.writer.output.content).toEqual([]);
-		restarted.text("Continued.");
-		continuation.response.resolve({ stopReason: "end_turn" });
-		await second.done;
-	});
-
-	it("ignores post-terminal updates while the next step is still being configured", async () => {
-		const state = await fixture();
-		const first = step(state.host, [user("first")]);
-		const fake = await state.started.next();
-		const initial = await fake.prompts.next();
-		fake.text("First answer.");
-		initial.response.resolve({ stopReason: "end_turn" });
-		await first.done;
-		const next = step(state.host, [user("first"), first.writer.output, user("second")]);
-		fake.text("late text from the old turn");
-		const prompt = await fake.prompts.next();
-		expect(next.writer.output.content).toEqual([]);
-		fake.text("Second answer.");
-		prompt.response.resolve({ stopReason: "end_turn" });
-		await next.done;
-		expect(first.writer.output.content).toEqual([{ type: "text", text: "First answer." }]);
-	});
-	it("reseeds the supplied transcript when a native session load rejects", async () => {
-		const state = await fixture();
-		const first = step(state.host, [user("remember image")]);
-		const fake = await state.started.next();
-		const initial = await fake.prompts.next();
-		fake.text("Remembered.");
-		initial.response.resolve({ stopReason: "end_turn" });
-		await first.done;
-		const second = step(state.host, [user("remember image"), first.writer.output, user("continue")], { tools: [] });
-		const reloader = await state.started.next();
-		reloader.failLoad = true;
-		const reseeded = await state.started.next();
-		const prompt = await reseeded.prompts.next();
-		expect(reloader.closed).toBe(true);
-		expect(textOf(prompt.request.prompt)).toContain("Remembered.");
-		reseeded.text("Continued from replay.");
-		prompt.response.resolve({ stopReason: "end_turn" });
-		await second.done;
-	});
-	it("cancels a parked turn before restarting for a rotated credential version", async () => {
-		const state = await parked();
-		state.fake.cancelMode = "hold";
-		const next = step(state.host, [...state.messages, result(state.first.writer.output)], {}, undefined, {
-			credentialVersion: "new-version",
-		});
-		await state.fake.cancellations.next();
-		expect(state.instances).toHaveLength(1);
-		state.fake.acknowledgeCancel();
-		const restarted = await state.started.next();
-		const prompt = await restarted.prompts.next();
-		expect(textOf(prompt.request.prompt)).toContain("actual file body");
-		expect(state.fake.closed).toBe(true);
-		restarted.text("Done after credential rotation.");
-		prompt.response.resolve({ stopReason: "end_turn" });
-		await next.done;
-	});
-
-	it("forks a matching completed checkpoint on rollback and leaves its source history intact", async () => {
-		const state = await fixture();
-		const first = step(state.host, [user("remember 41")]);
-		const fake = await state.started.next();
-		const firstPrompt = await fake.prompts.next();
-		const sourceId = fake.currentId;
-		const store = conversationStorePath(state.dir, sourceId);
-		await mkdir(path.dirname(store), { recursive: true });
-		const db = new Database(store);
-		cleanup.push(async () => {
-			db.close();
-		});
-		db.run("PRAGMA journal_mode = WAL");
-		for (const table of ["steps", "gen_metadata", "executor_metadata", "parent_references"]) {
-			db.run(`CREATE TABLE ${table} (idx INTEGER PRIMARY KEY, body TEXT)`);
-			db.run(`INSERT INTO ${table} VALUES (0, '41')`);
-		}
-		db.run("CREATE TABLE trajectory_meta (cascade_id TEXT, trajectory_id TEXT)");
-		db.run("INSERT INTO trajectory_meta VALUES (?, ?)", [sourceId, crypto.randomUUID()]);
-		fake.text("Remembered 41.");
-		firstPrompt.response.resolve({ stopReason: "end_turn" });
-		await first.done;
-		expect(first.writer.output.providerPayload?.type).toBe("antigravityCli");
-		const second = step(state.host, [user("remember 41"), first.writer.output, user("overwrite 77")]);
-		const secondPrompt = await fake.prompts.next();
-		for (const table of ["steps", "gen_metadata", "executor_metadata", "parent_references"])
-			db.run(`INSERT INTO ${table} VALUES (1, '77')`);
-		fake.text("Remembered 77.");
-		secondPrompt.response.resolve({ stopReason: "end_turn" });
-		await second.done;
-		const branch = step(state.host, [user("remember 41"), first.writer.output, user("what was the first number?")]);
-		const branchPrompt = await fake.prompts.next();
-		const forkId = state.host.conversationId!;
-		expect(forkId).not.toBe(sourceId);
-		expect(fake.loads).toEqual([forkId]);
-		expect(branch.writer.output.content).toEqual([]);
-		expect(branchPrompt.request.prompt).toEqual([{ type: "text", text: "what was the first number?" }]);
-		const fork = new Database(conversationStorePath(state.dir, forkId), { readonly: true });
-		try {
-			expect(fork.query("SELECT body FROM steps ORDER BY idx").all()).toEqual([{ body: "41" }]);
-			expect(db.query("SELECT body FROM steps ORDER BY idx").all()).toEqual([{ body: "41" }, { body: "77" }]);
-		} finally {
-			fork.close();
-		}
-		fake.text("41");
-		branchPrompt.response.resolve({ stopReason: "end_turn" });
-		await branch.done;
-	});
-
-	it("stops and settles pending tools when a steering prompt rejects", async () => {
-		const state = await parked();
-		state.fake.autoSteer = false;
-		const next = step(state.host, [...state.messages, result(state.first.writer.output), user("steer")]);
-		const steer = await state.fake.prompts.next();
-		steer.response.reject(new Error("prompt rejected"));
-		await expect(next.done).rejects.toThrow("prompt rejected");
-		expect((await state.output).isError).toBe(true);
-		expect(state.fake.closed).toBe(true);
-	});
-
-	it("aborts setup promptly even when the pending configuration never settles", async () => {
-		const state = await fixture();
-		const abort = new AbortController();
-		const run = step(state.host, [user("hi")], {}, abort.signal);
-		const fake = await state.started.next();
-		fake.configureGate = Promise.withResolvers<void>().promise;
-		abort.abort();
-		await expect(run.done).rejects.toThrow("aborted");
+		const store = conversationStorePath(parkedState.dir, fake.currentId);
+		const artifacts = [
+			store,
+			`${store}.checkpoints`,
+			path.join(parkedState.dir, "antigravity-cli", "brain", fake.currentId, "artifact"),
+			path.join(parkedState.dir, "antigravity-cli", "annotations", `${fake.currentId}.pbtxt`),
+		];
+		for (const artifact of artifacts) await Bun.write(artifact, "owned conversation artifact");
+		await waitForIdleTimer(setTimeoutSpy, 1, "Implicit host idle timer was not armed");
+		vi.advanceTimersByTime(60 * 60_000);
 		expect(fake.closed).toBe(true);
-	});
+		expect((await heldCall).isError).toBe(true);
+		for (const artifact of artifacts) expect(await Bun.file(artifact).exists()).toBe(true);
 
-	it("aborts during steering without waiting for either ACP prompt", async () => {
-		const state = await parked();
-		state.fake.autoSteer = false;
-		const abort = new AbortController();
-		const next = step(
-			state.host,
-			[...state.messages, result(state.first.writer.output), user("steer")],
-			{},
-			abort.signal,
+		const armed = setTimeoutSpy.mock.calls.filter(call => call[1] === IDLE_MS).length;
+		root = replayState.dir;
+		const replay = implicitStep(
+			[user("read a.txt"), assistant, readResult(assistant, "actual file body")],
+			sessionId,
 		);
-		await state.fake.prompts.next();
-		abort.abort();
-		await expect(next.done).rejects.toThrow("aborted");
-		expect((await state.output).isError).toBe(true);
-		expect(state.fake.closed).toBe(true);
+		const replacement = await replayState.started.next();
+		const prompt = await replacement.prompts.next();
+		const promptText = prompt.request.prompt.flatMap(block => (block.type === "text" ? [block.text] : [])).join("\n");
+		expect(promptText).toContain("actual file body");
+		replacement.text("Replayed result received.");
+		prompt.response.resolve({ stopReason: "end_turn" });
+		expect((await replay.result()).content).toEqual([{ type: "text", text: "Replayed result received." }]);
+		await waitForIdleTimer(setTimeoutSpy, armed + 1, "Replacement host idle timer was not armed");
+		vi.advanceTimersByTime(60 * 60_000);
+		await replacement.exited;
 	});
 
-	it("settles a parked tool and active step on process exit", async () => {
-		const state = await parked();
-		state.fake.exit.resolve(23);
-		await state.output;
-		expect(state.fake.closed).toBe(true);
-		const next = step(state.host, [...state.messages, result(state.first.writer.output)]);
-		const restarted = await state.started.next();
-		await restarted.prompts.next();
-		restarted.exit.resolve(24);
-		await expect(next.done).rejects.toThrow("exited with code 24");
-	});
-
-	it("never emits unknown, foreign or unannounced tool calls", async () => {
-		for (const kind of ["unknown", "foreign", "unannounced"] as const) {
-			const state = await fixture();
-			const run = step(state.host, [user("read")]);
-			const fake = await state.started.next();
-			await fake.prompts.next();
-			const call =
-				kind === "unannounced"
-					? fake.options.onCall("read", { path: "a" }, fake.currentId)
-					: fake.call(
-							kind === "unknown" ? "missing" : "read",
-							{ path: "a" },
-							kind === "foreign" ? crypto.randomUUID() : fake.currentId,
-						);
-			if (kind === "unannounced" || kind === "foreign") state.clock.fire(30);
-			expect((await call).isError).toBe(true);
-			await expect(run.done).rejects.toThrow();
-			expect(run.writer.output.content.some(block => block.type === "toolCall")).toBe(false);
-			expect(fake.closed).toBe(true);
-		}
-	});
-
-	it("returns invalid tool arguments to the model and parks a corrected call", async () => {
+	it("does not let a rejected overlapping request retire the active request", async () => {
 		const state = await fixture();
-		const run = step(state.host, [user("read a.txt")]);
-		const fake = await state.started.next();
-		await fake.prompts.next();
-		const output = await fake.call("read", { path: 2 }, fake.currentId);
-		const text = output.content.flatMap(block => (block.type === "text" ? [block.text] : [])).join("\n");
-		const [diagnostic, schema] = text.split("Expected schema: ");
-		const advertised = fake.options.tools.find(tool => tool.name === "read")?.inputSchema;
-		if (!advertised) throw new Error("Missing read tool schema");
-		expect(output.isError).toBe(true);
-		expect(diagnostic).toContain("read");
-		expect(diagnostic).toContain("path: expected string, received integer");
-		expect(schema).toBe(JSON.stringify(advertised));
-		expect(state.host.hasPendingTurn).toBe(true);
-		const corrected = fake.call("read", { path: "a" });
-		let released = false;
-		void corrected.then(() => {
-			released = true;
-		});
-		await run.done;
-		expect(released).toBe(false);
-		expect(state.host.hasPendingTurn).toBe(true);
-		state.host.close();
-		expect((await corrected).isError).toBe(true);
-	});
-
-	it("returns the expected schema when a required argument is missing", async () => {
-		const fileTool: Tool = {
-			name: "read",
-			description: "Read a file",
-			parameters: type({ file_path: "string" }),
-		};
-		const state = await fixture();
-		const run = step(state.host, [user("read a.txt")], { tools: [fileTool] });
-		const fake = await state.started.next();
-		await fake.prompts.next();
-		const output = await fake.call("read", { path: 2 }, fake.currentId);
-		const text = textOf(output.content);
-		const advertised = fake.options.tools.find(tool => tool.name === "read")?.inputSchema;
-		if (!advertised) throw new Error("Missing read tool schema");
-		expect(output.isError).toBe(true);
-		expect(text).toContain("file_path: is required");
-		expect(text).toContain("Expected schema: ");
-		expect(text).toContain(JSON.stringify(advertised));
-		expect(run.writer.output.content.some(block => block.type === "toolCall")).toBe(false);
-		expect(state.host.hasPendingTurn).toBe(true);
-		state.host.close();
-		await expect(run.done).rejects.toThrow("session closed");
-	});
-
-	it("bounds a large invalid-arguments diagnostic and keeps the turn active", async () => {
-		const keys = Array.from({ length: 200 }, (_, index) => `key${index}`);
-		const wide: Tool = {
-			name: "wide",
-			description: "Wide schema",
-			parameters: type(Object.fromEntries(keys.map(key => [key, "string"]))),
-		};
-		const state = await fixture();
-		const run = step(state.host, [user("wide")], { tools: [wide] });
-		const fake = await state.started.next();
-		await fake.prompts.next();
-		const output = await fake.call("wide", {}, fake.currentId);
-		const text = output.content.flatMap(block => (block.type === "text" ? [block.text] : [])).join("\n");
-		expect(text.length).toBeLessThanOrEqual(16_387);
-		expect(text).toContain("more");
-		expect(state.host.hasPendingTurn).toBe(true);
-		state.host.close();
-		await expect(run.done).rejects.toThrow("session closed");
-	});
-
-	it("bounds long diagnostic paths without dropping the expected schema", () => {
-		const message = describeToolArguments(
-			{
-				name: "read",
-				description: "Read",
-				inputSchema: {
-					type: "object",
-					properties: {},
-					additionalProperties: false,
-				},
-			},
-			{ ["x".repeat(17_000)]: 1 },
-		);
-		expect(message).toContain("Expected schema:");
-		expect(message.length).toBeLessThanOrEqual(16_387);
-	});
-
-	it("close clears pending calls and deadline timers without a later cancel", async () => {
-		const state = await parked({ holdLimitMs: 10 });
-		state.host.close();
-		expect((await state.output).isError).toBe(true);
-		state.clock.fire(10);
-		expect(state.clock.timers.size).toBe(0);
-		expect(state.fake.closed).toBe(true);
-		expect(state.host.hasPendingTurn).toBe(false);
-	});
-
-	it("closes a transport that arrives after an abort during startup", async () => {
-		const gate = Promise.withResolvers<AgyTransport>();
-		let startup: AgyTransportOptions | undefined;
-		const started = Promise.withResolvers<void>();
-		const state = await fixture({
-			startTransport: options => {
-				startup = options;
-				started.resolve();
-				return gate.promise;
-			},
-		});
-		const abort = new AbortController();
-		const first = step(state.host, [user("hi")], {}, abort.signal);
-		await started.promise;
-		abort.abort();
-		await expect(first.done).rejects.toThrow("aborted");
-		if (!startup) throw new Error("Missing transport options");
-		const late = new FakeAgy(startup);
-		gate.resolve(late);
-		await late.exited;
-		expect(late.closed).toBe(true);
-	});
-
-	it("times out setup without leaking the old transport", async () => {
-		const state = await fixture();
-		const first = step(state.host, [user("hi")]);
-		const fake = await state.started.next();
-		const gate = Promise.withResolvers<void>();
-		fake.configureGate = gate.promise;
-		const configuring = Promise.withResolvers<void>();
-		const configure = fake.connection.setSessionConfigOption;
-		fake.connection.setSessionConfigOption = params => {
-			configuring.resolve();
-			return configure(params);
-		};
-		await configuring.promise;
-		state.clock.fire(500);
-		await expect(first.done).rejects.toThrow("setup timed out");
-		expect(fake.closed).toBe(true);
-		gate.resolve();
-	});
-
-	it("does not subtract cache reads from ACP's already-uncached input usage", () => {
-		const writer = new StepWriter(model, new AssistantMessageEventStream());
-		writer.usage(408, {
-			inputTokens: 319,
-			outputTokens: 25,
-			cachedReadTokens: 64,
-			cachedWriteTokens: 0,
-			thoughtTokens: 0,
-			totalTokens: 408,
-		});
-		expect(writer.output.usage.input).toBe(319);
-		expect(writer.output.usage.cacheRead).toBe(64);
-		expect(writer.output.usage.output).toBe(25);
-		expect(writer.output.usage.totalTokens).toBe(408);
-		expect(writer.output.usage.contextTokens).toBe(408);
-	});
-	it("keeps completed stream output immutable and emits exactly one terminal event", () => {
-		const stream = new AssistantMessageEventStream();
-		const writer = new StepWriter(model, stream);
-		writer.thinking("reasoning");
-		writer.text("answer");
-		writer.finish("stop", { type: "antigravityCli", conversationId: crypto.randomUUID(), digest: "a".repeat(64) });
-		const snapshot = JSON.stringify(writer.output);
-		writer.text("late");
-		writer.thinking("late");
-		writer.usage(999);
-		writer.fail({ stopReason: "error", message: "late failure", status: 500, id: 500 });
-		expect(JSON.stringify(writer.output)).toBe(snapshot);
-		expect(stream.queue.map(event => event.type)).toEqual([
-			"start",
-			"thinking_start",
-			"thinking_delta",
-			"thinking_end",
-			"text_start",
-			"text_delta",
-			"text_end",
-			"done",
-		]);
-	});
-	it("rejects concurrent steps while the first request is still starting", async () => {
-		const state = await fixture();
-		const first = step(state.host, [user("first")]);
-		const second = step(state.host, [user("second")]);
-		await expect(second.done).rejects.toThrow("already running");
+		mockImplicitHosts(() => state.dir, state.host);
+		vi.useFakeTimers();
+		const setTimeoutSpy = vi.spyOn(globalThis, "setTimeout");
+		const sessionId = crypto.randomUUID();
+		const first = implicitStep([user("first")], sessionId);
 		const fake = await state.started.next();
 		const prompt = await fake.prompts.next();
-		fake.text("Done.");
+		const overlapping = implicitStep([user("second")], sessionId);
+		const rejected = await overlapping.result();
+		expect(rejected.stopReason).toBe("error");
+		expect(rejected.errorMessage).toContain("already running");
+
+		vi.advanceTimersByTime(60 * 60_000);
+		expect(fake.closed).toBe(false);
+		fake.text("First request finished.");
 		prompt.response.resolve({ stopReason: "end_turn" });
-		await first.done;
+		expect((await first.result()).stopReason).toBe("stop");
+		await waitForIdleTimer(setTimeoutSpy, 1, "Completed host idle timer was not armed");
+		vi.advanceTimersByTime(60 * 60_000);
+		await fake.exited;
 	});
 });
 
-describe("AgyHost quota retry notices", () => {
-	async function quotaFailure(notify: (fake: FakeAgy, text: string) => void, notice: string) {
-		const state = await fixture();
-		const run = step(state.host, [user("hello")]);
-		const fake = await state.started.next();
-		await fake.prompts.next();
-		notify(fake, notice);
-		// agy keeps retrying until cancelled; later notices must not reach the transcript either.
-		fake.text("⚠ API error (attempt 2): RESOURCE_EXHAUSTED (code 429): Resource has been exhausted.");
-		const error: unknown = await run.done.then(
-			() => undefined,
-			cause => cause,
-		);
-		return { fake, run, error };
+interface FakeTimer {
+	delayMs: number;
+	callback(): void;
+	cancelled: boolean;
+	cancel(): void;
+}
+
+class FakeTransport implements AgyTransport {
+	readonly connection: AgyConnection;
+	readonly #exit = Promise.withResolvers<number>();
+	readonly exited = this.#exit.promise;
+	closed = false;
+
+	constructor(connection: AgyConnection) {
+		this.connection = connection;
 	}
 
-	for (const [kind, notify] of [
-		["message", (fake: FakeAgy, text: string) => fake.text(text)],
-		["thought", (fake: FakeAgy, text: string) => fake.thought(text)],
-	] as const) {
-		it(`cancels the turn and fails with a 429 when a ${kind} chunk reports quota exhaustion`, async () => {
-			const { fake, run, error } = await quotaFailure(
-				notify,
-				"⚠ API error (attempt 1): RESOURCE_EXHAUSTED (code 429): Resource has been exhausted (e.g. check quota).",
-			);
-			await fake.cancellations.next();
-			const result = await AIError.finalize(error, { api: model.api, provider: model.provider, model: model.id });
-			expect(result.status).toBe(429);
-			expect(result.message).toContain("RESOURCE_EXHAUSTED (code 429)");
-			expect(AIError.isUsageLimitOutcome(result.status, result.message)).toBe(true);
-			expect(run.writer.output.content).toEqual([]);
-			expect(fake.closed).toBe(true);
-		});
+	close(): void {
+		this.closed = true;
+		this.#exit.resolve(0);
+	}
+}
 
-		it(`detects a quota notice split across ${kind} chunks`, async () => {
-			const { fake, run, error } = await quotaFailure((fake, text) => {
-				for (const chunk of text.split("|")) notify(fake, chunk);
-			}, "⚠ API |error (attempt 1): |RESOURCE_|EXHAUSTED (code 429): Resource has been exhausted.");
-			await fake.cancellations.next();
-			const result = await AIError.finalize(error, { api: model.api, provider: model.provider, model: model.id });
-			expect(result.status).toBe(429);
-			expect(result.message).toContain("RESOURCE_EXHAUSTED (code 429)");
-			expect(run.writer.output.content).toEqual([]);
+class Harness {
+	readonly model: Model<"antigravity-acp"> = testModel("antigravity-acp", "antigravity-cli", "agy-test");
+	readonly timers: FakeTimer[] = [];
+	readonly transports: FakeTransport[] = [];
+	readonly loadSessions: string[] = [];
+	readonly sessions: string[] = [];
+	readonly geminiDir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-host-test-"));
+
+	schedule = (delayMs: number, callback: () => void): FakeTimer => {
+		const timer: FakeTimer = { delayMs, callback, cancelled: false, cancel: () => (timer.cancelled = true) };
+		this.timers.push(timer);
+		return timer;
+	};
+
+	/** A connection whose first prompt emits text, then ends the turn. */
+	startTransport = (options: AgyTransportOptions): Promise<AgyTransport> => {
+		const controller = new AbortController();
+		const connection = {
+			signal: controller.signal,
+			initialize: async () => ({}),
+			newSession: async () => {
+				const sessionId = crypto.randomUUID();
+				this.sessions.push(sessionId);
+				return { sessionId, configOptions: [] };
+			},
+			loadSession: async (params: { sessionId: string }) => {
+				this.loadSessions.push(params.sessionId);
+				return { configOptions: [] };
+			},
+			closeSession: async () => ({}),
+			setSessionConfigOption: async () => ({ configOptions: [] }),
+			prompt: async (params: { sessionId: string }) => {
+				this.emitText(options, params.sessionId, "ok");
+				return { stopReason: "end_turn" };
+			},
+			cancel: async () => ({}),
+		} as unknown as AgyConnection;
+		const transport = new FakeTransport(connection);
+		this.transports.push(transport);
+		return Promise.resolve(transport);
+	};
+
+	emitText(options: AgyTransportOptions, sessionId: string, text: string): void {
+		options.onUpdate({
+			sessionId,
+			update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text } },
 		});
 	}
 
-	it("streams lines before a split notice and still fails with a 429", async () => {
-		const { fake, run, error } = await quotaFailure((fake, text) => {
-			for (const chunk of text.split("|")) fake.text(chunk);
-		}, "Working on it.\n⚠ API error (attempt 1): |RESOURCE_EXHAUSTED (code 429): quota.");
-		await fake.cancellations.next();
-		const result = await AIError.finalize(error, { api: model.api, provider: model.provider, model: model.id });
-		expect(result.status).toBe(429);
-		expect(run.writer.output.content).toEqual([{ type: "text", text: "Working on it.\n" }]);
-	});
+	writer(): StepWriter {
+		return new StepWriter(this.model, new AssistantMessageEventStream());
+	}
 
-	it("carries agy's reset window as a retry hint for the credential block", async () => {
-		const { error } = await quotaFailure(
-			(fake, text) => fake.text(text),
-			"\n⚠ API error (attempt 1): RESOURCE_EXHAUSTED (code 429): Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 3h40m0s.",
+	step(messages: readonly Message[], host: AgyHost, tools?: Context["tools"]): Promise<StepWriter> {
+		const context = { messages, ...(tools ? { tools } : {}) } as Context;
+		const writer = this.writer();
+		return host.step(this.model, context, { geminiDir: this.geminiDir }, writer).then(() => writer);
+	}
+
+	armedIdleStop(idleStopMs: number): FakeTimer | undefined {
+		return this.timers.find(timer => timer.delayMs === idleStopMs && !timer.cancelled);
+	}
+}
+
+const READ_TOOL = {
+	name: "read",
+	description: "Read a file",
+	parameters: { type: "object", properties: { path: { type: "string" } }, required: ["path"] },
+};
+
+function readResult(message: AssistantMessage, text: string): ToolResultMessage {
+	const call = message.content.find(block => block.type === "toolCall");
+	if (call?.type !== "toolCall") throw new Error("step emitted no tool call");
+	return toolResultMessage(call.id, text, { toolName: call.name });
+}
+
+it("rejects an oversized UTF-8 replay before starting a new conversation", async () => {
+	const harness = new Harness();
+	const host = new AgyHost({
+		schedule: harness.schedule,
+		startTransport: harness.startTransport,
+	});
+	try {
+		const history = assistantMessage([{ type: "text", text: "é".repeat(75_000) }], { stopReason: "stop" });
+		await expect(harness.step([user("earlier request"), history, user("latest request")], host)).rejects.toThrow(
+			/Antigravity CLI conversation replay.*byte limit.*prompt was not sent/,
 		);
-		const result = await AIError.finalize(error, { api: model.api, provider: model.provider, model: model.id });
-		expect(extractProviderRetryHint(model.provider, result.message)).toBe((3 * 60 + 40) * 60_000);
+		expect(harness.sessions).toEqual([]);
+	} finally {
+		host.close();
+		fs.rmSync(harness.geminiDir, { recursive: true, force: true });
+	}
+});
+
+it("prices a turn's reported usage at the model's list rates", () => {
+	const model = testModel("antigravity-acp", "antigravity-cli", "gemini-4-neon", {
+		cost: { input: 3, output: 15, cacheRead: 0.15, cacheWrite: 0 },
+	});
+	const writer = new StepWriter(model, new AssistantMessageEventStream());
+	writer.usage(32_148, { inputTokens: 21_851, outputTokens: 297, cachedReadTokens: 10_000, totalTokens: 32_148 });
+	const { cost } = writer.output.usage;
+	expect(cost.input).toBeCloseTo(0.065553, 9);
+	expect(cost.output).toBeCloseTo(0.004455, 9);
+	expect(cost.cacheRead).toBeCloseTo(0.0015, 9);
+	expect(cost.total).toBeCloseTo(0.071508, 9);
+});
+
+describe("AgyHost idle stop", () => {
+	it("stops the transport on the idle timer and reloads the same conversation on the next turn", async () => {
+		const harness = new Harness();
+		const idleStopMs = 1_000;
+		const host = new AgyHost({
+			idleStopMs,
+			schedule: harness.schedule,
+			startTransport: harness.startTransport,
+		});
+		const messages = [user("first")];
+		const first = await harness.step(messages, host);
+
+		expect(host.conversationId).toBe(harness.sessions[0]);
+		expect(harness.transports[0].closed).toBe(false);
+		const idle = harness.armedIdleStop(idleStopMs);
+		expect(idle).toBeDefined();
+
+		idle!.callback();
+		expect(harness.transports[0].closed).toBe(true);
+
+		const next = user("second");
+		await harness.step([...messages, first.output, next], host);
+		expect(harness.transports.length).toBe(2);
+		expect(harness.transports[1].closed).toBe(false);
+		expect(harness.loadSessions).toEqual([harness.sessions[0]]);
+		expect(host.conversationId).toBe(harness.sessions[0]);
 	});
 
-	it("keeps prose about API errors and quota codes as visible text", async () => {
-		const state = await fixture();
-		const run = step(state.host, [user("explain the error")]);
-		const fake = await state.started.next();
-		const prompt = await fake.prompts.next();
-		const prose = [
-			"An API error (attempt 3): RESOURCE_EXHAUSTED means the quota ran out.",
-			"\nRetry when you see code 429.",
-			"\nAPI error (attempt 1): UNAVAILABLE ",
-			"(code 503): try again.",
-			"\nAPI",
-			" errors are rare.",
-		];
-		for (const chunk of prose) fake.text(chunk);
-		prompt.response.resolve({ stopReason: "end_turn" });
-		await run.done;
-		expect(run.writer.output.content).toEqual([{ type: "text", text: prose.join("") }]);
-		expect(fake.closed).toBe(false);
+	it("does not arm the idle timer while a tool call is parked", async () => {
+		const harness = new Harness();
+		const idleStopMs = 1_000;
+		const host = new AgyHost({
+			idleStopMs,
+			schedule: harness.schedule,
+			startTransport: options => {
+				const controller = new AbortController();
+				const connection = {
+					signal: controller.signal,
+					initialize: async () => ({}),
+					newSession: async () => {
+						const sessionId = crypto.randomUUID();
+						harness.sessions.push(sessionId);
+						return { sessionId, configOptions: [] };
+					},
+					loadSession: async (params: { sessionId: string }) => {
+						harness.loadSessions.push(params.sessionId);
+						return { configOptions: [] };
+					},
+					closeSession: async () => ({}),
+					setSessionConfigOption: async () => ({ configOptions: [] }),
+					prompt: async (params: { sessionId: string }) => {
+						harness.emitText(options, params.sessionId, "reading");
+						options.onUpdate({
+							sessionId: params.sessionId,
+							update: { sessionUpdate: "tool_call", toolCallId: "t1", title: "mcp_ide-tools_read" },
+						});
+						// Park the host at the unresolved tool call; the result never arrives.
+						await options.onCall("read", { path: "foo" }, params.sessionId);
+						return { stopReason: "end_turn" };
+					},
+					cancel: async () => ({}),
+				} as unknown as AgyConnection;
+				const transport = new FakeTransport(connection);
+				harness.transports.push(transport);
+				return Promise.resolve(transport);
+			},
+		});
+		await harness.step([user("read the file")], host, [READ_TOOL]);
+
+		expect(harness.transports[0].closed).toBe(false);
+		expect(harness.armedIdleStop(idleStopMs)).toBeUndefined();
+	});
+});
+
+describe("AgyHost sibling tool calls", () => {
+	it("hands parallel MCP calls to omp one step at a time on the same live conversation", async () => {
+		const harness = new Harness();
+		const outputs: McpToolOutput[] = [];
+		const host = new AgyHost({
+			schedule: harness.schedule,
+			startTransport: options => {
+				const connection = {
+					signal: new AbortController().signal,
+					initialize: async () => ({}),
+					newSession: async () => {
+						const sessionId = crypto.randomUUID();
+						harness.sessions.push(sessionId);
+						return { sessionId, configOptions: [] };
+					},
+					loadSession: async () => ({ configOptions: [] }),
+					closeSession: async () => ({}),
+					setSessionConfigOption: async () => ({ configOptions: [] }),
+					prompt: async (params: { sessionId: string }) => {
+						for (const id of ["t1", "t2", "t3"]) {
+							options.onUpdate({
+								sessionId: params.sessionId,
+								update: { sessionUpdate: "tool_call", toolCallId: id, title: "mcp_ide-tools_read" },
+							});
+						}
+						// One model response with three sibling calls: agy issues all MCP requests at once.
+						outputs.push(
+							...(await Promise.all(
+								["a", "b", "c"].map(file => options.onCall("read", { path: file }, params.sessionId)),
+							)),
+						);
+						harness.emitText(options, params.sessionId, "summary");
+						return { stopReason: "end_turn" };
+					},
+					cancel: async () => ({}),
+				} as unknown as AgyConnection;
+				const transport = new FakeTransport(connection);
+				harness.transports.push(transport);
+				return Promise.resolve(transport);
+			},
+		});
+
+		const messages: Message[] = [user("read a, b and c")];
+		const paths: unknown[] = [];
+		for (const text of ["A", "B", "C"]) {
+			const step = await harness.step(messages, host, [READ_TOOL]);
+			expect(step.output.stopReason).toBe("toolUse");
+			const call = step.output.content.find(block => block.type === "toolCall");
+			paths.push(call?.type === "toolCall" ? call.arguments.path : undefined);
+			messages.push(step.output, readResult(step.output, text));
+		}
+		const last = await harness.step(messages, host, [READ_TOOL]);
+
+		expect(paths).toEqual(["a", "b", "c"]);
+		expect(outputs.map(output => output.content)).toEqual([
+			[{ type: "text", text: "A" }],
+			[{ type: "text", text: "B" }],
+			[{ type: "text", text: "C" }],
+		]);
+		expect(last.output.stopReason).toBe("stop");
+		expect(last.output.content).toEqual([{ type: "text", text: "summary" }]);
+		expect(harness.sessions).toHaveLength(1);
+		expect(harness.transports).toHaveLength(1);
+		expect(harness.transports[0].closed).toBe(false);
+	});
+});
+
+describe("AgyHost usage of prompts that end without a live step", () => {
+	// Totals agy 1.5.29 reported for a cancelled two-call prompt and for a later one-call prompt.
+	const EARLIER: AgyUsage = {
+		inputTokens: 4_349,
+		outputTokens: 262,
+		cachedReadTokens: 14_811,
+		cachedWriteTokens: 0,
+		thoughtTokens: 170,
+		totalTokens: 19_422,
+	};
+	const LATER: AgyUsage = {
+		inputTokens: 995,
+		outputTokens: 823,
+		cachedReadTokens: 34_492,
+		cachedWriteTokens: 0,
+		thoughtTokens: 0,
+		totalTokens: 36_310,
+	};
+	const model = testModel("antigravity-acp", "antigravity-cli", "agy-test", {
+		cost: { input: 3, output: 15, cacheRead: 0.15, cacheWrite: 0 },
+	});
+
+	/** A typed connection whose prompts run `prompts` in order; `cancel` ends the prompt it interrupts. */
+	function scriptedConnection(
+		harness: Harness,
+		prompts: ((sessionId: string, cancelled: Promise<void>) => Promise<PromptResponse>)[],
+	): AgyConnection {
+		let cancelled = Promise.withResolvers<void>();
+		return {
+			signal: new AbortController().signal,
+			initialize: async () => ({ protocolVersion: 1 }),
+			newSession: async () => {
+				const sessionId = crypto.randomUUID();
+				harness.sessions.push(sessionId);
+				return { sessionId, configOptions: [] };
+			},
+			loadSession: async () => ({ configOptions: [] }),
+			closeSession: async () => ({}),
+			setSessionConfigOption: async () => ({ configOptions: [] }),
+			prompt: async params => {
+				const next = prompts.shift();
+				if (!next) throw new Error("unexpected prompt");
+				return next(params.sessionId, cancelled.promise);
+			},
+			cancel: async () => {
+				cancelled.resolve();
+				cancelled = Promise.withResolvers<void>();
+			},
+		};
+	}
+
+	function announce(options: AgyTransportOptions, sessionId: string, id: string): void {
+		options.onUpdate({
+			sessionId,
+			update: { sessionUpdate: "tool_call", toolCallId: id, title: "mcp_ide-tools_read" },
+		});
+	}
+
+	async function step(harness: Harness, host: AgyHost, messages: Message[], stepModel = model): Promise<StepWriter> {
+		const writer = new StepWriter(stepModel, new AssistantMessageEventStream());
+		await host.step(stepModel, { messages, tools: [READ_TOOL] }, { geminiDir: harness.geminiDir }, writer);
+		return writer;
+	}
+
+	it("bills a prompt cancelled by a detached tool call on the next published step, once", async () => {
+		const harness = new Harness();
+		const holdLimitMs = 1_000;
+		const host = new AgyHost({
+			holdLimitMs,
+			schedule: harness.schedule,
+			startTransport: options => {
+				const connection = scriptedConnection(harness, [
+					async (sessionId, cancelled) => {
+						announce(options, sessionId, "t1");
+						void options.onCall("read", { path: "a" }, sessionId);
+						await cancelled;
+						return { stopReason: "cancelled", usage: EARLIER };
+					},
+					async sessionId => {
+						announce(options, sessionId, "t2");
+						await options.onCall("read", { path: "b" }, sessionId);
+						harness.emitText(options, sessionId, "done");
+						return { stopReason: "end_turn", usage: LATER };
+					},
+				]);
+				const transport = new FakeTransport(connection);
+				harness.transports.push(transport);
+				return Promise.resolve(transport);
+			},
+		});
+		try {
+			const messages: Message[] = [user("read a, then b")];
+			const parked = await step(harness, host, messages);
+			expect(parked.output.usage.totalTokens).toBe(0);
+			// omp's tool outlives the hold limit: the host cancels agy's prompt and keeps running the tool.
+			const hold = harness.timers.find(timer => timer.delayMs === holdLimitMs && !timer.cancelled);
+			hold!.callback();
+			messages.push(parked.output, readResult(parked.output, "A"));
+
+			const late = await step(harness, host, messages);
+			expect(late.output.stopReason).toBe("toolUse");
+			expect(late.output.usage).toMatchObject({
+				input: 4_349,
+				output: 262,
+				cacheRead: 14_811,
+				totalTokens: 4_349 + 262 + 14_811,
+				reasoningTokens: 170,
+				// agy reported no occupancy for this prompt yet, so the step must not anchor context accounting.
+				contextTokens: 0,
+			});
+			expect(late.output.usage.cost.total).toBeCloseTo(0.01919865, 9);
+			messages.push(late.output, readResult(late.output, "B"));
+
+			const last = await step(harness, host, messages);
+			expect(last.output.stopReason).toBe("stop");
+			expect(last.output.usage).toMatchObject({ input: 995, output: 823, cacheRead: 34_492, totalTokens: 36_310 });
+		} finally {
+			host.close();
+			fs.rmSync(harness.geminiDir, { recursive: true, force: true });
+		}
+	});
+
+	it("runs a tool call whose announcement arrives late, then orders the next call after its own announcement", async () => {
+		const harness = new Harness();
+		const announcementTimeoutMs = 2_000;
+		const host = new AgyHost({
+			announcementTimeoutMs,
+			schedule: harness.schedule,
+			startTransport: options => {
+				const connection = scriptedConnection(harness, [
+					async sessionId => {
+						const result = options.onCall("read", { path: "a" }, sessionId);
+						// ACP lags MCP: the wait for the announcement expires before agy's tool_call update lands.
+						harness.timers.find(timer => timer.delayMs === announcementTimeoutMs && !timer.cancelled)!.callback();
+						if ((await result).isError) throw new Error("late-announced call was rejected");
+						announce(options, sessionId, "t1");
+						// The late t1 must not stand in for t2: text agy streamed before t2 belongs ahead of the call.
+						const second = options.onCall("read", { path: "b" }, sessionId);
+						// Drain microtasks so an already-credited announcement would let b park before agy's ACP channel catches up.
+						for (let tick = 0; tick < 10; tick++) await Promise.resolve();
+						harness.emitText(options, sessionId, "reading b");
+						announce(options, sessionId, "t2");
+						await second;
+						harness.emitText(options, sessionId, "done");
+						return { stopReason: "end_turn" };
+					},
+				]);
+				const transport = new FakeTransport(connection);
+				harness.transports.push(transport);
+				return Promise.resolve(transport);
+			},
+		});
+		try {
+			const messages: Message[] = [user("read a")];
+			const parked = await step(harness, host, messages);
+			expect(parked.output.stopReason).toBe("toolUse");
+			messages.push(parked.output, readResult(parked.output, "A"));
+
+			const next = await step(harness, host, messages);
+			expect(next.output.stopReason).toBe("toolUse");
+			expect(next.output.content.map(block => block.type)).toEqual(["text", "toolCall"]);
+			expect(next.output.content[0]).toEqual({ type: "text", text: "reading b" });
+			messages.push(next.output, readResult(next.output, "B"));
+
+			const last = await step(harness, host, messages);
+			expect(last.output.stopReason).toBe("stop");
+			expect(last.output.content).toEqual([{ type: "text", text: "done" }]);
+		} finally {
+			host.close();
+			fs.rmSync(harness.geminiDir, { recursive: true, force: true });
+		}
+	});
+
+	it("drops a cancelled prompt's usage when the next step runs on another model", async () => {
+		const harness = new Harness();
+		const holdLimitMs = 1_000;
+		const otherModel = testModel("antigravity-acp", "antigravity-cli", "agy-test-other", {
+			cost: { input: 1, output: 5, cacheRead: 0.1, cacheWrite: 0 },
+		});
+		const detached = Promise.withResolvers<McpToolOutput>();
+		const host = new AgyHost({
+			holdLimitMs,
+			schedule: harness.schedule,
+			startTransport: options => {
+				const connection = scriptedConnection(harness, [
+					async (sessionId, cancelled) => {
+						announce(options, sessionId, "t1");
+						// Settles once the host has detached the call, so a model switch keeps the conversation.
+						options.onCall("read", { path: "a" }, sessionId).then(detached.resolve);
+						await cancelled;
+						return { stopReason: "cancelled", usage: EARLIER };
+					},
+					async sessionId => {
+						// Parks before this prompt reports usage, so only the model check keeps the old totals off it.
+						announce(options, sessionId, "t2");
+						await options.onCall("read", { path: "b" }, sessionId);
+						harness.emitText(options, sessionId, "done");
+						return { stopReason: "end_turn", usage: LATER };
+					},
+				]);
+				const transport = new FakeTransport(connection);
+				harness.transports.push(transport);
+				return Promise.resolve(transport);
+			},
+		});
+		try {
+			const messages: Message[] = [user("read a, then b")];
+			const parked = await step(harness, host, messages);
+			const hold = harness.timers.find(timer => timer.delayMs === holdLimitMs && !timer.cancelled);
+			hold!.callback();
+			await detached.promise;
+			messages.push(parked.output, readResult(parked.output, "A"));
+
+			const switched = await step(harness, host, messages, otherModel);
+			expect(harness.sessions).toHaveLength(1);
+			expect(switched.output.model).toBe("agy-test-other");
+			expect(switched.output.stopReason).toBe("toolUse");
+			expect(switched.output.usage.totalTokens).toBe(0);
+			expect(switched.output.usage.cost.total).toBe(0);
+			messages.push(switched.output, readResult(switched.output, "B"));
+
+			const last = await step(harness, host, messages, otherModel);
+			expect(last.output.stopReason).toBe("stop");
+			expect(last.output.usage).toMatchObject({ input: 995, output: 823, cacheRead: 34_492, totalTokens: 36_310 });
+		} finally {
+			host.close();
+			fs.rmSync(harness.geminiDir, { recursive: true, force: true });
+		}
+	});
+
+	it("adds a prompt ended by a steering message to the turn that finishes after it", async () => {
+		const harness = new Harness();
+		const host = new AgyHost({
+			schedule: harness.schedule,
+			startTransport: options => {
+				const steered = Promise.withResolvers<void>();
+				let toolResult: Promise<McpToolOutput> | undefined;
+				const connection = scriptedConnection(harness, [
+					async sessionId => {
+						announce(options, sessionId, "t1");
+						toolResult = options.onCall("read", { path: "a" }, sessionId);
+						await steered.promise;
+						return { stopReason: "end_turn", usage: EARLIER };
+					},
+					async sessionId => {
+						steered.resolve();
+						await toolResult;
+						harness.emitText(options, sessionId, "done");
+						return { stopReason: "end_turn", usage: LATER };
+					},
+				]);
+				const transport = new FakeTransport(connection);
+				harness.transports.push(transport);
+				return Promise.resolve(transport);
+			},
+		});
+		try {
+			const messages: Message[] = [user("read a")];
+			const parked = await step(harness, host, messages);
+			messages.push(parked.output, readResult(parked.output, "A"), user("also say done"));
+
+			const last = await step(harness, host, messages);
+			expect(last.output.stopReason).toBe("stop");
+			expect(last.output.usage).toMatchObject({
+				input: 4_349 + 995,
+				output: 262 + 823,
+				cacheRead: 14_811 + 34_492,
+				totalTokens: 19_422 + 36_310,
+				reasoningTokens: 170,
+			});
+		} finally {
+			host.close();
+			fs.rmSync(harness.geminiDir, { recursive: true, force: true });
+		}
+	});
+
+	it("keeps steering alive past the cancel timeout while agy settles the previous prompt", async () => {
+		const harness = new Harness();
+		const cancelTimeoutMs = 5;
+		const steerTimeoutMs = 40;
+		let releasePrevious!: () => void;
+		const host = new AgyHost({
+			cancelTimeoutMs,
+			steerTimeoutMs,
+			schedule: harness.schedule,
+			startTransport: options => {
+				const previous = Promise.withResolvers<void>();
+				releasePrevious = previous.resolve;
+				let toolResult: Promise<McpToolOutput> | undefined;
+				const connection = scriptedConnection(harness, [
+					async sessionId => {
+						announce(options, sessionId, "t1");
+						toolResult = options.onCall("read", { path: "a" }, sessionId);
+						await previous.promise;
+						return { stopReason: "end_turn", usage: EARLIER };
+					},
+					async sessionId => {
+						await toolResult;
+						harness.emitText(options, sessionId, "done");
+						return { stopReason: "end_turn", usage: LATER };
+					},
+				]);
+				const transport = new FakeTransport(connection);
+				harness.transports.push(transport);
+				return Promise.resolve(transport);
+			},
+		});
+		try {
+			const messages: Message[] = [user("read a")];
+			const parked = await step(harness, host, messages);
+			messages.push(parked.output, readResult(parked.output, "A"), user("also say done"));
+			const steered = step(harness, host, messages);
+			// Let the steer prompt start, then fire the cancel cliff before agy settles the previous prompt.
+			for (let round = 0; round < 10; round++) {
+				await Bun.sleep(0);
+				for (const timer of [...harness.timers]) {
+					if (timer.delayMs === cancelTimeoutMs && !timer.cancelled) timer.callback();
+				}
+			}
+			releasePrevious();
+			const finished = await steered;
+			expect(harness.sessions).toHaveLength(1);
+			expect(finished.output.stopReason).toBe("stop");
+			expect(harness.transports[0]!.closed).toBe(false);
+		} finally {
+			host.close();
+			fs.rmSync(harness.geminiDir, { recursive: true, force: true });
+		}
+	});
+
+	it("keeps steering alive past the startup timeout cap while agy settles the previous prompt", async () => {
+		const harness = new Harness();
+		const cancelTimeoutMs = 5;
+		const steerTimeoutMs = 200;
+		const startupTimeoutMs = 20;
+		let releasePrevious!: () => void;
+		const host = new AgyHost({
+			cancelTimeoutMs,
+			steerTimeoutMs,
+			startupTimeoutMs,
+			schedule: harness.schedule,
+			startTransport: options => {
+				const previous = Promise.withResolvers<void>();
+				releasePrevious = previous.resolve;
+				let toolResult: Promise<McpToolOutput> | undefined;
+				const connection = scriptedConnection(harness, [
+					async sessionId => {
+						announce(options, sessionId, "t1");
+						toolResult = options.onCall("read", { path: "a" }, sessionId);
+						await previous.promise;
+						return { stopReason: "end_turn", usage: EARLIER };
+					},
+					async sessionId => {
+						await toolResult;
+						harness.emitText(options, sessionId, "done");
+						return { stopReason: "end_turn", usage: LATER };
+					},
+				]);
+				const transport = new FakeTransport(connection);
+				harness.transports.push(transport);
+				return Promise.resolve(transport);
+			},
+		});
+		try {
+			const messages: Message[] = [user("read a")];
+			const parked = await step(harness, host, messages);
+			messages.push(parked.output, readResult(parked.output, "A"), user("also say done"));
+			const steered = step(harness, host, messages);
+			// Let the steer prompt start, then fire the startup cap before agy settles the previous prompt.
+			for (let round = 0; round < 10; round++) {
+				await Bun.sleep(0);
+				for (const timer of [...harness.timers]) {
+					if (timer.delayMs === startupTimeoutMs && !timer.cancelled) timer.callback();
+				}
+			}
+			releasePrevious();
+			const finished = await steered;
+			expect(harness.sessions).toHaveLength(1);
+			expect(finished.output.stopReason).toBe("stop");
+			expect(harness.transports[0]!.closed).toBe(false);
+		} finally {
+			host.close();
+			fs.rmSync(harness.geminiDir, { recursive: true, force: true });
+		}
+	});
+});
+
+describe("AgyHost on-disk conversations", () => {
+	/** An agy-shaped store, as agy creates one for a new conversation. */
+	function createStore(geminiDir: string, id: string): void {
+		const file = conversationStorePath(geminiDir, id);
+		fs.mkdirSync(path.dirname(file), { recursive: true });
+		const db = new Database(file);
+		try {
+			db.run("CREATE TABLE trajectory_meta (cascade_id TEXT, trajectory_id TEXT)");
+			db.run("CREATE TABLE steps (idx INTEGER PRIMARY KEY, data TEXT)");
+			db.run("INSERT INTO trajectory_meta VALUES (?, ?)", [id, crypto.randomUUID()]);
+		} finally {
+			db.close();
+		}
+	}
+
+	function storedSteps(geminiDir: string, id: string): string[] {
+		const db = new Database(conversationStorePath(geminiDir, id), { readonly: true });
+		try {
+			return db
+				.query<{ data: string }, []>("SELECT data FROM steps ORDER BY idx")
+				.all()
+				.map(row => row.data);
+		} finally {
+			db.close();
+		}
+	}
+
+	const promptText = (blocks: ContentBlock[]) =>
+		blocks.map(block => (block.type === "text" ? block.text : "")).join("");
+
+	/** Records each prompt as a step, as agy does; the first prompt parks a `read` call until answered or cancelled. */
+	function toolLoop(harness: Harness, prompts: ContentBlock[][], failIn?: string) {
+		return (options: AgyTransportOptions): Promise<AgyTransport> => {
+			const cancelled = Promise.withResolvers<void>();
+			const connection = {
+				signal: new AbortController().signal,
+				initialize: async () => ({ protocolVersion: 1 }),
+				newSession: async () => {
+					const sessionId = crypto.randomUUID();
+					createStore(options.geminiDir, sessionId);
+					harness.sessions.push(sessionId);
+					return { sessionId, configOptions: [] };
+				},
+				loadSession: async (params: { sessionId: string }) => {
+					harness.loadSessions.push(params.sessionId);
+					return { configOptions: [] };
+				},
+				closeSession: async () => ({}),
+				setSessionConfigOption: async () => ({ configOptions: [] }),
+				prompt: async (params: { sessionId: string; prompt: ContentBlock[] }): Promise<PromptResponse> => {
+					prompts.push(params.prompt);
+					const db = new Database(conversationStorePath(options.geminiDir, params.sessionId));
+					try {
+						db.run("INSERT INTO steps (data) VALUES (?)", [promptText(params.prompt)]);
+					} finally {
+						db.close();
+					}
+					if (options.geminiDir === failIn) throw new Error("quota exhausted");
+					if (prompts.length === 1) {
+						options.onUpdate({
+							sessionId: params.sessionId,
+							update: { sessionUpdate: "tool_call", toolCallId: "t1", title: "mcp_ide-tools_read" },
+						});
+						const answered = options.onCall("read", { path: "a" }, params.sessionId).then(() => true);
+						if (!(await Promise.race([answered, cancelled.promise.then(() => false)]))) {
+							return { stopReason: "cancelled" };
+						}
+					}
+					harness.emitText(options, params.sessionId, "done");
+					return { stopReason: "end_turn" };
+				},
+				cancel: async () => cancelled.resolve(),
+			} as unknown as AgyConnection;
+			const transport = new FakeTransport(connection);
+			harness.transports.push(transport);
+			return Promise.resolve(transport);
+		};
+	}
+
+	async function run(
+		host: AgyHost,
+		harness: Harness,
+		messages: Message[],
+		geminiDir: string,
+		credentialVersion: string,
+	) {
+		const writer = harness.writer();
+		await host.step(
+			harness.model,
+			{ messages, tools: [READ_TOOL] } as Context,
+			{ geminiDir, credentialVersion },
+			writer,
+		);
+		return writer;
+	}
+
+	it("continues the on-disk conversation in a new host after agy stopped at a tool call", async () => {
+		const harness = new Harness();
+		const prompts: ContentBlock[][] = [];
+		const options = { schedule: harness.schedule, startTransport: toolLoop(harness, prompts) };
+		const first = new AgyHost(options);
+		const second = new AgyHost(options);
+		try {
+			const messages: Message[] = [user("read a")];
+			const parked = await run(first, harness, messages, harness.geminiDir, "v1");
+			first.close();
+			messages.push(parked.output, readResult(parked.output, "contents of a"));
+
+			const answer = await run(second, harness, messages, harness.geminiDir, "v1");
+
+			expect(answer.output.stopReason).toBe("stop");
+			expect(harness.sessions).toHaveLength(1);
+			expect(harness.loadSessions).toHaveLength(1);
+			// The new host continues its own copy, never the store the first host may still write.
+			expect(harness.loadSessions[0]).not.toBe(harness.sessions[0]);
+			expect(storedSteps(harness.geminiDir, harness.loadSessions[0]!)[0]).toContain("read a");
+			expect(promptText(prompts[1]!)).toContain("contents of a");
+			expect(promptText(prompts[1]!)).not.toContain("conversation-checkpoint");
+		} finally {
+			second.close();
+			fs.rmSync(harness.geminiDir, { recursive: true, force: true });
+		}
+	});
+
+	it("releasing a side session stops its agy and deletes its fork while the main session continues", async () => {
+		const harness = new Harness();
+		const prompts: ContentBlock[][] = [];
+		const options = { schedule: harness.schedule, startTransport: toolLoop(harness, prompts) };
+		const states = new Map<string, ProviderSessionState>();
+		const main = new AgyHost(options, { id: "main", key: "main-key", states });
+		const side = new AgyHost(options, { id: "main:side", key: "side-key", states });
+		states.set("main-key", main).set("side-key", side);
+		try {
+			const messages: Message[] = [user("read a")];
+			const parked = await run(main, harness, messages, harness.geminiDir, "v1");
+			messages.push(parked.output, readResult(parked.output, "contents of a"));
+			await run(side, harness, messages, harness.geminiDir, "v1");
+			const mainStore = conversationStorePath(harness.geminiDir, harness.sessions[0]!);
+			const forkStore = conversationStorePath(harness.geminiDir, harness.loadSessions[0]!);
+			expect(fs.existsSync(forkStore)).toBe(true);
+
+			expect(main.releaseSession("main:side")).toBeUndefined();
+			const cleanup = side.releaseSession("main:side");
+
+			expect([...states.keys()]).toEqual(["main-key"]);
+			expect(harness.transports.map(transport => transport.closed)).toEqual([false, true]);
+			await cleanup;
+			expect(fs.existsSync(forkStore)).toBe(false);
+			expect(fs.existsSync(mainStore)).toBe(true);
+			const answer = await run(main, harness, messages, harness.geminiDir, "v1");
+			expect(answer.output.stopReason).toBe("stop");
+		} finally {
+			main.close();
+			side.close();
+			fs.rmSync(harness.geminiDir, { recursive: true, force: true });
+		}
+	});
+
+	it("carries the latest conversation across account rotations without replaying it", async () => {
+		const harness = new Harness();
+		const prompts: ContentBlock[][] = [];
+		const host = new AgyHost({ schedule: harness.schedule, startTransport: toolLoop(harness, prompts) });
+		const accountA = path.join(harness.geminiDir, "a");
+		const accountB = path.join(harness.geminiDir, "b");
+		try {
+			const messages: Message[] = [user("read a")];
+			const parked = await run(host, harness, messages, accountA, "a");
+			messages.push(parked.output, readResult(parked.output, "contents of a"));
+			const answered = await run(host, harness, messages, accountB, "b");
+			messages.push(answered.output, user("summarize"));
+
+			const back = await run(host, harness, messages, accountA, "a");
+
+			expect(back.output.stopReason).toBe("stop");
+			expect(harness.sessions).toHaveLength(1);
+			expect(harness.loadSessions).toHaveLength(2);
+			expect(harness.loadSessions).not.toContain(harness.sessions[0]);
+			// Back under the first account, agy holds the turn that ran under the second.
+			const steps = storedSteps(accountA, harness.loadSessions[1]!);
+			expect(steps.some(step => step.includes("contents of a"))).toBe(true);
+			expect(steps.at(-1)).toContain("summarize");
+			expect(prompts.slice(1).some(prompt => promptText(prompt).includes("conversation-checkpoint"))).toBe(false);
+		} finally {
+			host.close();
+			fs.rmSync(harness.geminiDir, { recursive: true, force: true });
+		}
+	});
+
+	it("keeps the conversation when the first step under a rotated account fails", async () => {
+		const harness = new Harness();
+		const prompts: ContentBlock[][] = [];
+		const accountA = path.join(harness.geminiDir, "a");
+		const accountB = path.join(harness.geminiDir, "b");
+		const accountC = path.join(harness.geminiDir, "c");
+		const host = new AgyHost({ schedule: harness.schedule, startTransport: toolLoop(harness, prompts, accountB) });
+		try {
+			const messages: Message[] = [user("read a")];
+			const parked = await run(host, harness, messages, accountA, "a");
+			messages.push(parked.output, readResult(parked.output, "contents of a"));
+			await expect(run(host, harness, messages, accountB, "b")).rejects.toThrow("quota exhausted");
+
+			const answer = await run(host, harness, messages, accountC, "c");
+
+			expect(answer.output.stopReason).toBe("stop");
+			expect(harness.sessions).toHaveLength(1);
+			expect(promptText(prompts.at(-1)!)).toContain("contents of a");
+			expect(promptText(prompts.at(-1)!)).not.toContain("conversation-checkpoint");
+		} finally {
+			host.close();
+			fs.rmSync(harness.geminiDir, { recursive: true, force: true });
+		}
 	});
 });

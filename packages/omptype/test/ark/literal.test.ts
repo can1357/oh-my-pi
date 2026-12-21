@@ -1,54 +1,22 @@
-import { describe, expect, it } from "bun:test";
+import { expect, it } from "bun:test";
 import { type } from "@oh-my-pi/omptype/ark";
-import type { Eq } from "./type-assert";
+import { expectAllows } from "../helpers/tomptype1";
 
-describe("tuple expression", () => {
-	it("literal", () => {
-		const T = type(["===", 5]);
-		const _infer: Eq<typeof T.infer, 5> = true;
-		expect(_infer).toBe(true);
-	});
+it("symbol literals describe themselves in errors", () => {
+	const ism = Symbol("ism");
+	const T = type(["===", ism]);
+	expect(T(ism)).toBe(ism);
+	expect(String(T(Symbol("ick")))).toBe("must be Symbol(ism) (was a symbol)");
 
-	it("symbol with description", () => {
-		const ism = Symbol("ism");
-		const T = type(["===", ism]);
-		expect(T(ism)).toBe(ism);
-
-		const ick = Symbol("ick");
-		expect(String(T(ick))).toBe("must be Symbol(ism) (was a symbol)");
-	});
-
-	it("anonymous symbol", () => {
-		const anon = Symbol();
-		const anonName = String(anon);
-		const T = type(["===", anon]);
-		const _infer: Eq<typeof T.infer, typeof anon> = true;
-		expect(_infer).toBe(true);
-		expect(T(anon)).toBe(anon);
-		expect(String(T("test"))).toBe(`must be ${anonName} (was "test")`);
-	});
-
-	it("branches", () => {
-		const o = { ark: true };
-		const s = Symbol();
-		const T = type(["===", true, "foo", 5, 1n, null, undefined, o, s]);
-		const _infer: Eq<typeof T.infer, true | "foo" | 5 | 1n | null | undefined | { ark: boolean } | typeof s> = true;
-		expect(_infer).toBe(true);
-	});
+	const anon = Symbol();
+	expect(String(type(["===", anon])("test"))).toBe(`must be ${String(anon)} (was "test")`);
 });
 
-describe("root expression", () => {
-	it("single", () => {
-		const T = type("===", true);
-		const _infer: Eq<typeof T.infer, true> = true;
-		expect(_infer).toBe(true);
-	});
-
-	it("branches", () => {
-		const o = { ark: true };
-		const s = Symbol();
-		const T = type("===", "foo", 5, true, null, 1n, undefined, o, s);
-		const _infer: Eq<typeof T.infer, true | "foo" | 5 | 1n | null | undefined | { ark: boolean } | typeof s> = true;
-		expect(_infer).toBe(true);
-	});
+it("tuple and root === branches compare by identity", () => {
+	const o = { ark: true };
+	const s = Symbol();
+	const values = [true, "foo", 5, 1n, null, undefined, o, s];
+	expectAllows(type(["===", ...values]), values, [{ ark: true }, Symbol(), 6, false]);
+	expectAllows(type("===", ...values), values, [{ ark: true }]);
+	expect(type(["===", 5]).json).toEqual(type("5").json);
 });

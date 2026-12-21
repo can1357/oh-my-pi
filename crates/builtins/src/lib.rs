@@ -4,8 +4,9 @@
 //! [`extras`].
 #![cfg_attr(unix, feature(process_setsid))]
 
-/// Atomic whole-file replacement behind `sponge FILE` and `sd`'s in-place edits.
-#[cfg(any(feature = "util.sd", feature = "util.sponge"))]
+/// Atomic whole-file replacement behind `sponge FILE` and the in-place edits
+/// of `sd` and `perl -i`.
+#[cfg(any(feature = "util.perl", feature = "util.sd", feature = "util.sponge"))]
 mod atomic_write;
 /// Output block sizes for `du` and `df`.
 #[cfg(any(feature = "util.du", feature = "util.df"))]
@@ -20,16 +21,25 @@ mod host;
 #[cfg(unix)]
 pub use host::read_process_umask;
 mod openfile;
+/// The out-of-memory killer's choice between an agent host and its children.
+pub mod oom;
 /// The embedding application's speech synthesizer, as `say` reaches it.
 mod speech;
+#[cfg(feature = "util.perl")]
+mod stack;
+#[cfg(any(feature = "util.awk", feature = "util.perl"))]
+mod deep;
 mod stdio;
 /// The shell's locale categories, shared by the locale-aware utilities.
 #[cfg(any(
+	feature = "util.column",
 	feature = "util.date",
 	feature = "util.df",
 	feature = "util.du",
 	feature = "util.env",
 	feature = "util.fold",
+	feature = "util.grep",
+	feature = "util.sed",
 	feature = "util.sort",
 	feature = "util.uniq"
 ))]
@@ -46,14 +56,22 @@ mod quoting_style;
 	feature = "util.file",
 	feature = "util.fswatch",
 	feature = "util.ls",
+	feature = "util.perl",
 	feature = "util.rsync",
 	feature = "util.tar",
 	feature = "util.touch",
 	feature = "util.uptime"
 ))]
 mod time_zone;
-#[cfg(any(feature = "util.cp", feature = "util.mv"))]
-mod progress;
+/// Refusal of whole-disk walks, shared by the recursive search utilities.
+#[cfg(any(
+	feature = "util.ast-grep",
+	feature = "util.fd",
+	feature = "util.find",
+	feature = "util.grep",
+	feature = "util.rg"
+))]
+mod root_guard;
 
 // ── Utility builtins ──────────────────────────────────────────────────────────
 // Ports of the standalone command-line utilities the shell ships in-process.
@@ -101,6 +119,8 @@ mod shasum;
 mod chmod;
 #[cfg(feature = "util.cmp")]
 mod cmp;
+#[cfg(feature = "util.column")]
+mod column;
 #[cfg(feature = "util.comm")]
 mod comm;
 #[cfg(feature = "util.cp")]
@@ -111,6 +131,8 @@ mod combine;
 mod cut;
 #[cfg(feature = "util.date")]
 mod date;
+#[cfg(any(feature = "util.date", feature = "util.find"))]
+mod date_parser;
 #[cfg(feature = "util.dd")]
 mod dd;
 #[cfg(feature = "util.df")]
@@ -129,6 +151,10 @@ mod entr;
 mod env;
 #[cfg(all(feature = "util.errno", unix))]
 mod errno;
+/// Command lines sized to what one `exec` takes, for `xargs`, `find -exec +`
+/// and `fd -X`.
+#[cfg(any(feature = "util.fd", feature = "util.find", feature = "util.xargs"))]
+mod exec_line;
 #[cfg(feature = "util.fd")]
 mod fd;
 #[cfg(all(feature = "util.file", any(unix, windows)))]
@@ -180,6 +206,8 @@ mod od;
 mod open;
 #[cfg(feature = "util.paste")]
 mod paste;
+#[cfg(feature = "util.perl")]
+mod perl;
 #[cfg(feature = "util.pgrep")]
 mod pgrep;
 #[cfg(feature = "util.pidwait")]
@@ -189,6 +217,9 @@ mod pkill;
 /// Shared process-matching engine behind `pgrep`, `pkill`, and `pidwait`.
 #[cfg(feature = "util.proc-match")]
 mod proc_match;
+/// The POSIX ERE pattern dialect of the process-matching engine.
+#[cfg(feature = "util.proc-match")]
+mod proc_pattern;
 /// Process selector lists shared by `ps` and the process-matching engine.
 #[cfg(any(feature = "util.ps", feature = "util.proc-match"))]
 mod proc_select;

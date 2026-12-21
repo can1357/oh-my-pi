@@ -86,7 +86,7 @@ fn errno_code(error: &io::Error) -> String {
 
 // --- spawnRaw -------------------------------------------------------------
 
-/// Options for `spawnRaw`.
+/// Options for `spawnRaw` and `spawnBreakaway`.
 #[napi(object)]
 pub struct SpawnRawOptions {
 	/// Executable name or path (resolved against `env.PATH`).
@@ -175,6 +175,115 @@ pub fn spawn_raw(env: &Env, options: SpawnRawOptions) -> Result<RawChild> {
 	}
 }
 
+// --- spawnBreakaway -------------------------------------------------------
+
+/// Start a detached process that does not belong to this process's tree.
+///
+/// Like Bun's `detached` spawn, the child gets its own session or process
+/// group and null stdio. Unlike it, the child also leaves this process's
+/// tree, so a host that tears down everything it spawned does not take the
+/// child down with this process:
+/// - Unix: a double fork. The intermediate child `setsid()`s, forks the real
+///   child and exits, so the child is reparented to init (or the nearest
+///   subreaper) instead of keeping this process as its PPID, which PPID-walking
+///   tree killers follow regardless of sessions.
+/// - Windows: no console (`DETACHED_PROCESS`), and the child leaves every job
+///   this process belongs to (`CREATE_BREAKAWAY_FROM_JOB`), so a terminal host
+///   that terminates its job on close does not take it down. A job that forbids
+///   breakaway makes `CreateProcessW` fail with `ERROR_ACCESS_DENIED`; the
+///   child is then started inside the job.
+///
+/// Returns the child's pid.
+///
+/// # Errors
+/// The spawn error, as a JS error whose `code` is errno-style.
+#[napi]
+pub fn spawn_breakaway(env: &Env, options: SpawnRawOptions) -> Result<u32> {
+	let spawn_error = |error: io::Error| {
+		coded_error(
+			env,
+			&errno_code(&error),
+			format!("spawnBreakaway {}: {error}", options.application),
+		)
+	};
+	#[cfg(windows)]
+	{
+		use std::os::windows::process::CommandExt;
+		const DETACHED_PROCESS: u32 = 0x0000_0008;
+		const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+		const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
+		let spawn = |flags: u32| {
+			Command::new(&options.application)
+				.args(&options.args)
+				.env_clear()
+				.envs(&options.env)
+				.current_dir(&options.cwd)
+				.stdin(Stdio::null())
+				.stdout(Stdio::null())
+				.stderr(Stdio::null())
+				.creation_flags(flags)
+				.spawn()
+		};
+		let detached = DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP;
+		let child = match spawn(detached | CREATE_BREAKAWAY_FROM_JOB) {
+			Err(error) if error.kind() == io::ErrorKind::PermissionDenied => spawn(detached),
+			spawned => spawned,
+		}
+		.map_err(spawn_error)?;
+		// Dropping `child` only closes its handles; the process runs on.
+		Ok(child.id())
+	}
+	#[cfg(unix)]
+	{
+		use std::{
+			io::Read,
+			os::{fd::AsRawFd, unix::process::CommandExt},
+		};
+		// CLOEXEC: the intermediate child writes the grandchild's pid here before
+		// it exits; the grandchild drops its copy at exec.
+		let (mut reader, writer) = io::pipe().map_err(spawn_error)?;
+		let pid_fd = writer.as_raw_fd();
+		let mut command = Command::new(&options.application);
+		command
+			.args(&options.args)
+			.env_clear()
+			.envs(&options.env)
+			.current_dir(&options.cwd)
+			.stdin(Stdio::null())
+			.stdout(Stdio::null())
+			.stderr(Stdio::null());
+		// SAFETY: runs in the forked child before exec and calls only
+		// async-signal-safe functions (`setsid`, `fork`, `write`, `_exit`). The
+		// grandchild returns into std's exec path, which reports an exec failure
+		// through std's own CLOEXEC pipe; `spawn` returns only once that pipe
+		// closes, i.e. after the grandchild exec'd.
+		unsafe {
+			command.pre_exec(move || {
+				if libc::setsid() == -1 {
+					return Err(io::Error::last_os_error());
+				}
+				match libc::fork() {
+					-1 => Err(io::Error::last_os_error()),
+					0 => Ok(()),
+					pid => {
+						let bytes = pid.to_ne_bytes();
+						libc::write(pid_fd, bytes.as_ptr().cast(), bytes.len());
+						libc::_exit(0)
+					},
+				}
+			});
+		}
+		let mut intermediate = command.spawn().map_err(spawn_error)?;
+		drop(writer);
+		// The intermediate exits right after its fork; reap it so it leaves no
+		// zombie.
+		intermediate.wait().map_err(spawn_error)?;
+		let mut pid = [0; size_of::<libc::pid_t>()];
+		reader.read_exact(&mut pid).map_err(spawn_error)?;
+		Ok(libc::pid_t::from_ne_bytes(pid).cast_unsigned())
+	}
+}
+
 #[cfg(unix)]
 fn set_nonblocking(fd: i32) -> io::Result<()> {
 	// SAFETY: fcntl on a caller-owned fd with scalar arguments.
@@ -204,9 +313,26 @@ pub struct RawExit {
 #[napi(ts_return_type = "Promise<RawExit>")]
 pub fn reap_child(env: &Env, pid: i32) -> Result<PromiseRaw<'_, RawExit>> {
 	task::future(env, "rawproc.reap_child", async move {
-		tokio::task::spawn_blocking(move || wait_child(pid))
-			.await
-			.map_err(|error| Error::from_reason(format!("reapChild task failed: {error}")))?
+		// Dedicated thread so long-lived child waiters never consume Tokio's
+		// bounded blocking pool.
+		let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+		let spawned = std::thread::Builder::new()
+			.name("pi-reap".into())
+			.stack_size(256 * 1024)
+			.spawn(move || {
+				let _ = done_tx.send(wait_child(pid));
+			});
+		let waited = match spawned {
+			Ok(_) => done_rx
+				.await
+				.map_err(|error| Error::from_reason(format!("reapChild task failed: {error}")))?,
+			// Giving up would leave the child a zombie once it exits; the shared
+			// pool can still queue the wait.
+			Err(_) => tokio::task::spawn_blocking(move || wait_child(pid))
+				.await
+				.map_err(|error| Error::from_reason(format!("reapChild task failed: {error}")))?,
+		};
+		waited
 			.map_err(|error| Error::new(Status::GenericFailure, format!("reapChild {pid}: {error}")))
 	})
 }
@@ -366,8 +492,13 @@ impl FdIo {
 		// SAFETY: the caller hands over ownership of `raw`.
 		let owned = unsafe { OwnedFd::from_raw_fd(raw) };
 		set_nonblocking(raw)?;
-		napi::bindgen_prelude::within_runtime_if_available(|| tokio::io::unix::AsyncFd::new(owned))
-			.map(Self)
+		napi::bindgen_prelude::within_runtime_if_available(|| {
+			// SAFETY: the `OwnedFd` keeps its descriptor open and unchanged for
+			// the `AsyncFd`'s lifetime.
+			unsafe { tokio::io::unix::AsyncFd::register(owned) }
+		})
+		.map(Self)
+		.map_err(io::Error::from)
 	}
 
 	async fn read(&self, buf: &mut [u8]) -> io::Result<usize> {

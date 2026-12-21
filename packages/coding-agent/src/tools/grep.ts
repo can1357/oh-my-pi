@@ -1,4 +1,5 @@
-import type { GrepToolDetails } from "@oh-my-pi/pi-tui/tools/grep";
+import type { GrepToolDetails } from "./details/grep";
+import { earlierCalls, OBSERVED_BY } from "./earlier-calls";
 import { mkdtemp, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import * as path from "node:path";
@@ -26,12 +27,7 @@ import { sessionResolveContext } from "../internal-urls/context";
 import { InternalUrlRouter } from "../internal-urls/router";
 import { InternalUrlFilesystem } from "../internal-urls/url-filesystem";
 import grepDescription from "../prompts/tools/grep.md" with { type: "text" };
-import {
-	DEFAULT_MAX_BYTES,
-	DEFAULT_MAX_COLUMN,
-	type TruncationResult,
-	truncateHead,
-} from "@oh-my-pi/pi-tui/tools/streaming-output";
+import { DEFAULT_MAX_BYTES, DEFAULT_MAX_COLUMN, type TruncationResult, truncateHead } from "./streaming-output";
 import { sessionDelegationBias } from "../task/prompt-policy";
 import { isScoutSpawnable } from "../task/spawn-policy";
 import { resolveFileDisplayMode } from "../utils/file-display-mode";
@@ -39,39 +35,32 @@ import type { ToolSession } from ".";
 import { resolveToolTier } from "./approval";
 import { materializeReadUrlToFile, parseReadUrlTarget } from "./fetch";
 import { createFileRecorder, formatResultPath, resultSnapshotPath } from "./file-recorder";
-import { type FileMatchSection, formatFileMatches } from "@oh-my-pi/pi-tui/tools/grouped-file-output";
-import { formatMatchLine } from "@oh-my-pi/pi-tui/tools/match-line-format";
-import { isFindEnabled } from "./jfind";
+import { type FileMatchSection, formatFileMatches } from "./grouped-file-output";
+import { formatMatchLine } from "./match-line-format";
+import { findHintVisible } from "./jfind";
 import {
 	expandDelimitedPathEntries,
 	formatPathRelativeToCwd,
 	hasGlobPathChars,
 	isLineInRanges,
-	normalizePathLikeInput,
 	parseSearchPath,
 	probeLiteralPathExists,
-	probeLiteralPathExistsSync,
 	relativeSearchResultPath,
 	resolveReadPath,
 	resolveSearchResultPath,
 	resolveToolSearchScope,
-	resolveToCwd,
 	searchPathTier,
 	splitPathAndSelPreferringLiteral,
-	splitPathAndSelPreferringLiteralSync,
 } from "./path-utils";
 import { RACY_STAMP_WINDOW_MS } from "./racy-stamp";
-import {
-	APPROVAL_ROOT_DELIMITERS,
-	approvalRootCandidates,
-	searchApprovalCacheTargets,
-} from "./search-approval-targets";
-import { type LineRange, parseLineRanges, selectorLineRanges } from "@oh-my-pi/pi-tui/tools/line-ranges";
-import { isReadableUrlPath, splitPathAndSel } from "@oh-my-pi/pi-tui/tools/read";
-import { toPathList } from "@oh-my-pi/pi-tui/render/render-utils";
+import { searchApprovalDetails } from "./search-approval-targets";
+import { exclusionAwareApprovalCacheTargets, exclusionsForRoot, isExclusionEntry } from "./search-exclusions";
+import { type LineRange, parseLineRanges, selectorLineRanges } from "./line-ranges";
+import { isReadableUrlPath, splitPathAndSel } from "./details/read";
+import { toPathList } from "../utils/render-utils";
 import { isRawSelector } from "./read-selector";
-import { formatCodeFrameLine } from "@oh-my-pi/pi-tui/render/render-utils";
-import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
+import { formatCodeFrameLine } from "../utils/render-utils";
+import { ToolError } from "./tool-errors";
 import { toolResult } from "./tool-result";
 
 import { cfgGrepContextAfter, cfgGrepContextBefore } from "./settings";
@@ -246,7 +235,7 @@ async function parsePathSpecs(rawEntries: readonly string[], cwd: string): Promi
 			});
 			continue;
 		}
-		let clean = literalFilesystemMatch ? resolveReadPath(entry, cwd) : entry;
+		let clean = literalFilesystemMatch ? await resolveReadPath(entry, cwd) : entry;
 		let ranges: [LineRange, ...LineRange[]] | undefined;
 		if (!literalFilesystemMatch && split.sel) {
 			const parsed = parseLineRanges(split.sel);
@@ -320,7 +309,7 @@ async function resolveArchiveSearchPaths(
 		const member = candidates.find(c => c.subPath !== "" && c.archivePath !== entry);
 		if (!member) continue;
 
-		const archiveAbs = resolveReadPath(member.archivePath, cwd);
+		const archiveAbs = await resolveReadPath(member.archivePath, cwd);
 		let archive = archiveCache.get(archiveAbs);
 		if (!archive) {
 			try {
@@ -471,72 +460,6 @@ function formatCappedFiles(paths: readonly string[]): string {
 	return rest > 0 ? `${shown} and ${rest} more ${rest === 1 ? "file" : "files"}` : shown;
 }
 
-/**
- * Whether a path entry is a `!glob` exclusion rather than a path to search: it
- * starts with `!` and is confirmed missing on disk once a `:selector` is split
- * off the way `read` splits it, so `!notes.txt:1-2` still reads a real
- * `!notes.txt`, and a dangling `!link` or an inconclusive probe stays a path
- * whose error the search reports. Approval and execution both classify entries
- * through this.
- */
-function isExclusionEntry(entry: string, cwd: string): boolean {
-	if (!entry.startsWith("!")) return false;
-	return probeLiteralPathExistsSync(splitPathAndSelPreferringLiteralSync(entry, cwd).path, cwd) === "missing";
-}
-
-/** One exclusion with Windows separators and trailing separators normalized away. */
-function normalizeExclusion(pattern: string): string {
-	return pattern.trim().replace(/\\/g, "/").replace(/\/+$/, "");
-}
-
-/**
- * Where an anchored exclusion points: one with a `/` that does not start with
- * `**`, resolved against cwd like any tool path. `undefined` for a pattern that
- * matches at any depth, `null` for one that resolves to no filesystem path.
- */
-function anchoredExclusionPath(pattern: string, cwd: string): string | null | undefined {
-	if (!pattern.includes("/") || pattern.startsWith("**")) return undefined;
-	try {
-		return resolveToCwd(pattern, cwd);
-	} catch {
-		return null;
-	}
-}
-
-/** `target` relative to `root` with `/` separators, or `undefined` unless it lies strictly inside `root`. */
-function relativeInside(root: string, target: string): string | undefined {
-	const relative = path.relative(root, target);
-	// Across Windows drives `path.relative` returns an absolute path.
-	if (relative === "" || path.isAbsolute(relative)) return undefined;
-	const posix = relative.split(path.sep).join("/");
-	return posix === ".." || posix.startsWith("../") ? undefined : posix;
-}
-
-/**
- * Rebase `!glob` exclusions, written relative to cwd, onto one search root for
- * native grep, which matches them against root-relative paths. A pattern with
- * no `/` (or starting with `**`) matches at any depth and passes through; any
- * other is anchored to the root with a leading `/` (`!./gen` must not drop
- * `sub/gen`); one naming a place outside this root has nothing to exclude there.
- */
-function exclusionsForRoot(patterns: readonly string[], cwd: string, root: string): string[] | undefined {
-	const rebased: string[] = [];
-	const internalRoot = InternalUrlRouter.instance().canHandle(root);
-	for (const raw of patterns) {
-		const pattern = normalizeExclusion(raw);
-		if (!pattern) continue;
-		const target = anchoredExclusionPath(pattern, cwd);
-		if (target === undefined) {
-			rebased.push(pattern);
-			continue;
-		}
-		if (internalRoot || target === null) continue;
-		const relative = relativeInside(root, target);
-		if (relative !== undefined) rebased.push(`/${relative}`);
-	}
-	return rebased.length > 0 ? rebased : undefined;
-}
-
 type SearchParams = typeof searchSchema.infer;
 
 /**
@@ -567,67 +490,37 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 	 * file shares that file's read grant. Roots are split the way `execute` splits
 	 * them (`splitPathAndSel` peels a line-range selector, `parseSearchPath` finds
 	 * the walkable base of a glob) and each costs a single stat; see
-	 * {@link searchApprovalCacheTargets}.
+	 * {@link exclusionAwareApprovalCacheTargets}.
 	 */
 	readonly approvalCacheTargets = (args: unknown): readonly string[] | undefined => {
 		const a = args as { path?: string | string[]; paths?: string | string[] } | null | undefined;
-		const cwd = this.session.cwd;
-		const splitBase = (entry: string) => parseSearchPath(splitPathAndSel(entry).path).basePath;
-		const roots = toPathList(a?.path ?? a?.paths);
-		const exclusionParts = (list: string) =>
-			approvalRootCandidates(list)
-				.slice(1)
-				.filter(part => isExclusionEntry(part, cwd));
-		// `!glob` exclusions search nothing and key nothing. A whole list holding one keys itself only when
-		// it is a real path (execution then searches it literally); its other parts key as usual.
-		const skipCandidate = (candidate: string, wholeList: boolean) =>
-			wholeList
-				? exclusionParts(candidate).length > 0 &&
-					probeLiteralPathExistsSync(splitPathAndSelPreferringLiteralSync(candidate, cwd).path, cwd) === "missing"
-				: isExclusionEntry(candidate, cwd);
-		// Execution searches cwd when every entry it splits out is an exclusion, and how it splits a list
-		// depends on its own parser (braces, empty fields, which parts resolve). Rather than re-derive that,
-		// any exclusion in a list keys cwd too: over-keying only adds a prompt, under-keying auto-allows a
-		// recursive cwd read.
-		const hasExclusion = roots.some(root => {
-			const list = normalizePathLikeInput(root);
-			return (
-				isExclusionEntry(list, cwd) ||
-				list.split(APPROVAL_ROOT_DELIMITERS).some(part => part.length > 0 && isExclusionEntry(part, cwd))
-			);
-		});
-		return searchApprovalCacheTargets(
-			hasExclusion ? [...roots, "."] : roots,
-			cwd,
-			splitBase,
-			undefined,
-			skipCandidate,
+		return exclusionAwareApprovalCacheTargets(
+			toPathList(a?.path ?? a?.paths),
+			this.session.cwd,
+			entry => parseSearchPath(splitPathAndSel(entry).path).basePath,
 		);
+	};
+	readonly formatApprovalDetails = (args: unknown): string[] => {
+		const a = args as { pattern?: unknown; path?: string | string[]; paths?: string | string[] } | null | undefined;
+		return searchApprovalDetails(this.session.cwd, toPathList(a?.path ?? a?.paths), {
+			label: "Pattern",
+			value: a?.pattern,
+		});
 	};
 	readonly label = "Grep";
 	readonly loadMode = "discoverable";
 	readonly summary = "Search file contents by regex";
 	get description(): string {
-		const displayMode = resolveFileDisplayMode(this.session);
-		const isHlMode = displayMode.hashLines;
-		const isLineNumberMode = !displayMode.hashLines && displayMode.lineNumbers;
-		const hasFind = this.session.isToolActive?.("find") ?? isFindEnabled(this.session);
+		const hasFind = findHintVisible(this.session);
 		const eagerDelegation = sessionDelegationBias(this.session) === "eager";
 		const scoutAvailable = isScoutSpawnable(
 			cfgTaskDisabledAgents.get(this.session.settings),
 			this.session.getSessionSpawns?.() ?? "*",
 		);
 		// Every render input is a boolean; pack them so repeat reads skip the template render.
-		const key =
-			(isHlMode ? 1 : 0) |
-			(isLineNumberMode ? 2 : 0) |
-			(hasFind ? 4 : 0) |
-			(eagerDelegation ? 8 : 0) |
-			(scoutAvailable ? 16 : 0);
+		const key = (hasFind ? 1 : 0) | (eagerDelegation ? 2 : 0) | (scoutAvailable ? 4 : 0);
 		if (key !== this.#descriptionKey) {
 			this.#description = prompt.render(grepDescription, {
-				IS_HL_MODE: isHlMode,
-				IS_LINE_NUMBER_MODE: isLineNumberMode,
 				hasFind,
 				eagerDelegation,
 				scoutAvailable,
@@ -662,8 +555,10 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 		params: SearchParams,
 		signal?: AbortSignal,
 		_onUpdate?: AgentToolUpdateCallback<GrepToolDetails>,
-		_toolContext?: AgentToolContext,
+		toolContext?: AgentToolContext,
 	): Promise<AgentToolResult<GrepToolDetails>> {
+		const earlier = earlierCalls(toolContext, signal, OBSERVED_BY.read);
+		if (earlier) await earlier;
 		const { pattern, path: rawPath, case: caseSensitive, gitignore, skip } = params;
 
 		return untilAborted(signal, async () => {
@@ -777,7 +672,7 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 						// Non-archive entry; ensure the cleaned path resolves to a regular file.
 						const absKey = router.canHandle(resolved)
 							? resolved
-							: path.resolve(resolveReadPath(resolved, this.session.cwd));
+							: path.resolve(await resolveReadPath(resolved, this.session.cwd));
 						const stats = await urlFilesystem.stat(absKey).catch(() => null);
 						if (!stats) {
 							throw new ToolError(`Path not found for line-range selector: ${spec.original}`);

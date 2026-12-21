@@ -1,89 +1,80 @@
-import { afterEach, beforeAll, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
-import * as os from "node:os";
 import * as path from "node:path";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { snapshotMcpRuntime } from "@oh-my-pi/pi-coding-agent/extensibility/inventory/mcp-runtime";
 import { MCPManager } from "@oh-my-pi/pi-coding-agent/mcp/manager";
-import type { MCPStdioServerConfig } from "@oh-my-pi/pi-coding-agent/mcp/types";
-import { ExtensionDashboard } from "@oh-my-pi/pi-tui/overlays/extensions/extension-dashboard";
-import { snapshotMcpRuntime } from "@oh-my-pi/pi-tui/overlays/extensions/mcp-runtime";
 import { createExtensionDashboardRuntime } from "@oh-my-pi/pi-coding-agent/modes/components/extensions/dashboard-runtime";
-import { initTheme } from "@oh-my-pi/pi-tui/theme";
-import { removeSyncWithRetries } from "@oh-my-pi/pi-utils";
+import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
+import { TempDir } from "@oh-my-pi/pi-utils";
+import { ExtensionDashboardModel } from "../src/ui/overlays/panels/extensions-dashboard-model";
 import { PROMPT_NAME, RESOURCE_NAME, RESOURCE_URI, TOOL_NAME } from "./fixtures/delayed-catalog-mcp";
 
 const FIXTURE_PATH = path.join(import.meta.dir, "fixtures", "delayed-catalog-mcp.ts");
 const SERVER = "catalog";
 
-beforeAll(async () => {
-	await initTheme(false);
-});
-
-function waitUntil(predicate: () => boolean, label: string, timeoutMs = 8_000): Promise<void> {
-	const { promise, resolve, reject } = Promise.withResolvers<void>();
-	const start = Date.now();
-	const tick = () => {
-		if (predicate()) {
-			resolve();
-			return;
-		}
-		if (Date.now() - start > timeoutMs) {
-			reject(new Error(`timed out waiting for ${label}`));
-			return;
-		}
-		setTimeout(tick, 15);
-	};
-	tick();
-	return promise;
+// The subprocess fixture runs on its own real clock.
+async function waitUntil(predicate: () => boolean, label: string): Promise<void> {
+	const deadline = Date.now() + 8_000;
+	while (!predicate()) {
+		if (Date.now() > deadline) throw new Error(`timed out waiting for ${label}`);
+		await Bun.sleep(15);
+	}
 }
 
 describe("MCP catalog-change after connect", () => {
+	let tmp: TempDir;
 	let workDir = "";
 	let gate = "";
 	let manager: MCPManager;
-
-	function fixtureConfig(): MCPStdioServerConfig {
-		return {
-			type: "stdio",
-			command: process.execPath,
-			args: [FIXTURE_PATH],
-			env: { DELAY_CATALOG_UNTIL: gate },
-		};
-	}
+	let lifecycle: string[];
+	let catalogs: Array<{ kind: string; name: string }>;
+	const connectedCount = () => lifecycle.filter(type => type === "connected").length;
+	const connectFixture = () =>
+		manager.connectServers(
+			{
+				[SERVER]: {
+					type: "stdio",
+					command: process.execPath,
+					args: [FIXTURE_PATH],
+					env: { DELAY_CATALOG_UNTIL: gate },
+				},
+			},
+			{},
+		);
 
 	beforeEach(() => {
 		resetSettingsForTest();
-		workDir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-mcp-catalog-"));
-		gate = path.join(workDir, "release-catalog");
+		tmp = TempDir.createSync("omp-mcp-catalog-");
+		workDir = tmp.path();
+		gate = tmp.join("release-catalog");
 		manager = new MCPManager(workDir);
+		lifecycle = [];
+		catalogs = [];
+		manager.addConnectionStatusListener(event => lifecycle.push(event.type));
+		manager.addCatalogChangeListener(event => catalogs.push({ kind: event.kind, name: event.serverName }));
 	});
 
 	afterEach(async () => {
 		resetSettingsForTest();
 		await manager.disconnectAll();
-		removeSyncWithRetries(workDir);
+		tmp.removeSync();
 	});
 
 	it("emits catalog change after delayed resources and prompts, not as another connected", async () => {
-		const lifecycle: string[] = [];
-		const catalogs: Array<{ kind: string; name: string }> = [];
-		manager.addConnectionStatusListener(event => {
-			lifecycle.push(event.type);
-		});
-		manager.addCatalogChangeListener(event => {
-			catalogs.push({ kind: event.kind, name: event.serverName });
-		});
-
-		const connect = manager.connectServers({ [SERVER]: fixtureConfig() }, {});
+		const connect = connectFixture();
 		await waitUntil(() => lifecycle.includes("connected"), "connected");
 		await connect;
 
 		expect(manager.getConnectionStatus(SERVER)).toBe("connected");
-		expect(manager.getConnection(SERVER)?.tools?.some(tool => tool.name === TOOL_NAME)).toBe(true);
-		expect(manager.getConnection(SERVER)?.resources).toBeUndefined();
-		expect(manager.getConnection(SERVER)?.prompts).toBeUndefined();
-		expect(catalogs).toEqual([]);
-		expect(lifecycle.filter(type => type === "connected")).toHaveLength(1);
+		const connection = manager.getConnection(SERVER);
+		expect(connection?.tools?.some(tool => tool.name === TOOL_NAME)).toBe(true);
+		expect([connection?.resources, connection?.prompts, catalogs, connectedCount()]).toEqual([
+			undefined,
+			undefined,
+			[],
+			1,
+		]);
 
 		fs.writeFileSync(gate, "go");
 		await waitUntil(() => catalogs.length >= 2, "both catalog kinds");
@@ -96,7 +87,7 @@ describe("MCP catalog-change after connect", () => {
 		);
 		expect(manager.getServerResources(SERVER)?.resources.map(item => item.uri)).toEqual([RESOURCE_URI]);
 		expect(manager.getServerPrompts(SERVER)?.map(item => item.name)).toEqual([PROMPT_NAME]);
-		expect(lifecycle.filter(type => type === "connected")).toHaveLength(1);
+		expect(connectedCount()).toBe(1);
 
 		const snap = snapshotMcpRuntime(
 			{
@@ -113,60 +104,47 @@ describe("MCP catalog-change after connect", () => {
 
 	it("repaints after reconnect catalogs finish, then stops after dashboard dispose", async () => {
 		const settings = await Settings.init({ inMemory: true, cwd: workDir });
-		const dashboard = await ExtensionDashboard.create({
+		const dashboard = await ExtensionDashboardModel.create({
 			runtime: createExtensionDashboardRuntime({ cwd: workDir, settings, mcpManager: manager }),
+			terminal: { theme: currentTheme, size: () => ({ columns: 120, rows: 40 }) },
 		});
-		let paints = 0;
-		dashboard.onRequestRender = () => {
-			paints += 1;
-		};
+		// Every repaint the dashboard asks for bumps its revision.
+		const start = dashboard.rev.peek();
+		const paints = () => dashboard.rev.peek() - start;
 
-		const lifecycle: string[] = [];
-		const catalogs: Array<{ kind: string }> = [];
-		manager.addConnectionStatusListener(event => {
-			lifecycle.push(event.type);
-		});
-		manager.addCatalogChangeListener(event => {
-			catalogs.push({ kind: event.kind });
-		});
-
-		await manager.connectServers({ [SERVER]: fixtureConfig() }, {});
+		await connectFixture();
 		await waitUntil(() => lifecycle.includes("connected"), "initial connected");
-		const paintsAtConnected = paints;
+		const paintsAtConnected = paints();
 		expect(paintsAtConnected).toBeGreaterThan(0);
 		expect(manager.getConnection(SERVER)?.resources).toBeUndefined();
 
 		fs.writeFileSync(gate, "go");
 		await waitUntil(() => catalogs.length >= 2, "initial catalogs");
-		expect(paints).toBeGreaterThan(paintsAtConnected);
+		expect(paints()).toBeGreaterThan(paintsAtConnected);
 		expect(manager.getServerResources(SERVER)?.resources[0]?.uri).toBe(RESOURCE_URI);
 
 		fs.unlinkSync(gate);
-		const paintsBeforeReconnect = paints;
-		const connectedBefore = lifecycle.filter(type => type === "connected").length;
+		const paintsBeforeReconnect = paints();
+		const connectedBefore = connectedCount();
 		// A manual reconnect restarts the server, so its catalogs are listed anew
 		// rather than served from what the host remembers.
 		void manager.reconnectServer(SERVER, { manual: true });
-		await waitUntil(
-			() => lifecycle.filter(type => type === "connected").length > connectedBefore,
-			"reconnect connected",
-		);
+		await waitUntil(() => connectedCount() > connectedBefore, "reconnect connected");
 		expect(lifecycle).toContain("connecting");
 		expect(manager.getConnection(SERVER)?.resources).toBeUndefined();
 		expect(manager.getConnection(SERVER)?.prompts).toBeUndefined();
 		const catalogsBeforeRelease = catalogs.length;
-		expect(paints).toBeGreaterThan(paintsBeforeReconnect);
+		expect(paints()).toBeGreaterThan(paintsBeforeReconnect);
 
 		fs.writeFileSync(gate, "go");
 		await waitUntil(() => catalogs.length >= catalogsBeforeRelease + 2, "reconnect catalogs");
 		expect(manager.getServerPrompts(SERVER)?.[0]?.name).toBe(PROMPT_NAME);
-		const paintsAfterReconnectCatalogs = paints;
+		const paintsAfterReconnectCatalogs = paints();
 		expect(paintsAfterReconnectCatalogs).toBeGreaterThan(paintsBeforeReconnect);
 
 		dashboard.dispose();
-		const paintsAtDispose = paints;
+		const paintsAtDispose = paints();
 		await manager.refreshServerResources(SERVER);
-		await Bun.sleep(50);
-		expect(paints).toBe(paintsAtDispose);
+		expect(paints()).toBe(paintsAtDispose);
 	}, 20_000);
 });

@@ -3,8 +3,9 @@ import { buildParams } from "@oh-my-pi/pi-ai/providers/openai-responses";
 import type { Context, Model } from "@oh-my-pi/pi-ai/types";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { userContext } from "./helpers/uai9";
 
-const context: Context = { messages: [{ role: "user", content: "hello", timestamp: 0 }] };
+const context: Context = userContext("hello");
 
 function bundled(id: string): Model<"openai-responses"> {
 	const model = getBundledModel<"openai-responses">("abliteration", id);

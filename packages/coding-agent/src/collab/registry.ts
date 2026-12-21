@@ -81,6 +81,8 @@ export interface CollabHostSnapshot {
 	relayConnected: boolean;
 	/** Whether a host-side question is waiting for an answer a writable guest could give. */
 	inputRequired: boolean;
+	/** Most urgent pending request (approval, ask, then dialog); null for none, absent if unknown. */
+	inputKind?: CollabInputKind | null;
 	/**
 	 * Whether the session is running a turn: streaming a response or executing
 	 * tools. A poller watching this fall from `true` to `false` sees the host
@@ -219,6 +221,7 @@ const SnapshotShape = type({
 	participants: "number",
 	relayConnected: "boolean",
 	inputRequired: "boolean",
+	"inputKind?": "string | null",
 	// `busy` was added after the protocol version shipped, and the version is a
 	// hard gate on both sides: bumping it would make every host invisible to a
 	// differently versioned lister on the same machine. So an older host's
@@ -228,10 +231,18 @@ const SnapshotShape = type({
 	access: Access,
 });
 
+/** What a pending mirrored request asks of a writer, most urgent first: a permission, a question, any other dialog. */
+export type CollabInputKind = "approval" | "ask" | "dialog";
+
 function parseSnapshot(raw: unknown): CollabHostSnapshot | null {
 	const snapshot = SnapshotShape(raw);
 	if (snapshot instanceof type.errors) return null;
-	return { ...snapshot, busy: snapshot.busy ?? null };
+	const { inputKind, ...fields } = snapshot;
+	const host: CollabHostSnapshot = Object.assign(fields, { busy: fields.busy ?? null });
+	if (inputKind === "approval" || inputKind === "ask" || inputKind === "dialog" || inputKind === null) {
+		host.inputKind = inputKind;
+	}
+	return host;
 }
 
 function boundField(value: string): string {

@@ -9,28 +9,13 @@
  * dropped once the last local listener unsubscribes; events arrive
  * asynchronously after the main-side change.
  */
-import type { IrcDeliveryReceipt, IrcMessage } from "@oh-my-pi/pi-tui/tools/irc";
 import { logger } from "@oh-my-pi/pi-utils";
-import type { AgentAwaitsApi, AwaitHoldOptions, AwaitWaiter } from "../../registry/agent-awaits";
-import type {
-	AdoptOptions,
-	AgentLifecycleApi,
-	AgentReleaseOptions,
-	PersistedSubagentReviverFactory,
-} from "../../registry/agent-lifecycle";
-import type {
-	AgentHistorySummary,
-	AgentRef,
-	AgentRefExpectation,
-	AgentRegistryApi,
-	AgentStatus,
-	RegisterInput,
-	RegistryEvent,
-	RegistryListener,
-} from "../../registry/agent-registry";
-import type { IrcBusApi, IrcWaitFilter, UnansweredSend } from "../../irc/bus";
+import type { AgentAwaitsApi } from "../../registry/agent-awaits";
+import type { AgentLifecycleApi, PersistedSubagentReviverFactory } from "../../registry/agent-lifecycle";
+import type { AgentRegistryApi, RegistryEvent, RegistryListener } from "../../registry/agent-registry";
+import type { IrcBusApi } from "../../irc/bus";
 import type { AgentSessionHandle } from "../../session/agent-session-handle";
-import type { RemoteObject } from "../rpc";
+import { type RemoteObject, remoteClass } from "../rpc";
 import type { AgentLifecycleProtocol, AgentRegistryProtocol, IrcBusProtocol } from "./agents-protocol";
 
 /** Local listeners fed by one lazily opened remote subscription. */
@@ -69,29 +54,20 @@ class ForwardedListeners<A extends unknown[]> {
 }
 
 /** Worker proxy of main's agent awaits table. */
-export class RemoteAgentAwaits implements AgentAwaitsApi {
-	readonly #remote: RemoteObject<AgentRegistryProtocol>;
+export class RemoteAgentAwaits
+	extends remoteClass<AgentRegistryProtocol>()({
+		hold: ["callSync", "awaitsHold"],
+		blocksOn: ["callSync", "awaitsBlocksOn"],
+		blockedVia: ["callSync", "awaitsBlockedVia"],
+		waitersOn: ["callSync", "awaitsWaitersOn"],
+	})
+	implements AgentAwaitsApi
+{
 	readonly #listeners: ForwardedListeners<[]>;
 
 	constructor(remote: RemoteObject<AgentRegistryProtocol>) {
-		this.#remote = remote;
+		super(remote);
 		this.#listeners = new ForwardedListeners("agent-awaits", forward => remote.callSync("awaitsSubscribe", forward));
-	}
-
-	hold(waiter: string, awaited: readonly string[], options: AwaitHoldOptions): () => void {
-		return this.#remote.callSync("awaitsHold", waiter, awaited, options);
-	}
-
-	blocksOn(agent: string, target: string, sentAt: number): boolean {
-		return this.#remote.callSync("awaitsBlocksOn", agent, target, sentAt);
-	}
-
-	blockedVia(agent: string, target: string, sentAt: number): readonly string[] | undefined {
-		return this.#remote.callSync("awaitsBlockedVia", agent, target, sentAt);
-	}
-
-	waitersOn(target: string): AwaitWaiter[] {
-		return this.#remote.callSync("awaitsWaitersOn", target);
 	}
 
 	onChange(listener: () => void): () => void {
@@ -100,80 +76,38 @@ export class RemoteAgentAwaits implements AgentAwaitsApi {
 }
 
 /** Worker proxy of main's {@link AgentRegistryApi}. */
-export class RemoteAgentRegistry implements AgentRegistryApi {
+export class RemoteAgentRegistry
+	extends remoteClass<AgentRegistryProtocol>()({
+		register: "callSync",
+		registerIfAvailable: "callSync",
+		reopen: "callSync",
+		reserveLaunch: "callSync",
+		releaseLaunch: "callSync",
+		setHistory: "callSync",
+		adoptProjectPaths: "callSync",
+		setStatus: "callSync",
+		markResultAccepted: "callSync",
+		staleAcceptedRuns: "callSync",
+		setActivity: "notify",
+		attachSession: "callSync",
+		detachSession: "callSync",
+		unregister: "callSync",
+		get: "callSync",
+		list: "callSync",
+		listVisibleTo: "callSync",
+		isRunning: "callSync",
+	})
+	implements AgentRegistryApi
+{
 	readonly awaits: AgentAwaitsApi;
 	readonly #remote: RemoteObject<AgentRegistryProtocol>;
 	readonly #listeners: ForwardedListeners<[RegistryEvent]>;
 
 	constructor(remote: RemoteObject<AgentRegistryProtocol>) {
+		super(remote);
 		this.#remote = remote;
 		this.awaits = new RemoteAgentAwaits(remote);
 		this.#listeners = new ForwardedListeners("agent-registry", forward => remote.callSync("subscribe", forward));
-	}
-
-	register(input: RegisterInput): AgentRef {
-		return this.#remote.callSync("register", input);
-	}
-
-	registerIfAvailable(input: RegisterInput, expected: AgentRef | null): AgentRef | undefined {
-		return this.#remote.callSync("registerIfAvailable", input, expected);
-	}
-
-	reopen(id: string, expected: AgentRef): AgentRef | undefined {
-		return this.#remote.callSync("reopen", id, expected);
-	}
-
-	setHistory(id: string, history: AgentHistorySummary, expectedSessionFile?: string): boolean {
-		return this.#remote.callSync("setHistory", id, history, expectedSessionFile);
-	}
-
-	setStatus(id: string, status: AgentStatus, expected?: AgentRefExpectation): boolean {
-		return this.#remote.callSync("setStatus", id, status, expected);
-	}
-
-	markResultAccepted(id: string, expected?: AgentRefExpectation, responseAt?: number): boolean {
-		return this.#remote.callSync("markResultAccepted", id, expected, responseAt);
-	}
-
-	staleAcceptedRuns(): AgentRef[] {
-		return this.#remote.callSync("staleAcceptedRuns");
-	}
-
-	setActivity(id: string, activity: string): void {
-		this.#remote.notify("setActivity", id, activity);
-	}
-
-	attachSession(
-		id: string,
-		session: AgentSessionHandle,
-		sessionFile?: string | null,
-		expected?: AgentRefExpectation,
-	): boolean {
-		return this.#remote.callSync("attachSession", id, session, sessionFile, expected);
-	}
-
-	detachSession(id: string, expected?: AgentRefExpectation): boolean {
-		return this.#remote.callSync("detachSession", id, expected);
-	}
-
-	unregister(id: string, expected?: AgentRefExpectation): boolean {
-		return this.#remote.callSync("unregister", id, expected);
-	}
-
-	get(id: string): AgentRef | undefined {
-		return this.#remote.callSync("get", id);
-	}
-
-	list(): AgentRef[] {
-		return this.#remote.callSync("list");
-	}
-
-	listVisibleTo(id: string): AgentRef[] {
-		return this.#remote.callSync("listVisibleTo", id);
-	}
-
-	isRunning(ref: AgentRef): boolean {
-		return this.#remote.callSync("isRunning", ref);
 	}
 
 	/** Subscribes on the session's own thread view and reports each transition to main in order. */
@@ -189,10 +123,22 @@ export class RemoteAgentRegistry implements AgentRegistryApi {
 }
 
 /** Worker proxy of main's {@link AgentLifecycleApi}; the reviver factory and teardown are main-only. */
-export class RemoteAgentLifecycle implements AgentLifecycleApi {
+export class RemoteAgentLifecycle
+	extends remoteClass<AgentLifecycleProtocol>()({
+		adopt: "notify",
+		has: "callSync",
+		reclaimDeadCorpse: "call",
+		isParking: "callSync",
+		park: "call",
+		ensureLive: "call",
+		release: "call",
+	})
+	implements AgentLifecycleApi
+{
 	readonly #remote: RemoteObject<AgentLifecycleProtocol>;
 
 	constructor(remote: RemoteObject<AgentLifecycleProtocol>) {
+		super(remote);
 		this.#remote = remote;
 	}
 
@@ -200,37 +146,9 @@ export class RemoteAgentLifecycle implements AgentLifecycleApi {
 		throw new Error("The persisted subagent reviver factory is owned by the main thread");
 	}
 
-	adopt(id: string, opts: AdoptOptions, expected?: AgentRefExpectation): void {
-		this.#remote.notify("adopt", id, opts, expected);
-	}
-
-	has(id: string, expected?: AgentRefExpectation): boolean {
-		return this.#remote.callSync("has", id, expected);
-	}
-
-	reclaimDeadCorpse(id: string, expected: AgentRef): Promise<boolean> {
-		return this.#remote.call("reclaimDeadCorpse", id, expected);
-	}
-
 	/** Identity across the link: only main's registry (this worker's proxy of it) is managed. */
 	manages(registry: AgentRegistryApi): boolean {
 		return registry instanceof RemoteAgentRegistry && this.#remote.callSync("manages", registry);
-	}
-
-	isParking(id: string, expected?: AgentRefExpectation): boolean {
-		return this.#remote.callSync("isParking", id, expected);
-	}
-
-	park(id: string): Promise<void> {
-		return this.#remote.call("park", id);
-	}
-
-	ensureLive(id: string): Promise<AgentSessionHandle> {
-		return this.#remote.call("ensureLive", id);
-	}
-
-	release(id: string, expected?: AgentRefExpectation, options?: AgentReleaseOptions): Promise<boolean> {
-		return this.#remote.call("release", id, expected, options);
 	}
 
 	dispose(_deadlineAt?: number): Promise<void> {
@@ -239,52 +157,19 @@ export class RemoteAgentLifecycle implements AgentLifecycleApi {
 }
 
 /** Worker proxy of main's {@link IrcBusApi}. */
-export class RemoteIrcBus implements IrcBusApi {
-	readonly #remote: RemoteObject<IrcBusProtocol>;
-
-	constructor(remote: RemoteObject<IrcBusProtocol>) {
-		this.#remote = remote;
-	}
-
-	send(msg: Omit<IrcMessage, "id" | "ts">): Promise<IrcDeliveryReceipt> {
-		return this.#remote.call("send", msg);
-	}
-
-	sentSince(from: string, to: string, sinceTs: number): boolean {
-		return this.#remote.callSync("sentSince", from, to, sinceTs);
-	}
-
-	unansweredSends(from: string, sinceTs: number): UnansweredSend[] {
-		return this.#remote.callSync("unansweredSends", from, sinceTs);
-	}
-
-	lastMessageAt(from: string, to: string): number | undefined {
-		return this.#remote.callSync("lastMessageAt", from, to);
-	}
-
-	wait(
-		agentId: string,
-		filter: IrcWaitFilter,
-		timeoutMs: number,
-		signal?: AbortSignal,
-		options?: { drainPending?: boolean },
-	): Promise<IrcMessage | null> {
-		return this.#remote.call("wait", agentId, filter, timeoutMs, signal, options);
-	}
-
-	take(agentId: string, from?: string): IrcMessage | undefined {
-		return this.#remote.callSync("take", agentId, from);
-	}
-
-	park(msg: Omit<IrcMessage, "id" | "ts">): IrcMessage {
-		return this.#remote.callSync("park", msg);
-	}
-
-	unreadCount(agentId: string): number {
-		return this.#remote.callSync("unreadCount", agentId);
-	}
-
-	recordReply(from: string, to: string): void {
-		this.#remote.notify("recordReply", from, to);
-	}
-}
+export class RemoteIrcBus
+	extends remoteClass<IrcBusProtocol>()({
+		send: "call",
+		sentSince: "callSync",
+		unansweredSends: "callSync",
+		lastMessageAt: "callSync",
+		wait: "call",
+		take: "callSync",
+		park: "callSync",
+		unreadCount: "callSync",
+		recordReply: "notify",
+		attachReceiver: "callSync",
+		hasReceiver: "callSync",
+		handToReceiver: "call",
+	})
+	implements IrcBusApi {}

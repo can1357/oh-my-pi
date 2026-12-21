@@ -34,6 +34,8 @@ Does not cover:
 
 `/handoff [focus]` aliases `/compact handoff [focus]`. Both dispatch through the same compaction command handlers. The SDK selects the mode with `session.compact(focus, { mode: "handoff" })`.
 
+`/handoff --local` is the no-inference alternative. It saves the active branch's task requests, counts of observed tool outcomes, and paths named by file tools to a local artifact; it does not compact, switch models, or execute anything. Review the file, start `/new` in the same workspace, and attach it. Reattach any needed images and verify the working tree: a named write path is not proof that the write succeeded. After `/clear`, pre-clear tasks are not exported.
+
 ## End-to-end lifecycle
 
 ### 1) Prepare the commit
@@ -48,13 +50,15 @@ Does not cover:
 - Builds the handoff request through the **same side-request pipeline a live turn uses**, shared with ephemeral turns:
    1. Renders the handoff prompt (`renderHandoffPrompt(...)` with optional focus, after secret obfuscation) and appends it as an agent-attributed `user` message to the captured messages.
    2. Converts the snapshot with `convertMessagesToLlm(...)` for the handoff model (the snapcompact archive view that model may read, session `transformContext`, LLM conversion, and obfuscation).
-   3. Builds provider `Context` with `agent.buildSideRequestContext(llmMessages, baseSystemPrompt)` — normalized tools and provider-context transforms matching the loop. The base system prompt is pinned, so the committed summary does not inherit a per-turn `before_agent_start` override.
-   4. Builds simple-stream options with the live provider cache key, a unique side `sessionId` (`<sid>:side:<snowflake>`), service tier/payload hooks, `preferWebsockets: false`, `initiatorOverride: "agent"`, and the abort signal.
+   3. Builds provider `Context` with `agent.buildSideRequestContext(llmMessages)` — the live system prompt, normalized tools and provider-context transforms matching the loop, so the handoff is one more turn over the cached prefix.
+   4. Builds options with `AgentSession.sideRequestOptions(...)`: the loop's conversation options (reasoning, sampling, provider session state), a unique side `sessionId` (`<sid>:side:<snowflake>`) with `parentSessionId` routing to the live conversation's cache, the live cache key, service tier/payload hooks, `preferWebsockets: false`, `initiatorOverride: "agent"`, and the abort signal. `AgentSession.prepareConversationRequest(...)` then applies the conversation's request policy (forced-off reasoning under External Thinking, omitted demoted reasoning, replayed Persistent controls) as for every request over this prefix. The side session's provider state is released when the request settles.
 - Obfuscates the final provider context and calls `generateHandoffFromContext(...)` through the host side-stream transport.
 - Deobfuscates the returned handoff text.
 - For auto-triggered generations with `compaction.handoffSaveToDisk`, writes a timestamped `handoff-*.md` artifact under the session's artifacts directory.
 
-`generateHandoffFromContext(...)` lives in `packages/agent/src/compaction/compaction.ts` next to summarization. It issues an OTEL-instrumented `completeSimple`-equivalent oneshot against the caller-built `Context`, overriding the supplied stream options with clamped compaction reasoning and `toolChoice: "none"`.
+`generateHandoffFromContext(...)` lives in `packages/agent/src/compaction/compaction.ts` next to summarization. It issues an OTEL-instrumented `completeSimple`-equivalent oneshot against the caller-built `Context`, overriding the supplied stream options with clamped compaction reasoning, `toolChoice: "none"`, and `maxTokens: MAX_SUMMARY_TOKENS` (the summary output cap, so a server without its own limit cannot stream forever).
+
+Before the oneshot, the prepared context (handoff instruction, system prompt, and tool schemas included) is counted locally against the model's context window (`countContextOverrun` in `packages/agent/src/output-budget.ts`). A request that leaves no room for the transport's minimum fitted output fails without network I/O. The count carries no tokenizer margin, so a near-full request is still sent.
 
 If a provider rejects explicit `toolChoice: "none"` because it supports only automatic tool choice, the function retries once with `toolChoice: "auto"`. Tools remain present for cache-prefix compatibility, but returned tool-call blocks are ignored; only text blocks are joined.
 
@@ -83,7 +87,7 @@ Capture is direct from the oneshot response; no agent-loop events or latest-assi
 
 ### 3) Cancellation and validation
 
-`abortCompaction()` or a caller's abort signal cancels generation or a prepared result waiting for its commit boundary. Cancellation raises `CompactionCancelledError` with the signal reason as `cause`; a provider failure without cancellation is reported as a failure. Missing content or a missing `## Goal` section rejects a manual compaction. Automatic maintenance can try the next configured method instead.
+`abortCompaction()` or a caller's abort signal cancels generation or a prepared result waiting for its commit boundary. Cancellation raises `CompactionCancelledError` with the signal reason as `cause`; a provider failure without cancellation is reported as a failure. A positive `compaction.handoffTimeoutSeconds` (default `0`, off) aborts generation at that deadline as a failure (`Handoff timed out after Ns`), never a cancel, and discards any partial text. Missing content or a missing `## Goal` section rejects a manual compaction. Automatic maintenance can try the next configured method instead.
 
 ### 4) Commit as a compaction entry
 
@@ -107,7 +111,7 @@ Manual `/handoff` works regardless of the context-maintenance method order. To u
 
 Async compaction (`compaction.asyncEnabled`) may also generate the handoff document speculatively in the pre-threshold band and commit it instantly when the threshold is crossed; see `docs/compaction.md`.
 
-If auto generation returns no document, maintenance advances to the next configured method. `compaction.handoffSaveToDisk` defaults to `false`; when enabled, only auto-triggered handoffs write the extra markdown artifact.
+If auto generation returns no document, fails, or times out, maintenance advances to the next configured method. `compaction.handoffSaveToDisk` defaults to `false`; when enabled, only auto-triggered handoffs write the extra markdown artifact.
 
 ## Interactive behavior
 

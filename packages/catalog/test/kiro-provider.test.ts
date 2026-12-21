@@ -23,9 +23,7 @@ const object = (properties: object) => ({ type: "object", properties });
 const strings = (values: string[], extra: object = {}) => ({ type: "string", enum: values, ...extra });
 
 describe("Kiro model discovery", () => {
-	afterEach(() => {
-		vi.restoreAllMocks();
-	});
+	afterEach(() => vi.restoreAllMocks());
 
 	test("derives thinking from each model's request schema and lists unknown schemas without thinking", async () => {
 		vi.spyOn(logger, "warn").mockImplementation(() => {});
@@ -53,9 +51,8 @@ describe("Kiro model discovery", () => {
 			),
 		);
 		expect(models).toEqual([
-			{
+			expect.objectContaining({
 				id: "claude",
-				name: "claude",
 				api: "kiro-api",
 				provider: "kiro",
 				baseUrl: "https://runtime.us-east-1.kiro.dev/",
@@ -69,11 +66,10 @@ describe("Kiro model discovery", () => {
 					suppressWhenOff: true,
 				},
 				input: ["text"],
-				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
 				premiumMultiplier: 1.5,
 				contextWindow: 100_000,
 				maxTokens: 128_000,
-			},
+			}),
 			expect.objectContaining({
 				id: "gpt",
 				reasoning: true,

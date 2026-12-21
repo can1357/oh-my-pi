@@ -23,29 +23,45 @@
 //! reference regex; differential-tested against the fancy-regex chain in
 //! `tests` below.
 
-use xutf::GeneralCategoryGroup as GCG;
+use std::ops::{ControlFlow, Range};
+
+use xutf::{GeneralCategoryGroup as GCG, Unit};
 
 use super::{cls, decode_at, digits_end, ws_end};
-use crate::utok::utf::Unit;
+use crate::utok::decode;
 
 /// Split `units` into pieces of the full three-stage chain, in order,
 /// covering the input exactly.
+#[cfg(test)]
 pub fn for_each_piece<U: Unit>(units: &[U], f: &mut impl FnMut(&[U])) {
-	isolated(units, digits_end, &mut |p1: &[U]| {
-		isolated(p1, cjk_end, &mut |p2: &[U]| {
-			isolated(p2, main_end, f);
-		});
+	let _ = try_for_each_piece_range(units, &mut |range| {
+		f(&units[range]);
+		ControlFlow::Continue(())
 	});
+}
+
+/// Split `units` into piece index ranges of the full three-stage chain,
+/// stopping early when `f` returns [`ControlFlow::Break`].
+pub fn try_for_each_piece_range<U: Unit>(
+	units: &[U],
+	f: &mut impl FnMut(Range<usize>) -> ControlFlow<()>,
+) -> ControlFlow<()> {
+	isolated_until(units, 0, |units, pos| digits_end(units, pos, 3), &mut |r1| {
+		isolated_until(&units[r1.clone()], r1.start, cjk_end, &mut |r2| {
+			isolated_until(&units[r2.clone()], r2.start, main_end, f)
+		})
+	})
 }
 
 /// One `Split(Isolated)` stage: `matcher` returns the end of a match
 /// starting exactly at the given offset (or `None`); matches become
 /// pieces, unmatched gaps between them survive as pieces too.
-fn isolated<U: Unit>(
+fn isolated_until<U: Unit>(
 	piece: &[U],
+	base: usize,
 	matcher: impl Fn(&[U], usize) -> Option<usize>,
-	f: &mut impl FnMut(&[U]),
-) {
+	f: &mut impl FnMut(Range<usize>) -> ControlFlow<()>,
+) -> ControlFlow<()> {
 	let mut gap = 0;
 	let mut pos = 0;
 	while pos < piece.len() {
@@ -56,18 +72,19 @@ fn isolated<U: Unit>(
 					"utoken: stage matcher must advance within bounds"
 				);
 				if pos > gap {
-					f(&piece[gap..pos]);
+					f((base + gap)..(base + pos))?;
 				}
-				f(&piece[pos..end]);
+				f((base + pos)..(base + end))?;
 				pos = end;
 				gap = end;
 			},
-			None => pos += U::decode(piece, pos).1,
+			None => pos += decode(piece, pos).1,
 		}
 	}
 	if gap < piece.len() {
-		f(&piece[gap..]);
+		f((base + gap)..(base + piece.len()))?;
 	}
+	ControlFlow::Continue(())
 }
 
 /// `[一-龥぀-ゟ゠-ヿ]`.
@@ -184,6 +201,13 @@ fn ps_end<U: Unit>(units: &[U], pos: usize) -> Option<usize> {
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use crate::utok::{
+		pretoken::Splitter,
+		tables::{DEEPSEEK_STAGE_CJK, DEEPSEEK_STAGE_DIGITS, DEEPSEEK_STAGE_MAIN},
+	};
+
+	/// The reference chain's stages, in order.
+	const STAGES: [&str; 3] = [DEEPSEEK_STAGE_DIGITS, DEEPSEEK_STAGE_CJK, DEEPSEEK_STAGE_MAIN];
 
 	/// Chain pieces as `String`s for cross-flavor comparison.
 	fn scan_pieces<U: Unit>(units: &[U]) -> Vec<String> {
@@ -193,7 +217,7 @@ mod tests {
 			let mut s = String::new();
 			let mut i = 0;
 			while i < p.len() {
-				let (c, l) = U::decode(p, i);
+				let (c, l) = decode(p, i);
 				s.push(c);
 				i += l;
 			}
@@ -202,20 +226,18 @@ mod tests {
 		out
 	}
 
-	fn regex_pieces(text: &str) -> Vec<String> {
-		crate::utok::pretoken::Splitter::new(&[
-			crate::utok::tables::DEEPSEEK_STAGE_DIGITS,
-			crate::utok::tables::DEEPSEEK_STAGE_CJK,
-			crate::utok::tables::DEEPSEEK_STAGE_MAIN,
-		])
-		.split(text)
-		.into_iter()
-		.map(str::to_owned)
-		.collect()
+	fn regex_pieces(reference: &Splitter, text: &str) -> Vec<String> {
+		reference
+			.split(text)
+			.into_iter()
+			.map(str::to_owned)
+			.collect()
 	}
 
-	fn check(text: &str) {
-		let want = regex_pieces(text);
+	/// Compares every code-unit flavor with the reference chain.
+	/// Each test compiles the reference once, outside its text loop.
+	fn check(reference: &Splitter, text: &str) {
+		let want = regex_pieces(reference, text);
 		assert_eq!(scan_pieces(text.as_bytes()), want, "u8 split drift on {text:?}");
 		let u16s: Vec<u16> = text.encode_utf16().collect();
 		assert_eq!(scan_pieces(u16s.as_slice()), want, "u16 split drift on {text:?}");
@@ -225,15 +247,17 @@ mod tests {
 
 	#[test]
 	fn deepseek_scanner_matches_regex_on_fixtures() {
+		let reference = Splitter::new(&STAGES);
 		let raw = include_str!("../../../fixtures/deepseek3.json");
 		let v: serde_json::Value = serde_json::from_str(raw).unwrap();
 		for case in v["cases"].as_array().unwrap() {
-			check(case["text"].as_str().unwrap());
+			check(&reference, case["text"].as_str().unwrap());
 		}
 	}
 
 	#[test]
 	fn deepseek_scanner_matches_regex_on_edges() {
+		let reference = Splitter::new(&STAGES);
 		for text in [
 			"",
 			".NET (foo) #include <stdio.h> C++ -O2",
@@ -258,7 +282,7 @@ mod tests {
 			// here; caught fleet-wide by QwenFamily).
 			"+\u{10953}上 a\u{10953}b \u{10953}\u{10953}",
 		] {
-			check(text);
+			check(&reference, text);
 		}
 	}
 
@@ -279,6 +303,7 @@ mod tests {
 		)
 		.chars()
 		.collect();
+		let reference = Splitter::new(&STAGES);
 		for seed in [
 			0xdee9_5eec_0000_0000u64,
 			0x9e37_79b9_7f4a_7c15,
@@ -297,7 +322,7 @@ mod tests {
 				let text: String = (0..len)
 					.map(|_| pool[(rand() as usize) % pool.len()])
 					.collect();
-				check(&text);
+				check(&reference, &text);
 			}
 		}
 	}

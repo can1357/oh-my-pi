@@ -1,25 +1,10 @@
+import { withDb } from "./helpers/Umnemopi1";
 import { afterEach, describe, expect, it, vi } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { computeFactId, VeracityConsolidator } from "@oh-my-pi/pi-mnemopi/core/veracity-consolidation";
-import { closeQuietly } from "@oh-my-pi/pi-mnemopi/db";
+import { computeFactId } from "@oh-my-pi/pi-mnemopi/core/veracity-consolidation";
 
 afterEach(() => {
 	vi.restoreAllMocks();
 });
-
-function withDb<T>(fn: (path: string, cons: VeracityConsolidator) => T): T {
-	const dir = mkdtempSync(join(tmpdir(), "mnemopi-veracity-"));
-	const path = join(dir, "facts.db");
-	const cons = new VeracityConsolidator(path);
-	try {
-		return fn(path, cons);
-	} finally {
-		closeQuietly(cons.conn);
-		rmSync(dir, { recursive: true, force: true });
-	}
-}
 
 describe("compute_fact_id", () => {
 	it("is deterministic and uses the stable SHA-256 framed format", () => {

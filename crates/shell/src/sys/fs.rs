@@ -21,6 +21,7 @@
 //! [`TempPurpose::HereDoc`], e.g. for a consumer that must seek).
 
 use std::{
+	borrow::Cow,
 	cell::RefCell,
 	fs::{self, OpenOptions},
 	io::{self, IsTerminal, Read, Seek, Write},
@@ -229,12 +230,10 @@ impl StdFile {
 			Ok(false) => {},
 			Err(e) => return Poll::Ready(Err(e)),
 		}
-		// Replace any earlier watch of this direction, so only the latest
-		// waker is kept.
-		self.watch[slot] = None;
-		match ready::watch(fd, events, cx.waker()) {
-			Ok(w) => self.watch[slot] = Some(w),
-			Err(e) => return Poll::Ready(Err(e)),
+		// An earlier watch of this direction takes the new waker in place, so
+		// only the latest waker is kept and the re-poll waits for nothing.
+		if let Err(e) = ready::rewatch(&mut self.watch[slot], fd, events, cx.waker()) {
+			return Poll::Ready(Err(e));
 		}
 		// It may have become ready before the watch was registered; the
 		// poller would see that too, this only saves a round trip.
@@ -501,18 +500,26 @@ impl File for StdFile {
 
 /// Engine path → host path (UTF-8 required on Windows). A URL path
 /// ([`crate::bash::fs::url_root_len`]) names no host file: `NotFound`, rather
-/// than a lookup relative to the process's working directory. On Windows,
-/// `/dev/null` is the null device `NUL` (else `\dev\null` on the current
-/// drive, which does not exist).
-pub fn host_path(p: &[u8]) -> io::Result<&Path> {
+/// than a lookup relative to the process's working directory. On Windows a
+/// POSIX alias (`/dev/null`, `/tmp`, Git's `/usr/bin`) is the file it names
+/// ([`omp_vfs::msys::native`]).
+pub fn host_path(p: &[u8]) -> io::Result<Cow<'_, Path>> {
 	if crate::bash::fs::url_root_len(p).is_some() {
 		return Err(io::Error::from(io::ErrorKind::NotFound));
 	}
-	if cfg!(windows) && p == b"/dev/null" {
-		return Ok(Path::new("NUL"));
+	#[cfg(windows)]
+	if let Some(native) = omp_vfs::msys::native(p) {
+		return Ok(Cow::Owned(native));
 	}
 	p.to_path()
+		.map(Cow::Borrowed)
 		.map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))
+}
+
+/// [`host_path`] for a lookup (stat, access, a read-only open): on Windows a
+/// missing `name` finds `name.exe` ([`omp_vfs::msys::with_exe`]).
+fn lookup<T>(p: &[u8], op: impl Fn(&Path) -> io::Result<T>) -> io::Result<T> {
+	omp_vfs::msys::with_exe(&host_path(p)?, op)
 }
 
 /// Host path → engine bytes.
@@ -611,8 +618,12 @@ fn open(path: &BStr, flags: OpenFlags, mode: u32, umask: Option<u32>) -> io::Res
 	if let Some(server) = pipe::take(path, flags) {
 		return server;
 	}
-	let path = host_path(path)?;
-	Ok(Box::new(StdFile::opened(create_with_mode(path, flags, mode, umask, false)?, flags)))
+	let file = if flags.contains(OpenFlags::WRITE) || flags.is_mutating() {
+		create_with_mode(&host_path(path)?, flags, mode, umask, false)?
+	} else {
+		lookup(path, |path| create_with_mode(path, flags, mode, umask, false))?
+	};
+	Ok(Box::new(StdFile::opened(file, flags)))
 }
 
 /// [`open`] for writing only, without waiting for a FIFO's reader: such a
@@ -627,7 +638,7 @@ fn open_for_writing(
 	umask: Option<u32>,
 ) -> io::Result<Box<dyn File>> {
 	use std::os::fd::AsRawFd;
-	let file = create_with_mode(host_path(path)?, flags, mode, umask, true)?;
+	let file = create_with_mode(&host_path(path)?, flags, mode, umask, true)?;
 	let mut status = if flags.contains(OpenFlags::APPEND) {
 		libc::O_APPEND
 	} else {
@@ -796,7 +807,7 @@ mod fifo {
 			return None;
 		}
 		let host = host_path(path).ok()?;
-		if !fs::metadata(host).ok()?.file_type().is_fifo() {
+		if !fs::metadata(&host).ok()?.file_type().is_fifo() {
 			return None;
 		}
 		let slot = Arc::new(Mutex::new(Slot::default()));
@@ -900,19 +911,20 @@ fn access(path: &BStr, mode: Access) -> io::Result<()> {
 				Ok(())
 			};
 		}
-		let p = host_path(path)?;
-		let meta = fs::metadata(p)?;
-		if mode.contains(Access::WRITE) && meta.permissions().readonly() {
-			return Err(io::ErrorKind::PermissionDenied.into());
-		}
-		if mode.contains(Access::EXEC)
-			&& !meta.is_dir()
-			&& !crate::sys::pathext::Pathext::from_env().has_executable_extension(p)
-			&& !crate::sys::shebang::has_shebang(p)
-		{
-			return Err(io::ErrorKind::PermissionDenied.into());
-		}
-		Ok(())
+		lookup(path, |p| {
+			let meta = fs::metadata(p)?;
+			if mode.contains(Access::WRITE) && meta.permissions().readonly() {
+				return Err(io::ErrorKind::PermissionDenied.into());
+			}
+			if mode.contains(Access::EXEC)
+				&& !meta.is_dir()
+				&& !crate::sys::pathext::Pathext::from_env().has_executable_extension(p)
+				&& !crate::sys::shebang::has_shebang(p)
+			{
+				return Err(io::ErrorKind::PermissionDenied.into());
+			}
+			Ok(())
+		})
 	}
 }
 
@@ -937,17 +949,33 @@ fn read_dir(path: &BStr) -> io::Result<Box<dyn DirIter>> {
 	Ok(Box::new(StdDir(entries.into_iter())))
 }
 
-/// Unique temp names within this process.
+/// Temp names within this process: `obash-<pid>-<seq>`.
 static TEMP_SEQ: AtomicU32 = AtomicU32::new(0);
 
+/// A new FIFO (`purpose` a Unix process substitution) or empty file in the
+/// temp directory. A node an earlier process with this pid left (one killed
+/// before its cleanup; pids are reused within minutes on a busy machine) can
+/// hold a name: each create is exclusive, and a name already held moves on
+/// to the next.
 fn temp(purpose: TempPurpose) -> io::Result<TempNode> {
-	let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
 	#[cfg(windows)]
 	if let TempPurpose::ProcSub { output } = purpose {
-		return pipe::create(output, seq);
+		return pipe::create(output, TEMP_SEQ.fetch_add(1, Ordering::Relaxed));
 	}
-	let path = std::env::temp_dir().join(format!("obash-{}-{seq}", std::process::id()));
 	let fifo = matches!(purpose, TempPurpose::ProcSub { .. }) && cfg!(unix);
+	loop {
+		let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+		let path = std::env::temp_dir().join(format!("obash-{}-{seq}", std::process::id()));
+		match create_temp_node(&path, fifo) {
+			Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {},
+			made => return made.map(|()| TempNode { path: engine_path(&path), fifo }),
+		}
+	}
+}
+
+/// Creates `path`, a FIFO when `fifo`, else an empty file; fails with
+/// `AlreadyExists` when something is there already.
+fn create_temp_node(path: &Path, fifo: bool) -> io::Result<()> {
 	if fifo {
 		#[cfg(unix)]
 		{
@@ -959,10 +987,9 @@ fn temp(purpose: TempPurpose) -> io::Result<TempNode> {
 				return Err(io::Error::last_os_error());
 			}
 		}
-	} else {
-		fs::File::create_new(&path)?;
+		return Ok(());
 	}
-	Ok(TempNode { path: engine_path(&path), fifo })
+	fs::File::create_new(path).map(drop)
 }
 
 fn chdir_check(path: &BStr) -> io::Result<()> {
@@ -1175,15 +1202,14 @@ impl Fs for StdFs {
 			}));
 		}
 		FsPoll::Ready(
-			host_path(path)
-				.and_then(|p| {
-					if follow {
-						fs::metadata(p)
-					} else {
-						fs::symlink_metadata(p)
-					}
-				})
-				.map(|m| stat_of(&m)),
+			lookup(path, |p| {
+				if follow {
+					fs::metadata(p)
+				} else {
+					fs::symlink_metadata(p)
+				}
+			})
+			.map(|m| stat_of(&m)),
 		)
 	}
 
@@ -1255,7 +1281,7 @@ impl Fs for StdFs {
 	}
 
 	fn mkdir(&mut self, path: &BStr, mode: u32) -> FsPoll<()> {
-		FsPoll::Ready(host_path(path).and_then(|p| super::fs_ops::mkdir(p, mode, self.umask)))
+		FsPoll::Ready(host_path(path).and_then(|p| super::fs_ops::mkdir(&p, mode, self.umask)))
 	}
 
 	fn rmdir(&mut self, path: &BStr) -> FsPoll<()> {
@@ -1263,7 +1289,7 @@ impl Fs for StdFs {
 	}
 
 	fn chmod(&mut self, path: &BStr, mode: u32) -> FsPoll<()> {
-		FsPoll::Ready(host_path(path).and_then(|p| super::fs_ops::chmod(p, mode)))
+		FsPoll::Ready(host_path(path).and_then(|p| super::fs_ops::chmod(&p, mode)))
 	}
 
 	fn chown(
@@ -1273,7 +1299,7 @@ impl Fs for StdFs {
 		gid: Option<u32>,
 		follow: bool,
 	) -> FsPoll<()> {
-		FsPoll::Ready(host_path(path).and_then(|p| super::fs_ops::chown(p, uid, gid, follow)))
+		FsPoll::Ready(host_path(path).and_then(|p| super::fs_ops::chown(&p, uid, gid, follow)))
 	}
 
 	fn sync(&mut self) -> FsPoll<()> {
@@ -1282,19 +1308,19 @@ impl Fs for StdFs {
 	}
 
 	fn getxattr(&mut self, path: &BStr, name: &BStr, follow: bool) -> FsPoll<BString> {
-		FsPoll::Ready(host_path(path).and_then(|p| super::fs_ops::getxattr(p, name, follow)))
+		FsPoll::Ready(host_path(path).and_then(|p| super::fs_ops::getxattr(&p, name, follow)))
 	}
 
 	fn setxattr(&mut self, path: &BStr, name: &BStr, value: &[u8], follow: bool) -> FsPoll<()> {
-		FsPoll::Ready(host_path(path).and_then(|p| super::fs_ops::setxattr(p, name, value, follow)))
+		FsPoll::Ready(host_path(path).and_then(|p| super::fs_ops::setxattr(&p, name, value, follow)))
 	}
 
 	fn removexattr(&mut self, path: &BStr, name: &BStr, follow: bool) -> FsPoll<()> {
-		FsPoll::Ready(host_path(path).and_then(|p| super::fs_ops::removexattr(p, name, follow)))
+		FsPoll::Ready(host_path(path).and_then(|p| super::fs_ops::removexattr(&p, name, follow)))
 	}
 
 	fn listxattr(&mut self, path: &BStr, follow: bool) -> FsPoll<Vec<BString>> {
-		FsPoll::Ready(host_path(path).and_then(|p| super::fs_ops::listxattr(p, follow)))
+		FsPoll::Ready(host_path(path).and_then(|p| super::fs_ops::listxattr(&p, follow)))
 	}
 
 	fn user_db(
@@ -1382,6 +1408,46 @@ mod tests {
 		}
 	}
 
+	/// A temp name is this process's pid and a counter, so a node an earlier
+	/// process with the same pid left (one killed before its cleanup; pids
+	/// are reused within minutes on a busy machine) holds a name this
+	/// process would take: the next free name is taken instead of failing
+	/// with `EEXIST`. Both kinds: a file, and on Unix the FIFO of a process
+	/// substitution (Windows makes a named pipe there).
+	#[test]
+	fn a_temp_node_skips_names_another_process_left() {
+		let purposes: &[TempPurpose] = if cfg!(unix) {
+			&[TempPurpose::HereDoc, TempPurpose::ProcSub { output: false }]
+		} else {
+			&[TempPurpose::HereDoc]
+		};
+		for &purpose in purposes {
+			// Other tests of this process (Bazel runs them all in one) take
+			// names too, so one of this window can be held already: by them,
+			// or by a node an earlier process left. Either serves, and only
+			// the names this test made are its to remove.
+			let next = TEMP_SEQ.load(Ordering::Relaxed);
+			let mine: Vec<_> = (next..next + 4)
+				.filter_map(|seq| {
+					let path = std::env::temp_dir().join(format!("obash-{}-{seq}", std::process::id()));
+					match fs::File::create_new(&path) {
+						Ok(_) => Some(path),
+						Err(e) if e.kind() == io::ErrorKind::AlreadyExists => None,
+						Err(e) => panic!("{path:?}: {e}"),
+					}
+				})
+				.collect();
+			let node = temp(purpose);
+			for path in &mine {
+				fs::remove_file(path).unwrap();
+			}
+			let node = node.unwrap_or_else(|e| panic!("{purpose:?}: {e}"));
+			let path = host_path(node.path.as_ref()).unwrap().to_path_buf();
+			assert!(!mine.contains(&path), "{purpose:?} took a name already held: {path:?}");
+			fs::remove_file(&path).unwrap();
+		}
+	}
+
 	#[test]
 	fn stat_and_access_distinguish_files_dirs_and_missing_paths() {
 		let dir = std::env::temp_dir();
@@ -1391,6 +1457,59 @@ mod tests {
 		let missing = ready(fs.stat(b"/definitely/not/here".as_bstr(), true)).unwrap_err();
 		assert_eq!(missing.kind(), io::ErrorKind::NotFound);
 		assert!(ready(fs.chdir_check(dir_bytes.as_bstr())).is_ok());
+	}
+
+	/// A read polled again while its pipe stays empty keeps its readiness
+	/// watch, which takes the new waker in place. Dropping the watch instead
+	/// would wait, on every re-poll, for the readiness thread to leave its
+	/// wait on the pipe.
+	#[cfg(unix)]
+	#[test]
+	fn a_pending_read_polled_again_keeps_its_watch() {
+		use std::{
+			sync::{Arc, atomic::AtomicBool},
+			task::{Wake, Waker},
+			thread,
+			time::{Duration, Instant},
+		};
+
+		use crate::sys::ready::{forget_waits, in_wait};
+
+		struct Woken(AtomicBool, thread::Thread);
+
+		impl Wake for Woken {
+			fn wake(self: Arc<Self>) {
+				self.0.store(true, Ordering::SeqCst);
+				self.1.unpark();
+			}
+		}
+
+		let (r, mut w) = io::pipe().unwrap();
+		let mut file = StdFile::new(fs::File::from(std::os::fd::OwnedFd::from(r)));
+		let mut buf = [0; 4];
+		let woken = Arc::new(Woken(AtomicBool::new(false), thread::current()));
+		let latest = Waker::from(Arc::clone(&woken));
+		let waits = forget_waits();
+		for round in 0..20 {
+			let waker = if round == 19 { &latest } else { Waker::noop() };
+			let mut cx = Context::from_waker(waker);
+			assert!(file.poll_read(&mut cx, &mut buf).is_pending(), "the pipe is empty");
+			// The readiness thread waits on the pipe when the read is polled
+			// again.
+			let watch = file.watch[0]
+				.as_ref()
+				.expect("a pending read watches its pipe");
+			while !in_wait(watch) {
+				thread::yield_now();
+			}
+		}
+		assert_eq!(forget_waits(), waits, "a re-poll waited for the readiness thread");
+		w.write_all(b"x").unwrap();
+		let deadline = Instant::now() + Duration::from_secs(10);
+		while !woken.0.load(Ordering::SeqCst) {
+			assert!(Instant::now() < deadline, "the latest waker was not woken");
+			thread::park_timeout(Duration::from_millis(100));
+		}
 	}
 
 	#[cfg(unix)]
@@ -1424,7 +1543,9 @@ mod tests {
 		fn pending(p: FsPoll<Box<dyn File>>) -> Box<dyn crate::bash::FsPending<Box<dyn File>>> {
 			match p {
 				FsPoll::Pending(p) => p,
-				FsPoll::Ready(_) => panic!("a one-way FIFO open must not complete synchronously"),
+				FsPoll::Ready(_) => {
+					panic!("a one-way FIFO open with no other end must not complete synchronously")
+				},
 			}
 		}
 
@@ -1438,6 +1559,17 @@ mod tests {
 				}
 				assert!(Instant::now() < deadline, "open never completed");
 				thread::park_timeout(Duration::from_millis(100));
+			}
+		}
+
+		/// The file a write-only open of a FIFO whose reader's open is in
+		/// flight gives, now or once it completes. The reader counts once its
+		/// helper thread is inside `open(2)`; whether it got there first is up
+		/// to the scheduler, and either way the open does not wait.
+		fn opened(p: FsPoll<Box<dyn File>>) -> Box<dyn File> {
+			match p {
+				FsPoll::Ready(r) => r.unwrap(),
+				FsPoll::Pending(mut p) => finish(&mut p),
 			}
 		}
 
@@ -1496,9 +1628,8 @@ mod tests {
 		fn both_ends_of_a_fifo_on_one_thread_never_block() {
 			let path = fifo();
 			let mut r = pending(StdFs::default().open(path.as_bstr(), OpenFlags::READ, 0));
-			let mut w = pending(StdFs::default().open(path.as_bstr(), OpenFlags::WRITE, 0));
+			let mut writer = opened(StdFs::default().open(path.as_bstr(), OpenFlags::WRITE, 0));
 			let mut reader = finish(&mut r);
-			let mut writer = finish(&mut w);
 			assert_eq!(reader.kind(), FileKind::Pipe);
 			let flag = Arc::new(Flag::default());
 			let waker = Waker::from(Arc::clone(&flag));

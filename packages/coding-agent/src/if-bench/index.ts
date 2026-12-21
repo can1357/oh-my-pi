@@ -10,16 +10,18 @@
 import { streamSimple } from "@oh-my-pi/pi-ai";
 import chalk from "@oh-my-pi/pi-utils/chalk";
 import {
+	type BenchOutputDeps,
 	type BenchRuntime,
+	createBenchBoardOutputs,
 	createDefaultBenchRuntime,
+	normalizePositiveInteger,
 	resolveBenchTargets,
 	type StreamSimpleFn,
 } from "../cli/bench-runtime";
-import type { LiveBoardOutput } from "@oh-my-pi/pi-tui/chrome/live-board";
 import { initialArray } from "./actions";
-import { createIfBenchBoard, formatIfBenchScoreboard } from "@oh-my-pi/pi-tui/apps/if-bench-board";
 import { DEFAULT_NYA_MAX } from "./protocol";
 import { type IfBenchSummary, runIfBench } from "./runner";
+import { createIfBenchBoard, formatIfBenchScoreboard } from "./board";
 
 const DEFAULT_TURNS = 24;
 const DEFAULT_ARRAY_LENGTH = 24;
@@ -38,24 +40,13 @@ export interface IfBenchCommandArgs {
 	};
 }
 
-export interface IfBenchDependencies {
+export interface IfBenchDependencies extends BenchOutputDeps {
 	createRuntime?: () => Promise<BenchRuntime>;
 	streamSimple?: StreamSimpleFn;
 	now?: () => number;
 	randomSessionId?: () => string;
 	sleep?: (ms: number) => Promise<void>;
-	writeStdout?: (text: string) => void;
-	writeStderr?: (text: string) => void;
-	setExitCode?: (code: number) => void;
 	stdoutIsTTY?: boolean;
-}
-
-function positiveInteger(name: string, value: number | undefined, fallback: number): number {
-	if (value === undefined) return fallback;
-	if (!Number.isInteger(value) || value <= 0) {
-		throw new Error(`Expected --${name} to be a positive integer, got ${value}`);
-	}
-	return value;
 }
 
 /** Resolve selectors, run every thread, and render the live board plus scoreboard. */
@@ -66,42 +57,16 @@ export async function runIfBenchCommand(
 	if (command.models.length === 0) {
 		throw new Error("Pass at least one model selector, e.g. `omp if-bench opus gpt-5.2`");
 	}
-	const maxTurns = positiveInteger("turns", command.flags.turns, DEFAULT_TURNS);
-	const arrayLength = positiveInteger("length", command.flags.length, DEFAULT_ARRAY_LENGTH);
-	const maxTokens = positiveInteger("max-tokens", command.flags.maxTokens, DEFAULT_MAX_TOKENS);
-	const nyaMax = positiveInteger("nya-max", command.flags.nyaMax, DEFAULT_NYA_MAX);
-	const par = positiveInteger("par", command.flags.par, DEFAULT_PAR);
+	const maxTurns = normalizePositiveInteger("turns", command.flags.turns, DEFAULT_TURNS);
+	const arrayLength = normalizePositiveInteger("length", command.flags.length, DEFAULT_ARRAY_LENGTH);
+	const maxTokens = normalizePositiveInteger("max-tokens", command.flags.maxTokens, DEFAULT_MAX_TOKENS);
+	const nyaMax = normalizePositiveInteger("nya-max", command.flags.nyaMax, DEFAULT_NYA_MAX);
+	const par = normalizePositiveInteger("par", command.flags.par, DEFAULT_PAR);
 	const json = command.flags.json === true;
 	// Fail on an unusable array length before opening the auth vault.
 	initialArray(arrayLength);
 
-	const writeStdout = deps.writeStdout ?? ((text: string) => process.stdout.write(text));
-	const writeStderr = deps.writeStderr ?? ((text: string) => process.stderr.write(text));
-	const setExitCode =
-		deps.setExitCode ??
-		((code: number) => {
-			process.exitCode = code;
-		});
-	const interactive = deps.stdoutIsTTY ?? process.stdout.isTTY === true;
-	const stdout: LiveBoardOutput = {
-		isTTY: interactive && !json,
-		get columns() {
-			return process.stdout.columns;
-		},
-		get rows() {
-			return process.stdout.rows;
-		},
-		write(text: string): boolean {
-			writeStdout(text);
-			return true;
-		},
-	};
-	const stderr: LiveBoardOutput = {
-		write(text: string): boolean {
-			writeStderr(text);
-			return true;
-		},
-	};
+	const { stdout, stderr, writeStdout, writeStderr, setExitCode } = createBenchBoardOutputs(deps, json);
 	const board = json ? undefined : createIfBenchBoard({ maxTurns, arrayLength, nyaMax }, stdout, stderr);
 
 	const runtime = await (deps.createRuntime ?? createDefaultBenchRuntime)();
@@ -128,7 +93,8 @@ export async function runIfBenchCommand(
 		});
 		board?.close();
 		if (json) writeStdout(`${JSON.stringify(summary, null, 2)}\n`);
-		else if (summary.models.length > 0) writeStdout(`\n${formatIfBenchScoreboard(summary)}`);
+		else if (summary.models.length > 0)
+			writeStdout(`\n${formatIfBenchScoreboard(summary, stdout.isTTY ? stdout.columns : undefined)}`);
 		if (summary.models.every(report => report.turnsPassed === 0)) setExitCode(1);
 		return summary;
 	} finally {

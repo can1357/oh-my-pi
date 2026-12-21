@@ -9,13 +9,17 @@
  * plain Content-Length-framed LSP JSON-RPC plus the private `omp/mux*`
  * methods below.
  */
-import type { UnitScope } from "@oh-my-pi/pi-tui/tools/daemon";
+import type { UnitScope } from "../../daemon/daemon-types";
 import { stableStringifyJson } from "@oh-my-pi/pi-utils";
+import { TOOL_TIMEOUTS } from "../../tools/tool-timeouts";
 
 /** Daemon unit kind and `call` module name. */
 export const LSP_MODULE_KIND = "lsp";
 /** `lsp` module protocol version advertised in the daemon's caps. */
 export const LSP_MODULE_VERSION = 1;
+
+/** Hard ceiling for a cold LSP handshake, including callers with no deadline. */
+export const LSP_STARTUP_MAX_MS = TOOL_TIMEOUTS.lsp.max * 1_000;
 
 /**
  * `call("lsp", LSP_ACQUIRE_METHOD, LspServerParams)`: reserve the first free
@@ -106,6 +110,54 @@ export interface LspAcquireResult {
 	key: string;
 	/** Reservation token; pass as the `attach` channel. */
 	token: string;
+	/** Set when the identity is new in the scope although units of the same command run there. */
+	identitySplit?: LspIdentitySplit;
+}
+
+/** Identity inputs besides `command`; {@link LspIdentitySplit} names those that differ. */
+export type LspIdentityField = "args" | "cwd" | "env" | "initializationOptions";
+
+/**
+ * Why a server got a new identity while units of the same command already run in
+ * its project: the identity inputs that differ from the closest such unit. Only
+ * names: values can hold credentials, and the identity is hashed for that reason.
+ */
+export interface LspIdentitySplit {
+	/** Unit key of the closest live unit of the same command. */
+	differsFrom: string;
+	/** Inputs whose values differ. */
+	fields: LspIdentityField[];
+	/** Differing key paths inside `env` and `initializationOptions`, prefixed with the field name. */
+	keys: string[];
+}
+
+/** The identity inputs of `a` and `b` that differ, by field and (for `env`, `initializationOptions`) key path. */
+export function diffServerIdentity(a: LspServerParams, b: LspServerParams): Pick<LspIdentitySplit, "fields" | "keys"> {
+	const fields: LspIdentityField[] = [];
+	const keys: string[] = [];
+	if (stableStringifyJson(a.args) !== stableStringifyJson(b.args)) fields.push("args");
+	if (a.cwd !== b.cwd) fields.push("cwd");
+	for (const field of ["env", "initializationOptions"] as const) {
+		const before = keys.length;
+		diffKeyPaths(a[field] ?? {}, b[field] ?? {}, field, keys);
+		if (keys.length > before) fields.push(field);
+	}
+	return { fields, keys };
+}
+
+/** Push to `out` every key path under `prefix` where `a` and `b` differ; arrays and scalars compare whole. */
+function diffKeyPaths(a: unknown, b: unknown, prefix: string, out: string[]): void {
+	if (isPlainObject(a) && isPlainObject(b)) {
+		for (const key of [...new Set([...Object.keys(a), ...Object.keys(b)])].sort()) {
+			diffKeyPaths(a[key], b[key], `${prefix}.${key}`, out);
+		}
+	} else if (a === undefined || b === undefined ? a !== b : stableStringifyJson(a) !== stableStringifyJson(b)) {
+		out.push(prefix);
+	}
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+	return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 /** Unit key of instance `index` of a server identity. */

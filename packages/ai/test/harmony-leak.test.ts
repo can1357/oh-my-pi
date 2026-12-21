@@ -1,5 +1,5 @@
 import { describe, expect, it } from "bun:test";
-import type { AssistantMessage, Model, ToolCall, Usage } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import {
 	createHarmonyAuditEvent,
 	detectHarmonyLeak,
@@ -9,9 +9,8 @@ import {
 	recoverHarmonyToolCall,
 	signalListLabel,
 } from "@oh-my-pi/pi-ai/utils/harmony-leak";
-import { buildModel } from "@oh-my-pi/pi-catalog/build";
-import type { ModelSpec } from "@oh-my-pi/pi-catalog/types";
 import corpus from "./fixtures/harmony-leak-corpus.json" with { type: "json" };
+import { assistantMessage, testModel } from "./helpers/uai2";
 
 interface CorpusPositive {
 	id: string;
@@ -29,68 +28,33 @@ const negatives = corpus.negatives as CorpusNegative[];
 
 // Mitigation is a provider-wide rule (`providers/openai-codex.kdl`), so any
 // Codex id resolves it; a bare spec keeps this independent of the bundled roster.
-const codexModel: Model = buildModel({
-	id: "gpt-5.5",
-	name: "GPT-5.5",
-	api: "openai-codex-responses",
-	provider: "openai-codex",
+const codexModel = testModel("openai-codex-responses", "openai-codex", "gpt-5.5", {
 	baseUrl: "https://chatgpt.com/backend-api/codex",
-	reasoning: true,
-	input: ["text", "image"],
-	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-	contextWindow: 272_000,
-	maxTokens: 128_000,
-} satisfies ModelSpec<"openai-codex-responses">);
-const anthropicModel: Model = buildModel({
-	id: "claude-sonnet-4-5",
-	name: "Claude Sonnet 4.5",
-	api: "anthropic-messages",
-	provider: "anthropic",
+});
+const anthropicModel = testModel("anthropic-messages", "anthropic", "claude-sonnet-4-5", {
 	baseUrl: "https://api.anthropic.com",
-	reasoning: true,
-	input: ["text", "image"],
-	cost: { input: 3, output: 15, cacheRead: 0.3, cacheWrite: 3.75 },
-	contextWindow: 200_000,
-	maxTokens: 64_000,
-} satisfies ModelSpec<"anthropic-messages">);
+});
 
-function createAssistantMessage(
-	content: AssistantMessage["content"],
-	stopReason: AssistantMessage["stopReason"] = "stop",
-): AssistantMessage {
-	return {
-		role: "assistant",
-		content,
-		api: "mock",
-		provider: "mock",
-		model: "mock-model",
-		usage: createUsage(),
-		stopReason,
-		timestamp: Date.now(),
-	};
+function makeToolCallMessage(toolName: string, input: string | null, argJson: string | null = null): AssistantMessage {
+	const args = input !== null ? { input } : argJson !== null ? (JSON.parse(argJson) as Record<string, unknown>) : {};
+	return assistantMessage([{ type: "toolCall", id: "call_test", name: toolName, arguments: args }]);
 }
 
-function createUsage(): Usage {
-	return {
-		input: 0,
-		output: 0,
-		cacheRead: 0,
-		cacheWrite: 0,
-		totalTokens: 0,
-		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-	};
+/** Detect (with a whole-payload-trailing boundary) and recover; `detection` must exist. */
+function detectAndRecover(message: AssistantMessage) {
+	const detection = detectHarmonyLeakInAssistantMessage(message, wholePayloadTrailing);
+	expect(detection).toBeDefined();
+	return { detection: detection!, recovered: recoverHarmonyToolCall(message, detection!) };
 }
 
-function makeToolCallMessage(toolName: string, input: string | null, argJson: string | null): AssistantMessage {
-	const callArgs: Record<string, unknown> =
-		input !== null ? { input } : argJson !== null ? (JSON.parse(argJson) as Record<string, unknown>) : {};
-	const toolCall: ToolCall = {
-		type: "toolCall",
-		id: "call_test",
-		name: toolName,
-		arguments: callArgs,
-	};
-	return createAssistantMessage([toolCall], "toolUse");
+/** Cleaned `input` of a recovered tool call: ends with the *** Abort sentinel and no longer carries the marker. */
+function expectAbortSentinel(recovered: AssistantMessage | undefined): string {
+	const block = recovered?.content[0];
+	if (block?.type !== "toolCall" || typeof block.arguments.input !== "string")
+		throw new Error("expected toolCall input");
+	expect(block.arguments.input).toMatch(/\n\*\*\* Abort\n$/);
+	expect(block.arguments.input).not.toContain("to=functions.");
+	return block.arguments.input;
 }
 
 // Corpus tool-arg entries are wholly-contaminated args captured from real
@@ -100,232 +64,138 @@ function makeToolCallMessage(toolName: string, input: string | null, argJson: st
 // garbage past the valid parse — to exercise tool-arg detection and recovery.
 const wholePayloadTrailing = () => 0;
 
-describe("isHarmonyLeakMitigationTarget", () => {
-	it("targets models enabled by resolved compatibility policy", () => {
-		expect(codexModel.compat).toMatchObject({ harmonyLeakMitigation: true });
-		expect(isHarmonyLeakMitigationTarget(codexModel)).toBe(true);
-	});
-
-	it("does not target models without the compatibility policy", () => {
-		expect(anthropicModel.compat).not.toMatchObject({ harmonyLeakMitigation: true });
-		expect(isHarmonyLeakMitigationTarget(anthropicModel)).toBe(false);
-	});
+it("isHarmonyLeakMitigationTarget follows the resolved compatibility policy", () => {
+	expect(codexModel.compat).toMatchObject({ harmonyLeakMitigation: true });
+	expect(isHarmonyLeakMitigationTarget(codexModel)).toBe(true);
+	expect(isHarmonyLeakMitigationTarget(anthropicModel)).toBe(false);
 });
 
-describe("detectHarmonyLeak — negative cases (must NOT trip)", () => {
-	for (const neg of negatives) {
-		it(neg.name, () => {
-			// Base content guards (co-signal requirement, fence exemption) are
-			// surface-independent; the extra `tool_arg` `T`-gate would mask them, so
-			// assert them on a surface without it — a pass proves the heuristics.
-			const detection = detectHarmonyLeak(neg.input, "assistant_text");
-			expect(detection).toBeUndefined();
-		});
-	}
-
-	it("user prose mentioning marker is not scanned (caller responsibility)", () => {
-		// Sanity: detector itself fires on bare M only when paired with co-signals.
-		// User-message exemption is enforced by the call site, not the detector.
-		const harmless = "I read about to=functions.edit in the docs.";
-		expect(detectHarmonyLeak(harmless, "assistant_text")).toBeUndefined();
+describe("detectHarmonyLeak", () => {
+	// Base content guards (co-signal requirement, fence exemption) are surface-independent; the extra `tool_arg`
+	// `T`-gate would mask them, so negatives run on a surface without it. User-message exemption is the caller's.
+	it.each([
+		...negatives.map(neg => [neg.name, neg.input] as const),
+		["user prose mentioning the marker", "I read about to=functions.edit in the docs."] as const,
+	])("does not trip on %s", (_name, input) => {
+		expect(detectHarmonyLeak(input, "assistant_text")).toBeUndefined();
 	});
 
-	it("streaming chunk-boundary split does not trip on partial marker", () => {
-		// Detector only fires once the full marker resolves in the buffer.
+	it("does not trip on a partial marker split at a streaming chunk boundary", () => {
 		expect(detectHarmonyLeak("...to=funct", "tool_arg")).toBeUndefined();
 		expect(detectHarmonyLeak("...to=functions.", "tool_arg")).toBeUndefined();
 	});
-});
 
-describe("detectHarmonyLeak — positive corpus cases (must trip with co-signal)", () => {
-	for (const pos of positives) {
-		const surfaceText = pos.input ?? pos.argJson;
-		if (surfaceText === null) continue;
-		it(`${pos.id} (${pos.kind}) trips with co-signals`, () => {
-			// Production feeds no boundary, so tool_arg stays inert. These corpus
-			// payloads are wholly-contaminated args from real leaks, so a boundary at
-			// 0 treats the whole payload as trailing and exercises the heuristics.
-			const detection = detectHarmonyLeak(surfaceText, "tool_arg", {
+	it.each(positives.filter(pos => (pos.input ?? pos.argJson) !== null).map(pos => [pos.id, pos] as const))(
+		"%s trips with M plus a co-signal",
+		(_id, pos) => {
+			const detection = detectHarmonyLeak((pos.input ?? pos.argJson)!, "tool_arg", {
 				toolName: pos.kind === "eval" ? "eval" : "edit",
 				parsedEnd: 0,
 			});
-			expect(detection).toBeDefined();
-			// Every signal that did fire must include `M` plus at least one co-signal.
+			expect(detection?.signals.length).toBeGreaterThan(0);
 			for (const signal of detection!.signals) {
 				expect(signal.classes.length).toBeGreaterThanOrEqual(2);
 				expect(signal.classes).toContain("M");
 			}
-		});
-	}
-});
+		},
+	);
 
-describe("detectHarmonyLeak — tool_arg T-gate", () => {
-	// The strongest co-signals (channel word + marker + CJK) that a legitimate
-	// edit of these very fixtures would carry inside its `input` argument.
-	const embedded = "header line one\nanalysis to=functions.edit code 大发官网";
-
-	it("does not trip on tool_arg without a parse boundary (no false hard-abort)", () => {
+	it("gates tool_arg detection on the marker trailing the parse boundary", () => {
+		// The strongest co-signals a legitimate edit of these very fixtures would carry inside its `input`.
+		const embedded = "header line one\nanalysis to=functions.edit code 大发官网";
+		// No boundary (production default) or marker before it: no false hard-abort.
 		expect(detectHarmonyLeak(embedded, "tool_arg")).toBeUndefined();
-	});
-
-	it("trips the same content on a non-tool surface (gate is tool_arg-specific)", () => {
-		const detection = detectHarmonyLeak(embedded, "assistant_text");
-		expect(detection).toBeDefined();
-		expect(detection!.signals.some(s => s.classes.includes("M"))).toBe(true);
-	});
-
-	it("does not trip when the marker precedes the parse boundary (embedded content)", () => {
-		// Whole payload is structurally valid → marker is before parsedEnd → no `T`.
 		expect(detectHarmonyLeak(embedded, "tool_arg", { parsedEnd: embedded.length })).toBeUndefined();
-	});
-
-	it("trips when the marker trails the parse boundary (real leak signature)", () => {
-		const boundary = embedded.indexOf("analysis");
-		const detection = detectHarmonyLeak(embedded, "tool_arg", { parsedEnd: boundary });
-		expect(detection).toBeDefined();
-		// Every fired signal carries the `T` co-signal the gate requires.
-		expect(detection!.signals.every(s => s.classes.includes("T"))).toBe(true);
+		// The gate is tool_arg-specific.
+		expect(detectHarmonyLeak(embedded, "assistant_text")?.signals.some(s => s.classes.includes("M"))).toBe(true);
+		const trailing = detectHarmonyLeak(embedded, "tool_arg", { parsedEnd: embedded.indexOf("analysis") });
+		expect(trailing?.signals.length).toBeGreaterThan(0);
+		expect(trailing!.signals.every(s => s.classes.includes("T"))).toBe(true);
 	});
 });
 
-describe("recoverHarmonyToolCall — edit DSL", () => {
-	const editDsl = positives.filter(p => p.kind === "edit_dsl");
-	for (const fix of editDsl) {
-		it(`${fix.id}: produces an args-truncated message ending with the *** Abort sentinel`, () => {
+const editDsl = positives.filter(p => p.kind === "edit_dsl");
+const editJson = positives.filter(p => p.kind === "edit_json");
+
+describe("recoverHarmonyToolCall", () => {
+	it.each(editDsl.map(fix => [fix.id, fix] as const))(
+		"%s: edit DSL truncates args to the *** Abort sentinel",
+		(_id, fix) => {
 			const message = makeToolCallMessage("edit", fix.input, fix.argJson);
-			const detection = detectHarmonyLeakInAssistantMessage(message, wholePayloadTrailing);
-			expect(detection).toBeDefined();
-			const recovered = recoverHarmonyToolCall(message, detection!);
-			expect(recovered).toBeDefined();
-
-			const recoveredCall = recovered!.message.content[0];
-			expect(recoveredCall.type).toBe("toolCall");
-			if (recoveredCall.type !== "toolCall") return; // narrow
-
-			const cleanInput = recoveredCall.arguments.input;
-			expect(typeof cleanInput).toBe("string");
-			expect(cleanInput as string).toMatch(/\n\*\*\* Abort\n$/);
+			const { recovered } = detectAndRecover(message);
 			// The cleaned input is a strict prefix of the original (plus the sentinel).
-			expect((cleanInput as string).length).toBeLessThan(fix.input!.length + 16);
-			expect((cleanInput as string).includes("to=functions.")).toBe(false);
-
+			expect(expectAbortSentinel(recovered?.message).length).toBeLessThan(fix.input!.length + 16);
 			// Encrypted reasoning blob is dropped (we cannot validate it isn't contaminated).
 			expect(recovered!.message.providerPayload).toBeUndefined();
+			expect(recovered!.removed).toContain("to=functions.");
+			// Idempotent: the cleaned message no longer trips.
+			expect(detectHarmonyLeakInAssistantMessage(recovered!.message, wholePayloadTrailing)).toBeUndefined();
+		},
+	);
 
-			// Removed substring is non-empty and contains the marker we cut.
-			expect(recovered!.removed.length).toBeGreaterThan(0);
-			expect(recovered!.removed.includes("to=functions.")).toBe(true);
-		});
-	}
+	it.each(positives.filter(p => p.kind === "eval").map(fix => [fix.id, fix] as const))(
+		"%s: eval cleaned input ends with the *** Abort sentinel",
+		(_id, fix) => {
+			expectAbortSentinel(detectAndRecover(makeToolCallMessage("eval", fix.input, fix.argJson)).recovered?.message);
+		},
+	);
 
-	it("idempotence: re-running detect+recover on the cleaned message is a no-op", () => {
-		const fix = editDsl[0];
-		const message = makeToolCallMessage("edit", fix.input, fix.argJson);
-		const detection = detectHarmonyLeakInAssistantMessage(message, wholePayloadTrailing)!;
-		const recovered = recoverHarmonyToolCall(message, detection)!;
-		const second = detectHarmonyLeakInAssistantMessage(recovered.message, wholePayloadTrailing);
-		expect(second).toBeUndefined();
-	});
-
-	it("rejects edit input that doesn't look like the patch DSL", () => {
-		// Apply_patch envelope shape — its parser doesn't recognize *** Abort,
-		// so we fall through to abort-and-retry rather than recover.
-		const applyPatchInput =
-			"*** Begin Patch\n*** Update File: a.ts\n@@\n-old\n+new\n*** End Patch\n analysis to=functions.edit code 大发官网";
-		const message = makeToolCallMessage("edit", applyPatchInput, null);
-		const detection = detectHarmonyLeakInAssistantMessage(message, wholePayloadTrailing)!;
-		expect(detection).toBeDefined();
-		const recovered = recoverHarmonyToolCall(message, detection);
-		expect(recovered).toBeUndefined();
-	});
-});
-
-describe("recoverHarmonyToolCall — edit JSON-schema (must NOT recover)", () => {
-	for (const fix of positives.filter(p => p.kind === "edit_json")) {
-		it(`${fix.id}: detects but refuses to recover`, () => {
-			const message = makeToolCallMessage("edit", fix.input, fix.argJson);
-			const detection = detectHarmonyLeakInAssistantMessage(message, wholePayloadTrailing);
-			expect(detection).toBeDefined();
-			const recovered = recoverHarmonyToolCall(message, detection!);
-			// argJson cases either lack a string `input` field, or their `input`
-			// doesn't start with `@<path>` — both go to abort-and-retry.
-			expect(recovered).toBeUndefined();
-		});
-	}
-});
-
-describe("recoverHarmonyToolCall — eval", () => {
-	for (const fix of positives.filter(p => p.kind === "eval")) {
-		it(`${fix.id}: cleaned input ends with *** Abort sentinel`, () => {
-			const message = makeToolCallMessage("eval", fix.input, fix.argJson);
-			const detection = detectHarmonyLeakInAssistantMessage(message, wholePayloadTrailing);
-			expect(detection).toBeDefined();
-			const recovered = recoverHarmonyToolCall(message, detection!);
-			expect(recovered).toBeDefined();
-			const block = recovered!.message.content[0];
-			if (block.type !== "toolCall") throw new Error("expected toolCall");
-			const cleanInput = block.arguments.input;
-			expect(typeof cleanInput).toBe("string");
-			expect(cleanInput as string).toMatch(/\n\*\*\* Abort\n$/);
-			expect((cleanInput as string).includes("to=functions.")).toBe(false);
-		});
-	}
-});
-
-describe("recoverHarmonyToolCall — unsupported tools", () => {
-	it("returns undefined for tools not in the recovery registry", () => {
-		const text =
-			'{"path":"src/foo.ts","sel":"raw"}' /* legitimate-looking */ +
-			" \tchangedFiles to=functions.read code  天天中彩票";
-		const message = makeToolCallMessage("read", text, null);
-		const detection = detectHarmonyLeakInAssistantMessage(message, wholePayloadTrailing);
-		// Detector trips because of `G` (changedFiles) + `M`.
-		expect(detection).toBeDefined();
-		// But `read` is not in RECOVERY_REGISTRY, so no recovery offered.
-		const recovered = recoverHarmonyToolCall(message, detection!);
-		expect(recovered).toBeUndefined();
+	it.each([
+		// argJson cases lack a string `input`, or their `input` doesn't start with `@<path>`.
+		...editJson.map(
+			fix => [`${fix.id} (edit JSON-schema)`, makeToolCallMessage("edit", fix.input, fix.argJson)] as const,
+		),
+		// Apply_patch envelope: its parser doesn't recognize *** Abort, so abort-and-retry instead.
+		[
+			"apply_patch-shaped edit input",
+			makeToolCallMessage(
+				"edit",
+				"*** Begin Patch\n*** Update File: a.ts\n@@\n-old\n+new\n*** End Patch\n analysis to=functions.edit code 大发官网",
+			),
+		] as const,
+		// `read` trips (`G` changedFiles + `M`) but is not in the recovery registry.
+		[
+			"a tool outside the recovery registry",
+			makeToolCallMessage(
+				"read",
+				'{"path":"src/foo.ts","sel":"raw"} \tchangedFiles to=functions.read code  天天中彩票',
+			),
+		] as const,
+	])("detects but refuses to recover %s", (_label, message) => {
+		expect(detectAndRecover(message).recovered).toBeUndefined();
 	});
 });
 
 describe("extractHarmonyRemoved", () => {
-	it("returns the contaminated tail of a tool argument", () => {
-		const fix = positives.filter(p => p.kind === "edit_json")[0];
-		const message = makeToolCallMessage("edit", fix.input, fix.argJson);
-		const detection = detectHarmonyLeakInAssistantMessage(message, wholePayloadTrailing)!;
-		const removed = extractHarmonyRemoved(message, detection);
-		expect(removed.length).toBeGreaterThan(0);
-		expect(removed.startsWith("to=functions.")).toBe(true);
-	});
+	it("returns the contaminated tail of a tool argument or an assistant text block", () => {
+		const fix = editJson[0];
+		const toolMessage = makeToolCallMessage("edit", fix.input, fix.argJson);
+		const toolDetection = detectHarmonyLeakInAssistantMessage(toolMessage, wholePayloadTrailing)!;
+		expect(extractHarmonyRemoved(toolMessage, toolDetection)).toStartWith("to=functions.");
 
-	it("returns the contaminated tail of an assistant text block", () => {
-		const text = "Some prose. analysis to=functions.edit code 大发官网";
-		const message = createAssistantMessage([{ type: "text", text }], "stop");
-		const detection = detectHarmonyLeakInAssistantMessage(message)!;
-		const removed = extractHarmonyRemoved(message, detection);
-		expect(removed.length).toBeGreaterThan(0);
-		expect(removed.includes("to=functions.")).toBe(true);
+		const textMessage = assistantMessage([
+			{ type: "text", text: "Some prose. analysis to=functions.edit code 大发官网" },
+		]);
+		const textDetection = detectHarmonyLeakInAssistantMessage(textMessage)!;
+		expect(extractHarmonyRemoved(textMessage, textDetection)).toContain("to=functions.");
 	});
 });
 
 describe("createHarmonyAuditEvent", () => {
 	it("captures sha + redacted preview by default; raw blob hidden", () => {
-		const fix = positives.filter(p => p.kind === "edit_dsl")[0];
-		const message = makeToolCallMessage("edit", fix.input, fix.argJson);
-		const detection = detectHarmonyLeakInAssistantMessage(message, wholePayloadTrailing)!;
-		const recovered = recoverHarmonyToolCall(message, detection)!;
+		const fix = editDsl[0];
+		const { detection, recovered } = detectAndRecover(makeToolCallMessage("edit", fix.input, fix.argJson));
 		const event = createHarmonyAuditEvent({
 			action: "truncate_resume",
 			detection,
 			model: codexModel,
 			retryN: 0,
-			removed: recovered.removed,
+			removed: recovered!.removed,
 		});
-		expect(event.removedLen).toBe(recovered.removed.length);
+		expect(event.removedLen).toBe(recovered!.removed.length);
 		expect(event.removedSha8).toMatch(/^[0-9a-f]{8}$/);
-		// Default: no raw blob.
 		expect(event.removedBlob).toBeUndefined();
-		// Preview is non-empty and obeys the junk-only redaction (every
-		// non-junk char becomes `·`; marker tokens are kept verbatim).
+		// Junk-only redaction: every non-junk char becomes `·`; marker tokens are kept verbatim.
 		expect(event.removedPreview.length).toBeGreaterThan(0);
 		expect(event.signal).toBe(signalListLabel(detection.signals));
 	});

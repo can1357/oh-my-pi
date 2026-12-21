@@ -10,6 +10,7 @@ import { OAuthCallbackFlow } from "@oh-my-pi/pi-ai/oauth/callback-server";
 import type { OAuthController, OAuthCredentials } from "@oh-my-pi/pi-ai/oauth/types";
 import type { FetchImpl } from "@oh-my-pi/pi-ai/types";
 import { getActiveProfile } from "@oh-my-pi/pi-utils/dirs";
+import { wrapFetchForExtraCa } from "@oh-my-pi/pi-utils";
 import type { OAuthCredential } from "../session/auth-storage";
 import { buildWellKnownUrls } from "./oauth-discovery";
 
@@ -92,6 +93,22 @@ export interface MCPStoredOAuthCredential extends OAuthCredential {
 	 * Unset on legacy credentials minted before issue #3502's fix.
 	 */
 	authorizationUrl?: string;
+	/**
+	 * Scope the grant holds (space-separated): the token response's `scope`
+	 * (RFC 6749 §5.1), else the authorization request's. Sent again on refresh,
+	 * and updated from the refresh response: Microsoft Entra v2 refuses a
+	 * refresh that names no scope when the client is also the resource
+	 * (AADSTS90009), and §6 forbids asking for more than was granted. Unset on
+	 * credentials minted before it was kept.
+	 */
+	scope?: string;
+	/**
+	 * Whether the token response that minted the login named no `expires_in`:
+	 * `expires` is then a one-hour guess, so a login that cannot refresh is
+	 * still sent after it. Only `false` makes an expired, unrefreshable login
+	 * need a new one; credentials minted before it was kept are unset.
+	 */
+	expiresInferred?: boolean;
 }
 
 const DEFAULT_PORT = 3000;
@@ -361,6 +378,9 @@ export class MCPOAuthFlow extends OAuthCallbackFlow {
 	#codeVerifier?: string;
 	#fetch: FetchImpl;
 	#resource?: string;
+	#requestedScope?: string;
+	#grantedScope?: string;
+	#expiresInferred = false;
 	/**
 	 * Details of a rejected dynamic client-registration attempt. Populated by
 	 * {@link #tryRegisterClient} when the provider advertises a registration
@@ -384,7 +404,7 @@ export class MCPOAuthFlow extends OAuthCallbackFlow {
 	) {
 		super(ctrl, resolveCallbackOptions(config));
 		this.#resolvedClientId = this.#resolveClientId(config);
-		this.#fetch = config.fetch ?? ctrl.fetch ?? fetch;
+		this.#fetch = config.fetch ?? ctrl.fetch ?? wrapFetchForExtraCa(fetch);
 		this.#resource = this.#filterResourceIndicator(
 			resolveResourceUri(config.resource ?? this.#resourceFromAuthorizationUrl(config.authorizationUrl)),
 		);
@@ -421,8 +441,27 @@ export class MCPOAuthFlow extends OAuthCallbackFlow {
 	get authorizationUrl(): string {
 		return this.config.authorizationUrl;
 	}
+	/**
+	 * Scope to persist for refresh: what the token response says was granted
+	 * (RFC 6749 §5.1), else what the authorization request asked for. A refresh
+	 * must not ask for more than was granted (§6).
+	 */
+	get grantedScope(): string | undefined {
+		return this.#grantedScope ?? this.#requestedScope;
+	}
+
+	/** Whether the token response named no `expires_in`, so the login's `expires` is a one-hour guess. */
+	get expiresInferred(): boolean {
+		return this.#expiresInferred;
+	}
 
 	async generateAuthUrl(state: string, redirectUri: string): Promise<{ url: string; instructions?: string }> {
+		// The server names this URL (a challenge's `realm` included) and the login opens it with the OS handler:
+		// any other scheme would launch whatever app owns it (`file:`, `ms-settings:`, …).
+		const authProtocol = new URL(this.config.authorizationUrl).protocol;
+		if (authProtocol !== "http:" && authProtocol !== "https:") {
+			throw new Error(`OAuth authorization URL must use http or https, not ${authProtocol}`);
+		}
 		if (!this.#resolvedClientId) {
 			await this.#tryRegisterClient(redirectUri);
 			// `unapproved_client` explicitly establishes that registration cannot
@@ -451,6 +490,7 @@ export class MCPOAuthFlow extends OAuthCallbackFlow {
 		if (this.config.scopes && !params.get("scope")) {
 			params.set("scope", this.config.scopes);
 		}
+		this.#requestedScope = params.get("scope")?.trim() || undefined;
 		const prompt = this.config.prompt ?? (hasOAuthScope(params.get("scope"), "offline_access") ? "consent" : "");
 		if (prompt && !params.get("prompt")) {
 			params.set("prompt", prompt);
@@ -549,6 +589,7 @@ export class MCPOAuthFlow extends OAuthCallbackFlow {
 			token_type?: string;
 			error?: string;
 			error_description?: string;
+			scope?: string;
 		};
 
 		// Some providers (e.g. the Slack Web API) signal failure with HTTP 200 and
@@ -560,8 +601,10 @@ export class MCPOAuthFlow extends OAuthCallbackFlow {
 		}
 
 		// Calculate expiry timestamp
+		this.#expiresInferred = data.expires_in == null;
 		const expiresIn = data.expires_in ?? 3600; // Default to 1 hour
 		const expires = Date.now() + expiresIn * 1000;
+		this.#grantedScope = typeof data.scope === "string" ? data.scope.trim() || undefined : undefined;
 
 		return {
 			access: data.access_token,
@@ -805,6 +848,8 @@ export interface RefreshMCPOAuthTokenOptions {
 	 * Preserved advertised resources leave this false/undefined.
 	 */
 	stripSameOriginResource?: boolean;
+	/** Scopes to request on refresh (the original grant's). Omitted when unset. */
+	scope?: string;
 }
 
 /**
@@ -818,9 +863,11 @@ export async function refreshMCPOAuthToken(
 	clientSecret?: string,
 	resourceOrOpts?: string | RefreshMCPOAuthTokenOptions,
 	opts?: RefreshMCPOAuthTokenOptions,
-): Promise<OAuthCredentials> {
-	const optsFromTrailing = typeof resourceOrOpts === "string" ? opts : resourceOrOpts;
-	const fetchImpl: FetchImpl = optsFromTrailing?.fetch ?? fetch;
+): Promise<OAuthCredentials & { scope?: string }> {
+	// Only an object in the fifth position is the options; a positional
+	// `undefined` resource keeps the trailing options.
+	const optsFromTrailing = typeof resourceOrOpts === "object" ? resourceOrOpts : opts;
+	const fetchImpl: FetchImpl = optsFromTrailing?.fetch ?? wrapFetchForExtraCa(fetch);
 	const resource = typeof resourceOrOpts === "string" ? resourceOrOpts : undefined;
 	// Filter against the authorization-server origin when known (RFC 8414
 	// permits authorize/token endpoints on separate origins). Fall back to
@@ -840,6 +887,8 @@ export async function refreshMCPOAuthToken(
 	});
 	if (resolvedResource) params.set("resource", resolvedResource);
 	if (clientSecret) params.set("client_secret", clientSecret);
+	const scope = optsFromTrailing?.scope?.trim();
+	if (scope) params.set("scope", scope);
 
 	const response = await fetchImpl(tokenUrl, {
 		method: "POST",
@@ -857,11 +906,14 @@ export async function refreshMCPOAuthToken(
 		access_token: string;
 		refresh_token?: string;
 		expires_in?: number;
+		scope?: string;
 	};
 	const expiresIn = data.expires_in ?? 3600;
+	const grantedScope = typeof data.scope === "string" ? data.scope.trim() : "";
 	return {
 		access: data.access_token,
 		refresh: data.refresh_token ?? refreshToken,
 		expires: Date.now() + expiresIn * 1000,
+		...(grantedScope ? { scope: grantedScope } : {}),
 	};
 }

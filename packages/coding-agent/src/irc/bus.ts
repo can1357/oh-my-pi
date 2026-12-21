@@ -9,7 +9,7 @@
  * boundary (see AgentSession.deliverIrcMessage).
  */
 
-import { type IrcDeliveryReceipt, type IrcMessage } from "@oh-my-pi/pi-tui/tools/irc";
+import { type IrcDeliveryReceipt, type IrcMessage } from "./irc-types";
 import { logger, Snowflake } from "@oh-my-pi/pi-utils";
 import { type AgentLifecycleApi, AgentLifecycleManager } from "../registry/agent-lifecycle";
 import { AgentRegistry, type AgentRegistryApi, MAIN_AGENT_ID } from "../registry/agent-registry";
@@ -109,7 +109,23 @@ export interface IrcBusApi {
 	unreadCount(agentId: string): number;
 	/** Count a settled job of agent `from` owned by `to` as `from`'s reply to `to`. */
 	recordReply(from: string, to: string): void;
+	/**
+	 * Route messages for `agentId`, an agent with no local session (one an extension runs elsewhere), to `receive`
+	 * instead of a session. A send awaits it: resolving is an `injected` receipt, throwing a `failed` one carrying
+	 * the error. One receiver per id; a second attach throws. Returns the detach.
+	 */
+	attachReceiver(agentId: string, receive: IrcReceiver): () => void;
+	/** Whether a receiver is attached for `agentId`. */
+	hasReceiver(agentId: string): boolean;
+	/**
+	 * Hand an operator's message straight to the receiver of `agentId`, outside peer messaging: no send marks, no
+	 * relay into the main transcript, no mesh. Rejects with the receiver's error, or when none is attached.
+	 */
+	handToReceiver(agentId: string, message: Pick<IrcMessage, "from" | "body">): Promise<void>;
 }
+
+/** Takes messages for an agent with no local session; see {@link IrcBusApi.attachReceiver}. */
+export type IrcReceiver = (message: IrcMessage) => void | Promise<void>;
 
 export class IrcBus implements IrcBusApi {
 	static #global: IrcBusApi | undefined;
@@ -163,6 +179,7 @@ export class IrcBus implements IrcBusApi {
 	readonly #lastJobReply = new Map<string, Map<string, SendMark>>();
 	/** Last {@link SendMark.seq} handed out, taken when a send starts. */
 	#sendSeq = 0;
+	readonly #receivers = new Map<string, IrcReceiver>();
 
 	constructor(registry: AgentRegistryApi = AgentRegistry.global(), lifecycle?: AgentLifecycleApi) {
 		this.#registry = registry;
@@ -201,6 +218,24 @@ export class IrcBus implements IrcBusApi {
 			}
 		}
 		return receipt;
+	}
+
+	attachReceiver(agentId: string, receive: IrcReceiver): () => void {
+		if (this.#receivers.has(agentId)) throw new Error(`Agent "${agentId}" already has a message receiver.`);
+		this.#receivers.set(agentId, receive);
+		return () => {
+			if (this.#receivers.get(agentId) === receive) this.#receivers.delete(agentId);
+		};
+	}
+
+	hasReceiver(agentId: string): boolean {
+		return this.#receivers.has(agentId);
+	}
+
+	async handToReceiver(agentId: string, message: Pick<IrcMessage, "from" | "body">): Promise<void> {
+		const receive = this.#receivers.get(agentId);
+		if (!receive) throw new Error(`Agent "${agentId}" has no message receiver.`);
+		await receive({ ...message, to: agentId, id: Snowflake.next(), ts: Date.now() });
 	}
 
 	park(msg: Omit<IrcMessage, "id" | "ts">): IrcMessage {
@@ -285,7 +320,7 @@ export class IrcBus implements IrcBusApi {
 		const mesh = ref || options.localOnly ? undefined : agentMesh();
 		const peer = mesh && parsePeerAddress(message.to);
 		if (mesh && peer && peer.pid !== process.pid) {
-			// Another omp instance in this project: the mesh forwards it, and the
+			// Another omp instance (any project): the mesh forwards it, and the
 			// recipient's own bus decides how it lands.
 			return mesh.send(peer, message.from, message.body, message.progress);
 		}
@@ -303,6 +338,18 @@ export class IrcBus implements IrcBusApi {
 				outcome: "failed",
 				error: `Agent "${message.to}" is a read-only advisor transcript and cannot be messaged.`,
 			};
+		}
+
+		// An agent without a local session (an extension runs it elsewhere) takes messages through its receiver.
+		const receive = this.#receivers.get(message.to);
+		if (receive) {
+			try {
+				await receive(message);
+			} catch (error) {
+				return { to: message.to, outcome: "failed", error: error instanceof Error ? error.message : String(error) };
+			}
+			this.#relayToMainUi(message);
+			return { to: message.to, outcome: "injected" };
 		}
 
 		// A `parked` or killed (`aborted`) recipient always needs the lifecycle to
@@ -525,7 +572,12 @@ export class IrcBus implements IrcBusApi {
 			customType: "irc:relay",
 			content: `[IRC \`${message.from}\` → \`${message.to}\`]\n\n${message.body}`,
 			display: true,
-			details: { from: message.from, to: message.to, body: message.body },
+			details: {
+				from: message.from,
+				...(message.fromLabel ? { fromLabel: message.fromLabel } : {}),
+				to: message.to,
+				body: message.body,
+			},
 			attribution: "agent",
 			timestamp: message.ts,
 		};

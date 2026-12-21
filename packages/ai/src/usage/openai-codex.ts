@@ -19,7 +19,13 @@ import type {
 import { isRecord } from "../utils";
 import { normalizeCodexBaseUrl } from "./openai-codex-base-url";
 import { listCodexResetCredits } from "./openai-codex-reset";
-import { buildUsageAmount as buildCounterAmount, HOUR_MS, usageStatus } from "./shared";
+import {
+	buildUsageAmount as buildCounterAmount,
+	HOUR_MS,
+	percentUsageAmount,
+	throwOnUsageAuthFailure,
+	usageStatus,
+} from "./shared";
 
 const CODEX_USAGE_PATH = "wham/usage";
 const CODEX_VERIFIED_ACCESS_PATH = "accounts/verified_access";
@@ -402,20 +408,7 @@ function buildUsageWindow(window: ParsedUsageWindow, key: string, nowMs: number)
 }
 
 function buildUsageAmount(window: ParsedUsageWindow): UsageAmount {
-	const usedPercent = window.usedPercent;
-	if (usedPercent === undefined) {
-		return { unit: "percent" };
-	}
-	const clamped = Math.min(Math.max(usedPercent, 0), 100);
-	const usedFraction = clamped / 100;
-	return {
-		used: clamped,
-		limit: 100,
-		remaining: Math.max(0, 100 - clamped),
-		usedFraction,
-		remainingFraction: Math.max(0, 1 - usedFraction),
-		unit: "percent",
-	};
+	return window.usedPercent === undefined ? { unit: "percent" } : percentUsageAmount(window.usedPercent);
 }
 
 function buildUsageStatus(args: { usedFraction?: number; explicitlyAllowed: boolean }): UsageLimit["status"] {
@@ -658,12 +651,7 @@ export const openaiCodexUsageProvider: UsageProvider = {
 				// A rejected token must purge the cached report and fail the health
 				// check: only a thrown auth status does that, while `null` is the
 				// transient-failure path that keeps serving last-good quota.
-				if (response.status === 401 || response.status === 403) {
-					throw new ProviderHttpError(
-						`Codex usage endpoint returned ${response.status} ${response.statusText}`.trim(),
-						response.status,
-					);
-				}
+				throwOnUsageAuthFailure(response, "Codex");
 				ctx.logger?.warn("Codex usage request failed", { status: response.status, provider: params.provider });
 				return null;
 			}
@@ -917,6 +905,7 @@ function isCodexSparkRequest(context?: CredentialRankingContext): boolean {
 	return context?.modelId !== undefined && quotaTierFor("openai-codex", context.modelId) === "spark";
 }
 
+/** Map Codex quota reports to credential ranking and request-scoped backoff. */
 export const codexRankingStrategy: CredentialRankingStrategy = {
 	planGate(context) {
 		const requirement = resolveOpenAICodexPlanRequirement(context.modelId);
@@ -973,7 +962,13 @@ export const codexRankingStrategy: CredentialRankingStrategy = {
 			const windowId = key === "secondary" ? "7d" : "1h";
 			return limits.find(l => l.scope.windowId?.toLowerCase() === windowId);
 		};
-		return { primary: findLimit("primary"), secondary: findLimit("secondary") };
+		const primary = findLimit("primary");
+		// Codex can report the weekly meter in its primary slot. The 7d
+		// fallback above ranks it as secondary, not as a short window.
+		return {
+			primary: primary?.scope.windowId?.toLowerCase() === "7d" ? undefined : primary,
+			secondary: findLimit("secondary"),
+		};
 	},
 	windowDefaults: { primaryMs: 60 * 60 * 1000, secondaryMs: 7 * 24 * 60 * 60 * 1000 },
 	hasPriorityBoost(primary, primaryUncapped = false, context) {

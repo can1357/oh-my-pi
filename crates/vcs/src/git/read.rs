@@ -6,16 +6,19 @@ use std::{
 };
 
 use gix::bstr::ByteSlice;
+use tokio_util::sync::CancellationToken;
 
 use super::{
 	GitRepo,
+	filter::WorktreeFilter,
 	open::{load_index_or_empty, status_with_fresh_index},
 };
 use crate::{
 	error::{Error, Result},
 	types::{
-		CommitAuthor, CommitDetails, HeadState, ShowResult, StatusOptions, StatusSummary, TreeEntry,
-		UntrackedMode, WorktreeEntry,
+		CommitAuthor, CommitDetails, HeadState, LogEntry, LogOptions, ShowResult, StatusOptions,
+		StatusSummary, TreeDirEntry, TreeEntry, TreeEntryInfo, TreeNodeKind, UntrackedMode,
+		WorktreeEntry,
 	},
 };
 
@@ -150,7 +153,7 @@ impl GitRepo {
 			let id = reference
 				.peel_to_id()
 				.map_err(|err| Error::backend("git tags", err))?;
-			if id.to_string() == target
+			if id == target
 				&& let Some(name) = reference
 					.name()
 					.as_bstr()
@@ -252,6 +255,20 @@ impl GitRepo {
 		{
 			if git_dir.join(marker).exists() {
 				return Ok(Some(kind));
+			}
+		}
+		if let Ok(todo) = std::fs::read_to_string(git_dir.join("sequencer/todo")) {
+			for line in todo.lines().map(str::trim) {
+				if line.is_empty() || line.starts_with('#') {
+					continue;
+				}
+				if line.starts_with("revert ") {
+					return Ok(Some("revert"));
+				}
+				if line.starts_with("pick ") {
+					return Ok(Some("cherry-pick"));
+				}
+				break;
 			}
 		}
 		if self.is_reftable() {
@@ -470,6 +487,36 @@ impl GitRepo {
 		Ok(config.string(key).is_some())
 	}
 
+	/// Whether the repository's common git directory is configured as bare
+	/// (`core.bare = true`), resolving repository-local includes and
+	/// `config.worktree` without global/system configuration or environment
+	/// overrides. Never invokes git.
+	pub fn is_common_repo_bare(&self) -> Result<bool> {
+		let common_dir = &self.info().common_dir;
+		let Some(config) = load_local_config(common_dir.join("config"), common_dir)? else {
+			return Ok(common_dir.file_name().is_none_or(|n| n != ".git"));
+		};
+		let wt_has_worktree = if matches!(config.boolean("extensions.worktreeConfig"), Ok(Some(true)))
+			&& let Some(wt) = load_local_config(common_dir.join("config.worktree"), common_dir)?
+		{
+			match wt.boolean("core.bare") {
+				Ok(Some(bare)) => return Ok(bare),
+				Err(err) => return Err(Error::backend("git config", err)),
+				Ok(None) => {},
+			}
+			wt.string("core.worktree").is_some()
+		} else {
+			false
+		};
+		match config.boolean("core.bare") {
+			Ok(Some(bare)) => Ok(bare),
+			Err(err) => Err(Error::backend("git config", err)),
+			Ok(None) => Ok(!wt_has_worktree
+				&& config.string("core.worktree").is_none()
+				&& common_dir.file_name().is_none_or(|n| n != ".git")),
+		}
+	}
+
 	/// Read a scalar git config value.
 	pub fn config_get(&self, key: &str) -> Result<Option<String>> {
 		if self.is_reftable() {
@@ -623,6 +670,203 @@ impl GitRepo {
 		Ok(out)
 	}
 
+	/// Return structured commit log entries with optional range, path, and
+	/// case-insensitive message substring filters. `cancel` stops the
+	/// in-process walk with [`Error::Canceled`].
+	pub fn log_commits(
+		&self,
+		options: &LogOptions,
+		cancel: &CancellationToken,
+	) -> Result<Vec<LogEntry>> {
+		if options.limit == 0 {
+			return Ok(Vec::new());
+		}
+		if options.rev.is_none() && options.base.is_none() && self.head_sha()?.is_none() {
+			return Ok(Vec::new());
+		}
+		let mut args = vec![
+			"log".to_owned(),
+			"--no-show-signature".to_owned(),
+			"-z".to_owned(),
+			format!("--max-count={}", options.limit),
+			"--format=%H%x00%h%x00%an%x00%aI%x00%s".to_owned(),
+		];
+		if let Some(needle) = options.grep.as_deref().filter(|s| !s.is_empty()) {
+			args.push("--fixed-strings".to_owned());
+			args.push("-i".to_owned());
+			args.push(format!("--grep={needle}"));
+		}
+		args.push("--end-of-options".to_owned());
+		let rev_spec = match (&options.base, &options.rev) {
+			(Some(base), Some(rev)) => format!("{base}..{rev}"),
+			(Some(base), None) => format!("{base}..HEAD"),
+			(None, Some(rev)) => rev.clone(),
+			(None, None) => "HEAD".to_owned(),
+		};
+		args.push(rev_spec);
+		args.push("--".to_owned());
+		if let Some(path) = options
+			.path
+			.as_deref()
+			.map(|p| p.trim_matches('/'))
+			.filter(|p| !p.is_empty())
+		{
+			args.push(literal_pathspec(path));
+		}
+		match cli_text_owned(self.root(), &args, super::cli::COMMAND_TIMEOUT) {
+			Ok(raw) => {
+				if super::cli::is_truncated(&raw) {
+					return Err(Error::OutputTooLarge {
+						operation: "logCommits",
+						limit:     super::cli::OUTPUT_LIMIT_BYTES,
+					});
+				}
+				let mut out = Vec::new();
+				let mut fields = raw.split('\0');
+				while let Some(sha) = fields.next() {
+					if sha.is_empty() {
+						continue;
+					}
+					let Some(short_sha) = fields.next() else {
+						break;
+					};
+					let Some(author_name) = fields.next() else {
+						break;
+					};
+					let Some(date) = fields.next() else { break };
+					let Some(subject) = fields.next() else { break };
+					out.push(LogEntry {
+						sha:         sha.to_owned(),
+						short_sha:   short_sha.to_owned(),
+						author_name: author_name.to_owned(),
+						date:        date.to_owned(),
+						subject:     subject.trim_end_matches(['\r', '\n']).to_owned(),
+					});
+				}
+				return Ok(out);
+			},
+			Err(err) if !self.is_reftable() && super::cli::prefers_in_process(&err) => {},
+			Err(err) => return Err(err),
+		}
+		let repo = self.gix()?;
+		let rev_name = options.rev.as_deref().unwrap_or("HEAD");
+		let head_id = repo
+			.rev_parse_single(rev_name)
+			.map_err(|err| Error::backend("git log", err))?
+			.object()
+			.map_err(|err| Error::backend("git log", err))?
+			.peel_to_commit()
+			.map_err(|err| Error::backend("git log", err))?
+			.id;
+		let base_id = if let Some(base) = &options.base {
+			Some(
+				repo
+					.rev_parse_single(base.as_str())
+					.map_err(|err| Error::backend("git log", err))?
+					.object()
+					.map_err(|err| Error::backend("git log", err))?
+					.peel_to_commit()
+					.map_err(|err| Error::backend("git log", err))?
+					.id,
+			)
+		} else {
+			None
+		};
+		let mut walk = repo.rev_walk([head_id]);
+		if let Some(base_id) = base_id {
+			walk = walk.with_hidden([base_id]);
+		}
+		let walk = walk
+			.sorting(gix::revision::walk::Sorting::ByCommitTime(
+				gix::traverse::commit::simple::CommitTimeOrder::NewestFirst,
+			))
+			.all()
+			.map_err(|err| Error::backend("git log", err))?;
+		let needle = options
+			.grep
+			.as_deref()
+			.filter(|s| !s.is_empty())
+			.map(str::to_lowercase);
+		let path_filter = options
+			.path
+			.as_deref()
+			.map(|p| p.trim_matches('/'))
+			.filter(|p| !p.is_empty());
+		let mut out = Vec::new();
+		for item in walk {
+			if cancel.is_cancelled() {
+				return Err(Error::Canceled);
+			}
+			let info = item.map_err(|err| Error::backend("git log", err))?;
+			let commit = repo
+				.find_commit(info.id)
+				.map_err(|err| Error::backend("git log", err))?;
+			if let Some(needle) = &needle {
+				let message = commit
+					.message_raw()
+					.map_err(|err| Error::backend("git log", err))?
+					.to_str_lossy()
+					.to_lowercase();
+				if !message.contains(needle) {
+					continue;
+				}
+			}
+			if let Some(path) = path_filter {
+				let current = tree_entry_id_and_mode(
+					&commit
+						.tree()
+						.map_err(|err| Error::backend("git log", err))?,
+					path,
+				)?;
+				let mut parents = commit.parent_ids();
+				if let Some(first_parent) = parents.next() {
+					let mut treesame = false;
+					for parent_id in std::iter::once(first_parent).chain(parents) {
+						let Ok(parent_commit) = repo.find_commit(parent_id) else {
+							continue;
+						};
+						let Ok(parent_tree) = parent_commit.tree() else {
+							continue;
+						};
+						if tree_entry_id_and_mode(&parent_tree, path)? == current {
+							treesame = true;
+							break;
+						}
+					}
+					if treesame {
+						continue;
+					}
+				} else if current.is_none() {
+					continue;
+				}
+			}
+			let short_sha = commit
+				.short_id()
+				.map_err(|err| Error::backend("git log", err))?
+				.to_string();
+			let author = commit
+				.author()
+				.map_err(|err| Error::backend("git log", err))?;
+			let date = author
+				.time()
+				.map_err(|err| Error::backend("git log", err))?
+				.format(gix::date::time::format::ISO8601_STRICT)
+				.map_err(|err| Error::backend("git log", err))?;
+			let subject = commit_subject(&commit).map_err(|err| Error::backend("git log", err))?;
+			out.push(LogEntry {
+				sha: commit.id.to_string(),
+				short_sha,
+				author_name: author.name.to_str_lossy().into_owned(),
+				date,
+				subject,
+			});
+			if out.len() >= options.limit {
+				break;
+			}
+		}
+		Ok(out)
+	}
+
 	/// List commits in `base..head`, oldest first.
 	pub fn rev_list_range(&self, base: &str, head: &str) -> Result<Vec<String>> {
 		if self.is_reftable() {
@@ -674,16 +918,23 @@ impl GitRepo {
 		let a_id = repo
 			.rev_parse_single(a)
 			.map_err(|err| Error::backend("git merge-base", err))?
-			.detach();
+			.object()
+			.map_err(|err| Error::backend("git merge-base", err))?
+			.peel_to_commit()
+			.map_err(|err| Error::backend("git merge-base", err))?
+			.id;
 		let b_id = repo
 			.rev_parse_single(b)
 			.map_err(|err| Error::backend("git merge-base", err))?
-			.detach();
-		match repo.merge_base(a_id, b_id) {
-			Ok(id) => Ok(Some(id.detach().to_string())),
-			Err(gix::repository::merge_base::Error::NotFound { .. }) => Ok(None),
-			Err(err) => Err(Error::backend("git merge-base", err)),
-		}
+			.object()
+			.map_err(|err| Error::backend("git merge-base", err))?
+			.peel_to_commit()
+			.map_err(|err| Error::backend("git merge-base", err))?
+			.id;
+		repo
+			.merge_base(a_id, b_id)
+			.map(|id| id.map(|id| id.detach().to_string()))
+			.map_err(|err| Error::backend("git merge-base", err))
 	}
 
 	/// List commits touching `file`, newest first.
@@ -988,6 +1239,248 @@ impl GitRepo {
 		))
 	}
 
+	fn resolve_commit_tree<'a>(
+		&self,
+		rev: &str,
+		repo: &'a gix::Repository,
+	) -> Result<gix::Tree<'a>> {
+		let id = if rev.len() == repo.object_hash().len_in_hex()
+			&& rev.as_bytes().iter().all(u8::is_ascii_hexdigit)
+		{
+			gix::ObjectId::from_hex(rev.as_bytes())
+				.map_err(|_| Error::ObjectNotFound { spec: rev.to_owned() })?
+		} else {
+			let Some(sha) = self.resolve_ref(rev)? else {
+				return Err(Error::ObjectNotFound { spec: rev.to_owned() });
+			};
+			gix::ObjectId::from_hex(sha.as_bytes())
+				.map_err(|_| Error::ObjectNotFound { spec: rev.to_owned() })?
+		};
+		let object = repo
+			.find_object(id)
+			.map_err(|_| Error::ObjectNotFound { spec: rev.to_owned() })?;
+		object
+			.peel_to_tree()
+			.map_err(|_| Error::ObjectNotFound { spec: rev.to_owned() })
+	}
+
+	fn lookup_tree_entry<'a>(
+		repo: &'a gix::Repository,
+		root: gix::Tree<'a>,
+		rel: &str,
+	) -> Result<Option<gix::objs::tree::Entry>> {
+		let mut tree = root;
+		let mut segments = rel.split('/').filter(|seg| !seg.is_empty()).peekable();
+		while let Some(seg) = segments.next() {
+			let Some(entry) = tree.find_entry(seg) else {
+				return Ok(None);
+			};
+			if segments.peek().is_none() {
+				return Ok(Some(gix::objs::tree::Entry {
+					mode:     entry.mode(),
+					filename: entry.filename().to_owned(),
+					oid:      entry.oid().to_owned(),
+				}));
+			}
+			if !entry.mode().is_tree() {
+				return Ok(None);
+			}
+			tree = repo
+				.find_tree(entry.oid())
+				.map_err(|err| Error::backend("git tree", err))?;
+		}
+		Ok(None)
+	}
+
+	/// Inspect a single entry in the tree at `rev` without reading blob bytes.
+	pub fn tree_entry_info(&self, rev: &str, path: &str) -> Result<Option<TreeEntryInfo>> {
+		let Some(clean) = normalize_tree_path(path) else {
+			return Ok(None);
+		};
+		let repo = self.gix_objects()?;
+		let tree = self.resolve_commit_tree(rev, &repo)?;
+		if clean.is_empty() {
+			return Ok(Some(TreeEntryInfo { kind: TreeNodeKind::Tree, size: 0 }));
+		}
+		let Some(entry) = Self::lookup_tree_entry(&repo, tree, &clean)? else {
+			return Ok(None);
+		};
+		let kind = entry_kind(entry.mode);
+		let size = match kind {
+			TreeNodeKind::Blob | TreeNodeKind::Symlink => repo
+				.try_find_header(entry.oid)
+				.map_err(|err| Error::backend("git tree", err))?
+				.ok_or_else(|| Error::ObjectNotFound { spec: format!("{rev}:{clean}") })?
+				.size(),
+			TreeNodeKind::Tree | TreeNodeKind::Submodule => 0,
+		};
+		Ok(Some(TreeEntryInfo { kind, size }))
+	}
+
+	/// List immediate children of a directory inside the tree at `rev`, sorted
+	/// by name.
+	pub fn read_tree_dir(&self, rev: &str, dir_path: &str) -> Result<Vec<TreeDirEntry>> {
+		let Some(clean) = normalize_tree_path(dir_path) else {
+			return Err(Error::ObjectNotFound { spec: format!("{rev}:{dir_path}") });
+		};
+		let repo = self.gix_objects()?;
+		let root_tree = self.resolve_commit_tree(rev, &repo)?;
+		let target_tree = if clean.is_empty() {
+			root_tree
+		} else {
+			let Some(entry) = Self::lookup_tree_entry(&repo, root_tree, &clean)? else {
+				return Err(Error::ObjectNotFound { spec: format!("{rev}:{dir_path}") });
+			};
+			if entry.mode.kind() != gix::objs::tree::EntryKind::Tree {
+				return Err(Error::backend("git tree", format!("{rev}:{dir_path} is not a directory")));
+			}
+			repo
+				.find_tree(entry.oid)
+				.map_err(|err| Error::backend("git tree", err))?
+		};
+		let mut entries = Vec::new();
+		for item in target_tree.iter() {
+			let item = item.map_err(|err| Error::backend("git tree", err))?;
+			entries.push(TreeDirEntry {
+				name: item.filename().to_str_lossy().into_owned(),
+				kind: entry_kind(item.mode()),
+			});
+		}
+		entries.sort_by(|a, b| a.name.cmp(&b.name));
+		Ok(entries)
+	}
+
+	/// Read a blob or symlink target inside the tree at `rev`, optionally capped
+	/// at `max_bytes`.
+	pub fn read_tree_blob(
+		&self,
+		rev: &str,
+		path: &str,
+		max_bytes: Option<usize>,
+	) -> Result<ShowResult> {
+		let Some(clean) = normalize_tree_path(path) else {
+			return Err(Error::ObjectNotFound { spec: format!("{rev}:{path}") });
+		};
+		if clean.is_empty() {
+			return Err(Error::ObjectNotFound { spec: format!("{rev}:{path}") });
+		}
+		let repo = self.gix_objects()?;
+		let root_tree = self.resolve_commit_tree(rev, &repo)?;
+		let Some(entry) = Self::lookup_tree_entry(&repo, root_tree, &clean)? else {
+			return Err(Error::ObjectNotFound { spec: format!("{rev}:{path}") });
+		};
+		match entry.mode.kind() {
+			gix::objs::tree::EntryKind::Blob
+			| gix::objs::tree::EntryKind::BlobExecutable
+			| gix::objs::tree::EntryKind::Link => {},
+			_ => return Err(Error::ObjectNotFound { spec: format!("{rev}:{path}") }),
+		}
+		let mut blob = repo
+			.find_object(entry.oid)
+			.map_err(|_| Error::ObjectNotFound { spec: format!("{rev}:{path}") })?
+			.try_into_blob()
+			.map_err(|_| Error::ObjectNotFound { spec: format!("{rev}:{path}") })?;
+		Ok(cap_bytes(blob.take_data(), max_bytes))
+	}
+
+	/// Whether a change of repo-relative `path` (`/`-separated) from `before`
+	/// to `after` (`None`: no file) is exactly what HEAD's latest move did to
+	/// it, as `checkout`, `switch`, `reset`, `merge`, `pull`, `clone` and
+	/// `worktree add` record it in HEAD's reflog:
+	/// - `before` is the blob the previous HEAD recorded there, or no file where
+	///   it recorded none (a new HEAD has no previous one);
+	/// - `after` is the blob HEAD records, or, for a deletion, neither HEAD nor
+	///   the index has the path.
+	///
+	/// Entries that left HEAD where it was are not moves: `worktree add -b`
+	/// ends with one (its `reset --hard` to the new HEAD), and so does
+	/// `reset --hard` on a branch. Uncommitted work they discard still fails
+	/// the `before` test.
+	///
+	/// A latest entry made by a commit never matches, so content written and
+	/// committed in one run counts as a change. Restoring HEAD's content over
+	/// uncommitted work (`git checkout -- path`, `git reset --hard`, an edit)
+	/// replaces content no previous HEAD recorded, so it counts too. Content
+	/// is compared as `git add` would stage it (clean filters, line endings).
+	/// `false` without a HEAD reflog, for an unborn HEAD, and for reftable
+	/// repositories, which cannot be read in-process.
+	///
+	/// # Errors
+	///
+	/// Fails when the repository, the HEAD reflog, a commit or tree, the
+	/// index, or a clean filter cannot be read.
+	pub fn checked_out(
+		&self,
+		path: &str,
+		before: Option<&[u8]>,
+		after: Option<&[u8]>,
+	) -> Result<bool> {
+		const OP: &str = "git ls-tree";
+		if self.is_reftable() {
+			return Ok(false);
+		}
+		let repo = self.gix()?;
+		let mut head = repo.head().map_err(|e| Error::backend(OP, e))?;
+		if head.is_unborn() {
+			return Ok(false);
+		}
+		let latest = match head.log_iter().rev() {
+			Ok(Some(lines)) => lines
+				.map(|line| line.map_err(|e| Error::backend(OP, e)))
+				.find(|line| !line.as_ref().is_ok_and(|l| l.previous_oid == l.new_oid))
+				.transpose()?,
+			Ok(None) => None,
+			Err(e) => return Err(Error::backend(OP, e)),
+		};
+		let Some(latest) = latest else {
+			return Ok(false);
+		};
+		if latest.message.starts_with(b"commit") {
+			return Ok(false);
+		}
+		let blob_at = |tree: &gix::Tree<'_>| -> Result<Option<gix::ObjectId>> {
+			Ok(tree
+				.lookup_entry_by_path(path)
+				.map_err(|e| Error::backend(OP, e))?
+				.filter(|entry| entry.mode().is_blob())
+				.map(|entry| entry.object_id()))
+		};
+		let tree_of = |id: gix::ObjectId| {
+			repo
+				.find_commit(id)
+				.map_err(|e| Error::backend(OP, e))?
+				.tree()
+				.map_err(|e| Error::backend(OP, e))
+		};
+		let previous = if latest.previous_oid.is_null() {
+			None
+		} else {
+			blob_at(&tree_of(latest.previous_oid)?)?
+		};
+		let replaced = match (before, previous) {
+			(None, None) => true,
+			(Some(data), Some(id)) => staged_blob_is(&repo, path, data, |staged| staged == id)?,
+			_ => false,
+		};
+		if !replaced {
+			return Ok(false);
+		}
+		let current = blob_at(
+			&head
+				.peel_to_commit()
+				.map_err(|e| Error::backend(OP, e))?
+				.tree()
+				.map_err(|e| Error::backend(OP, e))?,
+		)?;
+		match (after, current) {
+			(Some(data), Some(id)) => staged_blob_is(&repo, path, data, |staged| staged == id),
+			(None, None) => Ok(load_index_or_empty(&repo, OP)?
+				.entry_by_path(path.as_bytes().as_bstr())
+				.is_none()),
+			_ => Ok(false),
+		}
+	}
+
 	/// Resolve Git LFS's local object directory.
 	pub fn lfs_media_dir(&self) -> Result<Option<PathBuf>> {
 		let base = self.info().common_dir.clone();
@@ -1088,6 +1581,27 @@ impl GitRepo {
 			})
 			.collect()
 	}
+}
+
+/// Whether `matches` accepts the blob id of worktree `data` at `path`. Content
+/// Git wrote without conversion matches byte for byte; only a miss pays for
+/// the clean pipeline.
+fn staged_blob_is(
+	repo: &gix::Repository,
+	path: &str,
+	data: &[u8],
+	matches: impl Fn(gix::ObjectId) -> bool,
+) -> Result<bool> {
+	const OP: &str = "git hash-object";
+	let blob_id = |data: &[u8]| {
+		gix::objs::compute_hash(repo.object_hash(), gix::objs::Kind::Blob, data)
+			.map_err(|e| Error::backend(OP, e))
+	};
+	if matches(blob_id(data)?) {
+		return Ok(true);
+	}
+	let staged = WorktreeFilter::renormalizing(repo, OP)?.worktree_to_git(path, data.to_vec())?;
+	Ok(matches(blob_id(&staged)?))
 }
 
 fn nonempty(value: &str) -> Option<String> {
@@ -1305,9 +1819,7 @@ fn parse_worktree_cli(raw: &str) -> Vec<WorktreeEntry> {
 	}
 	out
 }
-fn commit_subject(
-	commit: &gix::Commit<'_>,
-) -> std::result::Result<String, gix::object::commit::Error> {
+fn commit_subject(commit: &gix::Commit<'_>) -> gix::Result<String> {
 	Ok(commit
 		.message()?
 		.title
@@ -1320,6 +1832,15 @@ fn tree_entry_id(tree: &gix::Tree<'_>, path: &str) -> Result<Option<String>> {
 		.lookup_entry_by_path(path)
 		.map_err(|e| Error::backend("git rev-list", e))?
 		.map(|e| e.id().detach().to_string()))
+}
+fn tree_entry_id_and_mode(
+	tree: &gix::Tree<'_>,
+	path: &str,
+) -> Result<Option<(gix::object::tree::EntryMode, gix::ObjectId)>> {
+	Ok(tree
+		.lookup_entry_by_path(path)
+		.map_err(|e| Error::backend("git log", e))?
+		.map(|e| (e.mode(), e.object_id())))
 }
 fn parse_commit_details(raw: &str) -> CommitDetails {
 	let mut fields = raw.splitn(6, '\0');
@@ -1342,6 +1863,29 @@ fn parse_commit_details(raw: &str) -> CommitDetails {
 }
 pub(crate) fn literal_pathspec(path: &str) -> String {
 	format!(":(literal){path}")
+}
+fn normalize_tree_path(path: &str) -> Option<String> {
+	let mut parts = Vec::new();
+	for segment in path.split('/') {
+		if segment.is_empty() || segment == "." {
+			continue;
+		}
+		if segment == ".." {
+			return None;
+		}
+		parts.push(segment);
+	}
+	Some(parts.join("/"))
+}
+const fn entry_kind(mode: gix::objs::tree::EntryMode) -> TreeNodeKind {
+	match mode.kind() {
+		gix::objs::tree::EntryKind::Tree => TreeNodeKind::Tree,
+		gix::objs::tree::EntryKind::Blob | gix::objs::tree::EntryKind::BlobExecutable => {
+			TreeNodeKind::Blob
+		},
+		gix::objs::tree::EntryKind::Link => TreeNodeKind::Symlink,
+		gix::objs::tree::EntryKind::Commit => TreeNodeKind::Submodule,
+	}
 }
 
 fn path_matches(path: &str, wanted: &str) -> bool {
@@ -1379,6 +1923,52 @@ fn cap_bytes(mut bytes: Vec<u8>, max: Option<usize>) -> ShowResult {
 		bytes.truncate(cap);
 	}
 	ShowResult { bytes, truncated }
+}
+
+/// Load a repository-local git config file (`config` or `config.worktree`)
+/// and resolve its `[include]` / `[includeIf]` directives without loading
+/// global/system config or environment overrides.
+fn load_local_config(
+	path: std::path::PathBuf,
+	common_dir: &Path,
+) -> Result<Option<gix::config::File>> {
+	match std::fs::metadata(&path) {
+		Ok(_) => {},
+		Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+		Err(err) => return Err(Error::backend("git config", err)),
+	}
+	let mut config = gix::config::File::from_path_no_includes(path, gix::config::Source::Local)
+		.map_err(|e| Error::backend("git config", e))?;
+	let home_dir = std::env::var_os("HOME")
+		.or_else(|| std::env::var_os("USERPROFILE"))
+		.map(std::path::PathBuf::from);
+	let head_ref = std::fs::read_to_string(common_dir.join("HEAD"))
+		.ok()
+		.and_then(|head| {
+			head
+				.trim()
+				.strip_prefix("ref:")
+				.map(str::trim)
+				.map(str::to_owned)
+		})
+		.and_then(|target| gix::refs::FullName::try_from(target).ok());
+	let interpolate = gix::config::path::interpolate::Context {
+		git_install_dir: None,
+		home_dir:        home_dir.as_deref(),
+		home_for_user:   Some(gix::config::path::interpolate::home_for_user),
+	};
+	let conditional = gix::config::file::includes::conditional::Context {
+		git_dir:     Some(common_dir),
+		branch_name: head_ref.as_ref().map(gix::refs::FullName::as_ref),
+	};
+	let options = gix::config::file::init::Options {
+		includes: gix::config::file::includes::Options::follow(interpolate, conditional).strict(),
+		..Default::default()
+	};
+	config
+		.resolve_includes(options)
+		.map_err(|e| Error::backend("git config", e))?;
+	Ok(Some(config))
 }
 
 #[cfg(test)]
@@ -1419,6 +2009,55 @@ mod tests {
 	}
 
 	#[test]
+	fn checked_out_matches_only_what_heads_latest_move_wrote() -> TestResult {
+		let (dir, repo) = repo()?;
+		let root = dir.path();
+		commit(root, "f.txt", "one\n", "one")?;
+		commit(root, "gone.txt", "gone\n", "gone")?;
+		commit(root, "f.txt", "two\n", "two")?;
+		let one = Some(b"one\n".as_slice());
+		let two = Some(b"two\n".as_slice());
+
+		// A commit wrote f.txt: content written and committed in one run is a
+		// change.
+		assert!(!repo.checked_out("f.txt", one, two)?);
+
+		// A checkout rewrote f.txt and removed gone.txt, exactly as the move did.
+		git(root, &["checkout", "-q", "--detach", "HEAD~2"])?;
+		assert!(repo.checked_out("f.txt", two, one)?);
+		assert!(repo.checked_out("gone.txt", Some(b"gone\n"), None)?);
+		// Restoring HEAD's content over other content is not what the move did.
+		assert!(!repo.checked_out("f.txt", Some(b"uncommitted\n"), one)?);
+		// Deleting an untracked file is never Git's.
+		assert!(!repo.checked_out("draft.txt", Some(b"gone\n"), None)?);
+
+		// `reset --hard` over uncommitted work does not move HEAD: the discard
+		// counts.
+		git(root, &["reset", "-q", "--hard"])?;
+		assert!(!repo.checked_out("f.txt", Some(b"uncommitted\n"), one)?);
+
+		// A new worktree's files are its HEAD's, created where no previous HEAD
+		// was.
+		let added = root.join("added");
+		git(root, &["worktree", "add", "-q", "--detach", "added", "main"])?;
+		let worktree = GitRepo::require(&added)?;
+		assert!(worktree.checked_out("f.txt", None, two)?);
+		assert!(!worktree.checked_out("f.txt", None, one)?);
+
+		// `worktree add -b` ends with a `reset --hard` that logs a no-op move;
+		// the files are still the new HEAD's.
+		let branched = root.join("branched");
+		git(root, &["worktree", "add", "-q", "-b", "wt", "branched", "main"])?;
+		let worktree = GitRepo::require(&branched)?;
+		assert!(worktree.checked_out("f.txt", None, two)?);
+		// A later `reset --hard` on the branch logs another no-op move; the
+		// work it discards still counts.
+		git(&branched, &["reset", "-q", "--hard"])?;
+		assert!(!worktree.checked_out("f.txt", Some(b"uncommitted\n"), two)?);
+		Ok(())
+	}
+
+	#[test]
 	fn operation_kind_names_state_files_and_distinguishes_am_from_rebase() -> TestResult {
 		let (_dir, repo) = repo()?;
 		let git_dir = &repo.info().git_dir;
@@ -1447,6 +2086,17 @@ mod tests {
 		fs::write(git_dir.join("REBASE_HEAD"), "")?;
 		assert_eq!(repo.operation_kind()?, None);
 		assert!(!repo.operation_in_progress()?);
+		// Multi-commit cherry-pick/revert sequencer without
+		// CHERRY_PICK_HEAD/REVERT_HEAD.
+		fs::create_dir_all(git_dir.join("sequencer"))?;
+		fs::write(git_dir.join("sequencer/todo"), "pick deadbeef\n")?;
+		assert_eq!(repo.operation_kind()?, Some("cherry-pick"));
+		fs::write(git_dir.join("CHERRY_PICK_HEAD"), "deadbeef\n")?;
+		assert_eq!(repo.operation_kind()?, Some("cherry-pick"));
+		fs::remove_file(git_dir.join("CHERRY_PICK_HEAD"))?;
+		fs::write(git_dir.join("sequencer/todo"), "revert deadbeef\n")?;
+		assert_eq!(repo.operation_kind()?, Some("revert"));
+		fs::remove_dir_all(git_dir.join("sequencer"))?;
 		Ok(())
 	}
 
@@ -1885,6 +2535,305 @@ mod tests {
 		// resolved locations rather than spellings.
 		assert_eq!(worktrees[1].path.canonicalize()?, linked.canonicalize()?);
 		assert_eq!(worktrees[1].branch.as_deref(), Some("refs/heads/linked-branch"));
+		Ok(())
+	}
+
+	#[test]
+	fn is_common_repo_bare_distinguishes_separate_git_dir_from_bare_dot_git() -> TestResult {
+		let (dir, normal) = repo()?;
+		commit(dir.path(), "tracked", "tracked\n", "initial")?;
+		assert!(!normal.is_common_repo_bare()?);
+
+		let parent = tempfile::tempdir()?;
+		let separate_worktree = parent.path().join("sep-main");
+		let separate_git_dir = parent.path().join("sep-git");
+		git(parent.path(), &[
+			"init",
+			"-b",
+			"main",
+			"--separate-git-dir",
+			&separate_git_dir.to_string_lossy(),
+			&separate_worktree.to_string_lossy(),
+		])?;
+		git(&separate_worktree, &["config", "user.name", "Test User"])?;
+		git(&separate_worktree, &["config", "user.email", "test@example.com"])?;
+		commit(&separate_worktree, "tracked", "tracked\n", "initial")?;
+		let sep_linked = parent.path().join("sep-linked");
+		git(&separate_worktree, &["worktree", "add", "-b", "topic", &sep_linked.to_string_lossy()])?;
+		assert!(!GitRepo::require(&sep_linked)?.is_common_repo_bare()?);
+
+		let bare = parent.path().join("bare.git");
+		git(parent.path(), &[
+			"clone",
+			"--bare",
+			&dir.path().to_string_lossy(),
+			&bare.to_string_lossy(),
+		])?;
+		let bare_linked = parent.path().join("bare-linked");
+		git(&bare, &["worktree", "add", &bare_linked.to_string_lossy(), "main"])?;
+		assert!(GitRepo::require(&bare_linked)?.is_common_repo_bare()?);
+
+		let bare_dot_git = parent.path().join("bare-holder/.git");
+		fs::create_dir_all(&bare_dot_git)?;
+		git(parent.path(), &[
+			"clone",
+			"--bare",
+			&dir.path().to_string_lossy(),
+			&bare_dot_git.to_string_lossy(),
+		])?;
+		let bare_dot_git_linked = parent.path().join("bare-dot-git-linked");
+		git(&bare_dot_git, &[
+			"worktree",
+			"add",
+			"-b",
+			"other",
+			&bare_dot_git_linked.to_string_lossy(),
+			"main",
+		])?;
+		assert!(GitRepo::require(&bare_dot_git_linked)?.is_common_repo_bare()?);
+
+		// `extensions.worktreeConfig = true`: `config.worktree` overrides common
+		// `core.bare`.
+		git(&separate_worktree, &["config", "extensions.worktreeConfig", "true"])?;
+		fs::write(separate_git_dir.join("config.worktree"), "[core]\n\tbare = true\n")?;
+		assert!(GitRepo::require(&sep_linked)?.is_common_repo_bare()?);
+
+		// Repository-local `[include]` overriding `core.bare` and
+		// `extensions.worktreeConfig`.
+		let inc_wt = parent.path().join("inc-main");
+		let inc_git = parent.path().join("inc-git");
+		git(parent.path(), &[
+			"init",
+			"-b",
+			"main",
+			"--separate-git-dir",
+			&inc_git.to_string_lossy(),
+			&inc_wt.to_string_lossy(),
+		])?;
+		git(&inc_wt, &["config", "user.name", "Test User"])?;
+		git(&inc_wt, &["config", "user.email", "test@example.com"])?;
+		commit(&inc_wt, "tracked", "tracked\n", "initial")?;
+		let inc_linked = parent.path().join("inc-linked");
+		git(&inc_wt, &["worktree", "add", "-b", "topic", &inc_linked.to_string_lossy()])?;
+		assert!(!GitRepo::require(&inc_linked)?.is_common_repo_bare()?);
+		fs::write(inc_git.join("bare-override.cfg"), "[core]\n\tbare = true\n")?;
+		git(&inc_wt, &["config", "include.path", "bare-override.cfg"])?;
+		assert!(GitRepo::require(&inc_linked)?.is_common_repo_bare()?);
+
+		// `[include]` enabling `extensions.worktreeConfig` with `config.worktree`
+		// setting `core.bare = true`.
+		fs::write(inc_git.join("bare-override.cfg"), "[extensions]\n\tworktreeConfig = true\n")?;
+		fs::write(inc_git.join("config.worktree"), "[core]\n\tbare = true\n")?;
+		assert!(GitRepo::require(&inc_linked)?.is_common_repo_bare()?);
+		Ok(())
+	}
+
+	#[test]
+	fn log_commits_filters_by_rev_range_path_grep_and_limit() -> TestResult {
+		let (dir, repo) = repo()?;
+		let root = dir.path();
+		fs::create_dir_all(root.join("src"))?;
+		commit(root, "README.md", "one\n", "Initial readme")?;
+		commit(root, "src/a.ts", "export const a = 1;\n", "feat: add alpha")?;
+		git(root, &["branch", "base"])?;
+		commit(root, "src/b.ts", "export const b = 2;\n", "fix: patch beta")?;
+		commit(root, "README.md", "two\n", "docs: update readme")?;
+		git(root, &["checkout", "-b", "topic", "base"])?;
+		commit(root, "src/topic.ts", "export const t = 3;\n", "feat: topic change")?;
+		git(root, &["checkout", "main"])?;
+
+		let cancel = CancellationToken::new();
+		let all = repo.log_commits(&LogOptions { limit: 10, ..Default::default() }, &cancel)?;
+		assert_eq!(all.iter().map(|e| e.subject.as_str()).collect::<Vec<_>>(), vec![
+			"docs: update readme",
+			"fix: patch beta",
+			"feat: add alpha",
+			"Initial readme"
+		]);
+		assert_eq!(all[0].author_name, "Test User");
+		assert_eq!(all[0].sha.len(), 40);
+		assert!(!all[0].short_sha.is_empty());
+		assert!(all[0].date.contains('T'));
+
+		let limited = repo.log_commits(&LogOptions { limit: 2, ..Default::default() }, &cancel)?;
+		assert_eq!(
+			limited
+				.iter()
+				.map(|e| e.subject.as_str())
+				.collect::<Vec<_>>(),
+			vec!["docs: update readme", "fix: patch beta"]
+		);
+
+		let topic_log = repo.log_commits(
+			&LogOptions {
+				rev: Some("topic".to_owned()),
+				base: Some("main".to_owned()),
+				limit: 10,
+				..Default::default()
+			},
+			&cancel,
+		)?;
+		assert_eq!(
+			topic_log
+				.iter()
+				.map(|e| e.subject.as_str())
+				.collect::<Vec<_>>(),
+			vec!["feat: topic change"]
+		);
+
+		let dir_filtered = repo.log_commits(
+			&LogOptions { path: Some("src".to_owned()), limit: 10, ..Default::default() },
+			&cancel,
+		)?;
+		assert_eq!(
+			dir_filtered
+				.iter()
+				.map(|e| e.subject.as_str())
+				.collect::<Vec<_>>(),
+			vec!["fix: patch beta", "feat: add alpha"]
+		);
+
+		let file_filtered = repo.log_commits(
+			&LogOptions { path: Some("src/a.ts".to_owned()), limit: 10, ..Default::default() },
+			&cancel,
+		)?;
+		assert_eq!(
+			file_filtered
+				.iter()
+				.map(|e| e.subject.as_str())
+				.collect::<Vec<_>>(),
+			vec!["feat: add alpha"]
+		);
+
+		let grepped = repo.log_commits(
+			&LogOptions { grep: Some("BETA".to_owned()), limit: 10, ..Default::default() },
+			&cancel,
+		)?;
+		assert_eq!(
+			grepped
+				.iter()
+				.map(|e| e.subject.as_str())
+				.collect::<Vec<_>>(),
+			vec!["fix: patch beta"]
+		);
+		Ok(())
+	}
+
+	#[test]
+	fn log_commits_skips_treesame_merge_commits() -> TestResult {
+		let (dir, repo) = repo()?;
+		let root = dir.path();
+		fs::create_dir_all(root.join("src"))?;
+		commit(root, "README.md", "one\n", "Initial readme")?;
+		git(root, &["checkout", "-b", "side"])?;
+		commit(root, "src/a.txt", "alpha\n", "feat: add src/a.txt on side")?;
+		git(root, &["checkout", "main"])?;
+		commit(root, "README.md", "two\n", "docs: advance main")?;
+		git(root, &["merge", "--no-ff", "side", "-m", "Merge side"])?;
+
+		let entries = repo.log_commits(
+			&LogOptions { path: Some("src/a.txt".to_owned()), limit: 10, ..Default::default() },
+			&CancellationToken::new(),
+		)?;
+		assert_eq!(
+			entries
+				.iter()
+				.map(|e| e.subject.as_str())
+				.collect::<Vec<_>>(),
+			vec!["feat: add src/a.txt on side"]
+		);
+		Ok(())
+	}
+
+	#[test]
+	fn tree_entry_dir_and_blob_read_in_process() -> TestResult {
+		let (dir, repo) = repo()?;
+		let root = dir.path();
+		fs::create_dir_all(root.join("sub/deep"))?;
+		fs::write(root.join("README.md"), "hello\n")?;
+		fs::write(root.join("sub/file.txt"), "0123456789")?;
+		fs::write(root.join("sub/deep/leaf.txt"), "leaf\n")?;
+		#[cfg(unix)]
+		std::os::unix::fs::symlink("file.txt", root.join("sub/link"))?;
+		git(root, &["add", "."])?;
+		git(root, &["commit", "-m", "tree fixture"])?;
+
+		assert_eq!(
+			repo.tree_entry_info("HEAD", "")?,
+			Some(TreeEntryInfo { kind: TreeNodeKind::Tree, size: 0 })
+		);
+		assert_eq!(
+			repo.tree_entry_info("HEAD", "sub/file.txt")?,
+			Some(TreeEntryInfo { kind: TreeNodeKind::Blob, size: 10 })
+		);
+		assert_eq!(repo.tree_entry_info("HEAD", "missing.txt")?, None);
+		#[cfg(unix)]
+		assert_eq!(
+			repo.tree_entry_info("HEAD", "sub/link")?,
+			Some(TreeEntryInfo { kind: TreeNodeKind::Symlink, size: 8 })
+		);
+
+		let root_entries = repo.read_tree_dir("HEAD", "")?;
+		assert_eq!(
+			root_entries
+				.iter()
+				.map(|e| (e.name.as_str(), e.kind))
+				.collect::<Vec<_>>(),
+			vec![("README.md", TreeNodeKind::Blob), ("sub", TreeNodeKind::Tree)]
+		);
+		#[cfg(unix)]
+		assert_eq!(
+			repo
+				.read_tree_dir("HEAD", "sub")?
+				.iter()
+				.map(|e| (e.name.as_str(), e.kind))
+				.collect::<Vec<_>>(),
+			vec![
+				("deep", TreeNodeKind::Tree),
+				("file.txt", TreeNodeKind::Blob),
+				("link", TreeNodeKind::Symlink),
+			]
+		);
+
+		let full = repo.read_tree_blob("HEAD", "sub/file.txt", None)?;
+		assert!(!full.truncated);
+		assert_eq!(full.bytes, b"0123456789");
+
+		let capped = repo.read_tree_blob("HEAD", "sub/file.txt", Some(4))?;
+		assert!(capped.truncated);
+		assert_eq!(capped.bytes, b"0123");
+		assert!(repo.read_tree_blob("HEAD", "missing.txt", None).is_err());
+		Ok(())
+	}
+
+	#[test]
+	fn lookup_beneath_blob_or_gitlink_returns_none() -> TestResult {
+		let (dir, repo) = repo()?;
+		let root = dir.path();
+		fs::write(root.join("blob.txt"), "hello\n")?;
+		git(root, &["add", "blob.txt"])?;
+		git(root, &["commit", "-m", "initial"])?;
+		let sub_sha = git(root, &["rev-parse", "HEAD"])?;
+		git(root, &[
+			"update-index",
+			"--add",
+			"--cacheinfo",
+			&format!("160000,{},submod", sub_sha.trim()),
+		])?;
+		git(root, &["commit", "-m", "blob and gitlink"])?;
+
+		assert_eq!(repo.tree_entry_info("HEAD", "blob.txt/child")?, None);
+		assert_eq!(repo.tree_entry_info("HEAD", "submod/child")?, None);
+		assert!(repo.read_tree_dir("HEAD", "blob.txt/child").is_err());
+		assert!(repo.read_tree_dir("HEAD", "submod/child").is_err());
+		assert!(matches!(
+			repo.read_tree_blob("HEAD", "blob.txt/child", None),
+			Err(Error::ObjectNotFound { .. })
+		));
+		assert!(matches!(
+			repo.read_tree_blob("HEAD", "submod/child", None),
+			Err(Error::ObjectNotFound { .. })
+		));
 		Ok(())
 	}
 }

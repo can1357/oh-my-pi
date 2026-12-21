@@ -47,6 +47,10 @@ pub struct EngineConfig {
 	/// builtins such as `cd` on the way to it) and a detached (`nohup`) tree
 	/// run on.
 	pub end_orphan_jobs:  bool,
+	/// The most bytes one read keeps (`$(<file)`, `. /dev/stdin`, `read`,
+	/// `mapfile`; default 256 MiB). A read of more fails, so input that never
+	/// ends (`$(</dev/zero)`) does not fill memory until the run is cancelled.
+	pub input_limit:      usize,
 }
 
 impl Default for EngineConfig {
@@ -57,6 +61,7 @@ impl Default for EngineConfig {
 			vpid_base:        Vpid::BASE,
 			platform:         Platform::current(),
 			end_orphan_jobs:  false,
+			input_limit:      256 << 20,
 		}
 	}
 }

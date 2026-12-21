@@ -1,35 +1,34 @@
-/**
- * Contract: the `.`/`c` continue shortcut (`AgentSession.resume`) re-runs a
- * prompt the model has not answered yet without adding any message, injects
- * the hidden manual-continue directive after an answered turn (typed or
- * `/skill:` prompt or compacted history), and refuses to continue an empty
- * conversation.
- */
-import { afterAll, afterEach, beforeAll, describe, expect, it, spyOn } from "bun:test";
-import * as path from "node:path";
-import { Agent, type AgentMessage } from "@oh-my-pi/pi-agent-core";
+// `AgentSession.resume` (the `.`/`c` continue shortcut): re-runs an unanswered prompt without adding a message,
+// injects the hidden manual-continue directive after an answered turn, and refuses an empty conversation.
+import { describe, expect, it, spyOn } from "bun:test";
+import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import * as compactionModule from "@oh-my-pi/pi-agent-core/compaction";
-import { createMockModel, type MockHandler, type MockModel } from "@oh-my-pi/pi-ai/providers/mock";
-import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
-import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
-import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
-import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import type { MockModel } from "@oh-my-pi/pi-ai/providers/mock";
+import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { convertToLlm, SKILL_PROMPT_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/messages";
-import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { TempDir } from "@oh-my-pi/pi-utils";
 import manualContinuePrompt from "../src/prompts/system/manual-continue.md" with { type: "text" };
+import { useSessionHarness } from "./helpers/agent-session-8";
 
-/** A response that stalls until aborted; `started` resolves once the request is in flight. */
-function stalledResponse(): { handler: MockHandler; started: Promise<void> } {
+const harness = useSessionHarness();
+
+/** Replies come from `mock.push`. */
+function createSession() {
+	// Keep only the trailing answer on compaction: a compacted user prompt survives only in the summary.
+	return harness.create({ settings: { "compaction.keepRecentTokens": 1 }, agent: { convertToLlm } });
+}
+
+/** Runs `run` against a reply that stalls until aborted, and aborts it once in flight. */
+async function interrupt(session: AgentSession, mock: MockModel, run: () => Promise<unknown>): Promise<void> {
 	const started = Promise.withResolvers<void>();
-	return {
-		started: started.promise,
-		handler: () => {
-			started.resolve();
-			return { content: ["too late"], delayMs: 60_000 };
-		},
-	};
+	mock.push(() => {
+		started.resolve();
+		return { content: ["too late"], delayMs: 60_000 };
+	});
+	const pending = run();
+	await started.promise;
+	await session.abort();
+	await pending;
+	await session.waitForIdle();
 }
 
 function textOf(message: AgentMessage): string {
@@ -38,195 +37,124 @@ function textOf(message: AgentMessage): string {
 	return message.content.map(part => (part.type === "text" ? part.text : "")).join("");
 }
 
+const transcript = (session: AgentSession) =>
+	session.agent.state.messages.map(message => `${message.role}: ${textOf(message)}`);
+
+/** The transcript after the turn that started a conversation: answered, then continued once. */
+const CONTINUED = ["assistant: done", `developer: ${manualContinuePrompt}`, "assistant: more"];
+
 describe("AgentSession.resume", () => {
-	let tempDir: TempDir;
-	let authStorage: AuthStorage;
-	let modelRegistry: ModelRegistry;
-	let session: AgentSession | undefined;
-
-	beforeAll(async () => {
-		tempDir = TempDir.createSync("@pi-resume-");
-		authStorage = await AuthStorage.create(path.join(tempDir.path(), "auth.db"));
-		authStorage.keys.setRuntime("anthropic", "test-key");
-		modelRegistry = new ModelRegistry(authStorage, path.join(tempDir.path(), "models.yml"));
-	});
-
-	afterEach(async () => {
-		await session?.dispose();
-		session = undefined;
-	});
-
-	afterAll(() => {
-		authStorage.close();
-		tempDir.removeSync();
-	});
-
-	function createSession(
-		responses: MockHandler[],
-		{
-			registry = modelRegistry,
-			settings = {},
-		}: { registry?: ModelRegistry; settings?: Record<string, unknown> } = {},
-	): { session: AgentSession; mock: MockModel } {
-		const mock = createMockModel({ responses });
-		const agent = new Agent({
-			getApiKey: () => "test-key",
-			initialState: { model: getBundledModel("anthropic", "claude-sonnet-4-5")!, systemPrompt: ["Test"], tools: [] },
-			convertToLlm,
-			streamFn: mock.stream,
-		});
-		session = new AgentSession({
-			agent,
-			sessionManager: SessionManager.inMemory(),
-			settings: Settings.isolated({ "compaction.enabled": false, ...settings }),
-			modelRegistry: registry,
-		});
-		return { session, mock };
-	}
-
-	async function abortDuring(target: AgentSession, prompt: Promise<unknown>, started: Promise<void>): Promise<void> {
-		await started;
-		await target.abort();
-		await prompt;
-		await target.waitForIdle();
-	}
-
-	it("re-runs a prompt interrupted before any output without adding a message", async () => {
-		const stall = stalledResponse();
-		const { session, mock } = createSession([stall.handler, { content: ["answer"] }]);
-		await abortDuring(session, session.prompt("do the thing"), stall.started);
-
-		await session.resume();
-		await session.waitForIdle();
-
-		expect(mock.calls).toHaveLength(2);
-		expect(session.agent.state.messages.map(message => [message.role, textOf(message)])).toEqual([
-			["user", "do the thing"],
-			["assistant", "answer"],
-		]);
-	});
-
-	it("hands the re-run prompt to the turn observer as the turn's trigger", async () => {
-		const stall = stalledResponse();
-		const { session } = createSession([stall.handler, { content: ["answer"] }]);
-		await abortDuring(session, session.prompt("do the thing"), stall.started);
+	it("re-runs an interrupted prompt, then an interrupted continue directive, without adding messages", async () => {
+		const { session, mock } = createSession();
+		await interrupt(session, mock, () => session.prompt("do the thing"));
 		const observed: string[][] = [];
 		session.setIrcWakeTurnObserver(records => {
 			observed.push(records.map(textOf));
 			return () => {};
 		});
+		mock.push({ content: ["done"] });
+		await session.resume();
+		await session.waitForIdle();
+		// A focused subagent's result reaches its parent only when the observer sees the operator's prompt (#14428).
+		expect(observed).toEqual([["do the thing"]]);
 
+		await interrupt(session, mock, () => session.resume());
+		mock.push({ content: ["more"] });
 		await session.resume();
 		await session.waitForIdle();
 
-		// A focused subagent's result reaches its parent only when the observer sees the operator's prompt (#14428).
+		expect(transcript(session)).toEqual(["user: do the thing", ...CONTINUED]);
+	});
+
+	it("hands a continue to the turn observer under an IRC wake hold once no executor monitor drives the run", async () => {
+		const { session, mock } = createSession();
+		await interrupt(session, mock, () => session.prompt("do the thing"));
+		const observed: string[][] = [];
+		session.setIrcWakeTurnObserver(records => {
+			observed.push(records.map(textOf));
+			return () => {};
+		});
+		// A kept-alive run holds wakes until its result is published, after its monitor has detached.
+		const release = session.holdIrcWakes();
+		mock.push({ content: ["answer"] });
+
+		await session.resume();
+		await session.waitForIdle();
+		release();
+
 		expect(observed).toEqual([["do the thing"]]);
 	});
 
+	it("leaves a continue to the executor monitor driving the run, not the turn observer", async () => {
+		const { session, mock } = createSession();
+		await interrupt(session, mock, () => session.prompt("do the thing"));
+		const observed: string[][] = [];
+		session.setIrcWakeTurnObserver(records => {
+			observed.push(records.map(textOf));
+			return () => {};
+		});
+		const disown = session.ownContinuations();
+		mock.push({ content: ["answer"] });
+
+		await session.resume();
+		await session.waitForIdle();
+		disown();
+
+		expect(observed).toEqual([]);
+		expect(transcript(session)).toEqual(["user: do the thing", "assistant: answer"]);
+	});
+
 	it("returns an uncredentialed prompt for retry and refuses context-free resume", async () => {
-		const registry = new ModelRegistry(authStorage, path.join(tempDir.path(), "models.yml"));
-		const getApiKey = spyOn(registry, "getApiKey").mockResolvedValue(undefined);
-		try {
-			const { session, mock } = createSession([{ content: ["answer"] }], { registry });
-			const dropped: string[] = [];
-			session.setPromptDropped(prompt => dropped.push(prompt.text));
+		const getApiKey = spyOn(harness.modelRegistry, "getApiKey").mockResolvedValue(undefined);
+		const { session, mock } = createSession();
+		mock.push({ content: ["answer"] });
+		const dropped: string[] = [];
+		session.setPromptDropped(prompt => dropped.push(prompt.text));
 
-			await expect(session.prompt("finish this request")).rejects.toThrow("No API key found for anthropic");
-			expect(dropped).toEqual(["finish this request"]);
-			await expect(session.resume()).rejects.toThrow("Nothing to resume");
-			expect(mock.calls).toHaveLength(0);
-			expect(session.agent.state.messages).toEqual([]);
-			getApiKey.mockResolvedValue("test-key");
-			await session.prompt(dropped[0]);
-			await session.waitForIdle();
-			expect(session.agent.state.messages.map(message => [message.role, textOf(message)])).toEqual([
-				["user", "finish this request"],
-				["assistant", "answer"],
-			]);
-		} finally {
-			getApiKey.mockRestore();
-		}
+		await expect(session.prompt("finish this request")).rejects.toThrow("No API key found for anthropic");
+		expect(dropped).toEqual(["finish this request"]);
+		await expect(session.resume()).rejects.toThrow("Nothing to resume");
+		expect(mock.calls).toHaveLength(0);
+		expect(session.agent.state.messages).toEqual([]);
+		getApiKey.mockResolvedValue("test-key");
+		await session.prompt(dropped[0]);
+		await session.waitForIdle();
+		expect(transcript(session)).toEqual(["user: finish this request", "assistant: answer"]);
 	});
 
-	it("injects the continue directive after an answered turn", async () => {
-		const { session } = createSession([{ content: ["done"] }, { content: ["more"] }]);
-		await session.prompt("do the thing");
+	it.each<[string, string, (session: AgentSession) => Promise<void>]>([
+		[
+			"a `/skill:` prompt",
+			"custom: follow the skill",
+			async session => {
+				await session.promptCustomMessage({
+					customType: SKILL_PROMPT_MESSAGE_TYPE,
+					content: "follow the skill",
+					display: true,
+					details: { name: "disk-cleanup", path: "/skills/disk-cleanup/SKILL.md", lineCount: 1 },
+					attribution: "user",
+				});
+				await session.waitForIdle();
+			},
+		],
+		[
+			"a handoff compacted into a summary",
+			"compactionSummary: ",
+			async session => {
+				await session.prompt("do the thing");
+				spyOn(compactionModule, "generateHandoffFromContext").mockResolvedValue("## Goal\nFinish the thing");
+				await session.compact(undefined, { mode: "handoff" });
+			},
+		],
+	])("injects the continue directive after an answered turn started by %s", async (_case, first, start) => {
+		const { session, mock } = createSession();
+		mock.push({ content: ["done"] });
+		await start(session);
+		mock.push({ content: ["more"] });
 
 		await session.resume();
 		await session.waitForIdle();
 
-		expect(session.agent.state.messages.map(message => [message.role, textOf(message)])).toEqual([
-			["user", "do the thing"],
-			["assistant", "done"],
-			["developer", manualContinuePrompt],
-			["assistant", "more"],
-		]);
-	});
-
-	it("continues a conversation a `/skill:` prompt started", async () => {
-		const { session } = createSession([{ content: ["done"] }, { content: ["more"] }]);
-		await session.promptCustomMessage({
-			customType: SKILL_PROMPT_MESSAGE_TYPE,
-			content: "follow the skill",
-			display: true,
-			details: { name: "disk-cleanup", path: "/skills/disk-cleanup/SKILL.md", lineCount: 1 },
-			attribution: "user",
-		});
-		await session.waitForIdle();
-
-		await session.resume();
-		await session.waitForIdle();
-
-		expect(session.agent.state.messages.map(message => [message.role, textOf(message)])).toEqual([
-			["custom", "follow the skill"],
-			["assistant", "done"],
-			["developer", manualContinuePrompt],
-			["assistant", "more"],
-		]);
-	});
-
-	it("continues a conversation a handoff compacted into a summary", async () => {
-		// Keep only the trailing answer: the user prompt survives only in the summary.
-		const { session, mock } = createSession([{ content: ["done"] }, { content: ["more"] }], {
-			settings: { "compaction.keepRecentTokens": 1 },
-		});
-		await session.prompt("do the thing");
-		const generateHandoff = spyOn(compactionModule, "generateHandoffFromContext").mockResolvedValue(
-			"## Goal\nFinish the thing",
-		);
-		try {
-			await session.compact(undefined, { mode: "handoff" });
-		} finally {
-			generateHandoff.mockRestore();
-		}
-
-		await session.resume();
-		await session.waitForIdle();
-
-		expect(mock.calls).toHaveLength(2);
-		expect(session.agent.state.messages.map(message => message.role)).toEqual([
-			"compactionSummary",
-			"assistant",
-			"developer",
-			"assistant",
-		]);
-		expect(textOf(session.agent.state.messages[2])).toBe(manualContinuePrompt);
-	});
-
-	it("re-runs an interrupted continue directive instead of stacking another", async () => {
-		const stall = stalledResponse();
-		const { session } = createSession([{ content: ["done"] }, stall.handler, { content: ["more"] }]);
-		await session.prompt("do the thing");
-		await abortDuring(session, session.resume(), stall.started);
-
-		await session.resume();
-		await session.waitForIdle();
-
-		expect(session.agent.state.messages.map(message => [message.role, textOf(message)])).toEqual([
-			["user", "do the thing"],
-			["assistant", "done"],
-			["developer", manualContinuePrompt],
-			["assistant", "more"],
-		]);
+		expect(transcript(session)).toEqual([first, ...CONTINUED]);
 	});
 });

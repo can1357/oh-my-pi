@@ -5,17 +5,16 @@ import type {
 	ProviderPayload,
 	TextContent,
 	ToolResultMessage,
+	UserContentBlock,
 } from "@oh-my-pi/pi-ai";
 import { prompt } from "@oh-my-pi/pi-utils";
+import { isExcludedFromContext } from "../message-context";
 import type { AgentMessage } from "../types";
 import type { SessionEntry } from "./entries";
+import type { IdleCompactionInfo } from "./idle";
 import branchSummaryContextPrompt from "./prompts/branch-summary-context.md" with { type: "text" };
 import compactionSummaryContextPrompt from "./prompts/compaction-summary-context.md" with { type: "text" };
 import handoffSummaryContextPrompt from "./prompts/handoff-summary-context.md" with { type: "text" };
-
-const COMPACTION_SUMMARY_TEMPLATE = compactionSummaryContextPrompt;
-const HANDOFF_SUMMARY_TEMPLATE = handoffSummaryContextPrompt;
-const BRANCH_SUMMARY_TEMPLATE = branchSummaryContextPrompt;
 
 export interface CustomMessage<T = unknown> {
 	role: "custom";
@@ -51,6 +50,8 @@ export interface BranchSummaryMessage {
 
 export interface CompactionSummaryMessage {
 	role: "compactionSummary";
+	/** Runtime replay state: a spoken delegation was still open at the retained-history boundary. */
+	liveVoiceOpen?: true;
 	summary: string;
 	shortSummary?: string;
 	tokensBefore: number;
@@ -58,11 +59,15 @@ export interface CompactionSummaryMessage {
 	tokensAfter?: number;
 	/** Harness compaction method that produced this summary (display metadata). */
 	method?: string;
+	idle?: IdleCompactionInfo;
 	providerPayload?: ProviderPayload;
 	/** Runtime-only ordered archive blocks for snapcompact: old text region,
 	 *  imaged middle, then new text region. When present, `summary` is already
 	 *  the final lead-in text (no legacy wrapper applied). */
 	blocks?: (TextContent | ImageContent)[];
+	/** User-written prompts of the summarized span, shown before `blocks` (see `retained-prompts.md`). Kept apart
+	 *  from `blocks` so a copy of the message still carries them and a text-only reader can swap the archive. */
+	retainedPrompts?: TextContent[];
 	/** Snapcompact image blocks, kept for display counts / legacy consumers. */
 	images?: ImageContent[];
 	/** Post-pass dead-end warning attached to this compaction (progress guard). */
@@ -89,7 +94,7 @@ declare module "../types" {
 }
 export type ConvertToLlm = (messages: AgentMessage[]) => Message[];
 
-function getPrunedToolResultContent(message: ToolResultMessage): (TextContent | ImageContent)[] {
+function getPrunedToolResultContent(message: ToolResultMessage): UserContentBlock[] {
 	if (message.prunedAt === undefined) {
 		return message.content;
 	}
@@ -98,7 +103,7 @@ function getPrunedToolResultContent(message: ToolResultMessage): (TextContent | 
 	const firstTextIndex = message.content.findIndex(content => content.type === "text");
 	if (firstTextIndex < 0) return [{ type: "text", text }, ...message.content];
 
-	const content: (TextContent | ImageContent)[] = [];
+	const content: UserContentBlock[] = [];
 	for (let index = 0; index < message.content.length; index++) {
 		const block = message.content[index];
 		if (block.type !== "text") content.push(block);
@@ -108,11 +113,11 @@ function getPrunedToolResultContent(message: ToolResultMessage): (TextContent | 
 }
 
 export function renderBranchSummaryContext(summary: string): string {
-	return prompt.render(BRANCH_SUMMARY_TEMPLATE, { summary });
+	return prompt.render(branchSummaryContextPrompt, { summary });
 }
 
 export function renderCompactionSummaryContext(summary: string): string {
-	return prompt.render(COMPACTION_SUMMARY_TEMPLATE, { summary });
+	return prompt.render(compactionSummaryContextPrompt, { summary });
 }
 /**
  * Wrap a handoff document for injection into the successor context. Unlike the
@@ -122,7 +127,7 @@ export function renderCompactionSummaryContext(summary: string): string {
  * instructions (or tries to write the handoff again).
  */
 export function renderHandoffSummaryContext(summary: string): string {
-	return prompt.render(HANDOFF_SUMMARY_TEMPLATE, { summary });
+	return prompt.render(handoffSummaryContextPrompt, { summary });
 }
 
 export function createBranchSummaryMessage(summary: string, fromId: string, timestamp: string): BranchSummaryMessage {
@@ -140,9 +145,11 @@ export interface CompactionSummaryMessageOptions {
 	providerPayload?: ProviderPayload;
 	images?: ImageContent[];
 	blocks?: (TextContent | ImageContent)[];
+	retainedPrompts?: TextContent[];
 	warning?: string;
 	/** Harness compaction method that produced this summary (e.g. "remote", "soft", "handoff"). */
 	method?: string;
+	idle?: IdleCompactionInfo;
 	/** Estimated context tokens after the rewrite, for display alongside `tokensBefore`. */
 	tokensAfter?: number;
 	/** See {@link CompactionSummaryMessage.historyRewriteAt}. */
@@ -155,7 +162,18 @@ export function createCompactionSummaryMessage(
 	timestamp: string,
 	options: CompactionSummaryMessageOptions = {},
 ): CompactionSummaryMessage {
-	const { shortSummary, providerPayload, images, blocks, warning, method, tokensAfter, historyRewriteAt } = options;
+	const {
+		shortSummary,
+		providerPayload,
+		images,
+		blocks,
+		retainedPrompts,
+		warning,
+		method,
+		idle,
+		tokensAfter,
+		historyRewriteAt,
+	} = options;
 	const imageBlocks =
 		blocks?.filter((block): block is ImageContent => block.type === "image") ??
 		(images && images.length > 0 ? images : undefined);
@@ -166,8 +184,10 @@ export function createCompactionSummaryMessage(
 		tokensBefore,
 		tokensAfter,
 		method,
+		idle,
 		providerPayload,
 		blocks: blocks && blocks.length > 0 ? blocks : undefined,
+		retainedPrompts: retainedPrompts && retainedPrompts.length > 0 ? retainedPrompts : undefined,
 		images: imageBlocks && imageBlocks.length > 0 ? imageBlocks : undefined,
 		warning,
 		historyRewriteAt,
@@ -249,8 +269,12 @@ export function convertMessageToLlm(message: AgentMessage): Message | undefined 
 				return {
 					role: "user",
 					content:
-						message.blocks !== undefined
-							? [{ type: "text" as const, text: message.summary }, ...message.blocks]
+						message.blocks !== undefined || message.retainedPrompts !== undefined
+							? [
+									{ type: "text" as const, text: message.summary },
+									...(message.retainedPrompts ?? []),
+									...(message.blocks ?? []),
+								]
 							: [
 									{
 										type: "text" as const,
@@ -270,18 +294,23 @@ export function convertMessageToLlm(message: AgentMessage): Message | undefined 
 	}
 
 	switch (message.role) {
-		case "user":
-			return { ...message, attribution: message.attribution ?? "user" };
+		case "user": {
+			const { richText: _richText, ...user } = message;
+			return { ...user, attribution: user.attribution ?? "user" };
+		}
 		case "developer":
 			return { ...message, attribution: message.attribution ?? "agent" };
 		case "assistant":
 			return message;
-		case "toolResult":
+		case "toolResult": {
+			const toolResult = message as ToolResultMessage;
+			if (toolResult.collapsedAt !== undefined) return undefined;
 			return {
-				...message,
-				content: getPrunedToolResultContent(message as ToolResultMessage),
-				attribution: message.attribution ?? "agent",
+				...toolResult,
+				content: getPrunedToolResultContent(toolResult),
+				attribution: toolResult.attribution ?? "agent",
 			};
+		}
 		default:
 			return undefined;
 	}
@@ -305,7 +334,7 @@ export function defaultConvertToLlm(messages: AgentMessage[]): Message[] {
  */
 export function getMessageFromEntry(entry: SessionEntry): AgentMessage | undefined {
 	if (entry.type === "message") {
-		return entry.message;
+		return isExcludedFromContext(entry.message) ? undefined : entry.message;
 	}
 	if (entry.type === "custom_message" && !entry.excludeFromContext) {
 		return createCustomMessage(

@@ -1,26 +1,10 @@
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { isolatedDataDir } from "./helpers/Umnemopi1";
+import { describe, expect, it } from "bun:test";
+import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { handleToolCall, TOOLS } from "@oh-my-pi/pi-mnemopi/mcp-tools";
 
-let dataDir: string;
-
-beforeEach(() => {
-	dataDir = mkdtempSync(join(tmpdir(), "mnemopi-ts-provider-parity-"));
-	process.env.MNEMOPI_DATA_DIR = dataDir;
-	process.env.MNEMOPI_NO_EMBEDDINGS = "1";
-	delete process.env.MNEMOPI_MCP_BANK;
-	delete process.env.MNEMOPI_SHARED_SURFACE_DB;
-});
-
-afterEach(() => {
-	rmSync(dataDir, { recursive: true, force: true });
-	delete process.env.MNEMOPI_DATA_DIR;
-	delete process.env.MNEMOPI_NO_EMBEDDINGS;
-	delete process.env.MNEMOPI_MCP_BANK;
-	delete process.env.MNEMOPI_SHARED_SURFACE_DB;
-});
+const root = isolatedDataDir({ MNEMOPI_MCP_BANK: undefined, MNEMOPI_SHARED_SURFACE_DB: undefined });
 
 describe("provider all-tools parity", () => {
 	it("registers the Python provider-compatible tool surface with valid JSON schemas", () => {
@@ -86,7 +70,7 @@ describe("provider all-tools parity", () => {
 			bank: "source",
 		});
 
-		const exportPath = join(dataDir, "provider-export.json");
+		const exportPath = join(root(), "provider-export.json");
 		const exported = await handleToolCall("mnemopi_export", {
 			output_path: exportPath,
 			bank: "source",

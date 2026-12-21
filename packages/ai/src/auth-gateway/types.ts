@@ -1,11 +1,13 @@
 import type { Effort } from "@oh-my-pi/pi-catalog/effort";
 import type { AuthGatewayClient } from "./clients";
+import type { AuthGatewayTunnelLimits } from "./tunnel";
 import type {
 	AssistantMessage,
 	AssistantMessageEventStream,
 	CacheRetention,
 	Context,
 	OpenAIResponseInclude,
+	ReasoningSummary,
 	ServiceTier,
 	TokenTaskBudget,
 } from "../types";
@@ -76,6 +78,8 @@ export interface AuthGatewayParsedRequestOptions {
 	thinkingBudgets?: Partial<Record<Effort, number>>;
 	/** Suppress the provider's reasoning summary stream. */
 	hideThinkingSummary?: boolean;
+	/** Explicit OpenAI Responses summary preference, even without an effort. */
+	reasoningSummary?: ReasoningSummary;
 	/** Anthropic `output_config.task_budget` advisory loop budget. */
 	taskBudget?: TokenTaskBudget;
 	/** Anthropic preserved-thinking behavior for a changed conversation prefix. */
@@ -161,6 +165,8 @@ export interface AuthGatewayServerOptions {
 	trustProxyHeaders?: boolean;
 	/** Version surfaced on `/healthz`. */
 	version?: string;
+	/** Overrides for the `GET /v1/tunnel` WebSocket tunnel's limits. */
+	tunnel?: Partial<AuthGatewayTunnelLimits>;
 }
 
 export interface AuthGatewayServerHandle {

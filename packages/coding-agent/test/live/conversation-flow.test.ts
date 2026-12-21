@@ -1,0 +1,710 @@
+import { afterEach, describe, expect, test, vi } from "bun:test";
+import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
+import type { AssistantMessage, Message } from "@oh-my-pi/pi-ai";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { LiveSessionController, type LiveSessionControllerOptions } from "@oh-my-pi/pi-coding-agent/live/controller";
+import { OUTPUT_RELEASE_MS } from "@oh-my-pi/pi-coding-agent/live/output-activity";
+import { cfgLiveIdleStopMinutes } from "@oh-my-pi/pi-coding-agent/live/settings";
+import type { LiveServerEvent } from "@oh-my-pi/pi-coding-agent/live/protocol";
+import * as liveTransport from "@oh-my-pi/pi-coding-agent/live/transport";
+import type { LiveTransportOptions } from "@oh-my-pi/pi-coding-agent/live/transport";
+import type { AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session-events";
+import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
+
+afterEach(() => {
+	vi.restoreAllMocks();
+});
+
+let clock = 0;
+
+function assistant(text: string, stopReason: AssistantMessage["stopReason"] = "stop"): AssistantMessage {
+	return {
+		role: "assistant",
+		content: [{ type: "text", text }],
+		api: "openai-codex-responses",
+		provider: "openai-codex",
+		model: "gpt-5.5",
+		usage: {
+			input: 0,
+			output: 0,
+			cacheRead: 0,
+			cacheWrite: 0,
+			totalTokens: 0,
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+		},
+		stopReason,
+		timestamp: ++clock,
+	};
+}
+
+function textOf(message: Message): string {
+	if (typeof message.content === "string") return message.content;
+	let text = "";
+	for (const part of message.content) if (part.type === "text") text += part.text;
+	return text;
+}
+
+interface SentMessage {
+	type: string;
+	delegation_item_id?: string;
+	channel?: string;
+	content?: { text: string }[];
+	state?: string;
+	call_id?: string;
+	output?: string;
+	text?: string;
+}
+
+/** A started call over a stubbed transport and session; `server` and `emit` feed realtime and session events. */
+async function startCall(
+	history: AgentMessage[] = [],
+	options?: {
+		endpoint?: string;
+		settings?: Record<string, unknown>;
+		/** Called on each transport connect; the call stays connecting until the promise settles. */
+		connect?: () => Promise<void>;
+		/** `host` runs the call on this machine's audio (which reports levels) instead of a caller-owned peer. */
+		route?: "host";
+	},
+) {
+	let onEvent: ((event: LiveServerEvent) => void) | undefined;
+	let emit: ((event: AgentSessionEvent) => void) | undefined;
+	const sent: SentMessage[] = [];
+	const delegated: AgentMessage[] = [];
+	const controlCalls: string[] = [];
+	let busy = false;
+	let runActive = false;
+	const awaitedSends: { count: number; resolve: () => void }[] = [];
+	/** `graceful` of each transport close: a graceful one collects the call's final usage. */
+	const closes: boolean[] = [];
+	const ended = Promise.withResolvers<Error | undefined>();
+	/** The stub's own `options` parameter would shadow `startCall`'s, so the gate is captured here. */
+	const connectGate = options?.connect;
+	const transportSpy = vi.spyOn(liveTransport, "LiveTransport") as unknown as {
+		mockImplementation(implementation: (options: LiveTransportOptions) => object): void;
+	};
+	let transportOptions: LiveTransportOptions | undefined;
+	transportSpy.mockImplementation(function (options: LiveTransportOptions) {
+		transportOptions = options;
+		onEvent = options.callbacks.onEvent;
+		return {
+			connect: async () => {
+				await connectGate?.();
+			},
+			setMuted: async () => {},
+			send: async (message: SentMessage) => {
+				sent.push(message);
+				for (const waiter of awaitedSends) if (sent.length >= waiter.count) waiter.resolve();
+			},
+			close: async (graceful: boolean) => {
+				closes.push(graceful);
+			},
+			sdpAnswer: "v=0 answer",
+		};
+	});
+	const settings = Settings.isolated({
+		...(options?.endpoint ? { "live.endpoint": options.endpoint } : {}),
+		...options?.settings,
+	});
+	const session = {
+		modelRegistry: { authStorage: { credentials: { hasOAuth: () => true } } },
+		model: { provider: "openai-codex" },
+		settings,
+		sessionId: "s1",
+		messages: history,
+		get isStreaming() {
+			return busy;
+		},
+		get isRunActive() {
+			return runActive;
+		},
+		sessionManager: { appendCustomEntry: () => "" },
+		subscribe: (listener: (event: AgentSessionEvent) => void) => {
+			emit = listener;
+			return () => {};
+		},
+		sendCustomMessage: async (message: { customType: string; content: string; details?: unknown }) => {
+			delegated.push({
+				role: "custom",
+				customType: message.customType,
+				content: message.content,
+				details: message.details,
+				display: true,
+				attribution: "agent",
+				timestamp: ++clock,
+			});
+		},
+		abort: async () => {
+			controlCalls.push("abort");
+			busy = false;
+		},
+		steer: async (text: string) => {
+			controlCalls.push(`steer:${text}`);
+		},
+		followUp: async (text: string) => {
+			controlCalls.push(`follow_up:${text}`);
+		},
+	} as unknown as LiveSessionControllerOptions["session"];
+	const controller = new LiveSessionController({
+		session,
+		extractAssistantText: message => textOf(message),
+		sdpOffer: options?.route === "host" ? undefined : "v=0 offer",
+		route: options?.route === "host" ? { kind: "host" } : undefined,
+		hostDevices: () => ({ inputs: [], outputs: [] }),
+		callbacks: { onPhase: () => {}, onLevels: () => {}, onTranscript: () => {}, onTerminal: ended.resolve },
+	});
+	/** With `connect`, the call is still connecting when this returns; await `started` after releasing it. */
+	const started = controller.start();
+	if (!options?.connect) await started;
+	const server = (event: LiveServerEvent) => onEvent!(event);
+	return {
+		controller,
+		closes,
+		settings,
+		started,
+		/** Resolves with the call's terminal error (undefined for a clean end) once it has stopped. */
+		ended: ended.promise,
+		sent,
+		controlCalls,
+		server,
+		/** What the coding agent's model reads for each delegated request, in order. */
+		backendSees: () => convertToLlm(delegated).map(textOf),
+		/** Resolves once `count` messages went out; `stop` drops sends still queued when it begins. */
+		sends: (count: number) => {
+			const { promise, resolve } = Promise.withResolvers<void>();
+			if (sent.length >= count) resolve();
+			else awaitedSends.push({ count, resolve });
+			return promise;
+		},
+		emit: (event: AgentSessionEvent) => emit!(event),
+		/** Options the call opened its transport with. */
+		transportOptions: () => transportOptions,
+		/** Whether the coding agent is mid-run when the next request arrives. */
+		setBusy: (value: boolean) => {
+			busy = value;
+		},
+		/** Whether a run is open, including one paused on background work. */
+		setRunActive: (value: boolean) => {
+			runActive = value;
+		},
+		/** Streams one complete assistant message. */
+		answer: (message: AssistantMessage) => {
+			emit!({ type: "message_start", message });
+			emit!({ type: "message_end", message });
+		},
+		turn: (role: "user" | "assistant", transcript: string) =>
+			server({ type: "turn.done", turn: { role, transcript } }),
+		delegate: (id: string, text: string) =>
+			server({
+				type: "delegation.created",
+				item: { type: "delegation", target: "client", id, content: [{ type: "input_text", text }] },
+			}),
+	};
+}
+
+describe("live delegation context", () => {
+	test("the backend reads the spoken exchange a bare answer replies to, without the answer repeated", async () => {
+		const call = await startCall();
+		call.turn("assistant", "Keeping your custom kvd, then?");
+		call.turn("user", "Yes.");
+		call.delegate("d1", "Yes");
+
+		const [request] = call.backendSees();
+		expect(request).toContain("You (spoken): Keeping your custom kvd, then?");
+		expect(request).not.toContain("User: Yes");
+		expect(request?.endsWith("Yes")).toBe(true);
+		await call.controller.stop();
+	});
+
+	test("a request turn finishing after its delegation stays out of the next request's context", async () => {
+		const call = await startCall();
+		call.delegate("d1", "Yes, ask");
+		call.turn("user", "Yes, ask.");
+		call.turn("assistant", "Sure, one moment.");
+		call.turn("user", "Use the staging branch.");
+		call.delegate("d2", "Use the staging branch");
+
+		const [first, second] = call.backendSees();
+		expect(first).not.toContain("You (spoken)");
+		expect(second).toContain("You (spoken): Sure, one moment.");
+		expect(second).not.toContain("User: Yes, ask");
+		expect(second).not.toContain("User: Use the staging branch");
+		await call.controller.stop();
+	});
+});
+
+describe("live answer delivery", () => {
+	test("two requests in one run: each gets its own answer, once", async () => {
+		const call = await startCall();
+		call.delegate("d1", "Yes, ask");
+		call.emit({ type: "agent_start" });
+		const first = assistant("Which port should it use?");
+		call.emit({ type: "message_start", message: first });
+		// The second request steers the same run while the first answer streams.
+		call.delegate("d2", "Yes, I'm waiting for the message");
+		call.emit({ type: "message_end", message: first });
+		const second = assistant("Still here; which port?");
+		call.emit({ type: "message_start", message: second });
+		call.emit({ type: "message_end", message: second });
+		call.emit({ type: "agent_end", messages: [first, second] });
+		call.emit({ type: "agent_end", messages: [first, second] });
+		await call.sends(2);
+		await call.controller.stop();
+
+		const finals = call.sent
+			.filter(message => message.type === "delegation.context.append" && message.channel === undefined)
+			.map(message => [message.delegation_item_id, message.content?.[0]?.text]);
+		expect(finals).toEqual([
+			["d1", expect.stringContaining("Which port should it use?")],
+			["d2", expect.stringContaining("Still here; which port?")],
+		]);
+	});
+});
+
+describe("live answers while work runs in the background", () => {
+	const appends = (sent: SentMessage[]) =>
+		sent.map(message => [message.type, message.delegation_item_id, message.channel, message.content?.[0]?.text]);
+
+	test("background work reporting back after every request was answered is spoken as an update", async () => {
+		const call = await startCall();
+		call.delegate("d1", "Run the full test suite");
+		const started = assistant("The suite is running in the background.");
+		call.emit({ type: "agent_start" });
+		call.answer(started);
+		call.emit({ type: "agent_pause", messages: [started], yielded: true, awaiting: true });
+		// The background job reports back: the run resumes and the model answers again, unasked.
+		const finished = assistant("All 412 tests passed.");
+		call.emit({ type: "agent_start" });
+		call.answer(finished);
+		call.emit({ type: "agent_pause", messages: [finished], yielded: true, awaiting: false });
+		call.emit({ type: "agent_end", messages: [started, finished] });
+		await call.sends(2);
+		await call.controller.stop();
+
+		expect(appends(call.sent).filter(([type]) => type !== "session.close")).toEqual([
+			[
+				"delegation.context.append",
+				"d1",
+				undefined,
+				expect.stringContaining("The suite is running in the background."),
+			],
+			["session.context.append", undefined, "speakable", expect.stringContaining('"Agent Update":')],
+		]);
+		expect(call.sent[1]?.content?.map(part => part.text).join("")).toContain("All 412 tests passed.");
+	});
+
+	test("a request arriving mid-run is answered by the run's next words, even from a tool-calling message", async () => {
+		const call = await startCall();
+		call.delegate("d1", "Fix the flaky login test");
+		call.emit({ type: "agent_start" });
+		call.answer(assistant("Looking at the login test.", "toolUse"));
+		call.setBusy(true);
+		call.delegate("d2", "Which port does it use?");
+		call.answer(assistant("It uses port 8080; still fixing the test.", "toolUse"));
+		call.setBusy(false);
+		await call.sends(2);
+		await call.controller.stop();
+
+		expect(appends(call.sent).filter(([type]) => type !== "session.close")).toEqual([
+			["delegation.context.append", "d1", "commentary", "Looking at the login test."],
+			[
+				"delegation.context.append",
+				"d2",
+				undefined,
+				expect.stringContaining("It uses port 8080; still fixing the test."),
+			],
+		]);
+	});
+
+	test("only a request steered into a busy run asks the backend to reply in its next message", async () => {
+		const call = await startCall();
+		call.delegate("d1", "Fix the flaky login test");
+		call.setBusy(true);
+		call.delegate("d2", "Which port does it use?");
+		await call.controller.stop();
+
+		const [idle, busy] = call.backendSees();
+		expect(idle).not.toContain("in the middle of other work");
+		expect(busy).toContain("You were in the middle of other work when this arrived.");
+	});
+});
+
+describe("live call started mid-session", () => {
+	test("the voice model starts with the earlier conversation", async () => {
+		const call = await startCall([
+			{ role: "user", content: "Rename the kvd flag", attribution: "user", timestamp: ++clock },
+			assistant("Renamed it to keyval. Should I update the docs too?"),
+		]);
+		await call.controller.stop();
+
+		expect(call.transportOptions()?.initialItems).toEqual([
+			{ type: "message", role: "user", content: [{ type: "input_text", text: "Rename the kvd flag" }] },
+			{
+				type: "message",
+				role: "assistant",
+				content: [{ type: "output_text", text: "Renamed it to keyval. Should I update the docs too?" }],
+			},
+		]);
+	});
+
+	test("an empty session starts with no history", async () => {
+		const call = await startCall();
+		await call.controller.stop();
+
+		expect(call.transportOptions()?.initialItems).toEqual([]);
+	});
+});
+
+describe("custom-endpoint Thinker controls, live state, direct TTS, and barge-in", () => {
+	test("pushes replaceable live state on tool events and uses response.speak for concise final answers", async () => {
+		const call = await startCall([], { endpoint: "http://127.0.0.1:8765/v1" });
+		call.server({ type: "session.started", session: { id: "rtc_custom" } });
+		call.delegate("d1", "Run the unit tests");
+		call.setBusy(true);
+		call.emit({
+			type: "tool_execution_start",
+			toolCallId: "t1",
+			toolName: "bash",
+			args: { command: "bun test" },
+			intent: "run tests",
+		});
+		call.emit({ type: "tool_execution_end", toolCallId: "t1", toolName: "bash", result: {}, isError: false });
+		call.setBusy(false);
+		call.answer(assistant("All twelve tests passed."));
+		call.emit({ type: "agent_end", messages: [] });
+		await call.sends(5);
+		await call.controller.stop();
+
+		const stateUpdates = call.sent.filter(m => m.type === "session.state.update").map(m => m.state);
+		expect(stateUpdates.some(s => s?.includes("running_tools: bash(run tests)"))).toBe(true);
+		expect(stateUpdates.some(s => s?.includes("recent_tools: bash(run tests):ok"))).toBe(true);
+		expect(call.sent.find(m => m.type === "response.speak")).toEqual({
+			type: "response.speak",
+			text: "All twelve tests passed.",
+			delegation_item_id: "d1",
+		});
+	});
+
+	test("executes abort, steer, follow_up, and status control actions directly on the session", async () => {
+		const call = await startCall([], { endpoint: "http://127.0.0.1:8765/v1" });
+		call.setBusy(true);
+		call.server({ type: "control.requested", call_id: "c_steer", control: { action: "steer", text: "skip lint" } });
+		call.server({
+			type: "control.requested",
+			call_id: "c_follow",
+			control: { action: "follow_up", text: "check git status" },
+		});
+		call.server({ type: "control.requested", call_id: "c_status", control: { action: "status" } });
+		call.server({ type: "control.requested", call_id: "c_abort", control: { action: "abort" } });
+		// 4 control.result messages plus 2 session.state.update transitions (busy -> idle).
+		await call.sends(6);
+		await call.controller.stop();
+
+		expect(call.controlCalls).toEqual(["steer:skip lint", "follow_up:check git status", "abort"]);
+		const results = call.sent.filter(m => m.type === "control.result");
+		expect(results.map(r => r.call_id).sort()).toEqual(["c_abort", "c_follow", "c_status", "c_steer"]);
+		expect(results.find(r => r.call_id === "c_abort")?.output).toContain("Aborted");
+	});
+
+	test("records exact heard text on barge-in for subsequent delegation context", async () => {
+		const call = await startCall([], { endpoint: "http://127.0.0.1:8765/v1" });
+		call.server({
+			type: "turn.interrupted",
+			heard_text: "I found two failing tests",
+			full_text: "I found two failing tests in auth and billing.",
+		});
+		call.delegate("d2", "Fix only the first one");
+		await call.controller.stop();
+
+		const [promptText] = call.backendSees();
+		expect(promptText).toContain("I found two failing tests [interrupted]");
+		expect(promptText).not.toContain("in auth and billing");
+	});
+});
+
+describe("idle stop (live.idleStopMinutes)", () => {
+	const MINUTE = 60_000;
+
+	afterEach(() => {
+		vi.useRealTimers();
+	});
+
+	/** Lets a started route switch run up to its gated reconnect. */
+	async function settle(): Promise<void> {
+		for (let tick = 0; tick < 20; tick++) await Promise.resolve();
+	}
+
+	test("an unused call hangs up after the configured minutes and ends cleanly", async () => {
+		vi.useFakeTimers();
+		const call = await startCall([], { route: "host", settings: { "live.idleStopMinutes": 2 } });
+
+		vi.advanceTimersByTime(2 * MINUTE - 1);
+		expect(call.controller.endedIdleAfterMinutes).toBeUndefined();
+		vi.advanceTimersByTime(1);
+		expect(call.controller.endedIdleAfterMinutes).toBe(2);
+		expect(await call.ended).toBeUndefined();
+		expect(call.closes).toEqual([true]);
+	});
+
+	test("a muted call still hangs up, one period after the mute", async () => {
+		vi.useFakeTimers();
+		const call = await startCall([], { route: "host", settings: { "live.idleStopMinutes": 2 } });
+		vi.advanceTimersByTime(MINUTE);
+		call.controller.toggleMute();
+
+		vi.advanceTimersByTime(2 * MINUTE - 1);
+		expect(call.controller.endedIdleAfterMinutes).toBeUndefined();
+		vi.advanceTimersByTime(1);
+		expect(call.controller.endedIdleAfterMinutes).toBe(2);
+	});
+
+	test("speech from either side restarts the countdown", async () => {
+		vi.useFakeTimers();
+		const call = await startCall([], { route: "host", settings: { "live.idleStopMinutes": 1 } });
+
+		vi.advanceTimersByTime(MINUTE - 1_000);
+		call.turn("user", "Are the tests done?");
+		vi.advanceTimersByTime(MINUTE - 1_000);
+		call.server({ type: "output_transcript.added", item: { text: "Still running." } });
+		vi.advanceTimersByTime(MINUTE - 1);
+		expect(call.controller.endedIdleAfterMinutes).toBeUndefined();
+		vi.advanceTimersByTime(1);
+		expect(call.controller.endedIdleAfterMinutes).toBe(1);
+	});
+
+	test("empty transcripts and turns do not restart the countdown", async () => {
+		vi.useFakeTimers();
+		const call = await startCall([], { route: "host", settings: { "live.idleStopMinutes": 1 } });
+
+		vi.advanceTimersByTime(MINUTE - 1_000);
+		call.server({ type: "input_transcript.added", item: { text: "" } });
+		call.turn("user", " ");
+		vi.advanceTimersByTime(999);
+		expect(call.controller.endedIdleAfterMinutes).toBeUndefined();
+		vi.advanceTimersByTime(1);
+		expect(call.controller.endedIdleAfterMinutes).toBe(1);
+	});
+
+	test("an agent run holds the call until one period after it ends", async () => {
+		vi.useFakeTimers();
+		const call = await startCall([], { route: "host", settings: { "live.idleStopMinutes": 1 } });
+		call.setBusy(true);
+
+		// Mid-period, so the end of the run, not the hold's own re-check, sets the deadline.
+		vi.advanceTimersByTime(2 * MINUTE + 30_000);
+		expect(call.controller.endedIdleAfterMinutes).toBeUndefined();
+		call.setBusy(false);
+		call.emit({ type: "agent_end", messages: [] });
+		vi.advanceTimersByTime(MINUTE - 1);
+		expect(call.controller.endedIdleAfterMinutes).toBeUndefined();
+		vi.advanceTimersByTime(1);
+		expect(call.controller.endedIdleAfterMinutes).toBe(1);
+	});
+
+	test("a spoken request holds the call until its answer is delivered", async () => {
+		vi.useFakeTimers();
+		const call = await startCall([], { route: "host", settings: { "live.idleStopMinutes": 1 } });
+		call.delegate("d1", "Run the full test suite");
+
+		vi.advanceTimersByTime(2 * MINUTE + 30_000);
+		expect(call.controller.endedIdleAfterMinutes).toBeUndefined();
+		const answer = assistant("All tests pass.");
+		call.answer(answer);
+		call.emit({ type: "agent_end", messages: [answer] });
+		vi.advanceTimersByTime(MINUTE - 1);
+		expect(call.controller.endedIdleAfterMinutes).toBeUndefined();
+		vi.advanceTimersByTime(1);
+		expect(call.controller.endedIdleAfterMinutes).toBe(1);
+	});
+
+	test("a run paused on background work holds the call until the run ends", async () => {
+		vi.useFakeTimers();
+		const call = await startCall([], { route: "host", settings: { "live.idleStopMinutes": 1 } });
+		call.delegate("d1", "Run the suite in the background");
+		const reply = assistant("The suite is running in the background.");
+		call.answer(reply);
+		// The model has answered and yielded; only the background job keeps the run open.
+		call.setRunActive(true);
+		call.emit({ type: "agent_pause", messages: [reply], yielded: true, awaiting: true });
+
+		vi.advanceTimersByTime(2 * MINUTE + 30_000);
+		expect(call.controller.endedIdleAfterMinutes).toBeUndefined();
+		call.setRunActive(false);
+		call.emit({ type: "agent_end", messages: [reply] });
+		vi.advanceTimersByTime(MINUTE - 1);
+		expect(call.controller.endedIdleAfterMinutes).toBeUndefined();
+		vi.advanceTimersByTime(1);
+		expect(call.controller.endedIdleAfterMinutes).toBe(1);
+	});
+
+	test("a run that never ends holds a quiet call for three periods, then the call ends", async () => {
+		vi.useFakeTimers();
+		const call = await startCall([], { route: "host", settings: { "live.idleStopMinutes": 1 } });
+		// A run blocked on a prompt nobody answers.
+		call.setBusy(true);
+
+		vi.advanceTimersByTime(3 * MINUTE - 1);
+		expect(call.controller.endedIdleAfterMinutes).toBeUndefined();
+		vi.advanceTimersByTime(1);
+		expect(call.controller.endedIdleAfterMinutes).toBe(1);
+	});
+
+	test("sound the microphone hears as a run's hold runs out holds the call only for the grace", async () => {
+		vi.useFakeTimers();
+		const call = await startCall([], { route: "host", settings: { "live.idleStopMinutes": 1 } });
+		// A run blocked on a prompt nobody answers, and someone starting to talk just before its hold runs out.
+		call.setBusy(true);
+		const levels = call.transportOptions()!.callbacks.onLevels;
+		let now = 3 * MINUTE - 1_000;
+		vi.advanceTimersByTime(now);
+		for (; now < 3 * MINUTE + 14_000; now += 100) {
+			levels(0.5, 0);
+			vi.advanceTimersByTime(100);
+		}
+		expect(call.controller.endedIdleAfterMinutes).toBeUndefined();
+		for (; now < 3 * MINUTE + 16_000; now += 100) {
+			levels(0.5, 0);
+			vi.advanceTimersByTime(100);
+		}
+		expect(call.controller.endedIdleAfterMinutes).toBe(1);
+	});
+
+	test("assistant audio still playing holds the call, which hangs up one period after playback ends", async () => {
+		vi.useFakeTimers();
+		const call = await startCall([], { route: "host", settings: { "live.idleStopMinutes": 1 } });
+		const levels = call.transportOptions()!.callbacks.onLevels;
+		let now = 50_000;
+		vi.advanceTimersByTime(now);
+		let lastLoud = now;
+		for (; now < 90_000; now += 100) {
+			levels(0, 0.5);
+			lastLoud = now;
+			vi.advanceTimersByTime(100);
+		}
+		expect(call.controller.endedIdleAfterMinutes).toBeUndefined();
+
+		const deadline = lastLoud + OUTPUT_RELEASE_MS + MINUTE;
+		vi.advanceTimersByTime(deadline - now - 1);
+		expect(call.controller.endedIdleAfterMinutes).toBeUndefined();
+		vi.advanceTimersByTime(1);
+		expect(call.controller.endedIdleAfterMinutes).toBe(1);
+	});
+
+	test("speech the microphone hears as the countdown runs out holds the call until its transcript arrives", async () => {
+		vi.useFakeTimers();
+		const call = await startCall([], { route: "host", settings: { "live.idleStopMinutes": 1 } });
+		const levels = call.transportOptions()!.callbacks.onLevels;
+		// Words start just before the deadline; their transcript lands 800 ms after it.
+		let now = MINUTE - 300;
+		vi.advanceTimersByTime(now);
+		for (; now < MINUTE + 800; now += 100) {
+			levels(0.5, 0);
+			vi.advanceTimersByTime(100);
+			if (now === MINUTE + 400) expect(call.controller.endedIdleAfterMinutes).toBeUndefined();
+		}
+		call.server({ type: "input_transcript.added", item: { text: "wait, one more thing" } });
+
+		vi.advanceTimersByTime(MINUTE - 1);
+		expect(call.controller.endedIdleAfterMinutes).toBeUndefined();
+		vi.advanceTimersByTime(1);
+		expect(call.controller.endedIdleAfterMinutes).toBe(1);
+	});
+
+	test("sound the microphone keeps hearing without a transcript holds the call only for the grace", async () => {
+		vi.useFakeTimers();
+		const call = await startCall([], { route: "host", settings: { "live.idleStopMinutes": 1 } });
+		const levels = call.transportOptions()!.callbacks.onLevels;
+		// A fan loud enough to register, from before the deadline until well past the 15 s grace.
+		let now = MINUTE - 1_000;
+		vi.advanceTimersByTime(now);
+		for (; now < MINUTE + 14_000; now += 100) {
+			levels(0.5, 0);
+			vi.advanceTimersByTime(100);
+		}
+		expect(call.controller.endedIdleAfterMinutes).toBeUndefined();
+		for (; now < MINUTE + 16_000; now += 100) {
+			levels(0.5, 0);
+			vi.advanceTimersByTime(100);
+		}
+		expect(call.controller.endedIdleAfterMinutes).toBe(1);
+	});
+
+	test("a route switch holds the call, which then gets a full new countdown", async () => {
+		vi.useFakeTimers();
+		const released = Promise.withResolvers<void>();
+		let connects = 0;
+		const call = await startCall([], {
+			route: "host",
+			settings: { "live.idleStopMinutes": 1 },
+			// The first connect goes through; the switch's reconnect waits for `released`.
+			connect: () => (++connects === 1 ? Promise.resolve() : released.promise),
+		});
+		await call.started;
+		vi.advanceTimersByTime(30_000);
+		const switching = call.controller.switchRoute({ kind: "host", inputDevice: "usb-mic" });
+		await settle();
+
+		// Past the old deadline while the new connection is still being made, ending mid-period.
+		vi.advanceTimersByTime(2 * MINUTE + 45_000);
+		expect(call.controller.endedIdleAfterMinutes).toBeUndefined();
+		released.resolve();
+		await switching;
+		vi.advanceTimersByTime(MINUTE - 1);
+		expect(call.controller.endedIdleAfterMinutes).toBeUndefined();
+		vi.advanceTimersByTime(1);
+		expect(call.controller.endedIdleAfterMinutes).toBe(1);
+	});
+
+	test("a mute while the call connects does not start the countdown", async () => {
+		vi.useFakeTimers();
+		const connected = Promise.withResolvers<void>();
+		const call = await startCall([], {
+			route: "host",
+			settings: { "live.idleStopMinutes": 1 },
+			connect: () => connected.promise,
+		});
+		call.controller.toggleMute();
+		vi.advanceTimersByTime(5 * MINUTE);
+		expect(call.controller.endedIdleAfterMinutes).toBeUndefined();
+
+		connected.resolve();
+		await call.started;
+		vi.advanceTimersByTime(MINUTE - 1);
+		expect(call.controller.endedIdleAfterMinutes).toBeUndefined();
+		vi.advanceTimersByTime(1);
+		expect(call.controller.endedIdleAfterMinutes).toBe(1);
+	});
+
+	test("setting 0 mid-call keeps the call open", async () => {
+		vi.useFakeTimers();
+		const call = await startCall([], { route: "host", settings: { "live.idleStopMinutes": 2 } });
+		vi.advanceTimersByTime(MINUTE);
+		// `Settings.isolated` seeds its values as overrides, so the change goes there too.
+		cfgLiveIdleStopMinutes.override(call.settings, 0);
+		// Setting listeners run in a microtask.
+		await Promise.resolve();
+
+		vi.advanceTimersByTime(24 * 60 * MINUTE);
+		expect(call.controller.endedIdleAfterMinutes).toBeUndefined();
+		await call.controller.stop();
+	});
+
+	test("a wait longer than setTimeout can hold ends the call exactly when it runs out", async () => {
+		vi.useFakeTimers();
+		// About 27.8 days, past setTimeout's limit of about 24.9 days.
+		const minutes = 40_000;
+		const call = await startCall([], { route: "host", settings: { "live.idleStopMinutes": minutes } });
+		vi.advanceTimersByTime(minutes * MINUTE - 1);
+		expect(call.controller.endedIdleAfterMinutes).toBeUndefined();
+		vi.advanceTimersByTime(1);
+		expect(call.controller.endedIdleAfterMinutes).toBe(minutes);
+	});
+
+	test("a call on a caller-owned peer never idles out, because omp cannot hear its playback", async () => {
+		vi.useFakeTimers();
+		const call = await startCall([], { settings: { "live.idleStopMinutes": 1 } });
+		vi.advanceTimersByTime(60 * MINUTE);
+		expect(call.controller.endedIdleAfterMinutes).toBeUndefined();
+		await call.controller.stop();
+	});
+});

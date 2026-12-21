@@ -11,10 +11,18 @@
  */
 import * as path from "node:path";
 import type { Judge, JudgeOptions, NoulQuestion } from "@oh-my-pi/pi-ai";
-import { AstMatchStrictness, astMatch, countTokens, Encoding } from "@oh-my-pi/pi-natives";
+import { AstMatchStrictness, astMatch, truncateToTokens } from "@oh-my-pi/pi-natives";
 import { logger } from "@oh-my-pi/pi-utils";
+import { countCapturingGroups, type LinearRegExp, type RegexStream } from "@oh-my-pi/pi-utils/regex";
 import { compileRuleCondition, type Rule } from "../capability/rule";
 import { ensureGrammar } from "../utils/grammars";
+import {
+	compileRulePathGlobs,
+	matchesRulePathGlob,
+	normalizeRulePath,
+	parseToolScopeToken,
+	type TtsrToolScope,
+} from "./ttsr-scope";
 import type { TtsrSettings } from "./ttsr-settings";
 
 export type TtsrMatchSource = "text" | "thinking" | "tool";
@@ -33,11 +41,19 @@ export interface TtsrMatchContext {
 /** Options for {@link TtsrManager.checkDelta} and {@link TtsrManager.checkSnapshot}. */
 export interface TtsrCheckOptions {
 	/**
-	 * Whether the stream is complete. A non-final check may defer conditions that can match across
-	 * lines until the buffer has grown enough; a final check evaluates every condition against the
+	 * Whether the stream is complete. Conditions without lookarounds or backreferences are exact
+	 * on every check. A non-final check may defer the rest when they can match across lines,
+	 * until the buffer has grown enough; a final check evaluates every condition against the
 	 * whole buffer. Defaults: `false` for `checkDelta`, `true` for `checkSnapshot`.
 	 */
 	final?: boolean;
+	/**
+	 * Evaluate only the rules a non-final check skips. A rule that cannot interrupt the stream's
+	 * source ({@link TtsrManager.interrupts}) reports after the output ends anyway, so it waits for
+	 * the final check. Skips a stream that buffered no text: this settles a stream whose closing
+	 * event never arrived, without interrupting finished output.
+	 */
+	deferredOnly?: boolean;
 }
 
 /** One completed assistant output (reply, reasoning, or one file of a tool call) as rules see it. */
@@ -64,18 +80,9 @@ export const JUDGED_RULE_THRESHOLD = 0.7;
 export const JUDGED_CONTENT_MAX_TOKENS = 32_000;
 
 /** Longest prefix of `text` within `maxTokens` Jev tokens, never ending on half a surrogate pair. */
-function jevPrefix(text: string, maxTokens: number): string {
-	if (countTokens(text, Encoding.Jev) <= maxTokens) return text;
-	// Counts grow with length up to whole-word jitter, so bisect; `lo` always fits, `hi` never does.
-	let lo = 0;
-	let hi = text.length;
-	while (hi - lo > 1) {
-		const mid = (lo + hi) >>> 1;
-		if (countTokens(text.slice(0, mid), Encoding.Jev) <= maxTokens) lo = mid;
-		else hi = mid;
-	}
-	const last = text.charCodeAt(lo - 1);
-	return text.slice(0, last >= 0xd800 && last <= 0xdbff ? lo - 1 : lo);
+export function jevPrefix(text: string, maxTokens: number): string {
+	const end = truncateToTokens(text, maxTokens);
+	return end === text.length ? text : text.slice(0, end);
 }
 
 /**
@@ -102,22 +109,16 @@ export async function judgeRules(
 		.map(candidate => candidate.rule);
 }
 
-interface ToolScope {
-	toolName?: string;
-	pathGlob?: Bun.Glob;
-	pathPattern?: string;
-}
-
 interface TtsrScope {
 	allowText: boolean;
 	allowThinking: boolean;
 	allowAnyTool: boolean;
-	toolScopes: ToolScope[];
+	toolScopes: TtsrToolScope[];
 }
 
 interface TtsrEntry {
 	rule: Rule;
-	conditions: RegExp[];
+	conditions: LinearRegExp[];
 	/** Incremental-matching traits of `conditions`, index for index. */
 	conditionTraits: ConditionTraits[];
 	/** ast-grep pattern strings; matched only against edit/write tool snapshots. */
@@ -301,26 +302,6 @@ function readClass(source: string, start: number): { matchesLineBreak: boolean; 
 	return { matchesLineBreak: negated !== includesLineBreak, next: index + 1 };
 }
 
-/** Capturing groups in `source`; decides whether `\N` is a backreference or an octal escape. */
-function countCapturingGroups(source: string): number {
-	let count = 0;
-	let inClass = false;
-	for (let index = 0; index < source.length; index++) {
-		const char = source[index];
-		if (char === "\\") {
-			index++;
-		} else if (inClass) {
-			if (char === "]") inClass = false;
-		} else if (char === "[") {
-			inClass = true;
-		} else if (char === "(") {
-			const named = source[index + 2] === "<" && source[index + 3] !== "=" && source[index + 3] !== "!";
-			if (source[index + 1] !== "?" || named) count++;
-		}
-	}
-	return count;
-}
-
 /** Classifies a compiled condition for incremental matching; unmodeled syntax stays opaque. */
 function analyzeCondition(condition: RegExp): ConditionTraits {
 	if (condition.unicode || condition.unicodeSets) return OPAQUE_CONDITION;
@@ -404,16 +385,23 @@ function matchExcerpt(text: string, index: number, length: number): string {
 
 /**
  * One stream's accumulated text and how far each condition has scanned it.
- * Line-local conditions scan only from the start of the line holding the
- * previous end; cross-line conditions scan that region too (a match there is a
- * whole-buffer match) and rescan the whole buffer geometrically, or on a final
- * check. A long region — a line that never ends, like raw tool-argument JSON
- * whose newlines are escaped — is rescanned geometrically too, so a non-final
- * check may report its matches late. Deltas stay in `#parts` until a scan
- * needs the text.
+ *
+ * Each condition runs as a {@link RegexStream} fed every delta, so a check
+ * costs the delta alone. Without lookarounds or backreferences the stream's
+ * answer is exact; otherwise its "no" is final and its "yes" is confirmed by
+ * scanning with the condition itself, paced as follows.
+ *
+ * Scans: line-local conditions scan only from the start of the line
+ * holding the previous end; cross-line conditions scan that region too (a match
+ * there is a whole-buffer match) and rescan the whole buffer geometrically, or
+ * on a final check. A long region — a line that never ends, like raw
+ * tool-argument JSON whose newlines are escaped — is rescanned geometrically
+ * too, so a non-final check may report its matches late. Deltas stay in
+ * `#parts` until a scan needs the text.
  */
 class StreamBuffer {
 	readonly #scans = new Map<RegExp, ConditionScan>();
+	readonly #streams = new Map<LinearRegExp, RegexStream>();
 	readonly excerpts = new Map<string, string | undefined>();
 	#parts: string[] = [];
 	#joined = "";
@@ -430,7 +418,10 @@ class StreamBuffer {
 	#region = "";
 
 	append(delta: string): void {
-		if (delta.length > 0) this.#parts.push(delta);
+		if (delta.length > 0) {
+			this.#parts.push(delta);
+			for (const stream of this.#streams.values()) stream.push(delta);
+		}
 		this.#advance(delta);
 	}
 
@@ -438,11 +429,14 @@ class StreamBuffer {
 	replace(snapshot: string): void {
 		const current = this.#text();
 		if (snapshot === current || snapshot.startsWith(current)) {
-			this.#advance(snapshot.slice(current.length));
+			const extension = snapshot.slice(current.length);
+			for (const stream of this.#streams.values()) stream.push(extension);
+			this.#advance(extension);
 			this.#joined = snapshot;
 			return;
 		}
 		this.excerpts.clear();
+		this.#streams.clear();
 		for (const scan of this.#scans.values()) {
 			scan.scannedTo = -1;
 			scan.lineStart = 0;
@@ -457,8 +451,13 @@ class StreamBuffer {
 		this.#joined = snapshot;
 	}
 
-	/** Whether `condition` matches the text; a non-final check may defer whole-buffer rescans. */
-	matches(condition: RegExp, traits: ConditionTraits, final: boolean): boolean {
+	/** Whether `condition` matches the text; a non-final check may defer confirming scans. */
+	matches(condition: LinearRegExp, traits: ConditionTraits, final: boolean): boolean {
+		const stream = this.#stream(condition);
+		if (stream) {
+			if (!stream.matched) return false;
+			if (condition.streamsExactly) return true;
+		}
 		let scan = this.#scans.get(condition);
 		if (!scan) {
 			scan = { scannedTo: -1, lineStart: 0, matched: false, settled: false, fullScannedTo: -1, paceFrom: -1 };
@@ -486,7 +485,7 @@ class StreamBuffer {
 	}
 
 	/** Bounded one-line excerpt around the first matching condition. */
-	excerpt(ruleName: string, conditions: readonly RegExp[]): string | undefined {
+	excerpt(ruleName: string, conditions: readonly LinearRegExp[]): string | undefined {
 		if (this.excerpts.has(ruleName)) return this.excerpts.get(ruleName);
 		const text = this.#text();
 		let excerpt: string | undefined;
@@ -500,6 +499,18 @@ class StreamBuffer {
 		}
 		this.excerpts.set(ruleName, excerpt);
 		return excerpt;
+	}
+
+	/** The condition's stream over this buffer, fed the text so far when first asked for. */
+	#stream(condition: LinearRegExp): RegexStream | undefined {
+		let stream = this.#streams.get(condition);
+		if (!stream) {
+			stream = condition.stream();
+			if (!stream) return undefined;
+			stream.push(this.#text());
+			this.#streams.set(condition, stream);
+		}
+		return stream;
 	}
 
 	/** Whether a non-final check should rescan the region from the condition's last line start. */
@@ -601,8 +612,8 @@ export class TtsrManager {
 		return this.#messageCount - record.lastInjectedAt >= repeatGap;
 	}
 
-	#compileConditions(rule: Rule): RegExp[] {
-		const compiled: RegExp[] = [];
+	#compileConditions(rule: Rule): LinearRegExp[] {
+		const compiled: LinearRegExp[] = [];
 		for (const pattern of rule.condition ?? []) {
 			try {
 				compiled.push(compileRuleCondition(pattern));
@@ -616,42 +627,6 @@ export class TtsrManager {
 		}
 
 		return compiled;
-	}
-
-	#compileGlobalPathGlobs(globs: Rule["globs"]): Bun.Glob[] | undefined {
-		if (!globs || globs.length === 0) {
-			return undefined;
-		}
-
-		const compiled = globs
-			.map(glob => glob.trim())
-			.filter(glob => glob.length > 0)
-			.map(glob => new Bun.Glob(glob));
-		return compiled.length > 0 ? compiled : undefined;
-	}
-
-	#parseToolScopeToken(token: string): ToolScope | undefined {
-		const match = /^(?:(?<prefix>tool)(?::(?<tool>[a-z0-9_-]+))?|(?<bare>[a-z0-9_-]+))(?:\((?<path>[^)]+)\))?$/i.exec(
-			token,
-		);
-		if (!match) {
-			return undefined;
-		}
-
-		const groups = match.groups;
-		const hasToolPrefix = groups?.prefix !== undefined;
-		const toolName = (groups?.tool ?? (hasToolPrefix ? undefined : groups?.bare))?.trim().toLowerCase();
-		const pathPattern = groups?.path?.trim();
-
-		if (!pathPattern) {
-			return { toolName };
-		}
-
-		return {
-			toolName,
-			pathPattern,
-			pathGlob: new Bun.Glob(pathPattern),
-		};
 	}
 
 	#buildScope(rule: Rule): TtsrScope {
@@ -693,7 +668,7 @@ export class TtsrManager {
 				continue;
 			}
 
-			const toolScope = this.#parseToolScopeToken(token);
+			const toolScope = parseToolScopeToken(token);
 			if (!toolScope) {
 				logger.warn("TTSR scope token is invalid, skipping token", {
 					ruleName: rule.name,
@@ -728,36 +703,13 @@ export class TtsrManager {
 		return toolName ? `tool:${toolName}` : "tool";
 	}
 
-	#normalizePath(pathValue: string): string {
-		return pathValue.replaceAll("\\", "/");
-	}
-
-	#matchesGlob(glob: Bun.Glob, filePaths: string[] | undefined): boolean {
-		if (!filePaths || filePaths.length === 0) {
-			return false;
-		}
-		for (const filePath of filePaths) {
-			const normalized = this.#normalizePath(filePath);
-			if (glob.match(normalized)) {
-				return true;
-			}
-			const slashIndex = normalized.lastIndexOf("/");
-			const basename = slashIndex === -1 ? normalized : normalized.slice(slashIndex + 1);
-			if (basename !== normalized && glob.match(basename)) {
-				return true;
-			}
-		}
-
-		return false;
-	}
-
 	#matchesGlobalPaths(entry: TtsrEntry, context: TtsrMatchContext): boolean {
 		if (!entry.globalPathGlobs || entry.globalPathGlobs.length === 0) {
 			return true;
 		}
 
 		for (const glob of entry.globalPathGlobs) {
-			if (this.#matchesGlob(glob, context.filePaths)) {
+			if (matchesRulePathGlob(glob, context.filePaths)) {
 				return true;
 			}
 		}
@@ -783,22 +735,12 @@ export class TtsrManager {
 			if (toolScope.toolName && toolScope.toolName !== toolName) {
 				continue;
 			}
-			if (toolScope.pathGlob && !this.#matchesGlob(toolScope.pathGlob, context.filePaths)) {
+			if (toolScope.pathGlob && !matchesRulePathGlob(toolScope.pathGlob, context.filePaths)) {
 				continue;
 			}
 			return true;
 		}
 
-		return false;
-	}
-
-	#matchesCondition(entry: TtsrEntry, streamBuffer: string): boolean {
-		for (const condition of entry.conditions) {
-			condition.lastIndex = 0;
-			if (condition.test(streamBuffer)) {
-				return true;
-			}
-		}
 		return false;
 	}
 
@@ -826,7 +768,7 @@ export class TtsrManager {
 			});
 			return false;
 		}
-		const globalPathGlobs = this.#compileGlobalPathGlobs(rule.globs);
+		const globalPathGlobs = compileRulePathGlobs(rule.globs);
 		this.#rules.set(rule.name, {
 			rule,
 			conditions,
@@ -862,9 +804,12 @@ export class TtsrManager {
 		if (context.source === "thinking" && !this.#canMatchThinking) {
 			return [];
 		}
+		if (options?.deferredOnly && !this.#buffers.has(this.#bufferKey(context))) {
+			return [];
+		}
 		const buffer = this.#streamBuffer(context);
 		buffer.append(delta);
-		return this.#matchBuffer(buffer, context, options?.final ?? false);
+		return this.#matchBuffer(buffer, context, options?.final ?? false, options?.deferredOnly ?? false);
 	}
 
 	/**
@@ -880,7 +825,53 @@ export class TtsrManager {
 	checkSnapshot(snapshot: string, context: TtsrMatchContext, options?: TtsrCheckOptions): Rule[] {
 		const buffer = this.#streamBuffer(context);
 		buffer.replace(snapshot);
-		return this.#matchBuffer(buffer, context, options?.final ?? true);
+		return this.#matchBuffer(buffer, context, options?.final ?? true, options?.deferredOnly ?? false);
+	}
+
+	/**
+	 * Whether `rule` interrupts output from `source`: its own `interruptMode` wins over the global
+	 * setting. A rule that does not only reports the match after the output ends.
+	 */
+	interrupts(rule: Rule, source: TtsrMatchSource): boolean {
+		switch (rule.interruptMode ?? this.#settings.interruptMode) {
+			case "always":
+				return true;
+			case "prose-only":
+				return source === "text" || source === "thinking";
+			case "tool-only":
+				return source === "tool";
+			default:
+				return false;
+		}
+	}
+
+	/**
+	 * Whether a non-final check of a `toolName` call's stream can match anything: some regex rule
+	 * that can still trigger interrupts tool calls and is scoped to this tool (path globs aside).
+	 * When none is, the call needs only its final check.
+	 */
+	interruptsToolStream(toolName: string): boolean {
+		if (!this.#settings.enabled) {
+			return false;
+		}
+		const tool = toolName.trim().toLowerCase();
+		for (const entry of this.#rules.values()) {
+			if (
+				entry.question ||
+				entry.conditions.length === 0 ||
+				!this.#canTrigger(entry.rule) ||
+				!this.interrupts(entry.rule, "tool")
+			) {
+				continue;
+			}
+			if (
+				entry.scope.allowAnyTool ||
+				entry.scope.toolScopes.some(scope => !scope.toolName || scope.toolName === tool)
+			) {
+				return true;
+			}
+		}
+		return false;
 	}
 
 	#streamBuffer(context: TtsrMatchContext): StreamBuffer {
@@ -896,7 +887,7 @@ export class TtsrManager {
 	/** Derive an ast-grep language alias from candidate paths (bare extension, e.g. "ts"), if any. */
 	#deriveLang(filePaths: string[] | undefined): string | undefined {
 		for (const filePath of filePaths ?? []) {
-			const ext = path.extname(this.#normalizePath(filePath));
+			const ext = path.extname(normalizeRulePath(filePath));
 			if (ext.length > 1) {
 				return ext.slice(1).toLowerCase();
 			}
@@ -1031,7 +1022,12 @@ export class TtsrManager {
 		if (entry.conditions.length === 0 && entry.astConditions.length === 0) {
 			return true;
 		}
-		if (this.#matchesCondition(entry, content)) {
+		if (
+			entry.conditions.some(condition => {
+				condition.lastIndex = 0;
+				return condition.test(content);
+			})
+		) {
 			return true;
 		}
 		const lang = context.source === "tool" ? this.#deriveLang(context.filePaths) : undefined;
@@ -1051,40 +1047,55 @@ export class TtsrManager {
 		return claimed;
 	}
 
-	#matchBuffer(buffer: StreamBuffer, context: TtsrMatchContext, final: boolean): Rule[] {
+	#matchBuffer(buffer: StreamBuffer, context: TtsrMatchContext, final: boolean, deferredOnly: boolean): Rule[] {
 		if (!this.#settings.enabled) {
 			return [];
 		}
 		const matches: Rule[] = [];
-		for (const [name, entry] of this.#rules) {
+		const deferred: TtsrEntry[] = [];
+		for (const entry of this.#rules.values()) {
 			if (entry.question || !this.#canTrigger(entry.rule)) {
 				continue;
 			}
-			if (!this.#matchesScope(entry, context)) {
+			const interrupts = this.interrupts(entry.rule, context.source);
+			if (deferredOnly && interrupts) {
 				continue;
 			}
-			if (!this.#matchesGlobalPaths(entry, context)) {
+			if (!this.#matchesScope(entry, context) || !this.#matchesGlobalPaths(entry, context)) {
 				continue;
 			}
-			if (
-				!entry.conditions.some((condition, index) => buffer.matches(condition, entry.conditionTraits[index], final))
-			) {
-				continue;
+			if (!final && !interrupts) {
+				deferred.push(entry);
+			} else if (this.#bufferMatches(buffer, entry, context, final)) {
+				matches.push(entry.rule);
 			}
-
-			const excerpt = buffer.excerpt(name, entry.conditions);
-			matches.push(entry.rule);
-			logger.debug("TTSR condition matched", {
-				ruleName: name,
-				conditions: entry.rule.condition,
-				excerpt,
-				source: context.source,
-				toolName: context.toolName,
-				filePaths: context.filePaths,
-			});
 		}
-
+		// A non-final match interrupts the stream, so this is the deferred rules' last check:
+		// the interrupt names every rule the discarded output broke.
+		if (matches.length > 0) {
+			for (const entry of deferred) {
+				if (this.#bufferMatches(buffer, entry, context, true)) matches.push(entry.rule);
+			}
+		}
 		return matches;
+	}
+
+	#bufferMatches(buffer: StreamBuffer, entry: TtsrEntry, context: TtsrMatchContext, final: boolean): boolean {
+		if (
+			!entry.conditions.some((condition, index) => buffer.matches(condition, entry.conditionTraits[index], final))
+		) {
+			return false;
+		}
+		const name = entry.rule.name;
+		logger.debug("TTSR condition matched", {
+			ruleName: name,
+			conditions: entry.rule.condition,
+			excerpt: buffer.excerpt(name, entry.conditions),
+			source: context.source,
+			toolName: context.toolName,
+			filePaths: context.filePaths,
+		});
+		return true;
 	}
 
 	/** Text that matched this rule in this stream; AST-only and zero-width matches have no excerpt. */
@@ -1138,6 +1149,13 @@ export class TtsrManager {
 		if (ruleNames.length > 0) {
 			logger.debug("TTSR injected state restored", { ruleNames });
 		}
+	}
+
+	/** Start a new transcript with no repeat history while keeping the registered rules. */
+	resetSession(): void {
+		this.#injectionRecords.clear();
+		this.#messageCount = 0;
+		this.resetBuffer();
 	}
 
 	/**

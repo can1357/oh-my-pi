@@ -20,7 +20,7 @@ const dependencyStubs: Record<string, string> = {
 	"@oh-my-pi/omp-stats/trace":
 		'export const buildSessionTraceFromSnapshots = () => { throw new Error("Trace assembly is outside the template probe"); };',
 	"@oh-my-pi/pi-utils": `export const APP_NAME = "omp"; export const VERSION = ${JSON.stringify(VERSION)}; export const isEnoent = err => err?.code === "ENOENT"; export const isCompiledBinary = () => false;`,
-	"@oh-my-pi/pi-tui/theme":
+	"../../ui/theme/service":
 		"export const getResolvedThemeColors = async () => ({}); export const getThemeExportColors = async () => ({});",
 	"../../session/sub-sessions": "export const collectSubSessions = async () => ({});",
 	"../../session/session-manager":
@@ -39,35 +39,45 @@ const focusedBundlePlugin: BunPlugin = {
 	},
 };
 
-async function runProbe(command: string[]): Promise<string> {
-	const proc = Bun.spawn(command, { cwd: unrelatedCwd, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
+async function spawn(command: string[], cwd = unrelatedCwd) {
+	const proc = Bun.spawn(command, { cwd, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
 	const [stdout, stderr, exitCode] = await Promise.all([
 		new Response(proc.stdout).text(),
 		new Response(proc.stderr).text(),
 		proc.exited,
 	]);
+	return { stdout, stderr, exitCode };
+}
+
+async function runProbe(command: string[]): Promise<string> {
+	const { stdout, stderr, exitCode } = await spawn(command);
 	expect(exitCode, stderr).toBe(0);
 	return stdout;
 }
 
-beforeAll(async () => {
-	await fs.mkdir(unrelatedCwd);
+/** Bundles the template probe with the focused stubs, returning its entry point. */
+async function bundleProbe(outdir: string, define?: Record<string, string>): Promise<string> {
 	const bundle = await Bun.build({
 		entrypoints: [probePath],
-		outdir: bundleDir,
+		outdir,
 		target: "bun",
 		plugins: [focusedBundlePlugin],
-		define: { "process.env.PI_BUNDLED": '"true"' },
+		define,
 	});
 	if (!bundle.success) throw new AggregateError(bundle.logs, "Template probe bundle failed");
-	const entrypoint = bundle.outputs.find(output => output.kind === "entry-point");
-	if (!entrypoint) throw new Error("Template probe emitted no entry point");
-	bundlePath = entrypoint.path;
+	return bundle.outputs.find(output => output.kind === "entry-point")!.path;
+}
+
+const bundledDefine = { "process.env.PI_BUNDLED": '"true"' };
+
+beforeAll(async () => {
+	await fs.mkdir(unrelatedCwd);
+	bundlePath = await bundleProbe(bundleDir, bundledDefine);
 	const compiled = await Bun.build({
 		entrypoints: [probePath],
 		target: "bun",
 		plugins: [focusedBundlePlugin],
-		define: { "process.env.PI_BUNDLED": '"true"' },
+		define: bundledDefine,
 		compile: { outfile: compiledPath },
 	});
 	if (!compiled.success) throw new AggregateError(compiled.logs, "Compiled template probe failed");
@@ -91,34 +101,13 @@ describe("HTML export template", () => {
 	test("source exports explain how to generate a missing development viewer", async () => {
 		const checkoutDir = path.join(tempRoot, "checkout", "packages", "coding-agent", "src", "export", "html");
 		await Bun.write(path.join(checkoutDir, "shell.html"), "checkout marker");
-		const bundle = await Bun.build({
-			entrypoints: [probePath],
-			outdir: checkoutDir,
-			target: "bun",
-			plugins: [focusedBundlePlugin],
-		});
-		if (!bundle.success) throw new AggregateError(bundle.logs, "Development probe bundle failed");
-		const entrypoint = bundle.outputs.find(output => output.kind === "entry-point");
-		if (!entrypoint) throw new Error("Development probe emitted no entry point");
-		const proc = Bun.spawn([process.execPath, entrypoint.path], {
-			cwd: unrelatedCwd,
-			stdin: "ignore",
-			stdout: "pipe",
-			stderr: "pipe",
-		});
-		const [stderr, exitCode] = await Promise.all([new Response(proc.stderr).text(), proc.exited]);
+		const { stderr, exitCode } = await spawn([process.execPath, await bundleProbe(checkoutDir)]);
 		expect(exitCode).not.toBe(0);
 		// Bun also prints the throwing source line, so read only the reported error.
 		const reported = stderr.split("\n").find(line => line.startsWith("error: Development export viewer not found:"));
-		const missingViewer = path.join(
-			tempRoot,
-			"checkout",
-			"packages",
-			"coding-agent",
-			"export-assets",
-			viewerAsset.file,
+		expect(reported).toContain(
+			path.join(tempRoot, "checkout", "packages", "coding-agent", "export-assets", viewerAsset.file),
 		);
-		expect(reported).toContain(missingViewer);
 		expect(reported).toContain("Run bun gen:export-viewer");
 		expect(reported).toContain("packages/collab-web/scripts/build-export-viewer.ts");
 	});
@@ -164,17 +153,7 @@ describe("HTML export template", () => {
 			runner,
 			`import { bundleDist } from ${JSON.stringify(bundleDistUrl)};\nawait bundleDist(${JSON.stringify(productionDir)});\n`,
 		);
-		const proc = Bun.spawn([process.execPath, runner], {
-			cwd: packageDir,
-			stdin: "ignore",
-			stdout: "pipe",
-			stderr: "pipe",
-		});
-		const [stdout, stderr, exitCode] = await Promise.all([
-			new Response(proc.stdout).text(),
-			new Response(proc.stderr).text(),
-			proc.exited,
-		]);
+		const { stdout, stderr, exitCode } = await spawn([process.execPath, runner], packageDir);
 		expect(exitCode, `${stdout}\n${stderr}`).toBe(0);
 		expect(await Bun.file(staleAsset).exists()).toBe(false);
 
@@ -188,25 +167,17 @@ describe("HTML export template", () => {
 		const packDir = path.join(packWorkspace, packageRel);
 		await Bun.write(path.join(packDir, "package.json"), Bun.file(path.join(packageDir, "package.json")));
 		await fs.cp(productionDir, path.join(packDir, "dist"), { recursive: true });
-		await fs.cp(path.join(packageDir, "src/export/html"), path.join(packDir, "src/export/html"), { recursive: true });
-		const pack = Bun.spawn([process.execPath, "pm", "pack", "--dry-run", "--ignore-scripts"], {
-			cwd: packDir,
-			stdin: "ignore",
-			stdout: "pipe",
-			stderr: "pipe",
-		});
-		const [packOut, packErr, packExit] = await Promise.all([
-			new Response(pack.stdout).text(),
-			new Response(pack.stderr).text(),
-			pack.exited,
-		]);
-		expect(packExit, packErr).toBe(0);
-		const packed = Array.from(packOut.matchAll(/^packed \S+ (.+)$/gm), match => match[1]);
+		const hostedAssets = ["shell.html", "template.css", "template.js", "share-loader.js"];
+		for (const name of ["template.html.txt", "viewer.generated.json", ...hostedAssets]) {
+			const relative = path.join("src/export/html", name);
+			await Bun.write(path.join(packDir, relative), Bun.file(path.join(packageDir, relative)));
+		}
+		const pack = await spawn([process.execPath, "pm", "pack", "--dry-run", "--ignore-scripts"], packDir);
+		expect(pack.exitCode, pack.stderr).toBe(0);
+		const packed = Array.from(pack.stdout.matchAll(/^packed \S+ (.+)$/gm), match => match[1]);
 		expect(packed).toContain("src/export/html/template.html.txt");
 		expect(packed).toContain("src/export/html/viewer.generated.json");
-		for (const name of ["shell.html", "template.css", "template.js", "share-loader.js"]) {
-			expect(packed).not.toContain(`src/export/html/${name}`);
-		}
+		for (const name of hostedAssets) expect(packed).not.toContain(`src/export/html/${name}`);
 		expect(packed.filter(file => /^dist\/(template-|tool-views\.|marked\.|highlight\.)/.test(file))).toEqual([]);
 	}, 60_000);
 });

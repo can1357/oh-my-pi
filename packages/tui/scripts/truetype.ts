@@ -95,67 +95,8 @@ export class TrueTypeFont {
 		if (start === undefined || end === undefined || end <= start) return [];
 		const base = this.#glyf.offset + start;
 		const numberOfContours = this.#view.getInt16(base);
-		if (numberOfContours >= 0) return this.#simpleOutline(base, numberOfContours);
+		if (numberOfContours >= 0) return readSimpleOutline(this.#view, base, numberOfContours).contours;
 		return this.#compositeOutline(base, depth);
-	}
-
-	#simpleOutline(base: number, numberOfContours: number): GlyfOutline {
-		const view = this.#view;
-		let p = base + 10;
-		const endPts: number[] = [];
-		for (let i = 0; i < numberOfContours; i++) {
-			endPts.push(view.getUint16(p));
-			p += 2;
-		}
-		const instructionLength = view.getUint16(p);
-		p += 2 + instructionLength;
-		const pointCount = numberOfContours === 0 ? 0 : endPts[numberOfContours - 1]! + 1;
-		const flags = new Uint8Array(pointCount);
-		for (let i = 0; i < pointCount;) {
-			const flag = view.getUint8(p++);
-			flags[i++] = flag;
-			if (flag & FLAG_REPEAT) {
-				let repeat = view.getUint8(p++);
-				while (repeat-- > 0 && i < pointCount) flags[i++] = flag;
-			}
-		}
-		const xs = new Int32Array(pointCount);
-		let x = 0;
-		for (let i = 0; i < pointCount; i++) {
-			const flag = flags[i]!;
-			if (flag & FLAG_X_SHORT) {
-				const delta = view.getUint8(p++);
-				x += flag & FLAG_X_SAME_OR_POSITIVE ? delta : -delta;
-			} else if (!(flag & FLAG_X_SAME_OR_POSITIVE)) {
-				x += view.getInt16(p);
-				p += 2;
-			}
-			xs[i] = x;
-		}
-		const ys = new Int32Array(pointCount);
-		let y = 0;
-		for (let i = 0; i < pointCount; i++) {
-			const flag = flags[i]!;
-			if (flag & FLAG_Y_SHORT) {
-				const delta = view.getUint8(p++);
-				y += flag & FLAG_Y_SAME_OR_POSITIVE ? delta : -delta;
-			} else if (!(flag & FLAG_Y_SAME_OR_POSITIVE)) {
-				y += view.getInt16(p);
-				p += 2;
-			}
-			ys[i] = y;
-		}
-		const contours: GlyfOutline = [];
-		let first = 0;
-		for (const last of endPts) {
-			const contour: GlyfPoint[] = [];
-			for (let i = first; i <= last; i++) {
-				contour.push({ x: xs[i]!, y: ys[i]!, onCurve: (flags[i]! & FLAG_ON_CURVE) !== 0 });
-			}
-			contours.push(contour);
-			first = last + 1;
-		}
-		return contours;
 	}
 
 	#compositeOutline(base: number, depth: number): GlyfOutline {
@@ -452,15 +393,29 @@ export function decodeSimpleGlyph(bytes: Uint8Array): GlyfOutline {
 	const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
 	const numberOfContours = view.getInt16(0);
 	if (numberOfContours < 0) throw new Error("composite glyph records are not allowed");
-	let p = 10;
+	if (view.getUint16(10 + 2 * numberOfContours) !== 0) throw new Error("hinting instructions are not allowed");
+	const { contours, end } = readSimpleOutline(view, 0, numberOfContours);
+	if (end !== bytes.length) throw new Error(`trailing bytes after glyph record (${bytes.length - end})`);
+	return contours;
+}
+
+/**
+ * Contours of the simple glyph record whose header starts at `base` (§8.2: end points, instructions, flags,
+ * x then y deltas), with the offset just past its coordinates.
+ */
+function readSimpleOutline(
+	view: DataView,
+	base: number,
+	numberOfContours: number,
+): { contours: GlyfOutline; end: number } {
+	let p = base + 10;
 	const endPts: number[] = [];
 	for (let i = 0; i < numberOfContours; i++) {
 		endPts.push(view.getUint16(p));
 		p += 2;
 	}
 	const instructionLength = view.getUint16(p);
-	if (instructionLength !== 0) throw new Error("hinting instructions are not allowed");
-	p += 2;
+	p += 2 + instructionLength;
 	const pointCount = numberOfContours === 0 ? 0 : endPts[numberOfContours - 1]! + 1;
 	const flags = new Uint8Array(pointCount);
 	for (let i = 0; i < pointCount;) {
@@ -497,7 +452,6 @@ export function decodeSimpleGlyph(bytes: Uint8Array): GlyfOutline {
 		}
 		ys[i] = y;
 	}
-	if (p !== bytes.length) throw new Error(`trailing bytes after glyph record (${bytes.length - p})`);
 	const contours: GlyfOutline = [];
 	let first = 0;
 	for (const last of endPts) {
@@ -508,5 +462,5 @@ export function decodeSimpleGlyph(bytes: Uint8Array): GlyfOutline {
 		contours.push(contour);
 		first = last + 1;
 	}
-	return contours;
+	return { contours, end: p };
 }

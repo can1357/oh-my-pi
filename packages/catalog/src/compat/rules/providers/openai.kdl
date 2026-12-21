@@ -6,6 +6,13 @@ provider "openai" {
 	image-count-budget 200
 	on-api "openai-responses" {
 		supports-websockets #true
+		// Client-side agentic video inspection (`video_read` + `input_video_reference`)
+		// is an API feature: the Codex backend rejects the tool with
+		// "Unsupported tool type: video_read", so other hosts keep contact sheets.
+		// https://developers.openai.com/api/docs/guides/tools-video-understanding
+		models "gpt-6.3-astra*" {
+			supports-video-read #true
+		}
 	}
 	kind-apis {
 		embedding "openai-embeddings"
@@ -44,6 +51,17 @@ provider "openai" {
 		// audio-input/output-token rates directly. Whisper's $0.006/min duration
 		// tariff has no token-cost representation, so it remains zero and the
 		// transcription response's provider-reported usage/cost is authoritative.
+		// GPT-Transcribe bills $0.0045 per audio minute, so it stays zero too.
+		// whisper-1 and the GPT-4o transcribers are deprecated in favor of
+		// gpt-transcribe and shut down 2027-02-26
+		// (https://developers.openai.com/api/docs/deprecations); drop them then.
+		model "gpt-transcribe" name="GPT-Transcribe" api="openai-transcriptions" base-url="https://api.openai.com/v1" {
+			reasoning #false
+			input "text"
+			cost input=0 output=0 cache-read=0 cache-write=0
+			limits
+			supports-tools #false
+		}
 		model "whisper-1" name="Whisper 1" api="openai-transcriptions" base-url="https://api.openai.com/v1" {
 			reasoning #false
 			input "text"
@@ -105,7 +123,7 @@ provider "openai" {
 	models "gpt-6-luna-decisions" {
 		kind "judge"
 	}
-	models "whisper-1" "gpt-4o-transcribe" "gpt-4o-mini-transcribe" {
+	models "gpt-transcribe" "whisper-1" "gpt-4o-transcribe" "gpt-4o-mini-transcribe" {
 		kind "stt"
 	}
 	models "text-embedding-3-small" "text-embedding-3-large" "text-embedding-ada-002" {
@@ -140,6 +158,12 @@ provider "openai" {
 	}
 	// residue: taxonomy ranks and exact globs do not isolate these models.
 	models "gpt-5.6-cyber" {
+		reasoning-disable-mode "none-effort"
+	}
+	// Exact deployment contract: the official Terra API supports reasoning
+	// `none`; disabling reasoning must not fall back to its lowest `low` tier.
+	// https://developers.openai.com/api/docs/models/gpt-6.1-terra
+	models "gpt-6.1-terra" {
 		reasoning-disable-mode "none-effort"
 	}
 	// The 5.6 generation reasons through the wire `none` tier when disabled,
@@ -207,10 +231,14 @@ provider "openai" {
 			cache-write 25.0
 		}
 	}
-	// GPT-6 Sol, GPT-6 Luna, GPT-6.1 Terra, and GPT-6.2 Astra and Sol use the
-	// same >272K whole-request multipliers as Astra. Derive the tier from each
-	// API card so upstream price changes carry through.
-	models "gpt-6-sol" "gpt-6-luna" "gpt-6.1-terra" "gpt-6.2-astra" "gpt-6.2-sol" {
+	// GPT-6 Sol, GPT-6 Luna, GPT-6.1 Terra, GPT-6.2 Astra and Sol, GPT-6.3 Astra,
+	// and the healthcare configurations use the same >272K whole-request multipliers as
+	// Astra. Derive the tier from each API card so upstream price changes carry
+	// through; the exact healthcare id also replaces the explicit `gpt-6-astra*`
+	// tier, whose cache-write rate the healthcare card does not offer.
+	// https://developers.openai.com/api/docs/pricing#healthcare-model-configurations
+	models "gpt-6-sol" "gpt-6-luna" "gpt-6.1-terra" "gpt-6.2-astra" "gpt-6.2-sol" "gpt-6.3-astra" \
+		"gpt-6-astra-healthcare" "gpt-6.1-sol-healthcare" "gpt-6.2-astra-healthcare" "gpt-6.2-sol-healthcare" {
 		long-context-cost {
 			input-threshold 272000
 			multiplier 2.0

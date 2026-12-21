@@ -37,7 +37,7 @@ function completeTurn(manager: TtsrManager, text: string): string[] {
 function harness(frontmatter: string, { retryTaskFirst = false }: { retryTaskFirst?: boolean } = {}) {
 	const messages: AgentMessage[] = [];
 	const queued: AgentMessage[] = [];
-	let postPromptTask: (() => Promise<void>) | undefined;
+	let postPromptTask: ((signal: AbortSignal) => Promise<void>) | undefined;
 	const scheduleAgentContinue = vi.fn();
 	const host = {
 		agent: {
@@ -47,6 +47,7 @@ function harness(frontmatter: string, { retryTaskFirst = false }: { retryTaskFir
 			hasQueuedMessages: () => queued.length > 0,
 			replaceMessages: (next: AgentMessage[]) => messages.splice(0, messages.length, ...next),
 			appendMessage: (message: AgentMessage) => messages.push(message),
+			waitForIdle: async () => undefined,
 		} as unknown as Agent,
 		sessionManager: {
 			getCwd: () => "/tmp",
@@ -54,7 +55,7 @@ function harness(frontmatter: string, { retryTaskFirst = false }: { retryTaskFir
 			appendTtsrInjection: vi.fn(),
 		} as unknown as SessionManager,
 		emitSessionEvent: vi.fn(async () => undefined),
-		schedulePostPromptTask: (task: () => Promise<void>) => {
+		schedulePostPromptTask: (task: (signal: AbortSignal) => Promise<void>) => {
 			postPromptTask = task;
 		},
 		scheduleAgentContinue,
@@ -66,10 +67,8 @@ function harness(frontmatter: string, { retryTaskFirst = false }: { retryTaskFir
 	let timestamp = 0;
 
 	/**
-	 * Streams one assistant turn in agent-loop order: queued follow-ups are delivered (and committed via
-	 * message_end) at the start of the next turn. An interrupt's reminder is appended by a timer-driven
-	 * post-prompt task, which `retryTaskFirst` runs before the aborted turn's turn_end reaches the coordinator.
-	 * Returns true when TTSR aborted the turn.
+	 * Streams one assistant turn in agent-loop order (queued follow-ups delivered first) and returns whether
+	 * TTSR aborted it. `retryTaskFirst` runs the interrupt's post-prompt task before the aborted turn_end.
 	 */
 	async function respond(text: string): Promise<boolean> {
 		for (const delivered of queued.splice(0)) {
@@ -90,9 +89,9 @@ function harness(frontmatter: string, { retryTaskFirst = false }: { retryTaskFir
 			...message,
 			stopReason: interrupted ? "aborted" : "stop",
 		} as AssistantMessage);
-		if (interrupted && retryTaskFirst) await postPromptTask?.();
+		if (interrupted && retryTaskFirst) await postPromptTask?.(new AbortController().signal);
 		coordinator.onTurnEnd();
-		if (interrupted && !retryTaskFirst) await postPromptTask?.();
+		if (interrupted && !retryTaskFirst) await postPromptTask?.(new AbortController().signal);
 		postPromptTask = undefined;
 		return interrupted;
 	}
@@ -101,32 +100,16 @@ function harness(frontmatter: string, { retryTaskFirst = false }: { retryTaskFir
 }
 
 describe("TTSR per-rule repeatMode", () => {
-	it("re-triggers a repeatMode: always rule on every matching turn", () => {
-		const manager = new TtsrManager({ repeatMode: "once" });
-		manager.addRule(probeRule("repeatMode: always\n"));
-
-		expect(completeTurn(manager, "I'll probe the endpoint.")).toEqual(["probe-check"]);
-		expect(completeTurn(manager, "Probe results look fine.")).toEqual(["probe-check"]);
-		expect(completeTurn(manager, "Two probes came back empty.")).toEqual(["probe-check"]);
+	it.each<[string, ConstructorParameters<typeof TtsrManager>[0], string]>([
+		["repeatMode: always\n", { repeatMode: "once" }, "1111"],
+		["", { repeatMode: "once" }, "1000"],
+		["repeatMode: after-gap\n", { repeatMode: "once", repeatGap: 3 }, "1001"],
+	])("honors per-rule %j over the global policy %j (fires per probing turn: %s)", (frontmatter, options, fired) => {
+		const manager = new TtsrManager(options);
+		manager.addRule(probeRule(frontmatter));
+		const turns = ["I'll probe the endpoint.", "Probe results look fine.", "Two probes came back.", "And a probe."];
+		expect(turns.map(text => (completeTurn(manager, text).length > 0 ? "1" : "0")).join("")).toBe(fired);
 		expect(completeTurn(manager, "The build is green.")).toEqual([]);
-	});
-
-	it("keeps the global once policy for rules without a repeatMode", () => {
-		const manager = new TtsrManager({ repeatMode: "once" });
-		manager.addRule(probeRule(""));
-
-		expect(completeTurn(manager, "I'll probe the endpoint.")).toEqual(["probe-check"]);
-		expect(completeTurn(manager, "I'll probe again.")).toEqual([]);
-	});
-
-	it("applies a rule's own after-gap window even when the global policy is once", () => {
-		const manager = new TtsrManager({ repeatMode: "once", repeatGap: 3 });
-		manager.addRule(probeRule("repeatMode: after-gap\n"));
-
-		expect(completeTurn(manager, "I'll probe the endpoint.")).toEqual(["probe-check"]);
-		expect(completeTurn(manager, "Probe again.")).toEqual([]);
-		expect(completeTurn(manager, "Probe once more.")).toEqual([]);
-		expect(completeTurn(manager, "And probe a third time.")).toEqual(["probe-check"]);
 	});
 
 	it.each([

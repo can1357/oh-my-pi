@@ -16,19 +16,9 @@
  *
  * ## What is routed
  *
- * The byte-write that `write`, `edit` and `apply_patch` perform on an ordinary
- * file path goes through the same two-line primitive
- * (`file ? file.write(content) : Bun.write(dst, content)`). It has four call
- * sites, and all of them route here:
- *
- * - `writethroughNoop` and `runLspWritethrough`'s `writeContent` (`lsp/writethrough.ts`),
- *   the `WritethroughCallback` that `write` and `edit` both write through.
- *   `apply_patch` reaches it too: `LspFileSystem.write` (`edit/modes/patch.ts`),
- *   which it always injects, delegates to the same callback.
- * - `HashlineFilesystem.move` (`edit/hashline/filesystem.ts`) — a hashline `MV`
- *   destination, the one `edit` write that does not pass through the writethrough.
- * - `defaultFileSystem.write` (`edit/modes/patch.ts`), only the default parameter
- *   for external `applyPatch` callers and tests.
+ * Ordinary writes from `write`, `edit` and `apply_patch` pass through
+ * {@link writeFileWithFallback}, either via the LSP writethrough callback
+ * (`lsp/writethrough.ts`) or directly for a move destination (`edit/index.ts`).
  *
  * `apply_patch` also creates a missing parent directory before writing, via its
  * filesystem's `mkdir`. That `mkdir` consults {@link hasFileWriteFallback} so a
@@ -63,9 +53,9 @@
  *
  * ## Diverting
  *
- * Only a permission boundary diverts — `EPERM`, `EACCES`, `EROFS`, plus the one
- * case where Bun hides such a denial behind an `ENOENT` (see
- * {@link classifyWriteFailure}). Every other error rethrows untouched.
+ * Only a permission boundary diverts — `EPERM`, `EACCES`, `EROFS`, including
+ * a denial creating a missing parent after `ENOENT`. Every other error
+ * rethrows untouched.
  *
  * With no handler registered this module is inert: the primitive runs exactly as
  * it did before, a failure rethrows from the same place, and no extra syscalls
@@ -128,7 +118,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { isEnoent, isFsError, logger } from "@oh-my-pi/pi-utils";
+import { isEnoent, isFsError, logger, truncate } from "@oh-my-pi/pi-utils";
 import { assertNotHeldOpen } from "@oh-my-pi/pi-utils/held-file";
 import type { BunFile } from "bun";
 import type { ExtensionContext } from "../extensibility/extensions/types";
@@ -173,7 +163,7 @@ export interface FileWriteFallbackRequest {
 export type FileWriteFallbackHandler = (req: FileWriteFallbackRequest, ctx: ExtensionContext) => Promise<boolean>;
 
 /** A handler already bound to its owning extension's live context. */
-type BoundFileWriteFallbackHandler = (req: FileWriteFallbackRequest) => Promise<boolean>;
+export type BoundFileWriteFallbackHandler = (req: FileWriteFallbackRequest) => Promise<boolean>;
 
 /** A denied unlink, captured for a registered fallback to perform through a privileged channel. */
 export interface FileDeleteFallbackRequest {
@@ -210,7 +200,7 @@ export interface FileDeleteFallbackRequest {
 export type FileDeleteFallbackHandler = (req: FileDeleteFallbackRequest, ctx: ExtensionContext) => Promise<boolean>;
 
 /** A handler already bound to its owning extension's live context. */
-type BoundFileDeleteFallbackHandler = (req: FileDeleteFallbackRequest) => Promise<boolean>;
+export type BoundFileDeleteFallbackHandler = (req: FileDeleteFallbackRequest) => Promise<boolean>;
 
 const PERMISSION_DENIED_CODES: Record<string, true> = { EPERM: true, EACCES: true, EROFS: true };
 const PERMISSION_DENIED_MESSAGE = /\b(EPERM|EACCES|EROFS)\b/;
@@ -361,110 +351,74 @@ export async function deleteFileWithFallback(dst: string, file?: BunFile): Promi
 	}
 }
 
-/**
- * Outcome of inspecting a failed primitive write. `denied` diverts to the
- * registered handlers, `retry` repeats the write because this call repaired the
- * cause, and `rethrow` leaves the original error alone.
- */
-type WriteFailureKind = { kind: "denied"; cause: unknown } | { kind: "retry" } | { kind: "rethrow" };
-
-/**
- * Decide whether a failed write hit a permission boundary.
- *
- * `Bun.write` and `BunFile.write` create missing parent directories themselves,
- * but when that `mkdir` is the thing being denied they report the subsequent
- * `open()`'s `ENOENT` rather than the denial — so a sandboxed write into a new
- * out-of-tree directory is indistinguishable from an ordinary missing path.
- * Redoing the `mkdir` explicitly recovers the real errno, and because it runs
- * through the same enforcement path as the write it sees kernel-level denials
- * (Seatbelt, LSM) that a `stat`/`access` probe would report as writable.
- *
- * Only called with at least one handler registered, so a stock host never pays
- * for this.
- */
-async function classifyWriteFailure(dst: string, error: unknown): Promise<WriteFailureKind> {
-	if (isPermissionDeniedError(error)) return { kind: "denied", cause: error };
-	if (!isEnoent(error)) return { kind: "rethrow" };
-	try {
-		await fs.mkdir(path.dirname(dst), { recursive: true });
-	} catch (mkdirError) {
-		// A denied `mkdir` is the boundary the write hid; anything else (`ENOTDIR`
-		// for a file used as a directory, ...) is a genuine bad path.
-		if (isPermissionDeniedError(mkdirError)) return { kind: "denied", cause: mkdirError };
-		return { kind: "rethrow" };
-	}
-	// The parent exists now, so the `ENOENT` was a lost race rather than a
-	// boundary. Any directory just created stays, matching what a permitted
-	// `Bun.write` would have left behind; removing it could race a concurrent
-	// writer that legitimately needs it.
-	return { kind: "retry" };
-}
+// Bun.write opens and writes strings below this many UTF-16 units inline,
+// with mode 0664 rather than the async path's 0666 (both subject to umask).
+const WRITE_CHUNK_LENGTH = 256 * 1024;
+const SMALL_WRITE_OPTIONS = { mode: 0o664 };
 
 export async function writeFileWithFallback(dst: string, content: string, file?: BunFile): Promise<void> {
 	// Overwriting a live SQLite database or `-shm` destroys it (issue #15586).
-	assertNotHeldOpen(dst);
-	// Attempt 0 is the plain write. The single retry is reachable only when the
-	// first failure turned out to be a parent-directory race this call repaired,
-	// which bounds the loop at two writes.
+	// The native lock check is Linux-only; don't load the addon elsewhere.
+	if (process.platform === "linux") assertNotHeldOpen(dst);
+	const pathBacked = !file || file.name === dst;
 	for (let attempt = 0; ; attempt++) {
 		try {
-			if (file) {
+			if (!pathBacked) {
+				// A descriptor or an external writer cannot be reopened by path.
 				await file.write(content);
+			} else if (content.length < WRITE_CHUNK_LENGTH) {
+				await fs.writeFile(dst, content, attempt === 0 ? SMALL_WRITE_OPTIONS : undefined);
 			} else {
-				await Bun.write(dst, content);
+				// Even async writeFile encodes a whole string on the calling thread.
+				// Open first (no encoding on denial) and yield between bounded,
+				// surrogate-safe chunks on the same descriptor.
+				await using handle = await fs.open(dst, "w");
+				for (let offset = 0; offset < content.length;) {
+					const chunk = truncate(content.slice(offset), WRITE_CHUNK_LENGTH, "");
+					await handle.writeFile(chunk);
+					offset += chunk.length;
+				}
 			}
 			return;
 		} catch (error) {
-			if (fallbackHandlers.length === 0) throw error;
-			// On the second attempt a `retry` verdict can no longer change the
-			// outcome, so skip the probe and let the error stand unless it is a
-			// denial the handlers should see.
-			const failure =
-				attempt === 0
-					? await classifyWriteFailure(dst, error)
-					: isPermissionDeniedError(error)
-						? ({ kind: "denied", cause: error } as const)
-						: ({ kind: "rethrow" } as const);
-			if (failure.kind === "retry") continue;
-			if (failure.kind === "denied") {
-				// A handler is more privileged than the write that just failed, so it is
-				// told where the bytes would REALLY have landed rather than the lexical
-				// path the tool used. `open` follows EVERY component, so `ws/link/file`
-				// under a `ws/link -> /elsewhere` link writes outside `ws` while still
-				// looking in-workspace — which defeats the defence a helper author
-				// reaches for first, since a prefix allowlist passes on the link's own
-				// path. Resolving closes that, and closes the TOCTOU window with it: the
-				// helper no longer traverses a link the agent could re-point after the
-				// check. A path that cannot be canonicalized is not brokered at all,
-				// because "where would this land" then has no answer to hand over.
-				const target = await resolveSyscallTarget(dst, true);
-				// Snapshot: a concurrent session shutdown splices the live array, and
-				// iterating it directly would skip whichever handler shifted into the hole.
-				if (target !== null) {
-					// The process-wide registry can hand this to a handler from another
-					// session, so the request names the one that issued it.
-					const sessionId = mutationSessionStorage.getStore();
-					for (const handler of Array.from(fallbackHandlers)) {
-						try {
-							if (await handler({ dst: target, content, cause: failure.cause, sessionId })) return;
-						} catch (handlerError) {
-							logger.warn("File write fallback handler threw; trying next handler", {
-								dst: target,
-								error: handlerError instanceof Error ? handlerError.message : String(handlerError),
-							});
-						}
+			let cause = error;
+			// Match Bun.write's parent creation, without probing existing parents
+			// or repeating a denied mkdir to recover its errno. A supplied writer
+			// can also hide a mkdir denial behind ENOENT when a broker is present.
+			if (attempt === 0 && (pathBacked || hasFileWriteFallback()) && isEnoent(error)) {
+				try {
+					await fs.mkdir(path.dirname(dst), { recursive: true });
+					continue;
+				} catch (mkdirError) {
+					cause = mkdirError;
+				}
+			}
+			// Bun's empty-file path reports mkdir failures directly; nonempty
+			// writes surface the original open error instead.
+			const original = pathBacked && content.length === 0 ? cause : error;
+			if (!hasFileWriteFallback() || !isPermissionDeniedError(cause)) throw original;
+
+			// A privileged handler must see where open() would actually land,
+			// never a lexical path that can escape its allowlist through a link.
+			const target = await resolveSyscallTarget(dst, true);
+			if (target !== null) {
+				const sessionId = mutationSessionStorage.getStore();
+				// Session shutdown can splice the live array while a handler awaits.
+				for (const handler of Array.from(fallbackHandlers)) {
+					try {
+						if (await handler({ dst: target, content, cause, sessionId })) return;
+					} catch (handlerError) {
+						logger.warn("File write fallback handler threw; trying next handler", {
+							dst: target,
+							error: handlerError instanceof Error ? handlerError.message : String(handlerError),
+						});
 					}
 				}
 			}
-			// Always the ORIGINAL error, never a handler's, so behaviour matches a
-			// host with no fallback registered. When the real boundary was recovered
-			// from behind a masked `ENOENT`, attach it so the denial is not lost:
-			// without this the caller is told `ENOENT` for a path this code has
-			// already proven is `EACCES`.
-			if (failure.kind === "denied" && failure.cause !== error && error instanceof Error && error.cause == null) {
-				error.cause = failure.cause;
-			}
-			throw error;
+			// Never replace the original error with a handler's. Preserve a
+			// recovered mkdir denial as the cause of the otherwise opaque ENOENT.
+			if (cause !== original && original instanceof Error && original.cause == null) original.cause = cause;
+			throw original;
 		}
 	}
 }

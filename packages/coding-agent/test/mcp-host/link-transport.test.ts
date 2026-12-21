@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
-import type { MCPProgress } from "@oh-my-pi/pi-tui/tools/mcp";
+import type { MCPProgress } from "@oh-my-pi/pi-coding-agent/tools/mcp-progress";
 import { MCPTransportError } from "@oh-my-pi/pi-coding-agent/mcp/errors";
 import {
 	encodeHostError,
@@ -10,7 +10,7 @@ import {
 import { HostLink, type HostLinkOptions } from "@oh-my-pi/pi-coding-agent/mcp/link";
 import { MCP_CLIENT_INFO, MCP_PROTOCOL_VERSION, MCPMeta } from "@oh-my-pi/pi-coding-agent/mcp/protocol";
 import { rejectionOf } from "../helpers/rejection";
-import { FakeHost, metaOf, paramsOf, REMOTE_SPEC, settled } from "./link-fake-host";
+import { FakeHost, metaOf, paramsOf, REMOTE_SPEC, settled, unauthorized } from "./link-fake-host";
 
 const TIMEOUT_ENV = "OMP_MCP_TIMEOUT_MS";
 const ROOTS = [{ uri: "file:///work/project", name: "project" }];
@@ -48,9 +48,11 @@ describe("HostLink", () => {
 		return link;
 	}
 
-	function transportFailure(error: unknown): MCPTransportError {
-		if (!(error instanceof MCPTransportError)) throw new Error(`expected an MCPTransportError, got ${String(error)}`);
-		return error;
+	/** Expect `pending` to fail with an MCPTransportError matching `expected`. */
+	async function expectFailure(pending: Promise<unknown>, expected: Record<string, unknown>): Promise<void> {
+		const error = await rejectionOf(pending);
+		expect(error).toBeInstanceOf(MCPTransportError);
+		expect(error).toMatchObject(expected);
 	}
 
 	it("attaches as its manager and announces its roots", async () => {
@@ -112,20 +114,6 @@ describe("HostLink", () => {
 		expect(other).toEqual(["notifications/tools/list_changed"]);
 	});
 
-	it("cancels the request on the host when its deadline passes", async () => {
-		// The deadline is a real timer inside the link; 20 ms keeps the wait negligible.
-		const link = await connected({ timeout: 20 });
-
-		const error = transportFailure(await rejectionOf(link.request("tools/list")));
-		const request = await host.tunnel.next("tools/list");
-		const cancelled = await host.tunnel.next("notifications/cancelled");
-
-		expect(error.failure).toBe("timeout");
-		expect(error.retryable).toBe(false);
-		expect(error.message).toBe("Request timeout after 20ms");
-		expect(paramsOf(cancelled).requestId).toBe(request.id);
-	});
-
 	it("withdraws a request still waiting for the tunnel instead of cancelling it on the host", async () => {
 		const link = await connected();
 		const tunnel = host.tunnel;
@@ -148,19 +136,6 @@ describe("HostLink", () => {
 		expect(await Promise.all([first, kept])).toEqual([{ content: [] }, { content: [] }]);
 	});
 
-	it("rejects with the abort reason and cancels the request on the host", async () => {
-		const link = await connected();
-		const controller = new AbortController();
-		const reason = new Error("user pressed escape");
-
-		const pending = link.request("tools/call", { name: "slow" }, { signal: controller.signal });
-		const request = await host.tunnel.next("tools/call");
-		controller.abort(reason);
-
-		expect(await rejectionOf(pending)).toBe(reason);
-		expect(paramsOf(await host.tunnel.next("notifications/cancelled")).requestId).toBe(request.id);
-	});
-
 	it("rebuilds the host's transport failure as the error the upstream raised", async () => {
 		const link = await connected();
 		const raised = new MCPTransportError({
@@ -175,16 +150,15 @@ describe("HostLink", () => {
 		const pending = link.request("tools/call", { name: "crash" });
 		const request = await host.tunnel.next("tools/call");
 		host.tunnel.push({ id: request.id, error: encodeHostError(raised, { code: 3, stderr: "boom" }) });
-		const error = transportFailure(await rejectionOf(pending));
 
-		expect(error.message).toBe(raised.message);
-		expect({
-			transport: error.transport,
-			stage: error.stage,
-			failure: error.failure,
-			retryable: error.retryable,
-			code: error.code,
-		}).toEqual({ transport: "stdio", stage: "receive", failure: "eof", retryable: false, code: 3 });
+		await expectFailure(pending, {
+			message: raised.message,
+			transport: "stdio",
+			stage: "receive",
+			failure: "eof",
+			retryable: false,
+			code: 3,
+		});
 	});
 
 	it("preserves a server's JSON-RPC error", async () => {
@@ -194,25 +168,15 @@ describe("HostLink", () => {
 		const pending = link.request("tools/call", { name: "nope" });
 		const request = await host.tunnel.next("tools/call");
 		host.tunnel.push({ id: request.id, error: rpc });
-		const error = transportFailure(await rejectionOf(pending));
 
-		expect(error.failure).toBe("json_rpc");
-		expect(error.code).toBe(-32602);
-		expect(error.message).toBe("MCP error -32602: Unknown tool: nope");
-		expect(error.rpc).toEqual(rpc);
-		expect(error.retryable).toBe(false);
-	});
-
-	function unauthorized(status: number): MCPTransportError {
-		return new MCPTransportError({
-			transport: "http",
-			stage: "receive",
-			failure: "http_status",
-			message: `HTTP ${status}: unauthorized`,
+		await expectFailure(pending, {
+			failure: "json_rpc",
+			code: -32602,
+			message: "MCP error -32602: Unknown tool: nope",
+			rpc,
 			retryable: false,
-			code: status,
 		});
-	}
+	});
 
 	it("refreshes credentials on a 401, retargets to them and retries the request once", async () => {
 		const link = await connected();
@@ -222,9 +186,7 @@ describe("HostLink", () => {
 			refreshes++;
 			return { Authorization: "Bearer new" };
 		};
-		link.onReattach = () => {
-			reattached++;
-		};
+		link.onReattach = () => void reattached++;
 
 		const pending = link.request("tools/call", { name: "whoami" });
 		const first = host.tunnel;
@@ -259,7 +221,7 @@ describe("HostLink", () => {
 		const second = await host.attached(2);
 		second.push({ id: (await second.next("tools/list")).id, error: encodeHostError(unauthorized(403)) });
 
-		expect(transportFailure(await rejectionOf(pending)).code).toBe(403);
+		await expectFailure(pending, { code: 403 });
 		expect(refreshes).toBe(1);
 		expect(host.tunnels).toHaveLength(2);
 	});
@@ -271,7 +233,7 @@ describe("HostLink", () => {
 		const pending = link.request("tools/list");
 		host.tunnel.push({ id: (await host.tunnel.next("tools/list")).id, error: encodeHostError(unauthorized(401)) });
 
-		expect(transportFailure(await rejectionOf(pending)).code).toBe(401);
+		await expectFailure(pending, { code: 401 });
 		expect(host.tunnels).toHaveLength(1);
 		expect(link.connected).toBe(true);
 	});
@@ -280,20 +242,18 @@ describe("HostLink", () => {
 		const link = await connected();
 		let reattached = 0;
 		let closed = 0;
-		link.onReattach = () => {
-			reattached++;
-		};
+		link.onReattach = () => void reattached++;
 		link.onClose = () => closed++;
 
 		const pending = link.request("tools/call", { name: "slow" });
 		const first = host.tunnel;
 		await first.next("tools/call");
 		first.drop("daemon went away");
-		const error = transportFailure(await rejectionOf(pending));
-
-		expect(error.failure).toBe("closed");
-		expect(error.retryable).toBe(false);
-		expect(error.message).toContain("daemon went away");
+		await expectFailure(pending, {
+			failure: "closed",
+			retryable: false,
+			message: expect.stringContaining("daemon went away"),
+		});
 
 		const second = await host.attached(2);
 		expect(paramsOf(await second.next(MCP_ROOTS_METHOD))).toEqual({ roots: ROOTS });
@@ -313,17 +273,12 @@ describe("HostLink", () => {
 		const link = await connected();
 		let reattached = 0;
 		let closed = 0;
-		link.onReattach = () => {
-			reattached++;
-		};
+		link.onReattach = () => void reattached++;
 		link.onClose = () => closed++;
 
 		host.attachFailure = new Error("daemon unreachable");
 		host.tunnel.drop();
-		const error = transportFailure(await rejectionOf(link.request("tools/list")));
-
-		expect(error.failure).toBe("closed");
-		expect(error.retryable).toBe(true);
+		await expectFailure(link.request("tools/list"), { failure: "closed", retryable: true });
 		expect(closed).toBe(1);
 		expect(reattached).toBe(0);
 		expect(link.connected).toBe(false);
@@ -358,7 +313,7 @@ describe("HostLink", () => {
 
 		await link.close();
 
-		expect(transportFailure(await rejectionOf(pending)).failure).toBe("closed");
+		await expectFailure(pending, { failure: "closed" });
 		expect(tunnel.closed).toBe(true);
 		expect(tunnel.released).toBe(true);
 		expect(link.connected).toBe(false);

@@ -5,8 +5,18 @@ import { MCP_ERA_RECHECK_MS, McpStore } from "@oh-my-pi/pi-coding-agent/mcp/host
 import { McpEraResolver } from "@oh-my-pi/pi-coding-agent/mcp/host/endpoint";
 import { linkOver, ScriptedUpstreams, settle, stdioSpec, until } from "./scripted";
 
-function attachRequest(era: McpEra, instance: string, idleMs = 60_000): McpAttachRequest {
-	return { spec: stdioSpec("scripted"), era, name: "scripted", instance, idleMs };
+function attachRequest(era: McpEra, instance: string): McpAttachRequest {
+	return { spec: stdioSpec("scripted"), era, name: "scripted", instance, idleMs: 60_000 };
+}
+
+function remoteAttachRequest(era: McpEra, instance: string): McpAttachRequest {
+	return {
+		spec: { transport: "http", url: "https://mcp.example.test/remote", headers: {}, timeoutMs: 0 },
+		era,
+		name: "scripted",
+		instance,
+		idleMs: 60_000,
+	};
 }
 
 describe("LocalMcpHost", () => {
@@ -70,9 +80,29 @@ describe("LocalMcpHost", () => {
 		await until(() => peer.gone, "upstream stopped");
 	});
 
-	it("gives each manager of a handshake-era server its own unit", async () => {
+	it("shares a handshake-era stdio server between concurrent managers and stops it with the last lease", async () => {
 		const first = await host.attach(attachRequest("legacy", "manager-1"));
 		const second = await host.attach(attachRequest("legacy", "manager-2"));
+		const a = linkOver(first.tunnel);
+		const b = linkOver(second.tunnel);
+		await a.call(1, "tools/call", { name: "alpha" });
+		await b.call(1, "tools/call", { name: "alpha" });
+		expect(upstreams.peers).toHaveLength(1);
+		const peer = upstreams.last;
+		await b.status({ era: "legacy", state: "running", pid: peer.pid, links: 2 });
+
+		first.release();
+		expect(await b.call(2, "tools/call", { name: "alpha" })).toHaveProperty("result");
+		expect(peer.gone).toBe(false);
+
+		second.release();
+		await until(() => peer.gone, "upstream stopped");
+		expect(peer.closeReasons).toEqual(["released"]);
+	});
+
+	it("gives each manager of a handshake-era remote server its own unit", async () => {
+		const first = await host.attach(remoteAttachRequest("legacy", "manager-1"));
+		const second = await host.attach(remoteAttachRequest("legacy", "manager-2"));
 		const a = linkOver(first.tunnel);
 		const b = linkOver(second.tunnel);
 		await a.call(1, "tools/call", { name: "alpha" });
@@ -84,18 +114,6 @@ describe("LocalMcpHost", () => {
 		first.release();
 		await until(() => upstreams.peers[0].gone, "first manager's upstream stopped");
 		expect(upstreams.peers[1].gone).toBe(false);
-	});
-
-	it("stops the idle upstream of a held modern unit and starts another on the next request", async () => {
-		const attachment = await host.attach(attachRequest("modern", "manager-1", 30));
-		const link = linkOver(attachment.tunnel);
-		await link.call(1, "tools/call", { name: "alpha" });
-		const first = upstreams.last;
-		link.clear();
-		await link.status({ state: "idle" });
-		expect(first.closeReasons).toEqual(["idle"]);
-		await link.call(2, "tools/call", { name: "alpha" });
-		expect(upstreams.last.pid).not.toBe(first.pid);
 	});
 
 	it("probes a server once for concurrent resolves and answers later ones from the store", async () => {

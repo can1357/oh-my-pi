@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, spyOn } from "bun:test";
 import * as os from "node:os";
 import { RunOutput } from "@oh-my-pi/pi-coding-agent/tools/browser/run-output";
 import { type DomQuery, domQueryFor } from "@oh-my-pi/pi-coding-agent/tools/browser/tern/dom";
@@ -20,7 +20,7 @@ afterEach(async () => {
 });
 
 /**
- * A tab on a daemon whose engine answers `dom` reads through `dom`; `kit`
+ * A tab on a daemon whose engine answers `dom` reads through `dom` (null leaves the request pending); `kit`
  * stubs the page kit's methods for the helpers that still use it.
  */
 async function nativeTab(
@@ -29,7 +29,10 @@ async function nativeTab(
 ): Promise<{ fake: FakeDaemon; tab: TernTab }> {
 	daemon = await startFakeDaemon(
 		(op): FakeAnswer => {
-			if (op.op === "dom") return { ok: dom(op) };
+			if (op.op === "dom") {
+				const reply = dom(op);
+				return reply === null ? null : { ok: reply };
+			}
 			if (op.op === "eval") {
 				const args = Array.isArray(op.args) ? op.args : [];
 				const stub = typeof args[0] === "string" ? kit[args[0]] : undefined;
@@ -76,6 +79,11 @@ function inputEvents(fake: FakeDaemon): unknown[] {
 
 const BUTTON = { ref: "e1-5", tag: "button", role: "button", name: "Sign in", states: [], rect: [20, 10, 40, 20] };
 const OK = { state: "ok", point: [40, 20], rect: [20, 10, 40, 20], node: BUTTON };
+const query = { nodes: [BUTTON], total: 1 };
+function actionTab(resolve: () => unknown = () => OK) {
+	return nativeTab(request => (request.read === "query" ? query : resolve()));
+}
+
 const CLICK_AT_40_20 = [
 	{ type: "mouse", action: "move", x: 40, y: 20, button: "left", clicks: 0, mods: [] },
 	{ type: "mouse", action: "down", x: 40, y: 20, button: "left", clicks: 1, mods: [] },
@@ -98,23 +106,15 @@ const SNAPSHOT = {
 			rect: [0, 0, 400, 300],
 			children: [
 				{
+					...BUTTON,
 					ref: "e1-2",
 					tag: "input",
 					role: "checkbox",
 					name: "Remember me",
 					states: ["checked", "focused"],
-					rect: [10, 10, 16, 16],
 				},
 				{ role: "text", name: "or", rect: [30, 10, 20, 16] },
-				{
-					ref: "e1-3",
-					tag: "input",
-					role: "slider",
-					name: "Volume",
-					value: "40",
-					states: ["disabled"],
-					rect: [10, 40, 100, 16],
-				},
+				{ ...BUTTON, ref: "e1-3", tag: "input", role: "slider", name: "Volume", value: "40", states: ["disabled"] },
 			],
 		},
 		{
@@ -167,7 +167,7 @@ describe("TernTab on native DOM reads", () => {
 	});
 
 	it("clicks by resolving the selector natively and pressing the resolved point, with no page script", async () => {
-		const { fake, tab } = await nativeTab(request => (request.read === "query" ? { nodes: [BUTTON], total: 1 } : OK));
+		const { fake, tab } = await actionTab();
 		await tab.click("text/Sign in");
 		expect(trace(fake)).toEqual(["query", "resolve", "input"]);
 		expect(fake.requests[0]!.op).toEqual({
@@ -177,6 +177,7 @@ describe("TernTab on native DOM reads", () => {
 			by: "text",
 			value: "Sign in",
 			limit: 1,
+			visibleOnly: true,
 		});
 		expect(fake.requests[1]!.op).toMatchObject({ read: "resolve", ref: "e1-5", action: "click", stable: 2 });
 		expect(inputEvents(fake)).toEqual([CLICK_AT_40_20]);
@@ -184,8 +185,7 @@ describe("TernTab on native DOM reads", () => {
 
 	it("wheels an element that is out of view into it before resolving again", async () => {
 		let resolves = 0;
-		const { fake, tab } = await nativeTab(request => {
-			if (request.read === "query") return { nodes: [BUTTON], total: 1 };
+		const { fake, tab } = await actionTab(() => {
 			return resolves++ === 0
 				? { state: "offViewport", node: BUTTON, scroll: { at: [400, 300], dx: 0, dy: 900 } }
 				: OK;
@@ -198,28 +198,29 @@ describe("TernTab on native DOM reads", () => {
 		]);
 	});
 
-	it("spends one re-centring wheel on a covered element, then names what covers it", async () => {
-		const { fake, tab } = await nativeTab(request =>
-			request.read === "query"
-				? { nodes: [BUTTON], total: 1 }
-				: {
-						state: "covered",
-						node: BUTTON,
-						point: [40, 20],
-						scroll: { at: [400, 300], dx: 0, dy: -80 },
-						coveredBy: {
-							ref: "e1-8",
-							tag: "div",
-							role: "dialog",
-							name: "Cookies",
-							states: [],
-							rect: [0, 0, 800, 60],
-						},
-					},
-		);
+	it("spends one re-centring wheel on a covered element, then names the cover and its buttons", async () => {
+		const cover = { ref: "e1-8", tag: "div", role: "dialog", name: "Cookies", states: [], rect: [0, 0, 800, 60] };
+		const buttons = [
+			{ ...BUTTON, ref: "e1-9", name: "Accept" },
+			{ ...BUTTON, ref: "e1-10", tag: "input", name: undefined, value: "Reject all" },
+		];
+		const { fake, tab } = await nativeTab(request => {
+			if (request.read === "query") {
+				if (request.value === cover.ref) return { nodes: [cover], total: 1 };
+				if (request.root === cover.ref && request.visibleOnly) return { nodes: buttons, total: buttons.length };
+				return query;
+			}
+			return {
+				state: "covered",
+				node: BUTTON,
+				point: [40, 20],
+				scroll: { at: [400, 300], dx: 0, dy: -80 },
+				coveredBy: cover,
+			};
+		});
 		actionBudget(tab, 150);
 		await expect(tab.click("#under")).rejects.toThrow(
-			/tab\.click\("#under"\) timed out after \d+ms: the element is covered by div\[role=dialog\] "Cookies" \(1 match\(es\)\)/,
+			/tab\.click\("#under"\) timed out after \d+ms: the element is covered by div\[role=dialog\] "Cookies"; its buttons: "Accept", "Reject all" \(1 match\(es\)\)/,
 		);
 		expect(inputEvents(fake)).toEqual([[{ type: "wheel", x: 400, y: 300, dx: 0, dy: -80, mods: [] }]]);
 	});
@@ -232,12 +233,44 @@ describe("TernTab on native DOM reads", () => {
 		["offViewport", "the element is outside the viewport (1 match(es))"],
 		["detached", "no element matches (wrong page or selector?) (0 match(es))"],
 	])("fails an action whose element stays %s without sending input", async (state, why) => {
-		const { fake, tab } = await nativeTab(request =>
-			request.read === "query" ? { nodes: [BUTTON], total: 1 } : { state, node: BUTTON },
-		);
+		const { fake, tab } = await actionTab(() => ({ state, node: BUTTON }));
 		actionBudget(tab, 150);
 		await expect(tab.click("#x")).rejects.toThrow(why);
 		expect(trace(fake)).not.toContain("input");
+	});
+
+	it("reports the disabled target when the next resolve exhausts the wire budget", async () => {
+		let resolves = 0;
+		const { fake, tab } = await actionTab(() => {
+			return ++resolves === 1 ? { state: "disabled", node: BUTTON } : null;
+		});
+		actionBudget(tab, 300);
+		await expect(tab.click("#x")).rejects.toThrow("the element is disabled (1 match(es))");
+		expect(resolves).toBe(2);
+		expect(inputEvents(fake)).toEqual([]);
+	});
+
+	it.each([
+		["late point", OK, "the element is disabled"],
+		["read error", { error: { kind: "invalid", message: "read refused" } }, "read refused"],
+	] as const)("does not act on a %s that arrives after the deadline", async (_case, reply, why) => {
+		const start = Date.now();
+		const budget = 2_000;
+		let resolves = 0;
+		const { fake, tab } = await actionTab(() => {
+			if (++resolves === 1) return { state: "disabled", node: BUTTON };
+			clock.mockReturnValue(start + budget);
+			return reply;
+		});
+		const clock = spyOn(Date, "now").mockReturnValue(start);
+		try {
+			actionBudget(tab, budget);
+			await expect(tab.click("#x")).rejects.toThrow(why);
+			expect(resolves).toBe(2);
+			expect(inputEvents(fake)).toEqual([]);
+		} finally {
+			clock.mockRestore();
+		}
 	});
 
 	it("waits natively and hands out a handle holding the matched node's ref", async () => {
@@ -324,12 +357,12 @@ describe("TernTab on native DOM reads", () => {
 				},
 				select: args => {
 					kitCalls.push(["select", args]);
-					return ["ca"];
+					return { value: "ca", label: "Canada", index: 2 };
 				},
 			},
 		);
 		await tab.observe();
-		expect(await (await tab.id(1)).select("ca")).toEqual(["ca"]);
+		expect(await (await tab.id(1)).select("ca")).toEqual({ value: "ca", label: "Canada", index: 2 });
 		expect(kitCalls).toEqual([
 			["markAll", [{ engine: "pierce", query: 'select[name="state"][class="a \\"b\\""]' }]],
 			["unmark", [["t1"]]],

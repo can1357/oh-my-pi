@@ -11,14 +11,13 @@ import {
 	LiveTransport,
 	type LiveTransportOptions,
 	liveEndpointCallsUrl,
-	liveEndpointHeaders,
 	liveEndpointSidebandUrl,
 	parseLiveEndpointCallId,
 	resolveLiveEndpoint,
 } from "@oh-my-pi/pi-coding-agent/live/transport";
 
 /** Headers only Codex calls carry besides {@link OPENAI_HEADERS}; a custom endpoint must never see any. */
-const CODEX_ONLY_HEADERS = ["x-oai-attestation", "openai-alpha", "x-session-id"];
+const CODEX_ONLY_HEADERS = ["x-oai-attestation", "openai-alpha", "x-session-id", "voice-session-id"];
 
 /** Auth storage that fails the test if a custom-endpoint call asks for a Codex login. */
 const noCodexLogin = {
@@ -29,14 +28,13 @@ const noCodexLogin = {
 	},
 } as unknown as AuthStorage;
 
-const callbacks = { onEvent: () => {}, onOutputLevel: () => {} };
+const callbacks = { onEvent: () => {}, onLevels: () => {} };
 
 /** A local OpenAI Realtime WebRTC-shaped server recording what it receives. */
-function realtimeServer() {
+function realtimeServer(onMessage?: (type: string, send: (event: object) => void, close: () => void) => void) {
 	const calls: Request[] = [];
 	const offers: string[] = [];
 	const upgrades: Request[] = [];
-	const messages: string[] = [];
 	const message = Promise.withResolvers<string>();
 	const server = Bun.serve({
 		hostname: "127.0.0.1",
@@ -55,16 +53,23 @@ function realtimeServer() {
 			return new Response("not found", { status: 404 });
 		},
 		websocket: {
-			message(_socket, data) {
-				messages.push(String(data));
+			message(socket, data) {
 				message.resolve(String(data));
+				onMessage?.(
+					JSON.parse(String(data)).type,
+					event => socket.send(JSON.stringify(event)),
+					() => socket.close(),
+				);
 			},
 		},
 	});
-	return { server, calls, offers, upgrades, messages, firstMessage: message.promise };
+	return { server, calls, offers, upgrades, firstMessage: message.promise };
 }
 
-function endpointTransport(endpoint: LiveEndpoint): LiveTransport {
+function endpointTransport(
+	endpoint: LiveEndpoint,
+	options: Partial<Pick<LiveTransportOptions, "callbacks" | "signal">> = {},
+): LiveTransport {
 	return new LiveTransport({
 		authStorage: noCodexLogin,
 		endpoint,
@@ -73,6 +78,7 @@ function endpointTransport(endpoint: LiveEndpoint): LiveTransport {
 		voice: "marin",
 		sdpOffer: "v=0 offer",
 		callbacks,
+		...options,
 	});
 }
 
@@ -120,13 +126,6 @@ describe("live endpoint URLs", () => {
 });
 
 describe("live endpoint credentials", () => {
-	test("sends only the endpoint's own bearer key", () => {
-		expect(liveEndpointHeaders({ baseUrl: "http://127.0.0.1:8080/v1", apiKey: "k" })).toEqual({
-			Authorization: "Bearer k",
-		});
-		expect(liveEndpointHeaders({ baseUrl: "http://127.0.0.1:8080/v1" })).toEqual({});
-	});
-
 	test("resolves live.apiKey like other configured secrets", async () => {
 		expect(await resolveLiveEndpoint(Settings.isolated())).toBeUndefined();
 		expect(await resolveLiveEndpoint(Settings.isolated({ "live.endpoint": "  " }))).toBeUndefined();
@@ -148,39 +147,85 @@ describe("live endpoint credentials", () => {
 	});
 });
 
+describe("live sideband usage", () => {
+	test.each(["final", "timeout", "disconnect", "error", "abort"] as const)(
+		"retains the right cumulative snapshot on %s",
+		async ending => {
+			const seen = Promise.withResolvers<void>();
+			const requestedClose = Promise.withResolvers<void>();
+			const abort = new AbortController();
+			const local = realtimeServer((type, send, close) => {
+				if (type === "session.update") {
+					send({ type: "session.usage.updated", usage: { seconds: 6, active_seconds: 6 } });
+					send({ type: "session.usage.updated", usage: { seconds: 10 } });
+					send({ type: "session.started", session: { id: "local" } });
+				} else if (type === "session.close") {
+					requestedClose.resolve();
+					switch (ending) {
+						case "final":
+							send({ type: "session.closed", usage: { seconds: 12, active_seconds: 9, paused_seconds: 3 } });
+							send({ type: "session.usage.updated", usage: { seconds: 14 } });
+							break;
+						case "disconnect":
+							close();
+							break;
+						case "error":
+							send({ type: "error", message: "unsupported command" });
+							break;
+					}
+				}
+			});
+			const transport = endpointTransport(
+				{ baseUrl: `http://127.0.0.1:${local.server.port}/v1/`, apiKey: undefined },
+				{
+					signal: abort.signal,
+					callbacks: {
+						...callbacks,
+						onEvent: event => {
+							if (event.type === "session.started") seen.resolve();
+						},
+					},
+				},
+			);
+			try {
+				await transport.connect();
+				await seen.promise;
+				expect(transport.usage).toEqual({ usage: { seconds: 10 }, final: false });
+
+				const closing = transport.close(true);
+				await requestedClose.promise;
+				if (ending === "abort") abort.abort();
+				await closing;
+				expect(transport.usage).toEqual(
+					ending === "final"
+						? { usage: { seconds: 12, active_seconds: 9, paused_seconds: 3 }, final: true }
+						: { usage: { seconds: 10 }, final: false },
+				);
+			} finally {
+				await transport.close();
+				local.server.stop(true);
+			}
+		},
+	);
+});
+
 describe("live transport on a custom endpoint", () => {
-	test("signals the bare SDP and configures the session over the sideband without a Codex login", async () => {
+	test.each(["local-key", undefined])("signals bare SDP and configures the sideband (key=%s)", async apiKey => {
 		const local = realtimeServer();
-		const transport = endpointTransport({
-			baseUrl: `http://127.0.0.1:${local.server.port}/v1/`,
-			apiKey: "local-key",
-		});
+		const transport = endpointTransport({ baseUrl: `http://127.0.0.1:${local.server.port}/v1/`, apiKey });
 		try {
 			await transport.connect();
 			expect(transport.sdpAnswer).toBe("v=0 answer");
 			expect(local.offers).toEqual(["v=0 offer"]);
-			const call = local.calls[0]!;
+			const [call] = local.calls;
+			const [upgrade] = local.upgrades;
 			expect(call.headers.get("content-type")).toBe("application/sdp");
-			expect(call.headers.get("authorization")).toBe("Bearer local-key");
-			expectNoCodexHeaders(call);
-			const upgrade = local.upgrades[0]!;
 			expect(new URL(upgrade.url).searchParams.get("call_id")).toBe("rtc_local");
-			expect(upgrade.headers.get("authorization")).toBe("Bearer local-key");
-			expectNoCodexHeaders(upgrade);
-			expect(JSON.parse(await local.firstMessage)).toEqual(buildLiveSessionUpdate("Be brief.", "marin"));
-		} finally {
-			await transport.close();
-			local.server.stop(true);
-		}
-	});
-
-	test("sends no Authorization header without a key", async () => {
-		const local = realtimeServer();
-		const transport = endpointTransport({ baseUrl: `http://127.0.0.1:${local.server.port}/v1` });
-		try {
-			await transport.connect();
-			expect(local.calls[0]!.headers.has("authorization")).toBe(false);
-			expect(local.upgrades[0]!.headers.has("authorization")).toBe(false);
+			for (const request of [call, upgrade]) {
+				expect(request.headers.get("authorization")).toBe(apiKey ? `Bearer ${apiKey}` : null);
+				expectNoCodexHeaders(request);
+			}
+			expect(JSON.parse(await local.firstMessage)).toEqual(buildLiveSessionUpdate("Be brief.", { voice: "marin" }));
 		} finally {
 			await transport.close();
 			local.server.stop(true);
@@ -235,27 +280,38 @@ describe("live transport without an endpoint", () => {
 });
 
 describe("live session offline mode", () => {
-	function controllerFor(settings: Settings): { controller: LiveSessionController; endpoints: unknown[] } {
+	function controllerFor(settings: Settings, modelProvider = "anthropic") {
 		const endpoints: unknown[] = [];
+		const providers: unknown[] = [];
+		const usageEntries: object[] = [];
 		// bun's spyOn types a class export's implementation as `never`; a plain constructible function suffices.
 		const transportSpy = vi.spyOn(liveTransport, "LiveTransport") as unknown as {
 			mockImplementation(implementation: (options: LiveTransportOptions) => object): void;
 		};
 		transportSpy.mockImplementation(function (options: LiveTransportOptions) {
 			endpoints.push(options.endpoint);
+			providers.push(options.provider);
 			return {
 				connect: async () => {},
 				setMuted: async () => {},
 				send: async () => {},
 				close: async () => {},
+				usage: { usage: { seconds: 23 }, final: false },
 				sdpAnswer: "v=0 answer",
 			};
 		});
 		const session = {
 			modelRegistry: { authStorage: noCodexLogin },
-			model: { provider: "anthropic" },
+			model: { provider: modelProvider },
 			settings,
 			sessionId: "s1",
+			messages: [],
+			sessionManager: {
+				appendCustomEntry: (_type: string, data: { event?: string }) => {
+					if (data.event === "usage") usageEntries.push(data);
+					return "";
+				},
+			},
 			subscribe: () => () => {},
 			sendCustomMessage: async () => {},
 		} as unknown as LiveSessionControllerOptions["session"];
@@ -265,20 +321,50 @@ describe("live session offline mode", () => {
 			sdpOffer: "v=0 offer",
 			callbacks: { onPhase: () => {}, onLevels: () => {}, onTranscript: () => {}, onTerminal: () => {} },
 		});
-		return { controller, endpoints };
+		return { controller, endpoints, providers, usageEntries };
 	}
 
 	test("allows an explicitly configured live endpoint", async () => {
 		const settings = Settings.isolated({ "models.offline": true, "live.endpoint": "http://127.0.0.1:8080/v1" });
-		const { controller, endpoints } = controllerFor(settings);
+		const { controller, endpoints, usageEntries } = controllerFor(settings);
 		await controller.start();
 		expect(endpoints).toEqual([{ baseUrl: "http://127.0.0.1:8080/v1" }]);
 		await controller.stop();
+		expect(usageEntries).toEqual([
+			{
+				event: "usage",
+				callId: expect.any(String),
+				mediaIndex: 1,
+				provider: "custom",
+				usage: { seconds: 23 },
+				final: false,
+			},
+		]);
 	});
 
-	test("still requires the openai-codex provider without one", async () => {
+	test("still requires the live service's session provider without one", async () => {
 		const { controller, endpoints } = controllerFor(Settings.isolated({ "models.offline": true }));
-		await expect(controller.start()).rejects.toThrow("openai-codex session provider or live.endpoint");
+		await expect(controller.start()).rejects.toThrow("requires live.endpoint, or the session provider");
+		expect(endpoints).toEqual([]);
+	});
+
+	test("runs auto on Stencil Cloud for a stencil session, without probing credentials", async () => {
+		const { controller, providers, usageEntries } = controllerFor(
+			Settings.isolated({ "models.offline": true }),
+			"stencil",
+		);
+		await controller.start();
+		expect(providers).toEqual(["stencil"]);
+		await controller.stop();
+		expect(usageEntries).toEqual([expect.objectContaining({ provider: "stencil", usage: { seconds: 23 } })]);
+	});
+
+	test("refuses a forced provider other than the session's", async () => {
+		const { controller, endpoints } = controllerFor(
+			Settings.isolated({ "models.offline": true, "live.provider": "codex" }),
+			"stencil",
+		);
+		await expect(controller.start()).rejects.toThrow("stencil for Stencil Cloud");
 		expect(endpoints).toEqual([]);
 	});
 });

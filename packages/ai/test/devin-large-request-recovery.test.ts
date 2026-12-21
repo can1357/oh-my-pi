@@ -1,48 +1,25 @@
 import { describe, expect, it } from "bun:test";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { streamDevin } from "@oh-my-pi/pi-ai/providers/devin";
-import type { Context, Model } from "@oh-my-pi/pi-ai/types";
-import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import type { Context, Message } from "@oh-my-pi/pi-ai/types";
 import { GetChatMessageResponseSchema, GetUserJwtResponseSchema } from "@oh-my-pi/pi-catalog/discovery/devin-proto";
 import { create, toBinary } from "@oh-my-pi/pi-catalog/discovery/protobuf";
+import { assistantMessage, testModel, toolResultMessage } from "./helpers/uai2";
 
-const CONNECT_END_STREAM_FLAG = 0x02;
-const LARGE_TOOL_RESULT_BYTES = 160 * 1024;
-
-const devinModel: Model<"devin-agent"> = buildModel({
-	id: "devin-test",
-	name: "Devin Test",
-	api: "devin-agent",
-	provider: "devin",
+const devinModel = testModel("devin-agent", "devin", "devin-test", {
 	baseUrl: "https://server.codeium.com",
 	reasoning: false,
-	input: ["text"],
-	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
 	contextWindow: 1_000_000,
 	maxTokens: 64_000,
 });
+const HUGE = 520 * 1024;
+const OPAQUE = "an internal error occurred (trace ID: large-request)";
 
-const largeReadContext: Context = {
-	messages: Array.from({ length: 4 }, (_, index) => ({
-		role: "toolResult" as const,
-		toolCallId: `read-${index}`,
-		toolName: "read",
-		content: [{ type: "text" as const, text: String(index).repeat(LARGE_TOOL_RESULT_BYTES) }],
-		isError: false,
-		timestamp: index + 1,
-	})),
-};
-const largeFixedContext: Context = {
-	systemPrompt: ["s".repeat(320 * 1024)],
-	messages: [{ role: "user", content: "small history", timestamp: 1 }],
-	tools: [
-		{
-			name: "large_tool",
-			description: "d".repeat(320 * 1024),
-			parameters: { type: "object", properties: {} },
-		},
-	],
-};
+const user = (content: string, role: "user" | "developer" = "user"): Message => ({ role, content, timestamp: 1 });
+const ctx = (...messages: Message[]): Context => ({ messages });
+const largeReads = ctx(
+	...Array.from({ length: 4 }, (_, i) => toolResultMessage(`read-${i}`, String(i).repeat(160 * 1024))),
+);
 
 function connectFrame(payload: Uint8Array, flag = 0): Uint8Array {
 	const frame = Buffer.alloc(5 + payload.length);
@@ -52,64 +29,76 @@ function connectFrame(payload: Uint8Array, flag = 0): Uint8Array {
 	return frame;
 }
 
-function connectErrorFrame(code: string, message: string): Uint8Array {
-	const payload = Buffer.from(JSON.stringify({ error: { code, message } }), "utf8");
-	return connectFrame(payload, CONNECT_END_STREAM_FLAG);
-}
-
-async function runTrailerError(context: Context, code: string, message: string, leadingFrames: Uint8Array[] = []) {
+/** Streams `context` against a Devin stub that ends the response with an `invalid_argument` trailer. */
+async function runTrailerError(context: Context, message = OPAQUE, leadingFrames: Uint8Array[] = []) {
 	const authPayload = toBinary(GetUserJwtResponseSchema, create(GetUserJwtResponseSchema, { userJwt: "jwt" }));
-	const trailer = connectErrorFrame(code, message);
-	const fetchImpl = (async (input: string | URL | Request) => {
+	const trailer = connectFrame(Buffer.from(JSON.stringify({ error: { code: "invalid_argument", message } })), 0x02);
+	const fetch = (async (input: string | URL | Request) => {
 		if (String(input).includes("GetUserJwt")) return new Response(authPayload);
-		return new Response(
-			new ReadableStream<Uint8Array>({
-				start(controller) {
-					for (const frame of leadingFrames) controller.enqueue(frame);
-					controller.enqueue(trailer);
-					controller.close();
-				},
-			}),
-			{ status: 200 },
-		);
-	}) as typeof fetch;
-
-	return streamDevin(devinModel, context, { apiKey: "token", fetch: fetchImpl }).result();
+		return new Response(new Blob([...leadingFrames, trailer]));
+	}) as typeof globalThis.fetch;
+	const result = await streamDevin(devinModel, context, { apiKey: "token", fetch }).result();
+	expect(result.stopReason).toBe("error");
+	expect(result.errorMessage).toContain(message);
+	return result;
 }
 
 describe("streamDevin large request recovery", () => {
-	it("classifies an opaque invalid_argument on cumulative large read output as context overflow", async () => {
-		const result = await runTrailerError(
-			largeReadContext,
-			"invalid_argument",
-			"an internal error occurred (trace ID: large-request)",
-		);
-
-		expect(result.stopReason).toBe("error");
-		expect(result.errorMessage).toContain("trace ID: large-request");
-		expect(AIError.is(result.errorId, AIError.Flag.ContextOverflow)).toBe(true);
-	});
-
-	it("keeps the same opaque trailer transient for a small request", async () => {
-		const result = await runTrailerError(
-			{ messages: [{ role: "user", content: "hi", timestamp: 1 }] },
-			"invalid_argument",
-			"an internal error occurred (trace ID: small-request)",
-		);
-
-		expect(AIError.is(result.errorId, AIError.Flag.ContextOverflow)).toBe(false);
-		expect(AIError.is(result.errorId, AIError.Flag.Transient)).toBe(true);
-	});
-
-	it("does not compact a large system prompt and tool schema with small history", async () => {
-		const result = await runTrailerError(
-			largeFixedContext,
-			"invalid_argument",
-			"an internal error occurred (trace ID: fixed-request)",
-		);
-
-		expect(AIError.is(result.errorId, AIError.Flag.ContextOverflow)).toBe(false);
-		expect(AIError.is(result.errorId, AIError.Flag.Transient)).toBe(true);
+	// Opaque invalid_argument trailers count as context overflow only when compactable prior history is large;
+	// otherwise they stay transient.
+	it.each<[string, Context, boolean]>([
+		["cumulative large read output", largeReads, true],
+		["a small request", ctx(user("hi")), false],
+		[
+			"a large system prompt and tool schema with small history",
+			{
+				systemPrompt: ["s".repeat(320 * 1024)],
+				messages: [user("small history")],
+				tools: [
+					{
+						name: "large_tool",
+						description: "d".repeat(320 * 1024),
+						parameters: { type: "object", properties: {} },
+					},
+				],
+			},
+			false,
+		],
+		["a huge active user message with no prior history", ctx(user("u".repeat(HUGE))), false],
+		[
+			"huge prior tool history before the active user message",
+			ctx(toolResultMessage("read-prior", "p".repeat(HUGE)), user("small user prompt")),
+			true,
+		],
+		[
+			"a request following a large tool execution",
+			ctx(
+				user("small user prompt"),
+				assistantMessage(
+					[
+						{ type: "text", text: "running a tool" },
+						{ type: "toolCall", id: "call-1", name: "large_tool", arguments: {} },
+					],
+					{ api: "devin-agent", provider: "devin", model: "devin-test" },
+				),
+				toolResultMessage("call-1", "t".repeat(HUGE), { toolName: "large_tool" }),
+			),
+			true,
+		],
+		[
+			"prior user-role execution history before the active prompt",
+			ctx(user(`execution output: ${"x".repeat(HUGE)}`), user("small active prompt")),
+			true,
+		],
+		[
+			"a large current prompt split across trailing user/developer messages",
+			ctx(user("u".repeat(HUGE)), user("small notice/companion", "developer")),
+			false,
+		],
+	])("opaque trailer on %s: overflow=%p", async (_label, context, overflow) => {
+		const result = await runTrailerError(context);
+		expect(AIError.is(result.errorId, AIError.Flag.ContextOverflow)).toBe(overflow);
+		if (!overflow) expect(AIError.is(result.errorId, AIError.Flag.Transient)).toBe(true);
 	});
 
 	it("does not compact a large history after partial output", async () => {
@@ -117,172 +106,14 @@ describe("streamDevin large request recovery", () => {
 			GetChatMessageResponseSchema,
 			create(GetChatMessageResponseSchema, { deltaText: "partial" }),
 		);
-		const result = await runTrailerError(
-			largeReadContext,
-			"invalid_argument",
-			"an internal error occurred (trace ID: partial-output)",
-			[connectFrame(partial)],
-		);
-
+		const result = await runTrailerError(largeReads, OPAQUE, [connectFrame(partial)]);
 		expect(result.content).toContainEqual({ type: "text", text: "partial" });
 		expect(AIError.is(result.errorId, AIError.Flag.ContextOverflow)).toBe(false);
 		expect(AIError.is(result.errorId, AIError.Flag.Transient)).toBe(true);
 	});
 
 	it("does not reinterpret a specific invalid argument on a large request", async () => {
-		const result = await runTrailerError(largeReadContext, "invalid_argument", "unknown chat model uid");
-
+		const result = await runTrailerError(largeReads, "unknown chat model uid");
 		expect(AIError.is(result.errorId, AIError.Flag.ContextOverflow)).toBe(false);
-	});
-
-	it("keeps the trailer transient for a huge active turn user message with no prior history", async () => {
-		const result = await runTrailerError(
-			{
-				messages: [
-					{
-						role: "user" as const,
-						content: "u".repeat(520 * 1024),
-						timestamp: 1,
-					},
-				],
-			},
-			"invalid_argument",
-			"an internal error occurred (trace ID: huge-user-request)",
-		);
-
-		expect(result.stopReason).toBe("error");
-		expect(result.errorMessage).toContain("trace ID: huge-user-request");
-		expect(AIError.is(result.errorId, AIError.Flag.ContextOverflow)).toBe(false);
-		expect(AIError.is(result.errorId, AIError.Flag.Transient)).toBe(true);
-	});
-
-	it("classifies as context overflow if there is huge eligible prior history before the active turn user message", async () => {
-		const result = await runTrailerError(
-			{
-				messages: [
-					{
-						role: "toolResult" as const,
-						toolCallId: "read-prior",
-						toolName: "read",
-						content: [{ type: "text" as const, text: "p".repeat(520 * 1024) }],
-						isError: false,
-						timestamp: 1,
-					},
-					{
-						role: "user" as const,
-						content: "small user prompt",
-						timestamp: 2,
-					},
-				],
-			},
-			"invalid_argument",
-			"an internal error occurred (trace ID: prior-history-overflow)",
-		);
-
-		expect(result.stopReason).toBe("error");
-		expect(result.errorMessage).toContain("trace ID: prior-history-overflow");
-		expect(AIError.is(result.errorId, AIError.Flag.ContextOverflow)).toBe(true);
-	});
-
-	it("classifies as context overflow if the request follows a large tool execution", async () => {
-		const result = await runTrailerError(
-			{
-				messages: [
-					{
-						role: "user" as const,
-						content: "small user prompt",
-						timestamp: 1,
-					},
-					{
-						role: "assistant" as const,
-						content: [
-							{ type: "text" as const, text: "running a tool" },
-							{
-								type: "toolCall" as const,
-								id: "call-1",
-								name: "large_tool",
-								arguments: {},
-							},
-						],
-						api: "devin-agent" as const,
-						provider: "devin" as const,
-						model: "devin-test",
-						usage: {
-							input: 0,
-							output: 0,
-							cacheRead: 0,
-							cacheWrite: 0,
-							totalTokens: 0,
-							cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-						},
-						stopReason: "toolUse" as const,
-						timestamp: 2,
-					},
-					{
-						role: "toolResult" as const,
-						toolCallId: "call-1",
-						toolName: "large_tool",
-						content: [{ type: "text" as const, text: "t".repeat(520 * 1024) }],
-						isError: false,
-						timestamp: 3,
-					},
-				],
-			},
-			"invalid_argument",
-			"an internal error occurred (trace ID: tool-execution-overflow)",
-		);
-
-		expect(result.stopReason).toBe("error");
-		expect(result.errorMessage).toContain("trace ID: tool-execution-overflow");
-		expect(AIError.is(result.errorId, AIError.Flag.ContextOverflow)).toBe(true);
-	});
-	it("keeps prior user-role execution history eligible before the active prompt", async () => {
-		const result = await runTrailerError(
-			{
-				messages: [
-					{
-						role: "user" as const,
-						content: "execution output: ".concat("x".repeat(520 * 1024)),
-						timestamp: 1,
-					},
-					{
-						role: "user" as const,
-						content: "small active prompt",
-						timestamp: 2,
-					},
-				],
-			},
-			"invalid_argument",
-			"an internal error occurred (trace ID: user-role-history)",
-		);
-
-		expect(result.stopReason).toBe("error");
-		expect(AIError.is(result.errorId, AIError.Flag.ContextOverflow)).toBe(true);
-	});
-
-	it("keeps the trailer transient for a large current prompt split across multiple trailing user/developer messages", async () => {
-		const result = await runTrailerError(
-			{
-				messages: [
-					{
-						role: "user" as const,
-						content: "u".repeat(520 * 1024),
-						timestamp: 1,
-					},
-					{
-						role: "developer" as const,
-						content: "small notice/companion",
-						timestamp: 2,
-					},
-				],
-			},
-			"invalid_argument",
-			"an internal error occurred (trace ID: split-active-prompt)",
-		);
-
-		expect(result.stopReason).toBe("error");
-		expect(result.errorMessage).toContain("trace ID: split-active-prompt");
-		expect(AIError.is(result.errorId, AIError.Flag.ContextOverflow)).toBe(false);
-		expect(AIError.is(result.errorId, AIError.Flag.Transient)).toBe(true);
 	});
 });

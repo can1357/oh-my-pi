@@ -1,12 +1,12 @@
 <job>
-{{#if intent}}
+{% if intent %}
 Why it was started: {{intent}}
-{{/if}}
-{{#if timeoutSec}}
+{% endif %}
+{% if timeoutSec %}
 Killed after: {{timeoutSec}}s
-{{else}}
+{% else %}
 Timeout: none
-{{/if}}
+{% endif %}
 Command:
 ```
 {{command}}

@@ -9,9 +9,12 @@
  * down it and the session answers `{id,mime,base64}` or `{id,error}`.
  */
 import { isRecord, logger } from "@oh-my-pi/pi-utils";
-import { isUploaderKind, LocalBlobBackend, MAX_LAZY_RENDER_MS, redactUrl } from "../../blob-broker/broker";
+import { LocalBlobBackend, MAX_LAZY_RENDER_MS, redactUrl } from "../../blob-broker/broker";
+import { isServeKind } from "../../blob-broker/destinations";
 import {
+	BLOB_APPEND_METHOD,
 	BLOB_BROKER_KIND,
+	BLOB_MODULE_VERSION,
 	BLOB_RENDER_CHANNEL,
 	type BlobBrokerCalls,
 	type BlobBrokerDoctorRequest,
@@ -30,20 +33,10 @@ import {
 	type EnsureLazyRequest,
 } from "../../blob-broker/protocol";
 import { readBlobBrokerSavingsStatus } from "../../blob-broker/savings";
+import { lineReader } from "../../utils/line-reader";
 import type { DaemonModule, ModuleContext, ModuleTunnel, ModuleUnit } from "../module";
 import type { UnitPolicy } from "../protocol";
 
-/** Bumped on incompatible changes to {@link BlobUnitParams}, {@link BlobBrokerCalls}, or the render lines. */
-export const BLOB_MODULE_VERSION = 1;
-/**
- * `call("blob", BLOB_APPEND_METHOD, { upload, data })`: stage one base64 slice
- * of a blob too large for one control line (the daemon caps lines at 16 MiB).
- * A following `blob` call passes `upload` instead of `data` to publish the
- * concatenated bytes. Result: null.
- */
-export const BLOB_APPEND_METHOD = "append";
-/** Largest base64 payload sent in one call; a multiple of 4 so each slice decodes alone. */
-export const BLOB_CALL_CHUNK_CHARS = 4 * 1024 * 1024;
 /** How long a staged upload waits for its next slice or its `blob` call. */
 const UPLOAD_IDLE_MS = 60_000;
 /** Default for how long a lazy render may take in the owning session. */
@@ -171,7 +164,7 @@ class BlobUnit implements ModuleUnit {
 
 	async #start(): Promise<void> {
 		// A ready unit is a serving unit; uploader configs have nothing to start.
-		if (isUploaderKind(this.#config.kind)) return;
+		if (!isServeKind(this.#config.kind)) return;
 		const baseUrl = await this.#backend.ensureStarted();
 		if (baseUrl === null) {
 			void this.stop("exposure failed to start");
@@ -200,41 +193,31 @@ class BlobUnit implements ModuleUnit {
 		}
 		const peer = new RenderPeer(tunnel, this.#renderTimeoutMs);
 		let owner: string | undefined;
-		let buffered = "";
-		const decoder = new TextDecoder();
 		tunnel.start(
-			chunk => {
-				// Render answers carry whole images: scan only the new text for the line end.
-				const scanFrom = buffered.length;
-				buffered += decoder.decode(chunk, { stream: true });
-				let newline = buffered.indexOf("\n", scanFrom);
-				while (newline >= 0) {
-					const line = buffered.slice(0, newline).trim();
-					buffered = buffered.slice(newline + 1);
-					newline = buffered.indexOf("\n");
-					if (!line) continue;
-					let message: unknown;
-					try {
-						message = JSON.parse(line);
-					} catch {
-						logger.debug("blob render tunnel: malformed line");
-						continue;
-					}
-					if (!isRecord(message)) continue;
-					if (owner === undefined) {
-						const hello = message as Partial<BlobRenderHello>;
-						if (typeof hello.owner !== "string") {
-							peer.close();
-							return;
-						}
-						owner = hello.owner;
-						this.#peers.get(owner)?.close();
-						this.#peers.set(owner, peer);
-						continue;
-					}
-					if (typeof message.id === "number") peer.answer(message as unknown as BlobRenderResponse);
+			lineReader(line => {
+				// A rejected hello closes the peer: drop the rest of its stream.
+				if (peer.closed) return;
+				let message: unknown;
+				try {
+					message = JSON.parse(line);
+				} catch {
+					logger.debug("blob render tunnel: malformed line");
+					return;
 				}
-			},
+				if (!isRecord(message)) return;
+				if (owner === undefined) {
+					const hello = message as Partial<BlobRenderHello>;
+					if (typeof hello.owner !== "string") {
+						peer.close();
+						return;
+					}
+					owner = hello.owner;
+					this.#peers.get(owner)?.close();
+					this.#peers.set(owner, peer);
+					return;
+				}
+				if (typeof message.id === "number") peer.answer(message as unknown as BlobRenderResponse);
+			}),
 			() => {
 				peer.close();
 				if (owner !== undefined && this.#peers.get(owner) === peer) this.#peers.delete(owner);

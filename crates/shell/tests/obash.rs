@@ -9,20 +9,34 @@ use std::{os::unix::process::CommandExt, time::UNIX_EPOCH};
 
 use omp_shell::testkit::golden;
 
-use crate::obash_support::{obash, output};
+use crate::obash_support::{command, obash, output};
 
 const LOOP: &str = "for i in 1 2; do echo $i; done";
 
 fn events_fixture(name: &str) -> PathBuf {
-	PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-		.join("src/testkit/fixtures/events")
-		.join(name)
+	PathBuf::from("src/testkit/fixtures/events").join(name)
 }
 
 #[test]
 fn for_loop_prints_one_two() {
 	let out = output(obash().args(["-c", LOOP]));
 	assert_eq!(String::from_utf8_lossy(&out.stdout), "1\n2\n");
+	assert!(out.stderr.is_empty(), "{}", String::from_utf8_lossy(&out.stderr));
+	assert!(out.status.success());
+}
+
+#[cfg(unix)]
+#[test]
+fn exported_function_reaches_children_once_in_nested_shell() {
+	let out = output(obash().args([
+		"-c",
+		r#"f() { echo exported; }
+export -f f
+env | grep -c '^BASH_FUNC_f'
+bash -c 'declare -F | grep -c " f$"; f'"#,
+	]));
+	// Both spellings reach the child env; the nested shell defines `f` once.
+	assert_eq!(String::from_utf8_lossy(&out.stdout), "2\n1\nexported\n");
 	assert!(out.stderr.is_empty(), "{}", String::from_utf8_lossy(&out.stderr));
 	assert!(out.status.success());
 }
@@ -37,7 +51,7 @@ fn background_commands_keep_fork_environment_and_cwd() {
 f() { echo exported:before; }; export -f f
 ( /bin/sh -c 'echo "env:$FORK_VALUE:${FORK_LATER-absent}"'; /bin/pwd
   bash -c f
-  [ "$(dirs -p)" = "$PWD" ] && echo stack:before ) &
+  [ "$(dirs -l -p)" = "$PWD" ] && echo stack:before ) &
 export FORK_VALUE=after FORK_LATER=after; f() { echo exported:after; }
 pushd / >/dev/null; wait"#,
 	]));
@@ -276,6 +290,33 @@ fn print_flag_prints_declare_f_layout() {
 		String::from_utf8_lossy(&bad.stderr)
 			.contains("-c: line 1: syntax error near unexpected token `fi'")
 	);
+}
+
+/// pi's extras come before `PATH` unless `--no-extras`: `awk` (an extra
+/// that runs command lines, here `system()`) beats an `awk` on `PATH`, and
+/// an extra writing into a pipe whose reader left ends with `SIGPIPE`'s
+/// status instead of killing the shell.
+#[cfg(unix)]
+#[test]
+fn extras_come_before_path_unless_no_extras() {
+	let dir = tempfile::tempdir().unwrap();
+	let awk = dir.path().join("awk");
+	omp_shell::testkit::program::write(&awk, "#!/bin/sh\necho path-awk\n", 0o755);
+	let path = format!("{}:/usr/bin:/bin", dir.path().display());
+	let script = "type -t awk; awk 'BEGIN { system(\"echo ran\") }'; yes | /usr/bin/head -n 1; \
+	              echo \"${PIPESTATUS[*]}\"";
+	let run = |own: &[&str]| {
+		let out = output(
+			command(obash_support::obash_path())
+				.env("PATH", &path)
+				.args(own)
+				.args(["-c", script]),
+		);
+		assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+		String::from_utf8(out.stdout).unwrap()
+	};
+	assert_eq!(run(&[]), "builtin\nran\ny\n141 0\n");
+	assert_eq!(run(&["--no-extras"]), "file\npath-awk\ny\n141 0\n");
 }
 
 /// A stale lock that cannot be unlinked must report its error, not retry

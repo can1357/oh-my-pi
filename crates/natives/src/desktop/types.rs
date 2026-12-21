@@ -45,6 +45,21 @@ pub struct DesktopWindow {
 
 #[napi(object)]
 pub struct DesktopCapture {
+	/// Opaque session-local ID of a usable, target-bound full observation. Zooms
+	/// inherit the full frame's ID.
+	pub observation_id:    Option<String>,
+	/// Process-relative monotonic milliseconds at native acquisition, not
+	/// encoding or delivery.
+	pub acquired_ms:       f64,
+	/// `buffer` for a native sample timestamp; `read` for completion of a
+	/// synchronous acquisition.
+	pub timestamp_kind:    String,
+	/// Verified post-acquisition window descriptor; never copied from a
+	/// caller-supplied identity.
+	pub observation_owner: Option<super::DesktopObservationOwner>,
+	/// Whether a window capture isolated its source rather than cropping a
+	/// shared display.
+	pub window_isolated:   Option<bool>,
 	pub data:              Uint8Array,
 	pub width:             u32,
 	pub height:            u32,
@@ -67,6 +82,10 @@ pub struct DesktopCapture {
 	/// a display capture shows the lock screen and a window capture its last
 	/// frame. Windows also detects disconnected sessions and secure desktops.
 	pub screen_locked:     bool,
+	/// The target window appeared fully covered around this frame, and its app
+	/// can stop drawing while covered (Chromium on Windows), so the frame may
+	/// be stale.
+	pub covered:           bool,
 }
 
 #[napi(object)]
@@ -100,7 +119,9 @@ pub struct DesktopCapabilities {
 	pub capture_permission: String,
 	pub input_permission: String,
 	pub ax_permission: String,
-	pub display_count: u32,
+	/// Displays capture and coordinate input can use; absent while the backend
+	/// cannot tell yet: Wayland learns its monitor from the first capture.
+	pub display_count: Option<u32>,
 	/// The session is locked, or on Windows disconnected or on a secure
 	/// desktop. Linux reports `false`.
 	pub screen_locked: bool,
@@ -129,7 +150,7 @@ impl DesktopCapabilities {
 			capture_permission: "unavailable".to_string(),
 			input_permission: "unavailable".to_string(),
 			ax_permission: "unavailable".to_string(),
-			display_count: 0,
+			display_count: Some(0),
 			screen_locked: false,
 			display_asleep: false,
 		}
@@ -169,6 +190,9 @@ pub struct DesktopSessionOptions {
 	/// The registry id of the agent this session acts for, named to other
 	/// sessions that wait for its input/focus control.
 	pub agent_id:        Option<String>,
+	/// Show the animated agent cursor where this session's pointer input
+	/// lands (default true; `false` turns it off).
+	pub agent_cursor:    Option<bool>,
 }
 
 #[napi(object)]
@@ -233,9 +257,10 @@ pub struct HoldOptions {
 
 /// Where focus ended after a takeover input call.
 ///
-/// Input calls resolve to it on macOS and Windows when they took over, as
-/// the window server reports it; other backends and background delivery
-/// resolve to `null`.
+/// Input calls resolve to it on macOS, Windows and X11 when they took over, as
+/// the window server (on X11, the window manager's active window) reports it;
+/// an X11 window manager that names no active window, other backends and
+/// background delivery resolve to `null`.
 #[napi(object)]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct DesktopFocusReturn {
@@ -287,6 +312,11 @@ pub struct DesktopDragResult {
 	/// Where focus ended when the drag ran in takeover; see
 	/// [`DesktopFocusReturn`].
 	pub focus_return: Option<DesktopFocusReturn>,
+	/// What the drag found about its outcome that it does not show by itself:
+	/// on macOS, the value a web slider with no thumb position reads after the
+	/// drag or after a press on its track at the path's end, and the
+	/// straight-line value under the path's end when the two differ.
+	pub note:         Option<String>,
 }
 
 /// What a typing call did.
@@ -347,6 +377,10 @@ pub struct AxSnapshot {
 	pub text:       String,
 	pub node_count: u32,
 	pub truncated:  bool,
+	/// The window appeared fully covered around the read, and its app can stop
+	/// updating its tree while covered (Chromium on Windows), so the tree may
+	/// be stale.
+	pub covered:    bool,
 }
 
 #[napi(object)]
@@ -364,6 +398,29 @@ pub struct AxQuery {
 	pub title: Option<String>,
 	pub value: Option<String>,
 	pub limit: Option<u32>,
+}
+
+/// What `axFind` matched, and how much of the window the search read: an
+/// empty or short `nodes` proves absence only when `complete`.
+#[napi(object)]
+#[derive(Debug, Clone)]
+pub struct AxFindResult {
+	/// Matching elements in tree order, at most the query's `limit`.
+	pub nodes:     Vec<AxNode>,
+	/// Every element under the window was read with every property: no
+	/// budget stopped the walk, no element kept children unread and none
+	/// failed to read. Elements the app destroyed mid-walk are absent, not
+	/// unread. Stopping at `limit` matches does not clear it.
+	pub complete:  bool,
+	/// Elements read.
+	pub visited:   u32,
+	/// The node or depth budget stopped the walk, or an element had more
+	/// children than were read.
+	pub truncated: bool,
+	/// Elements known to be unread: children left under oversized elements
+	/// plus elements that failed to read. A budget stop leaves an uncounted
+	/// remainder besides.
+	pub unread:    u32,
 }
 
 /// Where `axSelectText` looks for its text and what it selects there.

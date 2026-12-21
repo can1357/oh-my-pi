@@ -1,5 +1,5 @@
-//! `timeout`, `nohup` and `kill` through a [`Session`]: the engine, pi's
-//! host and the tools' drive loop, with real processes.
+//! `time`, `timeout`, `nohup`, `setsid` and `kill` through a [`Session`]: the
+//! engine, pi's host and the tools' drive loop, with real processes.
 
 #![cfg(unix)]
 
@@ -18,6 +18,8 @@ use crate::session::{RunOptions, RunStdio, Session, SessionConfig};
 fn session() -> Session {
 	let env = std::env::vars_os()
 		.filter(|(name, _)| name != "PI_DISABLE_NOHUP_BUILTIN")
+		.filter(|(name, _)| name != "PI_DISABLE_SETSID_BUILTIN")
+		.filter(|(name, _)| name != "PI_DISABLE_TIMEOUT_BUILTIN")
 		.map(|(k, v)| (BString::from(k.as_bytes()), BString::from(v.as_bytes())))
 		.collect();
 	let cwd = std::env::current_dir().unwrap();
@@ -27,6 +29,7 @@ fn session() -> Session {
 		fs: Box::new(crate::sys::StdFs::default()),
 		vfs: None,
 		runtime: tokio::runtime::Handle::current(),
+		extras: None,
 		output_decoding: None,
 	})
 	.unwrap()
@@ -70,9 +73,9 @@ async fn run(s: &mut Session, command: &str) -> Ran {
 	run_with(s, command, CancellationToken::new()).await
 }
 
+/// Whether `pid` runs: a zombie, killed but not reaped yet, does not.
 fn alive(pid: i32) -> bool {
-	// SAFETY: signal 0 only probes existence.
-	unsafe { libc::kill(pid, 0) == 0 }
+	crate::sys::proc::info(pid).is_some_and(|p| p.state != crate::sys::proc::ProcState::Zombie)
 }
 
 /// Waits (bounded) for `pid` to be gone; whether it is.
@@ -174,6 +177,76 @@ async fn kill_after_ends_a_command_that_ignores_the_signal() {
 	assert!(gone(pid, Duration::from_millis(500)).await, "sleep {pid} survived -k");
 }
 
+/// After the signal, `timeout` waits for a command whose handler takes its
+/// time, as GNU's does: no `KILL` without `-k`, in the foreground or not.
+#[tokio::test(flavor = "multi_thread")]
+async fn timeout_waits_for_the_signal_handler() {
+	let mut s = session();
+	let dir = tempfile::tempdir().unwrap();
+	for (i, suffix) in ["", " & wait"].into_iter().enumerate() {
+		let file = dir.path().join(format!("done{i}"));
+		let command = format!(
+			"timeout 0.2 /bin/sh -c 'trap \"sleep 1.5; echo done > {}; exit 0\" TERM; sleep 30 & \
+			 wait'{suffix}",
+			file.display()
+		);
+		let r = run(&mut s, &command).await;
+		let status = if suffix.is_empty() { 124 } else { 0 };
+		assert_eq!(r.status, status, "{command}: {}", r.stderr);
+		assert!(r.elapsed >= Duration::from_millis(1600), "{command}: took {:?}", r.elapsed);
+		assert_eq!(std::fs::read_to_string(&file).unwrap_or_default(), "done\n", "{command}");
+	}
+}
+
+/// What the command leaves running dies when it ends, unlike under GNU's
+/// `timeout`: a background program of an external that exited, one the
+/// command still runs itself, and one an inner tool's command left.
+#[tokio::test(flavor = "multi_thread")]
+async fn timeout_kills_what_its_command_leaves_running() {
+	let mut s = session();
+	let dir = tempfile::tempdir().unwrap();
+	for (i, command) in [
+		"timeout 5 /bin/sh -c '/bin/sleep 30 & echo $! > PIDFILE'",
+		"f(){ /bin/sleep 30 & echo $! > PIDFILE; }; timeout 5 f",
+		"timeout 5 env /bin/sh -c '/bin/sleep 30 & echo $! > PIDFILE'",
+	]
+	.into_iter()
+	.enumerate()
+	{
+		let file = dir.path().join(format!("pid{i}"));
+		let command = command.replace("PIDFILE", &file.display().to_string());
+		let r = run(&mut s, &command).await;
+		assert_eq!(r.status, 0, "{command}: {}", r.stderr);
+		let pid = pid_in(&file).await;
+		let _reap = Reap(pid);
+		assert!(gone(pid, Duration::from_secs(2)).await, "{command}: sleep {pid} survived");
+	}
+}
+
+/// `nohup`'s programs and, with `--foreground`, everything the command
+/// leaves outlive `timeout`.
+#[tokio::test(flavor = "multi_thread")]
+async fn timeout_spares_nohup_and_foreground_leftovers() {
+	let mut s = session();
+	let dir = tempfile::tempdir().unwrap();
+	for (i, command) in [
+		"timeout 5 sh -c 'nohup /bin/sleep 30 >/dev/null 2>&1 & echo $! > PIDFILE'",
+		"timeout --foreground 5 /bin/sh -c '/bin/sleep 30 & echo $! > PIDFILE'",
+	]
+	.into_iter()
+	.enumerate()
+	{
+		let file = dir.path().join(format!("pid{i}"));
+		let command = command.replace("PIDFILE", &file.display().to_string());
+		let r = run(&mut s, &command).await;
+		assert_eq!(r.status, 0, "{command}: {}", r.stderr);
+		let pid = pid_in(&file).await;
+		let _reap = Reap(pid);
+		tokio::time::sleep(Duration::from_millis(300)).await;
+		assert!(alive(pid), "{command}: sleep {pid} was killed");
+	}
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn timeout_usage_errors_exit_125() {
 	let mut s = session();
@@ -265,6 +338,51 @@ async fn nohup_operand_survives_cancel_and_teardown() {
 	assert!(alive(pid), "the nohup operand died with the session");
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn setsid_reports_its_command_status() {
+	let mut s = session();
+	assert_eq!(run(&mut s, "setsid false").await.status, 1);
+	assert_eq!(run(&mut s, "setsid -w sh -c 'exit 7'").await.status, 7);
+	let r = run(&mut s, "setsid").await;
+	assert_eq!(r.status, 1);
+	assert!(r.stderr.starts_with("setsid: no command specified\n"), "{}", r.stderr);
+	let r = run(&mut s, "setsid -c true").await;
+	assert_eq!(r.status, 1, "{}", r.stderr);
+	let r = run(&mut s, "setsid -- echo -f").await;
+	assert_eq!(r.stdout, "-f\n");
+}
+
+/// `setsid -f` answers 0 at once, and its program outlives the cancel of the
+/// run that started it and the session itself.
+#[tokio::test(flavor = "multi_thread")]
+async fn setsid_fork_returns_at_once_and_survives_cancel_and_teardown() {
+	let mut s = session();
+	let dir = tempfile::tempdir().unwrap();
+	let file = dir.path().join("pid");
+	let cancel = CancellationToken::new();
+	// The program writes its pid only after `setsid` answered and `echo` ran.
+	let command = format!(
+		"setsid -f sh -c 'sleep 0.2; echo $$ > {}; exec sleep 30' >/dev/null 2>&1; echo st=$?; \
+		 sleep 30",
+		file.display()
+	);
+	let trigger = cancel.clone();
+	let probe = async {
+		let pid = pid_in(&file).await;
+		trigger.cancel();
+		pid
+	};
+	let (r, pid) = tokio::join!(run_with(&mut s, &command, cancel), probe);
+	let _reap = Reap(pid);
+	assert_eq!(r.stdout, "st=0\n", "setsid -f waited for its program");
+	assert_ne!(r.status, 0, "the run was cancelled");
+	tokio::time::sleep(Duration::from_millis(1500)).await;
+	assert!(alive(pid), "the setsid -f program died with the cancel");
+	drop(s);
+	tokio::time::sleep(Duration::from_millis(1500)).await;
+	assert!(alive(pid), "the setsid -f program died with the session");
+}
+
 /// Kills a process when dropped (a test's cleanup, even when it fails).
 struct Reap(i32);
 
@@ -283,6 +401,51 @@ async fn kill_of_a_job_spec_ends_the_job() {
 	let r = run(&mut s, "sleep 30 & kill %1; wait %1; echo st=$?").await;
 	assert_eq!(r.stdout, "st=143\n", "{}", r.stderr);
 	assert!(r.elapsed < Duration::from_secs(5), "took {:?}", r.elapsed);
+}
+
+/// The peak resident set size of `dd` reading one 64 MiB block, as `time
+/// -l` reports it after `command` on the pipe.
+async fn dd_rss(s: &mut Session, command: &str) -> u64 {
+	let probe = format!("{command} 2>&1 | awk '/maximum resident set size/ {{ print $1 }}'");
+	let r = run(s, &probe).await;
+	assert_eq!(r.status, 0, "{command}: {}", r.stderr);
+	r.stdout
+		.trim()
+		.parse()
+		.unwrap_or_else(|_| panic!("{command}: {:?}", r.stdout))
+}
+
+/// `time -l` is the utility, not the keyword timing a command named `-l`:
+/// it reports the program's own peak memory, on its stderr, so a pipe
+/// reads it; a program run inside a nested shell's pipeline counts too.
+/// The peak is the program's, not this process's (Linux exec keeps the
+/// spawner's high-water mark).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn time_reports_a_programs_peak_memory() {
+	let mut s = session();
+	let dd = "/bin/dd if=/dev/zero of=/dev/null bs=67108864 count=1";
+	for command in [format!("time -l {dd}"), format!("time -l sh -c '{dd} 2>/dev/null | cat; true'")]
+	{
+		let rss = dd_rss(&mut s, &command).await;
+		assert!((64 << 20..1 << 30).contains(&rss), "{command}: {rss}");
+	}
+}
+
+/// The report follows the command's output; `time` exits with its status.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn time_reports_after_the_command_with_its_status() {
+	let mut s = session();
+	let r = run(&mut s, "time -v sh -c 'echo out; exit 3'").await;
+	assert_eq!((r.status, r.stdout.as_str()), (3, "out\n"));
+	assert!(
+		r.stderr.starts_with(
+			"Command exited with non-zero status 3\n\tCommand being timed: \"sh -c echo out; exit \
+			 3\"\n"
+		),
+		"{}",
+		r.stderr
+	);
+	assert!(r.stderr.ends_with("\tExit status: 3\n"), "{}", r.stderr);
 }
 
 /// pi's `kill_builtin_refuses_*`: no signal reaches pi's own process group or

@@ -9,7 +9,7 @@
  * - any other labels → {@link ChoiceQuestion} over them; `{}` when the caller
  *   supplies every label (table rows, labels shared with another question)
  *
- * Instructions may be Handlebars templates; {@link renderQuestion} fills them.
+ * Instructions may be templates; {@link renderQuestion} fills them.
  *
  * @example
  * ```ts ignore
@@ -20,7 +20,14 @@
  * ```
  */
 import { prompt } from "@oh-my-pi/pi-utils";
-import type { ChoiceQuestion, NoulQuestion, Question, Questions, ScoreQuestion } from "./types";
+import {
+	type ChoiceQuestion,
+	idMap,
+	type NoulQuestion,
+	type Question,
+	type Questions,
+	type ScoreQuestion,
+} from "./types";
 
 /** One question as a JSON question file writes it; {@link QuestionFor} gives its kind. */
 export interface QuestionSpec {
@@ -54,12 +61,12 @@ export type QuestionsFor<F extends QuestionFile> = { [K in keyof F]: QuestionFor
  */
 export function judgeQuestions<F extends QuestionFile>(file: F): QuestionsFor<F>;
 export function judgeQuestions(file: QuestionFile): Questions {
-	const questions: Questions = {};
+	const questions: Questions = idMap();
 	for (const id in file) questions[id] = toQuestion(id, file[id]);
 	return questions;
 }
 
-/** `question` with its instructions rendered as a Handlebars template over `context`. */
+/** `question` with its instructions rendered as a template over `context`. */
 export function renderQuestion<Q extends Question>(question: Q, context: prompt.TemplateContext): Q {
 	return { ...question, instructions: prompt.render(question.instructions, context) };
 }

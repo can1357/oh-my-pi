@@ -10,7 +10,7 @@ use std::{
 	rc::Rc,
 	sync::{
 		Arc, LazyLock, Weak,
-		atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
+		atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering},
 	},
 	thread,
 	time::{Duration, Instant},
@@ -33,17 +33,17 @@ mod macos;
 mod windows;
 #[cfg(target_os = "macos")]
 pub(crate) use macos::{
-	MONITORED_TYPES, POINTER_PRESS_TYPES, SYNTHETIC_EVENT_TAG, add_live_tap, invalidate_live_tap,
-	is_pointer_press, monitor_seen, uptime_ns,
+	FUNCTION_KEYS, MONITORED_TYPES, POINTER_PRESS_TYPES, SYNTHETIC_EVENT_TAG, add_live_tap,
+	invalidate_live_tap, is_pointer_press, monitor_seen, uptime_ns,
 };
 
 /// Time left before the run's deadline for a refusal to reach the caller.
 pub(crate) const DEADLINE_MARGIN: Duration = Duration::from_millis(250);
 
 /// How long the user leaves the keyboard and pointer alone before a takeover
-/// brings its target in front of them (X11 and macOS), and leaves an app alone
-/// before a read of it shows what they left there (macOS).
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+/// brings its target in front of them (X11, macOS and Windows), and leaves an
+/// app alone before a read of it shows what they left there (macOS).
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub(crate) const USER_QUIET: Duration = Duration::from_secs(5);
 
 /// The refusal of a takeover whose user was still active shortly before the
@@ -60,6 +60,8 @@ pub(crate) fn still_active_refusal(idle: Duration) -> DesktopError {
 #[derive(Default)]
 struct CancellationState {
 	generation:   AtomicU64,
+	/// Counts [`CancellationSource::cancel`]s only, for [`PresentationLease`].
+	cancels:      AtomicU64,
 	state:        Mutex<Option<Arc<ControlLease>>>,
 	wake:         Condvar,
 	/// Takeover input stopped by the user's physical Escape. Host cancels,
@@ -80,6 +82,25 @@ struct CancellationState {
 #[derive(Clone, Default)]
 pub(crate) struct CancellationSource(Arc<CancellationState>);
 
+/// What a visible annotation presentation answers to: the session's
+/// [`CancellationSource::cancel`]s (an interrupt, revocation or close). A run's
+/// retirement, a control release (also how a failing run ends) and the run
+/// deadline leave it up, so a direct `presentCanvas` call outlives its own run;
+/// the presentation's duration bounds it instead.
+pub(crate) struct PresentationLease {
+	source:  CancellationSource,
+	cancels: u64,
+}
+
+impl PresentationLease {
+	/// # Errors
+	/// `Cancelled` once the session was cancelled after the lease was taken.
+	pub(crate) fn check(&self) -> CoreResult<()> {
+		(self.source.0.cancels.load(Ordering::Acquire) == self.cancels)
+			.ok_or_else(|| DesktopError::cancelled("annotation presentation cancelled"))
+	}
+}
+
 impl CancellationSource {
 	/// A source acting for `agent`, whose physical-Escape stops count into
 	/// `stops`.
@@ -96,6 +117,7 @@ impl CancellationSource {
 			source:     self.clone(),
 			generation: self.0.generation.load(Ordering::Acquire),
 			reply_by:   None,
+			dispatch:   None,
 		}
 	}
 
@@ -103,23 +125,27 @@ impl CancellationSource {
 	/// lease.
 	pub(crate) fn retire(&self) {
 		let _state = self.0.state.lock();
+		self.next_generation();
+	}
+
+	/// Aborts current/queued work, revokes any explicit task ownership and
+	/// ends a visible annotation presentation.
+	pub(crate) fn cancel(&self) {
+		let lease = {
+			let mut state = self.0.state.lock();
+			self.0.cancels.fetch_add(1, Ordering::AcqRel);
+			self.next_generation();
+			state.take()
+		};
+		drop(lease);
+	}
+
+	/// Starts a new operation generation; the caller holds the state lock.
+	fn next_generation(&self) {
 		self.0.generation.fetch_add(1, Ordering::AcqRel);
 		self.0.wake.notify_all();
 		#[cfg(target_os = "linux")]
 		self.0.async_wake.notify_waiters();
-	}
-
-	/// Aborts current/queued work and revokes any explicit task ownership.
-	pub(crate) fn cancel(&self) {
-		let lease = {
-			let mut state = self.0.state.lock();
-			self.0.generation.fetch_add(1, Ordering::AcqRel);
-			self.0.wake.notify_all();
-			#[cfg(target_os = "linux")]
-			self.0.async_wake.notify_waiters();
-			state.take()
-		};
-		drop(lease);
 	}
 
 	pub(crate) fn acquire_control(&self, token: &OperationToken) -> CoreResult<()> {
@@ -136,8 +162,15 @@ impl CancellationSource {
 
 	pub(crate) fn release_control(&self) {
 		// A release is also a generation boundary: queued work authorized by the
-		// relinquished grant must never execute under a later acquisition.
-		self.cancel();
+		// relinquished grant must never execute under a later acquisition. It
+		// surrenders input authority only, so a presentation, which needs none,
+		// stays up.
+		let lease = {
+			let mut state = self.0.state.lock();
+			self.next_generation();
+			state.take()
+		};
+		drop(lease);
 	}
 
 	pub(crate) fn control_active(&self) -> bool {
@@ -177,15 +210,81 @@ impl EmergencyStop {
 	}
 }
 
+const DISPATCH_IDLE: u8 = 0;
+const DISPATCH_SENT: u8 = 1;
+const DISPATCH_ABANDONED: u8 = 2;
+
+#[derive(Clone)]
+pub(crate) struct DispatchFence(Arc<AtomicU8>);
+
+impl DispatchFence {
+	/// Closes an idle fence; true means expiry cannot suppress the action.
+	pub(crate) fn abandon_reply(&self) -> bool {
+		self.0.compare_exchange(
+			DISPATCH_IDLE,
+			DISPATCH_ABANDONED,
+			Ordering::AcqRel,
+			Ordering::Acquire,
+		) == Err(DISPATCH_SENT)
+	}
+}
+
+/// The `Timeout` of a fenced request whose caller stopped waiting before it
+/// dispatched: both sides of the fence report this one outcome.
+pub(crate) fn abandoned_before_dispatch() -> DesktopError {
+	DesktopError::timeout(
+		"desktop caller stopped waiting before dispatch; nothing was sent and nothing will be",
+	)
+}
+
 #[derive(Clone)]
 pub(crate) struct OperationToken {
 	source:     CancellationSource,
 	generation: u64,
 	/// When the caller stops waiting for this request's reply.
 	reply_by:   Option<Instant>,
+	dispatch:   Option<DispatchFence>,
 }
 
 impl OperationToken {
+	pub(crate) fn task_granted(&self) -> bool {
+		self.source.control_active() && self.check().is_ok()
+	}
+
+	/// Pin the same granted lease through cleanup and detect revocation or
+	/// replacement.
+	pub(crate) fn retain_task_control(
+		&self,
+	) -> CoreResult<impl Fn() -> bool + Send + 'static + use<>> {
+		let state = self.source.0.state.lock();
+		self.check()?;
+		let lease = state.clone().ok_or_else(|| {
+			DesktopError::permission_denied("window gesture requires host-approved task control")
+		})?;
+		let source = self.source.clone();
+		Ok(move || {
+			source
+				.0
+				.state
+				.lock()
+				.as_ref()
+				.is_some_and(|active| Arc::ptr_eq(active, &lease))
+		})
+	}
+
+	/// The lease a presentation shown by this still-current operation keeps.
+	///
+	/// # Errors
+	/// `Cancelled` when this operation's generation already ended.
+	pub(crate) fn for_presentation(&self) -> CoreResult<PresentationLease> {
+		let _state = self.source.0.state.lock();
+		self.check()?;
+		Ok(PresentationLease {
+			source:  self.source.clone(),
+			cancels: self.source.0.cancels.load(Ordering::Acquire),
+		})
+	}
+
 	/// When this operation must have answered: the run's end or the caller's
 	/// reply timeout, whichever comes first.
 	pub(crate) fn deadline(&self) -> Option<Instant> {
@@ -199,6 +298,27 @@ impl OperationToken {
 	/// This token for a request whose caller waits for its reply until `at`.
 	pub(crate) fn replying_by(self, at: Instant) -> Self {
 		Self { reply_by: Some(at), ..self }
+	}
+
+	/// Arms only requests whose mutation route participates in dispatch fencing.
+	pub(crate) fn fence_dispatch(&mut self) {
+		self.dispatch = Some(DispatchFence(Arc::new(AtomicU8::new(DISPATCH_IDLE))));
+	}
+
+	pub(crate) fn dispatch_fence(&self) -> Option<DispatchFence> {
+		self.dispatch.clone()
+	}
+
+	/// When the caller stops waiting for a fenced reply: early enough before the
+	/// run's end to leave its result a reserve for reaching JS before the run's
+	/// abort, which it does not guarantee.
+	pub(crate) fn reply_wait_deadline(&self, reply_by: Instant) -> Instant {
+		if self.dispatch.is_none() {
+			return reply_by;
+		}
+		self.source.0.deadline.lock().map_or(reply_by, |run_by| {
+			reply_by.min(run_by.checked_sub(DEADLINE_MARGIN / 2).unwrap_or(run_by))
+		})
 	}
 
 	pub(crate) fn enter(&self) -> OperationScope {
@@ -246,6 +366,7 @@ thread_local! {
 	static CLEANUP: Cell<bool> = const { Cell::new(false) };
 	static FOCUS_RETURN: Cell<Option<DesktopFocusReturn>> = const { Cell::new(None) };
 	static TEXT_UNCONFIRMED: RefCell<Option<String>> = const { RefCell::new(None) };
+	static DRAG_NOTE: RefCell<Option<String>> = const { RefCell::new(None) };
 	/// Whether an operation on this thread holds the input lease ([`InputLease`]).
 	static INPUT_HELD: Cell<bool> = const { Cell::new(false) };
 }
@@ -258,7 +379,7 @@ pub(crate) fn input_held() -> bool {
 }
 
 /// Records where the current operation's takeover left focus.
-#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 pub(crate) fn report_focus_return(report: DesktopFocusReturn) {
 	FOCUS_RETURN.set(Some(report));
 }
@@ -280,6 +401,20 @@ pub(crate) fn report_text_unconfirmed(reason: String) {
 /// thread, leaving none for the next.
 pub(crate) fn take_text_unconfirmed() -> Option<String> {
 	TEXT_UNCONFIRMED.take()
+}
+
+/// Records what the current drag found about its outcome that the caller
+/// should read: a value it was left at or set to that the drag alone does not
+/// show.
+#[cfg(target_os = "macos")]
+pub(crate) fn report_drag_note(note: String) {
+	DRAG_NOTE.set(Some(note));
+}
+
+/// Takes the drag note of the operation running on this thread, leaving none
+/// for the next.
+pub(crate) fn take_drag_note() -> Option<String> {
+	DRAG_NOTE.take()
 }
 
 pub(crate) struct OperationScope {
@@ -331,6 +466,45 @@ pub(crate) fn check() -> CoreResult<()> {
 		return Ok(());
 	}
 	CURRENT.with_borrow(|token| token.as_ref().map_or(Ok(()), OperationToken::check))
+}
+
+/// Crosses the boundary after which reply expiry cannot suppress a mutation.
+pub(crate) fn dispatching() -> CoreResult<()> {
+	CURRENT.with_borrow(|token| {
+		let Some(dispatch) = token.as_ref().and_then(|token| token.dispatch.as_ref()) else {
+			return Ok(());
+		};
+		match dispatch.0.compare_exchange(
+			DISPATCH_IDLE,
+			DISPATCH_SENT,
+			Ordering::AcqRel,
+			Ordering::Acquire,
+		) {
+			Ok(_) | Err(DISPATCH_SENT) => Ok(()),
+			Err(_) => Err(abandoned_before_dispatch()),
+		}
+	})
+}
+
+/// Time the current operation has left before it must answer, less
+/// [`DEADLINE_MARGIN`] for the reply; `None` when it has no deadline.
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+pub(crate) fn time_left() -> Option<Duration> {
+	CURRENT
+		.with_borrow(|token| token.as_ref().and_then(OperationToken::deadline))
+		.map(|deadline| {
+			deadline
+				.saturating_duration_since(Instant::now())
+				.saturating_sub(DEADLINE_MARGIN)
+		})
+}
+
+/// The operation's absolute cutoff, leaving time for its reply.
+#[cfg(target_os = "windows")]
+pub(crate) fn reply_deadline() -> Option<Instant> {
+	CURRENT
+		.with_borrow(|token| token.as_ref().and_then(OperationToken::deadline))
+		.and_then(|deadline| deadline.checked_sub(DEADLINE_MARGIN))
 }
 
 /// [`check`] for a step that would send new input from inside [`cleanup`],
@@ -1283,6 +1457,36 @@ pub(crate) fn alone(test: &str) -> bool {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn dispatch_fence_tracks_each_request_independently() {
+		dispatching().unwrap();
+		let source = CancellationSource::default();
+		let plain = source.token();
+		let _plain_scope = plain.enter();
+		dispatching().unwrap();
+		assert!(plain.dispatch_fence().is_none());
+		let mut outer = source.token().replying_by(Instant::now());
+		assert!(outer.dispatch_fence().is_none());
+		outer.fence_dispatch();
+		let _outer_scope = outer.enter();
+		dispatching().unwrap();
+		{
+			let mut inner = source.token();
+			inner.fence_dispatch();
+			let fence = inner.dispatch_fence().unwrap();
+			assert!(!fence.abandon_reply());
+			assert!(!fence.abandon_reply());
+			let _inner_scope = inner.enter();
+			assert_eq!(dispatching().unwrap_err().code, ErrorCode::Timeout);
+		}
+		dispatching().unwrap();
+		assert!(outer.dispatch_fence().unwrap().abandon_reply());
+		// A reply wait ending before the run's reserve is kept as is.
+		let reply_by = Instant::now();
+		source.set_deadline(Some(reply_by + Duration::from_secs(10)));
+		assert_eq!(outer.reply_wait_deadline(reply_by), reply_by);
+	}
 
 	/// Removes this process's private kernel lock (see `KernelLease::path`).
 	fn remove_test_lock() {

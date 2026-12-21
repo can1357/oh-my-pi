@@ -1,6 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import { wrapInbandToolStream } from "../src/dialect/owned-stream";
-import type { AssistantMessage, AssistantMessageEvent, ThinkingContent, ToolCall, Usage } from "../src/types";
+import type { AssistantMessage, AssistantMessageEvent, ThinkingContent, ToolCall } from "../src/types";
 import {
 	getStreamingPartialJson,
 	isCursorExecResolved,
@@ -8,6 +8,8 @@ import {
 	setStreamingPartialJson,
 } from "../src/utils/block-symbols";
 import { AssistantMessageEventStream } from "../src/utils/event-stream";
+
+import { assistant } from "./helpers/uai5";
 
 const TOOLS = [
 	{
@@ -21,34 +23,13 @@ const TOOLS = [
 	},
 ];
 
-function makeAssistant(content: AssistantMessage["content"]): AssistantMessage {
-	const usage: Usage = {
-		input: 0,
-		output: 0,
-		cacheRead: 0,
-		cacheWrite: 0,
-		totalTokens: 0,
-		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-	};
-	return {
-		role: "assistant",
-		content,
-		api: "mock",
-		provider: "mock",
-		model: "mock-model",
-		usage,
-		stopReason: "toolUse",
-		timestamp: 0,
-	};
-}
-
 // Drive an inner provider stream the way openai-completions does: a single
 // growing `output` message whose `content` each event's `partial` points at.
 function drive(
 	build: (push: (event: AssistantMessageEvent) => void, out: AssistantMessage) => void,
 ): AssistantMessageEventStream {
 	const inner = new AssistantMessageEventStream();
-	const out = makeAssistant([]);
+	const out = assistant([], { stopReason: "toolUse" });
 	inner.push({ type: "start", partial: out });
 	build(event => inner.push(event), out);
 	inner.push({ type: "done", reason: out.stopReason === "length" ? "length" : "toolUse", message: out });
@@ -76,16 +57,9 @@ function geminiNativeOnly(): AssistantMessageEventStream {
 	});
 }
 
-function controlledNativeToolArgGrowth(): {
-	stream: AssistantMessageEventStream;
-	pushStart: () => void;
-	pushFirstDelta: () => void;
-	pushSecondDelta: () => void;
-	pushEnd: () => void;
-	finish: () => void;
-} {
+function controlledNativeToolArgGrowth() {
 	const stream = new AssistantMessageEventStream();
-	const out = makeAssistant([]);
+	const out = assistant([], { stopReason: "toolUse" });
 	const block: ToolCall = { type: "toolCall", id: "tool_todo_streaming", name: "todo", arguments: {} };
 	stream.push({ type: "start", partial: out });
 
@@ -155,26 +129,16 @@ function inbandPlusNative(): AssistantMessageEventStream {
 	});
 }
 
-function cloneArgs(args: Record<string, unknown>): Record<string, unknown> {
-	return JSON.parse(JSON.stringify(args)) as Record<string, unknown>;
+function callState(call: ToolCall) {
+	return {
+		id: call.id,
+		name: call.name,
+		arguments: structuredClone(call.arguments),
+		partialJson: getStreamingPartialJson(call),
+	};
 }
 
-type ToolCallSnapshot = {
-	type: "toolcall_start" | "toolcall_delta" | "toolcall_end";
-	delta?: string;
-	id: string;
-	name: string;
-	arguments: Record<string, unknown>;
-	partialJson: string | undefined;
-	endToolCall?: {
-		id: string;
-		name: string;
-		arguments: Record<string, unknown>;
-		partialJson: string | undefined;
-	};
-};
-
-function snapshotToolCallEvent(event: AssistantMessageEvent): ToolCallSnapshot | undefined {
+function snapshotToolCallEvent(event: AssistantMessageEvent) {
 	if (event.type !== "toolcall_start" && event.type !== "toolcall_delta" && event.type !== "toolcall_end") {
 		return undefined;
 	}
@@ -183,24 +147,12 @@ function snapshotToolCallEvent(event: AssistantMessageEvent): ToolCallSnapshot |
 	return {
 		type: event.type,
 		...(event.type === "toolcall_delta" ? { delta: event.delta } : {}),
-		id: block.id,
-		name: block.name,
-		arguments: cloneArgs(block.arguments),
-		partialJson: getStreamingPartialJson(block),
-		...(event.type === "toolcall_end"
-			? {
-					endToolCall: {
-						id: event.toolCall.id,
-						name: event.toolCall.name,
-						arguments: cloneArgs(event.toolCall.arguments),
-						partialJson: getStreamingPartialJson(event.toolCall),
-					},
-				}
-			: {}),
+		...callState(block),
+		...(event.type === "toolcall_end" ? { endToolCall: callState(event.toolCall) } : {}),
 	};
 }
 
-async function nextToolCallSnapshot(iterator: AsyncIterator<AssistantMessageEvent>): Promise<ToolCallSnapshot> {
+async function nextToolCallSnapshot(iterator: AsyncIterator<AssistantMessageEvent>) {
 	for (;;) {
 		const next = await iterator.next();
 		if (next.done) throw new Error("stream ended before the next tool-call event");
@@ -221,69 +173,33 @@ describe("wrapInbandToolStream native tool-call passthrough", () => {
 		const stream = wrapInbandToolStream(controlled.stream, TOOLS, "gemini");
 		const iterator = stream[Symbol.asyncIterator]();
 
-		const startPromise = nextToolCallSnapshot(iterator);
-		controlled.pushStart();
-		const start = await startPromise;
-
-		const firstDeltaPromise = nextToolCallSnapshot(iterator);
-		controlled.pushFirstDelta();
-		const firstDelta = await firstDeltaPromise;
-
-		const secondDeltaPromise = nextToolCallSnapshot(iterator);
-		controlled.pushSecondDelta();
-		const secondDelta = await secondDeltaPromise;
-
-		const endPromise = nextToolCallSnapshot(iterator);
-		controlled.pushEnd();
-		const end = await endPromise;
-
+		const observed = [];
+		for (const emit of [
+			controlled.pushStart,
+			controlled.pushFirstDelta,
+			controlled.pushSecondDelta,
+			controlled.pushEnd,
+		]) {
+			const pending = nextToolCallSnapshot(iterator);
+			emit();
+			observed.push(await pending);
+		}
 		controlled.finish();
-		const message = await stream.result();
-
-		expect([start, firstDelta, secondDelta, end]).toEqual([
-			{
-				type: "toolcall_start",
-				id: "tool_todo_streaming",
-				name: "todo",
-				arguments: {},
-				partialJson: undefined,
-			},
-			{
-				type: "toolcall_delta",
-				delta: '{"ops":[',
-				id: "tool_todo_streaming",
-				name: "todo",
-				arguments: {},
-				partialJson: '{"ops":[',
-			},
-			{
-				type: "toolcall_delta",
-				delta: '{"op":"view"}]}',
-				id: "tool_todo_streaming",
-				name: "todo",
-				arguments: { ops: [{ op: "view" }] },
-				partialJson: '{"ops":[{"op":"view"}]}',
-			},
-			{
-				type: "toolcall_end",
-				id: "tool_todo_streaming",
-				name: "todo",
-				arguments: { ops: [{ op: "view" }] },
-				partialJson: '{"ops":[{"op":"view"}]}',
-				endToolCall: {
-					id: "tool_todo_streaming",
-					name: "todo",
-					arguments: { ops: [{ op: "view" }] },
-					partialJson: '{"ops":[{"op":"view"}]}',
-				},
-			},
+		const first = '{"ops":[';
+		const second = '{"op":"view"}]}';
+		const id = "tool_todo_streaming";
+		const initial = { id, name: "todo", arguments: {} };
+		const complete = { ...initial, arguments: { ops: [{ op: "view" }] }, partialJson: first + second };
+		expect(observed).toEqual([
+			{ ...initial, type: "toolcall_start", partialJson: undefined },
+			{ ...initial, type: "toolcall_delta", delta: first, partialJson: first },
+			{ ...complete, type: "toolcall_delta", delta: second },
+			{ ...complete, type: "toolcall_end", endToolCall: complete },
 		]);
-
-		const calls = message.content.filter((b): b is ToolCall => b.type === "toolCall");
-		expect(calls).toHaveLength(1);
-		expect(calls[0]!.id).toBe("tool_todo_streaming");
-		expect(calls[0]!.name).toBe("todo");
-		expect(calls[0]!.arguments).toEqual({ ops: [{ op: "view" }] });
+		const message = await stream.result();
+		expect(message.content.filter(block => block.type === "toolCall")).toEqual([
+			expect.objectContaining({ id, name: "todo", arguments: complete.arguments }),
+		]);
 	});
 
 	it("streams a provider-native tool call that arrives without in-band text", async () => {
@@ -327,20 +243,13 @@ describe("wrapInbandToolStream native tool-call passthrough", () => {
 		expect(isCursorExecResolved(calls[0])).toBe(true);
 	});
 
-	it("drops a nameless native ghost but keeps the real native call", async () => {
-		const { message } = await collect(wrapInbandToolStream(ghostThenRealNative(), TOOLS, "gemini"));
-		const calls = message.content.filter((b): b is ToolCall => b.type === "toolCall");
-		expect(calls).toHaveLength(1);
-		expect(calls[0]!.name).toBe("todo");
-		expect(calls[0]!.id).toBe("tool_todo_real");
-	});
-
-	it("emits exactly one call when the model uses both the in-band and native channels", async () => {
-		const { message } = await collect(wrapInbandToolStream(inbandPlusNative(), TOOLS, "gemini"));
-		const calls = message.content.filter((b): b is ToolCall => b.type === "toolCall");
-		// No double-dispatch, regardless of which channel won the lock.
-		expect(calls).toHaveLength(1);
-		expect(calls[0]!.name).toBe("todo");
-		expect(calls[0]!.arguments).toEqual({ ops: [{ op: "view" }] });
+	it.each([
+		["a nameless ghost", ghostThenRealNative, { id: "tool_todo_real" }],
+		["both in-band and native calls", inbandPlusNative, { arguments: { ops: [{ op: "view" }] } }],
+	] as const)("dispatches only one real call with %s", async (_label, makeStream, expected) => {
+		const { message } = await collect(wrapInbandToolStream(makeStream(), TOOLS, "gemini"));
+		expect(message.content.filter(block => block.type === "toolCall")).toEqual([
+			expect.objectContaining({ name: "todo", ...expected }),
+		]);
 	});
 });

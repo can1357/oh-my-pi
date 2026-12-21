@@ -50,6 +50,20 @@ use parking_lot::Mutex;
 #[cfg(windows)]
 pub(crate) use windows::{break_console_groups, has_console_groups};
 
+/// Whether spawns can track the file changes of their process tree
+/// (Linux `seccomp_unotify`).
+#[allow(clippy::missing_const_for_fn, reason = "probes the kernel at runtime on Linux")]
+pub fn has_seccomp_tracking() -> bool {
+	#[cfg(unix)]
+	{
+		imp::has_seccomp_tracking()
+	}
+	#[cfg(not(unix))]
+	{
+		false
+	}
+}
+
 #[cfg(unix)]
 use self::unix as imp;
 #[cfg(windows)]
@@ -58,6 +72,14 @@ use crate::{
 	bash::{ExtProc, SpawnSpec, StdioSpec},
 	sys::pump::{End, Feed, Pump, os},
 };
+
+/// Where a spawned tree reports writes its syscalls make.
+pub enum SpawnChanges {
+	/// The spawner owns the collector and flushes it when the child exits.
+	Child(omp_vfs::ChangeCollector),
+	/// The caller owns the collector and flushes it alongside other writers.
+	Shared(omp_vfs::ChangeCollector),
+}
 
 /// Tell the spawners that the process changed a signal's disposition.
 ///
@@ -89,17 +111,21 @@ pub struct SpawnConfig {
 	/// on Windows after any TERM (console control events are often ignored).
 	/// On Windows TERM hangs up an owned external's console, and the system
 	/// ends what still runs on it 5 s later, whatever a longer grace says.
-	pub grace:    Duration,
+	pub grace:       Duration,
 	/// Session layout of externals (Unix; on Windows, whether they get a
 	/// private console).
-	pub sessions: Sessions,
+	pub sessions:    Sessions,
 	/// Who observes the exits of externals (Linux).
-	pub exits:    Exits,
+	pub exits:       Exits,
 	/// The process umask, when the host knows it (Unix): `None` makes the
 	/// spawner read it itself, from `/proc/self/status` on Linux or via a
 	/// forked probe on other Unix systems. Externals asking for exactly this
 	/// mask take the `posix_spawn` path, which cannot set one.
-	pub umask:    Option<u32>,
+	pub umask:       Option<u32>,
+	/// Hand `python` spawns that lead a new session to an interpreter
+	/// started ahead of time, which skips its start-up (Unix; `unix/warm.rs`).
+	/// Agent hosts; a process shell keeps every external its own.
+	pub warm_python: bool,
 }
 
 impl SpawnConfig {
@@ -110,10 +136,11 @@ impl SpawnConfig {
 impl Default for SpawnConfig {
 	fn default() -> Self {
 		Self {
-			grace:    Self::DEFAULT_GRACE,
-			sessions: Sessions::default(),
-			exits:    Exits::default(),
-			umask:    None,
+			grace:       Self::DEFAULT_GRACE,
+			sessions:    Sessions::default(),
+			exits:       Exits::default(),
+			umask:       None,
+			warm_python: false,
 		}
 	}
 }
@@ -305,7 +332,67 @@ impl NativeSpawner {
 	/// non-UTF-8 on Windows). On Windows an extra fd reaches the child only
 	/// as the named pipe its `/dev/fd/N` argument becomes.
 	pub fn spawn(&self, spec: SpawnSpec<'_>) -> io::Result<Box<dyn ExtProc>> {
-		imp::spawn(&self.shared, spec)
+		self.spawn_tracked(spec, None)
+	}
+
+	/// [`Self::spawn`], reporting the files the process tree changes to
+	/// `changes` where seccomp tracking is available
+	/// ([`has_seccomp_tracking`]); `changes` says who flushes it.
+	///
+	/// # Errors
+	///
+	/// As [`Self::spawn`].
+	pub fn spawn_tracked(
+		&self,
+		spec: SpawnSpec<'_>,
+		changes: Option<SpawnChanges>,
+	) -> io::Result<Box<dyn ExtProc>> {
+		#[cfg(unix)]
+		{
+			imp::spawn(&self.shared, spec, false, changes)
+		}
+		#[cfg(windows)]
+		{
+			drop(changes);
+			imp::spawn(&self.shared, spec)
+		}
+	}
+
+	/// [`Self::spawn`] for a program whose resource usage is reported
+	/// (`time`). On Linux the program runs under a helper process, the
+	/// [`ExtProc`]'s process, so that its peak resident set size
+	/// ([`ExtProc::usage`]) is its own: a process exec'd straight from the
+	/// host keeps the host's peak as its own. The helper shares the
+	/// program's process group and exits as the program did; where it
+	/// cannot run, or the spawn signals the program's pid alone
+	/// ([`Sessions::Inherit`] outside job control), this is a plain spawn.
+	///
+	/// # Errors
+	///
+	/// As [`Self::spawn`].
+	pub fn spawn_measured(&self, spec: SpawnSpec<'_>) -> io::Result<Box<dyn ExtProc>> {
+		self.spawn_measured_tracked(spec, None)
+	}
+
+	/// [`Self::spawn_measured`] with [`Self::spawn_tracked`]'s tracking.
+	///
+	/// # Errors
+	///
+	/// As [`Self::spawn`].
+	pub fn spawn_measured_tracked(
+		&self,
+		spec: SpawnSpec<'_>,
+		changes: Option<SpawnChanges>,
+	) -> io::Result<Box<dyn ExtProc>> {
+		#[cfg(unix)]
+		{
+			imp::spawn(&self.shared, spec, true, changes)
+		}
+		#[cfg(windows)]
+		{
+			drop(changes);
+			imp::spawn(&self.shared, spec)
+		}
 	}
 
 	/// Processes still alive in the groups, sessions (Unix) or jobs
@@ -403,12 +490,17 @@ fn child_end(
 }
 
 /// A pipe between the child and engine object `end`; the child's end.
-fn pipe_end(end: End, child_reads: bool, pumps: &mut Vec<Pump>) -> io::Result<fs::File> {
+fn pipe_end(mut end: End, child_reads: bool, pumps: &mut Vec<Pump>) -> io::Result<fs::File> {
 	let (ours, theirs) = os::pipe(child_reads)?;
-	pumps.push(if child_reads {
-		Pump::In(end, ours)
-	} else {
-		Pump::Out(ours, end)
-	});
+	if child_reads {
+		pumps.push(Pump::In(end, ours));
+	} else if end.direction().1 {
+		pumps.push(Pump::Out(ours, end));
+	}
+	// Otherwise the engine side already refuses bytes (its reader is gone):
+	// dropping our read end gives the child `SIGPIPE` on its first write, as
+	// the real pipe would. A pump would take a short write into the OS pipe
+	// and let the child exit 0 before its relay failed, so `yes | xargs
+	// /bin/echo | head` never ended.
 	Ok(theirs)
 }

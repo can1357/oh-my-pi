@@ -24,6 +24,8 @@ import {
 	spillUrl,
 	spillUrlIds,
 } from "@oh-my-pi/pi-utils";
+import { patchInputDialect, patchInputPaths } from "@oh-my-pi/pi-utils/edit-input-paths";
+import { visitSloppyHistory } from "./sloppy-history";
 
 /**
  * Whether a custom entry marks its session as a Spotlight experiment session: pi's `spotlight:session` entry, which
@@ -54,6 +56,8 @@ export interface SpotlightOpenRead {
 	at?: number;
 	/** `original.url`: the session artifact holding the original text. */
 	url: string | null;
+	/** Opened by a reset fork's copied entry: the parent's read, whose needs this transcript never files. */
+	inherited?: true;
 }
 
 /** Spotlight state a tail parse needs from earlier bytes of the same transcript. */
@@ -341,7 +345,7 @@ export function argumentTokens(args: unknown): string[] {
 
 const URL_SCHEME = /^[a-z][\w+.-]*:\/\//i;
 /** Patch headers naming a changed file: `*** Edit File: PATH` (optionally ` all`), apply-patch headers too. */
-const EDIT_HEADER = /^\*\*\* (?:Edit|Update|Add|Delete) File: (.+?)(?: all)?\s*$|^\*\*\* Move to: (.+?)\s*$/gm;
+const EDIT_HEADER = /^\*\*\* (Edit|Update|Add|Delete) File: (.+?)(?: all)?\s*$|^\*\*\* Move to: (.+?)\s*$/gm;
 
 function unquotePath(value: string): string {
 	const trimmed = value.trim();
@@ -366,8 +370,8 @@ function filePaths(values: readonly unknown[]): string[] {
 
 /**
  * Files a call changes: an `edit`'s patch headers (or its `path`), a `write`'s `path`, an `ast_edit`'s `paths`
- * (globs kept as written), also when `ast_edit` runs through `write xd://ast_edit`. Null when the call is no file
- * edit (other tools, or a write to an internal URL such as `proc://…/kill`).
+ * (globs kept as written). Null when the call is no file edit (other tools, or a write to an internal URL such as
+ * `proc://…/kill`).
  */
 export function editedPaths(toolName: string, args: unknown): string[] | null {
 	if (!isRecord(args)) return null;
@@ -375,19 +379,22 @@ export function editedPaths(toolName: string, args: unknown): string[] | null {
 	if (toolName === "edit") {
 		const headers: unknown[] = [];
 		if (typeof args.input === "string") {
-			for (const match of args.input.matchAll(EDIT_HEADER)) headers.push(match[1] ?? match[2]);
+			if (patchInputDialect(args.input) === "sloppy") {
+				const files = new Set<string>();
+				for (const file of patchInputPaths(args.input, "sloppy")) if (!URL_SCHEME.test(file)) files.add(file);
+				return files.size > 0 ? [...files] : null;
+			}
+			let sloppy: boolean | undefined;
+			for (const match of args.input.matchAll(EDIT_HEADER)) {
+				sloppy ??= match[1] === "Edit";
+				// Update File and Move to headers are literal text inside raw sloppy bodies.
+				if (!sloppy || match[1] === "Edit") headers.push(match[2] ?? match[3]);
+			}
 		}
 		paths = filePaths(headers.length > 0 ? headers : [args.path]);
 	} else if (toolName === "ast_edit") {
 		paths = filePaths(Array.isArray(args.paths) ? args.paths : [args.path]);
 	} else if (toolName === "write") {
-		if (args.path === "xd://ast_edit" && typeof args.content === "string") {
-			try {
-				return editedPaths("ast_edit", JSON.parse(args.content));
-			} catch {
-				return null;
-			}
-		}
 		paths = filePaths([args.path]);
 	} else {
 		return null;
@@ -444,37 +451,65 @@ export function resolveReadPath(target: string, cwd: string | null): string {
 	return path.resolve(cwd, target);
 }
 
-/** One `*** Find` block of an `edit` input and the file its section edits (null: the call's `path`). */
+/** Old-side lines of a sloppy edit operation and the file it edits (null: the call's `path`). */
 export interface EditFindBlock {
 	file: string | null;
-	/** `*** Edit File: PATH all`: every occurrence is replaced. */
+	/** The operation replaces every occurrence. */
 	all: boolean;
 	lines: string[];
 }
 
-const EDIT_FILE_HEADER = /^\*\*\* (?:Edit|Update) File: (.+?)( all)?\s*$/;
-const PATCH_HEADER = /^\*\*\* [A-Z]/;
+const EDIT_FILE_HEADER = /^\*\*\* (Edit|Update) File: (.+?)( all)?\s*$/;
+// Insertion actions and retired transcript operations also end a raw Find anchor.
+const OTHER_ACTION =
+	/^\*\*\* (?:(?:Cut|(?:Insert|Paste) (?:Before|After))\s*$|(?:Delete|Cut|Replace|(?:Insert|Paste) (?:Before|After)) Block:)/;
 
-/** The `*** Find` blocks of an `edit` call's input, with the file each one's section edits. */
+/** Source lines matched by raw Find/action pairs or archived standalone diff hunks. */
 export function editFindBlocks(input: string): EditFindBlock[] {
 	const blocks: EditFindBlock[] = [];
+	if (patchInputDialect(input) === "sloppy") {
+		visitSloppyHistory(input, { find: (file, lines, all) => blocks.push({ file, lines, all }) });
+		return blocks;
+	}
 	let file: string | null = null;
-	let all = false;
-	let block: EditFindBlock | null = null;
-	for (const line of input.split("\n")) {
-		if (PATCH_HEADER.test(line)) {
-			block = null;
+	let fileAll = false;
+	let sloppy = false;
+	let find: EditFindBlock | undefined;
+	let hunk: EditFindBlock | undefined;
+	for (const line of input.split(/\r?\n/)) {
+		if (line.startsWith("*** ")) {
 			const header = EDIT_FILE_HEADER.exec(line);
-			if (header) {
-				file = unquotePath(header[1]);
-				all = header[2] !== undefined;
-			} else if (line.trimEnd() === "*** Find") {
-				block = { file, all, lines: [] };
-				blocks.push(block);
+			if (header && (!sloppy || header[1] === "Edit")) {
+				sloppy = header[1] === "Edit";
+				file = unquotePath(header[2]);
+				fileAll = header[3] !== undefined;
+				find = hunk = undefined;
+				continue;
 			}
-			continue;
+			const marker = line.trimEnd();
+			if (marker === "*** Find" || marker === "*** Find all") {
+				find = { file, all: fileAll || marker === "*** Find all", lines: [] };
+				blocks.push(find);
+				hunk = undefined;
+				continue;
+			}
+			if (marker === "*** Replace" || marker === "*** ReplaceN") {
+				if (find) {
+					find.all ||= marker === "*** ReplaceN";
+					find = undefined; // The following raw rows are writes, regardless of prefix.
+				} else {
+					hunk = { file, all: marker === "*** ReplaceN", lines: [] };
+					blocks.push(hunk);
+				}
+				continue;
+			}
+			if (OTHER_ACTION.test(marker) || (hunk && marker === "*** End Patch")) {
+				find = hunk = undefined;
+				continue;
+			}
 		}
-		block?.lines.push(line);
+		if (find) find.lines.push(line);
+		else if (hunk && (line.startsWith("-") || line.startsWith(" "))) hunk.lines.push(line.slice(1));
 	}
 	return blocks;
 }
@@ -500,7 +535,7 @@ function findLineMatches(line: string, find: string): boolean {
  * A Find line ending in `…` (or a lone `…` line) may skip original lines before the next Find line matches; blank
  * lines around the block are ignored.
  */
-export function locateFind(original: readonly string[], find: readonly string[]): [number, number][] {
+export function locateFind(original: readonly string[], find: readonly string[], all = false): [number, number][] {
 	let lo = 0;
 	let hi = find.length;
 	while (lo < hi && find[lo].trim() === "") lo++;
@@ -508,6 +543,15 @@ export function locateFind(original: readonly string[], find: readonly string[])
 	const block = find.slice(lo, hi);
 	while (block.length > 0 && block[0].trim() === GAP) block.shift();
 	if (block.length === 0) return [];
+	// An all-match replacement of a bare identifier can match within lines, but never inside a larger word.
+	const word = all && block.length === 1 ? block[0].trim() : "";
+	if (/^[\p{Alphabetic}_$][\p{Alphabetic}\p{Number}_$]*$/u.test(word)) {
+		const adjacent = "[\\p{Alphabetic}\\p{Number}_$]";
+		const token = new RegExp(`(?<!${adjacent})${word.replaceAll("$", "\\$")}(?!${adjacent})`, "u");
+		const spans: [number, number][] = [];
+		for (let i = 0; i < original.length; i++) if (token.test(original[i])) spans.push([i + 1, i + 1]);
+		return spans;
+	}
 	const spans: [number, number][] = [];
 	for (let first = 0; first < original.length; first++) {
 		if (!findLineMatches(original[first], block[0])) continue;
@@ -808,11 +852,12 @@ function joinedText(content: unknown): string {
 /**
  * Reduces one transcript's entries to {@link SpotlightParseRows}, carrying {@link SpotlightParserState} across tail
  * parses. With `record` false it only advances the state (a prefix scan that rebuilds the state of a cursor without
- * one).
+ * one). An entry visited as `inherited` (a reset fork's copy of its parent's entry) advances the state the same way
+ * but emits none of the rows keyed by the copied entry or its calls, which belong to the parent's transcript.
  *
  * Needed lines: once a shaped read's result lands (applied, held out or score-free: any read with
  * `details.spotlight.original`), later calls of the session, all from later requests, add to its needs: a `read` of the
- * same file with a line selection adds the selected lines; an `edit` of it adds the lines its `*** Find` blocks
+ * same file with a line selection adds the selected lines; an `edit` of it adds the lines its old-side blocks
  * locate in the original (read from the session's artifact directory in {@link finish}). Collecting stops at the
  * file's first edit (after recording its lines; any edit tool), a later whole-file read, or a later shaped read of
  * the file (after recording its selection), which starts collecting for itself.
@@ -823,6 +868,8 @@ export class SpotlightCollector {
 	readonly #sessionFile: string;
 	readonly #folder: string;
 	readonly #record: boolean;
+	/** The entry being visited is a reset fork's copy; see {@link visit}. */
+	#inherited = false;
 	/** Rows of this parse by call id, so a shape entry and its result details merge before the upsert. */
 	readonly #shapes = new Map<string, SpotlightShapeRow>();
 	/** Need rows of this parse by call id (the changes this parse makes; the upsert merges them). */
@@ -858,7 +905,7 @@ export class SpotlightCollector {
 			// A list read's original joins several windows: a Find block lies in its own window's lines.
 			const lines = original.slice(at, at + read.lines);
 			for (const block of blocks) {
-				const spans = locateFind(lines, block.lines);
+				const spans = locateFind(lines, block.lines, block.all);
 				// Without `all` the edit needs exactly one match; more is a Find this text cannot place.
 				const located = block.all ? spans : spans.length === 1 ? spans : [];
 				for (const [a, b] of located) row.edit.push([a + at, Math.min(b, read.lines) + at]);
@@ -866,6 +913,16 @@ export class SpotlightCollector {
 			row.edit = mergeRanges(row.edit);
 		}
 		this.#locates.length = 0;
+	}
+
+	/** Whether rows keyed by the visited entry or its calls are emitted. */
+	get #emits(): boolean {
+		return this.#record && !this.#inherited;
+	}
+
+	/** Whether this transcript files `read`'s need row: never for a read its parent opened. */
+	#owns(read: SpotlightOpenRead): boolean {
+		return this.#emits && read.inherited !== true;
 	}
 
 	#need(read: SpotlightOpenRead): SpotlightNeedRow {
@@ -889,7 +946,7 @@ export class SpotlightCollector {
 		const open = (this.state.open ?? []).filter(other => other !== read);
 		this.state.open = open;
 		// A list read collects until none of its windows does.
-		if (this.#record) this.#need(read).open = open.some(other => other.toolCallId === read.toolCallId);
+		if (this.#owns(read)) this.#need(read).open = open.some(other => other.toolCallId === read.toolCallId);
 	}
 
 	/**
@@ -914,9 +971,10 @@ export class SpotlightCollector {
 				lines: window.lines,
 				at: window.at,
 				url: original.url,
+				...(this.#inherited && { inherited: true as const }),
 			};
 			this.state.open = [...(this.state.open ?? []), read];
-			if (this.#record) this.#need(read);
+			if (this.#emits) this.#need(read);
 		}
 	}
 
@@ -934,7 +992,7 @@ export class SpotlightCollector {
 					this.#close(read);
 					continue;
 				}
-				if (!this.#record) continue;
+				if (!this.#owns(read)) continue;
 				// Positions in the whole original: the window's own, past the windows before it.
 				const at = read.at ?? 0;
 				const end = read.start + read.lines - 1;
@@ -966,7 +1024,7 @@ export class SpotlightCollector {
 		const fallback = typeof args.path === "string" ? args.path : null;
 		for (const read of open) {
 			if (!exact.has(read.file) && !globs.some(glob => glob.match(read.file))) continue;
-			if (this.#record) {
+			if (this.#owns(read)) {
 				const own = blocks.filter(block => {
 					const file = block.file ?? fallback;
 					return file !== null && resolveReadPath(file, this.state.cwd) === read.file;
@@ -977,7 +1035,16 @@ export class SpotlightCollector {
 		}
 	}
 
-	visit(entry: unknown): void {
+	visit(entry: unknown, inherited = false): void {
+		this.#inherited = inherited;
+		try {
+			this.#visit(entry);
+		} finally {
+			this.#inherited = false;
+		}
+	}
+
+	#visit(entry: unknown): void {
 		if (!isRecord(entry)) return;
 		const state = this.state;
 		switch (entry.type) {
@@ -1016,7 +1083,7 @@ export class SpotlightCollector {
 				cwd: this.state.cwd,
 				title: this.state.title,
 			});
-		} else if (entry.customType === "spotlight:shape" && this.state.experiment && this.#record) {
+		} else if (entry.customType === "spotlight:shape" && this.state.experiment && this.#emits) {
 			const row = shapeFromEntry(this.#sessionFile, entry.data, timestamp);
 			if (row) this.#addShape(row);
 		}
@@ -1029,7 +1096,7 @@ export class SpotlightCollector {
 			const details = message.details;
 			// Traces count only from the session's Spotlight marker on.
 			const traced = state.experiment && isRecord(details) && isRecord(details.spotlight);
-			if (!this.#record) {
+			if (!this.#emits) {
 				// A prefix scan only rebuilds the open reads.
 				if (traced) {
 					const row = shapeFromDetails(this.#sessionFile, message.toolCallId, details, "", 0);
@@ -1057,7 +1124,7 @@ export class SpotlightCollector {
 		}
 		if (message.role !== "assistant" || !state.experiment || typeof entry.id !== "string") return;
 		const timestamp = entryTime(message.timestamp, entry.timestamp);
-		if (this.#record) this.rows.requests.push({ sessionFile: this.#sessionFile, entryId: entry.id, timestamp });
+		if (this.#emits) this.rows.requests.push({ sessionFile: this.#sessionFile, entryId: entry.id, timestamp });
 		if (!Array.isArray(message.content)) return;
 		const blocks = message.content.filter(
 			(block): block is Record<string, unknown> =>
@@ -1070,7 +1137,7 @@ export class SpotlightCollector {
 			const seq = state.seq++;
 			const toolName = String(block.name).trim();
 			this.#noteCall(toolName, block.arguments);
-			if (!this.#record) continue;
+			if (!this.#emits) continue;
 			this.rows.calls.push({
 				sessionFile: this.#sessionFile,
 				toolCallId: String(block.id),

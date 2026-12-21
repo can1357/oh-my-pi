@@ -1,4 +1,4 @@
 Select a Kiro profile:
-{{#each profiles}}
-{{number}}. {{label}}
-{{/each}}
+{% for profile in profiles %}
+{{ profile.number }}. {{ profile.label }}
+{% endfor %}

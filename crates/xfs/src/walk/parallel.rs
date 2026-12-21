@@ -6,7 +6,9 @@
 //! lists a directory, visits its entries, queues all but the first
 //! subdirectory it finds and continues with that first subdirectory itself,
 //! awaiting only filesystem calls and, in a streaming walk, room in the
-//! bounded output channel. The walk is over once no job is queued or running.
+//! bounded output channel. The walk is over once no job is queued or running:
+//! the worker that finishes the last job closes the queue, which ends every
+//! other worker's wait.
 //!
 //! A [`Sink`] may also settle each directory's visited items on the worker
 //! that listed it, before they are sent ([`Sink::settle`]): a search reads
@@ -33,7 +35,7 @@ use std::{
 	},
 };
 
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 use tokio::{
 	sync::{Notify, mpsc},
 	task::AbortHandle,
@@ -69,7 +71,7 @@ pub(crate) trait Sink: Send + Sync + 'static {
 	/// One worker's state, kept across the directories it settles (buffers,
 	/// scanners).
 	type State: Send + 'static;
-	/// Kept entries are stored, so every entry path goes to the arena.
+	/// Kept entries are stored, their paths in the arena.
 	const COLLECTS: bool;
 	/// Batches carry the directory they were listed from, when the walk may
 	/// keep handles open, so consumers can open files relative to it.
@@ -216,6 +218,9 @@ pub(super) struct Shared {
 	/// panicked, the output channel closed, or the caller set the [`Stop`]
 	/// it kept a clone of.
 	halt:      Stop,
+	/// The [`Stop::scope`] the walk started under, read but never set: it
+	/// is shared with every other walk in that scope.
+	scoped:    Option<Stop>,
 	/// A visitor panicked.
 	panicked:  AtomicBool,
 	errors:    Mutex<Vec<DirError>>,
@@ -238,7 +243,7 @@ impl Shared {
 	}
 
 	fn halted(&self) -> bool {
-		self.halt.stopped()
+		self.halt.stopped() || self.scoped.as_ref().is_some_and(Stop::stopped)
 	}
 
 	fn halt(&self) {
@@ -411,7 +416,7 @@ struct Scratch<S> {
 	state:   S,
 	/// Absolute path scratch (cache keys, opens by path, [`Worker::abs`]).
 	abs:     PathBuf,
-	/// Volatile path of a visited entry that is not retained.
+	/// Path of the entry being visited; copied into `arena` once kept.
 	rel:     Vec<u8>,
 	/// Ignore-matching scratch.
 	ign:     Vec<u8>,
@@ -467,13 +472,15 @@ struct Ctx<K: Sink> {
 	/// Network mounts not descended into.
 	fences:    Fences,
 	retained:  Arc<AtomicUsize>,
-	/// Job queue; `None` tells a worker the walk is over.
-	jobs:      flume::Sender<Option<Job>>,
-	workers:   usize,
+	/// Job queue, taken and dropped (closing it) once the walk is over.
+	jobs:      RwLock<Option<flume::Sender<Job>>>,
 	/// Jobs queued or running; a job's continuation counts as part of it.
 	pending:   AtomicUsize,
+	/// The queue's receiving end, so a test can tell whether the queue closed.
+	#[cfg(test)]
+	queue:     flume::Receiver<Job>,
 	/// Scratch of workers that ended; every arena is in here or owned by a
-	/// running worker.
+	/// worker task, from its spawn on ([`Owned`]).
 	scratches: Mutex<Vec<Scratch<K::State>>>,
 	shared:    Arc<Shared>,
 	/// Output channel of a streaming walk.
@@ -490,20 +497,24 @@ impl<K: Sink> Drop for Ctx<K> {
 	}
 }
 
-/// A worker's [`Scratch`], handed back to the walk when the worker ends, also
-/// when a visitor panics (which halts the walk) or the task is aborted.
-struct Owned<'c, K: Sink> {
-	ctx:     &'c Ctx<K>,
+/// A worker's [`Scratch`], handed back to the walk when the worker's task
+/// ends: when the worker finishes, when a visitor panics (which halts the
+/// walk), and when the task is aborted, also before its first poll. Jobs
+/// carry paths carved from a scratch's arena (the seed's holds the root's
+/// children), so it is built before the task is spawned: dropping a scratch
+/// with its task would free paths other workers are still reading.
+struct Owned<K: Sink> {
+	ctx:     Arc<Ctx<K>>,
 	scratch: ManuallyDrop<Scratch<K::State>>,
 }
 
-impl<'c, K: Sink> Owned<'c, K> {
-	const fn new(ctx: &'c Ctx<K>, scratch: Scratch<K::State>) -> Self {
+impl<K: Sink> Owned<K> {
+	const fn new(ctx: Arc<Ctx<K>>, scratch: Scratch<K::State>) -> Self {
 		Self { ctx, scratch: ManuallyDrop::new(scratch) }
 	}
 }
 
-impl<K: Sink> Deref for Owned<'_, K> {
+impl<K: Sink> Deref for Owned<K> {
 	type Target = Scratch<K::State>;
 
 	fn deref(&self) -> &Scratch<K::State> {
@@ -511,13 +522,13 @@ impl<K: Sink> Deref for Owned<'_, K> {
 	}
 }
 
-impl<K: Sink> DerefMut for Owned<'_, K> {
+impl<K: Sink> DerefMut for Owned<K> {
 	fn deref_mut(&mut self) -> &mut Scratch<K::State> {
 		&mut self.scratch
 	}
 }
 
-impl<K: Sink> Drop for Owned<'_, K> {
+impl<K: Sink> Drop for Owned<K> {
 	fn drop(&mut self) {
 		if std::thread::panicking() {
 			self.ctx.shared.panicked.store(true, Ordering::Relaxed);
@@ -565,8 +576,11 @@ pub(super) async fn start<K: Sink>(
 ) -> Result<Started<K>, WalkError> {
 	// The caller's flag when it kept a clone, so dropping it ends the walk in
 	// the caller's own frame rather than when a worker next polls this task.
-	let shared =
-		Arc::new(Shared { halt: opts.stop.clone().unwrap_or_default(), ..Shared::default() });
+	let shared = Arc::new(Shared {
+		halt: opts.stop.clone().unwrap_or_default(),
+		scoped: Stop::scoped(),
+		..Shared::default()
+	});
 	let halt = Halt(Arc::clone(&shared));
 	let (fs, given, opts) = (fs.clone(), root.to_path_buf(), opts.clone());
 	let begun = tokio::spawn(async move {
@@ -605,9 +619,10 @@ pub(super) async fn start<K: Sink>(
 			root_dev,
 			fences,
 			retained: Arc::new(AtomicUsize::new(0)),
-			jobs,
-			workers,
+			jobs: RwLock::new(Some(jobs)),
 			pending: AtomicUsize::new(0),
+			#[cfg(test)]
+			queue: queue.clone(),
 			scratches: Mutex::new(Vec::new()),
 			shared,
 			tx,
@@ -650,8 +665,12 @@ pub(super) async fn start<K: Sink>(
 					Some(seed) => seed,
 					None => (Scratch::new(&ctx.fs, ctx.sink.state()), None, None),
 				};
+				let scratch = Owned::new(Arc::clone(&ctx), scratch);
 				let worker =
 					Arc::clone(&ctx).work(scratch, first, listed, queue.clone(), done_tx.clone());
+				// The first worker spawned is the seed.
+				#[cfg(test)]
+				let worker = seam::hold_first(&ctx.root, worker);
 				ctx.shared.adopt(tokio::spawn(worker).abort_handle());
 			}
 		} else {
@@ -665,6 +684,14 @@ pub(super) async fn start<K: Sink>(
 		Err(join) => std::panic::resume_unwind(join.into_panic()),
 	};
 	Ok(Started { ctx, root_slot, done, halt })
+}
+
+#[cfg(test)]
+impl<K: Sink> Started<K> {
+	/// Whether the walk's job queue is closed: every sender is gone.
+	pub(super) fn queue_closed(&self) -> bool {
+		self.ctx.queue.is_disconnected()
+	}
 }
 
 impl<K: Sink> Started<K> {
@@ -713,29 +740,39 @@ impl<K: Sink> Ctx<K> {
 	/// Queues `job` for any worker.
 	fn enqueue(&self, job: Job) {
 		self.pending.fetch_add(1, Ordering::Relaxed);
-		// The queue is unbounded and a send fails only once every worker is gone.
-		let _ = self.jobs.send(Some(job));
+		// The queue is unbounded: a send fails only once every worker is gone.
+		// A closed queue (a panicking visitor stopped the walk) takes no job.
+		if let Some(jobs) = &*self.jobs.read() {
+			let _ = jobs.send(job);
+		}
 	}
 
-	/// Tells every worker the walk is over.
+	/// Tells every worker the walk is over by closing the queue: a worker's
+	/// wait ends once the queue is empty and closed. A close also reaches a
+	/// worker whose wakeup for a queued message was lost, as one stop message
+	/// per worker would not: flume 0.12's `recv_async`, re-registering after
+	/// another worker took the message it was woken for, misses a message
+	/// sent meanwhile (zesterer/flume#177), but rechecks for a closed queue.
 	fn stop(&self) {
-		for _ in 0..self.workers {
-			let _ = self.jobs.send(None);
-		}
+		let jobs = self.jobs.write().take();
+		drop(jobs);
 	}
 
 	/// One worker: settles the already listed `root` if it has one (counted
 	/// as a job), runs `first`, then jobs from `queue`, until the walk's last
-	/// job has finished. `_done` disconnects when the worker ends.
+	/// job has finished and the queue is closed. `_done` disconnects when the
+	/// worker ends, after its scratch is handed back.
 	async fn work(
 		self: Arc<Self>,
-		scratch: Scratch<K::State>,
+		scratch: Owned<K>,
 		first: Option<Job>,
 		root: Option<Listed<K>>,
-		queue: flume::Receiver<Option<Job>>,
+		queue: flume::Receiver<Job>,
 		_done: flume::Sender<()>,
 	) {
-		let mut scratch = Owned::new(self.as_ref(), scratch);
+		// A body local drops before the parameters, so the scratch is handed
+		// back before `_done` disconnects and `Started::finished` resolves.
+		let mut scratch = scratch;
 		if let Some(root) = root {
 			self.deliver(&mut scratch, root).await;
 			if self.pending.fetch_sub(1, Ordering::AcqRel) == 1 {
@@ -748,8 +785,8 @@ impl<K: Sink> Ctx<K> {
 			let job = match next.take() {
 				Some(job) => job,
 				None => match queue.recv_async().await {
-					Ok(Some(job)) => job,
-					Ok(None) | Err(_) => break,
+					Ok(job) => job,
+					Err(_) => break,
 				},
 			};
 			self.chain(&mut scratch, job).await;
@@ -773,6 +810,10 @@ impl<K: Sink> Ctx<K> {
 	/// halted. Unreadable directories are reported.
 	async fn chain(&self, st: &mut Scratch<K::State>, mut job: Job) {
 		loop {
+			// Native listings never suspend, and the queue hands over jobs
+			// without waiting: spend the task's coop budget so the walk's
+			// consumer, an abort and other tasks still get the worker.
+			tokio::task::consume_budget().await;
 			if self.shared.halted() {
 				break;
 			}
@@ -838,6 +879,8 @@ impl<K: Sink> Ctx<K> {
 		// SAFETY: job paths live in scratch arenas, which the context keeps
 		// until the walk is finished.
 		let rel = unsafe { rel_bytes.get() };
+		#[cfg(test)]
+		seam::listing(rel_bytes);
 		let dir_job = DirJob { rel: rel_bytes, depth, out };
 		if let Some(cache) = self.cache {
 			join_into(&self.fs, &self.root, rel, &mut st.abs);
@@ -907,10 +950,14 @@ impl<K: Sink> Ctx<K> {
 		let ignores = match &self.ignorer {
 			None => None,
 			Some(_) if names.is_empty() => Some(DirIgnores::default()),
-			Some(ignorer) => Some(
-				DirIgnores::load(&mut st.session, &dir, names, ignorer.sources(), stamp.is_some())
-					.await,
-			),
+			Some(ignorer) => {
+				join_into(&self.fs, &self.root, rel, &mut st.abs);
+				let sources = ignorer.sources();
+				Some(
+					DirIgnores::load(&mut st.session, &dir, &st.abs, names, sources, stamp.is_some())
+						.await,
+				)
+			},
 		};
 		let frame = match &ignores {
 			Some(ignores) => ignores.frame(frame.as_ref(), names, rel),
@@ -957,6 +1004,12 @@ impl<K: Sink> Ctx<K> {
 			items.reserve(listing.len());
 		}
 		let mut collected = 0usize;
+		volatile.clear();
+		if !rel.is_empty() {
+			volatile.extend_from_slice(rel);
+			volatile.push(b'/');
+		}
+		let stem = volatile.len();
 		let mut held: Option<Arc<Held>> = None;
 		for record in listing.records() {
 			if self.shared.halted() {
@@ -977,43 +1030,29 @@ impl<K: Sink> Ctx<K> {
 				mtime = Some(info.stamp.mtime);
 			}
 			let is_dir = file_type == FileType::Dir;
-			let kept = (K::COLLECTS || (is_dir && descend)).then(|| {
-				if rel.is_empty() {
-					arena.push(&[name])
-				} else {
-					arena.push(&[rel, b"/", name])
-				}
-			});
-			let path: &[u8] = if let Some(bytes) = kept {
-				// SAFETY: the arena outlives the walk.
-				unsafe { bytes.get() }
-			} else {
-				volatile.clear();
-				if !rel.is_empty() {
-					volatile.extend_from_slice(rel);
-					volatile.push(b'/');
-				}
-				volatile.extend_from_slice(name);
-				volatile.as_slice()
-			};
+			volatile.truncate(stem);
+			volatile.extend_from_slice(name);
+			let path = volatile.as_slice();
 			if let Some(ignorer) = &self.ignorer
 				&& ignorer.ignored(frame.map(|frame| &**frame), path, is_dir, ign)
 			{
 				continue;
 			}
+			let mut kept = None;
 			let mut entry = Entry { path, file_type, depth, size, mtime };
 			let mut worker = Worker { fs: &self.fs, root: &self.root, abs: &mut *abs };
-			match self.sink.visit(&mut worker, &mut entry, &mut batch) {
+			let action = self.sink.visit(&mut worker, &mut entry, &mut batch);
+			match action {
 				Action::Stop => {
 					self.shared.halt();
 					break;
 				},
 				Action::SkipDir => continue,
 				Action::Skip => {},
-				Action::Continue => {
-					if K::COLLECTS
-						&& let Some(bytes) = kept
-					{
+				Action::Continue | Action::Prune => {
+					if K::COLLECTS {
+						let bytes = arena.push(&[path]);
+						kept = Some(bytes);
 						let stored = Stored {
 							path: bytes,
 							file_type: entry.file_type,
@@ -1031,10 +1070,10 @@ impl<K: Sink> Ctx<K> {
 					}
 				},
 			}
-			if !is_dir || !descend || self.fences.contains(path) {
+			if action == Action::Prune || !is_dir || !descend || self.fences.contains(path) {
 				continue;
 			}
-			let Some(bytes) = kept else { continue };
+			let bytes = kept.unwrap_or_else(|| arena.push(&[path]));
 			// A linked directory opens by path: `open_child` refuses symlinks.
 			let parent = match dir {
 				Some(dir) if record.file_type != FileType::Symlink => {
@@ -1210,5 +1249,113 @@ async fn follow(
 			}
 		},
 		FileType::Symlink => None,
+	}
+}
+
+/// Test seams for the start of a walk: hold the seed worker's task before
+/// its first poll, and run a hook when a worker is about to list a job, so a
+/// test can drop the walk exactly between the two.
+#[cfg(test)]
+pub(super) mod seam {
+	use std::{
+		future::Future,
+		path::{Path, PathBuf},
+		pin::Pin,
+		sync::{
+			atomic::{AtomicUsize, Ordering},
+			mpsc,
+		},
+		task::{Context, Poll},
+	};
+
+	use parking_lot::Mutex;
+
+	use super::Bytes;
+
+	type Hook = Box<dyn FnOnce(Bytes) + Send>;
+
+	/// Seams registered and not yet used. With none, `hold_first` and
+	/// `listing` take none of the locks below, but a test build still boxes
+	/// every worker future, and `arena::seam` still records each chunk under
+	/// a lock.
+	static ARMED: AtomicUsize = AtomicUsize::new(0);
+	/// Walk roots whose next spawned worker is held, with the sender each
+	/// held task drops when it is dropped.
+	static HELD: Mutex<Vec<(PathBuf, mpsc::Sender<()>)>> = Mutex::new(Vec::new());
+	/// Hooks by the final component of the job a worker lists next.
+	static LISTING: Mutex<Vec<(Vec<u8>, Hook)>> = Mutex::new(Vec::new());
+
+	/// Holds the next worker spawned for a walk of `root` (the seed) before
+	/// its first poll, for good; the receiver disconnects once the held task
+	/// has dropped the worker.
+	pub(crate) fn hold_seed(root: &Path) -> mpsc::Receiver<()> {
+		let (dropped, receiver) = mpsc::channel();
+		HELD.lock().push((root.to_path_buf(), dropped));
+		ARMED.fetch_add(1, Ordering::SeqCst);
+		receiver
+	}
+
+	/// Runs `hook` with the job's walk-relative path just before a worker
+	/// lists the first job named `name`.
+	pub(crate) fn before_listing(name: &str, hook: impl FnOnce(Bytes) + Send + 'static) {
+		LISTING
+			.lock()
+			.push((name.as_bytes().to_vec(), Box::new(hook)));
+		ARMED.fetch_add(1, Ordering::SeqCst);
+	}
+
+	/// `worker`, held for good when [`hold_seed`] asked for `root`'s.
+	pub(super) fn hold_first(
+		root: &Path,
+		worker: impl Future<Output = ()> + Send + 'static,
+	) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+		let held = if ARMED.load(Ordering::SeqCst) == 0 {
+			None
+		} else {
+			let mut held = HELD.lock();
+			let found = held.iter().position(|(hold, _)| hold == root);
+			found.map(|index| held.swap_remove(index).1)
+		};
+		match held {
+			Some(dropped) => {
+				ARMED.fetch_sub(1, Ordering::SeqCst);
+				Box::pin(Held { _worker: worker, _dropped: dropped })
+			},
+			None => Box::pin(worker),
+		}
+	}
+
+	/// Runs (once) the hook registered for the final component of `rel`.
+	pub(super) fn listing(rel: Bytes) {
+		if ARMED.load(Ordering::SeqCst) == 0 {
+			return;
+		}
+		// SAFETY: called where the worker reads the job's path anyway.
+		let path = unsafe { rel.get() };
+		let name = path.rsplit(|&b| b == b'/').next().unwrap_or(path);
+		let hook = {
+			let mut hooks = LISTING.lock();
+			let found = hooks.iter().position(|(hooked, _)| hooked == name);
+			found.map(|index| hooks.swap_remove(index).1)
+		};
+		if let Some(hook) = hook {
+			ARMED.fetch_sub(1, Ordering::SeqCst);
+			hook(rel);
+		}
+	}
+
+	/// A worker task that never polls its worker. Fields drop in order, so
+	/// the worker is gone before `_dropped` disconnects.
+	struct Held<F> {
+		_worker:  F,
+		_dropped: mpsc::Sender<()>,
+	}
+
+	impl<F> Future for Held<F> {
+		type Output = ();
+
+		fn poll(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<()> {
+			Poll::Pending
+		}
 	}
 }

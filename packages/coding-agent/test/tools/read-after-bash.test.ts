@@ -37,11 +37,12 @@ function createSession(directory: string): ToolSession {
 		getSessionFile: () => null,
 		getSessionSpawns: () => "*",
 		settings: Settings.isolated({
-			"async.enabled": false,
-			"bash.autoBackground.enabled": false,
 			"bashInterceptor.enabled": false,
+			"fetch.enabled": true,
 		}),
 		getClientBridge: () => undefined,
+		getArtifactsDir: () => path.join(directory, "artifacts"),
+		allocateOutputArtifact: async () => ({ id: "test", path: path.join(directory, "artifacts", "test.log") }),
 	} as unknown as ToolSession;
 }
 
@@ -52,7 +53,8 @@ function createSession(directory: string): ToolSession {
  * before the change. A read that waits never returns first; bash then stops
  * waiting after half a second.
  */
-async function bashThenRead(directory: string, change: string, readPath: string, session = createSession(directory)) {
+async function bashThenRead(directory: string, change: string, readPath: string) {
+	const session = createSession(directory);
 	const command = `i=0; while [ "$i" -lt 50 ]; do [ -e go ] && break; i=$((i + 1)); sleep 0.01; done; ${change}`;
 	const mock = createMockModel({
 		responses: [
@@ -87,117 +89,69 @@ async function bashThenRead(directory: string, change: string, readPath: string,
 		}
 	}
 	const messages = await stream.result();
-	const bash = messages.find(
-		(message): message is ToolResultMessage => message.role === "toolResult" && message.toolCallId === "bash-1",
-	);
+	const result = (id: string) =>
+		messages.find(
+			(message): message is ToolResultMessage => message.role === "toolResult" && message.toolCallId === id,
+		);
+	const bash = result("bash-1");
 	if (!bash || bash.isError) throw new Error(`Bash did not succeed: ${JSON.stringify(bash?.content)}`);
-	const read = messages.find(
-		(message): message is ToolResultMessage => message.role === "toolResult" && message.toolCallId === "read-1",
-	);
+	const read = result("read-1");
 	if (!read) throw new Error("no read result");
 	const text = read.content.map(block => (block.type === "text" ? block.text : "")).join("");
-	return { text, isError: read.isError, events };
+	/** Index of the `phase` event of tool call `id`. */
+	const at = (phase: "start" | "end", id: string) =>
+		events.findIndex(
+			event => event.type === `tool_execution_${phase}` && "toolCallId" in event && event.toolCallId === id,
+		);
+	return { text, isError: read.isError, at };
 }
 
 describe.skipIf(process.platform === "win32")("a read after a bash call in the same message", () => {
 	it("returns the file as the bash command left it, starting while bash runs", async () => {
 		const directory = await tempDirectory();
 		await Bun.write(path.join(directory, "f"), "old\n");
-
-		const { text, events } = await bashThenRead(directory, "echo new > f", "f");
-
+		const { text, at } = await bashThenRead(directory, "echo new > f", "f");
 		expect(text).toContain("new");
 		expect(text).not.toContain("old");
-		const readStart = events.findIndex(
-			event => event.type === "tool_execution_start" && event.toolCallId === "read-1",
-		);
-		const bashEnd = events.findIndex(event => event.type === "tool_execution_end" && event.toolCallId === "bash-1");
-		expect(readStart).toBeGreaterThanOrEqual(0);
-		expect(readStart).toBeLessThan(bashEnd);
+		expect(at("start", "read-1")).toBeGreaterThanOrEqual(0);
+		expect(at("start", "read-1")).toBeLessThan(at("end", "bash-1"));
 	});
 
 	it("returns a file the bash command created instead of a not-found error", async () => {
-		const directory = await tempDirectory();
-
-		const { text, isError } = await bashThenRead(directory, "echo created > f", "f");
-
+		const { text, isError } = await bashThenRead(await tempDirectory(), "echo created > f", "f");
 		expect(isError).toBe(false);
 		expect(text).toContain("created");
 	});
 
-	it("fetches a web URL without waiting for bash", async () => {
-		const directory = await tempDirectory();
-		const { server, requests } = pageServer();
+	it("fetches a web URL without waiting for bash, but splits off a local file of the same `;` list to wait for it", async () => {
+		let requests = 0;
+		const server = Bun.serve({
+			hostname: "127.0.0.1",
+			port: 0,
+			fetch: () => {
+				requests++;
+				return new Response("page body", { headers: { "content-type": "text/plain" } });
+			},
+		});
 		try {
-			const { text, events } = await bashThenRead(
-				directory,
-				"true",
-				`http://127.0.0.1:${server.port}/x`,
-				fetchSession(directory),
-			);
+			const url = `http://127.0.0.1:${server.port}`;
+			const alone = await bashThenRead(await tempDirectory(), "true", `${url}/x`);
+			expect(alone.text).toContain("page body");
+			expect(requests).toBe(1);
+			expect(alone.at("end", "read-1")).toBeLessThan(alone.at("end", "bash-1"));
 
-			expect(text).toContain("page body");
-			expect(requests.count).toBe(1);
-			const readEnd = events.findIndex(
-				event => event.type === "tool_execution_end" && event.toolCallId === "read-1",
-			);
-			const bashEnd = events.findIndex(
-				event => event.type === "tool_execution_end" && event.toolCallId === "bash-1",
-			);
-			expect(readEnd).toBeLessThan(bashEnd);
-		} finally {
-			server.stop(true);
-		}
-	});
-
-	it("splits a URL from a local file the bash command created in the same `;` list", async () => {
-		const directory = await tempDirectory();
-		const { server } = pageServer();
-		try {
-			const { text } = await bashThenRead(
-				directory,
+			const mixed = await bashThenRead(
+				await tempDirectory(),
 				"echo written-by-bash > generated.txt",
-				`http://127.0.0.1:${server.port}/page;generated.txt`,
-				fetchSession(directory),
+				`${url}/page;generated.txt`,
 			);
-
-			expect(text).toContain("page body");
-			expect(text).toContain("written-by-bash");
+			expect(mixed.text).toContain("page body");
+			expect(mixed.text).toContain("written-by-bash");
 		} finally {
 			server.stop(true);
 		}
 	});
 });
-
-function pageServer() {
-	const requests = { count: 0 };
-	const server = Bun.serve({
-		hostname: "127.0.0.1",
-		port: 0,
-		fetch: () => {
-			requests.count++;
-			return new Response("page body", { headers: { "content-type": "text/plain" } });
-		},
-	});
-	return { server, requests };
-}
-
-function fetchSession(directory: string): ToolSession {
-	return {
-		...createSession(directory),
-		settings: Settings.isolated({
-			"async.enabled": false,
-			"bash.autoBackground.enabled": false,
-			"bashInterceptor.enabled": false,
-			"fetch.enabled": true,
-		}),
-		getArtifactsDir: () => path.join(directory, "artifacts"),
-		allocateOutputArtifact: async () => ({
-			id: "test",
-			path: path.join(directory, "artifacts", `test.log`),
-		}),
-	} as unknown as ToolSession;
-}
 
 describe("a read beside an earlier writing call", () => {
 	it("stops waiting for that call when the read is aborted", async () => {
@@ -210,7 +164,7 @@ describe("a read beside an earlier writing call", () => {
 			index: 1,
 			total: 2,
 			toolCalls: [],
-			earlierEffectsSettled: neverSettles,
+			earlierSettled: () => neverSettles,
 		};
 
 		const read = new ReadTool(createSession(directory)).execute(

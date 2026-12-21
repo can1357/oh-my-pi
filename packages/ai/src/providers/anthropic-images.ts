@@ -1,11 +1,17 @@
 /**
- * Claude's image contract, enforced before a request leaves the client. Every
- * wire that delivers images to a Claude reader shares it: `anthropic-messages`
- * always, and Google's Cloud Code Assist wire when resolved policy declares
- * the host's limits (`max-image-dimension` / `max-image-payload-bytes`).
+ * Claude's image contract, enforced before an `anthropic-messages` request
+ * leaves the client. Resolved policy may declare the host's limits
+ * (`max-image-dimension` / `max-image-payload-bytes`).
  */
 import { logger } from "@oh-my-pi/pi-utils";
-import type { Context, ImageContent, Message, Model, TextContent } from "../types";
+import {
+	type Context,
+	type ImageContent,
+	type Message,
+	type Model,
+	messageImageBlocks,
+	type UserContentBlock,
+} from "../types";
 
 const ANTHROPIC_MANY_IMAGE_THRESHOLD = 20;
 const ANTHROPIC_MANY_IMAGE_MAX_DIMENSION = 2000;
@@ -41,13 +47,7 @@ interface AnthropicImageCaps {
 
 function countAnthropicImageBlocks(messages: Message[]): number {
 	let count = 0;
-	for (const message of messages) {
-		if (message.role !== "user" && message.role !== "developer" && message.role !== "toolResult") continue;
-		if (!Array.isArray(message.content)) continue;
-		for (const block of message.content) {
-			if (block.type === "image") count++;
-		}
-	}
+	for (const _ of messageImageBlocks(messages)) count++;
 	return count;
 }
 
@@ -175,11 +175,11 @@ async function resizeAnthropicImageBlock(block: ImageContent, caps: AnthropicIma
 }
 
 async function resizeAnthropicImageContent(
-	content: (TextContent | ImageContent)[],
+	content: UserContentBlock[],
 	state: { resized: number },
 	limit: ResizeLimiter,
 	caps: AnthropicImageCaps,
-): Promise<(TextContent | ImageContent)[]> {
+): Promise<UserContentBlock[]> {
 	let changed = false;
 	const cache = anthropicImageResizeCache(caps);
 	const next = await Promise.all(
@@ -218,25 +218,37 @@ async function resizeAnthropicImageMessage(
 	return message;
 }
 
+export interface PreparedAnthropicImageContext {
+	/** `context` itself when nothing needed resizing. */
+	context: Context;
+	/** Whether the many-image cap applied: the request crossed the threshold or the cap was already sticky. */
+	manyImageCap: boolean;
+	/** Whether the many-image cap, tighter than the host's per-image limit, re-encoded at least one image. */
+	tightCapResized: boolean;
+}
+
 /**
  * Clamp every image a Claude reader would receive to the host's contract.
  * Limits the model's policy leaves unset fall back to the canonical Anthropic
- * API. Returns `context` itself when nothing needed resizing.
+ * API. `stickyManyImageCap` keeps the many-image cap after the request falls
+ * back under the threshold, so images already sent capped never grow back.
  */
 export async function prepareAnthropicImageContext(
 	context: Context,
-	model: Model<"anthropic-messages"> | Model<"google-gemini-cli">,
-): Promise<Context> {
-	if (!model.input.includes("image")) return context;
+	model: Model<"anthropic-messages">,
+	stickyManyImageCap = false,
+): Promise<PreparedAnthropicImageContext> {
+	const unchanged = { context, manyImageCap: stickyManyImageCap, tightCapResized: false };
+	if (!model.input.includes("image")) return unchanged;
 	const imageCount = countAnthropicImageBlocks(context.messages);
-	if (imageCount === 0) return context;
+	if (imageCount === 0) return unchanged;
 	// Many images share one request size budget, so they get the tighter cap.
 	// A smaller set only has to clear the host's per-image limit.
+	const manyImageCap = stickyManyImageCap || imageCount > ANTHROPIC_MANY_IMAGE_THRESHOLD;
 	const hostMaxDimension = model.compat.maxImageDimension ?? ANTHROPIC_MAX_IMAGE_DIMENSION;
-	const maxDimension =
-		imageCount > ANTHROPIC_MANY_IMAGE_THRESHOLD
-			? Math.min(ANTHROPIC_MANY_IMAGE_MAX_DIMENSION, hostMaxDimension)
-			: hostMaxDimension;
+	const maxDimension = manyImageCap
+		? Math.min(ANTHROPIC_MANY_IMAGE_MAX_DIMENSION, hostMaxDimension)
+		: hostMaxDimension;
 	const maxPayloadBytes = model.compat.maxImagePayloadBytes ?? ANTHROPIC_MAX_IMAGE_PAYLOAD_BYTES;
 	const caps: AnthropicImageCaps = {
 		maxDimension,
@@ -253,11 +265,11 @@ export async function prepareAnthropicImageContext(
 			return next;
 		}),
 	);
-	if (!changed) return context;
+	if (!changed) return { context, manyImageCap, tightCapResized: false };
 	logger.debug("anthropic: resized oversized images", {
 		imageCount,
 		resized: state.resized,
 		maxDimension,
 	});
-	return { ...context, messages };
+	return { context: { ...context, messages }, manyImageCap, tightCapResized: maxDimension < hostMaxDimension };
 }

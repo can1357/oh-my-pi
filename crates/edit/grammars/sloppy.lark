@@ -1,43 +1,20 @@
-// Canonical grammar for the sloppy edit payload (constrained decoding).
-//
-// Shape:
-//   *** Edit File: relative/path.ts   open edits in that file
-//   *** Edit File: relative/path.ts all
-//                                     apply every match
-//   *** Edit File:                    continue with the same file
-//   *** Find                          current-text body; … elides gaps
-//   *** Replace                       final replacement body; empty deletes
-//   *** Insert Before                 lines inserted before the match
-//   *** Insert After                  lines inserted after the match
-// Headers are standalone and case-insensitive. A body continues until the
-// next recognized header or EOF; no closing delimiter is used. Insert bodies
-// treat foreign Begin/End Patch rows as literal insertion text, except a
-// trailing End Patch, which the parser drops as a wrapper closer.
-start: begin_patch? edit+
+// A file header must be followed by @@:find; past that, any row may be text,
+// blank or any header, and the payload may stop after any row. Text shares
+// every header's prefix, so a constrained sampler commits to `@@:find` before
+// it learns whether that row may end there: a header forbidden where text is
+// legal gets junk spliced onto it (`@@:find protocol????`), and a forbidden
+// stop loops body rows until the output budget runs out. The parser rejects
+// misplaced headers, empty anchors and insertions, and unanswered finds with a
+// message instead. pi-ai admits a trailing Codex closer row on the wire and
+// removes it before the parser sees the payload.
+start: section (LF section)*
+section: EDIT_HEADER LF FIND_HEADER (LF row?)*
+row: TEXT | FIND_HEADER | REPLACE_HEADER | INSERT_HEADER
 
-begin_patch: BEGIN_PATCH LF
-
-edit: edit_open pair+
-edit_open: EDIT_HEADER LF
-pair: find (replace | insert)
-find: FIND_HEADER LF body_line*
-replace: REPLACE_HEADER action_body?
-insert: INSERT_HEADER insert_body?
-action_body: LF body_line* BODY_TEXT?
-insert_body: LF insert_body_line* INSERT_TEXT?
-
-body_line: BODY_TEXT LF | LF
-insert_body_line: INSERT_TEXT LF | LF
-
-BEGIN_PATCH: /[ \t]*\*{3}[ \t]+(?i:Begin[ \t]+Patch)[ \t]*/
-END_PATCH: /[ \t]*\*{3}[ \t]+(?i:End[ \t]+Patch)[ \t]*/
-EDIT_HEADER: /[ \t]*\*{3}[ \t]+(?i:Edit[ \t]+File:)(?:[ \t]+[^\r\n]*)?/
-FIND_HEADER: /[ \t]*\*{3}[ \t]+(?i:Find)[ \t]*/
-REPLACE_HEADER: /[ \t]*\*{3}[ \t]+(?i:Replace)[ \t]*/
-INSERT_HEADER: /[ \t]*\*{3}[ \t]+(?i:Insert[ \t]+(?:Before|After))[ \t]*/
-
-// LLGuidance supports terminal intersection/complement, not priorities or lookarounds.
-BODY_TEXT: /[^\r\n]+/ & ~(EDIT_HEADER | FIND_HEADER | REPLACE_HEADER | INSERT_HEADER | BEGIN_PATCH | END_PATCH)
-INSERT_TEXT: /[^\r\n]+/ & ~(EDIT_HEADER | FIND_HEADER | REPLACE_HEADER | INSERT_HEADER)
-
+EDIT_HEADER: /@@:open [^\r\n]+/
+REPLACE_HEADER: "@@:rep" | "@@:repn"
+FIND_HEADER: "@@:find"
+INSERT_HEADER: "@@:before" | "@@:after"
+RESERVED: "@@:open"
+TEXT: /[^\r\n]+/ & ~(EDIT_HEADER | REPLACE_HEADER | FIND_HEADER | INSERT_HEADER | RESERVED)
 %import common.LF

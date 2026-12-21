@@ -24,6 +24,7 @@ import {
 	analyzeAuthError,
 	discoverOAuthEndpoints,
 	fetchResourceMetadataScopes,
+	insufficientScopeOf,
 	type OAuthEndpoints,
 } from "./oauth-discovery";
 import {
@@ -173,12 +174,12 @@ export interface FoundMcpServer {
 	/** Live-manager entry that lives in no writable config file; writes go to user scope. */
 	discovered: boolean;
 	/**
-	 * The manager entry belongs to an ACP-isolated session: the client declared
-	 * this server at `session/new` and re-declares it (headers included) every
-	 * session, so its definition is session-owned — never a candidate for
-	 * user-config write-back.
+	 * The definition lives only in this process — declared by an ACP client at
+	 * `session/new` (re-declared, headers included, every session) or mounted
+	 * with `o2ctl mcp` — so it is never a candidate for config write-back; the
+	 * flow's url-keyed credential row is its binding.
 	 */
-	acpOwned?: boolean;
+	sessionOwned?: boolean;
 }
 
 /**
@@ -207,6 +208,18 @@ export async function findMcpServerForAuth(
 	mcpManager?: MCPManager,
 	options?: { preferManager?: boolean; enableProjectConfig?: boolean },
 ): Promise<FoundMcpServer | null> {
+	// A mount never shares its name with a configured server, and lives in no file.
+	const mountedConfig =
+		mcpManager?.describeServer(name)?.origin === "mounted" ? mcpManager.getServerConfig(name) : undefined;
+	if (mountedConfig) {
+		return {
+			filePath: getMCPConfigPath("user", cwd),
+			scope: "user",
+			config: mountedConfig,
+			discovered: true,
+			sessionOwned: true,
+		};
+	}
 	if (options?.preferManager) {
 		const managerConfig = mcpManager?.getServerConfig(name);
 		const managerSource = mcpManager?.getSource(name);
@@ -216,7 +229,7 @@ export async function findMcpServerForAuth(
 				scope: "user",
 				config: managerConfig,
 				discovered: true,
-				acpOwned: true,
+				sessionOwned: true,
 			};
 		}
 	}
@@ -438,8 +451,14 @@ export async function resolveMcpOAuthEndpointsFromServer(
 	let oauth = authResult.authType === "oauth" ? (authResult.oauth ?? null) : null;
 
 	if (!oauth && (config.type === "http" || config.type === "sse") && config.url) {
+		// An `insufficient_scope` challenge names what the grant lacks, not what the
+		// resource needs: discover the baseline from `scopes_supported` instead, and
+		// `reauthorizeMcpServer` adds the challenged scopes on top.
+		const isStepUp = opts.authChallenge
+			? insufficientScopeOf(opts.authChallenge.wwwAuthenticate) !== undefined
+			: false;
 		oauth = await discoverOAuthEndpoints(config.url, authResult.authServerUrl, authResult.resourceMetadataUrl, {
-			protectedScopes: authResult.scopes,
+			protectedScopes: isStepUp ? undefined : authResult.scopes,
 			signal: opts.signal,
 		});
 	}
@@ -613,6 +632,8 @@ export async function runMcpOAuthFlow(opts: McpOAuthFlowRunOptions): Promise<OAu
 			clientSecret: flow.registeredClientSecret ?? resolvedClientSecret,
 			resource: flow.resource,
 			authorizationUrl: flow.authorizationUrl,
+			scope: flow.grantedScope,
+			expiresInferred: flow.expiresInferred,
 		};
 
 		await opts.authStorage.credentials.set(credentialId, oauthCredential);
@@ -700,7 +721,10 @@ export interface McpReauthOptions extends McpOAuthFlowPresentation {
 	authStorage: AuthStorage;
 	/** Host cancellation; wired before the anonymous probe so the whole reauth is abortable. */
 	signal?: AbortSignal;
-	/** Tool-level `_meta["mcp/www_authenticate"]` challenge that triggered an auto-reauth. */
+	/**
+	 * Challenge that refused a tool call and triggered an auto-reauth; an
+	 * `insufficient_scope` one adds its scopes to the grant (step-up).
+	 */
 	authChallenge?: MCPAuthChallenge;
 	/** Host's live manager, used to prepare the anonymous probe config. */
 	mcpManager?: MCPManager;
@@ -814,13 +838,27 @@ export async function reauthorizeMcpServer(
 	const oauthResource =
 		oauth.resource ?? currentAuthResource ?? ("url" in runtimeBaseConfig ? runtimeBaseConfig.url : undefined);
 	const oauthResourceIsFallback = !oauth.resource && !currentAuthResource;
+	// An explicit `oauth.scope` is the user's exact request; discovered scopes
+	// only fill in when none is configured.
+	const baseScopes = runtimeBaseConfig.oauth?.scope?.trim() || oauth.scopes || "";
+	// Step-up (RFC 6750 §3.1): protected-resource metadata names only the
+	// baseline, so keep what the grant holds and add what the challenge asks for.
+	const stepUpScopes = opts.authChallenge ? insufficientScopeOf(opts.authChallenge.wwwAuthenticate) : undefined;
+	const scopes =
+		stepUpScopes === undefined
+			? baseScopes
+			: [
+					...new Set(
+						`${existingCredential?.scope ?? ""} ${baseScopes} ${stepUpScopes}`.split(/\s+/).filter(Boolean),
+					),
+				].join(" ");
 
 	const oauthResult = await runMcpOAuthFlow({
 		authUrl: oauth.authorizationUrl,
 		tokenUrl: oauth.tokenUrl,
 		clientId: flowClientId,
 		clientSecret: flowClientSecret,
-		scopes: oauth.scopes || runtimeBaseConfig.oauth?.scope || "",
+		scopes,
 		callbackPort: found.config.oauth?.callbackPort,
 		callbackPath: found.config.oauth?.callbackPath,
 		redirectUri: found.config.oauth?.redirectUri,
@@ -858,16 +896,17 @@ export async function reauthorizeMcpServer(
 	// credential never wins again and the next process reuses the stale
 	// bearer despite the reported success.
 	//
-	// ACP-owned manager entries never persist at all: the client re-declares
-	// the definition (header included) on every `session/new`, so a
-	// user-file copy could never override it — it would only leak a
-	// session-owned server definition and its bearer into the global user
-	// config. The fresh url-keyed credential row the flow just wrote to
-	// authStorage is the binding, and the live reconnect applies it now.
+	// Session-owned definitions never persist at all: an ACP client re-declares
+	// the definition (header included) on every `session/new`, so a user-file
+	// copy could never override it — it would only leak a session-owned server
+	// definition and its bearer into the global user config; an `o2ctl mcp`
+	// mount is ephemeral by contract. The fresh url-keyed credential row the
+	// flow just wrote to authStorage is the binding, and the live reconnect
+	// applies it now.
 	const hadClientBearerHeader = hasMcpAuthorizationHeader(found.config);
 	const urlKeyedId = serverUrl ? mcpOAuthCredentialId(serverUrl) : undefined;
 	const shouldPersist =
-		found.acpOwned !== true &&
+		found.sessionOwned !== true &&
 		(currentAuth !== undefined || hadClientBearerHeader || oauthResult.credentialId !== urlKeyedId);
 	const updatedConfig = shouldPersist
 		? // Strip the client-supplied auth surface (an `Authorization` header

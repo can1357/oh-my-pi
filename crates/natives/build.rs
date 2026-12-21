@@ -5,25 +5,6 @@ use std::{
 	process::Command,
 };
 
-// Unify features with runtime dependencies shared by build scripts and macros.
-use bitflags as _;
-use crc32fast as _;
-use data_encoding as _;
-use either as _;
-use fastrand as _;
-use flate2 as _;
-use foldhash as _;
-use hashbrown as _;
-use indexmap as _;
-use libc as _;
-use peg_runtime as _;
-use rand_core as _;
-use serde as _;
-use serde_core as _;
-use serde_json as _;
-use simd_adler32 as _;
-use zlib_rs as _;
-
 fn main() {
 	napi_build::setup();
 	build_syntax_set();
@@ -43,7 +24,7 @@ fn main() {
 			"src/desktop/macos/capture/helper.m",
 			"omp-capture-helper",
 			"OMP_CAPTURE_DARWIN_HELPER",
-			&["AppKit", "ScreenCaptureKit", "CoreGraphics"],
+			&["AppKit", "ScreenCaptureKit", "CoreGraphics", "CoreMedia", "CoreVideo"],
 			"14.0",
 		);
 		build_darwin_native_helper(
@@ -52,6 +33,27 @@ fn main() {
 			"OMP_KEYMAP_DARWIN_HELPER",
 			&["Carbon"],
 			"12.0",
+		);
+		build_darwin_native_helper(
+			"src/desktop/presenter/helper.m",
+			"omp-presenter-helper",
+			"OMP_PRESENTER_DARWIN_HELPER",
+			&["AppKit", "CoreGraphics"],
+			"12.0",
+		);
+		build_darwin_native_helper(
+			"src/desktop/cursor/helper.m",
+			"omp-agent-cursor",
+			"OMP_AGENT_CURSOR_DARWIN_HELPER",
+			&["AppKit", "CoreGraphics"],
+			"12.0",
+		);
+		build_darwin_native_helper(
+			"src/desktop/system_audio/helper.m",
+			"omp-system-audio-helper",
+			"OMP_SYSTEM_AUDIO_HELPER",
+			&["Foundation", "ScreenCaptureKit", "CoreGraphics", "CoreMedia", "AudioToolbox"],
+			"13.0",
 		);
 		build_rust_helper(
 			"src/desktop/macos/release_helper.rs",
@@ -68,10 +70,7 @@ fn main() {
 mod syntax_set_builder;
 
 fn build_syntax_set() {
-	let manifest_dir =
-		PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR should be set"));
-	let sources = manifest_dir.join("src/syntaxes");
-	println!("cargo:rerun-if-changed={}", sources.display());
+	println!("cargo:rerun-if-changed=src/syntaxes");
 	let output = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR should be set"))
 		.join("syntaxes.packdump");
 	syntect::dumps::dump_to_uncompressed_file(&syntax_set_builder::build_syntax_set(), &output)
@@ -90,10 +89,8 @@ fn build_syntax_set() {
 /// the selected compiler/SDK change; Swift module caches persist across builds
 /// (see the script).
 fn build_applefm_bridge() {
-	let manifest_dir =
-		PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR should be set"));
 	let out_dir = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR should be set"));
-	let sources = manifest_dir.join("src/applefm");
+	let sources = Path::new("src/applefm");
 	let script = sources.join("build-bridge.sh");
 	for file in ["build-bridge.sh", "bridge.swift"] {
 		println!("cargo:rerun-if-changed={}", sources.join(file).display());
@@ -145,7 +142,15 @@ fn build_applefm_bridge() {
 	if let Some((swiftc, sdk)) = &toolchain {
 		println!("cargo:rerun-if-changed={}", swiftc.display());
 		println!("cargo:rerun-if-changed={}", sdk.join("SDKSettings.plist").display());
-		command.arg(swiftc).arg(sdk);
+		// The shared script gives swiftc an absolute source filename.
+		let source_map = format!("{}=.", env::current_dir().expect("crate directory").display());
+		command
+			.arg(swiftc)
+			.arg(sdk)
+			.arg("-file-prefix-map")
+			.arg(&source_map)
+			.arg("-debug-prefix-map")
+			.arg(&source_map);
 	} else if architecture == "arm64" && env::var("OMP_APPLEFM_DISABLE").as_deref() != Ok("1") {
 		println!(
 			"cargo:warning=no Swift 6.4+ toolchain with the macOS 27 SDK; Apple Foundation Models \
@@ -217,15 +222,13 @@ fn build_rust_helper(
 	name: &str,
 	embed_variable: &str,
 ) {
-	let manifest_dir =
-		PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR should be set"));
 	let target_os = env::var("CARGO_CFG_TARGET_OS").expect("CARGO_CFG_TARGET_OS should be set");
 	let target = env::var("TARGET").expect("TARGET should be set");
 	let rustc = env::var_os("RUSTC").unwrap_or_else(|| OsString::from("rustc"));
 	let output = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR should be set")).join(name);
 
 	for source in std::iter::once(root).chain(sources.iter().copied()) {
-		println!("cargo:rerun-if-changed={}", manifest_dir.join(source).display());
+		println!("cargo:rerun-if-changed={source}");
 	}
 	println!("cargo:rerun-if-env-changed=RUSTC_LINKER");
 	let target_linker_variable =
@@ -234,7 +237,8 @@ fn build_rust_helper(
 
 	let mut command = Command::new(rustc);
 	command
-		.current_dir(&manifest_dir)
+		.arg("--remap-path-prefix")
+		.arg(format!("{}=.", env::current_dir().expect("crate directory").display()))
 		.arg("--crate-name")
 		.arg(crate_name)
 		.arg("--crate-type=bin")
@@ -245,7 +249,7 @@ fn build_rust_helper(
 		.arg("-Ccodegen-units=1")
 		.arg("-Cpanic=abort")
 		.arg("-Cstrip=symbols")
-		.arg(manifest_dir.join(root))
+		.arg(root)
 		.arg("-o")
 		.arg(&output);
 
@@ -304,9 +308,6 @@ fn build_darwin_native_helper(
 	frameworks: &[&str],
 	minimum_macos: &str,
 ) {
-	let manifest_dir =
-		PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR should be set"));
-	let source = manifest_dir.join(source);
 	let output = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR should be set")).join(name);
 	let architecture = match env::var("CARGO_CFG_TARGET_ARCH").as_deref() {
 		Ok("aarch64") => "arm64",
@@ -314,14 +315,13 @@ fn build_darwin_native_helper(
 		Ok(architecture) => panic!("unsupported macOS helper architecture: {architecture}"),
 		Err(error) => panic!("CARGO_CFG_TARGET_ARCH should be set: {error}"),
 	};
-	println!("cargo:rerun-if-changed={}", source.display());
+	println!("cargo:rerun-if-changed={source}");
 	println!("cargo:rerun-if-changed=src/oauth_callback/darwin_compiler.rs");
 	println!("cargo:rerun-if-env-changed=CC");
 	println!("cargo:rerun-if-env-changed=SDKROOT");
 	println!("cargo:rerun-if-env-changed=DEVELOPER_DIR");
 
 	let mut command = darwin_compiler::darwin_compiler_command(env::var_os("CC").as_deref());
-	command.current_dir(&manifest_dir);
 	if let Some(sdk_root) = darwin_compiler::darwin_sdk_root(env::var_os("SDKROOT").as_deref()) {
 		command.arg("-isysroot").arg(sdk_root);
 	}
@@ -332,6 +332,7 @@ fn build_darwin_native_helper(
 			"-fobjc-arc",
 			"-fblocks",
 			"-fno-ident",
+			"-fdebug-compilation-dir=.",
 			"-Os",
 			"-arch",
 			architecture,
@@ -343,7 +344,7 @@ fn build_darwin_native_helper(
 		command.arg("-framework").arg(framework);
 	}
 	let result = command
-		.arg(&source)
+		.arg(source)
 		.arg("-o")
 		.arg(&output)
 		.output()

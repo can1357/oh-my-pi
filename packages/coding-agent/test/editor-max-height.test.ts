@@ -1,29 +1,42 @@
-import { describe, expect, it } from "bun:test";
+import { expect, it } from "bun:test";
 import { computeEditorMaxHeight } from "@oh-my-pi/pi-coding-agent/modes/interactive-mode";
 
-describe("computeEditorMaxHeight", () => {
-	it("caps the editor within the comfortable band on roomy terminals", () => {
-		expect(computeEditorMaxHeight(30)).toBe(18);
-		expect(computeEditorMaxHeight(18)).toBe(6);
-		expect(computeEditorMaxHeight(8)).toBe(4);
-		expect(computeEditorMaxHeight(Number.NaN)).toBe(12);
-		expect(computeEditorMaxHeight(0)).toBe(12);
-	});
+it.each([
+	[30, 18],
+	[18, 6],
+	[8, 4],
+	[6, 3],
+	[0, 12],
+	[Number.NaN, 12],
+])("caps the editor on a %s-row terminal to %s rows", (rows, height) =>
+	expect(computeEditorMaxHeight(rows)).toBe(height),
+);
 
-	it("reserves at least four chrome rows once the terminal can host both", () => {
-		// Editor floor (3 rendered rows, bordered) + chrome reserve (4) = 7 rows.
-		for (let rows = 7; rows <= 18; rows += 1) {
-			expect(rows - computeEditorMaxHeight(rows)).toBeGreaterThanOrEqual(4);
+it("reserves four chrome rows whenever the three-row editor floor can fit", () => {
+	for (let rows = 7; rows <= 18; rows++) {
+		expect(rows - computeEditorMaxHeight(rows)).toBeGreaterThanOrEqual(4);
+	}
+});
+
+it.each([
+	[30, 6, 12],
+	[24, 6, 6],
+	[8, 6, 3],
+	[20, 0, 8],
+])("caps the editor on a %s-row terminal with %s reserved attachment rows to %s rows", (rows, reserved, height) =>
+	expect(computeEditorMaxHeight(rows, reserved)).toBe(height),
+);
+
+it("leaves room for the reserved attachment rows plus the four chrome rows while the floor fits", () => {
+	for (let rows = 25; rows <= 60; rows++) {
+		expect(rows - 6 - computeEditorMaxHeight(rows, 6)).toBeGreaterThanOrEqual(4);
+	}
+});
+
+it("never drops the editor below its three-row floor, reserved rows or not", () => {
+	for (let rows = 0; rows <= 12; rows++) {
+		for (const reserved of [0, 6, 30]) {
+			expect(computeEditorMaxHeight(rows, reserved)).toBeGreaterThanOrEqual(3);
 		}
-	});
-
-	it("pins the cap to the bordered editor's real minimum on tinier terminals", () => {
-		// Below 7 rows there is no room for both; the cap collapses to the editor's
-		// real rendered floor (2 border + 1 content) rather than a fictitious value
-		// the editor would silently overshoot.
-		expect(computeEditorMaxHeight(6)).toBe(3);
-		expect(computeEditorMaxHeight(5)).toBe(3);
-		expect(computeEditorMaxHeight(4)).toBe(3);
-		expect(computeEditorMaxHeight(1)).toBe(3);
-	});
+	}
 });

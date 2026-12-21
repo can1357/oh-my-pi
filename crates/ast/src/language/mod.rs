@@ -8,7 +8,7 @@ pub mod grammar;
 mod parsers;
 pub mod wasm_grammars;
 
-use std::{borrow::Cow, collections::HashMap, fmt, path::Path, sync::LazyLock};
+use std::{borrow::Cow, fmt, path::Path, sync::LazyLock};
 
 use ast_grep_core::{
 	AstGrep, Doc, Language, Node,
@@ -276,17 +276,15 @@ impl LanguageExt for Html {
 	fn extract_injections<L: LanguageExt>(
 		&self,
 		root: Node<StrDoc<L>>,
-	) -> HashMap<String, Vec<TSRange>> {
+	) -> Vec<(String, Vec<TSRange>)> {
 		let lang = root.lang();
-		let mut map = HashMap::new();
+		let mut injections = Vec::new();
 		let matcher = KindMatcher::new("script_element", lang.clone());
 		for script in root.find_all(matcher) {
 			let injected = find_html_lang(&script).unwrap_or_else(|| "js".into());
 			let content = script.children().find(|c| c.kind() == "raw_text");
 			if let Some(content) = content {
-				map.entry(injected)
-					.or_insert_with(Vec::new)
-					.push(node_to_range(&content));
+				injections.push((injected, vec![node_to_range(&content)]));
 			}
 		}
 		let matcher = KindMatcher::new("style_element", lang.clone());
@@ -294,12 +292,10 @@ impl LanguageExt for Html {
 			let injected = find_html_lang(&style).unwrap_or_else(|| "css".into());
 			let content = style.children().find(|c| c.kind() == "raw_text");
 			if let Some(content) = content {
-				map.entry(injected)
-					.or_insert_with(Vec::new)
-					.push(node_to_range(&content));
+				injections.push((injected, vec![node_to_range(&content)]));
 			}
 		}
-		map
+		injections
 	}
 }
 
@@ -476,8 +472,16 @@ impl SupportLang {
 	}
 
 	pub fn from_alias(value: &str) -> Option<Self> {
-		let lowered = value.trim().to_ascii_lowercase();
-		LANG_ALIASES.get(lowered.as_str()).copied()
+		// Aliases are short ASCII keys: a longer value matches none of them.
+		let value = value.trim();
+		let mut buf = [0u8; MAX_ALIAS_BYTES];
+		let lowered = buf.get_mut(..value.len())?;
+		lowered.copy_from_slice(value.as_bytes());
+		lowered.make_ascii_lowercase();
+		// Cannot fail: ASCII-lowercasing a copy of a `&str` keeps it UTF-8.
+		LANG_ALIASES
+			.get(std::str::from_utf8(lowered).ok()?)
+			.copied()
 	}
 
 	pub fn from_path(path: &Path) -> Option<Self> {
@@ -641,10 +645,10 @@ impl LanguageExt for SupportLang {
 	fn extract_injections<L: LanguageExt>(
 		&self,
 		root: Node<StrDoc<L>>,
-	) -> HashMap<String, Vec<TSRange>> {
+	) -> Vec<(String, Vec<TSRange>)> {
 		match self {
 			Self::Html => Html.extract_injections(root),
-			_ => HashMap::new(),
+			_ => Vec::new(),
 		}
 	}
 }
@@ -779,6 +783,10 @@ fn from_extension(path: &Path) -> Option<SupportLang> {
 			.any(|known| known.eq_ignore_ascii_case(ext))
 	})
 }
+
+/// Longest [`LANG_ALIASES`] key, in bytes, that [`SupportLang::from_alias`]
+/// can match.
+const MAX_ALIAS_BYTES: usize = 32;
 
 static LANG_ALIASES: phf::Map<&'static str, SupportLang> = phf_map! {
 "astro"          => SupportLang::Astro,
@@ -944,6 +952,17 @@ static LANG_ALIASES: phf::Map<&'static str, SupportLang> = phf_map! {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn every_alias_fits_the_from_alias_buffer() {
+		for alias in LANG_ALIASES.keys() {
+			assert!(alias.len() <= MAX_ALIAS_BYTES, "{alias} exceeds MAX_ALIAS_BYTES");
+			assert_eq!(
+				SupportLang::from_alias(&alias.to_ascii_uppercase()),
+				LANG_ALIASES.get(alias).copied()
+			);
+		}
+	}
 
 	#[test]
 	fn infers_cuda_sources_and_headers_as_cpp() {

@@ -7,9 +7,9 @@
  *
  * Only the `http/protobuf` transport is supported — an
  * `OTEL_EXPORTER_OTLP*_PROTOCOL` of `grpc` or `http/json` declines rather than
- * misrouting protobuf payloads. The exporter line is pinned to the 0.218/2.7
- * family validated under Bun; the 1.x OTLP line deadlocks when its
- * `req.on("close")` handler fires after a successful export.
+ * misrouting protobuf payloads. The exporter line is pinned to the 0.301/3.1
+ * family validated under Bun by the real-export tests; the 1.x OTLP line
+ * deadlocks when its `req.on("close")` handler fires after a successful export.
  */
 import type {
 	AgentRunCoverage,
@@ -21,17 +21,19 @@ import type {
 	CostEstimatorContext,
 	ToolStatus,
 } from "@oh-my-pi/pi-agent-core";
-import { $otelEnv, logger, postmortem, untilAborted, withOmpOtelEnv } from "@oh-my-pi/pi-utils";
+import { $env, $flag, $otelEnv, logger, postmortem, untilAborted, withOmpOtelEnv } from "@oh-my-pi/pi-utils";
 import {
 	type Attributes,
-	type AttributeValue,
 	type Counter,
 	context,
 	type Histogram,
+	logs,
+	type Logger as OtelLogger,
 	type Meter,
 	metrics,
+	SeverityNumber,
+	trace,
 } from "@opentelemetry/api";
-import { type LogAttributes, logs, type Logger as OtelLogger, SeverityNumber } from "@opentelemetry/api-logs";
 import { AsyncLocalStorageContextManager } from "@opentelemetry/context-async-hooks";
 import { OTLPLogExporter } from "@opentelemetry/exporter-logs-otlp-proto";
 import { OTLPMetricExporter } from "@opentelemetry/exporter-metrics-otlp-proto";
@@ -39,9 +41,9 @@ import { OTLPTraceExporter } from "@opentelemetry/exporter-trace-otlp-proto";
 import { detectResources, envDetector, resourceFromAttributes } from "@opentelemetry/resources";
 import { BatchLogRecordProcessor, LoggerProvider } from "@opentelemetry/sdk-logs";
 import { MeterProvider, PeriodicExportingMetricReader } from "@opentelemetry/sdk-metrics";
-import { BatchSpanProcessor } from "@opentelemetry/sdk-trace-base";
-import { NodeTracerProvider } from "@opentelemetry/sdk-trace-node";
+import { BatchSpanProcessor, TracerProvider } from "@opentelemetry/sdk-trace";
 import type { TelemetryModelPricingResolver, TelemetrySignalConfig } from "./telemetry-export";
+import { withJudgmentAttributes } from "./telemetry-judgment";
 
 /**
  * Periodic flush interval. A long-lived `omp` process (the ACP server is
@@ -72,7 +74,7 @@ const LOG_LEVEL_WEIGHT: Record<logger.LogLevel, number> = {
 
 const TOOL_STATUSES = ["ok", "error", "skipped", "blocked", "timeout", "aborted"] satisfies readonly ToolStatus[];
 
-let traceProvider: NodeTracerProvider | undefined;
+let traceProvider: TracerProvider | undefined;
 let logProvider: LoggerProvider | undefined;
 let meterProvider: MeterProvider | undefined;
 let metricRecorder: AgentMetricRecorder | undefined;
@@ -129,9 +131,11 @@ export function createTelemetryExportConfig(
 		(modelPricingResolver
 			? (context: CostEstimatorContext) => estimateProviderCost(context, modelPricingResolver)
 			: undefined);
-	return {
+	const userId = config?.userId ?? ($env.OMP_OTEL_USER_ID || undefined);
+	const exportConfig: AgentTelemetryConfig = {
 		...config,
 		...(costEstimator ? { costEstimator } : {}),
+		...(userId ? { userId } : {}),
 		onChatUsage: async event => {
 			await config?.onChatUsage?.(event);
 			metricRecorder?.recordChatUsage(event);
@@ -146,13 +150,31 @@ export function createTelemetryExportConfig(
 			emitTelemetryWarningLog(warning);
 		},
 	};
+	return $flag("OMP_OTEL_JUDGMENT_ATTRIBUTES") ? withJudgmentAttributes(exportConfig) : exportConfig;
+}
+
+/**
+ * Per-attribute value cap from `OTEL_SPAN_ATTRIBUTE_VALUE_LENGTH_LIMIT`, falling
+ * back to `OTEL_ATTRIBUTE_VALUE_LENGTH_LIMIT` as the spec orders them. The SDK
+ * reads neither itself and defaults to no cap, so captured prompts and tool
+ * results can outgrow a backend's span size limit. An invalid value is ignored,
+ * so an unparsable span-specific limit still leaves the general one in effect.
+ */
+function spanAttributeValueLengthLimit(): number | undefined {
+	for (const name of ["OTEL_SPAN_ATTRIBUTE_VALUE_LENGTH_LIMIT", "OTEL_ATTRIBUTE_VALUE_LENGTH_LIMIT"]) {
+		const raw = $otelEnv(name)?.trim();
+		if (!raw) continue;
+		const limit = Number(raw);
+		if (Number.isInteger(limit) && limit >= 0) return limit;
+	}
+	return undefined;
 }
 
 /**
  * Register global trace/log/meter providers for the enabled signals.
  *
  * The OpenTelemetry SDK reads its `OTEL_*` configuration (exporter endpoint,
- * headers, timeouts, resource attributes, sampler, batch limits) from
+ * headers, timeouts, compression, resource attributes) from
  * `process.env` at construction. OMP keeps the values from its own `.env` files
  * out of the process environment, so everything that constructs SDK objects runs
  * in one synchronous {@link withOmpOtelEnv} window. Nothing here awaits, and the
@@ -171,11 +193,14 @@ export async function registerProviders(signalConfig: TelemetrySignalConfig): Pr
 
 		if (signalConfig.trace) {
 			const exporter = new OTLPTraceExporter();
-			traceProvider = new NodeTracerProvider({
+			const attributeValueLengthLimit = spanAttributeValueLengthLimit();
+			traceProvider = new TracerProvider({
 				resource,
-				spanProcessors: [new BatchSpanProcessor(exporter)],
+				spanProcessors: [new BatchSpanProcessor({ exporter })],
+				...(attributeValueLengthLimit === undefined ? {} : { spanLimits: { attributeValueLengthLimit } }),
 			});
-			traceProvider.register({ contextManager: new AsyncLocalStorageContextManager().enable() });
+			trace.setGlobalTracerProvider(traceProvider);
+			context.setGlobalContextManager(new AsyncLocalStorageContextManager().enable());
 		}
 
 		if (signalConfig.metric) {
@@ -403,7 +428,7 @@ function emitTelemetryWarningLog(warning: AgentTelemetryWarning): void {
 function emitOtelLog(
 	level: logger.LogLevel,
 	body: string,
-	attributes: LogAttributes,
+	attributes: Attributes,
 	eventName: string,
 	timestamp = new Date(),
 ): void {
@@ -440,8 +465,8 @@ function parseOtelLogLevel(raw: string | undefined): OtelLogLevel {
 	}
 }
 
-function logAttributesFromContext(input: Record<string, unknown> | undefined): LogAttributes {
-	const out: LogAttributes = { "process.pid": process.pid };
+function logAttributesFromContext(input: Record<string, unknown> | undefined): Attributes {
+	const out: Attributes = { "process.pid": process.pid };
 	if (!input) return out;
 	for (const key in input) {
 		const attr = logAttributeValue(input[key]);
@@ -450,7 +475,7 @@ function logAttributesFromContext(input: Record<string, unknown> | undefined): L
 	return out;
 }
 
-function logAttributeValue(value: unknown): AttributeValue | undefined {
+function logAttributeValue(value: unknown): string | number | boolean | undefined {
 	if (value === undefined || value === null) return undefined;
 	if (typeof value === "string" || typeof value === "number" || typeof value === "boolean") return value;
 	if (value instanceof Error) {

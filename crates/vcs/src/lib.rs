@@ -143,13 +143,14 @@ impl Repo {
 			Self::Jj(workspace) => {
 				require_jj_diff_options(options)?;
 				// Jujutsu rendering has no cap to enforce (`JjWorkspace::diff_text`
-				// takes no byte budget), so a caller-supplied `max_bytes` would
-				// silently go unhonored here; refuse it instead of pretending to
-				// bound memory we cannot bound. `changed_files`/`numstat` below
-				// share `require_jj_diff_options` for the cached/base/head checks
-				// but never render text, so a `max_bytes` inert for them must not
-				// be rejected (see the P2 finding on this validator).
-				if options.max_bytes.is_some() {
+				// takes no byte budget), so a caller-supplied `max_bytes` or
+				// `max_input_bytes` would silently go unhonored here; refuse them
+				// instead of pretending to bound memory we cannot bound.
+				// `changed_files`/`numstat` below share `require_jj_diff_options`
+				// for the cached/base/head checks but never render text, so caps
+				// inert for them must not be rejected (see the P2 finding on this
+				// validator).
+				if options.max_bytes.is_some() || options.max_input_bytes.is_some() {
 					return Err(Error::Unsupported {
 						operation: "diffMaxBytes",
 						backend:   VcsKind::Jj,
@@ -406,6 +407,15 @@ mod tests {
 			.unwrap_err();
 		assert_eq!(capped.kind(), "Unsupported");
 		assert!(matches!(capped, Error::Unsupported {
+			operation: "diffMaxBytes",
+			backend:   VcsKind::Jj,
+		}));
+
+		let input_capped = repo
+			.diff_text(&DiffOptions { max_input_bytes: Some(1024), ..DiffOptions::default() })
+			.unwrap_err();
+		assert_eq!(input_capped.kind(), "Unsupported");
+		assert!(matches!(input_capped, Error::Unsupported {
 			operation: "diffMaxBytes",
 			backend:   VcsKind::Jj,
 		}));

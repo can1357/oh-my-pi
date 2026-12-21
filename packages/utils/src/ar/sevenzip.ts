@@ -1,7 +1,12 @@
 import { crc32 } from "./checksums";
 import { ArchiveError } from "./error";
 import { assertArchiveMemberSizeField, assertEntryCount, assertIndexSize, assertInMemorySize } from "./limits";
-import { assertArchivePathBytes, assertArchivePathString, normalizeArchiveEntryPath } from "./paths";
+import {
+	assertArchivePathBytes,
+	assertArchivePathString,
+	canonicalLinkTarget,
+	normalizeArchiveEntryPath,
+} from "./paths";
 import {
 	type SevenZipBindPair,
 	type SevenZipCoder,
@@ -404,27 +409,29 @@ function parseNames(reader: HeaderReader, count: number, external: Uint8Array[],
 	return names;
 }
 
-function parseTimes(reader: HeaderReader, count: number, external: Uint8Array[]): Array<number | undefined> {
+/**
+ * Read a per-file property vector: a defined-bit vector, then one `readValue` per defined file from the
+ * property stream; undefined entries stay undefined.
+ */
+function parseDefinedProperty(
+	reader: HeaderReader,
+	count: number,
+	external: Uint8Array[],
+	readValue: (values: HeaderReader) => number | undefined,
+): Array<number | undefined> {
 	const defined = readDefinedVector(reader, count);
 	const values = selectPropertyStream(reader, external);
 	// oxlint-disable-next-line unicorn/no-new-array -- length preallocation
 	const result = new Array<number | undefined>(count);
-	for (let index = 0; index < count; index++)
-		if (defined[index]) {
-			const ticks = values.readUInt64BigInt();
-			const milliseconds = Number(ticks / 10_000n) - FILETIME_EPOCH_MS;
-			if (Number.isFinite(milliseconds)) result[index] = milliseconds;
-		}
+	for (let index = 0; index < count; index++) if (defined[index]) result[index] = readValue(values);
 	return result;
 }
 
-function parseAttributes(reader: HeaderReader, count: number, external: Uint8Array[]): Array<number | undefined> {
-	const defined = readDefinedVector(reader, count);
-	const values = selectPropertyStream(reader, external);
-	// oxlint-disable-next-line unicorn/no-new-array -- length preallocation
-	const result = new Array<number | undefined>(count);
-	for (let index = 0; index < count; index++) if (defined[index]) result[index] = values.readUInt32();
-	return result;
+function parseTimes(reader: HeaderReader, count: number, external: Uint8Array[]): Array<number | undefined> {
+	return parseDefinedProperty(reader, count, external, values => {
+		const milliseconds = Number(values.readUInt64BigInt() / 10_000n) - FILETIME_EPOCH_MS;
+		return Number.isFinite(milliseconds) ? milliseconds : undefined;
+	});
 }
 
 function parseFilesInfo(reader: HeaderReader, external: Uint8Array[], options: FormatReadOptions): FileMetadata {
@@ -453,7 +460,8 @@ function parseFilesInfo(reader: HeaderReader, external: Uint8Array[], options: F
 		else if (id === 16) metadata.antiFiles = readBoolVector(property, metadata.emptyStreams.filter(Boolean).length);
 		else if (id === 17) metadata.names = parseNames(property, count, external, options.limits.maxPathBytes);
 		else if (id === 20) metadata.mtimes = parseTimes(property, count, external);
-		else if (id === 21) metadata.attributes = parseAttributes(property, count, external);
+		else if (id === 21)
+			metadata.attributes = parseDefinedProperty(property, count, external, values => values.readUInt32());
 		else if (id === 25)
 			while (property.remaining > 0)
 				if (property.readByte() !== 0) throw new ArchiveError("Invalid non-zero 7z dummy property");
@@ -528,21 +536,6 @@ class EmptyMemberSource implements MemberSource {
 }
 
 const EMPTY_MEMBER_SOURCE = new EmptyMemberSource();
-
-function canonicalLinkTarget(recordPath: string, rawTarget: string): { targetPath: string; resolveTarget: boolean } {
-	const portable = rawTarget.replace(/\\/g, "/");
-	if (portable.startsWith("/")) return { targetPath: portable, resolveTarget: false };
-	const parts = recordPath.split("/");
-	parts.pop();
-	for (const part of portable.split("/")) {
-		if (!part || part === ".") continue;
-		if (part === "..") {
-			if (parts.length === 0) return { targetPath: portable, resolveTarget: false };
-			parts.pop();
-		} else parts.push(part);
-	}
-	return { targetPath: parts.join("/"), resolveTarget: true };
-}
 
 async function buildEntries(
 	source: ByteSource,

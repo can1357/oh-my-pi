@@ -1,5 +1,5 @@
 import { untilAborted } from "@oh-my-pi/pi-utils";
-import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
+import { ToolError } from "../../tool-errors";
 import type { Page } from "puppeteer-core";
 
 /** Result returned after enabling React introspection and reloading the page. */
@@ -7,9 +7,6 @@ export interface ReactEnableResult {
 	installed: boolean;
 	reactVersion?: string;
 }
-
-/** Error message shared by React helpers when their required hook is absent. */
-export const REACT_HOOK_REQUIRED_MESSAGE = "React DevTools hook not installed — call tab.reactEnable() first";
 
 /** Result shape every page-side React helper returns before `requireReactHookResult` unwraps it. */
 export interface ReactPageEnvelope<T> {
@@ -44,44 +41,12 @@ export const REACT_HOOK_INIT_SOURCE = `(() => {
 		if (fiber.tag === 7) return "Fragment";
 		return null;
 	};
-	const fiberType = fiber => {
-		switch (fiber.tag) {
-			case 0:
-			case 2:
-				return "function";
-			case 1:
-				return "class";
-			case 5:
-			case 6:
-				return "host";
-			case 7:
-				return "fragment";
-			case 8:
-				return "mode";
-			case 9:
-				return "consumer";
-			case 10:
-				return "provider";
-			case 11:
-				return "forwardRef";
-			case 12:
-				return "profiler";
-			case 13:
-				return "suspense";
-			case 14:
-			case 15:
-				return "memo";
-			case 16:
-				return "lazy";
-			case 19:
-				return "suspense-list";
-			case 22:
-			case 23:
-				return "offscreen";
-			default:
-				return "other";
-		}
+	const FIBER_TYPES = {
+		0: "function", 1: "class", 2: "function", 5: "host", 6: "host", 7: "fragment", 8: "mode", 9: "consumer",
+		10: "provider", 11: "forwardRef", 12: "profiler", 13: "suspense", 14: "memo", 15: "memo", 16: "lazy",
+		19: "suspense-list", 22: "offscreen", 23: "offscreen",
 	};
+	const fiberType = fiber => FIBER_TYPES[fiber.tag] || "other";
 	const getFiberId = fiber => {
 		let id = fiberIds.get(fiber);
 		if (id === undefined && fiber.alternate) id = fiberIds.get(fiber.alternate);
@@ -93,12 +58,8 @@ export const REACT_HOOK_INIT_SOURCE = `(() => {
 	};
 	const didRender = fiber => {
 		const previous = fiber.alternate;
-		return (
-			!previous ||
-			fiber.flags !== 0 ||
-			fiber.memoizedProps !== previous.memoizedProps ||
-			fiber.memoizedState !== previous.memoizedState
-		);
+		if (!previous || fiber.flags !== 0) return true;
+		return fiber.memoizedProps !== previous.memoizedProps || fiber.memoizedState !== previous.memoizedState;
 	};
 	const walkCommit = rootFiber => {
 		const stack = rootFiber ? [rootFiber] : [];
@@ -130,12 +91,8 @@ export const REACT_HOOK_INIT_SOURCE = `(() => {
 			return id;
 		},
 		getFiberRoots(rendererId) {
-			let rendererRoots = roots.get(rendererId);
-			if (!rendererRoots) {
-				rendererRoots = new Set();
-				roots.set(rendererId, rendererRoots);
-			}
-			return rendererRoots;
+			if (!roots.has(rendererId)) roots.set(rendererId, new Set());
+			return roots.get(rendererId);
 		},
 		onCommitFiberRoot(rendererId, root) {
 			this.getFiberRoots(rendererId).add(root);
@@ -150,40 +107,22 @@ export const REACT_HOOK_INIT_SOURCE = `(() => {
 		},
 	};
 	Object.defineProperty(hook, "__ompReact", {
-		value: {
-			roots,
-			fiberIds,
-			fibersById,
-			dynamicSuspenseIds,
-			recording,
-			fiberName,
-			fiberType,
-			getFiberId,
-		},
+		value: { roots, fiberIds, fibersById, dynamicSuspenseIds, recording, fiberName, fiberType, getFiberId },
 	});
 	try {
-		Object.defineProperty(globalThis, "__REACT_DEVTOOLS_GLOBAL_HOOK__", {
-			value: hook,
-			configurable: true,
-		});
+		Object.defineProperty(globalThis, "__REACT_DEVTOOLS_GLOBAL_HOOK__", { value: hook, configurable: true });
 	} catch {
 		globalThis.__REACT_DEVTOOLS_GLOBAL_HOOK__ = hook;
 	}
 	return true;
 })()`;
 
-/** Page expression reporting whether the hook is installed and the first renderer's React version (`ReactEnableResult`). */
-export const REACT_ENABLE_READ_SOURCE = `(() => {
+/** Page expression reporting whether the hook is installed and the first renderer's React version. */
+const REACT_ENABLE_READ_SOURCE = `(() => {
 	const hook = globalThis.__REACT_DEVTOOLS_GLOBAL_HOOK__;
 	if (!hook || !hook.__ompReact) return { installed: false };
-	let reactVersion;
-	for (const renderer of hook.renderers.values()) {
-		if (renderer && typeof renderer.version === "string") {
-			reactVersion = renderer.version;
-			break;
-		}
-	}
-	return { installed: true, reactVersion };
+	const renderer = [...hook.renderers.values()].find(entry => entry && typeof entry.version === "string");
+	return { installed: true, reactVersion: renderer && renderer.version };
 })()`;
 
 /** Backend-neutral page access used by the React and Web Vitals helpers. */
@@ -221,6 +160,7 @@ export async function enableReact(host: ReactPageHost, signal?: AbortSignal): Pr
 
 /** Unwrap a page-side React helper result or throw the shared missing-hook error. */
 export function requireReactHookResult<T>(result: ReactPageEnvelope<T>): T {
-	if (result.missingHook || result.value === undefined) throw new ToolError(REACT_HOOK_REQUIRED_MESSAGE);
+	if (result.missingHook || result.value === undefined)
+		throw new ToolError("React DevTools hook not installed — call tab.reactEnable() first");
 	return result.value;
 }

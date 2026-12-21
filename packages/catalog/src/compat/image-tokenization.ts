@@ -6,7 +6,7 @@
  */
 import { isRecord } from "@oh-my-pi/pi-utils/type-guards";
 import { classifyModel } from "../identity";
-import { resolveCascade } from "./cascade";
+import { resolveCascade, resolveCascadeCatalogAxis } from "./cascade";
 import type { ModelIdentity } from "./types";
 
 /** OpenAI image `detail` levels; `undefined` means the provider default (`auto`). */
@@ -83,13 +83,13 @@ export interface ImageTokenizationTarget {
 	identity?: Pick<ModelIdentity, "class" | "family" | "revision">;
 }
 
-/** Catalog axes for `target`'s identity on its host and wire API. */
-function resolveImageAxes(target: ImageTokenizationTarget): Record<string, unknown> {
+/** Build a cascade resolve target from `target`'s identity, host, and wire API. */
+function toResolveTarget(target: ImageTokenizationTarget) {
 	const provider = target.provider ?? "";
 	const model = target.id ?? "";
 	const identity: Pick<ModelIdentity, "class" | "family" | "revision"> =
 		target.identity ?? (model ? classifyModel(provider, model, { lenient: true }) : UNCLASSIFIED);
-	return resolveCascade({
+	return {
 		provider,
 		api: target.api ?? "",
 		class: identity.class,
@@ -97,7 +97,12 @@ function resolveImageAxes(target: ImageTokenizationTarget): Record<string, unkno
 		reasoning: false,
 		...(identity.family !== undefined && { family: identity.family }),
 		...(identity.revision !== undefined && { revision: identity.revision }),
-	}).catalog;
+	};
+}
+
+/** Catalog axes for `target`'s identity on its host and wire API. */
+function resolveImageAxes(target: ImageTokenizationTarget): Record<string, unknown> {
+	return resolveCascade(toResolveTarget(target)).catalog;
 }
 
 /**
@@ -117,6 +122,24 @@ export function resolveImageTokenization(target: ImageTokenizationTarget): Image
 export function resolveImageMaxEdge(target: ImageTokenizationTarget): number | undefined {
 	const edge = resolveImageAxes(target).imageMaxEdge;
 	return typeof edge === "number" && edge > 0 ? edge : undefined;
+}
+
+/** Benchmarked Snapcompact grid for the reader, if the catalog pins one. */
+export function resolveSnapcompactVariant(target: ImageTokenizationTarget): string | undefined {
+	const variant = resolveImageAxes(target).snapcompactVariant;
+	return typeof variant === "string" ? variant : undefined;
+}
+
+/** Largest frame edge, in pixels, at which foveated archives may use a denser middle grid. */
+export function resolveSnapcompactDenseMaxFrameSize(target: ImageTokenizationTarget): number | undefined {
+	const size = resolveCascadeCatalogAxis(toResolveTarget(target), "snapcompactDenseMaxFrameSize");
+	return typeof size === "number" && size > 0 ? size : undefined;
+}
+
+/** Snapcompact frame edge for the reader's resolution tier, if the catalog sizes it past its grid's own. */
+export function resolveSnapcompactFrameSize(target: ImageTokenizationTarget): number | undefined {
+	const size = resolveImageAxes(target).snapcompactFrameSize;
+	return typeof size === "number" && size > 0 ? size : undefined;
 }
 
 /**

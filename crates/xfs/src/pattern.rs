@@ -8,8 +8,9 @@
 //! **/     leading: any (possibly empty) run of whole directories
 //! /**     trailing: '/' followed by anything
 //! /**/    '/' or '/…/'
-//! [a-z]   byte class; [!…] and [^…] negate (negated classes match '/')
-//! {a,b}   alternatives (empty alternatives are dropped)
+//! [a-z]   byte class; [!…] and [^…] negate; no class matches '/'
+//! {a,b}   alternatives; an empty one matches the empty string, as in shell
+//!         brace expansion (`a{,.bak}` matches `a` and `a.bak`)
 //! \c      literal c
 //! ```
 //!
@@ -33,7 +34,11 @@ use std::fmt;
 pub struct Dialect {
 	/// Treat a `[` without a closing `]` as a literal (gitignore rules)
 	/// instead of rejecting the pattern.
-	pub allow_unclosed_class: bool,
+	pub allow_unclosed_class:    bool,
+	/// Drop empty alternatives (`{,x}` is `{x}`) as globset does by default
+	/// (gitignore rules, via the `ignore` crate) instead of matching the
+	/// empty string.
+	pub drop_empty_alternatives: bool,
 }
 
 /// A malformed pattern: an unclosed class (unless allowed), a dangling
@@ -87,7 +92,7 @@ impl Glob {
 		if matches!(toks.as_slice(), [Tok::RecPrefix]) {
 			return Ok(Self { alts: Vec::new(), all: true });
 		}
-		let seqs = expand_alts(toks, MAX_ALTERNATIVES)
+		let seqs = expand_alts(toks, MAX_ALTERNATIVES, dialect.drop_empty_alternatives)
 			.ok_or_else(|| PatternError::new(pattern, "too many alternatives"))?;
 		Ok(Self { alts: seqs.into_iter().map(Alt::compile).collect(), all: false })
 	}
@@ -145,7 +150,7 @@ impl Glob {
 	}
 
 	/// The most `/`-separated components a matching path can have, or `None`
-	/// when a `**` or a class matching `/` makes it unbounded.
+	/// when a `**` makes it unbounded.
 	pub fn max_depth(&self) -> Option<usize> {
 		if self.all {
 			return None;
@@ -203,7 +208,7 @@ impl Tok {
 }
 
 const fn class_matches(neg: bool, set: &ByteSet, b: u8) -> bool {
-	set.has(b) != neg
+	b != b'/' && set.has(b) != neg
 }
 
 /// Port of globset's parser, including its handling of `**` inside
@@ -449,9 +454,10 @@ fn add_class_span(set: &mut ByteSet, lo: char, hi: char) {
 }
 
 /// Flattens alternates into plain token sequences, merging adjacent
-/// literals. Empty alternatives are dropped as in globset; an alternate whose
-/// every branch is empty matches the empty string. `None` past `limit`.
-fn expand_alts(toks: Vec<Tok>, limit: usize) -> Option<Vec<Vec<Tok>>> {
+/// literals. An empty alternative matches the empty string unless
+/// `drop_empty` (globset's default), where it is dropped; an alternate whose
+/// every branch is empty still matches the empty string. `None` past `limit`.
+fn expand_alts(toks: Vec<Tok>, limit: usize, drop_empty: bool) -> Option<Vec<Vec<Tok>>> {
 	if !toks.iter().any(|t| matches!(t, Tok::Alt(_))) {
 		return Some(vec![toks]);
 	}
@@ -460,16 +466,23 @@ fn expand_alts(toks: Vec<Tok>, limit: usize) -> Option<Vec<Vec<Tok>>> {
 		let alts = match t {
 			Tok::Alt(alts) => alts,
 			t => {
-				for seq in &mut seqs {
-					append_tok(seq, t.clone());
+				if let Some((last, rest)) = seqs.split_last_mut() {
+					for seq in rest {
+						append_tok(seq, t.clone());
+					}
+					append_tok(last, t);
 				}
 				continue;
 			},
 		};
 		let mut branches = Vec::new();
+		let mut has_empty = false;
 		for alt in alts {
 			if !alt.is_empty() {
-				branches.extend(expand_alts(alt, limit)?);
+				branches.extend(expand_alts(alt, limit, drop_empty)?);
+			} else if !drop_empty && !has_empty {
+				has_empty = true;
+				branches.push(Vec::new());
 			}
 		}
 		if branches.is_empty() {
@@ -569,7 +582,6 @@ impl Alt {
 				for t in &self.toks {
 					match t {
 						Tok::Lit(lit) => depth += memchr::memchr_iter(b'/', lit).count(),
-						Tok::Class { neg, set } if class_matches(*neg, set, b'/') => return None,
 						Tok::RecPrefix | Tok::RecSuffix | Tok::RecMiddle => return None,
 						_ => {},
 					}
@@ -598,7 +610,6 @@ impl Alt {
 fn can_match_slash(toks: &[Tok]) -> bool {
 	toks.iter().any(|t| match t {
 		Tok::Lit(lit) => lit.contains(&b'/'),
-		Tok::Class { neg, set } => class_matches(*neg, set, b'/'),
 		Tok::RecPrefix | Tok::RecSuffix | Tok::RecMiddle => true,
 		_ => false,
 	})

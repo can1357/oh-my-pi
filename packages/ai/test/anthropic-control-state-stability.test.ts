@@ -1,18 +1,12 @@
 import { describe, expect, it } from "bun:test";
 import { streamAnthropic } from "@oh-my-pi/pi-ai/providers/anthropic";
 import type { AssistantMessage, Context, Message } from "@oh-my-pi/pi-ai/types";
-import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
+import { assistantMessage, testModel, toolResultMessage } from "./helpers/uai2";
 
-const MODEL = buildModel({
-	id: "claude-fable-5-1",
-	name: "claude-fable-5-1",
-	api: "anthropic-messages",
-	provider: "anthropic",
+const MODEL = testModel("anthropic-messages", "anthropic", "claude-fable-5-1", {
 	baseUrl: "https://api.anthropic.com",
-	reasoning: true,
 	input: ["text", "image"],
-	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
 	contextWindow: 1_000_000,
 	maxTokens: 128_000,
 });
@@ -29,23 +23,7 @@ function user(text: string, steering?: boolean): Message {
 	return { role: "user", content: [{ type: "text", text }], attribution: "user", steering, timestamp: clock++ };
 }
 function assistant(content: AssistantMessage["content"], stopReason: AssistantMessage["stopReason"]): AssistantMessage {
-	return {
-		role: "assistant",
-		content,
-		api: "anthropic-messages",
-		provider: "anthropic",
-		model: MODEL.id,
-		usage: {
-			input: 0,
-			output: 0,
-			cacheRead: 0,
-			cacheWrite: 0,
-			totalTokens: 0,
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-		},
-		stopReason,
-		timestamp: clock++,
-	};
+	return assistantMessage(content, { model: MODEL.id, stopReason, timestamp: clock++ });
 }
 function reply(text: string): AssistantMessage {
 	return assistant(
@@ -155,12 +133,18 @@ function expectValidSystemPlacement(payload: Payload): void {
 	});
 }
 
+/** First turn declares read+grep at high effort; the second withdraws grep and lowers effort. */
+async function removeGrepAndLowerEffort() {
+	const turn0 = [user("start")];
+	const first = await capture(turn0, Effort.High, { tools: [tool("read"), tool("grep")] });
+	const turn1 = [...turn0, answering(reply("ready"), first), user("continue")];
+	const changed = await capture(turn1, Effort.Low, { tools: [tool("read")], inactiveTools: [tool("grep")] });
+	return { first, turn1, changed };
+}
+
 describe("Anthropic controls derived from the transcript", () => {
 	it("replays a tool removal and an effort change from records so the next turn is a cache-stable continuation", async () => {
-		const turn0 = [user("start")];
-		const first = await capture(turn0, Effort.High, { tools: [tool("read"), tool("grep")] });
-		const turn1 = [...turn0, answering(reply("ready"), first), user("continue")];
-		const changed = await capture(turn1, Effort.Low, { tools: [tool("read")], inactiveTools: [tool("grep")] });
+		const { first, turn1, changed } = await removeGrepAndLowerEffort();
 
 		expect(changed.payload.tools?.map(declared => declared.name)).toEqual([wireName(first, 0), wireName(first, 1)]);
 		expect(changed.payload.output_config?.effort).toBe("high");
@@ -175,10 +159,7 @@ describe("Anthropic controls derived from the transcript", () => {
 	});
 
 	it("gives a side request the main request's messages as a byte-identical prefix", async () => {
-		const turn0 = [user("start")];
-		const first = await capture(turn0, Effort.High, { tools: [tool("read"), tool("grep")] });
-		const turn1 = [...turn0, answering(reply("ready"), first), user("continue")];
-		const changed = await capture(turn1, Effort.Low, { tools: [tool("read")], inactiveTools: [tool("grep")] });
+		const { first, turn1, changed } = await removeGrepAndLowerEffort();
 		const history = [...turn1, answering(reply("done"), changed), user("again")];
 		const options = { tools: [tool("read")], inactiveTools: [tool("grep")] };
 
@@ -193,6 +174,19 @@ describe("Anthropic controls derived from the transcript", () => {
 		expect(main.payload.messages.at(-1)?.role).toBe("user");
 		expect(withoutCacheControl(side.payload.tools)).toEqual(withoutCacheControl(main.payload.tools));
 		expectCacheStableContinuation(main.payload, side.payload);
+	});
+
+	it("declares an inactive tool deferred from the first request, so activating it leaves the declaration unchanged", async () => {
+		const turn0 = [user("start")];
+		const first = await capture(turn0, Effort.Low, { tools: [tool("read")], inactiveTools: [tool("goal")] });
+		expect(first.payload.tools?.map(declared => declared.defer_loading)).toEqual([undefined, true]);
+
+		const turn1 = [...turn0, answering(reply("ready"), first), user("/goal ship it")];
+		const activated = await capture(turn1, Effort.Low, { tools: [tool("read"), tool("goal")] });
+		// Anthropic re-writes the system and message caches when the tool declaration changes.
+		expect(withoutCacheControl(activated.payload.tools)).toEqual(withoutCacheControl(first.payload.tools));
+		expect(referencesTool(activated.payload, wireName(first, 1))).toBe(true);
+		expectCacheStableContinuation(first.payload, activated.payload);
 	});
 
 	it("drops a declared tool whose definition is no longer available", async () => {
@@ -236,14 +230,7 @@ describe("Anthropic controls derived from the transcript", () => {
 				),
 				first,
 			),
-			{
-				role: "toolResult",
-				toolCallId: "call_1",
-				toolName: "read",
-				content: [{ type: "text", text: "file contents" }],
-				isError: false,
-				timestamp: clock++,
-			} satisfies Message,
+			toolResultMessage("call_1", "file contents", { timestamp: clock++ }),
 		];
 		const withdrawn = { tools: [tool("read")], inactiveTools: [tool("grep")] };
 		// `grep` leaves the roster: a `tool_removal` control is sent after the tool result.

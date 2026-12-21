@@ -7,7 +7,7 @@ use std::{
 		fd::{AsRawFd, IntoRawFd, RawFd},
 		unix::{
 			ffi::OsStrExt,
-			fs::{DirBuilderExt, MetadataExt, PermissionsExt},
+			fs::{DirBuilderExt, FileExt, MetadataExt, PermissionsExt},
 		},
 	},
 	path::Path,
@@ -142,6 +142,50 @@ pub(crate) fn file_id(path: &Path, follow: bool) -> io::Result<FileId> {
 pub(crate) fn file_id_of(file: &fs::File) -> io::Result<FileId> {
 	let meta = file.metadata()?;
 	Ok(FileId::native(meta.dev(), meta.ino()))
+}
+
+/// What reusing an open of a file stands on: the file's identity, and who
+/// may open it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Stamp {
+	dev:  u64,
+	ino:  u64,
+	mode: u32,
+	uid:  u32,
+	gid:  u32,
+}
+
+impl Stamp {
+	fn of(meta: &fs::Metadata) -> Self {
+		Self {
+			dev:  meta.dev(),
+			ino:  meta.ino(),
+			mode: meta.mode(),
+			uid:  meta.uid(),
+			gid:  meta.gid(),
+		}
+	}
+}
+
+/// The stamp of `file` when it is a regular file.
+pub(crate) fn regular_stamp(file: &fs::File) -> Option<Stamp> {
+	let meta = file.metadata().ok()?;
+	meta.is_file().then(|| Stamp::of(&meta))
+}
+
+/// The stamp of what `path` names now, following symlinks.
+pub(crate) fn stamp(path: &Path) -> Option<Stamp> {
+	fs::metadata(path).ok().map(|meta| Stamp::of(&meta))
+}
+
+/// `pread`: reads at `offset`, leaving the file position alone.
+pub(crate) fn read_at(file: &fs::File, buf: &mut [u8], offset: u64) -> io::Result<usize> {
+	FileExt::read_at(file, buf, offset)
+}
+
+/// `pwrite`: writes at `offset`, leaving the file position alone.
+pub(crate) fn write_at(file: &fs::File, buf: &[u8], offset: u64) -> io::Result<usize> {
+	FileExt::write_at(file, buf, offset)
 }
 
 pub(crate) fn link_count(path: &Path, follow: bool) -> io::Result<u64> {

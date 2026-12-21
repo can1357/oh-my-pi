@@ -1,4 +1,4 @@
-import { describe, expect, test, vi } from "bun:test";
+import { afterEach, beforeEach, describe, expect, test, vi } from "bun:test";
 import { LRUCache } from "../src/lru";
 
 describe("LRUCache", () => {
@@ -17,7 +17,6 @@ describe("LRUCache", () => {
 		cache.delete("a");
 		cache.clear();
 
-		// Goldens retain the values formerly supplied by the upstream lru-cache runtime comparison.
 		expect({ initial, touched, disposed, size: cache.size }).toEqual({
 			initial: ["c", "b", "a"],
 			touched: ["a", "c", "b"],
@@ -48,7 +47,6 @@ describe("LRUCache", () => {
 		const afterOversized = { keys: [...cache.keys()], size: cache.size, calculatedSize: cache.calculatedSize };
 		cache.set("c", 3);
 
-		// Goldens retain the values formerly supplied by the upstream lru-cache runtime comparison.
 		expect({ afterEviction, afterOversized, disposed, calculatedSize: cache.calculatedSize }).toEqual({
 			afterEviction: { keys: ["c", "b"], size: 2, calculatedSize: 4 },
 			afterOversized: { keys: ["c"], size: 1, calculatedSize: 2 },
@@ -61,47 +59,39 @@ describe("LRUCache", () => {
 		});
 	});
 
-	test("matches stale has and peek behavior", async () => {
-		const disposed: [number, string, string][] = [];
-		const cache = new LRUCache<string, number>({
-			max: 2,
-			ttl: 8,
-			dispose: (value, key, reason) => disposed.push([value, key, reason]),
+	describe("TTL", () => {
+		let now: number;
+		beforeEach(() => {
+			now = 0;
+			vi.spyOn(performance, "now").mockImplementation(() => now);
 		});
-		cache.set("a", 1);
-		// Integration against the cache's performance-based clock requires real elapsed time.
-		await Bun.sleep(20);
-		const has = cache.has("a");
-		const peek = cache.peek("a");
-		const sizeBeforeGet = cache.size;
-		const get = cache.get("a");
+		afterEach(() => vi.restoreAllMocks());
 
-		// Golden retains the values formerly supplied by the upstream lru-cache runtime comparison.
-		expect({ has, peek, sizeBeforeGet, get, disposed }).toEqual({
-			has: false,
-			peek: undefined,
-			sizeBeforeGet: 1,
-			get: undefined,
-			disposed: [[1, "a", "expire"]],
+		test("stale has and peek do not dispose until get", () => {
+			const disposed: string[] = [];
+			const cache = new LRUCache<string, number>({
+				max: 2,
+				ttl: 8,
+				dispose: (value, key, reason) => disposed.push(`${key}:${value}:${reason}`),
+			});
+			cache.set("a", 1);
+			now = 20;
+			expect(cache.has("a")).toBe(false);
+			expect(cache.peek("a")).toBeUndefined();
+			expect(cache.size).toBe(1);
+			expect(cache.get("a")).toBeUndefined();
+			expect(disposed).toEqual(["a:1:expire"]);
 		});
-	});
 
-	test("matches updateAgeOnGet", () => {
-		// Drive the cache's performance.now() clock deterministically — the real
-		// clock version (30ms TTL, 20ms sleeps) raced CI load and flaked.
-		let now = 0;
-		const clock = vi.spyOn(performance, "now").mockImplementation(() => now);
-		try {
+		test("updateAgeOnGet extends TTL from the last successful read", () => {
 			const cache = new LRUCache<string, number>({ max: 2, ttl: 30, updateAgeOnGet: true });
 			cache.set("a", 1);
 			now = 20;
-			expect(cache.get("a")).toBe(1); // refreshes the entry's age to t=20
+			expect(cache.get("a")).toBe(1);
 			now = 40;
-			expect(cache.has("a")).toBe(true); // 20ms since refresh < 30ms TTL
+			expect(cache.has("a")).toBe(true);
 			now = 60;
-			expect(cache.has("a")).toBe(false); // 40ms since refresh > 30ms TTL
-		} finally {
-			clock.mockRestore();
-		}
+			expect(cache.has("a")).toBe(false);
+		});
 	});
 });

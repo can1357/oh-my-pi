@@ -1,14 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
-import * as fs from "node:fs/promises";
-import * as os from "node:os";
 import * as path from "node:path";
 import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { ClientBridge } from "@oh-my-pi/pi-coding-agent/session/client-bridge";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
-import type { ReadToolDetails } from "@oh-my-pi/pi-tui/tools/read";
+import type { ReadToolDetails } from "@oh-my-pi/pi-coding-agent/tools/details/read";
 import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
-import { removeWithRetries } from "@oh-my-pi/pi-utils";
+import { TempDir } from "@oh-my-pi/pi-utils";
 
 const BRIDGE_CONTENT = "// content from editor buffer\nexport function greet() { return 'bridge'; }\n";
 
@@ -33,26 +31,25 @@ function createSession(cwd: string, bridge?: ClientBridge): ToolSession {
 }
 
 describe("read tool ACP fs routing", () => {
-	let tmpDir: string;
+	let tmpDir: TempDir;
 
 	beforeEach(async () => {
-		tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "read-acp-fs-test-"));
+		tmpDir = await TempDir.create("read-acp-fs-test-");
 	});
 
 	afterEach(async () => {
-		await removeWithRetries(tmpDir);
+		await tmpDir.remove();
 	});
 
 	it("routes plain text reads through the bridge and does not call Bun.file().text()", async () => {
 		// .ts file so summarize would normally run (read.summarize.enabled defaults to true)
-		const filePath = path.join(tmpDir, "example.ts");
-		await fs.writeFile(filePath, "export function greet() { return 'disk'; }\n");
+		const filePath = tmpDir.join("example.ts");
+		await Bun.write(filePath, "export function greet() { return 'disk'; }\n");
 
 		const bridge: ClientBridge = {
 			capabilities: { readTextFile: true },
 			readTextFile: async () => BRIDGE_CONTENT,
 		};
-		const bridgeSpy = spyOn(bridge, "readTextFile");
 
 		// Wrap Bun.file() to detect any .text() calls
 		let textCallCount = 0;
@@ -70,17 +67,14 @@ describe("read tool ACP fs routing", () => {
 		);
 
 		try {
-			const session = createSession(tmpDir, bridge);
+			const session = createSession(tmpDir.path(), bridge);
 			const tool = new ReadTool(session);
 
 			const result = await tool.execute("call-1", { path: filePath });
 			const text = textOutput(result);
 
-			// Bridge content should appear in output
 			expect(text).toContain("content from editor buffer");
-			// Bridge readTextFile was invoked
-			expect(bridgeSpy).toHaveBeenCalled();
-			// Bun.file().text() must not have been called — bridge is source of truth
+			expect(text).not.toContain("return 'disk'");
 			expect(textCallCount).toBe(0);
 		} finally {
 			bunFileSpy.mockRestore();
@@ -88,8 +82,8 @@ describe("read tool ACP fs routing", () => {
 	});
 
 	it("applies requested line ranges to bridge content exactly once", async () => {
-		const filePath = path.join(tmpDir, "range.txt");
-		await fs.writeFile(filePath, "disk one\ndisk two\ndisk three\n");
+		const filePath = tmpDir.join("range.txt");
+		await Bun.write(filePath, "disk one\ndisk two\ndisk three\n");
 		const bridgeContent = "bridge one\nbridge two\nbridge three\n";
 		const bridge: ClientBridge = {
 			capabilities: { readTextFile: true },
@@ -101,7 +95,7 @@ describe("read tool ACP fs routing", () => {
 			},
 		};
 
-		const session = createSession(tmpDir, bridge);
+		const session = createSession(tmpDir.path(), bridge);
 		const tool = new ReadTool(session);
 
 		const result = await tool.execute("call-range", { path: `${filePath}:2+1` });

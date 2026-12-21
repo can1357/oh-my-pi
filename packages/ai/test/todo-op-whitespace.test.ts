@@ -1,213 +1,76 @@
-import { describe, expect, it } from "bun:test";
+import { expect, it } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
 import type { Tool } from "@oh-my-pi/pi-ai/types";
 import { validateToolArguments } from "@oh-my-pi/pi-ai/utils/validation";
 
-describe("Tool argument whitespace normalization", () => {
-	it("trims trailing whitespace from enum strings before validation", () => {
-		const tool: Tool = {
-			name: "todo",
-			description: "",
-			parameters: type({
-				op: type.enumeration(["append", "done", "drop", "init", "rm", "start", "view"]),
-				items: type("string").array().optional(),
-			}),
-		};
+function check(
+	name: string,
+	parameters: Tool["parameters"],
+	args: Record<string, unknown>,
+	expected: Record<string, unknown>,
+) {
+	const result = validateToolArguments(
+		{ name, description: "", parameters },
+		{ type: "toolCall", id: "call", name, arguments: args },
+	);
+	expect(result).toEqual(expected);
+}
 
-		const result = validateToolArguments(tool, {
-			type: "toolCall",
-			id: "call-todo-op-newline",
-			name: "todo",
-			arguments: { op: "init\n", items: ["Fix RNG divergence"] },
-		});
+const operation = type.enumeration(["init", "done"]);
+const str = type("string");
 
-		expect(result).toEqual({ op: "init", items: ["Fix RNG divergence"] });
-	});
+it("trims trailing whitespace from an ArkType enum", () => {
+	check("todo", type({ op: operation }), { op: "init\n" }, { op: "init" });
+});
 
-	it("trims trailing whitespace from enum and const strings behind local JSON Schema refs", () => {
-		const tool: Tool = {
-			name: "todo",
-			description: "",
-			parameters: {
-				type: "object",
-				properties: {
-					op: { $ref: "#/$defs/Op" },
-					view: { $ref: "#/definitions/View" },
-				},
-				required: ["op", "view"],
-				additionalProperties: false,
-				$defs: {
-					Op: { enum: ["init", "done"] },
-				},
-				definitions: {
-					View: { const: "summary" },
-				},
-			},
-		};
+it("trims enum and const strings behind local JSON Schema refs", () => {
+	const schema = {
+		type: "object",
+		properties: { op: { $ref: "#/$defs/Op" }, view: { $ref: "#/definitions/View" } },
+		required: ["op", "view"],
+		additionalProperties: false,
+		$defs: { Op: { enum: ["init", "done"] } },
+		definitions: { View: { const: "summary" } },
+	};
+	check("todo", schema, { op: "init\n", view: "summary\n" }, { op: "init", view: "summary" });
+});
 
-		const result = validateToolArguments(tool, {
-			type: "toolCall",
-			id: "call-json-schema-ref-enum-newline",
-			name: "todo",
-			arguments: { op: "init\n", view: "summary\n" },
-		});
+it("trims enum strings inside tuple prefix items", () => {
+	check("tuple-op", type({ args: type.tuple([operation]) }), { args: ["init\n"] }, { args: ["init"] });
+});
 
-		expect(result).toEqual({ op: "init", view: "summary" });
-	});
+it("trims line terminators from a path without trimming adjacent freeform content", () => {
+	check("read", type({ path: str }), { path: "examples/main.py:36-55\n" }, { path: "examples/main.py:36-55" });
+	check(
+		"write",
+		type({ path: str, content: str }),
+		{ path: "docs/a.md\n", content: "hello\n" },
+		{ path: "docs/a.md", content: "hello\n" },
+	);
+});
 
-	it("trims enum strings inside tuple prefix items", () => {
-		const tool: Tool = {
-			name: "tuple-op",
-			description: "",
-			parameters: type({
-				args: type.tuple([type.enumeration(["init"])]),
-			}),
-		};
+it.each([false, true])("trims path array line terminators but not trailing spaces after coercion: %s", stringify => {
+	const paths = ["src/foo.ts\n", "src/bar.ts "];
+	const schema = type({ paths: stringify ? type.union([str, str.array()]) : str.array() });
+	check(
+		"search",
+		schema,
+		{ paths: stringify ? JSON.stringify(paths) : paths },
+		{ paths: ["src/foo.ts", "src/bar.ts "] },
+	);
+});
 
-		const result = validateToolArguments(tool, {
-			type: "toolCall",
-			id: "call-tuple-enum-newline",
-			name: "tuple-op",
-			arguments: { args: ["init\n"] },
-		});
+it("does not trim identifier fields nested under content payloads", () => {
+	const args = { body: { title: "Draft \n" } };
+	check("http", type({ body: type({ title: str }) }), args, { body: { title: "Draft \n" } });
+});
 
-		expect(result).toEqual({ args: ["init"] });
-	});
-
-	it("strips trailing newlines from path fields on read-like tools", () => {
-		const tool: Tool = {
-			name: "read",
-			description: "",
-			parameters: type({
-				path: type("string"),
-				offset: type("number").optional(),
-			}),
-		};
-
-		const result = validateToolArguments(tool, {
-			type: "toolCall",
-			id: "call-read-path-newline",
-			name: "read",
-			arguments: { path: "examples/multi_observation.py:36-55\n" },
-		});
-
-		expect(result).toEqual({ path: "examples/multi_observation.py:36-55" });
-	});
-
-	it("strips trailing line terminators but preserves ordinary spaces in path arrays", () => {
-		const tool: Tool = {
-			name: "search",
-			description: "",
-			parameters: type({
-				pattern: type("string"),
-				paths: type("string").array(),
-			}),
-		};
-
-		const result = validateToolArguments(tool, {
-			type: "toolCall",
-			id: "call-search-paths-newline",
-			name: "search",
-			arguments: {
-				pattern: "TODO",
-				paths: ["src/foo.ts\n", "src/bar.ts "],
-			},
-		});
-
-		expect(result).toEqual({
-			pattern: "TODO",
-			paths: ["src/foo.ts", "src/bar.ts "],
-		});
-	});
-
-	it("trims path line terminators after stringified array coercion", () => {
-		const tool: Tool = {
-			name: "search",
-			description: "",
-			parameters: type({
-				paths: type.union([type("string"), type("string").array()]),
-			}),
-		};
-
-		const result = validateToolArguments(tool, {
-			type: "toolCall",
-			id: "call-search-stringified-paths-newline",
-			name: "search",
-			arguments: {
-				paths: JSON.stringify(["src/foo.ts\n", "src/bar.ts "]),
-			},
-		});
-
-		expect(result).toEqual({ paths: ["src/foo.ts", "src/bar.ts "] });
-	});
-
-	it("leaves trailing newlines on content-carrying fields intact", () => {
-		const tool: Tool = {
-			name: "write",
-			description: "",
-			parameters: type({
-				path: type("string"),
-				content: type("string"),
-			}),
-		};
-
-		const result = validateToolArguments(tool, {
-			type: "toolCall",
-			id: "call-write-content-newline",
-			name: "write",
-			arguments: { path: "docs/foo.md\n", content: "hello\n" },
-		});
-
-		expect(result).toEqual({ path: "docs/foo.md", content: "hello\n" });
-	});
-
-	it("does not trim identifier-looking fields nested under content payloads", () => {
-		const tool: Tool = {
-			name: "http",
-			description: "",
-			parameters: type({
-				body: type({
-					title: type("string"),
-				}),
-			}),
-		};
-
-		const result = validateToolArguments(tool, {
-			type: "toolCall",
-			id: "call-body-title-space",
-			name: "http",
-			arguments: { body: { title: "Draft \n" } },
-		});
-
-		expect(result).toEqual({ body: { title: "Draft \n" } });
-	});
-
-	it("trims trailing whitespace from title fields while keeping code content", () => {
-		const tool: Tool = {
-			name: "eval",
-			description: "",
-			parameters: type({
-				language: type.enumeration(["py", "js", "rb", "jl"]),
-				code: type("string"),
-				title: type("string").optional(),
-			}),
-		};
-
-		const result = validateToolArguments(tool, {
-			type: "toolCall",
-			id: "call-eval-title-newline",
-			name: "eval",
-			arguments: {
-				language: "js\n",
-				title: "read multi_observation lines 36-100\n",
-				code: "console.log('hi')\n",
-			},
-		});
-
-		expect(result).toEqual({
-			language: "js",
-			title: "read multi_observation lines 36-100",
-			code: "console.log('hi')\n",
-		});
-	});
+it("trims title and language fields while keeping code bytes", () => {
+	const code = "console.log('hi')\n";
+	check(
+		"eval",
+		type({ language: type.enumeration(["py", "js"]), code: str, title: str.optional() }),
+		{ language: "js\n", title: "read example\n", code },
+		{ language: "js", title: "read example", code },
+	);
 });

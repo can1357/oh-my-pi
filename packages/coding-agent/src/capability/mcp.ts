@@ -23,6 +23,8 @@ export interface MCPServer {
 	requestIdFormat?: MCPRequestIdFormat;
 	/** Include server-provided instructions in the system prompt (default: true) */
 	instructions?: boolean;
+	/** `process.platform` values the server runs on; absent: every platform */
+	platforms?: NodeJS.Platform[];
 	/** Command to run (for stdio transport) */
 	command?: string;
 	/** Command arguments */

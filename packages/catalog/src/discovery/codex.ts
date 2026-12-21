@@ -1,13 +1,15 @@
 import { type } from "@oh-my-pi/omptype";
 import { compareRevision, parseRevision } from "../compat/revision";
 import { classifyModel } from "../compat/taxonomy";
-import { getBundledModels } from "../models";
+import { Effort } from "../effort";
+import { getBundledModel, getBundledModels } from "../models";
 import type { FetchImpl, ModelSpec } from "../types";
-import { discoveryFetch, parseServiceTierIds } from "../utils";
-import { CODEX_BASE_URL, OPENAI_HEADER_VALUES, OPENAI_HEADERS } from "../wire/codex";
+import { discoveryFetch, isRecord, parseServiceTierIds } from "../utils";
+import { CODEX_BASE_URL, isOfficialCodexApiUrl, OPENAI_HEADER_VALUES, OPENAI_HEADERS } from "../wire/codex";
 import { getCodexClientVersion } from "../wire/codex-version";
 
-const DEFAULT_MODEL_LIST_PATHS = ["/codex/models", "/models"] as const;
+const OFFICIAL_MODEL_LIST_PATHS = ["/codex/models"] as const;
+const CUSTOM_MODEL_LIST_PATHS = ["/codex/models", "/models"] as const;
 const DEFAULT_CONTEXT_WINDOW = 272_000;
 const DEFAULT_MAX_TOKENS = 128_000;
 /**
@@ -53,10 +55,6 @@ const CODEX_REMOTE_COMPACTION = {
 	v2StreamingEnabled: true,
 } as const;
 
-const codexReasoningPresetSchema = type({
-	"effort?": "unknown",
-});
-
 const codexModelEntrySchema = type({
 	"slug?": "unknown",
 	"id?": "unknown",
@@ -65,6 +63,7 @@ const codexModelEntrySchema = type({
 	"max_context_window?": "unknown",
 	"default_reasoning_level?": "unknown",
 	"supported_reasoning_levels?": "unknown",
+	"model_messages?": "unknown",
 	"input_modalities?": "unknown",
 	"visibility?": "unknown",
 	"priority?": "unknown",
@@ -97,7 +96,7 @@ export interface CodexModelDiscoveryOptions {
 	baseUrl?: string;
 	/** Optional client version attached as `client_version` query parameter. */
 	clientVersion?: string;
-	/** Optional endpoint path candidates. Defaults to `/codex/models`, then `/models`. */
+	/** Optional endpoint path candidates. Defaults to `/codex/models` on the official ChatGPT backend, or `/codex/models` then `/models` for custom base URLs. */
 	paths?: readonly string[];
 	/** Additional headers merged on top of required Codex headers. */
 	headers?: Record<string, string>;
@@ -130,12 +129,15 @@ export interface CodexModelDiscoveryResult {
 export async function fetchCodexModels(options: CodexModelDiscoveryOptions): Promise<CodexModelDiscoveryResult | null> {
 	const fetchFn = discoveryFetch(options.fetchFn);
 	const baseUrl = normalizeBaseUrl(options.baseUrl);
-	const paths = normalizePaths(options.paths);
+	const paths = normalizePaths(options.paths, baseUrl);
 	const clientVersion = normalizeClientVersion(options.clientVersion) ?? getCodexClientVersion();
 	const headers = buildCodexHeaders(options, clientVersion);
 
 	let sawSuccessfulResponse = false;
 	for (const path of paths) {
+		if (options.signal?.aborted) {
+			return null;
+		}
 		const requestUrl = buildModelsUrl(baseUrl, path, clientVersion);
 		let response: Response;
 		try {
@@ -145,6 +147,9 @@ export async function fetchCodexModels(options: CodexModelDiscoveryOptions): Pro
 				signal: options.signal,
 			});
 		} catch {
+			if (options.signal?.aborted) {
+				return null;
+			}
 			continue;
 		}
 
@@ -159,6 +164,9 @@ export async function fetchCodexModels(options: CodexModelDiscoveryOptions): Pro
 		try {
 			payload = await response.json();
 		} catch {
+			if (options.signal?.aborted) {
+				return null;
+			}
 			continue;
 		}
 
@@ -181,15 +189,19 @@ function normalizeBaseUrl(baseUrl: string | undefined): string {
 	return raw.replace(/\/+$/, "");
 }
 
-function normalizePaths(paths: readonly string[] | undefined): string[] {
+function normalizePaths(paths: readonly string[] | undefined, baseUrl: string): string[] {
+	// The official ChatGPT `/models` route returns the ChatGPT Web roster (`-wm`,
+	// `research`, alpha gates) rather than Codex SKUs; caching it as authoritative
+	// hides new plain Codex models whenever `/codex/models` transiently fails.
+	const defaultPaths = isOfficialCodexApiUrl(baseUrl) ? OFFICIAL_MODEL_LIST_PATHS : CUSTOM_MODEL_LIST_PATHS;
 	if (!paths || paths.length === 0) {
-		return [...DEFAULT_MODEL_LIST_PATHS];
+		return [...defaultPaths];
 	}
 	const normalized = paths
 		.map(path => path.trim())
 		.filter(path => path.length > 0)
 		.map(path => (path.startsWith("/") ? path : `/${path}`));
-	return normalized.length > 0 ? normalized : [...DEFAULT_MODEL_LIST_PATHS];
+	return normalized.length > 0 ? normalized : [...defaultPaths];
 }
 
 function buildModelsUrl(baseUrl: string, path: string, clientVersion: string | undefined): string {
@@ -250,14 +262,22 @@ function normalizeCodexModels(
 	// canonical plain slug — the suffix is a routing variant, not a different
 	// model.
 	const advertisedSlugs = new Set(parsedEntries.map(parsed => parsed.slug));
-	const bundledCodexModelIds = getBundledCodexModelIds();
+	// Codex's `display_name` is a title-cased slug (`GPT-6.2-Sol`); the same
+	// model's first-party OpenAI row carries the spelling every other surface
+	// uses (`GPT-6.2 Sol`). `keep-bundled-names` only covers ids already in the
+	// bundled Codex catalog, so models Codex lists ahead of it need this.
+	const referenceNames = new Map(getBundledModels("openai").map(model => [model.id, model.name]));
 	const normalized: NormalizedCodexModel[] = [];
 	for (const parsed of parsedEntries) {
-		const canonicalSlug = plainCounterpartForWorkerSlug(parsed.slug, bundledCodexModelIds) ?? parsed.slug;
-		normalized.push(buildNormalizedCodexModel(parsed, parsed.slug, canonicalSlug, baseUrl, accountId));
+		const canonicalSlug = plainCounterpartForWorkerSlug(parsed.slug) ?? parsed.slug;
+		normalized.push(
+			buildNormalizedCodexModel(parsed, parsed.slug, canonicalSlug, baseUrl, accountId, referenceNames),
+		);
 		const plainSlug = canonicalSlug !== parsed.slug ? canonicalSlug : null;
 		if (plainSlug && !advertisedSlugs.has(plainSlug)) {
-			normalized.push(buildNormalizedCodexModel(parsed, plainSlug, canonicalSlug, baseUrl, accountId));
+			normalized.push(
+				buildNormalizedCodexModel(parsed, plainSlug, canonicalSlug, baseUrl, accountId, referenceNames),
+			);
 		}
 	}
 
@@ -271,23 +291,17 @@ function normalizeCodexModels(
 	return normalized.map(item => item.model);
 }
 
-/** Ids of the bundled Codex catalog, consulted once per discovery run. */
-function getBundledCodexModelIds(): ReadonlySet<string> {
-	const ids = new Set(getBundledModels("openai-codex").map(model => model.id));
-	return ids;
-}
-
 /**
  * Map a Codex worker `-wm` slug to its plain counterpart when the bundled
  * catalog registers that plain SKU. Returns `null` for non-worker slugs and
  * for `-wm` slugs without a safe plain counterpart.
  */
-function plainCounterpartForWorkerSlug(slug: string, bundledCodexModelIds: ReadonlySet<string>): string | null {
+function plainCounterpartForWorkerSlug(slug: string): string | null {
 	if (!slug.endsWith(CODEX_WORKER_SUFFIX)) {
 		return null;
 	}
 	const plain = slug.slice(0, -CODEX_WORKER_SUFFIX.length);
-	return plain.length > 0 && bundledCodexModelIds.has(plain) ? plain : null;
+	return plain.length > 0 && getBundledModel("openai-codex", plain) ? plain : null;
 }
 
 interface ParsedCodexModelEntry {
@@ -296,8 +310,10 @@ interface ParsedCodexModelEntry {
 	name: string;
 	contextWindow: number | null;
 	maxContextWindow: number | null;
-	reasoning: boolean;
-	input: ("text" | "image")[];
+	reasoning: boolean | undefined;
+	supportsPersistentThinking?: boolean;
+	persistentTurnBudget: ModelSpec["persistentTurnBudget"];
+	input: ("text" | "image" | "audio")[];
 	preferWebsockets: boolean;
 	useResponsesLite: boolean;
 	priority: number;
@@ -342,7 +358,8 @@ function parseCodexModelEntry(entry: unknown): ParsedCodexModelEntry | null {
 		name: toNonEmptyString(payload.display_name) ?? slug,
 		contextWindow: toPositiveInt(payload.context_window),
 		maxContextWindow: toPositiveInt(payload.max_context_window),
-		reasoning: supportsReasoning(payload.default_reasoning_level, payload.supported_reasoning_levels),
+		...parseReasoning(payload.default_reasoning_level, payload.supported_reasoning_levels),
+		persistentTurnBudget: parsePersistentTurnBudget(payload.model_messages),
 		input: normalizeInputModalities(payload.input_modalities),
 		preferWebsockets: toBoolean(payload.prefer_websockets) === true,
 		useResponsesLite: toBoolean(payload.use_responses_lite) === true,
@@ -357,6 +374,8 @@ function parseCodexModelEntry(entry: unknown): ParsedCodexModelEntry | null {
  * the model's bundled SKU (`slug` itself for plain/unknown rows, the plain
  * counterpart for a safe `-wm` row) and owns the base-model metadata derivation
  * so both listings of a model report the same context window and pricing.
+ * The display name comes from `referenceNames[slug]` when OpenAI ships that
+ * id, else from Codex's `display_name`.
  */
 function buildNormalizedCodexModel(
 	parsed: ParsedCodexModelEntry,
@@ -364,6 +383,7 @@ function buildNormalizedCodexModel(
 	canonicalSlug: string,
 	baseUrl: string,
 	accountId: string | undefined,
+	referenceNames: ReadonlyMap<string, string>,
 ): NormalizedCodexModel {
 	// Codex discovery historically omitted `context_window` for GPT-5.6-family
 	// SKUs (#5705); luna/sol/terra additionally floor the reported value because
@@ -389,18 +409,25 @@ function buildNormalizedCodexModel(
 		priority: parsed.priority,
 		model: {
 			id: slug,
-			name: parsed.name,
+			name: referenceNames.get(slug) ?? parsed.name,
 			api: "openai-codex-responses",
 			provider: "openai-codex",
 			baseUrl,
 			...(accountId && accountId.trim().length > 0
 				? {
 						accountAccess: {
-							[accountId]: parsed.cyberPrograms === undefined ? {} : { cyberPrograms: parsed.cyberPrograms },
+							[accountId]: {
+								...(parsed.cyberPrograms !== undefined ? { cyberPrograms: parsed.cyberPrograms } : {}),
+								...(parsed.serviceTiers !== undefined ? { serviceTiers: parsed.serviceTiers } : {}),
+							},
 						},
 					}
 				: {}),
-			reasoning: parsed.reasoning,
+			reasoning: parsed.reasoning ?? getBundledModel("openai-codex", canonicalSlug)?.reasoning ?? false,
+			...(parsed.supportsPersistentThinking !== undefined && {
+				supportsPersistentThinking: parsed.supportsPersistentThinking,
+			}),
+			...(parsed.persistentTurnBudget && { persistentTurnBudget: parsed.persistentTurnBudget }),
 			input: parsed.input,
 			// Codex discovery omits pricing; documented subscription credit-equivalent
 			// rates are rule-owned (`providers/openai-codex.kdl`) and applied at build time.
@@ -417,39 +444,46 @@ function buildNormalizedCodexModel(
 	};
 }
 
-function supportsReasoning(defaultReasoningLevel: unknown, supportedReasoningLevels: unknown): boolean {
+function parseReasoning(
+	defaultReasoningLevel: unknown,
+	supportedReasoningLevels: unknown,
+): Pick<ParsedCodexModelEntry, "reasoning" | "supportsPersistentThinking"> {
 	const defaultLevel = toNonEmptyString(defaultReasoningLevel)?.toLowerCase();
-	if (defaultLevel && defaultLevel !== "none") {
-		return true;
-	}
-
 	if (!Array.isArray(supportedReasoningLevels)) {
-		return false;
+		return { reasoning: defaultLevel === undefined ? undefined : defaultLevel !== "none" };
 	}
 
+	let reasoning = !!defaultLevel && defaultLevel !== "none";
 	for (const level of supportedReasoningLevels) {
-		const parsedLevel = codexReasoningPresetSchema(level);
-		if (parsedLevel instanceof type.errors) {
-			continue;
-		}
-		const effort = toNonEmptyString(parsedLevel.effort)?.toLowerCase();
-		if (effort && effort !== "none") {
-			return true;
-		}
+		const effort = toNonEmptyString(isRecord(level) ? level.effort : level)?.toLowerCase();
+		if (effort === Effort.Persistent) return { reasoning: true, supportsPersistentThinking: true };
+		if (effort && effort !== "none") reasoning = true;
 	}
 
-	return false;
+	return { reasoning, supportsPersistentThinking: false };
 }
 
-function normalizeInputModalities(inputModalities: unknown): ("text" | "image")[] {
+function isPositiveU32(value: unknown): value is number {
+	return typeof value === "number" && Number.isInteger(value) && value > 0 && value <= 0xffff_ffff;
+}
+
+/** Only numeric timing metadata is portable; model_messages also contains upstream prompt text. */
+function parsePersistentTurnBudget(messages: unknown): ModelSpec["persistentTurnBudget"] {
+	if (!isRecord(messages) || !isRecord(messages.persistent_turn_budget)) return undefined;
+	const { budget_seconds: budgetSeconds, refresh_interval_seconds: refresh } = messages.persistent_turn_budget;
+	if (!isPositiveU32(budgetSeconds)) return undefined;
+	return { budgetSeconds, ...(isPositiveU32(refresh) && { refreshIntervalSeconds: refresh }) };
+}
+
+function normalizeInputModalities(inputModalities: unknown): ("text" | "image" | "audio")[] {
 	if (!Array.isArray(inputModalities)) {
 		return ["text", "image"];
 	}
 
-	const set = new Set<"text" | "image">();
+	const set = new Set<"text" | "image" | "audio">();
 	for (const modality of inputModalities) {
 		const normalized = toNonEmptyString(modality)?.toLowerCase();
-		if (normalized === "text" || normalized === "image") {
+		if (normalized === "text" || normalized === "image" || normalized === "audio") {
 			set.add(normalized);
 		}
 	}
@@ -458,7 +492,7 @@ function normalizeInputModalities(inputModalities: unknown): ("text" | "image")[
 		return ["text", "image"];
 	}
 
-	const canonical: ("text" | "image")[] = ["text", "image"];
+	const canonical: ("text" | "image" | "audio")[] = ["text", "image", "audio"];
 	return canonical.filter(modality => set.has(modality));
 }
 

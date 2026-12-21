@@ -28,6 +28,8 @@ const SUBSCRIPTION_KEY = {
 	user_id: "meta-account-1",
 	is_subs_active: true,
 	action_url: null,
+	subs_tier_id: null,
+	subs_tier_name: null,
 };
 
 interface RecordedRequest {
@@ -52,49 +54,46 @@ function createMuseLoginFetch(options: MuseLoginFetchOptions = {}): {
 } {
 	const requests: RecordedRequest[] = [];
 	let tokenIndex = 0;
-	const fetchImpl = Object.assign(
-		async (input: string | URL | Request, init?: RequestInit) => {
-			const url = typeof input === "string" ? input : input instanceof Request ? input.url : input.toString();
-			requests.push({ url, init });
-			if (url === DEVICE_URL) {
-				const response = options.device ?? { body: DEVICE_AUTHORIZATION };
-				return Response.json(response.body, { status: response.status ?? 200 });
-			}
-			if (url === TOKEN_URL) {
-				const response = options.tokens?.[tokenIndex++] ?? { body: ACCOUNT_TOKEN };
-				return Response.json(response.body, { status: response.status ?? 200 });
-			}
-			if (url === KEY_URL) {
-				const response = options.key ?? { body: SUBSCRIPTION_KEY };
-				return Response.json(response.body, { status: response.status ?? 200 });
-			}
-			throw new Error(`unexpected URL: ${url}`);
-		},
-		{ preconnect: fetch.preconnect },
-	);
+	const fetchImpl: FetchImpl = async (input, init) => {
+		const url = input instanceof Request ? input.url : String(input);
+		requests.push({ url, init });
+		let response: JsonResponse;
+		switch (url) {
+			case DEVICE_URL:
+				response = options.device ?? { body: DEVICE_AUTHORIZATION };
+				break;
+			case TOKEN_URL:
+				response = options.tokens?.[tokenIndex++] ?? { body: ACCOUNT_TOKEN };
+				break;
+			case KEY_URL:
+				response = options.key ?? { body: SUBSCRIPTION_KEY };
+				break;
+			default:
+				throw new Error(`unexpected URL: ${url}`);
+		}
+		return Response.json(response.body, { status: response.status ?? 200 });
+	};
 	return { fetch: fetchImpl, requests };
 }
 
-function requestAt(requests: readonly RecordedRequest[], index: number): RecordedRequest {
-	const request = requests[index];
-	if (!request) throw new Error(`expected request ${index}, got ${requests.length}`);
-	return request;
+function formBody(request: RecordedRequest) {
+	return Object.fromEntries(new URLSearchParams(String(request.init?.body)));
 }
 
-function formBody(request: RecordedRequest): URLSearchParams {
-	const body = request.init?.body;
-	if (typeof body !== "string") throw new Error("expected form-encoded request body");
-	return new URLSearchParams(body);
+function headers(request: RecordedRequest) {
+	return new Headers(request.init?.headers);
 }
 
-function jsonBody(request: RecordedRequest): unknown {
-	const body = request.init?.body;
-	if (typeof body !== "string") throw new Error("expected JSON request body");
-	return JSON.parse(body) as unknown;
-}
-
-function headerValue(request: RecordedRequest, name: string): string | undefined {
-	return new Headers(request.init?.headers).get(name) ?? undefined;
+function exchange(fetch: FetchImpl, access = "meta-account-access", phase: "login" | "refresh" = "login") {
+	return attachMuseCodeApiKey(
+		{ access, refresh: "meta-refresh", expires: Date.now() + 3_600_000 },
+		{
+			provider: "muse-code",
+			phase,
+			raw: {},
+			fetch,
+		},
+	);
 }
 
 async function loginMuse(fetchImpl: FetchImpl, onAuth: (url: string, instructions: string) => void = () => {}) {
@@ -127,18 +126,19 @@ describe("Muse Code OAuth", () => {
 		expect(requests.map(request => request.url)).toEqual([DEVICE_URL, TOKEN_URL, KEY_URL]);
 		for (const request of requests.slice(0, 2)) {
 			expect(request.init?.method).toBe("POST");
-			expect(headerValue(request, "x-api-version")).toBe("1.0.0");
-			expect(headerValue(request, "user-agent")).toBeUndefined();
+			expect(headers(request).get("x-api-version")).toBe("1.0.0");
+			expect(headers(request).has("user-agent")).toBe(false);
 		}
-		expect(formBody(requestAt(requests, 0)).get("client_id")).toBe(CLIENT_ID);
-		const poll = formBody(requestAt(requests, 1));
-		expect(poll.get("grant_type")).toBe("urn:ietf:params:oauth:grant-type:device_code");
-		expect(poll.get("client_id")).toBe(CLIENT_ID);
-		expect(poll.get("device_code")).toBe("device-code");
-		const mint = requestAt(requests, 2);
-		expect(headerValue(mint, "Authorization")).toBe("Bearer meta-account-access");
-		expect(headerValue(mint, "x-api-version")).toBe("1.0.0");
-		expect(jsonBody(mint)).toEqual({ onboard: true });
+		const [device, poll, mint] = requests;
+		expect(formBody(device).client_id).toBe(CLIENT_ID);
+		expect(formBody(poll)).toMatchObject({
+			grant_type: "urn:ietf:params:oauth:grant-type:device_code",
+			client_id: CLIENT_ID,
+			device_code: "device-code",
+		});
+		expect(headers(mint).get("authorization")).toBe("Bearer meta-account-access");
+		expect(headers(mint).get("x-api-version")).toBe("1.0.0");
+		expect(JSON.parse(String(mint.init?.body))).toEqual({ onboard: true });
 		expect(credentials).toMatchObject({
 			refresh: "meta-refresh",
 			accountId: "meta-account-1",
@@ -191,157 +191,38 @@ describe("Muse Code OAuth", () => {
 		expect(requests.map(request => request.url)).toEqual([DEVICE_URL, TOKEN_URL]);
 	});
 
-	test("classifies a subscription payment action as an entitlement failure", async () => {
-		await expect(
-			attachMuseCodeApiKey(
-				{ access: "meta-account-access", refresh: "meta-refresh", expires: Date.now() + 3_600_000 },
-				{
-					provider: "muse-code",
-					phase: "login",
-					raw: {},
-					fetch: Object.assign(
-						() =>
-							Promise.resolve(
-								Response.json({
-									require_payment: true,
-									require_payment_action_url: "https://www.meta.ai/subscribe",
-								}),
-							),
-						{ preconnect: fetch.preconnect },
-					),
-				},
-			),
-		).rejects.toMatchObject({
-			kind: "entitlement",
-			provider: "muse-code",
-			message: expect.stringContaining("https://www.meta.ai/subscribe"),
-		});
-	});
-
-	test("completes login when Meta returns null subscription tier fields", async () => {
-		// Accounts without an assigned subscription tier at login time get
-		// explicit nulls; the schema must accept them instead of failing login.
-		const result = await attachMuseCodeApiKey(
-			{ access: "meta-account-access", refresh: "meta-refresh", expires: Date.now() + 3_600_000 },
+	test.each([
+		[
+			"payment required",
+			() => Response.json({ require_payment: true, require_payment_action_url: "https://www.meta.ai/subscribe" }),
+			{ kind: "entitlement", message: expect.stringContaining("https://www.meta.ai/subscribe") },
+		],
+		["inactive subscription", () => Response.json({ is_subs_active: false }), { status: 403 }],
+		[
+			"non-JSON upstream failure",
+			() => new Response("<html><title>502 Bad Gateway</title>", { status: 502 }),
 			{
-				provider: "muse-code",
-				phase: "login",
-				raw: {},
-				fetch: Object.assign(
-					() =>
-						Promise.resolve(
-							Response.json({
-								api_key: "LLM|subscription-key",
-								user_email: "Muse@Example.com",
-								user_id: "meta-account-1",
-								is_subs_active: true,
-								subs_tier_id: null,
-								subs_tier_name: null,
-							}),
-						),
-					{ preconnect: fetch.preconnect },
-				),
+				kind: "token-exchange",
+				status: 502,
+				message: expect.stringContaining("502 <html><title>502 Bad Gateway</title>"),
 			},
-		);
-		expect(result).toMatchObject({ accountId: "meta-account-1", email: "muse@example.com" });
-		expect(parseMuseCodeCredential(result.access)).toEqual({
-			oauthAccessToken: "meta-account-access",
-			apiKey: "LLM|subscription-key",
-		});
+		],
+		[
+			"invalid success JSON",
+			() => new Response("not-json", { headers: { "Content-Type": "application/json" } }),
+			{ kind: "validation", status: 200, message: expect.stringContaining("invalid JSON") },
+		],
+	] as const)("reports a typed key exchange error for %s", async (_, response, expected) => {
+		await expect(exchange(async () => response())).rejects.toMatchObject({ provider: "muse-code", ...expected });
 	});
 
-	test("rejects an inactive subscription instead of exposing a Model API credential", async () => {
-		await expect(
-			attachMuseCodeApiKey(
-				{ access: "meta-account-access", refresh: "meta-refresh", expires: Date.now() + 3_600_000 },
-				{
-					provider: "muse-code",
-					phase: "login",
-					raw: {},
-					fetch: Object.assign(() => Promise.resolve(Response.json({ is_subs_active: false }, { status: 200 })), {
-						preconnect: fetch.preconnect,
-					}),
-				},
-			),
-		).rejects.toMatchObject({ provider: "muse-code", status: 403 });
-	});
-	test("reuses an already-minted subscription key on refresh without another key call", async () => {
-		// The key endpoint is rate-limited (429s); a refresh that already carries
-		// a minted api_key must not POST to it again.
+	test("reuses a minted subscription key on refresh without another key call", async () => {
 		const minted = JSON.stringify({ oauthAccessToken: "meta-account-access", apiKey: "LLM|subscription-key" });
-		let requests = 0;
-		const result = await attachMuseCodeApiKey(
-			{ access: minted, refresh: "meta-refresh", expires: Date.now() + 3_600_000 },
-			{
-				provider: "muse-code",
-				phase: "refresh",
-				raw: {},
-				fetch: Object.assign(
-					() => {
-						requests += 1;
-						return Promise.resolve(Response.json({ is_subs_active: true, api_key: "LLM|other" }));
-					},
-					{ preconnect: fetch.preconnect },
-				),
-			},
-		);
-		expect(requests).toBe(0);
+		const fetch = vi.fn(async () => {
+			throw new Error("unexpected key exchange");
+		});
+		const result = await exchange(fetch, minted, "refresh");
+		expect(fetch).not.toHaveBeenCalled();
 		expect(result.access).toBe(minted);
-	});
-
-	test("surfaces upstream key exchange errors with status and excerpt on non-JSON failure", async () => {
-		await expect(
-			attachMuseCodeApiKey(
-				{ access: "meta-account-access", refresh: "meta-refresh", expires: Date.now() + 3_600_000 },
-				{
-					provider: "muse-code",
-					phase: "login",
-					raw: {},
-					fetch: Object.assign(
-						() =>
-							Promise.resolve(
-								new Response("<html><title>502 Bad Gateway</title><body>upstream outage</body></html>", {
-									status: 502,
-									headers: { "Content-Type": "text/html" },
-								}),
-							),
-						{ preconnect: fetch.preconnect },
-					),
-				},
-			),
-		).rejects.toMatchObject({
-			kind: "token-exchange",
-			provider: "muse-code",
-			status: 502,
-			message: expect.stringContaining("502 <html><title>502 Bad Gateway</title>"),
-		});
-	});
-
-	test("rejects key exchange returning invalid JSON on 200", async () => {
-		await expect(
-			attachMuseCodeApiKey(
-				{ access: "meta-account-access", refresh: "meta-refresh", expires: Date.now() + 3_600_000 },
-				{
-					provider: "muse-code",
-					phase: "login",
-					raw: {},
-					fetch: Object.assign(
-						() =>
-							Promise.resolve(
-								new Response("not-json", {
-									status: 200,
-									headers: { "Content-Type": "application/json" },
-								}),
-							),
-						{ preconnect: fetch.preconnect },
-					),
-				},
-			),
-		).rejects.toMatchObject({
-			kind: "validation",
-			provider: "muse-code",
-			status: 200,
-			message: expect.stringContaining("invalid JSON"),
-		});
 	});
 });

@@ -20,8 +20,12 @@ import {
 	LSP_ACQUIRE_METHOD,
 	LSP_MODULE_KIND,
 	LSP_MODULE_VERSION,
+	LSP_STARTUP_MAX_MS,
 	LSP_UNRESERVE_METHOD,
+	diffServerIdentity,
 	type LspAcquireResult,
+	type LspIdentitySplit,
+	type LspServerParams,
 	lspInstanceKey,
 	MUX_RESTART_METHOD,
 	MUX_SERVER_EXIT_STDERR_BYTES,
@@ -30,7 +34,7 @@ import {
 	muxServerKey,
 } from "../../lsp/mux/protocol";
 import type { LspJsonRpcId, LspJsonRpcNotification, LspJsonRpcRequest, LspJsonRpcResponse } from "../../lsp/types";
-import { uriToFile } from "../../lsp/utils";
+import { uriToFile } from "../../lsp/uri";
 import { advertisesWatchedFiles, WATCHED_FILES_METHOD, WatchedFilesForwarder } from "../../lsp/watched-files";
 import type {
 	DaemonModule,
@@ -43,7 +47,7 @@ import type {
 } from "../module";
 import { projectScope, scopeKey, type UnitPolicy, type UnitScope } from "../protocol";
 
-/** Grace after the last lease before an unused server is stopped. */
+/** Grace after the last lease before an unused, initialized server is stopped. */
 const SERVER_LINGER_MS = 5 * 60 * 1_000;
 const SHUTDOWN_BUDGET_MS = 2_000;
 const KILL_GRACE_MS = 2_000;
@@ -114,6 +118,8 @@ interface LspUnitState {
 	slot: string;
 	cwd: string;
 	label: string;
+	/** Why this unit's identity is new in its scope; see {@link LspIdentitySplit}. */
+	identitySplit?: LspIdentitySplit;
 	initializeResult: unknown;
 	initializeCached: boolean;
 	initializedSent: boolean;
@@ -136,10 +142,57 @@ interface Reservation {
 	token: string;
 	connectionId: string;
 	timer: NodeJS.Timeout;
+	/** Identity inputs of the acquire; reservations not yet opened count as live units of the scope. */
+	inputs: LspServerParams;
+	/** Handed to the unit `open` starts for this reservation. */
+	identitySplit?: LspIdentitySplit;
 }
 
 /** Instance keys handed out by `acquire` and not yet attached, by {@link slotKey}. */
 const reservations = new Map<string, Reservation>();
+
+/**
+ * Identity inputs of each live unit opened by this daemon process, by {@link slotKey}.
+ * Memory only: `env` and initialization options can hold credentials, so they are
+ * never persisted; units restored after a re-exec have no entry.
+ */
+const unitInputs = new Map<string, LspServerParams>();
+
+/** The identity inputs of `params`, without anything else the client sent (`spawnEnv`). */
+function identityInputs(params: LspServerParams): LspServerParams {
+	return {
+		command: params.command,
+		args: params.args,
+		cwd: params.cwd,
+		env: params.env,
+		initializationOptions: params.initializationOptions,
+	};
+}
+
+/**
+ * Diff `server`'s inputs against the scope's live and reserved units of the same
+ * command; the closest one names the split.
+ */
+function findIdentitySplit(scope: UnitScope, server: LspServerParams): LspIdentitySplit | undefined {
+	const prefix = `${scopeKey(scope)}\0`;
+	let closest: LspIdentitySplit | undefined;
+	const candidates: Array<[string, LspServerParams]> = [...unitInputs];
+	for (const [slot, reservation] of reservations) {
+		if (!unitInputs.has(slot)) candidates.push([slot, reservation.inputs]);
+	}
+	for (const [slot, inputs] of candidates) {
+		if (!slot.startsWith(prefix) || inputs.command !== server.command) continue;
+		const { fields, keys } = diffServerIdentity(inputs, server);
+		if (fields.length === 0) continue;
+		if (!closest || fields.length + keys.length < closest.fields.length + closest.keys.length) {
+			closest = { differsFrom: slot.slice(prefix.length), fields, keys };
+		}
+	}
+	return closest;
+}
+
+/** Acquires still resolving their cwd, by connection id; `disconnected` marks them gone so they reserve nothing. */
+const pendingAcquires = new Map<string, Set<{ gone: boolean }>>();
 
 function slotKey(scope: UnitScope, key: string): string {
 	return `${scopeKey(scope)}\0${key}`;
@@ -210,12 +263,14 @@ interface LspServerUnitOptions {
 	slot: string;
 	cwd: string;
 	label: string;
+	identitySplit?: LspIdentitySplit;
 	restored?: LspUnitState;
 }
 
 /** One shared language-server process and the sessions attached to it. */
 class LspServerUnit implements ModuleUnit {
 	readonly label: string;
+	readonly identitySplit?: LspIdentitySplit;
 	readonly ready = Promise.resolve();
 	readonly exited: Promise<{ exitCode?: number; reason?: string }>;
 	readonly #child: ManagedChild;
@@ -234,6 +289,7 @@ class LspServerUnit implements ModuleUnit {
 	#initializeCached = false;
 	#initializeInFlight = false;
 	#initializedSent = false;
+	#startupTimer?: NodeJS.Timeout;
 	#nextId = 1;
 	#nextClientId = 1;
 	#stopping = false;
@@ -253,6 +309,7 @@ class LspServerUnit implements ModuleUnit {
 		this.#slot = options.slot;
 		this.#cwd = options.cwd;
 		this.label = options.label;
+		this.identitySplit = options.identitySplit;
 		const restored = options.restored;
 		this.#framer = new MessageFramer(restored ? Buffer.from(restored.pending, "base64") : Buffer.alloc(0));
 		if (restored) this.#restoreState(restored);
@@ -276,6 +333,20 @@ class LspServerUnit implements ModuleUnit {
 				return { reason: String(error) };
 			},
 		);
+		if (!this.#initializedSent) this.#armStartupDeadline(this.#child.state().startedAt);
+	}
+
+	#armStartupDeadline(startedAt: number): void {
+		this.#startupTimer = setTimeout(
+			() => {
+				const reason = `initialize timed out after ${LSP_STARTUP_MAX_MS}ms`;
+				for (const [session, id] of this.#initializeWaiters) session.send(rpcError(id, -32000, reason));
+				this.#initializeWaiters.clear();
+				this.#stopReason ??= reason;
+				this.#killServer();
+			},
+			Math.max(0, LSP_STARTUP_MAX_MS - (Date.now() - startedAt)),
+		).unref();
 	}
 
 	/** Free for a new client: nothing attached and the process is not going away. */
@@ -312,12 +383,11 @@ class LspServerUnit implements ModuleUnit {
 
 	async stop(reason: string): Promise<void> {
 		this.#stopReason ??= reason;
-		if (!this.#gone && !this.#stopping) {
+		if (!this.#gone && !this.#stopping && this.#initializedSent) {
 			this.#stopping = true;
 			await this.#shutdownGracefully();
 		}
-		this.#stopping = true;
-		if (!this.#gone) this.#child.kill();
+		this.#killServer();
 		const timer = setTimeout(() => {
 			if (!this.#gone) this.#child.kill("SIGKILL");
 		}, KILL_GRACE_MS);
@@ -336,6 +406,7 @@ class LspServerUnit implements ModuleUnit {
 			slot: this.#slot,
 			cwd: this.#cwd,
 			label: this.label,
+			identitySplit: this.identitySplit,
 			initializeResult: this.#initializeResult,
 			initializeCached: this.#initializeCached,
 			initializedSent: this.#initializedSent,
@@ -445,6 +516,7 @@ class LspServerUnit implements ModuleUnit {
 				if (!request) {
 					if (!this.#initializedSent) {
 						this.#initializedSent = true;
+						clearTimeout(this.#startupTimer);
 						this.#writeServer(message);
 					} else {
 						this.#replayState(session);
@@ -755,6 +827,11 @@ class LspServerUnit implements ModuleUnit {
 		session.closed = true;
 		this.#initializeWaiters.delete(session);
 		if (!this.#sessions.delete(session)) return;
+		if (this.#sessions.size === 0 && !this.#initializedSent) {
+			this.#stopReason ??= "client disconnected before initialization completed";
+			this.#killServer();
+			return;
+		}
 		for (const uri of session.openUris) {
 			this.#documents.delete(uri);
 			this.#writeServer({ jsonrpc: "2.0", method: "textDocument/didClose", params: { textDocument: { uri } } });
@@ -776,6 +853,7 @@ class LspServerUnit implements ModuleUnit {
 
 	#serverExited(code: number): void {
 		if (this.#gone) return;
+		clearTimeout(this.#startupTimer);
 		this.#gone = true;
 		this.#stopping = true;
 		this.#watchedFiles?.close();
@@ -809,10 +887,13 @@ class LspServerUnit implements ModuleUnit {
 	}
 
 	#killServer(): void {
+		clearTimeout(this.#startupTimer);
 		this.#stopping = true;
 		if (this.#gone) return;
 		try {
-			this.#child.kill();
+			// Startup has no protocol-level shutdown, and killing only the launcher
+			// politely can leave its descendants running after it exits.
+			this.#child.kill(this.#initializedSent ? "SIGTERM" : "SIGKILL");
 		} catch {
 			this.#serverExited(-1);
 		}
@@ -823,7 +904,25 @@ class LspServerUnit implements ModuleUnit {
 async function acquire(context: ModuleContext, params: unknown, client: ModuleClient): Promise<LspAcquireResult> {
 	const server = ServerParams(params);
 	if (server instanceof type.errors) throw new Error(`invalid lsp acquire params: ${server.summary}`);
-	const scope = projectScope(await canonicalDir(server.cwd));
+	const pending = { gone: false };
+	let connectionAcquires = pendingAcquires.get(client.connectionId);
+	if (!connectionAcquires) {
+		connectionAcquires = new Set();
+		pendingAcquires.set(client.connectionId, connectionAcquires);
+	}
+	connectionAcquires.add(pending);
+	let dir: string;
+	try {
+		dir = await canonicalDir(server.cwd);
+	} finally {
+		connectionAcquires.delete(pending);
+		if (connectionAcquires.size === 0 && pendingAcquires.get(client.connectionId) === connectionAcquires) {
+			pendingAcquires.delete(client.connectionId);
+		}
+	}
+	// `disconnected` already ran for this client: a reservation now would hold the key until it expires.
+	if (pending.gone) throw new Error("lsp acquire: client disconnected");
+	const scope = projectScope(dir);
 	const identity = muxServerKey(server);
 	// Synchronous from here: concurrent acquires each see the previous one's reservation.
 	for (let index = 0; ; index++) {
@@ -835,8 +934,20 @@ async function acquire(context: ModuleContext, params: unknown, client: ModuleCl
 		const token = Bun.randomUUIDv7();
 		const timer = setTimeout(() => releaseReservation(slot, token), RESERVATION_MS);
 		timer.unref();
-		reservations.set(slot, { token, connectionId: client.connectionId, timer });
-		return { scope, key, token };
+		// The identity's first unit in a scope where the same command already runs: one
+		// server split into several identities. Name the inputs that differ.
+		const inputs = identityInputs(server);
+		const identitySplit = index === 0 && !unit ? findIdentitySplit(scope, inputs) : undefined;
+		if (identitySplit) {
+			logger.debug("Shared LSP server identity split", {
+				command: path.basename(server.command),
+				scope: dir,
+				identity,
+				...identitySplit,
+			});
+		}
+		reservations.set(slot, { token, connectionId: client.connectionId, timer, inputs, identitySplit });
+		return identitySplit ? { scope, key, token, identitySplit } : { scope, key, token };
 	}
 }
 
@@ -860,12 +971,20 @@ export const lspModule: DaemonModule = {
 			env: params.spawnEnv,
 			cwd: params.cwd,
 		});
-		return new LspServerUnit({
+		const slot = slotKey(request.scope, request.key);
+		const inputs = identityInputs(params);
+		const unit = new LspServerUnit({
 			child,
-			slot: slotKey(request.scope, request.key),
+			slot,
 			cwd: params.cwd,
 			label: serverLabel(params.command, request.key),
+			identitySplit: reservations.get(slot)?.identitySplit,
 		});
+		unitInputs.set(slot, inputs);
+		void unit.exited.then(() => {
+			if (unitInputs.get(slot) === inputs) unitInputs.delete(slot);
+		});
+		return unit;
 	},
 	async call(context, method, params, client) {
 		if (method === LSP_ACQUIRE_METHOD) return acquire(context, params, client);
@@ -886,9 +1005,18 @@ export const lspModule: DaemonModule = {
 		const restored = state as LspUnitState;
 		const child = context.adoptChild(restored.child);
 		if (!child) return undefined;
-		return new LspServerUnit({ child, slot: restored.slot, cwd: restored.cwd, label: restored.label, restored });
+		return new LspServerUnit({
+			child,
+			slot: restored.slot,
+			cwd: restored.cwd,
+			label: restored.label,
+			identitySplit: restored.identitySplit,
+			restored,
+		});
 	},
 	disconnected(client) {
+		for (const pending of pendingAcquires.get(client.connectionId) ?? []) pending.gone = true;
+		pendingAcquires.delete(client.connectionId);
 		for (const [slot, reservation] of reservations) {
 			if (reservation.connectionId === client.connectionId) releaseReservation(slot);
 		}

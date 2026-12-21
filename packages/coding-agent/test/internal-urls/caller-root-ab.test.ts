@@ -1,23 +1,5 @@
-/**
- * A/B caller-root resolution contracts for the internal URL tools.
- *
- * Two top-level roots (A and B) both contain a same-named parked `Worker`
- * (transcript + `.md` output). The process-global registry's single `Main`
- * ref belongs to B, and B's roster scan ran first, so every global-first
- * lookup points at B. When a session rooted in A resolves `history://Worker`
- * or `agent://Worker` through the tool paths — grep, find, and the bash shell
- * filesystem — the caller's own root must win:
- *
- * - `history://Worker` serves A's transcript (roster refresh per caller root),
- * - `agent://Worker` scans A's canonical artifact directory first,
- * - repeated caller resolutions reuse the settled roster latch (no re-scans),
- * - a caller root with no artifacts falls back gracefully to the global scan,
- * - no caller session file keeps the pre-existing global behavior.
- */
 import { afterEach, beforeEach, describe, expect, it, spyOn, vi } from "bun:test";
 import * as fs from "node:fs";
-import * as fsp from "node:fs/promises";
-import * as os from "node:os";
 import * as path from "node:path";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { InternalUrlRouter } from "@oh-my-pi/pi-coding-agent/internal-urls";
@@ -25,47 +7,12 @@ import { resetRegisteredArtifactDirsForTests } from "@oh-my-pi/pi-coding-agent/i
 import { InternalUrlFilesystem } from "@oh-my-pi/pi-coding-agent/internal-urls/url-filesystem";
 import { AgentRegistry, type AgentRegistryApi, MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { ensurePersistedRoster } from "@oh-my-pi/pi-coding-agent/registry/persisted-agents";
-import { CURRENT_SESSION_VERSION } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { GrepTool } from "@oh-my-pi/pi-coding-agent/tools/grep";
 import { ShellFsOp } from "@oh-my-pi/pi-natives";
+import { TempDir } from "@oh-my-pi/pi-utils";
 import { resourceText } from "../helpers/resource-text";
-
-function sessionHeader(id: string): string {
-	return JSON.stringify({
-		type: "session",
-		version: CURRENT_SESSION_VERSION,
-		id,
-		timestamp: "2026-08-13T17:14:48.125Z",
-		cwd: "/tmp",
-	});
-}
-
-/** Transcript with a distinguishable user line: header + session_init + message. */
-async function writeTranscriptWithLine(sessionFile: string, id: string, secret: string): Promise<void> {
-	await Bun.write(
-		sessionFile,
-		`${[
-			sessionHeader(id),
-			JSON.stringify({
-				type: "session_init",
-				id: `si-${id}`,
-				parentId: null,
-				timestamp: "2026-08-13T17:14:49.000Z",
-				systemPrompt: "review",
-				task: `task-${secret}`,
-				tools: ["read"],
-			}),
-			JSON.stringify({
-				type: "message",
-				id: `m-${id}`,
-				parentId: null,
-				timestamp: "2026-08-13T17:14:50.000Z",
-				message: { role: "user", content: `secret-${secret}-line`, timestamp: 1 },
-			}),
-		].join("\n")}\n`,
-	);
-}
+import { readText, sessionJsonl, userMessage } from "../helpers/ucodingagen8";
 
 /** Directory a roster scan reads for a root (`<sessionFile>` minus `.jsonl`). */
 function scanDir(sessionFile: string): string {
@@ -95,33 +42,20 @@ function makeSession(cwd: string, sessionFile: string | null = null): ToolSessio
 	};
 }
 
-function getResultText(result: { content: Array<{ type: string; text?: string }> }): string {
-	return result.content
-		.filter(c => c.type === "text")
-		.map(c => c.text ?? "")
-		.join("\n");
-}
-
-/**
- * Lay out the A/B trees: both roots hold a same-named `Worker`. The caller's
- * session file is `rootA` unless a test overrides it.
- */
-async function setupAbRoots(
-	dir: string,
-): Promise<{ rootA: string; rootB: string; childA: string; childB: string; artifactA: string; artifactB: string }> {
-	const rootA = path.join(dir, "a", "main.jsonl");
-	const rootB = path.join(dir, "b", "main.jsonl");
-	const childA = path.join(dir, "a", "main", "Worker.jsonl");
-	const childB = path.join(dir, "b", "main", "Worker.jsonl");
-	const artifactA = path.join(dir, "a", "main", "Worker.md");
-	const artifactB = path.join(dir, "b", "main", "Worker.md");
-	await Bun.write(rootA, `${sessionHeader("a")}\n`);
-	await Bun.write(rootB, `${sessionHeader("b")}\n`);
-	await writeTranscriptWithLine(childA, "worker", "A");
-	await writeTranscriptWithLine(childB, "worker", "B");
-	await Bun.write(artifactA, "A OUTPUT");
-	await Bun.write(artifactB, "B OUTPUT");
-	return { rootA, rootB, childA, childB, artifactA, artifactB };
+async function setupRoot(dir: string, label: string) {
+	const root = path.join(dir, label.toLowerCase(), "main.jsonl");
+	const child = path.join(scanDir(root), "Worker.jsonl");
+	const artifact = path.join(scanDir(root), "Worker.md");
+	await Bun.write(root, sessionJsonl(label));
+	await Bun.write(
+		child,
+		sessionJsonl("worker", [
+			{ type: "session_init", id: "init", systemPrompt: "review", task: `task-${label}`, tools: ["read"] },
+			{ type: "message", id: "m", message: userMessage(`secret-${label}-line`) },
+		]),
+	);
+	await Bun.write(artifact, `${label} OUTPUT`);
+	return { root, child, artifact };
 }
 
 /** Install the A/B trap: B's roster scan ran first AND the global Main ref is B. */
@@ -138,6 +72,7 @@ async function installGlobalMainB(registry: AgentRegistryApi, rootB: string): Pr
 }
 
 describe("internal URL tools resolve against the caller root (A/B same ids)", () => {
+	let tmp: TempDir;
 	let dir: string;
 	let readdirs: string[];
 	let rootA: string;
@@ -147,60 +82,52 @@ describe("internal URL tools resolve against the caller root (A/B same ids)", ()
 	let artifactA: string;
 	let artifactB: string;
 
-	beforeEach(async () => {
+	function reset() {
 		AgentRegistry.resetGlobalForTests();
 		InternalUrlRouter.resetForTests();
 		resetRegisteredArtifactDirsForTests();
-		dir = path.join(await fsp.mkdtemp(path.join(os.tmpdir(), "caller-root-ab-")));
-		({ rootA, rootB, childA, childB, artifactA, artifactB } = await setupAbRoots(dir));
+	}
+
+	beforeEach(async () => {
+		reset();
+		tmp = TempDir.createSync("caller-root-ab-");
+		dir = tmp.path();
+		({ root: rootA, child: childA, artifact: artifactA } = await setupRoot(dir, "A"));
+		({ root: rootB, child: childB, artifact: artifactB } = await setupRoot(dir, "B"));
 		readdirs = [];
 		spyOnReaddirs(readdirs);
+		await installGlobalMainB(AgentRegistry.global(), rootB);
 	});
 
 	afterEach(async () => {
 		vi.restoreAllMocks();
-		AgentRegistry.resetGlobalForTests();
-		InternalUrlRouter.resetForTests();
-		resetRegisteredArtifactDirsForTests();
-		await fsp.rm(dir, { recursive: true, force: true });
+		reset();
+		await tmp.remove();
 	});
 
-	it("grep history://Worker serves the caller root's transcript when the global Main is the other root", async () => {
-		const registry = AgentRegistry.global();
-		await installGlobalMainB(registry, rootB);
-		expect(registry.get("Worker")?.sessionFile).toBe(childB);
+	async function grep(root: string, label: "A" | "B", scheme: "history" | "agent") {
+		const pattern = (rootLabel: string) =>
+			scheme === "history" ? `secret-${rootLabel}-line` : `${rootLabel} OUTPUT`;
+		const result = await new GrepTool(makeSession(dir, root)).execute("grep-worker", {
+			pattern: pattern(label),
+			path: `${scheme}://Worker`,
+		});
+		const text = readText(result);
+		expect(text).toContain(pattern(label));
+		expect(text).not.toContain(pattern(label === "A" ? "B" : "A"));
+	}
 
-		const tool = new GrepTool(makeSession(dir, rootA));
-		const result = await tool.execute("grep-history-a", { pattern: "secret-A-line", path: "history://Worker" });
-		const text = getResultText(result);
-		expect(text).toContain("secret-A-line");
-		expect(text).not.toContain("secret-B-line");
-		expect(registry.get("Worker")?.sessionFile).toBe(childA);
-
-		// A settled roster latch: the second resolution reuses it — no re-scan.
-		const again = await tool.execute("grep-history-a-again", { pattern: "secret-A-line", path: "history://Worker" });
-		expect(getResultText(again)).toContain("secret-A-line");
-		// agent:// from the same caller shares the settled latch too.
-		const agent = await tool.execute("grep-agent-a", { pattern: "A OUTPUT", path: "agent://Worker" });
-		expect(getResultText(agent)).toContain("A OUTPUT");
-		expect(getResultText(agent)).not.toContain("B OUTPUT");
+	it("greps the caller's history and output and reuses its settled roster", async () => {
+		expect(AgentRegistry.global().get("Worker")?.sessionFile).toBe(childB);
+		await grep(rootA, "A", "agent");
+		await grep(rootA, "A", "history");
+		await grep(rootA, "A", "history");
+		expect(AgentRegistry.global().get("Worker")?.sessionFile).toBe(childA);
 		expect(countReaddirs(readdirs, scanDir(rootA))).toBe(1);
 		expect(countReaddirs(readdirs, scanDir(rootB))).toBe(1);
 	});
 
-	it("grep agent://Worker serves the caller root's output artifact when the global Main is the other root", async () => {
-		const registry = AgentRegistry.global();
-		await installGlobalMainB(registry, rootB);
-
-		const tool = new GrepTool(makeSession(dir, rootA));
-		const result = await tool.execute("grep-agent-a", { pattern: "A OUTPUT", path: "agent://Worker" });
-		expect(getResultText(result)).toContain("A OUTPUT");
-		expect(getResultText(result)).not.toContain("B OUTPUT");
-	});
-
 	it("bash opens the caller root's agent:// output when the global Main is the other root", async () => {
-		const registry = AgentRegistry.global();
-		await installGlobalMainB(registry, rootB);
 		const open = { read: true, write: false, append: false, truncate: false, create: false, createNew: false };
 		const openWorker = (context: { cwd: string; sessionFile?: string }) =>
 			new InternalUrlFilesystem({ context, tier: "exec" }).handle({
@@ -217,56 +144,31 @@ describe("internal URL tools resolve against the caller root (A/B same ids)", ()
 	});
 
 	it("switching the caller root switches which root's history and agent output win", async () => {
-		const registry = AgentRegistry.global();
-		await installGlobalMainB(registry, rootB);
-
-		// Caller A: A's refs replace B's and A's output wins.
-		const toolA = new GrepTool(makeSession(dir, rootA));
-		const aHistory = await toolA.execute("grep-history-a", { pattern: "secret-A-line", path: "history://Worker" });
-		expect(getResultText(aHistory)).toContain("secret-A-line");
-		expect(getResultText(aHistory)).not.toContain("secret-B-line");
-		const aAgent = await toolA.execute("grep-agent-a", { pattern: "A OUTPUT", path: "agent://Worker" });
-		expect(getResultText(aAgent)).toContain("A OUTPUT");
-
-		// Caller B: A's re-scan superseded B's latch, so B re-scans exactly
-		// once and B's transcript + output win again.
-		const toolB = new GrepTool(makeSession(dir, rootB));
-		const bHistory = await toolB.execute("grep-history-b", { pattern: "secret-B-line", path: "history://Worker" });
-		expect(getResultText(bHistory)).toContain("secret-B-line");
-		expect(getResultText(bHistory)).not.toContain("secret-A-line");
-		expect(registry.get("Worker")?.sessionFile).toBe(childB);
-		const bAgent = await toolB.execute("grep-agent-b", { pattern: "B OUTPUT", path: "agent://Worker" });
-		expect(getResultText(bAgent)).toContain("B OUTPUT");
-		expect(getResultText(bAgent)).not.toContain("A OUTPUT");
+		for (const [root, label] of [
+			[rootA, "A"],
+			[rootB, "B"],
+		] as const) {
+			await grep(root, label, "history");
+			await grep(root, label, "agent");
+		}
+		expect(AgentRegistry.global().get("Worker")?.sessionFile).toBe(childB);
 
 		expect(countReaddirs(readdirs, scanDir(rootA))).toBe(1);
 		expect(countReaddirs(readdirs, scanDir(rootB))).toBe(2);
 	});
 
 	it("a caller root with no artifacts falls back gracefully to the global registry", async () => {
-		const registry = AgentRegistry.global();
-		await installGlobalMainB(registry, rootB);
-
-		// Caller C's session file points at a root whose artifacts dir was
-		// never created: nothing caller-specific exists, so resolution must
-		// not crash and keeps serving the global best effort (B's refs).
 		const rootC = path.join(dir, "c", "main.jsonl");
-		const tool = new GrepTool(makeSession(dir, rootC));
-		const history = await tool.execute("grep-history-c", { pattern: "secret-B-line", path: "history://Worker" });
-		expect(getResultText(history)).toContain("secret-B-line");
-		const agent = await tool.execute("grep-agent-c", { pattern: "B OUTPUT", path: "agent://Worker" });
-		expect(getResultText(agent)).toContain("B OUTPUT");
+		await grep(rootC, "B", "history");
+		await grep(rootC, "B", "agent");
 	});
 
 	it("agent://Worker/<field> pairs the sidecar with the SAME root as the matched Worker.md", async () => {
-		const registry = AgentRegistry.global();
-		await installGlobalMainB(registry, rootB);
-
 		// Root A has no sidecar; root B has one with a different payload. A's
 		// caller must never answer with B's sidecar.
-		await fsp.writeFile(path.join(dir, "a", "main", "Worker.md"), JSON.stringify({ count: 1 }));
-		await fsp.writeFile(path.join(dir, "b", "main", "Worker.md"), JSON.stringify({ count: 2 }));
-		await fsp.writeFile(path.join(dir, "b", "main", "Worker.json"), JSON.stringify({ count: 2 }));
+		await Bun.write(artifactA, JSON.stringify({ count: 1 }));
+		await Bun.write(artifactB, JSON.stringify({ count: 2 }));
+		await Bun.write(path.join(dir, "b", "main", "Worker.json"), JSON.stringify({ count: 2 }));
 
 		const router = InternalUrlRouter.instance();
 		const resource = await router.resolve("agent://Worker/count", { sessionFile: rootA });

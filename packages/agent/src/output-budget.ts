@@ -1,7 +1,7 @@
 import type { Context, Model, Tool } from "@oh-my-pi/pi-ai";
-import { stopsOutputAtContextWindow } from "@oh-my-pi/pi-catalog/compat/output-limits";
+import { outputFitHeadway, stopsOutputAtContextWindow } from "@oh-my-pi/pi-catalog/compat/output-limits";
 import { stringifyJson } from "@oh-my-pi/pi-utils";
-import { findRequestUsageAnchor } from "./compaction/transcript-tokens";
+import { findRequestUsageAnchor, usageTailStart } from "./compaction/transcript-tokens";
 import type { Tokenizer } from "./tokenizer";
 
 /** Smallest output cap {@link fitOutputTokensToContextWindow} will request. */
@@ -37,6 +37,12 @@ export const MESSAGE_FRAMING_TOKENS = 16;
  */
 export const OUTPUT_FIT_HEADWAY_TOKENS = 64;
 
+/** Cap to send and the prompt estimate available to contextualize validation errors. */
+export interface FittedOutputBudget {
+	maxTokens?: number;
+	estimatedPromptTokens?: number;
+}
+
 /**
  * Output cap for a request, so prompt plus output stays inside the model's
  * context window.
@@ -56,16 +62,15 @@ export const OUTPUT_FIT_HEADWAY_TOKENS = 64;
  * counts carry a proportional tokenizer margin plus
  * {@link MESSAGE_FRAMING_TOKENS} per message.
  *
- * Returns `maxTokens` unchanged when the requested cap already fits, the
+ * Leaves `maxTokens` unchanged when the requested cap already fits, the
  * model declares no window, the host ends generation at the window itself
  * instead of rejecting the request (`stops-output-at-context-window`, e.g.
  * Claude 4.5+ on the Claude API), or nothing would be requested (including an
  * OpenRouter-hosted model with no caller cap: the transport omits the catalog
  * default there so each upstream self-caps, and a fitted value would turn into
- * an explicit cap that filters upstreams). Otherwise returns
- * the remaining room minus {@link OUTPUT_FIT_HEADWAY_TOKENS} (never below
- * {@link MIN_FITTED_OUTPUT_TOKENS}); a
- * prompt that fills the whole window still overflows and is left to the
+ * an explicit cap that filters upstreams). Otherwise lowers the cap to the
+ * remaining room minus the fitting headway (never below {@link MIN_FITTED_OUTPUT_TOKENS}).
+ * A prompt that fills the whole window still overflows and is left to the
  * caller's compaction. Near a full window the floor means a turn can stop on
  * `length` instead of failing with a 400.
  *
@@ -83,16 +88,18 @@ export function fitOutputTokensToContextWindow(
 	context: Context,
 	maxTokens: number | undefined,
 	tokenizer: Tokenizer,
-): number | undefined {
-	if (maxTokens === undefined && omitsDefaultOutputCap(model.compat)) return undefined;
+): FittedOutputBudget {
+	if (maxTokens === undefined && omitsDefaultOutputCap(model.compat)) return {};
 	const requested = maxTokens ?? model.maxTokens;
 	const contextWindow = model.contextWindow;
-	if (!requested || !contextWindow || contextWindow <= 0) return maxTokens;
-	if (stopsOutputAtContextWindow(model)) return maxTokens;
+	if (!requested || !contextWindow || contextWindow <= 0 || stopsOutputAtContextWindow(model)) return { maxTokens };
 
-	const room = contextWindow - countPromptTokens(context, tokenizer) - OUTPUT_FIT_HEADWAY_TOKENS;
-	if (room >= requested) return maxTokens;
-	return Math.max(MIN_FITTED_OUTPUT_TOKENS, room);
+	const estimatedPromptTokens = countPromptTokens(context, tokenizer);
+	const room = contextWindow - estimatedPromptTokens - (outputFitHeadway(model) ?? OUTPUT_FIT_HEADWAY_TOKENS);
+	return {
+		maxTokens: room >= requested ? maxTokens : Math.max(MIN_FITTED_OUTPUT_TOKENS, room),
+		estimatedPromptTokens,
+	};
 }
 
 /** OpenRouter hosts drop the catalog default cap unless the endpoint always needs one. */
@@ -136,20 +143,50 @@ function countPromptTokens(context: Context, tokenizer: Tokenizer): number {
 	if (!anchor) {
 		return withMargin(countContextTokens(context, tokenizer)) + messages.length * MESSAGE_FRAMING_TOKENS;
 	}
+	const tailStart = usageTailStart(messages, anchor.index);
 	let tail = 0;
-	for (let index = anchor.index + 1; index < messages.length; index++) {
+	for (let index = tailStart; index < messages.length; index++) {
 		tail += tokenizer.countMessage(messages[index]);
 	}
-	return anchor.tokens + withMargin(tail) + (messages.length - anchor.index - 1) * MESSAGE_FRAMING_TOKENS;
+	return anchor.tokens + withMargin(tail) + (messages.length - tailStart) * MESSAGE_FRAMING_TOKENS;
 }
 
 function countContextTokens(context: Context, tokenizer: Tokenizer): number {
+	return countFramingTokens(context, tokenizer) + tokenizer.countMessages(context.messages);
+}
+
+/** System prompt and tool schemas: the request prefix outside `messages`. */
+function countFramingTokens(context: Context, tokenizer: Tokenizer): number {
 	const { systemPrompt, tools, inactiveTools } = context;
 	return (
 		countFraming(systemPrompt, tokenizer, () => [...(systemPrompt ?? [])]) +
 		countFraming(tools, tokenizer, () => toolFragments(tools ?? [])) +
 		// Anthropic replays retired tool definitions, so they are prompt too.
-		countFraming(inactiveTools, tokenizer, () => toolFragments(inactiveTools ?? [])) +
-		tokenizer.countMessages(context.messages)
+		countFraming(inactiveTools, tokenizer, () => toolFragments(inactiveTools ?? []))
 	);
+}
+
+/**
+ * Local prompt count of `context` when it leaves `model` no room for the
+ * smallest output the transport requests, else `undefined` (also when the
+ * window is unknown). Counting stops at the first message past the window, so
+ * the count is a floor.
+ *
+ * Unlike {@link fitOutputTokensToContextWindow}, no usage anchor is trusted:
+ * history re-expanded behind a native compaction the model cannot replay
+ * carries reports describing the compacted prefix. Nor is a tokenizer margin
+ * added: a caller refuses on this verdict, so only a clear overrun counts, and
+ * a near-full request is still left to the provider.
+ */
+export function countContextOverrun(context: Context, model: Model, tokenizer: Tokenizer): number | undefined {
+	const contextWindow = model.contextWindow;
+	if (!contextWindow || contextWindow <= 0) return undefined;
+	const budget = contextWindow - OUTPUT_FIT_HEADWAY_TOKENS - MIN_FITTED_OUTPUT_TOKENS;
+	let tokens = countFramingTokens(context, tokenizer);
+	for (const message of context.messages) {
+		if (tokens > budget) break;
+		// Encrypted reasoning bytes overstate what the provider bills; a floor leaves them out.
+		tokens += tokenizer.countMessage(message, { excludeEncryptedReasoning: true });
+	}
+	return tokens > budget ? tokens : undefined;
 }

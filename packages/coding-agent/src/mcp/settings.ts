@@ -2,8 +2,7 @@
  * Settings declared by this domain (see `config/registry.ts`). Declaration order is the
  * settings-panel order; `config/all-settings.ts` registers every domain.
  */
-import { setMcpRenderMarkdownResults } from "@oh-my-pi/pi-tui/tools/mcp";
-import { effect, register } from "../config/registry";
+import { register } from "../config/registry";
 
 // MCP
 export const cfgMcpEnableProjectConfig = register({
@@ -16,6 +15,29 @@ export const cfgMcpEnableProjectConfig = register({
 		label: "MCP Project Config",
 		description: "Load .mcp.json/mcp.json from project root",
 	},
+});
+
+const NO_ALLOWED_SERVERS: readonly string[] = [];
+
+/**
+ * Session scope for MCP discovery: when non-empty, only the configured servers with these
+ * names load; every other discovered server is skipped. `--only-mcp` sets it for one run.
+ */
+export const cfgMcpAllowedServers = register({
+	id: "mcp.allowedServers",
+	type: "array",
+	default: NO_ALLOWED_SERVERS,
+});
+
+/**
+ * ACP sessions skip on-disk MCP discovery: the host owns MCP through `session/new.mcpServers`.
+ * Servers named here are still loaded from the on-disk configs into every ACP session, merged
+ * with the host's list (a host server of the same name wins). Empty: ACP loads only host servers.
+ */
+export const cfgMcpAcpServers = register({
+	id: "mcp.acpServers",
+	type: "array",
+	default: NO_ALLOWED_SERVERS,
 });
 
 export const cfgMcpStartupTimeoutMs = register({
@@ -64,7 +86,20 @@ export const cfgMcpEvalNamespaces = register({
 		group: "Discovery & MCP",
 		label: "MCP Eval Namespaces",
 		description:
-			"Expose each MCP server as an eval global (github.create_issue(...)) instead of top-level or xd:// tools",
+			"Expose each MCP server as an eval global (github.create_issue(...)) instead of top-level tools or tool commands; servers over the namespace threshold get a namespace regardless",
+	},
+});
+
+export const cfgMcpNamespaceThreshold = register({
+	id: "mcp.namespaceThreshold",
+	type: "number",
+	default: 12,
+	ui: {
+		tab: "tools",
+		group: "Discovery & MCP",
+		label: "MCP Namespace Threshold",
+		description:
+			"Present an MCP server with more than this many tools as one namespace — an eval global and an mcp-<server> bash command — grouping its tools by shared name prefixes (auth_*, cloud_*); 0 disables",
 	},
 });
 
@@ -92,7 +127,6 @@ export const cfgMcpRenderMarkdownResults = register({
 		description: "Render non-JSON MCP text results as Markdown in the transcript",
 	},
 });
-effect(cfgMcpRenderMarkdownResults, setMcpRenderMarkdownResults);
 
 export const cfgMcpNotifications = register({
 	id: "mcp.notifications",

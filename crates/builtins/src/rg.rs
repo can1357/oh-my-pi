@@ -21,10 +21,10 @@ use std::{
 	},
 };
 
-use clap::{ArgAction, Parser, ValueEnum};
+use clap::{ArgAction, CommandFactory, Parser, ValueEnum};
 use grep_cli::DecompressionMatcher;
 use grep_matcher::{Captures, LineTerminator, Matcher};
-use grep_pcre2::{RegexMatcher as PcreMatcher, RegexMatcherBuilder as PcreMatcherBuilder};
+use omp_xfs::grep::pcre::{RegexMatcher as PcreMatcher, RegexMatcherBuilder as PcreMatcherBuilder};
 use grep_printer::{JSONBuilder, Stats};
 use grep_regex::{RegexMatcher, RegexMatcherBuilder};
 use grep_searcher::{
@@ -41,6 +41,7 @@ use crate::grep::{
 	describe_search_error, exit_status, for_each_nonempty_match,
 };
 use crate::host::{AsyncUtility, Host, StdoutFile, StreamWriter, forward_slash_display};
+use crate::root_guard;
 use crate::stdio;
 
 use ignore::{
@@ -55,6 +56,9 @@ use omp_xfs::{
 	ignore::{Match as RuleMatch, Rules},
 	walk,
 };
+
+/// `rg`'s spelling of the [`root_guard`] escape hatches.
+const ROOT_FLAGS: root_guard::Flags = root_guard::Flags { allow: "--allow-root", depth: Some("--max-depth") };
 
 #[derive(Parser, Debug)]
 #[command(
@@ -284,6 +288,10 @@ pub(crate) struct Rg {
 	/// Limit directory traversal depth.
 	#[arg(short = 'd', long = "max-depth", alias = "maxdepth", value_name = "NUM")]
 	max_depth: Option<usize>,
+
+	/// Permit searching a filesystem root such as / deeper than --max-depth 2.
+	#[arg(long = "allow-root")]
+	allow_root: bool,
 
 	/// Ignore files larger than this size.
 	#[arg(long = "max-filesize", value_name = "NUM")]
@@ -584,7 +592,9 @@ impl<M: Matcher, W: Write> RgSink<'_, M, W> {
 			.map(drop)
 	}
 
+	/// Writes `line`, ended by the record terminator unless it ends with one.
 	fn write_line(&mut self, line: &[u8]) -> io::Result<()> {
+		let terminator = self.opts.record.terminator;
 		let mut bytes = line;
 		if self.opts.trim {
 			bytes = trim_ascii_start(bytes);
@@ -595,31 +605,34 @@ impl<M: Matcher, W: Write> RgSink<'_, M, W> {
 		{
 			if self.opts.max_columns_preview {
 				self.out.write_all(&bytes[..limit.min(bytes.len())])?;
-				self.out.write_all(b"\n")?;
 			} else {
-				writeln!(self.out, "[Omitted long matching line]")?;
+				self.out.write_all(b"[Omitted long matching line]")?;
 			}
-			return Ok(());
+			return self.out.write_all(&[terminator]);
 		}
 		self.out.write_all(bytes)?;
-		if !bytes.ends_with(b"\n") {
-			self.out.write_all(b"\n")?;
+		if bytes.last().copied() != Some(terminator) {
+			self.out.write_all(&[terminator])?;
 		}
 		Ok(())
 	}
 
-	fn write_replaced_line(&mut self, line: &[u8]) -> io::Result<()> {
+	/// Writes `line`; under `--replace`, with each match in `text`, the line
+	/// without its terminator (`line_text`), replaced.
+	fn write_replaced_line(&mut self, line: &[u8], text: &[u8]) -> io::Result<()> {
 		let Some(replacement) = self.opts.replacement.as_deref() else {
 			return self.write_line(line);
 		};
 		self.scratch.clear();
 		let matcher = self.matcher;
 		matcher
-			.replace_with_captures(line, &mut self.captures, &mut self.scratch, |captures, output| {
-				captures.interpolate(|name| matcher.capture_index(name), line, replacement, output);
+			.replace_with_captures(text, &mut self.captures, &mut self.scratch, |captures, output| {
+				captures.interpolate(|name| matcher.capture_index(name), text, replacement, output);
 				true
 			})
 			.map_err(|error| io::Error::other(error.to_string()))?;
+		// `text` is `line` up to its terminator, which ends the replaced line.
+		self.scratch.extend_from_slice(&line[text.len()..]);
 		let mut output = std::mem::take(&mut self.scratch);
 		let result = self.write_line(&output);
 		output.clear();
@@ -653,22 +666,25 @@ impl<M: Matcher, W: Write> RgSink<'_, M, W> {
 			} else {
 				self.out.write_all(&line[found.start()..found.end()])?;
 			}
-			self.out.write_all(b"\n")
+			self.out.write_all(&[self.opts.record.terminator])
 		})
 	}
 
+	/// Prints `line` once for each match in `text`, the line without its
+	/// terminator (`line_text`), or once at column 1 if `text` has none.
 	fn print_vimgrep(
 		&mut self,
 		line: &[u8],
+		text: &[u8],
 		line_number: Option<u64>,
 		line_offset: u64,
 	) -> io::Result<()> {
 		let mut at = 0usize;
 		let mut printed = false;
-		while at <= line.len() {
+		while at <= text.len() {
 			let Some(found) = self
 				.matcher
-				.find_at(line, at)
+				.find_at(text, at)
 				.map_err(|error| io::Error::other(error.to_string()))?
 			else {
 				break;
@@ -682,13 +698,13 @@ impl<M: Matcher, W: Write> RgSink<'_, M, W> {
 				u64::try_from(found.start()).map_err(|error| io::Error::other(error.to_string()))?,
 			);
 			self.write_prefix(line_number, Some(found.start() + 1), match_offset, b':')?;
-			self.write_replaced_line(line)?;
+			self.write_replaced_line(line, text)?;
 			printed = true;
 			at = next;
 		}
 		if !printed {
 			self.write_prefix(line_number, Some(1), line_offset, b':')?;
-			self.write_replaced_line(line)?;
+			self.write_replaced_line(line, text)?;
 		}
 		Ok(())
 	}
@@ -697,11 +713,12 @@ impl<M: Matcher, W: Write> RgSink<'_, M, W> {
 impl<M: Matcher, W: Write> Sink for RgSink<'_, M, W> {
 	type Error = io::Error;
 
-	fn matched(&mut self, _searcher: &Searcher, mat: &SinkMatch<'_>) -> Result<bool, io::Error> {
+	fn matched(&mut self, searcher: &Searcher, mat: &SinkMatch<'_>) -> Result<bool, io::Error> {
 		self.any_match = true;
 		self.line_count += 1;
 		let line = mat.bytes();
-		let matches_on_line = count_matches(self.matcher, line)?;
+		let text = line_text(searcher, self.matcher, line);
+		let matches_on_line = count_matches(self.matcher, text)?;
 		self.match_count += if self.opts.count_matches || self.opts.only_matching {
 			matches_on_line.max(1)
 		} else {
@@ -715,17 +732,17 @@ impl<M: Matcher, W: Write> Sink for RgSink<'_, M, W> {
 			return Ok(true);
 		}
 		if self.opts.vimgrep {
-			self.print_vimgrep(line, mat.line_number(), mat.absolute_byte_offset())?;
+			self.print_vimgrep(line, text, mat.line_number(), mat.absolute_byte_offset())?;
 		} else if self.opts.only_matching {
-			self.print_only_matching(line, mat.line_number(), mat.absolute_byte_offset())?;
+			self.print_only_matching(text, mat.line_number(), mat.absolute_byte_offset())?;
 		} else {
 			let column = if self.opts.column {
-				first_column(self.matcher, line)?
+				first_column(self.matcher, text)?
 			} else {
 				None
 			};
 			self.write_prefix(mat.line_number(), column, mat.absolute_byte_offset(), b':')?;
-			self.write_replaced_line(line)?;
+			self.write_replaced_line(line, text)?;
 		}
 		Ok(true)
 	}
@@ -754,7 +771,8 @@ impl<M: Matcher, W: Write> Sink for RgSink<'_, M, W> {
 			|| self.opts.vimgrep
 			|| self.opts.passthru)
 		{
-			self.out.write_all(b"--\n")?;
+			self.out.write_all(b"--")?;
+			self.out.write_all(&[self.opts.record.terminator])?;
 		}
 		Ok(true)
 	}
@@ -791,6 +809,24 @@ fn trim_ascii_start(bytes: &[u8]) -> &[u8] {
 		.position(|b| !b.is_ascii_whitespace() || *b == b'\n' || *b == b'\r')
 		.unwrap_or(bytes.len());
 	&bytes[start..]
+}
+
+/// The part of a matched `line` that `-o`, `--count-matches`, `--column`,
+/// `--vimgrep` and `--replace` search: the line without the terminator
+/// `searcher` ended it with, as ripgrep's printer searches it, so that `$`
+/// matches at the end of a NUL-terminated record and an empty match is not
+/// found after the terminator. A multi-line search keeps the whole span,
+/// since a match in it may end with a line terminator.
+fn line_text<'a, M: Matcher>(searcher: &Searcher, matcher: &M, line: &'a [u8]) -> &'a [u8] {
+	let terminator = searcher.line_terminator();
+	if searcher.multi_line_with_matcher(matcher) || !terminator.is_suffix(line) {
+		return line;
+	}
+	let mut end = line.len() - 1;
+	if terminator.is_crlf() && end > 0 && line[end - 1] == b'\r' {
+		end -= 1;
+	}
+	&line[..end]
 }
 
 fn parse_path_separator(spec: Option<&str>) -> Result<Option<u8>, String> {
@@ -999,6 +1035,8 @@ fn search_options(cli: &Rg) -> SearchOptions {
 	let context = cli.context.unwrap_or(0);
 	let count_matches = cli.count_matches || (cli.count && cli.only_matching);
 	let line_number = (cli.line_number || cli.column || cli.vimgrep) && !cli.no_line_number;
+	// ripgrep ends each record of a search with NUL under --null-data.
+	let terminator = if cli.null_data { b'\0' } else { b'\n' };
 	SearchOptions {
 		line_number,
 		column: cli.column || cli.vimgrep,
@@ -1019,7 +1057,12 @@ fn search_options(cli: &Rg) -> SearchOptions {
 		max_columns_preview: cli.max_columns_preview && !cli.no_max_columns_preview,
 		// The validated --path-separator and the line-number default are
 		// applied in run() once paths are known.
-		record: RecordFormat { path_separator: None, null_paths: cli.null, terminator: b'\n' },
+		record: RecordFormat {
+			path_separator: None,
+			null_paths:     cli.null,
+			terminator,
+			summary_term:   terminator,
+		},
 		no_messages: cli.no_messages && !cli.messages,
 		replacement: cli
 			.replacement
@@ -1283,16 +1326,13 @@ async fn collect_files(
 	}
 }
 
-/// Display spelling of a walked `path` under the `operand` it was found from
-/// (resolved to `root`), with `/` separators on Windows like the shell's other
-/// path-printing utilities.
+/// Display spelling of a walked `path` under the operand spelled `operand`
+/// (resolved to `root`; see [`Operands::spelling`]), with `/` separators on
+/// Windows like the shell's other path-printing utilities.
 fn display_path(operand: &OsStr, root: &Path, path: &Path) -> PathBuf {
 	let rel = path.strip_prefix(root).unwrap_or(path);
-	if rel.is_empty() {
-		return PathBuf::from(operand);
-	}
-	let display = if operand == OsStr::new(".") {
-		rel.to_path_buf()
+	let display = if rel.is_empty() {
+		PathBuf::from(operand)
 	} else {
 		Path::new(operand).join(rel)
 	};
@@ -1912,7 +1952,7 @@ async fn path_is_stdout(stdout: Option<&StdoutFile>, fs: &omp_vfs::Fs, path: &Pa
 async fn list_files<W: Write>(
 	host: &mut Host,
 	cli: &Rg,
-	paths: &[OsString],
+	operands: &Operands,
 	record: &RecordFormat,
 	out: &mut W,
 ) -> SearchOutcome {
@@ -1923,7 +1963,7 @@ async fn list_files<W: Write>(
 	let mut any = false;
 	let mut had_error = false;
 	let mut processed_operand = false;
-	for operand in paths {
+	for operand in &operands.paths {
 		if processed_operand && host.is_cancelled() {
 			had_error = true;
 			break;
@@ -1952,7 +1992,7 @@ async fn list_files<W: Write>(
 					if path_is_stdout(stdout.as_ref(), &fs, path).await {
 						continue;
 					}
-					let display = display_path(operand.as_os_str(), &resolved, path);
+					let display = display_path(operands.spelling(operand), &resolved, path);
 					let _ = record.write_path_record(out, Some(display.as_os_str().as_encoded_bytes()));
 					any = true;
 				}
@@ -1977,14 +2017,30 @@ async fn list_files<W: Write>(
 	SearchOutcome { any_match: any, had_error }
 }
 
-fn default_paths(paths: &mut Vec<OsString>, use_implicit_stdin: bool) {
-	if !paths.is_empty() {
-		return;
+/// What `rg` searches: the operands as given, or when none were, standard
+/// input if it is the search input, else the working directory.
+struct Operands {
+	paths:    Vec<OsString>,
+	/// `paths` is the default rather than given, so walked paths print
+	/// without the `./` an explicit `.` keeps.
+	implicit: bool,
+}
+
+impl Operands {
+	fn new(mut paths: Vec<OsString>, implicit_stdin: bool) -> Self {
+		let implicit = paths.is_empty();
+		if implicit {
+			paths.push(OsString::from(if implicit_stdin { "-" } else { "." }));
+		}
+		Self { paths, implicit }
 	}
-	if use_implicit_stdin {
-		paths.push(OsString::from("-"));
-	} else {
-		paths.push(OsString::from("."));
+
+	/// How `operand` spells its walked paths, matching ripgrep: as given
+	/// (`rg x .` prints `./a`, which a later `rg x "$f"` cannot mistake for a
+	/// flag when `a` starts with `-`), or empty for the implicit `.`
+	/// (`rg x` prints `a`).
+	fn spelling<'a>(&self, operand: &'a OsStr) -> &'a OsStr {
+		if self.implicit { OsStr::new("") } else { operand }
 	}
 }
 
@@ -2029,7 +2085,7 @@ async fn execute_search<M: Matcher<Captures: Send> + Clone + Send + Sync + 'stat
 	host: &mut Host,
 	cli: &Rg,
 	matcher: &M,
-	paths: &[OsString],
+	operands: &Operands,
 	opts: &SearchOptions,
 	out: &mut W,
 ) -> i32 {
@@ -2049,7 +2105,7 @@ async fn execute_search<M: Matcher<Captures: Send> + Clone + Send + Sync + 'stat
 	};
 	let fs = host.vfs();
 	let mut recursive = false;
-	for path in paths {
+	for path in &operands.paths {
 		if path.as_os_str() != OsStr::new("-")
 			&& fs.metadata(&host.resolve(path)).await.is_ok_and(|meta| meta.is_dir())
 		{
@@ -2057,13 +2113,13 @@ async fn execute_search<M: Matcher<Captures: Send> + Clone + Send + Sync + 'stat
 			break;
 		}
 	}
-	let show_names = show_names_for(paths, recursive, cli, opts);
+	let show_names = show_names_for(&operands.paths, recursive, cli, opts);
 	let mut filters = None;
 	let mut stats = Stats::new();
 	let mut any_match = false;
 	let mut had_error = false;
 	let mut processed_operand = false;
-	for operand in paths {
+	for operand in &operands.paths {
 		if opts.quiet && any_match {
 			break;
 		}
@@ -2113,7 +2169,7 @@ async fn execute_search<M: Matcher<Captures: Send> + Clone + Send + Sync + 'stat
 							filters,
 							matcher,
 							&auto_searcher,
-							operand.as_os_str(),
+							operands.spelling(operand),
 							&resolved,
 							show_names,
 							opts,
@@ -2220,10 +2276,107 @@ async fn execute_search<M: Matcher<Captures: Send> + Clone + Send + Sync + 'stat
 	exit_status(opts.quiet, any_match, had_error)
 }
 
+/// GNU grep's valueless short flags: how a grep user reads the tail of `-rn`.
+const GREP_FLAGS: &[u8] = b"abcEFGHhIiLlnoPqRrsTUuVvwxyZz";
+
+/// The letters of a short-option word (`-rn` → `rn`); `None` for long
+/// options, `--`, `-` and operands.
+fn short_flags(word: &OsStr) -> Option<&[u8]> {
+	let flags = word.as_encoded_bytes().strip_prefix(b"-")?;
+	flags.first().is_some_and(|&first| first != b'-').then_some(flags)
+}
+
+/// Refuses `-r` clustered the way grep spells recursion (`-rn`, `-nr`).
+/// ripgrep reads `-r` as `--replace`, so `rg -rn pat` prints every match as
+/// `n` and `rg -nr pat dir` replaces with `pat` and searches for `dir`, both
+/// without complaint. `-r` as a word of its own, `--replace`, and a clustered
+/// `-r` whose replacement holds a `$` capture reference keep ripgrep's reading.
+///
+/// # Errors
+/// The diagnostic for the first grep-style cluster in `argv`.
+fn refuse_grep_recursion(argv: &[OsString]) -> Result<(), String> {
+	// Most calls cluster no `r`; they skip building the parser.
+	if !argv
+		.iter()
+		.skip(1)
+		.filter_map(|word| short_flags(word))
+		.any(|flags| flags.contains(&b'r'))
+	{
+		return Ok(());
+	}
+	let command = Rg::command();
+	let valued = || {
+		command
+			.get_arguments()
+			.filter(|arg| arg.get_action().takes_values())
+	};
+	let mut words = argv.iter().skip(1);
+	while let Some(word) = words.next() {
+		let bytes = word.as_encoded_bytes();
+		if bytes == b"--" {
+			break;
+		}
+		if let Some(long) = bytes.strip_prefix(b"--") {
+			// A value of its own may look like `-rn` (`--regexp -rn`).
+			let named = |arg: &clap::Arg| {
+				arg.get_long()
+					.into_iter()
+					.chain(arg.get_all_aliases().unwrap_or_default())
+					.any(|name| name.as_bytes() == long)
+			};
+			if !long.contains(&b'=') && valued().any(named) {
+				words.next();
+			}
+			continue;
+		}
+		let Some(flags) = short_flags(word) else {
+			continue;
+		};
+		let Some(at) = flags
+			.iter()
+			.position(|&flag| valued().any(|arg| arg.get_short() == Some(char::from(flag))))
+		else {
+			continue;
+		};
+		let attached = &flags[at + 1..];
+		let value = if attached.is_empty() {
+			words.next().map(|next| next.as_encoded_bytes())
+		} else {
+			Some(attached)
+		};
+		let Some(value) = value.filter(|_| flags[at] == b'r') else {
+			continue;
+		};
+		let grep_recursion = if attached.is_empty() {
+			// `-nr pat dir`: the next word was meant as the pattern.
+			at > 0 && !value.contains(&b'$')
+		} else {
+			// `-rn`: the rest of the cluster was meant as more flags.
+			value.iter().all(|flag| GREP_FLAGS.contains(flag))
+		};
+		if grep_recursion {
+			return Err(format!(
+				"{}: -r is --replace (here replacing each match with {:?}), not grep's recursive \
+				 flag; rg already searches directories recursively.\n\
+				 Drop the r, or give a replacement as a word of its own: -r TEXT or --replace=TEXT.",
+				word.display(),
+				String::from_utf8_lossy(value),
+			));
+		}
+	}
+	Ok(())
+}
+
 impl AsyncUtility for Rg {
 	const NAME: &'static str = "rg";
 	const USAGE_ERROR: u8 = 2;
 	const CHECKS_STDOUT_PATH: bool = true;
+
+	/// Refuses grep's `-rn`; see [`refuse_grep_recursion`].
+	fn rewrite_argv(argv: Vec<OsString>) -> Result<Vec<OsString>, String> {
+		refuse_grep_recursion(&argv)?;
+		Ok(argv)
+	}
 
 	async fn run(self, host: &mut Host) -> i32 {
 		let cli = self;
@@ -2256,7 +2409,7 @@ impl AsyncUtility for Rg {
 	} else {
 		host.stdout_writer()
 	};
-	let (patterns, mut paths) = match resolve_patterns(host, &cli).await {
+	let (patterns, paths) = match resolve_patterns(host, &cli).await {
 		Ok(resolved) => resolved,
 		Err(error) => {
 			let _ = writeln!(host.stderr, "{error}");
@@ -2273,13 +2426,22 @@ impl AsyncUtility for Rg {
 		};
 	}
 	let pattern_stdin_consumed = cli.pattern_files.iter().any(|file| file == OsStr::new("-"));
-	default_paths(
-		&mut paths,
+	let operands = Operands::new(
+		paths,
 		!cli.files && !pattern_stdin_consumed && host.stdin_is_search_input(),
 	);
+	if !cli.allow_root
+		&& let Err(refusal) =
+			root_guard::check(operands.paths.iter().map(|path| host.resolve(path)), cli.max_depth, ROOT_FLAGS)
+	{
+		let _ = writeln!(host.stderr, "rg: {refusal}");
+		return 2;
+	}
 	opts.line_number = effective_line_number(&cli);
 	if cli.files {
-		let outcome = list_files(host, &cli, &paths, &opts.record, &mut out).await;
+		// ripgrep ends each `--files` path with `\n` under --null-data too.
+		let record = RecordFormat { summary_term: b'\n', ..opts.record };
+		let outcome = list_files(host, &cli, &operands, &record, &mut out).await;
 		let _ = out.flush();
 		return exit_status(false, outcome.any_match, outcome.had_error);
 	}
@@ -2294,8 +2456,8 @@ impl AsyncUtility for Rg {
 		},
 	};
 	match &matcher {
-		Engine::Rust(matcher) => execute_search(host, &cli, matcher, &paths, &opts, &mut out).await,
-		Engine::Pcre(matcher) => execute_search(host, &cli, matcher, &paths, &opts, &mut out).await,
+		Engine::Rust(matcher) => execute_search(host, &cli, matcher, &operands, &opts, &mut out).await,
+		Engine::Pcre(matcher) => execute_search(host, &cli, matcher, &operands, &opts, &mut out).await,
 	}
 }
 }
@@ -2310,6 +2472,51 @@ mod tests {
 	async fn run(args: &[&str], stdin: &str) -> (i32, String, String) {
 		let (code, capture) = run_async_util::<Rg>(args, stdin, "/").await;
 		(code, capture.out(), capture.err())
+	}
+
+	/// Failure mode: `rg x /` walked the whole disk for hours.
+	#[cfg(unix)]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn refuses_to_search_the_filesystem_root() {
+		let (code, out, err) = run(&["--max-depth", "3", "needle", "/"], "").await;
+		assert_eq!((code, out.as_str()), (2, ""));
+		assert!(err.starts_with("rg: refusing") && err.contains("--allow-root"), "stderr: {err}");
+	}
+
+	/// Failure mode: grep's `rg -rn pat` printed every match as `n`, and
+	/// `rg -nr pat dir` searched for `dir` with `pat` as the replacement, both
+	/// exiting 0.
+	#[tokio::test(flavor = "multi_thread")]
+	async fn refuses_grep_style_recursive_clusters() {
+		for (args, word, replacement) in [
+			(&["-rn", "hit", "-"][..], "-rn", "\"n\""),
+			(&["-ril", "hit", "-"], "-ril", "\"il\""),
+			(&["-nr", "hit", "-"], "-nr", "\"hit\""),
+		] {
+			let (code, out, err) = run(args, "hit\n").await;
+			assert_eq!((code, out.as_str()), (2, ""), "{args:?}");
+			assert!(
+				err.starts_with(&format!("rg: {word}: -r is --replace")) && err.contains(replacement),
+				"{args:?}: {err}"
+			);
+		}
+	}
+
+	/// `-r` on its own, a `$` capture reference, and values that only look
+	/// like `-rn` keep ripgrep's `--replace` reading.
+	#[tokio::test(flavor = "multi_thread")]
+	async fn keeps_ripgrep_replace_spellings() {
+		for (args, want) in [
+			(&["-r", "n", "hit", "-"][..], "n\n"),
+			(&["-nr", "$1", "h(i)t", "-"], "1:i\n"),
+			(&["-r$1", "h(i)t", "-"], "i\n"),
+			(&["-e", "-rn", "-"], "a -rn\n"),
+			(&["--regexp", "-rn", "-"], "a -rn\n"),
+			(&["-F", "--", "-rn", "-"], "a -rn\n"),
+		] {
+			let (code, out, err) = run(args, "hit\na -rn\n").await;
+			assert_eq!((code, out.as_str()), (0, want), "{args:?}: {err}");
+		}
 	}
 
 	fn anchored_glob_tree() -> tempfile::TempDir {
@@ -2344,6 +2551,245 @@ mod tests {
 		let (code, out, err) = run(&["--crlf", "-c", "x$", "-"], "ax\r\nbx\nc\r\n").await;
 		assert_eq!(code, 0, "{err}");
 		assert_eq!(out, "2\n");
+	}
+
+	/// Runs `rg --null-data` with `args` on `input` from stdin (`-`) and from a
+	/// file named `f`, checking both against ripgrep 15.2.0's bytes.
+	async fn assert_null_data(args: &[&str], input: &str, want_stdin: &str, want_file: &str) {
+		let mut stdin_args = Vec::with_capacity(args.len() + 2);
+		stdin_args.push("--null-data");
+		stdin_args.extend_from_slice(args);
+		stdin_args.push("-");
+		let (code, out, err) = run(&stdin_args, input).await;
+		assert_eq!((code, out.as_str()), (0, want_stdin), "stdin {args:?}: {err}");
+
+		let tree = tempfile::tempdir().unwrap();
+		std::fs::write(tree.path().join("f"), input).unwrap();
+		let mut file_args = Vec::with_capacity(args.len() + 2);
+		file_args.push("--null-data");
+		file_args.extend_from_slice(args);
+		file_args.push("f");
+		let (code, capture) = run_async_util::<Rg>(&file_args, "", tree.path()).await;
+		let out = capture.out();
+		assert_eq!((code, out.as_str()), (0, want_file), "file {args:?}: {}", capture.err());
+	}
+
+	/// Under `--null-data`, plain matching records end with NUL (also an
+	/// unterminated last record), with no newline added. Expectations are
+	/// ripgrep 15.2.0's bytes.
+	#[tokio::test(flavor = "multi_thread")]
+	async fn null_data_plain_records_end_with_nul() {
+		assert_null_data(&["[0-9]$"], "a1\0b2\0", "a1\0b2\0", "a1\0b2\0").await;
+		assert_null_data(&["[0-9]$"], "a1\0b2", "a1\0b2\0", "a1\0b2\0").await;
+	}
+
+	/// Under `--null-data`, `-n` ends each record with NUL. Expectations are
+	/// ripgrep 15.2.0's bytes.
+	#[tokio::test(flavor = "multi_thread")]
+	async fn null_data_line_number_records_end_with_nul() {
+		assert_null_data(
+			&["-n", "[0-9]$"],
+			"a1\0b2\0",
+			concat!("1:a1\0", "2:b2\0"),
+			concat!("1:a1\0", "2:b2\0"),
+		)
+		.await;
+	}
+
+	/// `-o` searches a record without its terminator and ends each match with
+	/// NUL under `--null-data`, so `$` and `-x` match at the end of each
+	/// record. Expectations are ripgrep 15.2.0's bytes.
+	#[tokio::test(flavor = "multi_thread")]
+	async fn only_matching_anchors_at_the_end_of_each_null_data_record() {
+		assert_null_data(&["-o", "[0-9]$"], "a1\0b2\0", concat!("1\0", "2\0"), concat!("1\0", "2\0"))
+			.await;
+		assert_null_data(&["-xo", "a1"], "a1\0b2\0", "a1\0", "a1\0").await;
+	}
+
+	/// Under `--null-data`, `-c` ends each count record with NUL, also after
+	/// the NUL that `-0` puts after a path. Expectations are ripgrep 15.2.0's
+	/// bytes.
+	#[tokio::test(flavor = "multi_thread")]
+	async fn null_data_count_records_end_with_nul() {
+		assert_null_data(&["-c", "[0-9]$"], "a1\0b2\0", "2\0", "2\0").await;
+		let tree = tempfile::tempdir().unwrap();
+		std::fs::write(tree.path().join("f"), "a1\0b2\0").unwrap();
+		std::fs::write(tree.path().join("g"), "xx\0").unwrap();
+		for (args, want) in [
+			(&["--null-data", "-c", "[0-9]$", "f", "g"][..], "f:2\0"),
+			(&["--null-data", "-0", "-c", "[0-9]$", "f", "g"][..], concat!("f\0", "2\0")),
+		] {
+			let (code, capture) = run_async_util::<Rg>(args, "", tree.path()).await;
+			assert_eq!((code, capture.out().as_str()), (0, want), "{args:?}: {}", capture.err());
+		}
+	}
+
+	/// Under `--null-data`, `--count-matches` counts the matches in a record
+	/// without its NUL and ends the count with NUL. It used to search the
+	/// record with its NUL, where `$` cannot match, and counted `[a-z]|[0-9]$`
+	/// once in each record. Expectations are ripgrep 15.2.0's bytes.
+	#[tokio::test(flavor = "multi_thread")]
+	async fn null_data_count_matches_counts_a_match_at_the_end_of_each_record() {
+		for (pattern, want) in [("[0-9]$", "2\0"), ("[a-z]|[0-9]$", "4\0")] {
+			assert_null_data(&["--count-matches", pattern], "a1\0b2\0", want, want).await;
+		}
+	}
+
+	/// Under `--null-data`, `--column` is the column of the first match in a
+	/// record without its NUL and ends each record with NUL. It used to search
+	/// the record with its NUL, where `$` cannot match, and printed column 1.
+	/// Expectations are ripgrep 15.2.0's bytes.
+	#[tokio::test(flavor = "multi_thread")]
+	async fn null_data_column_is_that_of_a_match_at_the_end_of_the_record() {
+		let want = concat!("1:2:a1\0", "2:2:b2\0");
+		assert_null_data(&["--column", "[0-9]$"], "a1\0b2\0", want, want).await;
+	}
+
+	/// Under `--null-data`, `--vimgrep` prints a record once for each match in
+	/// it without its NUL and ends each record with NUL. It used to search the
+	/// record with its NUL, where `$` cannot match, and printed each record
+	/// once, at column 1 or at its other match. Expectations are ripgrep
+	/// 15.2.0's bytes.
+	#[tokio::test(flavor = "multi_thread")]
+	async fn null_data_vimgrep_prints_a_match_at_the_end_of_each_record() {
+		for (pattern, want_stdin, want_file) in [
+			(
+				"[0-9]$",
+				concat!("<stdin>:1:2:a1\0", "<stdin>:2:2:b2\0"),
+				concat!("f:1:2:a1\0", "f:2:2:b2\0"),
+			),
+			(
+				"[a-z]|[0-9]$",
+				concat!(
+					"<stdin>:1:1:a1\0",
+					"<stdin>:1:2:a1\0",
+					"<stdin>:2:1:b2\0",
+					"<stdin>:2:2:b2\0"
+				),
+				concat!("f:1:1:a1\0", "f:1:2:a1\0", "f:2:1:b2\0", "f:2:2:b2\0"),
+			),
+		] {
+			assert_null_data(&["--vimgrep", pattern], "a1\0b2\0", want_stdin, want_file).await;
+		}
+	}
+
+	/// Under `--null-data`, `--replace` replaces the matches in a record
+	/// without its NUL and ends each record with NUL. It used to search the
+	/// record with its NUL, where `$` cannot match, and left that match in
+	/// place. Expectations are ripgrep 15.2.0's bytes.
+	#[tokio::test(flavor = "multi_thread")]
+	async fn null_data_replace_replaces_a_match_at_the_end_of_each_record() {
+		for (pattern, want) in
+			[("[0-9]$", concat!("aX\0", "bX\0")), ("[a-z]|[0-9]$", concat!("XX\0", "XX\0"))]
+		{
+			assert_null_data(&["--replace=X", pattern], "a1\0b2\0", want, want).await;
+		}
+	}
+
+	/// Under `--null-data`, `-b` ends each record with NUL. Expectations are
+	/// ripgrep 15.2.0's bytes.
+	#[tokio::test(flavor = "multi_thread")]
+	async fn null_data_byte_offset_records_end_with_nul() {
+		let want = concat!("0:a1\0", "3:b2\0");
+		assert_null_data(&["-b", "[0-9]$"], "a1\0b2\0", want, want).await;
+	}
+
+	/// Under `--null-data`, `-l` and `--files-without-match` end each path
+	/// with NUL. Expectations are ripgrep 15.2.0's bytes.
+	#[tokio::test(flavor = "multi_thread")]
+	async fn null_data_file_name_records_end_with_nul() {
+		assert_null_data(&["-l", "[0-9]$"], "a1\0b2\0", "<stdin>\0", "f\0").await;
+		let tree = tempfile::tempdir().unwrap();
+		std::fs::write(tree.path().join("f"), "a1\0b2\0").unwrap();
+		std::fs::write(tree.path().join("g"), "xx\0").unwrap();
+		for (args, want) in [
+			(["--null-data", "-l", "[0-9]$", "f", "g"], "f\0"),
+			(["--null-data", "--files-without-match", "[0-9]$", "f", "g"], "g\0"),
+		] {
+			let (code, capture) = run_async_util::<Rg>(&args, "", tree.path()).await;
+			assert_eq!((code, capture.out().as_str()), (0, want), "{args:?}: {}", capture.err());
+		}
+	}
+
+	/// Under `--null-data`, context records and the `--` separator between
+	/// context groups end with NUL. Expectations are ripgrep 15.2.0's bytes.
+	#[tokio::test(flavor = "multi_thread")]
+	async fn null_data_context_and_separator_end_with_nul() {
+		let input = "a1\0bb\0cc\0dd\0e2\0";
+		let want = concat!("a1\0", "bb\0", "--\0", "e2\0");
+		assert_null_data(&["-A", "1", "[0-9]$"], input, want, want).await;
+		let want = concat!("1:a1\0", "2-bb\0", "--\0", "4-dd\0", "5:e2\0");
+		assert_null_data(&["-n", "-C", "1", "[0-9]$"], input, want, want).await;
+	}
+
+	/// Under `--null-data`, `--max-columns` ends each omitted-line notice with
+	/// NUL. Expectations are ripgrep 15.2.0's bytes.
+	#[tokio::test(flavor = "multi_thread")]
+	async fn null_data_max_columns_omission_ends_with_nul() {
+		let want = concat!("[Omitted long matching line]\0", "[Omitted long matching line]\0");
+		assert_null_data(&["-M", "1", "[0-9]$"], "a1\0b2\0", want, want).await;
+	}
+
+	/// `--files` lists paths ended by `\n` under `--null-data` too, and by NUL
+	/// under `-0`. Expectations are ripgrep 15.2.0's bytes.
+	#[tokio::test(flavor = "multi_thread")]
+	async fn null_data_files_listing_keeps_newline_terminator() {
+		let tree = tempfile::tempdir().unwrap();
+		std::fs::write(tree.path().join("f"), "a1\0").unwrap();
+		let (code, capture) =
+			run_async_util::<Rg>(&["--null-data", "--files", "f"], "", tree.path()).await;
+		assert_eq!((code, capture.out().as_str()), (0, "f\n"), "{}", capture.err());
+		let (code, capture) =
+			run_async_util::<Rg>(&["--null-data", "--files", "-0", "f"], "", tree.path()).await;
+		assert_eq!((code, capture.out().as_str()), (0, "f\0"), "{}", capture.err());
+	}
+
+	/// On newline-terminated lines, `--count-matches`, `--column`, `--vimgrep`
+	/// and `--replace` still find a match at the end of each line now that they
+	/// search the line without its newline. Expectations are ripgrep 15.2.0's
+	/// bytes.
+	#[tokio::test(flavor = "multi_thread")]
+	async fn a_match_at_the_end_of_a_line_is_counted_located_and_replaced() {
+		for (args, want) in [
+			(["--count-matches", "[0-9]$"], "2\n"),
+			(["--count-matches", "[a-z]|[0-9]$"], "4\n"),
+			(["--column", "[0-9]$"], concat!("1:2:a1\n", "2:2:b2\n")),
+			(["--vimgrep", "[0-9]$"], concat!("<stdin>:1:2:a1\n", "<stdin>:2:2:b2\n")),
+			(
+				["--vimgrep", "[a-z]|[0-9]$"],
+				concat!("<stdin>:1:1:a1\n", "<stdin>:1:2:a1\n", "<stdin>:2:1:b2\n", "<stdin>:2:2:b2\n"),
+			),
+			(["--replace=X", "[0-9]$"], concat!("aX\n", "bX\n")),
+			(["--replace=X", "[a-z]|[0-9]$"], concat!("XX\n", "XX\n")),
+		] {
+			let (code, out, err) = run(&[args[0], args[1], "-"], "a1\nb2\n").await;
+			assert_eq!((code, out.as_str()), (0, want), "{args:?}: {err}");
+		}
+	}
+
+	/// `--replace` and `--vimgrep` search a line without its newline, so an
+	/// empty match is not also found after the newline. It was, so `--replace`
+	/// printed an extra line and `--vimgrep` a match past the end of each line.
+	/// Expectations are ripgrep 15.2.0's bytes.
+	#[tokio::test(flavor = "multi_thread")]
+	async fn an_empty_match_is_not_found_after_the_line_terminator() {
+		for (args, want) in [
+			(["--replace=X", "x*"], concat!("XaX1X\n", "XbX2X\n")),
+			(
+				["--vimgrep", "x*"],
+				concat!(
+					"<stdin>:1:1:a1\n",
+					"<stdin>:1:2:a1\n",
+					"<stdin>:1:3:a1\n",
+					"<stdin>:2:1:b2\n",
+					"<stdin>:2:2:b2\n",
+					"<stdin>:2:3:b2\n"
+				),
+			),
+		] {
+			let (code, out, err) = run(&[args[0], args[1], "-"], "a1\nb2\n").await;
+			assert_eq!((code, out.as_str()), (0, want), "{args:?}: {err}");
+		}
 	}
 
 	#[tokio::test(flavor = "multi_thread")]
@@ -2435,7 +2881,7 @@ mod tests {
 			std::fs::create_dir_all(path.parent().unwrap()).unwrap();
 			std::fs::write(path, "hit\n").unwrap();
 		}
-		let sorted = "a/0.txt\na/b/3.txt\na/c/2.txt\nb/1.txt\nm.txt\nz.txt\n";
+		let sorted = "./a/0.txt\n./a/b/3.txt\n./a/c/2.txt\n./b/1.txt\n./m.txt\n./z.txt\n";
 		let (code, capture) = run_async_util::<Rg>(&["-l", "hit", "."], "", tree.path()).await;
 		assert_eq!(code, 0, "{}", capture.err());
 		assert_eq!(capture.out(), sorted);
@@ -2453,6 +2899,26 @@ mod tests {
 		let (code, capture) = run_async_util::<Rg>(&["--files", "sub"], "", tree.path()).await;
 		assert_eq!(code, 0, "{}", capture.err());
 		assert_eq!(capture.out(), "sub/file.txt\n");
+	}
+
+	#[tokio::test(flavor = "multi_thread")]
+	async fn explicit_dot_operand_keeps_its_prefix() {
+		// Defends: `rg -l x . | while read f; do rg y "$f"; done` must not
+		// hand the second rg `--dir/file` (an unrecognized flag); like real rg,
+		// an explicit `.` prints `./--dir/file` and only the implicit one strips it.
+		let tree = tempfile::tempdir().unwrap();
+		std::fs::create_dir(tree.path().join("--dir")).unwrap();
+		std::fs::write(tree.path().join("--dir/file.txt"), "hit\n").unwrap();
+		for (args, out) in [
+			(&["-l", "hit", "."][..], "./--dir/file.txt\n"),
+			(&["-l", "hit"][..], "--dir/file.txt\n"),
+			(&["--files", "."][..], "./--dir/file.txt\n"),
+			(&["--files"][..], "--dir/file.txt\n"),
+		] {
+			let (code, capture) = run_async_util::<Rg>(args, "", tree.path()).await;
+			assert_eq!(code, 0, "{args:?}: {}", capture.err());
+			assert_eq!(capture.out(), out, "{args:?}");
+		}
 	}
 
 
@@ -2491,7 +2957,7 @@ mod tests {
 			run_async_util::<Rg>(&["-n", "needle", "--glob", "!docs/evidence/**", "."], "", tree.path())
 				.await;
 		assert_eq!(code, 0, "{}", capture.err());
-		assert_eq!(capture.out(), "docs/c.txt:1:needle\nsrc/b.txt:1:needle\n");
+		assert_eq!(capture.out(), "./docs/c.txt:1:needle\n./src/b.txt:1:needle\n");
 	}
 
 	#[tokio::test(flavor = "multi_thread")]
@@ -2500,7 +2966,7 @@ mod tests {
 		let (code, capture) =
 			run_async_util::<Rg>(&["-n", "needle", "-g", "src/*.txt", "."], "", tree.path()).await;
 		assert_eq!(code, 0, "{}", capture.err());
-		assert_eq!(capture.out(), "src/b.txt:1:needle\n");
+		assert_eq!(capture.out(), "./src/b.txt:1:needle\n");
 	}
 
 	#[tokio::test(flavor = "multi_thread")]
@@ -2534,7 +3000,7 @@ mod tests {
 		let (code, capture) =
 			run_async_util::<Rg>(&["-n", "needle", "--iglob", "SRC/*.TXT", "."], "", tree.path()).await;
 		assert_eq!(code, 0, "{}", capture.err());
-		assert_eq!(capture.out(), "src/b.txt:1:needle\n");
+		assert_eq!(capture.out(), "./src/b.txt:1:needle\n");
 	}
 
 	#[tokio::test(flavor = "multi_thread")]
@@ -2560,13 +3026,13 @@ mod tests {
 		std::fs::write(tree.path().join("a.txt"), "miss\nhit\n").unwrap();
 		let (code, capture) = run_async_util::<Rg>(&["hit", "."], "", tree.path()).await;
 		assert_eq!(code, 0, "{}", capture.err());
-		assert_eq!(capture.out(), "a.txt:hit\n");
+		assert_eq!(capture.out(), "./a.txt:hit\n");
 		let (code, capture) = run_async_util::<Rg>(&["-n", "hit", "."], "", tree.path()).await;
 		assert_eq!(code, 0, "{}", capture.err());
-		assert_eq!(capture.out(), "a.txt:2:hit\n");
+		assert_eq!(capture.out(), "./a.txt:2:hit\n");
 		let (code, capture) = run_async_util::<Rg>(&["-n", "-N", "hit", "."], "", tree.path()).await;
 		assert_eq!(code, 0, "{}", capture.err());
-		assert_eq!(capture.out(), "a.txt:hit\n");
+		assert_eq!(capture.out(), "./a.txt:hit\n");
 	}
 
 	#[tokio::test(flavor = "multi_thread")]
@@ -2576,20 +3042,20 @@ mod tests {
 		std::fs::write(tree.path().join("a.txt"), "hit\n").unwrap();
 		let (code, capture) = run_async_util::<Rg>(&["-l0", "hit", "."], "", tree.path()).await;
 		assert_eq!(code, 0, "{}", capture.err());
-		assert_eq!(capture.out(), "a.txt\0");
+		assert_eq!(capture.out(), "./a.txt\0");
 		// Match lines: `path\0text` with no `:` after the NUL; with -n the
 		// line number follows the NUL (`path\0N:text`).
 		let (code, capture) = run_async_util::<Rg>(&["-0", "hit", "."], "", tree.path()).await;
 		assert_eq!(code, 0, "{}", capture.err());
-		assert_eq!(capture.out(), "a.txt\0hit\n");
+		assert_eq!(capture.out(), "./a.txt\0hit\n");
 		let (code, capture) = run_async_util::<Rg>(&["-n0", "hit", "."], "", tree.path()).await;
 		assert_eq!(code, 0, "{}", capture.err());
-		assert_eq!(capture.out(), "a.txt\01:hit\n");
+		assert_eq!(capture.out(), "./a.txt\01:hit\n");
 		// --files-without-match also emits bare `path\0`. (Exit code for this
 		// mode is a pre-existing divergence outside this test's contract.)
 		let (_code, capture) =
 			run_async_util::<Rg>(&["--files-without-match", "-0", "nope", "."], "", tree.path()).await;
-		assert_eq!(capture.out(), "a.txt\0");
+		assert_eq!(capture.out(), "./a.txt\0");
 	}
 
 	#[tokio::test(flavor = "multi_thread")]
@@ -2630,7 +3096,7 @@ mod tests {
 		let (code, capture) =
 			run_async_util::<Rg>(&["--path-separator", "|", "hit", "."], "", tree.path()).await;
 		assert_eq!(code, 0, "{}", capture.err());
-		assert_eq!(capture.out(), "sub|a.txt:hit\n");
+		assert_eq!(capture.out(), ".|sub|a.txt:hit\n");
 		let (code, capture) =
 			run_async_util::<Rg>(&["--path-separator", "::", "hit", "."], "", tree.path()).await;
 		assert_eq!(code, 2);

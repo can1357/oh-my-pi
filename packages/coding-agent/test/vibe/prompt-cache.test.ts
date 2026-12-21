@@ -12,9 +12,10 @@ import * as sdk from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import * as settingsStream from "@oh-my-pi/pi-coding-agent/session/settings-stream-fn";
-import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { VibeSessionRegistry } from "@oh-my-pi/pi-coding-agent/vibe/runtime";
 import { TempDir } from "@oh-my-pi/pi-utils";
+
+import { vibeParent } from "../helpers/Ucodingagen20";
 
 afterEach(() => {
 	vi.restoreAllMocks();
@@ -24,7 +25,7 @@ afterEach(() => {
 });
 
 it("shares Vibe sibling cache routing by worker type while keeping conversations separate", async () => {
-	using directory = TempDir.createSync("@omp-vibe-cache-");
+	using directory = TempDir.createSync("omp-vibe-cache-");
 	vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("Network is disabled in this test"));
 	// Task workers classify each turn's difficulty through the judge role, whose native backends
 	// retry a failed request with backoff; fail the classification outright, as offline, so each
@@ -45,25 +46,19 @@ it("shares Vibe sibling cache routing by worker type while keeping conversations
 		"compaction.enabled": false,
 	});
 	const manager = new AsyncJobManager({ onJobComplete: () => {} });
-	const parent = {
+	const parent = vibeParent(manager, {
 		cwd: directory.path(),
 		settings,
 		authStorage,
 		modelRegistry,
-		asyncJobManager: manager,
-		getSessionId: () => "vibe-parent-session",
-		getSessionFile: () => null,
-		getArtifactsDir: () => null,
 		getPromptCacheKey: () => "parent-cache-lineage",
-		taskDepth: 0,
-		enableLsp: false,
 		contextFiles: [],
 		skills: [],
 		promptTemplates: [],
 		rules: [],
 		extensionPaths: [],
 		customToolPaths: [],
-	} as unknown as ToolSession;
+	});
 	const sessions: AgentSession[] = [];
 	const realCreateSession = sdk.createAgentSession;
 	vi.spyOn(sdk, "createAgentSession").mockImplementation(async options => {

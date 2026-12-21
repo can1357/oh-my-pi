@@ -1,5 +1,5 @@
 /**
- * Shared utilities for Google Generative AI and Google Cloud Code Assist providers.
+ * Shared utilities for the Google Generative AI and Vertex AI providers.
  */
 
 import { scheduler } from "node:timers/promises";
@@ -26,15 +26,24 @@ import type {
 } from "../types";
 import { shouldSendServiceTier } from "../types";
 import { normalizeSystemPrompts, normalizeToolCallId } from "../utils";
+import { transportExhaustedMessages, withReplaySafeStreamRetry } from "../utils/empty-completion-retry";
+import { appendStreamingArguments, clearStreamingPartialJson, getStreamingPartialJson } from "../utils/block-symbols";
 import { AssistantMessageEventStream } from "../utils/event-stream";
+import { rawSseEvent } from "../utils/sse-debug";
 import type { RawHttpRequestDump } from "../utils/http-inspector";
 import { armPreResponseTimeout, getStreamFirstEventTimeoutMs, getStreamIdleTimeoutMs } from "../utils/idle-iterator";
 import { notifyProviderResponse } from "../utils/provider-response";
-import { normalizeSchemaForCCA, normalizeSchemaForGoogle, toolWireSchema } from "../utils/schema";
+import { getShouldRetryFromHeaders } from "../utils/retry-after";
+import { normalizeSchemaForGoogle, toolWireSchema } from "../utils/schema";
+import { notifyProviderRetry } from "../utils/retry-wait";
+import { parseToolCallArguments } from "../utils/tool-call-arguments";
+import { PartialArgsJson } from "./google-partial-args";
 import type {
 	Content,
 	FinishReason,
+	FunctionCallingConfig,
 	FunctionCallingConfigMode,
+	FunctionCallPart,
 	GenerateContentConfig,
 	GenerateContentParameters,
 	GenerateContentResponse,
@@ -44,7 +53,8 @@ import type {
 	UsageMetadata,
 } from "./google-types";
 import { transformMessages } from "./transform-messages";
-import { NON_VISION_IMAGE_PLACEHOLDER } from "./vision-guard";
+import { flattenFallbackMediaBlocks, NON_VISION_IMAGE_PLACEHOLDER } from "./vision-guard";
+import { assertStreamSucceeded, failStream, finishStream } from "./assistant-stream";
 
 export type {
 	Content,
@@ -55,7 +65,7 @@ export type {
 } from "./google-types";
 export { normalizeSchemaForGoogle };
 
-type GoogleApiType = "google-generative-ai" | "google-gemini-cli" | "google-vertex";
+type GoogleApiType = "google-generative-ai" | "google-vertex";
 
 function convertGoogleImagePart(image: ImageContent): Part {
 	if (image.providerFile?.provider === "google" && image.providerFile.uri) {
@@ -76,7 +86,6 @@ export type GoogleThinkingLevel = "THINKING_LEVEL_UNSPECIFIED" | "MINIMAL" | "LO
 
 /**
  * Sampling/thinking options shared by `streamGoogle` and `streamGoogleVertex`.
- * `google-gemini-cli` uses a different transport and request shape — do not extend this for it.
  */
 export interface GoogleSharedStreamOptions extends StreamOptions {
 	/**
@@ -146,7 +155,8 @@ const base64SignaturePattern = /^[A-Za-z0-9+/]+={0,2}$/;
 export const SKIP_THOUGHT_SIGNATURE = "skip_thought_signature_validator";
 const SKIP_THOUGHT_SIGNATURE_BASE64 = Buffer.from(SKIP_THOUGHT_SIGNATURE).toString("base64");
 
-function isValidThoughtSignature(signature: string | undefined): boolean {
+/** Whether `signature` is well-formed base64, the only form Google accepts back (TYPE_BYTES). */
+export function isValidThoughtSignature(signature: string | undefined): boolean {
 	if (!signature) return false;
 	if (signature.length % 4 !== 0) return false;
 	return base64SignaturePattern.test(signature);
@@ -180,7 +190,7 @@ function sortKnownInPlace<T>(items: T[], keyOf: (item: T) => number | undefined)
  * record each call as it is emitted and each response with its call, then {@link apply} sorts
  * every turn's matched responses back into call order within the slots they already occupy.
  */
-export class FunctionCallOrder {
+class FunctionCallOrder {
 	#ordinals = new Map<string, number>();
 	#responses = new Map<Part, number>();
 	#next = 0;
@@ -242,7 +252,7 @@ export function convertMessages<T extends GoogleApiType>(model: Model<T>, contex
 				const supportsImages = model.input.includes("image");
 				const parts: Part[] = [];
 				let omittedImages = false;
-				for (const item of msg.content) {
+				for (const item of flattenFallbackMediaBlocks(msg.content)) {
 					if (item.type === "text") {
 						const text = item.text.toWellFormed();
 						if (text.trim().length === 0) continue;
@@ -266,12 +276,11 @@ export function convertMessages<T extends GoogleApiType>(model: Model<T>, contex
 			const parts: Part[] = [];
 			// Check if message is from same provider and model - only then keep thinking blocks
 			const isSameProviderAndModel = msg.provider === model.provider && msg.model === model.id;
-			const dropsUnsignedThinking = model.compat.dropUnsignedThinking;
 			let isFirstToolCall = true;
 
 			for (const block of msg.content) {
 				if (block.type === "text") {
-					// Skip empty text blocks - they can cause issues with some models (e.g. Claude via Antigravity)
+					// Skip empty text blocks - some models reject them
 					if (!block.text || block.text.trim() === "") continue;
 					const thoughtSignature = resolveThoughtSignature(isSameProviderAndModel, block.textSignature);
 					parts.push({
@@ -282,7 +291,6 @@ export function convertMessages<T extends GoogleApiType>(model: Model<T>, contex
 					const thoughtSignature = resolveThoughtSignature(isSameProviderAndModel, block.thinkingSignature);
 					// Skip empty thinking unless it carries the signature of a signature-only thought part
 					if ((!block.thinking || block.thinking.trim() === "") && !thoughtSignature) continue;
-					if (dropsUnsignedThinking && !thoughtSignature) continue;
 					if (isSameProviderAndModel) {
 						// The model's own thinking replays in the thought slot even unsigned: Gemini
 						// signs the part after a thought summary, not the summary, and replayed as
@@ -301,9 +309,9 @@ export function convertMessages<T extends GoogleApiType>(model: Model<T>, contex
 					emittedToolCallNames.set(block.id, block.name);
 					callOrder.call(block.id);
 					// Gemini 3 requires a thought signature on function calls it makes. The
-					// public API requires the bypass sentinel on every unsigned call. Cloud
-					// Code Assist and Vertex AI require it only when the first call itself is
-					// unsigned; signed-first parallel turns must leave unsigned secondary calls
+					// public API requires the bypass sentinel on every unsigned call. Vertex AI
+					// requires it only when the first call itself is unsigned; signed-first
+					// parallel turns must leave unsigned secondary calls
 					// bare. (#9638, #10602)
 					const thoughtSignature = resolveThoughtSignature(isSameProviderAndModel, block.thoughtSignature);
 					const requiresFallback =
@@ -346,8 +354,7 @@ export function convertMessages<T extends GoogleApiType>(model: Model<T>, contex
 			const hasImages = imageContent.length > 0;
 
 			// Gemini 3+ models support multimodal function responses with images nested inside
-			// functionResponse.parts. Claude and other non-Gemini models behind Cloud Code Assist /
-			// Antigravity also accept this shape. Gemini < 3 still needs a separate user image turn.
+			// functionResponse.parts. Gemini < 3 still needs a separate user image turn.
 			const modelSupportsMultimodalFunctionResponse = model.compat.multimodalFunctionResponse;
 
 			// Use "output" key for success, "error" key for errors as per SDK documentation
@@ -373,7 +380,7 @@ export function convertMessages<T extends GoogleApiType>(model: Model<T>, contex
 			};
 			callOrder.response(functionResponsePart, msg.toolCallId);
 
-			// Cloud Code Assist API requires all function responses to be in a single user turn.
+			// All function responses of one model turn must share a single user turn.
 			// Check if the last content is already a user turn with function responses and merge.
 			const lastContent = contents[contents.length - 1];
 			if (lastContent?.role === "user" && lastContent.parts?.some(p => p.functionResponse)) {
@@ -403,32 +410,17 @@ export function convertMessages<T extends GoogleApiType>(model: Model<T>, contex
 /**
  * Convert tools to Gemini function declarations format.
  *
- * We prefer `parametersJsonSchema` (full JSON Schema: anyOf/oneOf/const/etc.).
- *
- * Claude models via Cloud Code Assist require the legacy `parameters` field; the API
- * translates it into Anthropic's `input_schema`. When using that path, we sanitize the
- * schema to remove Google-unsupported JSON Schema keywords.
+ * Declarations use `parametersJsonSchema` (full JSON Schema: anyOf/oneOf/const/etc.).
  */
-export function convertTools(
-	tools: Tool[],
-	model: Model<"google-generative-ai" | "google-gemini-cli" | "google-vertex">,
-): { functionDeclarations: Record<string, unknown>[] }[] | undefined {
+export function convertTools(tools: Tool[]): { functionDeclarations: Record<string, unknown>[] }[] | undefined {
 	if (tools.length === 0) return undefined;
-
-	/**
-	 * Claude models on Cloud Code Assist need the legacy `parameters` field;
-	 * the API translates it into Anthropic's `input_schema`.
-	 */
-	const useParameters = model.compat.ccaLegacyParametersSchema;
 
 	return [
 		{
 			functionDeclarations: tools.map(tool => ({
 				name: tool.name,
 				description: tool.description || "",
-				...(useParameters
-					? { parameters: normalizeSchemaForCCA(toolWireSchema(tool)) }
-					: { parametersJsonSchema: normalizeSchemaForGoogle(toolWireSchema(tool)) }),
+				parametersJsonSchema: normalizeSchemaForGoogle(toolWireSchema(tool)),
 			})),
 		},
 	];
@@ -485,25 +477,9 @@ export function mapStopReason(reason: FinishReason): StopReason {
 }
 
 /**
- * Map string finish reason to our StopReason (for raw API responses).
- */
-export function mapStopReasonString(reason: string): StopReason {
-	switch (reason) {
-		case "STOP":
-			return "stop";
-		case "MAX_TOKENS":
-		case "CONTINUATION":
-			return "length";
-		default:
-			return "error";
-	}
-}
-
-/**
  * Bounded retries for the well-known Gemini "empty response" failure: a benign
  * `finishReason: STOP` carrying only an empty/whitespace text part and no tool call.
- * Shared by the public/Vertex `streamGoogleGenAI` path and the Cloud Code Assist
- * (`google-gemini-cli`/`google-antigravity`) provider so both apply the same policy.
+ * Applied by the public/Vertex `streamGoogleGenAI` path.
  */
 export const MAX_EMPTY_STREAM_RETRIES = 2;
 export const EMPTY_STREAM_BASE_DELAY_MS = 500;
@@ -564,7 +540,7 @@ export interface ContinuedUsageMetadata extends UsageMetadata {
  * `promptTokenCount` includes `cachedContentTokenCount`, so input = prompt − cached,
  * matching the OpenAI convention where input + cacheRead = total prompt tokens.
  * Upstream sometimes omits `promptTokenCount` or reports a cache count above the
- * prompt (Antigravity), so the prompt falls back to `total − candidates − thoughts`
+ * prompt, so the prompt falls back to `total − candidates − thoughts`
  * and cached tokens are clamped to it: input is never negative.
  * Ref: https://ai.google.dev/api/generate-content#v1beta.GenerateContentResponse.UsageMetadata
  */
@@ -681,8 +657,7 @@ export function nextToolCallId(name: string): string {
 
 /**
  * Push the appropriate `text_end` / `thinking_end` event for the given block.
- * Shared between the SDK-backed stream consumer and the gemini-cli SSE consumer so
- * the end-of-block event shape stays in lockstep.
+ * Keeps the end-of-block event shape in one place.
  */
 export function pushBlockEndEvent(
 	block: TextContent | ThinkingContent,
@@ -727,13 +702,10 @@ export type GoogleThoughtText = "healed" | "verbatim";
  * `thoughtSignature` stays on the block it belongs to; the empty text part
  * Gemini sends after a reply's last chunk signs the open block.
  *
- * {@link push} folds whole parts. A route that rewrites visible text before it
- * lands (Gemini CLI's planning-leak buffer and markup healing) feeds the
- * rewritten text through {@link appendText}/{@link appendThinking} and
- * signature-only parts through {@link sign}, so block and signature placement
- * live only here.
+ * {@link push} folds whole parts, so block and signature placement live only
+ * here.
  */
-export class GoogleTextBlocks {
+class GoogleTextBlocks {
 	readonly #output: AssistantMessage;
 	readonly #stream: AssistantMessageEventStream;
 	readonly #thoughtText: GoogleThoughtText;
@@ -764,24 +736,24 @@ export class GoogleTextBlocks {
 		if (text === undefined) return;
 		const isThinking = isThinkingPart(part);
 		if (text === "") {
-			if (thoughtSignature && !part.functionCall) this.sign(thoughtSignature, isThinking);
+			if (thoughtSignature && !part.functionCall) this.#signPart(thoughtSignature, isThinking);
 			return;
 		}
-		if (isThinking) this.appendThinking(text, thoughtSignature);
-		else this.appendText(text, thoughtSignature);
+		if (isThinking) this.#appendThinking(text, thoughtSignature);
+		else this.#appendText(text, thoughtSignature);
 	}
 
 	/**
 	 * Places a signature-only part's signature: an unmarked one signs the open block
 	 * (Gemini's trailing part after a reply), a thought part signs thinking of its own.
 	 */
-	sign(signature: string, isThought: boolean): void {
+	#signPart(signature: string, isThought: boolean): void {
 		const signed = isThought && this.#block?.type !== "thinking" ? this.#open(true) : this.#block;
 		if (signed) this.#sign(signed, signature);
 	}
 
 	/** Appends reply text to the open text block, opening one if needed. */
-	appendText(text: string, signature?: string): void {
+	#appendText(text: string, signature?: string): void {
 		const block = this.#block?.type === "text" ? this.#block : this.#open(false);
 		this.#sign(block, signature);
 		block.text += text;
@@ -789,7 +761,7 @@ export class GoogleTextBlocks {
 	}
 
 	/** Appends thought text to the open thinking block, opening one if needed. */
-	appendThinking(text: string, signature?: string): void {
+	#appendThinking(text: string, signature?: string): void {
 		const block = this.#block?.type === "thinking" ? this.#block : this.#open(true);
 		this.#sign(block, signature);
 		if (this.#thoughtText === "healed") this.#thinkingStripper ??= new ThinkingFenceStripper();
@@ -884,13 +856,116 @@ export function startTextOrThinkingBlock(
 	return block;
 }
 
+/** A tool call whose arguments Vertex is still streaming. */
+interface StreamingToolCall {
+	block: ToolCall;
+	contentIndex: number;
+	json: PartialArgsJson;
+}
+
+/**
+ * Folds generateContent `functionCall` parts into tool-call blocks. A complete call
+ * (`args`) emits its start/delta/end events at once. A call Vertex streams
+ * (`streamFunctionCallArguments`) opens its block on the first part, appends each
+ * part's `partialArgs` as `toolcall_delta` JSON, and ends on the part without
+ * `willContinue`, so a large call keeps the stream moving while it generates.
+ */
+class GoogleFunctionCalls {
+	readonly #output: AssistantMessage;
+	readonly #stream: AssistantMessageEventStream;
+	readonly #provider: string;
+	#open: StreamingToolCall | undefined;
+
+	constructor(output: AssistantMessage, stream: AssistantMessageEventStream, provider: string) {
+		this.#output = output;
+		this.#stream = stream;
+		this.#provider = provider;
+	}
+
+	/**
+	 * Folds one `functionCall` part.
+	 *
+	 * @throws {AIError.ProviderResponseError} A streamed argument does not continue the call in order.
+	 */
+	push(part: Part, call: FunctionCallPart): void {
+		// A part continues the open call unless it is a complete call of its own.
+		const streamed =
+			call.partialArgs !== undefined ||
+			call.willContinue !== undefined ||
+			(this.#open !== undefined && call.args === undefined);
+		if (!streamed) {
+			this.close();
+			const toolCall: ToolCall = {
+				type: "toolCall",
+				id: this.#id(call),
+				name: call.name || "",
+				arguments: call.args ?? {},
+				...(part.thoughtSignature && { thoughtSignature: part.thoughtSignature }),
+			};
+			this.#output.content.push(toolCall);
+			pushToolCallEvents(toolCall, this.#output.content.length - 1, this.#output, this.#stream);
+			return;
+		}
+		// A differently named call starts after the open one, even when its end part never came.
+		if (call.name && this.#open && call.name !== this.#open.block.name) this.close();
+		const open = this.#open ?? this.#start(part, call);
+		if (part.thoughtSignature) open.block.thoughtSignature ??= part.thoughtSignature;
+		for (const arg of call.partialArgs ?? []) this.#append(open, open.json.push(arg));
+		if (!call.willContinue) this.close();
+	}
+
+	/** Ends the streamed call still open, if any. */
+	close(): void {
+		const open = this.#open;
+		if (!open) return;
+		this.#open = undefined;
+		this.#append(open, open.json.finish());
+		open.block.arguments = parseToolCallArguments(getStreamingPartialJson(open.block));
+		clearStreamingPartialJson(open.block);
+		this.#stream.push({
+			type: "toolcall_end",
+			contentIndex: open.contentIndex,
+			toolCall: open.block,
+			partial: this.#output,
+		});
+	}
+
+	#start(part: Part, call: FunctionCallPart): StreamingToolCall {
+		const block: ToolCall = {
+			type: "toolCall",
+			id: this.#id(call),
+			name: call.name || "",
+			arguments: {},
+			...(part.thoughtSignature && { thoughtSignature: part.thoughtSignature }),
+		};
+		this.#output.content.push(block);
+		const open = { block, contentIndex: this.#output.content.length - 1, json: new PartialArgsJson(this.#provider) };
+		this.#stream.push({ type: "toolcall_start", contentIndex: open.contentIndex, partial: this.#output });
+		this.#open = open;
+		return open;
+	}
+
+	#append(open: StreamingToolCall, delta: string): void {
+		if (!delta) return;
+		appendStreamingArguments(open.block, delta);
+		this.#stream.push({ type: "toolcall_delta", contentIndex: open.contentIndex, delta, partial: this.#output });
+	}
+
+	/** The call's own id, or a fresh one when it is missing or already taken in this message. */
+	#id(call: FunctionCallPart): string {
+		const id = call.id;
+		if (id && !this.#output.content.some(block => block.type === "toolCall" && block.id === id)) return id;
+		return nextToolCallId(call.name || "tool");
+	}
+}
+
 /**
  * Error for an in-band `error` frame in a 200 generateContent stream. Keeps the
  * RPC status alongside the message: an in-band quota failure is classified
  * from this text, and `RESOURCE_EXHAUSTED` is the only account-exhaustion
  * signal some of these chunks carry (#13090).
  */
-export function googleStreamChunkError(error: NonNullable<GenerateContentResponse["error"]>, provider: string): Error {
+function googleStreamChunkError(error: NonNullable<GenerateContentResponse["error"]>, provider: string): Error {
 	const detail =
 		error.message && error.status
 			? `${error.message} (${error.status})`
@@ -914,7 +989,8 @@ export function googleStreamChunkError(error: NonNullable<GenerateContentRespons
  * pushing `start`/`done`/`error` events, and the surrounding try/catch that translates
  * thrown errors into `output.stopReason`/`errorMessage`.
  *
- * This helper handles: the chunk loop, text/thinking blocks ({@link GoogleTextBlocks}), usage metadata
+ * This helper handles: the chunk loop, text/thinking blocks ({@link GoogleTextBlocks}), tool calls
+ * ({@link GoogleFunctionCalls}, streamed arguments included), usage metadata
  * decoding (`calculateCost` included), tool-call id collision avoidance, finish-reason
  * mapping, and the abort/stop-reason post-checks that re-throw to bubble into the
  * caller's catch.
@@ -928,9 +1004,8 @@ export async function consumeGoogleStream<T extends GoogleApiType>(args: {
 	onFirstToken?: () => void;
 }): Promise<void> {
 	const { googleStream, output, stream, model, options, onFirstToken } = args;
-	const blocks = output.content;
-	const blockIndex = () => blocks.length - 1;
 	const textBlocks = new GoogleTextBlocks(output, stream, "healed");
+	const functionCalls = new GoogleFunctionCalls(output, stream, model.provider);
 	let firstTokenSeen = false;
 	let sawFinishReason = false;
 
@@ -954,22 +1029,7 @@ export async function consumeGoogleStream<T extends GoogleApiType>(args: {
 
 				if (part.functionCall) {
 					textBlocks.close();
-
-					// Generate unique ID if not provided or if it's a duplicate
-					const providedId = part.functionCall.id;
-					const needsNewId = !providedId || output.content.some(b => b.type === "toolCall" && b.id === providedId);
-					const toolCallId = needsNewId ? nextToolCallId(part.functionCall.name || "tool") : providedId;
-
-					const toolCall: ToolCall = {
-						type: "toolCall",
-						id: toolCallId,
-						name: part.functionCall.name || "",
-						arguments: (part.functionCall.args ?? {}) as Record<string, any>,
-						...(part.thoughtSignature && { thoughtSignature: part.thoughtSignature }),
-					};
-
-					output.content.push(toolCall);
-					pushToolCallEvents(toolCall, blockIndex(), output, stream);
+					functionCalls.push(part, part.functionCall);
 				}
 			}
 		}
@@ -996,6 +1056,7 @@ export async function consumeGoogleStream<T extends GoogleApiType>(args: {
 	}
 
 	textBlocks.close();
+	functionCalls.close();
 
 	if (options?.signal?.aborted) {
 		throw new AIError.AbortError();
@@ -1008,22 +1069,13 @@ export async function consumeGoogleStream<T extends GoogleApiType>(args: {
 		);
 	}
 
-	if (output.stopReason === "aborted" || output.stopReason === "error") {
-		throw new AIError.ProviderResponseError(output.errorMessage ?? "An unknown error occurred", {
-			provider: model.provider,
-			kind: "output",
-		});
-	}
+	assertStreamSucceeded(output, model.provider, "output");
 }
 
 /**
  * Build the `GenerateContentParameters` payload for the public Gemini API and Vertex AI.
  * Both surfaces accept the same `GenerateContentConfig` shape — every numeric/string knob,
  * tool-config, thinking-config, and system-instruction conversion is identical.
- *
- * `google-gemini-cli` is NOT routed through here: its `CloudCodeAssistRequest` body has a
- * distinct top-level shape (project/request/requestType) and a different thinking-config
- * placement on `generationConfig`.
  */
 export function buildGoogleGenerateContentParams<T extends "google-generative-ai" | "google-vertex">(
 	model: Model<T>,
@@ -1034,16 +1086,21 @@ export function buildGoogleGenerateContentParams<T extends "google-generative-ai
 	const contents = convertMessages(model, context);
 
 	const generationConfig: GenerateContentConfig = {};
-	if (options.temperature !== undefined) generationConfig.temperature = options.temperature;
 	if (options.maxTokens !== undefined) generationConfig.maxOutputTokens = options.maxTokens;
-	if (options.topP !== undefined) generationConfig.topP = options.topP;
-	if (options.topK !== undefined) generationConfig.topK = options.topK;
-	if (options.presencePenalty !== undefined) generationConfig.presencePenalty = options.presencePenalty;
+	if (model.compat.supportsSamplingParams !== false) {
+		const allowed = model.compat.samplingParameters;
+		if (options.temperature !== undefined && allowed?.includes("temperature") !== false) {
+			generationConfig.temperature = options.temperature;
+		}
+		if (options.topP !== undefined && allowed?.includes("top_p") !== false) generationConfig.topP = options.topP;
+		if (options.topK !== undefined && allowed?.includes("top_k") !== false) generationConfig.topK = options.topK;
+		if (options.presencePenalty !== undefined) generationConfig.presencePenalty = options.presencePenalty;
+	}
 
 	const config: GenerateContentConfig = {
 		...(Object.keys(generationConfig).length > 0 && generationConfig),
 		...(systemPrompts.length > 0 && { systemInstruction: { parts: systemPrompts.map(text => ({ text })) } }),
-		...(context.tools && context.tools.length > 0 && { tools: convertTools(context.tools, model) }),
+		...(context.tools && context.tools.length > 0 && { tools: convertTools(context.tools) }),
 	};
 
 	// Gemini API (google-generative-ai) reads the tier from the request body;
@@ -1060,27 +1117,22 @@ export function buildGoogleGenerateContentParams<T extends "google-generative-ai
 		config.serviceTier = serviceTier;
 	}
 
-	if (context.tools && context.tools.length > 0 && options.toolChoice) {
+	if (context.tools && context.tools.length > 0) {
 		const choice = options.toolChoice;
+		const calling: FunctionCallingConfig = {};
 		if (typeof choice === "string") {
 			const mode = mapToolChoice(choice);
-			if (mode !== "AUTO") {
-				config.toolConfig = {
-					functionCallingConfig: { mode },
-				};
-			}
-		} else {
+			if (mode !== "AUTO") calling.mode = mode;
+		} else if (choice) {
 			// Named-tool routing — `mode: "ANY"` plus an explicit allow-list. The
 			// caller is responsible for ensuring the names exist in `context.tools`.
-			config.toolConfig = {
-				functionCallingConfig: {
-					mode: "ANY",
-					allowedFunctionNames: [...choice.allowedFunctionNames],
-				},
-			};
+			calling.mode = "ANY";
+			calling.allowedFunctionNames = [...choice.allowedFunctionNames];
 		}
-	} else {
-		config.toolConfig = undefined;
+		if (options.streamFunctionCallArguments && model.compat.streamFunctionCallArguments && calling.mode !== "NONE") {
+			calling.streamFunctionCallArguments = true;
+		}
+		if (calling.mode || calling.streamFunctionCallArguments) config.toolConfig = { functionCallingConfig: calling };
 	}
 
 	const thinking = options.thinking;
@@ -1158,7 +1210,7 @@ export function googleStreamRequestId(response: Response): string | null {
 	);
 }
 
-export function streamGoogleGenAI<T extends "google-generative-ai" | "google-vertex">(args: {
+function streamGoogleGenAIOnce<T extends "google-generative-ai" | "google-vertex">(args: {
 	model: Model<T>;
 	options: GoogleSharedStreamOptions | undefined;
 	api: T;
@@ -1189,6 +1241,7 @@ export function streamGoogleGenAI<T extends "google-generative-ai" | "google-ver
 			timestamp: Date.now(),
 		};
 		let rawRequestDump: RawHttpRequestDump | undefined;
+		let skipOuterProviderRetry = false;
 
 		try {
 			const plan = await prepare();
@@ -1227,17 +1280,23 @@ export function streamGoogleGenAI<T extends "google-generative-ai" | "google-ver
 				maxAttempts: number,
 			): Promise<ReadableStream<Uint8Array>> => {
 				let clearWatchdog: (() => void) | undefined;
+				let watchdogSignal: AbortSignal | undefined;
 				let response: Response;
+				// The verdict describes the latest request only: a regional 404's veto must not
+				// leak into the global fallback attempt.
+				skipOuterProviderRetry = false;
 				try {
 					response = await fetchWithRetry(requestUrl, {
 						method: "POST",
 						headers: { ...plan.headers, "Content-Type": "application/json", Accept: "text/event-stream" },
 						body: requestBody,
 						signal: options?.signal,
+						onRetry: retry => notifyProviderRetry(options, model, retry),
 						prepareInit: () => {
 							clearWatchdog?.();
 							const watchdog = armPreResponseTimeout(options?.signal, firstEventTimeoutMs);
 							clearWatchdog = watchdog.clear;
+							watchdogSignal = watchdog.signal;
 							return { signal: watchdog.signal };
 						},
 						maxAttempts,
@@ -1246,13 +1305,21 @@ export function streamGoogleGenAI<T extends "google-generative-ai" | "google-ver
 						timeout: false,
 					});
 					if (!response.ok) {
+						if (response.status === 429 || getShouldRetryFromHeaders(response.headers) === false) {
+							skipOuterProviderRetry = true;
+						}
 						const errorText = await response.text().catch(() => "");
 						throw new AIError.GoogleApiError(
-							`Google API error (${response.status}): ${extractGoogleErrorMessage(errorText, response.status)}`,
+							`Google API error (${response.status}): ${extractGoogleErrorMessage(errorText, response.status, response.headers.get("content-type"))}`,
 							response.status,
 							{ headers: response.headers },
 						);
 					}
+				} catch (error) {
+					if (watchdogSignal?.aborted && !options?.signal?.aborted) {
+						skipOuterProviderRetry = true;
+					}
+					throw error;
 				} finally {
 					clearWatchdog?.();
 				}
@@ -1293,7 +1360,7 @@ export function streamGoogleGenAI<T extends "google-generative-ai" | "google-ver
 			// observer turns on per-line raw capture in `readSseJson`.
 			const onSseEvent = options?.onSseEvent;
 			const sseObserver: SseEventObserver | undefined = onSseEvent
-				? event => onSseEvent({ event: event.event, data: event.data, raw: [...event.raw] }, model)
+				? event => onSseEvent(rawSseEvent(event), model)
 				: undefined;
 			// Gemini occasionally finishes with `finishReason: STOP` while emitting only an empty
 			// text part and no tool call. Delivered as-is the agent receives a blank message and
@@ -1328,6 +1395,7 @@ export function streamGoogleGenAI<T extends "google-generative-ai" | "google-ver
 					break;
 				}
 				if (emptyAttempt >= MAX_EMPTY_STREAM_RETRIES) {
+					skipOuterProviderRetry = true;
 					throw new AIError.ProviderResponseError(
 						`Google API returned an empty response (finishReason STOP with no content) after ${MAX_EMPTY_STREAM_RETRIES + 1} attempts`,
 						{ provider: model.provider, kind: "empty-body" },
@@ -1342,24 +1410,43 @@ export function streamGoogleGenAI<T extends "google-generative-ai" | "google-ver
 				body = await openStream();
 			}
 
-			output.duration = performance.now() - startTime;
-			if (firstTokenTime) output.ttft = firstTokenTime - startTime;
-			stream.push({ type: "done", reason: output.stopReason as "length" | "stop" | "toolUse", message: output });
-			stream.end();
+			finishStream(stream, output, output.stopReason as "length" | "stop" | "toolUse", startTime, firstTokenTime);
 		} catch (error) {
-			const result = await AIError.finalize(error, { api: model.api, signal: options?.signal, rawRequestDump });
-			output.stopReason = result.stopReason;
-			output.errorStatus = result.status;
-			output.errorId = result.id;
-			output.errorMessage = result.message;
-			output.duration = performance.now() - startTime;
-			if (firstTokenTime) output.ttft = firstTokenTime - startTime;
-			stream.push({ type: "error", reason: output.stopReason, error: output });
-			stream.end();
+			const result = await AIError.finalize(error, {
+				api: model.api,
+				provider: model.provider,
+				model: model.id,
+				signal: options?.signal,
+				rawRequestDump,
+			});
+			if (skipOuterProviderRetry) transportExhaustedMessages.add(output);
+			failStream(stream, output, result, startTime, firstTokenTime);
 		}
 	})();
 
 	return stream;
+}
+
+const GOOGLE_PROVIDER_ERROR_RETRIES = 1;
+
+export function streamGoogleGenAI<T extends "google-generative-ai" | "google-vertex">(args: {
+	model: Model<T>;
+	context: Context;
+	options: GoogleSharedStreamOptions | undefined;
+	api: T;
+	prepare: () => GoogleGenAIRequestPlan | Promise<GoogleGenAIRequestPlan>;
+}): AssistantMessageEventStream {
+	return withReplaySafeStreamRetry(
+		args.model,
+		args.context,
+		args.options,
+		(_model, _context, attemptOptions) => streamGoogleGenAIOnce({ ...args, options: attemptOptions }),
+		{
+			retryEmptyCompletion: false,
+			retryProviderErrors: true,
+			maxProviderErrorRetries: GOOGLE_PROVIDER_ERROR_RETRIES,
+		},
+	);
 }
 
 /**
@@ -1410,9 +1497,8 @@ function paramsToWireBody(params: GenerateContentParameters): Record<string, unk
  * `google.rpc.ErrorInfo` reason to tell an account billing cap (terminal) from
  * a per-minute throttle (retryable), and reducing the body to `error.message`
  * hid both, so every billing 429 replayed as a transient rate limit (#13090).
- * The Cloud Code Assist path keeps the whole raw body for the same reason.
  */
-export function extractGoogleErrorMessage(errorText: string, status: number): string {
+function extractGoogleErrorMessage(errorText: string, status: number, contentType?: string | null): string {
 	if (!errorText) return "Unknown error";
 	try {
 		const parsed = JSON.parse(errorText) as {
@@ -1426,6 +1512,6 @@ export function extractGoogleErrorMessage(errorText: string, status: number): st
 			? error.message
 			: `${error.message} ${JSON.stringify(residue)}`;
 	} catch {
-		return errorText;
+		return AIError.summarizeHtmlErrorBody(errorText, status, contentType) ?? errorText;
 	}
 }

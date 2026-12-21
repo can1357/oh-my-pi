@@ -9,7 +9,7 @@
  * Tool calls are returned, not executed, so the agent loop runs them and
  * resumes by sending their outputs in the next request.
  */
-import type { Effort } from "@oh-my-pi/pi-catalog/effort";
+import type { StandardEffort } from "@oh-my-pi/pi-catalog/effort";
 import { appleFmAvailability, appleFmCancel, appleFmGenerate } from "@oh-my-pi/pi-natives";
 import { parseStreamingJsonThrottled } from "@oh-my-pi/pi-utils";
 import * as AIError from "../error";
@@ -17,12 +17,11 @@ import { parseToolCallArguments } from "../utils/tool-call-arguments";
 import type {
 	AssistantMessage,
 	Context,
-	ImageContent,
 	Message,
 	Model,
 	StreamFunction,
 	StreamOptions,
-	TextContent,
+	UserContentBlock,
 	ToolChoice,
 } from "../types";
 import { normalizeSystemPrompts } from "../utils";
@@ -31,12 +30,13 @@ import { AssistantMessageEventStream } from "../utils/event-stream";
 import { decodeFoundationModelsArguments, toFoundationModelsSchema, toolWireSchema } from "../utils/schema";
 import { transformMessages } from "./transform-messages";
 import { joinTextWithImagePlaceholder, partitionVisionContent } from "./vision-guard";
+import { createInitialAssistantMessage, failStream, finishStream } from "./assistant-stream";
 
 /** Options for the `apple-foundation-models` API. */
 export interface AppleFoundationModelsOptions extends StreamOptions {
 	toolChoice?: ToolChoice;
 	/** Reasoning effort; only forwarded to models whose capabilities include reasoning. */
-	reasoning?: Effort;
+	reasoning?: StandardEffort;
 }
 
 /** Usability of the on-device model, as reported by the bridge. */
@@ -75,8 +75,8 @@ interface GenerateRequest {
 	reasoningLevel?: "light" | "moderate" | "deep";
 }
 
-/** Effort → `ContextOptions.ReasoningLevel`. */
-const REASONING_LEVELS: Record<Effort, GenerateRequest["reasoningLevel"]> = {
+/** StandardEffort → `ContextOptions.ReasoningLevel`. */
+const REASONING_LEVELS: Record<StandardEffort, GenerateRequest["reasoningLevel"]> = {
 	minimal: "light",
 	low: "light",
 	medium: "moderate",
@@ -90,8 +90,18 @@ type BridgeEvent =
 	| { type: "text" | "reasoning"; text: string }
 	| { type: "toolCall"; callId: string; name: string; arguments?: string }
 	| { type: "usage"; input: number; cachedInput: number; output: number; reasoning: number }
+	| { type: "finish"; reason: string }
 	| { type: "done" }
 	| { type: "error"; code: string; message: string };
+
+/** Stop reasons the model itself reports; tool use is derived from the turn's content. */
+type FinishReason = "stop" | "length";
+
+/** `Transcript.FinishReason` case names; other cases fall back to the usage heuristic. */
+const FINISH_REASONS: Record<string, FinishReason> = {
+	contentCompleted: "stop",
+	maximumResponseTokensExceeded: "length",
+};
 
 /** Bridge error codes for safety-filter outcomes, which are terminal. */
 const CONTENT_BLOCKED_CODES: Record<string, true> = { guardrail_violation: true, refusal: true };
@@ -116,7 +126,7 @@ export async function getAppleFoundationModelsAvailability(): Promise<AppleFound
  * the prefix cache valid.
  */
 function toParts(
-	content: string | ReadonlyArray<TextContent | ImageContent>,
+	content: string | ReadonlyArray<UserContentBlock>,
 	supportsImages: boolean,
 	images: { count: number },
 ): Part[] {
@@ -248,29 +258,14 @@ export const streamAppleFoundationModels: StreamFunction<"apple-foundation-model
 	options = {},
 ) => {
 	const stream = new AssistantMessageEventStream();
-	const output: AssistantMessage = {
-		role: "assistant",
-		content: [],
-		api: model.api,
-		provider: model.provider,
-		model: model.id,
-		usage: {
-			input: 0,
-			output: 0,
-			cacheRead: 0,
-			cacheWrite: 0,
-			totalTokens: 0,
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-		},
-		stopReason: "stop",
-		timestamp: Date.now(),
-	};
+	const output = createInitialAssistantMessage(model.api, model.provider, model.id);
 	void (async () => {
 		const startTime = performance.now();
 		let firstTokenTime: number | undefined;
 		let textIndex: number | undefined;
 		let thinkingIndex: number | undefined;
 		const toolIndices = new Map<string, number>();
+		let finishReason: FinishReason | undefined;
 		const endText = () => {
 			const block = textIndex === undefined ? undefined : output.content[textIndex];
 			if (block?.type === "text") {
@@ -360,6 +355,9 @@ export const streamAppleFoundationModels: StreamFunction<"apple-foundation-model
 						output.usage.output = event.output;
 						output.usage.totalTokens = event.input + event.output;
 						break;
+					case "finish":
+						finishReason = FINISH_REASONS[event.reason];
+						break;
 					case "error":
 						throw new AIError.ProviderResponseError(`${event.message} (${event.code})`, {
 							provider: model.provider,
@@ -383,13 +381,9 @@ export const streamAppleFoundationModels: StreamFunction<"apple-foundation-model
 			output.stopReason =
 				toolIndices.size > 0
 					? "toolUse"
-					: options.maxTokens !== undefined && output.usage.output >= options.maxTokens
-						? "length"
-						: "stop";
-			output.duration = performance.now() - startTime;
-			if (firstTokenTime) output.ttft = firstTokenTime - startTime;
-			stream.push({ type: "done", reason: output.stopReason, message: output });
-			stream.end();
+					: (finishReason ??
+						(options.maxTokens !== undefined && output.usage.output >= options.maxTokens ? "length" : "stop"));
+			finishStream(stream, output, output.stopReason, startTime, firstTokenTime);
 		} catch (error) {
 			for (const block of output.content) {
 				if (block.type === "toolCall") clearStreamingPartialJson(block);
@@ -399,14 +393,7 @@ export const streamAppleFoundationModels: StreamFunction<"apple-foundation-model
 				provider: model.provider,
 				signal: options.signal,
 			});
-			output.stopReason = result.stopReason;
-			output.errorStatus = result.status;
-			output.errorId = result.id;
-			output.errorMessage = result.message;
-			output.duration = performance.now() - startTime;
-			if (firstTokenTime) output.ttft = firstTokenTime - startTime;
-			stream.push({ type: "error", reason: output.stopReason, error: output });
-			stream.end();
+			failStream(stream, output, result, startTime, firstTokenTime);
 		}
 	})();
 	return stream;

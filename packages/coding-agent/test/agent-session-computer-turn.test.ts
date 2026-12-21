@@ -4,319 +4,180 @@
  * turn holds it again. A dialog waiting for the user's answer ends the turn's hold until it settles, and a subagent
  * marks no turns, so its runs keep the native grace period.
  */
-import { afterAll, afterEach, beforeAll, describe, expect, it, spyOn } from "bun:test";
-import * as path from "node:path";
+import { afterEach, describe, expect, it, spyOn } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
-import { Agent, agentPauseGate, type AgentTool } from "@oh-my-pi/pi-agent-core";
+import { agentPauseGate, type AgentTool } from "@oh-my-pi/pi-agent-core";
 import { createMockModel, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
-import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
-import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
-import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
-import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
-import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
-import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { computerTurnInFlight, registerComputerController } from "@oh-my-pi/pi-coding-agent/tools/computer/supervisor";
-import { TempDir } from "@oh-my-pi/pi-utils";
-import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
+import { useSessionHarness } from "./helpers/agent-session-8";
+
+const emptySchema = type({});
+function tool(name: string, run: () => Promise<string>): AgentTool {
+	const execute = async () => ({ content: [{ type: "text", text: await run() }], details: undefined });
+	return { name, label: name, description: name, parameters: emptySchema, execute } as AgentTool;
+}
+
+const step: MockResponse = { content: [{ type: "toolCall", name: "step", arguments: {} }], stopReason: "toolUse" };
+const done: MockResponse = { content: ["done"] };
+const slow: MockResponse = { content: ["slow"], delayMs: 5_000 };
 
 describe("AgentSession computer display hold per turn", () => {
-	let tempDir: TempDir;
-	let authStorage: AuthStorage;
-	let modelRegistry: ModelRegistry;
-	let session: AgentSession | undefined;
 	let unregister: (() => void) | undefined;
-
-	beforeAll(() => {
-		tempDir = TempDir.createSync("@pi-computer-turn-");
-		authStorage = createInMemoryAuthStorage();
-		authStorage.keys.setRuntime("anthropic", "test-key");
-		modelRegistry = new ModelRegistry(authStorage, path.join(tempDir.path(), "models.yml"));
-	});
-
-	afterEach(async () => {
+	afterEach(() => {
 		agentPauseGate.resume();
 		unregister?.();
-		unregister = undefined;
-		if (session) await session.dispose();
-		session = undefined;
 	});
+	const harness = useSessionHarness();
 
-	afterAll(() => {
-		authStorage.close();
-		tempDir.removeSync();
-	});
-
-	/** Turns whose end released the display on the session's computer controller. */
+	/** Turns whose end released the display; dialogs' resumes as `from->turn`; per step: held turn and releases so far. */
 	const releases: number[] = [];
-	/** Turns that went on after a dialog, as `from->turn`, sent so a run still active in them holds again. */
 	const resumes: string[] = [];
-	/** Per non-computer step: the turn computer runs would hold the display for, and the releases so far. */
 	const steps: Array<{ turn: number | undefined; releases: number }> = [];
-	let owner = "";
-	const stepSchema = type({});
-	/** A non-computer step of the turn (a build, a long read): it never touches the computer session. */
-	const stepTool: AgentTool<typeof stepSchema, undefined> = {
-		name: "step",
-		label: "Step",
-		description: "Step",
-		parameters: stepSchema,
-		async execute() {
-			steps.push({ turn: computerTurnInFlight(owner), releases: releases.length });
-			return { content: [{ type: "text", text: "stepped" }], details: undefined };
-		},
-	};
-	let asked = Promise.withResolvers<void>();
-	let answered = Promise.withResolvers<string>();
-	const questionSchema = type({});
-	/** A tool that waits for the user's answer, as `ask` and approvals do. */
-	const questionTool: AgentTool<typeof questionSchema, undefined> = {
-		name: "question",
-		label: "Question",
-		description: "Question",
-		parameters: questionSchema,
-		async execute() {
-			const answer = await session!.waitForUser(() => {
-				asked.resolve();
-				return answered.promise;
-			});
-			return { content: [{ type: "text", text: answer }], details: undefined };
-		},
-	};
-	let streaming = Promise.withResolvers<void>();
 
-	function createSession(responses: MockResponse[], agentKind: "main" | "sub" = "main"): AgentSession {
-		streaming = Promise.withResolvers<void>();
-		asked = Promise.withResolvers<void>();
-		answered = Promise.withResolvers<string>();
-		releases.length = 0;
-		resumes.length = 0;
-		steps.length = 0;
-		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
-		if (!model) throw new Error("Expected bundled model claude-sonnet-4-5");
+	function createSession(responses: MockResponse[], agentKind: "main" | "sub" = "main") {
+		releases.length = resumes.length = steps.length = 0;
+		const fixture = { streaming: Promise.withResolvers<void>() };
 		const mock = createMockModel({ responses });
-		const agent = new Agent({
-			getApiKey: () => "test-key",
-			initialState: {
-				model,
-				systemPrompt: ["Test"],
-				tools: [stepTool as AgentTool, questionTool as AgentTool],
-				messages: [],
+		const { session } = harness.create({
+			mock,
+			// A non-computer step of the turn (a build, a long read): it never touches the computer session.
+			tools: [
+				tool("step", async () => {
+					steps.push({ turn: computerTurnInFlight(owner), releases: releases.length });
+					return "stepped";
+				}),
+			],
+			agent: {
+				streamFn: (model, context, options) => {
+					fixture.streaming.resolve();
+					return mock.stream(model, context, options);
+				},
 			},
-			convertToLlm,
-			streamFn: (model, context, options) => {
-				streaming.resolve();
-				return mock.stream(model, context, options);
-			},
+			config: { agentKind },
 		});
-		session = new AgentSession({
-			agent,
-			sessionManager: SessionManager.inMemory(),
-			settings: Settings.isolated({ "compaction.enabled": false }),
-			modelRegistry,
-			toolRegistry: new Map([
-				[stepTool.name, stepTool as AgentTool],
-				[questionTool.name, questionTool as AgentTool],
-			]),
-			agentKind,
-		});
-		owner = session.getEvalKernelOwnerId();
+		const owner = session.getEvalKernelOwnerId();
 		unregister = registerComputerController(owner, {
-			async run() {
-				throw new Error("not used");
-			},
-			async capabilities() {
-				return undefined;
-			},
-			releaseDisplay(turn) {
-				releases.push(turn);
-			},
-			resumeDisplay(from, turn) {
-				resumes.push(`${from}->${turn}`);
-			},
-			async reset() {},
-			async close() {},
+			run: () => Promise.reject(new Error("not used")),
+			capabilities: async () => undefined,
+			releaseDisplay: turn => releases.push(turn),
+			resumeDisplay: (from, turn) => resumes.push(`${from}->${turn}`),
+			reset: async () => {},
+			close: async () => {},
 		});
-		return session;
+		return { session, fixture, held: () => computerTurnInFlight(owner) };
 	}
 
-	const step: MockResponse = { content: [{ type: "toolCall", name: "step", arguments: {} }], stopReason: "toolUse" };
-	const question: MockResponse = {
-		content: [{ type: "toolCall", name: "question", arguments: {} }],
-		stopReason: "toolUse",
-	};
-
-	it("keeps the hold through every step of a turn, releases at its end, and holds again next turn", async () => {
-		const target = createSession([step, step, { content: ["done"] }, step, { content: ["done again"] }]);
-		expect(computerTurnInFlight(owner)).toBeUndefined();
-
-		await target.prompt("go");
-		expect(steps).toEqual([
-			{ turn: 1, releases: 0 },
-			{ turn: 1, releases: 0 },
-		]);
-		expect(releases).toEqual([1]);
-		expect(computerTurnInFlight(owner)).toBeUndefined();
-
-		await target.prompt("again");
-		expect(steps[2]).toEqual({ turn: 2, releases: 1 });
-		expect(releases).toEqual([1, 2]);
-		expect(computerTurnInFlight(owner)).toBeUndefined();
-	});
-
-	it("releases when the user interrupts the turn", async () => {
-		const target = createSession([{ content: ["slow"], delayMs: 5_000 }]);
-		const running = target.prompt("go").catch(() => undefined);
-		await streaming.promise;
-		expect(computerTurnInFlight(owner)).toBe(1);
-		await target.abort();
-		await running;
-		expect(releases).toEqual([1]);
-		expect(computerTurnInFlight(owner)).toBeUndefined();
+	const at = (turn: number | undefined, releases: number) => ({ turn, releases });
+	it.each([
+		{ kind: "main" as const, held: [at(1, 0), at(1, 0), at(2, 1)], released: [1, 2] },
+		// A subagent marks no turn, so its runs keep the grace period.
+		{ kind: "sub" as const, held: [at(undefined, 0), at(undefined, 0), at(undefined, 0)], released: [] },
+	])("holds through every step of a $kind turn until its end, and again next turn", async test => {
+		const { session, held } = createSession([step, step, done, step, done], test.kind);
+		await session.prompt("go");
+		await session.prompt("again");
+		expect({ steps, releases }).toEqual({ steps: [...test.held], releases: [...test.released] });
+		expect(held()).toBeUndefined();
 	});
 
 	it("releases the display hold once a paused agent parks, and resumes it before the next tool", async () => {
-		const target = createSession([{ ...step, delayMs: 50 }, { content: ["done"] }]);
-		let paused = false;
+		const { session, held } = createSession([{ ...step, delayMs: 50 }, done]);
 		const parked = Promise.withResolvers<void>();
 		const waitUntilResumed = agentPauseGate.waitUntilResumed.bind(agentPauseGate);
-		const wait = spyOn(agentPauseGate, "waitUntilResumed").mockImplementation(signal => {
+		spyOn(agentPauseGate, "waitUntilResumed").mockImplementation(signal => {
 			parked.resolve();
 			return waitUntilResumed(signal);
 		});
-		const unsubscribe = target.agent.subscribe(event => {
+		let paused = false;
+		session.agent.subscribe(event => {
 			if (event.type === "message_start" && event.message.role === "assistant" && !paused) {
 				paused = agentPauseGate.pause();
-				expect(computerTurnInFlight(owner)).toBe(1);
+				expect(held()).toBe(1);
 			}
 		});
-		const running = target.prompt("go");
-		try {
-			await parked.promise;
-			expect(target.agent.isPaused).toBe(true);
-			expect(steps).toEqual([]);
-			expect(computerTurnInFlight(owner)).toBeUndefined();
-			agentPauseGate.resume();
-			await running;
-			expect(steps).toEqual([{ turn: 2, releases: 1 }]);
-			expect(resumes).toEqual(["1->2"]);
-			expect(releases).toEqual([1, 2]);
-		} finally {
-			agentPauseGate.resume();
-			await target.abort();
-			await running.catch(() => undefined);
-			wait.mockRestore();
-			unsubscribe();
-		}
+		const running = session.prompt("go");
+		await parked.promise;
+		expect(session.agent.isPaused).toBe(true);
+		expect(steps).toEqual([]);
+		expect(held()).toBeUndefined();
+		agentPauseGate.resume();
+		await running;
+		expect(steps).toEqual([{ turn: 2, releases: 1 }]);
+		expect(resumes).toEqual(["1->2"]);
+		expect(releases).toEqual([1, 2]);
 	});
 
 	it("releases at an interrupt while the prompt's setup is still unwinding", async () => {
 		const entered = Promise.withResolvers<void>();
 		const unblock = Promise.withResolvers<void>();
-		const getApiKey = spyOn(modelRegistry, "getApiKey").mockImplementation(async () => {
+		spyOn(harness.modelRegistry, "getApiKey").mockImplementation(async () => {
 			entered.resolve();
 			await unblock.promise;
 			return "test-key";
 		});
-		try {
-			const target = createSession([{ content: ["done"] }]);
-			const running = target.prompt("go").catch(() => undefined);
-			await entered.promise;
-			expect(computerTurnInFlight(owner)).toBe(1);
-			await target.abort();
-			expect(computerTurnInFlight(owner)).toBeUndefined();
-			expect(releases).toEqual([1]);
-			unblock.resolve();
-			await running;
-			expect(releases).toEqual([1]);
-		} finally {
-			getApiKey.mockRestore();
-		}
-	});
-
-	it("lets the display sleep while the user is asked, and holds again once they answer", async () => {
-		const target = createSession([question, step, { content: ["done"] }]);
-		const running = target.prompt("go");
-		await asked.promise;
-		expect(computerTurnInFlight(owner)).toBeUndefined();
+		const { session, held } = createSession([done]);
+		const running = session.prompt("go").catch(() => undefined);
+		await entered.promise;
+		expect(held()).toBe(1);
+		await session.abort();
+		expect(held()).toBeUndefined();
 		expect(releases).toEqual([1]);
-
-		answered.resolve("yes");
+		unblock.resolve();
 		await running;
-		expect(steps).toEqual([{ turn: 2, releases: 1 }]);
-		expect(resumes).toEqual(["1->2"]);
-		expect(releases).toEqual([1, 2]);
-		expect(computerTurnInFlight(owner)).toBeUndefined();
-	});
-
-	it("holds again only once the last open dialog settles, and not after the turn is over", async () => {
-		const target = createSession([{ content: ["slow"], delayMs: 5_000 }]);
-		const running = target.prompt("go").catch(() => undefined);
-		await streaming.promise;
-		const first = Promise.withResolvers<void>();
-		const second = Promise.withResolvers<void>();
-		const firstWait = target.waitForUser(() => first.promise);
-		const secondWait = target.waitForUser(() => second.promise);
 		expect(releases).toEqual([1]);
-		first.resolve();
-		await firstWait;
-		expect(computerTurnInFlight(owner)).toBeUndefined();
-		second.resolve();
-		await secondWait;
-		expect(computerTurnInFlight(owner)).toBe(2);
-		expect(resumes).toEqual(["1->2"]);
-
-		// A dialog still open when the user interrupts the turn settles with no prompt in flight.
-		const third = Promise.withResolvers<void>();
-		const thirdWait = target.waitForUser(() => third.promise);
-		expect(releases).toEqual([1, 2]);
-		await target.abort();
-		await running;
-		third.resolve();
-		await thirdWait;
-		expect(computerTurnInFlight(owner)).toBeUndefined();
-		expect(releases).toEqual([1, 2]);
-		expect(resumes).toEqual(["1->2"]);
 	});
 
-	it("begins a fresh turn, resuming no run, when a prompt starts while a dialog is already open", async () => {
-		const target = createSession([{ content: ["done"] }, { content: ["slow"], delayMs: 5_000 }]);
-		await target.prompt("first");
-		const open = Promise.withResolvers<void>();
-		const wait = target.waitForUser(() => open.promise);
-		streaming = Promise.withResolvers<void>();
-		const running = target.prompt("go").catch(() => undefined);
-		await streaming.promise;
-		expect(computerTurnInFlight(owner)).toBeUndefined();
-		open.resolve();
-		await wait;
-		// Turn 1's runs ended with turn 1: the new turn holds for its own runs only.
-		expect(computerTurnInFlight(owner)).toBe(2);
-		expect(resumes).toEqual([]);
-		await target.abort();
-		await running;
-	});
-
-	it("runs a plan proposal handler as a wait for the user", async () => {
-		const target = createSession([{ content: ["slow"], delayMs: 5_000 }]);
-		const running = target.prompt("go").catch(() => undefined);
-		await streaming.promise;
+	it("ends the hold while any dialog is open, holds again once the last settles, and releases at interrupts", async () => {
+		const { session, fixture, held } = createSession([slow, slow]);
+		const openDialog = () => {
+			const answer = Promise.withResolvers<void>();
+			const settled = session.waitForUser(() => answer.promise);
+			return () => {
+				answer.resolve();
+				return settled;
+			};
+		};
+		let running = session.prompt("go").catch(() => undefined);
+		await fixture.streaming.promise;
+		expect(held()).toBe(1);
+		// A plan proposal handler runs as a wait for the user.
 		let during: number | undefined = -1;
-		target.setPlanProposalHandler(async () => {
-			during = computerTurnInFlight(owner);
+		session.setPlanProposalHandler(async () => {
+			during = held();
 			return { content: [{ type: "text", text: "approved" }] };
 		});
-		await target.peekPlanProposalHandler()!("plan");
+		await session.peekPlanProposalHandler()!("plan");
 		expect(during).toBeUndefined();
-		expect(computerTurnInFlight(owner)).toBe(2);
-		await target.abort();
-		await running;
-	});
+		expect(held()).toBe(2);
 
-	it("marks no turn in a subagent, so its runs keep the grace period", async () => {
-		const target = createSession([step, { content: ["done"] }], "sub");
-		await target.prompt("go");
-		expect(steps).toEqual([{ turn: undefined, releases: 0 }]);
-		expect(releases).toEqual([]);
+		const settleFirst = openDialog();
+		const settleSecond = openDialog();
+		expect(releases).toEqual([1, 2]);
+		await settleFirst();
+		expect(held()).toBeUndefined();
+		await settleSecond();
+		expect(held()).toBe(3);
+		expect(resumes).toEqual(["1->2", "2->3"]);
+
+		// A dialog still open when the user interrupts the turn settles with no prompt in flight.
+		const settleThird = openDialog();
+		await session.abort();
+		await running;
+		await settleThird();
+		expect(held()).toBeUndefined();
+		expect(releases).toEqual([1, 2, 3]);
+
+		// A prompt started while a dialog is open begins a fresh turn, resuming no run; an interrupt releases it.
+		const settleFourth = openDialog();
+		fixture.streaming = Promise.withResolvers<void>();
+		running = session.prompt("again").catch(() => undefined);
+		await fixture.streaming.promise;
+		expect(held()).toBeUndefined();
+		await settleFourth();
+		expect(held()).toBe(4);
+		await session.abort();
+		await running;
+		expect(releases).toEqual([1, 2, 3, 4]);
+		expect(resumes).toEqual(["1->2", "2->3"]);
 	});
 });

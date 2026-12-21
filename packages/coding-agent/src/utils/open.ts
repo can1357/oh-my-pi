@@ -2,8 +2,19 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import * as url from "node:url";
 import { $which, isWsl, logger } from "@oh-my-pi/pi-utils";
+import { redactUrlForLog } from "./redact-url";
 
 const URL_SCHEME_PATTERN = /^[a-zA-Z][a-zA-Z\d+.-]*:/;
+/** Like {@link URL_SCHEME_PATTERN}, but a one-letter "scheme" is a Windows drive (`C:\…`), not a URL. */
+const LOGGED_URL_PATTERN = /^[a-zA-Z][a-zA-Z\d+.-]+:/;
+
+/**
+ * Redact any scheme URL (`https:`, `mailto:`, …). A local filename may contain a
+ * literal `#`, so paths stay verbatim.
+ */
+function logTarget(target: string): string {
+	return LOGGED_URL_PATTERN.test(target) ? redactUrlForLog(target, "omit") : target;
+}
 
 function getExistingWslLocalPath(urlOrPath: string): string | undefined {
 	if (!isWsl() || !$which("wslview")) {
@@ -45,7 +56,9 @@ function getExistingWslLocalPath(urlOrPath: string): string | undefined {
  * - `-EncodedCommand` carries the target as a UTF-16LE/base64 payload, so no
  *   cmd/PowerShell metacharacter parsing ever sees it (OAuth authorize URLs
  *   carry `&`); inside the decoded script the target is a single-quoted
- *   literal (no `$` expansion) with embedded quotes doubled.
+ *   literal (no `$` expansion) with embedded quotes doubled. PowerShell
+ *   reads `‘ ’ ‚ ‛` (U+2018–U+201B) as single quotes too, so those are
+ *   doubled as well: one left alone would close the literal.
  *
  * PowerShell is anchored to `%SystemRoot%\System32` for the same reason the
  * previous revision anchored `rundll32`: machine PATHs that dropped
@@ -60,7 +73,7 @@ function windowsOpenerCommand(target: string): string[] {
 	// conventions on the real target.
 	const absolute = path.win32.join(systemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
 	const powershell = fs.existsSync(absolute) ? absolute : "powershell.exe";
-	const script = `$ErrorActionPreference='Stop';Start-Process '${target.replaceAll("'", "''")}'`;
+	const script = `$ErrorActionPreference='Stop';Start-Process '${target.replace(/['\u2018-\u201B]/g, "$&$&")}'`;
 	return [
 		powershell,
 		"-NoProfile",
@@ -99,8 +112,9 @@ export function openPath(urlOrPath: string): void {
 		// still letting the caller advertise a copy-URL fallback.
 		logger.warn("Failed to open external URL/path", {
 			command: cmd[0],
-			target: urlOrPath,
-			error: error instanceof Error ? error.message : String(error),
+			target: logTarget(urlOrPath),
+			// Spawn errors can echo argv, including an encoded URL on Windows.
+			code: error instanceof Error && "code" in error ? error.code : undefined,
 		});
 		return;
 	}
@@ -113,7 +127,7 @@ export function openPath(urlOrPath: string): void {
 			if (typeof exitCode === "number" && exitCode !== 0) {
 				logger.warn("External opener exited with non-zero status", {
 					command: cmd[0],
-					target: urlOrPath,
+					target: logTarget(urlOrPath),
 					exitCode,
 				});
 			}

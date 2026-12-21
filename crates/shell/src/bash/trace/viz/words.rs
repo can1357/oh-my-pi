@@ -1,6 +1,8 @@
 //! Python-like word expressions over the engine's canonical syntax.
 //! Quoting and substitutions preserve complete values; display folding belongs
 //! to rows.
+use std::borrow::Cow;
+
 use super::{analysis::Analysis, model::Layers};
 use crate::bash::syntax::{
 	AndOrOp, CaseMode, ComsubKind, PrintStyle, ReplaceMode, Sep, Special, print,
@@ -8,6 +10,7 @@ use crate::bash::syntax::{
 		ArrayElem, Assign, AssignValue, CommandKind, Cond, CondExpr, List, Param, ParamName, ParamOp,
 		Part, Pipeline, Seq, Subscript, Word, WordPart,
 	},
+	zsh_text,
 };
 
 pub struct WordPrinter<'a> {
@@ -16,8 +19,8 @@ pub struct WordPrinter<'a> {
 	pub unit:     u32,
 	pub source:   u32,
 }
-fn text(bytes: &[u8]) -> String {
-	String::from_utf8_lossy(bytes).into_owned()
+fn text(bytes: &[u8]) -> Cow<'_, str> {
+	String::from_utf8_lossy(bytes)
 }
 /// Whether any part substitutes a value, looking through nested double quotes.
 fn expands(parts: Seq<'_, WordPart<'_>>) -> bool {
@@ -89,8 +92,15 @@ impl WordPrinter<'_> {
 				|value| value.to_string(),
 			),
 			Part::Compound(e) => self.elements(e),
-			Part::BadSubst(v) | Part::Zsh(v) => text(v),
-			Part::BadComsub(c) => text(c.text()),
+			Part::BadSubst(v) => text(v).into_owned(),
+			// Token bytes (0x83..) are not UTF-8; show the source text they stand
+			// for.
+			Part::Zsh(v) => {
+				let mut out = Vec::new();
+				zsh_text(v, &mut out);
+				String::from_utf8_lossy_owned(out)
+			},
+			Part::BadComsub(c) => text(c.text()).into_owned(),
 			Part::DroppedQuote => "\"".into(),
 		}
 	}
@@ -113,7 +123,9 @@ impl WordPrinter<'_> {
 					continue;
 				},
 				Part::Lit(v) | Part::Escaped(v) | Part::SQuote(v) => text(v),
-				Part::AnsiC(v) => text(&crate::bash::syntax::ansi_decode_all(v)),
+				Part::AnsiC(v) => {
+					Cow::Owned(text(&crate::bash::syntax::ansi_decode_all(v)).into_owned())
+				},
 				Part::DroppedQuote => "\"".into(),
 				_ => {
 					content.push('{');
@@ -156,7 +168,7 @@ impl WordPrinter<'_> {
 	}
 
 	pub fn assignment(&self, a: Assign<'_>) -> String {
-		let mut name = text(a.name());
+		let mut name = text(a.name()).into_owned();
 		if let Some(i) = a.index() {
 			name.push('[');
 			name.push_str(&self.word(i));
@@ -190,7 +202,7 @@ impl WordPrinter<'_> {
 			return format!("‹{value}›");
 		}
 		let mut v = match p.name() {
-			ParamName::Var(n) => text(n),
+			ParamName::Var(n) => text(n).into_owned(),
 			ParamName::Positional(n) => format!("arg{n}"),
 			ParamName::Special(s) => match s {
 				Special::At => "args",
@@ -286,7 +298,7 @@ impl WordPrinter<'_> {
 	pub fn condition(&self, c: CondExpr<'_>) -> String {
 		match c.get() {
 			Cond::Word(w) => format!("nonempty({})", self.word(w)),
-			Cond::Not(c) => format!("not ({})", self.condition(c)),
+			Cond::Not(c) => format!("!({})", self.condition(c)),
 			Cond::Group(c) => format!("({})", self.condition(c)),
 			Cond::And(a, b) => format!("({} and {})", self.condition(a), self.condition(b)),
 			Cond::Or(a, b) => format!("({} or {})", self.condition(a), self.condition(b)),
@@ -313,7 +325,7 @@ impl WordPrinter<'_> {
 				match op {
 					b"=~" => format!("regex({a}, {b})"),
 					b"=" | b"==" => format!("matches({a}, {b})"),
-					b"!=" => format!("not matches({a}, {b})"),
+					b"!=" => format!("!matches({a}, {b})"),
 					b"-eq" | b"-ne" | b"-lt" | b"-le" | b"-gt" | b"-ge" => {
 						format!("int({a}) {} int({b})", match op {
 							b"-eq" => "==",
@@ -368,7 +380,7 @@ impl WordPrinter<'_> {
 			.iter()
 			.enumerate()
 			.map(|(i, cmd)| {
-				let compact = || text(&print(cmd, PrintStyle::Compact));
+				let compact = || text(&print(cmd, PrintStyle::Compact)).into_owned();
 				let command = if cmd.redirs().is_empty() {
 					match cmd.kind() {
 						CommandKind::Simple(c) => {
@@ -390,7 +402,7 @@ impl WordPrinter<'_> {
 								let mut parts: Vec<String> =
 									c.assigns().iter().map(|a| self.assignment(a)).collect();
 								parts.extend(words.iter().enumerate().map(|(i, w)| match lit(Some(w)) {
-									Some(v) if i == 0 => text(v),
+									Some(v) if i == 0 => text(v).into_owned(),
 									_ => self.word(w),
 								}));
 								parts.join(" ")
@@ -419,7 +431,7 @@ impl WordPrinter<'_> {
 			.collect::<Vec<_>>()
 			.join(" ");
 		if p.bang() {
-			value = format!("not ({value})");
+			value = format!("!({value})");
 		}
 		if let Some(time) = p.time() {
 			value = format!("time{}({value})", if time.posix { "_posix" } else { "" });

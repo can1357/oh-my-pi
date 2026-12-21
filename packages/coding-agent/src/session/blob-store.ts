@@ -1,14 +1,18 @@
-import { blobExtensionForImageMimeType, normalizeBlobExtension } from "@oh-my-pi/pi-tui/prompt/image-format";
+import { blobExtensionForImageMimeType, normalizeBlobExtension } from "../utils/image-format";
 import * as fs from "node:fs";
 import * as fsp from "node:fs/promises";
 import * as path from "node:path";
+import {
+	BLOB_HASH_RE,
+	BLOB_PREFIX,
+	isBlobRef,
+	parseBlobRef as parseCanonicalBlobRef,
+} from "@oh-my-pi/pi-ai/utils/blob-ref";
 import { isEexist, isEnoent, logger, Snowflake } from "@oh-my-pi/pi-utils";
+import type { BlobFiles } from "@oh-my-pi/pi-tui/native/blobs";
 import type { LazyFrameData } from "@oh-my-pi/snapcompact";
 
-const BLOB_PREFIX = "blob:sha256:";
-
-/** Canonical blob hash shape: exactly 64 lowercase hex chars (a SHA-256 digest). */
-export const BLOB_HASH_RE = /^[a-f0-9]{64}$/;
+export { BLOB_HASH_RE, isBlobRef };
 
 /**
  * A reused blob older than this gets its mtime refreshed (metadata only, never
@@ -290,9 +294,66 @@ export class BlobStore {
 	}
 }
 
-/** Check if a data string is a blob reference. */
-export function isBlobRef(data: string): boolean {
-	return data.startsWith(BLOB_PREFIX);
+/** A file whose whole content became an image, with the size and mtime it had when read. */
+interface SourceFile {
+	readonly path: string;
+	readonly size: number;
+	readonly mtimeMs: number;
+}
+
+/** Noted source files by the sha256 of their bytes (see {@link noteBlobSourceFile}). */
+const sourceFiles = new Map<string, SourceFile>();
+/** Source files are noted only once a terminal may read them ({@link terminalBlobFiles}). */
+let notingSources = false;
+
+/**
+ * Remember that `bytes` are the whole of `file` as read, with `stat` taken before the read: a
+ * terminal may load the image from it while it keeps that size and mtime.
+ */
+export function noteBlobSourceFile(
+	bytes: Uint8Array,
+	file: string,
+	stat: { readonly size: number; readonly mtimeMs: number },
+): void {
+	if (!notingSources || stat.size !== bytes.byteLength) return;
+	const hash = new Bun.SHA256().update(bytes).digest("hex");
+	sourceFiles.set(hash, { path: file, size: stat.size, mtimeMs: stat.mtimeMs });
+}
+
+/** `file`'s stats when it is a regular file; undefined when absent or not one. */
+async function regularFile(file: string): Promise<fs.Stats | undefined> {
+	try {
+		const stat = await fsp.stat(file);
+		return stat.isFile() ? stat : undefined;
+	} catch (err) {
+		if (isEnoent(err)) return undefined;
+		throw err;
+	}
+}
+
+/**
+ * Image files for pi-tui terminals that read them from disk (kitty `t=f`), backed by `store`:
+ * the stored blob, else a noted source file ({@link noteBlobSourceFile}) whose size and mtime
+ * still match, else the bytes written to the store now. Paths are canonical.
+ */
+export function terminalBlobFiles(store: BlobStore): BlobFiles {
+	notingSources = true;
+	return {
+		async file(id, bytes, mime) {
+			if (!BLOB_HASH_RE.test(id)) return null;
+			const blobPath = path.join(store.dir, id);
+			if ((await regularFile(blobPath))?.size === bytes.byteLength) return fsp.realpath(blobPath);
+			const source = sourceFiles.get(id);
+			if (source) {
+				const current = await regularFile(source.path);
+				if (current?.size === source.size && current.mtimeMs === source.mtimeMs) return fsp.realpath(source.path);
+				sourceFiles.delete(id);
+			}
+			const data = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+			const stored = await store.put(data, { hash: id, extension: blobExtensionForImageMimeType(mime) });
+			return fsp.realpath(stored.path);
+		},
+	};
 }
 
 /**
@@ -303,15 +364,38 @@ export function isBlobRef(data: string): boolean {
  * single choke point that keeps every resolution path confined to the blob dir:
  * `get`/`getSync` feed this value into `path.join(this.dir, hash)`, so an
  * unvalidated `../` suffix would otherwise escape the store and read arbitrary files.
+ * The prefix and hash grammar come from `@oh-my-pi/pi-ai/utils/blob-ref`.
  */
 export function parseBlobRef(data: string): string | null {
-	if (!data.startsWith(BLOB_PREFIX)) return null;
-	const hash = data.slice(BLOB_PREFIX.length);
-	if (!BLOB_HASH_RE.test(hash)) {
-		logger.warn("Rejected malformed blob reference", { suffix: hash });
+	if (!isBlobRef(data)) return null;
+	const hash = parseCanonicalBlobRef(data);
+	if (!hash) {
+		logger.warn("Rejected malformed blob reference", { suffix: data.slice(BLOB_PREFIX.length) });
 		return null;
 	}
 	return hash;
+}
+
+const AUDIO_EXTENSION_BY_MIME: Record<string, string> = {
+	"audio/mpeg": "mp3",
+	"audio/mp3": "mp3",
+	"audio/wav": "wav",
+	"audio/wave": "wav",
+	"audio/x-wav": "wav",
+	"audio/mp4": "m4a",
+	"audio/m4a": "m4a",
+	"audio/x-m4a": "m4a",
+	"audio/ogg": "ogg",
+	"audio/webm": "webm",
+	"audio/pcm": "pcm",
+};
+
+/** Resolve a safe display-file extension from an audio MIME type. */
+export function blobExtensionForAudioMimeType(mimeType: string | undefined): string | undefined {
+	if (!mimeType) return undefined;
+	const lower = mimeType.toLowerCase().split(";")[0]?.trim();
+	if (!lower) return undefined;
+	return AUDIO_EXTENSION_BY_MIME[lower];
 }
 
 /** Identify provider transport image data URLs so persistence can externalize and restore them losslessly. */
@@ -319,17 +403,15 @@ export function isImageDataUrl(data: string): boolean {
 	return data.startsWith("data:image/") && data.includes(";base64,");
 }
 
+/** Identify provider transport audio data URLs so persistence can externalize and restore them losslessly. */
+export function isAudioDataUrl(data: string): boolean {
+	return data.startsWith("data:audio/") && data.includes(";base64,");
+}
+
 /**
  * Externalize a provider image data URL to the blob store, returning a blob reference.
  * The full data URL string is preserved so transport-native history can be reconstructed on resume.
  */
-export async function externalizeImageDataUrl(blobStore: BlobStore, dataUrl: string): Promise<string> {
-	if (isBlobRef(dataUrl)) return dataUrl;
-	const { ref } = await blobStore.put(Buffer.from(dataUrl, "utf8"));
-	return ref;
-}
-
-/** Synchronous variant of {@link externalizeImageDataUrl}. */
 export function externalizeImageDataUrlSync(blobStore: BlobStore, dataUrl: string): string {
 	if (isBlobRef(dataUrl)) return dataUrl;
 	return blobStore.putSync(Buffer.from(dataUrl, "utf8")).ref;
@@ -339,24 +421,10 @@ export function externalizeImageDataUrlSync(blobStore: BlobStore, dataUrl: strin
  * Externalize an image's base64 data to the blob store, returning a blob reference.
  * If the data is already a blob reference, returns it unchanged.
  */
-export async function externalizeImageData(
-	blobStore: BlobStore,
-	base64Data: string,
-	mimeType?: string,
-): Promise<string> {
-	if (isBlobRef(base64Data)) return base64Data;
-	const buffer = Buffer.from(base64Data, "base64");
-	const { ref } = await blobStore.put(buffer, {
-		extension: blobExtensionForImageMimeType(mimeType),
-	});
-	return ref;
-}
-
-/** Synchronous variant of {@link externalizeImageData}. */
 export function externalizeImageDataSync(blobStore: BlobStore, base64Data: string, mimeType?: string): string {
 	if (isBlobRef(base64Data)) return base64Data;
 	return blobStore.putSync(Buffer.from(base64Data, "base64"), {
-		extension: blobExtensionForImageMimeType(mimeType),
+		extension: blobExtensionForImageMimeType(mimeType) ?? blobExtensionForAudioMimeType(mimeType),
 	}).ref;
 }
 

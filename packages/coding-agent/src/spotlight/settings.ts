@@ -2,8 +2,13 @@
  * Settings declared by this domain (see `config/registry.ts`). Declaration order is the
  * settings-panel order; `config/all-settings.ts` registers every domain.
  */
+import {
+	STENCIL_SPOTLIGHT_MODELS,
+	STENCIL_SPOTLIGHT_URL_ENV,
+	stencilCloudUrl,
+} from "@oh-my-pi/pi-catalog/wire/stencil-cloud";
 import { register } from "../config/registry";
-import { ALL_TOOLS, DEFAULT_SPOTLIGHT_MODEL, DEFAULT_SPOTLIGHT_URL } from "./types";
+import { ALL_TOOLS } from "./types";
 
 export const cfgSpotlightExperimentEnabled = register({
 	id: "spotlight.experiment.enabled",
@@ -15,7 +20,7 @@ export const cfgSpotlightExperimentEnabled = register({
 		group: "Developer",
 		label: "Spotlight Experiment",
 		description:
-			"Shape tool output and rank find results with Stencil Spotlight, and log each shaped result to the session",
+			"Shape tool output, rank find results, and compact context with Stencil Spotlight, logging each shaped result to the session. Off, nothing calls Spotlight",
 	},
 });
 
@@ -78,15 +83,24 @@ function parseShare(raw: string): number | undefined {
 
 export const cfgSpotlightUrl = register({
 	id: "spotlight.url",
-	env: "STENCIL_SPOTLIGHT_URL",
+	env: STENCIL_SPOTLIGHT_URL_ENV,
 	type: "string",
-	default: DEFAULT_SPOTLIGHT_URL,
+	// `STENCIL_CLOUD_URL`'s route; the variable above and a configured value both win over it.
+	default: stencilCloudUrl("/v1/spotlight"),
 });
 
 export const cfgSpotlightModel = register({
 	id: "spotlight.model",
 	type: "string",
-	default: DEFAULT_SPOTLIGHT_MODEL,
+	default: STENCIL_SPOTLIGHT_MODELS[0],
+	ui: {
+		tab: "tools",
+		group: "Developer",
+		label: "Spotlight Model",
+		description: "Ranker used by Spotlight. For a custom endpoint, set its model ID in spotlight.model.",
+		condition: "spotlightEnabled",
+		options: STENCIL_SPOTLIGHT_MODELS.map(id => ({ value: id, label: id })),
+	},
 });
 
 export const cfgSpotlightThinking = register({

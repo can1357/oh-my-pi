@@ -35,6 +35,24 @@ export function normalizeSystemPrompts(systemPrompt: readonly string[] | string 
 		.filter(prompt => prompt.trim().length > 0);
 }
 
+/** Leading tags of system prompt segments that vary by session or directory. */
+const VOLATILE_SYSTEM_PROMPT_MARKERS = ["<memories>", "<project-context>"];
+
+/**
+ * Index of the system prompt segment a prompt-cache head breakpoint closes: the
+ * last one before the first segment that varies by session or directory
+ * (`<memories>`, `<project-context>`), so sessions anywhere share the cached
+ * tools and static prompt. The last segment when the first one already varies
+ * or none does; -1 without segments. Anthropic and OpenAI anchor their head here.
+ */
+export function systemPromptCacheAnchor(segments: readonly (string | { readonly text: string })[]): number {
+	const firstVolatile = segments.findIndex(segment => {
+		const text = typeof segment === "string" ? segment : segment.text;
+		return VOLATILE_SYSTEM_PROMPT_MARKERS.some(marker => text.startsWith(marker));
+	});
+	return firstVolatile <= 0 ? segments.length - 1 : firstVolatile - 1;
+}
+
 type ResponsesToolItemIdPrefix = "fc" | "ctc";
 
 /** Preserve opaque call IDs for Responses replay while normalizing or generating the separate item ID. */
@@ -81,24 +99,30 @@ export function truncateResponseItemId(id: string, prefix: string): string {
 interface OpenAIResponsesReplaySanitizeOptions {
 	supportsImageDetailOriginal?: boolean;
 	supportsComputerUse?: boolean;
+	/** Keep the `status` of replayed messages and tool calls; see {@link stripOpenAIResponsesOutputOnlyStatusesForReplay}. */
+	keepItemStatus?: boolean;
 }
 /**
  * Removes response-only lifecycle status from item types that reject it when replayed as input.
+ *
+ * `keepItemStatus` keeps it on messages and function/custom tool calls, for the Codex backend: codex-rs
+ * replays it there, and GPT-6.2 treats a call replayed without it as an edited prefix, removing every
+ * later reasoning item (`input_transformations` reason `prefix_mismatch`).
  *
  * Returns the original array when no item needs sanitization.
  */
 export function stripOpenAIResponsesOutputOnlyStatusesForReplay<TItem extends { type?: unknown; status?: unknown }>(
 	items: TItem[],
+	options: { keepItemStatus?: boolean } = {},
 ): TItem[] {
 	let sanitized: TItem[] | undefined;
 	for (let index = 0; index < items.length; index++) {
 		const item = items[index]!;
 		const rejectsOutputStatus =
-			item.type === "message" ||
-			item.type === "function_call" ||
-			item.type === "custom_tool_call" ||
 			item.type === "compaction" ||
-			item.type === "compaction_summary";
+			item.type === "compaction_summary" ||
+			(!options.keepItemStatus &&
+				(item.type === "message" || item.type === "function_call" || item.type === "custom_tool_call"));
 		if (!rejectsOutputStatus || !Object.hasOwn(item, "status")) {
 			sanitized?.push(item);
 			continue;
@@ -111,13 +135,50 @@ export function stripOpenAIResponsesOutputOnlyStatusesForReplay<TItem extends { 
 	return sanitized ?? items;
 }
 
-/** Remove Codex-rejected backend metadata; preserve clean-item identity by default, or copy while keeping/dropping id. */
+function holdsCreatedBy(value: unknown): value is object & { created_by: unknown } {
+	return typeof value === "object" && value !== null && Object.hasOwn(value, "created_by");
+}
+
+/**
+ * Remove what Responses input refuses from a replayed item: Codex's
+ * `internal_chat_message_metadata_passthrough`, and `created_by` at any value
+ * (`null` too), which the API sets on output items and on each entry of a
+ * `shell_call_output` item's `output`. Preserve clean-item identity by default,
+ * or copy while keeping/dropping id.
+ */
 export function stripOpenAIResponsesInternalMetadataForReplay<
-	TItem extends { id?: unknown; internal_chat_message_metadata_passthrough?: unknown },
+	TItem extends {
+		id?: unknown;
+		type?: unknown;
+		output?: unknown;
+		created_by?: unknown;
+		internal_chat_message_metadata_passthrough?: unknown;
+	},
 >(item: TItem, mode: "preserve" | "copy" | "drop-id" = "preserve"): TItem {
-	if (mode === "preserve" && !Object.hasOwn(item, "internal_chat_message_metadata_passthrough")) return item;
-	const sanitized = { ...item };
+	const shellOutput: readonly unknown[] | undefined =
+		item.type === "shell_call_output" && Array.isArray(item.output) ? item.output : undefined;
+	const entriesHoldCreatedBy = shellOutput?.some(holdsCreatedBy) === true;
+	if (
+		mode === "preserve" &&
+		!Object.hasOwn(item, "internal_chat_message_metadata_passthrough") &&
+		!Object.hasOwn(item, "created_by") &&
+		!entriesHoldCreatedBy
+	) {
+		return item;
+	}
+	const sanitized =
+		shellOutput && entriesHoldCreatedBy
+			? {
+					...item,
+					output: shellOutput.map(entry => {
+						if (!holdsCreatedBy(entry)) return entry;
+						const { created_by: _createdBy, ...withoutCreatedBy } = entry;
+						return withoutCreatedBy;
+					}),
+				}
+			: { ...item };
 	delete sanitized.internal_chat_message_metadata_passthrough;
+	delete sanitized.created_by;
 	if (mode === "drop-id") delete sanitized.id;
 	return sanitized;
 }
@@ -177,6 +238,8 @@ function isOpenAIResponsesClientInputBoundary(item: Record<string, unknown>): bo
 		case "function_call_output":
 		case "custom_tool_call_output":
 		case "computer_call_output":
+		case "video_metadata_call_output":
+		case "video_read_call_output":
 		case "local_shell_call_output":
 		case "shell_call_output":
 		case "apply_patch_call_output":
@@ -260,7 +323,7 @@ export function sanitizeOpenAIResponsesHistoryItemsForReplay(
 		}
 		return sanitizedItem ? [sanitizedItem] : [];
 	});
-	return stripOpenAIResponsesOutputOnlyStatusesForReplay(sanitized);
+	return stripOpenAIResponsesOutputOnlyStatusesForReplay(sanitized, options);
 }
 
 function collectOpenAIResponsesReasoningItemsWithSurvivingOutputIds(
@@ -290,22 +353,20 @@ function collectOpenAIResponsesReasoningItemsWithSurvivingOutputIds(
 	return retainedReasoningItems;
 }
 
-/** Strip reasoning IDs whose only linked native output is a computer call that will be demoted. */
-export function stripOpenAIResponsesComputerLinkedReasoningIdsForReplay(items: ResponseInput): ResponseInput {
+/**
+ * Copy-on-write removal of `id` from the reasoning items (with a string `id`) that `shouldStrip`
+ * selects; shared by the computer-call reasoning-ID replay passes.
+ */
+function stripReasoningItemIds(
+	items: ResponseInput,
+	shouldStrip: (item: ResponseInput[number], record: Record<string, unknown>) => boolean,
+): ResponseInput {
 	const records = items as unknown as Array<Record<string, unknown>>;
-	const linkedReasoningItems = collectOpenAIResponsesComputerLinkedReasoningItems(records, false);
-	const retainedReasoningItems = collectOpenAIResponsesReasoningItemsWithSurvivingOutputIds(records);
 	let sanitized: ResponseInput | undefined;
-
 	for (let index = 0; index < items.length; index++) {
 		const item = items[index]!;
 		const record = records[index]!;
-		if (
-			item.type !== "reasoning" ||
-			typeof record.id !== "string" ||
-			!linkedReasoningItems.has(record) ||
-			retainedReasoningItems.has(record)
-		) {
+		if (item.type !== "reasoning" || !shouldStrip(item, record)) {
 			sanitized?.push(item);
 			continue;
 		}
@@ -316,6 +377,18 @@ export function stripOpenAIResponsesComputerLinkedReasoningIdsForReplay(items: R
 	return sanitized ?? items;
 }
 
+/** Strip reasoning IDs whose only linked native output is a computer call that will be demoted. */
+export function stripOpenAIResponsesComputerLinkedReasoningIdsForReplay(items: ResponseInput): ResponseInput {
+	const records = items as unknown as Array<Record<string, unknown>>;
+	const linkedReasoningItems = collectOpenAIResponsesComputerLinkedReasoningItems(records, false);
+	const retainedReasoningItems = collectOpenAIResponsesReasoningItemsWithSurvivingOutputIds(records);
+	return stripReasoningItemIds(
+		items,
+		(_item, record) =>
+			typeof record.id === "string" && linkedReasoningItems.has(record) && !retainedReasoningItems.has(record),
+	);
+}
+
 /**
  * Finalize provisional native-computer reasoning IDs after the complete
  * Responses input has been rebuilt, model-adapted, and orphan-repaired.
@@ -323,25 +396,13 @@ export function stripOpenAIResponsesComputerLinkedReasoningIdsForReplay(items: R
 export function stripUnpairedOpenAIResponsesComputerReasoningIdsForReplay(items: ResponseInput): ResponseInput {
 	const records = items as unknown as Array<Record<string, unknown>>;
 	const linkedReasoningItems = collectOpenAIResponsesComputerLinkedReasoningItems(records, true);
-	let sanitized: ResponseInput | undefined;
-
-	for (let index = 0; index < items.length; index++) {
-		const item = items[index]!;
-		const record = records[index]!;
-		if (
-			item.type !== "reasoning" ||
-			!provisionalOpenAIResponsesComputerReasoningItems.has(item) ||
-			typeof record.id !== "string" ||
-			linkedReasoningItems.has(record)
-		) {
-			sanitized?.push(item);
-			continue;
-		}
-		if (!sanitized) sanitized = items.slice(0, index);
-		const { id: _id, ...withoutId } = record;
-		sanitized.push(withoutId as unknown as ResponseInput[number]);
-	}
-	return sanitized ?? items;
+	return stripReasoningItemIds(
+		items,
+		(item, record) =>
+			provisionalOpenAIResponsesComputerReasoningItems.has(item) &&
+			typeof record.id === "string" &&
+			!linkedReasoningItems.has(record),
+	);
 }
 
 /**
@@ -490,6 +551,8 @@ function isResponsesToolResultItem(type: unknown): boolean {
 		type === "function_call_output" ||
 		type === "custom_tool_call_output" ||
 		type === "computer_call_output" ||
+		type === "video_metadata_call_output" ||
+		type === "video_read_call_output" ||
 		type === "local_shell_call_output" ||
 		type === "shell_call_output" ||
 		type === "apply_patch_call_output"
@@ -625,11 +688,19 @@ function sanitizeOpenAIResponsesHistoryItemForReplay(
 	if (item.type === "reasoning") {
 		return sanitizeOpenAIResponsesReasoningItemForReplay(item, preserveReasoningItemIds);
 	}
-	const sanitizedItem = stripOpenAIResponsesInternalMetadataForReplay(
-		item,
-		item.type === "computer_call" && typeof item.id === "string" ? "copy" : "drop-id",
-	);
+	const preserveItemId =
+		(item.type === "computer_call" || item.type === "video_metadata_call" || item.type === "video_read_call") &&
+		typeof item.id === "string";
+	const sanitizedItem = stripOpenAIResponsesInternalMetadataForReplay(item, preserveItemId ? "copy" : "drop-id");
 	if (item.type === "function_call") sanitizedItem.arguments = replayFunctionCallArguments(item);
+	// Responses may omit `execution` on a client `video_read_call`, while replay requires it.
+	if (
+		(item.type === "video_read_call" || item.type === "video_metadata_call") &&
+		sanitizedItem.execution !== "client" &&
+		sanitizedItem.execution !== "server"
+	) {
+		sanitizedItem.execution = typeof sanitizedItem.file_id === "string" ? "server" : "client";
+	}
 
 	return clampReplayItemImageDetail(
 		sanitizedItem,
@@ -637,16 +708,30 @@ function sanitizeOpenAIResponsesHistoryItemForReplay(
 	) as unknown as OpenAIResponsesReplayItem;
 }
 
+/**
+ * Keep the replay-relevant fields of a reasoning item. Item ids are dropped
+ * (stateless servers reject ids they no longer hold) unless a computer call
+ * needs them, or the item carries OpenRouter's `format` tag: OpenRouter only
+ * hands the upstream reasoning back to the model from an item's `id`, `format`
+ * and `signature`. A Gemini thought signature arrives as an encrypted item whose
+ * `id` is its function call's `call_id`; stripped of either field, OpenRouter
+ * silently drops the blob and Gemini stops thinking a few steps into a tool loop.
+ */
 function sanitizeOpenAIResponsesReasoningItemForReplay(
 	item: Record<string, unknown>,
 	preserveItemId: boolean,
 ): OpenAIResponsesReplayItem {
 	const sanitizedItem: Record<string, unknown> = { type: "reasoning" };
-	if (preserveItemId && typeof item.id === "string") sanitizedItem.id = item.id;
+	const openRouterFormat = typeof item.format === "string" ? item.format : undefined;
+	if ((preserveItemId || openRouterFormat) && typeof item.id === "string") sanitizedItem.id = item.id;
 	if (Array.isArray(item.summary)) sanitizedItem.summary = item.summary;
 	if (Array.isArray(item.content)) sanitizedItem.content = item.content;
 	if (typeof item.encrypted_content === "string" || item.encrypted_content === null) {
 		sanitizedItem.encrypted_content = item.encrypted_content;
+	}
+	if (openRouterFormat) {
+		sanitizedItem.format = openRouterFormat;
+		if (typeof item.signature === "string") sanitizedItem.signature = item.signature;
 	}
 	return sanitizedItem as unknown as OpenAIResponsesReplayItem;
 }
@@ -758,4 +843,18 @@ export function resolveCacheRetention(
 	const env = $env.PI_CACHE_RETENTION;
 	if (env === "long" || env === "short" || env === "none") return env;
 	return fallback;
+}
+
+/**
+ * Session a side request routes under so it reaches the worker holding its
+ * parent conversation's prompt cache. Undefined when the request routes under
+ * its own session: no parent, or caching disabled (nothing to reuse, so the
+ * request stays isolated from the parent's route).
+ */
+export function resolveCacheAffinitySessionId(
+	options: { parentSessionId?: string; cacheRetention?: CacheRetention } | undefined,
+): string | undefined {
+	const parentSessionId = options?.parentSessionId;
+	if (!parentSessionId || resolveCacheRetention(options.cacheRetention) === "none") return undefined;
+	return parentSessionId;
 }

@@ -19,36 +19,43 @@ import {
 	streamSimple,
 	type TextContent,
 	type ThinkingBudgets,
+	type Tool,
 	type ToolChoice,
 	type ToolResultMessage,
+	type UserMessage,
 } from "@oh-my-pi/pi-ai";
 import type { Dialect } from "@oh-my-pi/pi-ai/dialect";
+import * as AIError from "@oh-my-pi/pi-ai/error";
 import { openAIResponsesReplaysNativeHistory } from "@oh-my-pi/pi-ai/providers/openai-responses-state";
 import type { HarmonyAuditEvent } from "@oh-my-pi/pi-ai/utils/harmony-leak";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
-import { logger } from "@oh-my-pi/pi-utils";
+import { Laps, logger, prompt } from "@oh-my-pi/pi-utils";
 import {
+	AgentLoopError,
 	abortReasonText,
 	agentLoop,
 	agentLoopContinue,
 	createSyntheticToolResultMessage,
 	lastContextMessage,
+	type NormalizeToolsOptions,
 	normalizeMessagesForProvider,
 	normalizeTools,
 	resolveOwnedDialectFromEnv,
 	steeringQueueState,
 	unpairedToolCallTail,
 } from "./agent-loop";
-import type { AppendOnlyContextManager } from "./append-only-context";
 import { agentPauseGate } from "./pause";
+import lateToolResultPrompt from "./prompts/late-tool-result.md" with { type: "text" };
 import { filterProviderReplayMessages } from "./replay-policy";
 import { SentToolDefinitions } from "./sent-tool-definitions";
+import { sameToolSchemas, type WireTools, wireModelKey } from "./wire-tools";
 import { Tokenizer } from "./tokenizer";
 import {
 	createAdditionalContextMessage,
 	joinAdditionalContext,
 	TOOL_RESULT_ADDITIONAL_CONTEXT,
 	type ToolResultWithAdditionalContext,
+	transformToolResultMessage,
 } from "./tool-context";
 import type {
 	AgentBeforeModelCall,
@@ -58,6 +65,7 @@ import type {
 	AgentMessage,
 	AgentState,
 	AgentTool,
+	AgentToolCallingOptions,
 	AgentToolContext,
 	AgentTurnEndContext,
 	AsideBoundary,
@@ -82,6 +90,26 @@ function defaultConvertToLlm(messages: AgentMessage[]): Message[] {
 				m.role === "assistant" || m.role === "user" || m.role === "developer" || m.role === "toolResult",
 		),
 	);
+}
+
+/**
+ * The real result of a call a dispatched request already sent without one, as
+ * a message after the history: the call's slot keeps the placeholder the
+ * encoder synthesized there, so the sent bytes stay a prefix.
+ */
+function createLateToolResultMessage(result: ToolResultMessage): UserMessage {
+	const header = prompt.render(lateToolResultPrompt, {
+		toolName: result.toolName,
+		toolCallId: result.toolCallId,
+		isError: result.isError,
+	});
+	return {
+		role: "user",
+		content: [{ type: "text", text: header }, ...result.content],
+		synthetic: true,
+		attribution: "agent",
+		timestamp: result.timestamp,
+	};
 }
 
 function refreshToolChoiceForActiveTools(
@@ -113,14 +141,14 @@ export class AgentBusyError extends Error {
 		this.name = "AgentBusyError";
 	}
 }
-export interface AgentOptions {
+export interface AgentOptions extends AgentToolCallingOptions {
 	initialState?: Partial<AgentState>;
 
 	/**
 	 * Converts AgentMessage[] to LLM-compatible Message[] before each LLM call.
 	 * Default filters to user/assistant/toolResult and converts attachments.
 	 */
-	convertToLlm?: (messages: AgentMessage[]) => Message[] | Promise<Message[]>;
+	convertToLlm?: AgentLoopConfig["convertToLlm"];
 
 	/**
 	 * Optional transform applied to context before convertToLlm.
@@ -132,7 +160,7 @@ export interface AgentOptions {
 	 * Optional transform applied after provider context assembly and before
 	 * telemetry capture/provider send.
 	 */
-	transformProviderContext?: (context: Context, model: Model) => Context | Promise<Context>;
+	transformProviderContext?: (context: Context, model: Model, signal?: AbortSignal) => Context | Promise<Context>;
 
 	/**
 	 * Steering mode: "all" = send all steering messages at once, "one-at-a-time" = one per turn
@@ -260,44 +288,12 @@ export interface AgentOptions {
 	getToolContext?: (toolCall?: ToolCallContext) => AgentToolContext | undefined;
 
 	/**
-	 * Optional transform applied to tool call arguments before execution.
-	 * Use for deobfuscating secrets or rewriting arguments.
-	 */
-	transformToolCallArguments?: (args: Record<string, unknown>, toolName: string) => Record<string, unknown>;
-	/** Host authorization and telemetry for opt-in speculative tool execution. */
-	speculativeToolExecution?: SpeculativeToolExecutionConfig;
-
-	/**
-	 * Resolve a tool call whose name matched no advertised tool. Lets hosts
-	 * route calls to tools exposed through side transports (e.g. `xd://`
-	 * device mounts) instead of failing with "Tool not found".
-	 */
-	resolveFallbackTool?: (name: string, advertised: readonly AgentTool<any>[]) => AgentTool<any> | undefined;
-
-	/**
-	 * Names routable by {@link resolveFallbackTool} that the advertised set
-	 * omits (e.g. `xd://` device mounts), used only to suggest a target when a
-	 * call misses.
-	 */
-	suggestFallbackToolNames?: () => Iterable<string>;
-
-	/** Enable intent tracing schema injection/stripping in the harness. */
-	intentTracing?: boolean;
-	/** Schema description of the injected intent field; `PI_INTENT_DESC` overrides it. Default `concise intent`. */
-	intentDescription?: string;
-	/**
-	 * Strip tool descriptions from provider-bound tool specs (top-level + nested
-	 * schema annotations). Use when the full catalog is rendered into the system
-	 * prompt so descriptions are not duplicated on the wire. Native tool calling only.
-	 */
-	pruneToolDescriptions?: boolean;
-	/** Owned tool-calling dialect. Undefined keeps provider-native tool calling. */
-	dialect?: Dialect;
-	/**
 	 * Per-request owned-dialect resolver, consulted with the model being requested.
 	 * Authoritative when set (like {@link serviceTierResolver}): replaces {@link dialect}.
 	 */
 	dialectResolver?: (model: Model) => Dialect | undefined;
+	/** Whether text the model writes may become a tool call: healed text calls and in-band dialects. On unless `false`; not sound. */
+	textToolCalls?: boolean;
 	/**
 	 * When owned tool calling is active and the model fabricates a tool result
 	 * mid-turn: `true` (default) aborts the provider request immediately; `false`
@@ -311,9 +307,10 @@ export interface AgentOptions {
 	onToolChoiceUnavailable?: () => void;
 
 	/**
-	 * Cursor exec handlers for local tool execution.
+	 * Cursor exec handlers for local tool execution, or a factory resolved on the first
+	 * request dispatched to Cursor (including a mid-session model switch).
 	 */
-	cursorExecHandlers?: CursorExecHandlers;
+	cursorExecHandlers?: CursorExecHandlers | (() => Promise<CursorExecHandlers>);
 	/** Additional tools Cursor executes through its MCP request-context bridge, resolved before each provider call. */
 	getCursorTools?: () => AgentTool[];
 
@@ -369,15 +366,17 @@ export interface AgentOptions {
 	 * {@link AgentLoopConfig.telemetry} for the full surface.
 	 */
 	telemetry?: AgentLoopConfig["telemetry"];
-	/**
-	 * Immutable context mode — stabilizes system prompt + tool spec bytes
-	 * across turns so DeepSeek/Anthropic prefix caches hit at maximum rate.
-	 */
-	appendOnlyContext?: AppendOnlyContextManager;
 }
 
 export interface AgentPromptOptions {
 	toolChoice?: ToolChoice;
+}
+
+/** Controls a continuation without changing the model or the session's configured reasoning level. */
+export interface AgentContinueOptions {
+	queuedOnly?: boolean;
+	/** Apply to the first model dispatch only, and only if it still targets this model. */
+	firstRequestEffort?: { model: Model; effort: Effort };
 }
 
 /** Buffered Cursor exec-channel tool result waiting to be emitted after the assistant message. */
@@ -428,10 +427,13 @@ export class Agent {
 	#queueListeners = new Set<() => void>();
 	#pauseListeners = new Set<(paused: boolean) => void>();
 	#abortController?: AbortController;
-	#convertToLlm: (messages: AgentMessage[]) => Message[] | Promise<Message[]>;
+	/** The running loop's `detachSignal` source; see {@link Agent.abort}. */
+	#detachController?: AbortController;
+	#convertToLlm: AgentLoopConfig["convertToLlm"];
 	#transformContext?: (messages: AgentMessage[], signal?: AbortSignal) => Promise<AgentMessage[]>;
-	#transformProviderContext?: (context: Context, model: Model) => Context | Promise<Context>;
+	#transformProviderContext?: (context: Context, model: Model, signal?: AbortSignal) => Context | Promise<Context>;
 	#sentToolDefinitions = new SentToolDefinitions();
+	#standbyTools: AgentTool[] = [];
 	#steeringQueue: AgentMessage[] = [];
 	#followUpQueue: AgentMessage[] = [];
 	#queuedMessageClaims: Partial<Record<QueuedMessageQueue, QueuedMessageClaim>> = {};
@@ -480,6 +482,7 @@ export class Agent {
 	#maxRetryDelayMs?: number;
 	#getToolContext?: (toolCall?: ToolCallContext) => AgentToolContext | undefined;
 	#cursorExecHandlers?: CursorExecHandlers;
+	#loadCursorExecHandlers?: () => Promise<CursorExecHandlers>;
 	#getCursorTools?: () => AgentTool[];
 	#cursorOnToolResult?: CursorToolResultHandler;
 	#cwd?: string;
@@ -495,15 +498,21 @@ export class Agent {
 	#resolveRunningPrompt?: () => void;
 	#kimiApiFormat?: "openai" | "anthropic";
 	#preferWebsockets?: boolean;
-	#transformToolCallArguments?: (args: Record<string, unknown>, toolName: string) => Record<string, unknown>;
+	#transformToolCallArguments?: AgentToolCallingOptions["transformToolCallArguments"];
+	#prepareToolExecutionArguments?: AgentToolCallingOptions["prepareToolExecutionArguments"];
+	#transformToolResult?: AgentToolCallingOptions["transformToolResult"];
+	#sanitizeToolText?: AgentToolCallingOptions["sanitizeToolText"];
 	#speculativeToolExecution?: SpeculativeToolExecutionConfig;
 	#resolveFallbackTool?: (name: string, advertised: readonly AgentTool<any>[]) => AgentTool<any> | undefined;
 	#suggestFallbackToolNames?: () => Iterable<string>;
 	#intentTracing: boolean;
 	#intentDescription?: string;
 	#pruneToolDescriptions: boolean;
+	#wireTools?: WireTools;
 	#dialect?: Dialect;
 	#dialectResolver?: (model: Model) => Dialect | undefined;
+	/** Whether text the model writes may become a tool call (`StreamOptions.textToolCalls`); applies from the next request. */
+	textToolCalls: boolean;
 	#abortOnFabricatedToolResult?: boolean;
 	#getToolChoice?: () => ToolChoiceDirective | undefined;
 	#onToolChoiceUnavailable?: () => void;
@@ -517,13 +526,22 @@ export class Agent {
 	#onBeforeYield?: () => Promise<void> | void;
 	#onTurnEnd?: (messages: AgentMessage[], signal?: AbortSignal, context?: AgentTurnEndContext) => Promise<void> | void;
 	#onModelCallSystemPrompt?: (systemPrompt: string[]) => void;
+	#onModelCallDispatch?: () => void;
 	#beforeModelCall?: AgentBeforeModelCall;
 	#additionalBeforeModelCalls = new Set<AgentBeforeModelCall>();
 	#asideMessageProvider?: (boundary: AsideBoundary) => AsideMessage[] | Promise<AsideMessage[]>;
 	#telemetry?: AgentLoopConfig["telemetry"];
-	#appendOnlyContext?: AppendOnlyContextManager;
 	#beforeQueuedMessageDequeueHooks = new Set<(signal?: AbortSignal) => Promise<void> | void>();
 	#beforeModelCallHooks = new Set<(signal: AbortSignal | undefined, context: AgentContext) => Promise<void> | void>();
+
+	/**
+	 * Tool calls a dispatched request carried without a result; each encoder
+	 * synthesized a placeholder in the call's slot. A real result arriving later
+	 * is delivered after the history instead ({@link #lateToolResultNotice}).
+	 */
+	#toolCallsSentUnresolved = new Set<string>();
+	/** One notice per late result, so its `message_start` and `message_end` carry the same object. */
+	#lateToolResultNotices = new WeakMap<ToolResultMessage, UserMessage>();
 
 	/** Buffered Cursor tool results with text length at time of call (for correct ordering) */
 	#cursorToolResultBuffer: CursorToolResultEntry[] = [];
@@ -604,7 +622,12 @@ export class Agent {
 		this.#onResponse = opts.onResponse;
 		this.#onSseEvent = opts.onSseEvent;
 		this.#getToolContext = opts.getToolContext;
-		this.#cursorExecHandlers = opts.cursorExecHandlers;
+		if (typeof opts.cursorExecHandlers === "function") {
+			const load = opts.cursorExecHandlers;
+			this.#loadCursorExecHandlers = async () => (this.#cursorExecHandlers ??= await load());
+		} else {
+			this.#cursorExecHandlers = opts.cursorExecHandlers;
+		}
 		this.#getCursorTools = opts.getCursorTools;
 		this.#cursorOnToolResult = opts.cursorOnToolResult;
 		this.#cwd = opts.cwd;
@@ -612,6 +635,9 @@ export class Agent {
 		this.#kimiApiFormat = opts.kimiApiFormat;
 		this.#preferWebsockets = opts.preferWebsockets;
 		this.#transformToolCallArguments = opts.transformToolCallArguments;
+		this.#prepareToolExecutionArguments = opts.prepareToolExecutionArguments;
+		this.#transformToolResult = opts.transformToolResult;
+		this.#sanitizeToolText = opts.sanitizeToolText;
 		this.#speculativeToolExecution = opts.speculativeToolExecution;
 		this.#resolveFallbackTool = opts.resolveFallbackTool;
 		this.#suggestFallbackToolNames = opts.suggestFallbackToolNames;
@@ -620,6 +646,7 @@ export class Agent {
 		this.#pruneToolDescriptions = opts.pruneToolDescriptions === true;
 		this.#dialect = opts.dialect;
 		this.#dialectResolver = opts.dialectResolver;
+		this.textToolCalls = opts.textToolCalls !== false;
 		this.#abortOnFabricatedToolResult = opts.abortOnFabricatedToolResult;
 		this.#getToolChoice = opts.getToolChoice;
 		this.#onToolChoiceUnavailable = opts.onToolChoiceUnavailable;
@@ -630,7 +657,6 @@ export class Agent {
 		this.transformAssistantMessage = opts.transformAssistantMessage;
 		this.transformAssistantMessagePreservesToolCalls = opts.transformAssistantMessagePreservesToolCalls;
 		this.#telemetry = opts.telemetry;
-		this.#appendOnlyContext = opts.appendOnlyContext;
 		this.#transformProviderContext = opts.transformProviderContext;
 	}
 
@@ -669,6 +695,142 @@ export class Agent {
 	 */
 	copySentToolDefinitions(keep?: (name: string) => boolean): SentToolDefinitions {
 		return this.#sentToolDefinitions.copy(keep);
+	}
+
+	/**
+	 * Provider-bound specs of the tools the next request to the active model declares, before the
+	 * provider-context transform: the committed {@link wireTools} when they were normalized for the
+	 * active model, else the live tools. Empty without a model or under an owned dialect.
+	 */
+	normalizedTools(): Tool[] {
+		const model = this.#state.model;
+		if (!model) return [];
+		const wire = this.#wireToolsFor(model);
+		if (wire) return wire.dialect ? [] : [...wire.tools];
+		if (this.#ownedDialect(model)) return [];
+		return normalizeTools(this.#toolsForModel(model), this.#toolOptions()) ?? [];
+	}
+
+	/** The committed tool head requests send, if one is pinned; see {@link commitWireTools}. */
+	get wireTools(): WireTools | undefined {
+		return this.#wireTools;
+	}
+
+	/**
+	 * Pins the live tools, standby tools, dialect and intent mode, normalized for the active model,
+	 * as the tool head every later request to that model sends until the next commit. Live getter
+	 * changes after this call do not reach the wire. Returns the pinned head; undefined without a model.
+	 */
+	commitWireTools(): WireTools | undefined {
+		try {
+			this.#wireTools = this.liveWireTools();
+		} catch (error) {
+			// A tool whose schema cannot be serialized (e.g. cyclic): leave nothing pinned so the
+			// request normalizes live and reports the failure there, as an unpinned agent would.
+			logger.warn("Tool specs could not be pinned", { error: String(error) });
+			this.#wireTools = undefined;
+		}
+		return this.#wireTools;
+	}
+
+	/** The tool head {@link commitWireTools} would pin now, without pinning it. Throws on an unserializable schema. */
+	liveWireTools(): WireTools | undefined {
+		const model = this.#state.model;
+		if (!model) return undefined;
+		const dialect = this.#ownedDialect(model);
+		const options = this.#toolOptions(dialect);
+		return {
+			modelKey: wireModelKey(model),
+			tools: normalizeTools(this.#toolsForModel(model), options) ?? [],
+			standby: normalizeTools(this.#standbyTools, options) ?? [],
+			dialect,
+			intentTracing: this.#intentTracing,
+			pruned: options.pruneDescriptions === true,
+		};
+	}
+
+	/**
+	 * Moves the pinned head to the live roster without re-declaring any tool it already declared:
+	 * tools it pinned (active or standby) keep their pinned specs, new names take fresh specs, and
+	 * withdrawn ones (including those an earlier carry withdrew) stay declared as standby until a
+	 * full commit. For APIs that carry mid-conversation tool changes
+	 * after the cached prefix. Without a head for the current model this is {@link commitWireTools}.
+	 */
+	carryWireTools(): WireTools | undefined {
+		const pinned = this.#wireTools;
+		const model = this.#state.model;
+		if (!model || !pinned || pinned.modelKey !== wireModelKey(model)) return this.commitWireTools();
+		// New names take the pinned head's intent mode and description pruning, so they match what it declares.
+		const options: NormalizeToolsOptions = {
+			...this.#toolOptions(pinned.dialect),
+			injectIntent: pinned.intentTracing,
+			pruneDescriptions: pinned.pruned,
+		};
+		const known = new Map<string, Tool>();
+		for (const tool of pinned.standby) known.set(tool.name, tool);
+		for (const tool of pinned.tools) known.set(tool.name, tool);
+		const keep = (tool: Tool): Tool => known.get(tool.name) ?? tool;
+		let fresh: { tools: Tool[]; standby: Tool[] };
+		try {
+			fresh = {
+				tools: normalizeTools(this.#toolsForModel(model), options) ?? [],
+				standby: normalizeTools(this.#standbyTools, options) ?? [],
+			};
+		} catch {
+			return this.commitWireTools();
+		}
+		const tools = fresh.tools.map(keep);
+		const active = new Set(tools.map(tool => tool.name));
+		const standby = fresh.standby.map(keep);
+		const declared = new Set(standby.map(tool => tool.name));
+		for (const tool of [...pinned.tools, ...pinned.standby]) {
+			if (active.has(tool.name) || declared.has(tool.name)) continue;
+			declared.add(tool.name);
+			standby.push(tool);
+		}
+		this.#wireTools = { ...pinned, tools, standby };
+		return this.#wireTools;
+	}
+
+	/** Restores a tool head committed earlier (another model's, when switching back), or unpins with `undefined`. */
+	setWireTools(wire: WireTools | undefined): void {
+		this.#wireTools = wire;
+	}
+
+	/**
+	 * Pins the live tool head with `owner`'s spec for every tool whose wire schema matches it, so a
+	 * fork's requests open with the owner's cached prefix where the tools allow. Call once the fork's
+	 * tool set is final.
+	 */
+	adoptWireTools(owner: WireTools): void {
+		const own = this.commitWireTools();
+		if (!own || own.modelKey !== owner.modelKey || own.dialect !== owner.dialect) return;
+		const ownerByName = new Map(owner.tools.map(tool => [tool.name, tool]));
+		this.#wireTools = {
+			...own,
+			tools: own.tools.map(tool => {
+				const candidate = ownerByName.get(tool.name);
+				return candidate && sameToolSchemas([tool], [candidate]) ? candidate : tool;
+			}),
+		};
+	}
+
+	/** {@link wireTools} when they were normalized for `model`. */
+	#wireToolsFor(model: Model): WireTools | undefined {
+		const wire = this.#wireTools;
+		return wire && wire.modelKey === wireModelKey(model) ? wire : undefined;
+	}
+
+	#toolOptions(dialect?: Dialect, model: Model | undefined = this.#state.model): NormalizeToolsOptions {
+		return {
+			injectIntent: this.#intentTracing,
+			intentDescription: this.#intentDescription,
+			pruneDescriptions: this.#pruneToolDescriptions && !dialect,
+			supportsVideoRead:
+				model?.compat !== undefined &&
+				"supportsVideoRead" in model.compat &&
+				model.compat.supportsVideoRead === true,
+		};
 	}
 
 	/**
@@ -860,10 +1022,15 @@ export class Agent {
 	 * Context accounting reads this instead of the raw setting.
 	 */
 	prunesToolDescriptions(model: Model | undefined): boolean {
-		return this.#pruneToolDescriptions && model !== undefined && !this.#ownedDialect(model);
+		if (!model) return false;
+		const wire = this.#wireToolsFor(model);
+		if (wire) return wire.pruned;
+		return this.#pruneToolDescriptions && !this.#ownedDialect(model);
 	}
 
 	#ownedDialect(model: Model): Dialect | undefined {
+		// An in-band dialect turns the model's text into calls: only with text tool calls allowed.
+		if (!this.textToolCalls) return undefined;
 		return (
 			(this.#dialectResolver ? this.#dialectResolver(model) : this.#dialect) ??
 			resolveOwnedDialectFromEnv(Bun.env.PI_DIALECT)
@@ -941,64 +1108,91 @@ export class Agent {
 		if (!this.#tokenizer.countsAlike(model, options)) this.#tokenizer = new Tokenizer(model, options);
 	}
 
-	get appendOnlyContext(): AppendOnlyContextManager | undefined {
-		return this.#appendOnlyContext;
-	}
-
-	setAppendOnlyContext(manager?: AppendOnlyContextManager): void {
-		this.#appendOnlyContext = manager;
-	}
-
 	#toolsForModel(model: Model): AgentTool[] {
-		if (model.api !== "cursor-agent" || !this.#getCursorTools) return this.#state.tools;
+		const supportsVideoRead =
+			model.compat !== undefined && "supportsVideoRead" in model.compat && model.compat.supportsVideoRead === true;
+		const baseTools = supportsVideoRead
+			? this.#state.tools
+			: this.#state.tools.filter(tool => tool.native?.type !== "video_read");
+		if (model.api !== "cursor-agent" || !this.#getCursorTools) return baseTools;
 		const cursorTools = this.#getCursorTools();
-		if (cursorTools.length === 0) return this.#state.tools;
+		if (cursorTools.length === 0) return baseTools;
 
-		const names = new Set(this.#state.tools.map(tool => tool.name));
+		const names = new Set(baseTools.map(tool => tool.name));
 		let merged: AgentTool[] | undefined;
 		for (const tool of cursorTools) {
 			if (names.has(tool.name)) continue;
-			merged ??= this.#state.tools.slice();
+			merged ??= baseTools.slice();
 			merged.push(tool);
 			names.add(tool.name);
 		}
-		return merged ?? this.#state.tools;
+		return merged ?? baseTools;
+	}
+
+	/**
+	 * Conversation-level stream options the loop sends on every request: reasoning, sampling, and
+	 * provider state. Side requests replaying this conversation start from these, so they send what the
+	 * loop sends; each caller layers its own routing (session ids, cache key, transport) on top.
+	 */
+	conversationStreamOptions(): SimpleStreamOptions {
+		return {
+			reasoning: this.#state.thinkingLevel,
+			disableReasoning: this.#state.disableReasoning,
+			temperature: this.#temperature,
+			topP: this.#topP,
+			topK: this.#topK,
+			minP: this.#minP,
+			presencePenalty: this.#presencePenalty,
+			repetitionPenalty: this.#repetitionPenalty,
+			hideThinkingSummary: this.#hideThinkingSummary,
+			providerSessionState: this.#providerSessionState,
+			thinkingBudgets: this.#thinkingBudgets,
+			maxRetryDelayMs: this.#maxRetryDelayMs,
+			kimiApiFormat: this.#kimiApiFormat,
+			textToolCalls: this.textToolCalls,
+		};
 	}
 
 	/**
 	 * Assemble the provider Context for a side-channel (no-loop) request, mirroring
 	 * the main loop's prefix (system + normalized tools) so it shares the prompt
-	 * cache. Never touches the append-only log or the tool-choice queue. Owned/
+	 * cache. Never touches the tool-choice queue. Owned/
 	 * in-band dialect sessions stay tools-less (matching their no-native-tools wire
 	 * shape and avoiding tool-markup leakage). `llmMessages` is already converted
 	 * (and, in production, obfuscated) by the caller.
 	 *
 	 * `systemPrompt` defaults to the live agent prompt so the side request hits the
-	 * same cached prefix as the main loop. Callers that must pin a different prompt
-	 * (e.g. handoff generation, which uses the base prompt rather than a per-turn
-	 * `before_agent_start` hook override) pass it explicitly.
+	 * same cached prefix as the main loop. A caller that must pin a different prompt
+	 * passes it explicitly, and gives up that prefix.
 	 */
 	async buildSideRequestContext(
 		llmMessages: Message[],
 		systemPrompt: string[] = this.#state.systemPrompt,
+		signal?: AbortSignal,
 	): Promise<Context> {
 		const model = this.#state.model;
 		if (!model) throw new Error("No active model on agent");
-		const ownedDialect = this.#ownedDialect(model);
 		const messages = normalizeMessagesForProvider(llmMessages, model);
+		// The committed head, like the main loop's next request, so the side request reads its cached prefix.
+		const wire = this.#wireToolsFor(model);
+		const ownedDialect = wire ? wire.dialect : this.#ownedDialect(model);
+		const toolOptions = this.#toolOptions(ownedDialect);
 		const tools = ownedDialect
 			? []
-			: (normalizeTools(this.#toolsForModel(model), {
-					injectIntent: this.#intentTracing,
-					intentDescription: this.#intentDescription,
-					pruneDescriptions: this.#pruneToolDescriptions,
-				}) ?? []);
+			: wire
+				? [...wire.tools]
+				: (normalizeTools(this.#toolsForModel(model), toolOptions) ?? []);
+		const standby = ownedDialect
+			? undefined
+			: wire
+				? [...wire.standby]
+				: normalizeTools(this.#standbyTools, toolOptions);
 		let context: Context = { systemPrompt, messages, tools };
 		// Side requests reuse the main loop's sent definitions without recording their own; attached before the
 		// transform too, so a request-size clamp in it measures them.
-		context = this.#sentToolDefinitions.withInactiveTools(context);
-		if (this.#transformProviderContext) context = await this.#transformProviderContext(context, model);
-		context = this.#sentToolDefinitions.withInactiveTools(context);
+		context = this.#sentToolDefinitions.withInactiveTools(context, standby);
+		if (this.#transformProviderContext) context = await this.#transformProviderContext(context, model, signal);
+		context = this.#sentToolDefinitions.withInactiveTools(context, context.inactiveTools);
 		return context;
 	}
 
@@ -1049,16 +1243,22 @@ export class Agent {
 		for (const hook of this.#beforeQueuedMessageDequeueHooks) await hook(signal);
 	}
 
-	async #dequeueSteeringMessagesAfterHooks(signal: AbortSignal): Promise<AgentMessage[]> {
-		if (signal.aborted || this.#steeringQueue.length === 0) return [];
+	/**
+	 * Run the before-dequeue hooks, then take and prepare `queue`'s next batch. Logs at debug how
+	 * long each took: queued input shows nowhere new until its turn's request opens.
+	 */
+	async #dequeueAfterHooks(queue: QueuedMessageQueue, signal: AbortSignal): Promise<AgentMessage[]> {
+		const pending = queue === "steering" ? this.#steeringQueue : this.#followUpQueue;
+		if (signal.aborted || pending.length === 0) return [];
+		const laps = new Laps();
 		await this.#runBeforeQueuedMessageDequeueHooks(signal);
-		return signal.aborted ? [] : this.#prepareQueuedMessageBatch("steering", signal);
-	}
-
-	async #dequeueFollowUpMessagesAfterHooks(signal: AbortSignal): Promise<AgentMessage[]> {
-		if (signal.aborted || this.#followUpQueue.length === 0) return [];
-		await this.#runBeforeQueuedMessageDequeueHooks(signal);
-		return signal.aborted ? [] : this.#prepareQueuedMessageBatch("followUp", signal);
+		laps.lap("hooksMs");
+		if (signal.aborted) return [];
+		const messages = await this.#prepareQueuedMessageBatch(queue, signal);
+		laps.lap("prepareMs");
+		if (messages.length > 0)
+			logger.debug("Queued messages dequeued", { queue, count: messages.length, ...laps.record() });
+		return messages;
 	}
 
 	async #prepareQueuedMessageBatch(queue: QueuedMessageQueue, signal: AbortSignal): Promise<AgentMessage[]> {
@@ -1201,9 +1401,9 @@ export class Agent {
 			suppress(message, controller);
 			for (const context of additional ?? []) suppress(context, controller);
 		}
-		// Every snapshot counts live-steered messages as pending, so clearing
+		// Every snapshot counts live-steered and delivering messages as pending, so clearing
 		// them is a queue change even when the caller re-queues them right after.
-		const hadLiveSteered = this.#liveSteered.length > 0;
+		const hadUndelivered = this.#liveSteered.length > 0 || this.#queuedMessageDeliveries.size > 0;
 		this.#liveSteered = [];
 		for (const delivery of this.#queuedMessageDeliveries) {
 			const pending = delivery.messages.slice(delivery.next);
@@ -1214,7 +1414,7 @@ export class Agent {
 		if (withdrawn.steering.length > 0 || withdrawn.followUp.length > 0) {
 			this.queuedMessageGate?.release([...withdrawn.steering, ...withdrawn.followUp]);
 		}
-		if (hadLiveSteered) this.#emitQueueChanged();
+		if (hadUndelivered) this.#emitQueueChanged();
 		return withdrawn;
 	}
 
@@ -1254,6 +1454,11 @@ export class Agent {
 		this.#onModelCallSystemPrompt = fn;
 	}
 
+	/** Called right before each model request is handed to the stream function, once nothing can cancel it. */
+	setOnModelCallDispatch(fn: (() => void) | undefined): void {
+		this.#onModelCallDispatch = fn;
+	}
+
 	/**
 	 * Install or replace the host pre-model-call gate; pass `undefined` to
 	 * remove it. Gates are sampled when a run starts: installing the first
@@ -1289,6 +1494,10 @@ export class Agent {
 	}
 
 	emitExternalEvent(event: AgentEvent) {
+		if ((event.type === "message_start" || event.type === "message_end") && event.message.role === "toolResult") {
+			const notice = this.#lateToolResultNotice(event.message);
+			if (notice) event = { ...event, message: notice };
+		}
 		switch (event.type) {
 			case "message_start":
 			case "message_update":
@@ -1314,8 +1523,13 @@ export class Agent {
 		this.#state.systemPrompt = typeof v === "string" ? [v] : v;
 	}
 
-	setModel(model: Model) {
-		// Sessions may start with no model selected (`initialState.model: undefined`).
+	requireModel(): Model {
+		const model = this.#state.model;
+		if (!model) throw new Error("No model configured");
+		return model;
+	}
+
+	setModel(model: Model | undefined) {
 		const resolved = this.#modelResolver && model ? this.#modelResolver(model) : model;
 		this.#state.model = resolved;
 		this.#syncTokenizer(resolved);
@@ -1365,6 +1579,11 @@ export class Agent {
 
 	setTools(t: AgentTool<any>[]) {
 		this.#state.tools = t;
+	}
+
+	/** Set the inactive tools that may become active later ({@link AgentContext.standbyTools}). */
+	setStandbyTools(tools: AgentTool[]) {
+		this.#standbyTools = tools;
 	}
 
 	replaceMessages(ms: AgentMessage[]) {
@@ -1458,6 +1677,8 @@ export class Agent {
 		for (const delivery of this.#queuedMessageDeliveries) {
 			if (delivery.messages[delivery.next] !== m) continue;
 			if (++delivery.next === delivery.messages.length) this.#queuedMessageDeliveries.delete(delivery);
+			// It stops showing as on its way ({@link peekDeliveringMessages}) now that it is recorded.
+			this.#emitQueueChanged();
 			break;
 		}
 	}
@@ -1568,13 +1789,21 @@ export class Agent {
 		return false;
 	}
 
-	/** Dequeued messages not yet in the transcript, e.g. steering a provider
-	 *  took into its in-flight response via live steering. Aborting the run
-	 *  requeues them, so the session's empty-submit interrupt counts them as
-	 *  pending input even though {@link peekSteeringQueue} no longer does. */
+	/** Dequeued messages not yet in the transcript: steering a provider took into its
+	 *  in-flight response via live steering ({@link peekLiveSteeredMessages}), and messages
+	 *  on their way into the next request ({@link peekDeliveringMessages}). Aborting the run
+	 *  requeues them, though {@link peekSteeringQueue} no longer lists them. */
 	peekUndeliveredQueuedMessages(): AgentMessage[] {
-		const messages = this.peekLiveSteeredMessages();
+		return [...this.peekLiveSteeredMessages(), ...this.peekDeliveringMessages()];
+	}
+
+	/** Messages dequeued from `queue` (both queues when omitted) for the next model request that the
+	 *  transcript has not recorded yet, oldest first. Their events only emit once the request opens,
+	 *  so queue displays keep listing them until then. */
+	peekDeliveringMessages(queue?: QueuedMessageQueue): AgentMessage[] {
+		const messages: AgentMessage[] = [];
 		for (const delivery of this.#queuedMessageDeliveries) {
+			if (queue !== undefined && delivery.queue !== queue) continue;
 			for (let i = delivery.next; i < delivery.messages.length; i++) messages.push(delivery.messages[i]);
 		}
 		return messages;
@@ -1685,9 +1914,47 @@ export class Agent {
 
 	clearMessages() {
 		this.#state.messages.length = 0;
+		this.#toolCallsSentUnresolved.clear();
 	}
 
-	abort(reason?: unknown) {
+	/** Records the tool calls a dispatched request sent without a result. */
+	#noteDispatchedContext(context: Context): void {
+		let resolved: Set<string> | undefined;
+		for (const message of context.messages) {
+			if (message.role === "toolResult") (resolved ??= new Set()).add(message.toolCallId);
+		}
+		for (const message of context.messages) {
+			if (message.role !== "assistant") continue;
+			for (const block of message.content) {
+				if (block.type === "toolCall" && !resolved?.has(block.id)) this.#toolCallsSentUnresolved.add(block.id);
+			}
+		}
+	}
+
+	/**
+	 * The message delivering `result` when a request already went out without it.
+	 * Appending the result itself would let the encoder pull it into the call's
+	 * slot, rewriting a message that request sent (mid-history when a user or
+	 * steering message followed the call) and breaking the prompt cache.
+	 */
+	#lateToolResultNotice(result: ToolResultMessage): UserMessage | undefined {
+		if (!this.#toolCallsSentUnresolved.has(result.toolCallId)) return undefined;
+		let notice = this.#lateToolResultNotices.get(result);
+		if (!notice) {
+			notice = createLateToolResultMessage(result);
+			this.#lateToolResultNotices.set(result, notice);
+		}
+		return notice;
+	}
+
+	/**
+	 * Abort the current run. `detachTools` first raises the running tool batch's
+	 * cooperative `steeringSignal` (see {@link AgentLoopConfig.detachSignal}), so
+	 * tools that can move their work into a background job do so instead of being
+	 * killed; they observe it before the abort.
+	 */
+	abort(reason?: unknown, options?: { detachTools?: boolean }) {
+		if (options?.detachTools) this.#detachController?.abort();
 		this.#abortController?.abort(reason);
 	}
 
@@ -1727,6 +1994,7 @@ export class Agent {
 			this.#resolveRunningPrompt = undefined;
 		}
 		this.#state.messages.length = 0;
+		this.#toolCallsSentUnresolved.clear();
 		this.#state.isStreaming = false;
 		this.#state.streamMessage = null;
 		this.#state.pendingToolCalls.clear();
@@ -1747,8 +2015,7 @@ export class Agent {
 			throw new AgentBusyError();
 		}
 
-		const model = this.#state.model;
-		if (!model) throw new Error("No model configured");
+		const model = this.requireModel();
 
 		let msgs: AgentMessage[];
 		let promptOptions: AgentPromptOptions | undefined;
@@ -1783,9 +2050,6 @@ export class Agent {
 		await this.#inLogContext(() => this.#runLoop(msgs, promptOptions));
 	}
 
-	/**
-	 * Continue from current context (used for retries and resuming queued messages).
-	 */
 	#continuationDequeueSignal(signal?: AbortSignal): AbortSignal | undefined {
 		const signals: AbortSignal[] = [];
 		if (this.#abortController) signals.push(this.#abortController.signal);
@@ -1804,15 +2068,20 @@ export class Agent {
 		return signals.length === 1 ? signals[0] : AbortSignal.any(signals);
 	}
 
-	continue(signal?: AbortSignal): Promise<void> {
+	/**
+	 * Retry the current context or start a turn with queued input. Set `queuedOnly`
+	 * to drain the queue without making a model call on its own when nothing is delivered.
+	 */
+	continue(signal?: AbortSignal, options?: AgentContinueOptions): Promise<void> {
 		// Queued-message hooks run before the loop and are this agent's work too.
-		return this.#inLogContext(() => this.#continue(signal));
+		return this.#inLogContext(() => this.#continue(signal, options));
 	}
 
-	async #continue(signal?: AbortSignal) {
+	async #continue(signal?: AbortSignal, options?: AgentContinueOptions) {
 		if (this.#state.isStreaming) {
 			throw new AgentBusyError();
 		}
+		if (options?.queuedOnly && !this.hasQueuedMessages()) return;
 
 		const { promise, resolve } = Promise.withResolvers<void>();
 		this.#runningPrompt = promise;
@@ -1831,41 +2100,34 @@ export class Agent {
 			// model sees. A queued steer/follow-up is delivered as if they were absent; with nothing queued,
 			// continue from them as before and leave the tail to the caller's recovery.
 			const tail = lastContextMessage(messages);
-			if (!tail || tail.role === "assistant") {
-				// A tail with unpaired runnable tool calls resumes by re-executing
-				// them (see `unpairedToolCallTail` in agent-loop). This must win over
-				// queued-message delivery: injecting a message between the tool_use
-				// blocks and their results would break the provider's pairing
-				// invariant. Queued messages drain inside the resumed loop instead.
-				if (tail && unpairedToolCallTail([tail])) {
+			if (options?.queuedOnly || !tail || tail.role === "assistant") {
+				// Unanswered tool calls must run before queued messages to preserve tool/result pairing.
+				if (tail?.role === "assistant" && unpairedToolCallTail([tail])) {
 					await this.#runLoop(undefined, undefined, signal, true);
 					return;
 				}
-				// An empty transcript has nothing to resume, but a queued steer/follow-up
-				// must still be delivered as the opening turn. Throwing here leaves the
-				// message undeliverable, and idle-drain callers
-				// (AgentSession#scheduleQueuedMessageDrain) re-arm continue() on every
-				// microtask because hasQueuedMessages() never clears, spinning an unbounded
-				// allocation loop until OOM (issue #6344).
-				const queuedSteering = await this.#dequeueSteeringMessagesAfterHooks(dequeueSignal);
+				// Start with queued input, not an extra model call on the existing context.
+				const queuedSteering = await this.#dequeueAfterHooks("steering", dequeueSignal);
 				if (this.#abortController !== continuationAbortController) return;
 				if (queuedSteering.length > 0) {
 					await this.#runLoop(queuedSteering, { skipInitialSteeringPoll: true }, signal, true);
 					return;
 				}
 
-				const queuedFollowUp = await this.#dequeueFollowUpMessagesAfterHooks(dequeueSignal);
+				const queuedFollowUp = await this.#dequeueAfterHooks("followUp", dequeueSignal);
 				if (this.#abortController !== continuationAbortController) return;
 				if (queuedFollowUp.length > 0) {
 					await this.#runLoop(queuedFollowUp, undefined, signal, true);
 					return;
 				}
 
+				// A dequeue hook may withdraw the queued input while the drain starts.
+				if (options?.queuedOnly) return;
 				if (!literalTail) throw new Error("No messages to continue from");
 				if (literalTail === tail) throw new Error("Cannot continue from message role: assistant");
 			}
 
-			await this.#runLoop(undefined, undefined, signal, true);
+			await this.#runLoop(undefined, options, signal, true);
 		} finally {
 			this.#restoreUndeliveredQueuedMessages(continuationAbortController);
 			resolve();
@@ -1894,12 +2156,11 @@ export class Agent {
 	 */
 	async #runLoop(
 		messages?: AgentMessage[],
-		options?: AgentPromptOptions & { skipInitialSteeringPoll?: boolean },
+		options?: AgentPromptOptions & AgentContinueOptions & { skipInitialSteeringPoll?: boolean },
 		continuationSignal?: AbortSignal,
 		runStateClaimed = false,
 	) {
-		const model = this.#state.model;
-		if (!model) throw new Error("No model configured");
+		const model = this.requireModel();
 
 		let skipInitialSteeringPoll = options?.skipInitialSteeringPoll === true;
 		if (!runStateClaimed) {
@@ -1914,6 +2175,8 @@ export class Agent {
 		const loopSignal = continuationSignal
 			? AbortSignal.any([loopAbortController.signal, continuationSignal])
 			: loopAbortController.signal;
+		const detachController = new AbortController();
+		this.#detachController = detachController;
 		this.#state.isStreaming = true;
 		this.#state.streamMessage = null;
 		this.#state.error = undefined;
@@ -1928,6 +2191,7 @@ export class Agent {
 			systemPrompt: this.#state.systemPrompt,
 			messages: this.#state.messages.slice(),
 			tools: this.#state.tools,
+			standbyTools: this.#standbyTools,
 		};
 
 		// Installed unconditionally. Both `cursorExecHandlers` and
@@ -1976,14 +2240,20 @@ export class Agent {
 			const transform = this.#cursorOnToolResult;
 			if (transform) {
 				const pending = (async () => {
+					let updated = message;
 					try {
-						const updated = await transform(message);
-						if (updated) entry.toolResult = updated;
+						updated = (await transform(message)) ?? message;
 					} catch (error) {
+						const text = error instanceof Error ? error.message : String(error);
 						logger.warn("agent: cursor tool result transform failed", {
-							error: error instanceof Error ? error.message : String(error),
+							error: this.#sanitizeToolText?.(text) ?? text,
 						});
 					}
+					entry.toolResult = transformToolResultMessage(
+						updated,
+						this.#transformToolResult,
+						this.#sanitizeToolText,
+					);
 				})();
 				entry.pending = pending;
 				await pending;
@@ -2018,28 +2288,29 @@ export class Agent {
 			return refreshToolChoiceForActiveTools(options?.toolChoice, this.#state.tools);
 		};
 
+		let requestModel: Model | undefined;
+		// The wire head taken with the system prompt and executable roster before each model call, so a
+		// roster change during the request's awaited preparation cannot pair a new declaration with them.
+		let requestWire: { wire: WireTools | undefined } | undefined;
+		let firstRequestEffort = options?.firstRequestEffort;
+		const retryTail = firstRequestEffort ? lastContextMessage(this.#state.messages) : undefined;
+		const agent = this;
 		const config: AgentLoopConfig = {
+			...this.conversationStreamOptions(),
 			model,
 			reasoning,
-			disableReasoning: this.#state.disableReasoning,
-			temperature: this.#temperature,
-			topP: this.#topP,
-			topK: this.#topK,
-			minP: this.#minP,
-			presencePenalty: this.#presencePenalty,
-			repetitionPenalty: this.#repetitionPenalty,
 			serviceTier: this.#serviceTier,
-			hideThinkingSummary: this.#hideThinkingSummary,
 			interruptMode: this.#interruptMode,
+			detachSignal: detachController.signal,
 			sessionId: this.#sessionId,
 			deadline: this.#deadline,
-			promptCacheKey: this.#promptCacheKey,
+			// Read at each model call: a host that commits a model switch in a before-model-call hook
+			// drops a key the switched request no longer shares before that request goes out.
+			get promptCacheKey() {
+				return agent.#promptCacheKey;
+			},
 			metadata: this.#metadataResolver ? undefined : this.#metadata,
 			metadataResolver: this.#metadataResolver,
-			providerSessionState: this.#providerSessionState,
-			thinkingBudgets: this.#thinkingBudgets,
-			maxRetryDelayMs: this.#maxRetryDelayMs,
-			kimiApiFormat: this.#kimiApiFormat,
 			preferWebsockets: this.#preferWebsockets,
 			convertToLlm: this.#convertToLlm,
 			transformProviderContext: this.#transformProviderContext,
@@ -2057,7 +2328,10 @@ export class Agent {
 				}
 				context.systemPrompt = this.#state.systemPrompt;
 				this.#onModelCallSystemPrompt?.(context.systemPrompt);
-				context.tools = this.#toolsForModel(this.#state.model ?? model);
+				const syncModel = this.#state.model ?? model;
+				context.tools = this.#toolsForModel(syncModel);
+				context.standbyTools = this.#standbyTools;
+				requestWire = { wire: this.#wireToolsFor(syncModel) };
 			},
 			beforeModelCall:
 				this.#beforeModelCall || this.#additionalBeforeModelCalls.size > 0
@@ -2072,29 +2346,48 @@ export class Agent {
 						}
 					: undefined,
 			cursorExecHandlers: this.#cursorExecHandlers,
+			loadCursorExecHandlers: this.#loadCursorExecHandlers,
 			cursorOnToolResult,
 			cwd: this.#cwd,
 			getCwd: this.#cwdResolver,
 			transformToolCallArguments: this.#transformToolCallArguments,
+			prepareToolExecutionArguments: this.#prepareToolExecutionArguments,
+			transformToolResult: this.#transformToolResult,
+			sanitizeToolText: this.#sanitizeToolText,
 			speculativeToolExecution: this.#speculativeToolExecution,
 			resolveFallbackTool: this.#resolveFallbackTool,
 			suggestFallbackToolNames: this.#suggestFallbackToolNames,
-			intentTracing: this.#intentTracing,
+			// The executor strips a harness `i` whether the pinned head declared it or live tracing is on:
+			// a model can send it either way, and it is never a tool argument unless a schema owns it.
+			intentTracing: this.#wireTools?.intentTracing === true || this.#intentTracing,
 			intentDescription: this.#intentDescription,
 			pruneToolDescriptions: this.#pruneToolDescriptions,
+			getPruneToolDescriptions: () => this.#pruneToolDescriptions,
+			onModelCallDispatch: context => {
+				this.#noteDispatchedContext(context);
+				this.#onModelCallDispatch?.();
+			},
+			getWireTools: requested => {
+				if (!requestWire) return this.#wireToolsFor(requested);
+				const wire = requestWire.wire;
+				return wire && wire.modelKey === wireModelKey(requested) ? wire : undefined;
+			},
 			dialect: this.#dialect,
 			getDialect: this.#dialectResolver,
+			textToolCalls: this.textToolCalls,
 			abortOnFabricatedToolResult: this.#abortOnFabricatedToolResult,
-			appendOnlyContext: this.#appendOnlyContext,
 			beforeToolCall: this.beforeToolCall ? (ctx, signal) => this.beforeToolCall?.(ctx, signal) : undefined,
 			afterToolCall: this.afterToolCall ? (ctx, signal) => this.afterToolCall?.(ctx, signal) : undefined,
 			transformAssistantMessage: this.transformAssistantMessage
-				? (message, signal) => this.transformAssistantMessage?.(message, signal)
+				? (message, signal, request) => this.transformAssistantMessage?.(message, signal, request)
 				: undefined,
 			transformAssistantMessagePreservesToolCalls: this.transformAssistantMessagePreservesToolCalls,
 			onAssistantMessageEvent: this.#onAssistantMessageEvent,
 			onHarmonyLeak: this.#onHarmonyLeak,
 			onTurnEnd: (messages, signal, context) => this.#onTurnEnd?.(messages, signal, context),
+			onTurnEndEmitted: () => {
+				requestModel = undefined;
+			},
 			onPauseChange: paused => {
 				if (this.#isPaused === paused) return;
 				this.#isPaused = paused;
@@ -2105,8 +2398,20 @@ export class Agent {
 			onToolChoiceRejected: () => {
 				if (claimedToolChoice !== undefined) this.#deferredToolChoice = claimedToolChoice;
 			},
-			getModel: () => this.#state.model ?? model,
-			getReasoning: () => this.#state.thinkingLevel,
+			getModel: () => {
+				requestModel = this.#state.model ?? model;
+				return requestModel;
+			},
+			getReasoning: () => {
+				const override = firstRequestEffort;
+				firstRequestEffort = undefined;
+				return override &&
+					override.model === requestModel &&
+					!this.#state.disableReasoning &&
+					lastContextMessage(this.#state.messages) === retryTail
+					? override.effort
+					: this.#state.thinkingLevel;
+			},
 			getDisableReasoning: () => this.#state.disableReasoning,
 			getServiceTier: this.#serviceTierResolver,
 			getSteeringMessages: async signal => {
@@ -2114,7 +2419,7 @@ export class Agent {
 					skipInitialSteeringPoll = false;
 					return [];
 				}
-				return this.#dequeueSteeringMessagesAfterHooks(signal ?? loopSignal);
+				return this.#dequeueAfterHooks("steering", signal ?? loopSignal);
 			},
 			isUndeliveredQueuedMessage: message => this.#isUndeliveredQueuedMessage(message),
 			hasSteeringMessages: () =>
@@ -2129,7 +2434,7 @@ export class Agent {
 			hasIrcInterrupts: this.hasIrcInterrupts,
 			hasBackgroundCompletions: this.hasBackgroundCompletions,
 			hasQueuedAsides: this.hasQueuedAsides,
-			getFollowUpMessages: signal => this.#dequeueFollowUpMessagesAfterHooks(signal ?? loopSignal),
+			getFollowUpMessages: signal => this.#dequeueAfterHooks("followUp", signal ?? loopSignal),
 			getAsideMessages: async boundary => (await this.#asideMessageProvider?.(boundary)) ?? [],
 			onBeforeYield: () => this.#onBeforeYield?.(),
 			onDetachedToolUpdate: event => this.emitExternalEvent(event),
@@ -2157,6 +2462,13 @@ export class Agent {
 				if (event.type === "agent_end") {
 					const messages = event.messages.filter(m => this.#withdrawnMessages.get(m) !== loopAbortController);
 					if (messages.length < event.messages.length) event = { ...event, messages };
+				}
+				if (
+					(event.type === "message_start" || event.type === "message_end") &&
+					event.message.role === "toolResult"
+				) {
+					const notice = this.#lateToolResultNotice(event.message);
+					if (notice) event = { ...event, message: notice };
 				}
 				if (event.type === "turn_start") turnOpen = true;
 				if (event.type === "turn_end") turnOpen = false;
@@ -2196,8 +2508,8 @@ export class Agent {
 						break;
 
 					case "turn_end":
-						if (event.message.role === "assistant" && (event.message as any).errorMessage) {
-							this.#state.error = (event.message as any).errorMessage;
+						if (event.message.role === "assistant" && event.message.errorMessage) {
+							this.#state.error = event.message.errorMessage;
 						}
 						break;
 
@@ -2230,11 +2542,28 @@ export class Agent {
 		} catch (err) {
 			if (this.#abortController !== loopAbortController) return;
 			const stoppedForAbort = loopSignal.aborted;
-			const errorMessage = stoppedForAbort
+			const rawErrorMessage = stoppedForAbort
 				? abortReasonText(loopSignal)
 				: err instanceof Error
 					? err.message
 					: String(err);
+			const errorMessage = this.#sanitizeToolText?.(rawErrorMessage) ?? rawErrorMessage;
+			const errorModel = requestModel ?? this.#state.model ?? model;
+			const errorStatus = stoppedForAbort ? undefined : AIError.status(err);
+			const errorId = stoppedForAbort
+				? rawErrorMessage === "Request was aborted"
+					? AIError.create(AIError.Flag.Abort)
+					: AIError.classify(loopSignal.reason) || undefined
+				: AIError.classify(err, errorModel.api) || undefined;
+			const errorFromAgentLoop = (!stoppedForAbort && err instanceof AgentLoopError) || undefined;
+			// A throw nothing marks as a provider failure is the harness's own (a bug, a hook, a gate),
+			// and its message alone does not locate it: the log keeps the stack.
+			const errorInternal =
+				(!stoppedForAbort && !errorFromAgentLoop && errorStatus === undefined && errorId === undefined) ||
+				undefined;
+			if (errorInternal) {
+				logger.warn("Agent run threw", { provider: errorModel.provider, model: errorModel.id, error: err });
+			}
 			const shouldEmitVisibleError = !stoppedForAbort;
 			const assistantPartial = partial?.role === "assistant" ? partial : undefined;
 			const hadAssistantStart = assistantPartial !== undefined;
@@ -2262,13 +2591,17 @@ export class Agent {
 							),
 							stopReason: "error",
 							errorMessage,
+							errorStatus,
+							errorId,
+							errorFromAgentLoop,
+							errorInternal,
 						}
 					: {
 							role: "assistant",
 							content: [{ type: "text", text: "" }],
-							api: model.api,
-							provider: model.provider,
-							model: model.id,
+							api: errorModel.api,
+							provider: errorModel.provider,
+							model: errorModel.id,
 							usage: {
 								input: 0,
 								output: 0,
@@ -2279,6 +2612,10 @@ export class Agent {
 							},
 							stopReason: stoppedForAbort ? "aborted" : "error",
 							errorMessage,
+							errorStatus,
+							errorId,
+							errorFromAgentLoop,
+							errorInternal,
 							timestamp: Date.now(),
 						};
 
@@ -2287,14 +2624,7 @@ export class Agent {
 					this.#emit({ type: "turn_start" });
 					turnOpen = true;
 				}
-				if (!hadAssistantStart) {
-					this.#state.streamMessage = errorMsg;
-					this.#emit({ type: "message_start", message: errorMsg });
-				}
-				this.#state.streamMessage = null;
-				this.appendMessage(errorMsg);
-				this.#state.error = errorMessage;
-				this.#emit({ type: "message_end", message: errorMsg });
+				this.#publishRunErrorMessage(errorMsg, errorMessage, hadAssistantStart);
 				const toolResults: ToolResultMessage[] = [];
 				this.#cursorToolResultBuffer = [];
 				const bufferedCursorToolCallIds = new Set(bufferedCursorResults.map(({ toolCallId }) => toolCallId));
@@ -2307,7 +2637,10 @@ export class Agent {
 				for (const block of errorMsg.content) {
 					if (block.type !== "toolCall") continue;
 					if (bufferedCursorToolCallIds.has(block.id)) continue;
-					const toolResult = createSyntheticToolResultMessage(block, "error", errorMessage);
+					const toolResult = transformToolResultMessage(
+						createSyntheticToolResultMessage(block, "error", errorMessage),
+						this.#transformToolResult,
+					);
 					this.#emit({
 						type: "tool_execution_start",
 						toolCallId: block.id,
@@ -2339,14 +2672,7 @@ export class Agent {
 				// Publish the boundary just like a streaming abort so subscribers can
 				// persist it and recover the interrupted turn after a reload.
 				if (!turnOpen) this.#emit({ type: "turn_start" });
-				if (!hadAssistantStart) {
-					this.#state.streamMessage = errorMsg;
-					this.#emit({ type: "message_start", message: errorMsg });
-				}
-				this.#state.streamMessage = null;
-				this.appendMessage(errorMsg);
-				this.#state.error = errorMessage;
-				this.#emit({ type: "message_end", message: errorMsg });
+				this.#publishRunErrorMessage(errorMsg, errorMessage, hadAssistantStart);
 				this.#emit({ type: "turn_end", message: errorMsg, toolResults: [] });
 				this.#emit({ type: "agent_end", messages: [errorMsg] });
 			}
@@ -2354,6 +2680,7 @@ export class Agent {
 			this.#isPaused = false;
 			this.#restoreUndeliveredQueuedMessages(loopAbortController);
 			resolveRun?.();
+			if (this.#detachController === detachController) this.#detachController = undefined;
 			if (this.#abortController === loopAbortController) {
 				this.#state.isStreaming = false;
 				this.#state.streamMessage = null;
@@ -2365,21 +2692,27 @@ export class Agent {
 		}
 	}
 
+	/** Publish a run's terminal error message: open it unless streaming already did, then append and close it. */
+	#publishRunErrorMessage(errorMsg: AssistantMessage, errorMessage: string, hadAssistantStart: boolean): void {
+		if (!hadAssistantStart) {
+			this.#state.streamMessage = errorMsg;
+			this.#emit({ type: "message_start", message: errorMsg });
+		}
+		this.#state.streamMessage = null;
+		this.appendMessage(errorMsg);
+		this.#state.error = errorMessage;
+		this.#emit({ type: "message_end", message: errorMsg });
+	}
+
 	#emit(e: AgentEvent) {
 		for (const listener of this.#listeners) {
 			try {
 				const result = listener(e) as unknown;
 				if (isPromise(result)) {
-					result.catch(err => {
-						logger.warn("Agent listener rejected", {
-							error: err instanceof Error ? err.message : String(err),
-						});
-					});
+					result.catch(error => logger.warn("Agent listener rejected", { event: e.type, error }));
 				}
-			} catch (err) {
-				logger.warn("Agent listener threw", {
-					error: err instanceof Error ? err.message : String(err),
-				});
+			} catch (error) {
+				logger.warn("Agent listener threw", { event: e.type, error });
 			}
 		}
 	}

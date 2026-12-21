@@ -1,7 +1,7 @@
 /**
  * Lossless compaction of data dumps: JSON (including pretty JSON cut mid-value) and Python reprs as `key: value`
- * lines and `(N rows) a|b|c` tables, CSV quotes stripped, fixed-width padding collapsed. Every transform applies only
- * where it makes the text shorter.
+ * lines and `(N rows) a|b|c` tables, CSV quotes stripped, fixed-width columns as `|`-delimited cells when the columns
+ * line up (their padding collapsed otherwise). Every transform applies only where it makes the text shorter.
  */
 
 /** A number whose source spelling `JSON.stringify` would not preserve (`9007199254740993`, `1.0`), kept as-is. */
@@ -97,24 +97,38 @@ function render(v: Json, indent: string): string[] {
 	return out.length ? out : [`${indent}{}`];
 }
 
-/** Index just past the bracket closing the one at `start`, string-aware; -1 if unbalanced. */
-function matchBracket(text: string, start: number): number {
-	let depth = 0;
-	let quote = "";
-	for (let i = start; i < text.length; i++) {
-		const c = text[i];
-		if (quote) {
-			if (c === "\\") i++;
-			else if (c === quote) quote = "";
-			continue;
-		}
-		if (c === '"') quote = c;
-		else if (c === "{" || c === "[") depth++;
-		else if (c === "}" || c === "]") {
-			depth--;
-			if (depth === 0) return i + 1;
-		}
+/** ASCII that strict JSON allows outside strings: whitespace, punctuation, number chars, letters of true/false/null. */
+const JSON_BARE = new Uint8Array(128);
+for (const c of ' \t\n\r{}[]:,"0123456789+-.eEtrufalsn') JSON_BARE[c.charCodeAt(0)] = 1;
+
+/**
+ * Index just past the strict-JSON array/object opening at `start`, or -1 when the text there can't be one: unbalanced
+ * or mismatched brackets, a bare non-JSON character, a raw control character in a string. Any end it returns is the
+ * matching bracket's. A scan settles every bracket it opens on the way into `ends`, so nested blocks are never rescanned.
+ */
+function jsonEnd(text: string, start: number, ends: Map<number, number>): number {
+	const known = ends.get(start);
+	if (known !== undefined) return known;
+	const stack: number[] = [];
+	scan: for (let i = start; i < text.length; i++) {
+		const c = text.charCodeAt(i);
+		if (c === 0x22) {
+			for (i++; ; i++) {
+				if (i >= text.length) break scan;
+				const s = text.charCodeAt(i);
+				if (s === 0x22) break;
+				if (s < 0x20) break scan;
+				if (s === 0x5c) i++;
+			}
+		} else if (c === 0x7b || c === 0x5b) stack.push(i);
+		else if (c === 0x7d || c === 0x5d) {
+			// `{` + 2 is `}`, `[` + 2 is `]`.
+			if (text.charCodeAt(stack[stack.length - 1]) + 2 !== c) break;
+			ends.set(stack.pop()!, i + 1);
+			if (stack.length === 0) return i + 1;
+		} else if (c >= 128 || !JSON_BARE[c]) break;
 	}
+	for (const open of stack) ends.set(open, -1);
 	return -1;
 }
 
@@ -187,6 +201,7 @@ export function densify(text: string, strict: boolean): { text: string; blocks: 
 	const out: string[] = [];
 	let blocks = 0;
 	const starts: number[] = [];
+	const ends = new Map<number, number>();
 	let off = 0;
 	for (const line of lines) {
 		starts.push(off);
@@ -197,7 +212,7 @@ export function densify(text: string, strict: boolean): { text: string; blocks: 
 		const trimmed = line.trimEnd();
 		if (trimmed.endsWith("{") || trimmed.endsWith("[")) {
 			const open = starts[i] + trimmed.length - 1;
-			const end = matchBracket(text, open);
+			const end = jsonEnd(text, open, ends);
 			if (end > 0 && end - open > 300) {
 				const src = text.slice(open, end);
 				const value = tryParse(src, false);
@@ -366,6 +381,78 @@ function alignedBlock(lines: readonly string[]): LineBlock | undefined {
 	return run;
 }
 
+/** Printable ASCII: one character per display column, so string indices are columns. */
+const ASCII_LINE = /^[\x20-\x7e]*$/;
+
+/** `[start, end)` columns of `line`'s non-space runs. */
+function tokenRuns(line: string): [number, number][] {
+	const runs: [number, number][] = [];
+	for (let i = 0; i < line.length; i++) {
+		if (line[i] === " ") continue;
+		const start = i;
+		while (i < line.length && line[i] !== " ") i++;
+		runs.push([start, i]);
+	}
+	return runs;
+}
+
+/**
+ * The rows of a printable-ASCII fixed-width block as `|`-delimited cells, or undefined when its columns cannot be told
+ * apart without moving a value out of its column (or it holds other characters, whose display width varies). A boundary
+ * is a run of 2+ columns blank on every row, so each row gets one separator per boundary and an empty cell stays in its
+ * column (`02||bb|cc`); padding blank on every row before the first value is every row's empty first cell
+ * (`|aa|bb|cc`). A row's first value may start inside its cell, but only when it is left-aligned there or right-aligned
+ * against the cell's edge; every later value must start at a cell edge, and one row must fill every cell but a leading
+ * empty one: a row that overflows its column, or padding that only some rows share, would otherwise put values in the
+ * wrong cells.
+ */
+function alignedCells(block: readonly string[]): string[] | undefined {
+	let width = 0;
+	for (const line of block) {
+		if (!ASCII_LINE.test(line)) return undefined;
+		width = Math.max(width, line.length);
+	}
+	const blank = new Uint8Array(width).fill(1);
+	for (const line of block) for (let i = 0; i < line.length; i++) if (line[i] !== " ") blank[i] = 0;
+	const boundaries: [number, number][] = [];
+	for (let c = 0; c < width; c++) {
+		if (!blank[c]) continue;
+		const start = c;
+		while (c < width && blank[c]) c++;
+		if (c < width && c - start >= 2) boundaries.push([start, c]);
+	}
+	if (!boundaries.length) return undefined;
+	// Leading padding is every row's empty first cell, so no row can have a value in that cell.
+	const leading = boundaries[0][0] === 0;
+	const edges = new Set(boundaries.map(([, end]) => end));
+	const cellStarts = [0, ...boundaries.map(([, end]) => end)];
+	const cellEnds = boundaries.map(([start]) => start);
+	let fullest = 0;
+	for (let i = 0; i < block.length; i++) {
+		const runs = tokenRuns(block[i]);
+		for (let k = 1; k < runs.length; k++) if (!edges.has(runs[k][0])) return undefined;
+		if (runs.length) {
+			// The first value has no separator before it: anchor it to its cell's left or right edge, so padding that
+			// puts it in a later cell (`aa|bb|cc`, an empty first cell) cannot be read as the first cell's own value.
+			const [start, end] = runs[0];
+			let cell = cellStarts.length - 1;
+			while (cell > 0 && cellStarts[cell] > start) cell--;
+			if (start !== cellStarts[cell] && end !== cellEnds[cell]) return undefined;
+		}
+		fullest = Math.max(fullest, runs.length);
+	}
+	if (fullest !== boundaries.length + (leading ? 0 : 1)) return undefined;
+	return block.map(line => {
+		let row = "";
+		let from = 0;
+		for (const [start, end] of boundaries) {
+			row += `${line.slice(from, start).trim()}|`;
+			from = end;
+		}
+		return row + line.slice(from).trim();
+	});
+}
+
 /** numpy array body: ≥ 5 lines of only digits, brackets, dots and padding. */
 function numarrayBlock(lines: readonly string[]): LineBlock | undefined {
 	const run = longestRun(
@@ -385,7 +472,8 @@ const csvFields = (line: string, delim: string) =>
 
 /**
  * The lossless view of an output: truncated JSON salvaged, JSON/reprs densified, CSV quotes stripped, fixed-width
- * padding to `|` (when it saves ≥ 20% of the block and > 100 chars), numeric-array padding to one space (> 100 chars).
+ * columns to `|`-delimited cells when they line up (their padding collapsed otherwise; when it saves ≥ 20% of the block
+ * and > 100 chars), numeric-array padding to one space (> 100 chars).
  */
 export function losslessView(output: string): string {
 	const lines = densify(salvageTruncated(output), false).text.split("\n");
@@ -400,10 +488,10 @@ export function losslessView(output: string): string {
 	const aligned = alignedBlock(lines);
 	if (aligned && (!csv || aligned.start >= csv.end || csv.start >= aligned.end)) {
 		const block = lines.slice(aligned.start, aligned.end);
-		const collapsed = block.map(l => l.trimEnd().replace(/ {2,}/g, "|"));
+		const compacted = alignedCells(block) ?? block.map(l => l.trimEnd().replace(/ {2,}/g, "|"));
 		const before = block.join("\n").length;
-		const saved = before - collapsed.join("\n").length;
-		if (saved >= 0.2 * before && saved > 100) collapsed.forEach((l, k) => (lines[aligned.start + k] = l));
+		const saved = before - compacted.join("\n").length;
+		if (saved >= 0.2 * before && saved > 100) compacted.forEach((l, k) => (lines[aligned.start + k] = l));
 	}
 	const num = numarrayBlock(lines);
 	if (num) {
