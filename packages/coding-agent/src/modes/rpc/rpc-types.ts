@@ -385,7 +385,18 @@ export interface RpcDictationEndFrame {
 	error?: string;
 }
 
-export type RpcDictationFrame = RpcDictationStateFrame | RpcDictationTranscriptFrame | RpcDictationEndFrame;
+/** Microphone loudness (RMS, 0–1) while recording, at most every 100 ms; never sent after recording ends. */
+export interface RpcDictationLevelsFrame {
+	type: "dictation_levels";
+	captureId: string;
+	level: number;
+}
+
+export type RpcDictationFrame =
+	| RpcDictationStateFrame
+	| RpcDictationTranscriptFrame
+	| RpcDictationLevelsFrame
+	| RpcDictationEndFrame;
 
 /** `open_session` result: `resumed` is false when a fresh session was started in the directory. */
 export interface RpcOpenSessionResult {

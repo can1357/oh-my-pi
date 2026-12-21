@@ -100,7 +100,7 @@ Clients MUST keep reading stdout, including after closing stdin. Normal EOF and 
 13.   Builtin slash-command side channels (`command_output`, `session_info_update`, `config_update`)
 14.   Transport overflow notifications (`rpc_frame_error`), when an event cannot fit within the transport limits
 15.   Live voice frames (`live_phase`, `live_levels`, `live_transcript`, `live_end`); see [Live Voice Sub-Protocol](#live-voice-sub-protocol)
-16.   Draft-only dictation frames (`dictation_state`, `dictation_transcript`, `dictation_end`); see [Dictation Sub-Protocol](#dictation-sub-protocol)
+16.   Draft-only dictation frames (`dictation_state`, `dictation_transcript`, `dictation_levels`, `dictation_end`); see [Dictation Sub-Protocol](#dictation-sub-protocol)
 
 Protocol v2 may wrap oversized logical frames from these categories in `rpc_chunk` frames.
 
@@ -1708,6 +1708,7 @@ These unsolicited frames bypass `set_event_filter`:
 
 - `{ type: "dictation_state", captureId, state: "starting" | "recording" | "transcribing" }`
 - `{ type: "dictation_transcript", captureId, text }` — full accumulated preview; replace the prior preview for this capture rather than appending it.
+- `{ type: "dictation_levels", captureId, level: number }` — microphone RMS in `[0, 1]` while the capture is `recording`, at most one frame per 100 ms. Intermediate values are dropped. A value still pending when recording ends is dropped, so no level follows `transcribing` or `dictation_end`.
 - `{ type: "dictation_end", captureId, text, error? }` — exactly one terminal frame for a started capture, with its accumulated result and an optional error. The stop result and terminal frame describe the same text; insert it only once into the draft that initiated the capture.
 
 Session changes stop and flush dictation before changing sessions, including
