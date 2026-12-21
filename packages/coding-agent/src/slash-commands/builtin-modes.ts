@@ -353,6 +353,7 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 		description: "Toggle plan mode (agent plans before executing)",
 		inlineHint: "[prompt]",
 		acpInputHint: "[on|off|prompt]",
+		hostFeature: "plan",
 		allowArgs: true,
 		getTuiAutocompleteDescription: runtime => {
 			if (!cfgPlanEnabled.get(runtime.ctx.settings)) return "Plan: disabled in settings";
@@ -470,7 +471,11 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 		get description() {
 			return `Toggle loop mode. While enabled, the next prompt you send re-submits after every yield. Bound it with a count/duration, or gate it with \`--until '<cmd>'\` / \`--while '<cmd>'\` — the command's exit status decides whether the next iteration runs. ${formatKeyHint("escape")} suspends the ongoing loop. While a loop runs, typed messages steer it once; /loop <prompt> replaces its prompt and a bare /loop disables it.`;
 		},
+		acpDescription:
+			"Toggle loop mode: re-send the next prompt after every yield, bounded by a count or duration or gated by a --while/--until command. Abort pauses the loop; /loop off ends it.",
 		inlineHint: "[count|duration] [--while|--until '<cmd>'] [prompt]",
+		acpInputHint: "[off] [count|duration] [--while|--until '<cmd>'] [prompt]",
+		hostFeature: "loop",
 		allowArgs: true,
 		getTuiAutocompleteDescription: runtime => {
 			if (!runtime.ctx.loopModeEnabled) return "Loop: off";
@@ -482,6 +487,14 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 			if (bounds.length > 0) return `Loop: on (${bounds.join(", ")})`;
 			if (runtime.ctx.loopPrompt) return "Loop: on (repeating prompt)";
 			return "Loop: on (waiting for next prompt)";
+		},
+		// Hosts that run loops (RPC) own their state; the handler only reports and forwards the first prompt.
+		handle: async (command, runtime) => {
+			if (!runtime.runLoopCommand) return usage("Loop mode is not available in this mode.", runtime);
+			const result = runtime.runLoopCommand(command.args);
+			if ("error" in result) return usage(result.error, runtime);
+			if (result.message) await runtime.output(result.message);
+			if (result.prompt) return { prompt: result.prompt };
 		},
 		handleTui: async (command, runtime) => {
 			const prompt = await runtime.ctx.handleLoopCommand(command.args);

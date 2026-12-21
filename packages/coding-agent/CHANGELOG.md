@@ -14,6 +14,7 @@
 - Desktop and Chrome relay cursors now show the acting agent's colors. Choose a light or dark arrow with `tools.agentCursorStyle` ([#23503](https://github.com/can1357/oh-my-pi/pull/23503) by [@will-bogusz](https://github.com/will-bogusz))
 - RPC dictation sends `dictation_levels` frames with the microphone level of the capture while it records, at most every 100 ms, so clients can show that the microphone hears the user ([#23476](https://github.com/can1357/oh-my-pi/pull/23476) by [@pasquale95](https://github.com/pasquale95))
 - RPC sends a `todo_updated` event with the new list when it changes outside the `todo` tool (an eval cell, `/todo`, `set_todos`), including inside subagents, so clients can follow a subagent's plan live; ACP clients get the same change as a plan update ([#23533](https://github.com/can1357/oh-my-pi/pull/23533) by [@pasquale95](https://github.com/pasquale95))
+- RPC hosts can run `/loop` as in the TUI: `/loop [off] [count|duration] [--while|--until '<cmd>'] [prompt]`, with the `prompt` and `compact` loop modes (`reset` is refused over RPC). `get_state.loop` and a `loop_updated` frame report the loop, `abort` pauses it, and a session change ends it ([#23610](https://github.com/can1357/oh-my-pi/pull/23610) by [@pasquale95](https://github.com/pasquale95)).
 
 ### Changed
 
@@ -43,6 +44,7 @@
 - Running tangent notes now disappear when their jobs finish even with the Agents tray off ([#23627](https://github.com/can1357/oh-my-pi/pull/23627) by [@Xytronix](https://github.com/Xytronix)).
 ### Fixed
 
+- RPC hosts started with `--no-ui` no longer list `/plan`, which they cannot run.
 - `omp update` now updates through mise under the tool name your mise config uses (such as the `oh-my-pi` shorthand) instead of overwriting the binary ([#23624](https://github.com/can1357/oh-my-pi/pull/23624) by [@a-glapinski](https://github.com/a-glapinski)).
 
 ## [19.8.6] - 2026-12-20

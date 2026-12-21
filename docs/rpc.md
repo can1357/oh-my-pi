@@ -691,6 +691,17 @@ turn, sent as a hidden `goal-continuation` message.
 When the agent completes the goal, the goal tool is removed again and
 `get_state.goal` becomes `null`.
 
+### `/loop` over RPC
+
+Prompting `/loop` runs loop mode as in the interactive TUI: after every yield the loop prompt is sent again as a normal user message (a `/skill:` prompt runs as its skill each time), bounded by a count or duration or gated by a `--while`/`--until` command, with `loop.mode` deciding whether the session is compacted first. The `reset` loop mode is not supported over RPC: `/loop` is refused while it is set, and a loop ends if it is set while the loop runs.
+
+- `/loop` with no prompt turns the loop on and waits: the next host prompt that reaches the agent becomes the loop prompt (a prompt an extension or custom command handles locally does not, and one refused before its turn runs, or taken back from a queue with `remove_queued_message`, is given back). `/loop <prompt>` turns it on and sends the prompt. On an active loop, `/loop <prompt>` replaces the prompt and a bare `/loop` ends it. `/loop off` always ends it.
+- `get_state.loop` is `null` when the loop is off, otherwise `{ state: "waiting" | "running" | "paused", limit?, condition? }`. Every change is also sent as `{ type: "loop_updated", loop }`. Why a loop ended (limit reached, condition halted or failed, session changed) is sent as a `notice` with `source: "loop"`.
+- `abort`, `abort_and_restore_queue` and `abort_and_prompt` pause the loop; the next host prompt becomes the loop prompt and resumes it. A provider error also pauses it, and so does a repeat that fails before its turn starts, with a `notice` saying why.
+- An iteration waits for any turn, compaction or session change in progress, and is counted only once. While it is decided but not yet started, the session is not reported as settled.
+- A loop belongs to one transcript: `new_session`, `switch_session`, `branch`, `fork`, `open_session` and the same changes made by extensions end it.
+- Goal continuation waits while a loop is on.
+
 ### `set_slow_mode` payload
 
 `set_slow_mode` turns `/slow` on or off for the active model, exactly like the

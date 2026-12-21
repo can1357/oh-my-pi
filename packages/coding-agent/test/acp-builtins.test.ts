@@ -267,6 +267,7 @@ const outputCases: Array<{ cmd: string; failed?: boolean; out: Array<string | Re
 	{ cmd: "/marketplace help", out: ["Marketplace commands", "install"] },
 	{ cmd: "/marketplace install", failed: true, out: ["TUI-only"] },
 	{ cmd: "/marketplace uninstall", failed: true, out: ["TUI-only"] },
+	{ cmd: "/loop 3 x", failed: true, out: ["Loop mode is not available in this mode."] },
 ];
 
 describe("ACP builtin slash commands", () => {
@@ -290,7 +291,6 @@ describe("ACP builtin slash commands", () => {
 		"/resume",
 		"/tree",
 		"/branch",
-		"/loop",
 		"/hotkeys",
 		"/extensions",
 		"/agents",
