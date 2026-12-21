@@ -4,7 +4,20 @@
 
 ### Added
 
-- TSP `overlay` props take `meta` (muted text after the title) and `end` (a child drawn at the title row's end).
+- `TspMarkdownProps.links`: link schemes the program handles itself, for Tern's `links` feature ([#23683](https://github.com/can1357/oh-my-pi/pull/23683) by [@materemias](https://github.com/materemias))
+
+## [19.8.0] - 2026-12-17
+
+### Breaking Changes
+
+- Removed `DEFAULT_SPOTLIGHT_URL`. The Spotlight endpoint is now derived from `STENCIL_CLOUD_URL`.
+
+## [19.7.1] - 2026-12-17
+
+### Added
+
+- TSP overlays now accept `meta` for muted text after the title and `end` for a child at the end of the title row.
+- TSP `editor` and `input` components can now use the `hold` prop to specify which keys to track. The terminal emits a `hold` event when a tracked key hold begins and again when it ends.
 
 ## [19.7.0] - 2026-12-15
 

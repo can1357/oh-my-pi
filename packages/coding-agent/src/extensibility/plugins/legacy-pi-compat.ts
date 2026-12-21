@@ -28,8 +28,8 @@ const USE_BUNDLED_PI_MODULES = isCompiledBinary() || Boolean(process.env.PI_BUND
 // Bun 1.3.14 stopped exposing `--compile` extras through any filesystem-style
 // API: `fs.existsSync`, `Bun.file().exists()`, `Bun.resolveSync`, and even
 // `import("/$bunfs/...")` / `import("file:///$bunfs/...")` all fail for the
-// embedded entries. Bun.plugin `onResolve` also no longer fires for transitive
-// imports inside runtime-loaded extensions.
+// embedded entries. Some Bun versions also skip `Bun.plugin`'s `onResolve` for
+// transitive imports inside runtime-loaded extensions.
 //
 // Compiled binaries and npm bundles retain lazy loaders for host packages and
 // serve requested surfaces through `omp-legacy-pi-bundled:<key>` synthetic modules.
@@ -3012,6 +3012,11 @@ function resolveLegacyPiSpecifier(args: { path: string; importer: string }): Leg
 		// "file:file:…"` (#12293). Importers whose native resolution differs (a
 		// plugin-local copy) still get the host path.
 		if (resolved && !resolved.namespace && remappedSpecifier === args.path) {
+			// A root shim imports the canonical package to forward its exports.
+			// Redirecting that import back to the shim hides those exports.
+			if (resolved.path === args.importer) {
+				return undefined;
+			}
 			try {
 				if (Bun.resolveSync(args.path, path.dirname(args.importer)) === resolved.path) {
 					return undefined;

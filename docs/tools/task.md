@@ -220,6 +220,7 @@ Artifacts and side channels:
 - Tool mode: `approval="exec"`, `strict=false`, `lenientArgValidation=true`, `loadMode="essential"`.
 - Stepped spawns are opt-in: `task.steps` defaults to `false`; at most `MAX_STEPS = 4` prompts per spawn (`packages/coding-agent/src/task/steps.ts`).
 - Per-spawn effort is opt-in: `task.enableEffort` defaults to `false`; when false, `effort` is omitted from the dynamic model-facing schema.
+- Parent effort cap: `task.capEffortAtParent` defaults to `true`, so a subagent never thinks harder than the session that spawned it (its resolved level under `auto`), including after a revive, and a parent thinking `off` spawns subagents with thinking off. A user's `^model:level` tag is exempt. `false` lets each subagent think at its own configured level; reviving a subagent stored under the cap keeps its saved level but lets it be raised.
 - Concurrency: `task.maxConcurrency` defaults to `32`; `0` means unlimited. One session-scoped `Semaphore` is resized from the live setting before every acquire/release and bounds every `SpawnRun` across task calls, including sync and speculative runs.
 - Isolation baseline: each repository's uncommitted snapshot is capped at `1 GiB` (`ISOLATION_BASELINE_MAX_CONTENT_BYTES` in `task/worktree.ts`). Oversized snapshots fail before spawning rather than buffering unbounded content.
 - Idle TTL: `task.agentIdleTtlMs`, default `420_000` ms (7 min); `<= 0` disables TTL parking.

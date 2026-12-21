@@ -186,22 +186,30 @@ function renderDescription(options: TaskDescriptionOptions): string {
 		filteredAgents = filteredAgents.filter(agent => allowed.has(agent.name));
 	}
 	const overrides = cfgTaskAgentModelOverrides.get(options.settings);
-	const renderedAgents = filteredAgents.map(agent => ({
-		name: agent.name,
-		description: agent.description,
-		...configuredAgentModels(
+	const renderedAgents = filteredAgents.map(agent => {
+		const configured = configuredAgentModels(
 			agent,
 			Object.hasOwn(overrides, agent.name) ? overrides[agent.name] : undefined,
 			options.settings,
-		),
-		readOnly: isReadOnlyAgent(agent),
-		// Declared grant so the spawner routes on capability (e.g. no shell); unset = full toolset.
-		// `yield` is internal plumbing, never a capability the spawner routes on.
-		tools: agent.tools?.filter(tool => tool !== "yield"),
-		blocking: agent.blocking === true,
-		// Marked only while `task.structured` is off; with it on, every agent's result is structured.
-		structured: !options.structured && agent.structured === true,
-	}));
+		);
+		return {
+			name: agent.name,
+			description: agent.description,
+			...configured,
+			// A user-tagged model the spawn still dispatches: it runs or the spawn fails, never the caller's model.
+			pinned:
+				options.sessionAgents.includes(agent) &&
+				configured.models?.length === 1 &&
+				configured.models[0] === agent.model?.[0],
+			readOnly: isReadOnlyAgent(agent),
+			// Declared grant so the spawner routes on capability (e.g. no shell); unset = full toolset.
+			// `yield` is internal plumbing, never a capability the spawner routes on.
+			tools: agent.tools?.filter(tool => tool !== "yield"),
+			blocking: agent.blocking === true,
+			// Marked only while `task.structured` is off; with it on, every agent's result is structured.
+			structured: !options.structured && agent.structured === true,
+		};
+	});
 	const scoutAvailable = isScoutSpawnable(options.disabledAgents, options.parentSpawns);
 	return prompt.render(taskDescriptionTemplate, {
 		agents: renderedAgents,
@@ -1748,6 +1756,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 						// polling row reflects the resolved model, reasoning level,
 						// and running counters without reverting the "running"
 						// status back to the subagent's initial "pending" snapshot.
+						progress.description = nextProgress.description ?? progress.description;
 						progress.modelRole = nextProgress.modelRole ?? progress.modelRole;
 						progress.resolvedModel = nextProgress.resolvedModel;
 						progress.resolvedModelIdentity = nextProgress.resolvedModelIdentity;
@@ -1855,6 +1864,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 					progress.retryFailure = singleResult?.retryFailure;
 					progress.workerResultStatus = singleResult?.workerResult?.report.status;
 					progress.retryState = undefined;
+					progress.description = singleResult?.description ?? progress.description;
 					progress.modelRole = singleResult?.modelRole ?? progress.modelRole;
 					progress.advisor = singleResult?.advisor ?? progress.advisor;
 					progress.resolvedModelRoute = singleResult?.resolvedModelRoute ?? progress.resolvedModelRoute;

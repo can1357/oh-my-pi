@@ -743,12 +743,10 @@ fn typeset_single(
 	if newspecial && let Some(p) = pm.as_ref().filter(|p| p.special.is_some_and(computed)) {
 		let flags = PmFlags::from_bits((pmf | on) & !(off | PM_LOCAL));
 		let (width, base) = (p.width, p.base);
-		let name = pname.to_vec();
-		let value = asg.value.clone();
 		let array_param = pm_type(pmf) & (PM_ARRAY | PM_HASHED) != 0;
 		let r = px(ctx, |ex| {
-			params::set_flags(ex, &name, flags, width, base)?;
-			assign(ex, &name, &value, array_param)
+			params::set_flags(ex, pname, flags, width, base)?;
+			assign(ex, pname, &asg.value, array_param)
 		})?;
 		return Ok(if r.is_some() {
 			Single::Ok
@@ -778,13 +776,11 @@ fn typeset_single(
 		} else {
 			p.base
 		};
-		let name = pname.to_vec();
-		let value = asg.value.clone();
 		let array_param = pm_type(pmf) & (PM_ARRAY | PM_HASHED) != 0;
 		let r = px(ctx, |ex| {
-			crate::bash::vm::zsh::specials::make_local(ex, sp, &name, i)?;
-			params::set_flags(ex, &name, flags, width, base)?;
-			assign(ex, &name, &value, array_param)
+			crate::bash::vm::zsh::specials::make_local(ex, sp, pname, i)?;
+			params::set_flags(ex, pname, flags, width, base)?;
+			assign(ex, pname, &asg.value, array_param)
 		})?;
 		return Ok(if r.is_some() {
 			Single::Ok
@@ -856,20 +852,18 @@ fn typeset_single(
 		let Ok(base) = setbase(ctx, ts.ops, on, pm.base, false) else {
 			return Ok(Single::Fail);
 		};
-		let name = pname.to_vec();
-		let value = asg.value.clone();
 		let array_param = pm_type(flags) & (PM_ARRAY | PM_HASHED) != 0;
 		let readonly_on = on & PM_READONLY;
 		let print = ts.ops.isset(b'p');
 		let pe = ts.pe;
 		let r = px(ctx, |ex| {
-			params::set_flags(ex, &name, PmFlags::from_bits(flags), width, base)?;
-			assign(ex, &name, &value, array_param)?;
+			params::set_flags(ex, pname, PmFlags::from_bits(flags), width, base)?;
+			assign(ex, pname, &asg.value, array_param)?;
 			if readonly_on != 0 {
-				params::set_flags(ex, &name, PmFlags::from_bits(flags | readonly_on), width, base)?;
+				params::set_flags(ex, pname, PmFlags::from_bits(flags | readonly_on), width, base)?;
 			}
 			let mut out = Vec::new();
-			if print && let Some(p) = params::getparam(ex, &name)? {
+			if print && let Some(p) = params::getparam(ex, pname)? {
 				print_param(ex, &pe, &p, PRINT_TYPESET, &mut out)?;
 			}
 			Ok(out)
@@ -905,10 +899,9 @@ fn typeset_single(
 		if !asg.has_value() && (pmf | on) & (PM_ARRAY | PM_HASHED) == 0 {
 			value = AsgVal::Scalar(pm.strval(params::mb_ctx(ctx)));
 		}
-		let name = pname.to_vec();
 		if px(ctx, |ex| {
-			params::set_flags(ex, &name, PmFlags::from_bits(pmf & !PM_READONLY), pm.width, pm.base)?;
-			params::unsetparam(ex, &name)
+			params::set_flags(ex, pname, PmFlags::from_bits(pmf & !PM_READONLY), pm.width, pm.base)?;
+			params::unsetparam(ex, pname)
 		})?
 		.is_none()
 		{
@@ -923,8 +916,8 @@ fn typeset_single(
 			));
 		}
 		if on & PM_LOCAL != 0 && locallevel.is_some() {
-			let base_name = head(pname, sub).to_vec();
-			let Some(p) = px(ctx, |ex| params::getparam(ex, &base_name))? else {
+			let base_name = head(pname, sub);
+			let Some(p) = px(ctx, |ex| params::getparam(ex, base_name))? else {
 				return Ok(Single::Abort);
 			};
 			if p.is_none_or(|p| p.scope != locallevel) {
@@ -934,10 +927,9 @@ fn typeset_single(
 				));
 			}
 		}
-		let name = pname.to_vec();
 		let r = match &value {
 			AsgVal::Array { .. } if pm_type(on) == PM_ARRAY => {
-				px(ctx, |ex| assign(ex, &name, &value, true))?
+				px(ctx, |ex| assign(ex, pname, &value, true))?
 			},
 			AsgVal::Array { .. } => {
 				return Ok(zerrnam(
@@ -946,11 +938,11 @@ fn typeset_single(
 				));
 			},
 			_ if pm_type(on) == 0 => {
-				let v = match &value {
-					AsgVal::Scalar(v) => v.clone(),
-					_ => BString::default(),
+				let v: &[u8] = match &value {
+					AsgVal::Scalar(v) => v,
+					_ => b"",
 				};
-				px(ctx, |ex| params::assignsparam(ex, &name, &v, 0))?
+				px(ctx, |ex| params::assignsparam(ex, pname, v, 0))?
 			},
 			_ => {
 				return Ok(zerrnam(
@@ -965,7 +957,6 @@ fn typeset_single(
 			Single::Abort
 		});
 	}
-	let name = pname.to_vec();
 	let known = pm.is_some() || newspecial;
 	if !(params::isident(pname, params::wide_idents_ctx(ctx)) || known)
 		|| (pname.first().is_some_and(u8::is_ascii_digit) && pname != b"0")
@@ -1015,15 +1006,15 @@ fn typeset_single(
 			// zsh `createparam` without `PM_LOCAL` over a private
 			// parameter (zsh/param/private) fails.
 			if matches!(scope, Where::Dynamic) {
-				params::refuse_private(ex, &name)?;
+				params::refuse_private(ex, pname)?;
 			}
-			create_in(ex, &name, PmFlags::from_bits(flags), (width, base), scope);
+			create_in(ex, pname, PmFlags::from_bits(flags), (width, base), scope);
 		}
-		assign(ex, &name, &value, array_param)?;
+		assign(ex, pname, &value, array_param)?;
 		if readonly_on != 0 {
-			let p = params::getparam(ex, &name)?;
+			let p = params::getparam(ex, pname)?;
 			let (f, w, b) = p.map_or((flags, width, base), |p| (p.flags.bits(), p.width, p.base));
-			params::set_flags(ex, &name, PmFlags::from_bits(f | readonly_on), w, b)?;
+			params::set_flags(ex, pname, PmFlags::from_bits(f | readonly_on), w, b)?;
 		}
 		Ok(())
 	})?;
@@ -1229,8 +1220,7 @@ pub fn typeset(
 		return done(returnval);
 	}
 	for asg in &asgs {
-		let n = asg.name.clone();
-		let Some(pm) = px(ctx, |ex| params::getparam(ex, &n))? else {
+		let Some(pm) = px(ctx, |ex| params::getparam(ex, &asg.name))? else {
 			return Ok(Outcome { status: 1, control: Control::DiscardAll });
 		};
 		if ops.isset(b'p') {
@@ -1251,7 +1241,7 @@ pub fn typeset(
 			}
 			continue;
 		}
-		match typeset_single(ctx, &ts, &n, pm, asg, ts.on, ts.off)? {
+		match typeset_single(ctx, &ts, &asg.name, pm, asg, ts.on, ts.off)? {
 			Single::Ok => {},
 			Single::Fail => returnval = 1,
 			Single::Abort => return Ok(Outcome { status: 1, control: Control::DiscardAll }),
@@ -1302,9 +1292,9 @@ fn tie(ctx: &mut Ctx<'_, '_>, ts: &Ts<'_>, asgs: &[Asg]) -> R {
 		},
 		Some(j) => j.name.first().copied().unwrap_or(0),
 	};
-	let (sname, aname) = (s.name.clone(), a.name.clone());
+	let (sname, aname) = (&s.name, &a.name);
 	let Some((pm, apm)) =
-		px(ctx, |ex| Ok((params::getparam(ex, &sname)?, params::getparam(ex, &aname)?)))?
+		px(ctx, |ex| Ok((params::getparam(ex, sname)?, params::getparam(ex, aname)?)))?
 	else {
 		return Ok(Outcome { status: 1, control: Control::DiscardAll });
 	};
@@ -1321,7 +1311,7 @@ fn tie(ctx: &mut Ctx<'_, '_>, ts: &Ts<'_>, asgs: &[Asg]) -> R {
 	let mut already = false;
 	let mut oldval: Option<BString> = None;
 	if special_tied(&pm) {
-		if partner(&pm) != aname
+		if partner(&pm) != *aname
 			|| apm
 				.as_ref()
 				.is_none_or(|p| p.flags.bits() & PM_SPECIAL == 0)
@@ -1358,7 +1348,7 @@ fn tie(ctx: &mut Ctx<'_, '_>, ts: &Ts<'_>, asgs: &[Asg]) -> R {
 			if f & PM_TIED != 0 {
 				if pm_type(f) != 0 {
 					return fail(ctx, format!("already tied as non-scalar: {}", sname.as_bstr()));
-				} else if partner(&pm) == aname {
+				} else if partner(&pm) == *aname {
 					already = true;
 				} else {
 					return fail(ctx, format!("can't tie already tied scalar: {}", sname.as_bstr()));
@@ -1372,7 +1362,7 @@ fn tie(ctx: &mut Ctx<'_, '_>, ts: &Ts<'_>, asgs: &[Asg]) -> R {
 		}
 	}
 	if already {
-		let r1 = typeset_single(ctx, ts, &sname, pm, s, on, ts.off)?;
+		let r1 = typeset_single(ctx, ts, sname, pm, s, on, ts.off)?;
 		if !matches!(r1, Single::Ok) {
 			return Ok(Outcome { status: 1, control: Control::None });
 		}
@@ -1380,14 +1370,14 @@ fn tie(ctx: &mut Ctx<'_, '_>, ts: &Ts<'_>, asgs: &[Asg]) -> R {
 		// scalar, which its getter joins with the new character).
 		if !s.has_value() {
 			let r = px(ctx, |ex| {
-				if params::set_tie_sep(ex, &sname, joinchar)? {
-					let words = params::getaparam(ex, &aname)?.unwrap_or_default();
+				if params::set_tie_sep(ex, sname, joinchar)? {
+					let words = params::getaparam(ex, aname)?.unwrap_or_default();
 					let joined = BString::from(words.join(&[joinchar][..]));
 					let items = joined
 						.split(|&c| c == joinchar)
 						.map(BString::from)
 						.collect();
-					params::assignaparam(ex, &aname, items, 0)?;
+					params::assignaparam(ex, aname, items, 0)?;
 				}
 				Ok(())
 			})?;
@@ -1398,7 +1388,7 @@ fn tie(ctx: &mut Ctx<'_, '_>, ts: &Ts<'_>, asgs: &[Asg]) -> R {
 		let r2 = typeset_single(
 			ctx,
 			ts,
-			&aname,
+			aname,
 			apm,
 			a,
 			(on | PM_ARRAY) & !PM_EXPORTED,
@@ -1413,9 +1403,9 @@ fn tie(ctx: &mut Ctx<'_, '_>, ts: &Ts<'_>, asgs: &[Asg]) -> R {
 	} else {
 		pm.as_ref().and_then(|p| p.scope)
 	};
-	let svalue = match &s.value {
-		AsgVal::Scalar(v) => Some(v.clone()),
-		_ => oldval,
+	let svalue: Option<&[u8]> = match &s.value {
+		AsgVal::Scalar(v) => Some(v),
+		_ => oldval.as_deref().map(Vec::as_slice),
 	};
 	let avalue = match &a.value {
 		AsgVal::Array { elems, kv } => Some((elems.clone(), *kv)),
@@ -1428,13 +1418,13 @@ fn tie(ctx: &mut Ctx<'_, '_>, ts: &Ts<'_>, asgs: &[Asg]) -> R {
 	};
 	let readonly_on = on & PM_READONLY;
 	let r = px(ctx, |ex| {
-		params::tie(ex, &sname, &aname, joinchar, PmFlags::from_bits(flags), width, base, scope)?;
+		params::tie(ex, sname, aname, joinchar, PmFlags::from_bits(flags), width, base, scope)?;
 		// zsh makes the array read-only before assigning its value
 		// (`readonly -T VAR var=(a b)` fails: `read-only variable: var`).
 		if readonly_on != 0 && avalue.is_some() {
 			params::set_flags(
 				ex,
-				&aname,
+				aname,
 				PmFlags::from_bits(flags | PM_ARRAY | readonly_on).without(PmFlags::EXPORTED),
 				width,
 				base,
@@ -1442,15 +1432,15 @@ fn tie(ctx: &mut Ctx<'_, '_>, ts: &Ts<'_>, asgs: &[Asg]) -> R {
 		}
 		if let Some((elems, kv)) = avalue {
 			if kv {
-				params::assignaparam_kv(ex, &aname, &elems)?;
+				params::assignaparam_kv(ex, aname, &elems)?;
 			} else {
-				params::assignaparam(ex, &aname, elems, 0)?;
+				params::assignaparam(ex, aname, elems, 0)?;
 			}
 		} else if let Some(v) = svalue {
-			params::assignsparam(ex, &sname, &v, 0)?;
+			params::assignsparam(ex, sname, v, 0)?;
 		}
 		if readonly_on != 0 {
-			for n in [&sname, &aname] {
+			for n in [sname, aname] {
 				if let Some(p) = params::getparam(ex, n)? {
 					params::set_flags(
 						ex,

@@ -193,6 +193,12 @@ export interface AsyncJob {
 	 */
 	intent?: string;
 	/**
+	 * The tool call whose run this job is (an `eval` cell, a `bash` command). A session tool
+	 * called from inside that run (eval's tool bridge, a shell tool command) carries it as
+	 * `parentToolCallId`, so it can tell the job it runs in from the jobs it may wait on.
+	 */
+	toolCallId?: string;
+	/**
 	 * The user's request a `/tan` job carries out, verbatim. The owner never ran
 	 * that work, so its completion reaches the owner as a breadcrumb and a hidden
 	 * record linking the output, never as an `async-result` turn, and the job
@@ -445,6 +451,8 @@ export interface AsyncJobRegisterOptions {
 	process?: AsyncJobProcess;
 	/** See {@link AsyncJob.intent}. */
 	intent?: string;
+	/** See {@link AsyncJob.toolCallId}. */
+	toolCallId?: string;
 	/** See {@link AsyncJob.request}. */
 	request?: string;
 	/** See {@link AsyncJob.widgetInputs}. */
@@ -859,6 +867,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 			outputs: options?.outputs,
 			label,
 			...(options?.intent ? { intent: options.intent } : {}),
+			...(options?.toolCallId ? { toolCallId: options.toolCallId } : {}),
 			...(options?.request ? { request: options.request } : {}),
 			abortController,
 			promise: Promise.resolve(),
