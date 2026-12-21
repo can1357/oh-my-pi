@@ -158,6 +158,10 @@ provider "anthropic" {
 			server-side-fallback-models "claude-opus-5"
 		}
 		family "opus" {
+			// https://platform.claude.com/docs/en/models/opus-5-6/migration-guide#fallback-models
+			revision "=5.6" {
+				fallback-credit-targets "claude-opus-4-8" "claude-opus-5" "claude-opus-5-5"
+			}
 			revision "=5.5" {
 				fallback-credit-targets "claude-opus-4-8" "claude-opus-5"
 			}
@@ -166,6 +170,10 @@ provider "anthropic" {
 			}
 		}
 		family "sonnet" {
+			// Sonnet 5.5 is Anthropic's default fallback for Sonnet 5.6.
+			revision "=5.6" {
+				fallback-credit-targets "claude-sonnet-5-5"
+			}
 			revision "=5.5" {
 				fallback-credit-targets "claude-sonnet-5"
 			}

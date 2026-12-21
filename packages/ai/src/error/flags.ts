@@ -255,7 +255,7 @@ export const TRANSIENT_TRANSPORT_PATTERN =
 const AUTH_FAILURE_PATTERN =
 	/\b(?:401|403|unauthorized|forbidden|authentication|auth[_ ]?unavailable|no auth available|(?:invalid|no)[_ ]?api[_ ]?key)\b/i;
 const MALFORMED_FUNCTION_CALL_PATTERN =
-	/\b(?:malformed[_. ]?(?:(?:function|tool)[_. ]?call|response)|unexpected[_. ]?tool[_. ]?call)\b/i;
+	/\b(?:malformed[_. ]?(?:(?:function|tool)[_. ]?call|response)|unexpected[_. ]?tool[_. ]?call|schema_enforcement_failed)\b/i;
 const PROVIDER_FINISH_ERROR_PATTERN = /\bProvider (?:returned error finish_reason|finish_reason:\s*error)\b/i;
 const EMPTY_RESPONSE_PATTERN = /\bthought-only response without final output\b/i;
 /** Gemini's MALFORMED_RESPONSE finish is a backend fault: the same request can succeed. Kept narrow so

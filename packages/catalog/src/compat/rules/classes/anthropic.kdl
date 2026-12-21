@@ -245,6 +245,12 @@ class "anthropic" {
 			thinking-prefix-binding #true
 			supports-forced-tool-choice #false
 		}
+		// Opus 5.6 cannot turn thinking off: `disabled` and `between_tools` are
+		// both a 400, and an omitted `thinking` is adaptive.
+		// https://platform.claude.com/docs/en/build-with-claude/thinking/reference/configuration
+		revision ">=5.6 <6" {
+			thinking-requires-effort #true
+		}
 	}
 	// Sonnet 5.5 rejects forced tool selection like Opus 5.5 (400 `tool_choice:
 	// type "tool" and "any" are not supported for this model`); upper-bounded
@@ -259,6 +265,10 @@ class "anthropic" {
 		revision "=5.5" {
 			// 5.6 accepts only adaptive thinking; 5.5 also accepts between_tools.
 			supports-between-tools-thinking #true
+		}
+		// Sonnet 5.6 cannot turn thinking off, like Opus 5.6.
+		revision ">=5.6 <6" {
+			thinking-requires-effort #true
 		}
 	}
 	// Haiku 5.5 binds signed thinking to the exact preceding conversation like
