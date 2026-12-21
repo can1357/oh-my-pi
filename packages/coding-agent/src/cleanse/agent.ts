@@ -1,18 +1,11 @@
 import { type } from "@oh-my-pi/omptype";
 import { getProjectDir, isRecord, prompt } from "@oh-my-pi/pi-utils";
-import { ModelRegistry } from "../config/model-registry";
 import { formatModelString, formatModelStringWithRouting, resolveCliModel } from "../config/model-resolver";
-import { Settings } from "../config/settings";
 import { IrcBus } from "../irc/bus";
-import { holdSharedLsp } from "../lsp/client";
-import { cfgLspShared } from "../lsp/settings";
 import { MAIN_AGENT_ID } from "../registry/agent-registry";
-import { discoverAuthStorage } from "../sdk";
-import { SessionManager } from "../session/session-manager";
+import { createHeadlessSession } from "../task/headless-session";
 import { reserveStructuredSubagentId, runStructuredSubagent } from "../task/structured-subagent";
 import type { AgentProgress } from "../task/task-details";
-import type { ToolSession } from "../tools";
-import { EventBus } from "../utils/event-bus";
 import type { CleanseCheckerDescriptor, CustomCleanseCheckerSpec } from "./checkers";
 import { CLEANSE_PARSER_KINDS } from "./parsers";
 import assignmentPrompt from "./prompts/assignment.md" with { type: "text" };
@@ -70,58 +63,30 @@ export async function createCleanseAgentRuntime(options: {
 	hooks?: CleanseAgentHooks;
 }): Promise<CleanseAgentRuntime> {
 	const cwd = options.cwd ?? getProjectDir();
-	const settings = await Settings.init({ cwd });
-	const authStorage = await discoverAuthStorage(undefined, { settings });
-	const modelRegistry = new ModelRegistry(authStorage);
-	await modelRegistry.refresh();
-	const resolved = resolveCliModel({ cliModel: options.model, modelRegistry, settings });
-	if (resolved.error || !resolved.model) {
-		throw new Error(resolved.error ?? `Model "${options.model}" not found`);
-	}
-	const modelSelector = resolved.selector ?? formatModelStringWithRouting(resolved.model);
-	const modelDisplay = formatModelString(resolved.model);
-	const sessionManager = SessionManager.create(cwd);
-	await sessionManager.setSessionName("Cleanse", "auto");
-	sessionManager.appendCustomEntry("cleanse", {
-		status: "running",
-		model: modelDisplay,
-		selector: options.model,
-	});
-	await sessionManager.ensureOnDisk();
-	const sessionFile = sessionManager.getSessionFile();
-	if (!sessionFile) throw new Error("Cleanse session could not be persisted");
-	const eventBus = new EventBus();
-	const toolSession: ToolSession = {
+	const session = await createHeadlessSession({
 		cwd,
-		hasUI: false,
-		suppressSpawnAdvisory: true,
-		enableLsp: true,
-		enableIrc: true,
-		enableMCP: false,
-		eventBus,
-		getSessionFile: () => sessionFile,
-		getSessionId: () => sessionManager.getSessionId(),
-		getArtifactsDir: () => sessionManager.getArtifactsDir(),
-		getArtifactManager: () => sessionManager.getArtifactManager(),
-		getAgentId: () => MAIN_AGENT_ID,
-		getSessionSpawns: () => "sonic,task",
-		getModelString: () => modelSelector,
-		getActiveModelString: () => modelSelector,
-		getActiveModel: () => resolved.model,
-		sessionManager,
-		settings,
-		authStorage,
-		modelRegistry,
-	};
+		title: "Cleanse",
+		entryType: "cleanse",
+		entryData: model => ({ status: "running", model: formatModelString(model), selector: options.model }),
+		spawns: "sonic,task",
+		resolveModel(modelRegistry, settings) {
+			const resolved = resolveCliModel({ cliModel: options.model, modelRegistry, settings });
+			if (resolved.error || !resolved.model) {
+				throw new Error(resolved.error ?? `Model "${options.model}" not found`);
+			}
+			return {
+				model: resolved.model,
+				selector: resolved.selector ?? formatModelStringWithRouting(resolved.model),
+			};
+		},
+	});
+	const { toolSession, sessionManager, sessionFile, selector: modelSelector } = session;
 	let closed = false;
 	/** Live worker number → reserved registry agent id, for follow-up steering. */
 	const workerAgentIds = new Map<number, string>();
-	// Cleanse workers are all subagents, and only a session that binds process state
-	// holds the process-wide shared-LSP mode, so the runtime holds it for them until closed.
-	const sharedLsp = holdSharedLsp(cfgLspShared.get(settings));
 
 	return {
-		model: modelDisplay,
+		model: formatModelString(session.model),
 		sessionFile,
 		async discoverCheckers(request: string, signal?: AbortSignal): Promise<CustomCleanseCheckerSpec[]> {
 			sessionManager.appendCustomEntry("cleanse_discovery", { request });
@@ -209,13 +174,12 @@ export async function createCleanseAgentRuntime(options: {
 		async close(result?: CleanseLoopResult): Promise<void> {
 			if (closed) return;
 			closed = true;
-			sharedLsp.release();
 			sessionManager.appendCustomEntry("cleanse", {
 				status: result?.status ?? "interrupted",
 				workers: result?.workers ?? 0,
 				remaining: result?.report.diagnostics.length,
 			});
-			await sessionManager.close();
+			await session.close();
 		},
 	};
 }

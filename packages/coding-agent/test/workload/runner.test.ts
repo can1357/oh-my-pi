@@ -5,13 +5,16 @@ import { afterAll, afterEach, describe, expect, it, vi } from "bun:test";
 import type { Api, Model, ModelSpec } from "@oh-my-pi/pi-ai";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
-import * as modelResolver from "@oh-my-pi/pi-coding-agent/config/model-resolver";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { isSharedLspEnabled } from "@oh-my-pi/pi-coding-agent/lsp/client";
 import * as sdk from "@oh-my-pi/pi-coding-agent/sdk";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import * as structured from "@oh-my-pi/pi-coding-agent/task/structured-subagent";
-import type { StructuredSubagentResult } from "@oh-my-pi/pi-coding-agent/task/structured-subagent";
+import type {
+	StructuredSubagentRequest,
+	StructuredSubagentResult,
+} from "@oh-my-pi/pi-coding-agent/task/structured-subagent";
 import { parseWorkloadSpec, resolveWorkloadArgs } from "@oh-my-pi/pi-coding-agent/workload/spec";
 import { runWorkload } from "@oh-my-pi/pi-coding-agent/workload/runner";
 
@@ -55,13 +58,17 @@ afterEach(() => {
  * driven without credentials: every spawn goes through the mocked
  * `runStructuredSubagent`, so nothing here is used for inference.
  */
-async function stubSpawnEnvironment(execution: () => StructuredSubagentResult): Promise<{ spawns: () => number }> {
+async function stubSpawnEnvironment(
+	execution: (request: StructuredSubagentRequest) => StructuredSubagentResult,
+	overrides: Record<string, unknown> = {},
+) {
 	const model = buildModel({
-		id: "workload-test-model",
+		id: "z-ai/workload-test-model",
 		name: "Workload Test Model",
-		provider: "managed-primary",
+		api: "openai-completions",
+		provider: "openrouter",
 		baseUrl: "http://127.0.0.1:8080/v1",
-		reasoning: false,
+		reasoning: true,
 		input: ["text"],
 		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
 		contextWindow: 4096,
@@ -77,17 +84,41 @@ async function stubSpawnEnvironment(execution: () => StructuredSubagentResult): 
 		// touches no real session storage.
 		getArtifactsDir: () => null,
 		getArtifactManager: () => null,
+		close: async () => {},
 	} as unknown as SessionManager;
 	const authStorage = await AuthStorage.create(":memory:");
 	authStorages.push(authStorage);
-	vi.spyOn(Settings, "init").mockResolvedValue(Settings.isolated({}));
-	vi.spyOn(sdk, "discoverAuthStorage").mockResolvedValue(authStorage);
+	const settings = Settings.isolated(overrides);
+	vi.spyOn(Settings, "init").mockResolvedValue(settings);
+	const discoverAuth = vi.spyOn(sdk, "discoverAuthStorage").mockResolvedValue(authStorage);
 	vi.spyOn(ModelRegistry.prototype, "refresh").mockResolvedValue(undefined);
 	vi.spyOn(ModelRegistry.prototype, "getAvailable").mockReturnValue([model]);
-	vi.spyOn(modelResolver, "resolveModelFromSettings").mockReturnValue(model);
 	vi.spyOn(SessionManager, "create").mockReturnValue(sessionManager);
-	const spy = vi.spyOn(structured, "runStructuredSubagent").mockImplementation(async () => execution());
-	return { spawns: () => spy.mock.calls.length };
+	const spy = vi.spyOn(structured, "runStructuredSubagent").mockImplementation(async request => execution(request));
+	return { spawns: () => spy.mock.calls.length, discoverAuth, settings };
+}
+
+function subagentResult(overrides: { error?: string } = {}): StructuredSubagentResult {
+	return {
+		result: {
+			index: 0,
+			id: "ask",
+			agent: "task",
+			agentSource: "bundled",
+			task: "do work",
+			exitCode: 0,
+			output: "partial work",
+			stderr: "",
+			truncated: false,
+			durationMs: 1,
+			...overrides,
+		},
+		policy: {},
+		mergeSummary: "",
+		changesApplied: null,
+		artifactsDir: os.tmpdir(),
+		temporaryArtifacts: true,
+	} as unknown as StructuredSubagentResult;
 }
 
 describe("runWorkload", () => {
@@ -283,28 +314,8 @@ steps:
 		// `runStructuredSubagent` attaches capture/merge failures to
 		// `result.error` while the subagent itself exited 0; that is a failed
 		// step, not a silent success.
-		const { spawns } = await stubSpawnEnvironment(
-			() =>
-				({
-					result: {
-						index: 0,
-						id: "ask",
-						agent: "task",
-						agentSource: "bundled",
-						task: "do work",
-						exitCode: 0,
-						output: "partial work",
-						stderr: "",
-						truncated: false,
-						durationMs: 1,
-						error: "isolated changes could not be captured",
-					},
-					policy: {},
-					mergeSummary: "",
-					changesApplied: null,
-					artifactsDir: os.tmpdir(),
-					temporaryArtifacts: true,
-				}) as unknown as StructuredSubagentResult,
+		const { spawns } = await stubSpawnEnvironment(() =>
+			subagentResult({ error: "isolated changes could not be captured" }),
 		);
 		const result = await run(`
 name: capture
@@ -325,5 +336,55 @@ steps:
 		expect(ask?.attempts).toBe(2);
 		expect(spawns()).toBe(2);
 		expect(result.steps.find(step => step.id === "gate")?.status).toBe("skipped");
+	});
+
+	it("spawns with the configured role's routing pin, thinking level, settings-scoped auth and shared LSP", async () => {
+		const sessions: { selector?: string; sharedLsp: boolean }[] = [];
+		const { discoverAuth, settings } = await stubSpawnEnvironment(
+			request => {
+				sessions.push({ selector: request.session.getActiveModelString?.(), sharedLsp: isSharedLspEnabled() });
+				return subagentResult();
+			},
+			{ modelRoles: { default: "openrouter/z-ai/workload-test-model@cerebras:high" }, "lsp.shared": true },
+		);
+		const result = await run(`name: boot\nsteps:\n  - id: ask\n    prompt: "do work"\n`);
+		expect(result.status).toBe("ok");
+		expect(sessions).toEqual([{ selector: "openrouter/z-ai/workload-test-model@cerebras:high", sharedLsp: true }]);
+		expect(discoverAuth.mock.calls[0]?.[1]?.settings).toBe(settings);
+		// The run's hold must not outlive it.
+		expect(isSharedLspEnabled()).toBe(false);
+	});
+
+	it("refuses to run on an arbitrary model when the configured role matches nothing", async () => {
+		const { spawns } = await stubSpawnEnvironment(() => subagentResult(), {
+			modelRoles: { default: "no-such-model-anywhere" },
+		});
+		await expect(run(`name: nomodel\nsteps:\n  - id: ask\n    prompt: "do work"\n`)).rejects.toThrow(/No model/);
+		expect(spawns()).toBe(0);
+	});
+
+	it("gives every spawn in a wave its own index, however wide a fan-out is", async () => {
+		const indexes: (number | undefined)[] = [];
+		await stubSpawnEnvironment(request => {
+			indexes.push(request.index);
+			return subagentResult();
+		});
+		const items = JSON.stringify(Array.from({ length: 1025 }, (_, index) => index));
+		const result = await run(`
+name: wide
+steps:
+  - id: list
+    run: ["echo", "${items}"]
+  - id: fan
+    needs: [list]
+    for_each: "\${steps.list.output}"
+    prompt: "check \${item}"
+  - id: sibling
+    needs: [list]
+    prompt: "do work"
+`);
+		expect(result.status).toBe("ok");
+		expect(indexes).toHaveLength(1026);
+		expect(new Set(indexes).size).toBe(1026);
 	});
 });

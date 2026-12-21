@@ -6,21 +6,25 @@
  * `runStructuredSubagent` — the same path the `task` tool and the eval
  * `agent()` bridge use — so per-step `model`/`effort`/`agent`/`isolated` are
  * resolved exactly as they are for a tool-driven spawn.
- * Fan-out reuses `mapWithConcurrencyLimitAllSettled`; the parent session is
- * bootstrapped the way `omp cleanse` does it.
+ * Fan-out reuses `mapWithConcurrencyLimitAllSettled`; the parent session comes
+ * from the same `createHeadlessSession` bootstrap as `omp cleanse`.
  */
 import * as path from "node:path";
+import type { Api, Model } from "@oh-my-pi/pi-ai";
 import { getProjectDir, logger, ptree } from "@oh-my-pi/pi-utils";
-import { ModelRegistry } from "../config/model-registry";
-import { formatModelString, resolveModelFromSettings } from "../config/model-resolver";
-import { Settings } from "../config/settings";
-import { MAIN_AGENT_ID } from "../registry/agent-registry";
-import { discoverAuthStorage } from "../sdk";
-import { SessionManager } from "../session/session-manager";
+import type { ModelRegistry } from "../config/model-registry";
+import {
+	formatModelStringWithRouting,
+	pickDefaultAvailableModel,
+	resolveRoleSelection,
+} from "../config/model-resolver";
+import { CHAT_MODEL_ROLE_IDS } from "../config/model-roles";
+import { formatModelSelectorValue } from "../config/model-selector";
+import type { Settings } from "../config/settings";
+import { createHeadlessSession, type HeadlessSession } from "../task/headless-session";
 import { mapWithConcurrencyLimitAllSettled } from "../task/parallel";
 import { runStructuredSubagent, StructuredSubagentError } from "../task/structured-subagent";
 import type { ToolSession } from "../tools";
-import { EventBus } from "../utils/event-bus";
 import type { WorkloadSpec, WorkloadStep } from "./spec";
 import { interpolate, resolveReference, type TemplateScope, type WorkloadStepOutput } from "./template";
 
@@ -81,57 +85,28 @@ export type WorkloadRunEvent =
 	| { kind: "step-end"; report: WorkloadStepReport };
 
 /**
- * Create the parent session that owns every spawn of the run. Mirrors
- * `createCleanseAgentRuntime`: a persisted session so subagent transcripts,
- * artifacts, and `local://` handoffs land somewhere inspectable afterwards.
+ * The model a step inherits when neither it nor its agent names one: the
+ * configured chat roles in order, or the startup default when none is set. A
+ * configured role that matches nothing is an error, not a reason to run the
+ * workload on some other model.
  */
-async function createWorkloadSession(
-	spec: WorkloadSpec,
-	cwd: string,
-): Promise<{ session: ToolSession; sessionFile: string; sessionManager: SessionManager }> {
-	const [settings, authStorage] = await Promise.all([Settings.init({ cwd }), discoverAuthStorage()]);
-	const modelRegistry = new ModelRegistry(authStorage);
-	await modelRegistry.refresh();
-	// The parent never prompts a model itself, but it still needs a resolvable
-	// active model: that is what a step inherits when it names neither a `model`
-	// nor an agent whose definition does. `resolveModelFromSettings` walks the
-	// configured roles exactly as an interactive session's startup does.
-	const activeModel = resolveModelFromSettings({ settings, availableModels: modelRegistry.getAvailable() });
-	if (!activeModel) {
+function resolveInheritedModel(
+	modelRegistry: ModelRegistry,
+	settings: Settings,
+): { model: Model<Api>; selector: string } {
+	const available = modelRegistry.getAvailable();
+	const role = resolveRoleSelection(CHAT_MODEL_ROLE_IDS, settings, available);
+	const model =
+		role?.model ??
+		(CHAT_MODEL_ROLE_IDS.some(id => settings.getModelRole(id))
+			? undefined
+			: pickDefaultAvailableModel(available, provider => modelRegistry.hasConcreteAuth(provider)));
+	if (!model) {
 		throw new Error(
 			"No model with usable credentials. Run `omp models` to check discovery, or `omp login` to add a provider.",
 		);
 	}
-	const modelSelector = formatModelString(activeModel);
-	const sessionManager = SessionManager.create(cwd);
-	await sessionManager.setSessionName(`Workload ${spec.name}`, "auto");
-	sessionManager.appendCustomEntry("workload", { status: "running", name: spec.name, source: spec.sourcePath });
-	await sessionManager.ensureOnDisk();
-	const sessionFile = sessionManager.getSessionFile();
-	if (!sessionFile) throw new Error("Workload session could not be persisted");
-	const session: ToolSession = {
-		cwd,
-		hasUI: false,
-		suppressSpawnAdvisory: true,
-		enableLsp: true,
-		enableIrc: true,
-		enableMCP: false,
-		eventBus: new EventBus(),
-		getSessionFile: () => sessionFile,
-		getSessionId: () => sessionManager.getSessionId(),
-		getArtifactsDir: () => sessionManager.getArtifactsDir(),
-		getArtifactManager: () => sessionManager.getArtifactManager(),
-		getAgentId: () => MAIN_AGENT_ID,
-		getSessionSpawns: () => "*",
-		getModelString: () => modelSelector,
-		getActiveModelString: () => modelSelector,
-		getActiveModel: () => activeModel,
-		sessionManager,
-		settings,
-		authStorage,
-		modelRegistry,
-	};
-	return { session, sessionFile, sessionManager };
+	return { model, selector: formatModelSelectorValue(formatModelStringWithRouting(model), role?.thinkingLevel) };
 }
 
 /**
@@ -245,10 +220,18 @@ async function runAgentStep(
 async function executeStep(
 	step: WorkloadStep,
 	scope: TemplateScope,
-	context: { session?: ToolSession; cwd: string; concurrency: number; signal?: AbortSignal; index: number },
+	context: {
+		session?: ToolSession;
+		cwd: string;
+		concurrency: number;
+		signal?: AbortSignal;
+		/** Claim `count` consecutive spawn indexes, returning the first. */
+		reserveIndexes: (count: number) => number;
+	},
 ): Promise<{ report: WorkloadStepReport; output: WorkloadStepOutput }> {
 	const kind = step.run ? "shell" : "agent";
 	const items: unknown[] | undefined = step.forEach ? toFanOutItems(step, scope) : undefined;
+	const firstIndex = context.reserveIndexes(items?.length ?? 1);
 	const attemptOnce = async (itemScope: TemplateScope, label: string, index: number): Promise<StepAttempt> => {
 		if (step.run) return runShellStep(step, itemScope, context.cwd, context.signal);
 		if (!context.session) throw new Error("Workload agent steps require a session");
@@ -266,7 +249,7 @@ async function executeStep(
 
 	const started = Bun.nanoseconds();
 	if (items === undefined) {
-		const attempts = await runWithRetries(scope, step.id, context.index);
+		const attempts = await runWithRetries(scope, step.id, firstIndex);
 		const last = attempts.at(-1);
 		const durationMs = Math.round((Bun.nanoseconds() - started) / 1_000_000);
 		return {
@@ -292,7 +275,7 @@ async function executeStep(
 		items,
 		context.concurrency,
 		async (item, itemIndex) =>
-			runWithRetries({ ...scope, item, itemIndex }, `${step.id}-${itemIndex + 1}`, context.index + itemIndex),
+			runWithRetries({ ...scope, item, itemIndex }, `${step.id}-${itemIndex + 1}`, firstIndex + itemIndex),
 		context.signal,
 	);
 	const durationMs = Math.round((Bun.nanoseconds() - started) / 1_000_000);
@@ -361,10 +344,33 @@ export async function runWorkload(
 	options: WorkloadRunOptions = {},
 ): Promise<WorkloadRunResult> {
 	const cwd = options.cwd ?? getProjectDir();
-	const runId = Bun.randomUUIDv7().slice(0, 8);
-	const needsSession = spec.steps.some(step => step.prompt !== undefined);
 	const started = Bun.nanoseconds();
-	const bootstrap = needsSession ? await createWorkloadSession(spec, cwd) : undefined;
+	if (!spec.steps.some(step => step.prompt !== undefined)) return runWaves(spec, args, options, cwd, started);
+	const session = await createHeadlessSession({
+		cwd,
+		title: `Workload ${spec.name}`,
+		entryType: "workload",
+		entryData: () => ({ status: "running", name: spec.name, source: spec.sourcePath }),
+		spawns: "*",
+		resolveModel: resolveInheritedModel,
+	});
+	try {
+		return await runWaves(spec, args, options, cwd, started, session);
+	} finally {
+		await session.close();
+	}
+}
+
+/** Walk the planned waves and, when the run has a session, persist its ledger. */
+async function runWaves(
+	spec: WorkloadSpec,
+	args: Record<string, string>,
+	options: WorkloadRunOptions,
+	cwd: string,
+	started: number,
+	bootstrap?: HeadlessSession,
+): Promise<WorkloadRunResult> {
+	const runId = Bun.randomUUIDv7().slice(0, 8);
 	const stepsById: Record<string, WorkloadStep> = {};
 	for (const step of spec.steps) stepsById[step.id] = step;
 	const scope: TemplateScope = { args, steps: {} };
@@ -417,14 +423,16 @@ export async function runWorkload(
 					...(step.description !== undefined ? { description: step.description } : {}),
 					...(step.model !== undefined ? { model: step.model } : {}),
 				});
-				const index = spawnIndex;
-				spawnIndex += 1024;
 				return executeStep(step, scope, {
-					...(bootstrap ? { session: bootstrap.session } : {}),
+					...(bootstrap ? { session: bootstrap.toolSession } : {}),
 					cwd,
 					concurrency: options.concurrency ?? step.concurrency,
 					...(options.signal !== undefined ? { signal: options.signal } : {}),
-					index,
+					reserveIndexes: count => {
+						const first = spawnIndex;
+						spawnIndex += count;
+						return first;
+					},
 				});
 			},
 			options.signal,
@@ -465,7 +473,7 @@ export async function runWorkload(
 		...(bootstrap ? { sessionFile: bootstrap.sessionFile } : {}),
 	};
 	if (bootstrap) {
-		const artifactsDir = bootstrap.session.getArtifactsDir?.();
+		const artifactsDir = bootstrap.sessionManager.getArtifactsDir();
 		if (artifactsDir) {
 			const ledgerPath = path.resolve(artifactsDir, `workload-${spec.name}-${runId}.json`);
 			try {

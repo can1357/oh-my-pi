@@ -135,7 +135,7 @@ A step's `model` is the spawn request's own selector, which outranks `task.agent
 
 `output_schema` occupies the same caller `outputSchema` slot as a task item (ahead of agent frontmatter `output` and the parent session schema).
 
-A `prompt` step without its own `model` (and whose agent definition has none) inherits the parent session's active model. The parent itself never prompts a model; it still needs a resolvable one for that fallback.
+A `prompt` step without its own `model` (and whose agent definition has none) inherits the parent session's active model. The parent itself never prompts a model; it still needs a resolvable one for that fallback. That is the first configured chat role that matches an available model, including its `:level` and `@upstream` suffixes. If roles are configured but none matches, the run fails before anything spawns.
 
 ## CLI
 
