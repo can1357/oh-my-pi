@@ -11,7 +11,7 @@
 
 ### Fixed
 
-- Structurally compacted tool results now record `compactedAt` separately from `prunedAt`, so Antigravity CLI keeps its live conversation intact while tighter passes can still elide them ([#N](https://github.com/can1357/oh-my-pi/pull/N) by [@eggpeat](https://github.com/eggpeat))
+- Structurally compacted tool results now record `compactedAt` separately from `prunedAt`, so Antigravity CLI keeps its live conversation intact while tighter passes can still elide them ([#23782](https://github.com/can1357/oh-my-pi/pull/23782) by [@eggpeat](https://github.com/eggpeat))
 
 ## [19.8.5] - 2026-12-20
 
