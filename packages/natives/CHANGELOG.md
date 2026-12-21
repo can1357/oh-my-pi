@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added `LiveSocketAudio`: the microphone (echo cancellation, noise suppression, auto gain) and speaker of a live voice call whose Opus packets the host sends and receives over its own socket.
+
 ## [19.8.7] - 2026-12-21
 
 ### Changed

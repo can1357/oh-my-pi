@@ -33,8 +33,15 @@ import { listHostAudioDevices } from "./devices";
 import { type RemoteAudioEndpoints, remoteAudioEndpoints } from "./remote-audio";
 import { defaultLiveRoute, describeLiveRoute, type HostAudioDevices, type LiveRoute } from "./routes";
 import { STENCIL_LIVE_MODEL } from "./public-protocol";
-import { cfgLiveIdleStopMinutes, cfgLiveProvider, liveAudioProcessing, liveHostDeviceChoice } from "./settings";
 import {
+	cfgLiveIdleStopMinutes,
+	cfgLiveModel,
+	cfgLiveProvider,
+	liveAudioProcessing,
+	liveHostDeviceChoice,
+} from "./settings";
+import {
+	type LiveCall,
 	type LiveEndpoint,
 	type LiveProvider,
 	LiveTransport,
@@ -43,6 +50,12 @@ import {
 	resolveLiveProvider,
 } from "./transport";
 import { estimateCodexLiveVoiceCost } from "./usage-cost";
+import { STENCIL_VOICE_MODEL } from "./voice-protocol";
+import { VoiceTransport, type VoiceTransportOptions } from "./voice-transport";
+
+/** Why a call on a voice model refuses audio elsewhere: only the WebRTC models reach a viewer's devices. */
+const HOST_AUDIO_ONLY =
+	"Grok Voice calls use this machine's microphone and speaker only; set live.model to GPT-Live for audio on a remote viewer.";
 import type { LivePhase } from "../modes/view-model/apps/live-visualizer";
 
 /** Voice turns handed to the coding agent with each delegation: the newest ones within both caps. */
@@ -217,7 +230,9 @@ export class LiveSessionController {
 	readonly #instructionsTemplate: string;
 	readonly #sdpOffer: string | undefined;
 
-	#transport: LiveTransport | undefined;
+	#transport: LiveCall | undefined;
+	/** Whether the call runs on a voice model whose audio travels over omp's own socket, not WebRTC. */
+	#socketAudio = false;
 	/** The custom server set by `live.endpoint`, resolved at start; unset uses {@link #provider}. */
 	#endpoint: LiveEndpoint | undefined;
 	/** The service running the call without a custom endpoint (`live.provider`), resolved at start. */
@@ -368,6 +383,11 @@ export class LiveSessionController {
 		try {
 			this.#endpoint = await resolveLiveEndpoint(this.#session.settings);
 			if (!this.#endpoint) this.#provider = await this.#resolveProvider();
+			this.#socketAudio =
+				this.#provider === "stencil" && cfgLiveModel.get(this.#session.settings) === STENCIL_VOICE_MODEL;
+			if (this.#socketAudio && (this.#sdpOffer !== undefined || this.#requestedRoute?.kind === "remote")) {
+				throw new Error(HOST_AUDIO_ONLY);
+			}
 			if (this.#stopped) {
 				throw this.#failure ?? new Error("The live session stopped while starting.");
 			}
@@ -381,7 +401,7 @@ export class LiveSessionController {
 				this.#sdpOffer === undefined
 					? (this.#requestedRoute ??
 						defaultLiveRoute(
-							this.#remoteAudio.state(),
+							this.#socketAudio ? { endpoints: [], active: undefined } : this.#remoteAudio.state(),
 							this.#hostDevices(),
 							liveHostDeviceChoice(this.#session.settings),
 						))
@@ -451,6 +471,7 @@ export class LiveSessionController {
 		if (!this.#started || this.#sdpOffer !== undefined) {
 			throw new Error("This live call's audio cannot move: its peer belongs to the caller");
 		}
+		if (this.#socketAudio && route.kind === "remote") throw new Error(HOST_AUDIO_ONLY);
 		// Sends already queued go out on the old call first; ones queued meanwhile wait for the new one.
 		const previous = this.#sendChain;
 		const switching = (async () => {
@@ -529,15 +550,12 @@ export class LiveSessionController {
 			// The call owns the viewer's peer only once it has an offer: stop never waits on a pending one.
 			this.#remoteCall = call;
 		}
-		const transport = new LiveTransport({
+		const options: VoiceTransportOptions = {
 			authStorage: this.#session.modelRegistry.authStorage,
-			endpoint: this.#endpoint,
-			provider: this.#provider,
 			sessionId: this.#session.sessionId,
 			instructions: this.#instructions,
 			voice: this.#voice,
 			initialItems,
-			sdpOffer,
 			// The native peer owns the host microphone: its echo cancellation needs the speaker's output.
 			hostAudio:
 				route?.kind === "host"
@@ -559,7 +577,10 @@ export class LiveSessionController {
 						if (this.#transport === transport) this.#handleLevels(input, output);
 					}),
 			},
-		});
+		};
+		const transport: LiveCall = this.#socketAudio
+			? new VoiceTransport(options)
+			: new LiveTransport({ ...options, endpoint: this.#endpoint, provider: this.#provider, sdpOffer });
 		this.#transport = transport;
 		this.#mediaIndex += 1;
 		this.#route = route;
@@ -965,9 +986,15 @@ export class LiveSessionController {
 		return await resolveLiveProvider(choice, this.#session.modelRegistry.authStorage);
 	}
 
-	/** The model the call runs: Stencil Cloud names OpenAI's; Codex and custom endpoints are recorded as Codex's. */
+	/** The model the call runs: `live.model` on Stencil Cloud; Codex and custom endpoints are recorded as Codex's. */
 	#model(): string {
+		if (this.#socketAudio) return STENCIL_VOICE_MODEL;
 		return this.#provider === "stencil" ? STENCIL_LIVE_MODEL : LIVE_MODEL;
+	}
+
+	/** `text` as the appends the call takes: a voice model gets it whole, since each append is billed. */
+	#contextChunks(text: string): string[] {
+		return this.#socketAudio ? [text] : chunkLiveContext(text);
 	}
 
 	/** Offline mode reaches only the session's provider, unless `live.endpoint` names the voice server. */
@@ -1054,7 +1081,7 @@ export class LiveSessionController {
 		}
 		if (message.stopReason === "toolUse") {
 			logger.debug("Live delegation progress", { delegationId: pending.id, chars: text.length });
-			for (const chunk of chunkLiveContext(text)) {
+			for (const chunk of this.#contextChunks(text)) {
 				this.#queueSend(buildDelegationContextAppend(pending.id, chunk, "commentary"));
 			}
 			return;
@@ -1073,7 +1100,7 @@ export class LiveSessionController {
 		if (this.#deliveredAnswers.has(key)) return;
 		this.#deliveredAnswers.add(key);
 		const update = prompt.render(agentUpdateTemplate, { message: text });
-		for (const chunk of chunkLiveContext(update)) {
+		for (const chunk of this.#contextChunks(update)) {
 			this.#queueSend(buildSessionContextAppend(chunk, "speakable"));
 		}
 		logger.info("Live update delivered", { chars: text.length });
@@ -1113,7 +1140,7 @@ export class LiveSessionController {
 				this.#queueSend(buildResponseSpeak(text, delegationId));
 			} else {
 				const finalContext = prompt.render(agentFinalMessageTemplate, { message: text });
-				for (const chunk of chunkLiveContext(finalContext)) {
+				for (const chunk of this.#contextChunks(finalContext)) {
 					this.#queueSend(buildDelegationContextAppend(delegationId, chunk));
 				}
 			}
