@@ -8,6 +8,8 @@
 - The auth gateway now returns encrypted `rt1` reasoning traces as opaque `thinking_blocks` (streaming and not) instead of dropping them or showing them as reasoning text, and sends echoed `thinking_blocks` traces on to the SubQ model. A trace is never adopted as another model's own reasoning: a target that cannot replay traces drops it ([#23704](https://github.com/can1357/oh-my-pi/pull/23704) by [@RONNCC](https://github.com/RONNCC)).
 - Antigravity CLI now keeps its live conversation intact instead of replaying the transcript after tool results are compacted ([#23782](https://github.com/can1357/oh-my-pi/pull/23782) by [@eggpeat](https://github.com/eggpeat))
 - Fixed `omp usage` occasionally showing one OAuth credential's rate-limit windows under another credential (e.g. two Anthropic orgs on one account) when a response landed after the session switched credentials ([#23636](https://github.com/can1357/oh-my-pi/issues/23636)).
+- Fixed OpenAI-compatible providers (Chat Completions, Responses, Azure) sleeping out a `Retry-After` longer than `retry.maxDelayMs` for up to six attempts; the 429 now surfaces at once so retry and `retry.fallbackChains` can take over ([#23550](https://github.com/can1357/oh-my-pi/issues/23550)).
+- Fixed Mistral sessions failing with 400 "Expected at most one leading ThinkChunk" after a reasoning-loop continuation; replayed assistant turns now send a single thinking chunk ([#23096](https://github.com/can1357/oh-my-pi/issues/23096))
 
 ## [19.8.5] - 2026-12-20
 
@@ -22,7 +24,6 @@
 - Fixed Google AI Ultra showing an upgrade-your-subscription error when Google requires account verification; the error now keeps Google's verification link ([#23483](https://github.com/can1357/oh-my-pi/issues/23483)).
 - Fixed relay errors reading `upstream_http2_stream_error: Upstream HTTP/2 stream failed` ending the turn; they now auto-retry. Codex turns cut by a gateway's `upstream_stream_truncated` error event now retry instead of failing outright ([#23444](https://github.com/can1357/oh-my-pi/issues/23444), [#23487](https://github.com/can1357/oh-my-pi/issues/23487)).
 - Fixed in-band tool calls stopping after one is refused as incomplete. The refused call and its parse error are now shown to the model as written, without a zero-width space after `<` that the model previously copied into later calls ([#23472](https://github.com/can1357/oh-my-pi/issues/23472)).
-- Fixed OpenAI-compatible providers (Chat Completions, Responses, Azure) sleeping out a `Retry-After` longer than `retry.maxDelayMs` for up to six attempts; the 429 now surfaces at once so retry and `retry.fallbackChains` can take over ([#23550](https://github.com/can1357/oh-my-pi/issues/23550)).
 
 ## [19.8.3] - 2026-12-19
 
@@ -120,7 +121,6 @@
 - Fixed Antigravity CLI turns failing when tool call notifications arrive late.
 - OpenAI usage-policy refusals now end the request without retrying, even when a gateway reports them as a 5xx error ([#23151](https://github.com/can1357/oh-my-pi/pull/23151) by [@Xytronix](https://github.com/Xytronix)).
 - Fixed Z.ai Coding Plan sign-in after Z.ai retired its API key-copy endpoint. Sign-in now uses short-lived project tokens that renew automatically ([#22712](https://github.com/can1357/oh-my-pi/pull/22712) by [@rico-vz](https://github.com/rico-vz)).
-- Fixed Mistral sessions failing with 400 "Expected at most one leading ThinkChunk" after a reasoning-loop continuation; replayed assistant turns now send a single thinking chunk ([#23096](https://github.com/can1357/oh-my-pi/issues/23096))
 
 ## [19.7.0] - 2026-12-15
 
