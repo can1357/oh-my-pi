@@ -32,6 +32,7 @@ import type { OpenAICodexCompactionBody } from "@oh-my-pi/pi-ai/providers/openai
 import type { InputItem as CodexInputItem } from "@oh-my-pi/pi-ai/providers/openai-codex/request-transformer";
 import type { OpenAIResponsesOptions } from "@oh-my-pi/pi-ai/providers/openai-responses";
 import { joinTextContent } from "@oh-my-pi/pi-ai/utils/text-content";
+import { defuseToolMarkup } from "@oh-my-pi/pi-ai/utils/tool-markup-defuse";
 import { calculateOpenAIUsageAccounting } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import { isSurvivingAssistant } from "@oh-my-pi/pi-ai/providers/transform-messages";
 import { normalizeSystemPrompts, stripOpenAIResponsesOutputOnlyStatusesForReplay } from "@oh-my-pi/pi-ai/utils";
@@ -2129,14 +2130,18 @@ export async function compact(
 							},
 						)
 					: undefined;
-			const messages =
-				live?.messages ??
-				convertToLlm([
-					...(historySummary ? [historySummary] : []),
-					...(includeTail ? remoteMessages : remotePrefixMessages),
-				]);
-			const systemPrompt = live?.systemPrompt ?? remoteSystemPrompt;
 			const requestTools = live ? live.tools : summaryOptions.tools;
+			// Defused as a normal turn sends it, so the request shares that turn's cached prefix.
+			const { systemPrompt, messages } = defuseToolMarkup(model, {
+				systemPrompt: live?.systemPrompt ?? remoteSystemPrompt,
+				messages:
+					live?.messages ??
+					convertToLlm([
+						...(historySummary ? [historySummary] : []),
+						...(includeTail ? remoteMessages : remotePrefixMessages),
+					]),
+				tools: requestTools,
+			});
 			const hasHistory = messages.length > 0 || (historyBase?.length ?? 0) > 0;
 			const userMessages = convertToLlm(
 				[...messagesToSummarize, ...turnPrefixMessages, ...(includeTail ? recentMessages : [])].filter(
@@ -2341,16 +2346,19 @@ export async function compact(
 			includeTail: boolean,
 		): Promise<{ history: Array<Record<string, unknown>>; instructions: string }> => {
 			const live = await buildLiveRemoteContext(includeTail, previousReplacementHistory);
+			// Defused as a normal turn sends it, so the model reads the history it was shown.
+			const { systemPrompt, messages } = defuseToolMarkup(model, {
+				systemPrompt: live?.systemPrompt ?? summaryOptions.remoteSystemPrompt,
+				messages: live?.messages ?? convertToLlm(includeTail ? remoteMessages : remotePrefixMessages),
+				tools: live ? live.tools : summaryOptions.tools,
+			});
 			// The live history carries the replacement history in its summary.
-			const history = live
-				? buildOpenAiNativeHistory(live.messages, model, undefined, supportsOriginalDetail)
-				: buildOpenAiNativeHistory(
-						convertToLlm(includeTail ? remoteMessages : remotePrefixMessages),
-						model,
-						previousReplacementHistory,
-						supportsOriginalDetail,
-					);
-			const systemPrompt = live?.systemPrompt ?? summaryOptions.remoteSystemPrompt;
+			const history = buildOpenAiNativeHistory(
+				messages,
+				model,
+				live ? undefined : previousReplacementHistory,
+				supportsOriginalDetail,
+			);
 			return { history, instructions: systemPrompt?.join("\n\n") ?? SUMMARIZATION_SYSTEM_PROMPT };
 		};
 		// The input build awaits the host's live context: a failure there falls back too.
