@@ -12,6 +12,7 @@
 
 ### Changed
 
+- Settings approval prompts now show why the agent needs the change. Every `cfg://` write requires a reason ([#23716](https://github.com/can1357/oh-my-pi/pull/23716) by [@konovenski](https://github.com/konovenski)).
 - Changed addressing so an explicit agent address takes precedence over the viewed chat and a focused agent can be addressed from the composer
 - Long sessions spend less time saving messages between tool calls ([#22680](https://github.com/can1357/oh-my-pi/pull/22680) by [@itskaism](https://github.com/itskaism)).
 - Long sessions spend less time finding the last compaction during turn checks and prompt-cache bridge estimates ([#23024](https://github.com/can1357/oh-my-pi/pull/23024) by [@itskaism](https://github.com/itskaism)).
