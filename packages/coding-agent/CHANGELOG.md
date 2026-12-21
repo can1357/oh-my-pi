@@ -10,6 +10,10 @@
 
 - Claude Opus 5.6 and Sonnet 5.6 turns that fail schema enforcement are now discarded and retried at most three times.
 
+### Fixed
+
+- Tern shows the live `Thinking…` row with Hide Thinking Blocks on, without showing reasoning text or leaving a row in history ([#23830](https://github.com/can1357/oh-my-pi/issues/23830)).
+
 ## [19.8.8] - 2026-12-21
 
 ### Fixed
