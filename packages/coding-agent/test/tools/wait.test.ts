@@ -233,6 +233,11 @@ const answer = (body = "heliotrope", extra: Partial<IrcMessage> = {}) => send("M
 const waitAs = (agentId: string, manager = new AsyncJobManager({})) =>
 	new WaitTool(session(manager, agentId)).execute(`${agentId}-wait`, {});
 const childWait = (manager?: AsyncJobManager) => waitAs("Child", manager);
+/** `Child`'s wait as a later call of its message, once the calls before it have finished. */
+const batchedChildWait = (manager = new AsyncJobManager({})) =>
+	new WaitTool(session(manager, "Child")).execute("Child-wait", {}, undefined, undefined, {
+		toolCall: { earlierSettled: () => Promise.resolve() },
+	} as unknown as AgentToolContext);
 
 /** What reached the caller's session once a message ended its wait; the wait's own result carries none. */
 async function received(waiting: Promise<WaitResult>, caller: { delivered: IrcMessage[] }) {
@@ -1547,6 +1552,34 @@ describe("wait", () => {
 			const text = report(await elapse(tool, 5_000));
 			expect(text).toContain("`Child` is waiting on you");
 			expect(text).not.toContain("End your turn");
+		});
+
+		test("a subagent's wait behind finished calls of its batch does not block for a parent it asked nothing", async () => {
+			registerParentAndChild({ subagent: true });
+			const waiting = batchedChildWait();
+			expect(await stillPending(waiting)).toBe(false);
+			const result = await waiting;
+			expect(result).toMatchObject({ useless: true, noop: true });
+			expect(report(result)).toContain("Nothing to wait for");
+			expect(IrcBus.global().unansweredSends("Main", 0)).toHaveLength(0);
+			expect(AgentRegistry.global().awaits.waitersOn("Main")).toHaveLength(0);
+		});
+
+		test("a subagent's batched wait still blocks for its parent's answer to a question", async () => {
+			const { child } = registerParentAndChild({ subagent: true });
+			await ask();
+			expect(await blocksUntilAnswer(batchedChildWait(), child)).toMatchObject([answered]);
+		});
+
+		test("a subagent's batched wait still blocks on a job an earlier call left running", async () => {
+			registerParentAndChild({ subagent: true });
+			const manager = quietManager();
+			const run = Promise.withResolvers<string>();
+			const id = manager.register("bash", "build", async () => run.promise, { ownerId: "Child" });
+			const waiting = batchedChildWait(manager);
+			expect(await stillPending(waiting)).toBe(true);
+			run.resolve("built");
+			expect((await waiting).details?.jobs?.[0]).toMatchObject({ id, status: "completed" });
 		});
 
 		test("a subagent does not wait on a parent that waits on its result", async () => {

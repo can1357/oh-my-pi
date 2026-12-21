@@ -417,10 +417,10 @@ function skipLateRead(error: unknown, what: string): void {
 
 /**
  * Blocks on background jobs and services the calling agent started, or on
- * the reply to a message it sent this run, or (for a subagent) its live
- * parent's next message. Other agents' work never sustains a wait: a peer
- * owes no message. A reply wait ends once no agent asked can
- * still answer soon: each one finished its turn, is blocked on the caller
+ * the reply to a message it sent this run, or (for a subagent, unless other
+ * calls precede it in its batch) its live parent's next message. Other
+ * agents' work never sustains a wait: a peer owes no message. A reply wait
+ * ends once no agent asked can still answer soon: each one finished its turn, is blocked on the caller
  * itself (the cycle that would park both sides), is waiting on the user, or
  * is idle with nothing but a message to wake it. A wait that would block on
  * subagents waiting on the caller returns at once, naming them. While it
@@ -492,8 +492,10 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 		context?: AgentToolContext,
 	): Promise<AgentToolResult<CoordinationDetails>> {
 		// The earlier `task`/`bash`/`eval` calls of the batch register the jobs this call waits on.
+		let batched = false;
 		try {
 			const earlier = earlierCalls(context, signal, everyCall);
+			batched = earlier !== undefined;
 			if (earlier) await earlier;
 		} catch (error) {
 			// An interrupt (queued before this call, or landing while earlier calls run) ends the wait through the
@@ -594,7 +596,10 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 			const replies: PendingReplies = messaging
 				? pendingReplies(messaging)
 				: { from: [], blocked: [], onUser: [], stalled: [], stopped: [], elsewhere: [] };
-			if (replies.from.length === 0) {
+			// Behind other calls, a wait is for what they started. When they left nothing running, it must not turn
+			// into a wait for a parent the caller asked nothing: only a wait of its own is one.
+			const strayParentWait = batched && replies.from.length === 1 && replies.from[0] === replies.parent;
+			if (replies.from.length === 0 || strayParentWait) {
 				// An idle poll, not a failure: `useless` lets compaction elide it and
 				// `noop` feeds the loop guard's empty-poll streak, so repeated empty
 				// polls trip it despite the wait exemption, unless an interrupt (news
@@ -618,7 +623,7 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 					content: [
 						{
 							type: "text",
-							text: `Nothing to wait for: ${noReplyText(replies)}${gone ? `\nFinished earlier:${gone}` : ""}`,
+							text: `Nothing to wait for: ${noReplyText(replies)}${strayParentWait ? " To wait for your parent's next message, call `wait` on its own." : ""}${gone ? `\nFinished earlier:${gone}` : ""}`,
 						},
 					],
 					details: { op: "wait", jobs: [] },

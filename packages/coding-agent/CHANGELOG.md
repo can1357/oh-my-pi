@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- A subagent that sends `wait` together with a command that finishes right away no longer blocks for up to 4 minutes on its parent, or shows up as blocked on it.
+
 ## [19.8.8] - 2026-12-21
 
 ### Fixed
