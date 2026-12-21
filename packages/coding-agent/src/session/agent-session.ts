@@ -3655,9 +3655,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 		if (config.evalSpeculation) {
 			const { store, host } = config.evalSpeculation;
-			const authorize = (toolCall: ToolCall, args: Readonly<Record<string, unknown>>): boolean => {
+			const authorize = async (toolCall: ToolCall, args: Readonly<Record<string, unknown>>): Promise<boolean> => {
 				const tool = this.agent.state.tools.find(tool => tool.name === toolCall.name);
-				return tool !== undefined && host.authorizeLaunch({ tool, toolCall, args }).allowed;
+				return tool !== undefined && (await host.authorizeLaunch({ tool, toolCall, args })).allowed;
 			};
 			this.agent.setAssistantMessageEventInterceptor((message, assistantMessageEvent) => {
 				store.observeEvent({ type: "message_update", message, assistantMessageEvent }, authorize);

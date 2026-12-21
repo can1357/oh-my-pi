@@ -19,13 +19,16 @@ export interface StreamedEvalCell {
 	language: SpeculationLanguage;
 }
 
-type AuthorizeEvalSpeculation = (toolCall: ToolCall, args: Readonly<Record<string, unknown>>) => boolean;
+type AuthorizeEvalSpeculation = (
+	toolCall: ToolCall,
+	args: Readonly<Record<string, unknown>>,
+) => boolean | Promise<boolean>;
 
 /** A source prefix cannot rule out a binding that appears later in the cell. */
 export function streamedEvalCell(
 	event: AgentEvent,
 	authorize?: AuthorizeEvalSpeculation,
-): StreamedEvalCell | undefined {
+): StreamedEvalCell | undefined | Promise<StreamedEvalCell | undefined> {
 	if (event.type !== "message_update" || event.message.role !== "assistant") return undefined;
 	const assistantEvent = event.assistantMessageEvent;
 	if (assistantEvent.type !== "toolcall_delta" && assistantEvent.type !== "toolcall_end") return undefined;
@@ -45,8 +48,11 @@ export function streamedEvalCell(
 		}
 	}
 	if (!isRecord(args) || args.language !== "js" || typeof args.code !== "string") return undefined;
-	if (authorize && !authorize(toolCall, args)) return undefined;
-	return { code: args.code, language: args.language };
+	const cell: StreamedEvalCell = { code: args.code, language: args.language };
+	if (!authorize) return cell;
+	const allowed = authorize(toolCall, args);
+	if (typeof allowed === "boolean") return allowed ? cell : undefined;
+	return allowed.then(ok => (ok ? cell : undefined));
 }
 
 /** A complete, fully-literal bridge call recovered from partial cell source. */
@@ -160,6 +166,7 @@ export class EvalSpeculationStore {
 	readonly #maxPerTurn: () => number;
 	#entries = new Map<string, SpeculationEntry[]>();
 	#launched = 0;
+	#approvalEpoch = 0;
 
 	constructor(options: EvalSpeculationOptions) {
 		this.#run = options.run;
@@ -174,8 +181,18 @@ export class EvalSpeculationStore {
 
 	observeEvent(event: AgentEvent, authorize: AuthorizeEvalSpeculation): void {
 		if (!this.#isEnabled() || this.#launched >= this.#maxPerTurn()) return;
+		const epoch = this.#approvalEpoch;
 		const cell = streamedEvalCell(event, authorize);
-		if (cell) this.observe(cell.code, cell.language);
+		if (cell instanceof Promise) {
+			void cell.then(
+				approved => {
+					if (approved && this.#approvalEpoch === epoch) this.observe(approved.code, approved.language);
+				},
+				() => logger.debug("Skipping eval speculation after approval failed"),
+			);
+		} else if (cell) {
+			this.observe(cell.code, cell.language);
+		}
 	}
 
 	/**
@@ -232,6 +249,8 @@ export class EvalSpeculationStore {
 	 * once: completions are non-deterministic, so two call sites must not share a result.
 	 */
 	claim(name: string, args: Record<string, unknown>): Promise<SpeculationClaim> | undefined {
+		// Once the real call starts, a late approval would bill it twice.
+		this.#approvalEpoch++;
 		if (!this.#isEnabled()) return undefined;
 		const entry = this.#entries.get(speculationKey(name, args))?.find(candidate => !candidate.claimed);
 		if (!entry) return undefined;
@@ -257,6 +276,7 @@ export class EvalSpeculationStore {
 
 	/** Abort every unclaimed speculation and drop the turn's state. */
 	reset(): void {
+		this.#approvalEpoch++;
 		let aborted = 0;
 		for (const list of this.#entries.values()) {
 			for (const entry of list) {

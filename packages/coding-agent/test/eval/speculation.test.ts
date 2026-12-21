@@ -302,6 +302,28 @@ function streamEvent(
 }
 
 describe("streamed eval cell extraction", () => {
+	test("launches only after approval and discards late decisions after a claim or reset", async () => {
+		const { instance, calls } = store({});
+		const event = streamEvent({ name: "eval", arguments: { language: "js", code: 'completion("p")' } });
+		const gate = Promise.withResolvers<boolean>();
+		instance.observeEvent(event, () => gate.promise);
+		expect(calls).toBeEmpty();
+		gate.resolve(true);
+		await timers.setImmediate();
+		expect(calls.map(call => call.args.prompt)).toEqual(["p"]);
+		instance.reset();
+
+		instance.observeEvent(event, async () => false);
+		await timers.setImmediate();
+		instance.observeEvent(event, async () => true);
+		expect(instance.claim(SPECULATED_BRIDGE_TOOL, { prompt: "p" })).toBeUndefined();
+		await timers.setImmediate();
+		instance.observeEvent(event, async () => true);
+		instance.reset();
+		await timers.setImmediate();
+		expect(calls).toHaveLength(1);
+	});
+
 	test("recovers a complete JavaScript cell before the tool-call end event", () => {
 		const args = { language: "js" as const, code: 'completion("p")' };
 		const event = streamEvent(
