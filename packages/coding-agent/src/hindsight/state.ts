@@ -6,7 +6,7 @@ import { findPersistedRecall, persistRecall } from "../memory-backend/recall-ent
 import type { MemoryPromptPreparation } from "../memory-backend/types";
 import type { AgentSession } from "../session/agent-session";
 import { type BankScope, ensureBankExists, type HindsightBankSet } from "./bank";
-import type { HindsightClientApi } from "./client";
+import type { HindsightClientApi, MentalModelSummary, RetainResponse } from "./client";
 import type { HindsightConfig } from "./config";
 import {
 	composeRecallQuery,
@@ -24,6 +24,7 @@ import {
 	tryLoadMentalModelsBlock,
 } from "./mental-models";
 import { countUserTurns, extractMessages, retentionStart } from "./transcript";
+import { HindsightOperationTracker } from "./operations";
 import {
 	type DrainResult,
 	HindsightOutbox,
@@ -38,6 +39,8 @@ export const HINDSIGHT_NOTICE_SOURCE = "Hindsight";
 const RETAIN_FLUSH_BATCH_SIZE = 16;
 const RETAIN_FLUSH_INTERVAL_MS = 5_000;
 const RETAIN_RETRY_MAX_MS = 30 * 60 * 1000;
+const OPERATION_POLL_INITIAL_MS = 1_000;
+const OPERATION_POLL_MAX_MS = 30 * 60 * 1000;
 const MENTAL_MODEL_LOAD_TIMED_OUT = Symbol("mental-model-load-timed-out");
 
 /**
@@ -117,6 +120,13 @@ export class HindsightRetainQueue {
 	#pending = 0;
 	/** Consecutive drains stopped by a retryable failure; drives the retry backoff. */
 	#failures = 0;
+	#operationTracker?: HindsightOperationTracker;
+	#operationTimer?: NodeJS.Timeout;
+	#operationPollAt = 0;
+	#operationPollDelay = OPERATION_POLL_INITIAL_MS;
+	#operationPolling?: Promise<void>;
+	/** Ends the status requests in flight when the queue is disposed. */
+	readonly #operationAbort = new AbortController();
 
 	constructor(state: HindsightSessionState, agentDir: string) {
 		this.#state = state;
@@ -133,6 +143,7 @@ export class HindsightRetainQueue {
 			apiToken: state.config.hindsightApiToken,
 			client: state.client,
 			ensureBank: () => ensureBankExists(state.client, state.bankId, state.config, state.banksSet),
+			onAccepted: response => this.trackRetainResponse(response),
 		});
 		return this.#outbox;
 	}
@@ -180,6 +191,117 @@ export class HindsightRetainQueue {
 	/** Runs a direct send that supersedes a pending snapshot apart from this process's drains of the destination. */
 	deliverExclusively<T>(deliver: () => Promise<T>): Promise<T> {
 		return this.#getOutbox().deliverExclusively(deliver);
+	}
+
+	/** Persists async retain handles from a 2xx response and schedules status checks. */
+	async trackRetainResponse(response: RetainResponse): Promise<void> {
+		try {
+			if (!(await this.#getOperationTracker().record(response)) || this.#closed) return;
+			if (this.#state.aliasOf) return;
+			this.#operationPollDelay = OPERATION_POLL_INITIAL_MS;
+			this.#scheduleOperationPoll(OPERATION_POLL_INITIAL_MS);
+		} catch (err) {
+			const errorText = err instanceof Error ? err.message : String(err);
+			logger.warn("Hindsight: could not track retain operation", { bankId: this.#state.bankId, error: errorText });
+			this.#state.session.emitNotice(
+				"warning",
+				`Hindsight memory retention status could not be tracked: ${memoryNoticeErrorText(errorText)}`,
+				HINDSIGHT_NOTICE_SOURCE,
+			);
+		}
+	}
+
+	/** Schedules checks for async retains persisted by an earlier session or a subagent alias. */
+	resumeOperationTracking(): void {
+		if (this.#closed || this.#state.aliasOf || this.#operationTimer || this.#operationPolling) return;
+		this.#scheduleOperationPoll(OPERATION_POLL_INITIAL_MS);
+	}
+
+	#getOperationTracker(): HindsightOperationTracker {
+		this.#operationTracker ??= new HindsightOperationTracker({
+			dir: this.#getOutbox().destinationDir,
+			bankId: this.#state.bankId,
+			client: this.#state.client,
+		});
+		return this.#operationTracker;
+	}
+
+	#scheduleOperationPoll(delay: number): void {
+		if (this.#closed) return;
+		const at = Date.now() + delay;
+		if (this.#operationTimer && at >= this.#operationPollAt) return;
+		clearTimeout(this.#operationTimer);
+		this.#operationPollAt = at;
+		this.#operationTimer = setTimeout(() => {
+			this.#operationTimer = undefined;
+			this.#operationPollAt = 0;
+			void this.#pollOperations();
+		}, delay);
+		this.#operationTimer.unref?.();
+	}
+
+	#pollOperations(): Promise<void> {
+		if (this.#operationPolling) {
+			this.#scheduleOperationPoll(OPERATION_POLL_INITIAL_MS);
+			return this.#operationPolling;
+		}
+		const run = this.#runOperationPoll().finally(() => {
+			if (this.#operationPolling === run) this.#operationPolling = undefined;
+		});
+		this.#operationPolling = run;
+		return run;
+	}
+
+	async #runOperationPoll(): Promise<void> {
+		let pending = false;
+		try {
+			const result = await this.#getOperationTracker().poll({ signal: this.#operationAbort.signal });
+			const failed = result.failures.filter(failure => !failure.expired);
+			const expired = result.failures.filter(failure => failure.expired);
+			const shown = failed[0] ?? expired[0];
+			if (shown) {
+				const operationId = memoryNoticeErrorText(shown.operationId);
+				const errorText = memoryNoticeErrorText(shown.errorMessage);
+				let message: string;
+				if (failed.length > 0) {
+					const prefix =
+						failed.length === 1
+							? `Hindsight memory retention failed for operation ${operationId}`
+							: `Hindsight memory retention failed for ${failed.length} operations (first ${operationId})`;
+					const more = expired.length > 0 ? ` (${expired.length} more could not be confirmed)` : "";
+					message = `${prefix}: ${errorText}${more}`;
+				} else {
+					const prefix =
+						expired.length === 1
+							? `Hindsight memory retention status could not be confirmed for operation ${operationId}`
+							: `Hindsight memory retention status could not be confirmed for ${expired.length} operations (first ${operationId})`;
+					message = `${prefix}: ${errorText}`;
+				}
+				this.#state.session.emitNotice("warning", message, HINDSIGHT_NOTICE_SOURCE);
+				logger.warn("Hindsight: memory retention operations failed", {
+					bankId: this.#state.bankId,
+					operations: result.failures.map(failure => ({
+						operationId: failure.operationId,
+						error: failure.errorMessage,
+					})),
+				});
+			}
+			pending = result.pending > 0;
+		} catch (err) {
+			logger.warn("Hindsight: could not check retain operation status", {
+				bankId: this.#state.bankId,
+				error: String(err),
+			});
+			// The store could not be read or updated, so nothing says the operations are settled.
+			pending = true;
+		}
+		if (this.#closed) return;
+		if (pending) {
+			this.#operationPollDelay = Math.min(OPERATION_POLL_MAX_MS, this.#operationPollDelay * 2);
+			this.#scheduleOperationPoll(this.#operationPollDelay);
+		} else {
+			this.#operationPollDelay = OPERATION_POLL_INITIAL_MS;
+		}
 	}
 
 	#schedule(delay: number): void {
@@ -277,6 +399,11 @@ export class HindsightRetainQueue {
 			clearTimeout(this.#timer);
 			this.#timer = undefined;
 		}
+		this.#operationAbort.abort();
+		if (this.#operationTimer) {
+			clearTimeout(this.#operationTimer);
+			this.#operationTimer = undefined;
+		}
 	}
 }
 
@@ -344,6 +471,12 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 	 */
 	mentalModelsLoadPromise?: Promise<void>;
 	#mentalModelsLoadGeneration = 0;
+	/** Models whose last refresh failed, held until a turn starts: nothing listens for notices during startup. */
+	#failedMentalModels: MentalModelSummary[] = [];
+	/** Latest list request. Unlike the load generation it survives the first-turn deadline, so a late list still warns. */
+	#mentalModelsListRequest = 0;
+	/** Failures already shown, as `<id> <failure time>`. Kept across `/new`: the user has seen them. */
+	readonly #warnedMentalModelFailures = new Set<string>();
 	unsubscribe?: () => void;
 	/** Alias states delegate persistence config to a primary parent state. */
 	aliasOf?: HindsightSessionStateApi;
@@ -560,7 +693,7 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 		await ensureBankExists(this.client, this.bankId, this.config, this.banksSet);
 		const send = async () => {
 			options.signal?.throwIfAborted();
-			await this.client.retain(this.bankId, transcript, {
+			const response = await this.client.retain(this.bankId, transcript, {
 				documentId,
 				context: this.config.retainContext,
 				metadata: { session_id: this.sessionId },
@@ -571,6 +704,7 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 				updateMode: "replace",
 				signal: options.signal,
 			});
+			await this.retainQueue.trackRetainResponse(response);
 			try {
 				if (retainFullWindow) {
 					// The live transcript holds every turn a pending snapshot of this document does, whoever
@@ -733,6 +867,7 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 		if (this.config.mentalModelsEnabled && this.mentalModelsLoadPromise && this.mentalModelsLoadedAt === undefined) {
 			await Promise.race([this.mentalModelsLoadPromise, Bun.sleep(MENTAL_MODEL_FIRST_TURN_DEADLINE_MS)]);
 		}
+		this.#warnFailedMentalModels();
 
 		if (!this.config.autoRecall || this.hasRecalledForFirstTurn) return undefined;
 
@@ -768,6 +903,32 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 			context: context ?? undefined,
 			commit: () => this.#commitRecall(generation, context ?? "", true),
 		};
+	}
+
+	/** Warns once per failure about models that keep outdated content until the user refreshes them. */
+	#warnFailedMentalModels(): void {
+		const fresh = this.#failedMentalModels.filter(
+			model => !this.#warnedMentalModelFailures.has(`${model.id} ${model.last_refresh_failed_at}`),
+		);
+		this.#failedMentalModels = [];
+		if (fresh.length === 0) return;
+		for (const model of fresh) this.#warnedMentalModelFailures.add(`${model.id} ${model.last_refresh_failed_at}`);
+		const ids = memoryNoticeErrorText(fresh.map(model => `"${model.id}"`).join(", "));
+		// `/memory mm refresh` reads its id up to the first space, so a longer id would name another model.
+		const spaced = fresh.filter(model => /\s/.test(model.id)).length;
+		let message: string;
+		if (fresh.length === 1) {
+			const how = spaced
+				? "refresh it in the Hindsight UI or API"
+				: `run /memory mm refresh ${memoryNoticeErrorText(fresh[0].id)}`;
+			message = `Mental model ${ids} may be outdated: its last refresh failed, and it stays as is until you ${how}`;
+		} else {
+			let how = "Run /memory mm refresh <id> for each";
+			if (spaced === fresh.length) how = "Use the Hindsight UI or API";
+			else if (spaced) how += " (ids with spaces: use the Hindsight UI or API)";
+			message = `${fresh.length} mental models may be outdated: their last refresh failed, and they stay as is until you refresh them: ${ids}. ${how}. /memory mm list marks them all`;
+		}
+		this.session.emitNotice("warning", message, HINDSIGHT_NOTICE_SOURCE);
 	}
 
 	/** Adopts a first-turn recall unless a newer turn or reset superseded it; `""` means it found nothing. */
@@ -886,12 +1047,17 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 		previousSnippet: string | undefined,
 		reason: "MM load" | "MM reload" | "MM transcript reload",
 	): Promise<void> {
+		const request = ++this.#mentalModelsListRequest;
+		// An unshown older list may name a model that has been refreshed since.
+		this.#failedMentalModels = [];
 		const result = await tryLoadMentalModelsBlock(
 			this.client,
 			this.bankId,
 			this.config.mentalModelMaxRenderChars,
 			this.recallTags,
 		);
+		// Kept even when the load missed the first-turn deadline: the warning never touches the prompt.
+		if (result.ok && request === this.#mentalModelsListRequest) this.#failedMentalModels = result.failed;
 		if (generation !== this.#mentalModelsLoadGeneration) return;
 		if (!result.ok) {
 			this.mentalModelsLoadedAt = Date.now();
@@ -919,6 +1085,7 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 
 	attachSessionListeners(): void {
 		this.unsubscribe?.();
+		this.retainQueue.resumeOperationTracking();
 		this.unsubscribe = this.session.subscribe(event => {
 			// The run's `agent_end` waits until no job, child agent or peer can resume it;
 			// a yielded pause is the model finishing its turn while such work keeps the run
@@ -929,6 +1096,7 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 				// is settled. The queue is also debounced/size-bounded, but
 				// flushing here keeps the bank fresh between turns.
 				void this.flushRetainQueue();
+				this.retainQueue.resumeOperationTracking();
 				// Mental models are deliberately NOT re-listed here. Rewriting the
 				// cached <mental_models> block mid-session changes the base system
 				// prompt bytes and busts the provider prompt-cache prefix (#11961).
@@ -943,6 +1111,7 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 	dispose(): void {
 		this.#recallGeneration++;
 		this.#mentalModelsLoadGeneration++;
+		this.#mentalModelsListRequest++;
 		this.unsubscribe?.();
 		this.unsubscribe = undefined;
 		this.retainQueue.dispose();

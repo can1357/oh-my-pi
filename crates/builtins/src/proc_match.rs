@@ -999,7 +999,11 @@ fn select_processes(
 		.collect();
 	let exclude_ancestors = options.ignore_ancestors
 		|| (cfg!(target_os = "macos") && !options.include_ancestors && !options.invert);
-	let mut forbidden = HashSet::from([host_pid]);
+	let mut forbidden = HashSet::new();
+	if exclude_ancestors || mode != ProcMatchMode::Grep {
+		// `pgrep` runs in-process, so `host_pid` is the caller rather than a separate child.
+		forbidden.insert(host_pid);
+	}
 	if exclude_ancestors {
 		let mut current = by_pid.get(&host_pid).copied().flatten();
 		while let Some(pid) = current {
@@ -1231,6 +1235,61 @@ mod tests {
 			run_proc::<PgrepCommand>(&["pgrep", "-a", "-f", "-p", &pid, "."], None).await;
 		zombie.wait().expect("reap zombie");
 		assert_eq!((code, stdout), (0, format!("{pid} [true] <defunct>\n")), "{stderr}");
+	}
+
+	#[cfg(feature = "util.pgrep")]
+	#[tokio::test]
+	async fn pgrep_includes_host_process_unless_ancestors_are_excluded() {
+		use crate::{host::run_proc, pgrep::PgrepCommand};
+
+		let host_pid = std::process::id() as i32;
+		let pid = host_pid.to_string();
+		let include: &[&str] = if cfg!(target_os = "macos") { &["pgrep", "-a"] } else { &["pgrep"] };
+
+		let by_pid: Vec<&str> = include.iter().copied().chain(["-p", &pid]).collect();
+		assert_eq!(
+			run_proc::<PgrepCommand>(&by_pid, None).await,
+			(0, format!("{pid}\n"), String::new())
+		);
+
+		#[cfg(unix)]
+		{
+			let euid = nix::unistd::geteuid().as_raw().to_string();
+			let host_name = proc_snapshot::ProcInfo::all()
+				.into_iter()
+				.find(|process| process.pid() == host_pid)
+				.expect("host process in snapshot")
+				.match_name();
+			let mut name = String::with_capacity(host_name.len());
+			for ch in host_name.chars() {
+				if ".^$*+?()[]{}|\\".contains(ch) {
+					name.push('\\');
+				}
+				name.push(ch);
+			}
+			let by_name: Vec<&str> =
+				include.iter().copied().chain(["-x", "-u", &euid, &name]).collect();
+			let (code, stdout, stderr) = run_proc::<PgrepCommand>(&by_name, None).await;
+			assert_eq!(code, 0, "{stderr}");
+			assert!(stdout.lines().any(|line| line == pid), "missing host pid {pid} in {stdout:?}");
+			let excluded_by_name = ["pgrep", "-A", "-x", "-u", &euid, &name];
+			let (_, excluded_out, stderr) = run_proc::<PgrepCommand>(&excluded_by_name, None).await;
+			assert!(!excluded_out.lines().any(|line| line == pid), "{stderr}: {excluded_out:?}");
+		}
+
+		assert_eq!(
+			run_proc::<PgrepCommand>(&["pgrep", "-A", "-p", &pid], None).await,
+			(1, String::new(), String::new())
+		);
+		if cfg!(target_os = "macos") {
+			assert_eq!(
+				run_proc::<PgrepCommand>(&["pgrep", "-p", &pid], None).await,
+				(1, String::new(), String::new())
+			);
+			let (_, inverted, stderr) =
+				run_proc::<PgrepCommand>(&["pgrep", "-v", "-p", &i32::MAX.to_string()], None).await;
+			assert!(inverted.lines().any(|line| line == pid), "{stderr}: {inverted:?}");
+		}
 	}
 
 	#[cfg(all(target_os = "linux", feature = "util.pkill"))]
