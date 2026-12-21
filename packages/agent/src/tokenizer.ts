@@ -584,9 +584,22 @@ export class Tokenizer {
 		// execution guard covers `!!`/`$$` only.
 		if (isExcludedFromContext(message)) return 0;
 		if (message.role !== "assistant") return this.#counter.count(message);
-		const plan = this.#replayPlan(message, excludeEncryptedReasoning, latestTurn);
-		if (payload !== "opaque") return this.#counter.count(message, plan);
-		return this.#countAssistantWithOpaqueReplay(message, plan, excludeEncryptedReasoning, latestTurn);
+		const replayed = this.#replayedReasoningTokens(message);
+		const plan = this.#replayPlan(message, excludeEncryptedReasoning, latestTurn, replayed);
+		// Unreported reasoning prices its signature; clear thinking text so the summary is not counted twice.
+		const target =
+			replayed === null &&
+			plan.signatures &&
+			message.content.some(block => block.type === "thinking" && block.thinking)
+				? {
+						...message,
+						content: message.content.map(block =>
+							block.type === "thinking" && block.thinking ? { ...block, thinking: "" } : block,
+						),
+					}
+				: message;
+		if (payload !== "opaque") return this.#counter.count(target, plan);
+		return this.#countAssistantWithOpaqueReplay(target, plan, excludeEncryptedReasoning, latestTurn);
 	}
 
 	/** Count the replayed summary once and strip opaque bytes before handing the turn to MessageCounter. */
@@ -651,13 +664,17 @@ export class Tokenizer {
 	 * How `message` reaches this reader under pi-ai's replay rules, for the
 	 * native count to apply block by block.
 	 */
-	#replayPlan(message: AssistantMessage, excludeEncryptedReasoning: boolean, latestTurn: boolean): natives.ReplayPlan {
+	#replayPlan(
+		message: AssistantMessage,
+		excludeEncryptedReasoning: boolean,
+		latestTurn: boolean,
+		replayed: number | null | undefined,
+	): natives.ReplayPlan {
 		// Replayed native Responses reasoning is billed as input at the turn's
 		// reported reasoning tokens, not at its ~3x larger ciphertext size, so it
 		// is a token price and counts in both arms. Its thinking signature never
 		// reaches the wire then (the payload items replay instead); a turn whose
 		// backend reported no reasoning tokens keeps the signature as its price.
-		const replayed = this.#replayedReasoningTokens(message);
 		const replaysPayload = typeof replayed === "number";
 		const signaturesPriced = this.thinkingReplayTokens === "signature";
 		// Providers charge for the opaque payload that rides alongside the
@@ -669,9 +686,10 @@ export class Tokenizer {
 		// native server-tool blocks with it: their local byte size diverges
 		// from provider billing.
 		const chargesPayload = !excludeEncryptedReasoning && signaturesPriced && this.#receivesReasoningPayload(message);
+		const signatures = chargesPayload && !replaysPayload;
 		return {
-			thinking: this.#thinkingReplay(message),
-			signatures: chargesPayload && !replaysPayload,
+			thinking: this.#thinkingReplay(message, replayed !== undefined && !signatures),
+			signatures,
 			redacted: chargesPayload,
 			serverTools: !excludeEncryptedReasoning,
 			reasoningTokens: replaysPayload ? replayed : 0,
@@ -693,7 +711,7 @@ export class Tokenizer {
 	}
 
 	/** What this reader receives of `message`'s thinking blocks. */
-	#thinkingReplay(message: AssistantMessage): natives.ThinkingReplay {
+	#thinkingReplay(message: AssistantMessage, dropsNativeResponsesThinking: boolean): natives.ThinkingReplay {
 		const model = this.#model;
 		if (this.#filtersReasoningHistory && model !== undefined) {
 			// A filtering Responses reader replays no reasoning item. Another
@@ -713,6 +731,7 @@ export class Tokenizer {
 				content.some(block => block.type === "text" || block.type === "toolCall");
 			return rebuilt ? natives.ThinkingReplay.Text : natives.ThinkingReplay.Dropped;
 		}
+		if (dropsNativeResponsesThinking) return natives.ThinkingReplay.Dropped;
 		const reader = this.#reasoningReader;
 		if (reader?.api === "ollama-chat") {
 			// `transformMessages` drops another model's empty thinking and demotes
