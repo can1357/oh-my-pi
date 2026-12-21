@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added the `venice` web-search grounding for Venice models, so they search through Venice's search API on the model's own key ([#22108](https://github.com/can1357/oh-my-pi/pull/22108) by [@Xytronix](https://github.com/Xytronix))
+
 ## [19.8.6] - 2026-12-20
 
 ### Fixed

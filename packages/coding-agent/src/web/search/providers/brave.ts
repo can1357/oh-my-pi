@@ -33,7 +33,7 @@ const RECENCY_MAP: Record<"day" | "week" | "month" | "year", "pd" | "pw" | "pm" 
  * date bounds map onto the native `freshness` param, so `before:`/`after:`
  * tokens are stripped from the rebuilt query string.
  */
-const BRAVE_QUERY_SYNTAX: QuerySyntax = { ...GOOGLE_QUERY_SYNTAX, dateRange: false };
+export const BRAVE_QUERY_SYNTAX: QuerySyntax = { ...GOOGLE_QUERY_SYNTAX, dateRange: false };
 
 /**
  * Freshness param: explicit `after:`/`before:` bounds win over the
