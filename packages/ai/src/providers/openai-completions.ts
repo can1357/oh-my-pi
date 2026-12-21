@@ -2925,16 +2925,19 @@ export function convertMessages(
 			// Filter out empty thinking blocks to avoid API validation errors
 			const nonEmptyThinkingBlocks = thinkingBlocks.filter(b => b.thinking && b.thinking.trim().length > 0);
 			if (compat.mistralReasoningContentParts && nonEmptyThinkingBlocks.length > 0) {
-				// Mistral Medium 3.5 reads thinking from ordered content parts,
-				// not a top-level reasoning_content field. Preserve boundaries
-				// across mixed thinking/text and tool-call assistant turns.
-				const parts: Array<ChatCompletionContentPartText | ChatCompletionMistralThinkingPart> = [];
-				for (const block of msg.content) {
-					if (block.type === "thinking" && block.thinking.trim()) {
-						parts.push({ type: "thinking", thinking: [{ type: "text", text: block.thinking.toWellFormed() }] });
-					} else if (block.type === "text" && block.text.trim()) {
-						parts.push({ type: "text", text: block.text.toWellFormed() });
-					}
+				// Mistral reads thinking from content parts, not a top-level
+				// reasoning_content field, and rejects more than one leading
+				// ThinkChunk (400). Fold every thinking block (e.g. a loop-guard cut
+				// plus its continuation) into one leading chunk, one TextChunk per
+				// block, then the text parts in order.
+				const parts: Array<ChatCompletionContentPartText | ChatCompletionMistralThinkingPart> = [
+					{
+						type: "thinking",
+						thinking: nonEmptyThinkingBlocks.map(b => ({ type: "text", text: b.thinking.toWellFormed() })),
+					},
+				];
+				for (const block of nonEmptyTextBlocks) {
+					parts.push({ type: "text", text: block.text.toWellFormed() });
 				}
 				assistantMsg.content = parts;
 			} else if (nonEmptyThinkingBlocks.length > 0) {
