@@ -155,6 +155,30 @@ describe("ACP event mapper", () => {
 		}
 	});
 
+	it("reports a list committed outside the todo tool as a plan update", () => {
+		const phases = [
+			{
+				name: "Work",
+				tasks: [
+					{ content: "a", status: "completed" as const },
+					{ content: "b", status: "in_progress" as const },
+				],
+			},
+		];
+		expect(map({ type: "todo_updated", phases })).toEqual([
+			{
+				sessionId: "session-1",
+				update: {
+					sessionUpdate: "plan",
+					entries: [
+						{ content: "a", priority: "medium", status: "completed" },
+						{ content: "b", priority: "medium", status: "in_progress" },
+					],
+				},
+			},
+		]);
+	});
+
 	it("emits final assistant text only when no text delta streamed", () => {
 		const message = makeAssistantMessage("final response");
 		const progressFor = () => {
