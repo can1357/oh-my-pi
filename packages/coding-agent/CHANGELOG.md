@@ -213,6 +213,7 @@
 
 - Removed the Factory Droid provider (`factory-droid`), its `/login factory-droid` sign-in, and its credit-rate badges from the model picker ([#23382](https://github.com/can1357/oh-my-pi/pull/23382) by [@Xytronix](https://github.com/Xytronix)).
 - When a background Anthropic server compaction fails because the connection drops (for example `The socket connection was closed unexpectedly`), the next configured compaction method runs instead of `remote` being retried until context passes the threshold ([#23377](https://github.com/can1357/oh-my-pi/issues/23377))
+- A long OpenCode Go usage limit (`GoUsageLimitError`) no longer skips Go's free models in `retry.fallbackChains`; only Go's priced models are passed over ([#23359](https://github.com/can1357/oh-my-pi/issues/23359)).
 - Edit headers (`@@:open`, `@@:find`, `@@:rep` …) that the model copies from a file, page or message into an edit are written as text instead of opening another file or starting another operation, with every model (reported by [@radkawar](https://github.com/radkawar)).
 - A collab guest no longer runs turns of its own: scheduled prompts in the host's transcript, `/btw` and continue/retry stay with the host, so the guest's credentials never reach the host's model endpoint.
 - Page data shaped like a serialized function (`{__omp_fn: …}`) passed back to a browser or computer helper is treated as data instead of being compiled in omp's process.
