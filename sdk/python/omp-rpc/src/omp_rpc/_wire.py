@@ -724,6 +724,8 @@ class SessionState:
     """Larger context windows are on (`/extended-context`)."""
     computer_active: bool = False
     """Computer use is loaded in this session (`/computer`)."""
+    dictation_available: bool = False
+    """`dictation_start` can start: speech-to-text is on (`stt.enabled`) and, in offline mode, a `modelRoles.dictation` model matches the session provider."""
     slow_mode_supported: bool = False
     """`/slow` applies to the active model."""
     slow_mode_enabled: bool = False
@@ -2323,6 +2325,7 @@ def parse_session_state(value: object, path: str = "SessionState") -> SessionSta
         fast_mode_supported=optional(payload, "fastModeSupported", decode_bool, path),
         extended_context_enabled=defaulted(payload, "extendedContextEnabled", decode_bool, path, False),
         computer_active=defaulted(payload, "computerActive", decode_bool, path, False),
+        dictation_available=defaulted(payload, "dictationAvailable", decode_bool, path, False),
         slow_mode_supported=defaulted(payload, "slowModeSupported", decode_bool, path, False),
         slow_mode_enabled=defaulted(payload, "slowModeEnabled", decode_bool, path, False),
         slow_mode_scope=optional(payload, "slowModeScope", _decode_slow_mode_scope, path),
@@ -4171,11 +4174,13 @@ class WireClient:
         params["name"] = name
         self._command("set_session_name", params)
 
-    def handoff(self, custom_instructions: str | None = None) -> HandoffResult | None:
-        """Hand the conversation off to a fresh session; null when no handoff was produced."""
+    def handoff(self, *, custom_instructions: str | None = None, local: bool | None = None) -> HandoffResult | None:
+        """Hand the conversation off to a fresh session, or with `local` save a model-free brief and keep the session; null when no handoff was produced."""
         params: dict[str, object] = {}
         if custom_instructions is not None:
             params["customInstructions"] = custom_instructions
+        if local is not None:
+            params["local"] = local
         data = self._command("handoff", params)
         return None if data is None else parse_handoff_result(data, "handoff")
 

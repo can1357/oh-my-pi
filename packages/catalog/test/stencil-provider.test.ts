@@ -3,6 +3,7 @@ import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { resolveCatalogPolicy } from "@oh-my-pi/pi-catalog/compat/catalog-policy";
 import { providerEntry } from "@oh-my-pi/pi-catalog/compat/providers";
 import { resolveProviderModels } from "@oh-my-pi/pi-catalog/model-manager";
+import { getModelPricingStatus } from "@oh-my-pi/pi-catalog/models";
 import { stencilModelManagerOptions } from "@oh-my-pi/pi-catalog/provider-models/stencil";
 import type { FetchImpl } from "@oh-my-pi/pi-catalog/types";
 import {
@@ -127,6 +128,25 @@ describe("Stencil Cloud model discovery", () => {
 		expect(byId.get("openai/gpt-6.2-sol")).toMatchObject({ api: "openai-responses", baseUrl: `${origin}/v1` });
 		expect(byId.get("openai/gpt-6.3-astra")?.input).toEqual(["text", "image", "audio"]);
 		expect(byId.get("jev-latest")).toMatchObject({ api: "stencil-systemone", kind: "judge", baseUrl: origin });
+	});
+
+	test("the live pool overrides bundled prices in both directions, independently of list price", async () => {
+		const glimmer = "meta/muse-glimmer-1.5";
+		const flash = "deepseek/deepseek-v4.1-flash";
+		const options = stencilModelManagerOptions({
+			fetch: async () =>
+				Response.json({
+					data: [
+						{ id: flash, capabilities, poolTier: "free", listPrice: roster.data[0].listPrice },
+						{ id: glimmer, capabilities, listPrice: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } },
+					],
+				}),
+		});
+		const { models } = await resolveProviderModels({ ...options, cacheDbPath: ":memory:" }, "online", new Map());
+		const byId = new Map(models.map(model => [model.id, model]));
+		expect(getModelPricingStatus(byId.get(flash)!)).toBe("free");
+		expect(getModelPricingStatus(byId.get(glimmer)!)).toBe("included");
+		expect(byId.get("jev-latest")?.kind).toBe("judge");
 	});
 
 	test("a fresh roster replaces every speed on the previous row, including when none remain", async () => {

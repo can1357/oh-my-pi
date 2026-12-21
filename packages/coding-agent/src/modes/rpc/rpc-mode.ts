@@ -69,6 +69,7 @@ import type { MCPManager } from "../../mcp/manager";
 import { reconnectMcpManagerServer } from "../../mcp/oauth-reauth";
 import type { RestoredQueuedMessage } from "../../session/agent-session-types";
 import { CACHE_WARMING_MODES } from "../../session/cache-warmer";
+import { saveLocalHandoff } from "../../session/compaction/local-handoff";
 import { cfgExtendedContext } from "../../session/context-settings";
 import { escapeHarnessTags } from "../../session/harness-tags";
 import type { NewSessionOptions } from "../../session/session-entries";
@@ -85,6 +86,7 @@ import { executeAcpBuiltinSlashCommand } from "../../slash-commands/acp-builtins
 import { buildAvailableSlashCommands } from "../../slash-commands/available-commands";
 import { listLogoutAccounts, logoutCredential } from "../../slash-commands/helpers/logout";
 import { cfgSttEnabled } from "../../stt/settings";
+import { isDictationAvailable } from "../../stt/stt-controller";
 import { defaultLoadModeForToolName } from "../../tools/essential-tools";
 import type { EventBus } from "../../utils/event-bus";
 import { selectRpcEntries } from "./rpc-compat";
@@ -2838,6 +2840,11 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 					fastModeSupported: session.isFastModeSupported(),
 					extendedContextEnabled: cfgExtendedContext.get(session.settings),
 					computerActive: session.getEvalPreludes().some(prelude => prelude.name === COMPUTER_PRELUDE.name),
+					dictationAvailable: isDictationAvailable(
+						session.settings,
+						session.modelRegistry,
+						session.model?.provider,
+					),
 					slowModeSupported: session.isSlowModeSupported(),
 					slowModeEnabled: session.isSlowModeEnabled(),
 					slowModeScope: session.getSlowModeScope(),
@@ -3267,6 +3274,13 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			}
 
 			case "handoff": {
+				if (command.local) {
+					if (command.customInstructions)
+						return error(id, "handoff", "Local handoff does not take custom instructions");
+					const manager = session.sessionManager;
+					const savedPath = await saveLocalHandoff(manager.getBranchView(), manager.getCwd(), manager);
+					return success(id, "handoff", savedPath ? { savedPath } : null);
+				}
 				await session.compact(command.customInstructions, { mode: "handoff" });
 				return success(id, "handoff", {});
 			}

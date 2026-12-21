@@ -1748,6 +1748,7 @@ function mapOptionsForApi<TApi extends Api>(
 		case "bedrock-converse-stream": {
 			const bedrockBase: BedrockOptions = {
 				...base,
+				estimatedPromptTokens: options?.estimatedPromptTokens,
 				// Explicit reasoning-off must fold here like the anthropic-messages
 				// branch: the provider gates thinking only on `reasoning`, and the
 				// budget path below must not inflate a capped request for thinking

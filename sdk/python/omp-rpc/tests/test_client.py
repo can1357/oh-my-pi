@@ -1252,7 +1252,7 @@ class RpcClientTests(unittest.TestCase):
 
     def test_null_command_data_is_distinct_from_an_empty_result(self) -> None:
         with self.make_client() as client:
-            self.assertIsNone(client.handoff("decline"))
+            self.assertIsNone(client.handoff(custom_instructions="decline"))
             self.assertEqual(client.handoff(), HandoffResult(saved_path=None))
             self.assertIsNotNone(client.cycle_model())
             client.set_model("anthropic", "solo")

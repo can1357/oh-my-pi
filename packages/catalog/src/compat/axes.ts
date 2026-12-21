@@ -147,6 +147,7 @@ export const AXES: Readonly<Record<string, AxisDef>> = {
 	]),
 	"reasoning-effort-map": wire("reasoningEffortMap", OAI, "object"),
 	"reasoning-opaque-replay": wire("reasoningOpaqueReplay", ["openai"]),
+	"encrypted-reasoning-trace": wire("encryptedReasoningTrace", ["openai"]),
 	"replay-reasoning-content": wire("replayReasoningContent", ["openai"]),
 	"synthetic-reasoning-content-fallback": wire("syntheticReasoningContentFallback", ["openai"]),
 	"requires-assistant-after-tool-result": wire("requiresAssistantAfterToolResult", ["openai"]),
@@ -320,6 +321,8 @@ export const AXES: Readonly<Record<string, AxisDef>> = {
 	"thinking-default-level": { key: "defaultLevel", set: "thinking", shape: "scalar", values: STANDARD_EFFORTS },
 	"thinking-effort-budgets": { key: "effortBudgets", set: "thinking", shape: "object" },
 	"thinking-effort-map": { key: "effortMap", set: "thinking", shape: "object" },
+	/** Alias-only `thinking-effort-map`: folds an effort the ladder does not serve; never rewrites a served one. */
+	"thinking-effort-aliases": { key: "effortAliases", set: "thinking", shape: "object" },
 	"thinking-efforts": { key: "efforts", set: "thinking", shape: "array", values: THINKING_EFFORTS, emptyArray: true },
 	"thinking-mode": {
 		key: "mode",
@@ -392,6 +395,8 @@ export const AXES: Readonly<Record<string, AxisDef>> = {
 		shape: "scalar",
 		values: [true, false],
 	},
+	/** Tokens reserved when fitting a request's output cap against the advertised window. */
+	"output-fit-headway": { key: "outputFitHeadway", set: "catalog", shape: "scalar" },
 	/**
 	 * The model's input classifier refuses requests that reproduce assistant
 	 * reasoning as quoted text (`reasoning_extraction`), so reasoning must not

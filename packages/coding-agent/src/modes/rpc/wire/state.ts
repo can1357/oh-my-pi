@@ -166,6 +166,13 @@ export const stateDefs = {
 		),
 		extendedContextEnabled: absentAs(doc("boolean", "Larger context windows are on (`/extended-context`)."), false),
 		computerActive: absentAs(doc("boolean", "Computer use is loaded in this session (`/computer`)."), false),
+		dictationAvailable: absentAs(
+			doc(
+				"boolean",
+				"`dictation_start` can start: speech-to-text is on (`stt.enabled`) and, in offline mode, a `modelRoles.dictation` model matches the session provider.",
+			),
+			false,
+		),
 		slowModeSupported: absentAs(doc("boolean", "`/slow` applies to the active model."), false),
 		slowModeEnabled: absentAs(
 			doc("boolean", "`/slow` is on for the active model; always `false` when `slowModeSupported` is `false`."),
