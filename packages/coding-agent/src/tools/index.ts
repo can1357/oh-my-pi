@@ -61,3 +61,4 @@ export type * from "./details/think";
 export type { ResolutionCommandName, ResolveDetails } from "./details/resolve";
 export type * from "./details/github";
 export type * from "./details/gitlab";
+export * from "./details/validators";
