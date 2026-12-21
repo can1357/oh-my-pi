@@ -10,8 +10,8 @@ export type ProviderFileProvider = "openai" | "anthropic" | "google";
 
 /** Immutable bytes supplied to a provider-native file client. */
 export interface ProviderFileUploadRequest {
-	/** Raw file bytes. */
-	readonly bytes: Uint8Array;
+	/** Raw file bytes, or a Blob (e.g. `Bun.file(path)`) streamed without buffering. */
+	readonly bytes: Uint8Array | Blob;
 	/** Internet media type sent with the upload. */
 	readonly mimeType: string;
 	/** Preferred provider-visible filename. */
@@ -44,8 +44,8 @@ export interface ProviderFileClient {
 	readonly provider: ProviderFileProvider;
 	/** Upload bytes once and return their durable provider-native handle. */
 	upload(request: ProviderFileUploadRequest): Promise<ProviderFileHandle>;
-	/** Delete a handle previously produced by this provider client. */
-	delete(handle: ProviderFileHandle): Promise<void>;
+	/** Delete a handle previously produced by this provider client; `signal` bounds the request. */
+	delete(handle: ProviderFileHandle, signal?: AbortSignal): Promise<void>;
 }
 
 /** One account- and content-scoped cache record safe to persist to disk. */

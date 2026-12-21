@@ -70,6 +70,22 @@ it.each([
 	expect(attempts).toBe(1);
 });
 
+it("rethrows a fetch error the error gate refuses to retry after one attempt", async () => {
+	class Refused extends Error {}
+	let attempts = 0;
+	const error = await rejectionOf(
+		runFetch(
+			async () => {
+				attempts++;
+				throw new Refused("refused before sending");
+			},
+			{ shouldRetryError: err => !(err instanceof Refused) },
+		),
+	);
+	expect(error).toBeInstanceOf(Refused);
+	expect(attempts).toBe(1);
+});
+
 it.each([
 	["response", async () => new Response("retry", { status: 503 })],
 	[
