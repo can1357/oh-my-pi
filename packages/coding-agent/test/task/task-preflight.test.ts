@@ -116,11 +116,12 @@ describe("task async preflight", () => {
 	});
 
 	it.each([
-		{ spawns: undefined, before: "[task]", after: "[]" },
-		{ spawns: "task,reviewer", before: "[task]", after: "[reviewer]" },
+		{ spawns: undefined, before: "[task]", after: "[]", overlay: false },
+		{ spawns: "task,reviewer", before: "[task]", after: "[reviewer]", overlay: false },
+		{ spawns: undefined, before: "[task]", after: "[]", overlay: true },
 	])(
-		"defaults an agent-less call to an agent re-enabled on disk (spawns=$spawns)",
-		async ({ spawns, before, after }) => {
+		"defaults an agent-less call to an agent re-enabled on disk (spawns=$spawns, overlay=$overlay)",
+		async ({ spawns, before, after, overlay }) => {
 			const root = await fs.mkdtemp(path.join(os.tmpdir(), "omp-reenabled-agent-"));
 			const agentDir = path.join(root, "agent");
 			const configPath = path.join(agentDir, "config.yml");
@@ -135,7 +136,7 @@ describe("task async preflight", () => {
 				const tool = await TaskTool.create(
 					taskSession(undefined, {
 						cwd: root,
-						settings,
+						settings: overlay ? settings.overlay({}) : settings,
 						asyncJobManager: manager(),
 						getSessionSpawns: () => spawns,
 					}),

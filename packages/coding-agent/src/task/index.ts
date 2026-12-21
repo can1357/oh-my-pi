@@ -1200,8 +1200,9 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		// item's agent type against the session's actual default agent.
 		// Preflight reloads settings too, but only after the default is chosen and
 		// agent-less items are rejected; reload first so edits to
-		// `task.disabledAgents` on disk decide the default.
-		await this.session.settings.reloadFromDisk();
+		// `task.disabledAgents` on disk decide the default. An SDK overlay has no
+		// layers on disk, so reload the persisted settings behind it as well.
+		await this.session.settings.reloadFromDisk({ includeParents: true });
 		const defaultAgent = this.#defaultAgent();
 		const batchEnabled = this.#isBatchEnabled();
 		const plan = planSpawns(
