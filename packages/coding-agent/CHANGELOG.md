@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Added
+
+- Set `display.showUsageModels` to `false` to hide the model list in `/usage` ([#15784](https://github.com/can1357/oh-my-pi/pull/15784) by [@mvid](https://github.com/mvid)).
+- Set `display.showZeroUsageMeters` to `false` to hide unused supplemental meters while keeping exhausted quotas visible ([#15784](https://github.com/can1357/oh-my-pi/pull/15784) by [@mvid](https://github.com/mvid)).
+
 ## [19.8.8] - 2026-12-21
 
 ### Fixed

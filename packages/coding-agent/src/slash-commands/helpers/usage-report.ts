@@ -1,5 +1,6 @@
 import type { UsageLimit, UsageReport } from "@oh-my-pi/pi-ai";
 import { sanitizeText } from "@oh-my-pi/pi-utils";
+import { cfgDisplayShowZeroUsageMeters } from "../../modes/settings";
 import type { OAuthAccountIdentity } from "../../session/auth-storage";
 import { type AiuTotals, formatAiuCredits } from "../../session/aiu-billing";
 import {
@@ -11,6 +12,7 @@ import {
 	summarizeUsageResetCredits,
 	usageUnavailable,
 } from "../../session/usage-display";
+import { filterUsageReportsForDisplay, resolveUsageModelSelectors } from "../../utils/usage-display";
 import type { SlashCommandRuntime } from "../types";
 import { formatCodexUsageReportLabel, reportMatchesActiveAccount } from "./active-oauth-account";
 import { providerDisplayName } from "@oh-my-pi/pi-catalog/compat/auth";
@@ -111,12 +113,11 @@ function formatResetLines(report: UsageReport, peers: readonly UsageReport[], no
 }
 
 function renderUsageReports(
-	reports: UsageReport[],
+	displayReports: UsageReport[],
 	nowMs: number,
 	resolveActiveAccount?: (provider: string) => OAuthAccountIdentity | undefined,
 	usageModelSelectors: readonly string[] = [],
 ): string {
-	const displayReports = collapseSharedUsageReports(reports);
 	const latestFetchedAt = Math.max(...displayReports.map(report => report.fetchedAt ?? 0));
 	const lines = [`Usage${latestFetchedAt ? ` (${formatCoarseDuration(nowMs - latestFetchedAt)} ago)` : ""}`];
 	const grouped = Map.groupBy(displayReports, report => report.provider);
@@ -169,30 +170,29 @@ function renderUsageReports(
  * session exposes `fetchUsageReports`; otherwise falls back to the local
  * session-manager tallies.
  */
-export async function buildUsageReportText(runtime: SlashCommandRuntime): Promise<string> {
-	const sessionAiuLines = formatSessionAiuLines(runtime.session.getSessionStats().aiu);
-	const provider = runtime.session as SlashCommandRuntime["session"] & {
-		fetchUsageReports?: () => Promise<UsageReport[] | null>;
-		getUsageReportingModelSelectors?: (reports: readonly UsageReport[]) => string[];
-	};
-	if (provider.fetchUsageReports) {
-		const reports = await requestUsageReports({
-			settings: runtime.session.settings,
-			modelRegistry: runtime.session.modelRegistry,
-			fetchUsageReports: provider.fetchUsageReports.bind(provider),
-		});
-		const currentProvider = runtime.session.model?.provider;
+export async function buildUsageReportText({ session }: Pick<SlashCommandRuntime, "session">): Promise<string> {
+	const sessionAiuLines = formatSessionAiuLines(session.getSessionStats().aiu);
+	if (typeof session.fetchUsageReports === "function") {
+		const reports = await requestUsageReports(session);
+		const currentProvider = session.model?.provider;
 		const unavailable =
 			currentProvider === "google-ai-ultra" && !reports?.some(report => report.provider === currentProvider)
 				? `${providerDisplayName(currentProvider)}: ${usageUnavailable(currentProvider)}`
 				: undefined;
 		if (reports && reports.length > 0) {
 			const activeAccount = currentProvider
-				? runtime.session.modelRegistry.authStorage.oauth.identity(currentProvider, runtime.session.sessionId)
+				? session.modelRegistry.authStorage.oauth.identity(currentProvider, session.sessionId)
 				: undefined;
-			const usageModelSelectors = provider.getUsageReportingModelSelectors?.(reports) ?? [];
-			const report = renderUsageReports(
+			const displayReports = filterUsageReportsForDisplay(collapseSharedUsageReports(reports), {
+				showZeroUsageMeters: cfgDisplayShowZeroUsageMeters.get(session.settings),
+			});
+			const usageModelSelectors = resolveUsageModelSelectors(
 				reports,
+				session.settings,
+				next => session.getUsageReportingModelSelectors?.(next) ?? [],
+			);
+			const report = renderUsageReports(
+				displayReports,
 				Date.now(),
 				providerId => (providerId === currentProvider ? activeAccount : undefined),
 				usageModelSelectors,
@@ -203,7 +203,7 @@ export async function buildUsageReportText(runtime: SlashCommandRuntime): Promis
 		if (unavailable) return unavailable;
 	}
 
-	const stats = runtime.session.sessionManager.getUsageStatistics();
+	const stats = session.sessionManager.getUsageStatistics();
 	const orchestrationTokens = stats.orchestrationInput + stats.orchestrationOutput + stats.orchestrationCacheRead;
 	return [
 		"Usage",

@@ -109,6 +109,7 @@ import { copyToClipboard } from "../../utils/clipboard";
 import { feedback } from "../view-model/chrome/status-notice";
 import { openPath } from "../../utils/open";
 import { setSessionTerminalTitle } from "../../utils/title-generator";
+import { filterUsageReportsForDisplay, resolveUsageModelSelectors } from "../../utils/usage-display";
 import { createAgentsHubDeps } from "../agents-hub-deps";
 import { getEditorCommand, openInEditor } from "../../utils/external-editor";
 import { collapseSharedUsageReports } from "../../session/usage-display";
@@ -188,7 +189,7 @@ import { cfgAdvisorSyncBacklog } from "../../advisor/settings";
 import { cfgBranchSummaryEnabled } from "../../session/context-settings";
 import { cfgCycleOrder, cfgDisabledProviders } from "../../config/model-settings";
 import { cfgDefaultThinkingLevel, cfgRetryFallbackChains, cfgSessionWorktreeScope } from "../../session/settings";
-import { cfgTreeFilterMode } from "../settings";
+import { cfgDisplayShowZeroUsageMeters, cfgTreeFilterMode } from "../settings";
 import { cfgTaskAgentModelOverrides } from "../../task/settings";
 import { previewTheme } from "../../ui/theme/service";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
@@ -632,7 +633,13 @@ export class SelectorController {
 				provider: account.provider,
 				label: [accountIdentityLabel(account), usageAuthRejectedHint(account)].filter(Boolean).join(" — "),
 			}));
-			return { reports, unavailableAccounts };
+			const usageModelSelectors = resolveUsageModelSelectors(reports, this.ctx.settings, next =>
+				this.ctx.session.getUsageReportingModelSelectors(next),
+			);
+			const displayReports = filterUsageReportsForDisplay(collapseSharedUsageReports(reports), {
+				showZeroUsageMeters: cfgDisplayShowZeroUsageMeters.get(this.ctx.settings),
+			});
+			return { reports: displayReports, unavailableAccounts, usageModelSelectors };
 		};
 		const data = dashboardData(reports);
 		if (reports.length === 0 && data.unavailableAccounts.length === 0 && sessionAiu === undefined) {
@@ -643,13 +650,12 @@ export class SelectorController {
 		const activeAccount = currentProvider
 			? this.ctx.session.modelRegistry.authStorage.oauth.identity(currentProvider, this.ctx.session.sessionId)
 			: undefined;
-		const usageModelSelectors = this.ctx.session.getUsageReportingModelSelectors(reports);
 		const menu = this.#claimMenu(kind);
 		const size = this.ctx.shell.size;
 		const dashboard = new UsageDashboardModel({
 			...data,
 			sessionAiu,
-			renderDetail: (width, { reports: current, unavailableAccounts }) =>
+			renderDetail: (width, { reports: current, unavailableAccounts, usageModelSelectors }) =>
 				renderUsageReports(
 					current,
 					currentTheme(),
