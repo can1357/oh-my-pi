@@ -556,8 +556,8 @@ export interface SessionBeforeSwitchResult {
 export interface CacheWarmingDecisionEvent {
 	type: "cache_warming_decision";
 	/**
-	 * How the refresh would be sent: "prewarm" (`max_tokens: 0`, no output billed) or "replay" (under a
-	 * one-token output cap the wire enforces). Absent when the request cannot be refreshed: refreshing would
+	 * How the refresh would be sent: "prewarm" (`max_tokens: 0`, no output billed) or "replay" (under the
+	 * API's minimum output cap). Absent when the request cannot be refreshed: refreshing would
 	 * change its cache key, or the endpoint refuses its pre-warm.
 	 */
 	method?: CacheWarmingRentMethod;

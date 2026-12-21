@@ -27,6 +27,8 @@ import type { ConfiguredThinkingLevel } from "../utils/render-utils";
 import type { IrcMessage } from "../irc/irc-types";
 import type { TodoPhase } from "../tools/details/todo";
 import type { AsyncJobManagerApi } from "../async";
+import type { AgentRegistryApi } from "../registry/agent-registry";
+import type { PendingWake } from "../session/owner-wake";
 import type { Rule } from "../capability/rule";
 import type { EffectiveExtensionRoots } from "../capability/types";
 import type { ModelRegistry } from "../config/model-registry";
@@ -40,6 +42,7 @@ import type {
 	AgentSessionAdvisorOverview,
 	AgentSessionHandle,
 	AgentViewToolSchema,
+	TemporaryModelOptions,
 	ToolExecutionUpdateEvent,
 } from "../session/agent-session-handle";
 import type { AgentSessionEvent, AgentSessionEventListener } from "../session/agent-session-events";
@@ -97,6 +100,67 @@ export interface WireStreamUpdate {
 	readonly patch: WirePatch;
 }
 
+/** Delta from the last execution update of this call, not the last event across all calls. */
+export interface WireToolUpdate {
+	readonly type: "tool_execution_update";
+	readonly toolCallId: string;
+	readonly toolPatch: WirePatch;
+}
+
+export type WireSessionEvent = AgentSessionEvent | WireStreamUpdate | WireToolUpdate;
+
+/**
+ * Tool progress is not an immutable assistant snapshot. A tool can keep filling
+ * the same details object or array between callbacks. Detach the wire containers
+ * while sharing strings (notably the growing output preview) with the producer.
+ */
+function snapshotToolData(value: unknown): unknown {
+	if (value === null || typeof value !== "object") return value;
+	if (Array.isArray(value)) return value.map(snapshotToolData);
+	if (!isPlainObject(value)) return structuredClone(value);
+	const copy = { ...value };
+	for (const key in copy) {
+		if (typeof copy[key] === "object") copy[key] = snapshotToolData(copy[key]);
+	}
+	return copy;
+}
+
+function isToolUpdate(value: unknown): value is ToolExecutionUpdateEvent {
+	return (
+		isPlainObject(value) &&
+		value.type === "tool_execution_update" &&
+		typeof value.toolCallId === "string" &&
+		typeof value.toolName === "string"
+	);
+}
+
+/** Record the queued snapshot as the next base. A failed send invalidates all queued bases. */
+export function encodeToolUpdate(
+	bases: Map<string, ToolExecutionUpdateEvent>,
+	event: ToolExecutionUpdateEvent,
+): ToolExecutionUpdateEvent | WireToolUpdate {
+	const previous = bases.get(event.toolCallId);
+	const next = snapshotToolData(toWireData(event));
+	if (!isToolUpdate(next)) throw new Error("Invalid tool execution update");
+	bases.set(event.toolCallId, next);
+	if (!previous) return next;
+	return {
+		type: "tool_execution_update",
+		toolCallId: event.toolCallId,
+		toolPatch: diffWireValue(previous, next) ?? { o: {} },
+	};
+}
+
+/** Rebuild the full event before updating the active tool map or dispatching to subscribers. */
+export function rebuildToolUpdate(
+	bases: ReadonlyMap<string, ToolExecutionUpdateEvent>,
+	update: WireToolUpdate,
+): ToolExecutionUpdateEvent {
+	const next = applyWirePatch(bases.get(update.toolCallId), update.toolPatch);
+	if (!isToolUpdate(next)) throw new Error(`Missing tool update base for ${update.toolCallId}`);
+	return next;
+}
+
 function isPlainObject(value: unknown): value is Record<string, unknown> {
 	if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
 	const proto: unknown = Object.getPrototypeOf(value);
@@ -129,6 +193,8 @@ export function diffWireValue(previous: unknown, next: unknown): WirePatch | und
 		let changed = false;
 		for (const key in next) {
 			if (!Object.hasOwn(next, key)) continue;
+			// A patch record cannot assign this key without invoking the prototype setter.
+			if (key === "__proto__") return { v: wire(next) };
 			const value = next[key];
 			if (typeof value === "function" || typeof value === "symbol") continue;
 			const patch = Object.hasOwn(previous, key) ? diffWireValue(previous[key], value) : { v: wire(value) };
@@ -205,10 +271,15 @@ export interface SessionMirrorState {
  * What a worker's publisher keeps main's mirror of one session current with:
  * {@link SessionMirrorState} minus what main derives from its own data, so a
  * flush never reads main synchronously. The mirror adds the subagent tree's AI
- * credits to `ownSessionStats` from main's registry, and evaluates a main-owned
- * extension-root provider on main.
+ * credits to `ownSessionStats` from main's registry, and reads main-owned wake
+ * sources and extension roots on main.
  */
-export interface PublishedSessionState extends Omit<SessionMirrorState, "sessionStats" | "effectiveExtensionRoots"> {
+export interface PublishedSessionState extends Omit<
+	SessionMirrorState,
+	"sessionStats" | "effectiveExtensionRoots" | "hasPendingWake"
+> {
+	/** Locally decided, or which of main's wake sources can make the session act again. */
+	pendingWake: PendingWake;
 	/** `getSessionStats()` without `aiu`, whose subagent-tree part main sums from its registry. */
 	ownSessionStats: SessionStats;
 	/**
@@ -335,6 +406,8 @@ export interface SessionOpened {
 	readonly modelRegistry: ModelRegistry | null;
 	/** Main async job manager the session registers jobs with; null when it has none or a worker-local one. */
 	readonly asyncJobManager: AsyncJobManagerApi | null;
+	/** Main agent registry, when the worker session has a proxy for it. */
+	readonly agentRegistry: AgentRegistryApi | null;
 }
 
 /** Abort options of `AgentSessionHandle.abort`. */
@@ -360,6 +433,7 @@ export type SessionHostProtocol = {
 	waitForIrcReplies: RpcMethod<[], void>;
 	applyAgentModelChange: RpcMethod<[change: AgentModelChange], AgentModelSelectionState>;
 	setWorkPoolYieldItems: RpcMethod<[items: readonly WorkPoolYieldItem[]], void>;
+	reloadContext: RpcMethod<[keepCache?: boolean], boolean>;
 	emitIrcRelayObservation: RpcMethod<[record: CustomMessage], void>;
 	/** Start (true) or stop (false) forwarding the full event stream and the view state. */
 	watch: RpcMethod<[on: boolean], void>;
@@ -382,7 +456,7 @@ export type SessionHostProtocol = {
 	abortRetry: RpcMethod<[], void>;
 	abortCompaction: RpcMethod<[reason?: unknown], void>;
 	setModelTemporary: RpcMethod<
-		[model: Model, thinkingLevel?: ConfiguredThinkingLevel, options?: { ephemeral?: boolean }],
+		[model: Model, thinkingLevel?: ConfiguredThinkingLevel, options?: TemporaryModelOptions],
 		void
 	>;
 	cycleRoleModels: RpcMethod<
@@ -403,6 +477,9 @@ export type SessionHostProtocol = {
 	rawSseText: RpcMethod<[], string>;
 };
 
+/** One event and the meter update to apply before exposing it to main's subscribers. */
+export type SessionEventFrame = [event: WireSessionEvent, tokenRate: TokenRateUpdate | undefined];
+
 /**
  * Remote-object protocol (kind `"agent-session-bridge"`) a worker speaks to
  * its main-thread bridge: publisher notifications for sessions homed on the
@@ -414,10 +491,9 @@ export type SessionBridgeProtocol = {
 	patch: RpcMethod<[key: string, patch: Partial<PublishedSessionState>], void>;
 	messages: RpcMethod<[key: string, delta: SessionMessagesDelta], void>;
 	/** A forwarded event, with what main's tok/s mirror lacks after it (see {@link TokenRateUpdate}). */
-	event: RpcMethod<
-		[key: string, event: AgentSessionEvent | WireStreamUpdate, tokenRate: TokenRateUpdate | undefined],
-		void
-	>;
+	event: RpcMethod<[key: string, ...event: SessionEventFrame], void>;
+	/** A burst of stream updates in emission order, each with its own meter delta. */
+	streamEvents: RpcMethod<[key: string, events: SessionEventFrame[]], void>;
 	/** A request's facts at home: a begin, a milestone, or the once-a-second refresh while live. */
 	request: RpcMethod<[key: string, state: RequestTraceState], void>;
 	runState: RpcMethod<[key: string, state: SessionRunState], void>;
@@ -452,6 +528,7 @@ export type SessionBridgeProtocol = {
 	waitForIrcReplies: RpcMethod<[session: AgentSessionHandle], void>;
 	applyAgentModelChange: RpcMethod<[session: AgentSessionHandle, change: AgentModelChange], AgentModelSelectionState>;
 	setWorkPoolYieldItems: RpcMethod<[session: AgentSessionHandle, items: readonly WorkPoolYieldItem[]], void>;
+	reloadContext: RpcMethod<[session: AgentSessionHandle, keepCache?: boolean], boolean>;
 	emitIrcRelayObservation: RpcMethod<[session: AgentSessionHandle, record: CustomMessage], void>;
 };
 

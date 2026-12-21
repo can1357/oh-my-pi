@@ -56,7 +56,6 @@ import {
 	wordEndAfter,
 	wordStartBefore,
 } from "@oh-my-pi/pi-tui/term/widgets/editor";
-import { flattenLine, stripControl } from "@oh-my-pi/pi-tui/text/sanitize";
 import type { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { formatNumber } from "@oh-my-pi/pi-utils";
 import { isSingleGrapheme } from "@oh-my-pi/pi-utils/graphemes";
@@ -68,6 +67,7 @@ import {
 	type RichTextPart,
 	type TspEditorDecoration,
 	type TspEffect,
+	type TspHostChip,
 	type TspPickerLevel,
 	type TspSpan,
 	type TspText,
@@ -85,7 +85,6 @@ import {
 	type ParseTypedRichTextOptions,
 } from "../../atoms";
 import { terminalIdentity } from "@oh-my-pi/pi-tui/driver/session";
-import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import "../styles/composer";
 import { CHIP_BAND_ROWS } from "../styles/composer/chips";
 import type { UnifiedMentionSnapshot } from "../../autocomplete/mentions/engine";
@@ -105,7 +104,8 @@ import { thinkingDotToken } from "../../modes/view-model/overlays/model-browser"
 import { AUTO_THINKING } from "../../thinking/levels";
 import { fileUriForTerminal } from "../../utils/file-links";
 import type { ComposerTerm } from "../styles/composer/frame";
-import type { MentionPopupTerm, PopupItemTerm, PopupTerm } from "../styles/composer/popup";
+import type { MentionPopupTerm, PopupTerm } from "../styles/composer/popup";
+import { CompletionPopup, plainLine } from "./completion-popup";
 import { type ComposerStatus, caretOverflow, composerShape } from "../styles/composer/shapes";
 import {
 	type AttachmentLoad,
@@ -135,11 +135,10 @@ import {
 	inSubmittedSlashContext,
 } from "./autocomplete";
 import type { VimMode } from "./vim";
-import { type Addressee, type DraftAddress, draftAddress } from "./address";
+import { type Addressee, type DraftAddress, addressPrefix, draftAddress } from "./address";
 import { UndoHistory, type UndoStacks, VimEditor, type VimSnapshot } from "./vim-editor";
 import { holdText, SpaceHoldGesture, type SpaceHoldHandler } from "../../config/keybindings/space-hold";
 import { MAIN_AGENT_ID } from "../../registry/agent-hub-types";
-import { compactionLabel } from "../../session/compaction/labels";
 import type { CompactionMethod, PendingIdleCompactionReason } from "../../session/compaction/types";
 import { actionKbd, actionKey, formatTooltipKey } from "../keys/hints";
 
@@ -150,10 +149,10 @@ import { actionKbd, actionKey, formatTooltipKey } from "../keys/hints";
  */
 export const FOCUS_ACTION = "focus:";
 
-/** Action fired when the user dismisses the pending compaction atom (Backspace at offset 0 or click). */
+/** Action that cancels the pending compaction: Backspace at offset 0, or a click on Tern's context-meter mark. */
 export const CANCEL_COMPACTION_ACTION = "compaction.cancel";
 
-/** Pending cold-resume or model-switch compaction shown as a deletable leading atom. */
+/** Cold-resume or model-switch compaction queued for the next send: the context line marks its target. */
 export interface ComposerPendingCompaction {
 	readonly method: CompactionMethod;
 	readonly reason?: PendingIdleCompactionReason;
@@ -180,20 +179,25 @@ export interface ComposerState {
 	 * session. Natively the viewing header (`omp.composer.focus`) names it over the draft.
 	 */
 	readonly viewing?: readonly string[];
-	/**
-	 * Sending the draft skips the ask waiting above the composer: natively a `skips ask` chip leads
-	 * the input and Send reads Skip & send (`omp.composer.skip`).
-	 */
+	/** Sending the draft skips the ask waiting above the composer: natively Send reads Skip & send (`omp.composer.skip`). */
 	readonly skipsAsk?: boolean;
 	/**
-	 * Compaction queued for the next user turn: a leading method and optional target budget
-	 * that Backspace at offset 0 (or clicking the chip) cancels.
+	 * Compaction queued for the next user turn: the context line marks it ({@link Composer.pendingCompaction}).
+	 * Backspace at offset 0, or a click on Tern's mark, cancels it.
 	 */
 	readonly pendingCompaction?: ComposerPendingCompaction;
 }
 
-/** Compact target budget shared by the leading chip and its tooltip. */
-function pendingCompactionBudget(pending: ComposerPendingCompaction): string | undefined {
+/**
+ * The draft's mode, as the mode chip names it: a shell or `/btw` sigil's, a `/btw` follow-up's or a
+ * tangent's. The terminal's status line shows it in the brand's place ({@link Composer.draftMode}).
+ */
+export type ComposerDraftMode =
+	| { readonly kind: "bash" | "python" | "btw"; readonly excluded?: boolean }
+	| { readonly kind: "tangent"; readonly id: string };
+
+/** The pending compaction's target budget (`<64k`), as Tern's context mark names it. */
+export function pendingCompactionBudget(pending: ComposerPendingCompaction): string | undefined {
 	return pending.targetTokens !== undefined ? `<${formatNumber(pending.targetTokens).toLowerCase()}` : undefined;
 }
 
@@ -234,6 +238,8 @@ export interface ComposerSlots {
 	readonly extras?: JSXNode;
 	readonly usage?: JSXNode;
 	readonly dictation?: JSXNode;
+	/** The host's own chips the bar shows (`place`, `git`, `pull`); all of them when unset. */
+	readonly hostChips?: () => readonly TspHostChip[];
 }
 
 /** A styled range over the draft (an extension's decoration). */
@@ -352,6 +358,8 @@ export interface ComposerOptions {
 	readonly disableSubmit?: boolean;
 	/** Recording or transcription still owns the draft. Its own submit trigger may send; the user may not. */
 	readonly dictating?: Accessor<boolean>;
+	/** Something drawn over the composer holds its keys (Tern: a dialog in its place): Tern folds it, as under an ask. */
+	readonly held?: Accessor<boolean>;
 	/** Ready to accept an atomic `send` (Tern). */
 	readonly sendable?: boolean;
 	readonly autocomplete?: AutocompleteProvider;
@@ -406,7 +414,7 @@ function isVisionAtomPart(
 }
 
 const KILL_RING_LIMIT = 60;
-const SHELL_SIGIL = /^\s*(?:!!?|\$\$?|\?)[ \t]?/;
+const SHELL_SIGIL = /^(\s*)(!!?|\$\$?|\?)[ \t]?/;
 /** Where `text`'s leading shell or `/btw` sigil ends, with the blanks around it (0 without one). */
 const sigilEnd = (text: string): number => SHELL_SIGIL.exec(text)?.[0].length ?? 0;
 const SHELL_TITLES: Record<"bash" | "python" | "btw", string> = {
@@ -419,11 +427,6 @@ const SHELL_ICONS: Record<"bash" | "python" | "btw", string> = {
 	python: "python",
 	btw: "question",
 };
-
-/** `text` as one plain line: control sequences dropped, whitespace runs collapsed. */
-function plainLine(text: string): string {
-	return flattenLine(stripControl(text));
-}
 
 /** A draft's structure and the image slots it refers to. */
 interface DraftState {
@@ -526,6 +529,8 @@ export class Composer {
 	readonly #afterLoads: (() => void)[] = [];
 	/** Settles once nothing waits for the draft's attachments ({@link whenAttached}). */
 	#attached: PromiseWithResolvers<void> | undefined;
+	/** Pastes holding submissions until their parts are placed ({@link reserveAttachments}). */
+	#reservations = 0;
 	/**
 	 * Receives each submission (after atoms are expanded and the submit transform ran); replaces
 	 * the `onSubmit` option. The app's input loop sets it.
@@ -546,7 +551,11 @@ export class Composer {
 	#typedRichText: ParseTypedRichTextOptions | undefined;
 	#autocomplete: AutocompleteProvider | undefined;
 	readonly #actionHandlers: ComposerActionHandler[] = [];
-	#spaceHold: SpaceHoldGesture | undefined;
+	readonly #spaceHold = signal<SpaceHoldGesture | undefined>(undefined);
+	/** What the last key typed as a push-to-talk candidate, while the draft and caret stay as it left them. */
+	#holdTyped:
+		| { readonly key: string; readonly length: number; readonly revision: number; readonly cursor: number }
+		| undefined;
 	readonly #predictions = signal<ComposerPredictions | undefined>(undefined);
 	readonly #words = signal<ComposerWordCompletion | undefined>(undefined);
 	/** The draft a prediction insert produced: equal to one of several, Tab lists them instead. */
@@ -1192,15 +1201,22 @@ export class Composer {
 		}
 	}
 
+	/** Whether the draft has an attachment still loading, or a paste still preparing its parts ({@link reserveAttachments}). */
+	#hasPendingLoad(): boolean {
+		return (
+			this.#reservations > 0 ||
+			this.#document
+				.peek()
+				.atoms.some(
+					atom => (atom.image && this.#loads.has(atom.image)) || (atom.audio && this.#loads.has(atom.audio)),
+				)
+		);
+	}
+
 	/** An attachment stopped loading: once none of the draft's loads, the work held for them runs. */
 	#settled(): void {
 		this.#loadsRevision.set(this.#loadsRevision.peek() + 1);
-		const hasPendingLoad = this.#document
-			.peek()
-			.atoms.some(
-				atom => (atom.image && this.#loads.has(atom.image)) || (atom.audio && this.#loads.has(atom.audio)),
-			);
-		if (!hasPendingLoad) this.#releaseHeld(true);
+		if (!this.#hasPendingLoad()) this.#releaseHeld(true);
 	}
 
 	/** End the wait for the draft's attachments: the held work runs (`run`) or is dropped (a new draft). */
@@ -1212,16 +1228,26 @@ export class Composer {
 	}
 
 	/**
+	 * Hold submissions for a paste that has not placed its parts yet, as for a loading chip, until
+	 * the returned release runs (once). Covers the Send action, which no input hold sees.
+	 */
+	reserveAttachments(): () => void {
+		this.#reservations++;
+		let reserved = true;
+		return () => {
+			if (!reserved) return;
+			reserved = false;
+			this.#reservations--;
+			this.#settled();
+		};
+	}
+
+	/**
 	 * Hold `run` (a submission) until the draft's attachments still loading are in or gone. False
 	 * when none loads: the caller goes ahead now. A new draft drops what is held.
 	 */
 	afterAttachments(run: () => void): boolean {
-		const hasPendingLoad = this.#document
-			.peek()
-			.atoms.some(
-				atom => (atom.image && this.#loads.has(atom.image)) || (atom.audio && this.#loads.has(atom.audio)),
-			);
-		if (!hasPendingLoad) return false;
+		if (!this.#hasPendingLoad()) return false;
 		this.#afterLoads.push(run);
 		return true;
 	}
@@ -1351,6 +1377,11 @@ export class Composer {
 		return nativeRendering() && this.#state.peek().shell ? sigilEnd(this.#document.peek().text) : 0;
 	}
 
+	/** The completion source dialog fields share for their `@` paths. */
+	autocomplete(): AutocompleteProvider | undefined {
+		return this.#autocomplete;
+	}
+
 	/** The completion source (extensions stack theirs through the app); `undefined` turns completion off. */
 	setAutocomplete(provider: AutocompleteProvider | undefined): void {
 		this.#autocomplete = provider;
@@ -1379,38 +1410,23 @@ export class Composer {
 	/** Who a leading agent mention addresses (the app's fleet); unset: drafts address nobody. */
 	readonly #addressee = signal<((id: string) => Addressee | undefined) | undefined>(undefined);
 
-	/**
-	 * The agent the draft is addressed to (it starts with that agent's mention) and what the
-	 * composer shows of it (`omp.composer.to`); undefined when it addresses nobody.
-	 */
+	/** Who the composer sends this draft to (`omp.composer.to`), with activity for a single recipient. */
 	readonly address: Accessor<(DraftAddress & Addressee) | undefined> = computed(() => {
-		const address = this.#displayAddress(this.#document());
-		const who = address && this.#addressee()?.(address.id);
-		return address && who ? { ...address, ...who } : undefined;
+		const { text, atoms } = this.#document();
+		const address = draftAddress(text, atoms);
+		if (!address) return undefined;
+		if (address.ids.length > 1) return { ...address, doing: "" };
+		const who = this.#addressee()?.(address.ids[0]!);
+		return who ? { ...address, ...who } : undefined;
 	});
 
-	#displayAddress(document: AtomDocument): DraftAddress | undefined {
-		const first = document.atoms[0];
-		if (first?.data.type === "mention" && document.text.slice(0, first.from).trim() === "") {
-			const tail = document.text.slice(first.to);
-			const address = draftAddress(first.data.url + tail);
-			return address && { id: address.id, bodyFrom: first.to + address.bodyFrom - first.data.url.length };
-		}
-		return draftAddress(document.text);
-	}
-
-	/** Address the draft to agent `id` (a Steer), keeping its structured message. */
-	addressTo(id: string): void {
+	/** Address one draft to the Steer recipients, keeping its structured message. */
+	addressTo(ids: readonly string[]): void {
 		const document = this.#document.peek();
-		const body = this.#displayAddress(document)?.bodyFrom ?? document.text.length - document.text.trimStart().length;
-		const atom: RichTextAtom = {
-			type: "mention",
-			category: "chat",
-			url: `agent://${id}`,
-			agent: id,
-			label: this.#typedRichText?.mentionHost?.localAgentLabel?.(id) ?? id,
-		};
-		const next = document.insertRichText(0, body, [atom, " "], this.#symbols);
+		const { text, atoms } = document;
+		const body = draftAddress(text, atoms)?.bodyFrom ?? text.length - text.trimStart().length;
+		const prefix = addressPrefix(ids, id => this.#typedRichText?.mentionHost?.localAgentLabel?.(id));
+		const next = document.insertRichText(0, body, prefix, this.#symbols);
 		this.#commitEdit(next.document, next.document.text.length, "edit");
 	}
 
@@ -1534,10 +1550,16 @@ export class Composer {
 		this.#predictions.set(predictions);
 	}
 
+	/** A selection can end at the caret too, but inserting a suffix would replace it. */
+	#hasSelection(): boolean {
+		const range = this.field.fieldSelection!.range(this.#cursor()) ?? this.#vim?.selection();
+		return !!range && range.from < range.to;
+	}
+
 	/** The prediction shown as ghost text: its index and the part not yet typed. */
 	readonly #shownPrediction = computed((): { index: number; suffix: string } | undefined => {
 		const choices = this.#predictions()?.choices();
-		if (!choices?.length || this.#completion() !== null) return undefined;
+		if (!choices?.length || this.#completion() !== null || this.#hasSelection()) return undefined;
 		const typed = this.#text();
 		if (typed.includes("\n") || this.#cursor() !== typed.length) return undefined;
 		if (choices.length > 1 && typed === this.#insertedPrediction && choices.includes(typed)) return undefined;
@@ -1576,7 +1598,7 @@ export class Composer {
 	/** The word completion shown as ghost text at the end of the caret's line (never over a prediction). */
 	readonly #shownWord = computed((): string | undefined => {
 		const source = this.#words();
-		if (!source || this.#completion() !== null || this.#shownPrediction()) return undefined;
+		if (!source || this.#completion() !== null || this.#shownPrediction() || this.#hasSelection()) return undefined;
 		source.revision();
 		const at = this.#wordQuery();
 		if (!at) return undefined;
@@ -1632,7 +1654,7 @@ export class Composer {
 		if (prediction) return prediction.suffix;
 		const choices = this.#predictions()?.choices();
 		const typed = this.#text();
-		if (choices && choices.length > 1 && !typed.includes("\n") && choices.includes(typed)) {
+		if (choices && choices.length > 1 && !this.#hasSelection() && !typed.includes("\n") && choices.includes(typed)) {
 			const tab = actionKey("tui.input.tab");
 			if (tab) return ` ${tab} ${choices.length - 1} more`;
 		}
@@ -1647,21 +1669,31 @@ export class Composer {
 	}
 
 	/**
-	 * Push-to-talk on a held key: `keys` (KeyEvent ids) recognized as held by their auto-repeat
-	 * cadence start `handler`; `undefined` turns it off.
+	 * Push-to-talk on a held key: `keys` (KeyEvent ids) recognized as held start `handler`, by their
+	 * auto-repeat cadence or, where the terminal reports holds (Tern), by its `hold` events;
+	 * `undefined` turns it off.
 	 */
 	setSpaceHold(keys: readonly string[], handler: SpaceHoldHandler | undefined): void {
+		this.#spaceHold.peek()?.dispose();
 		if (!handler) {
-			this.#spaceHold?.dispose();
-			this.#spaceHold = undefined;
+			this.#spaceHold.set(undefined);
 			return;
 		}
-		this.#spaceHold ??= new SpaceHoldGesture(
+		const hold = new SpaceHoldGesture(
 			count => this.deleteBeforeCursor(count),
 			() => !this.#jump && !this.completing() && (this.vimMode() === null || this.vimMode() === "insert"),
 		);
-		this.#spaceHold.keys = keys;
-		this.#spaceHold.handler = handler;
+		hold.keys = keys;
+		hold.handler = handler;
+		this.#spaceHold.set(hold);
+	}
+
+	/** A terminal-reported hold of `key` starts: take back what its press typed, if nothing changed since. */
+	#untypeHeld(key: string): void {
+		const typed = this.#holdTyped;
+		this.#holdTyped = undefined;
+		if (typed?.key === key && typed.revision === this.#revision && typed.cursor === this.#cursor())
+			this.deleteBeforeCursor(typed.length);
 	}
 
 	// ─── Dictation target ───────────────────────────────────────────────────
@@ -1718,6 +1750,27 @@ export class Composer {
 			(atom): atom is PositionedAttachment =>
 				atom.data.type === "paste" || isVisionAtom(atom.data) || isAudioAtom(atom.data),
 		);
+	}
+
+	/** The id of the chip whose preview popover is open (Tern only). */
+	readonly #chipPreview = signal<number | undefined>(undefined);
+
+	/** The chip whose preview popover is open, while it is still in the draft. */
+	previewedChip(): PositionedAttachment | undefined {
+		const id = this.#chipPreview();
+		return id === undefined ? undefined : this.chips().find(atom => atom.id === id);
+	}
+
+	/** Open the preview popover over chip `atom`, replacing any open one; close it when it is `atom`'s. */
+	previewChip(atom: PositionedAtom): void {
+		this.#chipPreview.set(this.#chipPreview.peek() === atom.id ? undefined : atom.id);
+	}
+
+	/** Close the chip preview popover; false when none was open. */
+	closeChipPreview(): boolean {
+		if (untrack(() => this.previewedChip()) === undefined) return false;
+		this.#chipPreview.set(undefined);
+		return true;
 	}
 
 	/** Ranges of the draft that chips cover (attachments and token chips), in text order. */
@@ -1878,6 +1931,33 @@ export class Composer {
 		);
 	}
 
+	/**
+	 * Replace pasted-text chip `atom`'s content with `content`, or remove the chip when `content`
+	 * is empty. Ignored when `atom` is no longer in the draft.
+	 */
+	replacePaste(atom: PositionedAtom, content: string): void {
+		if (atom.data.type !== "paste") return;
+		const prev = this.#document.peek();
+		const before = this.#snapshot();
+		const current = prev.atoms.find(candidate => candidate.id === atom.id);
+		if (!current || current.data.type !== "paste") return;
+		if (content === "") {
+			const to = current.to + (prev.text[current.to] === " " ? 1 : 0);
+			const cursor = before.cursor;
+			this.#change(current.from, to, "", cursor - Math.max(0, Math.min(cursor, to) - current.from), "edit");
+			return;
+		}
+		if (typeof current.data.content === "string" && current.data.content === content) return;
+		const { document, offset } = prev.updateAtom(
+			candidate => candidate.id === atom.id,
+			candidate => ({
+				data: { ...(candidate.data as Extract<RichTextAtom, { type: "paste" }>), content },
+			}),
+			this.#symbols,
+		);
+		this.#commitEdit(document, offset(before.cursor), "edit", before);
+	}
+
 	#restoreState(state: DraftState, cursor: number): void {
 		this.pendingImages.splice(0, this.pendingImages.length, ...state.images);
 		this.pendingImageLinks.splice(0, this.pendingImageLinks.length, ...state.links);
@@ -1998,9 +2078,12 @@ export class Composer {
 			!signal.aborted &&
 			revision === this.#revision &&
 			cursor === this.#cursor();
+		// Providers read the flattened draft, where a chip is only its label: a token reaching into
+		// one (the `#1` of `📷 #1`) is the chip's text, not the user's, and could never be replaced.
+		const inChip = (prefix: string) => this.#document.peek().overlapsAtom(cursor - prefix.length, cursor);
 		const show = (result: AutocompleteSuggestions | null) => {
 			if (!current()) return;
-			if (!result?.items.length) {
+			if (!result?.items.length || inChip(result.prefix)) {
 				this.#completion.set(null);
 				return;
 			}
@@ -2018,7 +2101,7 @@ export class Composer {
 
 		const showMention = (snapshot: UnifiedMentionSnapshot | null, isFinal: boolean) => {
 			if (!current()) return;
-			if (!snapshot) {
+			if (!snapshot || inChip(snapshot.prefix)) {
 				this.#completion.set(null);
 				return;
 			}
@@ -2492,7 +2575,8 @@ export class Composer {
 	#onKey(key: KeyEvent): boolean {
 		if (key.kind === "release") return false;
 		if (this.#options.dictating?.() && getKeybindings().matches(key, "tui.input.submit")) return true;
-		const hold = this.#spaceHold;
+		this.#holdTyped = undefined;
+		const hold = this.#spaceHold.peek();
 		if (hold) {
 			const typed = holdText(key);
 			const step = hold.process(key.id, typed?.length ?? 0);
@@ -2505,12 +2589,21 @@ export class Composer {
 				const len = this.#text().length;
 				const took = this.#onEdit({ from, to, text: typed, cursor: from + typed.length, len });
 				hold.recordTyped(took ? typed.length : 0);
+				if (took)
+					this.#holdTyped = {
+						key: key.id,
+						length: typed.length,
+						revision: this.#revision,
+						cursor: this.#cursor(),
+					};
 				return true;
 			}
 		}
 		// An invisible, pending lookup must not reopen a popup after the user cancelled it.
 		if (this.#completionRequest && !this.completing() && getKeybindings().matches(key, "tui.select.cancel"))
 			this.#closeCompletion();
+		// An open chip preview takes Escape before the app does (Tern overlays never take the keyboard).
+		if (getKeybindings().matches(key, "tui.select.cancel") && this.closeChipPreview()) return true;
 		for (const handler of this.#keyHandlers) if (handler(key, this)) return true;
 		return this.handleDraftKey(key);
 	}
@@ -2519,9 +2612,24 @@ export class Composer {
 	handleDraftKey(key: KeyEvent): boolean {
 		if (key.kind === "release") return false;
 		if (this.#finishJump(key)) return true;
+		const bindings = getKeybindings();
+		const open = this.#completion();
+		// Drawn natively, a mention's list reads up from its bar (`flow: "up"`): up walks away from it.
+		const up = open?.mention !== undefined && nativeRendering();
+		const completionNav = open?.items.length
+			? bindings.matches(key, up ? "tui.select.down" : "tui.select.up")
+				? "prev"
+				: bindings.matches(key, up ? "tui.select.up" : "tui.select.down")
+					? "next"
+					: bindings.matches(key, up ? "tui.select.pageDown" : "tui.select.pageUp")
+						? "pagePrev"
+						: bindings.matches(key, up ? "tui.select.pageUp" : "tui.select.pageDown")
+							? "pageNext"
+							: undefined
+			: undefined;
 		const vim = this.#vim;
 		if (vim) {
-			if (vim.mode() === "insert" && (key.id === "escape" || key.id === "ctrl+[") && this.#completion() !== null) {
+			if (vim.mode() === "insert" && (key.id === "escape" || key.id === "ctrl+[") && open) {
 				this.#closeCompletion();
 				return true;
 			}
@@ -2529,13 +2637,13 @@ export class Composer {
 				this.#typingAt = -1;
 				this.#provisionalSpace = undefined;
 			}
-			if (vim.handle(key)) {
+			// A menu reopened with Tab owns its navigation keys before Vim treats them as motions.
+			if (!completionNav && vim.handle(key)) {
 				if (vim.mode() !== "insert") this.#closeCompletion();
 				return true;
 			}
 		}
 		if (this.#backslashSubmit(key)) return true;
-		const bindings = getKeybindings();
 		if (this.#dismissPendingCompactionOnKey(key, bindings)) return true;
 		if (this.#handleKill(key, bindings)) return true;
 		if (!vim && bindings.matches(key, "tui.editor.redo")) {
@@ -2545,7 +2653,8 @@ export class Composer {
 		const submit = bindings.matches(key, "tui.input.submit");
 		const tab = bindings.matches(key, "tui.input.tab");
 		const right = bindings.matches(key, "tui.editor.cursorRight");
-		const open = this.#completion();
+		// Tab leaves the selection intact; the field handles Right by collapsing it.
+		if ((tab || right) && this.#hasSelection()) return tab;
 		if (open) {
 			if (bindings.matches(key, "tui.select.cancel")) {
 				this.#closeCompletion();
@@ -2573,16 +2682,11 @@ export class Composer {
 				}
 			}
 			const count = open.items.length;
-			// Drawn natively, a mention's list reads up from its bar (`flow: "up"`): up walks away from it.
-			const up = open.mention !== undefined && nativeRendering();
 			let selected: number;
-			if (bindings.matches(key, up ? "tui.select.down" : "tui.select.up"))
-				selected = (open.selected + count - 1) % count;
-			else if (bindings.matches(key, up ? "tui.select.up" : "tui.select.down"))
-				selected = (open.selected + 1) % count;
-			else if (bindings.matches(key, up ? "tui.select.pageDown" : "tui.select.pageUp"))
-				selected = Math.max(0, open.selected - this.#autocompleteMaxVisible());
-			else if (bindings.matches(key, up ? "tui.select.pageUp" : "tui.select.pageDown"))
+			if (completionNav === "prev") selected = (open.selected + count - 1) % count;
+			else if (completionNav === "next") selected = (open.selected + 1) % count;
+			else if (completionNav === "pagePrev") selected = Math.max(0, open.selected - this.#autocompleteMaxVisible());
+			else if (completionNav === "pageNext")
 				selected = Math.min(count - 1, open.selected + this.#autocompleteMaxVisible());
 			else {
 				if (submit || key.raw === "\n") {
@@ -2592,7 +2696,6 @@ export class Composer {
 				const atEnd =
 					right &&
 					open.items[open.selected]?.inlineAction?.accept !== "pick" &&
-					!this.field.fieldSelection?.range(this.#cursor()) &&
 					(this.#cursor() === this.#text().length || this.#text()[this.#cursor()] === "\n");
 				if (tab || atEnd) {
 					this.#accept(open, "complete");
@@ -2612,8 +2715,7 @@ export class Composer {
 			void this.#complete(true);
 			return true;
 		}
-		if (right && this.field.fieldSelection!.anchor === null)
-			return this.#acceptPrediction() || this.#acceptWord(false);
+		if (right) return this.#acceptPrediction() || this.#acceptWord(false);
 		if (bindings.matches(key, "tui.editor.cursorUp")) return this.#historyUp();
 		if (bindings.matches(key, "tui.editor.cursorDown")) return this.#historyDown();
 		if (bindings.matches(key, "tui.editor.jumpForward")) this.#jump = "forward";
@@ -2797,6 +2899,19 @@ export class Composer {
 		this.#state.set(state);
 	}
 
+	/** The compaction queued for the next send, if any: the frame draws it on Tern's context meter. */
+	pendingCompaction(): ComposerPendingCompaction | undefined {
+		return this.#state().pendingCompaction;
+	}
+
+	/** The draft's mode, if any: the frame names it in the terminal's status line. */
+	draftMode(): ComposerDraftMode | undefined {
+		const { shell, btw, tangent } = this.#state();
+		if (shell) return shell;
+		if (btw) return { kind: "btw" };
+		return tangent !== undefined ? { kind: "tangent", id: tangent } : undefined;
+	}
+
 	/** Its keys are away at an ask above: the terminal dims the composer, Tern folds it. */
 	setFaint(faint: boolean): void {
 		this.#faint.set(faint);
@@ -2927,6 +3042,14 @@ export class Composer {
 		effect(() => {
 			if (this.#shownPrediction()) untrack(() => this.#predictions.peek()?.shown());
 		});
+		// Typing or a click in the field (a caret move) closes the chip preview: Tern's `outside` press
+		// never fires for the composer, so this is what a press outside the popover there does.
+		// A paste's content edited in its popover changes neither the text nor the caret, so it stays open.
+		effect(() => {
+			this.#text();
+			this.#cursor();
+			untrack(() => this.#chipPreview.set(undefined));
+		});
 		const shell = computed(() => this.#state().shell);
 		const shape = computed(() => composerShape(this.#shape()));
 		const mode = computed(() => this.#vim?.mode() ?? null);
@@ -2953,10 +3076,19 @@ export class Composer {
 		});
 		const termDecor = computed((): EditorTermRange[] => {
 			// A shell draft is code; a btw draft is prose like any other.
-			const kind = shell()?.kind;
+			const mode = shell();
+			const kind = mode?.kind;
 			const text = this.#text();
 			const { atoms, extra } = decorations();
-			const out: EditorTermRange[] = atoms.map(atom => {
+			const out: EditorTermRange[] = [];
+			// The mode's sigil in the mode's color as the status line shows it, dimmed for a run kept from
+			// the model (`!!`, `$$`).
+			const sigil = kind ? SHELL_SIGIL.exec(text) : null;
+			if (sigil) {
+				const from = sigil[1]!.length;
+				out.push({ from, to: from + sigil[2]!.length, s: mode?.excluded ? `${kind}Mode faint` : `${kind}Mode` });
+			}
+			for (const atom of atoms) {
 				const { from, to, data } = atom;
 				const chip = formatAtomChip(data, this.#symbols);
 				const href = isVisionAtom(data)
@@ -2964,8 +3096,8 @@ export class Composer {
 					: typeof chip.link === "string"
 						? chip.link
 						: chipHref(chip.link?.path, chip.link?.line);
-				return { from, to, s: chip.style, fg: chip.fg, whole: true, ...(href ? { href } : {}) };
-			});
+				out.push({ from, to, s: chip.style, fg: chip.fg, whole: true, ...(href ? { href } : {}) });
+			}
 			if (kind === "bash" || kind === "python") return out;
 			for (const d of extra) {
 				if (d.gradient && d.gradient.stops.length > 0) out.push(...gradientRanges(text, d, d.gradient));
@@ -3020,13 +3152,6 @@ export class Composer {
 			...(this.#faint() ? { faint: true } : {}),
 		}));
 
-		const chipSymbols = { symbol: (key: string) => this.#symbols?.(key) ?? currentTheme().symbols.symbol(key) };
-		const pendingChipLabel = (pending: ComposerPendingCompaction, budget: string | undefined): string => {
-			const cold = pending.reason !== undefined && pending.reason !== "model-switch";
-			const label = compactionLabel(pending.method, "pending", chipSymbols, cold ? "cold-resume" : undefined);
-			return budget ? `${label} ${budget}` : label;
-		};
-
 		const modeChip = (): JSXNode => {
 			const s = shell();
 			if (!s && this.#state().btw) {
@@ -3060,49 +3185,6 @@ export class Composer {
 					>
 						<icon key="icon" name="branch" />
 						<text key="label" spans={[{ s: "accent strong", t: tangent }]} wrap="none" />
-					</row>
-				);
-			}
-			if (!s && this.#state().skipsAsk) {
-				return (
-					<row
-						key="mode"
-						role="omp.composer.mode"
-						tone="warning"
-						align="center"
-						gap="xs"
-						title="Sending this message skips the questions above"
-					>
-						<text key="label" spans={[{ s: "warning", t: "skips ask" }]} wrap="none" />
-					</row>
-				);
-			}
-			const pendingCompaction = this.#state().pendingCompaction;
-			if (!s && pendingCompaction) {
-				const budget = pendingCompactionBudget(pendingCompaction);
-				const target = budget ? ` to ${budget} tokens` : "";
-				const trigger =
-					pendingCompaction.reason === "model-switch"
-						? " (model switch)"
-						: pendingCompaction.reason
-							? " (cold resume)"
-							: "";
-				const method = compactionLabel(pendingCompaction.method, "pending");
-				return (
-					<row
-						key="mode"
-						role="omp.composer.mode"
-						tone="accent"
-						align="center"
-						gap="xs"
-						title={`${method}${target} on send${trigger} · ⌫ at start or click to cancel`}
-						actions={{ click: CANCEL_COMPACTION_ACTION }}
-					>
-						<text
-							key="label"
-							spans={[{ s: "accent strong", t: pendingChipLabel(pendingCompaction, budget) }]}
-							wrap="none"
-						/>
 					</row>
 				);
 			}
@@ -3164,18 +3246,20 @@ export class Composer {
 		const addressPart = (): JSXNode => {
 			const to = this.address();
 			if (!to) return null;
+			const recipient = to.ids.length === 1 ? to.ids[0] : undefined;
+			const name = recipient ?? `${to.ids.length} agents`;
 			const back = formatTooltipKey(getKeybindings().keysFor("app.interrupt")[0] ?? "escape");
 			return (
 				<row
 					key="to"
 					role="omp.composer.to"
-					propRef={to.id}
+					propRef={recipient}
 					status={to.status}
 					align="center"
 					gap="xs"
-					title={`Sending to ${to.id} without leaving this view  ·  ${back} clears it`}
+					title={`Sending to ${name} without leaving this view  ·  ${back} clears it`}
 				>
-					<text key="name" role="omp.composer.to.name" text={to.id} wrap="none" />
+					<text key="name" role="omp.composer.to.name" text={name} wrap="none" />
 					{to.doing !== "" && (
 						<text key="doing" role="omp.composer.to.doing" text={to.doing} wrap="none" truncate="end" />
 					)}
@@ -3351,68 +3435,28 @@ export class Composer {
 				open.items[0]?.inlineAction?.accept === "pick"
 					? open.prefix.slice(open.prefix.lastIndexOf(" ") + 1).toLowerCase()
 					: this.#completionMark(open.prefix);
-			const pick = (value: string) => {
-				const index = open.items.findIndex(item => item.value === value);
-				if (index !== -1) this.#accept(open, "complete", index);
-			};
 			const popupTerm: PopupTerm = open.prefix.startsWith("/")
 				? { columns: [12, 32], descriptionRows: 2 }
 				: { columns: [32, 32] };
 			return (
-				<overlay key="complete" role="omp.autocomplete" anchor={{ caret: "line/input" }} term={popupTerm}>
-					<col role="omp.select">
-						<list
-							key="list"
-							empty="No items"
-							max={{ lines: this.#autocompleteMaxVisible() }}
-							selected={open.items[open.selected]?.value}
-							onSelect={pick}
-							onActivate={pick}
-						>
-							{open.items.map(item => {
-								const rowLabel = item.label ?? item.value;
-								const label = plainLine(rowLabel);
-								const glyph = item.icon && plainLine(item.icon);
-								// The terminal look keeps the row as listed; Tern gets a live `Label: state`
-								// description split into the static detail and the state as the item's value.
-								const term: PopupItemTerm = {
-									...(glyph ? { glyph } : {}),
-									label: rowLabel,
-									detail: item.description ?? "",
-								};
-								const marked = mark !== "" && label.toLowerCase().startsWith(mark) ? mark.length : 0;
-								const spans: TspSpan[] =
-									marked === 0 ? [{ t: label }] : [{ s: "mark", t: label.slice(0, marked) }];
-								if (marked > 0 && marked < label.length) spans.push({ t: label.slice(marked) });
-								if (glyph && !item.iconName) spans.unshift({ s: "muted", t: `${glyph} ` });
-								const detail = plainLine(item.nativeDetail ?? item.description ?? "");
-								const state = item.state ? plainLine(item.state) : "";
-								return (
-									<item
-										key={item.value}
-										icon={item.iconName || undefined}
-										label={spans}
-										term={term}
-										detail={detail ? [{ s: "muted", t: detail }] : undefined}
-										value={state ? [{ s: "muted", t: state }] : undefined}
-									/>
-								);
-							})}
-						</list>
-					</col>
-				</overlay>
+				<CompletionPopup
+					items={open.items}
+					selected={open.selected}
+					mark={mark}
+					caret="line/input"
+					maxLines={this.#autocompleteMaxVisible()}
+					term={popupTerm}
+					onPick={index => this.#accept(open, "complete", index)}
+					onRun={index => {
+						// Enter on that row, as if the keys had chosen it: a command runs. Rows left from
+						// before an edit run nothing (Enter would send the draft as typed).
+						if (open.revision !== this.#revision) return;
+						const chosen: Completion = { ...open, selected: index, chosen: true };
+						this.#completion.set(chosen);
+						this.#accept(chosen, "enter", index);
+					}}
+				/>
 			);
-		};
-
-		// Terminal-only leading atom for pending cold-resume/model-switch compaction; Tern draws `modeChip` instead.
-		const terminalCompactionPrompt = (): TspText | undefined => {
-			if (nativeRendering()) return undefined;
-			const state = this.#state();
-			if (state.shell || state.btw || state.tangent !== undefined || state.skipsAsk || !state.pendingCompaction) {
-				return undefined;
-			}
-			const label = pendingChipLabel(state.pendingCompaction, pendingCompactionBudget(state.pendingCompaction));
-			return [{ s: "accent strong", t: label }, { t: " " }];
 		};
 
 		const field = (
@@ -3431,7 +3475,6 @@ export class Composer {
 					return anchor;
 				}}
 				decor={nativeDecor}
-				prompt={terminalCompactionPrompt}
 				placeholder={() =>
 					this.#text() === "" && !this.#shownPrediction()
 						? (this.#nativePlaceholder() ?? NATIVE_PLACEHOLDER)
@@ -3451,24 +3494,28 @@ export class Composer {
 					return kind === "btw" ? undefined : kind;
 				}}
 				sendable={() => this.#nativeSendable()}
+				hold={() => this.#spaceHold()?.holdKeys()}
 				term={fieldTerm}
 				onEdit={event => this.#onEdit(event)}
 				onUndo={() => this.undo()}
 				onKey={key => this.#onKey(key)}
 				onPaste={paste => this.#onPaste(paste)}
 				onSend={text => this.#send(text)}
+				onHold={event => this.#spaceHold.peek()?.hold(event.held, event.on, key => this.#untypeHeld(key))}
 			/>
 		);
 
 		const view = (
+			// Keyed: a dialog or an approval drawn before it in the dock leaves its wire id (Tern's element) as it is.
 			<col
+				key="composer"
 				role={() => {
 					const kind = shell()?.kind;
 					if (kind) return `omp.editor.${kind === "btw" ? "btw-ask" : kind}`;
 					return this.#state().btw ? "omp.editor.btw" : "omp.editor";
 				}}
 				tone={() => (this.#state().running ? "pending" : undefined)}
-				folded={() => (this.#faint() ? true : undefined)}
+				folded={() => (this.#faint() || this.#options.held?.() ? true : undefined)}
 				term={composerTerm}
 				onAction={(act, event) => {
 					if (act === "submit") {
@@ -3488,7 +3535,13 @@ export class Composer {
 					{modeChip}
 					{field}
 				</row>
-				<row key="bar" role="omp.composer.bar" align="center" gap="sm">
+				<row
+					key="bar"
+					role="omp.composer.bar"
+					align="center"
+					gap="sm"
+					hostChips={() => this.#slots().hostChips?.()}
+				>
 					{() => this.#slots().model}
 					{() => this.#slots().effort}
 					{() => this.#slots().rate}

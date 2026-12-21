@@ -2,10 +2,36 @@
 
 ## [Unreleased]
 
+## [19.8.7] - 2026-12-21
+
+### Added
+
+- Added `prompt.blocks(source)` to list the names of all `{% block %}` and `{% slot %}` anchors declared in a template.
+
+## [19.8.3] - 2026-12-19
+
+### Added
+
+- The utils package now exports `flattenLine`, previously available from `@oh-my-pi/pi-tui/text/sanitize`. It collapses consecutive whitespace into a single space and trims leading and trailing whitespace ([#23299](https://github.com/can1357/oh-my-pi/pull/23299) by [@pasquale95](https://github.com/pasquale95)).
+
+## [19.8.1] - 2026-12-18
+
 ### Fixed
 
-- `patchInputPaths` now reads apply_patch payloads wrapped in `<<EOF` … `EOF` or with an indented first file header, and skips header-shaped context lines inside an update ([#22852](https://github.com/can1357/oh-my-pi/pull/22852) by [@pasquale95](https://github.com/pasquale95)).
-- esbuild can now bundle `@oh-my-pi/pi-utils/dirs` ([#22850](https://github.com/can1357/oh-my-pi/pull/22850) by [@pasquale95](https://github.com/pasquale95)).
+- Fixed `readBoundedBody` hanging on a stalled body when its abort signal was already aborted ([#23297](https://github.com/can1357/oh-my-pi/pull/23297) by [@brixtonpham](https://github.com/brixtonpham))
+
+## [19.8.0] - 2026-12-17
+
+### Changed
+
+- `browsers.install()` now resumes an interrupted browser download instead of starting over.
+
+## [19.7.0] - 2026-12-15
+
+### Fixed
+
+- Fixed `patchInputPaths` to recognize affected files in `apply_patch` input wrapped in an `EOF` heredoc or starting with an indented file header, without mistaking patch context lines for file headers ([#22852](https://github.com/can1357/oh-my-pi/pull/22852) by [@pasquale95](https://github.com/pasquale95)).
+- Fixed an issue that prevented esbuild from bundling `@oh-my-pi/pi-utils/dirs` ([#22850](https://github.com/can1357/oh-my-pi/pull/22850) by [@pasquale95](https://github.com/pasquale95)).
 
 ## [19.6.0] - 2026-12-12
 

@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
-import { type AgentMessage, AppendOnlyContextManager } from "@oh-my-pi/pi-agent-core";
+import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -75,12 +75,8 @@ describe("AgentSession dispose releases retained memory", () => {
 		const { session } = createTestSession({ config: { agentId: "Main" } });
 		const bulk = "x".repeat(4096);
 		session.agent.replaceMessages([{ role: "user", content: [{ type: "text", text: bulk }], timestamp: Date.now() }]);
-		const appendOnlyContext = new AppendOnlyContextManager();
-		appendOnlyContext.syncMessages([{ role: "user", content: bulk }]);
-		session.agent.setAppendOnlyContext(appendOnlyContext);
 		session.sessionManager.appendMessage({ role: "user", content: bulk, timestamp: Date.now() });
 		recordFrame(session, bulk);
-		expect(appendOnlyContext.log.length).toBeGreaterThan(0);
 		expect(session.sessionManager.getEntries().length).toBeGreaterThan(0);
 		expect(session.rawSseDebugBuffer.toRawText().length).toBeGreaterThan(0);
 
@@ -88,7 +84,6 @@ describe("AgentSession dispose releases retained memory", () => {
 
 		expectReleased(session);
 		expect(session.rawSseDebugBuffer.toRawText()).toBe("");
-		expect(session.agent.appendOnlyContext).toBeUndefined();
 		expect(session.rawSseDebugBuffer.snapshot().records).toHaveLength(0);
 	});
 

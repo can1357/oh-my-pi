@@ -15,9 +15,16 @@ import {
 } from "@oh-my-pi/pi-coding-agent/exec/bash-executor";
 import * as direnvModule from "@oh-my-pi/pi-coding-agent/exec/direnv";
 import { cfgBashDirenvLoadTimeoutMs, cfgShellPath } from "@oh-my-pi/pi-coding-agent/exec/settings";
+import {
+	cfgToolsArtifactHeadBytes,
+	cfgToolsArtifactSpillThreshold,
+	cfgToolsArtifactTailBytes,
+	cfgToolsArtifactTailLines,
+} from "@oh-my-pi/pi-coding-agent/tools/settings";
 import { evaluateLoopCondition } from "@oh-my-pi/pi-coding-agent/modes/loop-condition";
 import { cfgToolsOutputMaxColumns } from "@oh-my-pi/pi-coding-agent/tools/settings";
 import {
+	attachedShellVisualization,
 	defaultShellVizPreferences,
 	persistedShellTrace,
 	readShellPresentation,
@@ -29,7 +36,7 @@ import { encodeTerminalImage } from "@oh-my-pi/pi-coding-agent/utils/terminal-gr
 import type { Shell, ShellRunResult } from "@oh-my-pi/pi-natives";
 import * as piNatives from "@oh-my-pi/pi-natives";
 import { $which, removeSyncWithRetries } from "@oh-my-pi/pi-utils";
-import { isShellTrace } from "@oh-my-pi/pi-wire";
+import { isShellTrace, type ShellTrace } from "@oh-my-pi/pi-wire";
 
 // Schema default for `tools.artifactHeadBytes` (20 KB) used by the output sink.
 const ARTIFACT_HEAD_BYTES_DEFAULT = 20 * 1024;
@@ -167,6 +174,58 @@ describe("executeBash", () => {
 		resetSettingsForTest();
 		vi.restoreAllMocks();
 		if (fs.existsSync(tempDir)) removeSyncWithRetries(tempDir);
+	});
+
+	it("does not resend a snapshot newer than the polled revision", async () => {
+		const started = path.join(tempDir, "started");
+		const release = path.join(tempDir, "release");
+		const nativeVersion = piNatives.RunTrace.prototype.version;
+		let probes = 0;
+		vi.spyOn(piNatives.RunTrace.prototype, "version").mockImplementation(function (this: piNatives.RunTrace) {
+			const seq = nativeVersion.call(this);
+			if (fs.existsSync(started)) {
+				// Simulate a native event landing after the first revision probe.
+				if (++probes === 1) return seq - 1;
+				if (probes === 2) queueMicrotask(() => fs.writeFileSync(release, ""));
+			}
+			return seq;
+		});
+		const frames: ShellTrace[] = [];
+		const result = await run(`/bin/sh -c ${shellQuote(awaitRelease(release, started))}`, {
+			onTrace: trace => frames.push(trace),
+		});
+		expect(result.exitCode).toBe(0);
+		expect(frames.some(frame => frame.status === undefined)).toBe(true);
+		expect(new Set(frames.map(frame => frame.seq)).size).toBe(frames.length);
+		expect(frames.at(-1)).toBe(result.trace);
+		expect(result.trace?.status).toBe(0);
+	});
+
+	it("keeps live replay frames exact and independent across coalesced output and journal eviction", async () => {
+		const releases = ["one", "two", "three"].map(name => path.join(tempDir, name));
+		const first = `printf first; ${awaitRelease(releases[0]!)}; printf second; ${awaitRelease(releases[1]!)}`;
+		const next = `printf third; ${awaitRelease(releases[2]!)}`;
+		const frames: { trace: ShellTrace; full: string | undefined }[] = [];
+		const result = await run(
+			`for i in $(seq 1 3400); do echo "$i"; done; /bin/sh -c ${shellQuote(first)}; /bin/sh -c ${shellQuote(next)}`,
+			{
+				minimize: false,
+				onTrace: trace => {
+					const tail = trace.history?.at(-1);
+					if (tail?.kind !== "Output" || tail.text !== ["first", "firstsecond", "third"][frames.length]) return;
+					// The shell is blocked on this release, so the full model is at the same revision.
+					const full = attachedShellVisualization(trace)?.snapshot();
+					fs.writeFileSync(releases[frames.length]!, "");
+					frames.push({ trace, full });
+				},
+			},
+		);
+		expect(result.exitCode).toBe(0);
+		expect(result.trace?.historyTruncated).toBe(true);
+		expect(frames).toHaveLength(3);
+		for (const { trace, full } of frames) {
+			expect(JSON.parse(JSON.stringify(trace))).toEqual(JSON.parse(full!));
+		}
 	});
 
 	it("keeps tracing and restores a run whose values are not UTF-8", async () => {
@@ -926,6 +985,24 @@ describe("executeBash", () => {
 		},
 		15_000,
 	);
+
+	itUnix("bounds spilled output to the configured inline windows (#23172)", async () => {
+		cfgToolsArtifactSpillThreshold.set(Settings.instance, 12);
+		cfgToolsArtifactHeadBytes.set(Settings.instance, 4);
+		cfgToolsArtifactTailBytes.set(Settings.instance, 6);
+		cfgToolsArtifactTailLines.set(Settings.instance, 50);
+		const result = await run(`seq 1 3000 | awk '{print "line " $1 " xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"}'`, {
+			timeout: 10_000,
+		});
+		// The 4 KiB head and 6 KiB tail are each held to 50 lines, around the elision marker.
+		const lines = result.output.trimEnd().split("\n");
+		expect(lines).toHaveLength(101);
+		expect(lines[0]).toStartWith("line 1 ");
+		expect(lines[49]).toStartWith("line 50 ");
+		expect(lines[50]).toContain("elided");
+		expect(lines[51]).toStartWith("line 2951 ");
+		expect(lines[100]).toStartWith("line 3000 ");
+	});
 
 	it.skipIf(!unix || !fs.existsSync(snapshotBash))(
 		"sources snapshot env vars and compound aliases across session commands (#3234)",
