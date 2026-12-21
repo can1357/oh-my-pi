@@ -632,6 +632,8 @@ pub struct BoundaryFix {
 	pub end:           u32,
 	/// A selected range row the fix keeps instead of replacing.
 	pub keep:          Option<u32>,
+	/// Whether the kept row stays before the body rather than after it.
+	pub keep_before:   bool,
 	/// Leading body rows the fix drops: they repeat the lines just above.
 	pub drop_leading:  u32,
 	/// Trailing body rows the fix drops: they repeat the lines just below.
@@ -652,16 +654,25 @@ pub fn boundary_fix_message(fixes: &[BoundaryFix], error_line: Option<u32>) -> S
 			let mut parts = Vec::new();
 			if let Some(line) = fix.keep {
 				let form = if start == end {
-					Some(format!("PUT <{start}:"))
-				} else if line == start {
+					Some(if fix.keep_before {
+						format!("PUT >{start}:")
+					} else {
+						format!("PUT <{start}:")
+					})
+				} else if line == start && fix.keep_before {
 					Some(format!("PUT {}{HL_RANGE_SEP}{end}:", start + 1))
-				} else if line == end {
+				} else if line == end && !fix.keep_before {
 					Some(format!("PUT {start}{HL_RANGE_SEP}{}:", end - 1))
 				} else {
 					None
 				};
 				parts.push(form.map_or_else(
-					|| format!("line {line} stays after the body"),
+					|| {
+						format!(
+							"line {line} stays {} the body",
+							if fix.keep_before { "before" } else { "after" }
+						)
+					},
 					|form| format!("line {line} stays (use `{form}`)"),
 				));
 			}

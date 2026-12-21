@@ -183,17 +183,22 @@ fn names_the_trailing_comma_that_keeps_a_one_row_replacement_from_parsing() {
 
 #[test]
 fn keeps_the_placement_rejection_when_dropping_the_comma_does_not_parse() {
-	// The comma stands in for a JSON closer, and a non-JSON space after the
-	// comma stays when only the comma goes.
-	let cases = [
-		("{\n  \"a\": [\n    \"x\"\n  ],\n  \"b\": 1\n}\n", "  \"c\": 2,"),
-		(JSON_LIST, "    \"z\",\u{a0}"),
-	];
-	for (file, row) in cases {
-		let error = rejection(file, &replacement(4, 4, &[row], 1), "x.json");
-		assert!(error.contains("`PUT 4.=4:` rejected"), "{error}");
-		assert!(error.contains("body indentation does not establish"), "{error}");
-	}
+	// Keeping the original array closer before the body is the only repair
+	// that parses; dropping the body's comma does not restore the parse.
+	let file = "{\n  \"a\": [\n    \"x\"\n  ],\n  \"b\": 1\n}\n";
+	let error = rejection(file, &replacement(4, 4, &["  \"c\": 2,"], 1), "x.json");
+	assert!(error.contains("line 4 stays (use `PUT >4:`)"), "{error}");
+	assert!(!error.contains("body indentation does not establish"), "{error}");
+}
+
+#[test]
+fn applies_with_a_parse_warning_when_neither_json_placement_parses() {
+	// The non-JSON space after the comma stays when only the comma goes, so
+	// neither keeping the selected row before nor after the body parses.
+	let result = apply(JSON_LIST, &replacement(4, 4, &["    \"z\",\u{a0}"], 1), Some("x.json"));
+	assert_eq!(result.text, "{\n  \"a\": [\n    \"x\",\n    \"z\",\u{a0}\n  ]\n}\n");
+	assert_eq!(result.warnings.len(), 1, "{:?}", result.warnings);
+	assert!(result.warnings[0].contains("Tree-sitter parsed this file before the edit"));
 }
 
 /// Both readings parse (the duplicates are valid statements), so the echo is

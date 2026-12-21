@@ -8,6 +8,7 @@
 
 ### Fixed
 
+- Fixed hashline boundary checks to name a single parse-valid placement and apply with a warning when neither placement parses ([#N](https://github.com/can1357/oh-my-pi/pull/N) by [@eggpeat](https://github.com/eggpeat))
 - Fixed live voice calls hanging on macOS, and ignoring cancel, while the microphone permission prompt is unanswered ([#23685](https://github.com/can1357/oh-my-pi/pull/23685) by [@bnivanov](https://github.com/bnivanov)).
 - Fixed a live voice call hung up while another microphone open was pending starting capture once that open finished.
 - Fixed the macOS agent cursor appearing over your other windows when the agent works in a window behind them ([#23503](https://github.com/can1357/oh-my-pi/pull/23503) by [@will-bogusz](https://github.com/will-bogusz))

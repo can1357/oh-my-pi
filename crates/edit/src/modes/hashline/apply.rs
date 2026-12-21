@@ -572,13 +572,15 @@ fn essential(lines: &[&str], path: &str, line: u32) -> bool {
 /// suggested in a rejection, never applied.
 #[derive(Clone)]
 struct Variant {
-	edits:   Vec<Edit>,
-	kept:    usize,
-	dropped: usize,
+	edits:       Vec<Edit>,
+	kept:        usize,
+	dropped:     usize,
 	/// The selected range row kept instead of replaced.
-	keep:    Option<u32>,
-	drop_l:  usize,
-	drop_t:  usize,
+	keep:        Option<u32>,
+	/// Whether the kept row stays before the body rather than after it.
+	keep_before: bool,
+	drop_l:      usize,
+	drop_t:      usize,
 }
 
 /// Why a replacement group's parse failure has no single suggested fix.
@@ -648,27 +650,32 @@ fn group_variants(
 			};
 			let first = lines.get((group.start - 1) as usize).copied().unwrap_or("");
 			let last = lines.get((trailing - 1) as usize).copied().unwrap_or("");
-			let mut plans: Vec<(Option<u32>, Option<u32>, usize)> = vec![(None, None, 0)];
+			// The last field marks candidates whose two placements must be checked
+			// against the full patched text, rather than ordinary boundary
+			// repairs.
+			let mut plans: Vec<(Option<u32>, Option<u32>, usize, bool)> = vec![(None, None, 0, false)];
 			if group.start == trailing {
 				let previous = nearest_content(lines, group.start as isize - 2, -1);
 				let fits = previous.is_none_or(|line| indent_columns(line) == indent_columns(trail));
 				if first_essential && fits && indent_columns(trail) > indent_columns(first) {
-					plans.push((None, Some(group.start), 1));
+					plans.push((None, Some(group.start), 1, false));
 				} else if first_essential && indent_columns(trail) == indent_columns(first) {
 					let replaced = [inserts.clone(), deletes.clone()].concat();
 					if !parses_cleanly(Some(path), &materialize(lines, &replaced).0) {
-						// Only a replacement that breaks the file on its own leaves
-						// the row's position in question (e.g. a closer swapped for a
-						// statement). Swapping an `if` opener, `case` label, or
-						// signature for another of the same shape parses fine alone,
-						// so a parse failure elsewhere in the batch must not reject
-						// it. A body that parses once its trailing comma is gone (the
-						// last element of a JSON array) asks no placement question.
-						ambiguous = Some(if parses_without_trailing_comma(&replaced, lines, path) {
-							Undecided::TrailingComma
+						// Swapping an `if` opener, `case` label, or signature for
+						// another of the same shape parses fine alone, so a parse
+						// failure elsewhere in the batch must not reject it. A body
+						// that parses once its trailing comma is gone (the last
+						// element of a JSON array) asks no placement question.
+						// Otherwise emit both placements; the full-patch search
+						// decides whether one restores the parse, both differ, or
+						// neither helps.
+						if parses_without_trailing_comma(&replaced, lines, path) {
+							ambiguous = Some(Undecided::TrailingComma);
 						} else {
-							Undecided::Placement
-						});
+							plans.push((Some(group.start), None, 1, true));
+							plans.push((None, Some(group.start), 1, true));
+						}
 					}
 				}
 			} else {
@@ -696,24 +703,28 @@ fn group_variants(
 					&& !keeps_leading
 					&& indent_columns(trail) > indent_columns(last)
 					&& previous.is_none_or(|line| indent_columns(line) == indent_columns(trail));
+				let check_placement = first_essential
+					&& before_first.is_some_and(|line| indent_columns(first) < indent_columns(line))
+					&& indent_columns(lead) > indent_columns(first);
 				if keeps_leading {
-					plans.push((Some(group.start), None, 1));
+					plans.push((Some(group.start), None, 1, check_placement));
 				}
 				if keeps_trailing {
-					plans.push((None, Some(trailing), 1));
+					plans.push((None, Some(trailing), 1, false));
 				}
-				if first_essential
-					&& before_first.is_some_and(|line| indent_columns(first) < indent_columns(line))
-					&& indent_columns(lead) > indent_columns(first)
-				{
-					ambiguous = Some(Undecided::Placement);
+				if check_placement {
+					if !keeps_leading {
+						plans.push((Some(group.start), None, 1, true));
+					}
+					plans.push((None, Some(group.start), 1, true));
 				}
 			}
-			for (before, after, kept) in plans {
+			for (before, after, kept, placement) in plans {
 				if kept == 0 && dropped == 0 {
 					continue;
 				}
 				if kept > 0
+					&& !placement
 					&& group.delete_indices.len() > 1
 					&& payload.len() > group.delete_indices.len()
 				{
@@ -739,6 +750,7 @@ fn group_variants(
 					kept,
 					dropped,
 					keep: before.or(after),
+					keep_before: before.is_some(),
 					drop_l,
 					drop_t,
 				});
@@ -883,10 +895,27 @@ fn boundary_fix_rejection(
 		if text == authored || !parses_cleanly(Some(path), &text) {
 			continue;
 		}
-		if let Some((_, best_text)) = &best {
+		if let Some((best_combo, best_text)) = &best {
 			if *best_text != text {
 				// Two fixes parse differently: placement, not the body, is in
 				// question.
+				if ambiguous.is_none() {
+					let conflict = groups
+						.iter()
+						.zip(&combo.choices)
+						.zip(&best_combo.choices)
+						.find_map(|(((group, _), choice), best_choice)| {
+							(choice != best_choice).then_some((group.start, group.end))
+						});
+					if let Some((start, end)) = conflict {
+						return Some(undecided_error(
+							start,
+							end,
+							Undecided::Placement,
+							first_error_line(path, authored),
+						));
+					}
+				}
 				return undecided(Some(Undecided::Placement));
 			}
 		} else {
@@ -906,6 +935,7 @@ fn boundary_fix_rejection(
 					start:         group.start,
 					end:           group.end,
 					keep:          variant.keep,
+					keep_before:   variant.keep_before,
 					drop_leading:  variant.drop_l as u32,
 					drop_trailing: variant.drop_t as u32,
 				}
