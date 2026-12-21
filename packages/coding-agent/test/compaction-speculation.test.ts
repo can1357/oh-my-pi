@@ -14,6 +14,7 @@ import { SessionMaintenance, type SessionMaintenanceHost } from "@oh-my-pi/pi-co
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { cfgMemoryBackend } from "@oh-my-pi/pi-coding-agent/memory-backend/settings";
 import { hindsightBackend } from "@oh-my-pi/pi-coding-agent/hindsight/backend";
+import { TempDir } from "@oh-my-pi/pi-utils";
 import * as snapcompactModule from "@oh-my-pi/snapcompact";
 
 import {
@@ -30,6 +31,14 @@ const SPECULATION_BAND_START = THRESHOLD - 8_192;
 const LENGTH_FAILURE = () =>
 	new compactionModule.NativeCompactionError(
 		new Error("Anthropic compaction response carried no compaction block (stop reason: length)"),
+	);
+// The Anthropic Messages provider loop already retried this pre-response closure before compact() reported it.
+const RETRIED_TRANSPORT_FAILURE = () =>
+	new compactionModule.NativeCompactionError(
+		new Error(
+			"Anthropic compaction failed: The socket connection was closed unexpectedly. For more information, pass `verbose: true` in the second argument to fetch()",
+		),
+		true,
 	);
 
 function userMessage(text: string): UserMessage {
@@ -580,6 +589,30 @@ describe("async speculative compaction", () => {
 		});
 	}
 
+	it("uses the live post-rescue token count and the persisted count after a reload", async () => {
+		const kept = () => maintenance.bridgeCompactionEstimate(80_000)?.keptTokens;
+		using dir = TempDir.createSync("bridge-estimate-");
+		sessionManager = SessionManager.create(dir.path(), dir.path());
+		try {
+			maintenance = createMaintenance({ methodOrder: ["handoff"] });
+			const root = sessionManager.appendMessage(userMessage("retained"));
+			sessionManager.appendCompaction("summary", undefined, root, THRESHOLD, { tokensAfter: 4_000 });
+			await sessionManager.ensureOnDisk();
+			expect(kept()).toBe(4_000);
+			const entry = sessionManager.getLeafEntry();
+			if (entry?.type !== "compaction") throw new Error("Expected a compaction");
+			entry.tokensAfter = 2_000;
+			await sessionManager.rewriteEntries();
+			expect(kept()).toBe(2_000);
+			entry.tokensAfter = 1_000;
+			expect(kept()).toBe(1_000);
+			await sessionManager.setSessionFile(sessionManager.getSessionFile()!);
+			expect(kept()).toBe(2_000);
+		} finally {
+			await sessionManager.close();
+		}
+	});
+
 	it("bridges a pending tool call from what preceded it and commits at the tool's turn end below the threshold", async () => {
 		const pending = appendPendingToolCall();
 		let handoffMessages: readonly AgentMessage[] | undefined;
@@ -786,10 +819,13 @@ describe("async speculative compaction", () => {
 		expect(compactSpy).toHaveBeenCalledTimes(2);
 	});
 
-	it("speculates the next configured method after a native speculation failed for good", async () => {
+	it.each([
+		["an output-limit failure", LENGTH_FAILURE],
+		["a transport failure the provider already retried", RETRIED_TRANSPORT_FAILURE],
+	])("speculates the next configured method after %s", async (_label, failure) => {
 		useModel("anthropic", "claude-sonnet-4-6", ["remote", "soft"]);
 		const compactSpy = stubCompact();
-		compactSpy.mockRejectedValueOnce(LENGTH_FAILURE());
+		compactSpy.mockRejectedValueOnce(failure());
 
 		maintenance.maybeStartSpeculativeCompaction(SPECULATION_BAND_START, CONTEXT_WINDOW);
 		await maintenance.speculationCompletion();
