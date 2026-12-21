@@ -8,105 +8,138 @@ export type HeldReasoningRelease =
 /** The characters each header part accepts. */
 const HEADER_CHARS = { fixed: "rt1.", version: "0123456789", tail: "0123456789." } as const;
 const NON_BASE64 = /[^A-Za-z0-9+/]/;
-const BASE64 = /[A-Za-z0-9+/]/;
-/**
- * Where a trace can start: a whole header, or a header prefix ending the delta so it
- * can continue in the next one. A trace never starts inside a word (`smart1.2.3`).
- */
-const TRACE_START = /(?<![A-Za-z0-9+/])(?:rt1\.\d+\.|r(?:t(?:1(?:\.\d*)?)?)?$)/g;
+/** A whole header, or a header prefix ending the delta so it can continue in the next one. */
+const TRACE_AT = /rt1\.\d+\.|r(?:t(?:1(?:\.\d*)?)?)?$/y;
+/** A line break, then a trace header (or its prefix at the end of the delta). */
+const TRACE_AFTER_LINE_BREAK = /\n[^\S\n]*(?=rt1\.\d+\.|r(?:t(?:1(?:\.\d*)?)?)?$)/g;
+const LINE_BREAK_END = /\n[^\S\n]*$/;
 
 /**
  * Holds reasoning text while it can still be an encrypted `rt1.<version>.<base64>`
  * trace, so no fragment of ciphertext renders as thinking. Input is already
- * de-duplicated across mirrored fields. A trace ends at its base64 padding
- * (`==` after 2 mod 4 characters, `=` after 3 mod 4) or at the first character
- * that cannot extend it; the rest of the delta is then scanned for the next
- * trace, so prose or a second trace right behind a trace is not absorbed.
+ * de-duplicated across mirrored fields; each remaining field is scanned on its
+ * own, so an independent field never advances, seals, or releases another
+ * field's trace.
+ *
+ * A trace starts only where a field's reasoning run starts, right after a
+ * sealed trace (whitespace aside), or at the start of a line, so a trace-shaped
+ * token inside prose stays prose. A trace ends at its base64 padding (`==`
+ * after 2 mod 4 characters, `=` after 3 mod 4) or at the first character that
+ * cannot extend it; the rest of the delta is then scanned for the next trace.
  * Base64 characters right after an unpadded trace cannot be told from more
  * ciphertext and are absorbed. Text that turns out not to be a trace is
- * released unchanged, per field. A switch to another reasoning field ends the
- * hold: a padded trace seals, partial text releases, so independent fields never
- * advance or seal another field's trace.
+ * released unchanged.
  *
  * Only new text is validated, so a long trace fragmented into many deltas
  * costs linear time.
  */
 export class EncryptedTraceHold {
-	#pieces: Array<readonly [ReasoningField, string]> = [];
-	/** The field the held text arrived on; a different field ends the hold. */
-	#field: ReasoningField | undefined;
-	#headerLength = 0;
-	#headerDone = false;
-	#bodyChars = 0;
-	/** `=` still owed once padding has started; 0 closes the trace. */
-	#padRemaining: number | undefined;
-	/** Last released character, so a trace is not started mid-word across deltas. */
-	#lastChar: string | undefined;
+	#scans = new Map<ReasoningField, TraceScan>();
 
 	get holding(): boolean {
-		return this.#pieces.length > 0;
+		for (const scan of this.#scans.values()) if (scan.holding) return true;
+		return false;
 	}
 
 	push(field: ReasoningField, text: string): HeldReasoningRelease[] {
+		let scan = this.#scans.get(field);
+		if (!scan) {
+			scan = new TraceScan(field);
+			this.#scans.set(field, scan);
+		}
 		const released: HeldReasoningRelease[] = [];
-		if (this.holding && field !== this.#field) {
-			released.push(...(this.#padRemaining === 0 ? [this.#seal()] : this.#release()));
-		}
-		let rest = text;
-		while (rest) {
-			if (!this.holding) {
-				const start = this.#findStart(rest);
-				if (start > 0) {
-					released.push({ type: "thinking", field, text: rest.slice(0, start) });
-					this.#lastChar = rest[start - 1];
-					rest = rest.slice(start);
-					continue;
-				}
-			}
-			const taken = this.#take(rest);
-			if (taken > 0) {
-				this.#field = field;
-				this.#pieces.push([field, rest.slice(0, taken)]);
-			}
-			if (taken === rest.length) {
-				if (taken > 0) this.#lastChar = rest[taken - 1];
-				break;
-			}
-			rest = rest.slice(taken);
-			if (this.#headerDone && this.#bodyChars > 0) {
-				const data = this.#pieces.map(piece => piece[1]).join("");
-				released.push(this.#seal());
-				this.#lastChar = data.at(-1);
-				continue;
-			}
-			released.push(...this.#release());
-		}
+		scan.push(text, released);
 		return released;
 	}
 
 	/** Releases whatever is held: a complete trace seals, anything else replays as thinking. */
 	flush(): HeldReasoningRelease[] {
-		if (!this.holding) return [];
-		return this.#headerDone && this.#bodyChars > 0 ? [this.#seal()] : this.#release();
+		const released: HeldReasoningRelease[] = [];
+		for (const scan of this.#scans.values()) scan.flush(released);
+		return released;
 	}
 
-	/**
-	 * Where `rest` may start a trace, or its length when it cannot. Matches inside
-	 * `rest` already check the word boundary; an index 0 checks the last released
-	 * character.
-	 */
-	#findStart(rest: string): number {
-		TRACE_START.lastIndex = 0;
-		for (let match = TRACE_START.exec(rest); match; match = TRACE_START.exec(rest)) {
-			if (match[0].length === 0) return rest.length;
-			if (match.index > 0 || !BASE64.test(this.#lastChar ?? "")) return match.index;
+	/** Ends the reasoning run: flushes, and the next reasoning on any field may open with a trace. */
+	boundary(): HeldReasoningRelease[] {
+		const released = this.flush();
+		this.#scans.clear();
+		return released;
+	}
+}
+
+/** One field's scan state. */
+class TraceScan {
+	#pieces: string[] = [];
+	#headerLength = 0;
+	#headerDone = false;
+	#bodyChars = 0;
+	/** `=` still owed once padding has started; 0 closes the trace. */
+	#padRemaining: number | undefined;
+	/** Whether a trace may start at the next character. */
+	#canStart = true;
+
+	constructor(readonly field: ReasoningField) {}
+
+	get holding(): boolean {
+		return this.#pieces.length > 0;
+	}
+
+	get #complete(): boolean {
+		return this.#headerDone && this.#bodyChars > 0;
+	}
+
+	push(text: string, released: HeldReasoningRelease[]): void {
+		let rest = text;
+		while (rest) {
+			if (!this.holding) {
+				const start = this.#findStart(rest);
+				if (start > 0) {
+					const plain = rest.slice(0, start);
+					released.push({ type: "thinking", field: this.field, text: plain });
+					this.#canStart = LINE_BREAK_END.test(plain) || (this.#canStart && plain.trim() === "");
+					rest = rest.slice(start);
+					continue;
+				}
+			}
+			const taken = this.#take(rest);
+			if (taken > 0) this.#pieces.push(rest.slice(0, taken));
+			if (taken === rest.length) break;
+			rest = rest.slice(taken);
+			if (this.#complete) {
+				released.push(this.#seal());
+				this.#canStart = true;
+				continue;
+			}
+			this.#release(released);
+			this.#canStart = false;
 		}
-		return rest.length;
+	}
+
+	flush(released: HeldReasoningRelease[]): void {
+		if (!this.holding) return;
+		if (this.#complete) {
+			released.push(this.#seal());
+			this.#canStart = true;
+			return;
+		}
+		this.#release(released);
+		this.#canStart = false;
+	}
+
+	/** Where `rest` starts a trace, or its length when it cannot. */
+	#findStart(rest: string): number {
+		if (this.#canStart) {
+			const lead = rest.length - rest.trimStart().length;
+			TRACE_AT.lastIndex = lead;
+			if (TRACE_AT.test(rest)) return lead;
+		}
+		TRACE_AFTER_LINE_BREAK.lastIndex = 0;
+		const match = TRACE_AFTER_LINE_BREAK.exec(rest);
+		return match ? match.index + match[0].length : rest.length;
 	}
 
 	#reset(): void {
 		this.#pieces = [];
-		this.#field = undefined;
 		this.#headerLength = 0;
 		this.#headerDone = false;
 		this.#bodyChars = 0;
@@ -114,15 +147,14 @@ export class EncryptedTraceHold {
 	}
 
 	#seal(): HeldReasoningRelease {
-		const data = this.#pieces.map(piece => piece[1]).join("");
+		const data = this.#pieces.join("");
 		this.#reset();
 		return { type: "trace", data };
 	}
 
-	#release(): HeldReasoningRelease[] {
-		const pieces = this.#pieces;
+	#release(released: HeldReasoningRelease[]): void {
+		for (const text of this.#pieces) released.push({ type: "thinking", field: this.field, text });
 		this.#reset();
-		return pieces.map(([field, text]) => ({ type: "thinking", field, text }));
 	}
 
 	/** Length of the longest prefix of `text` that keeps the held text a trace or the start of one. */

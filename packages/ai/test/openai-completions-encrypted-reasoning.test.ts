@@ -321,18 +321,90 @@ it("replays the trace, not the plain reasoning, on a mixed turn", () => {
 });
 
 // Independent reasoning fields never advance or seal another field's trace.
-it("releases an interleaved plain reasoning field instead of extending the held trace", async () => {
+it("keeps a field's trace whole while an independent reasoning field streams in between", async () => {
 	const { result } = await scriptedChat(model, { reasoning: "low" }, [
 		{ reasoning: "rt1.0.QUJD" },
 		{ reasoning_content: "Separate thought" },
 		{ reasoning: "REVGRw==" },
 		{ content: "done" },
 	]);
-	const joined = result.content.flatMap(block => (block.type === "thinking" ? [block.thinking] : [])).join("|");
-	expect(joined).not.toContain("rt1.0.QUJDSeparate");
-	expect(result.content).toContainEqual(
-		expect.objectContaining({ type: "thinking", thinking: expect.stringContaining("Separate thought") }),
-	);
+	expect(result.content).toEqual([
+		expect.objectContaining({
+			type: "thinking",
+			thinking: "Separate thought",
+			thinkingSignature: "reasoning_content",
+		}),
+		{ type: "redactedThinking", data: trace },
+		{ type: "text", text: "done" },
+	]);
+});
+
+it("seals an unpadded trace when an independent reasoning field follows it", async () => {
+	const { result } = await scriptedChat(model, { reasoning: "low" }, [
+		{ reasoning: "rt1.0.QUJD" },
+		{ reasoning_content: "Separate thought" },
+		{ content: "done" },
+	]);
+	expect(result.content).toEqual([
+		expect.objectContaining({ type: "thinking", thinking: "Separate thought" }),
+		{ type: "redactedThinking", data: "rt1.0.QUJD" },
+		{ type: "text", text: "done" },
+	]);
+});
+
+it("stores a trace once when a mirror field runs ahead of the field it repeats", async () => {
+	for (const [behind, data, rest] of [
+		["rt1.0.QU", "rt1.0.QUJD", "JD"],
+		["rt1.0.QUJDRE", trace, "VGRw=="],
+	]) {
+		const { result } = await scriptedChat(model, { reasoning: "low" }, [
+			{ reasoning: behind },
+			{ reasoning_content: data },
+			{ reasoning: rest },
+			{ content: "done" },
+		]);
+		expect(result.content).toEqual([
+			{ type: "redactedThinking", data },
+			{ type: "text", text: "done" },
+		]);
+	}
+});
+
+it("stores a trace once when a mirror runs ahead by a header dot", async () => {
+	for (const frames of [
+		[{ reasoning: "rt1" }, { reasoning_content: "rt1." }, { reasoning: ".0.QUJD" }, { reasoning_content: "0.QUJD" }],
+		[{ reasoning: "rt1.0" }, { reasoning_content: "rt1.0." }, { reasoning: ".QUJD" }, { reasoning_content: "QUJD" }],
+	]) {
+		const { result } = await scriptedChat(model, { reasoning: "low" }, [...frames, { content: "done" }]);
+		expect(result.content).toEqual([
+			{ type: "redactedThinking", data: "rt1.0.QUJD" },
+			{ type: "text", text: "done" },
+		]);
+	}
+});
+
+it("stores a trace once when three mirrored fields chunk it unevenly", async () => {
+	const { result } = await scriptedChat(model, { reasoning: "low" }, [
+		{ reasoning: "rt1.0.QUJD", reasoning_content: "rt1.0.QU", reasoning_text: "rt1." },
+		{ reasoning: "REVGRw==", reasoning_content: "JDREVGRw==", reasoning_text: "0.QUJDREVGRw==" },
+		{ content: "done" },
+	]);
+	expect(result.content).toEqual([
+		{ type: "redactedThinking", data: trace },
+		{ type: "text", text: "done" },
+	]);
+});
+
+it("keeps a trace-shaped token inside plain reasoning as thinking", async () => {
+	const { result } = await scriptedChat(model, { reasoning: "low" }, [
+		{ reasoning: "Consider r" },
+		{ reasoning: "t1.0.abc is a token" },
+		{ content: "done" },
+	]);
+	expect(result.content).toEqual([
+		expect.objectContaining({ type: "thinking", thinking: "Consider rt1.0.abc is a token" }),
+		{ type: "text", text: "done" },
+	]);
 });
 
 it("stores a trace mirrored on two reasoning fields once", async () => {

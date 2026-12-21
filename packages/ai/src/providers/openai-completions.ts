@@ -1380,6 +1380,8 @@ const streamOpenAICompletionsOnce = (
 			// that is not a trace is released as thinking unchanged.
 			// `heldReasoningMirror` first merges a trace repeated on several
 			// reasoning fields, the way `thinkingStream` merges plain reasoning.
+			// A mirror that runs ahead continues the field it repeats, so its
+			// extension feeds that field's scan instead of ending it.
 			const encryptedTraceHold = new EncryptedTraceHold();
 			const applyHeldReasoning = (released: readonly HeldReasoningRelease[]): void => {
 				for (const item of released) {
@@ -1393,20 +1395,28 @@ const streamOpenAICompletionsOnce = (
 					output.content.push({ type: "redactedThinking", data: item.data });
 				}
 			};
-			const heldReasoningMirror = new StreamingReasoning((text, previous, source) => {
-				if (!firstTokenTime) firstTokenTime = performance.now();
-				const block = previous ?? { type: "thinking", thinking: "" };
-				block.thinking += text;
-				if (isReasoningField(source)) applyHeldReasoning(encryptedTraceHold.push(source, text));
-				return block;
-			});
+			const heldReasoningOwner = new WeakMap<ThinkingContent, ReasoningField>();
+			const heldReasoningMirror = new StreamingReasoning(
+				(text, previous, source) => {
+					if (!firstTokenTime) firstTokenTime = performance.now();
+					const block = previous ?? { type: "thinking", thinking: "" };
+					block.thinking += text;
+					if (isReasoningField(source)) {
+						const owner = heldReasoningOwner.get(block) ?? source;
+						heldReasoningOwner.set(block, owner);
+						applyHeldReasoning(encryptedTraceHold.push(owner, text));
+					}
+					return block;
+				},
+				{ continueMirrors: true },
+			);
 			const pushReasoningField = (field: ReasoningField, delta: string): void => {
 				if (encryptedReasoningTrace) heldReasoningMirror.push(field, delta);
 				else thinkingStream.push(field, delta);
 			};
 			// A visible answer or tool call ends the reasoning run, held text included.
 			const boundaryReasoning = (text?: string): void => {
-				applyHeldReasoning(encryptedTraceHold.flush());
+				applyHeldReasoning(encryptedTraceHold.boundary());
 				heldReasoningMirror.boundary(text);
 				thinkingStream.boundary(text);
 			};

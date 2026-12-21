@@ -9,6 +9,7 @@
 
 import { type } from "@oh-my-pi/omptype";
 import type {
+	ChatCompletionAssistantMessageParam,
 	ChatCompletionContentPart,
 	ChatCompletionMessageParam,
 	ChatCompletionMessageToolCall,
@@ -238,7 +239,10 @@ export const openaiChatRequestSchema = type({
 	"web_search_options?": "unknown",
 });
 
-export type OpenAIChatMessage = ChatCompletionMessageParam & { thinking_blocks?: OpenAIChatThinkingBlock[] };
+/** The chat message union, with the assistant's replayed opaque `thinking_blocks` as `assistantMessageSchema` accepts them. */
+export type OpenAIChatMessage =
+	| Exclude<ChatCompletionMessageParam, ChatCompletionAssistantMessageParam>
+	| (ChatCompletionAssistantMessageParam & { thinking_blocks?: OpenAIChatThinkingBlock[] | null });
 export type OpenAIChatThinkingBlock = typeof thinkingBlockSchema.infer;
 export type OpenAIChatToolCall = ChatCompletionMessageToolCall;
 export type OpenAIChatTool = ChatCompletionTool;

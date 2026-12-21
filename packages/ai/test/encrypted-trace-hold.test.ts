@@ -50,15 +50,14 @@ describe("EncryptedTraceHold", () => {
 		expect(run("rt1.0.")).toEqual([thinking("rt1.0.")]);
 	});
 
-	it("releases the held text unchanged when the field switches", () => {
+	it("keeps holding a field's trace while another field streams in between", () => {
 		const hold = new EncryptedTraceHold();
 		expect(hold.push("reasoning", "rt1.0.QUJD")).toEqual([]);
 		expect(hold.push("reasoning_content", "Separate thought")).toEqual([
-			thinking("rt1.0.QUJD"),
 			{ type: "thinking", field: "reasoning_content", text: "Separate thought" },
 		]);
-		expect(hold.push("reasoning", "REVGRw==")).toEqual([{ type: "thinking", field: "reasoning", text: "REVGRw==" }]);
-		expect(hold.holding).toBe(false);
+		expect(hold.push("reasoning", "REVGRw==")).toEqual([]);
+		expect(hold.flush()).toEqual([sealed(trace)]);
 	});
 
 	it("seals both traces of one delta separated by a newline", () => {
@@ -98,33 +97,46 @@ describe("EncryptedTraceHold", () => {
 		expect(run("rt1.0.QUJD", "Hello world")).toEqual([sealed("rt1.0.QUJDHello"), thinking(" world")]);
 	});
 
-	it("releases a false start under the field each piece arrived on", () => {
+	it("releases a false start under the field it arrived on", () => {
 		const hold = new EncryptedTraceHold();
 		hold.push("reasoning", "rt");
 		expect(hold.push("reasoning_content", "!")).toEqual([
-			{ type: "thinking", field: "reasoning", text: "rt" },
 			{ type: "thinking", field: "reasoning_content", text: "!" },
 		]);
+		expect(hold.flush()).toEqual([thinking("rt")]);
+	});
+
+	it("leaves a trace-shaped token inside prose as prose", () => {
+		const prose = (...deltas: string[]) =>
+			run(...deltas)
+				.map(item => (item.type === "thinking" ? item.text : `<trace ${item.data}>`))
+				.join("");
+		expect(prose("Consider r", "t1.0.abc is a token")).toBe("Consider rt1.0.abc is a token");
+		expect(prose("about rt1.0.QUJDREVGRw== here")).toBe("about rt1.0.QUJDREVGRw== here");
+	});
+
+	it("seals a trace after the whitespace behind a sealed trace", () => {
+		const second = "rt1.1.WFlaWQ==";
+		expect(run(`${trace} ${second}`)).toEqual([sealed(trace), thinking(" "), sealed(second)]);
+	});
+
+	it("lets the next reasoning run open with a trace after a boundary", () => {
+		const hold = new EncryptedTraceHold();
+		expect(hold.push("reasoning", "prose")).toEqual([thinking("prose")]);
+		expect(hold.boundary()).toEqual([]);
+		expect(hold.push("reasoning", trace)).toEqual([]);
+		expect(hold.flush()).toEqual([sealed(trace)]);
 	});
 });
 
 describe("EncryptedTraceHold field switches and rescan", () => {
-	it("seals a complete trace on a field switch instead of releasing it", () => {
+	it("seals an unpadded trace at flush after another field streamed", () => {
 		const hold = new EncryptedTraceHold();
-		expect(hold.push("reasoning", trace)).toEqual([]);
+		expect(hold.push("reasoning", "rt1.0.QUJD")).toEqual([]);
 		expect(hold.push("reasoning_content", "plain")).toEqual([
-			sealed(trace),
 			{ type: "thinking", field: "reasoning_content", text: "plain" },
 		]);
-	});
-
-	it("releases a partial trace as thinking on a field switch", () => {
-		const hold = new EncryptedTraceHold();
-		hold.push("reasoning", "rt1.0.QUJD");
-		expect(hold.push("reasoning_content", "plain")).toEqual([
-			thinking("rt1.0.QUJD"),
-			{ type: "thinking", field: "reasoning_content", text: "plain" },
-		]);
+		expect(hold.flush()).toEqual([sealed("rt1.0.QUJD")]);
 	});
 
 	it("holds a trace header split across deltas after plain text", () => {
@@ -153,6 +165,8 @@ describe("EncryptedTraceHold split invariance", () => {
 		"plain r rt rt1 rt1. rt1.2 rt1.2. rt1.2.QUJD end",
 		"use smart1.2.3 here\nrt1.3.QUJD",
 		`before ${"rt1.0.QUJDREVGRw=="} middle ${"rt1.9.WFlaWQ=="} after`,
+		`${trace} ${"rt1.1.WFlaWQ=="}\nrt1.2.QUJD tail`,
+		"foo\n\r\u00a0rt1.0.QUJD",
 	];
 	/** A deterministic splitter: every k-way split, capped so the run stays quick. */
 	function* splits(text: string, ways: number): Generator<string[]> {
