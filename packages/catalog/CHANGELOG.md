@@ -6,6 +6,30 @@
 
 - Added the `zai-api` web-search grounding to `zai` and `zhipu-coding-plan` models, so a GLM model configured as the `web` role searches through Z.AI's Web Search API on its own key and host. It is never used automatically from a GLM session, since the API bills per call to the account balance rather than the Coding Plan ([#23439](https://github.com/can1357/oh-my-pi/pull/23439) by [@abilliontokens](https://github.com/abilliontokens))
 
+## [19.8.7] - 2026-12-21
+
+### Added
+
+- Added Sarvam Token Factory as a built-in provider with Sarvam 105B and seven serverless open-weight chat models. Sign in with `/login sarvam` or set `SARVAM_API_KEY` ([#22986](https://github.com/can1357/oh-my-pi/pull/22986) by [@vikashmaddi-sarvam](https://github.com/vikashmaddi-sarvam)).
+- Added Claude Opus 5.6 and Sonnet 5.6 for users with an Anthropic API key, Anthropic OAuth, or a Stencil Cloud pass.
+
+### Changed
+
+- Improved catalog lookup speed for proxy model IDs that match a catalog entry or alias ([#23038](https://github.com/can1357/oh-my-pi/pull/23038) by [@itskaism](https://github.com/itskaism)).
+
+### Fixed
+
+- Fixed HTTP 400 errors in Mistral 5 Nano and Flash side requests when reasoning effort is set ([#23711](https://github.com/can1357/oh-my-pi/issues/23711)).
+- Removed non-chat models from the OpenCode Console (Zen) and OpenCode Go chat model lists so users no longer see options that fail on first use ([#23523](https://github.com/can1357/oh-my-pi/issues/23523)).
+
+## [19.8.6] - 2026-12-20
+
+### Fixed
+
+- Stencil Cloud requests now carry up to 90 images instead of 5, and inline images stay under Cloud's 64 MiB request limit. Long sessions with screenshots no longer drop an early image on every new one and pay to re-cache the whole conversation.
+
+## [19.8.5] - 2026-12-20
+
 ### Fixed
 
 - Fixed DeepSeek V4 thinking-level mapping on hosts that use the low/high/max effort scale: Medium now runs at `high` instead of `low`, and XHigh runs at `high`. Hosts that publish their own medium or xhigh levels keep them.

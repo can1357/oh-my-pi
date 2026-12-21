@@ -1,13 +1,24 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { WhichCachePolicy } from "@oh-my-pi/pi-utils";
 import { ToolAbortError, throwIfAborted } from "../tools/tool-errors";
+import { resolveCommand } from "./config";
 
 /** Project type detection result */
 export interface ProjectType {
 	type: "rust" | "typescript" | "go" | "python" | "unknown";
+	/** Checker argv; absent when no checker applies or its executable is not installed. */
 	command?: string[];
 	description: string;
+	/** Reported in place of checker output when `command` is absent. */
+	skipped?: string;
 }
+
+const UNSUPPORTED_PROJECT =
+	"Cannot detect project type. Supported: Rust (Cargo.toml), TypeScript (tsconfig.json), Go (go.work/go.mod), Python (pyproject.toml)";
+
+const TSC_NOT_FOUND =
+	"TypeScript check skipped: no `tsc` in node_modules/.bin or on PATH, so the workspace was not type checked. Install `typescript` to enable it.";
 
 /**
  * How many workspace checkers may run at once.
@@ -122,8 +133,16 @@ export async function detectProjectTypes(cwd: string, signal?: AbortSignal): Pro
 	}
 
 	if (marker("tsconfig.json")) {
-		const command = ["npx", "tsc", "--noEmit"];
-		detected.push({ type: "typescript", command, description: "TypeScript (tsc --noEmit)" });
+		// Resolve `tsc` like the language servers are resolved (project bin, then PATH).
+		// Never go through a package runner: `npx tsc` without a local `typescript`
+		// downloads and runs the unrelated registry package named `tsc`.
+		const tsc = resolveCommand("tsc", cwd, { cache: WhichCachePolicy.Fresh });
+		const description = "TypeScript (tsc --noEmit)";
+		detected.push(
+			tsc
+				? { type: "typescript", command: [tsc, "--noEmit"], description }
+				: { type: "typescript", description, skipped: TSC_NOT_FOUND },
+		);
 	}
 
 	// Check for Go workspaces before single-module Go projects.
@@ -200,9 +219,7 @@ async function mapWithConcurrency<T, R>(
 /** Run one language's checker and render its output. */
 async function runProjectDiagnostics(cwd: string, projectType: ProjectType, signal?: AbortSignal): Promise<string> {
 	const command = projectType.command;
-	if (!command) {
-		return "Cannot detect project type. Supported: Rust (Cargo.toml), TypeScript (tsconfig.json), Go (go.work/go.mod), Python (pyproject.toml)";
-	}
+	if (!command) return projectType.skipped ?? UNSUPPORTED_PROJECT;
 	try {
 		const { stdout, stderr, exitCode, signalCode } = await runChecker(command, cwd, signal);
 		throwIfAborted(signal);
