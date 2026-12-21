@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- `pi.sendMessage` accepts `acceptTerminalEmptyStop` so caller-authorized notification wakes (`triggerTurn`, `nextTurn`, or `aside`) can settle silently: an empty or thinking-only `stop` no longer triggers empty-stop or unexpected-stop recovery. An accepted settle prunes the wake message and its turn, and the authorization is revoked when a user-authored steer or follow-up is consumed into the run so human replies keep normal recovery ([#23232](https://github.com/can1357/oh-my-pi/pull/23232) by [@koeria](https://github.com/koeria))
+
 ## [19.8.8] - 2026-12-21
 
 ### Fixed

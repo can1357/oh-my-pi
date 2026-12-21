@@ -341,4 +341,64 @@ describe("AgentSession unexpected stop guard", () => {
 		expect(mock.calls).toHaveLength(1);
 		expect(reminderCount(session)).toBe(0);
 	}, 30000);
+
+	it("settles a triggered wake's thinking-only stop silently when acceptTerminalEmptyStop is set", async () => {
+		const { session, mock } = createHarness([thinkingStop("noted the notification")], "mechanical");
+
+		const started = await session.sendCustomMessage(
+			{ customType: "wake-test", content: "Background notification", display: false, attribution: "agent" },
+			{ triggerTurn: true, acceptTerminalEmptyStop: true },
+		);
+		await session.waitForIdle();
+
+		expect(started).toBe(true);
+		// No unexpected-stop retry and no filler reminder for the caller-authorized settle.
+		expect(mock.calls).toHaveLength(1);
+		expect(reminderCount(session)).toBe(0);
+		// The accepted settle prunes the assistant turn and the wake message from active context.
+		const roles = session.agent.state.messages.map(message => message.role);
+		expect(roles).not.toContain("custom");
+		expect(roles.at(-1)).not.toBe("assistant");
+		// The persisted branch records the accepted settle and drops the wake message.
+		const branchEntries = session.sessionManager.getBranch();
+		expect(
+			branchEntries.some(
+				entry =>
+					entry.type === "custom" &&
+					(entry as { customType?: string }).customType === "accepted-terminal-empty-stop",
+			),
+		).toBe(true);
+		expect(
+			branchEntries.some(
+				entry => entry.type === "custom_message" && (entry as { customType?: string }).customType === "wake-test",
+			),
+		).toBe(false);
+		expect(
+			branchEntries.some(
+				entry =>
+					entry.type === "message" && (entry as { message?: { role?: string } }).message?.role === "assistant",
+			),
+		).toBe(false);
+	});
+
+	it("retries a triggered wake's thinking-only stop when acceptTerminalEmptyStop is not set", async () => {
+		const { session, mock } = createHarness([thinkingStop("drifting"), textStop("finally answered")], "mechanical");
+
+		const started = await session.sendCustomMessage(
+			{ customType: "wake-test", content: "Background notification", display: false, attribution: "agent" },
+			{ triggerTurn: true },
+		);
+		await session.waitForIdle();
+
+		expect(started).toBe(true);
+		expect(mock.calls).toHaveLength(2);
+		expect(reminderCount(session)).toBe(1);
+		const entries = session.sessionManager.getEntries();
+		// The wake message stays: nothing was accepted, so nothing was pruned.
+		expect(
+			entries.some(
+				entry => entry.type === "custom_message" && (entry as { customType?: string }).customType === "wake-test",
+			),
+		).toBe(true);
+	}, 30000);
 });

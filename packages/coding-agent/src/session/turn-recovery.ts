@@ -1490,6 +1490,14 @@ export class TurnRecovery {
 			.map(content => content.text)
 			.join("\n");
 
+		// Candidates include visible replies. Only a signed thinking-only stop may settle silently.
+		if (this.#acceptTerminalEmptyStopForPrompt && !hasNonWhitespace(text)) {
+			this.#acceptTerminalEmptyStopForPrompt = false;
+			this.#discardAcceptedTerminalEmptyStop(assistantMessage);
+			this.#unexpectedStopRetryCount = 0;
+			return false;
+		}
+
 		// A thinking-only terminal turn has no visible assistant message, so both
 		// mechanical and smart modes retry it directly, whether or not the provider
 		// exposed its reasoning text. Only a turn with visible text is gated on the

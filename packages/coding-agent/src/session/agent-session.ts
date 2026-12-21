@@ -1454,6 +1454,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/** Messages queued to be included with the next user prompt as context ("asides"). */
 	#pendingNextTurnMessagesValue: CustomMessage[] = [];
+	readonly #silentNextTurnWakes = new WeakSet<CustomMessage>();
 	/** Rows kept out of context that arrived while a run was live; drawn and saved once it ends or the next prompt starts. */
 	#pendingExcludedRows: CustomMessage[] = [];
 	#scheduledHiddenNextTurnGenerationValue: number | undefined = undefined;
@@ -12347,6 +12348,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			messages.push(message);
 			// Inject any pending "nextTurn" messages as context alongside the user message
 			for (const msg of this.#pendingNextTurnMessages) {
+				if (!this.#silentNextTurnWakes.has(msg)) this.#recovery.setAcceptTerminalEmptyStop(false);
 				messages.push(msg);
 			}
 			this.#pendingNextTurnMessages = [];
@@ -12554,6 +12556,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			return true;
 		} finally {
 			// The per-turn before_agent_start override lives only for this turn.
+			if (options?.acceptTerminalEmptyStop) this.#recovery.setAcceptTerminalEmptyStop(false);
 			this.#tools.clearTurnSystemPromptOverride();
 			this.#usagePreflightReadyForNextModelCall = false;
 			// Client ownership is released by #prompt's bracket, which settles
@@ -13192,6 +13195,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		richText?: readonly RichTextPart[],
 	): AgentMessage[] {
 		this.#allowQueuedMessageDrainRetry();
+		// A user-authored steer or follow-up consumed into the live run revokes the accepted
+		// silent settle (#22876 review): the run's final stop may now be the reply to this
+		// human message, so it must keep normal empty/thinking-only recovery instead of being
+		// discarded as a caller-authorized terminal stop. Extension steer paths are untouched.
+		this.#recovery.setAcceptTerminalEmptyStop(false);
 		const userMessage: AgentMessage = {
 			role: "user",
 			content,
@@ -13526,10 +13534,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 		this.#scheduledHiddenNextTurnGeneration = generation;
 		this.#schedulePostPromptTask(
-			async () => {
+			async signal => {
+				// Do not install a queued wake's recovery policy on the still-running prompt.
+				if (this.agent.state.isStreaming) await this.agent.waitForIdle();
 				if (this.#scheduledHiddenNextTurnGeneration === generation) {
 					this.#scheduledHiddenNextTurnGeneration = undefined;
 				}
+				if (signal.aborted || generation !== this.#promptGeneration) return;
 				if (this.#pendingNextTurnMessages.length === 0) {
 					return;
 				}
@@ -13567,6 +13578,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		try {
 			await this.#promptWithMessage(message, textContent, {
 				prependMessages,
+				acceptTerminalEmptyStop: queuedMessages.every(item => this.#silentNextTurnWakes.has(item)),
 				skipPostPromptRecoveryWait: true,
 			});
 		} catch (error) {
@@ -13920,7 +13932,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// Queued into a turn the agent owns: that turn holds the session. Busy only
 			// from another prompt's setup claims nothing (that prompt decides).
 			outcome.sessionClaimed = this.agent.state.isStreaming;
-			if (options?.deliverAs === "nextTurn") {
+			// A notification requesting its own silent wake must never relax the active run.
+			const silentWake = options?.triggerTurn === true && options.acceptTerminalEmptyStop === true;
+			if (options?.deliverAs === "nextTurn" || (silentWake && options?.deliverAs === "followUp")) {
+				if (silentWake) this.#silentNextTurnWakes.add(normalizedAppMessage);
 				this.#queueHiddenNextTurnMessage(normalizedAppMessage, options?.triggerTurn ?? false);
 				return false;
 			}
@@ -14003,7 +14018,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.#queueHiddenNextTurnMessage(normalizedAppMessage, false);
 				return false;
 			}
-			outcome.sessionClaimed = await this.#promptAgentInitiatedMessage(normalizedAppMessage);
+			outcome.sessionClaimed = await this.#promptAgentInitiatedMessage(normalizedAppMessage, {
+				acceptTerminalEmptyStop: options.acceptTerminalEmptyStop === true,
+			});
 			return outcome.sessionClaimed;
 		}
 

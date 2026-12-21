@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { Agent } from "@oh-my-pi/pi-agent-core";
-import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
+import { createMockModel, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -77,11 +77,12 @@ describe("AgentSession bash session ownership", () => {
 	function createSession(
 		sessionManager: SessionManager = SessionManager.inMemory(tempDir.path()),
 		extensionRunner?: ExtensionRunner,
-		responseContent: () => string[] = () => ["Done"],
+		responseContent: () => MockResponse["content"] | Promise<MockResponse["content"]> = () => ["Done"],
+		settings?: Record<string, unknown>,
 	): AgentSession {
 		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
 		if (!model) throw new Error("Expected claude-sonnet-4-5 model to exist");
-		const mock = createMockModel({ handler: () => ({ content: responseContent() }) });
+		const mock = createMockModel({ handler: async () => ({ content: await responseContent() }) });
 		const agent = new Agent({
 			getApiKey: () => "test-key",
 			initialState: { model, systemPrompt: ["Test"], tools: [] },
@@ -90,7 +91,7 @@ describe("AgentSession bash session ownership", () => {
 		session = new AgentSession({
 			agent,
 			sessionManager,
-			settings: Settings.isolated({ "compaction.enabled": false }),
+			settings: Settings.isolated({ "compaction.enabled": false, ...settings }),
 			modelRegistry: new ModelRegistry(authStorage, path.join(tempDir.path(), "models.yml")),
 			extensionRunner,
 		});
@@ -496,6 +497,172 @@ describe("AgentSession bash session ownership", () => {
 		expect(findBashEntry(session.sessionManager.getEntries(), "old-branch-command")?.parentId).toBe(originalLeafId);
 		expect(session.sessionManager.getLeafId()).toBe(firstUserEntry.parentId);
 		expect(hasBashMessage("old-branch-command")).toBe(false);
+	});
+	it("keeps visible answers to a notification that permits silence", async () => {
+		createSession();
+		await session.sendCustomMessage(
+			{ customType: "notice", content: "Check status", display: false, attribution: "agent" },
+			{ triggerTurn: true, acceptTerminalEmptyStop: true },
+		);
+		await session.waitForIdle();
+		expect(session.agent.state.messages.at(-1)?.role).toBe("assistant");
+	});
+
+	for (const [mixed, delivery] of [
+		[false, "followUp"],
+		[false, "nextTurn"],
+		[true, "nextTurn"],
+	] as const) {
+		it(`respects notification permission in a queued ${delivery} (mixed: ${mixed})`, async () => {
+			const gate = Promise.withResolvers<void>();
+			const entered = Promise.withResolvers<void>();
+			let calls = 0;
+			createSession(undefined, undefined, async () => {
+				calls++;
+				if (calls === 1) {
+					entered.resolve();
+					await gate.promise;
+					return ["Human task done"];
+				}
+				if (calls === 2) return [{ type: "thinking" as const, thinking: "noted", thinkingSignature: "sig" }];
+				return ["Recovered"];
+			});
+			const run = session.prompt("Start human work");
+			await entered.promise;
+			const wake = { customType: "notice", content: "Update", display: false, attribution: "agent" as const };
+			try {
+				if (mixed) await session.sendCustomMessage(wake, { deliverAs: "nextTurn", triggerTurn: true });
+				await session.sendCustomMessage(wake, {
+					deliverAs: delivery,
+					triggerTurn: true,
+					acceptTerminalEmptyStop: true,
+				});
+			} finally {
+				gate.resolve();
+			}
+			await run;
+			await session.waitForIdle();
+			expect(calls).toBe(mixed ? 3 : 2);
+			expect(
+				session.sessionManager
+					.getBranch()
+					.some(entry => entry.type === "custom" && entry.customType === "accepted-terminal-empty-stop"),
+			).toBe(!mixed);
+		});
+	}
+
+	it("settles a triggerTurn wake silently on a signed thinking-only stop", async () => {
+		const sessionManager = SessionManager.inMemory(tempDir.path());
+		createSession(
+			sessionManager,
+			undefined,
+			() => [{ type: "thinking", thinking: "nothing actionable", thinkingSignature: "sig" }],
+			{ "features.unexpectedStopDetection": "mechanical" },
+		);
+
+		const started = await session.sendCustomMessage(
+			{ customType: "ownership-test", content: "Informational notification", display: false, attribution: "agent" },
+			{ triggerTurn: true, acceptTerminalEmptyStop: true },
+		);
+		expect(started).toBe(true);
+		await session.waitForIdle();
+
+		const entries = sessionManager.getEntries();
+		// No unexpected-stop retry: no developer reminder, no continuation turn.
+		expect(entries.find(entry => entry.type === "message" && entry.message.role === "developer")).toBeUndefined();
+		// The accepted settle discards the assistant turn and prunes the wake message.
+		const branch = sessionManager.getBranch();
+		expect(branch.find(entry => entry.type === "message" && entry.message.role === "assistant")).toBeUndefined();
+		expect(branch.find(entry => entry.type === "custom_message")).toBeUndefined();
+	});
+
+	it("still retries a signed thinking-only stop without the accepted flag", async () => {
+		const sessionManager = SessionManager.inMemory(tempDir.path());
+		let call = 0;
+		createSession(
+			sessionManager,
+			undefined,
+			() => {
+				call++;
+				return call === 1
+					? [{ type: "thinking", thinking: "only thinking", thinkingSignature: "sig" }]
+					: ["Recovered reply"];
+			},
+			{ "features.unexpectedStopDetection": "mechanical" },
+		);
+
+		const started = await session.sendCustomMessage(
+			{ customType: "ownership-test", content: "Informational notification", display: false, attribution: "agent" },
+			{ triggerTurn: true },
+		);
+		expect(started).toBe(true);
+		await session.waitForIdle();
+
+		const entries = sessionManager.getEntries();
+		// The retry nudge lands in live context (developer role), and the follow-up turn recovers.
+		expect(session.agent.state.messages.some(message => message.role === "developer")).toBe(true);
+		const assistantTexts = entries.flatMap(entry =>
+			entry.type === "message" && entry.message.role === "assistant"
+				? entry.message.content.filter(c => c.type === "text").map(c => (c.type === "text" ? c.text : ""))
+				: [],
+		);
+		expect(assistantTexts.join("\n")).toContain("Recovered reply");
+	});
+
+	it("revokes the accepted silent settle when a user steer is consumed mid-run", async () => {
+		const sessionManager = SessionManager.inMemory(tempDir.path());
+		const gate = Promise.withResolvers<void>();
+		let call = 0;
+		createSession(
+			sessionManager,
+			undefined,
+			() => {
+				call++;
+				if (call === 1) {
+					return gate.promise.then(() => [
+						{ type: "thinking", thinking: "pondering the notification", thinkingSignature: "sig" },
+					]);
+				}
+				if (call === 2) return [{ type: "thinking", thinking: "human request", thinkingSignature: "sig" }];
+				return ["Ack: answered the steer"];
+			},
+			{ "features.unexpectedStopDetection": "mechanical" },
+		);
+
+		const wake = session.sendCustomMessage(
+			{ customType: "ownership-test", content: "Notification wake", display: false, attribution: "agent" },
+			{ triggerTurn: true, acceptTerminalEmptyStop: true },
+		);
+		// Steer while the wake turn is streaming: publishing the human message must
+		// revoke the accepted silent settle before the run's stop is handled.
+		for (let i = 0; i < 100 && !session.isStreaming; i++) await Bun.sleep(20);
+		expect(session.isStreaming).toBe(true);
+		await session.steer("Answer me directly");
+		gate.resolve();
+		await wake;
+		await session.waitForIdle();
+
+		const entries = sessionManager.getEntries();
+		// The steer is not swallowed: no accepted-terminal-empty-stop settle ran, the wake
+		// authorization was revoked when the steer was consumed...
+		expect(
+			entries.some(
+				entry =>
+					entry.type === "custom" &&
+					(entry as { customType?: string }).customType === "accepted-terminal-empty-stop",
+			),
+		).toBe(false);
+		// ...and the human steer got a visible reply.
+		const steerEntry = entries.find(
+			entry => entry.type === "message" && entry.message.role === "user" && entry.message.steering === true,
+		);
+		expect(steerEntry).toBeDefined();
+		const assistantTexts = entries.flatMap(entry =>
+			entry.type === "message" && entry.message.role === "assistant"
+				? entry.message.content.filter(c => c.type === "text").map(c => (c.type === "text" ? c.text : ""))
+				: [],
+		);
+		expect(assistantTexts.join("\n")).toContain("Ack: answered the steer");
 	});
 });
 
