@@ -10,7 +10,8 @@ import { classifyNetworkCause } from "@oh-my-pi/pi-ai/error";
 import { getAppleFoundationModelsAvailability } from "@oh-my-pi/pi-ai/providers/apple-foundation-models";
 import type { Api, FetchImpl, Model, RemoteCompactionConfig } from "@oh-my-pi/pi-ai/types";
 import { buildDiscoveredModel, buildModel } from "@oh-my-pi/pi-catalog/build";
-import { AmbiguousIdentityError } from "@oh-my-pi/pi-catalog/compat/taxonomy";
+import { parseRevision } from "@oh-my-pi/pi-catalog/compat/revision";
+import { AmbiguousIdentityError, classifyModel } from "@oh-my-pi/pi-catalog/compat/taxonomy";
 import {
 	getBundledModelReferenceIndex,
 	inheritReferenceThinking,
@@ -1088,39 +1089,24 @@ function extractOpenAIModelsListOutputTask(item: {
 			return undefined;
 	}
 }
-/**
- * Reasoning tiers omp can send as `reasoning_effort` on OpenAI-compatible
- * chat routes. `none` is the wire off-switch rather than an effort tier,
- * `minimal` is rejected upstream by the GPT-6 generation, and `ultra` has no
- * omp effort equivalent (it fans out to subagents). Persistent is a Codex
- * mode, not a compatible chat effort. Drop all four from these ladders.
- */
-const ADVERTISED_REASONING_EFFORTS: readonly Effort[] = [
-	Effort.Low,
-	Effort.Medium,
-	Effort.High,
-	Effort.XHigh,
-	Effort.Max,
-];
 
-function advertisedReasoningEffort(value: unknown): Effort | undefined {
+function advertisedReasoningEffort(value: unknown, efforts: readonly StandardEffort[]): StandardEffort | undefined {
 	if (typeof value !== "string") return undefined;
-	const normalized = value.toLowerCase();
-	return (ADVERTISED_REASONING_EFFORTS as readonly string[]).includes(normalized) ? (normalized as Effort) : undefined;
+	const normalized = value.toLowerCase() as StandardEffort;
+	return efforts.includes(normalized) ? normalized : undefined;
 }
 
-function extractReasoningLevels(value: unknown): Effort[] | undefined {
-	if (!Array.isArray(value)) return undefined;
-	const efforts: Effort[] = [];
-	for (const entry of value) {
-		const effort = isRecord(entry) ? advertisedReasoningEffort(entry.effort) : advertisedReasoningEffort(entry);
-		if (effort !== undefined && !efforts.includes(effort)) efforts.push(effort);
+function extractReasoningLevels(entries: string[], provider: string, id: string): StandardEffort[] {
+	if (!entries.length) return [];
+	// Keep the canonical order and exclude switches like `none` and modes like `persistent`.
+	const efforts = STANDARD_EFFORTS.filter(effort => entries.includes(effort));
+	if (efforts[0] !== Effort.Minimal) return efforts;
+
+	// GPT-6 rejects minimal even when a gateway advertises it.
+	const identity = classifyModel(provider, id, { lenient: true });
+	if (identity.class === "openai" && identity.revision && parseRevision(identity.revision)?.[0] === 6) {
+		efforts.shift();
 	}
-	if (efforts.length === 0) return undefined;
-	// Report the canonical least-to-most order regardless of wire order.
-	efforts.sort(
-		(left, right) => ADVERTISED_REASONING_EFFORTS.indexOf(left) - ADVERTISED_REASONING_EFFORTS.indexOf(right),
-	);
 	return efforts;
 }
 
@@ -1152,15 +1138,19 @@ function advertisedReasoningEnabled(providerConfig: DiscoveryProviderConfig): bo
  * reference) from "the endpoint is silent" (which leaves the reference in
  * charge). A stray ladder beside `reasoning: false` is ignored.
  */
-function extractAdvertisedReasoning(item: {
-	metadata?: unknown;
-	pricing?: unknown;
-	supported_reasoning_levels?: unknown;
-	default_reasoning_level?: unknown;
-	reasoning?: unknown;
-	reasoning_effort_map?: unknown;
-	reasoning_required?: unknown;
-}): AdvertisedReasoning | undefined {
+function extractAdvertisedReasoning(
+	provider: string,
+	id: string,
+	item: {
+		metadata?: unknown;
+		pricing?: unknown;
+		supported_reasoning_levels?: unknown;
+		default_reasoning_level?: unknown;
+		reasoning?: unknown;
+		reasoning_effort_map?: unknown;
+		reasoning_required?: unknown;
+	},
+): AdvertisedReasoning | undefined {
 	const metadata = isRecord(item.metadata) ? item.metadata : undefined;
 	// codex-lb nests every reasoning field under `metadata`; read the denial from
 	// the same place the ladder below comes from, or a nested `reasoning: false`
@@ -1176,8 +1166,9 @@ function extractAdvertisedReasoning(item: {
 		metadata?.reasoning_required ??
 		item.reasoning_required ??
 		(reasoningObject?.mandatory === true ? true : undefined);
-	const efforts = extractReasoningLevels(raw);
-	if (efforts === undefined) {
+	const entries = advisoryEffortEntries(raw);
+	const efforts = extractReasoningLevels(entries, provider, id);
+	if (efforts.length === 0) {
 		if (reasoning === true) return { kind: "native" };
 		return reasoningObject?.mandatory === true && typeof requiresEffort === "boolean"
 			? { kind: "native", requiresEffort }
@@ -1186,8 +1177,8 @@ function extractAdvertisedReasoning(item: {
 	const rawDefault = reasoningObject
 		? reasoningObject.default_effort
 		: (metadata?.default_reasoning_level ?? item.default_reasoning_level);
-	const defaultLevel = advertisedReasoningEffort(rawDefault);
-	const effortMap = extractReasoningEffortMap(metadata?.reasoning_effort_map ?? item.reasoning_effort_map);
+	const defaultLevel = advertisedReasoningEffort(rawDefault, efforts);
+	const effortMap = extractReasoningEffortMap(metadata?.reasoning_effort_map ?? item.reasoning_effort_map, efforts);
 	return {
 		kind: "ladder",
 		efforts,
@@ -1195,8 +1186,8 @@ function extractAdvertisedReasoning(item: {
 		// `efforts`; remembering that the endpoint listed it is what lets a
 		// thinking-off request send `reasoning_effort: "none"` instead of being
 		// clamped to the lowest tier.
-		acceptsNone: advisoryEffortEntries(raw).includes("none"),
-		...(defaultLevel !== undefined && efforts.includes(defaultLevel) ? { defaultLevel } : {}),
+		acceptsNone: entries.includes("none"),
+		...(defaultLevel !== undefined ? { defaultLevel } : {}),
 		...(effortMap !== undefined ? { effortMap } : {}),
 		// An explicit `false` is kept so it outranks an identity default that locks reasoning on.
 		...(typeof requiresEffort === "boolean" ? { requiresEffort } : {}),
@@ -1216,12 +1207,15 @@ function advisoryEffortEntries(value: unknown): string[] {
  * A row's requested → served aliases (`{"medium": "high"}` for a low/high/max
  * route). Any ordinary depth may be requested; served values must be ladder tiers.
  */
-function extractReasoningEffortMap(value: unknown): Partial<Record<Effort, Effort>> | undefined {
+function extractReasoningEffortMap(
+	value: unknown,
+	efforts: readonly StandardEffort[],
+): Partial<Record<Effort, Effort>> | undefined {
 	if (!isRecord(value)) return undefined;
 	let effortMap: Partial<Record<Effort, Effort>> | undefined;
 	for (const [rawRequested, rawServed] of Object.entries(value)) {
 		const requested = rawRequested.toLowerCase() as StandardEffort;
-		const served = advertisedReasoningEffort(rawServed);
+		const served = advertisedReasoningEffort(rawServed, efforts);
 		if (served !== undefined && STANDARD_EFFORTS.includes(requested)) (effortMap ??= {})[requested] = served;
 	}
 	return effortMap;
@@ -1393,7 +1387,7 @@ export async function discoverOpenAIModelsList(
 		// ids absent from the bundled catalog would otherwise stay non-reasoning
 		// and never send `reasoning_effort`.
 		const advertisedReasoning = advertisedReasoningEnabled(providerConfig)
-			? extractAdvertisedReasoning(item)
+			? extractAdvertisedReasoning(providerConfig.provider, id, item)
 			: undefined;
 		// Relays in front of the Codex backend republish its per-model tier list
 		// (bare ids or codex-rs `{ id }` objects; codex-lb nests it under
@@ -1613,7 +1607,9 @@ export async function discoverProxyModels(
 		// guess: cross-provider references carry no thinking at all, so rows whose
 		// ids are absent from the bundled catalog would otherwise stay
 		// non-reasoning and never send `reasoning_effort`.
-		const advertised = advertisedReasoningEnabled(providerConfig) ? extractAdvertisedReasoning(item) : undefined;
+		const advertised = advertisedReasoningEnabled(providerConfig)
+			? extractAdvertisedReasoning(providerConfig.provider, id, item)
+			: undefined;
 		const discoveryName = typeof item.name === "string" ? item.name.trim() : "";
 		const displayName =
 			(discoveryName && discoveryName !== id ? discoveryName : undefined) ??

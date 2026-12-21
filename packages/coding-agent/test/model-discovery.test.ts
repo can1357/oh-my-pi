@@ -2284,6 +2284,32 @@ describe("ModelRegistry runtime discovery", () => {
 		expect(await sentReasoningEffort(advertised!, { reasoning: Effort.High })).toBe("high");
 	});
 
+	test("discovery sends explicit minimal effort instead of clamping it to low, except on GPT-6", async () => {
+		const levels = ["low", "none", "minimal", "high"];
+		const [flat, nested, gpt] = await discoverRows([
+			{ id: "acme-flat", supported_reasoning_levels: levels, default_reasoning_level: "minimal" },
+			{ id: "acme-nested", reasoning: { supported_efforts: levels, default_effort: "minimal" } },
+			{
+				id: "openai/gpt-6.1-sol",
+				supported_reasoning_levels: levels,
+				default_reasoning_level: "minimal",
+				reasoning_effort_map: { medium: "minimal" },
+			},
+		]);
+
+		for (const model of [flat, nested]) {
+			expect(model.thinking).toMatchObject({
+				efforts: [Effort.Minimal, Effort.Low, Effort.High],
+				defaultLevel: Effort.Minimal,
+			});
+			expect(await sentReasoningEffort(model, { reasoning: Effort.Minimal }, true)).toBe("minimal");
+			expect(await sentReasoningEffort(model, { disableReasoning: true })).toBe("none");
+		}
+		expect(gpt.thinking?.efforts).toEqual([Effort.Low, Effort.High]);
+		expect(gpt.thinking?.defaultLevel).not.toBe(Effort.Minimal);
+		expect(gpt.thinking?.effortMap?.medium).toBeUndefined();
+	});
+
 	test("openai-models-list discovery reads advertised reasoning ladders from the reasoning object shape", async () => {
 		// OpenRouter-style rows carry the ladder as `reasoning: { supported_efforts, default_effort }`.
 		const ladder = { supported_efforts: ["low", "high"] };
