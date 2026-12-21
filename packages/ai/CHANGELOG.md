@@ -5,6 +5,7 @@
 ### Changed
 
 - Anthropic requests with large, nested tool arguments take less time to prepare ([#23037](https://github.com/can1357/oh-my-pi/pull/23037) by [@itskaism](https://github.com/itskaism)).
+- OpenAI Responses and Codex use less CPU when streaming custom tools with Lark grammars ([#23023](https://github.com/can1357/oh-my-pi/pull/23023) by [@itskaism](https://github.com/itskaism))
 
 ### Fixed
 
