@@ -18,7 +18,7 @@ if (!streamSimple || !generateImage) throw new Error("Missing Antigravity transp
 const seeds = seedModels("antigravity");
 const model = buildModel(seeds.find(row => row.id === "gemini-4-carbon")!);
 const image = buildModel(seeds.find(row => row.requestModelId)!);
-const account = (await ensureAccounts())[0]!;
+const [restricted, account] = await ensureAccounts();
 const schema = type({ path: "string", content: "string" });
 
 async function writeTurn(approved: boolean, textToolCalls?: boolean) {
@@ -85,6 +85,19 @@ const unexpected = await streamSimple(
 	{ messages: [{ ...user, content: "Unexpected native event" }] },
 	{ sessionId: "unexpected", cwd: path.resolve("denied") },
 ).result();
+const oauthIdentity = { accountId: restricted.id };
+const pinned = await streamSimple(
+	model,
+	{ messages: [user] },
+	{ sessionId: "pinned", cwd: process.cwd(), oauthIdentity },
+).result();
+let pinnedImage: string | undefined;
+try {
+	await generateImage(image, { prompt: "a single pixel" }, { apiKey: () => ({ apiKey: "fixture", oauthIdentity }) });
+} catch (error) {
+	if (!(error instanceof Error)) throw error;
+	pinnedImage = error.message;
+}
 const imageResult = await generateImage(image, { prompt: "a single pixel" }, { apiKey: "fixture" });
 const started = Promise.withResolvers<void>();
 const controller = new AbortController();
@@ -120,6 +133,9 @@ console.log(
 		noOwner: noOwner.errorMessage,
 		readonly: readonly.content,
 		unexpected: unexpected.errorMessage,
+		pinned: pinned.errorMessage,
+		pinnedImage,
+		unsupportedDispatch: await Bun.file(path.join(restricted.home, "unexpected-dispatch")).exists(),
 		imageSize: imageResult.images[0]?.size,
 		tokens: imageResult.usage.totalTokens,
 		conflict,

@@ -29,7 +29,7 @@ interface CachedUsage {
 const usageCache = new Map<string, CachedUsage>();
 const USAGE_CACHE_MS = 15 * 60_000;
 const USAGE_FAILURE_CACHE_MS = 30_000;
-const RANKING_DEADLINE_MS = 3_000;
+const USAGE_PROBE_DEADLINE_MS = 3_000;
 
 export function parseUsageGroups(text: string): UsageGroup[] | null {
 	const payload = JSON.parse(text);
@@ -208,16 +208,21 @@ export async function rateLimitDelay(
 	return Math.min(7 * 86_400_000, Math.max(60_000, base - now + jitter));
 }
 
-export async function rankAccounts(accounts: AgyAccount[], model: string, signal?: AbortSignal): Promise<AgyAccount[]> {
-	const deadline = AbortSignal.timeout(RANKING_DEADLINE_MS);
+async function probeAccounts(accounts: AgyAccount[], signal?: AbortSignal, fresh = false) {
+	const deadline = AbortSignal.timeout(USAGE_PROBE_DEADLINE_MS);
 	const probeSignal = signal ? AbortSignal.any([signal, deadline]) : deadline;
 	const { results } = await mapWithConcurrencyLimit(
 		accounts,
 		4,
-		account => usageGroups(account, signal, false, probeSignal),
-		signal,
+		account => usageGroups(account, signal, fresh, probeSignal),
+		fresh ? probeSignal : signal,
 	);
 	signal?.throwIfAborted();
+	return results;
+}
+
+export async function rankAccounts(accounts: AgyAccount[], model: string, signal?: AbortSignal): Promise<AgyAccount[]> {
+	const results = await probeAccounts(accounts, signal);
 	const ranked = accounts.map((account, index) => {
 		const groups = results[index];
 		return {
@@ -237,11 +242,6 @@ export async function rankAccounts(accounts: AgyAccount[], model: string, signal
 		.map(item => item.account);
 }
 
-async function accountUsage(account: AgyAccount, signal?: AbortSignal): Promise<UsageReport | null> {
-	const groups = await usageGroups(account, signal, true);
-	return groups ? usageLimits(groups, account.email, account.id) : null;
-}
-
 export const nativeUsage: UsageProvider = {
 	id: provider,
 	cacheVersion: 1,
@@ -255,15 +255,19 @@ export const nativeUsage: UsageProvider = {
 			const email = credential.email?.trim().toLowerCase();
 			if (!id && !email) return null;
 			const account = accounts.find(item => (!id || item.id === id) && (!email || item.email === email));
-			return account ? accountUsage(account, signal) : null;
+			if (!account) return null;
+			const groups = await usageGroups(account, signal, true);
+			return groups ? usageLimits(groups, account.email, account.id) : null;
 		}
 
 		// Before /login, OMP has one registration key for all CLI accounts and their history.
 		if (await Bun.file(ompLoginMarker).exists()) return null;
+		const results = await probeAccounts(accounts, signal, true);
 		const limits: UsageLimit[] = [];
 		const identities: string[] = [];
 		for (const [index, account] of accounts.entries()) {
-			const report = await accountUsage(account, signal);
+			const groups = results[index];
+			const report = groups ? usageLimits(groups, account.email, account.id) : null;
 			const tag = accounts.length > 1 ? `#${index + 1} ` : "";
 			identities.push(`${tag}${account.email}${report ? "" : " (unavailable)"}`);
 			if (!report) continue;

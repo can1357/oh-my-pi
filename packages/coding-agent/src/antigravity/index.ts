@@ -13,7 +13,7 @@ import {
 	nextAccountReadyAt,
 	ompLoginMarker,
 } from "./accounts";
-import { fetchDynamicModels, models } from "./catalog";
+import { accountsAdvertising, fetchDynamicModels, models } from "./catalog";
 import { provider } from "./cli";
 import { isAuthFailure, isMissingConversation, isRateLimited, markToolStarted } from "./errors";
 import { generateImage } from "./image";
@@ -142,13 +142,15 @@ async function send(request: ChatRequest, prefix: string, responseId?: string) {
 				);
 			throw new Error("No Antigravity account is available.");
 		}
-		const accounts =
-			selected || candidates.length === 1 ? candidates : await rankAccounts(candidates, model.id, signal);
 		const effort = model.thinking
 			? options.disableReasoning || options.forceReasoningOff
 				? model.thinking.efforts[0]
 				: (options.reasoning ?? model.thinking.defaultLevel)
 			: undefined;
+		const eligible = await accountsAdvertising(candidates, model.id, effort, signal);
+		if (!eligible.length)
+			throw new Error("No eligible Antigravity account advertises the requested model and effort.");
+		const accounts = selected || eligible.length === 1 ? eligible : await rankAccounts(eligible, model.id, signal);
 		let lastFailure: Error | undefined;
 		for (const account of accounts) {
 			signal?.throwIfAborted();

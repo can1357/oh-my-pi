@@ -3,11 +3,14 @@ import { Effort } from "@oh-my-pi/pi-ai";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { seedModels } from "@oh-my-pi/pi-catalog/compat/providers";
 import type { ProviderModelConfig } from "@oh-my-pi/pi-coding-agent";
-import { loadAccounts } from "./accounts";
+import { mapWithConcurrencyLimitAllSettled } from "../task/parallel";
+import { type AgyAccount, loadAccounts } from "./accounts";
 import { runAgy } from "./cli";
 
 export const cost = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
-const levels: EffortType[] = [Effort.Low, Effort.Medium, Effort.High, Effort.XHigh, Effort.Max];
+const levels: EffortType[] = [Effort.Minimal, Effort.Low, Effort.Medium, Effort.High, Effort.XHigh, Effort.Max];
+const MODEL_DEADLINE_MS = 10_000;
+const MODEL_CACHE_MS = 30_000;
 
 const seedModelsById = new Map(
 	seedModels<"antigravity-acp">("antigravity")
@@ -51,51 +54,55 @@ const offlineChatModels: ProviderModelConfig[] = Array.from(seedModelsById.value
 	.filter(model => model.kind !== "image")
 	.map(providerModel);
 
-function fallbackModel(
-	id: string,
-	name: string,
-	level?: EffortType,
-	efforts = levels.slice(0, 3),
-): ProviderModelConfig {
-	return {
-		id,
-		name,
-		input: ["text"],
-		cost,
-		contextWindow: 0,
-		maxTokens: 0,
-		reasoning: Boolean(level),
-		...(level ? { thinking: { mode: "effort", defaultLevel: level, efforts } } : {}),
-	};
+interface ModelRow {
+	slug: string;
+	label: string;
+	base: string;
+	effort?: EffortType;
 }
 
-export function parseAgyModelList(stdout: string): ProviderModelConfig[] {
-	const rows: { slug: string; label: string; effort?: EffortType }[] = [];
+function parseRows(stdout: string): ModelRow[] {
+	const rows: ModelRow[] = [];
 	for (const line of Bun.stripANSI(stdout).split(/\r?\n/)) {
 		const match = /^([\w.-]+)(?:\t+| {2,})(.+?)\s*$/.exec(line);
 		if (!match) continue;
 		const [, slug, label] = match;
 		if (slug === imageModel) continue;
-		const effort = levels.find(level => slug.endsWith(`-${level}`) && label.toLowerCase().endsWith(`(${level})`));
-		rows.push({ slug, label, ...(effort ? { effort } : {}) });
+		const effort = seedModelsById.has(slug)
+			? undefined
+			: levels.find(level => slug.endsWith(`-${level}`) && label.toLowerCase().endsWith(`(${level})`));
+		const base = effort ? slug.slice(0, -effort.length - 1) : slug;
+		rows.push({ slug, label, base, effort });
 	}
 	if (!rows.length) throw new Error("Could not parse the agy model list.");
+	return rows;
+}
 
-	const families = new Map<string, typeof rows>();
+function catalogModels(rows: ModelRow[]): ProviderModelConfig[] {
+	const families = new Map<string, ModelRow[]>();
 	for (const row of rows) {
-		const base = row.effort ? row.slug.slice(0, -row.effort.length - 1) : row.slug;
-		const family = families.get(base);
-		if (family) family.push(row);
-		else families.set(base, [row]);
+		const family = families.get(row.base);
+		if (!family) families.set(row.base, [row]);
+		else if (!family.some(item => item.slug === row.slug)) family.push(row);
 	}
 
 	const parsed: ProviderModelConfig[] = [];
 	for (const [base, family] of families) {
+		const seed = seedModelsById.get(base);
+		const configured: ProviderModelConfig = seed
+			? providerModel(seed)
+			: {
+					id: base,
+					name: family[0]!.label,
+					input: ["text"],
+					cost,
+					contextWindow: 0,
+					maxTokens: 0,
+					reasoning: false,
+				};
 		const available = levels.filter(level => family.some(row => row.effort === level));
 		if (available.length > 1) {
-			const seed = seedModelsById.get(base);
-			const name = seed?.name ?? family[0]!.label.replace(/\s*\((?:Low|Medium|High|XHigh|Max)\)$/i, "").trimEnd();
-			const configured = seed ? providerModel(seed) : fallbackModel(base, name);
+			const name = seed?.name ?? configured.name.replace(/\s*\((?:Minimal|Low|Medium|High|XHigh|Max)\)$/i, "");
 			const preferred = seed?.thinking?.defaultLevel;
 			const level = preferred && available.includes(preferred) ? preferred : available[0];
 			parsed.push({
@@ -108,36 +115,88 @@ export function parseAgyModelList(stdout: string): ProviderModelConfig[] {
 			continue;
 		}
 		for (const row of family) {
-			const exact = seedModelsById.get(row.slug);
-			if (exact) {
-				parsed.push(providerModel(exact));
-				continue;
-			}
-			const baseSeed = seedModelsById.get(base);
-			if (baseSeed && row.slug === baseSeed.id) {
-				parsed.push(providerModel(baseSeed));
-			} else if (baseSeed) {
-				parsed.push({
-					...providerModel(baseSeed),
-					id: row.slug,
-					name: row.label,
-					reasoning: false,
-					thinking: undefined,
-				});
-			} else {
-				parsed.push(fallbackModel(row.slug, row.label));
-			}
+			parsed.push({
+				...configured,
+				id: row.slug,
+				name: row.slug === base ? (seed?.name ?? row.label) : row.label,
+				reasoning: false,
+				thinking: undefined,
+			});
 		}
 	}
 	return parsed;
 }
 
+export function parseAgyModelList(stdout: string): ProviderModelConfig[] {
+	return catalogModels(parseRows(stdout));
+}
+
+interface CachedRoster {
+	home: string;
+	email: string;
+	expiresAt: number;
+	rows: ModelRow[];
+}
+
+let rosters = new Map<string, CachedRoster>();
+
+async function readRoster(home?: string, signal?: AbortSignal) {
+	const result = await runAgy(["models"], { home, signal, timeout: MODEL_DEADLINE_MS });
+	signal?.throwIfAborted();
+	if (result.code !== 0) throw new Error("Could not list agy models. Check agy login --status.");
+	return parseRows(result.stdout);
+}
+
+async function accountRosters(accounts: AgyAccount[], cache: Map<string, CachedRoster>, signal?: AbortSignal) {
+	signal?.throwIfAborted();
+	const pending: number[] = [];
+	const now = Date.now();
+	const rostersByIndex = accounts.map(({ id, home, email }, index) => {
+		const cached = cache.get(id);
+		if (cached?.home === home && cached.email === email && cached.expiresAt > now) return cached.rows;
+		if (cached) cache.delete(id);
+		pending.push(index);
+		return undefined;
+	});
+	if (!pending.length) return rostersByIndex;
+	const deadline = AbortSignal.timeout(MODEL_DEADLINE_MS);
+	await mapWithConcurrencyLimitAllSettled(
+		pending,
+		4,
+		async (index, _, probeSignal) => {
+			const { id, home, email } = accounts[index];
+			const rows = await readRoster(home, probeSignal);
+			cache.set(id, { home, email, expiresAt: Date.now() + MODEL_CACHE_MS, rows });
+			rostersByIndex[index] = rows;
+		},
+		signal ? AbortSignal.any([signal, deadline]) : deadline,
+	);
+	signal?.throwIfAborted();
+	return rostersByIndex;
+}
+
+export async function accountsAdvertising(
+	accounts: AgyAccount[],
+	model: string,
+	effort?: string,
+	signal?: AbortSignal,
+): Promise<AgyAccount[]> {
+	const rows = await accountRosters(accounts, rosters, signal);
+	return accounts.filter((_, index) =>
+		rows[index]?.some(row =>
+			effort === undefined ? row.slug === model : row.base === model && row.effort === effort,
+		),
+	);
+}
+
 export async function fetchDynamicModels(): Promise<ProviderModelConfig[]> {
+	const cache = new Map<string, CachedRoster>();
+	rosters = cache;
 	try {
-		const [account] = await loadAccounts();
-		const result = await runAgy(["models"], { home: account?.home, timeout: 10_000 });
-		if (result.code !== 0) throw new Error("Could not list agy models. Check agy login --status.");
-		return parseAgyModelList(result.stdout);
+		const accounts = await loadAccounts();
+		if (!accounts.length) return catalogModels(await readRoster());
+		const rows = (await accountRosters(accounts, cache)).flatMap(roster => roster ?? []);
+		return rows.length ? catalogModels(rows) : offlineChatModels;
 	} catch {
 		return offlineChatModels;
 	}

@@ -14,7 +14,7 @@ import {
 	markAccountUsed,
 } from "./accounts";
 import { runAgy } from "./cli";
-import { cost, imageChatModel, imageModel } from "./catalog";
+import { accountsAdvertising, cost, imageChatModel, imageModel } from "./catalog";
 import { isAuthFailure, isRateLimited } from "./errors";
 import imageRequestTemplate from "./image-request.md" with { type: "text" };
 import { stageImage } from "./media";
@@ -42,7 +42,11 @@ export const generateImage: NonNullable<ProviderConfig["generateImage"]> = async
 	const all = await ensureAccounts();
 	if (!all.length) throw new Error("Open /login and choose Antigravity (agy) to generate images.");
 	const ready = await accountsForRequest(undefined, undefined, "gemini");
-	const fallback = await rankAccounts(ready, imageChatModel, signal);
+	const effort = "low";
+	const eligible = await accountsAdvertising(ready, imageChatModel, effort, signal);
+	if (ready.length && !eligible.length)
+		throw new Error("No eligible Antigravity account advertises the image driver.");
+	const fallback = eligible.length > 1 ? await rankAccounts(eligible, imageChatModel, signal) : eligible;
 	const isResolver = typeof apiKey === "function";
 	if (!isResolver && !fallback.length) {
 		throw new ProviderHttpError("429 RESOURCE_EXHAUSTED. Antigravity image generation is unavailable.", 429, {
@@ -82,9 +86,13 @@ export const generateImage: NonNullable<ProviderConfig["generateImage"]> = async
 				}
 				if (!selected) break;
 			}
-			let account = selectedId ? all.find(item => item.id === selectedId) : undefined;
+			let account = selectedId ? eligible.find(item => item.id === selectedId) : undefined;
 			if (selectedId && !account) {
-				lastError = new Error(`Antigravity account ${selectedId} is not linked.`);
+				if (ready.some(item => item.id === selectedId))
+					throw new Error("The selected Antigravity account does not advertise the image driver.");
+				lastError = all.some(item => item.id === selectedId)
+					? new Error("429 RESOURCE_EXHAUSTED.")
+					: new Error("The selected Antigravity account is not linked.");
 				continue;
 			}
 			if (!account) {
@@ -109,7 +117,7 @@ export const generateImage: NonNullable<ProviderConfig["generateImage"]> = async
 					cwd: directory,
 					prompt: text,
 					model: imageChatModel,
-					effort: "low",
+					effort,
 					signal,
 					onText(delta) {
 						response += delta;

@@ -3,6 +3,19 @@ import * as path from "node:path";
 import * as os from "node:os";
 
 const args = Bun.argv.slice(2);
+const restricted = path.basename(os.homedir()) === "000000000000000000000000";
+if (args[0] === "models") {
+	console.log(
+		restricted
+			? "other-model\tOther"
+			: "gemini-4-carbon-low\tCarbon (Low)\ngemini-4-carbon-medium\tCarbon (Medium)\ngemini-4-carbon-high\tCarbon (High)\ngemini-4-neon-low\tNeon (Low)\ngemini-4-neon-high\tNeon (High)",
+	);
+	process.exit(0);
+}
+if (restricted) {
+	await Bun.write(path.join(os.homedir(), "unexpected-dispatch"), args[0]);
+	process.exit(1);
+}
 if (args[0] === "conversations") process.exit(0);
 if (args[0] === "usage") {
 	const name = path.basename(os.homedir());

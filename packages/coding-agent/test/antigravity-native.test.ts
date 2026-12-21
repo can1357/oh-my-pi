@@ -135,7 +135,10 @@ test("only the host executes approved writes; simultaneous sessions and images s
 	const home = tmp.join("home");
 	await Bun.write(
 		path.join(home, ".gemini", "antigravity-accounts", "accounts.json"),
-		JSON.stringify([{ id, email: "probe@example.com" }]),
+		JSON.stringify([
+			{ id: "000000000000000000000000", email: "restricted@example.com" },
+			{ id, email: "probe@example.com" },
+		]),
 	);
 	const fixture = path.join(import.meta.dir, "fixtures");
 	const child = Bun.spawn(["bun", path.join(fixture, "antigravity-write-gate-probe.ts")], {
@@ -170,6 +173,9 @@ test("only the host executes approved writes; simultaneous sessions and images s
 		noOwner: expect.stringContaining("working directory"),
 		readonly: [expect.objectContaining({ type: "text", text: "READ_ONLY" })],
 		unexpected: expect.stringContaining("unexpected native tool"),
+		pinned: expect.stringContaining("requested model"),
+		pinnedImage: expect.stringContaining("image driver"),
+		unsupportedDispatch: false,
 		imageSize: "1x1",
 		tokens: 5,
 		conflict: expect.stringContaining("already running"),
