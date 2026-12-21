@@ -150,16 +150,19 @@ mod tests {
 		sprite::{HOTSPOT, Sprite},
 	};
 
-	/// The committed files, as the generator wrote them.
-	const RELAY: &str = include_str!(
-		"../../../../../packages/browser-relay/extension/overlay/cursor-art.generated.json"
-	);
-	const TRAIL: &str = include_str!(
-		"../../../../../packages/browser-relay/test/fixtures/cursor-trail.generated.json"
-	);
-	const PALETTES: &str =
-		include_str!("../../../../../packages/coding-agent/src/tools/cursor-palettes.generated.json");
 	const SHEETS: [&str; 3] = ["/arrow/light", "/arrow/dark", "/ring"];
+
+	/// The committed relay art, trail fixture and palettes, as the generator
+	/// wrote them. build.rs names them for cargo (`bun run test:rs`); Bazel
+	/// keeps `packages/` out of its sandbox, so there this is `None`.
+	fn committed() -> Option<[String; 3]> {
+		let read = |path: &str| std::fs::read_to_string(path).unwrap();
+		Some([
+			read(option_env!("OMP_CURSOR_ART_RELAY_JSON")?),
+			read(option_env!("OMP_CURSOR_ART_TRAIL_JSON")?),
+			read(option_env!("OMP_CURSOR_ART_PALETTES_JSON")?),
+		])
+	}
 
 	fn decode(sheet: &Value) -> (usize, Vec<u8>) {
 		let bytes = STANDARD.decode(sheet.as_str().unwrap()).unwrap();
@@ -174,12 +177,15 @@ mod tests {
 	#[test]
 	fn the_generated_files_hold_what_the_renderer_exports() {
 		const STALE: &str = "stale generated cursor art: run `bun run gen:cursor-art`";
+		let Some([relay, trail, palettes]) = committed() else {
+			return;
+		};
 		let art = agent_cursor_art().unwrap();
 		let parse = |text: &str| serde_json::from_str::<Value>(text).unwrap();
-		assert_eq!(parse(&art.trail), parse(TRAIL), "{STALE}");
-		assert_eq!(parse(&art.palettes), parse(PALETTES), "{STALE}");
+		assert_eq!(parse(&art.trail), parse(&trail), "{STALE}");
+		assert_eq!(parse(&art.palettes), parse(&palettes), "{STALE}");
 		// Sheets compare by pixels: another PNG encoder may write other bytes.
-		let (mut fresh, mut committed) = (parse(&art.relay), parse(RELAY));
+		let (mut fresh, mut committed) = (parse(&art.relay), parse(&relay));
 		for index in 0..COUNT {
 			for sheet in SHEETS {
 				let at = format!("/palettes/{index}{sheet}");

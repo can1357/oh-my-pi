@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed Mistral 5 Nano and Flash side requests failing with HTTP 400 when they sent a temperature alongside reasoning effort ([#23711](https://github.com/can1357/oh-my-pi/issues/23711)).
+- Fixed OpenCode Console (Zen) and OpenCode Go listing their video, image, speech, transcription, embedding, and realtime models as chat models that failed on first use ([#23523](https://github.com/can1357/oh-my-pi/issues/23523))
+
 ### Added
 
 - Added `qianfan-token-plan-personal` for Baidu Qianfan personal subscriptions. Choose the personal Token Plan in `/login` and use its subscription key; the existing `qianfan` provider still uses the general API ([#23107](https://github.com/can1357/oh-my-pi/pull/23107) by [@sincerefly](https://github.com/sincerefly))

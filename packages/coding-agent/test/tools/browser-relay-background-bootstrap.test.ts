@@ -30,6 +30,8 @@ interface ProbeReport {
 	injected?: Array<{ tabId: number; files: string[] }>;
 	filenameHeld?: unknown[];
 	filenameSuggested?: unknown[];
+	/** Registered `onDeterminingFilename` listeners: one count, or one per step of the `naming` scenario. */
+	filenameListeners?: number | number[];
 }
 
 function runProbe(env: { downloads?: boolean; downloadEvents?: boolean; scenario?: string } = {}): ProbeReport {
@@ -78,8 +80,8 @@ it("survives a browser that never exposed chrome.downloads: still links the rela
 	expect(sent.find(frame => frame.t === "cdpEvent")).toMatchObject({ tabId: 5, method: "Page.loadEventFired" });
 });
 
-it("forwards a driven tab's download with the tab that reported it, and never holds Chrome's filename choice unasked", () => {
-	const { sent, filenameHeld, filenameSuggested } = runProbe({ downloads: true, downloadEvents: true });
+it("forwards a driven tab's download with the tab that reported it, and leaves Chrome's filename choice alone unasked", () => {
+	const { sent, filenameListeners } = runProbe({ downloads: true, downloadEvents: true });
 	// No contentSettings API in this browser: the setting is unknown, and nothing throws.
 	expect(rpcResults(sent)).toEqual([
 		{ t: "rpcResult", id: 1, ok: true, result: { origin: "https://example.com", setting: null, changed: false } },
@@ -93,18 +95,23 @@ it("forwards a driven tab's download with the tab that reported it, and never ho
 		},
 		{
 			t: "download",
-			download: expect.objectContaining({
-				id: 7,
-				state: "complete",
-				filename: "/tmp/report.pdf",
-				suggestedFilename: "report.pdf",
-				fileSize: 4,
-			}),
+			download: expect.objectContaining({ id: 7, state: "complete", filename: "/tmp/report.pdf", fileSize: 4 }),
 		},
 	]);
-	// The listener returned nothing (JSON shows it as null): Chrome names the file itself at once.
-	expect(filenameHeld).toEqual([null]);
-	expect(filenameSuggested).toEqual([]);
+	// Chrome counts any filename listener as naming every download, so an idle one would contest other extensions'.
+	expect(filenameListeners).toBe(0);
+});
+
+it("listens for Chrome's filename choice only while the relay names downloads, and releases held ones when it stops", () => {
+	const { sent, filenameListeners, filenameHeld, filenameSuggested } = runProbe({
+		downloads: true,
+		scenario: "naming",
+	});
+	expect(rpcResults(sent).map(frame => frame.ok)).toEqual([true, true]);
+	expect(filenameListeners).toEqual([0, 1, 0]);
+	// Held for the relay's answer, then handed Chrome's own name once naming stopped.
+	expect(filenameHeld).toEqual([true]);
+	expect(filenameSuggested).toEqual([null]);
 });
 
 it("forwards panel calls to the relay, answers them by id with the tab's page target, and fails them when the relay unlinks", () => {

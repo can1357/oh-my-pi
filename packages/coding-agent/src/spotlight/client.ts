@@ -14,6 +14,11 @@ const ACCESS_TIMEOUT_MS = 5_000;
 const ACCESS_RETRY_MS = 60_000;
 /** How long a refusal of the account (403 `waitlisted`/`forbidden`, or a 402) stands before it asks again. */
 export const DENIED_BACKOFF_MS = 6 * 60 * 60_000;
+/**
+ * A 402 (no usable plan, no credit, past due) ends when the account pays, so it is re-checked with a bodyless GET
+ * this often while Spotlight is wanted, instead of waiting out {@link DENIED_BACKOFF_MS}.
+ */
+export const PLAN_RECHECK_MS = 60_000;
 /** How long a 200 stands for a credential without an expiry (an API key); a login token's stands until it expires. */
 const GRANTED_TTL_MS = 6 * 60 * 60_000;
 /** agent.db cache key prefix of {@link CachedAccess} rows. */
@@ -31,8 +36,18 @@ interface Pause {
 	code: string | null;
 }
 
-/** Cloud's standing answer, or a retry deadline for an inconclusive access check. */
-type CachedAccess = { access: "granted" | "unknown"; until: number } | ({ access: "denied" } & Pause);
+/**
+ * Cloud's standing answer, or a retry deadline for an inconclusive access check. A denial with `recheckAt` (a 402)
+ * is asked again once that passes.
+ */
+type CachedAccess =
+	| { access: "granted" | "unknown"; until: number }
+	| ({ access: "denied"; recheckAt?: number } & Pause);
+
+/** Whether `verdict` is a denial that payment can end and its re-check is due. */
+function recheckDue(verdict: CachedAccess, now = Date.now()): boolean {
+	return verdict.access === "denied" && verdict.recheckAt !== undefined && verdict.recheckAt <= now;
+}
 
 /**
  * Process-wide 429/503 pauses by endpoint, shared by every client (each session and subagent makes its own).
@@ -101,6 +116,7 @@ function parseVerdict(raw: string | null): CachedAccess | undefined {
 			message: parsed.message,
 			status: parsed.status,
 			code: parsed.code,
+			...(typeof parsed.recheckAt === "number" && { recheckAt: parsed.recheckAt }),
 		};
 	}
 	return undefined;
@@ -142,11 +158,14 @@ export type SpotlightAccess = "granted" | "denied" | "unknown";
 /**
  * What is known of `token`'s Stencil account's Spotlight access at `url`, without asking: `granted` after a 200 (until
  * the login token expires, else {@link GRANTED_TTL_MS}), `denied` after a 403 `waitlisted`/`forbidden` or a 402
- * ({@link DENIED_BACKOFF_MS}), else `unknown`. With `storage` (agent.db) the verdict is the one every omp process
- * shares; without, this process's own.
+ * ({@link DENIED_BACKOFF_MS}), else `unknown`; a 402 whose re-check is due ({@link PLAN_RECHECK_MS}) is `unknown`
+ * again, so callers probe it. With `storage` (agent.db) the verdict is the one every omp process shares; without,
+ * this process's own.
  */
 export function spotlightAccess(url: string, token: string, storage?: AgentStorageApi | null): SpotlightAccess {
-	return standingVerdict(accountKey(url, token), storage)?.access ?? "unknown";
+	const verdict = standingVerdict(accountKey(url, token), storage);
+	if (!verdict || recheckDue(verdict)) return "unknown";
+	return verdict.access;
 }
 
 /**
@@ -287,7 +306,8 @@ export class SpotlightClient {
 	 * or timeout (status 0), for any non-200 answer (its status and Cloud's error code), and for a reply that does not
 	 * score every item of every question (status 200, code `bad_reply`). After a 403 `waitlisted`/`forbidden` or a 402
 	 * (for {@link DENIED_BACKOFF_MS}, per account, in every process sharing `storage`) or a 429/503 (for its
-	 * `Retry-After`), it rethrows that answer without sending anything.
+	 * `Retry-After`), it rethrows that answer without sending anything; a 402 due for its re-check also starts a
+	 * background access check, so the account's next ranking is sent once it has paid.
 	 */
 	async rank(request: SpotlightRequest, signal?: AbortSignal, timeoutMs = this.#timeoutMs): Promise<SpotlightReply> {
 		if (!this.#allowRequest()) throw new SpotlightError("spotlight: disabled by model policy", 0, "policy");
@@ -314,6 +334,7 @@ export class SpotlightClient {
 		const key = accountKey(this.url, token);
 		const verdict = standingVerdict(key, this.#storage);
 		if (verdict?.access === "denied") {
+			if (recheckDue(verdict)) void this.#probe(token, key);
 			this.#reportDenied(key, verdict.message);
 			return verdict;
 		}
@@ -334,10 +355,21 @@ export class SpotlightClient {
 		// Cloud refused the account itself, which asking again does not change for hours: 403 `waitlisted`/`forbidden`
 		// (no Stencil Cloud access, or a workspace nothing can pay Spotlight from), or any 402 (no usable plan, no
 		// credit, or a plan past due).
+		// A 402 is re-checked every PLAN_RECHECK_MS, so Spotlight returns soon after the account subscribes.
 		if (status === 402 || (status === 403 && (code === "waitlisted" || code === "forbidden"))) {
 			const key = accountKey(this.url, token);
-			recordVerdict(key, { access: "denied", ...pause, until: Date.now() + DENIED_BACKOFF_MS }, this.#storage);
-			logger.warn("spotlight: Stencil Cloud refused the account; not asking again for hours", { status, code });
+			const now = Date.now();
+			recordVerdict(
+				key,
+				{
+					access: "denied",
+					...pause,
+					until: now + DENIED_BACKOFF_MS,
+					...(status === 402 && { recheckAt: now + PLAN_RECHECK_MS }),
+				},
+				this.#storage,
+			);
+			logger.warn("spotlight: Stencil Cloud refused the account", { status, code });
 			this.#reportDenied(key, message);
 			return;
 		}
@@ -449,14 +481,23 @@ export class SpotlightClient {
 		try {
 			const token = await this.#credential.resolve();
 			if (!token) return;
-			const key = accountKey(this.url, token);
+			await this.#probe(token, accountKey(this.url, token));
+		} catch (error) {
+			logger.debug("spotlight access check failed", { error: String(error) });
+		}
+	}
+
+	/** {@link probeAccess} for a resolved credential; never rejects. */
+	async #probe(token: string, key: string): Promise<void> {
+		try {
 			const probes = this.#storage ? cacheFor(this.#storage).probes : processProbes;
 			const pending = probes.get(key);
 			if (pending) {
 				await pending;
 				return;
 			}
-			if (standingVerdict(key, this.#storage)) return;
+			const verdict = standingVerdict(key, this.#storage);
+			if (verdict && !recheckDue(verdict)) return;
 
 			const check = () => this.#checkAccess(token, key);
 			const probe = this.#probeLockPath
@@ -475,7 +516,9 @@ export class SpotlightClient {
 
 	async #checkAccess(token: string, key: string): Promise<void> {
 		// Another process may have answered while this one waited for the lock.
-		if (!this.#allowRequest() || standingVerdict(key, this.#storage, { fresh: true })) return;
+		if (!this.#allowRequest()) return;
+		const standing = standingVerdict(key, this.#storage, { fresh: true });
+		if (standing && !recheckDue(standing)) return;
 		let retryMs = ACCESS_RETRY_MS;
 		try {
 			const response = await this.#fetch(this.url, {
@@ -503,8 +546,12 @@ export class SpotlightClient {
 		} catch (error) {
 			logger.debug("spotlight access request failed", { error: String(error) });
 		}
-		if (!standingVerdict(key, this.#storage, { fresh: true })) {
+		const settled = standingVerdict(key, this.#storage, { fresh: true });
+		if (!settled) {
 			recordVerdict(key, { access: "unknown", until: Date.now() + retryMs }, this.#storage);
+		} else if (settled.access === "denied" && recheckDue(settled)) {
+			// Inconclusive re-check of a 402: the denial stands, asked again after the usual retry wait.
+			recordVerdict(key, { ...settled, recheckAt: Date.now() + retryMs }, this.#storage);
 		}
 	}
 }
