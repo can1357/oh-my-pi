@@ -1733,7 +1733,7 @@ Nodes are drawn by the terminal and by Tern. Rows objects are drawn by the termi
 
 - Session actions are unavailable during extension load; registration methods, `getFlag`, and `exec` are available.
 - `tool_call` errors and timeouts block execution (fail-closed). Its budget is `extensionHandlers.toolCallTimeoutMs` (default 30,000 ms), paused during extension UI waits.
-- Most dispatched handlers have a 30-second budget; `session_stop` uses `extensionHandlers.sessionStopTimeoutMs` (default 30,000 ms); `session_shutdown` handlers run concurrently with a 2-second budget. Timing out stops waiting and cancels handler UI, but cannot undo arbitrary extension side effects.
+- Most dispatched handlers have a 30-second budget; `session_stop` uses `extensionHandlers.sessionStopTimeoutMs` (default 30,000 ms, maximum 2,147,483,647 ms; invalid values fall back to 30,000 ms); `session_shutdown` handlers run concurrently with a 2-second budget. Timing out stops waiting and cancels handler UI, but cannot undo arbitrary extension side effects.
 - Command name conflicts with built-ins are skipped with diagnostics.
 - Reserved shortcuts are ignored (`ctrl+c`, `ctrl+d`, `ctrl+z`, `ctrl+k`, `ctrl+p`, `ctrl+l`, `ctrl+o`, `ctrl+t`, `ctrl+g`, `ctrl+q`, `alt+m`, `shift+tab`, `shift+ctrl+p`, `alt+enter`, `escape`, `enter`); `getShortcutConflict` reports them as `reserved`.
 - Treat `ctx.reload()` as terminal for the current command handler frame.

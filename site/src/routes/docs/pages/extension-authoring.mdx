@@ -134,7 +134,7 @@ pi.on("before_agent_start", async event => {
 ### Rules for handlers
 
 - A `tool_call` handler that throws or times out blocks the tool. The limit is `extensionHandlers.toolCallTimeoutMs`, 30 seconds by default.
-- `session_stop` handlers use `extensionHandlers.sessionStopTimeoutMs`, 30 seconds by default.
+- `session_stop` handlers use `extensionHandlers.sessionStopTimeoutMs`, 30 seconds by default, up to 2,147,483,647 ms (invalid values fall back to 30 seconds).
 - Other handlers get 30 seconds. `session_shutdown` handlers get 2 seconds.
 - Time the user spends in a dialog you opened does not count.
 - A handler can run more than once for the same prompt. Do not assume side effects happen exactly once.

@@ -63,7 +63,7 @@ import { releaseShellSessions } from "@oh-my-pi/pi-coding-agent/exec/bash-execut
 import { BashTool } from "@oh-my-pi/pi-coding-agent/tools/bash";
 import type { ToolCommandState } from "@oh-my-pi/pi-coding-agent/tools/tool-commands";
 import { EvalTool } from "@oh-my-pi/pi-coding-agent/tools/eval";
-import { getProjectAgentDir, logger, TempDir } from "@oh-my-pi/pi-utils";
+import { getProjectAgentDir, logger, MAX_TIMER_DELAY_MS, TempDir } from "@oh-my-pi/pi-utils";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
 
 /** Extension source: `body` runs inside the default export with `pi` in scope. */
@@ -1265,18 +1265,34 @@ describe("ExtensionRunner", () => {
 			}
 		});
 
+		const expectTimeoutAt = async <T>(start: () => Promise<T>, timeoutMs: number): Promise<T> => {
+			vi.useFakeTimers();
+			try {
+				let settled = false;
+				const emission = start().then(result => {
+					settled = true;
+					return result;
+				});
+				vi.advanceTimersByTime(timeoutMs - 1);
+				await Promise.resolve();
+				await Promise.resolve();
+				expect(settled).toBe(false);
+				vi.advanceTimersByTime(1);
+				await Promise.resolve();
+				await Promise.resolve();
+				vi.advanceTimersByTime(0);
+				return await emission;
+			} finally {
+				vi.useRealTimers();
+			}
+		};
+
 		it("uses the configured session_stop timeout so a hung handler cannot stall settle", async () => {
 			const { runner, errors } = await setup(
 				{ "hang.ts": hang("session_stop") },
 				{ settings: Settings.isolated({ "extensionHandlers.sessionStopTimeoutMs": 10 }) },
 			);
-
-			const startedAt = performance.now();
-			expect(await runner.emitSessionStop(stopEvent())).toBeUndefined();
-			const elapsedMs = performance.now() - startedAt;
-
-			expect(elapsedMs).toBeGreaterThanOrEqual(8);
-			expect(elapsedMs).toBeLessThan(500);
+			expect(await expectTimeoutAt(() => runner.emitSessionStop(stopEvent()), 10)).toBeUndefined();
 			expect(errors).toEqual([timedOut(extPath("hang.ts"), "session_stop", 10)]);
 		});
 
@@ -1327,21 +1343,10 @@ describe("ExtensionRunner", () => {
 				});
 				const runner = makeRunner(loaded, { settings });
 				const errors = collectErrors(runner);
-				vi.useFakeTimers();
-				let settled = false;
-				const emission = runner.emitSessionStop(stopEvent()).then(result => {
-					settled = true;
-					return result;
-				});
-				vi.advanceTimersByTime(EXTENSION_HANDLER_TIMEOUT_MS - 1);
-				expect(settled).toBe(false);
-				vi.advanceTimersByTime(1);
-				await Promise.resolve();
-				await Promise.resolve();
-				vi.advanceTimersByTime(0);
-				expect(await emission).toBeUndefined();
+				expect(
+					await expectTimeoutAt(() => runner.emitSessionStop(stopEvent()), EXTENSION_HANDLER_TIMEOUT_MS),
+				).toBeUndefined();
 				expect(errors).toEqual([timedOut(extPath("hang.ts"), "session_stop", EXTENSION_HANDLER_TIMEOUT_MS)]);
-				vi.useRealTimers();
 			}
 		});
 
@@ -1351,14 +1356,73 @@ describe("ExtensionRunner", () => {
 				{ settings: Settings.isolated({ "extensionHandlers.sessionStopTimeoutMs": 10_000 }) },
 			);
 			testSetSessionShutdownHandlerTimeoutMs(50);
-
-			const startedAt = performance.now();
-			await runner.emit({ type: "session_shutdown" });
-			const elapsedMs = performance.now() - startedAt;
-
-			expect(elapsedMs).toBeGreaterThanOrEqual(40);
-			expect(elapsedMs).toBeLessThan(350);
+			await expectTimeoutAt(() => runner.emit({ type: "session_shutdown" }), 50);
 			expect(errors).toEqual([timedOut(extPath("hang.ts"), "session_shutdown", 50)]);
+		});
+
+		it("keeps a short session_stop timeout from overtaking an earlier in-flight event", async () => {
+			const { promise: startBlocked, resolve: releaseStart } = Promise.withResolvers<void>();
+			const order: string[] = [];
+			const runner = new ExtensionRunner(
+				[
+					inlineExtension("stop-order", {
+						session_start: async () => {
+							order.push("start");
+							await startBlocked;
+						},
+						session_stop: async () => {
+							order.push("stop");
+						},
+					}),
+				],
+				new ExtensionRuntime(),
+				tempDir.path(),
+				sessionManager,
+				modelRegistry,
+				undefined,
+				Settings.isolated({ "extensionHandlers.sessionStopTimeoutMs": 10 }),
+			);
+			const errors = collectErrors(runner);
+			const warnSpy = vi.spyOn(logger, "warn").mockImplementation(() => {});
+			testSetExtensionHandlerTimeoutMs(200);
+			vi.useFakeTimers();
+
+			const startEmission = runner.emit({ type: "session_start" });
+			const stopEmission = runner.emitSessionStop(stopEvent());
+			expect(order).toEqual(["start"]);
+
+			vi.advanceTimersByTime(100);
+			await Promise.resolve();
+			await Promise.resolve();
+			expect(order).toEqual(["start"]);
+			expect(warnSpy).not.toHaveBeenCalled();
+
+			releaseStart();
+			await startEmission;
+			await stopEmission;
+			expect(order).toEqual(["start", "stop"]);
+			expect(errors).toEqual([]);
+			expect(warnSpy).not.toHaveBeenCalled();
+		});
+
+		it("accepts the maximum timer delay for session_stop", async () => {
+			const { runner, errors } = await setup(
+				{ "hang.ts": hang("session_stop") },
+				{ settings: Settings.isolated({ "extensionHandlers.sessionStopTimeoutMs": MAX_TIMER_DELAY_MS }) },
+			);
+			expect(await expectTimeoutAt(() => runner.emitSessionStop(stopEvent()), MAX_TIMER_DELAY_MS)).toBeUndefined();
+			expect(errors).toEqual([timedOut(extPath("hang.ts"), "session_stop", MAX_TIMER_DELAY_MS)]);
+		});
+
+		it("falls back to the default session_stop timeout when the configured timeout overflows the timer range", async () => {
+			const { runner, errors } = await setup(
+				{ "hang.ts": hang("session_stop") },
+				{ settings: Settings.isolated({ "extensionHandlers.sessionStopTimeoutMs": MAX_TIMER_DELAY_MS + 1 }) },
+			);
+			expect(
+				await expectTimeoutAt(() => runner.emitSessionStop(stopEvent()), EXTENSION_HANDLER_TIMEOUT_MS),
+			).toBeUndefined();
+			expect(errors).toEqual([timedOut(extPath("hang.ts"), "session_stop", EXTENSION_HANDLER_TIMEOUT_MS)]);
 		});
 
 		it("fails closed when a tool_call handler registration cannot activate", async () => {

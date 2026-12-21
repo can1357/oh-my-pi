@@ -170,7 +170,8 @@ export const cfgExtensionHandlersSessionStopTimeoutMs = register({
 		tab: "tools",
 		group: "Extensions",
 		label: "Session Stop Handler Timeout (ms)",
-		description: "Timeout for session_stop handlers in milliseconds. Invalid values fall back to 30 seconds.",
+		description:
+			"Positive finite timeout for session_stop handlers in milliseconds, up to 2147483647; invalid values fall back to 30 seconds",
 	},
 });
 
