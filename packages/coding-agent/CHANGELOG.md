@@ -22,7 +22,7 @@
 
 ### Fixed
 
-- Moving a session to another project or starting a new ephemeral session no longer shows the previous project's memory in the system prompt ([#N](https://github.com/can1357/oh-my-pi/pull/N) by [@eggpeat](https://github.com/eggpeat)).
+- Moving a session to another project or starting a new ephemeral session no longer shows the previous project's memory in the system prompt ([#23779](https://github.com/can1357/oh-my-pi/pull/23779) by [@eggpeat](https://github.com/eggpeat)).
 - A snapcompact archive redrawn for another model now sends every frame that model's request budget allows, instead of dropping frames past 3 MB ([#23689](https://github.com/can1357/oh-my-pi/pull/23689) by [@materemias](https://github.com/materemias))
 - Fixed new sessions failing to start on Bun 1.5.0 with a missing `streamSimple` export from the legacy Pi compatibility module.
 - On Bun 1.5, an npm-installed omp no longer exits mid-startup when an extension imports `@oh-my-pi/pi-natives` ([#23748](https://github.com/can1357/oh-my-pi/pull/23748) by [@H4vC](https://github.com/H4vC)).
