@@ -2,6 +2,54 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed SubQ encrypted reasoning traces showing as thinking text or stored twice when a trace is repeated on two reasoning fields (mirrors ahead or behind) or the host streams cumulative snapshots. A reasoning run counts as a trace only when its whole text is one, as in SubQ's own SDK. Long traces now stream in linear time, and only the first trace of a turn is replayed, because SubQ ignores two traces joined in one field; on a turn with both a trace and plain reasoning, the trace wins the reasoning field ([#23704](https://github.com/can1357/oh-my-pi/pull/23704) by [@RONNCC](https://github.com/RONNCC)).
+- The auth gateway now returns encrypted `rt1` reasoning traces as opaque `thinking_blocks` (streaming and not) instead of dropping them or showing them as reasoning text, and sends echoed `thinking_blocks` traces on to the SubQ model. A trace is never adopted as another model's own reasoning: a target that cannot replay traces drops it ([#23704](https://github.com/can1357/oh-my-pi/pull/23704) by [@RONNCC](https://github.com/RONNCC)).
+
+## [19.8.5] - 2026-12-20
+
+### Changed
+
+- OpenAI GPT-5.6+ requests cache the tools and static system prompt as one head that every session, subagent and fork reads, and no longer send a per-session `prompt_cache_key`, which kept sessions from reading each other's cached prompt.
+- `cacheRetention: "long"` on OpenAI GPT-5.6+ now keeps only that system-prompt head for 12 hours. Conversation writes stay at the 30-minute rate instead of the 12-hour rate, which costs twice as much.
+
+### Fixed
+
+- Fixed provider usage probes and GitHub Copilot billing-mode discovery ignoring the configured provider proxy ([#22706](https://github.com/can1357/oh-my-pi/pull/22706) by [@iamSmallY](https://github.com/iamSmallY)).
+- Fixed Google AI Ultra showing an upgrade-your-subscription error when Google requires account verification; the error now keeps Google's verification link ([#23483](https://github.com/can1357/oh-my-pi/issues/23483)).
+- Fixed relay errors reading `upstream_http2_stream_error: Upstream HTTP/2 stream failed` ending the turn; they now auto-retry. Codex turns cut by a gateway's `upstream_stream_truncated` error event now retry instead of failing outright ([#23444](https://github.com/can1357/oh-my-pi/issues/23444), [#23487](https://github.com/can1357/oh-my-pi/issues/23487)).
+- Fixed in-band tool calls stopping after one is refused as incomplete. The refused call and its parse error are now shown to the model as written, without a zero-width space after `<` that the model previously copied into later calls ([#23472](https://github.com/can1357/oh-my-pi/issues/23472)).
+
+## [19.8.3] - 2026-12-19
+
+### Breaking Changes
+
+- Removed the Factory Droid provider (`factory-droid`) after Factory began rejecting requests that declare omp’s built-in tools. This removes device-code login, the `factory-droid-agent` transport, image generation, and usage reporting for that provider ([#23382](https://github.com/can1357/oh-my-pi/pull/23382) by [@Xytronix](https://github.com/Xytronix)).
+- Removed the `geminiNativeContent` provider payload and the `disableServerSideFallback`, `omitClaudeCodeAppHeaders`, and `omitStainlessTimeoutHeader` stream options. OAuth credentials no longer include `inferenceRegion` or `activeOrganizationId`; `OAuthRequestIdentity` and `CompletionProbeCredential` no longer include `orgId` or `region`, and `OAuthAccess` no longer includes `region` ([#23382](https://github.com/can1357/oh-my-pi/pull/23382) by [@Xytronix](https://github.com/Xytronix)).
+- Removed the `normalizeSchemaForFactoryDroid`, `mapStopReasonString`, `FunctionCallOrder`, `GoogleTextBlocks`, `googleStreamChunkError`, `extractGoogleErrorMessage`, `parseImageApiResponse`, and `shouldStripThinkingHistory` exports ([#23382](https://github.com/can1357/oh-my-pi/pull/23382) by [@Xytronix](https://github.com/Xytronix)).
+
+### Added
+
+- Added the `subq-systemone` judgment API for SubQ Snap, with image inputs in `{ mediaType, base64 }` format. A `systemone` probe validates API keys even when the provider’s model list is public ([#21959](https://github.com/can1357/oh-my-pi/pull/21959) by [@pbondoer](https://github.com/pbondoer), [#22535](https://github.com/can1357/oh-my-pi/pull/22535) by [@abilliontokens](https://github.com/abilliontokens)).
+- Pi-native providers can opt into `deltaTunnel` to upload only what changed since the previous session turn. Usage attribution is preserved, and requests fall back to HTTP if the gateway does not support the tunnel.
+- Added `Tool.editPayload` so tools that accept free-form edits can show models examples of edit headers without copied headers being interpreted as edit instructions.
+
+### Fixed
+
+- SubQ Savant no longer displays encrypted reasoning traces as thinking text, while preserving reasoning context across turns ([#22535](https://github.com/can1357/oh-my-pi/pull/22535) by [@abilliontokens](https://github.com/abilliontokens)).
+- Chat Completions streams now retry when the provider reports a `server_error` mid-turn instead of ending the session.
+- Requests without tool-call markup to escape no longer insert zero-width spaces into system prompts or replayed edit calls.
+- Auth gateway Responses streams no longer repeat large Gemini thought signatures in tool argument updates, and completed responses preserve the tool call item IDs used during streaming.
+- Cache replays now honor the Responses minimum output limit and keep adaptive thinking within the replay budget ([#23347](https://github.com/can1357/oh-my-pi/pull/23347) by [@ryanskidmore](https://github.com/ryanskidmore)).
+- LiteLLM streams now report the proxy’s per-request cost even for routing aliases without a fixed price ([#23254](https://github.com/can1357/oh-my-pi/issues/23254), [#23274](https://github.com/can1357/oh-my-pi/pull/23274) by [@J4ck1e2000](https://github.com/J4ck1e2000)).
+- Anthropic-compatible models now expose the Fast toggle for aliases that resolve to first-party models, but not for models explicitly marked `firstPartyProvider: false` or models that always use Fast ([#23207](https://github.com/can1357/oh-my-pi/pull/23207) by [@pasquale95](https://github.com/pasquale95)).
+- Rejecting a concurrent request on the same Antigravity CLI session no longer triggers an idle shutdown that interrupts the active request ([#19391](https://github.com/can1357/oh-my-pi/pull/19391) by [@eggpeat](https://github.com/eggpeat)).
+- Fixed the README quick start and examples so they use the published catalog APIs and available bundled models ([#19192](https://github.com/can1357/oh-my-pi/pull/19192) by [@eggpeat](https://github.com/eggpeat))
+- Built-in provider streams now report the cancellation reason a caller supplied (such as "Interrupted by user") instead of a generic abort message; a bare cancellation still reports `Request was aborted` ([#20644](https://github.com/can1357/oh-my-pi/pull/20644) by [@eggpeat](https://github.com/eggpeat))
+- Antigravity CLI reports an oversized conversation replay as a context-overflow error, so automatic compaction starts instead of the turn failing ([#23376](https://github.com/can1357/oh-my-pi/pull/23376) by [@eggpeat](https://github.com/eggpeat))
+- Antigravity CLI side requests (composer predictions, recaps) stop their `agy` process and delete their forked conversation as soon as they finish, instead of lingering until the idle stop and the conversation sweep ([#22085](https://github.com/can1357/oh-my-pi/pull/22085) by [@eggpeat](https://github.com/eggpeat))
+
 ## [19.8.2] - 2026-12-18
 
 ### Added
@@ -2217,94 +2265,4 @@
 
 - Send the `omp/<version>` User-Agent on xAI chat (`xai` and `xai-oauth`) unless the request already set its own.
 
-## [17.3.5] - 2026-08-16
-
-### Added
-
-- Added retryable oneshot completion support (`retryTransientCompletion`) so non-agent LLM calls correctly retry on transient provider failures (Anthropic overload/rate-limit errors, HTTP 429/500/502/503/529), honoring provider-supplied retry-after timing before giving up.
-
-### Fixed
-
-- Fixed xAI availability detection so paid-key-only setups correctly default to `xai/grok-4.5` instead of the free SuperGrok catalog; explicit `xai-oauth/…` selectors still work as before.
-- Fixed xAI Responses requests sending unsupported parameters (reasoning summary, presence/frequency penalties) that some models rejected.
-- Fixed Umans usage reporting incorrectly marking quota as exhausted based on raw request counts instead of actual weighted usage, and improved the usage display to show both a soft-cap warning and a hard exhaustion limit with an accurate countdown to reset.
-- Fixed `omp usage invalidate` to fully clear stale usage data and force a fresh refresh, so upgraded subscriptions no longer show outdated quota information.
-- Improved session recovery to correctly treat certain Cursor HTTP/2 connection errors as transient instead of ending the session.
-- Fixed OpenAI-compatible streams (e.g. DeepSeek) that are cut off mid-generation being silently treated as a completed response instead of being retried.
-- Fixed DeepSeek resource-exhaustion interruptions not being automatically retried.
-- Fixed tool-call IDs being lost during same-model replay, which could break correlation with custom gateways.
-- Fixed Kimi Code multi-account routing to prefer accounts with more available quota, respect usage-limit cooldowns, and keep consistent usage history across token refreshes.
-- Fixed Anthropic custom signing-proxy conversations losing tool-search results and thinking content during replay.
-- Fixed rare runaway response loops across model providers so they now fail gracefully instead of repeating indefinitely.
-- Fixed xAI rejecting entire turns due to certain MCP tool schema shapes, restoring compatibility while isolating any remaining incompatible tools rather than failing the whole request.
-- Fixed Alibaba DashScope/Bailian transient per-minute rate limits being misclassified as full quota exhaustion, causing unnecessary long backoffs instead of quick retries.
-- Fixed Anthropic-compatible streams dropping thinking content, which broke replay of prior reasoning.
-- Updated the Alibaba Coding Plan China login flow to point to the current Bailian API-key management console.
-
-## [17.3.4] - 2026-08-14
-
-### Fixed
-
-- Fixed `omp usage invalidate` to discard stale OAuth and API-key usage snapshots, then force a cache-bypassing, per-provider serialized refresh with a broker request budget sized for the full unfiltered account batch, so upgraded subscriptions do not silently retain pre-change quota data.
-- Fixed quota reporting and Cookie capture guidance for China (Beijing) Alibaba Token Plan credentials ([#8509](https://github.com/can1357/oh-my-pi/issues/8509)).
-
-## [17.3.3] - 2026-08-14
-
-### Fixed
-
-- Distinguished Gemini thought-only `STOP` responses from empty transports, avoiding repeated identical reasoning requests and duplicate Antigravity endpoint streams while surfacing the missing final output for session-level recovery.
-
-## [17.3.2] - 2026-08-13
-
-### Fixed
-
-- Dropped unsigned thinking blocks from Antigravity Claude requests instead of sending them without a signature, preventing HTTP 400 responses when resuming sessions or switching models.
-- Classified Antigravity HTTP 429 responses from structured `google.rpc.ErrorInfo` reasons (`QUOTA_EXHAUSTED`, `RATE_LIMIT_EXCEEDED`, and `INSUFFICIENT_G1_CREDITS_BALANCE`), using retry delays of five minutes or longer to distinguish rotatable quota windows from transient throttling instead of relying only on message regexes.
-
-### Removed
-
-- Removed the Antigravity identity-prompt injection (`ANTIGRAVITY_SYSTEM_INSTRUCTION` and `shouldInjectAntigravitySystemInstruction`): Cloud Code Assist accepts arbitrary system instructions on gemini-3.x and Claude routes (verified live), and the injected stub never matched the real client's system prompt anyway. User system prompts are now sent unmodified (still tagged `role: "user"`).
-- Fixed Antigravity `auto` mode not failing over to the sandbox endpoint when the daily endpoint returned a thinking-only `STOP`, which caused Advisor turns to be falsely recorded as empty-response failures ([#8480](https://github.com/can1357/oh-my-pi/issues/8480)).
-
-## [17.3.0] - 2026-08-13
-
-### Breaking Changes
-
-- Renamed `withGeminiThinkingLoopGuard` to `withThinkingLoopGuard`; the guard applies to Gemini, DeepSeek, and Grok model-id families.
-
-### Changed
-
-- Updated OpenCode Go integration to use the official usage endpoint, removing hardcoded caps, enabling real-time credential validation, and routing multi-key pools based on rolling and weekly headroom.
-- Optimized Anthropic prompt caching with rolling 5-minute breakpoints and idle refreshes to keep the prompt prefix warm.
-
-### Fixed
-
-- Fixed Ollama chat adapter to correctly forward sampling parameters like temperature and topP to the provider.
-- Fixed OpenAI agent turns ending prematurely after a web search with no visible answer, ensuring the agent continues processing the search results.
-- Fixed a resource leak where completed model streams retained provider concurrency permits longer than necessary.
-- Fixed image input support for qwen3.8-max and newer models when using DashScope compatible-mode.
-- Fixed xAI usage reporting falling back to a stale cache when a new weekly cycle starts with 0% consumed credits.
-- Fixed Together AI login validation failures by querying the authenticated models list instead of a hardcoded model.
-- Fixed credential-health probes and usage fetches failing when using reference-stored API keys (such as environment variables or commands) by ensuring secrets are correctly resolved.
-- Fixed Perplexity email-OTP login by preserving the session cookies required for verification.
-- Fixed thinking configuration for OpenAI and Daybreak models to correctly send reasoning.effort: "none" when thinking is disabled.
-- Fixed Grok runaway thinking streams bypassing the thinking-loop guard.
-
-### Removed
-
-- Removed legacy local request-cost estimation machinery and database schemas previously used for OpenCode Go estimates.
-
-## [17.2.15] - 2026-08-12
-
-### Fixed
-
-- Fixed an issue where AWS_BEDROCK_SKIP_AUTH failed to expose Amazon Bedrock models when AWS credential files were unavailable.
-- Fixed an issue where forceReasoningOff was ignored by Anthropic and Google transports, which allowed native thinking alongside a caller-supplied external scratchpad.
-
-## [17.2.14] - 2026-08-11
-
-### Added
-
-- Added `forceReasoningOff` and `disableReasoning` options to disable reasoning in OpenAI and Azure OpenAI models
-
-Older entries are archived in [packages/ai/CHANGELOG.md@c7726d9aa658](https://github.com/can1357/oh-my-pi/blob/c7726d9aa6580fe1edacb3ed20919a0091547d5f/packages/ai/CHANGELOG.md).
+Older entries are archived in [packages/ai/CHANGELOG.md@66104ab36cb7](https://github.com/can1357/oh-my-pi/blob/66104ab36cb74b8636df822f87c869bac740e996/packages/ai/CHANGELOG.md).

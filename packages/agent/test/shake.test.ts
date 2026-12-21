@@ -231,6 +231,39 @@ describe("planProgressiveShake", () => {
 		expect(plan.tokensAfter).toBeLessThanOrEqual(targetTokens);
 	});
 
+	test.each([
+		["outside", 0],
+		["inside", 1_000_000],
+	] as const)("sheds thinking %s the protect tail before touching files ranked below it", (_where, protectTokens) => {
+		const reasoning = "weighing the stale plan again ".repeat(300);
+		const thinkingTokens = tokenizer.countTokens(reasoning);
+		const entries = [
+			createAssistantMessage([
+				{ type: "thinking", thinking: reasoning },
+				{ type: "toolCall", id: "r1", name: "read", arguments: { path: "src/a.ts" } },
+			]),
+			toolResult("read", multilineOutput("a-ts"), { toolCallId: "r1" }),
+			createAssistantMessage([{ type: "toolCall", id: "r2", name: "read", arguments: { path: "src/b.ts" } }]),
+			toolResult("read", multilineOutput("b-ts"), { toolCallId: "r2" }),
+			assistantText("done"),
+		].map(messageEntry);
+		const total = entries.reduce((sum, entry) => sum + tokenizer.countMessage(entry.message), 0);
+		const targetTokens = total - Math.floor(thinkingTokens / 2);
+		const config = cfg({ protectTokens, targetTokens, thinkingSavings: () => thinkingTokens });
+		// A contextual ranker that prizes the stale reasoning above the files it led to.
+		const scores = new Map(
+			collectAllShakeRegions(entries, tokenizer, config).map(r => [
+				shakeRegionKey(r),
+				r.kind === "thinking" ? 0.99 : 0.9,
+			]),
+		);
+
+		const plan = planProgressiveShake(entries, tokenizer, config, { scores, artifactId: "art-think" });
+
+		expect(plan.items.map(item => [item.region.kind, item.level])).toEqual([["thinking", "elide"]]);
+		expect(plan.tokensAfter).toBeLessThanOrEqual(targetTokens);
+	});
+
 	test("uses Stage 2 structural compaction before Stage 3 elision and preserves high-ranked regions verbatim", () => {
 		const r1 = toolResult("bash", multilineOutput("turn1", 90, "ERROR: connection refused on port 5432"));
 		const r2 = toolResult("bash", multilineOutput("turn2", 90, "export function keepMeRelevant(): void"));

@@ -218,6 +218,21 @@ describe("cursor", () => {
 		expect(vt.term.cursor.visible).toBe(false);
 	});
 
+	it("writes nothing for an unchanged fullscreen frame but still moves and restores the cursor", () => {
+		const vt = new Vt({ rows: 4 });
+		const frame = { viewport: [], fullscreen: ["text", "> abc"], cursor: { row: 1, col: 5 } };
+		vt.present(frame);
+		const settled = vt.writes.length;
+		vt.present(frame);
+		expect(vt.since(settled)).toBe("");
+
+		const moved = { ...frame, cursor: { row: 1, col: 3 } };
+		vt.present(moved);
+		expect(vt.term.cursor).toMatchObject({ x: 3, y: 1, visible: true });
+		vt.present({ ...moved, fullscreen: ["changed", "> abc"] });
+		expect(vt.term.cursor).toMatchObject({ x: 3, y: 1, visible: true });
+	});
+
 	it("keeps a resting cursor visible through synchronized frames", () => {
 		const vt = new Vt({ rows: 4 });
 		const mark = vt.writes.length;

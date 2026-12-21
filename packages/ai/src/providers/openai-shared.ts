@@ -1,4 +1,5 @@
 import { toClinePassWireModelId } from "@oh-my-pi/pi-catalog/cline-pass-model-id";
+import { providerEntry } from "@oh-my-pi/pi-catalog/compat/providers";
 import type { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { toFirepassWireModelId, toFireworksWireModelId } from "@oh-my-pi/pi-catalog/fireworks-model-id";
 import { minimumSupportedEffort } from "@oh-my-pi/pi-catalog/model-thinking";
@@ -515,18 +516,11 @@ export function applyOpenAIResponsesServiceTierCost(
 
 /**
  * Reconcile token-price estimates with a gateway's authoritative account charge.
- * BYOK turns (`is_byok: true`) price from the provider spend in
- * `cost_details.upstream_inference_cost` plus whatever credits charge
- * OpenRouter reports in `cost` (its BYOK fee is plan-dependent and can be $0),
- * so both are covered.
+ * Only credit-based reports exclude the upstream spend on BYOK turns.
  */
 export function applyProviderReportedCost(model: Pick<Model, "provider">, usage: Usage, rawUsage: unknown): void {
-	if (
-		(model.provider !== "openrouter" && model.provider !== "cline-pass") ||
-		typeof rawUsage !== "object" ||
-		rawUsage === null
-	)
-		return;
+	const mode = providerEntry(model.provider)?.reportedCost;
+	if (!mode || typeof rawUsage !== "object" || rawUsage === null) return;
 	let reportedCost = Reflect.get(rawUsage, "cost");
 	// BYOK turns run on the account's own provider key: `cost` carries only the
 	// credits charge OpenRouter bills the turn (its BYOK fee, plan-dependent and
@@ -534,7 +528,7 @@ export function applyProviderReportedCost(model: Pick<Model, "provider">, usage:
 	// carries the provider spend. Both are real charges, so add them (verified
 	// live 2026-10-02: openrouter/openai/gpt-6.1-sol returned `cost: 0,
 	// is_byok: true, cost_details.upstream_inference_cost: 6.6e-05`).
-	if (Reflect.get(rawUsage, "is_byok") === true) {
+	if (mode === "credits" && Reflect.get(rawUsage, "is_byok") === true) {
 		const details = Reflect.get(rawUsage, "cost_details");
 		const upstreamCost =
 			typeof details === "object" && details !== null ? Reflect.get(details, "upstream_inference_cost") : undefined;
@@ -679,16 +673,23 @@ export function markOpenAIPromptCacheBoundaries<T>(
 	}
 }
 
-/** A copy of `blocks` whose last `cacheable` block carries an explicit breakpoint; undefined when none qualifies. */
+/** An explicit prompt-cache breakpoint; a `ttl` (Responses only) sets the lifetime of the prefix it closes. */
+export interface OpenAIPromptCacheBreakpoint {
+	mode: "explicit";
+	ttl?: "30m" | "12h";
+}
+
+/** A copy of `blocks` whose last `cacheable` block carries `breakpoint`; undefined when none qualifies. */
 export function withOpenAIPromptCacheBreakpoint<T extends object>(
 	blocks: readonly T[],
 	cacheable: (block: T) => boolean,
+	breakpoint: OpenAIPromptCacheBreakpoint = { mode: "explicit" },
 ): T[] | undefined {
 	for (let i = blocks.length - 1; i >= 0; i--) {
 		const block = blocks[i]!;
 		if (!cacheable(block)) continue;
 		const marked = blocks.slice();
-		marked[i] = { ...block, prompt_cache_breakpoint: { mode: "explicit" } };
+		marked[i] = { ...block, prompt_cache_breakpoint: breakpoint };
 		return marked;
 	}
 	return undefined;
@@ -698,6 +699,20 @@ export function withOpenAIPromptCacheBreakpoint<T extends object>(
 export function getOpenAIPromptCacheKey(options: OpenAICacheOptions | undefined): string | undefined {
 	if (resolveCacheRetention(options?.cacheRetention) === "none") return undefined;
 	return normalizeOpenAIPromptCacheKey(options?.promptCacheKey ?? options?.sessionId);
+}
+
+/**
+ * The `prompt_cache_key` a Responses or Chat Completions request sends. GPT-5.6+
+ * official endpoints route prompt caches without a key and read one only as a
+ * cache-accounting partition. The keys callers pass are session identities, so
+ * those requests send none: sessions, subagents, forks and side requests then
+ * read the system prompt and tools head they share.
+ */
+export function getOpenAIRequestPromptCacheKey(
+	model: Model<"openai-responses" | "openai-completions">,
+	options: OpenAICacheOptions | undefined,
+): string | undefined {
+	return model.compat.supportsPromptCacheBreakpoints ? undefined : getOpenAIPromptCacheKey(options);
 }
 
 export function getOpenAIResponsesRoutingSessionId(

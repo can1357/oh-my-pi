@@ -1417,7 +1417,7 @@ describe("BtwController inject", () => {
 		expect(session.prompt).not.toHaveBeenCalled();
 	});
 
-	it("with btw.inject off or as a collab guest (turns run on the host), neither asks for a block nor sends one", async () => {
+	it("with btw.inject off or as a collab guest (/btw refused: turns run on the host), neither asks for a block nor sends one", async () => {
 		const off = await steer({ inject: false });
 		const guest = injectSession(steeringTurn());
 		const guestCtx = Object.assign(makeCtx(guest, { "btw.inject": true }), { collabGuest: {} });
@@ -1425,16 +1425,12 @@ describe("BtwController inject", () => {
 		await guestController.start(question);
 		await drain();
 
-		for (const { turn, controller, session, ctx } of [
+		expect(off.turn.mock.calls[0]?.[0].promptText).not.toContain("<inject>");
+		expect(guest.runEphemeralTurn).not.toHaveBeenCalled();
+		for (const { controller, session, ctx } of [
 			off,
-			{
-				turn: guest.runEphemeralTurn as unknown as Turn,
-				controller: guestController,
-				session: guest,
-				ctx: guestCtx,
-			},
+			{ controller: guestController, session: guest, ctx: guestCtx },
 		]) {
-			expect(turn.mock.calls[0]?.[0].promptText).not.toContain("<inject>");
 			expect(shown(ctx)).not.toContain(BTW_INJECT_LABEL);
 			expect(controller.handleInject()).toBe(false);
 			expect(session.prompt).not.toHaveBeenCalled();

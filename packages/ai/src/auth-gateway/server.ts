@@ -528,7 +528,7 @@ async function handleFormatEndpoint(
 	let parsed: ParsedFormatRequest;
 	try {
 		parsed = route.module.parseRequest(body, req.headers);
-		if (route.module === openaiChat) openaiChat.adoptReplayedGeminiSignatures(parsed.context, model);
+		if (route.module === openaiChat) openaiChat.adoptReplayedOpaqueReasoning(parsed.context, model);
 	} catch (error) {
 		if (controller.signal.aborted) return clientClosedResponse(route);
 		const message = error instanceof Error ? error.message : String(error);
@@ -901,8 +901,19 @@ const LOGGABLE_PATHS: Record<string, true> = {
 	"/v1/pi/models": true,
 };
 
-/** Upgrade headers a tunnel socket's virtual requests carry, as the caller's HTTP requests would. */
-const TUNNEL_CALLER_HEADERS = ["authorization", "x-api-key", "user-agent", "x-stencil-client"];
+/**
+ * Upgrade headers a tunnel socket's virtual requests carry, as the caller's HTTP requests would;
+ * `x-omp-*` keeps a pi-native client's usage attribution (`resolveClientIdentity` in `http.ts`).
+ */
+const TUNNEL_CALLER_HEADERS = [
+	"authorization",
+	"x-api-key",
+	"user-agent",
+	"x-stencil-client",
+	"x-omp-install-id",
+	"x-omp-hostname",
+	"x-omp-app",
+];
 
 /** Only static routes reach logs verbatim; dynamic or unknown paths may carry caller-supplied secrets. */
 function loggablePath(pathname: string): string {
