@@ -18,6 +18,7 @@ import { isMainThread } from "node:worker_threads";
 import { expandWindowsLongPath } from "@oh-my-pi/pi-natives/path";
 import packageJson from "../package.json" with { type: "json" };
 import { isEnoent, isEnotdir } from "./fs-error";
+import { isPidAlive } from "./pid";
 import { isBunTestRunner, isBunTestRuntime } from "./test-runtime";
 
 /** App name (e.g. "omp") */
@@ -888,7 +889,31 @@ export function captureDeveloperPluginStateRoots(): void {
 }
 captureDeveloperPluginStateRoots();
 
+const TEST_PLUGIN_STATE_DIR_PREFIX = "omp-test-plugins-";
 let testPluginStateRoot: string | undefined;
+
+/**
+ * Removes the plugin state directories of `bun test` processes that have stopped, which their
+ * names (`omp-test-plugins-<pid>-<uuid>`) tell. A `bun test` process emits no `exit`, also after
+ * a timeout, so it cannot remove its own directory; the next test process that makes one does.
+ * A directory it cannot remove (another user's) stays.
+ */
+function removeStoppedTestPluginStateDirs(tmpDir: string): void {
+	let entries: string[];
+	try {
+		entries = fs.readdirSync(tmpDir);
+	} catch {
+		return;
+	}
+	for (const entry of entries) {
+		if (!entry.startsWith(TEST_PLUGIN_STATE_DIR_PREFIX)) continue;
+		const pid = Number.parseInt(entry.slice(TEST_PLUGIN_STATE_DIR_PREFIX.length), 10);
+		if (!Number.isSafeInteger(pid) || pid <= 0 || pid === process.pid || isPidAlive(pid)) continue;
+		try {
+			fs.rmSync(path.join(tmpDir, entry), { recursive: true, force: true });
+		} catch {}
+	}
+}
 
 /**
  * Whether a plugin path names the developer's plugin state (`subpath` of a root): it lies inside
@@ -917,16 +942,19 @@ function isDeveloperPluginState(resolved: string, subpath: string): boolean {
  * ({@link isBunTestRunner}), a plugin path that names the developer's state
  * ({@link isDeveloperPluginState}) becomes `subpath` in a directory of the process's own under
  * the OS temp dir. Nothing creates that directory unless something writes plugin state there
- * unmocked; the process removes it on `exit`, which a `bun test` process itself does not emit.
+ * unmocked; a later test process removes it once this one has stopped
+ * ({@link removeStoppedTestPluginStateDirs}).
  * Paths under a home or XDG directory the test made itself are left as they are, and so are a
  * spawned child's: a test that marks a child with `PI_TEST_RUNTIME` chooses that child's HOME.
  */
 function testPluginStatePath(resolved: string, subpath: string): string {
 	if (!isBunTestRunner() || !isDeveloperPluginState(resolved, subpath)) return resolved;
 	if (testPluginStateRoot === undefined) {
-		const root = path.join(os.tmpdir(), `omp-test-plugins-${process.pid}-${crypto.randomUUID()}`);
-		process.once("exit", () => fs.rmSync(root, { recursive: true, force: true }));
-		testPluginStateRoot = root;
+		removeStoppedTestPluginStateDirs(os.tmpdir());
+		testPluginStateRoot = path.join(
+			os.tmpdir(),
+			`${TEST_PLUGIN_STATE_DIR_PREFIX}${process.pid}-${crypto.randomUUID()}`,
+		);
 	}
 	return path.join(testPluginStateRoot, subpath);
 }

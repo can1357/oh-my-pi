@@ -56,9 +56,15 @@ const utilsUrl = pathToFileURL(Bun.resolveSync("@oh-my-pi/pi-utils", import.meta
 
 /**
  * Runs `source` as the test file of a `bun test` child whose HOME, the developer's home for that
- * child, is `home`, and returns the JSON the child printed after `RESULT `.
+ * child, is `home`, and returns the JSON the child printed after `RESULT `. `env` adds to the
+ * child's environment.
  */
-async function runChildTest<T>(dir: string, home: string, source: string): Promise<T> {
+async function runChildTest<T>(
+	dir: string,
+	home: string,
+	source: string,
+	env: Record<string, string> = {},
+): Promise<T> {
 	fs.writeFileSync(path.join(dir, "child.test.ts"), source);
 	const child = Bun.spawn([process.execPath, "test", "./child.test.ts"], {
 		cwd: dir,
@@ -70,6 +76,7 @@ async function runChildTest<T>(dir: string, home: string, source: string): Promi
 			PI_CONFIG_DIR: undefined,
 			PI_CODING_AGENT_DIR: undefined,
 			PI_TEST_RUNTIME: undefined,
+			...env,
 		},
 		stdout: "pipe",
 		stderr: "pipe",
@@ -262,4 +269,33 @@ test("resolves the plugin paths", () => {
 		},
 		30_000,
 	);
+
+	// A `bun test` process emits no `exit`, also after a timeout, so the plugin state directory it
+	// made outlives it; the next test process that makes one removes those of stopped processes.
+	it("removes the plugin state directories of stopped test processes and keeps a live one's", async () => {
+		const home = path.join(scratch, "developer-home");
+		const tmp = path.join(scratch, "tmp");
+		fs.mkdirSync(path.join(home, ".omp"), { recursive: true });
+		const stopped = Bun.spawn([process.execPath, "-e", ""]);
+		await stopped.exited;
+		const stoppedDir = path.join(tmp, `omp-test-plugins-${stopped.pid}-left-behind`);
+		const liveDir = path.join(tmp, `omp-test-plugins-${process.pid}-in-use`);
+		for (const dir of [stoppedDir, liveDir]) fs.mkdirSync(path.join(dir, "plugins"), { recursive: true });
+		await runChildTest(
+			scratch,
+			home,
+			`import { test } from "bun:test";
+import { getPluginsLockfile } from ${JSON.stringify(utilsUrl)};
+
+test("resolves the plugin paths", () => {
+	console.log("RESULT " + JSON.stringify({ lockfile: getPluginsLockfile() }));
+});
+`,
+			{ TMPDIR: tmp, TMP: tmp, TEMP: tmp },
+		);
+		expect({ stopped: fs.existsSync(stoppedDir), live: fs.existsSync(liveDir) }).toEqual({
+			stopped: false,
+			live: true,
+		});
+	}, 30_000);
 });
