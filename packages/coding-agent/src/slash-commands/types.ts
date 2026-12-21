@@ -28,6 +28,8 @@ export interface BuiltinSlashCommand {
 	icon?: SlashCommandIconName;
 	/** Whether the command consumes text after the command name; the dispatcher refuses arguments otherwise. */
 	allowArgs?: boolean;
+	/** Set false when arguments are not file paths and must not fall back to file completion. */
+	allowFileArgs?: boolean;
 	/** The argument is one model selector (`/model opus:high:fast`), completed by the model mention palette. */
 	modelArgument?: boolean;
 	/** Subcommands for dropdown completion (e.g. /mcp add, /mcp list). */

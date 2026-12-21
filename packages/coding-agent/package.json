@@ -1,6 +1,6 @@
 {
 	"name": "@oh-my-pi/pi-coding-agent",
-	"version": "19.8.6",
+	"version": "19.8.7",
 	"description": "Coding agent CLI with read, bash, edit, write tools and session management",
 	"keywords": [
 		"agent",
@@ -223,6 +223,14 @@
 		"./export/html/*": {
 			"types": "./src/export/html/*.ts",
 			"import": "./src/export/html/*.ts"
+		},
+		"./goals": {
+			"types": "./src/goals/index.ts",
+			"import": "./src/goals/index.ts"
+		},
+		"./goals/*": {
+			"types": "./src/goals/*.ts",
+			"import": "./src/goals/*.ts"
 		},
 		"./extensibility/*": {
 			"types": "./src/extensibility/*.ts",
