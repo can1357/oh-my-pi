@@ -553,7 +553,7 @@ function streamUnguarded<TApi extends Api>(
 	// Cursor's tool calls and results travel through exec handlers, outside the request: there
 	// is no wire copy to defuse or reply to restore.
 	if (model.api === "cursor-agent") return streamWire(model, context, options);
-	return withDefusedToolMarkup(model, context, wire => streamWire(model, wire, options));
+	return withDefusedToolMarkup(model, context, wire => streamWire(model, wire, options), options?.textToolCalls);
 }
 
 /** {@link streamUnguarded} once the request is in its wire form: markup defused, headers resolved. */
@@ -1136,7 +1136,12 @@ function streamSimpleDispatch<TApi extends Api>(
 	// Cursor's tool calls and results travel outside the request (see `streamUnguarded`).
 	if (model.api === "cursor-agent") return streamSimpleRoute(model, context, requestOptions);
 	// Some routes below heal reasoning without passing through `streamUnguarded`.
-	return withDefusedToolMarkup(model, context, wire => streamSimpleRoute(model, wire, requestOptions));
+	return withDefusedToolMarkup(
+		model,
+		context,
+		wire => streamSimpleRoute(model, wire, requestOptions),
+		requestOptions.textToolCalls,
+	);
 }
 
 function streamSimpleRoute<TApi extends Api>(

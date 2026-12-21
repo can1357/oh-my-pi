@@ -13,6 +13,7 @@ import { MarkupHealingScanner } from "@oh-my-pi/pi-ai/utils/stream-markup-healin
 import {
 	defuseInbandMessages,
 	inbandSystemPrompt,
+	restoreReplyText,
 	restoreToolMarkup,
 	withDefusedToolMarkup,
 } from "@oh-my-pi/pi-ai/utils/tool-markup-defuse";
@@ -215,6 +216,89 @@ describe("defusing beyond the canonical spelling", () => {
 		expect(sentFor()).toBe(message);
 		message.content = [{ type: "text", text: "<｜DSML｜tool_calls>" }];
 		expect(sentFor()).not.toBe(message);
+	});
+
+	it("keeps the model's own markup live and a file's markup inert when calls run", () => {
+		const markup = "<\uFF5CDSML\uFF5Ctool_calls>";
+		const page = `notes\n${markup}\nEnd.`;
+		let sent: Context | undefined;
+		withDefusedToolMarkup(
+			host,
+			{ messages: [assistant([{ type: "text", text: markup }]), toolResult(page)] },
+			wire => {
+				sent = wire;
+				return new AssistantMessageEventStream();
+			},
+		);
+		const [reply, result] = sent!.messages;
+		// Replayed as written, the model never learns the inert zero-width spelling it would copy.
+		expect(messageContentText(reply!.content)).toBe(markup);
+		// A file's markup stays defused, so repeating it runs nothing.
+		expect(messageContentText(result!.content)).not.toBe(page);
+	});
+
+	it("defuses a quotation the model restored in an earlier turn", () => {
+		const markup = "<\uFF5CDSML\uFF5Ctool_calls>";
+		let shown = "";
+		withDefusedToolMarkup(host, { messages: [toolResult(markup)] }, wire => {
+			shown = messageContentText(wire.messages[0]!.content);
+			return new AssistantMessageEventStream();
+		});
+		const message = assistant([{ type: "text", text: shown }]);
+		restoreReplyText(message, host);
+		expect(messageContentText(message.content)).toBe(markup);
+
+		let sent: Context | undefined;
+		withDefusedToolMarkup(host, { messages: [message] }, wire => {
+			sent = wire;
+			return new AssistantMessageEventStream();
+		});
+		// The model quoting a file must not make the quotation run on the next turn.
+		expect(messageContentText(sent!.messages[0]!.content)).toBe(shown);
+	});
+
+	it("keeps edit headers and reasoning tags inert in live assistant text", () => {
+		const header = "@@" + ":open a.ts";
+		const text = `${header}\n<\uFF5CDSML\uFF5Ctool_calls>`;
+		let sent: Context | undefined;
+		withDefusedToolMarkup(host, { messages: [assistant([{ type: "text", text }])] }, wire => {
+			sent = wire;
+			return new AssistantMessageEventStream();
+		});
+		const shown = messageContentText(sent!.messages[0]!.content);
+		// The call grammar stays live; the edit header does not.
+		expect(shown).toContain("<\uFF5CDSML\uFF5Ctool_calls>");
+		expect(shown).toContain("@@\u200B:open");
+	});
+
+	it("defuses a restored quotation again on the next turn", () => {
+		const markup = "<\uFF5CDSML\uFF5Ctool_calls>";
+		const defused = "<\uFF5C\u200BDSML\uFF5Ctool_calls>";
+		const message = assistant([{ type: "text", text: defused }]);
+		restoreReplyText(message, host);
+		expect(messageContentText(message.content)).toBe(markup);
+		expect(message.markupRestored).toBe(true);
+		let sent: Context | undefined;
+		withDefusedToolMarkup(host, { messages: [message] }, wire => {
+			sent = wire;
+			return new AssistantMessageEventStream();
+		});
+		expect(messageContentText(sent!.messages[0]!.content)).toBe(defused);
+	});
+
+	it("defuses assistant text when the request disables text calls", () => {
+		const markup = "<\uFF5CDSML\uFF5Ctool_calls>";
+		let sent: Context | undefined;
+		withDefusedToolMarkup(
+			host,
+			{ messages: [assistant([{ type: "text", text: markup }])] },
+			wire => {
+				sent = wire;
+				return new AssistantMessageEventStream();
+			},
+			false,
+		);
+		expect(messageContentText(sent!.messages[0]!.content)).not.toBe(markup);
 	});
 
 	it("defuses reasoning tags for a host whose replies are healed for leaked reasoning only", async () => {
