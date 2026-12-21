@@ -313,7 +313,7 @@ describe("AgentSession checkpoint rewind branch context", () => {
 		const report = "findings: transient reminder";
 		const proceed = Promise.withResolvers<void>();
 		const { session, mock } = await createHarness(cycle(report));
-		// Queued steering reaches the transcript only once its request is accepted (the provider's first event), so the
+		// Queued steering reaches the transcript only once its request is accepted (its stream's `start` event), so the
 		// rewind request pauses after its stream starts.
 		session.agent.streamFn = (model, context, options) => {
 			const source = mock.stream(model, context, options);

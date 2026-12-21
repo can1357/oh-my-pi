@@ -2,7 +2,8 @@
  * Contract: a person's rewind ({@link AgentSession.withRewind}: the abort, the choices the rewind still asks for, the
  * tree navigation) delivers a background job's result that waited through it once, after the move, onto the history the
  * move landed on. The interrupt's auto-resume suppression outlasts the move, so the result is recorded there without a
- * turn, and the person's next prompt carries it as history. An abort or a tree navigation outside a rewind is unchanged.
+ * turn, and the person's next prompt carries it as history. An abort outside a rewind is unchanged; a tree navigation
+ * outside one keeps the interrupt's suppression as well.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import { scheduler } from "node:timers/promises";
@@ -270,19 +271,28 @@ describe("outside a person's rewind", () => {
 		});
 	});
 
-	// A tree navigation an extension or an RPC client asks for after an interrupt clears the suppression, as before.
-	it("a tree navigation after an interrupt leaves a later result a turn of its own", async () => {
+	// Failure mode: a tree navigation an extension or an RPC client asks for after an interrupt clears the suppression, so
+	// a later result starts a model turn by itself instead of waiting for the person's next prompt.
+	it("a tree navigation after an interrupt records a later result without a turn, and the next prompt carries it", async () => {
 		const h = await streamingRun();
 		await h.session.abort({ reason: USER_INTERRUPT_LABEL });
 		await h.running;
+		const leafBefore = h.session.sessionManager.getLeafId();
 		await navigate(h, EARLIER_REPLY);
+		const leafAfter = h.session.sessionManager.getLeafId();
+		expect({ moved: leafAfter !== leafBefore, leaf: leafAfter }).toEqual({
+			moved: true,
+			leaf: entryHolding(h, EARLIER_REPLY),
+		});
 		const before = h.provider.requests.length;
 		h.session.yieldQueue.enqueue(JOB_KIND, JOB_RESULT);
 		await h.session.waitForIdle();
 
 		expect({ saved: delivery(h).saved, sent: sentSince(h, before) }).toEqual({
-			saved: [EARLIER, EARLIER_REPLY, JOB_RESULT, JOB_REPLY],
-			sent: [[EARLIER, EARLIER_REPLY, JOB_RESULT]],
+			saved: [EARLIER, EARLIER_REPLY, JOB_RESULT],
+			sent: [],
 		});
+		await explicit(h, NEXT);
+		expect(sentSince(h, before)).toEqual([[EARLIER, EARLIER_REPLY, JOB_RESULT, NEXT]]);
 	});
 });

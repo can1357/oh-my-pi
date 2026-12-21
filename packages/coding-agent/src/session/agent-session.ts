@@ -2036,8 +2036,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#queuedMessageHoldEpoch = 0;
 	#queuedMessageDrainHold: QueuedMessageCohort | undefined;
 	#queueDrainPauseDepth = 0;
-	/** Moves running inside {@link withRewind}: a person's rewind keeps the interrupt's auto-resume suppression. */
-	#rewindMoves = 0;
 	#projectMoveInput?: PromiseWithResolvers<void>;
 	#projectMoveWake?: () => void;
 	#projectMoveScope?: { check(): void; adopt(paths: readonly ProjectPathMove[]): void };
@@ -7056,8 +7054,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#replyPendingFor = undefined;
 			this.#replySettled = true;
 		}
-		// A model call the run captured but never sent leaves its head as it was.
+		// A model call the run captured but never sent leaves its head and fold as they were.
 		this.#tools.clearHeadInFlight();
+		this.#inFlightFold = undefined;
 	}
 
 	/**
@@ -7073,11 +7072,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 		// Held input released for a request of this run that never carried it goes back to its hold.
 		if (event.type === "agent_end") {
-			this.#holdCarryAgain();
-			this.#withholdRefusedPromptInput(event.messages);
-			this.#withholdStoppedRunInput(event.messages);
-			for (const [message, notice] of this.#pendingNotices) if (notice.run) this.#settlePendingNotice(message);
-			this.#settleRunState();
+			try {
+				this.#holdCarryAgain();
+				this.#withholdRefusedPromptInput(event.messages);
+				this.#withholdStoppedRunInput(event.messages);
+				for (const [message, notice] of this.#pendingNotices) if (notice.run) this.#settlePendingNotice(message);
+			} finally {
+				this.#settleRunState();
+			}
 		}
 		// A fresh run supersedes the previously settled (and pruned) refusal
 		// turn: state-based lookups take over again.
@@ -7226,10 +7228,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// The reply (or its error) settled: the branch's observation of it decides warmth from here.
 			this.#replyPendingFor = undefined;
 			this.#replySettled = true;
-		}
-		if (event.type === "agent_end") {
-			// A model call the run captured but never sent leaves its fold as it was.
-			this.#inFlightFold = undefined;
 		}
 		if (event.type === "turn_start") {
 			this.#advisors.onPrimaryTurnStart();
@@ -9691,6 +9689,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// The loop the disconnect cut off ended unseen: its run's state ends here, before a later run's end reads it. The
 		// abort that cut it off already put back what its request took from the hold ({@link #abortDisconnected}).
 		this.#settleRunState();
+		// A run's end maintenance reads these after its state settles, so they are not in #settleRunState.
+		this.#lastAssistantMessage = undefined;
+		this.#lastSuccessfulYieldToolCallId = undefined;
 		this.#unsubscribeAgent = this.agent.subscribe(this.#handleAgentEvent);
 		this.#unsubscribeQueueChange = this.agent.onQueueChange(() => this.#handleAgentQueueChange());
 		this.#wakeQueueDrainWaiters();
@@ -17810,18 +17811,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * A person's rewind (Esc Esc, `/tree`, a turn's Edit and Retry): stops the work of the conversation it leaves when
 	 * `abort` is set, then runs `move` (the choices the rewind still asks for and the tree navigation), with queue drains
 	 * held from the abort to the end of the move. A background delivery that waits meanwhile goes once, after the move,
-	 * to the history the move landed on, and the interrupt's auto-resume suppression outlasts the move.
+	 * to the history the move landed on.
 	 */
 	async withRewind<T>(abort: boolean, move: () => Promise<T>): Promise<T> {
 		let moved!: T;
 		await this.withQueueDrainPaused(async () => {
 			if (abort) await this.abortForRewind();
-			this.#rewindMoves++;
-			try {
-				moved = await move();
-			} finally {
-				this.#rewindMoves--;
-			}
+			moved = await move();
 		});
 		return moved;
 	}
@@ -21313,7 +21309,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * Navigate to a different node in the session tree, in the same session file (unlike
 	 * {@link branch} and {@link fork}, which move onto a new one); the path the leaf leaves
 	 * stays in the file as a branch. The one move behind every interactive rewind: Esc Esc,
-	 * `/branch` (`/rewind`), `/tree`, and a turn's Edit and Retry.
+	 * `/branch` (`/rewind`), `/tree`, and a turn's Edit and Retry. A tree navigation keeps an existing interrupt
+	 * suppression.
 	 *
 	 * A user request (prompt, user-invoked skill/collab prompt) rewinds past itself: the leaf
 	 * moves to its parent and its draft comes back as `editorText`/`editorImages`. Any other
@@ -21669,7 +21666,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.replaceMessagesFromSessionContext(displayContext.messages);
 		this.#restartHeads();
 		this.#rehydrateCheckpointRewindState();
-		const keepInterrupt = this.#rewindMoves > 0 && this.#advisors.autoResumeSuppressed;
+		const keepInterrupt = this.#advisors.autoResumeSuppressed;
 		this.#advisors.resetSessionState({ preserveCost: true });
 		if (keepInterrupt) this.#advisors.autoResumeSuppressed = true;
 		this.#todo.syncFromBranch();
