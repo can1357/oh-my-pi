@@ -929,23 +929,46 @@ function removeStoppedTestPluginStateDirs(tmpDir: string): void {
 }
 
 /**
+ * The developer's own `subpath` (plugins directory, marketplaces registry) under each root and
+ * under each profile of a root (`<root>/profiles/<name>`), whichever profile is active. Any of
+ * them may be a link into a dotfiles checkout.
+ */
+function developerPluginStatePaths(subpath: string): string[] {
+	const paths: string[] = [];
+	for (const root of DEVELOPER_PLUGIN_STATE_ROOTS) {
+		paths.push(path.join(root, subpath));
+		let profiles: string[] = [];
+		try {
+			profiles = fs.readdirSync(path.join(root, "profiles"));
+		} catch {}
+		for (const profile of profiles) paths.push(path.join(root, "profiles", profile, subpath));
+	}
+	return paths;
+}
+
+/**
  * Whether a plugin path names the developer's plugin state (`subpath` of a root): it lies inside
  * one of {@link DEVELOPER_PLUGIN_STATE_ROOTS} as spelled, or under another spelling its
  * directory does (`getPluginsDir(home)` with a symlink to the home), or the path itself resolves
- * into a root (a temp home whose `plugins` links to any profile's) or into the developer's
- * `subpath` (one that links to `~/.omp/plugins` where that links into a dotfiles checkout). The
- * spelled check comes first because `~/.omp/plugins` may be a symlink out of the config root
- * (into a dotfiles checkout) that is still the developer's.
+ * into a root (a temp home whose `plugins` links to any profile's) or into one of the
+ * developer's own `subpath`s ({@link developerPluginStatePaths}: one that links to a plugins
+ * directory which itself links into a dotfiles checkout). The spelled check comes first because
+ * `~/.omp/plugins` may be a symlink out of the config root that is still the developer's.
  */
 function isDeveloperPluginState(resolved: string, subpath: string): boolean {
 	if (DEVELOPER_PLUGIN_STATE_ROOTS.some(root => pathIsWithinLexical(root, resolved))) return true;
 	const realDir = comparablePath(path.dirname(resolved), { throughMissing: true });
 	const realPath = comparablePath(resolved, { throughMissing: true });
-	return DEVELOPER_PLUGIN_STATE_ROOTS.some(root => {
+	const inRoot = DEVELOPER_PLUGIN_STATE_ROOTS.some(root => {
 		const realRoot = comparablePath(root, { throughMissing: true });
-		if (pathIsWithinLexical(realRoot, realDir) || pathIsWithinLexical(realRoot, realPath)) return true;
-		return pathIsWithinLexical(comparablePath(path.join(root, subpath), { throughMissing: true }), realPath);
+		return pathIsWithinLexical(realRoot, realDir) || pathIsWithinLexical(realRoot, realPath);
 	});
+	return (
+		inRoot ||
+		developerPluginStatePaths(subpath).some(developerPath =>
+			pathIsWithinLexical(comparablePath(developerPath, { throughMissing: true }), realPath),
+		)
+	);
 }
 
 /**

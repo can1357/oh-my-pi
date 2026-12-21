@@ -271,18 +271,27 @@ test("resolves the plugin paths", () => {
 	);
 
 	// A profile's plugins directory is the developer's too, whether the profile is active when
-	// pi-utils loads or is chosen later (or never), so a temp home whose plugins directory links to
-	// one names the developer's files.
+	// pi-utils loads or is chosen later (or never), and also where it links into a dotfiles
+	// checkout, so a temp home whose plugins directory links to one names the developer's files.
 	it.each([
-		["the active profile's", { OMP_PROFILE: "work" }],
-		["a profile that is not active", {}],
+		["the active profile's", { OMP_PROFILE: "work" }, false],
+		["a profile that is not active", {}, false],
+		["the active profile's, a link into a dotfiles checkout", { OMP_PROFILE: "work" }, true],
+		["a profile that is not active, a link into a dotfiles checkout", {}, true],
 	] as const)(
 		"resolves a temp home whose plugins directory links to %s to the isolated paths",
-		async (_label, profileEnv) => {
+		async (_label, profileEnv, inDotfiles) => {
 			const home = path.join(scratch, "developer-home");
 			const profilePlugins = path.join(home, ".omp", "profiles", "work", "plugins");
 			const tempHome = path.join(scratch, "temp-home");
-			fs.mkdirSync(profilePlugins, { recursive: true });
+			if (inDotfiles) {
+				const dotfilesPlugins = path.join(scratch, "dotfiles", "plugins");
+				fs.mkdirSync(dotfilesPlugins, { recursive: true });
+				fs.mkdirSync(path.dirname(profilePlugins), { recursive: true });
+				fs.symlinkSync(dotfilesPlugins, profilePlugins, "junction");
+			} else {
+				fs.mkdirSync(profilePlugins, { recursive: true });
+			}
 			fs.mkdirSync(path.join(tempHome, ".omp"), { recursive: true });
 			fs.symlinkSync(profilePlugins, path.join(tempHome, ".omp", "plugins"), "junction");
 			const result = await runChildTest<{ linked: string; isolated: string }>(
