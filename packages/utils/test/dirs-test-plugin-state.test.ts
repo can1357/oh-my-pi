@@ -316,6 +316,44 @@ test("resolves the plugin paths", () => {
 		30_000,
 	);
 
+	// A profiles directory the developer can pass through but not list hides which profiles it
+	// holds, so the check cannot rule out that a resolved path is one of their plugins directories.
+	// Permissions do not stop root from listing, and Windows has no such mode.
+	it.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
+		"resolves a temp home linked through a profile in a profiles directory the developer cannot list to the isolated paths",
+		async () => {
+			const home = path.join(scratch, "developer-home");
+			const profiles = path.join(home, ".omp", "profiles");
+			const profilePlugins = path.join(profiles, "work", "plugins");
+			const dotfilesPlugins = path.join(scratch, "dotfiles", "plugins");
+			const tempHome = path.join(scratch, "temp-home");
+			fs.mkdirSync(dotfilesPlugins, { recursive: true });
+			fs.mkdirSync(path.dirname(profilePlugins), { recursive: true });
+			fs.symlinkSync(dotfilesPlugins, profilePlugins, "junction");
+			fs.mkdirSync(path.join(tempHome, ".omp"), { recursive: true });
+			fs.symlinkSync(profilePlugins, path.join(tempHome, ".omp", "plugins"), "junction");
+			fs.chmodSync(profiles, 0o100);
+			try {
+				const result = await runChildTest<{ linked: string; isolated: string }>(
+					scratch,
+					home,
+					`import { test } from "bun:test";
+import { getPluginsLockfile } from ${JSON.stringify(utilsUrl)};
+
+test("resolves the plugin paths", () => {
+	const linked = getPluginsLockfile(${JSON.stringify(tempHome)});
+	console.log("RESULT " + JSON.stringify({ linked, isolated: getPluginsLockfile() }));
+});
+`,
+				);
+				expect(result.linked).toBe(result.isolated);
+			} finally {
+				fs.chmodSync(profiles, 0o700);
+			}
+		},
+		30_000,
+	);
+
 	// A `bun test` process emits no `exit`, also after a timeout, so the plugin state directory it
 	// made outlives it; the next test process that makes one removes those of stopped processes.
 	// The OS temp dir is shared, so only a directory of the exact generated name goes: not another

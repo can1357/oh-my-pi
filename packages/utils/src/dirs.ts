@@ -931,16 +931,20 @@ function removeStoppedTestPluginStateDirs(tmpDir: string): void {
 /**
  * The developer's own `subpath` (plugins directory, marketplaces registry) under each root and
  * under each profile of a root (`<root>/profiles/<name>`), whichever profile is active. Any of
- * them may be a link into a dotfiles checkout.
+ * them may be a link into a dotfiles checkout. Undefined when a root's profiles cannot be
+ * determined: listing `<root>/profiles` fails with anything but a missing directory.
  */
-function developerPluginStatePaths(subpath: string): string[] {
+function developerPluginStatePaths(subpath: string): string[] | undefined {
 	const paths: string[] = [];
 	for (const root of DEVELOPER_PLUGIN_STATE_ROOTS) {
 		paths.push(path.join(root, subpath));
-		let profiles: string[] = [];
+		let profiles: string[];
 		try {
 			profiles = fs.readdirSync(path.join(root, "profiles"));
-		} catch {}
+		} catch (error) {
+			if (isEnoent(error) || isEnotdir(error)) continue;
+			return undefined;
+		}
 		for (const profile of profiles) paths.push(path.join(root, "profiles", profile, subpath));
 	}
 	return paths;
@@ -953,7 +957,8 @@ function developerPluginStatePaths(subpath: string): string[] {
  * into a root (a temp home whose `plugins` links to any profile's) or into one of the
  * developer's own `subpath`s ({@link developerPluginStatePaths}: one that links to a plugins
  * directory which itself links into a dotfiles checkout). The spelled check comes first because
- * `~/.omp/plugins` may be a symlink out of the config root that is still the developer's.
+ * `~/.omp/plugins` may be a symlink out of the config root that is still the developer's. When
+ * the developer's profiles cannot be listed, a path outside the roots counts as theirs too.
  */
 function isDeveloperPluginState(resolved: string, subpath: string): boolean {
 	if (DEVELOPER_PLUGIN_STATE_ROOTS.some(root => pathIsWithinLexical(root, resolved))) return true;
@@ -963,9 +968,11 @@ function isDeveloperPluginState(resolved: string, subpath: string): boolean {
 		const realRoot = comparablePath(root, { throughMissing: true });
 		return pathIsWithinLexical(realRoot, realDir) || pathIsWithinLexical(realRoot, realPath);
 	});
+	if (inRoot) return true;
+	const developerPaths = developerPluginStatePaths(subpath);
 	return (
-		inRoot ||
-		developerPluginStatePaths(subpath).some(developerPath =>
+		developerPaths === undefined ||
+		developerPaths.some(developerPath =>
 			pathIsWithinLexical(comparablePath(developerPath, { throughMissing: true }), realPath),
 		)
 	);
@@ -981,7 +988,8 @@ function isDeveloperPluginState(resolved: string, subpath: string): boolean {
  * the OS temp dir. Nothing creates that directory unless something writes plugin state there
  * unmocked; a later test process removes it once this one has stopped
  * ({@link removeStoppedTestPluginStateDirs}).
- * Paths under a home or XDG directory the test made itself are left as they are, and so are a
+ * Paths under a home or XDG directory the test made itself are left as they are, unless the
+ * developer's profiles cannot be determined ({@link developerPluginStatePaths}), and so are a
  * spawned child's: a test that marks a child with `PI_TEST_RUNTIME` chooses that child's HOME.
  */
 function testPluginStatePath(resolved: string, subpath: string): string {
