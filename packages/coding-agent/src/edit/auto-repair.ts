@@ -418,6 +418,7 @@ export async function attemptEditAutoRepair(options: {
 						maxTokens: COMPLETION_MAX_TOKENS,
 						disableReasoning: true,
 						signal,
+						oneOff: true,
 					},
 				);
 				session.costGate?.record(attempt.usage.cost.total);

@@ -268,6 +268,32 @@ it("sends Tern the toolbar and sidebar as buttons whose clicks stage and close",
 	expect(ui.shell.overlays.open()).toBe(false);
 });
 
+it("keeps typing in the Git commit summary after a click into the field", async () => {
+	ensureTheme();
+	await using ui = await nativeShell();
+	const model = fixtureModel({ kind: "text", oldText: "a\n", newText: "b\n" });
+	const closed = presentGitApp(ui.shell, offlineHost(model));
+	await settle();
+	ui.click("text", "summary");
+	await settle();
+	const field = () => ui.node("input");
+	expect(ui.surface().focus).toBe(field().id);
+	ui.send({ ev: "focus", sf: ui.sf, id: field().id });
+	for (const letter of "fix") {
+		ui.type(letter);
+		await settle();
+		expect(ui.surface().focus).toBe(field().id);
+	}
+	expect(field().p.text).toBe("fix");
+	// The keys still reach the app's own shortcuts from the field.
+	ui.type("\t");
+	await settle();
+	expect(ui.surface().focus).toBeNull();
+	ui.type("q");
+	await closed;
+	expect(ui.shell.overlays.open()).toBe(false);
+});
+
 it("scrolls the focused Git commit diff with arrow and page keys without switching files", async () => {
 	ensureTheme();
 	await using ui = await nativeShell();

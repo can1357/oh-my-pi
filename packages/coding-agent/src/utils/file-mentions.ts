@@ -199,6 +199,8 @@ export interface FileMentionOptions {
 		absolutePath: string,
 		kind: "video" | "audio",
 	) => Promise<{ url: string; filePath: string } | undefined>;
+	/** Told why a mentioned recording or video was not attached; the model reads it in the file's place. */
+	onMediaSkipped?: (message: string) => void;
 	signal?: AbortSignal;
 }
 
@@ -269,11 +271,12 @@ export async function generateFileMentionMessages(
 
 			if (isAudioPath(absolutePath)) {
 				try {
-					const kept = await options?.keepMediaFile?.(absolutePath, "audio");
 					const prepared = await prepareAudioContent(absolutePath, {
 						signal: options?.signal,
-						sourcePath: kept?.url ?? absolutePath,
 					});
+					// Only now: a refused recording must not leave a copy behind.
+					const kept = await options?.keepMediaFile?.(absolutePath, "audio");
+					const audio = { ...prepared.audio, sourcePath: kept?.url ?? absolutePath };
 					const details = formatAudioDetails(
 						resolvedPath,
 						prepared.meta,
@@ -283,10 +286,11 @@ export async function generateFileMentionMessages(
 					files.push({
 						path: resolvedPath,
 						content: details,
-						audio: prepared.audio,
+						audio,
 					});
 				} catch (error) {
 					const reason = error instanceof AudioError ? error.message : "audio attachment failed";
+					if (!options?.signal?.aborted) options?.onMediaSkipped?.(`${resolvedPath} was not attached: ${reason}`);
 					files.push({
 						path: resolvedPath,
 						content: `(skipped auto-read: ${reason})`,
@@ -301,12 +305,12 @@ export async function generateFileMentionMessages(
 				try {
 					const meta = await probeVideo(absolutePath, options?.signal);
 					if (!meta.videoCodec && meta.audioCodec) {
-						const kept = await options?.keepMediaFile?.(absolutePath, "audio");
 						const prepared = await prepareAudioContent(absolutePath, {
 							signal: options?.signal,
-							sourcePath: kept?.url ?? absolutePath,
 							mimeType: audioMimeForPath(absolutePath),
 						});
+						const kept = await options?.keepMediaFile?.(absolutePath, "audio");
+						const audio = { ...prepared.audio, sourcePath: kept?.url ?? absolutePath };
 						const details = formatAudioDetails(
 							resolvedPath,
 							prepared.meta,
@@ -316,7 +320,7 @@ export async function generateFileMentionMessages(
 						files.push({
 							path: resolvedPath,
 							content: details,
-							audio: prepared.audio,
+							audio,
 						});
 						continue;
 					}
@@ -352,11 +356,13 @@ export async function generateFileMentionMessages(
 								...(meta.height !== undefined ? { height: meta.height } : {}),
 								...(meta.fps !== undefined ? { sourceFps: meta.fps } : {}),
 								hasAudio: meta.audioCodec !== undefined,
+								fileSize: stat.size,
 							},
 						},
 					});
 				} catch (error) {
 					const reason = error instanceof VideoError ? error.message : "video preview failed";
+					if (!options?.signal?.aborted) options?.onMediaSkipped?.(`${resolvedPath} was not attached: ${reason}`);
 					files.push({
 						path: resolvedPath,
 						content: `(skipped auto-read: ${reason})`,
