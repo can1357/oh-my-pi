@@ -301,9 +301,17 @@ A session starts no autonomous idle work until its owner opts in with `session.e
 
 Call `await session.dispose()` when the embedder is completely done with a session. `dispose()` starts disposal itself and is idempotent: repeated or concurrent calls receive the same teardown promise, so shutdown events and owned resources are not drained twice.
 
-`beginDispose()` is the synchronous teardown boundary for wrappers that must await their own teardown before calling `dispose()`. Call it before the wrapper's first `await`; otherwise deferred work can enter the gap. It immediately marks the session disposed, cancels memory startup, title generation, and auto-learn capture, clears queued yield/asides, stops advisor runtime, detaches aside delivery, and rejects new eval executions. Deferred session work admitted before this boundary checks the disposed state and is dropped or skipped. `beginDispose()` is also idempotent, and the later `dispose()` call remains required to finish asynchronous cleanup.
+`beginDispose()` is the synchronous teardown boundary for wrappers that must await their own teardown before calling `dispose()`. Call it before the wrapper's first `await`; otherwise deferred work can enter the gap. It immediately marks the session disposed, cancels memory startup, title generation, cache warming, and auto-learn capture, clears queued steers, follow-ups, next-turn messages, and yield/asides, stops advisor runtime, detaches aside delivery, and rejects new eval executions. Deferred session work admitted before this boundary checks the disposed state and is dropped or skipped. `beginDispose()` is also idempotent, and the later `dispose()` call remains required to finish asynchronous cleanup.
 
-Disposal discards in-memory history and queues and stops work admitted before it. It does not erase an accepted refusal. A prompt of any authority admitted afterward is new input under the [refusal-hold rules](./non-compaction-retry-policy.md), so automatic input stays held while the hold stands.
+Once disposal begins, the session starts nothing: no run, no model call, and no side request, whenever the call lands, before or after `dispose()` settles. Every entry refuses at once:
+
+- `prompt()` and `promptCustomMessage()` hand the prompt back through `setPromptDropped` with a reason, and resolve as a dropped prompt does (`true`), or reject with `PromptDroppedError` under `throwOnDrop`.
+- `steer()` and `followUp()` hand the text back through `setPromptDropped` and queue nothing.
+- `resume()`, `sendUserMessage()`, and `sendCustomMessage()` (every `deliverAs`) reject with `PromptDroppedError`.
+- `retry()` resolves `false`.
+- `runEphemeralTurn()`, `compact()`, `navigateTree()` with `summarize`, and `branchFromBtw()` reject with `Session is disposed.`
+
+A prompt that entered before disposal and is still in its setup ends there, as an abort ends it, and the run in flight makes no further model call. Disposal does not erase an accepted refusal.
 
 ```ts
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent";

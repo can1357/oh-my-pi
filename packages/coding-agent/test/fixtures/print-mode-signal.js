@@ -18,6 +18,7 @@ const session = {
 		onPersistenceNotice: () => () => {},
 	},
 	disableStopTimeTodoReminders() {},
+	setPromptDropped() {},
 	setTextOutput() {},
 	async waitForIdle() {},
 	async prompt() {

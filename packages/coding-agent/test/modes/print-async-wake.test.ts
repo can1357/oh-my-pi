@@ -69,6 +69,7 @@ function sessionWithJobs(
 			onPersistenceNotice: () => () => {},
 		},
 		disableStopTimeTodoReminders: () => {},
+		setPromptDropped: () => {},
 		prepareForHeadlessAdvisorDrain: () => events.push("advisor-drain"),
 		waitForIdle,
 		waitForRunEnd,

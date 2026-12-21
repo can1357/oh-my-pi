@@ -28,7 +28,7 @@ import { sharpshooterBackend } from "@oh-my-pi/pi-coding-agent/sharpshooter/back
 import * as settingsStream from "@oh-my-pi/pi-coding-agent/session/settings-stream-fn";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
-import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { AgentSession, PromptDroppedError } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { DroppedPrompt } from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
 import { SessionAdvisors } from "@oh-my-pi/pi-coding-agent/session/session-advisors";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -1720,26 +1720,20 @@ describe("advisor memory context", () => {
 	});
 
 	// Failure mode: print mode prompts its session again after disposing it, and that session's model call is sent on
-	// stale memory. Prompt preparation refuses memory that is stale before it runs, so the clear lands after it, where
-	// only the model call's memory hook can refuse the request.
-	it("refuses the request of a disposed session that still owns its agent once its memory goes stale", async () => {
+	// stale memory, or the prompt is lost without a word. A session that is shutting down refuses the prompt at its
+	// entry, before any memory check.
+	it("refuses a prompt to a disposed session that still owns its agent", async () => {
 		tempDir = TempDir.createSync("pi-memory-disposed-owner-");
 		const { agent, requests } = capturingAgent();
-		const live: { session?: AgentSession } = {};
-		// Registered before the session's own hook, so the clear lands before the session admits the model call.
-		agent.addBeforeModelCallHook(async () => {
-			if (live.session) await localBackend.clear(tempDir.path(), tempDir.path(), live.session);
-		});
 		const owner = sessionOn(agent);
 		session = owner;
 		await owner.dispose();
-		live.session = owner;
-		const outcome = await owner.prompt("Request after dispose.").then(
+		const outcome = await owner.prompt("Request after dispose.", { throwOnDrop: true }).then(
 			() => undefined,
 			error => error,
 		);
 		expect(requests).toHaveLength(0);
-		expectMemoryRefusal(outcome, owner);
+		expect(outcome).toBeInstanceOf(PromptDroppedError);
 	});
 
 	// Failure mode: a background speculative compaction sends its summary request after a clear, past the barrier.

@@ -15,6 +15,7 @@ import type { MCPManager } from "../mcp/manager";
 import { resolveMCPTimeoutMs } from "../mcp/timeout";
 import { MNEMOPI_NOTICE_SOURCE } from "../mnemopi/embedding-notice";
 import { type AgentSession, type AgentSessionEvent, SHUTDOWN_CONSOLIDATE_BUDGET_MS } from "../session/agent-session";
+import type { DroppedPrompt } from "../session/agent-session-types";
 import { toWireEvent } from "../session/loop-end-wire";
 import { COST_GATE_NOTICE_SOURCE } from "../session/cost-gate";
 import { CREDENTIAL_DISABLED_NOTICE_SOURCE } from "../session/credential-disabled-notice";
@@ -293,6 +294,21 @@ async function runPrintModeCore(
 			// A stderr that throws (EPIPE) must not poison the tail: it would skip
 			// every later diagnostic and reject the awaited tail below.
 			.catch(() => {});
+	};
+	// A prompt the session hands back unsent prints nothing of its own (a session shutting down refuses every prompt):
+	// say so once on stderr, through the flushed writer, as a signal exit may follow at once. A cost-cap refusal has
+	// already printed its notice, and a drop whose prompt then throws is reported with that error.
+	const droppedPrompts: DroppedPrompt[] = [];
+	session.setPromptDropped(dropped => droppedPrompts.push(dropped));
+	const reportingDrops = async (prompting: () => Promise<unknown>): Promise<void> => {
+		droppedPrompts.length = 0;
+		await prompting();
+		for (const dropped of droppedPrompts.splice(0)) {
+			if (dropped.reason !== undefined && dropped.reason === session.costCapRefusal?.message) continue;
+			const reason = dropped.reason ?? "it was dropped before it reached the model.";
+			// A stderr that throws (EPIPE) must not fail the run, as for the persistence diagnostics above.
+			await writeStderrLineFlushed(`Error: prompt not sent: ${reason}`).catch(() => {});
+		}
 	};
 	// Route slash input through the shared dispatcher so builtins run locally
 	// (e.g. `/mcp reauth <name>` opens the browser) instead of prompting the
@@ -619,7 +635,9 @@ async function runPrintModeCore(
 			forgetYield();
 			consecutiveYieldErrors = 0;
 		}
-		await logger.time("print:prompt", () => submitCliPrompt(cliPromptHost, text, { images, audios, commandStart }));
+		await reportingDrops(() =>
+			logger.time("print:prompt", () => submitCliPrompt(cliPromptHost, text, { images, audios, commandStart })),
+		);
 	};
 
 	// Inputs run in order. The merged stdin/@file message is never dispatched
@@ -710,7 +728,7 @@ async function runPrintModeCore(
 				session.costCapRefusal !== costCapRefusalBeforeTurn ||
 				(options.deadline !== undefined && Date.now() >= options.deadline),
 			send: async (reminder, promptOptions) => {
-				await session.prompt(reminder, { ...promptOptions, runCommands: false });
+				await reportingDrops(() => session.prompt(reminder, { ...promptOptions, runCommands: false }));
 				// Forced for the reminder's own turn only: a turn a background result starts may send sections again.
 				session.forcedFinalYield = false;
 				await waitForRunEnd();

@@ -41,6 +41,7 @@ function mockSession(messages: AssistantMessage[], settledAs?: AssistantMessage)
 		subscribe: () => () => {},
 		prompt: async () => {},
 		disableStopTimeTodoReminders: () => {},
+		setPromptDropped: () => {},
 		waitForRunEnd: async () => {},
 		prepareForHeadlessAdvisorDrain: () => {},
 		setTextOutput: () => {},

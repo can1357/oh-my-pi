@@ -6,9 +6,12 @@
  * - `/stats` stays undispatched (its dashboard server cannot outlive a one-shot run).
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
+import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import type { MCPManager } from "@oh-my-pi/pi-coding-agent/mcp/manager";
 import { runPrintMode } from "@oh-my-pi/pi-coding-agent/modes/print-mode";
-import { type CapturedStdio, captureStdio, fakePrintSession } from "./helpers/ucodingagen17";
+import { SESSION_DISPOSED_DROP_REASON } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { assistantText, type CapturedStdio, captureStdio, fakePrintSession } from "./helpers/ucodingagen17";
+import { createTestSession, disposeTestSessions } from "./helpers/t-agent-session-7";
 
 /** A session recording the order of prompt/retry/refreshMCPTools/waitForIdle calls. */
 function createMockSession() {
@@ -71,5 +74,85 @@ describe("print-mode dispatched builtins", () => {
 		expect(spies.prompt).toHaveBeenCalledTimes(1);
 		expect(spies.prompt.mock.calls[0]?.[0]).toBe("/stats");
 		expect(spies.retry).not.toHaveBeenCalled();
+	});
+});
+
+describe("print-mode dropped prompts", () => {
+	let stdio: CapturedStdio;
+	beforeEach(() => {
+		stdio = captureStdio();
+	});
+	afterEach(async () => {
+		vi.restoreAllMocks();
+		await disposeTestSessions();
+	});
+	const notSent = () =>
+		stdio
+			.err()
+			.split("\n")
+			.filter(line => line.startsWith("Error: prompt not sent"));
+
+	// Failure mode: `omp -p A B` whose session starts shutting down during A (a signal) refuses B, and nothing on
+	// stdout or stderr says that B was never sent.
+	it("prints one line for a prompt the session refuses because it is shutting down", async () => {
+		let calls = 0;
+		const test = createTestSession({
+			agent: {
+				streamFn: () => {
+					calls++;
+					const stream = new AssistantMessageEventStream();
+					queueMicrotask(() => {
+						test.session.beginDispose();
+						stream.push({ type: "done", reason: "stop", message: assistantText("Answer to A") });
+					});
+					return stream;
+				},
+			},
+		});
+		await runPrintMode(test.session, { mode: "text", messages: ["A", "B"] });
+
+		expect({ calls, notSent: notSent() }).toEqual({
+			calls: 1,
+			notSent: [`Error: prompt not sent: ${SESSION_DISPOSED_DROP_REASON}`],
+		});
+	});
+
+	// Failure mode: a prompt the cost cap refuses prints its refusal twice: the cap's own notice and a second line for
+	// the same drop.
+	it("prints no second line for a prompt whose cost-cap refusal already printed", async () => {
+		const test = createTestSession({ settings: { "session.maxCost": 1 } });
+		test.session.costGate.record(1.2);
+		await runPrintMode(test.session, { mode: "text", messages: ["A"] });
+
+		expect({ capped: stdio.err().includes("Cost cap reached"), notSent: notSent() }).toEqual({
+			capped: true,
+			notSent: [],
+		});
+	});
+
+	// Failure mode: a turn fails, the session starts shutting down, and the `/retry` that follows schedules a retried
+	// turn on it, or ends without a word about why nothing was retried.
+	it("prints that there is nothing to retry for a /retry the shutting-down session refuses", async () => {
+		let calls = 0;
+		const test = createTestSession({
+			agent: {
+				streamFn: () => {
+					calls++;
+					const stream = new AssistantMessageEventStream();
+					queueMicrotask(() => {
+						test.session.beginDispose();
+						const failed = assistantText("", { stopReason: "error", errorMessage: "provider overloaded" });
+						stream.push({ type: "error", reason: "error", error: failed });
+					});
+					return stream;
+				},
+			},
+		});
+		await runPrintMode(test.session, { mode: "text", messages: ["A", "/retry"] });
+
+		expect({ calls, nothingToRetry: stdio.err().includes("Nothing to retry.") }).toEqual({
+			calls: 1,
+			nothingToRetry: true,
+		});
 	});
 });

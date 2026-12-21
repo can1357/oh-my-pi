@@ -23,6 +23,7 @@
 
 ### Fixed
 
+- Prompts, messages and side requests sent to a session that is shutting down are now refused visibly instead of running unsaved; print mode shows each dropped message ([#22228](https://github.com/can1357/oh-my-pi/pull/22228) by [@sjawhar](https://github.com/sjawhar))
 - Pressing F5 after a failed session switch retries the failed turn instead of restarting a request that is no longer running ([#22228](https://github.com/can1357/oh-my-pi/pull/22228) by [@sjawhar](https://github.com/sjawhar))
 - After you interrupt a turn, moving in the session tree from an RPC client or an extension no longer lets a later background result start a turn by itself; it waits for your next message, as in the terminal UI ([#22228](https://github.com/can1357/oh-my-pi/pull/22228) by [@sjawhar](https://github.com/sjawhar))
 - Closing a session while a retry is switching back to the primary model no longer waits five seconds, and no longer switches the model afterwards ([#22228](https://github.com/can1357/oh-my-pi/pull/22228) by [@sjawhar](https://github.com/sjawhar))

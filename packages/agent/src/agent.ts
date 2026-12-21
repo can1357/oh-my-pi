@@ -1821,8 +1821,9 @@ export class Agent {
 
 	/**
 	 * Install or replace the host pre-model-call gate; pass `undefined` to
-	 * remove it. Gates are sampled when a run starts: installing the first
-	 * gate while a run is in flight takes effect on the next run.
+	 * remove it. Gates are consulted at each model call: one installed while
+	 * a run is in flight stops that run's next call, and one removed no longer
+	 * applies to it.
 	 */
 	setBeforeModelCall(fn: AgentBeforeModelCall | undefined): void {
 		this.#beforeModelCall = fn;
@@ -1831,8 +1832,8 @@ export class Agent {
 	/**
 	 * Add a pre-model callback without replacing callbacks owned by the host.
 	 * Returns a disposer that removes only this callback. Like
-	 * {@link setBeforeModelCall}, the first gate installed while a run is in
-	 * flight takes effect on the next run.
+	 * {@link setBeforeModelCall}, it is consulted at each model call, a run
+	 * already in flight included.
 	 */
 	addBeforeModelCall(fn: AgentBeforeModelCall): () => void {
 		this.#additionalBeforeModelCalls.add(fn);
@@ -3115,18 +3116,16 @@ export class Agent {
 				context.standbyTools = this.#standbyTools;
 				requestWire = { wire: this.#wireToolsFor(syncModel) };
 			},
-			beforeModelCall:
-				this.#beforeModelCall || this.#additionalBeforeModelCalls.size > 0
-					? async (context, signal) => {
-							const result = (await this.#beforeModelCall?.(context, signal)) || undefined;
-							if (result?.stop) return result;
-							for (const callback of this.#additionalBeforeModelCalls) {
-								const callbackResult = (await callback(context, signal)) || undefined;
-								if (callbackResult?.stop) return callbackResult;
-							}
-							return undefined;
-						}
-					: undefined,
+			beforeModelCall: async (context, signal) => {
+				const result = (await this.#beforeModelCall?.(context, signal)) || undefined;
+				if (result?.stop) return result;
+				for (const callback of this.#additionalBeforeModelCalls) {
+					const callbackResult = (await callback(context, signal)) || undefined;
+					if (callbackResult?.stop) return callbackResult;
+				}
+				return undefined;
+			},
+			hasBeforeModelCall: () => this.#beforeModelCall !== undefined || this.#additionalBeforeModelCalls.size > 0,
 			cursorExecHandlers: this.#cursorExecHandlers,
 			loadCursorExecHandlers: this.#loadCursorExecHandlers,
 			cursorOnToolResult,

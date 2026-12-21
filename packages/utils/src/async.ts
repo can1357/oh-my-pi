@@ -54,6 +54,8 @@ export function withTimeout<T>(
 	signal?: AbortSignal,
 ): Promise<T> {
 	if (signal?.aborted) {
+		// The caller has already started `promise`: its later rejection must still reach a handler.
+		promise.catch(() => {});
 		const reason = signal.reason instanceof Error ? signal.reason : new Error("Aborted");
 		return Promise.reject(reason);
 	}

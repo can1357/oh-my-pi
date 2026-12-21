@@ -19,6 +19,7 @@
 
 - `Agent.setOnModelCallDispatch()` and `AgentLoopConfig.onModelCallDispatch` now fire once the send admission (`beforeDispatch`) passes, or, for a stream function that runs no admission, at its first event; never for a refused send or a stream that ends with no event. `onModelCallHandoff` marks the earlier moment the request is handed to the stream function ([#22228](https://github.com/can1357/oh-my-pi/pull/22228) by [@sjawhar](https://github.com/sjawhar))
 - `Agent.withdrawUndeliveredQueuedMessages()` returns only input no request or live claim has sent yet, and the run drops that input from any request or live claim it has not sent, also when no abort follows. Sent input stays with its run, which records it once whether the provider accepts it or the run is aborted or refused first ([#22228](https://github.com/can1357/oh-my-pi/pull/22228) by [@sjawhar](https://github.com/sjawhar))
+- A pre-model-call gate added while a run is in flight now applies to that run's next model call instead of the next run ([#22228](https://github.com/can1357/oh-my-pi/pull/22228) by [@sjawhar](https://github.com/sjawhar))
 
 ### Fixed
 

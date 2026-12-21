@@ -421,6 +421,10 @@ immediately; `"nextTurn"` delivery does not emit that immediate display event.
 ACP clients can defer agent-initiated turns, in which case requests that would
 start one are retained as hidden next-turn messages.
 
+Once the session is shutting down (its disposal began, for example on `session_shutdown`), `pi.sendMessage` and
+`pi.sendUserMessage` reject with `PromptDroppedError` in every delivery mode: a session that is shutting down starts
+nothing and records nothing new.
+
 `pi.sendUserMessage(content, { deliverAs, origin? })` submits text/images without slash-command
 or prompt-template expansion. Omit `deliverAs` to start a prompt when idle;
 while streaming, omission queues a steer. Explicit `"steer"` or `"followUp"`

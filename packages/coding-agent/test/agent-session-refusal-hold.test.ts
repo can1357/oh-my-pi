@@ -42,6 +42,8 @@ import {
 	type AgentSession,
 	PromptDroppedError,
 	type PromptOptions,
+	SESSION_DISPOSED_DROP_REASON,
+	SESSION_DISPOSED_ERROR,
 } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import {
 	convertToLlm,
@@ -3364,8 +3366,9 @@ describe("request settlement and provider history", () => {
 	});
 
 	// Failure mode: a disposed session sends what was admitted before the disposal (a pending retry, the held input, a
-	// queued follow-up or the old history) or refuses the person's new prompt, which owns its own request.
-	it("sends a prompt after dispose as a new owner, with nothing admitted before the disposal", async () => {
+	// queued follow-up or the old history), or runs the person's new prompt on a session that keeps nothing instead of
+	// handing it back.
+	it("refuses a prompt after dispose and sends nothing admitted before the disposal", async () => {
 		const h = startSession([refuse, answer]);
 		await refusedRun(h);
 		await holdInput(h.s, false);
@@ -3374,6 +3377,8 @@ describe("request settlement and provider history", () => {
 		await setup.reached;
 		await h.s.followUp(EXPLICIT, undefined, PERSON);
 		const from = h.provider.requests.length;
+		const dropped: string[] = [];
+		h.s.setPromptDropped(prompt => dropped.push(prompt.text));
 
 		await h.s.dispose();
 		setup.release();
@@ -3383,9 +3388,7 @@ describe("request settlement and provider history", () => {
 		await h.s.prompt(NEXT, PERSON).catch(() => undefined);
 		await h.s.waitForIdle();
 
-		const sent = h.provider.requests.slice(from);
-		expect(sent.map(request => newInput(request).includes(NEXT))).toEqual([true]);
-		expectCarriesNone(sent, [FIRST, HELD_USER_TEXT, MCP_MARKER, EXPLICIT]);
+		expect({ sent: h.provider.requests.length - from, dropped }).toEqual({ sent: 0, dropped: [NEXT] });
 	});
 
 	// Failure mode: a prompt the person sent before dispose, parked in its setup past its agent-start commit, resumes
@@ -4630,6 +4633,480 @@ describe("held input form", () => {
 			ran: held.ran,
 			...formOf(held.h, from, kind.marks, userMessages(held.h.s) - users - 1),
 		}).toEqual({ shown: queuedShown, ...expected });
+	});
+
+	/** Whether a prompt settled sent, or dropped (`throwOnDrop`). */
+	const settledAs = (prompting: Promise<unknown>): Promise<string> =>
+		prompting.then(
+			() => "sent",
+			(error: unknown) => (error instanceof PromptDroppedError ? "dropped" : String(error)),
+		);
+
+	/** Entries of `h`'s session that hold `value`. */
+	const savedHolding = (h: Harness, value: string): number =>
+		h.s.sessionManager.getEntries().filter(entry => JSON.stringify(entry).includes(value)).length;
+
+	// Failure mode: a prompt entered before dispose is still in its command step when dispose begins, and resumes as a
+	// new owner: its run calls the model and saves into the disposed session, though dispose ends what came before it.
+	it.each([
+		{ kind: "explicit", entry: PERSON },
+		{ kind: "own", entry: { hostTurn: true } },
+		{ kind: "automatic", entry: {} },
+	])("ends an $kind prompt whose command step spans the start of dispose", async ({ entry }) => {
+		const entered = Promise.withResolvers<void>();
+		const gate = Promise.withResolvers<void>();
+		const gated: LoadedCustomCommand = {
+			path: "gated",
+			resolvedPath: "gated",
+			source: "bundled",
+			command: {
+				name: "gated",
+				description: "",
+				execute: async () => {
+					entered.resolve();
+					await gate.promise;
+					return `${FIRST} after the command step`;
+				},
+			},
+		};
+		const { h } = await commandSession([answer, answer], [], { config: { customCommands: [gated] } });
+		const from = h.provider.requests.length;
+		const prompting = settledAs(h.s.prompt("/gated go", { ...entry, throwOnDrop: true }));
+		await entered.promise;
+		h.s.beginDispose();
+		gate.resolve();
+		const outcome = await prompting;
+		await h.s.waitForIdle();
+
+		expect({ outcome, calls: h.provider.requests.length - from, saved: savedHolding(h, FIRST) }).toEqual({
+			outcome: "dropped",
+			calls: 0,
+			saved: 0,
+		});
+	});
+
+	// Failure mode: a run queues a next-turn message that triggers a turn, and the run ends while dispose awaits an
+	// extension's shutdown handler: the task queued before dispose then starts its turn as a new owner.
+	it("starts no turn for a next-turn message queued before dispose began", async () => {
+		const NEXT_TURN_TEXT = "Next-turn message queued during the run";
+		const streaming = Promise.withResolvers<void>();
+		const proceed = Promise.withResolvers<void>();
+		const shuttingDown = Promise.withResolvers<void>();
+		const shutdown = Promise.withResolvers<void>();
+		const { h } = await commandSession([streamThen(streaming, proceed.promise, stop), answer, answer], [], {}, pi => {
+			pi.on("session_shutdown", async () => {
+				shuttingDown.resolve();
+				await shutdown.promise;
+			});
+		});
+		const running = h.s.prompt(FIRST, PERSON);
+		await streaming.promise;
+		await h.s.sendCustomMessage(
+			{ customType: "next-turn-probe", content: NEXT_TURN_TEXT, display: true },
+			{ deliverAs: "nextTurn", triggerTurn: true },
+		);
+		const from = h.provider.requests.length;
+		const disposing = h.s.dispose();
+		await shuttingDown.promise;
+		proceed.resolve();
+		await running;
+		await h.s.waitForIdle();
+		const sent = h.provider.requests.slice(from).map(request => occurrences(request, NEXT_TURN_TEXT));
+		shutdown.resolve();
+		await disposing;
+
+		expect(sent).toEqual([]);
+	});
+
+	// Failure mode: a next-turn message queued during a run before dispose stays pending through it, and a prompt
+	// entered after dispose runs and takes it along.
+	it("sends no next-turn message queued before dispose, and no prompt entered after it", async () => {
+		const PRE_DISPOSE_NOTE = "Next-turn message queued before dispose";
+		const streaming = Promise.withResolvers<void>();
+		const proceed = Promise.withResolvers<void>();
+		const { h } = await commandSession([streamThen(streaming, proceed.promise, stop), answer], [], {});
+		const running = h.s.prompt(EARLIER, PERSON);
+		await streaming.promise;
+		await h.s.sendCustomMessage(
+			{ customType: "pre-dispose-note", content: PRE_DISPOSE_NOTE, display: false },
+			{ deliverAs: "nextTurn" },
+		);
+		proceed.resolve();
+		await running;
+		await h.s.waitForIdle();
+		const from = h.provider.requests.length;
+		h.s.beginDispose();
+		const outcome = await settledAs(h.s.prompt(FIRST, { ...PERSON, throwOnDrop: true }));
+		await h.s.waitForIdle();
+
+		expect({ outcome, sent: h.provider.requests.length - from }).toEqual({ outcome: "dropped", sent: 0 });
+	});
+
+	// Failure mode: a steer and a follow-up queued on the agent while a run streams are still queued when dispose
+	// begins, so a later request sends them, or they come back to the person as a refusal of their own.
+	it("clears a steer and a follow-up queued before dispose, sending and handing back neither", async () => {
+		const PRE_DISPOSE_STEER = "Steer queued before dispose";
+		const PRE_DISPOSE_FOLLOW_UP = "Follow-up queued before dispose";
+		const streaming = Promise.withResolvers<void>();
+		const proceed = Promise.withResolvers<void>();
+		const { h } = await commandSession(
+			[streamThen(streaming, proceed.promise, stop), answer, answer, answer],
+			[],
+			{},
+		);
+		const dropped: string[] = [];
+		h.s.setPromptDropped(prompt => dropped.push(prompt.text));
+		const running = h.s.prompt(EARLIER, PERSON);
+		await streaming.promise;
+		await h.s.steer(PRE_DISPOSE_STEER, undefined, PERSON);
+		await h.s.followUp(PRE_DISPOSE_FOLLOW_UP, undefined, PERSON);
+		const from = h.provider.requests.length;
+		h.s.beginDispose();
+		proceed.resolve();
+		await running.catch(() => undefined);
+		await h.s.waitForIdle();
+
+		expect({
+			sent: h.provider.requests.length - from,
+			queued: h.agent.peekSteeringQueue().length + h.agent.peekFollowUpQueue().length,
+			dropped,
+		}).toEqual({ sent: 0, queued: 0, dropped: [] });
+	});
+
+	// Failure mode: a steer or a follow-up the person enters after dispose began is queued, and waits or runs on a
+	// session that keeps nothing, instead of coming back to the person unsent.
+	it("hands back a steer and a follow-up entered after dispose began", async () => {
+		const h = startSession([answer, answer, answer]);
+		await explicit(h.s, EARLIER);
+		const dropped: string[] = [];
+		h.s.setPromptDropped(prompt => dropped.push(prompt.text));
+		const steered = vi.spyOn(h.agent, "steer");
+		const followed = vi.spyOn(h.agent, "followUp");
+		const from = h.provider.requests.length;
+		h.s.beginDispose();
+		await h.s.steer(NEXT, undefined, PERSON);
+		await h.s.followUp(EXPLICIT, undefined, PERSON);
+		await h.s.waitForIdle();
+
+		expect({
+			dropped,
+			queued: steered.mock.calls.length + followed.mock.calls.length,
+			sent: h.provider.requests.length - from,
+		}).toEqual({ dropped: [NEXT, EXPLICIT], queued: 0, sent: 0 });
+	});
+
+	// Failure mode: a prompt the person enters after dispose began has one of several fates by when it lands: rejected
+	// as busy while the old call is open, its setup cut by dispose's setup abort, or a run whose call goes out and is
+	// aborted or answered and saved while dispose waits on an extension's session_shutdown handler.
+	it.each([
+		{ name: "in dispose's own step while the old call is open", busy: true, held: false, answered: false },
+		{
+			name: "while dispose waits on session_shutdown and the old call is open",
+			busy: true,
+			held: true,
+			answered: false,
+		},
+		{ name: "in dispose's own step with the session idle", busy: false, held: false, answered: false },
+		{
+			name: "while dispose waits on session_shutdown with the session idle",
+			busy: false,
+			held: true,
+			answered: false,
+		},
+		{ name: "while dispose waits on session_shutdown, its call answered", busy: false, held: true, answered: true },
+	])("refuses a prompt entered after dispose began $name", async row => {
+		const reached = Promise.withResolvers<void>();
+		const shutdown = { entered: Promise.withResolvers<void>(), release: Promise.withResolvers<void>() };
+		const { h } = await commandSession(
+			[
+				row.busy ? streamUntilAborted(reached) : answer,
+				row.answered ? answer : streamUntilAborted(Promise.withResolvers<void>()),
+			],
+			[],
+			{ sessionManager: "persisted" },
+			row.held
+				? pi => {
+						pi.on("session_shutdown", async () => {
+							shutdown.entered.resolve();
+							await shutdown.release.promise;
+						});
+					}
+				: undefined,
+		);
+		const reasons: Array<string | undefined> = [];
+		h.s.setPromptDropped(prompt => reasons.push(prompt.reason));
+		const first = h.s.prompt(FIRST, PERSON).catch(() => undefined);
+		if (row.busy) await reached.promise;
+		else await first;
+		const from = h.provider.requests.length;
+		const disposing = h.s.dispose();
+		if (row.held) await shutdown.entered.promise;
+		const outcome = await settledAs(h.s.prompt(NEXT, { ...PERSON, throwOnDrop: true }));
+		shutdown.release.resolve();
+		await disposing;
+		await first;
+
+		expect({ outcome, reasons, calls: h.provider.requests.length - from, saved: savedHolding(h, NEXT) }).toEqual({
+			outcome: "dropped",
+			reasons: [SESSION_DISPOSED_DROP_REASON],
+			calls: 0,
+			saved: 0,
+		});
+	});
+
+	// Failure mode: a prompt entered after dispose settled starts a run on a session that saves nothing.
+	it("refuses a prompt entered after dispose settled", async () => {
+		const { h } = await commandSession([answer, answer], [], {});
+		await explicit(h.s, EARLIER);
+		await h.s.dispose();
+		const from = h.provider.requests.length;
+		const outcome = await settledAs(h.s.prompt(NEXT, { ...PERSON, throwOnDrop: true }));
+
+		expect({ outcome, calls: h.provider.requests.length - from }).toEqual({ outcome: "dropped", calls: 0 });
+	});
+
+	/** What a public entry settled to: its value, `"dropped"` for a {@link PromptDroppedError}, or the error's text. */
+	const outcomeOf = async (entering: () => unknown): Promise<unknown> => {
+		try {
+			return await entering();
+		} catch (error) {
+			if (error instanceof PromptDroppedError) return "dropped";
+			return error instanceof Error ? error.message : String(error);
+		}
+	};
+	const LATE_CUSTOM = { customType: "late-custom", content: NEXT, display: true } as const;
+
+	// Failure mode: a public entry other than prompt, steer and followUp, used after dispose began, starts a run, a
+	// model call or a side model call on a session that keeps nothing, or writes into it, instead of refusing visibly.
+	it.each<{
+		name: string;
+		turns?: Turn[];
+		setup?: (h: Harness) => Promise<unknown>;
+		enter: (h: Harness) => unknown;
+		outcome: unknown;
+		/** The reasons the entry hands its input back with ({@link AgentSession.setPromptDropped}). */
+		handedBack?: Array<string | undefined>;
+	}>([
+		{
+			name: "promptCustomMessage",
+			enter: h => h.s.promptCustomMessage({ ...LATE_CUSTOM, attribution: "user" }, { throwOnDrop: true }),
+			outcome: "dropped",
+			handedBack: [SESSION_DISPOSED_DROP_REASON],
+		},
+		{ name: "resume", enter: h => h.s.resume(), outcome: "dropped" },
+		{ name: "sendUserMessage", enter: h => h.s.sendUserMessage(NEXT), outcome: "dropped" },
+		{
+			name: "sendUserMessage as a follow-up",
+			enter: h => h.s.sendUserMessage(NEXT, { deliverAs: "followUp" }),
+			outcome: "dropped",
+		},
+		{
+			name: "sendCustomMessage with a trigger",
+			enter: h => h.s.sendCustomMessage(LATE_CUSTOM, { triggerTurn: true }),
+			outcome: "dropped",
+		},
+		{
+			name: "sendCustomMessage without a trigger",
+			enter: h => h.s.sendCustomMessage(LATE_CUSTOM),
+			outcome: "dropped",
+		},
+		{
+			name: "sendCustomMessage as an aside",
+			enter: h => h.s.sendCustomMessage(LATE_CUSTOM, { deliverAs: "aside" }),
+			outcome: "dropped",
+		},
+		{
+			name: "retry",
+			turns: [failBeforeStart, answer],
+			setup: h => h.s.prompt(FIRST, PERSON).catch(() => undefined),
+			enter: h => h.s.retry(),
+			outcome: false,
+		},
+		{
+			// No entry line of its own: its hidden turn is never counted as queued work, and the setup drop ends it.
+			name: "queueDeferredMessage",
+			enter: h => {
+				h.s.queueDeferredMessage({ role: "custom", ...LATE_CUSTOM, attribution: "agent", timestamp: Date.now() });
+				return h.s.queuedMessageCount;
+			},
+			outcome: 0,
+		},
+		{ name: "compact", enter: h => h.s.compact(), outcome: SESSION_DISPOSED_ERROR },
+		{
+			name: "navigateTree with summarize",
+			enter: h => h.s.navigateTree(userEntryId(h.s, EARLIER), { summarize: true }),
+			outcome: SESSION_DISPOSED_ERROR,
+		},
+		{
+			name: "branchFromBtw",
+			enter: h =>
+				h.s.branchFromBtw(
+					NEXT,
+					text("Side answer"),
+					h.s.sessionManager.getLeafId() ?? "",
+					h.s.sessionManager.getSessionId(),
+				),
+			outcome: SESSION_DISPOSED_ERROR,
+		},
+		{
+			name: "runEphemeralTurn",
+			enter: h => h.s.runEphemeralTurn({ promptText: NEXT, tools: false }),
+			outcome: SESSION_DISPOSED_ERROR,
+		},
+	])("refuses $name once dispose began", async row => {
+		const h = startSession(row.turns ?? [answer, answer, answer], {
+			sessionManager: "persisted",
+			settings: { "retry.enabled": false },
+		});
+		await (row.setup ?? (h => explicit(h.s, EARLIER)))(h);
+		await h.s.waitForIdle();
+		const from = h.provider.requests.length;
+		const sideFrom = h.provider.sideRequests.length;
+		h.s.beginDispose();
+		const handedBack: Array<string | undefined> = [];
+		h.s.setPromptDropped(prompt => handedBack.push(prompt.reason));
+		const outcome = await outcomeOf(() => row.enter(h));
+		await h.s.waitForIdle();
+
+		expect({
+			outcome,
+			handedBack,
+			calls: h.provider.requests.length - from,
+			sideCalls: h.provider.sideRequests.length - sideFrom,
+			saved: savedHolding(h, NEXT),
+		}).toEqual({ outcome: row.outcome, handedBack: row.handedBack ?? [], calls: 0, sideCalls: 0, saved: 0 });
+	});
+
+	const LATE_DELIVERY = "Background result delivered after dispose began";
+	/** What a delivery's receipt settled to within `ms`: `"delivered"`, the rejection's text, or `"pending"`. */
+	const receiptOutcome = (receipt: Promise<void>, ms = 3_000): Promise<string> =>
+		Promise.race([
+			receipt.then(
+				() => "delivered",
+				(error: unknown) => (error instanceof Error ? error.message : String(error)),
+			),
+			originalSchedulerWait(ms).then(() => "pending"),
+		]);
+	/** Where a delivery landed: runs it started, and whether the file or the agent's history holds it. */
+	const deliveryTrace = (h: Harness, runs: number) => ({
+		runs,
+		saved: savedHolding(h, LATE_DELIVERY),
+		inHistory: JSON.stringify(h.agent.state.messages).includes(LATE_DELIVERY),
+	});
+
+	// Failure mode: a background job's result delivered while dispose waits on an extension's session_shutdown handler
+	// starts a run on the session or is recorded into its file and history without one, and its receipt resolves as
+	// delivered.
+	it.each([
+		{ name: "with a receipt, rejecting it", receipt: true },
+		{ name: "without a receipt", receipt: false },
+	])("drops a job result delivered while dispose waits $name", async row => {
+		const shutdown = { entered: Promise.withResolvers<void>(), release: Promise.withResolvers<void>() };
+		const jobs = new AsyncJobManager({ retentionMs: 60_000 });
+		const { h } = await commandSession(
+			[answer, answer],
+			[],
+			{ sessionManager: "persisted", config: { agentId: "Main", asyncJobManager: jobs } },
+			pi => {
+				pi.on("session_shutdown", async () => {
+					shutdown.entered.resolve();
+					await shutdown.release.promise;
+				});
+			},
+		);
+		await explicit(h.s, EARLIER);
+		const prompted = vi.spyOn(h.agent, "prompt");
+		const disposing = h.s.dispose();
+		await shutdown.entered.promise;
+		const entry = { jobId: "late-job", result: LATE_DELIVERY, job: undefined, durationMs: undefined, epoch: 0 };
+		let receipt = "none";
+		if (row.receipt) receipt = await receiptOutcome(h.s.yieldQueue.enqueueWithReceipt("async-result", entry));
+		else {
+			h.s.yieldQueue.enqueue("async-result", entry);
+			await h.s.waitForIdle();
+		}
+		const trace = deliveryTrace(h, prompted.mock.calls.length);
+		shutdown.release.resolve();
+		await disposing;
+
+		expect({ receipt, ...trace }).toEqual({
+			receipt: row.receipt ? SESSION_DISPOSED_ERROR : "none",
+			runs: 0,
+			saved: 0,
+			inHistory: false,
+		});
+	});
+
+	// Failure mode: a delivery of a kind registered from outside the session, with no staleness check of its own, made
+	// after dispose settled, starts a run on the sealed session and lands in its history, and its receipt resolves.
+	it("drops a delivery of an outside-registered kind after dispose settled, rejecting its receipt", async () => {
+		const { h } = await commandSession([answer, answer], [], { sessionManager: "persisted" });
+		await explicit(h.s, EARLIER);
+		await h.s.dispose();
+		const kind = "late-outside-kind";
+		registerYieldKind(h.s, kind);
+		const prompted = vi.spyOn(h.agent, "prompt");
+		const receipt = await receiptOutcome(h.s.yieldQueue.enqueueWithReceipt(kind, LATE_DELIVERY));
+
+		expect({ receipt, ...deliveryTrace(h, prompted.mock.calls.length) }).toEqual({
+			receipt: SESSION_DISPOSED_ERROR,
+			runs: 0,
+			saved: 0,
+			inHistory: false,
+		});
+	});
+
+	// Failure mode: a run started before dispose, with no model-call gate in place at its start, sends its next model
+	// call (the one after its tool) once dispose began.
+	it("sends no model call of a run started before dispose once dispose began", async () => {
+		const streaming = Promise.withResolvers<void>();
+		const proceed = Promise.withResolvers<void>();
+		const h = startSession([streamThen(streaming, proceed.promise, stream => finishWithToolCall(stream)), answer]);
+		const running = h.s.prompt(EARLIER, PERSON);
+		await streaming.promise;
+		const from = h.provider.requests.length;
+		h.s.beginDispose();
+		proceed.resolve();
+		await running.catch(() => undefined);
+		await h.s.waitForIdle();
+
+		expect(h.provider.requests.length - from).toBe(0);
+	});
+
+	// Failure mode: a prompt whose setup inside the dispatch spans the start of dispose goes on to call the model, and a
+	// prompt entered after beginDispose (a host's synchronous teardown boundary) runs on the session it closes.
+	it("ends a prompt whose before_agent_start hook spans the start of dispose", async () => {
+		const entered = Promise.withResolvers<void>();
+		const gate = Promise.withResolvers<void>();
+		const { h } = await commandSession([answer, answer], [], {}, pi => {
+			pi.on("before_agent_start", async () => {
+				entered.resolve();
+				await gate.promise;
+			});
+		});
+		const from = h.provider.requests.length;
+		const prompting = settledAs(h.s.prompt(FIRST, { ...PERSON, throwOnDrop: true }));
+		await entered.promise;
+		h.s.beginDispose();
+		gate.resolve();
+		const outcome = await prompting;
+		await h.s.waitForIdle();
+
+		expect({ outcome, calls: h.provider.requests.length - from }).toEqual({ outcome: "dropped", calls: 0 });
+	});
+
+	it("refuses a prompt entered after beginDispose", async () => {
+		const { h } = await commandSession([answer, answer], [], {});
+		const from = h.provider.requests.length;
+		h.s.beginDispose();
+		const outcome = await settledAs(h.s.prompt(FIRST, { ...PERSON, throwOnDrop: true }));
+		await h.s.waitForIdle();
+
+		expect({ outcome, calls: h.provider.requests.length - from, saved: savedHolding(h, FIRST) }).toEqual({
+			outcome: "dropped",
+			calls: 0,
+			saved: 0,
+		});
 	});
 });
 
@@ -6916,6 +7393,103 @@ describe("a live history edit that removes the running prompt", () => {
 		expect(steps(h)).toEqual({ transcript: [], saved: [] });
 	});
 
+	// Failure mode: a switch to a session that already exists lands right after the run's reply, before the run's end
+	// is handled, while the run's saves wait behind an earlier write: nothing holds the switch until those saves run, so
+	// the old conversation's records are saved into the session it opens.
+	it("keeps the run's waiting saves out of the session a switch opens right after the reply", async () => {
+		const target = await targetSessionFile();
+		const { h, written, running } = await replyWhileSavesWait();
+		await h.s.switchSession(target);
+		written.resolve();
+		await running.catch(() => undefined);
+		await h.s.waitForIdle();
+		await h.s.settleInFlightMessagePersistence();
+
+		expect(steps(h)).toEqual({ transcript: [], saved: [] });
+	});
+
+	/** Reopens each of `files` and returns what each saved, as {@link savedSteps} reads it. */
+	async function reopenedSteps(files: ReadonlyArray<string | undefined>): Promise<string[][]> {
+		const reopened: string[][] = [];
+		for (const path of files) {
+			if (!path) throw new Error("Expected a persisted session");
+			const opened = await SessionManager.open(path);
+			reopened.push(savedSteps(opened));
+			await opened.close();
+		}
+		return reopened;
+	}
+
+	// Failure mode: a fork lands after the run's reply while the run's saves wait behind an earlier write: its bump
+	// drops those saves, so neither the old file nor the fork's copy holds the prompt and the reply the person was shown.
+	it("keeps the saves that wait behind an earlier write through a fork, in both files", async () => {
+		const h = startSession([answer, contentRefusal, answer], {
+			sessionManager: "persisted",
+			settings: { "retry.enabled": false },
+		});
+		await explicit(h.s, EARLIER);
+		const file = h.s.sessionManager.getSessionFile();
+		const report = holdReportWrite(h);
+		await h.s.prompt(DECLINED, PERSON);
+		await report.writing.promise;
+		const replied = Promise.withResolvers<void>();
+		h.s.subscribe(event => {
+			if (event.type === "message_end" && event.message.role === "assistant" && step(event.message) === "reply") {
+				replied.resolve();
+			}
+		});
+		const running = h.s.prompt(FIRST, PERSON).catch(() => undefined);
+		await replied.promise;
+		await h.agent.waitForIdle();
+		const forked = await h.s.fork();
+		report.written.resolve();
+		await running;
+		await h.s.waitForIdle();
+		await h.s.settleInFlightMessagePersistence();
+		await h.s.sessionManager.flush();
+
+		const chain = [EARLIER, "reply", FIRST, "reply"];
+		expect({ forked, reopened: await reopenedSteps([file, h.s.sessionManager.getSessionFile()]) }).toEqual({
+			forked: true,
+			reopened: [chain, chain],
+		});
+	});
+
+	// Failure mode: a context reset lands after a retried run ended while its saves wait behind the refused attempt's
+	// report write: the reset's bump drops those saves, so the file lacks the prompt and the reply the person was shown.
+	it("keeps the saves that wait behind a refusal report's write through a context reset", async () => {
+		const h = startSession([answer, contentRefusal, answer], {
+			sessionManager: "persisted",
+			settings: { "retry.enabled": false },
+		});
+		await explicit(h.s, EARLIER);
+		const file = h.s.sessionManager.getSessionFile();
+		const report = holdReportWrite(h);
+		await h.s.prompt(FIRST, PERSON);
+		await report.writing.promise;
+		const replied = Promise.withResolvers<void>();
+		h.s.subscribe(event => {
+			if (event.type === "message_end" && event.message.role === "assistant" && step(event.message) === "reply") {
+				replied.resolve();
+			}
+		});
+		expect(await h.s.retry()).toBe(true);
+		await replied.promise;
+		await h.agent.waitForIdle();
+		// The retry's run ends its in-flight bracket once its loop resolves, ahead of the saves it waits for.
+		for (let tick = 0; tick < 100 && h.s.isStreaming; tick++) await originalSchedulerWait(1);
+		const reset = await h.s.resetSessionContext();
+		report.written.resolve();
+		await h.s.waitForIdle();
+		await h.s.settleInFlightMessagePersistence();
+		await h.s.sessionManager.flush();
+
+		expect({ reset: reset !== undefined, reopened: await reopenedSteps([file]) }).toEqual({
+			reset: true,
+			reopened: [[EARLIER, "reply", FIRST, "reply"]],
+		});
+	});
+
 	// Failure mode: a run that records no reply to its later request records what that request answers on the branch a
 	// live branch selected.
 	it.each<{
@@ -7369,10 +7943,10 @@ describe("a live history edit that removes the running prompt", () => {
 
 	/**
 	 * After answered EARLIER and EXPLICIT, a DECLINED whose refusal report's write holds every later save, the person's
-	 * FIRST is written and a tree navigation to EARLIER's reply lands; the provider then accepts the request and streams
-	 * text, while the record of FIRST at that acceptance still waits behind the held write.
+	 * FIRST is written and, unless `stay`, a tree navigation to EARLIER's reply lands; the provider then accepts the
+	 * request and streams text, while the record of FIRST at that acceptance still waits behind the held write.
 	 */
-	async function acceptedWhileSavesWait() {
+	async function acceptedWhileSavesWait(stay = false) {
 		const gate = hold();
 		const h = startSession([answer, answer, contentRefusal, acceptedStreaming("text")(gate), answer], {
 			sessionManager: "persisted",
@@ -7389,7 +7963,7 @@ describe("a live history edit that removes the running prompt", () => {
 		await writing.promise;
 		const running = h.s.prompt(FIRST, PERSON);
 		await gate.reached;
-		await h.s.navigateTree(earlierReply, {});
+		if (!stay) await h.s.navigateTree(earlierReply, {});
 		const content = streamed(h, "text_delta");
 		gate.release();
 		await content;
@@ -7425,6 +7999,226 @@ describe("a live history edit that removes the running prompt", () => {
 		await h.s.settleInFlightMessagePersistence();
 
 		expect(steps(h)).toEqual({ transcript: [], saved: [] });
+	});
+
+	// Failure mode: a new session or a switch replaces the conversation while the saves of the request the provider
+	// accepted still wait behind an earlier write: the transition drops the prompt's waiting save and writes the reply it
+	// aborted straight into the session it leaves, which, reopened, holds that reply without the prompt it answers.
+	// Contrasts: a plain abort keeps both; a branch leaves the run's records to the session it opens.
+	it.each<{ name: string; stay?: true; edit: (h: Harness) => Promise<unknown>; left: string[]; opened: string[] }>([
+		{
+			name: "a new session after a tree navigation",
+			edit: h => h.s.newSession(),
+			left: [EARLIER, "reply", FIRST, "reply"],
+			opened: [],
+		},
+		{
+			name: "a switch after a tree navigation",
+			edit: async h => h.s.switchSession(await targetSessionFile()),
+			left: [EARLIER, "reply", FIRST, "reply"],
+			opened: [],
+		},
+		{
+			name: "a new session with no move",
+			stay: true,
+			edit: h => h.s.newSession(),
+			left: [EARLIER, "reply", EXPLICIT, "reply", FIRST, "reply"],
+			opened: [],
+		},
+		{
+			name: "a plain abort with no move",
+			stay: true,
+			edit: h => h.s.abort(),
+			left: [EARLIER, "reply", EXPLICIT, "reply", FIRST, "reply"],
+			opened: [EARLIER, "reply", EXPLICIT, "reply", FIRST, "reply"],
+		},
+		{
+			name: "a branch at EARLIER after a tree navigation",
+			edit: h => h.s.branch(userEntryId(h.s, EARLIER)),
+			left: [EARLIER, "reply", EXPLICIT, "reply"],
+			opened: [FIRST, "reply"],
+		},
+	])("saves the accepted prompt ahead of its aborted reply in its own session after $name", async row => {
+		const { h, written, running } = await acceptedWhileSavesWait(row.stay);
+		await h.s.sessionManager.flush();
+		const file = h.s.sessionManager.getSessionFile();
+		if (!file) throw new Error("Expected a persisted session");
+		await row.edit(h);
+		written.resolve();
+		await h.s.settleInFlightMessagePersistence();
+		await h.s.abort();
+		await running.catch(() => undefined);
+		await h.s.waitForIdle();
+		await h.s.settleInFlightMessagePersistence();
+		await h.s.sessionManager.flush();
+		const left = await SessionManager.open(file);
+		const reopened = savedSteps(left);
+		await left.close();
+
+		expect({ left: reopened, opened: steps(h) }).toEqual({
+			left: row.left,
+			opened: { transcript: row.opened, saved: row.opened },
+		});
+	});
+
+	// Failure mode: a new session or a switch starts while the run is idle and its saves still wait behind an earlier
+	// write: nothing ended while disconnected, so nothing makes the transition wait, and the old conversation's saves run
+	// after the replacement, into the session it opens.
+	it.each<{ name: string; replace: (h: Harness) => Promise<unknown> }>([
+		{ name: "a new session", replace: h => h.s.newSession() },
+		{ name: "a switch to another session", replace: async h => h.s.switchSession(await targetSessionFile()) },
+	])("saves an idle run's waiting records in its own session when $name starts", async row => {
+		const h = startSession([answer, contentRefusal, answer, answer], {
+			sessionManager: "persisted",
+			settings: { "retry.enabled": false },
+		});
+		await explicit(h.s, EARLIER);
+		const file = h.s.sessionManager.getSessionFile();
+		if (!file) throw new Error("Expected a persisted session");
+		const { writing, written } = holdReportWrite(h);
+		await h.s.prompt(DECLINED, PERSON);
+		await writing.promise;
+		const replied = Promise.withResolvers<void>();
+		h.s.subscribe(event => {
+			if (event.type === "message_end" && event.message.role === "assistant") replied.resolve();
+		});
+		const running = h.s.prompt(FIRST, PERSON).catch(() => undefined);
+		await replied.promise;
+		await h.agent.waitForIdle();
+		await row.replace(h);
+		written.resolve();
+		await running;
+		await h.s.waitForIdle();
+		await h.s.settleInFlightMessagePersistence();
+		const left = await SessionManager.open(file);
+		const reopened = savedSteps(left);
+		await left.close();
+
+		expect({ left: reopened, opened: steps(h) }).toEqual({
+			left: [EARLIER, "reply", FIRST, "reply"],
+			opened: { transcript: [], saved: [] },
+		});
+	});
+
+	// Failure mode: the session is disposed in the same tick as a reply's message_end, as a host that closes at the
+	// reply does, or while the run's saves wait behind an earlier write: dispose drops the saves of messages that
+	// already ended, so the file a revival reopens lacks the reply, or the prompt and its reply, the person was shown.
+	it.each<{ name: string; held: boolean }>([
+		{ name: "in the same tick as the reply's message_end", held: false },
+		{ name: "while the run's saves wait behind an earlier write", held: true },
+	])("keeps the saves of what ended before a dispose $name", async row => {
+		const h = startSession(row.held ? [answer, contentRefusal, answer] : [answer, answer], {
+			sessionManager: "persisted",
+			settings: { "retry.enabled": false },
+		});
+		await explicit(h.s, EARLIER);
+		const file = h.s.sessionManager.getSessionFile();
+		if (!file) throw new Error("Expected a persisted session");
+		const report = row.held ? holdReportWrite(h) : undefined;
+		if (report) {
+			await h.s.prompt(DECLINED, PERSON);
+			await report.writing.promise;
+		}
+		let disposing: Promise<void> | undefined;
+		const replied = Promise.withResolvers<void>();
+		h.s.subscribe(event => {
+			if (event.type !== "message_end" || event.message.role !== "assistant") return;
+			if (!row.held) disposing = h.s.dispose();
+			replied.resolve();
+		});
+		const running = h.s.prompt(FIRST, PERSON).catch(() => undefined);
+		await replied.promise;
+		disposing ??= h.s.dispose();
+		report?.written.resolve();
+		await disposing;
+		await running;
+		const left = await SessionManager.open(file);
+		const reopened = savedSteps(left);
+		await left.close();
+
+		expect(reopened).toEqual([EARLIER, "reply", FIRST, "reply"]);
+	});
+
+	// Failure mode: the session is disposed while the run's saves wait behind two refusal reports: the first never
+	// finishes writing, and each waits out its own bound in turn, so the dispose's drain bound runs out first and the
+	// file closes before the saves behind the second report run; or the second report's write starts after dispose and
+	// fails with nothing left to observe it (an unhandled rejection, which fails the test run).
+	it("keeps the saves that wait behind two pending refusal reports when the session is disposed", async () => {
+		const DECLINED_AGAIN = "Request the provider declines again";
+		const h = startSession([answer, contentRefusal, contentRefusal, answer], {
+			sessionManager: "persisted",
+			settings: { "retry.enabled": false },
+		});
+		await explicit(h.s, EARLIER);
+		const file = h.s.sessionManager.getSessionFile();
+		if (!file) throw new Error("Expected a persisted session");
+		const reportDir = h.s.sessionManager.getArtifactsDir();
+		const writing = Promise.withResolvers<void>();
+		let reportWrites = 0;
+		const mkdir = fs.promises.mkdir;
+		vi.spyOn(fs.promises, "mkdir").mockImplementation(async function (this: typeof fs.promises, ...args) {
+			if (args[0] === reportDir) {
+				reportWrites++;
+				if (reportWrites > 1) throw new Error("The report directory is gone");
+				writing.resolve();
+				await Promise.withResolvers<void>().promise;
+			}
+			await mkdir.apply(this, args);
+		});
+		await h.s.prompt(DECLINED, PERSON);
+		await writing.promise;
+		await h.s.prompt(DECLINED_AGAIN, PERSON);
+		const replied = Promise.withResolvers<void>();
+		h.s.subscribe(event => {
+			if (event.type === "message_end" && event.message.role === "assistant" && step(event.message) === "reply") {
+				replied.resolve();
+			}
+		});
+		const running = h.s.prompt(FIRST, PERSON).catch(() => undefined);
+		await replied.promise;
+		await h.s.dispose();
+		await running;
+		const left = await SessionManager.open(file);
+		const reopened = savedSteps(left);
+		await left.close();
+
+		expect({ reopened, reportWrites }).toEqual({ reopened: [EARLIER, "reply", FIRST, "reply"], reportWrites: 1 });
+	}, 15_000);
+
+	// Failure mode: dispose lands after the run took the person's steer at its boundary and before its next request goes
+	// out: the request is sent anyway, with the steer, its reply saved after dispose; or the steer, untaken input since
+	// its request never went out, or the follow-up still queued is saved.
+	it("sends nothing after dispose and saves no input a request stopped by dispose took", async () => {
+		const streaming = Promise.withResolvers<void>();
+		const proceed = Promise.withResolvers<void>();
+		const h = startSession([streamThen(streaming, proceed.promise, stream => finishWithToolCall(stream)), answer], {
+			sessionManager: "persisted",
+			settings: { "retry.enabled": false },
+		});
+		const running = h.s.prompt(FIRST, PERSON).catch(() => undefined);
+		await streaming.promise;
+		const file = h.s.sessionManager.getSessionFile();
+		if (!file) throw new Error("Expected a persisted session");
+		await h.s.steer(NEXT, undefined, PERSON);
+		await h.s.followUp(EXPLICIT, undefined, PERSON);
+		let from: number | undefined;
+		// Dispose begins once the run has taken the steer into its next request, before that request's gate is asked.
+		h.agent.addBeforeModelCallHook((_signal, context) => {
+			if (from !== undefined || !JSON.stringify(context.messages).includes(NEXT)) return;
+			from = h.provider.requests.length;
+			h.s.beginDispose();
+		});
+		proceed.resolve();
+		await running;
+		await h.s.dispose();
+		const left = await SessionManager.open(file);
+		const reopened = savedSteps(left);
+		await left.close();
+
+		expect({ sent: from === undefined ? undefined : h.provider.requests.length - from, reopened }).toEqual({
+			sent: 0,
+			reopened: [FIRST, "call", "result"],
+		});
 	});
 
 	// Failure mode: a live tree navigation lands before the provider accepts the person's request, and its reply is
@@ -7496,6 +8290,27 @@ describe("a live history edit that removes the running prompt", () => {
 
 		const chain = [EARLIER, "reply", FIRST, "call", "result", "result", "result", "reply"];
 		expect({ redraws, ...steps(h) }).toEqual({ redraws: [calls.length], transcript: chain, saved: chain });
+	});
+
+	// Failure mode: a live tree navigation lands before the provider accepts the person's request, and the request is
+	// aborted: the redraw comes before the aborted reply's save, so a consumer that reads the saved branch at the redraw
+	// (the collab host forwards entries and events in emission order) misses the reply, and no later event brings it.
+	it("redraws the transcript after the save of a never-accepted request's aborted reply", async () => {
+		const { h, gate, running } = await runningPrompt(writtenThenAborted);
+		await h.s.navigateTree(replyBefore(h.s, FIRST), {});
+		const atRedraw: string[][] = [];
+		h.s.subscribe(event => {
+			if (event.type === "transcript_rewritten") atRedraw.push(savedSteps(h.s.sessionManager));
+		});
+		const aborting = h.s.abort();
+		gate.release();
+		await aborting;
+		await running.catch(() => undefined);
+		await h.s.waitForIdle();
+		await h.s.settleInFlightMessagePersistence();
+
+		const chain = [EARLIER, "reply", FIRST, "reply"];
+		expect({ atRedraw, ...steps(h) }).toEqual({ atRedraw: [chain], transcript: chain, saved: chain });
 	});
 
 	// Failure mode: a live tree navigation lands before the provider accepts the person's request, the reply calls

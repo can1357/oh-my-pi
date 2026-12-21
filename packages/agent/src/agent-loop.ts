@@ -1595,6 +1595,7 @@ async function runLoopBody(
 		reportInputSent(config, unreportedInput);
 		unreportedInput = undefined;
 	};
+	const gatePresent = (): boolean => config.hasBeforeModelCall?.() ?? config.beforeModelCall !== undefined;
 	const endAbortedBeforeModel = async (messages: AgentMessage[], turnOpen: boolean): Promise<boolean> => {
 		// A refusal the run accepted before the cancellation stays its outcome: the turn ends as refused, not here.
 		if (!signal?.aborted || !config.isUndeliveredQueuedMessage || record.refusal) return false;
@@ -1798,7 +1799,9 @@ async function runLoopBody(
 					owner.complete();
 					if (signal?.aborted && (await endAbortedBeforeModel(turnMessages, turnOpen))) return;
 					preparedProviderCall.liveSteering = openLiveSteering(config, signal, preparedProviderCall);
-					gateResult = (await config.beforeModelCall?.(preparedProviderCall.context, signal)) || undefined;
+					gateResult = gatePresent()
+						? (await config.beforeModelCall?.(preparedProviderCall.context, signal)) || undefined
+						: undefined;
 					prep.laps.lap("beforeModelCallMs");
 					owner.complete();
 				} catch (error) {
@@ -1813,7 +1816,7 @@ async function runLoopBody(
 					throw error;
 				}
 				if (signal?.aborted && (await endAbortedBeforeModel(turnMessages, turnOpen))) return;
-				if (config.beforeModelCall && signal?.aborted) {
+				if (gatePresent() && signal?.aborted) {
 					gateResult = { stop: true };
 				}
 				if (gateResult?.stop) {

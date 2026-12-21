@@ -2546,6 +2546,62 @@ describe("agentLoop pre-model-call gate", () => {
 		expect(mock.calls).toHaveLength(0);
 	});
 
+	// Failure mode: a gate added while a run is in flight (a host that starts disposing, or a hold that comes into force)
+	// is never asked by that run, so its next call goes out.
+	it("stops a run's next call at a gate added while the run is in flight", async () => {
+		const executing = Promise.withResolvers<void>();
+		const proceed = Promise.withResolvers<void>();
+		const mock = createMockModel({ responses: [{ content: [call("probe", {}, "tool-1")] }, DONE] });
+		const agent = new Agent({ streamFn: mock.stream });
+		agent.setTools([
+			tool({
+				name: "probe",
+				execute: async () => {
+					executing.resolve();
+					await proceed.promise;
+					return { content: [{ type: "text", text: "probed" }] };
+				},
+			}),
+		]);
+
+		const prompt = agent.prompt("start");
+		await executing.promise;
+		agent.addBeforeModelCall(() => ({ stop: true, reason: "added mid-run" }));
+		proceed.resolve();
+		await prompt;
+
+		expect(mock.calls).toHaveLength(1);
+	});
+
+	// Failure mode: an abort before the next request ends the run as a clean stop instead of an aborted reply, so
+	// `/retry` finds no interrupted turn to take: with no gate installed (the abort lands in a pre-model hook), or while
+	// an installed gate waits.
+	it.each([
+		{ name: "no gate installed", gated: false },
+		{ name: "a gate waiting", gated: true },
+	])("ends an abort before the next request with $name as an interrupted turn", async row => {
+		const mock = createMockModel({ responses: [{ content: ["should not be reached"] }] });
+		const agent = new Agent({ streamFn: mock.stream });
+		const entered = Promise.withResolvers<void>();
+		const waitForAbort = async (signal: AbortSignal | undefined) => {
+			entered.resolve();
+			await abortedWithin(signal, 60_000);
+		};
+		if (row.gated) agent.addBeforeModelCall((_context, signal) => waitForAbort(signal));
+		else agent.addBeforeModelCallHook(signal => waitForAbort(signal));
+
+		const prompt = agent.prompt("start");
+		await entered.promise;
+		agent.abort();
+		await prompt;
+
+		const last = agent.state.messages.at(-1);
+		expect({ calls: mock.calls.length, last: last?.role === "assistant" ? last.stopReason : last?.role }).toEqual({
+			calls: 0,
+			last: "aborted",
+		});
+	});
+
 	const softChoice = (reminder: AgentMessage, toolName = "resolve") => ({
 		soft: true as const,
 		id: "preview-1",

@@ -597,6 +597,13 @@ export interface AgentLoopConfig extends SimpleStreamOptions, AgentToolCallingOp
 	beforeModelCall?: AgentBeforeModelCall;
 
 	/**
+	 * Whether a `beforeModelCall` gate is installed now. When given, the loop asks it at each model call: it calls
+	 * `beforeModelCall` only while this is true, and only then does an abort before the request end the run as a gate
+	 * stop. Without it, a defined `beforeModelCall` counts as installed for the whole run.
+	 */
+	hasBeforeModelCall?: () => boolean;
+
+	/**
 	 * Called once per provider request as it is handed to the stream function: after `beforeModelCall`, cancellation
 	 * checks and provider-context transforms. Its send admission may still refuse it.
 	 */

@@ -895,6 +895,12 @@ export class PromptDroppedError extends Error {
 	}
 }
 
+/** Why a session that is shutting down hands back a prompt or message ({@link DroppedPrompt.reason}). */
+export const SESSION_DISPOSED_DROP_REASON = "The session is shutting down: the message was not sent.";
+
+/** The error a session that is shutting down rejects a side request or transcript change with. */
+export const SESSION_DISPOSED_ERROR = "Session is disposed.";
+
 /**
  * A transcript snapshot ({@link AgentSession.fork} at an entry, a /btw branch) was
  * refused because a turn, user command, or maintenance pass could still write into
@@ -1800,11 +1806,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#removeSessionGate: (() => void) | undefined;
 	/** Whether the refusal's hold stands, as {@link #refusalInForce} last read it: the gate's hold part is active. */
 	#holdGateActive = false;
-	/**
-	 * Whether the open run is the claim of a prompt admitted after dispose: dispose discards the history and queues, and
-	 * a prompt entered after it is a new owner that may send, carrying nothing from before.
-	 */
-	#runAdmittedAfterDispose = false;
 	/** Whether the hold stopped the open run at a model call: its end withholds what it recorded ({@link #withholdStoppedRunInput}). */
 	#holdStoppedRun = false;
 	/** A turn ended on its own since the last run-stopping user interrupt, so background
@@ -1998,6 +1999,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#autolearnCaptureTask: Promise<void> | undefined;
 	#isDisposed = false;
 	#modelDiscoveryAbortController = new AbortController();
+	/** Aborted by dispose: a refusal report still being written stops holding the saves queued behind it. */
+	#refusalReportAbort = new AbortController();
 	/** Process-wide by default (double-spend safety across sessions); injectable for tests. */
 	#resetCoordinator: CodexAutoRedeemCoordinator;
 	/** Each turn stream may adopt a peer's confirmed reset once, not retry on it indefinitely. */
@@ -2171,16 +2174,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#activeAgentPromptGeneration = this.#promptGeneration;
 	/**
 	 * The {@link #promptGeneration} bumps a branch or tree navigation made: those move the history a live loop records
-	 * into and replace no conversation, unlike every other bump (an abort, a new session, a switch).
+	 * into and replace no conversation.
 	 */
 	#historyMoves = 0;
 	/**
-	 * The {@link #promptGeneration} bumps of plain aborts ({@link abort}), not a session transition's: those stop the run
-	 * and replace no conversation, so a save of a message that already ended still runs ({@link #saveGeneration}).
+	 * The {@link #promptGeneration} bumps of aborts ({@link abort}), a session transition's included, and of dispose: those
+	 * stop the run and replace no conversation, so a save of a message that already ended still runs
+	 * ({@link #saveGeneration}). A transition finishes those saves before it replaces the conversation
+	 * ({@link #abortDisconnected}), and dispose before it closes the file.
 	 */
-	#plainAbortGenerations = 0;
-	/** Set by a session transition right before its {@link abort} call: that abort's bump replaces the conversation. */
-	#transitionAbortPending = false;
+	#abortGenerations = 0;
 	/** The latest transcript rebuild of a branch or tree navigation. */
 	#historyRebuild: HistoryRebuild | undefined;
 	/** Bumped by newSession()/switchSession() at the same point they clear the pending IRC/aside
@@ -3701,6 +3704,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				holding: this.#refusalInForce() ? this.#hold.generation : undefined,
 			}),
 			injectIdle: async delivered => {
+				// A session shutting down starts nothing: the failed dispatch rejects every receipt with this error, and the
+				// record below drops what it would keep without a run.
+				if (this.#isDisposed) throw new Error(SESSION_DISPOSED_ERROR);
 				const first = delivered[0];
 				if (!first) return;
 				const messages = this.#withPreludeGuide(delivered);
@@ -3747,7 +3753,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					void this.#finishTurnObservation(observation, turnError);
 				}
 			},
-			recordWithoutTurn: messages => this.#recordWithoutTurn(messages),
+			recordWithoutTurn: messages => {
+				if (!this.#isDisposed) this.#recordWithoutTurn(messages);
+			},
 			scheduleIdleFlush: run => {
 				this.#idleYieldFlush = run;
 				this.#openIdleDeliveryWindow();
@@ -6418,8 +6426,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * persisting handler: the turn it cuts short mid-stream, the results it gives
 	 * that turn's calls or a running tool, and input the agent held until the
 	 * provider accepted its request (a prompt behind its derived notice). Record
-	 * them as their `message_end` would, before the transition rewrites or leaves
-	 * the session; otherwise the session file lacks what the transcript holds,
+	 * them as their `message_end` would, behind the saves queued before the
+	 * disconnect and before the transition rewrites or leaves the session;
+	 * otherwise the session file lacks what the transcript holds,
 	 * and a call is left without a result that replay fills in with a synthetic
 	 * one. A tool result qualifies only when the turn that made its call is on
 	 * the branch: the last assistant turn before the disconnect, persisted at its
@@ -6435,6 +6444,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// Once per disconnect: the transition may replace the agent's messages next (compaction, reset).
 		this.#disconnectedMessageCount = undefined;
 		const messages = this.agent.state.messages;
+		if (messages.length <= start) return;
 		let lastAssistant: AgentMessage | undefined;
 		for (let index = Math.min(start, messages.length) - 1; index >= 0 && !lastAssistant; index--) {
 			if (messages[index].role === "assistant") lastAssistant = messages[index];
@@ -6444,24 +6454,29 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				? lastAssistant.content.flatMap(block => (block.type === "toolCall" ? [block.id] : []))
 				: [],
 		);
-		// A save can rewrite the transcript (a loop's earlier records go in ahead of its reply): walk what ended here.
-		for (const message of messages.slice(start)) {
-			if (message.role === "toolResult") {
-				if (!knownCalls.has(message.toolCallId)) continue;
-				if (semanticToolResult(message.toolName, message)?.toolName === "rewind") continue;
-			}
-			if (message.role === "custom" || message.role === "hookMessage") {
-				// Custom entries have no persistence key; one already saved carries its entry id.
-				if (sessionEntryIdOf(message) === undefined) {
-					await this.#persistMessageEnd(message, this.#saveGeneration(), this.#placeInRunChain(message));
+		const ended = messages.slice(start);
+		const saveGeneration = this.#saveGeneration();
+		// One queue item: a redraw a save here requests waits for the whole replay. A save can rewrite the transcript (a
+		// loop's earlier records go in ahead of its reply): walk what ended here.
+		await this.#queuePersistence(ended, async () => {
+			for (const message of ended) {
+				if (message.role === "toolResult") {
+					if (!knownCalls.has(message.toolCallId)) continue;
+					if (semanticToolResult(message.toolName, message)?.toolName === "rewind") continue;
 				}
-				continue;
+				if (message.role === "custom" || message.role === "hookMessage") {
+					// Custom entries have no persistence key; one already saved carries its entry id.
+					if (sessionEntryIdOf(message) === undefined) {
+						await this.#persistMessageEnd(message, saveGeneration, this.#placeInRunChain(message));
+					}
+					continue;
+				}
+				await this.#persistMessageEnd(message, saveGeneration, this.#placeInRunChain(message));
+				if (message.role === "assistant" && this.#onSelectedBranch(message)) {
+					for (const block of message.content) if (block.type === "toolCall") knownCalls.add(block.id);
+				}
 			}
-			await this.#persistMessageEnd(message, this.#saveGeneration(), this.#placeInRunChain(message));
-			if (message.role === "assistant" && this.#onSelectedBranch(message)) {
-				for (const block of message.content) if (block.type === "toolCall") knownCalls.add(block.id);
-			}
-		}
+		});
 	}
 
 	/**
@@ -6493,10 +6508,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	async #persistMessageEnd(message: AgentMessage, saveGeneration: number, place?: RunChainPlace): Promise<void> {
-		// Session transitions may replace the transcript before a queued commit runs: never append the previous
-		// conversation to the replacement session. A plain abort replaces none, so what ended before it is still recorded;
-		// nor does a branch or tree navigation, so a loop's reply or tool result is still recorded where the move left the
-		// history, behind what it answers.
+		// Only an abort, dispose or a history move keeps a queued save. An abort or dispose replaces no conversation, so
+		// what ended before it is still recorded, and a transition records it before it replaces the conversation
+		// ({@link #abortDisconnected}). A branch or tree navigation leaves a loop's reply or tool result to be recorded
+		// where the move left the history, behind what it answers. Any other bump of the prompt generation drops what is
+		// still queued.
 		if (this.#saveGeneration() !== saveGeneration && this.#recordGeneration() !== place?.generation) {
 			// What is dropped may be the live loop's input: its next reply looks for it on the selected branch again.
 			if (this.#runChain) this.#runChain.verified = undefined;
@@ -6520,7 +6536,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				return at < 0 ? transcript.length : at;
 			})
 		) {
-			void this.#emitSessionEvent({ type: "transcript_rewritten" });
+			this.#requestTranscriptRedraw();
 		}
 		// A refused turn stays out of the transcript (#persistSessionMessageIfMissing
 		// skips it); keep a non-context record of it instead, with the provider frames
@@ -6541,9 +6557,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#persistSessionMessageIfMissing(message);
 	}
 
-	/** {@link #promptGeneration} net of {@link #plainAbortGenerations}: what a queued save must still match. */
+	/** {@link #promptGeneration} net of {@link #abortGenerations}: what a queued save must still match. */
 	#saveGeneration(): number {
-		return this.#promptGeneration - this.#plainAbortGenerations;
+		return this.#promptGeneration - this.#abortGenerations;
 	}
 
 	/** {@link #saveGeneration} net of {@link #historyMoves}: what a loop's queued reply or tool result must still match. */
@@ -6689,8 +6705,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * earlier records, the held records `request` carried in place, then its input, once and in the chain's order, each
 	 * consuming its mark, and every mark of the request's own input goes. The transcript then holds them, from the first
 	 * record the branch lacked or did not show, in the chain's order right after the last saved record outside them,
-	 * and one redraw follows the saves still queued. A new session or switch since the acceptance, which changed the
-	 * record `generation`, drops it.
+	 * and one redraw follows the saves still queued. A bump of the record `generation` since the acceptance, one neither
+	 * an abort's nor a history move's, drops it; a transition runs it before it replaces the conversation.
 	 */
 	#restoreRunChainAtAcceptance(request: ModelRequest, records: readonly AgentMessage[], generation: number): void {
 		if (this.#recordGeneration() !== generation) return;
@@ -6812,8 +6828,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * ends without one adds nothing to the history the move selected and no later request carries it without its call.
 	 * The transcript then holds them where the branch does: those recorded here right before `record`, and a record a move
 	 * left out of the transcript it rebuilt before the record's save, and one that ended before that rebuild, in the
-	 * chain's order. A change to the transcript here requests the one deferred redraw ({@link #requestTranscriptRedraw}),
-	 * and sends no message events, since views would draw those records at its tail.
+	 * chain's order. A repair of the transcript here requests the deferred redraw ({@link #requestTranscriptRedraw}) and
+	 * sends no message events, since views would draw those records at its tail; dropping a record
+	 * ({@link #dropFromTranscript}) redraws at once.
 	 */
 	#recordInRunChain(record: AgentMessage, { chain, rebuild }: RunChainPlace, index: number): void {
 		const recorded: number[] = [];
@@ -6941,7 +6958,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** Keep the shareable timeline separate from opt-in, request-tagged raw payloads; a write failure must not change recovery. */
 	async #saveRefusalReport(message: AssistantMessage): Promise<void> {
 		const dir = this.sessionManager.getArtifactsDir();
-		if (!dir) return;
+		// After dispose no report write starts: one started now could fail after the session closed, with nothing left to
+		// observe it.
+		if (!dir || this.#refusalReportAbort.signal.aborted) return;
 		let file = path.join(dir, refusalReportFileName(message));
 		let privateLog: string | undefined;
 		const { requestId, refusalTimeline } = message;
@@ -6951,7 +6970,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				privateLog = `: source=${refusalTimeline.source} observed_events=${refusalTimeline.events.length}\n${frames}`;
 		}
 		try {
-			// A session transition's abort awaits this write: a stalled disk must not hold the abort.
+			// A session transition's abort awaits this write: a stalled disk must not hold the abort. Dispose cancels the
+			// wait, so the saves queued behind it land before the file closes; the write itself goes on (nothing it calls
+			// takes a signal).
 			await withTimeout(
 				(async () => {
 					await fs.promises.mkdir(dir, { recursive: true, mode: 0o700 });
@@ -6964,6 +6985,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				})(),
 				3_000,
 				"Timed out saving refusal diagnostics",
+				this.#refusalReportAbort.signal,
 			);
 		} catch (error) {
 			logger.warn("Failed to save refusal diagnostics", { file, error: toError(error).message });
@@ -7126,7 +7148,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#settleRunState(): void {
 		this.#unacceptedPromptInput = new Set();
 		this.#holdStoppedRun = false;
-		this.#runAdmittedAfterDispose = false;
 		this.#runAuthority = false;
 		this.#requestAuthority = false;
 		this.#runChain = undefined;
@@ -8082,8 +8103,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/**
 	 * Installs the session's one before-model-call gate while a part of it is active (the refusal's hold stands, or the
-	 * session is disposed) and removes it otherwise: any before-model-call gate turns an abort before the next request
-	 * into a clean stop, which leaves no interrupted turn for `/retry`.
+	 * session is disposed) and removes it otherwise, so a model call while neither part applies makes no extra await for
+	 * it. The agent consults its gates at each model call: an install or a removal applies to a run already in flight.
 	 */
 	#syncSessionGate(): void {
 		if (this.#isDisposed || this.#holdGateActive) {
@@ -8098,9 +8119,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * The session's gate, its parts in one fixed order whatever order they were enabled in: the refusal's hold, then
 	 * disposal. The cost cap refuses before it, in its own model-call hook. The refusal's hold: while it stands a model
 	 * call needs authority stamped at entry (model `model-call-start`), the request's own explicit or own input, or its
-	 * run's, from a request of that run already accepted. Disposal: dispose is a reset that discards the history and
-	 * every queue, so nothing admitted before it is sent (held input, a retry, a drain, a resend, a prompt admitted
-	 * before it), while the run of a prompt admitted after it is a new owner and may send. A disposed session's gate
+	 * run's, from a request of that run already accepted. Disposal: once dispose begins the session starts nothing, so
+	 * no model call is sent (held input, a retry, a drain, a resend, the run in flight). A disposed session's gate
 	 * applies only while the session still owns the agent: once a later session takes the shared agent over, the gate
 	 * leaves that agent.
 	 */
@@ -8114,7 +8134,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#holdStoppedRun = true;
 			return { stop: true, reason: "An accepted refusal holds this run until an explicit request" };
 		}
-		if (this.#isDisposed && !this.#runAdmittedAfterDispose) return { stop: true, reason: "session disposed" };
+		if (this.#isDisposed) return { stop: true, reason: "session disposed" };
 		return undefined;
 	};
 
@@ -9784,14 +9804,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * Disconnect from the agent, then abort the live run, as a new session, a session switch and a foreground compaction
 	 * do before they reset: the abort's own drain must start nothing on the transcript they replace. The run's
 	 * `agent_end` then goes unanswered, so what its request took from the hold goes back where it was here, before the
-	 * reset keeps or drops it as it would had nothing taken it. Returns the disconnect generation for
+	 * reset keeps or drops it as it would had nothing taken it. The saves queued for the conversation it leaves finish
+	 * before it returns, so they land before the transition replaces it. Returns the disconnect generation for
 	 * {@link #reconnectToAgent}.
 	 */
 	async #abortDisconnected(options?: { goalReason?: "internal"; preserveCompaction?: boolean }): Promise<number> {
 		const disconnectGeneration = this.#disconnectFromAgent();
-		this.#transitionAbortPending = true;
 		await this.abort(options);
 		this.#holdCarryAgain();
+		await this.#messageEndPersistenceTail;
 		return disconnectGeneration;
 	}
 
@@ -9999,13 +10020,21 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	beginDispose(): void {
 		this.#independentMoveWriter.assertWritable();
 		this.#isDisposed = true;
-		// A prompt still in its setup ends there, as an abort ends it; a prompt entered from here on is a new owner.
+		// A prompt still in its setup ends there, as an abort ends it, and from here on the session starts nothing. What
+		// ended before it keeps its save, as after an abort.
 		this.#promptGeneration++;
+		this.#abortGenerations++;
+		// What waits queued now (pending next-turn messages, the agent's steers and follow-ups) was queued before dispose,
+		// and nothing runs after it: the queues go silently, as the end of dispose drops them (agent.reset).
+		this.#dropPendingNextTurnMessages();
+		this.#releaseQueuedTtsrReservations();
+		this.agent.clearAllQueues();
 		this.#wakeInFlightDrainWaiters();
 		this.#wakeQueueDrainWaiters();
 		for (const dispose of this.#disposers.splice(0)) dispose();
 		if (this.#runActive) this.#closeRun();
 		this.#modelDiscoveryAbortController.abort();
+		this.#refusalReportAbort.abort();
 		this.#allowQueuedMessageDrainRetry();
 		this.#usagePreflightReadyForNextModelCall = false;
 		this.#detachUsageBeforeQueueDequeue?.();
@@ -10019,6 +10048,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (this.agent.onInputSent === this.#inputSent) this.agent.onInputSent = undefined;
 		this.#holdGateActive = false;
 		this.#syncSessionGate();
+		// A cache-warming tick after onset would send a paid request whose usage the closing writer keeps.
+		if (this.#cacheWarmer) {
+			this.#cacheWarmer.onWarmed = undefined;
+			this.#cacheWarmer.onRefreshStart = undefined;
+			this.#cacheWarmer.onRefreshEnd = undefined;
+			this.#cacheWarmer.cancel();
+		}
 		this.#memory.cancelLocalMemoryStartup();
 		this.#titleGenerationAbortController.abort();
 		this.#abortAutolearnCapture();
@@ -10212,15 +10248,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	async #doDispose(options: AgentSessionDisposeOptions = {}): Promise<void> {
 		this.beginDispose();
-		// Stop cache warming before the drain windows below: an armed tick firing
-		// mid-dispose would issue a paid warm request and persist usage into the
-		// closing session writer.
-		if (this.#cacheWarmer) {
-			this.#cacheWarmer.onWarmed = undefined;
-			this.#cacheWarmer.onRefreshStart = undefined;
-			this.#cacheWarmer.onRefreshEnd = undefined;
-			this.#cacheWarmer.cancel();
-		}
 		this.#recordSessionExit(options.reason ?? "dispose");
 		this.#cancelExitRecorder?.();
 		this.#cancelExitRecorder = undefined;
@@ -10325,6 +10352,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				(async () => {
 					await this.agent.waitForIdle();
 					await this.#drainInFlightEventHandlers();
+					// A save no handler awaits (an acceptance's record, the disconnected replay) lands before the close.
+					await this.#messageEndPersistenceTail;
 				})(),
 				options.drainTimeoutMs ?? POST_PROMPT_DRAIN_TIMEOUT_MS,
 				"Timed out waiting for the active agent run to settle during dispose",
@@ -10504,6 +10533,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		//   - cancel this agent's async bash/task jobs so their completions can't
 		//     re-deliver stale tool output into the cleared conversation
 		//     (mirrors newSession()).
+		// Saves queued for what ended before the reset land first: the bump drops whatever is still queued.
+		await this.#messageEndPersistenceTail;
 		this.#promptGeneration++;
 		await this.#cancelPostPromptTasks();
 		this.#cancelOwnAsyncJobs();
@@ -11872,6 +11903,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** Compact the active session history. */
 	compact(customInstructions?: string, options?: CompactOptions): Promise<CompactionResult> {
 		if (this.#collabReplica) return Promise.reject(new CollabReplicaTurnError());
+		if (this.#isDisposed) return Promise.reject(new CompactionCancelledError(SESSION_DISPOSED_ERROR));
 		if (this.#sideCallHeld(options?.origin)) {
 			return Promise.reject(
 				new CompactionCancelledError("Compaction waits for an explicit request after a refused run."),
@@ -12960,6 +12992,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	async prompt(text: string, options?: PromptOptions): Promise<boolean> {
 		if (this.#collabReplica) throw new CollabReplicaTurnError();
+		if (this.#isDisposed) return this.#refuseDisposed(text, options);
 		return this.#promptWithAuthority(text, options, this.#entryAuthority("prompt", options), this.#hold.stamp());
 	}
 
@@ -13094,6 +13127,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * @throws {Error} when there is no conversation to resume.
 	 */
 	async resume(options?: { onAdmitted?: () => void }): Promise<void> {
+		if (this.#isDisposed) throw new PromptDroppedError();
 		while (this.#projectMoveInput) await this.#projectMoveInput.promise;
 		const onAdmitted = options?.onAdmitted;
 		// The resume is an explicit request, stamped here before any await.
@@ -13769,6 +13803,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			onPromptQueued?: PromptOptions["onPromptQueued"];
 		},
 	): Promise<boolean> {
+		if (this.#isDisposed) {
+			return this.#refuseDisposed(options?.queueChipText ?? this.#getCustomMessageTextContent(message), options);
+		}
 		const authority = this.#entryAuthority("prompt", options);
 		const entryGeneration = this.#hold.stamp();
 		// After a refused run custom input without authority waits, queued as a follow-up, for the next explicit prompt.
@@ -14499,6 +14536,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// the run that ended last holds it, or false for another pre-dispatch drop. The caller can hand back the
 		// unsent prompt. The run start is checked before setup: its judges, memory, hooks and compaction can make
 		// model calls of their own.
+		// Once dispose began the session starts nothing: input that entered before it ends here, as an abort ends a
+		// prompt in setup.
+		if (this.#isDisposed) return false;
 		if (this.#refusalHolds(options.authority)) return "held";
 		const inFlightEpoch = this.#beginInFlight();
 		// Client ownership is reserved by #prompt before dispatch preprocessing
@@ -14510,8 +14550,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const setupAbort = new AbortController();
 		this.#promptSetupAbortController = setupAbort;
 		const entryGeneration = options.entryGeneration ?? this.#hold.stamp();
-		// Dispose discards the history and queues: a prompt entered after it is a new owner, carrying nothing from before.
-		const admittedAfterDispose = this.#isDisposed;
 		let setupActive = true;
 		// Latched: once setup loses its authority, a later end of the hold does not renew it.
 		const maintenanceOwner: MaintenanceOwner = {
@@ -14520,7 +14558,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				(setupActive &&=
 					!setupAbort.signal.aborted &&
 					this.#promptGeneration === generation &&
-					this.#isDisposed === admittedAfterDispose &&
+					!this.#isDisposed &&
 					(options.authority !== undefined || !this.#refusalInForce())),
 		};
 		// An explicit prompt's message is the claim's own input: the request that sends it takes its stamp.
@@ -14877,7 +14915,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 							if (!busy && this.agent.state.isStreaming) {
 								setupActive = false;
 								runStarted = true;
-								this.#runAdmittedAfterDispose = admittedAfterDispose;
 								if (options.authority) this.#requestAuthority = true;
 								this.#unacceptedPromptInput = promptInput;
 							}
@@ -14886,15 +14923,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						this.#allowQueuedMessageDrainRetry();
 						// The explicit prompt carries what refusals up to its stamp held, after it in its first request: held
 						// next-turn messages and deliveries in its own messages, held queued input in that request's batch.
-						if (!admittedAfterDispose) this.#releaseHeld(entryGeneration);
-						const additions = admittedAfterDispose ? [] : this.#takeHeldAdditions(entryGeneration);
+						this.#releaseHeld(entryGeneration);
+						const additions = this.#takeHeldAdditions(entryGeneration);
 						messages.push(...additions);
 						const claimed = prompt();
 						if (this.agent.state.isStreaming) {
 							setupActive = false;
 							runStarted = true;
 							this.#requestAuthority = true;
-							this.#runAdmittedAfterDispose = admittedAfterDispose;
 							this.#unacceptedPromptInput = promptInput;
 							return claimed;
 						}
@@ -15174,6 +15210,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * Queue a steering message to interrupt the agent mid-run.
 	 */
 	async steer(text: string, images?: ImageContent[], options?: SteerOptions): Promise<void> {
+		if (this.#isDisposed) {
+			this.#refuseDisposed(text, { images, richText: options?.richText });
+			return;
+		}
 		if (text.startsWith("/")) {
 			this.#throwIfExtensionCommand(text);
 		}
@@ -15242,6 +15282,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * flipping advisor auto-resume.
 	 */
 	async followUp(text: string, images?: ImageContent[], options?: FollowUpOptions): Promise<void> {
+		if (this.#isDisposed) {
+			this.#refuseDisposed(text, { images, richText: options?.richText });
+			return;
+		}
 		if (text.startsWith("/")) {
 			this.#throwIfExtensionCommand(text);
 		}
@@ -15737,10 +15781,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#reportDroppedPrompt(
 		text: string,
 		options: Pick<PromptOptions, "images" | "richText" | "synthetic"> | undefined,
-		followUps: PromptFollowUps | undefined,
+		followUps: PromptFollowUps | readonly PromptFollowUp[] | undefined,
 		reason?: string,
 	): void {
-		const unsent = followUps?.handBack() ?? [];
+		const unsent = followUps === undefined ? [] : "handBack" in followUps ? followUps.handBack() : [...followUps];
 		if (options?.synthetic) return;
 		this.#promptDropped?.({
 			text: this.#providerBoundary.obfuscateText(text) ?? text,
@@ -15749,6 +15793,19 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			...(reason !== undefined && { reason }),
 			...(unsent.length > 0 && { followUps: unsent }),
 		});
+	}
+
+	/**
+	 * Hand back a prompt or message entered once dispose began: a session that is shutting down starts nothing. Resolves
+	 * as a dropped prompt does, or throws {@link PromptDroppedError} under `throwOnDrop`.
+	 */
+	#refuseDisposed(
+		text: string,
+		options: Pick<PromptOptions, "images" | "richText" | "synthetic" | "followUps" | "throwOnDrop"> | undefined,
+	): true {
+		this.#reportDroppedPrompt(text, options, options?.followUps, SESSION_DISPOSED_DROP_REASON);
+		if (options?.throwOnDrop) throw new PromptDroppedError();
+		return true;
 	}
 
 	/**
@@ -16338,6 +16395,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			origin?: InputOrigin;
 		},
 	): Promise<boolean> {
+		if (this.#isDisposed) throw new PromptDroppedError();
 		const authority = this.#entryAuthority("send", options);
 		const entryGeneration = this.#hold.stamp();
 		return this.#admitSubmission(() => this.#sendCustomMessage(message, options, authority, entryGeneration));
@@ -16695,6 +16753,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		content: string | (TextContent | ImageContent)[],
 		options?: SendUserMessageOptions,
 	): Promise<void> {
+		if (this.#isDisposed) throw new PromptDroppedError();
 		// Normalize content to text string + optional images
 		let text: string;
 		let images: ImageContent[] | undefined;
@@ -17932,8 +17991,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		/** Internal `/compact` startup keeps the manual-compaction marker alive while aborting the active turn. */
 		preserveCompaction?: boolean;
 	}): Promise<void> {
-		const plainAbort = !this.#transitionAbortPending;
-		this.#transitionAbortPending = false;
 		while (this.#projectMoveInput) await this.#projectMoveInput.promise;
 		const userInterrupt = isInterruptReason(options?.reason);
 		this.#pendingAbortErrorId = userInterrupt ? AIError.create(AIError.Flag.UserInterrupt) : undefined;
@@ -17971,7 +18028,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			for (const controller of this.#commandAbortControllers) controller.abort(options?.reason);
 			this.#recovery.abortRetry();
 			this.#promptGeneration++;
-			if (plainAbort) this.#plainAbortGenerations++;
+			this.#abortGenerations++;
 			// Cancel any awaited pre-dispatch setup (e.g. Hindsight auto-recall) so the
 			// admitted submission unwinds now instead of at the recall timeout (#12668).
 			this.#promptSetupAbortController?.abort(options?.reason);
@@ -18319,6 +18376,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 		}
 
+		// Saves queued for what ended before the fork land first, in the file it copies; its bump drops the rest.
+		await this.#messageEndPersistenceTail;
 		await this.flushToDisk();
 		// Work admitted during the hook or flush awaits would be copied mid-flight.
 		if (requireIdleFor) this.#assertIdleForSnapshot(requireIdleFor);
@@ -19581,6 +19640,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	async #retry(options?: { replayTools?: boolean }): Promise<boolean> {
+		if (this.#isDisposed) return false;
 		// The retry is an explicit request, stamped here before any await.
 		const entryGeneration = this.#hold.stamp();
 		const refused = this.#refusalInForce();
@@ -20054,6 +20114,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	async #runEphemeralTurn(args: EphemeralTurnOptions): Promise<EphemeralTurnResult> {
 		if (this.#collabReplica) throw new CollabReplicaTurnError();
+		if (this.#isDisposed) throw new Error(SESSION_DISPOSED_ERROR);
 		using _writer = this.#independentMoveWriter.enter();
 		const model = this.model;
 		if (!model) {
@@ -21265,6 +21326,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		sessionId: string,
 		images?: ImageContent[],
 	): Promise<{ cancelled: boolean; sessionFile: string | undefined }> {
+		if (this.#isDisposed) throw new Error(SESSION_DISPOSED_ERROR);
 		const queued = this.#enterSessionTransition(() =>
 			this.branchFromBtw(question, assistantMessage, leafId, sessionId, images),
 		);
@@ -21453,6 +21515,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			origin?: InputOrigin;
 		} = {},
 	): Promise<NavigateTreeResult> {
+		if (this.#isDisposed && options.summarize) throw new Error(SESSION_DISPOSED_ERROR);
 		// A branch summary is a request on the host's transcript; moving the replica's leaf alone sends none.
 		if (options.summarize && this.#collabReplica) throw new CollabReplicaTurnError();
 		if (options.summarize && this.#sideCallHeld(options.origin)) return { cancelled: true };

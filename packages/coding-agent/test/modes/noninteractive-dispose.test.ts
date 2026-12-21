@@ -15,6 +15,7 @@ function session(message: AssistantMessage, overrides: Partial<AgentSession>) {
 		sessionManager: SessionManager.inMemory(),
 		getLastAssistantMessage: () => message,
 		disableStopTimeTodoReminders: () => {},
+		setPromptDropped: () => {},
 		waitForRunEnd: async () => {},
 		prepareForHeadlessAdvisorDrain: () => {},
 		waitForIdle: async () => {},

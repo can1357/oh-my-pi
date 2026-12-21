@@ -643,9 +643,10 @@ describe("cost gate in a running session", () => {
 			const session = await createSession();
 			const output = captureOutput();
 
-			expect(await runPrintMode(session, { mode: "text", initialMessage: "first" })).toBe(
-				PRINT_MODE_COST_CAP_EXIT_CODE,
-			);
+			// Print mode disposes its session when it ends, and a disposed session refuses prompts: the capped first run
+			// goes through the session directly, so the second print run still has a live session.
+			await prompt(session, "first");
+			expect(session.costCapRefusal).toBeDefined();
 			cfgSessionMaxCost.override(session.settings, 10);
 			expect(await runPrintMode(session, { mode: "text", initialMessage: "second" })).toBe(0);
 			expect(output.stdout.join("")).toContain("Answer");
