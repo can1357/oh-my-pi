@@ -64,6 +64,8 @@ export const PREVIEW_LIMITS = {
 	DIFF_COLLAPSED_HUNKS: 8,
 	/** Max diff lines shown when collapsed (edit tool) */
 	DIFF_COLLAPSED_LINES: 40,
+	/** Scalar and count facts a structured report's summary line lists */
+	REPORT_FACTS: 4,
 } as const;
 
 /** Match a Markdown fenced-code opener and capture its indentation and marker. */
@@ -117,6 +119,8 @@ export const TRUNCATE_LENGTHS = {
 	LINE: 110,
 	/** Very short (task previews, badges) */
 	SHORT: 40,
+	/** A result card's summary line */
+	SUMMARY: 200,
 	/** Idle recap status line (~40-word LLM reply) */
 	RECAP: 280,
 } as const;

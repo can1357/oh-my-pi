@@ -73,6 +73,7 @@ test("a run's card shows the log its job writes under the file's name, else its 
 			mentions: () => undefined,
 			openMention() {},
 			job: id => (id === "bg_1" ? run : undefined),
+			receipted: () => false,
 		};
 		const call = new ToolCall({ id: "ship", name: "bash", presenter: bashPresenter, args: { command: "ship.py" } });
 		call.setRenderContext({ fleet });

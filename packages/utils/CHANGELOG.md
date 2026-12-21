@@ -5,6 +5,7 @@
 ### Added
 
 - `prompt.blocks(source)` lists the `{% block %}` and `{% slot %}` anchor names a template declares
+- Added `formatElapsed` to format a running duration as `12.3s`, `4m 05s` or `1h 02m` ([#21509](https://github.com/can1357/oh-my-pi/pull/21509) by [@Xytronix](https://github.com/Xytronix)).
 
 ## [19.8.3] - 2026-12-19
 

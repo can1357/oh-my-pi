@@ -7,6 +7,10 @@
 - Native view: `md` nodes carry the routed link schemes as `links`, and Tern's `link` action on one arrives as a `select` of the href, as the terminal painter sends it ([#23683](https://github.com/can1357/oh-my-pi/pull/23683) by [@materemias](https://github.com/materemias))
 - Added `holdFirstFrame` to `startHost` and `Host.releaseFirstFrame()`: a native surface opens at once but sends its document only once the app releases it (at most 10 s later), so Tern keeps showing what it shows until the document is whole.
 
+### Changed
+
+- Short `elapsed` times in the terminal now read like Tern's (`0.9s`, `4m 05s`, `1h 02m`) instead of `950ms`, `4m 5s` and `1h 2m` ([#21509](https://github.com/can1357/oh-my-pi/pull/21509) by [@Xytronix](https://github.com/Xytronix)).
+
 ## [19.8.5] - 2026-12-20
 
 ### Changed

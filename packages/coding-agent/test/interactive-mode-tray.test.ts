@@ -31,6 +31,7 @@ import { TempDir } from "@oh-my-pi/pi-utils";
 import { NATIVE_DOCK, NATIVE_TAIL } from "../src/ui/shell/dock";
 import { initTheme } from "../src/ui/theme/service";
 import { createModeTerminal, type ModeTerminal } from "./helpers/mode-terminal";
+import { transcriptText } from "./helpers/transcript-text";
 
 /** A node as the native backend describes it. */
 interface NativeNode {
@@ -530,6 +531,104 @@ describe("InteractiveMode tray", () => {
 		await unfocus.mock.results[0]?.value;
 		expect(mode.focusedAgentId).toBeUndefined();
 		expect(dockNode("omp.composer.focus")).toBeUndefined();
+	});
+
+	it("keeps main's drawn receipts across a view of another agent, so a delivery arriving meanwhile draws no second row", async () => {
+		const mode = await open();
+		sub("TrayNext", { session: childSession(new ModelRegistry(authStorage)), status: "running" });
+		const receipt = {
+			ref: "TrayReview",
+			kind: "agent",
+			name: "TrayReview",
+			status: "done",
+			summary: "All gates passed.",
+			report: "All gates passed.",
+			run: "TrayReview@5000",
+		};
+		session.sessionManager.appendCustomMessageEntry(
+			"fleet-receipt",
+			"TrayReview done",
+			true,
+			receipt,
+			"agent",
+			1,
+			true,
+		);
+		await mode.renderInitialMessages();
+		expect(transcriptText(mode.shell)).toContain("All gates passed.");
+
+		await mode.focusAgentSession("TrayNext");
+		const delivery = {
+			jobs: [{ jobId: "TrayReview", type: "task", status: "completed", durationMs: 1000, endTime: 5_000 }],
+		};
+		session.sessionManager.appendCustomMessageEntry("async-result", "", true, delivery, "agent", 2);
+		await mode.unfocusSession();
+		const text = transcriptText(mode.shell);
+		expect(text).toContain("All gates passed.");
+		expect(text).not.toContain("Background job completed");
+	});
+
+	it("hides a later delivery's row for a receipt drawn live while main is shown", async () => {
+		const mode = await open();
+		sub("TrayReview");
+		const { promise, resolve } = Promise.withResolvers<string>();
+		manager.register("task", "review", () => promise, { id: "TrayReview", agentId: "TrayReview" });
+		await traySynced();
+		resolve("All gates passed.");
+		await manager.getJob("TrayReview")?.promise;
+		await traySynced();
+		expect(transcriptText(mode.shell)).toContain("All gates passed.");
+
+		const endTime = manager.getJob("TrayReview")?.endTime;
+		const delivery = { jobs: [{ jobId: "TrayReview", type: "task", status: "completed", durationMs: 1, endTime }] };
+		mode.presentMessage({
+			role: "custom",
+			customType: "async-result",
+			content: "",
+			display: true,
+			details: delivery,
+			timestamp: Date.now(),
+		});
+		expect(transcriptText(mode.shell)).not.toContain("Background job completed");
+	});
+
+	it("draws a delivery's row again once a repaired main transcript no longer shows its receipt", async () => {
+		const mode = await open();
+		sub("TrayNext", { session: childSession(new ModelRegistry(authStorage)), status: "running" });
+		const manager = session.sessionManager;
+		const start = manager.appendCustomMessageEntry(
+			"fleet-sent",
+			"",
+			true,
+			{ ref: "TrayReview", text: "go" },
+			"user",
+			1,
+		);
+		const receipt = {
+			ref: "TrayReview",
+			kind: "agent",
+			name: "TrayReview",
+			status: "done",
+			summary: "All gates passed.",
+			report: "All gates passed.",
+			run: "TrayReview@5000",
+		};
+		manager.appendCustomMessageEntry("fleet-receipt", "TrayReview done", true, receipt, "agent", 2, true);
+		const delivery = {
+			jobs: [{ jobId: "TrayReview", type: "task", status: "completed", durationMs: 1000, endTime: 5_000 }],
+		};
+		manager.appendCustomMessageEntry("async-result", "", true, delivery, "agent", 3);
+		await mode.renderInitialMessages();
+		expect(transcriptText(mode.shell)).not.toContain("Background job completed");
+
+		// While another agent is viewed, main's history is rewritten without the receipt; the delivery stays.
+		await mode.focusAgentSession("TrayNext");
+		manager.branch(start);
+		manager.appendCustomMessageEntry("async-result", "", true, delivery, "agent", 3);
+		await mode.unfocusSession();
+		const text = transcriptText(mode.shell);
+		expect(text).not.toContain("All gates passed.");
+		expect(text).toContain("Background job completed [task] TrayReview");
 	});
 
 	it("lists the main session's live background jobs as job lines, never a job that runs an agent, until they settle", async () => {
