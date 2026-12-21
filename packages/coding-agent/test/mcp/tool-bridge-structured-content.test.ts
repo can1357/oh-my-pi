@@ -5,13 +5,16 @@ import { currentTheme, setCurrentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { resetSettingsForTest, Settings } from "../../src/config/settings";
 import { bridgeValueFromToolResult } from "../../src/eval/js/tool-bridge";
+import { createToolCommandHandler } from "../../src/exec/tool-command-host";
 import type { CustomToolContext, CustomToolResult } from "../../src/extensibility/custom-tools/types";
 import { CustomToolAdapter } from "../../src/extensibility/custom-tools/wrapper";
 import { MCPTool } from "../../src/mcp/tool-bridge";
 import type { MCPServerConnection, MCPToolCallParams, MCPToolCallResult } from "../../src/mcp/types";
 import { SessionManager } from "../../src/session/session-manager";
 import { wrapToolWithMetaNotice } from "../../src/tools/output-meta";
+import { createToolCommandState } from "../../src/tools/registry";
 import { toolText } from "../helpers/tool-text";
+import { fileToolSession } from "../helpers/Ucodingagen26";
 
 const restoreTheme = currentTheme();
 afterAll(() => setCurrentTheme(restoreTheme));
@@ -73,7 +76,39 @@ async function spillSession(prefix: string, settings: Record<string, unknown>) {
 const wrapMcp = (result: MCPToolCallResult) =>
 	wrapToolWithMetaNotice(CustomToolAdapter.wrap(toolFor(result), () => ({}) as CustomToolContext));
 
+function shellResult(result: MCPToolCallResult) {
+	const tool = wrapMcp(result);
+	const session = fileToolSession(process.cwd(), { isToolActive: name => name === "bash" });
+	const tools = new Map([[tool.name, tool]]);
+	session.toolCommands = createToolCommandState(session, tools, new Set(), new Set(tools.keys()));
+	const handler = createToolCommandHandler({ session, toolCallId: "shell" });
+	return handler({ name: tool.name, argv: [], cwd: session.cwd, stdin: "" });
+}
+
 describe("MCP bridge structuredContent", () => {
+	it.each(['  {"error":"CONFLICT","id":9007199254740993}', '[{"error":"invalid field"}]'])(
+		"marks the refusal for the model but preserves %s for shell and eval",
+		async payload => {
+			const refusal = { isError: true, content: [text(payload)] };
+			const result = await build(refusal);
+			const { value } = evalDetails("mcp__rhizome-mcp_list_issues", {}, result);
+			expect(result.isError).toBe(true);
+			expect(result.content).toEqual([text(`Error: ${payload}`)]);
+			expect(value.hasError).toBe(true);
+			expect(value.text).toBe(payload);
+			expect(await shellResult(refusal)).toEqual({ stdout: "", stderr: `${payload}\n`, exitCode: 1 });
+		},
+	);
+
+	it("keeps the error marker on bracketed diagnostics and mixed replies", async () => {
+		const diagnostic = { isError: true, content: [text("[invalid field]")] };
+		expect((await shellResult(diagnostic)).stderr).toBe("Error: [invalid field]\n");
+		const mixed = { isError: true, content: [text("[]")], structuredContent: { retry: false } };
+		const { value } = evalDetails("mcp__rhizome-mcp_list_issues", {}, await build(mixed));
+		expect(value.text).toStartWith("Error: []");
+		expect(value.text).toContain('"retry": false');
+	});
+
 	it("accepts structured content that is not an object", async () => {
 		// The modern revision allows any JSON value here, `null` included.
 		const empty = await build({ content: [text("done")], structuredContent: null });

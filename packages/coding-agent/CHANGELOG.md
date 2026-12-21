@@ -27,6 +27,7 @@
 ### Fixed
 
 - On Windows, eval `commit` stores symlink targets with `/` separators as Git for Windows does, so committed links no longer break on Linux and macOS or show as changed when untouched
+- Shell and direct eval `tool.*` callers can parse MCP errors that contain a single JSON object or array without stripping an `Error:` prefix; direct model calls keep the prefix and namespaced eval calls still throw it ([#22611](https://github.com/can1357/oh-my-pi/pull/22611) by [@Dave3991](https://github.com/Dave3991))
 - A snapcompact archive redrawn for another model now sends every frame that model's request budget allows, instead of dropping frames past 3 MB ([#23689](https://github.com/can1357/oh-my-pi/pull/23689) by [@materemias](https://github.com/materemias))
 - Fixed new sessions failing to start on Bun 1.5.0 with a missing `streamSimple` export from the legacy Pi compatibility module.
 - On Bun 1.5, an npm-installed omp no longer exits mid-startup when an extension imports `@oh-my-pi/pi-natives` ([#23748](https://github.com/can1357/oh-my-pi/pull/23748) by [@H4vC](https://github.com/H4vC)).

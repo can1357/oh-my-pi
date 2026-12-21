@@ -190,8 +190,11 @@ The full helper reference is `help://eval/judge`.
 
 ### MCP structured results
 
-MCP calls return an object with `text` and MCP-specific `details`. When the server
-supplies `structuredContent`, it is available as `details.structuredContent`:
+Direct MCP tool calls (`tool.mcp__example_page`) return an object with `text` and
+MCP-specific `details`. Namespaced MCP helpers return their bare, structured, or
+envelope value as documented in their generated help. For direct `tool.*` calls,
+when the server supplies `structuredContent` as a plain JSON object (not an
+array), it is available as `details.structuredContent`:
 
 ```js
 const result = await tool.mcp__example_page({});
@@ -202,17 +205,34 @@ console.log(page.next_cursor);
 ```
 
 Python callers use `result["details"].get("structuredContent")`. The property is
-absent when the server supplies no structured result; OMP does not infer it from
-JSON-looking text. Error results can also carry structured data, so check
-`hasError` before treating a payload as a successful result.
+absent when the server supplies no structured object, or supplies an array,
+primitive, or `null`; OMP renders non-null non-object values in `text` and does
+not infer the property from JSON-looking text. Error results can also carry
+structured objects, so check `hasError` before treating a payload as a successful
+result.
 
-`text` remains the model-facing rendering, including any JSON echo and output
-truncation notices. Truncation does not trim `details.structuredContent`: code
-receives the complete server-supplied object even when the rendering spills. Use
+For direct `tool.*` calls, when an error result contains exactly one content block
+and that text block is a single JSON payload (object or array), `text` preserves
+the original JSON with `hasError: true`. Mixed replies keep the `Error:` prefix.
+Direct model-facing content adds that prefix to the first block (tail-only output
+truncation can later discard it), and appends a structured object only when its
+value is not already echoed in the content, including a `{ result: ... }` wrapper.
+Namespaced MCP helpers such as `github.search()` throw the model-facing error text
+for server-returned tool refusals, including that `Error:` prefix; transport
+failures throw an `MCP failure` diagnostic instead.
+
+Otherwise, `text` concatenates the result's text blocks (including rendered
+structured values). Image blocks are surfaced as display output and `images`
+holds a placeholder string such as `(1 image displayed)` instead of base64. Eval
+requests programmatic execution, so the wrapper does not spill large results or
+append model-facing output notices: `details.meta` carries only metadata already
+supplied by the tool, and MCP response metadata is in `details.mcpMeta`.
+Model-facing output truncation can discard the head and its `Error:` prefix, while
+programmatic eval gets the complete result before that truncation. Use
 server-side pagination/bounds for large data and print only the fields needed
-by the model. The object is not validated against the server's output schema or
-treated as trusted. Ordinary tools keep their existing return shapes, including
-bare strings for text-only results without details.
+by the model. `details.structuredContent` is not validated against the server's
+output schema or treated as trusted. Ordinary tools keep their existing return
+shapes, including bare strings for text-only results without details.
 
 ### `completion()`
 
