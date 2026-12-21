@@ -8,9 +8,9 @@
  *   while the call is working), `╰─` and the delivery outcome.
  * - `wall`: `ⓘ vibe sessions (5) 3 on air · …`, then a mini terminal per
  *   worker card: status, cli badge, id (sweeping while it works), state,
- *   turns, turn age, model; its turn message, recent trace (two collapsed,
- *   six expanded), current tool, output tail (one/three), last activity,
- *   and the settled outcome in the bottom rail.
+ *   turns, turn age, completion estimate, model; its turn message, estimated
+ *   stage, recent trace (two collapsed, six expanded), current tool, output
+ *   tail (one/three), last activity, and the settled outcome in the bottom rail.
  */
 import type { UiNode } from "@oh-my-pi/pi-tui";
 import type { Block, PaintContext } from "@oh-my-pi/pi-tui/term/paint";
@@ -21,7 +21,7 @@ import { shimmerTiers } from "@oh-my-pi/pi-tui/term/painters/shimmer";
 import { shimmerText } from "@oh-my-pi/pi-tui/text/shimmer";
 import { truncate, wrap } from "@oh-my-pi/pi-tui/text/width";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
-import { formatDuration } from "@oh-my-pi/pi-utils";
+import { formatDuration, isRecord } from "@oh-my-pi/pi-utils";
 import type { TspElapsedProps, TspSpan } from "@oh-my-pi/pi-wire";
 import { oneLine } from "../../tools/agent-common";
 import { nodePlain, nodeStyle, plainText, spansOf } from "./agent-common";
@@ -158,6 +158,13 @@ function cardMark(cx: PaintContext, status: string | undefined, live: boolean): 
 	}
 }
 
+/** The `term.part` a wall card child carries: which slot of the terminal card paints it. */
+function termPart(node: UiNode): string | undefined {
+	const props = node.props();
+	const term = "term" in props ? props.term : undefined;
+	return isRecord(term) && typeof term.part === "string" ? term.part : undefined;
+}
+
 interface CardProps {
 	readonly head?: readonly TspSpan[];
 	readonly status?: string;
@@ -194,6 +201,8 @@ function paintCard(card: UiNode, cx: PaintContext, expanded: boolean): string[] 
 		const elapsedProps = elapsed.props() as TspElapsedProps;
 		parts.push(theme.fg("dim", formatDuration(elapsedAt(elapsed, elapsedProps, elapsedProps.stopped ?? cx.now()))));
 	}
+	const percent = meta?.children().find(child => termPart(child) === "percent");
+	if (percent) parts.push(theme.fg("accent", nodePlain(percent)));
 	const model = head[3];
 	if (model) parts.push(theme.fg("muted", oneLine(model.t, 40)));
 	const hook = theme.symbols.symbol("tree.hook");
@@ -211,7 +220,7 @@ function paintCard(card: UiNode, cx: PaintContext, expanded: boolean): string[] 
 			tool = `${theme.fg("accent", hook)} ${painted}`;
 			continue;
 		}
-		const part = (child.props() as { term?: { part?: string } }).term?.part;
+		const part = termPart(child);
 		const text = oneLine(nodePlain(child), TV_LINE_MAX);
 		switch (part) {
 			case "message":
@@ -226,6 +235,7 @@ function paintCard(card: UiNode, cx: PaintContext, expanded: boolean): string[] 
 			case "output":
 				outputs.push(`  ${theme.fg("muted", text)}`);
 				break;
+			case "stage":
 			case "activity":
 				body.push(`${theme.fg("dim", hook)} ${theme.fg("muted", text)}`);
 				break;

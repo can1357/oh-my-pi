@@ -41,6 +41,10 @@ export interface VibeScreenSnapshot {
 	turnStartedAt?: number;
 	/** Gist of the message that started the in-flight turn. */
 	turnMessage?: string;
+	/** The in-flight turn's latest completion self-estimate (0–100), when `task.completionProbe` produced one. */
+	completionPercent?: number;
+	/** Stage line from the same estimate as {@link completionPercent}. */
+	stage?: string;
 	currentTool?: string;
 	currentToolArgs?: string;
 	lastIntent?: string;
