@@ -928,7 +928,8 @@ function removeStoppedTestPluginStateDirs(tmpDir: string): void {
  * Whether a plugin path names the developer's plugin state (`subpath` of a root): it lies inside
  * one of {@link DEVELOPER_PLUGIN_STATE_ROOTS} as spelled, or under another spelling its
  * directory does (`getPluginsDir(home)` with a symlink to the home), or the path itself resolves
- * into the developer's `subpath` (a temp home whose `plugins` links to the developer's). The
+ * into a root (a temp home whose `plugins` links to any profile's) or into the developer's
+ * `subpath` (one that links to `~/.omp/plugins` where that links into a dotfiles checkout). The
  * spelled check comes first because `~/.omp/plugins` may be a symlink out of the config root
  * (into a dotfiles checkout) that is still the developer's.
  */
@@ -936,11 +937,11 @@ function isDeveloperPluginState(resolved: string, subpath: string): boolean {
 	if (DEVELOPER_PLUGIN_STATE_ROOTS.some(root => pathIsWithinLexical(root, resolved))) return true;
 	const realDir = comparablePath(path.dirname(resolved), { throughMissing: true });
 	const realPath = comparablePath(resolved, { throughMissing: true });
-	return DEVELOPER_PLUGIN_STATE_ROOTS.some(
-		root =>
-			pathIsWithinLexical(comparablePath(root, { throughMissing: true }), realDir) ||
-			pathIsWithinLexical(comparablePath(path.join(root, subpath), { throughMissing: true }), realPath),
-	);
+	return DEVELOPER_PLUGIN_STATE_ROOTS.some(root => {
+		const realRoot = comparablePath(root, { throughMissing: true });
+		if (pathIsWithinLexical(realRoot, realDir) || pathIsWithinLexical(realRoot, realPath)) return true;
+		return pathIsWithinLexical(comparablePath(path.join(root, subpath), { throughMissing: true }), realPath);
+	});
 }
 
 /**
