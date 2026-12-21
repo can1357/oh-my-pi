@@ -1031,6 +1031,30 @@ export function parseClaudePluginsRegistry(content: string): ClaudePluginsRegist
 	return data;
 }
 
+/**
+ * Project walk for third-party config dirs (`.agent[s]/`, `.claude/`): `ctx.cwd` and its
+ * ancestors, closest first, through `ctx.repoRoot` (or `ctx.home` without a repo).
+ *
+ * Home itself is skipped: its config dirs are user-level. Comparisons are canonical, so a
+ * `$HOME` reached through a symlink (`/home -> /var/home`) still matches a realpath cwd
+ * (issues #1116, #23128).
+ */
+export function getProjectWalkDirs(ctx: LoadContext): string[] {
+	const home = normalizePathForComparison(ctx.home);
+	const stop = normalizePathForComparison(ctx.repoRoot ?? ctx.home);
+	const dirs: string[] = [];
+	let current = ctx.cwd;
+	while (true) {
+		const here = normalizePathForComparison(current);
+		if (here !== home) dirs.push(current);
+		if (here === stop) break;
+		const parent = path.dirname(current);
+		if (parent === current) break;
+		current = parent;
+	}
+	return dirs;
+}
+
 /** Project discovery never examines home or shared temporary roots, or their ancestors. */
 export function getProjectDiscoveryCeilings(): ReadonlySet<string> {
 	const ceilings = new Set<string>();
