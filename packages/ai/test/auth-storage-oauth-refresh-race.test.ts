@@ -217,41 +217,6 @@ describe("AuthStorage OAuth refresh race", () => {
 		expect(rows).toMatchObject([{ refresh: "refresh-a-rotated" }, { refresh: "refresh-b-rotated" }]);
 	});
 
-	/** Run `request` while another process holds the database's write lock. */
-	async function whileLocked<T>(request: () => Promise<T>): Promise<T> {
-		const writer = new Database(dbPath);
-		writer.run("BEGIN IMMEDIATE");
-		try {
-			return await request();
-		} finally {
-			writer.run("ROLLBACK");
-			writer.close();
-		}
-	}
-
-	test("serves a stored fresh token while another process holds the write lock", async () => {
-		registerProvider(rejectGrant);
-		const [id] = await seed(fresh("access-0", "refresh-0"));
-
-		expect(await whileLocked(() => authStorage.keys.get(PROVIDER, "locked"))).toBe("access-0");
-		expect(await authStorage.keys.get(PROVIDER, "unlocked")).toBe("access-0");
-		expect(store.listCredentialBlocks([id!])).toEqual([]);
-	});
-
-	test("a refresh stopped by a locked store is retryable and does not block the account", async () => {
-		const provider = registerSingleUseProvider();
-		await seed(expired("access-0", "refresh-0"));
-		const blocked = vi.spyOn(store, "upsertCredentialBlock");
-
-		const error = await whileLocked(() =>
-			authStorage.keys.getWithCredential(PROVIDER, "locked").catch((caught: unknown) => caught),
-		);
-		expect(error).toBeInstanceOf(AIError.OAuthRefreshUnavailableError);
-		expect(provider.exchanges()).toBe(0);
-		expect(blocked).not.toHaveBeenCalled();
-		expect(await authStorage.keys.get(PROVIDER, "unlocked")).toBe("access-1");
-	});
-
 	test("serves the token in hand when a locked store stops the save", async () => {
 		registerProvider(rejectGrant);
 		const [id] = await seed(fresh("access-0", "refresh-0"));
@@ -263,20 +228,6 @@ describe("AuthStorage OAuth refresh race", () => {
 		expect(save).toHaveBeenCalledTimes(1);
 		expect(store.listCredentialBlocks([id!])).toEqual([]);
 	});
-
-	// These providers take the expiry from the token itself, so a stale stored one is corrected without an exchange.
-	test.each(["perplexity", "muse-code"])(
-		"serves a valid %s token whose expiry fix a locked store stops",
-		async provider => {
-			const claims = Buffer.from(JSON.stringify({ exp: Math.floor((Date.now() + 2 * HOUR) / 1000) }));
-			const access = `header.${claims.toString("base64url")}.signature`;
-			const [id] = await seedAs(provider, expired(access, "refresh-0"));
-
-			const served = await whileLocked(() => authStorage.keys.getWithCredential(provider, "locked"));
-			expect(served).toMatchObject({ apiKey: access, credentialId: id });
-			expect(store.listCredentialBlocks([id!])).toEqual([]);
-		},
-	);
 
 	test("a provider failure during refresh still blocks the account", async () => {
 		registerProvider(async () => {
@@ -892,6 +843,55 @@ describe("AuthStorage OAuth refresh race", () => {
 			store.close();
 			await openMain(path.join(tempDir, "agent.db"));
 		});
+
+		/** Run `request` while another process holds the database's write lock. */
+		async function whileLocked<T>(request: () => Promise<T>): Promise<T> {
+			const writer = new Database(dbPath);
+			writer.run("BEGIN IMMEDIATE");
+			try {
+				return await request();
+			} finally {
+				writer.run("ROLLBACK");
+				writer.close();
+			}
+		}
+
+		test("serves a stored fresh token while another process holds the write lock", async () => {
+			registerProvider(rejectGrant);
+			const [id] = await seed(fresh("access-0", "refresh-0"));
+
+			expect(await whileLocked(() => authStorage.keys.get(PROVIDER, "locked"))).toBe("access-0");
+			expect(await authStorage.keys.get(PROVIDER, "unlocked")).toBe("access-0");
+			expect(store.listCredentialBlocks([id!])).toEqual([]);
+		});
+
+		test("a refresh stopped by a locked store is retryable and does not block the account", async () => {
+			const provider = registerSingleUseProvider();
+			await seed(expired("access-0", "refresh-0"));
+			const blocked = vi.spyOn(store, "upsertCredentialBlock");
+
+			const error = await whileLocked(() =>
+				authStorage.keys.getWithCredential(PROVIDER, "locked").catch((caught: unknown) => caught),
+			);
+			expect(error).toBeInstanceOf(AIError.OAuthRefreshUnavailableError);
+			expect(provider.exchanges()).toBe(0);
+			expect(blocked).not.toHaveBeenCalled();
+			expect(await authStorage.keys.get(PROVIDER, "unlocked")).toBe("access-1");
+		});
+
+		// These providers take the expiry from the token itself, so a stale stored one is corrected without an exchange.
+		test.each(["perplexity", "muse-code"])(
+			"serves a valid %s token whose expiry fix a locked store stops",
+			async provider => {
+				const claims = Buffer.from(JSON.stringify({ exp: Math.floor((Date.now() + 2 * HOUR) / 1000) }));
+				const access = `header.${claims.toString("base64url")}.signature`;
+				const [id] = await seedAs(provider, expired(access, "refresh-0"));
+
+				const served = await whileLocked(() => authStorage.keys.getWithCredential(provider, "locked"));
+				expect(served).toMatchObject({ apiKey: access, credentialId: id });
+				expect(store.listCredentialBlocks([id!])).toEqual([]);
+			},
+		);
 
 		test("a forced or provider-401 refresh adopts a row another process rotated instead of exchanging", async () => {
 			const { exchanges, credentialId } = await singleUseLogin();
