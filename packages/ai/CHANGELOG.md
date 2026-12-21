@@ -2,6 +2,22 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added `thinkingTitles` to show short live titles of what Claude is working on instead of thinking summaries.
+- Image generation and editing now work through Stencil with `xai/grok-imagine-image-2.0` and `xai/grok-imagine-image`, with up to five reference images.
+
+### Changed
+
+- Strict tools on Claude Opus 5.6 and Sonnet 5.6 are no longer held to the optional and union parameter limits of earlier models.
+
+### Fixed
+
+- Fixed Gemini Decision judgments through OpenRouter failing with HTTP 422 when a question id has characters such as `/` or `:`, or when images accompany a structured state.
+- Fixed System One judgments a provider declined to answer being reported as malformed responses instead of refusals.
+- Fixed Claude Opus 5.6 and Sonnet 5.6 requests timing out during long thinking.
+- Fixed Claude Opus 5.6 and Sonnet 5.6 on Amazon Bedrock running at medium effort with thinking off.
+
 ## [19.8.8] - 2026-12-21
 
 ### Fixed

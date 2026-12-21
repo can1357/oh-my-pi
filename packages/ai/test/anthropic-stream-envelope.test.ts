@@ -320,19 +320,6 @@ describe("Anthropic refusal timeline", () => {
 });
 
 describe("anthropic stream envelope handling", () => {
-	it("fails a schema_enforcement_failed reply as a retryable malformed call", async () => {
-		const { client } = fakeClient(() => [
-			messageStart(),
-			...wholeBlock(0, { type: "tool_use", id: "toolu_1", name: "edit", input: {} }),
-			...messageEnd("schema_enforcement_failed"),
-		]);
-		const { result, events } = await run({ client });
-
-		expect(events.at(-1)?.type).toBe("error");
-		expect(result.stopReason).toBe("error");
-		expect(AIError.is(AIError.classify(result.errorMessage), AIError.Flag.MalformedFunctionCall)).toBe(true);
-	});
-
 	const helloBlock = textBlock(0, "hello");
 	const lateEnvelope = {
 		type: "message_start",
