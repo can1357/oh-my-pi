@@ -1815,7 +1815,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 					const { output: _output, ...frame } = details;
 					options.onUpdate?.({
 						content: [{ type: "text", text }],
-						details: withLiveDetails(backgrounded ? frame : (latestProgressDetails ?? {})),
+						details: withLiveDetails(backgrounded ? frame : { ...latestProgressDetails, job: jobId }),
 					});
 					await reported;
 				};
