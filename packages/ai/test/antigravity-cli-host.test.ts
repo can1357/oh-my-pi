@@ -1206,6 +1206,51 @@ describe("AgyHost on-disk conversations", () => {
 		}
 	});
 
+	it("checks the checkpoint again after refusing an oversized follow-up on a reattached ledger", async () => {
+		await using root = await TempDir.create();
+		const harness = new Harness(root.path());
+		const prompts: ContentBlock[][] = [];
+		const options = { schedule: harness.schedule, startTransport: toolLoop(harness, prompts) };
+		const first = new AgyHost(options);
+		const second = new AgyHost(options);
+		try {
+			const messages: Message[] = [user("read a")];
+			const parked = await run(first, harness, messages, harness.geminiDir, "v1");
+			const store = conversationStorePath(harness.geminiDir, harness.sessions[0]!);
+			using db = new Database(store);
+			db.transaction(() => {
+				for (const table of ["parent_references", "gen_metadata", "executor_metadata"]) {
+					db.run(`CREATE TABLE ${table} (idx INTEGER PRIMARY KEY)`);
+					db.run(`INSERT INTO ${table} VALUES (0)`);
+				}
+			})();
+			messages.push(parked.output, readResult(parked.output, "contents of a"));
+			const answer = await run(first, harness, messages, harness.geminiDir, "v1");
+			first.close();
+			messages.push(answer.output);
+			db.run("INSERT INTO steps (data) VALUES ('uncommitted input')");
+
+			const oversized = [...messages, user("x".repeat(150_001))];
+			for (let attempt = 0; attempt < 2; attempt++) {
+				const writer = harness.writer();
+				try {
+					await second.step(harness.model, { messages: oversized }, { geminiDir: harness.geminiDir }, writer);
+				} catch (error) {
+					writer.fail(await AIError.finalize(error));
+				}
+				expect(prompts).toHaveLength(1);
+				expect(harness.loadSessions).toEqual([]);
+				expect(ReplayTextLimitError.isRejection(writer.output)).toBe(true);
+			}
+
+			await run(second, harness, [...messages, user("continue")], harness.geminiDir, "v1");
+			expect(storedSteps(harness.geminiDir, harness.loadSessions[0]!)).toEqual(["read a", "continue"]);
+		} finally {
+			first.close();
+			second.close();
+		}
+	});
+
 	it("releasing a side session stops its agy and deletes its fork while the main session continues", async () => {
 		const harness = new Harness();
 		const prompts: ContentBlock[][] = [];

@@ -354,6 +354,8 @@ export class AgyHost implements ProviderSessionState {
 					plan = exact;
 				}
 			}
+			// A refused replay must not turn a speculative disk ledger into a live resume on the next attempt.
+			if (reattached && plan.kind !== "resume") this.#ledger = undefined;
 			// Validate before abandoning a parked turn or replacing its live conversation.
 			let replay = plan.kind === "resume" ? undefined : replayPrompt(plan.replay, model);
 			let loadId: string | undefined;
