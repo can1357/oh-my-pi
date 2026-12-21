@@ -1636,6 +1636,43 @@ describe("AgentSession retry delay cap", () => {
 		expect(lastAssistant(session).content).toContainEqual({ type: "text", text: "Recovered after transport error" });
 	});
 
+	it("discards a turn that failed schema enforcement and resends it at most three times", async () => {
+		const executedIds: string[] = [];
+		const contexts: string[] = [];
+		const { requested, events } = await run({
+			tools: [
+				{
+					name: "write",
+					label: "Count writes",
+					description: "Records invocations without writing files",
+					parameters: type({ "path?": "string" }),
+					execute: async id => {
+						executedIds.push(id);
+						return { content: [{ type: "text", text: "Counted write" }] };
+					},
+				},
+			],
+			settings: { "retry.baseDelayMs": 5, "retry.maxDelayMs": 5_000, "retry.maxRetries": 10 },
+			replies: ({ model, context }) => {
+				contexts.push(JSON.stringify(context.messages));
+				return scriptedStream(
+					model,
+					[{ type: "toolCall", id: "call-schema", name: "write", arguments: { path: "a.txt" } }],
+					{
+						errorMessage: "The model's output did not match a strict tool schema (schema_enforcement_failed)",
+						errorId: AIError.create(AIError.Flag.ProviderFinishError),
+						stopDetails: { type: "schema_enforcement_failed" },
+					},
+				);
+			},
+		});
+
+		expect(executedIds).toEqual([]);
+		expect(requested).toHaveLength(4);
+		expect(contexts.filter(context => context.includes("call-schema"))).toEqual([]);
+		expect(events("auto_retry_end")).toContainEqual(expect.objectContaining({ success: false }));
+	});
+
 	const STALL = "Provider stream stalled while waiting for the next event";
 	const mcpCall = (id: string): ToolCall => ({
 		type: "toolCall",
