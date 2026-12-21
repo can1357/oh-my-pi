@@ -2,13 +2,13 @@
 
 ## [Unreleased]
 
-### Fixed
-
-- Fixed download-manager extensions such as IDM reporting that omp had already named their download `''`: the extension now joins Chrome's filename choice only while an agent names a download ([#23116](https://github.com/can1357/oh-my-pi/issues/23116))
-
 ### Changed
 
-- The Chrome relay's pixel arrow fills on press and stays lit through long holds. Drag trails fade and start fresh when agents switch. Keycaps and scroll arrows replace the text labels ([#23503](https://github.com/can1357/oh-my-pi/pull/23503) by [@will-bogusz](https://github.com/will-bogusz))
+- The Chrome relay’s pointer indicator stays highlighted while the mouse button is held, and drag trails fade and reset when agents switch. Key presses and scroll directions are now shown with keycaps and arrows instead of text labels ([#23503](https://github.com/can1357/oh-my-pi/pull/23503) by [@will-bogusz](https://github.com/will-bogusz)).
+
+### Fixed
+
+- Fixed a conflict with download managers such as IDM: the Chrome relay no longer interferes with filename selection unless an agent explicitly names the download ([#23116](https://github.com/can1357/oh-my-pi/issues/23116)).
 
 ## [19.8.0] - 2026-12-17
 
