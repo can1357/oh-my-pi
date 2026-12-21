@@ -9,7 +9,7 @@ import {
 } from "../../tools/output-meta";
 import { isEvalTimeoutControlEvent, withBridgeTimeoutPause } from "../bridge-timeout";
 import { DisplayOutputCollector, type EvalCellResult } from "../executor-base";
-import { executeInVmContext, hasLiveVmContext, JsRunStoppedError } from "./context-manager";
+import { executeInVmContext, JsRunStoppedError } from "./context-manager";
 import { formatCellError } from "./error-text";
 import { installJsPackages } from "./package-installer";
 import type { JsPackageEnvironmentMode } from "./package-installer";
@@ -131,12 +131,6 @@ export async function executeJs(code: string, options: JsExecutorOptions): Promi
 				: await installJsPackages(installOptions);
 		packageSignal?.throwIfAborted();
 		if (install.summary) outputSink.push(`${install.summary}\n`);
-		// Bun's resolver caches node_modules directory listings per process, so a retained
-		// worker cannot see packages added after it looked there: restart it to resolve them.
-		const restartForInstall = packages.length > 0 && !options.reset && hasLiveVmContext(options.sessionId);
-		if (restartForInstall) {
-			outputSink.push("[JS worker restarted for new packages; globals cleared]\n");
-		}
 		packageWorkComplete = true;
 		// Start the legacy compute timer only after host-side package work. The
 		// eval tool's normal idle watchdog is already paused by the status
@@ -161,7 +155,7 @@ export async function executeJs(code: string, options: JsExecutorOptions): Promi
 			localRoots: options.localRoots,
 			packageRoot: install.environment.packageRoot,
 			packageEnvironment: install.environment.description,
-			reset: options.reset || restartForInstall,
+			reset: options.reset,
 			code,
 			filename,
 			timeoutMs: runtimeTimeoutMs ?? options.idleTimeoutMs,

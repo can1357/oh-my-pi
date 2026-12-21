@@ -8,13 +8,13 @@ import {
 	getTerminalSessionsDir,
 	getWorktreesDir,
 	hashPath,
-	relativePathWithinNormalizedRoot,
 	resolveEquivalentPath,
 	isTestOnRealAgentDir,
 	stripWindowsExtendedLengthPrefix,
 } from "@oh-my-pi/pi-utils/dirs";
 import { isEnoent } from "@oh-my-pi/pi-utils/fs-error";
 import * as logger from "@oh-my-pi/pi-utils/logger";
+import { relativePathWithinNormalizedRoot } from "@oh-my-pi/pi-utils/path";
 import type { Settings } from "../config/settings";
 import { worktreeFamily } from "../worktree/worktrees";
 import type { SessionStorage } from "./session-storage";

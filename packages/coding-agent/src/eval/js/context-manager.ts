@@ -334,11 +334,6 @@ export function hasVmContextOwnedBy(owner: string): boolean {
 	return false;
 }
 
-/** Whether `sessionKey` has a retained, live JS worker. */
-export function hasLiveVmContext(sessionKey: string): boolean {
-	return sessions.get(sessionKey)?.state === "alive";
-}
-
 export async function resetVmContext(sessionKey: string): Promise<void> {
 	lostSessions.delete(sessionKey);
 	const session = sessions.get(sessionKey) ?? (await startingSessions.get(sessionKey)?.promise.catch(() => undefined));

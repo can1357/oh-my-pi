@@ -3,7 +3,8 @@ import { createRequire, isBuiltin } from "node:module";
 import * as path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import * as vm from "node:vm";
-import { collectModuleSourceSpecifiers, stripTypeScriptSyntax } from "./rewrite-imports";
+import { readPackageManifest, resolveNodePackageDependencyFromDir } from "../../../utils/node-package-resolution";
+import { collectModuleSourceSpecifiers, hasStaticEsmModuleSyntax, stripTypeScriptSyntax } from "./rewrite-imports";
 
 interface LocalModuleEntry {
 	version: number;
@@ -78,8 +79,8 @@ export class LocalModuleLoader {
 	}
 
 	async #resolveFromBase(baseDir: string, source: string): Promise<LocalImportResolution> {
-		const resolved = resolveImportSpecifier(baseDir, source, this.#packageRoot);
-		if (isLocalPathSpecifier(source) && isManagedLocalModulePath(resolved)) {
+		const resolved = await resolveImportSpecifier(baseDir, source, this.#packageRoot);
+		if (await shouldLoadWithEvalLoader(resolved)) {
 			const module = await this.#loadLocalModule(resolved);
 			return { mode: "local", value: module.namespace };
 		}
@@ -112,8 +113,8 @@ export class LocalModuleLoader {
 		const moduleDir = path.dirname(modulePath);
 		const localDeps = new Set<string>();
 		for (const specifier of await collectModuleSourceSpecifiers(stripped)) {
-			const resolved = resolveImportSpecifier(moduleDir, specifier, this.#packageRoot);
-			if (isLocalPathSpecifier(specifier) && isManagedLocalModulePath(resolved)) {
+			const resolved = await resolveImportSpecifier(moduleDir, specifier, this.#packageRoot);
+			if (await shouldLoadWithEvalLoader(resolved)) {
 				localDeps.add(resolved);
 			}
 		}
@@ -199,8 +200,8 @@ export class LocalModuleLoader {
 		if (referrerPath === undefined) {
 			throw new Error(`local module loader: unknown referrer while linking "${specifier}"`);
 		}
-		const resolved = resolveImportSpecifier(path.dirname(referrerPath), specifier, this.#packageRoot);
-		if (isLocalPathSpecifier(specifier) && isManagedLocalModulePath(resolved)) {
+		const resolved = await resolveImportSpecifier(path.dirname(referrerPath), specifier, this.#packageRoot);
+		if (await shouldLoadWithEvalLoader(resolved)) {
 			return (await this.#ensureLocalModule(resolved)).module;
 		}
 		return await this.#ensureExternalModule(normalizeImportTarget(resolved));
@@ -209,8 +210,8 @@ export class LocalModuleLoader {
 	// Resolver for runtime `import()` inside evaluated module code: the result must be a
 	// fully linked+evaluated module, so local targets are loaded as graph roots.
 	async #resolveDynamicImport(referrerPath: string, specifier: string): Promise<vm.Module> {
-		const resolved = resolveImportSpecifier(path.dirname(referrerPath), specifier, this.#packageRoot);
-		if (isLocalPathSpecifier(specifier) && isManagedLocalModulePath(resolved)) {
+		const resolved = await resolveImportSpecifier(path.dirname(referrerPath), specifier, this.#packageRoot);
+		if (await shouldLoadWithEvalLoader(resolved)) {
 			return await this.#loadLocalModule(resolved);
 		}
 		return await this.#ensureExternalModule(normalizeImportTarget(resolved));
@@ -366,18 +367,22 @@ function buildModuleSource(source: string, modulePath: string): string {
 	].join("\n");
 }
 
-function resolveImportSpecifier(baseDir: string, source: string, packageRoot: string | undefined): string {
+async function resolveImportSpecifier(
+	baseDir: string,
+	source: string,
+	packageRoot: string | undefined,
+): Promise<string> {
 	if (/^[a-z][a-z0-9+.-]*:/i.test(source) || isBuiltin(source)) return source;
 	if (!isBareSpecifier(source)) return Bun.resolveSync(source, baseDir);
 	let projectError: unknown;
 	try {
-		return resolveBareSpecifierWithinProject(source, baseDir);
+		return await resolveBareSpecifierWithinProject(source, baseDir);
 	} catch (error) {
 		projectError = error;
 	}
 	if (packageRoot) {
 		try {
-			return resolveBareSpecifierWithinProject(source, packageRoot);
+			return await resolveBareSpecifierWithinProject(source, packageRoot);
 		} catch (fallbackError) {
 			throw packageFallbackError(projectError, fallbackError, packageRoot);
 		}
@@ -385,19 +390,19 @@ function resolveImportSpecifier(baseDir: string, source: string, packageRoot: st
 	throw projectError;
 }
 
-function resolveBareSpecifierWithinProject(source: string, baseDir: string): string {
+async function resolveBareSpecifierWithinProject(source: string, baseDir: string): Promise<string> {
 	let resolved: string;
 	try {
 		resolved = Bun.resolveSync(source, baseDir);
 	} catch (error) {
-		const installed = findInstalledPackageDir(source, baseDir);
-		if (!installed || !String(error).includes("Cannot find package")) throw error;
-		// Bun caches node_modules listings per process: a package installed after this worker
-		// first looked there stays invisible to it until the worker restarts.
-		throw new Error(
-			`${error instanceof Error ? error.message : String(error)}\n${installed} exists on disk but was installed after this JS worker first resolved packages there; rerun the cell with reset: true to load it.`,
-			{ cause: error },
-		);
+		if (!String(error).includes("Cannot find package")) throw error;
+		// Bun caches node_modules listings per process, so a package installed after this worker
+		// first looked there stays invisible to Bun.resolveSync; unlinked workspace members are
+		// invisible to it as well. Resolve the source entry from the on-disk manifest so the
+		// live worker can load it without restarting.
+		const installed = await resolveNodePackageDependencyFromDir(source, baseDir);
+		if (!installed) throw error;
+		resolved = installed;
 	}
 	if (!path.isAbsolute(resolved)) {
 		throw new Error(
@@ -420,20 +425,6 @@ function resolveBareSpecifierWithinProject(source: string, baseDir: string): str
 	throw new Error(
 		`Refusing package ${JSON.stringify(source)} resolved outside the importing project's ancestry: ${resolved}`,
 	);
-}
-
-/** The nearest `node_modules/<package>` directory with a manifest above `baseDir`, if any. */
-function findInstalledPackageDir(source: string, baseDir: string): string | undefined {
-	const segments = source.split("/");
-	const packageName = source.startsWith("@") ? segments.slice(0, 2) : segments.slice(0, 1);
-	let ancestor = path.resolve(baseDir);
-	for (;;) {
-		const candidate = path.join(ancestor, "node_modules", ...packageName);
-		if (fs.existsSync(path.join(candidate, "package.json"))) return candidate;
-		const parent = path.dirname(ancestor);
-		if (parent === ancestor) return undefined;
-		ancestor = parent;
-	}
 }
 
 function pathIsWithin(root: string, candidate: string): boolean {
@@ -482,6 +473,44 @@ function isManagedLocalModulePath(target: string): boolean {
 		LOCAL_MODULE_EXTENSIONS.has(path.extname(target)) &&
 		!target.includes(`${path.sep}node_modules${path.sep}`)
 	);
+}
+
+const MANAGED_ESM_MODULE_EXTENSIONS = new Set([".mjs", ".mts", ".ts", ".tsx"]);
+
+/**
+ * True when the vm loader must take this file.
+ *
+ * Local and workspace ES/TypeScript modules run here so their bare imports use
+ * the manifest and managed-environment fallback. CommonJS files — including
+ * unmarked `.js` files that only call dynamic `import()` — stay on Bun so
+ * `module.exports` keeps its default export. JSX stays on Bun for its transform.
+ */
+async function shouldLoadWithEvalLoader(target: string): Promise<boolean> {
+	if (!isManagedLocalModulePath(target)) return false;
+	const ext = path.extname(target).toLowerCase();
+	if (MANAGED_ESM_MODULE_EXTENSIONS.has(ext)) return true;
+	if (ext !== ".js") return false;
+	if ((await nearestPackageManifest(target))?.type === "module") return true;
+	return fileHasStaticEsmSyntax(target);
+}
+
+async function fileHasStaticEsmSyntax(filePath: string): Promise<boolean> {
+	try {
+		return await hasStaticEsmModuleSyntax(fs.readFileSync(filePath, "utf8"));
+	} catch {
+		return false;
+	}
+}
+
+async function nearestPackageManifest(target: string): Promise<Record<string, unknown> | null> {
+	let dir = path.dirname(target);
+	for (;;) {
+		const manifest = await readPackageManifest(dir);
+		if (manifest) return manifest;
+		const parent = path.dirname(dir);
+		if (parent === dir) return null;
+		dir = parent;
+	}
 }
 
 function normalizeImportTarget(target: string): string {

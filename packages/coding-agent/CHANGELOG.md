@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- JS `eval` now loads packages added during a live session (including with `%bun add`) without restarting the worker or clearing variables, and resolves transitive bare imports inside workspace packages ([#N](https://github.com/can1357/oh-my-pi/pull/N) by [@eggpeat](https://github.com/eggpeat))
+
 ### Added
 
 - Added `encryptedReasoningTrace` to the `models.yml` compat overrides, so SubQ models served through a custom provider can opt into redacted `rt1` reasoning traces ([#23704](https://github.com/can1357/oh-my-pi/pull/23704) by [@RONNCC](https://github.com/RONNCC)).

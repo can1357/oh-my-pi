@@ -144,4 +144,56 @@ describe("persistent JavaScript package environments", () => {
 			restoreSettingsTestState(settingsState);
 		}
 	});
+
+	it("keeps variables when a package is installed, then loads that package without a reset", async () => {
+		using workspace = TempDir.createSync("omp-js-install-keeps-");
+		const settingsState = beginSettingsTest();
+		setAgentDir(workspace.join("agent"));
+		try {
+			const environment = resolveJsPackageEnvironment(workspace.path());
+			managedRoots.push(environment.root);
+			const seedPkgDir = workspace.join("vendor", "seed-pkg");
+			await Bun.write(
+				path.join(seedPkgDir, "package.json"),
+				JSON.stringify({
+					name: "seed-pkg",
+					type: "module",
+					main: "./index.js",
+				}),
+			);
+			await Bun.write(path.join(seedPkgDir, "index.js"), "export const seed = 41;\n");
+
+			const pkgDir = workspace.join("vendor", "kept-pkg");
+			await Bun.write(
+				path.join(pkgDir, "package.json"),
+				JSON.stringify({
+					name: "kept-pkg",
+					type: "module",
+					exports: { ".": { import: "./index.js" } },
+				}),
+			);
+			await Bun.write(path.join(pkgDir, "index.js"), "export const answer = 9;\n");
+
+			const options = evalOptions(workspace.path(), "js-install-keeps");
+			expect((await executeJs("", { ...options, packages: [`file:${seedPkgDir}`] })).exitCode).toBe(0);
+			expect((await executeJs('var kept = (await import("seed-pkg")).seed;', options)).exitCode).toBe(0);
+			expect((await executeJs('await import("kept-pkg")', options)).exitCode).toBe(1);
+
+			const added = await executeJs("", { ...options, packages: [`file:${pkgDir}`] });
+			expect(added.exitCode).toBe(0);
+			expect(added.output).not.toContain("globals cleared");
+			expect(added.output).not.toContain("earlier state gone");
+
+			const after = await executeJs('JSON.stringify([kept, (await import("kept-pkg")).answer])', options);
+			expect(after.exitCode).toBe(0);
+			expect(after.output).not.toContain("globals cleared");
+			expect(JSON.parse(after.output.trim())).toEqual([41, 9]);
+
+			const reset = await executeJs("typeof kept", { ...options, reset: true });
+			expect(reset.exitCode).toBe(0);
+			expect(reset.output.trim()).toBe("undefined");
+		} finally {
+			restoreSettingsTestState(settingsState);
+		}
+	});
 });

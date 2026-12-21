@@ -9,11 +9,11 @@ import {
 	directoryIsMissing,
 	getProjectDir,
 	getTestTempDir,
-	relativePathWithinNormalizedRoot,
 	relativePathWithinRoot,
 	resolveEquivalentPath,
 	setProjectDir,
 } from "@oh-my-pi/pi-utils/dirs";
+import { relativePathWithinNormalizedRoot } from "@oh-my-pi/pi-utils/path";
 
 const originalProjectDir = fs.realpathSync(process.cwd()).replace(/^\/private(?=\/)/, "");
 
