@@ -28,7 +28,8 @@ use omp_shell::{
 	approval::{
 		ApprovalAndClause as CoreApprovalAndClause, ApprovalDialect,
 		ApprovalSimpleCommand as CoreApprovalSimpleCommand,
-		BashApprovalAnalysis as CoreBashApprovalAnalysis, analyze_approval,
+		BashApprovalAnalysis as CoreBashApprovalAnalysis, LeadingCdHoist as CoreLeadingCdHoist,
+		analyze_approval, classify_leading_cd_hoist as core_classify_leading_cd_hoist,
 	},
 	bash::{
 		JobToken,
@@ -317,6 +318,24 @@ pub fn analyze_bash_approval(
 		_ => ApprovalDialect::Bash,
 	};
 	analyze_approval(&command, d).into()
+}
+
+/// Classifies a command starting with `cd <path> &&` using the native shell
+/// parser so working-directory hoisting preserves list and background semantics.
+#[napi(ts_return_type = "'and-chain' | 'list' | 'do-not-hoist'")]
+pub fn classify_leading_cd_hoist(
+	command: String,
+	#[napi(ts_arg_type = "'bash' | 'zsh'")] dialect: Option<String>,
+) -> &'static str {
+	let d = match dialect.as_deref() {
+		Some("zsh") => ApprovalDialect::Zsh,
+		_ => ApprovalDialect::Bash,
+	};
+	match core_classify_leading_cd_hoist(&command, d) {
+		CoreLeadingCdHoist::AndChain => "and-chain",
+		CoreLeadingCdHoist::List => "list",
+		CoreLeadingCdHoist::DoNotHoist => "do-not-hoist",
+	}
 }
 
 /// N-API opt-in handle for the minimizer.
@@ -1103,6 +1122,14 @@ impl Shell {
 				job: unit.map(|token| token.0 as f64),
 			})
 			.collect()
+	}
+
+	/// Whether hoisting a leading `cd <target>` matches this shell's current
+	/// state (`OLDPWD`/`PWD` writable, `cd` not shadowed or disabled, and no
+	/// `CDPATH` lookup for a relative target). Never blocks on a running command.
+	#[napi]
+	pub fn can_hoist_cd(&self, target: String) -> bool {
+		self.inner.can_hoist_cd(&target)
 	}
 
 	/// Receives every tracked unit's settle and (when watched) output events,

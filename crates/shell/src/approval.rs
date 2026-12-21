@@ -68,6 +68,20 @@ pub struct BashApprovalAnalysis {
 	pub restriction_incomplete: bool,
 }
 
+/// Whether a leading `cd <path> && ...` command can be hoisted into `cwd`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LeadingCdHoist {
+	/// One top-level `&&` chain with no later statements (newlines after `&&`
+	/// and heredoc bodies inside the chain still belong to this chain).
+	AndChain,
+	/// The leading `&&` chain ends at `;` or a newline before later statements,
+	/// with no `||` or background operator on the leading clause.
+	List,
+	/// Parse error, empty command, `||`, background `&`/`&|`, or a leading
+	/// clause that is not a bare `cd <path> && ...`.
+	DoNotHoist,
+}
+
 struct DecodedWord {
 	text:              String,
 	expansion_free:    bool,
@@ -1223,6 +1237,57 @@ pub fn analyze_approval(command: &str, dialect: ApprovalDialect) -> BashApproval
 	}
 }
 
+/// Classifies a command starting with `cd <path> &&` using the native shell
+/// parser so working-directory hoisting preserves list and background semantics.
+#[must_use]
+pub fn classify_leading_cd_hoist(command: &str, dialect: ApprovalDialect) -> LeadingCdHoist {
+	let Ok(program) = parse_all(command.as_bytes(), dialect_features(dialect)) else {
+		return LeadingCdHoist::DoNotHoist;
+	};
+	let Some(first) = program.commands.first() else {
+		return LeadingCdHoist::DoNotHoist;
+	};
+	let mut items = first.list().items().iter();
+	let Some(item) = items.next() else {
+		return LeadingCdHoist::DoNotHoist;
+	};
+	if matches!(item.sep(), Sep::Amp | Sep::Disown) {
+		return LeadingCdHoist::DoNotHoist;
+	}
+	let and_or = item.and_or();
+	if and_or.rest().len() == 0 || !and_or.rest().all(|(op, _)| op == AndOrOp::And) {
+		return LeadingCdHoist::DoNotHoist;
+	}
+	let first_pipe = and_or.first();
+	if first_pipe.bang() || first_pipe.time().is_some() {
+		return LeadingCdHoist::DoNotHoist;
+	}
+	let Some(first_cmd) = first_pipe.stages().one() else {
+		return LeadingCdHoist::DoNotHoist;
+	};
+	let CommandKind::Simple(simple) = first_cmd.kind() else {
+		return LeadingCdHoist::DoNotHoist;
+	};
+	if !first_cmd.redirs().is_empty()
+		|| !simple.assigns().is_empty()
+		|| simple.words().len() != 2
+		|| !matches!(simple.words().first(), Some(w) if span_text(command, w.span()) == "cd")
+	{
+		return LeadingCdHoist::DoNotHoist;
+	}
+	let has_more = items.next().is_some()
+		|| program
+			.commands
+			.iter()
+			.skip(1)
+			.any(|cc| !cc.list().items().is_empty());
+	if has_more {
+		LeadingCdHoist::List
+	} else {
+		LeadingCdHoist::AndChain
+	}
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;
@@ -1564,6 +1629,58 @@ mod tests {
 				.restriction_segments
 				.iter()
 				.any(|s| s == "git push --force origin main")
+		);
+	}
+
+	#[test]
+	fn classifies_leading_cd_hoist_from_ast() {
+		for command in [
+			"cd missing && pwd",
+			"cd missing &&\npwd",
+			"cd missing && pwd\n# trailing comment",
+			r"cd sub-dir && printf '%s\n' '&' \& 2>&1 |& cat",
+			"cd sub-dir && (echo first; echo nested)",
+			"cd sub-dir && : <<'EOF'\nfirst; & ||\nEOF",
+		] {
+			assert_eq!(
+				classify_leading_cd_hoist(command, ApprovalDialect::Bash),
+				LeadingCdHoist::AndChain,
+				"{command:?}",
+			);
+		}
+		for command in [
+			"cd missing && echo first; echo still-executed",
+			"cd missing && echo first\necho still-executed",
+			"cd sub-dir && [[ true && true ]]\necho still-executed",
+			"cd sub-dir && : <<'EOF'\nfirst; & ||\nEOF\necho still-executed",
+			"cd sub-dir && echo first; true & pwd",
+			"cd sub-dir && echo first; echo second || echo fallback",
+		] {
+			assert_eq!(
+				classify_leading_cd_hoist(command, ApprovalDialect::Bash),
+				LeadingCdHoist::List,
+				"{command:?}",
+			);
+		}
+		for command in [
+			"cd sub-dir && echo first || echo fallback",
+			"cd sub-dir && true & pwd",
+			r"cd sub-dir && echo $'\'' & echo $'\'' && pwd",
+			"cd sub-dir; pwd",
+			"cd sub-dir &&",
+			"! cd sub-dir && pwd",
+			"cd sub-dir 2>/dev/null && pwd",
+			"echo hi && pwd",
+		] {
+			assert_eq!(
+				classify_leading_cd_hoist(command, ApprovalDialect::Bash),
+				LeadingCdHoist::DoNotHoist,
+				"{command:?}",
+			);
+		}
+		assert_eq!(
+			classify_leading_cd_hoist("cd sub-dir && true &| pwd", ApprovalDialect::Zsh),
+			LeadingCdHoist::DoNotHoist,
 		);
 	}
 }

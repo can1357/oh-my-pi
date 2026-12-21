@@ -1635,12 +1635,77 @@ describe("Coding Agent Tools", () => {
 		it("hoists a leading cd && across a list operator onto an existing directory", async () => {
 			put("sub-dir/");
 			const executeBash = vi.spyOn(bashExecutor, "executeBash");
+			const expectedDir = fs.realpathSync(path.join(testDir, "sub-dir"));
 
 			const result = await bashTool.execute("bash", { command: "cd sub-dir && pwd; pwd" });
+			const lines = getTextOutput(result)
+				.split("\n")
+				.map(line => line.trim())
+				.filter(Boolean);
 			expect(executeBash.mock.calls[0]?.[0]).toBe("pwd; pwd");
 			expect(executeBash.mock.calls[0]?.[1]?.cwd).toBe(path.join(testDir, "sub-dir"));
+			expect(lines).toEqual([expectedDir, expectedDir]);
 			expect(result.details?.cwd).toBe(path.join(testDir, "sub-dir"));
 		});
+
+		it("preserves early working-directory failure for a leading cd && continued across a newline", async () => {
+			await expect(bashTool.execute("bash", { command: "cd does-not-exist &&\npwd" })).rejects.toThrow(
+				/Working directory does not exist/,
+			);
+		});
+
+		it("keeps a leading cd && in lists when OLDPWD is readonly", async () => {
+			put("sub-dir/");
+			const sessionId = `readonly-oldpwd-${crypto.randomUUID()}`;
+			const tool = new BashTool(createTestToolSession(testDir, session.settings, { getSessionId: () => sessionId }));
+			const expectedDir = fs.realpathSync(path.join(testDir, "sub-dir"));
+			const executeBash = vi.spyOn(bashExecutor, "executeBash");
+			try {
+				await tool.execute("bash-setup", { command: "readonly OLDPWD" });
+				executeBash.mockClear();
+
+				const orCommand = "cd sub-dir && echo first || echo fallback";
+				const orResult = await tool.execute("bash-or", { command: orCommand });
+				const orOutput = getTextOutput(orResult);
+				expect(executeBash.mock.calls[0]?.[0]).toBe(orCommand);
+				expect(orOutput).toContain("fallback");
+				expect(orOutput).not.toContain("first");
+				expect(orResult.details?.cwd).toBeUndefined();
+
+				const listCommand = "cd sub-dir && pwd; pwd";
+				const listResult = await tool.execute("bash-list", { command: listCommand });
+				const dirLines = getTextOutput(listResult)
+					.split("\n")
+					.map(line => line.trim())
+					.filter(line => line === expectedDir);
+				expect(executeBash.mock.calls[1]?.[0]).toBe(listCommand);
+				expect(dirLines).toEqual([expectedDir]);
+				expect(listResult.details?.cwd).toBeUndefined();
+			} finally {
+				bashExecutor.releaseShellSessions(sessionId);
+			}
+		});
+
+		it.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
+			"keeps a leading cd && in lists when the directory is not searchable",
+			async () => {
+				put("locked/");
+				const lockedPath = path.join(testDir, "locked");
+				await fs.promises.chmod(lockedPath, 0o000);
+				const executeBash = vi.spyOn(bashExecutor, "executeBash");
+				const command = "cd locked && echo first; echo still-executed";
+				try {
+					const result = await bashTool.execute("bash", { command });
+					const output = getTextOutput(result);
+					expect(executeBash.mock.calls[0]?.[0]).toBe(command);
+					expect(output).toContain("still-executed");
+					expect(output).not.toContain("first");
+					expect(result.details?.cwd).toBeUndefined();
+				} finally {
+					await fs.promises.chmod(lockedPath, 0o755);
+				}
+			},
+		);
 
 		it.each([
 			["parentheses", "cd does-not-exist && (echo first; echo nested); echo still-executed"],

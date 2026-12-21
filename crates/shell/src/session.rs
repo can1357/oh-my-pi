@@ -357,6 +357,11 @@ impl Image {
 	pub fn cwd(&self) -> BString {
 		store_cwd(&self.0)
 	}
+
+	/// Global variables and other root records in this state.
+	pub(crate) fn state(&self) -> &crate::bash::Image {
+		self.0.image()
+	}
 }
 
 /// The [`Image`] a [`Session`] published at its last command boundary, with

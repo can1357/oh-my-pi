@@ -29,6 +29,7 @@ import {
 	type ApprovalAndClause,
 	type ApprovalSimpleCommand,
 	type BashApprovalAnalysis,
+	classifyLeadingCdHoist,
 	PipeStreams,
 	repairHeredocContinuations,
 	type ShellCommands,
@@ -58,7 +59,13 @@ import { shellChangeSnapshots } from "../commit/selective/journal";
 import { earlierCalls, everyCall, OBSERVED_BY } from "./earlier-calls";
 import { BashRunAccess } from "./bash-access";
 import { type BoardEntry, registerOnBoard } from "../daemon/client";
-import { applyDirenvPreflight, type BashResult, executeBash, sessionShellEnv } from "../exec/bash-executor";
+import {
+	applyDirenvPreflight,
+	type BashResult,
+	canHoistLeadingCd,
+	executeBash,
+	sessionShellEnv,
+} from "../exec/bash-executor";
 import { BASH_SESSION_ENV, bashSessionTag } from "../exec/session-processes";
 import { shellMounts, shellProcessCommand } from "../exec/shell-process";
 import { backgroundJobToolContext, createToolCommandHandler, toolCommandNames } from "../exec/tool-command-host";
@@ -109,7 +116,6 @@ import {
 	NON_POSIX_CONTROL_RE,
 } from "./bash-approval-policy";
 import {
-	classifyLeadingCdRemainder,
 	extractLeadingCdTarget,
 	isShellEnvironmentAssignment,
 	lexShellCommand,
@@ -2066,25 +2072,41 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		// Extract a leading `cd <path> && ...` / `cd <path>; ...` into the working
 		// directory. The scanner captures only a single path token and defers to the
 		// shell for anything else (redirects, extra args, shell expansion), so it
-		// never absorbs shell syntax like `cd /tmp 2>/dev/null && ...`. A plain `&&`
-		// chain short-circuits as a whole. When a top-level `;`, newline, or `||`
-		// lets later statements run after a failed `cd`, hoist only onto an existing
-		// host directory. Background `&` and syntax the scanner cannot flatten always
-		// stay with the shell; `;` uses the same existing-directory check. URL targets
-		// never use the host check. The target is a shell path: `/` is the filesystem root.
+		// never absorbs shell syntax like `cd /tmp 2>/dev/null && ...`. Classification
+		// uses the native shell AST: a plain `&&` chain (including one continued across
+		// a newline after `&&`) short-circuits as a whole. Sequential `;`/newline lists
+		// hoist only onto an existing, searchable host directory; `||` and background
+		// `&`/`&|` stay with the shell. Cached shells with readonly `PWD`/`OLDPWD`,
+		// shadowed/disabled `cd`, or `CDPATH` for relative targets also stay with the
+		// shell. URL targets never use the host check. `/` is the filesystem root.
 		let cwd: string | undefined;
 		const cd = extractLeadingCdTarget(command);
-		const cdRemainder = cd?.separator === "&&" ? classifyLeadingCdRemainder(cd.rest) : undefined;
-		const virtualTarget = cd !== null && InternalUrlRouter.instance().canHandle(cd.path);
-		const checkHostDirectory = cd !== null && !virtualTarget && (cd.separator === ";" || cdRemainder === "list");
-		const hostDirectory =
-			checkHostDirectory &&
-			(await fs.promises.stat(resolveShellDirectory(cd.path, this.session.cwd)).catch(() => null))?.isDirectory() ===
-				true;
-		if (cd && ((cd.separator === "&&" && cdRemainder === "and-chain") || hostDirectory)) {
-			cwd = cd.path;
-			command = cd.rest;
-			if (cd.separator === ";") ran.cdSeparator = ";";
+		const dialect = bashApprovalDialect(this.session.settings.getShellConfig().shell);
+		const cdHoist = cd?.separator === "&&" ? classifyLeadingCdHoist(command, dialect ?? "bash") : undefined;
+		const eligible =
+			cd !== null &&
+			(cd.separator === ";" || cdHoist === "and-chain" || cdHoist === "list") &&
+			canHoistLeadingCd(cd.path, this.session.settings, sessionId);
+		if (eligible) {
+			const virtualTarget = InternalUrlRouter.instance().canHandle(cd.path);
+			let hoist = cd.separator === "&&" && cdHoist === "and-chain";
+			if (!hoist && !virtualTarget) {
+				const resolved = resolveShellDirectory(cd.path, this.session.cwd);
+				const stat = await fs.promises.stat(resolved).catch(() => null);
+				if (stat?.isDirectory() === true) {
+					hoist =
+						process.platform === "win32" ||
+						(await fs.promises
+							.access(resolved, fs.constants.X_OK)
+							.then(() => true)
+							.catch(() => false));
+				}
+			}
+			if (hoist) {
+				cwd = cd.path;
+				command = cd.rest;
+				if (cd.separator === ";") ran.cdSeparator = ";";
+			}
 		}
 		const sanitizeOutput = ctx?.toolSecrets?.sanitizeText;
 		const name = blankToUndefined(rawName);

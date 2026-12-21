@@ -641,6 +641,22 @@ export function releaseShellSessions(agentSessionKey: string | undefined): void 
 }
 
 /**
+ * Whether live embedded shells owned by `agentSessionKey` for `settings`'s
+ * configured shell allow hoisting a leading `cd <target>` out of the command.
+ * Returns `true` when no matching shell has started yet.
+ */
+export function canHoistLeadingCd(target: string, settings: Settings, agentSessionKey?: string): boolean {
+	const { shell } = settings.getShellConfig();
+	const owner = agentSessionKey ?? "";
+	for (const [key, cached] of shellSessions) {
+		const parts = key.split("\n", 2);
+		if (parts[0] !== owner || parts[1] !== shell) continue;
+		if (!cached.canHoistCd(target)) return false;
+	}
+	return true;
+}
+
+/**
  * Every live external the shells of an agent session hold, in or between runs (`&`/`nohup &`
  * jobs left running included), with whether the shell's `nohup` started it: its persistent
  * shells, its per-job `:async:` shells, and the shells retained for their background jobs.

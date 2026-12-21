@@ -31,6 +31,8 @@ pub use crate::git::GIT_REPO_LOCATION_ENV_VARS;
 use crate::{
 	bash::{
 		JobToken, PipeMirror, PipeTap, TapSite, exported_function_name,
+		fs::url_root_len,
+		store::{Attrs, Key, MiscKey, Record, VarValue},
 		trace::{RunTrace, SegmentSource, viz::model::NodeKey},
 	},
 	cancel::{AbortReason, AbortToken, CancelToken},
@@ -515,6 +517,54 @@ impl Shell {
 			.lock()
 			.as_ref()
 			.map_or_else(Vec::new, |active| active.children.held())
+	}
+
+	/// Whether hoisting a leading `cd <target>` out of a script matches the
+	/// session's current shell state (`OLDPWD`/`PWD` writable, `cd` not
+	/// shadowed or disabled, and no `CDPATH` lookup for a relative target).
+	/// Returns `true` when the session has not started yet.
+	#[must_use]
+	pub fn can_hoist_cd(&self, target: &str) -> bool {
+		let Some(snapshot) = self
+			.active
+			.lock()
+			.as_ref()
+			.map(|active| active.image.get())
+			.or_else(|| self.config.seed.clone())
+		else {
+			return true;
+		};
+		let image = snapshot.state();
+		for name in [&b"OLDPWD"[..], &b"PWD"[..]] {
+			if let Some(var) = image.var(name)
+				&& var.attrs.contains(Attrs::READONLY)
+			{
+				return false;
+			}
+		}
+		if image.get(Key::Func(BStr::new(b"cd"))).is_some()
+			|| image.get(Key::Alias(BStr::new(b"cd"))).is_some()
+		{
+			return false;
+		}
+		if matches!(
+			image.get(Key::Misc(MiscKey::DisabledBuiltins)),
+			Some(Record::Words(words)) if words.iter().any(|w| w.as_slice() == b"cd")
+		) {
+			return false;
+		}
+		let relative = !target.starts_with('/')
+			&& !target.starts_with('.')
+			&& !target.starts_with('~')
+			&& url_root_len(target.as_bytes()).is_none()
+			&& !(cfg!(windows) && Path::new(target).is_absolute());
+		if relative
+			&& let Some(var) = image.var(b"CDPATH")
+			&& matches!(&var.value, VarValue::Str(value) if !value.is_empty())
+		{
+			return false;
+		}
+		true
 	}
 
 	fn units(&self) -> Option<UnitControl> {
