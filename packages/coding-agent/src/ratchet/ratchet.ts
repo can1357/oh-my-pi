@@ -703,6 +703,28 @@ export function renderStatusTable(state: RatchetState): string {
 	return lines.join("\n");
 }
 
+/**
+ * Every non-derived metric a scored row must carry (`cost_usd` is derived from
+ * usage × price and reported by the guardrail-measurement check). Grade keys
+ * are omitted on truncated rows.
+ */
+function missingRequiredMetrics(
+	goal: RatchetGoal,
+	rows: readonly ResultRow[],
+	costs: readonly (number | undefined)[],
+): string[] {
+	const required = [...new Set([goal.target, ...goal.hold].filter(metric => metric !== "cost_usd"))];
+	if (required.length === 0) return [];
+	const missing: string[] = [];
+	rows.forEach((row, index) => {
+		if (row.status === "truncated") return;
+		const metrics = rowMetrics(row, costs[index]);
+		const absent = required.filter(metric => !metrics.has(metric));
+		if (absent.length > 0) missing.push(`${row.prompt_id}#${row.rep}: missing ${absent.join(", ")}`);
+	});
+	return missing.sort();
+}
+
 export async function gateVariant(
 	cwd: string,
 	state: RatchetState,
@@ -795,10 +817,19 @@ export async function gateVariant(
 	const truncated = scored.filter(row => row.status === "truncated").length;
 	if (truncated > 0) warnings.push(`${truncated} truncated rows excluded from quality means`);
 	if (data.errors.length > 0) warnings.push(`${data.errors.length} infra error rows recorded in errors.jsonl`);
+	// A row missing the target or a guardrail would otherwise be dropped from paired means silently.
+	const missingMetrics = missingRequiredMetrics(goal, scored, costs);
+	if (variant === "baseline" && missingMetrics.length > 0) {
+		const shown = missingMetrics.slice(0, 10).join("; ");
+		throw new RatchetError(
+			`baseline rows lack required metrics (${shown}${missingMetrics.length > 10 ? "; …" : ""}); every scored row must carry the target and each guardrail`,
+		);
+	}
+	const missingRevert = variant !== "baseline" && missingMetrics.length > 0;
 	// A guardrail with no measurement would read as "flat" and pass silently.
 	const measured = (summary: SplitSummary | undefined) => summary !== undefined && summary.n >= 2;
 	const unmeasured = goal.hold.filter(metric => !measured(train[metric]) || !measured(test[metric]));
-	if (unmeasured.length > 0) {
+	if (!missingRevert && unmeasured.length > 0) {
 		throw new RatchetError(
 			`Guardrail ${unmeasured.join(", ")} has fewer than 2 measured cases on train or test in ${variant}${unpriced.size > 0 ? " (unpriced models; add plan(prices=…))" : ""}; the gate cannot hold a guardrail it cannot measure`,
 		);
@@ -830,6 +861,12 @@ export async function gateVariant(
 				warnings.push(`Train and test ${goal.target} means differ beyond noise; the split may be unrepresentative`);
 			}
 		}
+	} else if (missingRevert) {
+		decision = "revert";
+		const shown = missingMetrics.slice(0, 10).join("; ");
+		reasons.push(
+			`missing required metrics on ${missingMetrics.length}/${scored.length} rows: ${shown}${missingMetrics.length > 10 ? "; …" : ""}`,
+		);
 	} else if (erroredOnly.length > 0) {
 		decision = "rerun";
 		reasons.push(

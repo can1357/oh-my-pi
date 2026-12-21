@@ -167,6 +167,36 @@ describe("ratchet gate", () => {
 		await expect(harness.gate("v1", "new model")).rejects.toThrow(/Guardrail cost_usd/);
 	});
 
+	it("reverts a candidate whose scored row is missing a guardrail metric", async () => {
+		const harness = await ready({ hold: ["exact"] });
+		const ungraded = harness.split.test_ids[0]!;
+		await harness.writeRows(
+			"baseline",
+			() => 0.2,
+			() => ({ grade: { quality: 0.2, exact: true } }),
+		);
+		await harness.gate("baseline");
+		await harness.writeRows(
+			"v1",
+			() => 0.9,
+			id => ({ grade: id === ungraded ? { quality: 0.9 } : { quality: 0.9, exact: true } }),
+		);
+		const gate = await harness.gate("v1", "faster prompt");
+		expect(gate.decision).toBe("revert");
+		expect(gate.reasons[0]).toContain(`${ungraded}#0: missing exact`);
+	});
+
+	it("refuses a baseline whose scored row is missing a required metric", async () => {
+		const harness = await ready({ hold: ["exact"] });
+		const ungraded = CASES[0]!;
+		await harness.writeRows(
+			"baseline",
+			() => 0.2,
+			id => ({ grade: id === ungraded ? { quality: 0.2 } : { quality: 0.2, exact: true } }),
+		);
+		await expect(harness.gate("baseline")).rejects.toThrow(/baseline rows lack required metrics/);
+	});
+
 	it("does not keep a round whose slots only errored", async () => {
 		const harness = await ready();
 		await baseline(harness);
