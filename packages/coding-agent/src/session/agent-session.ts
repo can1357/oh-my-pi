@@ -269,7 +269,12 @@ import type { DaemonCompletionEvent } from "../daemon/protocol";
 import { MEMORY_RECALL_CHANGES_MESSAGE_TYPE } from "../memory-backend/recall-entry";
 import { shutdownMnemopiEmbedClient } from "../mnemopi/embed-client";
 import { getMnemopiSessionState, type MnemopiSessionState, setMnemopiSessionState } from "../mnemopi/state";
-import { MAGIC_KEYWORDS, type MagicKeywordContext, type MagicKeywordId } from "../modes/magic-keywords";
+import {
+	MAGIC_KEYWORDS,
+	type MagicKeywordContext,
+	type MagicKeywordId,
+	renderOrchestrateNotice,
+} from "../modes/magic-keywords";
 import { containsMagicKeyword } from "./magic-keywords";
 import { parseTurnBudget } from "../modes/turn-budget";
 import { computeNonMessageTokens, type SystemPromptSources } from "./context-usage";
@@ -1520,6 +1525,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#planReferenceSent = false;
 	#planReferencePath = "local://PLAN.md";
 	#planReferenceApproved = false;
+	/**
+	 * The approved plan came from `/plan-orchestrate`: its reference carries the orchestrate contract. The flag
+	 * lives as long as the approved-plan reference: re-sent after every history rewrite (compaction, resume) until
+	 * the next plan mode entry or a session reset replaces it. The reference tells the model to ignore a stale
+	 * plan, the contract included.
+	 */
+	#planReferenceOrchestrate = false;
 	#clientBridge: ClientBridge | undefined;
 	/** Session file created by this session's `/move`; removed on dispose if it stayed empty. */
 	#movedFromEmptySessionFile?: string;
@@ -2813,6 +2825,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (typeof entry.data?.approvedPlanFilePath === "string") {
 				this.#planReferencePath = entry.data.approvedPlanFilePath;
 				this.#planReferenceApproved = true;
+				this.#planReferenceOrchestrate = entry.data.approvedPlanOrchestrate === true;
 				break;
 			}
 		}
@@ -10538,6 +10551,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#planReferenceSent = false;
 			this.#planReferencePath = state.planFilePath;
 			this.#planReferenceApproved = false;
+			this.#planReferenceOrchestrate = false;
 		} else {
 			this.#planModeReminderCount = 0;
 			this.#planModeReminderAwaitingProgress = false;
@@ -10641,10 +10655,26 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#planReferenceSent = true;
 	}
 
-	/** Marks a reviewed plan as approved so later prompts may reference it. */
-	setPlanReferencePath(path: string): void {
+	/** Marks a reviewed plan as approved so later prompts may reference it; `orchestrate` marks a `/plan-orchestrate` plan. */
+	setPlanReferencePath(path: string, options?: { orchestrate?: boolean }): void {
 		this.#planReferencePath = path;
 		this.#planReferenceApproved = true;
+		this.#planReferenceOrchestrate = options?.orchestrate === true;
+	}
+
+	/** The orchestrate contract an approved `/plan-orchestrate` plan executes under; undefined while `task` is not enabled. */
+	renderPlanOrchestrateNotice(): string | undefined {
+		const tools = this.getEnabledToolNames();
+		return tools.includes("task") ? renderOrchestrateNotice({ tools }) : undefined;
+	}
+
+	/**
+	 * Plan mode is orchestrated and can act on it: `/plan-orchestrate` set the flag and `task`, the tool it
+	 * dispatches through, is enabled. The planning prompt, status label, review title and approval all read this.
+	 */
+	isPlanOrchestrateActive(): boolean {
+		const state = this.#planModeState;
+		return state?.enabled === true && state.orchestrate === true && this.getEnabledToolNames().includes("task");
 	}
 
 	getPlanReferencePath(): string {
@@ -10861,6 +10891,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const content = prompt.render(planModeReferencePrompt, {
 			planFilePath: plan.path,
 			planContent: plan.content,
+			orchestrateNotice: this.#planReferenceOrchestrate ? this.renderPlanOrchestrateNotice() : undefined,
 		});
 
 		return {
@@ -10906,6 +10937,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			reentry: state.reentry ?? false,
 			iterative: state.workflow === "iterative",
 			scoutAvailable: this.#isScoutAvailable(),
+			orchestrate: this.isPlanOrchestrateActive(),
 		});
 
 		return {
@@ -15571,6 +15603,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#planReferenceSent = false;
 			this.#planReferencePath = "local://PLAN.md";
 			this.#planReferenceApproved = false;
+			this.#planReferenceOrchestrate = false;
 			this.#advisors.resetSessionState();
 			advisorRecordersDetached = false;
 			this.#reconnectToAgent(disconnectGeneration);

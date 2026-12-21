@@ -1230,9 +1230,14 @@ export interface InteractiveModeContext {
 	toggleToolOutputExpansion(): void;
 	setToolsExpanded(expanded: boolean): void;
 	toggleThinkingBlockVisibility(): void;
+	/**
+	 * `/plan` toggle; `options.orchestrate` (`/plan-orchestrate`) enters orchestrated plan mode or upgrades an
+	 * active plan mode to it.
+	 */
 	handlePlanModeCommand(
 		initialPrompt?: string,
 		input?: Pick<SubmittedUserInput, "richText" | "images" | "imageLinks">,
+		options?: { orchestrate?: boolean },
 	): Promise<boolean>;
 	handleVibeModeCommand(
 		initialPrompt?: string,

@@ -92,6 +92,9 @@ Scannable markdown; depth follows change: one-file fix → few bullets; cross-cu
 - **Critical files & anchors** — ≤5 files disambiguating non-obvious work: path, symbol/region, one-line reason. Line numbers hints; implementer rereads before edit. Omit Approach-obvious files.
 - **Verification** — end-to-end proof; ≥1 new-behavior check: concrete input → expected observable output, not just build/typecheck/existing suite. Exact commands and prerequisites: working directory, env vars, fixtures, manual UI/state access. Tie risky-step checks to steps.
 - **Assumptions & contingencies** — only user-overridable decisions. NEVER put implementer decisions here; they belong in Approach. For load-bearing assumptions that may fail during execution: pre-decide fallback (`if reality is X, do Y instead`) so implementer never stalls without conversation.
+{% if orchestrate %}
+- **Orchestration** — subagent fan-out the executor dispatches; REQUIRED, shape per **Orchestrated execution**.
+{% endif %}
 
 Cut decision-free material: restated invariants, unaffected behavior, mechanical repetition, narration. Specify what implementer would otherwise invent.
 
@@ -101,6 +104,21 @@ Cut decision-free material: restated invariants, unaffected behavior, mechanical
 - NEVER reference planning conversation (`the option we chose above`, `as discussed`); unavailable to reader. State choice/reason inline.
 - NEVER invent request-unspecified schema, precedence, fallback policy, unless needed to prevent concrete implementation mistake; then state decision, not open question.
 </directives>
+{% if orchestrate %}
+
+## Orchestrated execution
+
+Approval runs this plan under the orchestrate contract: the executor dispatches `task` subagents phase by phase, then verifies each phase itself. It copies your fan-out; NEVER leave it a design decision.
+
+`## Orchestration` (after **Approach**) MUST contain:
+- **Phases** — ordered; each starts once the previous phase's gates pass. Split ONLY where a unit consumes an earlier unit's output (type, schema, shared module); name that dependency. Independent units share a phase.
+- **Units** — one per `task` item: `name` (CamelCase ≤32), `agent` (from `task`'s agent list; omit for the default), `effort` when `task` offers it, `solutionSpace`, ≤5 owned files (exact paths, no globs), **Approach** steps covered, observable acceptance.
+- **Shared context** — per phase, the `context` every unit receives: `# Goal` + `# Contract` (exact signatures, literals, conventions).
+- **Inline edits** — trivial changes the orchestrator makes itself instead of dispatching.
+- **Gates** — exact commands the orchestrator runs after each phase; units NEVER run gates, suites, or formatters.
+
+One owner per file per phase. Few substantial units beat many trivial ones.
+{% endif %}
 
 <caution>
 Review options:

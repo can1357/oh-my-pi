@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added `/plan-orchestrate [prompt]`: it plans the work as phases of parallel subagents and, once you approve the plan, runs it as an orchestrator. The status line shows `Plan · orchestrate` while it is on ([#23693](https://github.com/can1357/oh-my-pi/pull/23693) by [@abilliontokens](https://github.com/abilliontokens)).
+
 ## [19.8.7] - 2026-12-21
 
 ### Breaking Changes
