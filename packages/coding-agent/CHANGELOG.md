@@ -9,6 +9,7 @@
 - Set `modelRoleStorage: session` to keep `/models` role edits and preset switches local to the current session (resuming it brings them back) without changing config or what new sessions start on ([#23675](https://github.com/can1357/oh-my-pi/pull/23675) by [@brymko](https://github.com/brymko)).
 - Extension link schemes (`pi.registerLinkScheme`) now work in Tern's native view: when Tern lists its `links` feature, clicking a claimed link raises `link_activate` as in a plain terminal ([#23683](https://github.com/can1357/oh-my-pi/pull/23683) by [@materemias](https://github.com/materemias))
 - Markdown files in `~/.omp/agent/model-instructions/` or `.omp/model-instructions/` add their text to the system prompt only for models matching the globs in their frontmatter, at a named section (for example the end of Tool Policy › General), without forking the whole prompt ([#23546](https://github.com/can1357/oh-my-pi/pull/23546) by [@wolfiesch](https://github.com/wolfiesch))
+- Added native web search for Groq's GPT-OSS models through Groq's server-side `browser_search` tool, on the selected model's Groq key ([#22105](https://github.com/can1357/oh-my-pi/pull/22105) by [@Xytronix](https://github.com/Xytronix))
 
 ### Changed
 

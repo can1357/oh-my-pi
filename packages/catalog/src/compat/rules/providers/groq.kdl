@@ -8,6 +8,10 @@ provider "groq" {
 	// (400 "property 'reasoning_content' is unsupported"), so the Kimi lineage's
 	// tool-call replay field, real or the "." placeholder, is never sent here.
 	requires-reasoning-content-for-tool-calls #false
+	// Server-side `browser_search` runs only on the GPT-OSS models.
+	class "gpt-oss" {
+		web-search "groq"
+	}
 	thinking-mode "effort"
 	class "unknown" {
 		thinking-efforts "minimal" "low" "medium" "high" "xhigh"
