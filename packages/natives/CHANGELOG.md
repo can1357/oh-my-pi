@@ -14,7 +14,7 @@
 
 - Fixed `computer` letter shortcuts such as `ctrl+c` on Wayland when a non-Latin keyboard layout is active and a Latin layout is also configured ([#24486](https://github.com/can1357/oh-my-pi/pull/24486) by [@will-bogusz](https://github.com/will-bogusz)).
 - Sped up Linux accessibility queries with `ax()` and `find()`: reading a Chrome window takes about 15% less time, and reading a gedit window about 8% less ([#24458](https://github.com/can1357/oh-my-pi/pull/24458) by [@will-bogusz](https://github.com/will-bogusz)).
-- `processInfo()` reads only the processes it is asked about, not the whole process table, and throws when a read fails, for example with no file descriptor free. A process that the system refuses to show is still left out.
+- `processInfo()` reads only the processes it is asked about, not the whole process table, and throws when a read fails, for example with no file descriptor free. A process that the system refuses to show is still left out ([#24784](https://github.com/can1357/oh-my-pi/pull/24784) by [@sjawhar](https://github.com/sjawhar)).
 - PTY runs now resolve with `cancelled` or `timedOut` instead of rejecting with a setup error when cancellation or a timeout occurs before the child process starts ([#24567](https://github.com/can1357/oh-my-pi/pull/24567) by [@Komzpa](https://github.com/Komzpa)).
 - Fixed built-in `pgrep` to include the calling host process when it matches and ancestors are not excluded ([#24473](https://github.com/can1357/oh-my-pi/pull/24473) by [@eggpeat](https://github.com/eggpeat)).
 
