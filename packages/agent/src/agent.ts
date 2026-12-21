@@ -1542,8 +1542,13 @@ export class Agent {
 		this.#state.systemPrompt = typeof v === "string" ? [v] : v;
 	}
 
-	setModel(model: Model) {
-		// Sessions may start with no model selected (`initialState.model: undefined`).
+	requireModel(): Model {
+		const model = this.#state.model;
+		if (!model) throw new Error("No model configured");
+		return model;
+	}
+
+	setModel(model: Model | undefined) {
 		const resolved = this.#modelResolver && model ? this.#modelResolver(model) : model;
 		this.#state.model = resolved;
 		this.#syncTokenizer(resolved);
@@ -2029,8 +2034,7 @@ export class Agent {
 			throw new AgentBusyError();
 		}
 
-		const model = this.#state.model;
-		if (!model) throw new Error("No model configured");
+		const model = this.requireModel();
 
 		let msgs: AgentMessage[];
 		let promptOptions: AgentPromptOptions | undefined;
@@ -2175,8 +2179,7 @@ export class Agent {
 		continuationSignal?: AbortSignal,
 		runStateClaimed = false,
 	) {
-		const model = this.#state.model;
-		if (!model) throw new Error("No model configured");
+		const model = this.requireModel();
 
 		let skipInitialSteeringPoll = options?.skipInitialSteeringPoll === true;
 		if (!runStateClaimed) {
