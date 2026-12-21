@@ -28,6 +28,7 @@
 
 - Declare the missing launch flags in root help and shell completions ([#23780](https://github.com/can1357/oh-my-pi/pull/23780) by [@eggpeat](https://github.com/eggpeat))
 - `lsp diagnostics *` runs the project's `tsc` or the one on `PATH` instead of `npx tsc`, which downloaded and ran the unrelated `tsc` npm package when the project had no local `typescript`; with no `tsc` installed it reports the TypeScript check as skipped ([#23729](https://github.com/can1357/oh-my-pi/issues/23729))
+- Reading XLSX, PPTX, and EPUB files now works when their XML uses non-default namespace prefixes (for example `<x:worksheet>` from Open XML SDK) instead of returning no output ([#23567](https://github.com/can1357/oh-my-pi/issues/23567))
 - A snapcompact archive redrawn for another model now sends every frame that model's request budget allows, instead of dropping frames past 3 MB ([#23689](https://github.com/can1357/oh-my-pi/pull/23689) by [@materemias](https://github.com/materemias))
 - Fixed new sessions failing to start on Bun 1.5.0 with a missing `streamSimple` export from the legacy Pi compatibility module.
 - On Bun 1.5, an npm-installed omp no longer exits mid-startup when an extension imports `@oh-my-pi/pi-natives` ([#23748](https://github.com/can1357/oh-my-pi/pull/23748) by [@H4vC](https://github.com/H4vC)).
