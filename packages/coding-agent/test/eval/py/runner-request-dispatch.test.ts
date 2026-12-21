@@ -14,6 +14,12 @@ const numpyAvailable = (() => {
 })();
 const posix = process.platform !== "win32";
 
+function readBridgeName(raw: unknown): string | undefined {
+	return typeof raw === "object" && raw !== null && "name" in raw && typeof raw.name === "string"
+		? raw.name
+		: undefined;
+}
+
 /** Done frames of `ids`, in the order the runner settles them. */
 async function doneOrder(runner: PyRunner, ids: string[]): Promise<RunnerFrame[]> {
 	const dones = new Map<string, RunnerFrame>();
@@ -138,14 +144,14 @@ describe("Python runner request dispatch", () => {
 				hostname: "127.0.0.1",
 				port: 0,
 				fetch: async request => {
-					const body = (await request.json()) as { name?: string };
-					if (body.name === "__completion__") return Response.json({ ok: true, value: { id: "c1" } });
-					if (body.name === "__wait__") {
+					const name = readBridgeName(await request.json());
+					if (name === "__completion__") return Response.json({ ok: true, value: { id: "c1" } });
+					if (name === "__wait__") {
 						gate.entered.resolve();
 						await gate.release.promise;
 						return Response.json({ ok: true, value: { items: [{ status: "completed", text: "done" }] } });
 					}
-					return Response.json({ ok: false, error: `unexpected ${body.name ?? "call"}` });
+					return Response.json({ ok: false, error: `unexpected ${name ?? "call"}` });
 				},
 			});
 			try {
@@ -197,8 +203,7 @@ describe("Python runner request dispatch", () => {
 					while (dones.size < wanted.size) {
 						const frame = await runner.nextFrame();
 						if (frame.type === "error" && frame.id && wanted.has(frame.id)) errors.push(frame);
-						if (frame.type === "reply" && frame.id === `${id}-probe`)
-							probeValue = (frame as RunnerFrame & { value?: unknown }).value;
+						if (frame.type === "reply" && frame.id === `${id}-probe`) probeValue = frame.value;
 						if (frame.type === "stdout" && frame.id === `${id}-sibling`) siblingOut += frame.data ?? "";
 						if (frame.type === "stdout" && frame.id === id) waitOut += frame.data ?? "";
 						if (frame.type === "done" && frame.id && wanted.has(frame.id) && !dones.has(frame.id))
@@ -219,6 +224,115 @@ describe("Python runner request dispatch", () => {
 		},
 		20_000,
 	);
+
+	it("preserves nested genuine awaits when the prelude is loaded", async () => {
+		await using runner = spawnRunner();
+		const prelude = await Bun.file(new URL("../../../src/eval/py/prelude.py", import.meta.url)).text();
+		expect((await runner.cell("prelude", prelude)).at(-1)).toMatchObject({ status: "ok" });
+		const frames = await runner.cell(
+			"nested-await",
+			[
+				"async def inner():",
+				"    return 42",
+				"async def outer():",
+				"    return inner()",
+				"result = await (await outer())",
+				"assert result == 42, f'got {result!r}'",
+			].join("\n"),
+		);
+		expect(frames.filter(frame => frame.type === "error")).toEqual([]);
+		expect(frames.at(-1)?.status).toBe("ok");
+	});
+
+	it("keeps a rebound wait() on the caller thread with normal call semantics", async () => {
+		await using runner = spawnRunner();
+		const prelude = await Bun.file(new URL("../../../src/eval/py/prelude.py", import.meta.url)).text();
+		expect((await runner.cell("prelude", prelude)).at(-1)).toMatchObject({ status: "ok" });
+		const defined = await runner.cell(
+			"define-saved",
+			[
+				"import asyncio",
+				"import inspect",
+				"loop = asyncio.get_running_loop()",
+				"async def saved():",
+				"    return wait([])",
+				"async def saved_await():",
+				"    return await wait([])",
+			].join("\n"),
+		);
+		expect(defined.filter(frame => frame.type === "error")).toEqual([]);
+		expect(defined.at(-1)?.status).toBe("ok");
+		const reboundSync = await runner.cell(
+			"rebind-sync",
+			[
+				"def wait(handles):",
+				"    assert asyncio.get_running_loop() is loop",
+				"    return ('sync', list(handles))",
+				"assert await saved() == ('sync', [])",
+				"try:",
+				"    await saved_await()",
+				"except TypeError:",
+				"    pass",
+				"else:",
+				"    raise AssertionError('expected TypeError awaiting sync wait')",
+			].join("\n"),
+		);
+		expect(reboundSync.filter(frame => frame.type === "error")).toEqual([]);
+		expect(reboundSync.at(-1)?.status).toBe("ok");
+		const reboundAsync = await runner.cell(
+			"rebind-async",
+			[
+				"async def wait(handles):",
+				"    return ('async', list(handles))",
+				"coro = await saved()",
+				"assert inspect.iscoroutine(coro), f'got {coro!r}'",
+				"assert await coro == ('async', [])",
+				"assert await saved_await() == ('async', [])",
+			].join("\n"),
+		);
+		expect(reboundAsync.filter(frame => frame.type === "error")).toEqual([]);
+		expect(reboundAsync.at(-1)?.status).toBe("ok");
+	});
+
+	it("evaluates wait() handle generators on the caller thread", async () => {
+		const server = Bun.serve({
+			hostname: "127.0.0.1",
+			port: 0,
+			fetch: async request => {
+				const name = readBridgeName(await request.json());
+				if (name === "__completion__") return Response.json({ ok: true, value: { id: "c1" } });
+				if (name === "__wait__")
+					return Response.json({ ok: true, value: { items: [{ status: "completed", text: "from-gen" }] } });
+				return Response.json({ ok: false, error: `unexpected ${name ?? "call"}` });
+			},
+		});
+		try {
+			await using runner = spawnRunner();
+			const env = {
+				PI_TOOL_BRIDGE_URL: server.url.toString(),
+				PI_TOOL_BRIDGE_TOKEN: "test-token",
+				PI_TOOL_BRIDGE_SESSION: "test-session",
+			};
+			const prelude = await Bun.file(new URL("../../../src/eval/py/prelude.py", import.meta.url)).text();
+			expect((await runner.cell("prelude", prelude, { env })).at(-1)).toMatchObject({ status: "ok" });
+			const frames = await runner.cell(
+				"gen-wait",
+				[
+					"import asyncio",
+					"loop = asyncio.get_running_loop()",
+					"def handles():",
+					"    assert asyncio.get_running_loop() is loop",
+					'    yield completion("x")',
+					"assert wait(handles()) == ['from-gen']",
+					"assert await wait(handles()) == ['from-gen']",
+				].join("\n"),
+			);
+			expect(frames.filter(frame => frame.type === "error")).toEqual([]);
+			expect(frames.at(-1)?.status).toBe("ok");
+		} finally {
+			server.stop(true);
+		}
+	});
 
 	it("runs a cell whose session cwd no longer exists, with a warning", async () => {
 		await using runner = spawnRunner();

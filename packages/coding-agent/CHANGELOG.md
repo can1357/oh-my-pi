@@ -42,7 +42,7 @@
 - `omp update` now updates through mise under the tool name your mise config uses (such as the `oh-my-pi` shorthand) instead of overwriting the binary ([#23624](https://github.com/can1357/oh-my-pi/pull/23624) by [@a-glapinski](https://github.com/a-glapinski)).
 ### Fixed
 
-- Python eval `wait()` and `await wait()` no longer freeze the kernel, so other cells on the same kernel can run while a handle wait is in progress ([#23778](https://github.com/can1357/oh-my-pi/pull/23778) by [@eggpeat](https://github.com/eggpeat)).
+- On POSIX (macOS and Linux), Python eval `wait()` and `await wait()` no longer block the kernel, so other cells on the same kernel can run while a handle wait is in progress; Windows still runs requests one at a time ([#23778](https://github.com/can1357/oh-my-pi/pull/23778) by [@eggpeat](https://github.com/eggpeat)).
 
 ## [19.8.6] - 2026-12-20
 

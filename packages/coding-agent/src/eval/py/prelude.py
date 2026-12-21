@@ -824,8 +824,8 @@ if "__omp_prelude_loaded__" not in globals():
         handle._result = value
         return value
 
-    def wait(handles, timeout=None, *, raise_errors=True):
-        """Wait for agent/completion handles in input order."""
+    def _wait_prepare(handles, timeout=None):
+        """Normalize handles and build the ``__wait__`` request on the caller thread."""
         if isinstance(handles, (int, float)):
             raise TypeError(
                 "wait() takes agent or completion handles; it is not a sleep. "
@@ -848,11 +848,16 @@ if "__omp_prelude_loaded__" not in globals():
                 pending_indexes.append(index)
             else:
                 results[index] = handle._result
+        args = None
         if pending:
             args = {"items": pending}
             if timeout is not None:
                 args["timeoutMs"] = max(0, float(timeout) * 1000)
-            response = _bridge_call("__wait__", args)
+        return items, results, pending_indexes, args
+
+    def _wait_finish(items, results, pending_indexes, response, raise_errors=True):
+        """Apply a ``__wait__`` response on the caller thread."""
+        if pending_indexes:
             snapshots = response.get("items", []) if isinstance(response, dict) else []
             for index, handle, snapshot in zip(
                 pending_indexes,
@@ -865,7 +870,7 @@ if "__omp_prelude_loaded__" not in globals():
                     raise
                 except Exception as error:
                     results[index] = error
-            if len(snapshots) != len(pending):
+            if len(snapshots) != len(pending_indexes):
                 raise RuntimeError("wait() returned an incomplete handle result")
         if raise_errors:
             for result in results:
@@ -873,13 +878,29 @@ if "__omp_prelude_loaded__" not in globals():
                     raise result
         return results
 
+    def wait(handles, timeout=None, *, raise_errors=True):
+        """Wait for agent/completion handles in input order."""
+        items, results, pending_indexes, args = _wait_prepare(handles, timeout)
+        response = _bridge_call("__wait__", args) if args is not None else None
+        return _wait_finish(items, results, pending_indexes, response, raise_errors)
+
+    async def _wait_async(handles, timeout=None, *, raise_errors=True):
+        """Async twin of ``wait()``: only the blocking bridge round trip runs off the loop."""
+        items, results, pending_indexes, args = _wait_prepare(handles, timeout)
+        response = (
+            await _omp_asyncio.to_thread(_bridge_call, "__wait__", args)
+            if args is not None
+            else None
+        )
+        return _wait_finish(items, results, pending_indexes, response, raise_errors)
+
     # JS awaits these; the Python implementations are synchronous, so the runner
-    # drops a stray `await`. `wait` is not one of them: its bridge call blocks
-    # until the handles settle, and doing that on the kernel loop stalls every
-    # other cell. `await wait(...)` (and a bare `wait(...)` in a cell) runs that
-    # call off the loop instead.
+    # drops a stray `await`. `wait` is paired with `_wait_async`: its bridge
+    # call blocks until the handles settle, and doing that on the kernel loop
+    # stalls every other cell on POSIX. Iterable evaluation and result handling
+    # stay on the caller thread; only the bridge round trip runs off the loop.
     __omp_register_sync_helpers(read, write, output, sh)  # type: ignore[name-defined]
-    __omp_register_offloaded_helpers(wait)  # type: ignore[name-defined]
+    __omp_register_offloaded_helpers((wait, _wait_async))  # type: ignore[name-defined]
 
     def completion(prompt, *, model="default", system=None, schema=None):
         """Start a stateless completion and return its handle."""

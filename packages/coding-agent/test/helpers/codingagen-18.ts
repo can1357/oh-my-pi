@@ -12,6 +12,7 @@ export interface RunnerFrame {
 	type?: string;
 	id?: string;
 	data?: string;
+	value?: unknown;
 	status?: string;
 	cancelled?: boolean;
 	ename?: string;
