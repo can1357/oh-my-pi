@@ -483,12 +483,23 @@ function branchTranscriptMessages(entries: readonly SessionEntry[], includeThink
 /**
  * A live session's whole transcript, compacted turns included, with the calls
  * of its running turn. A handle to a session homed on another thread exposes
- * only the model context, which starts at the latest compaction.
+ * only the model context, which starts at the latest compaction, so its
+ * persisted session file supplies the full branch instead. A mirror whose
+ * entries have not been watched yet builds an empty transcript from them, so
+ * it falls back to the file the same way.
  */
-function liveTranscriptMessages(session: AgentSessionHandle): readonly AgentMessage[] {
-	return isAgentViewSession(session)
-		? session.buildTranscriptSessionContext({ keepInFlightToolCalls: true }).messages
-		: session.messages;
+async function liveTranscriptMessages(
+	session: AgentSessionHandle,
+	sessionFile: string | null | undefined,
+	storage: SessionStorage | undefined,
+): Promise<readonly AgentMessage[]> {
+	if (isAgentViewSession(session)) {
+		const transcript = session.buildTranscriptSessionContext({ keepInFlightToolCalls: true }).messages;
+		if (transcript.length > 0 || !sessionFile) return transcript;
+		return loadSessionTranscriptReadOnly(sessionFile, storage);
+	}
+	if (sessionFile) return loadSessionTranscriptReadOnly(sessionFile, storage);
+	return session.messages;
 }
 
 /**
@@ -658,7 +669,7 @@ export class HistoryProtocolHandler implements ProtocolHandler {
 		const notes: string[] = [];
 		let messages: readonly AgentMessage[];
 		if (ref.session) {
-			messages = liveTranscriptMessages(ref.session);
+			messages = await liveTranscriptMessages(ref.session, ref.sessionFile, storage);
 			notes.push("Source: live session");
 		} else if (ref.sessionFile) {
 			messages = await loadSessionTranscriptReadOnly(ref.sessionFile, storage);

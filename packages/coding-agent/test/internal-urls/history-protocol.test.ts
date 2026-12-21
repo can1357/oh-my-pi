@@ -316,6 +316,84 @@ describe("history:// protocol", () => {
 		}
 	});
 
+	it("history://<id> numbers every turn of a compacted session behind a non-view handle", async () => {
+		using tmp = TempDir.createSync("history-compacted-remote-");
+		// A handle homed on another thread exposes only the model context, which
+		// starts at the latest compaction; the session file keeps both turns.
+		const raw = [
+			{ type: "message", id: "u1", message: userMessage("first ask", 1) },
+			{ type: "message", id: "a1", message: assistant([{ type: "text", text: "first reply" }]) },
+			{ type: "message", id: "u2", message: userMessage("second ask", 3) },
+			{ type: "message", id: "a2", message: assistant([{ type: "text", text: "second reply" }]) },
+			{ type: "compaction", id: "c1", summary: "earlier work", firstKeptEntryId: "a2", tokensBefore: 100 },
+			{ type: "message", id: "a3", message: assistant([{ type: "text", text: "reply after compaction" }]) },
+		];
+		const entries = journalEntries(raw) as unknown as SessionEntry[];
+		const sessionFile = path.join(tmp.path(), "remote.jsonl");
+		await Bun.write(sessionFile, sessionJsonl("compacted-remote", raw));
+		AgentRegistry.global().register({
+			id: "Remote",
+			displayName: "task",
+			kind: "sub",
+			session: { messages: buildSessionContext(entries).messages } as unknown as AgentSession,
+			sessionFile,
+			status: "running",
+		});
+
+		const read = async (query: string) =>
+			(await InternalUrlRouter.instance().resolve(`history://Remote?${query}`)).content;
+		const first = await read("turns=1");
+		expect(first).toContain("turn 1 of 2");
+		expect(first).toContain("first ask");
+		expect(first).not.toContain("second ask");
+		const last = await read("turns=-1");
+		expect(last).toContain("turn 2 of 2");
+		expect(last).toContain("second ask");
+		expect(last).toContain("reply after compaction");
+		expect(last).not.toContain("first ask");
+	});
+
+	it("history://<id> falls back to the session file when a live mirror has no entries yet", async () => {
+		using tmp = TempDir.createSync("history-unwatched-mirror-");
+		// A main-thread mirror of a worker-homed session is watched only while
+		// the TUI shows it; unwatched, its entries list is empty, so the view
+		// transcript is empty and the session file supplies every turn.
+		const raw = [
+			{ type: "message", id: "u1", message: userMessage("first ask", 1) },
+			{ type: "message", id: "a1", message: assistant([{ type: "text", text: "first reply" }]) },
+			{ type: "message", id: "u2", message: userMessage("second ask", 3) },
+			{ type: "message", id: "a2", message: assistant([{ type: "text", text: "second reply" }]) },
+			{ type: "compaction", id: "c1", summary: "earlier work", firstKeptEntryId: "a2", tokensBefore: 100 },
+			{ type: "message", id: "a3", message: assistant([{ type: "text", text: "reply after compaction" }]) },
+		];
+		const sessionFile = path.join(tmp.path(), "mirror.jsonl");
+		await Bun.write(sessionFile, sessionJsonl("unwatched-mirror", raw));
+		AgentRegistry.global().register({
+			id: "Mirror",
+			displayName: "task",
+			kind: "sub",
+			session: {
+				messages: [],
+				activeToolExecutionUpdates: () => [],
+				buildTranscriptSessionContext: () => ({ messages: [] }),
+			} as unknown as AgentSession,
+			sessionFile,
+			status: "running",
+		});
+
+		const read = async (query: string) =>
+			(await InternalUrlRouter.instance().resolve(`history://Mirror?${query}`)).content;
+		const first = await read("turns=1");
+		expect(first).toContain("turn 1 of 2");
+		expect(first).toContain("first ask");
+		expect(first).not.toContain("second ask");
+		const last = await read("turns=-1");
+		expect(last).toContain("turn 2 of 2");
+		expect(last).toContain("second ask");
+		expect(last).toContain("reply after compaction");
+		expect(last).not.toContain("first ask");
+	});
+
 	it("history://<id> overrides a global detail level with named kinds", async () => {
 		registerLive("Worker", [
 			userMessage("Implement the overlay engine"),
