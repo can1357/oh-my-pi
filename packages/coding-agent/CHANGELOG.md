@@ -19,6 +19,7 @@
 - Long sessions spend less time saving messages between tool calls ([#22680](https://github.com/can1357/oh-my-pi/pull/22680) by [@itskaism](https://github.com/itskaism)).
 - Long sessions spend less time finding the last compaction during turn checks and prompt-cache bridge estimates ([#23024](https://github.com/can1357/oh-my-pi/pull/23024) by [@itskaism](https://github.com/itskaism)).
 - Stdio MCP servers are now shared across concurrent omp sessions by default, including handshake-era servers, so sessions reuse one process instead of starting one per session.
+- `manage_skill` `update` now takes `description`, `body`, or both; an omitted field keeps its stored value, so a one-line change no longer resends the whole skill ([#20923](https://github.com/can1357/oh-my-pi/pull/20923) by [@Xytronix](https://github.com/Xytronix))
 
 ### Fixed
 
@@ -31,6 +32,7 @@
 - In Tern, a chat woken from hibernation keeps showing its conversation until it is back, instead of switching to an empty chat with only the welcome card while omp loads.
 - A command that writes into a file or pipe instead of printing (`cmd > build.log`, `cmd | tail`) now shows that output live, under the file's name, on its bash card and in a wait card's job console, instead of "No output yet". This also covers a finished background job that printed nothing itself, where the "(no output)" notice used to show, in the jobs sheet too.
 - Local HTML files that declare no charset no longer show garbled text such as `Â·` for `·` in browser tabs driven through Chromium (omp's own Chromium, an attached Chrome, or the relay). A page that is valid UTF-8 now loads as UTF-8, while pages that name their own encoding or aren't UTF-8 load as before.
+- Fixed `manage_skill` and `learn` writing a skill with two frontmatter blocks when the body began with its own `---` block ([#20923](https://github.com/can1357/oh-my-pi/pull/20923) by [@Xytronix](https://github.com/Xytronix))
 
 ### Fixed
 
