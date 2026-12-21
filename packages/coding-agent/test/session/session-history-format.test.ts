@@ -88,7 +88,7 @@ describe("formatSessionHistoryMarkdown", () => {
 		];
 		const display = formatSessionHistoryMarkdown(history, { audience: "human" });
 		expect(display).toContain("[☁️ Server compacted] resume point");
-		expect(display).toContain("🔦 Spotlighted ❄️ · 720 → 320 tokens");
+		expect(display).toContain("🔦 Spotlit ❄️ · 720 → 320 tokens");
 		expect(display).not.toContain("stale label");
 		expect(formatSessionHistoryMarkdown(history).trim()).toBe("[compaction] resume point");
 	});

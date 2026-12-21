@@ -44,6 +44,10 @@ export const launchHelp = {
 		"plan-yolo-into": Flags.string({ description: 'Target model for plan-yolo execution (default the "smol" role)' }),
 		provider: Flags.string({ description: "Provider to use (legacy; prefer --model)" }),
 		"api-key": Flags.string({ description: "API key (defaults to env vars)" }),
+		"provider-session-id": Flags.string({
+			description: "Reuse a provider-side session ID for continuity and cache scoping",
+		}),
+		"prompt-cache-key": Flags.string({ description: "Override the provider prompt-cache key for this session" }),
 		"system-prompt": Flags.string({ description: "System prompt (default: coding assistant prompt)" }),
 		"system-prompt-template": Flags.string({
 			description: "System prompt template (mutually exclusive with --system-prompt)",
@@ -71,6 +75,7 @@ export const launchHelp = {
 		print: Flags.boolean({ char: "p", description: "Non-interactive mode: process prompt and exit" }),
 		continue: Flags.boolean({ char: "c", description: "Continue previous session" }),
 		resume: Flags.string({ char: "r", description: "Resume a session (by ID prefix, path, or picker if omitted)" }),
+		session: Flags.string({ description: "Resume a session (by ID prefix, path, or picker if omitted)" }),
 		restore: Flags.string({
 			description:
 				"Resume a session as --resume does, then go on with what its last process left unfinished (the interrupted turn and the subagents it was running)",
@@ -130,6 +135,14 @@ export const launchHelp = {
 		extension: Flags.string({
 			char: "e",
 			description: "Load an extension file (can be used multiple times)",
+			multiple: true,
+		}),
+		"trusted-extension": Flags.string({
+			description: "Load an exact allowlisted extension module by absolute path (repeatable)",
+			multiple: true,
+		}),
+		"plugin-dir": Flags.string({
+			description: "Add a local plugin directory to discovery (repeatable)",
 			multiple: true,
 		}),
 		"no-extensions": Flags.boolean({

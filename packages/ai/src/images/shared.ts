@@ -1,8 +1,10 @@
 import type { FetchImpl, Model, Usage } from "@oh-my-pi/pi-catalog/types";
+import { STENCIL_PROVIDER } from "@oh-my-pi/pi-catalog/wire/stencil-cloud";
 import { base64ImageDataFailureReason, isRecord, parseImageMetadata, USER_AGENT } from "@oh-my-pi/pi-utils";
 import type { ApiKey } from "../auth-retry";
 import { withAuth } from "../auth-retry";
 import * as AIError from "../error";
+import { applyInferenceHeaders } from "../providers/inference-headers";
 import type { ImageContent } from "../types";
 import type { GeneratedImage, ImageInput } from "./types";
 
@@ -41,6 +43,24 @@ export async function modelHeaders(model: Model, signal?: AbortSignal): Promise<
 	return { ...model.headers, ...(await model.resolveHeaders?.(signal)) };
 }
 
+/** {@link modelHeaders} plus, for Stencil Cloud, the client and session attribution its chat requests carry. */
+async function requestHeaders(
+	model: Model,
+	sessionId: string | undefined,
+	signal: AbortSignal | undefined,
+): Promise<Record<string, string>> {
+	const headers = await modelHeaders(model, signal);
+	if (model.provider === STENCIL_PROVIDER) {
+		applyInferenceHeaders(headers, {
+			provider: model.provider,
+			protocol: "openai",
+			sessionId,
+			compat: model.compat,
+		});
+	}
+	return headers;
+}
+
 export function errorMessage(rawText: string): string {
 	try {
 		const parsed = JSON.parse(rawText) as { detail?: string; error?: { message?: string } };
@@ -50,7 +70,7 @@ export function errorMessage(rawText: string): string {
 	}
 }
 
-export async function parseImageApiResponse(model: Model, response: Response): Promise<unknown> {
+async function parseImageApiResponse(model: Model, response: Response): Promise<unknown> {
 	const text = await response.text();
 	if (!response.ok) {
 		throw new ImageApiError(
@@ -80,6 +100,7 @@ export async function postJson(options: {
 	apiKey: ApiKey;
 	fetch: FetchImpl;
 	signal?: AbortSignal;
+	sessionId?: string;
 }): Promise<unknown> {
 	return withAuth(
 		options.apiKey,
@@ -88,7 +109,7 @@ export async function postJson(options: {
 			const response = await options.fetch(url, {
 				method: "POST",
 				headers: {
-					...(await modelHeaders(options.model, options.signal)),
+					...(await requestHeaders(options.model, options.sessionId, options.signal)),
 					Authorization: `Bearer ${key}`,
 					"Content-Type": "application/json",
 					"User-Agent": USER_AGENT,

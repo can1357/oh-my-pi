@@ -1656,14 +1656,14 @@ describe("cold revival replays the system prompt the last request sent", () => {
 		const spawned = await spawn(makeTempDir(), subagentPrompt);
 		expect(spawned.requests.at(-1)!.join("\n")).toContain("(no other agents)");
 		registerPeer();
-		await spawned.session.refreshBaseSystemPrompt(() => false);
+		await spawned.session.proposeHeadRefresh(() => false);
 		expect(spawned.session.systemPrompt.join("\n")).not.toContain("`Peer`");
 		const { live, warm } = await parkAndRevive(subagentPrompt);
 		await promptIdle(live, "next");
 		expect(warm.requests[0]).toEqual(spawned.requests.at(-1)!);
 		// A rebuild after the revive keeps the roster too: a live one would rewrite the cached conversation.
 		const revivedPrompt = [...live.systemPrompt];
-		await live.refreshBaseSystemPrompt();
+		await live.proposeHeadRefresh();
 		expect(live.systemPrompt).toEqual(revivedPrompt);
 	});
 
@@ -1677,7 +1677,7 @@ describe("cold revival replays the system prompt the last request sent", () => {
 		expect(sentPrompt.join("\n")).toContain("`Peer` — Peer (sub, running): reading a.ts");
 
 		AgentRegistry.global().setActivity("Peer", "editing b.ts");
-		await spawned.session.refreshBaseSystemPrompt();
+		await spawned.session.proposeHeadRefresh();
 		await promptIdle(spawned.session, "next");
 		expect(spawned.requests.at(-1)).toEqual(sentPrompt);
 
@@ -1710,7 +1710,7 @@ describe("cold revival replays the system prompt the last request sent", () => {
 				if (!rebuildInWindow) return;
 				rebuildInWindow = false;
 				batch = 2;
-				await session.refreshBaseSystemPrompt();
+				await session.proposeHeadRefresh();
 			},
 		});
 		rebuildInWindow = true;

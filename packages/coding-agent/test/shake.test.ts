@@ -2,7 +2,13 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
 import { scheduler } from "node:timers/promises";
 import { type } from "@oh-my-pi/omptype";
-import { Agent, type AgentMessage, RESCUE_SHAKE_CONFIG, Tokenizer } from "@oh-my-pi/pi-agent-core";
+import {
+	AGGRESSIVE_SHAKE_CONFIG,
+	Agent,
+	type AgentMessage,
+	RESCUE_SHAKE_CONFIG,
+	Tokenizer,
+} from "@oh-my-pi/pi-agent-core";
 import * as compactionModule from "@oh-my-pi/pi-agent-core/compaction";
 import type {
 	AssistantMessage,
@@ -815,7 +821,7 @@ describe("AgentSession shake", () => {
 			const conversationId = crypto.randomUUID();
 			const prompts: ContentBlock[][] = [];
 			const stopped = Promise.withResolvers<number>();
-			const host = new AgyHost(tempDir.path(), {
+			const host = new AgyHost({
 				startTransport: async options => {
 					const connection: AgyConnection = {
 						signal: new AbortController().signal,
@@ -841,11 +847,11 @@ describe("AgentSession shake", () => {
 					return { connection, exited: stopped.promise, close: () => stopped.resolve(0) };
 				},
 			});
-			session.agent.providerSessionState?.set(`antigravity-acp:test:${session.sessionId}`, host);
+			session.agent.providerSessionState?.set(`antigravity-acp:${session.sessionId}`, host);
 			const step = async () => {
 				const writer = new StepWriter(model, new AssistantMessageEventStream());
 				const messages = convertToLlm(sessionManager.buildSessionContext().messages, model);
-				await host.step(model, { messages }, {}, writer);
+				await host.step(model, { messages }, { geminiDir: tempDir.path() }, writer);
 				return writer.output;
 			};
 			try {
@@ -869,6 +875,88 @@ describe("AgentSession shake", () => {
 				expect(prompts[1]).toEqual([{ type: "text", text: "latest request" }]);
 				host.close();
 				expect(await session.shake("thinking")).toMatchObject({ thinkingBlocksDropped: 1, thinkingBlocksKept: 0 });
+			} finally {
+				host.close();
+			}
+		});
+
+		it("keeps live Antigravity conversation intact after compacting tool results", async () => {
+			const model = bundled("antigravity-cli", "gemini-4-neon");
+			session.agent.setModel(model);
+			const conversationId = crypto.randomUUID();
+			const prompts: ContentBlock[][] = [];
+			const stopped = Promise.withResolvers<number>();
+			const host = new AgyHost({
+				startTransport: async options => {
+					const connection: AgyConnection = {
+						signal: new AbortController().signal,
+						initialize: async () => ({ protocolVersion: 1 }),
+						newSession: async () => ({ sessionId: conversationId }),
+						loadSession: async () => ({}),
+						closeSession: async () => ({}),
+						setSessionConfigOption: async () => ({ configOptions: [] }),
+						cancel: async () => {},
+						prompt: async ({ prompt, sessionId }) => {
+							prompts.push(prompt);
+							options.onUpdate({
+								sessionId,
+								update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "answer" } },
+							});
+							return { stopReason: "end_turn" };
+						},
+					};
+					return { connection, exited: stopped.promise, close: () => stopped.resolve(0) };
+				},
+			});
+			session.agent.providerSessionState?.set(`antigravity-acp:${session.sessionId}`, host);
+			const step = async () => {
+				const writer = new StepWriter(model, new AssistantMessageEventStream());
+				const messages = convertToLlm(sessionManager.buildSessionContext().messages, model);
+				await host.step(model, { messages }, { geminiDir: tempDir.path() }, writer);
+				return writer.output;
+			};
+			const bigText = (label: string) =>
+				Array.from({ length: 80 }, (_, index) => `${label} line ${index}: ${"payload ".repeat(6)}`).join("\n");
+			const result = (toolCallId: string, text: string, toolName: string): ToolResultMessage => ({
+				role: "toolResult",
+				toolCallId,
+				toolName,
+				content: [{ type: "text", text }],
+				isError: false,
+				timestamp: Date.now(),
+			});
+			try {
+				sessionManager.appendMessage(userText("inspect files"));
+				for (const name of ["first", "second", "third"]) {
+					sessionManager.appendMessage(
+						assistant(
+							[{ type: "toolCall", id: `call_${name}`, name: "read", arguments: { path: `${name}.txt` } }],
+							{ stopReason: "toolUse" },
+							model,
+						),
+					);
+					sessionManager.appendMessage(result(`call_${name}`, bigText(name), "read"));
+				}
+				const answer = await step();
+				sessionManager.appendMessage(answer);
+				syncAgent();
+
+				const elision = await session.shake("elide", {
+					config: { ...AGGRESSIVE_SHAKE_CONFIG, protectTokens: 0 },
+				});
+				expect(elision.toolResultsCompacted).toBeGreaterThanOrEqual(1);
+				const afterShake = sessionManager.buildSessionContext().messages;
+				expect(
+					afterShake.some(
+						message =>
+							message.role === "toolResult" &&
+							message.compactedAt !== undefined &&
+							message.prunedAt === undefined,
+					),
+				).toBe(true);
+				sessionManager.appendMessage(userText("latest request"));
+				await step();
+				expect(prompts[1]).toEqual([{ type: "text", text: "latest request" }]);
 			} finally {
 				host.close();
 			}
