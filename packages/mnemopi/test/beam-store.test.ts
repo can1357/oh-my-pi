@@ -615,6 +615,36 @@ describe("reads by key", () => {
 		expect(smallFacts).toEqual(scanned(small, "rollout", 5));
 		expect(largeFacts).toEqual(scanned(large, "rollout", 5));
 	});
+
+	// If this regresses, a session whose scope holds exactly the cap walks every trigram posting of the token in the
+	// bank, or one holding a fact more reads all its facts through the session index; global facts count toward the
+	// cap, and other sessions' private facts do not.
+	it("reads a session at the cap through the session index and one fact over it through the trigram index", () => {
+		const beam = makeState("session-a");
+		// A bank with `scope`, whose global facts every session sees.
+		beam.db.run("ALTER TABLE facts ADD COLUMN scope TEXT");
+		initBeam(beam.db);
+		const insert = beam.db.prepare(
+			"INSERT INTO facts (fact_id, session_id, scope, subject, predicate, object) VALUES (?, ?, ?, 'team', 'runs', ?)",
+		);
+		beam.db.transaction(() => {
+			insert.run("fact-global", "session-c", "global", "global rollouts");
+			for (let i = 0; i < FACT_SESSION_READ_CAP - 1; i++)
+				insert.run(`fact-a-${i}`, "session-a", null, `rollouts ${i}`);
+			insert.run("fact-b-private", "session-b", null, "private rollouts");
+		})();
+		const readsTrigram = () =>
+			plansNaming(beam, /\bfacts\b/, () => factRecall(beam, "rollout", 5)).some(detail =>
+				detail.includes("fts_facts_trigram"),
+			);
+
+		const atCap = readsTrigram();
+		insert.run("fact-a-over", "session-a", null, "rollouts over the cap");
+		insert.finalize();
+		const overCap = readsTrigram();
+
+		expect({ atCap, overCap }).toEqual({ atCap: false, overCap: true });
+	});
 });
 
 describe("graph fact writes", () => {
