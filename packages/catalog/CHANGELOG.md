@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Auth rules accept `local=#true` on `refresh hook=…` for a refresh hook that exchanges nothing; GitHub Copilot declares it ([#21594](https://github.com/can1357/oh-my-pi/pull/21594) by [@Xytronix](https://github.com/Xytronix))
+
 ## [19.8.6] - 2026-12-20
 
 ### Fixed

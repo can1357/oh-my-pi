@@ -72,6 +72,7 @@ export function buildProviderDefinition(
 		...(policy.pasteCode ? { pasteCodeFlow: true } : {}),
 		...(login ? { login } : {}),
 		...(refreshToken ? { refreshToken } : {}),
+		...(policy.refresh?.kind === "hook" && policy.refresh.local ? { refreshIsLocal: true } : {}),
 		...(signOutHook
 			? {
 					signOut: async (credentials: OAuthCredentials, options: SignOutOptions) =>

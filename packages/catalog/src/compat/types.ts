@@ -596,6 +596,8 @@ export type CompiledRefresh =
 	| {
 			kind: "hook";
 			hook: string;
+			/** The hook only normalizes the stored grant locally (no token exchange), so a forced refresh proves nothing. */
+			local?: boolean;
 			/** Refresh once the access token is this close to expiry; the engine default otherwise. */
 			windowMs?: number;
 	  }

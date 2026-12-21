@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added `refreshIsLocal` to provider definitions: set from `refresh hook=… local=#true`, it marks a refresher that never asks the provider (GitHub Copilot) ([#21594](https://github.com/can1357/oh-my-pi/pull/21594) by [@Xytronix](https://github.com/Xytronix))
+
 ## [19.8.5] - 2026-12-20
 
 ### Changed

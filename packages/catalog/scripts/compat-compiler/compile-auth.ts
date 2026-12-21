@@ -688,11 +688,12 @@ function refreshNode(node: KdlNodeView, login: CompiledLogin | undefined): Compi
 	if (node.args.length > 0) malformed(node);
 	if (propString(node, "hook") !== undefined) {
 		const refresh: Extract<CompiledRefresh, { kind: "hook" }> = { kind: "hook", hook: hookName(node, "hook") };
+		if (propBool(node, "local")) refresh.local = true;
 		if (!node.children) {
-			leaf(node, ["hook"]);
+			leaf(node, ["hook", "local"]);
 			return refresh;
 		}
-		for (const child of children(node, ["hook"])) {
+		for (const child of children(node, ["hook", "local"])) {
 			if (child.name !== "window-ms" || refresh.windowMs !== undefined) unexpected(child, "refresh");
 			refresh.windowMs = singleInt(child);
 		}
