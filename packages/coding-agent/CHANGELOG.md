@@ -19,6 +19,7 @@
 
 ### Changed
 
+- `/switch` and `/models` now show each provider's models as they arrive instead of waiting for the slowest provider. Opening either also refetches lists older than five minutes and retries failed providers in the background, so new models no longer need a manual refresh.
 - An explicit agent address now takes precedence over the chat you're viewing, and you can address the focused agent directly from the composer.
 - Long sessions spend less time saving messages between tool calls and finding the latest compaction during turn checks and prompt-cache estimates ([#22680](https://github.com/can1357/oh-my-pi/pull/22680) by [@itskaism](https://github.com/itskaism), [#23024](https://github.com/can1357/oh-my-pi/pull/23024) by [@itskaism](https://github.com/itskaism)).
 - Concurrent omp sessions now share stdio MCP server processes by default, including servers that use a startup handshake, rather than starting a process for each session.
