@@ -16,8 +16,8 @@
 - Sped up Linux accessibility queries with `ax()` and `find()`: reading a Chrome window takes about 15% less time, and reading a gedit window about 8% less ([#24458](https://github.com/can1357/oh-my-pi/pull/24458) by [@will-bogusz](https://github.com/will-bogusz)).
 - PTY runs now resolve with `cancelled` or `timedOut` instead of rejecting with a setup error when cancellation or a timeout occurs before the child process starts ([#24567](https://github.com/can1357/oh-my-pi/pull/24567) by [@Komzpa](https://github.com/Komzpa)).
 - Fixed built-in `pgrep` to include the calling host process when it matches and ancestors are not excluded ([#24473](https://github.com/can1357/oh-my-pi/pull/24473) by [@eggpeat](https://github.com/eggpeat)).
-- On macOS, ending a command, a job or a session now also ends a `sudo` it left running and your own processes below that `sudo`.
-- On macOS, the bash tool's `kill` now refuses to signal the terminal omp runs in when a root process, such as `login`, is between them.
+- On macOS, ending a command, a job or a session now also ends a `sudo` it left running and your own processes below that `sudo` ([#24783](https://github.com/can1357/oh-my-pi/pull/24783) by [@sjawhar](https://github.com/sjawhar)).
+- On macOS, the bash tool's `kill` now refuses to signal the terminal omp runs in when a root process, such as `login`, is between them ([#24783](https://github.com/can1357/oh-my-pi/pull/24783) by [@sjawhar](https://github.com/sjawhar)).
 
 ## [19.8.15] - 2026-12-27
 
