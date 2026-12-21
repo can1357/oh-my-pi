@@ -63,6 +63,30 @@ export async function readDirEntries(dirPath: string): Promise<fs.Dirent[]> {
 }
 
 /**
+ * Return a sorted listing, or null if it would exceed the remaining budget.
+ * A fresh scan replaces only complete listings. Never cache a partial directory
+ * or let filesystem order select which skills survive truncation.
+ */
+export async function refreshDirEntries(dirPath: string, maxEntries?: number): Promise<fs.Dirent[] | null> {
+	const abs = resolvePath(dirPath);
+	const cache = dirCache;
+	cache.delete(abs);
+	let entries: fs.Dirent[];
+	if (maxEntries === undefined) {
+		entries = await fs.promises.readdir(abs, { withFileTypes: true });
+	} else {
+		entries = [];
+		const directory = await fs.promises.opendir(abs);
+		for await (const entry of directory) {
+			if (entries.length >= maxEntries) return null;
+			entries.push(entry);
+		}
+	}
+	cache.set(abs, entries);
+	return entries.toSorted((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+}
+
+/**
  * Walk up from startDir looking for a `.git` entry (file or directory).
  * Returns the directory containing `.git` (the repo root), or null if not in a git repo.
  * Results are based on the cached readDirEntries, so repeated calls are cheap.

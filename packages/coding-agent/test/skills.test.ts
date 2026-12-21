@@ -5,6 +5,7 @@ import * as path from "node:path";
 import "@oh-my-pi/pi-coding-agent/discovery";
 import { CombinedAutocompleteProvider } from "@oh-my-pi/pi-coding-agent/autocomplete/autocomplete";
 import { getWslWindowsHomeCandidate, runHostProbe } from "@oh-my-pi/pi-coding-agent/discovery/agents";
+import { type SkillScanLimits, scanSkillsFromDir } from "@oh-my-pi/pi-coding-agent/discovery/helpers";
 import {
 	type LoadSkillsOptions,
 	loadSkills,
@@ -199,6 +200,11 @@ describe("skill discovery", () => {
 			expect(skills.some(skill => skill.name === "leaked-opencode")).toBe(false);
 		});
 
+		it("loads grouped user skills with the third-party sources disabled", async () => {
+			const skills = await loadWithHomeSkill(".agents/skills/team/internal", "grouped", THIRD_PARTY_OFF);
+			expect(skills.find(skill => skill.name === "grouped")?.source).toBe("agents:user");
+		});
+
 		// The WSL candidate maps USERPROFILE to `/mnt/<drive>/...`, which a Windows host cannot resolve.
 		it.skipIf(process.platform === "win32")("loads the Windows host's skills under WSL (#3779)", async () => {
 			await using hostHome = await TempDir.create("pi-agents-wsl-host-");
@@ -253,6 +259,134 @@ describe("skill discovery", () => {
 			expect(performance.now() - start).toBeLessThan(1_000);
 			expect(runHostProbe([process.execPath, "-e", "process.stdout.write('  host-home  ')"])).toBe("host-home");
 		});
+	});
+});
+
+describe("recursive skill discovery", () => {
+	const scan = (dir: string, limits?: Partial<SkillScanLimits>) =>
+		scanSkillsFromDir(
+			{ cwd: dir, home: dir, repoRoot: null },
+			{ dir, providerId: "native", level: "project", recursive: true, limits },
+		);
+
+	it("loads both parent and child skills in native roots and leaves custom and Claude roots flat", async () => {
+		await using project = await TempDir.create("skills-roots-");
+		for (const source of [".omp", ".agent", ".agents", ".claude", "custom"]) {
+			const dir = project.join(source, "skills");
+			const name = source.replace(".", "");
+			await writeSkills(dir, { [name]: "description: Parent" });
+			await writeSkills(path.join(dir, name), { [`${name}-child`]: "description: Child" });
+		}
+		const { skills } = await loadSkills({
+			cwd: project.path(),
+			customDirectories: [project.join("custom", "skills")],
+		});
+		expect(names(skills)).toEqual([
+			"agent",
+			"agent-child",
+			"agents",
+			"agents-child",
+			"claude",
+			"custom",
+			"omp",
+			"omp-child",
+		]);
+	});
+
+	it("sees created, changed and deleted manifests on the next native and custom scan", async () => {
+		await using root = await TempDir.create("skills-rescan-");
+		const dir = root.path();
+		const read = async () => [
+			(await scan(dir)).items.map(skill => skill.frontmatter?.description),
+			(await loadCustom([dir])).skills.map(skill => skill.description),
+		];
+		expect(await read()).toEqual([[], []]);
+		await writeSkills(dir, { existing: "description: first" });
+		await fs.mkdir(root.join("empty"));
+		expect(await read()).toEqual([["first"], ["first"]]);
+		await fs.unlink(skillFile(dir, "existing"));
+		await writeSkills(dir, { empty: "description: second" });
+		expect(await read()).toEqual([["second"], ["second"]]);
+		await writeSkills(dir, { empty: "description: changed" });
+		expect(await read()).toEqual([["changed"], ["changed"]]);
+	});
+
+	it("keeps a direct skill and its siblings when its assets exhaust the entry budget", async () => {
+		await using root = await TempDir.create("skills-assets-");
+		await writeSkills(root.path(), { first: "description: First", second: "description: Second" });
+		await Bun.write(root.join("first", "asset.txt"), "asset");
+		await writeSkills(root.join("first"), { nested: "description: Nested" });
+		const result = await scan(root.path(), { maxEntries: 3 });
+		expect(result.items.map(skill => skill.name)).toEqual(["first", "second"]);
+		expect(result.warnings).toContain(`Skill discovery truncated at ${root.path()}: maximum entry count 3 reached`);
+	});
+
+	it("rejects an oversized listing as a whole but admits an exact fit", async () => {
+		await using root = await TempDir.create("skills-entries-");
+		await writeSkills(root.path(), { left: "description: Left", right: "description: Right" });
+		const truncated = await scan(root.path(), { maxEntries: 1 });
+		expect(truncated.items).toHaveLength(0);
+		expect(truncated.warnings).toContain(
+			`Skill discovery truncated at ${root.path()}: maximum entry count 1 reached`,
+		);
+		const exact = await scan(root.path(), { maxEntries: 4 });
+		expect(exact.items.map(skill => skill.name)).toEqual(["left", "right"]);
+		expect(exact.warnings).toHaveLength(0);
+	});
+
+	it("counts the root and admits directories in name order before applying the limit", async () => {
+		await using root = await TempDir.create("skills-directory-limit-");
+		await writeSkills(root.path(), { last: "description: Last", first: "description: First" });
+		expect((await scan(root.path(), { maxDirectories: 1 })).items).toHaveLength(0);
+		const result = await scan(root.path(), { maxDirectories: 2 });
+		expect(result.items.map(skill => skill.name)).toEqual(["first"]);
+		expect(result.warnings).toContain(
+			`Skill discovery truncated at ${root.path()}: maximum directory count 2 reached`,
+		);
+	});
+
+	it("skips hidden and dependency directories and stops below depth six", async () => {
+		await using root = await TempDir.create("skills-depth-");
+		for (const dir of [".git", ".hidden", "node_modules"]) {
+			await writeSkills(root.join(dir), { ignored: "description: Ignored" });
+		}
+		const parent = root.join("one", "two", "three", "four", "five");
+		await writeSkills(parent, { six: "description: Six" });
+		await writeSkills(path.join(parent, "six"), { seven: "description: Seven" });
+		await writeSkills(path.join(parent, "six", "seven"), { eight: "description: Eight" });
+		const result = await scan(root.path());
+		expect(result.items.map(skill => skill.name)).toEqual(["six"]);
+		expect(result.warnings).toContain(`Skill discovery truncated at ${root.path()}: maximum depth 6 reached`);
+	});
+
+	it.skipIf(process.platform === "win32")("loads symlinks only as leaves within the depth limit", async () => {
+		await using root = await TempDir.create("skills-links-");
+		await using targets = await TempDir.create("skills-link-targets-");
+		await writeSkills(targets.path(), { linked: "description: Linked", deep: "description: Too deep" });
+		await writeSkills(targets.join("linked"), { nested: "description: Nested" });
+		await fs.symlink(targets.join("linked"), root.join("link"), "dir");
+		await fs.mkdir(root.join("group"));
+		await fs.symlink(targets.join("deep"), root.join("group", "deep"), "dir");
+		const result = await scan(root.path(), { maxDepth: 1 });
+		expect(result.items.map(skill => skill.name)).toEqual(["linked"]);
+		expect(result.warnings).toContain(`Skill discovery truncated at ${root.path()}: maximum depth 1 reached`);
+		expect((await scan(root.path())).items.map(skill => skill.name)).toEqual(["deep", "linked"]);
+	});
+
+	it("keeps /skill:deploy bound to the direct child when an earlier path has a nested duplicate", async () => {
+		await using project = await TempDir.create("skills-priority-");
+		const dir = project.join(".omp", "skills");
+		await writeSkills(dir, { deploy: "description: Current" });
+		await writeSkills(path.join(dir, "archive"), {
+			"old-deploy": "---\nname: deploy\ndescription: Archived\n---\nOld version",
+		});
+		const { skills } = await loadSkills({
+			cwd: project.path(),
+			...DISABLE_ALL_BUILTIN_SKILLS,
+			enablePiProject: true,
+		});
+		expect(fileOf(skills, parseSkillInvocation("/skill:deploy")!.name)).toBe(skillFile(dir, "deploy"));
+		expect(fileOf(skills, "native/deploy")).toBe(skillFile(dir, "archive/old-deploy"));
 	});
 });
 

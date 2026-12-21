@@ -2,9 +2,37 @@ import { afterAll, beforeAll, describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { clearCache, readFile } from "@oh-my-pi/pi-coding-agent/capability/fs";
+import {
+	clearCache,
+	invalidate,
+	readDirEntries,
+	readFile,
+	refreshDirEntries,
+} from "@oh-my-pi/pi-coding-agent/capability/fs";
+import { TempDir } from "@oh-my-pi/pi-utils";
 
 const isWindows = process.platform === "win32";
+
+it("shares complete listings, invalidates changes and never reuses a truncated refresh", async () => {
+	await using dir = await TempDir.create("skills-cache-");
+	const cachedNames = async () => (await readDirEntries(dir.path())).map(entry => entry.name).sort();
+	try {
+		await Bun.write(dir.join("b"), "");
+		await refreshDirEntries(dir.path(), 1);
+		await Bun.write(dir.join("a"), "");
+		expect(await cachedNames()).toEqual(["b"]);
+		expect((await refreshDirEntries(dir.path(), 2))?.map(entry => entry.name)).toEqual(["a", "b"]);
+		await Bun.write(dir.join("c"), "");
+		expect(await cachedNames()).toEqual(["a", "b"]);
+		expect(await refreshDirEntries(dir.path(), 2)).toBeNull();
+		expect(await cachedNames()).toEqual(["a", "b", "c"]);
+		await fs.promises.unlink(dir.join("c"));
+		invalidate(dir.join("c"));
+		expect(await cachedNames()).toEqual(["a", "b"]);
+	} finally {
+		invalidate(dir.path());
+	}
+});
 
 describe("capability/fs readFile on special files", () => {
 	let dir = "";

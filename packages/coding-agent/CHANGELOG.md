@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- OMP now discovers nested skills in `.omp/skills`, `~/.omp/agent/skills`, `.agent/skills` and `.agents/skills` while keeping direct skills first when names match ([#10180](https://github.com/can1357/oh-my-pi/pull/10180) by [@samahlstrom](https://github.com/samahlstrom)).
+
 ## [19.8.7] - 2026-12-21
 
 ### Breaking Changes
