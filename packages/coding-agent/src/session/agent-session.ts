@@ -3994,9 +3994,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// once discovery settles.
 		void this.#retryInactiveAdvisorAfterModelDiscovery();
 		void this.#revalidateFallbackChainsAfterModelDiscovery();
-		if (config.rebindModelAfterDiscovery) {
-			void this.#rebindActiveModelAfterModelDiscovery();
-		}
+		if (config.rebindModelAfterDiscovery) void this.#rebindActiveModelAfterModelDiscovery();
 		void this.#surfaceModelRegistryWarningsAfterDiscovery();
 		this.#watchWorkspaceAndPowerSettings();
 		this.#watchSessionSettings();
@@ -20110,15 +20108,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * tiered base selector (e.g. `github-copilot/gpt-5.6-sol`) to its default-tier
 	 * context window and synthesizes a separate `-1m` sibling only during live
 	 * discovery; the bundled base entry still carries the full long-context
-	 * window, so a fresh session runs with a window the provider does not grant
-	 * that selector until the user re-selects the same model. Re-look-up the
-	 * active selector post-discovery and, when its context window, price class or
-	 * pass speeds changed, fold the refreshed spec into the live model. Same
-	 * selector, so this is a metadata refresh with no provider-session reset;
-	 * reconcile model-dependent tools and the head before `model_changed`
-	 * notifies the status line and RPC subscribers. Issue #10488. Only this
-	 * startup refinement folds: a list that lands later leaves a running session
-	 * on its own route, and applies at its next model pick or restart.
+	 * window, so a fresh session runs with the 1.05M window that contradicts the
+	 * 400K catalog value until the user re-selects the same model. Re-look-up the
+	 * active selector post-discovery and, when its window, price class or pass speeds changed, fold
+	 * the refreshed spec into the live model. Same selector, so this is a metadata
+	 * refresh with no provider-session reset; reconcile model-dependent tools and
+	 * the head before `model_changed` notifies the status line and RPC
+	 * subscribers. Issue #10488.
 	 */
 	async #rebindActiveModelAfterModelDiscovery(): Promise<void> {
 		const boundAtStartup = this.model;

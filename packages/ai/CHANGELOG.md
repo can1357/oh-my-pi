@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- `KeysApi.currentSource(provider)` classifies the source a request made now would take, as `source` does, except that an empty runtime override (`keys.setRuntime(provider, "")`) is no runtime key. `source` is unchanged. An implementation of `KeysApi` outside this package must add it ([#22819](https://github.com/can1357/oh-my-pi/pull/22819) by [@sjawhar](https://github.com/sjawhar)).
+
 ### Fixed
 
 - A request whose model has an empty or whitespace base URL now fails with "did not resolve a base URL" before anything is sent, instead of going to a relative URL: `openai-responses`, the judgment APIs (`typesafe`, `openai-decisions`, `openrouter-decisions`, `workers-ai-systemone`), and the embedding, speech, rerank, video, transcription and image runners, which share one guard (`requestBaseUrl`). An image model with an empty root threw `ValidationError` "has no base URL" before; it now throws `ConfigurationError` with the message above. A model with no base URL of its own still reaches the transport's own endpoint, and a hosted image whose carrier's root is blank uses the carrier's vendor endpoint ([#22819](https://github.com/can1357/oh-my-pi/pull/22819) by [@sjawhar](https://github.com/sjawhar))

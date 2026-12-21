@@ -309,7 +309,7 @@ export class ModelControls {
 		}
 		this.#host.settings.getStorage()?.recordModelUsage(`${targetModel.provider}/${targetModel.id}`);
 
-		this.reapplyThinkingLevel(targetModel.thinking?.defaultLevel);
+		this.#reapplyThinkingLevel(targetModel.thinking?.defaultLevel);
 		await this.#host.reconcileHead();
 		return { switched: true };
 	}
@@ -358,11 +358,11 @@ export class ModelControls {
 
 		// A user selection during the switch owns effort, even on the same model.
 		if (isCurrent?.() === false || !landed) {
-			this.reapplyThinkingLevel();
+			this.#reapplyThinkingLevel();
 		} else if (thinkingLevel !== undefined) {
 			this.setThinkingLevel(thinkingLevel);
 		} else {
-			this.reapplyThinkingLevel(targetModel.thinking?.defaultLevel);
+			this.#reapplyThinkingLevel(targetModel.thinking?.defaultLevel);
 		}
 		await this.#host.reconcileHead();
 		return isCurrent?.() !== false && landed;
@@ -539,7 +539,7 @@ export class ModelControls {
 		this.#host.sessionManager.appendModelChange(formatModelStringWithRouting(nextModel));
 		this.#host.settings.getStorage()?.recordModelUsage(`${nextModel.provider}/${nextModel.id}`);
 		// Re-apply the current thinking level (or auto) for the newly selected model
-		this.reapplyThinkingLevel();
+		this.#reapplyThinkingLevel();
 		await this.#host.reconcileHead();
 
 		return { model: nextModel, thinkingLevel: this.thinkingLevel, isScoped: false };
@@ -664,13 +664,12 @@ export class ModelControls {
 	}
 
 	/**
-	 * Re-apply the active thinking selection after a model change, or after the
-	 * active model's description changed its effort ladder. Preserves `auto`
-	 * (re-clamping the provisional level to the model); otherwise carries the
-	 * current level, clamped to the nearest effort the model supports.
+	 * Re-apply the active thinking selection after a model change. Preserves `auto`
+	 * (re-clamping the provisional level to the new model); otherwise carries the
+	 * current level, clamped to the nearest effort the new model supports.
 	 * `fallback` (the new model's own default) applies only when no level is set.
 	 */
-	reapplyThinkingLevel(fallback?: ThinkingLevel): void {
+	#reapplyThinkingLevel(fallback?: ThinkingLevel): void {
 		this.setThinkingLevel(
 			this.#autoThinking ? AUTO_THINKING : automaticThinkingLevel(this.#model, this.#thinkingLevel ?? fallback),
 		);

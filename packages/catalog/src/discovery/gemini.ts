@@ -13,7 +13,7 @@ import {
 	STANDARD_SAMPLING_PARAMETERS,
 } from "../types";
 import { discoveryFetch, isRecord } from "../utils";
-import { ListingRoster } from "./own-prefix";
+import { ListingRoster, providerLocalId } from "./own-prefix";
 
 const GOOGLE_GENERATIVE_AI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta";
 const DEFAULT_PAGE_SIZE = 100;
@@ -233,7 +233,9 @@ function normalizeModel(
 	// model stays with the catalog's kind and runner even when it does not
 	// generate content (a judge). An unknown id that does not is dropped, since
 	// nothing names the runner that would serve it.
-	if (!supportsTextGeneration(item.supportedGenerationMethods) && !(redirected && bundledById.has(id))) {
+	// Admission and kind read the id with the provider's own prefix stripped; the row keeps its id.
+	const local = bundledById.get(providerLocalId("google", id));
+	if (!supportsTextGeneration(item.supportedGenerationMethods) && !(redirected && local)) {
 		return null;
 	}
 
@@ -259,6 +261,10 @@ function normalizeModel(
 			compat,
 		};
 	}
+	// A listing under the provider's own prefix (`google/gemini-decision-1`) borrows nothing from the
+	// catalog row of its local id but its kind and runner, as the OpenAI mapper's `listedTask` does.
+	const task =
+		local && local.api !== "google-generative-ai" ? { api: local.api, ...(local.kind && { kind: local.kind }) } : {};
 	return {
 		id,
 		name,
@@ -271,7 +277,8 @@ function normalizeModel(
 		contextWindow,
 		maxTokens,
 		compat,
-	};
+		...task,
+	} as ModelSpec<"google-generative-ai">;
 }
 
 function normalizeModelId(value: string | undefined): string | null {

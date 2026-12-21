@@ -1,12 +1,17 @@
 import { fetchGeminiModels } from "../discovery/gemini";
 import type { ModelManagerOptions } from "../model-manager";
-import type { FetchImpl } from "../types";
+import type { Api, FetchImpl } from "../types";
 import { DESCRIBED_ENDPOINT_ROWS } from "./advertised-reasoning";
 
 export interface GoogleModelManagerConfig {
 	apiKey?: string;
 	/** Endpoint of the native Gemini API (`…/v1beta`); the public endpoint when omitted. */
 	baseUrl?: string;
+	/**
+	 * The APIs an override scoped to them sends to `baseUrl`; undefined sends every API. A scope
+	 * without `google-generative-ai` leaves the native list at the public endpoint.
+	 */
+	baseUrlApis?: readonly Api[];
 	fetch?: FetchImpl;
 	/** See `ModelManagerConfig.redirected`. */
 	redirected?: boolean;
@@ -37,8 +42,11 @@ export function googleModelManagerOptions(
 	config?: GoogleModelManagerConfig,
 ): ModelManagerOptions<"google-generative-ai"> {
 	const apiKey = config?.apiKey;
-	const baseUrl = config?.baseUrl;
-	const redirected = config?.redirected;
+	// A scope that sends other APIs to `baseUrl` (`api: openai-completions` at a relay) leaves the native
+	// API, and so its list, at the public endpoint, as without the override.
+	const native = config?.baseUrlApis === undefined || config.baseUrlApis.includes("google-generative-ai");
+	const baseUrl = native ? config?.baseUrl : undefined;
+	const redirected = native && config?.redirected;
 	return {
 		providerId: "google",
 		...(redirected && DESCRIBED_ENDPOINT_ROWS),

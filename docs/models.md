@@ -708,17 +708,21 @@ this list:
   endpoint has answered with a nonempty list, a failed refresh, or a restart while its list is
   down, keeps offering the last list it gave. An empty list is used until the next refresh and
   is not kept, so a transient empty answer recovers at once.
-- The cache row is named by the configured key reference. A runtime key (`--api-key`,
+- The cache row is named by the configured key reference. Without one (a key from `/login` or the
+  environment), every login at that endpoint shares one row, so a key whose endpoint lists other
+  models sees the shared list until a refresh asks the endpoint. A runtime key (`--api-key`,
   `keys.setRuntime`) is sent with the list request, and its list is used for the session but never
   stored in the configured key's row.
 - The endpoint is asked again 30 minutes after each online refresh, and the cached list is fresh for
   30 minutes. A running session keeps the address, headers, wire id and output ceiling its model
-  had when it started: a later list applies at its next model pick, or at a restart.
+  had when it started: a later list applies at its next model pick, a context-window setting change
+  or a restart. The one exception is the startup refinement (#10488): when the session starts
+  before the first list lands, that first list re-describes its model once.
 - Changing the provider's `baseUrl` or key, at runtime or in models.yml, drops the old endpoint's
   list at once; a discovery still in flight for the old endpoint sends no further request, and
   neither lands nor stores its list. The catalog is offered until the new endpoint answers. A
-  session already running keeps the address and key its model was picked with, and takes the new
-  ones at its next model pick, or at a restart.
+  session already running keeps the address and headers its model was picked with until its next
+  model pick or a restart; its next request takes the provider's current key.
 
 A provider is at another endpoint when the origin of its `baseUrl` (scheme, host and port) is
 not that of its vendor's default discovery address, bundled models or `endpoint-hosts`. Nothing
@@ -726,8 +730,8 @@ changes at the vendor's own endpoint, nor for:
 
 - a provider whose catalog entry or discovery already makes discovery authoritative (for example
   `typesafe` and `ollama-cloud`);
-- `github-copilot`, whose cached models belong to its credential: it keeps its catalog and adds
-  the models its list names;
+- `github-copilot`, whose list already decides its models (its catalog entry makes discovery
+  authoritative) and whose cached models belong to its credential;
 - `amazon-bedrock`, `cloudflare-workers-ai`, `firepass`, `google-vertex`, `liquid`, `local`, `nace`
   and `web`, which read no model list and offer their catalog wherever they point;
 - Anthropic in Foundry mode (`CLAUDE_CODE_USE_FOUNDRY` with `FOUNDRY_BASE_URL` at another address,
@@ -812,11 +816,12 @@ providers:
 - **Saved sessions.** Resuming a session at startup on a model that only the gateway's list names
   asks the gateway once, when no list is cached, before it fails.
 
-The key is inert, and the provider follows the section above, while:
+The `gateway` option is inert, and the provider follows the section above, while:
 
 - the entry cannot use it: a provider other than these three, an entry with `discovery`,
   `transport: pi-native`, a provider-level `api` other than the gateway API above, or no
-  provider-level `apiKey`. omp then drops the key, reports why, and loads the rest of the entry;
+  provider-level `apiKey`. omp then drops the `gateway` option, reports why, and loads the rest of
+  the entry;
 - an extension registers the provider's key, a `fetchDynamicModels` manager or a `discoverModels`
   hook, or moves its address with a registration that declares no models. Removing the
   registration brings the gateway back;

@@ -350,6 +350,60 @@ function isVendorEndpoint(providerId: string, url: URL): boolean | undefined {
  */
 const ENDPOINT_ROSTER_CACHE_TTL_MS = 30 * 60 * 1000;
 
+/**
+ * The one API a provider's model list describes, for providers whose list serves a single API. A
+ * models.yml scope (`baseUrlApis`) without it leaves that list at the vendor. OpenAI's list serves
+ * several APIs, and its seeds take the scope one by one (`vendorSeedIds`).
+ */
+const SINGLE_API_LIST_PROVIDERS: Readonly<Record<string, Api>> = {
+	anthropic: "anthropic-messages",
+	google: "google-generative-ai",
+};
+
+/** A configured endpoint address as compared for its headers: trimmed, with no trailing slash. */
+function endpointAddress(baseUrl: string): string {
+	return baseUrl.trim().replace(/\/+$/, "");
+}
+
+/** The headers a model-list request keeps when a redirect takes it to another origin: none of its own. */
+const OFF_ORIGIN_HEADERS = new Set(["accept", "accept-encoding", "accept-language", "content-type", "user-agent"]);
+
+/**
+ * `fetchImpl`, following each request's redirect chain itself (up to fetch's own limit of 20 hops).
+ * A hop that stays on the request's origin keeps every header; from the first hop to another origin
+ * onward the request carries only the content-negotiation headers above, so neither a configured
+ * header nor a credential (`authorization`, `x-api-key`, `x-goog-api-key`, a cookie) follows it,
+ * even if a later hop returns. fetch itself strips only `authorization` there.
+ */
+function withCredentialBoundary(fetchImpl: FetchImpl): FetchImpl {
+	const bounded = async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+		let target = input instanceof Request ? input.url : String(input);
+		const origin = URL.parse(target)?.origin;
+		const headers = new Headers(input instanceof Request ? input.headers : undefined);
+		for (const [name, value] of new Headers(init?.headers)) headers.set(name, value);
+		let options: RequestInit = { ...init, headers, redirect: "manual" };
+		let left = false;
+		for (let hop = 0; hop <= 20; hop++) {
+			const response = await fetchImpl(target, options);
+			const location = response.status >= 300 && response.status < 400 ? response.headers.get("location") : null;
+			if (!location) return response;
+			const next = URL.parse(location, target);
+			if (!next) return response;
+			if (!left && next.origin !== origin) {
+				left = true;
+				const kept = new Headers();
+				for (const [name, value] of new Headers(options.headers)) {
+					if (OFF_ORIGIN_HEADERS.has(name.toLowerCase())) kept.set(name, value);
+				}
+				options = { ...options, headers: kept };
+			}
+			target = next.toString();
+		}
+		throw new Error("too many redirects");
+	};
+	return Object.assign(bounded, { preconnect: fetchImpl.preconnect });
+}
+
 /** Gateway list passes still running (`ModelRegistry#atGateway`); a real process exit waits for them. */
 const gatewayListPasses = new Set<Promise<void>>();
 let gatewayListExitHold: (() => void) | undefined;
@@ -1715,7 +1769,16 @@ export class ModelRegistry {
 		this.#startBackgroundRefresh(() => this.refresh("online-if-uncached"), hydrateOffline);
 	}
 
-	#startBackgroundRefresh(refresh: () => Promise<void>, hydrateOffline?: () => Promise<void>): void {
+	/**
+	 * Runs `refresh` as the background refresh. Only a startup refresh (`settlesInitial`) settles
+	 * `awaitInitialBackgroundRefresh`: the session's one startup refinement waits on it, and a later
+	 * pass, such as the endpoint roster's periodic refresh, must not release it into a running session.
+	 */
+	#startBackgroundRefresh(
+		refresh: () => Promise<void>,
+		hydrateOffline?: () => Promise<void>,
+		settlesInitial = true,
+	): void {
 		const previousRefresh = this.#backgroundRefresh;
 		if (previousRefresh && !hydrateOffline) return;
 		// `refresh()` synchronously reloads static config, which can reset startup
@@ -1742,7 +1805,7 @@ export class ModelRegistry {
 			.finally(() => {
 				if (this.#backgroundRefresh === refreshPromise) {
 					this.#backgroundRefresh = undefined;
-					this.#markInitialRefreshSettled();
+					if (settlesInitial) this.#markInitialRefreshSettled();
 				}
 			});
 		this.#backgroundRefresh = refreshPromise;
@@ -2972,6 +3035,11 @@ export class ModelRegistry {
 		// A pi-native gateway and a `discovery:` entry have their own roster rules.
 		if (!baseUrl || (runtime?.transport ?? config?.transport) === "pi-native") return false;
 		if (this.#discoverableProviders.some(discovery => discovery.provider === providerId)) return false;
+		// A scope that sends other APIs to the address leaves the one this provider lists at its vendor
+		// (Google with `api: openai-completions` and a relay): the relay's list is not its roster.
+		const listedApi = SINGLE_API_LIST_PROVIDERS[providerId];
+		const apis = this.#endpointApis(providerId, config);
+		if (listedApi !== undefined && apis !== undefined && !apis.includes(listedApi)) return false;
 		const url = URL.parse(baseUrl);
 		if (url === null) return false;
 		// Foundry mode sends Anthropic's requests to `FOUNDRY_BASE_URL`: another address's list is not
@@ -3152,15 +3220,21 @@ export class ModelRegistry {
 
 	/**
 	 * Explicit discovery wins over extensions; inferred vendor discovery does not: it yields to an
-	 * extension that supplies the provider's models, by its own `fetchDynamicModels` or as a list.
+	 * extension that supplies the provider's models, by its own `fetchDynamicModels` or as a list, and
+	 * to a runtime registration that sets the provider's address or key. Such an entry asks its
+	 * models.yml address with the provider's current key, so after that registration it would send
+	 * the new key to the old address.
 	 */
 	#activeConfiguredDiscoveries(): DiscoveryProviderConfig[] {
-		return this.#discoverableProviders.filter(
-			provider =>
-				!provider.vendorProtocol ||
-				(!this.#runtimeModelManagers.has(provider.provider) &&
-					!this.#runtimeModelOverlays.some(overlay => overlay.provider === provider.provider)),
-		);
+		return this.#discoverableProviders.filter(provider => {
+			if (!provider.vendorProtocol) return true;
+			return (
+				this.#runtimeProviderOverrides.get(provider.provider)?.baseUrl === undefined &&
+				!this.#runtimeProviderApiKeys.has(provider.provider) &&
+				!this.#runtimeModelManagers.has(provider.provider) &&
+				!this.#runtimeModelOverlays.some(overlay => overlay.provider === provider.provider)
+			);
+		});
 	}
 
 	/**
@@ -3230,7 +3304,8 @@ export class ModelRegistry {
 		this.#answeredSinceDue = undefined;
 		const providers = this.#endpointRosterProviders().filter(providerId => !answered.has(providerId));
 		if (providers.length > 0) {
-			this.#startBackgroundRefresh(() => this.refreshDiscoverableProviders(providers, "online"));
+			// Not a startup refresh: it must not release the session's startup refinement (`settlesInitial`).
+			this.#startBackgroundRefresh(() => this.refreshDiscoverableProviders(providers, "online"), undefined, false);
 		}
 	}
 
@@ -4617,7 +4692,11 @@ export class ModelRegistry {
 		const discoveryContext = this.#discoveryContext(providerId, () => {
 			runtimeKeyList = true;
 		});
-		const sendOnRoute = this.#sendForOwner(discoveryContext.fetch, pass.route.signal);
+		// A vendor-protocol entry's list follows its redirects through the credential boundary.
+		const sendOnRoute = this.#sendForOwner(
+			providerConfig.vendorProtocol ? withCredentialBoundary(discoveryContext.fetch) : discoveryContext.fetch,
+			pass.route.signal,
+		);
 		const fetchDynamicModels = async (): Promise<readonly ModelSpec<Api>[] | null> => {
 			try {
 				const resolvedHeaders = await resolveConfigHeaders(providerConfig.headers);
@@ -4717,7 +4796,8 @@ export class ModelRegistry {
 					this.#applyProviderCompat(providerConfig.compat, result.models),
 				),
 			),
-			replaceRuntimeModels: result.source === "provider",
+			// A vendor entry's list fetched with a runtime key replaces none of the rows it has: it adds its own.
+			replaceRuntimeModels: result.source === "provider" && !(providerConfig.vendorProtocol && runtimeKeyList),
 		};
 	}
 
@@ -5058,7 +5138,7 @@ export class ModelRegistry {
 			managerOptions = this.#withGatewayModelList(
 				managerOptions,
 				descriptor.providerId,
-				this.#sendForOwner(this.#discoveryFetch(descriptor.providerId), owner),
+				this.#sendForOwner(withCredentialBoundary(this.#discoveryFetch(descriptor.providerId)), owner),
 			);
 		}
 		const modelsDev = managerOptions.modelsDev
@@ -5106,43 +5186,45 @@ export class ModelRegistry {
 
 	/**
 	 * `#discoveryFetch`, adding to each request bound for the origin of `baseUrl` the headers
-	 * configured **for that address**: that endpoint may answer its model list by them (an account
-	 * tag), as it answers the model requests that carry them. A layer configured for another address,
-	 * such as a models.yml entry a runtime registration moved away from, contributes none of its
-	 * headers. A header the request sets itself (its credential) wins.
+	 * configured **for that address** (`#headersForAddress`): that endpoint may answer its model list by
+	 * them (an account tag), as it answers the model requests that carry them. A layer configured for
+	 * another address, such as a models.yml entry a runtime registration moved away from, contributes
+	 * none of its headers. A header the request sets itself (its credential) wins.
 	 *
-	 * The chain is followed here, so a redirect to another origin carries neither those headers nor any
-	 * credential header, as fetch's own boundary strips a bearer off-origin.
+	 * Every request, with configured headers or none, follows its redirects through
+	 * `withCredentialBoundary`.
 	 */
 	#withEndpointHeaders(providerId: string, baseUrl: string | undefined): FetchImpl {
-		const origin = baseUrl ? URL.parse(baseUrl)?.origin : undefined;
+		const address = baseUrl === undefined ? undefined : endpointAddress(baseUrl);
+		const origin = address ? URL.parse(address)?.origin : undefined;
 		const fetchImpl = this.#discoveryFetch(providerId);
-		if (!origin) return fetchImpl;
+		if (!address || !origin) return withCredentialBoundary(fetchImpl);
+		const bounded = withCredentialBoundary(fetchImpl);
 		const withHeaders = async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
 			const url = input instanceof Request ? input.url : String(input);
-			const configured =
-				URL.parse(url)?.origin === origin ? await this.#headersForAddress(providerId, origin) : undefined;
-			if (!configured) return fetchImpl(input, init);
+			if (URL.parse(url)?.origin !== origin) return bounded(input, init);
 			const headers = new Headers(input instanceof Request ? input.headers : undefined);
 			for (const [name, value] of new Headers(init?.headers)) headers.set(name, value);
-			for (const [name, value] of Object.entries(configured)) {
+			for (const [name, value] of await this.#headersForAddress(providerId, address)) {
 				if (!headers.has(name)) headers.set(name, value);
 			}
-			return await this.#followKeepingCredentialBoundary(fetchImpl, input, { ...init, headers }, origin, configured);
+			return await bounded(url, { ...init, headers });
 		};
 		return Object.assign(withHeaders, { preconnect: fetchImpl.preconnect });
 	}
 
 	/**
-	 * The configured headers of every layer whose address is `origin`: the models.yml entry's when it
-	 * names that address, the runtime registration's when it does, and both when both do. A runtime
-	 * registration that sets no address of its own adds its headers to the entry's, as before.
+	 * The configured headers of every layer whose address is `address` (compared as configured, path
+	 * included, so `/team-a/v1` and `/team-b/v1` on one host are two addresses): the models.yml entry's
+	 * when it names that address, the runtime registration's when it does, and both when both do. A
+	 * runtime registration that sets no address of its own adds its headers to the entry's, as before.
+	 * A later layer's value wins over an earlier one's whatever the name's case.
 	 */
-	async #headersForAddress(providerId: string, origin: string): Promise<Record<string, string> | undefined> {
+	async #headersForAddress(providerId: string, address: string): Promise<Headers> {
 		const fileOverride = this.#providerOverrides.get(providerId);
 		const runtimeOverride = this.#runtimeProviderOverrides.get(providerId);
 		const at = (candidate: string | undefined): boolean =>
-			candidate !== undefined && URL.parse(candidate)?.origin === origin;
+			candidate !== undefined && endpointAddress(candidate) === address;
 		const recorded = this.#runtimeAddressHeaders.get(providerId);
 		const runtimeAddress = runtimeOverride?.baseUrl;
 		const sources =
@@ -5152,41 +5234,12 @@ export class ModelRegistry {
 						at(fileOverride?.baseUrl) ? fileOverride?.headers : undefined,
 						at(runtimeAddress) && at(recorded?.baseUrl) ? recorded?.headers : undefined,
 					];
-		return await createConfigHeaderResolver(sources)?.();
-	}
-
-	/**
-	 * Sends `init` through `fetchImpl`, following the redirect chain itself (up to fetch's own limit of
-	 * 20 hops). A hop that stays on `origin` keeps every header; from the first hop to another origin
-	 * onward the request carries neither the configured headers nor any credential header, even if a
-	 * later hop returns.
-	 */
-	async #followKeepingCredentialBoundary(
-		fetchImpl: FetchImpl,
-		input: string | URL | Request,
-		init: RequestInit,
-		origin: string,
-		configured: Record<string, string>,
-	): Promise<Response> {
-		let target = input instanceof Request ? input.url : String(input);
-		let options: RequestInit = { ...init, redirect: "manual" };
-		let left = false;
-		for (let hop = 0; hop <= 20; hop++) {
-			const response = await fetchImpl(target, options);
-			const location = response.status >= 300 && response.status < 400 ? response.headers.get("location") : null;
-			if (!location) return response;
-			const next = URL.parse(location, target);
-			if (!next) return response;
-			if (!left && next.origin !== origin) {
-				left = true;
-				const stripped = new Headers(options.headers);
-				for (const name of ["authorization", "x-api-key", "x-goog-api-key", "cookie"]) stripped.delete(name);
-				for (const name of Object.keys(configured)) stripped.delete(name);
-				options = { ...options, headers: stripped };
-			}
-			target = next.toString();
+		const merged = new Headers();
+		for (const source of sources) {
+			const resolved = await createConfigHeaderResolver([source])?.();
+			for (const [name, value] of Object.entries(resolved ?? {})) merged.set(name, value);
 		}
-		throw new Error("too many redirects");
+		return merged;
 	}
 
 	async #collectBuiltInModelManagerOptions(
