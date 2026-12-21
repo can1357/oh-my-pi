@@ -252,6 +252,31 @@ describe("AgentSession branching", () => {
 		expect(result.editorImages).toEqual(editorImages);
 	});
 
+	it("lists user-invoked skill prompts by their draft in getUserMessagesForBranching and branches from them", async () => {
+		const { session, sessionManager } = harness.create();
+		sessionManager.appendMessage(userMessage("first"));
+		sessionManager.appendMessage(assistantMessage("ok"));
+		const skillEntryId = sessionManager.appendCustomMessageEntry(
+			"skill-prompt",
+			"expanded skill body",
+			true,
+			{ name: "deploy", args: "staging" },
+			"user",
+		);
+		sessionManager.appendMessage(assistantMessage("done"));
+		// Agent-attributed custom messages must stay excluded.
+		sessionManager.appendCustomMessageEntry("extension-note", "internal note", true, undefined, "agent");
+
+		expect(session.getUserMessagesForBranching()).toEqual([
+			{ entryId: expect.any(String), text: "first" },
+			{ entryId: skillEntryId, text: "/skill:deploy staging" },
+		]);
+		expect(await session.branch(skillEntryId)).toMatchObject({
+			selectedText: "/skill:deploy staging",
+			cancelled: false,
+		});
+	});
+
 	it("rewinds past a user prompt that is the current leaf", async () => {
 		// A turn aborted before any assistant reply leaves the user prompt as
 		// the leaf; rewinding to it must still move the leaf to its parent and
