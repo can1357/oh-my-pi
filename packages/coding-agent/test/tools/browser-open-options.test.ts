@@ -441,6 +441,48 @@ describe("browser open options CDP helpers", () => {
 		expect(await downloads.wait()).toMatchObject({ state: "blocked", error: "FILE_BLOCKED" });
 	});
 
+	it("lists the file of a relay download Chrome resumed after an interruption, and takes no repeated change for a new end", async () => {
+		const { downloads, item, emit } = fakeRelayDownloads();
+		await downloads.start();
+		// The relay hands a new worker the interruption it held, and repeats it when the next run arms the tab.
+		const interrupted = item({ state: "interrupted", error: "NETWORK_FAILED", bytesReceived: 3 });
+		emit(interrupted);
+		emit(interrupted);
+		// Chrome resumes the download, so it runs and ends a second time.
+		emit(item({ bytesReceived: 3 }));
+		const complete = item({ filename: "/d/statement.csv", state: "complete", bytesReceived: 8, fileSize: 8 });
+		emit(complete);
+		emit(complete);
+		emit(item({ id: 8, state: "interrupted", error: "USER_CANCELED" }));
+		expect(await downloads.wait()).toMatchObject({ state: "interrupted", error: "NETWORK_FAILED" });
+		expect(await downloads.wait()).toMatchObject({ state: "complete", path: "/d/statement.csv" });
+		expect(await downloads.wait()).toMatchObject({ state: "interrupted", error: "USER_CANCELED" });
+		expect(downloads.list().map(download => download.state)).toEqual(["interrupted", "complete", "interrupted"]);
+	});
+
+	it("lists the file of a resumed relay download whose running state never reached the tab", async () => {
+		const { downloads, item, emit } = fakeRelayDownloads();
+		await downloads.start();
+		emit(item({ state: "interrupted", error: "NETWORK_FAILED", bytesReceived: 3 }));
+		// The extension reads the item after Chrome reports the resume. A short resume has completed by then.
+		emit(item({ filename: "/d/statement.csv", state: "complete", bytesReceived: 8, fileSize: 8 }));
+		expect(await downloads.wait()).toMatchObject({ state: "interrupted", error: "NETWORK_FAILED" });
+		expect(await downloads.wait()).toMatchObject({ state: "complete", path: "/d/statement.csv" });
+	});
+
+	it("disarms the tab at once when its worker closes with a run in flight, and stays unarmed after", async () => {
+		const { downloads, sent } = fakeRelayDownloads();
+		await downloads.start();
+		downloads.setRunActive(true);
+		expect(sent.at(-1)?.params).toMatchObject({ targetId: "PAGEx.1", armed: true });
+		downloads.disarm();
+		expect(sent.at(-1)).toMatchObject({ method: "OMP.armDownloads", params: { targetId: "PAGEx.1", armed: false } });
+		// The run the close cut off ends during the teardown and tells the relay nothing more.
+		const count = sent.length;
+		downloads.setRunActive(false);
+		expect(sent).toHaveLength(count);
+	});
+
 	it("fails a relay wait at once when Chrome's multiple-downloads setting blocks the site", async () => {
 		const { downloads, sent } = fakeRelayDownloads(method =>
 			method === "OMP.armDownloads"
