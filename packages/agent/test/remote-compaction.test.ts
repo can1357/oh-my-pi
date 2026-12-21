@@ -1136,10 +1136,11 @@ describe("remote compaction input forwarding", () => {
 
 describe("requestCompactionV2Streaming", () => {
 	test.each([
-		{ id: "gpt-6.2-sol", baseUrl: "https://responses.example/v1", inline: true },
-		{ id: "gpt-6-luna", baseUrl: "https://responses.example/v1", inline: false },
-		{ id: "gpt-6-luna", baseUrl: "https://api.openai.com/v1", inline: true },
-	])("preserves the instruction cache prefix for $id at $baseUrl", async ({ id, baseUrl, inline }) => {
+		{ id: "gpt-6.2-sol", baseUrl: "https://responses.example/v1", inline: true, sharedHead: false },
+		{ id: "gpt-6-luna", baseUrl: "https://responses.example/v1", inline: false, sharedHead: false },
+		// OpenAI's own endpoint takes explicit breakpoints: the static system prompt closes the shared cache head.
+		{ id: "gpt-6-luna", baseUrl: "https://api.openai.com/v1", inline: true, sharedHead: true },
+	])("preserves the instruction cache prefix for $id at $baseUrl", async ({ id, baseUrl, inline, sharedHead }) => {
 		const model = v2Model({ id, baseUrl, preferWebsockets: false });
 		const systemPrompt = ["base instructions", " ", "workspace instructions"];
 		const messages: UserMessage[] = [{ role: "user", content: "Start the turn", timestamp: 1 }];
@@ -1162,7 +1163,12 @@ describe("requestCompactionV2Streaming", () => {
 			expect(main.instructions).toBeUndefined();
 			expect(main.input?.slice(0, 2)).toEqual([
 				{ role: "developer", content: systemPrompt[0] },
-				{ role: "developer", content: systemPrompt[2] },
+				{
+					role: "developer",
+					content: sharedHead
+						? [{ type: "input_text", text: systemPrompt[2], prompt_cache_breakpoint: { mode: "explicit" } }]
+						: systemPrompt[2],
+				},
 			]);
 			expect(JSON.stringify(v2.input?.slice(0, 2))).toBe(JSON.stringify(main.input?.slice(0, 2)));
 		} else {
@@ -2307,6 +2313,28 @@ describe("compact() remote compaction", () => {
 		const replayed = requests[1]?.body.input?.find(item => item.encrypted_content === "enc-1");
 		expect(replayed).toMatchObject({ type: "compaction", encrypted_content: "enc-1" });
 		expect(replayed).not.toHaveProperty("id");
+	});
+
+	test.each(["v1", "v2"])("sends history markup defused as a normal turn sends it (%s)", async protocol => {
+		// A gateway: reasoning delimiters in replayed text are defused on its normal turns.
+		const { model, preparation } = protocolCase(protocol, {}, { baseUrl: "https://gateway.example/v1" });
+		const raw = "file says <think>not a thought</think>";
+		const context: ai.Context = {
+			systemPrompt: ["LIVE SYSTEM"],
+			messages: [{ role: "user", content: [{ type: "text", text: raw }], timestamp: 1 }],
+			tools: [],
+		};
+		const turn = recordFetch(() => new Response("unavailable", { status: 400 }));
+		await ai.completeSimple(model, context, { apiKey: "test-key", fetch: turn.fetch }).catch(() => undefined);
+		const turnText = textsOf(turn.requests[0]?.body.input ?? []).find(text => text.includes("not a thought"));
+		expect(turnText).toBeDefined();
+		expect(turnText).not.toBe(raw);
+
+		const { fetch, requests } = recordFetch();
+		await runCompact(preparation, model, { fetch, buildProviderContext: async () => context });
+
+		const sent = textsOf(requests[0]?.body.input ?? []).filter(text => text.includes("not a thought"));
+		expect(sent).toEqual([turnText!]);
 	});
 
 	test("falls back from V2 to V1 when the host cannot build the live context", async () => {

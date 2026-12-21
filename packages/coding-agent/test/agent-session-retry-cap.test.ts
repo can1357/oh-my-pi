@@ -19,10 +19,13 @@ import { unregisterCustomApis } from "@oh-my-pi/pi-ai/api-registry";
 import * as envApiKey from "@oh-my-pi/pi-ai/env-api-key";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { createMockModel, type MockModel, type MockResponse, registerMockApi } from "@oh-my-pi/pi-ai/providers/mock";
+import { createCodexProviderStreamError } from "@oh-my-pi/pi-ai/providers/openai-codex-responses";
 import * as aiStream from "@oh-my-pi/pi-ai/stream";
+import { openaiCodexUsageProvider } from "@oh-my-pi/pi-ai/usage/openai-codex";
 import { opencodeGoUsageProvider } from "@oh-my-pi/pi-ai/usage/opencode-go";
 import { kCursorExecResolved, kStreamingPartialJson } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
+import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import type { Model } from "@oh-my-pi/pi-catalog/types";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -31,12 +34,14 @@ import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { AgentSessionConfig } from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
 import { AuthStorage, SqliteAuthCredentialStore } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { createSettingsAwareStreamFn } from "@oh-my-pi/pi-coding-agent/session/settings-stream-fn";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { mockSchedulerWaitWithClock } from "./helpers/mock-scheduler-clock";
 import {
 	applied,
 	bundled,
 	emptyUsage,
+	finalizedErrorStream,
 	lastAssistant,
 	MINI,
 	recordEvents,
@@ -655,6 +660,85 @@ describe("AgentSession retry delay cap", () => {
 	});
 
 	it.each([
+		{ hint: "future", optedIn: true },
+		{ hint: "future", optedIn: false },
+		{ hint: "missing", optedIn: true },
+		{ hint: "expired", optedIn: true },
+		{ hint: "malformed", optedIn: true },
+	] as const)(
+		"handles a $hint Codex stream reset with 99% cached usage (opt-in: $optedIn)",
+		async ({ hint, optedIn }) => {
+			const provider = "openai-codex";
+			const sessionId = "codex-stream-reset";
+			const reset = Math.floor(Date.now() / 1000) + 3600;
+			const usageProvider = { ...openaiCodexUsageProvider, fetchUsage: async () => null };
+			const storage = await isolatedStorage({
+				usageProviderResolver: id => (id === provider ? usageProvider : undefined),
+			});
+			await storage.credentials.set(provider, [
+				{
+					type: "oauth",
+					access: "test-access",
+					refresh: "test-refresh",
+					expires: Date.now() + DAY,
+					accountId: "test",
+				},
+			]);
+			await storage.keys.get(provider, sessionId);
+			expect(
+				storage.usage.ingestHeaders(
+					provider,
+					{
+						"x-codex-primary-used-percent": "99",
+						"x-codex-primary-window-minutes": "300",
+						"x-codex-primary-reset-at": String(reset),
+					},
+					{ sessionId, responseStatus: 200 },
+				),
+			).toBe(true);
+
+			const stamps = { future: reset, expired: reset - 7200, malformed: "later" };
+			const { session, requested, times, events } = await run({
+				model: CODEX,
+				registry: new ModelRegistry(storage, path.join(tempDir.path(), "models.yml")),
+				pool: sessionId,
+				settings: { ...WAIT_FOR_RESET, "retry.maxDelayMs": 300_000, "retry.waitForUsageReset": optedIn },
+				replies: async ({ model, n }) => {
+					if (n > 1) return { content: ["resumed"] };
+					const error = createCodexProviderStreamError({
+						type: "error",
+						status: 429,
+						error: {
+							type: "usage_limit_reached",
+							message: "The usage limit has been reached",
+							...(hint === "missing" ? {} : { resets_at: stamps[hint] }),
+						},
+					});
+					const failure = await AIError.finalize(error, { api: model.api, provider, model: model.id });
+					return finalizedErrorStream(model, failure);
+				},
+			});
+
+			if (!optedIn || hint !== "future") {
+				expect(requested).toEqual([CODEX]);
+				expect(events("auto_retry_start")).toEqual([]);
+				expect(events("auto_retry_end")).toEqual([
+					expect.objectContaining({
+						success: false,
+						finalError: expect.stringContaining("exceeds retry.maxDelayMs"),
+					}),
+				]);
+				return;
+			}
+			expect(events("auto_retry_start")).toHaveLength(1);
+			expect(requested).toEqual([CODEX, CODEX]);
+			expect(times[1]).toBeGreaterThanOrEqual(reset * 1000);
+			expect(times[1]).toBeLessThan(reset * 1000 + 10_000);
+			expect(lastAssistant(session).content).toEqual([{ type: "text", text: "resumed" }]);
+		},
+	);
+
+	it.each([
 		{ name: "waits for an in-cap reset", maxDelayMs: 3_000_000, outcome: "wait" },
 		{ name: "reports the actual over-cap reset and configured cap", maxDelayMs: 1_500_000, outcome: "fail" },
 		{ name: "waits for an over-cap reset when opted in", maxDelayMs: 1_500_000, outcome: "opt-in" },
@@ -877,6 +961,32 @@ describe("AgentSession retry delay cap", () => {
 		});
 	});
 
+	it("keeps a free OpenCode Go chain entry under a long Go usage limit", async () => {
+		// Go's usage limit caps the subscription models only; its free models keep answering (issue #23359).
+		const goFree = "opencode-go/subq-savant-1.4-free";
+		await authStorage.credentials.set("opencode-go", apiKeys(["opencode-go-key"]));
+		const { session, requested, events } = await run({
+			model: GO_FLASH,
+			pool: true,
+			replies: [
+				{ throw: "429 Weekly usage limit reached. type=GoUsageLimitError retry-after-ms=197039000" },
+				{ content: ["recovered on free Go model"] },
+			],
+			settings: {
+				"retry.maxDelayMs": 300_000,
+				"retry.maxRetries": 3,
+				"retry.modelFallback": true,
+				"retry.fallbackChains": { default: [GO_PRO, goFree] },
+			},
+		});
+
+		expect(requested).toEqual([GO_FLASH, goFree]);
+		expect(events("retry_fallback_applied")).toEqual([
+			applied(GO_FLASH, goFree, "default", "429 Weekly usage limit reached"),
+		]);
+		expect(lastAssistant(session).content).toContainEqual({ type: "text", text: "recovered on free Go model" });
+	});
+
 	it.each([
 		{ maxRetries: 2, nextModel: GO_FLASH },
 		{ maxRetries: 0, nextModel: GPT55 },
@@ -971,6 +1081,11 @@ describe("AgentSession retry delay cap", () => {
 			failure: {
 				throw: 'HTTP2StreamReset fetching "https://chatgpt.com/backend-api/codex/responses". For more information, pass `verbose: true` in the second argument to fetch()',
 			},
+		},
+		{
+			name: "relayed upstream HTTP/2 stream failures",
+			model: GPT5,
+			failure: { throw: "Error Code upstream_http2_stream_error: Upstream HTTP/2 stream failed" },
 		},
 		{
 			name: "proxied Python HTTP/2 stream interruptions",
@@ -1647,7 +1762,7 @@ describe("AgentSession retry delay cap", () => {
 						)
 					: { content: ["recovered after partial socket close"] },
 		});
-		session.setTextOutputCommitted(false);
+		session.setTextOutput("buffered");
 		await turn(session, "Trigger partial socket close");
 
 		expect(requested).toHaveLength(2);
@@ -1784,6 +1899,57 @@ describe("AgentSession retry delay cap", () => {
 		expect(events("auto_retry_start")).toEqual([expect.objectContaining({ attempt: 1, maxAttempts: 1 })]);
 		expect(events("auto_retry_end")).toEqual([expect.objectContaining({ success: false, attempt: 1 })]);
 		expect(lastAssistant(session).errorMessage).toBe(`Retry budget exhausted after 1 retry: ${errorMessage}`);
+		expect(session.isRetrying).toBe(false);
+	});
+
+	it.each([
+		{ api: "openai-completions", failure: "503" },
+		{ api: "openai-completions", failure: "interrupted" },
+		{ api: "openai-responses", failure: "503" },
+		{ api: "anthropic-messages", failure: "503" },
+	])("shares one Stencil retry across session and $api transport on $failure", async ({ api, failure }) => {
+		let posts = 0;
+		using gateway = Bun.serve({
+			port: 0,
+			hostname: "127.0.0.1",
+			fetch() {
+				posts++;
+				if (failure === "interrupted") {
+					return new Response(
+						'data: {"choices":[{"index":0,"delta":{"reasoning_content":"Thinking"}}]}\n\n' +
+							'data: {"error":{"type":"server_error","code":"stream_interrupted","message":"Stream interrupted"}}\n\n',
+						{ headers: { "content-type": "text/event-stream" } },
+					);
+				}
+				return Response.json(
+					{ error: { type: "server_error", code: "upstream_unavailable", message: "Temporarily unavailable" } },
+					{ status: 503, headers: { "retry-after": "0" } },
+				);
+			},
+		});
+		const model = buildModel({
+			provider: "stencil",
+			api,
+			id: "vendor/retry-test",
+			name: "Retry test",
+			baseUrl: `http://127.0.0.1:${gateway.port}/v1`,
+			reasoning: true,
+			input: ["text"],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: 200_000,
+			maxTokens: 1024,
+		});
+		const settings = { "retry.baseDelayMs": 5, "retry.modelFallback": false, "providers.deltaTunnel": false };
+		const stream = createSettingsAwareStreamFn(Settings.isolated(settings));
+		const { session, requested } = await run({
+			model,
+			settings,
+			clock: false,
+			replies: call => stream(call.model, call.context, { ...call.options, apiKey: "sk-omp-test" }),
+		});
+		expect(posts).toBe(2);
+		expect(requested).toHaveLength(2);
+		expect(lastAssistant(session).stopReason).toBe("error");
 		expect(session.isRetrying).toBe(false);
 	});
 
