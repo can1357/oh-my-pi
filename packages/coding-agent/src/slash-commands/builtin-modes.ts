@@ -742,6 +742,7 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 		icon: "prewalk",
 		description: "Arm, restart, or cancel a one-shot model handoff",
 		allowArgs: true,
+		allowFileArgs: false,
 		acpDescription: "Arm, restart, or cancel prewalk",
 		acpInputHint: "[into] | restart [from] [into] | off",
 		subcommands: subcommands({
