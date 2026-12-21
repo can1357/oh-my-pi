@@ -38,6 +38,7 @@ import {
 	hubSidebarRows,
 } from "./hub-frame";
 import { modelBrowserRows, segmentTrack, themeThinkingGlyph } from "./model-browser";
+import { providerGlyph } from "../provider-glyphs";
 
 /** What the hub's picker carries in `term`. */
 export type ModelHubTerm = {
@@ -74,7 +75,10 @@ function sidebarStyle(theme: Theme, hub: ModelHubState, entry: SidebarEntry, ind
 				? symbol("icon.extensionSkill")
 				: entry.kind === "all"
 					? symbol("icon.model")
-					: symbol(muted ? "status.shadowed" : "status.enabled");
+					: entry.locked === true
+						? symbol("status.shadowed")
+						: (entry.providerId && providerGlyph(theme.symbols, entry.providerId)) ||
+							symbol(muted ? "status.shadowed" : "status.enabled");
 	const frames = theme.symbols.spinnerFrames;
 	const annotation = hub.isRefreshing(entry.providerId)
 		? theme.style("warning", frames[Math.floor(now / 80) % frames.length] ?? "")
