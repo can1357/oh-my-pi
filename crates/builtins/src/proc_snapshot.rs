@@ -803,8 +803,8 @@ pub mod sys {
 	/// leaves it; `None` when the process is gone.
 	pub fn ignores_hangup(pid: i32) -> Option<bool> {
 		let info = kinfo_proc(pid)?;
-		let mask: [u8; 4] = info.0[KP_SIGIGNORE..KP_SIGIGNORE + 4].try_into().ok()?;
-		Some(u32::from_ne_bytes(mask) & (1 << (libc::SIGHUP - 1)) != 0)
+		let mask = u32::from_ne_bytes(info.word(KP_SIGIGNORE));
+		Some(mask & (1 << (libc::SIGHUP - 1)) != 0)
 	}
 
 	/// The regular file descriptor `fd` of `pid` is open on, by path
