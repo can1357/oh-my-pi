@@ -2520,7 +2520,8 @@ export interface ExtensionAPI {
 	): void;
 
 	/** Start an agent-attributed turn only while idle. Resolves at admission, not completion.
-	 *  A false result never queues or records the message. `shouldStart` must be synchronous. */
+	 *  A false result never queues or records the message. `shouldStart` must be synchronous.
+	 *  Hosts without turn support (including ACP) always return false, even when idle. */
 	tryStartTurn(message: CustomMessagePayload, options?: { shouldStart?: () => boolean }): Promise<boolean>;
 
 	/** Send a user prompt: idle starts a turn; streaming queues as steer unless deliverAs is set.

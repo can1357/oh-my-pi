@@ -1853,6 +1853,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 *  commands, image normalization) runs before #promptInFlightCount is
 	 *  incremented, so `isStreaming` alone cannot tell a host that a submission is admitted. */
 	#admittedSubmissionCount = 0;
+	readonly #commandSubmission = new AsyncLocalStorage<{ active: boolean }>();
 	#admittedSubmissionsSettled: PromiseWithResolvers<void> | undefined;
 	/** Steers accepted but still being prepared (mentions, images) before they reach the agent queue. */
 	readonly #preparingSteers = new Set<Promise<void>>();
@@ -4902,13 +4903,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.agent.logContext ? logger.withContext(this.agent.logContext, work) : work();
 	}
 
-	async #admitSubmission<T>(work: () => Promise<T>): Promise<T> {
+	async #admitSubmission<T>(work: () => Promise<T>, command?: { active: boolean }): Promise<T> {
 		while (this.#projectMoveInput) await this.#projectMoveInput.promise;
 		this.#admittedSubmissionCount++;
 		try {
 			if (this.hasPendingDeferredExtensions) await this.loadDeferredExtensions();
 			return await this.#inLogContext(work);
 		} finally {
+			if (command) command.active = false;
 			if (--this.#admittedSubmissionCount === 0) this.#scheduleRunCheck();
 			this.#projectMoveWake?.();
 			if (this.#admittedSubmissionCount === 0 && this.#admittedSubmissionsSettled) {
@@ -11125,7 +11127,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	async prompt(text: string, options?: PromptOptions): Promise<boolean> {
 		if (this.#collabReplica) throw new CollabReplicaTurnError();
-		return this.#admitSubmission(() => this.#prompt(text, options));
+		const work = () => this.#prompt(text, options);
+		if (!text.startsWith("/")) return this.#admitSubmission(work);
+		const command = { active: false };
+		return this.#commandSubmission.run(command, () => this.#admitSubmission(work, command));
 	}
 
 	/**
@@ -12600,6 +12605,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const ctx = this.#extensionRunner.createCommandContext(command.extensionPath);
 
 		try {
+			const commandSubmission = this.#commandSubmission.getStore();
+			if (commandSubmission) commandSubmission.active = true;
 			await this.#extensionRunner.runScoped(() => command.handler(args, ctx));
 			return "ran";
 		} catch (err) {
@@ -13608,20 +13615,23 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#promptGeneration === generation &&
 			this.#sessionGeneration === session &&
 			this.#promptSequence === sequence;
-		if (!available() || this.hasAdmittedSubmission) return false;
+		// A slash command may start its own turn. Its submission can settle during
+		// normalization if the handler doesn't await admission.
+		const command = this.#commandSubmission.getStore();
+		const otherSubmissions = () => this.#admittedSubmissionCount - (command?.active ? 1 : 0);
+		if (!available() || otherSubmissions() !== 0) return false;
 		const payload = normalizeCustomMessagePayload(message);
 		if (payload.attribution !== "agent" || payload.excludeFromContext) return false;
 		return this.#admitSubmission(async () => {
 			const prepared: CustomMessage = { ...payload, role: "custom", timestamp: Date.now() };
 			if (this.activeVoiceCall) markDuringLiveCall(prepared);
 			const normalized = await this.#normalizeAgentMessageImages(prepared);
-			if (!available() || !(await this.#runUsageAwarePreflight())) return false;
-			if (!available() || this.#admittedSubmissionCount !== 1) return false;
+			if (!available() || otherSubmissions() !== 1) return false;
 			if (options?.shouldStart) {
 				// A synchronous predicate can itself submit input.
-				if (options.shouldStart() !== true || !available() || this.#admittedSubmissionCount !== 1) return false;
+				if (options.shouldStart() !== true || !available() || otherSubmissions() !== 1) return false;
 			}
-			const run = this.#promptAgentInitiatedMessage(normalized, { preflighted: true });
+			const run = this.#promptAgentInitiatedMessage(normalized, { guarded: true });
 			if (!this.agent.state.isStreaming) return run;
 			if (onStarted) onStarted(run);
 			else run.catch(error => logger.error("Agent-initiated turn failed", { error }));
@@ -13635,7 +13645,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 *  are expected) must not assume dispatch happened just because this was awaited. */
 	async #promptAgentInitiatedMessage(
 		message: CustomMessage,
-		options?: { acceptTerminalEmptyStop?: boolean; preflighted?: boolean },
+		options?: { acceptTerminalEmptyStop?: boolean; guarded?: boolean },
 	): Promise<boolean> {
 		const inFlightEpoch = this.#beginInFlight();
 		const sessionGeneration = this.#sessionGeneration;
@@ -13644,17 +13654,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		let turnError: unknown;
 		let observation: TurnObservation | undefined;
 		try {
-			if (options?.preflighted) {
-				this.#usagePreflightReadyForNextModelCall = true;
-				this.#usagePreflightReadyModel = this.model;
-			} else if (!(await this.#runUsageAwarePreflightForNextModelCall())) return false;
+			// Guarded turns rely on the before-model-call hook: reserve prompts and
+			// fallback model changes must only happen after the synchronous claim.
+			if (!options?.guarded && !(await this.#runUsageAwarePreflightForNextModelCall())) return false;
 			const acceptTerminalEmptyStop = options?.acceptTerminalEmptyStop === true;
 			if (acceptTerminalEmptyStop) {
 				this.#resetPromptMaintenanceState();
 			}
 			this.#recovery.setAcceptTerminalEmptyStop(acceptTerminalEmptyStop);
 			// The guarded path has already validated agent attribution. No await between its guard and claim.
-			const prepared = options?.preflighted
+			const prepared = options?.guarded
 				? [message]
 				: await this.#prepareUserAuthoredWake(message, setupAbort.signal, sessionGeneration);
 			if (!prepared) return false;
