@@ -704,22 +704,28 @@ export function renderStatusTable(state: RatchetState): string {
 }
 
 /**
- * Every non-derived metric a scored row must carry (`cost_usd` is derived from
- * usage × price and reported by the guardrail-measurement check). Grade keys
- * are omitted on truncated rows.
+ * Candidate rows missing a target or guardrail metric the reference reports for
+ * the same slot (`cost_usd` is derived and owned by the guardrail-measurement
+ * check). Coverage is judged against the reference so a sparse grade key that
+ * only some cases define stays supported; grade keys are omitted on truncated rows.
  */
 function missingRequiredMetrics(
 	goal: RatchetGoal,
 	rows: readonly ResultRow[],
 	costs: readonly (number | undefined)[],
+	referenceRows: readonly ResultRow[],
 ): string[] {
 	const required = [...new Set([goal.target, ...goal.hold].filter(metric => metric !== "cost_usd"))];
 	if (required.length === 0) return [];
+	const referenceBySlot = new Map(referenceRows.map(row => [`${row.prompt_id}#${row.rep}`, row]));
 	const missing: string[] = [];
 	rows.forEach((row, index) => {
 		if (row.status === "truncated") return;
+		const reference = referenceBySlot.get(`${row.prompt_id}#${row.rep}`);
+		if (!reference) return;
+		const expected = rowMetrics(reference, undefined);
 		const metrics = rowMetrics(row, costs[index]);
-		const absent = required.filter(metric => !metrics.has(metric));
+		const absent = required.filter(metric => expected.has(metric) && !metrics.has(metric));
 		if (absent.length > 0) missing.push(`${row.prompt_id}#${row.rep}: missing ${absent.join(", ")}`);
 	});
 	return missing.sort();
@@ -817,19 +823,10 @@ export async function gateVariant(
 	const truncated = scored.filter(row => row.status === "truncated").length;
 	if (truncated > 0) warnings.push(`${truncated} truncated rows excluded from quality means`);
 	if (data.errors.length > 0) warnings.push(`${data.errors.length} infra error rows recorded in errors.jsonl`);
-	// A row missing the target or a guardrail would otherwise be dropped from paired means silently.
-	const missingMetrics = missingRequiredMetrics(goal, scored, costs);
-	if (variant === "baseline" && missingMetrics.length > 0) {
-		const shown = missingMetrics.slice(0, 10).join("; ");
-		throw new RatchetError(
-			`baseline rows lack required metrics (${shown}${missingMetrics.length > 10 ? "; …" : ""}); every scored row must carry the target and each guardrail`,
-		);
-	}
-	const missingRevert = variant !== "baseline" && missingMetrics.length > 0;
 	// A guardrail with no measurement would read as "flat" and pass silently.
 	const measured = (summary: SplitSummary | undefined) => summary !== undefined && summary.n >= 2;
 	const unmeasured = goal.hold.filter(metric => !measured(train[metric]) || !measured(test[metric]));
-	if (!missingRevert && unmeasured.length > 0) {
+	if (unmeasured.length > 0) {
 		throw new RatchetError(
 			`Guardrail ${unmeasured.join(", ")} has fewer than 2 measured cases on train or test in ${variant}${unpriced.size > 0 ? " (unpriced models; add plan(prices=…))" : ""}; the gate cannot hold a guardrail it cannot measure`,
 		);
@@ -861,12 +858,6 @@ export async function gateVariant(
 				warnings.push(`Train and test ${goal.target} means differ beyond noise; the split may be unrepresentative`);
 			}
 		}
-	} else if (missingRevert) {
-		decision = "revert";
-		const shown = missingMetrics.slice(0, 10).join("; ");
-		reasons.push(
-			`missing required metrics on ${missingMetrics.length}/${scored.length} rows: ${shown}${missingMetrics.length > 10 ? "; …" : ""}`,
-		);
 	} else if (erroredOnly.length > 0) {
 		decision = "rerun";
 		reasons.push(
@@ -876,47 +867,60 @@ export async function gateVariant(
 		const reference = state.best!.variant;
 		const referenceData = await readVariant(dir, reference);
 		const referenceRows = referenceData.rows.filter(row => known.has(row.prompt_id));
-		const referenceMeans = caseMeans(
-			referenceRows,
-			referenceRows.map(row => rowCost(state, lookup, row, new Set())),
-		);
-		for (const metric of metrics) {
-			const direction = metricDirection(goal, metric);
-			deltas[metric] = {
-				train: paired(means, referenceMeans, state.train_ids, metric, direction),
-				test: paired(means, referenceMeans, state.test_ids, metric, direction),
-			};
-		}
-		const unpaired = goal.hold.filter(metric => !measured(deltas[metric]!.train) || !measured(deltas[metric]!.test));
-		if (unpaired.length > 0) {
-			throw new RatchetError(
-				`Guardrail ${unpaired.join(", ")} has fewer than 2 cases measured in both ${variant} and ${reference} on train or test; the gate cannot compare it`,
-			);
-		}
-		const regressed = goal.hold.filter(
-			metric => deltas[metric]!.train.verdict === "down" || deltas[metric]!.test.verdict === "down",
-		);
-		const target = deltas[goal.target]!;
-		if (regressed.length > 0) {
-			decision = "revert";
-			reasons.push(`guardrail regressed vs ${reference}: ${regressed.join(", ")}`);
-		} else if (target.train.verdict === "down" || target.test.verdict === "down") {
-			decision = "revert";
-			reasons.push(`${goal.target} regressed vs ${reference}`);
-		} else if (target.train.verdict === "up" && target.test.verdict === "up") {
-			decision = "keep";
-			reasons.push(`${goal.target} improved on train and test vs ${reference}`);
-		} else if (target.train.verdict === "up") {
-			decision = "revert";
-			reasons.push(`overfit suspect: train improved but test is flat vs ${reference}`);
-		} else if (target.test.verdict === "up") {
+		const missingMetrics = missingRequiredMetrics(goal, scored, costs, referenceRows);
+		if (missingMetrics.length > 0) {
+			// A missing key is usually a grader or harness fault, not a quality signal:
+			// rerun re-grades the slots without burning a plateau round or discarding a candidate.
 			decision = "rerun";
+			const shown = missingMetrics.slice(0, 10).join("; ");
 			reasons.push(
-				`test improved but train did not; append reps to ${variant} and ${reference}, then gate ${variant} again`,
+				`missing required metrics on ${missingMetrics.length}/${scored.length} rows: ${shown}${missingMetrics.length > 10 ? "; …" : ""}; re-grade those slots, then gate ${variant} again`,
 			);
 		} else {
-			decision = "revert";
-			reasons.push(`no change outside noise vs ${reference}`);
+			const referenceMeans = caseMeans(
+				referenceRows,
+				referenceRows.map(row => rowCost(state, lookup, row, new Set())),
+			);
+			for (const metric of metrics) {
+				const direction = metricDirection(goal, metric);
+				deltas[metric] = {
+					train: paired(means, referenceMeans, state.train_ids, metric, direction),
+					test: paired(means, referenceMeans, state.test_ids, metric, direction),
+				};
+			}
+			const unpaired = goal.hold.filter(
+				metric => !measured(deltas[metric]!.train) || !measured(deltas[metric]!.test),
+			);
+			if (unpaired.length > 0) {
+				throw new RatchetError(
+					`Guardrail ${unpaired.join(", ")} has fewer than 2 cases measured in both ${variant} and ${reference} on train or test; the gate cannot compare it`,
+				);
+			}
+			const regressed = goal.hold.filter(
+				metric => deltas[metric]!.train.verdict === "down" || deltas[metric]!.test.verdict === "down",
+			);
+			const target = deltas[goal.target]!;
+			if (regressed.length > 0) {
+				decision = "revert";
+				reasons.push(`guardrail regressed vs ${reference}: ${regressed.join(", ")}`);
+			} else if (target.train.verdict === "down" || target.test.verdict === "down") {
+				decision = "revert";
+				reasons.push(`${goal.target} regressed vs ${reference}`);
+			} else if (target.train.verdict === "up" && target.test.verdict === "up") {
+				decision = "keep";
+				reasons.push(`${goal.target} improved on train and test vs ${reference}`);
+			} else if (target.train.verdict === "up") {
+				decision = "revert";
+				reasons.push(`overfit suspect: train improved but test is flat vs ${reference}`);
+			} else if (target.test.verdict === "up") {
+				decision = "rerun";
+				reasons.push(
+					`test improved but train did not; append reps to ${variant} and ${reference}, then gate ${variant} again`,
+				);
+			} else {
+				decision = "revert";
+				reasons.push(`no change outside noise vs ${reference}`);
+			}
 		}
 	}
 

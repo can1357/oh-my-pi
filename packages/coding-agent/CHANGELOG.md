@@ -80,6 +80,7 @@
 - With `core.fileMode=false` (git's default on Windows), eval `commit` no longer drops or adds executable bits on text-only edits; files keep their committed mode as with `git commit` ([#22893](https://github.com/can1357/oh-my-pi/issues/22893))
 - Fixed extensions in compiled binaries failing to import `@oh-my-pi/pi-coding-agent/goals/guided-interview` (and other `goals` modules) ([#22268](https://github.com/can1357/oh-my-pi/issues/22268))
 - A ratchet run whose candidate or baseline is missing a target or guardrail metric on some rows is refused by name instead of silently averaging the rows that remain. ([#23733](https://github.com/can1357/oh-my-pi/pull/23733) by [@mattmireles](https://github.com/mattmireles))
+- A ratchet candidate missing a target or guardrail metric the reference carries is now sent to `rerun` with the failing slots instead of silently averaging the remaining rows; a sparse grade key shared by both variants stays supported ([#23733](https://github.com/can1357/oh-my-pi/pull/23733) by [@mattmireles](https://github.com/mattmireles))
 
 ### Fixed
 
