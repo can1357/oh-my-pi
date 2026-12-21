@@ -11,7 +11,7 @@
 import * as zlib from "node:zlib";
 import { logger } from "@oh-my-pi/pi-utils";
 import {
-	decodeTunnelDelta,
+	decodeTunnelDeltaAsync,
 	decodeTunnelFrame,
 	encodeTunnelFrame,
 	TUNNEL_DEFAULT_MAX_FRAME,
@@ -86,6 +86,8 @@ interface Turn {
 /** Per-socket state; the value of `ws.data`. */
 export class AuthGatewayTunnelSocket {
 	anchor?: TunnelAnchor;
+	decoding = false;
+	pendingZeroAnchors: TunnelAnchor[] = [];
 	lastSeq = 0;
 	assembling?: { seq: number; header: TunnelRequestHeader; chunks: Uint8Array[]; received: number };
 	turn?: Turn;
@@ -131,6 +133,8 @@ export class AuthGatewayTunnel {
 		return {
 			// The library answers an oversized message with 1009, which clients treat like 4009.
 			maxPayloadLength: this.#limits.maxFrame,
+			// `#armIdle` enforces `this.#limits.idleMs` with GOAWAY + close 4008; disable Bun's 120s default.
+			idleTimeout: 0,
 			perMessageDeflate: false,
 			open: ws => this.#open(ws),
 			message: (ws, message) => this.#message(ws, message),
@@ -155,9 +159,20 @@ export class AuthGatewayTunnel {
 	#dropAnchor(socket: AuthGatewayTunnelSocket): void {
 		const anchor = socket.anchor;
 		if (!anchor) return;
+		socket.anchor = undefined;
+		if (socket.decoding) {
+			socket.pendingZeroAnchors.push(anchor);
+			return;
+		}
 		anchor.body.fill(0);
 		anchor.resp.fill(0);
-		socket.anchor = undefined;
+	}
+
+	#flushZeroAnchors(socket: AuthGatewayTunnelSocket): void {
+		for (const anchor of socket.pendingZeroAnchors.splice(0)) {
+			anchor.body.fill(0);
+			anchor.resp.fill(0);
+		}
 	}
 
 	#armIdle(ws: TunnelWebSocket): void {
@@ -285,35 +300,57 @@ export class AuthGatewayTunnel {
 		const wireBytes = payload.length;
 		const query = header.path.indexOf("?");
 		const pathname = query === -1 ? header.path : header.path.slice(0, query);
+		const turn: Turn = { seq, abort: new AbortController() };
+		socket.turn = turn;
 		let refusal: string | undefined;
 		let body: Uint8Array | undefined;
 		if (!this.#paths.has(pathname)) refusal = "unsupported_path";
 		else if (header.len > this.#limits.maxBody) refusal = "too_large";
 		else if (socket.closing) refusal = "draining";
 		else {
+			socket.decoding = true;
 			try {
-				body = decodeTunnelDelta(header, payload, socket.anchor);
+				body = await decodeTunnelDeltaAsync(header, payload, socket.anchor);
 			} catch (error) {
-				if (!(error instanceof TunnelDeltaError)) throw error;
+				if (!(error instanceof TunnelDeltaError)) {
+					socket.turn = undefined;
+					throw error;
+				}
 				refusal = error.code;
 				this.#dropAnchor(socket);
+			} finally {
+				socket.decoding = false;
+				this.#flushZeroAnchors(socket);
 			}
 		}
+		if (ws.readyState !== WebSocket.OPEN) {
+			socket.turn = undefined;
+			return;
+		}
+		if (turn.abort.signal.aborted) {
+			socket.turn = undefined;
+			this.#refuse(ws, seq, "cancelled");
+			if (socket.closing) ws.close(socket.closing.code, socket.closing.reason);
+			else this.#armIdle(ws);
+			return;
+		}
 		if (refusal !== undefined || !body) {
+			socket.turn = undefined;
 			logger.debug("auth-gateway tunnel refused", { peer: socket.caller.peer, seq, code: refusal, wireBytes });
 			this.#refuse(ws, seq, refusal ?? "bad_delta");
 			if (!socket.closing) this.#armIdle(ws);
 			return;
 		}
 		const admission = socket.caller.admit();
-		if (!admission) return this.#fail(ws, TunnelCloseCode.Unauthenticated, "unauthorized");
+		if (!admission) {
+			socket.turn = undefined;
+			return this.#fail(ws, TunnelCloseCode.Unauthenticated, "unauthorized");
+		}
 
 		const hit = header.base !== 0;
 		this.#dropAnchor(socket);
 		const anchor: TunnelAnchor = { seq, body, resp: NO_BYTES };
 		socket.anchor = anchor;
-		const turn: Turn = { seq, abort: new AbortController() };
-		socket.turn = turn;
 		const requestHeaders = { ...socket.caller.headers };
 		for (const name of TUNNEL_TURN_HEADERS) {
 			if (Object.hasOwn(header.h, name)) requestHeaders[name] = header.h[name];

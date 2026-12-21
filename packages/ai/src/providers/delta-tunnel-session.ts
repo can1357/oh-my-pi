@@ -7,7 +7,7 @@ import * as zlib from "node:zlib";
 import { logger, postmortem } from "@oh-my-pi/pi-utils";
 import {
 	decodeTunnelFrame,
-	encodeTunnelDelta,
+	encodeTunnelDeltaAsync,
 	encodeTunnelFrame,
 	TUNNEL_DEFAULT_MAX_FRAME,
 	TUNNEL_PAYLOAD_SLACK,
@@ -110,6 +110,8 @@ export class DeltaTunnelSession {
 	#hello = Promise.withResolvers<TunnelHello>();
 	#limits?: TunnelHello;
 	#anchor?: TunnelAnchor;
+	#encoding = false;
+	#pendingZeroAnchors: TunnelAnchor[] = [];
 	#seq = 0;
 	#draining = false;
 	#turnEnd?: PromiseWithResolvers<void>;
@@ -222,9 +224,20 @@ export class DeltaTunnelSession {
 	#dropAnchor(): void {
 		const anchor = this.#anchor;
 		if (!anchor) return;
+		this.#anchor = undefined;
+		if (this.#encoding) {
+			this.#pendingZeroAnchors.push(anchor);
+			return;
+		}
 		anchor.body.fill(0);
 		anchor.resp.fill(0);
-		this.#anchor = undefined;
+	}
+
+	#flushZeroAnchors(): void {
+		for (const anchor of this.#pendingZeroAnchors.splice(0)) {
+			anchor.body.fill(0);
+			anchor.resp.fill(0);
+		}
 	}
 
 	/**
@@ -269,7 +282,18 @@ export class DeltaTunnelSession {
 			let anchor = options.anchors && limits.anchors ? this.#anchor : undefined;
 			for (;;) {
 				const seq = ++this.#seq;
-				const { base, keep, payload } = encodeTunnelDelta(request.body, anchor);
+				this.#encoding = true;
+				let base: number;
+				let keep: number;
+				let payload: Uint8Array;
+				try {
+					({ base, keep, payload } = await encodeTunnelDeltaAsync(request.body, anchor));
+				} finally {
+					this.#encoding = false;
+					this.#flushZeroAnchors();
+				}
+				if (signal?.aborted) throw signal.reason ?? new Error("aborted");
+				if (this.#draining) throw new DeltaTunnelUnsentError("socket", "tunnel socket is draining");
 				// A server closes on a larger payload outright, which would leave the request ambiguous.
 				if (payload.length > limits.max_body + TUNNEL_PAYLOAD_SLACK) {
 					throw new DeltaTunnelUnsentError("too_large", "request payload exceeds the tunnel limit");

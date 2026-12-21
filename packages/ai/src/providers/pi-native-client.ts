@@ -21,6 +21,7 @@ import { WIRE_OPTION_KEYS } from "../auth-gateway/caller-options";
 import * as AIError from "../error";
 import type {
 	Api,
+	AssistantMessage,
 	AssistantMessageEvent,
 	AssistantMessageEventStream as AssistantMessageEventStreamType,
 	Context,
@@ -28,6 +29,7 @@ import type {
 	SimpleStreamOptions,
 } from "../types";
 import { createAbortSourceTracker } from "../utils/abort";
+import { appendStreamingArguments } from "../utils/block-symbols";
 import { AssistantMessageEventStream } from "../utils/event-stream";
 import {
 	armPreResponseTimeout,
@@ -194,6 +196,7 @@ export function streamPiNative<TApi extends Api>(
 				context,
 				options: buildWireOptions(options),
 				stream: true,
+				compactDeltas: true,
 			});
 
 			const idleTimeoutMs = options?.streamIdleTimeoutMs ?? getStreamIdleTimeoutMs();
@@ -252,8 +255,10 @@ export function streamPiNative<TApi extends Api>(
 				isProgressItem: isPiNativeProgressEvent,
 			});
 			let sawTerminal = false;
+			let currentPartial: AssistantMessage | undefined;
 			for await (const frame of watchedSource) {
-				const event = isGatewayFailureFrame(frame) ? gatewayFailureEvent(model as Model<Api>, frame) : frame;
+				const event = materializeWireEvent(model as Model<Api>, frame, currentPartial);
+				if ("partial" in event && event.partial) currentPartial = event.partial;
 				if (event.type === "done" || event.type === "error") sawTerminal = true;
 				stream.push(event);
 				// `stream.push` resolves `.result()` on `done`/`error`; subsequent
@@ -305,11 +310,44 @@ interface GatewayFailureFrame {
 	error?: undefined;
 }
 
+type CompactDeltaFrame =
+	| { type: "text_delta"; contentIndex: number; delta: string; partial?: undefined }
+	| { type: "thinking_delta"; contentIndex: number; delta: string; partial?: undefined }
+	| { type: "toolcall_delta"; contentIndex: number; delta: string; partial?: undefined };
+
 /** Frames a gateway can put on the `/v1/pi/stream` wire. */
-type PiNativeWireEvent = AssistantMessageEvent | GatewayFailureFrame;
+type PiNativeWireEvent = AssistantMessageEvent | CompactDeltaFrame | GatewayFailureFrame;
 
 function isGatewayFailureFrame(frame: PiNativeWireEvent): frame is GatewayFailureFrame {
 	return frame.type === "error" && frame.error === undefined;
+}
+
+function isCompactDeltaFrame(frame: PiNativeWireEvent): frame is CompactDeltaFrame {
+	return (
+		(frame.type === "text_delta" || frame.type === "thinking_delta" || frame.type === "toolcall_delta") &&
+		frame.partial === undefined
+	);
+}
+
+function materializeWireEvent(
+	model: Model<Api>,
+	frame: PiNativeWireEvent,
+	currentPartial: AssistantMessage | undefined,
+): AssistantMessageEvent {
+	if (isGatewayFailureFrame(frame)) return gatewayFailureEvent(model, frame);
+	if (!isCompactDeltaFrame(frame)) return frame;
+	const partial = currentPartial ?? createInitialAssistantMessage(model.api, model.provider, model.id);
+	const existing = partial.content[frame.contentIndex];
+	if (frame.type === "text_delta") {
+		if (existing?.type === "text") existing.text += frame.delta;
+		else partial.content[frame.contentIndex] = { type: "text", text: frame.delta };
+	} else if (frame.type === "thinking_delta") {
+		if (existing?.type === "thinking") existing.thinking += frame.delta;
+		else partial.content[frame.contentIndex] = { type: "thinking", thinking: frame.delta };
+	} else if (existing?.type === "toolCall") {
+		appendStreamingArguments(existing, frame.delta);
+	}
+	return { ...frame, partial };
 }
 
 /** Canonical `error` event for a {@link GatewayFailureFrame}, attributed to the requested model. */

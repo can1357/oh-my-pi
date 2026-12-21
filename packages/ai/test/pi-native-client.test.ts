@@ -422,4 +422,105 @@ describe("streamPiNative event flow", () => {
 		expect(signal?.aborted).toBe(true);
 		expect(result.stopReason).toBe("aborted");
 	});
+
+	it("advertises compactDeltas and reconstructs partial incrementally across thinking, text, and toolcall deltas", async () => {
+		const toolStartPartial = baseAssistant({
+			content: [
+				{ type: "thinking", thinking: "plan", thinkingSignature: "sig" },
+				{ type: "text", text: "hi" },
+				{ type: "toolCall", id: "call_1", name: "read", arguments: {} },
+			],
+		});
+		const longPath = `src/${"a".repeat(260)}.ts`;
+		const final = baseAssistant({
+			content: [
+				{ type: "thinking", thinking: "plan", thinkingSignature: "sig" },
+				{ type: "text", text: "hi" },
+				{ type: "toolCall", id: "call_1", name: "read", arguments: { path: longPath } },
+			],
+		});
+		const serverEvents: AssistantMessageEvent[] = [
+			{ type: "start", partial: baseAssistant() },
+			{
+				type: "thinking_start",
+				contentIndex: 0,
+				partial: baseAssistant({ content: [{ type: "thinking", thinking: "" }] }),
+			},
+			{ type: "thinking_delta", contentIndex: 0, delta: "pl", partial: final },
+			{ type: "thinking_delta", contentIndex: 0, delta: "an", partial: final },
+			{
+				type: "thinking_end",
+				contentIndex: 0,
+				content: "plan",
+				partial: baseAssistant({ content: [{ type: "thinking", thinking: "plan", thinkingSignature: "sig" }] }),
+			},
+			{
+				type: "text_start",
+				contentIndex: 1,
+				partial: baseAssistant({
+					content: [
+						{ type: "thinking", thinking: "plan", thinkingSignature: "sig" },
+						{ type: "text", text: "" },
+					],
+				}),
+			},
+			{ type: "text_delta", contentIndex: 1, delta: "h", partial: final },
+			{ type: "text_delta", contentIndex: 1, delta: "i", partial: final },
+			{
+				type: "text_end",
+				contentIndex: 1,
+				content: "hi",
+				partial: baseAssistant({
+					content: [
+						{ type: "thinking", thinking: "plan", thinkingSignature: "sig" },
+						{ type: "text", text: "hi" },
+					],
+				}),
+			},
+			{ type: "toolcall_start", contentIndex: 2, partial: toolStartPartial },
+			{ type: "toolcall_delta", contentIndex: 2, delta: '{"path":', partial: final },
+			{ type: "toolcall_delta", contentIndex: 2, delta: `"${longPath}"}`, partial: final },
+			{
+				type: "toolcall_end",
+				contentIndex: 2,
+				toolCall: { type: "toolCall", id: "call_1", name: "read", arguments: { path: longPath } },
+				partial: final,
+			},
+			{ type: "done", reason: "toolUse", message: final },
+		];
+		const source = (async function* () {
+			yield* serverEvents;
+		})() as unknown as AssistantMessageEventStream;
+		let sentBody: unknown;
+		const stream = native(async (_input, init) => {
+			sentBody = JSON.parse(String(init?.body));
+			return sse(encodeStream(source, undefined, undefined, undefined, { compactDeltas: true }));
+		});
+		const observed: Array<{ type: string; snap?: unknown }> = [];
+		for await (const event of stream) {
+			if (event.type === "thinking_delta" || event.type === "text_delta" || event.type === "toolcall_delta") {
+				observed.push({ type: event.type, snap: structuredClone(event.partial.content[event.contentIndex]) });
+			}
+		}
+		expect(sentBody).toMatchObject({ compactDeltas: true });
+		expect(observed).toEqual([
+			{ type: "thinking_delta", snap: { type: "thinking", thinking: "pl" } },
+			{ type: "thinking_delta", snap: { type: "thinking", thinking: "plan" } },
+			{ type: "text_delta", snap: { type: "text", text: "h" } },
+			{ type: "text_delta", snap: { type: "text", text: "hi" } },
+			{ type: "toolcall_delta", snap: { type: "toolCall", id: "call_1", name: "read", arguments: {} } },
+			{
+				type: "toolcall_delta",
+				snap: { type: "toolCall", id: "call_1", name: "read", arguments: { path: longPath } },
+			},
+		]);
+		expect(await stream.result()).toMatchObject({
+			...final,
+			content: [
+				{ type: "thinking", thinking: "plan", thinkingSignature: "sig" },
+				{ type: "text", text: "hi" },
+				{ type: "toolCall", id: "call_1", name: "read", arguments: { path: longPath } },
+			],
+		});
+	});
 });

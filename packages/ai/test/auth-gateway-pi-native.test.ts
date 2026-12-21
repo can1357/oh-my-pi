@@ -298,13 +298,68 @@ describe("pi-native gateway route", () => {
 });
 
 describe("pi-native encodeStream", () => {
-	it("ships every AssistantMessageEvent verbatim, terminated by [DONE]", async () => {
-		// The client feeds parsed events straight into its own event stream, so
-		// the wire IS the canonical event type: no partial-stripping or re-shaping.
+	it("ships every AssistantMessageEvent verbatim by default, terminated by [DONE]", async () => {
+		// Legacy clients expect canonical events verbatim unless they opt into compactDeltas.
 		const events = eventsFor(
 			assistant([{ type: "text", text: "hi" }], { usage: usage({ input: 4, output: 2, totalTokens: 6 }) }),
 		);
 		expect(await wire(replay(events, assistant()))).toEqual([...JSON.parse(JSON.stringify(events)), "[DONE]"]);
+	});
+
+	it("omits partial on *_delta frames when compactDeltas is requested", async () => {
+		const partial = assistant([
+			{ type: "thinking", thinking: "plan", thinkingSignature: "sig-1" },
+			{ type: "text", text: "hello world" },
+			{ type: "toolCall", id: "c1", name: "read", arguments: { path: "a.ts" } },
+		]);
+		const events: AssistantMessageEvent[] = [
+			{ type: "start", partial: assistant() },
+			{ type: "thinking_start", contentIndex: 0, partial: assistant([{ type: "thinking", thinking: "" }]) },
+			{ type: "thinking_delta", contentIndex: 0, delta: "plan", partial },
+			{ type: "thinking_end", contentIndex: 0, content: "plan", partial },
+			{ type: "text_start", contentIndex: 1, partial },
+			{ type: "text_delta", contentIndex: 1, delta: "hello", partial },
+			{ type: "text_end", contentIndex: 1, content: "hello world", partial },
+			{ type: "toolcall_start", contentIndex: 2, partial },
+			{ type: "toolcall_delta", contentIndex: 2, delta: '{"path":"a.ts"}', partial },
+			{
+				type: "toolcall_end",
+				contentIndex: 2,
+				toolCall: { type: "toolCall", id: "c1", name: "read", arguments: { path: "a.ts" } },
+				partial,
+			},
+			{ type: "done", reason: "stop", message: partial },
+		];
+		const frames = (
+			await readSse(encodeStream(replay(events, partial), undefined, undefined, undefined, { compactDeltas: true }))
+		).map(frame => (frame.raw === "[DONE]" ? "[DONE]" : frame.data));
+		expect(frames[2]).toEqual({ type: "thinking_delta", contentIndex: 0, delta: "plan" });
+		expect(frames[5]).toEqual({ type: "text_delta", contentIndex: 1, delta: "hello" });
+		expect(frames[8]).toEqual({ type: "toolcall_delta", contentIndex: 2, delta: '{"path":"a.ts"}' });
+		expect(frames[0]).toMatchObject({ type: "start", partial: { role: "assistant" } });
+		expect(frames[3]).toMatchObject({ type: "thinking_end", partial: { content: expect.any(Array) } });
+		expect(frames[10]).toMatchObject({ type: "done", message: { role: "assistant" } });
+		expect(frames[11]).toBe("[DONE]");
+	});
+
+	it("accepts compactDeltas and client textVerbosity through parseRequest and route dispatch", async () => {
+		const parsed = parseRequest({ modelId: "x", context, options: { textVerbosity: "low" }, compactDeltas: true });
+		expect(parsed.compactDeltas).toBe(true);
+		expect(parsed.options.textVerbosity).toBe("low");
+		await using gw = await startMockGateway({
+			provider: "openrouter",
+			id: "pi-native-verbosity",
+			responses: [{ content: ["ok"] }],
+		});
+		const response = await gw.post("/v1/pi/stream", {
+			modelId: "pi-native-verbosity",
+			context,
+			options: { textVerbosity: "low" },
+			stream: false,
+		});
+		expect(response.status).toBe(200);
+		await response.json();
+		expect(gw.mock.calls[0]?.options?.textVerbosity).toBe("low");
 	});
 
 	it.each([

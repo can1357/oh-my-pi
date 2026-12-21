@@ -30,13 +30,19 @@
 import { WIRE_OPTION_KEYS } from "../auth-gateway/caller-options";
 import type { AuthGatewayStreamControl } from "../auth-gateway/types";
 import * as AIError from "../error";
-import type { AssistantMessageEventStream, Context, SimpleStreamOptions } from "../types";
+import type { AssistantMessageEvent, AssistantMessageEventStream, Context, SimpleStreamOptions } from "../types";
 
 export interface PiNativeParsedRequest {
 	modelId: string;
 	context: Context;
 	options: SimpleStreamOptions;
 	stream: boolean;
+	compactDeltas?: boolean;
+}
+
+export interface PiNativeEncodeStreamOptions {
+	/** Omit `partial` on `*_delta` SSE frames; the client reconstructs it locally. */
+	compactDeltas?: boolean;
 }
 
 // ---------------------------------------------------------------------------
@@ -102,12 +108,14 @@ export function parseRequest(body: unknown, _headers?: Headers): PiNativeParsedR
 	// `stream` defaults to true — pi-native clients overwhelmingly stream, and
 	// matching `streamProxy`'s implicit-stream behavior avoids a one-flag papercut.
 	const stream = typeof obj.stream === "boolean" ? obj.stream : true;
+	const compactDeltas = obj.compactDeltas === true ? true : undefined;
 
 	return {
 		modelId,
 		context: context as Context,
 		options,
 		stream,
+		...(compactDeltas ? { compactDeltas } : {}),
 	};
 }
 // ---------------------------------------------------------------------------
@@ -136,12 +144,24 @@ const STREAM_KEEPALIVE_INTERVAL_MS = 15_000;
  * and the client gets to feed the events straight into its existing
  * `AssistantMessageEventStream.push()` plumbing with zero translation.
  */
+function serializeWireEvent(event: AssistantMessageEvent, compactDeltas: boolean): string {
+	if (
+		compactDeltas &&
+		(event.type === "text_delta" || event.type === "thinking_delta" || event.type === "toolcall_delta")
+	) {
+		return JSON.stringify({ type: event.type, contentIndex: event.contentIndex, delta: event.delta });
+	}
+	return JSON.stringify(event);
+}
+
 export function encodeStream(
 	events: AssistantMessageEventStream,
 	_requestedModelId?: string,
 	_options?: SimpleStreamOptions,
 	control?: AuthGatewayStreamControl,
+	wireOptions?: PiNativeEncodeStreamOptions,
 ): ReadableStream<Uint8Array> {
+	const compactDeltas = wireOptions?.compactDeltas === true;
 	let cancelled = control?.signal?.aborted === true;
 	let keepaliveTimer: NodeJS.Timeout | undefined;
 	const stopKeepalive = () => {
@@ -177,7 +197,7 @@ export function encodeStream(
 				}, STREAM_KEEPALIVE_INTERVAL_MS);
 				for await (const event of events) {
 					if (cancelled) return;
-					controller.enqueue(SSE_ENCODER.encode(`data: ${JSON.stringify(event)}\n\n`));
+					controller.enqueue(SSE_ENCODER.encode(`data: ${serializeWireEvent(event, compactDeltas)}\n\n`));
 					if (event.type === "done" || event.type === "error") break;
 				}
 				if (!cancelled) {

@@ -2,8 +2,11 @@ import { afterEach, describe, expect, it, setSystemTime } from "bun:test";
 import * as zlib from "node:zlib";
 import { AuthGatewayTunnel, type AuthGatewayTunnelLimits, AuthGatewayTunnelSocket } from "@oh-my-pi/pi-ai/auth-gateway";
 import {
+	decodeTunnelDelta,
+	decodeTunnelDeltaAsync,
 	decodeTunnelFrame,
 	encodeTunnelDelta,
+	encodeTunnelDeltaAsync,
 	encodeTunnelFrame,
 	TUNNEL_SUBPROTOCOL,
 	type TunnelFrame,
@@ -1336,5 +1339,36 @@ describe("auth-gateway tunnel route", () => {
 		});
 		expect(response.status).toBe(401);
 		expect(client.sessions.wireRequestBytes).toBe(0);
+	});
+
+	it("async delta encode/decode matches sync framing byte-for-byte", async () => {
+		const anchor = {
+			seq: 1,
+			body: ENCODER.encode(
+				`{"messages":[${Array.from({ length: 200 }, (_, i) => `{"i":${i},"t":"payload_${i}"}`).join(",")}]}`,
+			),
+			resp: ENCODER.encode('{"reply":"tail"}'),
+		};
+		const next = ENCODER.encode(
+			`{"shifted":true,"messages":[${Array.from({ length: 201 }, (_, i) => `{"i":${i},"t":"payload_${i}"}`).join(",")}]}`,
+		);
+		const sync = encodeTunnelDelta(next, anchor);
+		const asyncEncoded = await encodeTunnelDeltaAsync(next, anchor);
+		expect(asyncEncoded.base).toBe(sync.base);
+		expect(asyncEncoded.keep).toBe(sync.keep);
+		expect(Buffer.compare(asyncEncoded.payload, sync.payload)).toBe(0);
+		const header = {
+			path: "/v1/pi/stream",
+			h: {},
+			base: asyncEncoded.base,
+			keep: asyncEncoded.keep,
+			len: next.length,
+			sum: tunnelBodySum(next),
+			plen: asyncEncoded.payload.length,
+		};
+		const syncDecoded = decodeTunnelDelta(header, asyncEncoded.payload, anchor);
+		const asyncDecoded = await decodeTunnelDeltaAsync(header, asyncEncoded.payload, anchor);
+		expect(Buffer.compare(asyncDecoded, syncDecoded)).toBe(0);
+		expect(Buffer.compare(asyncDecoded, next)).toBe(0);
 	});
 });
