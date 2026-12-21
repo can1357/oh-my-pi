@@ -4,7 +4,9 @@ import {
 	type AgentMessage,
 	type AgentToolContext,
 	type AgentToolResult,
+	type EarlierToolCall,
 	TOOL_INTERRUPT_ABORT_REASON,
+	type ToolCallContext,
 } from "@oh-my-pi/pi-agent-core";
 import { buildJobResult, leftWave } from "@oh-my-pi/pi-coding-agent/async/job-control";
 import { type AsyncJob, type AsyncJobFilter, AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
@@ -233,11 +235,22 @@ const answer = (body = "heliotrope", extra: Partial<IrcMessage> = {}) => send("M
 const waitAs = (agentId: string, manager = new AsyncJobManager({})) =>
 	new WaitTool(session(manager, agentId)).execute(`${agentId}-wait`, {});
 const childWait = (manager?: AsyncJobManager) => waitAs("Child", manager);
-/** `Child`'s wait as a later call of its message, once the calls before it have finished. */
-const batchedChildWait = (manager = new AsyncJobManager({})) =>
-	new WaitTool(session(manager, "Child")).execute("Child-wait", {}, undefined, undefined, {
-		toolCall: { earlierSettled: () => Promise.resolve() },
-	} as unknown as AgentToolContext);
+/** `Child`'s wait behind a finished `bash` call of the same message. */
+function batchedChildWait(manager = new AsyncJobManager({}), signal?: AbortSignal) {
+	const bash: EarlierToolCall = { id: "Child-bash", name: "bash", tool: undefined, args: {}, effect: "exec" };
+	const toolCall: ToolCallContext = {
+		batchId: "Child-batch",
+		index: 1,
+		total: 2,
+		toolCalls: [
+			{ id: bash.id, name: bash.name },
+			{ id: "Child-wait", name: "wait" },
+		],
+		earlierSettled: matches => (matches(bash) ? Promise.resolve() : undefined),
+	};
+	const context = { toolCall } as AgentToolContext;
+	return new WaitTool(session(manager, "Child")).execute("Child-wait", {}, signal, undefined, context);
+}
 
 /** What reached the caller's session once a message ended its wait; the wait's own result carries none. */
 async function received(waiting: Promise<WaitResult>, caller: { delivered: IrcMessage[] }) {
@@ -1569,6 +1582,28 @@ describe("wait", () => {
 			const { child } = registerParentAndChild({ subagent: true });
 			await ask();
 			expect(await blocksUntilAnswer(batchedChildWait(), child)).toMatchObject([answered]);
+		});
+
+		test("a subagent's batched wait for a peer's reply never waits on its parent, and ends once the peer cannot answer", async () => {
+			const { registry } = registerParentAndChild({ subagent: true });
+			const peer = new LiveSession();
+			registry.register({ id: "Peer", displayName: "Peer", kind: "sub", session: peer.session, status: "running" });
+			await send("Child", "Peer", "do you know the codeword?");
+			const waiting = batchedChildWait();
+			expect(await stillPending(waiting)).toBe(true);
+			expect(registry.awaits.waitersOn("Peer")).toMatchObject([{ waiter: "Child" }]);
+			expect(registry.awaits.waitersOn("Main")).toHaveLength(0);
+			peer.endTurn();
+			expect(await stillPending(waiting)).toBe(false);
+			expect(await idleText(waiting)).toContain("`Peer` finished its turn without replying");
+		});
+
+		test("steering that lands before a subagent's batched wait runs reports it interrupted", async () => {
+			registerParentAndChild({ subagent: true });
+			const steered = new AbortController();
+			steered.abort(TOOL_INTERRUPT_ABORT_REASON);
+			const result = await batchedChildWait(undefined, steered.signal);
+			expect(result.details).toMatchObject({ op: "wait", interrupted: true });
 		});
 
 		test("a subagent's batched wait still blocks on a job an earlier call left running", async () => {

@@ -180,9 +180,10 @@ interface PendingReplies {
  * agent has finished the turn it got the question in, and any automatic reply
  * (a woken subagent's relayed output) has arrived by then. An idle promiser
  * (or parent) with nothing to wake it acts only once messaged: a top-level
- * agent waits on the user, a subagent is stalled.
+ * agent waits on the user, a subagent is stalled. `awaitParent` adds the
+ * caller's live parent even when the caller asked it nothing.
  */
-function pendingReplies(messaging: WaitMessaging): PendingReplies {
+function pendingReplies(messaging: WaitMessaging, awaitParent: boolean): PendingReplies {
 	const { registry, senderId } = messaging;
 	const replies: PendingReplies = { from: [], blocked: [], onUser: [], stalled: [], stopped: [], elsewhere: [] };
 	const since = registry.get(senderId)?.session?.runStartedAt ?? 0;
@@ -211,7 +212,7 @@ function pendingReplies(messaging: WaitMessaging): PendingReplies {
 		else if (session.hasPendingWake) replies.from.push(to);
 		else (ref.kind === "main" ? replies.onUser : replies.stalled).push(to);
 	}
-	const parent = liveParent(messaging);
+	const parent = awaitParent ? liveParent(messaging) : undefined;
 	const parentRef = parent ? registry.get(parent) : undefined;
 	if (parent && parentRef && !asked.has(parent)) {
 		replies.parent = parent;
@@ -418,9 +419,9 @@ function skipLateRead(error: unknown, what: string): void {
 /**
  * Blocks on background jobs and services the calling agent started, or on
  * the reply to a message it sent this run, or (for a subagent, unless other
- * calls precede it in its batch) its live parent's next message. Other
- * agents' work never sustains a wait: a peer owes no message. A reply wait
- * ends once no agent asked can still answer soon: each one finished its turn, is blocked on the caller
+ * calls precede it in its batch) its live parent's next message. Other agents'
+ * work never sustains a wait: a peer owes no message. A reply wait ends once no
+ * agent asked can still answer soon: each one finished its turn, is blocked on the caller
  * itself (the cycle that would park both sides), is waiting on the user, or
  * is idle with nothing but a message to wake it. A wait that would block on
  * subagents waiting on the caller returns at once, naming them. While it
@@ -592,14 +593,14 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 				details: { op: "wait", jobs: snapshotJobs(this.session, jobs) },
 			};
 		}
+		// Behind other calls, a wait is for what they started, not for a parent the caller asked nothing. An
+		// interrupted one keeps the parent, so it still ends through the abort path below.
+		const awaitParent = !batched || signal?.aborted === true;
 		if (waited.length === 0 && !serviceRunning) {
 			const replies: PendingReplies = messaging
-				? pendingReplies(messaging)
+				? pendingReplies(messaging, awaitParent)
 				: { from: [], blocked: [], onUser: [], stalled: [], stopped: [], elsewhere: [] };
-			// Behind other calls, a wait is for what they started. When they left nothing running, it must not turn
-			// into a wait for a parent the caller asked nothing: only a wait of its own is one.
-			const strayParentWait = batched && replies.from.length === 1 && replies.from[0] === replies.parent;
-			if (replies.from.length === 0 || strayParentWait) {
+			if (replies.from.length === 0) {
 				// An idle poll, not a failure: `useless` lets compaction elide it and
 				// `noop` feeds the loop guard's empty-poll streak, so repeated empty
 				// polls trip it despite the wait exemption, unless an interrupt (news
@@ -623,7 +624,7 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 					content: [
 						{
 							type: "text",
-							text: `Nothing to wait for: ${noReplyText(replies)}${strayParentWait ? " To wait for your parent's next message, call `wait` on its own." : ""}${gone ? `\nFinished earlier:${gone}` : ""}`,
+							text: `Nothing to wait for: ${noReplyText(replies)}${gone ? `\nFinished earlier:${gone}` : ""}`,
 						},
 					],
 					details: { op: "wait", jobs: [] },
@@ -636,6 +637,7 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 			waited,
 			manager,
 			messaging,
+			awaitParent,
 			serviceRunning,
 			idle,
 			signal,
@@ -656,6 +658,8 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 		waited: AsyncJob[];
 		manager: AsyncJobManagerApi | undefined;
 		messaging: WaitMessaging | undefined;
+		/** See {@link pendingReplies}. */
+		awaitParent: boolean;
 		serviceRunning: boolean;
 		idle: IdleStreak | undefined;
 		signal: AbortSignal | undefined;
@@ -672,6 +676,7 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 			waited,
 			manager,
 			messaging,
+			awaitParent,
 			serviceRunning,
 			idle,
 			signal,
@@ -694,7 +699,7 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 		const span = this.#idleSpan(replyWait, streak, waited);
 		const serviceAbort = new AbortController();
 		const serviceLeg = serviceRunning ? waitForOwnedServiceCompletion(this.session, serviceAbort.signal) : undefined;
-		const initialReplies = replyWait ? pendingReplies(messaging) : undefined;
+		const initialReplies = replyWait ? pendingReplies(messaging, awaitParent) : undefined;
 		const asked = initialReplies?.from ?? [];
 		// Only the parent can end this wait, and the caller asked it nothing.
 		const parentOnly = asked.length === 1 && asked[0] === initialReplies?.parent;
@@ -719,7 +724,7 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 			const checkReplies = () => {
 				let replies: PendingReplies;
 				try {
-					replies = pendingReplies(messaging);
+					replies = pendingReplies(messaging, awaitParent);
 				} catch (error) {
 					// The next change checks again; the reply wait's window ends it otherwise.
 					skipLateRead(error, "Reply check");
