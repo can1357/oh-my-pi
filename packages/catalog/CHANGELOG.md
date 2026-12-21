@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+## [19.8.8] - 2026-12-21
+
+### Fixed
+
+- Refused Claude Opus 5.6 and Sonnet 5.6 requests can now use Anthropic's fallback credit when retried on a permitted model
+- Claude Opus 5.6 and Sonnet 5.6 are now marked as unable to turn thinking off
+
 ## [19.8.7] - 2026-12-21
 
 ### Added

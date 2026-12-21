@@ -6,6 +6,8 @@ import { fixtureModel } from "./helpers/ucatalog1";
 const fableTargets = ["claude-opus-4-8", "claude-opus-5"];
 const cases: [string, string[]][] = [
 	["claude-fable-5-1", fableTargets],
+	["claude-opus-5-6", ["claude-opus-4-8", "claude-opus-5", "claude-opus-5-5"]],
+	["claude-sonnet-5-6", ["claude-sonnet-5-5"]],
 	["claude-opus-5-5", fableTargets],
 	["claude-opus-5", ["claude-opus-4-8"]],
 	["claude-sonnet-5-5", ["claude-sonnet-5"]],

@@ -102,6 +102,8 @@ const OPUS_47 = model({ id: "claude-opus-4-7", thinking: ADAPTIVE });
 const VERTEX_URL =
 	"https://us-east5-aiplatform.googleapis.com/v1/projects/p/locations/us-east5/publishers/anthropic/models";
 const OPUS_55 = model({ id: "claude-opus-5-5", thinking: ADAPTIVE });
+const OPUS_56 = model({ id: "claude-opus-5-6" });
+const SONNET_56 = model({ id: "claude-sonnet-5-6" });
 /**
  * Claude Code 2.1.336's captured main-request betas for Opus 5.5 with a 1h cache, plus omp's
  * fallback credit. Deferred tools add `advanced-tool-use-2025-11-20` per request.
@@ -393,6 +395,22 @@ describe("Anthropic request fingerprint alignment", () => {
 
 		expect(body.thinking?.display).toBe(display);
 		expect(betas.includes("thinking-display-updates-2026-08-18")).toBe(beta);
+	});
+
+	it.each([
+		["Opus 5.6", OPUS_56],
+		["Sonnet 5.6", SONNET_56],
+	] as const)("runs %s at its lowest effort when thinking is turned off", async (_, m) => {
+		const { promise, resolve } = Promise.withResolvers<Payload>();
+		streamSimple(m, ctx(), {
+			apiKey: "sk-ant-api-test",
+			disableReasoning: true,
+			signal: AbortSignal.abort(),
+			onPayload: payload => resolve(payload as Payload),
+		});
+		const body = await promise;
+		expect(body.thinking?.type).toBe("adaptive");
+		expect(body.output_config).toMatchObject({ effort: "low" });
 	});
 
 	it("omits the legacy redact-thinking beta from Claude Code requests", () => {
