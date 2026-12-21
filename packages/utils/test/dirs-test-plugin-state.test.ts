@@ -223,4 +223,43 @@ test.concurrent("runs beside it until the import is done", async () => {
 		);
 		expect(pathIsWithin(home, result.lockfile)).toBe(false);
 	}, 30_000);
+
+	// `getPluginsDir(home)` keeps a temp home's own plugins directory, but one that is a link into
+	// the developer's would send writes through it to the developer's files, also where the
+	// developer's is itself a link into a dotfiles checkout.
+	it.each([
+		["a directory of its own", false],
+		["a link into a dotfiles checkout", true],
+	] as const)(
+		"resolves a temp home whose plugins directory links to the developer's, %s, to the isolated paths",
+		async (_label, inDotfiles) => {
+			const home = path.join(scratch, "developer-home");
+			const developerPlugins = path.join(home, ".omp", "plugins");
+			const tempHome = path.join(scratch, "temp-home");
+			fs.mkdirSync(path.join(home, ".omp"), { recursive: true });
+			if (inDotfiles) {
+				const dotfilesPlugins = path.join(scratch, "dotfiles", "plugins");
+				fs.mkdirSync(dotfilesPlugins, { recursive: true });
+				fs.symlinkSync(dotfilesPlugins, developerPlugins, "junction");
+			} else {
+				fs.mkdirSync(developerPlugins);
+			}
+			fs.mkdirSync(path.join(tempHome, ".omp"), { recursive: true });
+			fs.symlinkSync(developerPlugins, path.join(tempHome, ".omp", "plugins"), "junction");
+			const result = await runChildTest<{ linked: string; isolated: string }>(
+				scratch,
+				home,
+				`import { test } from "bun:test";
+import { getPluginsLockfile } from ${JSON.stringify(utilsUrl)};
+
+test("resolves the plugin paths", () => {
+	const linked = getPluginsLockfile(${JSON.stringify(tempHome)});
+	console.log("RESULT " + JSON.stringify({ linked, isolated: getPluginsLockfile() }));
+});
+`,
+			);
+			expect(result.linked).toBe(result.isolated);
+		},
+		30_000,
+	);
 });

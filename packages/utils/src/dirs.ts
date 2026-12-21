@@ -891,17 +891,21 @@ captureDeveloperPluginStateRoots();
 let testPluginStateRoot: string | undefined;
 
 /**
- * Whether a plugin path names the developer's plugin state: it lies inside one of
- * {@link DEVELOPER_PLUGIN_STATE_ROOTS} as spelled, or its directory lies inside one of them
- * under another spelling (`getPluginsDir(home)` with a symlink to the home). Only the
- * directory is resolved, not the path itself, because `~/.omp/plugins` may be a symlink out of
- * the config root (into a dotfiles checkout) that is still the developer's.
+ * Whether a plugin path names the developer's plugin state (`subpath` of a root): it lies inside
+ * one of {@link DEVELOPER_PLUGIN_STATE_ROOTS} as spelled, or under another spelling its
+ * directory does (`getPluginsDir(home)` with a symlink to the home), or the path itself resolves
+ * into the developer's `subpath` (a temp home whose `plugins` links to the developer's). The
+ * spelled check comes first because `~/.omp/plugins` may be a symlink out of the config root
+ * (into a dotfiles checkout) that is still the developer's.
  */
-function isDeveloperPluginState(resolved: string): boolean {
+function isDeveloperPluginState(resolved: string, subpath: string): boolean {
 	if (DEVELOPER_PLUGIN_STATE_ROOTS.some(root => pathIsWithinLexical(root, resolved))) return true;
 	const realDir = comparablePath(path.dirname(resolved), { throughMissing: true });
-	return DEVELOPER_PLUGIN_STATE_ROOTS.some(root =>
-		pathIsWithinLexical(comparablePath(root, { throughMissing: true }), realDir),
+	const realPath = comparablePath(resolved, { throughMissing: true });
+	return DEVELOPER_PLUGIN_STATE_ROOTS.some(
+		root =>
+			pathIsWithinLexical(comparablePath(root, { throughMissing: true }), realDir) ||
+			pathIsWithinLexical(comparablePath(path.join(root, subpath), { throughMissing: true }), realPath),
 	);
 }
 
@@ -918,7 +922,7 @@ function isDeveloperPluginState(resolved: string): boolean {
  * spawned child's: a test that marks a child with `PI_TEST_RUNTIME` chooses that child's HOME.
  */
 function testPluginStatePath(resolved: string, subpath: string): string {
-	if (!isBunTestRunner() || !isDeveloperPluginState(resolved)) return resolved;
+	if (!isBunTestRunner() || !isDeveloperPluginState(resolved, subpath)) return resolved;
 	if (testPluginStateRoot === undefined) {
 		const root = path.join(os.tmpdir(), `omp-test-plugins-${process.pid}-${crypto.randomUUID()}`);
 		process.once("exit", () => fs.rmSync(root, { recursive: true, force: true }));
