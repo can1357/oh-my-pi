@@ -436,6 +436,16 @@ describe("ModelBrowser native model metadata", () => {
 		expect(freeCount(browser)).toBe(0);
 	});
 
+	test("free search on the offline Stencil roster finds Glimmer, not the pass default", () => {
+		const seeds = catalog.seedModels("stencil");
+		const glimmer = buildModel(seeds.find(seed => seed.id === "meta/muse-glimmer-1.5")!);
+		const pass = buildModel(seeds.find(seed => seed.id === catalog.providerEntry("stencil")?.defaultModel)!);
+		const browser = makeBrowser([pass, glimmer]);
+		expect(freeCount(browser)).toBe(1);
+		expect(firstRow(browser, 160)).toContain("Muse Glimmer 1.5");
+		expect(detailLine([glimmer])).toContain(" · free · ");
+	});
+
 	test("shows unpriced Cursor snapshots as unknown and keeps them out of free search", () => {
 		const cursor = { api: "cursor-agent", baseUrl: "https://api2.cursor.sh" } satisfies Partial<ModelSpec>;
 		const unpriced = makeModel("cursor/gpt-6-astra", cursor);

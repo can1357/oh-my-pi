@@ -424,6 +424,9 @@ class FakeAgentSession {
 	}
 	setUsageFallbackConfirmer(_confirmer: ((confirmation: UsageFallbackConfirmation) => Promise<boolean>) | undefined) {}
 	setSlashCommands(_commands: unknown[]): void {}
+	isSpotlightCompactionAvailable(): boolean {
+		return false;
+	}
 	setActiveToolsByName(_toolNames: string[]): void {}
 	setMcpServerInstructionsSource(_source: unknown): void {}
 	async refreshSkillsAndCommands(): Promise<void> {}
