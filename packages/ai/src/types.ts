@@ -566,6 +566,8 @@ export interface ProviderResponseMetadata {
 	headers: Record<string, string>;
 	requestId?: string | null;
 	metadata?: Record<string, unknown>;
+	/** Stored credential row that signed the request behind this response, when known. */
+	credentialId?: number;
 }
 
 export interface RawSseEvent {
