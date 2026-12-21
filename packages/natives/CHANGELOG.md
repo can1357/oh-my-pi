@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed X11 accessibility lookup for Chromium windows whose AT-SPI title appends a profile suffix ([#23208](https://github.com/can1357/oh-my-pi/pull/23208) by [@koeria](https://github.com/koeria))
+
 ## [19.8.7] - 2026-12-21
 
 ### Changed
