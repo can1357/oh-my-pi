@@ -1,3 +1,20 @@
+import { hasFsCode, isEacces } from "@oh-my-pi/pi-utils";
+import { getSessionsDir } from "@oh-my-pi/pi-utils/dirs";
+import * as logger from "@oh-my-pi/pi-utils/logger";
+import { daemonDir } from "../daemon/paths";
+import type { DaemonClient } from "../daemon/protocol";
+import {
+	daemonTarget,
+	type LeaseRequest,
+	type LeaseTarget,
+	type LeaseTransport,
+	openLeaseTransport,
+} from "./lease-transport";
+import type * as LiveProjectMove from "./live-project-move";
+import { SESSION_LEASES_KIND, type MoveControl, type SessionOwnerInfo } from "./move-control";
+
+const bridges = new Map<string, LeaseTransport>();
+
 async function applyControl(control: MoveControl): Promise<void> {
 	if (control.phase === "freeze") {
 		for (const id of control.ids) {

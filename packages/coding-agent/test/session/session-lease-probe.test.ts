@@ -14,6 +14,7 @@ import { daemonDir, daemonEndpoint } from "../../src/daemon/paths";
 import { SESSION_LEASES_KIND, type SessionOwnerInfo } from "../../src/session/move-control";
 import { IsolatedDaemon, waitFor } from "../fixtures/daemon-harness";
 
+const STORAGE = path.join(import.meta.dir, "../../src/session/session-storage.ts");
 const CLI = path.join(import.meta.dir, "../../src/cli.ts");
 const DROP_LISTENER = path.join(import.meta.dir, "../fixtures/lease-drop-listener.ts");
 
