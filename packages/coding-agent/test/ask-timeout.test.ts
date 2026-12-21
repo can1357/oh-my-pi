@@ -48,9 +48,10 @@ function selectContext(select: AskSelect, extra: Record<string, unknown> = {}) {
 	return { context, abort };
 }
 
+/** `settled` resolves once the ask settles either way; awaiting it never depends on how many microtasks that takes. */
 function runAsk(html: string, context: AgentToolContext) {
-	const outcome: { result?: AskExecutionResult; rejection?: unknown } = {};
-	void createAskTool()
+	const outcome: { result?: AskExecutionResult; rejection?: unknown; settled?: Promise<void> } = {};
+	outcome.settled = createAskTool()
 		.execute("ask-timeout", { html }, undefined, undefined, context)
 		.then(
 			value => {
@@ -73,16 +74,18 @@ describe("AskTool timeout", () => {
 
 	it.each(["automatic", "reset", "queued"] as const)("submits the fallback from a %s countdown", async mode => {
 		let controls: ExtensionUIDialogOptions | undefined;
+		const presented = Promise.withResolvers<void>();
 		const { context, abort } = selectContext(
 			(_title, _options, options) => {
 				controls = options;
 				if (mode === "reset") options?.onTimeoutStart?.();
+				presented.resolve();
 				return Promise.withResolvers<string | undefined>().promise;
 			},
 			{ timeoutStartsOnPresentation: mode === "queued" },
 		);
 		const outcome = runAsk(DB_FORM, context);
-		await drainMicrotasks();
+		await presented.promise;
 		if (mode === "reset") {
 			vi.advanceTimersByTime(9);
 			controls?.onTimeoutReset?.();
@@ -94,7 +97,7 @@ describe("AskTool timeout", () => {
 		expect(outcome.result).toBeUndefined();
 		if (mode === "queued") controls?.onTimeoutStart?.();
 		vi.advanceTimersByTime(mode === "reset" ? 1 : 10);
-		await drainMicrotasks();
+		await outcome.settled;
 		expect(outcome.rejection).toBeUndefined();
 		expect(outcome.result?.details).toMatchObject({
 			answers: [{ name: "db", question: "Which database?", answer: "Postgres" }],
@@ -104,9 +107,11 @@ describe("AskTool timeout", () => {
 	});
 
 	it("keeps answered fields and defaults the rest when a later field times out", async () => {
+		const countdownStarted = Promise.withResolvers<void>();
 		const select = vi.fn<AskSelect>(async (title, _options, dialogOptions) => {
 			if (title === "Which database?") return "SQLite";
 			dialogOptions?.onTimeoutStart?.();
+			countdownStarted.resolve();
 			return Promise.withResolvers<string | undefined>().promise;
 		});
 		const { context, abort } = selectContext(select);
@@ -115,11 +120,9 @@ describe("AskTool timeout", () => {
   <label>Notes <textarea name="notes">none</textarea></label>`;
 		const outcome = runAsk(DB_FORM.replace("</form>", `${tail}</form>`), context);
 
-		await drainMicrotasks();
-		await drainMicrotasks();
+		await countdownStarted.promise;
 		vi.advanceTimersByTime(10);
-		await drainMicrotasks();
-		await drainMicrotasks();
+		await outcome.settled;
 
 		expect(outcome.rejection).toBeUndefined();
 		expect(select).toHaveBeenCalledTimes(2);

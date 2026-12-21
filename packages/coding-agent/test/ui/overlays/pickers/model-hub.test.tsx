@@ -83,7 +83,7 @@ pickerSuite({
 					registry={registry}
 					scopedModels={models.map(model => ({ model }))}
 					callbacks={{ onAssign: () => true, onUnassign: () => {}, onCancel: () => {}, onSavePreset: () => {} }}
-					options={{ currentSelector: "anthropic/claude-sonnet-4-5" }}
+					options={{ currentSelector: () => "anthropic/claude-sonnet-4-5" }}
 					terminalRows={() => 30}
 					onState={state => {
 						hub = state;
