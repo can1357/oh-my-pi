@@ -13,7 +13,8 @@
 		"packages/*/scripts/**/*.ts"
 	],
 	"ignoreDependencies": [
-		// Used via `node_modules/.bin/napi` from packages/natives/scripts/build-bindings.ts.
+		// Used from packages/natives/scripts/build-bindings.ts by resolving this manifest's
+		// `bin.napi` entry and running that JavaScript file directly.
 		"@napi-rs/cli"
 	],
 	"duplicates": {
