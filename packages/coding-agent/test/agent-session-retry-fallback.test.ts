@@ -79,7 +79,7 @@ import { resolveModelCacheProviderId } from "@oh-my-pi/pi-catalog/provider-model
 import type { ModelSpec } from "@oh-my-pi/pi-catalog/types";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
-import { TempDir, withTimeout } from "@oh-my-pi/pi-utils";
+import { logger, TempDir, withTimeout } from "@oh-my-pi/pi-utils";
 import { restoreEnvValue } from "./helpers/settings-test-state";
 
 const OVERLOADED_503 = "overloaded_error: provider returned error 503";
@@ -3576,6 +3576,45 @@ describe("AgentSession retry fallback", () => {
 				),
 			}),
 		]);
+	});
+
+	it.each([
+		{ name: "logs a context-fit fallback skip before waiting out a usage limit", prompt: BIG_TEXT, skipped: true },
+		{ name: "switches to a fitting fallback without logging a skip", prompt: "small retry input", skipped: false },
+	])("$name", async ({ prompt, skipped }) => {
+		const windowed = await useWindowedRegistry(h);
+		mockSchedulerWaitWithClock();
+		const warn = vi.spyOn(logger, "warn");
+		const { session, requested, events } = h.fallback({
+			model: windowed(SONNET),
+			chains: [MINI],
+			settings: {
+				...COMPACTING,
+				"retry.fallbackOn": "usage-limit",
+				"retry.maxDelayMs": 100,
+				"retry.waitForUsageReset": true,
+			},
+			respond: {
+				[SONNET]: [
+					{ throw: "429 quota exceeded for this account retry-after-ms=7200000" },
+					{ content: ["resumed after reset"] },
+				],
+			},
+		});
+		const diagnostics: string[] = [];
+		session.subscribe(event => {
+			if (event.type !== "auto_retry_start") return;
+			for (const [message] of warn.mock.calls) {
+				if (message.startsWith("Fallback skipped for context fit:")) diagnostics.push(message);
+			}
+		});
+
+		await turn(session, prompt);
+
+		expect(events("auto_retry_start")).toEqual([expect.objectContaining({ delayMs: skipped ? 7_200_000 : 0 })]);
+		expect(requested).toEqual([SONNET, skipped ? SONNET : MINI]);
+		expect(events("auto_retry_end")).toEqual([expect.objectContaining({ success: true })]);
+		expect(diagnostics).toEqual(skipped ? [`Fallback skipped for context fit: ${MINI}.`] : []);
 	});
 
 	it("names the fallback skipped for context fit when the retry budget ends the saga", async () => {
