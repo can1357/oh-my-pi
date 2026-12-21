@@ -55,21 +55,21 @@ export function isReasoningField(value: unknown): value is ReasoningField {
  * back on an assistant turn makes SubQ decrypt it into the prompt — verified
  * live twice over: a valid trace grows prompt tokens by exactly its
  * reasoning-token count, while corrupted or fabricated same-length traces
- * add zero. The trace is opaque — it must never render as thinking text. A
- * trace can split across stream deltas, so the prefix form matches every
- * string that could still become one; held deltas flush as plain thinking as
- * soon as they stop matching. Shape follows the Vercel AI SDK SubQ provider
- * (`@ai-sdk/subquadratic`).
+ * add zero. The trace is opaque — it must never render as thinking text.
+ * `EncryptedTraceHold` classifies each streamed reasoning run as a whole. Shape
+ * follows the Vercel AI SDK SubQ provider (`@ai-sdk/subquadratic`).
  */
 const ENCRYPTED_REASONING_TRACE = /^rt1\.\d+\.[A-Za-z0-9+/=]+$/;
-const ENCRYPTED_REASONING_TRACE_PREFIX = /^rt1(?:\.(\d*)(?:\.([A-Za-z0-9+/=]*))?)?$/;
 
 export function isEncryptedReasoningTrace(text: string): boolean {
 	return ENCRYPTED_REASONING_TRACE.test(text);
 }
 
-export function isEncryptedReasoningTracePrefix(text: string): boolean {
-	return text === "" || text === "r" || text === "rt" || ENCRYPTED_REASONING_TRACE_PREFIX.test(text);
+/** The encrypted traces among `content`'s redacted blocks, in order. */
+export function encryptedReasoningTraces(content: AssistantMessage["content"]): string[] {
+	return content.flatMap(block =>
+		block.type === "redactedThinking" && isEncryptedReasoningTrace(block.data) ? [block.data] : [],
+	);
 }
 
 /** Whether `signature` names the thinking text's source rather than signing it. */

@@ -743,8 +743,12 @@ describe("receipts", () => {
 
 describe("composer address", () => {
 	it("reads only a leading local agent mention as the address", () => {
-		expect(draftAddress("agent://UxDialogs tighten the radius")).toEqual({ id: "UxDialogs", bodyFrom: 18 });
-		expect(draftAddress("  agent://UxDialogs")).toEqual({ id: "UxDialogs", bodyFrom: 19 });
+		expect(draftAddress("agent://UxDialogs tighten the radius")).toEqual({ ids: ["UxDialogs"], bodyFrom: 18 });
+		expect(draftAddress("  agent://UxDialogs")).toEqual({ ids: ["UxDialogs"], bodyFrom: 19 });
+		expect(draftAddress("agent://A + agent://B agent://C is the point")).toEqual({
+			ids: ["A", "B"],
+			bodyFrom: 22,
+		});
 		expect(draftAddress("ask agent://UxDialogs")).toBeUndefined();
 		expect(draftAddress("agent://4242/Worker hi")).toBeUndefined();
 		expect(draftAddress("agent://all hi")).toBeUndefined();
@@ -756,7 +760,7 @@ describe("composer address", () => {
 			id === "UxDialogs" ? { status: "running", doing: "running · Edit dialog.css" } : undefined,
 		);
 		composer.setText("agent://UxDialogs tighten the radius");
-		expect(composer.address()).toMatchObject({ id: "UxDialogs", status: "running" });
+		expect(composer.address()).toMatchObject({ ids: ["UxDialogs"], status: "running" });
 		const part = byRole(composer.node, "omp.composer.to")[0]!;
 		expect(propsOf(part)).toMatchObject({ ref: "UxDialogs", status: "running" });
 		composer.setText("agent://Nobody hi");
@@ -767,17 +771,18 @@ describe("composer address", () => {
 		expect(composer.clearAddress()).toBe(false);
 	});
 
-	it.each(["typed address", "address chip"])(
+	it.each(["typed address", "address chip", "selected group"])(
 		"sends a %s to the agent without touching the viewed session",
 		async kind => {
 			const prompt = vi.fn(async () => true);
-			const sendToAgent = vi.fn(async () => {});
+			const sendToAgent = vi.fn<InteractiveModeContext["sendToAgent"]>(async () => {});
+			const recipients = kind === "selected group" ? ["UxDialogs", "UxMenus"] : ["UxDialogs"];
 			const ctx = {
 				composer: new Composer(),
 				session: { isStreaming: false, isCompacting: false, prompt, extensionRunner: undefined },
 				viewSession: { isStreaming: false, prompt },
 				approvalOwnsComposer: false,
-				isAddressable: (id: string) => id === "UxDialogs",
+				isAddressable: (id: string) => recipients.includes(id),
 				sendToAgent,
 				showError: vi.fn(),
 				sessionManager: { putBlob: vi.fn(), getSessionId: () => "s" },
@@ -788,22 +793,22 @@ describe("composer address", () => {
 
 			if (kind === "typed address") ctx.composer.setText("agent://UxDialogs tighten the radius");
 			else {
-				ctx.composer.addressTo("UxDialogs");
+				ctx.composer.addressTo(recipients);
 				ctx.composer.insertText("tighten the radius");
 			}
 			ctx.composer.submit();
 			await controller.waitForSubmissionDispatches();
-			expect(sendToAgent).toHaveBeenCalledWith("UxDialogs", "tighten the radius", undefined, [
-				expect.stringMatching(/^\s*tighten the radius$/),
-			]);
+			expect(sendToAgent.mock.calls).toEqual(
+				recipients.map(id => [id, "tighten the radius", undefined, ["tighten the radius"]]),
+			);
 			expect(prompt).not.toHaveBeenCalled();
 
 			// A bare address sends nothing and stays for the message.
-			ctx.composer.addressTo("UxDialogs");
+			ctx.composer.addressTo(recipients);
 			ctx.composer.submit();
 			await controller.waitForSubmissionDispatches();
-			expect(sendToAgent).toHaveBeenCalledTimes(1);
-			expect(ctx.composer.expandedText()).toBe("agent://UxDialogs ");
+			expect(sendToAgent).toHaveBeenCalledTimes(recipients.length);
+			expect(ctx.composer.expandedText()).toBe(`${recipients.map(id => `agent://${id}`).join(" + ")} `);
 		},
 	);
 });
