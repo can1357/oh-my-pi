@@ -1,5 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import * as path from "node:path";
+import { withTimeout } from "@oh-my-pi/pi-utils";
 import { type PyRunner, pythonPath, type RunnerFrame, spawnRunner, stdoutOf } from "../../helpers/codingagen-18";
 
 // The Windows native-import regression below needs a real native extension to trigger the
@@ -24,15 +25,6 @@ async function doneOrder(runner: PyRunner, ids: string[]): Promise<RunnerFrame[]
 			dones.set(frame.id, frame);
 	}
 	return [...dones.values()];
-}
-
-function withDeadline<T>(promise: Promise<T>, ms: number, message: string): Promise<T> {
-	return Promise.race([
-		promise,
-		Bun.sleep(ms).then(() => {
-			throw new Error(message);
-		}),
-	]);
 }
 
 // Auto-backgrounded cells, user Python shortcuts, and kernel-defined tool calls from subagents can all
@@ -166,7 +158,7 @@ describe("Python runner request dispatch", () => {
 
 		// Observe `queued`'s done frame before opening `gate`: the cell must settle while the main thread
 		// is still blocked, without starting or applying its cwd/env to the retained kernel.
-		const queuedFrames = await withDeadline(
+		const queuedFrames = await withTimeout(
 			runner.framesOf("queued"),
 			2_000,
 			"queued cell did not settle while sibling held the main thread",
@@ -213,14 +205,14 @@ describe("Python runner request dispatch", () => {
 		// still stuck. One shared mark would be consumed by the first skip and let the retry run.
 		runner.send({ id: "b", code: "kept = 0" });
 		runner.send({ id: "b", type: "interrupt" });
-		const firstAttempt = await withDeadline(
+		const firstAttempt = await withTimeout(
 			runner.framesOf("b"),
 			2_000,
 			"first queued attempt did not settle while sibling held the main thread",
 		);
 		runner.send({ id: "b", code: "kept = 99" });
 		runner.send({ id: "b", type: "interrupt" });
-		const secondAttempt = await withDeadline(
+		const secondAttempt = await withTimeout(
 			runner.framesOf("b"),
 			2_000,
 			"retried queued attempt did not settle while sibling held the main thread",
@@ -274,7 +266,7 @@ describe("Python runner request dispatch", () => {
 			// Once setup has started on the main thread, cancelling must interrupt it via SIGINT rather than
 			// reporting done from the reader thread while setup stays wedged and applies cwd/env afterwards.
 			runner.interrupt("blocked-setup");
-			const frames = await withDeadline(
+			const frames = await withTimeout(
 				runner.framesOf("blocked-setup"),
 				1_500,
 				"dispatched setup did not unwind on interrupt",
@@ -288,7 +280,7 @@ describe("Python runner request dispatch", () => {
 				`assert ${JSON.stringify(blockedCwd)} not in sys.path`,
 				"assert os.environ.get('PI_SESSION_FILE') == '/tmp/omp-orig-session.jsonl'",
 			].join("\n");
-			const verify = await withDeadline(
+			const verify = await withTimeout(
 				runner.cell("verify", verifyCode),
 				1_500,
 				"kernel stayed wedged after interrupting runtime setup",
@@ -336,7 +328,7 @@ describe("Python runner request dispatch", () => {
 		const setupDones: RunnerFrame[] = [];
 		const settled = new Set<string>();
 		while (!(settled.has("release") && settled.has("after"))) {
-			const frame = await withDeadline(runner.nextFrame(), 2_000, "setup failure settlement stalled");
+			const frame = await withTimeout(runner.nextFrame(), 2_000, "setup failure settlement stalled");
 			if (frame.id === "setup-race" && frame.type === "error") setupErrors.push(frame);
 			if (frame.id === "setup-race" && frame.type === "done") setupDones.push(frame);
 			if (frame.type === "done" && frame.id) settled.add(frame.id);
