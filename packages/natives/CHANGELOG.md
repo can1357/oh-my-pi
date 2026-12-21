@@ -11,6 +11,7 @@
 - Fixed live voice calls hanging on macOS, and ignoring cancel, while the microphone permission prompt is unanswered ([#23685](https://github.com/can1357/oh-my-pi/pull/23685) by [@bnivanov](https://github.com/bnivanov)).
 - Fixed a live voice call hung up while another microphone open was pending starting capture once that open finished.
 - Fixed the macOS agent cursor appearing over your other windows when the agent works in a window behind them ([#23503](https://github.com/can1357/oh-my-pi/pull/23503) by [@will-bogusz](https://github.com/will-bogusz))
+- On macOS, the shell now uses the low byte of external commands' exit codes like Bash, so an exit of 256 counts as success ([#23430](https://github.com/can1357/oh-my-pi/pull/23430) by [@will-bogusz](https://github.com/will-bogusz))
 
 ## [19.8.5] - 2026-12-20
 
