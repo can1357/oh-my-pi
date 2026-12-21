@@ -1577,7 +1577,14 @@ export class Agent {
 	#cancelQueuedMessagePreparation(queue: QueuedMessageQueue, restore = false, scope: "all" | "pending" = "all"): void {
 		if (!restore && scope === "all") {
 			for (const delivery of this.#queuedMessageDeliveries) {
-				if (delivery.queue === queue) delivery.replaced = true;
+				if (delivery.queue !== queue) continue;
+				delivery.replaced = true;
+				// A written request may still be accepted, so its input stays with its run. An unwritten one must not carry
+				// it: the run drops it before the write as it drops input a withdrawal took back.
+				if (delivery.written || !delivery.controller) continue;
+				for (const message of [...delivery.messages.slice(delivery.next), ...delivery.additional]) {
+					this.#withdrawnMessages.set(message, delivery.controller);
+				}
 			}
 		}
 		const claim = this.#queuedMessageClaims[queue];

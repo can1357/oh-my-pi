@@ -1157,6 +1157,84 @@ describe("queued message preparation", () => {
 			toolChoices: [{ type: "tool", name: "resolve" }, undefined],
 		});
 	});
+
+	// Failure mode: the queue is replaced or cleared while the continuation that claimed a follow-up waits before writing
+	// its request, and that request still carries the follow-up: the model answers input the person took back.
+	it.each<{
+		name: string;
+		hold?: "beforeWrite" | "atProvider";
+		edit?: (agent: Agent) => void;
+		sent: string[][];
+		recorded: string[];
+		answer?: string;
+	}>([
+		...(
+			[
+				["replacement", (agent: Agent) => agent.replaceQueues([], [])],
+				["clear", (agent: Agent) => agent.clearFollowUpQueue()],
+			] as const
+		).map(([kind, edit]) => ({
+			name: `a ${kind} before the continuation writes its request withdraws the follow-up`,
+			hold: "beforeWrite" as const,
+			edit,
+			sent: [["first"], ["first", "next"]],
+			recorded: ["first", "next"],
+		})),
+		{
+			name: "a replacement after the continuation wrote its request leaves the follow-up with its run",
+			hold: "atProvider",
+			edit: agent => agent.replaceQueues([], []),
+			sent: [["first"], ["first", "follow-up"], ["first", "follow-up", "next"]],
+			recorded: ["first", "follow-up", "next"],
+			answer: "answer 2",
+		},
+		{
+			name: "with no queue edit the continuation sends the follow-up",
+			sent: [["first"], ["first", "follow-up"], ["first", "follow-up", "next"]],
+			recorded: ["first", "follow-up", "next"],
+			answer: "answer 2",
+		},
+	])("$name", async ({ hold, edit, sent: requests, recorded, answer }) => {
+		const followUp = user("follow-up");
+		const held = gate();
+		const mock = createMockModel({
+			handler: async () => {
+				const call = mock.calls.length;
+				// Queued while the first run streams, so the run's continuation claims it.
+				if (call === 1) agent.followUp(followUp);
+				if (call === 2 && hold === "atProvider") await held.wait();
+				return { content: [`answer ${call}`] };
+			},
+		});
+		const agent = new Agent({ streamFn: mock.stream, initialState: { model: mock.model } });
+		let modelCalls = 0;
+		agent.addBeforeModelCallHook(() => (++modelCalls === 2 && hold === "beforeWrite" ? held.wait() : undefined));
+		const persisted: AgentMessage[] = [];
+		agent.subscribe(event => {
+			if (event.type === "message_end") persisted.push(event.message);
+		});
+
+		const running = agent.prompt("first");
+		if (edit) {
+			await held.entered;
+			edit(agent);
+			held.release();
+		}
+		await running;
+		await agent.prompt("next");
+
+		const reply = agent.state.messages[agent.state.messages.indexOf(followUp) + 1];
+		expect({
+			sent: sent(mock),
+			recorded: userTexts(agent.state.messages),
+			persisted: userTexts(persisted),
+			answer:
+				occurrences(agent, followUp) > 0 && reply?.role === "assistant"
+					? reply.content.flatMap(block => (block.type === "text" ? [block.text] : [])).join("")
+					: undefined,
+			queued: [...agent.peekSteeringQueue(), ...agent.peekFollowUpQueue(), ...agent.peekUndeliveredQueuedMessages()],
+		}).toEqual({ sent: requests, recorded, persisted: recorded, answer, queued: [] });
+	});
 });
 
 describe("queued message gate", () => {
