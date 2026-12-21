@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added `/login prime-inference` API key validation via `/api/v1/user/whoami` (`scope.inference.write`) and optional `X-Prime-Team-ID` request header forwarding from `PRIME_TEAM_ID` ([#23795](https://github.com/can1357/oh-my-pi/pull/23795) by [@aminamos](https://github.com/aminamos)).
+
 ### Fixed
 
 - Fixed SubQ encrypted reasoning traces showing as thinking text or stored twice when a trace is repeated on two reasoning fields (mirrors ahead or behind) or the host streams cumulative snapshots. A reasoning run counts as a trace only when its whole text is one, as in SubQ's own SDK. Long traces now stream in linear time, and only the first trace of a turn is replayed, because SubQ ignores two traces joined in one field; on a turn with both a trace and plain reasoning, the trace wins the reasoning field ([#23704](https://github.com/can1357/oh-my-pi/pull/23704) by [@RONNCC](https://github.com/RONNCC)).

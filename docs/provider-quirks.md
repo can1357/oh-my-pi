@@ -1777,7 +1777,7 @@ Prime Intellect serves hosted models and third-party gateway models through one 
 
 - **Interactive login (`/login prime-inference`)**: Opens `https://app.primeintellect.ai/dashboard/tokens`, prompts for an API key (`packages/ai/src/registry/oauth/prime-inference.ts`), strips an optional `Bearer ` prefix, and validates `data.scope.inference.write === true` against `GET https://api.primeintellect.ai/api/v1/user/whoami`. `/v1/models` answers 200 without a key, so validation uses `whoami` and spends no tokens.
 - **Environment variables**: `PRIME_API_KEY` supplies the bearer token directly. Setting `PRIME_TEAM_ID` attaches `X-Prime-Team-ID` to inference requests (`packages/ai/src/registry/prime-inference.ts`) and model discovery (`packages/catalog/src/wire/prime-inference.ts`) unless a request or model config already sets that header.
-- **Wire compat**: `packages/catalog/src/compat/rules/providers/prime-inference.kdl` sets `max-tokens-field "max_tokens"`, `supports-store #false`, `supports-developer-role #false`, and `supports-strict-mode #false` across the gateway, and enables Anthropic prompt-cache breakpoints on `class "anthropic"`.
+- **Wire compat**: `packages/catalog/src/compat/rules/providers/prime-inference.kdl` sets `max-tokens-field "max_tokens"`, `supports-store #false`, `supports-developer-role #false`, and `supports-strict-mode #false` across the gateway.
 
 ### Catalog model handling
 

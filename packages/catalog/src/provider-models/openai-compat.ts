@@ -64,7 +64,7 @@ import {
 	parseGitHubCopilotApiKey,
 } from "../wire/github-copilot";
 import { normalizeModalBaseUrl } from "../wire/modal";
-import { PRIME_INFERENCE_API_BASE_URL, primeInferenceTeamHeaders } from "../wire/prime-inference";
+import { primeInferenceTeamHeaders } from "../wire/prime-inference";
 import {
 	SINGULARITYAPI_DEV_API_BASE_URL,
 	SINGULARITYAPI_TECH_API_BASE_URL,
@@ -3184,15 +3184,6 @@ export function togetherModelManagerOptions(config?: ProviderConfig): ModelManag
 	return createSimpleOpenAICompletionsOptions("together", "https://api.together.xyz/v1", config);
 }
 
-const PRIME_EFFORT_BY_NAME: Readonly<Record<string, Effort>> = {
-	minimal: Effort.Minimal,
-	low: Effort.Low,
-	medium: Effort.Medium,
-	high: Effort.High,
-	xhigh: Effort.XHigh,
-	max: Effort.Max,
-};
-
 function toNonNegativeNumber(value: unknown, fallback: number): number {
 	const parsed = toNumber(value);
 	return parsed !== undefined && parsed >= 0 ? parsed : fallback;
@@ -3220,19 +3211,15 @@ function primeInferenceAdvertisedReasoning(
 	if (!supportsReasoning) return undefined;
 
 	const requiresEffort = toBoolean(reasoningObj?.mandatory);
-	const rawEfforts = readStringList(reasoningObj?.supported_efforts) ?? [];
+	const rawEfforts = readStringList(reasoningObj?.supported_efforts)?.map(effort => effort.toLowerCase()) ?? [];
 	const acceptsReasoningEffort = params === undefined || params.includes("reasoning_effort");
 	if (acceptsReasoningEffort && rawEfforts.length > 0) {
-		const efforts: Effort[] = [];
-		for (const raw of rawEfforts) {
-			const mapped = PRIME_EFFORT_BY_NAME[raw.toLowerCase()];
-			if (mapped && !efforts.includes(mapped)) efforts.push(mapped);
-		}
-		if (efforts.length > 0) {
-			const acceptsNone = rawEfforts.some(raw => raw.toLowerCase() === "none");
+		const efforts = knownEffortLadder(rawEfforts);
+		if (efforts) {
+			const acceptsNone = rawEfforts.includes("none");
 			const rawDefault =
 				typeof reasoningObj?.default_effort === "string" ? reasoningObj.default_effort.toLowerCase() : undefined;
-			const defaultLevel = rawDefault ? PRIME_EFFORT_BY_NAME[rawDefault] : undefined;
+			const defaultLevel = rawDefault ? EFFORT_BY_WIRE_VALUE[rawDefault] : undefined;
 			return {
 				kind: "ladder",
 				efforts,
@@ -3250,11 +3237,12 @@ function primeInferenceAdvertisedReasoning(
 }
 
 export function primeInferenceModelManagerOptions(config?: ProviderConfig): ModelManagerOptions<"openai-completions"> {
-	const baseUrl = config?.baseUrl ?? PRIME_INFERENCE_API_BASE_URL;
+	const defaultBaseUrl = getDefaultModelDiscoveryBaseUrl("prime-inference")!;
+	const baseUrl = config?.baseUrl ?? defaultBaseUrl;
 	return createOpenAICompatibleModelManagerOptions({
 		api: "openai-completions",
 		providerId: "prime-inference",
-		defaultBaseUrl: PRIME_INFERENCE_API_BASE_URL,
+		defaultBaseUrl,
 		config,
 		headers: () => primeInferenceTeamHeaders(Bun.env),
 		cacheProviderId: resolveModelCacheProviderId("prime-inference", { apiKey: config?.apiKey, baseUrl }),
