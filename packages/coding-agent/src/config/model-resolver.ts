@@ -45,6 +45,7 @@ import {
 import { modelKind } from "@oh-my-pi/pi-catalog/types";
 import { DEFAULT_MODEL_PER_PROVIDER } from "@oh-my-pi/pi-catalog/provider-models";
 import { fuzzyMatch } from "../utils/fuzzy";
+import { compileModelGlob } from "../utils/model-patterns";
 import { logger } from "@oh-my-pi/pi-utils";
 import {
 	AUTO_THINKING,
@@ -133,20 +134,6 @@ export interface ScopedModel {
 	explicitThinkingLevel: boolean;
 }
 
-function matchingGlobModels(pattern: string, availableModels: readonly Model<Api>[]): Model<Api>[] {
-	const lowered = pattern.toLowerCase();
-	// A glob `*` stops at `/`, so `provider/*` alone would miss slashful ids such as
-	// `openrouter/openai/gpt-4o`: it also takes every model of that provider. The glob
-	// still runs, so `openai/*` keeps matching bare ids like OpenRouter's `openai/gpt-4o`.
-	const provider = /^([a-z0-9][a-z0-9._-]*)\/\*$/.exec(lowered)?.[1];
-	const glob = new Bun.Glob(lowered);
-	return availableModels.filter(model => {
-		if (provider !== undefined && model.provider.toLowerCase() === provider) return true;
-		const fullId = `${model.provider}/${model.id}`;
-		return glob.match(fullId.toLowerCase()) || glob.match(model.id.toLowerCase());
-	});
-}
-
 function resolveGlobScopePattern(
 	pattern: string,
 	availableModels: readonly Model<Api>[],
@@ -159,7 +146,7 @@ function resolveGlobScopePattern(
 	if (strictSuffix.level !== undefined) {
 		const thinkingLevel = concreteThinkingLevel(strictSuffix.level);
 		return {
-			models: matchingGlobModels(strictSuffix.base, availableModels),
+			models: availableModels.filter(compileModelGlob(strictSuffix.base)),
 			thinkingLevel,
 			explicitThinkingLevel: thinkingLevel !== undefined,
 		};
@@ -167,20 +154,20 @@ function resolveGlobScopePattern(
 
 	const maxSuffix = splitThinkingSuffix(pattern, -1, MAX_THINKING_SUFFIX_OPTIONS);
 	if (maxSuffix.level !== undefined) {
-		const literalMatches = matchingGlobModels(pattern, availableModels);
+		const literalMatches = availableModels.filter(compileModelGlob(pattern));
 		if (literalMatches.length > 0) {
 			return { models: literalMatches, thinkingLevel: undefined, explicitThinkingLevel: false };
 		}
 		const thinkingLevel = concreteThinkingLevel(maxSuffix.level);
 		return {
-			models: matchingGlobModels(maxSuffix.base, availableModels),
+			models: availableModels.filter(compileModelGlob(maxSuffix.base)),
 			thinkingLevel,
 			explicitThinkingLevel: thinkingLevel !== undefined,
 		};
 	}
 
 	return {
-		models: matchingGlobModels(pattern, availableModels),
+		models: availableModels.filter(compileModelGlob(pattern)),
 		thinkingLevel: undefined,
 		explicitThinkingLevel: false,
 	};
