@@ -229,6 +229,26 @@ describe("createModelMentionSource", () => {
 			"a/glm:high",
 		]);
 	});
+
+	test("the palette's model source omits colliding efforts from modelEffort.supported", () => {
+		const glm = makeModel("a/glm", {
+			reasoning: true,
+			thinking: { mode: "budget", efforts: [Effort.Low, Effort.High, Effort.Max] },
+		});
+		const literalMax = makeModel("a/glm:max");
+		const models = new ModelsMentionSource({
+			source: createModelBrowserSource(Settings.isolated()),
+			registry: {
+				getError: () => undefined,
+				getAvailable: () => [glm, literalMax],
+				getAll: () => [glm, literalMax],
+				retryUnavailableDiscovery: () => undefined,
+			},
+			scopedModels: () => [glm],
+		});
+		const bare = models.querySync(parseMentionQuery("^a/glm")!).items[0];
+		expect(bare?.modelEffort?.supported).toEqual([Effort.Low, Effort.High]);
+	});
 });
 
 describe("ModelBrowser search ranking", () => {

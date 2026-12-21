@@ -31,6 +31,7 @@ import { GithubMentionPart } from "../../src/autocomplete/mentions/sources/forge
 import type { SlashCommand } from "../../src/autocomplete/autocomplete";
 import { createPromptActionAutocompleteProvider } from "../../src/autocomplete/prompt-actions";
 import * as ghCommon from "../../src/tools/gh-common";
+import * as keybindingsModule from "../../src/config/keybindings/keybindings";
 import { KeybindingsManager } from "../../src/config/keybindings/keybindings";
 import type { MeshPeer } from "../../src/irc/mesh-protocol";
 import * as sessionIndex from "../../src/session/session-index";
@@ -741,6 +742,232 @@ describe("mention scope bar in Composer", () => {
 		});
 	});
 
+	it("shows the Thinking bar immediately for ^ model mentions, defaulting to auto and following each model's supported levels", () => {
+		createRoot(() => {
+			const models = staticSource("models", "Models", [
+				fakeItem(
+					"models",
+					"^anthropic/claude-opus-4-6",
+					"Claude Opus 4.6",
+					MATCH_TIER.Exact,
+					opusEffort([Effort.Low, Effort.High, Effort.Max]),
+				),
+				fakeItem("models", "^openai/gpt-5-mini", "GPT-5 Mini", MATCH_TIER.Exact, {
+					modelEffort: {
+						selector: "openai/gpt-5-mini",
+						displayName: "GPT-5 Mini",
+						supported: [Effort.Medium, Effort.High],
+						selected: "auto",
+						provider: "openai",
+					},
+				}),
+				fakeItem("models", "^local/plain", "Plain Model", MATCH_TIER.Exact),
+			]);
+			const ui = mentionComposer([fileSource, models, chatSource]);
+			ui.type("^");
+
+			expect(ui.picker()?.level?.steps).toEqual([
+				{ id: "auto", label: "auto" },
+				{ id: Effort.Low, label: Effort.Low },
+				{ id: Effort.High, label: Effort.High },
+				{ id: Effort.Max, label: Effort.Max },
+			]);
+			expect(ui.picker()?.level?.value).toBe("auto");
+			expect(ui.popup().join("\n")).toContain("Thinking: [auto] low high max  ⇥ · ⇧←/→");
+
+			// Tab cycles forward with wraparound; Shift+Tab cycles backward with wraparound.
+			ui.tab();
+			expect(ui.picker()?.level?.value).toBe(Effort.Low);
+			expect(ui.popup().join("\n")).toContain("Thinking: auto [low] high max");
+			ui.tab();
+			expect(ui.picker()?.level?.value).toBe(Effort.High);
+			ui.tab();
+			expect(ui.picker()?.level?.value).toBe(Effort.Max);
+			ui.tab();
+			expect(ui.picker()?.level?.value).toBe("auto");
+			expect(ui.popup().join("\n")).toContain("Thinking: [auto] low high max");
+			ui.shiftTab();
+			expect(ui.picker()?.level?.value).toBe(Effort.Max);
+			ui.shiftTab();
+			expect(ui.picker()?.level?.value).toBe(Effort.High);
+
+			// Shift+Right/Left still step and keep the bar visible back at auto.
+			ui.press("shift+right");
+			expect(ui.picker()?.level?.value).toBe(Effort.Max);
+			ui.press("shift+left");
+			ui.press("shift+left");
+			ui.press("shift+left");
+			expect(ui.picker()?.level?.value).toBe("auto");
+			expect(ui.popup().join("\n")).toContain("Thinking: [auto] low high max");
+
+			// Switching models updates the available levels and resets the override to auto.
+			ui.tab();
+			expect(ui.picker()?.level?.value).toBe(Effort.Low);
+			ui.press("down");
+			expect(ui.picker()?.level?.steps).toEqual([
+				{ id: "auto", label: "auto" },
+				{ id: Effort.Medium, label: Effort.Medium },
+				{ id: Effort.High, label: Effort.High },
+			]);
+			expect(ui.picker()?.level?.value).toBe("auto");
+			expect(ui.popup().join("\n")).toContain("Thinking: [auto] medium high");
+
+			// Non-thinking models omit the Thinking bar, and Tab still accepts them.
+			ui.press("down");
+			expect(ui.picker()?.level).toBeNull();
+			expect(ui.popup().join("\n")).not.toContain("Thinking:");
+			ui.tab();
+			expect(ui.composer.text()).toBe("^local/plain ");
+
+			// Accepting at auto with Enter inserts the bare model selector; choosing an effort tags it.
+			ui.retype("^");
+			ui.press("enter", "\r");
+			expect(ui.composer.richText()).toEqual([
+				expect.objectContaining({ type: "model", selector: "anthropic/claude-opus-4-6" }),
+				" ",
+			]);
+			ui.retype("^");
+			ui.tab();
+			ui.tab();
+			ui.press("enter", "\r");
+			expect(ui.composer.richText()).toEqual([
+				expect.objectContaining({ type: "model", selector: "anthropic/claude-opus-4-6:high" }),
+				" ",
+			]);
+		});
+	});
+
+	it("keeps the active effort visible when narrow and honors remapped or unbound tab hints", () => {
+		createRoot(() => {
+			const models = staticSource("models", "Models", [
+				fakeItem(
+					"models",
+					"^anthropic/claude-opus-4-6",
+					"Claude Opus 4.6",
+					MATCH_TIER.Exact,
+					opusEffort([Effort.Low, Effort.Medium, Effort.High, Effort.XHigh, Effort.Max]),
+				),
+			]);
+			const ui = mentionComposer([fileSource, models, chatSource]);
+			ui.type("^");
+			// Shift+Left clamps at auto; Shift+Right clamps at max.
+			ui.press("shift+left");
+			expect(ui.picker()?.level?.value).toBe("auto");
+			ui.shiftTab();
+			expect(ui.picker()?.level?.value).toBe(Effort.Max);
+			ui.press("shift+right");
+			expect(ui.picker()?.level?.value).toBe(Effort.Max);
+			// Single-item navigation stays on the same row and keeps its override.
+			ui.press("down");
+			expect(ui.picker()?.level?.value).toBe(Effort.Max);
+			// Narrow terminals keep the active bracketed step and 2-space indent instead of clipping it away.
+			const narrow = ui.popup(24).join("\n");
+			expect(narrow).toContain("  Thinking: … [max]");
+			expect(narrow).not.toContain("⇧←/→");
+
+			// Terminal level hint follows tui.input.tab when remapped or unbound.
+			const spy = spyOn(keybindingsModule, "getKeybindings");
+			try {
+				spy.mockReturnValue(KeybindingsManager.inMemory({ "tui.input.tab": "ctrl+t" }));
+				ui.retype("^");
+				expect(ui.popup().join("\n")).toContain("⌃T · ⇧←/→");
+				spy.mockReturnValue(KeybindingsManager.inMemory({ "tui.input.tab": [] }));
+				ui.retype("^");
+				const unboundFooter = ui.popup().at(-1) ?? "";
+				expect(unboundFooter).toContain("Thinking: [auto]");
+				expect(unboundFooter).not.toContain("⇥");
+				expect(unboundFooter).toContain("⇧←/→");
+			} finally {
+				spy.mockRestore();
+			}
+		});
+	});
+
+	it("drops stale overrides on async refresh, isolates cross-row activation, and keeps preview aligned with insertion", async () => {
+		await createRoot(async () => {
+			let efforts: Effort[] = [Effort.Low, Effort.High, Effort.Max];
+			const refresh = Promise.withResolvers<MentionSourceResult | null>();
+			const dynamicModels: MentionSource = {
+				id: "models",
+				label: "Models",
+				querySync: query =>
+					res("models", [
+						fakeItem("models", "^anthropic/claude-opus-4-6", "Claude Opus 4.6", MATCH_TIER.Exact, {
+							...opusEffort(efforts),
+							...(query.modelSuffix
+								? {
+										insertText: "^anthropic/claude-opus-4-6:high:fast",
+										value: "anthropic/claude-opus-4-6:high:fast",
+										modelEffort: {
+											selector: "anthropic/claude-opus-4-6",
+											displayName: "Claude Opus 4.6",
+											supported: efforts,
+											selected: Effort.High,
+											provider: "anthropic",
+											speed: "fast" as const,
+										},
+									}
+								: {}),
+						}),
+						fakeItem("models", "^openai/gpt-5-mini", "GPT-5 Mini", MATCH_TIER.Exact, {
+							modelEffort: {
+								selector: "openai/gpt-5-mini",
+								displayName: "GPT-5 Mini",
+								supported: [Effort.Medium, Effort.High],
+								selected: "auto",
+								provider: "openai",
+							},
+						}),
+					]),
+				queryAsync: () => refresh.promise,
+			};
+			const ui = mentionComposer([fileSource, dynamicModels, chatSource]);
+			ui.type("^");
+			ui.shiftTab(); // Max on row 0
+			expect(ui.picker()?.level?.value).toBe(Effort.Max);
+
+			// Invalid native level action is ignored; valid action updates override.
+			bubbleEvent([findPicker(ui.composer.node)!], {
+				type: "action",
+				key: "",
+				act: "level",
+				value: Effort.Medium,
+				mods: [],
+			});
+			expect(ui.picker()?.level?.value).toBe(Effort.Max);
+
+			// Async refresh shrinks supported efforts for the same row value and drops the stale Max override.
+			efforts = [Effort.Low, Effort.High];
+			refresh.resolve(dynamicModels.querySync(parseMentionQuery("^")!));
+			for (let i = 0; i < 100 && ui.picker()?.level?.steps.length === 4; i++) await Promise.resolve();
+			expect(ui.picker()?.level?.steps.map(step => step.id)).toEqual(["auto", Effort.Low, Effort.High]);
+			expect(ui.picker()?.level?.value).toBe("auto");
+
+			// Direct native activation of another row must not inherit the highlighted row's override.
+			ui.tab(); // Low on row 0
+			expect(ui.picker()?.level?.value).toBe(Effort.Low);
+			bubbleEvent([findPicker(ui.composer.node)!], {
+				type: "activate",
+				key: "",
+				item: "models:^openai/gpt-5-mini",
+			});
+			expect(ui.composer.text()).toBe("^openai/gpt-5-mini ");
+
+			// Native completion preview follows the overridden selector and auto preserves :fast.
+			setNativeRenderingForTest(true);
+			ui.retype("^anthropic/claude-opus-4-6:h");
+			expect(ui.picker()?.completion).toBe("igh:fast");
+			ui.tab(); // High -> Auto
+			expect(ui.picker()?.level?.value).toBe("auto");
+			expect(ui.picker()?.completion).toBeUndefined();
+			ui.press("enter", "\r");
+			expect(ui.composer.richText()).toEqual([
+				expect.objectContaining({ type: "model", selector: "anthropic/claude-opus-4-6:fast" }),
+				" ",
+			]);
+		});
+	});
+
 	it("completes a /model or /switch argument from the model palette with the bare selector", () => {
 		createRoot(() => {
 			const ui = mentionComposer(undefined, [
@@ -757,7 +984,9 @@ describe("mention scope bar in Composer", () => {
 			expect(ui.composer.text()).toBe("/switch anthropic/claude-opus-4-6:high ");
 			ui.retype("/model ^c");
 			ui.tab();
-			expect(ui.composer.text()).toBe("/model anthropic/claude-opus-4-6 ");
+			expect(ui.picker()?.level?.value).toBe(Effort.Low);
+			ui.press("enter", "\r");
+			expect(ui.composer.text()).toBe("/model anthropic/claude-opus-4-6:low ");
 		});
 	});
 
@@ -845,10 +1074,10 @@ describe("mention scope bar in Composer", () => {
 			ui.type("c");
 			expect(bar()).toMatchObject({ scope: "models", query: "c", placeholder: "Models" });
 
-			// `^` only reports its category: Tab completes even before anything is typed.
+			// `^` only reports its category: Tab cycles thinking effort and Enter completes even before anything is typed.
 			ui.retype("^");
 			expect(bar()).toEqual({ layout: "rows", search: "bar", scope: "models", query: "", placeholder: "Models" });
-			ui.tab();
+			ui.press("enter", "\r");
 			expect(ui.composer.richText()).toEqual([
 				expect.objectContaining({ type: "model", selector: "anthropic/claude-opus-4-6" }),
 				" ",

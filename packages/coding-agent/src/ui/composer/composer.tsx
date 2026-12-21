@@ -87,11 +87,16 @@ import {
 import { terminalIdentity } from "@oh-my-pi/pi-tui/driver/session";
 import "../styles/composer";
 import { CHIP_BAND_ROWS } from "../styles/composer/chips";
-import type { UnifiedMentionSnapshot } from "../../autocomplete/mentions/engine";
+import { mentionInsertText, type UnifiedMentionSnapshot } from "../../autocomplete/mentions/engine";
 import { mentionTypedPart } from "../../autocomplete/mentions/parse";
 import { mentionScopeToken } from "../../autocomplete/mentions/scopes";
 import { MENTION_STYLES } from "../../autocomplete/mentions/style";
-import type { MentionItem, MentionPaletteView, MentionScopeId } from "../../autocomplete/mentions/types";
+import type {
+	MentionItem,
+	MentionModelEffort,
+	MentionPaletteView,
+	MentionScopeId,
+} from "../../autocomplete/mentions/types";
 import {
 	extractAtFilePrefix,
 	isDirectoryCompletionValue,
@@ -334,6 +339,19 @@ const SPACE_ABSORBERS = /^[-.,;:!?)\]}\n]$/;
 function isMentionItem(item: unknown): item is MentionItem {
 	return (
 		typeof item === "object" && item !== null && "category" in item && "insertText" in item && "pickerItem" in item
+	);
+}
+
+function sameModelEffort(a: MentionModelEffort | undefined, b: MentionModelEffort | undefined): boolean {
+	if (a === b) return true;
+	if (!a || !b) return false;
+	return (
+		a.selector === b.selector &&
+		a.selected === b.selected &&
+		a.speed === b.speed &&
+		a.provider === b.provider &&
+		a.supported.length === b.supported.length &&
+		a.supported.every((step, i) => step === b.supported[i])
 	);
 }
 
@@ -2129,7 +2147,15 @@ export class Composer {
 				: kept >= 0 && (lockFocus || kept === 0)
 					? kept
 					: Math.max(0, kept >= 0 && sameQuery ? kept : 0);
-			const preservedEffort = sameQuery && kept === nextSelected ? open.effortOverride : undefined;
+			const nextEffort = snapshot.items[nextSelected]?.modelEffort;
+			const preservedEffort =
+				sameQuery &&
+				kept === nextSelected &&
+				open.effortOverride !== undefined &&
+				nextEffort !== undefined &&
+				(open.effortOverride === AUTO_THINKING || nextEffort.supported.includes(open.effortOverride))
+					? open.effortOverride
+					: undefined;
 			// Skip redundant reactive updates when the visible palette snapshot is unchanged.
 			if (
 				open?.mention &&
@@ -2140,7 +2166,13 @@ export class Composer {
 				open.mention.scope === snapshot.mention.scope &&
 				open.mention.scopes.every((scope, i) => scope.count === snapshot.mention.scopes[i]?.count) &&
 				open.items.length === snapshot.items.length &&
-				open.items.every((prev, i) => prev.value === snapshot.items[i]?.value)
+				open.items.every((prev, i) => {
+					const next = snapshot.items[i];
+					return (
+						prev.value === next?.value &&
+						sameModelEffort(isMentionItem(prev) ? prev.modelEffort : undefined, next?.modelEffort)
+					);
+				})
 			) {
 				return;
 			}
@@ -2338,9 +2370,10 @@ export class Composer {
 		}
 		const run = enter && name && value !== SKILL_NAMESPACE && this.#cursor() === this.#text().length;
 		const mentionItem = open.mention !== undefined && isMentionItem(item) ? item : undefined;
+		const effortOverride = index === open.selected ? open.effortOverride : undefined;
 		const result =
 			mentionItem && provider.applyMentionCompletion
-				? provider.applyMentionCompletion(lines, line, col, mentionItem, open.prefix, open.effortOverride)
+				? provider.applyMentionCompletion(lines, line, col, mentionItem, open.prefix, effortOverride)
 				: provider.applyCompletion(lines, line, col, item, open.prefix);
 		this.#closeCompletion();
 		const start = Math.max(this.#cursor() - col, open.mentionStart ?? this.#cursor() - open.prefix.length);
@@ -2400,7 +2433,7 @@ export class Composer {
 		const cursor = this.#cursor();
 		const start = open.mentionStart ?? cursor - open.prefix.length;
 		const typed = this.#text().slice(start, Math.max(start, cursor)).toLowerCase();
-		const insert = item.insertText;
+		const insert = mentionInsertText(item, open.effortOverride);
 		return insert.length > typed.length && insert.slice(0, typed.length).toLowerCase() === typed
 			? insert.slice(typed.length)
 			: undefined;
@@ -2667,18 +2700,33 @@ export class Composer {
 		}
 		// A scope that lists nothing has no row to move to or accept: its other keys are the draft's.
 		if (open && open.items.length > 0) {
-			// Shift+Left/Right steps thinking effort on a highlighted model row.
-			if (open.mention && (key.id === "shift+left" || key.id === "shift+right")) {
-				const currentItem = open.items[open.selected];
-				const effort = isMentionItem(currentItem) ? currentItem.modelEffort : undefined;
-				if (effort && effort.supported.length > 0) {
-					const ladder: readonly (Effort | "auto")[] = [AUTO_THINKING, ...effort.supported];
-					const active = open.effortOverride ?? effort.selected;
-					const idx = Math.max(0, ladder.indexOf(active));
-					const delta = key.id === "shift+right" ? 1 : -1;
-					const nextEffort = ladder[Math.max(0, Math.min(ladder.length - 1, idx + delta))]!;
-					this.#completion.set({ ...open, effortOverride: nextEffort, chosen: true });
-					return true;
+			// Shift+Left/Right steps thinking effort on a highlighted model row; Tab/Shift+Tab cycles it on `^`.
+			if (open.mention) {
+				const isCaretModelMention = open.prefix.startsWith("^");
+				const stepDir =
+					key.id === "shift+right"
+						? 1
+						: key.id === "shift+left"
+							? -1
+							: isCaretModelMention && key.id === "shift+tab"
+								? -1
+								: isCaretModelMention && tab
+									? 1
+									: 0;
+				if (stepDir !== 0) {
+					const currentItem = open.items[open.selected];
+					const effort = isMentionItem(currentItem) ? currentItem.modelEffort : undefined;
+					if (effort && effort.supported.length > 0) {
+						const ladder: readonly (Effort | "auto")[] = [AUTO_THINKING, ...effort.supported];
+						const active = open.effortOverride ?? effort.selected;
+						const idx = Math.max(0, ladder.indexOf(active));
+						const wrap = key.id === "shift+tab" || tab;
+						const nextIdx = wrap
+							? (idx + stepDir + ladder.length) % ladder.length
+							: Math.max(0, Math.min(ladder.length - 1, idx + stepDir));
+						this.#completion.set({ ...open, effortOverride: ladder[nextIdx]!, chosen: true });
+						return true;
+					}
 				}
 			}
 			const count = open.items.length;
@@ -2703,7 +2751,8 @@ export class Composer {
 				}
 				return false;
 			}
-			this.#completion.set({ ...open, selected, chosen: true, effortOverride: undefined });
+			const effortOverride = selected === open.selected ? open.effortOverride : undefined;
+			this.#completion.set({ ...open, selected, chosen: true, effortOverride });
 			return true;
 		}
 		if (submit && key.raw !== "\n") {
@@ -3313,23 +3362,28 @@ export class Composer {
 				const mentionItems = open.items as readonly MentionItem[];
 				const selectedItem = mentionItems[open.selected];
 				const activeEffort = open.effortOverride ?? selectedItem?.modelEffort?.selected;
-				// Default model mentions inherit thinking (no `:level` suffix). Show the effort slider
-				// only when the user explicitly typed a `:level` suffix or stepped an override via Shift+←/→.
-				const typedEffortColon = open.prefix.startsWith("^")
-					? open.prefix.slice(1).includes(":")
-					: /^@(?:m|model|models):/i.test(open.prefix)
+				const isCaretModelMention = open.prefix.startsWith("^");
+				// Default `@m:` model mentions inherit thinking (no `:level` suffix) and hide the effort
+				// slider until a `:level` suffix or Shift+←/→ is used. `^` always shows it for thinking models
+				// (defaulting to `auto`) so available levels are visible up front.
+				const typedEffortColon =
+					!isCaretModelMention &&
+					(/^@(?:m|model|models):/i.test(open.prefix)
 						? open.prefix.slice(open.prefix.indexOf(":") + 1).includes(":")
-						: open.prefix.slice(1).includes(":");
-				const hasExplicitEffort =
+						: open.prefix.slice(1).includes(":"));
+				const showLevel =
 					selectedItem?.modelEffort !== undefined &&
-					(typedEffortColon || (activeEffort !== undefined && activeEffort !== AUTO_THINKING));
+					selectedItem.modelEffort.supported.length > 0 &&
+					(isCaretModelMention ||
+						typedEffortColon ||
+						(activeEffort !== undefined && activeEffort !== AUTO_THINKING));
 				const level: TspPickerLevel | null =
-					hasExplicitEffort && selectedItem?.modelEffort
+					showLevel && selectedItem?.modelEffort
 						? {
 								label: "Thinking",
 								detail: selectedItem.modelEffort.provider,
 								steps: [
-									{ id: AUTO_THINKING, label: "default" },
+									{ id: AUTO_THINKING, label: AUTO_THINKING },
 									...selectedItem.modelEffort.supported.map(step => ({ id: step, label: step })),
 								],
 								value: activeEffort ?? AUTO_THINKING,
@@ -3361,7 +3415,12 @@ export class Composer {
 					const tone = item.pickerItem.dot ?? item.pickerItem.tone;
 					glyphs[item.pickerItem.id] = { t: plainLine(item.icon), s: tone ?? MENTION_STYLES[item.category].color };
 				}
-				const mentionTerm: MentionPopupTerm = { maxLines: this.#autocompleteMaxVisible(), glyphs };
+				const tabKey = isCaretModelMention ? actionKey("tui.input.tab") : "";
+				const mentionTerm: MentionPopupTerm = {
+					maxLines: this.#autocompleteMaxVisible(),
+					glyphs,
+					...(isCaretModelMention ? { levelHint: tabKey ? `${tabKey} · ⇧←/→` : "⇧←/→" } : {}),
+				};
 				const scopeLabel = palette.scopes.find(scope => scope.id === palette.scope)?.label;
 				const typed = this.#mentionQuery(open, palette);
 
@@ -3419,8 +3478,13 @@ export class Composer {
 								return;
 							}
 							if (act === "level" && event.value !== undefined) {
-								const nextEffort = event.value as Effort | "auto";
-								this.#completion.set({ ...open, effortOverride: nextEffort, chosen: true });
+								const effort = selectedItem?.modelEffort;
+								const next =
+									effort &&
+									(event.value === AUTO_THINKING
+										? AUTO_THINKING
+										: effort.supported.find(step => step === event.value));
+								if (next) this.#completion.set({ ...open, effortOverride: next, chosen: true });
 								return;
 							}
 							// A click on a scope of the bar enters it; on the active one, leaves it.
