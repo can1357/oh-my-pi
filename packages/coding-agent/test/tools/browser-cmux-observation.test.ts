@@ -12,7 +12,7 @@ import { CmuxTab } from "@oh-my-pi/pi-coding-agent/tools/browser/cmux/cmux-tab";
 import { serializeEvalWithEnvelope, unwrapEvalEnvelope } from "@oh-my-pi/pi-coding-agent/tools/browser/cmux/rpc";
 import { RunOutput } from "@oh-my-pi/pi-coding-agent/tools/browser/run-output";
 import { ToolError } from "@oh-my-pi/pi-coding-agent/tools/tool-errors";
-import { encodeRawPng } from "@oh-my-pi/pi-utils/png-encode";
+import { encodeRawPng } from "@oh-my-pi/pi-coding-agent/utils/png-encode";
 import { TempDir } from "@oh-my-pi/pi-utils";
 
 const SOCKET = "/tmp/cmux.sock";

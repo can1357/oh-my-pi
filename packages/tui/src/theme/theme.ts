@@ -43,7 +43,7 @@ export interface ThemeOptions {
 }
 
 /** TSP tones → the theme color that draws them. */
-export const TONE_COLORS: Readonly<Record<string, string>> = {
+const TONE_COLORS: Readonly<Record<string, string>> = {
 	neutral: "text",
 	accent: "accent",
 	info: "accent",
@@ -111,12 +111,11 @@ export const underline = (text: string): string => withAttribute(UNDERLINE, text
 export const strikethrough = (text: string): string => withAttribute(STRIKE, text);
 export const inverse = (text: string): string => withAttribute(INVERSE, text);
 
-// Inline Kitty cells reset both the foreground (image id) and the underline (placement id).
-const FOREGROUND_RESET = /\x1b\[(?:0|39(?:;59)?)m/g;
+const FOREGROUND_RESET = /\x1b\[(?:0|39)m/g;
 const BACKGROUND_RESET = /\x1b\[(?:0|49)m/g;
 
 /** Color `text` with foreground `sgr`, restoring it after every nested reset; ends with a foreground reset. */
-export function wrapForeground(sgr: string, text: string): string {
+function wrapForeground(sgr: string, text: string): string {
 	const body = text.includes("\x1b[") ? text.replace(FOREGROUND_RESET, `$&${sgr}`) : text;
 	return `${sgr}${body}${FG_DEFAULT}`;
 }

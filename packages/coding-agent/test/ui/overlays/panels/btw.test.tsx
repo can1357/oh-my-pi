@@ -12,7 +12,7 @@ import { BtwNote } from "../../../../src/ui/overlays/panels/btw-note";
 import { BtwPanel, BtwPanelState } from "../../../../src/ui/overlays/panels/btw-panel";
 import { CleansePanel, CleanseRun } from "../../../../src/ui/overlays/panels/cleanse-panel";
 import { OmfgPanel, OmfgPanelState } from "../../../../src/ui/overlays/panels/omfg-panel";
-import { encodeRawPng } from "@oh-my-pi/pi-utils/png-encode";
+import { encodeRawPng } from "../../../../src/utils/png-encode";
 import { type Driver, nodeAtKeypath, panelSuite } from "./harness";
 
 const INJECT_ANSWERS: Record<string, string> = {

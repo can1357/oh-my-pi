@@ -24,7 +24,7 @@ import { type Block, defineRolePainter, EMPTY_BLOCK, type Hit, type PaintContext
 import { styledText } from "@oh-my-pi/pi-tui/term/painters/layout";
 import { truncate, visibleWidth } from "@oh-my-pi/pi-tui/text/width";
 import { formatDuration } from "@oh-my-pi/pi-utils";
-import { spinnerFrame } from "@oh-my-pi/pi-tui/term/painters/spinner";
+import { spinnerIndex } from "@oh-my-pi/pi-tui/term/painters/spinner";
 import { imageLabel, paintImage } from "@oh-my-pi/pi-tui/term/painters/image";
 import { terminalPaddingX } from "../terminal-padding";
 import { tint, tintRow } from "./default";
@@ -94,7 +94,8 @@ function compactGlyph(node: UiNode, props: ToolProps, cx: PaintContext, allocate
 		? props.term?.running === true
 		: (props.term?.spinning ?? (props.term?.running === true && lookFor(node).animated === true));
 	if (!spins || cx.spinnerInterval === 0) return theme.fg("dim", "•");
-	return theme.fg("muted", theme.symbols.spinnerFrames.length ? spinnerFrame(cx, "dots", "muted") : "•");
+	const frames = theme.symbols.spinnerFrames;
+	return theme.fg("muted", frames[spinnerIndex(cx, frames.length)] ?? "•");
 }
 
 function oneLine(text: string): string {

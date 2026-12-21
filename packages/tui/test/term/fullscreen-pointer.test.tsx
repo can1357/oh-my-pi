@@ -2,7 +2,6 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import { type Signal, signal } from "@oh-my-pi/pi-tui";
 import type { MouseEvent } from "@oh-my-pi/pi-tui/driver/contract";
-import { kittyPlaceholderRows } from "@oh-my-pi/pi-tui/driver/images/kitty";
 import { createTestTerminal, type TestTerminal, type TestTerminalOptions } from "@oh-my-pi/pi-tui/testing/terminal";
 import { TranscriptWheel } from "../../src/term/transcript-wheel";
 
@@ -62,19 +61,6 @@ describe("fullscreen transcript pointer", () => {
 		expect(copied).toEqual(["👩‍💻Z\n中é"]);
 		expect(term.backend.copySelection()).toBe(true);
 		expect(copied.at(-1)).toBe("👩‍💻Z\n中é");
-	});
-
-	it("copies text across a moving Kitty spinner without copying its coordinates or losing the row", () => {
-		const frames = kittyPlaceholderRows({ id: 1, placement: 1, columns: 1, rows: 2 });
-		const lines = signal<readonly string[]>([`A${frames[0]}中B`]);
-		mount(lines);
-		mouse("press", 0, 0);
-		lines.set([`A${frames[1]}中B`]);
-		term.render();
-		mouse("drag", 0, 2);
-		expect(term.rows()[0]).toContain(`${frames[1]}\x1b[7m中\x1b[27m`);
-		mouse("release", 0, 2);
-		expect(copied).toEqual(["A 中"]);
 	});
 
 	it("treats repeated clicks on a path as word then row, and a timed-out single click as no selection", () => {
@@ -206,6 +192,16 @@ describe("fullscreen transcript pointer", () => {
 		expect(term.screen()[4]).toStartWith("line 10 ");
 		click(4, 1);
 		expect(term.backend.following).toBe(false);
+	});
+
+	it("keeps scrolling on wheel reports a multiplexer delivers after focus-out, but ignores presses until focus-in", () => {
+		mount(many, { copyOnSelect: () => false });
+		term.backend.dispatch({ type: "focus", focused: false });
+		mouse("press", 0, 0, "wheel-up");
+		expect(term.screen()[0]).toStartWith("line 14 ");
+		mouse("press", 0, 0);
+		mouse("release", 0, 5);
+		expect(term.backend.copySelection()).toBe(false);
 	});
 
 	it("accelerates discrete notches (not sub-5ms bursts or the first event after reversing) and ramps OS-accelerated input", () => {

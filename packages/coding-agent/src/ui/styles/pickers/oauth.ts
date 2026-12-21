@@ -76,7 +76,7 @@ function paintOAuth(node: UiNode, cx: PaintContext): Block {
 		let state = "";
 		switch (term.statuses[id]) {
 			case "checking":
-				state = theme.style("warning", ` ${spinnerFrame(cx, "dots", "warning")} checking`) + source;
+				state = theme.style("warning", ` ${spinnerFrame(cx)} checking`) + source;
 				break;
 			case "invalid":
 				state = theme.style("error", ` ${theme.symbols.symbol("status.error")} invalid`) + source;

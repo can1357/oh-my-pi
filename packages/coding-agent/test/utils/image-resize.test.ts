@@ -6,7 +6,7 @@ import {
 	readRgba,
 	resizeImage,
 } from "@oh-my-pi/pi-coding-agent/utils/image-resize";
-import { encodeRawPng } from "@oh-my-pi/pi-utils/png-encode";
+import { encodeRawPng } from "@oh-my-pi/pi-coding-agent/utils/png-encode";
 
 describe("readImageHeaderDimensions", () => {
 	it.each([

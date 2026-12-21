@@ -60,18 +60,17 @@ export function mcpConnectingBlock(name: string, status: Accessor<string | undef
 	}, 80);
 	timer.unref?.();
 	onCleanup(() => clearInterval(timer));
-	const label = `Connecting to "${sanitizeMcpStatusText(name, TRUNCATE_LENGTHS.SHORT)}"...`;
+	const text = (): string => {
+		const done = status();
+		if (done !== undefined) return done;
+		const frames = currentTheme().symbols.spinnerFrames;
+		const safeName = sanitizeMcpStatusText(name, TRUNCATE_LENGTHS.SHORT);
+		return currentTheme().fg("muted", `${frames[frame() % frames.length] ?? "|"} Connecting to "${safeName}"...`);
+	};
 	return (
 		<col>
 			<spacer />
-			{() => {
-				const done = status();
-				return done === undefined ? (
-					<spinner role="omp.mcp.connecting" label={label} tone="muted" term={{ frame }} />
-				) : (
-					<AnsiText text={done} padX={1} />
-				);
-			}}
+			{() => <AnsiText text={text()} padX={1} />}
 		</col>
 	);
 }

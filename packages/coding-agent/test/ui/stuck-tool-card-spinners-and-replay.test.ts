@@ -9,12 +9,8 @@ import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { EvalTool } from "@oh-my-pi/pi-coding-agent/tools/eval";
 import type { EvalToolDetails } from "@oh-my-pi/pi-coding-agent/tools/details/eval";
 import { createRoot, isUiNode, type JSXNode, jsx, type UiNode } from "@oh-my-pi/pi-tui";
-import { driverImages } from "@oh-my-pi/pi-tui/term/backend";
 import { paintNode, staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
-import { cellGrid } from "@oh-my-pi/pi-tui/testing/cells";
-import { startProcessDriver } from "@oh-my-pi/pi-tui/testing/process-driver";
 import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
-import { createTheme } from "@oh-my-pi/pi-tui/theme/theme";
 import { runExperimentPresenter } from "../../src/ui/tools/autoresearch";
 import { bashPresenter, type BashTerm } from "../../src/ui/tools/bash";
 import { editToolPresenter, type EditTerm } from "../../src/ui/tools/edit";
@@ -101,36 +97,6 @@ describe("PR 3: tool-card spinners, clocks, and historical replay", () => {
 			),
 		).toBe(4200);
 		expect(nowCalls).toBe(0);
-	});
-
-	it("keeps a running write spinner in the inherited foreground even when Ghostty can draw images", async () => {
-		const { driver } = await startProcessDriver({ env: { TERM_PROGRAM: "ghostty" } }, "\x1b[6;34;16t");
-		try {
-			const dark = loadThemeSync("dark").json;
-			const theme = createTheme({
-				...dark,
-				colors: { ...dark.colors, text: "#ff0000" },
-				symbols: { spinnerFrames: ["⠁", "⠂"] },
-			});
-			const env = staticEnvironment(theme, { images: driverImages(driver.images, () => driver.capabilities) });
-			createRoot(dispose => {
-				try {
-					const node = jsx("tool", {
-						role: "omp.tool.write",
-						name: "write",
-						status: "running",
-						term: { path: "file.ts" },
-					});
-					if (!isUiNode(node)) throw new Error("expected node");
-					const cells = cellGrid(paintNode(env, node, 80).rows).flat();
-					expect(cells.find(cell => cell.ch === "⠁")?.fg).toBe("");
-				} finally {
-					dispose();
-				}
-			});
-		} finally {
-			await driver.stop();
-		}
 	});
 
 	it("stops spinners, streaming footers, shimmers, and live clocks across cancelled tool presenters and looks", () => {

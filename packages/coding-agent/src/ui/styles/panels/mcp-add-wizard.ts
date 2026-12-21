@@ -3,10 +3,10 @@
  * holding the step: its title (with the phase count), what it asks or shows,
  * the field or the choices, and its key hint, one blank row between parts.
  */
-import { type Block, defineRolePainter, type PaintContext } from "@oh-my-pi/pi-tui/term/paint";
+import { type Block, defineRolePainter } from "@oh-my-pi/pi-tui/term/paint";
 import { inputLine } from "@oh-my-pi/pi-tui/term/painters/prefs";
-import { spinnerFrame } from "@oh-my-pi/pi-tui/term/painters/spinner";
 import { wrap } from "@oh-my-pi/pi-tui/text/width";
+import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import { hangingWrap } from "../tools/frame";
 import {
 	type AsyncLine,
@@ -16,22 +16,16 @@ import {
 } from "../../overlays/panels/mcp-add-wizard-model";
 import { bindingGlyph, boxRows, keyGlyph, selectNavGlyphs, termOf } from "./common";
 
-function lines(cx: PaintContext, entries: readonly AsyncLine[], width: number, tick: number): string[] {
-	const theme = cx.theme;
+function lines(theme: Theme, entries: readonly AsyncLine[], width: number, frame: string): string[] {
 	return entries.flatMap(entry => {
-		let text = entry.text;
-		if (entry.spinner) {
-			const frame = theme.symbols.spinnerFrames.length ? spinnerFrame(cx, "dots", entry.tone ?? null, tick) : "|";
-			text = `${frame} ${text}`;
-		}
+		const text = entry.spinner ? `${frame} ${entry.text}` : entry.text;
 		if (text === "") return [""];
 		return wrap(entry.tone ? theme.fg(entry.tone, text) : text, width);
 	});
 }
 
 /** The step's parts (heading, intro, content, footer), each a list of rows. */
-function stepParts(model: MCPAddWizardModel, cx: PaintContext, width: number): string[][] {
-	const theme = cx.theme;
+function stepParts(model: MCPAddWizardModel, theme: Theme, width: number): string[][] {
 	const view = model.view;
 	const heading = (title: string, tone: string) => [
 		`${theme.fg(tone, title)}${theme.fg("dim", `  ${view.phase + 1}/${PHASES.length}`)}`,
@@ -53,7 +47,7 @@ function stepParts(model: MCPAddWizardModel, cx: PaintContext, width: number): s
 			return [heading(view.title, "accent"), field];
 		}
 		case "choice": {
-			const intro = view.intro ? lines(cx, view.intro, width, 0) : wrap(view.lead, width);
+			const intro = view.intro ? lines(theme, view.intro, width, "") : wrap(view.lead, width);
 			const list = view.choices.flatMap((choice, index) => {
 				const label = choice.tag ? `${choice.label} (${choice.tag})` : choice.label;
 				if (index === model.selected)
@@ -97,7 +91,9 @@ function stepParts(model: MCPAddWizardModel, cx: PaintContext, width: number): s
 			];
 		}
 		case "async": {
-			const parts = [heading(view.title, view.tone), lines(cx, view.lines, width, Math.max(0, model.ticks - 1))];
+			const frames = theme.symbols.spinnerFrames;
+			const frame = frames.length > 0 ? frames[Math.max(0, model.ticks - 1) % frames.length]! : "|";
+			const parts = [heading(view.title, view.tone), lines(theme, view.lines, width, frame)];
 			if (view.footer === "go back")
 				parts.push(
 					wrap(theme.fg("muted", `[Press ${bindingGlyph("tui.select.cancel", "escape")} to go back]`), width),
@@ -117,7 +113,7 @@ defineRolePainter("col", "omp.mcpAddWizard", (node, cx): Block => {
 	model.rev();
 	const inner = Math.max(1, cx.width - 4);
 	const content: string[] = [""];
-	stepParts(model, cx, inner)
+	stepParts(model, cx.theme, inner)
 		.filter(part => part.length > 0)
 		.forEach((part, index) => {
 			if (index > 0) content.push("");

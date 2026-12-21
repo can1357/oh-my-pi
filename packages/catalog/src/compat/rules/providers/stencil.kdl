@@ -28,6 +28,16 @@ provider "stencil" {
 	// Cloud serves the delta tunnel at `GET /v1/tunnel` for Messages, Responses
 	// and Chat Completions; `providers.deltaTunnel` (on by default) decides whether omp uses it.
 	supports-delta-tunnel #true
+	// Cloud forwards each wire to hosts whose strictest image cap is 90 (Claude
+	// on Bedrock, the OpenRouter fallbacks); without a budget the 5-image floor
+	// evicted an early image on every new screenshot and rewrote the cached
+	// prompt from it. Cloud caps request bodies on /v1/{messages,responses,
+	// chat/completions} and the tunnel at 64 MiB; the image budget keeps an
+	// 8 MiB reserve under it, as DeepSeek's rule does.
+	catalog-endpoint-budgets #true
+	image-count-budget 90
+	inline-image-byte-budget 58720256
+	request-body-byte-limit 67108864
 
 	// Public fallback for cold starts; costs mirror Cloud's primary-route list
 	// prices. Live /v1/models replaces the chat roster.
@@ -167,6 +177,14 @@ provider "stencil" {
 			limits context=32000 max-tokens=28800
 			supports-tools #false
 		}
+	}
+
+	// GPT reasoning summaries come back sparse under `"auto"` (GPT-6.3 Astra at
+	// max effort: 242 chars over 8.8k reasoning tokens, and often none across a
+	// whole turn's reasoning items); `"detailed"` asks for the fuller summary
+	// (529 chars over 12.8k). Cloud forwards `reasoning.summary` unchanged.
+	on-api "openai-responses" {
+		reasoning-summary-default "detailed"
 	}
 
 	// SGLang serves Glimmer on Chat Completions. The template accepts exactly

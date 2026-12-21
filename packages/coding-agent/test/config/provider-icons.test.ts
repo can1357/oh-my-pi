@@ -13,7 +13,7 @@ import {
 	writeProviderIconValue,
 } from "@oh-my-pi/pi-coding-agent/config/provider-icons";
 import { readRgba } from "@oh-my-pi/pi-coding-agent/utils/image-resize";
-import { encodeRawPng } from "@oh-my-pi/pi-utils/png-encode";
+import { encodeRawPng } from "@oh-my-pi/pi-coding-agent/utils/png-encode";
 import { removeSyncWithRetries } from "@oh-my-pi/pi-utils";
 
 /** RGBA at (`x`, `y`) of a decoded PNG. */

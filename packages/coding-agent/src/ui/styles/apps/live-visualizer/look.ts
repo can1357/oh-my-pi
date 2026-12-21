@@ -1,7 +1,6 @@
 /** `omp.app.live`: the call panel, a box around a two-row energy spectrum and the transcript, status and hints on its bottom edge. */
 import type { UiNode } from "@oh-my-pi/pi-tui";
 import { type Block, defineRolePainter } from "@oh-my-pi/pi-tui/term/paint";
-import { spinnerFrame } from "@oh-my-pi/pi-tui/term/painters/spinner";
 import { padTo, truncate, truncateStart, visibleWidth } from "@oh-my-pi/pi-tui/text/width";
 import type { TspTextProps } from "@oh-my-pi/pi-wire";
 import type { LiveCardTerm } from "../../../apps/live-visualizer/live-visualizer";
@@ -59,10 +58,8 @@ defineRolePainter("card", "omp.app.live", (node, cx): Block => {
 				: `${border(box.vertical)}${row}${right ? border(box.vertical) : ""}`,
 		);
 	}
-	const icon =
-		phase === "working" && theme.symbols.spinnerFrames.length
-			? spinnerFrame(cx, "dots", PHASE_COLORS[phase], frame)
-			: PHASE_ICONS[phase];
+	const frames = theme.symbols.spinnerFrames;
+	const icon = phase === "working" && frames.length > 0 ? frames[frame % frames.length] : PHASE_ICONS[phase];
 	const status = `${icon} ${phase}`;
 	const edge = width - 2;
 	const basic = ` ${status} · ${keyLabel(theme, "space")} mute · ${keyLabel(theme, "escape")} end `;

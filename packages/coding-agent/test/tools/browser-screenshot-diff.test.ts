@@ -1,6 +1,6 @@
 import { expect, it } from "bun:test";
 import { createPngDiff, decodePng, ScreenshotHistory } from "@oh-my-pi/pi-coding-agent/tools/browser/screenshot";
-import { encodeRawPng } from "@oh-my-pi/pi-utils/png-encode";
+import { encodeRawPng } from "@oh-my-pi/pi-coding-agent/utils/png-encode";
 
 it("highlights beyond-tolerance differences including alpha across the full union canvas", async () => {
 	const before = encodeRawPng(Uint8Array.of(10, 20, 30, 255, 9, 9, 9, 0), 2, 1, 4);

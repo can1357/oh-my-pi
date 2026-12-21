@@ -3,7 +3,7 @@ import { describe, expect, test } from "bun:test";
 import { createRoot, createSurface, isUiNode, type JSXNode, settle, signal, type UiNode } from "@oh-my-pi/pi-tui";
 import type { TerminalCapabilities } from "@oh-my-pi/pi-tui/driver/contract";
 import { RESERVED_ROW } from "@oh-my-pi/pi-tui/driver/images/anchor";
-import { KITTY_PLACEHOLDER, kittyPlacementRows, kittyTransmit } from "@oh-my-pi/pi-tui/driver/images/kitty";
+import { kittyPlacementRows, kittyTransmit } from "@oh-my-pi/pi-tui/driver/images/kitty";
 import { TerminalImages, type TerminalImagesOptions } from "@oh-my-pi/pi-tui/driver/images/store";
 import { registerBlob } from "@oh-my-pi/pi-tui/native/blobs";
 import { driverImages, TermBackend } from "@oh-my-pi/pi-tui/term/backend";
@@ -12,7 +12,6 @@ import "@oh-my-pi/pi-tui/term/painters/index";
 import { startProcessDriver } from "@oh-my-pi/pi-tui/testing/process-driver";
 import { stripEscapes } from "@oh-my-pi/pi-tui/text/ansi";
 import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
-import { createTheme } from "@oh-my-pi/pi-tui/theme/theme";
 
 import { PNG_1PX, terminalCapabilities } from "../helpers/Utui1";
 
@@ -43,73 +42,6 @@ function one(jsx: JSXNode): UiNode {
 function paint(env: PaintEnvironment, node: UiNode, width: number, height?: number): readonly string[] {
 	return paintNode(env, node, width, height).rows;
 }
-
-describe("Braille spinner cells", () => {
-	test("a running tool and a spinner share one animation without shifting the label or losing its color", () => {
-		const { seam, images } = store({}, { centerBraille: true, placeholders: () => true });
-		const custom = createTheme({ ...theme.json, symbols: { spinnerFrames: ["⠁", "⠂"] } });
-		const env = staticEnvironment(custom, { images: seam });
-		createRoot(dispose => {
-			try {
-				const spinner = one(<spinner />);
-				const tool = one(<tool name="read" title="Read" status="running" frame="inline" />);
-				const glyph = () => paint(env, spinner, 1)[0]!;
-				const first = glyph();
-				expect(first).toContain(KITTY_PLACEHOLDER);
-				const row = paint(env, tool, 6)[0]!;
-				expect(stripEscapes(row)).toBe(`${stripEscapes(first)} Read`);
-				expect(row).toContain(custom.fg("accent", "Read"));
-				expect(images.takeSequences("main", [first, row]).uploads.match(/\x1b_Ga=t,/g)).toHaveLength(1);
-				env.setNow(80);
-				expect(glyph()).not.toBe(first);
-				expect(stripEscapes(paint(env, tool, 6)[0]!)).toBe(`${stripEscapes(glyph())} Read`);
-				expect(images.takeSequences("main", [glyph()]).uploads).toBe("");
-			} finally {
-				dispose();
-			}
-		});
-	});
-
-	test.each(["", 4] as const)("leaves terminal-controlled accent %j as text even in truecolor", accent => {
-		const { seam, images } = store({}, { centerBraille: true, placeholders: () => true });
-		const custom = createTheme({
-			...theme.json,
-			colors: { ...theme.json.colors, accent },
-			symbols: { spinnerFrames: ["⠁", "⠂"] },
-		});
-		const env = staticEnvironment(custom, { images: seam });
-		createRoot(dispose => {
-			try {
-				const rows = paint(env, one(<spinner />), 1);
-				expect(rows).toEqual([custom.fg("accent", "⠁")]);
-				expect(images.takeSequences("main", rows)).toEqual({ uploads: "", commands: "" });
-			} finally {
-				dispose();
-			}
-		});
-	});
-
-	test("already centered, mixed and multi-cell cycles stay selectable text for every frame", () => {
-		const { seam, images } = store({}, { centerBraille: true, placeholders: () => true });
-		createRoot(dispose => {
-			try {
-				const spinner = one(<spinner />);
-				for (const frames of [["⠁", "⢀"], ["⠂", "⠄"], ["⠁", "-"], ["⠁", "⠂⠂"], ["⠀"]]) {
-					const custom = createTheme({ ...theme.json, symbols: { spinnerFrames: frames } });
-					const env = staticEnvironment(custom, { images: seam });
-					for (const [index, frame] of frames.entries()) {
-						env.setNow(80 * index);
-						const rows = paint(env, spinner, 10);
-						expect(rows).toEqual([custom.fg("accent", frame)]);
-						expect(images.takeSequences("main", rows)).toEqual({ uploads: "", commands: "" });
-					}
-				}
-			} finally {
-				dispose();
-			}
-		});
-	});
-});
 
 describe("image painter", () => {
 	test("without terminal images: the muted alt, cut to the width", () => {

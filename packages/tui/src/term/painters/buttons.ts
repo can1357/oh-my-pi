@@ -23,7 +23,7 @@ definePainter("buttons", (node, cx): Block => {
 	node.children().forEach((child, index) => {
 		const text =
 			child.kind === "button"
-				? buttonLabel(cx, child.props() as TspButtonProps, index === focusIndex)
+				? buttonLabel(cx.theme, child.props() as TspButtonProps, index === focusIndex)
 				: (cx.paint(child, Math.max(1, cx.width - visibleWidth(row))).rows[0] ?? "");
 		if (text === "") return;
 		if (row !== "") row += gap;

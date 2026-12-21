@@ -7,12 +7,11 @@
 import type { UiNode } from "@oh-my-pi/pi-tui";
 import { type Block, defineRolePainter, type PaintContext } from "@oh-my-pi/pi-tui/term/paint";
 import { formatDuration } from "@oh-my-pi/pi-tui/term/painters/elapsed";
-import { spinnerFrame } from "@oh-my-pi/pi-tui/term/painters/spinner";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import { replaceTabs, wrap } from "@oh-my-pi/pi-tui/text/width";
 import type { TspAgentProps, TspMeterProps, TspSpan, TspSpinnerProps, TspTextProps } from "@oh-my-pi/pi-wire";
 import { paintSheet } from "./btw";
-import { plainText, propsOf, roleOf } from "./common";
+import { activityFrame, plainText, propsOf, roleOf } from "./common";
 
 /** Cells of the repair bar. */
 const BAR_CELLS = 16;
@@ -46,13 +45,12 @@ function elapsedText(node: UiNode | undefined): string {
 
 defineRolePainter("col", "omp.cleanse.live", (node, cx): Block => {
 	const theme = cx.theme;
-	let warningFrame: string | undefined;
-	const warning = () => (warningFrame ??= theme.fg("warning", spinnerFrame(cx, "activity", "warning")));
+	const frame = activityFrame(cx);
 	const dim = (text: string) => theme.fg("dim", text);
 	const rows: string[] = [];
 	for (const child of node.children()) {
 		if (child.kind === "spinner") {
-			rows.push(`${warning()} ${replaceTabs(plainText(propsOf<TspSpinnerProps>(child).label))}`);
+			rows.push(`${theme.fg("warning", frame)} ${replaceTabs(plainText(propsOf<TspSpinnerProps>(child).label))}`);
 			continue;
 		}
 		if (roleOf(child) === "omp.cleanse.head") {
@@ -69,7 +67,7 @@ defineRolePainter("col", "omp.cleanse.live", (node, cx): Block => {
 				elapsedText(rest.find(p => p.kind === "elapsed")),
 			];
 			const bar = `[${theme.fg("accent", "█".repeat(filled))}${dim("░".repeat(BAR_CELLS - filled))}]`;
-			rows.push(`${theme.fg("accent", spinnerFrame(cx, "activity"))} Repairing ${bar} ${parts.join(dim(" · "))}`);
+			rows.push(`${theme.fg("accent", frame)} Repairing ${bar} ${parts.join(dim(" · "))}`);
 			continue;
 		}
 		if (roleOf(child) === "omp.cleanse.lanes") {
@@ -78,7 +76,7 @@ defineRolePainter("col", "omp.cleanse.live", (node, cx): Block => {
 				const task = plainText(props.task);
 				const age = formatDuration(props.stats?.age ?? 0, "short");
 				rows.push(
-					`${warning()} ${theme.style("strong", props.name)} ${task} ${dim("·")} ${dim("starting")} ${dim(`· ${age}`)}`,
+					`${theme.fg("warning", frame)} ${theme.style("strong", props.name)} ${task} ${dim("·")} ${dim("starting")} ${dim(`· ${age}`)}`,
 				);
 			}
 			continue;
@@ -86,7 +84,7 @@ defineRolePainter("col", "omp.cleanse.live", (node, cx): Block => {
 		// A running checker: its spinner label and elapsed time.
 		const [spinner, elapsed] = child.children();
 		const label = spinner ? replaceTabs(plainText(propsOf<TspSpinnerProps>(spinner).label)) : "";
-		rows.push(`${warning()} ${label} ${dim(`· ${elapsedText(elapsed)}`)}`);
+		rows.push(`${theme.fg("warning", frame)} ${label} ${dim(`· ${elapsedText(elapsed)}`)}`);
 	}
 	return { rows: rows.flatMap(row => wrap(row, cx.width)) };
 });

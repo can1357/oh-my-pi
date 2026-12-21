@@ -13,7 +13,7 @@
  *   and the key-hint rule.
  */
 import { type Block, defineRolePainter, type PaintContext } from "@oh-my-pi/pi-tui/term/paint";
-import { spinnerFrame } from "@oh-my-pi/pi-tui/term/painters/spinner";
+import { spinnerIndex } from "@oh-my-pi/pi-tui/term/painters/spinner";
 import { padTo, replaceTabs, truncate, visibleWidth, wrap } from "@oh-my-pi/pi-tui/text/width";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import { PLAIN_THEME } from "@oh-my-pi/pi-tui/theme/plain";
@@ -324,7 +324,8 @@ defineRolePainter("col", "omp.app.autoresearch", (node, cx): Block => {
 	const body = dashboardLines(runtime, width, theme, 0);
 	const running = runtime.runningExperiment;
 	if (running) {
-		const spinner = theme.symbols.spinnerFrames.length ? spinnerFrame(cx, "dots", "warning") : "*";
+		const frames = theme.symbols.spinnerFrames;
+		const spinner = frames.length > 0 ? frames[spinnerIndex(cx, frames.length)] : "*";
 		body.push(
 			truncate(
 				theme.fg(

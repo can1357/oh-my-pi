@@ -14,11 +14,10 @@
 import type { UiNode } from "@oh-my-pi/pi-tui";
 import { type Block, defineRolePainter, EMPTY_BLOCK, type PaintContext } from "@oh-my-pi/pi-tui/term/paint";
 import { stack } from "@oh-my-pi/pi-tui/term/painters/layout";
-import { spinnerFrame } from "@oh-my-pi/pi-tui/term/painters/spinner";
+import { spinnerIndex } from "@oh-my-pi/pi-tui/term/painters/spinner";
 import { statusRow } from "@oh-my-pi/pi-tui/term/painters/status";
 import { truncate, truncateStart, visibleWidth } from "@oh-my-pi/pi-tui/text/width";
 import { FG_DEFAULT, fgSgr } from "@oh-my-pi/pi-tui/theme/color";
-import { wrapForeground } from "@oh-my-pi/pi-tui/theme/theme";
 
 /** `from` → `to` at `t` (0…1), as `rrggbb`. */
 function blendHex(from: string, to: string, t: number): string {
@@ -34,7 +33,7 @@ import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import { sanitizeInlineStatusText } from "../../../modes/view-model/chrome/shared";
 import { sessionAccentHex } from "../../status/accent";
 import { BRAND_FADE_MS } from "../../status/facts";
-import type { BrandPiece, IconPiece, LookPiece, SegLook } from "../../status/look";
+import type { IconPiece, LookPiece, SegLook } from "../../status/look";
 import type { StatusLineSeparatorStyle } from "../../../config/status-line-schema";
 import type { StatusBarLook, StatusHookLook, StatusPanelLook } from "../../status/status-line";
 
@@ -83,9 +82,9 @@ class LookPainter {
 
 	style(tokens: string | undefined, text: string): string {
 		if (!tokens || !text) return text;
-		if (tokens.startsWith("#")) return wrapForeground(fgSgr(tokens, this.#theme.depth), text);
+		if (tokens.startsWith("#")) return `${fgSgr(tokens, this.#theme.depth)}${text}${FG_DEFAULT}`;
 		if (!tokens.includes("sessionAccent")) return this.#theme.style(tokens, text);
-		if (this.#accent) return wrapForeground(this.#accent, text);
+		if (this.#accent) return `${this.#accent}${text}${FG_DEFAULT}`;
 		return this.#theme.style(tokens.replace("sessionAccent", "accent"), text);
 	}
 
@@ -117,7 +116,12 @@ class LookPainter {
 			return space === "after" ? `${icon} ` : ` ${icon}`;
 		}
 		if ("statuses" in piece) return this.statuses(piece.statuses, piece.s);
-		return this.brand(piece);
+		return this.brand(
+			piece.brand,
+			this.#brandStyle(piece.s, piece.fadeFrom, piece.fadeAt),
+			piece.awaiting,
+			piece.profile,
+		);
 	}
 
 	statuses(statuses: readonly string[], tokens: string): string {
@@ -131,12 +135,16 @@ class LookPainter {
 		return out ? `${fg}${out}${FG_DEFAULT}` : "";
 	}
 
-	brand({ brand: since, s, fadeFrom, fadeAt, awaiting, profile }: BrandPiece): string {
-		const tokens = this.#brandStyle(s, fadeFrom, fadeAt);
+	brand(since: number | null, tokens: string, awaiting: boolean | undefined, profile: string | undefined): string {
 		const tag = (glyph: string) => (profile ? (glyph ? `${glyph}-${profile}` : profile) : glyph);
 		if (since === null) return this.style(tokens, tag(this.#theme.symbols.icon("omp")));
 		const cx = this.#cx;
 		const now = cx.now();
+		let glyph = this.#theme.symbols.symbol("cmd.question") || "?";
+		if (!awaiting) {
+			const frames = this.#theme.symbols.activityFrames;
+			glyph = frames[spinnerIndex(cx, frames.length)] ?? "";
+		}
 		const seconds = Math.max(0, Math.floor((now - since) / 1000));
 		const timer =
 			seconds < 60
@@ -144,10 +152,7 @@ class LookPainter {
 				: seconds < 3600
 					? `${Math.floor(seconds / 60)}m`
 					: `${Math.min(99, Math.floor(seconds / 3600))}h`;
-		if (awaiting) return this.style(tokens, `${tag(this.#theme.symbols.symbol("cmd.question") || "?")} ${timer}`);
-		// Fade the text, but tint the sprite once with the destination color, not once per fade step.
-		const color = s.includes("sessionAccent") ? (this.#accentHex ?? "accent") : s;
-		return this.style(tokens, `${tag(spinnerFrame(cx, "activity", color))} ${timer}`);
+		return this.style(tokens, `${tag(glyph)} ${timer}`);
 	}
 
 	/** The look at `width` cells, cut from the end it names. */

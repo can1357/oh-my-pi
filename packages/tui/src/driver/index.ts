@@ -194,7 +194,6 @@ export function createTerminalDriver(
 	const images = new TerminalImages({
 		capabilities,
 		placeholders: () => kittyPlaceholdersSupported(terminal.identity.id, env),
-		centerBraille: terminal.identity.id === "ghostty" && !multiplexed(),
 		budget: options.imageBudget,
 		kittyReady,
 		kittyFiles,

@@ -16,22 +16,15 @@ export interface TranscriptLine {
 	readonly cells: readonly TranscriptCell[];
 }
 
-// Each Kitty cell carries its image coordinates as combining marks. A space preserves the
-// column and keeps selection anchors stable when a spinner advances to a different frame.
-const KITTY_CELL = new RegExp(`${KITTY_PLACEHOLDER}\\p{M}*`, "gu");
-
-/** Graphics-only rows have no selectable text. Keep labels alongside inline images. */
-function unsizedText(row: string): string {
-	if (holdsImage(row)) return "";
-	const text = stripEscapes(row);
-	if (!text.includes(KITTY_PLACEHOLDER)) return text;
-	const plain = text.replace(KITTY_CELL, " ");
-	return plain.trim() ? plain : "";
+/** Graphics contain no selectable text. OSC 66, unlike other graphics, carries visible glyphs. */
+export function isTranscriptImage(row: string): boolean {
+	return row.includes(KITTY_PLACEHOLDER) || (holdsImage(row) && !row.includes("\x1b]66;"));
 }
 
 /** Visible text only: most search indexing and multi-line copies never need a cell map. */
 export function plainTranscriptText(row: string): string {
-	return row.includes("\x1b]66;") ? transcriptLine(row).text : unsizedText(row);
+	if (isTranscriptImage(row)) return "";
+	return row.includes("\x1b]66;") ? transcriptLine(row).text : stripEscapes(row);
 }
 
 /** Payload of an OSC 66 group; the whole group has one declared cell span. */
@@ -52,11 +45,12 @@ export function transcriptLine(row: string): TranscriptLine {
 			col += piece.width;
 		}
 	};
-	if (!row.includes("\x1b]66;")) append(unsizedText(row));
+	if (isTranscriptImage(row)) return { text, cells };
+	if (!row.includes("\x1b]66;")) append(stripEscapes(row));
 	else {
 		let run = "";
 		for (const token of tokens(row)) {
-			if (!token.escape) run += token.text.replace(KITTY_CELL, " ");
+			if (!token.escape) run += token.text;
 			else if (token.text.startsWith("\x1b]66;")) {
 				append(run);
 				run = "";
@@ -88,12 +82,6 @@ export function styleTranscriptCells(row: string, start: number, end: number, st
 			out += token.text;
 			const params = sgrParams(token.text);
 			if (params !== undefined) sgr.apply(params);
-			continue;
-		}
-		// kittyPlaceholderRows encloses each grid run in its own SGRs. Never invert its image id.
-		if (token.text.startsWith(KITTY_PLACEHOLDER)) {
-			offset += visibleWidth(token.text);
-			out += token.text;
 			continue;
 		}
 		const length = sized ? sizedPayload(token.text).length : token.text.length;

@@ -7,7 +7,7 @@
 import type { UiNode } from "@oh-my-pi/pi-tui";
 import type { PaintContext } from "@oh-my-pi/pi-tui/term/paint";
 import type { JsonLimits } from "@oh-my-pi/pi-tui/term/painters/json";
-import { spinnerFrame } from "@oh-my-pi/pi-tui/term/painters/spinner";
+import { spinnerIndex } from "@oh-my-pi/pi-tui/term/painters/spinner";
 import { padTo, replaceTabs, truncate, visibleWidth, wrap } from "@oh-my-pi/pi-tui/text/width";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import { sanitizeText } from "@oh-my-pi/pi-utils";
@@ -159,9 +159,10 @@ export function standaloneErrorRows(cx: PaintContext, message: string): string[]
 /** The status spinner frame at the terminal clock; still spinners draw the pending glyph. */
 export function spinnerGlyph(cx: PaintContext): string {
 	const theme = cx.theme;
-	if (cx.spinnerInterval === 0 || theme.symbols.spinnerFrames.length === 0)
+	const frames = theme.symbols.spinnerFrames;
+	if (cx.spinnerInterval === 0 || frames.length === 0)
 		return theme.fg("muted", theme.symbols.symbol("status.pending"));
-	return spinnerFrame(cx, "dots", null);
+	return frames[spinnerIndex(cx, frames.length)]!;
 }
 
 /** Whether the tool is still working (its head animates). */

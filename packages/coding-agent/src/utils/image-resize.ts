@@ -1,7 +1,7 @@
 import type { BoxEdges, ImageContent } from "@oh-my-pi/pi-ai";
 import { JUDGMENT_IMAGE_PATCH_SIDE, judgmentImagePatches } from "@oh-my-pi/pi-catalog/compat/judgment-images";
 import { parseImageMetadata } from "@oh-my-pi/pi-utils/mime";
-import { encodeRawPng } from "@oh-my-pi/pi-utils/png-encode";
+import { encodeRawPng } from "./png-encode";
 
 export interface ImageResizeOptions {
 	maxWidth?: number;
@@ -414,11 +414,6 @@ function pickSmallest(...candidates: Array<{ buffer: Uint8Array; mimeType: strin
 } {
 	return candidates.reduce((best, c) => (c.buffer.length < best.buffer.length ? c : best));
 }
-
-/** Polyfill for Buffer.toBase64, technically since it derives from Uint8Array it should exist but Bun reasons... */
-Buffer.prototype.toBase64 = function (this: Buffer) {
-	return new Uint8Array(this.buffer, this.byteOffset, this.byteLength).toBase64();
-};
 
 interface EncodedCandidate {
 	buffer: Uint8Array;

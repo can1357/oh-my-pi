@@ -9,7 +9,7 @@ function inflateSync(buf: Zlib.InputType, options?: Zlib.ZlibOptions): Buffer {
 import { decodeSixelToPngAsync } from "@oh-my-pi/pi-natives";
 import { MAX_IMAGE_INPUT_BYTES } from "./image-input";
 import { convertImageToPng } from "./png-conversion";
-import { encodeRawPng, PNG_SIGNATURE } from "@oh-my-pi/pi-utils/png-encode";
+import { encodeRawPng, PNG_SIGNATURE } from "./png-encode";
 
 const ESC = "\x1b";
 const KITTY_CHUNK_BYTES = 3072;

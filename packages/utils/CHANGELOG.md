@@ -4,7 +4,7 @@
 
 ### Added
 
-- Use `encodeRawPng` from `@oh-my-pi/pi-utils/png-encode` to encode RGB or RGBA pixels as a PNG ([#23319](https://github.com/can1357/oh-my-pi/pull/23319) by [@ultravioletcatastrophe](https://github.com/ultravioletcatastrophe)).
+- `prompt.blocks(source)` lists the `{% block %}` and `{% slot %}` anchor names a template declares
 
 ## [19.8.3] - 2026-12-19
 
