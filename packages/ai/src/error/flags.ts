@@ -255,13 +255,15 @@ export const TRANSIENT_TRANSPORT_PATTERN =
 const AUTH_FAILURE_PATTERN =
 	/\b(?:401|403|unauthorized|forbidden|authentication|auth[_ ]?unavailable|no auth available|(?:invalid|no)[_ ]?api[_ ]?key)\b/i;
 const MALFORMED_FUNCTION_CALL_PATTERN =
-	/\b(?:malformed[_. ]?(?:function[_. ]?call|response)|unexpected[_. ]?tool[_. ]?call)\b/i;
+	/\b(?:malformed[_. ]?(?:(?:function|tool)[_. ]?call|response)|unexpected[_. ]?tool[_. ]?call)\b/i;
 const PROVIDER_FINISH_ERROR_PATTERN = /\bProvider (?:returned error finish_reason|finish_reason:\s*error)\b/i;
 const EMPTY_RESPONSE_PATTERN = /\bthought-only response without final output\b/i;
 /** Gemini's MALFORMED_RESPONSE finish is a backend fault: the same request can succeed. Kept narrow so
  *  other "malformed response" errors (e.g. an image API's) stay terminal. */
 export const MALFORMED_RESPONSE_FINISH_PATTERN = /\bfinish reason:\s*MALFORMED_RESPONSE\b/i;
 const CONTENT_FILTER_PATTERN = /\b(?:incomplete:\s*)?content_filter\b/i;
+/** OpenAI's verdict on the prompt itself: every credential, transport and replay is refused alike. */
+const PROMPT_POLICY_REFUSAL_PATTERN = /\byour prompt was flagged as potentially violating our usage policy\b/i;
 const ACCOUNT_POLICY_PATTERN = /\bcyber_policy\b|trusted access for cyber/i;
 /**
  * A refusal of an account without an eligible Google AI plan: Gemini's own
@@ -271,6 +273,21 @@ const ACCOUNT_POLICY_PATTERN = /\bcyber_policy\b|trusted access for cyber/i;
  * so the credential is parked rather than invalidated.
  */
 const GOOGLE_AI_PLAN_REQUIRED_PATTERN = /\brequires an active Google AI\b[^\n]{0,60}\bsubscription\b/i;
+
+/**
+ * Google AI Studio's device-verification gate on a Gemini account: "Your
+ * account must be verified before it can continue using the Gemini API. Verify
+ * your account at https://aistudio.google.com/verify-account." The sign-in is
+ * valid and only the user can clear the gate, so the credential is parked like
+ * a plan refusal rather than invalidated.
+ */
+const GEMINI_VERIFICATION_REQUIRED_PATTERN = /\bmust be verified before it can continue using the Gemini API\b/i;
+
+/** Whether Gemini refused the account until the user completes Google AI Studio verification. */
+export function isGeminiVerificationRequiredText(text: string): boolean {
+	return GEMINI_VERIFICATION_REQUIRED_PATTERN.test(text);
+}
+
 export const ANTHROPIC_ACCOUNT_POLICY_PATTERN =
 	/\b(?:oauth_not_allowed_for_organization|permission_error)\b|\bOAuth authentication is currently not allowed for this organization\b/i;
 
@@ -688,8 +705,13 @@ function isProviderFinishErrorText(text: string): boolean {
 	return PROVIDER_FINISH_ERROR_PATTERN.test(text);
 }
 
+/** Whether error text (or a raw response body) carries a provider usage-policy refusal of the prompt. */
+export function isPromptPolicyRefusal(text: string): boolean {
+	return PROMPT_POLICY_REFUSAL_PATTERN.test(text);
+}
+
 function isContentBlockedText(text: string): boolean {
-	return CONTENT_FILTER_PATTERN.test(text);
+	return CONTENT_FILTER_PATTERN.test(text) || isPromptPolicyRefusal(text);
 }
 
 function matchesOverflowText(text: string): boolean {
@@ -745,7 +767,8 @@ function classifyText(
 		}
 		if (
 			isAnthropicAccountPolicyText(errorMessage, provider, statusClean) ||
-			GOOGLE_AI_PLAN_REQUIRED_PATTERN.test(errorMessage)
+			GOOGLE_AI_PLAN_REQUIRED_PATTERN.test(errorMessage) ||
+			isGeminiVerificationRequiredText(errorMessage)
 		) {
 			kinds |= Flag.AccountPolicy;
 		}
@@ -1376,13 +1399,14 @@ export function isTransientStreamParseError(error: unknown): boolean {
  *
  * Distinct from {@link STREAM_PARSE_TRUNCATION_PATTERN} (mid-body JSON
  * truncation) — these name the transport itself dropping (proxy/gateway closing
- * the SSE stream, socket dying before the TLS handshake completes). The wording
- * is the statusless twin of a `408 stream disconnected`, which the status path
- * already retries; an identical replay recovers it, so callers under a
- * non-terminal status treat it as transient (#11805).
+ * the SSE stream, a relay's upstream HTTP/2 stream failing, socket dying before
+ * the TLS handshake completes). The wording is the statusless twin of a
+ * `408 stream disconnected`, which the status path already retries; an
+ * identical replay recovers it, so callers under a non-terminal status treat it
+ * as transient (#11805, #23444).
  */
 const STREAM_DROP_PATTERN =
-	/stream disconnected before completion|(?:stream|websocket) closed before response\.completed|stream (?:was )?interrupted|stream ended before (?:terminal (?:chunk|completion event)|message_(?:start|delta|stop))|socket disconnected before secure tls connection/i;
+	/stream disconnected before completion|(?:stream|websocket) closed before response\.completed|stream (?:was )?interrupted|stream ended before (?:terminal (?:chunk|completion event)|message_(?:start|delta|stop))|socket disconnected before secure tls connection|\bupstream_http2_stream_error\b|upstream http\/2 stream failed/i;
 
 /**
  * Transport stream-drop diagnostic (see {@link STREAM_DROP_PATTERN}). Unlike

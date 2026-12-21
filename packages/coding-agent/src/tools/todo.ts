@@ -433,10 +433,6 @@ function initPhases(entry: TodoOpEntryValue, errors: string[]): TodoPhase[] {
 }
 
 function appendItems(phases: TodoPhase[], entry: TodoOpEntryValue, errors: string[]): TodoPhase[] {
-	if (entry.phase === "") {
-		errors.push("Missing phase name for append operation");
-		return phases;
-	}
 	if (!entry.items || entry.items.length === 0) {
 		errors.push("Missing items for append operation");
 		return phases;
@@ -456,9 +452,11 @@ function appendItems(phases: TodoPhase[], entry: TodoOpEntryValue, errors: strin
 	}
 	if (hasDuplicate) return phases;
 
-	const active = entry.phase === undefined ? nextActionableTask(phases) : undefined;
+	// A blank `phase` is how schema-filling models spell "omitted"; both pick the default phase.
+	const requested = entry.phase?.trim() ? entry.phase : undefined;
+	const active = requested === undefined ? nextActionableTask(phases) : undefined;
 	const name =
-		entry.phase ??
+		requested ??
 		(active ? phases.find(phase => phase.tasks.includes(active))?.name : phases.at(-1)?.name) ??
 		DEFAULT_INIT_PHASE;
 	let phase = findPhaseByName(phases, name);
@@ -552,30 +550,56 @@ function inferTodoOp(args: Record<string, unknown>, hasExistingPhases: boolean):
 	return undefined;
 }
 
+const MAX_ENCODED_OP_DEPTH = 3;
+
 /**
- * Validate execute-time arguments, repairing an omitted `op`. The tool sets
- * `lenientArgValidation`, so the agent loop hands `execute()` the raw
- * arguments when schema validation fails; the only failure repaired here is
- * a missing `op` alongside an unambiguous payload (models routinely send
- * `{list:[...]}` with no op). Anything else returns the schema error text
- * for a normal model retry.
+ * Models occasionally JSON-encode the whole operation into `op`
+ * (`{op: "{\"op\":\"init\",\"list\":[...]}"}`) instead of sending its fields at
+ * the top level. Unwrap that object so validation sees the shape they meant.
+ */
+function unwrapEncodedOp(raw: unknown): unknown {
+	let args = raw;
+	for (let depth = 0; depth < MAX_ENCODED_OP_DEPTH; depth++) {
+		if (!isRecord(args) || typeof args.op !== "string") break;
+		const trimmed = args.op.trim();
+		if (!trimmed.startsWith("{")) break;
+		let parsed: unknown;
+		try {
+			parsed = JSON.parse(trimmed);
+		} catch {
+			break;
+		}
+		if (!isRecord(parsed)) break;
+		const { op: _encoded, ...outer } = args;
+		args = { ...outer, ...parsed };
+	}
+	return args;
+}
+
+/**
+ * Validate execute-time arguments, repairing shapes models routinely send: an
+ * omitted `op` alongside an unambiguous payload (`{list:[...]}`), or the whole
+ * operation JSON-encoded into `op`. The tool sets `lenientArgValidation`, so
+ * the agent loop hands `execute()` the raw arguments when schema validation
+ * fails. Anything else returns the schema error text for a normal model retry.
  */
 function resolveTodoParams(raw: unknown, hasExistingPhases: boolean): TodoOpEntryValue | string {
+	const args = unwrapEncodedOp(raw);
 	// Undeclared keys are otherwise dropped silently, so `{op:"init", tasks:[...]}`
 	// would fail as "missing list" without telling the model which key was wrong.
-	if (isRecord(raw) && (raw.op === "init" || raw.op === "append")) {
-		const unknown = Object.keys(raw).filter(key => !TODO_FIELDS.has(key));
+	if (isRecord(args) && (args.op === "init" || args.op === "append")) {
+		const unknown = Object.keys(args).filter(key => !TODO_FIELDS.has(key));
 		if (unknown.length > 0) {
 			const names = unknown.map(key => `"${key}"`).join(", ");
-			return `Invalid todo arguments: unknown field ${names}; ${raw.op === "init" ? INIT_SHAPE_HINT : 'append wants items: ["task", ...] and optional phase'}`;
+			return `Invalid todo arguments: unknown field ${names}; ${args.op === "init" ? INIT_SHAPE_HINT : 'append wants items: ["task", ...] and optional phase'}`;
 		}
 	}
-	const direct = todoSchema(raw);
+	const direct = todoSchema(args);
 	if (!(direct instanceof type.errors)) return direct;
-	if (isRecord(raw) && raw.op === undefined) {
-		const inferred = inferTodoOp(raw, hasExistingPhases);
+	if (isRecord(args) && args.op === undefined) {
+		const inferred = inferTodoOp(args, hasExistingPhases);
 		if (inferred) {
-			const repaired = todoSchema({ ...raw, op: inferred });
+			const repaired = todoSchema({ ...args, op: inferred });
 			if (!(repaired instanceof type.errors)) return repaired;
 		}
 	}

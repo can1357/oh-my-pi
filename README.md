@@ -595,7 +595,7 @@ omp picks up project-level context, skills, commands, and MCP servers from `.cla
 
 ### Extensibility
 
-Ask omp to write the piece you're missing, then `/reload-plugins`. Keep it local, ship it in a `marketplace`, or publish it to npm.
+Ask omp to write the piece you're missing, then `/reload`. Keep it local, ship it in a `marketplace`, or publish it to npm.
 
 ## Philosophy
 
@@ -722,8 +722,8 @@ OMP is licensed under the [MIT License](LICENSE).
 Third-party and vendored code, including the third-party portions identified
 in `crates/builtins/LICENSE`, remains under its respective upstream license.
 Each shipped component carries its own `THIRD-PARTY-NOTICES.txt`: the CLI
-(`packages/coding-agent`), the native addon (`packages/natives`), and robomp
-(`python/robomp`). `omp --license` prints the CLI's and the addon's.
+(`packages/coding-agent`) and the native addon (`packages/natives`).
+`omp --license` prints the CLI's and the addon's.
 
 © 2025 Mario Zechner  
 © 2025-2026 Can Bölük  

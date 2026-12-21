@@ -105,6 +105,7 @@ export function streamOpenAIAnthropicShim(
 					onResponse: options?.onResponse,
 					onSseEvent: options?.onSseEvent,
 					onProviderRetry: options?.onProviderRetry,
+					onProviderLatch: options?.onProviderLatch,
 					fetch: options?.fetch,
 					thinkingEnabled,
 					thinkingBudgetTokens: thinkingBudget,
@@ -130,6 +131,7 @@ export function streamOpenAIAnthropicShim(
 				const reasoningEffort = standardEffort(options?.reasoning);
 				const innerStream = streamOpenAICompletions(openaiModel, context, {
 					apiKey,
+					textToolCalls: options?.textToolCalls,
 					temperature: options?.temperature,
 					topP: options?.topP,
 					topK: options?.topK,
@@ -150,6 +152,7 @@ export function streamOpenAIAnthropicShim(
 					onResponse: options?.onResponse,
 					onSseEvent: options?.onSseEvent,
 					onProviderRetry: options?.onProviderRetry,
+					onProviderLatch: options?.onProviderLatch,
 					fetch: options?.fetch,
 					reasoning: reasoningEffort,
 					toolChoice: options?.toolChoice,

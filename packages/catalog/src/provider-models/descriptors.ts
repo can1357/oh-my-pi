@@ -3,7 +3,7 @@
  * provider entry carries — default model, env keys, discovery wiring, seed
  * rows — is authored in `src/compat/rules/providers/<id>.kdl` and read from
  * the compiled entry (`src/compat/providers.ts`); this table holds only the
- * code half. Providers without a factory (`amazon-bedrock`, `azure`,
+ * code half. Providers without a factory (`azure`,
  * `gitlab-duo`, MiniMax, and the bespoke OAuth-driven manager
  * `openai-codex` built by the
  * coding-agent runtime) still have a KDL entry but no runtime discovery here.
@@ -11,6 +11,7 @@
 import { providerEntries } from "../compat/providers";
 import type { Api } from "../types";
 import type { ModelManagerOptions } from "../model-manager";
+import { amazonBedrockModelManagerOptions } from "./amazon-bedrock";
 import type { ModelManagerConfig, ProviderDescriptor } from "./descriptor-types";
 import { googleModelManagerOptions, googleVertexModelManagerOptions } from "./google";
 import { ollamaCloudModelManagerOptions } from "./ollama";
@@ -93,14 +94,15 @@ import {
 	cloudflareWorkersAiModelManagerOptions,
 	cursorModelManagerOptions,
 	devinModelManagerOptions,
-	factoryDroidModelManagerOptions,
 	gitLabDuoWorkflowModelManagerOptions,
 	liquidModelManagerOptions,
 	localModelManagerOptions,
 	naceModelManagerOptions,
+	subqModelManagerOptions,
 	typesafeModelManagerOptions,
 	webModelManagerOptions,
 } from "./special";
+import { stencilModelManagerOptions } from "./stencil";
 
 type ModelManagerFactory = (config: ModelManagerConfig) => ModelManagerOptions<Api>;
 
@@ -110,6 +112,7 @@ const MODEL_MANAGER_FACTORIES: Readonly<Partial<Record<string, ModelManagerFacto
 	aimlapi: config => aimlApiModelManagerOptions(config),
 	"alibaba-coding-plan": config => alibabaCodingPlanModelManagerOptions(config),
 	"alibaba-token-plan": config => alibabaTokenPlanModelManagerOptions(config),
+	"amazon-bedrock": config => amazonBedrockModelManagerOptions(config),
 	baseten: config => basetenModelManagerOptions(config),
 	"bedrock-mantle": config => bedrockMantleModelManagerOptions(config),
 	bf16: config => bf16ModelManagerOptions(config),
@@ -128,7 +131,6 @@ const MODEL_MANAGER_FACTORIES: Readonly<Partial<Record<string, ModelManagerFacto
 	deepinfra: config => deepinfraModelManagerOptions(config),
 	deepseek: config => deepseekModelManagerOptions(config),
 	devin: config => devinModelManagerOptions(config),
-	"factory-droid": config => factoryDroidModelManagerOptions(config),
 	"cline-pass": config => clinePassModelManagerOptions(config),
 	firepass: config => firepassModelManagerOptions(config),
 	fireworks: config => fireworksModelManagerOptions(config),
@@ -174,7 +176,9 @@ const MODEL_MANAGER_FACTORIES: Readonly<Partial<Record<string, ModelManagerFacto
 	"siliconflow-cn": config => siliconflowCnModelManagerOptions(config),
 	"singularityapi-dev": config => singularityApiDevModelManagerOptions(config),
 	"singularityapi-tech": config => singularityApiTechModelManagerOptions(config),
+	stencil: config => stencilModelManagerOptions(config),
 	stepfun: config => stepfunModelManagerOptions(config),
+	subq: config => subqModelManagerOptions(config),
 	synthetic: config => syntheticModelManagerOptions(config),
 	together: config => togetherModelManagerOptions(config),
 	typesafe: config => typesafeModelManagerOptions(config),

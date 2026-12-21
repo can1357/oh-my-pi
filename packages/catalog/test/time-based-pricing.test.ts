@@ -48,6 +48,17 @@ const peak = Date.parse("2026-09-10T02:00:00Z");
 const offPeak = Date.parse("2026-09-10T05:00:00Z");
 
 describe("time-based token pricing", () => {
+	it("ends TypeSafe Jev 1.16 introductory pricing at midnight UTC without charging for output", () => {
+		const bundled = getBundledModel("typesafe", "jev-1.16.0");
+		// TypeSafe discovery reports zero rates when it lists a model without pricing.
+		const discovered = buildModel({ ...bundled, cost: card(0, 0, 0) });
+		const cutoff = Date.parse("2027-01-01T00:00:00Z");
+		for (const model of [bundled, discovered]) {
+			expect(calculateCost(model, usage(), cutoff - 1).total).toBeCloseTo(0.021, 12);
+			expect(calculateCost(model, usage(), cutoff).total).toBeCloseTo(0.042, 12);
+		}
+	});
+
 	it("uses half-open intervals at every UTC window edge", () => {
 		const model = buildModel(spec());
 		for (const [minute, before, at] of [

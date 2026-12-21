@@ -7,6 +7,8 @@
  * before and the terminal lists `adopt`. A `gone` or the first unknown-surface
  * error reopens it fresh; another rejection before an ack pauses frames until
  * `gone` or restart. {@link NativeBackend.stop} closes a known surface (`x`).
+ * A backend created `held` sends nothing past its `o` until
+ * {@link NativeBackend.release}.
  * An `error` naming no surface is a message the terminal could not take whole
  * (a corrupted frame, a dropped chunk sequence): the next frame deletes the
  * regions and describes the surface again in place, at most once per
@@ -34,7 +36,7 @@ import type { TspEvent, TspFrame, TspOp, TspOpen, TspStylesheet } from "@oh-my-p
 import { bubbleEvent, bubbleKey, bubblePaste, keypathOf, pathTo } from "../dispatch";
 import type { InputEvent } from "../driver/contract";
 import type { KeyEvent, UiEvent } from "../events";
-import type { UiNode } from "../node";
+import { isModalOverlay, type UiNode } from "../node";
 import { batch } from "../reactive";
 import type { Surface } from "../surface";
 import { nativeStylesheets } from "./stylesheets";
@@ -51,8 +53,9 @@ export const INPUT_OVERDRAFT = 2;
 /** How long an unacknowledged frame counts against a frame echoing user input. */
 export const INPUT_STALLED_ACK_MS = 250;
 
-// APC chunking is separate: Tern still applies and draws each reassembled frame as one unit.
-const MAX_FRAME_BYTES = 24 * 1024 * 1024;
+// Tern times out incomplete APC chunk sequences. Keep each reassembly short on a slow
+// PTY; the ack between batches also lets Tern report retention before the next batch.
+const MAX_FRAME_BYTES = 512 * 1024;
 /** The least time between two resends of the whole surface after lost messages ({@link NativeBackend}'s resync). */
 export const RESYNC_INTERVAL_MS = 1000;
 
@@ -94,15 +97,24 @@ export interface NativeBackendOptions {
 	 * handlers see the keys and events of everything under it, as if it were described.
 	 */
 	readonly parentOf?: (top: UiNode | undefined) => UiNode | undefined;
+	/**
+	 * Send no frame until {@link NativeBackend.release} (the `o` still goes out): the terminal keeps
+	 * showing what it showed (Tern, a woken pane's frozen transcript) until the document is whole.
+	 */
+	readonly held?: boolean;
 }
 
 let nextSurface = 1;
 
-/** Map a terminal UI event to the {@link UiEvent} it means, with `key` the node's keypath. */
+/**
+ * Map a terminal UI event to the {@link UiEvent} it means, with `key` the node's keypath and `md`
+ * whether its node is an `md`.
+ */
 function toUiEvent(
 	event: Extract<TspEvent, { id: string; sf: string }>,
 	key: string,
 	item: (item: string) => string,
+	md: boolean,
 ): UiEvent {
 	switch (event.ev) {
 		case "toggle": {
@@ -121,6 +133,8 @@ function toUiEvent(
 		case "range":
 			return { type: "range", key, from: event.from, to: event.to };
 		case "action":
+			// A click on a link of a scheme an `md` claims (`links`): the href picked, as the terminal's `md` painter bubbles it.
+			if (md && event.act === "link" && event.value !== undefined) return { type: "select", key, item: event.value };
 			return {
 				type: "action",
 				key,
@@ -156,6 +170,8 @@ function toUiEvent(
 			return { type: "undo", key };
 		case "send":
 			return { type: "send", key, text: event.text };
+		case "hold":
+			return { type: "hold", key, held: event.key, on: event.on };
 		case "focus":
 			return { type: "focus", key };
 		default:
@@ -175,6 +191,8 @@ export class NativeBackend {
 	#running = false;
 	#opened = false;
 	#surfaceState: "open" | "reopening" | "lost" = "open";
+	/** Frames wait for {@link NativeBackend.release} ({@link NativeBackendOptions.held}). */
+	#held: boolean;
 	#openedAfter = 0;
 	#seq = 0;
 	#pending: PendingOps | undefined;
@@ -185,6 +203,8 @@ export class NativeBackend {
 	/** When the surface was last described again after a lost message. */
 	#resyncAt = Number.NEGATIVE_INFINITY;
 	#cancelResync: (() => void) | undefined;
+	#resyncPending = false;
+	#waitingForDrain = false;
 	#stallResets = 0;
 	/** Unsent changes echo user input (the next frame may overdraw the credits). */
 	#inputPending = false;
@@ -198,6 +218,7 @@ export class NativeBackend {
 		this.#options = options;
 		this.#surface = options.surface;
 		this.id = options.id ?? `s:${nextSurface++}`;
+		this.#held = options.held === true;
 		this.#framePrefix = `{"sf":${JSON.stringify(this.id)},"s":`;
 	}
 
@@ -279,6 +300,13 @@ export class NativeBackend {
 		}
 	}
 
+	/** Send the frames a `held` backend kept back, starting with the whole document. */
+	release(): void {
+		if (!this.#held) return;
+		this.#held = false;
+		this.flush();
+	}
+
 	/** Stop without closing (the connection is gone) and release every watcher. */
 	dispose(): void {
 		this.#halt();
@@ -320,6 +348,8 @@ export class NativeBackend {
 		this.#stallResets = 0;
 		this.#cancelResync?.();
 		this.#cancelResync = undefined;
+		this.#resyncPending = false;
+		this.#waitingForDrain = false;
 	}
 
 	#open(adopt: boolean): void {
@@ -354,7 +384,8 @@ export class NativeBackend {
 	 * {@link RESYNC_INTERVAL_MS}; losses in between wait for the next one.
 	 */
 	#resync(): void {
-		if (!this.#running || !this.#opened || this.#surfaceState !== "open" || this.#cancelResync) return;
+		if (!this.#running || !this.#opened || this.#surfaceState !== "open" || this.#resyncPending || this.#cancelResync)
+			return;
 		const clock = this.#clock!;
 		const wait = this.#resyncAt + RESYNC_INTERVAL_MS - clock.now();
 		if (wait > 0) {
@@ -364,10 +395,9 @@ export class NativeBackend {
 			}, wait);
 			return;
 		}
-		this.#resyncAt = clock.now();
-		logger.warn("TSP: the terminal lost a message; describing the surface again", { sf: this.id });
-		this.#pending = undefined;
-		this.#reconciler!.resync();
+		// A dropped chunk sequence can produce several errors. Coalesce them until
+		// the output queue can actually take the replacement, not just until the next tick.
+		this.#resyncPending = true;
 		this.requestFrame();
 	}
 
@@ -383,17 +413,24 @@ export class NativeBackend {
 	}
 
 	#send(force: boolean): boolean {
-		if (this.#surfaceState === "lost") return false;
+		if (this.#surfaceState === "lost" || (this.#held && !force)) return false;
 		const reconciler = this.#reconciler!;
 		const active = this.#options.active?.() !== false;
 		if (!active && !force) return false;
-		if (!this.#pending && (!active || !reconciler.dirty)) {
+		if (!this.#resyncPending && !this.#pending && (!active || !reconciler.dirty)) {
 			// Input that changed nothing has no echo to send.
 			this.#inputPending = false;
 			return false;
 		}
-		if (!force && !this.#hasCredit()) return false;
+		if (!force && !this.#canSend()) return false;
 		const connection = this.#connection!;
+		if (this.#resyncPending) {
+			this.#resyncPending = false;
+			this.#resyncAt = this.#clock!.now();
+			logger.warn("TSP: the terminal lost a message; describing the surface again", { sf: this.id });
+			this.#pending = undefined;
+			reconciler.resync();
+		}
 		const openedAfter = this.#openedAfter;
 		let sent = false;
 		let reconciled = false;
@@ -412,8 +449,9 @@ export class NativeBackend {
 		} while (
 			this.#opened &&
 			this.#openedAfter === openedAfter &&
+			!this.#resyncPending &&
 			(this.#pending || (force && active && !reconciled && reconciler.dirty)) &&
-			(force || this.#hasCredit())
+			(force || this.#canSend())
 		);
 		if (!this.#pending) {
 			// A split can finish with input routed during it still unsent: its echo goes next.
@@ -488,7 +526,18 @@ export class NativeBackend {
 		else pending.overflow = undefined;
 	}
 
-	#hasCredit(): boolean {
+	readonly #resumeOutput = (): void => {
+		this.#waitingForDrain = false;
+		this.requestFrame();
+	};
+
+	#canSend(): boolean {
+		// An expired ack or an input overdraft cannot make space in the local output queue.
+		if (this.#cancelResync || this.#waitingForDrain) return false;
+		if (this.#connection!.driver.deferOutput?.(this.#resumeOutput)) {
+			this.#waitingForDrain = true;
+			return false;
+		}
 		// Let retention events from one batch reach us before continuing a split reconciliation.
 		const credits = this.#pending ? 1 : this.#connection!.credits;
 		if (this.#unacked.length < credits) return true;
@@ -509,7 +558,7 @@ export class NativeBackend {
 		}
 		let wait = STALLED_ACK_MS - waited;
 		// A split reconciliation still waits for its retention events, input or not.
-		if (this.#inputPending && !this.#pending) {
+		if (this.#inputPending && !this.#pending && !this.#resyncPending) {
 			// An echo counts only the frames younger than INPUT_STALLED_ACK_MS against
 			// `credits + INPUT_OVERDRAFT`. `#unacked` is in send order: the frame that
 			// many from the newest decides.
@@ -587,10 +636,16 @@ export class NativeBackend {
 			case "features":
 			case "visible":
 			case "checkout":
+			case "audio-endpoints":
+			case "live-levels":
+			case "live-ended":
 				return;
 		}
 		if (event.sf !== this.id || this.#options.active?.() === false) return;
-		const resolved = this.#reconciler!.resolve(event);
+		const reconciler = this.#reconciler!;
+		// An outside action can rebuild a keyed row before its click arrives in the same read.
+		if (reconciler.awaitsRebind(event.id)) this.flush();
+		const resolved = reconciler.resolve(event);
 		if (!resolved) {
 			logger.debug("TSP: event for an unknown node", { ev: event.ev, id: event.id });
 			return;
@@ -612,8 +667,12 @@ export class NativeBackend {
 			)
 				return;
 		}
-		const reconciler = this.#reconciler!;
-		const ui = toUiEvent(event, keypathOf(path), item => reconciler.itemKey(event.id, item));
+		const ui = toUiEvent(
+			event,
+			keypathOf(path),
+			item => reconciler.itemKey(event.id, item),
+			path.at(-1)?.kind === "md",
+		);
 		// Every node event is the user's doing (a click, a toggle, an edit of a controlled field): it
 		// shows once a frame echoes it. Held behind stalled credits, the clicked control stays on
 		// screen and each further click names a node already let go of.
@@ -631,11 +690,7 @@ export class NativeBackend {
 			if (!handled && ui.type === "focus") {
 				// A pointer focus request can arrive after a modal took the keys.
 				// Sheets without a modal barrier (e.g. docked prefs) still yield focus.
-				const modal = this.#focusPath().findLast(node => {
-					if (node.kind !== "overlay") return false;
-					const props = node.props();
-					return "modal" in props && props.modal === true && !props.hidden;
-				});
+				const modal = this.#focusPath().findLast(isModalOverlay);
 				if (!modal || path.includes(modal)) this.#surface.focus(path.at(-1)!);
 			}
 			if (!handled && ui.type === "action")

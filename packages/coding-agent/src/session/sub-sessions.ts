@@ -11,6 +11,7 @@ import * as path from "node:path";
 import { isEnoent } from "@oh-my-pi/pi-utils";
 import { isAdvisorTranscriptName } from "../advisor/transcript-names";
 import { getAgentTombstonePath } from "../registry/agent-tombstone";
+import { CHANGE_JOURNAL_FILE } from "./artifacts-dir-entries";
 import { resolveSessionLeafId, type SessionEntry, type SessionHeader } from "./session-entries";
 import { loadSessionFile, parseSessionContent, type SessionLoadResult } from "./session-loader";
 import { customSessionStorage, directChildKeyName, type SessionStorage } from "./session-storage";
@@ -123,7 +124,8 @@ export async function listSubSessionFiles(sessionFile: string, scope: SubSession
 /**
  * Whether a file name in the folder of a session or subagent names a child transcript that
  * {@link listSubSessionFiles} reads under `scope`: a `.jsonl` name (or `.jsonl.gz` with
- * `includeCompressed`) that holds no `.bak` and, unless `includeAdvisors`, is no advisor transcript.
+ * `includeCompressed`) that is not the change journal, holds no `.bak`, and, unless
+ * `includeAdvisors`, is no advisor transcript.
  */
 export function isSubSessionTranscriptName(name: string, scope: SubSessionScope = {}): boolean {
 	const compressed = name.endsWith(".jsonl.gz");
@@ -131,6 +133,7 @@ export function isSubSessionTranscriptName(name: string, scope: SubSessionScope 
 	const transcriptName = compressed ? name.slice(0, -3) : name;
 	return (
 		transcriptName.endsWith(".jsonl") &&
+		transcriptName !== CHANGE_JOURNAL_FILE &&
 		!name.includes(".bak") &&
 		(scope.includeAdvisors === true || !isAdvisorTranscriptName(transcriptName))
 	);

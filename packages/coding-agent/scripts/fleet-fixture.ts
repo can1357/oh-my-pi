@@ -18,7 +18,7 @@ import { TspConnection } from "@oh-my-pi/pi-tui/native/connection";
 import type { TspFrame, TspTapeCommand, TspTrayStatus } from "@oh-my-pi/pi-wire";
 import { FakeTern, ManualClock } from "../../tui/test/native/fake-tern";
 import type { AsyncJob } from "../src/async/job-manager";
-import { fleetMarks } from "../src/modes/fleet-threads";
+import { fleetMentions } from "../src/modes/fleet-threads";
 import { TrayFeed, type TrayHost, type TrayInput, trayAgentDetail } from "../src/modes/tray";
 import type { AgentRecordLike } from "../src/registry/agent-hub-types";
 import type { ObservableSession } from "../src/task/session-observer-registry";
@@ -445,6 +445,7 @@ function inputAt(now: number): TrayInput {
 		consumed: () => false,
 		showAgents: true,
 		canOpen: () => true,
+		canSwitchModel: () => true,
 		reviving: () => false,
 		now,
 	};
@@ -470,6 +471,7 @@ function scenario(main: (model: TrayModel) => JSXNode = () => undefined, dock?: 
 		showAgentHub: () => {},
 		showJobsSheet: () => {},
 		steer: () => {},
+		switchModel: () => {},
 		stopTurn: () => {},
 		killAgent: () => {},
 		retryAgent: () => {},
@@ -488,7 +490,7 @@ function scenario(main: (model: TrayModel) => JSXNode = () => undefined, dock?: 
 }
 
 /**
- * The fleet as transcript views read it, from the played tray: item states, mention marks, and the
+ * The fleet as transcript views read it, from the played tray: item states, mention chips, and the
  * threads of the agents in `open` (their closer-look tail and their output).
  */
 function fleetView(model: TrayModel, open: ReadonlySet<string>): FleetView {
@@ -499,7 +501,7 @@ function fleetView(model: TrayModel, open: ReadonlySet<string>): FleetView {
 	for (const job of model.jobs.peek()) known.set(job.ref, { kind: "job", status: job.status });
 	return {
 		status: id => known.get(id)?.status,
-		marks: (text, taken) => fleetMarks(text, known, taken),
+		mentions: (text, taken) => fleetMentions(text, known, taken),
 		openMention: () => {},
 		job: () => undefined,
 		thread: (id): AgentThread | undefined => {
@@ -561,16 +563,16 @@ function taskCard(model: TrayModel, open: ReadonlySet<string>): JSXNode {
 	return jsx("tool", { ...props, children: view?.body });
 }
 
-/** What the main agent says of the fleet, its names drawn as live chips. */
+/** What the main agent says of the fleet, its references drawn as live chips. */
 const MENTION =
-	"UxPhone is running its phone tests at 61% and UxCharts hit a compile error in cpu.rs. UxDialogs is editing dialog.css, UxMenus is rendering goldens at 61%, and UxSettings just finished. bg_4 failed on Windows while bg_2 and bg_7 keep running.";
+	"agent://UxPhone is running its phone tests at 61% and agent://UxCharts hit a compile error in cpu.rs. agent://UxDialogs is editing dialog.css, agent://UxMenus is rendering goldens at 61%, and agent://UxSettings just finished. proc://bg_4 failed on Windows while proc://bg_2 and proc://bg_7 keep running.";
 
 function assistant(model: TrayModel, text: string): JSXNode {
-	const marks = fleetView(model, new Set()).marks(text);
+	const shown = fleetView(model, new Set()).mentions(text);
 	return jsx("col", {
 		key: "assistant",
 		role: "omp.assistant",
-		children: jsx("md", { text, ...(marks ? { marks } : {}) }),
+		children: jsx("md", shown ? { ...shown } : { text }),
 	});
 }
 

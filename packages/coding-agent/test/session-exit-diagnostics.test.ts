@@ -199,7 +199,7 @@ describe("session exit diagnostics", () => {
 	});
 
 	it("does not fork a session another live process owns when this process only loaded it", async () => {
-		await using daemon = await IsolatedDaemon.running();
+		await using _daemon = await IsolatedDaemon.running();
 		const { dir, modelRegistry } = await setup("pi-unowned-session-exit-");
 		const creator = SessionManager.create(dir.path(), dir.path());
 		creator.appendMessage({ role: "user", content: "inspect the file", timestamp: Date.now() });
@@ -381,6 +381,31 @@ describe("session exit diagnostics", () => {
 			role: "assistant",
 			stopReason: "aborted",
 		});
+	});
+
+	it("treats a command the user ran as no turn: after an answer it leaves nothing to restore, mid-turn the turn goes on", () => {
+		const userCommand = {
+			role: "bashExecution" as const,
+			command: "omp update",
+			output: "updated",
+			exitCode: 0,
+			cancelled: false,
+			truncated: false,
+			timestamp: Date.now(),
+		};
+		// `!omp update` after a finished answer, then `/restart` (a process exit): nothing to rerun.
+		const answered = turn({ ...pendingAssistant, content: [{ type: "text", text: "done" }], stopReason: "stop" });
+		answered.appendMessage(userCommand);
+		appendExit(answered);
+		expect(createInterruptedTurnAbortMessage(answered.getBranch())).toBeUndefined();
+		expect(hasRestorableTurn(answered.getBranch())).toBe(false);
+
+		// Run while a tool call was still unanswered: that turn is still the one cut off.
+		const midTurn = turn();
+		midTurn.appendMessage(userCommand);
+		appendExit(midTurn);
+		expect(createInterruptedTurnAbortMessage(midTurn.getBranch())).toMatchObject({ stopReason: "aborted" });
+		expect(hasRestorableTurn(midTurn.getBranch())).toBe(true);
 	});
 
 	it("reconstructs a first user-message tail with selected model metadata", () => {

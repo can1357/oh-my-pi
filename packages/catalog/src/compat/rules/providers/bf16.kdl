@@ -9,20 +9,45 @@ provider "bf16" {
 	skip-cross-provider-reference-fills #true
 	discovery label="BF16"
 
-	// Six curated fallback models for use before authenticated discovery.
-	// The live /v1/models response can also include routers and other models.
+	// Curated fallback lineup mirroring live `GET https://api.bf16.ai/v1/models`
+	// (six GA 1M-context uncensored models and four smart routers) for use
+	// before authenticated discovery runs.
 	seed api="openai-completions" base-url="https://api.bf16.ai/v1" bundle="always" precedence="seed" {
-		model "deepseek/deepseek-v4.1-flash-uncensored" name="DeepSeek V4.1 Flash (Uncensored)" {
+		model "bf16/auto" name="Smart Router (Balanced verification index & latency)" {
 			reasoning #true
 			input "text" "image"
-			cost input=0.26 output=1 cache-read=0.045 cache-write=0
-			limits context=1048576 max-tokens=130000
+			cost input=0 output=0 cache-read=0 cache-write=0
+			limits context=1048576 max-tokens=131072
 		}
-		model "deepseek/deepseek-v4.1-flash-uncensored-fast" name="DeepSeek V4.1 Flash (Uncensored Fast)" {
+		model "bf16/auto:fast" name="Smart Router (Lowest latency & output cost among general-purpose models)" {
+			reasoning #true
+			input "text" "image"
+			cost input=0 output=0 cache-read=0 cache-write=0
+			limits context=1048576 max-tokens=131072
+		}
+		model "bf16/auto:coding" name="Smart Router (Highest tool & code adherence)" {
+			reasoning #true
+			input "text" "image"
+			cost input=0 output=0 cache-read=0 cache-write=0
+			limits context=1048576 max-tokens=131072
+		}
+		model "bf16/auto:reasoning" name="Smart Router (Verified reasoning-capable models)" {
+			reasoning #true
+			input "text" "image"
+			cost input=0 output=0 cache-read=0 cache-write=0
+			limits context=1048576 max-tokens=131072
+		}
+		model "deepseek/deepseek-v4.1-flash-uncensored" name="DeepSeek V4.1 Flash 1214 (Uncensored)" {
+			reasoning #true
+			input "text" "image"
+			cost input=0.14 output=0.55 cache-read=0.045 cache-write=0
+			limits context=1048576 max-tokens=131072
+		}
+		model "deepseek/deepseek-v4.1-flash-uncensored-fast" name="DeepSeek V4.1 Flash 1214 Fast (Uncensored)" {
 			reasoning #true
 			input "text" "image"
 			cost input=0.28 output=1.12 cache-read=0.055 cache-write=0
-			limits context=1048576 max-tokens=130000
+			limits context=1048576 max-tokens=131072
 		}
 		model "zai-org/glm-5.3-flash-uncensored" name="GLM-5.3 Flash Vision (Uncensored)" {
 			reasoning #true
@@ -48,6 +73,11 @@ provider "bf16" {
 			cost input=0.058 output=0.34 cache-read=0.02 cache-write=0
 			limits context=1048576 max-tokens=131072
 		}
+	}
+
+	// Smart routers select a differently priced backing model per request.
+	models "bf16/auto" "bf16/auto:*" {
+		pricing-status "variable"
 	}
 
 	// Uncensored weights classify as the lineage they derive from, but their

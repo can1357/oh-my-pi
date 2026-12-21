@@ -9,6 +9,10 @@ import { bf16ModelManagerOptions } from "@oh-my-pi/pi-catalog/provider-models/op
 import { listFetch, withTempDir } from "./helpers/ucatalog2";
 
 const SEED_IDS = [
+	"bf16/auto",
+	"bf16/auto:coding",
+	"bf16/auto:fast",
+	"bf16/auto:reasoning",
 	"deepseek/deepseek-v4.1-flash-uncensored",
 	"deepseek/deepseek-v4.1-flash-uncensored-fast",
 	"moonshotai/kimi-k3.1-pro-uncensored",
@@ -17,17 +21,17 @@ const SEED_IDS = [
 	"zai-org/glm-5.3-uncensored",
 ];
 
-/** Rows mirror `GET https://api.bf16.ai/v1/models` (2026-12-10). */
+/** Rows mirror `GET https://api.bf16.ai/v1/models` (2026-12-21). */
 const DEEPSEEK_ROW = {
 	id: "deepseek/deepseek-v4.1-flash-uncensored",
-	name: "DeepSeek V4.1 Flash (Uncensored)",
+	name: "DeepSeek V4.1 Flash 1214 (Uncensored)",
 	context_window: 1048576,
-	max_output_tokens: 130000,
+	max_output_tokens: 131072,
 	input_modalities: ["text", "image"],
 	supports_reasoning: true,
 	supports_vision: true,
 	bf16: {
-		pricing_usd_per_1m: { input: "0.26", cached_input: "0.045", output: "1.00" },
+		pricing_usd_per_1m: { input: "0.14", cached_input: "0.045", output: "0.55" },
 	},
 };
 
@@ -68,10 +72,26 @@ const QWEN_ROW = {
 	},
 };
 
+const AUTO_ROUTER_ROW = {
+	id: "bf16/auto",
+	name: "Smart Router (Balanced verification index & latency)",
+	context_window: 1048576,
+	max_output_tokens: 131072,
+	input_modalities: ["text", "image"],
+	supports_reasoning: true,
+	supports_vision: true,
+};
+
 describe("BF16 provider support", () => {
-	test("bundles the 6 GA 1M-context uncensored models with expected lineage", () => {
+	test("bundles the 10 live 1M-context models and smart routers with expected lineage", () => {
 		const bundled = getBundledModels("bf16");
 		expect(bundled.map(model => model.id).sort()).toEqual(SEED_IDS);
+
+		const router = getBundledModel<"openai-completions">("bf16", "bf16/auto");
+		expect(router?.pricingStatus).toBe("variable");
+		expect(router?.contextWindow).toBe(1048576);
+		expect(router?.maxTokens).toBe(131072);
+		expect(router?.input).toEqual(["text", "image"]);
 
 		const kimi = getBundledModel<"openai-completions">("bf16", "moonshotai/kimi-k3.1-pro-uncensored");
 		expect(kimi?.identity).toMatchObject({ class: "kimi", family: "k3", revision: "3.1.0" });
@@ -84,11 +104,13 @@ describe("BF16 provider support", () => {
 		expect(deepseek?.input).toEqual(["text", "image"]);
 		expect(deepseek?.compat?.stripImageInput).not.toBe(true);
 		expect(deepseek?.contextWindow).toBe(1048576);
-		expect(deepseek?.maxTokens).toBe(130000);
+		expect(deepseek?.maxTokens).toBe(131072);
+		expect(deepseek?.cost).toEqual({ input: 0.14, output: 0.55, cacheRead: 0.045, cacheWrite: 0 });
 	});
 
 	test("maps live /v1/models pricing, modalities, and limits with seed fallback", async () => {
 		const { fetch, calls } = listFetch([
+			AUTO_ROUTER_ROW,
 			DEEPSEEK_ROW,
 			GLM_FLAGSHIP_ROW,
 			KIMI_ROW,
@@ -100,13 +122,23 @@ describe("BF16 provider support", () => {
 
 		expect(calls).toMatchObject([{ url: "https://api.bf16.ai/v1/models", authorization: "Bearer sk-bf16-v1-test" }]);
 
-		expect(models.get(DEEPSEEK_ROW.id)).toMatchObject({
-			name: "DeepSeek V4.1 Flash (Uncensored)",
+		expect(models.get(AUTO_ROUTER_ROW.id)).toMatchObject({
+			name: "Smart Router (Balanced verification index & latency)",
 			input: ["text", "image"],
 			reasoning: true,
 			contextWindow: 1048576,
-			maxTokens: 130000,
-			cost: { input: 0.26, output: 1, cacheRead: 0.045, cacheWrite: 0 },
+			maxTokens: 131072,
+			pricingStatus: "variable",
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+		});
+
+		expect(models.get(DEEPSEEK_ROW.id)).toMatchObject({
+			name: "DeepSeek V4.1 Flash 1214 (Uncensored)",
+			input: ["text", "image"],
+			reasoning: true,
+			contextWindow: 1048576,
+			maxTokens: 131072,
+			cost: { input: 0.14, output: 0.55, cacheRead: 0.045, cacheWrite: 0 },
 		});
 
 		expect(models.get(GLM_FLAGSHIP_ROW.id)).toMatchObject({
@@ -164,7 +196,7 @@ describe("BF16 provider support", () => {
 		const specs = (await bf16ModelManagerOptions({ apiKey: "test-key", fetch }).fetchDynamicModels?.()) ?? [];
 		const models = new Map(specs.map(spec => [spec.id, buildModel(spec)]));
 
-		expect(models.get(DEEPSEEK_ROW.id)?.cost).toEqual({ input: 0.5, output: 1, cacheRead: 0, cacheWrite: 0 });
+		expect(models.get(DEEPSEEK_ROW.id)?.cost).toEqual({ input: 0.5, output: 0.55, cacheRead: 0, cacheWrite: 0 });
 		expect(models.get(GLM_FLAGSHIP_ROW.id)?.cost).toEqual({ input: 0, output: 3.5, cacheRead: 0.25, cacheWrite: 0 });
 	});
 

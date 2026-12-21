@@ -1,15 +1,17 @@
 /**
- * File:line locations (`src/foo.ts:42`, `./a/b.rs:3:7`, `src/x.ts:4-9`) as
- * inline chips: a code span whose whole content is a location, or a bare
- * location in text between word boundaries.
+ * File:line locations (`src/foo.ts:42`, `./a/b.rs:3:7`, `src/x.ts:4-9`,
+ * `src/y.rs:108,234`) as inline chips: a code span whose whole content is a
+ * location, or a bare location in text between word boundaries.
  */
 import type { TokenizerAndRendererExtension } from "@oh-my-pi/pi-utils/marked";
 
 /** A parsed location. */
 export interface Location {
 	readonly path: string;
+	/** The first line; a list's later lines (`:108,234`) stay in the text only. */
 	readonly line: number;
 	readonly col?: number;
+	/** End of the first line's range (`:4-9`). */
 	readonly endLine?: number;
 }
 
@@ -24,8 +26,10 @@ export type LocationToken = Location & {
 };
 
 const SEGMENT = "[A-Za-z0-9_.@+-]+";
+const NUMBER = "\\d{1,7}";
+/** A path, `:line`, then `:col`, or an optional `-end` and more `,line[-end]` (`:4-9`, `:108,234`). */
 const LOCATION = new RegExp(
-	`^((?:\\/|(?:\\.\\.?\\/)+|~\\/)?${SEGMENT}(?:\\/${SEGMENT})*):(\\d{1,7})(?::(\\d{1,7})|[-–](\\d{1,7}))?`,
+	`^((?:\\/|(?:\\.\\.?\\/)+|~\\/)?${SEGMENT}(?:\\/${SEGMENT})*):(${NUMBER})(?::(${NUMBER})|(?:[-–](${NUMBER}))?(?:,${NUMBER}(?:[-–]${NUMBER})?)*)`,
 );
 /** Characters that may follow a bare location. */
 const RIGHT_BOUNDARY = /[\s)\]"',.;:!?]/;

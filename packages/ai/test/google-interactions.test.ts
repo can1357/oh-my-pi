@@ -299,15 +299,22 @@ describe("Gemini Interactions request", () => {
 		expect(captured.headers[0]!.get("user-agent")).toMatch(/^omp\/\d/);
 	});
 
-	it("maps reasoning-off to the model's lowest level and forwards an explicit output cap", async () => {
+	it("maps reasoning-off to the model's lowest level and forwards an output cap and the streamed-arguments opt-in", async () => {
 		const { fetch, captured } = scripted([() => sse(SUMMARY_TURN)]);
 
-		await streamSimple(flashLite, userTurn, { apiKey: "k", fetch, disableReasoning: true, maxTokens: 4096 }).result();
+		await streamSimple(flashLite, userTurn, {
+			apiKey: "k",
+			fetch,
+			disableReasoning: true,
+			maxTokens: 4096,
+			streamFunctionCallArguments: true,
+		}).result();
 
 		expect(captured.bodies[0]!.generation_config).toEqual({
 			thinking_level: "minimal",
 			thinking_summaries: "auto",
 			max_output_tokens: 4096,
+			stream_function_call_arguments: true,
 		});
 	});
 });
@@ -443,6 +450,29 @@ describe("Gemini Interactions stream", () => {
 		expect(failedTurn.stopReason).toBe("error");
 		expect(failedTurn.errorMessage).toContain("failed");
 	});
+
+	it("retries a failed interaction whose errors report a malformed tool call", async () => {
+		const failed = SUMMARY_TURN.replace(
+			'"status":"completed"',
+			`"status":"failed","errors":${JSON.stringify([
+				{
+					message:
+						"Model generated invalid JSON syntax and the output could not be parsed. Please retry the request.",
+					code: "malformed_tool_call",
+				},
+			])}`,
+		);
+
+		const message = await streamGoogleInteractions(hydrogen, userTurn, {
+			apiKey: "k",
+			fetch: scripted([() => sse(failed)]).fetch,
+		}).result();
+
+		expect(message.stopReason).toBe("error");
+		expect(message.errorMessage).toContain("Model generated invalid JSON syntax");
+		expect(AIError.is(message.errorId, AIError.Flag.MalformedFunctionCall)).toBe(true);
+		expect(AIError.retriable(message.errorId)).toBe(true);
+	});
 });
 
 describe("Gemini Interactions errors", () => {
@@ -470,6 +500,21 @@ describe("Gemini Interactions errors", () => {
 			expect(captured.bodies).toHaveLength(1);
 		},
 	);
+
+	it("keeps Google's verification link on an account-verification 403 instead of the upgrade copy", async () => {
+		const text =
+			"Your account must be verified before it can continue using the Gemini API. Verify your account at https://aistudio.google.com/verify-account. Learn more at https://aistudio.google.com/docs/verification#verify-account.";
+		const { fetch, captured } = scripted([() => jsonError(403, text, "PERMISSION_DENIED")]);
+
+		const message = await streamGoogleInteractions(hydrogen, userTurn, { apiKey: "k", fetch, ...noWait }).result();
+
+		expect(message.errorStatus).toBe(403);
+		expect(message.errorMessage).toContain("https://aistudio.google.com/verify-account");
+		expect(message.errorMessage).not.toContain("https://ai.dev/ultra");
+		// Account-scoped: the credential is parked for a sibling, not refreshed or invalidated.
+		expect(AIError.is(message.errorId, AIError.Flag.AccountPolicy)).toBe(true);
+		expect(captured.bodies).toHaveLength(1);
+	});
 
 	it("reads an SSE-framed rejection body and denies only the named model", async () => {
 		const body = `event: error\ndata: ${JSON.stringify({
