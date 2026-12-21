@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Use `isOfficialOpenAIEndpoint` to distinguish official OpenAI endpoints from relays ([#15783](https://github.com/can1357/oh-my-pi/pull/15783) by [@mvid](https://github.com/mvid)).
+
 ## [19.8.8] - 2026-12-21
 
 ### Fixed
@@ -24,9 +28,6 @@
 
 - Fixed HTTP 400 errors in Mistral 5 Nano and Flash side requests when reasoning effort is set ([#23711](https://github.com/can1357/oh-my-pi/issues/23711)).
 - Removed non-chat models from the OpenCode Console (Zen) and OpenCode Go chat model lists so users no longer see options that fail on first use ([#23523](https://github.com/can1357/oh-my-pi/issues/23523)).
-### Added
-
-- Use `isOfficialOpenAIEndpoint` to distinguish official OpenAI endpoints from relays ([#15783](https://github.com/can1357/oh-my-pi/pull/15783) by [@mvid](https://github.com/mvid)).
 
 ## [19.8.6] - 2026-12-20
 

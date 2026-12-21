@@ -2,6 +2,16 @@
 
 ## [Unreleased]
 
+### Added
+
+- Anthropic usage reports include priority eligibility when available ([#15783](https://github.com/can1357/oh-my-pi/pull/15783) by [@mvid](https://github.com/mvid)).
+- OpenAI Responses reports priority downgrades when the official endpoint serves a lower tier ([#15783](https://github.com/can1357/oh-my-pi/pull/15783) by [@mvid](https://github.com/mvid)).
+
+### Fixed
+
+- Relay and Codex tier echoes no longer mark Fast mode as blocked ([#15783](https://github.com/can1357/oh-my-pi/pull/15783) by [@mvid](https://github.com/mvid)).
+- Malformed priority eligibility data no longer breaks Fast status ([#15783](https://github.com/can1357/oh-my-pi/pull/15783) by [@mvid](https://github.com/mvid)).
+
 ## [19.8.8] - 2026-12-21
 
 ### Fixed
@@ -25,15 +35,6 @@
 - Fixed HTTP 400 errors when Mistral sessions continued a reasoning loop ([#23096](https://github.com/can1357/oh-my-pi/issues/23096)).
 - Provider usage checks and GitHub Copilot billing-mode detection now respect the configured provider proxy ([#22706](https://github.com/can1357/oh-my-pi/pull/22706) by [@iamSmallY](https://github.com/iamSmallY)).
 - Fixed Anthropic tool-call replay dropping literal `__proto__` keys from tool arguments containing malformed text ([#23037](https://github.com/can1357/oh-my-pi/pull/23037) by [@itskaism](https://github.com/itskaism)).
-### Added
-
-- Anthropic usage reports include priority eligibility when available ([#15783](https://github.com/can1357/oh-my-pi/pull/15783) by [@mvid](https://github.com/mvid)).
-- OpenAI Responses reports priority downgrades when the official endpoint serves a lower tier ([#15783](https://github.com/can1357/oh-my-pi/pull/15783) by [@mvid](https://github.com/mvid)).
-
-### Fixed
-
-- Relay and Codex tier echoes no longer mark Fast mode as blocked ([#15783](https://github.com/can1357/oh-my-pi/pull/15783) by [@mvid](https://github.com/mvid)).
-- Malformed priority eligibility data no longer breaks Fast status ([#15783](https://github.com/can1357/oh-my-pi/pull/15783) by [@mvid](https://github.com/mvid)).
 
 ## [19.8.5] - 2026-12-20
 
