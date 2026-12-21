@@ -66,6 +66,7 @@ import {
 	type AgentViewSessionManager,
 	type AgentViewState,
 	isLocalAgentSession,
+	type TemporaryModelOptions,
 	type ToolExecutionUpdateEvent,
 } from "../session/agent-session-handle";
 import { newerTaskFrame } from "../session/transcript/tool-execution";
@@ -683,7 +684,7 @@ export class RemoteAgentSession implements AgentViewSession {
 	setModelTemporary(
 		model: Model,
 		thinkingLevel?: ConfiguredThinkingLevel,
-		options?: { ephemeral?: boolean },
+		options?: TemporaryModelOptions,
 	): Promise<void> {
 		return this.#command("setModelTemporary", toWireData(model), thinkingLevel, options);
 	}
