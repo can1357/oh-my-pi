@@ -37,7 +37,7 @@ function testChildEnv(overrides: Record<string, string>): Record<string, string>
 	const env: Record<string, string> = { ...overrides };
 	for (const [key, value] of Object.entries(Bun.env)) {
 		if (value === undefined || key in env) continue;
-		if (key in CHILD_ENV_PLUMBING || key.startsWith("OMP_")) env[key] = value;
+		if (key in CHILD_ENV_PLUMBING) env[key] = value;
 	}
 	return env;
 }

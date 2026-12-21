@@ -79,9 +79,6 @@ function textPdf(text: string): Uint8Array {
 	return Buffer.from(document);
 }
 
-/** The host's macOS dictionary can flag words the generic `en` spelling pass accepts; gate on it. */
-const hostFlagsArtifacts = process.platform === "darwin" && (await macOSCheckSpelling("artifacts")).length > 0;
-
 describe("macOS spelling", () => {
 	it("reports platform capability and uses UTF-16 ranges", async () => {
 		const nonsense = "qzxvplmokn";
@@ -99,11 +96,17 @@ describe("macOS spelling", () => {
 		expect(await macOSAutocorrectWord("Bonjour le monde, je suis recu", 26, 4)).toBe("reçu");
 	});
 
-	it.skipIf(notDarwin || hostFlagsArtifacts)("only corrects a word the spelling pass flags", async () => {
-		// The generic `en` pass accepts `artifacts`; a British-preferred host dictionary flags it,
-		// so the premise is gated off there (hostFlagsArtifacts) instead of failing on the host.
-		expect(await macOSAutocorrectWord("artifacts", 0, 9)).toBeNull();
-		expect(await macOSAutocorrectWord("alpha bravo\nartifacts ", 12, 9)).toBeNull();
+	it.skipIf(notDarwin)("only corrects a word the spelling pass flags", async () => {
+		// AppKit may flag `artifacts` under a host-selected dictionary; gate each negative
+		// assertion on the spelling pass for its own text and range.
+		if (!(await macOSCheckSpelling("artifacts")).some(range => range.start === 0 && range.length === 9)) {
+			expect(await macOSAutocorrectWord("artifacts", 0, 9)).toBeNull();
+		}
+		if (
+			!(await macOSCheckSpelling("alpha bravo\nartifacts ")).some(range => range.start === 12 && range.length === 9)
+		) {
+			expect(await macOSAutocorrectWord("alpha bravo\nartifacts ", 12, 9)).toBeNull();
+		}
 		expect(await macOSCheckSpelling("recieved")).not.toEqual([]);
 		expect(await macOSAutocorrectWord("recieved ", 0, 8)).toBe("received");
 	});

@@ -51,7 +51,7 @@ import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { ToolAbortError } from "@oh-my-pi/pi-coding-agent/tools/tool-errors";
 import { clampTimeout } from "@oh-my-pi/pi-coding-agent/tools/tool-timeouts";
 import * as piUtils from "@oh-my-pi/pi-utils";
-import { getAgentDir, getPluginsDir, sanitizeText, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
+import { __saveDirsForTests, getPluginsDir, sanitizeText, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
 import type { Subprocess } from "bun";
 import DEFAULTS from "../../src/lsp/defaults.json" with { type: "json" };
 import { ToolCall } from "../../src/ui/transcript/tool-block";
@@ -422,9 +422,10 @@ function diag(message: string, line = 0, severity: Diagnostic["severity"] = 1): 
  */
 let lspHomeOverride: string | undefined;
 let lspOriginalHome: string | undefined;
-const lspOriginalAgentDir = getAgentDir();
+let restoreLspDirs: (() => void) | undefined;
 
 beforeEach(() => {
+	restoreLspDirs = __saveDirsForTests();
 	lspOriginalHome = process.env.HOME;
 	lspHomeOverride = fs.mkdtempSync(path.join(os.tmpdir(), "omp-lsp-test-home-"));
 	process.env.HOME = lspHomeOverride;
@@ -437,11 +438,15 @@ beforeEach(() => {
 });
 
 afterEach(() => {
-	if (lspOriginalHome === undefined) delete process.env.HOME;
-	else process.env.HOME = lspOriginalHome;
-	if (lspHomeOverride) fs.rmSync(lspHomeOverride, { recursive: true, force: true });
-	lspHomeOverride = undefined;
-	setAgentDir(lspOriginalAgentDir);
+	try {
+		if (lspOriginalHome === undefined) delete process.env.HOME;
+		else process.env.HOME = lspOriginalHome;
+		if (lspHomeOverride) fs.rmSync(lspHomeOverride, { recursive: true, force: true });
+	} finally {
+		lspHomeOverride = undefined;
+		restoreLspDirs?.();
+		restoreLspDirs = undefined;
+	}
 });
 
 /** Per-test scratch directory; clients, config cache, mocks, and the directory are torn down after each test. */

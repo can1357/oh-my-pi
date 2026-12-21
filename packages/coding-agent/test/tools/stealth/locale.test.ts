@@ -14,10 +14,10 @@ const PATCH = buildStealthInjectionScriptForTest([STEALTH_SCRIPTS.locale]);
 const CONTROL = buildStealthInjectionScriptForTest([]);
 
 /**
- * The launcher claims `en-US,en`. Launching with a different accept language gives the patch
+ * The launcher claims `en-US,en`. Launching with another accept language gives the patch
  * something to correct: natively the page, the header and a worker all say `fr-FR,fr`.
- * Chromium's `--lang` no longer pins the ICU locale in current builds, so `Intl` follows the
- * host locale and only the launcher can keep it in step with the claimed list.
+ * Chromium's `--lang` no longer pins the ICU locale, so `Intl` follows the host locale;
+ * aligning `Intl` with the claimed list is the launcher's remaining product gap.
  */
 const HOST_ARGS = ["--accept-lang=fr-FR,fr"] as const;
 const HOST_LANGUAGES = ["fr-FR", "fr"];
@@ -225,31 +225,6 @@ async function probePatchedUnderLauncher(): Promise<{
 	}
 }
 
-/** The browser's Intl follows the host locale; the launcher pins neither Intl nor the UI
- * locale yet, so the claimed navigator locale and Intl diverge off en-US hosts. Probed once
- * at collection time so the skips gate on the browser's locale, not the process's. */
-const HOST_INTL_LOCALE = await (async () => {
-	if (!fixture.available) return "";
-	const server = Bun.serve({
-		port: 0,
-		hostname: "127.0.0.1",
-		fetch: FIXTURE_ROUTE,
-	});
-	const browser = await launchHeadlessBrowser({ headless: true });
-	try {
-		const page = await browser.browser.newPage();
-		try {
-			await page.goto(server.url.href);
-			return ((await page.evaluate(PROBE)) as LocaleReport).intl.dateTimeLocale;
-		} finally {
-			await page.close();
-		}
-	} finally {
-		await closeLaunchedBrowser(browser);
-		server.stop(true);
-	}
-})();
-
 describe.skipIf(!fixture.available)("stealth locale patch", () => {
 	it("changes page locale without shadowing the navigator or altering other realms", async () => {
 		const native = await probe(CONTROL);
@@ -270,15 +245,6 @@ describe.skipIf(!fixture.available)("stealth locale patch", () => {
 		expect(patched.header).toStartWith("fr-FR,fr");
 		expect(patched.ownPropertyNames.filter(name => /lang/i.test(name))).toEqual([]);
 	}, 30_000);
-
-	it.skipIf(HOST_INTL_LOCALE !== "en-US")(
-		"reports the claimed locale from Intl, which the patch leaves to the host",
-		async () => {
-			const patched = await probe(PATCH);
-			expect(patched.intl.dateTimeLocale).toBe("en-US");
-		},
-		30_000,
-	);
 
 	it("keeps accessor metadata, while documenting foreign receiver and array behavior", async () => {
 		const native = await probe(CONTROL);
@@ -325,17 +291,4 @@ describe.skipIf(!fixture.available)("stealth locale patch", () => {
 			await close();
 		}
 	}, 60_000);
-
-	it.skipIf(HOST_INTL_LOCALE !== "en-US")(
-		"reports the claimed locale from Intl under the launcher override",
-		async () => {
-			const { reports, close } = await probePatchedUnderLauncher();
-			try {
-				for (const report of reports) expect(report.intl.dateTimeLocale).toBe("en-US");
-			} finally {
-				await close();
-			}
-		},
-		60_000,
-	);
 });
