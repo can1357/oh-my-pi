@@ -114,6 +114,11 @@ interface Lender {
 	readonly source: CredentialSource;
 	readonly abort: AbortController;
 	readonly rows: Map<string, LentRow>;
+	/**
+	 * Keys whose rows came from the predecessor. The lender's first successful listing replaces
+	 * them whatever their expiry: the predecessor's token lasts only until that listing.
+	 */
+	adopted: Set<string>;
 	timer: Timer | undefined;
 	listing: Promise<void> | undefined;
 }
@@ -158,6 +163,7 @@ export class CredentialSources {
 			source,
 			abort: new AbortController(),
 			rows: previous?.rows ?? new Map(),
+			adopted: new Set(previous?.rows.keys() ?? []),
 			timer: undefined,
 			listing: undefined,
 		};
@@ -289,8 +295,22 @@ export class CredentialSources {
 			}
 			throw unavailable(provider, "its source no longer lends it");
 		}
+		// A source replaced while this refresh waited speaks for the login only until its successor's
+		// first successful listing lent it another token; an answer that lands later is the predecessor's.
+		// The same token under a later expiry is still the login this refresh attempted, and a forced
+		// caller hands an `expires: 0` copy of it, so the tokens are compared by access alone; a listing
+		// that already lent the token this answer carries leaves nothing to refuse either.
 		const credential = lend(fetched);
 		if (!credential) throw unavailable(provider, "its source returned no usable token");
+		const live = this.#rows.get(id);
+		if (
+			live &&
+			this.#lenders.get(row.provider) !== lender &&
+			live.credential.access !== attempted.access &&
+			live.credential.access !== credential.access
+		) {
+			throw unavailable(provider, "its source was replaced while this refresh waited");
+		}
 		if (credential.access === attempted.access) throw unavailable(provider, "its source holds no newer token");
 		if (credential.expires <= Date.now()) throw unavailable(provider, "its source's token has expired");
 		return credential;
@@ -409,6 +429,9 @@ export class CredentialSources {
 
 	/** Adopt a listing into `lender`'s rows; true when anything the pool sees changed. */
 	#merge(lender: Lender, listed: readonly SourcedCredential[]): boolean {
+		// Logins taken over from the predecessor end with this, the lender's first successful listing.
+		const adopted = lender.adopted;
+		lender.adopted = new Set();
 		const seen = new Set<string>();
 		let changed = false;
 		for (const entry of listed) {
@@ -435,8 +458,12 @@ export class CredentialSources {
 				changed = true;
 				continue;
 			}
-			// A listing that raced a refetch may carry the older token; keep the later one.
-			if (credential.expires >= row.credential.expires && !authCredentialEquals(row.credential, credential)) {
+			// A listing that raced a refetch may carry the older token; keep the later one. The token a
+			// taken-over login still holds is the predecessor's, so this listing replaces it whatever its expiry.
+			if (
+				(adopted.has(entry.key) || credential.expires >= row.credential.expires) &&
+				!authCredentialEquals(row.credential, credential)
+			) {
 				row.credential = credential;
 				changed = true;
 			}
