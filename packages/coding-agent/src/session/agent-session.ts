@@ -19140,7 +19140,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const result: Array<{ entryId: string; text: string }> = [];
 
 		for (const entry of entries) {
-			if (!isTranscriptEntry(entry) || !isUserRequestEntry(entry)) continue;
+			if (!isTranscriptEntry(entry)) continue;
 			// A user-invoked skill is stored as a custom message; `branch` accepts it, so list it
 			// by its draft (`/skill:name args`) or Edit and Rewind cannot find the prompt.
 			const text = userTurnDraft(entry);

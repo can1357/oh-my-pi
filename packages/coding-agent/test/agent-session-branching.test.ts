@@ -264,8 +264,14 @@ describe("AgentSession branching", () => {
 			"user",
 		);
 		sessionManager.appendMessage(assistantMessage("done"));
-		// Agent-attributed custom messages must stay excluded.
-		sessionManager.appendCustomMessageEntry("extension-note", "internal note", true, undefined, "agent");
+		// An agent-attributed skill prompt must stay excluded, not just other custom types.
+		sessionManager.appendCustomMessageEntry(
+			"skill-prompt",
+			"auto-injected skill body",
+			true,
+			{ name: "auto", args: "" },
+			"agent",
+		);
 
 		expect(session.getUserMessagesForBranching()).toEqual([
 			{ entryId: expect.any(String), text: "first" },
