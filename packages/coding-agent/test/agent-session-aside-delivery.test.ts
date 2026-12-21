@@ -569,6 +569,42 @@ describe("AgentSession aside delivery", () => {
 		expect(transcriptCount(session, "SUPPRESSED_ASIDE")).toBe(1);
 	});
 
+	it("an idle aside starts a turn after an interrupt delivered the queued steer, until the user stops a run again", async () => {
+		const firstStarted = Promise.withResolvers<void>();
+		const laterStarted = Promise.withResolvers<void>();
+		const { session, mock } = createSession({
+			responses: [
+				stall(firstStarted),
+				{ content: ["steer answered"] },
+				{ content: ["aside answered"] },
+				stall(laterStarted),
+			],
+		});
+		const run = session.prompt("go");
+		await firstStarted.promise;
+		await session.steer("QUEUED_STEER");
+		await session.abort({ reason: USER_INTERRUPT_LABEL, deliverQueuedMessages: true });
+		await run;
+		await session.waitForIdle();
+		expect(mock.calls).toHaveLength(2);
+		expect(sent(mock, 1)).toContain("QUEUED_STEER");
+
+		await session.sendCustomMessage(extAside("WAKE_ASIDE"), { deliverAs: "aside", triggerTurn: false });
+		await session.waitForIdle();
+		expect(mock.calls).toHaveLength(3);
+		expect(sent(mock, 2)).toContain("WAKE_ASIDE");
+		expect(transcriptCount(session, "WAKE_ASIDE")).toBe(1);
+
+		const stopped = session.prompt("more");
+		await laterStarted.promise;
+		await session.abort({ reason: USER_INTERRUPT_LABEL, deliverQueuedMessages: true });
+		await stopped;
+		await session.sendCustomMessage(extAside("STOPPED_ASIDE"), { deliverAs: "aside", triggerTurn: false });
+		await session.waitForIdle();
+		expect(mock.calls).toHaveLength(4);
+		expect(transcriptCount(session, "STOPPED_ASIDE")).toBe(1);
+	});
+
 	it("sendCustomMessage(deliverAs: 'aside') reports false when the agent-initiated turn never dispatches", async () => {
 		// An abort racing the usage-aware preflight returns before agent.prompt; callers treating the
 		// boolean as proof of dispatched work (RPC's hasAgentMessageTask gate) must see false.

@@ -73,7 +73,7 @@ describe("title generator", () => {
 		expect(await titleWith(sonnet(), "Investigate the resolver")).toBe("Structured Title");
 		const [, request, options] = complete.mock.calls[0]!;
 		expect((request as { tools?: unknown }).tools).toBeUndefined();
-		expect(options).toMatchObject({ disableReasoning: true });
+		expect(options).toMatchObject({ disableReasoning: true, oneOff: true });
 		expect((options as { toolChoice?: unknown }).toolChoice).toBeUndefined();
 		expect(request.messages.map(message => message.role)).toEqual(["user"]);
 	});

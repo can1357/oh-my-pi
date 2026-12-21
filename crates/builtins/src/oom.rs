@@ -18,10 +18,11 @@
 //! lowering does (`CAP_SYS_RESOURCE`), so it is never undone.
 //!
 //! Spawns raise it in the child before `exec` ([`raise_self`], [`prepare`]),
-//! so while raising is on they fork instead of using `posix_spawn`, which has
-//! no such hook. A write from the parent after the spawn would race the
-//! program: a shell's first children (`sh -c`, a pipeline) often start
-//! before it lands and keep the host's score.
+//! so while raising is on they do not use `posix_spawn`, which has no such
+//! hook: the shell starts programs from a `CLONE_VM | CLONE_VFORK` child where
+//! it can, and the rest fork. A write from the parent after the spawn would
+//! race the program: a shell's first children (`sh -c`, a pipeline) often
+//! start before it lands and keep the host's score.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -51,6 +52,11 @@ pub fn enabled() -> bool {
 /// allocation-free; failures are ignored. The descriptor it opens is closed
 /// before it returns, so it may run before or after the child's descriptor
 /// setup.
+///
+/// A child that shares the host's memory (`CLONE_VM`) may call this only if it
+/// was also made with `CLONE_VFORK`: the kernel applies a new score to every
+/// process sharing the memory, and exempts only vfork children. Without that
+/// flag the host's own score would rise too.
 pub fn raise_self() {
 	#[cfg(target_os = "linux")]
 	if enabled() {

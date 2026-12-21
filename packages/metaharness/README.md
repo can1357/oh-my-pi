@@ -340,8 +340,9 @@ known-correct fix for a failed task), `--concurrency` (default 8).
   in the same container or VM, so both runners set
   `OMP_DAEMON_IDLE_GRACE_MS` to 24 h for the omp process: services the agent
   started with the bash tool's `name` stay up until teardown instead of
-  stopping 3 s after omp exits. An explicit `--env OMP_DAEMON_IDLE_GRACE_MS=<ms>`
-  wins.
+  stopping 3 s after omp exits. Non-interactive omp runs already keep services
+  persistent via `launch.persist`; this grace is the backstop for interactive
+  runs. An explicit `--env OMP_DAEMON_IDLE_GRACE_MS=<ms>` wins.
 - **The agent is told its real time limit.** When Harbor enforces an agent
   timeout other than the task's own (`--timeout-multiplier`,
   `-- --agent-timeout-multiplier`), the instruction ends with a note
