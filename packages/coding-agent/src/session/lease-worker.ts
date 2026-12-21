@@ -1,11 +1,13 @@
 import { parentPort } from "node:worker_threads";
-import { hasFsCode, isEacces } from "@oh-my-pi/pi-utils";
 import { consumeWorkerInbox } from "@oh-my-pi/pi-utils/worker-host";
-import { DaemonRejectedError, probeDaemon } from "../daemon/client";
+import { DaemonRejectedError, DaemonRestartingError, probeDaemon } from "../daemon/client";
 import { DAEMON_DIR_ENV, DAEMON_TCP_ENV, type DaemonClient, type DaemonTunnel } from "../daemon/protocol";
 import { JsonLineDecoder } from "../mcp/host/contract";
-import type { LeaseReply, LeaseRequest, LeaseWorkerEvent, LeaseWorkerInput } from "./lease-transport";
+import type { LeaseReply, LeaseRequest, LeaseWorkerEvent, LeaseWorkerInput } from "./lease-client";
 import { type MoveControl, SESSION_LEASES_CAPABILITY, SESSION_LEASES_KIND } from "./move-control";
+
+/** How long a probe that found no usable daemon holds back the next one. */
+const PROBE_RETRY_MS = 1_000;
 
 if (!parentPort) throw new Error("Session lease worker requires a parent port");
 const host = parentPort;
@@ -16,10 +18,9 @@ let listener: DaemonTunnel | undefined;
 let lost = false;
 let nextProbeAt = 0;
 
-class InvalidLeaseReply extends Error {}
-
-// A dead control channel invalidates *all* claims from this connection. The
-// host tests the shared flag before each managed append, even mid-event-loop.
+// A dead control channel ends *all* claims from this connection; the daemon keeps
+// them for this process a while. The host tests the shared flag before each managed
+// append, even mid-event-loop, and claims them again through a new bridge.
 function disconnect(error: unknown): void {
 	if (lost) return;
 	lost = true;
@@ -32,10 +33,10 @@ function disconnect(error: unknown): void {
 	} satisfies LeaseWorkerEvent);
 }
 
-async function call(request: LeaseRequest): Promise<LeaseReply> {
+async function call(request: LeaseRequest): Promise<boolean | boolean[] | null | undefined> {
 	if (lost) throw new Error("Session lease daemon connection was lost");
 	if (!daemon) {
-		if (performance.now() < nextProbeAt) return { kind: "offline" };
+		if (performance.now() < nextProbeAt) return null;
 		daemon = await probeDaemon({
 			strict: true,
 			capability: SESSION_LEASES_CAPABILITY,
@@ -51,17 +52,14 @@ async function call(request: LeaseRequest): Promise<LeaseReply> {
 		}
 		if (!daemon) {
 			// A legacy daemon can stay up for hours; don't handshake on every append.
-			nextProbeAt = performance.now() + 1_000;
-			return { kind: "offline" };
+			nextProbeAt = performance.now() + PROBE_RETRY_MS;
+			return null;
 		}
 	}
 	if (request.method === "claim" && !listener) {
-		const channel = await daemon.call<unknown>(SESSION_LEASES_KIND, "listen", {});
-		if (typeof channel !== "string" || !channel)
-			throw new InvalidLeaseReply("Invalid daemon session lease listen reply");
-		const opened = await daemon.open({ kind: SESSION_LEASES_KIND, scope: { kind: "global" }, key: "room" });
-		if (!opened?.unit?.id) throw new InvalidLeaseReply("Invalid daemon session lease open reply");
-		listener = await daemon.attach(opened.unit.id, channel);
+		const channel = await daemon.call<string>(SESSION_LEASES_KIND, "listen", {});
+		const { unit } = await daemon.open({ kind: SESSION_LEASES_KIND, scope: { kind: "global" }, key: "room" });
+		listener = await daemon.attach(unit.id, channel);
 		const decoder = new JsonLineDecoder();
 		listener.start(chunk => {
 			try {
@@ -74,15 +72,21 @@ async function call(request: LeaseRequest): Promise<LeaseReply> {
 			}
 		}, disconnect);
 	}
-	if (lost || (request.method === "claim" && Atomics.compareExchange(state, 3, 0, 1) !== 0)) {
-		throw new Error("Session lease daemon connection was lost");
-	}
-	return { kind: "result", value: await daemon.call<unknown>(SESSION_LEASES_KIND, request.method, request.params) };
+	const result = await daemon.call<unknown>(SESSION_LEASES_KIND, request.method, request.params);
+	if (request.method === "release" || request.method === "updateOwner") return undefined;
+	if (request.method === "claim" && typeof result === "boolean") return result;
+	if (
+		request.method === "probe" &&
+		Array.isArray(result) &&
+		result.length === request.params.ids.length &&
+		result.every(v => typeof v === "boolean")
+	)
+		return result;
+	throw new Error(`Invalid daemon session lease ${request.method} reply`);
 }
 
 async function answer(message: LeaseRequest): Promise<LeaseReply> {
 	try {
-<<<<<<< HEAD
 		return { result: await call(message) };
 	} catch (error) {
 		if (error instanceof DaemonRestartingError) {
@@ -100,22 +104,6 @@ async function answer(message: LeaseRequest): Promise<LeaseReply> {
 		// an unanswered claim live until the connection is closed.
 		if (!(error instanceof DaemonRejectedError) || message.method === "release") disconnect(error);
 		return { error: error instanceof Error ? error.message : String(error) };
-=======
-		reply = await call(message);
-	} catch (error) {
-		const detail = error instanceof Error ? error.message : String(error);
-		const rejected =
-			error instanceof DaemonRejectedError ||
-			error instanceof InvalidLeaseReply ||
-			error instanceof SyntaxError ||
-			error instanceof TypeError ||
-			isEacces(error) ||
-			hasFsCode(error, "EPERM");
-		reply = rejected
-			? { kind: "rejected", error: detail }
-			: { kind: "lost", error: detail, claimSubmitted: Atomics.load(state, 3) === 1 };
-		if (!(error instanceof DaemonRejectedError) || message.method === "release") disconnect(error);
->>>>>>> 6266b8bba5 (fix(coding-agent): restore the typed-reply lease rework after the main rebase)
 	}
 }
 

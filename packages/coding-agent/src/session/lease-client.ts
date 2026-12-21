@@ -1,4 +1,3 @@
-<<<<<<< HEAD
 import * as fs from "node:fs";
 import { MessageChannel, receiveMessageOnPort } from "node:worker_threads";
 import { getSessionsDir } from "@oh-my-pi/pi-utils/dirs";
@@ -271,10 +270,6 @@ function waitPast(state: Int32Array, seen: number, timeoutMs: number): boolean {
 	}
 }
 
-// A wedged endpoint must not freeze the main thread on every retry. Cap the attempts a
-// lost connection costs each lease before it fences the profile like any refused claim.
-const MAX_LOST_ENROLLMENTS = 3;
-
 const bridges = new Map<string, LeaseBridge>();
 const STALL_MIN_MS = 1_000;
 const STALL_MAX_MS = 60_000;
@@ -328,15 +323,11 @@ const offline = new Map<HeldLease, string>();
 // A refused enrollment must also stop that descriptor from writing unlocked.
 const failedProfiles = new Map<string, Set<HeldLease>>();
 let retry: Timer | undefined;
-let lostEnrollments = 0;
 
 function stopEmptyRetry(): void {
 	if (!offline.size && retry) {
 		clearInterval(retry);
 		retry = undefined;
-		// Only a drained queue or a successful enrollment clears the budget;
-		// releasing one lease must not renew it for the leases still pending.
-		lostEnrollments = 0;
 	}
 }
 
@@ -348,71 +339,6 @@ function failEnrollment(lease: HeldLease, error: unknown): void {
 	logger.error("Could not enroll an offline session lease", { error: lease.error.message });
 }
 
-<<<<<<< HEAD
-=======
-function enrollOffline(client: LeaseBridge): void {
-	// A bridge already lost never sent this claim. It charges no budget.
-	if (client.lost) return;
-	// Claims made through this connection die with it. Requeue them if it drops mid-pass.
-	const enrolled: [HeldLease, string][] = [];
-	for (const [lease, endpoint] of offline) {
-		if (endpoint !== client.endpoint) continue;
-		try {
-			const granted = client.request({
-				method: "claim",
-				params: { profile: lease.profile, key: lease.key, session: lease.session },
-			});
-			if (granted === null) return; // Endpoint present but still no running daemon.
-			if (!granted) {
-				// A definitive refusal must fence even if the connection drops right after the reply.
-				failEnrollment(lease, new Error(`Another writer holds ${lease.key}; cannot enroll an offline session`));
-				offline.delete(lease);
-				continue;
-			}
-			lease.client = client;
-		} catch (error) {
-			// A lost connection refused nothing, and the daemon dropped any claim it made. The
-			// retry timer enrolls the lease through a new connection.
-			if (client.lost) {
-				lostEnrollments++;
-				logger.warn(
-					`Lost the daemon connection while enrolling an offline session lease (attempt ${lostEnrollments} of ${MAX_LOST_ENROLLMENTS}); retrying`,
-					{ error: error instanceof Error ? error.message : String(error) },
-				);
-				let fenced: string | undefined;
-				if (lostEnrollments >= MAX_LOST_ENROLLMENTS) {
-					fenced = lease.profile;
-					logger.error(
-						`Session lease enrollment lost its daemon connection ${lostEnrollments} times; fencing ${lease.profile}`,
-					);
-					failEnrollment(lease, error);
-					offline.delete(lease);
-					// The profile is fenced. Its remaining queued leases must not keep blocking on the same endpoint.
-					const pending = [...offline];
-					for (const [queued] of pending) {
-						if (queued.profile !== fenced) continue;
-						failEnrollment(queued, error);
-						offline.delete(queued);
-					}
-					// The fenced lease left the queue. Drain it fully so a later
-					// offline session does not inherit the exhausted budget.
-					stopEmptyRetry();
-				}
-				for (const [claimed, address] of enrolled) {
-					claimed.client = undefined;
-					if (claimed.profile !== fenced) offline.set(claimed, address);
-				}
-				return;
-			}
-			failEnrollment(lease, error);
-		}
-		offline.delete(lease);
-		enrolled.push([lease, endpoint]);
-	}
-	lostEnrollments = 0;
-}
-
->>>>>>> 639999eb47 (fix(coding-agent): cap lost offline lease enrollments before fencing the profile)
 /**
  * The endpoint's bridge after enrolling its offline claims. Enrollment can lose the bridge (a restarting
  * daemon refused the claim), so it is resolved again for the caller's own request.
@@ -565,7 +491,7 @@ export function probeSessionLeases(ids: readonly string[], profile = getSessions
 	return report;
 }
 
-export function isSessionLeaseHeld(id: string): boolean {
+export function isSessionLeaseHeld(id: string): boolean | null {
 	const { held, unknown } = probeSessionLeases([id]);
 	return unknown.length ? null : held.length !== 0;
 }
@@ -594,17 +520,3 @@ export async function smokeTestSessionLeaseWorker(peer: DaemonClient): Promise<v
 		await peer.call(SESSION_LEASES_KIND, "release", params);
 	}
 }
-=======
-async function applyControl(control: MoveControl): Promise<void> {
-	if (control.phase === "freeze") {
-		for (const id of control.ids) {
-			if (heldKeys.get(`session:${id}`)?.rawHolders) {
-				throw new Error(`Session ${id} has an uncooperative session holder`);
-			}
-		}
-	}
-	// Storage loads the move runtime only when a move arrives.
-	const { applyMoveControl }: typeof LiveProjectMove = require("./live-project-move");
-	await applyMoveControl(control);
-}
->>>>>>> 6266b8bba5 (fix(coding-agent): restore the typed-reply lease rework after the main rebase)
