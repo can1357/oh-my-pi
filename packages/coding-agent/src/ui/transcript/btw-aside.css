@@ -1,0 +1,13 @@
+/*
+ * A mid-turn /btw answer in Tern (`omp.btw.aside`): the agent's own output face behind a 2px accent rail, so it
+ * reads as a reply that is not the agent's turn.
+ */
+[data-role="omp.btw.aside"] {
+	border-left: 2px solid var(--accent);
+	padding-left: 12px;
+}
+
+/* What it passed reached main: the rail takes the node's tone (`success`). */
+[data-role="omp.btw.aside"][data-tone] {
+	border-left-color: var(--tc);
+}
