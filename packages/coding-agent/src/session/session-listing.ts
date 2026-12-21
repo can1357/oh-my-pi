@@ -1734,15 +1734,15 @@ async function resolveStableRealPath(
 		if (linkStat.isSymbolicLink()) {
 			// realpath(3) on a multiply-linked inode can name any of its hardlinks on
 			// macOS, so resolve the link as text and give the target the same
-			// parent-directory treatment. Resolving the link's own directory first keeps
-			// leading `..` segments aligned with the kernel; `..` after a symlink
-			// component inside the target is still normalized lexically. Depth-bounded:
-			// dedupeRealPaths also runs on files nobody has stat'ed, and a link loop
-			// could reach it.
+			// parent-directory treatment. Join without normalizing `..`: the recursive
+			// pass resolves the target's parent with realpath, following any directory
+			// symlink before applying the leading `..`. Depth-bounded: dedupeRealPaths
+			// also runs on files nobody has stat'ed, and a link loop could reach it.
 			if (depth >= 32) return path.resolve(original);
 			const linkDir = path.dirname(file);
 			const realLinkDir = await realDirOf(linkDir, realDirs);
-			const target = path.resolve(realLinkDir, await fs.promises.readlink(file));
+			const link = await fs.promises.readlink(file);
+			const target = path.isAbsolute(link) ? link : `${realLinkDir}${path.sep}${link}`;
 			return await resolveStableRealPath(target, realDirs, depth + 1, original);
 		}
 		// Resolve the parent directory, not the file itself: on macOS F_GETPATH on a

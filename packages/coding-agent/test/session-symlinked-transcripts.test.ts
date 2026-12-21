@@ -86,6 +86,33 @@ describe.skipIf(!SYMLINKS_USABLE)("a transcript that is a symlink", () => {
 		expect(names.filter(name => name.startsWith("alias-"))).toHaveLength(1);
 	});
 
+	it("resolves `..` in a symlink target after its directory symlink", async () => {
+		const bucket = path.join(sessionsDir, "project");
+		const other = path.join(sessionsDir, "other");
+		const unrelatedId = "0198aaaa-0000-7000-8000-000000000002";
+		await fs.mkdir(path.join(other, "sub"), { recursive: true });
+		await fs.mkdir(bucket, { recursive: true });
+		await fs.symlink("../other/sub", path.join(bucket, "dirlink"));
+		const entry = (id: string) => [
+			{ type: "session", version: CURRENT_SESSION_VERSION, id, timestamp: "2026-10-15", cwd: "/tmp" },
+			{
+				type: "message",
+				id: "u0",
+				parentId: null,
+				timestamp: "2026-10-15",
+				message: { role: "user", content: "ping", timestamp: 0 },
+			},
+		];
+		await writeJsonl(path.join(other, SESSION_NAME), entry(SESSION_ID));
+		await writeJsonl(path.join(bucket, SESSION_NAME), entry(unrelatedId));
+		const alias = path.join(bucket, "alias.jsonl");
+		await fs.symlink(`dirlink/../${SESSION_NAME}`, alias);
+
+		const listing = await listAllSessionsForPicker(storage, new Set(), sessionsDir);
+		const sessions = await listing.complete;
+		expect(sessions.map(session => session.id).sort()).toEqual([SESSION_ID, unrelatedId].sort());
+	});
+
 	it("does not follow a bucket symlink out of the sessions root", async () => {
 		const outside = root.join("outside");
 		await fs.mkdir(outside);
