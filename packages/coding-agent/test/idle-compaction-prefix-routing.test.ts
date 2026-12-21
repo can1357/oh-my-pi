@@ -114,6 +114,7 @@ describe("prefix-aware idle compaction routing", () => {
 		const { session } = harness.create({
 			sessionManager,
 			settings: {
+				"spotlight.experiment.enabled": true,
 				"compaction.idleEnabled": true,
 				"compaction.idleMethodOrder": ["soft", "spotlight"],
 				"compaction.idleThresholdTokens": 1,
@@ -474,6 +475,7 @@ describe("prefix-aware idle compaction routing", () => {
 		const { session } = harness.create({
 			sessionManager,
 			settings: {
+				"spotlight.experiment.enabled": true,
 				"compaction.idleEnabled": true,
 				"compaction.idleMethodOrder": ["spotlight", "shake"],
 				"compaction.idleThresholdTokens": 500,
@@ -610,12 +612,30 @@ describe("prefix-aware idle compaction routing", () => {
 		};
 
 		// Without Stencil auth (no env var, no stencil authStorage entry, not in Tern), Spotlight is unavailable.
-		expect(spotlightSessionAccess(session.settings, undefined, "anthropic", {})).toBe("unavailable");
+		const spotlightOn = { "spotlight.experiment.enabled": true };
+		expect(spotlightSessionAccess(Settings.isolated(spotlightOn), undefined, "anthropic", {})).toBe("unavailable");
 		expect(
-			spotlightSessionAccess(Settings.isolated({ "models.noSpotlight": true }), undefined, "anthropic", {
-				STENCIL_API_KEY: "valid-token",
-			}),
+			spotlightSessionAccess(
+				Settings.isolated({ ...spotlightOn, "models.noSpotlight": true }),
+				undefined,
+				"anthropic",
+				{ STENCIL_API_KEY: "valid-token" },
+			),
 		).toBe("unavailable");
+		// A credential alone does not turn Spotlight on: with the setting off, nothing may call it.
+		const credentialed = { "spotlight.url": "http://disabled-compaction.test/v1/spotlight" };
+		const credentialEnv = { STENCIL_API_KEY: "valid-token" };
+		expect(spotlightSessionAccess(Settings.isolated(credentialed), undefined, "anthropic", credentialEnv)).toBe(
+			"unavailable",
+		);
+		expect(
+			spotlightSessionAccess(
+				Settings.isolated({ ...credentialed, ...spotlightOn }),
+				undefined,
+				"anthropic",
+				credentialEnv,
+			),
+		).toBe("unknown");
 		vi.spyOn(session, "isSpotlightCompactionAvailable").mockReturnValue(false);
 		vi.spyOn(session, "getPromptCacheStatus").mockReturnValue({
 			state: "cold",
@@ -645,7 +665,7 @@ describe("prefix-aware idle compaction routing", () => {
 
 		// Verify 403 waitlisted denial immediately disables Spotlight availability for that Stencil account.
 		const deniedUrl = "http://waitlisted-compaction.test/v1/spotlight";
-		const waitlistedSettings = Settings.isolated({ "spotlight.url": deniedUrl });
+		const waitlistedSettings = Settings.isolated({ ...spotlightOn, "spotlight.url": deniedUrl });
 		const deniedToken = "waitlisted-compaction-token";
 		expect(spotlightSessionAccess(waitlistedSettings, undefined, "anthropic", { STENCIL_API_KEY: deniedToken })).toBe(
 			"unknown",

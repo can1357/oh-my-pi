@@ -5,4 +5,5 @@ export * from "./kiro";
 export * from "./openai-compatible";
 export * from "./pi-native";
 export * from "./protobuf";
+export * from "./subq";
 export * from "./typesafe";

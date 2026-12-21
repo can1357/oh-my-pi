@@ -19,7 +19,15 @@ import {
 } from "@oh-my-pi/pi-ai/providers/antigravity-cli/host";
 import type { McpToolOutput } from "@oh-my-pi/pi-ai/providers/antigravity-cli/mcp-bridge";
 import { StepWriter } from "@oh-my-pi/pi-ai/providers/antigravity-cli/step-writer";
-import type { AssistantMessage, Context, Message, Model, Tool, ToolResultMessage } from "@oh-my-pi/pi-ai/types";
+import type {
+	AssistantMessage,
+	Context,
+	Message,
+	Model,
+	ProviderSessionState,
+	Tool,
+	ToolResultMessage,
+} from "@oh-my-pi/pi-ai/types";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { TempDir } from "@oh-my-pi/pi-utils";
@@ -317,16 +325,17 @@ interface FakeTimer {
 
 class FakeTransport implements AgyTransport {
 	readonly connection: AgyConnection;
-	readonly exited: Promise<number>;
+	readonly #exit = Promise.withResolvers<number>();
+	readonly exited = this.#exit.promise;
 	closed = false;
 
 	constructor(connection: AgyConnection) {
 		this.connection = connection;
-		this.exited = new Promise<number>(() => undefined);
 	}
 
 	close(): void {
 		this.closed = true;
+		this.#exit.resolve(0);
 	}
 }
 
@@ -1085,6 +1094,40 @@ describe("AgyHost on-disk conversations", () => {
 			expect(promptText(prompts[1]!)).not.toContain("conversation-checkpoint");
 		} finally {
 			second.close();
+			fs.rmSync(harness.geminiDir, { recursive: true, force: true });
+		}
+	});
+
+	it("releasing a side session stops its agy and deletes its fork while the main session continues", async () => {
+		const harness = new Harness();
+		const prompts: ContentBlock[][] = [];
+		const options = { schedule: harness.schedule, startTransport: toolLoop(harness, prompts) };
+		const states = new Map<string, ProviderSessionState>();
+		const main = new AgyHost(options, { id: "main", key: "main-key", states });
+		const side = new AgyHost(options, { id: "main:side", key: "side-key", states });
+		states.set("main-key", main).set("side-key", side);
+		try {
+			const messages: Message[] = [user("read a")];
+			const parked = await run(main, harness, messages, harness.geminiDir, "v1");
+			messages.push(parked.output, readResult(parked.output, "contents of a"));
+			await run(side, harness, messages, harness.geminiDir, "v1");
+			const mainStore = conversationStorePath(harness.geminiDir, harness.sessions[0]!);
+			const forkStore = conversationStorePath(harness.geminiDir, harness.loadSessions[0]!);
+			expect(fs.existsSync(forkStore)).toBe(true);
+
+			expect(main.releaseSession("main:side")).toBeUndefined();
+			const cleanup = side.releaseSession("main:side");
+
+			expect([...states.keys()]).toEqual(["main-key"]);
+			expect(harness.transports.map(transport => transport.closed)).toEqual([false, true]);
+			await cleanup;
+			expect(fs.existsSync(forkStore)).toBe(false);
+			expect(fs.existsSync(mainStore)).toBe(true);
+			const answer = await run(main, harness, messages, harness.geminiDir, "v1");
+			expect(answer.output.stopReason).toBe("stop");
+		} finally {
+			main.close();
+			side.close();
 			fs.rmSync(harness.geminiDir, { recursive: true, force: true });
 		}
 	});
