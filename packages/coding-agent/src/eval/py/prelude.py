@@ -873,8 +873,13 @@ if "__omp_prelude_loaded__" not in globals():
                     raise result
         return results
 
-    # Async in the JS prelude; the runner drops a stray `await` on direct calls.
-    __omp_register_sync_helpers(read, write, output, wait, sh)  # type: ignore[name-defined]
+    # JS awaits these; the Python implementations are synchronous, so the runner
+    # drops a stray `await`. `wait` is not one of them: its bridge call blocks
+    # until the handles settle, and doing that on the kernel loop stalls every
+    # other cell. `await wait(...)` (and a bare `wait(...)` in a cell) runs that
+    # call off the loop instead.
+    __omp_register_sync_helpers(read, write, output, sh)  # type: ignore[name-defined]
+    __omp_register_offloaded_helpers(wait)  # type: ignore[name-defined]
 
     def completion(prompt, *, model="default", system=None, schema=None):
         """Start a stateless completion and return its handle."""

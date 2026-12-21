@@ -126,6 +126,100 @@ describe("Python runner request dispatch", () => {
 		expect((await runner.cell("verify", "assert seed == 44")).at(-1)?.status).toBe("ok");
 	});
 
+	it.skipIf(!posix)(
+		"runs a sibling cell while wait() is parked on the bridge",
+		async () => {
+			// The fetch handler reads these at call time, so each scenario can install a fresh pair.
+			const gate = {
+				entered: Promise.withResolvers<void>(),
+				release: Promise.withResolvers<void>(),
+			};
+			const server = Bun.serve({
+				hostname: "127.0.0.1",
+				port: 0,
+				fetch: async request => {
+					const body = (await request.json()) as { name?: string };
+					if (body.name === "__completion__") return Response.json({ ok: true, value: { id: "c1" } });
+					if (body.name === "__wait__") {
+						gate.entered.resolve();
+						await gate.release.promise;
+						return Response.json({ ok: true, value: { items: [{ status: "completed", text: "done" }] } });
+					}
+					return Response.json({ ok: false, error: `unexpected ${body.name ?? "call"}` });
+				},
+			});
+			try {
+				await using runner = spawnRunner();
+				const env = {
+					PI_TOOL_BRIDGE_URL: server.url.toString(),
+					PI_TOOL_BRIDGE_TOKEN: "test-token",
+					PI_TOOL_BRIDGE_SESSION: "test-session",
+				};
+				const prelude = await Bun.file(new URL("../../../src/eval/py/prelude.py", import.meta.url)).text();
+				expect((await runner.cell("prelude", prelude, { env })).at(-1)).toMatchObject({ status: "ok" });
+				expect(
+					(
+						await runner.cell(
+							"probe-setup",
+							[
+								"import threading",
+								"from types import SimpleNamespace",
+								"state = 1",
+								"sibling_ran = threading.Event()",
+								"def _probe():",
+								"    # Bound only: a yielding wait sets the event at once; a blocking one never does.",
+								"    return sibling_ran.wait(2)",
+								"__omp_tools__ = {'probe': SimpleNamespace(fn=_probe)}",
+							].join("\n"),
+						)
+					).at(-1),
+				).toMatchObject({ status: "ok" });
+
+				// Both forms must leave the loop. `await wait(...)` used to be rewritten into the blocking call.
+				for (const call of ["await wait(handle)", "wait(handle)"]) {
+					gate.entered = Promise.withResolvers<void>();
+					gate.release = Promise.withResolvers<void>();
+					const id = call.startsWith("await") ? "awaited" : "bare";
+					runner.send({
+						id,
+						code: ["sibling_ran.clear()", 'handle = completion("x")', `print(${call}, flush=True)`].join("\n"),
+					});
+					await gate.entered.promise;
+					runner.send({ id: `${id}-sibling`, code: "sibling_ran.set()\nprint('sibling', state, flush=True)" });
+					runner.send({ id: `${id}-probe`, type: "tool", op: "call", name: "probe", args: {} });
+
+					const wanted = new Set([id, `${id}-sibling`, `${id}-probe`]);
+					const dones = new Map<string, RunnerFrame>();
+					const errors: RunnerFrame[] = [];
+					let probeValue: unknown;
+					let siblingOut = "";
+					let waitOut = "";
+					while (dones.size < wanted.size) {
+						const frame = await runner.nextFrame();
+						if (frame.type === "error" && frame.id && wanted.has(frame.id)) errors.push(frame);
+						if (frame.type === "reply" && frame.id === `${id}-probe`)
+							probeValue = (frame as RunnerFrame & { value?: unknown }).value;
+						if (frame.type === "stdout" && frame.id === `${id}-sibling`) siblingOut += frame.data ?? "";
+						if (frame.type === "stdout" && frame.id === id) waitOut += frame.data ?? "";
+						if (frame.type === "done" && frame.id && wanted.has(frame.id) && !dones.has(frame.id))
+							dones.set(frame.id, frame);
+						if (frame.type === "done" && frame.id === `${id}-probe`) gate.release.resolve();
+					}
+					expect(errors).toEqual([]);
+					// True only if the sibling ran while the bridge call was still in flight.
+					expect(probeValue).toEqual({ ok: true, value: true });
+					expect(siblingOut).toContain("sibling 1");
+					expect(waitOut).toContain("['done']");
+					expect(dones.get(id)).toMatchObject({ status: "ok", cancelled: false });
+				}
+			} finally {
+				gate.release.resolve();
+				server.stop(true);
+			}
+		},
+		20_000,
+	);
+
 	it("runs a cell whose session cwd no longer exists, with a warning", async () => {
 		await using runner = spawnRunner();
 		const frames = await runner.cell("gone", "print('ran')", { cwd: "/nonexistent/omp-missing-cwd" });
