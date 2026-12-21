@@ -736,7 +736,13 @@ export class ChainJudge implements Judge {
 				return await untilAborted(candidateSignal, () => run(judge, kind, candidate.model, prepared));
 			} catch (error) {
 				if (signal?.aborted) {
-					throw signal.reason instanceof Error ? signal.reason : new AIError.AbortError("judgment aborted");
+					const reason = signal.reason;
+					// A wave deadline can expire before the attempt timer arms its fallback; record
+					// the timeout so the next wave skips this route and reaches the configured fallback.
+					if (timeout !== undefined && reason instanceof Error && reason.name === "TimeoutError") {
+						timeouts.set(timeoutKey, Date.now() + CANDIDATE_TIMEOUT_COOLDOWN_MS);
+					}
+					throw reason instanceof Error ? reason : new AIError.AbortError("judgment aborted");
 				}
 				const timedOut =
 					timeout !== undefined && (timeout.aborted || (error instanceof Error && error.name === "TimeoutError"));
