@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Live shell-visualization progress frames are now bounded: a trace that grows past 256 KiB stops carrying expanded values, keeps only the newest replay records that fit the frame cap (`historyTruncated`), and frames omit the trace entirely when even the stripped structure exceeds it — a long-running loop no longer floods RPC stdout with multi-megabyte frames every poll ([#23127](https://github.com/can1357/oh-my-pi/pull/23127) by [@koeria](https://github.com/koeria))
+
 ## [19.8.8] - 2026-12-21
 
 ### Fixed
