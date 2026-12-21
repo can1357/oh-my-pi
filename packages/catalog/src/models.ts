@@ -139,6 +139,27 @@ export function getModelPricingStatus(model: Pick<Model<Api>, "cost" | "pricingS
 }
 
 /**
+ * The least expensive of `models` by effective input plus output price, for callers that fall back to any
+ * eligible model. Rows without a rate card rank last (a declared free row prices at 0); when none is priced,
+ * the first model is returned. Ties keep the earlier model.
+ */
+export function pickCheapestModel<T extends Pick<Model<Api>, "cost" | "pricingStatus">>(
+	models: readonly T[],
+): T | undefined {
+	let cheapest: T | undefined;
+	let cheapestPrice = Number.POSITIVE_INFINITY;
+	for (const model of models) {
+		if (getModelPricingStatus(model) === "unknown") continue;
+		const { input, output } = getEffectiveTokenCost(model.cost);
+		if (input + output < cheapestPrice) {
+			cheapest = model;
+			cheapestPrice = input + output;
+		}
+	}
+	return cheapest ?? models[0];
+}
+
+/**
  * The base token card in force at `timestamp` (Unix ms, default now): the
  * latest due `timeBased` effective rate, else the row's own legs. Price
  * displays read this rather than the scalar legs, which keep the card current
