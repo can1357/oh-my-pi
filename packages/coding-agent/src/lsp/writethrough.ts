@@ -16,6 +16,7 @@ import {
 	DEFAULT_LSP_SOURCE_POLICY,
 	getConfig,
 	getServersForFile,
+	type LspRoot,
 	type LspSourcePolicy,
 	resolveLspRoot,
 	UnsafeLspRootError,
@@ -425,11 +426,11 @@ async function fetchDiagnosticsWithDeferral(args: {
  * that cwd is too broad to be a workspace. A file in no project keeps the cwd, where only
  * file-scoped linters apply.
  */
-async function resolveWriteRoot(cwd: string, dst: string, policy: LspSourcePolicy): Promise<string> {
+async function resolveWriteRoot(cwd: string, dst: string, policy: LspSourcePolicy): Promise<LspRoot> {
 	try {
 		return await resolveLspRoot(cwd, dst, policy);
 	} catch (error) {
-		if (error instanceof UnsafeLspRootError) return cwd;
+		if (error instanceof UnsafeLspRootError) return { root: cwd, policy };
 		throw error;
 	}
 }
@@ -450,8 +451,10 @@ async function runLspWritethrough(
 ): Promise<WritethroughResult> {
 	const { enableFormat, enableDiagnostics } = options;
 	const contentAlreadyWritten = runOptions?.contentAlreadyWritten ?? false;
-	const cwd =
-		enableFormat || enableDiagnostics ? await resolveWriteRoot(sessionCwd, dst, options.sourcePolicy) : sessionCwd;
+	const { root: cwd, policy: sourcePolicy } =
+		enableFormat || enableDiagnostics
+			? await resolveWriteRoot(sessionCwd, dst, options.sourcePolicy)
+			: { root: sessionCwd, policy: options.sourcePolicy };
 	const documentPath = await workspaceDocumentPath(cwd, dst);
 
 	let finalContent = content;
@@ -499,7 +502,7 @@ async function runLspWritethrough(
 		return { finalContent, diagnostics: undefined };
 	}
 
-	const config = getConfig(cwd, options.sourcePolicy);
+	const config = getConfig(cwd, sourcePolicy);
 	// Match extensions and nested root markers on the input path, as the lsp tool does.
 	const servers = getServersForFile(config, dst);
 

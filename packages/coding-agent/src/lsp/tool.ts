@@ -53,6 +53,7 @@ import {
 	describeMissingServers,
 	getConfig,
 	getServersForFile,
+	type LspRoot,
 	resolveLspRoot,
 	UnsafeLspRootError,
 } from "./config";
@@ -457,7 +458,7 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 			throw new ToolAbortError();
 		};
 
-		const sourcePolicy = cfgOperatorLspSources.get(this.session.settings);
+		const sessionPolicy = cfgOperatorLspSources.get(this.session.settings);
 		// A real path may contain glob characters (e.g. Next.js `app/[slug]/page.tsx`).
 		const candidatePath = file && file !== "*" ? resolveToCwd(file, this.session.cwd) : undefined;
 		const targetPath =
@@ -470,19 +471,20 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 				)))
 				? candidatePath
 				: undefined;
-		let workspaceRoot: string;
+		let lspRoot: LspRoot;
 		try {
-			workspaceRoot = await resolveLspRoot(this.session.cwd, targetPath, sourcePolicy);
+			lspRoot = await resolveLspRoot(this.session.cwd, targetPath, sessionPolicy);
 		} catch (error) {
 			if (!(error instanceof UnsafeLspRootError)) throw error;
 			// Independent linters do not initialize or index an LSP workspace.
-			const fallback = getConfig(this.session.cwd, sourcePolicy);
+			const fallback = getConfig(this.session.cwd, sessionPolicy);
 			const servers = targetPath ? getServersForFile(fallback, targetPath) : [];
 			if (action !== "status" && (action !== "diagnostics" || servers.length === 0)) {
 				throw error;
 			}
-			workspaceRoot = this.session.cwd;
+			lspRoot = { root: this.session.cwd, policy: sessionPolicy };
 		}
+		const { root: workspaceRoot, policy: sourcePolicy } = lspRoot;
 		const config = getConfig(workspaceRoot, sourcePolicy);
 
 		// Status action doesn't need a file

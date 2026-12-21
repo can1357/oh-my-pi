@@ -651,11 +651,10 @@ describe("lsp regressions", () => {
 				const file = path.join(workspace, "src", "file.omp-root-probe");
 				fs.writeFileSync(file, "probe\n");
 
-				const root = await lspConfig.resolveLspRoot(cwd, file);
+				const { root } = await lspConfig.resolveLspRoot(cwd, file);
 				expect(root).toBe(workspace);
-				expect(await lspConfig.resolveLspRoot(cwd, path.join(workspace, "src", "missing.omp-root-probe"))).toBe(
-					workspace,
-				);
+				const missing = path.join(workspace, "src", "missing.omp-root-probe");
+				expect((await lspConfig.resolveLspRoot(cwd, missing)).root).toBe(workspace);
 				const server = fakeServer();
 				const client = await lspClient.getOrCreateClient(probeConfig, root, 1_000);
 				expect(server.received.find(message => message.method === "initialize")?.params).toMatchObject({
@@ -744,6 +743,53 @@ describe("lsp regressions", () => {
 			expect(server.messages("workspace/didChangeWatchedFiles").map(message => message.params)).toEqual([
 				{ changes: [{ uri: fileToUri(file), type: FileChangeType.Deleted }] },
 			]);
+		});
+
+		it.each(["project config", "local binary"])(
+			"never runs a server from the %s of a project outside a shared cwd",
+			async source => {
+				const shared = path.join(fixture.path(), "shared");
+				fs.mkdirSync(shared);
+				process.env.TEMP = shared;
+				const server = {
+					command: source === "project config" ? process.execPath : "outside-probe-ls",
+					fileTypes: [".outside-probe"],
+					rootMarkers: ["pyproject.toml"],
+				};
+				const configPath =
+					source === "project config"
+						? path.join(project, ".omp", "lsp.json")
+						: path.join(os.homedir(), "lsp.json");
+				fs.mkdirSync(path.dirname(configPath), { recursive: true });
+				fs.writeFileSync(configPath, JSON.stringify({ servers: { outside: server } }));
+				fs.writeFileSync(path.join(project, "pyproject.toml"), "");
+				fs.mkdirSync(path.join(project, ".venv", "bin"), { recursive: true });
+				fs.writeFileSync(path.join(project, ".venv", "bin", "outside-probe-ls"), "", { mode: 0o755 });
+
+				const fake = fakeServer();
+				const file = path.join(project, "src", "file.outside-probe");
+				const write = createLspWritethrough(shared, { enableFormat: true, enableDiagnostics: true });
+				expect((await write(file, "probe\n")).diagnostics).toBeUndefined();
+				expect(fs.readFileSync(file, "utf8")).toBe("probe\n");
+				expect(await runLsp({ action: "capabilities", file }, shared)).toContain(
+					"No language server found for this file",
+				);
+				expect(fake.spawnCount).toBe(0);
+			},
+		);
+
+		it("serves a project outside a shared cwd from user config without activating its virtual environment", async () => {
+			const shared = path.join(fixture.path(), "shared");
+			fs.mkdirSync(shared);
+			process.env.TEMP = shared;
+			const venv = path.join(project, ".venv");
+			fs.mkdirSync(venv);
+			fs.writeFileSync(path.join(venv, "pyvenv.cfg"), "");
+			const file = path.join(project, "file.omp-root-probe");
+			fs.writeFileSync(file, "probe\n");
+			const state = await runLsp({ action: "request", file, query: "test/state" }, shared);
+			expect(state).toContain(`"rootPath": "${project}"`);
+			expect(state).not.toContain(venv);
 		});
 
 		it("refuses workspace-wide calls and files outside a project from a shared cwd", async () => {

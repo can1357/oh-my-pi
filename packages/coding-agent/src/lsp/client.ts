@@ -1653,6 +1653,7 @@ function clientKey(config: ServerConfig, cwd: string): string {
 		config.initOptions ?? null,
 		config.settings ?? null,
 		config.languageId ?? null,
+		config.activateVenv ?? true,
 	]);
 	return `${spawnCommand}:${cwd}:${identity}`;
 }
@@ -1832,7 +1833,7 @@ export async function getOrCreateClient(
 			? await getLspmuxCommand(baseCommand, baseArgs)
 			: { command: baseCommand, args: baseArgs };
 		const { command, args } = wrapped;
-		const venvEnv = await virtualEnvOverlay(cwd);
+		const venvEnv = config.activateVenv === false ? undefined : await virtualEnvOverlay(cwd);
 		const env = venvEnv ? { ...wrapped.env, ...venvEnv } : wrapped.env;
 
 		// Prefer the daemon-shared server unless an external lspmux wrapper is
