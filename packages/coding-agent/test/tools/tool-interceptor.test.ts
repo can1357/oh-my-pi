@@ -490,14 +490,14 @@ describe("ExtensionToolWrapper pre-approval interception across tools", () => {
 			hasHandlers: () => false,
 		});
 
-		const taskLaunch = host.authorizeLaunch({
+		const taskLaunch = await host.authorizeLaunch({
 			tool: { name: "task", approval: "exec" },
 			toolCall: { type: "toolCall", id: "call-task", name: "task", arguments: {} },
 			args: { tasks: [] },
 		});
 		expect(taskLaunch).toEqual({ allowed: false, reason: "active tool interceptor rule" });
 
-		const untargetedLaunch = host.authorizeLaunch({
+		const untargetedLaunch = await host.authorizeLaunch({
 			tool: { name: "bash", approval: "exec" },
 			toolCall: { type: "toolCall", id: "call-bash", name: "bash", arguments: {} },
 			args: { command: "echo ok" },

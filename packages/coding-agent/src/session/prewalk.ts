@@ -252,6 +252,15 @@ export class PrewalkCoordinator {
 		this.#handoff = undefined;
 	}
 
+	/** A default-role edit follows the planning model without interrupting the handoff. */
+	retargetRestoreModel(from: Model, model: Model, thinkingLevel: ConfiguredThinkingLevel | undefined): boolean {
+		const restore = this.#handoff?.restoreTo;
+		if (!restore || !routedModelsAreEqual(restore.model, from)) return false;
+		restore.model = model;
+		restore.thinkingLevel = thinkingLevel ?? restore.thinkingLevel;
+		return true;
+	}
+
 	/** Retire the outgoing cycle and prepare a configured prewalk for a fresh main session. */
 	async resetForNewSession(enabled: boolean): Promise<void> {
 		const handoff = this.#handoff;

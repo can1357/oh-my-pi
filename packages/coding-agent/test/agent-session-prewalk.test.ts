@@ -145,6 +145,7 @@ describe("AgentSession prewalk", () => {
 		options: {
 			enabled?: boolean;
 			armed?: boolean;
+			modelFromDefaultRole?: boolean;
 			agentKind?: "main" | "sub";
 			sessionManager?: SessionManager;
 			extendedContext?: boolean;
@@ -175,6 +176,7 @@ describe("AgentSession prewalk", () => {
 		});
 		// Resolution must honor role fallback lists and the target effort suffix.
 		settings.setModelRole("smol", `anthropic/missing-model,${target.provider}/${target.id}:low`);
+		if (options.modelFromDefaultRole) settings.setModelRole("default", `${primary.provider}/${primary.id}`);
 		const mock = createMockModel({ responses });
 		const requested: string[] = [];
 		const requestedModels: Model[] = [];
@@ -214,6 +216,7 @@ describe("AgentSession prewalk", () => {
 			modelRegistry: options.modelRegistry ?? modelRegistry,
 			toolRegistry: new Map(registry.map(tool => [tool.name, tool])),
 			thinkingLevel: effort,
+			modelFromDefaultRole: options.modelFromDefaultRole,
 			prewalk:
 				options.armed === false
 					? undefined
@@ -479,6 +482,19 @@ describe("AgentSession prewalk", () => {
 		await created.session.prompt("fresh task");
 		expect(created.requested.slice(freshBoundary)).toEqual(seq(created, "PPPT"));
 		expect(created.nudges[freshBoundary]).not.toContain("prewalk-checklist");
+	});
+
+	it("keeps the prewalk target until /new restores the edited default and effort", async () => {
+		const { session, settings, target } = createSession(twoHandoffs(), { modelFromDefaultRole: true });
+		await session.prompt("old task");
+		const next = modelOrThrow("claude-opus-4-6");
+		settings.setModelRole("default", `${next.provider}/${next.id}:medium`);
+		await session.reapplyDefaultRoleModel();
+		expect(session.model?.id).toBe(target.id);
+		expect(session.configuredThinkingLevel()).toBe(Effort.Low);
+		expect(await session.newSession()).toBe(true);
+		expect(session.model?.id).toBe(next.id);
+		expect(session.configuredThinkingLevel()).toBe(Effort.Medium);
 	});
 
 	it("/new restores automatic effort after a prewalk handoff pins target effort", async () => {

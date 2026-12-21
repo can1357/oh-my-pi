@@ -1103,6 +1103,23 @@ describe("CursorExecHandlers native delete gating (issue #5680)", () => {
 		}
 	});
 
+	it("reads a new deny before native delete and MCP approval preflight", async () => {
+		const target = await writeFixture("protected.txt", "keep");
+		const config = await writeFixture("agent/config.yml", "tools: { approvalMode: yolo }\n");
+		const settings = await Settings.loadIsolated({ cwd, agentDir: path.dirname(config) });
+		const deploy = "mcp__ops__deploy";
+		const h = bridge({
+			allowDirectFileMutation: true,
+			getToolContext: contextOf(settings),
+			tools: { [deploy]: recorder(deploy).tool },
+		});
+		await Bun.write(config, "tools: { approval: { delete: deny } }\n");
+		expect((await del(h, target)).isError).toBe(true);
+		expect(await exists(target)).toBe(true);
+		await Bun.write(config, `tools: { approval: { ${deploy}: deny } }\n`);
+		expect(await h.mcpApprovalPreflight(mcpCall(deploy, {}, "ops"))).toBe(false);
+	});
+
 	it("refuses native delete without a mutation grant and rechecks it live after tool activation", async () => {
 		const target = await writeFixture("victim.txt", "remove after upgrade");
 		let mutationGranted = false;

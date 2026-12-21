@@ -261,6 +261,7 @@ function wrapWithoutUi(tool: AgentTool): AgentTool {
 
 interface SessionOptions {
 	bridge?: ClientBridge;
+	sessionSettings?: Settings;
 	settings?: Record<string, unknown>;
 	toolCommands?: ToolCommandState;
 	builtInToolNames?: string[];
@@ -306,7 +307,7 @@ async function createSession(tools: AgentTool[], options: SessionOptions = {}): 
 			(options.persist
 				? SessionManager.create(tempDir.path(), `${tempDir.path()}/sessions`)
 				: SessionManager.inMemory(tempDir.path())),
-		settings: Settings.isolated({ "compaction.enabled": false, ...options.settings }),
+		settings: options.sessionSettings ?? Settings.isolated({ "compaction.enabled": false, ...options.settings }),
 		modelRegistry: mock ? ({ getApiKey } as never) : new ModelRegistry(authStorage, tempDir.join("models.yml")),
 		toolRegistry,
 		toolCommands: options.toolCommands,
@@ -1363,6 +1364,22 @@ it("preserves acpBypass for real EditTool delete patches when whenPolicy: 'allow
 
 	expect(bridge.requests).toHaveLength(1);
 	expect(await Bun.file(targetFile).exists()).toBe(false);
+});
+
+it("blocks a new disk deny even when explicit yolo was active at ACP tool registration", async () => {
+	const agentDir = tempDir.join("live-acp");
+	const config = tempDir.join("live-acp", "config.yml");
+	await Bun.write(config, "tools: { approvalMode: yolo }\n");
+	const settings = await Settings.loadIsolated({ cwd: tempDir.path(), agentDir });
+	const bridge = makeBridge();
+	const edit = makeFakeTool("edit");
+	const live = await createSession([edit], { bridge, sessionSettings: settings });
+	await live.setActiveToolsByName(["edit"]);
+	await run("edit", { path: "before" });
+	await Bun.write(config, "tools: { approvalMode: yolo, approval: { edit: deny } }\n");
+	await expect(run("edit", { path: "after" })).rejects.toThrow(/blocked by user policy/i);
+	expect(bridge.requests).toHaveLength(0);
+	expect(edit.executeCalls).toBe(1);
 });
 
 it("short-circuits non-bash tools.approval deny before toolInterceptor or ACP requestPermission", async () => {

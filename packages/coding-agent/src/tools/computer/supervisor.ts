@@ -10,7 +10,7 @@ import {
 	type ApprovalContextSource,
 	type ApprovalPolicy,
 	resolveApproval,
-	resolveApprovalFromContext,
+	resolveApprovalForExecution,
 } from "../approval";
 import { listenWorkerErrors } from "../../subprocess/worker-client";
 import type { ToolSession } from "../index";
@@ -51,8 +51,8 @@ const confirmationTitles: Record<ComputerConsent, string> = {
 };
 
 /** An explicit deny vetoes the operation. No policy can stand in for the local user's answer. */
-function consentPolicy(context: ApprovalContextSource, operation: ComputerConsent): ApprovalPolicy {
-	const { userPolicies } = resolveApprovalFromContext(context);
+async function consentPolicy(context: ApprovalContextSource, operation: ComputerConsent): Promise<ApprovalPolicy> {
+	const { userPolicies } = await resolveApprovalForExecution(context);
 	return resolveApproval({ name: `computer.${operation}`, approval: "exec" }, undefined, "always-ask", userPolicies)
 		.policy;
 }
@@ -484,7 +484,7 @@ export class ComputerSupervisor implements ComputerController {
 		controller: AbortController,
 	): Promise<ControlVerdict> {
 		const context = pending.context;
-		const policy = consentPolicy(
+		const policy = await consentPolicy(
 			{ ...context, settings: context?.settings ?? this.#session.settings },
 			message.operation,
 		);

@@ -390,6 +390,7 @@ export type SettingsMirrorWrite =
 export type SettingsMirrorRefresh =
 	| { readonly op: "flush" }
 	| { readonly op: "reloadFromDisk"; readonly includeParents: boolean }
+	| { readonly op: "refreshForToolApproval" }
 	| { readonly op: "reloadForCwd"; readonly cwd: string };
 
 /**
@@ -910,6 +911,9 @@ export class Settings {
 	#modifiedGlobalModelRoleMutations = new Map<string, PendingYamlMutation>();
 	/** Changes whenever a live API mutates a persisted layer. */
 	#persistedMutationGeneration = 0;
+	/** Config-source stat stamp at the last disk load, used by approval preflight. */
+	#approvalSourceStamp: Map<string, string> | undefined;
+	#queuedApprovalRefresh: Promise<void> | undefined;
 	/**
 	 * Original process-wide model-role overrides captured before a project edit
 	 * temporarily replaced them via `#updateRuntimeModelRoleOverride`. Restored
@@ -1772,6 +1776,45 @@ export class Settings {
 		}
 	}
 
+	/** Batch callers only until the first stat or RPC starts. Later calls may follow a new deny. */
+	refreshForToolApproval(): Promise<void> | undefined {
+		if (this.#parent) return this.#parent.refreshForToolApproval();
+		if (!this.#persist && !this.#mirror) return;
+		return (this.#queuedApprovalRefresh ??= Promise.resolve().then(() => {
+			if (this.#mirror) {
+				this.#queuedApprovalRefresh = undefined;
+				return this.#forwardRefresh(this.#mirror, { op: "refreshForToolApproval" });
+			}
+			return this.#exclusive("keep-last-good", async () => {
+				this.#queuedApprovalRefresh = undefined;
+				if (Bun.deepEquals(await this.#readApprovalSourceStamp(), this.#approvalSourceStamp)) return;
+				await this.#reloadPersistedLayers("keep-last-good");
+			});
+		}));
+	}
+
+	async #readApprovalSourceStamp(inherited?: ReadonlyMap<string, string>): Promise<Map<string, string>> {
+		const stamp = new Map<string, string>();
+		await Promise.all(
+			Array.from(this.#configWatchPaths(), async file => {
+				const previous = inherited?.get(file);
+				if (previous !== undefined) {
+					stamp.set(file, previous);
+					return;
+				}
+				try {
+					// Follow symlinks so both target edits and atomic replacements count.
+					const stat = await fs.promises.stat(file, { bigint: true });
+					stamp.set(file, `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`);
+				} catch (error) {
+					if (!isEnoent(error)) throw error;
+					stamp.set(file, "absent");
+				}
+			}),
+		);
+		return stamp;
+	}
+
 	/**
 	 * Independent instance scoped to `cwd`: same global, `--config` overlay, and runtime layers, the
 	 * project layer re-read for `cwd` (persisted instances). An {@link overlay} clones its parent for
@@ -1794,6 +1837,11 @@ export class Settings {
 			cloned.#storage = this.#storage;
 			cloned.#configPath = this.#configPath;
 			cloned.#loadedGlobalSettings = this.#loadedGlobalSettings;
+			cloned.#configFiles = [...this.#configFiles];
+			// Inherited layers may already lag disk. Only sample new project paths before reading them.
+			if (this.#persist) {
+				cloned.#approvalSourceStamp = await cloned.#readApprovalSourceStamp(this.#approvalSourceStamp);
+			}
 			cloned.#project = this.#persist
 				? cloned.#adoptProjectRead(await cloned.#readProjectSettings(true), {
 						global: this.#global,
@@ -1802,7 +1850,6 @@ export class Settings {
 					})
 				: structuredClone(this.#project);
 			if (!this.#persist) cloned.#projectShellPathSource = this.#projectShellPathSource;
-			cloned.#configFiles = [...this.#configFiles];
 			cloned.#overlayShellPathSource = this.#overlayShellPathSource;
 		}
 		cloned.#global = structuredClone(this.#global);
@@ -1878,6 +1925,7 @@ export class Settings {
 				logger.warn("Settings: reloading over unsaved changes", { error: String(error) });
 			}
 			const mutationGeneration = this.#persistedMutationGeneration;
+			const sourceStamp = await this.#readApprovalSourceStamp();
 
 			const [globalResult, projectResult, overlayResult] = await Promise.allSettled([
 				this.#readExistingMainYaml(false),
@@ -1960,6 +2008,7 @@ export class Settings {
 			this.#overrides = layers.overrides;
 			for (const setting of settled) this.#softPins.delete(setting);
 			this.#rebuildMerged();
+			this.#approvalSourceStamp = sourceStamp;
 			this.#fireChangesSince(previous);
 			return;
 		}
@@ -2691,6 +2740,7 @@ export class Settings {
 	// ─────────────────────────────────────────────────────────────────────────
 
 	async #load(): Promise<Settings> {
+		const sourceStamp = this.#persist ? await this.#readApprovalSourceStamp() : undefined;
 		// Project settings discovery is independent of the persist chain, while
 		// the persist steps themselves remain sequential. Wait for both branches
 		// to settle so simultaneous failures produce one catchable error without
@@ -2709,6 +2759,7 @@ export class Settings {
 		// Build merged view (global → project → overrides; project wins over global)
 		this.#rebuildMerged();
 		this.#validateAll();
+		this.#approvalSourceStamp = sourceStamp;
 		return this;
 	}
 	async #loadGlobalSettings(): Promise<void> {
