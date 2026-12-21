@@ -15,14 +15,21 @@ function wireText(message: Message): string {
 }
 
 /** Runs the loop with an `echo` tool; the model answers each reply in turn, then "done". */
-async function runEcho(replies: string[], config: Partial<AgentLoopConfig> = {}) {
+async function runEcho(
+	replies: string[],
+	config: Partial<AgentLoopConfig> = {},
+	ownsIntent = false,
+	extra: Pick<AgentTool, "speculation"> = {},
+) {
 	const echoed: Array<{ msg: string }> = [];
-	const schema = type({ msg: type("string").describe("the message to echo") });
+	const message = { msg: type("string").describe("the message to echo") };
+	const schema = ownsIntent ? type({ ...message, "i?": "string" }) : type(message);
 	const echo: AgentTool<typeof schema, { msg: string }> = {
 		name: "echo",
 		label: "Echo",
 		description: "Echo a message back",
 		parameters: schema,
+		...extra,
 		async execute(_toolCallId, params) {
 			echoed.push(params);
 			return { content: [{ type: "text", text: `echoed:${params.msg}` }], details: params };
@@ -56,6 +63,48 @@ async function runEcho(replies: string[], config: Partial<AgentLoopConfig> = {})
 }
 
 describe("agentLoop with owned in-band tool calls", () => {
+	describe("a call without an intent", () => {
+		const call = (intent?: string) =>
+			`<tool_call>echo\n<arg_key>msg</arg_key>\n<arg_value>hi</arg_value>\n${intent === undefined ? "" : `<arg_key>i</arg_key>\n<arg_value>${intent}</arg_value>\n`}</tool_call>`;
+
+		it.each([
+			["is refused when absent", call(), true, false, 0],
+			["is refused when blank", call(" . "), true, false, 0],
+			["runs when present", call("Greeting"), true, false, 1],
+			["runs with intent tracing off", call(), false, false, 1],
+			["runs when the tool declares `i` itself", call(), true, true, 1],
+		])("%s", async (_name, reply, intentTracing, ownsIntent, runs) => {
+			const run = await runEcho([reply], { dialect: "glm", intentTracing }, ownsIntent);
+			expect(run.echoed).toHaveLength(runs);
+		});
+
+		it("is refused under an alias that was never sent, too", async () => {
+			const config: Partial<AgentLoopConfig> = {
+				dialect: "glm",
+				intentTracing: true,
+				resolveFallbackTool: (_name, tools) => tools[0],
+			};
+			const alias = (reply: string) => [reply.replace("<tool_call>echo", "<tool_call>say")];
+			expect((await runEcho(alias(call()), config)).echoed).toEqual([]);
+			expect((await runEcho(alias(call("Greeting")), config)).echoed).toHaveLength(1);
+		});
+
+		it("starts no early work before it is refused", async () => {
+			let opened = 0;
+			const speculation: AgentTool["speculation"] = {
+				stream: {
+					open: () => {
+						opened++;
+						return undefined as never;
+					},
+				},
+			};
+			const config = { dialect: "glm", intentTracing: true, speculativeToolExecution: { enabled: true } } as const;
+			await runEcho([call()], config, false, { speculation });
+			expect(opened).toBe(0);
+		});
+	});
+
 	it("leaves a configured dialect unused and its call syntax as text unless text tool calls are allowed", async () => {
 		const run = await runEcho(
 			["on it\n<tool_call>echo\n<arg_key>msg</arg_key>\n<arg_value>hello world</arg_value>\n</tool_call>"],
@@ -64,6 +113,16 @@ describe("agentLoop with owned in-band tool calls", () => {
 		expect(run.echoed).toEqual([]);
 		expect(run.captured).toHaveLength(1);
 		expect(run.captured[0].tools?.map(tool => tool.name)).toEqual(["echo"]);
+	});
+
+	it("sends a model without native tool calling no tools while text tool calls are refused", async () => {
+		const model = { ...createMockModel().model, supportsTools: false };
+		const refused = await runEcho([], { model, dialect: "glm", textToolCalls: false });
+		expect(refused.captured[0].tools).toBeUndefined();
+		expect(refused.prompt).not.toContain("<tools>");
+		// No dialect set for it: the user says its host does take native tools.
+		const native = await runEcho([], { model, textToolCalls: false });
+		expect(native.captured[0].tools?.map(tool => tool.name)).toEqual(["echo"]);
 	});
 
 	it("executes <tool_call> text, strips native tools from the wire, and re-encodes history as text", async () => {

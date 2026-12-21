@@ -1,11 +1,13 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import { ThinkingLevel, wireModelKey } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, Message, Model, StopReason, Usage } from "@oh-my-pi/pi-ai";
+import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { CacheWarmer } from "@oh-my-pi/pi-coding-agent/session/cache-warmer";
-import { COMMITTED_HEAD_CUSTOM_TYPE } from "@oh-my-pi/pi-coding-agent/session/session-entries";
+import { COMMITTED_HEAD_CUSTOM_TYPE, type ModelUsageRecord } from "@oh-my-pi/pi-coding-agent/session/session-entries";
+import type { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { cfgProvidersCacheRetention, cfgProvidersCacheWarming } from "@oh-my-pi/pi-coding-agent/session/settings";
 import { createAssistantMessage } from "../helpers/agent-session-setup";
 import { useSessionHarness } from "../helpers/agent-session-9";
@@ -103,6 +105,112 @@ describe("AgentSession prompt-cache status", () => {
 	afterEach(() => {
 		warmer.cancel();
 		vi.useRealTimers();
+	});
+
+	/** Records a side turn of the conversation, sent now. */
+	function recordSideTurn(sideUsage: Usage, overrides: Partial<ModelUsageRecord> = {}): number {
+		const { api, provider, id } = model;
+		const sm = session.sessionManager;
+		const conversationReadAt = Date.now();
+		sm.appendModelUsage(
+			{
+				purpose: "recap",
+				api,
+				provider,
+				model: id,
+				usage: sideUsage,
+				stopReason: "stop",
+				conversationReadAt,
+				...overrides,
+			},
+			{ sessionId: sm.getSessionId(), parentId: sm.getLeafId() },
+		);
+		return conversationReadAt;
+	}
+
+	it("restarts the lifetime when a side turn reads the whole entry, from its send, live and reopened", async () => {
+		// The host sleeps while the recap is in flight, so it settles long after it was sent.
+		session = harness.create({
+			model,
+			settings,
+			cacheWarmer: warmer,
+			sideStreamFn: sideModel => {
+				const stream = new AssistantMessageEventStream();
+				const message = { ...reply(sideModel, usage({ cacheRead: 50_000 })), timestamp: Date.now() };
+				vi.advanceTimersByTime(1_200_000);
+				stream.push({ type: "done", reason: "stop", message });
+				return stream;
+			},
+		}).session;
+		session.setCacheWarmingMode("off");
+		const sentAt = send();
+		append(usage({ cacheWrite: 50_000 }));
+		vi.advanceTimersByTime(200_000);
+		// An output cap can give the request a cache entry of its own.
+		await session.runEphemeralTurn({ promptText: "Summarize", purpose: "extension", maxTokens: 100 });
+		expectStatus(sentAt + SHORT_TTL_MS, expired(sentAt + SHORT_TTL_MS));
+		const readAt = Date.now();
+		await session.runEphemeralTurn({ promptText: "Recap", purpose: "recap" });
+		for (const inferred of [false, true]) {
+			expectStatus(sentAt + SHORT_TTL_MS, { state: "warm", inferred, touchedAt: readAt });
+			expectStatus(readAt + SHORT_TTL_MS, expired(readAt + SHORT_TTL_MS));
+			warmer.cancel();
+		}
+	});
+
+	it.each<{ name: string; replyUsage?: Usage; fallback?: boolean; record: () => void }>([
+		{ name: "part of the entry", record: () => recordSideTurn(usage({ cacheRead: 45_000 })) },
+		{
+			name: "all a reply reported cached but little of its prompt",
+			replyUsage: { ...usage({ cacheRead: 20_000 }), input: 180_000 },
+			record: () => recordSideTurn(usage({ cacheRead: 20_000 })),
+		},
+		{
+			name: "another conversation's prompt",
+			record: () => recordSideTurn(usage({ cacheRead: 50_000 }), { conversationReadAt: undefined }),
+		},
+		{
+			name: "another model's entry",
+			record: () => recordSideTurn(usage({ cacheRead: 50_000 }), { model: "claude-other" }),
+		},
+		...(
+			[
+				["a thinking level", sm => sm.appendThinkingLevelChange("low")],
+				["a speed", sm => sm.appendServiceTierChange(null)],
+				["a model", sm => sm.appendModelChange("anthropic/claude-other")],
+			] satisfies [string, (sm: SessionManager) => void][]
+		).map(([setting, change]) => ({
+			name: `the entry of ${setting} switched to after the reply`,
+			record: () => {
+				change(session.sessionManager);
+				recordSideTurn(usage({ cacheRead: 50_000 }));
+			},
+		})),
+		{
+			name: "the entry an earlier side turn wrote",
+			record: () => {
+				recordSideTurn(usage({ cacheWrite: 50_000 }));
+				recordSideTurn(usage({ cacheRead: 50_000 }));
+			},
+		},
+		{
+			name: "the served model's entry after a server-side fallback",
+			fallback: true,
+			record: () => recordSideTurn(usage({ cacheRead: 50_000 }), { model: "claude-unlisted-fallback" }),
+		},
+		{ name: "an unreported amount", record: () => recordSideTurn(undefined as unknown as Usage) },
+	])("keeps the lifetime when a side request reads $name", ({ replyUsage, fallback, record }) => {
+		const sentAt = Date.now();
+		const saved = reply(model, replyUsage ?? usage({ cacheWrite: 50_000 }));
+		if (fallback) {
+			const to = "claude-unlisted-fallback";
+			saved.model = to;
+			saved.content.unshift({ type: "fallback", from: { model: model.id }, to: { model: to } });
+		}
+		session.sessionManager.appendMessage(saved);
+		vi.advanceTimersByTime(200_000);
+		record();
+		expectStatus(sentAt + SHORT_TTL_MS, expired(sentAt + SHORT_TTL_MS));
 	});
 
 	describe("for a request this process sent", () => {
@@ -248,6 +356,28 @@ describe("AgentSession prompt-cache status", () => {
 			expect(session.sessionManager.getEntries().some(entry => entry.type === "model_usage")).toBe(false);
 		});
 
+		it("keeps a model's own entry expiring after a side turn on another upstream of it", () => {
+			const pinned = (upstream: string) => {
+				const base = getBundledModel("openrouter", "anthropic/claude-sonnet-4.5") as Model<"openai-completions">;
+				const compat = { ...base.compat, openRouterRouting: { only: [upstream] } };
+				return { ...base, promptCache: { short: 300 }, compat } as Model;
+			};
+			const turn = (upstream: string) => {
+				model = pinned(upstream);
+				session.agent.setModel(model);
+				append(usage({ cacheWrite: 50_000 }));
+				return send();
+			};
+			const sentAt = turn("anthropic");
+			vi.advanceTimersByTime(60_000);
+			turn("amazon-bedrock");
+			vi.advanceTimersByTime(180_000);
+			recordSideTurn(usage({ cacheRead: 50_000 }));
+
+			session.agent.setModel(pinned("anthropic"));
+			expectStatus(sentAt + SHORT_TTL_MS, expired(sentAt + SHORT_TTL_MS));
+		});
+
 		it("reports a model's own entry after a switch to another model and back", () => {
 			const sentAt = send();
 			vi.advanceTimersByTime(10_000);
@@ -303,12 +433,52 @@ describe("AgentSession prompt-cache status", () => {
 			await tick(0);
 		});
 
-		it("keeps a logged-in Codex entry warm across any gap", async () => {
+		it("keeps a logged-in Codex entry warm across any gap, reporting what the newest reply read", async () => {
 			createSession(getBundledModel("openai-codex", "gpt-5.6-sol") as Model);
 			session.setCacheWarmingMode("off");
-			const status = session.getPromptCacheStatus(send() + 24 * 3_600_000);
-			expect(status?.state).toBe("warm");
+			const later = send() + 24 * 3_600_000;
+			append(usage({ cacheRead: 40_000 }));
+			const status = session.getPromptCacheStatus(later);
+			expect(status).toMatchObject({ state: "warm", lastReply: { cachedTokens: 40_000, promptTokens: 40_001 } });
 			expect(status?.expiresAt).toBeUndefined();
+
+			// A reply after the gap that read nothing is reported as such; the warm state the idle gate reads stays.
+			append(usage({}));
+			expectStatus(later, { state: "warm", lastReply: { cachedTokens: 0, promptTokens: 1 } });
+
+			session.sessionManager.appendMessage({ ...reply(model, usage({ cacheRead: 768 })), stopReason: "error" });
+			expectStatus(later, { lastReply: { cachedTokens: 768, promptTokens: 769 } });
+			append({ ...usage({}), cacheReadMissing: true });
+			expect(session.getPromptCacheStatus(later)?.lastReply).toBeUndefined();
+
+			// A reply that reported no usage leaves nothing to report.
+			session.sessionManager.appendMessage({ ...reply(model, { ...usage({}), input: 0 }), stopReason: "aborted" });
+			expect(session.getPromptCacheStatus(later)?.lastReply).toBeUndefined();
+		});
+
+		it("reports a Codex branch whose replies never read the cache as cold without a reason", () => {
+			createSession(getBundledModel("openai-codex", "gpt-5.6-sol") as Model);
+			expect(session.getPromptCacheStatus(Date.now())).toBeUndefined();
+			append(usage({}));
+			const status = session.getPromptCacheStatus(Date.now());
+			expect(status).toMatchObject({ state: "cold", lastReply: { cachedTokens: 0, promptTokens: 1 } });
+			expect(status?.reason).toBeUndefined();
+
+			// Another provider keeps main's outcome: nothing used the cache, so nothing is shown.
+			createSession(sonnet());
+			append(usage({}));
+			expect(session.getPromptCacheStatus(Date.now())).toBeUndefined();
+		});
+
+		it("shows the new Codex miss instead of the previous model's cache tier", () => {
+			append(usage({ cacheRead: 50_000 }));
+			model = getBundledModel("openai-codex", "gpt-5.6-sol") as Model;
+			session.agent.setModel(model);
+			append({ ...usage({}), input: 1200, totalTokens: 1201 });
+			const status = session.getPromptCacheStatus(Date.now());
+			expect(status?.lastReply).toEqual({ cachedTokens: 0, promptTokens: 1200 });
+			expect(status?.ttlMs).toBeUndefined();
+			expect(status?.reason).toBeUndefined();
 		});
 
 		it("assumes a five-minute lifetime for a model that declares none", () => {
@@ -432,6 +602,9 @@ describe("AgentSession prompt-cache status", () => {
 			expectStatus(Date.now(), { state: "warm", touchedAt: rewrittenAt });
 
 			refresh(usage({}), { sentAt: Date.now(), hit: false });
+			expectStatus(Date.now(), { state: "cold", reason: { kind: "refresh-missed" } });
+			// Only the next reply shows it cached again.
+			recordSideTurn(usage({ cacheRead: 50_000 }));
 			expectStatus(Date.now(), { state: "cold", reason: { kind: "refresh-missed" } });
 		});
 	});
