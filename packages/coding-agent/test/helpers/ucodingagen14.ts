@@ -190,18 +190,19 @@ const GIT_PLUMBING_ENV = [
 	"TMPDIR",
 ] as const;
 
-/** Child environment for Git fixtures: only executable plumbing plus fixed identity, dates, hash/ref format, neutral home/config paths and C diagnostics. */
-export function gitEnv(cwd: string): Record<string, string> {
+/** Child environment for Git fixtures: only executable plumbing plus fixed identity, dates, hash/ref format, neutral or supplied home/config paths and C diagnostics. */
+export function gitEnv(cwd: string, home?: string): Record<string, string> {
 	const env: Record<string, string> = {};
 	for (const name of GIT_PLUMBING_ENV) {
 		const value = process.env[name];
 		if (value !== undefined) env[name] = value;
 	}
-	const neutralHome = path.join(cwd, ".git", "omp-empty-home");
+	const neutralHome = home ?? path.join(cwd, ".git", "omp-empty-home");
+	const neutralXdg = home ? path.join(home, ".config") : path.join(cwd, ".git", "omp-empty-xdg");
 	Object.assign(env, GIT_ENV, {
 		HOME: neutralHome,
 		USERPROFILE: neutralHome,
-		XDG_CONFIG_HOME: path.join(cwd, ".git", "omp-empty-xdg"),
+		XDG_CONFIG_HOME: neutralXdg,
 	});
 	stripGitRepoLocationEnv(env);
 	return env;

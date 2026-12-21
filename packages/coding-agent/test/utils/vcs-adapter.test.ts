@@ -90,6 +90,10 @@ import * as path from "node:path";
 import { $ } from "bun";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
 
+if (!process.execArgv.includes("--no-env-file")) {
+	throw new Error("child did not disable dotenv loading");
+}
+
 const dir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-split-commit-"));
 try {
 	await $\`git init --initial-branch=main\`.cwd(dir).quiet();
@@ -145,13 +149,16 @@ try {
 	await fs.rm(dir, { recursive: true, force: true });
 }
 `;
-		const result = await $`${process.execPath} --eval ${script}`
+		const homeDir = TempDir.createSync("omp-vcs-child-home-");
+		repos.push(homeDir);
+		const result = await $`${process.execPath} --no-env-file --eval ${script}`
 			.cwd(packageRoot)
-			.env(gitEnv(packageRoot))
+			.env(gitEnv(packageRoot, homeDir.path()))
 			.quiet()
 			.nothrow();
 		// Surface the child's output so a red run names the actual VcsError.
 		expect(result.exitCode, `stdout:\n${result.stdout}\nstderr:\n${result.stderr}`).toBe(0);
+		expect(nodeFs.existsSync(path.join(packageRoot, ".git"))).toBe(false);
 	});
 });
 
@@ -170,6 +177,7 @@ describe("test Git helper isolation", () => {
 		await Bun.write(homeDir.join(".config", "git", "ignore"), "tracked.txt\n");
 		await Bun.write(path.join(repo, "tracked.txt"), "tracked\n");
 		const hashed = tempRepo(false);
+		await Bun.write(path.join(hashed, "tracked.txt"), "tracked\n");
 		const names = [
 			"GIT_DIR",
 			"GIT_COMMON_DIR",
@@ -191,6 +199,10 @@ describe("test Git helper isolation", () => {
 			"HOME",
 			"USERPROFILE",
 			"XDG_CONFIG_HOME",
+			"LANG",
+			"LC_ALL",
+			"LC_MESSAGES",
+			"LC_CTYPE",
 		] as const;
 		const saved = new Map(names.map(name => [name, process.env[name]]));
 		let commitSha = "";
@@ -215,6 +227,16 @@ describe("test Git helper isolation", () => {
 			process.env.HOME = homeDir.path();
 			process.env.USERPROFILE = homeDir.path();
 			process.env.XDG_CONFIG_HOME = homeDir.join(".config");
+			process.env.LANG = "fr_FR.UTF-8";
+			process.env.LC_ALL = "fr_FR.UTF-8";
+			process.env.LC_MESSAGES = "fr_FR.UTF-8";
+			process.env.LC_CTYPE = "fr_FR.UTF-8";
+
+			const env = gitEnv(repo);
+			expect(env.HOME).not.toBe(process.env.HOME);
+			expect(env.XDG_CONFIG_HOME).not.toBe(process.env.XDG_CONFIG_HOME);
+			expect(env.LC_ALL).toBe("C");
+			expect(env.LC_MESSAGES).toBe("C");
 
 			expect(path.resolve(repo, git(repo, "rev-parse", "--git-common-dir"))).toBe(path.resolve(repo, ".git"));
 			expect(path.resolve(repo, git(repo, "rev-parse", "--git-path", "index"))).toBe(
@@ -227,8 +249,15 @@ describe("test Git helper isolation", () => {
 			commitSha = git(repo, "rev-parse", "HEAD");
 
 			git(hashed, "init", "-q", "-b", "main");
+			git(hashed, "add", "tracked.txt");
 			expect(git(hashed, "rev-parse", "--show-object-format")).toBe("sha1");
-			expect(git(hashed, "rev-parse", "--show-ref-format")).toBe("files");
+			let refFormat: string | undefined;
+			try {
+				refFormat = git(hashed, "rev-parse", "--show-ref-format");
+			} catch (error) {
+				if (!(error instanceof Error && /unknown|unsupported|unrecognized/i.test(error.message))) throw error;
+			}
+			if (refFormat !== undefined) expect(refFormat).toBe("files");
 		} finally {
 			for (const [name, value] of saved) {
 				if (value === undefined) delete process.env[name];
