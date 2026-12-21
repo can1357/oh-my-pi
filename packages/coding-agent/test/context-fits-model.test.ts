@@ -5,9 +5,15 @@
  */
 import { describe, expect, it } from "bun:test";
 import { Agent, type AgentMessage } from "@oh-my-pi/pi-agent-core";
-import type { AssistantMessage, Model, ProviderSessionState } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, Message, Model, ProviderSessionState } from "@oh-my-pi/pi-ai";
+import { AgyHost } from "@oh-my-pi/pi-ai/providers/antigravity-cli/host";
+import { transcriptDigest } from "@oh-my-pi/pi-ai/providers/antigravity-cli/reconcile";
+import { StepWriter } from "@oh-my-pi/pi-ai/providers/antigravity-cli/step-writer";
 import { convertCodexResponsesMessages } from "@oh-my-pi/pi-ai/providers/openai-codex-responses";
+import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { TempDir } from "@oh-my-pi/pi-utils";
+import type { PromptResponse } from "@oh-my-pi/pi-utils/acp";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { SessionMaintenance, type SessionMaintenanceHost } from "@oh-my-pi/pi-coding-agent/session/session-maintenance";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -200,5 +206,237 @@ describe("SessionMaintenance.contextFitsModel", () => {
 		expect(maintenance(live, { sessionManager }).contextFitsModel(deepseek)).toBe(false);
 		// Control: a reader of the frames fits the same window.
 		expect(maintenance(live, { sessionManager }).contextFitsModel({ ...claude, contextWindow: 60_000 })).toBe(true);
+	});
+
+	describe("antigravity-acp replay text limit", () => {
+		const REPLAY_TEXT_LIMIT = 150_000;
+		const agyCarbon = getBundledModel<"antigravity-acp">("antigravity-cli", "gemini-4-carbon");
+		const agySonnet = getBundledModel<"antigravity-acp">("antigravity-cli", "claude-sonnet-5-5");
+
+		function plainReply(producer: Model, text: string, timestamp = 1): AssistantMessage {
+			return {
+				role: "assistant",
+				content: [{ type: "text", text }],
+				api: producer.api,
+				provider: producer.provider,
+				model: producer.id,
+				usage: {
+					input: 0,
+					output: 0,
+					cacheRead: 0,
+					cacheWrite: 0,
+					totalTokens: 0,
+					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+				},
+				stopReason: "stop",
+				timestamp,
+			};
+		}
+
+		function checkpointedAgyReply(prefix: Message[], text: string, timestamp = 1): AssistantMessage {
+			const base = plainReply(agyCarbon, text, timestamp);
+			const digest = transcriptDigest([...prefix, base]);
+			return {
+				...base,
+				providerPayload: {
+					type: "antigravityCli",
+					conversationId: "00000000-0000-4000-8000-000000000001",
+					digest,
+					checkpoint: { steps: 2, generations: 1, executions: 0 },
+				},
+			};
+		}
+
+		/** Drive one real `AgyHost.step` against an in-memory ACP stub so its live ledger holds `messages`. */
+		async function seedLiveAgyHost(
+			geminiDir: string,
+			messages: Message[],
+			mode: { kind: "stop"; text: string } | { kind: "parkTool"; text: string; toolName: string },
+		): Promise<{ host: AgyHost; output: AssistantMessage }> {
+			const abort = new AbortController();
+			const exited = Promise.withResolvers<number>();
+			let pendingPrompt: PromiseWithResolvers<PromptResponse> | undefined;
+			const host = new AgyHost({
+				schedule: () => ({ cancel: () => {} }),
+				startTransport: async input => ({
+					exited: exited.promise,
+					close: () => {
+						abort.abort();
+						pendingPrompt?.reject(new Error("closed"));
+						exited.resolve(0);
+					},
+					connection: {
+						signal: abort.signal,
+						initialize: async () => ({ protocolVersion: 1 }),
+						newSession: async () => ({ sessionId: crypto.randomUUID(), configOptions: [] }),
+						loadSession: async () => ({ configOptions: [] }),
+						closeSession: async () => ({}),
+						setSessionConfigOption: async () => ({ configOptions: [] }),
+						cancel: async () => {
+							pendingPrompt?.resolve({ stopReason: "cancelled" });
+						},
+						prompt: () => {
+							const currentId = host.conversationId!;
+							const response = Promise.withResolvers<PromptResponse>();
+							pendingPrompt = response;
+							queueMicrotask(() => {
+								input.onUpdate({
+									sessionId: currentId,
+									update: {
+										sessionUpdate: "agent_message_chunk",
+										content: { type: "text", text: mode.text },
+									},
+								});
+								if (mode.kind === "stop") {
+									response.resolve({ stopReason: "end_turn" });
+								} else {
+									input.onUpdate({
+										sessionId: currentId,
+										update: {
+											sessionUpdate: "tool_call",
+											toolCallId: "call_1",
+											title: `mcp_ide-tools_${mode.toolName}`,
+											status: "in_progress",
+										},
+									});
+									void input.onCall(mode.toolName, {}, currentId);
+								}
+							});
+							return response.promise;
+						},
+					} as never,
+				}),
+			});
+			const stream = new AssistantMessageEventStream();
+			const writer = new StepWriter(agyCarbon, stream);
+			await host.step(
+				agyCarbon,
+				{
+					messages,
+					tools:
+						mode.kind === "parkTool"
+							? [
+									{
+										name: mode.toolName,
+										description: "tool",
+										parameters: { type: "object", properties: {} } as never,
+									},
+								]
+							: [],
+				},
+				{ geminiDir, credentialVersion: "v1" },
+				writer,
+			);
+			return { host, output: writer.output };
+		}
+
+		it("rejects an un-checkpointed replay past REPLAY_TEXT_LIMIT despite ample token window, and fits one under it", () => {
+			const oversized = [user("q"), plainReply(claude, "x".repeat(REPLAY_TEXT_LIMIT)), user("follow up", 2)];
+			const fitting = [user("q"), plainReply(claude, "x".repeat(40_000)), user("follow up", 2)];
+
+			expect(maintenance(oversized).contextFitsModel(agyCarbon)).toBe(false);
+			expect(maintenance(fitting).contextFitsModel(agyCarbon)).toBe(true);
+		});
+
+		it("fits past REPLAY_TEXT_LIMIT when a matching checkpoint covers the prefix, and rejects an oversized post-checkpoint tail", () => {
+			const q1 = user("initial");
+			const checkpointed = checkpointedAgyReply([q1], "x".repeat(REPLAY_TEXT_LIMIT + 10_000), 1);
+
+			expect(maintenance([q1, checkpointed, user("short follow-up", 2)]).contextFitsModel(agyCarbon)).toBe(true);
+			expect(
+				maintenance([
+					q1,
+					checkpointed,
+					user("next", 2),
+					plainReply(claude, "y".repeat(REPLAY_TEXT_LIMIT), 3),
+					user("again", 4),
+				]).contextFitsModel(agyCarbon),
+			).toBe(false);
+		});
+
+		it("excludes a failed turn and includes pending messages when judging antigravity-acp replay fit", () => {
+			const base = [user("q"), plainReply(claude, "x".repeat(120_000), 1)];
+			const failed: AssistantMessage = { ...plainReply(claude, "y".repeat(40_000), 2), stopReason: "error" };
+
+			expect(maintenance([...base, failed, user("retry", 3)]).contextFitsModel(agyCarbon)).toBe(false);
+			expect(maintenance([...base, failed, user("retry", 3)]).contextFitsModel(agyCarbon, failed)).toBe(true);
+			expect(maintenance(base).contextFitsModel(agyCarbon, undefined, [user("z".repeat(40_000), 2)])).toBe(false);
+		});
+
+		it("rejects an antigravity-acp candidate whose rebuilt history behind a remote compaction exceeds REPLAY_TEXT_LIMIT", () => {
+			const sessionManager = remoteCompacted(sm => {
+				sm.appendMessage(user("x".repeat(REPLAY_TEXT_LIMIT + 5_000)));
+				return sm.appendMessage(codexTurn("Compacted answer.", 1));
+			});
+			sessionManager.appendMessage(user("After compaction.", 2));
+			const live = sessionManager.buildSessionContext({ model: active }).messages;
+
+			expect(maintenance(live, { sessionManager }).contextFitsModel(agyCarbon)).toBe(false);
+		});
+
+		it("fits an oversized prefix held by the session's live AgyHost ledger, unless a parked tool turn moves models", async () => {
+			const tempDir = await TempDir.create("agy-fit-test-");
+			try {
+				const sessionManager = SessionManager.inMemory();
+				const sessionKey = `antigravity-acp:${sessionManager.getSessionId()}`;
+
+				const q1 = user("start");
+				const bigReply = "a".repeat(REPLAY_TEXT_LIMIT + 5_000);
+				const stopped = await seedLiveAgyHost(tempDir.path(), [q1], { kind: "stop", text: bigReply });
+				try {
+					const states = new Map<string, ProviderSessionState>([[sessionKey, stopped.host]]);
+					// Without the live host ledger, the un-checkpointed 155 KB reply overflows REPLAY_TEXT_LIMIT.
+					expect(maintenance([q1, stopped.output], { sessionManager }).contextFitsModel(agyCarbon)).toBe(false);
+					// Both idle (exact ledger match) and with a new user prompt resume without replaying the prefix.
+					expect(
+						maintenance([q1, stopped.output], { providerSessionState: states, sessionManager }).contextFitsModel(
+							agyCarbon,
+						),
+					).toBe(true);
+					expect(
+						maintenance([q1, stopped.output, user("next", 2)], {
+							providerSessionState: states,
+							sessionManager,
+						}).contextFitsModel(agySonnet),
+					).toBe(true);
+				} finally {
+					await stopped.host.dispose();
+				}
+
+				const parked = await seedLiveAgyHost(tempDir.path(), [q1], {
+					kind: "parkTool",
+					text: bigReply,
+					toolName: "read",
+				});
+				try {
+					const states = new Map<string, ProviderSessionState>([[sessionKey, parked.host]]);
+					const call = parked.output.content.find(part => part.type === "toolCall");
+					if (!call || call.type !== "toolCall") throw new Error("Expected parked tool call");
+					const withResult: AgentMessage[] = [
+						q1,
+						parked.output,
+						{
+							role: "toolResult",
+							toolCallId: call.id,
+							toolName: call.name,
+							content: [{ type: "text", text: "ok" }],
+							isError: false,
+							timestamp: 2,
+						},
+					];
+					// Same model resumes the parked MCP call; switching model ids mid-parked-turn forces a fresh replay.
+					expect(
+						maintenance(withResult, { providerSessionState: states, sessionManager }).contextFitsModel(agyCarbon),
+					).toBe(true);
+					expect(
+						maintenance(withResult, { providerSessionState: states, sessionManager }).contextFitsModel(agySonnet),
+					).toBe(false);
+				} finally {
+					await parked.host.dispose();
+				}
+			} finally {
+				await tempDir.remove();
+			}
+		});
 	});
 });

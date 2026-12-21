@@ -5,6 +5,7 @@ import {
 	type Agent,
 	type AgentMessage,
 	type AgentTurnEndContext,
+	filterProviderReplayMessages,
 	lastContextIndex,
 	type MessageCountOptions,
 	resolveTelemetry,
@@ -67,7 +68,7 @@ import type {
 	ProviderSessionState,
 } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
-import { antigravityCliReplayedDigests } from "@oh-my-pi/pi-ai/providers/antigravity-cli";
+import { antigravityCliReplayedDigests, antigravityCliReplayFits } from "@oh-my-pi/pi-ai/providers/antigravity-cli";
 import { transcriptDigest } from "@oh-my-pi/pi-ai/providers/antigravity-cli/reconcile";
 import { replaysNativeResponsesHistory } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import { openAIResponsesReplaysNativeHistory } from "@oh-my-pi/pi-ai/providers/openai-responses-state";
@@ -138,6 +139,7 @@ import {
 	isUserAuthoredMessage,
 	replaceLiveMessages,
 	type CustomMessage,
+	wrapSteeringForModel,
 } from "./messages";
 import { type CompletionJournal, journalCompletion } from "./model-usage-journal";
 import { isTerminalTextAssistantAnswer, queuedSubmissionQuery } from "./queued-messages";
@@ -4730,7 +4732,8 @@ export class SessionMaintenance {
 		// it instead, so promote only when that history fits too.
 		const branch = this.#host.sessionManager.getBranch();
 		if (
-			getReadableCompactionEntry(branch, candidate) !== getReadableCompactionEntry(branch, currentModel) &&
+			(candidate.api === "antigravity-acp" ||
+				getReadableCompactionEntry(branch, candidate) !== getReadableCompactionEntry(branch, currentModel)) &&
 			!this.contextFitsModel(candidate)
 		) {
 			return undefined;
@@ -5681,30 +5684,30 @@ export class SessionMaintenance {
 	 * `BuildSessionContextOptions.model`) is judged on its own rebuilt context,
 	 * so a switch never lands on re-expanded history its window cannot hold.
 	 */
-	contextFitsModel(model: Model, excludedMessage?: AssistantMessage): boolean {
-		const contextWindow = model.contextWindow ?? 0;
-		if (contextWindow <= 0) return true;
-		const fitBudget = Math.max(
-			0,
-			contextWindow - resolveBudgetReserveTokens(contextWindow, this.#compactionSettings),
+	#antigravityReplayFits(model: Model, messages: AgentMessage[]): boolean {
+		if (model.api !== "antigravity-acp") return true;
+		const wrapped = wrapSteeringForModel(messages);
+		const converted = this.#host.convertToLlmForSideRequest
+			? this.#host.convertToLlmForSideRequest(wrapped, model)
+			: convertToLlm(wrapped, model);
+		const sessionId = this.#host.sessionId ? this.#host.sessionId() : this.#host.sessionManager.getSessionId();
+		return antigravityCliReplayFits(
+			model,
+			filterProviderReplayMessages(converted),
+			this.#host.providerSessionState,
+			sessionId,
 		);
+	}
+
+	contextFitsModel(
+		model: Model,
+		excludedMessage?: AssistantMessage,
+		pendingMessages?: readonly AgentMessage[],
+	): boolean {
+		const contextWindow = model.contextWindow ?? 0;
+		if (contextWindow <= 0 && model.api !== "antigravity-acp") return true;
 		const messages = this.#host.messages();
 		const activeExcludedMessage = excludedMessage && messages.includes(excludedMessage) ? excludedMessage : undefined;
-		// Provider usage describes the active model's last request, so the failed
-		// turn comes off it at the active model's count. The local floor counts
-		// what `model` itself would be sent: another reader drops the active
-		// model's natively replayed reasoning, a cold session drops its own, and
-		// a reader of text in place of frames gets each archive as text.
-		const providerExcludedTokens = activeExcludedMessage ? this.#tokenizer.countMessage(activeExcludedMessage) : 0;
-		const tokenizerOptions = {
-			nativeHistoryReplay: openAIResponsesReplaysNativeHistory(model, this.#host.providerSessionState),
-		};
-		const tokenizer = this.#tokenizer.countsAlike(model, tokenizerOptions)
-			? this.#tokenizer
-			: new Tokenizer(model, tokenizerOptions);
-		const storedExcludedTokens = activeExcludedMessage
-			? tokenizer.countMessage(activeExcludedMessage, { excludeEncryptedReasoning: true })
-			: 0;
 		const branch = this.#host.sessionManager.getBranch();
 		if (
 			this.#model &&
@@ -5729,13 +5732,65 @@ export class SessionMaintenance {
 				: -1;
 			const sentMessages =
 				excludedIndex === -1 ? readerMessages : readerMessages.filter((_, index) => index !== excludedIndex);
+			const withPending =
+				pendingMessages && pendingMessages.length > 0 ? [...sentMessages, ...pendingMessages] : sentMessages;
+			const readMessages = this.#messagesAsRead(withPending, branch, model);
+			if (!this.#antigravityReplayFits(model, readMessages)) return false;
+			if (contextWindow <= 0) return true;
+			const fitBudget = Math.max(
+				0,
+				contextWindow - resolveBudgetReserveTokens(contextWindow, this.#compactionSettings),
+			);
+			const tokenizerOptions = {
+				nativeHistoryReplay: openAIResponsesReplaysNativeHistory(model, this.#host.providerSessionState),
+			};
+			const tokenizer = this.#tokenizer.countsAlike(model, tokenizerOptions)
+				? this.#tokenizer
+				: new Tokenizer(model, tokenizerOptions);
 			const readerTokens =
 				computeNonMessageTokens(this.#host.nonMessageTokenSource(), tokenizer, this.#host.settings.revision) +
-				tokenizer.countMessages(this.#messagesAsRead(sentMessages, branch, model), {
+				tokenizer.countMessages(readMessages, {
 					excludeEncryptedReasoning: true,
 				});
 			return readerTokens <= fitBudget;
 		}
+		if (model.api === "antigravity-acp") {
+			const retained = activeExcludedMessage ? messages.filter(m => m !== activeExcludedMessage) : messages;
+			const withPending =
+				pendingMessages && pendingMessages.length > 0 ? [...retained, ...pendingMessages] : retained;
+			if (
+				!this.#antigravityReplayFits(
+					model,
+					this.#messagesAsRead(withPending, this.#host.sessionManager.getBranchView(), model),
+				)
+			) {
+				return false;
+			}
+		}
+		if (contextWindow <= 0) return true;
+		const fitBudget = Math.max(
+			0,
+			contextWindow - resolveBudgetReserveTokens(contextWindow, this.#compactionSettings),
+		);
+		// Provider usage describes the active model's last request, so the failed
+		// turn comes off it at the active model's count. The local floor counts
+		// what `model` itself would be sent: another reader drops the active
+		// model's natively replayed reasoning, a cold session drops its own, and
+		// a reader of text in place of frames gets each archive as text.
+		const providerExcludedTokens = activeExcludedMessage ? this.#tokenizer.countMessage(activeExcludedMessage) : 0;
+		const tokenizerOptions = {
+			nativeHistoryReplay: openAIResponsesReplaysNativeHistory(model, this.#host.providerSessionState),
+		};
+		const tokenizer = this.#tokenizer.countsAlike(model, tokenizerOptions)
+			? this.#tokenizer
+			: new Tokenizer(model, tokenizerOptions);
+		const storedExcludedTokens = activeExcludedMessage
+			? tokenizer.countMessage(activeExcludedMessage, { excludeEncryptedReasoning: true })
+			: 0;
+		const pendingTokens =
+			pendingMessages && pendingMessages.length > 0
+				? tokenizer.countMessages([...pendingMessages], { excludeEncryptedReasoning: true })
+				: 0;
 		// Provider usage carries the reasoning the active model's request replayed,
 		// so it moves into `model`'s domain by the difference in replayed
 		// reasoning. Usage leaves out the anchor turn's own output, so this may
@@ -5751,7 +5806,8 @@ export class SessionMaintenance {
 				0,
 				(this.#host.getContextUsage({ contextWindow })?.tokens ?? 0) -
 					providerExcludedTokens +
-					replayedReasoningShift,
+					replayedReasoningShift +
+					pendingTokens,
 			),
 			Math.max(
 				0,
@@ -5759,7 +5815,9 @@ export class SessionMaintenance {
 					[],
 					tokenizer,
 					this.#messagesAsRead(messages, this.#host.sessionManager.getBranchView(), model),
-				) - storedExcludedTokens,
+				) -
+					storedExcludedTokens +
+					pendingTokens,
 			),
 		);
 		return residualTokens <= fitBudget;

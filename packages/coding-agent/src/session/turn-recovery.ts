@@ -339,7 +339,11 @@ export interface TurnRecoveryHost {
 	 * selection judges the request that will actually be sent. See
 	 * `SessionMaintenance.contextFitsModel`.
 	 */
-	contextFitsModel(model: Model, excludedMessage?: AssistantMessage): boolean;
+	contextFitsModel(
+		model: Model,
+		excludedMessage?: AssistantMessage,
+		pendingMessages?: readonly AgentMessage[],
+	): boolean;
 	textOutput(): TextOutputSink;
 	thinkingLevel(): ThinkingLevel | undefined;
 	configuredThinkingLevel(): ConfiguredThinkingLevel | undefined;
@@ -1038,8 +1042,8 @@ export class TurnRecovery {
 	 * primary, so callers can re-run the pre-send context-fit check against the
 	 * reverted (possibly smaller) window before issuing the next request.
 	 */
-	maybeRestoreRetryFallbackPrimary(signal?: AbortSignal): Promise<boolean> {
-		return this.#maybeRestoreRetryFallbackPrimary(signal);
+	maybeRestoreRetryFallbackPrimary(signal?: AbortSignal, pendingMessages?: readonly AgentMessage[]): Promise<boolean> {
+		return this.#maybeRestoreRetryFallbackPrimary(signal, pendingMessages);
 	}
 
 	/**
@@ -3136,7 +3140,10 @@ export class TurnRecovery {
 		return true;
 	}
 
-	async #maybeRestoreRetryFallbackPrimary(signal?: AbortSignal): Promise<boolean> {
+	async #maybeRestoreRetryFallbackPrimary(
+		signal?: AbortSignal,
+		pendingMessages?: readonly AgentMessage[],
+	): Promise<boolean> {
 		const active = this.#activeRetryFallback;
 		if (!active) return false;
 		if (active.pinned) return false;
@@ -3174,11 +3181,23 @@ export class TurnRecovery {
 			resolvedPrimary.model ?? this.#host.modelRegistry.find(originalSelector.provider, originalSelector.id);
 		if (!primaryModel) return false;
 		if (cfgOffline.get(this.#host.settings) && primaryModel.provider !== currentModel.provider) return false;
+		if (
+			primaryModel.api === "antigravity-acp" &&
+			!this.#host.contextFitsModel(primaryModel, undefined, pendingMessages)
+		) {
+			return false;
+		}
 		// The run's abort cancels the lookup; a lookup it rejects ends the turn as that abort.
 		const apiKey = await this.#host.modelRegistry.getApiKey(primaryModel, this.#host.sessionId(), { signal });
 		if (!apiKey) return false;
-		// The lookup awaited: an abort, or an explicit model choice since then wins.
-		if (signal?.aborted || this.#activeRetryFallback !== active || this.#host.model() !== currentModel) {
+		// The lookup awaited: an abort, an explicit model choice, or history outgrowing the primary's replay limit wins.
+		if (
+			signal?.aborted ||
+			this.#activeRetryFallback !== active ||
+			this.#host.model() !== currentModel ||
+			(primaryModel.api === "antigravity-acp" &&
+				!this.#host.contextFitsModel(primaryModel, undefined, pendingMessages))
+		) {
 			return false;
 		}
 

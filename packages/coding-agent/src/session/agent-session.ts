@@ -3095,7 +3095,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			modelRegistry: this.#modelRegistry,
 			configWarnings: this.configWarnings,
 			model: () => this.model,
-			contextFitsModel: (model, excludedMessage) => this.#maintenance.contextFitsModel(model, excludedMessage),
+			contextFitsModel: (model, excludedMessage, pendingMessages) =>
+				this.#maintenance.contextFitsModel(model, excludedMessage, pendingMessages),
 			textOutput: () => this.#textOutput,
 			thinkingLevel: () => this.thinkingLevel,
 			configuredThinkingLevel: () => this.configuredThinkingLevel(),
@@ -3270,7 +3271,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// reply, a cut-off reply), nor during an open retry saga, as for an automatic-retry
 			// continuation. An abort cancels the check's wait and leaves the model as it is.
 			if (context?.willContinue && !context.continuesTurn && !this.#recovery.isRetrying) {
-				await this.#recovery.maybeRestoreRetryFallbackPrimary(signal);
+				await this.#recovery.maybeRestoreRetryFallbackPrimary(signal, this.agent.peekSteeringQueue());
 			}
 			if (context?.willContinue) this.#steerAnthropicWrapUp();
 			await this.#advisors.onPrimaryTurnEnd(messages, context?.willContinue, signal);
@@ -6999,8 +7000,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			const isAutomaticRetry = request.options.source === "automatic-retry";
 			let reverted = false;
 			if (!isAutomaticRetry) {
+				const steering = this.agent.peekSteeringQueue();
+				const last = this.agent.state.messages.at(-1);
+				const pendingForRestore =
+					steering.length > 0 || (last !== undefined && last.role !== "assistant")
+						? steering
+						: this.agent.peekFollowUpQueue();
 				try {
-					reverted = await this.#recovery.maybeRestoreRetryFallbackPrimary(signal);
+					reverted = await this.#recovery.maybeRestoreRetryFallbackPrimary(signal, pendingForRestore);
 				} catch (error) {
 					// The abort that cancelled the primary's key lookup ends this continuation quietly.
 					if (!signal.aborted) throw error;
@@ -12230,7 +12237,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#promptSetupAbortController = setupAbort;
 		try {
 			options?.onPromptAdmitted?.();
-			await this.#recovery.maybeRestoreRetryFallbackPrimary(setupAbort.signal);
+			const pendingForRestore =
+				options?.prependMessages?.length || this.#pendingNextTurnMessages.length > 0
+					? [...(options?.prependMessages ?? []), message, ...this.#pendingNextTurnMessages]
+					: [message];
+			await this.#recovery.maybeRestoreRetryFallbackPrimary(setupAbort.signal, pendingForRestore);
 			// Auto-prewalk: return from the previous task's handoff before the usage preflight checks the model,
 			// then judge this task alongside the rest of setup; the decision is applied right before dispatch.
 			// When `escalate` can move the task to its planner, that settles first, so setup runs on the planner.

@@ -24,7 +24,7 @@ import transcriptTemplate from "./transcript.md" with { type: "text" };
 type LedgerPart = { type: "text"; text: string } | { type: "thinking" | "image" | "toolCall"; value: string };
 
 // agy 1.5.25 has truncated replay at 152,227 characters. Budget bytes and leave room for framing.
-const REPLAY_TEXT_LIMIT = 150_000;
+export const REPLAY_TEXT_LIMIT = 150_000;
 
 /** What the live conversation received for one transcript message. */
 export interface LedgerEntry {
@@ -158,12 +158,7 @@ function holds(entry: LedgerEntry, message: Message): boolean {
 	return typeof prior.omitted === "number" && current.omitted === prior.omitted + dropped;
 }
 
-/**
- * Replay earlier turns as labelled history, then send trailing input directly. A replay without
- * trailing input was rebuilt mid-turn (e.g. by compaction), so it asks agy to resume that turn.
- * Reject oversized replay instead of letting agy silently truncate its tail.
- */
-export function replayPrompt(replay: readonly Message[]): ContentBlock[] {
+function replayBlocks(replay: readonly Message[]): ContentBlock[] {
 	let split = replay.length;
 	while (split > 0 && isInputMessage(replay[split - 1]!)) split--;
 	const blocks: ContentBlock[] = [];
@@ -205,6 +200,16 @@ export function replayPrompt(replay: readonly Message[]): ContentBlock[] {
 	for (const message of replay.slice(split)) {
 		if (isInputMessage(message)) blocks.push(...inputBlocks(message));
 	}
+	return blocks;
+}
+
+/**
+ * Replay earlier turns as labelled history, then send trailing input directly. A replay without
+ * trailing input was rebuilt mid-turn (e.g. by compaction), so it asks agy to resume that turn.
+ * Reject oversized replay instead of letting agy silently truncate its tail.
+ */
+export function replayPrompt(replay: readonly Message[]): ContentBlock[] {
+	const blocks = replayBlocks(replay);
 	let bytes = 0;
 	for (const block of blocks) {
 		if (block.type === "text") bytes += Buffer.byteLength(block.text, "utf8") + 2;
@@ -218,6 +223,33 @@ export function replayPrompt(replay: readonly Message[]): ContentBlock[] {
 		);
 	}
 	return blocks;
+}
+
+/** Whether {@link replayPrompt} accepts `replay` without exceeding {@link REPLAY_TEXT_LIMIT}. */
+export function replayPromptFits(replay: readonly Message[]): boolean {
+	let bytes = 0;
+	for (const block of replayBlocks(replay)) {
+		if (block.type === "text") {
+			bytes += Buffer.byteLength(block.text, "utf8") + 2;
+			if (bytes > REPLAY_TEXT_LIMIT) return false;
+		}
+	}
+	return true;
+}
+
+/** Whether `ledger` already holds `messages` verbatim (or across permitted local elisions). */
+export function ledgerHoldsMessages(messages: readonly Message[], ledger: Ledger): boolean {
+	return (
+		messages.length === ledger.entries.length &&
+		ledger.entries.every((entry, index) => holds(entry, messages[index]!))
+	);
+}
+
+/** Whether `messages` resumes `ledger` or replays within {@link REPLAY_TEXT_LIMIT}. */
+export function replayFits(messages: readonly Message[], ledger: Ledger | undefined): boolean {
+	if (ledger && ledgerHoldsMessages(messages, ledger)) return true;
+	const plan = planTurn(messages, ledger);
+	return plan.kind === "resume" || replayPromptFits(plan.replay);
 }
 
 /** Supply the actual delayed result only after agy's old prompt has confirmed cancellation. */

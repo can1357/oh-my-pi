@@ -5,6 +5,7 @@ import {
 	type AgentTool,
 	type AgentToolContext,
 	type CompactionSummaryMessage,
+	filterProviderReplayMessages,
 	resolveTelemetry,
 	type StreamFn,
 	TERMINAL_TOOL_RESULT_ABORT_REASON,
@@ -40,6 +41,7 @@ import type {
 } from "@oh-my-pi/pi-ai";
 import { completeSimple, isUsageLimitOutcome, resolveModelServiceTier, streamSimple } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
+import { antigravityCliReplayFits } from "@oh-my-pi/pi-ai/providers/antigravity-cli";
 import { extractProviderRetryHint } from "@oh-my-pi/pi-ai/utils/retry-after";
 import { modelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import { extractHttpStatusFromError, logger, prompt } from "@oh-my-pi/pi-utils";
@@ -1678,7 +1680,7 @@ export class SessionAdvisors {
 				// `pause_turn` reply, a cut-off reply), and a review still recovering on the fallback
 				// finishes there, as the session skips an open retry.
 				if (!context.continuesTurn && !advisorRef.retryFallbackPendingSuccess) {
-					await this.#maybeRestoreAdvisorRetryFallbackPrimary(advisorRef, signal);
+					await this.#maybeRestoreAdvisorRetryFallbackPrimary(advisorRef, signal, messages);
 				}
 				// Drain-time maintenance cannot bound one long review: its reads keep
 				// growing the context, so check again before every continuing call.
@@ -2236,13 +2238,27 @@ export class SessionAdvisors {
 		);
 	}
 
+	#advisorReplayFits(
+		advisor: ActiveAdvisor,
+		model: Model,
+		messages: readonly AgentMessage[] = advisor.agent.state.messages,
+	): boolean {
+		if (model.api !== "antigravity-acp") return true;
+		const converted = filterProviderReplayMessages(this.#host.convertToLlmForSideRequest([...messages], model));
+		return antigravityCliReplayFits(model, converted, this.#host.providerSessionState, advisor.providerSessionId);
+	}
+
 	/** Release refusal pins so the next review may retry the configured primary. */
 	#releaseRefusalPin(advisor: ActiveAdvisor): void {
 		if (advisor.retryFallback) advisor.retryFallback.pinned = false;
 	}
 
 	/** Restore an advisor's configured primary once its fallback cooldown expires. */
-	async #maybeRestoreAdvisorRetryFallbackPrimary(advisor: ActiveAdvisor, signal: AbortSignal): Promise<void> {
+	async #maybeRestoreAdvisorRetryFallbackPrimary(
+		advisor: ActiveAdvisor,
+		signal: AbortSignal,
+		liveMessages: readonly AgentMessage[] = advisor.agent.state.messages,
+	): Promise<void> {
 		const fallback = advisor.retryFallback;
 		if (!fallback || fallback.pinned || getRetryFallbackRevertPolicy(this.#host.settings) !== "cooldown-expiry") {
 			return;
@@ -2271,10 +2287,17 @@ export class SessionAdvisors {
 		);
 		const primaryModel =
 			resolvedPrimary.model ?? this.#host.modelRegistry.find(originalSelector.provider, originalSelector.id);
-		if (!primaryModel || !this.#canReplayAdvisorHistory(advisor, primaryModel)) return;
+		if (
+			!primaryModel ||
+			!this.#canReplayAdvisorHistory(advisor, primaryModel) ||
+			!this.#advisorReplayFits(advisor, primaryModel, liveMessages)
+		) {
+			return;
+		}
 		const apiKey = await this.#host.modelRegistry.getApiKey(primaryModel, advisor.providerSessionId, { signal });
 		if (!apiKey) return;
 		signal.throwIfAborted();
+		if (!this.#advisorReplayFits(advisor, primaryModel, liveMessages)) return;
 
 		// Rejoin the primary's live level for an auto advisor, or restore the
 		// fixed effort it had before falling back.
@@ -2424,6 +2447,11 @@ export class SessionAdvisors {
 			isClassifierRefusal(assistantFailure) &&
 			(advisor.retryFallback === undefined || advisor.retryFallback.originalSelector === currentSelector);
 		if (!primaryRefused) this.#host.noteRetryFallbackCooldown(currentSelector, retryAfterMs, message);
+		const firstFailedAssistantIdx = failedMessages.findIndex(entry => entry.role === "assistant");
+		const retryInput =
+			firstFailedAssistantIdx === -1 ? failedMessages : failedMessages.slice(0, firstFailedAssistantIdx);
+		const retryMessages =
+			retryInput.length > 0 ? [...advisor.agent.state.messages, ...retryInput] : advisor.agent.state.messages;
 		for (const role of chainKeys) {
 			for (const selector of this.#host.findRetryFallbackCandidates(role, currentSelector, currentModel)) {
 				if (this.#host.isRetryFallbackSelectorSuppressed(selector)) continue;
@@ -2432,7 +2460,12 @@ export class SessionAdvisors {
 				if (!candidate || modelsAreEqual(candidate, currentModel)) continue;
 				if (cfgOffline.get(this.#host.settings) && candidate.provider !== this.#host.agent.state.model?.provider)
 					continue;
-				if (!this.#canReplayAdvisorHistory(advisor, candidate)) continue;
+				if (
+					!this.#canReplayAdvisorHistory(advisor, candidate) ||
+					!this.#advisorReplayFits(advisor, candidate, retryMessages)
+				) {
+					continue;
+				}
 				const apiKey = await this.#host.modelRegistry.getApiKey(candidate, advisor.providerSessionId, { signal });
 				if (!apiKey) continue;
 				signal.throwIfAborted();
@@ -2619,7 +2652,13 @@ export class SessionAdvisors {
 		const contextWindow = currentModel.contextWindow ?? 0;
 		if (contextWindow <= 0) return false;
 		const targetModel = await this.#host.resolveContextPromotionTarget(currentModel, contextWindow, signal);
-		if (!targetModel || !this.#canReplayAdvisorHistory(advisor, targetModel)) return false;
+		if (
+			!targetModel ||
+			!this.#canReplayAdvisorHistory(advisor, targetModel) ||
+			!this.#advisorReplayFits(advisor, targetModel)
+		) {
+			return false;
+		}
 		signal.throwIfAborted();
 
 		// Preserve this advisor's own thinking level (a configured `model:...:high`
@@ -2649,7 +2688,7 @@ export class SessionAdvisors {
 		incoming: AgentMessage,
 		signal: AbortSignal,
 	): Promise<boolean> {
-		await this.#maybeRestoreAdvisorRetryFallbackPrimary(advisor, signal);
+		await this.#maybeRestoreAdvisorRetryFallbackPrimary(advisor, signal, [...advisor.agent.state.messages, incoming]);
 		const agent = advisor.agent;
 		// Prior reviews' `read`/`grep`/`glob` output is re-sent on every later
 		// request; the deltas the advisor reviews and the notes it wrote (carried

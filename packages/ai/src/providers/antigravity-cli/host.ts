@@ -4,6 +4,7 @@
  * prompt before releasing its MCP response; the actual late result is sent
  * only in a subsequent prompt. Failed drains kill the process and reseed.
  */
+import * as path from "node:path";
 import { $which, isRecord, logger, stableStringifyJson } from "@oh-my-pi/pi-utils";
 import {
 	type ContentBlock,
@@ -34,7 +35,7 @@ import {
 	writeAgentDefinition,
 } from "./acp";
 import agentDefinition from "./agent.md" with { type: "text" };
-import { resolveAgyBinary } from "./binary";
+import { agyGeminiDir, resolveAgyBinary } from "./binary";
 import {
 	appendLedger,
 	conversationStorePath,
@@ -51,8 +52,11 @@ import {
 	lateToolResultPrompt,
 	latestConversationId,
 	ledgerEntries,
+	ledgerHoldsMessages,
 	planTurn,
+	replayFits,
 	replayPrompt,
+	replayPromptFits,
 	toolResultDelivery,
 	transcriptDigest,
 } from "./reconcile";
@@ -285,6 +289,23 @@ export class AgyHost implements ProviderSessionState {
 		const digests = new Set<string>();
 		for (const entry of this.#ledger.entries) digests.add(entry.turnDigest ?? entry.digest);
 		return digests;
+	}
+
+	/** Whether `messages` resumes this host's live conversation or replays within `REPLAY_TEXT_LIMIT`. */
+	replayFits(model: Model, messages: readonly Message[]): boolean {
+		const parkedTurnMoves =
+			this.#pending?.state !== "detached" &&
+			this.#pending !== undefined &&
+			this.#conversation?.model !== undefined &&
+			this.#conversation.model !== model.id;
+		const missingParkedCall =
+			this.#ledger?.pendingToolCallId !== undefined && !this.#pending && this.#conversation?.loaded === true;
+		const ledger = this.#conversation && !parkedTurnMoves && !missingParkedCall ? this.#ledger : undefined;
+		if (replayFits(messages, ledger)) return true;
+		if (this.#ledger || (this.#conversation?.loaded && this.#conversation.id !== latestConversationId(messages))) {
+			return false;
+		}
+		return reattachedReplayFits(this.#geminiDir, messages);
 	}
 
 	/** Emit one assistant step, parking at a tool call or finishing at the ACP turn end. */
@@ -1297,6 +1318,28 @@ function mapAgyError(error: unknown): Error {
 function scheduleTimer(delayMs: number, callback: () => void): AgyTimer {
 	const timer = setTimeout(callback, delayMs);
 	return { cancel: () => clearTimeout(timer) };
+}
+
+/** Whether an unattached `messages` transcript reattaches to a saved ledger without exceeding `REPLAY_TEXT_LIMIT`. */
+export function reattachedReplayFits(geminiDir: string, messages: readonly Message[]): boolean {
+	const id = latestConversationId(messages);
+	if (!id) return false;
+	let ledger: Ledger | undefined;
+	try {
+		const from = locateConversation(geminiDir || path.join(agyGeminiDir(), "_"), id);
+		ledger = from ? readLedger(from, id) : undefined;
+	} catch {
+		return false;
+	}
+	if (!ledger) return false;
+	if (ledgerHoldsMessages(messages, ledger)) return true;
+	const plan = planTurn(messages, ledger);
+	if (plan.kind !== "resume") return false;
+	const exact = planTurn(messages, undefined);
+	if (exact.kind === "restore" && exact.replay.length === plan.input.length + (plan.toolResult ? 1 : 0)) {
+		return replayPromptFits(exact.replay);
+	}
+	return true;
 }
 
 async function withTimeout<T>(operation: Promise<T>, ms: number, message: string, schedule: AgyScheduler): Promise<T> {
