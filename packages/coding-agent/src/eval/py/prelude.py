@@ -852,8 +852,13 @@ if "__omp_prelude_loaded__" not in globals():
             args = {"items": pending}
             if timeout is not None:
                 args["timeoutMs"] = max(0, float(timeout) * 1000)
+            if not raise_errors:
+                args["raiseErrors"] = False
             response = _bridge_call("__wait__", args)
             snapshots = response.get("items", []) if isinstance(response, dict) else []
+            if len(snapshots) != len(pending):
+                raise RuntimeError("wait() returned an incomplete handle result")
+            timeout_error = None
             for index, handle, snapshot in zip(
                 pending_indexes,
                 (items[index] for index in pending_indexes),
@@ -861,12 +866,13 @@ if "__omp_prelude_loaded__" not in globals():
             ):
                 try:
                     results[index] = _handle_value(handle, snapshot)
-                except TimeoutError:
-                    raise
+                except TimeoutError as error:
+                    if timeout_error is None:
+                        timeout_error = error
                 except Exception as error:
                     results[index] = error
-            if len(snapshots) != len(pending):
-                raise RuntimeError("wait() returned an incomplete handle result")
+            if timeout_error is not None:
+                raise timeout_error
         if raise_errors:
             for result in results:
                 if isinstance(result, Exception):

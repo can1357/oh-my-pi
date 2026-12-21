@@ -126,3 +126,110 @@ test("timeouts past the 32-bit timer limit do not fire instantly (issue #12375)"
 	expect(Date.now() - startedAt).toBeGreaterThanOrEqual(150);
 	expect(result.items[0]).toMatchObject({ status: "completed" });
 });
+
+test("raiseErrors: false places unresolvable handles in their slot while still waiting on running siblings", async () => {
+	const manager = new AsyncJobManager({});
+	managers.push(manager);
+	const session = { asyncJobManager: manager, getAgentId: () => "Main" } as Partial<ToolSession> as ToolSession;
+	manager.publishCompleted(
+		"task",
+		"Foreign",
+		{ text: "private" },
+		{ id: "foreign-job", ownerId: "Other", agentId: "Foreign" },
+	);
+	const slowGate = Promise.withResolvers<void>();
+	const slowId = manager.register(
+		"task",
+		"Slow",
+		async () => {
+			await slowGate.promise;
+			return "slow-done";
+		},
+		{ id: "slow-job", ownerId: "Main", agentId: "Slow" },
+	);
+
+	// Default raiseErrors still rejects immediately on an unresolvable handle.
+	await expect(
+		runEvalWait(
+			{
+				items: [
+					{ kind: "agent", id: "evicted-job" },
+					{ kind: "agent", id: slowId },
+				],
+			},
+			{ session },
+		),
+	).rejects.toThrow("unknown agent handle evicted-job");
+	expect(manager.getJob(slowId)?.status).toBe("running");
+
+	let settled = false;
+	const waiting = runEvalWait(
+		{
+			items: [
+				{ kind: "agent", id: "evicted-job" },
+				{ kind: "agent", id: "foreign-job" },
+				{ kind: "completion", id: "expired-cmp" },
+				{ kind: "agent", id: slowId },
+			],
+			raiseErrors: false,
+		},
+		{ session },
+	).then(value => {
+		settled = true;
+		return value;
+	});
+	await Promise.resolve();
+	expect(settled).toBe(false);
+
+	slowGate.resolve();
+	const result = await waiting;
+	expect(result.items).toEqual([
+		{
+			kind: "agent",
+			id: "evicted-job",
+			status: "failed",
+			error: "unknown agent handle evicted-job; result expired — read agent://evicted-job",
+		},
+		{
+			kind: "agent",
+			id: "foreign-job",
+			status: "failed",
+			error: "unknown agent handle foreign-job; result expired — read agent://foreign-job",
+		},
+		{
+			kind: "completion",
+			id: "expired-cmp",
+			status: "failed",
+			error: "unknown completion handle expired-cmp; result expired",
+		},
+		{
+			kind: "agent",
+			id: slowId,
+			status: "completed",
+			text: "slow-done",
+		},
+	]);
+	expect(manager.isJobResultConsumed(slowId)).toBe(true);
+
+	// All-unresolvable batch returns per-slot failures unless already aborted.
+	expect(
+		await runEvalWait({ items: [{ kind: "agent", id: "evicted-job" }], raiseErrors: false }, { session }),
+	).toEqual({
+		items: [
+			{
+				kind: "agent",
+				id: "evicted-job",
+				status: "failed",
+				error: "unknown agent handle evicted-job; result expired — read agent://evicted-job",
+			},
+		],
+	});
+	const aborted = new AbortController();
+	aborted.abort(new Error("cancelled"));
+	await expect(
+		runEvalWait(
+			{ items: [{ kind: "agent", id: "evicted-job" }], raiseErrors: false },
+			{ session, signal: aborted.signal },
+		),
+	).rejects.toThrow();
+});

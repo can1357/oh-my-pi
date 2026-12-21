@@ -436,18 +436,24 @@ if (!globalThis.__omp_js_prelude_loaded__) {
 		if (pending.length > 0) {
 			const args = { items: pending };
 			if (timeout !== undefined) args.timeoutMs = Math.max(0, Number(timeout) * 1000);
+			if (!raiseErrors) args.raiseErrors = false;
 			const response = await globalThis.__omp_call_tool__("__wait__", args);
 			const snapshots = Array.isArray(response?.items) ? response.items : [];
 			if (snapshots.length !== pending.length) throw new Error("wait() returned an incomplete handle result");
+			let timeoutError;
 			for (let offset = 0; offset < pendingIndexes.length; offset++) {
 				const index = pendingIndexes[offset];
 				try {
 					results[index] = resolveHandleSnapshot(items[index], snapshots[offset]);
 				} catch (error) {
-					if (error?.name === "TimeoutError") throw error;
-					results[index] = error instanceof Error ? error : new Error(String(error));
+					if (error?.name === "TimeoutError") {
+						timeoutError ??= error;
+					} else {
+						results[index] = error instanceof Error ? error : new Error(String(error));
+					}
 				}
 			}
+			if (timeoutError !== undefined) throw timeoutError;
 		}
 		if (raiseErrors) {
 			const failure = results.find(value => value instanceof Error);

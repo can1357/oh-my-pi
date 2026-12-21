@@ -53,7 +53,7 @@ function parseRef(value: unknown): EvalHandleRef {
 	return { kind, id };
 }
 
-function parseRefs(args: unknown): { items: EvalHandleRef[]; timeoutMs?: number } {
+function parseRefs(args: unknown): { items: EvalHandleRef[]; timeoutMs?: number; raiseErrors: boolean } {
 	if (!isRecord(args) || !Array.isArray(args.items)) {
 		throw new ToolError("wait() requires an items array");
 	}
@@ -62,7 +62,14 @@ function parseRefs(args: unknown): { items: EvalHandleRef[]; timeoutMs?: number 
 	if (timeoutMs !== undefined && (typeof timeoutMs !== "number" || !Number.isFinite(timeoutMs) || timeoutMs < 0)) {
 		throw new ToolError("wait() timeoutMs must be a non-negative finite number");
 	}
-	return { items, ...(typeof timeoutMs === "number" ? { timeoutMs } : {}) };
+	if (args.raiseErrors !== undefined && typeof args.raiseErrors !== "boolean") {
+		throw new ToolError("wait() raiseErrors must be a boolean");
+	}
+	return {
+		items,
+		...(typeof timeoutMs === "number" ? { timeoutMs } : {}),
+		raiseErrors: args.raiseErrors !== false,
+	};
 }
 
 function parseSingleRef(args: unknown): EvalHandleRef {
@@ -230,14 +237,30 @@ export async function runEvalWait(
 	args: unknown,
 	options: EvalHandleBridgeOptions,
 ): Promise<{ items: EvalHandleSnapshot[] }> {
-	const { items, timeoutMs } = parseRefs(args);
-	const resolved = items.map(item => resolveHandle(item, options));
+	const { items, timeoutMs, raiseErrors } = parseRefs(args);
+	const resolved: Array<ResolvedHandle | undefined> = [];
+	const unresolvedSnapshots = new Map<number, EvalHandleSnapshot>();
+	for (let index = 0; index < items.length; index++) {
+		const item = items[index]!;
+		try {
+			resolved.push(resolveHandle(item, options));
+		} catch (error) {
+			if (raiseErrors || !(error instanceof ToolError)) throw error;
+			resolved.push(undefined);
+			unresolvedSnapshots.set(index, { ...item, status: "failed", error: error.message });
+		}
+	}
+	const liveHandles = resolved.filter((handle): handle is ResolvedHandle => handle !== undefined);
+	if (liveHandles.length === 0) {
+		if (options.signal?.aborted) throw new ToolAbortError(undefined, { cause: options.signal.reason });
+		return { items: items.map((_, index) => unresolvedSnapshots.get(index)!) };
+	}
 	// Worker job rows are snapshots: re-read each row when it settles, before
 	// another handle can hold this wait open past the row's retention.
 	const refresh = (handle: ResolvedHandle): void => {
 		if ("job" in handle) handle.job = handle.manager.getJob(handle.ref.id) ?? handle.job;
 	};
-	for (const handle of resolved) {
+	for (const handle of liveHandles) {
 		if ("job" in handle) void handle.job.promise.then(() => refresh(handle));
 	}
 	const emittedProgress = new Map<string, unknown>();
@@ -250,9 +273,9 @@ export async function runEvalWait(
 	return await withBridgeTimeoutPause(
 		options.emitStatus,
 		async () => {
-			for (const handle of resolved) emitLatestProgress(handle);
+			for (const handle of liveHandles) emitLatestProgress(handle);
 			const interval = setInterval(() => {
-				for (const handle of resolved) emitLatestProgress(handle);
+				for (const handle of liveHandles) emitLatestProgress(handle);
 			}, 1_000);
 			interval.unref?.();
 			let outcome: "settled" | "timeout" | "aborted";
@@ -262,38 +285,40 @@ export async function runEvalWait(
 			const awaits = (options.session.agentRegistry ?? AgentRegistry.global()).awaits;
 			const releaseHolds =
 				timeoutMs === undefined
-					? resolved.flatMap(handle =>
+					? liveHandles.flatMap(handle =>
 							"job" in handle && handle.job.agentId
 								? [awaits.hold(waiter, [handle.job.agentId], { interruptible: false })]
 								: [],
 						)
 					: [];
 			try {
-				outcome = await waitForSettlement(resolved, timeoutMs, options.signal);
+				outcome = await waitForSettlement(liveHandles, timeoutMs, options.signal);
 			} finally {
 				clearInterval(interval);
 				for (const release of releaseHolds) release();
 			}
-			for (const handle of resolved) {
+			for (const handle of liveHandles) {
 				refresh(handle);
 				emitLatestProgress(handle);
 			}
 			if (outcome === "aborted") {
-				for (const handle of resolved) cancelResolved(handle, options.signal?.reason);
+				for (const handle of liveHandles) cancelResolved(handle, options.signal?.reason);
 				await Promise.allSettled(
-					resolved.map(handle => ("job" in handle ? handle.job.promise : handle.completion.promise)),
+					liveHandles.map(handle => ("job" in handle ? handle.job.promise : handle.completion.promise)),
 				);
 				throw new ToolAbortError(undefined, { cause: options.signal?.reason });
 			}
-			const snapshots = resolved.map(snapshot);
-			const settledAgentIds = resolved
+			const snapshots = resolved.map((handle, index) =>
+				handle ? snapshot(handle) : unresolvedSnapshots.get(index)!,
+			);
+			const settledAgentIds = liveHandles
 				.filter(handle => "job" in handle && handle.job.status !== "running")
 				.map(handle => handle.ref.id);
 			const manager = options.session.asyncJobManager;
 			if (manager && settledAgentIds.length > 0) manager.consumeJobResults(settledAgentIds);
 			return { items: snapshots };
 		},
-		resolved.some(handle => "job" in handle) ? { deferExternalAbort: true } : undefined,
+		liveHandles.some(handle => "job" in handle) ? { deferExternalAbort: true } : undefined,
 	);
 }
 

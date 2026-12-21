@@ -170,6 +170,67 @@ describe("python prelude", () => {
 		expect(output).toBe("TimeoutError completion handle completion-1 is still running\n");
 	});
 
+	it("caches settled sibling results before raising TimeoutError for a running handle", async () => {
+		let nextAgent = 0;
+		let waitCalls = 0;
+		const { output } = await withBridge(
+			[
+				'slow = agent("slow")',
+				'fast = agent("fast")',
+				"try:",
+				"    wait([slow, fast], timeout=0.05)",
+				"except TimeoutError as error:",
+				"    print('timed_out', type(error).__name__)",
+				"print('cached', wait([fast]))",
+			].join("\n"),
+			request => {
+				if (request.name === "__agent__") return { id: `agent-${++nextAgent}`, agent: "task" };
+				if (request.name === "__wait__") {
+					waitCalls++;
+					return {
+						items: [
+							{ kind: "agent", id: "agent-1", status: "running" },
+							{ kind: "agent", id: "agent-2", status: "completed", text: "fast-done" },
+						],
+					};
+				}
+				throw new Error(`unexpected bridge call: ${request.name}`);
+			},
+		);
+		expect(output).toBe("timed_out TimeoutError\ncached ['fast-done']\n");
+		expect(waitCalls).toBe(1);
+	});
+
+	it("forwards raiseErrors: false and keeps per-handle failure snapshots alongside sibling results", async () => {
+		const { output, requests } = await withBridge(
+			[
+				'ok = agent("ok")',
+				'values = wait(["missing", ok], raise_errors=False)',
+				"print(type(values[0]).__name__, str(values[0]), values[1])",
+			].join("\n"),
+			request => {
+				if (request.name === "__agent__") return { id: "ok-1", agent: "task" };
+				if (request.name === "__wait__") {
+					return {
+						items: [
+							{ kind: "agent", id: "missing", status: "failed", error: "unknown agent handle missing" },
+							{ kind: "agent", id: "ok-1", status: "completed", text: "ok" },
+						],
+					};
+				}
+				throw new Error(`unexpected bridge call: ${request.name}`);
+			},
+		);
+		expect(output).toBe("RuntimeError unknown agent handle missing ok\n");
+		expect(requests.at(-1)?.args).toEqual({
+			items: [
+				{ kind: "agent", id: "missing" },
+				{ kind: "agent", id: "ok-1" },
+			],
+			raiseErrors: false,
+		});
+	});
+
 	it("appends line selectors to delegated URI paths", async () => {
 		const { output, requests } = await withBridge(`print(await read("mcp://server/resource", 10, 5))`, () => ({
 			text: "resource contents",
