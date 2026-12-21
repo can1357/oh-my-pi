@@ -518,6 +518,30 @@ describe("reads by key", () => {
 		expect(plans.filter(detail => detail.startsWith("SCAN memoria_"))).toEqual([]);
 	});
 
+	// If this regresses, forgetting or trimming a working memory reads every gist in the store to delete its own, or an
+	// existing store still does after it opens.
+	it("serves the delete of a forgotten memory's gists", () => {
+		const beam = makeState("session-a");
+		const graph = new EpisodicGraph({ db: beam.db });
+		const id = remember(beam, "Orchid deploys from the violet branch");
+		graph.storeGist(graph.extractGist("Orchid deploys from the violet branch", id), id);
+		// The schema a store had before its gists were indexed by memory id.
+		beam.db.run("DROP INDEX IF EXISTS idx_gists_memory_id");
+		new EpisodicGraph({ db: beam.db });
+		const gists = beam.db.query<{ id: string }, [string]>("SELECT id FROM gists WHERE memory_id = ?");
+		expect(gists.all(id)).toEqual([{ id: `gist_${id}` }]);
+
+		const plans = plansNaming(beam, /\bgists\b/, () => {
+			expect(forgetWorking(beam, id)).toBe(true);
+		});
+
+		expect(gists.all(id)).toEqual([]);
+		expect(plans.filter(detail => /^SCAN gists\b/.test(detail))).toEqual([]);
+		expect(plans.some(detail => /^SEARCH gists USING (COVERING )?INDEX idx_gists_memory_id\b/.test(detail))).toBe(
+			true,
+		);
+	});
+
 	// If this regresses, recalling facts by a word part of one or two letters reads every stored fact.
 	it("reads facts for a two-letter word part through the session index", () => {
 		const beam = makeState("session-a");

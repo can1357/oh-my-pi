@@ -5,6 +5,7 @@
 ### Changed
 
 - Storing, invalidating and forgetting memories, the embedding-model check on store open and fact recall's substring fallback find their rows through indexes instead of reading every candidate row; an existing memory store builds the new indexes the first time it opens ([#23368](https://github.com/can1357/oh-my-pi/pull/23368) by [@sjawhar](https://github.com/sjawhar))
+- Forgetting a working memory, or trimming old ones, no longer reads every episodic gist in the store: the gists are deleted through an index of their memory ids, which an existing store builds the first time it opens ([#23368](https://github.com/can1357/oh-my-pi/pull/23368) by [@sjawhar](https://github.com/sjawhar))
 
 ### Fixed
 

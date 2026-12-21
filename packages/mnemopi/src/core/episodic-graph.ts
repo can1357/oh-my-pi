@@ -361,6 +361,7 @@ export class EpisodicGraph {
 				created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 			)
 		`);
+		this.db.run("CREATE INDEX IF NOT EXISTS idx_gists_memory_id ON gists(memory_id)");
 		this.db.run(`
 			CREATE TABLE IF NOT EXISTS facts (
 				fact_id TEXT PRIMARY KEY,
