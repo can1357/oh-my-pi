@@ -47,6 +47,21 @@ import { formatTextPatch } from "./patch";
 const MAX_TEXT_BYTES = 4 * 1024 * 1024;
 /** Git mode of a symlink. */
 const SYMLINK_MODE = "120000";
+/** ASCII `\` and `/`; neither byte occurs inside a multi-byte UTF-8 sequence. */
+const BACKSLASH = 0x5c;
+const SLASH = 0x2f;
+
+/**
+ * A symlink target as git stores it. Windows reports targets with `\` separators; Git for
+ * Windows writes them with `/`, so a literal target would differ from HEAD's blob and break
+ * the link on every other platform.
+ */
+function linkTargetGitForm(target: Buffer): Buffer {
+	if (process.platform !== "win32") return target;
+	for (let i = 0; i < target.length; i++) if (target[i] === BACKSLASH) target[i] = SLASH;
+	return target;
+}
+
 /** Concurrent file reads while building a draft. */
 const READ_CONCURRENCY = 16;
 /** First-parent commits walked back from HEAD to find where it was when recording began. */
@@ -555,7 +570,7 @@ async function loadFile(
 			const stat = await fs.lstat(absolute);
 			if (stat.isSymbolicLink()) {
 				mode = SYMLINK_MODE;
-				workBytes = await fs.readlink(absolute, { encoding: "buffer" });
+				workBytes = linkTargetGitForm(await fs.readlink(absolute, { encoding: "buffer" }));
 			} else if (!stat.isFile()) return "skip";
 			else {
 				// Without `core.fileMode` git ignores executable bits (Windows reports none) and keeps the

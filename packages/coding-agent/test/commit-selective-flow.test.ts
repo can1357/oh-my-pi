@@ -492,6 +492,8 @@ describe("selective commit flow", () => {
 		expect(await repo.git("ls-tree", "-r", "--format=%(objectmode) %(path)", "HEAD")).toBe(
 			"100644 .agents/skills/X/SKILL.md\n120000 a/skills/X\n",
 		);
+		// The target is stored in git's form, `/`-separated even where the OS reports `\`.
+		expect(await repo.git("cat-file", "blob", "HEAD:a/skills/X")).toBe("../../.agents/skills/X");
 		expect(await repo.git("fsck", "--no-progress")).toBe("");
 	});
 
@@ -1163,7 +1165,8 @@ describe("selective commit flow", () => {
 			const script = path.join(await tempDir("omp-clean-filter-"), "clean.sh");
 			// logo.bin stands in for a Git LFS file; wide.dat is not valid UTF-8 and its attribute turns CRLF into LF.
 			await Bun.write(script, "#!/bin/sh\nprintf 'pointer:'\ncat\n");
-			await repo.git("config", "filter.asset.clean", `sh ${script}`);
+			// Git runs the filter through `sh -c`, which would eat a Windows path's backslashes unquoted.
+			await repo.git("config", "filter.asset.clean", `sh '${script}'`);
 			await repo.git("config", "filter.asset.required", "true");
 			const wide = (text: string) => Buffer.concat([Buffer.from(text), Buffer.from([0xff])]);
 			await repo.seed({
