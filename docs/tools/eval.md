@@ -190,8 +190,11 @@ The full helper reference is `help://eval/judge`.
 
 ### MCP structured results
 
-MCP calls return an object with `text` and MCP-specific `details`. When the server
-supplies `structuredContent`, it is available as `details.structuredContent`:
+Direct MCP tool calls (`tool.mcp__example_page`) return an object with `text` and
+MCP-specific `details`. Namespaced MCP helpers return their bare, structured, or
+envelope value as documented in their generated help. For direct `tool.*` calls,
+when the server supplies `structuredContent`, it is available as
+`details.structuredContent`:
 
 ```js
 const result = await tool.mcp__example_page({});
@@ -206,10 +209,13 @@ absent when the server supplies no structured result; OMP does not infer it from
 JSON-looking text. Error results can also carry structured data, so check
 `hasError` before treating a payload as a successful result.
 
-For direct `tool.*` calls, if an MCP error contains only a JSON object or array,
-`text` preserves the original JSON with `hasError: true`. The model still sees
-the `Error:` prefix. Namespaced MCP helpers such as `github.search()` throw the
-model-facing error text, including that `Error:` prefix, on failure.
+For direct `tool.*` calls, when a whole text block on an error is a single JSON
+text payload (object or array), `text` preserves the original JSON with
+`hasError: true`. The model still sees the `Error:` prefix; an error carrying only
+`structuredContent` is rendered separately. Namespaced MCP helpers such as
+`github.search()` throw the model-facing error text for server-returned tool
+refusals, including that `Error:` prefix; transport failures throw an `MCP failure`
+diagnostic instead.
 
 Otherwise, `text` matches what the model sees, including any JSON echo and output
 truncation notices. Truncation does not trim `details.structuredContent`: code
