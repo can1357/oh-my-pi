@@ -67,6 +67,12 @@ export interface Block {
 	 */
 	readonly fittable?: boolean;
 	/**
+	 * A dock block that owns pointer events over its rect (`"own"`): hits
+	 * inside still route normally, while unhandled clicks, drags and wheel
+	 * events stop at the block instead of reaching the transcript behind it.
+	 */
+	readonly pointer?: "own";
+	/**
 	 * Leading rows that name the block (a title that may wrap): a container
 	 * that shows only part of the block keeps them. Containers add their
 	 * offset.
@@ -82,6 +88,7 @@ function sameBlock(a: Block, b: Block): boolean {
 		a.stable !== b.stable ||
 		a.covering !== b.covering ||
 		a.fittable !== b.fittable ||
+		a.pointer !== b.pointer ||
 		a.heading !== b.heading ||
 		a.cursor?.row !== b.cursor?.row ||
 		a.cursor?.col !== b.cursor?.col

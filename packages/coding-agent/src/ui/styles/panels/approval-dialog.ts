@@ -5,11 +5,11 @@
  * the selected one), a rule, and the dim key hints.
  */
 import type { UiNode } from "@oh-my-pi/pi-tui";
-import { type Block, defineRolePainter, EMPTY_BLOCK } from "@oh-my-pi/pi-tui/term/paint";
+import { type Block, defineRolePainter, EMPTY_BLOCK, type Hit } from "@oh-my-pi/pi-tui/term/paint";
 import { styledText } from "@oh-my-pi/pi-tui/term/painters/layout";
 import { padTo, truncate, wrap } from "@oh-my-pi/pi-tui/text/width";
 import type { TspItemProps, TspListProps, TspTextProps } from "@oh-my-pi/pi-wire";
-import { bindingGlyph, boxRows, keyLabels, plainText, propsOf, selectNavGlyphs, termOf } from "./common";
+import { bindingGlyph, boxRows, hoverRow, keyLabels, plainText, propsOf, selectNavGlyphs, termOf } from "./common";
 import { findNode } from "../../node-tree";
 import { appApproveKeys } from "../../../config/keybindings/matchers";
 import { expandKeyLabel } from "../../keys/hints";
@@ -57,19 +57,27 @@ defineRolePainter("col", "omp.approval", (node, cx): Block => {
 	}
 	const choices = findNode(node, child => child.key() === "choices");
 	const selected = choices ? propsOf<TspListProps>(choices).selected : undefined;
+	const hovered = choices ? cx.hovered(choices)?.item : undefined;
+	const hits: Hit[] = [];
 	for (const choice of choices?.children() ?? []) {
 		const props = propsOf<TspItemProps & { tone?: string }>(choice);
 		let label = plainText(props.label);
 		const id = choice.key();
 		if (id === "deny" && term.drafting && !term.strict) label = "Deny and send message";
-		if (id === selected)
-			content.push(
-				theme.style(
-					"strong",
-					theme.fg(props.tone === "error" ? "error" : "accent", `${theme.symbols.symbol("nav.cursor")} ${label}`),
-				),
-			);
-		else content.push(`  ${label}`);
+		const row =
+			id === selected
+				? theme.style(
+						"strong",
+						theme.fg(
+							props.tone === "error" ? "error" : "accent",
+							`${theme.symbols.symbol("nav.cursor")} ${label}`,
+						),
+					)
+				: `  ${label}`;
+		const contentRow = content.length;
+		content.push(id !== undefined && id === hovered ? hoverRow(theme, row, inner) : row);
+		if (choices && id !== undefined)
+			hits.push({ row: 1 + contentRow, col: 2, width: inner, height: 1, node: choices, item: id });
 	}
 	const approve = `${keyLabels(theme, appApproveKeys())} approve`;
 	const deny = `${bindingGlyph("tui.select.cancel", "escape", theme)} deny`;
@@ -102,5 +110,5 @@ defineRolePainter("col", "omp.approval", (node, cx): Block => {
 	);
 	const ruleAt = rows.findIndex(row => row.includes("\u0000"));
 	rows[ruleAt] = theme.fg("border", `${box.teeRight}${box.horizontal.repeat(cx.width - 2)}${box.teeLeft}`);
-	return { rows };
+	return hits.length > 0 ? { rows, hits, pointer: "own" } : { rows, pointer: "own" };
 });

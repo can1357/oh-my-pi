@@ -16,6 +16,7 @@ import {
 	type Block,
 	defineRolePainter,
 	EMPTY_BLOCK,
+	type Hit,
 	type PaintContext,
 	type Painter,
 } from "@oh-my-pi/pi-tui/term/paint";
@@ -24,9 +25,10 @@ import { highlightCode } from "@oh-my-pi/pi-tui/text/highlight";
 import { renderMarkdown } from "@oh-my-pi/pi-tui/text/markdown/index";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import { padTo, replaceTabs, truncate, visibleWidth, wrap } from "@oh-my-pi/pi-tui/text/width";
+import { findNode } from "../../node-tree";
 import type { AskDialogModel, AskFoldSummary, AskPill, AskRow } from "../../overlays/panels/ask-dialog";
 import { foldPills, inlineCodeSpans, inlineText } from "../../overlays/panels/ask-dialog";
-import { bindingGlyph, boxRows, keyGlyph, termOf } from "./common";
+import { bindingGlyph, boxRows, hoverRow, keyGlyph, roleOf, termOf } from "./common";
 
 const DIALOG_HEIGHT_RATIO = 0.7;
 const MIN_DIALOG_ROWS = 10;
@@ -270,7 +272,11 @@ defineRoleWidget("col", "omp.ask.card", {
 });
 
 // An ask takes room from the transcript but may still be fitted into the rows the rest of the dock leaves.
-defineRolePainter("col", "omp.ask.card", (node, cx): Block => ({ ...paintAskCard(node, cx), fittable: true }));
+defineRolePainter("col", "omp.ask.card", (node, cx): Block => ({
+	...paintAskCard(node, cx),
+	fittable: true,
+	pointer: "own",
+}));
 
 function paintAskCard(node: UiNode, cx: PaintContext): Block {
 	// No free row in the dock: every look (the html form and swipe deck too) draws nothing.
@@ -330,11 +336,21 @@ function paintAskCard(node: UiNode, cx: PaintContext): Block {
 	if (model.pageOffset !== undefined) offset += model.pageOffset * Math.max(1, bodyRows - 1);
 	offset = Math.max(0, Math.min(offset, maxOffset));
 	model.scrollOffset = offset;
+	const optionsList = findNode(node, child => child.kind === "list" && roleOf(child) === "omp.ask.options");
+	const question = model.questions[model.current];
+	const optionRows = question ? model.rows(question) : [];
+	const rowWidth = overflow ? inner - 1 : inner;
+	const hoveredItem = optionsList ? cx.hovered(optionsList)?.item : undefined;
+	const hoveredIdx = hoveredItem === undefined ? -1 : optionRows.findIndex(row => row.key === hoveredItem);
+	const hoveredStart = hoveredIdx >= 0 ? (starts[hoveredIdx] ?? -1) : -1;
+	const hoveredEnd = hoveredIdx >= 0 ? (starts[hoveredIdx + 1] ?? -1) : -1;
 	const content: string[] = [];
 	const thumb = overflow ? Math.max(1, Math.floor((bodyRows * bodyRows) / lines.length)) : 0;
 	const at = overflow ? Math.round((offset / Math.max(1, maxOffset)) * (bodyRows - thumb)) : 0;
 	for (let i = 0; i < bodyRows; i++) {
-		const line = lines[offset + i] ?? "";
+		const lineIndex = offset + i;
+		const raw = lines[lineIndex] ?? "";
+		const line = lineIndex >= hoveredStart && lineIndex < hoveredEnd ? hoverRow(theme, raw, rowWidth) : raw;
 		if (!overflow) content.push(line);
 		else {
 			const bar = i >= at && i < at + thumb ? theme.fg("accent", "█") : theme.fg("muted", "│");
@@ -343,5 +359,26 @@ function paintAskCard(node: UiNode, cx: PaintContext): Block {
 	}
 	if (skip)
 		content.push(theme.fg("warning", truncate(`${theme.symbols.symbol("status.warning")} ${skip}`, inner, "…")));
-	return { rows: boxRows(theme, title(model), content, cx.width) };
+	const hits: Hit[] = [];
+	if (optionsList) {
+		for (let i = 0; i < optionRows.length; i++) {
+			const rowStart = starts[i];
+			const rowEnd = starts[i + 1];
+			if (rowStart === undefined || rowEnd === undefined) continue;
+			const visStart = Math.max(rowStart, offset) - offset;
+			const visEnd = Math.min(rowEnd, offset + bodyRows) - offset;
+			if (visEnd > visStart) {
+				hits.push({
+					row: 1 + visStart,
+					col: 2,
+					width: rowWidth,
+					height: visEnd - visStart,
+					node: optionsList,
+					item: optionRows[i]!.key,
+				});
+			}
+		}
+	}
+	const rows = boxRows(theme, title(model), content, cx.width);
+	return hits.length > 0 ? { rows, hits } : { rows };
 }

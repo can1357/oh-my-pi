@@ -4,6 +4,7 @@
 
 ### Added
 
+- Added opt-in `Block.pointer: "own"` dock pointer ownership and a shared `<list>` mouse widget (`select` on unselected click, `activate` on selected click, disabled rows non-activatable, wheel selection) ([#22330](https://github.com/can1357/oh-my-pi/pull/22330) by [@ltlly](https://github.com/ltlly))
 - Native view: `md` nodes carry the routed link schemes as `links`, and Tern's `link` action on one arrives as a `select` of the href, as the terminal painter sends it ([#23683](https://github.com/can1357/oh-my-pi/pull/23683) by [@materemias](https://github.com/materemias))
 - Added `holdFirstFrame` to `startHost` and `Host.releaseFirstFrame()`: a native surface opens at once but sends its document only once the app releases it (at most 10 s later), so Tern keeps showing what it shows until the document is whole.
 

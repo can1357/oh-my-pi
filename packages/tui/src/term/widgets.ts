@@ -8,7 +8,7 @@
  * Purely visual state the protocol leaves to the terminal (a list's scroll
  * offset, an editor's preferred column) lives in {@link WidgetContext.state}.
  */
-import { bubbleEvent, keypathOf } from "../dispatch";
+import { bubbleEvent, handlesEvent, keypathOf } from "../dispatch";
 import type { MouseEvent } from "../driver/contract";
 import type { KeyEvent, PasteEvent, UiEvent } from "../events";
 import type { UiKind, UiNode } from "../node";
@@ -19,6 +19,8 @@ import { byRole, type Cell, type Hit } from "./paint";
 export interface WidgetContext {
 	/** Deliver a UI event from `node` (bubbles to the nearest handler, like a Tern event). */
 	emit(event: UiEvent): void;
+	/** Whether any node on the bubble path handles `type` (specific handler or `onEvent`). */
+	handles?(type: UiEvent["type"]): boolean;
 	/** Per-node visual state the terminal owns (scroll offsets, preferred columns); `init` runs once per node. */
 	state<T>(name: string, init: () => T): Signal<T>;
 	/** The node's keypath in its region (what events carry as `key`). */
@@ -99,6 +101,7 @@ export function widgetContext(
 		emit: event => {
 			bubbleEvent(path, event);
 		},
+		handles: type => handlesEvent(path, type),
 		state: (name, init) => nodeState(node, name, init),
 		keypath: keypathOf(path),
 		focus: next => host.focus(next),
