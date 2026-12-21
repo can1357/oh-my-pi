@@ -1836,10 +1836,17 @@ export async function runUsageCommand(cmd: UsageCommandArgs): Promise<void> {
 			getAccountPolicy: (provider, identity) => authStorage.oauth.policy(provider, identity),
 		};
 		const modelRegistry = await loadUsageSources(cmd, settings, authStorage);
-		const reports =
-			(await authStorage.usage.reports({
-				baseUrlResolver: provider => modelRegistry.getProviderBaseUrl(provider),
-			})) ?? [];
+		const reports = await authStorage.usage.reports({
+			baseUrlResolver: provider => modelRegistry.getProviderBaseUrl(provider),
+		});
+		if (reports === null) {
+			// The store's aggregate fetch (the auth broker) failed. An empty report
+			// would say these accounts have no usage; a poller keeps its last good
+			// report on a failure instead.
+			process.stderr.write(`${chalk.red("Error: usage fetch failed: the auth broker did not answer.")}\n`);
+			process.exitCode = 1;
+			return;
+		}
 		const storedAccounts = collectStoredAccounts(authStorage);
 		let accounts = selectReportableAccounts(
 			storedAccounts,

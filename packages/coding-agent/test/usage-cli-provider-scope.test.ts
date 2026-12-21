@@ -50,3 +50,29 @@ test.each([
 	expect(out.stdout).toBe(`Invalidated cached usage reports for provider "${provider}".\n`);
 	expect(process.exitCode).toBe(0);
 });
+
+test.each([
+	["omp usage --json", true],
+	["omp usage", false],
+])("%s fails instead of reporting no usage when the broker's usage fetch failed", async (_name, json) => {
+	class UnreachableBrokerStore extends SqliteAuthCredentialStore {
+		async fetchUsageReports(): Promise<null> {
+			return null;
+		}
+	}
+	const authStorage = new AuthStorage(new UnreachableBrokerStore(db));
+	await authStorage.credentials.reload();
+	await authStorage.credentials.set("anthropic", {
+		type: "oauth",
+		access: "access",
+		refresh: "refresh",
+		expires: Date.now() + 3_600_000,
+		email: "user@example.com",
+	});
+	useUsageEnv(authStorage);
+
+	await runUsageCommand({ json, noExtensions: true });
+	expect(out.stdout).toBe("");
+	expect(Bun.stripANSI(out.stderr)).toContain("usage fetch failed");
+	expect(process.exitCode).toBe(1);
+});
