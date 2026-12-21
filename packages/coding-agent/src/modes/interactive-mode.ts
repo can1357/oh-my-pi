@@ -434,7 +434,7 @@ import {
 	type GoalSubcommand,
 	parseGoalBudget,
 	parseGoalSubcommand,
-} from "../goals/subcommand";
+} from "../slash-commands/helpers/goal";
 import { cfgPlanDefaultOnStartup, cfgPlanEnabled } from "../plan-mode/settings";
 import { cfgStreamRedactPatterns } from "../stream/settings";
 import { cfgSttEnabled } from "../stt/settings";

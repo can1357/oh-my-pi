@@ -45,6 +45,7 @@
 ### Fixed
 
 - RPC hosts started with `--no-ui` no longer list `/plan`, which they cannot run.
+- `/goal budget` refuses a value with a suffix such as `12k` instead of setting a budget of 12 tokens.
 - `omp update` now updates through mise under the tool name your mise config uses (such as the `oh-my-pi` shorthand) instead of overwriting the binary ([#23624](https://github.com/can1357/oh-my-pi/pull/23624) by [@a-glapinski](https://github.com/a-glapinski)).
 
 ## [19.8.6] - 2026-12-20

@@ -2,8 +2,8 @@
  * `/goal` argument parsing and reporting shared by the interactive command and
  * the RPC goal controller, so both hosts accept the same forms and say the same things.
  */
-import { formatCoarseDuration } from "../modes/view-model/chrome/format";
-import type { GoalModeState } from "./state";
+import type { GoalModeState } from "../../goals/state";
+import { formatCoarseDuration } from "../../modes/view-model/chrome/format";
 
 export type GoalSubcommand = "set" | "show" | "pause" | "resume" | "drop" | "budget";
 
@@ -39,8 +39,10 @@ export function parseGoalSubcommand(args: string): {
 export function parseGoalBudget(raw: string): number | undefined | { error: string } {
 	const trimmed = raw.trim().toLowerCase();
 	if (trimmed === "off") return undefined;
-	const parsed = Number.parseInt(trimmed, 10);
-	if (!Number.isInteger(parsed) || parsed <= 0) return { error: "Goal budget must be a positive integer or `off`." };
+	// The whole argument must be the number: `12k` or `1e6` is refused, not read as 12 or 1.
+	const parsed = /^\d+$/.test(trimmed) ? Number(trimmed) : 0;
+	if (!Number.isSafeInteger(parsed) || parsed <= 0)
+		return { error: "Goal budget must be a positive integer or `off`." };
 	return parsed;
 }
 

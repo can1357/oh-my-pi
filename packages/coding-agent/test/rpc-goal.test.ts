@@ -528,6 +528,8 @@ describe("RPC goal command", () => {
 		expect((await rpc.getState()).goal?.goal.tokenBudget).toBeUndefined();
 		await rpc.prompt("/goal budget 0");
 		expect((await rpc.getState()).goal?.goal.tokenBudget).toBeUndefined();
+		await rpc.prompt("/goal budget 12k");
+		expect((await rpc.getState()).goal?.goal.tokenBudget).toBeUndefined();
 
 		// `set` replaces the active goal and runs the new objective once.
 		await untilSettled(rpc, "/goal set", () => rpc.prompt("/goal set new thing"));

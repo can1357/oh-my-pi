@@ -164,7 +164,7 @@ export interface SlashCommandSpec extends BuiltinSlashCommand {
 }
 
 /** Text-mode host features a builtin can depend on (see {@link SlashCommandSpec.hostFeature}). */
-export type SlashCommandHostFeature = "plan" | "loop";
+export type SlashCommandHostFeature = "plan" | "loop" | "goal";
 
 /** Result returned by `executeAcpBuiltinSlashCommand`. */
 export type AcpBuiltinSlashCommandResult =

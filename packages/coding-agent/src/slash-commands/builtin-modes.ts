@@ -453,6 +453,7 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 		}),
 		inlineHint: "[objective]",
 		allowArgs: true,
+		hostFeature: "goal",
 		getTuiAutocompleteDescription: runtime => {
 			if (!cfgGoalEnabled.get(runtime.ctx.settings)) return "Goal: disabled in settings";
 			if (runtime.ctx.planModeEnabled) return "Goal: blocked by plan mode";
@@ -481,6 +482,7 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 		description: "Have the agent interview you in chat, then set up goal mode",
 		inlineHint: "[rough objective]",
 		allowArgs: true,
+		hostFeature: "goal",
 		// The host exposes the goal tool; the kickoff then runs as the prompt, as `/ratchet` does.
 		handle: async (command, runtime) => {
 			if (!runtime.startGuidedGoal) return usage("Goal mode is not available in this mode.", runtime);

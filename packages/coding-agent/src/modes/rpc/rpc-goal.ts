@@ -19,7 +19,7 @@ import {
 	GOAL_RESUME_FIRST,
 	parseGoalBudget,
 	parseGoalSubcommand,
-} from "../../goals/subcommand";
+} from "../../slash-commands/helpers/goal";
 import type { AgentSession, AgentSessionEvent } from "../../session/agent-session";
 import type { GoalCommandResult } from "../../slash-commands/types";
 
