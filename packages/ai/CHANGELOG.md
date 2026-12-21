@@ -17,6 +17,7 @@
 - Fixed System One judgments a provider declined to answer being reported as malformed responses instead of refusals.
 - Fixed Claude Opus 5.6 and Sonnet 5.6 requests timing out during long thinking.
 - Fixed Claude Opus 5.6 and Sonnet 5.6 on Amazon Bedrock running at medium effort with thinking off.
+- Fixed MCP tool calls being rejected with "must match pattern" when the schema's `pattern` or `patternProperties` uses Unicode escapes such as `\p{L}` ([#23838](https://github.com/can1357/oh-my-pi/issues/23838)).
 
 ## [19.8.8] - 2026-12-21
 
