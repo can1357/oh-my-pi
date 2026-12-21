@@ -89,7 +89,9 @@ describe("EncryptedTraceHold", () => {
 		const started = performance.now();
 		const released = run(`rt1.${"9".repeat(20_000)}`);
 		expect(performance.now() - started).toBeLessThan(1_000);
-		expect(released).toEqual([thinking(`rt1.${"9".repeat(20_000)}`)]);
+		expect(released.flatMap(item => (item.type === "thinking" ? [item.text] : [])).join("")).toBe(
+			`rt1.${"9".repeat(20_000)}`,
+		);
 	});
 
 	it("pins that an unpadded trace absorbs base64 characters that follow it", () => {
@@ -104,4 +106,98 @@ describe("EncryptedTraceHold", () => {
 			{ type: "thinking", field: "reasoning_content", text: "!" },
 		]);
 	});
+});
+
+describe("EncryptedTraceHold field switches and rescan", () => {
+	it("seals a complete trace on a field switch instead of releasing it", () => {
+		const hold = new EncryptedTraceHold();
+		expect(hold.push("reasoning", trace)).toEqual([]);
+		expect(hold.push("reasoning_content", "plain")).toEqual([
+			sealed(trace),
+			{ type: "thinking", field: "reasoning_content", text: "plain" },
+		]);
+	});
+
+	it("releases a partial trace as thinking on a field switch", () => {
+		const hold = new EncryptedTraceHold();
+		hold.push("reasoning", "rt1.0.QUJD");
+		expect(hold.push("reasoning_content", "plain")).toEqual([
+			thinking("rt1.0.QUJD"),
+			{ type: "thinking", field: "reasoning_content", text: "plain" },
+		]);
+	});
+
+	it("holds a trace header split across deltas after plain text", () => {
+		expect(run("think\nrt1", ".0.QUJDREVGRw==")).toEqual(run("think\nrt1.0.QUJDREVGRw=="));
+	});
+
+	it("does not start a trace mid-word", () => {
+		expect(run("use smart1.2.3 here")).toEqual([thinking("use smart1.2.3 here")]);
+	});
+
+	it("reports an over-long header in linear time across one-character deltas", () => {
+		const started = performance.now();
+		const released = run(...`rt1.${"9".repeat(20_000)}`.split(""));
+		expect(performance.now() - started).toBeLessThan(1_000);
+		expect(released.flatMap(item => (item.type === "thinking" ? [item.text] : [])).join("")).toBe(
+			`rt1.${"9".repeat(20_000)}`,
+		);
+	});
+});
+
+describe("EncryptedTraceHold split invariance", () => {
+	/** Text that looks like it could start traces without being one, plus real padded traces. */
+	const samples = [
+		"think\nrt1.0.QUJDREVGRw==",
+		`${trace}\n${"rt1.1.WFlaWQ=="} tail`,
+		"plain r rt rt1 rt1. rt1.2 rt1.2. rt1.2.QUJD end",
+		"use smart1.2.3 here\nrt1.3.QUJD",
+		`before ${"rt1.0.QUJDREVGRw=="} middle ${"rt1.9.WFlaWQ=="} after`,
+	];
+	/** A deterministic splitter: every k-way split, capped so the run stays quick. */
+	function* splits(text: string, ways: number): Generator<string[]> {
+		const cutPoints = (start: number, remaining: number): number[][] => {
+			if (remaining === 1) return [[text.length]];
+			const out: number[][] = [];
+			for (let cut = start + 1; cut <= text.length; cut++) {
+				for (const rest of cutPoints(cut, remaining - 1)) out.push([cut, ...rest]);
+			}
+			return out;
+		};
+		for (const cuts of cutPoints(0, ways)) {
+			const pieces: string[] = [];
+			let from = 0;
+			for (const cut of cuts) {
+				pieces.push(text.slice(from, cut));
+				from = cut;
+			}
+			yield pieces;
+		}
+	}
+	/** Release texts merged per field, traces kept whole, so chunking does not change the comparison. */
+	const normalized = (released: HeldReasoningRelease[]) => {
+		const merged: string[] = [];
+		for (const item of released) {
+			if (item.type === "trace") {
+				merged.push(`T:${item.data}`);
+				continue;
+			}
+			const last = merged.at(-1);
+			if (last?.startsWith(`K:${item.field}:`)) merged[merged.length - 1] = `${last}${item.text}`;
+			else merged.push(`K:${item.field}:${item.text}`);
+		}
+		return merged;
+	};
+	for (const text of samples) {
+		for (const ways of [2, 3]) {
+			it(`gives the same output for every ${ways}-way split of ${JSON.stringify(text.slice(0, 24))}`, () => {
+				const whole = normalized(run(text));
+				for (const pieces of splits(text, ways)) {
+					if (JSON.stringify(normalized(run(...pieces))) !== JSON.stringify(whole)) {
+						throw new Error(`split ${JSON.stringify(pieces)} differs`);
+					}
+				}
+			});
+		}
+	}
 });

@@ -8,8 +8,12 @@ export type HeldReasoningRelease =
 /** The characters each header part accepts. */
 const HEADER_CHARS = { fixed: "rt1.", version: "0123456789", tail: "0123456789." } as const;
 const NON_BASE64 = /[^A-Za-z0-9+/]/;
-/** A new trace can start anywhere after a released character. */
-const TRACE_START = /rt1\.\d+\./g;
+const BASE64 = /[A-Za-z0-9+/]/;
+/**
+ * Where a trace can start: a whole header, or a header prefix ending the delta so it
+ * can continue in the next one. A trace never starts inside a word (`smart1.2.3`).
+ */
+const TRACE_START = /(?<![A-Za-z0-9+/])(?:rt1\.\d+\.|r(?:t(?:1(?:\.\d*)?)?)?$)/g;
 
 /**
  * Holds reasoning text while it can still be an encrypted `rt1.<version>.<base64>`
@@ -20,9 +24,9 @@ const TRACE_START = /rt1\.\d+\./g;
  * trace, so prose or a second trace right behind a trace is not absorbed.
  * Base64 characters right after an unpadded trace cannot be told from more
  * ciphertext and are absorbed. Text that turns out not to be a trace is
- * released unchanged, per field, and a switch to another reasoning field
- * releases the hold: independent fields never advance or seal another field's
- * trace.
+ * released unchanged, per field. A switch to another reasoning field ends the
+ * hold: a padded trace seals, partial text releases, so independent fields never
+ * advance or seal another field's trace.
  *
  * Only new text is validated, so a long trace fragmented into many deltas
  * costs linear time.
@@ -36,6 +40,8 @@ export class EncryptedTraceHold {
 	#bodyChars = 0;
 	/** `=` still owed once padding has started; 0 closes the trace. */
 	#padRemaining: number | undefined;
+	/** Last released character, so a trace is not started mid-word across deltas. */
+	#lastChar: string | undefined;
 
 	get holding(): boolean {
 		return this.#pieces.length > 0;
@@ -43,27 +49,37 @@ export class EncryptedTraceHold {
 
 	push(field: ReasoningField, text: string): HeldReasoningRelease[] {
 		const released: HeldReasoningRelease[] = [];
-		if (this.holding && field !== this.#field) released.push(...this.#release());
+		if (this.holding && field !== this.#field) {
+			released.push(...(this.#padRemaining === 0 ? [this.#seal()] : this.#release()));
+		}
 		let rest = text;
 		while (rest) {
+			if (!this.holding) {
+				const start = this.#findStart(rest);
+				if (start > 0) {
+					released.push({ type: "thinking", field, text: rest.slice(0, start) });
+					this.#lastChar = rest[start - 1];
+					rest = rest.slice(start);
+					continue;
+				}
+			}
 			const taken = this.#take(rest);
 			if (taken > 0) {
 				this.#field = field;
 				this.#pieces.push([field, rest.slice(0, taken)]);
 			}
-			if (taken === rest.length) break;
+			if (taken === rest.length) {
+				if (taken > 0) this.#lastChar = rest[taken - 1];
+				break;
+			}
 			rest = rest.slice(taken);
 			if (this.#headerDone && this.#bodyChars > 0) {
+				const data = this.#pieces.map(piece => piece[1]).join("");
 				released.push(this.#seal());
+				this.#lastChar = data.at(-1);
 				continue;
 			}
 			released.push(...this.#release());
-			// Not a trace: release up to the next possible trace start and rescan from there.
-			const next = TRACE_START.exec(rest);
-			const end = next ? next.index : rest.length;
-			TRACE_START.lastIndex = 0;
-			if (end > 0) released.push({ type: "thinking", field, text: rest.slice(0, end) });
-			rest = rest.slice(end);
 		}
 		return released;
 	}
@@ -72,6 +88,20 @@ export class EncryptedTraceHold {
 	flush(): HeldReasoningRelease[] {
 		if (!this.holding) return [];
 		return this.#headerDone && this.#bodyChars > 0 ? [this.#seal()] : this.#release();
+	}
+
+	/**
+	 * Where `rest` may start a trace, or its length when it cannot. Matches inside
+	 * `rest` already check the word boundary; an index 0 checks the last released
+	 * character.
+	 */
+	#findStart(rest: string): number {
+		TRACE_START.lastIndex = 0;
+		for (let match = TRACE_START.exec(rest); match; match = TRACE_START.exec(rest)) {
+			if (match[0].length === 0) return rest.length;
+			if (match.index > 0 || !BASE64.test(this.#lastChar ?? "")) return match.index;
+		}
+		return rest.length;
 	}
 
 	#reset(): void {

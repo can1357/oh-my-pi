@@ -21,6 +21,7 @@ import {
 	type ReasoningField,
 	reasoningDetailsWithoutThinkingText,
 	signatureReasoningField,
+	encryptedReasoningTraces,
 	isEncryptedReasoningTrace,
 } from "../utils/reasoning-source";
 import { EncryptedTraceHold, type HeldReasoningRelease } from "../utils/encrypted-trace-hold";
@@ -3040,9 +3041,7 @@ export function convertMessages(
 			// replays: SubQ decrypts one trace per field and silently ignores the
 			// field when two are joined (live: prompt tokens grew by the one trace
 			// reasoning-token count, and by zero for `rt1…\nrt1…`).
-			const [encryptedTrace] = msg.content.flatMap(block =>
-				block.type === "redactedThinking" && isEncryptedReasoningTrace(block.data) ? [block.data] : [],
-			);
+			const [encryptedTrace] = encryptedReasoningTraces(msg.content);
 			if (compat.encryptedReasoningTrace && encryptedTrace !== undefined) {
 				const reasoningField = compat.reasoningContentField ?? "reasoning_content";
 				// The trace wins over replayed plain reasoning on the same field:

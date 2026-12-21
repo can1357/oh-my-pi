@@ -261,7 +261,7 @@ function buildAssistantMessage(
 	content: string | OpenAIChatContentPart[] | undefined,
 	toolCalls: OpenAIChatToolCall[] | undefined,
 	reasoningContent: string | undefined,
-	thinkingBlocks: OpenAIChatThinkingBlock[] | undefined,
+	thinkingBlocks: OpenAIChatThinkingBlock[] | null | undefined,
 	modelId: string,
 	now: number,
 ): AssistantMessage {

@@ -147,7 +147,7 @@ export const assistantMessageSchema = type({
 	"reasoning_content?": "string | null",
 	// Opaque reasoning blocks the gateway emits (encrypted `rt1` traces as
 	// `redacted_thinking`); accept them back for replay.
-	"thinking_blocks?": thinkingBlockSchema.array(),
+	"thinking_blocks?": thinkingBlockSchema.array().or("null"),
 });
 
 export const toolMessageSchema = type({

@@ -562,3 +562,41 @@ describe("auth-gateway openai-chat: encodeStream", () => {
 		expect(requestController.signal.reason).toBe("client timeout");
 	});
 });
+
+it("drops a trace from a turn that also carries a Gemini signature when the target is not SubQ", () => {
+	const trace = "rt1.0.QUJDREVGRw==";
+	const claude = getBundledModel("anthropic", "claude-sonnet-4-5");
+	if (!claude) throw new Error("expected a bundled Claude model");
+	const { context } = parseRequest({
+		model: claude.id,
+		messages: [
+			{ role: "user", content: "hi" },
+			{
+				role: "assistant",
+				content: "done",
+				tool_calls: [
+					{
+						id: "c1",
+						type: "function",
+						function: { name: "lookup", arguments: "{}" },
+						extra_content: { google: { thought_signature: "sig-123" } },
+					},
+				],
+				thinking_blocks: [{ type: "redacted_thinking", data: trace }],
+			},
+			{ role: "tool", tool_call_id: "c1", content: "ok" },
+		],
+	});
+	adoptReplayedOpaqueReasoning(context, claude);
+	const replayed = transformMessages(context.messages, claude);
+	expect(JSON.stringify(replayed)).not.toContain(trace);
+	expect(JSON.stringify(replayed)).toContain("sig-123");
+});
+
+it("accepts thinking_blocks: null", () => {
+	const parsed = parseRequest({
+		model: "m",
+		messages: [{ role: "assistant", content: "done", thinking_blocks: null }],
+	});
+	expect(parsed.context.messages).toMatchObject([{ role: "assistant", content: [{ type: "text", text: "done" }] }]);
+});
