@@ -312,6 +312,17 @@ describe("lsp client shared-server connector", () => {
 		expect((await acquireIdle(client, server)).key).toBe(muxServerKey(server));
 	});
 
+	test("a startup cancelled while attaching to the shared server does not fail later acquisitions", async () => {
+		const client = await daemon();
+		const cancelled = new AbortController();
+		cancelled.abort(new Error("cancelled by caller"));
+		await expect(getOrCreateClient(fixtureConfig, cwd, 20_000, cancelled.signal)).rejects.toBe(
+			cancelled.signal.reason,
+		);
+
+		expect(await fixtureServerParent()).toBe(client.welcome.daemon.pid);
+	});
+
 	test.each([true, false])("a timed-out LSP startup (shared: %p) reaps its launcher and descendant", async shared => {
 		hold?.set(shared);
 		const owner = shared ? (await daemon()).welcome.daemon.pid : process.pid;

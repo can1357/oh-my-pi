@@ -105,6 +105,8 @@ export interface SlashCommandRuntime {
 	 * push once subscribed to them, hosts without such a subscription (RPC) always push.
 	 */
 	notifyConfigChanged?: (options?: { handledBySessionEvent?: boolean }) => Promise<void> | void;
+	/** Enter or leave the host's plan mode; absent where the host has no plan mode. */
+	setPlanMode?: (enabled: boolean) => Promise<void>;
 }
 
 /**
