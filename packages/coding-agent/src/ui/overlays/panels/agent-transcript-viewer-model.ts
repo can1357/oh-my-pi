@@ -589,7 +589,8 @@ export class AgentTranscriptViewerModel {
 						});
 						break;
 					}
-					const richText = message.richText ?? legacyTextToRichText(textContent(message.content));
+					const richText =
+						message.richText ?? legacyTextToRichText(textContent(message.content), { keepMath: true });
 					const images = imageContent(message.content);
 					if (richText.length === 0 && images.length === 0) break;
 					added.push({

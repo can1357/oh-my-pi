@@ -22,6 +22,10 @@ provider "google-ai-ultra" {
 		catalog-endpoint-budgets #true
 		official-image-count-budget 200
 		inline-image-byte-budget 120000000
+		// Google documents 100 MB per inline request. Measured 2026-12-22: 116 MB of WAV
+		// and 54 MB of MP4 (base64) were accepted. Text, tools and images need the rest.
+		// https://aistudio.google.com/docs/file-input-methods
+		inline-media-byte-budget 94371840
 		// Interactions requests for the plan's bundled models bill a fixed 1,089
 		// visual tokens per image at default resolution.
 		models "gemini-4-hydrogen" "gemini-4-neon" "gemini-4-carbon" "gemini-3.5-flash-lite" {
@@ -41,35 +45,35 @@ provider "google-ai-ultra" {
 	seed api="google-interactions" base-url="https://generativelanguage.googleapis.com/v1beta" bundle="always" precedence="seed" {
 		model "gemini-helium" name="Gemini Helium" {
 			reasoning #true
-			input "text" "image"
+			input "text" "image" "audio" "video"
 			cost input=0 output=0 cache-read=0 cache-write=0
 			limits context=1048576 max-tokens=65536
 			supports-tools #true
 		}
 		model "gemini-4-hydrogen" name="Gemini 4 Hydrogen" {
 			reasoning #true
-			input "text" "image"
+			input "text" "image" "audio" "video"
 			cost input=0 output=0 cache-read=0 cache-write=0
 			limits context=1048576 max-tokens=65536
 			supports-tools #true
 		}
 		model "gemini-4-neon" name="Gemini 4 Neon" {
 			reasoning #true
-			input "text" "image"
+			input "text" "image" "audio" "video"
 			cost input=0 output=0 cache-read=0 cache-write=0
 			limits context=1048576 max-tokens=65536
 			supports-tools #true
 		}
 		model "gemini-4-carbon" name="Gemini 4 Carbon" {
 			reasoning #true
-			input "text" "image"
+			input "text" "image" "audio" "video"
 			cost input=0 output=0 cache-read=0 cache-write=0
 			limits context=1048576 max-tokens=65536
 			supports-tools #true
 		}
 		model "gemini-3.5-flash-lite" name="Gemini 3.5 Flash-Lite" {
 			reasoning #true
-			input "text" "image"
+			input "text" "image" "audio" "video"
 			cost input=0 output=0 cache-read=0 cache-write=0
 			limits context=1048576 max-tokens=65536
 			supports-tools #true

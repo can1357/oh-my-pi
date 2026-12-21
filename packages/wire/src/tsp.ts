@@ -127,8 +127,10 @@ export type TspEffect = "shimmer" | "pulse" | "none";
  * One styled run of text. `s` holds space-separated semantic tokens
  * (`muted`, `dim`, `strong`, `em`, `accent`, `success`, `warning`, `error`,
  * `info`, `code`, `mono`, `path`, `key`, `link`, `num`, `ins`, `del`, `mark`,
- * `typo`, `icon`, `hide`) or omp theme token names (`thinkingText`,
- * `toolTitle`, …). `mark` highlights (a match, the selected row); `typo` is a
+ * `strike`, `typo`, `icon`, `hide`) or omp theme token names (`thinkingText`,
+ * `toolTitle`, …). `del` is deleted text in the deletion color; `strike` only
+ * strikes the run through, in whatever color it has (a list price the plan
+ * covers). `mark` highlights (a match, the selected row); `typo` is a
  * misspelled word, which the terminal underlines as its own spell checker does.
  * `icon` marks a run of icon glyphs (Nerd Font / Private Use Area codepoints):
  * the terminal draws it in its icon face and spaces it from neighbouring text

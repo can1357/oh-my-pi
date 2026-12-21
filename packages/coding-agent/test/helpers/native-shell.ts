@@ -164,6 +164,8 @@ export async function nativeShell(shell = new Shell(), options?: NativeShellOpti
 	};
 	return {
 		shell,
+		/** The Tern peer: frames received (`frames`, `opsSince`) and each document's settled ids. */
+		tern,
 		sf,
 		node,
 		surface,
