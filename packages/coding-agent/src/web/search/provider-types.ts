@@ -18,6 +18,7 @@ export const SEARCH_PROVIDER_LABELS = {
 	openai: "OpenAI API",
 	xai: "xAI",
 	openrouter: "OpenRouter",
+	moonshot: "Moonshot",
 	zai: "Z.AI",
 	exa: "Exa",
 	tinyfish: "TinyFish",
