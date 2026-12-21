@@ -4,7 +4,6 @@
 
 ### Added
 
-- `queue_update` now announces a queue change made while the session was detached from its agent, such as a queued prompt taken back during a foreground compaction or a queue dropped by `/new`, once the session reconnects; before, RPC clients and collab guests kept showing the old queue until the next change ([#22993](https://github.com/can1357/oh-my-pi/pull/22993) by [@mttzzz](https://github.com/mttzzz))
 - The collab `state` frame, which the welcome carries too, lists the host's queued steering and follow-up messages as `queuedMessages` (each text clipped to 4096 UTF-16 code units, the lists cut to 32 KiB of JSON), so a client can show the queue the host's terminal shows instead of only `queuedMessageCount` (view-only guests included) ([#22993](https://github.com/can1357/oh-my-pi/pull/22993) by [@mttzzz](https://github.com/mttzzz))
 
 ### Fixed
