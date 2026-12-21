@@ -2594,6 +2594,30 @@ Provider-specific overrides in `packages/catalog/src/compat/rules/providers/zhip
 - **Modalities**: image input follows Scaleway's model table: DeepSeek V4.1 Flash, Qwen 3.8/3.6/3.5, Gemma 4, Mistral Medium 3.5, and Mistral Small 3.2 take images; GLM, DeepSeek V4 Flash 0731, Qwen3 235B Instruct, and Llama 3.3 are text-only.
 - Runtime manager: `scalewayModelManagerOptions` in `packages/catalog/src/provider-models/openai-compat.ts`.
 
+## Sarvam (`sarvam`)
+
+### Special casings
+- Chat uses `openai-completions` at `https://api.sarvam.ai/v2` (Sarvam Token Factory). `/v2/models` is public and lists Provisioned Throughput rows (`access: "provisioned"`, which need a dedicated deployment) and non-chat rows (`type: "decision"`, `"embedding"`) beside the serverless chat models; discovery keeps only `type: "chat"` rows with `access: "standard"`. The kept roster is authoritative (`dynamic-models-authoritative`), and each row's `modalities.input` is authoritative for image input. The authored seed in `packages/catalog/src/compat/rules/providers/sarvam.kdl` (`bundle="always" precedence="seed"`) carries names, prices and limits, since `/v2/models` publishes no prices or output caps.
+- `sarvam-105b-conversations` is excluded in `runtime/behavior.kdl`: a voice-agent variant with a 32K window and reasoning always off, too small for a coding session's system prompt and tools.
+- Model ids drop the dash or dot from their version (`glm5.3`, `deepseekv4.1-flash-1017`, `deepseekv4.1-flash-1214`, `qwen38-27b`, `gemma4`). Taxonomy overrides classify them as GLM 5.3 (Flash), DeepSeek V4.1 Flash, Qwen 3.8 and Gemma 4; without them `qwen38-27b` reads as Qwen revision 38 and the DeepSeek ids stay unclassified.
+- Reasoning traces come back on `reasoning_content`; Qwen 3.8 streams them on `reasoning` instead (its non-streaming replies carry both). Assistant tool-call turns replay without their reasoning, and usage reports cached prompt tokens in `prompt_tokens_details.cached_tokens`.
+- Prices are INR rates converted at ₹94 per USD, the rate Sarvam's pricing page uses for its USD view; `sarvam-105b`, `deepseekv4.1-flash-1017` (standard) and `deepseekv4.1-flash-1214` are at introductory rates through 31 Dec 2026. Sarvam bills no cache writes. Every model takes a 32,768-token `max_completion_tokens`, the bundled output cap, except `sarvam-105b` at 16,384: its tokenizer counts about 1.76x the chars/4 estimate, so a 32K reserve lets a large file read overflow its 128K window.
+- The cache namespace follows the configured endpoint only: the roster does not vary by key, but a proxy publishes its own.
+- `gemma4` carries the conversation id in `x-session-affinity` (KDL `session-header`), so a session's turns route together and reuse cached prompt context. `prompt_cache_key` is not sent to any Sarvam model.
+
+### Auth & usage
+- Login kind `api-key` is declared in `packages/catalog/src/compat/rules/auth/sarvam.kdl`. Environment key: `SARVAM_API_KEY`. `/v2/models` answers 200 with any key or none, so login validates with a one-token `sarvam-105b` chat completion; a bad key gets 403 `invalid_api_key_error` (verified 2026-12-15).
+
+### Catalog model handling
+- **Provider entry (`sarvam`)**: default model `sarvam-105b`.
+- **Thinking controls** (verified live on Chat Completions, 2026-12-15):
+  - `sarvam-105b`: low/medium/high; off sends `reasoning_effort: "none"`.
+  - `glm5.3`, `glm5.3-flash`: low/high/max only (minimal, medium, xhigh and `none` return 400). Reasoning cannot be disabled, so off sends the lowest tier.
+  - `deepseekv4.1-flash-1017`, its `-interactive` lane and `deepseekv4.1-flash-1214`: the Flash lineage's low/high/max; off sends `none`.
+  - `qwen38-27b`: Sarvam rejects Qwen's native `enable_thinking` with 400, so the `qwen` class uses `reasoning_effort` (`thinking-format "openai"`). The model thinks by default, `none` turns it off, and the other efforts do not change the thinking, so the ladder is a single `high` tier.
+  - `gemma4`: reasons only when an effort is set (low/high/max); `none` keeps it off. `/v2/models` publishes no `reasoning` block for it, so `thinking-upgrade-neutral` keeps a bare discovered row reasoning-capable.
+- Runtime manager: `sarvamModelManagerOptions` in `packages/catalog/src/provider-models/openai-compat.ts`.
+
 ## SingularityAPI (`singularityapi-dev`)
 
 ### Special casings
@@ -2631,6 +2655,7 @@ Provider-specific overrides in `packages/catalog/src/compat/rules/providers/zhip
 ### Special casings
 
 - Savant chat models use `openai-completions` at `https://api.subq.ai/v1`. The host fixes temperature at 1, always reasons, returns its trace on `message.reasoning`, and takes `reasoning_effort` values `low`, `high`, and `max` (`minimal`/`medium`/`xhigh` are aliases). Sampling controls and forced tool choice are off.
+- The reasoning trace is an encrypted `rt1.<version>.<base64>` payload, and `subq.kdl` sets `encrypted-reasoning-trace` (`encryptedReasoningTrace` in compat): traces are held out of thinking text, stored as redacted thinking, and replayed on the reasoning field, one per turn. Base64 characters right after an unpadded trace cannot be told from more ciphertext and stay with it.
 - Snap decision models use `subq-systemone` at `POST https://api.subq.ai/v1/systemone`: the System One body with top-level images as `{ mediaType, base64 }` objects. Snap 1.3 and later take 16 images and 256 questions; the retired ids it routes keep 4 images and 128 questions.
 
 ### Auth & usage
