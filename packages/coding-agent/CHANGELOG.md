@@ -56,6 +56,9 @@
 - With `core.fileMode=false` (git's default on Windows), eval `commit` no longer drops or adds executable bits on text-only edits; files keep their committed mode as with `git commit` ([#22893](https://github.com/can1357/oh-my-pi/issues/22893))
 - Fixed extensions in compiled binaries failing to import `@oh-my-pi/pi-coding-agent/goals/guided-interview` (and other `goals` modules) ([#22268](https://github.com/can1357/oh-my-pi/issues/22268))
 - A subagent whose provider ends the turn aborted without an error message is now reported as "Aborted with no reported cause" instead of "Cancelled by caller" when nobody cancelled it ([#23574](https://github.com/can1357/oh-my-pi/issues/23574)).
+- `@` completion no longer lists a running session twice, once as a peer and once from history
+- Fixed `changes.jsonl` being reported as a subagent by `--restore`, anonymized dumps, and `history://` ([#22953](https://github.com/can1357/oh-my-pi/issues/22953))
+- Local memory no longer extracts a resumed session that is still being written when omp starts in another project, and stamps extractions with the session's latest write ([#22997](https://github.com/can1357/oh-my-pi/issues/22997))
 
 ### Fixed
 
