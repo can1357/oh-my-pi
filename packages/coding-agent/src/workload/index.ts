@@ -8,7 +8,14 @@
 import * as path from "node:path";
 import { getProjectDir } from "@oh-my-pi/pi-utils";
 import chalk from "@oh-my-pi/pi-utils/chalk";
-import { discoverWorkloads, loadWorkload, resolveWorkloadArgs, type WorkloadSpec, WorkloadSpecError } from "./spec";
+import {
+	discoverWorkloads,
+	loadWorkload,
+	resolveWorkloadArgs,
+	type WorkloadSpec,
+	WorkloadSpecError,
+	type WorkloadStep,
+} from "./spec";
 import { runWorkload, type WorkloadRunEvent, type WorkloadRunResult } from "./runner";
 
 export * from "./runner";
@@ -37,7 +44,7 @@ function renderPlan(spec: WorkloadSpec, args: Record<string, string>): string {
 			chalk.dim(`args: ${declaredArgs.map(name => `${name}=${args[name] ?? chalk.red("<unset>")}`).join(" ")}`),
 		);
 	}
-	const stepsById: Record<string, (typeof spec.steps)[number]> = {};
+	const stepsById: Record<string, WorkloadStep> = {};
 	for (const step of spec.steps) stepsById[step.id] = step;
 	for (const [index, wave] of spec.waves.entries()) {
 		lines.push(chalk.bold(`wave ${index + 1}/${spec.waves.length}`));

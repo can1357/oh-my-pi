@@ -207,7 +207,49 @@ steps:
 	});
 });
 
+describe("step references", () => {
+	const chain = (last: string) => `
+name: refs
+steps:
+  - id: a
+    run: ["echo", "[]"]
+  - id: b
+    needs: [a]
+    run: ["echo", "b"]
+  - id: c
+${last}
+`;
+
+	it("rejects a reference to a step outside the transitive needs, in every templated field", () => {
+		// `a` always lands in an earlier wave than `c`, so without the load-time
+		// check these resolve by luck of the wave plan.
+		for (const fields of [
+			`    prompt: "use \${steps.b.output}"\n    needs: [a]`,
+			`    run: ["echo", "x", "\${ steps['b'].stdout }"]\n    needs: [a]`,
+			`    for_each: "\${steps.b.output}"\n    needs: [a]\n    run: ["echo", "\${item}"]`,
+			`    for_each: steps.b.output\n    needs: [a]\n    run: ["echo", "\${item}"]`,
+		]) {
+			expect(() => parseWorkloadSpec(chain(fields), "/tmp/refs.yml")).toThrow(/refs\.yml: step "c".*"b".*needs/);
+		}
+	});
+
+	it("accepts transitive needs and ignores escaped references", () => {
+		const spec = parseWorkloadSpec(
+			chain(`    needs: [b]\n    prompt: "\${steps.a.output} and literal $\${steps.nope.output}"`),
+			"/tmp/refs.yml",
+		);
+		expect(spec.waves).toEqual([["a"], ["b"], ["c"]]);
+	});
+});
+
 describe("workload discovery", () => {
+	it("ignores a generic workloads/ directory that is not under .omp", async () => {
+		const root = await tempRoot();
+		await fs.mkdir(path.join(root, "workloads"), { recursive: true });
+		await fs.writeFile(path.join(root, "workloads", "api.yml"), "apiVersion: apps/v1\nkind: Deployment\n");
+		expect(await discoverWorkloads(root, path.join(root, "no-user-dir"))).toEqual([]);
+	});
+
 	it("finds project workloads and resolves a duplicate name to the closest one", async () => {
 		const root = await tempRoot();
 		const nested = path.join(root, "packages", "inner");

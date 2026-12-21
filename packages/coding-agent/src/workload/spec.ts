@@ -12,13 +12,13 @@
  * crashing the run.
  */
 import * as fs from "node:fs/promises";
-import * as os from "node:os";
 import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
-import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import { getAgentDir, isEnoent, logger } from "@oh-my-pi/pi-utils";
 import { YAML } from "bun";
+import { projectConfigDirs } from "../advisor/watchdog";
 import { TASK_EFFORTS, type TaskEffort } from "../thinking/levels";
+import { visitStepReferences, WorkloadTemplateError } from "./template";
 
 /** Directory name probed at every level of the search path. */
 const WORKLOAD_DIR = "workloads";
@@ -121,36 +121,21 @@ export interface WorkloadCandidate {
 	name: string;
 	path: string;
 	level: "user" | "project";
-	/** Directory distance from cwd; lower is closer, so lower wins. */
-	depth: number;
 }
 
 export class WorkloadSpecError extends Error {}
 
 /**
- * Directories probed for workload files: the user agent dir, then every
- * ancestor from `cwd` up to the repo root (or home), each at `<dir>/workloads`
- * and `<dir>/.omp/workloads`. Ordered nearest-first within the project level so
- * the closest definition of a name wins, matching `WATCHDOG.yml` discovery.
+ * Directories probed for workload files, closest first: `.omp/workloads` at
+ * every level from `cwd` up to the repo root (or home), then the user agent
+ * dir. A bare `workloads/` is not probed, because projects use that name for
+ * unrelated files such as Kubernetes manifests.
  */
 function workloadSearchDirs(cwd: string, agentDir: string | undefined): { dir: string; level: "user" | "project" }[] {
-	const dirs: { dir: string; level: "user" | "project" }[] = [];
-	let current = path.resolve(cwd);
-	let repoRoot: string | null = null;
-	try {
-		repoRoot = vcs.repo(current)?.root() ?? null;
-	} catch (err) {
-		logger.debug("Failed to resolve VCS root for workload discovery", { err: String(err) });
-	}
-	const stop = repoRoot ?? os.homedir();
-	while (true) {
-		dirs.push({ dir: path.resolve(current, ".omp", WORKLOAD_DIR), level: "project" });
-		dirs.push({ dir: path.resolve(current, WORKLOAD_DIR), level: "project" });
-		if (current === stop) break;
-		const parent = path.dirname(current);
-		if (parent === current) break;
-		current = parent;
-	}
+	const dirs: { dir: string; level: "user" | "project" }[] = projectConfigDirs(path.resolve(cwd)).map(dir => ({
+		dir: path.resolve(dir, ".omp", WORKLOAD_DIR),
+		level: "project",
+	}));
 	const resolvedAgentDir = agentDir ?? getAgentDir();
 	if (resolvedAgentDir) {
 		dirs.push({ dir: path.resolve(resolvedAgentDir, WORKLOAD_DIR), level: "user" });
@@ -165,8 +150,7 @@ function workloadSearchDirs(cwd: string, agentDir: string | undefined): { dir: s
  */
 export async function discoverWorkloads(cwd: string, agentDir?: string): Promise<WorkloadCandidate[]> {
 	const byName = new Map<string, WorkloadCandidate>();
-	const dirs = workloadSearchDirs(cwd, agentDir);
-	for (const [index, { dir, level }] of dirs.entries()) {
+	for (const { dir, level } of workloadSearchDirs(cwd, agentDir)) {
 		let entries: string[];
 		try {
 			entries = await fs.readdir(dir);
@@ -179,10 +163,14 @@ export async function discoverWorkloads(cwd: string, agentDir?: string): Promise
 			if (!WORKLOAD_EXTENSIONS.includes(extension)) continue;
 			const name = path.basename(entry, extension);
 			if (byName.has(name)) continue;
-			byName.set(name, { name, path: path.resolve(dir, entry), level, depth: index });
+			byName.set(name, { name, path: path.resolve(dir, entry), level });
 		}
 	}
 	return [...byName.values()];
+}
+
+function isTaskEffort(value: string): value is TaskEffort {
+	return TASK_EFFORTS.some(effort => effort === value);
 }
 
 /**
@@ -213,7 +201,7 @@ function normalizeStep(
 		throw new WorkloadSpecError(`${where}: step "${raw.id}" has an empty \`run\` argument.`);
 	}
 	const providedEffort = raw.effort !== undefined ? raw.effort : defaults?.effort;
-	if (providedEffort !== undefined && !(TASK_EFFORTS as readonly string[]).includes(providedEffort)) {
+	if (providedEffort !== undefined && !isTaskEffort(providedEffort)) {
 		throw new WorkloadSpecError(
 			`${where}: step "${raw.id}" has an invalid \`effort\` value ${JSON.stringify(providedEffort)}. Use ${TASK_EFFORTS.map(value => JSON.stringify(value)).join(", ")}.`,
 		);
@@ -260,7 +248,7 @@ function normalizeStep(
 		...(hasRun ? { run: raw.run } : {}),
 		agent: raw.agent ?? defaults?.agent ?? "task",
 		...(inheritedModel !== undefined ? { model: inheritedModel } : {}),
-		...(inheritedEffort !== undefined ? { effort: inheritedEffort as TaskEffort } : {}),
+		...(inheritedEffort !== undefined ? { effort: inheritedEffort } : {}),
 		...(raw.isolated !== undefined ? { isolated: raw.isolated } : {}),
 		...(raw.output_schema !== undefined ? { outputSchema: raw.output_schema } : {}),
 		needs: raw.needs ?? [],
@@ -315,6 +303,39 @@ function planWaves(steps: WorkloadStep[], where: string): string[][] {
 	return waves;
 }
 
+/**
+ * Require every `${steps.<id>}` a step names to be in its transitive `needs`.
+ * Otherwise the reference only resolves while the wave plan happens to finish
+ * that step first, and an unrelated edit turns it into a mid-run failure.
+ */
+function checkStepReferences(steps: WorkloadStep[], waves: string[][], where: string): void {
+	const byId = new Map(steps.map(step => [step.id, step]));
+	const reachable = new Map<string, Set<string>>();
+	for (const id of waves.flat()) {
+		const step = byId.get(id);
+		if (!step) continue;
+		const upstream = new Set(step.needs);
+		for (const need of step.needs) {
+			for (const ancestor of reachable.get(need) ?? []) upstream.add(ancestor);
+		}
+		reachable.set(id, upstream);
+		try {
+			visitStepReferences(
+				{ templates: step.run ?? [step.prompt ?? ""], reference: step.forEach },
+				(stepId, display) => {
+					if (upstream.has(stepId)) return;
+					throw new WorkloadSpecError(
+						`${where}: step "${id}" references ${display}, but "${stepId}" is not in its \`needs\` or theirs. Add it to \`needs\`.`,
+					);
+				},
+			);
+		} catch (err) {
+			if (!(err instanceof WorkloadTemplateError)) throw err;
+			throw new WorkloadSpecError(`${where}: step "${id}": ${err.message}`);
+		}
+	}
+}
+
 /** Parse and validate one workload document. `sourcePath` is used in messages. */
 export function parseWorkloadSpec(content: string, sourcePath: string): WorkloadSpec {
 	const where = path.basename(sourcePath);
@@ -341,13 +362,15 @@ export function parseWorkloadSpec(content: string, sourcePath: string): Workload
 		throw new WorkloadSpecError(`${where}: workload has no steps.`);
 	}
 	const steps = parsed.steps.map(raw => normalizeStep(raw, parsed.defaults, where));
+	const waves = planWaves(steps, where);
+	checkStepReferences(steps, waves, where);
 	return {
 		version,
 		name: parsed.name,
 		...(parsed.description !== undefined ? { description: parsed.description } : {}),
 		args: parsed.args ?? {},
 		steps,
-		waves: planWaves(steps, where),
+		waves,
 		sourcePath: path.resolve(sourcePath),
 	};
 }

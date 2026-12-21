@@ -72,11 +72,11 @@ Version 1 only (`version` omitted → `1`; any other value is rejected). Extra k
 
 ## Discovery locations
 
-Discovery is implemented in [`src/workload/spec.ts`](../packages/coding-agent/src/workload/spec.ts) and mirrors [`WATCHDOG.yml`](./advisor-watchdog.md#watchdogyml) ([`src/advisor/watchdog.ts`](../packages/coding-agent/src/advisor/watchdog.ts)): walk from `cwd` up to the git repository root (or the home directory when no repo root is found), plus the user agent dir. Closest wins.
+Discovery is implemented in [`src/workload/spec.ts`](../packages/coding-agent/src/workload/spec.ts) and walks the same directories as [`WATCHDOG.yml`](./advisor-watchdog.md#watchdogyml) ([`src/advisor/watchdog.ts`](../packages/coding-agent/src/advisor/watchdog.ts)): walk from `cwd` up to the git repository root (or the home directory when no repo root is found), plus the user agent dir. Closest wins.
 
 Candidates:
 
-1. Project levels, nearest first: `<dir>/.omp/workloads/*.{yml,yaml}` and `<dir>/workloads/*.{yml,yaml}` at `cwd` and every ancestor up to the stop directory.
+1. Project levels, nearest first: `<dir>/.omp/workloads/*.{yml,yaml}` at `cwd` and every ancestor up to the stop directory. A bare `<dir>/workloads/` is not searched, because projects use that name for unrelated files such as Kubernetes manifests.
 2. User level, last: `<active agent dir>/workloads/*.{yml,yaml}` (`~/.omp/agent/workloads/` by default; relocated by `PI_CODING_AGENT_DIR`).
 3. An explicit path argument bypasses discovery. A target is treated as a path when it contains a path separator or a `.yml` / `.yaml` extension (`./audit-routes.yml`, `/abs/path.yaml`).
 
@@ -108,13 +108,13 @@ ${steps.audit.output[0].findings[0].message}
 
 `for_each` uses the raw value (the list stays a list). It accepts `${steps.discover.output.files}` or the bare path `steps.discover.output.files`. In `prompt` / `run`, strings copy through; numbers, booleans, and `null` stringify (`null` is a real value, not missing); objects and arrays render as compact JSON.
 
-Unknown root, unknown or unfinished step, missing path, unterminated `${`, empty `${}`, or `${item}` / `${item_index}` outside `for_each` is a **hard error at expansion time**. Referencing a step that is not in `needs` (or has not finished) is the unfinished-step error, so list it in `needs`.
+A malformed reference (unterminated `${`, empty `${}`), or a `${steps.<id>...}` whose step is not in the transitive `needs`, is a **load error**: nothing runs. Unknown root, missing path, or `${item}` / `${item_index}` outside `for_each` is a **hard error at expansion time**.
 
 A `for_each` expression that does not resolve to a list fails that step: fan-out needs a list, so the producing step should declare an `output_schema` with an array property (or, for a `run` producer, print a JSON array to stdout).
 
 ## Execution semantics
 
-Load validates the document, folds `defaults`, and plans waves with Kahn's algorithm **before anything runs**. A cycle, a duplicate `id`, an unknown `needs` id, or a self-dependency is a load error.
+Load validates the document, folds `defaults`, and plans waves with Kahn's algorithm **before anything runs**. A cycle, a duplicate `id`, an unknown `needs` id, a self-dependency, or a reference to a step outside the transitive `needs` is a load error.
 
 - **Waves.** `needs` builds the DAG. Each wave is the set of steps whose dependencies have already succeeded. Independent steps in a wave all start together.
 - **`for_each`.** When the step becomes ready, the expression is resolved to a list (hard error if it is not one). One invocation per element, in input order, bounded by that step's `concurrency` (CLI `--concurrency` / `-n` overrides). The step's `${steps.<id>.output}` is the array of per-item outputs. Any item that still fails after retries fails the step. `for_each` is allowed on `run` as well as `prompt`.

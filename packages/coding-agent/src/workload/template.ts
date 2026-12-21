@@ -25,23 +25,48 @@ export class WorkloadTemplateError extends Error {
 
 const VALID_ROOTS = "args, steps, item, item_index";
 
-/** Expand every `${...}` reference in `text`. Objects/arrays render as compact JSON. */
-export function interpolate(text: string, scope: TemplateScope): string {
-	let out = "";
+/** Walk `text`, handing literal runs and `${...}` references to the callbacks in order. */
+function scanTemplate(
+	text: string,
+	onLiteral: (literal: string) => void,
+	onReference: (expr: string, display: string) => void,
+): void {
 	let i = 0;
 	while (i < text.length) {
-		if (text.startsWith("$${", i)) {
-			out += "${";
-			i += 3;
-			continue;
+		const dollar = text.indexOf("$", i);
+		if (dollar === -1) {
+			onLiteral(text.slice(i));
+			return;
 		}
-		if (text.startsWith("${", i)) {
+		if (dollar > i) onLiteral(text.slice(i, dollar));
+		i = dollar;
+		if (text.startsWith("$${", i)) {
+			onLiteral("${");
+			i += 3;
+		} else if (text.startsWith("${", i)) {
 			const close = text.indexOf("}", i + 2);
 			if (close === -1) {
 				throw new WorkloadTemplateError(`Unterminated template reference ${JSON.stringify(text.slice(i))}.`);
 			}
-			const display = text.slice(i, close + 1);
-			const value = resolvePath(text.slice(i + 2, close).trim(), scope, display);
+			onReference(text.slice(i + 2, close).trim(), text.slice(i, close + 1));
+			i = close + 1;
+		} else {
+			onLiteral("$");
+			i++;
+		}
+	}
+}
+
+/** Expand every `${...}` reference in `text`. Objects/arrays render as compact JSON. */
+export function interpolate(text: string, scope: TemplateScope): string {
+	let out = "";
+	scanTemplate(
+		text,
+		literal => {
+			out += literal;
+		},
+		(expr, display) => {
+			const value = resolvePath(expr, scope, display);
 			if (typeof value === "string") {
 				out += value;
 			} else if (typeof value === "number" || typeof value === "boolean" || value === null) {
@@ -49,25 +74,41 @@ export function interpolate(text: string, scope: TemplateScope): string {
 			} else {
 				out += JSON.stringify(value);
 			}
-			i = close + 1;
-			continue;
-		}
-		out += text[i];
-		i++;
-	}
+		},
+	);
 	return out;
+}
+
+/** Strip the optional `${...}` wrapper from a single-reference field such as `for_each`. */
+function unwrapReference(expression: string): { expr: string; display: string } {
+	const display = expression.trim();
+	if (!display.startsWith("${")) return { expr: display, display };
+	if (!display.endsWith("}")) {
+		throw new WorkloadTemplateError(`Unterminated template reference ${JSON.stringify(display)}.`);
+	}
+	return { expr: display.slice(2, -1).trim(), display };
 }
 
 /** Resolve one reference to its raw value; the input may be `"${steps.a.output.files}"` (with or without surrounding whitespace) or a bare path like `steps.a.output.files`. */
 export function resolveReference(expression: string, scope: TemplateScope): unknown {
-	const trimmed = expression.trim();
-	if (trimmed.startsWith("${")) {
-		if (!trimmed.endsWith("}")) {
-			throw new WorkloadTemplateError(`Unterminated template reference ${JSON.stringify(trimmed)}.`);
-		}
-		return resolvePath(trimmed.slice(2, -1).trim(), scope, trimmed);
+	const { expr, display } = unwrapReference(expression);
+	return resolvePath(expr, scope, display);
+}
+
+/** Report each `steps.<id>` a step's templates name, without resolving anything. */
+export function visitStepReferences(
+	fields: { templates: readonly string[]; reference?: string },
+	visit: (stepId: string, display: string) => void,
+): void {
+	const inspect = (expr: string, display: string): void => {
+		const [root, stepId] = splitPath(expr, display);
+		if (root === "steps" && stepId !== undefined) visit(stepId, display);
+	};
+	for (const text of fields.templates) scanTemplate(text, () => {}, inspect);
+	if (fields.reference !== undefined) {
+		const { expr, display } = unwrapReference(fields.reference);
+		inspect(expr, display);
 	}
-	return resolvePath(trimmed, scope, trimmed);
 }
 
 function resolvePath(expr: string, scope: TemplateScope, display: string): unknown {
