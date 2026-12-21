@@ -13,6 +13,7 @@
 
 - Updated the working spinner to a three-dot snake around the full Braille cell, so it is vertically centered instead of sitting high.
 - Annotation review wraps long lines of unstyled ASCII text faster ([#23022](https://github.com/can1357/oh-my-pi/pull/23022) by [@itskaism](https://github.com/itskaism)).
+- Inline dock updates use less CPU in long sessions with settled transcript history ([#23011](https://github.com/can1357/oh-my-pi/pull/23011) by [@itskaism](https://github.com/itskaism)).
 
 ### Fixed
 
