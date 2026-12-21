@@ -13,7 +13,7 @@
 
 ### Fixed
 
-- Fixed Codex WebSocket connections reusing a prewarmed socket on the wrong prompt-cache route.
+- Fixed Codex WebSocket connections reusing a prewarmed socket on the wrong prompt-cache route ([#23836](https://github.com/can1357/oh-my-pi/pull/23836) by [@shoucandanghehe](https://github.com/shoucandanghehe)).
 - Fixed Gemini Decision judgments through OpenRouter failing with HTTP 422 when a question id has characters such as `/` or `:`, or when images accompany a structured state.
 - Fixed System One judgments a provider declined to answer being reported as malformed responses instead of refusals.
 - Fixed Claude Opus 5.6 and Sonnet 5.6 requests timing out during long thinking.
