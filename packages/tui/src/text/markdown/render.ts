@@ -13,6 +13,17 @@
 import { LRUCache } from "@oh-my-pi/pi-utils/lru";
 import { listMayContinueAt } from "@oh-my-pi/pi-utils/marked-list";
 import type { TspSpan } from "@oh-my-pi/pi-wire";
+import {
+	appendSelection,
+	BLANK_LINE_ROW,
+	clipSelectionRow,
+	DECORATIVE_ROW,
+	offsetSelectionRow,
+	selectableSpanRow,
+	type SelectionRow,
+	trimmedEndCol,
+	wrapWithSelection,
+} from "../../term/selection";
 import { type Theme, themeCacheId } from "../../theme/contract";
 import { highlightCode, supportsLanguage } from "../highlight";
 import { type LatexOptions, latexToUnicode } from "../latex";
@@ -20,7 +31,7 @@ import { latexToBlock } from "../latex-block";
 import { textSized } from "../osc";
 import { stripControl } from "../sanitize";
 import { tokens as ansiTokens } from "../ansi";
-import { padTo, pieces, spaces, truncate, visibleWidth, widthEpoch, wrap } from "../width";
+import { padTo, pieces, spaces, truncate, visibleWidth, widthEpoch } from "../width";
 import { FORMATTING_TAGS, type InlineContext, type InlineEnvironment, PLAIN_CONTEXT, renderInline } from "./inline";
 import {
 	DIRECTIVES,
@@ -43,7 +54,7 @@ import { mermaidRows } from "./mermaid";
 import { markdownLook } from "./look";
 import { type MarkdownStyles, markdownStyles, stylePrefix } from "./styles";
 import { growingTableCell, repairOrphanClosingFence, speculativeStreamingSource } from "./stream";
-import { renderTable } from "./table";
+import { renderTableWithSelection } from "./table";
 
 /** How a document is drawn. */
 export interface MarkdownOptions {
@@ -106,17 +117,66 @@ export interface MarkdownOptions {
 	readonly codeFrame?: boolean;
 }
 
-/** A code row drawn at column 0 of the full width, outside every container. */
-interface LiteralRow {
-	readonly literal: string;
+/** A rendered row paired with its selection metadata (`literal` draws at column 0 outside containers). */
+interface StyledRow {
+	readonly text: string;
+	readonly selection: SelectionRow;
+	readonly literal?: true;
 }
 
-/** A content row: styled text placed by its containers, or a literal code row. */
-type Row = string | LiteralRow;
+/** Paired rows and selection metadata emitted by a rendered Markdown part or cached block. */
+interface RenderedRows {
+	readonly rows: readonly string[];
+	readonly selection: readonly SelectionRow[];
+}
 
-/** `rows` with `first` before the first text row and `rest` before the others; literal rows pass through. */
-function prefixRows(rows: readonly Row[], first: string, rest: string): Row[] {
-	return rows.map((row, i) => (typeof row === "string" ? (i === 0 ? first : rest) + row : row));
+function wrapStyledRows(text: string, width: number, literal = false): StyledRow[] {
+	const wrapped = wrapWithSelection(text, width);
+	return wrapped.rows.map((line, i) => ({
+		text: line,
+		selection: wrapped.selection[i]!,
+		...(literal ? { literal: true as const } : {}),
+	}));
+}
+
+function appendStyledRows(out: StyledRow[], source: readonly StyledRow[], nextTableId: number): number {
+	const rowOffset = out.length;
+	let maxId = nextTableId - 1;
+	for (const row of source) {
+		const selection = offsetSelectionRow(row.selection, rowOffset, 0, nextTableId);
+		for (const seg of selection.segments) {
+			if (seg.table && seg.table.tableId > maxId) maxId = seg.table.tableId;
+		}
+		out.push({ text: row.text, selection, ...(row.literal ? { literal: true as const } : {}) });
+	}
+	return maxId + 1;
+}
+
+/**
+ * `rows` with `first` before the first text row and `rest` before the others; literal rows pass through.
+ * When `includeFirstPrefix` is true, row 0's prefix (a list marker) is kept inside its selectable span.
+ */
+function prefixRows(rows: readonly StyledRow[], first: string, rest: string, includeFirstPrefix = false): StyledRow[] {
+	const firstWidth = visibleWidth(first);
+	const restWidth = visibleWidth(rest);
+	return rows.map((row, i) => {
+		if (row.literal) return row;
+		const prefix = i === 0 ? first : rest;
+		const colOffset = i === 0 ? firstWidth : restWidth;
+		let selection = offsetSelectionRow(row.selection, 0, colOffset);
+		if (i === 0 && includeFirstPrefix && firstWidth > 0) {
+			const lead = selection.segments[0];
+			if (lead && !lead.table && lead.startCol === firstWidth) {
+				selection = {
+					segments: [{ startCol: 0, endCol: lead.endCol, join: lead.join }, ...selection.segments.slice(1)],
+				};
+			} else if (selection.segments.length === 0) {
+				const end = trimmedEndCol(first);
+				if (end > 0) selection = selectableSpanRow(0, end);
+			}
+		}
+		return { text: prefix + row.text, selection };
+	});
 }
 
 /** Widest a horizontal rule draws. */
@@ -176,8 +236,15 @@ function isBlank(token: Token): boolean {
 }
 
 /** Rows of a block list: blocks separated by a blank row, or stacked when `tight`. */
-function renderBlocks(r: Renderer, tokens: readonly Token[], width: number, ctx: InlineContext, tight: boolean): Row[] {
-	const out: Row[] = [];
+function renderBlocks(
+	r: Renderer,
+	tokens: readonly Token[],
+	width: number,
+	ctx: InlineContext,
+	tight: boolean,
+): StyledRow[] {
+	const out: StyledRow[] = [];
+	let nextTableId = 0;
 	let previous: Token | undefined;
 	for (const token of tokens) {
 		if (isBlank(token)) {
@@ -189,32 +256,32 @@ function renderBlocks(r: Renderer, tokens: readonly Token[], width: number, ctx:
 		if (rows.length === 0 && token.type !== "def") continue;
 		// A list that interrupts a paragraph (no blank source line between them) follows it directly.
 		const interrupts = previous?.type === "paragraph" && token.type === "list";
-		if (!tight && out.length > 0 && !interrupts) out.push("");
-		out.push(...rows);
+		if (!tight && out.length > 0 && !interrupts) out.push({ text: "", selection: BLANK_LINE_ROW });
+		nextTableId = appendStyledRows(out, rows, nextTableId);
 		previous = token;
 	}
 	return out;
 }
 
-function renderBlock(r: Renderer, token: Token, width: number, ctx: InlineContext): Row[] {
+function renderBlock(r: Renderer, token: Token, width: number, ctx: InlineContext): StyledRow[] {
 	switch (token.type) {
 		case "paragraph":
-			return wrap(renderInline(r.inline, (token as Tokens.Paragraph).tokens, ctx), width);
+			return wrapStyledRows(renderInline(r.inline, (token as Tokens.Paragraph).tokens, ctx), width);
 		case "text": {
 			const text = token as Tokens.Text;
 			const inline = text.tokens ? renderInline(r.inline, text.tokens, ctx) : ctx.text(text.text);
-			return wrap(inline, width);
+			return wrapStyledRows(inline, width);
 		}
 		case "heading":
-			return wrap(renderHeading(r, token as Tokens.Heading, ctx), width);
+			return wrapStyledRows(renderHeading(r, token as Tokens.Heading, ctx), width);
 		case "code":
 			return renderCode(r, token as Tokens.Code, width);
 		case "blockquote":
 			return renderQuote(r, token as Tokens.Blockquote, width);
 		case "list":
 			return renderList(r, token as Tokens.List, width, ctx);
-		case "table":
-			return renderTable(
+		case "table": {
+			const table = renderTableWithSelection(
 				{
 					cellText: (cell, header) =>
 						renderInline(r.inline, cell.tokens, header ? (ctx === r.prose ? r.header : ctx) : ctx),
@@ -225,8 +292,10 @@ function renderBlock(r: Renderer, token: Token, width: number, ctx: InlineContex
 				width,
 				r.growing?.table === token ? r.growing.cell : -1,
 			);
+			return table.rows.map((text, i) => ({ text, selection: table.selection[i]! }));
+		}
 		case "hr":
-			return [renderRule(r, (token as unknown as RuleToken).char, width)];
+			return [{ text: renderRule(r, (token as unknown as RuleToken).char, width), selection: DECORATIVE_ROW }];
 		case "html":
 			return renderHtmlBlock(r, (token as Tokens.HTML).raw.replace(/\n+$/, ""), width, ctx);
 		case "math":
@@ -234,7 +303,7 @@ function renderBlock(r: Renderer, token: Token, width: number, ctx: InlineContex
 		case "directive":
 			return renderDirective(r, token as unknown as DirectiveToken, width, ctx);
 		default:
-			return token.raw.trim() ? wrap(ctx.text(token.raw.replace(/\n+$/, "")), width) : [];
+			return token.raw.trim() ? wrapStyledRows(ctx.text(token.raw.replace(/\n+$/, "")), width) : [];
 	}
 }
 
@@ -245,30 +314,38 @@ const HTML_TAG = /<\/?([a-z][a-z0-9]*)\b[^>]*>/gi;
  * code, rules, quotes) it is drawn as that structure; anything else shows as
  * written.
  */
-function renderHtmlBlock(r: Renderer, raw: string, width: number, ctx: InlineContext): Row[] {
+function renderHtmlBlock(r: Renderer, raw: string, width: number, ctx: InlineContext): StyledRow[] {
 	// The lexer can run an HTML block on past a blank line; what follows it is Markdown again.
 	const blank = /\n[ \t]*\n/.exec(raw);
 	if (blank) {
 		const head = renderHtmlBlock(r, raw.slice(0, blank.index), width, ctx);
 		const rest = renderBlocks(r, lexMarkdown(raw.slice(blank.index + blank[0].length)), width, ctx, false);
-		return head.length > 0 && rest.length > 0 ? [...head, "", ...rest] : [...head, ...rest];
+		const out: StyledRow[] = [];
+		const nextTableId = appendStyledRows(out, head, 0);
+		if (head.length > 0 && rest.length > 0) out.push({ text: "", selection: BLANK_LINE_ROW });
+		appendStyledRows(out, rest, nextTableId);
+		return out;
 	}
 	for (const match of raw.matchAll(HTML_TAG)) {
-		if (!FORMATTING_TAGS[match[1]!.toLowerCase()]) return wrap(ctx.text(raw), width);
+		if (!FORMATTING_TAGS[match[1]!.toLowerCase()]) return wrapStyledRows(ctx.text(raw), width);
 	}
 	const trimmed = raw.trim();
-	if (/^<hr\s*\/?>$/i.test(trimmed)) return [renderRule(r, undefined, width)];
+	if (/^<hr\s*\/?>$/i.test(trimmed)) return [{ text: renderRule(r, undefined, width), selection: DECORATIVE_ROW }];
 	const quote = /^<blockquote\b[^>]*>([\s\S]*)<\/blockquote>$/i.exec(trimmed);
 	if (quote) {
 		const { styles, options } = r;
 		const border = styles.quoteBorder(`${options.theme.symbols.symbol("md.quoteBorder") || "▏"} `);
+		const borderWidth = visibleWidth(border);
 		const inner = renderInline(r.inline, lexInline(quote[1]!.trim()), {
 			text: text => text,
 			restore: stylePrefix(styles.quote),
 		});
-		return wrap(inner, Math.max(1, width - visibleWidth(border))).map(row => border + styles.quote(row));
+		return wrapStyledRows(inner, Math.max(1, width - borderWidth)).map(row => ({
+			text: border + styles.quote(row.text),
+			selection: offsetSelectionRow(row.selection, 0, borderWidth),
+		}));
 	}
-	return wrap(renderInline(r.inline, lexInline(trimmed), ctx), width);
+	return wrapStyledRows(renderInline(r.inline, lexInline(trimmed), ctx), width);
 }
 
 function renderHeading(r: Renderer, token: Tokens.Heading, ctx: InlineContext): string {
@@ -296,7 +373,7 @@ function styledInline(r: Renderer, tokens: readonly Token[], style: (text: strin
 	return style(renderInline(r.inline, tokens, { text: text => text, restore: stylePrefix(style) }));
 }
 
-function renderDirective(r: Renderer, token: DirectiveToken, width: number, ctx: InlineContext): Row[] {
+function renderDirective(r: Renderer, token: DirectiveToken, width: number, ctx: InlineContext): StyledRow[] {
 	switch (DIRECTIVES[token.name].kind) {
 		case "callout":
 			return renderCallout(r, token, width, ctx);
@@ -323,7 +400,7 @@ function renderDirective(r: Renderer, token: DirectiveToken, width: number, ctx:
 }
 
 /** A toned bar on every row; the first row the kind's icon and its title (or label) in bold, the body after it. */
-function renderCallout(r: Renderer, token: DirectiveToken, width: number, ctx: InlineContext): Row[] {
+function renderCallout(r: Renderer, token: DirectiveToken, width: number, ctx: InlineContext): StyledRow[] {
 	const { styles, options } = r;
 	const spec = DIRECTIVES[token.name];
 	const tone = (text: string): string => styles.tone(spec.tone, text);
@@ -332,22 +409,22 @@ function renderCallout(r: Renderer, token: DirectiveToken, width: number, ctx: I
 	const inner = Math.max(1, width - visibleWidth(bar));
 	const icon = options.theme.symbols.symbol(`md.${token.name}`);
 	const label = token.title ? styledInline(r, token.titleTokens, headStyle) : headStyle(spec.label);
-	const rows: Row[] = wrap(icon ? `${headStyle(icon)} ${label}` : label, inner);
-	for (const row of renderBlocks(r, token.tokens, inner, ctx, false)) rows.push(row);
-	return rows.map(row => (typeof row === "string" ? bar + row : row));
+	const rows: StyledRow[] = wrapStyledRows(icon ? `${headStyle(icon)} ${label}` : label, inner);
+	appendStyledRows(rows, renderBlocks(r, token.tokens, inner, ctx, false), 0);
+	return prefixRows(rows, bar, bar);
 }
 
 /** Always open: `▾ Summary` in bold, then the body indented under it. */
-function renderFold(r: Renderer, token: DirectiveToken, width: number, ctx: InlineContext): Row[] {
+function renderFold(r: Renderer, token: DirectiveToken, width: number, ctx: InlineContext): StyledRow[] {
 	const { styles, options } = r;
 	const chevron = options.theme.symbols.symbol("md.fold") || "▾";
 	const summary = token.title
 		? styledInline(r, token.titleTokens, styles.bold)
 		: styles.bold(DIRECTIVES.details.label);
-	const rows: Row[] = wrap(`${styles.bold(chevron)} ${summary}`, width);
+	const rows: StyledRow[] = wrapStyledRows(`${styles.bold(chevron)} ${summary}`, width);
 	const body = renderBlocks(r, token.tokens, Math.max(1, width - FOLD_INDENT), ctx, false);
 	const pad = spaces(FOLD_INDENT);
-	for (const row of prefixRows(body, pad, pad)) rows.push(row);
+	appendStyledRows(rows, prefixRows(body, pad, pad), 0);
 	return rows;
 }
 
@@ -394,15 +471,16 @@ function renderTabs(
 	member: DirectiveName | undefined,
 	width: number,
 	ctx: InlineContext,
-): Row[] {
+): StyledRow[] {
 	const panels = groupPanels(token, member);
 	if (!panels) return renderBlocks(r, token.tokens, width, ctx, false);
-	const out: Row[] = [];
+	const out: StyledRow[] = [];
+	let nextTableId = 0;
 	panels.forEach((panel, index) => {
-		if (index > 0) out.push("");
+		if (index > 0) out.push({ text: "", selection: BLANK_LINE_ROW });
 		const head = panelHead(r, panel, index);
-		if (head !== undefined) out.push(...wrap(head, width));
-		out.push(...renderBlocks(r, panel.blocks, width, ctx, false));
+		if (head !== undefined) out.push(...wrapStyledRows(head, width));
+		nextTableId = appendStyledRows(out, renderBlocks(r, panel.blocks, width, ctx, false), nextTableId);
 	});
 	return out;
 }
@@ -418,7 +496,7 @@ function renderColumns(
 	member: DirectiveName | undefined,
 	width: number,
 	ctx: InlineContext,
-): Row[] {
+): StyledRow[] {
 	const panels = groupPanels(token, member);
 	if (!panels) return renderBlocks(r, token.tokens, width, ctx, false);
 	const count = panels.length;
@@ -427,9 +505,9 @@ function renderColumns(
 	const inColumn = boxedRenderer(r);
 	const titled = panels.some(panel => panel.member.title !== "");
 	const cells = panels.map((panel, index) => {
-		const rows: string[] = [];
-		if (titled) rows.push(...wrap(panelHead(r, panel, index) ?? "", columnWidth));
-		for (const row of renderBlocks(inColumn, panel.blocks, columnWidth, ctx, false)) rows.push(rowText(row));
+		const rows: StyledRow[] = [];
+		if (titled) rows.push(...wrapStyledRows(panelHead(r, panel, index) ?? "", columnWidth));
+		appendStyledRows(rows, renderBlocks(inColumn, panel.blocks, columnWidth, ctx, false), 0);
 		return rows;
 	});
 	return sideBySide(cells, columnWidth);
@@ -440,29 +518,58 @@ function boxedRenderer(r: Renderer): Renderer {
 	return r.options.codeIndent === 0 ? { ...r, options: { ...r.options, codeIndent: 2 } } : r;
 }
 
-/** A row's text (a literal row's, for blocks a {@link boxedRenderer} drew, has none). */
-function rowText(row: Row): string {
-	return typeof row === "string" ? row : row.literal;
-}
-
 /** Rows of `cells` side by side, each but the last padded to `cellWidth` and its styles ended, {@link COLUMN_GUTTER} apart. */
-function sideBySide(cells: readonly (readonly string[])[], cellWidth: number): string[] {
+function sideBySide(cells: readonly (readonly StyledRow[])[], cellWidth: number): StyledRow[] {
 	let height = 0;
 	for (const rows of cells) height = Math.max(height, rows.length);
 	const gutter = spaces(COLUMN_GUTTER);
-	const out: string[] = [];
-	for (let line = 0; line < height; line++) {
-		let row = "";
-		cells.forEach((rows, index) => {
-			const text = rows[line] ?? "";
-			if (index === cells.length - 1) {
-				row += text;
-				return;
+	const multiCol = cells.length > 1;
+	const tableOffsets: number[] = [];
+	let nextTableId = 0;
+	for (const rows of cells) {
+		tableOffsets.push(nextTableId);
+		let maxId = nextTableId - 1;
+		for (const row of rows) {
+			for (const seg of row.selection.segments) {
+				if (seg.table && seg.table.tableId + nextTableId > maxId) maxId = seg.table.tableId + nextTableId;
 			}
-			const fitted = padTo(text, cellWidth);
-			row += (fitted.includes("\x1b") ? fitted + SGR_RESET : fitted) + gutter;
-		});
-		out.push(row);
+		}
+		nextTableId = maxId + 1;
+	}
+	const out: StyledRow[] = [];
+	for (let line = 0; line < height; line++) {
+		let text = "";
+		const segments = [];
+		let hasBlank = false;
+		let colOffset = 0;
+		for (let index = 0; index < cells.length; index++) {
+			const cellRow = cells[index]![line];
+			const cellText = cellRow?.text ?? "";
+			const isLast = index === cells.length - 1;
+			if (cellRow) {
+				const retained =
+					isLast || visibleWidth(cellText) <= cellWidth
+						? cellWidth
+						: visibleWidth(truncate(cellText, cellWidth, "", false));
+				const clipped = isLast ? cellRow.selection : clipSelectionRow(cellRow.selection, retained);
+				if (clipped.blank) hasBlank = true;
+				const shifted = offsetSelectionRow(clipped, 0, colOffset, tableOffsets[index]!);
+				for (const seg of shifted.segments) {
+					segments.push(
+						multiCol && !seg.table && seg.join !== "newline" ? { ...seg, join: "newline" as const } : seg,
+					);
+				}
+			}
+			if (isLast) {
+				text += cellText;
+			} else {
+				const fitted = padTo(cellText, cellWidth);
+				text += (fitted.includes("\x1b") ? fitted + SGR_RESET : fitted) + gutter;
+				colOffset += cellWidth + COLUMN_GUTTER;
+			}
+		}
+		const selection: SelectionRow = segments.length > 0 ? { segments } : hasBlank ? BLANK_LINE_ROW : DECORATIVE_ROW;
+		out.push({ text, selection });
 	}
 	return out;
 }
@@ -480,7 +587,7 @@ function renderCards(
 	member: DirectiveName | undefined,
 	width: number,
 	ctx: InlineContext,
-): Row[] {
+): StyledRow[] {
 	const panels = groupPanels(token, member);
 	if (!panels) return renderBlocks(r, token.tokens, width, ctx, false);
 	const { styles } = r;
@@ -491,27 +598,28 @@ function renderCards(
 	const titleStyle = (text: string): string => styles.tone("accent", styles.bold(text));
 	let natural = MIN_CARD_WIDTH;
 	const cards = panels.map(panel => {
-		const body = renderBlocks(inColumn, panel.blocks, Math.max(1, limit - 4), ctx, false).map(rowText);
+		const body = renderBlocks(inColumn, panel.blocks, Math.max(1, limit - 4), ctx, false);
 		const title = panel.member.title ? styledInline(r, panel.member.titleTokens, titleStyle) : "";
-		for (const row of body) natural = Math.max(natural, visibleWidth(row) + 4);
+		for (const row of body) natural = Math.max(natural, visibleWidth(row.text) + 4);
 		if (title) natural = Math.max(natural, visibleWidth(title) + 6);
 		return { title, body };
 	});
 	const boxWidth = Math.min(limit, natural);
 	const boxes = cards.map(card => cardBox(r, card.title, card.body, boxWidth));
-	const out: Row[] = [];
+	const out: StyledRow[] = [];
+	let nextTableId = 0;
 	for (let index = 0; index < boxes.length; index += perRow) {
-		if (index > 0) out.push("");
+		if (index > 0) out.push({ text: "", selection: BLANK_LINE_ROW });
 		const row = boxes.slice(index, index + perRow);
 		let height = 0;
 		for (const box of row) height = Math.max(height, box.body.length);
 		const cells = row.map(box => {
-			const rows = [box.top, ...box.body];
+			const rows: StyledRow[] = [box.top, ...box.body];
 			while (rows.length <= height) rows.push(box.blank);
 			rows.push(box.bottom);
 			return rows;
 		});
-		out.push(...sideBySide(cells, boxWidth));
+		nextTableId = appendStyledRows(out, sideBySide(cells, boxWidth), nextTableId);
 	}
 	return out;
 }
@@ -520,30 +628,45 @@ function renderCards(
 function cardBox(
 	r: Renderer,
 	title: string,
-	rows: readonly string[],
+	rows: readonly StyledRow[],
 	width: number,
-): { top: string; body: string[]; blank: string; bottom: string } {
+): { top: StyledRow; body: StyledRow[]; blank: StyledRow; bottom: StyledRow } {
 	const { styles, options } = r;
 	const box = options.theme.symbols.box;
 	const span = Math.max(0, width - 2);
 	const inner = Math.max(1, width - 4);
 	const side = styles.dim(box.vertical);
-	const line = (text: string): string => {
+	const sideOffset = visibleWidth(box.vertical) + 1;
+	const lineText = (text: string): string => {
 		const fitted = padTo(text, inner);
 		return `${side} ${fitted.includes("\x1b") ? fitted + SGR_RESET : fitted} ${side}`;
 	};
-	let top = styles.dim(`${box.topLeft}${box.horizontal.repeat(span)}${box.topRight}`);
+	let top: StyledRow = {
+		text: styles.dim(`${box.topLeft}${box.horizontal.repeat(span)}${box.topRight}`),
+		selection: DECORATIVE_ROW,
+	};
 	if (title && width >= 7) {
 		// `╭─ Title ─╮`: at least one rule cell after the title.
 		const fitted = truncate(title, width - 6, "…");
 		const rest = width - 5 - visibleWidth(fitted);
-		top = `${styles.dim(`${box.topLeft}${box.horizontal}`)} ${fitted}${SGR_RESET} ${styles.dim(`${box.horizontal.repeat(rest)}${box.topRight}`)}`;
+		const lead = `${box.topLeft}${box.horizontal}`;
+		const titleStart = visibleWidth(lead) + 1;
+		top = {
+			text: `${styles.dim(lead)} ${fitted}${SGR_RESET} ${styles.dim(`${box.horizontal.repeat(rest)}${box.topRight}`)}`,
+			selection: selectableSpanRow(titleStart, titleStart + trimmedEndCol(fitted)),
+		};
 	}
 	return {
 		top,
-		body: rows.map(line),
-		blank: line(""),
-		bottom: styles.dim(`${box.bottomLeft}${box.horizontal.repeat(span)}${box.bottomRight}`),
+		body: rows.map(row => ({
+			text: lineText(row.text),
+			selection: offsetSelectionRow(clipSelectionRow(row.selection, inner), 1, sideOffset),
+		})),
+		blank: { text: lineText(""), selection: DECORATIVE_ROW },
+		bottom: {
+			text: styles.dim(`${box.bottomLeft}${box.horizontal.repeat(span)}${box.bottomRight}`),
+			selection: DECORATIVE_ROW,
+		},
 	};
 }
 
@@ -551,17 +674,18 @@ function cardBox(
  * `steps`, `stats` and `tree`: each list directly in the body drawn as the
  * block's steps, tiles or nodes; other blocks as usual, in source order.
  */
-function renderListBlock(r: Renderer, token: DirectiveToken, width: number, ctx: InlineContext): Row[] {
-	const out: Row[] = [];
+function renderListBlock(r: Renderer, token: DirectiveToken, width: number, ctx: InlineContext): StyledRow[] {
+	const out: StyledRow[] = [];
 	// Steps are numbered through the whole block.
 	let total = 0;
 	if (token.name === "steps") {
 		for (const child of token.tokens) if (child.type === "list") total += (child as Tokens.List).items.length;
 	}
 	let number = 0;
+	let nextTableId = 0;
 	for (const child of token.tokens) {
 		if (isBlank(child)) continue;
-		let rows: Row[];
+		let rows: StyledRow[];
 		if (child.type !== "list") rows = renderBlock(r, child, width, ctx);
 		else if (token.name === "steps") {
 			const items = (child as Tokens.List).items;
@@ -570,8 +694,8 @@ function renderListBlock(r: Renderer, token: DirectiveToken, width: number, ctx:
 		} else if (token.name === "stats") rows = renderStats(r, child as Tokens.List, width);
 		else rows = renderTree(r, child as Tokens.List, "", width, ctx);
 		if (rows.length === 0) continue;
-		if (out.length > 0) out.push("");
-		out.push(...rows);
+		if (out.length > 0) out.push({ text: "", selection: BLANK_LINE_ROW });
+		nextTableId = appendStyledRows(out, rows, nextTableId);
 	}
 	return out;
 }
@@ -631,11 +755,12 @@ function renderSteps(
 	total: number,
 	width: number,
 	ctx: InlineContext,
-): Row[] {
+): StyledRow[] {
 	const { styles, options } = r;
 	const digits = String(total).length;
 	const connector = styles.dim(options.theme.symbols.symbol("md.vertical") || "│");
-	const out: Row[] = [];
+	const out: StyledRow[] = [];
+	let nextTableId = 0;
 	items.forEach((item, index) => {
 		const number = start + index + 1;
 		const { status, blocks } = stepOf(item);
@@ -647,7 +772,13 @@ function renderSteps(
 		const gutter = visibleWidth(head);
 		const rows = renderBlocks(r, blocks, Math.max(1, width - gutter), ctx, true);
 		const hang = (number < total ? connector : " ") + spaces(gutter - 1);
-		out.push(...(rows.length > 0 ? prefixRows(rows, head, hang) : [head]));
+		nextTableId = appendStyledRows(
+			out,
+			rows.length > 0
+				? prefixRows(rows, head, hang, true)
+				: [{ text: head, selection: selectableSpanRow(0, trimmedEndCol(head)) }],
+			nextTableId,
+		);
 	});
 	return out;
 }
@@ -708,11 +839,11 @@ function statTile(r: Renderer, item: Tokens.ListItem): string {
 }
 
 /** Stat tiles in rows `width` wide, separated by a dim ` │ `, wrapping by whole tiles. */
-function renderStats(r: Renderer, list: Tokens.List, width: number): string[] {
+function renderStats(r: Renderer, list: Tokens.List, width: number): StyledRow[] {
 	const { styles, options } = r;
 	const separator = styles.dim(` ${options.theme.symbols.symbol("md.vertical") || "│"} `);
 	const separatorWidth = visibleWidth(separator);
-	const out: string[] = [];
+	const out: StyledRow[] = [];
 	let row = "";
 	let rowWidth = 0;
 	for (const item of list.items) {
@@ -723,16 +854,16 @@ function renderStats(r: Renderer, list: Tokens.List, width: number): string[] {
 			rowWidth += separatorWidth + tileWidth;
 			continue;
 		}
-		if (row !== "") out.push(row);
+		if (row !== "") out.push({ text: row, selection: selectableSpanRow(0, trimmedEndCol(row)) });
 		row = "";
 		rowWidth = 0;
-		if (tileWidth > width) out.push(...wrap(tile, width));
+		if (tileWidth > width) out.push(...wrapStyledRows(tile, width));
 		else {
 			row = tile;
 			rowWidth = tileWidth;
 		}
 	}
-	if (row !== "") out.push(row);
+	if (row !== "") out.push({ text: row, selection: selectableSpanRow(0, trimmedEndCol(row)) });
 	return out;
 }
 
@@ -742,13 +873,14 @@ function renderStats(r: Renderer, list: Tokens.List, width: number): string[] {
  * label's wrapped rows, its other blocks and its children. A directory (a
  * label ending in `/`, or a node with children) is bold in the accent tone.
  */
-function renderTree(r: Renderer, list: Tokens.List, prefix: string, width: number, ctx: InlineContext): Row[] {
+function renderTree(r: Renderer, list: Tokens.List, prefix: string, width: number, ctx: InlineContext): StyledRow[] {
 	const { styles, options } = r;
 	const { symbols } = options.theme;
 	const vertical = symbols.symbol("md.vertical") || "│";
 	const prefixWidth = visibleWidth(prefix);
 	const inner = Math.max(1, width - prefixWidth - 4);
-	const out: Row[] = [];
+	const out: StyledRow[] = [];
+	let nextTableId = 0;
 	list.items.forEach((item, index) => {
 		const last = index === list.items.length - 1;
 		const branch = styles.dim(`${symbols.symbol(last ? "md.treeLast" : "md.treeBranch") || (last ? "└──" : "├──")} `);
@@ -769,9 +901,16 @@ function renderTree(r: Renderer, list: Tokens.List, prefix: string, width: numbe
 				? styledInline(r, label, text => styles.tone("accent", styles.bold(text)))
 				: renderInline(r.inline, label, ctx)
 			: "";
-		out.push(...prefixRows(wrap(drawn, inner), prefix + branch, under));
-		if (others.length > 0) out.push(...prefixRows(renderBlocks(r, others, inner, ctx, true), under, under));
-		for (const child of children) out.push(...renderTree(r, child, under, width, ctx));
+		out.push(...prefixRows(wrapStyledRows(drawn, inner), prefix + branch, under));
+		if (others.length > 0) {
+			nextTableId = appendStyledRows(
+				out,
+				prefixRows(renderBlocks(r, others, inner, ctx, true), under, under),
+				nextTableId,
+			);
+		}
+		for (const child of children)
+			nextTableId = appendStyledRows(out, renderTree(r, child, under, width, ctx), nextTableId);
 	});
 	return out;
 }
@@ -825,11 +964,17 @@ function sizedHeading(r: Renderer, token: Tokens.Heading, width: number): string
 }
 
 /** Padded rows of top-level `token`: a sized H1 over its reserved rows, or the block as `renderBlock` draws it. */
-function renderTopBlock(r: Renderer, token: Token, contentWidth: number, width: number, paddingX: number): string[] {
+function renderTopBlock(
+	r: Renderer,
+	token: Token,
+	contentWidth: number,
+	width: number,
+	paddingX: number,
+): RenderedRows {
 	const sized = token.type === "heading" ? sizedHeading(r, token as Tokens.Heading, contentWidth) : undefined;
 	if (sized === undefined) return padRows(renderBlock(r, token, contentWidth, r.prose), width, paddingX);
-	const rows = [sized];
-	for (let i = 1; i < HEADING_SCALE; i++) rows.push("");
+	const rows: StyledRow[] = [{ text: sized, selection: selectableSpanRow(0, visibleWidth(sized)) }];
+	for (let i = 1; i < HEADING_SCALE; i++) rows.push({ text: "", selection: DECORATIVE_ROW });
 	return padRows(rows, width, paddingX);
 }
 
@@ -876,12 +1021,17 @@ function frameBar(theme: Theme, width: number, lang?: string): string {
 	return `${dash.repeat(2)} ${label} ${dash.repeat(width - 4 - visibleWidth(label))}`;
 }
 
-function renderCode(r: Renderer, token: Tokens.Code, width: number): Row[] {
+function renderCode(r: Renderer, token: Tokens.Code, width: number): StyledRow[] {
 	const { styles, options } = r;
 	const lang = fenceLanguage(token);
 	if (lang === "mermaid" && options.mermaid !== false) {
 		const art = mermaidRows(token.text, width, options.theme);
-		if (art) return art.map(row => (visibleWidth(row) > width ? truncate(row, width, "") : row));
+		if (art) {
+			return art.map(row => {
+				const line = visibleWidth(row) > width ? truncate(row, width, "") : row;
+				return { text: line, selection: selectableSpanRow(0, trimmedEndCol(line)) };
+			});
+		}
 	}
 	const code = token.text;
 	const diff = isDiffLanguage(lang) ? diffSections(code, token.lang) : undefined;
@@ -901,17 +1051,18 @@ function renderCode(r: Renderer, token: Tokens.Code, width: number): Row[] {
 	// A diff's frame names the file it changes.
 	const label = diff ? (diff[0]?.path ?? "diff") : lang;
 	const indent = options.codeIndent ?? 2;
+	const framed = options.codeFrame === true;
 	// A literal body takes its fence rows to column 0 with it, so the block stays aligned.
-	const border = (text: string): Row[] =>
-		indent > 0
-			? wrap(styles.codeBorder(text), width)
-			: wrap(styles.codeBorder(text), r.fullWidth).map(literal => ({ literal }));
+	const border = (text: string): StyledRow[] => {
+		const styled = styles.codeBorder(text);
+		const rows = wrapStyledRows(styled, indent > 0 ? width : r.fullWidth, indent === 0);
+		return framed ? rows.map(row => ({ ...row, selection: DECORATIVE_ROW })) : rows;
+	};
 	// A frame's hairlines span what the fence rows would (the container's width, or the full row for a literal body),
 	// capped like a thematic break so wide terminals do not get a full-width row that reflows in history on resize.
 	const barWidth = Math.min(indent > 0 ? width : r.fullWidth, MAX_RULE);
-	const framed = options.codeFrame === true;
 	const named = diff?.[0]?.path;
-	const out: Row[] = border(
+	const out: StyledRow[] = border(
 		framed ? frameBar(options.theme, barWidth, label) : `\`\`\`${lang ?? ""}${named ? ` ${named}` : ""}`,
 	);
 	const fence = r.fence?.token === token ? r.fence : undefined;
@@ -922,11 +1073,29 @@ function renderCode(r: Renderer, token: Tokens.Code, width: number): Row[] {
 		// Every line another line follows is final; the last one can still grow or become the closing fence.
 		if (fence && i === lines.length - 1) fence.head = out.length;
 		const line = mayHaveUrl ? linkUrls(lines[i]!) : lines[i]!;
-		if (indent > 0) out.push(...wrap(spaces(indent) + line, width));
-		else if (line === "") out.push({ literal: "" });
-		else for (const literal of wrap(line, r.fullWidth)) out.push({ literal });
+		if (indent > 0) {
+			const wrapped = wrapStyledRows(spaces(indent) + line, width);
+			wrapped.forEach((row, part) => {
+				if (part === 0 && row.selection.segments.length > 0) {
+					const seg = row.selection.segments[0]!;
+					const startCol = Math.min(indent, seg.endCol);
+					out.push({
+						text: row.text,
+						selection:
+							seg.endCol > startCol
+								? { segments: [{ startCol, endCol: seg.endCol, join: seg.join }] }
+								: BLANK_LINE_ROW,
+					});
+				} else {
+					out.push(row);
+				}
+			});
+		} else if (line === "") out.push({ text: "", selection: BLANK_LINE_ROW, literal: true });
+		else {
+			for (const row of wrapStyledRows(line, r.fullWidth, true)) out.push(row);
+		}
 	}
-	out.push(...border(framed ? frameBar(options.theme, barWidth) : "```"));
+	for (const row of border(framed ? frameBar(options.theme, barWidth) : "```")) out.push(row);
 	return out;
 }
 
@@ -1036,19 +1205,26 @@ function linkUrls(line: string): string {
 	return out;
 }
 
-function renderQuote(r: Renderer, token: Tokens.Blockquote, width: number): Row[] {
+function renderQuote(r: Renderer, token: Tokens.Blockquote, width: number): StyledRow[] {
 	const { styles, options } = r;
 	const border = styles.quoteBorder(`${options.theme.symbols.symbol("md.quoteBorder") || "▏"} `);
 	const borderWidth = visibleWidth(border);
 	const ctx: InlineContext = { text: text => text, restore: stylePrefix(styles.quote) };
 	const inner = renderBlocks(r, token.tokens, Math.max(1, width - borderWidth), ctx, false);
-	return inner.map(row => (typeof row === "string" ? border + styles.quote(row) : row));
+	return inner.map(row =>
+		row.literal
+			? row
+			: {
+					text: border + styles.quote(row.text),
+					selection: offsetSelectionRow(row.selection, 0, borderWidth),
+				},
+	);
 }
 
-function renderDisplayMath(r: Renderer, latex: string, width: number, ctx: InlineContext): string[] {
+function renderDisplayMath(r: Renderer, latex: string, width: number, ctx: InlineContext): StyledRow[] {
 	const rows = latexToBlock(latex, r.inline.latex);
-	if (rows.length === 0) return wrap(ctx.text(latexToUnicode(latex, r.inline.latex)), width);
-	return rows.flatMap(row => wrap(row, width));
+	if (rows.length === 0) return wrapStyledRows(ctx.text(latexToUnicode(latex, r.inline.latex)), width);
+	return rows.flatMap(row => wrapStyledRows(row, width));
 }
 
 function listMarker(token: Tokens.List, index: number): string {
@@ -1057,21 +1233,30 @@ function listMarker(token: Tokens.List, index: number): string {
 	return `${start + index}. `;
 }
 
-function renderList(r: Renderer, token: Tokens.List, width: number, ctx: InlineContext): Row[] {
-	const out: Row[] = [];
+function renderList(r: Renderer, token: Tokens.List, width: number, ctx: InlineContext): StyledRow[] {
+	const out: StyledRow[] = [];
+	let nextTableId = 0;
 	token.items.forEach((item, index) => {
-		out.push(...renderListItem(r, item, listMarker(token, index), width, ctx));
+		nextTableId = appendStyledRows(out, renderListItem(r, item, listMarker(token, index), width, ctx), nextTableId);
 	});
 	return out;
 }
 
-function renderListItem(r: Renderer, item: Tokens.ListItem, marker: string, width: number, ctx: InlineContext): Row[] {
+function renderListItem(
+	r: Renderer,
+	item: Tokens.ListItem,
+	marker: string,
+	width: number,
+	ctx: InlineContext,
+): StyledRow[] {
 	let markerWidth = visibleWidth(marker);
-	const out: Row[] = [];
+	const out: StyledRow[] = [];
+	let nextTableId = 0;
 	let lead = r.styles.bullet(marker);
 	if (markerWidth >= width) {
 		// The marker alone fills the row: it gets a row of its own and the content goes under it.
-		out.push(truncate(lead, width, ""));
+		const cut = truncate(lead, width, "");
+		out.push({ text: cut, selection: selectableSpanRow(0, trimmedEndCol(cut)) });
 		lead = "";
 		markerWidth = 0;
 	}
@@ -1080,23 +1265,31 @@ function renderListItem(r: Renderer, item: Tokens.ListItem, marker: string, widt
 	let first = true;
 	for (const child of item.tokens) {
 		if (isBlank(child)) continue;
-		let rows: Row[];
+		let rows: StyledRow[];
 		if (child.type === "list") {
 			const nested = renderList(r, child as Tokens.List, Math.max(1, width - NESTED_LIST_INDENT), ctx);
 			const pad = spaces(NESTED_LIST_INDENT);
-			rows = prefixRows(nested, first ? lead + spaces(Math.max(0, NESTED_LIST_INDENT - markerWidth)) : pad, pad);
+			rows = prefixRows(
+				nested,
+				first ? lead + spaces(Math.max(0, NESTED_LIST_INDENT - markerWidth)) : pad,
+				pad,
+				first && lead.length > 0,
+			);
 		} else if (first && checkbox && (child.type === "text" || child.type === "paragraph")) {
 			const hang = markerWidth + checkbox.length;
-			rows = prefixRows(renderBlock(r, child, Math.max(1, width - hang), ctx), lead + checkbox, spaces(hang));
+			rows = prefixRows(renderBlock(r, child, Math.max(1, width - hang), ctx), lead + checkbox, spaces(hang), true);
 		} else {
 			const content = renderBlock(r, child, Math.max(1, width - markerWidth), ctx);
-			rows = prefixRows(content, first ? lead : indent, indent);
+			rows = prefixRows(content, first ? lead : indent, indent, first && lead.length > 0);
 		}
 		if (rows.length === 0) continue;
-		out.push(...rows);
+		nextTableId = appendStyledRows(out, rows, nextTableId);
 		first = false;
 	}
-	if (first) out.push(lead + checkbox);
+	if (first) {
+		const text = lead + checkbox;
+		out.push({ text, selection: selectableSpanRow(0, trimmedEndCol(text)) });
+	}
 	return out;
 }
 
@@ -1157,15 +1350,17 @@ function createRenderer(tokens: readonly Token[], fullWidth: number, options: Ma
  * (the table still being written aside), so each frame of a growing answer
  * only renders the blocks that changed. Bounded by count and total size.
  */
-const blockRows = new LRUCache<string, readonly string[]>({
+const blockRows = new LRUCache<string, RenderedRows>({
 	max: 2048,
 	maxSize: 8 * 1024 * 1024,
-	sizeCalculation: (rows, key) => {
-		let size = key.length;
-		for (const row of rows) size += row.length;
+	sizeCalculation: (entry, key) => {
+		let size = key.length + entry.selection.length * 32;
+		for (const row of entry.rows) size += row.length;
 		return Math.max(1, size);
 	},
 });
+
+const EMPTY_RENDERED: RenderedRows = { rows: [], selection: [] };
 
 /**
  * Rows of top-level `tokens` (a whole document, or the settled head or the
@@ -1182,7 +1377,7 @@ function renderPart(
 	key: string | undefined | readonly (string | undefined)[],
 	open: boolean,
 	stable?: { rows: number },
-): string[] {
+): RenderedRows {
 	const r = createRenderer(tokens, width, options);
 	const paddingX = options.paddingX ?? 0;
 	const contentWidth = Math.max(1, inner);
@@ -1190,6 +1385,8 @@ function renderPart(
 	let uncachedAt = r.growing || open ? tokens.length - 1 : -1;
 	while (uncachedAt >= 0 && isBlank(tokens[uncachedAt]!)) uncachedAt--;
 	const out: string[] = [];
+	const selection: SelectionRow[] = [];
+	let nextTableId = 0;
 	let blank: string | undefined;
 	let previous: Token | undefined;
 	for (let i = 0; i < tokens.length; i++) {
@@ -1199,10 +1396,10 @@ function renderPart(
 			continue;
 		}
 		// A reference definition draws nothing but still ends the block before it with a blank row.
-		let rows: readonly string[];
-		if (token.type === "def") rows = [];
+		let rendered: RenderedRows;
+		if (token.type === "def") rendered = EMPTY_RENDERED;
 		else if ((typeof key === "object" ? key[i] : key) === undefined || i === uncachedAt) {
-			rows = renderTopBlock(r, token, contentWidth, width, paddingX);
+			rendered = renderTopBlock(r, token, contentWidth, width, paddingX);
 		} else {
 			const blockKey = `${typeof key === "object" ? key[i] : key}\0${token.raw}`;
 			let cached = blockRows.get(blockKey);
@@ -1210,17 +1407,22 @@ function renderPart(
 				cached = renderTopBlock(r, token, contentWidth, width, paddingX);
 				blockRows.set(blockKey, cached);
 			}
-			rows = cached;
+			rendered = cached;
 		}
-		if (rows.length === 0 && token.type !== "def") continue;
+		if (rendered.rows.length === 0 && token.type !== "def") continue;
 		// A list that interrupts a paragraph (no blank source line between them) follows it directly.
 		const interrupts = previous?.type === "paragraph" && token.type === "list";
-		if (out.length > 0 && !interrupts) out.push((blank ??= padRows([""], width, paddingX)[0]!));
-		for (const row of rows) out.push(row);
+		if (out.length > 0 && !interrupts) {
+			out.push((blank ??= spaces(width)));
+			selection.push(BLANK_LINE_ROW);
+		}
+		const rowOffset = out.length;
+		for (const row of rendered.rows) out.push(row);
+		nextTableId = appendSelection(selection, rendered.selection, rowOffset, 0, nextTableId);
 		previous = token;
 	}
 	if (stable) stable.rows = r.fence?.head ?? 0;
-	return out;
+	return { rows: out, selection };
 }
 
 function growingTable(tokens: readonly Token[]): Renderer["growing"] {
@@ -1239,13 +1441,18 @@ function normalizeSource(source: string, stream: boolean): string {
 }
 
 /** Content rows padded to the full width: `paddingX` blank cells on the left (none for literal rows), spaces to the right edge. */
-function padRows(rows: readonly Row[], width: number, paddingX: number): string[] {
+function padRows(rows: readonly StyledRow[], width: number, paddingX: number): RenderedRows {
 	const left = spaces(paddingX);
-	return rows.map(row => {
-		const line = typeof row === "string" ? left + row : row.literal;
+	const out: string[] = [];
+	const selection: SelectionRow[] = [];
+	for (const row of rows) {
+		const line = row.literal ? row.text : left + row.text;
 		const free = width - visibleWidth(line);
-		return free >= 0 ? line + spaces(free) : truncate(line, width, "");
-	});
+		out.push(free >= 0 ? line + spaces(free) : truncate(line, width, ""));
+		const shifted = row.literal ? row.selection : offsetSelectionRow(row.selection, 0, paddingX);
+		selection.push(clipSelectionRow(shifted, width));
+	}
+	return { rows: out, selection };
 }
 
 /** Rows of a document still arriving, and how many of them later text can no longer change. */
@@ -1253,6 +1460,8 @@ export interface MarkdownFrame {
 	readonly rows: readonly string[];
 	/** Leading rows that stay as they are however the source grows (append-only output may retire them). */
 	readonly stable: number;
+	/** Per-row selection/copy metadata parallel to `rows`. */
+	readonly selection?: readonly SelectionRow[];
 }
 
 /** Blocks that end on their own line: what follows them directly cannot pull them into another block. */
@@ -1336,7 +1545,7 @@ function isClosedFence(token: Token): boolean {
 }
 
 /** Rows of the settled heads of streaming documents, by prefix (see `renderMarkdownFrame`). */
-const settledHeads = new LRUCache<string, readonly string[]>({ max: 64 });
+const settledHeads = new LRUCache<string, RenderedRows>({ max: 64 });
 
 /**
  * A cache key for blocks rendered under `options` at `width` with the
@@ -1468,7 +1677,7 @@ function renderPriorDefinitions(
 	options: MarkdownOptions,
 	open: boolean,
 	stable?: { rows: number },
-): string[] {
+): RenderedRows {
 	const lexed = lexWithPriorDefinitions(blocks, from);
 	const keys = new Map<string, string | undefined>();
 	const blockKeys = lexed.keys.map(links => {
@@ -1519,8 +1728,9 @@ export function renderMarkdownFrame(source: string, width: number, given: Markdo
 	if (!stream) {
 		const tokens = lexMarkdown(repairOrphanClosingFence(normalized));
 		const key = blockKey(width, options, linksKey(tokens));
-		const rows = renderPart(tokens, inner, width, options, key, false);
-		return { rows: paddingY > 0 ? padVertically(rows, width, paddingY, []) : rows, stable: 0 };
+		const rendered = renderPart(tokens, inner, width, options, key, false);
+		const padded = paddingY > 0 ? padVertically(rendered, width, paddingY) : rendered;
+		return { rows: padded.rows, stable: 0, selection: padded.selection };
 	}
 	const lexed = lexStream(source, normalized);
 	const tokens = lexed.tokens;
@@ -1532,18 +1742,20 @@ export function renderMarkdownFrame(source: string, width: number, given: Markdo
 	const defined = lexed.links !== "";
 	if (settled === 0) {
 		const fence = { rows: 0 };
-		const rows = defined
+		const rendered = defined
 			? renderPriorDefinitions(tokens, 0, inner, width, options, true, fence)
 			: renderPart(tokens, inner, width, options, key, true, fence);
+		const padded = paddingY > 0 ? padVertically(rendered, width, paddingY) : rendered;
 		return {
-			rows: paddingY > 0 ? padVertically(rows, width, paddingY, []) : rows,
+			rows: padded.rows,
 			stable: fence.rows > 0 ? paddingY + fence.rows : 0,
+			selection: padded.selection,
 		};
 	}
 	// Rows of a settled head are a function of its source alone (each block resolves reference links
 	// against the definitions before it), so they never change as the document grows: the terminal may
 	// already hold them in history. Drawn once per prefix, options and width.
-	let headRows: readonly string[] | undefined;
+	let headRendered: RenderedRows | undefined;
 	const headKey = blockKey(width, options, "");
 	let settledKey: string | undefined;
 	if (headKey !== undefined) {
@@ -1553,34 +1765,60 @@ export function renderMarkdownFrame(source: string, width: number, given: Markdo
 			for (let i = 0; i < settled; i++) prefix += tokens[i]!.raw;
 		}
 		settledKey = `${headKey}|${Bun.hash(prefix).toString(36)}|${prefix.length}`;
-		headRows = settledHeads.get(settledKey);
+		headRendered = settledHeads.get(settledKey);
 	}
-	if (!headRows) {
-		headRows =
+	if (!headRendered) {
+		headRendered =
 			lexed.links === ""
 				? renderPart(tokens.slice(0, settled), inner, width, options, key, false)
 				: renderPriorDefinitions(tokens.slice(0, settled), 0, inner, width, options, false);
-		if (settledKey !== undefined) settledHeads.set(settledKey, headRows);
+		if (settledKey !== undefined) settledHeads.set(settledKey, headRendered);
 	}
 	const fence = { rows: 0 };
-	const tailRows = defined
+	const tailRendered = defined
 		? renderPriorDefinitions(tokens, settled, inner, width, options, true, fence)
 		: renderPart(tokens.slice(settled), inner, width, options, key, true, fence);
-	const separator = headRows.length > 0 && tailRows.length > 0;
+	const separator = headRendered.rows.length > 0 && tailRendered.rows.length > 0;
 	const rows: string[] = [];
-	for (let i = 0; i < paddingY; i++) rows.push(spaces(width));
-	for (const row of headRows) rows.push(row);
+	const selection: SelectionRow[] = [];
+	const blankPad = spaces(width);
+	for (let i = 0; i < paddingY; i++) {
+		rows.push(blankPad);
+		selection.push(DECORATIVE_ROW);
+	}
+	const headOffset = rows.length;
+	for (const row of headRendered.rows) rows.push(row);
+	let nextTableId = appendSelection(selection, headRendered.selection, headOffset, 0, 0);
 	const stable = rows.length + (separator ? 1 : 0) + fence.rows;
-	if (separator) rows.push(spaces(width));
-	for (const row of tailRows) rows.push(row);
-	for (let i = 0; i < paddingY; i++) rows.push(spaces(width));
-	return { rows, stable };
+	if (separator) {
+		rows.push(blankPad);
+		selection.push(BLANK_LINE_ROW);
+	}
+	const tailOffset = rows.length;
+	for (const row of tailRendered.rows) rows.push(row);
+	nextTableId = appendSelection(selection, tailRendered.selection, tailOffset, 0, nextTableId);
+	for (let i = 0; i < paddingY; i++) {
+		rows.push(blankPad);
+		selection.push(DECORATIVE_ROW);
+	}
+	void nextTableId;
+	return { rows, stable, selection };
 }
 
-/** `rows` between `count` blank rows above and below. */
-function padVertically(rows: readonly string[], width: number, count: number, out: string[]): string[] {
-	for (let i = 0; i < count; i++) out.push(spaces(width));
-	for (const row of rows) out.push(row);
-	for (let i = 0; i < count; i++) out.push(spaces(width));
-	return out;
+/** `rendered` between `count` decorative blank rows above and below. */
+function padVertically(rendered: RenderedRows, width: number, count: number): RenderedRows {
+	const rows: string[] = [];
+	const selection: SelectionRow[] = [];
+	const blankPad = spaces(width);
+	for (let i = 0; i < count; i++) {
+		rows.push(blankPad);
+		selection.push(DECORATIVE_ROW);
+	}
+	for (const row of rendered.rows) rows.push(row);
+	appendSelection(selection, rendered.selection, count, 0, 0);
+	for (let i = 0; i < count; i++) {
+		rows.push(blankPad);
+		selection.push(DECORATIVE_ROW);
+	}
+	return { rows, selection };
 }

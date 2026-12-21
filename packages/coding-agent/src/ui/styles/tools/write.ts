@@ -13,6 +13,7 @@
  */
 import type { UiNode } from "@oh-my-pi/pi-tui";
 import { type Block, EMPTY_BLOCK, type PaintContext } from "@oh-my-pi/pi-tui/term/paint";
+import { BLANK_LINE_ROW, type SelectionRow, selectionRowsOf, wrapWithSelection } from "@oh-my-pi/pi-tui/term/selection";
 import { highlightCode } from "@oh-my-pi/pi-tui/text/highlight";
 import { languageFromPath } from "@oh-my-pi/pi-tui/text/lang";
 import { replaceTabs, truncate, visibleWidth, wrap } from "@oh-my-pi/pi-tui/text/width";
@@ -20,8 +21,8 @@ import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import type { TspSpan } from "@oh-my-pi/pi-wire";
 import { formatDuration } from "@oh-my-pi/pi-utils";
 import { nodePlain, nodeStyle } from "./agent-common";
-import { diagnosticsRows, fileLink, sectionDiagnostics, wrapGutterRow } from "./file-common";
-import { bracketed, expandHint, frameInner, frameRows, isActive, spinnerGlyph, statusIcon } from "./frame";
+import { diagnosticsRows, fileLink, sectionDiagnostics, wrapGutterRowBlock } from "./file-common";
+import { bracketed, expandHint, frameBlock, frameInner, isActive, spinnerGlyph, statusIcon } from "./frame";
 import { defineToolLook, type ToolProps, toolProps } from "./look";
 
 /** Lines a collapsed result shows. */
@@ -62,34 +63,44 @@ function codeLines(theme: Theme, text: string, lang: string | undefined, plainTa
 	return [...(head.length > 0 ? highlightCode(head.join("\n"), lang, theme) : []), lines[lines.length - 1]!];
 }
 
-function sourceRows(cx: PaintContext, source: UiNode, term: WriteTerm, expanded: boolean, inner: number): string[] {
+function sourceBlock(cx: PaintContext, source: UiNode, term: WriteTerm, expanded: boolean, inner: number): Block {
 	const theme = cx.theme;
 	const text = (source.props() as { text?: string }).text ?? "";
-	if (!text) return [];
+	if (!text) return EMPTY_BLOCK;
 	const lang = languageFromPath(term.path ?? "");
 	const lines = text.split("\n");
 	const total = lines.length;
 	const gutter = Math.max(GUTTER_MIN, String(total).length);
 	const rows: string[] = [];
+	const selection: SelectionRow[] = [];
+	const pushHint = (hint: string): void => {
+		const wrapped = wrapWithSelection(hint, inner);
+		rows.push(...wrapped.rows);
+		selection.push(...wrapped.selection);
+	};
 	if (term.call) {
-		if (total === 1 && lines[0] === "") return [];
+		if (total === 1 && lines[0] === "") return EMPTY_BLOCK;
 		const start = expanded ? 0 : Math.max(0, total - STREAM_ROWS);
 		// Highlight from the top so the shown tail keeps the file's lexical state.
 		const highlighted = codeLines(theme, text, lang ?? "text", term.streaming === true).slice(start);
-		if (start > 0) rows.push(theme.fg("dim", `… (${start} earlier line${start === 1 ? "" : "s"})`));
-		highlighted.forEach((line, i) =>
-			rows.push(...wrapGutterRow(theme, start + i + 1, gutter, replaceTabs(line), inner)),
-		);
-		return rows;
+		if (start > 0) pushHint(theme.fg("dim", `… (${start} earlier line${start === 1 ? "" : "s"})`));
+		highlighted.forEach((line, i) => {
+			const block = wrapGutterRowBlock(theme, start + i + 1, gutter, replaceTabs(line), inner);
+			rows.push(...block.rows);
+			selection.push(...selectionRowsOf(block));
+		});
+		return { rows, selection };
 	}
 	const shown = expanded ? total : Math.min(total, PREVIEW_ROWS);
-	highlightCode(lines.slice(0, shown).join("\n"), lang, theme).forEach((line, i) =>
-		rows.push(...wrapGutterRow(theme, i + 1, gutter, replaceTabs(line), inner)),
-	);
+	highlightCode(lines.slice(0, shown).join("\n"), lang, theme).forEach((line, i) => {
+		const block = wrapGutterRowBlock(theme, i + 1, gutter, replaceTabs(line), inner);
+		rows.push(...block.rows);
+		selection.push(...selectionRowsOf(block));
+	});
 	const hidden = total - shown;
 	if (!expanded && hidden > 0)
-		rows.push(theme.fg("dim", `… ${hidden} more line${hidden === 1 ? "" : "s"} ${expandHint(theme)}`));
-	return rows;
+		pushHint(theme.fg("dim", `… ${hidden} more line${hidden === 1 ? "" : "s"} ${expandHint(theme)}`));
+	return { rows, selection };
 }
 
 function fileHead(cx: PaintContext, props: ToolProps, term: WriteTerm): string {
@@ -126,23 +137,45 @@ function paintWrite(node: UiNode, cx: PaintContext): Block {
 	const expanded = props.term?.expanded === true;
 	const failed = props.tone === "error" || props.status === "error";
 	const children = node.children();
-	const lines: string[] = [];
+	const bodyRows: string[] = [];
+	const bodySelection: SelectionRow[] = [];
+	const pushWrapped = (line: string): void => {
+		if (line === "") {
+			bodyRows.push("");
+			bodySelection.push(BLANK_LINE_ROW);
+			return;
+		}
+		const wrapped = wrapWithSelection(line, inner);
+		bodyRows.push(...wrapped.rows);
+		bodySelection.push(...wrapped.selection);
+	};
 	if (failed) {
 		const error = children.find(child => (child.props() as { role?: string }).role === "omp.tool.error");
-		lines.push(errorDetail(theme, error ? nodePlain(error) : ""));
+		pushWrapped(errorDetail(theme, error ? nodePlain(error) : ""));
 	} else {
 		const source = children.find(child => child.kind === "code");
 		const progress = children.find(child => child.kind === "text");
-		const code = source ? sourceRows(cx, source, term, expanded, inner) : [];
-		if (progress) lines.push(theme.fg("muted", replaceTabs(truncate(nodePlain(progress), LINE_MAX))), "", "");
-		lines.push(...code);
+		const code = source ? sourceBlock(cx, source, term, expanded, inner) : EMPTY_BLOCK;
+		if (progress) {
+			pushWrapped(theme.fg("muted", replaceTabs(truncate(nodePlain(progress), LINE_MAX))));
+			pushWrapped("");
+			pushWrapped("");
+		}
+		bodyRows.push(...code.rows);
+		bodySelection.push(...selectionRowsOf(code));
 		const section = children.find(child => child.kind === "section");
 		const diagnostics = section ? sectionDiagnostics(section) : undefined;
-		if (diagnostics)
-			lines.push(
-				...diagnosticsRows(theme, diagnostics, expanded, file => theme.symbols.langIcon(languageFromPath(file))),
-			);
-		while (lines.length > 0 && lines[0]!.trim() === "") lines.shift();
+		if (diagnostics) {
+			for (const line of diagnosticsRows(theme, diagnostics, expanded, file =>
+				theme.symbols.langIcon(languageFromPath(file)),
+			)) {
+				pushWrapped(line);
+			}
+		}
+		while (bodyRows.length > 0 && bodyRows[0]!.trim() === "") {
+			bodyRows.shift();
+			bodySelection.shift();
+		}
 	}
 	const bg = failed
 		? "toolErrorBg"
@@ -151,15 +184,13 @@ function paintWrite(node: UiNode, cx: PaintContext): Block {
 			: "toolSuccessBg";
 	const source = children.find(child => child.kind === "code");
 	const foot = term.call && term.streaming && source ? theme.fg("dim", "streaming") : undefined;
-	return {
-		rows: frameRows(theme, width, {
-			head: fileHead(cx, props, term),
-			sections: lines.length > 0 ? [{ lines }] : [],
-			foot,
-			border: failed ? "error" : "borderMuted",
-			bg,
-		}),
-	};
+	return frameBlock(theme, width, {
+		head: fileHead(cx, props, term),
+		sections: bodyRows.length > 0 ? [{ block: { rows: bodyRows, selection: bodySelection } }] : [],
+		foot,
+		border: failed ? "error" : "borderMuted",
+		bg,
+	});
 }
 
 defineToolLook("write", { paint: paintWrite, margin: true, animated: true });

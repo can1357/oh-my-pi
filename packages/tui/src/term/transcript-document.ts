@@ -1,6 +1,7 @@
 /** Cumulative row positions for the app-owned fullscreen transcript (separators belong to the block below). */
 import type { UiNode } from "../node";
 import { type Accessor, computed, createRoot, onCleanup, signal, untrack } from "../reactive";
+import type { SelectionRow } from "./selection";
 
 export interface TranscriptEntry {
 	readonly node: UiNode;
@@ -13,6 +14,7 @@ export interface TranscriptEntry {
 /** One immutable layout of the transcript; {@link transcriptIndex} builds them incrementally. */
 export class TranscriptDocument {
 	readonly #entries: readonly TranscriptEntry[];
+	readonly #selection?: (node: UiNode) => readonly SelectionRow[] | undefined;
 	#byNode: Map<UiNode, TranscriptEntry> | undefined;
 
 	/** `entries` in transcript order (ascending `top`) spanning `rows` rows; `lines` paints a node's rows. */
@@ -20,8 +22,15 @@ export class TranscriptDocument {
 		readonly lines: (node: UiNode) => readonly string[],
 		entries: readonly TranscriptEntry[],
 		readonly rows: number,
+		selection?: (node: UiNode) => readonly SelectionRow[] | undefined,
 	) {
 		this.#entries = entries;
+		this.#selection = selection;
+	}
+
+	/** Structured selection metadata for `node` at this document's width, or undefined when unannotated. */
+	selection(node: UiNode): readonly SelectionRow[] | undefined {
+		return this.#selection?.(node);
 	}
 
 	entry(node: UiNode): TranscriptEntry | undefined {
@@ -85,6 +94,7 @@ export function transcriptIndex(
 	main: Accessor<readonly UiNode[]>,
 	lines: (node: UiNode) => readonly string[],
 	separator: (above: UiNode, below: UiNode) => number,
+	selection?: (node: UiNode) => readonly SelectionRow[] | undefined,
 ): TranscriptIndex {
 	return createRoot(dispose => {
 		// The live layout; every `read` that changed it hands out a copy, so a painted snapshot never moves.
@@ -269,7 +279,7 @@ export function transcriptIndex(
 						}
 					}
 				}
-				return new TranscriptDocument(lines, entries.slice(), rows);
+				return new TranscriptDocument(lines, entries.slice(), rows, selection);
 			},
 			{ equals: false },
 		);

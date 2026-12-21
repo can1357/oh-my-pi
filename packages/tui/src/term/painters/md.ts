@@ -74,5 +74,10 @@ definePainter("md", (node, cx) => {
 		});
 	}
 	const stable = stream && frame.stable > 0 ? frame.stable : undefined;
-	return { rows, ...(stable !== undefined && { stable }), ...(hits && { hits }) };
+	return {
+		rows,
+		...(stable !== undefined && { stable }),
+		...(hits && { hits }),
+		...(frame.selection && { selection: frame.selection }),
+	};
 });

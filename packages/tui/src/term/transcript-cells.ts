@@ -2,7 +2,7 @@
 import { holdsImage } from "../driver/images/anchor";
 import { KITTY_PLACEHOLDER } from "../driver/images/kitty";
 import { sgrParams, SgrState, stripEscapes, tokens } from "../text/ansi";
-import { pieces, visibleWidth } from "../text/width";
+import { pieces, plainVisibleText, visibleWidth } from "../text/width";
 
 interface TranscriptCell {
 	readonly start: number;
@@ -24,7 +24,7 @@ export function isTranscriptImage(row: string): boolean {
 /** Visible text only: most search indexing and multi-line copies never need a cell map. */
 export function plainTranscriptText(row: string): string {
 	if (isTranscriptImage(row)) return "";
-	return row.includes("\x1b]66;") ? transcriptLine(row).text : stripEscapes(row);
+	return plainVisibleText(row);
 }
 
 /** Payload of an OSC 66 group; the whole group has one declared cell span. */
@@ -66,16 +66,41 @@ export function transcriptLine(row: string): TranscriptLine {
 	return { text, cells };
 }
 
-/** Style every grapheme intersecting [start,end), retaining the original control sequences and SGR state. */
-export function styleTranscriptCells(row: string, start: number, end: number, style: (text: string) => string): string {
-	if (end <= start) return row;
+/** A terminal column interval `[start, end)` on a painted transcript row. */
+export interface TranscriptColumnRange {
+	readonly start: number;
+	readonly end: number;
+}
+
+/** Style every grapheme intersecting any `[start, end)` range in `ranges`, retaining control sequences and SGR state. */
+export function styleTranscriptRanges(
+	row: string,
+	ranges: readonly TranscriptColumnRange[],
+	style: (text: string) => string,
+): string {
+	if (ranges.length === 0) return row;
 	const { cells } = transcriptLine(row);
-	const left = cells.find(cell => cell.col + cell.width > start);
-	const right = cells.findLast(cell => cell.col < end);
-	if (!left || !right || left.start >= right.end) return row;
+	if (cells.length === 0) return row;
+	const spans: { start: number; end: number }[] = [];
+	for (const range of ranges) {
+		if (range.end <= range.start) continue;
+		const left = cells.find(cell => cell.col + cell.width > range.start);
+		const right = cells.findLast(cell => cell.col < range.end);
+		if (!left || !right || left.start >= right.end) continue;
+		spans.push({ start: left.start, end: right.end });
+	}
+	if (spans.length === 0) return row;
+	spans.sort((a, b) => a.start - b.start);
+	const merged: { start: number; end: number }[] = [];
+	for (const span of spans) {
+		const prev = merged.at(-1);
+		if (prev && span.start <= prev.end) prev.end = Math.max(prev.end, span.end);
+		else merged.push({ ...span });
+	}
 	const sgr = new SgrState();
 	let out = "";
 	let offset = 0;
+	let spanIndex = 0;
 	for (const token of tokens(row)) {
 		const sized = token.escape && token.text.startsWith("\x1b]66;");
 		if (token.escape && !sized) {
@@ -85,12 +110,33 @@ export function styleTranscriptCells(row: string, start: number, end: number, st
 			continue;
 		}
 		const length = sized ? sizedPayload(token.text).length : token.text.length;
-		const from = Math.max(0, left.start - offset);
-		const to = Math.min(length, right.end - offset);
-		offset += length;
-		if (from >= to) out += token.text;
-		else if (sized) out += style(token.text) + sgr.open();
-		else out += token.text.slice(0, from) + style(token.text.slice(from, to)) + sgr.open() + token.text.slice(to);
+		const tokenStart = offset;
+		const tokenEnd = offset + length;
+		offset = tokenEnd;
+		while (spanIndex < merged.length && merged[spanIndex]!.end <= tokenStart) spanIndex++;
+		if (spanIndex >= merged.length || merged[spanIndex]!.start >= tokenEnd) {
+			out += token.text;
+			continue;
+		}
+		if (sized) {
+			out += style(token.text) + sgr.open();
+			continue;
+		}
+		let cursor = 0;
+		for (let i = spanIndex; i < merged.length && merged[i]!.start < tokenEnd; i++) {
+			const from = Math.max(cursor, merged[i]!.start - tokenStart);
+			const to = Math.min(length, merged[i]!.end - tokenStart);
+			if (from > cursor) out += token.text.slice(cursor, from);
+			if (to > from) out += style(token.text.slice(from, to)) + sgr.open();
+			cursor = to;
+		}
+		if (cursor < length) out += token.text.slice(cursor);
 	}
 	return out;
+}
+
+/** Style every grapheme intersecting [start,end), retaining the original control sequences and SGR state. */
+export function styleTranscriptCells(row: string, start: number, end: number, style: (text: string) => string): string {
+	if (end <= start) return row;
+	return styleTranscriptRanges(row, [{ start, end }], style);
 }
