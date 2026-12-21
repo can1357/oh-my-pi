@@ -760,6 +760,32 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("relay tab ownership", () => {
 		);
 	}, 60_000);
 
+	it("keeps a file in Chrome's own folder that has the name a wait gives its download, unless the wait means that folder", async () => {
+		await withRelay(async ({ fixture, open }) => {
+			const { name } = await open("download", { url: "/download" });
+			const own = path.join(fixture.downloads, "march.csv");
+			await Bun.write(own, "the user's own");
+			const dir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-relay-wanted-"));
+			tempDirs.push(dir);
+			const download = async (options: object) =>
+				(
+					await run(
+						name,
+						`const pending = tab.waitForDownload(${JSON.stringify({ timeout: 10000, ...options })}); await tab.click('#report'); return await pending;`,
+						20_000,
+					)
+				).returnValue as BrowserDownload;
+
+			expect((await download({ dir, filename: "march.csv" })).path).toBe(path.join(dir, "march.csv"));
+			expect(await Bun.file(path.join(dir, "march.csv")).text()).toBe("a,b\n1,2\n");
+			expect(await Bun.file(own).text()).toBe("the user's own");
+
+			expect((await download({ filename: "march.csv" })).path).toBe(own);
+			expect(await Bun.file(own).text()).toBe("a,b\n1,2\n");
+			expect(await fs.readdir(fixture.downloads)).toEqual(["march.csv"]);
+		});
+	}, 60_000);
+
 	it("reports a relay tab's downloads at the path Chrome saved them to, each its own file even when a later one finishes first", async () => {
 		await withRelay(async ({ fixture, open }) => {
 			const { name } = await open("download", { url: "/download" });

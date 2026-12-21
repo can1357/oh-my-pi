@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- `tab.waitForDownload({ dir, filename })` no longer replaces, then removes, your own file called `filename` in Chrome's download folder.
+
 ## [19.8.13] - 2026-12-24
 
 ### Fixed

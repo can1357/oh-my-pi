@@ -3994,6 +3994,7 @@ export class WorkerCore {
 						signal: sig,
 					});
 					downloads.record(download, false);
+					downloads.explain(download, opts);
 					return download;
 				});
 			},

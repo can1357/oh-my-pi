@@ -91,7 +91,7 @@ selectors: CSS, or aria/… text/… xpath/… pierce/… label/… placeholder/
 - Browser popups (macOS visible/relay): `chromeDialogs()` lists OS popups outside the page; `answerChromeDialog(id, button)` clicks a button (case-insensitive) or `"Escape"` to dismiss.
 - `waitForDownload` blocks the tab until a download ends → MUST start it and the triggering click in ONE `tab.run`:
   `const dl = tab.waitForDownload(); await tab.click(selector); return await dl;`.
-  Check `state === "complete"` before reading `path`. `dir` (cwd-relative) and `filename` move/name the file locally.
+  Check `state === "complete"` before reading `path`. `dir` (cwd-relative) and `filename` move/name the file locally. Only a given `filename` replaces a file; a taken page name becomes the next free one (`report (1).pdf`).
 - `downloads()` lists all tab downloads (including `interrupted`/`blocked` and `fetchFile` saves). PDF viewer / attachment links auto-save as downloads (leave via `back()`/`goto()`). `browser.allowDownloads(origin)` pre-allows multi-file downloads in relay.
 - `fetchFile(url)`: downloads same-site/CORS URLs using page cookies (Chromium only).
 
