@@ -76,6 +76,8 @@ test("writes a plugin setting", async () => {
 				XDG_DATA_HOME: undefined,
 				PI_CONFIG_DIR: undefined,
 				PI_CODING_AGENT_DIR: undefined,
+				OMP_PROFILE: undefined,
+				PI_PROFILE: undefined,
 				PI_TEST_RUNTIME: undefined,
 				...runnerEnv,
 			})
