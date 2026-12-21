@@ -2294,6 +2294,86 @@ func (v *ContextUsage) decodeFrom(raw map[string]json.RawMessage) error {
 	return nil
 }
 
+type ContextCategoryId string
+
+const (
+	ContextCategoryIdSystemPrompt     ContextCategoryId = "systemPrompt"
+	ContextCategoryIdSystemTools      ContextCategoryId = "systemTools"
+	ContextCategoryIdSystemContext    ContextCategoryId = "systemContext"
+	ContextCategoryIdInstructionFiles ContextCategoryId = "instructionFiles"
+	ContextCategoryIdSkills           ContextCategoryId = "skills"
+	ContextCategoryIdMessages         ContextCategoryId = "messages"
+)
+
+func (v *ContextCategoryId) UnmarshalJSON(data []byte) error {
+	s, err := decodeString(data, "ContextCategoryId")
+	if err != nil {
+		return err
+	}
+	switch value := ContextCategoryId(s); value {
+	case ContextCategoryIdSystemPrompt, ContextCategoryIdSystemTools, ContextCategoryIdSystemContext, ContextCategoryIdInstructionFiles, ContextCategoryIdSkills, ContextCategoryIdMessages:
+		*v = value
+		return nil
+	}
+	return unknownValue("ContextCategoryId", s)
+}
+
+type ContextCategory struct {
+	ID     ContextCategoryId `json:"id"`
+	Label  string            `json:"label"`
+	Tokens int64             `json:"tokens"`
+}
+
+func (v *ContextCategory) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "ContextCategory", v.decodeFrom)
+}
+
+func (v *ContextCategory) decodeFrom(raw map[string]json.RawMessage) error {
+	var out ContextCategory
+	d := fieldDecoder{raw: raw, owner: "ContextCategory"}
+	d.required("id", &out.ID)
+	d.required("label", &out.Label)
+	d.required("tokens", &out.Tokens)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
+// Estimated context usage by category; the same numbers as `/context`.
+type ContextBreakdown struct {
+	ContextWindow int64             `json:"contextWindow"`
+	Categories    []ContextCategory `json:"categories"`
+	UsedTokens    int64             `json:"usedTokens"`
+	// Tokens held back above the auto-compaction threshold.
+	AutoCompactBufferTokens int64 `json:"autoCompactBufferTokens"`
+	// `contextWindow - usedTokens - autoCompactBufferTokens`, floored at 0.
+	FreeTokens int64 `json:"freeTokens"`
+	// Where auto-compaction fires; absent when compaction is off.
+	ThresholdTokens *int64 `json:"thresholdTokens,omitempty"`
+}
+
+func (v *ContextBreakdown) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "ContextBreakdown", v.decodeFrom)
+}
+
+func (v *ContextBreakdown) decodeFrom(raw map[string]json.RawMessage) error {
+	var out ContextBreakdown
+	d := fieldDecoder{raw: raw, owner: "ContextBreakdown"}
+	d.required("contextWindow", &out.ContextWindow)
+	d.required("categories", &out.Categories)
+	d.required("usedTokens", &out.UsedTokens)
+	d.required("autoCompactBufferTokens", &out.AutoCompactBufferTokens)
+	d.required("freeTokens", &out.FreeTokens)
+	d.optional("thresholdTokens", &out.ThresholdTokens)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
 // Displayable queue-chip text for pending user-authored messages; accepted verbatim by `remove_queued_message`. Input the agent already took leads its list until the transcript records it.
 type QueuedMessagesState struct {
 	Steering []string `json:"steering"`
@@ -2878,9 +2958,10 @@ type SessionState struct {
 	QueuedMessages QueuedMessagesState `json:"queuedMessages"`
 	TodoPhases     []TodoPhase         `json:"todoPhases"`
 	// System prompt sections, for session dumps.
-	SystemPrompt []string         `json:"systemPrompt"`
-	DumpTools    []ToolDescriptor `json:"dumpTools"`
-	ContextUsage *ContextUsage    `json:"contextUsage,omitempty"`
+	SystemPrompt     []string          `json:"systemPrompt"`
+	DumpTools        []ToolDescriptor  `json:"dumpTools"`
+	ContextUsage     *ContextUsage     `json:"contextUsage,omitempty"`
+	ContextBreakdown *ContextBreakdown `json:"contextBreakdown,omitempty"`
 	// Current goal mode; null when the session has no goal.
 	Goal *GoalModeState `json:"goal"`
 	// Loop mode; null when off. `/loop` switches it.
@@ -2932,6 +3013,7 @@ func (v *SessionState) decodeFrom(raw map[string]json.RawMessage) error {
 	d.defaulted("systemPrompt", &out.SystemPrompt, `[]`)
 	d.defaulted("dumpTools", &out.DumpTools, `[]`)
 	d.optional("contextUsage", &out.ContextUsage)
+	d.optional("contextBreakdown", &out.ContextBreakdown)
 	d.defaulted("goal", &out.Goal, `null`)
 	d.defaulted("loop", &out.Loop, `null`)
 	if d.err != nil {

@@ -2522,6 +2522,73 @@
 				"percent"
 			]
 		},
+		"ContextCategoryId": {
+			"enum": [
+				"systemPrompt",
+				"systemTools",
+				"systemContext",
+				"instructionFiles",
+				"skills",
+				"messages"
+			],
+			"type": "string"
+		},
+		"ContextCategory": {
+			"type": "object",
+			"properties": {
+				"id": {
+					"$ref": "#/$defs/ContextCategoryId"
+				},
+				"label": {
+					"type": "string"
+				},
+				"tokens": {
+					"type": "integer"
+				}
+			},
+			"required": [
+				"id",
+				"label",
+				"tokens"
+			]
+		},
+		"ContextBreakdown": {
+			"type": "object",
+			"properties": {
+				"contextWindow": {
+					"type": "integer"
+				},
+				"categories": {
+					"type": "array",
+					"items": {
+						"$ref": "#/$defs/ContextCategory"
+					}
+				},
+				"usedTokens": {
+					"type": "integer"
+				},
+				"autoCompactBufferTokens": {
+					"type": "integer",
+					"description": "Tokens held back above the auto-compaction threshold."
+				},
+				"freeTokens": {
+					"type": "integer",
+					"description": "`contextWindow - usedTokens - autoCompactBufferTokens`, floored at 0."
+				},
+				"thresholdTokens": {
+					"type": "integer",
+					"description": "Where auto-compaction fires; absent when compaction is off."
+				}
+			},
+			"required": [
+				"contextWindow",
+				"categories",
+				"usedTokens",
+				"autoCompactBufferTokens",
+				"freeTokens"
+			],
+			"description": "Estimated context usage by category; the same numbers as `/context`."
+		},
 		"QueuedMessagesState": {
 			"type": "object",
 			"properties": {
@@ -3048,6 +3115,9 @@
 				},
 				"contextUsage": {
 					"$ref": "#/$defs/ContextUsage"
+				},
+				"contextBreakdown": {
+					"$ref": "#/$defs/ContextBreakdown"
 				},
 				"goal": {
 					"anyOf": [

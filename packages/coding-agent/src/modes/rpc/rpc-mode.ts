@@ -119,6 +119,7 @@ import {
 	watchAndReportPromptResult,
 } from "./rpc-prompt-results";
 import { RpcSessionEventForwarder } from "./rpc-session-events";
+import { getRpcContextBreakdown } from "../../session/context-usage-runtime";
 import { RpcSessionSettleWatcher, watchedScheduledTurnProbe } from "./rpc-session-settle";
 import {
 	RpcSubagentRegistry,
@@ -2897,6 +2898,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 						examples: tool.examples,
 					})),
 					contextUsage: session.getContextUsage(),
+					contextBreakdown: getRpcContextBreakdown(session),
 					goal: session.getGoalModeState() ?? null,
 					loop: loopController.state,
 				};

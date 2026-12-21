@@ -38,6 +38,19 @@ export const stateDefs = {
 	},
 	TodoPhase: { name: "string", tasks: "TodoItem[]" },
 	ContextUsage: { tokens: "number.integer", contextWindow: "number.integer", percent: "number" },
+	ContextCategoryId: "'systemPrompt' | 'systemTools' | 'systemContext' | 'instructionFiles' | 'skills' | 'messages'",
+	ContextCategory: { id: "ContextCategoryId", label: "string", tokens: "number.integer" },
+	ContextBreakdown: doc(
+		{
+			contextWindow: "number.integer",
+			categories: "ContextCategory[]",
+			usedTokens: "number.integer",
+			autoCompactBufferTokens: doc("number.integer", "Tokens held back above the auto-compaction threshold."),
+			freeTokens: doc("number.integer", "`contextWindow - usedTokens - autoCompactBufferTokens`, floored at 0."),
+			"thresholdTokens?": doc("number.integer", "Where auto-compaction fires; absent when compaction is off."),
+		},
+		"Estimated context usage by category; the same numbers as `/context`.",
+	),
 	QueuedMessagesState: doc(
 		{
 			steering: "string[]",
@@ -220,6 +233,7 @@ export const stateDefs = {
 		systemPrompt: absentAs(doc("string[]", "System prompt sections, for session dumps."), []),
 		dumpTools: absentAs("ToolDescriptor[]", []),
 		"contextUsage?": "ContextUsage",
+		"contextBreakdown?": "ContextBreakdown",
 		goal: absentAs(doc("GoalModeState | null", "Current goal mode; null when the session has no goal."), null),
 		loop: absentAs(doc("LoopState | null", "Loop mode; null when off. `/loop` switches it."), null),
 	},
