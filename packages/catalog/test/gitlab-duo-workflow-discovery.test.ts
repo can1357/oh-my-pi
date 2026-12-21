@@ -145,14 +145,16 @@ describe("GitLab Duo Workflow discovery", () => {
 	it.each([null, empty])(
 		"runtime overrides skip validation, but catalog discovery rejects unavailable models (%p)",
 		async models => {
-			const { options, paths } = host({ models: { root: models } });
-			const args = { ...options, namespaceId: "root" };
-			expect(await discoverGitLabDuoWorkflowRuntimeNamespace(args)).toEqual({
-				rootNamespaceId: "root",
-				source: "override",
+			await withGitProject(async cwd => {
+				const { options, paths } = host({ cwd, models: { root: models } });
+				const args = { ...options, namespaceId: "root" };
+				expect(await discoverGitLabDuoWorkflowRuntimeNamespace(args)).toEqual({
+					rootNamespaceId: "root",
+					source: "override",
+				});
+				expect(paths).toEqual([]);
+				await expect(fetchGitLabDuoWorkflowModels(args)).rejects.toThrow("available models");
 			});
-			expect(paths).toEqual([]);
-			await expect(fetchGitLabDuoWorkflowModels(args)).rejects.toThrow("available models");
 		},
 	);
 
