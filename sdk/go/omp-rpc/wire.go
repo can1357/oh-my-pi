@@ -5855,6 +5855,34 @@ func (v DictationTranscriptEvent) MarshalJSON() ([]byte, error) {
 	return encodeObject(plain(v), `"type":"dictation_transcript"`, nil)
 }
 
+// Microphone RMS in [0, 1] while recording, at most every 100 ms; never sent after recording ends.
+type DictationLevelsEvent struct {
+	CaptureID string  `json:"captureId"`
+	Level     float64 `json:"level"`
+}
+
+func (v *DictationLevelsEvent) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "DictationLevelsEvent", v.decodeFrom)
+}
+
+func (v *DictationLevelsEvent) decodeFrom(raw map[string]json.RawMessage) error {
+	var out DictationLevelsEvent
+	d := fieldDecoder{raw: raw, owner: "DictationLevelsEvent"}
+	d.constant("type", "dictation_levels")
+	d.required("captureId", &out.CaptureID)
+	d.required("level", &out.Level)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
+func (v DictationLevelsEvent) MarshalJSON() ([]byte, error) {
+	type plain DictationLevelsEvent
+	return encodeObject(plain(v), `"type":"dictation_levels"`, nil)
+}
+
 // Exactly one terminal frame per capture; text is the accumulated result.
 type DictationEndEvent struct {
 	CaptureID string  `json:"captureId"`
@@ -7366,6 +7394,7 @@ func (LiveTranscriptEvent) isRpcNotification()          {}
 func (LiveEndEvent) isRpcNotification()                 {}
 func (DictationStateEvent) isRpcNotification()          {}
 func (DictationTranscriptEvent) isRpcNotification()     {}
+func (DictationLevelsEvent) isRpcNotification()         {}
 func (DictationEndEvent) isRpcNotification()            {}
 func (BtwDeltaEvent) isRpcNotification()                {}
 func (BtwRecordEvent) isRpcNotification()               {}
@@ -7452,6 +7481,8 @@ func (v *RpcNotification) UnmarshalJSON(data []byte) error {
 		value, err = decodeVariant[DictationStateEvent](raw)
 	case "dictation_transcript":
 		value, err = decodeVariant[DictationTranscriptEvent](raw)
+	case "dictation_levels":
+		value, err = decodeVariant[DictationLevelsEvent](raw)
 	case "dictation_end":
 		value, err = decodeVariant[DictationEndEvent](raw)
 	case "btw_delta":
@@ -7577,6 +7608,7 @@ func (LiveTranscriptEvent) isRpcServerFrame()          {}
 func (LiveEndEvent) isRpcServerFrame()                 {}
 func (DictationStateEvent) isRpcServerFrame()          {}
 func (DictationTranscriptEvent) isRpcServerFrame()     {}
+func (DictationLevelsEvent) isRpcServerFrame()         {}
 func (DictationEndEvent) isRpcServerFrame()            {}
 func (BtwDeltaEvent) isRpcServerFrame()                {}
 func (BtwRecordEvent) isRpcServerFrame()               {}
@@ -7673,6 +7705,8 @@ func (v *RpcServerFrame) UnmarshalJSON(data []byte) error {
 		value, err = decodeVariant[DictationStateEvent](raw)
 	case "dictation_transcript":
 		value, err = decodeVariant[DictationTranscriptEvent](raw)
+	case "dictation_levels":
+		value, err = decodeVariant[DictationLevelsEvent](raw)
 	case "dictation_end":
 		value, err = decodeVariant[DictationEndEvent](raw)
 	case "btw_delta":
