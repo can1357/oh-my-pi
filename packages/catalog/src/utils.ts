@@ -35,6 +35,19 @@ export function toBoolean(value: unknown): boolean | undefined {
 	return typeof value === "boolean" ? value : undefined;
 }
 
+/**
+ * A listed input-modality array as a model's input types: text, with image when listed.
+ * `audio` is read only where the caller asks for it: an endpoint's own description of a
+ * row (`withEndpointDescription`), which a configured `input` can still override.
+ */
+export function toInputCapabilities(value: unknown, options?: { audio?: boolean }): ("text" | "image" | "audio")[] {
+	const input: ("text" | "image" | "audio")[] = ["text"];
+	if (!Array.isArray(value)) return input;
+	if (value.includes("image")) input.push("image");
+	if (options?.audio && value.includes("audio")) input.push("audio");
+	return input;
+}
+
 const UTC_INSTANT = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{3})?Z$/;
 
 /**

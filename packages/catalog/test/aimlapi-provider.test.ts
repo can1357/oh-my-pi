@@ -30,6 +30,29 @@ describe("AIML API built-in provider", () => {
 	});
 
 	test.each([
+		{ listing: "listed under the same prefix", siblingListed: true },
+		{ listing: "not listed", siblingListed: false },
+	])(
+		"offers a listing under its own prefix as its own row, its effort variant $listing",
+		async ({ siblingListed }) => {
+			// A listing is its own row, named and sent by the listed id. It borrows nothing from the
+			// bundled row of its bare id, whose effort routes name the bare `-thinking` variant: the row
+			// carries no route, and a variant listed under the prefix is a row of its own.
+			const listed = "aimlapi/baidu/ernie-4-5-21b-a3b";
+			const variant = `${listed}-thinking`;
+			const { fetch } = listFetch(siblingListed ? [{ id: listed }, { id: variant }] : [{ id: listed }]);
+			const testKey = "aiml-test-key";
+			const options = aimlApiModelManagerOptions({ apiKey: testKey, baseUrl: "https://gw.example/v1", fetch });
+			const models = (await options.fetchDynamicModels?.()) ?? [];
+			const model = models.find(row => row.id === listed);
+
+			expect(models.map(row => row.id).sort()).toEqual(siblingListed ? [listed, variant] : [listed]);
+			expect(model && (model.requestModelId ?? model.id)).toBe(listed);
+			expect(model?.thinking?.effortRouting).toBeUndefined();
+		},
+	);
+
+	test.each([
 		["alibaba/qwen-image", false],
 		["gpt-4o-mini-tts", false],
 		["google/veo-3.1-first-last-image-to-video", false],

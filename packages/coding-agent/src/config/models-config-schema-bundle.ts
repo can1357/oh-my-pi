@@ -44,6 +44,23 @@ export function reasoningDisableModes(): readonly OpenAIReasoningDisableMode[] {
 	return axisValues<OpenAIReasoningDisableMode>("reasoning-disable-mode");
 }
 
+/**
+ * `value` with its `baseUrl` trimmed, and without the field when nothing is left. Space around a
+ * URL means nothing; a trailing one reached every request as `%20` before the appended path. A
+ * blank value means unset at every level: a model takes its provider's base URL, and a provider
+ * that must name one fails that requirement as if the field were omitted. A value that is not a
+ * string (`null` from a JavaScript extension or JSON) is unset too. models.yml applies this while it
+ * parses; a runtime registration applies it to its config, its models and its extension's rows.
+ */
+export function withTrimmedBaseUrl<T extends { baseUrl?: string }>(value: T): T {
+	const raw: unknown = value.baseUrl;
+	if (raw === undefined) return value;
+	const baseUrl = typeof raw === "string" ? raw.trim() : "";
+	if (baseUrl) return baseUrl === raw ? value : { ...value, baseUrl };
+	const { baseUrl: _blank, ...rest } = value;
+	return rest as T;
+}
+
 function validateMaxContextWindow(
 	value: { maxContextWindow?: number; contextWindow?: number },
 	ctx: NarrowContext,
@@ -310,33 +327,32 @@ export const getModelsConfigSchemaBundle = once(() => {
 		"contextPromotionTarget?": "string",
 		"compactionModel?": "string",
 		"remoteCompaction?": RemoteCompactionSchema,
-	}).narrow((value, ctx) => {
-		// Enforce id non-empty
-		if (typeof value.id === "string" && value.id.length === 0) {
-			return ctx.mustBe("id a non-empty string");
-		}
-		if (value.name !== undefined && typeof value.name === "string" && value.name.length === 0) {
-			return ctx.mustBe("name a non-empty string");
-		}
-		if (value.baseUrl !== undefined && typeof value.baseUrl === "string" && value.baseUrl.length === 0) {
-			return ctx.mustBe("baseUrl a non-empty string");
-		}
-		if (
-			value.contextPromotionTarget !== undefined &&
-			typeof value.contextPromotionTarget === "string" &&
-			value.contextPromotionTarget.length === 0
-		) {
-			return ctx.mustBe("contextPromotionTarget a non-empty string");
-		}
-		if (
-			value.compactionModel !== undefined &&
-			typeof value.compactionModel === "string" &&
-			value.compactionModel.length === 0
-		) {
-			return ctx.mustBe("compactionModel a non-empty string");
-		}
-		return validateImageCountBudget(value, ctx) && validateMaxContextWindow(value, ctx);
-	});
+	})
+		.narrow((value, ctx) => {
+			// Enforce id non-empty
+			if (typeof value.id === "string" && value.id.length === 0) {
+				return ctx.mustBe("id a non-empty string");
+			}
+			if (value.name !== undefined && typeof value.name === "string" && value.name.length === 0) {
+				return ctx.mustBe("name a non-empty string");
+			}
+			if (
+				value.contextPromotionTarget !== undefined &&
+				typeof value.contextPromotionTarget === "string" &&
+				value.contextPromotionTarget.length === 0
+			) {
+				return ctx.mustBe("contextPromotionTarget a non-empty string");
+			}
+			if (
+				value.compactionModel !== undefined &&
+				typeof value.compactionModel === "string" &&
+				value.compactionModel.length === 0
+			) {
+				return ctx.mustBe("compactionModel a non-empty string");
+			}
+			return validateImageCountBudget(value, ctx) && validateMaxContextWindow(value, ctx);
+		})
+		.pipe(withTrimmedBaseUrl);
 
 	const ModelOverrideSchema = type({
 		"name?": "string",
@@ -484,15 +500,21 @@ export const getModelsConfigSchemaBundle = once(() => {
 		 * comes from the gateway's `GET /v1/pi/models`.
 		 */
 		"transport?": '"pi-native"',
-	}).narrow((value, ctx) => {
-		if (value.baseUrl !== undefined && typeof value.baseUrl === "string" && value.baseUrl.length === 0) {
-			return ctx.mustBe("baseUrl a non-empty string");
-		}
-		if (value.apiKey !== undefined && typeof value.apiKey === "string" && value.apiKey.length === 0) {
-			return ctx.mustBe("apiKey a non-empty string");
-		}
-		return true;
-	});
+		/**
+		 * The `baseUrl` is a LiteLLM model gateway (`"litellm"`), for the built-in
+		 * `anthropic`, `openai` and `google` providers only. The provider then offers
+		 * the chat models that gateway lists for it, by each entry's own `mode`, and
+		 * asks for that list with the configured `apiKey`.
+		 */
+		"gateway?": '"litellm"',
+	})
+		.narrow((value, ctx) => {
+			if (value.apiKey !== undefined && typeof value.apiKey === "string" && value.apiKey.length === 0) {
+				return ctx.mustBe("apiKey a non-empty string");
+			}
+			return true;
+		})
+		.pipe(withTrimmedBaseUrl);
 
 	const ModelsConfigSchema = type({
 		"providers?": { "[string]": ProviderConfigSchema },

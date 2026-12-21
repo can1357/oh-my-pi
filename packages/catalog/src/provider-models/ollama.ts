@@ -2,7 +2,10 @@ import { fetchWithRetry } from "@oh-my-pi/pi-utils";
 import type { ModelManagerOptions } from "../model-manager";
 import type { FetchImpl, ModelSpec } from "../types";
 import { discoveryFetch } from "../utils";
+import { ListingRoster, listingName } from "../discovery/own-prefix";
+import { lentReferenceThinking } from "../identity/reference";
 import { createBundledReferenceMap, createReferenceResolver } from "./bundled-references";
+import { listRequestCredentials } from "./list-credentials";
 
 export interface OllamaCloudModelManagerConfig {
 	apiKey?: string;
@@ -67,7 +70,7 @@ export function normalizeOllamaCloudBaseUrl(baseUrl?: string): string {
 function createCloudHeaders(apiKey: string): Record<string, string> {
 	return {
 		Accept: "application/json",
-		Authorization: `Bearer ${apiKey}`,
+		...listRequestCredentials("bearer", apiKey).headers,
 	};
 }
 
@@ -135,20 +138,29 @@ export function ollamaCloudModelManagerOptions(
 			}
 			const payload = (await response.json()) as { models?: OllamaTagEntry[] };
 			const entries = payload.models ?? [];
-			const models = await Promise.all(
+			// `/api/show` takes the id the endpoint listed, which also names the row.
+			const listings = await Promise.all(
 				entries.map(async entry => {
-					const id = entry.model ?? entry.name;
-					if (!id) {
+					const listedId = entry.model ?? entry.name;
+					if (!listedId) {
 						return undefined;
 					}
-					const reference = resolveReference(id);
-					const providerReference = getProviderReferences().get(id);
 					let metadata: OllamaShowResponse | undefined;
 					try {
-						metadata = await fetchShowMetadata(baseUrl, apiKey, id, config?.fetch);
+						metadata = await fetchShowMetadata(baseUrl, apiKey, listedId, config?.fetch);
 					} catch {
 						metadata = undefined;
 					}
+					return { entry, listedId, metadata };
+				}),
+			);
+			const roster = new ListingRoster<"ollama-chat">("ollama-cloud", "last", false, baseUrl);
+			for (const listing of listings) {
+				if (!listing) continue;
+				const { entry, metadata } = listing;
+				roster.add(listing.listedId, id => {
+					const reference = resolveReference(id);
+					const providerReference = getProviderReferences().get(id);
 					const capabilities = metadata?.capabilities;
 					const discoveredContextWindow = getContextWindow(metadata?.model_info);
 					// `/api/show` reports the context length but never a per-model output
@@ -165,14 +177,17 @@ export function ollamaCloudModelManagerOptions(
 					// over the KDL, so a fabricated `minimal..high` ladder overrode the
 					// DeepSeek V4 `low/high/max` contract and silently clamped `max`
 					// down to `high` (#8334 regression). Models whose ladder the rules
-					// do not know still fall back to the generic four-tier default.
-					const thinking = capabilities ? undefined : reference?.thinking;
+					// do not know still fall back to the generic four-tier default. A
+					// reference from another host lends its ladder, not its routed effort ids.
+					const thinking = capabilities ? undefined : lentReferenceThinking(reference, "ollama-cloud");
 					const input = capabilities
 						? capabilities.includes("vision")
 							? (["text", "image"] as Array<"text" | "image">)
 							: (["text"] as Array<"text">)
 						: ((reference?.input as Array<"text" | "image"> | undefined) ?? (["text"] as Array<"text">));
-					const resolvedName = entry.name && entry.name !== id ? entry.name : (reference?.name ?? id);
+					const listedName = listingName(entry.name);
+					const resolvedName =
+						listedName !== undefined && listedName !== id ? listedName : (reference?.name ?? id);
 					return {
 						id,
 						name: resolvedName,
@@ -186,16 +201,14 @@ export function ollamaCloudModelManagerOptions(
 						contextWindow,
 						maxTokens: isOllamaCloudOutputCapped(id)
 							? Math.min(contextWindow, OLLAMA_CLOUD_MAX_OUTPUT_TOKENS)
-							: discoveredContextWindow !== null && discoveredContextWindow !== undefined
+							: discoveredContextWindow !== undefined
 								? (providerReference?.maxTokens ?? Math.min(contextWindow, 8192))
 								: Math.min(contextWindow, 8192),
 						omitMaxOutputTokens: true,
 					};
-				}),
-			);
-			return models
-				.filter((model): model is NonNullable<(typeof models)[number]> => model !== undefined)
-				.sort((left, right) => left.id.localeCompare(right.id));
+				});
+			}
+			return roster.rows().sort((left, right) => left.id.localeCompare(right.id));
 		},
 	};
 }

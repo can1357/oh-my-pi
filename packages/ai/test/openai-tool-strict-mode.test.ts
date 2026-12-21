@@ -144,7 +144,15 @@ describe("OpenAI tool strict mode", () => {
 			[looseYieldTool],
 			[false],
 		],
-		["responses on provider-id-only Azure", responsesModel("codex-mini", "azure", "", true), undefined, [true]],
+		// A blank root is refused before the payload is built, so the row gives the model the root its
+		// registry resolves at runtime. Compat is still resolved from the provider id alone, and the root
+		// names no Azure host.
+		[
+			"responses on provider-id-only Azure",
+			{ ...responsesModel("codex-mini", "azure", "", true), baseUrl: "https://endpoint.example.com/v1" },
+			undefined,
+			[true],
+		],
 	])("sends the right strict flags for %s", async (_name, model, tools, expected) => {
 		expect(strictFlags(model.api as Api, await payloadFor(model, tools))).toEqual(expected);
 	});

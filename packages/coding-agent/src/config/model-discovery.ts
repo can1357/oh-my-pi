@@ -11,13 +11,27 @@ import { getAppleFoundationModelsAvailability } from "@oh-my-pi/pi-ai/providers/
 import type { Api, FetchImpl, Model, RemoteCompactionConfig } from "@oh-my-pi/pi-ai/types";
 import { buildDiscoveredModel, buildModel } from "@oh-my-pi/pi-catalog/build";
 import { AmbiguousIdentityError } from "@oh-my-pi/pi-catalog/compat/taxonomy";
+import { fetchGeminiModels } from "@oh-my-pi/pi-catalog/discovery/gemini";
 import {
 	getBundledModelReferenceIndex,
 	inheritReferenceThinking,
 	resolveModelReference,
 	stripBracketedModelIdAffixes,
 } from "@oh-my-pi/pi-catalog/identity";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import {
+	extractAdvertisedReasoning,
+	withAdvertisedEfforts,
+	withEndpointDescription,
+} from "@oh-my-pi/pi-catalog/provider-models/advertised-reasoning";
+import {
+	type AdvertisedOutputKind,
+	advertisedOutputKind,
+	collectModalities,
+} from "@oh-my-pi/pi-catalog/provider-models/advertised-task";
+import {
+	anthropicNextPageQuery,
+	buildAnthropicDiscoveryHeaders,
 	fetchLiteLLMRichModels,
 	fetchLmStudioNativeModelMetadata,
 	fetchOpenRouterChatModels,
@@ -28,18 +42,15 @@ import {
 	perTokenPricingCost,
 	resolveLiteLLMApi,
 } from "@oh-my-pi/pi-catalog/provider-models/openai-compat";
-import {
-	type AdvertisedReasoning,
-	withAdvertisedEfforts,
-} from "@oh-my-pi/pi-catalog/provider-models/advertised-reasoning";
+import { listRequestCredentials, withCredentialHeaders } from "@oh-my-pi/pi-catalog/provider-models/list-credentials";
 import {
 	type KindApiKind,
 	type ModelKind,
 	type ModelSpec,
+	modelKind,
 	type OpenAICompat,
 	runnerApiKind,
 } from "@oh-my-pi/pi-catalog/types";
-import { Effort, STANDARD_EFFORTS, type StandardEffort } from "@oh-my-pi/pi-catalog/effort";
 import { parseServiceTierIds } from "@oh-my-pi/pi-catalog/utils";
 import { isRecord, logger } from "@oh-my-pi/pi-utils";
 import type { ProviderDiscovery } from "./models-config-schema";
@@ -62,11 +73,14 @@ export const DISCOVERY_DEFAULT_MAX_TOKENS = OPENAI_COMPAT_DISCOVERY_DEFAULT_MAX_
  * so callers can classify auth rejections (401/403) without parsing messages.
  * The message format is load-bearing: the model hub matches
  * `HTTP <status> from <url>` for its 404 baseUrl hint, and auth-retry
- * classification matches on the same text.
+ * classification matches on the same text. The URL it reports carries no
+ * credential, since every list request carries its key in a header, so the
+ * message is safe to log and show.
  */
 export class DiscoveryHttpError extends Error {
 	readonly status: number;
 
+	/** @param url the URL of the refused request, which carries no credential */
 	constructor(status: number, url: string) {
 		super(`HTTP ${status} from ${url}`);
 		this.name = "DiscoveryHttpError";
@@ -219,7 +233,24 @@ export interface DiscoveryProviderConfig {
 	 * and current (9931) default ports are discovered.
 	 */
 	fallbackBaseUrls?: string[];
+	/**
+	 * Set for a models.yml entry that names this vendor protocol and a base URL
+	 * but declares neither `models` nor `discovery`: it lists from that
+	 * protocol's own model list API, as the protocol's built-in provider does
+	 * (Anthropic's key headers, Gemini's native list), and the endpoint's
+	 * description of each row outranks the catalog's (`withEndpointDescription`).
+	 */
+	vendorProtocol?: VendorListProtocol;
 }
+
+/** Vendor protocols whose own model list API a models.yml entry without a list is discovered through. */
+export const VENDOR_LIST_PROTOCOLS = [
+	"anthropic-messages",
+	"openai-responses",
+	"openai-completions",
+	"google-generative-ai",
+] as const satisfies readonly Api[];
+export type VendorListProtocol = (typeof VENDOR_LIST_PROTOCOLS)[number];
 
 /** Registry-provided capabilities the protocol probes need; never the registry itself. */
 export interface DiscoveryContext {
@@ -239,7 +270,8 @@ export interface DiscoveryContext {
 
 /**
  * Run a discovery `attempt` with `baseHeaders` plus `apiKey` as a bearer (re-resolved by the shared auth-retry policy
- * on auth failures), or with `baseHeaders` alone when the provider has no key.
+ * on auth failures), or with `baseHeaders` alone when the provider has no key. The bearer replaces a configured
+ * header of the same name, whatever its case.
  */
 async function withBearerKey<T>(
 	apiKey: ApiKey | undefined,
@@ -247,7 +279,9 @@ async function withBearerKey<T>(
 	attempt: (headers: Record<string, string>) => Promise<T>,
 ): Promise<T> {
 	return apiKey
-		? await withAuth(apiKey, key => attempt({ ...baseHeaders, Authorization: `Bearer ${key}` }))
+		? await withAuth(apiKey, key =>
+				attempt(withCredentialHeaders(baseHeaders, listRequestCredentials("bearer", key).headers)),
+			)
 		: await attempt(baseHeaders);
 }
 
@@ -293,11 +327,41 @@ async function fetchLocalDiscoveryJson(
 	}
 }
 
-function requireLocalRoster(payload: unknown, key: "data" | "models", url: string): unknown[] {
+function requireModelList(payload: unknown, key: "data" | "models", url: string): unknown[] {
 	if (!isRecord(payload) || !Array.isArray(payload[key])) {
 		throw new Error(`Invalid model list from ${url}: expected a ${key} array`);
 	}
 	return payload[key];
+}
+
+/**
+ * The whole of a paged Anthropic `/v1/models` list whose first page is `first`:
+ * a vendor-protocol entry's list is its roster, so every page is read, all
+ * within the caller's one deadline (`signal`), as the built-in fetcher reads them.
+ * A page without a model list, or one that says more follow but names no next
+ * page, fails the whole list: the pages read so far are not the roster.
+ */
+async function readAnthropicListPages(
+	ctx: DiscoveryContext,
+	modelsUrl: string,
+	headers: Record<string, string>,
+	signal: AbortSignal,
+	first: unknown,
+): Promise<unknown> {
+	let next = anthropicNextPageQuery(first);
+	if (next === undefined) return first;
+	const rows = [...requireModelList(first, "data", modelsUrl)];
+	const read = new Set<string>();
+	while (next !== undefined) {
+		if (next === null) throw new Error(`${modelsUrl} said more models follow but named no next page`);
+		const pageUrl = `${modelsUrl}?${new URLSearchParams(next)}`;
+		if (read.has(pageUrl)) throw new Error(`${modelsUrl} repeated a page`);
+		read.add(pageUrl);
+		const page = await fetchDiscoveryJson(ctx, pageUrl, headers, signal);
+		rows.push(...requireModelList(page, "data", pageUrl));
+		next = anthropicNextPageQuery(page);
+	}
+	return { data: rows };
 }
 
 type OllamaDiscoveredModelMetadata = {
@@ -597,7 +661,9 @@ export function discoverModelsByProviderType(
 			return discoverLlamaCppModels(providerConfig, ctx);
 		case "lm-studio":
 		case "openai-models-list":
-			return discoverOpenAIModelsList(providerConfig, ctx);
+			return providerConfig.vendorProtocol === "google-generative-ai"
+				? discoverGeminiModelsList(providerConfig, ctx)
+				: discoverOpenAIModelsList(providerConfig, ctx);
 		case "proxy":
 			return discoverProxyModels(providerConfig, ctx);
 		case "litellm":
@@ -728,30 +794,43 @@ export async function discoverOllamaModels(
 ): Promise<Model<Api>[]> {
 	const endpoint = normalizeOllamaBaseUrl(providerConfig.baseUrl);
 	const tagsUrl = `${endpoint}/api/tags`;
-	const headers = { ...providerConfig.headers };
 	const customTimeoutMs = providerConfig.discovery.timeoutMs;
-	const payload = await fetchLocalDiscoveryJson(
-		ctx,
-		tagsUrl,
-		headers,
-		discoveryProbeTimeoutMs(endpoint, 250, customTimeoutMs),
-	);
-	const entries = requireLocalRoster(payload, "models", tagsUrl).flatMap(item => {
-		if (!isRecord(item)) return [];
-		const name = typeof item.name === "string" ? item.name : "";
-		const id = (typeof item.model === "string" && item.model) || name;
-		return id ? [{ id, name: name || id }] : [];
-	});
-	const metadataById = new Map(
-		await Promise.all(
-			entries.map(
-				async entry =>
-					[
-						entry.id,
-						await discoverOllamaModelMetadata(ctx, endpoint, entry.id, headers, customTimeoutMs),
-					] as const,
+	// An authenticated host (the entry's key, or a `/login ollama` token) takes the key as a bearer,
+	// as Ollama's chat requests carry it (providers/ollama.ts); a local server takes none.
+	const list = async (headers: Record<string, string>) => {
+		const payload = await fetchLocalDiscoveryJson(
+			ctx,
+			tagsUrl,
+			headers,
+			discoveryProbeTimeoutMs(endpoint, 250, customTimeoutMs),
+		);
+		const entries = requireModelList(payload, "models", tagsUrl).flatMap(item => {
+			if (!isRecord(item)) return [];
+			const name = typeof item.name === "string" ? item.name : "";
+			const id = (typeof item.model === "string" && item.model) || name;
+			return id ? [{ id, name: name || id }] : [];
+		});
+		const metadataById = new Map(
+			await Promise.all(
+				entries.map(
+					async entry =>
+						[
+							entry.id,
+							await discoverOllamaModelMetadata(ctx, endpoint, entry.id, headers, customTimeoutMs),
+						] as const,
+				),
 			),
-		),
+		);
+		return { entries, metadataById };
+	};
+	// A configured `Authorization` header (a Basic-auth proxy in front of Ollama) is the list's credential,
+	// as before: the resolved key does not replace it.
+	const configured = { ...providerConfig.headers };
+	const authorizationConfigured = Object.keys(configured).some(name => name.toLowerCase() === "authorization");
+	const { entries, metadataById } = await withBearerKey(
+		authorizationConfigured ? undefined : await ctx.getBearerApiKeyResolver(providerConfig.provider),
+		configured,
+		list,
 	);
 	return entries.map(entry => {
 		const metadata = metadataById.get(entry.id);
@@ -856,7 +935,7 @@ async function discoverLlamaCppModelsAt(
 		baseHeaders,
 		attempt,
 	);
-	const rows = requireLocalRoster(payload, "data", modelsUrl);
+	const rows = requireModelList(payload, "data", modelsUrl);
 	const models = parseLlamaCppModelList(rows);
 	if (rows.length > 0 && models.length === 0) {
 		throw new Error(`Invalid model list from ${modelsUrl}: no model IDs`);
@@ -1003,18 +1082,6 @@ export async function discoverLmStudioModelRuntimeMetadata(
 	}
 }
 
-/** Lowercased modality names collected from every shape an OpenAI-compatible row may use. */
-function collectModalities(values: readonly unknown[]): Set<string> {
-	const modalities = new Set<string>();
-	for (const value of values) {
-		if (!Array.isArray(value)) continue;
-		for (const entry of value) {
-			if (typeof entry === "string") modalities.add(entry.toLowerCase());
-		}
-	}
-	return modalities;
-}
-
 /**
  * Read image-input support from an OpenAI-compatible `/v1/models` row. Handles
  * direct `input` arrays, Synthetic-style top-level `input_modalities`, and
@@ -1039,91 +1106,42 @@ function extractOpenAIModelsListInputCapabilities(item: {
 	return modalities.has("image") ? ["text", "image"] : ["text"];
 }
 
+/** The OpenAI-compatible runner API of each kind {@link advertisedOutputKind} names. */
+const OPENAI_COMPATIBLE_TASK_APIS: Readonly<Record<AdvertisedOutputKind, Api>> = {
+	embedding: "openai-embeddings",
+	image: "openai-images",
+	tts: "openai-speech",
+	stt: "openai-transcriptions",
+};
+
 /**
- * Map an explicit non-chat output modality onto the runner kind and API that
- * serves it, on the same OpenAI-compatible root the provider already serves
- * its model list from. Only a sole output that names its task is routed:
- * `embeddings` (`/embeddings`), `image` (`/images/generations`), and
- * OpenRouter's `speech` (`/audio/speech`) and `transcription`
- * (`/audio/transcriptions`). Outputs come from the row's arrays or
- * OpenRouter's `architecture.modality` summary (`text->speech`).
- *
- * Anything else stays chat. Rows that also emit `text` are ordinary
- * (multimodal) chat models, and an `audio` or `video` output alone cannot
- * distinguish a TTS SKU from a music generator, or a chat response from a
- * video-job API: Poe lists TTS voices, music generators and `gpt-audio` alike
- * as `text->audio` and serves them all on `/chat/completions`. Text from audio
- * input reads the same for a transcriber and an audio-understanding chat model.
- * OpenRouter's `decisions` output is left alone too: it names a task but not
- * the wire (OpenRouter's own `/decisions` takes the System One body, OpenAI's
- * Decisions API another). A row that declares nothing keeps the provider's
- * chat API.
+ * Map an explicit non-chat output modality ({@link advertisedOutputKind}) onto
+ * the runner kind and API that serves it, on the same OpenAI-compatible root the
+ * provider already serves its model list from. A row that declares nothing keeps
+ * the provider's chat API.
  */
-function extractOpenAIModelsListOutputTask(item: {
-	output?: unknown;
-	output_modalities?: unknown;
-	architecture?: unknown;
-}): { kind: KindApiKind; api: Api } | undefined {
-	const architecture = isRecord(item.architecture) ? item.architecture : undefined;
-	const summary = typeof architecture?.modality === "string" ? architecture.modality.split("->") : [];
-	const output = collectModalities([
-		item.output,
-		item.output_modalities,
-		architecture?.output_modalities,
-		summary.length === 2 ? summary[1].split("+") : undefined,
-	]);
-	if (output.size !== 1) return undefined;
-	const [modality] = output;
-	switch (modality) {
-		case "embedding":
-		case "embeddings":
-			return { kind: "embedding", api: "openai-embeddings" };
-		case "image":
-			return { kind: "image", api: "openai-images" };
-		case "speech":
-			return { kind: "tts", api: "openai-speech" };
-		case "transcription":
-			return { kind: "stt", api: "openai-transcriptions" };
-		default:
-			return undefined;
-	}
+function extractOpenAIModelsListOutputTask(
+	item: Readonly<Record<string, unknown>>,
+): { kind: KindApiKind; api: Api } | undefined {
+	const kind = advertisedOutputKind(item);
+	return kind ? { kind, api: OPENAI_COMPATIBLE_TASK_APIS[kind] } : undefined;
 }
+
 /**
- * Reasoning tiers omp can send as `reasoning_effort` on OpenAI-compatible
- * chat routes. `none` is the wire off-switch rather than an effort tier,
- * `minimal` is rejected upstream by the GPT-6 generation, and `ultra` has no
- * omp effort equivalent (it fans out to subagents). Persistent is a Codex
- * mode, not a compatible chat effort. Drop all four from these ladders.
+ * The kind and runner of a listed id whose row in an OpenAI-protocol vendor
+ * entry's own catalog (OpenAI's) is a task, such as `text-embedding-3-small`:
+ * the list names the vendor's model, though its row names no output.
  */
-const ADVERTISED_REASONING_EFFORTS: readonly Effort[] = [
-	Effort.Low,
-	Effort.Medium,
-	Effort.High,
-	Effort.XHigh,
-	Effort.Max,
-];
-
-function advertisedReasoningEffort(value: unknown): Effort | undefined {
-	if (typeof value !== "string") return undefined;
-	const normalized = value.toLowerCase();
-	return (ADVERTISED_REASONING_EFFORTS as readonly string[]).includes(normalized) ? (normalized as Effort) : undefined;
-}
-
-function extractReasoningLevels(value: unknown): Effort[] | undefined {
-	if (!Array.isArray(value)) return undefined;
-	const efforts: Effort[] = [];
-	for (const entry of value) {
-		const effort = isRecord(entry) ? advertisedReasoningEffort(entry.effort) : advertisedReasoningEffort(entry);
-		if (effort !== undefined && !efforts.includes(effort)) efforts.push(effort);
+function vendorCatalogTask(
+	providerConfig: DiscoveryProviderConfig,
+	id: string,
+): { kind: ModelKind; api: Api } | undefined {
+	if (providerConfig.vendorProtocol !== "openai-responses" && providerConfig.vendorProtocol !== "openai-completions") {
+		return undefined;
 	}
-	if (efforts.length === 0) return undefined;
-	// Report the canonical least-to-most order regardless of wire order.
-	efforts.sort(
-		(left, right) => ADVERTISED_REASONING_EFFORTS.indexOf(left) - ADVERTISED_REASONING_EFFORTS.indexOf(right),
-	);
-	return efforts;
+	const known: Model<Api> | undefined = getBundledModel("openai", id);
+	return known && modelKind(known) !== "chat" ? { kind: modelKind(known), api: known.api } : undefined;
 }
-
 /**
  * Discovery reads a `/v1/models` row's own reasoning ladder unless the provider
  * opts out with `discovery.advertisedReasoning: false`. An endpoint that
@@ -1132,99 +1150,6 @@ function extractReasoningLevels(value: unknown): Effort[] | undefined {
  */
 function advertisedReasoningEnabled(providerConfig: DiscoveryProviderConfig): boolean {
 	return providerConfig.discovery.advertisedReasoning !== false;
-}
-
-/**
- * Read server-advertised reasoning support from an OpenAI-compatible
- * `/v1/models` row. codex-lb nests the Codex registry fields under `metadata`
- * (`supported_reasoning_levels: [{ effort }]`, `default_reasoning_level`);
- * other gateways may advertise the same fields top-level, along with
- * `reasoning_effort_map` (where an unserved request lands) and
- * `reasoning_required`. OpenRouter-style rows carry the ladder as an object,
- * `reasoning: { supported_efforts, default_effort, mandatory }`. A row sending
- * both shapes keeps the flat ladder and ignores the object, and each default
- * applies only to the ladder of its own shape. Returns undefined when the row
- * says nothing usable about reasoning.
- *
- * An explicit non-reasoning declaration is reported as `{ kind: "none" }`
- * rather than `undefined`: the caller must be able to tell "this endpoint says
- * the model does not reason" (which outranks a reasoning-enabled bundled
- * reference) from "the endpoint is silent" (which leaves the reference in
- * charge). A stray ladder beside `reasoning: false` is ignored.
- */
-function extractAdvertisedReasoning(item: {
-	metadata?: unknown;
-	pricing?: unknown;
-	supported_reasoning_levels?: unknown;
-	default_reasoning_level?: unknown;
-	reasoning?: unknown;
-	reasoning_effort_map?: unknown;
-	reasoning_required?: unknown;
-}): AdvertisedReasoning | undefined {
-	const metadata = isRecord(item.metadata) ? item.metadata : undefined;
-	// codex-lb nests every reasoning field under `metadata`; read the denial from
-	// the same place the ladder below comes from, or a nested `reasoning: false`
-	// would keep the reference dial alive.
-	const reasoning = metadata?.reasoning ?? item.reasoning;
-	if (reasoning === false) return { kind: "none" };
-	const flatLevels = metadata?.supported_reasoning_levels ?? item.supported_reasoning_levels;
-	const reasoningObject = flatLevels == null && isRecord(reasoning) ? reasoning : undefined;
-	const raw = reasoningObject ? reasoningObject.supported_efforts : flatLevels;
-	// Like the OpenRouter catalog mapper, read only `mandatory: true`: a defaulted
-	// `false` must not veto an identity lock.
-	const requiresEffort =
-		metadata?.reasoning_required ??
-		item.reasoning_required ??
-		(reasoningObject?.mandatory === true ? true : undefined);
-	const efforts = extractReasoningLevels(raw);
-	if (efforts === undefined) {
-		if (reasoning === true) return { kind: "native" };
-		return reasoningObject?.mandatory === true && typeof requiresEffort === "boolean"
-			? { kind: "native", requiresEffort }
-			: undefined;
-	}
-	const rawDefault = reasoningObject
-		? reasoningObject.default_effort
-		: (metadata?.default_reasoning_level ?? item.default_reasoning_level);
-	const defaultLevel = advertisedReasoningEffort(rawDefault);
-	const effortMap = extractReasoningEffortMap(metadata?.reasoning_effort_map ?? item.reasoning_effort_map);
-	return {
-		kind: "ladder",
-		efforts,
-		// `none` is the wire off-switch rather than a tier, so it never enters
-		// `efforts`; remembering that the endpoint listed it is what lets a
-		// thinking-off request send `reasoning_effort: "none"` instead of being
-		// clamped to the lowest tier.
-		acceptsNone: advisoryEffortEntries(raw).includes("none"),
-		...(defaultLevel !== undefined && efforts.includes(defaultLevel) ? { defaultLevel } : {}),
-		...(effortMap !== undefined ? { effortMap } : {}),
-		// An explicit `false` is kept so it outranks an identity default that locks reasoning on.
-		...(typeof requiresEffort === "boolean" ? { requiresEffort } : {}),
-	};
-}
-
-/** Raw effort strings a row lists, before the `Effort` vocabulary filters them. */
-function advisoryEffortEntries(value: unknown): string[] {
-	if (!Array.isArray(value)) return [];
-	return value.flatMap(entry => {
-		const raw = isRecord(entry) ? entry.effort : entry;
-		return typeof raw === "string" ? [raw.toLowerCase()] : [];
-	});
-}
-
-/**
- * A row's requested → served aliases (`{"medium": "high"}` for a low/high/max
- * route). Any ordinary depth may be requested; served values must be ladder tiers.
- */
-function extractReasoningEffortMap(value: unknown): Partial<Record<Effort, Effort>> | undefined {
-	if (!isRecord(value)) return undefined;
-	let effortMap: Partial<Record<Effort, Effort>> | undefined;
-	for (const [rawRequested, rawServed] of Object.entries(value)) {
-		const requested = rawRequested.toLowerCase() as StandardEffort;
-		const served = advertisedReasoningEffort(rawServed);
-		if (served !== undefined && STANDARD_EFFORTS.includes(requested)) (effortMap ??= {})[requested] = served;
-	}
-	return effortMap;
 }
 
 export async function discoverOpenAIModelsList(
@@ -1265,8 +1190,15 @@ export async function discoverOpenAIModelsList(
 			(async () => {
 				const payload = lmStudio
 					? await fetchLocalDiscoveryJson(ctx, modelsUrl, h, timeoutMs)
-					: await withTimeoutSignal(timeoutMs, signal => fetchDiscoveryJson(ctx, modelsUrl, h, signal));
-				if (lmStudio) requireLocalRoster(payload, "data", modelsUrl);
+					: await withTimeoutSignal(timeoutMs, async signal => {
+							const first = await fetchDiscoveryJson(ctx, modelsUrl, h, signal);
+							return providerConfig.vendorProtocol === "anthropic-messages"
+								? await readAnthropicListPages(ctx, modelsUrl, h, signal, first)
+								: first;
+						});
+				// A vendor-protocol entry's list is its roster: an answer without a model list
+				// is no list, not an empty one, so the last list stands.
+				if (lmStudio || providerConfig.vendorProtocol) requireModelList(payload, "data", modelsUrl);
 				return payload as {
 					data?: Array<{
 						id?: string;
@@ -1299,11 +1231,14 @@ export async function discoverOpenAIModelsList(
 		]);
 		return [payload, nativeMetadata] as const;
 	};
-	const [payload, nativeMetadata] = await withBearerKey(
-		await ctx.getBearerApiKeyResolver(providerConfig.provider),
-		baseHeaders,
-		attempt,
-	);
+	const apiKey = await ctx.getBearerApiKeyResolver(providerConfig.provider);
+	// A vendor-protocol Anthropic entry sends its key as Anthropic's list API expects it.
+	const [payload, nativeMetadata] =
+		apiKey && providerConfig.vendorProtocol === "anthropic-messages"
+			? await withAuth(apiKey, key =>
+					attempt(withCredentialHeaders(baseHeaders, buildAnthropicDiscoveryHeaders(key, baseUrl))),
+				)
+			: await withBearerKey(apiKey, baseHeaders, attempt);
 	const models = payload.data ?? [];
 	const references = getBundledModelReferenceIndex();
 	const specs: ModelSpec<Api>[] = [];
@@ -1362,7 +1297,7 @@ export async function discoverOpenAIModelsList(
 		// `/v1/decisions`, OpenAI's Decisions API.
 		const task: { kind: ModelKind; api: Api } | undefined = nativeMetadataForModel?.decision
 			? { kind: "judge", api: "openai-decisions" }
-			: extractOpenAIModelsListOutputTask(item);
+			: (extractOpenAIModelsListOutputTask(item) ?? vendorCatalogTask(providerConfig, id));
 		if (task) {
 			specs.push({
 				id,
@@ -1438,9 +1373,10 @@ export async function discoverOpenAIModelsList(
 					: {}),
 			},
 		} as ModelSpec<Api>;
-		const prepared = skipAmbiguousModel(providerConfig.provider, id, () =>
-			withAdvertisedEfforts(spec, advertisedReasoning, api === "anthropic-messages"),
-		);
+		const prepared = skipAmbiguousModel(providerConfig.provider, id, () => {
+			const advertised = withAdvertisedEfforts(spec, advertisedReasoning);
+			return providerConfig.vendorProtocol ? withEndpointDescription(item, advertised) : advertised;
+		});
 		if (prepared) specs.push(prepared);
 	}
 	const built: Model<Api>[] = [];
@@ -1470,6 +1406,58 @@ function skipAmbiguousModel<T>(provider: string, id: string, classify: () => T):
 		});
 		return undefined;
 	}
+}
+
+/**
+ * A vendor-protocol entry's native Gemini list ({@link DiscoveryProviderConfig.vendorProtocol}), read as
+ * the built-in Google provider reads it, under the entry's own name and base URL, with the entry's headers.
+ * A keyless entry (`auth: none`) is asked without a key, and the list has the remote discovery deadline.
+ */
+async function discoverGeminiModelsList(
+	providerConfig: DiscoveryProviderConfig,
+	ctx: DiscoveryContext,
+): Promise<Model<Api>[]> {
+	const attempt = (apiKey: string | undefined) =>
+		withTimeoutSignal(REMOTE_DISCOVERY_TIMEOUT_MS, async signal => {
+			let rejected: DiscoveryHttpError | undefined;
+			const specs = await fetchGeminiModels({
+				apiKey,
+				baseUrl: providerConfig.baseUrl,
+				headers: providerConfig.headers,
+				signal,
+				redirected: true,
+				// The fetcher reads every failed page as no list; a rejected key (HTTP 401 or
+				// 403, as `isDiscoveryAuthRejection` reads it on every configured path) throws
+				// inside the auth attempt instead, so the key can be refreshed or rotated.
+				fetch: async (input, init) => {
+					const response = await ctx.fetch(input, init);
+					if (!response.ok) {
+						// The message names the address, not a query a configured root may carry (`?token=`).
+						const error = new DiscoveryHttpError(response.status, withoutQuery(String(input)));
+						if (isDiscoveryAuthRejection(error)) rejected = error;
+					}
+					return response;
+				},
+			});
+			if (rejected) throw rejected;
+			return specs;
+		});
+	const apiKey = await ctx.getBearerApiKeyResolver(providerConfig.provider);
+	const specs = apiKey ? await withAuth(apiKey, attempt) : await attempt(undefined);
+	if (specs === null) {
+		throw new Error(
+			`no Gemini model list at ${providerConfig.baseUrl ? withoutQuery(providerConfig.baseUrl) : "the default endpoint"}`,
+		);
+	}
+	return specs.map(spec =>
+		buildProviderModel(providerConfig, { ...spec, provider: providerConfig.provider } as ModelSpec<Api>),
+	);
+}
+
+/** `url` without its query and fragment, for a message that logs and errors record. */
+function withoutQuery(url: string): string {
+	const parsed = URL.parse(url);
+	return parsed ? `${parsed.origin}${parsed.pathname}` : url.replace(/[?#].*$/, "");
 }
 
 export async function discoverLiteLLMModels(
@@ -1669,7 +1657,7 @@ export async function discoverProxyModels(
 					},
 		} as ModelSpec<Api>;
 		const model = skipAmbiguousModel(providerConfig.provider, id, () =>
-			buildProviderModel(providerConfig, withAdvertisedEfforts(spec, advertised, isAnthropic)),
+			buildProviderModel(providerConfig, withAdvertisedEfforts(spec, advertised)),
 		);
 		if (model) discovered.push(model);
 	}

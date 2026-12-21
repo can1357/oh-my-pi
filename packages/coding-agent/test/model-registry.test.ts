@@ -16,6 +16,8 @@ import { fingerprintStaticModels } from "@oh-my-pi/pi-catalog/model-manager";
 import { resolveWireModelId } from "@oh-my-pi/pi-catalog/model-thinking";
 import * as catalogModels from "@oh-my-pi/pi-catalog/models";
 import { calculateUsageCost, getBundledModels } from "@oh-my-pi/pi-catalog/models";
+import { withEndpointDescription } from "@oh-my-pi/pi-catalog/provider-models/advertised-reasoning";
+import { toModelSpec } from "@oh-my-pi/pi-catalog/provider-models/bundled-references";
 import { writeThinkingCapability } from "@oh-my-pi/pi-catalog/thinking-capability";
 import { type Api, type ModelSpec, modelKind } from "@oh-my-pi/pi-catalog/types";
 import { finalizeCustomModel } from "@oh-my-pi/pi-coding-agent/config/custom-models";
@@ -998,6 +1000,91 @@ describe("ModelRegistry", () => {
 		);
 	});
 
+	describe("a blank baseUrl in models config means unset", () => {
+		const credentials = { ["api" + "Key"]: "TEST_KEY" };
+		const providerRoot = "https://proxy.example.invalid/v1";
+		const ownRoot = "https://own.example.invalid/v1";
+		const blanks = [
+			{ blank: "   ", kind: "whitespace" },
+			{ blank: "", kind: "empty" },
+		];
+		const providerCases = ["openai", "blank-url-custom"].flatMap(provider =>
+			blanks.map(blank => ({ provider, ...blank })),
+		);
+
+		/** The config error, and the roots of the two custom models `load` may define for `provider`. */
+		function load(providers: Providers, provider: string) {
+			const registry = create(providers);
+			return {
+				error: registry.getError()?.message,
+				blank: registry.find(provider, "blank-url-model")?.baseUrl,
+				own: registry.find(provider, "own-url-model")?.baseUrl,
+			};
+		}
+
+		test.each(providerCases)(
+			"a custom model's $kind baseUrl under $provider takes the provider's, and a set one still wins",
+			({ provider, blank }) => {
+				const models = [
+					{ id: "blank-url-model", baseUrl: blank },
+					{ id: "own-url-model", baseUrl: ownRoot },
+				];
+				const entry = { baseUrl: providerRoot, ...credentials, api: "openai-completions", models };
+				expect(load({ [provider]: entry }, provider)).toEqual({
+					error: undefined,
+					blank: providerRoot,
+					own: ownRoot,
+				});
+			},
+		);
+
+		test.each(providerCases)(
+			"a $kind provider baseUrl under $provider fails with models as an omitted one does",
+			({ provider, blank }) => {
+				const entry = { ...credentials, api: "openai-completions", models: [{ id: "blank-url-model" }] };
+				const omitted = load({ [provider]: entry }, provider).error;
+				expect(omitted).toContain(`Provider ${provider}: "baseUrl" is required when defining custom models.`);
+				expect(load({ [provider]: { ...entry, baseUrl: blank } }, provider).error).toBe(omitted);
+			},
+		);
+
+		test.each(providerCases)(
+			"an override-only $provider entry with only a $kind baseUrl fails as an empty one does",
+			({ provider, blank }) => {
+				const empty = load({ [provider]: {} }, provider).error;
+				expect(empty).toContain(`Provider ${provider}: must specify "baseUrl"`);
+				expect(load({ [provider]: { baseUrl: blank } }, provider).error).toBe(empty);
+			},
+		);
+
+		test("an empty built-in provider baseUrl loads and keeps the vendor root", () => {
+			const registry = create({ openai: { baseUrl: "", ...credentials } });
+			expect({ error: registry.getError()?.message, root: registry.find("openai", "gpt-4o")?.baseUrl }).toEqual({
+				error: undefined,
+				root: "https://api.openai.com/v1",
+			});
+		});
+
+		test("a padded baseUrl is trimmed on a built-in provider, a custom provider and a custom model", () => {
+			// A trailing space would reach every request as `%20` before the appended path.
+			const registry = create({
+				minimax: { baseUrl: ` ${providerRoot} `, ...credentials },
+				"blank-url-custom": {
+					baseUrl: ` ${providerRoot}\t`,
+					...credentials,
+					api: "openai-completions",
+					models: [{ id: "blank-url-model" }, { id: "own-url-model", baseUrl: `\n${ownRoot} ` }],
+				},
+			});
+			expect({
+				error: registry.getError()?.message,
+				minimax: registry.find("minimax", "MiniMax-M2")?.baseUrl,
+				custom: registry.find("blank-url-custom", "blank-url-model")?.baseUrl,
+				model: registry.find("blank-url-custom", "own-url-model")?.baseUrl,
+			}).toEqual({ error: undefined, minimax: providerRoot, custom: providerRoot, model: ownRoot });
+		});
+	});
+
 	describe("thinking metadata", () => {
 		test.each([false, true])(
 			"loads learned capabilities from the registry's scoped database (override=%s)",
@@ -1239,6 +1326,16 @@ describe("ModelRegistry", () => {
 			expect(message).toContain("providers.myprovider.compat.thinkingFormat");
 			expect(message).toContain("deepseek");
 			expect(invalid.find("myprovider", "my-model")).toBeUndefined();
+		});
+
+		test("a configured reasoning outranks an endpoint's stated lack of reasoning, also on a later rebuild", () => {
+			const bundled = catalogModels.getBundledModel("anthropic", "claude-haiku-5-5");
+			if (!bundled) throw new Error("Expected the bundled Haiku 5.5 row");
+			const listed = { id: "claude-haiku-5-5", supports_reasoning: false };
+			const described = buildModel(withEndpointDescription(listed, toModelSpec(bundled)));
+			const patched = applyModelPatch(described, { reasoning: true }, "merge");
+			const rebuilt = mergeDiscoveredModel(patched, bundled);
+			expect([described.reasoning, patched.reasoning, rebuilt.reasoning]).toEqual([false, true, true]);
 		});
 
 		test("model override can change cost fields partially without dropping long-context pricing", () => {
@@ -1968,6 +2065,22 @@ describe("ModelRegistry", () => {
 			});
 			const arnHeaders = arnModel && (await registry.resolveModelHeaders(arnModel));
 			expect(arnHeaders).toEqual({ "X-Custom-Header": "custom-value" });
+		});
+
+		test("a configured limit survives the guardrail fields' rebuild", () => {
+			// The catalog patches this row's output to 8,000.
+			const registry = create({
+				"amazon-bedrock": {
+					guardrailIdentifier: GUARDRAIL.guardrailIdentifier,
+					modelOverrides: { "qwen.qwen3-next-80b-a3b": { contextWindow: 100_000, maxTokens: 4_000 } },
+				},
+			});
+			const model = registry.find("amazon-bedrock", "qwen.qwen3-next-80b-a3b");
+			expect([model?.guardrailIdentifier, model?.contextWindow, model?.maxTokens]).toEqual([
+				GUARDRAIL.guardrailIdentifier,
+				100_000,
+				4_000,
+			]);
 		});
 
 		test("without overrides, built-in and synthesized ARN models carry no strict-tool or guardrail settings", () => {

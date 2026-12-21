@@ -79,6 +79,28 @@ describe("composed startup catalog", () => {
 		for (let i = 1; i < keys.length; i++) expect(keys[i]).not.toBe(keys[i - 1]);
 	});
 
+	test("a cache hit keeps the cap a narrower window lowered, so a wider window gives it back", () => {
+		const narrow = Settings.isolated();
+		cfgExtendedContext.set(narrow, false);
+		const wide = Settings.isolated();
+		cfgExtendedContext.set(wide, true);
+		const haiku = (registry: ModelRegistry) =>
+			registry.getAll("all").find(m => m.provider === "anthropic" && m.id === "claude-haiku-5-5")!;
+		cacheRow("first", Date.now() - 1000);
+		const cold = open(narrow);
+		const expected = cold.fitContextWindow(haiku(cold), wide).maxTokens;
+		{
+			using conn = db();
+			conn.run("UPDATE composed_catalog SET created_at=1");
+		}
+		const warm = open(narrow);
+		const restored = haiku(warm);
+		expect(stamp().created_at).toBe(1);
+		// Extended context off lowers Haiku 5.5's 128k cap to its 100k standard window.
+		expect(restored.maxTokens).toBeLessThan(expected!);
+		expect(warm.fitContextWindow(restored, wide).maxTokens).toBe(expected);
+	});
+
 	test("snapshots produced by a foreign app, compiled rule set or bundled catalog are not loaded", () => {
 		open().getAll();
 		const { inputs } = stamp();

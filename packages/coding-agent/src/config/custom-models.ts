@@ -10,7 +10,13 @@ import {
 import { runnerApiKind } from "@oh-my-pi/pi-catalog/types";
 import { logger } from "@oh-my-pi/pi-utils";
 import { type ConfigHeaderResolver, type ConfigHeaderSource, createConfigHeaderResolver } from "./resolve-config-value";
-import { authoredPatchCompat, type ModelPatch, mergeCompat, mergeRemoteCompactionConfig } from "./model-patch";
+import {
+	authoredPatchCompat,
+	type ModelPatch,
+	mergeCompat,
+	mergeRemoteCompactionConfig,
+	setAuthoredOutputCap,
+} from "./model-patch";
 import { parseModelString } from "./model-selector";
 import { matchesModelOverrideKey } from "./models-config";
 import type { ModelOverride, ProviderAuthMode } from "./models-config-schema";
@@ -194,9 +200,10 @@ export function finalizeCustomModel(resolvedModel: CustomModelOverlay, options: 
 		built.cost = { ...resolvedModel.cost };
 		delete built.cost.timeBased;
 	}
-	// Explicit custom limits outrank the catalog `limits-patch` buildModel applied.
+	// Explicit custom limits outrank the catalog `limits-patch` buildModel applied. A configured
+	// `maxTokens` is sent as written, also after a `modelOverrides` patch rebuilds the row.
 	if (resolvedModel.contextWindow !== undefined) built.contextWindow = resolvedModel.contextWindow;
-	if (resolvedModel.maxTokens !== undefined) built.maxTokens = resolvedModel.maxTokens;
+	if (resolvedModel.maxTokens !== undefined) setAuthoredOutputCap(built, resolvedModel.maxTokens);
 	return built;
 }
 

@@ -81,6 +81,7 @@ import type {
 	ImageGenerationResult,
 } from "@oh-my-pi/pi-ai/images/types";
 import type { ModelRefreshStrategy } from "@oh-my-pi/pi-catalog/model-manager";
+import type { OutputCapRecord } from "../../config/model-patch";
 import type {
 	ModelRegistryMirrorBatch,
 	ModelRegistryMirrorChange,
@@ -116,10 +117,16 @@ export type InheritTable = Record<string, readonly [boolean, boolean]>;
 
 /**
  * One provider's answers to `keys.source` with the default `env` mode (absent = no auth),
- * `keys.keyless` and `credentials.hasOAuth`.
+ * `keys.currentSource`'s kind, `keys.keyless` and `credentials.hasOAuth`.
  */
 export interface ProviderAuthAvailability {
 	readonly source?: AuthSource;
+	/**
+	 * The kind `keys.currentSource` gives on the owner (absent = no auth). It differs from
+	 * `source` for an empty runtime override, which is no runtime key, so a worker that must know
+	 * which credential a request takes reads this and never classifies `source` itself.
+	 */
+	readonly currentSourceKind?: AuthSource["kind"];
 	readonly keyless: boolean;
 	/** Without a stored OAuth credential no session has an OAuth account (`oauth.identity`, `usage.ingestHeaders`). */
 	readonly oauth: boolean;
@@ -409,9 +416,21 @@ export type WireMirrorChange =
 			readonly config: WireProviderConfig;
 	  });
 
+/**
+ * The output-cap records (`outputCapRecord`) of a mirror batch's discovery rows, in the rows' order:
+ * beside a snapshot's `catalog.models` and `catalog.metricRows`, or a delta's `models.added` and
+ * `metricRows.added`. The copy a message to a worker takes drops the symbol that holds a record on
+ * its row, and without the record the worker's row cannot give back a cap its window lowered.
+ */
+export interface WireOutputCaps {
+	readonly models?: readonly (OutputCapRecord | undefined)[];
+	readonly metricRows?: readonly (OutputCapRecord | undefined)[];
+}
+
 /** A `ModelRegistryMirrorBatch` on the wire. */
 export interface WireMirrorBatch extends Omit<ModelRegistryMirrorBatch, "changes"> {
 	readonly changes: readonly WireMirrorChange[];
+	readonly outputCaps?: WireOutputCaps;
 }
 
 /** What a worker needs to build its mirror of a main-thread `ModelRegistry`. */

@@ -15,7 +15,7 @@ export async function synthesizeOpenAiSpeech(
 		throw new AIError.ValidationError("openai-speech does not support bitRate");
 	}
 	const payload: Record<string, unknown> = {
-		model: model.id,
+		model: model.requestModelId ?? model.id,
 		input: request.text,
 		response_format: request.format,
 		...(request.voice !== undefined ? { voice: request.voice } : {}),

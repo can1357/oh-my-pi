@@ -78,6 +78,8 @@ export interface BuiltInDiscoveryResult {
 	authoritativeProviders: Set<string>;
 	/** Providers whose successful endpoint refresh replaces their prior dynamic discovery slice. */
 	replaceRuntimeProviders: Set<string>;
+	/** Providers whose rows land beside their running rows and remove none (a runtime key's list). */
+	additiveProviders?: Set<string>;
 }
 
 export type ProviderDiscoveryStatus = "idle" | "ok" | "empty" | "cached" | "unavailable" | "unauthenticated";

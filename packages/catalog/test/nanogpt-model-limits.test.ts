@@ -14,7 +14,7 @@ async function discover(data: unknown[]) {
 		[
 			"https://nano-gpt.com/api/v1/models?detailed=true",
 			"GET",
-			{ Accept: "application/json", Authorization: "Bearer nano-key" },
+			{ Accept: "application/json", authorization: "Bearer nano-key" },
 		],
 	]);
 	return models;

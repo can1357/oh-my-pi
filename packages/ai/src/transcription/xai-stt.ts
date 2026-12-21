@@ -2,6 +2,7 @@ import type { Api, Model } from "@oh-my-pi/pi-catalog/types";
 import { type } from "@oh-my-pi/omptype";
 import { withAuth } from "../auth-retry";
 import * as AIError from "../error";
+import { requestBaseUrl } from "../utils/request-base-url";
 import {
 	decodeTranscriptionUsage,
 	type TranscriptionOptions,
@@ -41,16 +42,18 @@ export async function transcribeXai(
 
 	// xAI ignores option fields that follow `file`, so `file` goes last.
 	const form = new FormData();
-	form.append("model", model.id);
+	form.append("model", model.requestModelId ?? model.id);
 	if (request.language !== undefined) form.append("language", request.language);
 	const fileName = request.fileName?.trim() || "audio";
 	form.append("file", new File([request.audio], fileName, { type: request.mimeType }));
 
 	const fetchImpl = options.fetch ?? fetch;
+	// Before the form is sent anywhere: a blank root has no address to post the audio to.
+	const url = `${requestBaseUrl(model)}/stt`;
 	const response = await withAuth(
 		options.apiKey,
 		async key => {
-			const attempt = await fetchImpl(`${model.baseUrl.replace(/\/+$/, "")}/stt`, {
+			const attempt = await fetchImpl(url, {
 				method: "POST",
 				headers: { Authorization: `Bearer ${key}`, Accept: "application/json" },
 				body: form,

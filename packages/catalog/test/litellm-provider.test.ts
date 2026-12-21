@@ -178,7 +178,7 @@ describe("LiteLLM provider discovery", () => {
 		for (const { init } of gw.requests) {
 			expect(init).toMatchObject({
 				method: "GET",
-				headers: { Accept: "application/json", Authorization: "Bearer sk-litellm-test" },
+				headers: { Accept: "application/json", authorization: "Bearer sk-litellm-test" },
 			});
 		}
 		expect(models).toMatchObject([{ id: "openai/gpt-5", baseUrl: expected }]);

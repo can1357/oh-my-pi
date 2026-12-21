@@ -1,6 +1,8 @@
 import { type } from "@oh-my-pi/omptype";
+import { listRequestCredentials, withCredentialHeaders } from "../provider-models/list-credentials";
 import type { Api, FetchImpl, ModelSpec, Provider } from "../types";
 import { discoveryFetch } from "../utils";
+import { ListingRoster, listingName } from "./own-prefix";
 
 const MODELS_PATH = "/models";
 
@@ -112,6 +114,14 @@ export interface FetchOpenAICompatibleModelsOptions<TApi extends Api> {
 	headers?: Record<string, string>;
 	/** Query parameters appended to the `/models` probe (e.g. OpenRouter's `output_modalities` roster filter). */
 	query?: Record<string, string>;
+	/**
+	 * The query of the page after `payload`, or undefined when `payload` is the
+	 * last page (Anthropic's `has_more` and `last_id`); null when `payload` says
+	 * more follow but names no next page. Every page is read before any row is
+	 * returned, and a page that fails, or a list that cannot be read to its end,
+	 * fails the list.
+	 */
+	nextPageQuery?: (payload: unknown) => Record<string, string> | null | undefined;
 	/** Optional AbortSignal for request cancellation; caller owns its lifecycle. */
 	signal?: AbortSignal;
 	/**
@@ -136,6 +146,8 @@ export interface FetchOpenAICompatibleModelsOptions<TApi extends Api> {
 		defaults: ModelSpec<TApi>,
 		context: OpenAICompatibleModelMapperContext<TApi>,
 	) => ModelSpec<TApi> | null;
+	/** The endpoint's list is the provider's roster (`ModelManagerConfig.redirected`); see `ListingRoster`. */
+	roster?: boolean;
 }
 
 /**
@@ -159,16 +171,11 @@ export async function fetchOpenAICompatibleModels<TApi extends Api>(
 		return fail("Missing base URL for /models");
 	}
 
-	const requestHeaders: Record<string, string> = {
-		Accept: "application/json",
-		...options.headers,
-	};
-	if (options.apiKey) {
-		requestHeaders.Authorization = `Bearer ${options.apiKey}`;
-	}
+	const credentials = listRequestCredentials("bearer", options.apiKey).headers;
+	const requestHeaders = withCredentialHeaders({ Accept: "application/json", ...options.headers }, credentials);
 
 	const fetchImpl = discoveryFetch(options.fetch);
-	const query = options.query ? `?${new URLSearchParams(options.query)}` : "";
+	const queryString = (query: Record<string, string> | undefined) => (query ? `?${new URLSearchParams(query)}` : "");
 	const failRequest = (signal: AbortSignal | undefined, message: string, cause: unknown): null => {
 		if (signal?.aborted) {
 			const timedOut = signal.reason instanceof DOMException && signal.reason.name === "TimeoutError";
@@ -176,7 +183,7 @@ export async function fetchOpenAICompatibleModels<TApi extends Api>(
 		}
 		return fail(message, cause);
 	};
-	const fetchPayload = async (signal?: AbortSignal): Promise<unknown | null> => {
+	const fetchPayload = async (signal: AbortSignal | undefined, query: string): Promise<unknown | null> => {
 		let response: Response;
 		try {
 			response = await fetchImpl(`${baseUrl}${MODELS_PATH}${query}`, {
@@ -186,7 +193,7 @@ export async function fetchOpenAICompatibleModels<TApi extends Api>(
 			});
 			if (response.status === 401 && options.apiKey && options.retryWithoutApiKeyOnUnauthorized) {
 				const anonymousHeaders = { ...requestHeaders };
-				delete anonymousHeaders.Authorization;
+				for (const name in credentials) delete anonymousHeaders[name];
 				response = await fetchImpl(`${baseUrl}${MODELS_PATH}${query}`, {
 					method: "GET",
 					headers: anonymousHeaders,
@@ -209,20 +216,39 @@ export async function fetchOpenAICompatibleModels<TApi extends Api>(
 		}
 		return fail("GET /models returned no model list");
 	};
-	const payload =
+	const fetchPages = async (signal?: AbortSignal): Promise<unknown[] | null> => {
+		const pages: unknown[] = [];
+		const seen = new Set<string>();
+		for (let query = queryString(options.query); ;) {
+			const payload = await fetchPayload(signal, query);
+			if (payload === null) return null;
+			pages.push(payload);
+			const next = options.nextPageQuery?.(payload);
+			if (next === undefined) return pages;
+			if (next === null) return fail("GET /models said more models follow but named no next page");
+			seen.add(query);
+			query = queryString({ ...options.query, ...next });
+			if (seen.has(query)) return fail("GET /models repeated a page");
+		}
+	};
+	const pages =
 		options.signal !== undefined
-			? await fetchPayload(options.signal)
+			? await fetchPages(options.signal)
 			: await withOpenAICompatibleDiscoveryTimeout(
 					options.timeoutMs ?? DEFAULT_OPENAI_COMPATIBLE_DISCOVERY_TIMEOUT_MS,
-					fetchPayload,
+					fetchPages,
 				);
-	if (payload === null) {
+	if (pages === null) {
 		return null;
 	}
 
-	const entries = extractModelEntries(payload);
-	if (entries === null) {
-		return fail("GET /models returned no model list");
+	const entries: ParsedOpenAICompatibleModelRecord[] = [];
+	for (const page of pages) {
+		const pageEntries = extractModelEntries(page);
+		if (pageEntries === null) {
+			return fail("GET /models returned no model list");
+		}
+		entries.push(...pageEntries);
 	}
 
 	const context: OpenAICompatibleModelMapperContext<TApi> = {
@@ -231,41 +257,38 @@ export async function fetchOpenAICompatibleModels<TApi extends Api>(
 		baseUrl,
 	};
 
-	const deduped = new Map<string, ModelSpec<TApi>>();
+	const roster = new ListingRoster<TApi>(options.provider, "last", options.roster === true, baseUrl);
 	for (const entry of entries) {
-		const reasoning: unknown = Reflect.get(entry, "reasoning");
-		const supportsReasoning: unknown = Reflect.get(entry, "supports_reasoning");
-		const defaults: ModelSpec<TApi> = {
-			id: entry.id,
-			name: typeof entry.name === "string" && entry.name.length > 0 ? entry.name : entry.id,
-			api: options.api,
-			provider: options.provider,
-			baseUrl,
-			reasoning:
-				typeof reasoning === "boolean"
-					? reasoning
-					: typeof supportsReasoning === "boolean"
-						? supportsReasoning
-						: undefined,
-			input: ["text"],
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-			contextWindow: null,
-			maxTokens: null,
-		};
+		roster.add(entry.id, () => {
+			const reasoning: unknown = Reflect.get(entry, "reasoning");
+			const supportsReasoning: unknown = Reflect.get(entry, "supports_reasoning");
+			const defaults: ModelSpec<TApi> = {
+				id: entry.id,
+				name: listingName(entry.name) ?? entry.id,
+				api: options.api,
+				provider: options.provider,
+				baseUrl,
+				reasoning:
+					typeof reasoning === "boolean"
+						? reasoning
+						: typeof supportsReasoning === "boolean"
+							? supportsReasoning
+							: undefined,
+				input: ["text"],
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+				contextWindow: null,
+				maxTokens: null,
+			};
 
-		// `mapModel` returning null skips the entry (documented contract); only a
-		// missing mapper falls back to the defaults.
-		const mapped = options.mapModel ? options.mapModel(entry, defaults, context) : defaults;
-		if (!mapped || typeof mapped.id !== "string" || mapped.id.length === 0) {
-			continue;
-		}
-		if (options.filterModel && !options.filterModel(entry, mapped)) {
-			continue;
-		}
-		deduped.set(mapped.id, mapped);
+			// `mapModel` returning null skips the entry (documented contract); only a
+			// missing mapper falls back to the defaults.
+			const mapped = options.mapModel ? options.mapModel(entry, defaults, context) : defaults;
+			if (!mapped || typeof mapped.id !== "string" || mapped.id.length === 0) return null;
+			return options.filterModel && !options.filterModel(entry, mapped) ? null : mapped;
+		});
 	}
 
-	return Array.from(deduped.values()).sort((left, right) => left.id.localeCompare(right.id));
+	return roster.rows().sort((left, right) => left.id.localeCompare(right.id));
 }
 
 function normalizeBaseUrl(baseUrl: string): string {

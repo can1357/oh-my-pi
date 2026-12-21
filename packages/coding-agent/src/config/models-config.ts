@@ -366,6 +366,43 @@ function providerValidationConfig(providerConfig: ModelsConfigProvider): Provide
 	};
 }
 
+/**
+ * The built-in providers that may name a LiteLLM model gateway (`gateway: litellm`), each with
+ * the API its models use there: the protocol whose list carries each entry's `mode`.
+ */
+export const GATEWAY_PROVIDER_APIS: Readonly<Record<string, Api>> = Object.freeze({
+	anthropic: "anthropic-messages",
+	openai: "openai-responses",
+	google: "openai-completions",
+});
+
+/** The gateway API of `providerName`, or undefined when it may not name a gateway. */
+export function gatewayProviderApi(providerName: string): Api | undefined {
+	return Object.hasOwn(GATEWAY_PROVIDER_APIS, providerName) ? GATEWAY_PROVIDER_APIS[providerName] : undefined;
+}
+
+/** Why `providerConfig` cannot list its models at a gateway, or undefined when it can. */
+function gatewayConflict(providerName: string, providerConfig: ModelsConfigProvider): string | undefined {
+	const api = gatewayProviderApi(providerName);
+	if (api === undefined) {
+		return `"gateway: ${providerConfig.gateway}" applies only to the built-in anthropic, openai and google providers`;
+	}
+	if (providerConfig.discovery) {
+		return `"gateway: ${providerConfig.gateway}" conflicts with its "discovery" entry, which lists its models instead`;
+	}
+	if (providerConfig.transport === "pi-native") {
+		return `"gateway: ${providerConfig.gateway}" conflicts with "transport: pi-native", whose gateway lists its models instead`;
+	}
+	const providerApi = resolveProviderApi(providerValidationConfig(providerConfig));
+	if (providerApi !== undefined && providerApi !== api) {
+		return `"gateway: ${providerConfig.gateway}" lists its models for api "${api}", not the provider's api "${providerApi}"`;
+	}
+	if (!providerConfig.apiKey) {
+		return `"gateway: ${providerConfig.gateway}" needs a provider-level "apiKey", the key its model list is requested with`;
+	}
+	return undefined;
+}
+
 function validationError(check: () => void): string | undefined {
 	try {
 		check();
@@ -383,7 +420,8 @@ function validationError(check: () => void): string | undefined {
  * provider itself only when its own fields are invalid. A provider whose own
  * fields are valid keeps its `baseUrl`, key and headers, scoped as the entries
  * that remain scope them, and no other provider is touched, so an error never
- * moves a provider off the address its valid fields set.
+ * moves a provider off the address its valid fields set. A `gateway` option the
+ * provider cannot use is dropped alone, so the provider loads as it would without it.
  */
 export function dropInvalidModelsConfigEntries(config: ModelsConfig): string[] {
 	const dropped: string[] = [];
@@ -432,7 +470,13 @@ export function dropInvalidModelsConfigEntries(config: ModelsConfig): string[] {
 		const remaining = providerValidationConfig(providerConfig);
 		if (validationError(() => validateProviderFields(providerName, remaining, "models-config"))) {
 			delete providers[providerName];
+			continue;
 		}
+		if (providerConfig.gateway === undefined) continue;
+		const conflict = gatewayConflict(providerName, providerConfig);
+		if (conflict === undefined) continue;
+		dropped.push(`Provider ${providerName}: ${conflict}. The gateway option was skipped.`);
+		delete providerConfig.gateway;
 	}
 	return dropped;
 }

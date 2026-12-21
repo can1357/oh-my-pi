@@ -199,6 +199,23 @@ export function costReference<T extends { id: string }>(modelId: string, referen
 	return reference;
 }
 
+/**
+ * The thinking `reference` lends a discovered row of `provider`. The provider's own
+ * row lends it whole. Another provider's row lends its effort ladder but not its
+ * routed effort ids (`effortRouting`): those name models on that provider's endpoint
+ * (nanogpt routes `arcee-ai/trinity-large` to `arcee-ai/trinity-large-thinking`), not
+ * ones the discovering endpoint listed.
+ */
+export function lentReferenceThinking(
+	reference: Pick<Model<Api>, "provider" | "thinking"> | undefined,
+	provider: string,
+): ThinkingConfig | undefined {
+	const thinking = reference?.thinking;
+	if (thinking?.effortRouting === undefined || reference?.provider === provider) return thinking;
+	const { effortRouting: _routing, ...unrouted } = thinking;
+	return unrouted;
+}
+
 /** Resolve a (possibly proxied/affixed) model id to its bundled upstream reference. */
 export function resolveModelReference(modelId: string, index: ModelReferenceIndex): Model<Api> | undefined {
 	// Portkey/gateway wire ids (`@provider/model`) are opaque; fuzzy matching would

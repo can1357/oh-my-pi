@@ -32,8 +32,10 @@ class "gemini" {
 		}
 	}
 	// Direct Gemini 2.5 thinking budgets. Flash and Lite share the lower
-	// documented ceiling; Pro keeps the full 32k high tier.
-	on "google" "google-vertex" "opencode-zen" {
+	// documented ceiling; Pro keeps the full 32k high tier. Scoped by adapter:
+	// any host on these wires (custom providers included) would otherwise
+	// send the dynamic budget (-1) for every tier.
+	on-api "google-generative-ai" "google-vertex" {
 		family "pro" {
 			revision ">=2.5 <2.6" {
 				thinking-effort-budgets {
@@ -73,13 +75,13 @@ class "gemini" {
 	}
 	// Gemini 3.7+ Flash and Gemini 4 native thinkingLevel does not accept
 	// `minimal` (400 THINKING_LEVEL_MINIMAL; observed on Flash 3.7 and 3.8, and
-	// documented as a Gemini 4 change in Google's migration guide). Only the direct
-	// google-level transports emit `thinkingLevel` on the wire, so the tier is
-	// dropped there; budget (anthropic-messages) and reasoning_effort resellers
-	// never send the rejected value and keep the four-tier ladder.
+	// documented as a Gemini 4 change in Google's migration guide). Both Google
+	// transports emit `thinkingLevel` on the wire, so the tier is dropped on
+	// them, for any host; budget (anthropic-messages) and reasoning_effort
+	// resellers never send the rejected value and keep the four-tier ladder.
 	// https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/start/get-started-with-gemini-4
 	// https://ai.google.dev/gemini-api/docs/generate-content/thinking#thinking-levels
-	on "google" "google-vertex" "opencode-zen" {
+	on-api "google-generative-ai" "google-vertex" {
 		family "flash" {
 			revision ">=3.7" {
 				thinking-efforts "low" "medium" "high"

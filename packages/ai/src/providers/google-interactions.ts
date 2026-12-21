@@ -293,7 +293,7 @@ export function buildInteractionsRequest(
 	const streamCallArguments =
 		tools && toolChoice !== "none" && options.streamFunctionCallArguments && model.compat.streamFunctionCallArguments;
 	return {
-		model: model.id,
+		model: model.requestModelId ?? model.id,
 		store: false,
 		stream: true,
 		...(systemPrompts.length > 0 ? { system_instruction: systemPrompts.join("\n\n") } : {}),

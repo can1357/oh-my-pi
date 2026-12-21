@@ -9,21 +9,25 @@
  * `streamSimple` and a provider `stream` hook stay on main behind a
  * {@link MainStreamSimple}; `generateImage` and `webSearch` hooks run on main
  * (search against main's `AuthStorage` and registry); `usage` and `credentials`
- * stay on main, whose `AuthStorage` already serves them.
+ * stay on main, whose `AuthStorage` already serves them. Each discovery row's
+ * output-cap record travels beside it ({@link WireOutputCaps}), since the copy a
+ * message takes drops the symbol that holds it on the row.
  *
- * Worker side: {@link fromWireMirrorBatch} rebuilds the configs (a custom API
- * streams through main via {@link proxyStreamSimple}; a `fetch` override in its
- * options keeps running on the worker, bridged request by request), and
- * {@link RemoteModelRegistryOwner} runs the mirror's discovery and refresh calls
- * on main. Main pushes the resulting changes before it answers the call, so the
- * mirror has applied them when the call resolves.
+ * Worker side: {@link fromWireMirrorBatch} puts those records back and rebuilds
+ * the configs (a custom API streams through main via {@link proxyStreamSimple};
+ * a `fetch` override in its options keeps running on the worker, bridged request
+ * by request), and {@link RemoteModelRegistryOwner} runs the mirror's discovery
+ * and refresh calls on main. Main pushes the resulting changes before it answers
+ * the call, so the mirror has applied them when the call resolves.
  */
 import type { Api, AssistantMessageEvent, Context, Model, SimpleStreamOptions } from "@oh-my-pi/pi-ai";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import type { ModelRefreshStrategy } from "@oh-my-pi/pi-catalog/model-manager";
 import { type FetchImpl, logger } from "@oh-my-pi/pi-utils";
+import { type OutputCapRecord, outputCapRecord, restoreOutputCapRecord } from "../../config/model-patch";
 import type {
 	ModelRegistry,
+	ModelRegistryDiscoveryLayer,
 	ModelRegistryMirrorBatch,
 	ModelRegistryMirrorChange,
 	ModelRegistryOwner,
@@ -45,6 +49,7 @@ import type {
 	WireSearchParams,
 	WireStreamOptions,
 	WorkerFetch,
+	WireOutputCaps,
 } from "./auth-protocol";
 import { ignoreSettle } from "./support";
 
@@ -188,13 +193,29 @@ function toWireProviderConfig(config: ProviderConfigInput, registry: ModelRegist
 	return wire;
 }
 
+/** The discovery rows a layer carries: a snapshot's whole catalog, or a delta's added rows. */
+function discoveryRows(layer: ModelRegistryDiscoveryLayer): {
+	models: readonly Model<Api>[] | undefined;
+	metricRows: readonly Model<Api>[] | undefined;
+} {
+	return "catalog" in layer
+		? { models: layer.catalog.models, metricRows: layer.catalog.metricRows }
+		: { models: layer.models?.added, metricRows: layer.metricRows?.added };
+}
+
 /** Main side: a change batch of `registry` in the form a worker mirror receives. */
 export function toWireMirrorBatch(batch: ModelRegistryMirrorBatch, registry: ModelRegistry): WireMirrorBatch {
+	let outputCaps: WireOutputCaps | undefined;
+	if (batch.discovery) {
+		const { models, metricRows } = discoveryRows(batch.discovery);
+		outputCaps = { models: models?.map(outputCapRecord), metricRows: metricRows?.map(outputCapRecord) };
+	}
 	return {
 		...batch,
 		changes: batch.changes.map(change =>
 			change.kind === "register" ? { ...change, config: toWireProviderConfig(change.config, registry) } : change,
 		),
+		outputCaps,
 	};
 }
 
@@ -328,9 +349,27 @@ function fromWireChange(change: WireMirrorChange): ModelRegistryMirrorChange {
 	return change.kind === "register" ? { ...change, config: fromWireProviderConfig(change.config) } : change;
 }
 
+/** Worker side: puts back on each received row the output-cap record a copy of it dropped. */
+function restoreOutputCaps(
+	rows: readonly Model<Api>[] | undefined,
+	records: readonly (OutputCapRecord | undefined)[] | undefined,
+): void {
+	if (!rows || !records) return;
+	for (let index = 0; index < rows.length; index++) {
+		const record = records[index];
+		if (record && !outputCapRecord(rows[index])) restoreOutputCapRecord(rows[index], record);
+	}
+}
+
 /** Worker side: a received batch as the mirror registry applies it. */
 export function fromWireMirrorBatch(batch: WireMirrorBatch): ModelRegistryMirrorBatch {
-	return { ...batch, changes: batch.changes.map(fromWireChange) };
+	const { outputCaps, ...rest } = batch;
+	if (rest.discovery && outputCaps) {
+		const { models, metricRows } = discoveryRows(rest.discovery);
+		restoreOutputCaps(models, outputCaps.models);
+		restoreOutputCaps(metricRows, outputCaps.metricRows);
+	}
+	return { ...rest, changes: rest.changes.map(fromWireChange) };
 }
 
 /** Worker side: the main-thread registry a mirror forwards discovery and refresh calls to. */

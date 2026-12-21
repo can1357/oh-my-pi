@@ -1259,7 +1259,12 @@ function resolveThinkingPolicy<TApi extends Api>(
 		const filled = fillExplicitThinking(spec, facts, compat, explicitThinking, rule);
 		return resolvePersistentThinking(spec, rule, markThinkingDialect(spec, axes, filled));
 	}
-	if (compat !== undefined && "trustExplicitThinkingOnly" in compat && compat.trustExplicitThinkingOnly === true) {
+	// Discovery's no-listed-effort verdict (`effortsUnlisted`) and a configured or catalog
+	// `trustExplicitThinkingOnly` both leave a row without explicit thinking with no dial.
+	if (
+		spec.effortsUnlisted === true ||
+		(compat !== undefined && "trustExplicitThinkingOnly" in compat && compat.trustExplicitThinkingOnly === true)
+	) {
 		return undefined;
 	}
 	if (rule.efforts?.length === 0) return undefined;

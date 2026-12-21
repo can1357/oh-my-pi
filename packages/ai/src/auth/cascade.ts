@@ -246,9 +246,28 @@ export class KeyCascade implements KeysApi {
 	 * Compact, structured counterpart to {@link KeyCascade.describe}; `env`
 	 * selects dedicated-only, alias-aware, or no environment fallback.
 	 */
-	source(provider: string, { env = "dedicated" }: AuthSourceOptions = {}): AuthSource | undefined {
+	source(provider: string, options?: AuthSourceOptions): AuthSource | undefined {
+		return this.#classifySource(provider, options, runtimeKey => runtimeKey !== undefined);
+	}
+
+	/**
+	 * Where a request made now would take its auth from. It answers as {@link KeyCascade.source}
+	 * does, with one difference: a runtime override counts only when it is non-empty, the test
+	 * {@link KeyCascade.peek} and the fallback apply before they select a runtime key. `source`
+	 * itself keeps its meaning, so no other reader moves.
+	 */
+	currentSource(provider: string, options?: AuthSourceOptions): AuthSource | undefined {
+		return this.#classifySource(provider, options, runtimeKey => Boolean(runtimeKey));
+	}
+
+	/** {@link KeyCascade.source}'s precedence, with `countsAsRuntime` deciding the first step. */
+	#classifySource(
+		provider: string,
+		{ env = "dedicated" }: AuthSourceOptions = {},
+		countsAsRuntime: (runtimeKey: string | undefined) => boolean,
+	): AuthSource | undefined {
 		if (providerPauseReason(provider) !== undefined) return undefined;
-		if (this.#deps.overrides.runtimeKey(provider) !== undefined) return { kind: "runtime", concrete: true };
+		if (countsAsRuntime(this.#deps.overrides.runtimeKey(provider))) return { kind: "runtime", concrete: true };
 		if (this.#deps.overrides.configKey(provider) !== undefined) return { kind: "config", concrete: true };
 		const bearing = this.#getAuthBearingCredentials(provider);
 		const concrete = bearing.length > 0 || this.#envConcrete(provider);

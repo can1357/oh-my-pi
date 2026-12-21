@@ -830,6 +830,11 @@ const streamOpenAIResponsesOnce = (
 				model,
 				options?.providerSessionState,
 			));
+			// A model with no root of its own takes OpenAI's. One whose root is set but blank resolved
+			// to nothing here, after every provider-specific rule: a request on it would be relative.
+			if (baseUrl !== undefined && !baseUrl.trim()) {
+				throw new AIError.ConfigurationError("OpenAI request setup did not resolve a base URL");
+			}
 			const resolvedBaseUrl = (baseUrl ?? "https://api.openai.com/v1").replace(/\/+$/, "");
 			const requestUrl = `${resolvedBaseUrl}/responses`;
 			let transportSessions = providerSessionState?.transports;
@@ -2078,8 +2083,8 @@ export function buildParams(
 	// Catalog pro aliases (`gpt-5.6-*-pro`): merge AFTER the compat policy so the
 	// mode survives every policy branch (disabled/omitted effort included) while
 	// keeping whatever effort/summary the policy produced — mode and effort are
-	// independent wire fields.
-	if (model.reasoningMode && !options?.forceReasoningOff) {
+	// independent wire fields. A model that does not reason sends neither.
+	if (model.reasoning && model.reasoningMode && !options?.forceReasoningOff) {
 		params.reasoning = { ...params.reasoning, mode: model.reasoningMode };
 	}
 	applyResponsesStableEffort(model, params, messages, options, providerSessionState);

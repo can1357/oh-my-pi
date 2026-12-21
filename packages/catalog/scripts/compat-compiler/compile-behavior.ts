@@ -4,7 +4,8 @@
  * Ports the o2 runtime-behavior grammar (openai-responses-heuristic,
  * model-operations, cursor-effort, cursor-model-parameter, quota-tiers,
  * hosted-default) and adds the pi-only nodes: api-routes, model-limits,
- * exclude-discovery-modes, exclude-models, plan-requirement, pricing-peer,
+ * exclude-discovery-modes, gateway-chat-ids, gateway-chat-modes,
+ * gateway-namespace, exclude-models, plan-requirement, pricing-peer,
  * retry-reset-timezone, spotlight-models, and role-defaults.
  * Every node kind is optional; per-node shapes are strict.
  */
@@ -12,6 +13,9 @@ import type {
 	CompiledApiRoutes,
 	CompiledBehavior,
 	CompiledExcludeDiscoveryModes,
+	CompiledGatewayChatIds,
+	CompiledGatewayChatModes,
+	CompiledGatewayNamespace,
 	CompiledExcludeModels,
 	CompiledMatchList,
 	CompiledModelLimits,
@@ -260,6 +264,45 @@ function parseExcludeDiscoveryModes(node: KdlNodeView): CompiledExcludeDiscovery
 	return { provider, modes };
 }
 
+function parseGatewayChatIds(node: KdlNodeView): CompiledGatewayChatIds {
+	ensureLeaf(node, ["provider"]);
+	if (node.props.filter(prop => prop.name === "provider").length !== 1) malformed(node);
+	const provider = requiredProp(node, "provider");
+	const ids = positionalStrings(node);
+	if (!provider || ids.length === 0 || new Set(ids).size !== ids.length) malformed(node);
+	return { provider, ids };
+}
+
+/** `gateway-chat-modes "<mode>" … provider="<id>"`: the entry modes that are the provider's chat at a gateway. */
+function parseGatewayChatModes(node: KdlNodeView): CompiledGatewayChatModes {
+	ensureLeaf(node, ["provider"]);
+	const provider = requiredProp(node, "provider");
+	const modes = positionalStrings(node);
+	if (!provider || modes.length === 0 || modes.some(mode => !mode) || new Set(modes).size !== modes.length) {
+		malformed(node);
+	}
+	return { provider, modes };
+}
+
+/**
+ * `gateway-namespace "<namespace>" … provider="<id>"`: namespaces, besides the provider's own id,
+ * under which a gateway lists its models. A namespace is the part of a listed id before its first `/`.
+ */
+function parseGatewayNamespace(node: KdlNodeView): CompiledGatewayNamespace {
+	ensureLeaf(node, ["provider"]);
+	const provider = requiredProp(node, "provider");
+	const namespaces = positionalStrings(node);
+	if (
+		!provider ||
+		namespaces.length === 0 ||
+		namespaces.some(namespace => !namespace || namespace.includes("/") || namespace === provider) ||
+		new Set(namespaces).size !== namespaces.length
+	) {
+		malformed(node);
+	}
+	return { provider, namespaces };
+}
+
 function parsePlanRequirement(node: KdlNodeView): CompiledPlanRequirement {
 	const children = ensureContainer(node, ["provider"]);
 	const provider = requiredProp(node, "provider");
@@ -325,6 +368,9 @@ export function compileBehavior(source: { file: string; text: string } | undefin
 		apiRoutes: [],
 		modelLimits: [],
 		excludeDiscoveryModes: [],
+		gatewayChatIds: [],
+		gatewayChatModes: [],
+		gatewayNamespaces: [],
 		excludeModels: [],
 		retiredProviders: [],
 		referenceIsolatedProviders: [],
@@ -416,6 +462,15 @@ export function compileBehavior(source: { file: string; text: string } | undefin
 				break;
 			case "exclude-discovery-modes":
 				behavior.excludeDiscoveryModes.push(parseExcludeDiscoveryModes(node));
+				break;
+			case "gateway-chat-ids":
+				behavior.gatewayChatIds.push(parseGatewayChatIds(node));
+				break;
+			case "gateway-chat-modes":
+				behavior.gatewayChatModes.push(parseGatewayChatModes(node));
+				break;
+			case "gateway-namespace":
+				behavior.gatewayNamespaces.push(parseGatewayNamespace(node));
 				break;
 			case "exclude-models":
 				behavior.excludeModels.push(parseExcludeModels(node));

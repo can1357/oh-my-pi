@@ -5,6 +5,7 @@ import { type ApiKey, NO_AUTH_SENTINEL, withAuth } from "../auth-retry";
 import * as AIError from "../error";
 import { modelHeaders } from "../images/shared";
 import { mergeHeaders } from "../providers/anthropic-headers";
+import { requestBaseUrl } from "../utils/request-base-url";
 import type { RerankRequest, RerankResult } from "./types";
 
 export interface RerankOptions {
@@ -97,10 +98,11 @@ export async function rerankOpenRouter(
 		...(request.returnDocuments !== undefined && { return_documents: request.returnDocuments }),
 	});
 	const fetchImpl = options.fetch ?? fetch;
+	const url = `${requestBaseUrl(model)}/rerank`;
 	const response = await withAuth(
 		options.apiKey,
 		async key => {
-			const attempt = await fetchImpl(`${model.baseUrl.replace(/\/+$/, "")}/rerank`, {
+			const attempt = await fetchImpl(url, {
 				method: "POST",
 				// A configured Authorization (any case) replaces the bearer, and a
 				// keyless provider's sentinel is never sent as one.

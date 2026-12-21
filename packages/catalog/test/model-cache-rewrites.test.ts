@@ -307,7 +307,7 @@ describe("model cache write churn", () => {
 	});
 
 	it("uses a plain snapshot offline until a compact refresh wins in every startup reader", () => {
-		const legacyPolicy = `app-${VERSION}:builder-2:rules-${rules.version}-${rules.hash}`;
+		const legacyPolicy = `app-${VERSION}:builder-3:rules-${rules.version}-${rules.hash}`;
 		const ids = [P, "absent"];
 		expect(areModelCacheRowsAbsent([P], dbPath)).toBe(true);
 		write(1_000, ["previous"]);

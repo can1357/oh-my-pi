@@ -170,7 +170,9 @@ table (current cache schema version 13).
   Endpoint-migration drop IDs are also folded into cache identity.
 - When network fetching is skipped, the cache is fresh and authoritative,
   restored headers are complete, and the static fingerprint matches,
-  `resolveProviderModels` can reuse the restored merge. Additive static
+  `resolveProviderModels` can reuse the restored merge. A seed that a scoped
+  override leaves at the vendor root (`vendorRootSeedIds`) takes its static
+  row there and in the full merge, never its cached one. Additive static
   catalogs still remove same-id cached contributions and merge their metrics;
   returned models also pass through variant collapsing.
 - `mergeModelSources` and `mergeDynamicModels` short-circuit empty-source

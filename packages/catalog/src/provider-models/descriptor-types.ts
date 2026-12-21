@@ -6,11 +6,23 @@ import type { Api, FetchImpl } from "../types";
 export type ModelManagerConfig = {
 	apiKey?: string;
 	baseUrl?: string;
+	/**
+	 * The APIs whose requests go to `baseUrl`, for an endpoint override scoped to them (a
+	 * models.yml provider `api`); undefined sends every API there. A row of another API keeps its
+	 * own request root.
+	 */
+	baseUrlApis?: readonly Api[];
 	fetch?: FetchImpl;
 	/** Fetch for the shared models.dev catalog; defaults to `fetch`. */
 	catalogFetch?: FetchImpl;
 	/** The supplied fetch already applies provider-specific authentication. */
 	authenticated?: boolean;
+	/**
+	 * `baseUrl` is not the vendor's own endpoint (a gateway, proxy or mirror): it
+	 * serves what its list names, and its description of a listed model outranks
+	 * the catalog's (`withEndpointDescription`).
+	 */
+	redirected?: boolean;
 };
 
 /**
@@ -32,6 +44,20 @@ export interface ProviderDescriptor {
 	allowUnauthenticated?: boolean;
 	/** When true, successful runtime discovery replaces bundled provider models instead of merging fallback-only IDs. */
 	dynamicModelsAuthoritative?: boolean;
+	/**
+	 * When true, the manager the factory builds for a keyed configuration makes
+	 * its discovery authoritative (`ModelManagerOptions.dynamicModelsAuthoritative`)
+	 * though the catalog entry does not (TypeSafe, Ollama Cloud, Cursor, LiteLLM).
+	 * Such a provider keeps its own roster rules at any endpoint.
+	 */
+	keyedDiscoveryAuthoritative?: boolean;
+	/**
+	 * False when the manager the factory builds for a key and a base URL has no
+	 * `fetchDynamicModels`: it never asks the endpoint it is configured at for a
+	 * model list (Vertex; Bedrock without AWS credentials; providers that serve
+	 * authored rows). Such a provider serves its catalog wherever it points.
+	 */
+	listsEndpointModels?: boolean;
 	/** Catalog discovery configuration. Only providers with this field participate in generate-models.ts. */
 	catalogDiscovery?: CatalogDiscoveryConfig;
 	/**

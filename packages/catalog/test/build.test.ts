@@ -859,6 +859,32 @@ describe("model cache materialized round trip", () => {
 		expect(byId(resolved.models, id)).toMatchObject(imageRunner);
 	});
 
+	cacheTest("keeps a cached bare runner wire id when its bundled row changes target", async cacheDbPath => {
+		const id = "black-forest-labs/FLUX-2-pro";
+		const options = {
+			...deepinfraModelManagerOptions({
+				fetch: async () => Response.json({ data: [{ id, metadata: { tags: ["chat"] } }] }),
+			}),
+			cacheDbPath,
+		};
+		const listed = byId((await resolveProviderModels(options, "online")).models, id);
+		expect(listed?.requestModelId ?? listed?.id).toBe(id);
+
+		const runner = getBundledModel("deepinfra", id)!;
+		const offline = await resolveProviderModels(
+			{
+				...options,
+				staticModels: [
+					{ ...toModelSpec(runner), name: "Updated runner", requestModelId: "bundled-unlisted-new-target" },
+				],
+			},
+			"offline",
+		);
+		const row = byId(offline.models, id);
+		expect(row).toMatchObject({ name: "Updated runner", kind: "image" });
+		expect(row?.requestModelId ?? row?.id).toBe(id);
+	});
+
 	cacheTest("preserves static long-context pricing through dynamic refresh and cache restore", async cacheDbPath => {
 		const longContext = { inputThreshold: 272_000, input: 2, output: 3, cacheRead: 0.2, cacheWrite: 2.5 };
 		const cost = { input: 1, output: 2, cacheRead: 0.1, cacheWrite: 1.25, longContext };

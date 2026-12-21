@@ -56,7 +56,7 @@ function responsesUrl(model: Model<Api>): string {
 		model.api === "openai-codex-responses" || model.provider === "openai-codex"
 			? CODEX_BASE_URL
 			: DEFAULT_OPENAI_BASE_URL;
-	const baseUrl = (model.baseUrl || fallback).replace(/\/+$/, "");
+	const baseUrl = (model.baseUrl?.trim() || fallback).replace(/\/+$/, "");
 	if (model.api !== "openai-codex-responses" && model.provider !== "openai-codex") {
 		return `${baseUrl}/responses`;
 	}

@@ -473,3 +473,32 @@ it("ignores adaptive_thinking outside anthropic-messages and preserves Copilot r
 		contextWindow: 500_000,
 	});
 });
+
+it("sends a 1M sibling under the id its base was listed under", async () => {
+	const listed = `github-copilot/${opus}`;
+	const tiered = (id: string) => row(id, 1_000_000, 64_000, undefined, contextTier(200_000, 936_000));
+	const wire = async (...data: object[]) =>
+		Object.fromEntries(
+			((await host(...data).fetchDynamicModels?.()) ?? []).map(spec => [spec.id, spec.requestModelId ?? spec.id]),
+		);
+	// A listing under the provider's prefix is its own row, and its sibling is sent under that id.
+	expect(await wire(tiered(listed))).toEqual({ [listed]: listed, [`${listed}-1m`]: listed });
+	// Control: a bare listing sends its own id for both rows.
+	expect(await wire(tiered(opus))).toEqual({ [opus]: opus, [longOpus]: opus });
+});
+
+it("keeps each listing's own sibling when a model is listed both ways", async () => {
+	const listed = `github-copilot/${opus}`;
+	const tiered = (id: string) => row(id, 1_000_000, 64_000, undefined, contextTier(200_000, 936_000));
+	// A 400K window and no billed tiers: it synthesizes no `-1m` sibling.
+	const untiered = (id: string) => row(id, 400_000, 64_000);
+	const ids = async (...data: object[]) => (await host(...data).fetchDynamicModels?.())?.map(spec => spec.id).sort();
+	// Each listing is its own row in either order; only the listing that reports a long tier adds a sibling.
+	for (const data of [
+		[tiered(listed), untiered(opus)],
+		[untiered(opus), tiered(listed)],
+	]) {
+		expect(await ids(...data)).toEqual([opus, listed, `${listed}-1m`]);
+	}
+	expect(await ids(untiered(listed), tiered(opus))).toEqual([opus, longOpus, listed]);
+});

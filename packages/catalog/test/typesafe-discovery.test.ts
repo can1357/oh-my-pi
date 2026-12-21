@@ -30,7 +30,7 @@ describe("TypeSafe model discovery", () => {
 		});
 		const models = await fetchTypeSafeModels({ apiKey: "ts-secret", baseUrl: "https://typesafe.test/", fetch });
 		expect(calls.map(call => [call.url, call.init?.method, call.init?.headers])).toEqual([
-			["https://typesafe.test/v1/models", "GET", { Accept: "application/json", Authorization: "Bearer ts-secret" }],
+			["https://typesafe.test/v1/models", "GET", { Accept: "application/json", authorization: "Bearer ts-secret" }],
 		]);
 		expect(models).toEqual([judge("jev-latest", "TypeSafe jev"), judge("jev-fast", "TypeSafe jev Fast")]);
 	});

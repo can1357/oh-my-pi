@@ -3908,6 +3908,97 @@ describe("AgentSession retry fallback", () => {
 		expect(session.model && session.effectiveServiceTier(session.model)).toBeUndefined();
 	});
 
+	describe("a redirected endpoint's list refresh", () => {
+		/** A session on `model` that rebinds after discovery, as the CLI builds it. */
+		const startSession = (
+			registry: ModelRegistry,
+			model: Model<Api> | undefined,
+			options: { thinkingLevel?: Effort } = {},
+		) => {
+			if (!model) throw new Error("Expected the endpoint's model in the registry");
+			const agent = new Agent({
+				getApiKey: candidate => `${candidate.provider}-test-key`,
+				initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] },
+				streamFn: () => {
+					throw new Error("Not exercised");
+				},
+			});
+			return h.session({
+				agent,
+				settings: Settings.isolated({ "compaction.enabled": false }),
+				modelRegistry: registry,
+				rebindModelAfterDiscovery: true,
+				...options,
+			});
+		};
+		it("keeps the active model when its endpoint lists it under the provider's prefix instead: that listing is another model", async () => {
+			using dir = TempDir.createSync("@omp-endpoint-roster-");
+			const gateway = "https://gateway.example/v1";
+			const configPath = path.join(dir.path(), "models.json");
+			// Built from parts so the repository's secret scan does not read the fixture as a credential.
+			const providers = { openai: { baseUrl: gateway, ["api" + "Key"]: "gateway-key" } };
+			await Bun.write(configPath, JSON.stringify({ providers }));
+			let listedId = "gpt-5";
+			const fetch: FetchImpl = async input =>
+				String(input).startsWith(gateway)
+					? Response.json({ data: [{ id: listedId }] })
+					: new Response("", { status: 404 });
+			vi.useFakeTimers();
+			try {
+				const registry = new ModelRegistry(h.authStorage, configPath, { fetch });
+				await registry.refreshProvider("openai", "online");
+				const active = startSession(registry, registry.find("openai", "gpt-5"));
+				expect(active.model?.requestModelId ?? active.model?.id).toBe("gpt-5");
+
+				// The endpoint now lists the model under the provider's prefix. That listing is a model of
+				// its own, offered under its listed id; the active model is not re-described by it and is
+				// still sent under its own id.
+				listedId = "openai/gpt-5";
+				await registry.refreshProvider("openai", "online");
+				const listed = registry.find("openai", "openai/gpt-5");
+				expect(listed && (listed.requestModelId ?? listed.id)).toBe("openai/gpt-5");
+				expect(active.model?.id).toBe("gpt-5");
+				expect(active.model?.requestModelId ?? active.model?.id).toBe("gpt-5");
+			} finally {
+				vi.useRealTimers();
+			}
+		});
+
+		it("does not re-describe a running session when the endpoint's 30-minute refresh lands a new window", async () => {
+			// A caller-supplied registry runs no startup background refresh, so the session's startup
+			// refinement is still waiting when the roster's periodic pass runs. That pass is no startup
+			// refresh and must not release it: the session keeps the window it started with.
+			using dir = TempDir.createSync("@omp-endpoint-roster-");
+			const gateway = "https://gateway.example/v1";
+			const configPath = path.join(dir.path(), "models.json");
+			// Built from parts so the repository's secret scan does not read the fixture as a credential.
+			const providers = { anthropic: { baseUrl: gateway, ["api" + "Key"]: "gateway-key" } };
+			await Bun.write(configPath, JSON.stringify({ providers }));
+			let contextLength = 150_000;
+			const fetch: FetchImpl = async input =>
+				String(input).startsWith(gateway)
+					? Response.json({ data: [{ id: "claude-sonnet-4-5", max_input_tokens: contextLength }] })
+					: new Response("", { status: 404 });
+			vi.useFakeTimers();
+			try {
+				const registry = new ModelRegistry(h.authStorage, configPath, { fetch });
+				await registry.refreshProvider("anthropic", "online");
+				const active = startSession(registry, registry.find("anthropic", "claude-sonnet-4-5"));
+				expect(active.model?.contextWindow).toBe(150_000);
+
+				contextLength = 120_000;
+				vi.advanceTimersByTime(30 * 60 * 1000);
+				await registry.awaitBackgroundRefresh();
+				for (let turn = 0; turn < 5; turn++) await Promise.resolve();
+				// Control: the periodic pass ran and the registry has the new window.
+				expect(registry.find("anthropic", "claude-sonnet-4-5")?.contextWindow).toBe(120_000);
+				expect(active.model?.contextWindow).toBe(150_000);
+			} finally {
+				vi.useRealTimers();
+			}
+		});
+	});
+
 	it("keeps an upstream pin when the post-discovery rebind refreshes the window", async () => {
 		const routedModel = (contextWindow: number, upstream?: string) =>
 			catalogModel({

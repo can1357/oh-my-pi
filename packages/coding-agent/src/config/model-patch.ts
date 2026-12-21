@@ -29,6 +29,8 @@ export interface ProviderOverride {
 	guardrailVersion?: Model<Api>["guardrailVersion"];
 	guardrailTrace?: Model<Api>["guardrailTrace"];
 	requestMetadata?: Model<Api>["requestMetadata"];
+	/** models.yml `gateway`: the `baseUrl` is a LiteLLM model gateway whose list is the roster. */
+	gateway?: "litellm";
 }
 
 /**
@@ -283,6 +285,7 @@ export interface ModelPatch {
  *   transport metadata must not be re-merged (see `#mergeCustomModels`).
  */
 type ModelTransportPolicy = "merge" | "replace";
+
 export function applyModelPatch(base: Model<Api>, patch: ModelPatch, transport: ModelTransportPolicy): Model<Api> {
 	const result = { ...base };
 	if (patch.name !== undefined) result.name = patch.name;
@@ -290,6 +293,15 @@ export function applyModelPatch(base: Model<Api>, patch: ModelPatch, transport: 
 	if (patch.kind !== undefined) {
 		result.kind = patch.kind;
 		result.kindConfig = patch.kind;
+	}
+	// A configured capability that enables reasoning (`reasoning: true`, or `thinking` without
+	// `reasoning`) replaces discovery's verdict that the endpoint lists none of the row's effort
+	// routes. A `trustExplicitThinkingOnly` that the provider config or the catalog set is not
+	// that verdict: it stays in the merged compat.
+	const enablesReasoning = patch.reasoning === true || (patch.reasoning === undefined && patch.thinking !== undefined);
+	if (base.effortsUnlisted && enablesReasoning) {
+		delete result.effortsUnlisted;
+		result.reasoning = true;
 	}
 	if (patch.reasoning !== undefined) {
 		result.reasoning = patch.reasoning;
@@ -309,6 +321,23 @@ export function applyModelPatch(base: Model<Api>, patch: ModelPatch, transport: 
 	}
 	if (patch.contextWindow !== undefined) result.contextWindow = patch.contextWindow;
 	if (patch.maxTokens !== undefined) result.maxTokens = patch.maxTokens;
+	if (result.endpointDescription) {
+		// A configured limit, input, reasoning or kind outranks what the endpoint said, on later rebuilds too,
+		// and so does an api that runs another task than the endpoint's.
+		const { contextWindow, maxTokens, input, reasoning, kind } = result.endpointDescription;
+		const apiRunsKind =
+			patch.api === undefined ||
+			(kind !== undefined && (runnerApiKind(patch.api) ?? kind) === kind && apiServesKind(patch.api, kind));
+		const described = {
+			...(patch.contextWindow === undefined && contextWindow !== undefined && { contextWindow }),
+			...(patch.maxTokens === undefined && maxTokens !== undefined && { maxTokens }),
+			...(patch.input === undefined && input !== undefined && { input }),
+			...(patch.reasoning === undefined && patch.thinking === undefined && reasoning !== undefined && { reasoning }),
+			...(patch.kind === undefined && apiRunsKind && kind !== undefined && { kind }),
+		};
+		if (Object.keys(described).length > 0) result.endpointDescription = described;
+		else delete result.endpointDescription;
+	}
 	if (patch.omitMaxOutputTokens !== undefined) result.omitMaxOutputTokens = patch.omitMaxOutputTokens;
 	if (patch.preferWebsockets !== undefined) result.preferWebsockets = patch.preferWebsockets;
 	if (patch.contextPromotionTarget !== undefined) result.contextPromotionTarget = patch.contextPromotionTarget;
@@ -377,13 +406,102 @@ export function applyModelPatch(base: Model<Api>, patch: ModelPatch, transport: 
 	// Capacity already includes registry policy and runtime metadata; rebuilding
 	// compat must not replace it with the catalog's baseline limits.
 	built.contextWindow = result.contextWindow;
-	built.maxTokens = result.maxTokens;
+	if (patch.maxTokens !== undefined) setOutputCap(built, { cap: patch.maxTokens, authored: true });
+	else setOutputCap(built, outputCap(base));
 	// Explicit input and cost patches outrank catalog corrections.
 	if (patch.input !== undefined) built.input = patch.input;
 	// Patches never change model identity. Preserve already-resolved pricing,
 	// including earlier custom prices and the deliberate absence of a schedule.
 	built.cost = result.cost;
 	return built;
+}
+
+/**
+ * Rebuilds the built `model` from `spec`, a change the catalog does not read (its
+ * transport, its Bedrock request fields). Its window, output, input and price already
+ * hold registry policy, the endpoint's description and configured overrides; a fresh
+ * build would put the catalog's corrections back over them.
+ */
+export function rebuildKeepingCapacity(model: Model<Api>, spec: ModelSpec<Api>): Model<Api> {
+	const built = buildModel(spec);
+	built.contextWindow = model.contextWindow;
+	setOutputCap(built, outputCap(model));
+	built.input = model.input;
+	built.cost = model.cost;
+	return built;
+}
+
+/** `model` with the context window `window`, its output cap fitted to it as {@link applyModelPatch} fits one. */
+export function withContextWindow(model: Model<Api>, window: number | null): Model<Api> {
+	const resized = { ...model, contextWindow: window };
+	setOutputCap(resized, outputCap(model));
+	return resized;
+}
+
+/** Copies the output cap `from` keeps onto `to`, a copy that dropped it (`structuredClone`). */
+export function keepOutputCap(from: Model<Api>, to: Model<Api>): void {
+	const kept = Reflect.get(from, kOutputCap);
+	if (kept !== undefined) Reflect.set(to, kOutputCap, kept);
+}
+
+/** Serves `built` with a configured `maxTokens`, sent as written and kept across later patches. */
+export function setAuthoredOutputCap(built: Model<Api>, maxTokens: number | null): void {
+	setOutputCap(built, { cap: maxTokens, authored: true });
+}
+
+/** The output-cap record `model` keeps, as plain data a serialized copy carries (`restoreOutputCapRecord`). */
+export function outputCapRecord(model: Model<Api>): OutputCapRecord | undefined {
+	return Reflect.get(model, kOutputCap) as OutputCapRecord | undefined;
+}
+
+/** Puts back on `model`, a serialized copy of a row, the record `outputCapRecord` read from that row. */
+export function restoreOutputCapRecord(model: Model<Api>, record: OutputCapRecord): void {
+	Object.defineProperty(model, kOutputCap, { value: record, enumerable: true, configurable: true, writable: true });
+}
+
+/** A row's output cap: the cap it states or was configured with, before its window lowered it. */
+export interface OutputCap {
+	cap: number | null;
+	/** A configured `maxTokens` is sent as written: it is not stopped at the window. */
+	authored: boolean;
+}
+
+export interface OutputCapRecord extends OutputCap {
+	/** The window and served cap the record was made for; a copy that changed either without it is stale. */
+	window: number | null;
+	served: number | null;
+}
+
+/** A symbol-keyed own property, so the row copies the registry makes (`{ ...model }`) keep it. */
+const kOutputCap = Symbol("model-patch.outputCap");
+
+/**
+ * `model`'s output cap. Without a record that still matches the row (a fresh build,
+ * a serialized row from the cache or a worker, or a copy that changed the row), a cap
+ * equal to the window may be an endpoint's listed cap the window lowered.
+ */
+function outputCap(model: Model<Api>): OutputCap {
+	const kept = Reflect.get(model, kOutputCap) as OutputCapRecord | undefined;
+	if (kept && kept.window === model.contextWindow && kept.served === model.maxTokens) return kept;
+	const served = model.maxTokens;
+	const described = model.endpointDescription?.maxTokens;
+	if (served !== null && served === model.contextWindow && described !== undefined && described > served) {
+		return { cap: described, authored: false };
+	}
+	return { cap: served, authored: false };
+}
+
+/**
+ * Serves `built` with the output cap `{ cap, authored }`. An output cap past the window
+ * cannot be served, so a stated cap stops at the window; the record keeps the whole cap,
+ * so a later, wider window (a price tier's extended row, a scope's refit) gives it back.
+ */
+function setOutputCap(built: Model<Api>, { cap, authored }: OutputCap): void {
+	const window = built.contextWindow;
+	const served = !authored && cap !== null && window !== null && cap > window ? window : cap;
+	built.maxTokens = served;
+	const record: OutputCapRecord = { cap, authored, window, served };
+	Object.defineProperty(built, kOutputCap, { value: record, enumerable: true, configurable: true, writable: true });
 }
 
 /**

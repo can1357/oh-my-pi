@@ -637,6 +637,13 @@ export class NativeJudge implements Judge {
 	): Promise<{ payload: unknown; headers: Headers }> {
 		const endpoint = this.#endpoint(key);
 		const target = this.#wire.target(`${endpoint.baseUrl}${this.#basePath}`, this.model, endpoint.key);
+		// `baseUrl` already took the TypeSafe endpoint when the caller named none (the constructor),
+		// a Copilot credential may name its own host (`#endpoint`), and a wire with a vendor root of its
+		// own (Stencil's, SubQ's System One) takes it for a blank one. Only a target that is still not
+		// an absolute URL has no root, and is never sent.
+		if (!URL.canParse(target.url)) {
+			throw new AIError.ConfigurationError(`${this.label} did not resolve a base URL`);
+		}
 		const headers: Record<string, string> = {
 			...this.#headers,
 			...requestHeaders,

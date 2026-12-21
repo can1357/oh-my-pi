@@ -56,8 +56,9 @@ function buildRequestBody(params: SearchParams): Record<string, unknown> {
 	};
 	// Effort follows the web role's level; `mode` is the catalog pro alias. The
 	// fields are independent, and undefined members drop out of the JSON body.
+	// A model that does not reason sends neither.
 	const effort = searchReasoningEffort(params.model, params.thinkingLevel);
-	const mode = params.model.reasoningMode;
+	const mode = params.model.reasoning ? params.model.reasoningMode : undefined;
 	if (effort !== undefined || mode) body.reasoning = { effort, mode };
 	if (params.maxOutputTokens !== undefined) body.max_output_tokens = params.maxOutputTokens;
 	return body;

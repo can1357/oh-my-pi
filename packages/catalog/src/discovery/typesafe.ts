@@ -1,3 +1,4 @@
+import { listRequestCredentials } from "../provider-models/list-credentials";
 import type { FetchImpl, ModelSpec } from "../types";
 import { discoveryFetch, isRecord } from "../utils";
 
@@ -79,7 +80,7 @@ export async function fetchTypeSafeModels(
 			method: "GET",
 			headers: {
 				Accept: "application/json",
-				Authorization: `Bearer ${options.apiKey}`,
+				...listRequestCredentials("bearer", options.apiKey).headers,
 			},
 			signal: options.signal,
 		});

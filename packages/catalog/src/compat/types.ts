@@ -320,6 +320,33 @@ export interface CompiledExcludeDiscoveryModes {
 	modes: string[];
 }
 
+/**
+ * Exact ids a LiteLLM gateway lists with `mode: chat` that one provider serves on its own
+ * chat API at that gateway (`gateway: litellm`), where its id rule would not admit them.
+ */
+export interface CompiledGatewayChatIds {
+	provider: string;
+	ids: string[];
+}
+
+/**
+ * The `mode` values that make a LiteLLM gateway's entry a chat model of one provider's own gateway
+ * API when the provider is at that gateway (`gateway: litellm`).
+ */
+export interface CompiledGatewayChatModes {
+	provider: string;
+	modes: string[];
+}
+
+/**
+ * Namespaces, besides the provider's own id, under which a LiteLLM gateway lists one provider's
+ * models (Google's `vertex_ai/…`).
+ */
+export interface CompiledGatewayNamespace {
+	provider: string;
+	namespaces: string[];
+}
+
 /** Provider plan-requirement tiers keyed by matcher token lists. */
 export interface CompiledPlanRequirement {
 	provider: string;
@@ -356,6 +383,9 @@ export interface CompiledBehavior {
 	apiRoutes: CompiledApiRoutes[];
 	modelLimits: CompiledModelLimits[];
 	excludeDiscoveryModes: CompiledExcludeDiscoveryModes[];
+	gatewayChatIds: CompiledGatewayChatIds[];
+	gatewayChatModes: CompiledGatewayChatModes[];
+	gatewayNamespaces: CompiledGatewayNamespace[];
 	excludeModels: CompiledExcludeModels[];
 	planRequirements: CompiledPlanRequirement[];
 	pricingPeers: CompiledPricingPeer[];

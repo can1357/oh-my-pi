@@ -1,5 +1,7 @@
 import { describe, expect, test } from "bun:test";
+import { compileBehavior } from "../scripts/compat-compiler/compile-behavior";
 import rules from "../src/compat/rules.json";
+import type { CompiledBehavior } from "../src/compat/types";
 import { getBundledModels, getBundledProviders } from "../src/models";
 
 /**
@@ -67,6 +69,7 @@ function collectReferencedProviders(): Map<string, string> {
 		behavior.apiRoutes,
 		behavior.modelLimits,
 		behavior.excludeDiscoveryModes,
+		behavior.gatewayChatIds,
 		behavior.excludeModels,
 		behavior.planRequirements,
 		behavior.retryResetTimezones,
@@ -126,5 +129,38 @@ describe("compat rules conformance", () => {
 			}
 		}
 		expect(offenders).toEqual([]);
+	});
+});
+
+describe("runtime behavior compiler", () => {
+	/** Compiles `nodes` as the children of `runtime/behavior.kdl`'s root, keeping the error it reports. */
+	const compile = (nodes: readonly string[]): { behavior?: CompiledBehavior; error?: unknown } => {
+		try {
+			return {
+				behavior: compileBehavior({ file: "runtime/behavior.kdl", text: `behavior {\n${nodes.join("\n")}\n}\n` }),
+			};
+		} catch (error) {
+			return { error };
+		}
+	};
+
+	test("the gateway list's chat modes and Google's vertex_ai namespace are behavior nodes", () => {
+		const compiled = compile([
+			'gateway-chat-modes "chat" provider="anthropic"',
+			'gateway-chat-modes "chat" provider="google"',
+			'gateway-chat-modes "responses" provider="openai"',
+			'gateway-namespace "vertex_ai" provider="google"',
+		]);
+		expect(compiled.error).toBeUndefined();
+		expect(compiled.behavior).toMatchObject({
+			gatewayChatModes: [
+				{ provider: "anthropic", modes: ["chat"] },
+				{ provider: "google", modes: ["chat"] },
+				{ provider: "openai", modes: ["responses"] },
+			],
+			gatewayNamespaces: [{ provider: "google", namespaces: ["vertex_ai"] }],
+		});
+		// Control: a node the compiler does not know is an error it reports, so the absence above is not a blind catch.
+		expect(compile(['gateway-chat-mode "chat" provider="anthropic"']).error).toBeDefined();
 	});
 });
