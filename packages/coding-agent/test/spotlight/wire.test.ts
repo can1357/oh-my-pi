@@ -630,6 +630,65 @@ describe("spotlight access verdicts in agent.db", () => {
 			expect(spotlightAccess(url, apiKey, other)).toBe("denied");
 		},
 	);
+
+	it("lifts a 402 within a minute once the account subscribes, re-checking with a bodyless GET", async () => {
+		const url = "http://plan-recheck-db.test/v1/spotlight";
+		const apiKey = "sk-stencil-plan-recheck";
+		const { storage, open } = agentDb();
+		let subscribed = false;
+		const answer = vi.fn(async (_url: unknown, init?: RequestInit) => {
+			if (!subscribed) {
+				return Response.json(
+					{ error: "plan_required", message: "An active omp pass plan is required." },
+					{ status: 402 },
+				);
+			}
+			if (init?.method === "GET") return new Response(null, { status: 204 });
+			return Response.json({ answers: { line: { scores: [0.5] } }, usage: { input_tokens: 1 } });
+		});
+		const fetch = asGlobalFetch(answer);
+		await client(url, apiKey, storage, fetch).probeAccess();
+		expect(spotlightAccess(url, apiKey, storage)).toBe("denied");
+
+		subscribed = true;
+		// Before the re-check is due, nothing is sent.
+		const ranker = client(url, apiKey, open(), fetch);
+		expect((await scoreOnce(ranker)).scores).toBeNull();
+		expect(answer).toHaveBeenCalledTimes(1);
+
+		const now = Date.now() + 61_000;
+		vi.spyOn(Date, "now").mockReturnValue(now);
+		const later = open();
+		expect(spotlightAccess(url, apiKey, later)).toBe("unknown");
+		await client(url, apiKey, later, fetch).probeAccess();
+		expect(answer).toHaveBeenCalledTimes(2);
+		expect(answer.mock.calls[1][1]?.method).toBe("GET");
+		expect(spotlightAccess(url, apiKey, open())).toBe("granted");
+		expect((await scoreOnce(client(url, apiKey, open(), fetch))).scores).toEqual([0.5]);
+	});
+
+	it("re-checks a due 402 from a refused ranking without sending the ranking", async () => {
+		const url = "http://plan-rank-recheck-db.test/v1/spotlight";
+		const apiKey = "sk-stencil-plan-rank-recheck";
+		const { storage, open } = agentDb();
+		let subscribed = false;
+		const answer = vi.fn(async (_url: unknown, init?: RequestInit) => {
+			if (!subscribed) return Response.json({ error: "plan_required", message: "No plan." }, { status: 402 });
+			if (init?.method === "GET") return new Response(null, { status: 204 });
+			return Response.json({ answers: { line: { scores: [0.5] } }, usage: { input_tokens: 1 } });
+		});
+		const fetch = asGlobalFetch(answer);
+		await client(url, apiKey, storage, fetch).probeAccess();
+		subscribed = true;
+		vi.spyOn(Date, "now").mockReturnValue(Date.now() + 61_000);
+
+		const ranker = client(url, apiKey, open(), fetch);
+		expect((await scoreOnce(ranker)).scores).toBeNull();
+		// Joins the background re-check the refused ranking started.
+		await ranker.probeAccess();
+		expect(answer.mock.calls.slice(1).map(call => call[1]?.method)).toEqual(["GET"]);
+		expect((await scoreOnce(ranker)).scores).toEqual([0.5]);
+	});
 });
 
 describe("spotlight refusals from in front of Cloud", () => {
