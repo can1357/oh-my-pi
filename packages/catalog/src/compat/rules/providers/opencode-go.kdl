@@ -72,11 +72,18 @@ provider "opencode-go" {
 		thinking-mode "google-level"
 		thinking-efforts "low" "medium" "high"
 		thinking-requires-effort #true
-		input-modalities "text" "image"
 		limits-patch {
 			context-window 1048576
 			max-tokens 65536
 		}
+	}
+	// Go forwards inline audio and video. Measured 2026-12-23: Gemini takes both, as its class declares. MiMo takes
+	// both and GLM video. Kimi K3 rejects either, and K3.1 Pro does not see a video that `read` returns.
+	models "mimo-v2.6-flash" {
+		input-modalities "text" "image" "audio" "video"
+	}
+	models "glm-5.3-flash" {
+		input-modalities "text" "image" "video"
 	}
 	// Replaces the OpenCode reasoning-model whenThinking fallback object.
 	when-thinking {

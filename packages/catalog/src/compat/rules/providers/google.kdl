@@ -2,6 +2,7 @@
 
 provider "google" {
 	default-model "gemini-4-neon"
+	native-tool-calls #true
 	env "GEMINI_API_KEY"
 	kind-apis {
 		image "google-generative-ai"
