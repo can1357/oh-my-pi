@@ -33,7 +33,7 @@ const BUN_TEST_RUNNER = ((): boolean => {
 	}
 })();
 
-/** True in a process Bun's test runner runs test files in (see {@link BUN_TEST_RUNNER}). */
+/** @internal True in a process Bun's test runner runs test files in (see {@link BUN_TEST_RUNNER}). */
 export function isBunTestRunner(): boolean {
 	return BUN_TEST_RUNNER;
 }
