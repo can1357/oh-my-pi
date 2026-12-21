@@ -56,6 +56,34 @@ describe("wrapToolWithMetaNotice idempotency", () => {
 		}
 	});
 
+	async function withSpillContext(
+		run: (context: AgentToolContext, manager: SessionManager) => Promise<void>,
+	): Promise<void> {
+		const dir = await fs.mkdtemp(path.join(os.tmpdir(), "output-meta-spill-"));
+		tempDirs.push(dir);
+		const manager = SessionManager.inMemory(dir);
+		try {
+			const context: AgentToolContext = {
+				sessionManager: manager,
+				settings: Settings.isolated({
+					"tools.artifactSpillThreshold": 1,
+					"tools.artifactTailBytes": 1,
+					"tools.artifactHeadBytes": 0,
+					"tools.artifactTailLines": 5,
+				}),
+				modelRegistry: new ModelRegistry(await AuthStorage.create(":memory:"), path.join(dir, "models.yml")),
+				model: undefined,
+				isIdle: () => true,
+				hasQueuedMessages: () => false,
+				abort: () => {},
+			};
+			await run(context, manager);
+		} finally {
+			await manager.close();
+			await fs.rm(path.join(os.tmpdir(), "omp-local", manager.getSessionId()), { recursive: true, force: true });
+		}
+	}
+
 	it("does not duplicate notices when a wrapper shallow-clones details.meta and appends a trailing block", async () => {
 		const inner = makeTool("native_bash", async () => ({
 			content: [{ type: "text", text: "tail output" }],
@@ -95,6 +123,86 @@ describe("wrapToolWithMetaNotice idempotency", () => {
 		expect(text.match(/\[Showing lines [^\]]+\]/g) ?? []).toHaveLength(1);
 		expect((result.details as { meta?: OutputMeta } | undefined)?.meta?.truncation?.artifactId).toBe("4");
 	});
+
+	it("appends a notice when an outer wrapper edits the delegated text block in place", async () => {
+		const inner = makeTool("native_grep", async () => ({
+			content: [{ type: "text", text: "original matches" }],
+			details: { meta: outputMeta().matchLimit(5, 10).get() },
+		}));
+		const outer = makeTool("grep", async (id, params, signal, onUpdate, ctx) => {
+			const native = await inner.execute(id, params, signal, onUpdate, ctx);
+			const first = native.content[0];
+			if (first?.type === "text") first.text = "replacement summary";
+			return native;
+		});
+
+		const result = await outer.execute("call-1", {});
+		const text = textOf(result);
+		expect(text).toContain("replacement summary");
+		expect(text.match(/\[5 matches limit reached\. Use limit=10 for more\]/g) ?? []).toHaveLength(1);
+	});
+
+	it("does not re-spill or duplicate notices when a delegated body is just under the spill threshold", async () => {
+		await withSpillContext(async context => {
+			// 1010 bytes is under the 1024-byte threshold, while body + matchLimit notice exceeds it.
+			const body = "a".repeat(1010);
+			const inner = makeTool("native_grep", async () => ({
+				content: [{ type: "text", text: body }],
+				details: { meta: outputMeta().matchLimit(5, 10).get() },
+			}));
+			const outer = makeTool("grep", async (id, params, signal, onUpdate, ctx) =>
+				inner.execute(id, params, signal, onUpdate, ctx),
+			);
+
+			const result = await outer.execute("call-1", {}, undefined, undefined, context);
+			const text = textOf(result);
+			expect(text.match(/5 matches limit reached\. Use limit=10 for more/g) ?? []).toHaveLength(1);
+			const meta = (result.details as { meta?: OutputMeta } | undefined)?.meta;
+			expect(meta?.truncation).toBeUndefined();
+		});
+	});
+
+	it.each(["before", "after"] as const)(
+		"excludes an embedded inner notice from the saved artifact and preserves unrelated notice-like text (%s)",
+		async position => {
+			await withSpillContext(async (context, manager) => {
+				const unrelatedNoticeLine = "[5 matches limit reached. Use limit=10 for more]";
+				const unrelatedBlock = { type: "text" as const, text: `fixture ${unrelatedNoticeLine}` };
+				const inner = makeTool("native_grep", async () => ({
+					content: [{ type: "text", text: "match body" }],
+					details: { meta: outputMeta().matchLimit(5, 10).get() },
+				}));
+				const outer = makeTool("grep", async (id, params, signal, onUpdate, ctx) => {
+					const native = await inner.execute(id, params, signal, onUpdate, ctx);
+					const first = native.content[0];
+					const extra = Array.from({ length: 200 }, (_, i) => `summary line ${i + 1}`).join("\n");
+					if (first?.type === "text") first.text += `\n${extra}`;
+					return {
+						...native,
+						content:
+							position === "before" ? [unrelatedBlock, ...native.content] : [...native.content, unrelatedBlock],
+					};
+				});
+
+				const result = await outer.execute("call-1", {}, undefined, undefined, context);
+				const text = textOf(result);
+				// When the unrelated block is appended after the delegated body, it sits in the tail alongside the final notice.
+				expect(text.match(/5 matches limit reached\. Use limit=10 for more/g) ?? []).toHaveLength(
+					position === "before" ? 1 : 2,
+				);
+
+				const artifactId = (result.details as { meta?: OutputMeta } | undefined)?.meta?.truncation?.artifactId;
+				expect(artifactId).toBeDefined();
+				const artifactPath = path.join(os.tmpdir(), "omp-local", manager.getSessionId(), `${artifactId}.log`);
+				const artifactText = await Bun.file(artifactPath).text();
+				expect(artifactText).toContain("match body");
+				expect(artifactText).toContain("summary line 200");
+				// Legitimate notice-like text in the unrelated block survives, while the generated inner notice was stripped.
+				expect(artifactText.match(/5 matches limit reached\. Use limit=10 for more/g) ?? []).toHaveLength(1);
+				expect(artifactText).toContain(`fixture ${unrelatedNoticeLine}`);
+			});
+		},
+	);
 
 	it("does not duplicate notices when secret redaction clones a delegated result", async () => {
 		const secret = "DELEGATED_SUPER_SECRET_TOKEN";
@@ -154,25 +262,7 @@ describe("wrapToolWithMetaNotice idempotency", () => {
 	});
 
 	it("spills and appends a fresh truncation notice when an outer wrapper expands a small delegated result", async () => {
-		const dir = await fs.mkdtemp(path.join(os.tmpdir(), "output-meta-spill-"));
-		tempDirs.push(dir);
-		const manager = SessionManager.inMemory(dir);
-		try {
-			const context: AgentToolContext = {
-				sessionManager: manager,
-				settings: Settings.isolated({
-					"tools.artifactSpillThreshold": 1,
-					"tools.artifactTailBytes": 1,
-					"tools.artifactHeadBytes": 0,
-					"tools.artifactTailLines": 5,
-				}),
-				modelRegistry: new ModelRegistry(await AuthStorage.create(":memory:"), path.join(dir, "models.yml")),
-				model: undefined,
-				isIdle: () => true,
-				hasQueuedMessages: () => false,
-				abort: () => {},
-			};
-
+		await withSpillContext(async context => {
 			const inner = makeTool("native_grep", async () => ({
 				content: [{ type: "text", text: "small result" }],
 				details: { meta: outputMeta().sourcePath("sample.txt").get() },
@@ -192,9 +282,6 @@ describe("wrapToolWithMetaNotice idempotency", () => {
 			const meta = (result.details as { meta?: OutputMeta } | undefined)?.meta;
 			expect(meta?.truncation?.artifactId).toBeDefined();
 			expect(meta?.source).toEqual({ type: "path", value: "sample.txt" });
-		} finally {
-			await manager.close();
-			await fs.rm(path.join(os.tmpdir(), "omp-local", manager.getSessionId()), { recursive: true, force: true });
-		}
+		});
 	});
 });
