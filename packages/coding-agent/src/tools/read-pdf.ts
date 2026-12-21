@@ -28,6 +28,8 @@ const viewerFrame = await wait(async () => {
 		try {
 			// A frame the viewer adds can stay without a JavaScript context (its embed's), and an evaluate there never
 			// settles: probe each one briefly, so the next poll reaches the viewer instead of waiting out the render.
+			// Every poll probes afresh: one started before a frame's document can stay pending after the document
+			// loads. The stuck ones (at most one per frame per second of the render's budget) end with the tab.
 			const probe = frame.evaluate(() => {
 				const viewer = document.querySelector("pdf-viewer");
 				const toolbar = viewer?.shadowRoot?.querySelector("viewer-toolbar");

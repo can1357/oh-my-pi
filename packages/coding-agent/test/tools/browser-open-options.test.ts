@@ -19,6 +19,7 @@ import { resolveInitScriptSources } from "@oh-my-pi/pi-coding-agent/tools/browse
 import { getTab, releaseAllTabs } from "@oh-my-pi/pi-coding-agent/tools/browser/tab-supervisor";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools/index";
 import { ToolAbortError, ToolError } from "@oh-my-pi/pi-coding-agent/tools/tool-errors";
+import { isEnoent } from "@oh-my-pi/pi-utils";
 import type { Browser, Page } from "puppeteer-core";
 import { rejectionOf } from "../helpers/rejection";
 import { chromiumAvailable } from "./chromium-probe";
@@ -780,7 +781,11 @@ await Promise.withResolvers().promise;`;
 			for (const name of await fs.readdir(second)) {
 				const file = Bun.file(path.join(second, name));
 				if (file.size !== firstContent.length) continue;
-				if ((await file.text().catch(() => "")) === firstContent) strays.push(name);
+				const text = await file.text().catch(error => {
+					if (isEnoent(error)) return "";
+					throw error;
+				});
+				if (text === firstContent) strays.push(name);
 			}
 			expect(strays).toEqual([]);
 
