@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Coding agents now use the declared compatibility posture. Undeclared projects and scopes default to `established`. Published and persisted contracts stay protected in every posture ([#15782](https://github.com/can1357/oh-my-pi/pull/15782) by [@mvid](https://github.com/mvid)).
+
 ## [19.8.8] - 2026-12-21
 
 ### Fixed

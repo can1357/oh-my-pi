@@ -24,6 +24,15 @@ This repo contains multiple packages, but **`packages/coding-agent/`** is the pr
 
 **Catalog import convention**: code in this repo imports catalog _values_ (bundled models, model-thinking helpers, identity, descriptors, model manager/cache) from `@oh-my-pi/pi-catalog/<module>` — never via `@oh-my-pi/pi-ai`. The pi-ai barrel re-exports only the model/effort _types_ its own signatures use (`Model`, `Api`, `ThinkingConfig`, `Effort`, …); type-only imports of those from `@oh-my-pi/pi-ai` are fine.
 
+## Compatibility Posture
+
+Default: `established`.
+
+- Existing observable behavior, documented public APIs, persisted data, configuration schemas, and wire protocols **MUST** be preserved unless the current task explicitly authorizes change.
+- Behavior the current task explicitly identifies as a bug **MAY** change.
+- Non-public, non-persisted internal interfaces use clean cutovers: migrate every in-repo caller; remove obsolete code, comments, aliases, re-exports, and deprecated paths.
+- Compatibility shims and migrations require an actual external or persisted contract.
+
 ## GitHub
 
 - Before posting a GitHub comment or creating an issue, MUST show the target and proposed text and obtain user confirmation. An explicit instruction to post supplied text to a specified target already counts as confirmation.
