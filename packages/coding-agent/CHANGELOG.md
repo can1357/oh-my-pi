@@ -15,6 +15,7 @@
 
 ### Changed
 
+- Reworded the requirement-word conventions in the bundled compression prompt and the prompt-authoring skills to describe uppercase requirement words without citing RFC 2119 ([#21763](https://github.com/can1357/oh-my-pi/pull/21763) by [@Xytronix](https://github.com/Xytronix))
 - Changed addressing so an explicit agent address takes precedence over the viewed chat and a focused agent can be addressed from the composer
 - Long sessions spend less time saving messages between tool calls ([#22680](https://github.com/can1357/oh-my-pi/pull/22680) by [@itskaism](https://github.com/itskaism)).
 - Long sessions spend less time finding the last compaction during turn checks and prompt-cache bridge estimates ([#23024](https://github.com/can1357/oh-my-pi/pull/23024) by [@itskaism](https://github.com/itskaism)).
