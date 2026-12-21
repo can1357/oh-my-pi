@@ -7,6 +7,9 @@
 ### Fixed
 
 - Models that cannot turn thinking off no longer offer Off as a thinking level; choosing it applies their lowest effort
+### Fixed
+
+- An offline session lease stays enrollable after the daemon connection drops. A daemon re-exec no longer fences the profile and stops every session in it from saving ([#23052](https://github.com/can1357/oh-my-pi/pull/23052) by [@nick-maderight](https://github.com/nick-maderight))
 
 ## [19.8.7] - 2026-12-21
 
@@ -263,13 +266,11 @@
 ### Changed
 
 - Model pickers show the list price of models a plan includes (the omp pass) struck through, marked "(included)"
-### Fixed
-
-- An offline session lease stays enrollable after the daemon connection drops. A daemon re-exec no longer fences the profile and stops every session in it from saving ([#23052](https://github.com/can1357/oh-my-pi/pull/23052) by [@nick-maderight](https://github.com/nick-maderight))
 
 ### Fixed
 
-- Stopping the text prediction unit (`omp ps stop`, or its 15-minute idle stop) now frees its completion engines; previously each restart loaded another engine (about 500 MB for SmolLM) into the background process without releasing the old one.
+- Stopping the text prediction unit (`omp ps stop`, or its 15-minute idle stop) now frees its completion engines. Previously each restart loaded another engine (about 500 MB for SmolLM) into the background process without releasing the old one.
+
 - Pressing Tab with text selected in the composer no longer replaces your selection with the end of a suggestion ([#23301](https://github.com/can1357/oh-my-pi/pull/23301) by [@wolfiesch](https://github.com/wolfiesch))
 - A tool approval or question that arrives while a full-screen report such as `/context` is open no longer takes the keys from it; Esc closes the page, then the prompt gets the keys ([#23280](https://github.com/can1357/oh-my-pi/pull/23280) by [@koeria](https://github.com/koeria)).
 - The browser relay no longer brings Chrome (or Brave) in front of your app when omp brings a tab forward (`Page.bringToFront`, `Target.activateTarget`): the tab is selected in its window without focusing it ([#23227](https://github.com/can1357/oh-my-pi/pull/23227) by [@koeria](https://github.com/koeria)).
