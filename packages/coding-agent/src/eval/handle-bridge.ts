@@ -4,7 +4,7 @@ import { AgentRegistry, MAIN_AGENT_ID } from "../registry/agent-registry";
 import type { ToolSession } from "../tools";
 import { ToolAbortError } from "../tools/tool-errors";
 import { ToolError } from "../tools/tool-errors";
-import { getAgentHandleSnapshot, updateAgentHandleSnapshot } from "./agent-bridge";
+import { getAgentHandleSnapshot } from "./agent-bridge";
 import { withBridgeTimeoutPause } from "./bridge-timeout";
 import { type CompletionAttempt, getCompletionHandle, type CompletionHandleEntry } from "./completion-bridge";
 import type { JsStatusEvent } from "./js/shared/types";
@@ -96,7 +96,7 @@ function resolveHandle(ref: EvalHandleRef, options: EvalHandleBridgeOptions): Re
 	return { ref, completion };
 }
 
-function agentSnapshot(ref: EvalHandleRef, job: AsyncJob): EvalHandleSnapshot {
+export function agentSnapshot(ref: EvalHandleRef, job: AsyncJob): EvalHandleSnapshot {
 	if (job.status === "running") return { ...ref, status: "running" };
 	if (job.status === "failed") {
 		return { ...ref, status: "failed", error: job.errorText || "Agent failed" };
@@ -128,14 +128,9 @@ function completionSnapshot(ref: EvalHandleRef, entry: CompletionHandleEntry): E
 	return snapshot;
 }
 
-function snapshot(resolved: ResolvedHandle, ownerId: string): EvalHandleSnapshot {
+function snapshot(resolved: ResolvedHandle): EvalHandleSnapshot {
 	if ("job" in resolved) {
-		if (resolved.evictedSnapshot) return { ...resolved.evictedSnapshot };
-		const current = agentSnapshot(resolved.ref, resolved.job);
-		if (current.status !== "running") {
-			updateAgentHandleSnapshot(ownerId, resolved.ref.id, resolved.manager, current);
-		}
-		return current;
+		return resolved.evictedSnapshot ? { ...resolved.evictedSnapshot } : agentSnapshot(resolved.ref, resolved.job);
 	}
 	if ("retainedAgent" in resolved) return { ...resolved.retainedAgent };
 	return completionSnapshot(resolved.ref, resolved.completion);
@@ -313,7 +308,7 @@ export async function runEvalWait(
 				await Promise.allSettled(resolved.map(handlePromise));
 				throw new ToolAbortError(undefined, { cause: options.signal?.reason });
 			}
-			const snapshots = resolved.map(handle => snapshot(handle, ownerId));
+			const snapshots = resolved.map(snapshot);
 			const settledAgentIds = resolved
 				.filter(
 					handle => "job" in handle && (handle.job.status !== "running" || handle.evictedSnapshot !== undefined),
@@ -329,9 +324,8 @@ export async function runEvalWait(
 
 /** Return one handle's current state without waiting or consuming it. */
 export function runEvalStatus(args: unknown, options: EvalHandleBridgeOptions): EvalHandleSnapshot {
-	const ownerId = options.session.getAgentId?.() ?? MAIN_AGENT_ID;
 	const resolved = resolveHandle(parseSingleRef(args), options);
-	const result = snapshot(resolved, ownerId);
+	const result = snapshot(resolved);
 	if ("completion" in resolved) result.attempts = resolved.completion.attempts.map(attempt => ({ ...attempt }));
 	return result;
 }
