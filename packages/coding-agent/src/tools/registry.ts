@@ -48,6 +48,7 @@ import type { ToolChoiceQueue } from "../session/tool-choice-queue";
 import { TaskTool } from "../task";
 import type { PerCallModelAdvertisement } from "../task/model-approval";
 import type { AgentOutputManager } from "../task/output-manager";
+import type { PromptCacheFanout } from "../task/prompt-cache-fanout";
 import { type AgentDefinition, canSpawnAtDepth } from "../task/types";
 import type { WorkPoolYieldItem } from "../task/workpool-yield";
 import type { EventBus } from "../utils/event-bus";
@@ -398,6 +399,8 @@ export interface ToolSession {
 	getAgentSession?: () => AgentSessionHandle | undefined;
 	/** Parent cache identity for sibling sharing; the child stores it independently of its initial model, and each request consumes it only when its own model opts in. */
 	getPromptCacheKey?: () => string | undefined;
+	/** Lets subagents this session starts together write their shared prompt-cache head once (see `task/prompt-cache-fanout.ts`). */
+	promptCacheFanout?: PromptCacheFanout;
 	/** Prompt cache entry the session's latest main-loop request wrote, while still current (see `AgentSession.promptCacheEntry`). */
 	getPromptCacheEntry?: () => PromptCacheEntry | undefined;
 	/** Whether something besides the current turn starts this agent's next one (see `AgentSession.hasWakeAfterTurn`). */
