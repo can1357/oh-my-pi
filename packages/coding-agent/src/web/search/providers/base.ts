@@ -46,6 +46,13 @@ export interface SearchParams {
 	 * any other request parameter.
 	 */
 	recency?: "day" | "week" | "month" | "year";
+	/**
+	 * The caller's goal beyond the query: which documents should rank first, which to exclude, and
+	 * what facts to pull from them. Providers with a native goal field send it (Exa `objective` on
+	 * API-key requests, Parallel `objective`, TinyFish `purpose`); every other provider, and Exa's
+	 * keyless MCP path, ignores it.
+	 */
+	objective?: string;
 	systemPrompt: string;
 	signal?: AbortSignal;
 	/** Hard timeout for this provider's search transport, in milliseconds. */

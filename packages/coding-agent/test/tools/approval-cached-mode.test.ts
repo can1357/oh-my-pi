@@ -303,6 +303,23 @@ describe("grant choices in the prompt", () => {
 		expect(prompts[0]!.compact).toBe("Allow tool: web_search\nQuery: bun 1.4 release notes");
 	});
 
+	it("shows the objective a web_search sends alongside its query", async () => {
+		const { ui, prompts } = recordingUi();
+		const search = new WebSearchTool({ cwd: freshAgentDir() } as ToolSession);
+		await requestApproval(
+			ui,
+			search,
+			{ query: "invoice parser", objective: "rank parsers that read PDF line items" },
+			{ broker: null },
+		);
+		expect(prompts[0]!.full).toBe(
+			"Allow tool: web_search\nQuery: invoice parser\nObjective: rank parsers that read PDF line items",
+		);
+		expect(prompts[0]!.compact).toBe(
+			"Allow tool: web_search\nQuery: invoice parser · Objective: rank parsers that read PDF line items",
+		);
+	});
+
 	it("keeps plain Approve/Deny without grants, and denies a grant the prompt never offered", async () => {
 		const agentDir = freshAgentDir();
 		const write = pathTool("write", "write", agentDir);

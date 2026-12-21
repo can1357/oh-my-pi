@@ -327,6 +327,8 @@ export async function searchParallel(
 	params: {
 		query: string;
 		num_results?: number;
+		/** Ranking goal sent as `objective`; the query then goes only into `search_queries`. */
+		objective?: string;
 		recency?: SearchParams["recency"];
 		signal?: AbortSignal;
 		timeoutMs?: number;
@@ -348,7 +350,7 @@ export async function searchParallel(
 
 	try {
 		const result = await searchWithAuthStorage(
-			query,
+			params.objective?.trim() || query,
 			[query],
 			{
 				signal: params.signal,
@@ -407,6 +409,7 @@ export class ParallelProvider extends SearchProvider {
 			{
 				query: params.query,
 				num_results: params.numSearchResults ?? params.limit,
+				objective: params.objective,
 				recency: params.recency,
 				signal: params.signal,
 				timeoutMs: params.timeoutMs,
