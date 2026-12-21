@@ -1936,6 +1936,11 @@ export interface ToolResultMessage<TDetails = unknown> {
 	/** Timestamp when output was pruned (ms since epoch). Undefined if unpruned. */
 	prunedAt?: number;
 	/**
+	 * Timestamp when output was structurally compacted (ms since epoch). Kept
+	 * separate from `prunedAt` so a tighter pass can still escalate it to full elision.
+	 */
+	compactedAt?: number;
+	/**
 	 * Timestamp when this tool result and its paired toolCall block were collapsed
 	 * out of LLM context together (ms since epoch). Persisted for transcript display,
 	 * omitted from provider requests and token counts.
