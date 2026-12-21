@@ -250,7 +250,7 @@ describe("AgentSession advisor context maintenance", () => {
 			contextWindow: CONTEXT_WINDOW + 1,
 		});
 		const { advisor, advisorMock, modelRegistry } = createHarness(key(promotion), true);
-		vi.spyOn(modelRegistry, "getAvailable").mockReturnValue([advisor.state.model, promotion]);
+		vi.spyOn(modelRegistry, "getAvailable").mockReturnValue([advisor.requireModel(), promotion]);
 		const credentialStarted = Promise.withResolvers<void>();
 		const releaseCredential = Promise.withResolvers<void>();
 		const credentialReturned = Promise.withResolvers<void>();
@@ -273,7 +273,7 @@ describe("AgentSession advisor context maintenance", () => {
 		await credentialReturned.promise;
 		await prompt;
 		expect(credentialSignal?.aborted).toBe(true);
-		expect(session.getAdvisorAgent()?.state.model.id).toBe(advisorMock.id);
+		expect(session.getAdvisorAgent()?.requireModel().id).toBe(advisorMock.id);
 	});
 
 	it.each([false, true])(
@@ -291,7 +291,7 @@ describe("AgentSession advisor context maintenance", () => {
 				? createHarness(key(promotion), true)
 				: createHarness();
 			if (promote) {
-				vi.spyOn(modelRegistry, "getAvailable").mockReturnValue([advisor.state.model, promotion]);
+				vi.spyOn(modelRegistry, "getAvailable").mockReturnValue([advisor.requireModel(), promotion]);
 				vi.spyOn(modelRegistry, "getApiKey").mockResolvedValue("test-key");
 			}
 			const seed: AgentMessage = { role: "user", content: "small stored advisor message", timestamp: 1 };
@@ -309,7 +309,7 @@ describe("AgentSession advisor context maintenance", () => {
 			expect(advisorMock.calls).toHaveLength(1);
 			if (promote) {
 				// Re-evaluated against the promoted model, which no longer counts schemas.
-				expect(advisor.state.model.id).toBe(promotion.id);
+				expect(advisor.requireModel().id).toBe(promotion.id);
 				expect(JSON.stringify(advisorMock.calls[0].context.messages)).toContain("small stored advisor message");
 				return;
 			}
@@ -434,7 +434,7 @@ describe("AgentSession advisor context maintenance", () => {
 				},
 				compactionModel: key(writer),
 			});
-			vi.spyOn(session.modelRegistry, "getAvailable").mockReturnValue([advisor.state.model, writer]);
+			vi.spyOn(session.modelRegistry, "getAvailable").mockReturnValue([advisor.requireModel(), writer]);
 			cfgCompactionKeepRecentTokens.set(settings, 1);
 			const retained = advisor.state.messages.at(-1);
 			if (retained?.role !== "assistant") throw new Error("Expected retained advisor output");
@@ -466,7 +466,7 @@ describe("AgentSession advisor context maintenance", () => {
 			};
 
 			await session.prompt("first update after native maintenance");
-			expectFirstReplay(responsesWire(advisor.state.model, advisorMock.calls[0].context));
+			expectFirstReplay(responsesWire(advisor.requireModel(), advisorMock.calls[0].context));
 
 			primaryMock.push({ content: ["second primary update complete"] });
 			advisorMock.push({ content: ["second advisor review complete"] });
@@ -474,7 +474,7 @@ describe("AgentSession advisor context maintenance", () => {
 			await session.prompt("second update after native maintenance");
 			expect(requests).toHaveLength(2);
 			expectFirstReplay(JSON.stringify(requests[1].input));
-			const secondInput = responsesWire(advisor.state.model, advisorMock.calls[1].context);
+			const secondInput = responsesWire(advisor.requireModel(), advisorMock.calls[1].context);
 			expect(count(secondInput, "advisor-replay-2")).toBe(1);
 			expect(secondInput).not.toContain("advisor-replay-1");
 			expect(secondInput).not.toContain("prior advisor output");
@@ -529,7 +529,7 @@ describe("AgentSession advisor context maintenance", () => {
 			expect(wire).toContain("portable archived decision");
 			expect(count(wire, "retained-readable-tail")).toBe(1);
 			expect(JSON.stringify(summarizer.calls[0].context.messages)).toContain("archived readable decision");
-			expect(advisor.state.model.id).toBe(active.id);
+			expect(advisor.requireModel().id).toBe(active.id);
 		},
 	);
 
@@ -558,7 +558,7 @@ describe("AgentSession advisor context maintenance", () => {
 
 		await session.prompt("promote and compact the advisor");
 
-		expect(advisor.state.model.id).toBe(promoted.id);
+		expect(advisor.requireModel().id).toBe(promoted.id);
 		const wire = JSON.stringify(convertAnthropicMessages(advisorMock.calls[0].context.messages, promoted, false));
 		expect(wire).toContain("portable promoted-model summary");
 		expect(count(wire, "post-promotion-retained-tail")).toBe(1);
@@ -594,8 +594,8 @@ describe("AgentSession advisor context maintenance", () => {
 
 			await session.prompt("review after native context promotion");
 
-			expect(advisor.state.model.id).toBe(compatible ? target.id : active.id);
-			expectNativeReplay(responsesWire(advisor.state.model, advisorMock.calls[0].context));
+			expect(advisor.requireModel().id).toBe(compatible ? target.id : active.id);
+			expectNativeReplay(responsesWire(advisor.requireModel(), advisorMock.calls[0].context));
 			expect(compactionRequests).toHaveLength(compatible ? 0 : 1);
 			if (!compatible) expect(count(compactionRequests[0], "advisor-native-state")).toBe(1);
 		},

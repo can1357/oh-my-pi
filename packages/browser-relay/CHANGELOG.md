@@ -2,6 +2,16 @@
 
 ## [Unreleased]
 
+### Changed
+
+- The Chrome relay's pixel arrow fills on press and stays lit through long holds. Drag trails fade and start fresh when agents switch. Keycaps and scroll arrows replace the text labels ([#23503](https://github.com/can1357/oh-my-pi/pull/23503) by [@will-bogusz](https://github.com/will-bogusz))
+
+## [19.8.0] - 2026-12-17
+
+### Changed
+
+- Browser tabs that omp is working in now keep their original site icons instead of switching to the omp logo.
+
 ## [19.7.1] - 2026-12-17
 
 ### Fixed

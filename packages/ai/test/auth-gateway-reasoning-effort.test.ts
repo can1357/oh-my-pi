@@ -11,7 +11,7 @@ import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import type { ThinkingBudgets, ThinkingConfig } from "@oh-my-pi/pi-catalog/types";
 import { withOfficialAnthropicEndpoint } from "./helpers";
-import { anthropicChunks, type CapturedRequest, captureFetch, completionsChunks } from "./helpers/factory-droid";
+import { anthropicChunks, type CapturedRequest, captureFetch, completionsChunks } from "./helpers/sse-capture";
 import { startGateway } from "./helpers/tai7";
 
 withOfficialAnthropicEndpoint();

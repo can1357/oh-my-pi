@@ -1,3 +1,4 @@
+import { literalOpeners } from "./markup";
 import type { Message } from "../types";
 import { mintToolCallId, parseCompleteToolName, scanToOpener } from "./coercion";
 import { emitHermesToolCall, renderHermesToolCall, renderHermesToolCalls } from "./hermes";
@@ -146,9 +147,13 @@ function renderTranscript(messages: readonly Message[], options: DialectRenderOp
 	});
 }
 
+const RESPONSE_OPEN = "<tool_response>";
+
 const definition: DialectDefinition = {
 	dialect: "qwen3",
 	prompt: dialectPrompt,
+	resultOpeners: [RESPONSE_OPEN],
+	markup: literalOpeners([...START_TAGS, THINK_CLOSE, RESPONSE_OPEN]),
 	createScanner: options => new Qwen3InbandScanner(options),
 	renderToolCall: renderHermesToolCall,
 	renderAssistantToolCalls: renderHermesToolCalls,

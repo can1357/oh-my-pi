@@ -2,6 +2,37 @@
 
 ## [Unreleased]
 
+### Added
+
+- Native view: `md` nodes carry the routed link schemes as `links`, and Tern's `link` action on one arrives as a `select` of the href, as the terminal painter sends it ([#23683](https://github.com/can1357/oh-my-pi/pull/23683) by [@materemias](https://github.com/materemias))
+- Added `holdFirstFrame` to `startHost` and `Host.releaseFirstFrame()`: a native surface opens at once but sends its document only once the app releases it (at most 10 s later), so Tern keeps showing what it shows until the document is whole.
+
+## [19.8.5] - 2026-12-20
+
+### Changed
+
+- Updated the working spinner to a three-dot snake around the full Braille cell, so it is vertically centered instead of sitting high.
+
+### Fixed
+
+- Switching away from an idle fullscreen omp window no longer triggers a false activity alert in tmux ([#23001](https://github.com/can1357/oh-my-pi/issues/23001)).
+
+- Fixed resizes stalling in kitty-protocol terminals with inline images: the screen shown during a resize no longer re-sends every image in the transcript, only the ones on screen.
+- Fixed long transcripts flashing after a resize: the screen is redrawn at once and scrollback fills in behind it in small steps, which a further resize cancels instead of waiting for.
+- Fixed the hardware cursor disappearing when a focused dialog forwards edits to a terminal editor: `EditorTerm.caretFocus` names the node whose focus also shows the editor's caret ([#22064](https://github.com/can1357/oh-my-pi/issues/22064), [#22115](https://github.com/can1357/oh-my-pi/pull/22115) by [@J4ck1e2000](https://github.com/J4ck1e2000)).
+- Fixed fullscreen wheel scrolling stopping after the terminal pane lost focus in multiplexers that still deliver the wheel to unfocused panes, such as Herdr ([#23494](https://github.com/can1357/oh-my-pi/issues/23494)).
+
+## [19.8.3] - 2026-12-19
+
+### Breaking Changes
+
+- `flattenLine` is no longer exported from `@oh-my-pi/pi-tui/text/sanitize`. Import it from `@oh-my-pi/pi-utils` or `@oh-my-pi/pi-utils/format` instead ([#23299](https://github.com/can1357/oh-my-pi/pull/23299) by [@pasquale95](https://github.com/pasquale95)).
+
+### Fixed
+
+- Rendered code no longer sends escape sequences or control characters from the source text to the terminal.
+- Fixed long Tern sessions flooding slow terminals with transcript redraws, and late Tern replies leaking into the shell after exit ([#22763](https://github.com/can1357/oh-my-pi/pull/22763) by [@eggpeat](https://github.com/eggpeat)).
+
 ## [19.7.1] - 2026-12-17
 
 ### Added

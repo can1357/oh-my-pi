@@ -2589,6 +2589,77 @@ func (v *UsageLimitState) decodeFrom(raw map[string]json.RawMessage) error {
 	return nil
 }
 
+// `paused`: turned off in the advisor roster (`enabled: false`). The process-wide `/pause` gate is not an advisor status.
+type AdvisorStatus string
+
+const (
+	AdvisorStatusRunning        AdvisorStatus = "running"
+	AdvisorStatusPaused         AdvisorStatus = "paused"
+	AdvisorStatusQuotaExhausted AdvisorStatus = "quota_exhausted"
+	AdvisorStatusError          AdvisorStatus = "error"
+	AdvisorStatusNoModel        AdvisorStatus = "no_model"
+)
+
+func (v *AdvisorStatus) UnmarshalJSON(data []byte) error {
+	s, err := decodeString(data, "AdvisorStatus")
+	if err != nil {
+		return err
+	}
+	switch value := AdvisorStatus(s); value {
+	case AdvisorStatusRunning, AdvisorStatusPaused, AdvisorStatusQuotaExhausted, AdvisorStatusError, AdvisorStatusNoModel:
+		*v = value
+		return nil
+	}
+	return unknownValue("AdvisorStatus", s)
+}
+
+// The model an advisor runs on, by provider and id only; transport fields such as headers are never sent.
+type AdvisorModel struct {
+	Provider string `json:"provider"`
+	ID       string `json:"id"`
+}
+
+func (v *AdvisorModel) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "AdvisorModel", v.decodeFrom)
+}
+
+func (v *AdvisorModel) decodeFrom(raw map[string]json.RawMessage) error {
+	var out AdvisorModel
+	d := fieldDecoder{raw: raw, owner: "AdvisorModel"}
+	d.required("provider", &out.Provider)
+	d.required("id", &out.ID)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
+// One configured advisor: its name, runtime status, and resolved model.
+type AdvisorInfo struct {
+	Name   string        `json:"name"`
+	Status AdvisorStatus `json:"status"`
+	// The model that reviews the turns. Present exactly when a live runtime is attached, including while `status` is `error` or `quota_exhausted`, where the advisor cannot review; absent when no runtime is attached.
+	Model *AdvisorModel `json:"model,omitempty"`
+}
+
+func (v *AdvisorInfo) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "AdvisorInfo", v.decodeFrom)
+}
+
+func (v *AdvisorInfo) decodeFrom(raw map[string]json.RawMessage) error {
+	var out AdvisorInfo
+	d := fieldDecoder{raw: raw, owner: "AdvisorInfo"}
+	d.required("name", &out.Name)
+	d.required("status", &out.Status)
+	d.optional("model", &out.Model)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
 type SessionState struct {
 	SessionID     string         `json:"sessionId"`
 	Model         *ModelInfo     `json:"model,omitempty"`
@@ -2609,6 +2680,16 @@ type SessionState struct {
 	AutoCompactionEnabled bool     `json:"autoCompactionEnabled"`
 	FastModeEnabled       bool     `json:"fastModeEnabled"`
 	FastModeActive        bool     `json:"fastModeActive"`
+	// Plan mode is on; `/plan on` and `/plan off` switch it.
+	PlanModeEnabled bool `json:"planModeEnabled"`
+	// Turning Fast on for the active model changes its requests, otherwise `set_fast_mode` refuses to enable it. An Anthropic-compatible host supports it when its resolved compat marks it first-party (`firstPartyProvider`); a model whose compat forces Fast (`fastMode`) sends it on every request, so it reports no support. Turning Fast off does not depend on it: `fastModeEnabled` can stay true on a model without support. Absent from hosts that predate it, where support is unknown.
+	FastModeSupported *bool `json:"fastModeSupported,omitempty"`
+	// Larger context windows are on (`/extended-context`).
+	ExtendedContextEnabled bool `json:"extendedContextEnabled"`
+	// Computer use is loaded in this session (`/computer`).
+	ComputerActive bool `json:"computerActive"`
+	// `dictation_start` can start: speech-to-text is on (`stt.enabled`) and, in offline mode, a `modelRoles.dictation` model matches the session provider.
+	DictationAvailable bool `json:"dictationAvailable"`
 	// `/slow` applies to the active model.
 	SlowModeSupported bool `json:"slowModeSupported"`
 	// `/slow` is on for the active model; always `false` when `slowModeSupported` is `false`.
@@ -2616,10 +2697,14 @@ type SessionState struct {
 	// Where the active model's `/slow` lives; absent when unsupported.
 	SlowModeScope *SlowModeScope `json:"slowModeScope,omitempty"`
 	// Usage-limit stage of the active model's account; absent outside wrap-up and low priority.
-	UsageLimit         *UsageLimitState `json:"usageLimit,omitempty"`
-	TokensPerSecond    *float64         `json:"tokensPerSecond"`
-	MessageCount       int64            `json:"messageCount"`
-	QueuedMessageCount int64            `json:"queuedMessageCount"`
+	UsageLimit *UsageLimitState `json:"usageLimit,omitempty"`
+	// The advisor setting is on for this session, even when no advisor model resolved.
+	AdvisorEnabled bool `json:"advisorEnabled"`
+	// Every configured advisor, including ones without a live runtime; empty while `advisorEnabled` is false.
+	Advisors           []AdvisorInfo `json:"advisors"`
+	TokensPerSecond    *float64      `json:"tokensPerSecond"`
+	MessageCount       int64         `json:"messageCount"`
+	QueuedMessageCount int64         `json:"queuedMessageCount"`
 	// Background jobs, their deliveries, child agents or queued peer messages can still wake the session.
 	HasPendingAsyncWork bool `json:"hasPendingAsyncWork"`
 	// Idle with nothing queued or pending; same predicate as `session_settled`.
@@ -2657,10 +2742,17 @@ func (v *SessionState) decodeFrom(raw map[string]json.RawMessage) error {
 	d.defaulted("autoCompactionEnabled", &out.AutoCompactionEnabled, `false`)
 	d.defaulted("fastModeEnabled", &out.FastModeEnabled, `false`)
 	d.defaulted("fastModeActive", &out.FastModeActive, `false`)
+	d.defaulted("planModeEnabled", &out.PlanModeEnabled, `false`)
+	d.optional("fastModeSupported", &out.FastModeSupported)
+	d.defaulted("extendedContextEnabled", &out.ExtendedContextEnabled, `false`)
+	d.defaulted("computerActive", &out.ComputerActive, `false`)
+	d.defaulted("dictationAvailable", &out.DictationAvailable, `false`)
 	d.defaulted("slowModeSupported", &out.SlowModeSupported, `false`)
 	d.defaulted("slowModeEnabled", &out.SlowModeEnabled, `false`)
 	d.optional("slowModeScope", &out.SlowModeScope)
 	d.optional("usageLimit", &out.UsageLimit)
+	d.defaulted("advisorEnabled", &out.AdvisorEnabled, `false`)
+	d.defaulted("advisors", &out.Advisors, `[]`)
 	d.defaulted("tokensPerSecond", &out.TokensPerSecond, `null`)
 	d.defaulted("messageCount", &out.MessageCount, `0`)
 	d.defaulted("queuedMessageCount", &out.QueuedMessageCount, `0`)
@@ -4825,6 +4917,32 @@ func (v TodoAutoClearEvent) MarshalJSON() ([]byte, error) {
 	return encodeObject(plain(v), `"type":"todo_auto_clear"`, nil)
 }
 
+// The todo list was committed outside the native `todo` tool result path: a `todo` call inside an eval cell or through Cursor todo sync, or `/todo` and `set_todos`. A direct `todo` call reports its list in its tool result.
+type TodoUpdatedEvent struct {
+	Phases []TodoPhase `json:"phases"`
+}
+
+func (v *TodoUpdatedEvent) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "TodoUpdatedEvent", v.decodeFrom)
+}
+
+func (v *TodoUpdatedEvent) decodeFrom(raw map[string]json.RawMessage) error {
+	var out TodoUpdatedEvent
+	d := fieldDecoder{raw: raw, owner: "TodoUpdatedEvent"}
+	d.constant("type", "todo_updated")
+	d.required("phases", &out.Phases)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
+func (v TodoUpdatedEvent) MarshalJSON() ([]byte, error) {
+	type plain TodoUpdatedEvent
+	return encodeObject(plain(v), `"type":"todo_updated"`, nil)
+}
+
 type IrcMessageEvent struct {
 	Message CustomMessage `json:"message"`
 }
@@ -5012,6 +5130,7 @@ func (AdvisorCatchupEndEvent) isRpcAgentEvent()      {}
 func (TtsrTriggeredEvent) isRpcAgentEvent()          {}
 func (TodoReminderEvent) isRpcAgentEvent()           {}
 func (TodoAutoClearEvent) isRpcAgentEvent()          {}
+func (TodoUpdatedEvent) isRpcAgentEvent()            {}
 func (IrcMessageEvent) isRpcAgentEvent()             {}
 func (NoticeEvent) isRpcAgentEvent()                 {}
 func (ThinkingLevelChangedEvent) isRpcAgentEvent()   {}
@@ -5098,6 +5217,8 @@ func (v *RpcAgentEvent) decodeFrom(raw map[string]json.RawMessage) error {
 		value, err = decodeVariant[TodoReminderEvent](raw)
 	case "todo_auto_clear":
 		value, err = decodeVariant[TodoAutoClearEvent](raw)
+	case "todo_updated":
+		value, err = decodeVariant[TodoUpdatedEvent](raw)
 	case "irc_message":
 		value, err = decodeVariant[IrcMessageEvent](raw)
 	case "notice":
@@ -5763,6 +5884,34 @@ func (v DictationTranscriptEvent) MarshalJSON() ([]byte, error) {
 	return encodeObject(plain(v), `"type":"dictation_transcript"`, nil)
 }
 
+// Microphone RMS in [0, 1] while recording, at most every 100 ms; never sent after recording ends.
+type DictationLevelsEvent struct {
+	CaptureID string  `json:"captureId"`
+	Level     float64 `json:"level"`
+}
+
+func (v *DictationLevelsEvent) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "DictationLevelsEvent", v.decodeFrom)
+}
+
+func (v *DictationLevelsEvent) decodeFrom(raw map[string]json.RawMessage) error {
+	var out DictationLevelsEvent
+	d := fieldDecoder{raw: raw, owner: "DictationLevelsEvent"}
+	d.constant("type", "dictation_levels")
+	d.required("captureId", &out.CaptureID)
+	d.required("level", &out.Level)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
+func (v DictationLevelsEvent) MarshalJSON() ([]byte, error) {
+	type plain DictationLevelsEvent
+	return encodeObject(plain(v), `"type":"dictation_levels"`, nil)
+}
+
 // Exactly one terminal frame per capture; text is the accumulated result.
 type DictationEndEvent struct {
 	CaptureID string  `json:"captureId"`
@@ -6082,7 +6231,9 @@ type SelectUiRequest struct {
 	ToolCallID *string `json:"toolCallId,omitempty"`
 	// On a tool approval of a call dispatched from an eval cell or `bash` tool command: the id of that enclosing call.
 	ParentToolCallID *string `json:"parentToolCallId,omitempty"`
-	Timeout          *int64  `json:"timeout,omitempty"`
+	// Absolute path of the plan a plan approval asks about; hosts can open it for review. Omitted otherwise.
+	PlanFilePath *string `json:"planFilePath,omitempty"`
+	Timeout      *int64  `json:"timeout,omitempty"`
 }
 
 func (v *SelectUiRequest) UnmarshalJSON(data []byte) error {
@@ -6105,6 +6256,7 @@ func (v *SelectUiRequest) decodeFrom(raw map[string]json.RawMessage) error {
 	d.optional("approval", &out.Approval)
 	d.optional("toolCallId", &out.ToolCallID)
 	d.optional("parentToolCallId", &out.ParentToolCallID)
+	d.optional("planFilePath", &out.PlanFilePath)
 	d.optional("timeout", &out.Timeout)
 	if d.err != nil {
 		return d.err
@@ -7271,6 +7423,7 @@ func (LiveTranscriptEvent) isRpcNotification()          {}
 func (LiveEndEvent) isRpcNotification()                 {}
 func (DictationStateEvent) isRpcNotification()          {}
 func (DictationTranscriptEvent) isRpcNotification()     {}
+func (DictationLevelsEvent) isRpcNotification()         {}
 func (DictationEndEvent) isRpcNotification()            {}
 func (BtwDeltaEvent) isRpcNotification()                {}
 func (BtwRecordEvent) isRpcNotification()               {}
@@ -7308,6 +7461,7 @@ func (AdvisorCatchupEndEvent) isRpcNotification()       {}
 func (TtsrTriggeredEvent) isRpcNotification()           {}
 func (TodoReminderEvent) isRpcNotification()            {}
 func (TodoAutoClearEvent) isRpcNotification()           {}
+func (TodoUpdatedEvent) isRpcNotification()             {}
 func (IrcMessageEvent) isRpcNotification()              {}
 func (NoticeEvent) isRpcNotification()                  {}
 func (ThinkingLevelChangedEvent) isRpcNotification()    {}
@@ -7357,6 +7511,8 @@ func (v *RpcNotification) UnmarshalJSON(data []byte) error {
 		value, err = decodeVariant[DictationStateEvent](raw)
 	case "dictation_transcript":
 		value, err = decodeVariant[DictationTranscriptEvent](raw)
+	case "dictation_levels":
+		value, err = decodeVariant[DictationLevelsEvent](raw)
 	case "dictation_end":
 		value, err = decodeVariant[DictationEndEvent](raw)
 	case "btw_delta":
@@ -7431,6 +7587,8 @@ func (v *RpcNotification) UnmarshalJSON(data []byte) error {
 		value, err = decodeVariant[TodoReminderEvent](raw)
 	case "todo_auto_clear":
 		value, err = decodeVariant[TodoAutoClearEvent](raw)
+	case "todo_updated":
+		value, err = decodeVariant[TodoUpdatedEvent](raw)
 	case "irc_message":
 		value, err = decodeVariant[IrcMessageEvent](raw)
 	case "notice":
@@ -7482,6 +7640,7 @@ func (LiveTranscriptEvent) isRpcServerFrame()          {}
 func (LiveEndEvent) isRpcServerFrame()                 {}
 func (DictationStateEvent) isRpcServerFrame()          {}
 func (DictationTranscriptEvent) isRpcServerFrame()     {}
+func (DictationLevelsEvent) isRpcServerFrame()         {}
 func (DictationEndEvent) isRpcServerFrame()            {}
 func (BtwDeltaEvent) isRpcServerFrame()                {}
 func (BtwRecordEvent) isRpcServerFrame()               {}
@@ -7519,6 +7678,7 @@ func (AdvisorCatchupEndEvent) isRpcServerFrame()       {}
 func (TtsrTriggeredEvent) isRpcServerFrame()           {}
 func (TodoReminderEvent) isRpcServerFrame()            {}
 func (TodoAutoClearEvent) isRpcServerFrame()           {}
+func (TodoUpdatedEvent) isRpcServerFrame()             {}
 func (IrcMessageEvent) isRpcServerFrame()              {}
 func (NoticeEvent) isRpcServerFrame()                  {}
 func (ThinkingLevelChangedEvent) isRpcServerFrame()    {}
@@ -7578,6 +7738,8 @@ func (v *RpcServerFrame) UnmarshalJSON(data []byte) error {
 		value, err = decodeVariant[DictationStateEvent](raw)
 	case "dictation_transcript":
 		value, err = decodeVariant[DictationTranscriptEvent](raw)
+	case "dictation_levels":
+		value, err = decodeVariant[DictationLevelsEvent](raw)
 	case "dictation_end":
 		value, err = decodeVariant[DictationEndEvent](raw)
 	case "btw_delta":
@@ -7652,6 +7814,8 @@ func (v *RpcServerFrame) UnmarshalJSON(data []byte) error {
 		value, err = decodeVariant[TodoReminderEvent](raw)
 	case "todo_auto_clear":
 		value, err = decodeVariant[TodoAutoClearEvent](raw)
+	case "todo_updated":
+		value, err = decodeVariant[TodoUpdatedEvent](raw)
 	case "irc_message":
 		value, err = decodeVariant[IrcMessageEvent](raw)
 	case "notice":
@@ -9001,9 +9165,10 @@ func (c Commands) SetSessionName(ctx context.Context, p SetSessionNameCommand) e
 // HandoffCommand holds the parameters of "handoff".
 type HandoffCommand struct {
 	CustomInstructions *string `json:"customInstructions,omitempty"`
+	Local              *bool   `json:"local,omitempty"`
 }
 
-// Handoff sends "handoff": Hand the conversation off to a fresh session; null when no handoff was produced.
+// Handoff sends "handoff": Hand the conversation off to a fresh session, or with `local` save a model-free brief and keep the session; null when no handoff was produced.
 func (c Commands) Handoff(ctx context.Context, p HandoffCommand) (*HandoffResult, error) {
 	var out *HandoffResult
 	err := c.call(ctx, "handoff", p, 0, &out)
@@ -9104,7 +9269,7 @@ func (c Commands) PredictWordFeedback(ctx context.Context, p PredictWordFeedback
 type BtwCommand struct {
 	Question string  `json:"question"`
 	RecordID *string `json:"recordId,omitempty"`
-	// Ask for a steering prompt for the main session in an `<inject>` block (the TUI's `btw.inject`); applies to this turn.
+	// Ask for a steering prompt for the main session in an `<inject>` block (the TUI's `btw.inject`); applies to this turn. Defaults to the `btw.inject` setting.
 	Inject *bool `json:"inject,omitempty"`
 }
 

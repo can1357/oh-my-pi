@@ -225,6 +225,11 @@ export declare class DesktopSession {
    * lock gives up shortly before it.
    */
   setRunDeadline(remainingMs: number): void
+  /**
+   * Draw the agent cursor in the dark or light face and palette `palette`
+   * (0 is Main's Pass; see `agentCursorArt`) from the next frame on.
+   */
+  setAgentCursorAppearance(dark: boolean, palette: number): void
   capture(target: string, caps?: CaptureCaps | undefined | null): Promise<DesktopCapture>
   /**
    * Capture a fresh native-detail region without replacing the full input
@@ -985,6 +990,16 @@ export declare class RunTrace {
    */
   snapshot(): string
   /**
+   * Incremental JSON relative to a snapshot of this run (`since` is its
+   * `seq`, or zero for the first poll). `historyStart` is the absolute
+   * index of the first retained record. Keep `historyKeep` records from
+   * there, then append `snapshot.history`, replacing any coalesced tail.
+   * A null `unitIndices` replaces all units and the script; otherwise
+   * retain the script and replace/append just the indexed `snapshot.units`.
+   * All remaining `snapshot` fields replace their previous values.
+   */
+  snapshotSince(since: number): string
+  /**
    * Render directly over the borrowed native state; no snapshot or syntax
    * roundtrip.
    */
@@ -1122,7 +1137,13 @@ export declare class ShellVisualization {
   presentAsync(options: ShellVizOptions): Promise<string>
 }
 
-/** One word-completion engine running on its own thread. */
+/**
+ * One word-completion engine running on its own thread.
+ *
+ * The engine (model weights included) lives until [`TextPredictor::close`]
+ * or garbage collection drops the job sender; JS GC does not see native
+ * memory, so owners MUST close engines they retire.
+ */
 export declare class TextPredictor {
   /**
    * Spawn the engine thread and start opening the engine; load errors
@@ -1132,6 +1153,11 @@ export declare class TextPredictor {
    * Returns an error when the engine thread cannot be spawned.
    */
   constructor(options: TextPredictorOptions)
+  /**
+   * Stop the engine and free it once already-queued calls finish; later
+   * calls reject. Resolves after the engine is dropped. Idempotent.
+   */
+  close(): Promise<void>
   /**
    * Resolve once the engine has loaded.
    *
@@ -1500,6 +1526,31 @@ export declare function __ompSetGrammarDir(dir: string): void
  * with an actionable error instead of a later `<sym> is not a function` crash.
  */
 export declare function __piNativesBuildVersion(): string | null
+
+/**
+ * The agent cursor's art for the generated files. Written by
+ * `bun run gen:cursor-art`.
+ */
+export declare function agentCursorArt(): AgentCursorArt
+
+/** The agent cursor's art, one JSON document per generated file. */
+export interface AgentCursorArt {
+  /**
+   * The page overlay's sheets, ramps and constants:
+   * `packages/browser-relay/extension/overlay/cursor-art.generated.json`.
+   */
+  relay: string
+  /**
+   * Scripted drags and the comet each shows, for the relay's trail port:
+   * `packages/browser-relay/test/fixtures/cursor-trail.generated.json`.
+   */
+  trail: string
+  /**
+   * Each palette's three stops, for matching subagents to theme colors:
+   * `packages/coding-agent/src/tools/cursor-palettes.generated.json`.
+   */
+  palettes: string
+}
 
 /** Parses and classifies a bash or zsh command for `bash` tool approval. */
 export declare function analyzeBashApproval(command: string, dialect?: 'bash' | 'zsh'): BashApprovalAnalysis
