@@ -10,7 +10,7 @@ import * as oauthUtils from "@oh-my-pi/pi-ai/registry/oauth";
 import { removeWithRetries } from "../../utils/src/temp";
 
 const SOURCE_ID = "auth-sources-relend-test";
-const PROVIDER = "unit-lent-relend";
+const PROVIDER: Provider = "unit-lent-relend";
 const HOUR = 3_600_000;
 
 function login(key: string, access: string): SourcedCredential {
@@ -143,9 +143,7 @@ describe("CredentialSources relend", () => {
 		await sources.sync();
 		const [row] = sources.active(PROVIDER);
 		expect(row).toBeDefined();
-		const refresh = sources
-			.refetch(PROVIDER as Provider, row!.id, row!.credential)
-			.catch((error: Error) => error.message);
+		const refresh = sources.refetch(PROVIDER, row!.id, row!.credential).catch((error: Error) => error.message);
 
 		// Session setup replaces the source while the refresh still waits for the old one.
 		sources.remove(PROVIDER);
@@ -167,9 +165,7 @@ describe("CredentialSources relend", () => {
 		await sources.sync();
 		const [row] = sources.active(PROVIDER);
 		expect(row).toBeDefined();
-		const refresh = sources
-			.refetch(PROVIDER as Provider, row!.id, row!.credential)
-			.catch((error: Error) => error.message);
+		const refresh = sources.refetch(PROVIDER, row!.id, row!.credential).catch((error: Error) => error.message);
 
 		answer.resolve(null);
 		expect(await refresh).toContain("no longer lends it");

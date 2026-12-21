@@ -16,7 +16,7 @@
  *   stays hidden until its source lends a different access token.
  * - A source registered again for a provider, which session setup does when a
  *   subagent starts, takes over the logins its predecessor lent until its own
- *   first listing.
+ *   first successful listing.
  * - A lent login for an account the store already holds is left out, so the
  *   pool's duplicate pruning never deletes the stored row.
  * - `coversUsage` is false for lent logins, so their usage is probed and cached
@@ -143,9 +143,10 @@ export class CredentialSources {
 
 	/**
 	 * Lend `source`'s logins to `provider`, replacing its previous source. The logins the
-	 * previous source lent stay in the pool until the new source's first listing reconciles
-	 * them: session setup withdraws a provider's source and lends it again back to back, and
-	 * the pool would otherwise have no login for the provider until that listing answers.
+	 * previous source lent stay in the pool until the new source's first successful listing
+	 * reconciles them: session setup withdraws a provider's source and lends it again back to
+	 * back, and the pool would otherwise have no login for the provider until that listing
+	 * answers.
 	 */
 	set(provider: string, source: CredentialSource): void {
 		if (this.#closed) return;
