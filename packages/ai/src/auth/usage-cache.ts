@@ -452,6 +452,10 @@ export class UsageCache {
 	 * Drop report snapshots for a user-requested refresh so a failed probe
 	 * cannot replay the pre-invalidation last-good value. The persisted marker
 	 * makes the next same-provider refresh serial rather than a cold fan-out.
+	 *
+	 * An endpoint held by a 429 keeps its snapshots: no probe can run until the
+	 * hold ends, so dropping them would only leave its accounts without a report
+	 * until then. The first read after the hold probes as usual.
 	 */
 	async clearReports(
 		provider: string | undefined,
@@ -459,16 +463,25 @@ export class UsageCache {
 	): Promise<void> {
 		this.#manualEpoch += 1;
 		this.#bumpRefreshEpoch(provider);
+		const now = Date.now();
+		const requests = (await collectRequests()).filter(request => !provider || request.provider === provider);
+		const held = requests.filter(request => (this.get<null>(this.throttleKey(request))?.expiresAt ?? 0) > now);
+		const kept = held.flatMap(request => {
+			const key = this.reportKey(request);
+			const entry = this.getStale<UsageReport | null>(key);
+			return entry ? [{ key, entry }] : [];
+		});
 		const prefix = provider
 			? `${USAGE_REPORT_KEY_PREFIX}${this.#usageCacheProviderKey(provider)}:`
 			: USAGE_REPORT_KEY_PREFIX;
-		if (!this.deletePrefix(prefix)) {
+		if (this.deletePrefix(prefix)) {
+			for (const { key, entry } of kept) this.set(key, entry);
+		} else {
 			// Third-party stores may not support prefix deletion. Clear every active
 			// request key instead, including API-key and environment credentials.
-			const requests = await collectRequests();
 			for (const request of requests) {
-				if (provider && request.provider !== provider) continue;
 				if (this.#usageProviders(request.provider)?.minRefreshIntervalMs) continue;
+				if (held.includes(request)) continue;
 				this.set(this.reportKey(request), {
 					value: null,
 					expiresAt: 0,

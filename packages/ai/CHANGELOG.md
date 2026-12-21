@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- `omp usage invalidate` and other usage refreshes no longer drop a provider's saved usage while its usage endpoint is rate limited: nothing could be fetched to replace it, so its accounts showed no usage until the limit lifted, up to an hour for Claude.
+
 ## [19.8.5] - 2026-12-20
 
 ### Changed

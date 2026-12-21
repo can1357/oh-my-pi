@@ -510,6 +510,50 @@ describe("AuthStorage usage cache: explicit invalidation", () => {
 		expect(calls).toBe(2);
 	});
 
+	it.each([
+		["a store that deletes by prefix", true],
+		["a store that clears key by key", false],
+	])("keeps a report through invalidation while a 429 holds its endpoint (%s)", async (_name, sqlite) => {
+		let now = 1_800_000_000_000;
+		vi.spyOn(Date, "now").mockImplementation(() => now);
+		let calls = 0;
+		const provider = fakeProvider("anthropic", async (_params, ctx) => {
+			if (++calls !== 2) return makeReport("a@example.com");
+			ctx.onRateLimit?.("3600");
+			return null;
+		});
+		let storage: AuthStorage;
+		if (sqlite) {
+			const store = new SqliteAuthCredentialStore(new Database(":memory:"));
+			const { credential } = oauthRow(1, "a@example.com", now + 86_400_000);
+			if (credential.type !== "oauth") throw new Error("expected an OAuth login");
+			await store.saveOAuth(provider.id, credential);
+			storage = await open(store, { provider });
+		} else {
+			storage = (await setup({ provider }, [oauthRow(1, "a@example.com", now + 86_400_000)])).storage;
+		}
+
+		const first = await storage.usage.reports();
+		expect(first).toHaveLength(1);
+		// The report goes stale and its refresh is rate limited for an hour.
+		now += 10 * 60_000;
+		expect(await storage.usage.reports()).toEqual(first);
+		expect(calls).toBe(2);
+
+		// A refresh inside the hold cannot probe, so it leaves the report alone.
+		await storage.usage.invalidate();
+		expect(await storage.usage.reports()).toEqual(first);
+		await storage.usage.invalidate(provider.id);
+		expect(await storage.usage.reports()).toEqual(first);
+		expect(calls).toBe(2);
+
+		// Once the hold ends the next read probes again.
+		now += 3_600_000;
+		const fresh = await storage.usage.reports();
+		expect(calls).toBe(3);
+		expect(fresh?.[0]?.fetchedAt).toBe(now);
+	});
+
 	it("retains a referenced row's auth rejection across storage recreation until the failed probe recovers", async () => {
 		let rejecting = true;
 		let calls = 0;

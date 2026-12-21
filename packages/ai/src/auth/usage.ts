@@ -1343,7 +1343,9 @@ export class UsageService implements UsageApi {
 	/**
 	 * Discard cached usage reports before a user-requested refresh. The next
 	 * read probes upstream serially per provider unless a failure cooldown is
-	 * active. Failed probes never replay an invalidated last-good snapshot.
+	 * active. Failed probes never replay an invalidated last-good snapshot. An
+	 * endpoint a 429 is holding keeps its reports, since nothing can probe it
+	 * before the hold ends.
 	 */
 	async invalidate(provider?: string, signal?: AbortSignal): Promise<void> {
 		await this.#deps.cache.clearReports(provider, () => this.#collectUsageRequests());
