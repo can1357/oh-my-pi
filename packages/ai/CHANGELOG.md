@@ -31,9 +31,6 @@
 - Fixed Gemini Decision judgments through OpenRouter failing with HTTP 422 when a question id has characters such as `/` or `:`, or when images accompany a structured state.
 - Fixed System One judgments a provider declined to answer being reported as malformed responses instead of refusals.
 - Fixed Claude Opus 5.6 and Sonnet 5.6 requests timing out during long thinking.
-- Fixed Claude Opus 5.6 and Sonnet 5.6 on Amazon Bedrock running at medium effort with thinking off.
-### Fixed
-
 - The Responses refused-reasoning retry also recognizes "encrypted reasoning was created for a different account or model", the 400 a gateway in front of Bedrock Mantle serves for a blob issued under the same live model. The turn retries once without the refused blobs ([#12612](https://github.com/can1357/oh-my-pi/pull/12612) by [@nick-maderight](https://github.com/nick-maderight))
 
 ## [19.8.8] - 2026-12-21
